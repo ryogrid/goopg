@@ -1,0 +1,89 @@
+-- pg_prewarm: arguments with defaults, a function changed by an update script.
+CREATE TABLE t AS SELECT generate_series(1, 1000) AS a;
+SELECT 1000
+CREATE EXTENSION pg_prewarm VERSION '1.1';
+CREATE EXTENSION
+\dx+ pg_prewarm
+           Objects in extension "pg_prewarm"
+                  Object description                   
+-------------------------------------------------------
+ function pg_prewarm(regclass,text,text,bigint,bigint)
+(1 row)
+
+\df
+                                                                                              List of functions
+ Schema |    Name    | Result data type |                                                                     Argument data types                                                                     | Type 
+--------+------------+------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------+------
+ public | pg_prewarm | bigint           | regclass, mode text DEFAULT 'buffer'::text, fork text DEFAULT 'main'::text, first_block bigint DEFAULT NULL::bigint, last_block bigint DEFAULT NULL::bigint | func
+(1 row)
+
+SELECT proparallel FROM pg_proc WHERE proname = 'pg_prewarm';
+ proparallel 
+-------------
+ s
+(1 row)
+
+SELECT pg_get_functiondef('pg_prewarm'::regproc);
+                                                                                            pg_get_functiondef                                                                                             
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ CREATE OR REPLACE FUNCTION public.pg_prewarm(regclass, mode text DEFAULT 'buffer'::text, fork text DEFAULT 'main'::text, first_block bigint DEFAULT NULL::bigint, last_block bigint DEFAULT NULL::bigint)+
+  RETURNS bigint                                                                                                                                                                                          +
+  LANGUAGE c                                                                                                                                                                                              +
+  PARALLEL SAFE                                                                                                                                                                                           +
+ AS '$libdir/pg_prewarm', $function$pg_prewarm$function$                                                                                                                                                  +
+ 
+(1 row)
+
+ALTER EXTENSION pg_prewarm UPDATE;
+ALTER EXTENSION
+\dx+ pg_prewarm
+           Objects in extension "pg_prewarm"
+                  Object description                   
+-------------------------------------------------------
+ function autoprewarm_dump_now()
+ function autoprewarm_start_worker()
+ function pg_prewarm(regclass,text,text,bigint,bigint)
+(3 rows)
+
+\df
+                                                                                                     List of functions
+ Schema |           Name           | Result data type |                                                                     Argument data types                                                                     | Type 
+--------+--------------------------+------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------+------
+ public | autoprewarm_dump_now     | bigint           |                                                                                                                                                             | func
+ public | autoprewarm_start_worker | void             |                                                                                                                                                             | func
+ public | pg_prewarm               | bigint           | regclass, mode text DEFAULT 'buffer'::text, fork text DEFAULT 'main'::text, first_block bigint DEFAULT NULL::bigint, last_block bigint DEFAULT NULL::bigint | func
+(3 rows)
+
+SELECT pg_prewarm('t') > 0 AS a, pg_prewarm('t', 'read') > 0 AS b, pg_prewarm('t', 'prefetch', 'main', 0, 1),
+       pg_prewarm('t'::regclass, 'buffer', 'main', 2, 2);
+ a | b | pg_prewarm | pg_prewarm 
+---+---+------------+------------
+ t | t |          2 |          1
+(1 row)
+
+SELECT pg_prewarm('t', 'bad');
+ERROR:  invalid prewarm type
+HINT:  Valid prewarm types are "prefetch", "read", and "buffer".
+SELECT pg_prewarm('t', NULL);
+ERROR:  prewarm type cannot be null
+SELECT pg_prewarm(NULL);
+ERROR:  relation cannot be null
+SELECT pg_prewarm('t', 'buffer', 'bad');
+ERROR:  invalid fork name
+HINT:  Valid fork names are "main", "fsm", "vm", and "init".
+SELECT library_name FROM (SELECT file_name AS library_name FROM pg_get_loaded_modules()) m WHERE library_name LIKE 'pg_prewarm%';
+ library_name  
+---------------
+ pg_prewarm.so
+(1 row)
+
+DROP EXTENSION pg_prewarm;
+DROP EXTENSION
+\df
+                       List of functions
+ Schema | Name | Result data type | Argument data types | Type 
+--------+------+------------------+---------------------+------
+(0 rows)
+
+DROP TABLE t;
+DROP TABLE

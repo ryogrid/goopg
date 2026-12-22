@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // ValidationError is returned by Variable.Set/canonicalize(From) when a
@@ -192,6 +193,9 @@ type Variable struct {
 	// enums). Keys are lower case.
 	EnumHidden map[string]string
 	CheckFn    func(string) error // optional validation of the canonical value, every type
+	// ShortDesc is DefineCustom*Variable's short_desc. The built-in variables'
+	// texts are in pg_settings_meta_gen.go.
+	ShortDesc string
 }
 
 // canonicalize normalises an incoming string value into the form we
@@ -575,15 +579,22 @@ func NewVariable(spec Variable) *Variable {
 type Registry struct {
 	vars     map[string]*Variable
 	onChange map[string]func(value string) // M0054-0006e-followup
+
+	// See modules.go.
+	moduleVars    map[string]moduleVar
+	sharedModules []string
+	placeholders  atomic.Pointer[map[string]*Variable]
 }
 
 // NewRegistry returns an empty registry. Most callers want
 // BuildDefaultRegistry instead.
 func NewRegistry() *Registry {
-	return &Registry{
+	r := &Registry{
 		vars:     map[string]*Variable{},
 		onChange: map[string]func(value string){},
 	}
+	r.defineModules()
+	return r
 }
 
 // OnChange registers a process-global callback fired whenever a
@@ -666,7 +677,8 @@ func (r *Registry) getLower(lname string) (*Variable, bool) {
 func (r *Registry) Set(name, value string, source Source) error {
 	v, ok := r.Get(name)
 	if !ok {
-		return fmt.Errorf("unrecognized configuration parameter %q", name)
+		_, err := r.setCustomGlobal(name, value, source)
+		return err
 	}
 	return v.Set(value, source)
 }
@@ -693,6 +705,9 @@ func (r *Registry) ApplyConfigEntries(entries []ConfigEntry) error {
 			// A custom (dotted) name is a placeholder upstream — e.g. one
 			// ALTER SYSTEM wrote for an extension — not a startup failure.
 			if isCustomGUCName(e.Name) {
+				if _, err := r.setCustomGlobal(e.Name, e.Value, SourceConfigFile); err != nil {
+					errs = append(errs, fmt.Sprintf("%s:%d: %v", e.SourceFile, e.SourceLine, err))
+				}
 				continue
 			}
 			errs = append(errs, fmt.Sprintf("%s:%d: unknown parameter %q", e.SourceFile, e.SourceLine, e.Name))
@@ -763,11 +778,18 @@ func (r *Registry) ApplyReloadEntries(entries []ConfigEntry) ReloadResult {
 			res.Changed = append(res.Changed, v.Name)
 		}
 	}
+	res.Changed = append(res.Changed, r.reloadPlaceholders(present)...)
 	for _, e := range entries {
 		v, ok := r.Get(e.Name)
 		if !ok {
 			if isCustomGUCName(e.Name) {
-				continue // a placeholder upstream, not an error
+				changed, err := r.setCustomGlobal(e.Name, e.Value, SourceConfigFile)
+				if err != nil {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("%s:%d: %v", e.SourceFile, e.SourceLine, err))
+				} else if changed {
+					res.Changed = append(res.Changed, e.Name)
+				}
+				continue
 			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("%s:%d: unrecognized configuration parameter %q", e.SourceFile, e.SourceLine, e.Name))
 			continue

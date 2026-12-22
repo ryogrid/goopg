@@ -144,7 +144,8 @@ func (p *parser) parseCreateFunctionTail(pos int, orReplace bool) (Stmt, error) 
 			if p.cur().Kind == TokenSymbol && p.cur().Value == "," {
 				p.advance() // consume ","
 				if p.cur().Kind == TokenStringLit {
-					p.advance() // consume second body string
+					stmt.LinkSymbol = p.cur().Value
+					p.advance()
 				}
 				sawTwoItemAs = true
 			}

@@ -32,6 +32,11 @@ var builtinSRFSpecs = map[string]builtinSRFSpec{
 	// RETURNS SETOF record (datetime.c). psql's timezone completion calls
 	// it in FROM. M0095-0004d1.
 	"pg_timezone_names": {minArgs: 0, maxArgs: 0},
+
+	"pg_get_loaded_modules":           {minArgs: 0, maxArgs: 0},
+	"pg_available_extensions":         {minArgs: 0, maxArgs: 0},
+	"pg_available_extension_versions": {minArgs: 0, maxArgs: 0},
+	"pg_extension_update_paths":       {minArgs: 1, maxArgs: 1},
 }
 
 // IsBuiltinSRF reports whether name is planned as a BuiltinSRFScan.

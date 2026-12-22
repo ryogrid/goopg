@@ -14,8 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw"
-	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/initdb"
 	"github.com/goopg/goopg/internal/libpq/client"
 	"github.com/goopg/goopg/internal/testutil/pgcluster"
@@ -415,7 +413,6 @@ func startFdwCluster(t *testing.T) (addr string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	executor.SetCFunctionsForTest(map[string]func(*executor.Context, []executor.Datum) (executor.Datum, error){"validator": postgresfdw.Validator})
 	srv := New(Config{
 		Address: "127.0.0.1:0", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		AcceptDeadline: 25 * time.Millisecond, HandshakeTimeout: 2 * time.Second,
@@ -430,7 +427,6 @@ func startFdwCluster(t *testing.T) (addr string) {
 		cancel()
 		<-done
 		_ = rt.Close()
-		executor.SetCFunctionsForTest(nil)
 	})
 	addr = srv.Addr().String()
 	l := connectLocal(t, addr)

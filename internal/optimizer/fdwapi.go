@@ -151,17 +151,11 @@ func ServerRoutine(im *catalog.InMemory, srv *catalog.ForeignServer) (FdwPlanRou
 		return nil, &PlanError{Code: "55000", Message: fmt.Sprintf("foreign-data wrapper \"%s\" has no handler", w.Name)}
 	}
 	if fn := im.Routines().InDB(srv.DBOid).LookupByOID(w.HandlerOID); fn != nil {
-		if r, ok := fdw.Lookup(handlerSymbol(fn)).(FdwPlanRoutine); ok {
+		if r, ok := fdw.Lookup(fn.Probin, fn.Symbol()).(FdwPlanRoutine); ok {
 			return r, nil
 		}
 	}
 	return nil, &PlanError{Code: "XX000", Message: fmt.Sprintf("foreign-data wrapper handler function %d did not return an FdwRoutine struct", w.HandlerOID)}
-}
-
-// handlerSymbol is the library and link symbol of a C function. AS with one
-// item means that the symbol is the function's name.
-func handlerSymbol(fn *catalog.Routine) (library, symbol string) {
-	return fn.Body, fn.Name
 }
 
 // AddPath is add_path.

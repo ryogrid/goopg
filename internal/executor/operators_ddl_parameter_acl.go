@@ -1,12 +1,11 @@
 package executor
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // parameterACLAllPrivs is the expansion of GRANT ALL [PRIVILEGES] ON
@@ -39,10 +38,8 @@ func normalizeParameterPriv(priv string) []string {
 // brand-new pg_parameter_acl entry may only be minted for a name that is
 // either a real (compiled-in) GUC or syntactically a valid custom/extension
 // GUC name (config.IsCustomGUCName — two or more dot-separated simple
-// identifiers). Real PostgreSQL additionally rejects a custom name that
-// collides with a currently loaded extension's reserved namespace prefix
-// (reserved_class_prefix); goopg does not track loaded-extension GUC
-// namespaces, so that half is not ported (see deferral ledger). A single-part
+// identifiers) outside the reserved prefixes of the loaded libraries. A
+// single-part
 // unrecognized name raises 42704 (undefined_object, matching
 // assignable_custom_variable_name's "no separator" branch); a dotted name
 // that fails the custom-name syntax check raises 42602 (invalid_name,
@@ -54,17 +51,14 @@ func (o *ddlOp) checkParameterACLName(name string) error {
 			return nil
 		}
 	}
-	if misc.IsCustomGUCName(name) {
-		return nil
+	check := o.ctx.CheckSettingName
+	if check == nil {
+		check = misc.CheckCustomName
 	}
-	if strings.Contains(name, ".") {
-		return &ExecError{
-			Code:    "42602",
-			Message: fmt.Sprintf("invalid configuration parameter name %q", name),
-			Detail:  "Custom parameter names must be two or more simple identifiers separated by dots.",
-		}
+	if err := check(name); err != nil {
+		return execErrorFromGUCError(0, err)
 	}
-	return &ExecError{Code: "42704", Message: fmt.Sprintf("unrecognized configuration parameter %q", name)}
+	return nil
 }
 
 // execParameterACLChange applies a GRANT/REVOKE … ON PARAMETER … to the

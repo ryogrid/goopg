@@ -67,42 +67,6 @@ var VirtualSpecLockRowsFunc func() [][]string
 // built in this package; the executor owns the live counters.
 var UserTableTriggerStatsFunc func(oid uint32) (dead, mod, ins string)
 
-// AvailableExtensionsFunc is set by the executor to the extensions goopg
-// ships (its CREATE EXTENSION registry): name, default_version, comment per
-// row, the control-file fields pg_available_extensions shows. M0149-0039.
-var AvailableExtensionsFunc func() [][3]string
-
-// availableExtensionRows builds pg_available_extensions for a connection to
-// dbOid (0 = the default database): each shipped extension, sorted by name,
-// with installed_version set when that database has it installed.
-func (c *InMemory) availableExtensionRows(dbOid uint32) [][]string {
-	if AvailableExtensionsFunc == nil {
-		return nil
-	}
-	exts := AvailableExtensionsFunc()
-	sort.Slice(exts, func(i, j int) bool { return exts[i][0] < exts[j][0] })
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	db := "postgres"
-	if ns := NamespaceDBOid(dbOid); ns != DefaultDBOid {
-		for name, oid := range c.databaseOid {
-			if NamespaceDBOid(oid) == ns {
-				db = name
-				break
-			}
-		}
-	}
-	out := make([][]string, 0, len(exts))
-	for _, e := range exts {
-		installed := VirtualNull
-		if row := c.extensionForDBLocked(e[0], db); row != nil {
-			installed = row.version
-		}
-		out = append(out, []string{e[0], e[1], installed, e[2]})
-	}
-	return out
-}
-
 // UserTableVacuumCountFunc is optionally set by the executor to supply
 // pg_stat_*_tables.vacuum_count (pg_stat_get_vacuum_count): the count VACUUM
 // writes into the shared table entry at once (pgstat_report_vacuum), visible
@@ -2819,17 +2783,6 @@ type Catalog interface {
 	RegisterSchema(name string, dbOid ...uint32)
 	// UnregisterSchema removes a schema from the registry. M0097-drop_if_exists.
 	UnregisterSchema(name string, dbOid ...uint32)
-	// CreateExtension records a CREATE EXTENSION install in the runtime
-	// pg_extension registry. schema is the install namespace name (defaulted by
-	// the caller), version the extension version string. When the extension
-	// already exists in the same database scope it returns (false, nil) if
-	// ifNotExists is set, else an error; created reports whether a row was
-	// actually installed so the caller can skip the heap journal + emit the
-	// "already exists, skipping" NOTICE on the no-op path. database scopes the
-	// install to the connecting database (pg_extension is per-database in
-	// PostgreSQL); empty means visible everywhere.
-	// M0110-0003 (amcheck SQL surface); per-db + created flag M0119-0006bs.
-	CreateExtension(name, schema, version, database string, ifNotExists bool) (bool, error)
 	// CreateTablespace records a CREATE TABLESPACE in the runtime tablespace
 	// registry and returns the freshly allocated OID (used by the executor to
 	// create the in-place pg_tblspc/<oid> directory). An existing name returns a
@@ -3773,15 +3726,10 @@ type inMemoryState struct {
 	// Populated by RegisterStatistics; read by pg_statistic_ext VirtualRows. M0097-0023.
 	statisticsObjs map[string]*StatisticsObject
 
-	// extensions tracks CREATE EXTENSION installs (e.g. amcheck), keyed by
-	// database scope + "\x00" + lowercase extension name — pg_extension is a
-	// per-database catalog, so the same extname installed in two databases
-	// holds two rows (upstream: pg_extension_name_index constrains within one
-	// database only). The empty database scope ("") marks legacy/direct-call
-	// inserts visible in every database. Backs the pg_extension virtual
-	// catalog read by pg_amcheck's "is amcheck installed?" probe.
-	// M0110-0003; per-db keying M0119-0006bs.
-	extensions map[string]*extensionRow
+	// extensions and extensionMembers are pg_extension and the 'e' rows of
+	// pg_depend (extensions.go).
+	extensions       map[extensionKey]*Extension
+	extensionMembers map[extensionMemberKey]uint32
 
 	// tablespaces tracks CREATE TABLESPACE in-place tablespaces, keyed by
 	// lowercase tablespace name. The bootstrap pg_default/pg_global tablespaces
@@ -3850,26 +3798,6 @@ type inMemoryState struct {
 type PgClassRowMark struct {
 	XID                  uint32
 	ConflictsWithInplace bool
-}
-
-// extensionRow is one runtime CREATE EXTENSION record backing pg_extension.
-// The install namespace is stored by name and resolved to an OID at read time
-// (in pg_extension's VirtualRows), so it stays consistent if the schema set
-// changes. M0110-0003.
-//
-// database records the name of the database the extension was created in. In
-// PostgreSQL pg_extension is a per-database catalog, so an extension installed
-// in one database is invisible in every other. goopg shares a single in-memory
-// catalog across all databases, so this field is the scope marker used to
-// filter pg_extension rows per connecting database (see ExtensionRowsForDB).
-// Empty means "visible in every database" (legacy/direct-call inserts).
-// M0110-0003 (AC-002 gap #7c).
-type extensionRow struct {
-	oid      uint32
-	name     string
-	schema   string
-	version  string
-	database string
 }
 
 // tablespaceRow is one runtime CREATE TABLESPACE record (in-place tablespaces
@@ -5044,7 +4972,8 @@ func NewInMemory() *InMemory {
 		defaultACLGlobal:   make(map[uint32]bool),
 		comments:           defaultInitdbComments(),
 		statisticsObjs:     make(map[string]*StatisticsObject),
-		extensions:         make(map[string]*extensionRow),
+		extensions:         make(map[extensionKey]*Extension),
+		extensionMembers:   make(map[extensionMemberKey]uint32),
 		tablespaces:        make(map[string]*tablespaceRow),
 	})
 	// One OID counter for routines, relations and types (GetNewObjectId).
@@ -6749,6 +6678,7 @@ func (c *InMemory) CreateDatabase(name string, owner uint32) (uint32, error) {
 	c.databases[name] = true
 	c.databaseOwner[name] = owner
 	c.databaseOid[name] = oid
+	c.copyBuiltinExtensionsLocked(name)
 	return oid, nil
 }
 
@@ -6776,19 +6706,12 @@ func (c *InMemory) DropDatabase(name string) error {
 			c.routines.DropAllInDB(db)
 		}
 	}
+	c.dropDatabaseExtensionsLocked(name, NamespaceDBOid(c.databaseOid[name]))
 	delete(c.databases, name)
 	delete(c.databaseConnLimit, name)
 	delete(c.databaseEncoding, name)
 	delete(c.databaseOwner, name)
 	delete(c.databaseOid, name)
-	// Purge extension rows scoped to the dropped database — otherwise a
-	// recreated same-name database inherits phantom installs (pg_extension
-	// shows them and CREATE EXTENSION conflicts 42710). M0119-0006bs.
-	for k, e := range c.extensions {
-		if e.database == name {
-			delete(c.extensions, k)
-		}
-	}
 	return nil
 }
 
@@ -6825,15 +6748,7 @@ func (c *InMemory) RenameDatabase(oldName, newName string) bool {
 		delete(c.databaseOid, oldName)
 		c.databaseOid[newName] = v
 	}
-	// Re-key extension rows scoped to the renamed database so the installs
-	// follow the database (pg_extension is per-database). M0119-0006bs.
-	for k, e := range c.extensions {
-		if e.database == oldName {
-			delete(c.extensions, k)
-			e.database = newName
-			c.extensions[extensionRegistryKey(newName, strings.ToLower(e.name))] = e
-		}
-	}
+	c.renameDatabaseExtensionsLocked(oldName, newName)
 	return true
 }
 
@@ -11111,7 +11026,6 @@ func (c *InMemory) registerSystemTables() {
 	pgAvailExt.VirtualRowsForDB = c.availableExtensionRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_available_extensions"] = pgAvailExt
 
-	// pg_available_extension_versions — 0 rows is fine.
 	pgAvailExtVer := &Table{
 		Schema: "pg_catalog", Name: "pg_available_extension_versions", Virtual: true,
 		Columns: []Column{
@@ -11127,7 +11041,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3392,
 	}
-	pgAvailExtVer.VirtualRows = func() [][]string { return nil }
+	pgAvailExtVer.VirtualRows = func() [][]string { return c.availableExtensionVersionRows(0) }
+	pgAvailExtVer.VirtualRowsForDB = c.availableExtensionVersionRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_available_extension_versions"] = pgAvailExtVer
 
 	// pg_backend_memory_contexts — needs a row with level=1.
@@ -15767,131 +15682,6 @@ func (c *InMemory) DropCastDuringRecovery(source, target string) {
 	delete(c.casts, castKey(source, target))
 }
 
-// CreateExtension records a CREATE EXTENSION install in the runtime
-// pg_extension registry. Called from the executor's execCreateExtension after
-// it has validated the extension name and resolved the default version/schema.
-// M0110-0003.
-func (c *InMemory) CreateExtension(name, schema, version, database string, ifNotExists bool) (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	lc := strings.ToLower(name)
-	// Per-database uniqueness (pg_extension_name_index constrains within one
-	// database): a same-named row conflicts iff its scope overlaps the
-	// install scope — an unscoped row is visible in every database, and an
-	// unscoped install would collide with every database's row.
-	for _, e := range c.extensions {
-		if strings.ToLower(e.name) == lc && (e.database == "" || database == "" || e.database == database) {
-			if ifNotExists {
-				return false, nil
-			}
-			return false, fmt.Errorf("extension %q already exists", name)
-		}
-	}
-	if schema == "" {
-		schema = "public"
-	}
-	c.nextOID++
-	c.extensions[extensionRegistryKey(database, lc)] = &extensionRow{
-		oid:      c.nextOID,
-		name:     name,
-		schema:   schema,
-		version:  version,
-		database: database,
-	}
-	return true, nil
-}
-
-// extensionRegistryKey builds the c.extensions map key for (database, lcname).
-// M0119-0006bs.
-func extensionRegistryKey(database, lcname string) string {
-	return database + "\x00" + lcname
-}
-
-// extensionForDBLocked resolves the registry row for name visible in database
-// scope `database`: the exact-scope row, else the unscoped row, else — when
-// database == "" — the first same-named row (matching extensionRowsLocked's
-// "empty filter shows all" convention for embedded/test callers). Must hold
-// c.mu (R or W). M0119-0006bs.
-func (c *InMemory) extensionForDBLocked(name, database string) *extensionRow {
-	lc := strings.ToLower(name)
-	if e, ok := c.extensions[extensionRegistryKey(database, lc)]; ok {
-		return e
-	}
-	if e, ok := c.extensions[extensionRegistryKey("", lc)]; ok {
-		return e
-	}
-	if database == "" {
-		for _, e := range c.extensions {
-			if strings.ToLower(e.name) == lc {
-				return e
-			}
-		}
-	}
-	return nil
-}
-
-// DropExtension removes a runtime pg_extension entry (DROP EXTENSION),
-// scoped to database — upstream drops only the current database's
-// pg_extension row. An unscoped row (database == "") visible in `database`
-// is removed as well. Returns the removed row's OID and scope so the caller
-// can stamp xmax on the heap that holds it. The caller (execDropCompat) has
-// already validated the extension exists in this database.
-// M0119-0006bs: per-database scoping.
-func (c *InMemory) DropExtension(name, database string) (uint32, string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	lc := strings.ToLower(name)
-	key := extensionRegistryKey(database, lc)
-	if _, ok := c.extensions[key]; !ok {
-		key = extensionRegistryKey("", lc)
-		if _, ok := c.extensions[key]; !ok {
-			return 0, "", false
-		}
-	}
-	e := c.extensions[key]
-	delete(c.extensions, key)
-	return e.oid, e.database, true
-}
-
-// CreateExtensionDuringRecovery re-registers an extension at startup from the
-// pg_extension heap (M0130-S3). Unlike CreateExtension (which mints a new OID
-// via nextOID++), this records the pg_extension-derived OID verbatim so the
-// reloaded extensions match their on-disk OIDs.
-func (c *InMemory) CreateExtensionDuringRecovery(name, schema, version, database string, oid uint32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	lc := strings.ToLower(name)
-	key := extensionRegistryKey(database, lc)
-	if _, ok := c.extensions[key]; ok {
-		return // already registered for this database scope
-	}
-	c.extensions[key] = &extensionRow{
-		oid:      oid,
-		name:     name,
-		schema:   schema,
-		version:  version,
-		database: database,
-	}
-	if oid >= c.nextOID {
-		c.nextOID = oid + 1
-	}
-}
-
-// ExtensionOID returns the runtime pg_extension OID for the named extension
-// installed in database scope `database`, or 0 if no extension by that name is
-// installed there. Used by COMMENT ON EXTENSION to key the pg_description row
-// on the extension's catalog OID (classoid 3079) so pg_dump's dumpExtension
-// can re-emit the comment. DU-002 slice 388. M0119-0006bs: database scopes the
-// lookup (pg_extension is per-database); "" resolves any same-named row.
-func (c *InMemory) ExtensionOID(name, database string) uint32 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if e := c.extensionForDBLocked(name, database); e != nil {
-		return e.oid
-	}
-	return 0
-}
-
 // CreateCollation records a CREATE COLLATION in the runtime pg_collation
 // registry so pg_dump's getCollations / dumpCollation re-emit it. `schema` is
 // the (already-resolved) schema name the collation lives in; an unknown schema
@@ -17944,6 +17734,7 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 	}
 
 	rows = append(rows, c.foreignDependRowsLocked(dbOid)...)
+	rows = append(rows, c.extensionDependRowsLocked(dbOid)...)
 
 	// CREATE OPERATOR: makeOperatorDependencies (pg_operator.c) records a
 	// NORMAL ('n') dependency from the operator onto its namespace, left/
@@ -17992,10 +17783,8 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 				return TypeNameToOID(r.ReturnType.Name)
 			}
 		}
-		if bp, ok := LookupBuiltinProcByOID(funcOID); ok {
-			return TypeNameToOID(bp.RetType)
-		}
-		return 0
+		oid, _ := ProcResultType(funcOID)
+		return oid
 	}
 	for _, op := range c.userOperators {
 		addOperatorDep(op.OID, 2615, op.NamespaceOIDOrDefault()) // pg_namespace
@@ -18512,50 +18301,6 @@ func (c *InMemory) LookupTablespaceOID(name string) (uint32, bool) {
 		return 0, false
 	}
 	return ts.oid, true
-}
-
-// ExtensionRowsForDB returns the pg_extension virtual rows visible to a
-// connection bound to database `db`. Because goopg shares one in-memory catalog
-// across all databases, this filters the runtime extension registry to rows
-// scoped to `db` (plus any unscoped legacy rows), mirroring PostgreSQL's
-// per-database pg_extension catalog. An empty `db` returns every row (no
-// connection context — e.g. embedded/test callers). M0110-0003 (AC-002 gap #7c).
-func (c *InMemory) ExtensionRowsForDB(db string) [][]string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.extensionRowsLocked(db)
-}
-
-// extensionRowsLocked builds the pg_extension virtual rows, optionally filtered
-// to the rows visible in database `dbFilter`. An empty `dbFilter` includes every
-// row; otherwise a row is included when it was created in `dbFilter` or carries
-// no database scope (legacy/direct-call inserts). Must hold c.mu (R or W).
-// M0110-0003 (AC-002 gap #7c).
-func (c *InMemory) extensionRowsLocked(dbFilter string) [][]string {
-	rows := make([]*extensionRow, 0, len(c.extensions))
-	for _, e := range c.extensions {
-		if dbFilter != "" && e.database != "" && e.database != dbFilter {
-			continue
-		}
-		rows = append(rows, e)
-	}
-	// Sort by OID for deterministic output.
-	sort.Slice(rows, func(i, j int) bool { return rows[i].oid < rows[j].oid })
-	out := make([][]string, 0, len(rows))
-	for _, e := range rows {
-		nsOID := c.schemaOIDAnyLocked(e.schema)
-		out = append(out, []string{
-			strconv.Itoa(int(e.oid)), // oid
-			e.name,                   // extname
-			"10",                     // extowner (bootstrap superuser)
-			strconv.Itoa(int(nsOID)), // extnamespace
-			"f",                      // extrelocatable
-			e.version,                // extversion
-			"",                       // extconfig: NULL
-			"",                       // extcondition: NULL
-		})
-	}
-	return out
 }
 
 // allSchemasLocked returns the (name, oid) pairs of the schemas dbOid's

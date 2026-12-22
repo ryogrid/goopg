@@ -7565,9 +7565,21 @@ func relationFileNodeForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileN
 // relkind is the one pg_class shows, so the functions agree with
 // pg_class.relfilenode. A temporary relation is no exception: PG reports its
 // filenode too.
-func relationStorageForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileNode, bool) {
+//
+// dbOid is the session's database; without it, or when the relation is not
+// registered there, the default database is searched.
+func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (storage.RelFileNode, bool) {
 	if oid == 0 { // InvalidOid has no pg_class row
 		return storage.RelFileNode{}, false
+	}
+	if len(dbOid) > 0 && oid >= catalog.FirstUserOID {
+		db := catalog.NamespaceDBOid(dbOid[0])
+		if tbl, ok := cat.LookupTableByOID(oid, db); ok {
+			return cat.RelFileNode(tbl), catalog.RelkindHasStorage(catalog.TableRelkind(tbl))
+		}
+		if idx, ok := cat.LookupIndexByOID(oid, db); ok {
+			return cat.IndexRelFileNode(idx), catalog.RelkindHasStorage(cat.IndexRelkind(idx))
+		}
 	}
 	// A system relation's seeded pg_class row is the authority on its
 	// storage: goopg's catalog models system views and shared catalogs as
@@ -7621,7 +7633,7 @@ func evalPgRelationFilenode(x *optimizer.FuncCall, slot SlotView, ctx *Context) 
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationStorageForOID(cat, oid)
+	rel, ok := relationStorageForOID(cat, oid, ctx.CurrentDatabaseOid)
 	if !ok {
 		if rel, ok = seedRelationStorage(ctx, oid); !ok {
 			return NullDatum, nil
@@ -7650,7 +7662,7 @@ func evalPgRelationFilepath(x *optimizer.FuncCall, slot SlotView, ctx *Context) 
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationStorageForOID(cat, oid)
+	rel, ok := relationStorageForOID(cat, oid, ctx.CurrentDatabaseOid)
 	if !ok {
 		if rel, ok = seedRelationStorage(ctx, oid); !ok {
 			return NullDatum, nil
@@ -14713,10 +14725,6 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "pg_relation_filenode":
 		return evalPgRelationFilenode(x, slot, ctx)
-
-	case "pg_prewarm":
-		// contrib/pg_prewarm (M0149-0029).
-		return evalPgPrewarm(x, slot, ctx)
 
 	case "injection_points_attach", "injection_points_detach", "injection_points_wakeup":
 		// src/test/modules/injection_points (M0149-0079a).
@@ -22506,57 +22514,42 @@ func buildFunctionDef(r *catalog.Routine) string {
 	sb.WriteString(r.Language)
 	sb.WriteByte('\n')
 
-	// Volatility modifiers (STABLE, IMMUTABLE — VOLATILE is the default, omitted)
+	// The attributes share one line.
+	attrs := ""
 	switch r.Volatile {
 	case "s":
-		sb.WriteString(" STABLE\n")
+		attrs += " STABLE"
 	case "i":
-		sb.WriteString(" IMMUTABLE\n")
+		attrs += " IMMUTABLE"
 	}
-
-	// STRICT
-	if r.Strict {
-		sb.WriteString(" STRICT\n")
-	}
-
-	// LEAKPROOF
-	if r.Leakproof {
-		sb.WriteString(" LEAKPROOF\n")
-	}
-
-	// SECURITY DEFINER
-	if r.SecurityDefiner {
-		sb.WriteString(" SECURITY DEFINER\n")
-	}
-
-	// PARALLEL SAFE / RESTRICTED (UNSAFE is the default, omitted — matches PG's deparser)
 	switch r.Parallel {
 	case "s":
-		sb.WriteString(" PARALLEL SAFE\n")
+		attrs += " PARALLEL SAFE"
 	case "r":
-		sb.WriteString(" PARALLEL RESTRICTED\n")
+		attrs += " PARALLEL RESTRICTED"
 	}
-
-	// COST — emitted only when non-default, matching pg_get_functiondef
-	// (ruleutils.c): default is 1 for internal/C, 100 otherwise.
-	if r.Cost != "" {
-		defaultCost := "100"
-		switch strings.ToLower(r.Language) {
-		case "internal", "c":
-			defaultCost = "1"
-		}
-		if r.Cost != defaultCost {
-			sb.WriteString(" COST ")
-			sb.WriteString(r.Cost)
-			sb.WriteByte('\n')
-		}
+	if r.Strict {
+		attrs += " STRICT"
 	}
-
-	// ROWS — set-returning functions only; omitted at the 1000 default.
+	if r.SecurityDefiner {
+		attrs += " SECURITY DEFINER"
+	}
+	if r.Leakproof {
+		attrs += " LEAKPROOF"
+	}
+	defaultCost := "100"
+	switch strings.ToLower(r.Language) {
+	case "internal", "c":
+		defaultCost = "1"
+	}
+	if r.Cost != "" && r.Cost != defaultCost {
+		attrs += " COST " + r.Cost
+	}
 	if r.ReturnsSet && r.Rows != "" && r.Rows != "0" && r.Rows != "1000" {
-		sb.WriteString(" ROWS ")
-		sb.WriteString(r.Rows)
-		sb.WriteByte('\n')
+		attrs += " ROWS " + r.Rows
+	}
+	if attrs != "" {
+		sb.WriteString(attrs + "\n")
 	}
 
 	// Body
@@ -22599,7 +22592,11 @@ func buildFunctionDef(r *catalog.Routine) string {
 		sb.WriteString("$procedure$\n")
 	} else {
 		// Function body: inline $function$...$function$ format
-		sb.WriteString("AS $function$")
+		sb.WriteString("AS ")
+		if r.Probin != "" {
+			sb.WriteString("'" + strings.ReplaceAll(r.Probin, "'", "''") + "', ")
+		}
+		sb.WriteString("$function$")
 		sb.WriteString(body)
 		sb.WriteString("$function$\n")
 	}

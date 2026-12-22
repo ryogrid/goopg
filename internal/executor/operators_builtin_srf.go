@@ -34,6 +34,11 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_logical_slot_peek_changes":        pgLogicalSlotPeekChanges,
 
 	"pg_timezone_names": pgTimezoneNames,
+
+	"pg_get_loaded_modules":           pgGetLoadedModules,
+	"pg_available_extensions":         pgAvailableExtensions,
+	"pg_available_extension_versions": pgAvailableExtensionVersions,
+	"pg_extension_update_paths":       pgExtensionUpdatePaths,
 }
 
 // pgTimezoneNames is datetime.c pg_timezone_names(): every zone of the tz

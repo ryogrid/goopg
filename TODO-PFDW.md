@@ -64,11 +64,11 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P5 — Connections (design 04 §2–3)
 
-- [ ] P5-1 `postgres_fdw_validator` and option handling
-- [ ] P5-2 Connection cache, remote session setup, password checks
-- [ ] P5-3 Remote commit/abort/savepoints, cleanup limits, cancel
-- [ ] P5-4 Invalidation by fingerprint
-- [ ] P5-5 `postgres_fdw_get_connections`, `_disconnect`, `_disconnect_all`
+- [x] P5-1 `postgres_fdw_validator` and option handling
+- [x] P5-2 Connection cache, remote session setup, password checks
+- [x] P5-3 Remote commit/abort/savepoints, cleanup limits, cancel
+- [x] P5-4 Invalidation by fingerprint
+- [x] P5-5 `postgres_fdw_get_connections`, `_disconnect`, `_disconnect_all`
 
 ## P6 — Expressions (design 07)
 
@@ -79,10 +79,10 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P7 — Foreign scan (design 05 §2–3, 06 §2)
 
-- [ ] P7a-1 Plan/exec interfaces, `FdwEnv`, `ForeignScan` node, all type switches, guard test
-- [ ] P7a-2 Finalize pass for leaves the join search does not see
-- [ ] P7a-3 Cursor-based execution, rescan, parameters, value conversion
-- [ ] P7a-4 EXPLAIN
+- [x] P7a-1 Plan/exec interfaces, `FdwEnv`, `ForeignScan` node, all type switches, guard test
+- [x] P7a-2 Finalize pass for leaves the join search does not see
+- [~] P7a-3 Cursor-based execution, rescan, parameters, value conversion
+- [~] P7a-4 EXPLAIN
 - [ ] P7b-1 WHERE pushdown, relation size, costs
 - [ ] P7b-2 Expression corpus diff against the oracle
 - [ ] P7c-1 Sorted paths, row locks
@@ -122,8 +122,8 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 ## P12 — Remaining features
 
 - [ ] P12-1 Asynchronous append
-- [ ] P12-2 SCRAM pass-through
-- [ ] P12-3 Wait events
+- [x] P12-2 SCRAM pass-through
+- [x] P12-3 Wait events
 
 ## P13 — Conformance and hand-over
 

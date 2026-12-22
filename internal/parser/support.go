@@ -2593,6 +2593,7 @@ type fnAttrs struct {
 	errPos      int
 	language        string
 	body            string
+	linkSymbol      string
 	hasBody         bool
 	beginAtomic     bool
 	isReturnForm    bool
@@ -2669,7 +2670,7 @@ func mustFnAttrs(v any) *fnAttrs {
 
 // applyFnAttrs copies the accumulated attributes onto a CREATE FUNCTION.
 func applyFnAttrs(st *CreateFunctionStmt, a *fnAttrs) *CreateFunctionStmt {
-	st.Language, st.Body = a.language, a.body
+	st.Language, st.Body, st.LinkSymbol = a.language, a.body, a.linkSymbol
 	st.BeginAtomic, st.IsReturnForm = a.beginAtomic, a.isReturnForm
 	st.Strict, st.Volatile = a.strict, a.volatility
 	st.SecurityDefiner, st.Leakproof, st.Window = a.securityDefiner, a.leakproof, a.window
@@ -3843,17 +3844,30 @@ func rewriteIndirectionStars(l yyLexer, s *SelectStmt) error {
 // extOp is one CREATE EXTENSION option, applied in written order.
 type extOp func(*CreateExtensionStmt)
 
-func extSchema(name string) extOp {
+func extSchema(name string, pos int) extOp {
 	n := name
-	return func(e *CreateExtensionStmt) { e.Schema = n }
+	return func(e *CreateExtensionStmt) { e.once("schema", pos); e.Schema = n }
 }
 
-func extVersion(v string) extOp {
+func extVersion(v string, pos int) extOp {
 	s := v
-	return func(e *CreateExtensionStmt) { e.Version = s }
+	return func(e *CreateExtensionStmt) { e.once("version", pos); e.Version = s }
 }
 
-func extCascade() extOp { return func(e *CreateExtensionStmt) { e.Cascade = true } }
+func extCascade(pos int) extOp {
+	return func(e *CreateExtensionStmt) { e.once("cascade", pos); e.Cascade = true }
+}
+
+func newAlterExtensionStmt(pos int, name string, opts any) *AlterExtensionStmt {
+	s := &AlterExtensionStmt{pos: pos, Name: name}
+	applyExtOpts(&s.Options, opts)
+	return s
+}
+
+// extContents is ALTER EXTENSION ... ADD / DROP of a member.
+func extContents(pos int, name string, add bool, member Stmt) *AlterExtensionContentsStmt {
+	return &AlterExtensionContentsStmt{pos: pos, Name: name, Add: add, Member: member}
+}
 
 func applyExtOpts(st *CreateExtensionStmt, v any) {
 	for _, raw := range asAnySlice(v) {

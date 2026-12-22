@@ -31,18 +31,30 @@ func compareDropObjects(x, y *dropObject) int {
 }
 
 // planDrop is findDependentObjects for every root: what is to be deleted, in
-// that order, dependents first.
-func planDrop(roots []*dropObject) []dropTarget {
+// that order, dependents first. owner finds the extension an object belongs
+// to: it goes in the object's place, or the object cannot be a root.
+func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropTarget, error) {
 	type address struct{ class, oid uint32 }
-	seen := map[address]bool{}
+	seen := map[address]*dropObject{}
 	var list []dropTarget
+	var failure error
 	var visit func(obj, dependee *dropObject)
 	visit = func(obj, dependee *dropObject) {
 		a := address{obj.class, obj.oid}
-		if seen[a] {
+		if prior := seen[a]; prior != nil {
+			prior.auto = prior.auto || obj.auto
 			return
 		}
-		seen[a] = true
+		if ext := owner(obj); ext != nil && seen[address{ext.class, ext.oid}] == nil {
+			switch {
+			case dependee != nil:
+				visit(ext, dependee)
+			case !slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == ext.class && r.oid == ext.oid }) && failure == nil:
+				failure = requiredByExtension(obj.desc, strings.TrimPrefix(ext.desc, "extension "))
+			}
+			return
+		}
+		seen[a] = obj
 		if obj.deps != nil {
 			deps := obj.deps()
 			slices.SortStableFunc(deps, compareDropObjects)
@@ -55,7 +67,7 @@ func planDrop(roots []*dropObject) []dropTarget {
 	for _, r := range roots {
 		visit(r, nil)
 	}
-	return list
+	return list, failure
 }
 
 // dropReport is the list of reportDependentObjects: everything in list that is
@@ -90,7 +102,14 @@ func runDrop(list []dropTarget) error {
 func (o *ddlOp) performDeletions(roots []*dropObject, behavior parser.DropBehavior) error {
 	const maxReportedDeps = 100
 	cascade := behavior == parser.DropCascade
-	list := planDrop(roots)
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	list, err := planDrop(roots, func(obj *dropObject) *dropObject { return d.owningExtension(o, obj, behavior) })
+	if err != nil {
+		return err
+	}
 	lines := dropReport(list, roots, cascade)
 	total := len(lines)
 	if total > maxReportedDeps {
@@ -115,7 +134,20 @@ func (o *ddlOp) performDeletions(roots []*dropObject, behavior parser.DropBehavi
 	case total > 1:
 		o.ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", total), detail)
 	}
+	for _, t := range list {
+		d.dropMembership(t.obj.class, t.obj.oid)
+	}
 	return runDrop(list)
+}
+
+// dropMembership forgets that an object to be dropped belongs to an extension.
+func (d *foreignDDL) dropMembership(class, oid uint32) {
+	a := catalog.ObjectAddress{Class: class, OID: oid}
+	if d.im.ExtensionOf(d.dbOid, a) != 0 {
+		// The row goes with the object; failing to stamp it is no reason to
+		// keep the object.
+		_ = removeExtensionMember(d.ctx, d.im, a)
+	}
 }
 
 // forget removes the comment and the ACL of a dropped object.

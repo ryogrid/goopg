@@ -125,7 +125,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureObjects(&s.casts), captureObjects(&s.transforms),
 		captureObjects(&s.userOperators), captureObjects(&s.userOperatorFamilies), captureObjects(&s.userOperatorClasses),
 		captureValues(&s.tableRuleKinds), captureObjects(&s.statisticsObjs),
-		captureObjects(&s.extensions), captureObjects(&s.tablespaces),
+		captureObjects(&s.extensions), captureValues(&s.extensionMembers), captureObjects(&s.tablespaces),
 	}
 	for _, ns := range s.namespaces {
 		caps = append(caps, captureValues(&ns.schemas), captureValues(&ns.schemaOwners), captureValues(&ns.schemaHeapTIDs),

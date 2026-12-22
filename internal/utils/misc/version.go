@@ -19,3 +19,6 @@ const CatalogVersionNo = 202506291
 // names the per-tablespace version subdirectory created under pg_tblspc/<oid>
 // (see create_tablespace_directories in tablespace.c).
 var TablespaceVersionDirectory = "PG_" + MajorVersion + "_" + strconv.Itoa(CatalogVersionNo)
+
+// PGVersion is PG_VERSION of the PostgreSQL release goopg reimplements.
+const PGVersion = MajorVersion + ".3"

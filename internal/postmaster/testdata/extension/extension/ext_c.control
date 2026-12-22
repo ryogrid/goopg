@@ -1,0 +1,4 @@
+default_version = '1.0'
+relocatable = true
+requires = 'ext_a, ext_b'
+no_relocate = 'ext_a'

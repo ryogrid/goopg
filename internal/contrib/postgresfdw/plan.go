@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/fdw"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -165,6 +166,12 @@ func boundParams(ctx *executor.Context, cat catalog.Catalog) func(int) (rexpr.Pa
 
 // GetForeignRelSize is postgresGetForeignRelSize.
 func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
+	// PostgreSQL loads the library when it calls the handler.
+	if ctx, ok := c.Env.Session.(*executor.Context); ok {
+		if m, ok := extension.FindModule(moduleName); ok {
+			ctx.LoadLibrary(m)
+		}
+	}
 	p, err := newRelPrivate(c)
 	if err != nil {
 		return err

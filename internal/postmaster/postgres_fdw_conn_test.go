@@ -239,7 +239,7 @@ func startFdwServer(t *testing.T, setup func(*Server)) (addr string, cat *catalo
 		"conns1": func(ctx *executor.Context, _ []executor.Datum) (executor.Datum, error) {
 			return rowsText(postgresfdw.GetConnections(ctx, nil))
 		},
-		"disc": postgresfdw.Disconnect, "discall": postgresfdw.DisconnectAll, "validator": postgresfdw.Validator,
+		"disc": postgresfdw.Disconnect, "discall": postgresfdw.DisconnectAll,
 	})
 	addr, c, stop := startCopyExecServerWith(t, func(s *Server) {
 		s.cfg.Registry = misc.BuildDefaultRegistry()
@@ -251,22 +251,18 @@ func startFdwServer(t *testing.T, setup func(*Server)) (addr string, cat *catalo
 	t.Cleanup(func() { stop(); executor.SetCFunctionsForTest(nil) })
 	l := connectLocal(t, addr)
 	for _, f := range []string{"q(text)", "e(text)", "sl(text)", "app(text)", "i(text)", "w(text)", "conns()", "conns1()"} {
-		l.must("CREATE FUNCTION " + f + " RETURNS text LANGUAGE c AS 'postgres_fdw', 'x'")
+		l.must("CREATE FUNCTION " + f + " RETURNS text LANGUAGE c AS 'fdw_test', 'x'")
 	}
-	l.must("CREATE FUNCTION disc(text) RETURNS bool LANGUAGE c AS 'postgres_fdw', 'x'",
-		"CREATE FUNCTION discall() RETURNS bool LANGUAGE c AS 'postgres_fdw', 'x'")
+	l.must("CREATE FUNCTION disc(text) RETURNS bool LANGUAGE c AS 'fdw_test', 'x'",
+		"CREATE FUNCTION discall() RETURNS bool LANGUAGE c AS 'fdw_test', 'x'")
 	createPostgresFdw(l)
 	l.conn.Close()
 	return addr, c.(*catalog.InMemory)
 }
 
-// createPostgresFdw stands for CREATE EXTENSION postgres_fdw. The validator's Go
-// function is one of those startFdwServer sets.
 func createPostgresFdw(l *fdwLocal) {
 	l.t.Helper()
-	l.must("CREATE FUNCTION postgres_fdw_handler() RETURNS fdw_handler LANGUAGE c AS 'postgres_fdw', 'postgres_fdw_handler'",
-		"CREATE FUNCTION validator(text[], oid) RETURNS void LANGUAGE c AS 'postgres_fdw', 'x'",
-		"CREATE FOREIGN DATA WRAPPER postgres_fdw HANDLER postgres_fdw_handler VALIDATOR validator")
+	l.must("CREATE EXTENSION postgres_fdw")
 }
 
 // startFdwOracle prepares a cluster with the original postgres_fdw.

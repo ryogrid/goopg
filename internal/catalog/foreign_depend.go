@@ -74,7 +74,8 @@ func (c *InMemory) foreignDependRowsLocked(dbOid uint32) [][]string {
 	return rows
 }
 
-// foreignShDep is one pg_shdepend row of a wrapper, server or user mapping.
+// foreignShDep is one pg_shdepend row of a wrapper, server, user mapping or
+// extension.
 type foreignShDep struct {
 	db, class, obj, role uint32
 	depType              string // "o" or "a"
@@ -105,6 +106,9 @@ func (c *InMemory) foreignShDepsLocked() []foreignShDep {
 	}
 	for _, s := range c.foreignServers {
 		add(s.DBOid, depClassPgForeignServer, s.OID, foreignOwner(s.Owner), "server "+s.Name)
+	}
+	for _, e := range c.extensions {
+		add(NamespaceDBOid(c.databaseOid[e.Database]), classPgExtension, e.OID, foreignOwner(e.Owner), "extension "+e.Name)
 	}
 	for _, m := range c.userMappings {
 		if m.UserOID >= firstUnpinnedObjectID {

@@ -504,7 +504,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				strict,
 				prokind,
 				retset,
-				"",       // probin: NULL (goopg has no C-language functions)
+				r.Probin, // probin
 				catalog.RoutineConfigArrayLiteral(r.Config), // proconfig: CREATE/ALTER FUNCTION ... SET, else NULL. DU-002 follow-up to M0097-0150.
 				procost,  // procost: language-derived (1 internal/C, else 100)
 				prorows,  // prorows: 1000 for SRFs, 0 otherwise

@@ -860,7 +860,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		}
 		return &extendedQueryResult{CommandTag: "RESET"}, nil
 	case strings.HasPrefix(upper, "RESET "):
-		name := strings.TrimSpace(matchable[len("RESET "):])
+		name := settingName(strings.TrimSpace(matchable[len("RESET "):]))
 		if err := sess.Reset(name); err != nil {
 			return nil, gucResetError(err)
 		}

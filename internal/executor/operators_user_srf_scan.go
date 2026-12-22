@@ -14,6 +14,7 @@ type userSrfScanOp struct {
 	ctx       *Context
 	outerSlot SlotView
 	rows      []Datum
+	records   []Row // a C function's result, in place of rows
 	idx       int
 }
 
@@ -45,6 +46,12 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		}
 		args[i] = d
 	}
+	o.rows, o.records, o.idx = nil, nil, 0
+	if r.Language == "c" {
+		var err error
+		o.records, err = evalCFunctionSetof(r, args, ctx)
+		return err
+	}
 	var rows []Datum
 	var err error
 	if r.Language == "plpgsql" {
@@ -63,6 +70,10 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 func (o *userSrfScanOp) Close() error { return nil }
 
 func (o *userSrfScanOp) Next() (TupleSlot, error) {
+	if o.idx < len(o.records) {
+		o.idx++
+		return asSlot(o.Schema(), o.records[o.idx-1]), nil
+	}
 	if o.idx >= len(o.rows) {
 		return nil, EOF
 	}
