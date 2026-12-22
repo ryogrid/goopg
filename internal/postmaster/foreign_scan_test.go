@@ -473,12 +473,12 @@ func TestForeignScanExplain(t *testing.T) {
   Output: b.id, b.n, b.t, x.id, x.n, x.t
   Hash Cond: (b.id = x.id)
   ->  Foreign Scan on rem.b
-        Output: b.id, b.n, b.t
+        Output: b.id, b.n
         Memory Conds: 
         Memory Rows: 4
   ->  Hash
         ->  Foreign Scan on rem.a x
-              Output: x.id, x.n, x.t
+              Output: x.id, x.t
               Memory Conds: n
               Memory Rows: 5`)
 	explain("(COSTS OFF, ANALYZE, TIMING OFF, SUMMARY OFF, BUFFERS OFF)", "SELECT t FROM a WHERE id > 3 AND t IS NULL", `Foreign Scan on a (actual rows=0.00 loops=1)
