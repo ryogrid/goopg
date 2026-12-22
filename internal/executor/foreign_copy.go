@@ -98,7 +98,7 @@ func (c *CopyFromExecutor) beginForeignRoute() {
 	if c.ctx == nil || c.plan.Table.PartitionMethod == "" {
 		return
 	}
-	if r := newForeignRouter(c.ctx, c.plan.Table, "insert", nil, nil); r != nil {
+	if r := newForeignRouter(c.ctx, c.plan.Table, "insert", nil, 0, nil); r != nil {
 		r.context, r.hold, r.single = c.copyError, true, r.captures || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
 		c.route = &foreignCopyRoute{foreignRouter: r, after: &afterTriggerQuery{}}
 	}

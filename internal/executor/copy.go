@@ -190,6 +190,20 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 		}
 	}
 
+	// Their names are those of the session's database, which the encoders do
+	// not know.
+	var regTypes []string
+	if ctx != nil && !binary {
+		for i, c := range cols {
+			if !c.Type.IsArray && isRegIdentifierTypeName(c.Type.Name) {
+				if regTypes == nil {
+					regTypes = make([]string, len(cols))
+				}
+				regTypes[i] = c.Type.Name
+			}
+		}
+	}
+
 	var buf []byte
 	for {
 		slot, nextErr := src.Next()
@@ -206,6 +220,9 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 				projected[i] = row[idx]
 			}
 			row = projected
+		}
+		if regTypes != nil {
+			row = regFieldsAsNames(ctx, regTypes, row)
 		}
 		buf = buf[:0]
 		var encErr error

@@ -86,6 +86,8 @@ type ForeignTarget struct {
 	OldRow int   // -1 without one
 	Extras []int // coordinates in the FROM list of the last columns of Child
 	Width  int   // of the FROM list
+	// OldNewAt is as in Insert.
+	OldNewAt int
 	// returnedOrder has the FROM list's columns that RETURNING reads.
 	returnedOrder []int
 
@@ -214,8 +216,7 @@ func viewCheckRole(chain []*catalog.Table) (string, bool) {
 func (t *ForeignTarget) setReturned(returning []Expr, check Expr) {
 	t.HasReturning = len(returning) > 0
 	t.CheckOptions = check != nil
-	t.Returned = make([]bool, len(t.Table.Columns)+1)
-	AddColumns(returning, t.Returned)
+	t.Returned = ReturnedColumns(returning, len(t.Table.Columns), len(t.Table.Columns)+1, t.OldNewAt, t.Op == ForeignDelete)
 	if check != nil {
 		AddColumns([]Expr{check}, t.Returned)
 	}
@@ -273,6 +274,7 @@ type foreignChangeInput struct {
 
 	chain     []*catalog.Table
 	proxy     *catalog.Table
+	star      []int // see rangeBinding
 	viewQual  Expr
 	checkQual Expr
 	checkName string
@@ -287,7 +289,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		return nil, nil, &PlanError{Code: "0A000", Message: "WHERE CURRENT OF is not supported for this table type"}
 	}
 	t.setViewChain(in.chain)
-	ch := &foreignChange{target: t, proxy: in.proxy, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
+	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
 		viewQual: in.viewQual, checkQual: in.checkQual, set: in.set, returning: in.returning}
 	if ch.alias == "" {
 		ch.alias = strings.ToLower(t.Table.Name)
@@ -300,7 +302,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		ch.scanAlias = strings.ToLower(t.Table.Name)
 	}
 	if m := in.member; m != nil {
-		ch.alias, ch.scanAlias, ch.star = m.alias, m.scanAlias, m.star
+		ch.alias, ch.scanAlias = m.alias, m.scanAlias
 	}
 	t.Alias = ch.scanAlias
 	schema := t.Table.Schema
@@ -531,7 +533,7 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 	}
 	if len(ch.returning) > 0 {
 		var err error
-		if ch.outExprs, ch.outSchema, err = resolveTargets(ch.returning, ctx); err != nil {
+		if ch.outExprs, ch.outSchema, t.OldNewAt, err = resolveReturning(ch.returning, ctx); err != nil {
 			return nil, nil, err
 		}
 		read := make([]bool, len(ctx.schema))
@@ -632,7 +634,7 @@ func planForeignTargets(root Node, cat catalog.Catalog) error {
 // nothing is left to do above the scan: it returns what the wrapper needs if the
 // command could be done on the server alone.
 func (t *ForeignTarget) directScan(child *Node) *ForeignDirect {
-	if child == nil || t.CheckOptions || t.Captured || HasRowTrigger(t.Table, catalog.TriggerBefore, t.Op.event()) || HasRowTrigger(t.Table, catalog.TriggerAfter, t.Op.event()) {
+	if child == nil || t.CheckOptions || t.Captured || t.OldNewAt > 0 || HasRowTrigger(t.Table, catalog.TriggerBefore, t.Op.event()) || HasRowTrigger(t.Table, catalog.TriggerAfter, t.Op.event()) {
 		return nil
 	}
 	if hasStoredGenerated(t.Table) {

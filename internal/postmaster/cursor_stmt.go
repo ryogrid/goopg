@@ -141,6 +141,5 @@ func (s *Server) cursorCell(dst []byte, d executor.Datum, cur *cursorEntry, i in
 	if i >= len(cur.Schema) {
 		return d.AppendValueText(dst)
 	}
-	return s.appendTypedCellText(dst, d, cur.Schema[i].Type, ectx.GetSetting,
-		func(name string) bool { return executor.RegObjectSchemaVisible(ectx, name) })
+	return s.appendSessionCellText(dst, d, cur.Schema[i].Type, ectx)
 }

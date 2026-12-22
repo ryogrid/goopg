@@ -693,6 +693,13 @@ func RegOutVisible(typeName string, oid uint32, cat catalog.Catalog, visible fun
 	return regOutShared(typeName, oid, cat, func(s string) bool { return !visible(s) }, visible, dbOid...)
 }
 
+// RegOutSession is RegOutVisible for the search_path and the database of a
+// session.
+func RegOutSession(ctx *Context, typeName string, oid uint32) string {
+	return RegOutVisible(typeName, oid, ctx.Catalog, func(s string) bool { return RegObjectSchemaVisible(ctx, s) },
+		catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+}
+
 // RegOutRenderer returns a closure over RegOut bound to a fixed catalog and
 // qualification flag, so a caller that has no catalog/qualify at hand (the
 // logical-replication pgoutput decoder in internal/wal) can still render a reg*
@@ -983,6 +990,9 @@ func splitArraySuffix(name string) (base string, isArray bool) {
 	}
 	return name, false
 }
+
+// IsRegIdentifierTypeName is isRegIdentifierTypeName for other packages.
+func IsRegIdentifierTypeName(name string) bool { return isRegIdentifierTypeName(name) }
 
 // isRegIdentifierTypeName reports whether name is one of the six reg* types
 // with a name→OID seam (regproc/regprocedure/regclass/regtype/regrole/

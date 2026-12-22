@@ -43,14 +43,14 @@ type foreignLeaf struct {
 
 // newForeignRouter returns nil if parent has no foreign partition. event is the
 // statement, returning and check what it does with the stored row.
-func newForeignRouter(ctx *Context, parent *catalog.Table, event string, returning []optimizer.Expr, check optimizer.Expr) *foreignRouter {
+func newForeignRouter(ctx *Context, parent *catalog.Table, event string, returning []optimizer.Expr, oldNewAt int, check optimizer.Expr) *foreignRouter {
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok || !optimizer.HasForeignLeaf(im, parent, ctx.Snap.PartitionDetachEpoch) {
 		return nil
 	}
 	r := &foreignRouter{ctx: ctx, parent: parent, leaves: map[uint32]*foreignLeaf{}, captures: optimizer.CapturesNewRows(parent, event)}
 	r.opts.HasReturning, r.opts.CheckOptions = len(returning) > 0, check != nil
-	r.opts.Returned = make([]bool, len(parent.Columns)+1)
+	r.opts.Returned = optimizer.ReturnedColumns(returning, len(parent.Columns), len(parent.Columns), oldNewAt, false)
 	exprs := returning
 	if check != nil {
 		exprs = append(exprs[:len(exprs):len(exprs)], check)
@@ -324,7 +324,7 @@ func (p *foreignParts) begin(ctx *Context, plan *optimizer.Update) error {
 		return nil
 	}
 	if plan.Table.PartitionMethod != "" {
-		p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.ViewCheckQual)
+		p.route = newForeignRouter(ctx, plan.Table, "update", plan.Returning, plan.OldNewAt, plan.ViewCheckQual)
 		if p.route != nil {
 			p.route.opts.PrivilegeCheckRole, p.route.opts.PrivilegeCheckRoleSet = plan.Tree.CheckRole, plan.Tree.CheckRoleSet
 		}
@@ -377,7 +377,7 @@ func (p *foreignParts) destination(row Row) (*catalog.Table, error) {
 // returningOf is the RETURNING list for a row of retFrom: the plan has the
 // parent for tableoid.
 func (p *foreignParts) returningOf(parent *catalog.Table, exprs []optimizer.Expr) []optimizer.Expr {
-	if p.retFrom == nil || p.tree == nil && p.route == nil || p.retFrom.OID == parent.OID {
+	if p.retFrom == nil || p.retFrom.OID == parent.OID {
 		return exprs
 	}
 	out, ok := p.retOf[p.retFrom.OID]
@@ -394,7 +394,7 @@ func (p *foreignParts) returningOf(parent *catalog.Table, exprs []optimizer.Expr
 // stored returns what a router calls with a row that a server stored: it checks
 // the condition of a view, and calls ret for RETURNING. It is nil if neither is
 // needed.
-func (p *foreignParts) stored(leaf *catalog.Table, check optimizer.Expr, checkName string, returning bool, ret func(row Row, tid storage.ItemPointer, hasTID bool)) func(Row, Datum) error {
+func (p *foreignParts) stored(leaf *catalog.Table, check optimizer.Expr, checkName string, returning bool, ret func(row Row, tid storage.ItemPointer, hasTID bool) error) func(Row, Datum) error {
 	if check == nil && !returning {
 		return nil
 	}
@@ -415,7 +415,6 @@ func (p *foreignParts) stored(leaf *catalog.Table, check optimizer.Expr, checkNa
 			}
 		}
 		p.retFrom = leaf
-		ret(row, at, !tid.IsNull())
-		return nil
+		return ret(row, at, !tid.IsNull())
 	}
 }

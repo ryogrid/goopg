@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,13 @@ func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
 			return "ISO, MDY", true
 		}
 		return ctx.FdwSetting(name)
+	}
+	// The type of an aggregate can have the brackets in its name.
+	for i, c := range cols {
+		if elem, ok := strings.CutSuffix(c.Type.Name, "[]"); ok {
+			cols = slices.Clone(cols)
+			cols[i].Type.Name, cols[i].Type.IsArray = elem, true
+		}
 	}
 	enums, _ := resolveEnumColumns(ctx.Catalog, cols)
 	in := &ForeignInput{ctx: &iso, enums: enums, cols: cols, kinds: make([]foreignInputKind, len(cols)), style: style}

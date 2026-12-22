@@ -211,7 +211,7 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 		t.Root, t.Captured = root, capturesRows(root, op.event(), true)
 		mem := in
 		mem.member = &foreignMember{alias: base, scanAlias: m.Alias}
-		mem.proxy, mem.member.star = memberProxy(scopeTbl, root, leaf)
+		mem.proxy, mem.star = memberProxy(scopeTbl, root, leaf, in.star)
 		if mem.viewQual, err = toMember(in.viewQual, root, leaf); err != nil {
 			return nil, nil, err
 		}
@@ -223,10 +223,10 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 			return nil, nil, err
 		}
 		if op == ForeignUpdate {
-			m.Node = &Update{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema,
+			m.Node = &Update{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: t.OldNewAt,
 				ViewCheckQual: mem.checkQual, ViewCheckName: in.checkName, Foreign: t}
 		} else {
-			m.Node = &Delete{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, Foreign: t}
+			m.Node = &Delete{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: t.OldNewAt, Foreign: t}
 		}
 		nodes = append(nodes, m.Node)
 		tree.List = append(tree.List, m)
@@ -238,12 +238,11 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 // one on a table of its own.
 type foreignMember struct {
 	alias, scanAlias string
-	star             []int // the statement's columns, as indexes into the member's
 }
 
 // memberProxy names leaf's columns as the statement on root does: a column that
 // only leaf has cannot be named.
-func memberProxy(scopeTbl, root, leaf *catalog.Table) (*catalog.Table, []int) {
+func memberProxy(scopeTbl, root, leaf *catalog.Table, rootStar []int) (*catalog.Table, []int) {
 	proxy := *leaf
 	proxy.Columns = slices.Clone(leaf.Columns)
 	for i := range proxy.Columns {
@@ -253,10 +252,13 @@ func memberProxy(scopeTbl, root, leaf *catalog.Table) (*catalog.Table, []int) {
 	for i, c := range root.Columns {
 		if at := memberColumn(leaf, c); at >= 0 {
 			proxy.Columns[at].Name = scopeTbl.Columns[i].Name
-			if scopeTbl.Columns[i].Name != "" {
+			if rootStar == nil && scopeTbl.Columns[i].Name != "" {
 				star = append(star, at)
 			}
 		}
+	}
+	for _, i := range rootStar {
+		star = append(star, memberColumn(leaf, root.Columns[i]))
 	}
 	return &proxy, star
 }

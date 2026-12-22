@@ -2746,21 +2746,73 @@ func returningSlot(row Row, tid storage.ItemPointer, hasTID bool) SlotView {
 	return &MaterializedSlot{row: row, ctidBlock: uint32(tid.Block), ctidOff: tid.Offset, hasCTID: true}
 }
 
+func tidDatum(tid storage.ItemPointer, has bool) Datum {
+	if !has {
+		return NullDatum
+	}
+	return NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset))
+}
+
+// withOldNew extends row, which RETURNING is evaluated on, with the old and the
+// new row of the target. at is Insert.OldNewAt. One of the rows may be nil; tid
+// is the ctid of the only one, or of the new one.
+func withOldNew(ctx *Context, row Row, at int, oldRow, newRow Row, tid Datum) Row {
+	if at == 0 {
+		return row
+	}
+	n := max(len(oldRow), len(newRow))
+	out := make(Row, at+2*(n+1))
+	for i := range out {
+		out[i] = NullDatum
+	}
+	copy(out[:at], row)
+	copy(out[at:], oldRow)
+	copy(out[at+n+1:], newRow)
+	if newRow == nil {
+		out[at+n] = tid
+	} else {
+		out[at+2*n+1] = tid
+	}
+	ctx.MergeOldRow, ctx.MergeNewRow = oldRow, newRow
+	return out
+}
+
+func evalReturning(ctx *Context, exprs []optimizer.Expr, slot SlotView) (Row, error) {
+	out := make(Row, len(exprs))
+	for i, e := range exprs {
+		var err error
+		if out[i], err = evalExprSlot(e, slot, ctx); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// inParentOrder puts a row of a member of a tree in the order of the parent's
+// columns; a nil colMap says that it is in that order.
+func inParentOrder(row Row, colMap []int) Row {
+	if colMap == nil {
+		return row
+	}
+	return remapChildRowToParent(row, colMap)
+}
+
 // appendInsertRetRow evaluates the plan's RETURNING expressions against
 // the just-inserted row (parent column order) and appends the result to
 // o.retRows. No-op when RETURNING is absent. M0100-0005.
-func (o *insertOp) appendInsertRetRow(row Row) {
+func (o *insertOp) appendInsertRetRow(row Row) error {
 	if len(o.plan.Returning) == 0 {
-		return
+		return nil
 	}
+	row = withOldNew(o.ctx, row, o.plan.OldNewAt, nil, row, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
-		v, _ := evalExprSlot(expr, slot, o.ctx)
-		retRow[i] = v
+	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	if err != nil {
+		return err
 	}
 	o.retRows = append(o.retRows, retRow)
+	return nil
 }
 
 // dmlPrivilegePermitted reports whether the session's effective role may run
@@ -2994,9 +3046,9 @@ func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
 
 // storedForeign takes a row that was routed to foreign table leaf.
 func (o *insertOp) storedForeign(leaf *catalog.Table) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
 		o.retTID, o.hasRetTID = tid, has
-		o.appendInsertRetRow(row)
+		return o.appendInsertRetRow(row)
 	})
 }
 
@@ -3282,7 +3334,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		}
 	}
 	if isPartitioned {
-		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.ViewCheckQual)
+		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.OldNewAt, o.plan.ViewCheckQual)
 		if o.route != nil {
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
 		}
@@ -3544,7 +3596,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				return nil, err
 			}
 			o.retFrom = partTable
-			o.appendInsertRetRow(row)
+			if err := o.appendInsertRetRow(row); err != nil {
+				return nil, err
+			}
 			o.rowsAffected++
 			continue
 		}
@@ -3600,7 +3654,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				return nil, err
 			}
 		}
-		o.appendInsertRetRow(row)
+		if err := o.appendInsertRetRow(row); err != nil {
+			return nil, err
+		}
 		o.rowsAffected++
 	}
 	if o.route != nil {
@@ -3653,6 +3709,9 @@ func formatRowForDetail(ctx *Context, cols []catalog.Column, row Row) string {
 // 1970-01-01 date (M0146-0083). datumToCopyText is the typed output path
 // COPY TO uses; on an error it falls back to Format.
 func detailValueText(ctx *Context, typ catalog.Type, d Datum) string {
+	if ctx != nil && d.Kind == KindInt && !typ.IsArray && isRegIdentifierTypeName(typ.Name) {
+		return RegOutSession(ctx, typ.Name, uint32(d.Int))
+	}
 	dateStyle, dateOrder := dateStyleFromCtx(ctx)
 	timeZone := timeZoneFromCtx(ctx)
 	byteaMode := "hex"
@@ -5378,6 +5437,7 @@ type updateOp struct {
 	// (INSERT/UPDATE) or just deleted (DELETE). Set right before the row's
 	// RETURNING evaluation, which consumes it. M0149-0001h1a84.
 	retTID    storage.ItemPointer
+	retOldTID storage.ItemPointer // of the version that was replaced
 	hasRetTID bool
 	foreignParts
 }
@@ -5444,8 +5504,8 @@ func (o *updateOp) recheckChildFKs(fks []catalog.ForeignKey, newRow Row, scanTbl
 
 // appendUpdateRetRow evaluates the plan's RETURNING expressions against
 // newRow and appends the result to o.retRows. No-op when RETURNING is absent.
-func (o *updateOp) appendUpdateRetRow(newRow Row) {
-	o.appendUpdateRetRowWithFrom(newRow, nil)
+func (o *updateOp) appendUpdateRetRow(oldRow, newRow Row) error {
+	return o.appendUpdateRetRowWithFrom(oldRow, newRow, nil)
 }
 
 // appendUpdateRetRowWithFrom is the UPDATE … FROM variant: RETURNING
@@ -5454,9 +5514,9 @@ func (o *updateOp) appendUpdateRetRow(newRow Row) {
 // the target columns, so we build a combined eval row
 // `[newRow..., fromPortion...]` to satisfy them. fromPortion may be nil
 // for the plain UPDATE path.
-func (o *updateOp) appendUpdateRetRowWithFrom(newRow Row, fromPortion Row) {
+func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) error {
 	if len(o.plan.Returning) == 0 {
-		return
+		return nil
 	}
 	// Detoast before evaluating RETURNING expressions (M0134-0129 discovery,
 	// indirect_toast.sql): an unmodified out-of-line column deliberately
@@ -5476,21 +5536,32 @@ func (o *updateOp) appendUpdateRetRowWithFrom(newRow Row, fromPortion Row) {
 		evalRow = append(evalRow, newRow...)
 		evalRow = append(evalRow, fromPortion...)
 	}
+	if o.plan.OldNewAt > 0 {
+		if needsDetoast(oldRow) {
+			dr, err := DetoastRow(o.ctx, o.ctx.Catalog.RelFileNode(o.plan.Table), o.plan.Table.Columns, oldRow)
+			if err != nil {
+				return err
+			}
+			oldRow = dr
+		}
+		evalRow = withOldNew(o.ctx, evalRow, o.plan.OldNewAt, oldRow, newRow, tidDatum(o.retTID, o.hasRetTID))
+		evalRow[o.plan.OldNewAt+len(newRow)] = tidDatum(o.retOldTID, true)
+	}
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
-		v, _ := evalExprSlot(expr, slot, o.ctx)
-		retRow[i] = v
+	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	if err != nil {
+		return err
 	}
 	o.retRows = append(o.retRows, retRow)
+	return nil
 }
 
 // storedForeign takes a row that was moved to foreign table leaf.
-func (o *updateOp) storedForeign(leaf *catalog.Table, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) {
+func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
 		o.retTID, o.hasRetTID = tid, has
-		o.appendUpdateRetRowWithFrom(row, fromPortion)
+		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
 }
 
@@ -5597,6 +5668,10 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			}
 		}
 		o.rowsAffected++
+		var oldRow Row
+		if o.plan.OldNewAt > 0 {
+			oldRow = cloneRow(row)
+		}
 		if connLimitOrd >= 0 && o.plan.Set[connLimitOrd] != nil {
 			newVal, err := evalExpr(o.plan.Set[connLimitOrd], row, o.ctx)
 			if err != nil {
@@ -5619,7 +5694,9 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 			}
 			row[connLimitOrd] = newVal
 		}
-		o.appendUpdateRetRow(row)
+		if err := o.appendUpdateRetRow(oldRow, row); err != nil {
+			return nil, err
+		}
 	}
 	return nil, EOF
 }
@@ -5684,6 +5761,10 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			}
 		}
 		o.rowsAffected++
+		var oldRow Row
+		if o.plan.OldNewAt > 0 {
+			oldRow = cloneRow(row)
+		}
 		if amprocOrd >= 0 && o.plan.Set[amprocOrd] != nil {
 			newVal, err := evalExpr(o.plan.Set[amprocOrd], row, o.ctx)
 			if err != nil {
@@ -5702,7 +5783,9 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 			im.SetAmProcMemberProc(oid, uint32(newVal.Int))
 			row[amprocOrd] = newVal
 		}
-		o.appendUpdateRetRow(row)
+		if err := o.appendUpdateRetRow(oldRow, row); err != nil {
+			return nil, err
+		}
 	}
 	return nil, EOF
 }
@@ -6322,7 +6405,10 @@ func (o *updateOp) updateViaIndex(rel storage.RelFileNode, cols []catalog.Column
 					return nil, err
 				}
 			}
-			o.appendUpdateRetRow(pu.newRow)
+			o.retOldTID = storage.ItemPointer{Block: pu.blk, Offset: pu.slot}
+			if err := o.appendUpdateRetRow(pu.oldRow, pu.newRow); err != nil {
+				return nil, err
+			}
 			o.syncPgClassRelStats(pu.newRow) // M0146-0064
 			o.rowsAffected++
 		}
@@ -6550,7 +6636,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 		if err := scanMatching(o.ctx, scanRel, scanTbl.OID, scanCols, scanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
 			// Clear multi-column subquery cache so each row gets a fresh evaluation.
 			clear(o.ctx.MultiAssignSubqCache)
-			evalRow := row
+			evalRow, childRow := row, row
 			if isInheritChild {
 				// Detoast in the child's own column/toast-relation space
 				// BEFORE remapping to parent ordinals — same rationale as
@@ -6564,6 +6650,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 						detoastedChildRow = dr
 					}
 				}
+				childRow = detoastedChildRow
 				evalRow = remapChildRowToParent(detoastedChildRow, inheritColMap)
 				if o.pred != nil {
 					v, _ := evalExpr(o.pred, evalRow, o.ctx)
@@ -6660,7 +6747,12 @@ func (o *updateOp) next() (TupleSlot, error) {
 			// and subsequent-row NOTICEs interleave correctly (PG per-row order).
 			// RC: follow HOT chain after concurrent commit. RR/SSI: raise 40001.
 			writeBlk, writeSlot := blk, slot
+			// Triggers of the child, and what checks its indexes, take its own
+			// column order.
 			oldRow := cloneRow(evalRow)
+			if isInheritChild {
+				oldRow = cloneRow(childRow)
+			}
 			beforeFiredP1 := false
 			if !isInheritChild {
 				// M0131-S32.2: this EPQ loop runs INSIDE the scan callback, and
@@ -6905,6 +6997,9 @@ func (o *updateOp) next() (TupleSlot, error) {
 				continue // RETURN NULL — skip this row
 			}
 			pu.newRow = retRow
+			if pu.retRow != nil {
+				pu.retRow = inParentOrder(pu.newRow, pu.inheritColMap)
+			}
 		}
 		// RI_FKey_check: the new FK key value must reference an existing parent
 		// row (after BEFORE triggers may have rewritten it). M0118-0008.
@@ -6959,6 +7054,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 		}
 		epqSkipSeq := false
 		movedAway := false
+		var movedTo *catalog.Table // the partition, if it is another one
 		if !used {
 			// EvalPlanQual retry loop (M0098-0004).
 			epqDoUpdateSeq := false // abort-confirmed bypass flag
@@ -7190,6 +7286,10 @@ func (o *updateOp) next() (TupleSlot, error) {
 						targetWriteRel = destRel
 						targetWriteCols = destPart.Columns
 						_ = computeGeneratedColumns(destPart.Columns, pu.newRow)
+						if isCrossPartitionMove && len(o.plan.Returning) > 0 {
+							movedTo = destPart
+							pu.retRow = remapRowForPartition(destPart.Columns, cols, pu.newRow)
+						}
 					}
 				}
 				// M0100-0005aa: cross-partition UPDATE = DELETE + INSERT internally,
@@ -7244,7 +7344,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 					return nil, derr
 				}
 				if foreignDest != nil {
-					if err := o.route.insert(foreignDest, foreignRow, o.storedForeign(foreignDest, nil)); err != nil {
+					if err := o.route.insert(foreignDest, foreignRow, o.storedForeign(foreignDest, inParentOrder(pu.oldRow, pu.childColMap), nil)); err != nil {
 						return nil, err
 					}
 					movedAway = true
@@ -7332,12 +7432,20 @@ func (o *updateOp) next() (TupleSlot, error) {
 					return nil, err
 				}
 			}
+			o.retFrom, o.retOldTID = pu.scanTbl, storage.ItemPointer{Block: pu.blk, Offset: pu.slot}
+			if movedTo != nil {
+				o.retFrom = movedTo
+			}
 			// Use parent-aligned retRow for RETURNING when available (inheritance
 			// children store a remapped row so RETURNING exprs work correctly). M0097-0078.
 			if pu.retRow != nil {
-				o.appendUpdateRetRow(pu.retRow)
+				if err := o.appendUpdateRetRow(inParentOrder(pu.oldRow, pu.childColMap), pu.retRow); err != nil {
+					return nil, err
+				}
 			} else {
-				o.appendUpdateRetRow(pu.newRow)
+				if err := o.appendUpdateRetRow(pu.oldRow, pu.newRow); err != nil {
+					return nil, err
+				}
 			}
 			o.syncPgClassRelStats(pu.newRow) // M0146-0064
 			o.rowsAffected++
@@ -7485,8 +7593,8 @@ func (o *deleteOp) Schema() optimizer.Schema { return o.plan.ReturningSchema }
 
 // appendDeleteRetRow evaluates RETURNING expressions against the old row
 // (before deletion) and appends to o.retRows (M0100-0005).
-func (o *deleteOp) appendDeleteRetRow(oldRow Row) {
-	o.appendDeleteRetRowWithUsing(oldRow, nil)
+func (o *deleteOp) appendDeleteRetRow(oldRow Row) error {
+	return o.appendDeleteRetRowWithUsing(oldRow, nil)
 }
 
 // appendDeleteRetRowWithUsing is the DELETE … USING variant (M0097-0076):
@@ -7495,9 +7603,9 @@ func (o *deleteOp) appendDeleteRetRow(oldRow Row) {
 // the target columns, so we build a combined eval row
 // `[oldRow..., usingPortion...]` to satisfy them. usingPortion may be
 // nil for the plain DELETE path.
-func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) {
+func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) error {
 	if len(o.plan.Returning) == 0 {
-		return
+		return nil
 	}
 	evalRow := oldRow
 	if len(usingPortion) > 0 {
@@ -7505,14 +7613,15 @@ func (o *deleteOp) appendDeleteRetRowWithUsing(oldRow Row, usingPortion Row) {
 		evalRow = append(evalRow, oldRow...)
 		evalRow = append(evalRow, usingPortion...)
 	}
+	evalRow = withOldNew(o.ctx, evalRow, o.plan.OldNewAt, oldRow, nil, tidDatum(o.retTID, o.hasRetTID))
 	slot := returningSlot(evalRow, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
-		v, _ := evalExprSlot(expr, slot, o.ctx)
-		retRow[i] = v
+	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	if err != nil {
+		return err
 	}
 	o.retRows = append(o.retRows, retRow)
+	return nil
 }
 
 func (o *deleteOp) Open(ctx *Context) error {
@@ -7997,10 +8106,15 @@ func (o *deleteOp) next() (TupleSlot, error) {
 			}
 			// Use parent-aligned retRow for RETURNING when available (inheritance children). M0097-0078.
 			o.retTID, o.hasRetTID = storage.ItemPointer{Block: v.blk, Offset: v.slot}, true
+			o.retFrom = v.scanTbl
 			if v.retRow != nil {
-				o.appendDeleteRetRow(v.retRow)
+				if err := o.appendDeleteRetRow(v.retRow); err != nil {
+					return nil, err
+				}
 			} else {
-				o.appendDeleteRetRow(v.row)
+				if err := o.appendDeleteRetRow(v.row); err != nil {
+					return nil, err
+				}
 			}
 			o.rowsAffected++
 		}
@@ -8603,7 +8717,7 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 				if serr := ssiRecordTupleWrite(o.ctx, puSrcRel, pu.blk, pu.slot); serr != nil {
 					return nil, serr
 				}
-				if err := o.route.insert(pu.tbl, pu.foreignRow, o.storedForeign(pu.tbl, pu.fromPortion)); err != nil {
+				if err := o.route.insert(pu.tbl, pu.foreignRow, o.storedForeign(pu.tbl, inParentOrder(pu.oldRow, pu.colMap), pu.fromPortion)); err != nil {
 					return nil, err
 				}
 				if err := queueAfterRowTriggers(o.ctx, pu.srcTbl, "delete", pu.oldRow, nil, nil); err != nil {
@@ -8651,11 +8765,15 @@ func (o *updateOp) updateWithFrom(rel storage.RelFileNode, tgtCols []catalog.Col
 		}
 		o.rowsAffected++
 		// Use retNewRow for RETURNING when available (inheritance children). M0097-0078.
-		retForRet := pu.newRow
+		retForRet, retOld := pu.newRow, pu.oldRow
 		if pu.retNewRow != nil {
+			retOld = inParentOrder(pu.oldRow, pu.colMap)
 			retForRet = pu.retNewRow
 		}
-		o.appendUpdateRetRowWithFrom(retForRet, pu.fromPortion)
+		o.retFrom, o.retOldTID = pu.srcTbl, storage.ItemPointer{Block: pu.blk, Offset: pu.slot}
+		if err := o.appendUpdateRetRowWithFrom(retOld, retForRet, pu.fromPortion); err != nil {
+			return nil, err
+		}
 	}
 	n, err := o.end(&o.retRows)
 	if err != nil {
@@ -9047,7 +9165,10 @@ func (o *deleteOp) deleteWithUsing() (TupleSlot, error) {
 			delRetRow = v.retOldRow
 		}
 		o.retTID, o.hasRetTID = storage.ItemPointer{Block: v.blk, Offset: v.slot}, true
-		o.appendDeleteRetRowWithUsing(delRetRow, v.usingPortion)
+		o.retFrom = v.tbl
+		if err := o.appendDeleteRetRowWithUsing(delRetRow, v.usingPortion); err != nil {
+			return nil, err
+		}
 		o.rowsAffected++
 	}
 	n, err := o.end(&o.retRows)

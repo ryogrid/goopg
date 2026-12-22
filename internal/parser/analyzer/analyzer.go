@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -141,6 +142,8 @@ type scopeRel struct {
 	// fully-qualified path. Mirrors upstream's name-resolution
 	// rule for the EXCLUDED pseudo-relation.
 	qualifiedOnly bool
+	// rowVersion marks `old` and `new` of RETURNING, which have a ctid.
+	rowVersion bool
 	// blockOriginalName, when set alongside an alias, causes a
 	// deferred error when the underlying table name is used as a
 	// qualifier — only the alias is valid. The error is deferred
@@ -677,6 +680,9 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		}
 	} else {
 		for _, row := range s.Rows {
+			if len(row) != len(s.Rows[0]) && len(row) > 0 {
+				return analyzeError(row[0].Pos(), "42601", "VALUES lists must all be the same length")
+			}
 			for _, e := range row {
 				if exprHasSRF(e, cat) {
 					return analyzeError(e.Pos(), "0A000", "set-returning functions are not allowed in VALUES")
@@ -979,6 +985,11 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 	}
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
+	}
+	for _, name := range []string{"old", "new"} {
+		if !slices.ContainsFunc(ctx.rels, func(r scopeRel) bool { return r.alias == name || r.alias == "" && r.table.Name == name }) {
+			ctx.rels = append(ctx.rels, scopeRel{table: tbl, alias: name, qualifiedOnly: true, rowVersion: true})
+		}
 	}
 	return analyzeTargets(s.Returning, ctx)
 }
@@ -2423,7 +2434,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			// `<rel>.ctid` system-column resolution — NOT allowed for the
 			// `excluded` pseudo-table (qualifiedOnly) since EXCLUDED is not
 			// a stored tuple and has no system columns. M0097-0038.
-			if strings.EqualFold(x.Column, "ctid") && !matched.qualifiedOnly && scopeRelHasCtid(matched) {
+			if strings.EqualFold(x.Column, "ctid") && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelHasCtid(matched) {
 				return catalog.Type{Name: "tid"}, true, nil
 			}
 			// DML CTE tables have no columns registered; the planner
@@ -2528,9 +2539,6 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 func wholeRowTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool) {
 	// Whole-row variable: unqualified column name matches a binding alias → composite (text). M0097-0020.
 	for _, rel := range ctx.rels {
-		if rel.qualifiedOnly {
-			continue
-		}
 		name := rel.alias
 		if name == "" {
 			name = rel.table.Name

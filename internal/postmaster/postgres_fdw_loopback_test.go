@@ -11,8 +11,19 @@ import (
 // the upstream regression test. testdata/postgres_fdw_loopback.txt is what
 // PostgreSQL answers; see TestPostgresFdwScan for how to record it.
 func TestPostgresFdwLoopback(t *testing.T) {
-	const file = "testdata/postgres_fdw_loopback.txt"
-	src, err := os.ReadFile("testdata/postgres_fdw_loopback.sql")
+	runFdwLoopback(t, "testdata/postgres_fdw_loopback")
+}
+
+// TestPostgresFdwCore has statements on local tables, whose defects the upstream
+// regression test of postgres_fdw showed.
+func TestPostgresFdwCore(t *testing.T) {
+	runFdwLoopback(t, "testdata/postgres_fdw_core")
+}
+
+func runFdwLoopback(t *testing.T, base string) {
+	t.Helper()
+	file := base + ".txt"
+	src, err := os.ReadFile(base + ".sql")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1975,7 +1975,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 	//   SELECT (expr) FROM (VALUES (v1::t1, v2::t2,...)) AS _chk(c1, c2,...)
 	colNames := make([]string, len(tbl.Columns))
 	for i, col := range tbl.Columns {
-		colNames[i] = col.Name
+		colNames[i] = pgQuoteIdent(col.Name)
 	}
 	// tableoid is the only system column a CHECK expression may reference
 	// (validateCheckExprSystemColumns, operators_ddl.go, rejects every other

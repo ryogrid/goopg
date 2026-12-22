@@ -546,7 +546,14 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if row == nil {
 			return Datum{}, nil
 		}
-		return evalMergeWholeRow(row), nil
+		var cols []catalog.Column
+		var vals Row
+		for _, i := range x.Ordinals() {
+			if i < len(row) && !x.Columns[i].Dropped {
+				cols, vals = append(cols, x.Columns[i]), append(vals, row[i])
+			}
+		}
+		return NewStringDatum(rowToCompositeText(ctx, cols, vals)), nil
 	case *optimizer.CTIDExpr:
 		// `ctid` system column: per-row TID injected by seqScanOp
 		// into MaterializedSlot.hasCTID. M0097-0038.
@@ -13436,50 +13443,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// ROW(e1, e2, ...) → composite record literal displayed as (v1,v2,...).
 		// PostgreSQL's row constructor; the parser folds ROW(...) into a FuncCall
 		// with name "row". Used in union.sql set-op tests. M0097-0042.
-		var sbRow strings.Builder
-		sbRow.WriteByte('(')
+		parts := make([]string, len(x.Args))
 		for i, arg := range x.Args {
-			if i > 0 {
-				sbRow.WriteByte(',')
-			}
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
 				return NullDatum, err
 			}
-			if v.IsNull() {
-				// PostgreSQL row constructor: NULL elements appear as empty fields.
-				// e.g. ROW(0,NULL,NULL) → "(0,,)" matching composite type display.
-			} else {
-				s := v.Format()
-				// Quote values containing commas, parens, quotes, backslashes, spaces.
-				needsQ := false
-				if s == "" {
-					needsQ = true
-				} else {
-					for _, c := range s {
-						if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' {
-							needsQ = true
-							break
-						}
-					}
-				}
-				if needsQ {
-					sbRow.WriteByte('"')
-					for _, c := range s {
-						if c == '"' || c == '\\' {
-							sbRow.WriteByte('\\')
-						}
-						sbRow.WriteRune(c)
-					}
-					sbRow.WriteByte('"')
-				} else {
-					sbRow.WriteString(s)
-				}
+			if !v.IsNull() {
+				parts[i] = recordFieldQuote(sessionFieldText(ctx, optimizer.ExprType(arg), v))
 			}
 		}
-		sbRow.WriteByte(')')
-		return NewStringDatum(sbRow.String()), nil
-
+		return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
 	case "parse_ident":
 		// parse_ident(str text [, strict boolean = true]) → text[]
 		// Parses a qualified SQL identifier string and returns its components
@@ -22131,7 +22105,10 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 // is empty or holds a comma, parenthesis, double quote, backslash or
 // whitespace, with each quote and backslash doubled.
 func recordFieldText(d Datum) string {
-	s := string(d.AppendValueText(nil))
+	return recordFieldQuote(string(d.AppendValueText(nil)))
+}
+
+func recordFieldQuote(s string) string {
 	needsQuote := s == ""
 	for _, c := range s {
 		if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
@@ -22152,6 +22129,33 @@ func recordFieldText(d Datum) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+// sessionFieldText is the output function of a record's field under the settings
+// of the session.
+func sessionFieldText(ctx *Context, typ catalog.Type, d Datum) string {
+	if ctx == nil || typ.IsArray {
+		return string(d.AppendValueText(nil))
+	}
+	switch d.Kind {
+	case KindInt:
+		if isRegIdentifierTypeName(typ.Name) {
+			return RegOutSession(ctx, typ.Name, uint32(d.Int))
+		}
+	case KindTime:
+		return formatDatumDateStyle(d, ctx)
+	case KindBytes:
+		return detailValueText(ctx, typ, d)
+	case KindString:
+		if typ.Name == "char" || typ.Name == "bpchar" {
+			return catalog.PadBpchar(typ, d.StringValue())
+		}
+		switch strings.ToLower(typ.Name) {
+		case "date", "timestamp", "timestamptz":
+			return detailValueText(ctx, typ, d) // a literal
+		}
+	}
+	return string(d.AppendValueText(nil))
 }
 
 // recordText renders fields as a record's text form "(f1,f2,…)"; a NULL
@@ -22197,7 +22201,11 @@ func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, erro
 			continue
 		}
 		allNull = false
-		parts[i] = recordFieldText(d)
+		if i < len(x.Types) {
+			parts[i] = recordFieldQuote(sessionFieldText(ctx, x.Types[i], d))
+		} else {
+			parts[i] = recordFieldText(d)
+		}
 	}
 	if allNullExtended {
 		return NullDatum, nil
@@ -22254,44 +22262,6 @@ func evalRowNullTest(re *optimizer.RowExpr, negated bool, slot SlotView, ctx *Co
 		}
 	}
 	return true, nil
-}
-
-// evalMergeWholeRow formats a pre-materialised row as a composite text value
-// using the same quoting rules as evalRowExpr. Used for MERGE RETURNING
-// old/new composite references (MergeWholeRowRef). M0100-0007.
-func evalMergeWholeRow(row Row) Datum {
-	parts := make([]string, len(row))
-	for i, d := range row {
-		if d.IsNull() {
-			parts[i] = ""
-			continue
-		}
-		s := string(d.AppendValueText(nil))
-		needsQuote := s == ""
-		if !needsQuote {
-			for _, c := range s {
-				if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
-					needsQuote = true
-					break
-				}
-			}
-		}
-		if needsQuote {
-			var b strings.Builder
-			b.WriteByte('"')
-			for _, c := range s {
-				if c == '"' || c == '\\' {
-					b.WriteByte('\\')
-				}
-				b.WriteRune(c)
-			}
-			b.WriteByte('"')
-			parts[i] = b.String()
-		} else {
-			parts[i] = s
-		}
-	}
-	return NewStringDatum("(" + strings.Join(parts, ",") + ")")
 }
 
 // parseTZHourMin parses "HH" or "HH:MM" into hours and minutes.

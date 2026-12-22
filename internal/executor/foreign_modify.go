@@ -316,7 +316,7 @@ func (o *foreignModify) finished(oldRow, stored, extras Row) error {
 			return withFailingRow(o.ctx, err, cols, row)
 		}
 	}
-	return o.project(stored, extras)
+	return o.project(oldRow, stored, extras)
 }
 
 // withFailingRow adds the row to the error of a view's condition.
@@ -329,7 +329,7 @@ func withFailingRow(ctx *Context, err error, cols []catalog.Column, row Row) err
 }
 
 // project evaluates RETURNING.
-func (o *foreignModify) project(stored, extras Row) error {
+func (o *foreignModify) project(oldRow, stored, extras Row) error {
 	if len(o.returning) == 0 {
 		return nil
 	}
@@ -340,6 +340,14 @@ func (o *foreignModify) project(stored, extras Row) error {
 		for i, at := range o.target.Extras {
 			row[at] = extras[i]
 		}
+	}
+	if at := o.target.OldNewAt; at > 0 {
+		n := len(o.target.Table.Columns)
+		newRow := stored[:n:n]
+		if o.target.Op == optimizer.ForeignDelete {
+			oldRow, newRow = newRow, nil
+		}
+		row = withOldNew(o.ctx, row, at, oldRow, newRow, stored[n])
 	}
 	clear(o.ctx.MultiAssignSubqCache)
 	out := make(Row, len(o.returning))
@@ -577,7 +585,7 @@ func (o *foreignChangeOp) runDirect() error {
 		if err := computeVirtual(o.ctx, o.target.Virtual, row); err != nil {
 			return err
 		}
-		if err := o.project(row[:n:n], row[n:]); err != nil {
+		if err := o.project(nil, row[:n:n], row[n:]); err != nil {
 			return err
 		}
 	}

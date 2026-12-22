@@ -4203,7 +4203,9 @@ afterExistsCheck:
 		// closure below and the @@LIKE: branch call this helper so they cannot
 		// drift out of sync (Hard-won Rule #2 — sibling paths must stay in
 		// sync). M0134-0005ab.
+		newColAttno := 0 // position of c among the columns that the command defines
 		mergeExplicitColumnIntoInherited := func(c catalog.Column) (merged bool, err error) {
+			newColAttno++
 			lname := strings.ToLower(c.Name)
 			for i := range cols {
 				if !strings.EqualFold(cols[i].Name, c.Name) {
@@ -4219,7 +4221,12 @@ afterExistsCheck:
 					}
 				}
 				// PostgreSQL emits the merging NOTICE before the storage conflict error.
-				o.ctx.AddNotice(fmt.Sprintf("merging column %q with inherited definition", c.Name))
+				if i+1 == newColAttno {
+					o.ctx.AddNotice(fmt.Sprintf("merging column %q with inherited definition", c.Name))
+				} else {
+					o.ctx.AddNoticeFields("", fmt.Sprintf("moving and merging column %q with inherited definition", c.Name),
+						"User-specified column moved to the position of the inherited column.", "")
+				}
 				if c.Storage != "" {
 					ecStor := strings.ToLower(cols[i].Storage)
 					ccStor := strings.ToLower(c.Storage)

@@ -114,6 +114,21 @@ func (*MergeActionExpr) exprNode()  {}
 type MergeWholeRowRef struct {
 	pos   int
 	IsOld bool // true = old (pre-action) row; false = new (post-action) row
+	// Columns are those of the row, and star, if set, the order they are shown in.
+	Columns []catalog.Column
+	star    []int
+}
+
+// Ordinals lists the positions in the row of the composite's fields.
+func (e *MergeWholeRowRef) Ordinals() []int {
+	if e.star != nil {
+		return e.star
+	}
+	out := make([]int, len(e.Columns))
+	for i := range out {
+		out[i] = i
+	}
+	return out
 }
 
 func (e *MergeWholeRowRef) Pos() int { return e.pos }
@@ -3101,6 +3116,9 @@ type Insert struct {
 	OnConflict      *OnConflictPlan
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
+	// OldNewAt is where RETURNING finds the old and then the new row of the
+	// target, each with its ctid as last column; 0 if it names neither.
+	OldNewAt int
 
 	// ViewCheckQual/ViewCheckName are set when this INSERT's original target
 	// was a `WITH CHECK OPTION` view that was rewritten onto Table (its
@@ -3352,6 +3370,9 @@ type Update struct {
 	Set             []Expr // len == len(Table.Columns)
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
+	// OldNewAt is where RETURNING finds the old and then the new row of the
+	// target, each with its ctid as last column; 0 if it names neither.
+	OldNewAt int
 	// UPDATE … FROM (M0097-0065): additional source tables.
 	// When non-empty the executor iterates all FROM tables as a nested
 	// loop cross-product against the target scan and applies FromPred
@@ -3389,6 +3410,9 @@ type Delete struct {
 	Only            bool // DELETE FROM ONLY <table> — skip inheritance/partition children
 	Returning       []Expr
 	ReturningSchema Schema
+	// OldNewAt is where RETURNING finds the old and then the new row of the
+	// target, each with its ctid as last column; 0 if it names neither.
+	OldNewAt int
 	// DELETE … USING (M0097-0076): additional source tables.
 	// Same semantics as Update.FromTables: when non-empty the executor
 	// iterates all USING tables as a nested-loop cross-product against

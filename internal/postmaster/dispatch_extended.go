@@ -601,11 +601,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 				// fallback. M0119-0004 (dispatch_extended vs dispatch
 				// type-switch divergence).
 				if i < len(schema) {
-					// Same per-arg-type predicate the simple-query path passes
-					// (73rd slice, deferral row 1342), so the extended protocol
-					// cannot drift from simple-query on arg-type qualification.
-					cells[i] = s.appendTypedCellText(nil, d, schema[i].Type, ectx.GetSetting,
-						func(s string) bool { return executor.RegObjectSchemaVisible(ectx, s) })
+					cells[i] = s.appendSessionCellText(nil, d, schema[i].Type, ectx)
 					if cells[i] == nil {
 						// Non-null Datum rendered to zero bytes (empty
 						// string/bytea) on a nil dest buffer: append(nil, ...)

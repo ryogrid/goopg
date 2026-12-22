@@ -132,18 +132,19 @@ func (o *upsertOp) Schema() optimizer.Schema {
 // appendUpsertRetRow evaluates RETURNING expressions against the given row
 // (inserted or updated, in target-table column order) and accumulates the
 // result in o.retRows for streaming by Next(). No-op when RETURNING is absent.
-func (o *upsertOp) appendUpsertRetRow(row Row) {
+func (o *upsertOp) appendUpsertRetRow(oldRow, row Row) error {
 	if len(o.plan.Returning) == 0 {
-		return
+		return nil
 	}
+	row = withOldNew(o.ctx, row, o.plan.OldNewAt, oldRow, row, NullDatum)
 	slot := returningSlot(row, o.retTID, o.hasRetTID)
 	o.hasRetTID = false
-	retRow := make(Row, len(o.plan.Returning))
-	for i, expr := range o.returningOf(o.plan.Table, o.plan.Returning) {
-		v, _ := evalExprSlot(expr, slot, o.ctx)
-		retRow[i] = v
+	retRow, err := evalReturning(o.ctx, o.returningOf(o.plan.Table, o.plan.Returning), slot)
+	if err != nil {
+		return err
 	}
 	o.retRows = append(o.retRows, retRow)
+	return nil
 }
 
 func (o *upsertOp) Open(ctx *Context) error {
@@ -245,7 +246,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 	parentTree := o.arbiterTree
 	isPartitioned := o.plan.Table.PartitionMethod != ""
 	if isPartitioned {
-		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.ViewCheckQual)
+		o.route = newForeignRouter(o.ctx, o.plan.Table, "insert", o.plan.Returning, o.plan.OldNewAt, o.plan.ViewCheckQual)
 		if o.route != nil {
 			o.route.opts.DoNothing = o.plan.OnConflict.Action == optimizer.OnConflictActionNothing
 			o.route.opts.PrivilegeCheckRole, o.route.opts.PrivilegeCheckRoleSet = o.plan.CheckRole, o.plan.CheckRoleSet
@@ -321,9 +322,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					return nil, refuseForeignTarget(o.ctx, optimizer.ForeignInsertRefused, leaf)
 				}
 				if err := o.route.insert(leaf, inserted, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0,
-					func(row Row, tid storage.ItemPointer, has bool) {
+					func(row Row, tid storage.ItemPointer, has bool) error {
 						o.retTID, o.hasRetTID = tid, has
-						o.appendUpsertRetRow(row)
+						return o.appendUpsertRetRow(nil, row)
 					})); err != nil {
 					return nil, err
 				}
@@ -450,7 +451,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						return nil, err
 					}
 				}
-				o.appendUpsertRetRow(inserted)
+				if err := o.appendUpsertRetRow(nil, inserted); err != nil {
+					return nil, err
+				}
 				o.rowsAffected++
 				continue
 			}
@@ -596,7 +599,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 								return nil, err
 							}
 						}
-						o.appendUpsertRetRow(inserted)
+						if err := o.appendUpsertRetRow(nil, inserted); err != nil {
+							return nil, err
+						}
 						o.rowsAffected++
 						continue nextSourceRow
 					}
@@ -664,7 +669,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						return nil, err
 					}
 				}
-				o.appendUpsertRetRow(updated)
+				if err := o.appendUpsertRetRow(evalConflictRow, updated); err != nil {
+					return nil, err
+				}
 				o.rowsAffected++
 				continue nextSourceRow
 			}

@@ -145,7 +145,7 @@ func fireDeferredTriggerEvents(ctx *Context, events []DeferredTriggerEvent) erro
 			TGWhen:  "AFTER",
 			TGOp:    strings.ToUpper(e.Event),
 			TGLevel: "ROW",
-			TGTable: tbl.Name,
+			TGRel:   tbl,
 			TGArgs:  trig.Args,
 		}
 		if _, _, err := executePLpgSQLTriggerBody(r, trigCtx, ctx); err != nil {

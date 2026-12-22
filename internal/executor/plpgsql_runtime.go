@@ -244,7 +244,7 @@ type plpgsqlTrigCtx struct {
 	TGWhen  string // "before" or "after"
 	TGOp    string // "insert", "update", "delete", "truncate"
 	TGLevel string // "row" or "statement"
-	TGTable string
+	TGRel   *catalog.Table
 	TGArgs  []string // trigger function arguments (TG_ARGV)
 }
 
@@ -1214,7 +1214,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				continue
 			}
 			if compositeCols != nil && len(row) > 1 {
-				out = append(out, NewStringDatum(rowToCompositeText(compositeCols, row)))
+				out = append(out, NewStringDatum(rowToCompositeText(ctx, compositeCols, row)))
 				continue
 			}
 			// Several output parameters (OUT, INOUT or RETURNS TABLE columns):
@@ -3677,7 +3677,7 @@ func isIntervalTypeName(name string) bool {
 // injectTriggerVars adds OLD/NEW column values as mangled frame variables
 // "_old_<colname>" / "_new_<colname>" so lowerPLpgSQLExpr can resolve
 // OLD.col / NEW.col references. M0096-0012.
-func injectTriggerVars(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
+func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	for i, col := range trig.Cols {
 		colKey := strings.ToLower(col.Name)
 		typ := normalizeCatalogType(col.Type)
@@ -3702,8 +3702,15 @@ func injectTriggerVars(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	_ = frame.add("tg_when", strType, NewStringDatum(trig.TGWhen))
 	_ = frame.add("tg_level", strType, NewStringDatum(trig.TGLevel))
 	_ = frame.add("tg_op", strType, NewStringDatum(trig.TGOp))
-	_ = frame.add("tg_table_name", strType, NewStringDatum(trig.TGTable))
-	_ = frame.add("tg_relname", strType, NewStringDatum(trig.TGTable))
+	schema := trig.TGRel.Schema
+	if schema == "" {
+		schema = "public"
+	}
+	_ = frame.add("tg_relid", catalog.Type{Name: "oid"}, NewIntDatum(int64(trig.TGRel.OID)))
+	_ = frame.add("tg_table_name", strType, NewStringDatum(trig.TGRel.Name))
+	_ = frame.add("tg_relname", strType, NewStringDatum(trig.TGRel.Name))
+	_ = frame.add("tg_table_schema", strType, NewStringDatum(schema))
+	_ = frame.add("tg_nargs", catalog.Type{Name: "int4"}, NewIntDatum(int64(len(trig.TGArgs))))
 	// Inject tg_argv as a text[] array (0-based indexing per PG convention).
 	// Build as "{arg0,arg1,...}" text array. Individual elements are quoted if
 	// they contain commas, braces, or backslashes.
@@ -3730,12 +3737,12 @@ func injectTriggerVars(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	// variable undefined failed the whole statement with "column new does
 	// not exist" (M0146-0076).
 	if trig.OldRow != nil {
-		_ = frame.add("old", strType, NewStringDatum(rowToCompositeText(trig.Cols, trig.OldRow)))
+		_ = frame.add("old", strType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.OldRow)))
 	} else {
 		_ = frame.add("old", strType, NullDatum)
 	}
 	if trig.NewRow != nil {
-		_ = frame.add("new", strType, NewStringDatum(rowToCompositeText(trig.Cols, trig.NewRow)))
+		_ = frame.add("new", strType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.NewRow)))
 	} else {
 		_ = frame.add("new", strType, NullDatum)
 	}
@@ -3784,7 +3791,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	}
 	frame := newPLpgSQLFrame()
 	frame.trig = trig
-	injectTriggerVars(frame, trig)
+	injectTriggerVars(ctx, frame, trig)
 	// Process DECLARE section.
 	for _, d := range block.Declarations {
 		typ := catalogTypeFromColumnType(d.Type)
@@ -4643,48 +4650,15 @@ func plpgsqlExtractMsgText(msg string) string {
 	return msg
 }
 
-// rowToCompositeText formats a row as PostgreSQL composite type text notation:
-// "(val1,val2,...)" with double-quoting for values that contain special characters.
-// Used for RAISE NOTICE '... %', OLD / NEW substitution. M0100-0005.
-func rowToCompositeText(cols []catalog.Column, row Row) string {
-	var sb strings.Builder
-	sb.WriteByte('(')
-	for i, d := range row {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		if i >= len(cols) {
-			break
-		}
-		if d.IsNull() {
-			// NULL renders as empty (no quotes)
-			continue
-		}
-		s := d.Format() // Format() returns correct representation for all kinds (int, float, text)
-		// Quote if the value contains comma, parens, whitespace, double-quote,
-		// backslash, or is empty — matching PostgreSQL's composite output rules.
-		needsQuote := len(s) == 0
-		for _, c := range s {
-			if c == ',' || c == '(' || c == ')' || c == '"' || c == '\\' || c == ' ' || c == '\t' || c == '\n' {
-				needsQuote = true
-				break
-			}
-		}
-		if needsQuote {
-			sb.WriteByte('"')
-			for _, c := range s {
-				if c == '"' || c == '\\' {
-					sb.WriteByte('\\')
-				}
-				sb.WriteRune(c)
-			}
-			sb.WriteByte('"')
-		} else {
-			sb.WriteString(s)
+// rowToCompositeText is the text of a row as record_out writes it.
+func rowToCompositeText(ctx *Context, cols []catalog.Column, row Row) string {
+	parts := make([]string, min(len(row), len(cols)))
+	for i := range parts {
+		if !row[i].IsNull() {
+			parts[i] = recordFieldQuote(sessionFieldText(ctx, cols[i].Type, row[i]))
 		}
 	}
-	sb.WriteByte(')')
-	return sb.String()
+	return "(" + strings.Join(parts, ",") + ")"
 }
 
 // ── Composite type helpers (M0097-composite) ─────────────────────────────────

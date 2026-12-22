@@ -3665,11 +3665,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 				}
 				start := len(valueBuf)
 				if i < len(schema) {
-					// Per-arg-type visibility for the regprocedure arglist (73rd
-					// slice): the same RegObjectSchemaVisible the COPY path uses,
-					// so SELECT and COPY cannot drift on arg-type qualification.
-					valueBuf = s.appendTypedCellText(valueBuf, d, schema[i].Type, ctx.GetSetting,
-						func(s string) bool { return executor.RegObjectSchemaVisible(ctx, s) })
+					valueBuf = s.appendSessionCellText(valueBuf, d, schema[i].Type, ctx)
 				} else {
 					valueBuf = d.AppendValueText(valueBuf)
 				}
@@ -3858,6 +3854,15 @@ func rowsAffected(op executor.Operator) int64 {
 		return rc.RowsAffected()
 	}
 	return 0
+}
+
+// appendSessionCellText is appendTypedCellText for a session: the names that
+// stand for OIDs are those of its database and depend on its search_path.
+func (s *Server) appendSessionCellText(dst []byte, d executor.Datum, typ catalog.Type, ctx *executor.Context) []byte {
+	if d.Kind == executor.KindInt && !typ.IsArray && len(typ.Name) > 3 && strings.EqualFold(typ.Name[:3], "reg") && executor.IsRegIdentifierTypeName(typ.Name) {
+		return append(dst, executor.RegOutSession(ctx, typ.Name, uint32(d.Int))...)
+	}
+	return s.appendTypedCellText(dst, d, typ, ctx.GetSetting)
 }
 
 // appendTypedCellText formats a single result-row cell according to its

@@ -81,7 +81,7 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 			TGWhen:  strings.ToUpper(timing),  // PostgreSQL uses uppercase BEFORE/AFTER
 			TGOp:    strings.ToUpper(event),   // PostgreSQL uses uppercase INSERT/UPDATE/DELETE
 			TGLevel: "ROW",                     // PostgreSQL uses uppercase ROW/STATEMENT
-			TGTable: tbl.Name,
+			TGRel:   tbl,
 			TGArgs:  trig.Args,
 		}
 		retRow, ok, err := executePLpgSQLTriggerBody(r, trigCtx, ctx)
@@ -158,7 +158,7 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 			TGWhen:  strings.ToUpper(timing),
 			TGOp:    strings.ToUpper(event),
 			TGLevel: "STATEMENT",
-			TGTable: tbl.Name,
+			TGRel:   tbl,
 			TGArgs:  trig.Args,
 		}
 		_, _, err := executePLpgSQLTriggerBody(r, trigCtx, ctx)
