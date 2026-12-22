@@ -1,0 +1,190 @@
+\set VERBOSITY verbose
+\set SHOW_CONTEXT never
+CREATE ROLE alice; CREATE ROLE bob; CREATE ROLE grp;
+CREATE ROLE
+CREATE ROLE
+CREATE ROLE
+\set QUIET on
+GRANT grp TO bob;
+\set QUIET off
+ CREATE ROLE carol SUPERUSER;
+CREATE ROLE
+CREATE FOREIGN DATA WRAPPER w;
+CREATE FOREIGN DATA WRAPPER
+CREATE SERVER s FOREIGN DATA WRAPPER w;
+CREATE SERVER
+\pset null '<null>'
+Null display is "<null>".
+GRANT ALL ON SCHEMA public TO alice;
+GRANT
+SELECT has_foreign_data_wrapper_privilege('alice', 'w', 'USAGE'), has_server_privilege('alice', 's', 'USAGE'),
+       has_foreign_data_wrapper_privilege('w', 'USAGE'), has_server_privilege('s', 'usage with grant option');
+ has_foreign_data_wrapper_privilege | has_server_privilege | has_foreign_data_wrapper_privilege | has_server_privilege 
+------------------------------------+----------------------+------------------------------------+----------------------
+ f                                  | f                    | t                                  | t
+(1 row)
+
+GRANT USAGE ON FOREIGN DATA WRAPPER w TO alice WITH GRANT OPTION;
+GRANT
+GRANT USAGE ON FOREIGN SERVER s TO grp;
+GRANT
+SELECT has_foreign_data_wrapper_privilege('alice', 'w', 'USAGE WITH GRANT OPTION'), has_server_privilege('bob', 's', 'USAGE'),
+       has_server_privilege('bob', 's', 'USAGE WITH GRANT OPTION, USAGE'), has_server_privilege('public', 's', 'USAGE');
+ has_foreign_data_wrapper_privilege | has_server_privilege | has_server_privilege | has_server_privilege 
+------------------------------------+----------------------+----------------------+----------------------
+ t                                  | t                    | t                    | f
+(1 row)
+
+SELECT has_foreign_data_wrapper_privilege(r.oid, f.oid, 'USAGE'), has_foreign_data_wrapper_privilege(r.oid, fdwname, 'USAGE'),
+       has_foreign_data_wrapper_privilege(rolname, f.oid, 'USAGE'), has_foreign_data_wrapper_privilege(f.oid, 'USAGE')
+  FROM pg_roles r, pg_foreign_data_wrapper f WHERE rolname IN ('alice', 'bob') AND fdwname = 'w' ORDER BY rolname;
+ has_foreign_data_wrapper_privilege | has_foreign_data_wrapper_privilege | has_foreign_data_wrapper_privilege | has_foreign_data_wrapper_privilege 
+------------------------------------+------------------------------------+------------------------------------+------------------------------------
+ t                                  | t                                  | t                                  | t
+ f                                  | f                                  | f                                  | t
+(2 rows)
+
+SELECT has_server_privilege(r.oid, f.oid, 'USAGE'), has_server_privilege(r.oid, srvname, 'USAGE'),
+       has_server_privilege(rolname, f.oid, 'USAGE'), has_server_privilege(f.oid, 'USAGE')
+  FROM pg_roles r, pg_foreign_server f WHERE rolname IN ('alice', 'bob') ORDER BY rolname;
+ has_server_privilege | has_server_privilege | has_server_privilege | has_server_privilege 
+----------------------+----------------------+----------------------+----------------------
+ f                    | f                    | f                    | t
+ t                    | t                    | t                    | t
+(2 rows)
+
+SELECT has_server_privilege('nobody', 's', 'USAGE');
+ERROR:  42704: role "nobody" does not exist
+SELECT has_server_privilege('nope', 'USAGE');
+ERROR:  42704: server "nope" does not exist
+SELECT has_foreign_data_wrapper_privilege('nope', 'USAGE');
+ERROR:  42704: foreign-data wrapper "nope" does not exist
+SELECT has_server_privilege('s', 'SELECT');
+ERROR:  22023: unrecognized privilege type: "SELECT"
+SELECT has_foreign_data_wrapper_privilege('alice', 1::oid, 'USAGE'), has_server_privilege('alice', 1::oid, 'USAGE'),
+       has_server_privilege(1::oid, 'USAGE'), has_server_privilege(NULL, 'USAGE');
+ has_foreign_data_wrapper_privilege | has_server_privilege | has_server_privilege | has_server_privilege 
+------------------------------------+----------------------+----------------------+----------------------
+ <null>                             | <null>               | t                    | <null>
+(1 row)
+
+SELECT pg_typeof(has_server_privilege('s', 'USAGE'));
+ pg_typeof 
+-----------
+ boolean
+(1 row)
+
+-- the ACL follows the owner
+GRANT USAGE ON FOREIGN SERVER s TO alice, bob WITH GRANT OPTION;
+GRANT
+ALTER SERVER s OWNER TO alice;
+ALTER SERVER
+SELECT srvacl FROM pg_foreign_server;
+                  srvacl                   
+-------------------------------------------
+ {alice=U*/alice,grp=U/alice,bob=U*/alice}
+(1 row)
+
+SET ROLE bob;
+SET
+GRANT USAGE ON FOREIGN SERVER s TO PUBLIC;
+GRANT
+RESET ROLE;
+RESET
+SELECT srvacl FROM pg_foreign_server;
+                      srvacl                      
+--------------------------------------------------
+ {alice=U*/alice,grp=U/alice,bob=U*/alice,=U/bob}
+(1 row)
+
+ALTER SERVER s OWNER TO bob;
+ALTER SERVER
+SELECT srvacl FROM pg_foreign_server;
+            srvacl             
+-------------------------------
+ {bob=U*/bob,grp=U/bob,=U/bob}
+(1 row)
+
+REVOKE USAGE ON FOREIGN SERVER s FROM PUBLIC;
+REVOKE
+SELECT srvacl FROM pg_foreign_server;
+         srvacl         
+------------------------
+ {bob=U*/bob,grp=U/bob}
+(1 row)
+
+SELECT has_server_privilege('alice', 's', 'USAGE'), has_server_privilege('bob', 's', 'USAGE');
+ has_server_privilege | has_server_privilege 
+----------------------+----------------------
+ f                    | t
+(1 row)
+
+GRANT USAGE ON FOREIGN DATA WRAPPER w TO carol;
+GRANT
+ALTER FOREIGN DATA WRAPPER w OWNER TO carol;
+ALTER FOREIGN DATA WRAPPER
+SELECT fdwacl FROM pg_foreign_data_wrapper WHERE fdwname = 'w';
+             fdwacl             
+--------------------------------
+ {carol=U/carol,alice=U*/carol}
+(1 row)
+
+BEGIN; ALTER FOREIGN DATA WRAPPER w OWNER TO postgres; ROLLBACK;
+BEGIN
+ALTER FOREIGN DATA WRAPPER
+ROLLBACK
+SELECT fdwacl FROM pg_foreign_data_wrapper WHERE fdwname = 'w';
+             fdwacl             
+--------------------------------
+ {carol=U/carol,alice=U*/carol}
+(1 row)
+
+-- what USAGE and ownership allow
+SET ROLE alice;
+SET
+CREATE SERVER sa FOREIGN DATA WRAPPER w;
+CREATE SERVER
+CREATE FOREIGN TABLE ta (a int) SERVER s;
+ERROR:  42501: permission denied for foreign server s
+CREATE USER MAPPING FOR alice SERVER s;
+ERROR:  42501: permission denied for foreign server s
+CREATE USER MAPPING FOR bob SERVER sa;
+CREATE USER MAPPING
+CREATE USER MAPPING FOR CURRENT_USER SERVER sa;
+CREATE USER MAPPING
+RESET ROLE;
+RESET
+REVOKE USAGE ON FOREIGN DATA WRAPPER w FROM alice;
+REVOKE
+SELECT srvname, srvowner::regrole FROM pg_foreign_server ORDER BY 1;
+ srvname | srvowner 
+---------+----------
+ s       | bob
+ sa      | alice
+(2 rows)
+
+SET ROLE alice;
+SET
+CREATE SERVER sb FOREIGN DATA WRAPPER w;
+ERROR:  42501: permission denied for foreign-data wrapper w
+ALTER SERVER sa OPTIONS (a '1');
+ALTER SERVER
+ALTER SERVER sa RENAME TO sc;
+ALTER SERVER
+ALTER SERVER sc OWNER TO bob;
+ERROR:  42501: must be able to SET ROLE "bob"
+ALTER SERVER s OPTIONS (a '1');
+ERROR:  42501: must be owner of foreign server s
+ALTER SERVER s RENAME TO sx;
+ERROR:  42501: must be owner of foreign server s
+DROP SERVER s;
+ERROR:  42501: must be owner of foreign server s
+GRANT USAGE ON FOREIGN SERVER s TO alice;
+ERROR:  42501: permission denied for foreign server s
+DROP USER MAPPING FOR bob SERVER sc;
+DROP USER MAPPING
+DROP SERVER sc CASCADE;
+NOTICE:  00000: drop cascades to user mapping for alice on server sc
+DROP SERVER
+RESET ROLE;
+RESET

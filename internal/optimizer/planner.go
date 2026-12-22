@@ -18190,7 +18190,8 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "bit"}
 		case "has_database_privilege", "has_table_privilege", "has_schema_privilege",
 			"has_column_privilege", "has_any_column_privilege", "has_sequence_privilege",
-			"has_function_privilege", "has_type_privilege", "has_largeobject_privilege":
+			"has_function_privilege", "has_type_privilege", "has_largeobject_privilege",
+			"has_foreign_data_wrapper_privilege", "has_server_privilege":
 			return catalog.Type{Name: "bool"} // M0149-0001h / h1 / h1a
 		case "is_normalized":
 			return catalog.Type{Name: "bool"} // IS [NOT] NORMALIZED (varlena.c unicode_is_normalized)

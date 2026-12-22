@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 )
 
@@ -45,4 +47,90 @@ func userMappingsViewRows(ctx *Context) [][]string {
 			}
 			return umuser != 0 && aclAnyHeld(im, role, foreignServerACLObject(im, srv), []privWant{{'U', false}})
 		})
+}
+
+// foreignPrivNames is convert_foreign_data_wrapper_priv_string's table and
+// convert_server_priv_string's.
+var foreignPrivNames = map[string]byte{"USAGE": 'U'}
+
+// evalHasForeignPrivilege is has_foreign_data_wrapper_privilege and
+// has_server_privilege in their six forms: the object by name (42704 when
+// missing) or by OID (NULL when missing).
+func evalHasForeignPrivilege(fn string, args []Datum, ctx *Context, pos int) (Datum, error) {
+	if anyNull(args) {
+		return NullDatum, nil
+	}
+	im, err := privilegeCatalog(fn, ctx, pos)
+	if err != nil {
+		return Datum{}, err
+	}
+	role, objArg, privs, err := privilegeArgs(fn, args, im, ctx, pos)
+	if err != nil {
+		return Datum{}, err
+	}
+	obj, found := aclObject{}, false
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	if fn == "has_server_privilege" {
+		var srv *catalog.ForeignServer
+		if objArg.Kind == KindInt {
+			srv = im.LookupForeignServerByOID(uint32(objArg.Int))
+		} else if srv, found = im.LookupForeignServer(objArg.StringValue(), dbOid); !found {
+			return Datum{}, undefinedObject("server \"%s\" does not exist", objArg.StringValue())
+		}
+		if found = srv != nil && srv.DBOid == dbOid; found {
+			obj = foreignServerACLObject(im, srv)
+		}
+	} else {
+		var fdw *catalog.ForeignDataWrapper
+		if objArg.Kind == KindInt {
+			fdw = im.LookupForeignDataWrapperByOID(uint32(objArg.Int))
+		} else if fdw, found = im.LookupForeignDataWrapper(objArg.StringValue(), dbOid); !found {
+			return Datum{}, undefinedObject("foreign-data wrapper \"%s\" does not exist", objArg.StringValue())
+		}
+		if found = fdw != nil && fdw.DBOid == dbOid; found {
+			obj = fdwACLObject(im, fdw)
+		}
+	}
+	if !found {
+		return missingObjectResult(im, role, privs, foreignPrivNames)
+	}
+	want, err := parsePrivList(privs, foreignPrivNames)
+	if err != nil {
+		return Datum{}, err
+	}
+	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
+}
+
+// changeACLOwner is aclnewowner: every mention of the old owner becomes the
+// new one, and entries that turn out the same are merged. t is the object
+// before the change; one with the default ACL keeps it.
+func (d *foreignDDL) changeACLOwner(t aclTarget, newOwner uint32) error {
+	if t.aclText(d.im) == "" {
+		return nil
+	}
+	if err := claimACLChange(d.ctx, d.im, t.obj.OID); err != nil {
+		return err
+	}
+	items, err := t.items(d.im, 0)
+	if err != nil {
+		return err
+	}
+	var merged []aclItem
+	for _, it := range items {
+		if it.grantee == t.owner {
+			it.grantee = newOwner
+		}
+		if it.grantor == t.owner {
+			it.grantor = newOwner
+		}
+		i := slices.IndexFunc(merged, func(m aclItem) bool { return m.grantee == it.grantee && m.grantor == it.grantor })
+		if i < 0 {
+			merged = append(merged, it)
+		} else {
+			merged[i].mode |= it.mode
+		}
+	}
+	t.owner = newOwner
+	t.store(d.ctx, d.im, merged)
+	return nil
 }
