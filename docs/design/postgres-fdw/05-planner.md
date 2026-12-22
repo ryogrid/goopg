@@ -164,7 +164,7 @@ DISTINCT, window functions and set operations are not pushed by upstream 18 and 
 Foreign relations are excluded from the local lock set. As in `deparseLockingClause` (:1479), the remote query gets
 `FOR UPDATE`/`FOR SHARE` when the relation is the target of UPDATE/DELETE or has a row mark: KEY SHARE and SHARE → `FOR SHARE`, NO KEY UPDATE and UPDATE → `FOR UPDATE`; NOWAIT and SKIP LOCKED are not transmitted; in pushed joins `OF rN`.
 As in `transformLockingClause`, a clause covers the relations inside a subquery or view it names; `lockScope` in the planner state carries it down, so that the wrapper knows the lock (`ForeignScan.RowMark`) when it plans.
-If one foreign scan answers the whole query there is no `LockRows` node (`foreignScanIsAll`); otherwise the node remains and passes foreign rows through.
+If one foreign scan answers the whole query there is no `LockRows` node (`foreignScanIsAll`, for a wrapper with `FdwUpperRoutine`); otherwise the node remains and passes foreign rows through.
 
 ## 7. Plan caching
 

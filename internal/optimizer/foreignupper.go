@@ -800,12 +800,14 @@ func exprName(e Expr) string {
 }
 
 // foreignScanIsAll reports a query that one foreign scan answers. It has locked
-// the rows too, so that no LockRows is needed.
+// the rows too, so that no LockRows is needed. As in PostgreSQL that is up to a
+// wrapper that plans the final step.
 func foreignScanIsAll(n Node) bool {
 	for {
 		switch x := n.(type) {
 		case *ForeignScan:
-			return x.Planned
+			_, ok := x.Routine.(FdwUpperRoutine)
+			return ok && x.Planned
 		case *Project:
 			n = x.Child
 		case *Filter:
