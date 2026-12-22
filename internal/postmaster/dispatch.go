@@ -810,7 +810,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// DECLARE ... CURSOR FOR select (M0097-0003).
 		if dc, ok := stmt.(*parser.DeclareCursorStmt); ok {
 			if connTx != nil {
-				if err := s.declareCursor(ectx, connTx, dc, sql); err != nil {
+				stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
+				ectx.Ctx = stmtCtx
+				err := s.declareCursor(ectx, connTx, dc, sql)
+				stmtCancel()
+				ectx.Ctx = commitCtx
+				if err != nil {
 					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 				}
 			}
@@ -823,7 +828,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if fs, ok := stmt.(*parser.FetchStmt); ok {
 			if connTx != nil {
 				if cur, found := connTx.cursorLookup(fs.CursorName); found {
-					if err := s.executeFetch(ctx, w, ectx, cur, fs.Count, fs.Forward, isMove); err != nil {
+					stmtCtx, _, stmtCancel := statementContext(ctx, sess)
+					err := s.executeFetch(stmtCtx, w, ectx, cur, fs.Count, fs.Forward, isMove)
+					stmtCancel()
+					if err != nil {
 						return err
 					}
 					continue
@@ -4474,9 +4482,15 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	portal := &cursorPortal{op: op, ectx: newCursorContext(ectx, mctx), mctx: mctx}
 	// The portal outlives the DECLARE message, whose query context is
 	// cancelled when it ends; an operator that keeps the context it was
-	// opened with keeps the portal's instead.
-	portal.ectx.Ctx, portal.cancel = context.WithCancel(context.Background())
-	if openErr := op.Open(portal.ectx); openErr != nil {
+	// opened with keeps the portal's instead. Opening a plan can take long (a
+	// sort or an aggregate reads its input then), so until it is open a cancel
+	// or a timeout of DECLARE ends the portal's context too.
+	open := newPortalOpenContext()
+	portal.ectx.Ctx, portal.cancel = open, open.cancel
+	opened := open.follow(ectx.Ctx)
+	openErr := op.Open(portal.ectx)
+	opened()
+	if openErr != nil {
 		portal.close(true)
 		return openErr
 	}
