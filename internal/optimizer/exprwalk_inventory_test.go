@@ -354,6 +354,9 @@ var exprSwitchInventory = map[string]walkerRole{
 	// unenumerated type falls through to the match default, the
 	// pre-existing conservative behaviour, so completing it is not
 	// required for correctness.
+	// Partition exclusion: AND, OR, IN and comparisons of the key with a
+	// constant. Any other type excludes nothing.
+	"foreigntree.go:keyExcluded":                 nonRecursiveClassifier,
 	"patternsel.go:patternConstString":          nonRecursiveClassifier,
 	"pushdown.go:walkColumnRefsImpl":             walkerPending, // 18 of 32 arms
 	"selectivity.go:clauseSelectivity":           walkerPending, // 4 of 32 arms

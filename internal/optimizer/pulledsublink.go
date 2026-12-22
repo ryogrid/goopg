@@ -466,8 +466,14 @@ func renumberPulledSubplanParams(n Node, a *paramAlloc) {
 	switch x := n.(type) {
 	case *Update:
 		n = x.Child
+		for _, m := range x.Members {
+			renumberPulledSubplanParams(m, a)
+		}
 	case *Delete:
 		n = x.Child
+		for _, m := range x.Members {
+			renumberPulledSubplanParams(m, a)
+		}
 	case *Insert:
 		n = x.Source
 	}

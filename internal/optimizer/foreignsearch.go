@@ -378,12 +378,12 @@ func (n *foreignNeed) resolvePulled(pulled []*pulledDerivedRel) {
 					if !whole && !by[""] && !by[alias] {
 						continue
 					}
-					walkExprTree(r.cols[i], func(e Expr) {
+					known := WalkExprHostScope(r.cols[i], func(e Expr) {
 						if cr, ok := e.(*ColumnRef); ok {
 							refs.add("", cr.Name)
 						}
 					})
-					if exprHasSublinkPlan(r.cols[i]) {
+					if !known || exprHasSublinkPlan(r.cols[i]) {
 						n.all = true
 					}
 				}
@@ -439,7 +439,7 @@ func (n *foreignNeed) columns(scan *ForeignScan, quals []Expr) []bool {
 	sublinks := make(map[int]bool)
 	for _, q := range quals {
 		refs := 0
-		walkExprTree(q, func(e Expr) {
+		WalkExprHostScope(q, func(e Expr) {
 			if _, ok := e.(*ColumnRef); ok {
 				refs++
 			} else if _, ok := e.(*OuterColumnRef); ok {

@@ -304,6 +304,9 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 			reply = l.runAll(arg, nil, false)
 			<-done
 			waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'", "0")
+		case `\remote`:
+			remote.Exec(t, arg)
+			log.statements(t)
 		case `\copy`:
 			reply = l.copyFrom(arg)
 		default:
@@ -371,6 +374,12 @@ func parseFdwSteps(text string) []fdwStep {
 // being listed, and the other way round.
 func compareFdwSteps(t *testing.T, got []fdwStep, file string, differs map[string]string) {
 	t.Helper()
+	compareFdwStepsAs(t, got, file, differs, func(s string) string { return s })
+}
+
+// compareFdwStepsAs compares what same makes of the replies.
+func compareFdwStepsAs(t *testing.T, got []fdwStep, file string, differs map[string]string, same func(string) string) {
+	t.Helper()
 	b, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
@@ -389,7 +398,7 @@ func compareFdwSteps(t *testing.T, got []fdwStep, file string, differs map[strin
 		if g.step != w.step {
 			t.Fatalf("step %q, recorded %q", g.step, w.step)
 		}
-		if g.reply == w.reply {
+		if same(g.reply) == same(w.reply) {
 			continue
 		}
 		found[w.step] = true

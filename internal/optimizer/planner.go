@@ -726,6 +726,9 @@ type rangeBinding struct {
 	// columnOffsets overrides the contiguous offset for source columns that
 	// share a physical output slot after JOIN USING. R104.
 	columnOffsets map[string]int
+	// star, if set, lists the columns of `*` and of the whole row, which are
+	// in another order than table's (planForeignMembers).
+	star []int
 	// qualifiedOnly hides this binding from the unqualified
 	// column-resolution path AND restricts qualified matches to
 	// alias-only (never via the underlying table's catalog name).
@@ -3453,8 +3456,14 @@ func wireRowMarkCtidColumns(root Node, locks []LockedRel) (int, map[Node]int) {
 		// DML wrappers / utility nodes that wrap a plan: walk their child.
 		case *Update:
 			walk(s.Child)
+			for _, m := range s.Members {
+				walk(m)
+			}
 		case *Delete:
 			walk(s.Child)
+			for _, m := range s.Members {
+				walk(m)
+			}
 		case *Insert:
 			if s.Source != nil {
 				walk(s.Source)
@@ -15769,6 +15778,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex)}
 	}
 	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName, Foreign: foreign}
+	insert.CheckRole, insert.CheckRoleSet = viewCheckRole(viewChain)
 	if s.OnConflict != nil {
 		oc, err := planOnConflict(s.OnConflict, tbl, resolveTbl, viewName, s.Target.Alias, cat, ps, scope)
 		if err != nil {
@@ -16508,11 +16518,12 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
+	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning,
+		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, viewQual: viewQual, checkQual: viewCheckQual, checkName: viewCheckName}
 	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignUpdate); err != nil {
 		return nil, err
 	} else if foreign != nil {
-		child, ch, err := planForeignChange(foreign, foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set,
-			returning: s.Returning, currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, viewQual: viewQual, checkQual: viewCheckQual}, cat, ps, scope)
+		child, ch, err := planForeignChange(foreign, change, cat, ps, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -16625,6 +16636,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			upd.Returning = retExprs
 			upd.ReturningSchema = retSchema
 		}
+		if upd.Tree, upd.Members, err = planForeignMembers(ForeignUpdate, tbl, resolveScope, change, upd.FromPred, cat, ps, scope); err != nil {
+			return nil, err
+		}
 		return wrapDMLCTEPrefix(upd, dmlPlans), nil
 	}
 
@@ -16683,6 +16697,15 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		upd.Returning = retExprs
 		upd.ReturningSchema = retSchema
 	}
+	if modifyTreeOf(cat, tbl, s.Target.Only) != nil {
+		pred, err := conditionOn(s.Where, viewQual, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if upd.Tree, upd.Members, err = planForeignMembers(ForeignUpdate, tbl, resolveScope, change, pred, cat, ps, scope); err != nil {
+			return nil, err
+		}
+	}
 	return wrapDMLCTEPrefix(upd, dmlPlans), nil
 }
 
@@ -16726,11 +16749,12 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
+	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning,
+		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, viewQual: viewQual}
 	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignDelete); err != nil {
 		return nil, err
 	} else if foreign != nil {
-		child, ch, err := planForeignChange(foreign, foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where,
-			returning: s.Returning, currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, viewQual: viewQual}, cat, ps, scope)
+		child, ch, err := planForeignChange(foreign, change, cat, ps, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -16827,6 +16851,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			del.Returning = retExprs
 			del.ReturningSchema = retSchema
 		}
+		if del.Tree, del.Members, err = planForeignMembers(ForeignDelete, tbl, resolveScope, change, del.UsingPred, cat, ps, scope); err != nil {
+			return nil, err
+		}
 		return wrapDMLCTEPrefix(del, dmlPlans), nil
 	}
 
@@ -16876,6 +16903,15 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 		del.Returning = retExprs
 		del.ReturningSchema = retSchema
+	}
+	if modifyTreeOf(cat, tbl, s.Target.Only) != nil {
+		pred, err := conditionOn(s.Where, viewQual, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if del.Tree, del.Members, err = planForeignMembers(ForeignDelete, tbl, resolveScope, change, pred, cat, ps, scope); err != nil {
+			return nil, err
+		}
 	}
 	return wrapDMLCTEPrefix(del, dmlPlans), nil
 }
@@ -17250,6 +17286,14 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 	}
 	for k, b := range bset {
 		emitPulled(k)
+		if b.star != nil {
+			for _, i := range b.star {
+				c := b.table.Columns[i]
+				outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
+				outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
+			}
+			continue
+		}
 		for i, c := range b.table.Columns {
 			// For an unqualified `SELECT *` over a JOIN USING / NATURAL
 			// join, the right-side copy of each merged column is hidden:
@@ -20845,6 +20889,10 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		// produce a true NULL composite rather than a non-null (,). M0100-0007.
 		if b.mergeRowKind > 0 {
 			return &MergeWholeRowRef{pos: x.Pos(), IsOld: b.mergeRowKind == 1}, true, nil
+		}
+		if b.star != nil && level == 0 {
+			row, err := expandQualifiedStarToRowExpr(parser.NewStarExpr(x.Pos(), "", name), ctx)
+			return row, err == nil, err
 		}
 		elems := make([]Expr, len(b.table.Columns))
 		types := make([]catalog.Type, len(b.table.Columns))

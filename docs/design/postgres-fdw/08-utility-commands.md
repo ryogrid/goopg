@@ -24,7 +24,7 @@ Bare `ANALYZE`/`VACUUM` and autovacuum skip foreign tables; they are analysed wh
 
 ## 4. COPY
 
-COPY FROM into a foreign table or a foreign partition uses the INSERT path with batching (`postgresBeginForeignInsert`). COPY TO raises 42809.
+COPY FROM into a foreign table or a foreign partition uses the INSERT path with batching (`postgresBeginForeignInsert`; partitions: 06 §6). COPY TO raises 42809.
 
 ## 5. IMPORT FOREIGN SCHEMA
 
