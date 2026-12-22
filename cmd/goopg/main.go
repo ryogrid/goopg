@@ -29,6 +29,7 @@ import (
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/libpq/auth"
 	"github.com/goopg/goopg/internal/catalog"
+	_ "github.com/goopg/goopg/internal/contrib/postgresfdw" // its functions
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/utils/misc"
