@@ -73,6 +73,10 @@ func collectScanOutputNames(n Node, names map[string]bool) {
 		for _, col := range x.Output() {
 			names[col.Name] = true
 		}
+	case *ForeignScan:
+		for _, col := range x.Output() {
+			names[col.Name] = true
+		}
 	case *IndexScan:
 		for _, col := range x.Output() {
 			names[col.Name] = true

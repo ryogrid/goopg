@@ -89,6 +89,10 @@ func (o *ddlOp) planCatalog() catalog.Catalog {
 // ctxPlanCatalog returns the search-path-aware catalog from a Context.
 // Used throughout the executor for all planner.Plan calls. M0097-0022.
 func ctxPlanCatalog(ctx *Context) catalog.Catalog {
+	return optimizer.WithFdwSession(ctxPlanCatalogBase(ctx), ctx)
+}
+
+func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
 	if ctx.PlanCatalog != nil {
 		return ctx.PlanCatalog
 	}

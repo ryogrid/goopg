@@ -169,6 +169,9 @@ const (
 	// the cheapest path of each partition pair's child join, in PartitionDesc
 	// order (partitionwisejoin.go, M0148-0001c3a9).
 	PathPartitionwiseAppend
+	// PathForeign is a ForeignPath: what a foreign-data wrapper offers for its
+	// relation (fdwapi.go).
+	PathForeign
 )
 
 // Path is one way to produce a relation, with a cost and an ordering. It is kept
@@ -595,6 +598,9 @@ type Path struct {
 
 	// node is the executor Node a PathPrebuilt wraps. nil for every other kind.
 	node Node
+
+	// FdwPrivate is fdw_private of a PathForeign.
+	FdwPrivate any
 }
 
 // RelOptInfo is a relation — base or join — and its candidate paths. Rows is the
@@ -610,6 +616,8 @@ type RelOptInfo struct {
 	// where every row carries equal values in all of a class's members.
 	// M0146-0185.
 	pathkeyClass func(a, b Expr) bool
+	// foreign is set for a relation its foreign-data wrapper plans.
+	foreign *FdwRelContext
 	// ecWant is the search's EXPLAIN orientation of its equivalence-class
 	// equalities (orientECJoinClauses), recorded on the search's own upper
 	// rel so a candidate rebuilt from this rel's paths after the seam

@@ -32,6 +32,21 @@ func planErrorAsExec(err error) error {
 	return err
 }
 
+// refuseForeignTarget is CheckValidResultRel for targets that are known only at
+// run time; refused is one of optimizer's Foreign*Refused messages.
+func refuseForeignTarget(ctx *Context, refused string, tbls ...*catalog.Table) error {
+	for _, tbl := range tbls {
+		if tbl == nil || tbl.ForeignServerName == "" {
+			continue
+		}
+		if err := requireForeignRoutine(ctx, tbl); err != nil {
+			return err
+		}
+		return &ExecError{Code: "0A000", Message: fmt.Sprintf(refused, tbl.Name)}
+	}
+	return nil
+}
+
 // refuseForeignHeap is called with every relation whose heap an operator is
 // about to scan, change or insert into.
 func refuseForeignHeap(ctx *Context, tbls ...*catalog.Table) error {
@@ -378,6 +393,16 @@ func checkForeignAnalyze(ctx *Context, tbl *catalog.Table) error {
 		}
 	}
 	return nil
+}
+
+// skipForeignAnalyze is analyze_rel's foreign-table arm. No wrapper has an
+// AnalyzeForeignTable callback yet.
+func skipForeignAnalyze(ctx *Context, tbl *catalog.Table) bool {
+	if tbl.ForeignServerName == "" {
+		return false
+	}
+	ctx.AddWarning(fmt.Sprintf("skipping \"%s\" --- cannot analyze this foreign table", tbl.Name))
+	return true
 }
 
 // checkMaintainsTable is the relkind check of RangeVarCallbackMaintainsTable.

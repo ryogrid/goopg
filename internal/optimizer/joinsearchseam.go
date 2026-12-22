@@ -1019,7 +1019,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			// Deferred chain semi/anti leaf — a real joinlist item,
 			// non-emitting. Same dispatch as the synthetic tail arm
 			// below.
-			if _, isScan := scan.(*SeqScan); isScan {
+			_, isScan := scan.(*SeqScan)
+			_, isForeign := scan.(*ForeignScan)
+			if isScan || isForeign {
 				b, ok := seamLeafBinding(scan, spans[i].lo, nil, 0)
 				if !ok {
 					traceSeamDecline("chain-leaf-not-scan", nrels, len(scans))
@@ -2973,6 +2975,11 @@ func seamLeafBinding(scan Node, offset int, pullCtx *resolveContext, k int) (ran
 	}
 	switch x := scan.(type) {
 	case *SeqScan:
+		b.table = x.Table
+		if b.alias == "" {
+			b.alias = x.Alias
+		}
+	case *ForeignScan:
 		b.table = x.Table
 		if b.alias == "" {
 			b.alias = x.Alias

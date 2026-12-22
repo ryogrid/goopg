@@ -1,0 +1,265 @@
+package executor
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage"
+)
+
+// FdwExecRoutine holds the execution callbacks of an FdwRoutine (fdwapi.h). It
+// is implemented by the object that implements optimizer.FdwPlanRoutine.
+type FdwExecRoutine interface {
+	// BeginForeignScan prepares a scan and must not wait for the remote
+	// server: the inputs of one statement are all opened before the first row
+	// is asked for. It runs after the permission check and with the table
+	// locked. EXPLAIN without ANALYZE does not call it.
+	BeginForeignScan(ctx *Context, scan *optimizer.ForeignScan) (ForeignScanState, error)
+	// ExplainForeignScan adds the wrapper's own lines to EXPLAIN. It sees the
+	// plan only.
+	ExplainForeignScan(scan *optimizer.ForeignScan, es *ForeignExplain) error
+}
+
+// ForeignScanState is a running foreign scan.
+type ForeignScanState interface {
+	// Next is IterateForeignScan: the next row, or EOF. The row has a value for
+	// each column of the table, NULL where ForeignScan.Needed is false, and
+	// belongs to the caller. tid matters only if ForeignScan.NeedCtid is set.
+	// Values that FdwExprs supplies are to be read at the first Next after
+	// Begin or ReScan (EvalForeignExprs). ctx.Ctx can be another one at every
+	// call, since a portal outlives a statement.
+	Next() (row Row, tid storage.ItemPointer, err error)
+	// ReScan starts again. Unlike upstream it is not told whether a parameter
+	// changed; the scan compares the values itself.
+	ReScan() error
+	// End is EndForeignScan. It is called once, after an error too, and must
+	// not wait for a server that has failed.
+	End()
+}
+
+// ForeignExplain is the part of ExplainState that wrappers use.
+type ForeignExplain struct {
+	Verbose bool
+	props   []explainProperty
+}
+
+type explainProperty struct {
+	label string
+	value any
+}
+
+// Text is ExplainPropertyText.
+func (es *ForeignExplain) Text(label, value string) {
+	es.props = append(es.props, explainProperty{label, value})
+}
+
+// Integer is ExplainPropertyInteger without a unit.
+func (es *ForeignExplain) Integer(label string, value int64) {
+	es.props = append(es.props, explainProperty{label, value})
+}
+
+// foreignExplainProperties is show_foreignscan_info.
+func foreignExplainProperties(scan *optimizer.ForeignScan, verbose bool) []explainProperty {
+	r, ok := scan.Routine.(FdwExecRoutine)
+	if !ok || !scan.Planned {
+		return nil
+	}
+	es := &ForeignExplain{Verbose: verbose}
+	if err := r.ExplainForeignScan(scan, es); err != nil {
+		es.Text("Error", err.Error())
+	}
+	return es.props
+}
+
+// foreignScanLabel is the first line of a foreign scan.
+func foreignScanLabel(p *optimizer.ForeignScan, verbose bool, nm *explainNames) string {
+	rel := explainRelName(p.Table, verbose)
+	if dname := nm.disambiguatedName(p); dname != "" {
+		return "Foreign Scan on " + scanTargetRef(rel, dname)
+	}
+	if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+		return "Foreign Scan on " + rel + " " + p.Alias
+	}
+	return "Foreign Scan on " + rel
+}
+
+func foreignExplainLines(n optimizer.Node, indent string, verbose bool, rows *[]Row) {
+	scan, ok := n.(*optimizer.ForeignScan)
+	if !ok {
+		return
+	}
+	for _, p := range foreignExplainProperties(scan, verbose) {
+		v, isText := p.value.(string)
+		if !isText {
+			v = strconv.FormatInt(p.value.(int64), 10)
+		}
+		*rows = append(*rows, Row{NewStringDatum(indent + p.label + ": " + v)})
+	}
+}
+
+// foreignExplainObject adds a foreign scan's properties to a node of the other
+// formats.
+func foreignExplainObject(n optimizer.Node, verbose bool, obj map[string]any) {
+	scan, ok := n.(*optimizer.ForeignScan)
+	if !ok {
+		return
+	}
+	obj["Node Type"] = "Foreign Scan"
+	obj["Operation"] = "Select"
+	obj["Relation Name"] = scan.Table.Name
+	if verbose {
+		obj["Schema"] = scan.Table.Schema
+	}
+	obj["Alias"] = scan.Table.Name
+	if scan.Alias != "" {
+		obj["Alias"] = scan.Alias
+	}
+	for _, p := range foreignExplainProperties(scan, verbose) {
+		obj[p.label] = p.value
+	}
+}
+
+// EvalForeignExprs evaluates the expressions a wrapper left in its scan, for
+// the outer row that is current now.
+func EvalForeignExprs(ctx *Context, scan *optimizer.ForeignScan) ([]Datum, error) {
+	out := make([]Datum, len(scan.FdwExprs))
+	for i, e := range scan.FdwExprs {
+		d, err := evalExpr(e, nil, ctx)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = d
+	}
+	return out, nil
+}
+
+// FdwSetting implements optimizer.FdwSession.
+func (c *Context) FdwSetting(name string) (string, bool) {
+	if c.GetSetting == nil {
+		return "", false
+	}
+	return c.GetSetting(name)
+}
+
+// FdwUserOID implements optimizer.FdwSession.
+func (c *Context) FdwUserOID(checkAsUser string, set bool) uint32 {
+	im, ok := c.Catalog.(*catalog.InMemory)
+	if !ok || set && checkAsUser == "" {
+		return catalog.BootstrapSuperuserOID
+	}
+	if !set {
+		return currentRoleOID(im, c)
+	}
+	oid, _ := im.RoleOID(checkAsUser)
+	return oid
+}
+
+// foreignScanOp is nodeForeignscan.c.
+type foreignScanOp struct {
+	plan  *optimizer.ForeignScan
+	ctx   *Context
+	state ForeignScanState
+	ncols int
+	// vanished is set for an inheritance child dropped before it was locked.
+	vanished bool
+}
+
+func newForeignScanOp(p *optimizer.ForeignScan) *foreignScanOp {
+	return &foreignScanOp{plan: p, ncols: len(p.Table.Columns)}
+}
+
+func (o *foreignScanOp) Schema() optimizer.Schema { return o.plan.Output() }
+
+// Open is ExecInitForeignScan, or ExecReScanForeignScan for an open scan.
+func (o *foreignScanOp) Open(ctx *Context) error {
+	if o.state != nil {
+		if o.ctx == ctx {
+			return o.state.ReScan()
+		}
+		o.end()
+	}
+	tbl := o.plan.Table
+	if !o.plan.Planned {
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("scan of foreign table \"%s\" was not planned", tbl.Name)}
+	}
+	routine, ok := o.plan.Routine.(FdwExecRoutine)
+	if !ok {
+		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("foreign-data wrapper of \"%s\" cannot scan", tbl.Name)}
+	}
+	if !dmlPrivilegePermittedAs(ctx, tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
+		return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", tbl.Name)}
+	}
+	o.ctx = ctx
+	if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
+		return err
+	}
+	o.vanished = false
+	if o.plan.SkipIfVanished {
+		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
+			if _, exists := im.LookupTableByOID(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)); !exists {
+				o.vanished = true
+				return nil
+			}
+		}
+	}
+	state, err := routine.BeginForeignScan(ctx, o.plan)
+	if err != nil {
+		return err
+	}
+	o.state = state
+	return nil
+}
+
+func (o *foreignScanOp) Next() (TupleSlot, error) {
+	if o.vanished {
+		return nil, EOF
+	}
+	if o.state == nil {
+		return nil, &ExecError{Code: "XX000", Message: "foreign scan is not open"}
+	}
+	if o.ctx.Ctx != nil {
+		if err := o.ctx.Ctx.Err(); err != nil {
+			return nil, statementCanceled(err)
+		}
+	}
+	row, tid, err := o.state.Next()
+	if err != nil {
+		return nil, err
+	}
+	if len(row) != o.ncols {
+		return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("foreign-data wrapper returned %d columns for \"%s\", which has %d", len(row), o.plan.Table.Name, o.ncols)}
+	}
+	if o.plan.CtidColumn {
+		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
+	}
+	slot := SlotFromRow(o.plan.Output(), row)
+	if o.plan.NeedCtid {
+		slot.ctidBlock, slot.ctidOff, slot.hasCTID = uint32(tid.Block), tid.Offset, true
+	}
+	return slot, nil
+}
+
+func (o *foreignScanOp) end() {
+	if o.state != nil {
+		o.state.End()
+		o.state = nil
+	}
+}
+
+func (o *foreignScanOp) Close() error {
+	o.end()
+	return nil
+}
+
+// foreignFilterIsTrue reports the filter that planning leaves above a foreign
+// scan whose wrapper took every condition.
+func foreignFilterIsTrue(f *optimizer.Filter) bool {
+	if _, ok := f.Child.(*optimizer.ForeignScan); !ok {
+		return false
+	}
+	b, ok := f.Predicate.(*optimizer.BooleanConst)
+	return ok && b.Value
+}

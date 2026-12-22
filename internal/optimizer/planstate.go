@@ -1,7 +1,10 @@
 package optimizer
 
 import (
+	"strings"
+
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
 )
 
 // planState is one top-level statement's planner dynamic scope (P0-E8).
@@ -49,6 +52,47 @@ type planState struct {
 	groupedRels map[*Aggregate]groupedRelRecord
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
 	schemaOnly bool
+
+	// settings are the planner settings of the statement, for foreign-data
+	// wrappers (FdwEnv).
+	settings PlannerSettings
+	// viewOwner is the role whose privileges apply to the tables of the view
+	// body being planned (checkAsUser); viewOwnerSet is false outside a view
+	// and in a security_invoker view.
+	viewOwner    string
+	viewOwnerSet bool
+	// foreignLeaves says that the statement has a ForeignScan, and fdwErr is
+	// the first error of a wrapper: the join search cannot return it, its
+	// caller falls back to another plan on any error.
+	foreignLeaves bool
+	fdwErr        error
+	// lock is what locking clauses cover in the query level being planned, and
+	// passLock what the level about to be planned inherits.
+	lock     lockScope
+	passLock LockStrength
+}
+
+// lockScope has the locking clauses of a query level, and the strength with
+// which those further out cover all of its relations (transformLockingClause
+// recurses into subqueries and views).
+type lockScope struct {
+	inherited LockStrength
+	clauses   []*parser.LockingClause
+}
+
+// on is the strongest lock on the relation called name.
+func (l lockScope) on(name string) LockStrength {
+	best := l.inherited
+	for _, lc := range l.clauses {
+		covers := len(lc.Targets) == 0
+		for _, t := range lc.Targets {
+			covers = covers || strings.EqualFold(t, name)
+		}
+		if s := lockStrengthFromParser(lc.Strength); covers && lockRank(s) > lockRank(best) {
+			best = s
+		}
+	}
+	return best
 }
 
 func (st *planState) schemaOnlyPlan() bool { return st != nil && st.schemaOnly }

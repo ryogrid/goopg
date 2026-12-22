@@ -197,7 +197,7 @@ func pathLeafNode(p *Path) Node {
 	switch p.Kind {
 	case PathPrebuilt:
 		return leafBaseScan(p.node)
-	case PathSeqScan, PathIndexScan, PathBitmapHeapScan:
+	case PathSeqScan, PathIndexScan, PathBitmapHeapScan, PathForeign:
 		if p.Rel != nil {
 			return leafBaseScan(p.Rel.baseLeaf)
 		}

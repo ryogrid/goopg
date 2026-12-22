@@ -66,6 +66,7 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 		// RHS column is col0.
 		return pb.distinct
 	}
+	// A foreign table has no unique index.
 	scan, ok := pb.leafScans[0].(*SeqScan)
 	if !ok || scan.Table == nil {
 		return false
