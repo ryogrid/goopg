@@ -287,6 +287,22 @@ func scanIdentityOf(n Node) *scanIdentity {
 			privilegeCheckRole:    s.PrivilegeCheckRole,
 			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
 		}
+	case *ForeignScan:
+		// Admits the leaf to the search and names it there. The scan itself
+		// is rebuilt by createForeignScanPlan.
+		return &scanIdentity{
+			pos:                   s.pos,
+			table:                 s.Table,
+			alias:                 s.Alias,
+			rtid:                  s.RTID,
+			schema:                s.schema,
+			privilegeCheckRole:    s.PrivilegeCheckRole,
+			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
+			estRelRows:            s.EstRelRows,
+			lockParentOID:         s.LockParentOID,
+			skipIfVanished:        s.SkipIfVanished,
+			inheritParentOID:      s.InheritParentOID,
+		}
 	default:
 		return nil
 	}

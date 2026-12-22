@@ -50,7 +50,7 @@ func bindViewDateTimeLiterals(ctx *Context, rawDef string, cat catalog.Catalog) 
 	if set := abbrevSetFromCtx(ctx); set != "" {
 		settings.TimezoneAbbreviations = set
 	}
-	plan, err := optimizer.PlanWithSettings(sel, cat, settings)
+	plan, err := optimizer.PlanWithSettings(sel, optimizer.WithSchemaOnly(cat), settings)
 	if err != nil || plan == nil {
 		return "", nil, false
 	}

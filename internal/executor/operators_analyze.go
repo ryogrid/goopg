@@ -131,6 +131,9 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 		if err := checkForeignAnalyze(o.ctx, tbl); err != nil {
 			return nil, err
 		}
+		if skipForeignAnalyze(o.ctx, tbl) {
+			continue
+		}
 		if err := analyzeTableStats(o.ctx, tbl); err != nil {
 			return nil, &ExecError{Code: "XX000", Pos: o.stmt.Pos(), Message: err.Error()}
 		}

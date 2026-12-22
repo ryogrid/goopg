@@ -27068,7 +27068,14 @@ type SearchPathCatalog struct {
 	// (relation.c relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so it
 	// cannot be prepared. AI-20261209-094030-008.
 	OnTempAccess func()
+	// FdwSession is the session foreign-data wrappers plan for, an
+	// optimizer.FdwSession; nil when the caller has none.
+	FdwSession any
 }
+
+// ForeignDataSession returns FdwSession; the planner finds it by walking the
+// catalog wrappers.
+func (c *SearchPathCatalog) ForeignDataSession() any { return c.FdwSession }
 
 // WithSearchPath returns a SearchPathCatalog that falls back to the schemas
 // returned by getSchemas (in order) when LookupTable finds no match for an

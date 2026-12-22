@@ -877,6 +877,10 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 			walkExprTree(n.Offset, visit)
 		}
 	case *SeqScan:
+	case *ForeignScan:
+		for _, e := range n.FdwExprs {
+			walkExprTree(e, visit)
+		}
 	case *IndexScan:
 		if n.Key != nil {
 			walkExprTree(n.Key, visit)
@@ -1409,6 +1413,24 @@ func clonePlanReplacingOuter(node Node, replace map[*OuterColumnRef]*ColumnRef) 
 	case *SeqScan:
 		c := *n
 		return &c, nil
+	case *ForeignScan:
+		// The scan's remote conditions are fixed: a parameter cannot become a
+		// column of a join.
+		for _, e := range n.FdwExprs {
+			harvested := false
+			walkExprTree(e, func(x Expr) {
+				if oc, ok := x.(*OuterColumnRef); ok {
+					if _, in := replace[oc]; in {
+						harvested = true
+					}
+				}
+			})
+			if harvested {
+				return nil, &PlanError{Code: "0A000", Message: "foreign scan uses the correlated value as a parameter"}
+			}
+		}
+		c := *n
+		return &c, nil
 	case *IndexScan:
 		// D3.0 clone crux: an equality probe key that is a harvested
 		// correlation (an *OuterColumnRef in the replace map) would,
@@ -1929,6 +1951,16 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 	case *SeqScan:
 		c := *n
 		c.schema = remapSchema(n.schema)
+		return &c, nil
+	case *ForeignScan:
+		c := *n
+		c.schema = remapSchema(n.schema)
+		c.FdwExprs = make([]Expr, len(n.FdwExprs))
+		for i, e := range n.FdwExprs {
+			if c.FdwExprs[i], err = remapExpr(e); err != nil {
+				return nil, err
+			}
+		}
 		return &c, nil
 	case *IndexScan:
 		c := *n
@@ -3561,6 +3593,7 @@ func planCloneSupported(node Node) bool {
 		case *Limit:
 			walk(x.Child)
 		case *SeqScan:
+		case *ForeignScan:
 		case *IndexScan:
 		case *Values:
 		case *CTEScan:

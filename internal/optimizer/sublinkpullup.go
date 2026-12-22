@@ -342,7 +342,9 @@ func decomposeFlatBodyTree(n Node, wantTarget bool) (leaves []Node, quals []Expr
 			// a LeafLocal filter over anything else mixes spaces the
 			// shift cannot repair — decline rather than guess.
 			if x.LeafLocal {
-				if _, isScan := x.Child.(*SeqScan); !isScan {
+				switch x.Child.(type) {
+				case *SeqScan, *ForeignScan:
+				default:
 					return false
 				}
 			}
@@ -380,6 +382,13 @@ func decomposeFlatBodyTree(n Node, wantTarget bool) (leaves []Node, quals []Expr
 			}
 			return walk(x.Child, base)
 		case *SeqScan:
+			leaves = append(leaves, x)
+			return true
+		case *ForeignScan:
+			// A planned one can check conditions this walk does not see.
+			if x.Planned {
+				return false
+			}
 			leaves = append(leaves, x)
 			return true
 		default:

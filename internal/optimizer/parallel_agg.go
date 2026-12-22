@@ -238,6 +238,11 @@ func aggColumnStats(idx int, child Node) *catalog.ColumnStats {
 			return nil
 		}
 		return &x.Table.Stats.Columns[idx]
+	case *ForeignScan:
+		if x.Table.Stats == nil || idx < 0 || idx >= len(x.Table.Stats.Columns) {
+			return nil
+		}
+		return &x.Table.Stats.Columns[idx]
 	case *Filter:
 		return aggColumnStats(idx, x.Child)
 	}

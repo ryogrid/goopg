@@ -130,6 +130,9 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// re-entrant call (a view body, EXPLAIN's inner statement, COPY
 	// (query)) already carries its statement's and shares it.
 	cat = withPlanState(cat)
+	st := planStateOf(cat)
+	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
+	st.settings = plannerSet
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
 	// (parallel.go). A bare SELECT is the one shape the post-pass has ever
 	// parallelised; every other top-level statement — DML, DDL, utility — is
@@ -189,6 +192,13 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// filters at every member scan, as set_append_rel_size gives each
 	// child rel its own translated copy (appendrel_pushdown.go).
 	pushAppendRelRestrictions(node)
+	if st.foreignLeaves {
+		// Before the passes that rewrite expressions, so that the wrappers'
+		// expressions take part in them.
+		if err := planForeignLeaves(node, cat); err != nil {
+			return nil, 0, err
+		}
+	}
 	// M0148-0001c3: a partial index scan drops the restrictions its
 	// predicate implies (create_indexscan_plan's qpqual; locking and
 	// modifying plans keep them for the EPQ recheck).
@@ -1327,6 +1337,11 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
+	if st := mustPlanState(cat); st.passLock != 0 || len(s.Locking) > 0 || st.lock.inherited != 0 || st.lock.clauses != nil {
+		saved := st.lock
+		st.lock, st.passLock = lockScope{inherited: st.passLock, clauses: s.Locking}, 0
+		defer func() { st.lock = saved }()
+	}
 	// M0103-0008: indirection-star rewrite runs at Plan() entry
 	// before the analyzer; nested-SELECT planning paths (subqueries,
 	// UNION branches) reach planSelectWithSettings directly without
@@ -2056,6 +2071,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		annotateForeignLeaves(node, s, ctx, cat)
 		// M0145-0003: the WHERE-clause sublinks are pulled up HERE —
 		// PG's pull_up_sublinks position, before join-order search —
 		// into leaf entries + SpecialJoinInfo on ctx.jtPullup, which
@@ -2206,6 +2222,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		addPulledBodyColumnNames(ctx)
 		addBareStarOnlyNeededColumns(ctx, s)
 		expandWholeRowColumnNames(ctx, s, cat)
+		annotateForeignLeaves(node, s, ctx, cat)
 		if newChild, newPred := tryJoinSearch(node, nil, ctx, cat); newPred == nil {
 			node = newChild
 		} else if newChild != node {
@@ -2844,7 +2861,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			return nil, lerr
 		}
 	}
-	if len(locks) > 0 {
+	if len(locks) > 0 || locksForeignRel(s, ctx) {
 		// M0129-S6 resjunk-ctid column-path re-enable: wire ctid columns
 		// into leaf scan schemas, then rebase the whole plan's expression
 		// coordinates (rebaseRowMarkPlan — the goopg analogue of PG's
@@ -3188,6 +3205,10 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 	markID := 1
 	seen := map[string]int{} // "OID@offset" → rowmarkId (dedup: same binding across multiple clauses)
 	emit := func(b rangeBinding, strength LockStrength, policy LockWaitPolicy) {
+		if b.table.ForeignServerName != "" {
+			// Its wrapper locks the rows (ForeignScan.RowMark).
+			return
+		}
 		key := fmt.Sprintf("%d@%d", b.table.OID, b.offset)
 		id, ok := seen[key]
 		if !ok {
@@ -4146,6 +4167,8 @@ type rtableScope struct {
 	// sublink body planned for splicing into its parent's join.
 	ctid       *ctidNeed
 	ctidPulled bool
+	// ctidStmt is that statement, for foreignCtidWants.
+	ctidStmt parser.Stmt
 }
 
 // recordAppendMemberOrigWhere notes member m's WHERE before a push.
@@ -4222,10 +4245,10 @@ func rtableScopeFrom(ctx *resolveContext) *rtableScope {
 func planFromClause(s *parser.SelectStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *resolveContext, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	if scope != nil {
-		saved := scope.ctid
-		scope.ctid = statementCtidNeed(s, scope.ctidPulled)
+		saved, savedStmt := scope.ctid, scope.ctidStmt
+		scope.ctid, scope.ctidStmt = statementCtidNeed(s, scope.ctidPulled), s
 		scope.ctidPulled = false
-		defer func() { scope.ctid = saved }()
+		defer func() { scope.ctid, scope.ctidStmt = saved, savedStmt }()
 	}
 	if len(s.FromExprs) == 0 {
 		return planFromRangeVars(s.From, cat, ps, scope)
@@ -5222,9 +5245,6 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		return nil, rangeBinding{}, &PlanError{Pos: rv.Pos(), Code: "0A000",
 			Message: "TABLESAMPLE clause can only be applied to tables and materialized views"}
 	}
-	if err := foreignLeafError(cat, tbl); err != nil {
-		return nil, rangeBinding{}, err
-	}
 	// Validate column alias count when provided: AS t(c1, c2, ...).
 	// PostgreSQL raises an error only if MORE aliases are given than there are columns.
 	// Partial alias lists (fewer aliases than columns) are allowed. M0097-0003.
@@ -5334,7 +5354,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			}
 		}
 		vrv.Columns = cols
+		restoreOwner := setViewOwner(cat, tbl)
 		node, vb, err := planSubqueryRangeVar(vrv, cat, sourceIdx, lateralCtx, ps, scope)
+		restoreOwner()
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
@@ -5386,9 +5408,6 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// `tableoid` to the leaf through the binding.
 			if len(leaves) == 1 && columnsInSameOrder(leaves[0].Columns, tbl.Columns) && len(leaves[0].Columns) == len(tbl.Columns) {
 				leaf := leaves[0]
-				if err := foreignLeafError(cat, leaf); err != nil {
-					return nil, rangeBinding{}, err
-				}
 				alias := rv.Alias
 				if alias == "" {
 					alias = strings.ToLower(tbl.Name)
@@ -5396,8 +5415,16 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: tableSchemaWithSource(leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
 					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
 				b.singleLeafOID = leaf.OID
-				ctx.schema = leafScan.Output()
-				return leafScan, b, nil
+				leafNode, err := tableLeaf(cat, leafScan)
+				if err != nil {
+					return nil, rangeBinding{}, err
+				}
+				if fs, ok := leafNode.(*ForeignScan); ok && scope.foreignCtidWants(alias, leaf.Name) {
+					fs.addCtidColumn(sourceIdx)
+					b.ctidColIdx = len(tbl.Columns)
+				}
+				ctx.schema = leafNode.Output()
+				return leafNode, b, nil
 			}
 			if len(leaves) > 0 {
 				// Build a UNION ALL of SeqScans over all leaf partitions.
@@ -5461,15 +5488,15 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// has a different column order from the root partition table,
 					// buildInheritanceRemapProject wraps the scan in a Project
 					// that reorders to the root table's logical schema.
-					if err := foreignLeafError(cat, leaf); err != nil {
-						return nil, rangeBinding{}, err
-					}
 					leafPhysSchema := tableSchemaWithSource(leaf, sourceIdx)
 					leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: memberAlias, schema: leafPhysSchema, LockParentOID: tbl.OID, TableSample: tsSpec, RTID: leafRTID,
 						EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
-					var leafNode Node = leafScan
+					leafNode, err := memberLeaf(cat, leafScan, rv, scope)
+					if err != nil {
+						return nil, rangeBinding{}, err
+					}
 					if len(leaf.Columns) != len(tbl.Columns) || !columnsInSameOrder(leaf.Columns, tbl.Columns) {
-						leafNode = buildInheritanceRemapProject(rv.Pos(), leafScan, tbl, leaf, sourceIdx)
+						leafNode = buildInheritanceRemapProject(rv.Pos(), leafNode, tbl, leaf, sourceIdx)
 					}
 					wrapped := wrapWithTableoid(leafNode, leaf.OID, sourceIdx, rv.Pos())
 					if root == nil {
@@ -5524,14 +5551,15 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			parentScan := &SeqScan{pos: rv.Pos(), Table: tbl, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: scope.Alloc(),
 				EstRelRows: stage1RelSizeRows(cat, tbl), SmallDim: smallDimensionTag(cat, tbl), UniqueKeys: uniqueKeyColumnSets(cat, tbl)}
 			// Add tableoid column to parent scan so per-row OID is available. M0097-0093.
-			parentWrapped := wrapWithTableoid(parentScan, tbl.OID, sourceIdx, rv.Pos())
+			parentNode, err := memberLeaf(cat, parentScan, rv, scope)
+			if err != nil {
+				return nil, rangeBinding{}, err
+			}
+			parentWrapped := wrapWithTableoid(parentNode, tbl.OID, sourceIdx, rv.Pos())
 			var root Node = parentWrapped
 			for _, child := range allDesc {
 				// Use the child's own physical schema for the SeqScan so that
 				// physical column indices are correct for the child's row layout.
-				if err := foreignLeafError(cat, child); err != nil {
-					return nil, rangeBinding{}, err
-				}
 				childScanSchema := tableSchemaWithSource(child, sourceIdx)
 				// SkipIfVanished: this child was identified before locking it; if a
 				// concurrent DROP of the child commits while the scan waits on its
@@ -5541,11 +5569,14 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID.
 				childScan := &SeqScan{pos: rv.Pos(), Table: child, Alias: memberAlias, schema: childScanSchema, SkipIfVanished: true, InheritParentOID: tbl.OID, TableSample: tsSpec, RTID: scope.Alloc(),
 					EstRelRows: stage1RelSizeRows(cat, child), SmallDim: smallDimensionTag(cat, child), UniqueKeys: uniqueKeyColumnSets(cat, child)}
-				var childNode Node = childScan
+				childNode, err := memberLeaf(cat, childScan, rv, scope)
+				if err != nil {
+					return nil, rangeBinding{}, err
+				}
 				// If the child has a different column order than the parent,
 				// wrap the scan in a remap Project that emits columns in parent
 				// schema order (matching the UNION ALL left side).
-				childNode = buildInheritanceRemapProject(rv.Pos(), childScan, tbl, child, sourceIdx)
+				childNode = buildInheritanceRemapProject(rv.Pos(), childNode, tbl, child, sourceIdx)
 				// Wrap with tableoid so each row carries the correct leaf OID.
 				childNode = wrapWithTableoid(childNode, child.OID, sourceIdx, rv.Pos())
 				root = &SetOp{
@@ -5569,6 +5600,17 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	ref := rv.Alias
 	if ref == "" {
 		ref = tbl.Name
+	}
+	if tbl.ForeignServerName != "" {
+		node, err := tableLeaf(cat, scan)
+		if err != nil {
+			return nil, rangeBinding{}, err
+		}
+		if fs := node.(*ForeignScan); scope.foreignCtidWants(rv.Alias, tbl.Name) {
+			fs.addCtidColumn(sourceIdx)
+			b.ctidColIdx = len(b.table.Columns)
+		}
+		return node, b, nil
 	}
 	if scope != nil && scope.ctid.wants(ref) && bindingHasCtid(b) {
 		// M0146-0238: the scan carries its ctid as a column (ctidcolumn.go).
@@ -6026,7 +6068,7 @@ func columnsInSameOrder(a, b []catalog.Column) bool {
 // permuted so that `a` always refers to the child's physical `a` column
 // regardless of its ordinal position.  Child-only columns (not in
 // parent) are dropped so the UNION ALL arms have identical width.
-func buildInheritanceRemapProject(pos int, childScan *SeqScan, parent, child *catalog.Table, sourceIdx int16) Node {
+func buildInheritanceRemapProject(pos int, childScan Node, parent, child *catalog.Table, sourceIdx int16) Node {
 	// Build a name→childIndex map for fast lookup.
 	childIdxByName := make(map[string]int, len(child.Columns))
 	for i, c := range child.Columns {
@@ -6502,6 +6544,7 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		subqueryChainIsSimpleUnionAll(rv.Subquery)
 	// M0146-0093: the member wrappers' mark, on both arms below.
 	ps.appendrelLabel = appendrelSubquery
+	mustPlanState(cat).passLock = mustPlanState(cat).lock.on(rv.Alias)
 	if lateralCtx != nil {
 		latCtxWithCat := *lateralCtx
 		latCtxWithCat.cat = cat
@@ -15507,7 +15550,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), outerColMap)
 		tbl = base
 	}
-	if err := foreignTargetError(cat, tbl, true); err != nil {
+	if err := foreignTargetError(cat, tbl, true, ForeignInsertRefused); err != nil {
 		return nil, err
 	}
 	// Map source-row column index -> target table column ordinal.
@@ -16403,7 +16446,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
-	if err := foreignTargetError(cat, tbl, s.Target.Only); err != nil {
+	if err := foreignTargetError(cat, tbl, s.Target.Only, ForeignUpdateRefused); err != nil {
 		return nil, err
 	}
 	resolveScope := tbl
@@ -16412,6 +16455,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveScope = resolveTbl
 		targetAlias = viewResolveAlias(s.Target.Alias, viewName)
 	}
+	defer scope.setCtidStmt(s)()
 	// A-01(ii) cut 2 (F5): the target is the statement's first RTE (PG
 	// rtindex 1), so it allocates before the FROM list below. The stamp
 	// is invisible until cut 3 re-keys explain_names by RTID; value,
@@ -16441,6 +16485,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			fromTbl := fromBinding.table
 			// Build a schema with sourceIdx assigned.
 			fromSch := tableSchemaWithSource(fromTbl, si)
+			if fromBinding.ctidColIdx > 0 {
+				fromSch = fromNode.Output()
+			}
 			alias := fromBinding.alias
 			if alias == "" {
 				alias = rv.Alias
@@ -16449,7 +16496,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 				}
 			}
 			bindings = append(bindings, rangeBinding{
-				table: fromTbl, alias: alias, offset: offset, sourceIdx: si,
+				table: fromTbl, alias: alias, offset: offset, sourceIdx: si, ctidColIdx: fromBinding.ctidColIdx,
 			})
 			fromSchema = append(fromSchema, fromSch...)
 			sch = append(sch, fromSch...)
@@ -16463,6 +16510,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 			fromScans = append(fromScans, fromNode)
 			offset += len(fromTbl.Columns)
+			if fromBinding.ctidColIdx > 0 {
+				offset++
+			}
 		}
 		// EX3-03 cut 1: the UPDATE…FROM scope carries ps so SET/WHERE
 		// subqueries price in the statement's currency.
@@ -16604,7 +16654,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), colMaps[0])
 		tbl = base
 	}
-	if err := foreignTargetError(cat, tbl, s.Target.Only); err != nil {
+	if err := foreignTargetError(cat, tbl, s.Target.Only, ForeignDeleteRefused); err != nil {
 		return nil, err
 	}
 	resolveScope := tbl
@@ -16615,6 +16665,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 	// A-01(ii) cut 2 (F5): the target allocates before the USING list
 	// (see planUpdate's targetRTID).
+	defer scope.setCtidStmt(s)()
 	targetRTID := scope.Alloc()
 
 	// DELETE … USING (M0097-0076): build a combined resolve context
@@ -16640,6 +16691,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 			useTbl := usingBinding.table
 			useSch := tableSchemaWithSource(useTbl, si)
+			if usingBinding.ctidColIdx > 0 {
+				useSch = usingNode.Output()
+			}
 			alias := usingBinding.alias
 			if alias == "" {
 				alias = rv.Alias
@@ -16648,7 +16702,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 				}
 			}
 			bindings = append(bindings, rangeBinding{
-				table: useTbl, alias: alias, offset: offset, sourceIdx: si,
+				table: useTbl, alias: alias, offset: offset, sourceIdx: si, ctidColIdx: usingBinding.ctidColIdx,
 			})
 			usingSchema = append(usingSchema, useSch...)
 			sch = append(sch, useSch...)
@@ -16659,6 +16713,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 			usingScans = append(usingScans, usingNode)
 			offset += len(useTbl.Columns)
+			if usingBinding.ctidColIdx > 0 {
+				offset++
+			}
 		}
 		ctx := newResolveContext(bindings, sch, ps)
 		ctx.cat = cat
@@ -16765,6 +16822,8 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		return nil, err
 	}
 
+	defer scope.setCtidStmt(s)()
+
 	// Plan the USING source.
 	var srcIdx int16 = 2
 	// A-01(ii) cut 2 (F5): the USING source shares the statement scope.
@@ -16799,7 +16858,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	// Source-only context for NOT MATCHED INSERT VALUES.
 	sourceOnly := newResolveContext([]rangeBinding{{
 		table: sourceBinding.table, alias: sourceBinding.alias,
-		offset: 0, sourceIdx: srcIdx,
+		offset: 0, sourceIdx: srcIdx, ctidColIdx: sourceBinding.ctidColIdx,
 	}}, sourceSchema, ps)
 	sourceOnly.cat = cat
 	// A-01(ii) cut 2: keep the statement scope (see mergedCtx above).

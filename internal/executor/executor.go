@@ -142,6 +142,9 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 		if err != nil {
 			return nil, err
 		}
+		if foreignFilterIsTrue(p) {
+			return child, nil
+		}
 		// M0118-0002 (design 0118-0137): hand a Filter sitting directly above a
 		// SeqScan its spatial predicate so a SERIALIZABLE scan of a GiST-indexed
 		// table can take per-matching-tuple grid-cell SIREAD locks instead of a
@@ -348,6 +351,8 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 			return nil, err
 		}
 		return maybeInstrument(p, newWindowOp(p, child), scope), nil
+	case *optimizer.ForeignScan:
+		return maybeInstrument(p, newForeignScanOp(p), scope), nil
 	case *optimizer.SeqScan:
 		// EX1-01: stamp the threaded bound. effectiveDeformBound maps
 		// None/Full to full width; a narrow bound narrows the survivor
@@ -963,6 +968,9 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		childIdx, err := tree.buildRec(p.Child, deformBoundBelow(p, bound))
 		if err != nil {
 			return noChild, err
+		}
+		if foreignFilterIsTrue(p) {
+			return childIdx, nil
 		}
 		// M0118-0002 (design 0118-0137): a Filter directly above a SeqScan hands
 		// the scan its spatial predicate so a SERIALIZABLE scan of a GiST-indexed

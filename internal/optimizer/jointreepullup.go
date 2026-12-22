@@ -538,6 +538,7 @@ func bindPulledBodyScope(sub *parser.SelectStmt, parent *resolveContext, cat cat
 	bodyCtx.cat = cat
 	bodyCtx.parent = parent
 	bodyCtx.settings = ps
+	annotateForeignLeaves(node, sub, bodyCtx, cat)
 	leafScans, onQuals, why, ok := flattenPulledBodyTree(node, len(bodyCtx.bindings))
 	if !ok {
 		return nil, nil, nil, nil, why, false
@@ -601,6 +602,9 @@ func flattenPulledBodyTree(node Node, wantLeaves int) ([]Node, []Expr, string, b
 	}
 	for _, l := range leaves {
 		if _, isScan := l.(*SeqScan); isScan {
+			continue
+		}
+		if _, isForeign := l.(*ForeignScan); isForeign {
 			continue
 		}
 		// A `*CTEScan` is a base rel of the pulled jointree, as PG's CTE

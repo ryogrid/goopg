@@ -124,6 +124,8 @@ func EstimateRows(n Node) int64 {
 	switch x := n.(type) {
 	case *SeqScan:
 		return seqScanRows(x)
+	case *ForeignScan:
+		return x.EstRelRows
 	case *IndexScan:
 		// Equality probe → 1 row per call site; a bound-less scan reads the
 		// whole relation (M0127-P5.9-h, see indexScanRows).
@@ -1286,6 +1288,12 @@ func fanOutAppendRel(tbl *catalog.Table, scan Node) bool {
 			}
 			return
 		}
+		if fs, ok := n.(*ForeignScan); ok {
+			if fs.InheritParentOID == tbl.OID || fs.LockParentOID == tbl.OID {
+				found = true
+			}
+			return
+		}
 		kids, _ := planChildNodes(n)
 		for _, k := range kids {
 			walk(k)
@@ -2406,7 +2414,7 @@ func groupVarSourceNode(idx int, child Node, depth int) Node {
 		return nil
 	}
 	switch x := child.(type) {
-	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan:
+	case *SeqScan, *IndexScan, *IndexOnlyScan, *BitmapHeapScan, *ForeignScan:
 		return nil
 	case *Filter:
 		return groupVarSourceNode(idx, x.Child, depth+1)
@@ -2503,6 +2511,8 @@ func setOpExpandsTableHierarchy(so *SetOp) bool {
 		case *IndexOnlyScan:
 			tbl = sc.Table
 		case *BitmapHeapScan:
+			tbl = sc.Table
+		case *ForeignScan:
 			tbl = sc.Table
 		}
 		if tbl != nil && (tbl.PartitionParentOID != 0 || len(tbl.InheritsParentOIDs) > 0) {
@@ -3086,6 +3096,11 @@ func singleLeafScanTable(scan Node, oid uint32) *catalog.Table {
 			scan = x.Child
 		case *SeqScan:
 			if x.Table != nil && x.Table.OID == oid {
+				return x.Table
+			}
+			return nil
+		case *ForeignScan:
+			if x.Table.OID == oid {
 				return x.Table
 			}
 			return nil

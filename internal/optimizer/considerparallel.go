@@ -185,6 +185,9 @@ func relConsiderParallel(leaf Node, tbl *catalog.Table, cat catalog.Catalog) boo
 		base = f.Child
 	}
 	switch x := base.(type) {
+	case *ForeignScan:
+		// No IsForeignScanParallelSafe.
+		return false
 	case *SeqScan:
 		// RTE_RELATION: temp is parallel-restricted (:610-622), and goopg's
 		// virtual catalog relations are backed by per-leader callbacks
@@ -399,6 +402,9 @@ func subtreeHasNoParallelHazard(n Node, cat catalog.Catalog) bool {
 			for _, c := range legacyDisplayChildren(cur) {
 				walk(c)
 			}
+			return
+		case *ForeignScan:
+			ok = false
 			return
 		case *SeqScan, *IndexScan, *IndexOnlyScan, *Values, *GenerateSeries,
 			*GenerateSubscripts, *FromUnnest, *UserSrfScan, *CTEScan,

@@ -230,7 +230,9 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	}
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName))
 	node, err := optimizer.PlanWithSettings(stmts[0], planCat, sessionPlannerSettings(sess))
-	if err != nil {
+	// Such a COPY is planned below, once ectx exists.
+	needsSession := errors.Is(err, optimizer.ErrFdwSessionRequired)
+	if err != nil && !needsSession {
 		code, msg := planErrorFields(err)
 		// Carry any planner hint (e.g. "Try the COPY (SELECT ...) TO
 		// variant." for a COPY-from-view rejection) onto the wire.
@@ -240,7 +242,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		return nil, nil
 	}
 	plan, ok := node.(*optimizer.Copy)
-	if !ok {
+	if !ok && !needsSession {
 		// Wire layer routed this here only because the SQL starts
 		// with "COPY "; if the planner returned something else, the
 		// SQL was a non-COPY statement that happened to start with
@@ -413,6 +415,14 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 			return nil, err
 		}
 		return nil, e.readyForQuery(w)
+	}
+	if needsSession {
+		node, err := optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess))
+		if err != nil {
+			code, msg := planErrorFields(err)
+			return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
+		}
+		plan = node.(*optimizer.Copy)
 	}
 	switch plan.Direction {
 	case optimizer.CopyTo:
@@ -941,6 +951,10 @@ func planErrorFields(err error) (errcodes.Code, string) {
 	if errors.As(err, &pe) {
 		return errcodes.Code(pe.Code), pe.Message
 	}
+	var ee *executor.ExecError // a foreign-data wrapper's callback
+	if errors.As(err, &ee) {
+		return execErrCode(ee), execErrMsg(ee)
+	}
 	return errcodes.FeatureNotSupported, err.Error()
 }
 
@@ -949,6 +963,10 @@ func planErrorFields(err error) (errcodes.Code, string) {
 func planErrorHintFields(err error) []libpq.ErrorField {
 	var pe *optimizer.PlanError
 	if !errors.As(err, &pe) {
+		var ee *executor.ExecError
+		if errors.As(err, &ee) {
+			return execErrDetailFields(ee)
+		}
 		return nil
 	}
 	var fields []libpq.ErrorField
@@ -1042,6 +1060,10 @@ func newPlannerExtendedQueryError(err error) *extendedQueryError {
 			Hint:     pe.Hint,
 			Position: pos,
 		}
+	}
+	var ee *executor.ExecError
+	if errors.As(err, &ee) {
+		return newExtendedQueryError(ee)
 	}
 	return &extendedQueryError{Code: errcodes.FeatureNotSupported, Message: err.Error()}
 }

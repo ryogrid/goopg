@@ -13,20 +13,26 @@ Current state: [appendix a3](appendix/a3-current-planner-executor.md).
 
 ```go
 type FdwPlanRoutine interface {
-    GetForeignRelSize(*FdwRelContext, *RelOptInfo) error
-    GetForeignPaths(*FdwRelContext, *RelOptInfo) error
-    GetForeignJoinPaths(*FdwJoinContext) error
-    GetForeignUpperPaths(*FdwUpperContext) error
-    GetForeignPlan(*FdwPlanContext, *Path) (*ForeignScan, error)
-    IsForeignRelUpdatable(FdwEnv, *catalog.Table) int
-    PlanForeignModify(FdwEnv, *ForeignModify) error
-    PlanDirectModify(FdwEnv, *ForeignModify) (*ForeignScan, bool, error)
+    GetForeignRelSize(*FdwRelContext) error
+    GetForeignPaths(*FdwRelContext) error
+    GetForeignPlan(*FdwRelContext, *Path) (*ForeignPlan, error)
+}
+type FdwSession interface { // implemented by *executor.Context
+    FdwSetting(name string) (string, bool)
+    FdwUserOID(checkAsUser string, set bool) uint32
 }
 ```
 
-`FdwEnv` gives access to what the planner lacks today: catalog option accessors, the checking user, GUCs, and
-`RemoteExplain(sql)` for `use_remote_estimate` (which needs the session's connection). Only callbacks used by
-`postgres_fdw` exist (R4).
+A callback joins the interface together with its caller: join and upper paths in P9 and P10, the modification callbacks in P8.
+One object implements this interface and `FdwExecRoutine` (06 §1) and is registered in `internal/fdw` under the library and symbol of the handler function.
+
+`FdwRelContext` is `PlannerInfo` and `RelOptInfo` as far as a base relation needs them: the restriction list before the leaf's columns are narrowed, the needed attributes, query pathkeys with the
+relation's column offset, the range-table index, row mark, user, `relpages`/`reltuples`, and `FdwEnv` (catalog, settings, session). `ForeignPlan` returns the quals that stay local, expressions the
+wrapper evaluates at run time (`FdwExprs`, rewritten by later passes like any other expression) and private data. The local quals are a leaf-local `Filter` node above the
+scan, not a field of it, so every pass that knows filters works unchanged. For `use_remote_estimate` the wrapper asserts `FdwEnv.Session` to `*executor.Context` and uses its connection cache.
+
+The needed attributes are computed from the statement as written (`foreignNeed`), since goopg has no `attr_needed`: references outside WHERE and ON, and conjuncts that are not restrictions of the relation. Where it cannot tell it asks for
+all columns: parenthesised joins, NATURAL joins, column alias lists, locking clauses, and sources of UPDATE, DELETE and MERGE.
 
 It travels with the catalog wrapper / `planState`, not in `PlannerSettings`: about 20 executor sites (PL/pgSQL, CTAS,
 matviews, CALL, FK checks) call `optimizer.Plan(stmt, cat)` with default settings, and `PlannerSettings` is compared
@@ -36,6 +42,9 @@ with `==`. It has two modes:
 - *schema-only* — for Parse, Describe and view validation: no FDW callback that could connect is run, no handler
   is required, and the result is used for its row type only. The plan that Execute runs is made in full mode.
 
+The extended protocol and standalone COPY plan before they have an execution context. The planner then answers `ErrFdwSessionRequired` for a statement that reads a foreign table, and the caller plans again once the context exists.
+Statements without foreign tables are planned once, where they always were.
+
 `ForeignScan`, `ForeignModify` and `PathForeign` are new; `RelOptInfo` and `Path` gain
 `Foreign` fields that play the role of `fdw_private`, `serverid`, `userid`, `fdwroutine`.
 
@@ -43,8 +52,8 @@ with `==`. It has two modes:
 
 At the `SeqScan` construction sites of `planScanRangeVar` (plain, inheritance parent and child,
 partition leaves) a foreign table produces a `ForeignScan` leaf. Every one of the 64 type switches on `*SeqScan` is
-reviewed; the list in a3 §2.1 must handle the node explicitly. A guard test enumerates
-plan-node switches so that a missing arm fails a test rather than producing a bad estimate.
+reviewed; the list in a3 §2.1 must handle the node explicitly. A guard test (`TestSeqScanUsersKnowForeignScan`) finds every switch and assertion on `*SeqScan`
+without one on `*ForeignScan`; the exceptions are listed there with a reason.
 
 A foreign scan is never parallel-safe (upstream sets no `IsForeignScanParallelSafe`), including inside goroutine-built hash tables: connections are not shareable.
 
@@ -121,13 +130,14 @@ DISTINCT, window functions and set operations are not pushed by upstream 18 and 
 
 Foreign relations are excluded from the local lock set. As in `deparseLockingClause` (:1479), the remote query gets
 `FOR UPDATE`/`FOR SHARE` when the relation is the target of UPDATE/DELETE or has a row mark: KEY SHARE and SHARE → `FOR SHARE`, NO KEY UPDATE and UPDATE → `FOR UPDATE`; NOWAIT and SKIP LOCKED are not transmitted; in pushed joins `OF rN`.
+As in `transformLockingClause`, a clause covers the relations inside a subquery or view it names; `lockScope` in the planner state carries it down, so that the wrapper knows the lock (`ForeignScan.RowMark`) when it plans.
 If one foreign path covers the whole query it replaces the `LockRows` node (FINAL above); otherwise the node remains and passes foreign rows through.
 
 ## 7. Plan caching
 
 DDL on servers, mappings, wrappers or foreign-table options invalidates cached plans through `OnCommitDDL`.
-The plan cache is shared between sessions and its key has no role. Plans that contain a pushed foreign join or used remote estimates are therefore not cached (upstream marks role dependence with `PlannedStmt.dependsOnRole`).
-Other plans with foreign scans may be; `FdwPrivate` is immutable after planning.
+The plan cache is shared between sessions and its key has no role. So plans with a foreign scan are not cached at all: which of them depend on the role or on a remote estimate is known to the wrapper only (upstream marks role dependence with `PlannedStmt.dependsOnRole`).
+Within one statement a plan can run more than once (subplans, PL/pgSQL loops); `FdwPrivate` is immutable after planning.
 
 ## 8. Acceptance
 
