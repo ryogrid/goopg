@@ -19579,13 +19579,15 @@ Movement: yes — regress alter\_table 587→583, multirangetypes 1830→1828
     - Movement: none on regress \(13 cases against a HEAD binary, all unchanged; no pinned case uses the qualified spelling\); fire set 99/99, no plan changed\.
     - Test: TestPort\_QualifiedCharIsTheOneByteType \(PG 18\.3 arm; fails on HEAD\), TestQualifiedCharIsTheOneByteType, TestFigureIndexColname row\.
     - Still differs: array casts of the CHAR keyword type as `"char"\[\]` \(M0150\-0066\); format\_type\(bpchar, \-1\) \(M0150\-0067\)\.
-- [ ] **M0149-0001h1a40 — RowDescription sends table OID 0 and column 0 for every field** (filed 2026-11-18 by M0149-0001h1a38)
+- [x] **M0149-0001h1a40 — RowDescription sends table OID 0 and column 0 for every field** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
   - PG sends resorigtbl and resorigcol for a column that is a plain reference to a table column
     \(printtup.c; set by markTargetListOrigins, parse\_target.c\). libpq exposes them as PQftable and PQftablecol.
   - Resume: record the origin on optimizer.SchemaColumn where the target list is built, carry it through
     subqueries and views as markTargetListOrigin does, and fill FieldDescription in wireFieldDescription.
+  - Done 2026\-12\-23: markTargetListOrigins ported over the parsed SELECT \(optimizer/target\_origins\.go: relations incl\. views, subquery / CTE recursion with alias lists, USING / NATURAL merged columns by join type\), stamped on the plan root's output schema \(SchemaColumn\.OrigTable / OrigCol\) and sent as the RowDescription table OID / column number on the simple, extended Describe / Execute and cursor paths\. A libpq PQftable / PQftablecol probe of 21 queries matches PG 18\.3 on all three paths, except a column after a DROP COLUMN \(goopg renumbers, no attisdropped — M0149\-0105 ledger\) and NATURAL JOIN's merged column \(M0150\-0125\)\. Test: TestTargetListOrigins\. Design: m0149\-0001h1a40\-rowdescription\-origins\.md\.
+Movement: none — wire metadata fix; psql and the regress / plan instruments do not read RowDescription origins
 - [ ] **M0149-0001h1a41 — result types and labels that still differ from PG 18.3** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21525,6 +21527,18 @@ completion path.
   Origin: M0149\-0001h1a36
   - Proof: a temp table's pg\_class heap row carries relnamespace = public \(buildUserPGClassRow → namespaceOIDForSchema\); the virtual pg\_class shows pg\_temp\_N, but a PG reader of the heap \(standby, pg\_upgrade\-style tools\) sees public\. Separately, deleteRelationRowtypeFromCatalogHeap stores the stamped names in deletedRowtypes \(pg\_type\_array\_name\.go\) and a DROP never consumes them, so the map grows by one entry per dropped relation until restart\.
   - Scope: buildUserPGClassRow relnamespace via relationTypeNamespaceOID; drop the deletedRowtypes entry in the DROP paths \(or key it to the statement\)\.
+- [ ] **M0150-0125 — an unqualified reference to a NATURAL JOIN's merged column is "ambiguous"** \(filed 2026\-12\-23 by M0149\-0001h1a40; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a40
+  - Proof: `create table t1 \(a int, b text\); create table t2 \(a int, e int\); select a, t2\.a from t1 natural join t2` — PG returns both columns \(the bare `a` is the merged join column\); goopg raises 42702 `column reference "a" is ambiguous`\. `\.\.\. join t2 using \(a\)` resolves correctly\.
+  - Scope: the planner's column resolution must treat NATURAL's common columns as merged join columns, as it does for USING \(transformFromClauseItem builds the same USING list for NATURAL\)\.
+- [ ] **M0150-0126 — RETURNING lists send no RowDescription origins** \(filed 2026\-12\-23 by M0149\-0001h1a40; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a40
+  - Proof: `insert into t1 values \(1, 'x'\) returning a, b` — PG's RowDescription carries t1 / attnum for `a` and `b` \(transformReturningList calls markTargetListOrigins\); goopg sends 0 / 0 \(stampTargetOrigins covers SELECT only\)\.
+  - Scope: stamp the RETURNING schema of INSERT / UPDATE / DELETE / MERGE in planWithRtableSize, the target relation being the origin of its own columns\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

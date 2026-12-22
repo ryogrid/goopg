@@ -304,6 +304,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if st.foreignLeaves && plannerSet.EnableAsyncAppend {
 		markAsyncAppends(node, cat)
 	}
+	// markTargetListOrigins: resorigtbl / resorigcol of a SELECT's output,
+	// for RowDescription (M0149-0001h1a40).
+	if sel, ok := stmt.(*parser.SelectStmt); ok {
+		stampTargetOrigins(sel, node, cat)
+	}
 	return node, int(scope.next - 1), nil
 }
 

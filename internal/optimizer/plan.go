@@ -49,6 +49,14 @@ type SchemaColumn struct {
 	// its output and whole-row dedup (distinctOp) excludes them from the
 	// dedup key. M0143-0009.
 	Resjunk bool
+	// OrigTable / OrigCol are the target's origin when it is a plain
+	// reference to a column of a table, view or other relation: PG's
+	// resorigtbl / resorigcol (markTargetListOrigins, parse_target.c), sent in
+	// RowDescription and read by libpq's PQftable / PQftablecol. 0 when the
+	// column has no such origin. Set on a top-level SELECT's output only.
+	// M0149-0001h1a40.
+	OrigTable uint32
+	OrigCol   int16
 }
 
 // Expr is implemented by every planner expression. The planner
