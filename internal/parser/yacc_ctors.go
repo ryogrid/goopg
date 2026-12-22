@@ -83,7 +83,13 @@ func NewSelectStmt(pos int) *SelectStmt { return &SelectStmt{pos: pos} }
 // already exists in op.go; this alias documents the cross-package usage.
 // (No new code; see op.go ParseBinaryOp/ParseUnaryOp.)
 
+// NewFromExpr: joins are left-deep, so the parentheses of a join that is the
+// left side mean nothing, and its tables stay tables of this FROM item.
 func NewFromExpr(pos int, base RangeVar, joins []JoinExpr) FromExpr {
+	if base.GroupedJoinUnaliased && len(base.Subquery.FromExprs) == 1 {
+		inner := base.Subquery.FromExprs[0]
+		return FromExpr{pos: pos, Base: inner.Base, Joins: append(append([]JoinExpr(nil), inner.Joins...), joins...)}
+	}
 	return FromExpr{pos: pos, Base: base, Joins: joins}
 }
 func NewSortBy(pos int, expr Expr, desc bool, usingOp string) SortBy {

@@ -105,7 +105,7 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 		return nil, &PlanError{
 			Pos:     s.Pos(),
 			Code:    "42P01",
-			Message: fmt.Sprintf("relation %q does not exist", s.Table.Name),
+			Message: fmt.Sprintf("relation %q does not exist", s.Table),
 		}
 	}
 
