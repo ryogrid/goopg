@@ -105,14 +105,13 @@ var fdwScanDiffers = differs(map[string][]string{
 	"a condition on a NULL parameter is not found to be false while planning": {
 		`EXECUTE p(NULL)`, `\ext SELECT * FROM small WHERE a = $1::int | NULL`,
 	},
-	"goopg runs a subquery again with other cursors, or not at all for a value it had, and ends it after the statement": {
+	"goopg runs a subquery again with other cursors, or not at all for a value it had": {
 		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o`,
 		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,
 		`SELECT l.a, (SELECT b FROM small2 s WHERE s.a = l.a) FROM loc l`,
 		`SELECT l.a, (SELECT count(*) FROM (SELECT * FROM small2 s OFFSET 0) x WHERE x.a > 1 OR l.a IS NULL) FROM loc l`,
 		`SELECT l.a, x.b FROM loc l, LATERAL (SELECT b FROM small2 s WHERE s.a >= l.a ORDER BY a LIMIT 1) x`,
 		`SELECT l.a, x.b FROM loc l LEFT JOIN LATERAL (SELECT b FROM small2 s WHERE s.a = l.a OFFSET 0) x ON true`,
-		`SELECT l.a FROM loc l WHERE l.a NOT IN (SELECT a FROM small2 s WHERE s.a IS NOT NULL)`,
 	},
 	"another join order": {`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM small2 s WHERE s.a = l.a)`},
 	"a cursor's plan is closed at its end, and FETCH ABSOLUTE does not go back from there, which is so for local tables too": {

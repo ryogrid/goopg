@@ -3707,6 +3707,9 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	if err := op.Close(); err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
+	// Before the commit and before the client hears of the end: a subquery can
+	// have a remote cursor open.
+	ctx.CloseSubPlans()
 
 	// Emit the statement's queued NOTICE / WARNING messages before
 	// CommandComplete (M0097-0008/0020/0021); executorNoticeFrames is shared
