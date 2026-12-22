@@ -18135,6 +18135,14 @@ func castTargetLabel(t string) string {
 // pgTypeofDisplayName maps a planner type name to the display name pg_typeof returns.
 // Mirrors PostgreSQL's format_type_be for common types. M0097-0035.
 func pgTypeofDisplayName(t catalog.Type) string {
+	// An array column keeps its element type in Name with IsArray set: its
+	// type is the element's array type, which format_type_be prints as
+	// `element[]`. M0149-0001h1a41.
+	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		elem := t
+		elem.IsArray = false
+		return pgTypeofDisplayName(elem) + "[]"
+	}
 	switch strings.ToLower(t.Name) {
 	case "int4", "int", "integer", "serial":
 		return "integer"

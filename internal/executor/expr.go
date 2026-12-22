@@ -21515,6 +21515,26 @@ const unknownPseudoTypeOID = 705
 // multirange types via a live catalog lookup (mirroring the `::regtype`
 // cast's own string->OID resolution). M0122-0005 pg_typeof()::oid follow-up.
 func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
+	// `element[]` is the element type's array type (typarray): a built-in
+	// element's from the array OID table, a user type's from its registry
+	// entry. M0149-0001h1a41.
+	if elem, ok := strings.CutSuffix(name, "[]"); ok && !strings.HasSuffix(elem, "[]") {
+		if eoid := pgTypeofOIDForName(cat, elem); eoid != catalog.OIDText || strings.EqualFold(elem, "text") {
+			if arr := catalog.ArrayOIDForBase(eoid); arr != 0 {
+				return arr
+			}
+			if en, ok := catalog.BuiltinFormatTypeName(eoid); ok {
+				if arr, ok := catalog.BuiltinTypeOIDByFormatName(en + "[]"); ok {
+					return arr
+				}
+			}
+			if cat != nil {
+				if arr := userTypeArrayOID(cat, eoid); arr != 0 {
+					return arr
+				}
+			}
+		}
+	}
 	if name == `"char"` {
 		return catalog.OIDChar
 	}
@@ -23248,4 +23268,23 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 		parts = append(parts, part)
 	}
 	return strings.ToUpper(tbl.PartitionMethod) + " (" + strings.Join(parts, ", ") + ")"
+}
+
+// userTypeArrayOID is a user type's typarray: the array type the registries
+// record beside the enum / domain / composite / range type of OID oid, 0 when
+// oid is no such type. M0149-0001h1a41.
+func userTypeArrayOID(cat catalog.Catalog, oid uint32) uint32 {
+	if et, ok := cat.LookupEnumByOID(oid); ok {
+		return et.ArrayOID
+	}
+	if d, ok := cat.LookupDomainByOID(oid); ok {
+		return d.ArrayOID
+	}
+	if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
+		return ct.ArrayOID
+	}
+	if rt, ok := cat.LookupRangeTypeByOID(oid); ok {
+		return rt.ArrayOID
+	}
+	return 0
 }

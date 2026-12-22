@@ -30,3 +30,18 @@ func TestWholeRowPgTypeofIsTheRelationRowtype(t *testing.T) {
 		}
 	}
 }
+
+// TestPgTypeofArrayColumns: an array column's type is its element's array
+// type — `int[]` is integer[], an enum array en[] — not the element type
+// goopg reported. Each want is PG 18.3's answer. M0149-0001h1a41.
+func TestPgTypeofArrayColumns(t *testing.T) {
+	ctx, _, cleanup := newDDLFixture(t)
+	t.Cleanup(cleanup)
+	runSQL(t, ctx, "CREATE TYPE pta_en AS ENUM ('a')")
+	runSQL(t, ctx, "CREATE TABLE pta (i int[], tx text[], e pta_en[])")
+	runSQL(t, ctx, "INSERT INTO pta VALUES ('{1}', '{a}', '{a}')")
+	q := "SELECT pg_typeof(i)::text, pg_typeof(tx)::text, pg_typeof(e)::text, pg_typeof(i[1])::text, pg_typeof(array[1,2])::text FROM pta"
+	if got, want := strings.Join(renderRows(runSQL(t, ctx, q)), ";"), "integer[]|text[]|pta_en[]|integer|integer[]"; got != want {
+		t.Errorf("got %q, want PG's %q", got, want)
+	}
+}

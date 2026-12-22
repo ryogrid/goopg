@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–2
+Status: in progress (2026-12-23), slices 1–3
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -44,12 +44,40 @@ rowsecurity, name, aggregates and strings are unchanged.
     misc\_functions 186, create\_function\_sql 39, create\_procedure 29,
     psql 215, polymorphism 672, rangefuncs 796.
 
+## Slice 3 (landed)
+
+- `pg_typeof` of an array kept only the element type: `int[]` reported
+  integer and `en[]` reported en.
+  - The planner keeps an array column's element type in `Type.Name`, with
+    `IsArray` set.
+  - `pgTypeofDisplayName` now prints the element's name followed by `[]`.
+  - `pgTypeofOIDForName` resolves `element[]` to the element's typarray:
+    the built-in array table for a built-in element, or the registry's
+    ArrayOID for a user element (`userTypeArrayOID`).
+- Verification: probes match PG for int[], text[], enum[], a subscript and
+  `array[1,2]`. Test: `TestPgTypeofArrayColumns`.
+- Regress: arrays 680 → 675 in the inventory (the int2vector[] and
+  oidvector[] pg\_typeof lines). The other 8 pg\_typeof cases are
+  unchanged against a HEAD build: aggregates, domain, identity,
+  polymorphism, rangefuncs, sqljson, subselect, with.
+
 ## Still open on the task
 
 - `select wt from wt` is `record`; PG gives the rowtype. The RowExpr now
   carries RowTypeOID (M0149-0001h1a36), but the wire type does not use it
   yet.
-- A `wdom[]` column is `integer[]`; PG gives `wdom[]`.
+- Domain columns:
+  - A `wdom[]` column's wire type is `integer[]`; PG gives `wdom[]`, an
+    array over a domain being a real array type. printtup sends the base
+    type only for a scalar domain.
+  - `pg_typeof` of a domain column prints the base type; PG prints the
+    domain.
+  - `y[1]` of a `vdom[]` column drops the base typmod.
+  - The cause: planner column types carry only the resolved base type.
+    `Column.DeclaredTypeName` would have to reach the scan schema and
+    ColumnRef, without leaking into derived expressions, where PG gives the
+    base type (`x + 1` is integer).
+- `pg_typeof(array[[1]])` is text; PG gives integer[].
 - Typmods: a UNION keeps the left branch's typmod, where PG gives -1 when
   the branches differ. `array[vc]` and `array[nu]` drop the element
   typmod, which PG keeps.

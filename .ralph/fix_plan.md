@@ -19605,7 +19605,9 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
     - Regress: collate 149→148 \(inventory updated\); 13 other cases unchanged vs HEAD\.
   - Progress 2026\-12\-23 \(slice 2\): the pg\_proc view types proname name, provolatile and prokind "char" \(initdb/pg\_proc\_view\.go\); \\gdesc and value probes identical to PG 18\.3; pg\_dump / psql port tests pass\.
     - Regress: 8 pg\_proc\-reading cases unchanged vs HEAD \(opr\_sanity, type\_sanity, misc\_functions, create\_function\_sql, create\_procedure, psql, polymorphism, rangefuncs\)\.
-    - Still open here: whole\-row wire type \(record\), `wdom\[\]` column type, UNION / array typmods, pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change: those column lists drive the pg\_attribute heap encoding\), void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
+  - Progress 2026\-12\-23 \(slice 3\): pg\_typeof of an array column is its element's array type \(pgTypeofDisplayName honours IsArray; pgTypeofOIDForName resolves `x\[\]` to typarray, built\-in or user\); TestPgTypeofArrayColumns\.
+    - Regress: arrays 680→675 \(inventory\); 8 other pg\_typeof cases unchanged vs HEAD\.
+    - Still open here: whole\-row wire type \(record\); domain columns — `wdom\[\]` wire type \(PG sends the domain array type, the base only for a scalar domain\), pg\_typeof of a domain column \(PG: the domain\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); `pg\_typeof\(array\[\[1\]\]\)` is text; UNION / array typmods; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\); void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
 - [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
