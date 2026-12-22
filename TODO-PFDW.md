@@ -81,13 +81,13 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 - [x] P7a-1 Plan/exec interfaces, `FdwEnv`, `ForeignScan` node, all type switches, guard test
 - [x] P7a-2 Finalize pass for leaves the join search does not see
-- [~] P7a-3 Cursor-based execution, rescan, parameters, value conversion
-- [~] P7a-4 EXPLAIN
-- [ ] P7b-1 WHERE pushdown, relation size, costs
-- [ ] P7b-2 Expression corpus diff against the oracle
-- [ ] P7c-1 Sorted paths, row locks
-- [ ] P7c-2 `use_remote_estimate`
-- [ ] G7 Phase gate
+- [x] P7a-3 Cursor-based execution, rescan, parameters, value conversion
+- [x] P7a-4 EXPLAIN
+- [x] P7b-1 WHERE pushdown, relation size, costs
+- [x] P7b-2 Expression corpus diff against the oracle
+- [x] P7c-1 Sorted paths, row locks
+- [x] P7c-2 `use_remote_estimate`
+- [x] G7 Phase gate
 
 ## P8 — Data modification (design 06)
 
@@ -142,3 +142,4 @@ See the deviation table in the design README. Additional items found during impl
 - P4 (existing defect, not part of this work): PL/pgSQL statements get no fresh snapshot under READ COMMITTED, so the documented upsert retry loop never ends when another session inserts the key first. Needs its own task.
 - P2: ALTER EXTENSION ADD/DROP of rare object kinds (cast, transform, collation, ...) and SET SCHEMA of extensions with types or operators raise 0A000. postgres_fdw is not affected.
 - Gates G1, G2, G4 were run together on 293a25720: units, `internal/postmaster`, `internal/initdb` (needs more than the gate's 10 minutes on a busy host), extension/foreign testport tests, tpch-spotcheck, TPC-DS SF0.25 (99 of 99, plans unchanged).
+- P7: differences from the original's plans are listed with reasons in the scan test; the main ones are in design 05. Existing goopg defects reported by the P7 agent, not yet confirmed, outside this work: `float8 * int` yields 0 for NULL; a parameterised nested loop in a correlated subquery can use the wrong outer reference; an aggregate whose arguments are all outer columns is computed at the wrong level.
