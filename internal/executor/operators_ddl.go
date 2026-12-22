@@ -19982,6 +19982,48 @@ func sameRoutineType(a, b parser.ColumnType) bool {
 	return an == bn
 }
 
+// checkRoutineTypesOnSearchPath refuses a bare argument or result type (ret,
+// nil for a procedure) that is
+// a domain only outside search_path, as typenameType does for
+// interpret_function_parameter_list (42704 `type d does not exist` at the
+// type, functioncmds.c:266) and compute_return_type (42704 `type "d" does not
+// exist`, no position, functioncmds.c:130). M0110-0001e2d.
+func checkRoutineTypesOnSearchPath(ctx *Context, args []parser.FunctionArg, ret *parser.ColumnType) error {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	var path []string
+	offPath := func(t parser.ColumnType) bool {
+		if t.Schema != "" || t.Name == "" {
+			return false
+		}
+		if path == nil {
+			path = searchPathSchemas(ctx)
+		}
+		return domainOffSearchPath(im, path, ctx.CurrentDatabaseOid, t.Name)
+	}
+	display := func(t parser.ColumnType) string {
+		if t.IsArray {
+			return t.Name + "[]"
+		}
+		return t.Name
+	}
+	for _, a := range args {
+		if offPath(a.Type) {
+			pos := a.Type.Pos()
+			if pos == 0 {
+				pos = a.Pos()
+			}
+			return &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %s does not exist", display(a.Type))}
+		}
+	}
+	if ret != nil && offPath(*ret) {
+		return &ExecError{Code: "42704", Message: fmt.Sprintf("type %q does not exist", display(*ret))}
+	}
+	return nil
+}
+
 func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	// interpret_function_parameter_list / compute_return_type: USAGE on
 	// every argument type, then the result type (M0148-0001j3).
@@ -19991,6 +20033,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		}
 	}
 	if err := checkTypeUsage(o.ctx, s.ReturnType.Name); err != nil {
+		return err
+	}
+	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, &s.ReturnType); err != nil {
 		return err
 	}
 	rs := routineRegistry(o.ctx)
@@ -20824,6 +20869,11 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 // Routines() registry (M0015 Stage B). Mirror of execCreateFunction
 // but without RETURNS — procedures use OUT/INOUT params instead.
 func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
+	// interpret_function_parameter_list serves CREATE PROCEDURE too.
+	// M0110-0001e2d.
+	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, nil); err != nil {
+		return err
+	}
 	rs := routineRegistry(o.ctx)
 	if rs == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "CREATE PROCEDURE requires routine registry"}
@@ -25512,6 +25562,70 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	return t, name, nil
 }
 
+// domainOffSearchPath reports a bare type name that names only domains in
+// schemas outside the search path. TypenameGetTypid (namespace.c) looks a bare
+// type name up in pg_catalog and then each schema on search_path, so such a
+// name is 42704 "type does not exist" wherever a type name is written. A
+// built-in type, or an enum, composite, range or table row type of that name,
+// still resolves (those registries do not follow search_path yet; see the
+// deferral ledger, M0110-0001e2d). M0110-0001e2d.
+func domainOffSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, name string) bool {
+	if im == nil {
+		return false
+	}
+	name = strings.ToLower(name)
+	if _, exists := im.LookupDomain(name, dbOid); !exists || isBuiltinTypeName(name) {
+		return false
+	}
+	if domainOnSearchPath(im, schemas, dbOid, name) != nil {
+		return false
+	}
+	if _, ok := im.LookupEnum(name); ok {
+		return false
+	}
+	if im.LookupCompositeType(name) != nil {
+		return false
+	}
+	if _, ok := im.LookupRangeType(name); ok {
+		return false
+	}
+	if _, ok := im.LookupRangeTypeByMultirangeName(name); ok {
+		return false
+	}
+	if _, ok := im.LookupTable(parser.ObjectName{Name: name}, dbOid); ok {
+		return false
+	}
+	return true
+}
+
+// domainOnSearchPath is the domain a bare name denotes along search_path
+// (pg_catalog first, then each schema in order), or nil. Each same-named
+// domain's own schema is compared, so a domain the per-schema registry key
+// does not reach (information_schema's) is found too. M0110-0001e2d.
+func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, name string) *catalog.Domain {
+	if dbOid == 0 {
+		dbOid = catalog.DefaultDBOid
+	}
+	name = strings.ToLower(name)
+	var cands []*catalog.Domain
+	for _, d := range im.AllDomains() {
+		if d.DBOid == dbOid && strings.EqualFold(d.Name, name) {
+			cands = append(cands, d)
+		}
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	for _, sch := range append([]string{"pg_catalog"}, schemas...) {
+		for _, d := range cands {
+			if strings.EqualFold(im.SchemaNameForOID(d.EffectiveTypeNamespace()), sch) {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
 // castDomainBase returns the base type name of the domain named name, or ""
 // when name is not a domain (or im is nil).
 func castDomainBase(im *catalog.InMemory, name string) string {
@@ -29433,6 +29547,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// M0110-0001e2.
 	if s.Schema != "" && o.ctx.Catalog.SchemaOID(s.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
 		return &ExecError{Code: "3F000", Message: fmt.Sprintf("schema %q does not exist", s.Schema)}
+	}
+	// DefineDomain → typenameType: a bare base type that is a domain only
+	// outside search_path does not exist (42704 at the type). M0110-0001e2d.
+	if elem, _ := depTypeRef(s.BaseType); !strings.Contains(s.BaseType, ".") &&
+		domainOffSearchPath(cat, searchPathSchemas(o.ctx), o.ctx.CurrentDatabaseOid, elem) {
+		return &ExecError{Code: "42704", Pos: s.TypePos(), Message: fmt.Sprintf("type %q does not exist", s.BaseType)}
 	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	// Resolve the domain's schema to a namespace OID first: the registry is

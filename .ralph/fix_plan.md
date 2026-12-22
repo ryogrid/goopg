@@ -3121,9 +3121,31 @@ Already complete within M0110 (detail in git history): **M0110-0004** pg_resetwa
 (RW-001..004 PASS), **M0110-0007 / M0110-0010** B-tree split & vacuum sibling
 prev-link fixes.
 
-- [ ] **M0110-0001 — pg_dump TAP**.
+- [!] **M0110-0001 — pg_dump TAP**.
   Kind: recon
   Parent: none
+  - **ESCALATION 2026\-12\-23 \(lineage budget, Rule A\)\.** The last five
+    completed descendants \(e2, e2a, e2b, e2c, e2d — domain schema,
+    per\-schema registry, column domain reference, search\_path for column
+    DDL, search\_path for casts and signatures\) all carry `Movement: none`,
+    so the root is parked `[!]` until the owner re\-opens it\.
+    - What was attempted: making domains schema\-correct, as 002\_pg\_dump's
+      setup needs \(same\-named domains in two schemas, dumps that name
+      the domain's schema\)\. Each step matched PG 18\.3 probes\.
+    - What each step proved: the work is catalog correctness\. Regress counts
+      did not move, and the 002\_pg\_dump assertion count was not re\-measured
+      after round 1\. `Movement: none` reflects the instrument choice, not a
+      lack of change\.
+    - Remaining blocker: the lineage rule\. Owner call: re\-baseline with
+      the `tap 002_pg_dump` instrument \(re\-run the round\-1 prove\), or
+      close the family\.
+    - Expected movement if unblocked: `tap 002_pg_dump` assertions past the
+      round\-1 count of 36/40\. Regress domain / namespace counts are not
+      expected to move\.
+    - Remaining size: open children e3, f, g, h, i, j, k, l, m \(already
+      filed\)\. **Not filed as a child** \(guard\-refused\): binding by path
+      order and enum / composite / range search\_path, filed instead as
+      M0150\-0116 \(ledger 2026\-12\-23 M0110\-0001e2d\)\.
   - Scope (owner 2026-12-12): `src/bin/pg_dump/t/002_pg_dump.pl`. First step:
     run it against goopg and file one `Kind: impl` child per failing area.
   - Round 1 \(2026\-12\-21\): prove of the upstream \.pl dies in setup at `pg_stat_reset\(\)`\. A scratch copy \(tmp/b8/prove\-pgdump002, setup run without ON\_ERROR\_STOP, its cross\-database `public` DDL removed\) reaches 40 assertions, 36 pass; it then dies at test 39 \(binary\_upgrade pg\_dump cannot parse the `public` schema ACL\), so the dump\-and\-compare phase is not yet mapped\. Children a–l below are the round\-1 areas; `pg_tablespace_location\(\)` is already M0134\-0176b\. Next round: rerun after a and l, map the dump phase\.
@@ -3206,11 +3228,14 @@ prev-link fixes.
   - Scope: domainEntryLocked's bare\-name rule \(single / public / lowest OID\) → the session's search\_path \(pg\_catalog, "$user", public by default\); needs the effective search\_path at every LookupDomain caller that resolves user\-written names, and the enum / composite / range registries share the same rule\.
   - Done 2026\-12\-22 \(column DDL; other bare lookups are e2d\): resolveDomainColumnType \(CREATE TABLE, ADD COLUMN, ALTER COLUMN TYPE\) walks pg\_catalog \+ searchPathSchemas for a bare domain name, first hit wins; a domain of that name only off the path is 42704 `type "d" does not exist` at the type position \(a built\-in of that name still resolves\); a qualified name that is no domain in its schema is 42704 instead of falling through to the global by\-name resolution; unqualified CREATE DOMAIN now goes to the creation namespace — the first existing schema on search\_path, 3F000 when none \(was: always public\)\.
   Movement: none on a regress count — HEAD\-worktree A/B identical for create\_table 119, psql 224, enum, multirangetypes, collate\.windows\.win1252; domain 379, collate 149, namespace 48, create\_type 112, dependency 23 unchanged \(an intermediate build without the creation\-namespace fix took collate 149→163, which is what found it\); TestDomainBareNameFollowsSearchPath
-- [ ] **M0110-0001e2d — casts, function signatures and CREATE DOMAIN … AS d resolve a bare domain name without search\_path** \(filed 2026\-12\-22 by M0110\-0001e2c\)
+- [x] **M0110-0001e2d — casts, function signatures and CREATE DOMAIN … AS d resolve a bare domain name without search\_path** \(filed 2026\-12\-22 by M0110\-0001e2c\)
   Kind: impl
   Parent: M0110-0001
   - Proof: `CREATE SCHEMA a; CREATE DOMAIN a\.d AS int CHECK \(VALUE > 0\); SELECT \(\-1\)::d` returns \-1 \(neither 42704 nor a\.d's CHECK\) although `a` is not on search\_path; `CREATE DOMAIN d2 AS d` and `CREATE FUNCTION f\(x d\)` succeed; PG raises 42704 for all three \(probed 2026\-12\-22; `CREATE TABLE t \(x d\)` is 42704 since e2c\)\.
   - Scope: route every user\-written bare type name through one search\_path resolver \(the loop in resolveDomainColumnType\) — castDomainBase / expr\.go domain casts, routine argument types, DomainBaseType's base chain; the enum / composite / range registries and their CREATE namespace \(they still create unqualified types in public\) follow the same rule\.
+  - Done 2026\-12\-23 \(rejection off the path; binding by path order is M0150\-0116\): one predicate, domainOffSearchPath \(executor/operators\_ddl\.go\) — a bare registered domain name that is no built\-in, has no same\-named domain in pg\_catalog or on the path \(domainOnSearchPath compares each domain's own schema, so information\_schema's domains are found\) and names no enum / composite / range / table row type — refuses: casts and `CAST\(… AS d\)` / `d\[\]` in the analyzer's TypeNameExists \(the path comes from the SearchPathCatalog layer, sessionTypeScope; session\-less plans skip\), CREATE DOMAIN … AS d at the base type, CREATE FUNCTION / CREATE PROCEDURE argument types \(`type d does not exist` at the type\) and RETURNS \(`type "d" does not exist`, no position\)\. Every probe statement matches PG 18\.3 except the cast's CHECK \(M0150\-0114\)\.
+  - Test fix: TestCreateFunctionCapturesBareArgTypeSchema created a function with a bare off\-path domain argument, which PG rejects; it now creates it with `public, offpath` on the path\.
+  Movement: none on a regress count — HEAD\-worktree A/B identical for domain 375, namespace 48, create\_type 109, collate 149, dependency 22, create\_function\_sql 39, alter\_table 587, create\_table 120, polymorphism 672, create\_cast 24, typed\_table 25, rangetypes 437, enum 0, plpgsql 1196, psql 254 \(sequential re\-run; a concurrent A/B collided on psql's \\g files\); TestDomainBareNameInCastsAndRoutines
 - [ ] **M0110-0001e3 — a domain CHECK deparses without the operand casts and parentheses PG prints** \(filed 2026\-12\-21 by M0110\-0001e; 002\_pg\_dump round 1\)
   Kind: impl
   Parent: M0110-0001
@@ -21407,6 +21432,26 @@ completion path.
   Origin: M0110\-0001e
   - Proof: `CREATE DOMAIN d1 AS text NOT NULL; SELECT NULL::d1` \(or `CAST\(NULL AS d1\)`\) returns one NULL row; PG raises 23502 "domain d1 does not allow null values" \(domain\_check\_input\)\. INSERT of NULL into a d1 column is rejected correctly\.
   - Scope: the cast\-to\-domain path \(executor/expr\.go domain check on casts\) skips the not\-null test for a NULL input; apply it as domain\_check\_input does\.
+- [ ] **M0150-0114 — a cast to a domain does not evaluate the domain's CHECK constraints** \(filed 2026\-12\-23 by M0110\-0001e2d; S2 — wrong results; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001e2d
+  - > **ESCALATION 2026\-12\-23 \(S2, wrong results\) — OWNER PLACEMENT NEEDED.** Filed, not selected\.
+  - Proof: `CREATE DOMAIN pd AS int CHECK \(VALUE > 0\); SELECT \(\-1\)::pd` \(also `'\-1'::pd`, `x::pd` over a VALUES column, a schema\-qualified domain\) returns \-1; PG 18\.3 raises 23514 `value for domain pd violates check constraint "pd\_check"` \(ExecEvalConstraintCheck\)\. INSERT of \-1 into a pd column is rejected correctly\. Pre\-existing: deferral ledger 2026\-07\-01 M0119\-0004 row \(non\-IN CHECK predicates unevaluated at cast\)\.
+  - Scope: the cast arm in executor/expr\.go only runs checkDomainInValues \(the `VALUE IN \(…\)` form\); evaluate every CHECK predicate with VALUE bound, as domain\_check\_input / the column path does; M0150\-0113 \(NOT NULL on a cast\) is the same site\.
+- [ ] **M0150-0115 — CREATE FUNCTION / CREATE PROCEDURE accept argument and result types that do not exist** \(filed 2026\-12\-23 by M0110\-0001e2d; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001e2d
+  - Proof: `CREATE FUNCTION f9\(x nosuch\) RETURNS int LANGUAGE sql AS 'select 1'` and `CREATE FUNCTION f9\(\) RETURNS nosuch …` both succeed; PG 18\.3 raises 42704 `type nosuch does not exist` at the type \(interpret\_function\_parameter\_list, functioncmds\.c:266\) and `type "nosuch" does not exist` \(compute\_return\_type, functioncmds\.c:130; a C\-language function instead gets a shell type with a NOTICE\)\.
+  - Scope: resolve each argument and result type with the analyzer's TypeNameExists \(pseudo\-types, `%TYPE`, SETOF, table row types included\) in execCreateFunction / execCreateProcedure; checkRoutineTypesOnSearchPath \(M0110\-0001e2d\) is the place\.
+- [ ] **M0150-0116 — a bare domain name on search\_path binds by path order in casts; enum, composite and range names follow search\_path** \(filed 2026\-12\-23 by M0110\-0001e2d; lineage budget of M0110\-0001 exhausted, so filed here\)
+  Kind: impl
+  Parent: none
+  Origin: M0110\-0001e2d
+  - Proof: the cast arms \(executor/expr\.go LookupDomain\(x\.TargetType\), domainCastWithTypmod, castDomainBase\) bind a bare name through domainEntryLocked's single / public / lowest\-OID rule, so with `public\.d` and `a\.d` and `SET search\_path = a, public` a cast to `d` takes public\.d where PG \(TypenameGetTypid\) takes a\.d; `CREATE TYPE e AS ENUM \(…\)` and composite / range types are created in public and found bare from any schema\.
+  - Scope: resolve the cast target once at plan time to the path's first domain \(domainOnSearchPath\) and carry the qualified DomainReference on the CastExpr; give the enum / composite / range registries the e2a per\-schema keys and the same path walk; their CREATE uses the creation namespace\.
+  - Also \(ledger 2026\-12\-23 M0110\-0001e2d\): postmaster searchPathSchemas maps `search\_path = ''` to public, so bare names still find public's types there; with `search\_path = information\_schema`, `1::cardinal\_number` is 42704 \(pre\-existing\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

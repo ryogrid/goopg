@@ -1054,9 +1054,10 @@ func init() {
 	// resolver, which knows built-in, user, array and qualified names.
 	// M0149-0001h1a85.
 	//
-	// The check only refuses a name that is no type at all: it has no
-	// session, so it cannot apply search_path, and an unqualified user type
-	// of that name in any schema is accepted (the cast itself resolves it).
+	// The check refuses a name that is no type at all, and a bare domain
+	// name found only off the session's search_path (M0110-0001e2d); other
+	// unqualified user types of that name in any schema are still accepted
+	// (the cast itself resolves them).
 	// Array spellings check their element type; float and dec are the SQL
 	// aliases gram.y rewrites. M0149-0001h1a85a.
 	analyzer.TypeNameExists = func(cat catalog.Catalog, schema, name string) bool {
@@ -1070,6 +1071,17 @@ func init() {
 			switch strings.ToLower(name) {
 			case "float", "dec":
 				return true
+			}
+		}
+		// A bare domain name resolves along the session's search_path
+		// (TypenameGetTypid): one only in schemas off the path does not
+		// exist. The planner catalog's search-path layer carries the path;
+		// without one (no session) the check is skipped. M0110-0001e2d.
+		if schema == "" {
+			if im, sp := sessionTypeScope(cat); im != nil && sp != nil {
+				if domainOffSearchPath(im, sp.GetSchemas(), sp.DBOid, name) {
+					return false
+				}
 			}
 		}
 		full := quoteRegIdentPart(name)
@@ -1089,6 +1101,29 @@ func init() {
 		}
 		return false
 	}
+}
+
+// sessionTypeScope peels catalog wrappers down to the in-memory catalog and
+// returns it with the outermost search-path layer that carries a path (nil
+// when there is none).
+func sessionTypeScope(cat catalog.Catalog) (*catalog.InMemory, *catalog.SearchPathCatalog) {
+	var sp *catalog.SearchPathCatalog
+	for cur := cat; cur != nil; {
+		switch x := cur.(type) {
+		case *catalog.InMemory:
+			return x, sp
+		case *catalog.SearchPathCatalog:
+			if sp == nil && x.GetSchemas != nil {
+				sp = x
+			}
+		}
+		u, ok := cur.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return nil, sp
+		}
+		cur = u.Unwrap()
+	}
+	return nil, sp
 }
 
 // quoteRegIdentPart double-quotes a name part that is not a plain lower-case
