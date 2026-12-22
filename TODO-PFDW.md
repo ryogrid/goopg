@@ -26,20 +26,20 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P1-7 Privileges: USAGE/ownership checks, `has_server_privilege`, `has_foreign_data_wrapper_privilege`
 - [x] P1-8 Foreign partitions keep server/options; durable options; `attfdwoptions` quoting; command tags
 - [x] P1-9 Copying accessors incl. PUBLIC fallback (`GetUserMapping`)
-- [ ] G1 Phase gate (with `foreign_data` diff count, 713 missing lines at the start)
+- [x] G1 Phase gate (with `foreign_data` diff count, 713 mismatches at the start, 176 after P1)
 
 ## P2 — Extension surface (design 01)
 
 - [x] P2-1 `scripts/pgfdw-oracle.sh`: private PostgreSQL + original `postgres_fdw`
-- [ ] P2-2 Preload GUCs, module registry, per-session loading, dotted names in config files, `LOAD`, `pg_get_loaded_modules()`
-- [ ] P2-3 `MarkGUCPrefixReserved` equivalent and module-defined GUCs
-- [ ] P2-4 Extension registry replaces `knownExtensions`; `pg_available_extension*`, `pg_extension_update_paths`
-- [ ] P2-5 Extension membership (`pg_depend` 'e'): registry, undo, reload, view, DROP protection
-- [ ] P2-6 `CREATE EXTENSION` runs scripts; checks and messages of `extension.c`
-- [ ] P2-7 `ALTER EXTENSION` (UPDATE, SET SCHEMA, ADD/DROP); `DROP EXTENSION` (list, RESTRICT/CASCADE)
-- [ ] P2-8 Go-backed LANGUAGE C functions (scalar, SRF, OUT, defaults), `probin`/`prosrc`, reload
-- [ ] P2-9 `postgres_fdw` registered, available without any configuration (the framework is core, no `fdw` extension); `\dx`, `\dx+`, `pg_dump` equal to the oracle
-- [ ] G2 Phase gate
+- [x] P2-2 Preload GUCs, module registry, per-session loading, dotted names in config files, `LOAD`, `pg_get_loaded_modules()`
+- [x] P2-3 `MarkGUCPrefixReserved` equivalent and module-defined GUCs
+- [x] P2-4 Extension registry replaces `knownExtensions`; `pg_available_extension*`, `pg_extension_update_paths`
+- [x] P2-5 Extension membership (`pg_depend` 'e'): registry, undo, reload, view, DROP protection
+- [x] P2-6 `CREATE EXTENSION` runs scripts; checks and messages of `extension.c`
+- [x] P2-7 `ALTER EXTENSION` (UPDATE, SET SCHEMA, ADD/DROP); `DROP EXTENSION` (list, RESTRICT/CASCADE)
+- [x] P2-8 Go-backed LANGUAGE C functions (scalar, SRF, OUT, defaults), `probin`/`prosrc`, reload
+- [x] P2-9 `postgres_fdw` registered, available without any configuration (the framework is core, no `fdw` extension); `\dx`, `\dx+`, `pg_dump` equal to the oracle
+- [x] G2 Phase gate
 
 ## P3 — Wire client (design 03) — done, `internal/libpq/client`, commits 1c0586a12..e009c732d
 
@@ -60,7 +60,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P4-5 PL/pgSQL: `RETURN` in nested blocks
 - [x] P4-6 PL/pgSQL `EXCEPTION` blocks as real subtransactions (lazy sub-XID, GUC nesting)
 - [x] P4-7 Extended protocol: Begin before planning, inline notices, `statement_timeout`; notices with CONTEXT
-- [ ] G4 Phase gate (with `internal/postmaster` suite)
+- [x] G4 Phase gate (with `internal/postmaster` suite)
 
 ## P5 — Connections (design 04 §2–3)
 
@@ -140,3 +140,5 @@ See the deviation table in the design README. Additional items found during impl
 - Server certificates that Go's `crypto/x509` rejects (for example SHA-1 signatures) fail verification although OpenSSL may accept them.
 - P6: some expressions that PostgreSQL ships are evaluated locally (same results, slower): non-decimal integer strings, multidimensional array literals, money, interval literals with fields, calls relying on default arguments, constant calls of functions not in `rexpr/foldable.tsv`. Listed in `quals_test.go`.
 - P4 (existing defect, not part of this work): PL/pgSQL statements get no fresh snapshot under READ COMMITTED, so the documented upsert retry loop never ends when another session inserts the key first. Needs its own task.
+- P2: ALTER EXTENSION ADD/DROP of rare object kinds (cast, transform, collation, ...) and SET SCHEMA of extensions with types or operators raise 0A000. postgres_fdw is not affected.
+- Gates G1, G2, G4 were run together on 293a25720: units, `internal/postmaster`, `internal/initdb` (needs more than the gate's 10 minutes on a busy host), extension/foreign testport tests, tpch-spotcheck, TPC-DS SF0.25 (99 of 99, plans unchanged).
