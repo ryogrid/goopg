@@ -206,6 +206,14 @@ func (c *InMemory) RestoreColumnACL(relOID uint32, attNum int16, entries []ACLEn
 	}
 }
 
+// ForgetACL removes the ACL of a dropped object. The caller records the undo
+// (SnapshotACLEntry).
+func (c *InMemory) ForgetACL(oid uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forgetACLLocked(oid)
+}
+
 // forgetACLLocked drops everything the store records for oid.
 func (c *InMemory) forgetACLLocked(oid uint32) {
 	delete(c.tableACLs, oid)

@@ -8949,6 +8949,11 @@ func rangeVarRefsName(rv *parser.RangeVar, name string) bool {
 }
 
 func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
+	return o.dropTables(s, false)
+}
+
+// dropTables is execDropTable; DROP OWNED BY takes foreign tables too.
+func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 	if o.ctx.Pool == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "DROP TABLE requires Pool in Context"}
 	}
@@ -8984,6 +8989,11 @@ func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
 				continue
 			}
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("table %q does not exist", name.String())}
+		}
+		if !foreignToo {
+			if err := dropWrongRelkind(tbl, false); err != nil {
+				return err
+			}
 		}
 		// Drop dependent tables before dropping the parent:
 		// - Partition children: ALWAYS (they can't exist without the parent).
@@ -9049,15 +9059,13 @@ func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
 					}
 				}
 				if len(noticeChildren) == 1 {
-					childName := parser.ObjectName{Schema: noticeChildren[0].Schema, Name: noticeChildren[0].Name}
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to table %s", childName.String()))
+					o.ctx.AddNotice("drop cascades to " + inheritedChildDesc(noticeChildren[0]))
 				} else if len(noticeChildren) > 1 {
 					// PostgreSQL emits summary NOTICE + DETAIL listing each child.
 					// Normalizer strips DETAIL prefix and moves all lines to error section.
 					detail := make([]string, len(noticeChildren))
 					for i, child := range noticeChildren {
-						childName := parser.ObjectName{Schema: child.Schema, Name: child.Name}
-						detail[i] = fmt.Sprintf("drop cascades to table %s", childName.String())
+						detail[i] = "drop cascades to " + inheritedChildDesc(child)
 					}
 					o.ctx.AddNoticeWithDetail(
 						fmt.Sprintf("drop cascades to %d other objects", len(noticeChildren)),
@@ -21025,6 +21033,9 @@ func (o *ddlOp) execDropProcedure(s *parser.DropProcedureStmt) error {
 		return &ExecError{Code: "42809", Pos: s.Pos(),
 			Message: fmt.Sprintf("%s%s is not a procedure", s.Name.Name, argListStr)}
 	}
+	if err := o.dropRoutineWrappers(found, s.Behavior); err != nil {
+		return err
+	}
 	// Inside an explicit transaction, defer the registry removal to COMMIT —
 	// unifying onto the same DeferredRoutineDrop/ApplyDeferredRoutineDrops
 	// mechanism DROP FUNCTION already uses (M0118-0009 `stats`). This closes
@@ -21136,6 +21147,12 @@ func (o *ddlOp) execDropFunction(s *parser.DropFunctionStmt) error {
 			}
 			return &ExecError{Code: "42809", Pos: s.Pos(),
 				Message: fmt.Sprintf("%s%s is not a function", s.Name.Name, argListStr)}
+		}
+	}
+
+	if r := dropFunctionTarget(rs, s, dbOid); r != nil {
+		if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
+			return err
 		}
 	}
 
@@ -24060,26 +24077,9 @@ func (o *ddlOp) dropSchemaQualifiedNotice(name parser.ObjectName) bool {
 func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	objType := strings.ToLower(s.ObjType)
 
-	// DROP FOREIGN TABLE [IF EXISTS] name [, ...] — drop the underlying table from catalog.
-	// CREATE FOREIGN TABLE now creates real catalog entries, so we must drop them here.
-	if objType == "foreign table" {
-		for _, name := range s.Names {
-			if s.IfExists && o.dropSchemaQualifiedNotice(name) {
-				continue
-			}
-			tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				if s.IfExists {
-					o.ctx.AddNotice(fmt.Sprintf("foreign table %q does not exist, skipping", name.String()))
-					continue
-				}
-				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("foreign table %q does not exist", name.String())}
-			}
-			if err := o.dropTableByRef(name, tbl, false); err != nil {
-				return err
-			}
-		}
-		return nil
+	switch objType {
+	case "foreign table", "server", "foreign-data wrapper":
+		return o.dropForeignObjects(s)
 	}
 
 	// DROP SCHEMA [IF EXISTS] name [CASCADE|RESTRICT] — M0097-0020.
@@ -24162,6 +24162,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 						kind := "table"
 						if t, ok := o.ctx.Catalog.LookupTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && t.IsMatView {
 							kind = "materialized view"
+						} else if ok && t.ForeignServerName != "" {
+							kind = "foreign table"
 						}
 						detailLines = append(detailLines, fmt.Sprintf("drop cascades to %s %s", kind, dropCascadeObjectName(tbl, o.ctx)))
 					}
@@ -24299,7 +24301,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// exist" branch below is IF-EXISTS-conditional.
 			if exists {
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					if deps := im.RoleDropDependencyDescriptions(roleName); len(deps) > 0 {
+					if deps := im.RoleDropDependencyDescriptions(roleName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); len(deps) > 0 {
 						return &ExecError{Code: "2BP01", Pos: s.Pos(),
 							Message: fmt.Sprintf("role %q cannot be dropped because some objects depend on it", roleName),
 							Detail:  strings.Join(deps, "\n"),
@@ -25082,33 +25084,6 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					return nil
 				}
 			}
-		case "server":
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				name := s.Names[0].String()
-				// M0122-0007 foreign-server registry restart-durability
-				// follow-up: the durable foreignServers registry (DU-002
-				// slice 376), not the legacy compatObjects bookkeeping, is
-				// now the existence gate — compatObjects never survived a
-				// restart, so gating here left DROP SERVER erroring
-				// "does not exist" on a server that reappeared in
-				// pg_foreign_server after a crash. DropCompatObject is still
-				// called best-effort to clear any stale entry.
-				dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				// B3.4: capture the OID before the registry drop, then stamp
-				// xmax on the pg_foreign_server heap row (kind 127 retired).
-				var srvOID uint32
-				if srv, ok := im.LookupForeignServer(name, dbOid); ok && srv != nil {
-					srvOID = srv.OID
-				}
-				found := im.DropForeignServer(name, dbOid)
-				im.DropCompatObject("server", name)
-				if found {
-					if srvOID != 0 {
-						deleteForeignRowByOID(o.ctx, pgForeignServerRelOID, srvOID)
-					}
-					return nil
-				}
-			}
 		case "extension":
 			// M0130-S3: DROP EXTENSION stamps xmax on the pg_extension
 			// heap row so the drop survives restart.
@@ -25167,56 +25142,6 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				if im.DropAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 					if amOID != 0 {
 						deleteAccessMethodCatalogRow(o.ctx, amOID)
-					}
-					return nil
-				}
-			}
-		case "foreign-data wrapper":
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				fdwName := s.Names[0].String()
-				// B3.4: capture the FDW's heap-row OID before the drop.
-				var fdwOID uint32
-				if fdw, found := im.LookupForeignDataWrapper(fdwName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); found && fdw != nil {
-					fdwOID = fdw.OID
-				}
-				if im.DropForeignDataWrapper(fdwName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					// CASCADE: drop all servers associated with this FDW.
-					if s.Behavior == parser.DropCascade {
-						// M0122-0007 foreign-server registry restart-durability
-						// follow-up: discover cascade candidates from the
-						// durable foreignServers registry (filtering by
-						// FdwName) instead of the legacy, non-durable
-						// "fdw-server:fdwname:servername" compatObjects
-						// association, which never survived a restart and
-						// would silently skip cascading to a pre-restart
-						// server.
-						dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-						var cascadeServers []string
-						for _, srv := range im.ListForeignServers(dbOid) {
-							if srv.FdwName == fdwName {
-								cascadeServers = append(cascadeServers, srv.Name)
-							}
-						}
-						for _, serverName := range cascadeServers {
-							im.DropCompatObject("fdw-server", fdwName+":"+serverName)
-							im.DropCompatObject("server", serverName)
-							// B3.4: stamp the cascaded server's heap row
-							// (kind 127 retired).
-							var csOID uint32
-							if srv, ok := im.LookupForeignServer(serverName, dbOid); ok && srv != nil {
-								csOID = srv.OID
-							}
-							im.DropForeignServer(serverName, dbOid) // dump-visible registry (DU-002 slice 376)
-							if csOID != 0 {
-								deleteForeignRowByOID(o.ctx, pgForeignServerRelOID, csOID)
-							}
-							o.ctx.AddNotice(fmt.Sprintf("drop cascades to server %s", serverName))
-						}
-					}
-					// B3.4: stamp the FDW's own pg_foreign_data_wrapper heap
-					// row (the FDW gained durability in this slice).
-					if fdwOID != 0 {
-						deleteForeignRowByOID(o.ctx, pgFdwRelOID, fdwOID)
 					}
 					return nil
 				}

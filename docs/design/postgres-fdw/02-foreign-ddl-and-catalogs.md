@@ -64,6 +64,13 @@ validator functions (n), server → wrapper (n), mapping → server (n), foreign
 server (n), owners (o), ACL grantees (a), extension membership (01 §4). DROP reports the PostgreSQL message set
 (2BP01 with DETAIL lines and `NOTICE: drop cascades to ...`).
 
+The `pg_depend` and `pg_shdepend` views are rendered from the registries
+(`internal/catalog/foreign_depend.go`), as for every other kind of object, and not
+written to their heaps. `internal/executor/drop_foreign.go` ports the search, the
+report and the deletion order of `dependency.c` for these objects and for what
+depends on a foreign table (views, inheritance children, functions); DROP OWNED BY
+uses it too.
+
 ## 5. Privileges and visibility
 
 - `has_foreign_data_wrapper_privilege`, `has_server_privilege` (all signatures).

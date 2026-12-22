@@ -91,25 +91,7 @@ func (o *ddlOp) execObjectACLChange(oc *parser.ObjectACLChange) error {
 				return err
 			}
 		}
-		if err := claimACLChange(ctx, im, t.obj.OID); err != nil {
-			return err
-		}
-		// Read the ACL once it is ours to change.
-		items, err := t.items(im, all)
-		if err != nil {
-			return err
-		}
-		if items, err = aclApplyGrant(ctx, im, items, t.owner, all, spec); err != nil {
-			return err
-		}
-		recordCatalogUndo(ctx, im.SnapshotACLEntry(t.obj.OID))
-		entries := make([]catalog.ACLEntry, len(items))
-		for i, it := range items {
-			entries[i] = catalog.ACLEntry{Grantee: im.RoleNameForOID(it.grantee),
-				Grantor: im.RoleNameForOID(it.grantor), Privileges: aclModeToPrivLetters(it.mode)}
-		}
-		im.RestoreObjectACL(t.obj.OID, t.kind, im.RoleNameForOID(t.owner), entries)
-		if err := SyncObjectACL(ctx, t.obj); err != nil {
+		if err := o.changeACL(im, t, all, spec); err != nil {
 			return err
 		}
 		if oc.Revoke && !oc.GrantOptionFor && t.table != nil {
@@ -199,6 +181,35 @@ func aclStatementPrivs(oc *parser.ObjectACLChange) (privs uint64, all bool, err 
 	return privs, false, nil
 }
 
+// store makes items the ACL of t in the registry.
+func (t aclTarget) store(ctx *Context, im *catalog.InMemory, items []aclItem) {
+	recordCatalogUndo(ctx, im.SnapshotACLEntry(t.obj.OID))
+	entries := make([]catalog.ACLEntry, len(items))
+	for i, it := range items {
+		entries[i] = catalog.ACLEntry{Grantee: im.RoleNameForOID(it.grantee),
+			Grantor: im.RoleNameForOID(it.grantor), Privileges: aclModeToPrivLetters(it.mode)}
+	}
+	im.RestoreObjectACL(t.obj.OID, t.kind, im.RoleNameForOID(t.owner), entries)
+}
+
+// changeACL applies one GRANT or REVOKE to t and stores the result.
+func (o *ddlOp) changeACL(im *catalog.InMemory, t aclTarget, all uint64, spec aclGrantSpec) error {
+	ctx := o.ctx
+	if err := claimACLChange(ctx, im, t.obj.OID); err != nil {
+		return err
+	}
+	// Read the ACL once it is ours to change.
+	items, err := t.items(im, all)
+	if err != nil {
+		return err
+	}
+	if items, err = aclApplyGrant(ctx, im, items, t.owner, all, spec); err != nil {
+		return err
+	}
+	t.store(ctx, im, items)
+	return SyncObjectACL(ctx, t.obj)
+}
+
 // aclTargets is objectNamesToOids and objectsInSchemaToOids.
 func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]aclTarget, error) {
 	ctx := o.ctx
@@ -259,19 +270,27 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			if oid == 0 || srv == nil {
 				return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("server \"%s\" does not exist", n.Name)}
 			}
-			out = append(out, aclTarget{obj: ACLObject{Kind: ACLForeignServer, OID: oid}, kind: catalog.ACLKindForeignServer,
-				name: n.Name, owner: aclOwnerOrBootstrap(srv.Owner), allowed: "U"})
+			out = append(out, serverACLTarget(srv))
 		case "foreign-data wrapper":
 			oid := im.ForeignDataWrapperOID(n.Name, dbOid)
 			fdw := im.LookupForeignDataWrapperByOID(oid)
 			if oid == 0 || fdw == nil {
 				return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("foreign-data wrapper \"%s\" does not exist", n.Name)}
 			}
-			out = append(out, aclTarget{obj: ACLObject{Kind: ACLForeignDataWrapper, OID: oid}, kind: catalog.ACLKindForeignDataWrapper,
-				name: n.Name, owner: aclOwnerOrBootstrap(fdw.Owner), allowed: "U"})
+			out = append(out, fdwACLTarget(fdw))
 		}
 	}
 	return out, nil
+}
+
+func serverACLTarget(s *catalog.ForeignServer) aclTarget {
+	return aclTarget{obj: ACLObject{Kind: ACLForeignServer, OID: s.OID}, kind: catalog.ACLKindForeignServer,
+		name: s.Name, owner: aclOwnerOrBootstrap(s.Owner), allowed: "U"}
+}
+
+func fdwACLTarget(f *catalog.ForeignDataWrapper) aclTarget {
+	return aclTarget{obj: ACLObject{Kind: ACLForeignDataWrapper, OID: f.OID}, kind: catalog.ACLKindForeignDataWrapper,
+		name: f.Name, owner: aclOwnerOrBootstrap(f.Owner), allowed: "U"}
 }
 
 func aclOwnerOrBootstrap(owner uint32) uint32 {

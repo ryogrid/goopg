@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -14,14 +15,16 @@ import (
 //
 //   - every role must exist, and the bootstrap superuser is refused, because
 //     the objects it owns are required by the database system;
-//   - the tables the roles own are dropped together, as one DROP TABLE with
-//     the statement's behaviour, so dependencies among them do not matter
-//     (performMultipleDeletions);
+//   - the tables, foreign-data wrappers and servers the roles own and their
+//     user mappings are dropped together with the statement's behaviour, so
+//     dependencies among them do not matter (performMultipleDeletions);
+//   - the roles' privileges on the remaining wrappers and servers are revoked
+//     (RemoveRoleFromObjectACL);
 //   - the roles are removed from the policies of the tables that remain, and
 //     a policy left with no role is dropped (RemoveRoleFromObjectPolicy).
 //
-// Objects of other kinds, privilege revocation and shared objects are not
-// covered yet (ledgered). M0095-0004m1.
+// Objects of other kinds, their privileges and shared objects are not covered
+// yet (ledgered). M0095-0004m1.
 func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
@@ -43,7 +46,11 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 	}
 
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	var owned []string
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	var roots []*dropObject
 	droppedOIDs := map[uint32]bool{}
 	for _, t := range im.AllTables(dbOid) {
 		if t.View != nil || t.IsMatView || t.IsSequence || t.Owner == "" || !roleNames[strings.ToLower(t.Owner)] {
@@ -52,25 +59,32 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 		if strings.HasPrefix(t.Schema, "pg_temp") || strings.HasPrefix(t.Schema, "pg_toast") {
 			continue
 		}
-		owned = append(owned, pgQuoteIdent(t.Schema)+"."+pgQuoteIdent(t.Name))
-		droppedOIDs[t.OID] = true
+		if live, ok := im.LookupTable(parser.ObjectName{Schema: t.Schema, Name: t.Name}, dbOid); ok {
+			roots = append(roots, d.dropTableObject(o, live))
+			droppedOIDs[t.OID] = true
+		}
 	}
-	if len(owned) > 0 {
-		sql := "DROP TABLE " + strings.Join(owned, ", ")
-		if s.Behavior == parser.DropCascade {
-			sql += " CASCADE"
+	for _, f := range im.ListForeignDataWrappers(dbOid) {
+		if roleOIDs[f.Owner] {
+			roots = append(roots, d.dropWrapperObject(o, f))
 		}
-		stmts, err := parser.Parse(sql)
-		if err != nil || len(stmts) != 1 {
-			return fmt.Errorf("DROP OWNED: build %q: %v", sql, err)
+	}
+	for _, srv := range im.ListForeignServers(dbOid) {
+		if roleOIDs[srv.Owner] {
+			roots = append(roots, d.dropServerObject(o, srv))
 		}
-		dt, ok := stmts[0].(*parser.DropTableStmt)
-		if !ok {
-			return fmt.Errorf("DROP OWNED: %q parsed as %T", sql, stmts[0])
+	}
+	for _, um := range im.ListUserMappings(dbOid) {
+		if roleOIDs[um.UserOID] {
+			roots = append(roots, d.dropMappingObject(um))
 		}
-		if err := o.execDropTable(dt); err != nil {
-			return err
-		}
+	}
+	slices.SortFunc(roots, compareDropObjects)
+	if err := d.revokeAllForeign(o, slices.Collect(maps.Keys(roleOIDs))); err != nil {
+		return err
+	}
+	if err := o.performDeletions(roots, s.Behavior); err != nil {
+		return err
 	}
 
 	// Remove the roles from the policies of the remaining tables.
