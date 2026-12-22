@@ -19613,7 +19613,9 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
     - Regress: 8 pg\_proc\-reading cases unchanged vs HEAD \(opr\_sanity, type\_sanity, misc\_functions, create\_function\_sql, create\_procedure, psql, polymorphism, rangefuncs\)\.
   - Progress 2026\-12\-23 \(slice 3\): pg\_typeof of an array column is its element's array type \(pgTypeofDisplayName honours IsArray; pgTypeofOIDForName resolves `x\[\]` to typarray, built\-in or user\); TestPgTypeofArrayColumns\.
     - Regress: arrays 680→675 \(inventory\); 8 other pg\_typeof cases unchanged vs HEAD\.
-    - Still open here: whole\-row wire type \(record\); domain columns — `wdom\[\]` wire type \(PG sends the domain array type, the base only for a scalar domain\), pg\_typeof of a domain column \(PG: the domain\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); `pg\_typeof\(array\[\[1\]\]\)` is text; UNION / array typmods; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\); void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
+  - Progress 2026\-12\-23 \(slice 4\): pg\_typeof of a column declared over a domain is the domain \(the domain array for `d\[\]`, the domain for one element\); ColumnRef / OuterColumnRef carry DomainTypeOID / DomainElemOID from resolveColumnRefAt, read only by the pg\_typeof fold; TestPgTypeofDomainColumns\.
+    - Regress: domain 375→371 vs HEAD \(inventory 379→371\); 9 other pg\_typeof cases unchanged\. Found nearby: M0150\-0127\.
+    - Still open here: whole\-row wire type \(record\); domain columns — `wdom\[\]` wire type \(PG sends the domain array type, the base only for a scalar domain\), pg\_typeof of a view column over a domain column \(view columns carry no DeclaredTypeName\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); `pg\_typeof\(array\[\[1\]\]\)` is text; UNION / array typmods; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\); void ORDER BY / DISTINCT \(42883, for every type without a btree opclass\)\.
 - [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21552,6 +21554,12 @@ completion path.
   Origin: M0149\-0001h1a40
   - Proof: `insert into t1 values \(1, 'x'\) returning a, b` — PG's RowDescription carries t1 / attnum for `a` and `b` \(transformReturningList calls markTargetListOrigins\); goopg sends 0 / 0 \(stampTargetOrigins covers SELECT only\)\.
   - Scope: stamp the RETURNING schema of INSERT / UPDATE / DELETE / MERGE in planWithRtableSize, the target relation being the origin of its own columns\.
+- [ ] **M0150-0127 — a subscript of a grouped array column fails: "unsupported expression \*parser\.ArraySubscriptExpr"** \(filed 2026\-12\-23 by M0149\-0001h1a41; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: `create table it\(c int\[\]\); select c\[1\] from it group by c` errors on goopg \(also `c\[1\]\+0`\); PG returns the element\.
+  - Scope: resolveExprAfterAggregate has no ArraySubscriptExpr arm; resolve the base against the grouped columns and build array\_subscript / array\_slice as resolveExpr does\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none

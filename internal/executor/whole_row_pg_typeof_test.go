@@ -45,3 +45,27 @@ func TestPgTypeofArrayColumns(t *testing.T) {
 		t.Errorf("got %q, want PG's %q", got, want)
 	}
 }
+
+// TestPgTypeofDomainColumns pins pg_typeof of a column declared over a
+// domain: PG reports the domain (the Var's type is the attribute's
+// atttypid), the domain's array type for a `d[]` column, and the domain for
+// one element of it. An expression over the column is of the base type,
+// because the operator coerces the domain to its base. Expected values are
+// PG 18.3's. M0149-0001h1a41.
+func TestPgTypeofDomainColumns(t *testing.T) {
+	ctx, _, cleanup := newDDLFixture(t)
+	t.Cleanup(cleanup)
+	runSQL(t, ctx, "CREATE DOMAIN ptd_w AS int")
+	runSQL(t, ctx, "CREATE TABLE ptd (a ptd_w, c ptd_w[], d int)")
+	runSQL(t, ctx, "INSERT INTO ptd VALUES (1, '{1}', 2)")
+	for _, tc := range []struct{ q, want string }{
+		{"SELECT pg_typeof(a)::text, pg_typeof(c)::text, pg_typeof(d)::text FROM ptd", "ptd_w|ptd_w[]|integer"},
+		{"SELECT pg_typeof(a + 1)::text, pg_typeof(c[1])::text, pg_typeof(c[1:1])::text, pg_typeof(a::int)::text FROM ptd", "integer|ptd_w|ptd_w[]|integer"},
+		{"SELECT pg_typeof(a)::text FROM ptd GROUP BY a", "ptd_w"},
+		{"SELECT (SELECT pg_typeof(a)::text) FROM ptd", "ptd_w"},
+	} {
+		if got := strings.Join(renderRows(runSQL(t, ctx, tc.q)), ";"); got != tc.want {
+			t.Errorf("%s: got %q, want PG's %q", tc.q, got, tc.want)
+		}
+	}
+}

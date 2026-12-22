@@ -7139,6 +7139,11 @@ func foldPgTypeof(pos int, arg Expr) *FuncCall {
 	if row, ok := arg.(*RowExpr); ok && row.RowTypeOID != 0 {
 		args[0] = &IntegerConst{pos: pos, Value: int64(row.RowTypeOID)}
 	}
+	// A column declared over a domain is of the domain type, not its base
+	// (the Var's vartype is the attribute's atttypid). M0149-0001h1a41.
+	if oid := declaredDomainTypeOID(arg); oid != 0 {
+		args[0] = &IntegerConst{pos: pos, Value: int64(oid)}
+	}
 	if findFirstNestedSRF(arg) != nil {
 		args = append(args, arg)
 	}
@@ -11684,9 +11689,16 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			// A grouped whole-row reference keeps the relation's rowtype:
 			// only the type is read, so take it from the pre-aggregation
 			// resolution (M0149-0001h1a36).
-			if _, isCol := x.Args[0].(*parser.ColumnRef); isCol && agg.input != nil {
+			// Likewise a grouped column declared over a domain keeps the
+			// domain type (M0149-0001h1a41).
+			_, isCol := x.Args[0].(*parser.ColumnRef)
+			_, isSub := x.Args[0].(*parser.ArraySubscriptExpr)
+			if (isCol || isSub) && agg.input != nil {
 				if pre, perr := resolveExpr(x.Args[0], agg.input); perr == nil {
 					if row, ok := pre.(*RowExpr); ok && row.RowTypeOID != 0 {
+						return foldPgTypeof(x.Pos(), pre), nil
+					}
+					if declaredDomainTypeOID(pre) != 0 {
 						return foldPgTypeof(x.Pos(), pre), nil
 					}
 				}
@@ -21107,6 +21119,84 @@ func suggestColumnHintAllBindings(ctx *resolveContext, want string) string {
 // resolveContext level. Returns (nil, false, nil) on miss so
 // the caller walks up; (expr, true, nil) on hit; or an error
 // for in-scope ambiguity / missing-FROM diagnostics.
+// columnDomainTypeOID is the pg_type OID a table column is declared as when
+// that type is a domain: the domain itself, or the domain's array type for a
+// `d[]` column. 0 for any other column. PG's Var carries the attribute's
+// atttypid, which for such a column is the domain (or its array type); goopg
+// resolves the column's Type to the base and keeps the domain spelling in
+// DeclaredTypeName. M0149-0001h1a41.
+func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Column) (typ, elem uint32) {
+	if c.DeclaredTypeName == "" || tbl == nil {
+		return 0, 0
+	}
+	im := inMemoryCat(cat)
+	if im == nil {
+		return 0, 0
+	}
+	name := strings.TrimSpace(c.DeclaredTypeName)
+	isArray := c.Type.IsArray
+	if i := strings.IndexByte(name, '['); i >= 0 {
+		name, isArray = strings.TrimSpace(name[:i]), true
+	}
+	if i := strings.IndexByte(name, '('); i >= 0 {
+		name = strings.TrimSpace(name[:i])
+	}
+	name = strings.Trim(name, `"`)
+	var d *catalog.Domain
+	var ok bool
+	if tbl.DBOid != 0 {
+		d, ok = im.LookupDomain(name, tbl.DBOid)
+	} else {
+		d, ok = im.LookupDomain(name)
+	}
+	if !ok || d == nil {
+		return 0, 0
+	}
+	if isArray {
+		return d.ArrayOID, d.OID
+	}
+	return d.OID, 0
+}
+
+// declaredDomainTypeOID is the domain type pg_typeof reports for e: a
+// reference to a column declared over a domain, or one element or a slice
+// of a domain-array column (SubscriptingRef's refrestype is the element
+// type, its refcontainertype for a slice). 0 when e's type is not a domain.
+// M0149-0001h1a41.
+func declaredDomainTypeOID(e Expr) uint32 {
+	if typ, _ := refDomainOIDs(e); typ != 0 {
+		return typ
+	}
+	fc, ok := e.(*FuncCall)
+	if !ok || len(fc.Args) == 0 {
+		return 0
+	}
+	typ, elem := refDomainOIDs(fc.Args[0])
+	if elem == 0 {
+		return 0
+	}
+	if fc.Name == "array_subscript" {
+		return elem
+	}
+	if fc.Name == "array_slice" {
+		return typ
+	}
+	return 0
+}
+
+// refDomainOIDs reads DomainTypeOID / DomainElemOID off a column reference
+// (local or outer); zeros for any other expression. It inspects only the
+// node itself, not a tree. M0149-0001h1a41.
+func refDomainOIDs(e Expr) (typ, elem uint32) {
+	if c, ok := e.(*ColumnRef); ok {
+		return c.DomainTypeOID, c.DomainElemOID
+	}
+	if c, ok := e.(*OuterColumnRef); ok {
+		return c.DomainTypeOID, c.DomainElemOID
+	}
+	return 0, 0
+}
+
 func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Expr, bool, error) {
 	if len(ctx.bindings) == 0 {
 		// No table bindings — the only resolvable references are unqualified
@@ -21209,9 +21299,11 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			if strings.EqualFold(c.Name, x.Column) {
 				idx := b.offset + i
 				if level == 0 {
-					return &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}, true, nil
+					dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
+					return &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}, true, nil
 				}
-				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i)}, true, nil
+				dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
+				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}, true, nil
 			}
 		}
 		// `<rel>.tableoid` system-column resolution. M0100-0005y.
@@ -21270,10 +21362,11 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			if found != nil {
 				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
 			}
+			dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
 			if level == 0 {
-				found = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
+				found = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}
 			} else {
-				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i)}
+				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}
 			}
 		}
 	}

@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–3
+Status: in progress (2026-12-23), slices 1–4
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -61,6 +61,36 @@ rowsecurity, name, aggregates and strings are unchanged.
   unchanged against a HEAD build: aggregates, domain, identity,
   polymorphism, rangefuncs, sqljson, subselect, with.
 
+## Slice 4 (landed)
+
+- `pg_typeof` of a column declared over a domain printed the base type.
+  - PG's Var carries the attribute's atttypid, which is the domain (or the
+    domain's array type for a `d[]` column). goopg resolves the column's
+    type to the base and keeps the domain spelling in `DeclaredTypeName`.
+  - Name resolution (`resolveColumnRefAt`) now records the declared domain on
+    `ColumnRef` / `OuterColumnRef` as `DomainTypeOID`, plus `DomainElemOID`
+    for a domain-array column. `columnDomainTypeOID` looks the domain up in
+    the column's table's database.
+  - Only `pg_typeof`'s fold reads them (`declaredDomainTypeOID`):
+    - a reference to the column gives the domain or the domain array;
+    - one element (`c[1]`, `c[1][1]`) gives the domain;
+    - a slice gives the domain array.
+  - `Type` stays the base, which is what operators and functions see. PG
+    coerces a domain to its base at an argument, so `a + 1` and `a::int`
+    stay integer.
+  - Grouped columns (`GROUP BY a`) re-resolve the argument against the
+    aggregate's input, as the whole-row case already did.
+- Verification:
+  - Probes match PG for: plain, schema-qualified and array domain columns;
+    subscripts and slices; `GROUP BY`; a correlated outer reference; a
+    derived table; a join.
+  - Test: `TestPgTypeofDomainColumns` (mutation-checked).
+- Regress: domain 375 → 371 against a HEAD build (the dposinta lines); the
+  inventory had 379 and now has 371. The 9 other pg\_typeof cases are
+  unchanged.
+- Found nearby: `select c[1] from it group by c` fails with "unsupported
+  expression" (M0150-0127).
+
 ## Still open on the task
 
 - `select wt from wt` is `record`; PG gives the rowtype. The RowExpr now
@@ -70,8 +100,9 @@ rowsecurity, name, aggregates and strings are unchanged.
   - A `wdom[]` column's wire type is `integer[]`; PG gives `wdom[]`, an
     array over a domain being a real array type. printtup sends the base
     type only for a scalar domain.
-  - `pg_typeof` of a domain column prints the base type; PG prints the
-    domain.
+  - `pg_typeof` of a view column over a domain column prints the base
+    type. A view's columns are derived, so they carry no
+    `DeclaredTypeName`.
   - `y[1]` of a `vdom[]` column drops the base typmod.
   - The cause: planner column types carry only the resolved base type.
     `Column.DeclaredTypeName` would have to reach the scan schema and

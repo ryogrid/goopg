@@ -572,6 +572,17 @@ type ColumnRef struct {
 	Name           string // resolved column name (for diagnostics)
 	Type           catalog.Type
 	SourceTableIdx int16
+	// DomainTypeOID is the pg_type OID of the column's declared domain (the
+	// domain's array type for a `d[]` column) when the reference names a
+	// table column declared over a domain; 0 otherwise. Type stays the base
+	// type, which is what every operator and function sees (PG coerces a
+	// domain to its base at an operator or function argument), so only
+	// callers that report the declared type read this: pg_typeof's fold.
+	// M0149-0001h1a41.
+	DomainTypeOID uint32
+	// DomainElemOID is the domain itself when DomainTypeOID is a domain's
+	// array type: the type of one element, `c[1]`. 0 otherwise.
+	DomainElemOID uint32
 }
 
 func (e *ColumnRef) Pos() int { return e.pos }
@@ -600,6 +611,9 @@ type OuterColumnRef struct {
 	// else or is not known to be one. A foreign-data wrapper takes the
 	// collation of the value from it.
 	Column *catalog.Column
+	// DomainTypeOID / DomainElemOID as on ColumnRef. M0149-0001h1a41.
+	DomainTypeOID uint32
+	DomainElemOID uint32
 }
 
 func (e *OuterColumnRef) Pos() int { return e.pos }
