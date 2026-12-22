@@ -344,7 +344,7 @@ func evalHasFunctionPrivilege(args []Datum, ctx *Context, pos int) (Datum, error
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: owner, aclText: im.ProcACLText(procOID, im.RoleNameForOID(owner)), letters: "X",
+	obj := aclObject{owner: owner, aclText: procACLText(im, procOID, im.RoleNameForOID(owner)), letters: "X",
 		defaultOwner: "X", defaultPublic: "X"}
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }

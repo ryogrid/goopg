@@ -3,6 +3,7 @@ package catalog
 import (
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // InitdbInitPriv is one pg_init_privs row a PG 18.3 initdb records
@@ -65,6 +66,41 @@ func InitdbACLText(acl, superuser string) string {
 			grantor = superuser
 		}
 		items[i] = grantee + "=" + privs + "/" + grantor
+	}
+	return "{" + strings.Join(items, ",") + "}"
+}
+
+var builtinProcInitACLs = sync.OnceValue(func() map[uint32]string {
+	out := map[uint32]string{}
+	for _, r := range PGInitdbInitPrivs {
+		if r.ClassOID == ProcedureRelationId {
+			out[r.ObjOID] = r.InitPrivs
+		}
+	}
+	return out
+})
+
+// BuiltinProcHasInitACL reports whether initdb gives a built-in function an
+// ACL: system_functions.sql revokes its EXECUTE from PUBLIC. These are the
+// built-in functions whose ACL goopg keeps.
+func BuiltinProcHasInitACL(oid uint32) bool {
+	return builtinProcInitACLs()[oid] != ""
+}
+
+// BuiltinProcInitACL is that ACL, or "". superuser is the bootstrap
+// superuser's name as aclitem text has it.
+func BuiltinProcInitACL(oid uint32, superuser string) string {
+	acl := builtinProcInitACLs()[oid]
+	if acl == "" {
+		return ""
+	}
+	items := strings.Split(strings.Trim(acl, "{}"), ",")
+	for i, item := range items {
+		grantee, rest, _ := strings.Cut(item, "=")
+		if grantee == "B" {
+			grantee = superuser
+		}
+		items[i] = grantee + "=" + strings.TrimSuffix(rest, "B") + superuser
 	}
 	return "{" + strings.Join(items, ",") + "}"
 }

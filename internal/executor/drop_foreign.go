@@ -420,6 +420,11 @@ func (d *foreignDDL) revokeAllForeign(o *ddlOp, roles []uint32) error {
 	for _, s := range d.im.ListForeignServers(d.dbOid) {
 		targets = append(targets, serverACLTarget(s))
 	}
+	for _, p := range catalog.PGInitdbInitPrivs {
+		if catalog.BuiltinProcHasInitACL(p.ObjOID) && d.im.ProcACLText(p.ObjOID) != "" {
+			targets = append(targets, builtinACLTarget(p.ObjOID))
+		}
+	}
 	for _, t := range targets {
 		if t.aclText(d.im) == "" {
 			continue

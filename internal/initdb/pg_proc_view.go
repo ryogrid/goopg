@@ -378,6 +378,19 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				}
 			}
 		}
+		// GRANT and REVOKE on a built-in change its proacl (column 7).
+		for i, r := range rows {
+			if r[7] == vn {
+				continue
+			}
+			if oid, err := strconv.ParseUint(r[0], 10, 32); err == nil {
+				if acl := cat.ProcACLText(uint32(oid)); acl != "" && acl != r[7] {
+					row := append([]string(nil), r...)
+					row[7] = acl
+					rows[i] = row
+				}
+			}
+		}
 		// Append user-defined routines.
 		for _, r := range cat.Routines().List() {
 			if catalog.NamespaceDBOid(r.DBOid) != db {
