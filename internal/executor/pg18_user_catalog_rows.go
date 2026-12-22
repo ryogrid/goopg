@@ -2129,7 +2129,7 @@ func buildUserPGTypeRowForComposite(ct *catalog.CompositeType) Row {
 func buildUserPGTypeRowForRelation(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint32) Row {
 	ct := &catalog.CompositeType{Name: tbl.Name, OID: tbl.RowTypeOID, ArrayOID: tbl.RowTypeOID - 1, RelOID: tbl.OID}
 	row := buildUserPGTypeRowForComposite(ct)
-	row[2] = NewIntDatum(int64(namespaceOIDForSchema(cat, tbl.Schema, dbOid...)))
+	row[2] = NewIntDatum(int64(relationTypeNamespaceOID(cat, tbl, dbOid...)))
 	row[3] = NewIntDatum(tableOwnerOID(cat, tbl))
 	return row
 }
@@ -2139,7 +2139,7 @@ func buildUserPGTypeRowForRelation(cat catalog.Catalog, tbl *catalog.Table, dbOi
 func buildUserPGTypeRowForRelationArray(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint32) Row {
 	ct := &catalog.CompositeType{Name: tbl.Name, OID: tbl.RowTypeOID, ArrayOID: tbl.RowTypeOID - 1, RelOID: tbl.OID}
 	row := buildUserPGTypeRowForCompositeArray(ct)
-	row[2] = NewIntDatum(int64(namespaceOIDForSchema(cat, tbl.Schema, dbOid...)))
+	row[2] = NewIntDatum(int64(relationTypeNamespaceOID(cat, tbl, dbOid...)))
 	row[3] = NewIntDatum(tableOwnerOID(cat, tbl))
 	return row
 }
