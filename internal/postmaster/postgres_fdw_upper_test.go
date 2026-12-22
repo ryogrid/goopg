@@ -78,5 +78,5 @@ var fdwUpperDiffers = differs(map[string][]string{
 // TestPostgresFdwUpper runs groupings, ORDER BY and LIMIT over foreign tables
 // like TestPostgresFdwJoin, which says how to record PostgreSQL's replies.
 func TestPostgresFdwUpper(t *testing.T) {
-	runFdwScriptTest(t, "testdata/postgres_fdw_upper", fdwUpperDiffers)
+	runFdwScriptTest(t, "testdata/postgres_fdw_upper", fdwUpperDiffers, nil)
 }

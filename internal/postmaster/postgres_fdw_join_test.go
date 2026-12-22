@@ -74,12 +74,13 @@ var fdwJoinDiffers = differs(map[string][]string{
 //
 //	GOOPG_PGFDW_ORACLE=$(scripts/pgfdw-oracle.sh bindir) go test ./internal/postmaster -run TestPostgresFdwJoin
 func TestPostgresFdwJoin(t *testing.T) {
-	runFdwScriptTest(t, "testdata/postgres_fdw_join", fdwJoinDiffers)
+	runFdwScriptTest(t, "testdata/postgres_fdw_join", fdwJoinDiffers, nil)
 }
 
 // runFdwScriptTest runs base.sql with the tables of base_remote.sql on the
-// remote server, and compares with base.txt.
-func runFdwScriptTest(t *testing.T, base string, differs map[string]string) {
+// remote server, and compares with base.txt. tidy, if not nil, changes a reply
+// before that, and before it is recorded.
+func runFdwScriptTest(t *testing.T, base string, differs map[string]string, tidy func(string) string) {
 	t.Helper()
 	oracle := os.Getenv("GOOPG_PGFDW_ORACLE")
 	remote := startRemote(t, localInstallBin(t))
@@ -98,6 +99,11 @@ func runFdwScriptTest(t *testing.T, base string, differs map[string]string) {
 	createServer(l, remote.Port(), "s1", "", false)
 	createServer(l, remote.Port(), "s2", "", false)
 	steps := runFdwScript(t, l, remote, base+".sql")
+	for i := range steps {
+		if tidy != nil {
+			steps[i].reply = tidy(steps[i].reply)
+		}
+	}
 	if oracle != "" {
 		if err := os.WriteFile(base+".txt", []byte(formatFdwSteps(steps)), 0o644); err != nil {
 			t.Fatal(err)

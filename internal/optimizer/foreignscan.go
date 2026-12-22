@@ -82,6 +82,8 @@ type ForeignScan struct {
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool
+	// joinsHere keeps the joins of such a table on this side.
+	joinsHere bool
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool

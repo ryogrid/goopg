@@ -36,6 +36,9 @@ import (
 //	\plan QUERY     the query's plan without Output and other details
 //	\ext QUERY | v  the query with the extended protocol and parameters
 //	\where COND     the rows of ft it selects, and what of it is sent
+//	\dml QUERY      the \plan of a statement, the statement, and \changes
+//	\changes ...    what the remote tables have that they did not at the start,
+//	                to which they return (saved.changes and saved.reset there)
 //	\copy ... | l   a COPY, with its input lines, in a session of its own
 //	\cancel QUERY   cancels it while the remote server sleeps
 
@@ -247,7 +250,16 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 	log.statements(t)
 	var out []fdwStep
 	section := ""
+	var todo []string
 	for _, step := range strings.Split(strings.TrimSpace(string(src)), "\n") {
+		if stmt, ok := strings.CutPrefix(step, `\dml `); ok {
+			// Apart, so that a listed difference of one hides nothing of the others.
+			todo = append(todo, `\plan `+stmt, stmt, `\changes `+stmt)
+		} else {
+			todo = append(todo, step)
+		}
+	}
+	for _, step := range todo {
 		if strings.HasPrefix(step, "#") {
 			section = step
 			continue
@@ -295,10 +307,16 @@ func runFdwScript(t *testing.T, l *fdwLocal, remote *pgcluster.Cluster, script s
 			waitRemote(t, remote, "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'", "0")
 		case `\copy`:
 			reply = l.copyFrom(arg)
+		case `\changes`:
+			var err error
+			if reply, err = remote.PSQLCombined("-X", "-q", "-At", "-c", "SELECT saved.changes()", "-c", "SELECT saved.reset()"); err != nil {
+				t.Fatal(reply)
+			}
+			reply = strings.TrimSpace(reply)
 		default:
 			reply = l.runAll(step, nil, false)
 		}
-		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` && cmd != `\plan` {
+		if out := strings.Split(reply, "\n"); len(out) > 12 && cmd != `\sql` && cmd != `\plan` && cmd != `\changes` {
 			reply = strings.Join(append(out[:6], fmt.Sprintf("(%d lines)", len(out)), out[len(out)-1]), "\n")
 		}
 		lines := log.statements(t)
