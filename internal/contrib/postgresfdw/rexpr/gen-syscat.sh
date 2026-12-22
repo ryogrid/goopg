@@ -17,9 +17,9 @@ SELECT 'T', oid, typname, typlen, typcategory, typispreferred, typtype, typelem,
        typmodin <> 0
   FROM pg_type WHERE oid < 10000 ORDER BY oid;
 SELECT 'P', oid, proname, prokind, provolatile, proisstrict, proretset, provariadic, pronargdefaults, prorettype,
-       prolang = 14, array_to_string(proargtypes::oid[], ',')
+       prolang = 14, array_to_string(proargtypes::oid[], ','), procost
   FROM pg_proc WHERE oid < 10000 ORDER BY oid;
-SELECT 'O', oid, oprname, oprkind, oprleft, oprright, oprresult, oprcom, oprnegate, oprcode::oid
+SELECT 'O', oid, oprname, oprkind, oprleft, oprright, oprresult, oprcom, oprnegate, oprcode::oid, oprcanmerge
   FROM pg_operator WHERE oid < 10000 ORDER BY oid;
 SELECT 'C', castsource, casttarget, castfunc, castcontext, castmethod
   FROM pg_cast ORDER BY castsource, casttarget;

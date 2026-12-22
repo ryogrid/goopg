@@ -2,6 +2,7 @@ package postgresfdw
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 )
@@ -238,9 +239,20 @@ func (w *exprWalker) walkOp(x *rexpr.OpExpr, inner, caseArg *locCxt) bool {
 // functions this does not see (CoerceViaIO and everything under rexpr.Other)
 // count as mutable; they do not ship in any case.
 func ContainMutableFunctions(cat *rexpr.Catalog, n rexpr.Node) bool {
+	return containFunctions(cat, n, "i")
+}
+
+// containVolatileFunctions is contain_volatile_functions, with the same
+// exception.
+func containVolatileFunctions(cat *rexpr.Catalog, n rexpr.Node) bool {
+	return containFunctions(cat, n, "is")
+}
+
+// containFunctions reports a function whose volatility is not among allowed.
+func containFunctions(cat *rexpr.Catalog, n rexpr.Node, allowed string) bool {
 	mutable := false
 	check := func(fn uint32) {
-		if p := cat.Proc(fn); p == nil || p.Volatile != 'i' {
+		if p := cat.Proc(fn); p == nil || strings.IndexByte(allowed, p.Volatile) < 0 {
 			mutable = true
 		}
 	}

@@ -904,6 +904,11 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 			break
 		}
 	}
+	if len(o.plan.Locks) == 0 {
+		// The marks are on something without tuples to lock (a foreign table,
+		// a function), and not on the scan that was found next to it.
+		o.scan = nil
+	}
 	// Extract filter predicate for EPQ re-eval after CTID chain follow.
 	o.filterPred = findFilterPred(o.child)
 	if len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {

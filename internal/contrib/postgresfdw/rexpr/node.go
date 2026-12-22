@@ -14,6 +14,7 @@ const (
 	int4OID                    = 23
 	textOID                    = 25
 	oidOID                     = 26
+	tidOID                     = 27
 	oidvectorOID               = 30
 	jsonOID                    = 114
 	float4OID                  = 700

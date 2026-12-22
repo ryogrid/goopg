@@ -241,3 +241,12 @@ func foreignRowsGuess(tbl *catalog.Table) int64 {
 	}
 	return int64(math.Trunc(float64(10*blockSizeBytes) / float64(tableDataWidth(tbl)+24)))
 }
+
+// DeclaredParamType is the type of $n in the statement planned with cat; its
+// name is "unknown" if none was declared.
+func DeclaredParamType(cat catalog.Catalog, n int) catalog.Type {
+	if t, ok := paramDeclaredType(cat, n); ok {
+		return t
+	}
+	return catalog.Type{Name: UnknownTypeName}
+}

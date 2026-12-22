@@ -7,6 +7,7 @@ package rexpr
 // form the output function can produce.
 
 import (
+	"fmt"
 	"math"
 	"net/netip"
 	"regexp"
@@ -88,6 +89,10 @@ func (r *resolver) input(typ uint32, typmod int32, s string) string {
 	case oidOID:
 		if n, err := strconv.ParseUint(trimmed, 10, 32); err == nil && intText.MatchString(trimmed) {
 			return strconv.FormatUint(n, 10)
+		}
+	case tidOID:
+		if tid, err := executor.ParseTID(s); err == nil {
+			return fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)
 		}
 	case float4OID, float8OID:
 		return floatInput(trimmed, typ == float4OID)

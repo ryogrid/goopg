@@ -39,11 +39,23 @@ func newCursorContext(stmt *executor.Context, mctx *mmgr.Context) *executor.Cont
 }
 
 // close is PortalDrop: the plan, its sublink plans, its spill files and its
-// memory go.
-func (p *cursorPortal) close() {
+// memory go. In an abort the plan is not shut down in order (AtAbort_Portals):
+// a plan that sees its context cancelled leaves its foreign cursors to the
+// remote transaction's end.
+func (p *cursorPortal) close(abort bool) {
 	if p == nil {
 		return
 	}
+	ctx := p.ectx.Ctx // that of the last FETCH, which is over
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	if abort {
+		cancel()
+	}
+	p.ectx.Ctx = ctx
 	_ = p.op.Close()
 	p.ectx.CloseSubPlans()
 	p.ectx.ReleaseSpillFiles()
@@ -75,12 +87,12 @@ func fillCursor(ctx context.Context, stmt *executor.Context, cur *cursorEntry, w
 	for want < 0 || len(cur.Rows) < want {
 		slot, err := p.op.Next()
 		if err == executor.EOF {
-			p.close()
+			p.close(false)
 			cur.portal = nil
 			return nil
 		}
 		if err != nil {
-			p.close()
+			p.close(true)
 			cur.portal = nil
 			return err
 		}
@@ -121,10 +133,10 @@ func appendCursorRow(cur *cursorEntry, slot executor.TupleSlot) {
 }
 
 // closeCursorPortals drops the portals of the given cursors.
-func closeCursorPortals(entries []*cursorEntry) {
+func closeCursorPortals(entries []*cursorEntry, abort bool) {
 	for _, e := range entries {
 		if e.portal != nil {
-			e.portal.close()
+			e.portal.close(abort)
 			e.portal = nil
 		}
 	}

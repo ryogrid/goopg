@@ -2332,7 +2332,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// (AtAbort_Portals at proc exit): their plans close and their temp files
 	// are unlinked, instead of being drained by the rollback. Deferred after
 	// the rollback, so it runs first. M0149-0031d.
-	defer connTx.cursorClose("")
+	defer connTx.cursorsDrop("", true)
 	prepStmts := newPreparedStatements() // per-connection prepared statements (M0096-0006)
 	var copyIn *copyInState
 	// reportTermination tells the client why a read was cut short, when a

@@ -573,6 +573,10 @@ type OuterColumnRef struct {
 	Name           string
 	Type           catalog.Type
 	SourceTableIdx int16
+	// Column is the table column the reference names, nil if it names something
+	// else or is not known to be one. A foreign-data wrapper takes the
+	// collation of the value from it.
+	Column *catalog.Column
 }
 
 func (e *OuterColumnRef) Pos() int { return e.pos }

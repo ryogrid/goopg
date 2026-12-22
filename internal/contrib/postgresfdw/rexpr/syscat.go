@@ -54,6 +54,7 @@ type ProcInfo struct {
 	RetType  uint32
 	SQL      bool // LANGUAGE sql: the planner may inline it
 	ArgTypes []uint32
+	Cost     float64
 }
 
 // OperInfo is the part of a pg_operator row resolution reads.
@@ -68,6 +69,7 @@ type OperInfo struct {
 	Commutator uint32
 	Negator    uint32
 	Code       uint32
+	CanMerge   bool
 }
 
 type castInfo struct {
@@ -149,11 +151,12 @@ func loadSyscat() *syscat {
 					p.ArgTypes = append(p.ArgTypes, uint32(n))
 				}
 			}
+			p.Cost, _ = strconv.ParseFloat(f[12], 64)
 			s.procs[p.OID] = p
 			s.procByName[p.Name] = append(s.procByName[p.Name], p)
 		case "O":
 			o := &OperInfo{OID: oid(1), Name: f[2], Kind: f[3][0], Left: oid(4), Right: oid(5), Result: oid(6),
-				Commutator: oid(7), Negator: oid(8), Code: oid(9)}
+				Commutator: oid(7), Negator: oid(8), Code: oid(9), CanMerge: f[10] == "t"}
 			s.opers[o.OID] = o
 			s.operByName[o.Name] = append(s.operByName[o.Name], o)
 		case "C":
@@ -406,6 +409,12 @@ func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
 	p := &ProcInfo{OID: r.OID, Name: r.Name, Schema: r.Schema, Kind: 'f', Volatile: 'v', Strict: r.Strict, RetSet: r.ReturnsSet, SQL: r.Language == "sql"}
 	if r.IsWindow {
 		p.Kind = 'w'
+	}
+	if p.Cost = 100; r.Language == "c" || r.Language == "internal" {
+		p.Cost = 1
+	}
+	if v, err := strconv.ParseFloat(r.Cost, 64); err == nil {
+		p.Cost = v
 	}
 	if r.Volatile != "" {
 		p.Volatile = r.Volatile[0]

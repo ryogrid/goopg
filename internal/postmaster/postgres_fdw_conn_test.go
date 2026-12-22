@@ -254,11 +254,19 @@ func startFdwServer(t *testing.T, setup func(*Server)) (addr string, cat *catalo
 		l.must("CREATE FUNCTION " + f + " RETURNS text LANGUAGE c AS 'postgres_fdw', 'x'")
 	}
 	l.must("CREATE FUNCTION disc(text) RETURNS bool LANGUAGE c AS 'postgres_fdw', 'x'",
-		"CREATE FUNCTION discall() RETURNS bool LANGUAGE c AS 'postgres_fdw', 'x'",
-		"CREATE FUNCTION validator(text[], oid) RETURNS void LANGUAGE c AS 'postgres_fdw', 'x'",
-		"CREATE FOREIGN DATA WRAPPER postgres_fdw VALIDATOR validator")
+		"CREATE FUNCTION discall() RETURNS bool LANGUAGE c AS 'postgres_fdw', 'x'")
+	createPostgresFdw(l)
 	l.conn.Close()
 	return addr, c.(*catalog.InMemory)
+}
+
+// createPostgresFdw stands for CREATE EXTENSION postgres_fdw. The validator's Go
+// function is one of those startFdwServer sets.
+func createPostgresFdw(l *fdwLocal) {
+	l.t.Helper()
+	l.must("CREATE FUNCTION postgres_fdw_handler() RETURNS fdw_handler LANGUAGE c AS 'postgres_fdw', 'postgres_fdw_handler'",
+		"CREATE FUNCTION validator(text[], oid) RETURNS void LANGUAGE c AS 'postgres_fdw', 'x'",
+		"CREATE FOREIGN DATA WRAPPER postgres_fdw HANDLER postgres_fdw_handler VALIDATOR validator")
 }
 
 // startFdwOracle prepares a cluster with the original postgres_fdw.

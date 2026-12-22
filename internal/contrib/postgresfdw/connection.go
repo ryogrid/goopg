@@ -74,6 +74,26 @@ type connEntry struct {
 
 	// The catalog rows the connection was made with.
 	serverState, mappingState catalog.ForeignRowState
+
+	cursors map[*remoteCursor]struct{}
+}
+
+// remoteCursor is a cursor open on a connection. The remote server closes it
+// when the transaction it was declared in ends or is rolled back; the scan it
+// belongs to can live longer here.
+type remoteCursor struct {
+	number uint32
+	depth  int // of the remote transaction it was declared in
+	open   bool
+}
+
+func (e *connEntry) dropCursors(depth int) {
+	for c := range e.cursors {
+		if c.depth >= depth {
+			c.open = false
+			delete(e.cursors, c)
+		}
+	}
 }
 
 // connCache is the ConnectionHash of a session with the static variables of
@@ -350,6 +370,7 @@ func (cc *connCache) connectionParams(ctx *executor.Context, serverOptions []opt
 }
 
 func (e *connEntry) disconnect() {
+	e.dropCursors(0)
 	if e.conn != nil {
 		e.conn.Close()
 		e.conn = nil
@@ -617,12 +638,43 @@ func (c *RemoteConn) ReportWarning(ctx *executor.Context, res *client.Result, sq
 	ctx.AddWarningFields(e.Code, e.Message, e.Detail, e.Hint, e.Context)
 }
 
-// MarkError sets have_error of the connection's cache entry.
-func (c *RemoteConn) MarkError() {
+func (c *RemoteConn) entry() *connEntry {
 	for _, e := range c.cache.entries {
 		if e.conn == c {
-			e.haveError = true
+			return e
 		}
+	}
+	return nil
+}
+
+func (c *RemoteConn) addCursor(cur *remoteCursor) {
+	if e := c.entry(); e != nil {
+		cur.depth, cur.open = e.xactDepth, true
+		if e.cursors == nil {
+			e.cursors = map[*remoteCursor]struct{}{}
+		}
+		e.cursors[cur] = struct{}{}
+	}
+}
+
+func (c *RemoteConn) removeCursor(cur *remoteCursor) {
+	cur.open = false
+	if e := c.entry(); e != nil {
+		delete(e.cursors, cur)
+	}
+}
+
+// usable reports that a command can be sent without an error coming from what
+// happened before it.
+func (c *RemoteConn) usable() bool {
+	e := c.entry()
+	return e != nil && !e.changingXactState && c.Status() == client.StatusOK && c.TransactionStatus() == client.TxInTrans
+}
+
+// MarkError sets have_error of the connection's cache entry.
+func (c *RemoteConn) MarkError() {
+	if e := c.entry(); e != nil {
+		e.haveError = true
 	}
 }
 
@@ -795,8 +847,12 @@ func (cc *connCache) rejectIncompleteXactStateChange(e *connEntry) error {
 func (e *connEntry) resetXactState(toplevel bool) {
 	if !toplevel {
 		e.xactDepth--
+		for c := range e.cursors {
+			c.depth = min(c.depth, e.xactDepth)
+		}
 		return
 	}
+	e.dropCursors(0)
 	e.xactDepth = 0
 	if e.conn.Status() != client.StatusOK || e.conn.TransactionStatus() != client.TxIdle ||
 		e.changingXactState || e.invalidated || !e.keepConnections {
@@ -932,6 +988,7 @@ func (cc *connCache) abortCleanup(e *connEntry, toplevel bool) {
 		return
 	}
 	e.changingXactState = true
+	e.dropCursors(e.xactDepth)
 	e.haveError = true // we may have lost track of prepared statements
 
 	if e.conn.TransactionStatus() == client.TxActive {
@@ -962,6 +1019,7 @@ func (cc *connCache) abortCleanupBegin(e *connEntry, toplevel bool, pending, can
 		return false
 	}
 	e.changingXactState = true
+	e.dropCursors(e.xactDepth)
 	e.haveError = true
 
 	if e.conn.TransactionStatus() == client.TxActive {

@@ -2,6 +2,7 @@ package rexpr
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ type Rel struct {
 	// Columns lists, per coordinate from Offset, the index into Table.Columns;
 	// nil means all of the table's columns in order.
 	Columns []int
+	// Ctid says that the coordinate after the columns is the row's ctid.
+	Ctid bool
 }
 
 // ParamValue is the value a custom plan binds a parameter to, as input text of
@@ -189,13 +192,19 @@ func (r *resolver) expr(e optimizer.Expr) Node {
 		if len(r.s.Rels) != 1 {
 			fail("ctid of an unknown relation")
 		}
-		return &Var{Base: Base{TypeOID: 27, TypeMod: -1}, RTIndex: r.s.Rels[0].RTIndex, AttNo: -1, Source: x}
+		return &Var{Base: Base{TypeOID: tidOID, TypeMod: -1}, RTIndex: r.s.Rels[0].RTIndex, AttNo: -1, Source: x}
 	case *optimizer.ParamRef:
 		return r.param(x)
 	case *optimizer.ExecParamRef:
 		return r.outer(x, x.ID, x.Type)
 	case *optimizer.OuterColumnRef:
 		return r.outer(x, x.Level<<16|x.Index, x.Type)
+	case *optimizer.SubqueryExpr:
+		// An InitPlan's parameter. Its value is not named by a coordinate, so
+		// the node identifies it.
+		if x.IsNonCorrelated && !x.RowCompare && x.Plan != nil && len(x.Plan.Output()) == 1 {
+			return r.outer(x, int(reflect.ValueOf(x).Pointer()), x.Plan.Output()[0].Type)
+		}
 	case *optimizer.CollateExpr:
 		arg := r.expr(x.Operand)
 		if arg.Type() != unknownOID && r.c.typCollation(arg.Type()) == 0 {
@@ -279,6 +288,9 @@ func (r *resolver) column(x *optimizer.ColumnRef) Node {
 			n = len(rel.Table.Columns)
 		}
 		i := x.Index - rel.Offset
+		if rel.Ctid && i == n {
+			return &Var{Base: Base{TypeOID: tidOID, TypeMod: -1}, RTIndex: rel.RTIndex, AttNo: -1, Source: x}
+		}
 		if i < 0 || i >= n {
 			continue
 		}
@@ -333,14 +345,30 @@ func (r *resolver) outer(e optimizer.Expr, id int, t catalog.Type) Node {
 	}
 	if !ok {
 		b = Base{TypeOID: r.typeOf(t), TypeMod: -1}
-		if r.c.typCollation(b.TypeOID) != 0 {
-			fail("collation of an outer value")
+		if b.Collation = r.c.typCollation(b.TypeOID); b.Collation != 0 {
+			b.Collation = r.outerCollation(e, b.Collation)
 		}
 		if len(t.Args) > 0 {
 			b.TypeMod = r.c.columnTypmod(b.TypeOID, t.Args)
 		}
 	}
 	return &Param{Base: b, Kind: ParamExec, ID: id, Source: e}
+}
+
+// outerCollation is the collation of a column of another query level.
+func (r *resolver) outerCollation(e optimizer.Expr, typeDefault uint32) uint32 {
+	x, ok := e.(*optimizer.OuterColumnRef)
+	if !ok || x.Column == nil || x.Column.DeclaredTypeName != "" {
+		fail("collation of an outer value")
+	}
+	if x.Column.Collation == "" {
+		return typeDefault
+	}
+	coll := r.c.collByGoopgName(x.Column.Collation)
+	if coll == 0 {
+		fail("collation " + x.Column.Collation)
+	}
+	return coll
 }
 
 // columnTypmod is atttypmod for a goopg type's arguments.

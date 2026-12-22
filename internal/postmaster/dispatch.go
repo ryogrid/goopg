@@ -614,6 +614,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// statement so a later re-PREPARE of the same name (which
 		// does not invalidate the cache) cannot serve the stale plan.
 		restorePlanCatalog := ectx.PlanCatalog
+		restoreParams := ectx.Params
 		disablePlanCache := false
 		if es, ok := stmt.(*parser.ExplainStmt); ok {
 			if ex, exok := es.Inner.(*parser.ExecuteStmt); exok {
@@ -627,7 +628,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				if prepDef.stmt == nil {
 					return s.writeQueryError(w, errcodes.SystemError, fmt.Sprintf("prepared statement %q has no body", ex.Name))
 				}
+				params, err := bindExecuteParams(ectx, ex, prepDef)
+				if err != nil {
+					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+				}
 				es.Inner = prepDef.stmt
+				ectx.Params = params
 				ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
 				disablePlanCache = true
 				// fall through to executeOneSimpleStmt below
@@ -684,7 +690,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			}
 			continue
 		}
-		restoreParams := ectx.Params
 		restoreLiterals := ectx.PreparedLiterals
 		if es, ok := stmt.(*parser.ExecuteStmt); ok {
 			if prepStmts != nil {
@@ -723,52 +728,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							}
 						}
 					}
-					// Validate parameter count when the PREPARE declared a type list.
-					if prepDef.paramTypes != nil && len(es.Params) != len(prepDef.paramTypes) {
-						detail := fmt.Sprintf("Expected %d parameters but got %d.",
-							len(prepDef.paramTypes), len(es.Params))
-						return s.writeQueryError(w, "08P01",
-							fmt.Sprintf("wrong number of parameters for prepared statement %q", es.Name),
-							libpq.ErrorField{Code: libpq.FieldDetail, Value: detail})
-					}
-					params, err := evalExecuteParams(es.Params)
+					params, err := bindExecuteParams(ectx, es, prepDef)
 					if err != nil {
-						if _, ok := err.(*executor.ExecError); ok {
-							return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-						}
-						return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
-					}
-					// Validate type compatibility with declared parameter types.
-					for idx, param := range params {
-						if idx >= len(prepDef.paramTypes) {
-							break
-						}
-						target := strings.ToLower(prepDef.paramTypes[idx])
-						if execParamTypeIncompatible(param, target) {
-							srcName := execParamKindName(param)
-							dstName := strings.Trim(normPrepParamType(prepDef.paramTypes[idx]), `"`)
-							return s.writeQueryError(w, "42804",
-								fmt.Sprintf("parameter $%d of type %s cannot be coerced to the expected type %s", idx+1, srcName, dstName),
-								libpq.ErrorField{Code: libpq.FieldHint, Value: "You will need to rewrite or cast the expression."})
-						}
-					}
-					// Coerce each argument to the declared parameter type, mirroring
-					// PG's EvaluateParams (prepare.c). Without this, the raw literal
-					// datum reaches the plan un-cast (e.g. a regclass[] arg stays
-					// KindString), so OID comparisons silently evaluate false.
-					// M0134-0005.
-					for idx := range params {
-						if idx >= len(prepDef.paramTypes) {
-							break
-						}
-						coerced, cerr := executor.CoerceParamToDeclaredType(params[idx], prepDef.paramTypes[idx], ectx)
-						if cerr != nil {
-							if _, ok := cerr.(*executor.ExecError); ok {
-								return s.writeQueryError(w, execErrCode(cerr), execErrMsg(cerr), execErrDetailFields(cerr)...)
-							}
-							return s.writeQueryError(w, errcodes.SyntaxError, cerr.Error())
-						}
-						params[idx] = coerced
+						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 					}
 					stmt = prepDef.stmt
 					ectx.Params = params
@@ -3006,6 +2968,32 @@ func stmtSQL(sql string, stmts []parser.Stmt, idx int) string {
 	return raw
 }
 
+// bindExecuteParams is EvaluateParams (prepare.c): the arguments of an EXECUTE
+// as values of the statement's parameter types.
+func bindExecuteParams(ectx *executor.Context, es *parser.ExecuteStmt, def preparedStatementDef) ([]executor.Datum, error) {
+	if def.paramTypes != nil && len(es.Params) != len(def.paramTypes) {
+		return nil, &executor.ExecError{Code: "08P01",
+			Message: fmt.Sprintf("wrong number of parameters for prepared statement %q", es.Name),
+			Detail:  fmt.Sprintf("Expected %d parameters but got %d.", len(def.paramTypes), len(es.Params))}
+	}
+	params, err := evalExecuteParams(es.Params)
+	for i := 0; err == nil && i < min(len(params), len(def.paramTypes)); i++ {
+		if target := strings.ToLower(def.paramTypes[i]); execParamTypeIncompatible(params[i], target) {
+			return nil, &executor.ExecError{Code: "42804",
+				Message: fmt.Sprintf("parameter $%d of type %s cannot be coerced to the expected type %s", i+1,
+					execParamKindName(params[i]), strings.Trim(normPrepParamType(def.paramTypes[i]), `"`)),
+				Hint: "You will need to rewrite or cast the expression."}
+		}
+		// Without this a literal reaches the plan as a string (e.g. a regclass[]
+		// argument), and OID comparisons silently are false. M0134-0005.
+		params[i], err = executor.CoerceParamToDeclaredType(params[i], def.paramTypes[i], ectx)
+	}
+	if _, ok := err.(*executor.ExecError); err != nil && !ok {
+		err = &executor.ExecError{Code: string(errcodes.SyntaxError), Message: err.Error()}
+	}
+	return params, err
+}
+
 func evalExecuteParams(params []parser.Expr) ([]executor.Datum, error) {
 	if len(params) == 0 {
 		return nil, nil
@@ -4485,7 +4473,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	// opened with keeps the portal's instead.
 	portal.ectx.Ctx, portal.cancel = context.WithCancel(context.Background())
 	if openErr := op.Open(portal.ectx); openErr != nil {
-		portal.close()
+		portal.close(true)
 		return openErr
 	}
 	cur.Schema = op.Schema()

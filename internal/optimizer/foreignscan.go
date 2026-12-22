@@ -171,3 +171,11 @@ func HasForeignCtid(root Node) bool {
 	})
 	return found
 }
+
+// storedColumn is column i of the binding if the binding is a table.
+func (b *rangeBinding) storedColumn(i int) *catalog.Column {
+	if b.table == nil || b.table.OID == 0 || b.table.View != nil {
+		return nil
+	}
+	return &b.table.Columns[i]
+}

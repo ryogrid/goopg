@@ -1,0 +1,269 @@
+package postgresfdw
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/libpq/client"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage"
+)
+
+// Port of the execution part of postgres_fdw.c for scans. The rows of a scan
+// come through a cursor on the remote server, so that several scans can share a
+// connection.
+
+// scanState is PgFdwScanState.
+type scanState struct {
+	ctx  *executor.Context
+	scan *optimizer.ForeignScan
+	priv *scanPrivate
+	conn *RemoteConn
+
+	cursor remoteCursor
+	// params are the values the cursor was made with; stale says that they have
+	// to be read again before the next row.
+	params []*string
+	stale  bool
+
+	input *executor.ForeignInput
+	attrs []int // of each result column, the index into Table.Columns, or -1 for ctid
+
+	batch     *client.Result
+	next      int
+	fetchCt2  int // Min(# of fetches done, 2)
+	eofRemote bool
+	failed    bool // the abort of the transaction closes the cursor
+}
+
+// BeginForeignScan is postgresBeginForeignScan.
+func (Routine) BeginForeignScan(ctx *executor.Context, scan *optimizer.ForeignScan) (executor.ForeignScanState, error) {
+	priv, ok := scan.FdwPrivate.(*scanPrivate)
+	if !ok {
+		return nil, internalError("the scan of foreign table \"%s\" was not planned by postgres_fdw", scan.Table.Name)
+	}
+	s := &scanState{ctx: ctx, scan: scan, priv: priv, stale: true}
+	for _, attno := range priv.retrievedAttrs {
+		i := -1
+		if attno != ctidAttNo {
+			i = slices.IndexFunc(scan.Table.Columns, func(c catalog.Column) bool { return c.Ordinal == attno-1 && !c.Dropped })
+			if i < 0 {
+				return nil, internalError("remote query result does not match the foreign table")
+			}
+		}
+		s.attrs = append(s.attrs, i)
+	}
+	s.input = executor.NewForeignInput(ctx, scan.Table.Columns)
+	// The user is found now, and not when planning, as the plan does not have to
+	// be made by the role that runs it.
+	user := ctx.FdwUserOID(scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet)
+	conn, err := GetConnectionFor(ctx, scan.Server.OID, user, false)
+	if err != nil {
+		return nil, err
+	}
+	s.conn = conn
+	s.cursor.number = conn.GetCursorNumber()
+	return s, nil
+}
+
+// Next is postgresIterateForeignScan.
+func (s *scanState) Next() (executor.Row, storage.ItemPointer, error) {
+	row, tid, err := s.nextRow()
+	if err != nil && err != executor.EOF {
+		s.failed = true
+	}
+	return row, tid, err
+}
+
+func (s *scanState) nextRow() (executor.Row, storage.ItemPointer, error) {
+	if s.stale {
+		if err := s.readParams(); err != nil {
+			return nil, storage.ItemPointer{}, err
+		}
+	}
+	if !s.cursor.open {
+		if err := s.createCursor(); err != nil {
+			return nil, storage.ItemPointer{}, err
+		}
+	}
+	if s.batch == nil || s.next >= s.batch.NumRows() {
+		// No point in another fetch if we already detected EOF, though.
+		if !s.eofRemote {
+			if err := s.fetchMoreData(); err != nil {
+				return nil, storage.ItemPointer{}, err
+			}
+		}
+		if s.batch == nil || s.next >= s.batch.NumRows() {
+			return nil, storage.ItemPointer{}, executor.EOF
+		}
+	}
+	s.next++
+	return s.makeRow(s.batch, s.next-1)
+}
+
+// readParams is process_query_params. Upstream is told whether a parameter may
+// have changed since the cursor was made; here the values are compared.
+func (s *scanState) readParams() error {
+	s.stale = false
+	if len(s.scan.FdwExprs) == 0 {
+		return nil
+	}
+	vals, err := executor.EvalForeignExprs(s.ctx, s.scan)
+	if err != nil {
+		return err
+	}
+	params := make([]*string, len(vals))
+	for i, d := range vals {
+		if d.IsNull() {
+			continue
+		}
+		text, err := executor.ForeignOutput(s.ctx, s.priv.paramTypes[i], d)
+		if err != nil {
+			return err
+		}
+		params[i] = &text
+	}
+	same := slices.EqualFunc(params, s.params, func(a, b *string) bool {
+		return a == b || a != nil && b != nil && *a == *b
+	})
+	s.params = params
+	if !s.cursor.open {
+		return nil
+	}
+	if !same {
+		return s.restart(fmt.Sprintf("CLOSE c%d", s.cursor.number))
+	}
+	return s.rewind()
+}
+
+// ReScan is postgresReScanForeignScan. With parameters the work is left to the
+// next Next, which knows them.
+func (s *scanState) ReScan() error {
+	if len(s.scan.FdwExprs) > 0 {
+		s.stale = true
+		return nil
+	}
+	if !s.cursor.open {
+		return nil // nothing was read yet, or the cursor went with its transaction
+	}
+	return s.rewind()
+}
+
+// rewind goes back to the first row. If only one batch was fetched it is still
+// here.
+func (s *scanState) rewind() error {
+	if s.fetchCt2 <= 1 {
+		s.next = 0
+		return nil
+	}
+	// Before PostgreSQL 15, MOVE BACKWARD ALL could run a query again that is
+	// not safe to run again (a volatile function in it).
+	if s.conn.ServerVersion() < 150000 {
+		return s.restart(fmt.Sprintf("CLOSE c%d", s.cursor.number))
+	}
+	return s.restart(fmt.Sprintf("MOVE BACKWARD ALL IN c%d", s.cursor.number))
+}
+
+func (s *scanState) restart(sql string) error {
+	res, err := s.conn.ExecQuery(s.ctx, sql)
+	if err != nil {
+		return err
+	}
+	if res == nil || res.Status != client.CommandOK {
+		return s.conn.ReportError(res, sql)
+	}
+	if sql[0] == 'C' {
+		s.conn.removeCursor(&s.cursor)
+	}
+	s.batch, s.next, s.fetchCt2, s.eofRemote = nil, 0, 0, false
+	return nil
+}
+
+// createCursor is create_cursor.
+func (s *scanState) createCursor() error {
+	sql := fmt.Sprintf("DECLARE c%d CURSOR FOR\n%s", s.cursor.number, s.priv.sql)
+	if err := s.conn.ProcessPending(s.ctx); err != nil {
+		return err
+	}
+	// The types are not sent: the query has a cast on each parameter where the
+	// remote server could infer another type.
+	if s.conn.SendQueryParams(sql, nil, s.params) != nil {
+		return s.conn.ReportError(nil, sql)
+	}
+	res, err := s.conn.LastResult(s.ctx)
+	if err != nil {
+		return err
+	}
+	if res == nil || res.Status != client.CommandOK {
+		return s.conn.ReportError(res, s.priv.sql)
+	}
+	s.conn.addCursor(&s.cursor)
+	s.batch, s.next, s.fetchCt2, s.eofRemote = nil, 0, 0, false
+	return nil
+}
+
+// fetchMoreData is fetch_more_data.
+func (s *scanState) fetchMoreData() error {
+	s.batch = nil
+	res, err := s.conn.ExecQuery(s.ctx, fmt.Sprintf("FETCH %d FROM c%d", s.priv.fetchSize, s.cursor.number))
+	if err != nil {
+		return err
+	}
+	// On error, report the original query, not the FETCH.
+	if res == nil || res.Status != client.TuplesOK {
+		return s.conn.ReportError(res, s.priv.sql)
+	}
+	s.batch, s.next = res, 0
+	s.fetchCt2 = min(s.fetchCt2+1, 2)
+	s.eofRemote = res.NumRows() < s.priv.fetchSize
+	return nil
+}
+
+// makeRow is make_tuple_from_result_row.
+func (s *scanState) makeRow(res *client.Result, n int) (executor.Row, storage.ItemPointer, error) {
+	var tid storage.ItemPointer
+	row := make(executor.Row, len(s.scan.Table.Columns)) // all NULL
+	cells := res.Row(n)
+	// Without columns the query returns one NULL.
+	if len(s.attrs) > 0 && len(cells) != len(s.attrs) {
+		return nil, tid, internalError("remote query result does not match the foreign table")
+	}
+	for j, i := range s.attrs {
+		var err error
+		if i >= 0 {
+			row[i], err = s.input.Value(i, cells[j])
+		} else if cells[j] != nil {
+			tid, err = executor.ParseTID(string(cells[j]))
+		}
+		if err != nil {
+			return nil, tid, executor.WithErrorContext(err, s.columnContext(i))
+		}
+	}
+	return row, tid, nil
+}
+
+// columnContext is conversion_error_callback.
+func (s *scanState) columnContext(i int) string {
+	rel, col := s.scan.Alias, "ctid"
+	if rel == "" {
+		rel = s.scan.Table.Name
+	}
+	if i >= 0 {
+		col = s.scan.Output()[i].Name
+	}
+	return fmt.Sprintf("column \"%s\" of foreign table \"%s\"", col, rel)
+}
+
+// End is postgresEndForeignScan. After an error the abort of the transaction
+// closes the cursor.
+func (s *scanState) End() {
+	if !s.cursor.open || s.failed || stmtContext(s.ctx).Err() != nil || !s.conn.usable() {
+		return
+	}
+	res, err := s.conn.ExecQuery(s.ctx, fmt.Sprintf("CLOSE c%d", s.cursor.number))
+	if err == nil && res != nil && res.Status == client.CommandOK {
+		s.conn.removeCursor(&s.cursor)
+	}
+}

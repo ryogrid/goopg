@@ -217,7 +217,8 @@ type foreignNeed struct {
 type foreignConjunct struct {
 	pos, nrefs int
 	refs       foreignRefs
-	opaque     bool // has a subquery, or shares its position with another
+	sublink    bool
+	opaque     bool // shares its position with another
 }
 
 type foreignRefs struct {
@@ -332,7 +333,7 @@ func (n *foreignNeed) addQual(e parser.Expr) {
 		return
 	}
 	c := foreignConjunct{pos: e.Pos()}
-	c.opaque = c.refs.collect(reflect.ValueOf(e), false)
+	c.sublink = c.refs.collect(reflect.ValueOf(e), false)
 	c.nrefs = c.refs.n
 	for i := range n.conjuncts {
 		if o := &n.conjuncts[i]; o.pos == c.pos {
@@ -391,13 +392,16 @@ func (n *foreignNeed) columns(scan *ForeignScan, quals []Expr) []bool {
 	mine := func(qual string) bool {
 		return qual == "" || qual == alias || scan.member
 	}
-	reads := func(r *foreignRefs, col string) bool {
-		for q := range r.whole {
+	reads := func(r *foreignRefs, i int) bool {
+		for q := range r.cols[strings.ToLower(scan.schema[i].Name)] {
 			if mine(q) {
 				return true
 			}
 		}
-		for q := range r.cols[strings.ToLower(col)] {
+		if i >= len(scan.Table.Columns) {
+			return false // no whole row has the ctid
+		}
+		for q := range r.whole {
 			if mine(q) {
 				return true
 			}
@@ -411,24 +415,29 @@ func (n *foreignNeed) columns(scan *ForeignScan, quals []Expr) []bool {
 		return false
 	}
 	restricts := make(map[int]int, len(quals))
+	sublinks := make(map[int]bool)
 	for _, q := range quals {
 		refs := 0
 		walkExprTree(q, func(e Expr) {
 			if _, ok := e.(*ColumnRef); ok {
 				refs++
+			} else if _, ok := e.(*OuterColumnRef); ok {
+				refs++
 			}
 		})
+		// A subquery that became a join is not in the restriction.
+		sublinks[q.Pos()] = exprHasSublinkPlan(q)
 		restricts[q.Pos()] = refs
 	}
-	for i, col := range scan.schema {
-		out[i] = i >= len(scan.Table.Columns) || reads(&n.refs, col.Name)
+	for i := range scan.schema {
+		out[i] = reads(&n.refs, i)
 		for j := 0; j < len(n.conjuncts) && !out[i]; j++ {
 			c := &n.conjuncts[j]
 			refs, isRestriction := restricts[c.pos]
-			if !c.opaque && isRestriction && refs == c.nrefs {
+			if !c.opaque && isRestriction && (refs == c.nrefs || c.sublink) && c.sublink == sublinks[c.pos] {
 				continue
 			}
-			out[i] = reads(&c.refs, col.Name)
+			out[i] = reads(&c.refs, i)
 		}
 	}
 	return out
