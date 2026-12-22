@@ -472,7 +472,7 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 		return max(walEndSeg, walStartSeg), nil
 	}
 
-	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage)
+	entries, err := emitBaseBackupTar(ctx, streamer, s.cfg.DataDir, opts.Label, baseLSN0, ckptLSN0, startTLI, segSize, mck, opts.IncludeWAL, walStartSeg, walEnd, pgControlImage, tblspcs, opts.TablespaceMap)
 	if err != nil {
 		if ctx.Err() != nil {
 			return s.writeStreamingError(w, errcodes.QueryCanceled, "canceling statement due to user request")
@@ -488,7 +488,7 @@ func (s *Handler) ReplyBaseBackup(ctx context.Context, w *libpq.FrameWriter, arg
 	// by the tablespace's version-dir tar bytes. Manifest entries accumulate
 	// into the same list so the backup manifest covers tablespace files.
 	for _, ts := range tblspcs {
-		if err := newArchiveFrame(w, strconv.FormatUint(uint64(ts.oid), 10)+".tar", ts.relPath); err != nil {
+		if err := newArchiveFrame(w, strconv.FormatUint(uint64(ts.oid), 10)+".tar", ts.path); err != nil {
 			return err
 		}
 		tsEntries, err := emitTablespaceTar(ctx, streamer, ts, mck)
@@ -605,7 +605,7 @@ func writeTablespaceList(w *libpq.FrameWriter, tblspcs []inPlaceTablespace) erro
 	// tar-format clients, so we keep the upstream row order for parity.
 	for _, ts := range tblspcs {
 		oid := []byte(strconv.FormatUint(uint64(ts.oid), 10))
-		loc := []byte(ts.relPath)
+		loc := []byte(ts.path)
 		if err := w.WriteDataRow([][]byte{oid, loc, nil}); err != nil {
 			return err
 		}
@@ -847,7 +847,7 @@ type manifestEntry struct {
 // the bytes on disk: BASE_BACKUP patches the checkpoint fields for the backup's
 // consumer only, and must leave the live cluster's control file alone
 // (M0131-S29).
-func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage []byte) ([]manifestEntry, error) {
+func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string, startLSN, ckptLSN uint64, tli uint32, segSize int64, mck manifestChecksumKind, includeWAL bool, walStartSeg uint64, walEnd func() (uint64, error), pgControlImage []byte, tblspcs []inPlaceTablespace, sendTblspcMap bool) ([]manifestEntry, error) {
 	tw := tar.NewWriter(out)
 
 	var manifest []manifestEntry
@@ -878,6 +878,26 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 	}
 	record("backup_label", labelBytes, labelMTime)
 
+	// Then the tablespace_map file, if required (TABLESPACE_MAP, sent by
+	// pg_basebackup for tar format); the pg_tblspc links are then not
+	// shipped, as the map carries them (perform_base_backup's
+	// sendtblspclinks = false). M0095-0005c.
+	if sendTblspcMap {
+		mapBytes := buildTablespaceMap(tblspcs)
+		if err := writeTarFile(tw, "tablespace_map", mapBytes, labelMTime); err != nil {
+			return nil, err
+		}
+		record("tablespace_map", mapBytes, labelMTime)
+	}
+	// sendDir does not descend into a tablespace directory that lies inside
+	// PGDATA (ti->rpath); it is sent as its own archive.
+	skipRpath := make(map[string]bool, len(tblspcs))
+	for _, ts := range tblspcs {
+		if ts.rpath != "" {
+			skipRpath[ts.rpath] = true
+		}
+	}
+
 	// 2. Collect entries up-front so we can defer pg_control to the
 	// end and skip excluded paths. We don't need to sort — tar
 	// readers accept any ordering — but a deterministic walk makes
@@ -888,6 +908,7 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 		rel    string
 		info   fs.FileInfo
 		isFile bool
+		link   string // symlink target: a pg_tblspc/<oid> link entry
 	}
 	var entries []entry
 	err := filepath.Walk(dataDir, func(path string, info fs.FileInfo, err error) error {
@@ -917,16 +938,30 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 			entries = append(entries, entry{abs: "", rel: filepath.Join("pg_wal", "summaries"), info: info, isFile: false})
 			return filepath.SkipDir
 		}
-		// pg_tblspc/<oid> in-place tablespace directories: ship the directory
+		// Symbolic links are allowed in pg_tblspc only: each is shipped as a
+		// tar symlink entry to its target (sendDir's S_ISLNK arm); the
+		// tablespace's files follow as its own <oid>.tar. With a
+		// tablespace_map the links are not shipped at all. M0095-0005c.
+		inTblspc := filepath.ToSlash(filepath.Dir(rel)) == "pg_tblspc"
+		if inTblspc && sendTblspcMap {
+			return skipWalkEntry(info)
+		}
+		if inTblspc && info.Mode()&os.ModeSymlink != 0 {
+			target, lerr := os.Readlink(path)
+			if lerr != nil {
+				return fmt.Errorf("could not read symbolic link \"%s\": %w", path, lerr)
+			}
+			entries = append(entries, entry{abs: path, rel: rel, info: info, link: target})
+			return nil
+		}
+		// A directory that is a tablespace inside PGDATA (an in-place
+		// pg_tblspc/<oid>, or a link target under PGDATA): ship the directory
 		// entry into base.tar (so the placeholder exists) but do NOT recurse —
 		// the tablespace's version dir + relfiles are streamed as a separate
-		// <oid>.tar archive. Mirrors basebackup.c sendDir's skip_this_dir for a
-		// tablespace whose rpath lives inside PGDATA.
-		if info.IsDir() && filepath.ToSlash(filepath.Dir(rel)) == "pg_tblspc" {
-			if _, perr := strconv.ParseUint(filepath.Base(rel), 10, 32); perr == nil {
-				entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: false})
-				return filepath.SkipDir
-			}
+		// <oid>.tar archive. Mirrors basebackup.c sendDir's skip_this_dir.
+		if info.IsDir() && skipRpath[filepath.ToSlash(rel)] {
+			entries = append(entries, entry{abs: path, rel: rel, info: info, isFile: false})
+			return filepath.SkipDir
 		}
 		base := filepath.Base(rel)
 		if info.IsDir() {
@@ -952,6 +987,12 @@ func emitBaseBackupTar(ctx context.Context, out io.Writer, dataDir, label string
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if e.link != "" {
+			if err := writeTarSymlink(tw, e.rel, e.link, e.info.ModTime()); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if e.isFile {
 			data, err := os.ReadFile(e.abs)
@@ -1080,22 +1121,33 @@ func appendWALSegments(tw *tar.Writer, dataDir string, tli uint32, segSize int64
 	return nil
 }
 
-// inPlaceTablespace describes an in-place tablespace discovered under
-// $DataDir/pg_tblspc/<oid>. goopg only supports in-place tablespaces
-// (CREATE TABLESPACE ... LOCATION ” with allow_in_place_tablespaces), so
-// every numeric directory entry under pg_tblspc is one. relPath is the
-// PGDATA-relative location reported to pg_basebackup ("pg_tblspc/<oid>"),
-// matching ti->path/ti->rpath in xlog.c's in-place branch.
+// inPlaceTablespace is one tablespace found under $DataDir/pg_tblspc/<oid>
+// (xlog.c do_pg_backup_start's tablespaceinfo). An external tablespace is a
+// symlink pg_tblspc/<oid> -> LOCATION (CREATE TABLESPACE ... LOCATION '/dir');
+// an in-place one (allow_in_place_tablespaces) is a directory there.
+//   - path is ti->path: the link target for a symlink, "pg_tblspc/<oid>" for
+//     an in-place directory. It is the tablespace list's spclocation and the
+//     path of the <oid>.tar archive's 'n' frame.
+//   - rpath is ti->rpath: the PGDATA-relative directory when the tablespace
+//     lives inside PGDATA ("" otherwise); sendDir does not descend into it.
+//   - dir is the directory read for the tablespace archive.
+//   - relPath is "pg_tblspc/<oid>", the prefix of the manifest paths
+//     (backup_manifest.c AddFileToBackupManifest with a valid spcoid).
 type inPlaceTablespace struct {
 	oid     uint32
-	dir     string // absolute path: $DataDir/pg_tblspc/<oid>
-	relPath string // PGDATA-relative: "pg_tblspc/<oid>"
+	dir     string
+	path    string
+	rpath   string
+	relPath string
+	isLink  bool
 }
 
-// collectInPlaceTablespaces enumerates the in-place tablespaces of a data
-// directory by scanning pg_tblspc for numeric subdirectories. The result is
-// sorted by OID so the archive stream and tablespace-list result-set agree.
-// Mirrors the pg_tblspc scan in do_pg_backup_start (xlog.c:9040-9130).
+// collectInPlaceTablespaces enumerates the tablespaces of a data directory by
+// scanning pg_tblspc as do_pg_backup_start (xlog.c) does: numeric entries
+// only; a symlink is an external tablespace, a directory an in-place one, any
+// other file type is skipped. The result is sorted by OID so the archive
+// stream and the tablespace-list result-set agree. M0095-0005c added the
+// symlink arm.
 func collectInPlaceTablespaces(dataDir string) ([]inPlaceTablespace, error) {
 	tblspcDir := filepath.Join(dataDir, "pg_tblspc")
 	ents, err := os.ReadDir(tblspcDir)
@@ -1107,21 +1159,66 @@ func collectInPlaceTablespaces(dataDir string) ([]inPlaceTablespace, error) {
 	}
 	var out []inPlaceTablespace
 	for _, e := range ents {
-		if !e.IsDir() {
+		name := e.Name()
+		if name == "" || name[0] < '1' || name[0] > '9' {
 			continue
 		}
-		oid, perr := strconv.ParseUint(e.Name(), 10, 32)
+		oid, perr := strconv.ParseUint(name, 10, 32)
 		if perr != nil {
 			continue // non-numeric entry is not a tablespace
 		}
-		out = append(out, inPlaceTablespace{
-			oid:     uint32(oid),
-			dir:     filepath.Join(tblspcDir, e.Name()),
-			relPath: "pg_tblspc/" + e.Name(),
-		})
+		full := filepath.Join(tblspcDir, name)
+		ts := inPlaceTablespace{oid: uint32(oid), relPath: "pg_tblspc/" + name}
+		switch {
+		case e.Type()&os.ModeSymlink != 0:
+			target, lerr := os.Readlink(full)
+			if lerr != nil {
+				continue // PG: WARNING "could not read symbolic link", skipped
+			}
+			ts.isLink = true
+			ts.path = target
+			ts.dir = target
+			if !filepath.IsAbs(target) {
+				ts.dir = filepath.Join(tblspcDir, target)
+			}
+			prefix := filepath.Clean(dataDir) + string(filepath.Separator)
+			if len(target) > len(prefix) && strings.HasPrefix(target, prefix) {
+				ts.rpath = filepath.ToSlash(target[len(prefix):])
+			}
+		case e.IsDir():
+			ts.dir = full
+			ts.path = ts.relPath
+			ts.rpath = ts.relPath
+		default:
+			continue
+		}
+		out = append(out, ts)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].oid < out[j].oid })
 	return out, nil
+}
+
+// buildTablespaceMap is the tablespace_map file do_pg_backup_start builds:
+// one "<oid> <link target>" line per symlinked tablespace, the target
+// backslash-escaped before '\n', '\r' and '\\'. In-place tablespaces are
+// not listed. M0095-0005c.
+func buildTablespaceMap(tblspcs []inPlaceTablespace) []byte {
+	var b strings.Builder
+	for _, ts := range tblspcs {
+		if !ts.isLink {
+			continue
+		}
+		b.WriteString(strconv.FormatUint(uint64(ts.oid), 10))
+		b.WriteByte(' ')
+		for _, c := range []byte(ts.path) {
+			if c == '\n' || c == '\r' || c == '\\' {
+				b.WriteByte('\\')
+			}
+			b.WriteByte(c)
+		}
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
 }
 
 // emitTablespaceTar streams the contents of one in-place tablespace as a
@@ -1222,6 +1319,28 @@ func writeTarFileWithMode(tw *tar.Writer, name string, content []byte, mtime tim
 	}
 	_, err := tw.Write(content)
 	return err
+}
+
+// writeTarSymlink writes a symbolic-link entry, as _tarWriteHeader does for
+// a pg_tblspc link (tarCreateHeader with a linktarget: type '2', mode 0777).
+func writeTarSymlink(tw *tar.Writer, name, target string, mtime time.Time) error {
+	return tw.WriteHeader(&tar.Header{
+		Name:     filepath.ToSlash(name),
+		Linkname: target,
+		Mode:     0o777,
+		ModTime:  mtime,
+		Typeflag: tar.TypeSymlink,
+		Format:   tar.FormatUSTAR,
+	})
+}
+
+// skipWalkEntry skips a walked entry: the whole subtree of a directory, the
+// entry alone otherwise.
+func skipWalkEntry(info fs.FileInfo) error {
+	if info.IsDir() {
+		return filepath.SkipDir
+	}
+	return nil
 }
 
 func writeTarDir(tw *tar.Writer, name string, mtime time.Time, mode os.FileMode) error {
@@ -1372,6 +1491,9 @@ type baseBackupOptions struct {
 	// is reported with PG's range error.
 	MaxRate    int64
 	MaxRateSet bool
+	// TablespaceMap is TABLESPACE_MAP (opt->sendtblspcmapfile): include a
+	// tablespace_map file and omit the pg_tblspc links. M0095-0005c.
+	TablespaceMap bool
 }
 
 // parseBaseBackupOptions parses upstream PG17+ grammar
@@ -1435,7 +1557,9 @@ func parseBaseBackupOptionList(body string) (baseBackupOptions, error) {
 				return opts, fmt.Errorf("MAX_RATE requires an integer value")
 			}
 			opts.MaxRate, opts.MaxRateSet = n, true
-		case "CHECKPOINT", "TABLESPACE_MAP", "VERIFY_CHECKSUMS",
+		case "TABLESPACE_MAP":
+			opts.TablespaceMap = parseOptionBool(val, true)
+		case "CHECKPOINT", "VERIFY_CHECKSUMS",
 			"NOVERIFY_CHECKSUMS", "COMPRESSION",
 			"COMPRESSION_DETAIL", "INCREMENTAL":
 			// Accept but ignore — they don't affect what the v0

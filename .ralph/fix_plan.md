@@ -3052,11 +3052,14 @@ assert s.count(old)==1
   - Proof: prove of the upstream \.pl against goopg passes \(38\) with no engine change \(2026\-12\-21\)\.
   - Scope: transcribe it as TestPort\_\* over the pgb001 Cluster\.pm / Utils mirror and set its inventory row to `port` / yes\.
   - Done: TestPort\_PgVerifybackup002Algorithm \(internal/testport/pg\_verifybackup\_002\_algorithm\_test\.go\): plain and tar backups with each manifest checksum algorithm, verified by pg\_verifybackup; inventory row VB\-002 is port / yes\.
-- [ ] **M0095-0005c — pg\_verifybackup/t/003\_corruption\.pl: pg\_basebackup with a tablespace fails: BASE\_BACKUP reports "tar: read …/pg\_tblspc/16388: is a directory"** \(filed 2026\-12\-21 by M0095\-0005\)
+- [x] **M0095-0005c — pg\_verifybackup/t/003\_corruption\.pl: pg\_basebackup with a tablespace fails: BASE\_BACKUP reports "tar: read …/pg\_tblspc/16388: is a directory"** \(filed 2026\-12\-21 by M0095\-0005\)
   Kind: impl
   Parent: M0095-0005
   - Proof: test 1 `pg_basebackup --tablespace-mapping …` of a primary with a tablespace fails, the backup directory is removed, and the \.pl dies at its extra\_file step \(prove 2/2 reached, 0 pass, 2026\-12\-21\)\.
   - Scope: PG keeps pg\_tblspc/<oid> as a symlink to the LOCATION directory \(tablespace\.c create\_tablespace\_directories\) and basebackup\.c sends each tablespace as its own archive; goopg has a directory there and its BASE\_BACKUP tar walker reads it as a file\. Then transcribe the corruption scenarios\.
+  - Done 2026\-12\-23: BASE\_BACKUP handles external tablespaces as PG does \(internal/backup/basebackup\.go\): collectInPlaceTablespaces reads pg\_tblspc/<oid> symlinks \(do\_pg\_backup\_start: path = link target, rpath when under PGDATA\); base\.tar carries each link as a tar symlink entry \(sendDir S\_ISLNK\); the <oid>\.tar 'n' frame and the tablespace list carry ti\->path; TABLESPACE\_MAP ships tablespace\_map and omits the links \(sendtblspclinks = false\)\. An `\-Ft` backup matches PG 18\.3's layout\. Port TestPort\_PgVerifybackup003Corruption; inventory VB\-003 port / yes; design doc 0095\-0005c\-basebackup\-external\-tablespaces\.md\.
+  - Prove note: the TAP harness needs `TAR=tar` in the environment \(the build system exports it\); without it the \.pl dies after test 4\.
+  Movement: yes — tap pg\_verifybackup 003 0/2 → port 92/92; TestPort\_PgVerifybackup003Corruption
 - [x] **M0095-0005d — faithful port of pg\_verifybackup/t/004\_options\.pl** \(filed 2026\-12\-21 by M0095\-0005; done 2026\-12\-21\)
   Movement: yes — tap pg\_verifybackup 004 not\-tried → port 32/32; TestPort\_PgVerifybackup004Options
   Kind: impl
@@ -21452,6 +21455,12 @@ completion path.
   - Proof: the cast arms \(executor/expr\.go LookupDomain\(x\.TargetType\), domainCastWithTypmod, castDomainBase\) bind a bare name through domainEntryLocked's single / public / lowest\-OID rule, so with `public\.d` and `a\.d` and `SET search\_path = a, public` a cast to `d` takes public\.d where PG \(TypenameGetTypid\) takes a\.d; `CREATE TYPE e AS ENUM \(…\)` and composite / range types are created in public and found bare from any schema\.
   - Scope: resolve the cast target once at plan time to the path's first domain \(domainOnSearchPath\) and carry the qualified DomainReference on the CastExpr; give the enum / composite / range registries the e2a per\-schema keys and the same path walk; their CREATE uses the creation namespace\.
   - Also \(ledger 2026\-12\-23 M0110\-0001e2d\): postmaster searchPathSchemas maps `search\_path = ''` to public, so bare names still find public's types there; with `search\_path = information\_schema`, `1::cardinal\_number` is 42704 \(pre\-existing\)\.
+- [ ] **M0150-0117 — BASE\_BACKUP: tablespace list size is always NULL; symlinks outside pg\_tblspc are not handled as sendDir does** \(filed 2026\-12\-23 by M0095\-0005c; nearby, not worked\)
+  Kind: impl
+  Parent: none
+  Origin: M0095\-0005c
+  - Proof: with PROGRESS, PG's tablespace list row carries each tablespace's size \(perform\_base\_backup: sendTablespace / sendDir with sizeonly\); goopg writes NULL\. sendDir ships a symlinked pg\_wal as a directory \(convert\_link\_to\_directory\) and warns on other special files; goopg's walker queues any non\-pg\_tblspc symlink as a regular file\.
+  - Scope: internal/backup/basebackup\.go writeTablespaceList \(size under PROGRESS\) and emitBaseBackupTar's walker \(pg\_wal symlink → directory entry, other symlinks skipped with a WARNING\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
