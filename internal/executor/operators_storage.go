@@ -426,7 +426,8 @@ func epqXmaxSettled(ctx *Context, xmax storage.TransactionID) (aborted, committe
 	if ctx.TxnMgr == nil {
 		return false, false
 	}
-	if ctx.TxnMgr.HasAbortedXID(xmax) {
+	// A subtransaction may be rolled back in a transaction that commits.
+	if ctx.TxnMgr.HasAbortedXID(xmax) || ctx.TxnMgr.IsAborted(xmax) {
 		return true, false
 	}
 	if ctx.TxnMgr.IsXIDActive(xmax) {

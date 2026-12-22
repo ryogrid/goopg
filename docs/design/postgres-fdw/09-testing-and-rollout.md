@@ -17,7 +17,8 @@ Ports are taken from the free range, never from the 6543x block.
    compared are psql output (rows, tags, error texts, EXPLAIN VERBOSE with `Remote SQL`) and the statement log of the remote server.
 4. **Upstream regression** `CONTRIB/sql/postgres_fdw.sql`, in two set-ups: loopback goopg→goopg as upstream does, and goopg→real PostgreSQL. The measure is expected lines not reproduced, per section of the file. goopg as its own remote server is covered by `TestPostgresFdwLoopback`. What it needs from the server side: cursors through the extended protocol (`cursor_stmt.go`), parameters that get their type from their use at Parse, as in parse_param.c, and their value from that type's input function (`optimizer/paramdeduce.go`, `postmaster/param_deduce.go`), and the operator spellings of LIKE.
    Also `query_cancel.sql` and `t/001_auth_scram.pl` as a Go test. The isolation spec `eval_plan_qual` tests exactly the declared EPQ deviation; its cases are run and the differences listed.
-5. **`foreign_data`** core regression case (02 §8).
+5. **Reverse direction**: `TestPort_PostgresFdwRemote` (statements in `internal/testport/testdata/fdwreverse/`) runs the original postgres_fdw in PostgreSQL with goopg, then PostgreSQL, as the remote server; the answers must be equal.
+6. **`foreign_data`** core regression case (02 §8).
 
 Tests that need PostgreSQL skip with a message when `postgres/local_install` is absent; in this repository's normal set-up a skip counts as a failure to verify.
 

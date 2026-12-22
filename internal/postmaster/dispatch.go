@@ -4459,6 +4459,10 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	ps.MaxParallelWorkersPerGather = 0
 	node, planErr := optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	if planErr != nil {
+		var pe *optimizer.PlanError
+		if errors.As(planErr, &pe) {
+			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+		}
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}
 	}

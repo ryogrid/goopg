@@ -172,7 +172,7 @@ func TestScopeExtractionSemiAntiDeferred(t *testing.T) {
 	cat := scopeTestCatalog(t)
 	// `a ANTI b JOIN c`: the WHERE conjunct demotes the LEFT link —
 	// emitting leaves are a, c; b is the deferred leaf at index 2.
-	stmts, err := parser.Parse("SELECT * FROM a LEFT JOIN b ON a.ax = b.bx JOIN c ON a.ay = c.cy WHERE b.bx IS NULL")
+	stmts, err := parser.Parse("SELECT a.ax, c.cy FROM a LEFT JOIN b ON a.ax = b.bx JOIN c ON a.ay = c.cy WHERE b.bx IS NULL")
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
