@@ -104,6 +104,9 @@ func (l lockScope) on(name string) LockStrength {
 	return best
 }
 
+// hasForeignLeaves reports whether a scan of a foreign table was made so far.
+func (st *planState) hasForeignLeaves() bool { return st != nil && st.foreignLeaves }
+
 func (st *planState) schemaOnlyPlan() bool { return st != nil && st.schemaOnly }
 
 // groupedRelRecord is one scope's GROUP_AGG rel and the path that won it.

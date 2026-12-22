@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -191,6 +192,9 @@ func (c *FdwRelContext) recheckQuals(best *Path, fp *ForeignPlan) ([]Expr, error
 // planForeignMarks plans the foreign scans that the join search left for the end
 // of planning, before columns are added to them.
 func planForeignMarks(root Node, cat catalog.Catalog) error {
+	if !planStateOf(cat).hasForeignLeaves() {
+		return nil
+	}
 	var err error
 	var walk func(n Node)
 	plan := false
@@ -241,6 +245,9 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 				return nil, false, false
 			}
 			return []Node{x.Left}, false, true
+		}
+		if x.Type.IsRightSemiAnti() {
+			return []Node{x.Right}, false, !x.Lateral
 		}
 		return []Node{x.Left, x.Right}, false, true
 	case *NestedLoopIndexJoin:
@@ -318,7 +325,7 @@ func canRecheckRows(root Node, locks []LockedRel) bool {
 }
 
 // CtidName is the name of the junk column with the ctid of the relation's rows.
-func (l *LockedRel) CtidName() string { return fmt.Sprintf("%s%d", ctidMarkPrefix, l.RowMarkId) }
+func (l *LockedRel) CtidName() string { return ctidMarkPrefix + strconv.Itoa(l.RowMarkId) }
 
 // ScanTable is the table of a heap scan among RecheckLeaves.
 func ScanTable(n Node) *catalog.Table {

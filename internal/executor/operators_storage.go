@@ -2271,7 +2271,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// retain rows past the boundary call slot.Materialize
 			// which deep-copies arena bytes via cloneRowOwned.
 			if o.scanRow == nil || len(o.scanRow) != len(o.cols) {
-				o.scanRow = acquireRow(len(o.cols))
+				o.scanRow = acquireRow(max(len(o.cols), len(o.schema)))[:len(o.cols)]
 				o.scanSlot = nil // rebox against the new backing array
 			}
 			// Use bitmap + natts to correctly decode rows that have NULL
@@ -2503,7 +2503,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// (varlena values live in the scan's per-page arena), so only
 			// the row slice and the arena's page lifetime are shared.
 			if !o.borrowRows {
-				row = cloneRowOwnedPrefix(row, survivorBound)
+				row = cloneRowOwnedPrefixRoom(row, survivorBound, max(0, len(o.schema)-len(o.cols)))
 			}
 			// Inject KindEnum datums for enum-typed columns (M0097-enum).
 			if len(o.enumTypes) > 0 {
@@ -2580,13 +2580,13 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// slot.Materialize().
 			o.slot.schema = o.schema
 			// M0128-P6.1 resjunk-ctid rowmark: when the scan's schema has
-			// been extended with a trailing ctid column, append the TID as
-			// a string datum "(block,offset)" so it rides the row through
+			// been extended with a trailing ctid column, append the TID
+			// (scanCtidDatum) so it rides the row through
 			// the plan tree and lockRowsOp reads it from there instead of
 			// from the side-channel / walker.
 			if len(o.schema) > len(o.cols) {
 				for i := len(o.cols); i < len(o.schema); i++ {
-					row = append(row, NewStringDatum(fmt.Sprintf("(%d,%d)", o.curBlock, o.curSlot-1)))
+					row = append(row, scanCtidDatum(&o.schema[i], storage.ItemPointer{Block: o.curBlock, Offset: uint16(o.curSlot - 1)}))
 				}
 			}
 			o.slot.row = row

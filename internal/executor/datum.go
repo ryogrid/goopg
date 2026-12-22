@@ -734,13 +734,13 @@ func cloneRowOwnedLive(src Row, live []bool) Row {
 // tail is written as NULL, or kept poisoned when the EX1-01 debug flag is
 // armed, so a read past the bound still panics there.
 func cloneRowOwnedPrefix(src Row, bound int) Row {
-	if bound >= len(src) {
-		return cloneRowOwned(src)
-	}
-	if bound < 0 {
-		bound = 0
-	}
-	dst := acquireRow(len(src))
+	return cloneRowOwnedPrefixRoom(src, bound, 0)
+}
+
+// cloneRowOwnedPrefixRoom leaves room to append extra cells.
+func cloneRowOwnedPrefixRoom(src Row, bound, extra int) Row {
+	bound = min(max(bound, 0), len(src))
+	dst := acquireRow(len(src) + extra)[:len(src)]
 	for i := 0; i < bound; i++ {
 		dst[i] = src[i].MaterializeArena()
 	}

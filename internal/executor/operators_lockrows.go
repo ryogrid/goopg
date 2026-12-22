@@ -130,6 +130,8 @@ type lockRowsOp struct {
 	// non-rightmost leaf sits mid-row, so the trailing-NumCtidCols trim is
 	// only a fallback for hand-built plans without marks. M0143-0009.
 	junkPos map[int]bool
+	// marks are the junk columns of plan.Locks, if plan.Recheck is set.
+	marks []lockMark
 
 	// filterPred / filterCols: extracted from the child chain at Open time.
 	// When stampLock follows a committed-update CTID chain to a live successor
@@ -756,9 +758,26 @@ func markJoinPreserveCTID(op Operator, targetRel storage.RelFileNode) error {
 	}
 }
 
-// parseRowCTID extracts a storage.ItemPointer from a Datum.
-// The Datum must be a tid value in the format "(block,offset)".
+// rowMarkDatum is the ctid in a junk column. Only LockRows reads it, for the few
+// rows that get there, so a scan does not write it as text for every row.
+func rowMarkDatum(tid storage.ItemPointer) Datum {
+	return NewIntDatum(int64(tid.Block)<<16 | int64(tid.Offset))
+}
+
+// scanCtidDatum is the value of the ctid column c after a table's columns.
+func scanCtidDatum(c *optimizer.SchemaColumn, tid storage.ItemPointer) Datum {
+	if c.Resjunk {
+		return rowMarkDatum(tid)
+	}
+	return NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset))
+}
+
+// parseRowCTID extracts a storage.ItemPointer from a Datum: a rowMarkDatum or a
+// tid value in the format "(block,offset)".
 func parseRowCTID(d Datum) (storage.ItemPointer, bool) {
+	if d.Kind == KindInt {
+		return storage.ItemPointer{Block: storage.BlockNumber(d.Int >> 16), Offset: uint16(d.Int)}, true
+	}
 	var block int64
 	var off int
 	if d.IsNull() {
@@ -877,7 +896,11 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	// join(s) to preserve that relation's heap ctid through the build so the
 	// emitted slot carries it (recovered via the ms.hasCTID fallback in
 	// drainAndStamp). Must run BEFORE o.child.Open builds the hash table.
-	if len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {
+	if o.plan.Recheck {
+		if err := o.findMarks(); err != nil {
+			return err
+		}
+	} else if len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {
 		targetRel := ctx.Catalog.RelFileNode(o.plan.Locks[0].Table)
 		if err := markJoinPreserveCTID(o.child, targetRel); err != nil {
 			return err
@@ -887,13 +910,63 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	// (drainAndStamp's ms.hasCTID fallback). Enable sortOp.wantCTIDs on the
 	// spine below BEFORE the child drains — the sort records TIDs only when
 	// asked. Must precede child.Open: sortOp.Open pulls every row up front.
-	markSortWantCTIDs(o.child)
+	if !o.plan.Recheck {
+		markSortWantCTIDs(o.child)
+	}
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}
 	// This operator reads the scan leaf's currentTID after every row it
 	// pulls; no filter below may read ahead of it.
 	disableFilterReadAhead(o.child)
+	// The rest finds the row of one table and its conditions. If the whole plan
+	// is computed again, neither is needed: the marks tell the rows.
+	if !o.plan.Recheck {
+		if err := o.findLockedScan(ctx); err != nil {
+			return err
+		}
+	}
+	// When the planner lifted a LIMIT above this LockRows (SKIP LOCKED), cap the
+	// drain at LIMIT (+OFFSET) successfully-locked rows so the row lock claims
+	// only as many rows as the LIMIT demands — skipped (contended) rows do not
+	// count toward the cap (see drainAndStamp). Evaluated here exactly like
+	// limitOp.Open. nil LimitCount → unbounded drain (existing behaviour, and
+	// the EXISTS maxDrain=1 set by existsImpl is preserved). M0118-0003.
+	if o.plan.LimitCount != nil {
+		v, err := evalExpr(o.plan.LimitCount, nil, ctx)
+		if err != nil {
+			return err
+		}
+		if !v.IsNull() && v.Kind == KindInt && v.Int >= 0 {
+			drain := v.Int
+			if o.plan.OffsetCount != nil {
+				ov, oerr := evalExpr(o.plan.OffsetCount, nil, ctx)
+				if oerr != nil {
+					return oerr
+				}
+				if !ov.IsNull() && ov.Kind == KindInt && ov.Int > 0 {
+					drain += ov.Int
+				}
+			}
+			o.maxDrain = int(drain)
+		}
+	}
+	// intra-grant-inplace: a `SELECT … FROM pg_class WHERE oid = <rel> FOR …`
+	// takes an explicit row lock on the pg_class tuple. goopg has no real
+	// pg_class heap tuple, so the heap-stamping path above is a no-op for it;
+	// instead record the rowmark in the catalog so a concurrent in-place catalog
+	// update (ALTER TABLE ADD PRIMARY KEY → relhasindex) waits on it. Design
+	// 0118-0113.
+	if ee := o.maybeRecordPgClassRowMark(); ee != nil {
+		return ee
+	}
+	return nil
+}
+
+// findLockedScan finds the scan of the first locked relation, and the conditions
+// to check a newer version of its row with, for a plan that cannot be computed
+// again.
+func (o *lockRowsOp) findLockedScan(ctx *Context) error {
 	// Prefer the scan for the first physical locked relation so that
 	// the TID tracked by drainAndStamp comes from the right table.
 	// This matters when the locked table is not the leftmost scan leaf
@@ -918,9 +991,6 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 		// The marks are on something without tuples to lock (a foreign table,
 		// a function), and not on the scan that was found next to it.
 		o.scan = nil
-	}
-	if o.plan.Recheck {
-		o.scan = nil // every row is found by its junk column
 	}
 	// Extract filter predicate for EPQ re-eval after CTID chain follow.
 	o.filterPred = findFilterPred(o.child)
@@ -994,43 +1064,6 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 				}
 			}
 		}
-	}
-	if o.plan.Recheck {
-		o.filterPred = nil // the whole plan is computed again
-	}
-	// When the planner lifted a LIMIT above this LockRows (SKIP LOCKED), cap the
-	// drain at LIMIT (+OFFSET) successfully-locked rows so the row lock claims
-	// only as many rows as the LIMIT demands — skipped (contended) rows do not
-	// count toward the cap (see drainAndStamp). Evaluated here exactly like
-	// limitOp.Open. nil LimitCount → unbounded drain (existing behaviour, and
-	// the EXISTS maxDrain=1 set by existsImpl is preserved). M0118-0003.
-	if o.plan.LimitCount != nil {
-		v, err := evalExpr(o.plan.LimitCount, nil, ctx)
-		if err != nil {
-			return err
-		}
-		if !v.IsNull() && v.Kind == KindInt && v.Int >= 0 {
-			drain := v.Int
-			if o.plan.OffsetCount != nil {
-				ov, oerr := evalExpr(o.plan.OffsetCount, nil, ctx)
-				if oerr != nil {
-					return oerr
-				}
-				if !ov.IsNull() && ov.Kind == KindInt && ov.Int > 0 {
-					drain += ov.Int
-				}
-			}
-			o.maxDrain = int(drain)
-		}
-	}
-	// intra-grant-inplace: a `SELECT … FROM pg_class WHERE oid = <rel> FOR …`
-	// takes an explicit row lock on the pg_class tuple. goopg has no real
-	// pg_class heap tuple, so the heap-stamping path above is a no-op for it;
-	// instead record the rowmark in the catalog so a concurrent in-place catalog
-	// update (ALTER TABLE ADD PRIMARY KEY → relhasindex) waits on it. Design
-	// 0118-0113.
-	if ee := o.maybeRecordPgClassRowMark(); ee != nil {
-		return ee
 	}
 	return nil
 }
@@ -1318,19 +1351,34 @@ func (o *lockRowsOp) drainAndStamp() error {
 	return nil
 }
 
+// lockMark is the junk column with the ctid of a locked relation's row.
+type lockMark struct {
+	name string
+	at   int
+}
+
+func (o *lockRowsOp) findMarks() error {
+	schema := o.plan.Child.Output()
+	o.marks = make([]lockMark, len(o.plan.Locks))
+	for i := range o.plan.Locks {
+		name := o.plan.Locks[i].CtidName()
+		at := slices.IndexFunc(schema, func(c optimizer.SchemaColumn) bool { return c.Resjunk && c.Name == name })
+		if at < 0 {
+			return &ExecError{Code: "XX000", Message: fmt.Sprintf("could not find junk %s column", name)}
+		}
+		o.marks[i] = lockMark{name, at}
+	}
+	return nil
+}
+
 // lockAndRecheck is ExecLockRows for one row of the child: it locks the tuples
 // the row was made of and, if one of them has a newer version, computes the row
 // again. It returns false if there is no row any more, or if one was skipped.
 func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
-	schema := o.plan.Child.Output()
-	newest := map[string]storage.ItemPointer{}
+	var newest map[string]storage.ItemPointer
 	for i := range o.plan.Locks {
 		lk := &o.plan.Locks[i]
-		name := lk.CtidName()
-		at := slices.IndexFunc(schema, func(c optimizer.SchemaColumn) bool { return c.Resjunk && c.Name == name })
-		if at < 0 || at >= len(entry.row) {
-			return false, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not find junk %s column", name)}
-		}
+		name, at := o.marks[i].name, o.marks[i].at
 		tid, ok := newest[name]
 		if !ok {
 			if tid, ok = parseRowCTID(entry.row[at]); !ok {
@@ -1344,6 +1392,9 @@ func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
 			return false, err
 		}
 		if followed && successor != (storage.ItemPointer{}) {
+			if newest == nil {
+				newest = map[string]storage.ItemPointer{}
+			}
 			tid, newest[name] = successor, successor
 		}
 		if !entry.haveTID {

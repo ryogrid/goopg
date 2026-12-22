@@ -162,7 +162,10 @@ that one combination of rows (`rowRecheck`, `executor/epq.go`): conditions, join
 - The rows come from junk columns, as upstream: the ctid of a heap row (`ROW_MARK_REFERENCE`), for a foreign table a copy of the row (`ROW_MARK_COPY`). A foreign base scan makes the copy itself;
   in a join it is upstream's `CASE WHEN (rN.*)::text IS NOT NULL THEN ROW(…) END`.
 - A foreign base scan checks `fdw_recheck_quals` (`ForeignScan.RecheckQuals`), a foreign join computes its local plan (`LocalJoin`, `postgresRecheckForeignScan`). EXPLAIN prints that plan.
-- The inner side of a semi or anti join has no row mark and is read again.
+- A ctid mark is an integer (`rowMarkDatum`), not text, because every scanned row has one, also of tables that are not locked. `rebaseRowMarkPlan` passes the marks through each `Project` while it moves
+  the references of the plan, so that they agree with the final widths. A `ctid` in the query is text, and after a recheck that of the new version.
+- An anti join holds without a check, as upstream, where the inner row of the joined row is none. The inner side of a semi join is read again. Upstream marks it too and checks only the inner row that
+  was found first: if that one no longer matches the new version but another one does, goopg returns the row and PostgreSQL does not.
 - `LockRows.Recheck` is set only if every node of the plan is known (`recheckChildren`, `optimizer/epqplan.go`). Other plans keep the old check: scans of system catalogs, partitioned tables, subqueries that
   are not pulled up, functions, VALUES and CTEs, index-only scans, index scans with skip prefixes or IS NULL keys, semi and anti joins as an index nested loop, null-aware anti joins.
 - If one foreign scan answers the whole statement there is no `LockRows` (05 §6) and nothing to compute again.

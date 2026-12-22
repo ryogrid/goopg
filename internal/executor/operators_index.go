@@ -1547,7 +1547,8 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 			continue
 		}
 		if o.scanRow == nil || len(o.scanRow) != len(o.plan.Table.Columns) {
-			o.scanRow = acquireRow(len(o.plan.Table.Columns))
+			n := len(o.plan.Table.Columns)
+			o.scanRow = acquireRow(max(n, len(o.Schema())))[:n]
 		}
 		// EX1-02b: narrowed heap deform, same discipline as seqScanOp — only
 		// [0, deformBound) is deformed and the tail keeps its previous
@@ -1661,12 +1662,12 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		// before the next Next() invocation.
 		// M0128-P6.1 resjunk-ctid rowmark: when the scan's schema
 		// has been extended with a trailing ctid column, append
-		// the TID as a string datum so it rides the row through
+		// the TID (scanCtidDatum) so it rides the row through
 		// the plan tree.
 		tableCols := len(o.plan.Table.Columns)
-		if len(o.Schema()) > tableCols {
-			for i := tableCols; i < len(o.Schema()); i++ {
-				row = append(row, NewStringDatum(fmt.Sprintf("(%d,%d)", ptr.Block, actualSlot)))
+		if schema := o.Schema(); len(schema) > tableCols {
+			for i := tableCols; i < len(schema); i++ {
+				row = append(row, scanCtidDatum(&schema[i], storage.ItemPointer{Block: ptr.Block, Offset: actualSlot}))
 			}
 		}
 		o.slot.schema = o.Schema()

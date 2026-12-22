@@ -22,12 +22,16 @@ type rowRecheck struct {
 	// copies are those of the relations of a foreign join while its local plan
 	// is computed, by range table index.
 	copies map[int32]Row
+	// tids are the ctids of rows, and tid is that of the row computed last, or
+	// nil if that is not a row of one table.
+	tids map[string]storage.ItemPointer
+	tid  *storage.ItemPointer
 }
 
 // newRowRecheck finds the rows that make up a row of the plan n. newest has the
 // locked rows that have another version now.
 func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]storage.ItemPointer) (*rowRecheck, error) {
-	r := &rowRecheck{ctx: ctx, rows: map[string]Row{}}
+	r := &rowRecheck{ctx: ctx, rows: map[string]Row{}, tids: map[string]storage.ItemPointer{}}
 	marks := map[string]Datum{}
 	for i, c := range n.Output() {
 		if c.Resjunk && i < len(row) {
@@ -68,7 +72,7 @@ func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]st
 		if stored == nil {
 			return nil, &ExecError{Code: "XX000", Message: "failed to fetch tuple for EvalPlanQual recheck"}
 		}
-		r.rows[name] = stored
+		r.rows[name], r.tids[name] = stored, tid
 	}
 	return r, nil
 }
@@ -149,7 +153,7 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		}
 		out := make(Row, len(x.Targets))
 		for i, t := range x.Targets {
-			if out[i], err = evalExpr(t, in, r.ctx); err != nil {
+			if out[i], err = r.eval(t, in); err != nil {
 				return nil, false, err
 			}
 		}
@@ -177,6 +181,7 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 			return nil, false, err
 		}
 		inner, ok, err := r.indexScan(x.Inner.(*optimizer.IndexScan), outer)
+		r.tid = nil
 		if err != nil {
 			return nil, false, err
 		}
@@ -210,20 +215,33 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 	return nil, false, &ExecError{Code: "XX000", Message: fmt.Sprintf("%T cannot be computed again for a locked row", n)}
 }
 
+// eval computes an expression over the row computed last, whose ctid it can have.
+func (r *rowRecheck) eval(e optimizer.Expr, row Row) (Datum, error) {
+	if r.tid == nil {
+		return evalExpr(e, row, r.ctx)
+	}
+	return evalExprSlot(e, &MaterializedSlot{row: row, ctidBlock: uint32(r.tid.Block), ctidOff: r.tid.Offset, hasCTID: true}, r.ctx)
+}
+
 // holds is ExecQual.
 func (r *rowRecheck) holds(e optimizer.Expr, row Row) (bool, error) {
 	if e == nil {
 		return true, nil
 	}
-	d, err := evalExpr(e, row, r.ctx)
+	d, err := r.eval(e, row)
 	return err == nil && !d.IsNull() && d.BoolValue(), err
 }
 
 // leaf is the row of a scan of a table. The junk column is not needed again.
 func (r *rowRecheck) leaf(schema optimizer.Schema) (Row, bool) {
-	row, ok := r.rows[optimizer.RowMarkColumn(schema)]
+	name := optimizer.RowMarkColumn(schema)
+	row, ok := r.rows[name]
+	r.tid = nil
 	if !ok {
 		return nil, false
+	}
+	if tid, ok := r.tids[name]; ok {
+		r.tid = &tid
 	}
 	return concatRows(row, nullRow(len(schema)-len(row))), true
 }
@@ -291,6 +309,7 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 			}
 		}
 		joined, ok, err := in.row(local)
+		r.tid = nil
 		if !ok || err != nil {
 			return nil, false, err
 		}
@@ -322,25 +341,48 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 }
 
 // join computes a join. The keys of a hash or merge join are a part of its
-// predicate.
+// predicate. An anti join is not checked again: PostgreSQL takes the inner row
+// that the joined row had, and that is none.
 func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
+	if x.Type.IsRightSemiAnti() {
+		right, ok, err := r.row(x.Right)
+		if !ok || err != nil {
+			return nil, false, err
+		}
+		if x.Type == optimizer.JoinTypeRightAnti {
+			return right, true, nil
+		}
+		tid := r.tid
+		r.tid = nil
+		found, err := r.anyMatch(x.Left, x.Predicate, func(inner Row) Row { return concatRows(inner, right) })
+		r.tid = tid
+		return right, found, err
+	}
 	left, hasLeft, err := r.row(x.Left)
 	if err != nil {
 		return nil, false, err
 	}
+	leftTid := r.tid
+	r.tid = nil
 	keepLeft := x.Type == optimizer.JoinTypeLeft || x.Type == optimizer.JoinTypeFull
 	keepRight := x.Type == optimizer.JoinTypeRight || x.Type == optimizer.JoinTypeFull
 	if !hasLeft && !keepRight {
 		return nil, false, nil
 	}
+	if x.Type == optimizer.JoinTypeAnti {
+		r.tid = leftTid
+		return left, true, nil
+	}
 	if x.Lateral {
 		defer r.bind(left)()
 	}
-	if x.Type == optimizer.JoinTypeSemi || x.Type == optimizer.JoinTypeAnti {
-		found, err := r.anyMatch(x, left)
-		return left, found == (x.Type == optimizer.JoinTypeSemi), err
+	if x.Type == optimizer.JoinTypeSemi {
+		found, err := r.anyMatch(x.Right, x.Predicate, func(inner Row) Row { return concatRows(left, inner) })
+		r.tid = leftTid
+		return left, found, err
 	}
 	right, hasRight, err := r.row(x.Right)
+	r.tid = nil
 	if err != nil {
 		return nil, false, err
 	}
@@ -375,10 +417,10 @@ func (r *rowRecheck) bind(row Row) func() {
 	}
 }
 
-// anyMatch runs the inner side of a semi or anti join, which has no row mark: its
-// tables are read as the statement sees them.
-func (r *rowRecheck) anyMatch(x *optimizer.Join, left Row) (found bool, err error) {
-	op, err := Build(x.Right)
+// anyMatch runs the inner side of a semi join: its tables are read as the
+// statement sees them. PostgreSQL checks only the inner row that was found first.
+func (r *rowRecheck) anyMatch(inner optimizer.Node, cond optimizer.Expr, merge func(Row) Row) (found bool, err error) {
+	op, err := Build(inner)
 	if err != nil {
 		return false, err
 	}
@@ -398,7 +440,7 @@ func (r *rowRecheck) anyMatch(x *optimizer.Join, left Row) (found bool, err erro
 		if err != nil {
 			return false, err
 		}
-		if ok, err := r.holds(x.Predicate, concatRows(left, slot.Materialize().Row())); ok || err != nil {
+		if ok, err := r.holds(cond, merge(slot.Materialize().Row())); ok || err != nil {
 			return ok, err
 		}
 	}

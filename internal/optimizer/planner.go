@@ -3583,6 +3583,8 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 	// map is a pure old→new position function, so a ref remapped once must
 	// never be remapped again.
 	seen := map[*ColumnRef]bool{}
+	// carry is false below a node that surfaceRowMarkCtid stops at.
+	carry := true
 	var walk func(n Node) []int
 	walk = func(n Node) []int {
 		if n == nil {
@@ -3591,6 +3593,11 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 		oldLen, snap := oldW[n]
 		if !snap {
 			oldLen = len(n.Output()) // untouched subtree — identity width
+		}
+		switch n.(type) {
+		case *Aggregate, *WindowAgg, *OrdinalityWrap, *ProjectSet, *SetOp:
+			defer func(c bool) { carry = c }(carry)
+			carry = false
 		}
 		switch v := n.(type) {
 		case *Join:
@@ -3620,6 +3627,9 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			if v.Type == JoinTypeSemi || v.Type == JoinTypeAnti {
 				return lm
 			}
+			if v.Type.IsRightSemiAnti() {
+				return rm
+			}
 			return merged
 		case *NestedLoopIndexJoin:
 			om := walk(v.Outer)
@@ -3646,6 +3656,13 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			cm := walk(v.Child)
 			for _, t := range v.Targets {
 				rebaseExprRefsSeen(t, cm, seen)
+			}
+			// The marks have to be here before the nodes above are done: they
+			// move the columns to the right of this node.
+			for i, c := range v.Child.Output() {
+				if carry && c.Resjunk {
+					v.carryMark(i, c)
+				}
 			}
 			return identityRemap(oldLen)
 		case *Filter:
@@ -3978,6 +3995,12 @@ func findTopProjectForOutput(n Node, width int) *Project {
 	return nil
 }
 
+// carryMark adds the junk column at of the child to the output.
+func (p *Project) carryMark(at int, c SchemaColumn) {
+	p.Targets = append(p.Targets, &ColumnRef{pos: p.pos, Index: at, Name: c.Name, Type: c.Type, SourceTableIdx: -1})
+	p.schema = append(p.schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
+}
+
 // surfaceRowMarkCtid returns ctidName's position in n.Output(), threading the
 // column up through schema-pinning ancestors first. A leaf-injected resjunk
 // column only propagates through nodes whose Output() derives live from the
@@ -4023,19 +4046,7 @@ func surfaceRowMarkCtid(n Node, ctidName string, ctidType catalog.Type) int {
 		if cp < 0 {
 			return -1
 		}
-		p.Targets = append(p.Targets, &ColumnRef{
-			pos:            p.pos,
-			Index:          cp,
-			Name:           ctidName,
-			Type:           ctidType,
-			SourceTableIdx: -1,
-		})
-		p.schema = append(p.schema, SchemaColumn{
-			Name:           ctidName,
-			Type:           ctidType,
-			SourceTableIdx: -1,
-			Resjunk:        true,
-		})
+		p.carryMark(cp, SchemaColumn{Name: ctidName, Type: ctidType})
 		return len(p.schema) - 1
 	}
 	// Rebuild the pinned schemas that concat or mirror child output so a
