@@ -91,32 +91,32 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P8 — Data modification (design 06)
 
-- [ ] P8-1 INSERT, RETURNING, ON CONFLICT DO NOTHING, triggers
-- [ ] P8-2 Batch insert
-- [ ] P8-3 Single-table UPDATE/DELETE through `ForeignModify`
-- [ ] P8-4 Direct modify, single table
-- [ ] P8-5 COPY FROM, TRUNCATE
+- [x] P8-1 INSERT, RETURNING, ON CONFLICT DO NOTHING, triggers
+- [x] P8-2 Batch insert
+- [x] P8-3 Single-table UPDATE/DELETE through `ForeignModify`
+- [x] P8-4 Direct modify, single table
+- [x] P8-5 COPY FROM, TRUNCATE
 - [ ] G8 Phase gate
 
 ## P9 — Joins (design 05 §4)
 
-- [ ] P9-1 `foreign_join_ok`, join deparse, costs, EXPLAIN `Relations`
-- [ ] P9-2 Shapes the join search declines (FULL, nested outer)
-- [ ] P9-3 Parameterised paths
+- [x] P9-1 `foreign_join_ok`, join deparse, costs, EXPLAIN `Relations`
+- [x] P9-2 Shapes the join search declines (FULL, nested outer)
+- [x] P9-3 Parameterised paths
 - [ ] P9-4 UPDATE ... FROM / DELETE ... USING, direct modify over joins
 - [ ] G9 Phase gate
 
 ## P10 — Upper relations (design 05 §5)
 
-- [ ] P10-1 Aggregates and HAVING
-- [ ] P10-2 Final ORDER BY
-- [ ] P10-3 LIMIT/OFFSET
+- [x] P10-1 Aggregates and HAVING
+- [x] P10-2 Final ORDER BY
+- [x] P10-3 LIMIT/OFFSET
 - [ ] G10 Phase gate
 
 ## P11 — Utilities and partitions (design 08)
 
-- [ ] P11-1 ANALYZE
-- [ ] P11-2 IMPORT FOREIGN SCHEMA
+- [x] P11-1 ANALYZE
+- [x] P11-2 IMPORT FOREIGN SCHEMA
 - [ ] P11-3 Foreign partitions: scan, routing, UPDATE/DELETE on mixed trees
 
 ## P12 — Remaining features
@@ -127,7 +127,7 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 
 ## P13 — Conformance and hand-over
 
-- [ ] P13-0 User-defined operators in the parser; `CREATE DATABASE TEMPLATE` clones extensions and foreign objects
+- [x] P13-0 User-defined operators in the parser; `CREATE DATABASE TEMPLATE` clones extensions and foreign objects
 - [ ] P13-1 Upstream `postgres_fdw.sql` burn-down (loopback and against real PostgreSQL)
 - [ ] P13-2 `query_cancel`, `eval_plan_qual`, `001_auth_scram`
 - [ ] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
@@ -142,4 +142,16 @@ See the deviation table in the design README. Additional items found during impl
 - P4 (existing defect, not part of this work): PL/pgSQL statements get no fresh snapshot under READ COMMITTED, so the documented upsert retry loop never ends when another session inserts the key first. Needs its own task.
 - P2: ALTER EXTENSION ADD/DROP of rare object kinds (cast, transform, collation, ...) and SET SCHEMA of extensions with types or operators raise 0A000. postgres_fdw is not affected.
 - Gates G1, G2, G4 were run together on 293a25720: units, `internal/postmaster`, `internal/initdb` (needs more than the gate's 10 minutes on a busy host), extension/foreign testport tests, tpch-spotcheck, TPC-DS SF0.25 (99 of 99, plans unchanged).
-- P7: differences from the original's plans are listed with reasons in the scan test; the main ones are in design 05. Existing goopg defects reported by the P7 agent, not yet confirmed, outside this work: `float8 * int` yields 0 for NULL; a parameterised nested loop in a correlated subquery can use the wrong outer reference; an aggregate whose arguments are all outer columns is computed at the wrong level.
+- P7: differences from the original's plans are listed with reasons in the scan test; the main ones are in design 05. Existing goopg defects reported by the P7 agent, not yet confirmed, outside this work: `float8` arithmetic took NULL for 0 (fixed in d5c50de3d); a parameterised nested loop in a correlated subquery can use the wrong outer reference; an aggregate whose arguments are all outer columns is computed at the wrong level.
+- P9/P10: partitionwise joins and aggregates over foreign partitions, and hypothetical-set aggregates, run locally. Until P9-4 a join with the target of an UPDATE or DELETE runs locally too. Steps whose plan differs from the original's are listed with reasons in the join and upper tests.
+- P11: ANALYZE of several tables is one transaction; relative `n_distinct` is stored as a number.
+- P13-0: user-defined operators are refused (0A000) in generated columns, index expressions and predicates, statistics expressions and partition keys. `CREATE DATABASE ... TEMPLATE` refuses functions and operators over user-defined types, and does not copy types, casts, aggregates, operator classes and collations.
+- Existing goopg defects reported by the P9/P10 agent, reproducible on local tables, outside this work. Wrong rows:
+  - A merge LEFT JOIN claims the order of its nullable key: `GROUP BY` returns two NULL groups, `ORDER BY` has no Sort.
+  - The same table name at two query levels binds the inner reference to the outer table: `select * from p where c1 in (select c1 from p where exists (select 1 from s where s.c2 = p.c2))`.
+  - An aggregate whose arguments are all outer columns is computed in the subquery.
+  - `a JOIN b LEFT JOIN c ON a.id = c.id AND a.a = 4` applies the ON condition at the wrong join; a RIGHT JOIN on `<>` followed by a LEFT JOIN can lose all rows; a semijoin made unique before an outer join gives wrong rows.
+  - `tableoid` of the nullable side is not NULL; whole rows of a subquery above a hash join are empty.
+- Same source, errors: after a restart, tables in a schema whose name needs quotes are not found; `FOR UPDATE OF` with ORDER BY over a FULL-join subquery fails with "short read at block"; names inside a parenthesised join are not resolved; some `IS NULL` antijoins fail; `f(bigint)` resolves to an int function.
+- Existing defects reported by the P11 agent: `oid::regclass` prints a number outside the `postgres` database; a template and its clone share table ACLs; user triggers are lost at a restart; a cast to a domain does not check its constraints; `DROP FUNCTION` ignores dependent operators.
+- Existing security defect: `COPY ... TO/FROM 'file'` does not check `pg_read_server_files` / `pg_write_server_files`; any role can use server files. Awaiting the owner's decision.
