@@ -291,6 +291,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	}
 	ectx := executor.NewContext()
+	defer ectx.CloseSubPlans()
 	own.ectx = ectx
 	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
 	ectx.Ctx = stmtCtx

@@ -656,18 +656,28 @@ func (m *Manager) SyncAll() error {
 		defer m.OnSyncDone()
 	}
 	m.mu.Lock()
-	files := make([]*relFile, 0, len(m.files))
-	for _, f := range m.files {
-		files = append(files, f)
+	files := make(map[RelFileNode]*relFile, len(m.files))
+	for rel, f := range m.files {
+		files[rel] = f
 	}
 	m.mu.Unlock()
 	var firstErr error
-	for _, f := range files {
-		if err := f.sync(); err != nil && firstErr == nil {
+	for rel, f := range files {
+		err := f.sync()
+		if errors.Is(err, os.ErrClosed) && !m.isOpenAs(rel, f) {
+			continue // dropped or moved since the list was made
+		}
+		if err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("sync %s: %w", f.path, err)
 		}
 	}
 	return firstErr
+}
+
+func (m *Manager) isOpenAs(rel RelFileNode, f *relFile) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.files[rel] == f
 }
 
 // DropRelation closes the open file (if any) and removes it from

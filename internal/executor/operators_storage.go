@@ -2800,7 +2800,7 @@ func dmlPrivilegePermitted(ctx *Context, tbl *catalog.Table, priv string) bool {
 // SELECT from: pg_authid (initdb.c setup_auth), pg_largeobject
 // (setup_privileges), and system_views.sql's REVOKE ALL ... FROM public on
 // pg_statistic, pg_statistic_ext_data, pg_user_mapping, pg_subscription and
-// the view pg_replication_origin_status.
+// the views of publicRevokedViewFunctions.
 var publicRevokedCatalogs = map[uint32]bool{
 	1260:  true, // pg_authid
 	2613:  true, // pg_largeobject
@@ -2809,6 +2809,24 @@ var publicRevokedCatalogs = map[uint32]bool{
 	1418:  true, // pg_user_mapping
 	6100:  true, // pg_subscription
 	12343: true, // pg_replication_origin_status
+	12110: true, // pg_file_settings
+	12114: true, // pg_hba_file_rules
+	12118: true, // pg_ident_file_mappings
+	12130: true, // pg_config
+	12142: true, // pg_backend_memory_contexts
+	12355: true, // pg_aios
+}
+
+// publicRevokedViewFunctions are the views among them, with the function each
+// selects from. system_views.sql revokes the function from PUBLIC as well.
+var publicRevokedViewFunctions = map[string]string{
+	"pg_replication_origin_status": "pg_show_replication_origin_status",
+	"pg_file_settings":             "pg_show_all_file_settings",
+	"pg_hba_file_rules":            "pg_hba_file_rules",
+	"pg_ident_file_mappings":       "pg_ident_file_mappings",
+	"pg_config":                    "pg_config",
+	"pg_backend_memory_contexts":   "pg_get_backend_memory_contexts",
+	"pg_aios":                      "pg_get_aios",
 }
 
 // publicRevokedCatalogNames covers the same catalogs by name: some are
@@ -2816,8 +2834,11 @@ var publicRevokedCatalogs = map[uint32]bool{
 var publicRevokedCatalogNames = map[string]bool{
 	"pg_authid": true, "pg_largeobject": true, "pg_statistic": true,
 	"pg_statistic_ext_data": true, "pg_user_mapping": true, "pg_subscription": true,
-	"pg_replication_origin_status": true,
 }
+
+// statsReadableViews are the views that system_views.sql grants to
+// pg_read_all_stats.
+var statsReadableViews = map[string]bool{"pg_backend_memory_contexts": true, "pg_aios": true}
 
 func isPublicRevokedCatalog(tbl *catalog.Table) bool {
 	if tbl == nil {
@@ -2827,22 +2848,21 @@ func isPublicRevokedCatalog(tbl *catalog.Table) bool {
 		return true
 	}
 	return (tbl.OID == 0 || catalog.IsSystemRelation(tbl.OID)) &&
-		strings.EqualFold(tbl.Schema, "pg_catalog") && publicRevokedCatalogNames[strings.ToLower(tbl.Name)]
+		strings.EqualFold(tbl.Schema, "pg_catalog") &&
+		(publicRevokedCatalogNames[strings.ToLower(tbl.Name)] || publicRevokedViewFunctions[strings.ToLower(tbl.Name)] != "")
 }
 
-// procOIDShowReplicationOriginStatus is pg_show_replication_origin_status.
-const procOIDShowReplicationOriginStatus = 6014
-
-// checkVirtualViewFunction checks EXECUTE on the function that
-// pg_replication_origin_status selects from. PG checks it for the calling
-// role after SELECT on the view, and system_functions.sql revokes it from
-// PUBLIC, so pg_read_all_data alone is not enough to read the view.
+// checkVirtualViewFunction checks EXECUTE on the function that a view of
+// publicRevokedViewFunctions selects from. PG checks it for the calling role
+// after SELECT on the view, so pg_read_all_data alone is not enough to read
+// the view.
 // M0149-0081b.
 func checkVirtualViewFunction(ctx *Context, tbl *catalog.Table) error {
-	if ctx == nil || tbl.Name != "pg_replication_origin_status" || !isPublicRevokedCatalog(tbl) {
+	fn := publicRevokedViewFunctions[tbl.Name]
+	if fn == "" || !isPublicRevokedCatalog(tbl) {
 		return nil
 	}
-	return checkRevokedFunctionExecute(ctx, procOIDShowReplicationOriginStatus, "pg_show_replication_origin_status")
+	return checkBuiltinExecute(ctx, fn, 0)
 }
 
 // checkBuiltinExecute is the EXECUTE check for a call of a built-in function.
@@ -2877,6 +2897,7 @@ func checkRevokedFunctionExecute(ctx *Context, procOID uint32, name string) erro
 
 // roleOIDPgReadAllData is ROLE_PG_READ_ALL_DATA.
 const roleOIDPgReadAllData = 6181
+const roleOIDPgReadAllStats = 3375
 
 func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole string) bool {
 	if ctx.NonSuperuserRole == "" {
@@ -2902,9 +2923,10 @@ func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole s
 		if ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv) {
 			return true
 		}
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if m, ok := im.RoleOID(checkRole); ok && im.HasPrivsOfRole(m, roleOIDPgReadAllData) {
-				return true
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if m, ok := im.RoleOID(checkRole); ok {
+				return im.HasPrivsOfRole(m, roleOIDPgReadAllData) ||
+					statsReadableViews[tbl.Name] && im.HasPrivsOfRole(m, roleOIDPgReadAllStats)
 			}
 		}
 		return false
