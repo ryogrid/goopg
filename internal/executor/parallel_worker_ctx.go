@@ -184,6 +184,7 @@ func MergeWorkerContext(leader, worker *Context) {
 	if leader == nil || worker == nil {
 		return
 	}
+	worker.CloseSubPlans()
 	leader.Notices = append(leader.Notices, worker.Notices...)
 	leader.NoticesWithDetail = append(leader.NoticesWithDetail, worker.NoticesWithDetail...)
 	leader.Warnings = append(leader.Warnings, worker.Warnings...)

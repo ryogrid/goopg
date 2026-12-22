@@ -38,7 +38,9 @@ func (bt *BTree) KillItems(kills []KillItem) {
 	// harness let an insert shift slots LSN-silently). Require every
 	// leaf-writer hook plus the hint flush-barrier source (async-commit
 	// durability); production wires all of them together in initdb.Open.
-	if bt.pool.LogBtreeVacuum() == nil || bt.pool.LogPageImage() == nil || !bt.pool.HasWALFrontier() {
+	// An index without WAL (temporary, unlogged) has no such token either; PG
+	// keeps the leaf pinned for it instead.
+	if bt.pool.LogBtreeVacuum() == nil || bt.pool.LogPageImage() == nil || !bt.pool.HasWALFrontier() || !bt.pool.RelNeedsWAL(bt.rel) {
 		return
 	}
 	byLeaf := make(map[storage.BlockNumber][]KillItem, 4)

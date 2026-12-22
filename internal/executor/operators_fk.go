@@ -2053,7 +2053,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 		if err != nil {
 			return unevaluable("plan", err)
 		}
-		op, err := Build(plan)
+		op, err := buildStatementScoped(plan)
 		if err != nil {
 			return unevaluable("build", err)
 		}
@@ -2246,7 +2246,7 @@ func evalDomainCheckExpr(ctx *Context, exprSQL string, v Datum, baseType string)
 	if err != nil {
 		return true, nil
 	}
-	op, err := Build(plan)
+	op, err := buildStatementScoped(plan)
 	if err != nil {
 		return true, nil
 	}

@@ -1139,7 +1139,7 @@ func checkDefaultPartitionDataConflict(childName string, parent *catalog.Table, 
 	if err != nil {
 		return nil
 	}
-	op, err := Build(plan)
+	op, err := buildStatementScoped(plan)
 	if err != nil {
 		return nil
 	}

@@ -1122,7 +1122,7 @@ func (c *CopyFromExecutor) RowsInserted() int64 { return c.rowsIn }
 // declared order). projection is nil when no reordering is needed.
 func buildCopySource(plan *optimizer.Copy) (Operator, []catalog.Column, []int, error) {
 	if plan.Query != nil {
-		op, err := Build(plan.Query)
+		op, err := buildStatementScoped(plan.Query)
 		if err != nil {
 			return nil, nil, nil, err
 		}

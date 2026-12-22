@@ -383,7 +383,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 	// A scheduled relation's storage goes after the abort record, which
 	// lists it (createdRelationStorage).
 	if ctx.Pool != nil && !entry.StorageScheduled {
-		ctx.Pool.InvalidateRel(rel)
+		ctx.Pool.DropRelBuffers(rel)
 		_ = ctx.Pool.Manager().DropRelation(rel)
 	}
 	// Stamp xmax on the pg_class / pg_attribute rows so that after a

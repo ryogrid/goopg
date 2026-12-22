@@ -80,7 +80,7 @@ func createdRelationStorage(ctx *Context, rel storage.RelFileNode, heap bool) bo
 // free-space and visibility maps (smgrdounlinkall).
 func removeRelationStorage(pool *storage.Pool, fsm *storage.FSM, vm *storage.VisibilityMap, rel storage.RelFileNode, heap bool) error {
 	if pool != nil {
-		pool.InvalidateRel(rel)
+		pool.DropRelBuffers(rel)
 		if err := pool.Manager().DropRelation(rel); err != nil {
 			return err
 		}
