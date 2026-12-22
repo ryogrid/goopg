@@ -11061,7 +11061,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "type", Type: Type{Name: "text"}, Ordinal: 9},
 			{Name: "path", Type: Type{Name: "text"}, Ordinal: 10},
 		},
-		OID: 3393,
+		OID: 12142,
 	}
 	pgBackendMemCtx.VirtualRows = func() [][]string {
 		// Path uses sequential integer IDs so that c1.path[c2.level]=c2.path[c2.level]
@@ -11082,7 +11082,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "name", Type: Type{Name: "text"}, Ordinal: 0},
 			{Name: "setting", Type: Type{Name: "text"}, Ordinal: 1},
 		},
-		OID: 3394,
+		OID: 12130,
 	}
 	pgConfig.VirtualRows = func() [][]string {
 		return [][]string{
@@ -11141,7 +11141,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "applied", Type: Type{Name: "bool"}, Ordinal: 5},
 			{Name: "error", Type: Type{Name: "text"}, Ordinal: 6},
 		},
-		OID: 3396,
+		OID: 12110,
 	}
 	pgFileSettings.VirtualRows = func() [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_file_settings"] = pgFileSettings
@@ -11169,7 +11169,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "options", Type: Type{Name: "text"}, Ordinal: 9},
 			{Name: "error", Type: Type{Name: "text"}, Ordinal: 10},
 		},
-		OID: 3397,
+		OID: 12114,
 	}
 	pgHbaRules.VirtualRows = func() [][]string {
 		return [][]string{
@@ -11191,7 +11191,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "pg_username", Type: Type{Name: "text"}, Ordinal: 5},
 			{Name: "error", Type: Type{Name: "text"}, Ordinal: 6},
 		},
-		OID: 3398,
+		OID: 12118,
 	}
 	pgIdentMappings.VirtualRows = func() [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ident_file_mappings"] = pgIdentMappings

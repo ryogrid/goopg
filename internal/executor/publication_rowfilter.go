@@ -83,7 +83,7 @@ func EvalPublicationRowFilter(cat catalog.Catalog, dbOid, relOID uint32, cols []
 	if err != nil {
 		return false, fmt.Errorf("row filter: %w", err)
 	}
-	op, err := Build(plan)
+	op, err := buildStatementScoped(plan)
 	if err != nil {
 		return false, fmt.Errorf("row filter: %w", err)
 	}

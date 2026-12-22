@@ -84,6 +84,7 @@ type aclObject struct {
 	letters                     string // every privilege letter of the kind
 	// implied are privileges granted by membership in a predefined role
 	// (aclmask's pg_read_all_data / pg_write_all_data / pg_maintain arms).
+	// Those under key 0 are PUBLIC's.
 	implied map[uint32]string
 }
 
@@ -101,12 +102,10 @@ func aclAnyHeld(im *catalog.InMemory, role uint32, obj aclObject, want []privWan
 			gopts[obj.letters[i]] = true
 		}
 	}
-	if role != aclPublicRole {
-		for pre, letters := range obj.implied {
-			if im.HasPrivsOfRole(role, pre) {
-				for i := 0; i < len(letters); i++ {
-					held[letters[i]] = true
-				}
+	for pre, letters := range obj.implied {
+		if pre == 0 || role != aclPublicRole && im.HasPrivsOfRole(role, pre) {
+			for i := 0; i < len(letters); i++ {
+				held[letters[i]] = true
 			}
 		}
 	}

@@ -931,7 +931,23 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 }
 
 // LogBtreeSplit returns the configured atomic split-record hook.
-func (p *Pool) LogBtreeSplit() LogBtreeSplitFunc { return p.logBtreeSplit }
+//
+// This hook and those for a new root, an internal insert and a page deletion
+// are called directly, not through MarkDirtyChangeRecord, so they check
+// themselves that the relation is logged. A temporary or unlogged index
+// logged its splits but not the inserts before them, and recovery stopped at
+// the first split: the server could not start after a crash.
+func (p *Pool) LogBtreeSplit() LogBtreeSplitFunc {
+	if p.logBtreeSplit == nil {
+		return nil
+	}
+	return func(rel RelFileNode, leftBlk, rightBlk BlockNumber, prePage, leftPage, rightPage Page, newItem []byte, sibBlk BlockNumber, sibPage Page, childBlk BlockNumber) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeSplit(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk)
+	}
+}
 
 // LogPageImage returns the configured full-page-image hook.
 func (p *Pool) LogPageImage() func(rel RelFileNode, blk BlockNumber, page Page) (LSN, error) {
@@ -989,6 +1005,9 @@ func (p *Pool) relSkipsWAL(rel RelFileNode) bool {
 	return ok
 }
 
+// RelNeedsWAL is RelationNeedsWAL: false for a temporary or unlogged relation.
+func (p *Pool) RelNeedsWAL(rel RelFileNode) bool { return !p.relSkipsWAL(rel) }
+
 // LogHeapInsert returns the configured heap-insert change-record hook.
 func (p *Pool) LogHeapInsert() LogHeapInsertFunc { return p.logHeapInsert }
 
@@ -1043,7 +1062,17 @@ func (p *Pool) LogChangeRecord(payload []byte) (LSN, error) {
 func (p *Pool) LogBtreeInsert() LogBtreeInsertFunc { return p.logBtreeInsert }
 
 // LogBtreeInsertUpper returns the configured internal-page insert hook.
-func (p *Pool) LogBtreeInsertUpper() LogBtreeInsertUpperFunc { return p.logBtreeInsertUpper }
+func (p *Pool) LogBtreeInsertUpper() LogBtreeInsertUpperFunc {
+	if p.logBtreeInsertUpper == nil {
+		return nil
+	}
+	return func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, childBlk BlockNumber) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeInsertUpper(rel, blk, offnum, item, childBlk)
+	}
+}
 
 // LogHeapDelete returns the configured heap-delete change-record hook.
 func (p *Pool) LogHeapDelete() LogHeapDeleteFunc { return p.logHeapDelete }
@@ -1089,14 +1118,42 @@ func (p *Pool) HasWALFrontier() bool { return p.walFrontier != nil }
 func (p *Pool) LogBtreeVacuum() LogBtreeVacuumFunc { return p.logBtreeVacuum }
 
 // LogBtreeUnlinkPage returns the configured atomic page-deletion change-record emitter.
-func (p *Pool) LogBtreeUnlinkPage() LogBtreeUnlinkPageFunc { return p.logBtreeUnlinkPage }
+func (p *Pool) LogBtreeUnlinkPage() LogBtreeUnlinkPageFunc {
+	if p.logBtreeUnlinkPage == nil {
+		return nil
+	}
+	return func(rel RelFileNode, req BtreeUnlinkPageRequest) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeUnlinkPage(rel, req)
+	}
+}
 
 // LogBtreeNewRoot returns the configured root-replacement change-record emitter.
-func (p *Pool) LogBtreeNewRoot() LogBtreeNewRootFunc { return p.logBtreeNewRoot }
+func (p *Pool) LogBtreeNewRoot() LogBtreeNewRootFunc {
+	if p.logBtreeNewRoot == nil {
+		return nil
+	}
+	return func(rel RelFileNode, rootBlk BlockNumber, rootPage Page, leftChildBlk BlockNumber, metaBlk BlockNumber, metaPage Page) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeNewRoot(rel, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage)
+	}
+}
 
 // LogBtreeMarkPageHalfDead returns the configured leaf-only half-dead transition emitter.
 func (p *Pool) LogBtreeMarkPageHalfDead() LogBtreeMarkPageHalfDeadFunc {
-	return p.logBtreeMarkPageHalfDead
+	if p.logBtreeMarkPageHalfDead == nil {
+		return nil
+	}
+	return func(rel RelFileNode, req BtreeMarkPageHalfDeadRequest) (LSN, error) {
+		if p.relSkipsWAL(rel) {
+			return 0, nil
+		}
+		return p.logBtreeMarkPageHalfDead(rel, req)
+	}
 }
 
 // LogHeapFreeze returns the configured heap-freeze change-record emitter.
@@ -1591,6 +1648,34 @@ func (p *Pool) InvalidateRel(rel RelFileNode) {
 func (p *Pool) InvalidateRelForTruncate(rel RelFileNode) {
 	rel = rel.Canonical()
 	p.invalidateRel(rel, true)
+}
+
+// DropRelBuffers is DropRelationBuffers (bufmgr.c) for a relation whose file is
+// about to be removed: no page of it may be written afterwards. It waits for a
+// pin to go away; a page still pinned after that stays in the pool but is no
+// longer dirty. Left dirty, it made every later checkpoint fail, as its block
+// does not exist.
+func (p *Pool) DropRelBuffers(rel RelFileNode) {
+	rel = rel.Canonical()
+	p.invalidateRel(rel, true)
+	for i := range p.slots {
+		s := &p.slots[i]
+		if s.tag.Rel != rel {
+			continue
+		}
+		s.contentMu.Lock()
+		for {
+			st := s.state.Load()
+			if s.tag.Rel != rel || !stateValid(st) || stateIO(st) {
+				break
+			}
+			if s.state.CompareAndSwap(st, st&^slotDirtyBit) {
+				slog.Warn("page of a dropped relation is still pinned", "rel", rel, "block", s.tag.Block, "pins", statePin(st))
+				break
+			}
+		}
+		s.contentMu.Unlock()
+	}
 }
 
 // DropDatabaseBuffers discards every buffer of database dbOid without
@@ -2755,7 +2840,7 @@ func (p *Pool) MarkDirtyCoveredByRecordLocked(s *Slot, lsn LSN) {
 // standby of a full_page_writes=off goopg primary never saw the pg_proc index
 // entries of a CREATE EXTENSION (M0149-0029e).
 func (p *Pool) MarkDirtyForceFPI(s *Slot) {
-	if p.logFPI == nil {
+	if p.logFPI == nil || p.relSkipsWAL(s.tag.Rel) {
 		for {
 			old := s.state.Load()
 			if old&slotDirtyBit != 0 {

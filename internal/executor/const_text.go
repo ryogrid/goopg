@@ -41,7 +41,7 @@ func EvalConstSQL(expr string, typ catalog.Type, in, out *Context) (text string,
 	if err != nil {
 		return "", false, err
 	}
-	op, err := Build(plan)
+	op, err := buildStatementScoped(plan)
 	if err != nil {
 		return "", false, err
 	}
