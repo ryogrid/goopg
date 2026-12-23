@@ -406,6 +406,17 @@ passes, checks it (`executor/permissions.go`), in EXPLAIN too.
 - `MERGE` marks its names by the clause: an INSERT sees the source only. A CTE that nothing refers to asks for nothing.
 - Row security is not part of this: goopg stores policies and does not apply them.
 
+**Permissions of DDL (P16-24).** Statements that change objects had almost no permission checks. The first part covers
+roles and databases, which the grammar does not have: `postmaster/role_stmt.go` parses the option list of `CREATE` / `ALTER ROLE`
+from tokens (before, options were looked for in the text, so a password with ` superuser ` in it made a superuser) and holds
+the rules of `commands/user.c`; `postmaster/database_perm.go` those of `commands/dbcommands.c`. A role that a
+`CREATEROLE` user creates is granted to that user with the admin option by the bootstrap superuser, as `CreateRole` does; without
+that the user could not alter it. Roles that an older version created this way have no such grant: a superuser has to
+give it (`GRANT r TO creator WITH ADMIN OPTION, INHERIT FALSE, SET FALSE`). PL/pgSQL hands text that the parser refuses to
+`Context.CompatDDL`, and reports a syntax error for the rest; before, `EXECUTE` dropped it without a word.
+The answers in `testport/testdata/permissions/*.txt` come from PostgreSQL 18.3
+(`go test -run TestPort_DDLPermissions -args -permissions-oracle <dsn>` writes them).
+
 ## 9. Violations of the coupling rule
 
 The core has rules for "a foreign table is present" where PostgreSQL has none. All are corrections that belong to every statement:
@@ -468,6 +479,7 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 | P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
 | P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
 | P16-16 | done: permission checks before execution (§8) | – | M | `optimizer/permissions.go`, `executor/permissions.go` | scan "permissions are checked when a scan starts" |
+| P16-24 | roles and databases done; other objects open: permission checks of DDL (§8) | – | L | `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
 | P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |
 | P16-18 | `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8) | – | M | `foreignupper.go`, `contrib/postgresfdw/upper.go`, `rexpr/resolve.go` | 929, 934, 959 |
 

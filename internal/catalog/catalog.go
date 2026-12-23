@@ -6691,6 +6691,13 @@ func (c *InMemory) DatabaseOwner(name string) uint32 {
 	return BootstrapSuperuserOID
 }
 
+// SetDatabaseOwner records a new datdba (ALTER DATABASE ... OWNER TO).
+func (c *InMemory) SetDatabaseOwner(name string, owner uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.databaseOwner[name] = owner
+}
+
 // DatabaseOid returns the real `pg_database.oid` allocated for name via
 // CreateDatabase/RegisterDatabaseDuringRecovery, or 0 if name was never
 // registered through either (the bootstrap postgres/template0/template1

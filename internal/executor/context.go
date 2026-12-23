@@ -844,6 +844,12 @@ type Context struct {
 	// (root-0021; the recurring sibling-path trap). Set by dispatch.
 	OnRoleDropped func(name string)
 
+	// CompatDDL runs the statements the grammar does not have and the server
+	// layer handles from their text: CREATE / ALTER ROLE, ALTER DATABASE and
+	// CREATE SCHEMA. PL/pgSQL offers it what the parser refuses. handled is
+	// false for any other text.
+	CompatDDL func(c *Context, sql string) (handled bool, err error)
+
 	// OnCommitDDL, when non-nil, notifies the server layer that the COMMIT
 	// transaction pass ran a catalog-changing DDL (an ON COMMIT DROP). The
 	// plan cache holds plans referencing the dropped temp relation (e.g. a

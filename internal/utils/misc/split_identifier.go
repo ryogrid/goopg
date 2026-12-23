@@ -1,6 +1,9 @@
 package misc
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // SearchPath returns the schemas a search_path value names, exactly as written,
 // $user included. Like PG's check_search_path it takes a value that is no
@@ -64,4 +67,32 @@ func SplitIdentifierList(raw string) (items []string, ok bool) {
 		}
 		s = strings.TrimLeft(s[1:], " \t\n\r\f\v")
 	}
+}
+
+// RoleSelfGrant reads a createrole_self_grant list (check_createrole_self_grant,
+// commands/user.c).
+func RoleSelfGrant(v string) (inherit, set bool, err error) {
+	bad := func(detail string) error {
+		return &ValidationError{Msg: fmt.Sprintf("invalid value for parameter %q: %q", "createrole_self_grant", v), Detail: detail}
+	}
+	items, ok := SplitIdentifierList(v)
+	if !ok {
+		return false, false, bad("List syntax is invalid.")
+	}
+	for _, tok := range items {
+		switch {
+		case strings.EqualFold(tok, "set"):
+			set = true
+		case strings.EqualFold(tok, "inherit"):
+			inherit = true
+		default:
+			return false, false, bad(fmt.Sprintf("Unrecognized key word: %q.", tok))
+		}
+	}
+	return inherit, set, nil
+}
+
+func checkCreateRoleSelfGrant(v string) error {
+	_, _, err := RoleSelfGrant(v)
+	return err
 }

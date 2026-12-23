@@ -18,6 +18,7 @@ package executor
 // pg_authid), postgres/src/backend/libpq/crypt.c (rolpassword shapes).
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -50,12 +51,7 @@ func pgAuthidSyncCols() []catalog.Column {
 // buildAuthidUserRow builds a bootstrap-shaped (non-null, xmin=1) pg_authid
 // row for a runtime role. Mirrors buildBootstrapRow in initdb.go.
 // rolvaliduntil is encoded as a real timestamptz when validUntil parses as a
-// concrete instant (DU-002 slice 439 triage item 1 follow-up — closes the
-// "always NULL" gap this doc comment used to describe); PG's `infinity`/
-// `-infinity` sentinels and any other unparseable literal still fall back to
-// NULL, since goopg's timestamptz type has no infinity representation yet
-// (see the deferral ledger) — narrower than the original gap, which lost
-// every VALID UNTIL value, not just the sentinel ones.
+// concrete instant or an infinity (DU-002 slice 439 triage item 1 follow-up).
 func buildAuthidUserRow(oid int64, rolname string, super, canLogin, inherit, createDB, createRole, replication, bypassRLS bool, connLimit int32, rolpassword, validUntil string) Row {
 	validUntilDatum := NullDatum
 	if validUntil != "" {
@@ -89,12 +85,13 @@ func FormatValidUntilText(t time.Time) string { return formatValidUntilText(t) }
 // NormalizeValidUntilText renders a `VALID UNTIL '<literal>'` value the way
 // rolvaliduntil (timestamptz) reads back — `2030-01-01` becomes
 // `2030-01-01 00:00:00+00` — so the live catalog row and the heap-reloaded
-// one agree. A literal timestamptz input cannot parse (infinity) is kept.
-func NormalizeValidUntilText(lit string) string {
-	if t, err := parseCopyTimestamp(lit); err == nil {
-		return formatValidUntilText(t)
+// one agree.
+func NormalizeValidUntilText(lit string) (string, error) {
+	t, err := parseCopyTimestamp(lit)
+	if err != nil {
+		return "", &ExecError{Code: "22007", Message: fmt.Sprintf("invalid input syntax for type timestamp with time zone: %q", lit)}
 	}
-	return lit
+	return formatValidUntilText(t), nil
 }
 
 // formatValidUntilText renders a decoded rolvaliduntil timestamptz back into
@@ -102,6 +99,12 @@ func NormalizeValidUntilText(lit string) string {
 // captures from a `VALID UNTIL '...'` literal (goopg stores rolvaliduntil as
 // UTC internally, so the zone suffix is always "+00").
 func formatValidUntilText(t time.Time) string {
+	switch {
+	case t.Equal(timeCarrierPosInfInstant):
+		return "infinity"
+	case t.Equal(timeCarrierNegInfInstant):
+		return "-infinity"
+	}
 	t = t.UTC()
 	if t.Nanosecond() != 0 {
 		return t.Format("2006-01-02 15:04:05.000000+00")

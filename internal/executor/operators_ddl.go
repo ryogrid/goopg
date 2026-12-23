@@ -22993,6 +22993,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				o.ctx.OnRoleDropped(roleName)
 			}
 		}
+		if err := o.checkDropRoles(s); err != nil {
+			return err
+		}
 		for _, name := range s.Names {
 			roleName := strings.ToLower(name.Name)
 			// Predefined "pg_*" roles are pinned objects (OID below PG's
@@ -23025,9 +23028,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				}
 			}
 			if s.IfExists {
-				if !exists {
-					o.ctx.AddNotice(fmt.Sprintf("role %q does not exist, skipping", name.Name))
-				} else {
+				if exists {
 					oid, _ := o.ctx.Catalog.RoleOID(roleName)
 					o.ctx.Catalog.UnregisterRole(roleName)
 					persistDrop(roleName, oid)
