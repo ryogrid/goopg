@@ -1120,7 +1120,7 @@ func TestForShareFormsLockOnlyMultiXact(t *testing.T) {
 }
 
 // TestForShareJoinsInProgressUpdaterFormsMultiXact pins the updater-bearing
-// MultiXact producer (M0118-0003): branch (a) of stampLockInner. A FOR KEY SHARE
+// MultiXact producer (M0118-0003): branch (a) of lockVersion. A FOR KEY SHARE
 // lock arriving on a row whose xmax is another transaction's in-progress no-key
 // UPDATE must combine BOTH holders into a single updater-bearing MultiXactId
 // (HEAP_XMAX_LOCK_ONLY clear, GetUpdateXid resolving to the updater) rather than

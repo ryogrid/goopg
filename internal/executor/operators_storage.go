@@ -28,8 +28,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// maxWFGHops is the maximum chain length walked during WFG cycle detection.
-// Limits the O(N) scan to a constant bound under adversarial workloads.
+// maxWFGHops bounds the dump of a cycle (dumpWFGCycle), not the search for one.
 const maxWFGHops = 64
 
 // Process-global wait-for graph for EPQ deadlock detection.
@@ -37,6 +36,9 @@ const maxWFGHops = 64
 var (
 	wfgMu        sync.Mutex
 	waitForGraph = make(map[storage.TransactionID]storage.TransactionID)
+	// tupleLockWaits has the transactions that wait for a tuple lock, with a
+	// function for those in the way, which change while it waits.
+	tupleLockWaits = make(map[storage.TransactionID]func() []storage.TransactionID)
 )
 
 // errTupleAlreadyModified builds PostgreSQL's TM_SelfModified error for a DML
@@ -106,7 +108,7 @@ var wfgDebugInfo = make(map[storage.TransactionID]wfgEdgeInfo)
 var wfgDebugActivity atomic.Pointer[activity.ActivityRegistry]
 
 // registerWFGAndCheckCycle adds the edge myXID→blockingXID and walks the
-// graph up to maxWFGHops looking for a cycle (deadlock). Returns true when
+// graph looking for a cycle (deadlock). Returns true when
 // a cycle is detected; the edge is removed before returning (caller must NOT
 // call deregisterWFG). Returns false when no cycle is found; the caller must
 // call deregisterWFG after the wait completes.
@@ -117,33 +119,64 @@ func registerWFGAndCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	if wfgDebug {
 		wfgDebugInfo[myXID] = wfgEdgeInfo{since: time.Now(), site: wfgCallSite(), target: wfgDebugTarget[myXID]}
 	}
-	cur := blockingXID
-	for i := 0; i < maxWFGHops; i++ {
-		if cur == myXID {
-			if wfgDebug {
-				dumpWFGCycle(myXID, blockingXID)
-				delete(wfgDebugInfo, myXID)
-			}
-			delete(waitForGraph, myXID)
+	if !wfgReaches(blockingXID, myXID) {
+		return false
+	}
+	if wfgDebug {
+		dumpWFGCycle(myXID, blockingXID)
+		delete(wfgDebugInfo, myXID)
+	}
+	delete(waitForGraph, myXID)
+	return true
+}
+
+// wfgReaches reports whether from is, or waits for, to. Called with wfgMu held.
+func wfgReaches(from, to storage.TransactionID) bool {
+	seen := map[storage.TransactionID]bool{}
+	todo := []storage.TransactionID{from}
+	for len(todo) > 0 {
+		cur := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if cur == to {
 			return true
 		}
-		next, ok := waitForGraph[cur]
-		if !ok {
+		if cur == storage.InvalidTransactionID || seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		if next, ok := waitForGraph[cur]; ok {
+			todo = append(todo, next)
+		} else if resolve, ok := tupleLockWaits[cur]; ok {
+			todo = append(todo, resolve()...)
+		} else if resolve, ok := wfgPseudo[cur]; ok {
 			// A pseudo node (a logical-replication leader apply worker,
 			// whose "wait" is on whatever its current transaction or the
 			// parallel worker it is finishing waits for) resolves its edge
 			// on demand. M0149-0063c.
-			resolve, pok := wfgPseudo[cur]
-			if !pok {
-				return false
-			}
-			if next = resolve(); next == storage.InvalidTransactionID {
-				return false
-			}
+			todo = append(todo, resolve())
 		}
-		cur = next
 	}
 	return false
+}
+
+// registerTupleLockWait is registerWFGAndCheckCycle for the wait for a tuple
+// lock; blockers names those that have it or are to get it first.
+func registerTupleLockWait(myXID storage.TransactionID, blockers func() []storage.TransactionID) (deadlock bool) {
+	wfgMu.Lock()
+	defer wfgMu.Unlock()
+	for _, xid := range blockers() {
+		if wfgReaches(xid, myXID) {
+			return true
+		}
+	}
+	tupleLockWaits[myXID] = blockers
+	return false
+}
+
+func deregisterTupleLockWait(myXID storage.TransactionID) {
+	wfgMu.Lock()
+	delete(tupleLockWaits, myXID)
+	wfgMu.Unlock()
 }
 
 // registerWFGFeedingCheckCycle is registerWFGAndCheckCycle for a waiter that
@@ -252,8 +285,8 @@ func deregisterWFG(myXID storage.TransactionID) {
 	wfgMu.Unlock()
 }
 
-// wfgCallSite names the waitForRowHolder/waitPgClassInplaceXID caller that created the
-// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, waitForRowHolder).
+// wfgCallSite names the waitForXact/waitPgClassInplaceXID caller that created the
+// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, waitForXact).
 func wfgCallSite() string {
 	if _, file, line, ok := runtime.Caller(3); ok {
 		return filepath.Base(file) + ":" + strconv.Itoa(line)
@@ -437,7 +470,7 @@ type epqChainResult struct {
 //     a tail here), or
 //   - points at (curBlk, curSlot) itself (the latest version self-CTID).
 //
-// Shared by rowTarget.settle (EPQ chain walk) and lockRowsOp.stampLockInner
+// Shared by rowTarget.settle (EPQ chain walk) and lockRowsOp.lockVersion
 // (FOR UPDATE/SHARE chain-follow after a committed updater) so both sibling
 // paths terminate identically; following a sentinel CTID would Pin a
 // non-existent block and surface storage.ErrShortRead.
@@ -3972,7 +4005,7 @@ func multixactFirstActiveMember(mxs *multixact.Store, txnMgr *transam.Manager, o
 // MultiXactId — NOT a transaction id — so the real updater member is resolved
 // from the member store before it ever reaches waitForRowHolder / WaitForXID / the
 // wait-for graph / snap.HasInProgress / HasAbortedXID / IsXIDActive. This is the
-// write-path twin of stampLockInner's read-side multi resolution (commit
+// write-path twin of lockVersion's read-side multi resolution (commit
 // ab3881e8) and of heapTupleUpdateStatus's own resolution (which the caller has
 // already run, so an updater member is present). Falls back to the raw xmax only
 // when the multi is unresolvable (store nil / membership lost after a restart),
@@ -5407,7 +5440,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 // that lock across statements. The lockmgr tuple tag is statement-scoped
 // (ReleaseAll at each Query message's end), so a cross-statement holder has
 // already dropped it — cross-statement blocking instead rides this persisted
-// lock-only xmax, the same durable signal stampLockInner's wait branch reads.
+// lock-only xmax, the same durable signal lockVersion's wait branch reads.
 //
 // reqStatus is StatusUpdate for a DELETE or a key-column UPDATE (conflicts with
 // every lock strength incl. FOR KEY SHARE) and StatusNoKeyUpdate for a no-key
@@ -5505,7 +5538,7 @@ func selfRowLockMember(ctx *Context, h storage.HeapTupleHeader) bool {
 
 // waitForConflictingRowLock blocks the current write until no still-active
 // foreign transaction holds a conflicting row lock on (rel,blk,slot). It is the
-// write-path counterpart to the lock-only wait branch in stampLockInner: a row
+// write-path counterpart to the lock-only wait branch in lockVersion: a row
 // lock propagated forward by heap_lock_updated_tuple onto a live version must
 // stall a conflicting UPDATE / DELETE until the holder commits or aborts (the
 // heap_update / heap_delete MultiXactIdWait / XactLockTableWait step). A
@@ -5553,12 +5586,9 @@ func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storag
 			tupleTagged = true
 		}
 		for _, hx := range holders {
-			if dl, terr := waitForRowHolder(ctx, hx); terr != nil {
-				terr.Pos = pos
-				return terr
-			} else if dl {
-				return &ExecError{Code: "40001", Pos: pos,
-					Message: "could not serialize access due to concurrent update (deadlock)"}
+			if err := waitForXact(ctx, hx); err != nil {
+				err.Pos = pos
+				return err
 			}
 		}
 	}
@@ -6499,18 +6529,9 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
 		for holder != storage.InvalidTransactionID {
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				if registerWFGAndCheckCycle(ctx.Tx.XID, holder) {
-					return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
-				}
-			}
-			// Block until the other transaction commits or rolls back.
-			werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, holder)
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				deregisterWFG(ctx.Tx.XID)
-			}
-			if werr != nil {
-				return statementCanceled(werr)
+			if err := waitForXact(ctx, holder); err != nil {
+				err.Pos = pos
+				return err
 			}
 			if err := scanOnce(); err != nil {
 				return err

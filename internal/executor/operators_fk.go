@@ -10,7 +10,6 @@ package executor
 
 import (
 	"errors"
-	"context"
 	"fmt"
 	"slices"
 	"strconv"
@@ -948,12 +947,7 @@ func scanRelForFKMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals
 //
 // pos is the AST position used for the error.  Pass 0 if unavailable.
 func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum, pos int) (bool, error) {
-	// Defensive iteration cap: the wait loop terminates whenever the
-	// updater commits / aborts, and a series of cross-partition UPDATEs
-	// would chain into separate xmax stamps.  In practice 2 iterations
-	// suffice (initial scan + post-wait re-scan); cap at 8 to bound
-	// pathological chains without hanging.
-	for iter := 0; iter < 8; iter++ {
+	for {
 		// Scan parent.
 		found, pending, err := scanRelForFKMatch(ctx, tbl, colNames, vals)
 		if err != nil {
@@ -983,14 +977,8 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 			return false, nil
 		}
 		// Wait for the in-flight updater.
-		qctx := ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		if ctx.TxnMgr != nil {
-			if werr := ctx.TxnMgr.WaitForXID(qctx, pending.xid); werr != nil {
-				return false, statementCanceled(werr)
-			}
+		if err := waitForXact(ctx, pending.xid); err != nil {
+			return false, err
 		}
 		// Refresh the snapshot so the next scan iteration sees the updater's
 		// committed changes (or skips its aborted ones).  Done BEFORE the
@@ -1030,7 +1018,6 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 			}
 		}
 	}
-	return false, nil
 }
 
 // detectInFlightChildInsert scans childTbl (plus its partition / inheritance
@@ -1085,11 +1072,8 @@ func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []s
 // error).  Under RC, the snapshot is refreshed and the caller is expected
 // to proceed with its scan — the now-committed child row will be visible
 // and processed normally by CASCADE / SET NULL / RESTRICT / NO ACTION.
-//
-// Iteration cap (8) bounds pathological chains where multiple short xacts
-// keep inserting referencing rows; in practice 1-2 iterations are enough.
 func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) error {
-	for iter := 0; iter < 8; iter++ {
+	for {
 		xid, found, err := detectInFlightChildInsert(ctx, childTbl, fkCols, vals)
 		if err != nil {
 			return err
@@ -1097,14 +1081,8 @@ func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols 
 		if !found {
 			return nil
 		}
-		qctx := ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		if ctx.TxnMgr != nil {
-			if werr := ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
-				return statementCanceled(werr)
-			}
+		if err := waitForXact(ctx, xid); err != nil {
+			return err
 		}
 		// RR / Serializable: if the inserter committed, the FK enforcement
 		// would touch a row that didn't exist in our snapshot — that's
@@ -1128,7 +1106,6 @@ func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols 
 			}
 		}
 	}
-	return nil
 }
 
 // fkColValues extracts the FK column values from a row, returning

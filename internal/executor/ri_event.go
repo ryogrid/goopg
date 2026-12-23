@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -344,18 +343,15 @@ func waitForReferencingInserts(ctx *Context, tbl *catalog.Table, row, now Row) e
 
 // act does the referential actions for the row.
 func (ev *fkEvent) act(ctx *Context) error {
-	var err error
-	for range 8 {
-		for _, ref := range fkReferences(ctx, ev.parent, ev.old, ev.new, ev.direct) {
-			if err = ref.act(ctx); err != nil {
-				break
-			}
-		}
-		if err != errAttachEnded {
-			break
+again:
+	for _, ref := range fkReferences(ctx, ev.parent, ev.old, ev.new, ev.direct) {
+		if err := ref.act(ctx); err == errAttachEnded {
+			goto again
+		} else if err != nil {
+			return err
 		}
 	}
-	return err
+	return nil
 }
 
 // errAttachEnded says that the foreign keys have to be read again.
@@ -474,12 +470,8 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	// fk-partitioned-1.
 	if axid, ok := im.PendingAttachXID(r.child.OID); ok && r.ordinal > 0 {
 		if xid := storage.TransactionID(axid); !ctx.isOwnXID(xid) && ctx.TxnMgr != nil && ctx.TxnMgr.IsXIDActive(xid) {
-			qctx := ctx.Ctx
-			if qctx == nil {
-				qctx = context.Background()
-			}
-			if werr := ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
-				return statementCanceled(werr)
+			if err := waitForXact(ctx, xid); err != nil {
+				return err
 			}
 			if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
 				ctx.Snap = snap.Clone()

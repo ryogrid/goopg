@@ -282,6 +282,16 @@ goopg checks the row that the join had. The row counts can differ if the locked 
 
 **Risk.** Plan shape of FOR UPDATE queries through the new junk columns; compare the plan gates. **Tests.** `lockp`-style pairs of sessions per node kind as isolation specs; regress `select_distinct`, `privileges`, `updatable_views`.
 
+How a row is locked (`stampLock`, `lockVersion`): the newest version is found and
+locked with no limit on the steps, and check and stamp are under one page lock. A
+row is returned locked or not at all; an unlocked one would let the caller write
+an old value back. All waits for a transaction (`waitForXact`: row locks, UPDATE
+and DELETE, unique keys, foreign keys) and for a tuple lock are in one wait-for
+graph, and closing a cycle is 40P01. PostgreSQL looks for a cycle only after
+`deadlock_timeout`, so the victim can be another session there. A tuple lock is
+given back when the statement goes on to another row. Waits for table locks and
+advisory locks are not in the graph: they find only cycles among themselves.
+
 ## 11. OLD and NEW, system columns, RETURNING WITH
 
 **No row.** `injectTriggerVars` (`executor/plpgsql_runtime.go:3685`) adds `_old_<col>` only if there is a row, `lowerPLpgSQLExpr` (3176) then raises 42703. In PostgreSQL since 11 the record is NULL with the table's structure, so `OLD.b` in an INSERT trigger is NULL (pl_exec.c, `plpgsql_exec_trigger`).
