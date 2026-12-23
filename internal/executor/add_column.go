@@ -24,23 +24,8 @@ func (o *ddlOp) columnFromDef(table string, c parser.ColumnDef) (catalog.Column,
 	if err != nil {
 		return catalog.Column{}, err
 	}
-	// transformColumnDefinition.
-	problem := ""
-	if c.DefaultExpr != nil {
-		switch {
-		case catalog.IsSerialTypeName(c.Type.Name):
-			problem = "multiple default values"
-		case c.IdentityColumn:
-			problem = "both default and identity"
-		case c.GeneratedExpr != "":
-			problem = "both default and generation expression"
-		}
-	} else if c.IdentityColumn && c.GeneratedExpr != "" {
-		problem = "both identity and generation expression"
-	}
-	if problem != "" {
-		return catalog.Column{}, &ExecError{Code: "42601",
-			Message: fmt.Sprintf("%s specified for column \"%s\" of table \"%s\"", problem, c.Name, table)}
+	if err := columnConflict(table, c); err != nil {
+		return catalog.Column{}, err
 	}
 	if c.IdentityColumn && !isIdentityType(typ) {
 		return catalog.Column{}, &ExecError{Code: "22023", Message: "identity column type must be smallint, integer, or bigint"}
@@ -135,9 +120,11 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 			return nil, foreignTableConstraint("foreign key", def.KeyConstraintPos)
 		}
 	}
-	if def.CheckExpr != "" {
-		if err := validateCheckExprSystemColumns(def.CheckExpr); err != nil {
-			return nil, err
+	for _, c := range def.Constraints {
+		if c.Check != nil {
+			if err := validateCheckExprColumns(c.Check.Expr, tbl.Name, append(slices.Clone(tbl.Columns), catalog.Column{Name: def.Name})); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// AddRelationNewConstraints; before the column exists.
@@ -195,37 +182,18 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 // column into ALTER TABLE actions, in the order their passes have in
 // ATRewriteCatalogs: indexes, CHECK, FOREIGN KEY.
 func columnConstraintActions(act parser.AlterTableAction) []parser.AlterTableAction {
-	c := act.Column
-	var out []parser.AlterTableAction
-	add := func(kind parser.AlterTableActionKind) *parser.AlterTableAction {
-		a := parser.NewATActionAt(kind, act.Pos())
-		a.Columns = []string{c.Name}
-		out = append(out, *a)
-		return &out[len(out)-1]
+	var keys, checks, foreignKeys []parser.AlterTableAction
+	for _, k := range distinctKeys(act.Column.Constraints) {
+		keys = append(keys, *constraintAction(k, act.Pos()))
 	}
-	if c.Primary {
-		a := add(parser.AlterTableAddPrimaryKey)
-		a.Deferrable, a.InitiallyDeferred = c.PrimaryDeferrable, c.PrimaryInitiallyDeferred
+	for _, c := range act.Column.Constraints {
+		if c.Check != nil {
+			checks = append(checks, *constraintAction(c, act.Pos()))
+		} else if c.ForeignKey != nil {
+			foreignKeys = append(foreignKeys, *constraintAction(c, act.Pos()))
+		}
 	}
-	if c.Unique {
-		a := add(parser.AlterTableAddUnique)
-		a.ConstraintName, a.NullsNotDistinct = c.UniqueConstraintName, c.UniqueNullsNotDistinct
-		a.Deferrable, a.InitiallyDeferred = c.UniqueDeferrable, c.UniqueInitiallyDeferred
-	}
-	if c.CheckExpr != "" {
-		a := add(parser.AlterTableAddCheck)
-		a.Columns = nil
-		a.ConstraintName, a.CheckExpr = c.CheckConstraintName, c.CheckExpr
-		a.NoInherit, a.CheckNotEnforced = c.CheckNoInherit, c.CheckNotEnforced
-	}
-	if c.RefTable.Name != "" {
-		a := add(parser.AlterTableAddForeignKey)
-		a.RefTable, a.RefColumns = c.RefTable, c.RefColumns
-		a.OnDelete, a.OnUpdate, a.OnDeleteSetCols = c.OnDelete, c.OnUpdate, c.OnDeleteSetCols
-		a.Deferrable, a.InitiallyDeferred = c.FKDeferrable, c.FKInitiallyDeferred
-		a.MatchFull, a.NotValid, a.FKNotEnforced = c.FKMatchFull, c.FKNotValid, c.FKNotEnforced
-	}
-	return out
+	return slices.Concat(keys, checks, foreignKeys)
 }
 
 // addedColumn is one ADD COLUMN on its way through the inheritance tree.

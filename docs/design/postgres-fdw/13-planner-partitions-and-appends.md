@@ -465,6 +465,14 @@ Tests beside the difference lists:
 - `predtest`: the cases of `src/test/modules/test_predtest`, recorded. Regression cases `partition_prune`, `partition_join`, `partition_aggregate`, `inherit`, `constraints`: number of differing lines must fall.
 - DML: local tables, multi-level trees, EPQ (isolation specs `partition-key-update-*`, `eval-plan-qual`), triggers.
 
+## 12. Constraints of a new table
+
+As built (P17-20): the parser gives CREATE TABLE and ADD COLUMN one list of constraints in the order of the text, `CreateTableStmt.Constraints`; a partition's columns are `ColumnDef`s without a type. `executor/table_constraints.go` does what `transformIndexConstraints`, `MergeCheckConstraint` and `MergeChildAttribute` do with them, the same for a table and a partition. Before, `PARTITION OF` dropped NO INHERIT, NOT ENFORCED and the names of keys, refused table constraints other than CHECK, and an INHERITS child dropped its own default.
+
+A row that goes through the parent is checked against the foreign keys of the partition where it is stored and of the partitions above it (`partitionForeignKeys`). The error names the parent's constraint if both have the same one.
+
+Known differences: goopg stores virtual generated columns, so a row read through the parent has the value of the child's expression, PostgreSQL's that of the parent's expression; `attinhcount` of a column that a child defines too is 0.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. Each is one commit or a few. "Up" is the upstream list (loopback and remote), line numbers as there. A line that also has the reason `output`, `unique` or `columns`
@@ -488,6 +496,7 @@ disappears only when that area is done too; the reason named here is then remove
 | P17-11 | Partitioned join relations: outer, semi, anti, n-way, foreign children (§8) | P17-7 | L | `partitionwisejoin.go`, `joinsearchlevel.go`, `foreignjoin.go`, `createplanpartitionwise.go`, EXPLAIN names | regress `partition_join`; results equal with the setting off and on | up 3284, 3289, 3299 (`partitionwise`); async: "foreign partitions are not joined one by one" |
 | P17-12 | Partitionwise aggregation, full and partial (§9) | P17-11 | L | `groupingpaths.go`, `partialaggpaths.go`, `foreignupper.go`, executor of Finalize, `dispatch.go` | regress `partition_aggregate`; results equal with the setting off and on | up 3343, 3348, 3354, 3359, 3980, 3987 (`partitionwise`); TODO P9/P10: partitionwise |
 | P17-13 | Optional: `partition_bounds_merge`; `predtest` for partial indexes (§5, §8) | P17-6, P17-11 | L | `partition/merge.go`, `predicate_implication.go`, `pathbitmapor.go` | regress `partition_join` (advanced part); plan gates | none |
+| P17-20 | Constraints of a new table are kept as written and applied in PostgreSQL's order: `PARTITION OF` with NO INHERIT, keys, REFERENCES and EXCLUDE; foreign keys of a partition for rows through its parent; columns merged with those of INHERITS parents (§12) | – | M | `parser/column_constraints.go`, `create_table_build.go`, `executor/table_constraints.go`, `ri_event.go`, `operators_ddl.go` | `TestPort_TableScripts`, `TestConstraintsSurviveRestart` | – |
 
 The order is that of the waves in document 15 §5.
 Lines 3343 and 3354 also need PostgreSQL's choice between sorted and hashed grouping over ordered foreign paths; recheck them after P17-7.

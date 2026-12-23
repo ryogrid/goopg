@@ -73,7 +73,7 @@ func TestExclusionConstraintPartialWhereRoundTrip(t *testing.T) {
 	if idx.PredicateString != "(b > 0)" {
 		t.Errorf("idx.PredicateString = %q, want %q", idx.PredicateString, "(b > 0)")
 	}
-	if got, want := buildConstraintDefString(idx), "EXCLUDE USING btree (a WITH =) WHERE (b > 0)"; got != want {
+	if got, want := buildConstraintDefString(idx), "EXCLUDE USING btree (a WITH =) WHERE ((b > 0))"; got != want {
 		t.Errorf("buildConstraintDefString = %q, want %q", got, want)
 	}
 }

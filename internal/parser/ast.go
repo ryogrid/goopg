@@ -1489,6 +1489,28 @@ type ColumnDef struct {
 	// `ALTER FOREIGN TABLE ONLY ... ALTER COLUMN ... OPTIONS (...)`. Empty for
 	// every non-foreign-table column. DU-002 slice 418.
 	FDWOptions []FDWOptionChange
+	// Constraints holds the CHECK, key and FOREIGN KEY constraints of the
+	// column as written. The fields above have the first one of each kind.
+	Constraints []TableConstraint `dump:"omitempty"`
+	// Conflict is the first contradiction in the constraints, such as two
+	// defaults.
+	Conflict *ColumnConflict `dump:"omitempty"`
+}
+
+// TableConstraint is a CHECK, PRIMARY KEY, UNIQUE, EXCLUDE or FOREIGN KEY
+// constraint of a table or a column. One of the pointers is set.
+type TableConstraint struct {
+	Pos        int
+	Check      *PartitionCheckConstraint
+	Key        *TableConstraintDef
+	ForeignKey *TableForeignKeyDef
+}
+
+// ColumnConflict is an error of transformColumnDefinition. The table that the
+// message names is known where the statement runs.
+type ColumnConflict struct {
+	Pos  int
+	What string // the message up to " for column"
 }
 
 func (c ColumnDef) Pos() int { return c.pos }
@@ -1609,9 +1631,8 @@ type CreateTableStmt struct {
 	// list that may follow `OF type_name`. Each entry's Name matches a field
 	// of the composite type named by OfType; Type is left zero since the
 	// column's type is derived from the composite field, not redeclared here.
-	// Table-level constraints in that same list (PRIMARY KEY/UNIQUE/CHECK/
-	// FOREIGN KEY/CONSTRAINT) are rejected at parse time — not yet supported.
-	// DU-002 slice 374 follow-up.
+	// Table-level constraints in that same list are in the fields of an
+	// ordinary CREATE TABLE. DU-002 slice 374 follow-up.
 	OfTypeColumnOptions []ColumnDef
 	// ColumnAliases holds the optional column-name list from
 	// `CREATE TABLE name (col1, col2, …) AS SELECT …`. When non-nil its
@@ -1679,6 +1700,12 @@ type CreateTableStmt struct {
 	// is the default (both false). Dump-fidelity only. DU-002 slice 142.
 	PrimaryKeyDeferrable        bool
 	PrimaryKeyInitiallyDeferred bool
+	// SecondPrimaryKeyPos is the position of a second PRIMARY KEY, which is an
+	// error, or 0.
+	SecondPrimaryKeyPos int `dump:"omitempty"`
+	// Constraints holds the constraints of the table and of its columns, all but
+	// NOT NULL, as written. The other fields have them by their kinds.
+	Constraints []TableConstraint `dump:"omitempty"`
 	// NamedConstraints holds explicitly named UNIQUE/PRIMARY KEY/EXCLUDE constraints,
 	// which may carry INCLUDE covering columns. The parser places named constraints
 	// here so the executor can use the constraint name as the index name. M0097-0023.
@@ -1764,49 +1791,15 @@ type PartitionOfClause struct {
 	Modulus   int64
 	Remainder int64
 	IsHash    bool
-	// UniqueColumns holds column names from the optional column-constraint list
-	// in PARTITION OF, e.g. `CREATE TABLE t1 PARTITION OF t (b UNIQUE) FOR VALUES IN (1)`.
-	// Each entry is a column name to create a unique index on. M0097-0028.
-	UniqueColumns []string
-	// NotNullColumns holds column names from the PARTITION OF column-constraint
-	// list that carry an explicit NOT NULL, e.g. `(b NOT NULL DEFAULT 1)`.
-	// Used to create named NOT NULL constraints on the child. M0097-0023.
-	NotNullColumns []string
-	// CheckConstraints holds named CHECK constraints from the PARTITION OF
-	// column-constraint list, e.g. `CONSTRAINT check_b CHECK (b > 0)`.
-	// Used to create local check constraints on the child. M0097-0023.
-	CheckConstraints []PartitionCheckConstraint
-	// ColDefaults holds per-column DEFAULT expression overrides declared in the
-	// PARTITION OF column-override list, e.g. `(b DEFAULT 1)`. M0097-0023.
-	ColDefaults []PartitionColDefault
-	// ColGeneratedExprs holds GENERATED ALWAYS AS expression overrides declared
-	// in the PARTITION OF column-override list, e.g.
-	// `(d WITH OPTIONS GENERATED ALWAYS AS (a + b + 1000) STORED)`. M0100-0010.
-	ColGeneratedExprs []PartitionColGenerated
-	// DuplicateColumn is non-empty when a column name appears more than once
-	// in the PARTITION OF column override list (e.g. `(b NOT NULL, b DEFAULT 1, ...)`).
-	// The executor returns an error when this is set.
-	DuplicateColumn string
+	// ColumnOptions holds the entries `col [WITH OPTIONS] constraint ...` of the
+	// element list, without a type. The table constraints of the list are on
+	// the CreateTableStmt.
+	ColumnOptions []ColumnDef
 }
 
-// PartitionColDefault holds a DEFAULT expression override for a single column
-// in a PARTITION OF column-override list. M0097-0023.
-type PartitionColDefault struct {
-	ColName string
-	Expr    Expr
-}
-
-// PartitionColGenerated holds a GENERATED ALWAYS AS expression override for a
-// single column in a PARTITION OF column-override list. M0100-0010.
-type PartitionColGenerated struct {
-	ColName string
-	Expr    string // raw SQL expression text (without wrapping parens)
-}
-
-// PartitionCheckConstraint is a named CHECK constraint declared in a PARTITION
-// OF column-override list. M0097-0023.
+// PartitionCheckConstraint is one CHECK constraint. M0097-0023.
 type PartitionCheckConstraint struct {
-	Name string // constraint name (from CONSTRAINT name CHECK (...))
+	Name string // "" if it has none
 	Expr string // raw SQL expression text
 	// NoInherit is true for `CONSTRAINT c CHECK (...) NO INHERIT` (PG18
 	// connoinherit='t'); the dumped constraintdef must re-emit the ` NO INHERIT`

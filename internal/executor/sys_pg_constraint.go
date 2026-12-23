@@ -353,7 +353,10 @@ func buildPGConstraintRowForNotNull(tbl *catalog.Table, nc catalog.NamedNotNullC
 // guard exists for defensive symmetry with buildPGConstraintRowForNotNull,
 // not a documented PG scenario).
 func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row, error) {
-	conkeyDatum := NullDatum
+	conkeyDatum, contype := NullDatum, "u"
+	if idx.Primary {
+		contype = "p"
+	}
 	if len(idx.Columns) > 0 {
 		attnums := make([]int16, 0, len(idx.Columns))
 		resolved := true
@@ -388,7 +391,7 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 		NewIntDatum(int64(idx.OID)),                    // 1  oid
 		NewStringDatum(idx.Name),                       // 2  conname
 		NewIntDatum(int64(catalog.PublicNamespaceOID)), // 3  connamespace
-		NewStringDatum("u"),                            // 4  contype
+		NewStringDatum(contype),                        // 4  contype
 		NewBoolDatum(idx.Deferrable),                   // 5  condeferrable
 		NewBoolDatum(idx.InitiallyDeferred),            // 6  condeferred
 		NewBoolDatum(true),                             // 7  conenforced
@@ -428,7 +431,7 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 //     constraint (pg_get_constraintdef decompiles conkey+conexclop instead),
 //     so the column is otherwise unused and safe to repurpose. Without this,
 //     reload would restore idx.IsExclusion but leave idx.ExclusionOp empty,
-//     which checkExclusionConstraintsForInsert's switch (no default case)
+//     which checkExclusionConstraint's switch (no default case)
 //     silently treats as "no enforcement" — restoring the metadata but not
 //     the runtime check, worse than an obviously-missing feature.
 //   - the gate for which indexes get a row is idx.IsExclusion alone, not
@@ -576,8 +579,9 @@ func stampPrimaryKeyConstraintRow(ctx *Context, dbOid, relOID uint32, xmax stora
 }
 
 // rewritePrimaryKeyRow writes back what stampPrimaryKeyConstraintRow returned,
-// with today's column numbers. The row of a key that is gone stays deleted.
-func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) error {
+// with today's column numbers. The row of a key that is gone stays
+// deleted, and the result is false.
+func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) (bool, error) {
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if idx.OID != uint32(row[10].Int) {
 			continue
@@ -588,13 +592,13 @@ func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) error {
 		}
 		conkey, err := int2ArrayDatum(keys)
 		if err != nil {
-			return err
+			return false, err
 		}
 		row[1], row[20] = NewStringDatum(idx.Name), conkey
 		_, err = writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), row)
-		return err
+		return true, err
 	}
-	return nil
+	return false, nil
 }
 
 // writeNotNullConstraintRow journals one named NOT NULL constraint as a

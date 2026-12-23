@@ -351,36 +351,17 @@ func checkForeignReferenced(ctx *Context, ref parser.ObjectName) error {
 // checkForeignTableConstraints refuses in CREATE FOREIGN TABLE the constraints
 // a foreign table cannot have.
 func checkForeignTableConstraints(s *parser.CreateTableStmt) error {
-	for _, c := range s.Columns {
+	for _, c := range s.Constraints {
 		switch {
-		case c.Primary:
-			return foreignTableConstraint("primary key", c.KeyConstraintPos)
-		case c.Unique:
-			return foreignTableConstraint("unique", c.KeyConstraintPos)
-		case c.RefTable.Name != "":
-			return foreignTableConstraint("foreign key", c.KeyConstraintPos)
-		}
-	}
-	switch poc := s.PartitionOf; {
-	case poc != nil && len(poc.UniqueColumns) > 0:
-		return foreignTableConstraint("unique", 0)
-	case len(s.PrimaryKey) > 0:
-		return foreignTableConstraint("primary key", s.KeyConstraintPos)
-	case len(s.TableUniques) > 0:
-		return foreignTableConstraint("unique", s.KeyConstraintPos)
-	case len(s.TableExclusions) > 0:
-		return foreignTableConstraint("exclusion", s.KeyConstraintPos)
-	case len(s.TableForeignKeys) > 0:
-		return foreignTableConstraint("foreign key", s.KeyConstraintPos)
-	}
-	for _, nc := range s.NamedConstraints {
-		switch {
-		case nc.IsPrimary:
-			return foreignTableConstraint("primary key", s.KeyConstraintPos)
-		case nc.IsExclusion:
-			return foreignTableConstraint("exclusion", s.KeyConstraintPos)
+		case c.ForeignKey != nil:
+			return foreignTableConstraint("foreign key", c.Pos)
+		case c.Key == nil:
+		case c.Key.IsPrimary:
+			return foreignTableConstraint("primary key", c.Pos)
+		case c.Key.IsExclusion:
+			return foreignTableConstraint("exclusion", c.Pos)
 		default:
-			return foreignTableConstraint("unique", s.KeyConstraintPos)
+			return foreignTableConstraint("unique", c.Pos)
 		}
 	}
 	return nil

@@ -28,6 +28,10 @@ func TestPort_ExtensionScripts(t *testing.T) { runOracleScripts(t, "extension") 
 // MERGE and COPY on local tables.
 func TestPort_DMLScripts(t *testing.T) { runOracleScripts(t, "dml") }
 
+// TestPort_TableScripts does the same for testdata/tables: CREATE and ALTER
+// TABLE with constraints, partitions and parents.
+func TestPort_TableScripts(t *testing.T) { runOracleScripts(t, "tables") }
+
 func runOracleScripts(t *testing.T, dir string) {
 	if testing.Short() {
 		t.Skip("skipping cluster test in short mode")

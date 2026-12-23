@@ -1095,8 +1095,7 @@ func loadNotNullConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMe
 // loadNotNullConstraintsFromHeap's shape, but the constraint object here IS
 // the index (linked via conindid), not a separate Table-owned list — so this
 // loader mutates catalog.Index in place rather than assigning a Table field.
-// PRIMARY KEY needs no such row (indisprimary already survives via pg_index,
-// M0143-0003a), so every row this loader sees is contype='u'.
+// A PRIMARY KEY has a row if it is deferrable, or if PostgreSQL made it.
 func loadUniqueConstraintsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
 	if cat == nil {
 		return nil
@@ -1134,10 +1133,10 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
 				return nil, false, derr
 			}
-			// Only contype='u' rows with a real conindid — the field this
-			// loader exists to restore. writeUniqueConstraintRow always sets
-			// it; a zero would mean a malformed/foreign row.
-			if decoded[3].StringValue() != "u" || decoded[10].Int == 0 {
+			// Only rows with a real conindid — the field this loader exists to
+			// restore. writeUniqueConstraintRow always sets it; a zero would
+			// mean a malformed/foreign row.
+			if contype := decoded[3].StringValue(); contype != "u" && contype != "p" || decoded[10].Int == 0 {
 				return nil, false, errSkipBuiltinRow
 			}
 			return uniqueRow{
@@ -1177,7 +1176,7 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 // catalog.Index.IsExclusion had no reload path at all, so every EXCLUDE
 // constraint (btree-equality or GiST-stub) silently reverted to looking like
 // a bare/no-op index after a restart — losing not just pg_constraint/pg_dump
-// visibility but runtime ENFORCEMENT (checkExclusionConstraintsForInsert and
+// visibility but runtime ENFORCEMENT (checkExclusionConstraint and
 // deferred_exclusion.go both gate on idx.IsExclusion).
 func loadExclusionConstraintsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
 	if cat == nil {

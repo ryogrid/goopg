@@ -7842,7 +7842,7 @@ func evalPgIndexesSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 		return NullDatum, nil
 	}
 	var total int64
-	for _, idx := range cat.AllIndexes() {
+	for _, idx := range cat.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if idx.Table == nil || idx.Table.OID != oid {
 			continue
 		}
@@ -9023,11 +9023,9 @@ func buildConstraintDefString(idx *catalog.Index) string {
 		// Partial EXCLUDE WHERE predicate — pg_get_constraintdef renders the
 		// exclusion def via pg_get_indexdef_worker, which appends ` WHERE (%s)`
 		// (ruleutils.c:1564) after the operator/INCLUDE list and BEFORE the
-		// DEFERRABLE clauses that the shared tail adds. PredicateString already
-		// carries the fully-parenthesized predicate (defaultExprToSQL), matching
-		// PG's `WHERE (pred)`. DU-002 slice 310.
+		// DEFERRABLE clauses that the shared tail adds. DU-002 slice 310.
 		if idx.PredicateString != "" {
-			def += " WHERE " + idx.PredicateString
+			def += " WHERE (" + idx.PredicateString + ")"
 		}
 		// DEFERRABLE [INITIALLY DEFERRED] — ruleutils.c appends ` DEFERRABLE` for a
 		// deferrable EXCLUDE constraint (after the WHERE predicate, which goopg does
@@ -9082,7 +9080,7 @@ func buildConstraintDefString(idx *catalog.Index) string {
 // (convalidated='f'). DU-002 slices 51, 307.
 func buildForeignKeyDefString(ctx *Context, im *catalog.InMemory, fk catalog.ForeignKey, dbOid ...uint32) string {
 	var refTbl *catalog.Table
-	for _, t := range im.AllTables() {
+	for _, t := range im.AllTables(dbOid...) {
 		if t.Virtual || t.OID == 0 {
 			continue
 		}
@@ -14388,7 +14386,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				pretty = prettyArg.BoolValue()
 			}
 		}
-		for _, idx := range ctx.Catalog.AllIndexes() {
+		for _, idx := range ctx.Catalog.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 			if idx.OID != targetOID || (!idx.IsConstraint && !idx.IsExclusion) {
 				continue
 			}

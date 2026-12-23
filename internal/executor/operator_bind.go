@@ -299,29 +299,9 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 			*sql, err = bindCheckOperators(o.ctx, *sql, cols)
 		}
 	}
-	for i := range s.Columns {
-		bind(&s.Columns[i].CheckExpr)
-	}
-	for i := range s.TableChecks {
-		bind(&s.TableChecks[i])
-	}
-	for i := range s.TableNamedChecks {
-		bind(&s.TableNamedChecks[i].Expr)
-	}
-	if poc := s.PartitionOf; poc != nil {
-		for i := range poc.CheckConstraints {
-			bind(&poc.CheckConstraints[i].Expr)
-		}
-		for i := range poc.ColDefaults {
-			if err == nil {
-				d := &poc.ColDefaults[i]
-				d.Expr, err = bindTreeOperators(o.ctx, d.Expr, exprScope{}, "a default expression")
-			}
-		}
-		for _, g := range poc.ColGeneratedExprs {
-			if err == nil {
-				err = checkGeneratedExpr(o.ctx, g.Expr, cols)
-			}
+	for i := range s.Constraints {
+		if c := s.Constraints[i].Check; c != nil {
+			bind(&c.Expr)
 		}
 	}
 	if err != nil {
