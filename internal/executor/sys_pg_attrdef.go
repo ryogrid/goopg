@@ -53,6 +53,9 @@ func canonicalAttrdefText(ctx *Context, tbl *catalog.Table, col catalog.Column) 
 	if col.DefaultExpr == nil {
 		return ""
 	}
+	if _, _, text, ok := catalog.UnreadableDefaultOf(col.DefaultExpr); ok {
+		return text
+	}
 	targetOID := catalog.TypeNameToOID(col.Type.Name)
 	// Thread the column's typmod so a length-qualified DEFAULT (numeric(p,s),
 	// varchar(N), bpchar(N), …) emits the implicit length-coercion FuncExpr PG uses.
@@ -63,6 +66,20 @@ func canonicalAttrdefText(ctx *Context, tbl *catalog.Table, col catalog.Column) 
 		return nodes.Out(node)
 	}
 	return catalog.FormatExprForAttrdef(col.DefaultExpr)
+}
+
+// checkDefaultStorable refuses a default that would read differently after a
+// restart, when its text is parsed again.
+// ROW(1, 2) comes back as a call of row.
+func checkDefaultStorable(e parser.Expr) error {
+	if e == nil {
+		return nil
+	}
+	text := catalog.FormatExprForAttrdef(e)
+	if back, err := parser.ParseExpr(text); err != nil || !strings.EqualFold(catalog.FormatExprForAttrdef(back), text) {
+		return &ExecError{Code: "0A000", Pos: e.Pos(), Message: "this default expression is not supported"}
+	}
+	return nil
 }
 
 // storedGenerationText is what adbin gets for a generated column: normally the
