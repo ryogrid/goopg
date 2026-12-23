@@ -412,7 +412,9 @@ func (b *rangeBinding) viewColumnAt(i int, ctx *resolveContext, level int) (Expr
 	for ; level > 0; level-- {
 		sub = &resolveContext{parent: sub, cat: sub.cat, rtScope: sub.rtScope, settings: ctx.settings}
 	}
+	restore := hideStatementScope(ctx.cat)
 	e, err := resolveExpr(c.expr, sub)
+	restore()
 	if err == nil && b.mergeRowKind > 0 {
 		e = &ReturningExpr{pos: e.Pos(), IsOld: b.mergeRowKind == 1, Arg: e}
 	}
@@ -441,6 +443,18 @@ func (b *rangeBinding) viewColumnNamed(name string, ctx *resolveContext, level i
 	return nil, nil
 }
 
+// keepSublinks makes the sublinks in e stay subplans: the pull-up resolves their
+// queries again, among the relations and CTEs of the statement.
+func keepSublinks(e Expr) {
+	walkForeignExpr(e, func(x Expr) {
+		if in, ok := x.(*InExpr); ok {
+			in.Subquery = nil
+		} else if ex, ok := x.(*ExistsExpr); ok {
+			ex.Subquery = nil
+		}
+	})
+}
+
 // quals resolves the WHERE clauses of the levels:
 //
 //   - all is what a row of base has to meet to be seen through all of them.
@@ -449,6 +463,7 @@ func (b *rangeBinding) viewColumnNamed(name string, ctx *resolveContext, level i
 //     It is nil if no level asks for a check. The lowest level comes first, and
 //     names has the view of each operand.
 func (t *viewTarget) quals(pos int, ps PlannerSettings) (all, checked Expr, names []string, err error) {
+	defer hideStatementScope(t.cat)()
 	cascaded := false
 	cat := t.cat
 	for k, lvl := range t.levels {
@@ -461,6 +476,7 @@ func (t *viewTarget) quals(pos int, ps PlannerSettings) (all, checked Expr, name
 			if q, err = resolveExpr(lvl.view.View.Where, ctx); err != nil {
 				return nil, nil, nil, err
 			}
+			keepSublinks(q)
 		}
 		all = andExpr(pos, all, q)
 		if q != nil && (lvl.view.CheckOption != "" || cascaded) {
