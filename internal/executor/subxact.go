@@ -94,13 +94,6 @@ func abortSubxacts(ctx *Context, sess *BasicSession, depth int) {
 // undoSubxactCatalog puts back what was changed outside the heap rows at
 // savepoint depth depth or deeper.
 func undoSubxactCatalog(ctx *Context, sess *BasicSession, depth int) {
-	// TRUNCATE and the table rewrites (DROP COLUMN, ALTER COLUMN TYPE) made
-	// inside the rolled-back savepoint get their pages back. M0149-0105.
-	if ctx.Pool != nil {
-		for _, entry := range sess.TakePendingTruncatesToDepth(depth) {
-			restoreTruncateUndo(ctx, entry)
-		}
-	}
 	if sess.RunSavepointUndosToDepth(depth) && ctx.OnCommitDDL != nil {
 		ctx.OnCommitDDL() // plans cached under the rolled-back catalog
 	}

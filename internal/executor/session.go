@@ -224,25 +224,6 @@ type DeferredRoutineDrop struct {
 	SavepointDepth int
 }
 
-// relPageSnapshot captures the full page contents of one relation before
-// a TRUNCATE so that ROLLBACK can restore them.
-type relPageSnapshot struct {
-	Rel   storage.RelFileNode
-	Pages [][]byte // one entry per block; each slice is BlockSize bytes
-}
-
-// TruncateUndoEntry records the before-image of one table (heap + indexes)
-// truncated inside an explicit transaction. Used by ROLLBACK to restore.
-type TruncateUndoEntry struct {
-	Heap    relPageSnapshot
-	Indexes []relPageSnapshot
-	// Depth is the savepoint depth the truncate or rewrite ran at
-	// (RecordTruncate sets it): ROLLBACK TO restores the entries at or above
-	// its level, ROLLBACK all of them, RELEASE moves them to the parent's.
-	// M0149-0105.
-	Depth int
-}
-
 // SeqRestoreEntry records the pre-restart sequence counter for rollback.
 type SeqRestoreEntry struct {
 	Name      string
@@ -274,7 +255,6 @@ type BasicSession struct {
 	tx                  transam.Transaction
 	snap                transam.Snapshot
 	pendingDDL          []DDLUndoEntry             // DDL creates pending rollback
-	pendingTruncates    []TruncateUndoEntry        // heap/index page snapshots for TRUNCATE rollback
 	pendingSeqRestores  []SeqRestoreEntry          // sequence counter restores for RESTART IDENTITY rollback
 	savepointDDLDrops   []DDLDropUndoEntry         // DROP TABLE inside savepoints, for ROLLBACK TO (M0097-0023)
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
@@ -452,7 +432,6 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.snap = transam.Snapshot{}
 	s.inTx = false
 	s.pendingDDL = nil
-	s.pendingTruncates = nil
 	s.pendingSeqRestores = nil
 	s.pendingRelStats = nil // committed (or already restored by ROLLBACK)
 	s.savepointDDLDrops = nil
@@ -912,9 +891,6 @@ func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	for i := range s.cursorCloses {
 		s.cursorCloses[i].depth = min(s.cursorCloses[i].depth, depth)
 	}
-	for i := range s.pendingTruncates {
-		s.pendingTruncates[i].Depth = min(s.pendingTruncates[i].Depth, depth)
-	}
 	for i := range s.savepointDDLDrops {
 		s.savepointDDLDrops[i].SavepointDepth = min(s.savepointDDLDrops[i].SavepointDepth, depth)
 	}
@@ -1031,39 +1007,6 @@ func (s *BasicSession) TakePendingDropConstraintUndos() []DropConstraintUndoEntr
 	p := append([]DropConstraintUndoEntry(nil), s.pendingDropConstAlt...)
 	s.pendingDropConstAlt = nil
 	return p
-}
-
-// RecordTruncate saves the before-image of a table (heap + indexes) so
-// ROLLBACK can restore them. Must be called BEFORE the physical truncation.
-func (s *BasicSession) RecordTruncate(e TruncateUndoEntry) {
-	e.Depth = s.SavepointDepth()
-	s.pendingTruncates = append(s.pendingTruncates, e)
-}
-
-// TakePendingTruncatesToDepth returns, newest first, and forgets the
-// truncate undo entries recorded at savepoint depth >= depth (ROLLBACK TO).
-// M0149-0105.
-func (s *BasicSession) TakePendingTruncatesToDepth(depth int) []TruncateUndoEntry {
-	var keep, run []TruncateUndoEntry
-	for _, e := range s.pendingTruncates {
-		if e.Depth >= depth {
-			run = append(run, e)
-		} else {
-			keep = append(keep, e)
-		}
-	}
-	s.pendingTruncates = keep
-	for i, j := 0, len(run)-1; i < j; i, j = i+1, j-1 {
-		run[i], run[j] = run[j], run[i]
-	}
-	return run
-}
-
-// TakePendingTruncates returns and clears the queued truncate undo entries.
-func (s *BasicSession) TakePendingTruncates() []TruncateUndoEntry {
-	t := s.pendingTruncates
-	s.pendingTruncates = nil
-	return t
 }
 
 // RecordSeqRestore records a sequence's current counter for RESTART IDENTITY rollback.

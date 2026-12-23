@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -4941,6 +4942,11 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 	// --- Pass 3: for each index row, resolve column names and register ---
 	emptied := map[*catalog.Table]bool{}
 	var misplaced []indexClassRow
+	var damaged []indexClassRow
+	conKeys, err := constraintIndexKeys(mgr, clog, heapDBOid)
+	if err != nil {
+		return err
+	}
 	defer func() {
 		var names []string
 		for _, ir := range misplaced {
@@ -4952,6 +4958,16 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		}
 		if len(names) > 0 {
 			slog.Warn("an earlier version of the server recorded a wrong collation for indexes on serial columns; run REINDEX INDEX on each. Until then the first use of such an index reads all of it", "indexes", strings.Join(names, " "))
+		}
+		for _, ir := range damaged {
+			row := byIndexRelid[ir.oid]
+			tbl, _ := cat.LookupTableByOID(row.indRelid, nsDBOid)
+			if slices.ContainsFunc(cat.IndexesOnTable(tbl, nsDBOid), func(i *catalog.Index) bool { return i.Name == ir.name }) {
+				continue // created again since
+			}
+			columns, _ := fkColumnNames(tbl, conKeys[ir.oid])
+			slog.Warn("an index is not used because an earlier DROP COLUMN left it on the wrong columns; look for duplicate keys and create it again",
+				"index", ir.name, "table", tbl.Schema+"."+tbl.Name, "primary", row.isPrimary, "unique", row.isUnique, "columns", strings.Join(columns, ", "))
 		}
 		for tbl := range emptied {
 			for _, idx := range cat.IndexesOnTable(tbl, nsDBOid) {
@@ -4979,6 +4995,13 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		nKeyAtts := int(pgIdx.indNKeyAtts)
 		if nKeyAtts < 0 || nKeyAtts > len(pgIdx.indKey) {
 			nKeyAtts = len(pgIdx.indKey)
+		}
+		if !indexKeyFits(tbl, pgIdx.indKey, nKeyAtts, pgIdx.isPrimary, conKeys[ir.oid]) {
+			// DROP COLUMN of an earlier version left the old column numbers in
+			// the row. Under any guess at the columns the index would refuse
+			// good rows, so it is as if it had been dropped.
+			damaged = append(damaged, ir)
+			continue
 		}
 		colNames := make([]string, 0, nKeyAtts)
 		colDescending := make([]bool, 0, nKeyAtts)
@@ -5160,6 +5183,40 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		}
 	}
 	return nil
+}
+
+// constraintIndexKeys reads the conkey of the UNIQUE and EXCLUDE constraints
+// by the OID of their index.
+func constraintIndexKeys(mgr *storage.Manager, clog *transam.CLog, heapDBOid uint32) (map[uint32][]int16, error) {
+	cols := executor.PGConstraintColumnsPG18()
+	keys := map[uint32][]int16{}
+	_, err := scanCatalogHeapRows(mgr, storage.RelFileNode{DBOid: heapDBOid, RelOid: 2606, Fork: storage.MainFork}, clog, "pg_constraint",
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			row := make(executor.Row, len(cols))
+			if err := executor.DecodeRowIntoMctxPGTuple(row, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil); err != nil {
+				return nil, false, err
+			}
+			if t := row[3].StringValue(); t == "u" || t == "x" {
+				keys[uint32(row[10].Int)] = fkAttnumsFromArrayText(row[20].StringValue())
+			}
+			return nil, false, errSkipBuiltinRow
+		})
+	return keys, err
+}
+
+// indexKeyFits reports whether an index's column numbers can be right: they
+// name columns of the table, those of its constraint if that is known, and for
+// a primary key columns that are NOT NULL.
+func indexKeyFits(tbl *catalog.Table, indKey []int16, nKeyAtts int, primary bool, conKey []int16) bool {
+	for i, n := range indKey {
+		if n < 0 || int(n) > len(tbl.Columns) {
+			return false
+		}
+		if n > 0 && primary && i < nKeyAtts && !tbl.Columns[n-1].NotNull {
+			return false
+		}
+	}
+	return len(conKey) == 0 || slices.Equal(conKey, indKey[:nKeyAtts])
 }
 
 // loadStatisticsFromHeap restores planner statistics for EVERY database:

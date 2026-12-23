@@ -60,7 +60,9 @@ func TestPort_TableRewriteCrash(t *testing.T) {
 		"reindex":   {`REINDEX TABLE %s`},
 		"twice":     {`ALTER TABLE %s ALTER b TYPE bigint`, `UPDATE %s SET b = b + 1 WHERE a < 5`, `ALTER TABLE %s ALTER b TYPE int`},
 		"savepoint": {`SAVEPOINT s`, `TRUNCATE %s`, `ROLLBACK TO s`, `ALTER TABLE %s ALTER b TYPE bigint`},
-		"refill":    {`TRUNCATE %s`, `INSERT INTO %s SELECT g, g, 'n' FROM generate_series(1, 20) g`},
+		"dropcol":   {`ALTER TABLE %s DROP x`},
+		"dropback":  {`SAVEPOINT s`, `ALTER TABLE %s DROP x`, `ROLLBACK TO s`, `UPDATE %s SET x = 'y' WHERE a < 5`},
+		"refill":    {`TRUNCATE %s`, `INSERT INTO %s (a, b, c) SELECT g, g, 'n' FROM generate_series(1, 20) g`},
 	}
 	for _, checkpoint := range []bool{true, false} {
 		want := map[string]string{}
@@ -68,11 +70,12 @@ func TestPort_TableRewriteCrash(t *testing.T) {
 		for name, stmts := range statements {
 			for _, end := range []string{"commit", "rollback", "open"} {
 				table := fmt.Sprintf("r_%s_%s_%t", name, end, checkpoint)
-				mustSQL(t, c, `CREATE TABLE `+table+` (a int PRIMARY KEY, b int, c text)`)
+				mustSQL(t, c, `CREATE TABLE `+table+` (a int PRIMARY KEY, b int, x text, c text)`)
 				mustSQL(t, c, `CREATE INDEX `+table+`_b ON `+table+` (b)`)
-				mustSQL(t, c, `INSERT INTO `+table+` SELECT g, g, repeat('x', g % 10) FROM generate_series(1, 300) g`)
+				mustSQL(t, c, `CREATE INDEX `+table+`_x ON `+table+` (x)`)
+				mustSQL(t, c, `INSERT INTO `+table+` SELECT g, g, CASE WHEN g % 3 > 0 THEN repeat('z', g % 7) END, repeat('x', g % 10) FROM generate_series(1, 300) g`)
 				// A value in the TOAST table, which moves too.
-				mustSQL(t, c, `INSERT INTO `+table+` SELECT 1000, 1000, string_agg(md5(g::text), '') FROM generate_series(1, 400) g`)
+				mustSQL(t, c, `INSERT INTO `+table+` SELECT 1000, 1000, 'long', string_agg(md5(g::text), '') FROM generate_series(1, 400) g`)
 				before := rewriteState(t, c, table)
 				tx, err := openDB(t, c).Begin()
 				if err != nil {
@@ -92,6 +95,9 @@ func TestPort_TableRewriteCrash(t *testing.T) {
 						t.Fatal(err)
 					}
 					want[table] = rewriteState(t, c, table)
+					if strings.HasPrefix(name, "drop") && want[table] != before {
+						t.Errorf("%s: %s, want the other columns as they were, %s", table, want[table], before)
+					}
 				case "rollback":
 					if err := tx.Rollback(); err != nil {
 						t.Fatal(err)
@@ -243,5 +249,58 @@ func TestPort_TableRewriteConcurrentRead(t *testing.T) {
 				t.Errorf("%s, commit %t: %d, %v; want 125250", name, commit, got, err)
 			}
 		}
+	}
+}
+
+// DROP COLUMN takes the table's own constraints, the owned sequence and the
+// extended statistics of the column, and a rollback brings them back.
+func TestPort_DropColumnTakesDependents(t *testing.T) {
+	c := newRewriteCluster(t, "drop-column-dependents")
+	for _, s := range []string{
+		`CREATE TABLE r1 (a int PRIMARY KEY)`,
+		`CREATE SCHEMA s2`,
+		`CREATE TABLE s2.o (x int, d serial)`,
+		`CREATE TABLE o (a int REFERENCES r1 (a), b int CHECK (b > 0), c int, d serial, CONSTRAINT cc CHECK (a < c))`,
+		`CREATE STATISTICS so1 ON a, c FROM o`,
+		`CREATE STATISTICS so2 ON b, c FROM o`,
+		`CREATE STATISTICS so3 ON (a + c) FROM o`,
+		`INSERT INTO r1 VALUES (1)`,
+		`INSERT INTO o (a, b, c) VALUES (1, 1, 2)`,
+	} {
+		mustSQL(t, c, s)
+	}
+	state := func() string {
+		t.Helper()
+		res, err := c.PSQL("-Atc", `SELECT string_agg(conname, ' ' ORDER BY conname) FROM pg_constraint WHERE conrelid = 'o'::regclass`,
+			"-c", `SELECT string_agg(nspname, ' ' ORDER BY nspname) FROM pg_class c JOIN pg_namespace n ON n.oid = relnamespace WHERE relkind = 'S'`,
+			"-c", `SELECT string_agg(stxname, ' ' ORDER BY stxname) FROM pg_statistic_ext`)
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("%v %s", err, res.Stderr)
+		}
+		return strings.ReplaceAll(strings.TrimSpace(res.Stdout), "\n", " | ")
+	}
+	before := state()
+	if want := "cc o_a_fkey o_b_check o_d_not_null | public s2 | so1 so2 so3"; before != want {
+		t.Fatalf("%s, want %s", before, want)
+	}
+	mustSQL(t, c, `BEGIN; ALTER TABLE o DROP a; ALTER TABLE o DROP b; ALTER TABLE o DROP d; ROLLBACK`)
+	if got := state(); got != before {
+		t.Errorf("after the rollback: %s, want %s", got, before)
+	}
+	mustSQL(t, c, `INSERT INTO o (a, b, c) VALUES (1, 1, 3)`)
+	if res, err := c.PSQL("-c", `INSERT INTO o (a, b, c) VALUES (2, 1, 1)`); err == nil && res.ExitCode == 0 {
+		t.Error("the constraints are not enforced after the rollback")
+	}
+	mustSQL(t, c, `ALTER TABLE o DROP a`)
+	mustSQL(t, c, `ALTER TABLE o DROP b`)
+	mustSQL(t, c, `ALTER TABLE o DROP d`)
+	want := "s2"
+	if got := state(); got != want {
+		t.Errorf("after the drop: %s, want %s", got, want)
+	}
+	mustSQL(t, c, `INSERT INTO o VALUES (4)`)
+	restartAfter(t, c, true)
+	if got := state(); got != want {
+		t.Errorf("after a kill: %s, want %s", got, want)
 	}
 }

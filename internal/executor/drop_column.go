@@ -1,0 +1,200 @@
+package executor
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// removeColumn is what is left of ATExecDropColumn once the checks are done:
+// the column goes from the rows, from the catalog and with it the indexes and
+// constraints of the table that use it, its sequence and its extended
+// statistics. The rows are copied into a new file, each to its old place.
+func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
+	ctx := o.ctx
+	name := tbl.Columns[drop].Name
+	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		if indexUsesColumn(idx, name) {
+			if err := o.dropTableIndex(idx); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := o.dropColumnDependents(tbl, name); err != nil {
+		return err
+	}
+
+	oldCols := tbl.Columns
+	newCols := make([]catalog.Column, 0, len(oldCols)-1)
+	newCols = append(append(newCols, oldCols[:drop]...), oldCols[drop+1:]...)
+	for i := range newCols {
+		newCols[i].Ordinal = i
+	}
+	if ctx.Pool != nil && tbl.ForeignServerName == "" && len(tbl.PartitionKey) == 0 {
+		w, err := beginTableRewrite(ctx, tbl)
+		if err != nil {
+			return err
+		}
+		remover := newColumnRemover(oldCols, drop)
+		err = mapRelationPages(ctx, w.oldRel, w.newRel, remover.page)
+		if err == nil && w.hasOld {
+			err = mapRelationPages(ctx, w.oldToast, w.newToast, remover.toastPage)
+		}
+		if err != nil {
+			w.abandon()
+			return err
+		}
+		if err := w.swap(); err != nil {
+			return err
+		}
+	}
+	if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+		sess.RecordSavepointUndo(func() { tbl.Columns = oldCols })
+	}
+	tbl.Columns = newCols
+	return o.renumberAttributes(tbl, drop)
+}
+
+// dropColumnDependents removes what has an automatic dependency on the column
+// besides the indexes. A CHECK left behind would refuse every row.
+func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
+	ctx := o.ctx
+	is := func(c string) bool { return strings.EqualFold(c, column) }
+	checks, named, fks, notNull := tbl.CheckConstraints, tbl.NamedChecks, tbl.ForeignKeys, tbl.NotNullConstraints
+	recordCatalogUndo(ctx, func() {
+		tbl.CheckConstraints, tbl.NamedChecks, tbl.ForeignKeys, tbl.NotNullConstraints = checks, named, fks, notNull
+	})
+	tbl.CheckConstraints, tbl.NamedChecks = nil, nil
+	for i, c := range checks {
+		if sqlExprUsesColumn(c, column) {
+			continue
+		}
+		tbl.CheckConstraints = append(tbl.CheckConstraints, c)
+		if i < len(named) {
+			tbl.NamedChecks = append(tbl.NamedChecks, named[i])
+		}
+	}
+	tbl.ForeignKeys = slices.DeleteFunc(slices.Clone(fks), func(fk catalog.ForeignKey) bool {
+		return slices.ContainsFunc(fk.Columns, is)
+	})
+	tbl.NotNullConstraints = slices.DeleteFunc(slices.Clone(notNull), func(nn catalog.NamedNotNullConstraint) bool {
+		return is(nn.ColName)
+	})
+
+	for _, seq := range sequencesOwnedByColumn(tbl, column, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		saveSequences(ctx, false, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), seq)
+		DropSequence(seq, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+		o.dropOwnedSequenceRelation(seq)
+	}
+
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+		uses := slices.ContainsFunc(st.Columns, is)
+		for _, e := range st.Exprs {
+			uses = uses || sqlExprUsesColumn(e, column)
+		}
+		if !uses || !im.DropStatistics(st.Name, st.Schema) {
+			continue
+		}
+		recordCatalogUndo(ctx, func() { im.RestoreStatistics(st) })
+		if !catalogHeapSyncAvailable(ctx) {
+			continue
+		}
+		if err := ctx.MaterializeWriterXID(); err != nil {
+			return err
+		}
+		stampStatisticExtRows(ctx, st.OID, ctx.Tx.XID)
+		stampStatisticExtDataRows(ctx, st.OID, ctx.Tx.XID)
+	}
+	return nil
+}
+
+// dropOwnedSequenceRelation removes the relation and catalog rows of a
+// sequence that went with its owner.
+func (o *ddlOp) dropOwnedSequenceRelation(seqName string) {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if o.ctx.WAL != nil {
+		dropSequenceCatalogHeapRow(o.ctx, seqName, dbOid)
+	}
+	seqObj := parser.ObjectName{Name: seqName}
+	if i := lastDotIndex(seqName); i >= 0 {
+		seqObj = parser.ObjectName{Schema: seqName[:i], Name: seqName[i+1:]}
+	}
+	dropSequenceRelation(o.ctx, seqObj, dbOid)
+}
+
+// indexUsesColumn reports whether an index depends on a column of its table:
+// as a key, in INCLUDE, in an expression or in the predicate.
+func indexUsesColumn(idx *catalog.Index, column string) bool {
+	for _, c := range idx.Columns {
+		if strings.EqualFold(c, column) {
+			return true
+		}
+	}
+	for _, c := range idx.IncludeColumns {
+		if strings.EqualFold(c, column) {
+			return true
+		}
+	}
+	for _, e := range idx.ColExprs {
+		if e != nil && exprUsesColumn(*e, column) {
+			return true
+		}
+	}
+	if idx.Predicate != nil {
+		return exprUsesColumn(idx.Predicate, column)
+	}
+	return idx.PredicateString != "" && sqlExprUsesColumn(idx.PredicateString, column)
+}
+
+func exprUsesColumn(e parser.Expr, column string) bool {
+	used := false
+	optimizer.ParserColumnRefs(e, func(r *parser.ColumnRef) {
+		used = used || strings.EqualFold(r.Column, column)
+	})
+	return used
+}
+
+// dropTableIndex removes an index that goes with something of its table.
+func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
+	ctx := o.ctx
+	rel := ctx.Catalog.IndexRelFileNode(idx)
+	if err := ctx.lockRelationExclusive(rel); err != nil {
+		return err
+	}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	if err := ctx.Catalog.DropIndex(parser.ObjectName{Schema: idx.Schema, Name: idx.Name}, dbOid); err != nil {
+		return &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+			sess.RecordSavepointUndo(func() { im.RestoreIndex(idx, dbOid) })
+		}
+	}
+	if ctx.Pool != nil && ctx.Pool.Exists(rel) {
+		if err := dropRelationStorage(ctx, rel, false); err != nil {
+			return err
+		}
+	}
+	if ctx.TxnMgr != nil {
+		ctx.TxnMgr.SetRelcacheInvalPending()
+	}
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	for _, dbOid := range tableCatalogDBOids(ctx) {
+		deleteCatalogRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
+		stampIndexRowsForIndexOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
+	}
+	return nil
+}

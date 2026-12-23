@@ -249,9 +249,8 @@ func (o *transactionOp) execCommit() error {
 	if o.ctx.EndLocalTransaction != nil {
 		o.ctx.EndLocalTransaction(true)
 	}
-	// Clear pending truncate/sequence undos — they're committed.
+	// Clear pending sequence undos — they're committed.
 	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
-		sess.TakePendingTruncates()
 		sess.TakePendingSeqRestores()
 	}
 	globalRelLockMgr.ReleaseSession(o.ctx.Session)
@@ -415,13 +414,6 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	sess.runCursorClosesToDepth(0)
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)
-	}
-	if ctx.Pool != nil {
-		// Newest first: a later snapshot of the same relation holds the
-		// rolled-back state an earlier one restores past. M0149-0105.
-		for _, entry := range sess.TakePendingTruncatesToDepth(0) {
-			restoreTruncateUndo(ctx, entry)
-		}
 	}
 	for _, sr := range sess.TakePendingSeqRestores() {
 		SetSequenceCurrentValue(sr.Name, sr.OldCurr, sr.OldCalled, sr.DBOid)
