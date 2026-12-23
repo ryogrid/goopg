@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–9
+Status: closed (2026-12-23), slices 1–9; residue filed as M0150-0131 to M0150-0135
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -217,6 +217,13 @@ rowsecurity, name, aggregates and strings are unchanged.
   UNION. Tests: `TestFormatTypeOIDTimePrecision`, `TestArrayAndNullifTypmods`.
   Regress A/B over 25 cases (the time types, horology, create\_table,
   alter\_table, psql and others): identical diffs.
+
+## Close-out
+
+The items below are filed as their own tasks: M0150-0131 (typed expressions
+on the wire), M0150-0132 (view columns over domains), M0150-0133 (set-op
+typmods), M0150-0134 (pg\_attribute option columns, a storage change) and
+M0150-0135 (composite and user-type sort/group checks, the CYCLE clause).
 
 ## Still open on the task
 

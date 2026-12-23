@@ -19594,7 +19594,7 @@ Movement: yes — regress alter\_table 587→583, multirangetypes 1830→1828
     subqueries and views as markTargetListOrigin does, and fill FieldDescription in wireFieldDescription.
   - Done 2026\-12\-23: markTargetListOrigins ported over the parsed SELECT \(optimizer/target\_origins\.go: relations incl\. views, subquery / CTE recursion with alias lists, USING / NATURAL merged columns by join type\), stamped on the plan root's output schema \(SchemaColumn\.OrigTable / OrigCol\) and sent as the RowDescription table OID / column number on the simple, extended Describe / Execute and cursor paths\. A libpq PQftable / PQftablecol probe of 21 queries matches PG 18\.3 on all three paths, except a column after a DROP COLUMN \(goopg renumbers, no attisdropped — M0149\-0105 ledger\) and NATURAL JOIN's merged column \(M0150\-0125\)\. Test: TestTargetListOrigins\. Design: m0149\-0001h1a40\-rowdescription\-origins\.md\.
 Movement: none — wire metadata fix; psql and the regress / plan instruments do not read RowDescription origins
-- [ ] **M0149-0001h1a41 — result types and labels that still differ from PG 18.3** (filed 2026-11-18 by M0149-0001h1a38)
+- [x] **M0149-0001h1a41 — result types and labels that still differ from PG 18.3** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
   - Types: `select wt from wt` is record \(PG: the rowtype\); a `wdom[]` column is `integer[]`; `current_user`
@@ -19622,6 +19622,8 @@ Movement: none — wire metadata fix; psql and the regress / plan instruments do
   - Progress 2026\-12\-23 \(slice 8\): a plain whole\-row reference to a table / view is sent as its rowtype \(colOrigin\.rowType → SchemaColumn\.WireTypeOID, generalized from DomainArrayOID\); TestWholeRowWireType\. Regress: 14\-case A/B identical\.
   - Progress 2026\-12\-23 \(slice 9\): format\_type renders time / timestamp precision \(`timestamp\(2\) without time zone`\) and their arrays; ARRAY keeps the elements' common typmod; NULLIF keeps its first argument's typmod and relabels varchar→text, cidr→inet; TestFormatTypeOIDTimePrecision, TestArrayAndNullifTypmods\. Regress: 25\-case A/B identical\.
     - Still open here: whole\-row and domain\-array EXPRESSIONS on the wire \(`coalesce\(wr, wr\)`, `array\[wr\]`, `c\[1:1\]`\); domain columns — the wire type of a domain\-array expression that is not a plain reference \(`c\[1:1\]`, `coalesce\(c, c\)`\) and of a view column over a `d\[\]` column, pg\_typeof of a view column over a domain column \(view columns carry no DeclaredTypeName\), `y\[1\]` of `vdom\[\]` loses the base typmod \(planner column types carry only the base; DeclaredTypeName must reach scans / ColumnRef without leaking into derived expressions\); UNION typmod when the arms differ; pg\_attribute attoptions / attfdwoptions / attmissingval \(a storage change\)\.
+  - 2026\-12\-23 \(closed\): slices 1–9 landed; every item still open above is filed as its own task: M0150\-0131 \(typed expressions on the wire\), M0150\-0132 \(view columns over domains\), M0150\-0133 \(set\-op typmods\), M0150\-0134 \(pg\_attribute option columns, storage\), M0150\-0135 \(composite / user\-type sort\-group checks, CYCLE\)\.
+Movement: yes — regress collate 149→148, arrays 680→675, domain 379→371 \(inventory\)
 - [ ] **M0149-0001h1a42 — `trim(x)` without a keyword is a syntax error** (filed 2026-11-18 by M0149-0001h1a38)
   Kind: impl
   Parent: M0149-0001h1a
@@ -21584,6 +21586,36 @@ completion path.
   Origin: M0149\-0001h1a41
   - Proof: `select x from \(values \(point\(1,1\)\)\) v\(x\) order by x <\-> point\(0,0\)` fails `operator does not exist: text <\-> point` on goopg; PG returns the row\. ORDER BY / DISTINCT over such a column therefore skip the 42883 check\.
   - Scope: the VALUES column type comes from the first row's expression type; point\(\) returns text there \(exprType has no arm for the geometric constructors\)\.
+- [ ] **M0150-0131 — domain\-array and whole\-row EXPRESSIONS keep the base type on the wire** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof \(psql \\gdesc vs PG 18\.3\): `c\[1:1\]` and `coalesce\(c, c\)` over a `wd2\[\]` column are `integer\[\]` \(PG `wd2\[\]`\); `coalesce\(wr, wr\)` is record and `array\[wr\]` record\[\] \(PG `wr` / `wr\[\]`\)\.
+  - Scope: catalog\.Type carries no domain or rowtype identity, so only plain references carry SchemaColumn\.WireTypeOID \(the origins stamp\)\. Give exprType a typed composite / domain\-array result, or propagate the override through CASE / COALESCE / slices / ARRAY\.
+- [ ] **M0150-0132 — a view column over a domain column reports the base type** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: `create view wv as select c from wt` over a `wd2\[\]` column: `select \* from wv` \\gdesc is `integer\[\]` \(PG `wd2\[\]`\), and pg\_typeof of a view column over a `wdom` column prints integer \(PG `wdom`\)\. Also `y\[1\]` of a `vdom\[\]` column loses the base typmod\.
+  - Scope: record DeclaredTypeName on view columns at CREATE VIEW from the defining query's plain references, so columnDomainTypeOID and the origins stamp see it\.
+- [ ] **M0150-0133 — a set operation whose arms' typmods differ reports the left arm's typmod** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: `select v5 from tm union select v7 from tm` \\gdesc is `character varying\(5\)`, and `numeric\(10,2\) union numeric\(8,1\)` is `numeric\(10,2\)`; PG gives `character varying` / `numeric` \(select\_common\_typmod\)\.
+  - Scope: SetOp\.Output\(\) is the left arm's schema\. Pinning a schema disables orderedappend \(it keys on pinnedSchema == nil\) and a cast Project changes plan shapes, so the SetOp needs its own typmod\-only output schema\.
+- [ ] **M0150-0134 — pg\_attribute attoptions / attfdwoptions / attmissingval are typed text** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: PG types them text\[\], text\[\] and anyarray\.
+  - Scope: a storage change: pgAttributeColumnsPG18 \(catalog/codec\.go\) drives the pg\_attribute heap encoding, so retyping means text\[\] / anyarray varlena in the physical tuple and a catalog\-format migration\.
+- [ ] **M0150-0135 — sort / group operator checks for composite and user\-defined types, and the CYCLE clause** \(filed 2026\-12\-23 by M0149\-0001h1a41 close\-out\)
+  Kind: impl
+  Parent: none
+  Origin: M0149\-0001h1a41
+  - Proof: rowtypes\.sql `select \* from cc order by f1` over a composite containing a type without btree ops \(PG: could not identify an ordering operator for type cantcompare\); with\.sql's CYCLE over a point column \(PG: could not identify an equality operator for type point\)\. goopg accepts both\. The caret for `SELECT DISTINCT \*` is also missing\.
+  - Scope: sort\_group\_ops\.go holds a fixed list of built\-in types; derive the sets from pg\_opclass plus binary coercibility, and recurse into composite columns \(record\_ops\)\.
 - [x] **M0148-0001 — aggregates.sql regress coverage closure**.
   Kind: impl
   Parent: none
