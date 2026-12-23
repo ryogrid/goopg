@@ -105,10 +105,11 @@ FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0
 \gexec
 ```
 
-Two defects are still in this version. A `CHECK` on a `char(n)` column sees only
-the first character of the value, so `CHECK (k = 'a')` accepts `'axx'`; and an
-unnamed `CHECK` in `CREATE TABLE ... PARTITION OF` is dropped without a message.
-Give such constraints a name, or add them with `ALTER TABLE`.
+Two more defects are corrected in this version. A `CHECK` on a `char(n)` column saw
+only the first character of the value, so `CHECK (k = 'a')` accepted `'axx'`; the count
+above finds such rows. And an unnamed `CHECK` in `CREATE TABLE ... PARTITION OF` was
+dropped without a message: it is not in the first list and has to be added again with
+`ALTER TABLE ... ADD CHECK`.
 
 ## Indexes on serial columns
 
