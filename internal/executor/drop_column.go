@@ -56,7 +56,7 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		sess.RecordSavepointUndo(func() { tbl.Columns = oldCols })
 	}
 	tbl.Columns = newCols
-	return o.syncConstraintCatalogRow(tbl)
+	return o.renumberAttributes(tbl, drop)
 }
 
 // dropColumnDependents removes what has an automatic dependency on the column
