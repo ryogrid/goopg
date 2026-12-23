@@ -66,8 +66,17 @@ func ColumnOrigin(n Node, i int) (RelOutput, bool) {
 		}
 		return RelOutput{}, false
 	case *Join:
+		if x.Type.IsRightSemiAnti() {
+			return markedOrigin(x.Right, x.Left, x.marks)(i)
+		}
+		if len(x.marks) > 0 {
+			return markedOrigin(x.Left, x.Right, x.marks)(i)
+		}
 		return pairOrigin(x.Left, x.Right)(i)
 	case *NestedLoopIndexJoin:
+		if len(x.marks) > 0 {
+			return markedOrigin(x.Outer, x.Inner, x.marks)(i)
+		}
 		return pairOrigin(x.Outer, x.Inner)(i)
 	case *ForeignScan:
 		if rel, col := x.RelColumn(i); rel != nil && col < len(rel.schema) {
@@ -112,6 +121,20 @@ func pairOrigin(left, right Node) originFunc {
 			return ColumnOrigin(right, i-w)
 		}
 		return ColumnOrigin(left, i)
+	}
+}
+
+// markedOrigin is for a row of a semi join, with the junk columns marks of inner.
+func markedOrigin(outer, inner Node, marks []int) originFunc {
+	return func(i int) (RelOutput, bool) {
+		w := len(outer.Output())
+		if i < w {
+			return ColumnOrigin(outer, i)
+		}
+		if i-w < len(marks) {
+			return ColumnOrigin(inner, marks[i-w])
+		}
+		return RelOutput{}, false
 	}
 }
 

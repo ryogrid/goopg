@@ -293,10 +293,17 @@ func (m *lateralJoinStream) stepInner() (Row, bool, error) {
 		// publishes the left schema, so the concatenated pair would be a
 		// wrong-width row (the fused nestedLoopIndexJoinOp's outerOnly
 		// slot is the same contract).
+		var marked Row
+		if marks := m.o.plan.InnerMarks(); len(marks) > 0 {
+			marked = rowWithMarks(m.outerRow, inner, marks)
+		}
 		m.closeRight()
 		m.phase = latPhaseOuter
 		if m.antiEmit {
 			return nil, false, nil
+		}
+		if marked != nil {
+			return marked, true, nil
 		}
 		return cloneRow(m.outerRow), true, nil
 	}
