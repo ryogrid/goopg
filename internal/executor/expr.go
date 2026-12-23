@@ -1834,7 +1834,14 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 		}
 	}
 
-	return libm.Pow(a, b), nil
+	result := libm.Pow(a, b)
+	if math.IsInf(result, 0) {
+		return 0, errFloatOverflow
+	}
+	if result == 0 && a != 0 {
+		return 0, errFloatUnderflow
+	}
+	return result, nil
 }
 
 // evalBinary handles arithmetic, comparison, and boolean operators.
@@ -6063,6 +6070,17 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 				if f, err := strconv.ParseFloat(d.Format(), 32); err == nil {
 					return floatTextDatum(PGFloatOut(f, 64)), nil
 				}
+			}
+		case "float4", "real":
+			if !isFloat4Source { // dtof
+				out, err := evalCast(d, targetType, pos, ctx)
+				if ee, ok := err.(*ExecError); ok && ee.Code == "22003" {
+					if f, _ := datumToFloat64(d); math.Abs(f) < 1 {
+						return Datum{}, errFloatUnderflow
+					}
+					return Datum{}, errFloatOverflow
+				}
+				return out, err
 			}
 		case "int2", "smallint":
 			n, err := roundFn(d, pos)
