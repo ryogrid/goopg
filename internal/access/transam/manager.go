@@ -647,7 +647,7 @@ func (m *Manager) SnapshotFor(tx Transaction) (Snapshot, error) {
 // any run with ~5 conn/s churn, found by the C3-S5 soak's wait-event
 // sampler). Slot 0 stays reserved for explicit-procNum callers.
 func (m *Manager) AcquireConnSlot() (int32, error) {
-	sz := min(ConnSlotCount, len(m.procArray.slots))
+	sz := min(ConnSlotCount-reservedInternalSlots, len(m.procArray.slots))
 	// Round-robin from a rotating cursor rather than lowest-free: always
 	// reusing the just-freed slot puts a brand-new connection on a
 	// procNum whose previous owner's peripheral state (activity registry,
