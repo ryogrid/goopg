@@ -2452,19 +2452,22 @@ func markHeapLockDirty(
 	rel storage.RelFileNode, blk storage.BlockNumber,
 	lineSlot uint16, xmax storage.TransactionID,
 ) error {
-	// No forward link of an update that rolled back (heap_lock_tuple).
-	if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+	stamped, err := storage.PageTupleXmax(slot.Page(), lineSlot, xmax)
+	if err != nil {
 		return err
+	}
+	// No forward link of an update that rolled back. That of an update whose
+	// transaction is a member of the MultiXactId stays (heap_lock_tuple).
+	if stamped.Infomask&storage.HeapXmaxLockOnly != 0 {
+		if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+			return err
+		}
 	}
 	logLock := ctx.Pool.LogHeapLock()
 	if logLock == nil {
 		clearVMAllFrozenForLock(ctx, slot)
 		ctx.Pool.MarkDirty(slot)
 		return nil
-	}
-	stamped, err := storage.PageTupleXmax(slot.Page(), lineSlot, xmax)
-	if err != nil {
-		return err
 	}
 	if err := ctx.Pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
 		return logLock(rel, blk, lineSlot, stamped, image)
