@@ -30,60 +30,11 @@ func prunePartitions(cat catalog.Catalog, env partition.Env, root *catalog.Table
 		}
 		env = PruneEnv(im, settings)
 	}
-	keep, pruned := partitionSet{}, false
-	var walk func(t *catalog.Table, clauses, bound []Expr)
-	walk = func(t *catalog.Table, clauses, bound []Expr) {
-		desc := describePartitions(cat, t)
-		live := []bool(nil)
-		if partitionsSound(desc) {
-			g := newPruneGen(im, env, desc, target)
-			all := clauses
-			if desc.Bounds.DefaultIndex >= 0 {
-				// The default partition is for the keys no other one takes, and
-				// the table itself does not get all keys.
-				all = append(all[:len(all):len(all)], bound...)
-			}
-			g.steps(all)
-			switch {
-			case g.contradictory:
-				live = make([]bool, len(desc.Parts))
-			case len(g.list.Steps) > 0:
-				var err error
-				if live, err = desc.Matching(env, g.list.Steps, func(i int, a *partition.Arg) (partition.Arg, error) {
-					if x, ok := a.Expr.(*PruneArg); ok {
-						return EvalPruneArg(env, desc.Key, i, x.Expr, x.From, x.To)
-					}
-					return *a, nil
-				}); err != nil {
-					live = nil
-				}
-			}
-		}
-		for _, child := range im.PartitionChildren(t.OID, catalog.NamespaceDBOid(t.DBOid)) {
-			at := -1
-			if desc != nil {
-				at = desc.Index(child.OID)
-			}
-			if live != nil && at >= 0 && !live[at] {
-				pruned = true
-				continue
-			}
-			if len(child.PartitionKey) == 0 {
-				keep[child.OID] = true
-				continue
-			}
-			own := bound
-			if at >= 0 && partitionsSound(desc) {
-				own = append(own[:len(own):len(own)], boundQual(im, desc, at)...)
-			}
-			walk(child, clausesFor(clauses, t, child), clausesFor(own, t, child))
-		}
-	}
-	walk(root, clauses, nil)
-	if !pruned {
+	levels, use := pruneLevels(cat, env, root, clauses, target)
+	if !use.steps {
 		return nil
 	}
-	return keep
+	return levels.Matching(env)
 }
 
 // PruneTargets returns whether a statement with the condition cond, over the
@@ -464,6 +415,7 @@ func singlePartScheme(cat catalog.Catalog, leaf *catalog.Table) *partScheme {
 	return nil
 }
 
+// scannedTable is the table that the scan n reads.
 func scannedTable(n Node) *catalog.Table {
 	switch x := n.(type) {
 	case *SeqScan:

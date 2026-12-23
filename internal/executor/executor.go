@@ -457,7 +457,11 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 			left.Close()
 			return nil, err
 		}
-		return maybeInstrument(p, newSetOp(p, left, right), scope), nil
+		op := newSetOp(p, left, right)
+		if p.Prune != nil {
+			op.setPruning(&appendPruning{info: p.Prune})
+		}
+		return maybeInstrument(p, op, scope), nil
 	case *optimizer.RecursiveUnion:
 		anchor, err := buildNode(p.Anchor, deformBoundFull, scope)
 		if err != nil {

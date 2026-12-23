@@ -119,6 +119,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		// on their own line, as PG folds worker instrumentation into the
 		// node's (InstrAggNode) before ExplainNode runs (M0122-0021).
 		stats = aggregateWorkerInstrumentation(stats, ctx.GatherWorkerStats, timing)
+		shown := explainPruned(o.plan.Child, ctx, stats)
 
 		if opts.Format == parser.ExplainFormatJSON || opts.Format == parser.ExplainFormatXML || opts.Format == parser.ExplainFormatYAML {
 			// Upstream nests the plan tree under a top-level "Plan" key, with
@@ -127,7 +128,7 @@ func (o *explainOp) Open(ctx *Context) error {
 			// horizons.spec reads ...->0->'Plan'->'Heap Fetches', so the
 			// wrapper is load-bearing (design 0118-0102).
 			trackIOTiming := ctx.Activity != nil && ctx.Activity.TrackIOTiming(ctx.ProcNum)
-			root := map[string]any{"Plan": planToJSONWithStats(o.plan.Child, opts, stats, trackIOTiming, o.plan.RtableSize)}
+			root := map[string]any{"Plan": planToJSONWithStats(shown, opts, stats, trackIOTiming, o.plan.RtableSize)}
 			if opts.Buffers {
 				root["Planning"] = planningBufferUsageJSON(trackIOTiming)
 			}
@@ -144,7 +145,7 @@ func (o *explainOp) Open(ctx *Context) error {
 			return nil
 		}
 		var b strings.Builder
-		walkPlanAnalyze(&b, o.plan.Child, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(o.plan.Child, ctx))
+		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 		appendExplainSettingsRow(ctx, opts, &o.rows)
 		if summary {
 			o.rows = append(o.rows,
@@ -155,6 +156,10 @@ func (o *explainOp) Open(ctx *Context) error {
 		return nil
 	}
 
+	shown := o.plan.Child
+	if !opts.GenericPlan {
+		shown = explainPruned(shown, ctx, nil)
+	}
 	// Without ANALYZE, SUMMARY defaults to off and an explicit SUMMARY ON
 	// prints the planner's time alone (ExplainQuery: es->summary =
 	// summary_set ? summary : analyze; ExplainOnePlan, explain.c:624).
@@ -164,7 +169,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		// serialized plan tree, nested under a top-level "Plan" key
 		// inside the single-element array, matching upstream's
 		// `[ { "Plan": {root} } ]` shape (design 0118-0102).
-		root := map[string]any{"Plan": planToJSON(o.plan.Child, opts, o.plan.RtableSize)}
+		root := map[string]any{"Plan": planToJSON(shown, opts, o.plan.RtableSize)}
 		if opts.Buffers {
 			trackIOTiming := ctx.Activity != nil && ctx.Activity.TrackIOTiming(ctx.ProcNum)
 			root["Planning"] = planningBufferUsageJSON(trackIOTiming)
@@ -181,7 +186,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		return nil
 	}
 	var b strings.Builder
-	walkPlan(&b, o.plan.Child, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(o.plan.Child, ctx))
+	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
 	appendExplainSettingsRow(ctx, opts, &o.rows)
 	if plainSummary {
 		o.rows = append(o.rows,
@@ -642,6 +647,10 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 		emitNodeDetailLines(n, detailIndent, opts.Verbose, rows, attachedFilter, reg)
 	})
 	foreignExplainLines(n, detailIndent, opts.Verbose, rows, reg.names())
+
+	if so, ok := n.(*optimizer.SetOp); ok && so.SubplansRemoved > 0 {
+		*rows = append(*rows, Row{NewStringDatum(fmt.Sprintf("%sSubplans Removed: %d", detailIndent, so.SubplansRemoved))})
+	}
 
 	// The `CTE <name>` sections belong to the top plan node, before its
 	// InitPlans and children — upstream prints them from the top node's
@@ -8102,6 +8111,10 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 
 	wblocks.flush(rows, detailIndent)
 
+	if so, ok := n.(*optimizer.SetOp); ok && so.SubplansRemoved > 0 {
+		*rows = append(*rows, Row{NewStringDatum(fmt.Sprintf("%sSubplans Removed: %d", detailIndent, so.SubplansRemoved))})
+	}
+
 	// The CTE sections print with their instrumentation intact: every
 	// reference shares one body Node, so the section IS the subtree that
 	// ran (the later references replay from ctx.CTERowCache). M0125-0049.
@@ -8356,6 +8369,9 @@ func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanR
 		obj["Node Type"] = "SetOp"
 		obj["Strategy"] = "Hashed"
 		obj["Command"] = setOpCommandName(p)
+	}
+	if p, ok := n.(*optimizer.SetOp); ok && setOpRendersAsAppend(p) {
+		obj["Subplans Removed"] = p.SubplansRemoved
 	}
 	est := optimizer.EstimateRows(n)
 	// P0-04e: when a Filter wrapper collapsed above, the text walker

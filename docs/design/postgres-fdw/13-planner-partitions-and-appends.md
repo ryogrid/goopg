@@ -259,10 +259,15 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
   on which later aliases depend, counts only them, as PostgreSQL does not open pruned children. Planning must still lock and check privileges of the parent only.
 - **Multi-level.** `newPartScheme` returns nil for a sub-partitioned table. Replace by a tree of `partition.Desc`; pruning walks it, and the append stays flat.
   One `PartitionedRelPruneInfo` per level, as `make_partitionedrel_pruneinfo`.
-- **Run time.** `SetOp` gets `Prune *PartitionPruneInfo` (steps of both kinds, map from partition to member). `asyncAppendOp`, `setOp` and
-  the merge variant ask it for the valid members. `Subplans Removed: n` is printed for initial pruning, also by plain EXPLAIN of EXECUTE;
+- **Run time.** `SetOp` gets `Prune *PartitionPrune` (`optimizer/partprunerun.go`): the steps of both kinds, each with the levels of the
+  tree and a map from partition to member. It is attached to the finished plan, after the parameters of subplans are numbered, and reads the
+  clauses from the Filter above the Append and from its first member: quals, index keys, bitmap quals, conditions sent to a server.
+  So that the members have them, conditions with outer references and InitPlans now move into the members, as in PostgreSQL.
+  `setOp` and `asyncAppendOp` ask it for the valid members at each open: the initial steps again too, as a goopg plan is opened more than
+  once. An error in a value removes nothing; the scans, which evaluate the condition too, raise it or not.
+  `enable_partition_pruning` is also read then. `Subplans Removed: n` is printed for initial pruning, also by plain EXPLAIN of EXECUTE;
   if all are removed, the Append has no child in EXPLAIN (checked:
-  `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. The async variant computes `as_valid_asyncplans` (`classify_matching_subplans`), so that no request is sent to a removed member.
+  `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. No request is sent to a removed member.
 - **UPDATE, DELETE.** `optimizer/foreigntree.go:408-571` (`partitionExcluded`, `keyExcluded`) is an own small pruning for foreign targets only.
   It is replaced by the common function in both the local loops, where it runs at the start of the execution, and `planForeignMembers`; with bounds in the old form foreign members are no longer pruned either. This keeps the rule in one place until section 6.
 - `enable_partition_pruning` is declared (`utils/misc/defaults.go:1560`) but read nowhere. Add it to `PlannerSettings`, to the reader

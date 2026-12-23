@@ -27,7 +27,10 @@ func scanned(plan string) string {
 // partition_prune.sql. partition_prune.txt has a line for each: the table, the
 // condition, and from PostgreSQL 18.3 the partitions that are scanned and the
 // number and the hash of the rows. SELECT, UPDATE and DELETE must find these rows
-// with pruning and without.
+// with pruning and without. The conditions in partition_prune_run.txt have
+// parameters, whose types and values follow (plan_cache_mode was
+// force_generic_plan), and InitPlans; the partitions are those in the plan, not
+// removed from it.
 func TestPort_PartitionPruning(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a server")
@@ -41,22 +44,36 @@ func TestPort_PartitionPruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recorded, err := os.ReadFile("testdata/partition_prune.txt")
-	if err != nil {
-		t.Fatal(err)
-	}
 	n.SafePSQL("postgres", string(setup))
+	for _, file := range []string{"partition_prune.txt", "partition_prune_run.txt"} {
+		recorded, err := os.ReadFile("testdata/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkPruning(t, n, strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n"))
+	}
+}
 
+func checkPruning(t *testing.T, n *tapnode.Node, cases []string) {
 	const mark = "-- next"
 	var sql strings.Builder
 	sql.WriteString("SET timezone = 'America/New_York'; SET enable_indexscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 0;\n")
-	cases := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
 	const rows = "SELECT count(*), md5(string_agg(r, ',' ORDER BY r COLLATE \"C\")) FROM "
 	for i, c := range cases {
 		f := strings.Split(c, "\t")
+		run := func(explain, statement string) string { return explain + statement + ";\n" }
+		if len(f) > 4 {
+			types, values := "", ""
+			if f[4] != "" {
+				types, values = "("+f[4]+")", "("+f[5]+")"
+			}
+			run = func(explain, statement string) string {
+				return "PREPARE c" + types + " AS " + statement + ";\n" + explain + "EXECUTE c" + values + ";\nDEALLOCATE c;\n"
+			}
+		}
 		table, where := f[0], " WHERE "+f[1]
-		of := "(SELECT t::text AS r FROM " + table + " t" + where + ") s;\n"
-		sql.WriteString("EXPLAIN (COSTS OFF) SELECT * FROM " + table + where + ";\n\\echo " + mark + "\n" + rows + of)
+		of := "(SELECT t::text AS r FROM " + table + " t" + where + ") s"
+		sql.WriteString(run("EXPLAIN (COSTS OFF) ", "SELECT * FROM "+table+where) + "\\echo " + mark + "\n" + run("", rows+of))
 		change := "UPDATE " + table + " t SET b = b"
 		if i%2 == 0 {
 			change = "DELETE FROM " + table + " t"
@@ -64,9 +81,9 @@ func TestPort_PartitionPruning(t *testing.T) {
 		for _, setting := range []string{"on", "off"} {
 			sql.WriteString("SET enable_partition_pruning = " + setting + ";\n")
 			if setting == "off" {
-				sql.WriteString(rows + of)
+				sql.WriteString(run("", rows+of))
 			}
-			sql.WriteString("BEGIN; WITH s AS (" + change + where + " RETURNING t::text AS r) " + rows + "s; ROLLBACK;\n")
+			sql.WriteString("BEGIN;\n" + run("", "WITH s AS ("+change+where+" RETURNING t::text AS r) "+rows+"s") + "ROLLBACK;\n")
 		}
 		sql.WriteString("RESET enable_partition_pruning;\n\\echo " + mark + "\n")
 	}
@@ -79,10 +96,14 @@ func TestPort_PartitionPruning(t *testing.T) {
 		if got := scanned(out[2*i]); got != f[2] {
 			t.Errorf("%s WHERE %s: scans %s, PostgreSQL %s", f[0], f[1], got, f[2])
 		}
-		for at, got := range strings.Fields(out[2*i+1]) {
+		results := strings.Fields(out[2*i+1])
+		if len(results) != 4 {
+			t.Errorf("%s WHERE %s: %d results", f[0], f[1], len(results))
+		}
+		for at, got := range results {
 			if got != f[3] {
 				t.Errorf("%s WHERE %s: rows %s of %s, PostgreSQL has %s", f[0], f[1], got,
-					[]string{"SELECT", "a change", "SELECT without pruning", "a change without pruning"}[at], f[3])
+					[]string{"SELECT", "a change", "SELECT without pruning", "a change without pruning"}[at%4], f[3])
 			}
 		}
 	}

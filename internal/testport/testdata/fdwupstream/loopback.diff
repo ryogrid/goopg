@@ -4631,48 +4631,6 @@
 +   Output: a, b, c
     Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a < 2000))
  (3 rows)
-#### 4021 prune,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# EXECUTE async_pt_query (3000, 505);
-                                         QUERY PLAN                                        
- ------------------------------------------------------------------------------------------
-  Insert on public.result_tbl
-    ->  Append
--         Subplans Removed: 1
-          ->  Async Foreign Scan on public.async_p1 async_pt_1
-                Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
-                Filter: (async_pt_1.b === $2)
-                Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a < $1::integer))
-          ->  Async Foreign Scan on public.async_p2 async_pt_2
-                Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
-                Filter: (async_pt_2.b === $2)
-                Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((a < $1::integer))
--(11 rows)
-+         ->  Seq Scan on public.async_p3 async_pt_3
-+               Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
-+               Filter: ((async_pt_3.a < $1) AND (async_pt_3.b === $2))
-+(13 rows)
-#### 4028 prune,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# EXECUTE async_pt_query (2000, 505);
-                                         QUERY PLAN                                        
- ------------------------------------------------------------------------------------------
-  Insert on public.result_tbl
-    ->  Append
--         Subplans Removed: 2
-          ->  Async Foreign Scan on public.async_p1 async_pt_1
-                Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
-                Filter: (async_pt_1.b === $2)
-                Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((a < $1::integer))
--(7 rows)
-+         ->  Async Foreign Scan on public.async_p2 async_pt_2
-+               Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
-+               Filter: (async_pt_2.b === $2)
-+               Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((a < $1::integer))
-+         ->  Seq Scan on public.async_p3 async_pt_3
-+               Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
-+               Filter: ((async_pt_3.a < $1) AND (async_pt_3.b === $2))
-+(13 rows)
 #### 4051 join,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar';

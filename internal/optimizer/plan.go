@@ -3769,6 +3769,13 @@ type SetOp struct {
 	subpartRTIDs map[uint32]int32
 	// partitioned is what this chain scans if that is a partitioned table.
 	partitioned *partitionedRel
+	// Prune is set on the top link if members can be left out at run time.
+	Prune *PartitionPrune
+	// SubplansRemoved is, in the plan that EXPLAIN shows, the number of members
+	// that pruning has removed from the links up to here. removed are the sides
+	// of this one.
+	SubplansRemoved int
+	removed         [2]bool
 	// SubpartitionMerge marks the Merge Append of a sub-partitioned member
 	// under its parent's ordered Append. Its RTID names the intermediate
 	// partition (apprelids), but its Sort Key deparses through its first

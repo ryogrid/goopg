@@ -260,6 +260,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// bind that correlation to a PARAM_EXEC slot.
 	node = rewriteExistsToAny(node)
 	node = lowerSubPlanParams(node, &mustPlanState(cat).params)
+	attachPartitionPruning(node, cat)
 	// B-01c APPLYING half, slice (b): narrow the upper sites whose stamped
 	// input target the key-preservation gate passes (upper_narrow_apply.go).
 	//

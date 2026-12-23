@@ -2,6 +2,8 @@ package executor
 
 import (
 	"cmp"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -143,4 +145,71 @@ func pruneArrayElements(env partition.Env, e optimizer.Expr, elem string) (out [
 		out[i] = &optimizer.CastExpr{Operand: &optimizer.StringConst{Value: x.Text}, TargetType: elem, SourceType: optimizer.UnknownTypeName}
 	}
 	return out, nil
+}
+
+// appendPruning is PartitionPruneState: which members of an Append are read. nil
+// means all.
+type appendPruning struct {
+	info          *optimizer.PartitionPrune
+	initial, exec map[uint32]bool
+}
+
+// start is called each time the Append is opened, as the values can have changed
+// since. An error in one of them is left to the scans, which evaluate the
+// condition too.
+func (p *appendPruning) start(ctx *Context) {
+	p.initial, p.exec = nil, nil
+	if partitionPruningOn(ctx) {
+		p.initial, p.exec = p.info.Initial.Matching(ctx), p.info.Exec.Matching(ctx)
+	}
+}
+
+// excludes reports whether the member that scans the partition is not needed.
+func (p *appendPruning) excludes(partition uint32) bool {
+	return p != nil && partition != 0 && (p.initial != nil && !p.initial[partition] || p.exec != nil && !p.exec[partition])
+}
+
+func (o *setOp) setPruning(p *appendPruning) {
+	o.pruning = p
+	for i, side := range [2]Operator{o.left, o.right} {
+		if w, ok := side.(*instrumentedOp); ok {
+			side = w.inner
+		}
+		if link, ok := side.(*setOp); ok {
+			link.setPruning(p)
+			continue
+		}
+		o.tables[i] = optimizer.MemberTable([2]optimizer.Node{o.plan.Left, o.plan.Right}[i])
+	}
+}
+
+// explainPruned is the plan as EXPLAIN shows it: without the members that initial
+// pruning removes. What ANALYZE has recorded for nodes that are copied for that
+// is recorded for the copies too.
+func explainPruned(root optimizer.Node, ctx *Context, stats nodeStatsTable) optimizer.Node {
+	if !partitionPruningOn(ctx) {
+		return root
+	}
+	out, moved := optimizer.PruneInitially(root, ctx)
+	if moved == nil {
+		return root
+	}
+	carryOver(stats, moved)
+	carryOver(ctx.GatherWorkerStats, moved)
+	carryOver(ctx.SubPlanStats, moved)
+	carryOver(ctx.MemoizeStats, moved)
+	carryOver(ctx.MemoizeWorkerStats, moved)
+	carryOver(ctx.HashJoinStats, moved)
+	carryOver(ctx.GatherLaunched, moved)
+	carryOver(ctx.SortStats, moved)
+	carryOver(ctx.SortWorkerStats, moved)
+	return out
+}
+
+func carryOver[K comparable, V any, M ~map[K]V](m M, moved func(any) any) {
+	for _, old := range slices.Collect(maps.Keys(m)) {
+		if at, ok := moved(old).(K); ok && at != old {
+			m[at] = m[old]
+		}
+	}
 }

@@ -657,9 +657,13 @@ func pruneArgType(k *partition.Key, i int, e Expr) (from, to string, mutable, ok
 	}
 	t, known := ExprResultType(e)
 	if !known {
-		if p, isParam := e.(*ParamRef); isParam {
-			t = p.Type
-		} else {
+		switch x := e.(type) {
+		case *ParamRef:
+			t = x.Type
+		case *ExecParamRef:
+			t = x.Type
+		}
+		if t.Name == "" {
 			return "", "", false, false
 		}
 	}

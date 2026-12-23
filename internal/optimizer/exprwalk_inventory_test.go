@@ -387,6 +387,8 @@ var exprSwitchInventory = map[string]walkerRole{
 	"unnest.go:cloneExprLeaf":                    walkerPending, // 14 of 32 arms
 	"unnest.go:cloneExprReplacingOuter":          walkerPending, // 11 of 32 arms
 	"unnest.go:countSublinksInExpr":              nonRecursiveClassifier,
+	"appendrel_pushdown.go:appendRelConjunctMovable": nonRecursiveClassifier,
+	"appendrel_pushdown.go:replaceMemberColumns":     boundedQualSpine,
 	// deepVisitSublinkChildren descends through walkExprTreeDeep, which is a
 	// PLAN walker with no Expr switch of its own, so the census's mutual-
 	// recursion pass reports it non-recursive. It is a walker.
