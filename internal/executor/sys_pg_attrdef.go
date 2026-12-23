@@ -112,7 +112,7 @@ func PGAttrdefColumnsPG18() []catalog.Column {
 		{Name: "oid", Type: catalog.Type{Name: "oid"}, Ordinal: 0},
 		{Name: "adrelid", Type: catalog.Type{Name: "oid"}, Ordinal: 1},
 		{Name: "adnum", Type: catalog.Type{Name: "int2"}, Ordinal: 2},
-		{Name: "adbin", Type: catalog.Type{Name: "text"}, Ordinal: 3},
+		{Name: "adbin", Type: catalog.Type{Name: "pg_node_tree"}, Ordinal: 3},
 	}
 }
 

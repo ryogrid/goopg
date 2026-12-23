@@ -63,7 +63,7 @@ func PGStatisticExtColumnsPG18() []catalog.Column {
 		{Name: "stxkeys", Type: catalog.Type{Name: "int2vector"}, Ordinal: 5},
 		{Name: "stxstattarget", Type: catalog.Type{Name: "int2"}, Ordinal: 6},
 		{Name: "stxkind", Type: catalog.Type{Name: "char[]"}, Ordinal: 7},
-		{Name: "stxexprs", Type: catalog.Type{Name: "text"}, Ordinal: 8},
+		{Name: "stxexprs", Type: catalog.Type{Name: "pg_node_tree"}, Ordinal: 8},
 	}
 }
 

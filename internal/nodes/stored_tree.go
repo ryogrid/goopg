@@ -9,6 +9,11 @@ import (
 // written back as it was as long as it still holds: goopg cannot make every
 // tree itself, and PostgreSQL does not read goopg's text.
 
+// IsOutOfLine reports whether tree is not one but the pointer to it
+// (varatt_external): PostgreSQL moves long values to the catalog's TOAST table.
+// goopg does not follow it, and writes it back as it is.
+func IsOutOfLine(tree string) bool { return len(tree) == 18 && tree[0] == 0x01 && tree[1] == 18 }
+
 var (
 	storedVar   = regexp.MustCompile(`:varattno (-?\d+) :vartype (\d+) :vartypmod (-?\d+)`)
 	storedAttno = regexp.MustCompile(`:varattno(syn)? (\d+)`)

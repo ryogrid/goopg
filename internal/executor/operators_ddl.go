@@ -9474,6 +9474,10 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.String())}
 	}
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
+	}
+
 	switch catalog.TableRelkind(tbl) {
 	case "f", "v", "S":
 		return wrongRelkind(tbl, "cannot create index on relation \"%s\"")
@@ -10658,6 +10662,11 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 }
 
 func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
+	if tbl, ok := o.lookupTableWithSearch(s.Name); ok {
+		if err := checkForeignDroppedColumn(tbl); err != nil {
+			return err
+		}
+	}
 	// RangeVarCallbackForAlterRelation: ALTER FOREIGN TABLE takes nothing else,
 	// while ALTER TABLE takes foreign tables too.
 	if s.Foreign {
@@ -21485,6 +21494,9 @@ func tableHasExclusionConstraintIndex(ctx *Context, tbl *catalog.Table, dbOid ui
 // blocked PG-standby parse-analyze at `relation public.bench_log does not
 // exist` (M0106-0010 batched-36 loop 7 → loop 8).
 func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
+	}
 	// M0122-0007 4e follow-up 39: a connection on a distinct-dbOid database
 	// writes its user-table rows into that database's OWN pg_class /
 	// pg_attribute heap (base/<dbOid>/1259|1249, PG's per-database catalog
@@ -22156,6 +22168,9 @@ func syncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
 func resyncTableClassHeapRowForIndexSet(ctx *Context, tbl *catalog.Table) error {
 	if tbl == nil || !catalogHeapSyncAvailable(ctx) {
 		return nil
+	}
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
 	}
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
@@ -26722,6 +26737,9 @@ func columnByAttNum(tbl *catalog.Table, attNum int16) (catalog.Column, bool) {
 // postgres DB. A no-op when the catalog heap relfiles are absent (in-memory test
 // fixture). M0119-0004-ACLHEAP (attacl half).
 func (o *ddlOp) resyncAttrACLHeapRow(im *catalog.InMemory, tbl *catalog.Table, col catalog.Column, attNum int16) error {
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
+	}
 	ctx := o.ctx
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil

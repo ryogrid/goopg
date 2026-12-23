@@ -508,7 +508,7 @@ func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 				slog.Warn("default of a column cannot be read; new rows get NULL where it is not given",
 					"relation", tbl.QualifiedName(), "column", col.Name, "err", perr)
 			}
-			if strings.HasPrefix(ad.adbin, "{") {
+			if strings.HasPrefix(ad.adbin, "{") || nodes.IsOutOfLine(ad.adbin) {
 				col.StoredExpr = ad.adbin
 			}
 			break
@@ -945,7 +945,7 @@ func loadCheckConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 		named := make([]catalog.NamedCheckConstraint, 0, len(crs))
 		for _, cr := range crs {
 			stored := ""
-			if strings.HasPrefix(cr.expr, "{") {
+			if strings.HasPrefix(cr.expr, "{") || nodes.IsOutOfLine(cr.expr) {
 				stored, cr.expr = cr.expr, executor.StoredExprText(tbl, cr.expr)
 			}
 			checks = append(checks, cr.expr)
@@ -1275,33 +1275,57 @@ func rebuildAttrdefExpr(adbin string) (parser.Expr, error) {
 // by pgnodes.ReadRuleAction → RebuildViewQuery (the reload-time inverse of
 // ResolveViewQuery); SQL text keeps going through parser.Parse. canonical
 // reports which form was decoded so the caller can restore RuleIsCanonical. A
-// malformed value in either form returns ok=false so the caller degrades that
-// one view to a plain relation rather than failing startup.
-func rebuildViewFromEvAction(evAction string) (sel *parser.SelectStmt, canonical bool, ok bool) {
+// malformed value in either form is an error of that one view, which must not
+// fail startup.
+func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog.Table) (sel *parser.SelectStmt, canonical bool, err error) {
 	if strings.HasPrefix(evAction, "({") {
 		nlist, err := nodes.ReadRuleAction(evAction)
-		if err != nil || len(nlist) != 1 {
-			return nil, false, false
+		if err != nil {
+			return nil, false, err
+		}
+		if len(nlist) != 1 {
+			return nil, false, fmt.Errorf("%d queries", len(nlist))
 		}
 		q, qok := nlist[0].(*nodes.Query)
 		if !qok {
-			return nil, false, false
+			return nil, false, fmt.Errorf("not a query")
+		}
+		// The names in the tree are those of the time the view was made, and
+		// the aliases; the relation and the columns have their numbers.
+		var base *catalog.Table
+		if len(q.Rtable) == 1 && relation != nil {
+			if rte, ok := q.Rtable[0].(*nodes.RangeTblEntry); ok {
+				if base = relation(rte.Relid); base != nil {
+					names := make([]string, len(base.Columns))
+					for i, c := range base.Columns {
+						names[i] = c.Name
+					}
+					rte.Eref = &nodes.Alias{Aliasname: base.Name, Colnames: names}
+				}
+			}
 		}
 		s, err := nodes.RebuildViewQuery(q)
 		if err != nil {
-			return nil, false, false
+			return nil, false, err
 		}
-		return s, true, true
+		if base != nil && base.Schema != "" && base.Schema != "public" {
+			s.From[0].Schema = base.Schema
+			s.FromExprs[0].Base.Schema = base.Schema
+		}
+		return s, true, nil
 	}
 	stmts, perr := parser.Parse(evAction)
-	if perr != nil || len(stmts) != 1 {
-		return nil, false, false
+	if perr != nil {
+		return nil, false, perr
+	}
+	if len(stmts) != 1 {
+		return nil, false, fmt.Errorf("%d statements", len(stmts))
 	}
 	s, sok := stmts[0].(*parser.SelectStmt)
 	if !sok {
-		return nil, false, false
+		return nil, false, fmt.Errorf("not a query")
 	}
-	return s, false, true
+	return s, false, nil
 }
 
 // statExtRegistryRecovery is the catalog-side surface the pg_statistic_ext
@@ -1559,9 +1583,14 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 		if !ok || tbl == nil {
 			continue // view dropped since the row was written
 		}
-		sel, canonical, ok := rebuildViewFromEvAction(r.evAction)
-		if !ok {
-			continue // unparseable ev_action ⇒ leave the view as a plain relation
+		sel, canonical, err := rebuildViewFromEvAction(r.evAction, func(oid uint32) *catalog.Table {
+			t, _, _ := tableOfHeapRow(cat, oid, heapDBOid)
+			return t
+		})
+		if err != nil {
+			slog.Warn("the query of a view cannot be read; the view cannot be used", "view", tbl.QualifiedName(), "err", err)
+			tbl.UnreadableRule = err.Error()
+			continue
 		}
 		tbl.View = sel
 		tbl.ViewDef = r.evAction

@@ -18,6 +18,10 @@ import (
 func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 	ctx := o.ctx
 	name := tbl.Columns[drop].Name
+	rules, err := storedRulesOver(ctx, tbl, drop)
+	if err != nil {
+		return err
+	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if indexUsesColumn(idx, name) {
 			if err := o.dropTableIndex(idx); err != nil {
@@ -58,7 +62,10 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		sess.RecordSavepointUndo(func() { tbl.Columns = oldCols })
 	}
 	tbl.Columns = newCols
-	return o.renumberAttributes(tbl, drop)
+	if err := o.renumberAttributes(tbl, drop); err != nil {
+		return err
+	}
+	return rewriteStoredRules(ctx, rules)
 }
 
 // dropColumnDependents removes what has an automatic dependency on the column

@@ -822,6 +822,15 @@ type Table struct {
 	// matviews and every system/information_schema virtual relation.
 	RuleIsCanonical bool
 
+	// ForeignDroppedColumn marks a table with a column that a PostgreSQL server
+	// dropped (pg_attribute.attisdropped). Its rows still have the column, and
+	// the others keep their numbers; goopg has no such columns and would read
+	// and write every row wrongly, so it does not touch the table.
+	ForeignDroppedColumn bool
+	// UnreadableRule is why goopg cannot read the rule of this view, which a
+	// PostgreSQL server made: a query of the view fails with it.
+	UnreadableRule string
+
 	// ForeignServerName marks this table as a foreign table (`CREATE FOREIGN
 	// TABLE ... SERVER <name>`), giving it relkind='f'. Empty for an ordinary
 	// table. DU-002 slice 417.

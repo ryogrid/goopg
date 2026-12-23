@@ -55,24 +55,24 @@ func storedDefault(tree string) (parser.Expr, error) {
 	return nodes.Rebuild(n)
 }
 
-// storedIndexExprs is indexprs as PostgreSQL wrote it, if it still holds.
+// storedIndexExprs is indexprs for an index that PostgreSQL made.
 func storedIndexExprs(cat catalog.Catalog, idx *catalog.Index) (string, bool) {
 	if idx.StoredExprs == "" || idx.Table == nil {
 		return "", false
 	}
-	keys, err := ParseIndexExprsText(idx.StoredExprs, idx.Table)
+	now, _ := catalog.IndexExprsText(idx)
+	if keys, err := ParseIndexExprsText(idx.StoredExprs, idx.Table); err == nil && storedVarsMatch(cat, idx.Table, idx.StoredExprs) {
+		texts := make([]string, len(keys))
+		for i, k := range keys {
+			texts[i] = k.Text
+		}
+		if strings.Join(texts, ", ") == now {
+			return idx.StoredExprs, true
+		}
+	}
+	keys, err := ParseIndexExprsText(now, idx.Table)
 	if err != nil {
 		return "", false
-	}
-	texts := make([]string, len(keys))
-	for i, k := range keys {
-		texts[i] = k.Text
-	}
-	if now, _ := catalog.IndexExprsText(idx); strings.Join(texts, ", ") != now {
-		return "", false
-	}
-	if storedVarsMatch(cat, idx.Table, idx.StoredExprs) {
-		return idx.StoredExprs, true
 	}
 	exprs := make([]parser.Expr, len(keys))
 	for i, k := range keys {
@@ -81,8 +81,18 @@ func storedIndexExprs(cat catalog.Catalog, idx *catalog.Index) (string, bool) {
 	return encodeStored(cat, idx.Table, exprs)
 }
 
-// encodeStored makes new trees where a column of the stored ones has got another
-// type (ATPostAlterTypeCleanup).
+func encodeStoredText(cat catalog.Catalog, tbl *catalog.Table, text string) (string, bool) {
+	e, err := parser.ParseExpr(text)
+	if err != nil {
+		return "", false
+	}
+	tree, ok := encodeStored(cat, tbl, []parser.Expr{e})
+	return strings.TrimSuffix(strings.TrimPrefix(tree, "("), ")"), ok
+}
+
+// encodeStored makes new trees where the stored ones no longer hold: a column
+// has got another type (ATPostAlterTypeCleanup), or another name, which goopg's
+// text does not follow in every spelling.
 func encodeStored(cat catalog.Catalog, tbl *catalog.Table, exprs []parser.Expr) (string, bool) {
 	im, ok := underlyingInMemory(cat)
 	if !ok {
@@ -97,46 +107,29 @@ func encodeStored(cat catalog.Catalog, tbl *catalog.Table, exprs []parser.Expr) 
 // A CHECK that goopg adds to a table with such constraints becomes a tree as
 // well, if it can: one in text form makes PostgreSQL fail on all of them.
 func storedCheck(cat catalog.Catalog, tbl *catalog.Table, nc catalog.NamedCheckConstraint) string {
-	if nc.StoredExpr == "" && slices.ContainsFunc(tbl.NamedChecks, func(c catalog.NamedCheckConstraint) bool { return c.StoredExpr != "" }) {
-		e, err := parser.ParseExpr(nc.Expr)
-		if err != nil {
-			return ""
-		}
-		tree, _ := encodeStored(cat, tbl, []parser.Expr{e})
-		return strings.TrimSuffix(strings.TrimPrefix(tree, "("), ")")
-	}
-	if nc.StoredExpr == "" || StoredExprText(tbl, nc.StoredExpr) != nc.Expr {
-		return ""
-	}
-	if storedVarsMatch(cat, tbl, nc.StoredExpr) {
+	if storedTreeHolds(cat, tbl, nc.StoredExpr, nc.Expr) {
 		return nc.StoredExpr
 	}
-	e, _, err := nodes.DecodeTableQual(nc.StoredExpr, attributeNames(tbl))
-	if err != nil {
+	if !slices.ContainsFunc(tbl.NamedChecks, func(c catalog.NamedCheckConstraint) bool { return c.StoredExpr != "" }) {
 		return ""
 	}
-	tree, _ := encodeStored(cat, tbl, []parser.Expr{e})
-	return strings.TrimSuffix(strings.TrimPrefix(tree, "("), ")")
+	tree, _ := encodeStoredText(cat, tbl, nc.Expr)
+	return tree
 }
 
-// storedIndexPredicate is indpred as PostgreSQL wrote it, if it still holds.
+// storedIndexPredicate is indpred for an index that PostgreSQL made.
 func storedIndexPredicate(cat catalog.Catalog, idx *catalog.Index) (string, bool) {
 	if idx.StoredPredicate == "" || idx.Table == nil {
 		return "", false
 	}
-	text := idx.StoredPredicate
-	e, _, err := nodes.DecodeTableQual(text, attributeNames(idx.Table))
-	if err == nil {
-		text = defaultExprToSQL(e)
+	e, _, err := nodes.DecodeTableQual(idx.StoredPredicate, attributeNames(idx.Table))
+	if err != nil {
+		return idx.StoredPredicate, idx.PredicateString == idx.StoredPredicate
 	}
-	if text != idx.PredicateString {
-		return "", false
-	}
-	if err != nil || storedVarsMatch(cat, idx.Table, idx.StoredPredicate) {
+	if defaultExprToSQL(e) == idx.PredicateString && storedVarsMatch(cat, idx.Table, idx.StoredPredicate) {
 		return idx.StoredPredicate, true
 	}
-	tree, ok := encodeStored(cat, idx.Table, []parser.Expr{e})
-	return strings.TrimSuffix(strings.TrimPrefix(tree, "("), ")"), ok
+	return encodeStoredText(cat, idx.Table, idx.PredicateString)
 }
 
 // SetStoredIndexExprs gives idx, read from a pg_index row, the predicate and the
@@ -167,15 +160,17 @@ func StatisticsExprTexts(tbl *catalog.Table, tree string) ([]string, error) {
 	return out, nil
 }
 
-// storedStatisticsExprs is stxexprs as PostgreSQL wrote it, if it still holds.
+// storedStatisticsExprs is stxexprs for an object that PostgreSQL made.
 func storedStatisticsExprs(cat catalog.Catalog, tbl *catalog.Table, obj *catalog.StatisticsObject) (string, bool) {
 	texts, err := StatisticsExprTexts(tbl, obj.StoredExprs)
-	if err != nil || storedVarsMatch(cat, tbl, obj.StoredExprs) {
-		return obj.StoredExprs, slices.Equal(texts, obj.Exprs)
+	if slices.Equal(texts, obj.Exprs) && (err != nil || storedVarsMatch(cat, tbl, obj.StoredExprs)) {
+		return obj.StoredExprs, true
 	}
-	exprs, err := nodes.DecodeKeyExprs(obj.StoredExprs, attributeNames(tbl))
-	if err != nil || !slices.Equal(texts, obj.Exprs) {
-		return "", false
+	exprs := make([]parser.Expr, len(obj.Exprs))
+	for i, text := range obj.Exprs {
+		if exprs[i], err = parser.ParseExpr(text); err != nil {
+			return "", false
+		}
 	}
 	return encodeStored(cat, tbl, exprs)
 }

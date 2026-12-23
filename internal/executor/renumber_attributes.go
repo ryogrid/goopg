@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -105,7 +104,7 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 		stampStatisticExtDataRows(ctx, st.OID, ctx.Tx.XID)
 	}
 	for _, t := range im.AllTables(dbOid) {
-		if t == tbl {
+		if t.OID == tbl.OID {
 			continue
 		}
 		for _, fk := range t.ForeignKeys {
@@ -133,7 +132,7 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 	if err := o.renumberOwnedSequences(tbl, drop); err != nil {
 		return err
 	}
-	return o.renumberViewRules(im, tbl)
+	return nil
 }
 
 // removeColumnFromStatistics takes the column out of the planner statistics
@@ -199,35 +198,6 @@ func (o *ddlOp) renumberOwnedSequences(tbl *catalog.Table, drop int) error {
 	}
 	if written {
 		mirrorDependCatalogFiles(o.ctx)
-	}
-	return nil
-}
-
-// renumberViewRules writes the rules of the views over tbl again that are
-// stored as query trees: their Vars hold column numbers.
-func (o *ddlOp) renumberViewRules(im *catalog.InMemory, tbl *catalog.Table) error {
-	ctx := o.ctx
-	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	for _, name := range viewsDependingOnTable(im, parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, dbOid) {
-		view, ok := im.LookupTable(name, dbOid)
-		if !ok || !view.RuleIsCanonical {
-			continue
-		}
-		action, canonical := canonicalViewEvAction(ctx, view, view.ViewDef)
-		if !canonical {
-			continue // it uses the dropped column
-		}
-		if strings.HasPrefix(view.ViewDef, "({") {
-			old := view.ViewDef
-			recordCatalogUndo(ctx, func() { view.ViewDef = old })
-			view.ViewDef = action
-		}
-		for _, db := range tableCatalogDBOids(ctx) {
-			stampViewRewriteRows(ctx, db, view.OID, ctx.Tx.XID)
-		}
-		if err := writeViewRewriteRow(ctx, view, action); err != nil {
-			return err
-		}
 	}
 	return nil
 }

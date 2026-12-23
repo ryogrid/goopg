@@ -4275,8 +4275,12 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		return nil // no attributes — can't reconstruct columns
 	}
 	attrByRelOID := map[uint32][]catalog.PGAttributeRow{}
+	hasDropped := map[uint32]bool{}
 	for _, r := range attrRows2 {
 		row := r.(catalog.PGAttributeRow)
+		if row.AttIsDropped && row.AttNum > 0 {
+			hasDropped[row.AttRelID] = true
+		}
 		if !row.AttIsDropped && row.AttRelID >= catalog.FirstUserOID && row.AttNum > 0 {
 			attrByRelOID[row.AttRelID] = append(attrByRelOID[row.AttRelID], row)
 		}
@@ -4342,6 +4346,8 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			Name:    tr.RelName,
 			Columns: cols,
 			OID:     tr.OID,
+
+			ForeignDroppedColumn: hasDropped[tr.OID],
 			// M0125-0043: the sibling of the CREATE-TABLE site in
 			// internal/executor/operators_ddl.go — this used to reload
 			// `SmallDimension` from the literal relation names "region" /
