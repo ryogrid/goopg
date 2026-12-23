@@ -16,9 +16,9 @@ import (
 // casts and literals with PostgreSQL's (testdata/consteval.out). To make the
 // fixture and foldable.tsv anew:
 //
-//	cd internal/contrib/postgresfdw/rexpr/testdata
+//	cd internal/rexpr/testdata
 //	psql -XqAt -f consteval.sql >/tmp/consteval.full
-//	CONSTEVAL_FULL=/tmp/consteval.full go test ./internal/contrib/postgresfdw/rexpr -run Foldable
+//	CONSTEVAL_FULL=/tmp/consteval.full go test ./internal/rexpr -run Foldable
 func TestFoldableFunctions(t *testing.T) {
 	file, full := "testdata/consteval.out", os.Getenv("CONSTEVAL_FULL")
 	if full != "" {

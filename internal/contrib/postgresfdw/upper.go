@@ -3,8 +3,8 @@ package postgresfdw
 import (
 	"slices"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the parts of postgres_fdw.c that push grouping, the last sort and

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // collateState is FDWCollateState: how far a collation can be traced to a

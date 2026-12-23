@@ -367,7 +367,7 @@ probably follows from §2.8, the second is part of P16-10. What remains then is 
 585 and 607 are not ties: goopg does not reduce `FULL` and `LEFT` below `RIGHT`. §3 removes them. In 1383 and 1473 a semijoin lies in the nullable side of an outer join. The local plan has PostgreSQL's shape, but the join of the two parts is not offered to the wrapper. The likely reason is that the nullable side reaches the search as one finished input; P16-7 has to confirm this.
 
 **What the server can group.** `groupForeign` (`foreignupper.go:310`) offers finished plan nodes to `GetForeignGroupingPaths`. PostgreSQL calls `GetForeignUpperPaths(root, stage, input_rel, output_rel, extra)` for each upper relation; a partitionwise child grouping needs it per child. Replace the two calls by one with the stage; the
-relations exist (`upperRels`). Together with P17's partitionwise aggregation. In the wrapper (`contrib/postgresfdw/rexpr/resolve.go`):
+relations exist (`upperRels`). Together with P17's partitionwise aggregation. In the wrapper (`rexpr/resolve.go`):
 
 - `aggregate()` :1172 refuses hypothetical-set aggregates and more than one direct argument. Resolve the direct arguments, then the sort columns; for kind `h` unify each direct argument with its sort column as `ParseFuncOrColumn` does (`unify_hypothetical_args`, parse_func.c). Deparse writes them correctly already. (929, 934)
 - the direct argument of `percentile_cont` needs the implicit cast to float8, which `functionArguments` adds. (929)

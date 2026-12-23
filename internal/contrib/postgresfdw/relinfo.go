@@ -4,7 +4,7 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // System columns (sysattr.h).
