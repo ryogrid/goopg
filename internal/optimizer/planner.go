@@ -775,7 +775,7 @@ type rangeBinding struct {
 	// M0097-0003.
 	blockOriginalName bool
 	// usingHidden lists column names that are hidden from unqualified lookup
-	// because they were supplied in a JOIN USING clause and the left table's
+	// because they were supplied in a JOIN USING clause and the other side's
 	// column is the canonical reference. Prevents "column is ambiguous" errors
 	// when both join sides have the same column name. M0097-0003.
 	usingHidden []string
@@ -5028,11 +5028,18 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// while rightCtx (above) retains full access for the join predicate.
 		mergedBindings := make([]rangeBinding, 0, len(leftCtx.bindings)+len(rightBindings))
 		mergedBindings = append(mergedBindings, leftCtx.bindings...)
-		for _, b := range rightBindings {
-			if len(usingCols) > 0 {
-				b.usingHidden = append([]string(nil), usingCols...)
+		mergedBindings = append(mergedBindings, rightBindings...)
+		if len(usingCols) > 0 {
+			// buildMergedJoinVar (parse_clause.c): the merged column is the
+			// right side's for a RIGHT JOIN and the left side's otherwise.
+			// (For FULL the executor puts COALESCE there.)
+			hide := mergedBindings[len(leftCtx.bindings):]
+			if j.Type == parser.JoinRight {
+				hide = mergedBindings[:len(leftCtx.bindings)]
 			}
-			mergedBindings = append(mergedBindings, b)
+			for i := range hide {
+				hide[i].usingHidden = append(slices.Clip(hide[i].usingHidden), usingCols...)
+			}
 		}
 		mergedSchema := appendSchema(leftCtx.schema, rightNode.Output())
 		mergedCtx := newResolveContext(mergedBindings, mergedSchema, ps)
@@ -5153,12 +5160,11 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		if joinType == JoinTypeFull && len(usingCols) > 0 {
 			leftW := len(leftCtx.schema)
 			for _, uc := range usingCols {
-				// Find left-side column index (first matching name).
+				// The left side's column that the bare name means.
 				leftIdx := -1
-				for i, sc := range leftCtx.schema {
-					if strings.EqualFold(sc.Name, uc) {
-						leftIdx = i
-						break
+				if l, err := resolveColumnRef(&parser.ColumnRef{Column: uc}, leftCtx); err == nil {
+					if cr, ok := l.(*ColumnRef); ok {
+						leftIdx = cr.Index
 					}
 				}
 				// Find right-side column index (relative to merged schema).
@@ -17728,10 +17734,11 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 		for i, c := range b.table.Columns {
 			// For an unqualified `SELECT *` over a JOIN USING / NATURAL
 			// join, the right-side copy of each merged column is hidden:
-			// PostgreSQL emits the join column once (from the left side),
+			// PostgreSQL emits the join column once (from the left side,
+			// for a RIGHT JOIN from the right one),
 			// so the output is `using-cols, left-rest, right-rest`. The
-			// right binding carries usingHidden (set in planFromItem); the
-			// left binding does not, so its copy survives. Without this
+			// binding of the other side carries usingHidden (set in
+			// planFromItem). Without this
 			// skip, `SELECT * FROM t1 JOIN t2 USING (id)` wrongly produced
 			// a duplicate `id` column (`id|t|id|t` vs PG's `id|t|t`).
 			// M0097-0036.
@@ -17758,7 +17765,7 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 	// USING column is not the first column of the left table.
 	//
 	// Example: t1(a,b,c) JOIN t2(a,b) USING (b) → must output "b | a | c | a"
-	// not "a | b | c | a". Collect USING names from any right-binding's
+	// not "a | b | c | a". Collect USING names from any binding's
 	// usingHidden list, then move those columns to the front.
 	if !qualified {
 		usingSet := make(map[string]bool)
@@ -21426,8 +21433,8 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			if !strings.EqualFold(c.Name, x.Column) {
 				continue
 			}
-			// Skip USING-hidden columns (right side of JOIN USING):
-			// the left table's column is the canonical one. M0097-0003.
+			// Skip USING-hidden columns: the other side's column is the
+			// canonical one. M0097-0003.
 			hidden := false
 			for _, uh := range b.usingHidden {
 				if strings.EqualFold(uh, c.Name) {

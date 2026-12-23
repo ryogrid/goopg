@@ -622,7 +622,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			nullable |= lk.nullable
 		}
 		for _, c := range predConjuncts {
-			rs, attributable := relidsOfExpr(c, spans)
+			rs, attributable := relidsWithSublinks(c, spans)
 			// Unattributable is DELAYED, not distributed: a conjunct whose
 			// relids the seam cannot see exactly is one it cannot prove does
 			// not reach a nullable side. Holding it above is always correct
@@ -660,7 +660,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	for _, q := range onQuals {
 		for _, c := range splitAnd(q.pred) {
 			if q.belowNullable != 0 {
-				rs, attributable := relidsOfExpr(c, spans)
+				rs, attributable := relidsWithSublinks(c, spans)
 				if !attributable || relsOverlap(rs, q.belowNullable) {
 					traceSeamDecline("inner-on-qual-above-outer", nrels, nprefix)
 					return node, pred, false
@@ -1756,6 +1756,24 @@ func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, 
 		}
 	}
 	return true
+}
+
+// relidsWithSublinks is relidsOfExpr with the relations that sublinks in e read
+// as outer references: pull_varnos counts them, since they are arguments of the
+// SubPlan. A condition may not go below an outer join that makes them NULL.
+func relidsWithSublinks(e Expr, spans []leafSpan) (RelSet, bool) {
+	rs, ok := relidsOfExpr(e, spans)
+	if !ok {
+		return 0, false
+	}
+	walkExprTreeDeep(e, 0, func(x Expr, depth int) {
+		if o, isOuter := x.(*OuterColumnRef); isOuter && depth > 0 && o.Level == depth {
+			r, good := relidsOfExpr(&ColumnRef{Index: o.Index}, spans)
+			ok = ok && good
+			rs |= r
+		}
+	})
+	return rs, ok
 }
 
 // searchConsumes reports whether the join search placed `c` somewhere in the

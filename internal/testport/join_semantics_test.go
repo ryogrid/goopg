@@ -79,7 +79,7 @@ var joinSemanticsQueries = []struct {
 	// Outer references of a sublink are columns of the clause.
 	{"2.1", true, "SELECT r1.*, r2.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.b=r2.a AND (SELECT count(*) FROM t2 r3 WHERE r3.d<r2.d) <> r1.b"},
 	{"2.1", true, "SELECT r1.*, r2.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.b=r2.a AND (SELECT r2.d) + r1.b = 3"},
-	{"2.1", true, "SELECT 3 FROM t3 r1 LEFT JOIN t1 r3 ON r1.a<>r3.a WHERE r1.e=(SELECT count(*) FROM t4 r5 WHERE 1<>r3.c)"},
+	{"2.1", false, "SELECT 3 FROM t3 r1 LEFT JOIN t1 r3 ON r1.a<>r3.a WHERE r1.e=(SELECT count(*) FROM t4 r5 WHERE 1<>r3.c)"},
 	{"2.1", true, "SELECT 1 FROM t2 r1 LEFT JOIN t3 r2 ON r1.a < ANY (SELECT 1 FROM t1 r6 JOIN t3 r7 ON true WHERE r7.a=r2.e)"},
 
 	// References below nodes that walkExprTree did not visit.
@@ -130,10 +130,31 @@ var joinSemanticsQueries = []struct {
 	{"2.5", true, "SELECT r1.a, r3.a FROM t3 r1 JOIN t3 r2 ON r1.a=r2.a FULL JOIN t4 r3 ON r1.e=r3.a"},
 
 	// RIGHT JOIN first in a chain.
-	{"2.6", true, "SELECT id FROM f1 RIGHT JOIN f2 USING (id) LEFT JOIN f3 USING (id) WHERE id=3"},
-	{"2.6", true, "SELECT 1 FROM t4 r1 RIGHT JOIN t1 r2 ON true LEFT JOIN t0 r3 ON r1.a<r3.b WHERE r1.a<>1"},
-	{"2.6", true, "SELECT * FROM f1 RIGHT JOIN f2 USING (id) JOIN f3 USING (id)"},
+	{"2.6", false, "SELECT id FROM f1 RIGHT JOIN f2 USING (id) LEFT JOIN f3 USING (id) WHERE id=3"},
+	{"2.6", false, "SELECT 1 FROM t4 r1 RIGHT JOIN t1 r2 ON true LEFT JOIN t0 r3 ON r1.a<r3.b WHERE r1.a<>1"},
+	{"2.6", false, "SELECT * FROM f1 RIGHT JOIN f2 USING (id) JOIN f3 USING (id)"},
 	{"2.6", false, "SELECT r1.*, r2.*, r3.* FROM t4 r1 RIGHT JOIN t1 r2 ON r1.a=r2.a JOIN t3 r3 ON r3.a=r1.b"},
+	{"2.6", false, "RESET ALL; EXPLAIN (COSTS OFF) SELECT r1.a, r2.a, r3.a FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a JOIN t3 r3 ON r3.a=r2.a"},
+	{"2.6", false, "SELECT r1.a FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a WHERE EXISTS (SELECT 1 FROM t3 r3 WHERE r3.a=r1.a) OR EXISTS (SELECT 1 FROM t4 r4 WHERE r4.a=r1.a)"},
+	{"2.6", false, "SELECT r1.a FROM t2 r2 LEFT JOIN t1 r1 ON r1.a=r2.a WHERE EXISTS (SELECT 1 FROM t3 r3 WHERE r3.a=r1.a) OR EXISTS (SELECT 1 FROM t4 r4 WHERE r4.a=r1.a)"},
+	// The merged column of a RIGHT JOIN is the right side's.
+	{"2.6", false, "SELECT * FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a WHERE r1.a IS NULL"},
+	{"2.6", false, "SELECT * FROM f1 RIGHT JOIN f2 USING (id) WHERE f1.id IS NULL"},
+	{"2.6", false, "SELECT * FROM f1 RIGHT JOIN f2 USING (id) LEFT JOIN f3 USING (id) WHERE f1.id IS NULL"},
+	{"2.6", false, "SELECT * FROM f1 FULL JOIN f2 USING (id) LEFT JOIN f3 USING (id) WHERE f2.id=3"},
+	{"2.6", false, "SELECT r1.a, r2.a FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a"},
+	{"2.6", false, "SELECT r1.a, r2.a FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a WHERE r1.b>0"},
+	{"2.6", false, "SELECT r1.a, r2.a, r3.a FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a JOIN t3 r3 ON r3.a=r2.a"},
+	{"2.6", false, "SELECT r1.a, r2.a, r3.a FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a RIGHT JOIN t3 r3 ON r3.a=r1.a"},
+	{"2.6", false, "SELECT * FROM f1 RIGHT JOIN f2 USING (id) JOIN f3 USING (id)"},
+	{"2.6", false, "SELECT id FROM f1 RIGHT JOIN f2 USING (id) WHERE id=3"},
+	{"2.6", false, "SELECT * FROM f1 NATURAL RIGHT JOIN f2"},
+	{"2.6", false, "SELECT * FROM f1 JOIN f2 USING (id) RIGHT JOIN f3 USING (id)"},
+	{"2.6", false, "SELECT * FROM f1 LEFT JOIN f2 USING (id) RIGHT JOIN f3 USING (id) ORDER BY id"},
+	{"2.6", false, "SELECT id, count(*) FROM f1 RIGHT JOIN f2 USING (id) GROUP BY id HAVING id > 1 ORDER BY id"},
+	{"2.6", false, "SELECT id FROM f1 RIGHT JOIN f2 USING (id) FULL JOIN f3 USING (id)"},
+	{"2.6", false, "SELECT * FROM f1 RIGHT JOIN f2 USING (id) RIGHT JOIN f3 USING (id) WHERE f1.id IS NULL"},
+	{"2.6", false, "SELECT * FROM (SELECT * FROM f1 RIGHT JOIN f2 USING (id)) s WHERE id=3"},
 
 	// A volatile clause is evaluated once for each pair, never as a key.
 	{"2.7", false, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x JOIN l1 y ON x.a = y.a + nextval('sq')*0; SELECT last_value FROM sq"},

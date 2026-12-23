@@ -166,6 +166,10 @@ inner group; if only an outer link remains, do not remove the join until §3 all
 sides of later links) is not adjusted. `keepWrittenSides` (:219) corrects it, behind `hasForeignTable`. Trial: without that gate the second query is right.
 Change: remove the gate now; with §3 the exchange is a swap of `Left` and `Right` in the tree and `keepWrittenSides` goes away.
 
+**Done**, with two corrections that it needed. The merged column of a RIGHT JOIN was the left side's, NULL for a row without a match; it is the right side's now (`buildMergedJoinVar`), and the exchange had hidden that. And the
+test whether a WHERE condition may go below an outer join did not see what a correlated sublink in it reads (`relidsWithSublinks`, a part of §2.1); a RIGHT JOIN had avoided this only because it was planned outside the search.
+A RIGHT JOIN that is first in its chain now takes part in the search and gets PostgreSQL's plan (`Hash Left Join`, further joins below it) where it was a `Merge Right Join` without a sort node.
+
 ### 2.7 Volatile hash keys
 
 `t1 r1 JOIN t2 r2 ON r1.a = random()*r2.b` is planned with the condition as `Hash Cond` **and** as `Join Filter`: it is computed twice with two values, and a pair must pass
