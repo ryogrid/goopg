@@ -68,7 +68,7 @@ func partitionConjunctsForJoinPlanning(
 	conjuncts []Expr,
 	spans []leafSpan,
 ) (joinConjuncts []Expr, locals relationLocalFilters) {
-	return partitionConjunctsForJoinPlanningScoped(conjuncts, spans, false)
+	return partitionConjunctsForJoinPlanningScoped(conjuncts, spans, false, len(spans))
 }
 
 // partitionConjunctsForJoinPlanningScoped is partitionConjunctsForJoinPlanning
@@ -79,6 +79,7 @@ func partitionConjunctsForJoinPlanningScoped(
 	conjuncts []Expr,
 	spans []leafSpan,
 	scalarBody bool,
+	pulledFrom int,
 ) (joinConjuncts []Expr, locals relationLocalFilters) {
 	locals = relationLocalFilters{byBinding: make(map[int][]Expr)}
 	for _, c := range conjuncts {
@@ -99,7 +100,10 @@ func partitionConjunctsForJoinPlanningScoped(
 		// top qual holder, and a qual sunk to a leaf under the body's join
 		// is invisible to them (TPC-DS Q35 lost its hashed ANY to a
 		// per-row SubPlan) — ledgered.
-		if !conjunctLocalEligibility(c, len(spans) == 1 || scalarBody) {
+		//
+		// From pulledFrom on, the leaves are those of pulled up sublinks. Their
+		// columns end at the semi join, so there is no other place for the clause.
+		if !conjunctLocalEligibility(c, len(spans) == 1 || scalarBody || tableForCol(c, spans) >= pulledFrom) {
 			if b := correlatedScalarSublinkLeaf(c, spans); b >= 0 {
 				locals.byBinding[b] = append(locals.byBinding[b], c)
 				continue
@@ -430,10 +434,8 @@ func conjunctLocalEligibility(e Expr, admitOuterRefs bool) bool {
 // — `x IN (SELECT …)`, `x op ANY (SELECT …)` — which PG does not keep as a
 // restriction at all: pull_up_sublinks_qual_recurse converts a top-level
 // ANY_SUBLINK into a semi join (convert_ANY_sublink_to_join,
-// prepjointree.c:665, subselect.c:1333), correlated or not. goopg's
-// stand-ins for that conversion are the jointree ANY pull-up and, for the
-// shapes it declines (a CTE or grouped body — TPC-DS Q95, TPC-H Q18), the
-// legacy unnest; both consume the conjunct from the join residual, so it
+// prepjointree.c:665, subselect.c:1333), correlated or not. The jointree
+// ANY pull-up consumes the conjunct from the join residual, so it
 // must stay there (M0146-0002e: admitting Q95's two `IN (… ws_wh)` as leaf
 // filters bypassed the semi join and ran both SubPlans in every parallel
 // worker — an SF1 timeout). `NOT IN` (Negated, `<> ALL`) and `op ALL` are

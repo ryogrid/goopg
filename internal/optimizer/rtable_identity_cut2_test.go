@@ -177,8 +177,7 @@ func cut2AssertAllNonzeroDistinct(t *testing.T, node Node) {
 // SourceTableIdx counter they shared one, which is the collision the
 // M0125-0039 cols guard degrades on.
 //
-// The count(*) aggregate keeps the shape a SubPlan (canUnnestSubquery
-// rejects the star spelling), so the inner scan is genuinely nested.
+// The count(*) aggregate keeps the shape a SubPlan, so the inner scan is genuinely nested.
 func TestRTIDDistinctAcrossCorrelatedSublink(t *testing.T) {
 	c := cut2Fixture(t)
 	node, err := Plan(parseOne(t, `SELECT c1.id FROM ctr c1 WHERE c1.id > (SELECT count(*) FROM ctr c2 WHERE c2.st = c1.st)`), c)

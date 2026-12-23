@@ -103,7 +103,7 @@ func TestBodyQualsAdmitSublinks(t *testing.T) {
 // UnknownEqFalse the two-valued licence PG stamps as unknownEqFalse.
 func TestJointreePullupKeepsNestedExists(t *testing.T) {
 	cat := jtpCatalog(t)
-	delete(sublinkRouteCounts, spineRoutePosthoc)
+	delete(sublinkRouteCounts, spineRouteKept)
 	delete(sublinkRouteCounts, spineRouteJointree)
 	// j=jtp_i.j, k=jtp_o.k, v=jtp_i.v; inside c: w=j is parent-scope,
 	// j2=k is emitting-scope — the two-scope correlation the whole

@@ -37,14 +37,10 @@ func hashFixture(t *testing.T) (*Context, func()) {
 	return ctx, cleanup
 }
 
-// runBothHashPaths runs sql with the hashed probe on and off (unnesting
-// suppressed both times) and asserts the row sets are identical.
+// runBothHashPaths runs sql with the hashed probe on and off and asserts the row sets are identical.
 // Returns the hashed-path rows.
 func runBothHashPaths(t *testing.T, ctx *Context, sql string) []Row {
 	t.Helper()
-	optimizer.SetSubqueryUnnestEnabled(false)
-	defer optimizer.SetSubqueryUnnestEnabled(true)
-
 	hashedSubPlanForceLinear.Store(false)
 	defer hashedSubPlanForceLinear.Store(false) // package default
 	hashed := runQuery(t, ctx, sql)
@@ -110,14 +106,11 @@ func TestHashedInProbeActuallyFires(t *testing.T) {
 	ctx, cleanup := hashFixture(t)
 	defer cleanup()
 
-	optimizer.SetSubqueryUnnestEnabled(false)
-	defer optimizer.SetSubqueryUnnestEnabled(true)
 	hashedSubPlanForceLinear.Store(false)
 
 	// The IN sits under an OR, where no pipeline can pull it up. That is
 	// the shape PG 18.3 itself runs as `(hashed SubPlan 1)`. A top-level IN
-	// is pulled up into a semi join by PG and by the jointree pipeline,
-	// which does not consult the legacy unnest switch above (M0145-0030).
+	// is pulled up into a semi join.
 	got := runQuery(t, ctx, "SELECT a FROM ht1 WHERE b IN (SELECT b FROM ht2) OR a < 0 ORDER BY a")
 	if len(got) != 1 {
 		t.Fatalf("got %d rows, want 1 (a=1; PG 18.3's answer)", len(got))
@@ -171,17 +164,9 @@ func TestScopedCacheDepthConsistency(t *testing.T) {
 	ctx, cleanup := hashFixture(t)
 	defer cleanup()
 
-	optimizer.SetSubqueryUnnestEnabled(false)
-	defer optimizer.SetSubqueryUnnestEnabled(true)
-
 	// One statement, TWO scoped non-correlated sublinks (IN + EXISTS):
 	// they share the scoped store and previously ping-pong-cleared it.
-	// The IN sits under an OR so it stays a SubPlan on the jointree
-	// pipeline, whose ANY pull-up (PG's convert_ANY_sublink_to_join) turns a
-	// bare top-level IN into a semi join regardless of the legacy unnest
-	// knob — see TestHashedInProbeActuallyFires. Until M0145-0008e the seam
-	// declined this statement (residual-hits-pad) and kept the bare IN as a
-	// SubPlan by accident. The OR arm is true for every row, so all three
+	// The IN sits under an OR so it stays a SubPlan. The OR arm is true for every row, so all three
 	// ht1 rows reach both sublinks (the EXISTS may be evaluated above the
 	// IN's filter).
 	//

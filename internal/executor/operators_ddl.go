@@ -6743,6 +6743,37 @@ func ctasColumnTypmod(t catalog.Type) []int64 {
 	return append([]int64(nil), t.Args...)
 }
 
+// checkAttributeNamesTypes is CheckAttributeNamesTypes (heap.c) for columns that
+// a query has given.
+func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
+	for _, c := range cols {
+		if !view && isSystemColumn(c.Name) {
+			return &ExecError{Code: "42701", Message: fmt.Sprintf("column name \"%s\" conflicts with a system column name", c.Name)}
+		}
+	}
+	if name := duplicateColumn(cols); name != "" {
+		return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
+	}
+	for _, c := range cols {
+		if strings.EqualFold(c.Type.Name, "record") {
+			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, map[bool]string{false: "record", true: "record[]"}[c.Type.IsArray])}
+		}
+	}
+	return nil
+}
+
+// duplicateColumn is a name that two of cols have, or "".
+func duplicateColumn(cols []catalog.Column) string {
+	seen := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		if seen[c.Name] {
+			return c.Name
+		}
+		seen[c.Name] = true
+	}
+	return ""
+}
+
 func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	// ON COMMIT is only valid on temporary tables (DefineRelation guard,
 	// tablecmds.c:799-803). execCreateTable normally runs this before
@@ -6815,18 +6846,8 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray},
 		}
 	}
-	// M0134-0002 C8: PG validates CTAS column names — both the SELECT's output
-	// names and any column-alias list — through DefineRelation →
-	// heap_create_with_catalog → CheckAttributeNamesTypes (heap.c:478-483),
-	// which rejects a system-column name (createas.c:166-188 builds the
-	// ColumnDefs from tlist + colNames, createas.c:114 → DefineRelation).
-	// So `CREATE TABLE t (xmin) AS SELECT ...` and even `CREATE TABLE t AS
-	// SELECT xmin FROM ...` must both fail with 42701.
-	for _, c := range cols {
-		if isSystemColumn(c.Name) {
-			return &ExecError{Code: "42701", Pos: 0,
-				Message: fmt.Sprintf("column name %q conflicts with a system column name", c.Name)}
-		}
+	if err := checkAttributeNamesTypes(cols, false); err != nil {
+		return err
 	}
 	tablespaceOID, err := resolveTablespaceClause(o.ctx, s.Pos(), s.Tablespace)
 	if err != nil {
@@ -7896,10 +7917,19 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			}
 		}
 	}
+	if len(planSchema) > 0 && len(s.Columns) > len(cols) {
+		return &ExecError{Code: "42601", Message: "CREATE VIEW specifies more column names than columns"}
+	}
 	if replaced != nil {
 		if err := checkViewColumns(o.ctx, replaced, cols); err != nil {
 			return err
 		}
+	}
+	if err := checkAttributeNamesTypes(cols, true); err != nil {
+		if replaced != nil && err.(*ExecError).Code == "42701" { // ATExecAddColumn
+			err = &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" already exists", duplicateColumn(cols), s.Name.Name)}
+		}
+		return err
 	}
 	// M0149-0001h1a81a: the view's date/time literals are read now, under
 	// this session's TimeZone and DateStyle, as PG's parse analysis does.
@@ -22671,6 +22701,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 			name = s.ColumnAliases[i]
 		}
 		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
+	}
+	if err := checkAttributeNamesTypes(cols, false); err != nil {
+		return err
 	}
 	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
 		return err

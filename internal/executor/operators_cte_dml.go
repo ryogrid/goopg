@@ -198,10 +198,7 @@ func (o *cteDMLPrefixOp) runDMLCTE(i int) error {
 			return err
 		}
 		// Materialize the row so it survives after op.Close().
-		r := slotRow(slot)
-		owned := make([]Datum, len(r))
-		copy(owned, r)
-		rows = append(rows, owned)
+		rows = append(rows, cloneRowOwned(slotRow(slot)))
 	}
 	op.Close()
 	o.ran[i] = true
@@ -451,10 +448,7 @@ func (o *cteScanOp) Open(ctx *Context) error {
 			return err
 		}
 		// Clone the row so it survives after child is closed.
-		r := slotRow(slot)
-		owned := make(Row, len(r))
-		copy(owned, r)
-		rows = append(rows, owned)
+		rows = append(rows, cloneRowOwned(slotRow(slot)))
 	}
 	o.child.Close()
 	// Store in cache so subsequent scans can replay.

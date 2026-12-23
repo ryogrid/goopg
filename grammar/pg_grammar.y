@@ -82,6 +82,9 @@
 %type <node>	func_table_expr
 %type <rfes>	row_from_list
 %type <rfe>	row_from_entry_one
+%type <node>	opt_func_alias
+%type <cdef>	column_definition
+%type <cdefs>	column_definitions
 
 %type <strs>	pk_cols uq_cols col_alias_list cte_col_list opt_name_list_p
 %type <onames>	drop_name_list
@@ -163,7 +166,6 @@
 %type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
 %type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail partof_elem partof_elem_list partof_col_opts of_col_opt opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
 %type <i64>	signed_iconst
-%type <expr>	opt_paren_limit opt_paren_offset
 %type <exprs>	opt_execute_params
 
 %type <strs>	constr_name_list pub_name_list
@@ -699,40 +701,27 @@ select_no_parens:
 			}
 	| select_with_parens paren_tail
 			{
-				$$ = parenGroup($<p>1, $1.(*SelectStmt), $2.(*parenTail))
+				$$ = parenGroup(yylex.(*lexerState), $<p>1, $1.(*SelectStmt), $2.(*parenTail))
 			}
 
 /* What may follow a parenthesised left operand: legacy's
    trailingClauseFollowsParens (select.go:982) admits exactly UNION /
-   INTERSECT / EXCEPT / ORDER / LIMIT / OFFSET, in that fixed order and with
-   plain a_expr limits — no FETCH, no FOR, no LIMIT ALL, no OFFSET-then-LIMIT.
-   Wider than that would ACCEPT statements the legacy parser rejects. */
+   INTERSECT / EXCEPT / ORDER and select_limit; no FOR. */
 paren_tail:
 		setop_op SelectStmt
 			{
 				rt, _ := $2.(*SelectStmt)
 				$$ = &parenTail{op: $1.(*opSpec), right: rt}
 			}
-	| ORDER BY sort_by_list opt_paren_limit opt_paren_offset
+	| ORDER BY sort_by_list opt_select_limit
 			{
-				$$ = &parenTail{orderBy: $3, limit: $4, offset: $5}
+				sl, _ := $4.(*selectLimit)
+				$$ = &parenTail{orderBy: $3, limit: sl}
 			}
-	| LIMIT a_expr opt_paren_offset
+	| select_limit
 			{
-				$$ = &parenTail{limit: $2, offset: $3}
+				$$ = &parenTail{limit: $1.(*selectLimit)}
 			}
-	| OFFSET a_expr
-			{
-				$$ = &parenTail{offset: $2}
-			}
-
-opt_paren_limit:
-		/* empty */     { $$ = (Expr)(nil) }
-	| LIMIT a_expr      { $$ = $2 }
-
-opt_paren_offset:
-		/* empty */     { $$ = (Expr)(nil) }
-	| OFFSET a_expr     { $$ = $2 }
 
 select_bare:
 		/* TERMINAL-ESCAPE RULE: this alternative must exist so the
@@ -785,12 +774,8 @@ base_select:
 			{
 				m := $1.(*SelectStmt)
 				m.OrderBy = $2
-				if sl, ok := $3.(*selectLimit); ok && sl != nil {
-					m.Limit = sl.count
-					m.Offset = sl.offset
-					m.WithTies = sl.withTies
-				}
 				m.Locking, _ = $4.([]*LockingClause)
+				$3.(*selectLimit).apply(yylex.(*lexerState), m)
 				$$ = m
 			}
 	| simple_select opt_sort_clause for_locking_clause opt_select_limit
@@ -798,10 +783,8 @@ base_select:
 				m := $1.(*SelectStmt)
 				m.OrderBy = $2
 				m.Locking, _ = $3.([]*LockingClause)
-				if sl, ok := $4.(*selectLimit); ok && sl != nil {
-					m.Limit = sl.count
-					m.Offset = sl.offset
-					m.WithTies = sl.withTies
+				if sl, ok := $4.(*selectLimit); ok {
+					sl.apply(yylex.(*lexerState), m)
 				}
 				$$ = m
 			}
@@ -1427,7 +1410,7 @@ limit_clause:
 			{
 				/* Countless form: the row count defaults to one
 				   (gram.y makeIntConst(1, -1)). */
-				$$ = &selectLimit{count: NewIntegerConst($<p>3, 1), withTies: true, set: true}
+				$$ = &selectLimit{count: NewIntegerConst($<p>3, 1), withTies: true, tiesPos: $<p>4, set: true}
 			}
 	| FETCH first_or_next row_or_rows ONLY
 			{
@@ -1436,7 +1419,7 @@ limit_clause:
 			}
 	| FETCH first_or_next select_fetch_first_value row_or_rows WITH TIES
 			{
-				$$ = &selectLimit{count: $3, withTies: true, set: true}
+				$$ = &selectLimit{count: $3, withTies: true, tiesPos: $<p>5, set: true}
 			}
 
 offset_clause:
@@ -1462,6 +1445,10 @@ select_limit_value:
 		a_expr
 			{
 				$$ = $1
+			}
+	| ALL
+			{
+				$$ = NewNullConst($<p>1) /* no limit */
 			}
 
 select_offset_value:
@@ -1905,44 +1892,8 @@ base_table_ref:
 				$$ = derivedRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral)
 			}
 
-	| func_table_expr opt_derived_alias
-			{
-				lateral := false
-				alias := ""
-				var cols []string
-				if da, ok := $2.(*derivedAlias); ok && da != nil {
-					alias, cols = da.alias, da.cols
-					lateral = da.lateral
-				}
-				ft, _ := $1.(*funcTable)
-				if ft == nil {
-					ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
-				}
-				rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", alias)
-				rv.TableFunc = ft.ref
-				rv.Lateral = lateral
-				rv.Columns = cols
-				$$ = rv
-			}
-	| LATERAL_P func_table_expr opt_derived_alias
-			{
-				lateral := false
-				alias := ""
-				var cols []string
-				if da, ok := $3.(*derivedAlias); ok && da != nil {
-					alias, cols = da.alias, da.cols
-					lateral = da.lateral
-				}
-				ft, _ := $2.(*funcTable)
-				if ft == nil {
-					ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
-				}
-				rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", alias)
-				rv.TableFunc = ft.ref
-				rv.Lateral = lateral
-				rv.Columns = cols
-				$$ = rv
-			}
+	| func_table_expr opt_func_alias            { $$ = funcRangeVar($1, $2) }
+	| LATERAL_P func_table_expr opt_func_alias  { $$ = funcRangeVar($2, $3) }
 
 /* func_table_expr — gram.y func_table :13930ish subset: name(args)
    [WITH ORDINALITY] and ROWS FROM(name(args), ...) [WITH ORDINALITY].
@@ -1986,7 +1937,12 @@ row_from_list:
 row_from_entry_one:
 		qualified_name '(' opt_func_arg_list ')'
 			{
-				$$ = rowsFromCall(rowsFromName($1.parts), $3.(*callArgs))
+				$$ = rowsFromCall($1.pos, rowsFromName($1.parts), $3.(*callArgs))
+			}
+	| qualified_name '(' opt_func_arg_list ')' AS '(' column_definitions ')'
+			{
+				$$ = rowsFromCall($1.pos, rowsFromName($1.parts), $3.(*callArgs))
+				$$.ColDefs = $7
 			}
 
 opt_func_arg_list:
@@ -2034,9 +1990,32 @@ opt_derived_alias:
 			{
 				$$ = &derivedAlias{alias: $1, cols: $3}
 			}
-	| IDENT '(' col_alias_list ')'
+
+/* opt_func_alias — gram.y func_alias_clause, column_definitions is its
+   TableFuncElementList. */
+opt_func_alias:
+		opt_derived_alias                          { $$ = $1 }
+	| AS '(' column_definitions ')'            { $$ = &derivedAlias{defs: $3} }
+	| AS ColId '(' column_definitions ')'      { $$ = &derivedAlias{alias: $2, defs: $4} }
+	| ColId '(' column_definitions ')'         { $$ = &derivedAlias{alias: $1, defs: $3} }
+
+column_definitions:
+		column_definition                          { $$ = []ColumnDefinition{$1} }
+	| column_definitions ',' column_definition { $$ = append($1, $3) }
+
+column_definition:
+		ColId col_type_name
+			{ $$ = columnDefinition(yylex, $<p>1, $1, $2, $<p>2) }
+	| ColId SETOF col_type_name
 			{
-				$$ = &derivedAlias{alias: $1, cols: $3}
+				$$ = columnDefinition(yylex, $<p>1, $1, $3, $<p>3)
+				$$.SetOf = true
+			}
+	| column_definition COLLATE qualified_name
+			{
+				name := objectNameFromQn($3)
+				$$ = $1
+				$$.Collation, $$.collPos = &name, $<p>2
 			}
 
 opt_alias_ident:

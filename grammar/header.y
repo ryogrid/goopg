@@ -46,6 +46,8 @@ import (
 	exprs   []Expr
 	tfr     *TableFuncRef
 	rfes    []RowsFromEntry
+	cdef    ColumnDefinition
+	cdefs   []ColumnDefinition
 	vrows   [][]Expr
 	ctes    []*CommonTableExpr
 	withc   *WithClause

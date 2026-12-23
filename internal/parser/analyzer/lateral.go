@@ -122,6 +122,9 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBa
 		if err := checkFunctionItem(rv.TableFunc, beside); err != nil {
 			return nil, err
 		}
+		if err := checkColumnDefinitions(ctx.cat, rv); err != nil {
+			return nil, err
+		}
 		tbl, err = resolveTable(ctx, rv)
 	}
 	if err != nil {

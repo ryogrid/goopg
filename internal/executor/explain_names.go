@@ -644,6 +644,11 @@ func explainRelBaseName(n optimizer.Node) (string, bool) {
 			return p.Alias, true
 		}
 		return "generate_series", true
+	case *optimizer.UserSrfScan:
+		if p.Alias != "" {
+			return p.Alias, true
+		}
+		return strings.ToLower(p.Routine.Name), true
 	case *optimizer.ForeignScan:
 		if p.Rels != nil {
 			return "", false // its relations have the names
@@ -760,6 +765,8 @@ func explainNodeRTID(n optimizer.Node) (int32, bool) {
 	case *optimizer.BitmapHeapScan:
 		rtid = p.RTID
 	case *optimizer.GenerateSeries:
+		rtid = p.RTID
+	case *optimizer.UserSrfScan:
 		rtid = p.RTID
 	case *optimizer.SetOp:
 		rtid = p.RTID

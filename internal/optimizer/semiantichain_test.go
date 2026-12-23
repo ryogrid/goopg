@@ -62,7 +62,7 @@ func TestSemiAntiLinksHaveSJInfos_MatchesRealSJInfo(t *testing.T) {
 		pred = &BinaryOp{Op: parser.OpEq, Left: j.LeftKey, Right: j.RightKey}
 	}
 
-	sj := existsUnnestSJInfo(JoinTypeSemi, nil, []Expr{pred}, 0)
+	sj := demotedAntiSJInfo(JoinTypeSemi)
 	link := semiAntiChainLink{jointype: parser.JoinSemi, lhs: sj.SynLefthand, rhs: sj.SynRighthand, pred: pred}
 
 	if !semiAntiLinksHaveSJInfos([]semiAntiChainLink{link}, []*SpecialJoinInfo{sj}) {
@@ -284,7 +284,7 @@ func TestExtractSearchLeaves_AdmitSemiAnti_ChainedLinksRebaseInnerKeyCorrectly(t
 // the one production call site had passed `true` since b2, so the off
 // arm was dead flexibility) a Semi join is ALWAYS decomposed — its
 // left side walks to real leaves, its right side becomes one opaque
-// synthetic leaf (no FlattenedRHS marker here), and the walk renumbers
+// synthetic leaf, and the walk renumbers
 // its placeholder SJInfo to the real leaf-index bits.
 func TestExtractSearchLeaves_SemiJoinIsAdmitted(t *testing.T) {
 	cat := analyzedUniqueThreeTablesCatalog(t)
