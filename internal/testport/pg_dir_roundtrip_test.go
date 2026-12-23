@@ -28,6 +28,7 @@ func TestPort_DDLOnPGDataDir(t *testing.T) {
 		{"typ", "ALTER TABLE %s ALTER COLUMN e TYPE bigint"},
 		{"len", "ALTER TABLE %s ALTER COLUMN v TYPE varchar(20)"},
 		{"addcol", "ALTER TABLE %s ADD COLUMN z int DEFAULT 4"},
+		{"addvol", "ALTER TABLE %s ADD COLUMN z int DEFAULT random()::int * 0 + 4 CHECK (z > 0)"},
 		{"idx", "CREATE INDEX ON %s (e)"},
 		{"reidx", "REINDEX TABLE %s"},
 		{"def", "ALTER TABLE %s ALTER COLUMN e SET DEFAULT 5"},
@@ -83,7 +84,7 @@ CREATE TABLE gone (a int PRIMARY KEY, b int UNIQUE); CREATE STATISTICS gone_s ON
 	insert(back, 103, "PP")
 	for _, d := range ddl {
 		rows, extra := "GG|v|GG!|1.50|101\nGH|v|GH!|1.50|102\nPP|v|PP!|1.50|103", ""
-		if d.name == "addcol" {
+		if d.name == "addcol" || d.name == "addvol" {
 			extra = ", z"
 			rows = strings.ReplaceAll(rows, "\n", "|4\n") + "|4"
 		}

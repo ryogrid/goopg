@@ -62,7 +62,7 @@ func TestPort_DropColumnRenumbers(t *testing.T) {
 		}
 	}
 	verify("before", false)
-	mustSQL(t, c, `BEGIN; ALTER TABLE s DROP x; ALTER TABLE s DROP b; ROLLBACK`)
+	mustSQL(t, c, `BEGIN; DROP VIEW v; ALTER TABLE s DROP x; ALTER TABLE s DROP b; ROLLBACK`)
 	verify("after the rollback", false)
 	if got, want := run(comment), "1|on x 4|on c"; got != want {
 		t.Errorf("comments after the rollback: %s, want %s", got, want)
