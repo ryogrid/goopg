@@ -933,20 +933,11 @@ func (rs *Routines) ResolveBySigWithArgModes(name parser.ObjectName, argTypes []
 	return r, nil
 }
 
-// DropRoutinesReferencingTypes drops every registered routine whose argument
-// or return type name matches one of typeNames (case-insensitive), returning
-// the dropped routines. It backs temporary-object cleanup (DISCARD TEMP /
-// backend exit): dropping a temporary table also drops its implicit composite
-// rowtype, which in PostgreSQL cascades (via pg_depend) to any function that
-// takes or returns that rowtype — e.g. the spec's
-// uses_a_temp_type(just_give_me_a_type). goopg has no OID-level type-dependency
-// graph, so the temp table's (session-unique) name is the dependency signal;
-// callers pass the names of the just-dropped temp tables. M0118-0009
-// (temp-schema-cleanup).
-func (rs *Routines) DropRoutinesReferencingTypes(typeNames []string) []*Routine {
-	if len(typeNames) == 0 {
-		return nil
-	}
+// RoutinesReferencingTypes returns the routines of the database with an
+// argument or a return type of one of these names. goopg has no pg_depend
+// entry for them, so the name is all there is; the caller decides which of
+// the routines mean the type it drops.
+func (rs *Routines) RoutinesReferencingTypes(typeNames []string, dbOid ...uint32) []*Routine {
 	want := make(map[string]bool, len(typeNames))
 	for _, n := range typeNames {
 		if n != "" {
@@ -956,44 +947,23 @@ func (rs *Routines) DropRoutinesReferencingTypes(typeNames []string) []*Routine 
 	if len(want) == 0 {
 		return nil
 	}
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	var dropped []*Routine
-	for k, r := range rs.byKey {
-		if r == nil {
+	db := rs.dbFor(dbOid)
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	var out []*Routine
+	for _, r := range rs.byKey {
+		if r == nil || r.DBOid != db {
 			continue
 		}
-		referenced := want[strings.ToLower(r.ReturnType.Name)]
-		if !referenced {
-			for _, at := range r.ArgTypes {
-				if want[strings.ToLower(at.Name)] {
-					referenced = true
-					break
-				}
-			}
+		used := want[strings.ToLower(r.ReturnType.Name)]
+		for _, at := range r.ArgTypes {
+			used = used || want[strings.ToLower(at.Name)]
 		}
-		if !referenced {
-			continue
+		if used {
+			out = append(out, r)
 		}
-		delete(rs.byKey, k)
-		schema := r.Schema
-		if schema == "" {
-			schema = "public"
-		}
-		nk := nameKey(r.DBOid, schema, r.Name)
-		keys := rs.byName[nk]
-		for i, kk := range keys {
-			if kk == k {
-				rs.byName[nk] = append(keys[:i], keys[i+1:]...)
-				break
-			}
-		}
-		if len(rs.byName[nk]) == 0 {
-			delete(rs.byName, nk)
-		}
-		dropped = append(dropped, r)
 	}
-	return dropped
+	return out
 }
 
 // List returns every registered routine in deterministic OID order.

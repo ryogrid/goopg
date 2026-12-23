@@ -102,13 +102,13 @@ func TestDropSessionTempObjects(t *testing.T) {
 	}
 }
 
-// TestSessionTempTableNamesAndTypeCascade verifies the temp-type dependency
-// cascade backing DISCARD TEMP / backend exit: SessionTempTableNames lists the
-// session's temp relations by name, and Routines.DropRoutinesReferencingTypes
-// drops exactly the routines that take or return one of those rowtypes —
+// TestSessionTempRelationsAndTypeCascade verifies the temp-type dependency
+// cascade backing DISCARD TEMP / backend exit: SessionTempRelations lists the
+// session's temp relations, and Routines.RoutinesReferencingTypes
+// finds exactly the routines that take or return one of those rowtypes —
 // mirroring PostgreSQL cascading a temp table's composite type to dependent
 // functions (the temp-schema-cleanup spec's uses_a_temp_type). M0118-0009.
-func TestSessionTempTableNamesAndTypeCascade(t *testing.T) {
+func TestSessionTempRelationsAndTypeCascade(t *testing.T) {
 	c := NewInMemory()
 	c.EnsureTempNamespace("s1")
 	c.mu.Lock()
@@ -117,19 +117,22 @@ func TestSessionTempTableNamesAndTypeCascade(t *testing.T) {
 	c.ns(DefaultDBOid).tables["s2_temp"] = &Table{OID: 30003, Name: "s2_temp", Temp: true, TempOwner: "s2"}
 	c.mu.Unlock()
 
-	names := c.SessionTempTableNames("s1")
+	var names []string
+	for _, r := range c.SessionTempRelations("s1") {
+		names = append(names, r.Name)
+	}
 	if len(names) != 2 {
-		t.Fatalf("SessionTempTableNames(s1) = %v, want 2 names", names)
+		t.Fatalf("SessionTempRelations(s1) = %v, want 2 names", names)
 	}
 	got := map[string]bool{}
 	for _, n := range names {
 		got[n] = true
 	}
 	if !got["just_give_me_a_type"] || !got["other_temp"] {
-		t.Fatalf("SessionTempTableNames(s1) = %v, missing expected names", names)
+		t.Fatalf("SessionTempRelations(s1) = %v, missing expected names", names)
 	}
 	if got["s2_temp"] {
-		t.Fatalf("SessionTempTableNames(s1) leaked another session's temp table: %v", names)
+		t.Fatalf("SessionTempRelations(s1) leaked another session's temp table: %v", names)
 	}
 
 	rs := NewRoutines()
@@ -149,9 +152,14 @@ func TestSessionTempTableNamesAndTypeCascade(t *testing.T) {
 		t.Fatalf("Create unrelated: %v", err)
 	}
 
-	dropped := rs.DropRoutinesReferencingTypes(names)
+	dropped := rs.RoutinesReferencingTypes(names)
 	if len(dropped) != 2 {
-		t.Fatalf("DropRoutinesReferencingTypes dropped %d routines, want 2", len(dropped))
+		t.Fatalf("RoutinesReferencingTypes found %d routines, want 2", len(dropped))
+	}
+	for _, r := range dropped {
+		if err := rs.DropRoutine(r); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, ok := rs.Lookup(parser.ObjectName{Schema: "public", Name: "uses_a_temp_type"}, []Type{{Name: "just_give_me_a_type"}}); ok {
 		t.Fatal("uses_a_temp_type survived the temp-type cascade")

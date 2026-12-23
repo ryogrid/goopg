@@ -271,22 +271,11 @@ func (o *utilitySettingsOp) Next() (TupleSlot, error) {
 		// rows. M0118-0009 (temp-schema-cleanup, design 0118-0091).
 		if stmt.Mode == "TEMP" || stmt.Mode == "ALL" {
 			if o.ctx != nil {
+				if err := DropSessionTempRelations(o.ctx); err != nil {
+					return nil, err
+				}
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					owner := sessionTempOwner(o.ctx)
-					// Capture the temp tables' names before dropping them: a temp
-					// table's implicit composite rowtype is dropped with it, which
-					// cascades to any (possibly non-temp) routine that takes or
-					// returns that rowtype — e.g. the temp-schema-cleanup spec's
-					// uses_a_temp_type(just_give_me_a_type). PostgreSQL tracks this
-					// via pg_depend; goopg matches by the temp table's
-					// session-unique name. M0118-0009 (temp-schema-cleanup).
-					tempTypeNames := im.SessionTempTableNames(owner)
-					im.DropSessionTempObjects(owner)
-					if len(tempTypeNames) > 0 {
-						if rs := routineRegistry(o.ctx); rs != nil {
-							rs.DropRoutinesReferencingTypes(tempTypeNames)
-						}
-					}
+					im.DropSessionTempObjects(sessionTempOwner(o.ctx), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 				}
 			}
 		}

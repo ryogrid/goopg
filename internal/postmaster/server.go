@@ -2162,15 +2162,11 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 	}
 }
 
-// cleanupSessionTempObjects drops every temporary object owned by sess at
-// backend exit, mirroring PostgreSQL's RemoveTempRelations: the session's temp
-// tables (and their implicit composite rowtypes), the non-temp routines that
-// depend on those rowtypes (the same name-keyed cascade DISCARD TEMP uses, since
-// goopg has no OID-level pg_depend graph), and finally the temp namespace
-// registration itself (unlike DISCARD TEMP, which keeps the namespace for reuse).
-// A no-op for a session that never created a temporary object. The owner token
-// matches executor.sessionTempOwner ("s"+UniqueID). M0118-0009.
-func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry) {
+// cleanupSessionTempObjects is RemoveTempRelationsCallback at backend exit: it
+// drops the session's temporary relations in a transaction of its own, then
+// the namespace, which DISCARD TEMP keeps. A session without temporary
+// objects does nothing here.
+func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry, connTx *connTxState, logger *slog.Logger) {
 	if sess == nil || s.cfg.Catalog == nil {
 		return
 	}
@@ -2183,17 +2179,45 @@ func (s *Server) cleanupSessionTempObjects(sess *misc.SessionRegistry) {
 		return
 	}
 	owner := "s" + strconv.FormatUint(id, 10)
-	// Capture the temp tables' names BEFORE dropping them: a temp table's
-	// implicit composite rowtype dies with it and cascades to any routine
-	// referencing that rowtype (e.g. the spec's uses_a_temp_type).
-	tempTypeNames := im.SessionTempTableNames(owner)
-	im.DropSessionTempObjects(owner)
-	if len(tempTypeNames) > 0 {
-		if rs := im.Routines(); rs != nil {
-			rs.DropRoutinesReferencingTypes(tempTypeNames)
+	dbOid := resolveConnDBOid(s.cfg.Catalog, connTx.DBName)
+	if len(im.SessionTempRelations(owner, catalog.NamespaceDBOid(dbOid))) > 0 {
+		if err := s.dropTempRelations(sess, connTx, dbOid); err != nil && logger != nil {
+			logger.Warn("could not drop the temporary relations of a session", "err", err)
 		}
 	}
+	im.DropSessionTempObjects(owner, catalog.NamespaceDBOid(dbOid))
 	im.DropTempNamespace(owner)
+}
+
+func (s *Server) dropTempRelations(sess *misc.SessionRegistry, connTx *connTxState, dbOid uint32) error {
+	if s.cfg.TxnMgr == nil {
+		return nil
+	}
+	tx, err := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
+	if err != nil {
+		return err
+	}
+	ectx := executor.NewContext()
+	defer ectx.CloseSubPlans()
+	ectx.Ctx = context.Background() // the connection's is cancelled
+	ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
+	ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, tx
+	ectx.CurrentDatabaseOid = dbOid
+	ectx.AdvisorySessionIdentity = sess
+	ectx.TempTableShadows = connTx.TempTableShadows
+	if ectx.Snap, err = s.cfg.TxnMgr.SnapshotFor(tx); err != nil {
+		_ = s.cfg.TxnMgr.Rollback(tx)
+		return err
+	}
+	// Commit even after an error: what was dropped is out of the catalog.
+	err = executor.DropSessionTempRelations(ectx)
+	if cerr := s.cfg.TxnMgr.Commit(ectx.Tx); cerr != nil {
+		return errors.Join(err, cerr)
+	}
+	if s.pc != nil {
+		s.pc.Invalidate()
+	}
+	return err
 }
 
 func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw net.Conn, r *libpq.FrameReader, w *libpq.FrameWriter, sess *misc.SessionRegistry, logger *slog.Logger, isReplication, replDatabase bool, appName, dbName string, sessCtx *mmgr.Context, pid uint32, procNum int32, loginUser string, scramKeys *auth.SCRAMKeys) {
@@ -2328,7 +2352,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// ordering: a peer waiting on the same advisory lock only unblocks once the
 	// catalog is clean. Registered AFTER the advisory-release defer so LIFO runs
 	// it FIRST. M0118-0009 (temp-schema-cleanup process-exit permutation).
-	defer s.cleanupSessionTempObjects(sess)
+	defer s.cleanupSessionTempObjects(sess, connTx, logger)
 	// On connection teardown (client disconnect, EOF, read error, admin
 	// shutdown — every `return` from the loop below), roll back any still-open
 	// explicit transaction so its XID is released from the ProcArray and any
