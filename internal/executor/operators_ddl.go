@@ -1219,6 +1219,10 @@ func (o *ddlOp) execCreatePublication(s *parser.CreatePublicationStmt) error {
 			filter = q
 		}
 		only := i < len(s.TableOnly) && s.TableOnly[i]
+		if catalog.IsSystemCatalog(tbl) {
+			return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", tbl.Name),
+				Detail: "This operation is not supported for system tables."}
+		}
 		for _, m := range o.publicationMemberTables(tbl, only) {
 			if m.ForeignServerName != "" {
 				return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", m.Name),
@@ -1913,6 +1917,10 @@ func (o *ddlOp) execAlterPublicationTables(s *parser.AlterPublicationTablesStmt)
 				return &ExecError{Code: "42601", Message: "column list must not be specified in ALTER PUBLICATION ... DROP"}
 			}
 			colNames = s.TableColumns[i]
+		}
+		if s.Action != "drop" && catalog.IsSystemCatalog(tbl) {
+			return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", tbl.Name),
+				Detail: "This operation is not supported for system tables."}
 		}
 		for _, m := range o.publicationMemberTables(tbl, only) {
 			if m.ForeignServerName != "" {
@@ -10463,6 +10471,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		if err := o.requireSchema(s.SetSchema, 0); err != nil {
 			return err
 		}
+		if err := checkSetNamespace(tbl, s.SetSchema); err != nil {
+			return err
+		}
 		var defaults []sequenceDefault
 		oldRegistered := sequenceName(tbl)
 		if tbl.IsSequence {
@@ -10702,7 +10713,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	// Reject structural modifications to system catalogs. pg_catalog and
 	// information_schema tables are virtual — mutating them corrupts the
 	// catalog state for the rest of the session. PG returns 42501 here.
-	if tbl.Schema == "pg_catalog" || tbl.Schema == "information_schema" {
+	// The OID tells them from a user's table that was moved there.
+	if (tbl.Schema == "pg_catalog" || tbl.Schema == "information_schema") && catalog.IsSystemRelation(tbl.OID) {
 		return &ExecError{Code: "42501", Pos: s.Pos(),
 			Message: fmt.Sprintf("permission denied: %q is a system catalog", tbl.Name)}
 	}
@@ -17798,6 +17810,17 @@ func sortedTruncateTableSet(tableSet map[uint32]*truncateTableEntry, nameOrder m
 		return ni < nj
 	})
 	return entries
+}
+
+// checkSetNamespace is CheckSetNamespace for a relation.
+func checkSetNamespace(tbl *catalog.Table, schema string) error {
+	if tbl.Temp || isTempSchemaName(schema) {
+		return &ExecError{Code: "0A000", Message: "cannot move objects into or out of temporary schemas"}
+	}
+	if schema == "pg_toast" || tbl.Schema == "pg_toast" {
+		return &ExecError{Code: "0A000", Message: "cannot move objects into or out of TOAST schema"}
+	}
+	return nil
 }
 
 // checkTruncateRel is truncate_check_rel.
