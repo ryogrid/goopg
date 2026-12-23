@@ -888,6 +888,15 @@ type FuncCall struct {
 	// ArgWidth is the resolved overload width for width-sensitive builtins
 	// such as to_hex; empty means default int4.
 	ArgWidth string
+	// Bound is what bindRoutineCall chose, for LogRoutineChoice.
+	Bound string
+}
+
+// withArgs returns the same call of other arguments.
+func (x *FuncCall) withArgs(args []Expr) *FuncCall {
+	out := *x
+	out.Args = args
+	return &out
 }
 
 func (e *FuncCall) Pos() int { return e.pos }

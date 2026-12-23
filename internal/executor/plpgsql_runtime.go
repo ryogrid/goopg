@@ -434,6 +434,7 @@ func evalStoredRoutineFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	routineName := parseRoutineName(x.Name)
 	r, err := resolveRoutineOverload(rs, routineName, args, x.Pos())
+	optimizer.LogRoutineChoice("call", x.Name, x.Bound, r, err)
 	if err != nil {
 		return Datum{}, err
 	}

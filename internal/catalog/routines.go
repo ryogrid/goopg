@@ -303,6 +303,8 @@ type routineStore struct {
 	rw      sync.RWMutex        // taken through Routines.mu
 	byKey   map[string]*Routine // schema.name(argtypes) → routine
 	byName  map[string][]string // schema.name → list of overload keys
+	byOID   map[uint32]*Routine
+	names   map[string]int // number of routines by lower-case name
 	nextOID uint32
 
 	// allocOID / advanceOID, when set, route routine OIDs through the owning
@@ -403,6 +405,8 @@ const FirstRoutineOID uint32 = 1 << 17
 func NewRoutines() *Routines {
 	st := &routineStore{
 		byKey:   make(map[string]*Routine),
+		byOID:   make(map[uint32]*Routine),
+		names:   make(map[string]int),
 		byName:  make(map[string][]string),
 		nextOID: FirstRoutineOID,
 	}
@@ -496,7 +500,7 @@ func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
 		// contract (ProcedureCreate keeps proowner when replacing).
 		clone.OID = existing.OID
 		clone.Owner = existing.Owner
-		rs.byKey[k] = &clone
+		rs.put(k, &clone)
 		return &clone, nil
 	}
 	if freshOID != 0 {
@@ -505,7 +509,7 @@ func (rs *Routines) Create(r *Routine, orReplace bool) (*Routine, error) {
 		clone.OID = rs.nextOID
 		rs.nextOID++
 	}
-	rs.byKey[k] = &clone
+	rs.put(k, &clone)
 	nk := nameKey(clone.DBOid, schema, clone.Name)
 	rs.byName[nk] = append(rs.byName[nk], k)
 	return &clone, nil
@@ -559,7 +563,7 @@ func (rs *Routines) createDuringRecoveryLocked(r *Routine) *Routine {
 		nk := nameKey(clone.DBOid, schema, clone.Name)
 		rs.byName[nk] = append(rs.byName[nk], k)
 	}
-	rs.byKey[k] = &clone
+	rs.put(k, &clone)
 	if clone.OID >= rs.nextOID {
 		rs.nextOID = clone.OID + 1
 	}
@@ -575,7 +579,7 @@ func (rs *Routines) DropAllInDB(dbOid uint32) {
 		if r.DBOid != dbOid {
 			continue
 		}
-		delete(rs.byKey, k)
+		rs.remove(k)
 		delete(rs.heapTIDs, r.OID)
 	}
 	prefix := routineDBPrefix(dbOid)
@@ -598,7 +602,7 @@ func (rs *Routines) DropByOIDDuringRecovery(oid uint32) {
 		if r.OID != oid {
 			continue
 		}
-		delete(rs.byKey, k)
+		rs.remove(k)
 		nk := nameKey(r.DBOid, r.Schema, r.Name)
 		keys := rs.byName[nk]
 		for i, kk := range keys {
@@ -756,7 +760,7 @@ func (rs *Routines) Drop(name parser.ObjectName, argTypes []Type, dbOid ...uint3
 	if _, ok := rs.byKey[k]; !ok {
 		return fmt.Errorf("%w: %s.%s%s", ErrRoutineNotFound, schema, name.Name, signature)
 	}
-	delete(rs.byKey, k)
+	rs.remove(k)
 	nk := nameKey(db, schema, name.Name)
 	keys := rs.byName[nk]
 	for i, kk := range keys {
@@ -798,7 +802,7 @@ func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
 		case 1:
 			k := allKeys[0]
 			r := rs.byKey[k]
-			delete(rs.byKey, k)
+			rs.remove(k)
 			if r != nil {
 				nk := nameKey(r.DBOid, r.Schema, name.Name)
 				delete(rs.byName, nk)
@@ -814,7 +818,7 @@ func (rs *Routines) DropByName(name parser.ObjectName, dbOid ...uint32) error {
 		return fmt.Errorf("%w: %s.%s", ErrRoutineNotFound, schema, name.Name)
 	case 1:
 		k := keys[0]
-		delete(rs.byKey, k)
+		rs.remove(k)
 		delete(rs.byName, nameKey(db, schema, name.Name))
 		return nil
 	default:
@@ -837,7 +841,7 @@ func (rs *Routines) DropRoutine(r *Routine) error {
 	if _, ok := rs.byKey[k]; !ok {
 		return fmt.Errorf("%w: %s.%s%s", ErrRoutineNotFound, schema, r.Name, sig)
 	}
-	delete(rs.byKey, k)
+	rs.remove(k)
 	nk := nameKey(r.DBOid, schema, r.Name)
 	keys := rs.byName[nk]
 	for i, kk := range keys {
@@ -972,12 +976,37 @@ func (rs *Routines) RoutinesReferencingTypes(typeNames []string, dbOid ...uint32
 func (rs *Routines) LookupByOID(oid uint32) *Routine {
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
-	for _, r := range rs.byKey {
-		if r.OID == oid {
-			return r
-		}
+	return rs.byOID[oid]
+}
+
+func (rs *routineStore) put(key string, r *Routine) {
+	rs.remove(key)
+	rs.byKey[key] = r
+	rs.byOID[r.OID] = r
+	rs.names[strings.ToLower(r.Name)]++
+}
+
+func (rs *routineStore) remove(key string) {
+	r := rs.byKey[key]
+	if r == nil {
+		return
 	}
-	return nil
+	if rs.byOID[r.OID] == r {
+		delete(rs.byOID, r.OID)
+	}
+	name := strings.ToLower(r.Name)
+	if rs.names[name]--; rs.names[name] == 0 {
+		delete(rs.names, name)
+	}
+	delete(rs.byKey, key)
+}
+
+// HasName reports whether some routine of any database has this name. It is the
+// cheap answer for most calls, which are of built-in functions.
+func (rs *Routines) HasName(name string) bool {
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	return len(rs.names) > 0 && rs.names[strings.ToLower(name)] > 0
 }
 
 // ErrRoutineNameConflict is returned by RenameRoutine/SetSchema when a
@@ -1008,7 +1037,7 @@ func (rs *Routines) RenameRoutine(r *Routine, newName string) error {
 	}
 	oldNK := nameKey(r.DBOid, r.Schema, r.Name)
 	// Remove old key from byKey and byName.
-	delete(rs.byKey, oldKey)
+	rs.remove(oldKey)
 	oldList := rs.byName[oldNK]
 	for i, k := range oldList {
 		if k == oldKey {
@@ -1024,7 +1053,7 @@ func (rs *Routines) RenameRoutine(r *Routine, newName string) error {
 	newKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
 	newNK := nameKey(r.DBOid, r.Schema, newName)
 	// Insert under new key and name.
-	rs.byKey[newKey] = r
+	rs.put(newKey, r)
 	rs.byName[newNK] = append(rs.byName[newNK], newKey)
 	return nil
 }
@@ -1048,7 +1077,7 @@ func (rs *Routines) SetSchema(r *Routine, newSchema string) error {
 		}
 	}
 	oldNK := nameKey(r.DBOid, r.Schema, r.Name)
-	delete(rs.byKey, oldKey)
+	rs.remove(oldKey)
 	oldList := rs.byName[oldNK]
 	for i, k := range oldList {
 		if k == oldKey {
@@ -1062,7 +1091,7 @@ func (rs *Routines) SetSchema(r *Routine, newSchema string) error {
 	r.Schema = newSchema
 	newKey := routineKey(r.DBOid, r.Schema, r.Name, r.Signature())
 	newNK := nameKey(r.DBOid, r.Schema, r.Name)
-	rs.byKey[newKey] = r
+	rs.put(newKey, r)
 	rs.byName[newNK] = append(rs.byName[newNK], newKey)
 	return nil
 }

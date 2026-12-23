@@ -10,6 +10,7 @@ package parsefunc
 
 import (
 	_ "embed"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,7 +61,15 @@ type ProcInfo struct {
 	RetType  uint32
 	SQL      bool // LANGUAGE sql: the planner may inline it
 	ArgTypes []uint32
+	ArgNames []string // parallel to ArgTypes, or nil
 	Cost     float64
+	// DefaultSQL holds the default expressions of the last Defaults
+	// parameters; of a built-in function in one text.
+	DefaultSQL []string
+	// OutTypes and OutNames are proallargtypes and proargnames of a
+	// procedure, which CALL matches.
+	OutTypes []uint32
+	OutNames []string
 }
 
 // OperInfo is the part of a pg_operator row resolution reads.
@@ -161,6 +170,12 @@ func loadSyscat() *syscat {
 				}
 			}
 			p.Cost, _ = strconv.ParseFloat(f[12], 64)
+			if f[13] != "" {
+				p.ArgNames = strings.Split(f[13], ",")
+			}
+			if f[14] != "" {
+				p.DefaultSQL = f[14:15:15]
+			}
 			s.procs[p.OID] = p
 			s.procByName[p.Name] = append(s.procByName[p.Name], p)
 		case "O":
@@ -282,6 +297,9 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 		return arrayOf(e.OID, e.Name, c.schemaName(e.NamespaceOID), 0)
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
+		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
+			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
+		}
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
 	}
 	if r, ok := c.mem.LookupCompositeTypeByArrayOID(oid); ok {
@@ -317,7 +335,54 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 			return arrayOf(d.OID, d.Name, t.Schema, t.Collation)
 		}
 	}
+	if t, isArray, ok := c.mem.LookupTableByRowTypeOID(oid); ok {
+		if isArray {
+			return arrayOf(t.RowTypeOID, t.Name, t.Schema, 0)
+		}
+		return &TypeInfo{OID: oid, Name: t.Name, Schema: t.Schema, Len: -1, Category: 'C', TypType: 'c', Array: t.RowTypeOID - 1, Typmod: -1, Subscript: '-'}
+	}
+	if t, ok := c.mem.LookupTableByOID(oid, c.db); ok && t.RowTypeOID == 0 {
+		return &TypeInfo{OID: oid, Name: t.Name, Schema: t.Schema, Len: -1, Category: 'C', TypType: 'c', Typmod: -1, Subscript: '-'}
+	}
 	return nil
+}
+
+// rowType is the type of a relation's rows. Relations that an old version of
+// goopg made have none in the catalog; the relation's OID stands for it.
+func (c *Catalog) rowType(t *catalog.Table) (oid, array uint32) {
+	if t.RowTypeOID != 0 {
+		return t.RowTypeOID, t.RowTypeOID - 1
+	}
+	if b := catalog.BuiltinRelType(t.OID); b != 0 {
+		return b, 0
+	}
+	return t.OID, 0
+}
+
+// inherits is typeInheritsFrom.
+func (c *Catalog) inherits(sub, super uint32) bool {
+	if c.mem == nil || !c.IsComplex(sub) || !c.IsComplex(super) {
+		return false
+	}
+	t, _, ok := c.mem.LookupTableByRowTypeOID(c.GetBaseType(sub))
+	seen := map[uint32]bool{}
+	var find func(t *catalog.Table) bool
+	find = func(t *catalog.Table) bool {
+		parents := t.InheritsParentOIDs
+		if t.PartitionParentOID != 0 {
+			parents = append(parents[:len(parents):len(parents)], t.PartitionParentOID)
+		}
+		for _, oid := range parents {
+			if p, ok := c.mem.LookupTableByOID(oid, c.db); ok && !seen[oid] {
+				seen[oid] = true
+				if p.RowTypeOID == super || find(p) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return ok && find(t)
 }
 
 // typeAliases are the spellings goopg stores for built-in types besides
@@ -360,37 +425,61 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 }
 
 // userType finds a user-defined type by goopg's name for it. goopg's registries
-// answer by name alone, so a name that two kinds share stays unresolved.
+// answer by name alone: of several the one that search_path finds first counts.
 func (c *Catalog) userType(name string, isArray bool) uint32 {
-	if c.mem == nil || name == "" || strings.Contains(name, ".") {
+	if c.mem == nil || name == "" {
 		return 0
 	}
-	var found []uint32
-	add := func(oid, array uint32) {
+	schema := ""
+	if i := strings.IndexByte(name, '.'); i >= 0 {
+		schema, name = name[:i], name[i+1:]
+	}
+	found, pos, ambiguous := uint32(0), 0, false
+	add := func(oid, array uint32, in string) {
 		if isArray {
 			oid = array
 		}
-		found = append(found, oid)
+		if in == "" {
+			in = "public"
+		}
+		p := c.schemaPosition(in)
+		if schema != "" {
+			if p = 1; in != schema {
+				return
+			}
+		} else if p < 0 {
+			p = len(c.path) + 1
+		}
+		switch {
+		case found == 0 || p < pos:
+			found, pos, ambiguous = oid, p, false
+		case p == pos:
+			ambiguous = true
+		}
 	}
 	if e, ok := c.mem.LookupEnum(name, c.db); ok && e != nil {
-		add(e.OID, e.ArrayOID)
+		add(e.OID, e.ArrayOID, c.schemaName(e.NamespaceOID))
 	}
 	if d, ok := c.mem.LookupDomain(name, c.db); ok && d != nil {
-		add(d.OID, d.ArrayOID)
+		add(d.OID, d.ArrayOID, c.schemaName(d.EffectiveTypeNamespace()))
 	}
 	if r := c.mem.LookupCompositeType(name, c.db); r != nil {
-		add(r.OID, r.ArrayOID)
+		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
 	if r, ok := c.mem.LookupRangeType(name, c.db); ok && r != nil {
-		add(r.OID, r.ArrayOID)
+		add(r.OID, r.ArrayOID, c.schemaName(r.NamespaceOID))
 	}
 	if r, ok := c.mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
-		add(r.MultirangeOID, r.MultirangeArrayOID)
+		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.NamespaceOID))
 	}
-	if len(found) != 1 {
+	if t, ok := c.cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, c.db); ok && t != nil && !t.Virtual {
+		oid, array := c.rowType(t)
+		add(oid, array, t.Schema)
+	}
+	if ambiguous {
 		return 0
 	}
-	return found[0]
+	return found
 }
 
 // Proc returns the function's row, or nil.
@@ -415,12 +504,14 @@ func (c *Catalog) Proc(oid uint32) *ProcInfo {
 // routine converts a CREATE FUNCTION entry; nil when one of its types is not
 // certain or it has features resolution does not model.
 func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
-	if r.OID == 0 || r.Aggregate != nil || r.KindChar == "a" || r.IsProcedure || r.ReturnsTable {
+	if r.OID == 0 || r.Aggregate != nil || r.KindChar == "a" {
 		return nil
 	}
 	p := &ProcInfo{OID: r.OID, Name: r.Name, Schema: r.Schema, Kind: 'f', Volatile: 'v', Strict: r.Strict, RetSet: r.ReturnsSet, SQL: r.Language == "sql"}
 	if r.IsWindow {
 		p.Kind = 'w'
+	} else if r.IsProcedure {
+		p.Kind = 'p'
 	}
 	if p.Cost = 100; r.Language == "c" || r.Language == "internal" {
 		p.Cost = 1
@@ -434,9 +525,14 @@ func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
 	if p.Schema == "" {
 		p.Schema = "public"
 	}
-	typ := func(t catalog.Type, oids []uint32, i int) uint32 {
+	typ := func(t catalog.Type, oids []uint32, i int, schemas []string) uint32 {
 		if i < len(oids) && oids[i] != 0 {
 			return oids[i]
+		}
+		if i < len(schemas) && schemas[i] != "" && !strings.Contains(t.Name, ".") {
+			if o := c.TypeOID(catalog.Type{Name: schemas[i] + "." + t.Name, IsArray: t.IsArray}); o != 0 {
+				return o
+			}
 		}
 		if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
 			return o
@@ -448,29 +544,56 @@ func (c *Catalog) routine(r *catalog.Routine) *ProcInfo {
 		if i < len(r.ArgModes) && r.ArgModes[i] != "" {
 			mode = r.ArgModes[i]
 		}
-		if mode == "o" || mode == "t" {
+		name := ""
+		if i < len(r.ArgNames) {
+			name = r.ArgNames[i]
+		}
+		if mode == "o" && p.Kind != 'p' {
 			continue
 		}
-		oid := typ(t, r.ArgTypeOIDs, i)
+		oid := typ(t, r.ArgTypeOIDs, i, r.ArgTypeSchemas)
 		if oid == 0 {
 			return nil
 		}
+		if p.Kind == 'p' {
+			p.OutTypes = append(p.OutTypes, oid)
+			p.OutNames = append(p.OutNames, name)
+			if mode == "o" {
+				continue
+			}
+		}
 		if mode == "v" {
 			at := c.Type(oid)
-			if at == nil || at.Elem == 0 {
+			switch {
+			case oid == AnyArrayOID:
+				p.Variadic = AnyElementOID
+			case oid == AnyCompatibleArrayOID:
+				p.Variadic = AnyCompatibleOID
+			case oid == AnyOID:
+				p.Variadic = AnyOID
+			case at == nil || at.Elem == 0:
 				return nil
+			default:
+				p.Variadic = at.Elem
 			}
-			p.Variadic = at.Elem
 		}
 		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" {
 			p.Defaults++
+			p.DefaultSQL = append(p.DefaultSQL, r.ArgDefaults[i])
 		}
 		p.ArgTypes = append(p.ArgTypes, oid)
+		p.ArgNames = append(p.ArgNames, name)
 	}
-	if p.RetType = typ(r.ReturnType, []uint32{r.ReturnTypeOID}, 0); p.RetType == 0 {
+	if p.Kind == 'p' || r.ReturnsTable && outColumns(r) != 1 {
+		p.RetType = RecordOID
+	} else if p.RetType = typ(r.ReturnType, []uint32{r.ReturnTypeOID}, 0, nil); p.RetType == 0 {
 		return nil
 	}
 	return p
+}
+
+func outColumns(r *catalog.Routine) int {
+	return len(r.ArgTypes) - r.NumInputArgs()
 }
 
 var pseudoTypes = map[string]uint32{
@@ -478,7 +601,8 @@ var pseudoTypes = map[string]uint32{
 	"anyelement": AnyElementOID, "anynonarray": AnyNonArrayOID, "anyenum": AnyEnumOID, "anyrange": AnyRangeOID,
 	"anymultirange": AnyMultirangeOID, "anycompatible": AnyCompatibleOID, "anycompatiblearray": AnyCompatibleArrayOID,
 	"anycompatiblenonarray": AnyCompatibleNonArrayOID, "anycompatiblerange": AnyCompatibleRangeOID,
-	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": 2281,
+	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": 2281, "event_trigger": 3838,
+	"language_handler": 2280, "fdw_handler": 3115, "index_am_handler": 325, "table_am_handler": 269, "tsm_handler": 3310,
 }
 
 // Oper returns the operator's row, or nil.
@@ -627,6 +751,11 @@ func (c *Catalog) rangeByOID(oid uint32) (rangeInfo, bool) {
 			return r, true
 		}
 	}
+	if c.mem != nil && oid >= FirstGenbkiObjectID {
+		if r, ok := c.mem.LookupRangeTypeByOID(oid); ok {
+			return c.userRange(r)
+		}
+	}
 	return rangeInfo{}, false
 }
 
@@ -636,7 +765,17 @@ func (c *Catalog) rangeByMultirange(oid uint32) (rangeInfo, bool) {
 			return r, true
 		}
 	}
+	if c.mem != nil && oid >= FirstGenbkiObjectID {
+		if r, ok := c.mem.LookupRangeTypeByMultirangeOID(oid); ok {
+			return c.userRange(r)
+		}
+	}
 	return rangeInfo{}, false
+}
+
+func (c *Catalog) userRange(r *catalog.RangeType) (rangeInfo, bool) {
+	sub := c.TypeOID(catalog.Type{Name: r.SubtypeName})
+	return rangeInfo{oid: r.OID, sub: sub, multi: r.MultirangeOID, coll: r.CollationOID}, sub != 0
 }
 
 // defaultBtreeOps is lookup_type_cache's TYPECACHE_LT/EQ/GT_OPR: the default
@@ -677,7 +816,9 @@ func (c *Catalog) SortOperators(typeOID uint32) (lt, eq, gt uint32, ok bool) {
 	return b.lt, b.eq, b.gt, ok
 }
 
-func (c *Catalog) userRoutines(name string) []*catalog.Routine {
+// userRoutines returns the routines of this name in schema, or in those of the
+// search path for "".
+func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 	if c.cat == nil {
 		return nil
 	}
@@ -685,13 +826,45 @@ func (c *Catalog) userRoutines(name string) []*catalog.Routine {
 	if rs == nil {
 		return nil
 	}
+	rs = rs.InDB(c.db)
 	var out []*catalog.Routine
-	for _, r := range rs.InDB(c.db).LookupByName(parser.ObjectName{Name: name}) {
-		if r.Name == name && !r.IsProcedure {
-			out = append(out, r)
+	add := func(schema string) {
+		for _, r := range rs.LookupByName(parser.ObjectName{Schema: schema, Name: name}) {
+			if r.Name == name {
+				out = append(out, r)
+			}
+		}
+	}
+	if schema != "" {
+		add(schema)
+		return out
+	}
+	if !slices.Contains(c.path, "pg_catalog") {
+		add("pg_catalog")
+	}
+	for i, s := range c.path {
+		if !slices.Contains(c.path[:i], s) {
+			add(s)
 		}
 	}
 	return out
+}
+
+// Routine returns the catalog entry of a function that a user made, or nil.
+func (c *Catalog) Routine(oid uint32) *catalog.Routine {
+	if rs := c.cat.Routines(); rs != nil {
+		return rs.LookupByOID(oid)
+	}
+	return nil
+}
+
+// IsBuiltinFunction reports whether pg_catalog has a function of this name.
+func (c *Catalog) IsBuiltinFunction(name string) bool { return len(c.procByName[name]) > 0 }
+
+// HasUserRoutine reports whether a function or procedure that a user made may
+// be meant by the name.
+func (c *Catalog) HasUserRoutine(schema, name string) bool {
+	return len(c.userRoutines(schema, name)) > 0
 }
 
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
@@ -720,7 +893,7 @@ func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 	if i := strings.IndexByte(name, '.'); i >= 0 {
 		schema, name = name[:i], name[i+1:]
 	}
-	for _, cd := range c.Functions(schema, name, 1, false) {
+	for _, cd := range c.functions(FuncName{Schema: schema, Name: name, NArgs: 1, Variadic: true}) {
 		if cd.Args[0] == state && cd.NDefault == 0 {
 			if f := c.Proc(cd.OID); f != nil && !IsPolymorphic(f.RetType) {
 				p.RetType = f.RetType

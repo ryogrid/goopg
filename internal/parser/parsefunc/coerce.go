@@ -1,5 +1,10 @@
 package parsefunc
 
+import (
+	"cmp"
+	"strings"
+)
+
 // Type coercion, after parse_coerce.c. Function names follow the C ones.
 
 type CoercionContext uint8
@@ -152,7 +157,7 @@ func (c *Catalog) CanCoerceType(input, target []uint32, cc CoercionContext) bool
 		if p, _ := c.FindCoercionPathway(to, in, cc); p != PathNone {
 			continue
 		}
-		if in == RecordOID && c.IsComplex(to) || to == RecordOID && c.IsComplex(in) || to == RecordArrayOID && c.IsComplexArray(in) {
+		if in == RecordOID && c.IsComplex(to) || to == RecordOID && c.IsComplex(in) || to == RecordArrayOID && c.IsComplexArray(in) || c.inherits(in, to) {
 			continue
 		}
 		return false
@@ -218,7 +223,8 @@ type polyTypes struct {
 // resolvePolymorphic is the analysis check_generic_type_consistency and
 // enforce_generic_type_consistency share. strict adds the checks only the
 // latter makes. Pseudo-typed actual arguments, which only catalogs have, fail.
-func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, strict bool) (polyTypes, bool) {
+// Its errors have a text only if strict.
+func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, strict bool) (polyTypes, *Error) {
 	var p polyTypes
 	var none polyTypes
 	nonarray, enum := false, false
@@ -233,12 +239,34 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 	wantCArray := strict && rettype == AnyCompatibleArrayOID
 	wantCRange := strict && rettype == AnyCompatibleRangeOID
 	wantCMulti := strict && rettype == AnyCompatibleMultirangeOID
+	bad := func(message string, types ...uint32) *Error {
+		if !strict {
+			return &Error{}
+		}
+		for _, t := range types {
+			message = strings.Replace(message, "%s", c.FormatTypeBE(t), 1)
+		}
+		message, detail, _ := strings.Cut(message, "\x00")
+		return &Error{Code: "42804", Message: message, Detail: detail}
+	}
 	set := func(slot *uint32, t uint32) bool {
 		if *slot != 0 && *slot != t {
 			return false
 		}
 		*slot = t
 		return true
+	}
+	alike := func(name string, slot *uint32, t uint32) *Error {
+		if set(slot, t) {
+			return nil
+		}
+		return bad("arguments declared \""+name+"\" are not all alike\x00%s versus %s", *slot, t)
+	}
+	consistent := func(name, with string, t uint32, slot *uint32, want uint32) *Error {
+		if set(slot, want) {
+			return nil
+		}
+		return bad("argument declared "+name+" is not consistent with argument declared "+with+"\x00%s versus %s", t, *slot)
 	}
 	for i, d := range declared {
 		if !IsPolymorphic(d) {
@@ -273,50 +301,62 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 			continue
 		}
 		if IsPolymorphic(a) {
-			return none, false
+			return none, bad("could not determine polymorphic type because input has type %s", a)
 		}
-		ok := true
+		var err *Error
 		switch d {
 		case AnyElementOID, AnyNonArrayOID, AnyEnumOID:
-			ok = set(&p.elem, a)
+			err = alike("anyelement", &p.elem, a)
 		case AnyArrayOID:
-			ok = set(&p.array, c.GetBaseType(a))
+			err = alike("anyarray", &p.array, c.GetBaseType(a))
 		case AnyRangeOID:
-			ok = set(&p.rng, c.GetBaseType(a))
+			err = alike("anyrange", &p.rng, c.GetBaseType(a))
 		case AnyMultirangeOID:
-			ok = set(&p.multi, c.GetBaseType(a))
+			err = alike("anymultirange", &p.multi, c.GetBaseType(a))
 		case AnyCompatibleOID, AnyCompatibleNonArrayOID:
 			common = append(common, a)
 		case AnyCompatibleArrayOID:
-			e := c.GetElementType(c.GetBaseType(a))
-			ok = e != 0
+			a = c.GetBaseType(a)
+			e := c.GetElementType(a)
+			if e == 0 {
+				err = bad("argument declared anycompatiblearray is not an array but type %s", a)
+			}
 			common = append(common, e)
 		case AnyCompatibleRangeOID:
 			a = c.GetBaseType(a)
 			if p.cRange != 0 {
-				ok = p.cRange == a
+				err = alike("anycompatiblerange", &p.cRange, a)
 				break
 			}
 			r, found := c.rangeByOID(a)
-			p.cRange, cRangeElem, ok = a, r.sub, found
+			if !found {
+				err = bad("argument declared anycompatiblerange is not a range type but type %s", a)
+			}
+			p.cRange, cRangeElem = a, r.sub
 			common = append(common, r.sub)
 		case AnyCompatibleMultirangeOID:
-			ok = set(&p.cMulti, c.GetBaseType(a))
+			err = alike("anycompatiblemultirange", &p.cMulti, c.GetBaseType(a))
 		}
-		if !ok {
-			return none, false
+		if err != nil {
+			return none, err
 		}
 	}
 	if p.array != 0 {
 		e := c.GetElementType(p.array)
-		if e == 0 || !set(&p.elem, e) {
-			return none, false
+		if e == 0 {
+			return none, bad("argument declared anyarray is not an array but type %s", p.array)
+		}
+		if err := consistent("anyarray", "anyelement", p.array, &p.elem, e); err != nil {
+			return none, err
 		}
 	}
 	if p.multi != 0 {
 		r, ok := c.rangeByMultirange(p.multi)
-		if !ok || !set(&p.rng, r.oid) {
-			return none, false
+		if !ok {
+			return none, bad("argument declared anymultirange is not a multirange type but type %s", p.multi)
+		}
+		if err := consistent("anymultirange", "anyrange", p.multi, &p.rng, r.oid); err != nil {
+			return none, err
 		}
 	} else if wantMulti && p.rng != 0 {
 		r, _ := c.rangeByOID(p.rng)
@@ -324,32 +364,35 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 	}
 	if p.rng != 0 {
 		r, ok := c.rangeByOID(p.rng)
-		if !ok || !set(&p.elem, r.sub) {
-			return none, false
+		if !ok {
+			return none, bad("argument declared anyrange is not a range type but type %s", p.rng)
+		}
+		if err := consistent("anyrange", "anyelement", p.rng, &p.elem, r.sub); err != nil {
+			return none, err
 		}
 	}
 	if strict && p.anyFamily1 && p.elem == 0 {
-		return none, false
+		return none, bad("could not determine polymorphic type because input has type %s", UnknownOID)
 	}
 	if nonarray && p.anyFamily1 && c.IsArray(c.GetBaseType(p.elem)) {
-		return none, false
+		return none, bad("type matched to anynonarray is an array type: %s", p.elem)
 	}
 	if enum && p.anyFamily1 && c.TypType(p.elem) != 'e' && (strict || p.elem != 0) {
-		return none, false
+		return none, bad("type matched to anyenum is not an enum type: %s", p.elem)
 	}
 	if enum && !strict && p.elem == 0 {
-		return none, false // type_is_enum(InvalidOid)
+		return none, bad("") // type_is_enum(InvalidOid)
 	}
 	if !p.anyFamily2 {
-		return p, true
+		return p, nil
 	}
 	if p.cMulti != 0 {
 		r, ok := c.rangeByMultirange(p.cMulti)
 		if !ok {
-			return none, false
+			return none, bad("argument declared anycompatiblemultirange is not a multirange type but type %s", p.cMulti)
 		}
 		if p.cRange != 0 && p.cRange != r.oid {
-			return none, false
+			return none, bad("argument declared anycompatiblemultirange is not consistent with argument declared anycompatiblerange\x00%s versus %s", p.cMulti, p.cRange)
 		}
 		if p.cRange == 0 {
 			p.cRange, cRangeElem = r.oid, r.sub
@@ -359,58 +402,78 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 		r, _ := c.rangeByOID(p.cRange)
 		p.cMulti = r.multi
 	}
-	if len(common) == 0 {
-		if strict && (wantCRange || wantCMulti) {
-			return none, false
+	undetermined := func(want bool, have uint32, name string) *Error {
+		if !strict || !want || have != 0 {
+			return nil
 		}
+		return bad("could not determine polymorphic type "+name+" because input has type %s", UnknownOID)
+	}
+	noRange := undetermined(wantCRange, p.cRange, "anycompatiblerange")
+	noMulti := undetermined(wantCMulti, p.cMulti, "anycompatiblemultirange")
+	if len(common) == 0 {
 		p.cElem, p.cArray = TextOID, TextArrayOID
-		return p, true
+		return p, cmp.Or(noRange, noMulti)
 	}
 	p.cElem = c.SelectCommonType(common)
 	if p.cElem == 0 || !c.VerifyCommonType(p.cElem, common) {
-		return none, false
+		return none, bad("arguments of anycompatible family cannot be cast to a common type")
 	}
-	if cNonarray && c.IsArray(c.GetBaseType(p.cElem)) {
-		return none, false
+	if strict && wantCArray {
+		if t := c.Type(p.cElem); t != nil {
+			p.cArray = t.Array
+		}
+		if p.cArray == 0 {
+			return none, &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(p.cElem)}
+		}
+	}
+	if noRange != nil {
+		return none, noRange
 	}
 	if cRangeElem != 0 && cRangeElem != p.cElem {
-		return none, false
-	}
-	if strict {
-		if wantCArray {
-			if t := c.Type(p.cElem); t != nil {
-				p.cArray = t.Array
-			}
-			if p.cArray == 0 {
-				return none, false
-			}
+		if wantCRange || !wantCMulti {
+			return none, bad("anycompatiblerange type %s does not match anycompatible type %s", p.cRange, p.cElem)
 		}
-		if wantCRange && p.cRange == 0 || wantCMulti && p.cMulti == 0 {
-			return none, false
-		}
+		return none, bad("anycompatiblemultirange type %s does not match anycompatible type %s", p.cMulti, p.cElem)
 	}
-	return p, true
+	if noMulti != nil {
+		return none, noMulti
+	}
+	if cNonarray && c.IsArray(c.GetBaseType(p.cElem)) {
+		return none, bad("type matched to anycompatiblenonarray is an array type: %s", p.cElem)
+	}
+	return p, nil
 }
 
 func (c *Catalog) checkGenericTypeConsistency(actual, declared []uint32) bool {
-	_, ok := c.resolvePolymorphic(actual, declared, 0, false)
-	return ok
+	_, err := c.resolvePolymorphic(actual, declared, 0, false)
+	return err == nil
 }
 
 // EnforceGenericTypeConsistency replaces polymorphic entries of declared by the
 // types to coerce to and returns the actual result type.
 func (c *Catalog) EnforceGenericTypeConsistency(actual, declared []uint32, rettype uint32) uint32 {
-	p, ok := c.resolvePolymorphic(actual, declared, rettype, true)
-	if !ok {
-		Fail("polymorphic argument types do not agree")
+	ret, err := c.enforceGenericTypeConsistency(actual, declared, rettype)
+	if err != nil {
+		Fail(err.Message)
+	}
+	return ret
+}
+
+func (c *Catalog) enforceGenericTypeConsistency(actual, declared []uint32, rettype uint32) (ret uint32, err *Error) {
+	p, err := c.resolvePolymorphic(actual, declared, rettype, true)
+	if err != nil {
+		return 0, err
 	}
 	if !p.anyFamily1 && !p.anyFamily2 {
 		if IsPolymorphic(rettype) {
 			Fail("polymorphic result without polymorphic arguments")
 		}
-		return rettype
+		return rettype, nil
 	}
 	concrete := func(t uint32) uint32 {
+		undetermined := func(name string) {
+			err = &Error{Code: "42804", Message: "could not determine polymorphic type " + name + " because input has type unknown"}
+		}
 		r := uint32(0)
 		switch t {
 		case AnyElementOID, AnyNonArrayOID, AnyEnumOID:
@@ -420,11 +483,18 @@ func (c *Catalog) EnforceGenericTypeConsistency(actual, declared []uint32, retty
 				if e := c.Type(p.elem); e != nil {
 					r = e.Array
 				}
+				if r == 0 {
+					err = &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(p.elem)}
+				}
 			}
 		case AnyRangeOID:
-			r = p.rng
+			if r = p.rng; r == 0 {
+				undetermined("anyrange")
+			}
 		case AnyMultirangeOID:
-			r = p.multi
+			if r = p.multi; r == 0 {
+				undetermined("anymultirange")
+			}
 		case AnyCompatibleOID, AnyCompatibleNonArrayOID:
 			r = p.cElem
 		case AnyCompatibleArrayOID:
@@ -436,15 +506,17 @@ func (c *Catalog) EnforceGenericTypeConsistency(actual, declared []uint32, retty
 		default:
 			return t
 		}
-		if r == 0 {
+		if r == 0 && err == nil {
 			Fail("polymorphic type cannot be determined")
 		}
 		return r
 	}
 	for i, d := range declared {
 		if isPolymorphicFamily2(d) || isPolymorphicFamily1(d) && actual[i] == UnknownOID {
-			declared[i] = concrete(d)
+			if declared[i] = concrete(d); err != nil {
+				return 0, err
+			}
 		}
 	}
-	return concrete(rettype)
+	return concrete(rettype), err
 }

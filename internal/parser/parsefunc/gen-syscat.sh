@@ -17,7 +17,11 @@ SELECT 'T', oid, typname, typlen, typcategory, typispreferred, typtype, typelem,
        typmodin <> 0
   FROM pg_type WHERE oid < 10000 ORDER BY oid;
 SELECT 'P', oid, proname, prokind, provolatile, proisstrict, proretset, provariadic, pronargdefaults, prorettype,
-       prolang = 14, array_to_string(proargtypes::oid[], ','), procost
+       prolang = 14, array_to_string(proargtypes::oid[], ','), procost,
+       (SELECT string_agg(n, ',' ORDER BY i) FILTER (WHERE has) FROM (
+          SELECT n, i, bool_or(n <> '') OVER () AS has FROM unnest(proargnames) WITH ORDINALITY u(n, i)
+           WHERE coalesce(proargmodes[i], 'i') IN ('i', 'b', 'v')) x),
+       pg_get_expr(proargdefaults, 0)
   FROM pg_proc WHERE oid < 10000 ORDER BY oid;
 SELECT 'O', oid, oprname, oprkind, oprleft, oprright, oprresult, oprcom, oprnegate, oprcode::oid, oprcanmerge
   FROM pg_operator WHERE oid < 10000 ORDER BY oid;

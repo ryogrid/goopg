@@ -7285,7 +7285,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 		for i, a := range x.Args {
 			args[i] = replaceExprNode(a, target, repl)
 		}
-		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, Op: x.Op, SQLName: x.SQLName}
+		return x.withArgs(args)
 	case *BinaryOp:
 		return &BinaryOp{pos: x.Pos(), Op: x.Op, Left: replaceExprNode(x.Left, target, repl), Right: replaceExprNode(x.Right, target, repl), ResultType: x.ResultType}
 	case *UnaryOp:
@@ -7416,6 +7416,12 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 					call := *fc
 					call.Args = args
 					userSrfs = append(userSrfs, userSrfEntry{colIdx: i, fc: &call, routine: r})
+					LogRoutineChoice("srf", fc.Name.String(), shadowBind(ctx.cat, funcCallAsWritten(fc), func(a parser.Expr) (Expr, error) {
+						if agg != nil {
+							return resolveExprAfterAggregate(a, agg)
+						}
+						return resolveExpr(a, ctx)
+					}), r, nil)
 					break
 				}
 			}
@@ -8075,6 +8081,8 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 						ctx = lateralCtx
 					}
 				}
+				LogRoutineChoice("from", rv.Schema+"."+tf.Name, shadowBind(cat, routineCall{pos: tf.Pos(), name: parser.ObjectName{Schema: rv.Schema, Name: tf.Name}, args: tf.Args, argNames: tf.ArgNames, variadic: tf.Variadic},
+					func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }), r, nil)
 				resolvedArgs := make([]Expr, len(callArgs))
 				for i, a := range callArgs {
 					re, err := resolveExpr(a, ctx)
@@ -8222,6 +8230,8 @@ func planRowsFrom(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 					if lateralCtx != nil {
 						ctx = lateralCtx
 					}
+					LogRoutineChoice("rowsfrom", entry.Name, shadowBind(cat, routineCall{pos: tf.Pos(), name: parser.ObjectName{Name: entry.Name}, args: entry.Args, argNames: entry.ArgNames, variadic: entry.Variadic},
+						func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }), r, nil)
 					resolvedArgs := make([]Expr, len(entry.Args))
 					for j, a := range entry.Args {
 						re, err2 := resolveExpr(a, ctx)
@@ -11814,6 +11824,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
+		fc.Bound = shadowBind(agg.cat, funcCallAsWritten(x), func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) })
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -12047,6 +12058,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			return resolveNamedOperator(win.input.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
+		fc.Bound = shadowBind(win.input.cat, funcCallAsWritten(x), func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) })
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -20970,6 +20982,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			return resolveNamedOperator(ctx.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp, ReturnType: returnType}
+		fc.Bound = shadowBind(ctx.cat, funcCallAsWritten(x), func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) })
 		bitStringFuncOverload(fc)
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
@@ -21907,7 +21920,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, a := range x.Args {
 			args[i] = remapColumnRefsToSchema(a, oldSchema, newIndex)
 		}
-		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, Op: x.Op, SQLName: x.SQLName}
+		return x.withArgs(args)
 	case *InExpr:
 		list := make([]Expr, len(x.List))
 		for i, item := range x.List {
@@ -22144,7 +22157,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, a := range x.Args {
 			args[i] = shiftColumnRefsBy(a, delta)
 		}
-		return &FuncCall{pos: x.Pos(), Name: x.Name, Args: args, Star: x.Star, Variadic: x.Variadic, ReturnType: x.ReturnType, Operator: x.Operator, Op: x.Op, SQLName: x.SQLName}
+		return x.withArgs(args)
 	case *InExpr:
 		// Mirror walkColumnRefs' InExpr handling so this rewriter stays in
 		// sync with the side-classifier (classifyConjunctSide). A literal-list

@@ -3,6 +3,7 @@ package catalog
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -583,7 +584,29 @@ func holdsReferences(t reflect.Type) bool {
 // captureRoutines captures the routine registry for a Routines handle with
 // undo.
 func (s *routineStore) captureRoutines() []undoCapture {
-	return []undoCapture{captureObjects(&s.byKey), captureValues(&s.byName), captureValues(&s.heapTIDs)}
+	caps := []undoCapture{captureObjects(&s.byKey), captureValues(&s.byName), captureValues(&s.heapTIDs)}
+	return []undoCapture{func() func() {
+		var undos []func()
+		for _, c := range caps {
+			if u := c(); u != nil {
+				undos = append(undos, u)
+			}
+		}
+		if undos == nil {
+			return nil
+		}
+		return runAll(append(undos, s.reindex))
+	}}
+}
+
+// reindex makes byOID and names from byKey.
+func (s *routineStore) reindex() {
+	clear(s.byOID)
+	clear(s.names)
+	for _, r := range s.byKey {
+		s.byOID[r.OID] = r
+		s.names[strings.ToLower(r.Name)]++
+	}
 }
 
 // withUndo returns the same registry handle with its changes handed to

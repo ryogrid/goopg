@@ -11,7 +11,10 @@ type Candidate struct {
 	Args     []uint32
 	NVArgs   int // arguments collected into a VARIADIC array, 0 = none
 	NDefault int // trailing arguments taken from defaults
-	pathpos  int
+	// Params is the parameter each argument belongs to if the call names some
+	// (argnumbers), else nil.
+	Params  []int
+	pathpos int
 }
 
 // operators returns the visible operators named name, those of an earlier
@@ -192,44 +195,36 @@ func (c *Catalog) FuncSelectCandidate(input []uint32, cands []Candidate) []Candi
 	return nil
 }
 
-// Functions is FuncnameGetCandidates for a call with positional arguments. An
-// empty schema searches the path.
-func (c *Catalog) Functions(schema, name string, nargs int, expandVariadic bool) []Candidate {
+// FuncName is the part of a call that says which functions it may mean.
+type FuncName struct {
+	Schema, Name string
+	NArgs        int
+	ArgNames     []string // of the last arguments (fargnames)
+	Variadic     bool     // the last argument is marked VARIADIC
+	Call         bool     // CALL gives an argument for each OUT parameter too
+}
+
+// functions is FuncnameGetCandidates.
+func (c *Catalog) functions(f FuncName) []Candidate {
 	var out []Candidate
 	add := func(p *ProcInfo) {
 		pos := 0
-		if schema != "" {
-			have := p.Schema
-			if have == "" {
-				have = "pg_catalog"
-			}
-			if have != schema {
+		if f.Schema == "" {
+			if pos = c.schemaPosition(p.Schema); pos < 0 {
 				return
 			}
-		} else if pos = c.schemaPosition(p.Schema); pos < 0 {
+		} else if have := p.Schema; have != f.Schema && !(have == "" && f.Schema == "pg_catalog") {
 			return
 		}
-		want := len(p.ArgTypes)
-		variadic := want <= nargs && expandVariadic && p.Variadic != 0
-		cd := Candidate{OID: p.OID, Args: slices.Clone(p.ArgTypes), pathpos: pos}
-		if want > nargs {
-			if nargs+p.Defaults < want {
-				return
-			}
-			cd.NDefault = want - nargs
-		} else if want != nargs && !variadic {
+		cd, ok := f.candidate(p)
+		if !ok {
 			return
 		}
-		if variadic {
-			cd.NVArgs = nargs - want + 1
-			cd.Args = cd.Args[:want-1]
-			for len(cd.Args) < nargs {
-				cd.Args = append(cd.Args, p.Variadic)
-			}
-		}
+		cd.pathpos = pos
+		same := len(cd.Args) - cd.NDefault
 		for i := range out {
 			prev := &out[i]
-			if len(prev.Args)-prev.NDefault != len(cd.Args)-cd.NDefault || !slices.Equal(prev.Args[:nargs], cd.Args[:nargs]) {
+			if len(prev.Args)-prev.NDefault != same || !slices.Equal(prev.Args[:same], cd.Args[:same]) {
 				continue
 			}
 			prefer := cd.pathpos - prev.pathpos
@@ -250,17 +245,10 @@ func (c *Catalog) Functions(schema, name string, nargs int, expandVariadic bool)
 		}
 		out = append(out, cd)
 	}
-	for _, p := range c.procByName[name] {
+	for _, p := range c.procByName[f.Name] {
 		add(p)
 	}
-	for _, r := range c.userRoutines(name) {
-		s := r.Schema
-		if s == "" {
-			s = "public"
-		}
-		if schema != "" && s != schema || schema == "" && c.schemaPosition(s) < 0 {
-			continue
-		}
+	for _, r := range c.userRoutines(f.Schema, f.Name) {
 		p := c.routine(r)
 		if p == nil {
 			Fail("a user function of this name cannot be identified")
@@ -268,9 +256,9 @@ func (c *Catalog) Functions(schema, name string, nargs int, expandVariadic bool)
 		add(p)
 	}
 	if c.mem != nil {
-		if a, ok := c.mem.LookupUserAggregateByName(name); ok && a != nil {
+		if a, ok := c.mem.LookupUserAggregateByName(f.Name); ok && a != nil {
 			s := c.schemaName(a.NamespaceOID)
-			if schema != "" && s == schema || schema == "" && c.schemaPosition(s) >= 0 {
+			if f.Schema != "" && s == f.Schema || f.Schema == "" && c.schemaPosition(s) >= 0 {
 				p := c.userAggregate(a)
 				if p == nil {
 					Fail("a user aggregate of this name cannot be identified")
@@ -280,4 +268,75 @@ func (c *Catalog) Functions(schema, name string, nargs int, expandVariadic bool)
 		}
 	}
 	return out
+}
+
+// candidate matches the number and the names of the arguments with p.
+func (f *FuncName) candidate(p *ProcInfo) (Candidate, bool) {
+	types, names := p.ArgTypes, p.ArgNames
+	if f.Call && p.OutTypes != nil {
+		types, names = p.OutTypes, p.OutNames
+	}
+	cd := Candidate{OID: p.OID}
+	want := len(types)
+	if want > f.NArgs {
+		if f.NArgs+p.Defaults < want {
+			return cd, false
+		}
+		cd.NDefault = want - f.NArgs
+	}
+	if f.ArgNames != nil {
+		// The parameters of an expanded VARIADIC array have no names.
+		if p.Variadic != 0 && !f.Variadic || want < f.NArgs {
+			return cd, false
+		}
+		var ok bool
+		if cd.Params, ok = matchNamedCall(f.NArgs, f.ArgNames, names, want, p.Defaults); !ok {
+			return cd, false
+		}
+		cd.Args = make([]uint32, want)
+		for i, n := range cd.Params {
+			cd.Args[i] = types[n]
+		}
+		return cd, true
+	}
+	if want <= f.NArgs && !f.Variadic && p.Variadic != 0 {
+		cd.NVArgs = f.NArgs - want + 1
+		cd.Args = slices.Clone(types[:want-1])
+		for len(cd.Args) < f.NArgs {
+			cd.Args = append(cd.Args, p.Variadic)
+		}
+		return cd, true
+	}
+	cd.Args = slices.Clone(types)
+	return cd, want >= f.NArgs
+}
+
+// matchNamedCall is MatchNamedCall. The parameters that get their default
+// follow those of the arguments.
+func matchNamedCall(nargs int, argNames, params []string, nparams, defaults int) ([]int, bool) {
+	positional := nargs - len(argNames)
+	given := make([]bool, nparams)
+	out := make([]int, 0, nparams)
+	for i := range positional {
+		given[i] = true
+		out = append(out, i)
+	}
+	for _, name := range argNames {
+		i := slices.Index(params, name)
+		if i < 0 || given[i] {
+			return nil, false
+		}
+		given[i] = true
+		out = append(out, i)
+	}
+	for i := positional; i < nparams; i++ {
+		if given[i] {
+			continue
+		}
+		if i < nparams-defaults {
+			return nil, false
+		}
+		out = append(out, i)
+	}
+	return out, true
 }
