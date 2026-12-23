@@ -2427,10 +2427,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
 
-	if x, err := expandStars(s, ctx); err != nil {
-		return nil, err
-	} else {
-		s = x
+	if change == nil { // the RETURNING list has names of its own
+		if s, err = expandStars(s, ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	// S6 (0134-0001 P2) min/max rewrite, forward half: port
