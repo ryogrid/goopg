@@ -17779,6 +17779,23 @@ func sortedTruncateTableSet(tableSet map[uint32]*truncateTableEntry, nameOrder m
 	return entries
 }
 
+// checkTruncateRel is truncate_check_rel.
+func (o *ddlOp) checkTruncateRel(tbl *catalog.Table) error {
+	if tbl.IsSequence || tbl.IsMatView || tbl.View != nil || catalog.IsSystemView(tbl) {
+		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table", tbl.Name)}
+	}
+	if catalog.IsSystemCatalog(tbl) {
+		mods := ""
+		if o.ctx.GetSetting != nil {
+			mods, _ = o.ctx.GetSetting("allow_system_table_mods")
+		}
+		if mods != "on" && mods != "true" {
+			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied: \"%s\" is a system catalog", tbl.Name)}
+		}
+	}
+	return nil
+}
+
 // execTruncate truncates the named relations. tempTables marks an ON COMMIT
 // DELETE ROWS truncate: the FK-check failure then raises PG's temp-specific
 // message (heap_truncate_check_FKs tempTables branch, catalog/heap.c:3738)
@@ -17795,6 +17812,9 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
+		}
+		if err := o.checkTruncateRel(tbl); err != nil {
+			return err
 		}
 		only := len(s.Only) > i && s.Only[i]
 		if _, exists := tableSet[tbl.OID]; !exists {
@@ -25853,6 +25873,10 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 		touched := make(map[int16]bool)
 		for _, cp := range ac.Privileges {
 			privs := expandColumnPrivs(cp.Privilege)
+			if tbl.IsSequence && slices.ContainsFunc(privs, func(p string) bool { return p != "SELECT" }) {
+				o.ctx.AddWarningWithHint("0LP01", fmt.Sprintf("sequence \"%s\" only supports SELECT column privileges", tbl.Name), "")
+				privs = slices.DeleteFunc(slices.Clone(privs), func(p string) bool { return p != "SELECT" })
+			}
 			if len(privs) == 0 {
 				continue
 			}
@@ -29485,6 +29509,9 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		// acquireRelLockTxn becomes a no-op (display-only), preserving the
 		// historical behaviour for any exotic mode.
 		lmMode, _ := lmgr.ParseMode(s.Mode)
+		if err := checkLockTable(o.ctx, tbl, lmMode); err != nil {
+			return err
+		}
 		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, o.ctx.Catalog, visited); err != nil {
 			return err
 		}
