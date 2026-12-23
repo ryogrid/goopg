@@ -9,9 +9,7 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// evalFloatMath is sqrt, exp, ln, log and power for float8 (float.c). numeric
-// arguments take it too, so their results have the precision of a float8 and
-// not the scale numeric_sqrt and the others select.
+// evalFloatMath is sqrt, exp, ln, log and power for float8 (float.c).
 func evalFloatMath(name string, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
 	in := make([]float64, len(x.Args))
 	null := false
@@ -87,6 +85,18 @@ func evalFloatMath(name string, x *optimizer.FuncCall, slot SlotView, ctx *Conte
 		return NullDatum, errFloatUnderflow
 	}
 	return floatTextDatum(PGFloatOut(r, 64)), nil
+}
+
+// isFloatNegation tells whether x is float8um or float4um.
+func isFloatNegation(x *optimizer.UnaryOp) bool {
+	return x.Op == parser.OpUnaryNeg && isFloatResultType(optimizer.ExprType(x.Operand).Name)
+}
+
+func negateFloat(d Datum, pos int) (Datum, error) {
+	if (d.Kind == KindInt || d.Kind == KindNumeric) && d.Int == 0 && d.Flags == 0 {
+		return negativeZero, nil
+	}
+	return evalUnary(parser.OpUnaryNeg, d, pos)
 }
 
 // floatOperand is f, the value of e read from its text, as the float8 operators

@@ -87,3 +87,12 @@ var enumConditionsScript string
 func TestPort_EnumConditions(t *testing.T) {
 	sameAsPG(t, enumConditionsScript)
 }
+
+//go:embed testdata/evaluator_values.sql
+var evaluatorValuesScript string
+
+// TestPort_EvaluatorValues: the bounds of ranges, DISTINCT in array_agg and
+// string_agg, -0, rounding, and numeric sqrt, exp, ln, log and power.
+func TestPort_EvaluatorValues(t *testing.T) {
+	sameAsPG(t, evaluatorValuesScript)
+}
