@@ -20,7 +20,7 @@ func (o *ddlOp) columnFromDef(table string, c parser.ColumnDef) (catalog.Column,
 	if err := checkTypeUsage(o.ctx, c.Type.Name); err != nil {
 		return catalog.Column{}, err
 	}
-	typ, declared, err := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args}, c.Type.Schema, c.Type.Pos())
+	typ, declared, err := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args, IsArray: c.Type.IsArray}, c.Type.Schema, c.Type.Pos())
 	if err != nil {
 		return catalog.Column{}, err
 	}
@@ -47,7 +47,7 @@ func (o *ddlOp) columnFromDef(table string, c parser.ColumnDef) (catalog.Column,
 	}
 	col := catalog.Column{
 		Name:              c.Name,
-		Type:              catalog.Type{Name: typ.Name, Args: append([]int64(nil), typ.Args...), IsArray: c.Type.IsArray},
+		Type:              catalog.Type{Name: typ.Name, Args: append([]int64(nil), typ.Args...), IsArray: typ.IsArray},
 		DeclaredTypeName:  declared,
 		NotNull:           c.NotNull || c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name),
 		GeneratedExpr:     c.GeneratedExpr,

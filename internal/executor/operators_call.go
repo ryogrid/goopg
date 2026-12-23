@@ -511,7 +511,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 				return nil, &ExecError{Code: "42P13", Pos: o.plan.Stmt.Pos(),
 					Message: "not enough arguments for procedure"}
 			}
-			coerced, err := coerceDatumToType(o.args[i], declared, o.plan.Stmt.Pos(), fmt.Sprintf("argument %d", i+1))
+			coerced, err := coerceArgument(o.ctx, o.args[i], declared, o.plan.Stmt.Pos(), i)
 			if err != nil {
 				return nil, err
 			}
@@ -527,7 +527,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 				return nil, &ExecError{Code: "42P13", Pos: o.plan.Stmt.Pos(),
 					Message: "not enough arguments for procedure"}
 			}
-			coerced, err := coerceDatumToType(o.args[i], declared, o.plan.Stmt.Pos(), fmt.Sprintf("argument %d", i+1))
+			coerced, err := coerceArgument(o.ctx, o.args[i], declared, o.plan.Stmt.Pos(), i)
 			if err != nil {
 				return nil, err
 			}

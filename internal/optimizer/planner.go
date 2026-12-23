@@ -18952,7 +18952,7 @@ func exprType(e Expr) catalog.Type {
 				}
 			}
 			return catalog.Type{Name: "numeric"}
-		case "power", "exp", "ln", "log", "sqrt":
+		case "power", "exp", "ln", "log", "sqrt", "pi":
 			return catalog.Type{Name: "float8"}
 		case "radius", "diameter":
 			// radius(circle)/diameter(circle) → float8 (circle_radius /
@@ -20916,7 +20916,7 @@ func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Colu
 	if !ok || d == nil {
 		return 0, 0
 	}
-	if isArray {
+	if isArray && !(c.Type.IsArray && !im.IsArrayOfDomain(c.Type, d, tbl.DBOid)) {
 		return d.ArrayOID, d.OID
 	}
 	return d.OID, 0

@@ -1411,7 +1411,12 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 		if c == nil {
 			continue
 		}
-		if err := c.check(ctx, row[i]); err != nil {
+		if cols[i].Type.IsArray && im.IsArrayOfDomain(cols[i].Type, c.domain, ctx.CurrentDatabaseOid) {
+			err = c.checkElements(ctx, cols[i].Type, row[i])
+		} else {
+			err = c.check(ctx, row[i])
+		}
+		if err != nil {
 			return err
 		}
 	}

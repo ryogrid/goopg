@@ -1247,6 +1247,12 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// ResultType this predicate accepts to ExprAdapter — i.e. back to HERE
 		// — so if the two disagreed, the fallback would land in the branch it
 		// was diverted to avoid. M0127-PS6.2 sibling audit.
+		if isJSONBContains(x) {
+			if x.Op == parser.OpContainedBy {
+				left, right = right, left
+			}
+			return evalJSONBContains(left, right)
+		}
 		if isFloatResultType(x.ResultType) {
 			// The float operators are strict.
 			if left.IsNull() || right.IsNull() {
@@ -1269,6 +1275,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			} else {
 				rf = float64(right.Int)
 			}
+			lf, rf = floatOperand(x.Left, lf), floatOperand(x.Right, rf)
 			var fResult float64
 			switch x.Op {
 			case parser.OpAdd:
@@ -1290,10 +1297,15 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				// Fall through to normal evaluation for unsupported ops.
 				goto normalBinaryOp
 			}
-			// Format the float64 result using PostgreSQL's float8out format (%.15g).
-			// Return as a string datum — the dispatch layer's appendFloat8Text will
-			// re-parse it as float64 for proper scientific notation display. M0097-0003.
-			fs := strconv.FormatFloat(fResult, 'g', 15, 64)
+			// float8out, or float4out for two reals.
+			bits := 64
+			if isRealType(x.ResultType) {
+				bits, fResult = 32, float64(float32(fResult))
+			}
+			if err := checkFloatRange(x.Op, lf, rf, fResult); err != nil {
+				return Datum{}, err
+			}
+			fs := PGFloatOut(fResult, bits)
 			// For integer-valued results like -1 or 1, parseNumericFast gives the clean
 			// representation (no trailing ".0"). For scientific notation or fractional
 			// values, keep as string for float-format display.
@@ -1403,6 +1415,10 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				return Datum{}, err
 			}
 			return NewBoolDatum(res), nil
+		}
+		if elems, ok := rowCtorElems(x.Operand); ok {
+			res, err := evalRowNullTest(&optimizer.RowExpr{Elems: elems}, x.Negated, slot, ctx)
+			return NewBoolDatum(res), err
 		}
 		operand, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
@@ -8897,14 +8913,19 @@ func truncTimestampWall(unit string, t time.Time) (time.Time, bool) {
 // evalAge implements age(ts) and age(ts2, ts1) → interval. M0097-0004.
 func evalAge(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
 	var ts1, ts2 time.Time
+	zone := sessionTimeZoneLocation(timeZoneFromCtx(ctx))
 	switch len(x.Args) {
 	case 1:
 		d, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d.IsNull() || d.Kind != KindTime {
 			return NullDatum, err
 		}
-		ts1 = d.TimeValue().UTC()
-		ts2 = ctx.Now.UTC()
+		if d.IsTimestampPosInf() || d.IsTimestampNegInf() {
+			return NewIntervalInfinity(d.IsTimestampNegInf()), nil
+		}
+		// current_date at midnight.
+		y, m, day := ctx.Now.In(zone).Date()
+		ts1, ts2 = ageClock(x.Args[0], d, zone), time.Date(y, m, day, 0, 0, 0, 0, time.UTC)
 	case 2:
 		d2, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d2.IsNull() || d2.Kind != KindTime {
@@ -8914,27 +8935,53 @@ func evalAge(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil || d1.IsNull() || d1.Kind != KindTime {
 			return NullDatum, err
 		}
-		ts2 = d2.TimeValue().UTC()
-		ts1 = d1.TimeValue().UTC()
+		inf := func(d Datum) bool { return d.IsTimestampPosInf() || d.IsTimestampNegInf() }
+		switch {
+		case inf(d1) && inf(d2) && d1.Int == d2.Int:
+			return NullDatum, &ExecError{Code: "22008", Message: "interval out of range"}
+		case inf(d2):
+			return NewIntervalInfinity(d2.IsTimestampPosInf()), nil
+		case inf(d1):
+			return NewIntervalInfinity(d1.IsTimestampNegInf()), nil
+		}
+		ts2, ts1 = ageClock(x.Args[0], d2, zone), ageClock(x.Args[1], d1, zone)
 	default:
 		return NullDatum, nil
 	}
-	// Compute year/month/day difference the PostgreSQL way.
-	years := ts2.Year() - ts1.Year()
-	months := int(ts2.Month()) - int(ts1.Month())
-	days := ts2.Day() - ts1.Day()
+	// The symbolic difference of the later from the earlier (timestamp_age); a
+	// day that is short comes from the month of the earlier one.
+	sign, late, early := 1, ts2, ts1
+	if ts2.Before(ts1) {
+		sign, late, early = -1, ts1, ts2
+	}
+	clock := func(t time.Time) time.Duration {
+		return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute +
+			time.Duration(t.Second())*time.Second + time.Duration(t.Nanosecond())
+	}
+	micros := (clock(late) - clock(early)).Microseconds()
+	days := late.Day() - early.Day()
+	months := (late.Year()-early.Year())*12 + int(late.Month()) - int(early.Month())
+	if micros < 0 {
+		micros += (24 * time.Hour).Microseconds()
+		days--
+	}
 	if days < 0 {
+		days += time.Date(early.Year(), early.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 		months--
-		// Days in the month prior to ts2.
-		prevMonth := time.Date(ts2.Year(), ts2.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
-		days += prevMonth.Day()
 	}
-	if months < 0 {
-		years--
-		months += 12
+	return NewIntervalDatumFull(int32(sign*months), int32(sign*days), int64(sign)*micros), nil
+}
+
+// ageClock is the wall clock of d, the value of e: a timestamptz is taken in the
+// session's zone (timestamptz_age).
+func ageClock(e optimizer.Expr, d Datum, zone *time.Location) time.Time {
+	t := d.TimeValue().UTC()
+	switch strings.ToLower(optimizer.ExprType(e).Name) {
+	case "timestamptz", "timestamp with time zone":
+		t = t.In(zone)
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 	}
-	totalMonths := int32(years*12 + months)
-	return NewIntervalDatum(totalMonths, int32(days)), nil
+	return t
 }
 
 // buildIndexDefString delegates to catalog.BuildIndexDef. M0097-0023.
@@ -15925,7 +15972,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			if s.IsNull() {
-				return NewStringDatum("NULL"), nil
+				return NullDatum, nil // strict, unlike quote_nullable
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return NewStringDatum(pgQuoteLiteral(s.StringValue())), nil
@@ -16350,6 +16397,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if v.Kind == KindInt && scale == 0 {
 				return v, nil
 			}
+			if len(x.Args) == 1 && isFloatResultType(optimizer.ExprType(x.Args[0]).Name) {
+				f, ferr := strconv.ParseFloat(v.Format(), 64)
+				if ferr != nil {
+					return v, nil // NaN
+				}
+				return floatTextDatum(PGFloatOut(math.RoundToEven(f), 64)), nil // dround
+			}
 			// numeric_round is exact decimal rounding (M0146-0087).
 			if v.Kind == KindNumeric && scale >= -1000 && scale <= 1000 {
 				return roundNumericExact(v, int(scale)), nil
@@ -16495,83 +16549,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return newNumeric(m, scale), nil
 		}
-	case "sqrt":
+	case "sqrt", "exp", "ln":
 		if len(x.Args) == 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			f, ferr := strconv.ParseFloat(v.Format(), 64)
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			result := math.Sqrt(f)
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
+			return evalFloatMath(name, x, slot, ctx)
 		}
 	case "power", "pow":
 		if len(x.Args) == 2 {
-			base, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			exp, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || base.IsNull() || exp.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			b, _ := strconv.ParseFloat(base.Format(), 64)
-			e, _ := strconv.ParseFloat(exp.Format(), 64)
-			result := math.Pow(b, e)
-			if result == math.Trunc(result) {
-				return Datum{Kind: KindInt, Int: int64(result)}, nil
-			}
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
+			return evalFloatMath("power", x, slot, ctx)
 		}
-	case "exp":
-		if len(x.Args) == 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			f, _ := strconv.ParseFloat(v.Format(), 64)
-			result := math.Exp(f)
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
-		}
-	case "ln", "log":
-		if len(x.Args) >= 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			f, _ := strconv.ParseFloat(v.Format(), 64)
-			var result float64
-			if name == "ln" || len(x.Args) == 1 {
-				result = math.Log(f)
-			} else {
-				base, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err != nil {
-					return NullDatum, err
-				}
-				b, _ := strconv.ParseFloat(base.Format(), 64)
-				result = math.Log(f) / math.Log(b)
-			}
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
+	case "log":
+		if n := len(x.Args); n == 1 || n == 2 {
+			return evalFloatMath(name, x, slot, ctx)
 		}
 	case "gcd":
 		// gcd(a, b) — greatest common divisor, non-negative. M0097-0003.
@@ -17021,18 +17009,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil {
 				return NullDatum, cmp.Or(e1, e2)
 			}
-			var elems []string
-			if !arrD.IsNull() {
-				elems = parseTextArray(arrD.StringValue())
-			}
-			var elemStr string
-			if elemD.IsNull() {
-				elemStr = "NULL"
-			} else {
-				elemStr = elemD.Format()
-			}
-			elems = append(elems, elemStr)
-			return NewStringDatum(formatTextArray(elems)), nil
+			// The parsed elements do not tell NULL from "NULL"; `||` keeps it.
+			return evalArrayConcat(arrD, elemD, concatArrayAppend, ctx)
 		}
 
 	case "array_prepend":
@@ -17043,18 +17021,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil {
 				return NullDatum, cmp.Or(e1, e2)
 			}
-			var elems []string
-			if !arrD.IsNull() {
-				elems = parseTextArray(arrD.StringValue())
-			}
-			var elemStr string
-			if elemD.IsNull() {
-				elemStr = "NULL"
-			} else {
-				elemStr = elemD.Format()
-			}
-			elems = append([]string{elemStr}, elems...)
-			return NewStringDatum(formatTextArray(elems)), nil
+			// The parsed elements do not tell NULL from "NULL"; `||` keeps it.
+			return evalArrayConcat(elemD, arrD, concatArrayPrepend, ctx)
 		}
 
 	case "array_cat":
@@ -17090,8 +17058,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// PG's array_remove is NotStrict on the element (a NULL element removes the
 		// array's NULL entries) but returns NULL for a NULL array. Element matching
 		// uses the type's default btree equality; goopg's text-array representation
-		// compares the formatted element text, with a NULL element matching the
-		// "NULL" placeholder produced by the array_append/_cat siblings.
+		// compares the formatted element text.
 		if len(x.Args) == 2 {
 			arrD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			elemD, e2 := evalExprSlot(x.Args[1], slot, ctx)
@@ -17101,19 +17068,19 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if arrD.IsNull() {
 				return NullDatum, nil
 			}
-			target := "NULL"
+			target := ""
 			if !elemD.IsNull() {
 				target = elemD.Format()
 			}
-			src := parseTextArray(arrD.StringValue())
-			out := make([]string, 0, len(src))
-			for _, e := range src {
-				if e == target {
+			out, nulls := []string{}, []bool{}
+			for _, e := range parseTextArrayElems(arrD.StringValue()) {
+				null := !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL")
+				if null == elemD.IsNull() && (null || e.Text == target) {
 					continue
 				}
-				out = append(out, e)
+				out, nulls = append(out, e.Text), append(nulls, null)
 			}
-			return NewStringDatum(formatTextArray(out)), nil
+			return NewStringDatum(formatTextArrayWithNulls(out, nulls)), nil
 		}
 
 	case "array_dims":

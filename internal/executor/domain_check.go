@@ -8,6 +8,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // domainChecker holds the constraints of a domain and of the domains below it
@@ -18,6 +19,7 @@ type domainChecker struct {
 	domain  *catalog.Domain
 	notNull bool
 	checks  []compiledDomainCheck
+	enum    []*catalog.EnumType // of value, nil if it is not an enum
 }
 
 type compiledDomainCheck struct {
@@ -80,10 +82,39 @@ func compileDomainChecker(ctx *Context, im *catalog.InMemory, name string) (*dom
 			c.checks = append(c.checks, compiledDomainCheck{ck.Name, e})
 		}
 	}
+	if et, ok := enumInputType(ctx, base.Name); ok && !base.IsArray {
+		c.enum = []*catalog.EnumType{et}
+	}
 	if !c.notNull && len(c.checks) == 0 {
 		return nil, nil
 	}
 	return c, nil
+}
+
+// checkElements checks each element of v, a value of a column of type t, which
+// is an array of the domain.
+func (c *domainChecker) checkElements(ctx *Context, t catalog.Type, v Datum) error {
+	if v.IsNull() || strings.HasSuffix(t.Name, "[]") {
+		return nil
+	}
+	arr, ok := parseMDArrayText(v.StringValue(), array.ElemDelim(t.Name))
+	if !ok {
+		return nil
+	}
+	t.IsArray = false
+	for _, e := range arr.elems {
+		d := NullDatum
+		if e.Quoted || !strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+			var err error
+			if d, err = typedFieldInput(ctx, t, e.Text, 0); err != nil {
+				return err
+			}
+		}
+		if err := c.check(ctx, d); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // check is ExecEvalConstraintNotNull and ExecEvalConstraintCheck. A NULL value
@@ -95,8 +126,10 @@ func (c *domainChecker) check(ctx *Context, v Datum) error {
 			Message: fmt.Sprintf("domain %s does not allow null values", strings.ToLower(c.domain.Name)),
 		}
 	}
+	row := Row{v}
+	applyEnumColumns(row, c.enum)
 	for _, ck := range c.checks {
-		ok, err := evalExpr(ck.expr, Row{v}, ctx)
+		ok, err := evalExpr(ck.expr, row, ctx)
 		if err != nil {
 			return err
 		}
