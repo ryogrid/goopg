@@ -79,7 +79,7 @@ func evalConst(cat catalog.Catalog, e optimizer.Expr, typ catalog.Type, user boo
 		if user || !ok || !strings.HasPrefix(ee.Code, "22") {
 			return nil, nil // it fails when it is reached
 		}
-		pos := ee.Pos
+		pos := 0 // only the input function of a literal has one
 		if c, ok := e.(*optimizer.CastExpr); ok {
 			if lit, ok := c.Operand.(*optimizer.StringConst); ok && lit.IsUntyped() {
 				pos = lit.Pos()

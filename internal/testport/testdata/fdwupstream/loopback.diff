@@ -222,18 +222,13 @@
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
 # WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;
--                                                                  QUERY PLAN                                                                  
------------------------------------------------------------------------------------------------------------------------------------------------
-+                              QUERY PLAN                               
-+-----------------------------------------------------------------------
+                                                                   QUERY PLAN                                                                  
+ ----------------------------------------------------------------------------------------------------------------------------------------------
   Foreign Scan on public.ft1
 -   Output: c1, to_tsvector('custom_search'::regconfig, c3)
--   Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = 642)) AND ((length(to_tsvector('public.custom_search'::regconfig, c3)) > 0))
--(3 rows)
 +   Output: c1, to_tsvector('custom_search', c3)
-+   Filter: (length(to_tsvector('custom_search', ft1.c3)) > 0)
-+   Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = 642))
-+(4 rows)
+    Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = 642)) AND ((length(to_tsvector('public.custom_search'::regconfig, c3)) > 0))
+ (3 rows)
 #### 477 textsearch
 # SELECT c1, to_tsvector('custom_search'::regconfig, c3) FROM ft1
 # WHERE c1 = 642 AND length(to_tsvector('custom_search'::regconfig, c3)) > 0;
@@ -242,8 +237,7 @@
 - 642 | '00642':1
 -(1 row)
 +ERROR:  function to_tsvector does not exist
-+LINE 2: WHERE c1 = 642 AND length(to_tsvector('custom_search'::regco...
-+                                  ^
++CONTEXT:  remote SQL command: SELECT "C 1", c3 FROM "S 1"."T 1" WHERE (("C 1" = 642)) AND ((length(to_tsvector('public.custom_search'::regconfig, c3)) > 0))
 #### 485 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # 	SELECT * FROM ft2 ORDER BY ft2.c1, random();
@@ -2253,79 +2247,6 @@
           Relations: (public.ft1 t1) SEMI JOIN (public.ft2 t2)
           Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" < 20)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r3 WHERE ((r3."C 1" > 10)) AND ((date(r3.c5) = '1970-01-17'::date)) AND ((r3.c3 = r1.c3)))
  (7 rows)
-#### 1193 custom
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st4(1);
--                                              QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
-+                                         QUERY PLAN                                          
-+---------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft1 t1
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
-+   Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
- (3 rows)
-#### 1196 names
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st5('foo', 1);
-                                          QUERY PLAN                                          
- ---------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft1 t1
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Filter: (t1.c8 = 'foo'::user_enum)
-+   Filter: (t1.c8 = $1)
-    Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
- (4 rows)
-#### 1197 names
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st5('foo', 1);
-                                          QUERY PLAN                                          
- ---------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft1 t1
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Filter: (t1.c8 = 'foo'::user_enum)
-+   Filter: (t1.c8 = $1)
-    Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
- (4 rows)
-#### 1198 names
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st5('foo', 1);
-                                          QUERY PLAN                                          
- ---------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft1 t1
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Filter: (t1.c8 = 'foo'::user_enum)
-+   Filter: (t1.c8 = $1)
-    Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
- (4 rows)
-#### 1199 names
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st5('foo', 1);
-                                          QUERY PLAN                                          
- ---------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft1 t1
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Filter: (t1.c8 = 'foo'::user_enum)
-+   Filter: (t1.c8 = $1)
-    Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
- (4 rows)
-#### 1200 names
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st5('foo', 1);
-                                          QUERY PLAN                                          
- ---------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft1 t1
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
--   Filter: (t1.c8 = 'foo'::user_enum)
-+   Filter: (t1.c8 = $1)
-    Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
- (4 rows)
-#### 1201 custom
-# EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st5('foo', 1);
--                                              QUERY PLAN                                               
---------------------------------------------------------------------------------------------------------
-+                                         QUERY PLAN                                          
-+---------------------------------------------------------------------------------------------
-  Foreign Scan on public.ft1 t1
-    Output: c1, c2, c3, c4, c5, c6, c7, c8
-    Filter: (t1.c8 = $1)
--   Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = $1::integer))
-+   Remote SQL: SELECT "C 1", c2, c3, c4, c5, c6, c7, c8 FROM "S 1"."T 1" WHERE (("C 1" = 1))
- (4 rows)
 #### 1208 output
 # EXPLAIN (VERBOSE, COSTS OFF) EXECUTE st7;
 -                                                                                             QUERY PLAN                                                                                              
@@ -2508,20 +2429,15 @@
 #   ORDER BY ft2.c1 LIMIT 10;
 -                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                      
 ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-- Foreign Scan
--   Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
++                                                                                                                                                                                                                                 QUERY PLAN                                                                                                                                                                                                                                 
++----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+  Foreign Scan
+    Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
 -   Relations: ((((public.ft2) INNER JOIN (public.ft4)) SEMI JOIN (public.ft5)) INNER JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
 -   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r6.c1, r6.c2, r6.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r6 ON (((r1.c2 = r6.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r9 WHERE ((r8.c1 = r9.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r7 WHERE ((r6.c1 = r7.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
--(4 rows)
-+                                                                                                                                                                                                                           QUERY PLAN                                                                                                                                                                                                                            
-+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+ Limit
-+   Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3, ft5_1.c1, ft5_1.c2, ft5_1.c3, ft4_1.c1, ft4_1.c2, ft4_1.c3
-+   ->  Foreign Scan
-+         Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
-+         Relations: ((((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)) SEMI JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
-+         Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r7.c1, r7.c2, r7.c3, r8.c1, r8.c2, r8.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r7 ON (((r1.c2 = r7.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r10 WHERE ((r8.c1 = r10.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r9 WHERE ((r1.c2 = r9.c1))) ORDER BY r1."C 1" ASC NULLS LAST
-+(6 rows)
++   Relations: ((((public.ft2) INNER JOIN (public.ft4)) INNER JOIN (public.ft5)) SEMI JOIN (public.ft5 ft5_1)) SEMI JOIN (public.ft4 ft4_1)
++   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r7.c1, r7.c2, r7.c3, r8.c1, r8.c2, r8.c3 FROM (("S 1"."T 1" r1 INNER JOIN "S 1"."T 3" r7 ON (((r1.c2 = r7.c1)) AND ((r1."C 1" > 900)))) INNER JOIN "S 1"."T 4" r8 ON (((r1.c2 <= r8.c1)))) WHERE EXISTS (SELECT NULL FROM "S 1"."T 3" r10 WHERE ((r8.c1 = r10.c1))) AND EXISTS (SELECT NULL FROM "S 1"."T 4" r9 WHERE ((r1.c2 = r9.c1))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
+ (4 rows)
 #### 1419 join,rtindex
 # EXPLAIN (verbose, costs off)
 # SELECT ft2.* FROM ft2 WHERE
@@ -2539,30 +2455,6 @@
 +   Relations: ((public.ft2) SEMI JOIN (public.ft4)) SEMI JOIN (public.ft2 ft2_1)
 +   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" > 900)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r4 WHERE ((r1."C 1" = r4."C 1"))) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r2 WHERE ((r1.c2 = r2.c2))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
  (4 rows)
-#### 1434 limit,output
-# EXPLAIN (verbose, costs off)
-# SELECT * FROM ft2 ftupper WHERE
-#    EXISTS (
-# 	SELECT c1 FROM ft2 WHERE
-# 	  EXISTS (SELECT 1 FROM ft4 WHERE ft4.c2 = ft2.c2) AND c1 = ftupper.c1 )
-#   AND ftupper.c1 > 900
-#   ORDER BY ftupper.c1 LIMIT 10;
--                                                                                                                                                          QUERY PLAN                                                                                                                                                           
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-- Foreign Scan
--   Output: ftupper.c1, ftupper.c2, ftupper.c3, ftupper.c4, ftupper.c5, ftupper.c6, ftupper.c7, ftupper.c8
--   Relations: (public.ft2 ftupper) SEMI JOIN ((public.ft2) SEMI JOIN (public.ft4))
--   Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" > 900)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r2 WHERE ((r1."C 1" = r2."C 1")) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r3 WHERE ((r2.c2 = r3.c2)))) ORDER BY r1."C 1" ASC NULLS LAST LIMIT 10::bigint
--(4 rows)
-+                                                                                                                                                     QUERY PLAN                                                                                                                                                     
-+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+ Limit
-+   Output: ftupper.c1, ftupper.c2, ftupper.c3, ftupper.c4, ftupper.c5, ftupper.c6, ftupper.c7, ftupper.c8, ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8, ft4.c1, ft4.c2, ft4.c3
-+   ->  Foreign Scan
-+         Output: ftupper.c1, ftupper.c2, ftupper.c3, ftupper.c4, ftupper.c5, ftupper.c6, ftupper.c7, ftupper.c8
-+         Relations: (public.ft2 ftupper) SEMI JOIN ((public.ft2) SEMI JOIN (public.ft4))
-+         Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1."C 1" > 900)) AND EXISTS (SELECT NULL FROM "S 1"."T 1" r2 WHERE ((r1."C 1" = r2."C 1")) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r3 WHERE ((r2.c2 = r3.c2)))) ORDER BY r1."C 1" ASC NULLS LAST
-+(6 rows)
 #### 1449 join,rtindex,columns
 # EXPLAIN (verbose, costs off)
 # 	SELECT ft2.*, ft4.* FROM ft2 INNER JOIN

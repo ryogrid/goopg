@@ -66,3 +66,10 @@ select i from t where setting() = '1';
 select i from t where setting() = '1';
 set app.x = 2;
 select i from t where setting() = '1';
+-- the smallest number has no negative
+SELECT -('-9223372036854775808'::int8);
+SELECT -('-2147483648'::int4);
+SELECT -('-32768'::int2);
+SELECT - -2147483648, -(-2147483647), pg_typeof(-2147483648);
+SELECT -(a::int2) FROM (VALUES (-32768)) v(a);
+SELECT 'x'::text::int;

@@ -186,3 +186,16 @@ select i from t where setting() = '1';
 set app.x = 2;
 SET
 select i from t where setting() = '1';
+-- the smallest number has no negative
+SELECT -('-9223372036854775808'::int8);
+ERROR:  bigint out of range
+SELECT -('-2147483648'::int4);
+ERROR:  integer out of range
+SELECT -('-32768'::int2);
+ERROR:  smallint out of range
+SELECT - -2147483648, -(-2147483647), pg_typeof(-2147483648);
+2147483648|2147483647|integer
+SELECT -(a::int2) FROM (VALUES (-32768)) v(a);
+ERROR:  smallint out of range
+SELECT 'x'::text::int;
+ERROR:  invalid input syntax for type integer: "x"

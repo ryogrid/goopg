@@ -74,8 +74,10 @@ func (f *folder) fold(e Expr) Expr {
 	// ── Unary operator ─────────────────────────────────────────────────
 	case *UnaryOp:
 		operand := f.fold(x.Operand)
-		if folded := tryFoldUnaryOp(x.pos, x.Op, operand); folded != nil {
-			return folded
+		if !negationOverflows(x, operand) {
+			if folded := tryFoldUnaryOp(x.pos, x.Op, operand); folded != nil {
+				return folded
+			}
 		}
 		out := &UnaryOp{pos: x.pos, Op: x.Op, Operand: operand}
 		if v := f.simplify(out); v != nil {
@@ -785,6 +787,18 @@ func tryFoldBinaryOp(pos int, op parser.OpCode, l, r Expr) Expr {
 		return nil // silently skip: leave expression unfolded on type mismatch
 	}
 	return result
+}
+
+// negationOverflows reports the smallest number of int4 or int8 as the operand of a
+// minus that no literal contains: doNegate reads `- -2147483648` as an int8.
+func negationOverflows(x *UnaryOp, operand Expr) bool {
+	ic, ok := operand.(*IntegerConst)
+	if !ok || x.Op != parser.OpUnaryNeg || ic.Value != math.MinInt64 && (ic.Value != math.MinInt32 || ic.Wide) {
+		return false
+	}
+	_, minus := x.Operand.(*UnaryOp)
+	_, number := x.Operand.(*IntegerConst)
+	return !minus && !number || ic.Value == math.MinInt64
 }
 
 // tryFoldUnaryOp attempts to evaluate a unary operation on a literal.

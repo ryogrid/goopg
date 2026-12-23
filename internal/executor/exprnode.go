@@ -443,6 +443,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		childA := s.buildExprCtx(t.Operand, ctx)
 		(*s)[idx].childA = childA
 		(*s)[idx].payload[0] = uint8(t.Op)
+		(*s)[idx].payload[1] = negationOverflow(t)
 		binary.LittleEndian.PutUint32((*s)[idx].payload[4:], uint32(int32(t.Pos())))
 		return idx
 
@@ -730,7 +731,11 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 		if err != nil {
 			return Datum{}, err
 		}
-		return evalUnary(op, operand, int(int32(binary.LittleEndian.Uint32(n.payload[4:]))))
+		result, err := evalUnary(op, operand, int(int32(binary.LittleEndian.Uint32(n.payload[4:]))))
+		if err == nil && n.payload[1] != 0 {
+			err = fastIntOverflow(n, &result)
+		}
+		return result, err
 
 	case ExprAdapter:
 		return evalExprSlot(n.orig, slot, ctx)
@@ -1052,6 +1057,24 @@ func fastCompareDatum(a, b *Datum) (int, bool) {
 		return 1, true
 	}
 	return 0, true
+}
+
+// negationOverflow is the width that the result of int2um or int4um has to fit, for
+// fastIntOverflow.
+func negationOverflow(x *optimizer.UnaryOp) uint8 {
+	if x.Op != parser.OpUnaryNeg {
+		return 0
+	}
+	if ic, ok := x.Operand.(*optimizer.IntegerConst); ok && ic.Value != -1<<31 {
+		return 0 // -(2147483648) is int4, but its operand is int8
+	}
+	switch strings.ToLower(optimizer.ExprType(x.Operand).Name) {
+	case "int2", "smallint":
+		return ovfInt2
+	case "int4", "int", "integer":
+		return ovfInt4
+	}
+	return 0
 }
 
 // fastIntOverflow is the int2/int4 overflow check shared by the per-row

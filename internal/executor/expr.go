@@ -632,7 +632,11 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isFloatNegation(x) {
 			return negateFloat(operand, x.Pos())
 		}
-		return evalUnary(x.Op, operand, x.Pos())
+		result, err := evalUnary(x.Op, operand, x.Pos())
+		if err == nil && (result.Kind == KindInt && (result.Int == 1<<31 || result.Int == 1<<15)) {
+			err = fastIntOverflow(&ExprNode{payload: [40]byte{1: negationOverflow(x)}}, &result)
+		}
+		return result, err
 	case *optimizer.CastExpr:
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
