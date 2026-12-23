@@ -182,7 +182,7 @@ func fullTableFKCheck(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignK
 		return err
 	}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, childTbl, snapDetachEpoch(ctx)) {
+		for _, child := range foreignKeyPartitions(im, childTbl, snapDetachEpoch(ctx)) {
 			if err := fullTableFKCheckRel(ctx, childTbl, child, fk); err != nil {
 				return err
 			}
@@ -233,10 +233,10 @@ func fullTableFKCheckRel(ctx *Context, ownerTbl, leafTbl *catalog.Table, fk cata
 // fk-partitioned-1 deferral). Scoped to a partitioned parent that actually has
 // FKs, so non-FK partition attaches are unaffected.
 func cloneAndValidateAttachPartitionFKs(ctx *Context, parentTbl, childTbl *catalog.Table) error {
-	if parentTbl == nil || childTbl == nil || len(parentTbl.ForeignKeys) == 0 {
+	if parentTbl == nil || childTbl == nil {
 		return nil
 	}
-	for _, pfk := range parentTbl.ForeignKeys {
+	for _, pfk := range append(slices.Clip(parentTbl.ForeignKeys), parentForeignKeys(ctx, parentTbl)...) {
 		// Resolve the parent constraint's reported name once, then carry it onto
 		// the clone so the validation error names the parent constraint.
 		clone := pfk
@@ -518,13 +518,23 @@ func snapDetachEpoch(_ *Context) uint64 {
 	return transam.CurrentPartitionDetachEpoch()
 }
 
+// foreignKeyPartitions are the relations beside tbl that hold the rows of a
+// foreign key on or to tbl: its partitions. The queries of ri_triggers.c read a
+// table that is not partitioned with ONLY, without its inheritance children.
+func foreignKeyPartitions(im *catalog.InMemory, tbl *catalog.Table, snapEpoch uint64) []*catalog.Table {
+	if tbl.PartitionMethod == "" {
+		return nil
+	}
+	return allDescendants(im, tbl, snapEpoch)
+}
+
 func scanTableForMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (bool, error) {
 	found, err := scanRelForMatch(ctx, tbl, colNames, vals)
 	if err != nil || found {
 		return found, err
 	}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, tbl, snapDetachEpoch(ctx)) {
+		for _, child := range foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx)) {
 			found, err = scanRelForMatch(ctx, child, colNames, vals)
 			if err != nil || found {
 				return found, err
@@ -956,7 +966,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		// first clean match, accumulate the first pending xmax we see.
 		// Recursive expansion is required for multi-level partition trees.
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, child := range allDescendants(im, tbl, snapDetachEpoch(ctx)) {
+			for _, child := range foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx)) {
 				cfound, cpending, cerr := scanRelForFKMatch(ctx, child, colNames, vals)
 				if cerr != nil {
 					return false, cerr
@@ -1044,8 +1054,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) (holder storage.TransactionID, found bool, err error) {
 	tables := []*catalog.Table{childTbl}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
-		tables = append(tables, im.PartitionChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
+		tables = append(tables, foreignKeyPartitions(im, childTbl, 0)...)
 	}
 	for _, t := range tables {
 		rel := ctx.Catalog.RelFileNode(t)

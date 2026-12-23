@@ -11790,6 +11790,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				// Phase 2: finalize the detach.
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints, mirroring PG's
@@ -11820,6 +11821,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			} else {
 				// Plain DETACH / DETACH FINALIZE: single-phase. FINALIZE also
 				// completes a partition left in the incomplete-detach state by a
@@ -11848,6 +11852,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 					return werr
 				}
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints — twin of the
@@ -11877,6 +11882,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			}
 
 		case parser.AlterIndexAttachPartition:
@@ -15756,13 +15764,29 @@ func (o *ddlOp) validateFKConstraintExistingRows(fkOwnerTbl *catalog.Table, fk c
 		return err
 	}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
+		for _, child := range foreignKeyPartitions(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
 			if err := o.validateFKConstraintExistingRowsRel(fkOwnerTbl, child, fk); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// keepForeignKeys gives a detached partition the foreign keys that it had from
+// its parents as its own.
+func (o *ddlOp) keepForeignKeys(tbl *catalog.Table, fks []catalog.ForeignKey) error {
+	if len(fks) == 0 {
+		return nil
+	}
+	before := tbl.ForeignKeys
+	recordCatalogUndo(o.ctx, func() { tbl.ForeignKeys = before })
+	tbl.ForeignKeys = slices.Clip(before)
+	for _, fk := range fks {
+		fk.OID = o.allocConstraintOID(fk.Name)
+		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
+	}
+	return o.syncConstraintCatalogRow(tbl)
 }
 
 // validateFKConstraintExistingRowsRel scans every live row of exactly
