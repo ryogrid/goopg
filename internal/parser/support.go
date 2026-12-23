@@ -4446,3 +4446,9 @@ func asRangeVars(v any) []RangeVar {
 	rvs, _ := v.([]RangeVar)
 	return rvs
 }
+
+// isBareValues is the opposite of transformInsertStmt's isGeneralSelect.
+func isBareValues(s *SelectStmt) bool {
+	return s != nil && len(s.ValuesRows) > 0 && len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil &&
+		len(s.Locking) == 0 && s.With == nil && s.SetOp == nil && s.SetOpOperand == nil
+}

@@ -4141,7 +4141,7 @@ insert_source:
 				// executor see legacy's InsertStmt.Rows shape.
 				sel, _ := $1.(*SelectStmt)
 				i := &insSrc{}
-				if sel != nil && len(sel.ValuesRows) > 0 {
+				if isBareValues(sel) {
 					i.rows = sel.ValuesRows
 					sel.ValuesRows = nil
 				} else if sel != nil {

@@ -133,7 +133,7 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 		case *optimizer.Project:
 			if proj == nil {
 				proj = x
-			} else if !onlyColumns(x.Targets) {
+			} else if !x.Placed() && !onlyColumns(x.Targets) {
 				return nil, false
 			}
 			first = x.Child
@@ -142,7 +142,7 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 		case *optimizer.Sort:
 			if proj != nil {
 				for _, k := range x.Keys {
-					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: x.Child})
+					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: optimizer.UnplacedInput(x.Child)})
 				}
 			}
 			passing[x] = true
@@ -175,11 +175,12 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 	var top []optimizer.TargetExpr
 	var text []string
 	schema := proj.Output()
-	for i, t := range proj.Targets {
+	for i := range proj.Targets {
 		if i < len(schema) && schema[i].Resjunk {
 			continue
 		}
-		e := optimizer.TargetExpr{Expr: t, Over: proj.Child}
+		var e optimizer.TargetExpr
+		e.Expr, e.Over = optimizer.PlacedTarget(proj, i)
 		top, text = append(top, e), append(text, originText(e, reg, qualify))
 	}
 	for _, k := range keys {

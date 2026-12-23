@@ -330,6 +330,8 @@ type projectState struct {
 	// *optimizer.CTIDExpr (`SELECT ctid ... ORDER BY ...`). Same contract
 	// as filterState.needsCTID. EX3-05 Cut A.
 	needsCTID bool
+	// copyComputed is projectOp.copyComputed.
+	copyComputed bool
 }
 
 // limitState is the per-node state for OpLimit.
@@ -347,6 +349,9 @@ type limitState struct {
 	skipped        int64
 	withTies       bool
 	inTiesPhase    bool
+	childPlan      optimizer.Node
+	childOpen      bool // the child was opened: not with LIMIT 0
+	boundErr       error
 	ctx            *Context
 }
 
@@ -691,41 +696,23 @@ func opOpen(tree *opTreeSlab, idx int32, ctx *Context) error {
 		s.inTiesPhase = false
 		s.tieKeyVals = nil
 		s.ctx = ctx
-		if err := opOpen(tree, n.childA, ctx); err != nil {
-			return err
-		}
-		if s.limitExprIdx != noExpr {
-			v, err := evalFastExpr(tree.exprs, s.limitExprIdx, nil, ctx)
-			if err != nil {
-				return err
-			}
-			if v.IsNull() {
-				// NULL LIMIT means no limit (return all rows) — unless WITH TIES. M0097-0042.
-				if s.withTies {
-					return &ExecError{Code: "22004",
-						Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
+		s.limitCount, s.offsetCount, s.boundErr = evalLimitBounds(s.limitExprIdx, s.offsetExprIdx,
+			func(idx int32) (Datum, error) {
+				if idx == noExpr {
+					return NullDatum, nil
 				}
-			} else {
-				if v.Kind != KindInt {
-					return &ExecError{Code: "42804", Message: "LIMIT must be integer"}
-				}
-				s.limitCount = v.Int
-			}
+				return evalFastExpr(tree.exprs, idx, nil, ctx)
+			})
+		if s.boundErr != nil {
+			s.childOpen = false
+			return nil
 		}
-		if s.offsetExprIdx != noExpr {
-			v, err := evalFastExpr(tree.exprs, s.offsetExprIdx, nil, ctx)
-			if err != nil {
-				return err
-			}
-			// NULL OFFSET means no offset (start from beginning). M0097-0042.
-			if !v.IsNull() {
-				if v.Kind != KindInt {
-					return &ExecError{Code: "42804", Message: "OFFSET must be integer"}
-				}
-				s.offsetCount = v.Int
-			}
+		s.childOpen = s.limitCount != 0
+		if !s.childOpen {
+			return openSkippedScans(ctx, s.childPlan) // LIMIT_EMPTY
 		}
-		return nil
+		setSlabTupleBound(tree, n.childA, tuplesNeeded(s.limitCount, s.offsetCount, s.withTies))
+		return opOpen(tree, n.childA, ctx)
 
 	case OpUpdate:
 		s := n.state.(*updateOpState)
@@ -784,6 +771,11 @@ func opClose(tree *opTreeSlab, idx int32) error {
 		return opClose(tree, n.childA)
 
 	case OpLimit:
+		s := n.state.(*limitState)
+		if !s.childOpen {
+			return nil
+		}
+		s.childOpen = false
 		return opClose(tree, n.childA)
 
 	case OpUpdate:
@@ -934,6 +926,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if err != nil {
 			return err
 		}
+		if s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
+			v = ownComputedValue(v)
+		}
 		s.outCells[i] = v
 	}
 	dst.Cells = s.outCells
@@ -954,6 +949,12 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 // WITH TIES support added M0097-0042.
 func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	s := n.state.(*limitState)
+	if s.boundErr != nil {
+		return s.boundErr
+	}
+	if !s.childOpen {
+		return EOF
+	}
 	for s.skipped < s.offsetCount {
 		if err := opNext(tree, n.childA, dst); err != nil {
 			return err

@@ -625,6 +625,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil {
 			return Datum{}, err
 		}
+		if isFloatNegation(x) {
+			return negateFloat(operand, x.Pos())
+		}
 		return evalUnary(x.Op, operand, x.Pos())
 	case *optimizer.CastExpr:
 		if dom, base := domainCastWithTypmod(ctx, x); dom != nil {
@@ -1247,6 +1250,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// ResultType this predicate accepts to ExprAdapter — i.e. back to HERE
 		// — so if the two disagreed, the fallback would land in the branch it
 		// was diverted to avoid. M0127-PS6.2 sibling audit.
+		if isNumericPower(x) {
+			return numericMathResult("power", []Datum{left, right})
+		}
 		if isJSONBContains(x) {
 			if x.Op == parser.OpContainedBy {
 				left, right = right, left
@@ -1306,6 +1312,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				return Datum{}, err
 			}
 			fs := PGFloatOut(fResult, bits)
+			if fs == "-0" {
+				return negativeZero, nil
+			}
 			// For integer-valued results like -1 or 1, parseNumericFast gives the clean
 			// representation (no trailing ".0"). For scientific notation or fractional
 			// values, keep as string for float-format display.
@@ -1771,10 +1780,10 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 	// not the divide-by-zero code — for 0 ^ negative and negative ^
 	// non-integer.
 	if a == 0 && b < 0 {
-		return 0, &ExecError{Code: "22023", Pos: pos, Message: "zero raised to a negative power is undefined"}
+		return 0, &ExecError{Code: "2201F", Pos: pos, Message: "zero raised to a negative power is undefined"}
 	}
 	if a < 0 && math.Floor(b) != b {
-		return 0, &ExecError{Code: "22023", Pos: pos, Message: "a negative number raised to a non-integer power yields a complex result"}
+		return 0, &ExecError{Code: "2201F", Pos: pos, Message: "a negative number raised to a non-integer power yields a complex result"}
 	}
 
 	// Infinite exponent: handle before infinite base so it doesn't matter
@@ -1978,7 +1987,7 @@ func evalBinary(op parser.OpCode, left, right Datum, pos int, ctx *Context) (Dat
 		if !aok || !bok {
 			return Datum{}, &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("operator %s requires numeric operands", op)}
 		}
-		result, err := dpow(a, b, pos)
+		result, err := dpow(a, b, 0)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -3496,6 +3505,9 @@ func evalLikeEscapePattern(x *optimizer.LikeEscapePattern, slot SlotView, ctx *C
 	if esc.IsNull() {
 		return NullDatum, nil
 	}
+	// like_escape(text, text)
+	pat, esc = comparisonOperandsAsBpchar(parser.OpEq, pat, esc,
+		declaredBpcharTypmod(x.Pattern), declaredBpcharTypmod(x.Escape), false, false)
 	patStr, patOK := datumAsString(pat)
 	escStr, escOK := datumAsString(esc)
 	if !patOK || !escOK {
@@ -4617,6 +4629,9 @@ func arraySubscriptElemDatum(elemType, elem string) (Datum, bool) {
 		// ARRAY[9.5,10.2]::float8[] answered t (text: "9.5" > "10.2") where PG
 		// answers f. A spelling parseNumeric cannot take (scientific notation)
 		// falls through to the pre-existing text behaviour rather than guessing.
+		if elem == "-0" && isFloatResultType(elemType) {
+			return negativeZero, true
+		}
 		if v, scale, ok := parseNumericFast(elem); ok {
 			return Datum{Kind: KindNumeric, Int: v, Scale: scale}, true
 		}
@@ -6041,6 +6056,12 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 		}
 		intTarget := strings.ToLower(targetType)
 		switch intTarget {
+		case "float8", "double precision", "float":
+			if isFloat4Source { // ftod: from the four bytes, not from their shortest text
+				if f, err := strconv.ParseFloat(d.Format(), 32); err == nil {
+					return floatTextDatum(PGFloatOut(f, 64)), nil
+				}
+			}
 		case "int2", "smallint":
 			n, err := roundFn(d, pos)
 			if err != nil {
@@ -6659,22 +6680,8 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return newNumeric(m, int(s)), nil
 		}
 		// Normalize KindNumeric through float64 to strip trailing zeros (0.0→0). M0097-0003.
-		if d.Kind == KindNumeric {
-			text := numericText(d)
-			f, err := strconv.ParseFloat(text, 64)
-			if err != nil {
-				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type float8: %q", text)}
-			}
-			normalized := strconv.FormatFloat(f, 'f', -1, 64)
-			if v, s, ok := parseNumericFast(normalized); ok {
-				return Datum{Kind: KindNumeric, Int: v, Scale: s}, nil
-			}
-			m, s, parseErr := parseNumeric(normalized)
-			if parseErr != nil {
-				return d, nil // unexpected, keep original
-			}
-			return newNumeric(m, int(s)), nil
+		if d.Kind == KindNumeric { // the value rounds through the type's text
+			return floatInDatumOrErr(numericText(d), 32, pos)
 		}
 		return d, nil
 	case "float", "float8", "double precision":
@@ -6691,22 +6698,8 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		}
 		// Normalize KindNumeric through float64 to strip trailing zeros (0.0→0). M0097-0003.
 		// PostgreSQL float8out uses printf-style format that removes trailing zeros.
-		if d.Kind == KindNumeric {
-			text := numericText(d)
-			f, err := strconv.ParseFloat(text, 64)
-			if err != nil {
-				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type float8: %q", text)}
-			}
-			normalized := strconv.FormatFloat(f, 'f', -1, 64)
-			if v, s, ok := parseNumericFast(normalized); ok {
-				return Datum{Kind: KindNumeric, Int: v, Scale: s}, nil
-			}
-			m, s, parseErr := parseNumeric(normalized)
-			if parseErr != nil {
-				return d, nil // unexpected, keep original
-			}
-			return newNumeric(m, int(s)), nil
+		if d.Kind == KindNumeric { // the value rounds through the type's text
+			return floatInDatumOrErr(numericText(d), 64, pos)
 		}
 		// Integer → float8: promote to KindNumeric so float arithmetic applies.
 		// Without this, float8(count(*)) / scalar_int uses integer division (→ 0).
@@ -7081,6 +7074,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// M0097-0056: prevents 'foo'::numeric from succeeding silently.
 		switch d.Kind {
 		case KindNumeric:
+			d.Flags &^= flagNegativeZero // numeric has no -0
 			return d, nil
 		case KindInt:
 			return numericFromInt(d.Int), nil
@@ -11686,6 +11680,13 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context
 
 	var elems []string
 	var nulls []bool
+	// Arrays become the sub-arrays of the result (accumArrayResultArr).
+	elem := catalog.Type{}
+	if out := x.Plan.Output(); len(out) > 0 {
+		elem = out[0].Type
+	}
+	ofArrays := elem.IsArray || strings.HasSuffix(elem.Name, "[]")
+	var dims []int
 	for {
 		slot, err := op.Next()
 		if err == EOF {
@@ -11699,15 +11700,42 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context
 			return Datum{}, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("ARRAY subquery returned %d columns, expected 1", len(r))}
 		}
 		d := r[0]
-		if d.IsNull() {
+		if ofArrays {
+			text, shape, err := subArrayElement(d, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if len(elems) > 0 && !sameArrayShape(shape, dims) {
+				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate arrays of different dimensionality"}
+			} else if len(shape) == 0 {
+				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate empty arrays"}
+			}
+			dims, elems = shape, append(elems, text)
+		} else if d.IsNull() {
 			elems = append(elems, "")
 			nulls = append(nulls, true)
 		} else {
-			elems = append(elems, d.Format())
+			elems = append(elems, formatDatumDateStyle(d, ctx))
 			nulls = append(nulls, false)
 		}
 	}
+	if ofArrays {
+		return NewStringDatum("{" + strings.Join(elems, ",") + "}"), nil
+	}
 	return NewStringDatum(formatTextArrayWithNulls(elems, nulls)), nil
+}
+
+// subArrayElement is an array that array_agg or ARRAY(SELECT) accumulates.
+func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
+	if d.IsNull() {
+		return "", nil, &ExecError{Code: "22004", Message: "cannot accumulate null arrays"}
+	}
+	text := formatDatumDateStyle(d, ctx)
+	shape, ok := arrayTextShape(text)
+	if !ok {
+		return "", nil, &ExecError{Code: "0A000", Message: "array_agg over arrays with non-default lower bounds is not supported"}
+	}
+	return text, shape, nil
 }
 
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
@@ -11999,6 +12027,11 @@ func concatOperandsAsText(op parser.OpCode, left, right Datum, lbp, rbp int64) (
 func comparisonOperandsAsBpchar(op parser.OpCode, left, right Datum, lbp, rbp int64, lLit, rLit bool) (Datum, Datum) {
 	switch op {
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	case parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike,
+		parser.OpRegexMatch, parser.OpRegexNoMatch, parser.OpRegexIMatch, parser.OpRegexINoMatch:
+		// bpchar ~~ text and text ~~ text are the only candidates: the pattern
+		// is cast to text, the value of the left side keeps its blanks.
+		lbp, lLit, rLit = 0, false, false
 	default:
 		return left, right
 	}
@@ -15431,6 +15464,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || s.IsNull() {
 				return NullDatum, err
 			}
+			// PL/pgSQL calls the function by its name.
+			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
+				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
+					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				}
+			}
 			return NewStringDatum(strings.ToUpper(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
 		}
@@ -15439,6 +15478,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			s, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || s.IsNull() {
 				return NullDatum, err
+			}
+			// PL/pgSQL calls the function by its name.
+			if t := optimizer.ExprType(x.Args[0]); !t.IsArray && t.Name != "text" {
+				if _, ok := lookupRangeTypeForIO(t.Name, ctx); ok {
+					return rangeBoundValue(name == "lower", t.Name, s, x.Pos(), ctx)
+				}
 			}
 			return NewStringDatum(strings.ToLower(
 				bpcharArgAsText(x.Args[0], s.StringValue()))), nil
@@ -16337,104 +16382,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return v, nil
 		}
-	case "ceil", "ceiling":
-		if len(x.Args) == 1 {
+	case "ceil", "ceiling", "floor", "round", "trunc", "sign":
+		if n := len(x.Args); n == 1 || n == 2 && (name == "round" || name == "trunc") {
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
 			if err != nil || v.IsNull() {
 				return NullDatum, err
-			}
-			if v.Kind == KindInt {
-				return v, nil
-			}
-			f, ferr := strconv.ParseFloat(v.Format(), 64)
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			return Datum{Kind: KindInt, Int: int64(math.Ceil(f))}, nil
-		}
-	case "floor":
-		if len(x.Args) == 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			if v.Kind == KindInt {
-				return v, nil
-			}
-			f, ferr := strconv.ParseFloat(v.Format(), 64)
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			return Datum{Kind: KindInt, Int: int64(math.Floor(f))}, nil
-		}
-	case "round":
-		if len(x.Args) >= 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			// PG: round(±Infinity) = ±Infinity for both float8 and numeric
-			// (dround / numeric_round). The julian/epoch infinity results of
-			// EXTRACT/date_part are carried as the strings "Infinity"/"-Infinity"
-			// (no numeric-Infinity wire type in goopg) — pass them through instead
-			// of ParseFloat/FormatFloat, which would mangle them to "+Inf"/"-Inf".
-			// The regress extract/date_part blocks round() the julian column
-			// (timestamptz.sql) and expect ±Infinity on the infinity rows
-			// (timestamptz.out:1341-1342, 1187-1188). M0134-0076.
-			if s := v.Format(); s == "Infinity" || s == "-Infinity" {
-				return v, nil
-			}
-			scale := int64(0)
-			if len(x.Args) >= 2 {
-				sc, serr := evalExprSlot(x.Args[1], slot, ctx)
-				if serr != nil {
-					return NullDatum, serr
-				}
-				if !sc.IsNull() {
-					scale = sc.Int
-				}
-			}
-			if v.Kind == KindInt && scale == 0 {
-				return v, nil
-			}
-			if len(x.Args) == 1 && isFloatResultType(optimizer.ExprType(x.Args[0]).Name) {
-				f, ferr := strconv.ParseFloat(v.Format(), 64)
-				if ferr != nil {
-					return v, nil // NaN
-				}
-				return floatTextDatum(PGFloatOut(math.RoundToEven(f), 64)), nil // dround
-			}
-			// numeric_round is exact decimal rounding (M0146-0087).
-			if v.Kind == KindNumeric && scale >= -1000 && scale <= 1000 {
-				return roundNumericExact(v, int(scale)), nil
-			}
-			f, ferr := strconv.ParseFloat(v.Format(), 64)
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			factor := math.Pow(10, float64(scale))
-			rounded := math.Round(f*factor) / factor
-			sv := strconv.FormatFloat(rounded, 'f', int(scale), 64)
-			m, sc2, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc2)), nil
-		}
-	case "trunc":
-		if len(x.Args) >= 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			if v.Kind == KindInt {
-				return v, nil
 			}
 			// macaddr_trunc (mac.c): trunc(macaddr) zeroes the last 3 octets.
 			// Detected the same way as the ~/&/| macaddr operators above —
 			// there is no static type tag on Datum, only the text shape.
 			// M0134-0138.
-			if v.Kind == KindString {
+			if name == "trunc" && v.Kind == KindString {
 				if a, b, c, d, e, f, merr := parseMacaddrLiteral(v.StringValue()); merr == nil {
 					a, b, c, d, e, f = macaddrTruncOctets(a, b, c, d, e, f)
 					return NewStringDatum(macaddrCanonicalText(a, b, c, d, e, f)), nil
@@ -16447,48 +16405,26 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return NewStringDatum(macaddr8CanonicalText(a, b, c, d, e, f, g, h)), nil
 				}
 			}
-			f, ferr := strconv.ParseFloat(v.Format(), 64)
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			scale := int64(0)
-			if len(x.Args) >= 2 {
-				sc, serr := evalExprSlot(x.Args[1], slot, ctx)
-				if serr != nil {
-					return NullDatum, serr
+			scale := 0
+			if n == 2 {
+				s, err := evalExprSlot(x.Args[1], slot, ctx)
+				if err != nil || s.IsNull() {
+					return NullDatum, err
 				}
-				if !sc.IsNull() {
-					scale = sc.Int
+				scale = int(s.Int)
+				// Only numeric has the form with a scale; an integer is cast.
+				if v.Kind == KindInt {
+					v = NewNumericInt64Datum(v.Int, 0)
 				}
 			}
-			factor := math.Pow(10, float64(scale))
-			truncated := math.Trunc(f*factor) / factor
-			return Datum{Kind: KindInt, Int: int64(truncated)}, nil
-		}
-	case "sign":
-		if len(x.Args) == 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
+			if name == "ceiling" {
+				name = "ceil"
 			}
-			if v.Kind == KindInt {
-				if v.Int > 0 {
-					return Datum{Kind: KindInt, Int: 1}, nil
-				} else if v.Int < 0 {
-					return Datum{Kind: KindInt, Int: -1}, nil
-				}
-				return Datum{Kind: KindInt, Int: 0}, nil
+			d, ok := evalRounding(name, x.Args[0], v, scale)
+			if !ok {
+				return NullDatum, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: %q", v.Format())}
 			}
-			f, ferr := strconv.ParseFloat(v.Format(), 64)
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			if f > 0 {
-				return Datum{Kind: KindInt, Int: 1}, nil
-			} else if f < 0 {
-				return Datum{Kind: KindInt, Int: -1}, nil
-			}
-			return Datum{Kind: KindInt, Int: 0}, nil
+			return d, nil
 		}
 	case "scale":
 		// numeric_scale: the display scale of a numeric, NULL for NaN and the
@@ -16551,15 +16487,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 	case "sqrt", "exp", "ln":
 		if len(x.Args) == 1 {
-			return evalFloatMath(name, x, slot, ctx)
+			return evalMathFunc(name, x, slot, ctx)
 		}
 	case "power", "pow":
 		if len(x.Args) == 2 {
-			return evalFloatMath("power", x, slot, ctx)
+			return evalMathFunc("power", x, slot, ctx)
 		}
 	case "log":
 		if n := len(x.Args); n == 1 || n == 2 {
-			return evalFloatMath(name, x, slot, ctx)
+			return evalMathFunc(name, x, slot, ctx)
 		}
 	case "gcd":
 		// gcd(a, b) — greatest common divisor, non-negative. M0097-0003.

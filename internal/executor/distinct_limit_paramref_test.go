@@ -5,7 +5,7 @@ package executor
 // §2.5, open problem C1 in 02-open-problems.md): TestDistinctLimitAppliesAboveDistinct
 // (distinct_limit_test.go) only pins the R83 fix for a literal `LIMIT 100`,
 // which resolves to *optimizer.IntegerConst. `limitBoundMovable`
-// (tuplefraction.go) special-cased only that shape and left `LIMIT $1`
+// (removed since: the Limit is always above) special-cased only that shape and left `LIMIT $1`
 // (*optimizer.ParamRef, extended-protocol bound parameter) on the
 // pre-R83 truncate-before-DISTINCT order — the exact bug class R83 fixed,
 // just reachable through a different LIMIT expression shape. A ParamRef

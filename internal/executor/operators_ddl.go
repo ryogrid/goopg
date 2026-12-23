@@ -20982,6 +20982,9 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	viewEvAction := tbl.ViewDef
 	if ctx.Pool != nil && tbl.ViewDef != "" && (tbl.IsMatView || tbl.View != nil) {
 		viewEvAction, tbl.RuleIsCanonical = canonicalViewEvAction(ctx, tbl, tbl.ViewDef)
+		if !tbl.RuleIsCanonical && tbl.View != nil {
+			viewEvAction = parser.StoreViewQuery(viewEvAction, tbl.View)
+		}
 	}
 	// The relation's rowtype and its array type (AddNewRelationType) go in
 	// before the pg_class row whose reltype points at them: a PG node's

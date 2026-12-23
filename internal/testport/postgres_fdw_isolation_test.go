@@ -72,11 +72,11 @@ func TestPort_PostgresFdwLockGroupedJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	explain := func(options, lock string) string {
-		join := "LEFT JOIN"
+		join := " LEFT JOIN "
 		if lock != "l" {
-			join = "JOIN" // its tables could not be locked on the nullable side
+			join = " JOIN " // no lock on the nullable side
 		}
-		rows, err := db.Query("EXPLAIN (" + options + ") SELECT l.i, ft.v, fu.v FROM l " + join + " (ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF " + lock)
+		rows, err := db.Query("EXPLAIN (" + options + ") SELECT l.i, ft.v, fu.v FROM l" + join + "(ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF " + lock)
 		if err != nil {
 			t.Fatal(err)
 		}

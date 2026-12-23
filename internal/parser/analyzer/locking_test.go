@@ -32,12 +32,14 @@ func TestAnalyzeForUpdateOfTableNameWithoutAlias(t *testing.T) {
 	}
 }
 
-// TestAnalyzeForUpdateWithoutFrom: PostgreSQL accepts it, there is just nothing
-// to lock.
-func TestAnalyzeForUpdateWithoutFrom(t *testing.T) {
-	if err := Analyze(parseOne(t, "SELECT 1 FOR UPDATE"), analyzerCatalog(t)); err != nil {
-		t.Errorf("Analyze: %v", err)
+// TestAnalyzeForUpdateWithoutFromClause: there is nothing to lock, which
+// transformLockingClause accepts.
+func TestAnalyzeForUpdateWithoutFromClause(t *testing.T) {
+	cat := analyzerCatalog(t)
+	if err := Analyze(parseOne(t, "SELECT 1 FOR UPDATE"), cat); err != nil {
+		t.Fatalf("Analyze: %v", err)
 	}
+	expectAnalyzeCode(t, cat, "SELECT 1 FOR UPDATE OF t", "42P01")
 }
 
 // TestAnalyzeForUpdateRejectsGroupBy — aggregation produces

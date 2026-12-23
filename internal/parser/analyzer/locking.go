@@ -95,6 +95,11 @@ func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
 		if err := CheckSelectLocking(s, lc.Strength, ctx.cat); err != nil {
 			return err
 		}
+		if len(lc.Targets) == 0 {
+			if err := checkLockedItems(s, nil, lc.Strength, ctx.cat); err != nil {
+				return err
+			}
+		}
 		for i := range lc.Targets {
 			name := lc.Target(i)
 			if name.Schema != "" {
@@ -108,6 +113,39 @@ func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
 			if kind != "" {
 				return analyzeError(name.Pos(), "0A000", fmt.Sprintf("%s cannot be applied to %s", lc.Strength, kind))
 			}
+			if err := checkLockedItems(s, &name.Name, lc.Strength, ctx.cat); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkLockedItems applies a locking clause to the subqueries in FROM, or to the
+// one called only.
+func checkLockedItems(s *parser.SelectStmt, only *string, strength parser.LockStrength, cat catalog.Catalog) error {
+	for _, rv := range s.From {
+		sub := rv.Subquery
+		if sub == nil {
+			continue
+		}
+		if !rv.GroupedJoin() {
+			if only != nil && !strings.EqualFold(rv.Alias, *only) {
+				continue
+			}
+			if err := CheckSelectLocking(sub, strength, cat); err != nil {
+				return err
+			}
+			for sub.SetOpOperand != nil && sub.SetOp == nil {
+				sub = sub.SetOpOperand
+			}
+		}
+		in := only
+		if !rv.GroupedJoin() {
+			in = nil
+		}
+		if err := checkLockedItems(sub, in, strength, cat); err != nil {
+			return err
 		}
 	}
 	return nil
