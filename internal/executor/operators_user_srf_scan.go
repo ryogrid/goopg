@@ -48,6 +48,11 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		args[i] = d
 	}
 	o.rows, o.records, o.idx = nil, nil, 0
+	if o.plan.RecordColumns != nil {
+		var err error
+		o.records, err = callRecordFunction(ctx, r, args, o.plan.RecordColumns, o.plan.Pos())
+		return err
+	}
 	if r.Language == "c" {
 		var err error
 		o.records, err = evalCFunctionSetof(r, args, ctx)

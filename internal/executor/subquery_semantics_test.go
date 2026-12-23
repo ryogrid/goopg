@@ -21,8 +21,8 @@ package executor
 //	t1(a, b) = (1,10) (2,20) (3,30) (4,NULL)
 //	t2(a, b) = (1,10) (1,11) (3,NULL)
 //
-// Every case runs TWICE — once with the sublink pull-up pass enabled (the
-// default) and once with `planner.SetSubqueryUnnestEnabled(false)` — because
+// Every case runs TWICE — as written, and with OFFSET 0 in every subquery, which
+// keeps an EXISTS from being pulled up (simplify_EXISTS_query) — because
 // the count-bug and NULL rows are precisely where the decorrelated plan and the
 // SubPlan path can silently diverge. The two paths are pinned separately, and
 // which one is wrong is itself diagnostic: a divergence on the unnested path
@@ -39,8 +39,6 @@ package executor
 import (
 	"strings"
 	"testing"
-
-	"github.com/goopg/goopg/internal/optimizer"
 )
 
 // known pins a divergence that exists at HEAD: the rows goopg actually returns
@@ -550,39 +548,34 @@ func TestSubquerySemanticsMatrix(t *testing.T) {
 			if tc.skip != "" {
 				t.Skip(tc.skip)
 			}
-			for _, unnest := range []bool{true, false} {
-				path := "unnested"
-				bad := tc.badUnnested
-				if !unnest {
-					path = "subplan"
-					bad = tc.badSubplan
+			for _, path := range []string{"unnested", "subplan"} {
+				sql, bad := tc.sql, tc.badUnnested
+				if path == "subplan" {
+					sql, bad = withOffsetZero(tc.sql), tc.badSubplan
 				}
 				t.Run(path, func(t *testing.T) {
 					ctx, cleanup := newSemanticsFixture(t)
 					defer cleanup()
 
-					optimizer.SetSubqueryUnnestEnabled(unnest)
-					defer optimizer.SetSubqueryUnnestEnabled(true)
-
-					rows, err := runQueryWithErr(ctx, tc.sql)
+					rows, err := runQueryWithErr(ctx, sql)
 					if tc.wantErrCode != "" {
 						if err == nil {
-							t.Fatalf("%s: expected SQLSTATE %s, got %d rows", tc.sql, tc.wantErrCode, len(rows))
+							t.Fatalf("%s: expected SQLSTATE %s, got %d rows", sql, tc.wantErrCode, len(rows))
 						}
 						if !strings.Contains(err.Error(), tc.wantErrCode) {
-							t.Fatalf("%s: expected SQLSTATE %s, got %v", tc.sql, tc.wantErrCode, err)
+							t.Fatalf("%s: expected SQLSTATE %s, got %v", sql, tc.wantErrCode, err)
 						}
 						return
 					}
 					if err != nil {
-						t.Fatalf("%s: %v", tc.sql, err)
+						t.Fatalf("%s: %v", sql, err)
 					}
 
 					got := renderRows(rows)
 					if bad == nil {
 						if !equalStrings(got, tc.want) {
 							t.Fatalf("%s\nSQL:  %s\npath: %s\ngot   %v\nwant  %v (PG 18.3)",
-								tc.desc, tc.sql, path, got, tc.want)
+								tc.desc, sql, path, got, tc.want)
 						}
 						return
 					}
@@ -591,12 +584,32 @@ func TestSubquerySemanticsMatrix(t *testing.T) {
 							"This path has a PINNED KNOWN BUG and its behaviour just changed.\n"+
 							"got    %v\npinned %v\nPG     %v\nbug:   %s\nexpected fix: %s\n"+
 							"If the fix landed, re-pin this path as green (drop the `bad` entry).",
-							tc.desc, tc.sql, path, got, bad.rows, tc.want, bad.why, bad.fixedIn)
+							tc.desc, sql, path, got, bad.rows, tc.want, bad.why, bad.fixedIn)
 					}
 				})
 			}
 		})
 	}
+}
+
+// withOffsetZero adds OFFSET 0 to every subquery of sql.
+func withOffsetZero(sql string) string {
+	var out strings.Builder
+	var subquery []bool
+	for i := 0; i < len(sql); i++ {
+		switch sql[i] {
+		case '(':
+			subquery = append(subquery, strings.HasPrefix(strings.ToUpper(sql[i+1:]), "SELECT "))
+		case ')':
+			n := len(subquery) - 1
+			if subquery[n] {
+				out.WriteString(" OFFSET 0")
+			}
+			subquery = subquery[:n]
+		}
+		out.WriteByte(sql[i])
+	}
+	return out.String()
 }
 
 func equalStrings(a, b []string) bool {

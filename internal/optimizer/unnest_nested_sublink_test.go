@@ -1,12 +1,6 @@
 package optimizer
 
-// R2-2 (bundle phase S4b / D3.3): nested-sublink tolerance for EXISTS
-// pull-up. Before this stage, canUnnestExistsExpr bailed wholesale on
-// ANY nested sublink; now a nested sublink whose references stay inside
-// the body rides into the semi/anti build side as an ordinary SubPlan,
-// while a reference that reaches PAST the body still bails — the deep
-// escape check in collectUnnestParamsAndResiduals is what tells the two
-// apart (Level > planDepth = escaping).
+// Nested sublinks in the body of an EXISTS that is pulled up.
 //
 // Why the escape check matters (the F7 hazard these tests pin): after a
 // pull-up the outer query's row is no longer on the executor's
@@ -107,11 +101,10 @@ func TestNestedSublinkLevel1Unnests(t *testing.T) {
 	}
 }
 
-// TestNestedSublinkLevel2Bails: the nested sublink references the TRUE
-// outer query (t1, Level 2 seen from inside it) — the pull-up must
-// bail, because after unnesting the body would run as a join input with
-// t1's row no longer on the OuterRows stack.
-func TestNestedSublinkLevel2Bails(t *testing.T) {
+// TestNestedSublinkLevel2: the nested sublink references the TRUE outer query
+// (t1, Level 2 seen from inside it). The EXISTS is pulled up; every reference
+// must keep a row that supplies it.
+func TestNestedSublinkLevel2(t *testing.T) {
 	cat := twoTablesCatalog(t)
 	sql := "SELECT x FROM t1 WHERE EXISTS (" +
 		"SELECT 1 FROM t2 WHERE t2.y = t1.x AND t2.z IN (" +
@@ -120,11 +113,11 @@ func TestNestedSublinkLevel2Bails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if findExistsExpr(node) == nil {
-		t.Fatalf("escaping-ref EXISTS disappeared; it must stay a SubPlan:\n%s", planString(node))
+	if j := hasSemiOrAntiJoin(node); j == nil {
+		t.Fatalf("the EXISTS was not pulled up:\n%s", planString(node))
 	}
-	if j := hasSemiOrAntiJoin(node); j != nil {
-		t.Fatalf("escaping-ref EXISTS was pulled up into a %v join:\n%s", j.Type, planString(node))
+	if planHasOuterRef(node) {
+		t.Fatalf("an outer reference dangles past the plan root:\n%s", planString(node))
 	}
 }
 
@@ -136,8 +129,7 @@ func TestNestedSublinkLevel2Bails(t *testing.T) {
 // plan), so the EXISTS now converts — matching PG, which pulls this
 // shape too. What the pin keeps is the hazard underneath: no
 // OuterColumnRef may dangle past the plan root, the exact wrong-results
-// case the old refusal prevented. A nested ANY whose link reads the
-// emitting scope still declines (TestNestedSublinkLevel2Bails).
+// case the old refusal prevented.
 func TestOperandHiddenOuterRefBails(t *testing.T) {
 	cat := twoTablesCatalog(t)
 	sql := "SELECT x FROM t1 WHERE EXISTS (" +
@@ -162,42 +154,6 @@ func TestOperandHiddenOuterRefBails(t *testing.T) {
 	if dangling {
 		t.Fatalf("an OuterColumnRef escapes the plan root — the dangling-"+
 			"reference hazard the old refusal prevented:\n%s", planString(node))
-	}
-}
-
-// TestNestedSublinkCloneNotShared pins the F7 fix at the clone layer:
-// cloning a body that carries a nested sublink must deep-copy the
-// sublink node AND its inner plan, so a later in-place mutation of the
-// clone cannot leak into the original tree (pre-fix, cloneExprLeaf's
-// default arm returned the sublink by shared pointer).
-func TestNestedSublinkCloneNotShared(t *testing.T) {
-	body, _, origIn := nestedRefFixture(1)
-
-	cloned, err := clonePlanReplacingOuter(body, map[*OuterColumnRef]*ColumnRef{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	clonedFilter, ok := cloned.(*Filter)
-	if !ok {
-		t.Fatalf("clone root is %T, want *Filter", cloned)
-	}
-	clonedIn, ok := clonedFilter.Predicate.(*InExpr)
-	if !ok {
-		t.Fatalf("clone predicate is %T, want *InExpr", clonedFilter.Predicate)
-	}
-	if clonedIn == origIn {
-		t.Fatal("nested sublink node is SHARED between clone and original")
-	}
-	if clonedIn.Plan == origIn.Plan {
-		t.Fatal("nested sublink inner plan is SHARED between clone and original (the F7 aliasing trap)")
-	}
-
-	// Mutate the clone's nested plan; the original must be unaffected.
-	clonedNestedFilter := clonedIn.Plan.(*Filter)
-	clonedNestedFilter.Predicate = &BooleanConst{Value: false}
-	origNestedFilter := origIn.Plan.(*Filter)
-	if _, isBool := origNestedFilter.Predicate.(*BooleanConst); isBool {
-		t.Fatal("mutating the clone's nested plan leaked into the original tree")
 	}
 }
 

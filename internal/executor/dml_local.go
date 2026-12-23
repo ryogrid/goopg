@@ -745,7 +745,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, o.merge.src)
+		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, from, old, stored)
 	}
 	o.retFrom, o.retOldTID = tbl, old
 	o.retTID, o.hasRetTID = stored, true
@@ -866,7 +866,7 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		return false, err
 	}
 	if o.merge != nil {
-		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, m.toTarget(full), nil, o.merge.src)
+		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, m.toTarget(full), nil, from, t.ptr, t.ptr)
 	}
 	o.retTID, o.hasRetTID, o.retFrom = t.ptr, true, m.tbl
 	return true, o.appendDeleteRetRowWithUsing(m.toTarget(full), from)

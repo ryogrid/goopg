@@ -23,7 +23,7 @@ import "fmt"
 //     collector shared with collectJoinQualNames / mergeSortKeyNames) per
 //     GroupExpr, per aggregate Arg / Arg2 / ExtraArg, and per OrderBy /
 //     WithinGroupOrderBy key Expr — the same per-expression enumeration
-//     walkPlanExprs' Aggregate arm performs (unnest.go:1054-1075), minus the
+//     walkPlanExprs' Aggregate arm performs (planwalk.go:1054-1075), minus the
 //     two fields that arm omits:
 //   - any AggregateCall.Filter present → UNKNOWN. walkPlanExprs' Aggregate
 //     arm now walks Filter (B-01c window cut), but the group derivation

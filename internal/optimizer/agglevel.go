@@ -45,6 +45,9 @@ type aggWalker struct {
 	call   func(e parser.Expr) error
 	column func(*parser.ColumnRef)
 	rel    func(parser.RangeVar)
+	// enterQuery is called for each subquery, bareStar for a `*` in a select list
+	// or a call.
+	enterQuery, bareStar func()
 }
 
 func isAggCall(e parser.Expr, cat catalog.Catalog) bool {
@@ -95,6 +98,8 @@ func (w *aggWalker) walk(v reflect.Value) error {
 		case *parser.StarExpr:
 			if w.column != nil && x.Table != "" {
 				w.column(&parser.ColumnRef{Schema: x.Schema, Table: x.Table, Column: "*"})
+			} else if w.bareStar != nil && x.Table == "" {
+				w.bareStar()
 			}
 			return nil
 		case *parser.SelectStmt:
@@ -170,6 +175,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 	if s == nil {
 		return nil
 	}
+	if w.enterQuery != nil {
+		w.enterQuery()
+	}
 	sc := &aggScope{stmt: s}
 	w.scopes = append(w.scopes, sc)
 	defer func() { w.scopes = w.scopes[:len(w.scopes)-1] }()
@@ -188,6 +196,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 		}
 		if rv.TableFunc != nil {
 			return w.in("functions in FROM", func() error { return w.walk(reflect.ValueOf(rv.TableFunc)) })
+		}
+		if err := w.walk(reflect.ValueOf(rv.TableSample)); err != nil {
+			return err
 		}
 		sc.hidden = !rv.Lateral
 		defer func() { sc.hidden = false }()
@@ -243,6 +254,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 		}
 	}
 	if err := w.in("GROUP BY", func() error { return w.exprs(s.GroupBy) }); err != nil {
+		return err
+	}
+	if err := w.in("GROUP BY", func() error { return w.walk(reflect.ValueOf(s.GroupingSets)) }); err != nil {
 		return err
 	}
 	if err := w.exprs(s.DistinctOn); err != nil {

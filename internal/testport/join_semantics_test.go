@@ -45,6 +45,10 @@ var joinSemanticsQueries = []struct {
 	{"2.1", false, "SELECT o.a, (WITH c AS MATERIALIZED (SELECT o.a*10 AS k), d AS MATERIALIZED (SELECT k+o.a AS m FROM c) SELECT (SELECT m FROM d)+(SELECT sum(k) FROM c, d)) FROM t1 o"},
 	{"2.1", false, "SELECT o.a, (WITH RECURSIVE c(k) AS (SELECT o.a UNION ALL SELECT k+1 FROM c WHERE k<o.a+3) SELECT (SELECT sum(k) FROM c)) FROM t1 o"},
 
+	{"2.8", false, "select r1.f, count(*) from t4 r1 where not exists (select 1 from t1 r5 where (exists (select 1 from t3 r6 where r6.e = r1.f) and r1.f <= r5.c)) group by 1"},
+	{"2.8", false, "select r8.a, r8.e from t0 full join t3 r8 on t0.a = r8.e where r8.a in (select (select 1 from t1 r17 where r17.b = r16.a limit 1) from t4 r16)"},
+	{"2.8", false, "select r2.a from t3 r2 where exists (select 1 from t3 r3 where r3.a+1 = r2.a and r3.e = r2.e) and exists (select 1 from t2 r4 where r4.b = r2.e)"},
+
 	// Reported once, not seen any more.
 	{"1", false, "SELECT r2.b, count(*) FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a GROUP BY r2.b"},
 	{"1", false, "SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a AND EXISTS (SELECT 1 FROM t1 WHERE t1.b=t2.b))"},

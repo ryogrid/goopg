@@ -83,6 +83,8 @@ type plpgsqlFrame struct {
 	// returnNextRows accumulates values from RETURN NEXT for SETOF
 	// functions. M0097-0073.
 	returnNextRows []Datum
+	// record takes the rows of a function that returns record.
+	record *recordResult
 	// compositeVarFields maps lower-case variable name → ordered field list
 	// for variables declared as composite types.  Populated at DECLARE time
 	// (and for function arguments) so that field access / assignment works
@@ -1008,7 +1010,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 				return Datum{}, wrapSQLFunctionContext(cerr, r.Name, stmtNum)
 			}
 			if len(row) > 0 {
-				out = row[0]
+				out = row[0].MaterializeArena()
 			}
 			if sqlResultIsRecord(child, r, op.Schema()) {
 				text, err := sqlResultRecord(ctx, child, r, op.Schema(), row)
@@ -1052,7 +1054,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 // function together are its result: it has several output parameters, or returns
 // a composite type and the statement no value of that type (check_sql_stmt_retval).
 func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) bool {
-	if routineOutParamCount(r) > 1 {
+	if routineOutParamCount(r) > 1 || makesRecord(ctx, r, sch) {
 		return true
 	}
 	if r.ReturnType.IsArray {
@@ -1176,7 +1178,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 			if isLast && lastRow == nil {
 				// Copy row so it survives op.Close().
 				if raw := slotRow(slot); raw != nil {
-					lastRow = append(Row(nil), raw...)
+					lastRow = cloneRowOwned(raw)
 				}
 			}
 		}
@@ -1198,6 +1200,10 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos int) ([]Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
+	rec := ctx.takeRecordResult()
+	if r.Strict && anyNull(args) {
+		return nil, nil
+	}
 	inTypes, inNames := routineInputParams(r)
 	restore, cerr := enterRoutineConfig(r, ctx, pos)
 	if cerr != nil {
@@ -1243,6 +1249,11 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
+		if rec != nil && i == len(stmts)-1 {
+			if err := rec.checkQuery(child, node.Output()); err != nil {
+				return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			}
+		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
@@ -1286,6 +1297,18 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				out = append(out, NullDatum)
 				continue
 			}
+			if rec != nil {
+				if err := rec.addQueryRow(row); err != nil {
+					if rec.single {
+						return nil, err // of the caller: the function has given its record
+					}
+					return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+				}
+				if !r.ReturnsSet && !changesRows(stmt) {
+					break // the first row is the result
+				}
+				continue
+			}
 			if record {
 				text, err := sqlResultRecord(ctx, child, r, op.Schema(), row)
 				if err != nil {
@@ -1294,7 +1317,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				out = append(out, NewStringDatum(text))
 				continue
 			}
-			coerced, err := coerceDatumToType(ctx, row[0], retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
+			coerced, err := coerceDatumToType(ctx, row[0].MaterializeArena(), retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 			if err != nil {
 				return nil, err
 			}
@@ -1401,6 +1424,7 @@ func plpgsqlOutParamResult(ctx *Context, r *catalog.Routine, frame *plpgsqlFrame
 func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos int) ([]Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
+	rec := ctx.takeRecordResult()
 	inTypes, inNames := routineInputParams(r)
 	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return empty set without executing the body.
@@ -1430,6 +1454,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
@@ -1526,6 +1551,7 @@ func routineInputParams(r *catalog.Routine) ([]catalog.Type, []string) {
 func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
+	rec := ctx.takeRecordResult()
 	inTypes, inNames := routineInputParams(r)
 	if strings.ToLower(r.Language) != "plpgsql" {
 		return Datum{}, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("function language %q is not executable in v0", r.Language)}
@@ -1555,6 +1581,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child.Params = make([]Datum, len(args))
 	bindRoutineScope(child, r, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.record = rec
 	frame.paramTypes = inTypes
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
@@ -2050,7 +2077,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if !r.IsProcedure && routineHasOutParams(r) {
 				return plpgsqlOutParamResult(ctx, r, frame), flowReturn, nil
 			}
-			if !strings.EqualFold(r.ReturnType.Name, "void") {
+			if !r.ReturnsSet && !strings.EqualFold(r.ReturnType.Name, "void") {
 				return Datum{}, flowNone, &ExecError{
 					Code:    "42601",
 					Pos:     s.Pos(),
@@ -2088,6 +2115,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if frame.trig != nil {
 			return v, flowReturn, nil
 		}
+		if frame.record != nil && !r.ReturnsSet {
+			return NullDatum, flowReturn, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
+		}
 		v, err = plpgsqlAssignCoerce(v, r.ReturnType, s.Pos(), "RETURN", ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
@@ -2108,6 +2138,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
+		}
+		if frame.record != nil {
+			return Datum{}, flowNone, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "wrong record type supplied in RETURN NEXT")
 		}
 		if v, _, err = coerceDomains(ctx, v, r.ReturnType, false, 0); err != nil {
 			return Datum{}, flowNone, err
@@ -2140,6 +2173,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if perr != nil {
 			return Datum{}, flowNone, perr
 		}
+		if frame.record != nil {
+			if perr := frame.record.checkRow(ctx, columnsOfSchema(plan.Output()), "structure of query does not match function result type"); perr != nil {
+				return Datum{}, flowNone, perr
+			}
+		}
 		op, perr := buildStatementScoped(plan)
 		if perr != nil {
 			return Datum{}, flowNone, perr
@@ -2160,13 +2198,21 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if slot == nil {
 				continue
 			}
-			row, rerr := coerceOutColumns(ctx, r, slot.Row())
+			row := slot.Row()
+			if frame.record != nil {
+				if rerr := frame.record.addRow(row); rerr != nil {
+					op.Close()
+					return Datum{}, flowNone, rerr
+				}
+				continue
+			}
+			row, rerr = coerceOutColumns(ctx, r, row)
 			if rerr != nil {
 				op.Close()
 				return Datum{}, flowNone, rerr
 			}
 			if len(row) == 1 {
-				v, _, rerr := coerceDomains(ctx, row[0], r.ReturnType, false, 0)
+				v, _, rerr := coerceDomains(ctx, row[0].MaterializeArena(), r.ReturnType, false, 0)
 				if rerr != nil {
 					op.Close()
 					return Datum{}, flowNone, rerr
@@ -2272,12 +2318,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		rowCount := 0
 		if slot != nil && perr == nil {
 			row := slot.Row()
-			intoRow = append(Row(nil), row...)
+			intoRow = cloneRowOwned(row)
 			if sc := slot.Schema(); len(sc) > 0 {
 				intoSchema = sc
 			}
 			if len(row) > 0 {
-				intoVal = row[0]
+				intoVal = intoRow[0]
 			}
 			rowCount = 1
 			// EXECUTE ... INTO STRICT requires exactly one row; pull a second to
@@ -2396,7 +2442,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if slot != nil && (nerr == nil || nerr == EOF) {
 			r0 := slotRow(slot)
 			if r0 != nil && nerr == nil {
-				firstRow = append(Row(nil), r0...)
+				firstRow = cloneRowOwned(r0)
 				if s := slot.Schema(); len(s) > 0 {
 					schema = s
 				}
@@ -2517,10 +2563,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			var fr forRow
 			if slot != nil && slot.Schema() != nil {
 				fr.schema = slot.Schema()
-				src := slotRow(slot)
-				cp := make(Row, len(src))
-				copy(cp, src)
-				fr.row = cp
+				fr.row = cloneRowOwned(slotRow(slot))
 			}
 			collected = append(collected, fr)
 		}
@@ -2867,7 +2910,7 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 	if len(row) == 0 {
 		return Datum{}, nil
 	}
-	d := row[0]
+	d := row[0].MaterializeArena()
 	if out := plan.Output(); len(out) > 0 && d.Kind == KindString && !out[0].Type.IsArray {
 		// The interpreter's own floats are numeric Datums, which an assignment
 		// to an integer rounds; it takes text for a literal.
@@ -3021,7 +3064,7 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, error) {
 	if len(row) == 0 {
 		return Datum{}, nil
 	}
-	result := row[0]
+	result := row[0].MaterializeArena()
 	// A scalar subquery may return at most one row.
 	if s2, e2 := op.Next(); e2 == nil && s2 != nil {
 		return Datum{}, &ExecError{Code: "21000", Pos: sq.Pos(), Message: "more than one row returned by a subquery used as an expression"}

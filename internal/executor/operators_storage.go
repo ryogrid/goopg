@@ -5359,7 +5359,7 @@ func collectNodeRows(node optimizer.Node, ctx *Context) ([]Row, error) {
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, cloneRow(slot.Row()))
+		rows = append(rows, cloneRowOwned(slot.Row()))
 	}
 	return rows, nil
 }
