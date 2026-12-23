@@ -26,3 +26,10 @@ create table c20(i serial) inherits (p);
 insert into c6(a) values (1); insert into c7(a) values (1); insert into c10(n) values (1); insert into c12(a) values (1); insert into c14(a) values (1); insert into c18(b) values (1); insert into c20(a) values (1);
 select tableoid::regclass, * from p order by tableoid::regclass::text;
 select attrelid::regclass::text, attname, attnotnull, atthasdef, attidentity, attgenerated, attislocal from pg_attribute where attrelid::regclass::text ~ '^c[0-9]+$' and attnum>0 order by 1,2;
+-- the checks are tested in the order of their names
+CREATE TABLE ck (a int, CONSTRAINT zz CHECK (a > 0), CHECK (a > 1), CONSTRAINT aa CHECK (a > 2));
+INSERT INTO ck VALUES (0);
+INSERT INTO ck VALUES (3);
+ALTER TABLE ck DROP CONSTRAINT aa;
+INSERT INTO ck VALUES (0);
+DROP TABLE ck;

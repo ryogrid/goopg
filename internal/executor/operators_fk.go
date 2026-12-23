@@ -1317,6 +1317,21 @@ func rowValueTypeName(t catalog.Type) string {
 	return name
 }
 
+// checksByName lists the CHECK constraints of tbl in the order they are tested
+// in, which is that of their names (CheckConstraintCmp).
+func checksByName(tbl *catalog.Table) []int {
+	order := make([]int, len(tbl.CheckConstraints))
+	for i := range order {
+		order[i] = i
+	}
+	if len(order) > 1 && len(tbl.NamedChecks) == len(order) {
+		slices.SortStableFunc(order, func(a, b int) int {
+			return strings.Compare(tbl.NamedChecks[a].Name, tbl.NamedChecks[b].Name)
+		})
+	}
+	return order
+}
+
 // checkConstraints evaluates all CHECK constraints on tbl for the given row.
 // Returns SQLSTATE 23514 (check_violation) if any constraint fails. M0097-0014.
 func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
@@ -1341,7 +1356,8 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 	colNames = append(colNames, "tableoid")
 	colNamesJoined := strings.Join(colNames, ", ")
 
-	for ci, exprSQL := range tbl.CheckConstraints {
+	for _, ci := range checksByName(tbl) {
+		exprSQL := tbl.CheckConstraints[ci]
 		if exprSQL == "" {
 			continue
 		}

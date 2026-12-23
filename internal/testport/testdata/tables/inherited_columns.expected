@@ -163,3 +163,18 @@ select attrelid::regclass::text, attname, attnotnull, atthasdef, attidentity, at
  c7       | n       | f          | f         |             |              | f
 (48 rows)
 
+-- the checks are tested in the order of their names
+CREATE TABLE ck (a int, CONSTRAINT zz CHECK (a > 0), CHECK (a > 1), CONSTRAINT aa CHECK (a > 2));
+CREATE TABLE
+INSERT INTO ck VALUES (0);
+ERROR:  new row for relation "ck" violates check constraint "aa"
+DETAIL:  Failing row contains (0).
+INSERT INTO ck VALUES (3);
+INSERT 0 1
+ALTER TABLE ck DROP CONSTRAINT aa;
+ALTER TABLE
+INSERT INTO ck VALUES (0);
+ERROR:  new row for relation "ck" violates check constraint "ck_a_check"
+DETAIL:  Failing row contains (0).
+DROP TABLE ck;
+DROP TABLE
