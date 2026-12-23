@@ -197,6 +197,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 		if rv.TableFunc != nil {
 			return w.in("functions in FROM", func() error { return w.walk(reflect.ValueOf(rv.TableFunc)) })
 		}
+		if err := w.walk(reflect.ValueOf(rv.TableSample)); err != nil {
+			return err
+		}
 		sc.hidden = !rv.Lateral
 		defer func() { sc.hidden = false }()
 		return w.in(aggInFrom, func() error { return w.query(rv.Subquery) })
@@ -238,6 +241,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 		}
 	}
 	if err := w.in("GROUP BY", func() error { return w.exprs(s.GroupBy) }); err != nil {
+		return err
+	}
+	if err := w.in("GROUP BY", func() error { return w.walk(reflect.ValueOf(s.GroupingSets)) }); err != nil {
 		return err
 	}
 	if err := w.exprs(s.DistinctOn); err != nil {

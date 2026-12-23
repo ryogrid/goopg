@@ -903,3 +903,88 @@ SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a
   s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s1: COMMIT TRANSACTION
+SELECT x.id, (SELECT count(*) FROM (SELECT 1 FROM loc GROUP BY GROUPING SETS ((x.a), ())) s) FROM t1 x JOIN t2 y ON x.id = y.id
+  = 2|2
+  = 4|2
+  = 6|2
+  = 8|2
+  = 10|2
+  = 12|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r1.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, (SELECT y.a FROM (SELECT y.c AS a) q) FROM t1 x JOIN t2 y ON x.id = y.id
+  = 2|1
+  = 4|2
+  = 6|NULL
+  = 8|0
+  = 10|1
+  = 12|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, (SELECT row(x) IS NULL) FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5
+  = 2|f
+  = 4|f
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.id < 5))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, (SELECT count(s.v) FROM loc JOIN LATERAL (SELECT loc.a + x.a AS v) s ON true) FROM t1 x JOIN t2 y ON x.id = y.id
+  = 2|2
+  = 4|0
+  = 6|2
+  = 8|2
+  = 10|2
+  = 12|2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r1.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, (SELECT max(b) FROM loc ORDER BY max(b) || x.b) FROM t1 x JOIN t2 y ON x.id = y.id
+  = 2|two
+  = 4|two
+  = 6|two
+  = 8|two
+  = 10|two
+  = 12|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r1.b FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, (SELECT sum(l.a) OVER (PARTITION BY x.a) FROM loc l LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
+  = 2|3
+  = 4|3
+  = 6|3
+  = 8|3
+  = 10|3
+  = 12|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r1.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
+  = 6|3
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT count(*), max(r1.a) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1
+  = 6
+  = 8
+  = 10
+  = 12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, max(r2.w) FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) GROUP BY 1 ORDER BY r1.id ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION

@@ -41,6 +41,7 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT x.id, w4.id FROM t1 x FULL JOIN w4 ON x.id = w4.a`,
 	},
 	"the columns of a row are fetched, not the row": {
+		`SELECT x.id, (SELECT row(x) IS NULL) FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5`,
 		`SELECT x, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.id < 3 OR x.id IS NULL`,
 		`SELECT x, y FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 		`SELECT y IS NULL, y.* IS NULL, x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
@@ -63,6 +64,13 @@ var fdwJoinDiffers = differs(map[string][]string{
 	"goopg checks the condition on the outer row above the subquery": {
 		`SELECT l.a FROM loc l WHERE l.a = 9 OR NOT EXISTS (SELECT 1 FROM t1 x LEFT JOIN t2 y ON x.id <> y.a AND y.w > (SELECT min(a) FROM loc) WHERE l.a + x.id < 0)`,
 		`SELECT l.a, s.n FROM loc l CROSS JOIN LATERAL (SELECT x.id AS n FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = l.a OFFSET 0) s`,
+	},
+	"an output that nobody reads is planned like the others": {
+		`SELECT x.id, (SELECT y.a FROM (SELECT y.c AS a) q) FROM t1 x JOIN t2 y ON x.id = y.id`,
+	},
+	"an aggregate of this level that a subquery holds is computed here": {
+		`SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id`,
+		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1`,
 	},
 	"the join is ordered by the other side of the equality": {
 		`SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a`,

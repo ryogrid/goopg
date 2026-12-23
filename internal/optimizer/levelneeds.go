@@ -58,7 +58,10 @@ func (c *needCollector) collect(r *foreignRefs, v reflect.Value) (sublink bool) 
 			r.addStar("")
 		}
 	}
-	_ = w.walk(v) // only a callback can fail
+	if w.walk(v) != nil {
+		// A misplaced aggregate, reported elsewhere, ended the walk early.
+		return r.collect(v, false)
+	}
 	return sublink
 }
 
