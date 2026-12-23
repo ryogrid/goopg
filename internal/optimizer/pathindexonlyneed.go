@@ -537,6 +537,9 @@ func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
 		if len(rv.Columns) > 0 && rv.Subquery == nil && rv.TableFunc == nil {
 			dst[neededAliasPrefix+strings.Join(append([]string{rv.Schema, rv.Name, qual}, rv.Columns...), "\x00")] = true
 		}
+		if rv.Subquery == nil && rv.TableFunc == nil && rv.Name != "" {
+			dst[neededViewPrefix+rv.Schema+"\x00"+rv.Name] = true
+		}
 		if rv.Subquery != nil || !dst[neededUnqualKey(qual)] {
 			continue
 		}
@@ -557,9 +560,47 @@ const neededRowPrefix = "\x00r\x00"
 // names there.
 const neededAliasPrefix = "\x00a\x00"
 
+// neededViewPrefix marks a relation of a sublink's body. If it is a view, the
+// columns that its query reads are needed too, for a view is pulled up like a
+// subquery.
+const neededViewPrefix = "\x00v\x00"
+
+// addSublinkViews adds to set the names in the views marked in it.
+func addSublinkViews(set map[string]bool, cat catalog.Catalog) bool {
+	seen := map[string]bool{}
+	for {
+		var views []*parser.SelectStmt
+		for k := range set {
+			name, ok := strings.CutPrefix(k, neededViewPrefix)
+			if !ok || seen[k] {
+				continue
+			}
+			seen[k] = true
+			schema, rel, _ := strings.Cut(name, "\x00")
+			if _, cte := plannedCTEsOf(cat)[strings.ToLower(rel)]; cte && schema == "" {
+				continue
+			}
+			if t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}); ok && t != nil && t.View != nil && !t.IsMatView {
+				views = append(views, t.View)
+			}
+		}
+		if len(views) == 0 {
+			return true
+		}
+		for _, v := range views {
+			if !collectDerivedBodyNames(v, set) {
+				return false
+			}
+		}
+	}
+}
+
 // addSublinkRows adds to set the columns of the relations marked in it. It
 // reports false when it does not know them.
 func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
+	if !addSublinkViews(set, cat) {
+		return false
+	}
 	var rows []string
 	var aliased []rangeBinding
 	for k := range set {

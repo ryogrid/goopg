@@ -6908,6 +6908,14 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		// M0146-0093: the member wrappers name their columns through the
 		// appendrel's binding.
 		recordAppendRelBinding(inner, sourceIdx, schema)
+		if out := inner.Output(); !sameNames(out, schema) {
+			base := *tbl
+			base.Columns = slices.Clone(cols)
+			for i := range out {
+				base.Columns[i].Name = out[i].Name
+			}
+			b.base = &base
+		}
 	}
 	// P0-E27: a subquery with ORDER BY / LIMIT / OFFSET exposes no partial
 	// paths; its top node walls off every parallel split above it.

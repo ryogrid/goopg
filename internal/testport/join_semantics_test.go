@@ -30,6 +30,7 @@ create table pt2(id int) partition by list(id); create table pt21 partition of p
 insert into pt values (2); insert into pt2 values (2),(3);
 create view usv as select x as q1, (select y from dd t where t.x = i8.x) as t_sub from dd i8;
 create sequence sq;
+create view vb as select d as w from t2; create view vd as select w from vb; create view vr(n) as select length(vb::text) from vb;
 analyze t0; analyze t1; analyze t2; analyze t3; analyze t4; analyze l1; analyze st; analyze sb; analyze dd; analyze zz; analyze f1; analyze f2; analyze f3; analyze a; analyze b; analyze c;`
 
 // joinSemanticsQueries: section of docs/design/postgres-fdw/12, statement, and
@@ -465,6 +466,14 @@ var joinSemanticsQueries = []struct {
 	{"3", false, "SELECT a, t1.a FROM t1 NATURAL LEFT JOIN t3"},
 	{"3", false, "SELECT a, t1.a FROM t1 NATURAL RIGHT JOIN t3"},
 
+	// A nested loop over a hash join over a filter that reads ahead lost rows.
+	{"2.9", false, "select count(*) from t3 r2 right join (t3 r4 join (select q from (select coalesce(b,7) as q from t2 offset 0) v where q <> 1) r5 on r4.e = r5.q) on true"},
+	// Columns that a view, or an alias list on a UNION ALL, gives other names.
+	{"2.9", false, "select 1 from t0 r1 where r1.a in (select w from vd)"},
+	{"2.9", false, "select x from zz where x in (select n from vr)"},
+	{"2.9", false, "select x from zz where exists (select 1 from vr where n > x)"},
+	{"2.9", false, "select r8.a from t4 r8 full join (select a,b from t1 union all select a, e from t3) r9(y,c) on r8.f = r9.c, zz where r8.a = zz.x"},
+	{"2.9", false, "select x from zz where exists (select 1 from t4 r8 left join (select a,b from t1 union all select a, e from t3) r9(b,a) on r8.f = r9.a where r8.a = x)"},
 	// The whole row of a relation two derived tables down.
 	{"2.9", false, "select r5.k from t1 r1, (select r6.q as k from (select length(r7::text) as q from t1 r7 where r7.a=1) r6) r5"},
 	{"2.9", false, "select r1.a from t1 r1 where exists (select 1 from (select r6.q as k from (select 0 as p, length(r7::text) as q from t1 r7 where r7.b = 1 and false) r6) r5 join t3 r8 on r5.k < r8.a)"},
