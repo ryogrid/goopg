@@ -107,6 +107,16 @@ type derivedPullupCandidate struct {
 	depth  int
 }
 
+// inView says whether c is a view, or stands in the body of one.
+func (c *derivedPullupCandidate) inView() bool {
+	for ; c != nil; c = c.parent {
+		if c.view != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // derivedPullupDisabled is the per-call fallback switch: planFromClause
 // re-plans with it set when a pull-up attempt fails to resolve.
 type derivedPullupMode int
@@ -709,7 +719,10 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 		bodyCtx := newResolveContext(bodyBindings, schema, ps)
 		bodyCtx.cat = cat
 		bodyCtx.rtScope = scope
-		bodyCtx.parent = planParentOf(cat)
+		// The body of a view was parsed alone.
+		if !c.inView() {
+			bodyCtx.parent = planParentOf(cat)
+		}
 		if c.lateral {
 			// The items to the left are the LATERAL body's enclosing scope,
 			// searched after its own (PG's namespace order); they share the
