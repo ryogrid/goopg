@@ -385,6 +385,9 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 	costs := aggClauseCosts(cp, agg, aggSplitSimple)
 	u.TransCost, u.FinalCost = costs.transPerTuple, costs.finalPerGroup
 	_, u.InputCost = c.QualCost(u.GroupBy)
+	// The local aggregation is not charged for its grouping expressions at all;
+	// counting the casts of their arguments too would only favour it more.
+	u.InputCost -= mathCastOps(u.GroupBy) * c.Env.Settings.CPUOperatorCost
 	_, u.TargetCost = c.QualCost(target)
 
 	addPath(rel, &Path{Kind: PathPrebuilt, Rel: rel, Rows: local.PlanRows, Cost: Cost{Startup: local.StartupCost, Total: local.TotalCost}}, "local")

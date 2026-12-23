@@ -1,0 +1,1877 @@
+select pg_typeof(abs(i2)) from t where id=1;	smallint
+select 'abs i2 5', abs(i2) from t where id=5;	abs i2 5|3
+select 'abs i2 6', abs(i2) from t where id=6;	abs i2 6|12
+select 'abs i2 8', abs(i2) from t where id=8;	22003 smallint out of range
+select 'abs i2 9', abs(i2) from t where id=9;	abs i2 9|1
+select 'abs i4 4', abs(i4) from t where id=4;	abs i4 4|NULL
+select 'abs i4 10', abs(i4) from t where id=10;	abs i4 10|5
+select 'abs i8 3', abs(i8) from t where id=3;	abs i8 3|0
+select 'abs n 4', abs(n) from t where id=4;	abs n 4|NULL
+select 'abs n 5', abs(n) from t where id=5;	abs n 5|2.500
+select 'abs n 6', abs(n) from t where id=6;	abs n 6|NaN
+select pg_typeof(abs(d)) from t where id=1;	double precision
+select 'abs d 6', abs(d) from t where id=6;	abs d 6|NaN
+select 'abs d 10', abs(d) from t where id=10;	abs d 10|0.5
+select 'ceil i2 2', ceil(i2) from t where id=2;	ceil i2 2|-7
+select 'ceil i2 5', ceil(i2) from t where id=5;	ceil i2 5|3
+select 'ceil i2 9', ceil(i2) from t where id=9;	ceil i2 9|1
+select pg_typeof(ceil(i4)) from t where id=1;	double precision
+select 'ceil i4 8', ceil(i4) from t where id=8;	ceil i4 8|-2147483648
+select 'ceil i4 10', ceil(i4) from t where id=10;	ceil i4 10|5
+select pg_typeof(ceil(i8)) from t where id=1;	double precision
+select 'ceil i8 3', ceil(i8) from t where id=3;	ceil i8 3|0
+select 'ceil i8 4', ceil(i8) from t where id=4;	ceil i8 4|NULL
+select 'ceil n 9', ceil(n) from t where id=9;	ceil n 9|1
+select 'ceil r 3', ceil(r) from t where id=3;	ceil r 3|0
+select 'ceil r 6', ceil(r) from t where id=6;	ceil r 6|NaN
+select 'ceil r 9', ceil(r) from t where id=9;	ceil r 9|1
+select 'ceil d 5', ceil(d) from t where id=5;	ceil d 5|1
+select 'ceil d 6', ceil(d) from t where id=6;	ceil d 6|NaN
+select 'ceil d 9', ceil(d) from t where id=9;	ceil d 9|1
+select 'ceiling i2 9', ceiling(i2) from t where id=9;	ceiling i2 9|1
+select 'ceiling i4 2', ceiling(i4) from t where id=2;	ceiling i4 2|-1234
+select 'ceiling i4 4', ceiling(i4) from t where id=4;	ceiling i4 4|NULL
+select 'ceiling i4 5', ceiling(i4) from t where id=5;	ceiling i4 5|27
+select 'ceiling i4 8', ceiling(i4) from t where id=8;	ceiling i4 8|-2147483648
+select 'ceiling i8 3', ceiling(i8) from t where id=3;	ceiling i8 3|0
+select 'ceiling i8 8', ceiling(i8) from t where id=8;	ceiling i8 8|-9.223372036854776e+18
+select 'ceiling i8 9', ceiling(i8) from t where id=9;	ceiling i8 9|1
+select pg_typeof(ceiling(n)) from t where id=1;	numeric
+select 'ceiling n 3', ceiling(n) from t where id=3;	ceiling n 3|0
+select 'ceiling n 4', ceiling(n) from t where id=4;	ceiling n 4|NULL
+select 'ceiling n 9', ceiling(n) from t where id=9;	ceiling n 9|1
+select 'ceiling r 1', ceiling(r) from t where id=1;	ceiling r 1|2
+select 'ceiling r 7', ceiling(r) from t where id=7;	ceiling r 7|Infinity
+select 'ceiling r 8', ceiling(r) from t where id=8;	ceiling r 8|3.3999999521443642e+38
+select 'ceiling d 4', ceiling(d) from t where id=4;	ceiling d 4|NULL
+select pg_typeof(floor(i2)) from t where id=1;	double precision
+select 'floor i2 1', floor(i2) from t where id=1;	floor i2 1|7
+select 'floor i2 5', floor(i2) from t where id=5;	floor i2 5|3
+select 'floor i4 1', floor(i4) from t where id=1;	floor i4 1|1234
+select 'floor i4 3', floor(i4) from t where id=3;	floor i4 3|0
+select pg_typeof(floor(i8)) from t where id=1;	double precision
+select 'floor i8 5', floor(i8) from t where id=5;	floor i8 5|8
+select 'floor i8 8', floor(i8) from t where id=8;	floor i8 8|-9.223372036854776e+18
+select 'floor n 2', floor(n) from t where id=2;	floor n 2|-13
+select 'floor n 5', floor(n) from t where id=5;	floor n 5|2
+select 'floor n 6', floor(n) from t where id=6;	floor n 6|NaN
+select 'floor n 7', floor(n) from t where id=7;	floor n 7|Infinity
+select 'floor r 1', floor(r) from t where id=1;	floor r 1|1
+select 'floor r 2', floor(r) from t where id=2;	floor r 2|-2
+select 'floor r 3', floor(r) from t where id=3;	floor r 3|0
+select 'floor r 4', floor(r) from t where id=4;	floor r 4|NULL
+select 'floor r 5', floor(r) from t where id=5;	floor r 5|0
+select 'floor r 8', floor(r) from t where id=8;	floor r 8|3.3999999521443642e+38
+select 'floor d 5', floor(d) from t where id=5;	floor d 5|0
+select 'floor d 7', floor(d) from t where id=7;	floor d 7|-Infinity
+select pg_typeof(round(i2)) from t where id=1;	double precision
+select 'round i2 1', round(i2) from t where id=1;	round i2 1|7
+select 'round i4 4', round(i4) from t where id=4;	round i4 4|NULL
+select 'round i4 7', round(i4) from t where id=7;	round i4 7|2147483647
+select 'round i8 4', round(i8) from t where id=4;	round i8 4|NULL
+select 'round i8 6', round(i8) from t where id=6;	round i8 6|30
+select 'round n 3', round(n) from t where id=3;	round n 3|0
+select 'round n 5', round(n) from t where id=5;	round n 5|3
+select 'round n 6', round(n) from t where id=6;	round n 6|NaN
+select 'round n 8', round(n) from t where id=8;	round n 8|-Infinity
+select 'round n 9', round(n) from t where id=9;	round n 9|1
+select 'round n 10', round(n) from t where id=10;	round n 10|100
+select 'round r 1', round(r) from t where id=1;	round r 1|2
+select 'round r 2', round(r) from t where id=2;	round r 2|-2
+select 'round r 4', round(r) from t where id=4;	round r 4|NULL
+select pg_typeof(round(d)) from t where id=1;	double precision
+select 'round d 4', round(d) from t where id=4;	round d 4|NULL
+select 'round d 7', round(d) from t where id=7;	round d 7|-Infinity
+select pg_typeof(trunc(i2)) from t where id=1;	double precision
+select 'trunc i2 1', trunc(i2) from t where id=1;	trunc i2 1|7
+select 'trunc i2 2', trunc(i2) from t where id=2;	trunc i2 2|-7
+select 'trunc i2 10', trunc(i2) from t where id=10;	trunc i2 10|2
+select 'trunc i4 4', trunc(i4) from t where id=4;	trunc i4 4|NULL
+select 'trunc i8 1', trunc(i8) from t where id=1;	trunc i8 1|98765
+select 'trunc i8 2', trunc(i8) from t where id=2;	trunc i8 2|-98765
+select 'trunc i8 8', trunc(i8) from t where id=8;	trunc i8 8|-9.223372036854776e+18
+select 'trunc i8 9', trunc(i8) from t where id=9;	trunc i8 9|1
+select 'trunc i8 10', trunc(i8) from t where id=10;	trunc i8 10|3
+select 'trunc n 2', trunc(n) from t where id=2;	trunc n 2|-12
+select 'trunc n 10', trunc(n) from t where id=10;	trunc n 10|100
+select pg_typeof(trunc(r)) from t where id=1;	double precision
+select 'trunc r 1', trunc(r) from t where id=1;	trunc r 1|1
+select 'trunc r 4', trunc(r) from t where id=4;	trunc r 4|NULL
+select 'trunc r 8', trunc(r) from t where id=8;	trunc r 8|3.3999999521443642e+38
+select 'sign i2 1', sign(i2) from t where id=1;	sign i2 1|1
+select 'sign i2 2', sign(i2) from t where id=2;	sign i2 2|-1
+select 'sign i2 7', sign(i2) from t where id=7;	sign i2 7|1
+select 'sign i2 8', sign(i2) from t where id=8;	sign i2 8|-1
+select 'sign i2 9', sign(i2) from t where id=9;	sign i2 9|1
+select 'sign i2 10', sign(i2) from t where id=10;	sign i2 10|1
+select 'sign i4 3', sign(i4) from t where id=3;	sign i4 3|0
+select 'sign i4 8', sign(i4) from t where id=8;	sign i4 8|-1
+select 'sign i4 9', sign(i4) from t where id=9;	sign i4 9|1
+select 'sign i8 4', sign(i8) from t where id=4;	sign i8 4|NULL
+select 'sign i8 8', sign(i8) from t where id=8;	sign i8 8|-1
+select 'sign n 2', sign(n) from t where id=2;	sign n 2|-1
+select 'sign n 3', sign(n) from t where id=3;	sign n 3|0
+select 'sign n 5', sign(n) from t where id=5;	sign n 5|1
+select 'sign n 8', sign(n) from t where id=8;	sign n 8|-1
+select 'sign r 6', sign(r) from t where id=6;	sign r 6|0
+select pg_typeof(sign(d)) from t where id=1;	double precision
+select 'sign d 6', sign(d) from t where id=6;	sign d 6|0
+select 'sign d 9', sign(d) from t where id=9;	sign d 9|1
+select 'sqrt i2 1', sqrt(i2) from t where id=1;	sqrt i2 1|2.6457513110645907
+select 'sqrt i2 3', sqrt(i2) from t where id=3;	sqrt i2 3|0
+select pg_typeof(sqrt(i4)) from t where id=1;	double precision
+select 'sqrt i4 1', sqrt(i4) from t where id=1;	sqrt i4 1|35.12833614050059
+select 'sqrt i4 7', sqrt(i4) from t where id=7;	sqrt i4 7|46340.950001051984
+select 'sqrt i4 10', sqrt(i4) from t where id=10;	sqrt i4 10|2.23606797749979
+select 'sqrt i8 1', sqrt(i8) from t where id=1;	sqrt i8 1|314.2689930616764
+select 'sqrt i8 10', sqrt(i8) from t where id=10;	sqrt i8 10|1.7320508075688772
+select pg_typeof(sqrt(n)) from t where id=1;	numeric
+select 'sqrt n 1', sqrt(n) from t where id=1;	sqrt n 1|3.513545218152173
+select 'sqrt n 2', sqrt(n) from t where id=2;	2201F cannot take square root of a negative number
+select 'sqrt n 5', sqrt(n) from t where id=5;	sqrt n 5|1.581138830084190
+select 'sqrt n 6', sqrt(n) from t where id=6;	sqrt n 6|NaN
+select 'sqrt r 1', sqrt(r) from t where id=1;	sqrt r 1|1.224744871391589
+select 'sqrt r 3', sqrt(r) from t where id=3;	sqrt r 3|0
+select 'sqrt r 6', sqrt(r) from t where id=6;	sqrt r 6|NaN
+select 'sqrt r 7', sqrt(r) from t where id=7;	sqrt r 7|Infinity
+select 'sqrt r 9', sqrt(r) from t where id=9;	sqrt r 9|1
+select 'cbrt i2 2', cbrt(i2) from t where id=2;	cbrt i2 2|-1.9129311827723894
+select 'cbrt i2 8', cbrt(i2) from t where id=8;	cbrt i2 8|-32
+select 'cbrt i2 10', cbrt(i2) from t where id=10;	cbrt i2 10|1.2599210498948734
+select 'cbrt i4 6', cbrt(i4) from t where id=6;	cbrt i4 6|2.620741394208897
+select 'cbrt i4 9', cbrt(i4) from t where id=9;	cbrt i4 9|1
+select pg_typeof(cbrt(i8)) from t where id=1;	double precision
+select 'cbrt i8 1', cbrt(i8) from t where id=1;	cbrt i8 1|46.224017546486785
+select 'cbrt i8 7', cbrt(i8) from t where id=7;	cbrt i8 7|2097152
+select 'cbrt n 9', cbrt(n) from t where id=9;	cbrt n 9|1
+select 'cbrt n 10', cbrt(n) from t where id=10;	cbrt n 10|4.641588833612778
+select pg_typeof(cbrt(r)) from t where id=1;	double precision
+select 'cbrt r 1', cbrt(r) from t where id=1;	cbrt r 1|1.1447142425533317
+select 'cbrt r 2', cbrt(r) from t where id=2;	cbrt r 2|-1.1447142425533317
+select 'cbrt d 1', cbrt(d) from t where id=1;	cbrt d 1|1.3572088082974532
+select 'cbrt d 8', cbrt(d) from t where id=8;	cbrt d 8|4.64158883361278e+102
+select 'cbrt d 9', cbrt(d) from t where id=9;	cbrt d 9|1
+select 'cbrt d 10', cbrt(d) from t where id=10;	cbrt d 10|0.7937005259840998
+select 'exp i2 1', exp(i2) from t where id=1;	exp i2 1|1096.6331584284585
+select 'exp i2 3', exp(i2) from t where id=3;	exp i2 3|1
+select 'exp i2 4', exp(i2) from t where id=4;	exp i2 4|NULL
+select 'exp i2 5', exp(i2) from t where id=5;	exp i2 5|20.085536923187668
+select 'exp i2 7', exp(i2) from t where id=7;	22003 value out of range: overflow
+select 'exp i2 8', exp(i2) from t where id=8;	22003 value out of range: underflow
+select 'exp i2 9', exp(i2) from t where id=9;	exp i2 9|2.718281828459045
+select 'exp i2 10', exp(i2) from t where id=10;	exp i2 10|7.38905609893065
+select 'exp i4 2', exp(i4) from t where id=2;	22003 value out of range: underflow
+select 'exp i4 3', exp(i4) from t where id=3;	exp i4 3|1
+select 'exp i4 7', exp(i4) from t where id=7;	22003 value out of range: overflow
+select 'exp i4 10', exp(i4) from t where id=10;	exp i4 10|148.4131591025766
+select 'exp i8 2', exp(i8) from t where id=2;	22003 value out of range: underflow
+select 'exp i8 3', exp(i8) from t where id=3;	exp i8 3|1
+select 'exp i8 5', exp(i8) from t where id=5;	exp i8 5|2980.9579870417283
+select 'exp i8 8', exp(i8) from t where id=8;	22003 value out of range: underflow
+select 'exp i8 9', exp(i8) from t where id=9;	exp i8 9|2.718281828459045
+select pg_typeof(exp(n)) from t where id=1;	numeric
+select 'exp n 5', exp(n) from t where id=5;	exp n 5|12.182493960703473
+select 'exp n 6', exp(n) from t where id=6;	exp n 6|NaN
+select 'exp n 10', exp(n) from t where id=10;	exp n 10|26881171418161354484126255515800135873611118.8
+select 'exp r 3', exp(r) from t where id=3;	exp r 3|1
+select 'exp r 4', exp(r) from t where id=4;	exp r 4|NULL
+select 'exp r 5', exp(r) from t where id=5;	exp r 5|1.2840254166877414
+select 'exp r 6', exp(r) from t where id=6;	exp r 6|NaN
+select 'exp r 7', exp(r) from t where id=7;	exp r 7|Infinity
+select 'exp r 8', exp(r) from t where id=8;	22003 value out of range: overflow
+select pg_typeof(exp(d)) from t where id=1;	double precision
+select 'exp d 6', exp(d) from t where id=6;	exp d 6|NaN
+select 'exp d 10', exp(d) from t where id=10;	exp d 10|1.6487212707001282
+select 'ln i2 2', ln(i2) from t where id=2;	2201E cannot take logarithm of a negative number
+select 'ln i2 7', ln(i2) from t where id=7;	ln i2 7|10.397177190355384
+select 'ln i4 4', ln(i4) from t where id=4;	ln i4 4|NULL
+select 'ln i4 7', ln(i4) from t where id=7;	ln i4 7|21.487562596892644
+select 'ln i4 8', ln(i4) from t where id=8;	2201E cannot take logarithm of a negative number
+select 'ln i8 3', ln(i8) from t where id=3;	2201E cannot take logarithm of zero
+select 'ln i8 5', ln(i8) from t where id=5;	ln i8 5|2.0794415416798357
+select 'ln i8 9', ln(i8) from t where id=9;	ln i8 9|0
+select 'ln i8 10', ln(i8) from t where id=10;	ln i8 10|1.0986122886681098
+select 'ln n 9', ln(n) from t where id=9;	ln n 9|0.0000000000000000
+select 'ln r 1', ln(r) from t where id=1;	ln r 1|0.4054651081081644
+select 'ln r 3', ln(r) from t where id=3;	2201E cannot take logarithm of zero
+select 'ln r 4', ln(r) from t where id=4;	ln r 4|NULL
+select 'ln r 6', ln(r) from t where id=6;	ln r 6|NaN
+select 'ln r 7', ln(r) from t where id=7;	ln r 7|Infinity
+select 'ln r 8', ln(r) from t where id=8;	ln r 8|88.72200895132066
+select pg_typeof(ln(d)) from t where id=1;	double precision
+select 'ln d 1', ln(d) from t where id=1;	ln d 1|0.9162907318741551
+select 'ln d 3', ln(d) from t where id=3;	2201E cannot take logarithm of zero
+select 'ln d 10', ln(d) from t where id=10;	ln d 10|-0.6931471805599453
+select pg_typeof(log(i2)) from t where id=1;	double precision
+select 'log i2 1', log(i2) from t where id=1;	log i2 1|0.8450980400142568
+select 'log i2 3', log(i2) from t where id=3;	2201E cannot take logarithm of zero
+select 'log i2 4', log(i2) from t where id=4;	log i2 4|NULL
+select 'log i2 6', log(i2) from t where id=6;	log i2 6|1.0791812460476249
+select 'log i2 8', log(i2) from t where id=8;	2201E cannot take logarithm of a negative number
+select 'log i2 10', log(i2) from t where id=10;	log i2 10|0.3010299956639812
+select 'log i4 8', log(i4) from t where id=8;	2201E cannot take logarithm of a negative number
+select 'log i8 1', log(i8) from t where id=1;	log i8 1|4.994603068070779
+select 'log i8 5', log(i8) from t where id=5;	log i8 5|0.9030899869919435
+select 'log i8 8', log(i8) from t where id=8;	2201E cannot take logarithm of a negative number
+select 'log n 3', log(n) from t where id=3;	2201E cannot take logarithm of zero
+select 'log n 8', log(n) from t where id=8;	2201E cannot take logarithm of a negative number
+select 'log n 9', log(n) from t where id=9;	log n 9|0.0000000000000000
+select 'log n 10', log(n) from t where id=10;	log n 10|2.0000000000000000
+select 'log d 7', log(d) from t where id=7;	2201E cannot take logarithm of a negative number
+select 'log d 8', log(d) from t where id=8;	log d 8|308
+select 'log10 i2 2', log10(i2) from t where id=2;	2201E cannot take logarithm of a negative number
+select 'log10 i2 4', log10(i2) from t where id=4;	log10 i2 4|NULL
+select 'log10 i2 10', log10(i2) from t where id=10;	log10 i2 10|0.3010299956639812
+select 'log10 i4 2', log10(i4) from t where id=2;	2201E cannot take logarithm of a negative number
+select 'log10 i4 3', log10(i4) from t where id=3;	2201E cannot take logarithm of zero
+select 'log10 i4 10', log10(i4) from t where id=10;	log10 i4 10|0.6989700043360189
+select pg_typeof(log10(n)) from t where id=1;	numeric
+select 'log10 n 2', log10(n) from t where id=2;	2201E cannot take logarithm of a negative number
+select 'log10 n 3', log10(n) from t where id=3;	2201E cannot take logarithm of zero
+select 'log10 n 6', log10(n) from t where id=6;	log10 n 6|NaN
+select 'log10 n 7', log10(n) from t where id=7;	log10 n 7|Infinity
+select 'log10 n 8', log10(n) from t where id=8;	2201E cannot take logarithm of a negative number
+select 'log10 r 3', log10(r) from t where id=3;	2201E cannot take logarithm of zero
+select 'log10 r 4', log10(r) from t where id=4;	log10 r 4|NULL
+select 'log10 r 5', log10(r) from t where id=5;	log10 r 5|-0.6020599913279624
+select 'log10 r 8', log10(r) from t where id=8;	log10 r 8|38.53147891092948
+select 'log10 r 10', log10(r) from t where id=10;	log10 r 10|-0.3010299956639812
+select 'log10 d 1', log10(d) from t where id=1;	log10 d 1|0.3979400086720376
+select 'log10 d 4', log10(d) from t where id=4;	log10 d 4|NULL
+select 'log10 d 5', log10(d) from t where id=5;	log10 d 5|-5
+select pg_typeof(degrees(i2)) from t where id=1;	double precision
+select 'degrees i2 1', degrees(i2) from t where id=1;	degrees i2 1|401.07045659157626
+select 'degrees i2 7', degrees(i2) from t where id=7;	degrees i2 7|1877410.8073051684
+select 'degrees i2 8', degrees(i2) from t where id=8;	degrees i2 8|-1877468.1030846816
+select 'degrees i2 9', degrees(i2) from t where id=9;	degrees i2 9|57.29577951308232
+select 'degrees i4 9', degrees(i4) from t where id=9;	degrees i4 9|57.29577951308232
+select 'degrees i4 10', degrees(i4) from t where id=10;	degrees i4 10|286.4788975654116
+select 'degrees i8 9', degrees(i8) from t where id=9;	degrees i8 9|57.29577951308232
+select 'degrees n 6', degrees(n) from t where id=6;	degrees n 6|NaN
+select 'degrees n 10', degrees(n) from t where id=10;	degrees n 10|5729.5779513082325
+select 'degrees r 2', degrees(r) from t where id=2;	degrees r 2|-85.94366926962348
+select 'degrees r 9', degrees(r) from t where id=9;	degrees r 9|57.29577951308232
+select pg_typeof(degrees(d)) from t where id=1;	double precision
+select 'degrees d 4', degrees(d) from t where id=4;	degrees d 4|NULL
+select 'degrees d 10', degrees(d) from t where id=10;	degrees d 10|28.64788975654116
+select pg_typeof(radians(i2)) from t where id=1;	double precision
+select 'radians i2 2', radians(i2) from t where id=2;	radians i2 2|-0.12217304763960307
+select 'radians i2 3', radians(i2) from t where id=3;	radians i2 3|0
+select 'radians i2 4', radians(i2) from t where id=4;	radians i2 4|NULL
+select 'radians i2 5', radians(i2) from t where id=5;	radians i2 5|0.05235987755982989
+select pg_typeof(radians(i4)) from t where id=1;	double precision
+select 'radians i4 3', radians(i4) from t where id=3;	radians i4 3|0
+select 'radians i4 4', radians(i4) from t where id=4;	radians i4 4|NULL
+select 'radians i4 6', radians(i4) from t where id=6;	radians i4 6|0.3141592653589793
+select 'radians i4 8', radians(i4) from t where id=8;	radians i4 8|-37480660.29033894
+select 'radians i4 9', radians(i4) from t where id=9;	radians i4 9|0.017453292519943295
+select pg_typeof(radians(i8)) from t where id=1;	double precision
+select 'radians i8 2', radians(i8) from t where id=2;	radians i8 2|-1723.7744357321997
+select 'radians i8 6', radians(i8) from t where id=6;	radians i8 6|0.5235987755982988
+select 'radians i8 7', radians(i8) from t where id=7;	radians i8 7|1.6097821017949162e+17
+select 'radians i8 9', radians(i8) from t where id=9;	radians i8 9|0.017453292519943295
+select 'radians i8 10', radians(i8) from t where id=10;	radians i8 10|0.05235987755982989
+select 'radians n 2', radians(n) from t where id=2;	radians n 2|-0.21546089615869998
+select 'radians n 6', radians(n) from t where id=6;	radians n 6|NaN
+select 'radians n 10', radians(n) from t where id=10;	radians n 10|1.7453292519943295
+select pg_typeof(radians(r)) from t where id=1;	double precision
+select 'radians r 1', radians(r) from t where id=1;	radians r 1|0.026179938779914945
+select 'radians r 4', radians(r) from t where id=4;	radians r 4|NULL
+select 'radians r 5', radians(r) from t where id=5;	radians r 5|0.004363323129985824
+select 'radians r 9', radians(r) from t where id=9;	radians r 9|0.017453292519943295
+select 'radians d 4', radians(d) from t where id=4;	radians d 4|NULL
+select 'scale i2 3', scale(i2) from t where id=3;	scale i2 3|0
+select 'scale i2 7', scale(i2) from t where id=7;	scale i2 7|0
+select 'scale i2 10', scale(i2) from t where id=10;	scale i2 10|0
+select pg_typeof(scale(i4)) from t where id=1;	integer
+select 'scale i4 1', scale(i4) from t where id=1;	scale i4 1|0
+select 'scale i4 2', scale(i4) from t where id=2;	scale i4 2|0
+select 'scale i4 6', scale(i4) from t where id=6;	scale i4 6|0
+select 'scale i4 7', scale(i4) from t where id=7;	scale i4 7|0
+select 'scale i8 3', scale(i8) from t where id=3;	scale i8 3|0
+select 'scale i8 6', scale(i8) from t where id=6;	scale i8 6|0
+select 'scale n 9', scale(n) from t where id=9;	scale n 9|0
+select 'scale n 10', scale(n) from t where id=10;	scale n 10|1
+select 'scale d 3', scale(d) from t where id=3;	42883 function scale(double precision) does not exist
+select 'scale d 7', scale(d) from t where id=7;	42883 function scale(double precision) does not exist
+select 'min_scale i2 1', min_scale(i2) from t where id=1;	min_scale i2 1|0
+select 'min_scale i4 4', min_scale(i4) from t where id=4;	min_scale i4 4|NULL
+select 'min_scale i4 5', min_scale(i4) from t where id=5;	min_scale i4 5|0
+select 'min_scale i4 8', min_scale(i4) from t where id=8;	min_scale i4 8|0
+select 'min_scale i4 9', min_scale(i4) from t where id=9;	min_scale i4 9|0
+select 'min_scale i8 1', min_scale(i8) from t where id=1;	min_scale i8 1|0
+select pg_typeof(min_scale(n)) from t where id=1;	integer
+select 'min_scale n 6', min_scale(n) from t where id=6;	min_scale n 6|NULL
+select 'min_scale n 9', min_scale(n) from t where id=9;	min_scale n 9|0
+select 'min_scale n 10', min_scale(n) from t where id=10;	min_scale n 10|0
+select 'min_scale r 1', min_scale(r) from t where id=1;	42883 function min_scale(real) does not exist
+select 'min_scale r 3', min_scale(r) from t where id=3;	42883 function min_scale(real) does not exist
+select 'min_scale r 4', min_scale(r) from t where id=4;	42883 function min_scale(real) does not exist
+select pg_typeof(min_scale(d)) from t where id=1;	42883 function min_scale(double precision) does not exist
+select 'min_scale d 3', min_scale(d) from t where id=3;	42883 function min_scale(double precision) does not exist
+select 'min_scale d 7', min_scale(d) from t where id=7;	42883 function min_scale(double precision) does not exist
+select 'min_scale d 8', min_scale(d) from t where id=8;	42883 function min_scale(double precision) does not exist
+select 'trim_scale i2 6', trim_scale(i2) from t where id=6;	trim_scale i2 6|12
+select 'trim_scale i2 8', trim_scale(i2) from t where id=8;	trim_scale i2 8|-32768
+select 'trim_scale i2 10', trim_scale(i2) from t where id=10;	trim_scale i2 10|2
+select 'trim_scale i4 3', trim_scale(i4) from t where id=3;	trim_scale i4 3|0
+select 'trim_scale i4 4', trim_scale(i4) from t where id=4;	trim_scale i4 4|NULL
+select 'trim_scale i8 1', trim_scale(i8) from t where id=1;	trim_scale i8 1|98765
+select 'trim_scale i8 4', trim_scale(i8) from t where id=4;	trim_scale i8 4|NULL
+select 'trim_scale n 1', trim_scale(n) from t where id=1;	trim_scale n 1|12.345
+select 'trim_scale n 2', trim_scale(n) from t where id=2;	trim_scale n 2|-12.345
+select 'trim_scale n 5', trim_scale(n) from t where id=5;	trim_scale n 5|2.5
+select 'trim_scale n 7', trim_scale(n) from t where id=7;	trim_scale n 7|Infinity
+select 'trim_scale n 10', trim_scale(n) from t where id=10;	trim_scale n 10|100
+select 'trim_scale r 2', trim_scale(r) from t where id=2;	42883 function trim_scale(real) does not exist
+select 'trim_scale r 3', trim_scale(r) from t where id=3;	42883 function trim_scale(real) does not exist
+select 'trim_scale r 4', trim_scale(r) from t where id=4;	42883 function trim_scale(real) does not exist
+select 'trim_scale r 9', trim_scale(r) from t where id=9;	42883 function trim_scale(real) does not exist
+select 'trim_scale d 1', trim_scale(d) from t where id=1;	42883 function trim_scale(double precision) does not exist
+select 'trim_scale d 2', trim_scale(d) from t where id=2;	42883 function trim_scale(double precision) does not exist
+select 'trim_scale d 3', trim_scale(d) from t where id=3;	42883 function trim_scale(double precision) does not exist
+select 'trim_scale d 6', trim_scale(d) from t where id=6;	42883 function trim_scale(double precision) does not exist
+select 'trim_scale d 7', trim_scale(d) from t where id=7;	42883 function trim_scale(double precision) does not exist
+select 'trim_scale d 10', trim_scale(d) from t where id=10;	42883 function trim_scale(double precision) does not exist
+select 'factorial i2 1', factorial(i2) from t where id=1;	factorial i2 1|5040
+select 'factorial i2 4', factorial(i2) from t where id=4;	factorial i2 4|NULL
+select pg_typeof(factorial(i4)) from t where id=1;	numeric
+select 'factorial i4 6', factorial(i4) from t where id=6;	factorial i4 6|6402373705728000
+select 'factorial i4 9', factorial(i4) from t where id=9;	factorial i4 9|1
+select 'factorial i8 5', factorial(i8) from t where id=5;	factorial i8 5|40320
+select 'factorial i8 10', factorial(i8) from t where id=10;	factorial i8 10|6
+select 'factorial n 9', factorial(n) from t where id=9;	42883 function factorial(numeric) does not exist
+select 'factorial n 10', factorial(n) from t where id=10;	42883 function factorial(numeric) does not exist
+select 'factorial r 10', factorial(r) from t where id=10;	42883 function factorial(real) does not exist
+select 'factorial d 5', factorial(d) from t where id=5;	42883 function factorial(double precision) does not exist
+select 'factorial d 9', factorial(d) from t where id=9;	42883 function factorial(double precision) does not exist
+select 'sin i2 2', sin(i2) from t where id=2;	sin i2 2|-0.6569865987187891
+select 'sin i2 4', sin(i2) from t where id=4;	sin i2 4|NULL
+select 'sin i2 7', sin(i2) from t where id=7;	sin i2 7|0.18750655394138943
+select 'sin i2 8', sin(i2) from t where id=8;	sin i2 8|-0.9278563334139247
+select 'sin i2 10', sin(i2) from t where id=10;	sin i2 10|0.9092974268256817
+select 'sin i4 1', sin(i4) from t where id=1;	sin i4 1|0.6019276547624973
+select 'sin i4 2', sin(i4) from t where id=2;	sin i4 2|-0.6019276547624973
+select 'sin i4 8', sin(i4) from t where id=8;	sin i4 8|0.9713101757929392
+select 'sin i4 9', sin(i4) from t where id=9;	sin i4 9|0.8414709848078965
+select 'sin i8 1', sin(i8) from t where id=1;	sin i8 1|-0.3800437139241339
+select 'sin i8 5', sin(i8) from t where id=5;	sin i8 5|0.9893582466233818
+select 'sin i8 7', sin(i8) from t where id=7;	sin i8 7|0.9999303766734422
+select 'sin i8 10', sin(i8) from t where id=10;	sin i8 10|0.1411200080598672
+select pg_typeof(sin(n)) from t where id=1;	double precision
+select 'sin n 5', sin(n) from t where id=5;	sin n 5|0.5984721441039565
+select 'sin n 8', sin(n) from t where id=8;	22003 input is out of range
+select 'sin r 2', sin(r) from t where id=2;	sin r 2|-0.9974949866040544
+select 'sin r 4', sin(r) from t where id=4;	sin r 4|NULL
+select 'sin d 2', sin(d) from t where id=2;	sin d 2|-0.5984721441039565
+select 'sin d 6', sin(d) from t where id=6;	sin d 6|NaN
+select 'sin d 7', sin(d) from t where id=7;	22003 input is out of range
+select 'sin d 9', sin(d) from t where id=9;	sin d 9|0.8414709848078965
+select 'cos i2 5', cos(i2) from t where id=5;	cos i2 5|-0.9899924966004454
+select 'cos i2 9', cos(i2) from t where id=9;	cos i2 9|0.5403023058681398
+select 'cos i2 10', cos(i2) from t where id=10;	cos i2 10|-0.4161468365471424
+select 'cos i4 4', cos(i4) from t where id=4;	cos i4 4|NULL
+select 'cos i4 8', cos(i4) from t where id=8;	cos i4 8|0.23781619457280337
+select 'cos i4 9', cos(i4) from t where id=9;	cos i4 9|0.5403023058681398
+select 'cos i8 1', cos(i8) from t where id=1;	cos i8 1|0.9249685267655062
+select 'cos i8 2', cos(i8) from t where id=2;	cos i8 2|0.9249685267655062
+select 'cos i8 3', cos(i8) from t where id=3;	cos i8 3|1
+select 'cos i8 9', cos(i8) from t where id=9;	cos i8 9|0.5403023058681398
+select pg_typeof(cos(n)) from t where id=1;	double precision
+select 'cos n 3', cos(n) from t where id=3;	cos n 3|1
+select 'cos n 4', cos(n) from t where id=4;	cos n 4|NULL
+select 'cos n 8', cos(n) from t where id=8;	22003 input is out of range
+select 'cos r 4', cos(r) from t where id=4;	cos r 4|NULL
+select 'cos r 8', cos(r) from t where id=8;	cos r 8|0.9697538729415026
+select 'cos r 10', cos(r) from t where id=10;	cos r 10|0.8775825618903728
+select 'cos d 5', cos(d) from t where id=5;	cos d 5|0.99999999995
+select 'cos d 6', cos(d) from t where id=6;	cos d 6|NaN
+select 'cos d 8', cos(d) from t where id=8;	cos d 8|-0.8913089376870335
+select 'cos d 10', cos(d) from t where id=10;	cos d 10|0.8775825618903728
+select 'tan i2 7', tan(i2) from t where id=7;	tan i2 7|0.19089234430221486
+select 'tan i2 10', tan(i2) from t where id=10;	tan i2 10|-2.185039863261519
+select 'tan i4 4', tan(i4) from t where id=4;	tan i4 4|NULL
+select 'tan i4 6', tan(i4) from t where id=6;	tan i4 6|-1.1373137123376869
+select 'tan i4 9', tan(i4) from t where id=9;	tan i4 9|1.5574077246549023
+select 'tan i8 1', tan(i8) from t where id=1;	tan i8 1|-0.4108720490772772
+select 'tan i8 4', tan(i8) from t where id=4;	tan i8 4|NULL
+select 'tan i8 6', tan(i8) from t where id=6;	tan i8 6|-6.405331196646276
+select 'tan i8 10', tan(i8) from t where id=10;	tan i8 10|-0.1425465430742778
+select 'tan n 5', tan(n) from t where id=5;	tan n 5|-0.7470222972386603
+select 'tan n 7', tan(n) from t where id=7;	22003 input is out of range
+select 'tan n 9', tan(n) from t where id=9;	tan n 9|1.5574077246549023
+select pg_typeof(tan(r)) from t where id=1;	double precision
+select 'tan r 1', tan(r) from t where id=1;	tan r 1|14.101419947171719
+select 'tan r 7', tan(r) from t where id=7;	22003 input is out of range
+select pg_typeof(tan(d)) from t where id=1;	double precision
+select 'tan d 1', tan(d) from t where id=1;	tan d 1|-0.7470222972386603
+select 'tan d 10', tan(d) from t where id=10;	tan d 10|0.5463024898437905
+select 'asin i2 3', asin(i2) from t where id=3;	asin i2 3|0
+select 'asin i2 5', asin(i2) from t where id=5;	22003 input is out of range
+select 'asin i4 1', asin(i4) from t where id=1;	22003 input is out of range
+select 'asin i4 3', asin(i4) from t where id=3;	asin i4 3|0
+select 'asin i4 4', asin(i4) from t where id=4;	asin i4 4|NULL
+select 'asin i4 7', asin(i4) from t where id=7;	22003 input is out of range
+select 'asin i4 8', asin(i4) from t where id=8;	22003 input is out of range
+select 'asin i4 9', asin(i4) from t where id=9;	asin i4 9|1.5707963267948966
+select 'asin i4 10', asin(i4) from t where id=10;	22003 input is out of range
+select 'asin i8 2', asin(i8) from t where id=2;	22003 input is out of range
+select 'asin i8 7', asin(i8) from t where id=7;	22003 input is out of range
+select 'asin n 2', asin(n) from t where id=2;	22003 input is out of range
+select 'asin n 3', asin(n) from t where id=3;	asin n 3|0
+select 'asin n 4', asin(n) from t where id=4;	asin n 4|NULL
+select 'asin n 5', asin(n) from t where id=5;	22003 input is out of range
+select 'asin n 9', asin(n) from t where id=9;	asin n 9|1.5707963267948966
+select 'asin r 5', asin(r) from t where id=5;	asin r 5|0.25268025514207865
+select 'asin r 10', asin(r) from t where id=10;	asin r 10|0.5235987755982989
+select 'asin d 5', asin(d) from t where id=5;	asin d 5|1.0000000000166668e-05
+select 'asin d 8', asin(d) from t where id=8;	22003 input is out of range
+select 'acos i2 5', acos(i2) from t where id=5;	22003 input is out of range
+select 'acos i2 6', acos(i2) from t where id=6;	22003 input is out of range
+select 'acos i4 2', acos(i4) from t where id=2;	22003 input is out of range
+select 'acos i4 3', acos(i4) from t where id=3;	acos i4 3|1.5707963267948966
+select 'acos i4 9', acos(i4) from t where id=9;	acos i4 9|0
+select 'acos i8 1', acos(i8) from t where id=1;	22003 input is out of range
+select 'acos i8 2', acos(i8) from t where id=2;	22003 input is out of range
+select 'acos i8 4', acos(i8) from t where id=4;	acos i8 4|NULL
+select 'acos i8 8', acos(i8) from t where id=8;	22003 input is out of range
+select 'acos n 8', acos(n) from t where id=8;	22003 input is out of range
+select 'acos n 9', acos(n) from t where id=9;	acos n 9|0
+select 'acos n 10', acos(n) from t where id=10;	22003 input is out of range
+select 'acos r 1', acos(r) from t where id=1;	22003 input is out of range
+select 'acos r 6', acos(r) from t where id=6;	acos r 6|NaN
+select 'acos r 8', acos(r) from t where id=8;	22003 input is out of range
+select 'acos r 10', acos(r) from t where id=10;	acos r 10|1.0471975511965979
+select 'acos d 3', acos(d) from t where id=3;	acos d 3|1.5707963267948966
+select 'acos d 7', acos(d) from t where id=7;	22003 input is out of range
+select 'atan i2 2', atan(i2) from t where id=2;	atan i2 2|-1.4288992721907328
+select 'atan i2 3', atan(i2) from t where id=3;	atan i2 3|0
+select 'atan i2 5', atan(i2) from t where id=5;	atan i2 5|1.2490457723982544
+select 'atan i2 8', atan(i2) from t where id=8;	atan i2 8|-1.570765809216781
+select 'atan i2 10', atan(i2) from t where id=10;	atan i2 10|1.1071487177940904
+select 'atan i4 10', atan(i4) from t where id=10;	atan i4 10|1.373400766945016
+select pg_typeof(atan(i8)) from t where id=1;	double precision
+select 'atan i8 9', atan(i8) from t where id=9;	atan i8 9|0.7853981633974483
+select 'atan n 5', atan(n) from t where id=5;	atan n 5|1.1902899496825317
+select 'atan n 7', atan(n) from t where id=7;	atan n 7|1.5707963267948966
+select 'atan n 9', atan(n) from t where id=9;	atan n 9|0.7853981633974483
+select pg_typeof(atan(r)) from t where id=1;	double precision
+select 'atan r 1', atan(r) from t where id=1;	atan r 1|0.982793723247329
+select 'atan r 7', atan(r) from t where id=7;	atan r 7|1.5707963267948966
+select 'atan r 9', atan(r) from t where id=9;	atan r 9|0.7853981633974483
+select 'atan d 7', atan(d) from t where id=7;	atan d 7|-1.5707963267948966
+select 'atan d 9', atan(d) from t where id=9;	atan d 9|0.7853981633974483
+select 'atan d 10', atan(d) from t where id=10;	atan d 10|0.4636476090008061
+select 'sinh i2 3', sinh(i2) from t where id=3;	sinh i2 3|0
+select 'sinh i2 4', sinh(i2) from t where id=4;	sinh i2 4|NULL
+select 'sinh i2 6', sinh(i2) from t where id=6;	sinh i2 6|81377.39570642984
+select 'sinh i2 9', sinh(i2) from t where id=9;	sinh i2 9|1.1752011936438014
+select 'sinh i4 4', sinh(i4) from t where id=4;	sinh i4 4|NULL
+select 'sinh i4 5', sinh(i4) from t where id=5;	sinh i4 5|266024120300.89932
+select 'sinh i4 8', sinh(i4) from t where id=8;	sinh i4 8|-Infinity
+select 'sinh i4 10', sinh(i4) from t where id=10;	sinh i4 10|74.20321057778875
+select 'sinh i8 4', sinh(i8) from t where id=4;	sinh i8 4|NULL
+select 'sinh i8 9', sinh(i8) from t where id=9;	sinh i8 9|1.1752011936438014
+select 'sinh i8 10', sinh(i8) from t where id=10;	sinh i8 10|10.017874927409903
+select 'sinh n 10', sinh(n) from t where id=10;	sinh n 10|1.3440585709080678e+43
+select 'sinh r 6', sinh(r) from t where id=6;	sinh r 6|NaN
+select 'sinh r 7', sinh(r) from t where id=7;	sinh r 7|Infinity
+select 'sinh d 10', sinh(d) from t where id=10;	sinh d 10|0.5210953054937474
+select 'cosh i2 3', cosh(i2) from t where id=3;	cosh i2 3|1
+select 'cosh i2 7', cosh(i2) from t where id=7;	cosh i2 7|Infinity
+select 'cosh i2 8', cosh(i2) from t where id=8;	cosh i2 8|Infinity
+select 'cosh i2 9', cosh(i2) from t where id=9;	cosh i2 9|1.5430806348152437
+select 'cosh i4 1', cosh(i4) from t where id=1;	cosh i4 1|Infinity
+select 'cosh i4 2', cosh(i4) from t where id=2;	cosh i4 2|Infinity
+select 'cosh i4 3', cosh(i4) from t where id=3;	cosh i4 3|1
+select pg_typeof(cosh(i8)) from t where id=1;	double precision
+select 'cosh i8 3', cosh(i8) from t where id=3;	cosh i8 3|1
+select 'cosh n 2', cosh(n) from t where id=2;	cosh n 2|114904.06243279878
+select 'cosh n 7', cosh(n) from t where id=7;	cosh n 7|Infinity
+select 'cosh n 8', cosh(n) from t where id=8;	cosh n 8|Infinity
+select 'cosh n 9', cosh(n) from t where id=9;	cosh n 9|1.5430806348152437
+select 'cosh n 10', cosh(n) from t where id=10;	cosh n 10|1.3440585709080678e+43
+select 'cosh r 2', cosh(r) from t where id=2;	cosh r 2|2.352409615243247
+select 'cosh r 5', cosh(r) from t where id=5;	cosh r 5|1.0314130998795732
+select 'cosh r 7', cosh(r) from t where id=7;	cosh r 7|Infinity
+select 'cosh r 9', cosh(r) from t where id=9;	cosh r 9|1.5430806348152437
+select pg_typeof(cosh(d)) from t where id=1;	double precision
+select 'cosh d 4', cosh(d) from t where id=4;	cosh d 4|NULL
+select 'cosh d 7', cosh(d) from t where id=7;	cosh d 7|Infinity
+select 'tanh i2 3', tanh(i2) from t where id=3;	tanh i2 3|0
+select 'tanh i2 5', tanh(i2) from t where id=5;	tanh i2 5|0.9950547536867305
+select 'tanh i2 6', tanh(i2) from t where id=6;	tanh i2 6|0.9999999999244973
+select 'tanh i2 8', tanh(i2) from t where id=8;	tanh i2 8|-1
+select 'tanh i4 4', tanh(i4) from t where id=4;	tanh i4 4|NULL
+select 'tanh i4 5', tanh(i4) from t where id=5;	tanh i4 5|1
+select 'tanh i8 9', tanh(i8) from t where id=9;	tanh i8 9|0.7615941559557649
+select pg_typeof(tanh(n)) from t where id=1;	double precision
+select 'tanh n 3', tanh(n) from t where id=3;	tanh n 3|0
+select pg_typeof(tanh(r)) from t where id=1;	double precision
+select 'tanh r 6', tanh(r) from t where id=6;	tanh r 6|NaN
+select 'tanh r 8', tanh(r) from t where id=8;	tanh r 8|1
+select 'asinh i2 3', asinh(i2) from t where id=3;	asinh i2 3|0
+select 'asinh i2 4', asinh(i2) from t where id=4;	asinh i2 4|NULL
+select 'asinh i2 8', asinh(i2) from t where id=8;	asinh i2 8|-11.090354889191955
+select 'asinh i4 6', asinh(i4) from t where id=6;	asinh i4 6|3.584289651861328
+select 'asinh i8 1', asinh(i8) from t where id=1;	asinh i8 1|12.193645750547676
+select 'asinh i8 7', asinh(i8) from t where id=7;	asinh i8 7|44.3614195558365
+select 'asinh i8 9', asinh(i8) from t where id=9;	asinh i8 9|0.881373587019543
+select 'asinh n 5', asinh(n) from t where id=5;	asinh n 5|1.6472311463710958
+select 'asinh n 9', asinh(n) from t where id=9;	asinh n 9|0.881373587019543
+select pg_typeof(asinh(r)) from t where id=1;	double precision
+select 'asinh r 3', asinh(r) from t where id=3;	asinh r 3|0
+select 'asinh d 1', asinh(d) from t where id=1;	asinh d 1|1.6472311463710958
+select 'asinh d 3', asinh(d) from t where id=3;	asinh d 3|0
+select 'asinh d 4', asinh(d) from t where id=4;	asinh d 4|NULL
+select 'asinh d 6', asinh(d) from t where id=6;	asinh d 6|NaN
+select 'acosh i2 8', acosh(i2) from t where id=8;	22003 input is out of range
+select 'acosh i2 9', acosh(i2) from t where id=9;	acosh i2 9|0
+select 'acosh i2 10', acosh(i2) from t where id=10;	acosh i2 10|1.3169578969248166
+select 'acosh i4 1', acosh(i4) from t where id=1;	acosh i4 1|7.811163220849231
+select 'acosh i4 2', acosh(i4) from t where id=2;	22003 input is out of range
+select 'acosh i4 4', acosh(i4) from t where id=4;	acosh i4 4|NULL
+select 'acosh i4 9', acosh(i4) from t where id=9;	acosh i4 9|0
+select 'acosh i8 1', acosh(i8) from t where id=1;	acosh i8 1|12.193645750496417
+select 'acosh i8 2', acosh(i8) from t where id=2;	22003 input is out of range
+select 'acosh i8 7', acosh(i8) from t where id=7;	acosh i8 7|44.3614195558365
+select 'acosh i8 9', acosh(i8) from t where id=9;	acosh i8 9|0
+select 'acosh n 2', acosh(n) from t where id=2;	22003 input is out of range
+select 'acosh n 3', acosh(n) from t where id=3;	22003 input is out of range
+select 'acosh n 5', acosh(n) from t where id=5;	acosh n 5|1.566799236972411
+select 'acosh n 7', acosh(n) from t where id=7;	acosh n 7|Infinity
+select 'acosh r 1', acosh(r) from t where id=1;	acosh r 1|0.9624236501192069
+select 'acosh r 2', acosh(r) from t where id=2;	22003 input is out of range
+select 'acosh r 4', acosh(r) from t where id=4;	acosh r 4|NULL
+select 'acosh r 5', acosh(r) from t where id=5;	22003 input is out of range
+select 'acosh d 4', acosh(d) from t where id=4;	acosh d 4|NULL
+select 'acosh d 5', acosh(d) from t where id=5;	22003 input is out of range
+select 'acosh d 6', acosh(d) from t where id=6;	acosh d 6|NaN
+select 'acosh d 8', acosh(d) from t where id=8;	acosh d 8|709.889355822726
+select 'atanh i2 3', atanh(i2) from t where id=3;	atanh i2 3|0
+select 'atanh i2 6', atanh(i2) from t where id=6;	22003 input is out of range
+select 'atanh i2 7', atanh(i2) from t where id=7;	22003 input is out of range
+select 'atanh i4 3', atanh(i4) from t where id=3;	atanh i4 3|0
+select 'atanh i4 4', atanh(i4) from t where id=4;	atanh i4 4|NULL
+select 'atanh i4 7', atanh(i4) from t where id=7;	22003 input is out of range
+select 'atanh i4 9', atanh(i4) from t where id=9;	atanh i4 9|Infinity
+select 'atanh i8 1', atanh(i8) from t where id=1;	22003 input is out of range
+select 'atanh i8 9', atanh(i8) from t where id=9;	atanh i8 9|Infinity
+select 'atanh n 2', atanh(n) from t where id=2;	22003 input is out of range
+select 'atanh n 5', atanh(n) from t where id=5;	22003 input is out of range
+select 'atanh n 6', atanh(n) from t where id=6;	atanh n 6|NaN
+select 'atanh n 7', atanh(n) from t where id=7;	22003 input is out of range
+select 'atanh r 6', atanh(r) from t where id=6;	atanh r 6|NaN
+select 'atanh r 7', atanh(r) from t where id=7;	22003 input is out of range
+select 'atanh r 9', atanh(r) from t where id=9;	atanh r 9|Infinity
+select 'atanh d 5', atanh(d) from t where id=5;	atanh d 5|1.0000000000333335e-05
+select 'atanh d 6', atanh(d) from t where id=6;	atanh d 6|NaN
+select 'atanh d 8', atanh(d) from t where id=8;	22003 input is out of range
+select 'sind i2 7', sind(i2) from t where id=7;	sind i2 7|0.12186934340514749
+select 'sind i4 4', sind(i4) from t where id=4;	sind i4 4|NULL
+select 'sind i4 8', sind(i4) from t where id=8;	sind i4 8|-0.7880107536067218
+select 'sind i4 9', sind(i4) from t where id=9;	sind i4 9|0.017452406437283515
+select 'sind n 3', sind(n) from t where id=3;	sind n 3|0
+select 'sind n 6', sind(n) from t where id=6;	sind n 6|NaN
+select 'sind n 8', sind(n) from t where id=8;	22003 input is out of range
+select 'sind n 9', sind(n) from t where id=9;	sind n 9|0.017452406437283515
+select 'sind r 2', sind(r) from t where id=2;	sind r 2|-0.026176948307873156
+select 'sind r 3', sind(r) from t where id=3;	sind r 3|0
+select 'sind d 1', sind(d) from t where id=1;	sind d 1|0.04361938736533601
+select 'sind d 3', sind(d) from t where id=3;	sind d 3|0
+select 'sind d 4', sind(d) from t where id=4;	sind d 4|NULL
+select pg_typeof(cosd(i2)) from t where id=1;	double precision
+select 'cosd i2 1', cosd(i2) from t where id=1;	cosd i2 1|0.992546151641322
+select 'cosd i2 4', cosd(i2) from t where id=4;	cosd i2 4|NULL
+select 'cosd i2 5', cosd(i2) from t where id=5;	cosd i2 5|0.9986295347545738
+select 'cosd i2 7', cosd(i2) from t where id=7;	cosd i2 7|0.992546151641322
+select pg_typeof(cosd(i8)) from t where id=1;	double precision
+select 'cosd i8 3', cosd(i8) from t where id=3;	cosd i8 3|1
+select 'cosd i8 4', cosd(i8) from t where id=4;	cosd i8 4|NULL
+select 'cosd i8 6', cosd(i8) from t where id=6;	cosd i8 6|0.8660254037844387
+select 'cosd i8 9', cosd(i8) from t where id=9;	cosd i8 9|0.9998476951563913
+select pg_typeof(cosd(n)) from t where id=1;	double precision
+select 'cosd n 5', cosd(n) from t where id=5;	cosd n 5|0.9990482215818578
+select 'cosd n 7', cosd(n) from t where id=7;	22003 input is out of range
+select 'cosd n 9', cosd(n) from t where id=9;	cosd n 9|0.9998476951563913
+select 'cosd n 10', cosd(n) from t where id=10;	cosd n 10|-0.17364817766693036
+select pg_typeof(cosd(r)) from t where id=1;	double precision
+select 'cosd r 2', cosd(r) from t where id=2;	cosd r 2|0.9996573249755573
+select pg_typeof(cosd(d)) from t where id=1;	double precision
+select 'cosd d 1', cosd(d) from t where id=1;	cosd d 1|0.9990482215818578
+select 'cosd d 8', cosd(d) from t where id=8;	cosd d 8|0.43837114678907746
+select 'tand i2 1', tand(i2) from t where id=1;	tand i2 1|0.12278456090290461
+select 'tand i2 2', tand(i2) from t where id=2;	tand i2 2|-0.12278456090290461
+select 'tand i2 4', tand(i2) from t where id=4;	tand i2 4|NULL
+select 'tand i2 10', tand(i2) from t where id=10;	tand i2 10|0.03492076949174774
+select 'tand i4 3', tand(i4) from t where id=3;	tand i4 3|0
+select 'tand i4 5', tand(i4) from t where id=5;	tand i4 5|0.5095254494944288
+select 'tand i4 6', tand(i4) from t where id=6;	tand i4 6|0.32491969623290634
+select 'tand i4 10', tand(i4) from t where id=10;	tand i4 10|0.08748866352592401
+select 'tand i8 1', tand(i8) from t where id=1;	tand i8 1|-1.4281480067421146
+select 'tand i8 6', tand(i8) from t where id=6;	tand i8 6|0.5773502691896257
+select 'tand i8 9', tand(i8) from t where id=9;	tand i8 9|0.01745506492821759
+select 'tand n 1', tand(n) from t where id=1;	tand n 1|0.21885813701435672
+select 'tand r 1', tand(r) from t where id=1;	tand r 1|0.02618592156918693
+select 'tand r 7', tand(r) from t where id=7;	22003 input is out of range
+select 'tand r 10', tand(r) from t where id=10;	tand r 10|0.008726867790758791
+select 'tand d 4', tand(d) from t where id=4;	tand d 4|NULL
+select 'tand d 7', tand(d) from t where id=7;	22003 input is out of range
+select 'asind i2 1', asind(i2) from t where id=1;	22003 input is out of range
+select 'asind i2 3', asind(i2) from t where id=3;	asind i2 3|0
+select 'asind i2 4', asind(i2) from t where id=4;	asind i2 4|NULL
+select 'asind i2 8', asind(i2) from t where id=8;	22003 input is out of range
+select 'asind i4 2', asind(i4) from t where id=2;	22003 input is out of range
+select 'asind i4 6', asind(i4) from t where id=6;	22003 input is out of range
+select 'asind i4 8', asind(i4) from t where id=8;	22003 input is out of range
+select 'asind i4 9', asind(i4) from t where id=9;	asind i4 9|90
+select 'asind i4 10', asind(i4) from t where id=10;	22003 input is out of range
+select 'asind i8 6', asind(i8) from t where id=6;	22003 input is out of range
+select 'asind i8 7', asind(i8) from t where id=7;	22003 input is out of range
+select 'asind i8 9', asind(i8) from t where id=9;	asind i8 9|90
+select 'asind n 1', asind(n) from t where id=1;	22003 input is out of range
+select 'asind n 5', asind(n) from t where id=5;	22003 input is out of range
+select 'asind n 8', asind(n) from t where id=8;	22003 input is out of range
+select 'asind n 9', asind(n) from t where id=9;	asind n 9|90
+select 'asind r 2', asind(r) from t where id=2;	22003 input is out of range
+select 'asind r 4', asind(r) from t where id=4;	asind r 4|NULL
+select 'asind r 7', asind(r) from t where id=7;	22003 input is out of range
+select 'asind r 8', asind(r) from t where id=8;	22003 input is out of range
+select 'asind r 9', asind(r) from t where id=9;	asind r 9|90
+select 'asind r 10', asind(r) from t where id=10;	asind r 10|30
+select 'asind d 7', asind(d) from t where id=7;	22003 input is out of range
+select 'asind d 10', asind(d) from t where id=10;	asind d 10|30
+select 'acosd i2 2', acosd(i2) from t where id=2;	22003 input is out of range
+select 'acosd i2 3', acosd(i2) from t where id=3;	acosd i2 3|90
+select 'acosd i2 10', acosd(i2) from t where id=10;	22003 input is out of range
+select 'acosd i4 7', acosd(i4) from t where id=7;	22003 input is out of range
+select 'acosd i8 1', acosd(i8) from t where id=1;	22003 input is out of range
+select 'acosd i8 3', acosd(i8) from t where id=3;	acosd i8 3|90
+select 'acosd i8 9', acosd(i8) from t where id=9;	acosd i8 9|0
+select 'acosd i8 10', acosd(i8) from t where id=10;	22003 input is out of range
+select 'acosd n 1', acosd(n) from t where id=1;	22003 input is out of range
+select 'acosd n 6', acosd(n) from t where id=6;	acosd n 6|NaN
+select 'acosd n 7', acosd(n) from t where id=7;	22003 input is out of range
+select 'acosd n 8', acosd(n) from t where id=8;	22003 input is out of range
+select 'acosd r 1', acosd(r) from t where id=1;	22003 input is out of range
+select 'acosd r 8', acosd(r) from t where id=8;	22003 input is out of range
+select 'acosd d 1', acosd(d) from t where id=1;	22003 input is out of range
+select 'acosd d 4', acosd(d) from t where id=4;	acosd d 4|NULL
+select 'acosd d 5', acosd(d) from t where id=5;	acosd d 5|89.99942704220486
+select 'acosd d 8', acosd(d) from t where id=8;	22003 input is out of range
+select 'atand i2 3', atand(i2) from t where id=3;	atand i2 3|0
+select 'atand i2 6', atand(i2) from t where id=6;	atand i2 6|85.23635830927381
+select pg_typeof(atand(i4)) from t where id=1;	double precision
+select 'atand i4 3', atand(i4) from t where id=3;	atand i4 3|0
+select 'atand i8 4', atand(i8) from t where id=4;	atand i8 4|NULL
+select 'atand n 2', atand(n) from t where id=2;	atand n 2|-85.36889826282817
+select 'atand n 4', atand(n) from t where id=4;	atand n 4|NULL
+select 'atand n 7', atand(n) from t where id=7;	atand n 7|90
+select 'atand n 8', atand(n) from t where id=8;	atand n 8|-90
+select 'atand r 1', atand(r) from t where id=1;	atand r 1|56.309932474020215
+select 'atand r 10', atand(r) from t where id=10;	atand r 10|26.565051177077986
+select pg_typeof(atand(d)) from t where id=1;	double precision
+select 'atand d 2', atand(d) from t where id=2;	atand d 2|-68.19859051364818
+select 'atand d 3', atand(d) from t where id=3;	atand d 3|0
+select pg_typeof(cot(i2)) from t where id=1;	double precision
+select pg_typeof(cot(i4)) from t where id=1;	double precision
+select 'cot i4 3', cot(i4) from t where id=3;	cot i4 3|Infinity
+select 'cot i4 4', cot(i4) from t where id=4;	cot i4 4|NULL
+select 'cot i4 7', cot(i4) from t where id=7;	cot i4 7|0.9502289428892712
+select 'cot i4 10', cot(i4) from t where id=10;	cot i4 10|-0.2958129155327455
+select 'cot i8 5', cot(i8) from t where id=5;	cot i8 5|-0.1470650639494805
+select 'cot i8 9', cot(i8) from t where id=9;	cot i8 9|0.6420926159343306
+select 'cot i8 10', cot(i8) from t where id=10;	cot i8 10|-7.015252551434534
+select pg_typeof(cot(n)) from t where id=1;	double precision
+select 'cot n 5', cot(n) from t where id=5;	cot n 5|-1.3386481283041514
+select 'cot r 4', cot(r) from t where id=4;	cot r 4|NULL
+select 'cot r 6', cot(r) from t where id=6;	cot r 6|NaN
+select 'cot r 7', cot(r) from t where id=7;	22003 input is out of range
+select 'cot r 9', cot(r) from t where id=9;	cot r 9|0.6420926159343306
+select 'cot r 10', cot(r) from t where id=10;	cot r 10|1.830487721712452
+select pg_typeof(cot(d)) from t where id=1;	double precision
+select 'cot d 5', cot(d) from t where id=5;	cot d 5|99999.99999666667
+select 'cot d 6', cot(d) from t where id=6;	cot d 6|NaN
+select 'cot d 7', cot(d) from t where id=7;	22003 input is out of range
+select 'cotd i2 1', cotd(i2) from t where id=1;	cotd i2 1|8.144346427974593
+select 'cotd i2 8', cotd(i2) from t where id=8;	cotd i2 8|-7.115369722384208
+select 'cotd i2 9', cotd(i2) from t where id=9;	cotd i2 9|57.28996163075942
+select 'cotd i4 1', cotd(i4) from t where id=1;	cotd i4 1|-2.050303841579296
+select 'cotd i8 2', cotd(i8) from t where id=2;	cotd i8 2|0.7002075382097097
+select 'cotd i8 3', cotd(i8) from t where id=3;	cotd i8 3|Infinity
+select 'cotd i8 9', cotd(i8) from t where id=9;	cotd i8 9|57.28996163075942
+select 'cotd n 1', cotd(n) from t where id=1;	cotd n 1|4.569169845096514
+select 'cotd n 6', cotd(n) from t where id=6;	cotd n 6|NaN
+select 'cotd r 5', cotd(r) from t where id=5;	cotd r 5|229.18166360943985
+select 'cotd r 6', cotd(r) from t where id=6;	cotd r 6|NaN
+select 'cotd r 9', cotd(r) from t where id=9;	cotd r 9|57.28996163075942
+select 'cotd r 10', cotd(r) from t where id=10;	cotd r 10|114.58865012930958
+select 'cotd d 1', cotd(d) from t where id=1;	cotd d 1|22.903765548431195
+select 'cotd d 3', cotd(d) from t where id=3;	cotd d 3|Infinity
+select 'round i2 i2 1', round(i2,i2) from t where id=1;	round i2 i2 1|7.0000000
+select pg_typeof(round(i2,i4)) from t where id=1;	numeric
+select 'round i2 i4 4', round(i2,i4) from t where id=4;	round i2 i4 4|NULL
+select 'round i2 i8 1', round(i2,i8) from t where id=1;	42883 function round(smallint, bigint) does not exist
+select 'round i2 i8 2', round(i2,i8) from t where id=2;	42883 function round(smallint, bigint) does not exist
+select 'round i2 n 10', round(i2,n) from t where id=10;	42883 function round(smallint, numeric) does not exist
+select pg_typeof(round(i2,r)) from t where id=1;	42883 function round(smallint, real) does not exist
+select 'round i2 r 9', round(i2,r) from t where id=9;	42883 function round(smallint, real) does not exist
+select 'round i2 d 3', round(i2,d) from t where id=3;	42883 function round(smallint, double precision) does not exist
+select 'round i2 d 9', round(i2,d) from t where id=9;	42883 function round(smallint, double precision) does not exist
+select 'round i2 d 10', round(i2,d) from t where id=10;	42883 function round(smallint, double precision) does not exist
+select pg_typeof(round(i4,i2)) from t where id=1;	numeric
+select 'round i4 i2 9', round(i4,i2) from t where id=9;	round i4 i2 9|1.0
+select pg_typeof(round(i4,i8)) from t where id=1;	42883 function round(integer, bigint) does not exist
+select 'round i4 n 2', round(i4,n) from t where id=2;	42883 function round(integer, numeric) does not exist
+select 'round i4 n 3', round(i4,n) from t where id=3;	42883 function round(integer, numeric) does not exist
+select 'round i4 n 4', round(i4,n) from t where id=4;	42883 function round(integer, numeric) does not exist
+select 'round i4 n 10', round(i4,n) from t where id=10;	42883 function round(integer, numeric) does not exist
+select 'round i4 r 1', round(i4,r) from t where id=1;	42883 function round(integer, real) does not exist
+select 'round i4 r 3', round(i4,r) from t where id=3;	42883 function round(integer, real) does not exist
+select 'round i4 r 5', round(i4,r) from t where id=5;	42883 function round(integer, real) does not exist
+select 'round i4 d 4', round(i4,d) from t where id=4;	42883 function round(integer, double precision) does not exist
+select 'round i8 i2 1', round(i8,i2) from t where id=1;	round i8 i2 1|98765.0000000
+select 'round i8 i2 9', round(i8,i2) from t where id=9;	round i8 i2 9|1.0
+select 'round i8 i2 10', round(i8,i2) from t where id=10;	round i8 i2 10|3.00
+select 'round i8 i4 2', round(i8,i4) from t where id=2;	round i8 i4 2|0
+select 'round i8 i4 4', round(i8,i4) from t where id=4;	round i8 i4 4|NULL
+select 'round i8 i4 10', round(i8,i4) from t where id=10;	round i8 i4 10|3.00000
+select 'round i8 i8 2', round(i8,i8) from t where id=2;	42883 function round(bigint, bigint) does not exist
+select 'round i8 i8 10', round(i8,i8) from t where id=10;	42883 function round(bigint, bigint) does not exist
+select 'round i8 n 4', round(i8,n) from t where id=4;	42883 function round(bigint, numeric) does not exist
+select 'round i8 n 10', round(i8,n) from t where id=10;	42883 function round(bigint, numeric) does not exist
+select 'round i8 r 9', round(i8,r) from t where id=9;	42883 function round(bigint, real) does not exist
+select 'round i8 d 1', round(i8,d) from t where id=1;	42883 function round(bigint, double precision) does not exist
+select 'round i8 d 2', round(i8,d) from t where id=2;	42883 function round(bigint, double precision) does not exist
+select 'round i8 d 3', round(i8,d) from t where id=3;	42883 function round(bigint, double precision) does not exist
+select 'round i8 d 10', round(i8,d) from t where id=10;	42883 function round(bigint, double precision) does not exist
+select 'round n i2 9', round(n,i2) from t where id=9;	round n i2 9|1.0
+select pg_typeof(round(n,i4)) from t where id=1;	numeric
+select 'round n i4 3', round(n,i4) from t where id=3;	round n i4 3|0
+select 'round n i4 4', round(n,i4) from t where id=4;	round n i4 4|NULL
+select 'round n n 1', round(n,n) from t where id=1;	42883 function round(numeric, numeric) does not exist
+select 'round n n 4', round(n,n) from t where id=4;	42883 function round(numeric, numeric) does not exist
+select 'round n n 9', round(n,n) from t where id=9;	42883 function round(numeric, numeric) does not exist
+select 'round n n 10', round(n,n) from t where id=10;	42883 function round(numeric, numeric) does not exist
+select 'round n r 1', round(n,r) from t where id=1;	42883 function round(numeric, real) does not exist
+select 'round n r 10', round(n,r) from t where id=10;	42883 function round(numeric, real) does not exist
+select 'round n d 10', round(n,d) from t where id=10;	42883 function round(numeric, double precision) does not exist
+select pg_typeof(round(r,i4)) from t where id=1;	42883 function round(real, integer) does not exist
+select 'round r i4 2', round(r,i4) from t where id=2;	42883 function round(real, integer) does not exist
+select pg_typeof(round(r,i8)) from t where id=1;	42883 function round(real, bigint) does not exist
+select 'round r i8 4', round(r,i8) from t where id=4;	42883 function round(real, bigint) does not exist
+select 'round r i8 9', round(r,i8) from t where id=9;	42883 function round(real, bigint) does not exist
+select 'round r i8 10', round(r,i8) from t where id=10;	42883 function round(real, bigint) does not exist
+select 'round r n 1', round(r,n) from t where id=1;	42883 function round(real, numeric) does not exist
+select 'round r r 9', round(r,r) from t where id=9;	42883 function round(real, real) does not exist
+select 'round r d 3', round(r,d) from t where id=3;	42883 function round(real, double precision) does not exist
+select 'round r d 10', round(r,d) from t where id=10;	42883 function round(real, double precision) does not exist
+select 'round d i2 2', round(d,i2) from t where id=2;	42883 function round(double precision, smallint) does not exist
+select 'round d i2 4', round(d,i2) from t where id=4;	42883 function round(double precision, smallint) does not exist
+select 'round d i2 5', round(d,i2) from t where id=5;	42883 function round(double precision, smallint) does not exist
+select 'round d i2 9', round(d,i2) from t where id=9;	42883 function round(double precision, smallint) does not exist
+select 'round d i4 4', round(d,i4) from t where id=4;	42883 function round(double precision, integer) does not exist
+select 'round d i8 1', round(d,i8) from t where id=1;	42883 function round(double precision, bigint) does not exist
+select 'round d i8 4', round(d,i8) from t where id=4;	42883 function round(double precision, bigint) does not exist
+select 'round d i8 10', round(d,i8) from t where id=10;	42883 function round(double precision, bigint) does not exist
+select pg_typeof(round(d,n)) from t where id=1;	42883 function round(double precision, numeric) does not exist
+select 'round d r 3', round(d,r) from t where id=3;	42883 function round(double precision, real) does not exist
+select 'round d d 1', round(d,d) from t where id=1;	42883 function round(double precision, double precision) does not exist
+select 'round d d 9', round(d,d) from t where id=9;	42883 function round(double precision, double precision) does not exist
+select 'round lit', round(7,2), pg_typeof(round(7,2));	round lit|7.00|numeric
+select 'round lit', round('7',2), pg_typeof(round('7',2));	round lit|7.00|numeric
+select 'round lit', round(7,'2'), pg_typeof(round(7,'2'));	round lit|7.00|numeric
+select 'trunc i2 i8 1', trunc(i2,i8) from t where id=1;	42883 function trunc(smallint, bigint) does not exist
+select 'trunc i2 i8 2', trunc(i2,i8) from t where id=2;	42883 function trunc(smallint, bigint) does not exist
+select 'trunc i2 i8 3', trunc(i2,i8) from t where id=3;	42883 function trunc(smallint, bigint) does not exist
+select 'trunc i2 n 3', trunc(i2,n) from t where id=3;	42883 function trunc(smallint, numeric) does not exist
+select 'trunc i2 n 5', trunc(i2,n) from t where id=5;	42883 function trunc(smallint, numeric) does not exist
+select 'trunc i2 n 10', trunc(i2,n) from t where id=10;	42883 function trunc(smallint, numeric) does not exist
+select 'trunc i2 r 2', trunc(i2,r) from t where id=2;	42883 function trunc(smallint, real) does not exist
+select 'trunc i2 r 3', trunc(i2,r) from t where id=3;	42883 function trunc(smallint, real) does not exist
+select 'trunc i2 r 5', trunc(i2,r) from t where id=5;	42883 function trunc(smallint, real) does not exist
+select 'trunc i2 d 3', trunc(i2,d) from t where id=3;	42883 function trunc(smallint, double precision) does not exist
+select 'trunc i2 d 4', trunc(i2,d) from t where id=4;	42883 function trunc(smallint, double precision) does not exist
+select 'trunc i2 d 9', trunc(i2,d) from t where id=9;	42883 function trunc(smallint, double precision) does not exist
+select 'trunc i2 d 10', trunc(i2,d) from t where id=10;	42883 function trunc(smallint, double precision) does not exist
+select 'trunc i4 i2 5', trunc(i4,i2) from t where id=5;	trunc i4 i2 5|27.000
+select 'trunc i4 i4 2', trunc(i4,i4) from t where id=2;	trunc i4 i4 2|0
+select 'trunc i4 i4 3', trunc(i4,i4) from t where id=3;	trunc i4 i4 3|0
+select 'trunc i4 i4 5', trunc(i4,i4) from t where id=5;	trunc i4 i4 5|27.000000000000000000000000000
+select pg_typeof(trunc(i4,i8)) from t where id=1;	42883 function trunc(integer, bigint) does not exist
+select 'trunc i4 i8 3', trunc(i4,i8) from t where id=3;	42883 function trunc(integer, bigint) does not exist
+select pg_typeof(trunc(i4,n)) from t where id=1;	42883 function trunc(integer, numeric) does not exist
+select 'trunc i4 n 4', trunc(i4,n) from t where id=4;	42883 function trunc(integer, numeric) does not exist
+select 'trunc i4 n 9', trunc(i4,n) from t where id=9;	42883 function trunc(integer, numeric) does not exist
+select pg_typeof(trunc(i4,r)) from t where id=1;	42883 function trunc(integer, real) does not exist
+select 'trunc i4 r 1', trunc(i4,r) from t where id=1;	42883 function trunc(integer, real) does not exist
+select 'trunc i4 r 3', trunc(i4,r) from t where id=3;	42883 function trunc(integer, real) does not exist
+select 'trunc i4 r 9', trunc(i4,r) from t where id=9;	42883 function trunc(integer, real) does not exist
+select 'trunc i4 d 3', trunc(i4,d) from t where id=3;	42883 function trunc(integer, double precision) does not exist
+select 'trunc i4 d 5', trunc(i4,d) from t where id=5;	42883 function trunc(integer, double precision) does not exist
+select 'trunc i8 i2 2', trunc(i8,i2) from t where id=2;	trunc i8 i2 2|0
+select 'trunc i8 i2 3', trunc(i8,i2) from t where id=3;	trunc i8 i2 3|0
+select 'trunc i8 i2 10', trunc(i8,i2) from t where id=10;	trunc i8 i2 10|3.00
+select pg_typeof(trunc(i8,i4)) from t where id=1;	numeric
+select 'trunc i8 i4 10', trunc(i8,i4) from t where id=10;	trunc i8 i4 10|3.00000
+select 'trunc i8 i8 9', trunc(i8,i8) from t where id=9;	42883 function trunc(bigint, bigint) does not exist
+select 'trunc i8 n 2', trunc(i8,n) from t where id=2;	42883 function trunc(bigint, numeric) does not exist
+select 'trunc i8 n 3', trunc(i8,n) from t where id=3;	42883 function trunc(bigint, numeric) does not exist
+select pg_typeof(trunc(i8,r)) from t where id=1;	42883 function trunc(bigint, real) does not exist
+select 'trunc i8 r 1', trunc(i8,r) from t where id=1;	42883 function trunc(bigint, real) does not exist
+select 'trunc i8 r 2', trunc(i8,r) from t where id=2;	42883 function trunc(bigint, real) does not exist
+select 'trunc n i2 3', trunc(n,i2) from t where id=3;	trunc n i2 3|0
+select 'trunc n i2 10', trunc(n,i2) from t where id=10;	trunc n i2 10|100.00
+select 'trunc n i4 3', trunc(n,i4) from t where id=3;	trunc n i4 3|0
+select 'trunc n i4 4', trunc(n,i4) from t where id=4;	trunc n i4 4|NULL
+select 'trunc n i4 10', trunc(n,i4) from t where id=10;	trunc n i4 10|100.00000
+select pg_typeof(trunc(n,i8)) from t where id=1;	42883 function trunc(numeric, bigint) does not exist
+select 'trunc n i8 4', trunc(n,i8) from t where id=4;	42883 function trunc(numeric, bigint) does not exist
+select 'trunc n i8 5', trunc(n,i8) from t where id=5;	42883 function trunc(numeric, bigint) does not exist
+select 'trunc n i8 9', trunc(n,i8) from t where id=9;	42883 function trunc(numeric, bigint) does not exist
+select pg_typeof(trunc(n,n)) from t where id=1;	42883 function trunc(numeric, numeric) does not exist
+select 'trunc n n 3', trunc(n,n) from t where id=3;	42883 function trunc(numeric, numeric) does not exist
+select 'trunc n n 4', trunc(n,n) from t where id=4;	42883 function trunc(numeric, numeric) does not exist
+select 'trunc n r 2', trunc(n,r) from t where id=2;	42883 function trunc(numeric, real) does not exist
+select 'trunc n r 4', trunc(n,r) from t where id=4;	42883 function trunc(numeric, real) does not exist
+select 'trunc n r 5', trunc(n,r) from t where id=5;	42883 function trunc(numeric, real) does not exist
+select 'trunc n r 9', trunc(n,r) from t where id=9;	42883 function trunc(numeric, real) does not exist
+select 'trunc n d 2', trunc(n,d) from t where id=2;	42883 function trunc(numeric, double precision) does not exist
+select 'trunc n d 3', trunc(n,d) from t where id=3;	42883 function trunc(numeric, double precision) does not exist
+select 'trunc n d 9', trunc(n,d) from t where id=9;	42883 function trunc(numeric, double precision) does not exist
+select 'trunc n d 10', trunc(n,d) from t where id=10;	42883 function trunc(numeric, double precision) does not exist
+select 'trunc r i2 2', trunc(r,i2) from t where id=2;	42883 function trunc(real, smallint) does not exist
+select 'trunc r i4 4', trunc(r,i4) from t where id=4;	42883 function trunc(real, integer) does not exist
+select 'trunc r i4 5', trunc(r,i4) from t where id=5;	42883 function trunc(real, integer) does not exist
+select 'trunc r i4 9', trunc(r,i4) from t where id=9;	42883 function trunc(real, integer) does not exist
+select 'trunc r i4 10', trunc(r,i4) from t where id=10;	42883 function trunc(real, integer) does not exist
+select 'trunc r n 4', trunc(r,n) from t where id=4;	42883 function trunc(real, numeric) does not exist
+select 'trunc r r 1', trunc(r,r) from t where id=1;	42883 function trunc(real, real) does not exist
+select 'trunc r r 9', trunc(r,r) from t where id=9;	42883 function trunc(real, real) does not exist
+select 'trunc r r 10', trunc(r,r) from t where id=10;	42883 function trunc(real, real) does not exist
+select 'trunc r d 2', trunc(r,d) from t where id=2;	42883 function trunc(real, double precision) does not exist
+select pg_typeof(trunc(d,i2)) from t where id=1;	42883 function trunc(double precision, smallint) does not exist
+select 'trunc d i2 3', trunc(d,i2) from t where id=3;	42883 function trunc(double precision, smallint) does not exist
+select 'trunc d i2 5', trunc(d,i2) from t where id=5;	42883 function trunc(double precision, smallint) does not exist
+select pg_typeof(trunc(d,i4)) from t where id=1;	42883 function trunc(double precision, integer) does not exist
+select 'trunc d i4 3', trunc(d,i4) from t where id=3;	42883 function trunc(double precision, integer) does not exist
+select 'trunc d i4 4', trunc(d,i4) from t where id=4;	42883 function trunc(double precision, integer) does not exist
+select 'trunc d i4 9', trunc(d,i4) from t where id=9;	42883 function trunc(double precision, integer) does not exist
+select 'trunc d i4 10', trunc(d,i4) from t where id=10;	42883 function trunc(double precision, integer) does not exist
+select 'trunc d i8 3', trunc(d,i8) from t where id=3;	42883 function trunc(double precision, bigint) does not exist
+select 'trunc d i8 5', trunc(d,i8) from t where id=5;	42883 function trunc(double precision, bigint) does not exist
+select 'trunc d i8 9', trunc(d,i8) from t where id=9;	42883 function trunc(double precision, bigint) does not exist
+select 'trunc d n 1', trunc(d,n) from t where id=1;	42883 function trunc(double precision, numeric) does not exist
+select 'trunc d n 9', trunc(d,n) from t where id=9;	42883 function trunc(double precision, numeric) does not exist
+select 'trunc d n 10', trunc(d,n) from t where id=10;	42883 function trunc(double precision, numeric) does not exist
+select 'trunc d r 2', trunc(d,r) from t where id=2;	42883 function trunc(double precision, real) does not exist
+select 'trunc d r 4', trunc(d,r) from t where id=4;	42883 function trunc(double precision, real) does not exist
+select 'trunc d d 1', trunc(d,d) from t where id=1;	42883 function trunc(double precision, double precision) does not exist
+select 'trunc d d 4', trunc(d,d) from t where id=4;	42883 function trunc(double precision, double precision) does not exist
+select 'trunc d d 5', trunc(d,d) from t where id=5;	42883 function trunc(double precision, double precision) does not exist
+select 'trunc d d 9', trunc(d,d) from t where id=9;	42883 function trunc(double precision, double precision) does not exist
+select 'trunc lit', trunc(7.5,2), pg_typeof(trunc(7.5,2));	trunc lit|7.50|numeric
+select 'div i2 i2 1', div(i2,i2) from t where id=1;	div i2 i2 1|1
+select 'div i2 i2 9', div(i2,i2) from t where id=9;	div i2 i2 9|1
+select 'div i2 i4 1', div(i2,i4) from t where id=1;	div i2 i4 1|0
+select 'div i2 i8 1', div(i2,i8) from t where id=1;	div i2 i8 1|0
+select 'div i2 i8 4', div(i2,i8) from t where id=4;	div i2 i8 4|NULL
+select 'div i2 i8 9', div(i2,i8) from t where id=9;	div i2 i8 9|1
+select 'div i2 n 3', div(i2,n) from t where id=3;	22012 division by zero
+select 'div i2 n 5', div(i2,n) from t where id=5;	div i2 n 5|1
+select 'div i2 r 2', div(i2,r) from t where id=2;	42883 function div(smallint, real) does not exist
+select 'div i2 r 5', div(i2,r) from t where id=5;	42883 function div(smallint, real) does not exist
+select 'div i2 d 1', div(i2,d) from t where id=1;	42883 function div(smallint, double precision) does not exist
+select 'div i2 d 4', div(i2,d) from t where id=4;	42883 function div(smallint, double precision) does not exist
+select 'div i4 i2 10', div(i4,i2) from t where id=10;	div i4 i2 10|2
+select pg_typeof(div(i4,i4)) from t where id=1;	numeric
+select 'div i4 i4 3', div(i4,i4) from t where id=3;	22012 division by zero
+select pg_typeof(div(i4,i8)) from t where id=1;	numeric
+select 'div i4 i8 5', div(i4,i8) from t where id=5;	div i4 i8 5|3
+select 'div i4 i8 10', div(i4,i8) from t where id=10;	div i4 i8 10|1
+select 'div i4 n 1', div(i4,n) from t where id=1;	div i4 n 1|99
+select 'div i4 n 2', div(i4,n) from t where id=2;	div i4 n 2|99
+select 'div i4 n 5', div(i4,n) from t where id=5;	div i4 n 5|10
+select 'div i4 n 10', div(i4,n) from t where id=10;	div i4 n 10|0
+select 'div i4 r 10', div(i4,r) from t where id=10;	42883 function div(integer, real) does not exist
+select pg_typeof(div(i4,d)) from t where id=1;	42883 function div(integer, double precision) does not exist
+select 'div i4 d 2', div(i4,d) from t where id=2;	42883 function div(integer, double precision) does not exist
+select 'div i4 d 3', div(i4,d) from t where id=3;	42883 function div(integer, double precision) does not exist
+select 'div i4 d 5', div(i4,d) from t where id=5;	42883 function div(integer, double precision) does not exist
+select pg_typeof(div(i8,i2)) from t where id=1;	numeric
+select 'div i8 i2 5', div(i8,i2) from t where id=5;	div i8 i2 5|2
+select pg_typeof(div(i8,i4)) from t where id=1;	numeric
+select 'div i8 i4 2', div(i8,i4) from t where id=2;	div i8 i4 2|80
+select 'div i8 i4 4', div(i8,i4) from t where id=4;	div i8 i4 4|NULL
+select 'div i8 i4 5', div(i8,i4) from t where id=5;	div i8 i4 5|0
+select 'div i8 i8 2', div(i8,i8) from t where id=2;	div i8 i8 2|1
+select pg_typeof(div(i8,n)) from t where id=1;	numeric
+select 'div i8 n 3', div(i8,n) from t where id=3;	22012 division by zero
+select 'div i8 r 1', div(i8,r) from t where id=1;	42883 function div(bigint, real) does not exist
+select 'div i8 r 2', div(i8,r) from t where id=2;	42883 function div(bigint, real) does not exist
+select 'div i8 r 9', div(i8,r) from t where id=9;	42883 function div(bigint, real) does not exist
+select 'div i8 d 2', div(i8,d) from t where id=2;	42883 function div(bigint, double precision) does not exist
+select 'div i8 d 3', div(i8,d) from t where id=3;	42883 function div(bigint, double precision) does not exist
+select 'div i8 d 9', div(i8,d) from t where id=9;	42883 function div(bigint, double precision) does not exist
+select 'div n i4 2', div(n,i4) from t where id=2;	div n i4 2|0
+select 'div n i4 3', div(n,i4) from t where id=3;	22012 division by zero
+select 'div n i4 9', div(n,i4) from t where id=9;	div n i4 9|1
+select 'div n i8 1', div(n,i8) from t where id=1;	div n i8 1|0
+select 'div n n 4', div(n,n) from t where id=4;	div n n 4|NULL
+select 'div n n 9', div(n,n) from t where id=9;	div n n 9|1
+select pg_typeof(div(n,r)) from t where id=1;	42883 function div(numeric, real) does not exist
+select 'div n r 9', div(n,r) from t where id=9;	42883 function div(numeric, real) does not exist
+select pg_typeof(div(r,i2)) from t where id=1;	42883 function div(real, smallint) does not exist
+select 'div r i2 2', div(r,i2) from t where id=2;	42883 function div(real, smallint) does not exist
+select 'div r i2 4', div(r,i2) from t where id=4;	42883 function div(real, smallint) does not exist
+select 'div r i8 5', div(r,i8) from t where id=5;	42883 function div(real, bigint) does not exist
+select 'div r i8 10', div(r,i8) from t where id=10;	42883 function div(real, bigint) does not exist
+select 'div r n 1', div(r,n) from t where id=1;	42883 function div(real, numeric) does not exist
+select 'div r n 9', div(r,n) from t where id=9;	42883 function div(real, numeric) does not exist
+select 'div r r 1', div(r,r) from t where id=1;	42883 function div(real, real) does not exist
+select 'div r r 2', div(r,r) from t where id=2;	42883 function div(real, real) does not exist
+select 'div r r 4', div(r,r) from t where id=4;	42883 function div(real, real) does not exist
+select 'div r r 5', div(r,r) from t where id=5;	42883 function div(real, real) does not exist
+select 'div r r 9', div(r,r) from t where id=9;	42883 function div(real, real) does not exist
+select 'div r d 4', div(r,d) from t where id=4;	42883 function div(real, double precision) does not exist
+select 'div r d 5', div(r,d) from t where id=5;	42883 function div(real, double precision) does not exist
+select pg_typeof(div(d,i2)) from t where id=1;	42883 function div(double precision, smallint) does not exist
+select 'div d i2 3', div(d,i2) from t where id=3;	42883 function div(double precision, smallint) does not exist
+select 'div d i2 5', div(d,i2) from t where id=5;	42883 function div(double precision, smallint) does not exist
+select 'div d i2 10', div(d,i2) from t where id=10;	42883 function div(double precision, smallint) does not exist
+select pg_typeof(div(d,i4)) from t where id=1;	42883 function div(double precision, integer) does not exist
+select 'div d i4 2', div(d,i4) from t where id=2;	42883 function div(double precision, integer) does not exist
+select pg_typeof(div(d,i8)) from t where id=1;	42883 function div(double precision, bigint) does not exist
+select 'div d r 4', div(d,r) from t where id=4;	42883 function div(double precision, real) does not exist
+select 'div d r 5', div(d,r) from t where id=5;	42883 function div(double precision, real) does not exist
+select 'div d r 10', div(d,r) from t where id=10;	42883 function div(double precision, real) does not exist
+select 'div d d 1', div(d,d) from t where id=1;	42883 function div(double precision, double precision) does not exist
+select 'div lit', div(7,2), pg_typeof(div(7,2));	div lit|3|numeric
+select 'div lit', div(7.5,2), pg_typeof(div(7.5,2));	div lit|3|numeric
+select 'div lit', div(7,'2'), pg_typeof(div(7,'2'));	div lit|3|numeric
+select 'mod i2 i2 1', mod(i2,i2) from t where id=1;	mod i2 i2 1|0
+select 'mod i2 i2 10', mod(i2,i2) from t where id=10;	mod i2 i2 10|0
+select 'mod i2 i4 2', mod(i2,i4) from t where id=2;	mod i2 i4 2|-7
+select 'mod i2 i4 5', mod(i2,i4) from t where id=5;	mod i2 i4 5|3
+select 'mod i2 i4 9', mod(i2,i4) from t where id=9;	mod i2 i4 9|0
+select pg_typeof(mod(i2,i8)) from t where id=1;	bigint
+select 'mod i2 i8 1', mod(i2,i8) from t where id=1;	mod i2 i8 1|7
+select 'mod i2 i8 2', mod(i2,i8) from t where id=2;	mod i2 i8 2|-7
+select 'mod i2 i8 5', mod(i2,i8) from t where id=5;	mod i2 i8 5|3
+select 'mod i2 n 1', mod(i2,n) from t where id=1;	mod i2 n 1|7.000
+select 'mod i2 n 4', mod(i2,n) from t where id=4;	mod i2 n 4|NULL
+select 'mod i2 n 9', mod(i2,n) from t where id=9;	mod i2 n 9|0
+select 'mod i2 n 10', mod(i2,n) from t where id=10;	mod i2 n 10|2.0
+select 'mod i2 r 1', mod(i2,r) from t where id=1;	42883 function mod(smallint, real) does not exist
+select pg_typeof(mod(i2,d)) from t where id=1;	42883 function mod(smallint, double precision) does not exist
+select 'mod i2 d 3', mod(i2,d) from t where id=3;	42883 function mod(smallint, double precision) does not exist
+select 'mod i2 d 10', mod(i2,d) from t where id=10;	42883 function mod(smallint, double precision) does not exist
+select 'mod i4 i2 4', mod(i4,i2) from t where id=4;	mod i4 i2 4|NULL
+select 'mod i4 i4 2', mod(i4,i4) from t where id=2;	mod i4 i4 2|0
+select 'mod i4 i4 3', mod(i4,i4) from t where id=3;	22012 division by zero
+select 'mod i4 i4 5', mod(i4,i4) from t where id=5;	mod i4 i4 5|0
+select 'mod i4 i4 9', mod(i4,i4) from t where id=9;	mod i4 i4 9|0
+select 'mod i4 i4 10', mod(i4,i4) from t where id=10;	mod i4 i4 10|0
+select 'mod i4 i8 1', mod(i4,i8) from t where id=1;	mod i4 i8 1|1234
+select 'mod i4 i8 5', mod(i4,i8) from t where id=5;	mod i4 i8 5|3
+select 'mod i4 n 9', mod(i4,n) from t where id=9;	mod i4 n 9|0
+select 'mod i4 n 10', mod(i4,n) from t where id=10;	mod i4 n 10|5.0
+select 'mod i4 r 3', mod(i4,r) from t where id=3;	42883 function mod(integer, real) does not exist
+select 'mod i4 d 10', mod(i4,d) from t where id=10;	42883 function mod(integer, double precision) does not exist
+select pg_typeof(mod(i8,i2)) from t where id=1;	bigint
+select 'mod i8 i2 4', mod(i8,i2) from t where id=4;	mod i8 i2 4|NULL
+select 'mod i8 i8 2', mod(i8,i8) from t where id=2;	mod i8 i8 2|0
+select 'mod i8 i8 3', mod(i8,i8) from t where id=3;	22012 division by zero
+select 'mod i8 i8 5', mod(i8,i8) from t where id=5;	mod i8 i8 5|0
+select 'mod i8 i8 9', mod(i8,i8) from t where id=9;	mod i8 i8 9|0
+select 'mod i8 n 2', mod(i8,n) from t where id=2;	mod i8 n 2|-5.000
+select 'mod i8 n 5', mod(i8,n) from t where id=5;	mod i8 n 5|0.500
+select 'mod i8 n 10', mod(i8,n) from t where id=10;	mod i8 n 10|3.0
+select pg_typeof(mod(i8,r)) from t where id=1;	42883 function mod(bigint, real) does not exist
+select 'mod i8 r 5', mod(i8,r) from t where id=5;	42883 function mod(bigint, real) does not exist
+select 'mod i8 r 9', mod(i8,r) from t where id=9;	42883 function mod(bigint, real) does not exist
+select 'mod i8 d 1', mod(i8,d) from t where id=1;	42883 function mod(bigint, double precision) does not exist
+select 'mod i8 d 4', mod(i8,d) from t where id=4;	42883 function mod(bigint, double precision) does not exist
+select 'mod i8 d 9', mod(i8,d) from t where id=9;	42883 function mod(bigint, double precision) does not exist
+select 'mod n i2 3', mod(n,i2) from t where id=3;	22012 division by zero
+select 'mod n i2 10', mod(n,i2) from t where id=10;	mod n i2 10|0.0
+select 'mod n i4 4', mod(n,i4) from t where id=4;	mod n i4 4|NULL
+select 'mod n i4 9', mod(n,i4) from t where id=9;	mod n i4 9|0
+select 'mod n i8 3', mod(n,i8) from t where id=3;	22012 division by zero
+select 'mod n i8 4', mod(n,i8) from t where id=4;	mod n i8 4|NULL
+select 'mod n i8 9', mod(n,i8) from t where id=9;	mod n i8 9|0
+select 'mod n n 3', mod(n,n) from t where id=3;	22012 division by zero
+select 'mod n n 4', mod(n,n) from t where id=4;	mod n n 4|NULL
+select 'mod n n 5', mod(n,n) from t where id=5;	mod n n 5|0.000
+select pg_typeof(mod(n,d)) from t where id=1;	42883 function mod(numeric, double precision) does not exist
+select 'mod n d 4', mod(n,d) from t where id=4;	42883 function mod(numeric, double precision) does not exist
+select 'mod r i2 1', mod(r,i2) from t where id=1;	42883 function mod(real, smallint) does not exist
+select 'mod r i2 3', mod(r,i2) from t where id=3;	42883 function mod(real, smallint) does not exist
+select 'mod r i2 5', mod(r,i2) from t where id=5;	42883 function mod(real, smallint) does not exist
+select 'mod r i2 10', mod(r,i2) from t where id=10;	42883 function mod(real, smallint) does not exist
+select pg_typeof(mod(r,i4)) from t where id=1;	42883 function mod(real, integer) does not exist
+select 'mod r i4 2', mod(r,i4) from t where id=2;	42883 function mod(real, integer) does not exist
+select 'mod r i4 3', mod(r,i4) from t where id=3;	42883 function mod(real, integer) does not exist
+select 'mod r i4 4', mod(r,i4) from t where id=4;	42883 function mod(real, integer) does not exist
+select 'mod r i4 5', mod(r,i4) from t where id=5;	42883 function mod(real, integer) does not exist
+select 'mod r i4 10', mod(r,i4) from t where id=10;	42883 function mod(real, integer) does not exist
+select pg_typeof(mod(r,n)) from t where id=1;	42883 function mod(real, numeric) does not exist
+select 'mod r n 2', mod(r,n) from t where id=2;	42883 function mod(real, numeric) does not exist
+select 'mod r r 1', mod(r,r) from t where id=1;	42883 function mod(real, real) does not exist
+select 'mod r d 2', mod(r,d) from t where id=2;	42883 function mod(real, double precision) does not exist
+select 'mod r d 4', mod(r,d) from t where id=4;	42883 function mod(real, double precision) does not exist
+select 'mod r d 5', mod(r,d) from t where id=5;	42883 function mod(real, double precision) does not exist
+select pg_typeof(mod(d,i2)) from t where id=1;	42883 function mod(double precision, smallint) does not exist
+select 'mod d i2 4', mod(d,i2) from t where id=4;	42883 function mod(double precision, smallint) does not exist
+select 'mod d i2 5', mod(d,i2) from t where id=5;	42883 function mod(double precision, smallint) does not exist
+select 'mod d i2 9', mod(d,i2) from t where id=9;	42883 function mod(double precision, smallint) does not exist
+select 'mod d i4 1', mod(d,i4) from t where id=1;	42883 function mod(double precision, integer) does not exist
+select 'mod d i4 9', mod(d,i4) from t where id=9;	42883 function mod(double precision, integer) does not exist
+select 'mod d i8 3', mod(d,i8) from t where id=3;	42883 function mod(double precision, bigint) does not exist
+select 'mod d n 2', mod(d,n) from t where id=2;	42883 function mod(double precision, numeric) does not exist
+select 'mod d r 1', mod(d,r) from t where id=1;	42883 function mod(double precision, real) does not exist
+select 'mod d r 9', mod(d,r) from t where id=9;	42883 function mod(double precision, real) does not exist
+select 'mod d d 9', mod(d,d) from t where id=9;	42883 function mod(double precision, double precision) does not exist
+select 'mod d d 10', mod(d,d) from t where id=10;	42883 function mod(double precision, double precision) does not exist
+select 'mod lit', mod(7.5,2), pg_typeof(mod(7.5,2));	mod lit|1.5|numeric
+select 'mod lit', mod(7,'2'), pg_typeof(mod(7,'2'));	mod lit|1|integer
+select 'mod lit', mod(7,2::int8), pg_typeof(mod(7,2::int8));	mod lit|1|bigint
+select 'mod lit', mod(null,2), pg_typeof(mod(null,2));	mod lit|NULL|integer
+select 'mod lit', mod(7,null), pg_typeof(mod(7,null));	mod lit|NULL|integer
+select 'gcd i2 i2 2', gcd(i2,i2) from t where id=2;	42725 function gcd(smallint, smallint) is not unique
+select 'gcd i2 i2 3', gcd(i2,i2) from t where id=3;	42725 function gcd(smallint, smallint) is not unique
+select 'gcd i2 i2 4', gcd(i2,i2) from t where id=4;	42725 function gcd(smallint, smallint) is not unique
+select 'gcd i2 i2 5', gcd(i2,i2) from t where id=5;	42725 function gcd(smallint, smallint) is not unique
+select 'gcd i2 i2 9', gcd(i2,i2) from t where id=9;	42725 function gcd(smallint, smallint) is not unique
+select pg_typeof(gcd(i2,i4)) from t where id=1;	integer
+select 'gcd i2 i4 1', gcd(i2,i4) from t where id=1;	gcd i2 i4 1|1
+select 'gcd i2 i4 3', gcd(i2,i4) from t where id=3;	gcd i2 i4 3|0
+select 'gcd i2 i4 4', gcd(i2,i4) from t where id=4;	gcd i2 i4 4|NULL
+select 'gcd i2 i8 2', gcd(i2,i8) from t where id=2;	gcd i2 i8 2|1
+select 'gcd i2 i8 3', gcd(i2,i8) from t where id=3;	gcd i2 i8 3|0
+select 'gcd i2 i8 10', gcd(i2,i8) from t where id=10;	gcd i2 i8 10|1
+select pg_typeof(gcd(i2,n)) from t where id=1;	numeric
+select 'gcd i2 n 3', gcd(i2,n) from t where id=3;	gcd i2 n 3|0
+select 'gcd i2 d 4', gcd(i2,d) from t where id=4;	42883 function gcd(smallint, double precision) does not exist
+select 'gcd i4 i2 9', gcd(i4,i2) from t where id=9;	gcd i4 i2 9|1
+select 'gcd i4 i2 10', gcd(i4,i2) from t where id=10;	gcd i4 i2 10|1
+select pg_typeof(gcd(i4,i4)) from t where id=1;	integer
+select 'gcd i4 i4 10', gcd(i4,i4) from t where id=10;	gcd i4 i4 10|5
+select 'gcd i4 r 2', gcd(i4,r) from t where id=2;	42883 function gcd(integer, real) does not exist
+select 'gcd i4 r 5', gcd(i4,r) from t where id=5;	42883 function gcd(integer, real) does not exist
+select 'gcd i4 r 9', gcd(i4,r) from t where id=9;	42883 function gcd(integer, real) does not exist
+select 'gcd i4 d 3', gcd(i4,d) from t where id=3;	42883 function gcd(integer, double precision) does not exist
+select 'gcd i4 d 10', gcd(i4,d) from t where id=10;	42883 function gcd(integer, double precision) does not exist
+select pg_typeof(gcd(i8,i2)) from t where id=1;	bigint
+select 'gcd i8 i2 1', gcd(i8,i2) from t where id=1;	gcd i8 i2 1|1
+select 'gcd i8 i2 10', gcd(i8,i2) from t where id=10;	gcd i8 i2 10|1
+select pg_typeof(gcd(i8,i4)) from t where id=1;	bigint
+select 'gcd i8 i8 1', gcd(i8,i8) from t where id=1;	gcd i8 i8 1|98765
+select 'gcd i8 i8 3', gcd(i8,i8) from t where id=3;	gcd i8 i8 3|0
+select 'gcd i8 i8 4', gcd(i8,i8) from t where id=4;	gcd i8 i8 4|NULL
+select 'gcd i8 n 4', gcd(i8,n) from t where id=4;	gcd i8 n 4|NULL
+select pg_typeof(gcd(i8,r)) from t where id=1;	42883 function gcd(bigint, real) does not exist
+select 'gcd i8 r 1', gcd(i8,r) from t where id=1;	42883 function gcd(bigint, real) does not exist
+select 'gcd i8 r 3', gcd(i8,r) from t where id=3;	42883 function gcd(bigint, real) does not exist
+select 'gcd i8 d 5', gcd(i8,d) from t where id=5;	42883 function gcd(bigint, double precision) does not exist
+select pg_typeof(gcd(n,i2)) from t where id=1;	numeric
+select 'gcd n i2 1', gcd(n,i2) from t where id=1;	gcd n i2 1|0.005
+select pg_typeof(gcd(n,i4)) from t where id=1;	numeric
+select 'gcd n i8 1', gcd(n,i8) from t where id=1;	gcd n i8 1|0.005
+select 'gcd n i8 4', gcd(n,i8) from t where id=4;	gcd n i8 4|NULL
+select 'gcd n i8 9', gcd(n,i8) from t where id=9;	gcd n i8 9|1
+select pg_typeof(gcd(n,n)) from t where id=1;	numeric
+select 'gcd n r 1', gcd(n,r) from t where id=1;	42883 function gcd(numeric, real) does not exist
+select 'gcd n r 9', gcd(n,r) from t where id=9;	42883 function gcd(numeric, real) does not exist
+select 'gcd n r 10', gcd(n,r) from t where id=10;	42883 function gcd(numeric, real) does not exist
+select pg_typeof(gcd(n,d)) from t where id=1;	42883 function gcd(numeric, double precision) does not exist
+select 'gcd n d 2', gcd(n,d) from t where id=2;	42883 function gcd(numeric, double precision) does not exist
+select 'gcd n d 4', gcd(n,d) from t where id=4;	42883 function gcd(numeric, double precision) does not exist
+select 'gcd n d 5', gcd(n,d) from t where id=5;	42883 function gcd(numeric, double precision) does not exist
+select 'gcd n d 10', gcd(n,d) from t where id=10;	42883 function gcd(numeric, double precision) does not exist
+select 'gcd r i2 2', gcd(r,i2) from t where id=2;	42883 function gcd(real, smallint) does not exist
+select 'gcd r i4 2', gcd(r,i4) from t where id=2;	42883 function gcd(real, integer) does not exist
+select pg_typeof(gcd(r,i8)) from t where id=1;	42883 function gcd(real, bigint) does not exist
+select 'gcd r i8 1', gcd(r,i8) from t where id=1;	42883 function gcd(real, bigint) does not exist
+select pg_typeof(gcd(r,n)) from t where id=1;	42883 function gcd(real, numeric) does not exist
+select 'gcd r n 2', gcd(r,n) from t where id=2;	42883 function gcd(real, numeric) does not exist
+select 'gcd r r 9', gcd(r,r) from t where id=9;	42883 function gcd(real, real) does not exist
+select 'gcd r r 10', gcd(r,r) from t where id=10;	42883 function gcd(real, real) does not exist
+select 'gcd r d 2', gcd(r,d) from t where id=2;	42883 function gcd(real, double precision) does not exist
+select 'gcd r d 5', gcd(r,d) from t where id=5;	42883 function gcd(real, double precision) does not exist
+select 'gcd r d 10', gcd(r,d) from t where id=10;	42883 function gcd(real, double precision) does not exist
+select 'gcd d i8 1', gcd(d,i8) from t where id=1;	42883 function gcd(double precision, bigint) does not exist
+select 'gcd d n 2', gcd(d,n) from t where id=2;	42883 function gcd(double precision, numeric) does not exist
+select 'gcd d n 4', gcd(d,n) from t where id=4;	42883 function gcd(double precision, numeric) does not exist
+select 'gcd d r 3', gcd(d,r) from t where id=3;	42883 function gcd(double precision, real) does not exist
+select 'gcd d d 2', gcd(d,d) from t where id=2;	42883 function gcd(double precision, double precision) does not exist
+select 'gcd d d 4', gcd(d,d) from t where id=4;	42883 function gcd(double precision, double precision) does not exist
+select 'gcd d d 5', gcd(d,d) from t where id=5;	42883 function gcd(double precision, double precision) does not exist
+select 'gcd lit', gcd('7',2), pg_typeof(gcd('7',2));	gcd lit|1|integer
+select 'gcd lit', gcd(7,2::int8), pg_typeof(gcd(7,2::int8));	gcd lit|1|bigint
+select 'gcd lit', gcd(null,2), pg_typeof(gcd(null,2));	gcd lit|NULL|integer
+select 'gcd lit', gcd(7,null), pg_typeof(gcd(7,null));	gcd lit|NULL|integer
+select 'lcm i2 i2 9', lcm(i2,i2) from t where id=9;	42725 function lcm(smallint, smallint) is not unique
+select 'lcm i2 i4 4', lcm(i2,i4) from t where id=4;	lcm i2 i4 4|NULL
+select 'lcm i2 i4 5', lcm(i2,i4) from t where id=5;	lcm i2 i4 5|27
+select 'lcm i2 i8 5', lcm(i2,i8) from t where id=5;	lcm i2 i8 5|24
+select 'lcm i2 i8 10', lcm(i2,i8) from t where id=10;	lcm i2 i8 10|6
+select 'lcm i2 n 1', lcm(i2,n) from t where id=1;	lcm i2 n 1|17283.000
+select 'lcm i2 r 2', lcm(i2,r) from t where id=2;	42883 function lcm(smallint, real) does not exist
+select 'lcm i2 r 5', lcm(i2,r) from t where id=5;	42883 function lcm(smallint, real) does not exist
+select 'lcm i2 r 9', lcm(i2,r) from t where id=9;	42883 function lcm(smallint, real) does not exist
+select 'lcm i2 d 3', lcm(i2,d) from t where id=3;	42883 function lcm(smallint, double precision) does not exist
+select 'lcm i2 d 9', lcm(i2,d) from t where id=9;	42883 function lcm(smallint, double precision) does not exist
+select 'lcm i2 d 10', lcm(i2,d) from t where id=10;	42883 function lcm(smallint, double precision) does not exist
+select 'lcm i4 i2 4', lcm(i4,i2) from t where id=4;	lcm i4 i2 4|NULL
+select 'lcm i4 i2 5', lcm(i4,i2) from t where id=5;	lcm i4 i2 5|27
+select 'lcm i4 i2 10', lcm(i4,i2) from t where id=10;	lcm i4 i2 10|10
+select 'lcm i4 i4 2', lcm(i4,i4) from t where id=2;	lcm i4 i4 2|1234
+select 'lcm i4 i4 3', lcm(i4,i4) from t where id=3;	lcm i4 i4 3|0
+select 'lcm i4 i4 5', lcm(i4,i4) from t where id=5;	lcm i4 i4 5|27
+select pg_typeof(lcm(i4,i8)) from t where id=1;	bigint
+select 'lcm i4 i8 1', lcm(i4,i8) from t where id=1;	lcm i4 i8 1|121876010
+select 'lcm i4 i8 3', lcm(i4,i8) from t where id=3;	lcm i4 i8 3|0
+select 'lcm i4 i8 10', lcm(i4,i8) from t where id=10;	lcm i4 i8 10|15
+select 'lcm i4 n 1', lcm(i4,n) from t where id=1;	lcm i4 n 1|3046746.000
+select 'lcm i4 n 5', lcm(i4,n) from t where id=5;	lcm i4 n 5|135.000
+select 'lcm i4 n 9', lcm(i4,n) from t where id=9;	lcm i4 n 9|1
+select 'lcm i4 d 3', lcm(i4,d) from t where id=3;	42883 function lcm(integer, double precision) does not exist
+select 'lcm i4 d 4', lcm(i4,d) from t where id=4;	42883 function lcm(integer, double precision) does not exist
+select 'lcm i8 i2 3', lcm(i8,i2) from t where id=3;	lcm i8 i2 3|0
+select 'lcm i8 i2 9', lcm(i8,i2) from t where id=9;	lcm i8 i2 9|1
+select 'lcm i8 i4 1', lcm(i8,i4) from t where id=1;	lcm i8 i4 1|121876010
+select 'lcm i8 i4 3', lcm(i8,i4) from t where id=3;	lcm i8 i4 3|0
+select 'lcm i8 i4 10', lcm(i8,i4) from t where id=10;	lcm i8 i4 10|15
+select pg_typeof(lcm(i8,i8)) from t where id=1;	bigint
+select 'lcm i8 i8 10', lcm(i8,i8) from t where id=10;	lcm i8 i8 10|3
+select 'lcm i8 n 1', lcm(i8,n) from t where id=1;	lcm i8 n 1|243850785.000
+select 'lcm i8 n 2', lcm(i8,n) from t where id=2;	lcm i8 n 2|243850785.000
+select pg_typeof(lcm(i8,r)) from t where id=1;	42883 function lcm(bigint, real) does not exist
+select 'lcm i8 r 1', lcm(i8,r) from t where id=1;	42883 function lcm(bigint, real) does not exist
+select 'lcm i8 r 4', lcm(i8,r) from t where id=4;	42883 function lcm(bigint, real) does not exist
+select 'lcm i8 r 5', lcm(i8,r) from t where id=5;	42883 function lcm(bigint, real) does not exist
+select 'lcm i8 r 9', lcm(i8,r) from t where id=9;	42883 function lcm(bigint, real) does not exist
+select pg_typeof(lcm(i8,d)) from t where id=1;	42883 function lcm(bigint, double precision) does not exist
+select 'lcm i8 d 10', lcm(i8,d) from t where id=10;	42883 function lcm(bigint, double precision) does not exist
+select pg_typeof(lcm(n,i2)) from t where id=1;	numeric
+select 'lcm n i2 4', lcm(n,i2) from t where id=4;	lcm n i2 4|NULL
+select 'lcm n i2 10', lcm(n,i2) from t where id=10;	lcm n i2 10|100.0
+select 'lcm n i4 2', lcm(n,i4) from t where id=2;	lcm n i4 2|3046746.000
+select 'lcm n i4 9', lcm(n,i4) from t where id=9;	lcm n i4 9|1
+select pg_typeof(lcm(n,i8)) from t where id=1;	numeric
+select 'lcm n i8 1', lcm(n,i8) from t where id=1;	lcm n i8 1|243850785.000
+select 'lcm n i8 5', lcm(n,i8) from t where id=5;	lcm n i8 5|40.000
+select 'lcm n n 3', lcm(n,n) from t where id=3;	lcm n n 3|0
+select 'lcm n n 5', lcm(n,n) from t where id=5;	lcm n n 5|2.500
+select 'lcm n r 1', lcm(n,r) from t where id=1;	42883 function lcm(numeric, real) does not exist
+select 'lcm n r 3', lcm(n,r) from t where id=3;	42883 function lcm(numeric, real) does not exist
+select 'lcm n d 1', lcm(n,d) from t where id=1;	42883 function lcm(numeric, double precision) does not exist
+select 'lcm n d 3', lcm(n,d) from t where id=3;	42883 function lcm(numeric, double precision) does not exist
+select 'lcm n d 9', lcm(n,d) from t where id=9;	42883 function lcm(numeric, double precision) does not exist
+select 'lcm n d 10', lcm(n,d) from t where id=10;	42883 function lcm(numeric, double precision) does not exist
+select 'lcm r i4 10', lcm(r,i4) from t where id=10;	42883 function lcm(real, integer) does not exist
+select pg_typeof(lcm(r,i8)) from t where id=1;	42883 function lcm(real, bigint) does not exist
+select 'lcm r i8 10', lcm(r,i8) from t where id=10;	42883 function lcm(real, bigint) does not exist
+select 'lcm r n 2', lcm(r,n) from t where id=2;	42883 function lcm(real, numeric) does not exist
+select 'lcm r n 4', lcm(r,n) from t where id=4;	42883 function lcm(real, numeric) does not exist
+select pg_typeof(lcm(r,r)) from t where id=1;	42883 function lcm(real, real) does not exist
+select 'lcm r r 1', lcm(r,r) from t where id=1;	42883 function lcm(real, real) does not exist
+select 'lcm r r 4', lcm(r,r) from t where id=4;	42883 function lcm(real, real) does not exist
+select 'lcm r r 5', lcm(r,r) from t where id=5;	42883 function lcm(real, real) does not exist
+select 'lcm r r 10', lcm(r,r) from t where id=10;	42883 function lcm(real, real) does not exist
+select 'lcm r d 2', lcm(r,d) from t where id=2;	42883 function lcm(real, double precision) does not exist
+select 'lcm r d 4', lcm(r,d) from t where id=4;	42883 function lcm(real, double precision) does not exist
+select 'lcm r d 5', lcm(r,d) from t where id=5;	42883 function lcm(real, double precision) does not exist
+select 'lcm r d 9', lcm(r,d) from t where id=9;	42883 function lcm(real, double precision) does not exist
+select 'lcm d i2 4', lcm(d,i2) from t where id=4;	42883 function lcm(double precision, smallint) does not exist
+select 'lcm d i2 9', lcm(d,i2) from t where id=9;	42883 function lcm(double precision, smallint) does not exist
+select pg_typeof(lcm(d,i8)) from t where id=1;	42883 function lcm(double precision, bigint) does not exist
+select 'lcm d i8 9', lcm(d,i8) from t where id=9;	42883 function lcm(double precision, bigint) does not exist
+select pg_typeof(lcm(d,n)) from t where id=1;	42883 function lcm(double precision, numeric) does not exist
+select 'lcm d r 1', lcm(d,r) from t where id=1;	42883 function lcm(double precision, real) does not exist
+select 'lcm d r 2', lcm(d,r) from t where id=2;	42883 function lcm(double precision, real) does not exist
+select 'lcm d r 10', lcm(d,r) from t where id=10;	42883 function lcm(double precision, real) does not exist
+select 'lcm d d 1', lcm(d,d) from t where id=1;	42883 function lcm(double precision, double precision) does not exist
+select 'lcm d d 5', lcm(d,d) from t where id=5;	42883 function lcm(double precision, double precision) does not exist
+select 'lcm d d 10', lcm(d,d) from t where id=10;	42883 function lcm(double precision, double precision) does not exist
+select 'lcm lit', lcm(7,2.5), pg_typeof(lcm(7,2.5));	lcm lit|35.0|numeric
+select 'lcm lit', lcm(7.5,2), pg_typeof(lcm(7.5,2));	lcm lit|30.0|numeric
+select 'lcm lit', lcm(7,2::int8), pg_typeof(lcm(7,2::int8));	lcm lit|14|bigint
+select 'lcm lit', lcm(null,2), pg_typeof(lcm(null,2));	lcm lit|NULL|integer
+select pg_typeof(power(i2,i2)) from t where id=1;	double precision
+select 'power i2 i2 4', power(i2,i2) from t where id=4;	power i2 i2 4|NULL
+select 'power i2 i4 9', power(i2,i4) from t where id=9;	power i2 i4 9|1
+select 'power i2 i8 2', power(i2,i8) from t where id=2;	22003 value out of range: underflow
+select 'power i2 i8 3', power(i2,i8) from t where id=3;	power i2 i8 3|1
+select 'power i2 n 2', power(i2,n) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'power i2 n 4', power(i2,n) from t where id=4;	power i2 n 4|NULL
+select 'power i2 n 10', power(i2,n) from t where id=10;	power i2 n 10|1267650600228229401496703205376.0
+select 'power i2 r 2', power(i2,r) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'power i2 r 10', power(i2,r) from t where id=10;	power i2 r 10|1.4142135623730951
+select pg_typeof(power(i2,d)) from t where id=1;	double precision
+select 'power i2 d 2', power(i2,d) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'power i2 d 9', power(i2,d) from t where id=9;	power i2 d 9|1
+select 'power i4 i4 10', power(i4,i4) from t where id=10;	power i4 i4 10|3125
+select 'power i4 i8 1', power(i4,i8) from t where id=1;	22003 value out of range: overflow
+select 'power i4 i8 2', power(i4,i8) from t where id=2;	22003 value out of range: underflow
+select 'power i4 i8 3', power(i4,i8) from t where id=3;	power i4 i8 3|1
+select 'power i4 i8 4', power(i4,i8) from t where id=4;	power i4 i8 4|NULL
+select 'power i4 i8 5', power(i4,i8) from t where id=5;	power i4 i8 5|282429536481
+select 'power i4 i8 9', power(i4,i8) from t where id=9;	power i4 i8 9|1
+select pg_typeof(power(i4,n)) from t where id=1;	numeric
+select 'power i4 n 2', power(i4,n) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'power i4 n 3', power(i4,n) from t where id=3;	power i4 n 3|1.0000000000000000
+select pg_typeof(power(i4,r)) from t where id=1;	double precision
+select 'power i4 r 1', power(i4,r) from t where id=1;	power i4 r 1|43348.36679737773
+select 'power i4 r 3', power(i4,r) from t where id=3;	power i4 r 3|1
+select 'power i4 r 5', power(i4,r) from t where id=5;	power i4 r 5|2.2795070569547775
+select 'power i4 d 1', power(i4,d) from t where id=1;	power i4 d 1|53491884.62796412
+select 'power i4 d 9', power(i4,d) from t where id=9;	power i4 d 9|1
+select 'power i8 i2 3', power(i8,i2) from t where id=3;	power i8 i2 3|1
+select 'power i8 i2 5', power(i8,i2) from t where id=5;	power i8 i2 5|512
+select 'power i8 i4 1', power(i8,i4) from t where id=1;	22003 value out of range: overflow
+select 'power i8 i4 2', power(i8,i4) from t where id=2;	22003 value out of range: underflow
+select 'power i8 i4 4', power(i8,i4) from t where id=4;	power i8 i4 4|NULL
+select 'power i8 i4 10', power(i8,i4) from t where id=10;	power i8 i4 10|243
+select 'power i8 i8 3', power(i8,i8) from t where id=3;	power i8 i8 3|1
+select pg_typeof(power(i8,n)) from t where id=1;	numeric
+select 'power i8 n 3', power(i8,n) from t where id=3;	power i8 n 3|1.0000000000000000
+select 'power i8 r 3', power(i8,r) from t where id=3;	power i8 r 3|1
+select 'power i8 r 9', power(i8,r) from t where id=9;	power i8 r 9|1
+select 'power i8 r 10', power(i8,r) from t where id=10;	power i8 r 10|1.7320508075688772
+select 'power i8 d 1', power(i8,d) from t where id=1;	power i8 d 1|3065544820255.472
+select 'power i8 d 4', power(i8,d) from t where id=4;	power i8 d 4|NULL
+select pg_typeof(power(n,i2)) from t where id=1;	numeric
+select 'power n i2 1', power(n,i2) from t where id=1;	power n i2 1|43695595.240774383
+select 'power n i2 2', power(n,i2) from t where id=2;	power n i2 2|-0.00000002288560195804024
+select 'power n i4 5', power(n,i4) from t where id=5;	power n i4 5|55511151231.257827
+select 'power n n 4', power(n,n) from t where id=4;	power n n 4|NULL
+select 'power n n 9', power(n,n) from t where id=9;	power n n 9|1.0000000000000000
+select 'power n r 1', power(n,r) from t where id=1;	power n r 1|43.37471571808858
+select 'power n r 4', power(n,r) from t where id=4;	power n r 4|NULL
+select 'power n d 2', power(n,d) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'power n d 5', power(n,d) from t where id=5;	power n d 5|1.0000091629492982
+select 'power r i2 1', power(r,i2) from t where id=1;	power r i2 1|17.0859375
+select 'power r i2 4', power(r,i2) from t where id=4;	power r i2 4|NULL
+select 'power r i2 10', power(r,i2) from t where id=10;	power r i2 10|0.25
+select 'power r i8 10', power(r,i8) from t where id=10;	power r i8 10|0.125
+select 'power r n 10', power(r,n) from t where id=10;	power r n 10|7.888609052210118e-31
+select 'power r r 4', power(r,r) from t where id=4;	power r r 4|NULL
+select 'power r r 9', power(r,r) from t where id=9;	power r r 9|1
+select 'power r d 3', power(r,d) from t where id=3;	power r d 3|1
+select 'power r d 5', power(r,d) from t where id=5;	power r d 5|0.999986137152479
+select pg_typeof(power(d,i2)) from t where id=1;	double precision
+select 'power d i2 10', power(d,i2) from t where id=10;	power d i2 10|0.25
+select 'power d i4 1', power(d,i4) from t where id=1;	22003 value out of range: overflow
+select 'power d i8 3', power(d,i8) from t where id=3;	power d i8 3|1
+select 'power d i8 9', power(d,i8) from t where id=9;	power d i8 9|1
+select 'power d i8 10', power(d,i8) from t where id=10;	power d i8 10|0.125
+select 'power d n 10', power(d,n) from t where id=10;	power d n 10|7.888609052210118e-31
+select 'power d r 1', power(d,r) from t where id=1;	power d r 1|3.952847075210474
+select 'power d r 3', power(d,r) from t where id=3;	power d r 3|1
+select 'power d r 4', power(d,r) from t where id=4;	power d r 4|NULL
+select 'power d d 4', power(d,d) from t where id=4;	power d d 4|NULL
+select 'power d d 5', power(d,d) from t where id=5;	power d d 5|0.9998848773724686
+select 'power lit', power(7,2.5), pg_typeof(power(7,2.5));	power lit|129.64181424216494|numeric
+select 'power lit', power('7',2), pg_typeof(power('7',2));	power lit|49|double precision
+select 'power lit', power(7,2::int8), pg_typeof(power(7,2::int8));	power lit|49|double precision
+select 'power lit', power(null,2), pg_typeof(power(null,2));	power lit|NULL|double precision
+select pg_typeof(pow(i2,i2)) from t where id=1;	double precision
+select 'pow i2 i2 2', pow(i2,i2) from t where id=2;	pow i2 i2 2|-1.2142656789020123e-06
+select 'pow i2 i4 4', pow(i2,i4) from t where id=4;	pow i2 i4 4|NULL
+select 'pow i2 i4 9', pow(i2,i4) from t where id=9;	pow i2 i4 9|1
+select 'pow i2 n 1', pow(i2,n) from t where id=1;	pow i2 n 1|27085403136.995202
+select pg_typeof(pow(i2,r)) from t where id=1;	double precision
+select 'pow i2 r 1', pow(i2,r) from t where id=1;	pow i2 r 1|18.520259177452136
+select 'pow i2 r 2', pow(i2,r) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'pow i2 r 3', pow(i2,r) from t where id=3;	pow i2 r 3|1
+select 'pow i2 r 4', pow(i2,r) from t where id=4;	pow i2 r 4|NULL
+select pg_typeof(pow(i2,d)) from t where id=1;	double precision
+select 'pow i2 d 1', pow(i2,d) from t where id=1;	pow i2 d 1|129.64181424216494
+select 'pow i2 d 4', pow(i2,d) from t where id=4;	pow i2 d 4|NULL
+select 'pow i4 i2 1', pow(i4,i2) from t where id=1;	pow i4 i2 1|4.357186184021382e+21
+select 'pow i4 i2 3', pow(i4,i2) from t where id=3;	pow i4 i2 3|1
+select 'pow i4 i2 4', pow(i4,i2) from t where id=4;	pow i4 i2 4|NULL
+select 'pow i4 i2 5', pow(i4,i2) from t where id=5;	pow i4 i2 5|19683
+select 'pow i4 i2 9', pow(i4,i2) from t where id=9;	pow i4 i2 9|1
+select 'pow i4 i4 4', pow(i4,i4) from t where id=4;	pow i4 i4 4|NULL
+select 'pow i4 i4 9', pow(i4,i4) from t where id=9;	pow i4 i4 9|1
+select 'pow i4 n 9', pow(i4,n) from t where id=9;	pow i4 n 9|1.0000000000000000
+select pg_typeof(pow(i4,r)) from t where id=1;	double precision
+select 'pow i4 r 9', pow(i4,r) from t where id=9;	pow i4 r 9|1
+select 'pow i4 d 1', pow(i4,d) from t where id=1;	pow i4 d 1|53491884.62796412
+select 'pow i4 d 4', pow(i4,d) from t where id=4;	pow i4 d 4|NULL
+select 'pow i4 d 5', pow(i4,d) from t where id=5;	pow i4 d 5|1.0000329589117931
+select 'pow i4 d 9', pow(i4,d) from t where id=9;	pow i4 d 9|1
+select 'pow i8 i2 2', pow(i8,i2) from t where id=2;	pow i8 i2 2|-1.0908838781829179e-35
+select 'pow i8 i2 4', pow(i8,i2) from t where id=4;	pow i8 i2 4|NULL
+select 'pow i8 i2 5', pow(i8,i2) from t where id=5;	pow i8 i2 5|512
+select 'pow i8 i2 9', pow(i8,i2) from t where id=9;	pow i8 i2 9|1
+select 'pow i8 i8 4', pow(i8,i8) from t where id=4;	pow i8 i8 4|NULL
+select 'pow i8 n 1', pow(i8,n) from t where id=1;	pow i8 n 1|45538096736631976025481876485555483723653762185660668348316667.356
+select 'pow i8 n 5', pow(i8,n) from t where id=5;	pow i8 n 5|181.01933598375617
+select 'pow i8 r 1', pow(i8,r) from t where id=1;	pow i8 r 1|31038777.099736467
+select 'pow i8 r 4', pow(i8,r) from t where id=4;	pow i8 r 4|NULL
+select 'pow i8 r 5', pow(i8,r) from t where id=5;	pow i8 r 5|1.681792830507429
+select 'pow i8 r 10', pow(i8,r) from t where id=10;	pow i8 r 10|1.7320508075688772
+select 'pow i8 d 3', pow(i8,d) from t where id=3;	pow i8 d 3|1
+select pg_typeof(pow(n,i2)) from t where id=1;	numeric
+select 'pow n i2 2', pow(n,i2) from t where id=2;	pow n i2 2|-0.00000002288560195804024
+select 'pow n i4 3', pow(n,i4) from t where id=3;	pow n i4 3|1.0000000000000000
+select 'pow n i4 9', pow(n,i4) from t where id=9;	pow n i4 9|1.0000000000000000
+select 'pow n i8 5', pow(n,i8) from t where id=5;	pow n i8 5|1525.8789062500000
+select 'pow n i8 10', pow(n,i8) from t where id=10;	pow n i8 10|1000000.0000000000
+select pg_typeof(pow(n,n)) from t where id=1;	numeric
+select 'pow n n 1', pow(n,n) from t where id=1;	pow n n 1|29816561524804.372
+select 'pow n n 4', pow(n,n) from t where id=4;	pow n n 4|NULL
+select 'pow n r 2', pow(n,r) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'pow n r 3', pow(n,r) from t where id=3;	pow n r 3|1
+select 'pow n r 4', pow(n,r) from t where id=4;	pow n r 4|NULL
+select pg_typeof(pow(n,d)) from t where id=1;	double precision
+select pg_typeof(pow(r,i2)) from t where id=1;	double precision
+select 'pow r i2 5', pow(r,i2) from t where id=5;	pow r i2 5|0.015625
+select 'pow r i4 3', pow(r,i4) from t where id=3;	pow r i4 3|1
+select 'pow r i8 2', pow(r,i8) from t where id=2;	22003 value out of range: underflow
+select 'pow r i8 4', pow(r,i8) from t where id=4;	pow r i8 4|NULL
+select pg_typeof(pow(r,n)) from t where id=1;	double precision
+select 'pow r n 2', pow(r,n) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'pow r n 3', pow(r,n) from t where id=3;	pow r n 3|1
+select 'pow r n 4', pow(r,n) from t where id=4;	pow r n 4|NULL
+select 'pow r n 5', pow(r,n) from t where id=5;	pow r n 5|0.03125
+select 'pow r r 2', pow(r,r) from t where id=2;	2201F a negative number raised to a non-integer power yields a complex result
+select 'pow r r 10', pow(r,r) from t where id=10;	pow r r 10|0.7071067811865476
+select 'pow r d 3', pow(r,d) from t where id=3;	pow r d 3|1
+select 'pow r d 5', pow(r,d) from t where id=5;	pow r d 5|0.999986137152479
+select 'pow r d 10', pow(r,d) from t where id=10;	pow r d 10|0.7071067811865476
+select 'pow d i2 9', pow(d,i2) from t where id=9;	pow d i2 9|1
+select 'pow d i2 10', pow(d,i2) from t where id=10;	pow d i2 10|0.25
+select 'pow d i4 9', pow(d,i4) from t where id=9;	pow d i4 9|1
+select 'pow d i8 3', pow(d,i8) from t where id=3;	pow d i8 3|1
+select 'pow d i8 4', pow(d,i8) from t where id=4;	pow d i8 4|NULL
+select 'pow d i8 5', pow(d,i8) from t where id=5;	pow d i8 5|1.0000000000000007e-40
+select 'pow d n 9', pow(d,n) from t where id=9;	pow d n 9|1
+select 'pow d r 3', pow(d,r) from t where id=3;	pow d r 3|1
+select 'pow d r 4', pow(d,r) from t where id=4;	pow d r 4|NULL
+select pg_typeof(pow(d,d)) from t where id=1;	double precision
+select 'pow d d 4', pow(d,d) from t where id=4;	pow d d 4|NULL
+select 'pow lit', pow('7',2), pg_typeof(pow('7',2));	pow lit|49|double precision
+select 'pow lit', pow(null,2), pg_typeof(pow(null,2));	pow lit|NULL|double precision
+select 'log i2 i2 1', log(i2,i2) from t where id=1;	log i2 i2 1|1.0000000000000000
+select pg_typeof(log(i2,i4)) from t where id=1;	numeric
+select 'log i2 i4 1', log(i2,i4) from t where id=1;	log i2 i4 1|3.6579367284357591
+select 'log i2 i4 3', log(i2,i4) from t where id=3;	2201E cannot take logarithm of zero
+select 'log i2 n 1', log(i2,n) from t where id=1;	log i2 n 1|1.2915555859643664
+select 'log i2 n 3', log(i2,n) from t where id=3;	2201E cannot take logarithm of zero
+select 'log i2 n 4', log(i2,n) from t where id=4;	log i2 n 4|NULL
+select 'log i2 n 5', log(i2,n) from t where id=5;	log i2 n 5|0.8340437671464697
+select 'log i2 r 1', log(i2,r) from t where id=1;	42883 function log(smallint, real) does not exist
+select 'log i2 r 4', log(i2,r) from t where id=4;	42883 function log(smallint, real) does not exist
+select 'log i2 d 1', log(i2,d) from t where id=1;	42883 function log(smallint, double precision) does not exist
+select 'log i2 d 3', log(i2,d) from t where id=3;	42883 function log(smallint, double precision) does not exist
+select 'log i2 d 4', log(i2,d) from t where id=4;	42883 function log(smallint, double precision) does not exist
+select 'log i2 d 5', log(i2,d) from t where id=5;	42883 function log(smallint, double precision) does not exist
+select 'log i2 d 9', log(i2,d) from t where id=9;	42883 function log(smallint, double precision) does not exist
+select 'log i2 d 10', log(i2,d) from t where id=10;	42883 function log(smallint, double precision) does not exist
+select 'log i4 i2 1', log(i4,i2) from t where id=1;	log i4 i2 1|0.2733781566603612
+select 'log i4 i2 3', log(i4,i2) from t where id=3;	2201E cannot take logarithm of zero
+select 'log i4 i2 5', log(i4,i2) from t where id=5;	log i4 i2 5|0.3333333333333333
+select 'log i4 i4 2', log(i4,i4) from t where id=2;	2201E cannot take logarithm of a negative number
+select 'log i4 i4 9', log(i4,i4) from t where id=9;	22012 division by zero
+select 'log i4 i8 10', log(i4,i8) from t where id=10;	log i4 i8 10|0.6826061944859853
+select pg_typeof(log(i4,n)) from t where id=1;	numeric
+select 'log i4 n 1', log(i4,n) from t where id=1;	log i4 n 1|0.3530830853153311
+select 'log i4 n 4', log(i4,n) from t where id=4;	log i4 n 4|NULL
+select 'log i4 n 9', log(i4,n) from t where id=9;	22012 division by zero
+select 'log i4 n 10', log(i4,n) from t where id=10;	log i4 n 10|2.8613531161467861
+select pg_typeof(log(i4,d)) from t where id=1;	42883 function log(integer, double precision) does not exist
+select 'log i4 d 2', log(i4,d) from t where id=2;	42883 function log(integer, double precision) does not exist
+select 'log i4 d 4', log(i4,d) from t where id=4;	42883 function log(integer, double precision) does not exist
+select 'log i4 d 5', log(i4,d) from t where id=5;	42883 function log(integer, double precision) does not exist
+select 'log i4 d 10', log(i4,d) from t where id=10;	42883 function log(integer, double precision) does not exist
+select 'log i8 i2 3', log(i8,i2) from t where id=3;	2201E cannot take logarithm of zero
+select 'log i8 i4 9', log(i8,i4) from t where id=9;	22012 division by zero
+select 'log i8 i8 3', log(i8,i8) from t where id=3;	2201E cannot take logarithm of zero
+select 'log i8 i8 4', log(i8,i8) from t where id=4;	log i8 i8 4|NULL
+select 'log i8 i8 9', log(i8,i8) from t where id=9;	22012 division by zero
+select 'log i8 n 9', log(i8,n) from t where id=9;	22012 division by zero
+select pg_typeof(log(i8,r)) from t where id=1;	42883 function log(bigint, real) does not exist
+select 'log i8 r 1', log(i8,r) from t where id=1;	42883 function log(bigint, real) does not exist
+select 'log i8 r 5', log(i8,r) from t where id=5;	42883 function log(bigint, real) does not exist
+select 'log i8 d 1', log(i8,d) from t where id=1;	42883 function log(bigint, double precision) does not exist
+select 'log i8 d 4', log(i8,d) from t where id=4;	42883 function log(bigint, double precision) does not exist
+select 'log n i4 1', log(n,i4) from t where id=1;	log n i4 1|2.8321945785279429
+select 'log n i4 5', log(n,i4) from t where id=5;	log n i4 5|3.5969335401473699
+select pg_typeof(log(n,i8)) from t where id=1;	numeric
+select 'log n i8 10', log(n,i8) from t where id=10;	log n i8 10|0.2385606273598312
+select pg_typeof(log(n,n)) from t where id=1;	numeric
+select 'log n n 2', log(n,n) from t where id=2;	2201E cannot take logarithm of a negative number
+select 'log n n 10', log(n,n) from t where id=10;	log n n 10|1.0000000000000000
+select 'log n r 2', log(n,r) from t where id=2;	42883 function log(numeric, real) does not exist
+select 'log n r 4', log(n,r) from t where id=4;	42883 function log(numeric, real) does not exist
+select 'log n r 5', log(n,r) from t where id=5;	42883 function log(numeric, real) does not exist
+select pg_typeof(log(n,d)) from t where id=1;	42883 function log(numeric, double precision) does not exist
+select 'log n d 2', log(n,d) from t where id=2;	42883 function log(numeric, double precision) does not exist
+select 'log n d 3', log(n,d) from t where id=3;	42883 function log(numeric, double precision) does not exist
+select 'log n d 4', log(n,d) from t where id=4;	42883 function log(numeric, double precision) does not exist
+select 'log n d 5', log(n,d) from t where id=5;	42883 function log(numeric, double precision) does not exist
+select 'log n d 10', log(n,d) from t where id=10;	42883 function log(numeric, double precision) does not exist
+select pg_typeof(log(r,i2)) from t where id=1;	42883 function log(real, smallint) does not exist
+select 'log r i2 3', log(r,i2) from t where id=3;	42883 function log(real, smallint) does not exist
+select 'log r i2 5', log(r,i2) from t where id=5;	42883 function log(real, smallint) does not exist
+select 'log r i2 9', log(r,i2) from t where id=9;	42883 function log(real, smallint) does not exist
+select pg_typeof(log(r,i4)) from t where id=1;	42883 function log(real, integer) does not exist
+select pg_typeof(log(r,i8)) from t where id=1;	42883 function log(real, bigint) does not exist
+select 'log r n 1', log(r,n) from t where id=1;	42883 function log(real, numeric) does not exist
+select 'log r n 2', log(r,n) from t where id=2;	42883 function log(real, numeric) does not exist
+select pg_typeof(log(r,r)) from t where id=1;	42883 function log(real, real) does not exist
+select 'log r r 1', log(r,r) from t where id=1;	42883 function log(real, real) does not exist
+select 'log r r 5', log(r,r) from t where id=5;	42883 function log(real, real) does not exist
+select 'log r r 9', log(r,r) from t where id=9;	42883 function log(real, real) does not exist
+select 'log r d 1', log(r,d) from t where id=1;	42883 function log(real, double precision) does not exist
+select 'log r d 3', log(r,d) from t where id=3;	42883 function log(real, double precision) does not exist
+select 'log r d 5', log(r,d) from t where id=5;	42883 function log(real, double precision) does not exist
+select 'log r d 10', log(r,d) from t where id=10;	42883 function log(real, double precision) does not exist
+select pg_typeof(log(d,i2)) from t where id=1;	42883 function log(double precision, smallint) does not exist
+select 'log d i2 2', log(d,i2) from t where id=2;	42883 function log(double precision, smallint) does not exist
+select pg_typeof(log(d,i4)) from t where id=1;	42883 function log(double precision, integer) does not exist
+select 'log d i4 2', log(d,i4) from t where id=2;	42883 function log(double precision, integer) does not exist
+select 'log d i4 5', log(d,i4) from t where id=5;	42883 function log(double precision, integer) does not exist
+select 'log d i8 10', log(d,i8) from t where id=10;	42883 function log(double precision, bigint) does not exist
+select 'log d r 2', log(d,r) from t where id=2;	42883 function log(double precision, real) does not exist
+select 'log d r 9', log(d,r) from t where id=9;	42883 function log(double precision, real) does not exist
+select 'log d d 2', log(d,d) from t where id=2;	42883 function log(double precision, double precision) does not exist
+select 'log d d 3', log(d,d) from t where id=3;	42883 function log(double precision, double precision) does not exist
+select 'log lit', log('7','2'), pg_typeof(log('7','2'));	log lit|0.3562071871080222|numeric
+select 'log lit', log(7.5,2), pg_typeof(log(7.5,2));	log lit|0.3440101947801938|numeric
+select 'log lit', log(7,'2'), pg_typeof(log(7,'2'));	log lit|0.3562071871080222|numeric
+select 'log lit', log(7,2::int8), pg_typeof(log(7,2::int8));	log lit|0.3562071871080222|numeric
+select pg_typeof(atan2(i2,i2)) from t where id=1;	double precision
+select 'atan2 i2 i2 4', atan2(i2,i2) from t where id=4;	atan2 i2 i2 4|NULL
+select 'atan2 i2 i4 2', atan2(i2,i4) from t where id=2;	atan2 i2 i4 2|-3.135920105033643
+select 'atan2 i2 i4 5', atan2(i2,i4) from t where id=5;	atan2 i2 i4 5|0.11065722117389565
+select 'atan2 i2 i4 9', atan2(i2,i4) from t where id=9;	atan2 i2 i4 9|0.7853981633974483
+select pg_typeof(atan2(i2,i8)) from t where id=1;	double precision
+select 'atan2 i2 i8 1', atan2(i2,i8) from t where id=1;	atan2 i2 i8 1|7.08753099608054e-05
+select 'atan2 i2 i8 3', atan2(i2,i8) from t where id=3;	atan2 i2 i8 3|0
+select pg_typeof(atan2(i2,n)) from t where id=1;	double precision
+select 'atan2 i2 n 5', atan2(i2,n) from t where id=5;	atan2 i2 n 5|0.8760580505981934
+select 'atan2 i2 r 1', atan2(i2,r) from t where id=1;	atan2 i2 r 1|1.35970299357215
+select 'atan2 i2 d 3', atan2(i2,d) from t where id=3;	atan2 i2 d 3|0
+select 'atan2 i4 i2 5', atan2(i4,i2) from t where id=5;	atan2 i4 i2 5|1.460139105621001
+select 'atan2 i4 i2 10', atan2(i4,i2) from t where id=10;	atan2 i4 i2 10|1.1902899496825317
+select 'atan2 i4 i4 1', atan2(i4,i4) from t where id=1;	atan2 i4 i4 1|0.7853981633974483
+select 'atan2 i4 i4 3', atan2(i4,i4) from t where id=3;	atan2 i4 i4 3|0
+select 'atan2 i4 i4 9', atan2(i4,i4) from t where id=9;	atan2 i4 i4 9|0.7853981633974483
+select 'atan2 i4 i8 1', atan2(i4,i8) from t where id=1;	atan2 i4 i8 1|0.012493654571296751
+select 'atan2 i4 i8 2', atan2(i4,i8) from t where id=2;	atan2 i4 i8 2|-3.1290989990184963
+select 'atan2 i4 i8 5', atan2(i4,i8) from t where id=5;	atan2 i4 i8 5|1.2827408797442708
+select 'atan2 i4 i8 9', atan2(i4,i8) from t where id=9;	atan2 i4 i8 9|0.7853981633974483
+select 'atan2 i4 i8 10', atan2(i4,i8) from t where id=10;	atan2 i4 i8 10|1.0303768265243125
+select pg_typeof(atan2(i4,n)) from t where id=1;	double precision
+select 'atan2 i4 r 10', atan2(i4,r) from t where id=10;	atan2 i4 r 10|1.4711276743037347
+select 'atan2 i4 d 1', atan2(i4,d) from t where id=1;	atan2 i4 d 1|1.5687703976379477
+select 'atan2 i4 d 5', atan2(i4,d) from t where id=5;	atan2 i4 d 5|1.5707959564245262
+select 'atan2 i4 d 10', atan2(i4,d) from t where id=10;	atan2 i4 d 10|1.4711276743037347
+select pg_typeof(atan2(i8,i2)) from t where id=1;	double precision
+select 'atan2 i8 i2 2', atan2(i8,i2) from t where id=2;	atan2 i8 i2 2|-1.5708672021048575
+select pg_typeof(atan2(i8,i4)) from t where id=1;	double precision
+select 'atan2 i8 i4 4', atan2(i8,i4) from t where id=4;	atan2 i8 i4 4|NULL
+select 'atan2 i8 i4 10', atan2(i8,i4) from t where id=10;	atan2 i8 i4 10|0.5404195002705842
+select 'atan2 i8 i8 3', atan2(i8,i8) from t where id=3;	atan2 i8 i8 3|0
+select 'atan2 i8 i8 5', atan2(i8,i8) from t where id=5;	atan2 i8 i8 5|0.7853981633974483
+select 'atan2 i8 n 1', atan2(i8,n) from t where id=1;	atan2 i8 n 1|1.5706713331237003
+select 'atan2 i8 n 9', atan2(i8,n) from t where id=9;	atan2 i8 n 9|0.7853981633974483
+select 'atan2 i8 r 4', atan2(i8,r) from t where id=4;	atan2 i8 r 4|NULL
+select 'atan2 i8 d 2', atan2(i8,d) from t where id=2;	atan2 i8 d 2|-1.5708216394056338
+select 'atan2 i8 d 5', atan2(i8,d) from t where id=5;	atan2 i8 d 5|1.5707950767948966
+select 'atan2 n i2 1', atan2(n,i2) from t where id=1;	atan2 n i2 1|1.0549714431806603
+select 'atan2 n i2 5', atan2(n,i2) from t where id=5;	atan2 n i2 5|0.6947382761967031
+select 'atan2 n i4 5', atan2(n,i4) from t where id=5;	atan2 n i4 5|0.09232933473159899
+select 'atan2 n n 2', atan2(n,n) from t where id=2;	atan2 n n 2|-2.356194490192345
+select 'atan2 n d 3', atan2(n,d) from t where id=3;	atan2 n d 3|0
+select 'atan2 r i2 2', atan2(r,i2) from t where id=2;	atan2 r i2 2|-2.930499320367047
+select 'atan2 r i2 9', atan2(r,i2) from t where id=9;	atan2 r i2 9|0.7853981633974483
+select 'atan2 r i4 3', atan2(r,i4) from t where id=3;	atan2 r i4 3|0
+select 'atan2 r i4 9', atan2(r,i4) from t where id=9;	atan2 r i4 9|0.7853981633974483
+select pg_typeof(atan2(r,i8)) from t where id=1;	double precision
+select 'atan2 r i8 10', atan2(r,i8) from t where id=10;	atan2 r i8 10|0.16514867741462683
+select pg_typeof(atan2(r,n)) from t where id=1;	double precision
+select 'atan2 r n 2', atan2(r,n) from t where id=2;	atan2 r n 2|-3.020678698722986
+select 'atan2 r n 5', atan2(r,n) from t where id=5;	atan2 r n 5|0.09966865249116202
+select 'atan2 r r 5', atan2(r,r) from t where id=5;	atan2 r r 5|0.7853981633974483
+select 'atan2 d i2 1', atan2(d,i2) from t where id=1;	atan2 d i2 1|0.3430239404207034
+select pg_typeof(atan2(d,i4)) from t where id=1;	double precision
+select 'atan2 d i4 1', atan2(d,i4) from t where id=1;	atan2 d i4 1|0.002025929156948898
+select 'atan2 d i4 3', atan2(d,i4) from t where id=3;	atan2 d i4 3|0
+select 'atan2 d i4 4', atan2(d,i4) from t where id=4;	atan2 d i4 4|NULL
+select 'atan2 d i4 9', atan2(d,i4) from t where id=9;	atan2 d i4 9|0.7853981633974483
+select 'atan2 d i4 10', atan2(d,i4) from t where id=10;	atan2 d i4 10|0.09966865249116202
+select 'atan2 d n 1', atan2(d,n) from t where id=1;	atan2 d n 1|0.19980894558862675
+select 'atan2 d n 5', atan2(d,n) from t where id=5;	atan2 d n 5|3.999999999978667e-06
+select 'atan2 d n 9', atan2(d,n) from t where id=9;	atan2 d n 9|0.7853981633974483
+select pg_typeof(atan2(d,r)) from t where id=1;	double precision
+select 'atan2 d r 1', atan2(d,r) from t where id=1;	atan2 d r 1|1.0303768265243125
+select 'atan2 d d 5', atan2(d,d) from t where id=5;	atan2 d d 5|0.7853981633974483
+select 'atan2 lit', atan2(7,2), pg_typeof(atan2(7,2));	atan2 lit|1.2924966677897853|double precision
+select 'atan2 lit', atan2(7,'2'), pg_typeof(atan2(7,'2'));	atan2 lit|1.2924966677897853|double precision
+select 'atan2d i2 i2 3', atan2d(i2,i2) from t where id=3;	atan2d i2 i2 3|0
+select 'atan2d i2 i2 9', atan2d(i2,i2) from t where id=9;	atan2d i2 i2 9|45
+select pg_typeof(atan2d(i2,i4)) from t where id=1;	double precision
+select 'atan2d i2 i4 4', atan2d(i2,i4) from t where id=4;	atan2d i2 i4 4|NULL
+select 'atan2d i2 i4 9', atan2d(i2,i4) from t where id=9;	atan2d i2 i4 9|45
+select 'atan2d i2 i8 3', atan2d(i2,i8) from t where id=3;	atan2d i2 i8 3|0
+select 'atan2d i2 n 2', atan2d(i2,n) from t where id=2;	atan2d i2 n 2|-150.44541120107738
+select 'atan2d i2 n 3', atan2d(i2,n) from t where id=3;	atan2d i2 n 3|0
+select 'atan2d i2 n 9', atan2d(i2,n) from t where id=9;	atan2d i2 n 9|45
+select 'atan2d i2 n 10', atan2d(i2,n) from t where id=10;	atan2d i2 n 10|1.1457628381751033
+select 'atan2d i2 r 3', atan2d(i2,r) from t where id=3;	atan2d i2 r 3|0
+select 'atan2d i2 r 5', atan2d(i2,r) from t where id=5;	atan2d i2 r 5|85.23635830927381
+select 'atan2d i2 d 1', atan2d(i2,d) from t where id=1;	atan2d i2 d 1|70.3461759419467
+select 'atan2d i2 d 9', atan2d(i2,d) from t where id=9;	atan2d i2 d 9|45
+select 'atan2d i4 i2 1', atan2d(i4,i2) from t where id=1;	atan2d i4 i2 1|89.6749869086496
+select 'atan2d i4 i2 4', atan2d(i4,i2) from t where id=4;	atan2d i4 i2 4|NULL
+select 'atan2d i4 i2 9', atan2d(i4,i2) from t where id=9;	atan2d i4 i2 9|45
+select 'atan2d i4 i4 2', atan2d(i4,i4) from t where id=2;	atan2d i4 i4 2|-135
+select 'atan2d i4 i4 4', atan2d(i4,i4) from t where id=4;	atan2d i4 i4 4|NULL
+select 'atan2d i4 i4 9', atan2d(i4,i4) from t where id=9;	atan2d i4 i4 9|45
+select 'atan2d i4 i4 10', atan2d(i4,i4) from t where id=10;	atan2d i4 i4 10|45
+select 'atan2d i4 n 4', atan2d(i4,n) from t where id=4;	atan2d i4 n 4|NULL
+select pg_typeof(atan2d(i4,r)) from t where id=1;	double precision
+select 'atan2d i4 r 2', atan2d(i4,r) from t where id=2;	atan2d i4 r 2|-90.06964637515398
+select 'atan2d i4 r 3', atan2d(i4,r) from t where id=3;	atan2d i4 r 3|0
+select 'atan2d i4 r 5', atan2d(i4,r) from t where id=5;	atan2d i4 r 5|89.4694986833262
+select 'atan2d i4 d 4', atan2d(i4,d) from t where id=4;	atan2d i4 d 4|NULL
+select 'atan2d i4 d 9', atan2d(i4,d) from t where id=9;	atan2d i4 d 9|45
+select 'atan2d i8 i2 4', atan2d(i8,i2) from t where id=4;	atan2d i8 i2 4|NULL
+select 'atan2d i8 i4 2', atan2d(i8,i4) from t where id=2;	atan2d i8 i4 2|-90.71583367762963
+select 'atan2d i8 i4 4', atan2d(i8,i4) from t where id=4;	atan2d i8 i4 4|NULL
+select pg_typeof(atan2d(i8,n)) from t where id=1;	double precision
+select 'atan2d i8 n 2', atan2d(i8,n) from t where id=2;	atan2d i8 n 2|-90.0071616098254
+select 'atan2d i8 n 5', atan2d(i8,n) from t where id=5;	atan2d i8 n 5|72.64597536373869
+select 'atan2d i8 r 5', atan2d(i8,r) from t where id=5;	atan2d i8 r 5|88.21008939175394
+select 'atan2d i8 r 10', atan2d(i8,r) from t where id=10;	atan2d i8 r 10|80.53767779197439
+select 'atan2d i8 d 4', atan2d(i8,d) from t where id=4;	atan2d i8 d 4|NULL
+select pg_typeof(atan2d(n,i2)) from t where id=1;	double precision
+select pg_typeof(atan2d(n,i4)) from t where id=1;	double precision
+select 'atan2d n i4 1', atan2d(n,i4) from t where id=1;	atan2d n i4 1|0.5731708291591207
+select 'atan2d n i4 3', atan2d(n,i4) from t where id=3;	atan2d n i4 3|0
+select 'atan2d n i4 10', atan2d(n,i4) from t where id=10;	atan2d n i4 10|87.13759477388825
+select pg_typeof(atan2d(n,i8)) from t where id=1;	double precision
+select 'atan2d n i8 1', atan2d(n,i8) from t where id=1;	atan2d n i8 1|0.007161609825398013
+select 'atan2d n n 4', atan2d(n,n) from t where id=4;	atan2d n n 4|NULL
+select 'atan2d n n 9', atan2d(n,n) from t where id=9;	atan2d n n 9|45
+select pg_typeof(atan2d(n,d)) from t where id=1;	double precision
+select 'atan2d n d 9', atan2d(n,d) from t where id=9;	atan2d n d 9|45
+select 'atan2d r i2 2', atan2d(r,i2) from t where id=2;	atan2d r i2 2|-167.9052429229879
+select 'atan2d r i2 4', atan2d(r,i2) from t where id=4;	atan2d r i2 4|NULL
+select 'atan2d r i4 1', atan2d(r,i4) from t where id=1;	atan2d r i4 1|0.06964637515396728
+select pg_typeof(atan2d(r,i8)) from t where id=1;	double precision
+select 'atan2d r i8 1', atan2d(r,i8) from t where id=1;	atan2d r i8 1|0.0008701834583406621
+select 'atan2d r i8 3', atan2d(r,i8) from t where id=3;	atan2d r i8 3|0
+select 'atan2d r n 10', atan2d(r,n) from t where id=10;	atan2d r n 10|0.2864765102770745
+select 'atan2d r r 5', atan2d(r,r) from t where id=5;	atan2d r r 5|45
+select pg_typeof(atan2d(r,d)) from t where id=1;	double precision
+select 'atan2d r d 2', atan2d(r,d) from t where id=2;	atan2d r d 2|-149.03624346792648
+select 'atan2d r d 4', atan2d(r,d) from t where id=4;	atan2d r d 4|NULL
+select 'atan2d r d 9', atan2d(r,d) from t where id=9;	atan2d r d 9|45
+select pg_typeof(atan2d(d,i2)) from t where id=1;	double precision
+select 'atan2d d i2 2', atan2d(d,i2) from t where id=2;	atan2d d i2 2|-160.3461759419467
+select 'atan2d d i2 5', atan2d(d,i2) from t where id=5;	atan2d d i2 5|0.00019098593170956707
+select pg_typeof(atan2d(d,i4)) from t where id=1;	double precision
+select 'atan2d d i4 2', atan2d(d,i4) from t where id=2;	atan2d d i4 2|-179.88392280971433
+select 'atan2d d i4 5', atan2d(d,i4) from t where id=5;	atan2d d i4 5|2.122065907891841e-05
+select 'atan2d d i8 2', atan2d(d,i8) from t where id=2;	atan2d d i8 2|-179.9985496942363
+select 'atan2d d i8 9', atan2d(d,i8) from t where id=9;	atan2d d i8 9|45
+select 'atan2d d n 1', atan2d(d,n) from t where id=1;	atan2d d n 1|11.448209291187421
+select 'atan2d d n 3', atan2d(d,n) from t where id=3;	atan2d d n 3|0
+select 'atan2d d n 5', atan2d(d,n) from t where id=5;	atan2d d n 5|0.00022918311805110702
+select pg_typeof(atan2d(d,r)) from t where id=1;	double precision
+select 'atan2d d r 9', atan2d(d,r) from t where id=9;	atan2d d r 9|45
+select 'atan2d d d 2', atan2d(d,d) from t where id=2;	atan2d d d 2|-135
+select 'atan2d d d 3', atan2d(d,d) from t where id=3;	atan2d d d 3|0
+select 'atan2d d d 4', atan2d(d,d) from t where id=4;	atan2d d d 4|NULL
+select 'atan2d d d 9', atan2d(d,d) from t where id=9;	atan2d d d 9|45
+select 'atan2d lit', atan2d(7,2.5), pg_typeof(atan2d(7,2.5));	atan2d lit|70.3461759419467|double precision
+select 'abs lit', abs(0.5), pg_typeof(abs(0.5));	abs lit|0.5|numeric
+select 'abs lit', abs(null), pg_typeof(abs(null));	abs lit|NULL|double precision
+select 'ceil lit', ceil(null), pg_typeof(ceil(null));	ceil lit|NULL|double precision
+select 'ceil lit', ceil('2'), pg_typeof(ceil('2'));	ceil lit|2|double precision
+select 'floor lit', floor(null), pg_typeof(floor(null));	floor lit|NULL|double precision
+select 'floor lit', floor(2::int8), pg_typeof(floor(2::int8));	floor lit|2|double precision
+select 'round lit', round(2::int8), pg_typeof(round(2::int8));	round lit|2|double precision
+select 'sqrt lit', sqrt(2::int8), pg_typeof(sqrt(2::int8));	sqrt lit|1.4142135623730951|double precision
+select 'cbrt lit', cbrt('0.5'), pg_typeof(cbrt('0.5'));	cbrt lit|0.7937005259840998|double precision
+select 'cbrt lit', cbrt(null), pg_typeof(cbrt(null));	cbrt lit|NULL|double precision
+select 'exp lit', exp(0.5), pg_typeof(exp(0.5));	exp lit|1.6487212707001281|numeric
+select 'ln lit', ln(null), pg_typeof(ln(null));	ln lit|NULL|double precision
+select 'log lit', log(2::int8), pg_typeof(log(2::int8));	log lit|0.3010299956639812|double precision
+select 'log10 lit', log10(0.5), pg_typeof(log10(0.5));	log10 lit|-0.3010299956639812|numeric
+select 'log10 lit', log10(null), pg_typeof(log10(null));	log10 lit|NULL|double precision
+select 'log10 lit', log10(2::int8), pg_typeof(log10(2::int8));	log10 lit|0.3010299956639812|double precision
+select 'radians lit', radians(2), pg_typeof(radians(2));	radians lit|0.03490658503988659|double precision
+select 'scale lit', scale(2::int8), pg_typeof(scale(2::int8));	scale lit|0|integer
+select 'min_scale lit', min_scale(2), pg_typeof(min_scale(2));	min_scale lit|0|integer
+select 'trim_scale lit', trim_scale(2), pg_typeof(trim_scale(2));	trim_scale lit|2|numeric
+select 'trim_scale lit', trim_scale(null), pg_typeof(trim_scale(null));	trim_scale lit|NULL|numeric
+select 'factorial lit', factorial(null), pg_typeof(factorial(null));	factorial lit|NULL|numeric
+select 'factorial lit', factorial(2::int8), pg_typeof(factorial(2::int8));	factorial lit|2|numeric
+select 'sin lit', sin(null), pg_typeof(sin(null));	sin lit|NULL|double precision
+select 'cos lit', cos(0.5), pg_typeof(cos(0.5));	cos lit|0.8775825618903728|double precision
+select 'cos lit', cos(null), pg_typeof(cos(null));	cos lit|NULL|double precision
+select 'cos lit', cos('2'), pg_typeof(cos('2'));	cos lit|-0.4161468365471424|double precision
+select 'tan lit', tan(0.5), pg_typeof(tan(0.5));	tan lit|0.5463024898437905|double precision
+select 'tan lit', tan(null), pg_typeof(tan(null));	tan lit|NULL|double precision
+select 'asin lit', asin(2), pg_typeof(asin(2));	22003 input is out of range
+select 'acos lit', acos(2::int8), pg_typeof(acos(2::int8));	22003 input is out of range
+select 'acos lit', acos('2'), pg_typeof(acos('2'));	22003 input is out of range
+select 'atan lit', atan(2::int8), pg_typeof(atan(2::int8));	atan lit|1.1071487177940904|double precision
+select 'atan lit', atan('2'), pg_typeof(atan('2'));	atan lit|1.1071487177940904|double precision
+select 'sinh lit', sinh(2), pg_typeof(sinh(2));	sinh lit|3.626860407847019|double precision
+select 'cosh lit', cosh('0.5'), pg_typeof(cosh('0.5'));	cosh lit|1.1276259652063807|double precision
+select 'tanh lit', tanh(0.5), pg_typeof(tanh(0.5));	tanh lit|0.46211715726000974|double precision
+select 'tanh lit', tanh(2::int8), pg_typeof(tanh(2::int8));	tanh lit|0.9640275800758169|double precision
+select 'tanh lit', tanh('2'), pg_typeof(tanh('2'));	tanh lit|0.9640275800758169|double precision
+select 'asinh lit', asinh(2::int8), pg_typeof(asinh(2::int8));	asinh lit|1.4436354751788103|double precision
+select 'acosh lit', acosh(0.5), pg_typeof(acosh(0.5));	22003 input is out of range
+select 'acosh lit', acosh(null), pg_typeof(acosh(null));	acosh lit|NULL|double precision
+select 'atanh lit', atanh('0.5'), pg_typeof(atanh('0.5'));	atanh lit|0.5493061443340548|double precision
+select 'sind lit', sind(2), pg_typeof(sind(2));	sind lit|0.034899496702500976|double precision
+select 'sind lit', sind(0.5), pg_typeof(sind(0.5));	sind lit|0.008726535498373936|double precision
+select 'sind lit', sind('0.5'), pg_typeof(sind('0.5'));	sind lit|0.008726535498373936|double precision
+select 'sind lit', sind(2::int8), pg_typeof(sind(2::int8));	sind lit|0.034899496702500976|double precision
+select 'sind lit', sind('2'), pg_typeof(sind('2'));	sind lit|0.034899496702500976|double precision
+select 'tand lit', tand('2'), pg_typeof(tand('2'));	tand lit|0.03492076949174774|double precision
+select 'asind lit', asind(2::int8), pg_typeof(asind(2::int8));	22003 input is out of range
+select 'acosd lit', acosd('0.5'), pg_typeof(acosd('0.5'));	acosd lit|60|double precision
+select 'atand lit', atand(0.5), pg_typeof(atand(0.5));	atand lit|26.565051177077986|double precision
+select 'atand lit', atand('2'), pg_typeof(atand('2'));	atand lit|63.43494882292201|double precision
+select 'cot lit', cot('0.5'), pg_typeof(cot('0.5'));	cot lit|1.830487721712452|double precision
+select 'cot lit', cot(null), pg_typeof(cot(null));	cot lit|NULL|double precision
+select 'cotd lit', cotd('2'), pg_typeof(cotd('2'));	cotd lit|28.6362532829156|double precision
+select 'round i2 i2 6 1', round(t.i2,u.i2) from t, t u where t.id=6 and u.id=1;	round i2 i2 6 1|12.0000000
+select 'round i4 i4 1 6', round(t.i4,u.i4) from t, t u where t.id=1 and u.id=6;	round i4 i4 1 6|1234.000000000000000000
+select 'round n n 6 1', round(t.n,u.n) from t, t u where t.id=6 and u.id=1;	42883 function round(numeric, numeric) does not exist
+select 'round n n 8 7', round(t.n,u.n) from t, t u where t.id=8 and u.id=7;	42883 function round(numeric, numeric) does not exist
+select 'round n n 2 5', round(t.n,u.n) from t, t u where t.id=2 and u.id=5;	42883 function round(numeric, numeric) does not exist
+select 'round r r 7 8', round(t.r,u.r) from t, t u where t.id=7 and u.id=8;	42883 function round(real, real) does not exist
+select 'round r r 1 6', round(t.r,u.r) from t, t u where t.id=1 and u.id=6;	42883 function round(real, real) does not exist
+select 'round d d 8 7', round(t.d,u.d) from t, t u where t.id=8 and u.id=7;	42883 function round(double precision, double precision) does not exist
+select 'trunc i2 i2 6 1', trunc(t.i2,u.i2) from t, t u where t.id=6 and u.id=1;	trunc i2 i2 6 1|12.0000000
+select 'trunc i8 i8 7 8', trunc(t.i8,u.i8) from t, t u where t.id=7 and u.id=8;	42883 function trunc(bigint, bigint) does not exist
+select 'trunc i8 i8 1 6', trunc(t.i8,u.i8) from t, t u where t.id=1 and u.id=6;	42883 function trunc(bigint, bigint) does not exist
+select 'trunc n n 7 3', trunc(t.n,u.n) from t, t u where t.id=7 and u.id=3;	42883 function trunc(numeric, numeric) does not exist
+select 'trunc n n 3 8', trunc(t.n,u.n) from t, t u where t.id=3 and u.id=8;	42883 function trunc(numeric, numeric) does not exist
+select 'trunc n n 2 5', trunc(t.n,u.n) from t, t u where t.id=2 and u.id=5;	42883 function trunc(numeric, numeric) does not exist
+select 'div i2 i2 1 6', div(t.i2,u.i2) from t, t u where t.id=1 and u.id=6;	div i2 i2 1 6|0
+select 'div i2 i2 7 3', div(t.i2,u.i2) from t, t u where t.id=7 and u.id=3;	22012 division by zero
+select 'div i2 i2 2 5', div(t.i2,u.i2) from t, t u where t.id=2 and u.id=5;	div i2 i2 2 5|-2
+select 'div i4 i4 3 8', div(t.i4,u.i4) from t, t u where t.id=3 and u.id=8;	div i4 i4 3 8|0
+select 'div r r 8 7', div(t.r,u.r) from t, t u where t.id=8 and u.id=7;	42883 function div(real, real) does not exist
+select 'div d d 3 8', div(t.d,u.d) from t, t u where t.id=3 and u.id=8;	42883 function div(double precision, double precision) does not exist
+select 'mod i2 i2 8 7', mod(t.i2,u.i2) from t, t u where t.id=8 and u.id=7;	mod i2 i2 8 7|-1
+select 'mod n n 8 9', mod(t.n,u.n) from t, t u where t.id=8 and u.id=9;	mod n n 8 9|NaN
+select 'mod n n 1 6', mod(t.n,u.n) from t, t u where t.id=1 and u.id=6;	mod n n 1 6|NaN
+select 'mod r r 8 7', mod(t.r,u.r) from t, t u where t.id=8 and u.id=7;	42883 function mod(real, real) does not exist
+select 'gcd i4 i4 8 9', gcd(t.i4,u.i4) from t, t u where t.id=8 and u.id=9;	gcd i4 i4 8 9|1
+select 'gcd i4 i4 8 7', gcd(t.i4,u.i4) from t, t u where t.id=8 and u.id=7;	gcd i4 i4 8 7|1
+select 'gcd i4 i4 5 2', gcd(t.i4,u.i4) from t, t u where t.id=5 and u.id=2;	gcd i4 i4 5 2|1
+select 'gcd n n 7 3', gcd(t.n,u.n) from t, t u where t.id=7 and u.id=3;	gcd n n 7 3|NaN
+select 'gcd n n 2 5', gcd(t.n,u.n) from t, t u where t.id=2 and u.id=5;	gcd n n 2 5|0.005
+select 'gcd r r 7 8', gcd(t.r,u.r) from t, t u where t.id=7 and u.id=8;	42883 function gcd(real, real) does not exist
+select 'gcd r r 8 9', gcd(t.r,u.r) from t, t u where t.id=8 and u.id=9;	42883 function gcd(real, real) does not exist
+select 'gcd r r 1 6', gcd(t.r,u.r) from t, t u where t.id=1 and u.id=6;	42883 function gcd(real, real) does not exist
+select 'gcd d d 6 1', gcd(t.d,u.d) from t, t u where t.id=6 and u.id=1;	42883 function gcd(double precision, double precision) does not exist
+select 'lcm i8 i8 1 6', lcm(t.i8,u.i8) from t, t u where t.id=1 and u.id=6;	lcm i8 i8 1 6|592590
+select 'lcm n n 8 9', lcm(t.n,u.n) from t, t u where t.id=8 and u.id=9;	lcm n n 8 9|NaN
+select 'lcm n n 2 5', lcm(t.n,u.n) from t, t u where t.id=2 and u.id=5;	lcm n n 2 5|6172.500
+select 'lcm r r 7 3', lcm(t.r,u.r) from t, t u where t.id=7 and u.id=3;	42883 function lcm(real, real) does not exist
+select 'power i8 i8 8 7', power(t.i8,u.i8) from t, t u where t.id=8 and u.id=7;	22003 value out of range: overflow
+select 'power n n 6 1', power(t.n,u.n) from t, t u where t.id=6 and u.id=1;	power n n 6 1|NaN
+select 'power d d 8 7', power(t.d,u.d) from t, t u where t.id=8 and u.id=7;	power d d 8 7|0
+select 'power d d 5 2', power(t.d,u.d) from t, t u where t.id=5 and u.id=2;	power d d 5 2|3162277660168.379
+select 'pow n n 1 6', pow(t.n,u.n) from t, t u where t.id=1 and u.id=6;	pow n n 1 6|NaN
+select 'pow r r 1 6', pow(t.r,u.r) from t, t u where t.id=1 and u.id=6;	pow r r 1 6|NaN
+select 'pow d d 7 8', pow(t.d,u.d) from t, t u where t.id=7 and u.id=8;	pow d d 7 8|Infinity
+select 'pow d d 8 7', pow(t.d,u.d) from t, t u where t.id=8 and u.id=7;	pow d d 8 7|0
+select 'log i4 i4 2 5', log(t.i4,u.i4) from t, t u where t.id=2 and u.id=5;	2201E cannot take logarithm of a negative number
+select 'log n n 1 6', log(t.n,u.n) from t, t u where t.id=1 and u.id=6;	log n n 1 6|NaN
+select 'log r r 8 7', log(t.r,u.r) from t, t u where t.id=8 and u.id=7;	42883 function log(real, real) does not exist
+select 'log r r 5 2', log(t.r,u.r) from t, t u where t.id=5 and u.id=2;	42883 function log(real, real) does not exist
+select 'atan2 i4 i4 8 9', atan2(t.i4,u.i4) from t, t u where t.id=8 and u.id=9;	atan2 i4 i4 8 9|-1.5707963263292353
+select 'atan2 i4 i4 7 3', atan2(t.i4,u.i4) from t, t u where t.id=7 and u.id=3;	atan2 i4 i4 7 3|1.5707963267948966
+select 'atan2 i8 i8 8 9', atan2(t.i8,u.i8) from t, t u where t.id=8 and u.id=9;	atan2 i8 i8 8 9|-1.5707963267948966
+select 'atan2 i8 i8 5 2', atan2(t.i8,u.i8) from t, t u where t.id=5 and u.id=2;	atan2 i8 i8 5 2|3.141511653235594
+select 'atan2 n n 3 8', atan2(t.n,u.n) from t, t u where t.id=3 and u.id=8;	atan2 n n 3 8|3.141592653589793
+select 'atan2 r r 8 9', atan2(t.r,u.r) from t, t u where t.id=8 and u.id=9;	atan2 r r 8 9|1.5707963267948966
+select 'atan2 r r 1 6', atan2(t.r,u.r) from t, t u where t.id=1 and u.id=6;	atan2 r r 1 6|NaN
+select 'atan2d i4 i4 7 3', atan2d(t.i4,u.i4) from t, t u where t.id=7 and u.id=3;	atan2d i4 i4 7 3|90
+select 'atan2d i8 i8 6 1', atan2d(t.i8,u.i8) from t, t u where t.id=6 and u.id=1;	atan2d i8 i8 6 1|0.017403668632902308
+select 'atan2d n n 6 1', atan2d(t.n,u.n) from t, t u where t.id=6 and u.id=1;	atan2d n n 6 1|NaN
+select 'atan2d d d 8 7', atan2d(t.d,u.d) from t, t u where t.id=8 and u.id=7;	atan2d d d 8 7|180
+select width_bucket('0'::float8,'0'::float8,'10'::float8,0);	2201G count must be greater than zero
+select width_bucket('0'::float8,'0'::float8,'10'::float8,3);	1
+select width_bucket('0'::float8,'1'::float8,'1'::float8,2147483647);	2201G lower bound cannot equal upper bound
+select width_bucket('0'::float8,'NaN'::float8,'1'::float8,3);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('0'::float8,'1.7e308'::float8,'-1.7e308'::float8,3);	2
+select width_bucket('0'::float8,'0.1'::float8,'0.7'::float8,5);	0
+select width_bucket('1'::float8,'0'::float8,'10'::float8,5);	1
+select width_bucket('1'::float8,'0'::float8,'10'::float8,2147483647);	214748365
+select width_bucket('1'::float8,'1'::float8,'1'::float8,0);	2201G count must be greater than zero
+select width_bucket('1'::float8,'-1.7e308'::float8,'1.7e308'::float8,5);	3
+select width_bucket('1'::float8,'1'::float8,'-Infinity'::float8,5);	2201G lower and upper bounds must be finite
+select width_bucket('1'::float8,'1'::float8,'-Infinity'::float8,2147483647);	2201G lower and upper bounds must be finite
+select width_bucket('5'::float8,'10'::float8,'0'::float8,0);	2201G count must be greater than zero
+select width_bucket('5'::float8,'NaN'::float8,'1'::float8,0);	2201G count must be greater than zero
+select width_bucket('5'::float8,'NaN'::float8,'1'::float8,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('5'::float8,'-1.7e308'::float8,'1.7e308'::float8,5);	3
+select width_bucket('5'::float8,'-1.7e308'::float8,'1.7e308'::float8,2147483647);	1073741824
+select width_bucket('5'::float8,'0.1'::float8,'0.7'::float8,0);	2201G count must be greater than zero
+select width_bucket('5'::float8,'0.1'::float8,'0.7'::float8,5);	6
+select width_bucket('5'::float8,'1'::float8,'-Infinity'::float8,2147483647);	2201G lower and upper bounds must be finite
+select width_bucket('9.99'::float8,'0'::float8,'10'::float8,0);	2201G count must be greater than zero
+select width_bucket('9.99'::float8,'0'::float8,'10'::float8,5);	5
+select width_bucket('9.99'::float8,'1'::float8,'1'::float8,0);	2201G count must be greater than zero
+select width_bucket('9.99'::float8,'1'::float8,'1'::float8,5);	2201G lower bound cannot equal upper bound
+select width_bucket('9.99'::float8,'-1.7e308'::float8,'1.7e308'::float8,5);	3
+select width_bucket('9.99'::float8,'1.7e308'::float8,'-1.7e308'::float8,3);	2
+select width_bucket('9.99'::float8,'1.7e308'::float8,'-1.7e308'::float8,2147483647);	1073741824
+select width_bucket('9.99'::float8,'0.1'::float8,'0.7'::float8,0);	2201G count must be greater than zero
+select width_bucket('9.99'::float8,'0.1'::float8,'0.7'::float8,3);	4
+select width_bucket('10'::float8,'10'::float8,'0'::float8,5);	1
+select width_bucket('10'::float8,'1'::float8,'1'::float8,2147483647);	2201G lower bound cannot equal upper bound
+select width_bucket('10'::float8,'NaN'::float8,'1'::float8,5);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('10'::float8,'NaN'::float8,'1'::float8,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('10'::float8,'1'::float8,'Infinity'::float8,5);	2201G lower and upper bounds must be finite
+select width_bucket('10'::float8,'0.1'::float8,'0.7'::float8,5);	6
+select width_bucket('11'::float8,'10'::float8,'0'::float8,0);	2201G count must be greater than zero
+select width_bucket('11'::float8,'NaN'::float8,'1'::float8,0);	2201G count must be greater than zero
+select width_bucket('11'::float8,'NaN'::float8,'1'::float8,3);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('11'::float8,'1'::float8,'Infinity'::float8,5);	2201G lower and upper bounds must be finite
+select width_bucket('11'::float8,'1.7e308'::float8,'-1.7e308'::float8,0);	2201G count must be greater than zero
+select width_bucket('-1'::float8,'0'::float8,'10'::float8,3);	0
+select width_bucket('-1'::float8,'NaN'::float8,'1'::float8,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('-1'::float8,'-1.7e308'::float8,'1.7e308'::float8,0);	2201G count must be greater than zero
+select width_bucket('-1'::float8,'-1.7e308'::float8,'1.7e308'::float8,5);	3
+select width_bucket('-1'::float8,'1.7e308'::float8,'-1.7e308'::float8,3);	2
+select width_bucket('-1'::float8,'0.1'::float8,'0.7'::float8,5);	0
+select width_bucket('-1'::float8,'1'::float8,'-Infinity'::float8,0);	2201G count must be greater than zero
+select width_bucket('NaN'::float8,'1'::float8,'1'::float8,5);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::float8,'NaN'::float8,'1'::float8,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::float8,'1'::float8,'Infinity'::float8,5);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::float8,'-1.7e308'::float8,'1.7e308'::float8,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::float8,'1.7e308'::float8,'-1.7e308'::float8,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('Infinity'::float8,'10'::float8,'0'::float8,5);	0
+select width_bucket('Infinity'::float8,'1'::float8,'1'::float8,0);	2201G count must be greater than zero
+select width_bucket('Infinity'::float8,'NaN'::float8,'1'::float8,3);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('Infinity'::float8,'1'::float8,'Infinity'::float8,2147483647);	2201G lower and upper bounds must be finite
+select width_bucket('Infinity'::float8,'-1.7e308'::float8,'1.7e308'::float8,3);	4
+select width_bucket('Infinity'::float8,'0.1'::float8,'0.7'::float8,3);	4
+select width_bucket('-Infinity'::float8,'0'::float8,'10'::float8,5);	0
+select width_bucket('-Infinity'::float8,'10'::float8,'0'::float8,3);	4
+select width_bucket('-Infinity'::float8,'0.1'::float8,'0.7'::float8,5);	0
+select width_bucket('0.1'::float8,'10'::float8,'0'::float8,3);	3
+select width_bucket('0.1'::float8,'0.1'::float8,'0.7'::float8,2147483647);	1
+select width_bucket('0.3'::float8,'10'::float8,'0'::float8,0);	2201G count must be greater than zero
+select width_bucket('0.3'::float8,'NaN'::float8,'1'::float8,0);	2201G count must be greater than zero
+select width_bucket('0.3'::float8,'1'::float8,'Infinity'::float8,0);	2201G count must be greater than zero
+select width_bucket('0.3'::float8,'1.7e308'::float8,'-1.7e308'::float8,2147483647);	1073741824
+select width_bucket('6.7'::float8,'1'::float8,'1'::float8,5);	2201G lower bound cannot equal upper bound
+select width_bucket('6.7'::float8,'1'::float8,'1'::float8,2147483647);	2201G lower bound cannot equal upper bound
+select width_bucket('6.7'::float8,'1.7e308'::float8,'-1.7e308'::float8,5);	3
+select width_bucket('6.7'::float8,'0.1'::float8,'0.7'::float8,3);	4
+select width_bucket('6.7'::float8,'1'::float8,'-Infinity'::float8,5);	2201G lower and upper bounds must be finite
+select width_bucket('0.7'::float8,'1'::float8,'Infinity'::float8,3);	2201G lower and upper bounds must be finite
+select width_bucket('0.7'::float8,'1'::float8,'Infinity'::float8,2147483647);	2201G lower and upper bounds must be finite
+select width_bucket('0.7'::float8,'-1.7e308'::float8,'1.7e308'::float8,0);	2201G count must be greater than zero
+select width_bucket('0.7'::float8,'-1.7e308'::float8,'1.7e308'::float8,2147483647);	1073741824
+select width_bucket('0.7'::float8,'1'::float8,'-Infinity'::float8,5);	2201G lower and upper bounds must be finite
+select width_bucket('0'::numeric,'0'::numeric,'10'::numeric,5);	1
+select width_bucket('0'::numeric,'1'::numeric,'1'::numeric,3);	2201G lower bound cannot equal upper bound
+select width_bucket('0'::numeric,'0.1'::numeric,'0.7'::numeric,0);	2201G count must be greater than zero
+select width_bucket('0'::numeric,'0.1'::numeric,'0.7'::numeric,5);	0
+select width_bucket('1'::numeric,'1'::numeric,'1'::numeric,2147483647);	2201G lower bound cannot equal upper bound
+select width_bucket('5'::numeric,'0'::numeric,'10'::numeric,5);	3
+select width_bucket('5'::numeric,'1'::numeric,'1'::numeric,5);	2201G lower bound cannot equal upper bound
+select width_bucket('5'::numeric,'1'::numeric,'Infinity'::numeric,5);	2201G lower and upper bounds must be finite
+select width_bucket('9.99'::numeric,'10'::numeric,'0'::numeric,5);	1
+select width_bucket('9.99'::numeric,'1.7e308'::numeric,'-1.7e308'::numeric,0);	2201G count must be greater than zero
+select width_bucket('9.99'::numeric,'1.7e308'::numeric,'-1.7e308'::numeric,5);	3
+select width_bucket('9.99'::numeric,'1'::numeric,'-Infinity'::numeric,5);	2201G lower and upper bounds must be finite
+select width_bucket('10'::numeric,'0'::numeric,'10'::numeric,2147483647);	22003 integer out of range
+select width_bucket('10'::numeric,'10'::numeric,'0'::numeric,0);	2201G count must be greater than zero
+select width_bucket('10'::numeric,'NaN'::numeric,'1'::numeric,5);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('10'::numeric,'1'::numeric,'Infinity'::numeric,3);	2201G lower and upper bounds must be finite
+select width_bucket('10'::numeric,'0.1'::numeric,'0.7'::numeric,5);	6
+select width_bucket('10'::numeric,'0.1'::numeric,'0.7'::numeric,3);	4
+select width_bucket('10'::numeric,'0.1'::numeric,'0.7'::numeric,2147483647);	22003 integer out of range
+select width_bucket('10'::numeric,'1'::numeric,'-Infinity'::numeric,0);	2201G count must be greater than zero
+select width_bucket('11'::numeric,'1'::numeric,'1'::numeric,3);	2201G lower bound cannot equal upper bound
+select width_bucket('11'::numeric,'-1.7e308'::numeric,'1.7e308'::numeric,5);	3
+select width_bucket('11'::numeric,'-1.7e308'::numeric,'1.7e308'::numeric,2147483647);	1073741824
+select width_bucket('11'::numeric,'0.1'::numeric,'0.7'::numeric,5);	6
+select width_bucket('-1'::numeric,'0'::numeric,'10'::numeric,0);	2201G count must be greater than zero
+select width_bucket('-1'::numeric,'NaN'::numeric,'1'::numeric,0);	2201G count must be greater than zero
+select width_bucket('-1'::numeric,'1.7e308'::numeric,'-1.7e308'::numeric,5);	3
+select width_bucket('-1'::numeric,'1'::numeric,'-Infinity'::numeric,0);	2201G count must be greater than zero
+select width_bucket('-1'::numeric,'1'::numeric,'-Infinity'::numeric,3);	2201G lower and upper bounds must be finite
+select width_bucket('NaN'::numeric,'0'::numeric,'10'::numeric,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::numeric,'10'::numeric,'0'::numeric,3);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::numeric,'1'::numeric,'1'::numeric,5);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::numeric,'1'::numeric,'Infinity'::numeric,0);	2201G count must be greater than zero
+select width_bucket('NaN'::numeric,'1'::numeric,'Infinity'::numeric,3);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('NaN'::numeric,'0.1'::numeric,'0.7'::numeric,0);	2201G count must be greater than zero
+select width_bucket('Infinity'::numeric,'0'::numeric,'10'::numeric,3);	4
+select width_bucket('Infinity'::numeric,'NaN'::numeric,'1'::numeric,2147483647);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('Infinity'::numeric,'1'::numeric,'Infinity'::numeric,0);	2201G count must be greater than zero
+select width_bucket('Infinity'::numeric,'1.7e308'::numeric,'-1.7e308'::numeric,0);	2201G count must be greater than zero
+select width_bucket('-Infinity'::numeric,'0'::numeric,'10'::numeric,0);	2201G count must be greater than zero
+select width_bucket('-Infinity'::numeric,'0'::numeric,'10'::numeric,5);	0
+select width_bucket('-Infinity'::numeric,'10'::numeric,'0'::numeric,5);	6
+select width_bucket('-Infinity'::numeric,'10'::numeric,'0'::numeric,2147483647);	22003 integer out of range
+select width_bucket('-Infinity'::numeric,'1'::numeric,'1'::numeric,0);	2201G count must be greater than zero
+select width_bucket('-Infinity'::numeric,'NaN'::numeric,'1'::numeric,5);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('-Infinity'::numeric,'-1.7e308'::numeric,'1.7e308'::numeric,0);	2201G count must be greater than zero
+select width_bucket('0.1'::numeric,'1'::numeric,'1'::numeric,2147483647);	2201G lower bound cannot equal upper bound
+select width_bucket('0.1'::numeric,'-1.7e308'::numeric,'1.7e308'::numeric,2147483647);	1073741824
+select width_bucket('0.1'::numeric,'0.1'::numeric,'0.7'::numeric,5);	1
+select width_bucket('0.1'::numeric,'1'::numeric,'-Infinity'::numeric,3);	2201G lower and upper bounds must be finite
+select width_bucket('0.3'::numeric,'10'::numeric,'0'::numeric,0);	2201G count must be greater than zero
+select width_bucket('0.3'::numeric,'1'::numeric,'1'::numeric,2147483647);	2201G lower bound cannot equal upper bound
+select width_bucket('0.3'::numeric,'NaN'::numeric,'1'::numeric,3);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('0.3'::numeric,'0.1'::numeric,'0.7'::numeric,5);	2
+select width_bucket('6.7'::numeric,'10'::numeric,'0'::numeric,0);	2201G count must be greater than zero
+select width_bucket('6.7'::numeric,'1.7e308'::numeric,'-1.7e308'::numeric,0);	2201G count must be greater than zero
+select width_bucket('6.7'::numeric,'1.7e308'::numeric,'-1.7e308'::numeric,2147483647);	1073741824
+select width_bucket('0.7'::numeric,'10'::numeric,'0'::numeric,3);	3
+select width_bucket('0.7'::numeric,'1'::numeric,'1'::numeric,5);	2201G lower bound cannot equal upper bound
+select width_bucket('0.7'::numeric,'NaN'::numeric,'1'::numeric,0);	2201G count must be greater than zero
+select width_bucket('0.7'::numeric,'NaN'::numeric,'1'::numeric,5);	2201G operand, lower bound, and upper bound cannot be NaN
+select width_bucket('0.7'::numeric,'-1.7e308'::numeric,'1.7e308'::numeric,0);	2201G count must be greater than zero
+select width_bucket('0.7'::numeric,'-1.7e308'::numeric,'1.7e308'::numeric,5);	3
+select width_bucket('0.7'::numeric,'0.1'::numeric,'0.7'::numeric,0);	2201G count must be greater than zero
+select width_bucket('0.7'::numeric,'0.1'::numeric,'0.7'::numeric,3);	4
+select width_bucket('0.7'::numeric,'1'::numeric,'-Infinity'::numeric,0);	2201G count must be greater than zero
+select width_bucket('0.7'::numeric,'1'::numeric,'-Infinity'::numeric,3);	2201G lower and upper bounds must be finite
+select width_bucket(5.5,0,10,4);	3
+select width_bucket(5::float8,0.1,10,4);	2
+select width_bucket(null,0,10,4);	NULL
+select round(i4)/2, ceil(i4)/2, sign(i8)/2, floor(i2)/2, trunc(i8)/2 from t where id=1;	617|617|0.5|3.5|49382.5
+select round(sum(i4),2), round(avg(i2),2), abs(sum(i2)), sqrt(count(*)), round(count(*)/3,1), pg_typeof(round(count(*))) from t;	50.00|1.89|17|3.1622776601683795|3.0|double precision
+select round(i2) from t group by round(i2) order by round(i2);	-32768; -7; 0; 1; 2; 3; 7; 12; 32767; NULL
+select sum(round(i2)) over (order by id), pg_typeof(round(sum(n) over (order by i2), 1)) from t where id=1;	7|numeric
+select pg_typeof(round('2.5')), pg_typeof(abs('2')), pg_typeof(power('2',3)), pg_typeof(mod('5',3)), pg_typeof(gcd('5',3::int8));	double precision|double precision|double precision|integer|bigint
+select round('a');	22P02 invalid input syntax for type double precision: "a"
+select round(true);	42883 function round(boolean) does not exist
+select round(now());	42883 function round(timestamp with time zone) does not exist
+select abs('x'::text);	42883 function abs(text) does not exist
+select mod(5.5::float8,2);	42883 function mod(double precision, integer) does not exist
+select round(1,2,3);	42883 function round(integer, integer, integer) does not exist
+select pi(1);	42883 function pi(integer) does not exist
+select round();	42883 function round() does not exist
+select trunc('0.5');	42725 function trunc(unknown) is not unique
+select trunc(null);	42725 function trunc(unknown) is not unique
+select pg_typeof(pi()), pi(), pg_typeof(factorial(3));	double precision|3.141592653589793|numeric
+select half(3,4), half_round(7), half_pl(7, 3.5), half_pl(-3, -7);	3.5|3.5|3.5 1.75 2 2|-1.5 -3.5 2 -4
+create function factorial(int) returns int language sql as 'select -$1';	
+select factorial(4), factorial(4::int8), round(7)/2, "round"(2.55,1), pg_catalog.round(7)/2;	-4|24|3.5|2.6|3.5
