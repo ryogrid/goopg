@@ -16,6 +16,10 @@ var renumberedCatalogs = map[string]string{
 	"pg_attribute.attnum":            "written from the table",
 	"pg_attribute.attacl":            "InMemory.RemoveColumnACL, written with pg_attribute",
 	"pg_attrdef.adnum":               "written from the table",
+	"pg_attrdef.adbin":               "renumberStoredExprs, if it is a node tree",
+	"pg_constraint.conbin":           "renumberStoredExprs, if it is a node tree",
+	"pg_index.indexprs":              "renumberStoredExprs, if it is a node tree",
+	"pg_index.indpred":               "renumberStoredExprs, if it is a node tree",
 	"pg_constraint.conkey":           "written from the table",
 	"pg_constraint.confkey":          "rows of the foreign keys that reference the table",
 	"pg_constraint.confdelsetcols":   "written from the table",
@@ -27,6 +31,7 @@ var renumberedCatalogs = map[string]string{
 	"pg_rewrite.ev_action":           "rules stored as query trees",
 	"pg_statistic.staattnum":         "rows of the columns behind the dropped one",
 	"pg_statistic_ext.stxkeys":       "rows of the statistics objects",
+	"pg_statistic_ext.stxexprs":      "renumberStoredExprs, if it is a node tree",
 	"pg_statistic_ext_data":          "deleted, ANALYZE builds them",
 	"pg_trigger.tgattr":              "no rows yet, computed from the column names",
 }
@@ -43,6 +48,7 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 	ctx := o.ctx
 	gone, last := int16(drop+1), int16(len(tbl.Columns)+1)
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	renumberStoredExprs(ctx, tbl, drop+1)
 	im, isIM := underlyingInMemory(ctx.Catalog)
 	if isIM {
 		recordCatalogUndo(ctx, im.RemoveColumnACL(tbl.OID, gone, last))
@@ -87,7 +93,7 @@ func (o *ddlOp) renumberAttributes(tbl *catalog.Table, drop int) error {
 		})
 	}
 	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
-		if !moved(st.Columns) {
+		if !moved(st.Columns) && st.StoredExprs == "" {
 			continue
 		}
 		stampStatisticExtRows(ctx, st.OID, ctx.Tx.XID)

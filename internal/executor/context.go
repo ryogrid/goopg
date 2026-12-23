@@ -410,6 +410,14 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// replacedClassFlags has, between deleteCatalogRowsForOID and
+	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
+	// not keep in memory.
+	replacedClassFlags map[uint32]*pgClassFlags
+	// replacedPrimaryKeys has, over the same time, the pg_constraint row of the
+	// table's primary key, if PostgreSQL wrote one: goopg itself writes none.
+	replacedPrimaryKeys map[uint32]Row
+
 	// uniqueProbes are the passed unique checks of the row whose first datum
 	// is uniqueProbeRow, until its index entries are inserted
 	// (unique_insert.go). M0149-0124.

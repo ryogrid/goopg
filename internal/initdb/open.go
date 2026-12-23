@@ -384,6 +384,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if err == nil {
 		// Cluster capabilities (goopg_features (formerly global/pg_goopg_features)): set before any
 		// index is read or written.
+		if err := adoptPostgresCluster(abs); err != nil {
+			return nil, err
+		}
 		features := readGoopgFeatures(abs)
 		catalog.SetNullKeyedIndexEntries(features[catalog.NullKeyedIndexEntriesFeature])
 		storage.SetHeapLinePointerLifecycle(features[storage.HeapLinePointerLifecycleFeature])
@@ -5031,6 +5034,12 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// M0148-0001c3a8 these were skipped, so a restart dropped an
 		// all-expression index and rebuilt (a, abs(b), c) as (a, c).
 		var exprKeys []executor.IndexExprKey
+		if strings.HasPrefix(pgIdx.exprsText, "({") && !catalog.ExpressionIndexTupleKeys() {
+			// PostgreSQL's index in a cluster that an earlier version opened:
+			// goopg would write keys in its own format into it.
+			slog.Warn("an index of a PostgreSQL server is neither used nor kept up to date; create it again", "index", ir.name, "table", tbl.QualifiedName())
+			continue
+		}
 		if pgIdx.exprsText != "" {
 			ek, err := executor.ParseIndexExprsText(pgIdx.exprsText, tbl)
 			if err != nil {
@@ -5105,9 +5114,10 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			// the column's collation.
 			collName := ""
 			if exprKey != nil {
-				// buildUserPGIndexRow writes a nonzero indcollation for an
-				// expression key only for an explicit COLLATE.
 				collName = cat.ResolveIndexColumnCollationName(collOID)
+				if collOID == 100 {
+					collName = "" // the expression's own collation, not a COLLATE clause
+				}
 			} else if own := executor.IndexKeyColumnCollationOID(cat, tbl, col.Name); collOID != 0 && own == 0 {
 				// Written by an earlier version for a serial column. It
 				// searched the index with a text comparison after a restart.
@@ -5160,6 +5170,9 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				idx.Invalid = !pgIdx.isValid
 				idx.NotReady = !pgIdx.isReady
 			}
+		}
+		if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			executor.SetStoredIndexExprs(idx, tbl, pgIdx.exprsText, pgIdx.predText)
 		}
 		if colExprs != nil {
 			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok && idx.ColExprs == nil {

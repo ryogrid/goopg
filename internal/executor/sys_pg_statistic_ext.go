@@ -135,6 +135,13 @@ func syncStatisticExtRow(ctx *Context, obj *catalog.StatisticsObject) error {
 	if len(obj.Exprs) > 0 {
 		exprsText = formatTextArray(obj.Exprs)
 	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && obj.StoredExprs != "" {
+		if tbl, ok := im.LookupTableByOID(obj.TableOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok {
+			if tree, ok := storedStatisticsExprs(im, tbl, obj); ok {
+				exprsText = tree
+			}
+		}
+	}
 
 	row := Row{
 		NewIntDatum(int64(obj.OID)),           // oid

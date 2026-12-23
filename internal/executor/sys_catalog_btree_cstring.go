@@ -228,18 +228,21 @@ func wrapCstringCmp(cmp keyCompareFn, conv sysKeyConv, nkeyatts int) keyCompareF
 // sysBtreeUsesCstringKeys reports whether the catalog btree rel stores its
 // name keys as cstrings (PG-built), judged from the leftmost leaf's data
 // tuples. An index whose leftmost leaf is empty reads as goopg's layout.
-func sysBtreeUsesCstringKeys(ctx *Context, rel storage.RelFileNode, lay []keyAttrLayout, rootBlk, level uint32) bool {
+func sysBtreeUsesCstringKeys(ctx *Context, rel storage.RelFileNode, lay []keyAttrLayout, rootBlk, level uint32) (bool, error) {
 	blk := rootBlk
 	for lvl := level; lvl > 0; lvl-- {
 		img, err := readSysBtreePageImage(ctx, rel, blk)
-		if err != nil || len(img.items) == 0 {
-			return false
+		if err != nil {
+			return false, err
+		}
+		if len(img.items) == 0 {
+			return false, nil
 		}
 		blk = decodeChildFromTID(img.items[0])
 	}
 	img, err := readSysBtreePageImage(ctx, rel, blk)
 	if err != nil {
-		return false
+		return false, err
 	}
 	varlena := layoutHasVarlena(lay)
 	for _, it := range img.items {
@@ -250,13 +253,13 @@ func sysBtreeUsesCstringKeys(ctx *Context, rel storage.RelFileNode, lay []keyAtt
 		if !varlena {
 			// goopg's NameData layout has only fixed-width attributes, so
 			// INDEX_VAR_MASK can only come from a cstring.
-			return tinfo&indexVarMask != 0
+			return tinfo&indexVarMask != 0, nil
 		}
 		if cs, decided := cstringLayoutOfVarlenaKey(lay, it[sysIndexTupleHoff:]); decided {
-			return cs
+			return cs, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // cstringLayoutOfVarlenaKey decides the layout of a (name, oidvector, …) key

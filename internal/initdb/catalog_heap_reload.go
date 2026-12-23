@@ -501,9 +501,15 @@ func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 				continue
 			}
 			if col.GeneratedAlways {
-				col.GeneratedExpr = executor.StoredGenerationExpr(tbl, ad.adbin)
+				col.GeneratedExpr = executor.StoredExprText(tbl, ad.adbin)
 			} else if expr, perr := rebuildAttrdefExpr(ad.adbin); perr == nil {
 				col.DefaultExpr = expr
+			} else {
+				slog.Warn("default of a column cannot be read; new rows get NULL where it is not given",
+					"relation", tbl.QualifiedName(), "column", col.Name, "err", perr)
+			}
+			if strings.HasPrefix(ad.adbin, "{") {
+				col.StoredExpr = ad.adbin
 			}
 			break
 		}
@@ -938,9 +944,13 @@ func loadCheckConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 		checks := make([]string, 0, len(crs))
 		named := make([]catalog.NamedCheckConstraint, 0, len(crs))
 		for _, cr := range crs {
+			stored := ""
+			if strings.HasPrefix(cr.expr, "{") {
+				stored, cr.expr = cr.expr, executor.StoredExprText(tbl, cr.expr)
+			}
 			checks = append(checks, cr.expr)
 			named = append(named, catalog.NamedCheckConstraint{
-				Name: cr.name, Expr: cr.expr, OID: cr.oid,
+				Name: cr.name, Expr: cr.expr, StoredExpr: stored, OID: cr.oid,
 				NoInherit: cr.noInherit, IsLocal: cr.isLocal, InhCount: cr.inhCount,
 				NotValid: cr.notValid, NotEnforced: cr.notEnforced,
 			})
@@ -1351,6 +1361,7 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 		target                   *int
 		kindChars                []byte
 		exprs                    []string
+		stored                   string
 	}
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3381, Fork: storage.MainFork}
 	cols := executor.PGStatisticExtColumnsPG18()
@@ -1377,7 +1388,11 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 			}
 			r.kindChars = parsePGCharArrayPayload([]byte(decoded[7].StringValue()))
 			if lit := decoded[8].StringValue(); lit != "" {
-				r.exprs = executor.ParseTextArrayLiteral(lit)
+				if strings.HasPrefix(lit, "({") {
+					r.stored = lit
+				} else {
+					r.exprs = executor.ParseTextArrayLiteral(lit)
+				}
 			}
 			return r, false, nil
 		})
@@ -1404,6 +1419,12 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 					}
 				}
 			}
+			if r.stored != "" {
+				var err error
+				if r.exprs, err = executor.StatisticsExprTexts(tbl, r.stored); err != nil {
+					slog.Warn("expressions of a statistics object cannot be read", "statistics", r.name, "err", err)
+				}
+			}
 		}
 		// stxkind chars → goopg kind strings ('e' is not a goopg kind).
 		var kinds []string
@@ -1412,8 +1433,15 @@ func loadStatisticsExtFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory,
 				kinds = append(kinds, k)
 			}
 		}
-		hasExpr := len(r.exprs) > 0
+		hasExpr := len(r.exprs) > 0 || r.stored != ""
 		reg.RegisterStatisticsDuringRecovery(schema, r.name, r.oid, r.relid, r.owner, kinds, columns, r.exprs, hasExpr)
+		if r.stored != "" {
+			for _, st := range cat.StatisticsObjectsForTable(r.relid) {
+				if st.OID == r.oid {
+					st.StoredExprs = r.stored
+				}
+			}
+		}
 		if r.target != nil {
 			qName := schema + "." + r.name
 			reg.SetStatisticsTarget(qName, r.target)

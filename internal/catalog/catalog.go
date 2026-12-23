@@ -432,6 +432,9 @@ type Column struct {
 	// INSERT time so logical replication preserves DEFAULT semantics across
 	// schema-extended subscribers (M0103-0007 rung 13).
 	DefaultExpr parser.Expr
+	// StoredExpr is the column's pg_attrdef.adbin if a PostgreSQL server wrote
+	// it. It is written back as long as it still means the expression above.
+	StoredExpr string
 	// MissingValue is the precomputed default value used by the heap
 	// decoder for rows that pre-date this column (storedNatts < ordinal+1).
 	// Populated by `ALTER TABLE ADD COLUMN <name> <type> DEFAULT <const>`
@@ -529,6 +532,7 @@ type Column struct {
 type NamedCheckConstraint struct {
 	Name      string // constraint name; empty for auto-named constraints
 	Expr      string // raw SQL expression (same as CheckConstraints entry)
+	StoredExpr string // conbin as a PostgreSQL server wrote it (Column.StoredExpr)
 	OID       uint32 // synthetic OID for pg_constraint virtual table
 	NoInherit bool   // PG18: CHECK NO INHERIT — not propagated to child tables
 	IsLocal   bool   // conislocal: true if locally defined (not purely inherited)
@@ -2570,6 +2574,9 @@ type Index struct {
 	// PredicateString is a pre-serialized SQL string for the WHERE predicate.
 	// Set by the executor at CREATE INDEX time. M0097-0023.
 	PredicateString string
+	// StoredExprs and StoredPredicate are pg_index.indexprs and indpred as a
+	// PostgreSQL server wrote them (Column.StoredExpr).
+	StoredExprs, StoredPredicate string
 	IncludeColumns  []string // non-key covering columns from INCLUDE (…)
 	// ColDescending / ColNullsFirst capture the per-key-column ASC/DESC + NULLS
 	// ordering, parallel to Columns. They mirror pg_index.indoption so
@@ -3937,6 +3944,8 @@ type StatisticsObject struct {
 	// to mirror ruleutils.c pg_get_statisticsobj_worker. pg_get_statisticsobjdef
 	// appends these after the simple columns. DU-002 slice 316.
 	Exprs []string
+	// StoredExprs is stxexprs as a PostgreSQL server wrote it (Column.StoredExpr).
+	StoredExprs string
 	// HasExpr reports the ON list contained an expression target. When it is set
 	// but Exprs is empty the expression could not be captured (e.g. a parse
 	// fallback), so the dump path declines to reconstruct the object. DU-002
