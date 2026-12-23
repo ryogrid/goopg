@@ -244,6 +244,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-24 Ownership is not checked for DDL: any role can `ALTER TABLE ... OWNER TO` itself, add columns, create indexes, lock tables, replace views of other roles. Matrix of statement x object kind against PG 18.3
 - [ ] P16-25 Role statements: options are searched in the statement text, literals included (`PASSWORD 'a superuser b'` makes a superuser; with P16-24); `IN ROLE` is ignored; a CREATEROLE user gets no ADMIN OPTION on the roles it creates; CREATE/ALTER ROLE survive ROLLBACK
 - [ ] P16-28 `SELECT t.*, generate_series(1,2) FROM t` returns the row as one column; `GROUP BY 1, 2` with a star in the list is refused ("position 1 is not in select list")
+- [ ] P16-29 A superuser's UPDATE, DELETE or MERGE on `pg_proc` or `pg_constraint` fails with XX001 "could not read tuple (0,1)", even with WHERE false; row locks on joined system views are accepted (0A000), and MERGE into `pg_settings`
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
