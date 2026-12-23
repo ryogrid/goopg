@@ -198,7 +198,7 @@ func typedDatumLiteral(pos int, d Datum, t catalog.Type) parser.Expr {
 		}
 		lit = parser.NewStringConst(pos, strconv.FormatInt(d.Int, 10))
 	default:
-		lit = parser.NewStringConst(pos, d.Format())
+		lit = parser.NewStringConst(pos, literalText(t, d))
 	}
 	if untyped {
 		return lit

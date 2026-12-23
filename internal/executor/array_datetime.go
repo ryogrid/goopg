@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/goopg/goopg/internal/optimizer"
 )
 
 // goopg carries an array value as its text form, so array_in's work for date and
@@ -185,15 +184,4 @@ func normalizeDatetimeArray(text, elem string, pos int, ctx *Context) (string, e
 		return malformed()
 	}
 	return out.String(), nil
-}
-
-// normalizeConstructedDatetimeArray applies array_in's rule to ARRAY[...] when its
-// element type is a date or time type, so an untyped element takes that type too.
-func normalizeConstructedDatetimeArray(x *optimizer.FuncCall, text string, ctx *Context) (string, error) {
-	t := optimizer.ExprType(x)
-	elem, ok := datetimeElemName(strings.TrimSuffix(strings.ToLower(t.Name), "[]"))
-	if !ok {
-		return text, nil
-	}
-	return normalizeDatetimeArray(text, elem, x.Pos(), ctx)
 }

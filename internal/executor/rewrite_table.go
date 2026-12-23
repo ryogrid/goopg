@@ -787,7 +787,7 @@ func (o *ddlOp) mergeMatView(tbl *catalog.Table, plan optimizer.Node, uniqueCols
 		if wanted[k] > 0 && !rowHasNull(row) {
 			return &ExecError{Code: "21000",
 				Message: fmt.Sprintf("new data for materialized view %q contains duplicate rows without any null columns", tbl.Name),
-				Detail:  "Row: " + recordText(row)}
+				Detail:  "Row: " + rowToCompositeText(ctx, tbl.Columns, row)}
 		}
 		wanted[k]++
 		return writeHeapRow(ctx, work, tbl.Columns, row)

@@ -16,6 +16,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
@@ -432,23 +433,7 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 	cf := make([]catalog.CompositeField, len(schema))
 	for i, sc := range schema {
 		if i < len(row) && !row[i].IsNull() {
-			d := row[i]
-			// A regclass-typed field must flatten to its resolved relation
-			// name, not the bare catalog OID — this composite text is the
-			// ONLY representation `fk.field` dot-access re-derives its value
-			// from (lowerPLpgSQLExpr's *parser.ColumnRef composite-field
-			// branch), and it recovers types purely by sniffing whether the
-			// substring parses as an integer. Left unresolved, any regclass
-			// OID collapses to a bare IntegerConst on read, breaking both
-			// `fk.field::text` and RAISE '%' formatting (surfaced by
-			// pg_get_catalog_foreign_keys()'s fktable/pktable columns).
-			// M0134-0146.
-			if strings.EqualFold(sc.Type.Name, "regclass") && d.Kind == KindInt && ctx != nil && ctx.Catalog != nil {
-				connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-				parts[i] = recordOutField(regclassOIDToName(ctx, connDBOid, uint32(d.Int)))
-			} else {
-				parts[i] = recordFieldText(d)
-			}
+			parts[i] = recordFieldQuote(fieldText(ctx, sc.Type, row[i]))
 		}
 		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: sc.Type.Name}
 	}
@@ -1149,7 +1134,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// type make the result a record of the final row's columns
 			// (M0146-0165).
 			if routineOutParamCount(r) > 1 || len(row) > 1 && !strings.EqualFold(r.ReturnType.Name, "record") {
-				out = NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)))
+				out = NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row))
 			}
 			if _, nextErr2 := op.Next(); nextErr2 != EOF {
 				if nextErr2 != nil {
@@ -1406,7 +1391,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			// Several output parameters (OUT, INOUT or RETURNS TABLE columns):
 			// each row is a record of them (M0146-0165).
 			if nOut > 1 {
-				out = append(out, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
+				out = append(out, NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row)))
 				continue
 			}
 			coerced, err := coerceDatumToType(ctx, row[0], retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
@@ -1510,7 +1495,7 @@ func plpgsqlOutParamResult(ctx *Context, r *catalog.Routine, frame *plpgsqlFrame
 	if len(vals) == 1 {
 		return vals[0]
 	}
-	return NewStringDatum(recordText(regFieldsAsNames(ctx, routineOutTypeNames(r), vals)))
+	return NewStringDatum(recordOf(ctx, routineOutTypes(r), vals))
 }
 
 func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos int) ([]Datum, error) {
@@ -1795,10 +1780,6 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(),
 					Message: fmt.Sprintf("\"%s.%s\" is not a known variable", varName, fieldSpec)}
 			}
-			v, err := evalPLpgSQLExpr(s.Value, frame, ctx)
-			if err != nil {
-				return Datum{}, flowNone, err
-			}
 			fields := frame.compositeVarFields[varName]
 			fieldIdx := -1
 			for i, f := range fields {
@@ -1810,12 +1791,17 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if fieldIdx < 0 {
 				return Datum{}, flowNone, &ExecError{Code: "42703", Message: fmt.Sprintf("record %q has no field %q", varName, fieldSpec)}
 			}
-			if typ := declaredFieldType(fields[fieldIdx]); typ.Name != "" && typ.Name != "unknown" {
+			typ := declaredFieldType(fields[fieldIdx])
+			v, err := evalPLpgSQLAssigned(s.Value, typ, frame, ctx)
+			if err != nil {
+				return Datum{}, flowNone, err
+			}
+			if typ.Name != "" && typ.Name != "unknown" {
 				if v, err = plpgsqlAssignCoerce(v, typ, 0, "field "+fieldSpec, ctx); err != nil {
 					return Datum{}, flowNone, err
 				}
 			}
-			whole, err := updateCompositeField(frame.values[idx], fieldIdx, len(fields), v)
+			whole, err := updateCompositeField(frame.values[idx], fieldIdx, len(fields), fieldText(ctx, typ, v), v.IsNull())
 			if err != nil {
 				return Datum{}, flowNone, err
 			}
@@ -1879,7 +1865,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, &ExecError{Code: "2202E", Pos: s.Pos(), Message: "array subscript out of range"}
 		}
 		// Evaluate new value.
-		newVal, err := evalPLpgSQLExpr(s.Value, frame, ctx)
+		elem := elemType(frame.types[idx])
+		newVal, err := evalPLpgSQLAssigned(s.Value, elem, frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -1887,7 +1874,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		arrD := frame.values[idx]
 		var elems []string
 		if !arrD.IsNull() {
-			elems = parseTextArray(arrD.StringValue())
+			elems = quotedArrayElems(arrD.StringValue(), elem.Name)
 		}
 		// PG caps an array at MaxArraySize elements (array.h:
 		// MaxAllocSize / sizeof(Datum)) and raises 54000 when an
@@ -1904,11 +1891,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			elems = append(elems, "NULL")
 		}
 		// Replace element at 1-based index.
-		elems[sub-1] = newVal.Format()
 		if newVal.IsNull() {
 			elems[sub-1] = "NULL"
+		} else {
+			elems[sub-1] = quoteArrayTextElem(fieldText(ctx, elem, newVal))
 		}
-		arrD, _, err = coerceDomains(ctx, NewStringDatum("{"+strings.Join(elems, ",")+"}"), frame.types[idx], false, 0)
+		arrD, _, err = coerceDomains(ctx, NewStringDatum("{"+strings.Join(elems, string(array.ElemDelim(elem.Name)))+"}"), frame.types[idx], false, 0)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2187,7 +2175,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, &ExecError{Code: "42804", Pos: s.Pos(),
 				Message: "RETURN cannot have a parameter in function with OUT parameters"}
 		}
-		v, err := evalPLpgSQLExpr(s.Expr, frame, ctx)
+		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2212,7 +2200,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			return Datum{}, flowNone, nil
 		}
-		v, err := evalPLpgSQLExpr(s.Expr, frame, ctx)
+		v, err := evalPLpgSQLAssigned(s.Expr, r.ReturnType, frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2280,21 +2268,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				}
 				frame.returnNextRows = append(frame.returnNextRows, v)
 			} else if len(row) > 1 {
-				// Pack multi-column row as PostgreSQL composite text (v1,v2,...).
-				// Use datumForCompositeText for correct integer/bool/etc. formatting.
-				row = regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)
-				var buf strings.Builder
-				buf.WriteByte('(')
-				for i, d := range row {
-					if i > 0 {
-						buf.WriteByte(',')
-					}
-					if !d.IsNull() {
-						buf.WriteString(datumForCompositeText(d))
-					}
-				}
-				buf.WriteByte(')')
-				v, _, rerr := coerceDomains(ctx, NewStringDatum(buf.String()), r.ReturnType, false, 0)
+				// The row is a record.
+				v, _, rerr := coerceDomains(ctx, NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row)), r.ReturnType, false, 0)
 				if rerr != nil {
 					op.Close()
 					return Datum{}, flowNone, rerr
@@ -2963,17 +2938,24 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 	return row[0], nil
 }
 
-// evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A reg* value,
-// which is an OID here, becomes a name in a string variable.
+// evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A cast that
+// depends on the type of the value, which plpgsqlAssignCoerce does not know, is
+// done here: to text, and between date and time types.
 func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
 	v, err := evalPLpgSQLExpr(e, frame, ctx)
-	if err != nil || v.Kind != KindInt || typ.IsArray || !isTextTypeName(typ.Name) {
+	toText := isTextTypeName(typ.Name)
+	if err != nil || v.IsNull() || v.Kind == KindString || typ.IsArray || !toText && v.Kind != KindTime {
 		return v, err
 	}
 	if pe, lerr := lowerPLpgSQLExpr(e, frame); lerr == nil {
-		if from := optimizer.ExprType(pe); !from.IsArray && isRegIdentifierTypeName(from.Name) {
-			return NewStringDatum(RegOutSession(ctx, from.Name, uint32(v.Int))), nil
+		if !toText {
+			from := optimizer.ExprType(pe).Name
+			if _, ok := datetimeElemName(strings.ToLower(from)); !ok || strings.EqualFold(from, typ.Name) {
+				return v, nil
+			}
+			return evalCastTyped(v, typ.Name, from, 0, ctx)
 		}
+		return NewStringDatum(castText(ctx, optimizer.ExprType(pe), v)), nil
 	}
 	return v, nil
 }
@@ -4091,9 +4073,18 @@ func datumToSQLLiteral(d Datum) string {
 		s := strings.ReplaceAll(d.StringValue(), "'", "''")
 		return "'" + s + "'"
 	default:
-		s := strings.ReplaceAll(d.Format(), "'", "''")
+		s := strings.ReplaceAll(literalText(catalog.Type{}, d), "'", "''")
 		return "'" + s + "'"
 	}
+}
+
+// literalText is a value spelled so that its input function reads it under all
+// settings of the session.
+func literalText(t catalog.Type, d Datum) string {
+	if d.Kind == KindTime || d.Kind == KindBytes {
+		return outputTextStyled(nil, t, d, &CanonicalOutputStyle)
+	}
+	return d.Format()
 }
 
 // typedSQLLiteral is datumToSQLLiteral with the type of the variable, which
@@ -4101,6 +4092,9 @@ func datumToSQLLiteral(d Datum) string {
 // their own stay bare.
 func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
 	lit := datumToSQLLiteral(d)
+	if d.Kind == KindTime {
+		lit = "'" + literalText(t, d) + "'"
+	}
 	name, isArray := strings.CutSuffix(t.Name, "[]")
 	isArray = isArray || t.IsArray
 	builtin := parsefunc.BuiltinTypeName(name)
@@ -4141,19 +4135,6 @@ func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
 // literal. Format argument substitution (replacing `%` with actual values)
 // is not yet implemented — the format-template text is returned as-is.
 // M0096-0012.
-// isRegtypeExpr reports whether e is a pg_typeof(...) call or a ::regtype
-// cast — the two ways a plpgsql expression evaluates to a regtype-typed
-// Datum (a KindInt pg_type OID, per M0122-0005) rather than display text.
-func isRegtypeExpr(e optimizer.Expr) bool {
-	switch x := e.(type) {
-	case *optimizer.FuncCall:
-		return strings.EqualFold(x.Name, "pg_typeof")
-	case *optimizer.CastExpr:
-		return strings.EqualFold(x.TargetType, "regtype")
-	}
-	return false
-}
-
 // evalRaiseMsg evaluates a RAISE statement's message field in the plpgsql context.
 // Handles format args: `'fmt %', arg1, arg2` → evaluates each arg, substitutes
 // left-to-right into format (one % per arg; %% → literal %). M0097-0003.
@@ -4279,24 +4260,10 @@ func evalRaiseMsg(rawMsg string, frame *plpgsqlFrame, ctx *Context) (string, err
 // raiseDatumText renders a RAISE argument / USING option value as text
 // (convert_value_to_string).
 func raiseDatumText(val Datum, lowered optimizer.Expr, ctx *Context) string {
-	if val.Kind == KindInt && isRegtypeExpr(lowered) {
-		// pg_typeof(x) / x::regtype evaluate to a KindInt Datum holding the
-		// type's pg_type OID (M0122-0005): render the type name, as the
-		// wire-output layer does for a plain SELECT.
-		var cat catalog.Catalog
-		if ctx != nil {
-			cat = ctx.Catalog
-		}
-		return RegtypeName(cat, uint32(val.Int), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) })
+	if lowered == nil {
+		return OutputText(ctx, catalog.Type{}, val)
 	}
-	if val.Kind == KindInt && lowered != nil && ctx != nil {
-		if t := optimizer.ExprType(lowered); !t.IsArray && isRegIdentifierTypeName(t.Name) {
-			return RegOutSession(ctx, t.Name, uint32(val.Int))
-		}
-	}
-	// DATE/TIMESTAMP/TIMESTAMPTZ render per the session's datestyle
-	// (formatDatumDateStyle falls back to Format() for other kinds).
-	return formatDatumDateStyle(val, ctx)
+	return exprText(ctx, lowered, val)
 }
 
 // raiseOptionError is a RAISE runtime error (exec_stmt_raise).
@@ -4749,7 +4716,7 @@ func rowToCompositeText(ctx *Context, cols []catalog.Column, row Row) string {
 	parts := make([]string, min(len(row), len(cols)))
 	for i := range parts {
 		if !row[i].IsNull() {
-			parts[i] = recordFieldQuote(sessionFieldText(ctx, cols[i].Type, row[i]))
+			parts[i] = recordFieldQuote(fieldText(ctx, cols[i].Type, row[i]))
 		}
 	}
 	return "(" + strings.Join(parts, ",") + ")"
@@ -4772,7 +4739,7 @@ func extractCompositeField(s string, idx int) (string, bool) {
 // updateCompositeField returns a new composite literal Datum where the field
 // at fieldIdx (0-based) has been replaced by newVal.  If current is NULL the
 // other fields are initialised to empty (NULL).
-func updateCompositeField(current Datum, fieldIdx, nFields int, newVal Datum) (Datum, error) {
+func updateCompositeField(current Datum, fieldIdx, nFields int, newVal string, null bool) (Datum, error) {
 	parts := make([]string, nFields)
 	if !current.IsNull() {
 		vals, nulls, err := parseRecordText(current.StringValue())
@@ -4786,8 +4753,8 @@ func updateCompositeField(current Datum, fieldIdx, nFields int, newVal Datum) (D
 		}
 	}
 	parts[fieldIdx] = ""
-	if !newVal.IsNull() {
-		parts[fieldIdx] = recordFieldText(newVal)
+	if !null {
+		parts[fieldIdx] = recordFieldQuote(newVal)
 	}
 	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
 }

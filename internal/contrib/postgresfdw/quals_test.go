@@ -153,7 +153,7 @@ func TestSessionSettings(t *testing.T) {
 		}
 	}
 	settings["intervalstyle"] = "sql_standard"
-	if got, _, _ := f.remoteWhere(t, f.scope, "iv = '-1 2:03:04'", &Params{}); got != "-" {
+	if got, _, _ := f.remoteWhere(t, f.scope, "iv = '-1 2:03:04'", &Params{}); got != "((iv = '-1 days -02:03:04'))" {
 		t.Error(got)
 	}
 }

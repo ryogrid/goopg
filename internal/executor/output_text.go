@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -246,11 +247,86 @@ func appendByDatum(dst []byte, d Datum, ctx *Context) []byte {
 // or from RowOutput.
 func OutputText(ctx *Context, typ catalog.Type, d Datum) string {
 	f := outputFuncFor(ctx, typ)
-	if f.kind == outputPlain && d.Kind == KindString {
-		return d.StringValue()
+	if f.kind == outputPlain {
+		switch d.Kind {
+		case KindString:
+			return d.StringValue()
+		case KindTime, KindInterval, KindBytes:
+		default:
+			return string(d.AppendValueText(nil))
+		}
 	}
 	st := outputStyleFor(ctx, f.needs)
 	return string(f.append(nil, d, &st, ctx))
+}
+
+// exprText is OutputText for the value of an expression.
+func exprText(ctx *Context, e optimizer.Expr, d Datum) string {
+	t, ok := optimizer.ExprResultType(e)
+	if !ok {
+		t = optimizer.ExprType(e)
+	}
+	return OutputText(ctx, t, d)
+}
+
+// castText is the cast of a value to text. It is not the output function for bool
+// (booltext) and char(n) (rtrim1).
+func castText(ctx *Context, typ catalog.Type, d Datum) string {
+	switch f := outputFuncFor(ctx, typ); {
+	case d.Kind == KindBool:
+		return strconv.FormatBool(d.BoolValue())
+	case f.kind == outputBpchar && d.Kind == KindString:
+		return bcTrimRight(d.StringValue())
+	}
+	return OutputText(ctx, typ, d)
+}
+
+// castNeedsType reports a type whose cast to text cannot be done from the Datum alone.
+func castNeedsType(ctx *Context, typ catalog.Type) bool {
+	f := outputFuncFor(ctx, typ)
+	return f.kind != outputPlain && f.kind != outputByDatum && f.kind != outputBpchar
+}
+
+// fieldText is the text of a value within an array or a record.
+func fieldText(ctx *Context, typ catalog.Type, d Datum) string {
+	if d.Kind == KindString && !typ.IsArray {
+		switch strings.ToLower(typ.Name) {
+		case "date", "timestamp", "timestamptz": // a literal
+			if v, err := inputOfText(ctx, typ, d); err == nil {
+				d = v
+			}
+		}
+	}
+	return OutputText(ctx, typ, d)
+}
+
+// elemType is the element type of an array type.
+func elemType(t catalog.Type) catalog.Type {
+	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args}
+}
+
+// recordOf is record_out: the text of a row whose fields have the given types.
+func recordOf(ctx *Context, types []catalog.Type, row Row) string {
+	parts := make([]string, len(row))
+	for i, d := range row {
+		if d.IsNull() {
+			continue
+		}
+		var t catalog.Type
+		if i < len(types) {
+			t = types[i]
+		}
+		parts[i] = recordFieldQuote(fieldText(ctx, t, d))
+	}
+	return "(" + strings.Join(parts, ",") + ")"
+}
+
+func schemaTypes(sch optimizer.Schema) []catalog.Type {
+	out := make([]catalog.Type, len(sch))
+	for i, c := range sch {
+		out[i] = c.Type
+	}
+	return out
 }
 
 // outputTextStyled is OutputText under a given style.

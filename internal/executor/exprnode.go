@@ -222,11 +222,8 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		return idx
 
 	case *optimizer.BinaryOp:
-		// `||` with a reg*-typed operand renders that operand through its
-		// output function (regArgText) on the interpreted twin; the compiled
-		// payload has no bit left to carry it, so it keeps the adapter.
-		// M0149-0001h1a33.
-		if t.Op == parser.OpConcat && (isRegTypedExpr(t.Left) || isRegTypedExpr(t.Right)) {
+		// The compiled payload has no room for the types of the operands.
+		if t.Op == parser.OpConcat && concatNeedsTypes(ctx, t) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx

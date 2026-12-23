@@ -33,6 +33,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
@@ -789,10 +790,8 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// exprnode.go's ExprBinaryOp arm. Both then apply the same helpers.
 		lbp, rbp := declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right)
 		if x.Op == parser.OpConcat {
-			// anytextcat / textanycat call the non-text operand's output
-			// function: a reg* operand contributes its name. The compiled
-			// twin sends this shape here (exprnode.go). M0149-0001h1a33.
-			left, right = regArgText(x.Left, left, ctx), regArgText(x.Right, right, ctx)
+			// The compiled twin sends the types this is about here (exprnode.go).
+			left, right = concatOperands(ctx, x, left, right)
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
@@ -12779,10 +12778,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if len(dimElems) > 0 {
 				n, _ = strconv.ParseInt(dimElems[0], 10, 64)
 			}
-			valStr := val.Format()
-			if val.IsNull() {
-				valStr = "NULL"
-			}
+			valStr := quoteArrayTextElem(fieldText(ctx, optimizer.ExprType(x.Args[0]), val))
 			elems := make([]string, n)
 			for i := range elems {
 				elems[i] = valStr
@@ -12795,17 +12791,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// array_construct(e1, e2, ...) → text representation of array {v1,v2,...}
 		// Used to evaluate ARRAY[e1, e2, ...] constructors. M0097-0042.
 		var sb strings.Builder
+		elem := elemType(optimizer.ExprType(x))
 		sb.WriteByte('{')
-		hasDatetime := false
 		for i, arg := range x.Args {
 			if i > 0 {
-				sb.WriteByte(',')
+				sb.WriteByte(array.ElemDelim(elem.Name))
 			}
 			v, err := evalExprSlot(arg, slot, ctx)
 			if err != nil {
 				return NullDatum, err
 			}
-			hasDatetime = hasDatetime || v.Kind == KindTime || v.Kind == KindInterval
 			switch {
 			case v.IsNull():
 				sb.WriteString("NULL")
@@ -12814,21 +12809,19 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// `{…}` text, never quoted.
 				sb.WriteString(v.Format())
 			default:
-				// M0146-0045: array_out's element quoting — an empty
-				// string, `NULL` (any case), or any of `{}",\` and
-				// whitespace is double-quoted with `"` and `\` escaped,
-				// so the text re-reads as the same elements.
-				sb.WriteString(quoteArrayTextElem(formatDatumDateStyle(v, ctx)))
+				if name, ok := datetimeElemName(elem.Name); ok {
+					// An untyped element and one of another date or time type take
+					// the type of the array.
+					if src := optimizer.ExprType(arg).Name; !strings.EqualFold(src, name) {
+						if v, err = evalCastTyped(v, name, src, arg.Pos(), ctx); err != nil {
+							return NullDatum, err
+						}
+					}
+				}
+				sb.WriteString(quoteArrayTextElem(fieldText(ctx, elem, v)))
 			}
 		}
 		sb.WriteByte('}')
-		if hasDatetime {
-			text, err := normalizeConstructedDatetimeArray(x, sb.String(), ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			return NewStringDatum(text), nil
-		}
 		return NewStringDatum(sb.String()), nil
 
 	case "row":
@@ -12842,7 +12835,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			if !v.IsNull() {
-				parts[i] = recordFieldQuote(sessionFieldText(ctx, optimizer.ExprType(arg), v))
+				parts[i] = recordFieldQuote(fieldText(ctx, optimizer.ExprType(arg), v))
 			}
 		}
 		return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
@@ -13919,15 +13912,15 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				useNullStr = true
 			}
 		}
-		elems := parseTextArray(arrDatum.StringValue())
+		arrType := optimizer.ExprType(x.Args[0])
 		var parts []string
-		for _, el := range elems {
-			if el == "NULL" {
+		for _, el := range parseTextArrayElemsDelim(OutputText(ctx, arrType, arrDatum), array.ElemDelim(elemType(arrType).Name)) {
+			if !el.Quoted && strings.EqualFold(el.Text, "NULL") {
 				if useNullStr {
 					parts = append(parts, nullStr)
 				}
 			} else {
-				parts = append(parts, el)
+				parts = append(parts, el.Text)
 			}
 		}
 		return NewStringDatum(strings.Join(parts, sep)), nil
@@ -15216,10 +15209,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err != nil || v.IsNull() {
 				return NullDatum, err
 			}
-			elems := parseTextArray(v.StringValue())
 			var buf strings.Builder
-			for _, e := range elems {
-				buf.WriteString(e)
+			for _, e := range parseTextArrayElemsDelim(exprText(ctx, x.Args[0], v), ',') {
+				if e.Quoted || !strings.EqualFold(e.Text, "NULL") {
+					buf.WriteString(e.Text)
+				}
 			}
 			return NewStringDatum(buf.String()), nil
 		}
@@ -15232,8 +15226,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if v.IsNull() {
 				continue
 			}
-			v = regArgText(arg, v, ctx)
-			buf.WriteString(v.Format())
+			buf.WriteString(exprText(ctx, arg, v))
 		}
 		return NewStringDatum(buf.String()), nil
 	case "concat_ws":
@@ -15259,10 +15252,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 						Message: "VARIADIC argument must be an array",
 						Pos:     x.Pos()}
 				}
-				elems := parseTextArray(sv)
 				var parts []string
-				for _, e := range elems {
-					parts = append(parts, e)
+				for _, e := range parseTextArrayElemsDelim(exprText(ctx, x.Args[1], arrVal), ',') {
+					if e.Quoted || !strings.EqualFold(e.Text, "NULL") {
+						parts = append(parts, e.Text)
+					}
 				}
 				return NewStringDatum(strings.Join(parts, sep)), nil
 			}
@@ -15276,8 +15270,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if v.IsNull() {
 					continue
 				}
-				v = regArgText(arg, v, ctx)
-				parts = append(parts, v.Format())
+				parts = append(parts, exprText(ctx, arg, v))
 			}
 			return NewStringDatum(strings.Join(parts, sep)), nil
 		}
@@ -15395,8 +15388,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if s.IsNull() {
 				return NewStringDatum("NULL"), nil
 			}
-			s = coerceBpcharArgDatum(x.Args[0], s)
-			return NewStringDatum(pgQuoteLiteral(s.StringValue())), nil
+			return NewStringDatum(pgQuoteLiteral(castText(ctx, optimizer.ExprType(x.Args[0]), s))), nil
 		}
 	case "quote_ident":
 		if len(x.Args) == 1 {
@@ -15635,7 +15627,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if e != nil {
 						return Datum{}, e
 					}
-					args = append(args, regArgText(a, v, ctx))
+					if !v.IsNull() && v.Kind != KindInt { // an integer can be a width
+						v = NewStringDatum(exprText(ctx, a, v))
+					} else {
+						v = regArgText(a, v, ctx)
+					}
+					args = append(args, v)
 				}
 			}
 
@@ -16489,18 +16486,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil {
 				return NullDatum, cmp.Or(e1, e2)
 			}
-			var elems []string
-			if !arrD.IsNull() {
-				elems = parseTextArray(arrD.StringValue())
-			}
-			var elemStr string
-			if elemD.IsNull() {
-				elemStr = "NULL"
-			} else {
-				elemStr = elemD.Format()
-			}
-			elems = append(elems, elemStr)
-			return NewStringDatum(formatTextArray(elems)), nil
+			return evalArrayConcat(arrD, concatElement(ctx, x.Args[0], x.Args[1], elemD), concatArrayAppend, ctx)
 		}
 
 	case "array_prepend":
@@ -16511,18 +16497,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil {
 				return NullDatum, cmp.Or(e1, e2)
 			}
-			var elems []string
-			if !arrD.IsNull() {
-				elems = parseTextArray(arrD.StringValue())
-			}
-			var elemStr string
-			if elemD.IsNull() {
-				elemStr = "NULL"
-			} else {
-				elemStr = elemD.Format()
-			}
-			elems = append([]string{elemStr}, elems...)
-			return NewStringDatum(formatTextArray(elems)), nil
+			return evalArrayConcat(concatElement(ctx, x.Args[1], x.Args[0], elemD), arrD, concatArrayPrepend, ctx)
 		}
 
 	case "array_cat":
@@ -16571,7 +16546,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			target := "NULL"
 			if !elemD.IsNull() {
-				target = elemD.Format()
+				target = fieldText(ctx, optimizer.ExprType(x.Args[1]), elemD)
 			}
 			src := parseTextArray(arrD.StringValue())
 			out := make([]string, 0, len(src))
@@ -20942,19 +20917,18 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 		}
 		return NewStringDatum(digits), nil
 	}
-	// money → a text type is the type's output function, cash_out
-	// ("$12.34"), not the scale-2 numeric goopg carries the value as.
-	// M0149-0001k5.
 	// bit → int4 / int8 (bittoint4 / bittoint8); no bit → int2 and no
 	// bit varying → integer cast. M0149-0001h1a1.
 	if d, ok, err := bitStringCast(v, x.SourceType, castTargetType, x.Pos()); ok {
 		return d, err
 	}
-	if isMoneyTypeName(x.SourceType) && !v.IsNull() {
-		switch strings.ToLower(castTargetType) {
-		case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
-			return evalCastTyped(NewStringDatum(MoneyTextConv(v, moneyConvFromCtx(ctx))), castTargetType, "text", x.Pos(), ctx)
+	if !v.IsNull() && isStringTargetType(castTargetType) && castNeedsType(ctx, catalog.Type{Name: x.SourceType}) {
+		v = NewStringDatum(castText(ctx, optimizer.ExprType(x.Operand), v))
+		result, err := evalCastTyped(v, castTargetType, "text", x.Pos(), ctx)
+		if err != nil || x.Typmod == 0 {
+			return result, err
 		}
+		v = result
 	}
 	// A failing literal is reported at the literal, as PG does when it
 	// coerces the constant at parse time.
@@ -22014,33 +21988,6 @@ func recordFieldQuote(s string) string {
 	return b.String()
 }
 
-// sessionFieldText is the output function of a record's field under the settings
-// of the session.
-func sessionFieldText(ctx *Context, typ catalog.Type, d Datum) string {
-	if ctx == nil || typ.IsArray {
-		return string(d.AppendValueText(nil))
-	}
-	switch d.Kind {
-	case KindInt:
-		if isRegIdentifierTypeName(typ.Name) {
-			return RegOutSession(ctx, typ.Name, uint32(d.Int))
-		}
-	case KindTime:
-		return formatDatumDateStyle(d, ctx)
-	case KindBytes:
-		return detailValueText(ctx, typ, d)
-	case KindString:
-		if typ.Name == "char" || typ.Name == "bpchar" {
-			return catalog.PadBpchar(typ, d.StringValue())
-		}
-		switch strings.ToLower(typ.Name) {
-		case "date", "timestamp", "timestamptz":
-			return detailValueText(ctx, typ, d) // a literal
-		}
-	}
-	return string(d.AppendValueText(nil))
-}
-
 // recordText renders fields as a record's text form "(f1,f2,…)"; a NULL
 // field is empty.
 func recordText(fields []Datum) string {
@@ -22085,7 +22032,7 @@ func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, erro
 		}
 		allNull = false
 		if i < len(x.Types) {
-			parts[i] = recordFieldQuote(sessionFieldText(ctx, x.Types[i], d))
+			parts[i] = recordFieldQuote(fieldText(ctx, x.Types[i], d))
 		} else {
 			parts[i] = recordFieldText(d)
 		}

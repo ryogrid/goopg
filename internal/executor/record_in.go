@@ -65,7 +65,7 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 			return "", err
 		}
 		if !d.IsNull() {
-			parts[i] = recordFieldText(d)
+			parts[i] = recordFieldQuote(fieldText(ctx, fields[i].Type, d))
 		}
 	}
 	return "(" + strings.Join(parts, ",") + ")", nil
@@ -201,7 +201,7 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 			b.WriteString("NULL")
 			continue
 		}
-		b.WriteString(quoteArrayTextElem(string(d.AppendValueText(nil))))
+		b.WriteString(quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elemType}, d)))
 	}
 	b.WriteByte('}')
 	return b.String(), nil
@@ -268,13 +268,7 @@ func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context
 	elemType, _ := strings.CutSuffix(x.ReturnType, "[]")
 	var elems []string
 	if !arr.IsNull() {
-		for _, e := range parseTextArrayElemsDelim(arr.StringValue(), array.ElemDelim(elemType)) {
-			if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
-				elems = append(elems, "NULL")
-			} else {
-				elems = append(elems, quoteArrayTextElem(e.Text))
-			}
-		}
+		elems = quotedArrayElems(arr.StringValue(), elemType)
 	}
 	const maxArraySize = 134217727
 	i := subD.Int
@@ -299,8 +293,22 @@ func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context
 		if err != nil {
 			return NullDatum, err
 		}
-		elems[i-1] = quoteArrayTextElem(string(d.AppendValueText(nil)))
+		elems[i-1] = quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elemType}, d))
 	}
 	delim := string(array.ElemDelim(elemType))
 	return NewStringDatum("{" + strings.Join(elems, delim) + "}"), nil
+}
+
+// quotedArrayElems splits the text of an array into the texts of its elements,
+// quoted as they are in the array.
+func quotedArrayElems(text, elemType string) []string {
+	var elems []string
+	for _, e := range parseTextArrayElemsDelim(text, array.ElemDelim(elemType)) {
+		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+			elems = append(elems, "NULL")
+		} else {
+			elems = append(elems, quoteArrayTextElem(e.Text))
+		}
+	}
+	return elems
 }

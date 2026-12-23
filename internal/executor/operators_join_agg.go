@@ -4740,10 +4740,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				return derr
 			}
 			if !dv.IsNull() {
-				delim = formatDatumDateStyle(dv, o.ctx)
+				delim = exprText(o.ctx, call.Arg2, dv)
 			}
 		}
-		sv := formatDatumDateStyle(arg, o.ctx)
+		sv := OutputText(o.ctx, call.InputType, arg)
 		// With the aggregate's own ORDER BY, concatenation must wait for the
 		// sort (M0125-0019) — see the strElems comment on aggRuntime.
 		if len(call.OrderBy) > 0 {
@@ -4800,7 +4800,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.arrayShape = shape
 			elemStr = text
 		} else if !isNull {
-			elemStr = formatDatumDateStyle(arg, o.ctx)
+			elemStr = fieldText(o.ctx, call.InputType, arg)
 		}
 		st.arrayElems = append(st.arrayElems, elemStr)
 		st.arrayElemNull = append(st.arrayElemNull, isNull)
@@ -4878,20 +4878,20 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// For variadic aggregates, bundle all input args into a single array
 				// (the sfunc expects state + VARIADIC anyarray). M0097-0117.
 				var elems []string
-				elems = append(elems, formatDatumDateStyle(arg, o.ctx))
+				elems = append(elems, fieldText(o.ctx, call.InputType, arg))
 				if call.Arg2 != nil {
 					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
 					if a2err != nil {
 						return a2err
 					}
-					elems = append(elems, formatDatumDateStyle(a2, o.ctx))
+					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(call.Arg2), a2))
 				}
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
 					if everr != nil {
 						return everr
 					}
-					elems = append(elems, formatDatumDateStyle(ev, o.ctx))
+					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(ea), ev))
 				}
 				sfuncArgs = append(sfuncArgs, NewStringDatum(formatTextArray(elems)))
 			} else {
@@ -5909,13 +5909,8 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			}
 			out = b.String()
 		}
-		// Bytea mode: st.boolResult=true means out holds the RAW concatenated
-		// bytes (accumAgg no longer hex-encodes them early — M0134-0001 S12),
-		// rendered here through the SAME dispatch the scalar cast-to-text and
-		// wire renderers use, so `string_agg` over bytea honors `bytea_output`
-		// exactly like every other bytea-to-text site (Hard-won Rule #2).
-		if st.boolResult {
-			return NewStringDatum(byteaOutMode([]byte(out), byteaOutputModeFromCtx(o.ctx)))
+		if st.boolResult { // string_agg(bytea, bytea)
+			return NewBytesDatum([]byte(out))
 		}
 		return NewStringDatum(out)
 	case "array_agg":
@@ -6843,7 +6838,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 					if d.IsNull() {
 						result2D[r][c] = "NULL"
 					} else {
-						result2D[r][c] = formatDatumDateStyle(d, ctx)
+						result2D[r][c] = fieldText(ctx, call.WithinGroupKeyType, d)
 					}
 				}
 			}
@@ -6864,7 +6859,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if d.IsNull() {
 					results[i] = "NULL"
 				} else {
-					results[i] = formatDatumDateStyle(d, ctx)
+					results[i] = fieldText(ctx, call.WithinGroupKeyType, d)
 				}
 			}
 			return NewStringDatum(formatTextArray(results))
