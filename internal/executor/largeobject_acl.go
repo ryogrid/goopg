@@ -238,7 +238,7 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 		if role != owner && !im.HasPrivsOfRole(role, owner) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("must be owner of large object %d", loid)}
 		}
-		if role != newOwner && !im.HasPrivsOfRole(role, newOwner) {
+		if !im.MemberCanSetRole(role, newOwner) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("must be able to SET ROLE \"%s\"", im.RoleNameForOID(newOwner))}
 		}
 	}

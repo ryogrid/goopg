@@ -53,6 +53,7 @@ func TestCreateViewStampsCreatingRoleAsOwner(t *testing.T) {
 	if err := runDDL(t, ctx, "CREATE TABLE ownersrc (a int)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE VIEW vowner AS SELECT a FROM ownersrc"); err != nil {
 		t.Fatalf("CREATE VIEW: %v", err)
@@ -100,6 +101,7 @@ func TestViewOwnerPrivilegeGrantsThroughView(t *testing.T) {
 	}
 	// alice owns the view and holds her own SELECT grant on the base table;
 	// bob (the querying role below) is granted SELECT on the view only.
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE VIEW v_base AS SELECT a FROM base_t"); err != nil {
 		t.Fatalf("CREATE VIEW: %v", err)

@@ -22,9 +22,10 @@ import (
 var permissionsOracle = flag.String("permissions-oracle", "", "connection string of a scratch PostgreSQL to take the expected answers from")
 
 // TestPort_DDLPermissions runs each script of testdata/permissions, one
-// statement per line, and compares every answer with PostgreSQL's.
+// statement per line, or "[role] statement" for one that role o<role> runs in
+// a transaction of its own that is rolled back, and compares every answer with PostgreSQL's.
 func TestPort_DDLPermissions(t *testing.T) {
-	for _, name := range []string{"roles"} {
+	for _, name := range []string{"roles", "objects"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
@@ -81,8 +82,23 @@ func permissionAnswers(t *testing.T, ctx context.Context, conn *sql.Conn, script
 	var out []string
 	in := bufio.NewScanner(f)
 	for in.Scan() {
-		if q := in.Text(); q != "" && !strings.HasPrefix(q, "--") {
+		q := in.Text()
+		if q == "" || strings.HasPrefix(q, "--") {
+			continue
+		}
+		role, stmt, byRole := strings.Cut(q, "] ")
+		if role, byRole = strings.CutPrefix(role, "["); !byRole {
 			out = append(out, q+" => "+permissionAnswer(ctx, conn, q))
+			continue
+		}
+		for _, s := range []string{"BEGIN", "SET LOCAL ROLE o" + role} {
+			if a := permissionAnswer(ctx, conn, s); a != "ok" {
+				t.Fatalf("%s before %s: %s", s, q, a)
+			}
+		}
+		out = append(out, q+" => "+permissionAnswer(ctx, conn, stmt))
+		if a := permissionAnswer(ctx, conn, "ROLLBACK"); a != "ok" {
+			t.Fatalf("ROLLBACK after %s: %s", q, a)
 		}
 	}
 	if err := in.Err(); err != nil {

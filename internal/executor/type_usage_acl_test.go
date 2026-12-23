@@ -32,6 +32,7 @@ func TestTypeUsagePrivilege(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	allowCreateInPublic(t, ctx)
 	im := ctx.Catalog.(*catalog.InMemory)
 	ct := im.LookupCompositeType("pt")
 	if acl := im.TypeACLText(ct.OID); strings.Contains(acl, "{=U") || strings.Contains(acl, ",=U") {
@@ -84,11 +85,11 @@ func TestTypeUsagePrivilege(t *testing.T) {
 			t.Errorf("as u2 (granted), %s: %v", q, err)
 		}
 	}
-	ctx.TakeWarnings()
+	ctx.TakeWarningsWithHint()
 	if err := runDDL(t, ctx, "REVOKE ALL ON TYPE pt FROM PUBLIC"); err != nil {
 		t.Errorf("as u2, REVOKE on pt: %v", err)
 	}
-	if w := ctx.TakeWarnings(); len(w) != 1 || w[0] != `no privileges could be revoked for "pt"` {
-		t.Errorf("as u2, REVOKE warnings = %q, want PG's no-privileges WARNING", w)
+	if w := ctx.TakeWarningsWithHint(); len(w) != 1 || w[0].Code != "01006" || w[0].Message != `no privileges could be revoked for "pt"` {
+		t.Errorf("as u2, REVOKE warnings = %+v, want PG's no-privileges WARNING", w)
 	}
 }

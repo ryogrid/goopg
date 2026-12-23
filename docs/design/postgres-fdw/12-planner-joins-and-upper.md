@@ -415,6 +415,22 @@ the rules of `commands/user.c`; `postmaster/database_perm.go` those of `commands
 that the user could not alter it. Roles that an older version created this way have no such grant: a superuser has to
 give it (`GRANT r TO creator WITH ADMIN OPTION, INHERIT FALSE, SET FALSE`). PL/pgSQL hands text that the parser refuses to
 `Context.CompatDDL`, and reports a syntax error for the rest; before, `EXECUTE` dropped it without a word.
+
+The second part covers all other objects. `executor/ddl_permissions.go` checks a statement before it looks at anything else, so that a
+missing right is reported before a missing column or a dependency: ownership (`check_object_ownership`), `CREATE` on the schema or
+database, the rules for a new owner, and for everybody that system catalogs stay as they are. An object that does not exist is left to
+the statement. `REINDEX`, `CLUSTER`, `VACUUM`, `ANALYZE` and `CHECKPOINT` check in their operators, a foreign key where it is made
+(`REFERENCES` on the referenced columns), GRANT on a type, database or parameter through `restrictOldGrant`. Internal work runs as
+the bootstrap superuser, or below this check, and is not affected.
+
+- Collations, conversions, text search objects, aggregates and extended statistics now record who creates them. Those from an older
+  version belong to the bootstrap superuser, as before.
+- Unqualified collations, conversions and text search objects still go to `public`, whatever `search_path` says; the check is on
+  `public` too.
+- Statements that goopg accepts without doing anything are not checked: `COMMENT ON` a database, role, tablespace, language, event
+  trigger, publication, subscription, operator, conversion or text search object, `ALTER MATERIALIZED VIEW ... RENAME` / `SET`,
+  `ALTER OPERATOR`, `GRANT ON TABLESPACE`. Whoever implements one adds its check.
+
 The answers in `testport/testdata/permissions/*.txt` come from PostgreSQL 18.3
 (`go test -run TestPort_DDLPermissions -args -permissions-oracle <dsn>` writes them).
 
@@ -480,7 +496,7 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 | P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
 | P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
 | P16-16 | done: permission checks before execution (§8) | – | M | `optimizer/permissions.go`, `executor/permissions.go` | scan "permissions are checked when a scan starts" |
-| P16-24 | roles and databases done; other objects open: permission checks of DDL (§8) | – | L | `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
+| P16-24 | done: permission checks of DDL (§8) | – | L | `executor/ddl_permissions.go`, `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
 | P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |
 | P16-18 | `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8) | – | M | `foreignupper.go`, `contrib/postgresfdw/upper.go`, `rexpr/resolve.go` | 929, 934, 959 |
 

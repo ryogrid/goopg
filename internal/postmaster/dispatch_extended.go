@@ -74,7 +74,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			if res, qerr, handled := s.tryHandleDatabaseOrRoleDDLExtended(query, dbName, connTx.actingRole(), &ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sess); handled {
 				return res, qerr
 			}
-			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.actingRole(), connTx.SessionUser); handled {
+			if res, qerr, handled := s.tryCompatNoopExtended(query, connTx.DBName, connTx.actingRole(), connTx.SessionUser); handled {
 				return res, qerr
 			}
 			msg, extra := syntaxErrorMsg(err)
@@ -767,13 +767,13 @@ func (s *Server) tryHandleDatabaseOrRoleDDLExtended(query, dbName, actingRole st
 //
 // Returns handled=false when query does not match any compatNoopCommandTag
 // prefix, so the caller falls through to its normal syntax-error path.
-func (s *Server) tryCompatNoopExtended(query string, actingRole, sessionUser string) (*extendedQueryResult, *extendedQueryError, bool) {
+func (s *Server) tryCompatNoopExtended(query, database, actingRole, sessionUser string) (*extendedQueryResult, *extendedQueryError, bool) {
 	tag, ok := compatNoopCommandTag(query)
 	if !ok {
 		return nil, nil, false
 	}
 	if tag == "CREATE SCHEMA" {
-		if werr := s.registerCompatNoopSchema(query, actingRole, sessionUser); werr != nil {
+		if werr := s.registerCompatNoopSchema(query, database, actingRole, sessionUser); werr != nil {
 			return nil, &extendedQueryError{Code: compatNoopSchemaErrorCode(werr), Message: werr.Error()}, true
 		}
 	}

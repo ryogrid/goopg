@@ -43,7 +43,7 @@ func (s *Server) compatDDLInFunction(c *executor.Context, sql string, sess *misc
 		return true, err
 	}
 	if tag, ok := compatNoopCommandTag(sql); ok && tag == "CREATE SCHEMA" {
-		if err := s.registerCompatNoopSchema(sql, acting, session); err != nil {
+		if err := s.registerCompatNoopSchema(sql, c.CurrentDatabase, acting, session); err != nil {
 			return true, &executor.ExecError{Code: string(compatNoopSchemaErrorCode(err)), Message: err.Error()}
 		}
 		return true, nil
