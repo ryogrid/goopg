@@ -2609,6 +2609,9 @@ type Index struct {
 	// OutdatedRow says that the start of the server found a pg_index row of an
 	// earlier version that REINDEX is to write anew.
 	OutdatedRow bool
+	// Order is set with OutdatedRow. It finds out whether the entries are in
+	// the order of the index's comparison.
+	Order *IndexOrder
 	// Fillfactor stores the index's `WITH (fillfactor=N)` storage parameter
 	// (btree/hash/gist accept it; range 10–100). Zero means unset — no
 	// reloptions are emitted, so a plain index dumps byte-identically. The

@@ -10168,6 +10168,9 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 // check of a deferrable constraint. The passed check is kept for the insert of
 // the entry (unique_insert.go).
 func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+	if idx.Order.Wrong() {
+		return misorderedIndexError(idx)
+	}
 	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
 	if err != nil {
 		return nil
@@ -10247,6 +10250,9 @@ func checkExclusionConstraintsForInsert(ctx *Context, tbl *catalog.Table, cols [
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if !idx.IsExclusion {
 			continue
+		}
+		if idx.Order.Wrong() {
+			return misorderedIndexError(idx)
 		}
 		// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
 		// candidate for a COMMIT-time re-probe instead of raising now, so a

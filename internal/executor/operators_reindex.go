@@ -395,9 +395,11 @@ func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index) error {
 	if !idx.Invalid && !idx.NotReady && !idx.OutdatedRow {
 		return nil
 	}
-	invalid, notReady, outdated := idx.Invalid, idx.NotReady, idx.OutdatedRow
-	recordCatalogUndo(o.ctx, func() { idx.Invalid, idx.NotReady, idx.OutdatedRow = invalid, notReady, outdated })
-	idx.Invalid, idx.NotReady, idx.OutdatedRow = false, false, false
+	invalid, notReady, outdated, order := idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order
+	recordCatalogUndo(o.ctx, func() {
+		idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order = invalid, notReady, outdated, order
+	})
+	idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order = false, false, false, nil
 	if !catalogHeapSyncAvailable(o.ctx) {
 		return nil
 	}

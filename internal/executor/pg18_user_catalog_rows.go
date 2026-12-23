@@ -1550,6 +1550,11 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		if collOID == 0 {
 			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
 		}
+		if collOID == 0 && idx.OutdatedRow {
+			// Another change of the row must not lose the mark by which the next
+			// start of the server knows that REINDEX is due.
+			collOID = 100
+		}
 		indcollationOIDs[i] = collOID
 	}
 
