@@ -285,12 +285,20 @@ var exprSwitchInventory = map[string]walkerRole{
 	// keeps the legacy copy-pass verdict and consults no delay proof.
 	"outerjoin_delay.go:qualSrcRelSet": nonRecursiveClassifier,
 	// Partition pruning (P17-4) looks at the node on top; what is not named matches
-	// no key. pruneArgClass is the callback of a walkExprRefs driver.
+	// no key. exprClass is the callback of a walkExprRefs driver.
 	"partprune.go:(pruneGen).matchClause":  nonRecursiveClassifier,
 	"partprune.go:(pruneGen).stripRelabel": nonRecursiveClassifier,
 	"partprune.go:negatedClause":           nonRecursiveClassifier,
-	"partprune.go:pruneArgClass":           nonRecursiveClassifier,
+	"partprune.go:exprClass":               nonRecursiveClassifier,
 	"partprune.go:pruneArgType":            nonRecursiveClassifier,
+	// Proofs (P17-6): what is not named proves nothing. ordered has the callback of
+	// walkExprTree.
+	"predtest.go:(prover).classify":  nonRecursiveClassifier,
+	"predtest.go:(prover).ordered":   nonRecursiveClassifier,
+	"predtest.go:(prover).prepare":   boundedQualSpine,
+	"predtest.go:(prover).strictFor": boundedQualSpine,
+	"predtest.go:negated":            boundedQualSpine,
+	"predtest.go:notArg":             nonRecursiveClassifier,
 	// `mhj_input_rewrite.go` was renamed `scan_input_rewrite.go` by M0127-P6.2,
 	// which deleted its MultiHashJoin half: `cloneExprForShift` and
 	// `pushSingleSourceFiltersIntoMHJTables` went with the node (rows deleted,

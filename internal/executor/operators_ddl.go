@@ -7249,7 +7249,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// version. Otherwise add as a locally-defined constraint. M0097-0023.
 	for _, pcc := range poc.CheckConstraints {
 		if pcc.Name == "" {
-			continue
+			pcc.Name = o.autoCheckName(tbl, pcc.Expr)
 		}
 		// Check if already inherited from parent.
 		alreadyInherited := false

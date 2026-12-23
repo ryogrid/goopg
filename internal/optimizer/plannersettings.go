@@ -175,6 +175,9 @@ type PlannerSettings struct {
 	// that hold no row a condition is true for are left out.
 	EnablePartitionPruning bool
 
+	// ConstraintExclusion is `constraint_exclusion` (relexcluded.go).
+	ConstraintExclusion ConstraintExclusion
+
 	// EnableAsyncAppend is `enable_async_append`: whether an Append may run
 	// foreign scans asynchronously (asyncappend.go).
 	EnableAsyncAppend bool

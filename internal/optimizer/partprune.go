@@ -719,6 +719,12 @@ const (
 // pruneArgClass classifies an expression. When in doubt it says argStable: the
 // value is then computed like any other.
 func pruneArgClass(e Expr, cat catalog.Catalog) pruneArgKind {
+	return exprClass(e, cat, false)
+}
+
+// exprClass is pruneArgClass, for a condition on a row with columns: these then
+// count as constants.
+func exprClass(e Expr, cat catalog.Catalog, columns bool) pruneArgKind {
 	class := argImmutable
 	atLeast := func(k pruneArgKind) { class = max(class, k) }
 	done := walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
@@ -735,6 +741,9 @@ func pruneArgClass(e Expr, cat catalog.Catalog) pruneArgKind {
 		case *BinaryOp:
 			l, ok1 := ExprResultType(x.Left)
 			r, ok2 := ExprResultType(x.Right)
+			if columns && (x.Op == parser.OpAnd || x.Op == parser.OpOr || ok1 && ok2 && immutableComparison(x, l, r)) {
+				break
+			}
 			if !ok1 || !ok2 || !(isPureTypeName(l.Name) && isPureTypeName(r.Name)) || l.IsArray || r.IsArray {
 				atLeast(argStable)
 			}
@@ -762,8 +771,28 @@ func pruneArgClass(e Expr, cat catalog.Catalog) pruneArgKind {
 			atLeast(argExec)
 		case *ParamRef:
 			atLeast(argStable)
-		case *ColumnRef, *CTIDExpr, *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *InExpr, *ExistsExpr, *ArraySubqueryExpr, *MultiAssignSubqElem:
+		case *ColumnRef:
+			if !columns {
+				atLeast(argUnusable)
+			}
+		case *IsNullExpr, *IsBoolExpr, *CaseExpr, *IsDistinctFromExpr:
+			if !columns {
+				atLeast(argStable)
+			}
+		case *CTIDExpr, *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *ExistsExpr, *ArraySubqueryExpr, *MultiAssignSubqElem:
 			atLeast(argUnusable)
+		case *InExpr:
+			if !columns || x.Plan != nil {
+				atLeast(argUnusable)
+				break
+			}
+			t, ok := ExprResultType(x.Operand)
+			for _, item := range x.List {
+				i, known := ExprResultType(item)
+				if !ok || !(known || operandType(item) == UnknownTypeName) || known && (!isPureTypeName(i.Name) || !isPureTypeName(t.Name)) && commonTypeCanonical(i.Name) != commonTypeCanonical(t.Name) {
+					atLeast(argStable)
+				}
+			}
 		default:
 			atLeast(argStable)
 		}
@@ -773,6 +802,11 @@ func pruneArgClass(e Expr, cat catalog.Catalog) pruneArgKind {
 		return argUnusable
 	}
 	return class
+}
+
+// immutableComparison: a comparison of one type depends on nothing else.
+func immutableComparison(x *BinaryOp, l, r catalog.Type) bool {
+	return btreeStrategy[x.Op] != 0 && !l.IsArray && !r.IsArray && commonTypeCanonical(l.Name) == commonTypeCanonical(r.Name)
 }
 
 // immutableInput reports whether the literal of a type is a constant. Names of

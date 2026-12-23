@@ -79,7 +79,6 @@ hi	((a <> all ('{17,25}'::int[]) or (b = any ('{null,m}'::text[]) and '7'::int8 
 hi	(b = 'c' and (a is not null or not (a <> 1)))	hi0,hi1,hi2,hi3	13|521f9eac8f65f0be7a17851a5ce98d4a
 f4	not (abs(b) >= '23'::int8)	f41,f42,f43	84|cfc77e80305e3d1589fe6389a1398276
 ln	a is not null	ln1,ln2,ln3,ln4	109|0c80b6f594237cdcfe70d1e2e2613415
-tt	(a = '2000-01-15 03:30'::timestamptz and ((a in ('2000-01-10 03:30', '2000-01-15 00:30', '2000-01-10 12:30') and b in (17, 23, 13, -1)) and (a not in ('2000-01-05 03:30') and a = '2000-01-10 00:30'::date)))	tt3	0|
 ln	a in (3.0)	ln4	8|dc5ec39b37ded5fc4f4bb0413c3d41be
 oi	(((abs(b) <= 13 or b < '1'::int8) or a = 11) and ((a between 3 and 17 or a not in (-3, 31)) or (abs(b) not in (29, 15, null, 5) or abs(b) in (27, -1))))	oi1,oi2a,oi2b,oi3	43|29967cac1c010673ad402c28e22a2164
 bo	(((b <> 25 and b > 23) and not (not (a is true))) and ((not (a is true) and a is false) and (a in (true, false, true) or a)))		0|

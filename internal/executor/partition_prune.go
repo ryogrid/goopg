@@ -18,6 +18,7 @@ func init() {
 	optimizer.PruneEnv = pruneEnv
 	optimizer.EvalPruneArg = evalPruneArg
 	optimizer.PruneArrayElements = pruneArrayElements
+	optimizer.EvalConstBool = evalConstBool
 }
 
 func pruneEnv(im *catalog.InMemory, s optimizer.PlannerSettings) partition.Env {
@@ -52,6 +53,17 @@ func recoverPrune(err *error) {
 	if r := recover(); r != nil {
 		*err = &ExecError{Code: "XX000", Message: "could not evaluate an expression for partition pruning"}
 	}
+}
+
+func evalConstBool(env partition.Env, e optimizer.Expr) (value, ok bool) {
+	var err error
+	defer func() { ok = ok && err == nil }()
+	defer recoverPrune(&err)
+	d, err := evalExpr(e, nil, env.(*Context))
+	if err != nil || d.Kind != KindBool {
+		return false, false
+	}
+	return d.BoolValue(), true
 }
 
 func evalPruneArg(env partition.Env, key *partition.Key, i int, e optimizer.Expr, from, to string) (arg partition.Arg, err error) {

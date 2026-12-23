@@ -946,6 +946,9 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		}
 		scans[i] = pruneAppendRel(scans[i], local, cat, ctx.settings)
 	}
+	for i := range nReal {
+		scans[i] = excludeLeaf(scans[i], locals.byBinding[i], rangeBinding{offset: spans[i].lo}, cat, ctx.settings.ConstraintExclusion)
+	}
 	for i, b := range ctx.bindings[:nReal] {
 		leaves[i] = scans[i]
 		var local Expr

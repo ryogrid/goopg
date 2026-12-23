@@ -1723,6 +1723,9 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readBool("enable_memoize", &ps.EnableMemoize)
 	readBool("enable_partitionwise_join", &ps.EnablePartitionwiseJoin)
 	readBool("enable_partition_pruning", &ps.EnablePartitionPruning)
+	if eff, ok := get("constraint_exclusion"); ok {
+		ps.ConstraintExclusion = optimizer.ConstraintExclusionNamed(eff)
+	}
 	readBool("enable_async_append", &ps.EnableAsyncAppend)
 	readBool("enable_hashagg", &ps.EnableHashAgg)
 	readBool("enable_presorted_aggregate", &ps.EnablePresortedAggregate)
@@ -1861,6 +1864,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableMemoize),
 		bit(ps.EnablePartitionwiseJoin),
 		bit(ps.EnablePartitionPruning),
+		strconv.Itoa(int(ps.ConstraintExclusion)),
 		bit(ps.EnableAsyncAppend),
 		float(ps.HashMemMultiplier),
 		// C-19g's remainder: the parallel block. It used to be excluded

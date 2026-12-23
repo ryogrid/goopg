@@ -1961,7 +1961,7 @@ func copyColConstraints(cd *ColumnDef, collation, compression, nnName, uqName, c
 // partOfElem is one entry of `CREATE TABLE c PARTITION OF p ( ... )`. Legacy
 // keeps these on the PartitionOfClause rather than as columns (ddl.go:3290-
 // 3410): a named CHECK, and per-column NOT NULL / UNIQUE / DEFAULT / GENERATED
-// overrides. An anonymous CHECK is accepted and DROPPED there.
+// overrides. The executor names an anonymous CHECK.
 type partOfElem struct {
 	col       string
 	notNull   bool
@@ -1988,9 +1988,7 @@ func applyPartOfElems(poc *PartitionOfClause, elems []*partOfElem) {
 		}
 		switch {
 		case e.hasCheck:
-			if e.checkName != "" {
-				poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{Name: e.checkName, Expr: e.checkExpr})
-			}
+			poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{Name: e.checkName, Expr: e.checkExpr})
 		default:
 			if e.notNull {
 				poc.NotNullColumns = append(poc.NotNullColumns, e.col)

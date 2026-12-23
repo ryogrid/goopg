@@ -1,0 +1,182 @@
+on	l1	d not in (date '2020-01-02', date '2020-01-02', '2020-01-01') and e = 2 and (e = 5 or (f is false or f <> true or t >= 'b') or a >= 2)	l1	0
+on	p0	f is unknown	p0	0
+on	r	(v is null or d between '2020-01-01' and '2020-01-02')	r,r0,r1,r2,r3,r4	33
+partition	p1	((t < 'ab' or d = '2020-01-02') and e is not null and (d = '2020-01-02' and c between 'a  ' and 'a  '))	p1	0
+partition	p1	(((d <= '2020-02-01' and '2020-02-01' < d) or e <> 1 or g = 3.25) or ((d = '2020-02-01' and not (s = '2020-01-01')) and (a >= 4 or a < 3 or v = 'b')))	p1	1
+on	r	((d < '2020-01-01' and e >= 3) and t not like 'a%')	r,r0,r2,r3,r4	0
+on	l	a < 2 and d = '2020-01-01 12:00'::timestamp and (f is not true or 'b' < t or a >= 4)	l1,l3	0
+off	p1	n = 6	p1	0
+partition	l1	a >= 3 and v = 'a' and (n = 1.0 and (v in ('b ', 'b ', 'b') and c is null and d <> '2020-01-02'::timestamptz))	l1	0
+off	l1	((t not like 'a%' or 'b' > v) or s > '2020-01-01')	l1	4
+off	l	(((d > '2020-01-02' or n = 1 or a < e) and (a between 5 and 1 or c < 'b') and not (g >= 2)) and s = '2020-01-01 12:00' and ((n >= 2.5 and c <= 'a  ') and n > 3 and v < 'b '))	l1,l2,l3	0
+on	l1	(s = '2020-01-02' and f <> true)	l1	0
+off	p0	(s >= '2020-01-01' or f is null)	p0	4
+on	l2	e <> 5	l2	6
+on	p1	((v like 'a%' and c < 'b') and c >= 'ab')	p1	0
+partition	l1	a = 1 and d = '2020-02-01' and (v < 'b ' and d > '2020-01-01 12:00'::timestamp)	l1	0
+on	p1	c <> 'ab'	p1	3
+off	r	v = 'ab' and e >= 4 and ((t >= 'a' and (v is not null or v = 'ab')) or (v not in ('b ', 'a', 'b ') and (d >= '2020-01-01' or s is null)))	r,r0,r1,r2,r3,r4	3
+on	p1	(((e > 5 or a is not null) or e > 2 or (g < 1 and not (a = 6))) and ((n >= 6 or g <= 1) and ('a  ' >= c and f is not null)))	p1	0
+partition	p2	(d between date '2020-01-02' and '2020-02-01' or c <> 'a' or '2020-01-01' = s)	p2	2
+on	p0	(v >= 'b ' and a > any ('{1,2,4}'))	p0	2
+partition	p0	c < 'b' and c = 'a' and a is not null	p0	3
+partition	p2	n = 1 and g between 1 and 3.25 and (n = 1.0 or e not in (4, 2, 3))	p2	0
+off	r	((t = 'a' or not (n <> 1)) and (f is not true or v like 'a%' or 2 > e) and f is null)	r,r0,r1,r2,r3,r4	3
+on	r	c >= 'a' and f is null and ((n < 6 or (v >= 'a' and e <> 5)) and (v = 'ab' or not (d > '2020-01-02')))	r,r0,r1,r2,r3,r4	4
+off	l	(s = '2020-01-01 12:00' or (c = 'b' or a = 1))	l1,l2,l3	5
+off	p2	s = '2020-01-02'	p2	2
+off	p2	(f = true and d >= '2020-01-02')	p2	0
+partition	l2	c not in ('a  ', 'a  ', 'ab') and v is not null and ((s < '2020-02-01' and g < 1) or ('2020-01-02' = s or v >= 'a'))	l2	1
+on	r	v = 'ab' and n not in (6, 1.0, 2.5) and (e < 2 and e = 2 and 'b' > t)		0
+off	l	(g >= 3.25 and t >= 'ab')	l1,l2,l3	3
+partition	r	a <= 6 and f is unknown and ((f is null and a is not null) and c > 'a' and e is null)	r,r0,r1,r2,r3,r4	0
+on	r	(not f and (a <= e and not (g = 1.5)))	r,r0,r1,r2,r3,r4	6
+on	r	(((t between 'ab' and 'b' or v = 'b ' or v >= 'b ') or c is not null or n >= 4.50) or ((c = 'a' or f <> true or v < 'a') and (f or d = '2020-01-02')) or ((v >= 'b' and a = 4) or f is null or (t = 'c' and f is unknown)))	r,r0,r1,r2,r3,r4	51
+off	l	e between 1 and 4	l1,l2,l3	10
+off	l	s = '2020-02-01'	l1,l2,l3	3
+on	p1	(v < 'b ' or (c <= 'b' and not (e >= 1)) or v is null)	p1	1
+on	p1	(((f is true or a > 6) and d = '2020-01-01 12:00'::timestamp) or s = '2020-02-01')	p1	1
+partition	l2	n = 6 and s > '2020-01-02' and t = 'c'	l2	0
+on	r	(g is not null or g >= 3.25)	r,r0,r1,r2,r3,r4	44
+on	r	s <= '2020-01-01'	r,r0,r1,r2,r3,r4	12
+off	r	((g = 3.25 or c < 'b' or n in (1, 3, 1)) or (g <> 1 and 3 < n))	r,r0,r1,r2,r3,r4	48
+off	l	((n = 1.0 or n = 1.0 or (d < date '2020-01-02' and t like 'a%')) and g is null)	l1,l2,l3	0
+on	p3	((v >= 'b ' and '2020-02-01' >= s and d = '2020-01-02'::timestamptz) or v >= 'ab' or (g < 1 or t >= 'ab'))	p3	5
+off	r	((g <= 3.25 or c < 'a  ') and (s is null and n = 1))	r,r0,r1,r2,r3,r4	2
+partition	p1	not (e = 3) and a = 5 and d = s	p1	0
+partition	l2	f is unknown	l2	0
+on	r	e between 5 and 4 and e >= 1 and (s not in ('2020-02-01', '2020-01-01 12:00', '2020-01-01') and (v >= 'b ' or s = '2020-02-01' or t >= 'c') and (not f and c <= 'a'))		0
+off	r	n >= 1.0	r,r0,r1,r2,r3,r4	43
+off	p2	(e = 5 and (n >= 3 and s >= '2020-01-01'))	p2	0
+on	p1	((a >= 6 or a = 4) and (c = 'b' and e = n) and a <> 4)	p1	0
+on	r	f is true	r,r0,r1,r2,r3,r4	21
+partition	p1	n <> 3 and f is false and (d <= date '2020-01-02' and ((d >= '2020-02-01' or c = 'b') or (s > '2020-01-01' or e >= 2 or s = '2020-01-01 12:00')))	p1	1
+on	p2	s is not null	p2	2
+on	l	c = 'a  '	l1,l2,l3	3
+partition	p2	(a = 4 and a > 3 and v = 'b ')	p2	0
+off	l1	((s = '2020-02-01' and not f and n <> 1) and d >= '2020-02-01' and n < 6)	l1	0
+partition	p2	v = 'a' and g is null and f is not null	p2	0
+on	l2	s < '2020-01-01' and c < 'b' and (g is not null or s <= '2020-01-01')	l2	0
+on	p3	(c = 'b' and g >= 1)	p3	1
+off	l2	(((f is unknown or s > '2020-01-01 12:00') and not f and (d is not null or s >= '2020-01-01')) and ((f = true and n = 2.5) and d > '2020-01-01' and (v is null and t < 'c')))	l2	0
+on	r	t >= 'b' and e is null and a = 6	r,r0,r1,r2,r3,r4	0
+on	l1	((v = 'a' or 'a' >= t or n <> 1.0) and f <> true)	l1	1
+partition	l2	(f is not null or 'a' >= c)	l2	7
+on	p3	((s <= '2020-01-01' or not (v <= 'ab')) and not (d < date '2020-01-02'))	p3	1
+on	r	((d >= '2020-01-02' and d >= s) or v = 'a')	r,r0,r1,r2,r3,r4	27
+off	p2	g >= 1.5 and v not in ('a', 'ab', 'b ') and (e >= 4 and g between 1.5 and 1)	p2	0
+off	p3	e = 1 and f is not null and ((a > g or n <= 1.0) and v = 'a')	p3	0
+on	r	not f and d <> s and (g >= 2 or t between 'ab' and 'a')	r,r0,r1,r2,r3,r4	3
+partition	r	n = 6	r,r1,r2,r3,r4	9
+off	r	(g in (3.25, 2, 1.5) or e = 4)	r,r0,r1,r2,r3,r4	37
+off	p3	(c is null and e in (1, 2, 2))	p3	0
+off	p2	n = 1 and s = '2020-01-01' and (c = 'a' and a = 3)	p2	0
+on	r	(n < 2.5 and (g >= 2 and e is not null and v = 'ab'))	r,r1,r2,r3,r4	0
+on	l1	((not (e <= 3) or not (e <= 2) or t between 'a' and 'B') or c <= 'ab' or t >= 'c')	l1	4
+on	l2	((a + 1 >= 3 or f is not true) or n = 1.0 or s = '2020-01-01')	l2	7
+on	r	5 >= e and d = '2020-01-01' and g >= 3.25	r,r0,r1,r2,r3,r4	2
+on	r	((t = 'a' and (f is false or d <> '2020-01-02' or g + 1 >= 2) and n > 2.5) or (g > 1 and v between 'b' and 'b'))	r,r0,r1,r2,r3,r4	8
+on	l2	((d in (date '2020-01-02', '2020-02-01', '2020-01-01') and s = '2020-01-02') or (v >= 'a' or s is not null) or (v > 'a' or t = 'b'))	l2	7
+on	l2	(e > 4 and s = '2020-01-01 12:00')	l2	0
+off	l1	n = 1.0	l1	0
+partition	l1	(e > 3 and n <= 6 and f is false)	l1	0
+partition	l1	t not in ('a', 'a', 'c') and g >= 3.25 and ((v >= 'a' and g is not null) and t not in ('c', 'c', 'B') and (v in ('ab', 'ab', 'b') and n < 3))	l1	0
+off	p2	((n = 1 or s is not null) and c in ('ab', 'a  ', 'a  '))	p2	2
+partition	r	(((g = 1.5 and a < 4 and g = 3.25) and 'B' < t) or t > 'ab' or ((d < '2020-02-01' or t like 'a%' or e < 1) and (s < '2020-01-02' or e is null)))	r,r0,r1,r2,r3,r4	36
+partition	l	(((d > '2020-01-02'::timestamptz and s >= '2020-01-02' and c = 'ab') and (n > 1.0 or g = 1.5)) and (d between '2020-02-01' and date '2020-01-02' and d <> '2020-01-01') and s = '2020-01-02')		0
+on	p3	e not in (1, 4, 4)	p3	5
+partition	p1	c >= 'a  '	p1	3
+partition	l2	a <= 3	l2	0
+partition	l	(v not in ('b ', 'b', 'a') or t < 'a' or t >= 'c')	l1,l2,l3	3
+partition	p1	c > 'ab'	p1	1
+off	l	t < 'ab' and v < 'ab' and n <> 1	l1,l2,l3	0
+on	p0	(n not in (4.50, 3, 1) and n is null)		0
+on	l	c <> 'b' and g >= 1.5 and (c > 'a' and f is not true)	l1,l2,l3	0
+off	r	s > '2020-01-02' and s = '2020-01-01 12:00' and v = 'b '	r,r0,r1,r2,r3,r4	0
+on	p3	t > 'B' and v <> 'b' and (((t = 'ab' and v >= 'b') or c <> 'b') or ((f or v not like 'a%' or e in (5, 4, 1)) and (e <> 1 and n = 3)))	p3	1
+off	r	(d < '2020-02-01' and f is null)	r,r0,r1,r2,r3,r4	5
+off	l1	a < 4 and f is unknown and (c < 'a' or not (s < '2020-01-02'))	l1	1
+on	r	s < '2020-01-01'	r,r0,r1,r2,r3,r4	0
+off	l2	d <> s	l2	2
+off	r	t = 'a'	r,r0,r1,r2,r3,r4	7
+partition	p3	f	p3	6
+on	p1	a < 5	p1	2
+on	l	(((n <> 2.5 or s = '2020-02-01' or s is null) or (d < date '2020-01-02' and v is not null)) and not (d >= '2020-01-01'))	l1,l2,l3	0
+on	l2	'a' < t and f is true and (d < date '2020-01-02' and n not in (3, 2.5, 2.5))	l2	0
+on	p3	((d > '2020-02-01' and a = 6 and e <= 1) and c between 'a  ' and 'ab')	p3	0
+on	l2	(n = 1 and (t = 'c' and n = 6))		0
+on	p2	s not in ('2020-01-01', '2020-02-01', '2020-01-02') and n not in (4.50, 1, 1.0) and ((f is not null or s > '2020-02-01') or (c = 'a' and e < 5))	p2	0
+on	p0	((c >= 'b' and e < 2) or (s = '2020-02-01' or f is true))	p0	0
+on	l2	t >= 'ab'	l2	5
+off	p0	(not (n >= 2.5) or (g = 1 or s >= '2020-01-01'))	p0	4
+on	l	(c = 'a' and (n <= 6 or g >= 2) and f is true)	l1,l2,l3	1
+on	p0	t < 'c' and e < 4 and t <= 'ab'	p0	1
+on	l1	((e = 3 and d < '2020-01-02') and (a between 4 and 4 or f is null or v >= 'ab') and (d = '2020-01-02'::timestamptz or n = 2.5 or g = 2))	l1	0
+on	l1	((a = g or (c = 'ab' and n in (4.50, 1.0, 3) and t < 'c')) or (e is null or (g <> 2 and f <> true)))	l1	1
+on	r	n >= 3 and c <= 'b' and (s = '2020-01-01 12:00' or a > 6)	r,r0,r1,r2,r3,r4	5
+partition	p0	(((g > 1.5 and n = 1 and v > 'a') and c between 'a  ' and 'ab' and (g in (1.5, 3.25, 1.5) and c > 'b')) and ((t like 'a%' or e + 1 >= 3) or (s >= '2020-02-01' and t >= 'c' and s = '2020-02-01') or c is not null) and d not in (date '2020-01-02', '2020-01-02', date '2020-01-02'))	p0	0
+partition	r	d = '2020-01-01' and g is null and (a not in (1, 1, 3) and v <> 'b' and t > 'B')	r,r0,r1,r2,r3,r4	0
+on	r	v < 'b'	r,r0,r1,r2,r3,r4	20
+off	l2	(a + 1 <= 3 and d = '2020-02-01')	l2	0
+partition	p1	t not in ('a', 'B', 'ab') and d >= '2020-01-01' and (f is true and (a <> 2 or e < 4 or s not in ('2020-01-02', '2020-01-02', '2020-02-01')))	p1	0
+partition	l1	g not in (3.25, 3.25, 3.25)	l1	1
+on	p3	(g >= 1.5 and f = true)	p3	5
+on	p3	v between 'ab' and 'b '	p3	5
+partition	p2	e is not null and f and ((d is not null or e >= 3 or f is false) or (not (t <> 'c') or v < 'b ' or v < 'ab'))	p2	0
+on	r	(v < 'ab' or (e <> 5 or (c = 'a' or f is not null)))	r,r0,r1,r2,r3,r4	52
+partition	r	(((n = 3 or a < 2) or (n < 2.5 and not (n < 3)) or g < 1.5) and ((f and d is not null and a is null) or (t not in ('a', 'B', 'a') or t <= 'ab') or c < 'ab') and ((s = '2020-01-02' and 6 <= a and s between '2020-02-01' and '2020-01-01') or (not (v <> 'a') or g = 3.25)))	r,r0,r1,r2,r3,r4	7
+off	l	a = any ('{1,2,4}') and a >= 3 and ((v = 'a' and n in (2.5, 6, 6) and n >= 1.0) and (f = true and d <> date '2020-01-02') and s is null)	l2	0
+on	r	d > '2020-01-01' and v like 'a%' and a = 6	r,r0,r1,r2,r4	1
+off	r	((g = 1 or d = date '2020-01-02') and (s <= '2020-01-01 12:00' and d in ('2020-01-01', date '2020-01-02', '2020-01-02') and c = 'b'))	r,r0,r1,r2,r3,r4	0
+on	r	a between 5 and 1		0
+on	l	a > 1 and e between 1 and 4 and (e = 1 and t in ('c', 'a', 'B') and a < n)	l1,l2,l3	0
+on	p2	t > 'a' and 1 < a and (((c < 'a  ' and e >= 4) and (d = '2020-01-02' or c = 'b') and (d >= '2020-01-01' and v = 'ab')) and ((f or n <> 3 or e not in (1, 3, 4)) and a < 5 and (g >= 2 or f is true or v < 'a')))		0
+on	p2	'ab' = c		0
+on	p2	a = 2 and g <= 3.25 and (e = 5 or g is not null or a is null)		0
+on	r	e >= 5 and n = 4.50 and 1 >= e		0
+partition	l	(a < 3 and (f is unknown and c = 'b' and a = 2))	l1	1
+on	p0	((c > 'a' and c = 'a  ' and f is not true) and a = 5)		0
+off	r	a + 1 < 6 and a < 2 and (g = 2 and g = 1.5)		0
+on	p2	c >= 'ab'		0
+partition	l	a in (1, 5, 4) and not f and d <= date '2020-01-02'	l1,l2	0
+on	p2	c between 'a' and 'ab' and n < 1.0 and ((t <> 'c' or n between 6 and 3) and t = 'c')		0
+on	p0	((s between '2020-01-01 12:00' and '2020-01-01' and d > '2020-02-01') and (d < date '2020-01-02' or t < 'ab') and (f is true or d < '2020-01-02'))		0
+on	r	((n = 1.0 and a >= 2) and (a is not null or a not in (4, 4, 4)))	r,r1,r2,r3,r4	7
+on	l1	e >= 1 and g = 3.25 and g is null		0
+partition	l	(e = 5 and d between '2020-02-01' and '2020-01-02' and g <= 3.25)		0
+on	l2	n >= 6 and 3 >= a and (n < 1.0 or s = '2020-01-02')		0
+on	p1	d < date '2020-01-02' and n >= 1 and ((a >= 4 and 'a' >= c and a < 1) and (d < '2020-01-02'::timestamptz or n <> 2.5) and not (v <> 'a'))		0
+on	r	f = true and d <= '2020-01-02' and (((t not in ('ab', 'a', 'c') and d >= '2020-02-01') and (t <= 'c' or g > 3.25 or a = 6) and (f is not true or v >= 'b')) and (t = 'B' and (f is unknown or e is null)))		0
+on	p1	g between 3.25 and 2 and n >= 6 and ((t not in ('B', 'ab', 'b') or v < 'ab' or c < 'ab') and (s is not null or c <= 'ab'))		0
+on	p2	v is null and v < 'b' and (n < 1.0 and c in ('a', 'a  ', 'ab'))		0
+on	p3	e = 4 and e in (2, 3, 5) and (((a <> 2 or 5 = a) and e > 1) or t is not null)		0
+on	r	((c >= 'a  ' and g <> 3.25) and (t like 'a%' and s = '2020-01-01 12:00' and e between 1 and 3) and (f is false and n <= 1.0))	r,r1,r2,r3,r4	0
+on	r	f <> true and n >= 6 and n not in (6, 1.0, 3)	r,r1,r2,r3,r4	0
+on	l2	e <> 2::int8 and e between 4 and 3 and 3.25 < g		0
+on	r	d >= '2020-01-01 12:00'::timestamp and n = 2.5 and (((n > 1 or v < 'a' or g in (2, 2, 3.25)) and (t is null and t not like 'a%' and 1.0 >= n)) and ((g = 1.5 and s < '2020-01-02') and a = 2 and (d between '2020-01-02' and '2020-01-02' and v not in ('b', 'a', 'ab') and s between '2020-01-02' and '2020-01-02')))		0
+on	r	(((f is not null or e = 4) or (e > 3 or e > 5 or t = 'B')) and (n = 4.50 and (v is not null and n < 2.5) and (t between 'c' and 'B' and f = true and g >= 2)))		0
+on	r	n = 1	r,r1,r2,r3,r4	11
+on	r	e >= 1 and not (e <> 1) and ((d is null or a >= n) and e <> 1 and a between 3 and 4)		0
+on	p0	n not in (2.5, 2.5, 1) and not (c < 'ab') and g >= 2		0
+on	p0	n = 1.0		0
+on	p0	(((a = e or 5 < e) or 1.5 > g or (c = 'ab' and n = 2.5)) and ((e < 2 or s > '2020-01-02') and (d not in ('2020-01-02', '2020-01-01', '2020-02-01') and d = date '2020-01-02')))		0
+partition	r	c < 'a' and f is unknown and ((v > 'b' and v = 'b ') and n <> 3)	r,r1,r2,r3,r4	0
+on	p0	n is not null		0
+on	p0	a > 1 and not f and a is null		0
+on	p0	((n <= 1 and s between '2020-01-01 12:00' and '2020-01-01') and (g >= 3.25 or d >= '2020-01-02') and (t >= 'B' and g < 3.25))		0
+on	l2	3.25 > g and s <= '2020-01-01' and (a >= 6 and g <> 3.25)		0
+on	l	a = 4	l2	2
+on	l2	d = s and e between 5 and 3 and ((s = '2020-01-01 12:00' and e = 2) and d in ('2020-01-01', '2020-01-02', date '2020-01-02'))		0
+on	l	f is true and n = 4.50 and 1 >= a	l1,l3	0
+on	p3	s = '2020-01-01'		0
+on	p1	((not (c = 'b') and 'a' = v) and (f and n = 2.5 and v = 'ab'))		0
+on	p3	(('c' = t and 1 > n) and c between 'ab' and 'a' and v not like 'a%')		0
+on	l1	d = '2020-01-01' and d = s and (d < '2020-02-01' and '2020-01-02' <= d)		0
+on	r	e = 1	r,r0,r1,r3,r4	7
+on	l2	d >= '2020-01-02' and d <= '2020-01-01' and (v not in ('b', 'b', 'b') or t < 'c' or g not in (1.5, 3.25, 1))		0
+on	p0	(((g is null and v >= 'b') and n > 6 and (f is not null or g = 1)) and 'a' > v)		0
+on	r	(a < e and e = 1)	r,r0,r1,r3,r4	0
+on	p0	(g = 1 and g = 3.25)		0
+on	l2	((f is true and (a < any ('{1,2,4}') and s in ('2020-01-01 12:00', '2020-01-01', '2020-01-01 12:00') and n in (1, 3, 6))) and (t > 'ab' or (g <> 1.5 and g >= 3.25 and e in (3, 5, 2))))		0
+on	p0	n + 1 < 4.50		0
+on	l1	v = 'b' and t = 'ab' and ((a < n or g = 3.25) and (c is null and 'a' >= c))		0

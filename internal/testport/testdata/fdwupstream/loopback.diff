@@ -3044,43 +3044,32 @@
 +               ->  Seq Scan on public.loct1
 +                     Output: loct1.c1
 +(13 rows)
-#### 1744 exclusion,output
+#### 1744 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM ft1 WHERE c2 < 0;
 -           QUERY PLAN           
 ---------------------------------
-- Aggregate
--   Output: count(*)
--   ->  Result
--         One-Time Filter: false
-+                           QUERY PLAN                            
-+-----------------------------------------------------------------
-+ Foreign Scan
-+   Output: (count(*))
-+   Relations: Aggregate on (public.ft1)
-+   Remote SQL: SELECT count(*) FROM "S 1"."T 1" WHERE ((c2 < 0))
- (4 rows)
-#### 1757 exclusion,output
++                   QUERY PLAN                   
++------------------------------------------------
+  Aggregate
+    Output: count(*)
+    ->  Result
++         Output: c1, c2, c3, c4, c5, c6, c7, c8
+          One-Time Filter: false
+-(4 rows)
++(5 rows)
+#### 1757 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*) FROM ft1 WHERE c2 >= 0;
 -           QUERY PLAN           
 ---------------------------------
-- Aggregate
--   Output: count(*)
--   ->  Result
--         One-Time Filter: false
-+                            QUERY PLAN                            
-+------------------------------------------------------------------
-+ Foreign Scan
-+   Output: (count(*))
-+   Relations: Aggregate on (public.ft1)
-+   Remote SQL: SELECT count(*) FROM "S 1"."T 1" WHERE ((c2 >= 0))
- (4 rows)
-#### 1758 exclusion
-# SELECT count(*) FROM ft1 WHERE c2 >= 0;
-  count 
- -------
--     0
-+   821
- (1 row)
++                   QUERY PLAN                   
++------------------------------------------------
+  Aggregate
+    Output: count(*)
+    ->  Result
++         Output: c1, c2, c3, c4, c5, c6, c7, c8
+          One-Time Filter: false
+-(4 rows)
++(5 rows)
 #### 1780 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # INSERT INTO rw_view VALUES (0, 5);

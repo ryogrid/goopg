@@ -25,6 +25,7 @@ var allowedSwallows = map[string]string{
 	"operators.go:evalSortKeyValueSlot":              "the whole key is evaluated next and reports it",
 	"operators_lockrows.go:pgClassFilterOID":         "recognizes a shape; the filter itself reports it",
 	"operators_storage.go:pgClassDeleteTargetOID":    "recognizes a shape; the filter itself reports it",
+	"partition_prune.go:evalConstBool":               "a condition that fails proves nothing and fails when it runs",
 	"pgindex_exprkey.go:expressionKeyDetail":         "text of an error that is being reported",
 	"plpgsql_runtime.go:routineArgsCompatible":       "asks whether an overload fits",
 	"operators_storage.go:extractGinSearchKeys":      "the filter reports it; the whole relation is locked",

@@ -427,7 +427,7 @@ partof_elem:
 				$$ = &partOfElem{hasCheck: true, checkName: $2, checkExpr: tokenJoinLower(yylex, $<p>3+1, $3)}
 			}
 	| CHECKBODY
-			{ $$ = &partOfElem{hasCheck: true} } /* anonymous: accepted and dropped, as legacy does */
+			{ $$ = &partOfElem{hasCheck: true, checkExpr: tokenJoinLower(yylex, $<p>1+1, $1)} }
 	| ColId opt_with_options partof_col_opts
 			{
 				el := $3.(*partOfElem)

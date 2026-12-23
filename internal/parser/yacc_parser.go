@@ -18287,7 +18287,7 @@ yydefault:
 		yyDollar = yyS[yypt-1 : yypt+1]
 //line ../../tmp/goopg_grammar.y:6192
 		{
-			yyVAL.node = &partOfElem{hasCheck: true}
+			yyVAL.node = &partOfElem{hasCheck: true, checkExpr: tokenJoinLower(yylex, yyDollar[1].p+1, yyDollar[1].ival)}
 		}
 	case 1940:
 		yyDollar = yyS[yypt-3 : yypt+1]

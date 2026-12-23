@@ -188,6 +188,9 @@ type pruneState struct {
 	keep map[prunedScan]partitionSet
 	// dropped is the number of range table entries of pruned partitions.
 	dropped int
+	// excluded is the number of tables that the second pass does not see, though
+	// PostgreSQL has range table entries for them.
+	excluded int
 }
 
 // prunedScan names a FROM item in both passes. Two of one name, in different
@@ -198,12 +201,15 @@ type prunedScan struct {
 	alias string
 }
 
-// partitionedRel is a FROM item that is a partitioned table.
+// partitionedRel is a FROM item that is a partitioned table or has inheritance
+// children.
 type partitionedRel struct {
 	root *catalog.Table
 	scan prunedScan
 	all  []*catalog.Table
-	left partitionSet // after pruning
+	left partitionSet // after pruning and constraint exclusion
+	// excluded is how many the constraints have excluded.
+	excluded int
 }
 
 func (r *partitionedRel) allOf(leaves []*catalog.Table) []*catalog.Table {
@@ -241,7 +247,7 @@ func (st *planState) expanded(tbl *catalog.Table, rv *parser.RangeVar, leaves []
 }
 
 // second returns what is left of each FROM item if a table is left with one
-// partition. PostgreSQL prunes before it makes paths; here the scan is made
+// table. PostgreSQL prunes before it makes paths; here the scan is made
 // first, and a single partition, which is scanned without an Append, is another
 // kind of leaf. So the statement is planned again.
 func (p *pruneState) second() map[prunedScan]partitionSet {
@@ -287,8 +293,12 @@ func planPruned(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSetting
 		return node, size, err
 	}
 	first := *st
+	excluded := 0
+	for _, rel := range st.prune.rels {
+		excluded += rel.excluded
+	}
 	*st = before
-	st.prune = pruneState{nested: true, keep: keep}
+	st.prune = pruneState{nested: true, keep: keep, excluded: excluded}
 	again, sizeAgain, err := planOnce(stmt, cat, plannerSet)
 	if err != nil {
 		*st = first
@@ -301,7 +311,7 @@ func planPruned(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSetting
 // over its output, exclude. Any other node stays as it is.
 func pruneAppendRel(n Node, preds []Expr, cat catalog.Catalog, ps PlannerSettings) Node {
 	top, ok := n.(*SetOp)
-	if !ok || top.partitioned == nil || len(preds) == 0 || !ps.EnablePartitionPruning {
+	if !ok || top.partitioned == nil || len(preds) == 0 {
 		return n
 	}
 	st := planStateOf(cat)
@@ -314,36 +324,47 @@ func pruneAppendRel(n Node, preds []Expr, cat catalog.Catalog, ps PlannerSetting
 	for _, p := range preds {
 		clauses = append(clauses, splitAnd(p)...)
 	}
-	keep := prunePartitions(cat, nil, root, clauses, pruneInPlanner)
-	if keep == nil || len(members) == 0 {
-		return n
+	var keep partitionSet
+	if ps.EnablePartitionPruning {
+		keep = prunePartitions(cat, nil, root, clauses, pruneInPlanner)
 	}
-	var left []Node
-	var parts []*catalog.Table
-	parents := map[uint32]bool{}
-	for _, m := range members {
+	tables := make([]*catalog.Table, len(members))
+	var scanned []*catalog.Table
+	for i, m := range members {
 		leaf, ok := appendRelMemberOf(m)
 		if !ok {
 			return n
 		}
-		tbl := scannedTable(leaf.scan)
-		if tbl == nil {
+		if tables[i] = scannedTable(leaf.scan); tables[i] == nil {
 			return n
 		}
-		if keep[tbl.OID] {
-			left = append(left, m)
-			parts = append(parts, tbl)
-			for t := tbl; t != nil && t.PartitionParentOID != 0 && t.PartitionParentOID != root.OID; t = partitionParentOf(cat, t) {
-				parents[t.PartitionParentOID] = true
-			}
+		if keep.has(tables[i]) {
+			scanned = append(scanned, tables[i])
 		}
 	}
-	if len(left) == len(members) {
+	excluded := excludedMembers(root, scanned, clauses, cat, ps.ConstraintExclusion)
+	if len(scanned)-len(excluded) == len(members) || len(members) == 0 {
 		return n
 	}
+	var left []Node
+	var parts []*catalog.Table
+	kept, parents := partitionSet{}, map[uint32]bool{}
+	for i, tbl := range tables {
+		if !keep.has(tbl) {
+			continue
+		}
+		for t := tbl; t != nil && t.PartitionParentOID != 0 && t.PartitionParentOID != root.OID; t = partitionParentOf(cat, t) {
+			parents[t.PartitionParentOID] = true
+		}
+		if !excluded[tbl] {
+			left = append(left, members[i])
+			parts = append(parts, tbl)
+			kept[tbl.OID] = true
+		}
+	}
 	if top.partitioned.left == nil {
-		top.partitioned.left = keep
-		st.prune.dropped += len(members) - len(left) + len(top.subpartRTIDs) - len(parents)
+		top.partitioned.left, top.partitioned.excluded = kept, len(excluded)
+		st.prune.dropped += len(members) - len(scanned) + len(top.subpartRTIDs) - len(parents)
 	}
 	switch len(left) {
 	case 0:

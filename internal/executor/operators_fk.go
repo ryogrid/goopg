@@ -1445,6 +1445,19 @@ func datumEquals(a, b Datum) bool {
 	return a.Format() == b.Format()
 }
 
+// rowValueTypeName is the type to give a value of a column in SQL text made for
+// its row. A char(n) is bpchar there: char alone is char(1), which cuts it.
+func rowValueTypeName(t catalog.Type) string {
+	name := t.Name
+	if len(t.Args) > 0 && (name == "char" || name == "character") {
+		name = "bpchar"
+	}
+	if t.IsArray {
+		name += "[]"
+	}
+	return name
+}
+
 // checkConstraints evaluates all CHECK constraints on tbl for the given row.
 // Returns SQLSTATE 23514 (check_violation) if any constraint fails. M0097-0014.
 func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
@@ -1491,12 +1504,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 		colVals := make([]string, len(tbl.Columns))
 		params := make([]Datum, 0, len(tbl.Columns))
 		for i, col := range tbl.Columns {
-			// An array column carries its ELEMENT name in Type.Name plus
-			// IsArray, so the cast has to re-add the "[]".
-			typeName := col.Type.Name
-			if col.Type.IsArray {
-				typeName += "[]"
-			}
+			typeName := rowValueTypeName(col.Type)
 			if i < len(row) && !row[i].IsNull() {
 				params = append(params, row[i])
 				colVals[i] = fmt.Sprintf("$%d::%s", len(params), typeName)

@@ -328,7 +328,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	if sel, ok := stmt.(*parser.SelectStmt); ok {
 		stampTargetOrigins(sel, node, cat)
 	}
-	return node, int(scope.next-1) - st.prune.dropped, nil
+	return node, int(scope.next-1) - st.prune.dropped + st.prune.excluded, nil
 }
 
 func planStmt(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
@@ -2163,6 +2163,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// M0146-0028: no parent WHERE (or a fully stripped one) — the
 			// pulled bodies' quals are the whole Filter.
 			node = &Filter{pos: s.Pos(), Child: node, Predicate: combineAnd(pulledQuals)}
+		}
+		if f, ok := node.(*Filter); ok && scopeExcluded(f.Child, f.Predicate, appendrelOtherMember, cat, ctx.settings.ConstraintExclusion) {
+			node, whereQual = dummyRelResult(f.Child), nil
 		}
 		// M0127-P5.9-b's `root->tuple_fraction` assignment lived HERE,
 		// inside the WHERE arm, until C-17 (P4-08) moved it to the
@@ -5831,6 +5834,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		allDesc := im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 
 		if len(allDesc) > 0 {
+			members, inherited := planStateOf(cat).expanded(tbl, &rv, append([]*catalog.Table{tbl}, allDesc...))
 			// The Append is the parent RTE (apprelids) and every member —
 			// the parent's own scan included — is an expanded child RTE
 			// aliased with the parent's refname, so EXPLAIN prints
@@ -5841,47 +5845,68 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			if memberAlias == "" {
 				memberAlias = strings.ToLower(tbl.Name)
 			}
-			parentScan := &SeqScan{pos: rv.Pos(), Table: tbl, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: scope.Alloc(),
-				EstRelRows: stage1RelSizeRows(cat, tbl), SmallDim: smallDimensionTag(cat, tbl), UniqueKeys: uniqueKeyColumnSets(cat, tbl)}
-			// Add tableoid column to parent scan so per-row OID is available. M0097-0093.
-			parentNode, err := memberLeaf(cat, parentScan, rv, scope)
-			if err != nil {
-				return nil, rangeBinding{}, err
-			}
-			parentWrapped := wrapWithTableoid(parentNode, tbl.OID, sourceIdx, rv.Pos())
-			var root Node = parentWrapped
-			for _, child := range allDesc {
+			single := len(members) == 1
+			var root Node
+			for _, m := range members {
 				// Use the child's own physical schema for the SeqScan so that
 				// physical column indices are correct for the child's row layout.
-				childScanSchema := tableSchemaWithSource(child, sourceIdx)
-				// SkipIfVanished: this child was identified before locking it; if a
-				// concurrent DROP of the child commits while the scan waits on its
-				// lock, skip the now-gone child instead of erroring. M0118-0008
-				// (alter-table-4 perm 3). InheritParentOID drives the post-lock
-				// type re-validation against the parent (alter-table-4 perm 4).
-				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID.
-				childScan := &SeqScan{pos: rv.Pos(), Table: child, Alias: memberAlias, schema: childScanSchema, SkipIfVanished: true, InheritParentOID: tbl.OID, TableSample: tsSpec, RTID: scope.Alloc(),
-					EstRelRows: stage1RelSizeRows(cat, child), SmallDim: smallDimensionTag(cat, child), UniqueKeys: uniqueKeyColumnSets(cat, child)}
-				childNode, err := memberLeaf(cat, childScan, rv, scope)
+				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID; a
+				// table that is left alone has no Append above it to take rtid.
+				memberRTID := rtid
+				if !single {
+					memberRTID = scope.Alloc()
+				}
+				memberScan := &SeqScan{pos: rv.Pos(), Table: m, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: memberRTID,
+					EstRelRows: stage1RelSizeRows(cat, m), SmallDim: smallDimensionTag(cat, m), UniqueKeys: uniqueKeyColumnSets(cat, m)}
+				if m != tbl {
+					// SkipIfVanished: this child was identified before locking it; if a
+					// concurrent DROP of the child commits while the scan waits on its
+					// lock, skip the now-gone child instead of erroring. M0118-0008
+					// (alter-table-4 perm 3). InheritParentOID drives the post-lock
+					// type re-validation against the parent (alter-table-4 perm 4).
+					memberScan.schema, memberScan.SkipIfVanished, memberScan.InheritParentOID = tableSchemaWithSource(m, sourceIdx), true, tbl.OID
+				}
+				if single && (m == tbl || len(m.Columns) == len(tbl.Columns) && columnsInSameOrder(m.Columns, tbl.Columns)) {
+					// As for a partitioned table above: a search leaf like any table.
+					n, err := tableLeaf(cat, memberScan)
+					if err != nil {
+						return nil, rangeBinding{}, err
+					}
+					if m != tbl {
+						b.singleLeafOID = m.OID
+					}
+					if fs, ok := n.(*ForeignScan); ok && scope.foreignCtidWants(memberAlias, m.Name) {
+						fs.addCtidColumn(sourceIdx)
+						b.ctidColIdx = len(tbl.Columns)
+					}
+					if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
+						n = addTableoidColumn(n, &b, sourceIdx, rv.Pos())
+					}
+					ctx.schema = n.Output()
+					return n, b, nil
+				}
+				n, err := memberLeaf(cat, memberScan, rv, scope)
 				if err != nil {
 					return nil, rangeBinding{}, err
 				}
-				// If the child has a different column order than the parent,
-				// wrap the scan in a remap Project that emits columns in parent
-				// schema order (matching the UNION ALL left side).
-				childNode = buildInheritanceRemapProject(rv.Pos(), childNode, tbl, child, sourceIdx)
-				// Wrap with tableoid so each row carries the correct leaf OID.
-				childNode = wrapWithTableoid(childNode, child.OID, sourceIdx, rv.Pos())
-				root = &SetOp{
-					pos:   rv.Pos(),
-					Left:  root,
-					Right: childNode,
-					All:   true,
+				if m != tbl {
+					// If the child has a different column order than the parent,
+					// wrap the scan in a remap Project that emits columns in parent
+					// schema order (matching the UNION ALL left side).
+					n = buildInheritanceRemapProject(rv.Pos(), n, tbl, m, sourceIdx)
 				}
+				// Wrap with tableoid so each row carries the correct leaf OID.
+				n = wrapWithTableoid(n, m.OID, sourceIdx, rv.Pos())
+				if root == nil {
+					root = n
+					continue
+				}
+				root = &SetOp{pos: rv.Pos(), Left: root, Right: n, All: true}
 			}
 			if top, ok := root.(*SetOp); ok {
 				top.RTID = rtid
 				top.AppendRelName = memberAlias
+				top.partitioned = inherited
 			}
 			b.tableOidColIdx = len(b.table.Columns)
 			ctx.schema = root.Output()

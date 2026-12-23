@@ -112,6 +112,17 @@ func checkPruning(t *testing.T, n *tapnode.Node, cases []string) {
 // TestPort_PartitionPruningPlans compares the plans of partition_prune_plans.sql
 // with those that psql -At printed for PostgreSQL 18.3.
 func TestPort_PartitionPruningPlans(t *testing.T) {
+	comparePlans(t, "partition_prune_plans")
+}
+
+// TestPort_PartitionConstraintExclusionPlans does the same for tables, members of
+// inheritance trees and partitions that their constraints or contradictions in
+// the condition exclude.
+func TestPort_PartitionConstraintExclusionPlans(t *testing.T) {
+	comparePlans(t, "constraint_exclusion_plans")
+}
+
+func comparePlans(t *testing.T, name string) {
 	if testing.Short() {
 		t.Skip("starts a server")
 	}
@@ -120,15 +131,62 @@ func TestPort_PartitionPruningPlans(t *testing.T) {
 	n := tapnode.NewGoopg(t, repo, "plans", "--encoding=UTF8", "--locale=C")
 	n.Start()
 	defer n.Stop("fast")
-	sql, err := os.ReadFile("testdata/partition_prune_plans.sql")
+	sql, err := os.ReadFile("testdata/" + name + ".sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := os.ReadFile("testdata/partition_prune_plans.txt")
+	want, err := os.ReadFile("testdata/" + name + ".txt")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := n.SafePSQL("postgres", string(sql)); got != strings.TrimSpace(string(want)) {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// TestPort_PartitionConstraintExclusion runs random conditions over the tables of
+// constraint_exclusion.sql, which have random CHECK constraints. A line of
+// constraint_exclusion.txt has the setting of constraint_exclusion, the table, the
+// condition, and from PostgreSQL 18.3 the tables scanned and the number of rows.
+// Without exclusion the number must be the same.
+func TestPort_PartitionConstraintExclusion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	n := tapnode.NewGoopg(t, repo, "exclusion", "--encoding=UTF8", "--locale=C")
+	n.Start()
+	defer n.Stop("fast")
+	setup, err := os.ReadFile("testdata/constraint_exclusion.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorded, err := os.ReadFile("testdata/constraint_exclusion.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const mark = "-- next"
+	cases := strings.Split(strings.TrimSpace(string(recorded)), "\n")
+	sql := strings.Builder{}
+	sql.WriteString("SET timezone = 'UTC';\n" + string(setup))
+	for _, c := range cases {
+		f := strings.Split(c, "\t")
+		query := "SELECT count(*) FROM " + f[1] + " WHERE " + f[2] + ";\n"
+		sql.WriteString("SET constraint_exclusion = " + f[0] + ";\nEXPLAIN (COSTS OFF) " + query +
+			"\\echo " + mark + "\n" + query + "SET constraint_exclusion = off;\n" + query + "\\echo " + mark + "\n")
+	}
+	out := strings.Split(n.SafePSQL("postgres", sql.String()), mark)
+	if len(out) != 2*len(cases)+1 {
+		t.Fatalf("%d results of %d conditions", len(out)/2, len(cases))
+	}
+	for i, c := range cases {
+		f := strings.Split(c, "\t")
+		if got := scanned(out[2*i]); got != f[3] {
+			t.Errorf("%s: scans %q", c, got)
+		}
+		if got := strings.Fields(out[2*i+1]); len(got) != 2 || got[0] != f[4] || got[1] != f[4] {
+			t.Errorf("%s: %v rows", c, got)
+		}
 	}
 }
