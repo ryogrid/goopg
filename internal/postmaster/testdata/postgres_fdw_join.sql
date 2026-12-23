@@ -48,6 +48,9 @@ SELECT y IS NULL, y.* IS NULL, x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHER
 SELECT x.id, n FROM t1 x LEFT JOIN nulls n ON x.id = coalesce(n.x, 2) WHERE x.id < 4
 SELECT n IS NULL, n::text IS NULL, x.id FROM t1 x LEFT JOIN nulls n ON x.id = coalesce(n.x, 2) WHERE x.id < 4
 SELECT x.id, y.ctid IS NULL, x.tableoid::regclass, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3
+SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2
+SELECT l.a, y.tableoid::regclass, y.id FROM loc l LEFT JOIN t2 y ON l.a = y.id AND y.tableoid = 't2'::regclass
+SELECT x.id, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3 FOR UPDATE OF x
 # full and nested joins
 \plan SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a
 SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a

@@ -21,9 +21,7 @@ import (
 // stNamedEqui is `equiClauseOn` with NAMED operands.
 //
 // The P5.5-e fixtures build their clause operands with `col(i)`, which leaves
-// `ColumnRef.Name` empty — and `reresolveJoinByName` returns immediately on an
-// unnamed ref. Reused here, every assertion about name resolution would pass
-// vacuously. That is a fair model of nothing: the search's real clauses come
+// `ColumnRef.Name` empty, so a check of names would pass vacuously. That is a fair model of nothing: the search's real clauses come
 // from the resolved WHERE predicate (`joinrestrict.go`), whose ColumnRefs carry
 // the column name. So these tests supply names, and the vacuity is recorded
 // rather than inherited.
@@ -131,9 +129,7 @@ func TestMarkSearchedTreeRefusesAnUntaggableRoot(t *testing.T) {
 // The tag itself is NOT deleted with them, and neither is the rest of this
 // file: `isSearchedTree` has eight surviving consumers (narrowoutput.go,
 // pushdown.go, createplanroot.go, nl_index_join.go, enclosingtree.go,
-// scan_input_rewrite.go), and `reconcileNLILayout` — whose skip the next test
-// pins — is still the oracle `assertSearchedTreeNeedsNoReconcile` runs on
-// every searched plan.
+// scan_input_rewrite.go).
 
 // TestSearchedJoinInputRelOfDescendsOnlyThroughPassThroughs pins the R54
 // restricted accessor's contract: it finds the search rel through the
@@ -212,86 +208,6 @@ func mustMarkWithoutRel(t *testing.T) Node {
 	t.Helper()
 	s := &SeqScan{schema: cpjSchema("a", 2)}
 	return markSearchedTree(s)
-}
-
-// TestReconcileNLILayoutSkipsASearchedTree: the skip has to be observable, not
-// just asserted. A join key is deliberately left pointing at a column whose
-// name lives elsewhere; `reresolveJoinByName` would move it, and on a searched
-// tree it must not run at all.
-func TestReconcileNLILayoutSkipsASearchedTree(t *testing.T) {
-	a, b := cpjTwoRel()
-	root := createPlanAtSearchRoot(stHashRoot(a, b), 5).(*Join)
-	// The right key is `b1`, correctly bound to merged column 3. Point it at
-	// column 2 (`b0`) — an index that exists, so nothing crashes, and a plan
-	// that joins on the wrong column.
-	root.RightKey.(*ColumnRef).Index = 2
-
-	reconcileNLILayout(root)
-	if got := root.RightKey.(*ColumnRef).Index; got != 2 {
-		t.Errorf("reconcileNLILayout re-resolved a searched join's key to %d; it must not run on a searched subtree", got)
-	}
-
-	// Untagged, the same call does move it — which is what makes the skip a
-	// real behavioural difference rather than a decoration.
-	root.fromJoinSearch = false
-	reconcileNLILayout(root)
-	if got := root.RightKey.(*ColumnRef).Index; got != 3 {
-		t.Errorf("reconcileNLILayout left the key at %d even untagged — this test no longer demonstrates the skip", got)
-	}
-}
-
-// TestAssertSearchedTreeNeedsNoReconcileAcceptsAWellFormedTree: the arms bound
-// this tree's keys by coordinate arithmetic over `outputLayout`; name
-// resolution, an unrelated mechanism, must reach the same indices. That
-// agreement is the only evidence outside the arms' own tests that the
-// arithmetic is right.
-func TestAssertSearchedTreeNeedsNoReconcileAcceptsAWellFormedTree(t *testing.T) {
-	a, b := cpjTwoRel()
-	n, _ := createPlanNode(stHashRoot(b, a))
-	assertSearchedTreeNeedsNoReconcile(n)
-}
-
-// TestAssertSearchedTreeNeedsNoReconcileCatchesADisagreement: an off-by-one in
-// a join key — the plausible arm bug — is what the assertion exists to catch,
-// and it catches it at plan time with the column named rather than as a wrong
-// row count in a gate.
-func TestAssertSearchedTreeNeedsNoReconcileCatchesADisagreement(t *testing.T) {
-	a, b := cpjTwoRel()
-	n, _ := createPlanNode(stHashRoot(b, a))
-	j := n.(*Join)
-	j.RightKey.(*ColumnRef).Index++
-
-	defer func() {
-		r := recover()
-		msg, _ := r.(string)
-		if !strings.Contains(msg, "searched subtree needed reconciliation") {
-			t.Fatalf("panic %q does not report the disagreement", r)
-		}
-	}()
-	assertSearchedTreeNeedsNoReconcile(n)
-}
-
-// TestBoundaryProjectSurvivesReconcileTargets records the measured margin the
-// file header calls narrow: name resolution reproduces the boundary map only
-// because each target carries the Name of the column it means. If a later
-// change drops those names — say, by rebuilding targets as bare positional
-// refs — the boundary would become genuinely fragile rather than merely
-// skipped, and this is the test that would say so.
-func TestBoundaryProjectSurvivesReconcileTargets(t *testing.T) {
-	a, b := cpjTwoRel()
-	p := createPlanAtSearchRoot(stHashRoot(b, a), 5).(*Project)
-	before := stTargetIndices(t, p)
-
-	p.fromJoinSearch = false
-	reconcileNLILayoutBody(p)
-
-	after := stTargetIndices(t, p)
-	for i := range before {
-		if before[i] != after[i] {
-			t.Errorf("boundary target %d moved from child column %d to %d under name resolution; the map is no longer recoverable from the targets' names",
-				i, before[i], after[i])
-		}
-	}
 }
 
 // TestSearchedCheapestTotalInputRebuildsADisplacedInput is the M0146-0005u

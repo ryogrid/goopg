@@ -171,9 +171,12 @@ func tableLockMgrPgLockRows() [][]string {
 			// has no pid-0 row, so the pg_locks view's join drops it.
 			pid = "0"
 		}
-		granted := "f"
+		granted, fastpath := "f", "f"
 		if h.Granted {
 			granted = "t"
+		}
+		if h.FastPath {
+			fastpath = "t"
 		}
 		rows = append(rows, []string{
 			"relation",                   // locktype
@@ -185,7 +188,7 @@ func tableLockMgrPgLockRows() [][]string {
 			pid,                          // pid
 			h.Mode.String(),              // mode
 			granted,                      // granted
-			"f",                          // fastpath
+			fastpath,                     // fastpath
 			"",                           // waitstart
 		})
 	}

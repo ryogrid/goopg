@@ -397,7 +397,7 @@ func createNestLoopParamAppendPlan(p *Path, innerPath *Path) (Node, outputLayout
 		Algo:      JoinAlgoNestedLoop,
 		Lateral:   true,
 		Left:      in.outer,
-		Right:     in.inner,
+		Right:     moveBelowParamLoop(kind, in.inner),
 		Predicate: in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
 		schema:    in.publishedSchema(jt),
 	}

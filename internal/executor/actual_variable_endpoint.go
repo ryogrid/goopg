@@ -30,7 +30,7 @@ const visitedPagesLimit = 100
 // the scan, as index_getnext_tid skips killed tuples.
 func ActualVariableEndpointProbe(pool *storage.Pool, txn *transam.Manager, vm *storage.VisibilityMap) func(cat catalog.Catalog, idx *catalog.Index, last bool) (string, bool) {
 	return func(cat catalog.Catalog, idx *catalog.Index, last bool) (string, bool) {
-		if pool == nil || cat == nil || idx == nil || idx.Table == nil {
+		if pool == nil || cat == nil || idx == nil || idx.Table == nil || idx.Order.Wrong() {
 			return "", false
 		}
 		ctx := NewContext()

@@ -3,7 +3,6 @@ package optimizer
 import (
 	"testing"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -55,8 +54,5 @@ func TestKeepWrittenSides(t *testing.T) {
 		if item.Joins[0].Type != c.want || item.Base.Name != base {
 			t.Errorf("%v: %v from %s", c.after, item.Joins[0].Type, item.Base.Name)
 		}
-	}
-	if hasForeignTable(map[string]*catalog.Table{"a": {}, "b": nil}) || !hasForeignTable(map[string]*catalog.Table{"a": {ForeignServerName: "s"}}) {
-		t.Error("hasForeignTable")
 	}
 }

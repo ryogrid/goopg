@@ -2,6 +2,7 @@ package postmaster
 
 import (
 	"os"
+	"regexp"
 	"testing"
 )
 
@@ -31,6 +32,7 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT x.id, z.id FROM t1 y FULL JOIN t2 x ON y.id = x.id, t3 z WHERE z.d IS NOT NULL AND x.a = z.a`,
 	},
 	"another plan": {
+		`SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2`,
 		`SELECT x.id, l.a FROM t1 x FULL JOIN loc l ON x.id = l.a`,
 		`SELECT id, x.a FROM t1 x FULL JOIN t2 y USING (id) FULL JOIN t3 z USING (id) WHERE id > 5`,
 		`SELECT x.id, s FROM t1 x LEFT JOIN (SELECT y.a, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a WHERE x.id < 4`,
@@ -47,7 +49,7 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE`,
 		`\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y`,
 	},
-	"goopg's tableoid is not NULL for the missing row of an outer join, of local tables too: a wrong result": {
+	"the tableoid of a table that no outer join misses is a constant here, not a column of the remote query": {
 		`SELECT x.id, y.ctid IS NULL, x.tableoid::regclass, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 	},
 	"the scans end in another order": {
@@ -72,7 +74,11 @@ var fdwJoinDiffers = differs(map[string][]string{
 //
 //	GOOPG_PGFDW_ORACLE=$(scripts/pgfdw-oracle.sh bindir) go test ./internal/postmaster -run TestPostgresFdwJoin
 func TestPostgresFdwJoin(t *testing.T) {
-	runFdwScriptTest(t, "testdata/postgres_fdw_join", fdwJoinDiffers, nil)
+	// The tableoid in a remote query.
+	oid := regexp.MustCompile(`THEN [0-9]{5} END`)
+	runFdwScriptTest(t, "testdata/postgres_fdw_join", fdwJoinDiffers, func(reply string) string {
+		return oid.ReplaceAllString(reply, "THEN <oid> END")
+	})
 }
 
 // runFdwScriptTest runs base.sql with the tables of base_remote.sql on the

@@ -225,7 +225,7 @@ func (s *Server) analyzeAtParse(query string, sess *misc.SessionRegistry, dbName
 	}
 	if cacheable && !open {
 		cacheFP := extendedPlanFingerprint(sess, declared)
-		if _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
+		if _, _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
 			return declared, oids, nil
 		}
 	}
@@ -998,9 +998,10 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 	// B-18 commit 1: keyed by planner context (see dispatch_extended.go) —
 	// Get and Put must use the identical fingerprint.
 	cacheFP := extendedPlanFingerprint(sess, declared)
+	lockEpoch := executor.ExclusiveLockEpoch()
 	var node optimizer.Node
 	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-		if cached, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
+		if cached, _, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
 			node = cached
 		} else {
 			stmts, err := parser.Parse(query)
@@ -1014,7 +1015,7 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 				return nil, false
 			}
 			if !schemaOnly && planCacheIsCacheable(node) && !isCurrentOfDML(stmts[0]) {
-				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
+				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
 			}
 		}
 	} else {

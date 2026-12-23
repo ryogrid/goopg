@@ -546,6 +546,16 @@ func (c *Cluster) Kill() error {
 		}
 		return fmt.Errorf("kill pgrp -%d: %w", pgid, err)
 	}
+	// Until the killed server is gone its PID holds postmaster.pid, and a
+	// Start right after would be refused. Its end closes the output pipe
+	// that exited waits for.
+	if c.exited != nil {
+		select {
+		case <-c.exited:
+		case <-time.After(30 * time.Second):
+			return fmt.Errorf("process group %d is still there 30 s after SIGKILL", pgid)
+		}
+	}
 	c.cmd = nil
 	return nil
 }

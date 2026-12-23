@@ -2243,6 +2243,10 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// connTxState.End() at COMMIT/ROLLBACK (and on teardown via
 	// rollbackOpenTxnOnTeardown).
 	connTx.LockBackendID = lmgr.BackendID(s.nextBackendID.Add(1))
+	connTx.StmtFastLocks, connTx.TxnFastLocks = executor.NewFastPathLocks(), executor.NewFastPathLocks()
+	// Runs after the deferred rollback of an open transaction.
+	defer connTx.StmtFastLocks.Close()
+	defer connTx.TxnFastLocks.Close()
 	// Every ReadyForQuery on this connection now reports the live transaction
 	// status ('I'/'T'/'E') instead of a hard-coded 'I'. libpq surfaces the byte
 	// as PQtransactionStatus; pgbench reads it after a failed command to decide

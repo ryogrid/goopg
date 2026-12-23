@@ -404,7 +404,6 @@ var exprSwitchInventory = map[string]walkerRole{
 	"unnest.go:liftResidualConjunctsWithOffset": walkerPending, // 5 of 32 arms
 	"unnest.go:planCloneSupported":              walkerPending, // 5 of 32 arms
 	"unnest.go:residualExprLiftable":            walkerPending, // 12 of 32 arms
-	"unnest.go:walkExprTree":                    walkerPending, // 8 of 32 arms
 	"unnest.go:walkSubqueryPlansInExpr":         walkerPending, // 9 of 32 arms
 	// Added by M0146-0005ax. A per-node whitelist evaluated inside
 	// walkExprTree (which owns the recursion): any unlisted type makes the

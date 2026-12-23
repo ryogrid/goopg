@@ -23,6 +23,8 @@ type Rel struct {
 	Columns []int
 	// Ctid says that the coordinate after the columns is the row's ctid.
 	Ctid bool
+	// Tableoid says that the last coordinate is the table's OID.
+	Tableoid bool
 }
 
 // ParamValue is the value a custom plan binds a parameter to, as input text of
@@ -328,6 +330,9 @@ func (r *resolver) column(x *optimizer.ColumnRef) Node {
 		i := x.Index - rel.Offset
 		if rel.Ctid && i == n {
 			return &Var{Base: Base{TypeOID: tidOID, TypeMod: -1}, RTIndex: rel.RTIndex, AttNo: -1, Source: x}
+		}
+		if rel.Tableoid && (i == n && !rel.Ctid || i == n+1 && rel.Ctid) {
+			return &Var{Base: Base{TypeOID: oidOID, TypeMod: -1}, RTIndex: rel.RTIndex, AttNo: -6, Source: x}
 		}
 		if i < 0 || i >= n {
 			continue

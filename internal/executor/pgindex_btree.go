@@ -673,6 +673,10 @@ func indexBTreeOptions(ctx *Context, idx *catalog.Index) nbtree.Options {
 // REINDEX CONCURRENTLY builds into a shadow relfile that carries the same key
 // shape as the index it will replace.
 func openIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNode) (*nbtree.BTree, error) {
+	// The new file REINDEX fills is in order.
+	if idx != nil && idx.Order != nil && idxRel == ctx.Catalog.IndexRelFileNode(idx) && idx.Order.Wrong() {
+		return nil, misorderedIndexError(idx)
+	}
 	return nbtree.OpenWithOptions(ctx.Pool, idxRel, indexBTreeOptions(ctx, idx))
 }
 
@@ -686,6 +690,11 @@ func createIndexBTree(ctx *Context, idx *catalog.Index, idxRel storage.RelFileNo
 	bt, err := nbtree.CreateWithOptions(ctx.Pool, idxRel, opts)
 	if err == nil {
 		err = buildEmptyIndexInitFork(ctx, idx, idxRel, opts)
+	}
+	if err == nil && idx != nil && idx.Order != nil {
+		order := idx.Order
+		recordCatalogUndo(ctx, func() { idx.Order = order })
+		idx.Order = nil
 	}
 	return bt, err
 }

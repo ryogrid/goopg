@@ -201,30 +201,3 @@ func TestRTIDDistinctViaPlanSchemaOnly(t *testing.T) {
 		t.Errorf("self-join siblings share RTID %d; must differ", scans[0].RTID)
 	}
 }
-
-// TestFindColumnIndexByNameAndSourceDisambiguates pins the
-// findColumnIndexByNameAndSource helper used by predRebind and
-// reresolveJoinByName. A schema with two columns of the same Name
-// but different SourceTableIdx values must lookup correctly.
-func TestFindColumnIndexByNameAndSourceDisambiguates(t *testing.T) {
-	schema := Schema{
-		{Name: "l_suppkey", SourceTableIdx: 1},
-		{Name: "l_orderkey", SourceTableIdx: 1},
-		{Name: "l_suppkey", SourceTableIdx: 2},
-		{Name: "l_orderkey", SourceTableIdx: 2},
-	}
-	if got := findColumnIndexByNameAndSource(schema, "l_suppkey", 1, 0); got != 0 {
-		t.Errorf("l_suppkey/src=1 → got %d, want 0", got)
-	}
-	if got := findColumnIndexByNameAndSource(schema, "l_suppkey", 2, 0); got != 2 {
-		t.Errorf("l_suppkey/src=2 → got %d, want 2", got)
-	}
-	if got := findColumnIndexByNameAndSource(schema, "l_suppkey", 1, 100); got != 100 {
-		t.Errorf("l_suppkey/src=1 with offset=100 → got %d, want 100", got)
-	}
-	// findUniqueColumnIndex (Name-only) returns -1 because
-	// l_suppkey is ambiguous; SourceTableIdx-aware lookup wins.
-	if got := findUniqueColumnIndex(schema, "l_suppkey", 0); got != -1 {
-		t.Errorf("findUniqueColumnIndex on ambiguous Name → got %d, want -1", got)
-	}
-}

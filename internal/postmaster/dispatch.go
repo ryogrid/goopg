@@ -207,6 +207,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// the holder's txn ends" duty back to the persisted xmax (design
 		// 0021-0012). Disjoint from LOCK TABLE, which holds under the
 		// transaction-scoped TxnLockBackendID.
+		if connTx != nil {
+			connTx.StmtFastLocks.Release()
+		}
 		executor.ReleaseTupleLocks(backendID)
 	}
 	defer func() {
@@ -220,6 +223,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// under default_transaction_isolation = repeatable read must not freeze
 	// the snapshot. Later statements pin through the stmtTakesSnapshot branch
 	// below. M0095-0004i12.
+	lockEpoch := executor.ExclusiveLockEpoch() // before the snapshot
 	snap, err := s.statementSnapshot(own.tx, len(stmts) > 0 && stmtRequiresSnapshot(stmts[0]))
 	if err != nil {
 		return s.writeQueryError(w, errcodes.SystemError, err.Error())
@@ -421,6 +425,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	ectx.PubSub = s.cfg.PubSub
 	ectx.LockMgr = s.cfg.LockMgr
 	ectx.BackendID = backendID
+	ectx.LockEpoch = lockEpoch
+	if connTx != nil {
+		ectx.FastLocks, ectx.TxnFastLocks = connTx.StmtFastLocks, connTx.TxnFastLocks
+	}
 	// Inside an explicit transaction block, expose the stable per-connection
 	// lock-manager identity so LOCK TABLE can hold a transaction-scoped
 	// heavyweight lock that survives this statement's ReleaseAll(backendID)
@@ -722,7 +730,17 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// without RETURNING, DDL, …) has none, mirroring PG's
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
-						if plan, planErr := planForSchema(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess)); planErr == nil {
+						replan := func() (optimizer.Node, error) {
+							return planForSchema(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess))
+						}
+						plan, planErr := replan()
+						if planErr == nil {
+							// RevalidateCachedQuery has the locks here.
+							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
+								return s.writeQueryError(w, execErrCode(planErr), execErrMsg(planErr), execErrDetailFields(planErr)...)
+							}
+						}
+						if planErr == nil {
 							schema := plan.Output()
 							changed := len(schema) != len(prepDef.resultTypes)
 							if !changed {
@@ -879,6 +897,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// case where an in-loop BEGIN promoted the tx; the pre-loop snap
 			// only ever belongs to statement 0, before any promotion.)
 			if i > 0 {
+				ectx.LockEpoch = executor.ExclusiveLockEpoch()
 				snap2, err := s.cfg.TxnMgr.SnapshotFor(own.tx)
 				if err != nil {
 					return s.writeQueryError(w, errcodes.SystemError, err.Error())
@@ -902,6 +921,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// (serializable-parallel). The lost-update hazard this earlier pin
 			// would otherwise expose is handled authoritatively in the
 			// EvalPlanQual write paths (epqXmaxSettled). Design 0118-0105.
+			if i > 0 {
+				ectx.LockEpoch = executor.ExclusiveLockEpoch()
+			}
 			snap2, err := s.cfg.TxnMgr.SnapshotFor(ectx.Tx)
 			if err == nil {
 				ectx.Snap = snap2
@@ -957,8 +979,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		var cacheKey string
 		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !isCurrentOfDML(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
 			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess))
-			if cached, ok := s.pc.Get(cacheKey); ok {
-				precached = cached
+			if cached, rels, ok := s.pc.Get(cacheKey); ok {
+				precached, ectx.PlanRels = cached, rels
 			} else {
 				// Cache miss: plan now so we can store it.
 				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess))
@@ -968,7 +990,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
 				}
 				if planCacheIsCacheable(freshNode) {
-					s.pc.Put(cacheKey, freshNode)
+					s.pc.Put(cacheKey, freshNode, ectx.LockEpoch)
 				}
 				precached = freshNode
 			}
@@ -3541,15 +3563,10 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 	if err := s.resolveCurrentOfInStmt(connTx, stmt); err != nil {
 		return s.writeQueryError(w, execErrCode(err), execErrMsg(err))
 	}
-	var node optimizer.Node
-	if len(cachedNode) > 0 && cachedNode[0] != nil {
-		node = cachedNode[0]
-	} else {
-		var err error
-		node, err = optimizer.PlanWithSettings(stmt, ctxPlanCatalog(ctx, s.cfg.Catalog), ctxPlannerSettings(ctx))
+	planNow := func() (optimizer.Node, error) {
+		node, err := optimizer.PlanWithSettings(stmt, ctxPlanCatalog(ctx, s.cfg.Catalog), ctxPlannerSettings(ctx))
 		if err != nil {
-			code, msg := planErrorFields(err)
-			return s.writeQueryError(w, code, msg, planErrorHintFields(err)...)
+			return nil, err
 		}
 		// The parallel post-pass belongs to EVERY plan, not just cached ones.
 		//
@@ -3580,6 +3597,23 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		if sess, _ := ctx.AdvisorySessionIdentity.(*misc.SessionRegistry); sess != nil {
 			node = applyParallelPostPass(node, sess, ctx)
 		}
+		return node, nil
+	}
+	rels := ctx.PlanRels
+	ctx.PlanRels = nil
+	var node optimizer.Node
+	var err error
+	if len(cachedNode) > 0 && cachedNode[0] != nil {
+		node = cachedNode[0]
+	} else {
+		node, err = planNow()
+	}
+	if err == nil {
+		node, err = executor.LockPlan(ctx, node, rels, s.snapshotRefresher(ctx), planNow)
+	}
+	if err != nil {
+		code, msg := planErrorFields(err)
+		return s.writeQueryError(w, code, msg, planErrorHintFields(err)...)
 	}
 	// Transaction verbs: BEGIN/COMMIT/ROLLBACK require per-connection
 	// explicit transaction management (M0096-0005). The state machine itself
@@ -4479,7 +4513,13 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	// suspended between FETCHes.
 	ps := ctxPlannerSettings(ectx)
 	ps.MaxParallelWorkersPerGather = 0
-	node, planErr := optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
+	planNow := func() (optimizer.Node, error) {
+		return optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
+	}
+	node, planErr := planNow()
+	if planErr == nil {
+		node, planErr = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
+	}
 	if planErr != nil {
 		var pe *optimizer.PlanError
 		if errors.As(planErr, &pe) {

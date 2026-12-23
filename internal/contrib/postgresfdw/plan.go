@@ -150,7 +150,7 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 
 // scopeRel is the relation for expressions whose coordinates begin at offset.
 func (p *relPrivate) scopeRel(c *optimizer.FdwRelContext, offset int) rexpr.Rel {
-	return rexpr.Rel{RTIndex: c.Scan.RTIndex, Table: c.Scan.Table, Offset: offset, Ctid: c.Scan.CtidColumn}
+	return rexpr.Rel{RTIndex: c.Scan.RTIndex, Table: c.Scan.Table, Offset: offset, Ctid: c.Scan.CtidColumn, Tableoid: c.Scan.TableoidColumn}
 }
 
 var lockStrengths = map[optimizer.LockStrength]LockStrength{
@@ -252,6 +252,7 @@ func (p *relPrivate) setAttrsUsed(c *optimizer.FdwRelContext) error {
 		case !used:
 		case i < len(table):
 			p.rel.AttrsUsed[table[i].Ordinal+1] = true
+		case c.Scan.TableoidColumn && i == len(cols)-1: // known here
 		default:
 			p.rel.AttrsUsed[ctidAttNo] = true
 		}

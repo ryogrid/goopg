@@ -106,7 +106,7 @@ func (c *FdwRelContext) joinClauses() []FdwJoinClause {
 }
 
 // canBindOuter reports whether the scan's own expressions still mean the same
-// below one more level of outer rows (deepenOuterRefs).
+// below one more level of outer rows (raiseOuterRefs).
 func (c *FdwRelContext) canBindOuter() bool {
 	for _, q := range c.Restrict {
 		if exprHasSublinkPlan(q) {
@@ -379,7 +379,7 @@ func bindForeignParams(n Node, rel *RelOptInfo, outerLay outputLayout) {
 // the outer references that are there already one level out.
 func bindOuterRow(e Expr, own int, outerLay outputLayout) Expr {
 	index := outerLay.bindingIndex()
-	out, ok := deepenOuterRefs(e)
+	out, ok := raiseOuterRefs(e)
 	if ok {
 		out, ok = cloneExprRefs(out, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 			cr, isCol := n.(*ColumnRef)

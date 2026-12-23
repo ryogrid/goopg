@@ -31,12 +31,8 @@ package optimizer
 //
 // # The vacuity guard, and why it is the load-bearing part
 //
-// P5.5-f-ii-a's second finding was that an assertion which *abstains* where it
-// cannot decide will pass for the wrong reason: `reresolveJoinByName` returns
-// immediately on an unnamed operand, so reusing the P5.5-e fixtures (whose
-// clauses are built from bare `col(i)`) would have made every assertion about
-// `assertSearchedTreeNeedsNoReconcile` pass vacuously without checking one
-// index.
+// An assertion which *abstains* where it cannot decide passes for the wrong
+// reason if its fixtures never let it decide.
 //
 // A tree walk has exactly the same failure mode, one level up. goopg has 53
 // node kinds; a walk that enumerates a subset and silently stops at the rest is
@@ -69,8 +65,7 @@ package optimizer
 //   - `*Join`: the predicate AND both keys index into the MERGED `Left ++ Right`
 //     row, including for Semi/Anti (whose OUTPUT is Left only — `Output()`
 //     publishes the outer schema, but the predicate evaluates against the padded
-//     row; `reresolveJoinByName` rebinds the right side at `offset = leftWidth`
-//     for exactly this reason). Checking join expressions against `Output()`
+//     row). Checking join expressions against `Output()`
 //     would therefore reject every legal right-side key on a semi join.
 //   - `*NestedLoopIndexJoin`: the residual predicate indexes the merged row, but
 //     the walk descends into `Outer` ONLY. The inner `*IndexScan`'s key
