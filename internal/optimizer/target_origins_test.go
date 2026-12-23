@@ -179,3 +179,35 @@ func TestWholeRowWireType(t *testing.T) {
 		}
 	}
 }
+
+// TestArrayAndNullifTypmods pins two result typmods: an ARRAY constructor
+// keeps its elements' common typmod, and NULLIF has its first argument's
+// type and typmod as coerced to the `=` operator's input (varchar → text,
+// whose texteq relabels it). Each expectation is PG 18.3's \gdesc.
+// M0149-0001h1a41.
+func TestArrayAndNullifTypmods(t *testing.T) {
+	c := catalog.NewInMemory()
+	if _, err := c.CreateTable(parser.ObjectName{Name: "tm"}, []catalog.Column{
+		{Name: "v5", Type: catalog.Type{Name: "varchar", Args: []int64{5}}, Ordinal: 0},
+		{Name: "v7", Type: catalog.Type{Name: "varchar", Args: []int64{7}}, Ordinal: 1},
+		{Name: "n", Type: catalog.Type{Name: "numeric", Args: []int64{10, 2}}, Ordinal: 2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stmts, err := parser.Parse("select array[v5], array[v5, v7], array[n], nullif(v5, v5), nullif(n, n) from tm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := Plan(stmts[0], c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, sc := range node.Output() {
+		got = append(got, fmt.Sprintf("%s%v", sc.Type.Name, sc.Type.Args))
+	}
+	want := "[varchar[][5] varchar[][] numeric[][10 2] text[] numeric[10 2]]"
+	if fmt.Sprint(got) != want {
+		t.Errorf("types %v, want %s", got, want)
+	}
+}

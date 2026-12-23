@@ -19136,7 +19136,11 @@ func exprType(e Expr) catalog.Type {
 					return et
 				}
 				if et.Name != "" {
-					return catalog.Type{Name: et.Name + "[]"}
+					// The element typmod survives when every element has it
+					// (transformArrayExpr: exprTypmod of an ArrayExpr is
+					// the elements' common typmod). M0149-0001h1a41.
+					et = typeWithCommonTypmod(et, x.Args)
+					return catalog.Type{Name: et.Name + "[]", Args: et.Args}
 				}
 			}
 			return catalog.Type{Name: "text[]"}
@@ -19237,10 +19241,22 @@ func exprType(e Expr) catalog.Type {
 				}
 			}
 		case "nullif":
-			// NULLIF returns the type of its first argument (nullable),
-			// without its typmod (exprTypmod has no NullIfExpr arm).
+			// NULLIF returns its first argument as coerced to the `=`
+			// operator's left input (transformAExprNullIf), with that
+			// argument's typmod (exprTypmod's NullIfExpr arm). varchar has no
+			// `=` of its own, so texteq relabels it to text; cidr likewise
+			// uses inet's. M0149-0001h1a41.
 			if len(x.Args) > 0 {
-				return typeWithoutTypmod(exprType(x.Args[0]))
+				t := exprType(x.Args[0])
+				if !t.IsArray {
+					switch strings.ToLower(t.Name) {
+					case "varchar", "character varying":
+						return catalog.Type{Name: "text"}
+					case "cidr":
+						return catalog.Type{Name: "inet"}
+					}
+				}
+				return t
 			}
 		case "pg_size_bytes",
 			"pg_database_size", "pg_relation_size", "pg_total_relation_size",

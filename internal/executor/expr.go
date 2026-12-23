@@ -21651,6 +21651,17 @@ func formatIntervalTypmod(typmod int64) string {
 // formatTypeOID implements PostgreSQL's format_type(oid, typemod) built-in.
 // Maps well-known system type OIDs to their SQL display names. Unknown OIDs
 // return "???". Used by psql \d+ meta-commands. M0097-0023.
+// timePrecisionTypeName renders a time / timestamp type with its
+// fractional-seconds precision, as timestamptypmodout / timetypmodout do:
+// `timestamp(2) without time zone`. A negative typmod means no precision.
+// M0149-0001h1a41.
+func timePrecisionTypeName(base, zone string, typmod int64) string {
+	if typmod < 0 {
+		return base + zone
+	}
+	return fmt.Sprintf("%s(%d)%s", base, typmod, zone)
+}
+
 func formatTypeOID(typeOID, typmod int64) string {
 	switch typeOID {
 	case 16:
@@ -21841,20 +21852,20 @@ func formatTypeOID(typeOID, typmod int64) string {
 	case 1022:
 		return "double precision[]"
 	case 1115:
-		// _timestamp: element typmod (timestamp(p)) is carried onto the array;
-		// formatTypeOID(1114) has no typmod decode, so this is the bare name.
-		return "timestamp without time zone[]"
+		// _timestamp: the element typmod (timestamp(p)) is carried onto the
+		// array.
+		return timePrecisionTypeName("timestamp", " without time zone", typmod) + "[]"
 	case 1182:
 		return "date[]"
 	case 1183:
-		// _time: bare name, mirroring scalar 1083 (no typmod decode). Slice 65.
-		return "time without time zone[]"
+		// _time: the element typmod, as scalar 1083. Slice 65.
+		return timePrecisionTypeName("time", " without time zone", typmod) + "[]"
 	case 1270:
-		// _timetz: bare name, mirroring scalar 1266 (no typmod decode). Slice 83.
-		return "time with time zone[]"
+		// _timetz: the element typmod, as scalar 1266. Slice 83.
+		return timePrecisionTypeName("time", " with time zone", typmod) + "[]"
 	case 1185:
-		// _timestamptz: bare name, mirroring scalar 1184. Slice 65.
-		return "timestamp with time zone[]"
+		// _timestamptz: the element typmod, as scalar 1184. Slice 65.
+		return timePrecisionTypeName("timestamp", " with time zone", typmod) + "[]"
 	case 1231:
 		// _numeric: format_type strips the array, formats the element with
 		// the carried typmod, then re-appends []. DU-002 slice 63.
@@ -21882,13 +21893,13 @@ func formatTypeOID(typeOID, typmod int64) string {
 	case 1082:
 		return "date"
 	case 1083:
-		return "time without time zone"
+		return timePrecisionTypeName("time", " without time zone", typmod)
 	case 1266:
-		return "time with time zone"
+		return timePrecisionTypeName("time", " with time zone", typmod)
 	case 1114:
-		return "timestamp without time zone"
+		return timePrecisionTypeName("timestamp", " without time zone", typmod)
 	case 1184:
-		return "timestamp with time zone"
+		return timePrecisionTypeName("timestamp", " with time zone", typmod)
 	case 1186:
 		// interval: atttypmod is the packed INTERVAL_TYPMOD. A bare interval
 		// (typmod -1) is just "interval"; otherwise append the range/precision

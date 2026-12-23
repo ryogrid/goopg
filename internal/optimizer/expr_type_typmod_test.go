@@ -31,7 +31,10 @@ func TestExprTypeTypmod(t *testing.T) {
 		{"int4 cast", &CastExpr{Operand: nu, TargetType: "int4", Typmod: 7}, catalog.Type{Name: "int4"}},
 		{"unary minus", &UnaryOp{Op: 0, Operand: nu}, catalog.Type{Name: "numeric"}},
 		{"round", &FuncCall{Name: "round", Args: []Expr{nu}}, catalog.Type{Name: "numeric"}},
-		{"nullif of char(n) stays bpchar", &FuncCall{Name: "nullif", Args: []Expr{ch, ch}}, catalog.Type{Name: "bpchar"}},
+		// NULLIF reports its first argument's typmod (exprTypmod's
+		// NullIfExpr arm; PG 18.3 \gdesc gives character(3) for a char(3)).
+		{"nullif of char(n) keeps its typmod", &FuncCall{Name: "nullif", Args: []Expr{ch, ch}}, ch.Type},
+		{"nullif of varchar is text", &FuncCall{Name: "nullif", Args: []Expr{vc, vc}}, catalog.Type{Name: "text"}},
 		{"coalesce, same typmod", &FuncCall{Name: "coalesce", Args: []Expr{vc, vc}}, vc.Type},
 		{"coalesce, different typmod", &FuncCall{Name: "coalesce", Args: []Expr{vc, text}}, catalog.Type{Name: "varchar"}},
 		{"case, same typmod", &CaseExpr{Whens: []CaseWhen{{Then: vc}}, Else: vc}, vc.Type},

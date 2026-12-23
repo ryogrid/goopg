@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–8
+Status: in progress (2026-12-23), slices 1–9
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -196,6 +196,28 @@ rowsecurity, name, aggregates and strings are unchanged.
   - `TestWholeRowWireType` (mutation-checked).
   - Regress A/B over 14 cases: identical diffs.
 
+## Slice 9 (landed)
+
+- format\_type of time, timetz, timestamp and timestamptz and their arrays
+  ignored the typmod: `timestamp(2)` rendered as plain `timestamp without
+  time zone`.
+  - It now renders the precision between the base name and the zone words,
+    as timestamptypmodout / timetypmodout do, via `timePrecisionTypeName`.
+  - This also corrects `\gdesc` and every catalog query that formats a
+    column type. pg\_attribute already stored the typmod.
+- An ARRAY constructor keeps its elements' common typmod: `array[v5]` is
+  varchar(5)[], and `array[n]` is numeric(10,2)[].
+- NULLIF is typed as its first argument coerced to the `=` operator's
+  input, keeping that argument's typmod (exprTypmod's NullIfExpr arm):
+  - varchar becomes text, because texteq relabels it;
+  - cidr becomes inet;
+  - char(3) and numeric(10,2) keep their typmods. The old code dropped
+    them, on the mistaken belief that exprTypmod has no NullIfExpr arm.
+- Verification: `\gdesc` probes match PG except the mismatched-typmod
+  UNION. Tests: `TestFormatTypeOIDTimePrecision`, `TestArrayAndNullifTypmods`.
+  Regress A/B over 25 cases (the time types, horology, create\_table,
+  alter\_table, psql and others): identical diffs.
+
 ## Still open on the task
 
 - Sort/group operator checks for composite types (record\_ops needs every
@@ -222,8 +244,9 @@ rowsecurity, name, aggregates and strings are unchanged.
     ColumnRef, without leaking into derived expressions, where PG gives the
     base type (`x + 1` is integer).
 - Typmods: a UNION keeps the left branch's typmod, where PG gives -1 when
-  the branches differ. `array[vc]` and `array[nu]` drop the element
-  typmod, which PG keeps.
+  the branches differ (select\_common\_typmod). SetOp.Output() is the left
+  arm's schema. Pinning a schema would disable ordered append, and a cast
+  Project would change plan shapes.
 - Catalog stubs: pg\_attribute attoptions / attfdwoptions /
   attmissingval are typed text. Their column lists also drive the
   pg\_attribute heap encoding (pgAttributeColumnsPG18, catalog/codec.go), so
