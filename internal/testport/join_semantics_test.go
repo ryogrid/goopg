@@ -372,6 +372,13 @@ var joinSemanticsQueries = []struct {
 	{"4", false, "SELECT set_config('x.c','0',false); SELECT x FROM dd GROUP BY x HAVING set_config('x.c',(current_setting('x.c')::int+1)::text,false)<>'' AND x>0; SELECT current_setting('x.c')"},
 	{"4", false, "RESET ALL; EXPLAIN (COSTS OFF) SELECT string_agg(k,',' ORDER BY set_config('x.c',k,false)) FROM (VALUES ('a'),('b')) q(k)"},
 
+	// The system views have no system columns, the catalogs have.
+	{"4", false, "SELECT tableoid FROM pg_stat_activity"},
+	{"4", false, "SELECT s.ctid FROM pg_stats s"},
+	{"4", false, "SELECT pg_roles.xmin FROM pg_roles"},
+	{"4", false, "SELECT DISTINCT tableoid::regclass FROM pg_class"},
+	{"4", false, "SELECT DISTINCT c.tableoid::regclass FROM pg_type c"},
+
 	// The merged column of USING and NATURAL.
 	{"3", false, "SELECT a, t1.a, t2.a, t1.b, d FROM t1 FULL JOIN t2 USING (a)"},
 	{"3", false, "SELECT * FROM t1 FULL JOIN t2 USING (a)"},

@@ -128,7 +128,7 @@ type scope struct {
 // RTE_RELATION): a FROM subquery, CTE, view or function has none. M0146-0238;
 // the planner's twin is bindingIsRelation.
 func scopeRelIsRelation(r scopeRel) bool {
-	return r.table != nil && r.table.OID != 0 && r.table.View == nil
+	return catalog.HasSystemColumns(r.table)
 }
 
 type scopeRel struct {

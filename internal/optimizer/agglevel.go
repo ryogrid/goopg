@@ -353,7 +353,7 @@ func (w *aggWalker) scopeHas(i int, c *parser.ColumnRef, wholeRow bool) bool {
 		if r.Table == nil {
 			return false
 		}
-		if r.Table.OID != 0 && r.Table.View == nil && slices.Contains([]string{"ctid", "tableoid", "xmin", "xmax", "cmin", "cmax"}, strings.ToLower(c.Column)) {
+		if catalog.HasSystemColumns(r.Table) && slices.Contains([]string{"ctid", "tableoid", "xmin", "xmax", "cmin", "cmax"}, strings.ToLower(c.Column)) {
 			return true
 		}
 		return slices.ContainsFunc(r.Table.Columns, func(col catalog.Column) bool { return strings.EqualFold(col.Name, c.Column) })
