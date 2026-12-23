@@ -21726,11 +21726,15 @@ func rewriteTableCatalogRows(ctx *Context, tbl *catalog.Table) error {
 // child tables only where they are set, and never minds one set without need.
 type pgClassFlags struct{ rules, triggers, subclass bool }
 
-const (
-	classRulesIdx    = 21 // relhasrules
-	classTriggersIdx = 22
-	classSubclassIdx = 23
+var (
+	classRulesIdx    = pgClassColumnIndex("relhasrules")
+	classTriggersIdx = pgClassColumnIndex("relhastriggers")
+	classSubclassIdx = pgClassColumnIndex("relhassubclass")
 )
+
+func pgClassColumnIndex(name string) int {
+	return slices.IndexFunc(pgClassColumnsPG18(), func(c catalog.Column) bool { return c.Name == name })
+}
 
 // keep sets in row what was set in the row it replaces. rules is false where
 // the caller writes the rule anew.

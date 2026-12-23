@@ -3536,7 +3536,7 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 	if err != nil {
 		return err
 	}
-	if notFound, err := redoInsertBlockNotFound(mgr, block, xlog.Header.Info&xlogHeapInit != 0); err != nil {
+	if notFound, err := redoInsertBlockNotFound(mgr, block, xlog.Header.Info&xlogHeapInit != 0, offnum); err != nil {
 		return fmt.Errorf("wal: xlog heap-insert: %w", err)
 	} else if notFound {
 		return nil
@@ -3575,10 +3575,14 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 // before it stopped (recovery 040, M0149-0072f). As for the existing-page
 // skip, goopg records no invalid-page entry (ledger).
 //
-// heap update keeps the extending read: goopg's update emitter
-// (EncodeHeapUpdatePGVis) never sets XLOG_HEAP_INIT_PAGE, so a goopg
-// primary's update onto a new page would otherwise be lost (ledger).
-func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool) (bool, error) {
+// goopg's update emitter (EncodeHeapUpdatePGVis) never sets
+// XLOG_HEAP_INIT_PAGE, so heap update asks only for a tuple that cannot be the
+// first of a new page.
+//
+// offnum is the first line pointer the record fills. An all-zero page is not
+// found either (XLogReadBufferExtended), but goopg can have put a first tuple
+// there without the flag.
+func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool, offnum uint16) (bool, error) {
 	if init || block.WillInit {
 		return false, nil
 	}
@@ -3586,7 +3590,17 @@ func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool
 	if err != nil {
 		return false, err
 	}
-	return block.Block >= nblocks, nil
+	if block.Block >= nblocks {
+		return true, nil
+	}
+	if offnum <= 1 {
+		return false, nil
+	}
+	page := make(storage.Page, storage.BlockSize)
+	if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
+		return false, err
+	}
+	return storage.IsNew(page), nil
 }
 
 // redoHeapPageForBlock acquires the heap page a PG-format redo routine is about
@@ -3760,7 +3774,7 @@ func replayDecodedXLogHeapMultiInsert(mgr *storage.Manager, r Record, xlog *XLog
 	if err != nil {
 		return err
 	}
-	if notFound, err := redoInsertBlockNotFound(mgr, block, isInit); err != nil {
+	if notFound, err := redoInsertBlockNotFound(mgr, block, isInit, offsets[0]); err != nil {
 		return fmt.Errorf("wal: xlog heap-multi-insert: %w", err)
 	} else if notFound {
 		return nil
@@ -4773,11 +4787,22 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 	// references a page past the last flushed one, and an UPDATE that moves a
 	// row to a freshly extended page arrives with INIT_PAGE set and nothing on
 	// disk to read.
-	page, skip, err := redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), xlog.Header.Info&xlogHeapInit != 0)
-	if err != nil {
-		return err
-	}
 	samePage := oldBlock.Block == block.Block
+	init := xlog.Header.Info&xlogHeapInit != 0
+	var page storage.Page
+	skip := false
+	if samePage || newOffnum > 1 {
+		// Not a new page: if it is missing, the relation was dropped or
+		// truncated later.
+		if skip, err = redoInsertBlockNotFound(mgr, block, init, max(newOffnum, 2)); err != nil {
+			return fmt.Errorf("wal: xlog heap-update: %w", err)
+		}
+	}
+	if !skip {
+		if page, skip, err = redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), init); err != nil {
+			return err
+		}
+	}
 	// M0131-S21h: old_infobits_set is the only place a record says the OLD
 	// version's xmax is a MultiXactId (an UPDATE of a row a concurrent xact
 	// holds FOR KEY SHARE). It used to be discarded, so such a stamp replayed
