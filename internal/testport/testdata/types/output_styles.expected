@@ -1,0 +1,148 @@
+-- The text of values: types x settings x the places where a value becomes text.
+\set SHOW_CONTEXT never
+set timezone = 'UTC';
+SET
+create type mood as enum ('happy', 'very sad');
+CREATE TYPE
+create domain dts as timestamptz;
+CREATE DOMAIN
+create table v (id int, ts timestamp, tz timestamptz, d date, t time, ttz timetz, i interval, f4 float4, f8 float8, n numeric(8,3),
+  b bytea, m mood, c char(5), bo bool, r regclass, ty regtype, u uuid, j jsonb, dt dts, rg daterange, tr tstzrange);
+CREATE TABLE
+insert into v values (1, '2020-02-03 04:05:06.789', '2020-07-03 04:05:06+00', '2020-02-03', '04:05:06.5', '04:05:06+02',
+  '1 year 2 mons -3 days 04:05:06.7', 1.1, 0.1, 12.5, '\x01ff41', 'very sad', 'ab', true, 'v', 'int4', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', '{"a": 1}',
+  '2020-07-03 04:05:06+00', '[2020-01-01,2020-02-01)', '[2020-01-01 00:00:00+00,2020-07-01 00:00:00+00)');
+INSERT 0 1
+insert into v values (2, '0044-03-15 00:00:00 BC', 'infinity', '-infinity', '24:00', '00:00-08', '-1 mon', 1e20, 1e-7, 0, '\x', 'happy', '', false, '0', '0', null, '[]', null, 'empty', '(,)');
+INSERT 0 1
+-- defaults
+select id, ts, tz, d, t, ttz, i from v order by id;
+ id |           ts            |           tz           |     d      |     t      |     ttz     |                 i                 
+----+-------------------------+------------------------+------------+------------+-------------+-----------------------------------
+  1 | 2020-02-03 04:05:06.789 | 2020-07-03 04:05:06+00 | 2020-02-03 | 04:05:06.5 | 04:05:06+02 | 1 year 2 mons -3 days +04:05:06.7
+  2 | 0044-03-15 00:00:00 BC  | infinity               | -infinity  | 24:00:00   | 00:00:00-08 | -1 mons
+(2 rows)
+
+select id, f4, f8, n, b, m, c, bo, r, ty, u, j, dt, rg, tr from v order by id;
+ id |  f4   |  f8   |   n    |    b     |    m     |   c   | bo | r |   ty    |                  u                   |    j     |           dt           |           rg            |                         tr                          
+----+-------+-------+--------+----------+----------+-------+----+---+---------+--------------------------------------+----------+------------------------+-------------------------+-----------------------------------------------------
+  1 |   1.1 |   0.1 | 12.500 | \x01ff41 | very sad | ab    | t  | v | integer | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {"a": 1} | 2020-07-03 04:05:06+00 | [2020-01-01,2020-02-01) | ["2020-01-01 00:00:00+00","2020-07-01 00:00:00+00")
+  2 | 1e+20 | 1e-07 |  0.000 | \x       | happy    |       | f  | - | -       |                                      | []       |                        | empty                   | (,)
+(2 rows)
+
+copy v to stdout;
+1	2020-02-03 04:05:06.789	2020-07-03 04:05:06+00	2020-02-03	04:05:06.5	04:05:06+02	1 year 2 mons -3 days +04:05:06.7	1.1	0.1	12.500	\\x01ff41	very sad	ab   	t	v	integer	a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	{"a": 1}	2020-07-03 04:05:06+00	[2020-01-01,2020-02-01)	["2020-01-01 00:00:00+00","2020-07-01 00:00:00+00")
+2	0044-03-15 00:00:00 BC	infinity	-infinity	24:00:00	00:00:00-08	-1 mons	1e+20	1e-07	0.000	\\x	happy	     	f	-	-	\N	[]	\N	empty	(,)
+-- SQL standard
+set datestyle = 'SQL, DMY'; set timezone = 'America/New_York'; set intervalstyle = sql_standard; set extra_float_digits = 0; set bytea_output = escape; set search_path = '';
+SET
+SET
+SET
+SET
+SET
+SET
+select id, ts, tz, d, t, ttz, i from public.v order by id;
+ id |           ts            |           tz            |     d      |     t      |     ttz     |         i          
+----+-------------------------+-------------------------+------------+------------+-------------+--------------------
+  1 | 03/02/2020 04:05:06.789 | 03/07/2020 00:05:06 EDT | 03/02/2020 | 04:05:06.5 | 04:05:06+02 | +1-2 -3 +4:05:06.7
+  2 | 15/03/0044 00:00:00 BC  | infinity                | -infinity  | 24:00:00   | 00:00:00-08 | -0-1
+(2 rows)
+
+select id, f4, f8, n, b, m, c, bo, r, ty, u, j, dt, rg, tr from public.v order by id;
+ id |  f4   |  f8   |   n    |     b     |    m     |   c   | bo |    r     |   ty    |                  u                   |    j     |           dt            |           rg            |                          tr                           
+----+-------+-------+--------+-----------+----------+-------+----+----------+---------+--------------------------------------+----------+-------------------------+-------------------------+-------------------------------------------------------
+  1 |   1.1 |   0.1 | 12.500 | \001\377A | very sad | ab    | t  | public.v | integer | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {"a": 1} | 03/07/2020 00:05:06 EDT | [01/01/2020,01/02/2020) | ["31/12/2019 19:00:00 EST","30/06/2020 20:00:00 EDT")
+  2 | 1e+20 | 1e-07 |  0.000 |           | happy    |       | f  | -        | -       |                                      | []       |                         | empty                   | (,)
+(2 rows)
+
+copy public.v to stdout;
+1	03/02/2020 04:05:06.789	03/07/2020 00:05:06 EDT	03/02/2020	04:05:06.5	04:05:06+02	+1-2 -3 +4:05:06.7	1.1	0.1	12.500	\\001\\377A	very sad	ab   	t	public.v	integer	a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	{"a": 1}	03/07/2020 00:05:06 EDT	[01/01/2020,01/02/2020)	["31/12/2019 19:00:00 EST","30/06/2020 20:00:00 EDT")
+2	15/03/0044 00:00:00 BC	infinity	-infinity	24:00:00	00:00:00-08	-0-1	1e+20	1e-07	0.000		happy	     	f	-	-	\N	[]	\N	empty	(,)
+-- postgres_verbose
+reset search_path;
+RESET
+set datestyle = 'German'; set timezone = 'Asia/Kolkata'; set intervalstyle = postgres_verbose; set extra_float_digits = -3;
+SET
+SET
+SET
+SET
+select id, ts, tz, d, t, ttz, i from v order by id;
+ id |           ts            |           tz            |     d      |     t      |     ttz     |                        i                        
+----+-------------------------+-------------------------+------------+------------+-------------+-------------------------------------------------
+  1 | 03.02.2020 04:05:06.789 | 03.07.2020 09:35:06 IST | 03.02.2020 | 04:05:06.5 | 04:05:06+02 | @ 1 year 2 mons -3 days 4 hours 5 mins 6.7 secs
+  2 | 15.03.0044 00:00:00 BC  | infinity                | -infinity  | 24:00:00   | 00:00:00-08 | @ 1 mon ago
+(2 rows)
+
+select id, f4, f8, n, b, m, c, bo, r, ty, u, j, dt, rg, tr from v order by id;
+ id |  f4   |  f8   |   n    |     b     |    m     |   c   | bo | r |   ty    |                  u                   |    j     |           dt            |           rg            |                          tr                           
+----+-------+-------+--------+-----------+----------+-------+----+---+---------+--------------------------------------+----------+-------------------------+-------------------------+-------------------------------------------------------
+  1 |   1.1 |   0.1 | 12.500 | \001\377A | very sad | ab    | t  | v | integer | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {"a": 1} | 03.07.2020 09:35:06 IST | [01.01.2020,01.02.2020) | ["01.01.2020 05:30:00 IST","01.07.2020 05:30:00 IST")
+  2 | 1e+20 | 1e-07 |  0.000 |           | happy    |       | f  | - | -       |                                      | []       |                         | empty                   | (,)
+(2 rows)
+
+copy v to stdout;
+1	03.02.2020 04:05:06.789	03.07.2020 09:35:06 IST	03.02.2020	04:05:06.5	04:05:06+02	@ 1 year 2 mons -3 days 4 hours 5 mins 6.7 secs	1.1	0.1	12.500	\\001\\377A	very sad	ab   	t	v	integer	a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	{"a": 1}	03.07.2020 09:35:06 IST	[01.01.2020,01.02.2020)	["01.01.2020 05:30:00 IST","01.07.2020 05:30:00 IST")
+2	15.03.0044 00:00:00 BC	infinity	-infinity	24:00:00	00:00:00-08	@ 1 mon ago	1e+20	1e-07	0.000		happy	     	f	-	-	\N	[]	\N	empty	(,)
+-- iso_8601
+set datestyle = 'Postgres, DMY'; set timezone = 'UTC'; set intervalstyle = iso_8601; set extra_float_digits = 3;
+SET
+SET
+SET
+SET
+select id, ts, tz, d, t, ttz, i from v order by id;
+ id |              ts              |              tz              |     d      |     t      |     ttz     |         i         
+----+------------------------------+------------------------------+------------+------------+-------------+-------------------
+  1 | Mon 03 Feb 04:05:06.789 2020 | Fri 03 Jul 04:05:06 2020 UTC | 03-02-2020 | 04:05:06.5 | 04:05:06+02 | P1Y2M-3DT4H5M6.7S
+  2 | Fri 15 Mar 00:00:00 0044 BC  | infinity                     | -infinity  | 24:00:00   | 00:00:00-08 | P-1M
+(2 rows)
+
+select id, f4, f8, n, b, m, c, bo, r, ty, u, j, dt, rg, tr from v order by id;
+ id |  f4   |  f8   |   n    |     b     |    m     |   c   | bo | r |   ty    |                  u                   |    j     |              dt              |           rg            |                               tr                                
+----+-------+-------+--------+-----------+----------+-------+----+---+---------+--------------------------------------+----------+------------------------------+-------------------------+-----------------------------------------------------------------
+  1 |   1.1 |   0.1 | 12.500 | \001\377A | very sad | ab    | t  | v | integer | a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11 | {"a": 1} | Fri 03 Jul 04:05:06 2020 UTC | [01-01-2020,01-02-2020) | ["Wed 01 Jan 00:00:00 2020 UTC","Wed 01 Jul 00:00:00 2020 UTC")
+  2 | 1e+20 | 1e-07 |  0.000 |           | happy    |       | f  | - | -       |                                      | []       |                              | empty                   | (,)
+(2 rows)
+
+copy v to stdout;
+1	Mon 03 Feb 04:05:06.789 2020	Fri 03 Jul 04:05:06 2020 UTC	03-02-2020	04:05:06.5	04:05:06+02	P1Y2M-3DT4H5M6.7S	1.1	0.1	12.500	\\001\\377A	very sad	ab   	t	v	integer	a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11	{"a": 1}	Fri 03 Jul 04:05:06 2020 UTC	[01-01-2020,01-02-2020)	["Wed 01 Jan 00:00:00 2020 UTC","Wed 01 Jul 00:00:00 2020 UTC")
+2	Fri 15 Mar 00:00:00 0044 BC	infinity	-infinity	24:00:00	00:00:00-08	P-1M	1e+20	1e-07	0.000		happy	     	f	-	-	\N	[]	\N	empty	(,)
+-- numbers in geometric values, money, and the changed setting of a running query
+set extra_float_digits = 0; set intervalstyle = postgres; set datestyle = iso; set lc_monetary = 'C';
+SET
+SET
+SET
+SET
+select point(1.0/3, 2), box(point(0.1::float8 + 0.2, 1e30), point(0, 0)), '1.1'::float4::float8, 1.0::float8 / 3, 1234567.891::float4, '{1.1,2,0.3333333333333333333}'::line, 'NaN'::float8, '12.5'::money;
+         point         |        box        |      float8      |     ?column?      |   float4    |           line            | float8 | money  
+-----------------------+-------------------+------------------+-------------------+-------------+---------------------------+--------+--------
+ (0.333333333333333,2) | (0.3,1e+30),(0,0) | 1.10000002384186 | 0.333333333333333 | 1.23457e+06 | {1.1,2,0.333333333333333} |    NaN | $12.50
+(1 row)
+
+select n, interval '1 day 2 hours' * n, set_config('intervalstyle', 'iso_8601', false) from generate_series(1, 2) n;
+ n | ?column? | set_config 
+---+----------+------------
+ 1 | P1DT2H   | iso_8601
+ 2 | P2DT4H   | iso_8601
+(2 rows)
+
+-- a sign before an interval in the style sql_standard
+create table iv (i interval);
+CREATE TABLE
+set intervalstyle = sql_standard;
+SET
+select interval '-1 2:03:04', '-1 2:03:04'::interval, '-1-2 3 4:05:06'::interval, '-1 +2:03:04'::interval, '-1 day 2 hours'::interval, interval '-1 day 2 hours', '-1 2:03'::interval day to minute;
+  interval  |  interval  |     interval     |     interval     |  interval  |  interval  |  interval  
+------------+------------+------------------+------------------+------------+------------+------------
+ -1 2:03:04 | -1 2:03:04 | -1-2 -3 -4:05:06 | +0-0 -1 +2:03:04 | -1 2:00:00 | -1 2:00:00 | -1 2:03:00
+(1 row)
+
+insert into iv values ('-1 2:03:04');
+INSERT 0 1
+set intervalstyle = postgres;
+SET
+select i, interval '-1 2:03:04' from iv;
+         i         |     interval      
+-------------------+-------------------
+ -1 days -02:03:04 | -1 days +02:03:04
+(1 row)
+

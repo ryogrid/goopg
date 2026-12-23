@@ -188,7 +188,6 @@ func ForeignOutput(ctx *Context, typ catalog.Type, d Datum) (string, error) {
 	if d.IsNull() {
 		return "", errors.New("NULL has no text")
 	}
-	cat, zone := ctx.Catalog, timeZoneFromCtx(ctx)
 	if d.Kind == KindString && (typ.IsArray || foreignOutputNested(ctx, typ)) {
 		// The text was made under the session's settings; make it again.
 		cols := []catalog.Column{{Name: "v", Type: typ}}
@@ -201,18 +200,13 @@ func ForeignOutput(ctx *Context, typ catalog.Type, d Datum) (string, error) {
 			}
 		}
 	}
-	s, err := datumToCopyText(typ, d, "ISO", "MDY", zone, "hex", cat, true)
-	if err != nil && d.Kind == KindString {
-		// A parameter the client sent as text.
-		if d, err = evalCast(d, typ.Name, 0, ctx); err != nil {
-			return "", err
-		}
-		s, err = datumToCopyText(typ, d, "ISO", "MDY", zone, "hex", cat, true)
-	}
+	d, err := inputOfText(ctx, typ, d) // a parameter the client sent
 	if err != nil {
-		return "", &ExecError{Code: "XX000", Message: fmt.Sprintf("could not convert a value of type %s to text: %v", typ.Name, err)}
+		return "", err
 	}
-	return s, nil
+	style := storedOutputStyle
+	style.Zone = timeZoneFromCtx(ctx)
+	return outputTextStyled(ctx, typ, d, &style), nil
 }
 
 // foreignOutputNested reports the types that hold values of other types.

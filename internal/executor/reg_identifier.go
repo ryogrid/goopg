@@ -763,6 +763,13 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 		return "-"
 	}
 	im, hasIM := cat.(*catalog.InMemory)
+	qualifySchema := qualify
+	qualify = func(schema string) bool {
+		if schema == "" { // the objects of public do not name it
+			schema = "public"
+		}
+		return qualifySchema(schema)
+	}
 	switch strings.ToLower(typeName) {
 	case "regclass":
 		if hasIM {

@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/utils/mb"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -132,43 +131,6 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 	if !binary {
 		format = copyToFormatFromOptions(plan.Options)
 	}
-	dateStyle, dateOrder := "ISO", "MDY"
-	// timeZone feeds the timestamptz columns only (config.FormatTimestampTZ);
-	// "" means the boot default, UTC.
-	timeZone := ""
-	// byteaMode feeds the bytea columns (M0134-0001 S12); "hex" is the boot
-	// default, matching dispatch.go's appendTypedCellText (SELECT wire) so
-	// COPY TO and SELECT agree on the same `bytea_output` GUC.
-	byteaMode := "hex"
-	if ctx.GetSetting != nil {
-		if v, ok := ctx.GetSetting("datestyle"); ok {
-			dateStyle, dateOrder = misc.ParseDateStyleValue(v)
-		}
-		if v, ok := ctx.GetSetting("timezone"); ok {
-			timeZone = v
-		}
-		if v, ok := ctx.GetSetting("bytea_output"); ok {
-			byteaMode = v
-		}
-	}
-	// M0119-0006 (68th slice): the catalog + search-path-qualify flag the reg*
-	// renderer needs. qualify is the negation of RegObjectSchemaVisible — a
-	// regtype name is schema-qualified only when "public" is NOT on the
-	// session's effective search_path, the same rule the SELECT path applies
-	// via internal/server's publicSchemaVisible. argVisible is the regprocedure
-	// ARGLIST's per-arg-type visibility predicate (73rd slice, deferral row
-	// 1342) — RegObjectSchemaVisible per schema, exactly what the SELECT wire
-	// path passes. A nil ctx keeps all nil/false (numeric rendering), matching
-	// the pre-68th callers.
-	var cat catalog.Catalog
-	qualify := false
-	var argVisible func(s string) bool
-	if ctx != nil {
-		cat = ctx.Catalog
-		qualify = !RegObjectSchemaVisible(ctx, "public")
-		argVisible = func(s string) bool { return RegObjectSchemaVisible(ctx, s) }
-	}
-
 	src, cols, projection, buildErr := buildCopySource(plan)
 	if buildErr != nil {
 		return 0, binary, buildErr
@@ -191,20 +153,7 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 		}
 	}
 
-	// Their names are those of the session's database, which the encoders do
-	// not know.
-	var regTypes []string
-	if ctx != nil && !binary {
-		for i, c := range cols {
-			if !c.Type.IsArray && isRegIdentifierTypeName(c.Type.Name) {
-				if regTypes == nil {
-					regTypes = make([]string, len(cols))
-				}
-				regTypes[i] = c.Type.Name
-			}
-		}
-	}
-
+	out := NewRowOutput(ctx, len(cols), func(i int) catalog.Type { return cols[i].Type })
 	var buf []byte
 	for {
 		slot, nextErr := src.Next()
@@ -222,22 +171,19 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 			}
 			row = projected
 		}
-		if regTypes != nil {
-			row = regFieldsAsNames(ctx, regTypes, row)
-		}
 		buf = buf[:0]
 		var encErr error
 		switch {
 		case binary:
 			buf, encErr = AppendCopyBinaryRow(buf, row, cols)
 		case format.csv:
-			buf, encErr = EncodeCopyCsvRow(buf, row, cols, format, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, argVisible)
+			buf, encErr = appendCopyCsvRow(buf, row, cols, format, out)
 		default:
 			delim, nullStr := format.delim, format.nullStr
 			if delim == 0 {
 				delim = '\t'
 			}
-			buf, encErr = EncodeCopyTextRowDelim(buf, row, cols, delim, nullStr, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, argVisible)
+			buf, encErr = appendCopyTextRow(buf, row, out, delim, nullStr)
 		}
 		if encErr != nil {
 			return count, binary, encErr

@@ -5483,6 +5483,12 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 		}
 		intTarget := strings.ToLower(targetType)
 		switch intTarget {
+		case "float8", "double precision":
+			if isFloat4Source { // ftod: the digits of the float4, not of its text
+				if f, err := strconv.ParseFloat(d.Format(), 32); err == nil {
+					return floatTextDatum(PGFloatOut(f, 64)), nil
+				}
+			}
 		case "int2", "smallint":
 			n, err := roundFn(d, pos)
 			if err != nil {
@@ -6485,7 +6491,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return d, nil
 		}
 		if d.Kind == KindString {
-			months, days, micros, ok := parseIntervalCastString(d.StringValue())
+			months, days, micros, ok := parseIntervalCastString(intervalBody(ctx, d.StringValue()))
 			if !ok {
 				return Datum{}, intervalInputExecError(d.StringValue(), "second", pos)
 			}
@@ -9560,6 +9566,17 @@ func parseIntervalCastString(s string) (months, days int32, micros int64, ok boo
 	return parser.ParseIntervalBody(s)
 }
 
+// intervalBody is the text of an interval as IntervalStyle has it read.
+func intervalBody(ctx *Context, s string) string {
+	if len(s) == 0 || s[0] != '-' && s[0] != ' ' || ctx == nil || ctx.GetSetting == nil {
+		return s
+	}
+	if v, _ := ctx.GetSetting("intervalstyle"); !strings.EqualFold(v, "sql_standard") {
+		return s
+	}
+	return parser.SQLStandardIntervalBody(s)
+}
+
 // intervalInputExecError is interval_in's error for a body the decoder
 // rejected: 22007 invalid input syntax, 22015 "interval field value out of
 // range" (DTERR_FIELD_OVERFLOW) or 22008 "interval out of range"
@@ -9659,7 +9676,7 @@ func evalIntervalLit(x *optimizer.IntervalLit) (Datum, error) {
 // evalIntervalLit takes for `interval '90' minute`. An already-typed interval
 // operand (`some_interval::interval minute`) is only truncated/rounded, never
 // reinterpreted. unimplemented_feat #5(d-iv).
-func applyIntervalCastTypmod(v Datum, typmod int64, pos int) (Datum, error) {
+func applyIntervalCastTypmod(ctx *Context, v Datum, typmod int64, pos int) (Datum, error) {
 	if v.IsNull() {
 		return NullDatum, nil
 	}
@@ -9676,7 +9693,7 @@ func applyIntervalCastTypmod(v Datum, typmod int64, pos int) (Datum, error) {
 	case KindInterval:
 		months, days, micros = v.IntervalMonthsValue(), v.IntervalDaysValue(), v.IntervalMicrosValue()
 	case KindString:
-		s := v.StringValue()
+		s := intervalBody(ctx, v.StringValue())
 		// interval 'infinity' / '-infinity' carries through unchanged (the
 		// typmod is ignored), mirroring evalIntervalLit's infinity pre-emption.
 		if mo, d, mu, isInf := parser.IntervalInfinitySentinel(s); isInf {
@@ -20509,7 +20526,7 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 	// cannot be applied as a post-hoc truncation of an already-parsed value.
 	// unimplemented_feat #5(d-iv).
 	if x.Typmod != 0 && strings.EqualFold(x.TargetType, "interval") {
-		return applyIntervalCastTypmod(v, x.Typmod, x.Pos())
+		return applyIntervalCastTypmod(ctx, v, x.Typmod, x.Pos())
 	}
 	// `::regclass` is catalog-aware in both directions:
 	//   - `<oid>::regclass` renders as the relation name (PG's regclassout)

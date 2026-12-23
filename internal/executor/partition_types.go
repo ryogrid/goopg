@@ -332,8 +332,7 @@ func partitionKeyEncoder(im *catalog.InMemory, col partition.KeyCol) func(ctx *C
 			if err != nil {
 				return nil, err
 			}
-			s, err := datumToCopyText(col.Type, c, "ISO", "YMD", "UTC", "hex", ctx.Catalog, true)
-			return []byte(s), err
+			return []byte(outputTextStyled(ctx, col.Type, c, &storedOutputStyle)), nil
 		}
 	case "time", "time without time zone":
 		return func(ctx *Context, d Datum) ([]byte, error) {
@@ -390,9 +389,19 @@ func partitionBoundValue(ctx *Context, key *partition.Key, i int, d Datum) (part
 // partitionValueText is the output of the type's output function, independent
 // of the settings of the session.
 func partitionValueText(ctx *Context, typ catalog.Type, d Datum) (string, error) {
-	text, err := datumToCopyText(typ, d, "ISO", "YMD", "UTC", "hex", ctx.Catalog, true)
-	return strings.Clone(text), err
+	d, err := inputOfText(ctx, typ, d)
+	if err != nil {
+		return "", err
+	}
+	return strings.Clone(outputTextStyled(ctx, typ, d, &storedOutputStyle)), nil
 }
+
+// storedOutputStyle is the style of values kept as text in the catalogs.
+var storedOutputStyle = func() OutputStyle {
+	st := CanonicalOutputStyle
+	st.QualifyNames = true
+	return st
+}()
 
 // partitionLiteral prints a value of the type as get_const_expr (ruleutils.c)
 // does without a type label.

@@ -761,6 +761,9 @@ func buildIntervalLit(pos int, body string) Expr {
 	if val, unit, ok := SplitEmbeddedInterval(body); ok {
 		return NewIntervalLitEmbedded(pos, val, unit)
 	}
+	if SQLStandardIntervalBody(body) != body {
+		return nil // depends on IntervalStyle: interval_in at run time
+	}
 	if m, d, us, ok := ParseIntervalBody(body); ok {
 		return NewIntervalLitPre(pos, m, d, us)
 	}

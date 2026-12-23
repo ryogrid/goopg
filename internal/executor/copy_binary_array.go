@@ -131,11 +131,7 @@ func arrayRecvBinary(t catalog.Type, payload []byte) (Datum, error) {
 		off += l
 		// array_out's element output: the element type's text form in the
 		// canonical ISO / hex styles goopg stores arrays in.
-		txt, err := datumToCopyText(elemType, ed, "ISO", "MDY", "", "hex", nil, false)
-		if err != nil {
-			return Datum{}, err
-		}
-		elems[i] = txt
+		elems[i] = outputTextStyled(nil, elemType, ed, &CanonicalOutputStyle)
 	}
 	if off != len(payload) {
 		return bad()

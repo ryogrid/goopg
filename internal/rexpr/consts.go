@@ -364,11 +364,6 @@ func (r *resolver) eval(sql string, typ uint32) string {
 	if (typ == parsefunc.TimestamptzOID || typ == parsefunc.TimetzOID) && r.s.Settings == nil {
 		parsefunc.Fail("the session's time zone is not known")
 	}
-	if typ == parsefunc.IntervalOID && r.s.Settings != nil {
-		if v, _ := r.s.Settings("intervalstyle"); strings.EqualFold(v, "sql_standard") {
-			parsefunc.Fail("interval under IntervalStyle sql_standard") // it changes how signs are read, which goopg ignores
-		}
-	}
 	in := executor.ConstContext(evalCatalog(), r.s.Settings)
 	in.Now = r.s.Now
 	out := executor.ConstContext(evalCatalog(), func(name string) (string, bool) {

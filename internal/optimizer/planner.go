@@ -19162,6 +19162,8 @@ func exprType(e Expr) catalog.Type {
 			// same category of gap as pg_notification_queue_usage above
 			// (M0134-0091). M0134-0098.
 			return catalog.Type{Name: "float8"}
+		case "point":
+			return catalog.Type{Name: "point"}
 		case "center":
 			// center(circle)/center(box) → point (circle_center /
 			// box_center, geo_ops.c). M0134-0098.

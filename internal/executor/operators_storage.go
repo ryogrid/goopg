@@ -2758,7 +2758,11 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// INSERT path. Parse through the SAME ParseIntervalBody tokenizer
 			// encodeValuePG uses (not evalCast's limited `<n> <unit>` arm), then
 			// apply AdjustIntervalForTypmod exactly as interval_in does at input.
-			coerced, cerr = roundIntervalDatumToTypmod(row[i], intervalColumnTypmod(col.Type))
+			v := row[i]
+			if v.Kind == KindString {
+				v = NewStringDatum(intervalBody(ctx, v.StringValue()))
+			}
+			coerced, cerr = roundIntervalDatumToTypmod(v, intervalColumnTypmod(col.Type))
 		case "numeric", "decimal":
 			coerced, cerr = evalCast(row[i], "numeric", pos, ctx)
 			// The column's numeric(p,s) typmod rounds and pads the stored
@@ -3181,47 +3185,14 @@ func formatRowForDetail(ctx *Context, cols []catalog.Column, row Row) string {
 	return "Failing row contains (" + strings.Join(parts, ", ") + ")."
 }
 
-// detailValueText renders one non-NULL value of a constraint-violation
-// DETAIL ("Failing row contains (…)", "Key (…)=(…)") with its column type's
-// output function under the session's DateStyle, TimeZone and bytea_output.
-// PG's ExecBuildSlotValueDescription and BuildIndexValueDescription call
-// OidOutputFunctionCall per value; Datum.Format rendered a date as
-// 01-02-2020, a timestamp with six fraction digits, and a time with a
-// 1970-01-01 date (M0146-0083). datumToCopyText is the typed output path
-// COPY TO uses; on an error it falls back to Format.
+// detailValueText is the text of a value in a DETAIL ("Failing row contains (…)",
+// "Key (…)=(…)").
 func detailValueText(ctx *Context, typ catalog.Type, d Datum) string {
-	if ctx != nil && d.Kind == KindInt && !typ.IsArray && isRegIdentifierTypeName(typ.Name) {
-		return RegOutSession(ctx, typ.Name, uint32(d.Int))
+	// A row rejected before it is stored can hold a default or a literal as text.
+	if v, err := inputOfText(ctx, typ, d); err == nil {
+		d = v
 	}
-	dateStyle, dateOrder := dateStyleFromCtx(ctx)
-	timeZone := timeZoneFromCtx(ctx)
-	byteaMode := "hex"
-	var cat catalog.Catalog
-	qualify := false
-	var visible func(string) bool
-	if ctx != nil {
-		if ctx.GetSetting != nil {
-			if v, ok := ctx.GetSetting("bytea_output"); ok {
-				byteaMode = v
-			}
-		}
-		cat = ctx.Catalog
-		qualify = !RegObjectSchemaVisible(ctx, "public")
-		visible = func(s string) bool { return RegObjectSchemaVisible(ctx, s) }
-	}
-	// A row rejected before storage can still hold a DEFAULT or literal as
-	// its input text ('1 day 2 hours' for an interval column). PG has
-	// already run the type's input function by then, so do the same before
-	// rendering.
-	if d.Kind == KindString && !isTextTypeName(strings.ToLower(typ.Name)) && typ.Name != "" && !typ.IsArray {
-		if cv, err := evalCast(d, typ.Name, 0, ctx); err == nil && !cv.IsNull() {
-			d = cv
-		}
-	}
-	if s, err := datumToCopyText(typ, d, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, visible); err == nil {
-		return s
-	}
-	return d.Format()
+	return OutputText(ctx, typ, d)
 }
 
 // remapRowForPartition reorders a row from the parent's column layout to the

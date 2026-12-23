@@ -60,9 +60,7 @@ func EvalConstSQL(expr string, typ catalog.Type, in, out *Context) (text string,
 	if row[0].IsNull() {
 		return "", true, nil
 	}
-	style, order := dateStyleFromCtx(out)
-	text, err = datumToCopyText(typ, row[0], style, order, timeZoneFromCtx(out), "hex", cat, false)
-	return text, false, err
+	return OutputText(out, typ, row[0]), false, nil
 }
 
 // ConstContext is a Context for EvalConstSQL: no storage, no snapshot, only

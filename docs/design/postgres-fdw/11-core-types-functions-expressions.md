@@ -318,12 +318,14 @@ are *stored in a Datum as output text*, made under the session's settings at dec
 untyped formatter and so writes OIDs for reg* types.
 
 **Change.**
-- `executor.OutputText(d Datum, t catalog.Type, s *OutputStyle) string` = `OidOutputFunctionCall`. `OutputStyle` holds DateStyle, order, zone, IntervalStyle, extra_float_digits, bytea_output,
-  lc_monetary and a reg* resolver with `search_path`, built once per statement.
+- `executor.OutputText(ctx, t catalog.Type, d Datum) string` = `OidOutputFunctionCall` (`output_text.go`). `RowOutput` is the same for the rows of a result or of COPY: it chooses the function of each column once, and per
+  row it reads only the settings these functions depend on, as `set_config` in a row changes the output of the next. `OutputStyle` holds DateStyle, order, zone, IntervalStyle, extra_float_digits, bytea_output,
+  lc_monetary. Names of reg* values are resolved under the session's `search_path`.
 - Used at **all** boundaries: wire, COPY, cast to text, `||`, `concat`, `format`, `array_to_string`, `string_agg`, record and array output, RAISE, error DETAIL. Types come from `exprType`, not from the Datum.
 - **Canonical inner text**: inside a Datum, arrays and records hold elements in a fixed form: ISO dates, postgres intervals, shortest floats,
   hex bytea, OIDs for reg*. `OutputText` parses and writes again only if the element type is reg* or a setting deviates, so the usual case costs one test of a flag. Decode no longer
   reads settings, which also makes cached rows independent of `SET`. The `array.OutputStyle` parameter of the decoder goes away.
+- Input under `IntervalStyle` sql_standard: one leading sign holds for all fields (`DecodeInterval`). Not yet for COPY FROM and an untyped literal next to an operator.
 - `EncodeInterval` (utils/adt/datetime.c) for sql_standard, postgres_verbose, iso_8601; `float8out_internal`/`float4out`: `extra_float_digits > 0` → shortest, else `%.*g` with 15 (6) + digits.
 - Input of reg* arrays gives OIDs; comparison `regclass = ANY` works on OIDs. An error position in a reg* literal points at the literal.
 - `regconfig`, `regdictionary`, `regcollation` input looks the name up: 42704 "text search configuration \"%s\" does not exist" (`regconfigin`).

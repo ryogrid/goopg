@@ -1,0 +1,378 @@
+package executor
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/utils/adt/array"
+	"github.com/goopg/goopg/internal/utils/adt/datetime"
+	"github.com/goopg/goopg/internal/utils/misc"
+)
+
+// OutputStyle holds the settings output functions depend on.
+type OutputStyle struct {
+	DateStyle, DateOrder string
+	Zone                 string
+	Interval             datetime.IntervalStyle
+	FloatDigits          int // extra_float_digits
+	ByteaOutput          string
+	Monetary             string // lc_monetary
+	// QualifyNames writes the names of all objects outside of pg_catalog with their
+	// schema, as under an empty search_path.
+	QualifyNames bool
+}
+
+// CanonicalOutputStyle is the style of the text values have inside the server.
+var CanonicalOutputStyle = OutputStyle{DateStyle: "ISO", DateOrder: "MDY", Zone: "UTC", FloatDigits: 1, ByteaOutput: "hex", Monetary: "C"}
+
+// styleNeeds are the settings the output function of a type reads.
+type styleNeeds uint8
+
+const (
+	needDateStyle styleNeeds = 1 << iota
+	needZone
+	needInterval
+	needFloatDigits
+	needBytea
+	needMonetary
+	needAll = needDateStyle | needZone | needInterval | needFloatDigits | needBytea | needMonetary
+)
+
+var outputSettings = [...]struct {
+	need styleNeeds
+	name string
+	set  func(*OutputStyle, string)
+}{
+	{needDateStyle, "datestyle", func(s *OutputStyle, v string) { s.DateStyle, s.DateOrder = misc.ParseDateStyleValue(v) }},
+	{needZone, "timezone", func(s *OutputStyle, v string) { s.Zone = v }},
+	{needInterval, "intervalstyle", func(s *OutputStyle, v string) { s.Interval = datetime.ParseIntervalStyle(v) }},
+	{needFloatDigits, "extra_float_digits", func(s *OutputStyle, v string) {
+		if n, err := strconv.Atoi(v); err == nil {
+			s.FloatDigits = n
+		}
+	}},
+	{needBytea, "bytea_output", func(s *OutputStyle, v string) { s.ByteaOutput = strings.ToLower(v) }},
+	{needMonetary, "lc_monetary", func(s *OutputStyle, v string) { s.Monetary = v }},
+}
+
+// outputStyleFor reads the settings needs asks for; the others have their
+// defaults.
+func outputStyleFor(ctx *Context, needs styleNeeds) OutputStyle {
+	st := CanonicalOutputStyle
+	if needs == 0 || ctx == nil || ctx.GetSetting == nil {
+		return st
+	}
+	for i := range outputSettings {
+		if s := &outputSettings[i]; needs&s.need != 0 {
+			if v, ok := ctx.GetSetting(s.name); ok {
+				s.set(&st, v)
+			}
+		}
+	}
+	return st
+}
+
+type outputKind uint8
+
+const (
+	outputPlain outputKind = iota // the text of the Datum is the type's
+	outputByDatum                 // a type the Datum has to tell
+	outputFloat
+	outputGeometric
+	outputBpchar
+	outputDate
+	outputTimestamp
+	outputTimestampTZ
+	outputTime
+	outputTimeTZ
+	outputInterval
+	outputBytea
+	outputMoney
+	outputReg
+	outputXid8
+)
+
+// outputFunc is the output function of a type.
+type outputFunc struct {
+	kind  outputKind
+	bits  int // of a float
+	needs styleNeeds
+	typ   catalog.Type
+}
+
+// outputFuncFor finds the output function of a type; that of a domain is its
+// base type's.
+func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
+	f := outputFunc{typ: typ}
+	if typ.IsArray || strings.HasSuffix(typ.Name, "[]") {
+		return f
+	}
+	switch name := strings.ToLower(typ.Name); name {
+	case "int4", "int8", "int2", "text", "varchar", "bool", "numeric", "integer", "bigint", "oid", "name":
+	case "float8", "double precision", "double", "float":
+		f.kind, f.bits, f.needs = outputFloat, 64, needFloatDigits
+	case "float4", "real":
+		f.kind, f.bits, f.needs = outputFloat, 32, needFloatDigits
+	case "point", "lseg", "box", "path", "polygon", "circle", "line":
+		f.kind, f.needs = outputGeometric, needFloatDigits
+	case "char", "bpchar", "character":
+		f.kind = outputBpchar
+	case "date":
+		f.kind, f.needs = outputDate, needDateStyle
+	case "timestamp", "timestamp without time zone":
+		f.kind, f.needs = outputTimestamp, needDateStyle
+	case "timestamptz", "timestamp with time zone":
+		f.kind, f.needs = outputTimestampTZ, needDateStyle|needZone
+	case "time", "time without time zone":
+		f.kind = outputTime
+	case "timetz", "time with time zone":
+		f.kind = outputTimeTZ
+	case "interval":
+		f.kind, f.needs = outputInterval, needInterval
+	case "bytea":
+		f.kind, f.needs = outputBytea, needBytea
+	case "money":
+		f.kind, f.needs = outputMoney, needMonetary
+	case "xid8":
+		f.kind = outputXid8
+	default:
+		if isRegIdentifierTypeName(name) {
+			f.kind = outputReg
+			break
+		}
+		if catalog.TypeNameToOID(name) != catalog.OIDText {
+			break
+		}
+		if c, err := domainOfType(ctx, typ.Name); err == nil && c != nil {
+			return outputFuncFor(ctx, c.base)
+		}
+		f.kind = outputByDatum
+	}
+	return f
+}
+
+// append is OutputFunctionCall. A Datum that is not of the type's kind is text
+// that the function has written already, or a literal.
+func (f *outputFunc) append(dst []byte, d Datum, st *OutputStyle, ctx *Context) []byte {
+	switch f.kind {
+	case outputFloat:
+		return appendFloatOut(dst, d, f.bits, st.FloatDigits)
+	case outputGeometric:
+		if st.FloatDigits <= 0 && d.Kind == KindString {
+			return appendFloatsOfText(dst, d.StringValue(), st.FloatDigits)
+		}
+	case outputBpchar:
+		if d.Kind == KindString {
+			return append(dst, catalog.PadBpchar(f.typ, d.StringValue())...)
+		}
+	case outputDate, outputTimestamp, outputTimestampTZ:
+		if d.Kind == KindTime {
+			if text, ok := infiniteTimeText(d); ok {
+				return append(dst, text...)
+			}
+			switch f.kind {
+			case outputDate:
+				return append(dst, misc.FormatDate(d.TimeValue(), st.DateStyle, st.DateOrder)...)
+			case outputTimestamp:
+				return append(dst, misc.FormatTimestamp(d.TimeValue(), st.DateStyle, st.DateOrder)...)
+			}
+			return append(dst, misc.FormatTimestampTZ(d.TimeValue(), st.DateStyle, st.DateOrder, st.Zone)...)
+		}
+	case outputTime:
+		if d.Kind == KindTime {
+			return append(dst, datetime.FormatTime(pgTimeMicros(d.TimeValue()))...)
+		}
+	case outputTimeTZ:
+		if d.Kind == KindTime {
+			return append(dst, datetime.FormatTimeTZ(pgTimeMicros(d.TimeValue()), int32(-d.TimeTZOffsetSecs()))...)
+		}
+	case outputInterval:
+		if d.Kind == KindInterval {
+			return append(dst, datetime.EncodeInterval(d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue(), st.Interval)...)
+		}
+	case outputBytea:
+		if d.Kind == KindBytes {
+			return append(dst, array.ByteaOutStyled(d.BytesValue(), st.ByteaOutput)...)
+		}
+	case outputMoney:
+		return append(dst, MoneyTextLocale(d, st.Monetary)...)
+	case outputReg:
+		if d.Kind == KindInt {
+			return append(dst, regOutStyled(ctx, f.typ.Name, uint32(d.Int), st)...)
+		}
+	case outputXid8:
+		if d.Kind == KindInt { // a uint64 in an int64
+			return strconv.AppendUint(dst, uint64(d.Int), 10)
+		}
+	case outputByDatum:
+		return appendByDatum(dst, d, ctx)
+	}
+	switch d.Kind {
+	case KindTime, KindInterval:
+		return appendByDatum(dst, d, ctx) // an expression the planner gave another type
+	}
+	return d.AppendValueText(dst)
+}
+
+func regOutStyled(ctx *Context, typeName string, oid uint32, st *OutputStyle) string {
+	switch {
+	case ctx == nil:
+		return RegOut(typeName, oid, nil, st.QualifyNames)
+	case st.QualifyNames:
+		return RegOut(typeName, oid, ctx.Catalog, true, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	}
+	return RegOutSession(ctx, typeName, oid)
+}
+
+// appendByDatum writes a value whose type is not known.
+func appendByDatum(dst []byte, d Datum, ctx *Context) []byte {
+	switch d.Kind {
+	case KindTime:
+		st := outputStyleFor(ctx, needDateStyle|needZone)
+		return append(dst, formatTimeDatumDateStyle(d, st.DateStyle, st.DateOrder, st.Zone)...)
+	case KindInterval:
+		st := outputStyleFor(ctx, needInterval)
+		return append(dst, datetime.EncodeInterval(d.IntervalMonthsValue(), d.IntervalDaysValue(), d.IntervalMicrosValue(), st.Interval)...)
+	case KindBytes:
+		st := outputStyleFor(ctx, needBytea)
+		return append(dst, array.ByteaOutStyled(d.BytesValue(), st.ByteaOutput)...)
+	}
+	return d.AppendValueText(dst)
+}
+
+// OutputText is OidOutputFunctionCall under the settings of the session: the text of
+// a value of type typ that is not NULL. All text the user sees comes from here
+// or from RowOutput.
+func OutputText(ctx *Context, typ catalog.Type, d Datum) string {
+	f := outputFuncFor(ctx, typ)
+	if f.kind == outputPlain && d.Kind == KindString {
+		return d.StringValue()
+	}
+	st := outputStyleFor(ctx, f.needs)
+	return string(f.append(nil, d, &st, ctx))
+}
+
+// outputTextStyled is OutputText under a given style.
+func outputTextStyled(ctx *Context, typ catalog.Type, d Datum, st *OutputStyle) string {
+	f := outputFuncFor(ctx, typ)
+	return string(f.append(nil, d, st, ctx))
+}
+
+// inputOfText is the value of a Datum that still is the input text of its type, like
+// a default or a parameter the client sent.
+func inputOfText(ctx *Context, typ catalog.Type, d Datum) (Datum, error) {
+	if d.Kind != KindString || typ.IsArray || typ.Name == "" || isTextTypeName(strings.ToLower(typ.Name)) {
+		return d, nil
+	}
+	v, err := evalCast(d, typ.Name, 0, ctx)
+	if err != nil || v.IsNull() {
+		return d, err
+	}
+	return v, nil
+}
+
+// RowOutput holds the output functions of the columns of a result.
+type RowOutput struct {
+	ctx   *Context
+	funcs []outputFunc
+	needs styleNeeds
+	raw   [len(outputSettings)]string
+	st    OutputStyle
+	buf   []byte
+}
+
+// NewRowOutput finds the output functions of the types.
+func NewRowOutput(ctx *Context, n int, typ func(i int) catalog.Type) *RowOutput {
+	r := &RowOutput{ctx: ctx, funcs: make([]outputFunc, n)}
+	for i := range r.funcs {
+		r.funcs[i] = outputFuncFor(ctx, typ(i))
+		r.needs |= r.funcs[i].needs
+	}
+	r.st = CanonicalOutputStyle
+	r.NextRow()
+	return r
+}
+
+// NextRow notices settings the row before has changed (set_config).
+func (r *RowOutput) NextRow() {
+	if r.needs == 0 || r.ctx == nil || r.ctx.GetSetting == nil {
+		return
+	}
+	for i := range outputSettings {
+		if s := &outputSettings[i]; r.needs&s.need != 0 {
+			if v, ok := r.ctx.GetSetting(s.name); ok && v != r.raw[i] {
+				r.raw[i] = v
+				s.set(&r.st, v)
+			}
+		}
+	}
+}
+
+// Append writes the text of column i, which is not NULL. A column that is not in the
+// schema has the text its Datum has.
+func (r *RowOutput) Append(dst []byte, i int, d Datum) []byte {
+	if i >= len(r.funcs) {
+		return d.AppendValueText(dst)
+	}
+	return r.funcs[i].append(dst, d, &r.st, r.ctx)
+}
+
+// text is Append for a caller that copies the text before the next call.
+func (r *RowOutput) text(i int, d Datum) []byte {
+	r.buf = r.Append(r.buf[:0], i, d)
+	return r.buf
+}
+
+// appendFloatOut is float4out and float8out. A float is a number or its text
+// here.
+func appendFloatOut(dst []byte, d Datum, bits, digits int) []byte {
+	var v float64
+	if d.Kind == KindInt {
+		if v = float64(d.Int); bits == 32 {
+			v = float64(float32(d.Int))
+		}
+	} else {
+		text := d.Format()
+		var err error
+		if v, err = strconv.ParseFloat(text, bits); err != nil {
+			return append(dst, text...)
+		}
+	}
+	return append(dst, floatOut(v, bits, digits)...)
+}
+
+// floatOut is float8out_internal: the shortest text that reads back as v, or %.*g when
+// extra_float_digits is not positive.
+func floatOut(v float64, bits, digits int) string {
+	if digits > 0 || v != v || v-v != 0 {
+		return PGFloatOut(v, bits)
+	}
+	precision := 15 // DBL_DIG
+	if bits == 32 {
+		precision = 6 // FLT_DIG
+	}
+	return strconv.FormatFloat(v, 'g', max(precision+digits, 1), 64)
+}
+
+// appendFloatsOfText copies the text of a geometric value and writes its
+// coordinates again.
+func appendFloatsOfText(dst []byte, text string, digits int) []byte {
+	for len(text) > 0 {
+		n := strings.IndexAny(text, "()[]{}<>,")
+		if n < 0 {
+			n = len(text)
+		}
+		if v, err := strconv.ParseFloat(text[:n], 64); err == nil {
+			dst = append(dst, floatOut(v, 64, digits)...)
+		} else {
+			dst = append(dst, text[:n]...)
+		}
+		if n < len(text) {
+			dst = append(dst, text[n])
+			n++
+		}
+		text = text[n:]
+	}
+	return dst
+}
