@@ -760,6 +760,9 @@ type rangeBinding struct {
 	// star, if set, lists the columns of `*` and of the whole row, which are
 	// in another order than table's (planForeignMembers).
 	star []int
+	// view marks the target of UPDATE or DELETE that is a view: it has no system
+	// columns, though table is its base table.
+	view bool
 	// qualifiedOnly hides this binding from the unqualified
 	// column-resolution path AND restricts qualified matches to
 	// alias-only (never via the underlying table's catalog name).
@@ -16152,6 +16155,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// expression resolution only otherwise; see the note in planSelect.
 		retCtx := singleBindingContext(retTbl, retAlias, ps)
 		retCtx.bindings[0].star = outerColMap
+		retCtx.bindings[0].view = outerColMap != nil
 		if foreign != nil {
 			addTargetCtid(retCtx)
 		}
@@ -16906,7 +16910,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// reference their columns.  M0097-0065.
 	if len(s.From) > 0 {
 		bindings := []rangeBinding{
-			{table: resolveScope, star: viewStar, alias: targetAlias, offset: 0, sourceIdx: 1},
+			{table: resolveScope, star: viewStar, view: viewStar != nil, alias: targetAlias, offset: 0, sourceIdx: 1},
 		}
 		sch := tableSchemaWithSource(resolveScope, 1)
 		bindings, scans, joined, err := planJoinedItems(s.From, bindings, len(tbl.Columns), cat, ps, scope)
@@ -16964,7 +16968,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 
 	ctx := singleBindingContext(resolveScope, targetAlias, ps)
-	ctx.bindings[0].star = viewStar
+	ctx.bindings[0].star, ctx.bindings[0].view = viewStar, viewStar != nil
 	ctx.cat = cat
 	// A-01(ii) cut 2: SET / WHERE sublinks allocate from the statement scope.
 	ctx.rtScope = scope
@@ -17106,7 +17110,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// UPDATE … FROM path in planUpdate.
 	if len(s.Using) > 0 {
 		bindings := []rangeBinding{
-			{table: resolveScope, star: viewStar, alias: targetAlias, offset: 0, sourceIdx: 1},
+			{table: resolveScope, star: viewStar, view: viewStar != nil, alias: targetAlias, offset: 0, sourceIdx: 1},
 		}
 		sch := tableSchemaWithSource(resolveScope, 1)
 		bindings, scans, joined, err := planJoinedItems(s.Using, bindings, len(tbl.Columns), cat, ps, scope)
@@ -17155,7 +17159,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 
 	ctx := singleBindingContext(resolveScope, targetAlias, ps)
-	ctx.bindings[0].star = viewStar
+	ctx.bindings[0].star, ctx.bindings[0].view = viewStar, viewStar != nil
 	// When an explicit alias is set, using the original table name in WHERE
 	// must produce the PostgreSQL-specific error. M0097-0003.
 	if s.Target.Alias != "" {

@@ -536,7 +536,10 @@ func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error)
 	}
 	row = m.toTarget(full)
 	if dst.ForeignServerName != "" {
-		return dst, row, o.tree.checkRoute(dst)
+		if err := o.tree.checkRoute(dst); err != nil {
+			return nil, nil, err
+		}
+		return dst, row, nil
 	}
 	return dst, remapRowForPartition(o.plan.Table.Columns, dst.Columns, row), nil
 }
