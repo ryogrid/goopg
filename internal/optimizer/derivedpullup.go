@@ -913,7 +913,9 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 		elems[i] = pulledDerivedRef(e, pos, level)
 		types[i] = exprType(e)
 	}
-	return &RowExpr{pos: pos, Elems: elems, Types: types}
+	// No outer join is above a pulled-up table, so its row is never NULL, though
+	// an outer join inside it can make every field NULL.
+	return &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1}
 }
 
 // pulledDerivedTable is the derived table as a catalog-shaped relation, for

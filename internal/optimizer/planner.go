@@ -595,7 +595,7 @@ type resolveContext struct {
 	// pullupModes holds the sublinks that are not to be pulled up as flat lists
 	// of relations, by body (demotePullup); opaqueFrom says that the FROM clause
 	// is one leaf (searchAboveFrom).
-	pullupModes map[*parser.SelectStmt]pullupMode
+	pullupModes map[pullupKey]pullupMode
 	opaqueFrom  bool
 	// repeatPullup pulls the sublinks up again without the one that the search
 	// refused. false if there is none.

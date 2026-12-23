@@ -823,7 +823,7 @@ type RowExpr struct {
 	Types []catalog.Type
 	// NotNullElem marks a whole-row reference to a relation (M0146-0047):
 	// 1 + the index of an element that reads one of the relation's NOT NULL
-	// columns, 0 when there is none. A NULL there can only come from an
+	// columns, 0 when there is none, -1 for a row that is never NULL. A NULL there can only come from an
 	// outer join's null extension, where PG's whole-row Var is NULL itself
 	// rather than a composite of NULL fields — `count(b)` over a LEFT
 	// JOIN's unmatched rows counts none of them. A real row whose fields are
