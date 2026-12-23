@@ -1,38 +1,14 @@
 package executor
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
-
-// parameterACLAllPrivs is the expansion of GRANT ALL [PRIVILEGES] ON
-// PARAMETER: the full ACL_ALL_RIGHTS_PARAMETER_ACL set (acl.h) — SET then
-// ALTER SYSTEM, PostgreSQL's canonical aclitemout letter order. Also the
-// owner's implicit acldefault('p', BOOTSTRAP_SUPERUSERID) set, used to seed a
-// materialized owner entry on the first owner-side REVOKE (mirrors
-// databaseACLAllPrivs / execDatabaseACLChange). M0119-0004-ACLHEAP (parameter
-// ACL half).
-var parameterACLAllPrivs = []string{"SET", "ALTER SYSTEM"}
-
-// normalizeParameterPriv maps a parsed GRANT/REVOKE ON PARAMETER privilege
-// keyword to its canonical form(s), expanding ALL/ALL PRIVILEGES to the full
-// set. An unrecognised keyword yields nil (a no-op grant), mirroring
-// normalizeDatabasePriv. M0119-0004-ACLHEAP (parameter ACL half).
-func normalizeParameterPriv(priv string) []string {
-	switch strings.ToUpper(strings.TrimSpace(priv)) {
-	case "ALL", "ALL PRIVILEGES":
-		return parameterACLAllPrivs
-	case "SET":
-		return []string{"SET"}
-	case "ALTER SYSTEM":
-		return []string{"ALTER SYSTEM"}
-	default:
-		return nil
-	}
-}
 
 // checkParameterACLName ports check_GUC_name_for_parameter_acl (guc.c): a
 // brand-new pg_parameter_acl entry may only be minted for a name that is
@@ -61,95 +37,86 @@ func (o *ddlOp) checkParameterACLName(name string) error {
 	return nil
 }
 
-// execParameterACLChange applies a GRANT/REVOKE … ON PARAMETER … to the
-// OID-keyed ACL store. Unlike execTypeACLChange/execDatabaseACLChange,
-// pg_parameter_acl has no heap relfilenode to re-sync — it is a
-// goopg-virtual-only catalog (registered purely so pg_dumpall's
-// getParameterACLs query resolves), and PostgreSQL itself treats every
-// parameter ACL as owned by the bootstrap superuser regardless of who issues
-// the GRANT (ExecGrant_Parameter, aclchk.c), so no ownership/name resolution
-// against a real object is needed either. Entry materialization mirrors
-// objectNamesToOids' OBJECT_PARAMETER_ACL case exactly: GRANT looks up the
-// name (ParameterAclLookup, missing_ok=true) and, only if that misses, mints
-// a brand-new row (ParameterAclCreate) after running checkParameterACLName
-// (check_GUC_name_for_parameter_acl — real PG never validates an
-// already-materialized name again); REVOKE also just looks up — a REVOKE
-// naming a GUC with no ACL entry has nothing to remove and is a pure no-op,
-// never creating a row (goopg previously materialized one unconditionally,
-// a divergence fixed alongside this validation). The grantor stamped on each
-// grant is the session's current effective role (o.ctx.NonSuperuserRole,
-// empty meaning the bootstrap superuser), mirroring aclApplyGrant's/
-// execTypeACLChange's grantor attribution — paracl shares the same
-// tableACLs/tableACLGrantor store via relaclTextLockedFor, so no separate
-// grantor map was needed here.
-// M0119-0004-ACLHEAP (parameter ACL half).
+// parameterACLClass: the bootstrap superuser owns every parameter.
+var parameterACLClass = aclClass{letters: "sA", name: "parameter"}
+
+// execParameterACLChange is GRANT and REVOKE ... ON PARAMETER:
+// objectNamesToOids, which makes the row of a parameter that has none but not
+// for a REVOKE, and ExecGrant_Parameter.
 func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
-	if err := checkGrantOptionToPublic(pc.Revoke, pc.WithGrantOption, pc.Grantees); err != nil {
-		return err
-	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	ctx := o.ctx
+	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
-		return nil
+		return &ExecError{Code: "0A000", Message: "GRANT ON PARAMETER is not supported by this catalog"}
 	}
-	if err := aclCheckGrantedBy(o.ctx, im, pc.GrantedBy); err != nil {
+	if err := aclCheckGrantedBy(ctx, im, pc.GrantedBy); err != nil {
 		return err
-	}
-	grantees, err := aclRoleNames(o.ctx, im, pc.Grantees)
-	if err != nil {
-		return err
-	}
-	var privs []string
-	for _, p := range pc.Privileges {
-		privs = append(privs, normalizeParameterPriv(p)...)
-	}
-	if len(privs) == 0 {
-		return nil
 	}
 	for _, name := range pc.ParamNames {
-		text := ""
-		if !im.HasParameterACL(name) && pc.Revoke {
-			continue
-		} else if im.HasParameterACL(name) {
-			text = im.ParameterACLText(im.ParameterACLOID(name))
+		if _, exists := im.ParameterACL(name); !exists && !pc.Revoke {
+			if err := o.checkParameterACLName(name); err != nil {
+				return err
+			}
 		}
-		privs, grantor, err := restrictOldGrant(o.ctx, im, aclGrantSpec{revoke: pc.Revoke, class: "parameter", objName: name},
-			catalog.BootstrapSuperuserOID, text, "sA", "", privs)
-		if err != nil {
+	}
+	spec := aclGrantSpec{revoke: pc.Revoke, grantOption: pc.WithGrantOption || pc.GrantOptionFor, cascade: pc.Cascade,
+		class: "parameter"}
+	var err error
+	if spec.grantees, err = aclRoleOIDs(ctx, im, pc.Grantees); err != nil {
+		return err
+	}
+	for _, p := range pc.Privileges {
+		if p == "ALL" || p == "ALL PRIVILEGES" {
+			spec.privs, spec.allPrivs = parameterACLClass.all(), true
+			break
+		}
+		bit, known := aclPrivBits[p]
+		if !known {
+			return &ExecError{Code: "42601", Message: fmt.Sprintf("unrecognized privilege type \"%s\"", strings.ToLower(p))}
+		}
+		if bit&^parameterACLClass.all() != 0 {
+			return &ExecError{Code: "0LP01", Message: fmt.Sprintf("invalid privilege type %s for parameter", p)}
+		}
+		spec.privs |= bit
+	}
+	for _, name := range pc.ParamNames {
+		if err := changeParameterACL(ctx, im, name, spec); err != nil {
 			return err
-		}
-		if len(privs) == 0 {
-			continue
-		}
-		if pc.Revoke {
-			oid := im.ParameterACLOID(name)
-			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
-			// Seed the owner's implicit acldefault('p', …) set while paracl is
-			// still NULL so an owner-side REVOKE leaves the surviving privileges
-			// explicit (mirrors execDatabaseACLChange's REVOKE branch). Unlike
-			// DATABASE, PUBLIC's default is ACL_NO_RIGHTS, so no PUBLIC seed is
-			// needed here.
-			if im.ParameterACLText(oid) == "" {
-				im.MaterializeOwnerACL(oid, "postgres", parameterACLAllPrivs)
-			}
-			for _, role := range grantees {
-				for _, p := range privs {
-					im.RevokeTablePrivilege(oid, role, p)
-				}
-			}
-		} else {
-			if !im.HasParameterACL(name) {
-				if err := o.checkParameterACLName(name); err != nil {
-					return err
-				}
-			}
-			oid := im.ParameterACLOID(name)
-			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
-			for _, role := range grantees {
-				for _, p := range privs {
-					im.GrantTablePrivilegeAs(oid, role, p, pc.WithGrantOption, grantor)
-				}
-			}
 		}
 	}
 	return nil
+}
+
+// changeParameterACL is ExecGrant_Parameter's loop body.
+func changeParameterACL(ctx *Context, im *catalog.InMemory, name string, g aclGrantSpec) error {
+	const owner = catalog.BootstrapSuperuserOID
+	def := parameterACLClass.acldefault(owner)
+	p, exists := im.ParameterACL(name)
+	if !exists {
+		if g.revoke {
+			return nil
+		}
+		p = catalog.ParameterACL{Name: name, Items: def}
+	}
+	g.objName = strings.ToLower(name)
+	items, err := aclApplyGrant(ctx, im, p.Items, owner, parameterACLClass.all(), g)
+	if err != nil {
+		return err
+	}
+	p.Items = items
+	drop := slices.Equal(items, def)
+	if drop && !exists {
+		return nil
+	}
+	return storeParameterACL(ctx, im, p, drop)
+}
+
+// roleHasParameterPriv is pg_parameter_aclcheck. Without a row only a
+// superuser passes.
+func roleHasParameterPriv(im *catalog.InMemory, name string, role uint32, priv uint64) bool {
+	if im.IsSuperuser(role) {
+		return true
+	}
+	p, ok := im.ParameterACL(name)
+	return ok && aclMaskOf(im, p.Items, role, catalog.BootstrapSuperuserOID, priv) != 0
 }

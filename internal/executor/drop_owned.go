@@ -15,17 +15,16 @@ import (
 //
 //   - every role must exist, and the bootstrap superuser is refused, because
 //     the objects it owns are required by the database system;
-//   - the tables, foreign-data wrappers, servers and extensions the roles own and their
-//     user mappings are dropped together with the statement's behaviour, so
-//     dependencies among them do not matter (performMultipleDeletions);
-//   - the roles' privileges on the remaining wrappers and servers, and on the
-//     built-in functions whose ACL goopg keeps, are revoked
-//     (RemoveRoleFromObjectACL);
+//   - the objects the roles own are dropped together with the statement's
+//     behaviour, so dependencies among them do not matter
+//     (performMultipleDeletions);
+//   - the roles' privileges on the remaining objects and on shared ones are
+//     revoked (RemoveRoleFromObjectACL);
 //   - the roles are removed from the policies of the tables that remain, and
 //     a policy left with no role is dropped (RemoveRoleFromObjectPolicy).
 //
-// Objects of other kinds, their privileges and shared objects are not covered
-// yet (ledgered). M0095-0004m1.
+// Kinds of object that SharedDependencies does not have are left alone.
+// M0095-0004m1, P14-38.
 func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
@@ -53,41 +52,60 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 	}
 	var roots []*dropObject
 	droppedOIDs := map[uint32]bool{}
-	for _, t := range im.AllTables(dbOid) {
-		if t.View != nil || t.IsMatView || t.IsSequence || t.Owner == "" || !roleNames[strings.ToLower(t.Owner)] {
+	var defaults []uint32
+	deps, err := sharedDependencies(o.ctx, im)
+	if err != nil {
+		return err
+	}
+	for _, dep := range deps {
+		if dep.Type != 'o' || dep.DB != dbOid || !roleOIDs[dep.Role] {
 			continue
 		}
-		if strings.HasPrefix(t.Schema, "pg_temp") || strings.HasPrefix(t.Schema, "pg_toast") {
+		switch dep.Class {
+		case pgDefaultACLRelOID:
+			defaults = append(defaults, dep.Obj)
+			continue
+		case catalog.LargeObjectRelationId:
+			roots = append(roots, &dropObject{class: dep.Class, oid: dep.Obj, desc: dep.Desc, drop: func() error {
+				_, err := evalLoUnlink([]Datum{NewIntDatum(int64(dep.Obj))}, o.ctx)
+				return err
+			}})
+			continue
+		case pgExtensionRelOID:
+			if e, ok := im.ExtensionByOID(dep.Obj, o.ctx.CurrentDatabase); ok {
+				roots = append(roots, d.dropExtensionObject(o, e, s.Behavior))
+			}
+			continue
+		case pgUserMappingRelOID:
+			for _, um := range im.ListUserMappings(dbOid) {
+				if um.OID == dep.Obj {
+					roots = append(roots, d.dropMappingObject(um))
+				}
+			}
 			continue
 		}
-		if live, ok := im.LookupTable(parser.ObjectName{Schema: t.Schema, Name: t.Name}, dbOid); ok {
-			roots = append(roots, d.dropTableObject(o, live))
-			droppedOIDs[t.OID] = true
+		m := d.memberByAddress(catalog.ObjectAddress{Class: dep.Class, OID: dep.Obj})
+		if m == nil {
+			return unsupported("DROP OWNED is not supported for object %d of catalog %d", dep.Obj, dep.Class)
 		}
-	}
-	for _, f := range im.ListForeignDataWrappers(dbOid) {
-		if roleOIDs[f.Owner] {
-			roots = append(roots, d.dropWrapperObject(o, f))
+		if m.table != nil && strings.HasPrefix(m.table.Schema, "pg_temp") {
+			continue
 		}
-	}
-	for _, srv := range im.ListForeignServers(dbOid) {
-		if roleOIDs[srv.Owner] {
-			roots = append(roots, d.dropServerObject(o, srv))
-		}
-	}
-	for _, e := range im.ListExtensions(o.ctx.CurrentDatabase) {
-		if roleOIDs[e.Owner] {
-			roots = append(roots, d.dropExtensionObject(o, e, s.Behavior))
-		}
-	}
-	for _, um := range im.ListUserMappings(dbOid) {
-		if roleOIDs[um.UserOID] {
-			roots = append(roots, d.dropMappingObject(um))
-		}
+		root := d.memberDropObject(o, m, s.Behavior)
+		root.auto = false
+		roots = append(roots, root)
+		droppedOIDs[dep.Obj] = true
 	}
 	slices.SortFunc(roots, compareDropObjects)
 	if err := d.revokeAll(o, slices.Collect(maps.Keys(roleOIDs))); err != nil {
 		return err
+	}
+	for _, row := range im.DefaultACLs(dbOid) {
+		if slices.Contains(defaults, row.OID) {
+			if err := storeDefaultACL(o.ctx, im, row, true); err != nil {
+				return err
+			}
+		}
 	}
 	if err := o.performDeletions(roots, s.Behavior); err != nil {
 		return err

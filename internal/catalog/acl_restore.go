@@ -1,6 +1,10 @@
 package catalog
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/utils/adt/aclitem"
+)
 
 // ACLObjectKind selects an object class's privilege letters and the owner's
 // default set when an ACL is read back from its catalog heap.
@@ -14,6 +18,7 @@ const (
 	ACLKindType
 	ACLKindForeignDataWrapper
 	ACLKindForeignServer
+	ACLKindDatabase
 )
 
 // ACLEntry is one aclitem with its role names resolved. An empty Grantee is
@@ -36,6 +41,8 @@ func aclKindLetters(kind ACLObjectKind) (order []aclPrivLetter, ownerDefault str
 		return foreignDataWrapperACLPrivOrder, ownerForeignDataWrapperACLString
 	case ACLKindForeignServer:
 		return foreignServerACLPrivOrder, ownerForeignServerACLString
+	case ACLKindDatabase:
+		return databaseACLPrivOrder, ownerDatabaseACLString
 	}
 	return tableACLPrivOrder, ownerTableACLString
 }
@@ -79,7 +86,7 @@ func renderExactACL(items []aclExactItem, owner string, order []aclPrivLetter) s
 	for i, k := range keys {
 		out[i] = aclQuoteName(k.grantee) + "=" + letters[k] + "/" + aclQuoteName(k.grantor)
 	}
-	return "{" + strings.Join(out, ",") + "}"
+	return aclitem.Array(out)
 }
 
 // parseACLLetters is renderACLLetters reversed; unknown letters are skipped.

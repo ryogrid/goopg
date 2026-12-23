@@ -1,154 +1,228 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// execAlterDefaultPrivileges applies `ALTER DEFAULT PRIVILEGES [FOR ROLE|USER
-// ...] [IN SCHEMA ...] {GRANT|REVOKE} ...` to the synthetic-OID-keyed
-// pg_default_acl store (catalog.InMemory.DefaultACLOID/Grant.../Revoke...).
-// Mirrors ExecAlterDefaultPrivilegesStmt (aclchk.c) at the same level of
-// detail this codebase's other virtual-only ACL classes (pg_parameter_acl,
-// execParameterACLChange) already operate at.
-//
-// Scope note: goopg does not yet *apply* a stored default-ACL entry to an
-// object created afterwards — no CREATE TABLE/SEQUENCE/FUNCTION/TYPE/SCHEMA
-// call site consults this store (a separately bounded, larger gap; see the
-// deferral ledger). This loop's scope is catalog/dump fidelity only: the
-// statement is parsed, validated, and round-tripped through pg_default_acl
-// exactly as PostgreSQL stores it, which is what pg_dump's
-// getDefaultACLs/dumpDefaultACL query against. M0110-0001 (DU-002 slice 438
-// follow-up).
+// aclClass is what acldefault and the privilege lists know of a kind of
+// object that pg_default_acl has: ACL_ALL_RIGHTS_*, whether PUBLIC has the same
+// by default, and the kind's name in messages.
+type aclClass struct {
+	letters string
+	world   bool
+	name    string
+}
+
+var defaultACLClasses = map[byte]aclClass{
+	catalog.DefaultACLObjTypeRelation:    {aclRelationLetters, false, "relation"},
+	catalog.DefaultACLObjTypeSequence:    {aclSequenceLetters, false, "sequence"},
+	catalog.DefaultACLObjTypeFunction:    {"X", true, "function"},
+	catalog.DefaultACLObjTypeType:        {"U", true, "type"},
+	catalog.DefaultACLObjTypeNamespace:   {"UC", false, "schema"},
+	catalog.DefaultACLObjTypeLargeObject: {"rw", false, "large object"},
+}
+
+var defaultACLObjTypes = map[string]byte{
+	"table": catalog.DefaultACLObjTypeRelation, "sequence": catalog.DefaultACLObjTypeSequence,
+	"function": catalog.DefaultACLObjTypeFunction, "type": catalog.DefaultACLObjTypeType,
+	"schema": catalog.DefaultACLObjTypeNamespace, "largeobject": catalog.DefaultACLObjTypeLargeObject,
+}
+
+func (c aclClass) all() uint64 {
+	mode, _ := aclModeFromPrivLetters(c.letters)
+	return mode
+}
+
+// acldefault is acl.c's.
+func (c aclClass) acldefault(owner uint32) []aclItem {
+	var out []aclItem
+	if c.world {
+		out = append(out, aclItem{Grantor: owner, Mode: c.all()})
+	}
+	return append(out, aclItem{Grantee: owner, Grantor: owner, Mode: c.all()})
+}
+
+// aclItemSort is aclitemsort. It sorts a copy.
+func aclItemSort(items []aclItem) []aclItem {
+	out := slices.Clone(items)
+	slices.SortFunc(out, func(a, b aclItem) int {
+		return cmp.Or(cmp.Compare(a.Grantee, b.Grantee), cmp.Compare(a.Grantor, b.Grantor), cmp.Compare(a.Mode, b.Mode))
+	})
+	return out
+}
+
+// execAlterDefaultPrivileges is ExecAlterDefaultPrivilegesStmt (aclchk.c).
 func (o *ddlOp) execAlterDefaultPrivileges(s *parser.AlterDefaultPrivilegesStmt) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	ctx := o.ctx
+	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
-		return nil
+		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER DEFAULT PRIVILEGES is not supported by this catalog"}
 	}
-	objType, ok := catalog.DefaultACLObjTypeFromParserObjType(s.ObjType)
-	if !ok {
-		return nil
+	objType := defaultACLObjTypes[s.ObjType]
+	class := defaultACLClasses[objType]
+	grantees, err := aclRoleOIDs(ctx, im, s.Grantees)
+	if err != nil {
+		return err
 	}
-	// Real PostgreSQL rejects IN SCHEMA combined with ON SCHEMAS/LARGE
-	// OBJECTS outright (SetDefaultACL, aclchk.c: "cannot use IN SCHEMA
-	// clause when using ...") — both object classes are inherently
-	// namespace-level or namespace-independent, so a schema-scoped default
-	// for either is meaningless.
-	if len(s.Schemas) > 0 {
-		switch s.ObjType {
-		case "schema":
-			return &ExecError{Code: "0LP01", Pos: s.Pos(), Message: "cannot use IN SCHEMA clause when using GRANT/REVOKE ON SCHEMAS"}
-		case "largeobject":
-			return &ExecError{Code: "0LP01", Pos: s.Pos(), Message: "cannot use IN SCHEMA clause when using GRANT/REVOKE ON LARGE OBJECTS"}
+	spec := aclGrantSpec{revoke: s.Revoke, grantOption: s.WithGrantOption || s.GrantOptionFor, cascade: s.Cascade, grantees: grantees}
+	for _, p := range s.Privileges {
+		if p == "ALL" || p == "ALL PRIVILEGES" {
+			spec.privs = class.all()
+			continue
+		}
+		if strings.Contains(p, "(") {
+			return &ExecError{Code: "0LP01", Message: "default privileges cannot be set for columns"}
+		}
+		bit, known := aclPrivBits[p]
+		if !known {
+			return &ExecError{Code: "42601", Message: fmt.Sprintf("unrecognized privilege type \"%s\"", strings.ToLower(p))}
+		}
+		if bit&^class.all() != 0 {
+			if p == "TEMP" {
+				p = "TEMPORARY"
+			}
+			return &ExecError{Code: "0LP01", Message: fmt.Sprintf("invalid privilege type %s for %s", p, class.name)}
+		}
+		spec.privs |= bit
+	}
+	roles := []uint32{currentRoleOID(im, ctx)}
+	if len(s.Roles) > 0 {
+		if roles, err = aclRoleOIDs(ctx, im, s.Roles); err != nil {
+			return err
 		}
 	}
-	// ALTER DEFAULT PRIVILEGES … GRANT … TO PUBLIC WITH GRANT OPTION fails the
-	// same way a direct GRANT does: SetDefaultACL goes through
-	// merge_acl_with_grant (aclchk.c:208). Checked before the large-object
-	// early return, which PG does not have.
-	if err := checkGrantOptionToPublic(s.Revoke, s.WithGrantOption, s.Grantees); err != nil {
-		return err
-	}
-	var privs []string
-	for _, p := range s.Privileges {
-		privs = append(privs, catalog.DefaultACLNormalizePriv(objType, p)...)
-	}
-	if len(privs) == 0 {
-		return nil
-	}
-	roleOIDs, err := o.resolveDefaultPrivilegeRoleOIDs(s)
-	if err != nil {
-		return err
-	}
-	schemaOIDs, err := o.resolveDefaultPrivilegeSchemaOIDs(s)
-	if err != nil {
-		return err
-	}
-	for _, roleOID := range roleOIDs {
-		for _, schemaOID := range schemaOIDs {
-			// SetDefaultACL's pg_default_acl write rolls back with the
-			// transaction; the in-memory entry is snapshotted first.
-			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(im.DefaultACLOID(roleOID, schemaOID, objType)))
-			if s.Revoke {
-				// A REVOKE against a triple with no materialized row (never
-				// granted, or already back at its implicit default) is a
-				// pure no-op — mirrors execParameterACLChange's identical
-				// REVOKE-side gate, and never mints a hollow pg_default_acl
-				// row. GrantOptionFor ("REVOKE GRANT OPTION FOR ...") is
-				// parsed and validated but, like every other GRANT-family
-				// ACL change in this codebase (buildDatabaseACLChange et
-				// al.), not distinctly narrowed to just the grant-option
-				// bit — it revokes the privilege outright, the same
-				// simplification already accepted elsewhere.
-				if !im.HasDefaultACL(roleOID, schemaOID, objType) {
-					continue
-				}
-				oid := im.DefaultACLOID(roleOID, schemaOID, objType)
-				for _, grantee := range s.Grantees {
-					for _, p := range privs {
-						im.RevokeDefaultACLPrivilege(oid, grantee, p)
-					}
-				}
-			} else {
-				oid := im.DefaultACLOID(roleOID, schemaOID, objType)
-				for _, grantee := range s.Grantees {
-					for _, p := range privs {
-						im.GrantDefaultACLPrivilege(oid, grantee, p, s.WithGrantOption)
-					}
-				}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	for _, role := range roles {
+		if len(s.Roles) > 0 && !im.HasPrivsOfRole(currentRoleOID(im, ctx), role) {
+			return insufficientPrivilege("", "permission denied to change default privileges")
+		}
+		if len(s.Schemas) == 0 {
+			if err := setDefaultACL(ctx, im, role, 0, objType, spec); err != nil {
+				return err
+			}
+		}
+		for _, name := range s.Schemas {
+			if !im.SchemaExists(name, dbOid) {
+				return &ExecError{Code: "3F000", Pos: s.Pos(), Message: fmt.Sprintf("schema %q does not exist", name)}
+			}
+			if objType == catalog.DefaultACLObjTypeNamespace || objType == catalog.DefaultACLObjTypeLargeObject {
+				return &ExecError{Code: "0LP01", Message: "cannot use IN SCHEMA clause when using GRANT/REVOKE ON " + strings.ToUpper(class.name) + "S"}
+			}
+			if err := setDefaultACL(ctx, im, role, im.SchemaOID(name, dbOid), objType, spec); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// resolveDefaultPrivilegeRoleOIDs resolves the FOR ROLE|USER role_list to
-// role OIDs, defaulting to the bootstrap superuser (OID 10) when the clause
-// is omitted — PostgreSQL defaults to GetUserId() (the session's current
-// effective user), which goopg's current_user always resolves to "postgres"
-// unconditionally (see current_user's own hardcoded evalExpr case and
-// resolveNewOwnerOID's identical CURRENT_USER/SESSION_USER/CURRENT_ROLE
-// shortcut). An explicitly named, unregistered role raises 42704
-// (role_specification_does_not_exist), matching get_rolespec_oid.
-func (o *ddlOp) resolveDefaultPrivilegeRoleOIDs(s *parser.AlterDefaultPrivilegesStmt) ([]uint32, error) {
-	im := o.ctx.Catalog.(*catalog.InMemory)
-	if len(s.Roles) == 0 {
-		return []uint32{10}, nil
+// setDefaultACL is SetDefaultACL.
+func setDefaultACL(ctx *Context, im *catalog.InMemory, role, nsp uint32, objType byte, g aclGrantSpec) error {
+	var def []aclItem // a schema's entry is added to the others
+	if nsp == 0 {
+		def = aclItemSort(defaultACLClasses[objType].acldefault(role))
 	}
-	out := make([]uint32, 0, len(s.Roles))
-	for _, name := range s.Roles {
-		if strings.EqualFold(name, "current_user") || strings.EqualFold(name, "session_user") || strings.EqualFold(name, "current_role") {
-			out = append(out, 10)
-			continue
-		}
-		oid, found := im.RoleOID(name)
-		if !found {
-			return nil, &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", name)}
-		}
-		out = append(out, oid)
+	d, exists := im.DefaultACL(ctx.CurrentDatabaseOid, role, nsp, objType)
+	items := d.Items
+	if !exists {
+		d = catalog.DefaultACL{DBOid: catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), RoleOID: role, SchemaOID: nsp, ObjType: objType}
+		items = def
 	}
-	return out, nil
+	items, err := aclMergeGrant(im, items, role, role, g.privs, g)
+	if err != nil {
+		return err
+	}
+	d.Items = aclItemSort(items)
+	drop := slices.Equal(d.Items, def)
+	if drop && !exists {
+		return nil
+	}
+	return storeDefaultACL(ctx, im, d, drop)
 }
 
-// resolveDefaultPrivilegeSchemaOIDs resolves the IN SCHEMA schema_list to
-// namespace OIDs, defaulting to a single global entry (schemaOID 0) when
-// the clause is omitted. An unrecognized schema raises 3F000
-// (undefined_schema), matching every other schema-name lookup in this
-// codebase (e.g. execAlterSchema).
-func (o *ddlOp) resolveDefaultPrivilegeSchemaOIDs(s *parser.AlterDefaultPrivilegesStmt) ([]uint32, error) {
-	if len(s.Schemas) == 0 {
-		return []uint32{0}, nil
+// userDefaultACL is get_user_default_acl: the ACL of a new object of role
+// owner in schema nsp, or ok=false for acldefault.
+func userDefaultACL(ctx *Context, im *catalog.InMemory, objType byte, owner, nsp uint32) (items []aclItem, ok bool, err error) {
+	def := defaultACLClasses[objType].acldefault(owner)
+	glob, haveGlob := im.DefaultACL(ctx.CurrentDatabaseOid, owner, 0, objType)
+	var schema catalog.DefaultACL
+	haveSchema := false
+	if nsp != 0 {
+		schema, haveSchema = im.DefaultACL(ctx.CurrentDatabaseOid, owner, nsp, objType)
 	}
-	im := o.ctx.Catalog.(*catalog.InMemory)
-	out := make([]uint32, 0, len(s.Schemas))
-	for _, name := range s.Schemas {
-		if !im.SchemaExists(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			return nil, &ExecError{Code: "3F000", Pos: s.Pos(), Message: fmt.Sprintf("schema %q does not exist", name)}
+	if !haveGlob && !haveSchema {
+		return nil, false, nil
+	}
+	items = def
+	if haveGlob {
+		items = glob.Items
+	}
+	for _, it := range schema.Items { // aclmerge
+		if items, err = aclUpdateItems(im, items, it, true, false, owner); err != nil {
+			return nil, false, err
 		}
-		out = append(out, im.SchemaOID(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)))
 	}
-	return out, nil
+	items = aclItemSort(items)
+	return items, !slices.Equal(items, aclItemSort(def)), nil
+}
+
+// applyDefaultACL gives the new object t its default privileges. The caller
+// writes the object's catalog row afterwards.
+func applyDefaultACL(ctx *Context, t aclTarget, objType byte, nsp uint32) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	items, ok, err := userDefaultACL(ctx, im, objType, t.owner, nsp)
+	if err != nil || !ok {
+		return err
+	}
+	t.store(ctx, im, items)
+	return nil
+}
+
+// applyRelationDefaultACL is applyDefaultACL for a new table, view,
+// materialized view or sequence.
+func applyRelationDefaultACL(ctx *Context, tbl *catalog.Table) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || tbl == nil || tbl.OID == 0 {
+		return nil
+	}
+	objType := catalog.DefaultACLObjTypeRelation
+	if tbl.IsSequence {
+		objType = catalog.DefaultACLObjTypeSequence
+	}
+	nsp := uint32(0) // no entry is for the session's temporary schema
+	if !tbl.Temp {
+		nsp = namespaceOIDForSchema(ctx.Catalog, tbl.Schema, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	}
+	return applyDefaultACL(ctx, aclRelationTarget(im, tbl), objType, nsp)
+}
+
+// applyRoutineDefaultACL is applyDefaultACL for a new function or procedure.
+func applyRoutineDefaultACL(ctx *Context, r *catalog.Routine) error {
+	return applyDefaultACL(ctx, aclRoutineTarget(r), catalog.DefaultACLObjTypeFunction,
+		namespaceOIDForSchema(ctx.Catalog, r.Schema, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
+}
+
+// applyTypeDefaultACL is applyDefaultACL for a new type that has privileges of
+// its own: not an array, a multirange or a table's row type.
+func applyTypeDefaultACL(ctx *Context, oid, owner, nsp uint32) error {
+	return applyDefaultACL(ctx, typeACLTarget("", oid, owner), catalog.DefaultACLObjTypeType, nsp)
+}
+
+// ApplySchemaDefaultACL is applyDefaultACL for a new schema, called right after
+// RegisterSchema by both CREATE SCHEMA paths. M0149-0001h1a8.
+func ApplySchemaDefaultACL(ctx *Context, name string) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	return applyDefaultACL(ctx, schemaACLTarget(im, name, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)), catalog.DefaultACLObjTypeNamespace, 0)
 }

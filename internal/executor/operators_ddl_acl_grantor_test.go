@@ -119,9 +119,9 @@ func TestExecParameterACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 		t.Fatalf("execParameterACLChange: %v", err)
 	}
 
-	oid := cat.ParameterACLOID("work_mem")
+	row, _ := cat.ParameterACL("work_mem")
 	want := "{postgres=sA/postgres,bob=s*/postgres,charlie=s/bob}"
-	if got := cat.ParameterACLText(oid); got != want {
+	if got := cat.ACLItemsText(row.Items); got != want {
 		t.Fatalf("paracl after impersonated GRANT = %q; want %q", got, want)
 	}
 }

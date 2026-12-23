@@ -527,8 +527,8 @@ func TestRelaclTextSequence(t *testing.T) {
 // TestRelaclTextQuotedGrantee pins the aclitemout/putid name-quoting that lets a
 // GRANT to a role whose name contains characters outside [A-Za-z0-9_] round-trip
 // through pg_dump (DU-002 slice 336). PostgreSQL double-quotes such a grantee in
-// the aclitem text (doubling an internal quote); pg_dump's getid parser relies on
-// that to read the whole name. An all-alnum/underscore name and the empty PUBLIC
+// the aclitem text (doubling an internal quote), and array_out quotes the item
+// that then contains quotes. An all-alnum/underscore name and the empty PUBLIC
 // grantee are emitted verbatim.
 func TestRelaclTextQuotedGrantee(t *testing.T) {
 	c := NewInMemory()
@@ -536,7 +536,7 @@ func TestRelaclTextQuotedGrantee(t *testing.T) {
 
 	// A hyphenated role name must be double-quoted: "weird-role"=r/postgres.
 	c.GrantTablePrivilege(relOID, "weird-role", "SELECT")
-	want := `{postgres=arwdDxtm/postgres,"weird-role"=r/postgres}`
+	want := `{postgres=arwdDxtm/postgres,"\"weird-role\"=r/postgres"}`
 	if got := relaclText(c, relOID); got != want {
 		t.Fatalf("relacl after GRANT to hyphenated role = %q; want %q", got, want)
 	}
@@ -582,7 +582,7 @@ func TestRelaclTextMixedCaseGrantee(t *testing.T) {
 	// Mixed case AND a quoting-required character compose: the name is both
 	// double-quoted (hyphen) and case-preserved.
 	c.GrantTablePrivilege(relOID, "Weird-Role", "SELECT")
-	want = `{postgres=arwdDxtm/postgres,"Weird-Role"=r/postgres}`
+	want = `{postgres=arwdDxtm/postgres,"\"Weird-Role\"=r/postgres"}`
 	if got := relaclText(c, relOID); got != want {
 		t.Fatalf("relacl after GRANT to quoted mixed-case role = %q; want %q", got, want)
 	}
@@ -1268,7 +1268,7 @@ func TestAttrACLGranteeNameRendering(t *testing.T) {
 		const relOID = 16604
 		const attNum int16 = 1
 		c.GrantColumnPrivilege(relOID, attNum, "needs-quote", "SELECT")
-		if want, got := `{"needs-quote"=r/postgres}`, c.AttrACLText(relOID, attNum); got != want {
+		if want, got := `{"\"needs-quote\"=r/postgres"}`, c.AttrACLText(relOID, attNum); got != want {
 			t.Fatalf("attacl for an unsafe-char grantee = %q; want %q", got, want)
 		}
 	})
@@ -1381,117 +1381,6 @@ func TestDatabaseACLRevokeFromOwner(t *testing.T) {
 	want := "{=Tc/postgres,postgres=Tc/postgres}"
 	if got := c.DatabaseACLText(dbOID); got != want {
 		t.Fatalf("datacl after REVOKE CREATE FROM postgres = %q; want %q", got, want)
-	}
-}
-
-// TestParameterACLOID pins the lazy synthetic-OID minting: the same
-// (case-folded) parname always returns the same OID, and distinct names get
-// distinct OIDs, mirroring PostgreSQL's ParameterAclLookup/ParameterAclCreate.
-// M0119-0004-ACLHEAP (parameter ACL half).
-func TestParameterACLOID(t *testing.T) {
-	c := NewInMemory()
-
-	oid1 := c.ParameterACLOID("work_mem")
-	oid1Again := c.ParameterACLOID("work_mem")
-	if oid1 != oid1Again {
-		t.Fatalf("ParameterACLOID(\"work_mem\") not idempotent: %d then %d", oid1, oid1Again)
-	}
-	// Case-folding: convert_GUC_name_for_parameter_acl lower-cases the name,
-	// so a differently-cased spelling resolves to the same OID.
-	if oid := c.ParameterACLOID("Work_Mem"); oid != oid1 {
-		t.Fatalf("ParameterACLOID(\"Work_Mem\") = %d, want %d (case-folded match)", oid, oid1)
-	}
-	oid2 := c.ParameterACLOID("statement_timeout")
-	if oid2 == oid1 {
-		t.Fatalf("ParameterACLOID(\"statement_timeout\") collided with work_mem's OID %d", oid1)
-	}
-}
-
-// TestHasParameterACL pins the ParameterAclLookup(missing_ok=true) analogue:
-// false before any ParameterACLOID call for a name, true after — including
-// case-folded lookups — and never mutates state (unlike ParameterACLOID).
-// M0119-0004-ACLHEAP (parameter ACL half).
-func TestHasParameterACL(t *testing.T) {
-	c := NewInMemory()
-
-	if c.HasParameterACL("work_mem") {
-		t.Fatalf("HasParameterACL(\"work_mem\") = true on a fresh catalog, want false")
-	}
-	c.ParameterACLOID("work_mem")
-	if !c.HasParameterACL("work_mem") {
-		t.Fatalf("HasParameterACL(\"work_mem\") = false after ParameterACLOID minted it")
-	}
-	if !c.HasParameterACL("Work_Mem") {
-		t.Fatalf("HasParameterACL(\"Work_Mem\") = false, want true (case-folded match)")
-	}
-	if c.HasParameterACL("statement_timeout") {
-		t.Fatalf("HasParameterACL(\"statement_timeout\") = true, want false (never minted)")
-	}
-}
-
-// TestParameterACLText mirrors TestDatabaseACLText/TestTypeACLText for the
-// parameter (pg_parameter_acl) ACL projection. Unlike DATABASE, PUBLIC's
-// acldefault('p', …) is ACL_NO_RIGHTS — no implicit PUBLIC seed — so only the
-// owner and named grantee(s) appear. M0119-0004-ACLHEAP (parameter ACL half).
-func TestParameterACLText(t *testing.T) {
-	c := NewInMemory()
-	oid := c.ParameterACLOID("work_mem")
-
-	// No grants → NULL paracl (matches acldefault, so pg_dump emits no GRANT).
-	if got := c.ParameterACLText(oid); got != "" {
-		t.Fatalf("paracl with no grants = %q; want \"\" (NULL)", got)
-	}
-
-	c.GrantTablePrivilege(oid, "grantee_p", "SET")
-	want := "{postgres=sA/postgres,grantee_p=s/postgres}"
-	if got := c.ParameterACLText(oid); got != want {
-		t.Fatalf("paracl after GRANT SET TO grantee_p = %q; want %q", got, want)
-	}
-
-	// A non-parameter keyword renders nothing for that grantee
-	// (relaclTextLockedFor skips letters outside parameterACLPrivOrder).
-	c.GrantTablePrivilege(oid, "noise_role", "SELECT")
-	if got := c.ParameterACLText(oid); got != want {
-		t.Fatalf("paracl must ignore a non-parameter privilege: got %q; want %q", got, want)
-	}
-}
-
-// TestParameterACLRevokeFromOwner pins the owner-side REVOKE, the parameter
-// analogue of TestTypeACLRevokeFromOwner/TestDatabaseACLRevokeFromOwner.
-func TestParameterACLRevokeFromOwner(t *testing.T) {
-	c := NewInMemory()
-	oid := c.ParameterACLOID("statement_timeout")
-
-	c.MaterializeOwnerACL(oid, "postgres", []string{"SET", "ALTER SYSTEM"})
-	c.RevokeTablePrivilege(oid, "postgres", "ALTER SYSTEM")
-	want := "{postgres=s/postgres}"
-	if got := c.ParameterACLText(oid); got != want {
-		t.Fatalf("paracl after REVOKE \"ALTER SYSTEM\" FROM postgres = %q; want %q", got, want)
-	}
-}
-
-// TestParameterACLEntries pins the VirtualRows source: only parameters that
-// have ever received a synthetic OID (via ParameterACLOID) appear, sorted by
-// parname — mirroring pg_dumpall's `ORDER BY 1` over pg_parameter_acl.
-// M0119-0004-ACLHEAP (parameter ACL half).
-func TestParameterACLEntries(t *testing.T) {
-	c := NewInMemory()
-	if got := c.ParameterACLEntries(); len(got) != 0 {
-		t.Fatalf("ParameterACLEntries on a fresh catalog = %v, want empty", got)
-	}
-	oidWM := c.ParameterACLOID("work_mem")
-	oidST := c.ParameterACLOID("statement_timeout")
-
-	got := c.ParameterACLEntries()
-	if len(got) != 2 {
-		t.Fatalf("ParameterACLEntries len = %d, want 2: %+v", len(got), got)
-	}
-	// Sorted by parname: "statement_timeout" < "work_mem".
-	if got[0].Parname != "statement_timeout" || got[0].OID != oidST {
-		t.Errorf("entry[0] = %+v, want {OID:%d Parname:statement_timeout}", got[0], oidST)
-	}
-	if got[1].Parname != "work_mem" || got[1].OID != oidWM {
-		t.Errorf("entry[1] = %+v, want {OID:%d Parname:work_mem}", got[1], oidWM)
 	}
 }
 

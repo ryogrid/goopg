@@ -3,7 +3,6 @@ package catalog
 import (
 	"fmt"
 	"sort"
-	"strings"
 )
 
 // Dependencies of foreign-data wrappers, servers, user mappings and foreign
@@ -118,98 +117,4 @@ func (c *InMemory) foreignShDepsLocked() []foreignShDep {
 		}
 	}
 	return out
-}
-
-// RoleDropDependencyDescriptions is the DETAIL checkSharedDependencies
-// (pg_shdepend.c) gives DROP ROLE, a line for each object that role owns or
-// has privileges on, in the order of shared_dependency_comparator. Covered are
-// tables, databases, foreign-data wrappers, servers, user mappings and the
-// built-in functions whose ACL goopg keeps; the
-// other kinds are not tracked by role (M0134-0118). Foreign objects of
-// databases other than dbOid are only counted, as PostgreSQL cannot name them.
-func (c *InMemory) RoleDropDependencyDescriptions(roleName string, dbOid ...uint32) []string {
-	role := strings.ToLower(strings.TrimSpace(roleName))
-	if role == "" || role == aclOwnerRole {
-		return nil
-	}
-	type dep struct {
-		oid  uint32
-		desc string
-	}
-	var acls, deps []dep
-	remote := map[uint32]int{}
-	c.mu.RLock()
-	for oid, byRole := range c.tableACLs {
-		// A privilege's value is its grant option; its presence is the grant.
-		if len(byRole[role]) > 0 {
-			acls = append(acls, dep{oid: oid})
-		}
-	}
-	dbNameByOid := make(map[uint32]string, len(c.databaseOid))
-	for name, oid := range c.databaseOid {
-		dbNameByOid[oid] = name
-	}
-	if roleOID, ok := c.roleOIDLocked(role); ok {
-		for _, d := range c.foreignShDepsLocked() {
-			switch {
-			case d.role != roleOID:
-			case d.db != resolveDBOid(dbOid):
-				remote[d.db]++
-			case d.depType == "a":
-				deps = append(deps, dep{d.obj, "privileges for " + d.desc})
-			default:
-				deps = append(deps, dep{d.obj, "owner of " + d.desc})
-			}
-		}
-	}
-	c.mu.RUnlock()
-	for _, a := range acls {
-		if t, _, ok := c.LookupTableByOIDAllDBs(a.oid); ok {
-			deps = append(deps, dep{a.oid, "privileges for " + relationKindWord(t) + t.Name})
-		} else if name, ok := dbNameByOid[a.oid]; ok {
-			deps = append(deps, dep{a.oid, "privileges for database " + name})
-		} else if BuiltinProcHasInitACL(a.oid) {
-			sig, _ := RegprocedureName(a.oid, nil)
-			deps = append(deps, dep{a.oid, "privileges for function " + sig})
-		}
-	}
-	for _, t := range c.AllTables() {
-		if strings.EqualFold(t.Owner, roleName) {
-			deps = append(deps, dep{t.OID, "owner of " + relationKindWord(t) + t.Name})
-		}
-	}
-	// "a" sorts before "o", and so does "privileges" when put last.
-	sort.Slice(deps, func(i, j int) bool {
-		if deps[i].oid != deps[j].oid {
-			return deps[i].oid < deps[j].oid
-		}
-		return deps[i].desc > deps[j].desc
-	})
-	var descs []string
-	for _, d := range deps {
-		descs = append(descs, d.desc)
-	}
-	dbs := make([]uint32, 0, len(remote))
-	for db := range remote {
-		dbs = append(dbs, db)
-	}
-	sort.Slice(dbs, func(i, j int) bool { return dbs[i] < dbs[j] })
-	for _, db := range dbs {
-		name, plural := dbNameByOid[db], "s"
-		if name == "" && db == DefaultDBOid {
-			name = "postgres"
-		}
-		if remote[db] == 1 {
-			plural = ""
-		}
-		descs = append(descs, fmt.Sprintf("%d object%s in database %s", remote[db], plural, name))
-	}
-	return descs
-}
-
-func relationKindWord(t *Table) string {
-	if t.ForeignServerName != "" {
-		return "foreign table "
-	}
-	return "table "
 }

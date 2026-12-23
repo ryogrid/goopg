@@ -2806,6 +2806,8 @@ type TypeACLChange struct {
 	TypeNames       []ObjectName
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -2825,6 +2827,8 @@ type DatabaseACLChange struct {
 	DatabaseNames   []string
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -2980,6 +2984,8 @@ type ParameterACLChange struct {
 	ParamNames      []string // lower-cased dotted GUC names
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -3047,6 +3053,7 @@ type AlterDefaultPrivilegesStmt struct {
 	Grantees []string
 	// WithGrantOption is GRANT ... WITH GRANT OPTION.
 	WithGrantOption bool
+	Cascade         bool // REVOKE ... CASCADE
 }
 
 func (s *AlterDefaultPrivilegesStmt) Pos() int { return s.pos }

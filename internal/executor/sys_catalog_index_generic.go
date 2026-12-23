@@ -129,6 +129,13 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 	// pg_largeobject_loid_pn_index (M0149-0001h1a slice 2: data pages).
 	2613: {{2683, []catIdxKey{{0, catKeyOid}, {1, catKeyInt4}}}},
 	2603: {{2757, []catIdxKey{{0, catKeyOid}}}},
+	// pg_default_acl: oid 0, defaclrole 1, defaclnamespace 2, defaclobjtype 3.
+	pgDefaultACLRelOID: {
+		{pgDefaultACLRoleNspObjIndexOID, []catIdxKey{{1, catKeyOid}, {2, catKeyOid}, {3, catKeyChar}}},
+		{pgDefaultACLOidIndexOID, []catIdxKey{{0, catKeyOid}}},
+	},
+	// pg_parameter_acl: oid 0; storeParameterACL keeps the index on parname.
+	pgParameterACLRelOID: {{pgParameterACLOidIndexOID, []catIdxKey{{0, catKeyOid}}}},
 	// pg_depend (2608): classid 0, objid 1, objsubid 2, refclassid 3,
 	// refobjid 4, refobjsubid 5.
 	2608: {
