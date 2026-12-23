@@ -17280,7 +17280,9 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	// Source-only context for NOT MATCHED INSERT VALUES.
 	only := sourceBinding
 	only.offset = 0
-	sourceOnly := newResolveContext([]rangeBinding{only}, sourceSchema, ps)
+	hidden := targetBinding
+	hidden.qualifiedOnly, hidden.notReferenceable = true, true
+	sourceOnly := newResolveContext([]rangeBinding{only, hidden}, sourceSchema, ps)
 	sourceOnly.cat = cat
 	// A-01(ii) cut 2: keep the statement scope (see mergedCtx above).
 	sourceOnly.rtScope = scope
@@ -17301,7 +17303,12 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			Action:   MergeActionKind(wc.Action),
 		}
 		if wc.Condition != nil {
-			cond, err := resolveExpr(wc.Condition, mergedCtx)
+			// transformMergeStmt: there is no target row to look at.
+			scope := mergedCtx
+			if !wc.Matched && !wc.BySource {
+				scope = sourceOnly
+			}
+			cond, err := resolveExpr(wc.Condition, scope)
 			if err != nil {
 				return nil, err
 			}

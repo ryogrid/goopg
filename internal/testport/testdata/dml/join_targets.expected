@@ -494,3 +494,38 @@ UPDATE ov SET b = 3 RETURNING tableoid;
 ERROR:  42703: column "tableoid" does not exist
 LINE 1: UPDATE ov SET b = 3 RETURNING tableoid;
                                       ^
+-- MERGE: conditions of WHEN NOT MATCHED see the source only
+CREATE TABLE wt (tid int, balance int DEFAULT -1);
+CREATE TABLE
+CREATE TABLE ws (balance int, sid int);
+CREATE TABLE
+INSERT INTO ws VALUES (100, 1), (200, 2);
+INSERT 0 2
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED AND s.balance <> 100 THEN INSERT (tid) VALUES (s.sid) RETURNING t.*;
+ tid | balance 
+-----+---------
+   2 |      -1
+(1 row)
+
+MERGE 1
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED AND t.balance = 100 THEN INSERT (tid) VALUES (s.sid);
+ERROR:  42P01: invalid reference to FROM-clause entry for table "t"
+LINE 1: ... USING ws s ON t.tid = s.sid WHEN NOT MATCHED AND t.balance ...
+                                                             ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT (tid) VALUES (t.tid);
+ERROR:  42P01: invalid reference to FROM-clause entry for table "t"
+LINE 1: ...d = s.sid WHEN NOT MATCHED THEN INSERT (tid) VALUES (t.tid);
+                                                                ^
+DETAIL:  There is an entry for table "t", but it cannot be referenced from this part of the query.
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED AND s.sid = 1 AND balance = 100 THEN INSERT VALUES (sid, balance) WHEN MATCHED AND s.balance > 1 THEN UPDATE SET balance = 7;
+MERGE 2
+MERGE INTO wt t USING ws s ON t.tid = s.sid AND s.sid > 1 WHEN NOT MATCHED BY SOURCE AND t.balance > 50 THEN DELETE WHEN NOT MATCHED AND s.tableoid = 'ws'::regclass THEN INSERT VALUES (9, 9);
+MERGE 2
+SELECT * FROM wt ORDER BY tid;
+ tid | balance 
+-----+---------
+   2 |       7
+   9 |       9
+(2 rows)
+
