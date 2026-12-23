@@ -191,7 +191,7 @@ Only DML runs `checkDomainConstraintsForRow` (`operators_fk.go:2121`), for the o
 - `coerceDomains` is the one entry for values that already exist: results of SQL functions, everything PL/pgSQL stores (declaration, assignment to a
   variable, an element or a field, INTO, RETURN, RETURN NEXT, RETURN QUERY), prepared parameters. It walks arrays and records whose type uses a
   domain; `recordIn` and `arrayInElems` do so for text.
-- `checkDomainInValues` is gone. `checkDomainConstraintsForRow` stays for INSERT, UPDATE and COPY until assignments are coerced at parse analysis (P15-5) and is removed there. An omitted column needs the check on NULL (`rewriteTargetListIU`).
+- `checkDomainInValues` is gone. Since P15-5 the row check of INSERT, UPDATE, MERGE and ON CONFLICT covers only the columns that no assignment coerced: omitted ones (the check on NULL of `rewriteTargetListIU`), generated ones, and those whose type the planner could not find (`Uncertain`). COPY and referential actions check as before.
 - ALTER DOMAIN SET NOT NULL, ADD CHECK and VALIDATE CONSTRAINT read the columns of the domain; ALTER COLUMN TYPE checks the new values. The catalog has no
   `convalidated` for domains, so pg_constraint shows a NOT VALID constraint as valid.
 - Not done: ADD COLUMN with values for the rows that exist (P14-20c), assignment to a field of a column (`SET c.p = …`), `value[1].field` in a CHECK
@@ -214,9 +214,11 @@ Other words for a wrong type.
 %s but expression is of type %s", HINT "You will need to rewrite or cast the expression."; an unknown literal is converted by the input
 function at once (`coerce_type`). The length coercion of `char(n)`/`varchar(n)` is a function call that `eval_const_expressions` folds.
 
-**Change.** `optimizer.assignExpr(target Column, e Expr)` built on `parsefunc` (§2), used by INSERT (VALUES, SELECT), UPDATE, MERGE, ON CONFLICT and defaults.
-It yields the literal in the target type, or a `CastExpr` with `Assignment: true`. The executor's coercion at store remains only as an assertion in tests.
-Literals are then part of the plan, so §7 "What a shared plan may hold" is due here, not only with parameters.
+**Change.** `optimizer.assigner` (`assign.go`), built on `parsefunc` (§2), is used by INSERT (VALUES, SELECT), UPDATE, MERGE and ON CONFLICT. It yields a `CastExpr` with `Assigned` = the column,
+or the expression itself if type and length are right already. A cast of a literal is evaluated while planning (`EvalAssignedConst`) to raise its error there; the plan keeps the cast until the simplifier of §7 replaces it.
+Where the type of the value cannot be found, the column goes into `Uncertain` and is converted when the row is stored, as before. `coerceRowForConstraintChecks` stays for those columns and for COPY.
+The analyzer's own check (`isAssignable`, `castAssignmentError`) is gone.
+What a literal means depends on settings, so §7 "What a shared plan may hold" is due here, not only with parameters.
 `checkInsertTargets` gives 42701 for repeated columns. FROM names: 42712 "table name \"x\" specified more than once"; 42P01
 "invalid reference to FROM-clause entry for table \"t2\"" with its HINT (`errorMissingRTE`, parse_relation.c).
 
@@ -302,9 +304,10 @@ So planning anew costs up to 20 % for a key lookup and about 330 µs for a small
 The class is found once per text and kept with the parameter types. Gate: `pgbench -M simple`, `extended` and `prepared` within 2 % (document 15 §6), and the join above, whose loss in `extended` is expected and reported, not hidden.
 
 **What a shared plan may hold.** Today a literal is converted when the statement runs. With §5 and folding its *value* is in the plan, and the key must contain everything that conversion reads:
-- DateStyle, TimeZone and the abbreviations are in the key already (`dispatch.go:1852`). **IntervalStyle is missing**, and goopg's input ignores it: `interval '-1 2:03:04'` is −93784 s under `sql_standard` in PostgreSQL, −79016 in goopg. Fix the input (`DecodeInterval`), add it to the key. Add `lc_monetary` for money
-  and `default_text_search_config` with P15-15. `PreparedLiteralSettings` keeps the settings of PREPARE; add IntervalStyle.
-- `'now'`, `'today'`, `'tomorrow'`, `'yesterday'` in date and time types: the plan is not stored, else every session would get the first one's time. PREPARE freezes them, as in PostgreSQL. The input function reports the use of the clock through a flag, not by a search in the text.
+- DateStyle, TimeZone and the abbreviations are in the key already (`dispatch.go:1852`). IntervalStyle came with P15-5, as `interval '-1 2:03:04'` is −93784 s under `sql_standard` and −79016 otherwise. `lc_monetary` for money is due with folding (P15-6a),
+  `default_text_search_config` with P15-15. `PreparedLiteralSettings` keeps the settings and the time of PREPARE.
+- `'now'`, `'today'`, `'tomorrow'`, `'yesterday'` in date and time types stay unconverted in a shared plan and are read at execution, so every statement gets its own time. PREPARE and CREATE VIEW freeze them, as in PostgreSQL: there
+  the planner has a clock (`PlannerSettings.LiteralClock`) and writes the time into the literal.
 - Stable functions are folded only for estimates, never into the plan.
 
 **Risk.** An error while folding must not surface if the expression would never be evaluated: PostgreSQL does raise in `evaluate_expr`,

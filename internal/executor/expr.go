@@ -5389,6 +5389,16 @@ func byteaToIntN(b []byte, width int, typeName string) (int64, error) {
 }
 
 func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context) (Datum, error) {
+	if d.Kind == KindString && strings.EqualFold(targetType, "macaddr") {
+		switch sourceType {
+		case optimizer.UnknownTypeName, "text", "varchar", "bpchar":
+			// macaddr_in; only a macaddr8 may have eight bytes.
+			if _, _, _, _, _, _, err := parseMacaddrLiteral(d.StringValue()); err != nil {
+				err.Pos = pos
+				return Datum{}, err
+			}
+		}
+	}
 	if d.Kind == KindTime && d.TimeSub == TimeSubTimeTZ {
 		switch strings.ToLower(targetType) {
 		case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
@@ -20393,6 +20403,9 @@ func castErrPos(x *optimizer.CastExpr) int {
 }
 
 func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	if x.Assigned != nil {
+		return evalAssignment(ctx, x, v)
+	}
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {
 		return Datum{}, err

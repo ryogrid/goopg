@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -682,7 +683,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						fmt.Sprintf("prepared statement %q already exists", ps.Name))
 				}
 				if lit := ctxPlannerSettings(ectx); lit.TimeZone != "" || lit.DateStyle != "" {
-					prepStmts.SetLiteralSettings(ps.Name, &executor.PreparedLiteralSettings{TimeZone: lit.TimeZone, DateStyle: lit.DateStyle, TimezoneAbbreviations: lit.TimezoneAbbreviations})
+					prepStmts.SetLiteralSettings(ps.Name, &executor.PreparedLiteralSettings{TimeZone: lit.TimeZone, DateStyle: lit.DateStyle, TimezoneAbbreviations: lit.TimezoneAbbreviations,
+						IntervalStyle: lit.IntervalStyle, Now: ectx.Now})
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
@@ -1625,6 +1627,7 @@ func ctxPlannerSettings(ctx *executor.Context) optimizer.PlannerSettings {
 	ps := plannerSettingsFrom(ctx.GetSetting)
 	if lit := ctx.PreparedLiterals; lit != nil {
 		ps.TimeZone, ps.DateStyle, ps.TimezoneAbbreviations = lit.TimeZone, lit.DateStyle, lit.TimezoneAbbreviations
+		ps.IntervalStyle, ps.LiteralClock = lit.IntervalStyle, lit.Now
 	}
 	return ps
 }
@@ -1654,6 +1657,9 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	}
 	if v, ok := get("timezone_abbreviations"); ok {
 		ps.TimezoneAbbreviations = v
+	}
+	if v, ok := get("intervalstyle"); ok {
+		ps.IntervalStyle = v
 	}
 
 	// take2 P2-05: the planner-method toggles. These were registered GUCs with
@@ -1883,6 +1889,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		ps.TimeZone,
 		ps.DateStyle,
 		ps.TimezoneAbbreviations,
+		cmp.Or(ps.IntervalStyle, "postgres"),
 		bit(disableSeqScan),
 		bit(disableIndexScan),
 		bit(disableBitmapScan),
@@ -1929,6 +1936,7 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 		return searchPathSchemas(sess)
 	})
 	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
+	wrapped.Settings = func(name string) (string, bool) { _, eff, ok := sess.Get(name); return eff, ok }
 	wrapped.DBOid = dbOid
 	// Carry the session's temp-relation ownership token so the planner drops
 	// other-session temp inheritance children during expansion. Must match
@@ -2018,6 +2026,7 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	// off its own namespace (M0122-0007 slice 4c). Zero (no live connection)
 	// falls back to DefaultDBOid via effectiveDBOid.
 	wrapped.DBOid = ctx.CurrentDatabaseOid
+	wrapped.Settings = getSetting
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	wrapped.FdwSession = ctx
 	// A resolved temporary relation marks the transaction block's session

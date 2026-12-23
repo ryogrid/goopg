@@ -26734,6 +26734,8 @@ type SearchPathCatalog struct {
 	// (relation.c relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so it
 	// cannot be prepared. AI-20261209-094030-008.
 	OnTempAccess func()
+	// Settings reads a setting of the session; nil when the caller has none.
+	Settings func(name string) (string, bool)
 	// FdwSession is the session foreign-data wrappers plan for, an
 	// optimizer.FdwSession; nil when the caller has none.
 	FdwSession any

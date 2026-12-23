@@ -107,6 +107,9 @@ func (s *Scope) Resolve(e optimizer.Expr) (Node, string) {
 // ResolveAssigned is Resolve for a value that is assigned to column i of tbl
 // (transformAssignedExpr).
 func (s *Scope) ResolveAssigned(e optimizer.Expr, tbl *catalog.Table, i int) (Node, string) {
+	if c, ok := e.(*optimizer.CastExpr); ok && c.Assigned != nil {
+		e = c.Operand
+	}
 	return s.run(func(r *resolver) Node {
 		col := r.c.ColumnVar(0, tbl, i, nil)
 		n := r.coerceToTargetType(r.expr(e), col.Type(), col.Typmod(), parsefunc.CoerceAssignment, ImplicitCast)

@@ -2506,11 +2506,11 @@ merge_action:
 	   DEFAULT placeholder (gram.y merge_values_clause takes expr_list, whose
 	   a_expr includes DEFAULT as SetToDefault). M0146-0075. */
 	| INSERT merge_ins_cols VALUES_LA '(' values_item_list ')'
-			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, vals: $5} }
+			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, colPos: colidListPos(yylex, $<p>2, len($2)), vals: $5} }
 	/* DEFAULT VALUES leaves InsertValues nil, which is how the executor tells
 	   the two apart. */
 	| INSERT merge_ins_cols DEFAULT VALUES
-			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2} }
+			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, colPos: colidListPos(yylex, $<p>2, len($2))} }
 
 merge_ins_cols:
 		/* empty */             { $$ = []string(nil) }

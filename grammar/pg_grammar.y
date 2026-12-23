@@ -4019,6 +4019,7 @@ insert_core:
 				src := $5.(*insRest)
 				rv, cols := insertTarget($3, $4, src.cols)
 				is := NewInsertStmt($<p>1, rv, cols, src.src.rows)
+				is.ColumnPos = src.colPos
 				if src.src.sel != nil {
 					SetInsertSelect(is, src.src.sel)
 				}
@@ -4034,6 +4035,7 @@ insert_core:
 				/* $<p>2 — the INSERT keyword. $<p>1 is with_clause, whose
 				   own offset is the WITH at the start of the statement. */
 				is := NewInsertStmt($<p>2, rv, cols, src.src.rows)
+				is.ColumnPos = src.colPos
 				if src.src.sel != nil {
 					SetInsertSelect(is, src.src.sel)
 				}
@@ -4115,7 +4117,7 @@ opt_ins_alias:
 
 insert_rest:
 		insert_source                       { $$ = &insRest{src: $1} }
-	| '(' colid_list ')' insert_source     { $$ = &insRest{cols: $2, src: $4} }
+	| '(' colid_list ')' insert_source     { $$ = &insRest{cols: $2, colPos: colidListPos(yylex, $<p>1, len($2)), src: $4} }
 
 colid_list:
 		ColId                    { $$ = []string{$1} }

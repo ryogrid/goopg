@@ -970,7 +970,7 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := checkPartitionConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Table); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
+	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow, func(*catalog.Column) bool { return true }); err != nil {
 		return err
 	}
 	if err := checkUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {

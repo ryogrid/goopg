@@ -105,9 +105,9 @@ func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
 	// connection, so e.g. `CREATE VIEW v AS SELECT * FROM base` failed to
 	// resolve `base` once it lived under a non-default dbOid. M0122-0007
 	// slice 4d-ii-part-2b item 3 (design 0122-0018).
-	if ctx.CurrentDatabaseOid != 0 {
+	if ctx.CurrentDatabaseOid != 0 || ctx.GetSetting != nil {
 		wrapped := catalog.WithSearchPath(ctx.Catalog, nil)
-		wrapped.DBOid = ctx.CurrentDatabaseOid
+		wrapped.DBOid, wrapped.Settings = ctx.CurrentDatabaseOid, ctx.GetSetting
 		return wrapped
 	}
 	return ctx.Catalog

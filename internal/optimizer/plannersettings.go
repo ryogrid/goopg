@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/executor/hashsize"
+import (
+	"time"
+
+	"github.com/goopg/goopg/internal/executor/hashsize"
+)
 
 // PlannerSettings is the per-statement planner context: the session-settable
 // values goopg's cost model reads, PG's PlannerGlobal analogue.
@@ -135,6 +139,12 @@ type PlannerSettings struct {
 	// abbreviation set a literal's zone abbreviation is read from
 	// (M0149-0001h1a82). "" means Default.
 	TimezoneAbbreviations string
+	// IntervalStyle is the one that literals are read in; empty leaves them to the
+	// execution.
+	IntervalStyle string
+	// LiteralClock is the time that now, today, tomorrow and yesterday mean in a
+	// literal. Zero leaves them to the execution.
+	LiteralClock time.Time
 
 	// EnableHashAgg / EnablePresortedAggregate / Geqo / GeqoThreshold are the
 	// remaining P2-02c bridges. Same defect as EnableMemoize below: each

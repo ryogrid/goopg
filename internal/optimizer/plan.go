@@ -797,6 +797,15 @@ type CastExpr struct {
 	// coercion, index-key alignment). EXPLAIN shows only explicit casts
 	// (ruleutils' COERCE_EXPLICIT_CAST) — M0146-0005cw.
 	Explicit bool
+	// Assigned is the column that the value is assigned to, else nil. The cast
+	// takes the length and the precision from it, and refuses a longer string.
+	Assigned *catalog.Column
+}
+
+func (e *CastExpr) withOperand(operand Expr) *CastExpr {
+	out := *e
+	out.Operand = operand
+	return &out
 }
 
 func (e *CastExpr) Pos() int { return e.pos }
@@ -3190,6 +3199,9 @@ type Insert struct {
 	OnConflict      *OnConflictPlan
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
+	// Uncertain are the columns that get values which are not coerced to their
+	// type (assigner.uncertain).
+	Uncertain []int
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
@@ -3422,6 +3434,7 @@ type OnConflictPlan struct {
 	// against the merged target+excluded row at conflict time.
 	// Only populated when Action == OnConflictActionUpdate.
 	UpdateSet []Expr
+	Uncertain []int // as in Insert
 
 	// UpdateWhere is the optional predicate from `DO UPDATE SET …
 	// WHERE …`. nil when absent. Evaluated against the same
@@ -3448,6 +3461,7 @@ type Update struct {
 	Child           Node
 	Only            bool   // UPDATE ONLY <table> — skip inheritance/partition children
 	Set             []Expr // len == len(Table.Columns)
+	Uncertain       []int  // as in Insert
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
 	// OldNewAt is where RETURNING finds the old and then the new row of the
@@ -3543,6 +3557,8 @@ type MergeWhenClause struct {
 	// M0146-0075.
 	InsertExprs  []Expr
 	InsertColIdx []int
+
+	Uncertain []int // as in Insert
 }
 
 // Merge is the plan node for MERGE INTO target USING source ON cond WHEN ….
@@ -3563,7 +3579,7 @@ type Merge struct {
 // as statements on the target. Their expressions read the rows of target and
 // source together, as those of UPDATE ... FROM.
 func (n *Merge) UpdateAction(c *MergeWhenClause) *Update {
-	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet}
+	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet, Uncertain: c.Uncertain}
 }
 
 func (n *Merge) DeleteAction() *Delete {

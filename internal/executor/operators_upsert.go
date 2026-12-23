@@ -67,6 +67,8 @@ type upsertOp struct {
 	child        Operator
 	rowsAffected int64
 	done         bool
+	// uncheckedInserted is uncheckedColumns for rows that are inserted.
+	uncheckedInserted func(*catalog.Column) bool
 	// RETURNING accumulator: appendUpsertRetRow fills retRows during the
 	// processing loop; Next() streams them out on subsequent calls.
 	retRows []Row
@@ -278,6 +280,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		}
 		for _, tgtIdx := range o.plan.ColumnIndex {
 			upsertMissing[tgtIdx] = false
+		}
+		if o.uncheckedInserted == nil {
+			o.uncheckedInserted = uncheckedColumns(parentCols, o.plan.Uncertain, upsertMissing)
 		}
 		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
 			return nil, err
@@ -1152,7 +1157,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// NOT NULL / CHECK / domain constraint enforcement on the finalized
 	// inserted row, mirroring insertOp.Next (M0122-0005 follow-up — the
 	// INSERT arm of ON CONFLICT previously enforced none of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf, o.uncheckedInserted); cerr != nil {
 		return none, nil, cerr
 	}
 	if err := checkPartitionConstraint(o.ctx, tbl, cols, insertedLeaf, o.plan.Table); err != nil {
@@ -1389,7 +1394,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// updated row, mirroring the plain-UPDATE write paths (M0122-0005
 	// follow-up — the DO UPDATE arm of ON CONFLICT previously enforced none
 	// of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf, uncheckedColumns(o.plan.Table.Columns, o.plan.OnConflict.Uncertain, nil)); cerr != nil {
 		return cerr
 	}
 	// Unique indexes whose key changed (the arbiter included) are probed

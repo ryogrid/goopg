@@ -592,6 +592,9 @@ func TestPlanUpdateSetDefaultColumnWithoutDefaultGivesNull(t *testing.T) {
 // NULL and trips the SERIAL NOT NULL constraint.
 func nextvalArg(t *testing.T, e Expr, wantSeq int64) {
 	t.Helper()
+	if c, ok := e.(*CastExpr); ok && c.Assigned != nil && c.TargetType == "int4" {
+		e = c.Operand
+	}
 	fc, ok := e.(*FuncCall)
 	if !ok {
 		t.Fatalf("expr=%T want *FuncCall (nextval)", e)

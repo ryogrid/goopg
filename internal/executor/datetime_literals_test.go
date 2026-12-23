@@ -1,6 +1,10 @@
 package executor
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/goopg/goopg/internal/optimizer"
+)
 
 // TestCanonicalDateTimeLiteral pins literal texts measured with EXPLAIN on
 // PG 18.3: the value is read under the given zone and DateStyle and printed
@@ -20,12 +24,12 @@ func TestCanonicalDateTimeLiteral(t *testing.T) {
 		{"date", "0044-03-15 BC", "UTC", "ISO, MDY", "0044-03-15 BC"},
 	}
 	for _, c := range cases {
-		got, ok := canonicalDateTimeLiteral(c.typ, c.value, c.zone, c.style, "")
+		got, ok := canonicalDateTimeLiteral(c.typ, c.value, optimizer.PlannerSettings{TimeZone: c.zone, DateStyle: c.style})
 		if !ok || got != c.want {
 			t.Errorf("%s %q under %s/%s = %q, %v; want %q", c.typ, c.value, c.zone, c.style, got, ok, c.want)
 		}
 	}
-	if _, ok := canonicalDateTimeLiteral("date", "not a date", "UTC", "ISO, MDY", ""); ok {
+	if _, ok := canonicalDateTimeLiteral("date", "not a date", optimizer.PlannerSettings{TimeZone: "UTC", DateStyle: "ISO, MDY"}); ok {
 		t.Error("an invalid literal is left for run time to report")
 	}
 }

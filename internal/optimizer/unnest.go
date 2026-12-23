@@ -2066,7 +2066,7 @@ func cloneExprReplacingOuter(e Expr, replace map[*OuterColumnRef]*ColumnRef) Exp
 		}
 		return &cl
 	case *CastExpr:
-		return &CastExpr{pos: x.Pos(), Operand: cloneExprReplacingOuter(x.Operand, replace), TargetType: x.TargetType, SourceType: x.SourceType, Typmod: x.Typmod, Explicit: x.Explicit}
+		return x.withOperand(cloneExprReplacingOuter(x.Operand, replace))
 	case *ExtractExpr:
 		cl := *x
 		cl.Source = cloneExprReplacingOuter(x.Source, replace)

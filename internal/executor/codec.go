@@ -249,7 +249,7 @@ func coerceTextLikeDatum(t catalog.Type, d Datum) (string, error) {
 					return "", &ExecError{Code: "22001",
 						Message: fmt.Sprintf("value too long for type character varying(%d)", n)}
 				}
-				s = stripped
+				s = string([]rune(s)[:n]) // cuts blanks only
 			}
 		}
 	} else if tname == "char" || tname == "bpchar" || tname == "character" {

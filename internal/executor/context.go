@@ -2483,13 +2483,15 @@ func sessionTempOwner(ctx *Context) string {
 	return ""
 }
 
-// PreparedLiteralSettings is the TimeZone and DateStyle a prepared statement
-// was parsed under.
+// PreparedLiteralSettings are the settings and the time a prepared statement was
+// parsed under.
 type PreparedLiteralSettings struct {
 	TimeZone  string
 	DateStyle string
 	// TimezoneAbbreviations is timezone_abbreviations at PREPARE (M0149-0001h1a82).
 	TimezoneAbbreviations string
+	IntervalStyle         string
+	Now                   time.Time
 }
 
 // LogicalSlotChange is one row of pg_logical_slot_{get,peek}_binary_changes:

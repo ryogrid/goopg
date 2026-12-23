@@ -346,6 +346,7 @@ func (r *fkReference) act(ctx *Context) error {
 func (r *fkReference) setChildren(ctx *Context) error {
 	set := make([]optimizer.Expr, len(r.child.Columns))
 	given := map[int]Datum{}
+	var uncertain []int
 	cols := r.fk.Columns
 	if len(r.fk.OnDeleteSetCols) > 0 && r.now == nil {
 		cols = r.fk.OnDeleteSetCols
@@ -355,6 +356,7 @@ func (r *fkReference) setChildren(ctx *Context) error {
 			continue
 		}
 		set[i] = &optimizer.NullConst{}
+		uncertain = append(uncertain, i)
 		if r.action() == parser.FKActionCascade {
 			given[i] = r.now[k]
 		}
@@ -366,7 +368,7 @@ func (r *fkReference) setChildren(ctx *Context) error {
 			set[i] = e
 		}
 	}
-	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set}, given: given}
+	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set, Uncertain: uncertain}, given: given}
 	op.prepare()
 	err := r.changeChildren(ctx, "update", op.updateColumns(), func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
 		return op.updateRow(m, ptr, row, nil)

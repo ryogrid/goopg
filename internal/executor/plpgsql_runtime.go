@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -503,6 +504,21 @@ func (f *plpgsqlFrame) checkVariables(ctx *Context, names []string, old []Datum)
 	return nil
 }
 
+// triggerRowTargets returns targets with the names that the fields of NEW and OLD
+// have in the frame.
+func (f *plpgsqlFrame) triggerRowTargets(targets []string) []string {
+	if f.trig == nil {
+		return targets
+	}
+	out := slices.Clone(targets)
+	for i, t := range out {
+		if rec, col, ok := strings.Cut(strings.ToLower(t), "."); ok && (rec == "new" || rec == "old") {
+			out[i] = "_" + rec + "_" + col
+		}
+	}
+	return out
+}
+
 // bindSelectIntoRow binds a SELECT … INTO result row to its PL/pgSQL target
 // variable(s), mirroring the FOR-loop record/scalar binding conventions:
 //   - a single target with a single-column row binds directly to the scalar
@@ -516,6 +532,7 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 	if len(targets) == 0 {
 		return
 	}
+	targets = frame.triggerRowTargets(targets)
 	if len(targets) == 1 {
 		name := strings.ToLower(targets[0])
 		// A single-column result binds directly to a plain scalar variable. But a
@@ -1835,6 +1852,15 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		v, err = plpgsqlAssignCoerce(v, frame.types[idx], s.Pos(), fmt.Sprintf("variable %q", s.Target), ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
+		}
+		if strings.HasPrefix(s.Target, "_new_") && frame.trig != nil && frame.trig.NewRow != nil {
+			for i, c := range frame.trig.Cols {
+				if c.DeclaredTypeName != "" && strings.ToLower(c.Name) == s.Target[len("_new_"):] {
+					if err := frame.trig.checkDomain(ctx, i, v); err != nil {
+						return Datum{}, flowNone, err
+					}
+				}
+			}
 		}
 		frame.values[idx] = v
 		// Propagate OLD.<col>/NEW.<col> writes back to the trigger row so
@@ -4001,7 +4027,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	case flowReturnTriggerOld:
 		return trig.OldRow, true, nil
 	case flowReturnTriggerNew:
-		return rebuildNewRowFromFrame(frame, trig), true, nil
+		return rebuildNewRowFromFrame(ctx, frame, trig)
 	case flowReturnTriggerNull:
 		return nil, true, nil // NULL = skip the row
 	default:
@@ -4009,8 +4035,15 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		if strings.ToLower(trig.TGOp) == "delete" {
 			return trig.OldRow, true, nil
 		}
-		return rebuildNewRowFromFrame(frame, trig), true, nil
+		return rebuildNewRowFromFrame(ctx, frame, trig)
 	}
+}
+
+// checkDomain checks v as the new value of column i of NEW.
+func (t *plpgsqlTrigCtx) checkDomain(ctx *Context, i int, v Datum) error {
+	row := make(Row, len(t.Cols))
+	row[i] = v
+	return checkDomainsOf(ctx, t.Cols, row, func(c *catalog.Column) bool { return c == &t.Cols[i] })
 }
 
 // rebuildNewRowFromFrame reconstructs the trigger's NEW row from the
@@ -4019,9 +4052,9 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 // `func_footrg_mod_a` does `NEW.a := 2`); without rebuilding the row
 // from the frame, those rewrites would never reach the downstream
 // partition routing / heap-write code. M0100-0005p.
-func rebuildNewRowFromFrame(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) Row {
+func rebuildNewRowFromFrame(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) (Row, bool, error) {
 	if trig == nil || trig.NewRow == nil {
-		return nil
+		return nil, true, nil
 	}
 	out := make(Row, len(trig.NewRow))
 	copy(out, trig.NewRow)
@@ -4030,11 +4063,19 @@ func rebuildNewRowFromFrame(frame *plpgsqlFrame, trig *plpgsqlTrigCtx) Row {
 		if !ok {
 			continue
 		}
-		if i < len(out) {
-			out[i] = frame.values[idx]
+		if i >= len(out) {
+			continue
 		}
+		v := frame.values[idx]
+		// An assignment statement checked its value; this is for INTO.
+		if col.DeclaredTypeName != "" && !reflect.DeepEqual(v, out[i]) {
+			if err := trig.checkDomain(ctx, i, v); err != nil {
+				return nil, false, err
+			}
+		}
+		out[i] = v
 	}
-	return out
+	return out, true, nil
 }
 
 // execPLpgSQLEmbeddedSQL executes an embedded SQL statement from a PL/pgSQL

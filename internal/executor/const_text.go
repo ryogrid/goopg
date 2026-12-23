@@ -36,6 +36,7 @@ func EvalConstSQL(expr string, typ catalog.Type, in, out *Context) (text string,
 		ps.TimeZone, _ = in.GetSetting("timezone")
 		ps.DateStyle, _ = in.GetSetting("datestyle")
 		ps.TimezoneAbbreviations, _ = in.GetSetting("timezone_abbreviations")
+		ps.IntervalStyle, _ = in.GetSetting("intervalstyle")
 	}
 	plan, err := optimizer.PlanWithSettings(stmts[0], cat, ps)
 	if err != nil {

@@ -51,6 +51,7 @@ var costGUCValues = map[string]string{
 	"geqo_generations": "50", "geqo_selection_bias": "1.8",
 	"geqo_seed": "0.5",
 	"timezone": "Asia/Tokyo", "datestyle": "SQL, DMY",
+	"intervalstyle": "sql_standard",
 }
 
 func TestSessionPlannerFingerprintDetectsEveryCostGUC(t *testing.T) {
