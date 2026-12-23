@@ -7850,6 +7850,9 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && replaced != nil {
 		im.WithoutView(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), planBody)
+		if len(planSchema) == 0 {
+			planBody() // the query reads the view, whose old definition counts
+		}
 	} else {
 		planBody()
 	}
@@ -7919,6 +7922,9 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	}
 	if len(planSchema) > 0 && len(s.Columns) > len(cols) {
 		return &ExecError{Code: "42601", Message: "CREATE VIEW specifies more column names than columns"}
+	}
+	if replaced != nil && len(planSchema) == 0 {
+		cols = slices.Clone(replaced.Columns) // not known: the views are a cycle already
 	}
 	if replaced != nil {
 		if err := checkViewColumns(o.ctx, replaced, cols); err != nil {
