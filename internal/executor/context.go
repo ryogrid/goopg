@@ -2019,7 +2019,7 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 	// concurrent DML write must register one — whereas a bare LOCK TABLE on the
 	// parent must not (it never touches the toast rel). M0118-0008
 	// (reindex-concurrently-toast, design 0118-0088).
-	if im, ok := c.Catalog.(*catalog.InMemory); ok {
+	if im, ok := underlyingInMemory(c.Catalog); ok {
 		if toastRel, has := im.ToastRelFileNode(rel); has {
 			if err := c.acquireRelLockMaybeTransient(toastRel, lmgr.RowExclusiveLock); err != nil {
 				return err

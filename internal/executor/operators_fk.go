@@ -22,6 +22,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // fkXmaxIsKeyChanging reports whether a single-transaction (non-multi,
@@ -527,6 +528,28 @@ func foreignKeyPartitions(im *catalog.InMemory, tbl *catalog.Table, snapEpoch ui
 	return allDescendants(im, tbl, snapEpoch)
 }
 
+// lockForRICheck locks the tables that a check of a foreign key reads in the
+// mode of ri_triggers.c.
+func lockForRICheck(ctx *Context, tbl *catalog.Table, partitions []*catalog.Table) error {
+	if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(tbl), lmgr.RowShareLock); err != nil {
+		return err
+	}
+	for _, p := range partitions {
+		if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(p), lmgr.RowShareLock); err != nil {
+			return err
+		}
+	}
+	if ctx.TxnMgr != nil && ExclusiveLockEpoch() != ctx.LockEpoch {
+		// Somebody may have put the rows into a new file since the snapshot.
+		snap, err := ctx.TxnMgr.SnapshotFor(ctx.Tx)
+		if err != nil {
+			return err
+		}
+		ctx.Snap = snap.Clone()
+	}
+	return nil
+}
+
 func scanTableForMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (bool, error) {
 	found, err := scanRelForMatch(ctx, tbl, colNames, vals)
 	if err != nil || found {
@@ -947,6 +970,27 @@ func scanRelForFKMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals
 //
 // pos is the AST position used for the error.  Pass 0 if unavailable.
 func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum, pos int) (bool, error) {
+	im, _ := ctx.Catalog.(*catalog.InMemory)
+	var children []*catalog.Table
+	if im != nil && tbl.PartitionMethod != "" {
+		children = foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx))
+		// Only one partition can have the key; the others are not locked.
+		key := make(Row, len(tbl.Columns))
+		for i := range key {
+			key[i] = NullDatum
+		}
+		for i, at := range fkColumnIndexes(tbl.Columns, colNames) {
+			if at >= 0 {
+				key[at] = vals[i]
+			}
+		}
+		if leaf, err := routeToAnyPartition(tbl, key, im, ctx); err == nil && leaf != nil && slices.Contains(children, leaf) {
+			children = []*catalog.Table{leaf}
+		}
+	}
+	if err := lockForRICheck(ctx, tbl, children); err != nil {
+		return false, err
+	}
 	for {
 		// Scan parent.
 		found, pending, err := scanRelForFKMatch(ctx, tbl, colNames, vals)
@@ -959,18 +1003,16 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		// Then all partition/inheritance descendants (recursive) — return on
 		// first clean match, accumulate the first pending xmax we see.
 		// Recursive expansion is required for multi-level partition trees.
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, child := range foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx)) {
-				cfound, cpending, cerr := scanRelForFKMatch(ctx, child, colNames, vals)
-				if cerr != nil {
-					return false, cerr
-				}
-				if cfound {
-					return true, nil
-				}
-				if pending == nil && cpending != nil {
-					pending = cpending
-				}
+		for _, child := range children {
+			cfound, cpending, cerr := scanRelForFKMatch(ctx, child, colNames, vals)
+			if cerr != nil {
+				return false, cerr
+			}
+			if cfound {
+				return true, nil
+			}
+			if pending == nil && cpending != nil {
+				pending = cpending
 			}
 		}
 		if pending == nil {

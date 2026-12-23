@@ -1414,7 +1414,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// (detach-partition-concurrently-3).
 	if o.lockParentOID != 0 {
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID); ok2 {
+			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID, catalog.NamespaceDBOid(o.tbl.DBOid)); ok2 {
 				if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(parentTbl)); err != nil {
 					if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.pos
@@ -3495,13 +3495,10 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 	return leaves
 }
 
-// lockRoutingPathPartitions takes a transaction-scoped ROW EXCLUSIVE lock on every
-// INTERMEDIATE partition the router descended through on the way from the named
-// INSERT target down to the routed leaf — i.e. every node strictly between the two.
-// The named target itself is already locked in insertOp.Open and the leaf is the
-// heap-write target (its locking is unchanged), so this fills in only the
-// in-between partitions, mirroring PostgreSQL, where ExecInsert opens every
-// partition a tuple is routed into in RowExclusiveLock.
+// lockRoutingPathPartitions locks the leaf that a row goes to and every partition
+// between it and the named target in ROW EXCLUSIVE mode for the transaction, as
+// ExecInitPartitionInfo opens them. The target itself is locked already. Without
+// the leaf's lock a VACUUM or TRUNCATE of the leaf would not know of the row.
 //
 // The load-bearing case is an intermediate DEFAULT partition that is itself
 // sub-partitioned (partition-concurrent-attach): an INSERT INTO tpart whose row
@@ -3516,26 +3513,21 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 // (checkDefaultPartitionDataConflict) finds the rows and raises 23P01 (perm 3).
 //
 // RowExclusive is self-compatible and conflicts only with DDL-grade lock modes, so
-// ordinary concurrent partitioned INSERTs never block each other. A single-level
-// partitioned table (leaf's parent IS the named target) has no intermediates, so
-// this is a no-op there. M0118-0008 (design 0118-0079).
+// ordinary concurrent partitioned INSERTs never block each other. M0118-0008
+// (design 0118-0079).
 func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 	if err := checkForeignDroppedColumn(leaf); err != nil {
 		return err
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok || named == nil || leaf == nil || leaf.PartitionParentOID == 0 {
-		return nil
-	}
-	cur, found := im.LookupTableByOID(leaf.PartitionParentOID)
-	for guard := 0; found && cur != nil && cur.OID != named.OID && guard < 8; guard++ {
+	im, _ := underlyingInMemory(ctx.Catalog)
+	for cur := leaf; cur != nil && cur != named && (named == nil || cur.OID != named.OID); {
 		if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(cur)); err != nil {
 			return err
 		}
-		if cur.PartitionParentOID == 0 {
+		if cur.PartitionParentOID == 0 || im == nil {
 			break
 		}
-		cur, found = im.LookupTableByOID(cur.PartitionParentOID)
+		cur, _ = im.LookupTableByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(cur.DBOid))
 	}
 	return nil
 }

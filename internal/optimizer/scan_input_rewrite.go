@@ -277,17 +277,17 @@ func absorbConjunctsIntoSubtree(pred Expr, parent *Filter, cat catalog.Catalog, 
 				continue
 			}
 			newScan = &IndexScan{
-				pos: ss.Pos(), Table: ss.Table, Alias: ss.Alias, RTID: ss.RTID, Index: idx,
+				pos: ss.Pos(), Table: ss.Table, Alias: ss.Alias, RTID: ss.RTID, LockParentOID: ss.LockParentOID, Index: idx,
 				Key: ch.bounds.eqKey, schema: ss.Output(), SmallDim: ss.SmallDim, UniqueKeys: ss.UniqueKeys,
 			}
 		case ch.bounds.saopKeys != nil:
 			newScan = &IndexScan{
-				pos: ss.Pos(), Table: ss.Table, Alias: ss.Alias, RTID: ss.RTID, Index: idx,
+				pos: ss.Pos(), Table: ss.Table, Alias: ss.Alias, RTID: ss.RTID, LockParentOID: ss.LockParentOID, Index: idx,
 				SAOPKeys: ch.bounds.saopKeys, schema: ss.Output(), SmallDim: ss.SmallDim, UniqueKeys: ss.UniqueKeys,
 			}
 		default:
 			newScan = &IndexScan{
-				pos: ss.Pos(), Table: ss.Table, Alias: ss.Alias, RTID: ss.RTID, Index: idx,
+				pos: ss.Pos(), Table: ss.Table, Alias: ss.Alias, RTID: ss.RTID, LockParentOID: ss.LockParentOID, Index: idx,
 				LowKey: ch.bounds.loKey, HighKey: ch.bounds.hiKey,
 				schema: ss.Output(), SmallDim: ss.SmallDim, UniqueKeys: ss.UniqueKeys,
 			}

@@ -413,6 +413,11 @@ func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 	return out
 }
 
+// PartitionExcluded is partitionExcluded for the executor.
+func PartitionExcluded(cat catalog.Catalog, root, leaf *catalog.Table, pred Expr, param func(*ParamRef) (string, bool)) bool {
+	return partitionExcluded(cat, root, leaf, pred, param)
+}
+
 // partitionExcluded reports whether pred, in root's coordinates, holds for no
 // row of leaf (the part of partprune.c that compares keys with constants). It
 // says no when in doubt. param, if not nil, is the text of a parameter.

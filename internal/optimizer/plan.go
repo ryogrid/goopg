@@ -1071,6 +1071,9 @@ type IndexScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
+
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost
 	// searchedTree: see *SeqScan above (searchedtree.go).
@@ -1430,6 +1433,9 @@ type TrailingSAOP struct {
 type IndexOnlyScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
+
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
 
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost
@@ -4127,6 +4133,9 @@ func (n *BitmapIndexScan) Output() Schema { return n.schema }
 type BitmapHeapScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
+
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
 
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost

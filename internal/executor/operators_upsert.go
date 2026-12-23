@@ -732,6 +732,9 @@ func (o *upsertOp) routeAndOpenLeaf(inserted Row) (*catalog.Table, *nbtree.BTree
 	if leafErr != nil {
 		return nil, nil, leafErr
 	}
+	if err := lockRoutingPathPartitions(o.ctx, o.plan.Table, leaf); err != nil {
+		return nil, nil, err
+	}
 	if o.leafTrees == nil {
 		o.leafTrees = make(map[uint32]*nbtree.BTree)
 	}

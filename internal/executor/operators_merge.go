@@ -267,6 +267,15 @@ func (o *mergeOp) next() (TupleSlot, error) {
 	return nil, EOF
 }
 
+// mergeTargetCondition is what ON asks of a target row, unless rows that do not
+// match are changed too.
+func mergeTargetCondition(p *optimizer.Merge) optimizer.Expr {
+	if p.Target.PartitionMethod == "" || slices.ContainsFunc(p.Clauses, func(c *optimizer.MergeWhenClause) bool { return !c.Matched && c.BySource }) {
+		return nil
+	}
+	return p.On
+}
+
 // merge is ExecMerge for all rows of the join.
 func (o *mergeOp) merge() error {
 	ctx, tbl := o.ctx, o.plan.Target
@@ -274,7 +283,7 @@ func (o *mergeOp) merge() error {
 	if err != nil {
 		return err
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, nil, "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), nil, "")
 	if err != nil {
 		return err
 	}
@@ -509,6 +518,9 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 			part, partErr := routeToPartition(tbl, row, im, o.ctx)
 			if partErr != nil {
 				return partErr
+			}
+			if err := lockRoutingPathPartitions(o.ctx, tbl, part); err != nil {
+				return err
 			}
 			insertTbl = part
 			insertRel = o.ctx.Catalog.RelFileNode(part)

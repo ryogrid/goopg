@@ -292,6 +292,18 @@ graph, and closing a cycle is 40P01. PostgreSQL looks for a cycle only after
 given back when the statement goes on to another row. Waits for table locks and
 advisory locks are not in the graph: they find only cycles among themselves.
 
+**Table locks of partitions.** A statement locks every table that it reads or
+changes until the transaction ends, not only the one it names: `LockPlan` does it
+before the snapshot that the statement uses, and plans again if it had to wait.
+UPDATE, DELETE and MERGE lock the members that the condition does not exclude and
+the levels above them (`lockTargetMembers`), a routed row its partition and the
+levels above (`lockRoutingPathPartitions`), row marks take RowShareLock, and
+checks of foreign keys RowShareLock on the tables they read (`lockForRICheck`).
+VACUUM relies on it when it cuts off the end of a table. Differences: SELECT does
+not exclude partitions, so it locks (and reads) all; a cascade locks all
+partitions of the referencing table; a child that was taken out of an inheritance
+tree while the statement waited for it is not changed any more.
+
 ## 11. OLD and NEW, system columns, RETURNING WITH
 
 **No row.** `injectTriggerVars` (`executor/plpgsql_runtime.go:3685`) adds `_old_<col>` only if there is a row, `lowerPLpgSQLExpr` (3176) then raises 42703. In PostgreSQL since 11 the record is NULL with the table's structure, so `OLD.b` in an INSERT trigger is NULL (pl_exec.c, `plpgsql_exec_trigger`).
