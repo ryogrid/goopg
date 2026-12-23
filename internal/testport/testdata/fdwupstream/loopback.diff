@@ -3627,7 +3627,7 @@
 +               Output: foo_3.f1
 +               Remote SQL: SELECT f1 FROM public.loct1
 +(41 rows)
-#### 2502 join,output
+#### 2502 output
 # explain (verbose, costs off)
 # 	select foo.f1, loct1.f1 from foo join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
                                              QUERY PLAN                                            
@@ -3654,7 +3654,7 @@
                 ->  Index Only Scan using i_loct1_f1 on public.loct1
                       Output: loct1.f1
  (17 rows)
-#### 2507 join,output
+#### 2507 output
 # explain (verbose, costs off)
 # 	select foo.f1, loct1.f1 from foo left join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
                                              QUERY PLAN                                            
@@ -4560,61 +4560,35 @@
 +               Output: async_p2.a, async_p2.b, async_p2.c
                 Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
  (8 rows)
-#### 4103 result,output
+#### 4103 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT * FROM async_pt WHERE CURRENT_USER = SESSION_USER;
 -                           QUERY PLAN                           
 -----------------------------------------------------------------
-- Append
--   ->  Result
++                                 QUERY PLAN                                  
++-----------------------------------------------------------------------------
+  Append
+    ->  Result
 -         Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
--         One-Time Filter: (CURRENT_USER = SESSION_USER)
-+                           QUERY PLAN                            
-+-----------------------------------------------------------------
-+ Result
-+   Output: async_pt.a, async_pt.b, async_pt.c, async_pt.tableoid
-+   One-Time Filter: (CURRENT_USER = SESSION_USER)
-+   ->  Append
++         Output: async_pt_1.a, async_pt_1.b, async_pt_1.c, async_pt.tableoid
+          One-Time Filter: (CURRENT_USER = SESSION_USER)
           ->  Foreign Scan on public.async_p1 async_pt_1
                 Output: async_pt_1.a, async_pt_1.b, async_pt_1.c
                 Remote SQL: SELECT a, b, c FROM public.base_tbl1
--   ->  Result
+    ->  Result
 -         Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
--         One-Time Filter: (CURRENT_USER = SESSION_USER)
++         Output: async_pt_2.a, async_pt_2.b, async_pt_2.c, async_pt.tableoid
+          One-Time Filter: (CURRENT_USER = SESSION_USER)
           ->  Foreign Scan on public.async_p2 async_pt_2
                 Output: async_pt_2.a, async_pt_2.b, async_pt_2.c
                 Remote SQL: SELECT a, b, c FROM public.base_tbl2
--   ->  Result
+    ->  Result
 -         Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
--         One-Time Filter: (CURRENT_USER = SESSION_USER)
++         Output: async_pt_3.a, async_pt_3.b, async_pt_3.c, async_pt.tableoid
+          One-Time Filter: (CURRENT_USER = SESSION_USER)
           ->  Seq Scan on public.async_p3 async_pt_3
                 Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
--(18 rows)
-+(12 rows)
-#### 4111 result,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT * FROM ((SELECT * FROM async_p1 WHERE b < 10) UNION ALL (SELECT * FROM async_p2 WHERE b < 10)) s WHERE CURRENT_USER = SESSION_USER;
-                                    QUERY PLAN                                    
- ---------------------------------------------------------------------------------
-- Append
--   ->  Result
--         Output: async_p1.a, async_p1.b, async_p1.c
--         One-Time Filter: (CURRENT_USER = SESSION_USER)
-+ Result
-+   Output: a, b, c
-+   One-Time Filter: (CURRENT_USER = SESSION_USER)
-+   ->  Append
-          ->  Foreign Scan on public.async_p1
-                Output: async_p1.a, async_p1.b, async_p1.c
-                Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE ((b < 10))
--   ->  Result
--         Output: async_p2.a, async_p2.b, async_p2.c
--         One-Time Filter: (CURRENT_USER = SESSION_USER)
-          ->  Foreign Scan on public.async_p2
-                Output: async_p2.a, async_p2.b, async_p2.c
-                Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE ((b < 10))
--(13 rows)
-+(10 rows)
+ (18 rows)
 #### 4118 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT * FROM async_pt t1, async_p2 t2 WHERE t1.a = t2.a AND t1.b === 505;

@@ -177,6 +177,8 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 			n = x.Child
 		case *Sort:
 			n = x.Child
+		case *Result: // EXPLAIN comes here again with its finished plan
+			n = x.Child
 		case *Filter:
 			add(x.Predicate, x.Child)
 			n = x.Child
@@ -282,6 +284,9 @@ func scannedColumn(n Node, i int) string {
 			n = x.Child
 			continue
 		case *Sort:
+			n = x.Child
+			continue
+		case *Result:
 			n = x.Child
 			continue
 		case *SetOp:
@@ -416,6 +421,8 @@ func memberTable(n Node) *catalog.Table {
 		case *Sort:
 			n = x.Child
 		case *IncrementalSort:
+			n = x.Child
+		case *Result:
 			n = x.Child
 		case *IndexScan:
 			return x.Table

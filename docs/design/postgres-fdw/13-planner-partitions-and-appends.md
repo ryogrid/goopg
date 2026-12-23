@@ -382,6 +382,9 @@ Smallest useful step if it is not done: section 2 plus pruning in the loops. The
   gives each child its translated copy of every restriction (`apply_child_basequals`, inherit.c:842). A sublink that is copied to n members is one SubPlan or InitPlan printed n times.
 - **One-time filters**: `gatePseudoconstantQuals` puts one Result above the append; PostgreSQL has one in each member, since each child has the pseudoconstant clause.
   Apply it to the members' paths. This holds for UNION ALL subqueries with a qual pushed into them, too.
+  As built (P17-8): `gateAppendMembers` moves it at the end of planning, for appends of inheritance children, partitions, partitionwise joins and pulled up UNION ALLs. The paths are all the same with it,
+  as PostgreSQL adds the Result in `create_gating_plan` too. Run-time pruning, row locks and EvalPlanQual look through the Result. `(A) UNION ALL (B)` is `A UNION ALL B` for the parser, as in gram.y; a compound in parentheses, or a member
+  with its own ORDER BY or LIMIT at the left, still makes the UNION ALL one that is not pulled up, with the Result above.
 - **Target list**: `apply_scanjoin_target_to_paths` (planner.c:7829) gives the target to every member of a *partitioned* relation; for inheritance and UNION ALL a
   Result remains above (line 4205). Doing this makes the foreign members fetch only what is needed ("a scan below an append reads all columns"). It depends on the area "target lists", which decides how scans compute their columns.
 - **Rescan** (async list). The plan has no Materialize, but `join_nl_stream.go:195` wraps such an inner side in a `materializeOp` unless `GOOPG_NL_BARE_REEXEC=1`.

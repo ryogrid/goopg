@@ -343,6 +343,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// M0146-0034: record which index scan carries the ORDER BY, for the
 	// parallel post-pass that runs on this plan without the statement.
 	markIndexOrderRelied(node, stmt)
+	node = gateAppendMembers(node)
 	if st.foreignLeaves && plannerSet.EnableAsyncAppend {
 		markAsyncAppends(node, cat)
 	}
@@ -3590,6 +3591,8 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool) (numCtid, others i
 			tagScan(s.Table, s.Alias, &s.schema)
 		case *Project:
 			walk(s.Child)
+		case *Result:
+			walk(s.Child)
 		case *Filter:
 			walk(s.Child)
 		case *Sort:
@@ -3759,7 +3762,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			// move the columns to the right of this node.
 			for i, c := range v.Child.Output() {
 				if carry && c.Resjunk {
-					v.carryMark(i, c)
+					carryMark(&v.Targets, &v.schema, v.pos, i, c)
 				}
 			}
 			return identityRemap(oldLen)
@@ -3885,6 +3888,11 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 				cm = walk(v.Child)
 				for _, t := range v.Targets {
 					rebaseExprRefsSeen(t, cm, seen)
+				}
+				for i, c := range v.Child.Output() {
+					if carry && c.Resjunk {
+						carryMark(&v.Targets, &v.schema, v.pos, i, c)
+					}
 				}
 			}
 			return identityRemap(oldLen)
@@ -4093,10 +4101,11 @@ func findTopProjectForOutput(n Node, width int) *Project {
 	return nil
 }
 
-// carryMark adds the junk column at of the child to the output.
-func (p *Project) carryMark(at int, c SchemaColumn) {
-	p.Targets = append(p.Targets, &ColumnRef{pos: p.pos, Index: at, Name: c.Name, Type: c.Type, SourceTableIdx: -1})
-	p.schema = append(p.schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
+// carryMark adds the junk column at of the child to the output of a Project or
+// Result.
+func carryMark(targets *[]Expr, schema *Schema, pos, at int, c SchemaColumn) {
+	*targets = append(*targets, &ColumnRef{pos: pos, Index: at, Name: c.Name, Type: c.Type, SourceTableIdx: -1})
+	*schema = append(*schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
 }
 
 // surfaceRowMarkCtid returns ctidName's position in n.Output(), threading the
@@ -4128,24 +4137,25 @@ func surfaceRowMarkCtid(n Node, ctidName string, ctidType catalog.Type) int {
 	for _, ch := range boundaryWalkChildren(n) {
 		surfaceRowMarkCtid(ch, ctidName, ctidType)
 	}
-	if p, ok := n.(*Project); ok {
-		for i, c := range p.schema {
-			if c.Name == ctidName && c.Resjunk {
-				return i
-			}
+	carry := func(targets *[]Expr, schema *Schema, child Node) int {
+		mark := func(c SchemaColumn) bool { return c.Name == ctidName && c.Resjunk }
+		if i := slices.IndexFunc(*schema, mark); i >= 0 {
+			return i
 		}
-		cp := -1
-		for i, c := range p.Child.Output() {
-			if c.Name == ctidName && c.Resjunk {
-				cp = i
-				break
-			}
-		}
-		if cp < 0 {
+		at := slices.IndexFunc(child.Output(), mark)
+		if at < 0 {
 			return -1
 		}
-		p.carryMark(cp, SchemaColumn{Name: ctidName, Type: ctidType})
-		return len(p.schema) - 1
+		carryMark(targets, schema, n.Pos(), at, SchemaColumn{Name: ctidName, Type: ctidType})
+		return len(*schema) - 1
+	}
+	switch v := n.(type) {
+	case *Project:
+		return carry(&v.Targets, &v.schema, v.Child)
+	case *Result:
+		if v.Child != nil {
+			return carry(&v.Targets, &v.schema, v.Child)
+		}
 	}
 	// Rebuild the pinned schemas that concat or mirror child output so a
 	// freshly-threaded column appears in this node's Output().

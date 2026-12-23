@@ -36,17 +36,6 @@ func markAsyncAppends(root Node, cat catalog.Catalog) {
 	var tops []*SetOp
 	below := map[*SetOp]bool{} // not to be marked
 	forEachPlanNodeDeep(root, func(n Node) {
-		if r, ok := n.(*Result); ok && r.OneTimeFilter != nil {
-			// goopg has one gating Result above the Append where PostgreSQL
-			// has one in each member.
-			child := r.Child
-			for f, ok := child.(*Filter); ok; f, ok = child.(*Filter) {
-				child = f.Child
-			}
-			if gated, ok := child.(*SetOp); ok {
-				below[gated] = true
-			}
-		}
 		so, ok := n.(*SetOp)
 		if !ok || !so.All || so.Op != parser.SetOpUnion || len(so.MergeKeys) > 0 || so.ParallelAware {
 			return

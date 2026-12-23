@@ -257,6 +257,8 @@ func findFilterPred(op Operator) optimizer.Expr {
 			op = v.inner
 		case *projectOp:
 			op = v.child
+		case *resultOp: // a one-time filter
+			op = v.child
 		default:
 			return nil
 		}
@@ -385,6 +387,8 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
 			op = v.child
+		case *resultOp: // a one-time filter
+			op = v.child
 		case *filterOp:
 			op = v.child
 		case *sortOp:
@@ -508,6 +512,8 @@ func disableFilterReadAhead(op Operator) {
 			op = v.child
 		case *projectOp:
 			op = v.child
+		case *resultOp: // a one-time filter
+			op = v.child
 		case *sortOp:
 			op = v.child
 		case *limitOp:
@@ -577,6 +583,8 @@ func findScanLeafForRel(op Operator, targetRel storage.RelFileNode, ctx *Context
 			return nil, nil
 		// Pass-through operators — recurse through the single child.
 		case *projectOp:
+			op = v.child
+		case *resultOp: // a one-time filter
 			op = v.child
 		case *filterOp:
 			op = v.child
@@ -700,6 +708,8 @@ func markJoinPreserveCTID(op Operator, targetRel storage.RelFileNode) error {
 	switch v := op.(type) {
 	// Pass-through operators — recurse through the single child.
 	case *projectOp:
+		return markJoinPreserveCTID(v.child, targetRel)
+	case *resultOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *filterOp:
 		return markJoinPreserveCTID(v.child, targetRel)

@@ -224,6 +224,8 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 	switch x := n.(type) {
 	case *Project:
 		return []Node{x.Child}, false, true
+	case *Result:
+		return []Node{x.Child}, false, x.Child != nil
 	case *Filter:
 		return []Node{x.Child}, false, true
 	case *Sort:

@@ -42,10 +42,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 		`\ext SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
 		`\plan SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
-	"a one-time filter is above the append, for local tables too": {
-		`\plan SELECT * FROM async_pt WHERE CURRENT_USER = SESSION_USER`,
-		`\plan SELECT * FROM ((SELECT * FROM async_p1 WHERE b < 10) UNION ALL (SELECT * FROM async_p2 WHERE b < 10)) s WHERE CURRENT_USER = SESSION_USER`,
-	},
 	"cursors are numbered when a scan is opened, which that of an InitPlan is at its first use": {
 		`SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,
 	},

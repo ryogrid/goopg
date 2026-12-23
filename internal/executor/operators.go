@@ -486,25 +486,7 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		o.out[i] = v
 	}
 	// propagate hasCTID so downstream operators can access the row's TID.
-	switch v := inSlot.(type) {
-	case *Slot:
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	case *MaterializedSlot:
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	case *PackedSlot:
-		// R-0 site 5 (04 §9.1), D-03 — the sibling of opnode.go's
-		// fillFromTupleSlot switch. The two must agree; they are the pair
-		// pattern_sibling_paths_must_agree names.
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	default:
-		o.slot.hasCTID = false
-	}
+	o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(inSlot)
 	// M0092-0002: the returned slot ALIASES o.out, which is
 	// overwritten on the next Next() call. Audited consumers
 	// (filterOp, limitOp, simple/extended-query loops, sortOp,
@@ -516,6 +498,20 @@ func (o *projectOp) Next() (TupleSlot, error) {
 	o.slot.schema = o.schema
 	o.slot.row = o.out
 	return &o.slot, nil
+}
+
+// slotCTID is the position of the row in s, if s has one. D-03: it must agree
+// with opnode.go's fillFromTupleSlot.
+func slotCTID(s TupleSlot) (block uint32, off uint16, ok bool) {
+	switch v := s.(type) {
+	case *Slot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	case *MaterializedSlot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	case *PackedSlot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	}
+	return 0, 0, false
 }
 
 // filterOp drops rows where the predicate doesn't evaluate to TRUE.
@@ -643,6 +639,7 @@ func (o *resultOp) Next() (TupleSlot, error) {
 		}
 		o.slot.schema = o.schema
 		o.slot.row = o.out
+		o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(childSlot)
 		return &o.slot, nil
 	}
 	if o.emitted {
@@ -1673,6 +1670,8 @@ func markSortWantCTIDs(op Operator) {
 			op = v.child
 		case *incrementalSortOp:
 			v.wantCTIDs = true
+			op = v.child
+		case *resultOp:
 			op = v.child
 		case *projectOp:
 			op = v.child
