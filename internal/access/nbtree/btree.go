@@ -1934,7 +1934,7 @@ func (bt *BTree) ResetStats() {
 // the record can describe the left half incrementally — "the pre-split items up
 // to here, with this one spliced in" — instead of shipping a page image. Both
 // nil is legal and means "log the image".
-type LogSplitFunc func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber) (storage.LSN, error)
+type LogSplitFunc func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber, images ...storage.Page) (storage.LSN, error)
 
 // Options carries optional dependencies for Open/Create. The zero
 // value works for tests and callers that don't need WAL-backed
@@ -2015,8 +2015,8 @@ func adaptPoolLogSplit(pool *storage.Pool) LogSplitFunc {
 	if hook == nil {
 		return nil
 	}
-	return func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber) (storage.LSN, error) {
-		return hook(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk)
+	return func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber, images ...storage.Page) (storage.LSN, error) {
+		return hook(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk, images...)
 	}
 }
 
@@ -2190,10 +2190,8 @@ func initMetaPage(p storage.Page, root storage.BlockNumber, level uint32) error 
 	return InitPGMetaPage(p, root, level, true /* allequalimage */)
 }
 
-// markDirtyWithPageRecord routes metadata-page mutations through
-// MarkDirtyChangeRecord when a page-image WAL hook is available.
-// This keeps metapage/root-flag/root-create updates crash-safe once
-// MarkDirty returns to once-per-checkpoint FPI behaviour.
+// markDirtyWithPageRecord logs a metadata-page change (metapage, root flag,
+// root creation) as an image of the page.
 func (bt *BTree) markDirtyWithPageRecord(slot *storage.Slot, blk storage.BlockNumber) error {
 	if logPage := bt.pool.LogPageImage(); logPage != nil {
 		return bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
@@ -2898,8 +2896,8 @@ func (bt *BTree) tryInsertNoSplit(it item) error {
 	if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
 		itemBytes := bt.format().marshal(it)
 		offnum := pgPhysOffnum(slot.Page(), lineIdx)
-		return bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-			return logIns(bt.rel, leafBlk, offnum, itemBytes)
+		return bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+			return logIns(bt.rel, leafBlk, offnum, itemBytes, image)
 		})
 	}
 	bt.pool.MarkDirty(slot)
@@ -3031,17 +3029,16 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 			}
 			// Logical-record path (M0002 redo-records): if the pool
 			// has a btree-insert hook configured, emit a small
-			// change record on subsequent dirties of this page in
-			// the same checkpoint epoch instead of a full FPI. The
-			// first dirty in an epoch still emits the FPI baseline.
+			// change record, with the page's image attached on its
+			// first change since the checkpoint.
 			// Falls back to plain MarkDirty when the hook isn't
 			// wired (test helpers, pre-runtime callers).
 			var derr error
 			if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
 				itemBytes := bt.format().marshal(it)
 				offnum := pgPhysOffnum(slot.Page(), lineIdx)
-				derr = bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-					return logIns(bt.rel, blk, offnum, itemBytes)
+				derr = bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+					return logIns(bt.rel, blk, offnum, itemBytes, image)
 				})
 			} else {
 				bt.pool.MarkDirty(slot)
@@ -3152,8 +3149,8 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 			// deletion — items merged into posting tuples, so no set of
 			// deleted offset numbers describes it. Pass none and let the
 			// encoder log the page as a full-page image.
-			if err := bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-				return logVac(bt.rel, blk, nil, slot.Page(), nil, nil)
+			if err := bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+				return logVac(bt.rel, blk, nil, slot.Page(), nil, nil, image)
 			}); err != nil {
 				held.release()
 				return err
@@ -3465,7 +3462,14 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 		if sibSlot != nil {
 			sibPage = sibSlot.Page()
 		}
-		lsn, lerr := bt.logSplit(bt.rel, blk, rightBlk, prePage, slot.Page(), rightSlot.Page(), newItemRaw, sibBlk, sibPage, childBlk)
+		// Redo rebuilds only the right page from the record alone. The left
+		// page is described by the change, the sibling and the child by a bare
+		// block reference, so on their first change since the checkpoint the
+		// record carries their images (_bt_split registers them STANDARD).
+		lerr := bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+			return bt.logSplit(bt.rel, blk, rightBlk, prePage, slot.Page(), rightSlot.Page(), newItemRaw, sibBlk, sibPage, childBlk, images...)
+		}, storage.ChangeBlock{Slot: slot}, storage.ChangeBlock{Slot: rightSlot, WillInit: true},
+			storage.ChangeBlock{Slot: sibSlot}, storage.ChangeBlock{Slot: childSlot})
 		if lerr != nil {
 			if childSlot != nil {
 				bt.unpinW(childSlot)
@@ -3477,34 +3481,6 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 			bt.pool.Unpin(rightSlot)
 			held.release()
 			return fmt.Errorf("btree: log split: %w", lerr)
-		}
-		// M0131-S26b: which stamp is legal per page depends on what the
-		// record carries FOR THAT PAGE. MarkDirtyWithLSNLocked advances the
-		// slot's native-image watermark, i.e. asserts that an image of the
-		// page exists in WAL at this LSN, which suppresses its first-touch
-		// FPI for the rest of the checkpoint epoch. That holds for the RIGHT
-		// page (registered WILL_INIT with the full item list: redo rebuilds
-		// it wholesale from the record, so a torn on-disk copy is irrelevant)
-		// and for the LEFT page only in the image form. The sibling (block 2)
-		// and the incomplete-split child (block 3) are registered as bare
-		// block references — no image, no data, redo re-derives their one
-		// mutation from the page it finds — exactly like upstream's ordinary
-		// buffer registration, which takes an FPI when it is the first
-		// modification since the checkpoint. Those pages therefore still owe
-		// their first-touch image: MarkDirtyCoveredByRecordLocked emits it
-		// when needed, raises pd_lsn to the record, and leaves the watermark
-		// to maybeEmitFPI.
-		if _, incremental := SplitLeftIsIncremental(prePage, slot.Page(), rightSlot.Page(), newItemRaw, op.Level, rightBlk); incremental {
-			bt.pool.MarkDirtyCoveredByRecordLocked(slot, lsn)
-		} else {
-			bt.pool.MarkDirtyWithLSNLocked(slot, lsn)
-		}
-		bt.pool.MarkDirtyWithLSNLocked(rightSlot, lsn)
-		if sibSlot != nil {
-			bt.pool.MarkDirtyCoveredByRecordLocked(sibSlot, lsn)
-		}
-		if childSlot != nil {
-			bt.pool.MarkDirtyCoveredByRecordLocked(childSlot, lsn)
 		}
 	} else {
 		bt.pool.MarkDirty(slot)
@@ -3582,9 +3558,7 @@ func (bt *BTree) insertIntoBlock(blk storage.BlockNumber, path []storage.BlockNu
 //
 // childSlot is the child already latched by the caller (the split one level
 // down keeps it latched, child before parent, as PG does), or nil to latch it
-// here. It is released on return. Both pages are registered without an image, so each
-// still owes its first-touch full-page image: MarkDirtyCoveredByRecordLocked
-// emits it when needed and raises pd_lsn to the record.
+// here. It is released on return.
 func (bt *BTree) insertUpperFinishChild(parentSlot *storage.Slot, blk storage.BlockNumber, lineIdx int, it item, childBlk storage.BlockNumber, childSlot *storage.Slot) error {
 	if childSlot == nil {
 		var err error
@@ -3603,12 +3577,12 @@ func (bt *BTree) insertUpperFinishChild(parentSlot *storage.Slot, blk storage.Bl
 		bt.pool.MarkDirty(childSlot)
 		return nil
 	}
-	lsn, err := logUpper(bt.rel, blk, pgPhysOffnum(parentSlot.Page(), lineIdx), bt.format().marshal(it), childBlk)
+	err := bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+		return logUpper(bt.rel, blk, pgPhysOffnum(parentSlot.Page(), lineIdx), bt.format().marshal(it), childBlk, images...)
+	}, storage.ChangeBlock{Slot: parentSlot}, storage.ChangeBlock{Slot: childSlot})
 	if err != nil {
 		return fmt.Errorf("btree: log internal insert: %w", err)
 	}
-	bt.pool.MarkDirtyCoveredByRecordLocked(parentSlot, lsn)
-	bt.pool.MarkDirtyCoveredByRecordLocked(childSlot, lsn)
 	return nil
 }
 
@@ -3880,8 +3854,7 @@ func (bt *BTree) createNewRoot(leftSlot *storage.Slot, leftBlk, rightBlk storage
 // a new root page with downlinks to leftBlk and rightBlk, the metapage pointed
 // at it, and leftSlot's INCOMPLETE_SPLIT cleared, all under one
 // XLOG_BTREE_NEWROOT record (block 0 the root, block 1 the left half, block 2
-// the metapage). The left half is registered without an image, so it still
-// owes its first-touch full-page image (MarkDirtyCoveredByRecordLocked).
+// the metapage).
 func (bt *BTree) newRootLocked(leftSlot *storage.Slot, leftBlk, rightBlk storage.BlockNumber, rightKey []byte, level uint32) error {
 	meta, err := bt.readMeta()
 	if err != nil {
@@ -3931,14 +3904,10 @@ func (bt *BTree) newRootLocked(leftSlot *storage.Slot, leftBlk, rightBlk storage
 	m.FastRoot = rootBlk
 	m.FastLevel = level
 	WritePGMetaPage(metaSlot.Page(), m)
-	lsn, err := emitter(bt.rel, rootBlk, rootSlot.Page(), leftBlk, MetaBlock, metaSlot.Page())
-	if err != nil {
-		return err
-	}
-	bt.pool.MarkDirtyWithLSNLocked(rootSlot, lsn)
-	bt.pool.MarkDirtyWithLSNLocked(metaSlot, lsn)
-	bt.pool.MarkDirtyCoveredByRecordLocked(leftSlot, lsn)
-	return nil
+	return bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+		return emitter(bt.rel, rootBlk, rootSlot.Page(), leftBlk, MetaBlock, metaSlot.Page(), images...)
+	}, storage.ChangeBlock{Slot: rootSlot, WillInit: true}, storage.ChangeBlock{Slot: leftSlot},
+		storage.ChangeBlock{Slot: metaSlot, WillInit: true})
 }
 
 // itemEncodedSize / pageHasSpaceFor moved onto indexFormat in M0130-S11.4
@@ -4123,8 +4092,8 @@ func (bt *BTree) tryInsertOnCachedRightmost(blk storage.BlockNumber, it item) (b
 	if logIns := bt.pool.LogBtreeInsert(); logIns != nil {
 		itemBytes := bt.format().marshal(it)
 		offnum := pgPhysOffnum(slot.Page(), lineIdx)
-		err := bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-			return logIns(bt.rel, blk, offnum, itemBytes)
+		err := bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+			return logIns(bt.rel, blk, offnum, itemBytes, image)
 		})
 		bt.unpinW(slot)
 		return true, err

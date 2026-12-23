@@ -306,6 +306,11 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		if err != nil {
 			return err
 		}
+		// DecodeUpdate: a record without the new tuple (its page image took
+		// the tuple's place) was not logically logged.
+		if flags&xlhUpdateContainsNewTuple == 0 {
+			return nil
+		}
 		xid := storage.TransactionID(h.XID)
 		tuple, err := decodeXLogHeapInsertTuple(block, xid, newOffnum)
 		if err != nil {

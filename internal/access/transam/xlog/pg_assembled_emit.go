@@ -129,9 +129,7 @@ const xlhInsertContainsNewTuple uint8 = 0x08
 // treating a missing page as a "reference to an invalid page" and PANICking. It
 // matches PG's own first-insert-on-a-new-page behaviour. goopg's own replay
 // masks the opcode with xlogHeapOpMask (0x70), so the 0x80 flag is ignored there
-// and the tuple still applies to the smgr-create-extended page. The redundant
-// trailing first-touch XLOG_FPI (still emitted by MarkDirtyLogicalChange) then
-// harmlessly restores the same post-insert page image.
+// and the tuple still applies to the smgr-create-extended page.
 func EncodeHeapInsertPG(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, tuple []byte, initPage bool) ([]byte, error) {
 	return EncodeHeapInsertPGVis(rel, blk, lineSlot, tuple, initPage, false)
 }
@@ -140,7 +138,10 @@ func EncodeHeapInsertPG(rel storage.RelFileNode, blk storage.BlockNumber, lineSl
 // page's visibility-map bits: visCleared sets XLH_INSERT_ALL_VISIBLE_CLEARED,
 // as heap_insert does when PageIsAllVisible held (heapam.c), and redo clears
 // the bits too.
-func EncodeHeapInsertPGVis(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, tuple []byte, initPage, visCleared bool) ([]byte, error) {
+//
+// images holds the page when the record must carry it (withFullPageImage); so
+// for the other encoders here, by block reference.
+func EncodeHeapInsertPGVis(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, tuple []byte, initPage, visCleared bool, images ...storage.Page) ([]byte, error) {
 	if len(tuple) < storage.SizeOfHeapTupleHeaderData {
 		return nil, fmt.Errorf("wal: heap-insert tuple %d bytes < fixed header %d", len(tuple), storage.SizeOfHeapTupleHeaderData)
 	}
@@ -158,16 +159,16 @@ func EncodeHeapInsertPGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 	binary.LittleEndian.PutUint16(mainData[0:2], lineSlot) // offnum
 	// XLH_INSERT_CONTAINS_NEW_TUPLE unless the insert is
 	// HEAP_INSERT_NO_LOGICAL (an in-place rewrite, no_logical_insert.go).
-	if !InsertIsNoLogical(rel, storage.TransactionID(xid)) {
+	block := BlockRef{ID: 0, Rel: rel, Block: blk, Data: blockData, WillInit: initPage}
+	logical := !InsertIsNoLogical(rel, storage.TransactionID(xid))
+	if attachTupleImage(&block, images, logical) && logical {
 		mainData[2] = xlhInsertContainsNewTuple // flags
 	}
 	if visCleared {
 		mainData[2] |= xlogHeapInsertAllVisibleCleared
 	}
 
-	body, err := assembleXLogRecord(mainData, []BlockRef{{
-		ID: 0, Rel: rel, Block: blk, Data: blockData, WillInit: initPage,
-	}})
+	body, err := assembleXLogRecord(mainData, []BlockRef{block})
 	if err != nil {
 		return nil, err
 	}
@@ -176,6 +177,28 @@ func EncodeHeapInsertPGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 		info |= xlogHeapInit
 	}
 	return framePGAssembled(RmgrHeap, info, xid, body), nil
+}
+
+// logicallyLogged is RelationIsLogicallyLogged for the relation file rel:
+// wal_level is logical and it is not a system catalog.
+func logicallyLogged(rel storage.RelFileNode) bool {
+	return logicalWAL.Load() && rel.RelOid >= firstNormalObjectID
+}
+
+// attachTupleImage attaches the page image of a record whose block 0 holds a
+// new heap tuple, and reports whether the tuple is still in the record. As
+// heap_insert and log_heap_update do (REGBUF_KEEP_DATA), an image replaces the
+// tuple unless logical decoding will read it.
+func attachTupleImage(b *BlockRef, images []storage.Page, logical bool) bool {
+	if len(images) == 0 || images[0] == nil {
+		return true
+	}
+	b.Image = &FullPageImage{Page: images[0], Apply: true}
+	if logical && logicallyLogged(b.Rel) {
+		return true
+	}
+	b.Data = nil
+	return false
 }
 
 // sizeOfXLogHeapDeleteData is PG's SizeOfHeapDelete: xmax(4) + offnum(2) +
@@ -214,7 +237,7 @@ func EncodeHeapDeletePG(rel storage.RelFileNode, blk storage.BlockNumber, lineSl
 
 // EncodeHeapDeletePGVis is EncodeHeapDeletePG for a delete that cleared the
 // page's visibility-map bits (XLH_DELETE_ALL_VISIBLE_CLEARED, heap_delete).
-func EncodeHeapDeletePGVis(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte, visCleared bool) ([]byte, error) {
+func EncodeHeapDeletePGVis(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte, visCleared bool, images ...storage.Page) ([]byte, error) {
 	mainData := make([]byte, sizeOfXLogHeapDeleteData)
 	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax))
 	binary.LittleEndian.PutUint16(mainData[4:6], lineSlot)
@@ -232,7 +255,43 @@ func EncodeHeapDeletePGVis(rel storage.RelFileNode, blk storage.BlockNumber, lin
 	}
 	mainData[7] = flags
 
-	return framedAssemble(RmgrHeap, xlogHeapDelete, uint32(xmax), mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk}})
+	return framedAssemble(RmgrHeap, xlogHeapDelete, uint32(xmax), mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk}}, images))
+}
+
+// EncodeHeapLockPG builds the xl_heap_lock record of a row lock (heapam.c,
+// heap_lock_tuple): main data {xmax, offnum, infobits_set, flags}, block 0 the
+// tuple's page. infomask and infomask2 are the locked tuple's.
+func EncodeHeapLockPG(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, infomask, infomask2 uint16, frozenCleared bool, images ...storage.Page) ([]byte, error) {
+	mainData := make([]byte, sizeOfXLogHeapLockData)
+	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax))
+	binary.LittleEndian.PutUint16(mainData[4:6], lineSlot)
+	mainData[6] = computeInfobits(infomask, infomask2)
+	if frozenCleared {
+		mainData[7] = xlhLockAllFrozenCleared
+	}
+	return framedAssemble(RmgrHeap, xlogHeapLock, uint32(xmax), mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk}}, images))
+}
+
+// computeInfobits is compute_infobits: the xmax bits of a tuple header as the
+// heap lock, update and delete records carry them.
+func computeInfobits(infomask, infomask2 uint16) uint8 {
+	var bits uint8
+	if infomask&storage.HeapXmaxIsMulti != 0 {
+		bits |= xlhlXmaxIsMulti
+	}
+	if infomask&storage.HeapXmaxLockOnly != 0 {
+		bits |= xlhlXmaxLockOnly
+	}
+	if infomask&storage.HeapXmaxExclLock != 0 {
+		bits |= xlhlXmaxExclLock
+	}
+	if infomask&storage.HeapXmaxKeyShrLock != 0 {
+		bits |= xlhlXmaxKeyShrLock
+	}
+	if infomask2&storage.HeapKeysUpdated != 0 {
+		bits |= xlhlKeysUpdated
+	}
+	return bits
 }
 
 // heapHeaderPlusData splits a marshaled HeapTuple into the block-0 payload PG
@@ -303,7 +362,7 @@ const xlhUpdateContainsOldKey uint8 = 0x08
 // old tuple to main data (xl_heap_header + the tuple bytes past the fixed
 // header) and sets XLH_UPDATE_CONTAINS_OLD_TUPLE when the relation's replica
 // identity is FULL at wal_level = logical. oldTuple nil omits it.
-func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, newTuple, oldTuple []byte, visCleared bool) ([]byte, error) {
+func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, newTuple, oldTuple []byte, visCleared bool, images ...storage.Page) ([]byte, error) {
 	if len(newTuple) < storage.SizeOfHeapTupleHeaderData {
 		return nil, fmt.Errorf("wal: heap-hot-update new tuple %d bytes < fixed header %d", len(newTuple), storage.SizeOfHeapTupleHeaderData)
 	}
@@ -311,7 +370,10 @@ func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, 
 	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax)) // old_xmax
 	binary.LittleEndian.PutUint16(mainData[4:6], oldSlot)      // old_offnum
 	mainData[6] = 0                                            // old_infobits_set
-	mainData[7] = xlhUpdateContainsNewTuple                    // flags
+	block := BlockRef{ID: 0, Rel: rel, Block: blk, Data: heapHeaderPlusData(newTuple)}
+	if attachTupleImage(&block, images, true) {
+		mainData[7] = xlhUpdateContainsNewTuple // flags
+	}
 	if visCleared {
 		mainData[7] |= xlhUpdateOldAllVisibleCleared
 	}
@@ -322,9 +384,7 @@ func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, 
 		mainData = append(mainData, heapHeaderPlusData(oldTuple)...)
 	}
 
-	return framedAssemble(RmgrHeap, xlogHeapHotUpdate, uint32(xmax), mainData, []BlockRef{{
-		ID: 0, Rel: rel, Block: blk, Data: heapHeaderPlusData(newTuple),
-	}})
+	return framedAssemble(RmgrHeap, xlogHeapHotUpdate, uint32(xmax), mainData, []BlockRef{block})
 }
 
 // EncodeHeapUpdatePG builds a PostgreSQL xl_heap_update record for one NON-HOT
@@ -348,7 +408,7 @@ func EncodeHeapUpdatePG(rel storage.RelFileNode, oldBlk storage.BlockNumber, old
 // (the new version's page, only when it is another page), as heap_update
 // does.
 func EncodeHeapUpdatePGVis(rel storage.RelFileNode, oldBlk storage.BlockNumber, oldSlot uint16,
-	newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, newTuple []byte, oldCleared, newCleared bool) ([]byte, error) {
+	newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, newTuple []byte, oldCleared, newCleared bool, images ...storage.Page) ([]byte, error) {
 	if len(newTuple) < storage.SizeOfHeapTupleHeaderData {
 		return nil, fmt.Errorf("wal: heap-update new tuple %d bytes < fixed header %d", len(newTuple), storage.SizeOfHeapTupleHeaderData)
 	}
@@ -356,7 +416,10 @@ func EncodeHeapUpdatePGVis(rel storage.RelFileNode, oldBlk storage.BlockNumber, 
 	binary.LittleEndian.PutUint32(mainData[0:4], uint32(xmax)) // old_xmax
 	binary.LittleEndian.PutUint16(mainData[4:6], oldSlot)      // old_offnum
 	mainData[6] = 0                                            // old_infobits_set
-	mainData[7] = xlhUpdateContainsNewTuple                    // flags
+	blocks := []BlockRef{{ID: 0, Rel: rel, Block: newBlk, Data: heapHeaderPlusData(newTuple)}}
+	if attachTupleImage(&blocks[0], images, true) {
+		mainData[7] = xlhUpdateContainsNewTuple // flags
+	}
 	if oldCleared {
 		mainData[7] |= xlhUpdateOldAllVisibleCleared
 	}
@@ -366,11 +429,12 @@ func EncodeHeapUpdatePGVis(rel storage.RelFileNode, oldBlk storage.BlockNumber, 
 	// new_xmax [8:12] stays 0 (the new tuple is not deleted).
 	binary.LittleEndian.PutUint16(mainData[12:14], newSlot) // new_offnum
 
-	blocks := []BlockRef{{
-		ID: 0, Rel: rel, Block: newBlk, Data: heapHeaderPlusData(newTuple),
-	}}
 	if oldBlk != newBlk {
-		blocks = append(blocks, BlockRef{ID: 1, Rel: rel, Block: oldBlk})
+		old := BlockRef{ID: 1, Rel: rel, Block: oldBlk}
+		if len(images) > 1 && images[1] != nil {
+			old.Image = &FullPageImage{Page: images[1], Apply: true}
+		}
+		blocks = append(blocks, old)
 	}
 	return framedAssemble(RmgrHeap, xlogHeapUpdate, uint32(xmax), mainData, blocks)
 }
@@ -382,16 +446,16 @@ func EncodeHeapUpdatePGVis(rel storage.RelFileNode, oldBlk storage.BlockNumber, 
 // registered bare — redo clears its BTP_INCOMPLETE_SPLIT flag
 // (btree_xlog_insert's _bt_clear_incomplete_split, nbtxlog.c). Same relation,
 // so block 1 carries BKPBLOCK_SAME_REL, as XLogRecordAssemble sets it.
-func EncodeBtreeInsertUpperPG(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, childBlk storage.BlockNumber) ([]byte, error) {
+func EncodeBtreeInsertUpperPG(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, childBlk storage.BlockNumber, images ...storage.Page) ([]byte, error) {
 	if len(item) == 0 {
 		return nil, fmt.Errorf("wal: btree-insert-upper item is empty")
 	}
 	mainData := make([]byte, sizeOfXLogBtreeInsertData)
 	binary.LittleEndian.PutUint16(mainData[0:2], offnum)
-	return framedAssemble(RmgrBtree, xlogBtreeInsertUpper, 0, mainData, []BlockRef{
+	return framedAssemble(RmgrBtree, xlogBtreeInsertUpper, 0, mainData, withFullPageImage([]BlockRef{
 		{ID: 0, Rel: rel, Block: blk, Data: item},
 		{ID: 1, Rel: rel, Block: childBlk, SameRel: true},
-	})
+	}, images))
 }
 
 // sizeOfXLogBtreeInsertData is PG's SizeOfBtreeInsert: offnum(2).
@@ -408,13 +472,13 @@ const sizeOfXLogBtreeInsertData = 2
 // the slot needs the index's comparison semantics and recovery has no catalog
 // to resolve them from. xl_xid = 0 (btree index changes are not logical
 // user-data events).
-func EncodeBtreeInsertPG(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte) ([]byte, error) {
+func EncodeBtreeInsertPG(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, images ...storage.Page) ([]byte, error) {
 	if len(item) == 0 {
 		return nil, fmt.Errorf("wal: btree-insert item is empty")
 	}
 	mainData := make([]byte, sizeOfXLogBtreeInsertData)
 	binary.LittleEndian.PutUint16(mainData[0:2], offnum)
-	return framedAssemble(RmgrBtree, xlogBtreeInsertLeaf, 0, mainData, []BlockRef{{ID: 0, Rel: rel, Block: blk, Data: item}})
+	return framedAssemble(RmgrBtree, xlogBtreeInsertLeaf, 0, mainData, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: item}}, images))
 }
 
 const (
@@ -1057,7 +1121,7 @@ const sizeOfXLogBtreeSplitData = 10
 // mutation from the page it finds.
 //
 // xl_xid = 0 (index maintenance is not a logical user-data event).
-func EncodeBtreeSplitPG(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber) ([]byte, error) {
+func EncodeBtreeSplitPG(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber, images ...storage.Page) ([]byte, error) {
 	if len(leftPage) != storage.BlockSize || len(rightPage) != storage.BlockSize {
 		return nil, fmt.Errorf("wal: btree-split left/right page must be %d bytes", storage.BlockSize)
 	}
@@ -1084,10 +1148,6 @@ func EncodeBtreeSplitPG(rel storage.RelFileNode, leftBlk, rightBlk storage.Block
 	// The incremental left half, when the split the primary performed is one
 	// upstream's record can describe AND replaying that description reproduces
 	// the page it wrote.
-	// The decision lives in btree.SplitLeftIsIncremental so the primary's
-	// pd_lsn stamp can ask the SAME question (M0131-S26b): under this branch
-	// block 0 carries no image, so the left page still owes its first-touch
-	// FPI and must not advance the native-image watermark.
 	if desc, ok := nbtree.SplitLeftIsIncremental(prePage, leftPage, rightPage, newItem, level, rightBlk); ok {
 		firstRightOff = desc.FirstRightOff
 		newItemOff = desc.NewItemOff
@@ -1121,7 +1181,7 @@ func EncodeBtreeSplitPG(rel storage.RelFileNode, leftBlk, rightBlk storage.Block
 	} else if childBlk != storage.InvalidBlockNumber {
 		return nil, fmt.Errorf("wal: btree-split at level 0 must not carry child block %d", childBlk)
 	}
-	return framedAssemble(RmgrBtree, info, 0, mainData, blocks)
+	return framedAssemble(RmgrBtree, info, 0, mainData, withFullPageImage(blocks, images))
 }
 
 // sizeOfXLogBtreeVacuumData is PG's SizeOfBtreeVacuum: ndeleted(2) +
@@ -1167,7 +1227,7 @@ const sizeOfXLogBtreeVacuumData = 4
 // The image form is upstream-legal for the same reason block 0 of the split
 // record is: redo takes BLK_RESTORED and skips the incremental arm entirely.
 // xl_xid = 0 (index maintenance is not a logical user-data event).
-func EncodeBtreeVacuumPG(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) ([]byte, error) {
+func EncodeBtreeVacuumPG(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate, images ...storage.Page) ([]byte, error) {
 	if len(page) != storage.BlockSize {
 		return nil, fmt.Errorf("wal: btree-vacuum page must be %d bytes", storage.BlockSize)
 	}
@@ -1199,7 +1259,7 @@ func EncodeBtreeVacuumPG(rel storage.RelFileNode, blk storage.BlockNumber, prePa
 	} else {
 		block = BlockRef{ID: 0, Rel: rel, Block: blk, Image: &FullPageImage{Page: page, Apply: true}}
 	}
-	return framedAssemble(RmgrBtree, xlogBtreeVacuum, 0, mainData, []BlockRef{block})
+	return framedAssemble(RmgrBtree, xlogBtreeVacuum, 0, mainData, withFullPageImage([]BlockRef{block}, images))
 }
 
 // sizeOfXLogBtreeNewRootData is PG's SizeOfBtreeNewroot: rootblk(4) + level(4).
@@ -1270,7 +1330,7 @@ func decodeXLogBtreeMetadata(b []byte) (nbtree.PGBTMetaPage, error) {
 // (`resetToEmptyRoot`). It is nonetheless exactly what upstream's redo handles:
 // `btree_xlog_newroot` initialises the page, sets BTP_ROOT|BTP_LEAF for level 0
 // and skips both the item restore and block 1.
-func EncodeBtreeNewRootPG(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page) ([]byte, error) {
+func EncodeBtreeNewRootPG(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page, images ...storage.Page) ([]byte, error) {
 	if len(rootPage) != storage.BlockSize || len(metaPage) != storage.BlockSize {
 		return nil, fmt.Errorf("wal: btree-newroot root/meta page must be %d bytes", storage.BlockSize)
 	}
@@ -1295,7 +1355,7 @@ func EncodeBtreeNewRootPG(rel storage.RelFileNode, rootBlk storage.BlockNumber, 
 		ID: 2, Rel: rel, Block: metaBlk, SameRel: true, WillInit: true,
 		Data: encodeXLogBtreeMetadata(nbtree.ReadPGMetaPage(metaPage)),
 	})
-	return framedAssemble(RmgrBtree, xlogBtreeNewRoot, 0, mainData, blocks)
+	return framedAssemble(RmgrBtree, xlogBtreeNewRoot, 0, mainData, withFullPageImage(blocks, images))
 }
 
 // sizeOfXLogBtreeMarkPageHalfDeadData is PG's SizeOfBtreeMarkPageHalfDead:
@@ -1334,7 +1394,7 @@ const sizeOfXLogBtreeMarkPageHalfDeadData = 20
 // subtree being deleted — upstream writes exactly that when `topparent ==
 // leafblkno`. `poffset` is a PHYSICAL OffsetNumber in the parent.
 // xl_xid = 0 (index maintenance is not a logical user-data event).
-func EncodeBtreeMarkPageHalfDeadPG(rel storage.RelFileNode, leafBlk storage.BlockNumber, leafPage storage.Page, parentBlk storage.BlockNumber, poffset uint16, topparent storage.BlockNumber) ([]byte, error) {
+func EncodeBtreeMarkPageHalfDeadPG(rel storage.RelFileNode, leafBlk storage.BlockNumber, leafPage storage.Page, parentBlk storage.BlockNumber, poffset uint16, topparent storage.BlockNumber, images ...storage.Page) ([]byte, error) {
 	if len(leafPage) != storage.BlockSize {
 		return nil, fmt.Errorf("wal: btree-mark-halfdead leaf page must be %d bytes", storage.BlockSize)
 	}
@@ -1358,10 +1418,10 @@ func EncodeBtreeMarkPageHalfDeadPG(rel storage.RelFileNode, leafBlk storage.Bloc
 	binary.LittleEndian.PutUint32(mainData[12:16], uint32(op.Next))
 	binary.LittleEndian.PutUint32(mainData[16:20], uint32(topparent))
 
-	return framedAssemble(RmgrBtree, xlogBtreeMarkPageHalfDead, 0, mainData, []BlockRef{
+	return framedAssemble(RmgrBtree, xlogBtreeMarkPageHalfDead, 0, mainData, withFullPageImage([]BlockRef{
 		{ID: 0, Rel: rel, Block: leafBlk, WillInit: true},
 		{ID: 1, Rel: rel, Block: parentBlk, SameRel: true},
-	})
+	}, images))
 }
 
 // sizeOfXLogBtreeUnlinkPageData is PG's SizeOfBtreeUnlinkPage:
@@ -1397,6 +1457,8 @@ type BtreeUnlinkPagePGRequest struct {
 	// MetaBlk is storage.InvalidBlockNumber when the metapage is untouched.
 	MetaBlk  storage.BlockNumber
 	MetaPage storage.Page
+	// Images are the full-page images to attach, by block reference.
+	Images []storage.Page
 }
 
 // EncodeBtreeUnlinkPagePG builds a PostgreSQL RM_BTREE phase-2 page-deletion
@@ -1512,7 +1574,7 @@ func EncodeBtreeUnlinkPagePG(req BtreeUnlinkPagePGRequest) ([]byte, error) {
 	le.PutUint32(mainData[28:32], uint32(leafrightsib))
 	le.PutUint32(mainData[32:36], uint32(leaftopparent))
 
-	return framedAssemble(RmgrBtree, info, 0, mainData, blocks)
+	return framedAssemble(RmgrBtree, info, 0, mainData, withFullPageImage(blocks, req.Images))
 }
 
 // EncodePageImagePG builds a PostgreSQL RM_XLOG standalone full-page-image record
@@ -1530,6 +1592,13 @@ func EncodePageImagePG(rel storage.RelFileNode, blk storage.BlockNumber, page st
 	}
 	blocks := []BlockRef{{ID: 0, Rel: rel, Block: blk, Image: &FullPageImage{Page: page, Apply: true}}}
 	return framedAssemble(RmgrXLog, xlogXLogFPI, 0, nil, blocks)
+}
+
+// EncodeHintImagePG is EncodePageImagePG for a hint-bit change
+// (XLogSaveBufferForHint): XLOG_FPI_FOR_HINT.
+func EncodeHintImagePG(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page) ([]byte, error) {
+	blocks := []BlockRef{{ID: 0, Rel: rel, Block: blk, Image: &FullPageImage{Page: page, Apply: true}}}
+	return framedAssemble(RmgrXLog, xlogXLogFPIForHint, 0, nil, blocks)
 }
 
 // EncodeSmgrCreatePG builds a PostgreSQL RM_SMGR relation-file-creation record
@@ -1990,18 +2059,22 @@ func EncodeXactInvalidationsPG(xid storage.TransactionID, dbOID uint32, relOIDs 
 	return framedAssemble(RmgrXact, xlogXactInvalidations, uint32(xid), main, nil)
 }
 
-// withFullPageImage attaches a full-page write to block 0 when image holds a
-// page: XLogRecordAssemble's needs_backup case for a REGBUF_STANDARD buffer.
-// The block's data is dropped (only REGBUF_KEEP_DATA keeps it) and the image is
-// flagged BKPIMAGE_APPLY, so redo restores it instead of running the change —
-// while the record keeps its rmgr, info and main data, which is what a
-// standby's conflict handling reads (snapshotConflictHorizon,
+// withFullPageImage attaches the full-page images a change record must carry:
+// XLogRecordAssemble's needs_backup case for REGBUF_STANDARD buffers. images
+// is indexed by block reference; a nil or missing entry means no image. The
+// block's data is dropped (only REGBUF_KEEP_DATA keeps it, attachTupleImage)
+// and the image is flagged BKPIMAGE_APPLY, so redo restores it instead of
+// running the change — while the record keeps its rmgr, info and main data,
+// which is what a standby's conflict handling reads (snapshotConflictHorizon,
 // XLHP_CLEANUP_LOCK). M0149-0031f.
-func withFullPageImage(blocks []BlockRef, image []storage.Page) []BlockRef {
-	if len(image) == 0 || image[0] == nil || len(blocks) == 0 {
-		return blocks
+func withFullPageImage(blocks []BlockRef, images []storage.Page) []BlockRef {
+	for i := range blocks {
+		b := &blocks[i]
+		if int(b.ID) >= len(images) || images[b.ID] == nil {
+			continue
+		}
+		b.Data = nil
+		b.Image = &FullPageImage{Page: images[b.ID], Apply: true}
 	}
-	blocks[0].Data = nil
-	blocks[0].Image = &FullPageImage{Page: image[0], Apply: true}
 	return blocks
 }
