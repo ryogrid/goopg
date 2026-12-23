@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -10,12 +11,14 @@ import (
 
 // checkLockedNullable is the check of make_outerjoininfo (initsplan.c): no
 // locked relation may be on the nullable side of an outer join that is left when
-// where and the ON clauses have reduced the others.
+// where and the ON clauses have reduced the others. A WHERE clause outside of
+// this subquery or view would count, too; there the error is left out.
 func checkLockedNullable(it parser.FromExpr, where parser.Expr, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) error {
-	if len(it.Joins) == 0 {
+	if len(it.Joins) == 0 || lock.inherited.filtered {
 		return nil
 	}
-	tables := buildTableMap([]parser.FromExpr{it}, cat)
+	tables := map[string]*catalog.Table{}
+	addTableNames([]parser.FromExpr{it}, cat, tables)
 	strict := collectNonNullableTableNames(where, tables, cat)
 	left := make([][]parser.RangeVar, len(it.Joins))
 	rels := []parser.RangeVar{it.Base}
@@ -25,7 +28,7 @@ func checkLockedNullable(it parser.FromExpr, where parser.Expr, lock lockScope, 
 	}
 	names := func(rvs []parser.RangeVar) (out []string) {
 		for _, rv := range rvs {
-			out = append(out, rangeVarNames(rv)...)
+			out = append(out, tableNamesIn(rv)...)
 		}
 		return out
 	}
@@ -45,7 +48,7 @@ func checkLockedNullable(it parser.FromExpr, where parser.Expr, lock lockScope, 
 			for _, rv := range side.rels {
 				if m := rowMarkOf(rv, lock, bindings, cat); m.strength != 0 {
 					return &PlanError{Pos: -1, Code: "0A000",
-						Message: lockStrengthSQL(m.parsed) + " cannot be applied to the nullable side of an outer join"}
+						Message: m.parsed.String() + " cannot be applied to the nullable side of an outer join"}
 				}
 			}
 		}
@@ -66,10 +69,40 @@ func checkLockedNullable(it parser.FromExpr, where parser.Expr, lock lockScope, 
 	return nil
 }
 
+// addTableNames is buildTableMap with the tables of joins in parentheses.
+func addTableNames(from []parser.FromExpr, cat catalog.Catalog, dst map[string]*catalog.Table) {
+	for i := range from {
+		collectTableNames(&from[i], cat, dst)
+		if rv := from[i].Base; rv.GroupedJoinUnaliased {
+			addTableNames(rv.Subquery.FromExprs, cat, dst)
+		}
+		for _, j := range from[i].Joins {
+			if j.Right.GroupedJoinUnaliased {
+				addTableNames(j.Right.Subquery.FromExprs, cat, dst)
+			}
+		}
+	}
+}
+
+func tableNamesIn(rv parser.RangeVar) []string {
+	if !rv.GroupedJoinUnaliased {
+		return rangeVarNames(rv)
+	}
+	var names []string
+	for _, in := range rv.Subquery.From {
+		names = append(names, tableNamesIn(in)...)
+	}
+	return names
+}
+
 // rowMarkOf is the lock on a FROM item, or on one inside it for a join in
 // parentheses.
 func rowMarkOf(rv parser.RangeVar, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) inheritedLock {
-	if rv.GroupedJoinUnaliased {
+	if rv.GroupedJoin() {
+		if !rv.GroupedJoinUnaliased {
+			// An alias does not hide the tables from OF.
+			lock = lockScope{inherited: lock.passTo(rv.Alias), clauses: lock.clauses}
+		}
 		for _, in := range rv.Subquery.From {
 			if m := rowMarkOf(in, lock, bindings, cat); m.strength != 0 {
 				return m
@@ -109,4 +142,15 @@ func locksRows(rv parser.RangeVar, cat catalog.Catalog) bool {
 		}
 		return false
 	}
+}
+
+// withClausesOf adds the locking clauses with names to s.
+func withClausesOf(s *parser.SelectStmt, clauses []*parser.LockingClause) *parser.SelectStmt {
+	out := *s
+	for _, lc := range clauses {
+		if len(lc.Targets) > 0 {
+			out.Locking = append(slices.Clone(out.Locking), lc)
+		}
+	}
+	return &out
 }

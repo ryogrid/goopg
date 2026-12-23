@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
@@ -92,7 +93,7 @@ type Context struct {
 	Snap        transam.Snapshot
 
 	// MultiXact is the process-shared MultiXact member store (the SLRU
-	// analog). It is consulted by the row-locking path (stampLockInner) to
+	// analog). It is consulted by the row-locking path (lockVersion) to
 	// (a) combine a new lock holder with an existing active lock holder into a
 	// MultiXactId rather than overwriting it, and (b) resolve a tuple's
 	// MultiXactId xmax back to its member transactions when checking lock
@@ -978,6 +979,9 @@ type Context struct {
 	// (intra-grant-inplace perm 8).
 	DeadlockVictim bool
 
+	// heldTupleLocks are the tuple locks of the statement (acquireTupleLock).
+	heldTupleLocks []heldTupleLock
+
 	// PrepStmtsRows, when non-nil, is called by the valuesOp that backs
 	// pg_prepared_statements to return the session's current prepared
 	// statement rows (name, statement, parameter_types, result_types).
@@ -1660,6 +1664,9 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 // tuple tag are independent map keys, so relation-level
 // locking and tuple-level locking don't accidentally block
 // each other. Same SQLSTATE mappings as acquireRelLock.
+//
+// The lock lasts until the statement ends or goes on to another row
+// (releaseTupleLock).
 func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPointer, mode lmgr.Mode) error {
 	lm, backend, timeout := c.tupleLockManager()
 	if lm == nil {
@@ -1675,8 +1682,29 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 	// on this hot path) touches no wait-event state. TryAcquire keeps
 	// Acquire's FIFO rule, so trying first changes no grant order
 	// (M-NIGHTLY AI-20261020-013101-002, tuplelock-upgrade-no-deadlock).
+	if c.Tx.XID != storage.InvalidTransactionID {
+		tupleLockXIDs.Store(backend, c.Tx.XID)
+	}
+	held := heldTupleLock{tag: tag, mode: mode, ptr: ptr, rel: rel}
 	if lm.TryAcquire(backend, tag, mode) == nil {
+		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
+	}
+	// Who has the lock may wait for a transaction that waits for this one. The
+	// lock manager sees no transactions.
+	if xid := c.Tx.XID; xid != storage.InvalidTransactionID {
+		blockers := func() (out []storage.TransactionID) {
+			for _, b := range lm.Blockers(backend, tag, mode) {
+				if v, ok := tupleLockXIDs.Load(b); ok {
+					out = append(out, v.(storage.TransactionID))
+				}
+			}
+			return out
+		}
+		if registerTupleLockWait(xid, blockers) {
+			return errDeadlock()
+		}
+		defer deregisterTupleLockWait(xid)
 	}
 	if c.Activity != nil {
 		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitTupleLock)
@@ -1686,15 +1714,46 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}
 	if err == nil {
+		c.heldTupleLocks = append(c.heldTupleLocks, held)
 		return nil
 	}
 	if err == lmgr.ErrDeadlockDetected {
-		return &ExecError{Code: "40P01", Message: "deadlock detected"}
+		return errDeadlock()
 	}
 	if ee := lockWaitCancelError(err); ee != nil {
 		return ee
 	}
 	return &ExecError{Code: "XX000", Message: err.Error()}
+}
+
+// heldTupleLock is a tuple lock that acquireTupleLock got.
+type heldTupleLock struct {
+	tag  lmgr.LockTag
+	mode lmgr.Mode
+	rel  storage.RelFileNode
+	ptr  storage.ItemPointer
+}
+
+// tupleLockXIDs has the transaction of each backend that took a tuple lock.
+var tupleLockXIDs sync.Map
+
+// releaseTupleLock gives the tuple locks back, except that of the row at ptr
+// (UnlockTupleTuplock). The statement has got the other rows, or has given them
+// up; if it kept their locks, those behind it would wait for its other rows too.
+func (c *Context) releaseTupleLock(rel storage.RelFileNode, ptr storage.ItemPointer) {
+	if len(c.heldTupleLocks) == 0 {
+		return
+	}
+	lm, backend, _ := c.tupleLockManager()
+	var kept []heldTupleLock // new, since copies of the context share the old one
+	for _, h := range c.heldTupleLocks {
+		if h.rel == rel && h.ptr == ptr {
+			kept = append(kept, h)
+		} else {
+			lm.Release(backend, h.tag, h.mode)
+		}
+	}
+	c.heldTupleLocks = kept
 }
 
 // tupleLockManager selects the lock manager and backend identity that
@@ -1802,6 +1861,7 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 		return
 	}
 	tableLockMgr.ReleaseAll(b)
+	tupleLockXIDs.Delete(b)
 }
 
 // acquireRelLockTxn acquires a LOCK TABLE relation lock on the dedicated
@@ -1968,7 +2028,7 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 	// concurrent DML write must register one — whereas a bare LOCK TABLE on the
 	// parent must not (it never touches the toast rel). M0118-0008
 	// (reindex-concurrently-toast, design 0118-0088).
-	if im, ok := c.Catalog.(*catalog.InMemory); ok {
+	if im, ok := underlyingInMemory(c.Catalog); ok {
 		if toastRel, has := im.ToastRelFileNode(rel); has {
 			if err := c.acquireRelLockMaybeTransient(toastRel, lmgr.RowExclusiveLock); err != nil {
 				return err

@@ -420,7 +420,7 @@ func (c *permCollector) rangeVar(rv parser.RangeVar, sc, level *permScope) []per
 			c.from(rv.Subquery.FromExprs, rv.Subquery.From, in, level)
 			return in.rels
 		}
-		if rv.AliasedJoin() {
+		if rv.GroupedJoin() {
 			in := &permScope{parent: sc}
 			c.from(rv.Subquery.FromExprs, rv.Subquery.From, in, level)
 			j := permRel{alias: rv.Alias, parts: in.rels}

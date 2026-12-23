@@ -10,7 +10,6 @@ package executor
 
 import (
 	"errors"
-	"context"
 	"fmt"
 	"slices"
 	"strconv"
@@ -23,6 +22,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // fkXmaxIsKeyChanging reports whether a single-transaction (non-multi,
@@ -182,7 +182,7 @@ func fullTableFKCheck(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignK
 		return err
 	}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, childTbl, snapDetachEpoch(ctx)) {
+		for _, child := range foreignKeyPartitions(im, childTbl, snapDetachEpoch(ctx)) {
 			if err := fullTableFKCheckRel(ctx, childTbl, child, fk); err != nil {
 				return err
 			}
@@ -233,10 +233,10 @@ func fullTableFKCheckRel(ctx *Context, ownerTbl, leafTbl *catalog.Table, fk cata
 // fk-partitioned-1 deferral). Scoped to a partitioned parent that actually has
 // FKs, so non-FK partition attaches are unaffected.
 func cloneAndValidateAttachPartitionFKs(ctx *Context, parentTbl, childTbl *catalog.Table) error {
-	if parentTbl == nil || childTbl == nil || len(parentTbl.ForeignKeys) == 0 {
+	if parentTbl == nil || childTbl == nil {
 		return nil
 	}
-	for _, pfk := range parentTbl.ForeignKeys {
+	for _, pfk := range append(slices.Clip(parentTbl.ForeignKeys), parentForeignKeys(ctx, parentTbl)...) {
 		// Resolve the parent constraint's reported name once, then carry it onto
 		// the clone so the validation error names the parent constraint.
 		clone := pfk
@@ -591,13 +591,45 @@ func snapDetachEpoch(_ *Context) uint64 {
 	return transam.CurrentPartitionDetachEpoch()
 }
 
+// foreignKeyPartitions are the relations beside tbl that hold the rows of a
+// foreign key on or to tbl: its partitions. The queries of ri_triggers.c read a
+// table that is not partitioned with ONLY, without its inheritance children.
+func foreignKeyPartitions(im *catalog.InMemory, tbl *catalog.Table, snapEpoch uint64) []*catalog.Table {
+	if tbl.PartitionMethod == "" {
+		return nil
+	}
+	return allDescendants(im, tbl, snapEpoch)
+}
+
+// lockForRICheck locks the tables that a check of a foreign key reads in the
+// mode of ri_triggers.c.
+func lockForRICheck(ctx *Context, tbl *catalog.Table, partitions []*catalog.Table) error {
+	if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(tbl), lmgr.RowShareLock); err != nil {
+		return err
+	}
+	for _, p := range partitions {
+		if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(p), lmgr.RowShareLock); err != nil {
+			return err
+		}
+	}
+	if ctx.TxnMgr != nil && ExclusiveLockEpoch() != ctx.LockEpoch {
+		// Somebody may have put the rows into a new file since the snapshot.
+		snap, err := ctx.TxnMgr.SnapshotFor(ctx.Tx)
+		if err != nil {
+			return err
+		}
+		ctx.Snap = snap.Clone()
+	}
+	return nil
+}
+
 func scanTableForMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (bool, error) {
 	found, err := scanRelForMatch(ctx, tbl, colNames, vals)
 	if err != nil || found {
 		return found, err
 	}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, tbl, snapDetachEpoch(ctx)) {
+		for _, child := range foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx)) {
 			found, err = scanRelForMatch(ctx, child, colNames, vals)
 			if err != nil || found {
 				return found, err
@@ -1011,12 +1043,28 @@ func scanRelForFKMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals
 //
 // pos is the AST position used for the error.  Pass 0 if unavailable.
 func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum, pos int) (bool, error) {
-	// Defensive iteration cap: the wait loop terminates whenever the
-	// updater commits / aborts, and a series of cross-partition UPDATEs
-	// would chain into separate xmax stamps.  In practice 2 iterations
-	// suffice (initial scan + post-wait re-scan); cap at 8 to bound
-	// pathological chains without hanging.
-	for iter := 0; iter < 8; iter++ {
+	im, _ := ctx.Catalog.(*catalog.InMemory)
+	var children []*catalog.Table
+	if im != nil && tbl.PartitionMethod != "" {
+		children = foreignKeyPartitions(im, tbl, snapDetachEpoch(ctx))
+		// Only one partition can have the key; the others are not locked.
+		key := make(Row, len(tbl.Columns))
+		for i := range key {
+			key[i] = NullDatum
+		}
+		for i, at := range fkColumnIndexes(tbl.Columns, colNames) {
+			if at >= 0 {
+				key[at] = vals[i]
+			}
+		}
+		if leaf, err := routeToAnyPartition(tbl, key, im, ctx); err == nil && leaf != nil && slices.Contains(children, leaf) {
+			children = []*catalog.Table{leaf}
+		}
+	}
+	if err := lockForRICheck(ctx, tbl, children); err != nil {
+		return false, err
+	}
+	for {
 		// Scan parent.
 		found, pending, err := scanRelForFKMatch(ctx, tbl, colNames, vals)
 		if err != nil {
@@ -1028,32 +1076,24 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		// Then all partition/inheritance descendants (recursive) — return on
 		// first clean match, accumulate the first pending xmax we see.
 		// Recursive expansion is required for multi-level partition trees.
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, child := range allDescendants(im, tbl, snapDetachEpoch(ctx)) {
-				cfound, cpending, cerr := scanRelForFKMatch(ctx, child, colNames, vals)
-				if cerr != nil {
-					return false, cerr
-				}
-				if cfound {
-					return true, nil
-				}
-				if pending == nil && cpending != nil {
-					pending = cpending
-				}
+		for _, child := range children {
+			cfound, cpending, cerr := scanRelForFKMatch(ctx, child, colNames, vals)
+			if cerr != nil {
+				return false, cerr
+			}
+			if cfound {
+				return true, nil
+			}
+			if pending == nil && cpending != nil {
+				pending = cpending
 			}
 		}
 		if pending == nil {
 			return false, nil
 		}
 		// Wait for the in-flight updater.
-		qctx := ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		if ctx.TxnMgr != nil {
-			if werr := ctx.TxnMgr.WaitForXID(qctx, pending.xid); werr != nil {
-				return false, statementCanceled(werr)
-			}
+		if err := waitForXact(ctx, pending.xid); err != nil {
+			return false, err
 		}
 		// Refresh the snapshot so the next scan iteration sees the updater's
 		// committed changes (or skips its aborted ones).  Done BEFORE the
@@ -1093,7 +1133,6 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 			}
 		}
 	}
-	return false, nil
 }
 
 // detectInFlightChildInsert scans childTbl (plus its partition / inheritance
@@ -1117,8 +1156,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) (holder storage.TransactionID, found bool, err error) {
 	tables := []*catalog.Table{childTbl}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
-		tables = append(tables, im.PartitionChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
+		tables = append(tables, foreignKeyPartitions(im, childTbl, 0)...)
 	}
 	for _, t := range tables {
 		rel := ctx.Catalog.RelFileNode(t)
@@ -1149,11 +1187,8 @@ func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []s
 // error).  Under RC, the snapshot is refreshed and the caller is expected
 // to proceed with its scan — the now-committed child row will be visible
 // and processed normally by CASCADE / SET NULL / RESTRICT / NO ACTION.
-//
-// Iteration cap (8) bounds pathological chains where multiple short xacts
-// keep inserting referencing rows; in practice 1-2 iterations are enough.
 func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) error {
-	for iter := 0; iter < 8; iter++ {
+	for {
 		xid, found, err := detectInFlightChildInsert(ctx, childTbl, fkCols, vals)
 		if err != nil {
 			return err
@@ -1161,14 +1196,8 @@ func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols 
 		if !found {
 			return nil
 		}
-		qctx := ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		if ctx.TxnMgr != nil {
-			if werr := ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
-				return statementCanceled(werr)
-			}
+		if err := waitForXact(ctx, xid); err != nil {
+			return err
 		}
 		// RR / Serializable: if the inserter committed, the FK enforcement
 		// would touch a row that didn't exist in our snapshot — that's
@@ -1192,7 +1221,6 @@ func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols 
 			}
 		}
 	}
-	return nil
 }
 
 // fkColValues extracts the FK column values from a row, returning

@@ -30,6 +30,8 @@ func TestParenthesisedSetOpOperands(t *testing.T) {
 		"(SELECT 1 ORDER BY 1) LIMIT 1",
 		"(SELECT 1) LIMIT 2 OFFSET 1",
 		"(SELECT 1) OFFSET 3",
+		"(SELECT 1) FOR UPDATE",
+		"(SELECT 1) ORDER BY 1 LIMIT 2 FOR SHARE NOWAIT",
 		"(SELECT 1) UNION (SELECT 2) ORDER BY 1",
 		"(SELECT 1) UNION SELECT 2 ORDER BY 1 LIMIT 1",
 		// A parenthesised RIGHT operand keeps its own clauses.
@@ -51,7 +53,6 @@ func TestParenthesisedSetOpOperands(t *testing.T) {
 	// EXCEPT / ORDER / LIMIT / OFFSET, in that order, with plain expressions.
 	// Widening past it would accept statements the legacy parser rejects.
 	for _, q := range []string{
-		"(SELECT 1) FOR UPDATE",
 		"(SELECT 1) FETCH FIRST 1 ROWS ONLY",
 		"(SELECT 1) OFFSET 1 LIMIT 2",
 		"(SELECT 1) LIMIT ALL",

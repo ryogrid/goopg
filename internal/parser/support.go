@@ -174,7 +174,7 @@ func derivedRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols
 
 func groupedJoinRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols []string, lateral bool) RangeVar {
 	rv := derivedRangeVar(l, pos, sub, alias, cols, lateral)
-	rv.GroupedJoinUnaliased, rv.aliasedJoin = alias == "", alias != ""
+	rv.groupedJoin, rv.GroupedJoinUnaliased = true, alias == ""
 	return rv
 }
 
@@ -1808,6 +1808,7 @@ type parenTail struct {
 	orderBy []SortBy
 	limit   Expr
 	offset  Expr
+	locking any // []*LockingClause
 }
 
 // parenGroup reproduces legacy parseParenthesisedSelectStmt's wrapper
@@ -1836,6 +1837,7 @@ func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 		return grp
 	}
 	grp.OrderBy, grp.Limit, grp.Offset = t.orderBy, t.limit, t.offset
+	grp.Locking, _ = t.locking.([]*LockingClause)
 	return grp
 }
 
@@ -4432,6 +4434,17 @@ func mergeReindexOpts(a, b *reindexOpts) *reindexOpts {
 		out.tablespace = b.tablespace
 	}
 	return &out
+}
+
+// lockedRel is a name behind FOR UPDATE OF.
+func lockedRel(n qname) RangeVar {
+	last := len(n.parts) - 1
+	return RangeVar{pos: n.pos, Schema: strings.Join(n.parts[:last], "."), Name: n.parts[last]}
+}
+
+func asRangeVars(v any) []RangeVar {
+	rvs, _ := v.([]RangeVar)
+	return rvs
 }
 
 // isBareValues is the opposite of transformInsertStmt's isGeneralSelect.

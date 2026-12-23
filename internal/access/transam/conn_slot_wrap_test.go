@@ -73,7 +73,7 @@ func TestInternalTransactionHasItsOwnSlot(t *testing.T) {
 		if err := m.Commit(internal); err != nil {
 			t.Fatal(err)
 		}
-		if again, err := m.AssignXID(tx); err != nil || again != xid {
+		if _, running := m.runningXIDs(); !slices.Contains(running, xid) {
 			t.Fatal("the end of the internal transaction ended the connection's")
 		}
 		if err := m.Commit(tx); err != nil {
@@ -84,5 +84,25 @@ func TestInternalTransactionHasItsOwnSlot(t *testing.T) {
 			t.Fatalf("slot %d is not free after its transaction: got %d, %v", at, slot, err)
 		}
 		m.ReleaseConnSlot(slot)
+	}
+}
+
+// Connections cannot take all slots: a statement such as VACUUM still finds one
+// for its own transaction.
+func TestConnectionsLeaveSlotsForInternalTransactions(t *testing.T) {
+	m := NewManager()
+	conns := 0
+	for ; conns < ConnSlotCount; conns++ {
+		if _, err := m.AcquireConnSlot(); err != nil {
+			break
+		}
+	}
+	if conns == ConnSlotCount {
+		t.Fatal("every slot went to a connection")
+	}
+	for i := range reservedInternalSlots {
+		if _, err := m.Begin(IsolationReadCommitted); err != nil {
+			t.Fatalf("internal transaction %d with %d connections: %v", i+1, conns, err)
+		}
 	}
 }
