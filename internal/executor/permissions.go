@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -167,15 +168,43 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 	if role == "" || !ok {
 		return true
 	}
-	oid, known := im.RoleOID(role)
-	if known && im.IsSuperuser(oid) {
+	const letters = "arwd"
+	compute := func() uint64 {
+		oid, known := im.RoleOID(role)
+		switch {
+		case !known:
+			return 0
+		case im.IsSuperuser(oid):
+			return ^uint64(0)
+		}
+		held, obj := uint64(0), relationACLObject(im, p.Table, p.Table.OID)
+		for i := range len(letters) {
+			if aclAnyHeld(im, oid, obj, []privWant{{letter: letters[i]}}) {
+				held |= 1 << i
+			}
+		}
+		return held
+	}
+	var rights uint64
+	if p.Table.OID == 0 {
+		rights = compute()
+	} else {
+		rights = im.Rights(catalog.RightsKey{Role: role, Rel: p.Table.OID, DB: p.Table.DBOid, Owner: p.Table.Owner}, compute)
+	}
+	if rights == ^uint64(0) {
 		return true
 	}
 	if p.Table.Virtual && p.Table.View == nil && !p.Table.IsSequence && !p.Insert && !p.Update && !p.Delete && !isPublicRevokedCatalog(p.Table) {
 		return true // a system view, which initdb lets everyone read
 	}
-	obj := relationACLObject(im, p.Table, p.Table.OID)
+	var obj aclObject
+	oid, known := uint32(0), false
 	column := func(want []privWant, i int) bool {
+		if !known {
+			if oid, known = im.RoleOID(role); known {
+				obj = relationACLObject(im, p.Table, p.Table.OID)
+			}
+		}
 		return known && aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table.OID, int16(p.Table.Columns[i].Ordinal+1)), want)
 	}
 	// all of cols, or any column at all if the statement names none
@@ -195,7 +224,7 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 		}
 		return true
 	}
-	relation := func(letter byte) bool { return known && aclAnyHeld(im, oid, obj, []privWant{{letter: letter}}) }
+	relation := func(letter byte) bool { return rights>>strings.IndexByte(letters, letter)&1 != 0 }
 	if p.Delete && !relation('d') {
 		return false
 	}

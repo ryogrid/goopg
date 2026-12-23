@@ -3215,6 +3215,7 @@ type inMemoryState struct {
 	version atomic.Uint64
 	// partitionDescs caches the descriptors of package partition by table OID.
 	partitionDescs sync.Map
+	rights         rightsCache
 	// relSizer, when installed, returns a relation's LIVE size in blocks —
 	// the O(1) in-memory counter read that answers PostgreSQL's
 	// RelationGetNumberOfBlocks(), not a statistics lookup and not a scan.
