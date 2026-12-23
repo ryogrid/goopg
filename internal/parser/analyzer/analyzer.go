@@ -1568,14 +1568,14 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		// the numeric promotion as `unknown + int` (→ int8, which then failed
 		// `d <= '…'::date + 30` as "date and int8"). Other targets keep the
 		// v0 `unknown` (ledgered: general cast typing).
-		if strings.EqualFold(x.Type.Name, "date") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
+		if strings.EqualFold(x.Type.Name, "date") && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			return catalog.Type{Name: "date"}, nil
 		}
 		// M0149-0001h1a37 sibling, M0149-0001h1a43: a cast to interval IS an
 		// interval, so `ts + '1 s'::interval` takes the timestamp ± interval
 		// arm instead of failing the numeric-operand check as
 		// `timestamp + unknown` (PG: timestamp_pl_interval).
-		if strings.EqualFold(x.Type.Name, "interval") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
+		if strings.EqualFold(x.Type.Name, "interval") && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			return catalog.Type{Name: "interval"}, nil
 		}
 		return catalog.Type{Name: "unknown"}, nil
@@ -1909,7 +1909,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			// SQLValueFunction of the same type). Typed `unknown`, `now() -
 			// tscol` fell into the numeric-operand check (psql 001_basic's
 			// `now() - backend_start`). M0095-0004c3.
-			if len(x.Args) <= 1 && (x.Name.Schema == "" || strings.EqualFold(x.Name.Schema, "pg_catalog")) {
+			if len(x.Args) <= 1 && (x.Name.Schema == "" || x.Name.Schema == "pg_catalog") {
 				return catalog.Type{Name: "timestamptz"}, nil
 			}
 			return catalog.Type{Name: "unknown"}, nil
@@ -2401,7 +2401,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 				// pointing at the same `*catalog.Table`
 				// would make `t.col` ambiguous.
 				if rel.alias != "" && strings.EqualFold(x.Table, rel.alias) &&
-					(x.Schema == "" || strings.EqualFold(x.Schema, rel.table.Schema)) {
+					(x.Schema == "" || x.Schema == rel.table.Schema) {
 					matches = append(matches, rel)
 				}
 				continue
@@ -2572,7 +2572,7 @@ func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 			if rel.qualifiedOnly || rel.alias == "" || rel.table == nil {
 				continue
 			}
-			if schema != "" && !strings.EqualFold(schema, rel.table.Schema) {
+			if schema != "" && schema != rel.table.Schema {
 				continue
 			}
 			// Upstream's guard `strcmp(eref->aliasname, relname) != 0`:
@@ -2592,7 +2592,7 @@ func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 }
 
 func scopeRelMatches(rel scopeRel, table, schema string) bool {
-	if schema != "" && !strings.EqualFold(schema, rel.table.Schema) {
+	if schema != "" && schema != rel.table.Schema {
 		return false
 	}
 	if table == "" {
@@ -4638,7 +4638,7 @@ func castAssignmentError(e parser.Expr, colName string, colType catalog.Type) er
 	if !ok || colType.IsArray || strings.HasSuffix(ce.Type.Name, "[]") {
 		return nil
 	}
-	if ce.Type.Schema != "" && !strings.EqualFold(ce.Type.Schema, "pg_catalog") {
+	if ce.Type.Schema != "" && ce.Type.Schema != "pg_catalog" {
 		return nil
 	}
 	src, dst := strings.ToLower(ce.Type.Name), strings.ToLower(colType.Name)

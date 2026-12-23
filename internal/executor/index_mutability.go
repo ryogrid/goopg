@@ -93,7 +93,7 @@ func funcCallIsNonImmutable(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		}
 	}
 	// A schema-qualified name is only a built-in when it is pg_catalog's.
-	if fc.Name.Schema != "" && !strings.EqualFold(fc.Name.Schema, "pg_catalog") {
+	if fc.Name.Schema != "" && fc.Name.Schema != "pg_catalog" {
 		return false
 	}
 	return nonImmutableBuiltinNames[strings.ToLower(fc.Name.Name)] ||

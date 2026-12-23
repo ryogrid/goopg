@@ -120,7 +120,14 @@ var seqRegistry sync.Map // map[string]*seqState
 
 // seqKey normalises a sequence name and dbOid to a registry key.
 func seqKey(name string, dbOid uint32) string {
-	return fmt.Sprintf("%d:%s", dbOid, strings.ToLower(strings.TrimSpace(name)))
+	return fmt.Sprintf("%d:%s", dbOid, foldSeqName(name))
+}
+
+// foldSeqName lowers the name of a sequence, but not of its schema.
+func foldSeqName(name string) string {
+	name = strings.TrimSpace(name)
+	i := strings.Index(name, ".") + 1
+	return name[:i] + strings.ToLower(name[i:])
 }
 
 // resolveSeqDBOid returns the target dbOid for a seqRegistry entry point: the
@@ -139,7 +146,7 @@ func resolveSeqDBOid(dbOid []uint32) uint32 {
 // Called by CREATE SEQUENCE and by SERIAL column initialisation.
 func RegisterSequence(name string, start, increment, min, max int64, cycle bool, dbOid ...uint32) {
 	oid := resolveSeqDBOid(dbOid)
-	schema, bare := splitSeqName(strings.ToLower(strings.TrimSpace(name)))
+	schema, bare := splitSeqName(foldSeqName(name))
 	s := &seqState{
 		start:     start,
 		increment: increment,
@@ -228,7 +235,7 @@ func splitSeqName(name string) (schema, bare string) {
 // sequences registered with or without schema prefix.
 func LookupSequence(name string, dbOid ...uint32) *seqState {
 	oid := resolveSeqDBOid(dbOid)
-	nameKey := strings.ToLower(strings.TrimSpace(name))
+	nameKey := foldSeqName(name)
 	if v, ok := seqRegistry.Load(seqKey(nameKey, oid)); ok {
 		return v.(*seqState)
 	}
@@ -262,7 +269,7 @@ func registeredSequenceName(name parser.ObjectName, dbOid uint32) parser.ObjectN
 	switch {
 	case name.Schema == "":
 		other.Schema = "public"
-	case strings.EqualFold(name.Schema, "public"):
+	case name.Schema == "public":
 		other.Schema = ""
 	default:
 		return name
@@ -286,7 +293,7 @@ func RenameSequence(oldName, newName string, dbOid ...uint32) bool {
 	}
 	s := v.(*seqState)
 	s.mu.Lock()
-	schema, bare := splitSeqName(strings.ToLower(strings.TrimSpace(newName)))
+	schema, bare := splitSeqName(foldSeqName(newName))
 	s.schema = schema
 	s.seqName = bare
 	s.mu.Unlock()
@@ -386,7 +393,7 @@ func sequencesOwnedByColumn(tbl *catalog.Table, column string, dbOid uint32) []s
 			return true
 		}
 		s.mu.Lock()
-		owned := (s.ownedBy == owner || s.ownedBy == strings.ToLower(tbl.Schema)+"."+owner) && s.inSchemaOf(tbl)
+		owned := (s.ownedBy == owner || s.ownedBy == tbl.Schema+"."+owner) && s.inSchemaOf(tbl)
 		s.mu.Unlock()
 		if owned {
 			names = append(names, strings.TrimPrefix(k.(string), fmt.Sprintf("%d:", oid)))
@@ -402,7 +409,7 @@ func (s *seqState) inSchemaOf(tbl *catalog.Table) bool {
 	if s.temporary || tbl.Temp {
 		return s.temporary == tbl.Temp
 	}
-	return strings.EqualFold(normViewDepSchema(s.schema), normViewDepSchema(tbl.Schema))
+	return normViewDepSchema(s.schema) == normViewDepSchema(tbl.Schema)
 }
 
 // DropSequencesOwnedByTable drops all sequences in dbOid's database whose
@@ -774,9 +781,14 @@ func SetSequencePageState(name string, lastValue, logCnt int64, called bool, dbO
 	return true
 }
 
-// evalNextval implements nextval(sequence_name text) → int8.
-// Advances the sequence and returns the new value. Also stores the
-// value in ctx.LastSeqVal and ctx.CurrSeqVals for currval/lastval.
+// sequenceName is the name under which the registry knows a sequence relation.
+func sequenceName(tbl *catalog.Table) string {
+	if tbl.Schema == "" || tbl.Schema == "public" || tbl.Temp {
+		return tbl.Name
+	}
+	return tbl.Schema + "." + tbl.Name
+}
+
 // seqNameFromDatum resolves a sequence name from a Datum argument.
 // When the caller uses 'seqname'::regclass, the cast produces a KindInt OID;
 // we resolve it back to a name via the catalog. Plain text args go through
@@ -785,11 +797,18 @@ func seqNameFromDatum(d Datum, ctx *Context) string {
 	if d.Kind == KindInt && ctx != nil && ctx.Catalog != nil {
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			if tbl, found := im.LookupTableByOID(uint32(d.Int)); found && tbl != nil {
-				return tbl.Name
+				return sequenceName(tbl)
 			}
 		}
 	}
-	return d.StringValue()
+	name := d.StringValue()
+	// As regclassin reads it. A name it does not find stays for the message.
+	if schema, bare, ok := splitRegQualifiedName(name); ok {
+		if tbl, found := lookupTableOnSearchPath(ctx, parser.ObjectName{Schema: schema, Name: bare}, ctxSeqDBOid(ctx)); found && tbl.IsSequence {
+			return sequenceName(tbl)
+		}
+	}
+	return name
 }
 
 // ctxSeqDBOid resolves the seqRegistry dbOid for a Context, defaulting to
@@ -846,6 +865,9 @@ func seqWrongRelkindError(ctx *Context, name string, dbOid uint32) *ExecError {
 	}
 }
 
+// evalNextval implements nextval(sequence_name text) → int8.
+// Advances the sequence and returns the new value. Also stores the
+// value in ctx.LastSeqVal and ctx.CurrSeqVals for currval/lastval.
 func evalNextval(args []Datum, ctx *Context) (Datum, error) {
 	if len(args) == 0 {
 		return NullDatum, nil

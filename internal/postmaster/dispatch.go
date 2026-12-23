@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -2052,16 +2053,10 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 // into an ordered list of user schemas (pg_catalog and information_schema excluded).
 func parseSearchPathSchemas(sp string) []string {
 	var out []string
-	for _, raw := range strings.Split(sp, ",") {
-		s := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
-		if s == "" || s == "$user" {
-			continue
+	for _, s := range misc.SearchPath(sp) {
+		if s != "$user" && s != "pg_catalog" && s != "information_schema" {
+			out = append(out, s)
 		}
-		lc := strings.ToLower(s)
-		if lc == "pg_catalog" || lc == "information_schema" {
-			continue
-		}
-		out = append(out, s)
 	}
 	if len(out) == 0 {
 		out = []string{"public"}
@@ -2100,13 +2095,7 @@ func publicSchemaVisible(getSetting func(name string) (string, bool)) bool {
 			sp = eff
 		}
 	}
-	for _, raw := range strings.Split(sp, ",") {
-		s := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
-		if strings.EqualFold(s, "public") {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(misc.SearchPath(sp), "public")
 }
 
 func compatNoopCommandTag(sql string) (string, bool) {

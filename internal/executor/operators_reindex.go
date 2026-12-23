@@ -107,7 +107,7 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	// both object types here so the synthetic TOAST name resolves before the
 	// real-relation lookups below (which would only see numeric pg_toast names).
 	// M0118-0008 (reindex-concurrently-toast, design 0118-0088).
-	if im, isMem := o.ctx.Catalog.(*catalog.InMemory); isMem && strings.EqualFold(name.Schema, "pg_toast") {
+	if im, isMem := o.ctx.Catalog.(*catalog.InMemory); isMem && name.Schema == "pg_toast" {
 		toastOID, _, ok := im.LookupToastRel(name.Schema, name.Name)
 		if !ok {
 			return nil, &ExecError{

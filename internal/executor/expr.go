@@ -19,6 +19,7 @@ import (
 	"math/bits"
 	mathrand "math/rand"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20867,19 +20868,16 @@ func searchPathSchemas(ctx *Context) []string {
 	}
 	user := "postgres"
 	var out []string
-	for _, rawSchema := range strings.Split(searchPath, ",") {
-		s := strings.TrimSpace(rawSchema)
-		s = strings.Trim(s, `"'`)
+	for _, s := range misc.SearchPath(searchPath) {
 		if s == "$user" {
 			s = user
 		}
-		if s == "" {
-			continue
+		if slices.Contains(out, s) {
+			continue // recomputeNamespacePath
 		}
-		lc := strings.ToLower(s)
-		switch lc {
+		switch s {
 		case "pg_catalog", "information_schema", "public":
-			out = append(out, lc)
+			out = append(out, s)
 			continue
 		}
 		// User-created schemas: present if registered, even when empty.
@@ -20972,7 +20970,7 @@ func currentSchemasArray(ctx *Context, includeImplicit bool) (Datum, error) {
 	if len(schemas) == 0 {
 		return NewStringDatum("{}"), nil
 	}
-	return NewStringDatum("{" + strings.Join(schemas, ",") + "}"), nil
+	return NewStringDatum(formatTextArray(schemas)), nil
 }
 
 func isValidBoolInput(v string) bool {

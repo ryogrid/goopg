@@ -89,7 +89,7 @@ func (o *ddlOp) languageSupportFunc(name parser.ObjectName, argType, wantRet str
 			return r.OID, nil
 		}
 	}
-	if name.Schema == "" || strings.EqualFold(name.Schema, "pg_catalog") {
+	if name.Schema == "" || name.Schema == "pg_catalog" {
 		var want []uint32
 		switch argType {
 		case "internal":

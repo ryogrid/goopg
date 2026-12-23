@@ -7158,7 +7158,7 @@ func projectSetCompositeSchema(name string) Schema {
 // or nil when fc is not one or has an argument count pg_proc does not
 // accept. Its return type is the single column's type, or record.
 func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
-	if fc.Name.Schema != "" && !strings.EqualFold(fc.Name.Schema, "pg_catalog") {
+	if fc.Name.Schema != "" && fc.Name.Schema != "pg_catalog" {
 		return nil
 	}
 	name := strings.ToLower(fc.Name.Name)
@@ -13338,7 +13338,7 @@ func parserExprKey(e parser.Expr) string {
 		k.WriteString(funcCallTailKey(x))
 		return k.String()
 	case *parser.StarExpr:
-		return "star:" + strings.ToLower(x.Schema) + "." + strings.ToLower(x.Table)
+		return "star:" + x.Schema + "." + strings.ToLower(x.Table)
 	case *parser.CastExpr:
 		// Typmods belong in the key: `x::numeric(10,2)` and `x::numeric(20,4)`
 		// are different expressions and ObjectName.String() does not render
@@ -16744,7 +16744,7 @@ func parserExprStructEqual(a, b parser.Expr) bool {
 		if !ok {
 			return false
 		}
-		if !strings.EqualFold(av.Name.Schema, bv.Name.Schema) || !strings.EqualFold(av.Name.Name, bv.Name.Name) {
+		if av.Name.Schema != bv.Name.Schema || !strings.EqualFold(av.Name.Name, bv.Name.Name) {
 			return false
 		}
 		if av.Star != bv.Star || av.Distinct != bv.Distinct || (av.Operator == nil) != (bv.Operator == nil) || av.Operator != nil && *av.Operator != *bv.Operator {
@@ -21351,7 +21351,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 				// Pseudo-tables (e.g. ON CONFLICT's `excluded`) reach name
 				// resolution only via their alias.
 				if b.alias != "" && strings.EqualFold(x.Table, b.alias) &&
-					(x.Schema == "" || strings.EqualFold(x.Schema, b.table.Schema)) {
+					(x.Schema == "" || x.Schema == b.table.Schema) {
 					matches = append(matches, b)
 				}
 				continue
@@ -21648,7 +21648,7 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 			if b.qualifiedOnly || b.notReferenceable || b.pulledHidden || b.alias == "" || b.table == nil {
 				continue
 			}
-			if schema != "" && !strings.EqualFold(schema, b.table.Schema) {
+			if schema != "" && schema != b.table.Schema {
 				continue
 			}
 			if strings.EqualFold(b.alias, b.table.Name) {
@@ -21668,7 +21668,7 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 }
 
 func bindingMatchesRelation(b rangeBinding, table, schema string) bool {
-	if schema != "" && !strings.EqualFold(schema, b.table.Schema) {
+	if schema != "" && schema != b.table.Schema {
 		return false
 	}
 	if table == "" {

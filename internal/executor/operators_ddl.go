@@ -28,6 +28,7 @@ import (
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // pgEpoch is the PostgreSQL epoch: 2000-01-01 00:00:00 UTC.
@@ -150,8 +151,7 @@ func (o *ddlOp) checkCreationNamespace() error {
 // isTempSchemaName reports whether schema names the session's temporary
 // namespace (pg_temp, or its pg_temp_N spelling).
 func isTempSchemaName(schema string) bool {
-	lc := strings.ToLower(schema)
-	return lc == "pg_temp" || strings.HasPrefix(lc, "pg_temp_")
+	return schema == "pg_temp" || strings.HasPrefix(schema, "pg_temp_")
 }
 
 // noteTempNamespaceAccess marks the transaction block's session when this
@@ -221,7 +221,7 @@ func (o *ddlOp) noteTempNamespaceAccess() {
 // requireSchema raises get_namespace_oid's 3F000 when schema (non-empty, not
 // the session's pg_temp) does not exist in the connection's database.
 func (o *ddlOp) requireSchema(schema string, pos int) error {
-	if schema == "" || strings.EqualFold(schema, "pg_temp") || strings.HasPrefix(strings.ToLower(schema), "pg_temp_") {
+	if schema == "" || schema == "pg_temp" || strings.HasPrefix(schema, "pg_temp_") {
 		return nil
 	}
 	if o.ctx.Catalog.SchemaExists(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
@@ -2034,8 +2034,7 @@ func (o *ddlOp) resolvePublicationSchemas(items []string) ([]string, error) {
 			}
 			name = d.StringValue()
 		}
-		lc := strings.ToLower(name)
-		if lc == "pg_catalog" || lc == "information_schema" || lc == "pg_toast" || strings.HasPrefix(lc, "pg_temp") || strings.HasPrefix(lc, "pg_toast_temp") {
+		if name == "pg_catalog" || name == "information_schema" || name == "pg_toast" || strings.HasPrefix(name, "pg_temp") || strings.HasPrefix(name, "pg_toast_temp") {
 			return nil, &ExecError{Code: "22023",
 				Message: fmt.Sprintf("cannot add schema \"%s\" to publication", name),
 				Detail:  "This operation is not supported for system schemas."}
@@ -2043,8 +2042,8 @@ func (o *ddlOp) resolvePublicationSchemas(items []string) ([]string, error) {
 		if im == nil || !im.SchemaExists(name, dbOid) {
 			return nil, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", name)}
 		}
-		if !seen[lc] {
-			seen[lc] = true
+		if !seen[name] {
+			seen[name] = true
 			out = append(out, name)
 		}
 	}
@@ -2065,14 +2064,14 @@ func (o *ddlOp) alterPublicationSchemas(s *parser.AlterPublicationTablesStmt, pu
 	}
 	current := map[string]bool{}
 	for _, sch := range pub.Schemas {
-		current[strings.ToLower(sch)] = true
+		current[sch] = true
 	}
 	var next []string
 	switch s.Action {
 	case "add":
 		next = append(next, pub.Schemas...)
 		for _, sch := range listed {
-			if current[strings.ToLower(sch)] {
+			if current[sch] {
 				return &ExecError{Code: "42710", Message: fmt.Sprintf("schema \"%s\" is already member of publication \"%s\"", sch, s.Name)}
 			}
 			next = append(next, sch)
@@ -2080,13 +2079,13 @@ func (o *ddlOp) alterPublicationSchemas(s *parser.AlterPublicationTablesStmt, pu
 	case "drop":
 		drop := map[string]bool{}
 		for _, sch := range listed {
-			if !current[strings.ToLower(sch)] {
+			if !current[sch] {
 				return &ExecError{Code: "42704", Message: fmt.Sprintf("tables from schema \"%s\" are not part of the publication", sch)}
 			}
-			drop[strings.ToLower(sch)] = true
+			drop[sch] = true
 		}
 		for _, sch := range pub.Schemas {
-			if !drop[strings.ToLower(sch)] {
+			if !drop[sch] {
 				next = append(next, sch)
 			}
 		}
@@ -2099,16 +2098,16 @@ func (o *ddlOp) alterPublicationSchemas(s *parser.AlterPublicationTablesStmt, pu
 	}
 	nextSet := map[string]bool{}
 	for _, sch := range next {
-		nextSet[strings.ToLower(sch)] = true
+		nextSet[sch] = true
 	}
 	var added, removed []string
 	for _, sch := range next {
-		if !current[strings.ToLower(sch)] {
+		if !current[sch] {
 			added = append(added, sch)
 		}
 	}
 	for _, sch := range pub.Schemas {
-		if !nextSet[strings.ToLower(sch)] {
+		if !nextSet[sch] {
 			removed = append(removed, sch)
 		}
 	}
@@ -3150,7 +3149,7 @@ func resolveAccessMethodHandlerFunc(rs *catalog.Routines, funcName parser.Object
 		}
 		return r.OID, nil
 	}
-	if funcName.Schema == "" || strings.EqualFold(funcName.Schema, "pg_catalog") {
+	if funcName.Schema == "" || funcName.Schema == "pg_catalog" {
 		if h, ok := builtinAMHandlerFuncs[strings.ToLower(funcName.Name)]; ok {
 			if h.AMType != amType {
 				return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type %s", funcName.String(), expectedRet)}
@@ -3685,12 +3684,12 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	}
 	// Temporary tables may only be created in the temp schema (pg_temp),
 	// not in a permanent schema like public.
-	if s.Temporary && s.Name.Schema != "" && !strings.EqualFold(s.Name.Schema, "pg_temp") {
+	if s.Temporary && s.Name.Schema != "" && s.Name.Schema != "pg_temp" {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "cannot create temporary relation in non-temporary schema"}
 	}
 	// Non-temporary, non-unlogged tables created in pg_temp are implicitly
 	// temporary (PG behavior). Unlogged tables may not be in the temp schema.
-	if !s.Temporary && strings.EqualFold(s.Name.Schema, "pg_temp") {
+	if !s.Temporary && s.Name.Schema == "pg_temp" {
 		if s.Unlogged {
 			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "only temporary relations may be created in temporary schemas"}
 		}
@@ -3712,7 +3711,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	// CREATE TABLE ctlt1 in ctl_schema context doesn't falsely collide with
 	// public.ctlt1 (which shares the bare "ctlt1" catalog key). M0097-0023.
 	if s.Name.Schema == "" && !s.Temporary {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			s.Name.Schema = ws
 		}
 	}
@@ -6850,7 +6849,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	// A temp table lives in pg_temp, never in the search_path's schema.
 	// M0097-0022.
 	if s.Name.Schema == "" && !s.Temporary {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			tbl.Schema = ws
 		}
 	}
@@ -7033,7 +7032,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// resolved writable schema so TablesInSchema() can find it for DROP CASCADE.
 	// M0097-0022.
 	if s.Name.Schema == "" {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			tbl.Schema = ws
 		}
 	}
@@ -7871,7 +7870,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		o.ctx.AddNotice(fmt.Sprintf("view %q will be a temporary view", s.Name.Name))
 	}
 	if s.Name.Schema == "" && !viewIsTemp {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			s.Name.Schema = ws
 		}
 	}
@@ -8366,7 +8365,7 @@ func matViewsDependingOnRelation(im *catalog.InMemory, target parser.ObjectName,
 		if t.View == nil {
 			continue
 		}
-		if strings.EqualFold(t.Name, target.Name) && strings.EqualFold(t.Schema, target.Schema) {
+		if strings.EqualFold(t.Name, target.Name) && t.Schema == target.Schema {
 			continue // skip the relation itself
 		}
 		if selectRefsViewName(t.View, targetName) {
@@ -8875,13 +8874,12 @@ func functionsDependingOnTable(cat catalog.Catalog, tableName parser.ObjectName)
 		return nil
 	}
 	tblLower := strings.ToLower(tableName.Name)
-	schemaLower := strings.ToLower(tableName.Schema)
 	var result []*catalog.Routine
 	for _, r := range rs.List() {
 		for _, td := range r.TableDeps {
 			if strings.ToLower(td.Name) == tblLower {
 				// Match if schema is unspecified on either side or schemas agree.
-				if schemaLower == "" || td.Schema == "" || strings.ToLower(td.Schema) == schemaLower {
+				if tableName.Schema == "" || td.Schema == "" || td.Schema == tableName.Schema {
 					result = append(result, r)
 					break
 				}
@@ -8898,12 +8896,11 @@ func functionsDependingOnSequence(cat catalog.Catalog, seqName string, seqSchema
 		return nil
 	}
 	seqLower := strings.ToLower(seqName)
-	schemaLower := strings.ToLower(seqSchema)
 	var result []*catalog.Routine
 	for _, r := range rs.List() {
 		for _, sd := range r.SequenceDeps {
 			if strings.ToLower(sd.Name) == seqLower {
-				if schemaLower == "" || sd.Schema == "" || strings.ToLower(sd.Schema) == schemaLower {
+				if seqSchema == "" || sd.Schema == "" || sd.Schema == seqSchema {
 					result = append(result, r)
 					break
 				}
@@ -10807,7 +10804,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// deterministic names so REINDEX … CONCURRENTLY can address them. Requires
 		// allow_system_table_mods in PostgreSQL; the spec sets it. M0118-0008
 		// TOAST-exposure slice 4 (design 0118-0087).
-		if im, okIM := o.ctx.Catalog.(*catalog.InMemory); okIM && strings.EqualFold(s.Name.Schema, "pg_toast") {
+		if im, okIM := o.ctx.Catalog.(*catalog.InMemory); okIM && s.Name.Schema == "pg_toast" {
 			for _, act := range s.Actions {
 				if act.Kind != parser.AlterTableRenameTable {
 					continue
@@ -21997,7 +21994,7 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	var roles []uint32
 	public := len(s.Roles) == 0
 	for _, r := range s.Roles {
-		if strings.EqualFold(r, "public") {
+		if r == "public" {
 			public = true
 			continue
 		}
@@ -22128,7 +22125,7 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 	// Check schema-qualified table name for non-existent schema first.
 	if sc := s.Table.Schema; sc != "" {
-		switch strings.ToLower(sc) {
+		switch sc {
 		case "public", "pg_catalog", "information_schema", "pg_toast":
 		default:
 			if s.IfExists {
@@ -22175,7 +22172,7 @@ func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
 		// When the table is schema-qualified and the schema is not a built-in,
 		// PG emits "schema X does not exist" rather than a rule/relation error.
 		if sc := s.Table.Schema; sc != "" {
-			switch strings.ToLower(sc) {
+			switch sc {
 			case "public", "pg_catalog", "information_schema", "pg_toast":
 			default:
 				if s.IfExists {
@@ -22599,9 +22596,9 @@ func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) error {
 	seqDot := strings.Index(seqName, ".")
 	seqSchema := "public"
 	if seqDot >= 0 {
-		seqSchema = strings.ToLower(seqName[:seqDot])
+		seqSchema = seqName[:seqDot]
 	}
-	tblSchema := strings.ToLower(tbl.Schema)
+	tblSchema := tbl.Schema
 	if tblSchema == "" {
 		tblSchema = "public"
 	}
@@ -22916,7 +22913,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	tbl.IsPopulated = !s.WithNoData
 	// Set schema from search_path if not explicitly specified (mirrors CREATE TABLE). M0097-0025.
 	if s.Name.Schema == "" {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			tbl.Schema = ws
 		}
 	}
@@ -22983,7 +22980,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	// refreshErrName returns "schema.name" for error messages, using "public"
 	// as the default schema when tbl.Schema is empty.
 	refreshErrName := func() string {
-		if tbl.Schema == "" || strings.EqualFold(tbl.Schema, "public") {
+		if tbl.Schema == "" || tbl.Schema == "public" {
 			return "public." + tbl.Name
 		}
 		return tbl.Schema + "." + tbl.Name
@@ -23109,7 +23106,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			}
 			// Use schema registry when available. If registered → exists (even if empty).
 			schemaRegistered := o.ctx.Catalog.SchemaExists(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			tables := o.ctx.Catalog.TablesInSchema(schemaName)
+			tables := o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if s.IfExists && !schemaRegistered {
 				o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", schemaName))
 				continue
@@ -23128,7 +23125,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				if rs != nil {
 					dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 					for _, r := range rs.List() {
-						if r.DBOid == dropDBOid && strings.EqualFold(r.Schema, schemaName) {
+						if r.DBOid == dropDBOid && r.Schema == schemaName {
 							if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
 								return err
 							}
@@ -23147,14 +23144,14 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					}
 					sort.Strings(droppedRoutines)
 					// Dropping a wrapper's function may have dropped some.
-					tables = o.ctx.Catalog.TablesInSchema(schemaName)
+					tables = o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 				}
 				// Collect views in the schema.
 				var droppedViews []string
 				var droppedOpClasses []string
 				if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
 					for _, v := range im2.AllUserViews(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if strings.EqualFold(v.Schema, schemaName) {
+						if v.Schema == schemaName {
 							droppedViews = append(droppedViews, v.Name)
 						}
 					}
@@ -23210,7 +23207,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				if imp, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					inSchema := map[string]bool{}
 					for _, tbl := range tables {
-						inSchema[strings.ToLower(tbl.String())] = true
+						inSchema[tbl.String()] = true
 					}
 					var walk func(oid uint32)
 					walk = func(oid uint32) {
@@ -23220,7 +23217,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 							}
 							walk(c.OID)
 							n := parser.ObjectName{Schema: c.Schema, Name: c.Name}
-							if !inSchema[strings.ToLower(n.String())] {
+							if !inSchema[n.String()] {
 								partitions = append(partitions, n)
 							}
 						}
@@ -24292,7 +24289,7 @@ func resolveConversionFunc(rs *catalog.Routines, funcName parser.ObjectName) (*c
 		// resolveTransformFunc's identical fallback (DU-002 slice 404 follow-up).
 		// PG's real encoding-conversion functions (e.g. iso8859_1_to_utf8) are
 		// builtins with no user-routine registry entry.
-		if funcName.Schema == "" || strings.EqualFold(funcName.Schema, "pg_catalog") {
+		if funcName.Schema == "" || funcName.Schema == "pg_catalog" {
 			if b, ok := catalog.LookupBuiltinProc(funcName.Name); ok && builtinProcMatchesConversionSig(b) {
 				return &catalog.Routine{OID: b.OID, Name: b.Name, ReturnType: catalog.Type{Name: b.RetType}}, nil
 			}
@@ -24411,10 +24408,10 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	// a match (M0110-0001e2c).
 	var d *catalog.Domain
 	if schema != "" {
-		d, _ = im.LookupDomain(strings.ToLower(schema)+"."+name, ctx.CurrentDatabaseOid)
+		d, _ = im.LookupDomain(schema+"."+name, ctx.CurrentDatabaseOid)
 	} else if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
 		for _, sch := range append([]string{"pg_catalog"}, searchPathSchemas(ctx)...) {
-			if cand, ok := im.LookupDomain(strings.ToLower(sch)+"."+name, ctx.CurrentDatabaseOid); ok {
+			if cand, ok := im.LookupDomain(sch+"."+name, ctx.CurrentDatabaseOid); ok {
 				d = cand
 				break
 			}
@@ -24423,12 +24420,12 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", name)}
 		}
 	}
-	if schema != "" && d == nil && !strings.EqualFold(schema, "pg_catalog") {
+	if schema != "" && d == nil && schema != "pg_catalog" {
 		// A qualified name that is not a domain there must not fall through
 		// to the global by-name resolution below and bind another schema's
 		// domain (TypenameGetTypid → LookupExplicitNamespace). M0110-0001e2c.
 		if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
-			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", strings.ToLower(schema)+"."+name)}
+			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", schema+"."+name)}
 		}
 	}
 	if d != nil {
@@ -24514,7 +24511,7 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 	}
 	for _, sch := range append([]string{"pg_catalog"}, schemas...) {
 		for _, d := range cands {
-			if strings.EqualFold(im.SchemaNameForOID(d.EffectiveTypeNamespace()), sch) {
+			if im.SchemaNameForOID(d.EffectiveTypeNamespace()) == sch {
 				return d
 			}
 		}
@@ -24572,7 +24569,7 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if otherSchema == "" {
 		otherSchema = ownSchema
 	}
-	if ref.Schema == "" || strings.EqualFold(ref.Schema, "pg_catalog") {
+	if ref.Schema == "" || ref.Schema == "pg_catalog" {
 		if oid := builtinOperatorOID(ref.Name, operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight)); oid != 0 {
 			return oid, false
 		}
@@ -24580,7 +24577,7 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if existing := o.findUserOperator(im, otherSchema, ref.Name, otherLeft, otherRight); existing != nil {
 		return existing.OID, false
 	}
-	if strings.EqualFold(otherSchema, ownSchema) && ref.Name == ownName &&
+	if otherSchema == ownSchema && ref.Name == ownName &&
 		otherLeft == ownLeft && otherRight == ownRight {
 		return 0, true
 	}
@@ -25059,7 +25056,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 							routine = overloads[0]
 						}
 					}
-					if routine == nil && (s.CastFuncName.Schema == "" || strings.EqualFold(s.CastFuncName.Schema, "pg_catalog")) {
+					if routine == nil && (s.CastFuncName.Schema == "" || s.CastFuncName.Schema == "pg_catalog") {
 						// Not a user-created routine. Fall back to the hand-curated
 						// built-in pg_proc table (catalog.LookupBuiltinProc) before
 						// giving up — mirrors resolveTransformFunc's identical
@@ -25833,7 +25830,7 @@ func resolveTransformFunc(rs *catalog.Routines, fn parser.ObjectName, args []str
 		// CREATE TRANSFORM fixture references int4recv/prsd_lextype, which are
 		// real pg_proc.dat entries goopg's SQL-queryable pg_proc view now also
 		// exposes (internal/initdb/pg_proc_view.go), so the two paths agree.
-		if b, ok := catalog.LookupBuiltinProc(fn.Name); ok && (fn.Schema == "" || strings.EqualFold(fn.Schema, "pg_catalog")) {
+		if b, ok := catalog.LookupBuiltinProc(fn.Name); ok && (fn.Schema == "" || fn.Schema == "pg_catalog") {
 			return validateBuiltinTransformFunc(b, isFromSQL, transformType)
 		}
 		// Genuinely unresolvable (built-in with no curated entry, or missing) —
@@ -26890,6 +26887,20 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 		moved, err := im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if err != nil {
 			return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
+		}
+		// The registry finds routines by the name of their schema; pg_proc has
+		// its OID, so no row changes.
+		rs, db := im.Routines(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+		for _, r := range rs.List() {
+			if r.Schema != s.Name || r.DBOid != db {
+				continue
+			}
+			if err := rs.SetSchema(r, s.NewName); err != nil {
+				return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+			}
+			if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+				sess.RecordSavepointUndo(func() { _ = rs.SetSchema(r, s.Name) })
+			}
 		}
 		// B1.1: journal the rename as a non-HOT pg_namespace heap UPDATE
 		// (xl_heap_update; nspname is indexed → fresh entries in BOTH
@@ -29944,7 +29955,7 @@ func dropCascadeObjectName(name parser.ObjectName, ctx *Context) string {
 		return name.Name
 	}
 	for _, sc := range lockTableSearchSchemas(ctx) {
-		if strings.EqualFold(sc, name.Schema) {
+		if sc == name.Schema {
 			return name.Name
 		}
 	}
@@ -29967,10 +29978,10 @@ func (o *ddlOp) resolveRelationBySearchPath(name parser.ObjectName) parser.Objec
 		return name
 	}
 	for _, sc := range lockTableSearchSchemas(o.ctx) {
-		if strings.EqualFold(sc, "pg_catalog") || strings.EqualFold(sc, "information_schema") {
+		if sc == "pg_catalog" || sc == "information_schema" {
 			continue
 		}
-		if strings.EqualFold(sc, "public") {
+		if sc == "public" {
 			if _, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: "public", Name: name.Name}, dbOid); ok {
 				return name
 			}
@@ -30006,12 +30017,10 @@ func lockTableSearchSchemas(ctx *Context) []string {
 		}
 	}
 	var result []string
-	for _, raw := range strings.Split(sp, ",") {
-		s := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
-		if s == "" || s == "$user" {
-			continue
+	for _, s := range misc.SearchPath(sp) {
+		if s != "$user" {
+			result = append(result, s)
 		}
-		result = append(result, s)
 	}
 	if len(result) == 0 {
 		result = []string{"public"}
@@ -30030,14 +30039,8 @@ func currentWritableSchema(ctx *Context) string {
 	if !ok || searchPath == "" {
 		return "public"
 	}
-	for _, raw := range strings.Split(searchPath, ",") {
-		s := strings.TrimSpace(raw)
-		s = strings.Trim(s, `"'`)
-		if s == "" || s == "$user" {
-			continue
-		}
-		lc := strings.ToLower(s)
-		if lc == "pg_catalog" || lc == "information_schema" {
+	for _, s := range misc.SearchPath(searchPath) {
+		if s == "$user" || s == "pg_catalog" || s == "information_schema" {
 			continue
 		}
 		return s
@@ -30212,7 +30215,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 		for _, rv := range sel.From {
 			if rv.Name != "" {
 				tblName := strings.ToLower(rv.Name)
-				tblSchema := strings.ToLower(rv.Schema)
+				tblSchema := rv.Schema
 				if tblSchema == "" {
 					tblSchema = schema
 				}
@@ -30262,7 +30265,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 					// Record INSERT INTO table as a table dependency.
 					if s.Target.Name != "" {
 						tblName := strings.ToLower(s.Target.Name)
-						tblSchema := strings.ToLower(s.Target.Schema)
+						tblSchema := s.Target.Schema
 						if tblSchema == "" {
 							tblSchema = schema
 						}
@@ -30536,7 +30539,7 @@ func resolveDomainCollation(ctx *Context, pos int, n parser.ObjectName) (uint32,
 				oid = uc.OID
 			}
 		}
-		if oid == 0 && strings.EqualFold(n.Schema, "pg_catalog") {
+		if oid == 0 && n.Schema == "pg_catalog" {
 			oid, _ = catalog.BuiltinCollationOIDByName(n.Name)
 		}
 	} else if im != nil {

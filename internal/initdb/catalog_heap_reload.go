@@ -313,7 +313,7 @@ func reloadUserSchemasFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMem
 				tid: catalog.SchemaHeapTID{Block: uint32(ns.tid.Block), Offset: ns.tid.Offset}}
 			continue
 		}
-		live[strings.ToLower(ns.name)] = true
+		live[ns.name] = true
 		cat.RegisterSchemaDuringRecovery(ns.name, ns.oid, nsDB)
 		if ns.owner != 0 {
 			cat.SetSchemaOwnerDuringRecovery(ns.name, ns.owner, nsDB)
@@ -400,7 +400,7 @@ func reloadBootstrapSchemaRows(cat *catalog.InMemory, bootRows map[uint32]bootst
 			cat.HideBootstrapSchemaDuringRecovery(name, nsDB)
 			continue
 		}
-		if !strings.EqualFold(row.name, name) {
+		if row.name != name {
 			cat.HideBootstrapSchemaDuringRecovery(name, nsDB)
 		}
 		cat.RegisterSchemaDuringRecovery(row.name, oid, nsDB)
@@ -2113,6 +2113,10 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 				if r, ok = pgProcRowRoutine(cat, decoded); !ok {
 					return nil, false, errSkipBuiltinRow
 				}
+			}
+			// The JSON has the name the schema had when it was written.
+			if name := cat.SchemaNameForOID(uint32(decoded[2].Int)); name != "" {
+				r.Schema = name
 			}
 			r.Probin = decoded[26].StringValue()
 			// B2.2 slice 2: prokind='a' rows are aggregates — they belong to
