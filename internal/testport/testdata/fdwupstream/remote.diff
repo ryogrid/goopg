@@ -4893,8 +4893,8 @@
 -         ->  CTE Scan on t
 -               Output: t.a, t.b, t.c
 -(23 rows)
-+                                                   QUERY PLAN                                                    
-+-----------------------------------------------------------------------------------------------------------------
++                                         QUERY PLAN                                         
++--------------------------------------------------------------------------------------------
 + CTE DML
 +   ->  Update on public.remote_tbl
 +         Output: remote_tbl.a, remote_tbl.b, remote_tbl.c
@@ -4902,7 +4902,7 @@
 +               Remote SQL: UPDATE public.base_tbl3 SET c = (c || c) RETURNING a, b, c
 +   ->  Insert on public.join_tbl
 +         ->  Nested Loop Left Join
-+               Output: async_pt.a, async_pt.b, async_pt.c, async_pt.tableoid, async_pt.a, async_pt.b, async_pt.c
++               Output: async_pt.a, async_pt.b, async_pt.c, async_pt.tableoid, t.a, t.b, t.c
 +               Join Filter: ((async_pt.a = t.a) AND (async_pt.b = t.b))
 +               ->  Append
 +                     Filter: (async_pt.b === 505)
@@ -4915,7 +4915,7 @@
 +                     ->  Seq Scan on public.async_p3 async_pt_3
 +                           Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
 +               ->  CTE t
-+                     Output: async_pt.a, async_pt.b, async_pt.c
++                     Output: t.a, t.b, t.c
 +(21 rows)
 #### 4174 output
 # EXPLAIN (VERBOSE, COSTS OFF)
