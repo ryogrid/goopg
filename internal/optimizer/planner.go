@@ -18982,7 +18982,8 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "oid"}
 		case "round", "ceil", "ceiling", "floor", "trunc", "sign":
 			// Preserve input numeric type; default to numeric when unknown.
-			if len(x.Args) > 0 {
+			// The form with a scale exists for numeric only.
+			if len(x.Args) == 1 {
 				t := exprType(x.Args[0])
 				if t.Name != "unknown" && t.Name != "" {
 					return typeWithoutTypmod(t)

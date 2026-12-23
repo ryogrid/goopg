@@ -16370,6 +16370,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return NullDatum, err
 				}
 				scale = int(s.Int)
+				// Only numeric has the form with a scale; an integer is cast.
+				if v.Kind == KindInt {
+					v = NewNumericInt64Datum(v.Int, 0)
+				}
 			}
 			if name == "ceiling" {
 				name = "ceil"
