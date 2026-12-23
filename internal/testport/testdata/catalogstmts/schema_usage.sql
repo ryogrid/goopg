@@ -275,4 +275,4 @@ reset role;
 set role u_a;
 select * from us.t;
 select * from v_out;
-insert into d_out default values returning *;
+insert into d_out default values returning e, c;
