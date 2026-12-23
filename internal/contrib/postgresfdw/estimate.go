@@ -5,9 +5,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/libpq/client"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the parts of postgres_fdw.c that need use_remote_estimate.

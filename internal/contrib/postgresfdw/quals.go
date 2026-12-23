@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // A restriction of the relation as PostgreSQL's planner hands it to the wrapper.

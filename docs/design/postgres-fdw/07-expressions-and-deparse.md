@@ -22,7 +22,7 @@ optimizer has. Its name is `unknown` for a query literal, a bare NULL and an und
 
 ## 2. Resolved IR
 
-`internal/contrib/postgresfdw/rexpr`: `Var{rel, attno, type, typmod, collation}`, `Const`, `Param`, `FuncExpr`, `OpExpr`, `DistinctExpr`, `ScalarArrayOpExpr`,
+`internal/rexpr`: `Var{rel, attno, type, typmod, collation}`, `Const`, `Param`, `FuncExpr`, `OpExpr`, `DistinctExpr`, `ScalarArrayOpExpr`,
 `RelabelType`, `CoerceViaIO`, `BoolExpr`, `NullTest`, `CaseExpr`, `CaseTestExpr`, `ArrayExpr`, `SubscriptingRef`, `Aggref`. Every node has a type OID, typmod, collation
 and, where applicable, an input collation.
 

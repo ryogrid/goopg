@@ -176,7 +176,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [~] P16-4 (sublinks in ON of outer joins) Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
 - [ ] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
 - [ ] P16-9 Aggregate levels (§5)
-- [ ] P15-1a Move `rexpr` to `internal/rexpr`
+- [x] P15-1a Move `rexpr` to `internal/rexpr`
 - [ ] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
 - [ ] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies
 - [ ] P15-4b `CoerceToDomain` for casts, arguments and results; the check in text input

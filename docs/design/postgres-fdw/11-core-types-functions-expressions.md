@@ -1,6 +1,6 @@
 # 11 — Types, functions and expressions in the core
 
-- Status: proposed
+- Status: in progress
 - Date: 2026-12-23
 
 Oracle: PostgreSQL 18.3 under `postgres/`; C paths are relative to `src/backend` unless they say otherwise. goopg paths are relative
