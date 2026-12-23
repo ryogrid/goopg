@@ -163,7 +163,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
 - [x] P18-2 Proof of uniqueness: immediate, family, inheritance (§5.1)
 - [x] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
-- [ ] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+- [x] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists.
+  Result: all testport tests, units, postmaster, initdb; TPC-H spotcheck (Q12=2, Q13=35) and TPC-DS SF0.25 (99 of 99 with the oracle's rows and checksums); TPC-H and TPC-DS results and plans as before the wave, instructions 629.3 → 629.8 G and 924.0 → 923.1 G. pgbench, instructions per transaction: simple protocol +4 to +11 % before `d7f1c26ac`, `-S` +5.6 % after it (permission checks, `LockPlan`); extended and prepared between −5 and +10 %, one run each on a loaded host.
+  Fails as before the wave: `TestPort_Scripts010Clusterdb` (needs a database named like the user), `TestPort_PgWaldump001BasicServerTier`, `TestPgWaldumpHeapRecordsCarryVMCleared`; `TestE2E_FailoverPGtoGoopg` passes only with TMPDIR on a disk; `TestE2E_GoopgStandbyRestoresFromArchive` fails now and then (P14-30).
 
 ## Wave 2 — foundations
 
@@ -246,14 +248,15 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P16-16 Permission checks before execution (§8), with column rights, views, MERGE, REFRESH, EXPLAIN
 - [ ] P16-22 Constants in ORDER BY / GROUP BY / DISTINCT ON (`ORDER BY 'x'`) are accepted; PostgreSQL: 42601. Needs PL/pgSQL variables as parameters, not as text (an integer variable is read as a position)
 - [ ] P16-23 PL/pgSQL `DECLARE c CURSOR FOR`; pg_dump of a view with `*` that cannot be deparsed writes unqualified names and loses the column list; `pg_views` is missing
-- [ ] P16-24 Ownership is not checked for DDL: any role can `ALTER TABLE ... OWNER TO` itself, add columns, create indexes, lock tables, replace views of other roles. Matrix of statement x object kind against PG 18.3
-- [ ] P16-25 Role statements: options are searched in the statement text, literals included (`PASSWORD 'a superuser b'` makes a superuser; with P16-24); `IN ROLE` is ignored; a CREATEROLE user gets no ADMIN OPTION on the roles it creates; CREATE/ALTER ROLE survive ROLLBACK
+- [x] P16-24 Ownership is not checked for DDL: any role can `ALTER TABLE ... OWNER TO` itself, add columns, create indexes, lock tables, replace views of other roles. Matrix of statement x object kind against PG 18.3
+- [x] P16-25 Role statements: options are searched in the statement text, literals included (`PASSWORD 'a superuser b'` makes a superuser; with P16-24); `IN ROLE` is ignored; a CREATEROLE user gets no ADMIN OPTION on the roles it creates; CREATE/ALTER ROLE survive ROLLBACK
 - [ ] P16-28 `SELECT t.*, generate_series(1,2) FROM t` returns the row as one column; `GROUP BY 1, 2` with a star in the list is refused ("position 1 is not in select list")
 - [ ] P16-29 A superuser's UPDATE, DELETE or MERGE on `pg_proc` or `pg_constraint` fails with XX001 "could not read tuple (0,1)", even with WHERE false; row locks on joined system views are accepted (0A000), and MERGE into `pg_settings`
 - [ ] P16-30 Wrong results seen by the P16-28 work: `MERGE ... RETURNING *` without the source columns, `row(a.*)` nested, set-returning functions only in ORDER BY do not multiply the rows, `VALUES ... WITH TIES`, `EXISTS (SELECT 1/0)`
 - [ ] P16-31 Accepted without error: duplicate column names in CREATE VIEW and CREATE TABLE AS (42701), `GROUP BY null`, `a.id = 'x'` for an integer, text into a date through `INSERT ... VALUES ... UNION`, `x IN (SELECT null)`
 - [ ] P16-32 Rejected although valid: GROUP BY a set-returning function of columns, `(y).*` of a record from a subquery, `(array_agg(c))[1].p`, column definition lists (`json_to_recordset(...) AS z(q int)`), EXECUTE with a `row()` parameter, `SIMILAR TO column`, WITH TIES on a set operation, `FOR UPDATE OF a` inside an aliased join, columns that differ only in case
 - [ ] P16-33 Views: a view over a composite function fails when the type gains a column, DROP TYPE CASCADE leaves the view behind, pg_dump of a view that cannot be deparsed loses its column list
+- [ ] P16-34 `ALTER POLICY ... RENAME` and `ALTER TRIGGER ... RENAME` are syntax errors; `SET SCHEMA pg_toast` for types and functions not compared; unqualified collations, conversions and text search objects are created in public whatever search_path is
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)

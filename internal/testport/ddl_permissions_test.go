@@ -25,7 +25,7 @@ var permissionsOracle = flag.String("permissions-oracle", "", "connection string
 // statement per line, or "[role] statement" for one that role o<role> runs in
 // a transaction of its own that is rolled back, and compares every answer with PostgreSQL's.
 func TestPort_DDLPermissions(t *testing.T) {
-	for _, name := range []string{"roles", "objects"} {
+	for _, name := range []string{"roles", "objects", "moved"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
