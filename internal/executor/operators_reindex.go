@@ -83,6 +83,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	}
 	// REINDEX DATABASE (its name is optional since PG 15) rebuilds the
 	// indexes of every user table of the current database. M0095-0004n2b.
+	if err := o.checkDatabasePermission(); err != nil {
+		return nil, err
+	}
 	if strings.EqualFold(o.stmt.ObjectType, "DATABASE") {
 		return nil, o.reindexDatabase()
 	}
@@ -114,6 +117,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
+		}
+		if parent, pok := im.ToastParentTable(toastOID); pok && !maintenancePermitted(o.ctx, parent) {
+			return nil, permissionDeniedFor(strings.ToLower(o.stmt.ObjectType), name.Name)
 		}
 		// A TOAST relation is a system relation and cannot be moved to
 		// another tablespace (reindex_index, ReindexRelationConcurrently;
@@ -192,6 +198,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
 		}
+		if idx.Table != nil && !maintenancePermitted(o.ctx, idx.Table) {
+			return nil, permissionDeniedFor("index", idx.Name)
+		}
 		// REINDEX INDEX CONCURRENTLY physically rebuilds via a shadow-file
 		// build-then-swap (rebuildIndexConcurrently) so concurrent readers
 		// see the live index throughout the build; the plain form rebuilds
@@ -215,7 +224,7 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 				}
 			}
 		}
-		if err := checkMaintainsTable(tbl); err != nil {
+		if err := checkMaintainsTable(o.ctx, tbl); err != nil {
 			return nil, err
 		}
 		// REINDEX TABLE CONCURRENTLY waits for every transaction that holds a
@@ -258,6 +267,12 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		if name.Schema != "" {
 			schemaName = name.Schema
 		}
+		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+			nsDB := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+			if im.SchemaOID(schemaName, nsDB) != 0 && !mayReindexAll(im, o.ctx, im.SchemaOwnerOID(schemaName, nsDB)) {
+				return nil, notOwner("schema", schemaName)
+			}
+		}
 		for _, tn := range o.schemaTableNamesByOID(schemaName) {
 			tbl, ok := o.ctx.Catalog.LookupTable(tn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !ok {
@@ -283,6 +298,29 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		}
 	}
 	return nil, EOF
+}
+
+const rolePgMaintain = 6337
+
+// mayReindexAll is ReindexMultipleTables' check for a schema or a database
+// owned by owner.
+func mayReindexAll(im *catalog.InMemory, ctx *Context, owner uint32) bool {
+	role := currentRoleOID(im, ctx)
+	return im.HasPrivsOfRole(role, aclOwnerOrBootstrap(owner)) || im.HasPrivsOfRole(role, rolePgMaintain)
+}
+
+func (o *reindexOp) checkDatabasePermission() error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok || !strings.EqualFold(o.stmt.ObjectType, "DATABASE") && !strings.EqualFold(o.stmt.ObjectType, "SYSTEM") {
+		return nil
+	}
+	if o.stmt.Name != "" && !strings.EqualFold(o.stmt.Name, o.ctx.CurrentDatabase) {
+		return nil // reported by the statement
+	}
+	if !mayReindexAll(im, o.ctx, im.DatabaseOwner(o.ctx.CurrentDatabase)) {
+		return notOwner("database", o.ctx.CurrentDatabase)
+	}
+	return nil
 }
 
 // rebuildIndex physically rebuilds idx's on-disk btree pages from a fresh
@@ -328,7 +366,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, tbl)
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
@@ -350,7 +388,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	newRel.RelOid = o.ctx.Catalog.AllocOID()
 	scheduled := createdRewriteStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
 		if !scheduled {
 			_ = removeRelationStorage(o.ctx.Pool, o.ctx.FSM, o.ctx.VM, newRel, false)
 		}
@@ -755,14 +793,14 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, tbl)
 	}
 	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
 	// RelationCreateStorage's pending delete: an abort removes the copy.
 	scheduled := createdRewriteStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
+	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
 		o.removeShadowFile(shadowRel)
 		return indexShadow{}, buildErr
@@ -967,7 +1005,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, idx.Table)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, idx.Table)
 	}
 	dop := &ddlOp{ctx: o.ctx}
 	copyName := parser.ObjectName{Schema: idx.Schema, Name: name}

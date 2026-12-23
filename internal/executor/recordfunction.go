@@ -154,9 +154,9 @@ func isOneRecord(ctx *Context, cols []catalog.Column) bool {
 }
 
 // makesRecord reports that the columns of the last statement of r make up the
-// record that r returns.
+// record that r returns. A function with one output column returns its value.
 func makesRecord(ctx *Context, r *catalog.Routine, out optimizer.Schema) bool {
-	return strings.EqualFold(r.ReturnType.Name, "record") && !r.ReturnType.IsArray && !isOneRecord(ctx, columnsOfSchema(out))
+	return routineOutParamCount(r) == 0 && strings.EqualFold(r.ReturnType.Name, "record") && !r.ReturnType.IsArray && !isOneRecord(ctx, columnsOfSchema(out))
 }
 
 func (rec *recordResult) addQueryRow(row Row) error {
@@ -569,21 +569,13 @@ func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]b
 			if err != nil {
 				return nil, err
 			}
-			return []byte(recordText(regFieldsAsNames(ctx, columnTypeNames(fields), row))), nil
+			return []byte(rowToCompositeText(ctx, fields, row)), nil
 		}
 	}
 	if name := strings.ToLower(typ.Name); !typ.IsArray && (name == "json" || name == "jsonb") {
 		return []byte(v.raw), nil
 	}
 	return []byte(v.text()), nil
-}
-
-func columnTypeNames(cols []catalog.Column) []string {
-	out := make([]string, len(cols))
-	for i, c := range cols {
-		out[i] = c.Type.Name
-	}
-	return out
 }
 
 // populateArray is populate_array. The first element of each level that is no

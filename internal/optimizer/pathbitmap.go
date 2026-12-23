@@ -195,7 +195,7 @@ func (s *searchCtx) buildBitmapIndexChild(
 	// against each of the conjuncts below.
 	var partialPredicate Expr
 	if idx.HasPredicate {
-		resolved, err := ResolveIndexPredicateOf(idx, tbl)
+		resolved, err := ResolveIndexPredicateOf(s.cat, idx, tbl)
 		if err != nil || resolved == nil {
 			// Predicate resolution failed — skip this index.
 			return nil

@@ -51,7 +51,10 @@ func (o *scalarFuncScanOp) Next() (TupleSlot, error) {
 		return SlotFromRow(nil, make(Row, len(sch))), nil
 	}
 	if len(sch) > 1 && val.Kind == KindString {
-		row := decomposeCompositeText(val.StringValue(), len(sch))
+		row, err := functionResultRow(val.StringValue(), sch, o.ctx)
+		if err != nil {
+			return nil, err
+		}
 		return SlotFromRow(nil, row), nil
 	}
 	return SlotFromRow(nil, Row{val}), nil

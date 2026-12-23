@@ -123,7 +123,7 @@ func visibleColumns(n Node) []SchemaColumn {
 // ALL or IN subquery. What the resolver cannot type stays with the executor.
 func checkAnyOperator(x *parser.InExpr, cat catalog.Catalog, l Expr, rt catalog.Type) error {
 	lt := exprType(l)
-	if ResolveOperator == nil || cat == nil || rt.Name == "" || rt.Name == UnknownTypeName {
+	if cat == nil || rt.Name == "" || rt.Name == UnknownTypeName {
 		return nil
 	}
 	name := anyOperatorName(x)

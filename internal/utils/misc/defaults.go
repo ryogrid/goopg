@@ -411,6 +411,12 @@ func BuildDefaultRegistry() *Registry {
 		Scope: ScopeSession,
 	}))
 
+	r.MustRegister(NewVariable(Variable{
+		Name: "createrole_self_grant", Type: TypeString, BootVal: "",
+		Context: ContextUserset, Scope: ScopeSession,
+		CheckFn: checkCreateRoleSelfGrant,
+	}))
+
 	// shared_buffers sizes the buffer pool. Upstream's default is 128
 	// MB; goopg matches that so cmd/goopg start with no postgresql.conf
 	// behaves like upstream initdb does. The native unit is KB (matches

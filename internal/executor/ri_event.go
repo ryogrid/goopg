@@ -390,7 +390,7 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 	}
 	// As the queries of ri_triggers.c, which say ONLY unless the table is
 	// partitioned.
-	members, err := dmlMembers(ctx, r.child, r.child.PartitionMethod == "", nil, "")
+	members, err := dmlMembers(ctx, r.child, r.child.PartitionMethod == "", nil, nil, "")
 	if err != nil {
 		return err
 	}
@@ -444,19 +444,19 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 		name = fmt.Sprintf("%s_%d", name, r.ordinal)
 	}
 	if !again {
-		return &ExecError{
+		return (&ExecError{
 			Code: "23001",
 			Message: fmt.Sprintf("update or delete on table %q violates RESTRICT setting of foreign key constraint %q on table %q",
 				r.row.Name, name, r.child.Name),
 			Detail: fmt.Sprintf("Key (%s)=(%s) is referenced from table %q.",
 				strings.Join(r.refCols, ", "), fkValsForDetail(ctx, r.row, r.refCols, r.vals), r.child.Name),
-		}
+		}).aboutConstraint(r.child, name)
 	}
-	return &ExecError{
+	return (&ExecError{
 		Code: "23503",
 		Message: fmt.Sprintf("update or delete on table %q violates foreign key constraint %q on table %q",
 			r.row.Name, name, r.child.Name),
 		Detail: fmt.Sprintf("Key (%s)=(%s) is still referenced from table %q.",
 			strings.Join(r.refCols, ", "), fkValsForDetail(ctx, r.row, r.refCols, r.vals), r.child.Name),
-	}
+	}).aboutConstraint(r.child, name)
 }

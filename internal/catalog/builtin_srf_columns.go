@@ -16,6 +16,8 @@ type BuiltinSRFColumns struct {
 var builtinSRFColumns = map[string]BuiltinSRFColumns{
 	// genfile.c pg_ls_dir: SETOF text.
 	"pg_ls_dir": {Types: []string{"text"}},
+
+	"generate_subscripts": {Types: []string{"int4"}},
 	// genfile.c pg_stat_file: record (size, access, modification, change,
 	// creation, isdir).
 	// logicalfuncs.c pg_logical_slot_{get,peek}_binary_changes: SETOF

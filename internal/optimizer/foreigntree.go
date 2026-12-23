@@ -29,10 +29,10 @@ type ModifyTree struct {
 	scan []Node
 }
 
-// Excludes reports whether the condition is true for no row of the partition
-// leaf, now that the parameters are known (ExecDoInitialPruning).
-func (t *ModifyTree) Excludes(cat catalog.Catalog, leaf *catalog.Table, param func(*ParamRef) (string, bool)) bool {
-	return partitionExcluded(cat, t.root, leaf, t.pred, param)
+// Pruned returns whether the statement can change rows of a partition, now that
+// the parameters are known (ExecDoInitialPruning).
+func (t *ModifyTree) Pruned(cat catalog.Catalog, env partition.Env) func(*catalog.Table) bool {
+	return PruneTargets(cat, env, t.root, t.pred)
 }
 
 // Scan is what EXPLAIN shows as the source of the rows: an append of a scan per
@@ -231,10 +231,14 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 		}
 	})
 	tree.CheckRole, tree.CheckRoleSet = viewCheckRole(in.chain)
+	var left partitionSet
+	if ps.EnablePartitionPruning {
+		left = prunePartitions(cat, nil, root, splitAnd(pred), pruneInPlanner)
+	}
 	var nodes []Node
 	n := 0
 	for _, leaf := range all {
-		if partitionExcluded(cat, root, leaf, pred, nil) {
+		if !left.has(leaf) {
 			continue
 		}
 		n++
@@ -413,167 +417,10 @@ func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 	return out
 }
 
-// partitionExcluded reports whether pred, in root's coordinates, holds for no
-// row of leaf (the part of partprune.c that compares keys with constants). It
-// says no when in doubt. param, if not nil, is the text of a parameter.
-func partitionExcluded(cat catalog.Catalog, root, leaf *catalog.Table, pred Expr, param func(*ParamRef) (string, bool)) bool {
-	im := inMemoryCat(cat)
-	if im == nil || pred == nil || root.PartitionMethod == "" {
-		return false
-	}
-	db := catalog.NamespaceDBOid(root.DBOid)
-	child := leaf
-	for range 64 {
-		parentOID, ok := im.PartitionParentOf(child.OID)
-		if !ok {
-			return false
-		}
-		parent, ok := im.LookupTableByOID(parentOID, db)
-		if !ok {
-			return false
-		}
-		if keyExcluded(im, root, parent, child, pred, param, db) {
-			return true
-		}
-		if parent.OID == root.OID {
-			return false
-		}
-		child = parent
-	}
-	return false
-}
-
 func isIntegerType(t catalog.Type) bool {
 	switch strings.ToLower(t.Name) {
 	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint":
 		return !t.IsArray
 	}
 	return false
-}
-
-func keyExcluded(im *catalog.InMemory, root, parent, child *catalog.Table, pred Expr, param func(*ParamRef) (string, bool), db uint32) bool {
-	if len(parent.PartitionKey) != 1 || len(parent.PartitionKeyExprs) > 0 && parent.PartitionKeyExprs[0] != nil || parent.PartitionMethod == "HASH" {
-		return false
-	}
-	key := slices.IndexFunc(root.Columns, func(c catalog.Column) bool { return !c.Dropped && strings.EqualFold(c.Name, parent.PartitionKey[0]) })
-	desc := describePartitions(im, parent)
-	if key < 0 || desc == nil {
-		return false
-	}
-	at := desc.Index(child.OID)
-	if at < 0 || desc.Spec(at) == nil {
-		return false
-	}
-	bound := desc.Spec(at)
-	integer := false
-	if t := root.Columns[key].Type; isIntegerType(t) {
-		integer = true
-	} else if !strings.EqualFold(t.Name, "text") {
-		return false
-	}
-	// value is the key of a constant, as routing writes it.
-	value := func(e Expr) (string, bool) {
-		switch c := e.(type) {
-		case *ParamRef:
-			if param == nil || integer && !isIntegerType(c.Type) || !integer && !strings.EqualFold(c.Type.Name, "text") {
-				return "", false
-			}
-			return param(c)
-		case *IntegerConst:
-			return strconv.FormatInt(c.Value, 10), integer
-		case *StringConst:
-			return c.Value, !integer
-		}
-		return "", false
-	}
-	isKey := func(e Expr) bool {
-		c, ok := e.(*ColumnRef)
-		return ok && c.Index == key
-	}
-	// other reports that a row with this key is not in child.
-	other := func(v string) bool {
-		val, err := desc.Key.Cols[0].Input(nil, v)
-		if err != nil {
-			return false
-		}
-		in, err := desc.Accepts(nil, at, []partition.Value{val})
-		return !in && err == nil
-	}
-	// compared reports that no key of child is <op> v.
-	compared := func(op parser.OpCode, v string) bool {
-		if op == parser.OpEq {
-			return other(v)
-		}
-		c, err := strconv.ParseInt(v, 10, 64)
-		if !integer || err != nil || bound.Default {
-			return false
-		}
-		holds := func(k int64) bool {
-			switch op {
-			case parser.OpLt:
-				return k < c
-			case parser.OpLe:
-				return k <= c
-			case parser.OpGt:
-				return k > c
-			case parser.OpGe:
-				return k >= c
-			case parser.OpNe:
-				return k != c
-			}
-			return true
-		}
-		if parent.PartitionMethod == "LIST" {
-			for _, k := range bound.Values {
-				// No comparison holds for NULL.
-				if k.Kind != partition.Null && holds(k.Int) {
-					return false
-				}
-			}
-			return true
-		}
-		switch op {
-		case parser.OpLt, parser.OpLe:
-			return bound.Lower[0].Kind == partition.Finite && !holds(bound.Lower[0].Int)
-		case parser.OpGt, parser.OpGe:
-			return bound.Upper[0].Kind == partition.Finite && !holds(bound.Upper[0].Int-1)
-		}
-		return false
-	}
-	flip := map[parser.OpCode]parser.OpCode{parser.OpLt: parser.OpGt, parser.OpLe: parser.OpGe, parser.OpGt: parser.OpLt, parser.OpGe: parser.OpLe}
-	var never func(e Expr) bool
-	never = func(e Expr) bool {
-		switch x := e.(type) {
-		case *BinaryOp:
-			switch x.Op {
-			case parser.OpAnd:
-				return never(x.Left) || never(x.Right)
-			case parser.OpOr:
-				return never(x.Left) && never(x.Right)
-			case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-				if v, ok := value(x.Right); ok && isKey(x.Left) {
-					return compared(x.Op, v)
-				}
-				if v, ok := value(x.Left); ok && isKey(x.Right) {
-					op := x.Op
-					if f, ok := flip[op]; ok {
-						op = f
-					}
-					return compared(op, v)
-				}
-			}
-		case *InExpr:
-			if x.Negated || x.NotEqualAny || x.AnyOp != 0 || x.AllOp || x.Quantified || x.Plan != nil || !isKey(x.Operand) || len(x.List) == 0 {
-				return false
-			}
-			for _, e := range x.List {
-				if v, ok := value(e); !ok || !other(v) {
-					return false
-				}
-			}
-			return true
-		}
-		return false
-	}
-	return never(pred)
 }

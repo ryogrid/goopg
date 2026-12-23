@@ -6,8 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/goopg/goopg/internal/utils/adt/array"
-	"github.com/goopg/goopg/internal/utils/misc"
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // Range type input, output and the range constructor functions.
@@ -352,16 +351,10 @@ func rangeMakeText(info builtinRangeType, lower, upper rangeBound, empty bool, p
 
 	var lbText, ubText string
 	if rangeHasLbound(flags) {
-		var err error
-		if lbText, err = rangeBoundOut(lower.val, pos, ctx); err != nil {
-			return "", err
-		}
+		lbText = fieldText(ctx, catalog.Type{Name: info.subtype}, lower.val)
 	}
 	if rangeHasUbound(flags) {
-		var err error
-		if ubText, err = rangeBoundOut(upper.val, pos, ctx); err != nil {
-			return "", err
-		}
+		ubText = fieldText(ctx, catalog.Type{Name: info.subtype}, upper.val)
 	}
 	return rangeDeparse(flags, lbText, ubText), nil
 }
@@ -458,28 +451,6 @@ func rangeBoundStep(kind rangeCanonicalKind, d Datum, pos int) (Datum, error) {
 // `invalid input syntax for type integer: "a"` in PG, not a range error.
 func rangeBoundIn(info builtinRangeType, s string, pos int, ctx *Context) (Datum, error) {
 	return evalCast(NewStringDatum(s), info.subtype, pos, ctx)
-}
-
-// rangeBoundOut runs the subtype's output function over one bound value.
-// `::text` is goopg's spelling of "the type's output function".
-func rangeBoundOut(d Datum, pos int, ctx *Context) (string, error) {
-	out, err := evalCast(d, "text", pos, ctx)
-	if err != nil {
-		return "", err
-	}
-	if out.IsNull() {
-		return "", nil
-	}
-	// evalCast's "text" arm converts the kinds that need a session GUC to
-	// render (KindTime needs DateStyle/TimeZone, KindBytes needs
-	// bytea_output) and returns every OTHER kind unchanged — KindNumeric and
-	// KindInterval come back as themselves, not as a string. Datum.Format is
-	// the renderer for those, so take it whenever the cast did not actually
-	// produce a string; calling StringValue on a KindNumeric yields "".
-	if s, ok := datumAsString(out); ok {
-		return s, nil
-	}
-	return out.Format(), nil
 }
 
 // rangeIn is range_in (rangetypes.c:90): parse, run the subtype's input
@@ -588,51 +559,4 @@ func evalRangeConstructor(name string, args []Datum, pos int, ctx *Context) (Dat
 		return Datum{}, err
 	}
 	return NewStringDatum(text), nil
-}
-
-// restyleRangeText re-renders a stored tstzrange / tsrange / daterange text
-// under the session output style: each finite bound goes back through its
-// subtype's output (timestamptz_out in the session TimeZone and DateStyle,
-// timestamp_out / date_out in the DateStyle) and the range is deparsed again
-// (range_out). Text that does not parse, and infinite or absent bounds, are
-// kept as stored. M0149-0046e.
-func restyleRangeText(rangeType, s string, st array.OutputStyle) string {
-	flags, lb, ub, err := rangeParse(s, 0)
-	if err != nil || flags&rangeFlagEmpty != 0 {
-		return s
-	}
-	subtype := builtinRangeTypes[rangeType].subtype
-	out := func(b string) (string, bool) {
-		switch strings.ToLower(strings.TrimSpace(b)) {
-		case "infinity", "-infinity":
-			return b, true
-		}
-		d, err := evalCast(NewStringDatum(b), subtype, 0, nil)
-		if err != nil || d.IsNull() || d.Kind != KindTime {
-			return b, false
-		}
-		switch rangeType {
-		case "tstzrange":
-			return misc.FormatTimestampTZ(d.TimeValue(), st.Style, st.Order, st.Zone), true
-		case "tsrange":
-			return misc.FormatTimestamp(d.TimeValue(), st.Style, st.Order), true
-		default:
-			return misc.FormatDate(d.TimeValue(), st.Style, st.Order), true
-		}
-	}
-	if rangeHasLbound(flags) {
-		v, ok := out(lb)
-		if !ok {
-			return s
-		}
-		lb = v
-	}
-	if rangeHasUbound(flags) {
-		v, ok := out(ub)
-		if !ok {
-			return s
-		}
-		ub = v
-	}
-	return rangeDeparse(flags, lb, ub)
 }

@@ -790,6 +790,11 @@ type CastExpr struct {
 func (e *CastExpr) Pos() int { return e.pos }
 func (*CastExpr) exprNode()  {}
 
+// NewCastExpr is a cast that the executor makes itself.
+func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastExpr {
+	return &CastExpr{pos: pos, Operand: operand, TargetType: targetType, Explicit: explicit}
+}
+
 // NewCastExprFromParser builds the resolved CastExpr for a parser-level cast
 // whose operand has already been lowered by a caller OUTSIDE this package —
 // today PL/pgSQL expression lowering in executor/plpgsql_runtime.go, which
@@ -872,6 +877,8 @@ type FuncCall struct {
 	Operator string
 	// Op is set when Operator was made by CREATE OPERATOR.
 	Op *OperatorCall
+	// Math is the overload of a mathematical function (resolveMathCall).
+	Math *MathFunction
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.
@@ -879,6 +886,19 @@ type FuncCall struct {
 	// ArgWidth is the resolved overload width for width-sensitive builtins
 	// such as to_hex; empty means default int4.
 	ArgWidth string
+	// RoutineOID is the function of the user that parse analysis chose; 0 for
+	// what the executor dispatches by name. ResultOID is its result type, and
+	// Types its types in this call if it is polymorphic.
+	RoutineOID uint32
+	ResultOID  uint32
+	Types      *RoutineTypes
+}
+
+// withArgs returns the same call of other arguments.
+func (x *FuncCall) withArgs(args []Expr) *FuncCall {
+	out := *x
+	out.Args = args
+	return &out
 }
 
 func (e *FuncCall) Pos() int { return e.pos }
@@ -3611,6 +3631,8 @@ func (n *Checkpoint) Output() Schema { return nil }
 type Call struct {
 	pos  int
 	Stmt *parser.CallStmt
+	// Func has a value for every parameter, in order.
+	Func *FuncCall
 }
 
 func (n *Call) Pos() int       { return n.pos }
@@ -3775,6 +3797,15 @@ type SetOp struct {
 	// this appendrel to the RTID expand_partitioned_rtentry gives it, for a
 	// nested Merge Append that names it (M0148-0001c3a8c).
 	subpartRTIDs map[uint32]int32
+	// partitioned is what this chain scans if that is a partitioned table.
+	partitioned *partitionedRel
+	// Prune is set on the top link if members can be left out at run time.
+	Prune *PartitionPrune
+	// SubplansRemoved is, in the plan that EXPLAIN shows, the number of members
+	// that pruning has removed from the links up to here. removed are the sides
+	// of this one.
+	SubplansRemoved int
+	removed         [2]bool
 	// SubpartitionMerge marks the Merge Append of a sub-partitioned member
 	// under its parent's ordered Append. Its RTID names the intermediate
 	// partition (apprelids), but its Sort Key deparses through its first

@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/adt/fixedgeo"
@@ -450,68 +449,23 @@ func array4ByteVarlenaBytes(body []byte) []byte {
 // decodeArrayValuePG inverts encodeArrayValuePG: it reads the ArrayType varlena
 // at the head of data and renders the canonical PG array text "{e1,e2,...}",
 // returning it as a KindString datum plus the number of bytes consumed.
-// arrayOutputStyle reads the two session GUCs an array element's output
-// function consults (upstream: array_out → the ELEMENT type's typoutput, so
-// `date_out`/`timestamp_out` see DateStyle and `timestamptz_out` sees both
-// DateStyle and TimeZone). Same GUC spellings and same boot-default fallbacks
-// as RunCopyTo's pair (internal/executor/copy.go), which is its sibling: a
-// COPY … TO and a SELECT of the same array column must print the same text.
+// arrayOutputStyle names the roles in an aclitem, which is text inside the
+// server. Nothing else in a tuple depends on the session.
 func arrayOutputStyle(ctx *Context) array.OutputStyle {
-	st := array.DefaultOutputStyle()
-	// Reg* element renderer, bound FIRST so a catalog-carrying ctx gets it even
-	// when the style GUCs are unreadable (nil GetSetting): an array of
-	// regclass/regtype/… is flattened to text at heap-decode time, so the
-	// OID→name renderer must be bound here, where the session catalog +
-	// search-path qualify + connection dbOid reach. It is the SAME renderer
-	// the scalar SELECT/COPY paths use, which is what keeps the array and
-	// scalar forms byte-identical — and SELECT and COPY TO (both consume the
-	// decoded text) agreeing with each other.
-	st.RegOut = arrayRegOutRenderer(ctx)
-	if ctx == nil || ctx.GetSetting == nil {
-		return st
-	}
-	if v, ok := ctx.GetSetting("datestyle"); ok {
-		st.Style, st.Order = misc.ParseDateStyleValue(v)
-	}
-	if v, ok := ctx.GetSetting("timezone"); ok {
-		st.Zone = v
-	}
-	if v, ok := ctx.GetSetting("bytea_output"); ok {
-		st.ByteaMode = v
-	}
-	return st
+	return array.OutputStyle{RegAsOID: true, RegOut: arrayRegOutRenderer(ctx)}
 }
 
-// arrayRegOutRenderer closes the executor's RegOut over the session catalog,
-// the search-path qualify rule COPY TO uses (!RegObjectSchemaVisible — the
-// sibling of the server package's publicSchemaVisible) and the connection's
-// dbOid (the 75th-slice per-DB scoping). Nil when no catalog is reachable
-// (pure-codec/pgoutput callers) — pgarray then falls back to "-"/numeric.
 func arrayRegOutRenderer(ctx *Context) func(typeName string, oid uint32) string {
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
-	qualify := !RegObjectSchemaVisible(ctx, "public")
-	connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	return func(typeName string, oid uint32) string {
-		return RegOut(typeName, oid, ctx.Catalog, qualify, connDBOid)
-	}
+	return func(typeName string, oid uint32) string { return RegOutSession(ctx, typeName, oid) }
 }
 
-// colsHaveArray reports whether any column is an array, so a scan pays the GUC
-// lookup only for the relations that can actually render one.
+// colsHaveArray reports whether a scan needs arrayOutputStyle.
 func colsHaveArray(cols []catalog.Column) bool {
 	for i := range cols {
-		// A scalar aclitem column renders its role OIDs through the same
-		// session renderer (st.RegOut) the array elements use. M0149-0001k2.
-		if cols[i].Type.IsArray || strings.EqualFold(cols[i].Type.Name, "aclitem") {
-			return true
-		}
-		// A date-time range column renders its bounds under the session
-		// DateStyle / TimeZone at decode time (restyleRangeText,
-		// M0149-0046e).
-		switch strings.ToLower(cols[i].Type.Name) {
-		case "tstzrange", "tsrange", "daterange":
+		if strings.EqualFold(cols[i].Type.Name, "aclitem") {
 			return true
 		}
 	}
@@ -522,13 +476,7 @@ func decodeArrayValuePG(t catalog.Type, data []byte) (Datum, int, error) {
 	return decodeArrayValuePGStyled(t, data, array.DefaultOutputStyle())
 }
 
-// decodeArrayValuePGStyled is decodeArrayValuePG under an explicit session
-// output style. goopg renders an array to its "{…}" text at DECODE time, while
-// upstream renders it at OUTPUT time via array_out, so the session's
-// DateStyle/TimeZone — which a date/timestamp/timestamptz element's output
-// function reads — has to be carried down here. Decode sites with no session
-// (catalog reload, VACUUM, ANALYZE, DDL rescans) keep passing the default; see
-// pgarray.OutputStyle. M0119-0006.
+// decodeArrayValuePGStyled is decodeArrayValuePG with the names of roles.
 func decodeArrayValuePGStyled(t catalog.Type, data []byte, st array.OutputStyle) (Datum, int, error) {
 	payload, consumed, err := decodePhysicalPGVarlena(data)
 	if err != nil {

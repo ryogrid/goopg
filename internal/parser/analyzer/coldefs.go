@@ -61,16 +61,14 @@ const (
 )
 
 // functionResultClass is get_expr_result_type for a function in FROM.
-func functionResultClass(cat catalog.Catalog, tf *parser.TableFuncRef) functionResult {
+func functionResultClass(cat catalog.Catalog, schema string, tf *parser.TableFuncRef) functionResult {
 	if IsRecordFunction(tf.Name) {
 		return resultRecord
 	}
-	if cat != nil && userFuncColumns(cat, tf, "", nil) != nil {
-		rs, name := cat.Routines(), parser.ObjectName{Name: tf.Name}
-		r, _ := rs.SelectByArity(name, len(tf.Args))
-		if r == nil {
-			r = rs.LookupByName(name)[0]
-		}
+	if cat == nil {
+		return resultScalar
+	}
+	if r := rangeRoutine(cat, schema, tf); r != nil {
 		outs := 0
 		for _, m := range r.ArgModes {
 			if m == "o" || m == "b" {
@@ -104,14 +102,15 @@ func checkColumnDefinitions(cat catalog.Catalog, rv parser.RangeVar) error {
 	if tf == nil || rv.OfTarget {
 		return nil
 	}
-	fns := tf.RowsFuncs
+	fns, schema := tf.RowsFuncs, ""
 	if len(fns) == 0 {
-		fns = []parser.RowsFromEntry{{Name: tf.Name, Args: tf.Args}}
+		schema = rv.Schema
+		fns = []parser.RowsFromEntry{{Name: tf.Name, Args: tf.Args, ArgNames: tf.ArgNames, Variadic: tf.Variadic}}
 	}
 	single := &parser.TableFuncRef{}
 	check := func(pos int, f parser.RowsFromEntry) error {
-		*single = parser.TableFuncRef{Name: f.Name, Args: f.Args}
-		class := functionResultClass(cat, single)
+		*single = parser.TableFuncRef{Name: f.Name, Args: f.Args, ArgNames: f.ArgNames, Variadic: f.Variadic}
+		class := functionResultClass(cat, schema, single)
 		if len(f.ColDefs) == 0 {
 			if class == resultRecord {
 				return analyzeError(pos, "42601", "a column definition list is required for functions returning \"record\"")

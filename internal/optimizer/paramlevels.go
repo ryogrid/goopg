@@ -80,6 +80,11 @@ type planRewriter struct {
 	// leaveCTE is asked about each CTE scan, whose plan all references to the
 	// CTE share: true leaves it alone.
 	leaveCTE func(n *CTEScan, depth int) bool
+	// node1, if set, replaces a node whose children are done.
+	node1 func(n Node) Node
+	// flat takes the plans of sublinks for plans of the same level, so that what
+	// two levels share stays shared.
+	flat   bool
 	seen     map[levelKey]any
 	failed   bool
 }
@@ -98,6 +103,9 @@ func (r *planRewriter) node(n Node, depth int) Node {
 	}
 	if cte, ok := n.(*CTEScan); ok && r.leaveCTE != nil && r.leaveCTE(cte, depth) {
 		return n
+	}
+	if r.flat {
+		depth = 0
 	}
 	key := levelKey{n, depth}
 	if out, ok := r.seen[key]; ok {
@@ -130,6 +138,9 @@ func (r *planRewriter) node(n Node, depth int) Node {
 	out := n
 	if changed {
 		out = cp.Interface().(Node)
+	}
+	if r.node1 != nil {
+		out = r.node1(out)
 	}
 	r.seen[key] = out
 	return out
@@ -212,6 +223,9 @@ func (r *planRewriter) value(f reflect.Value, depth int) bool {
 func (r *planRewriter) expr(e Expr, depth int) Expr {
 	if e == nil {
 		return nil
+	}
+	if r.flat {
+		depth = 0
 	}
 	key := levelKey{e, depth}
 	if out, ok := r.seen[key]; ok {

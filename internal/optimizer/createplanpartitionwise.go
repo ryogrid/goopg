@@ -72,6 +72,17 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 	}
 	if so, ok := root.(*SetOp); ok {
 		so.PartitionwiseParents = p.pwParents
+		if len(p.pwParents) == 1 {
+			so.partitioned = p.pwParents[0].partitioned
+		}
+	} else if top, ok := root.(*Project); ok {
+		// One pair of partitions. The search boundary only takes a projection
+		// of plain columns, which the filled tableoids are not.
+		pass := &Project{Child: top, Targets: make([]Expr, len(top.schema)), schema: top.schema}
+		for i, c := range top.schema {
+			pass.Targets[i] = &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+		}
+		root = pass
 	}
 	return root, lay
 }

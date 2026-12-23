@@ -1829,20 +1829,9 @@ func exprListHasVolatileBuiltin(es []Expr, cat catalog.Catalog) bool {
 				volatile = true
 				return
 			}
-			if cat == nil {
-				return
-			}
-			if rs := cat.Routines(); rs != nil {
-				for _, r := range rs.LookupByName(parser.ObjectName{Name: name}) {
-					// Any overload volatile (or unmarked — the
-					// registry default, which PG treats as
-					// VOLATILE) taints the name, same as
-					// subPlanExprVolatile.
-					if r.Volatile == "v" || r.Volatile == "" {
-						volatile = true
-						return
-					}
-				}
+			// Unmarked is the registry's default, VOLATILE.
+			if r := f.Routine(cat); r != nil && (r.Volatile == "v" || r.Volatile == "") {
+				volatile = true
 			}
 		})
 		if volatile {

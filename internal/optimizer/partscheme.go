@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -37,6 +38,8 @@ type partScheme struct {
 	// parts are the partitions in PartitionDesc order, one per appendrel
 	// member in member order.
 	parts []*catalog.Table
+	// all are the partitions before pruning (nparts, where parts is live_parts).
+	all []*catalog.Table
 	// keyPos are the partition key columns' positions in the appendrel's
 	// output (the parent's columns, then tableoid); -1 for an expression key.
 	keyPos []int
@@ -50,9 +53,9 @@ type partScheme struct {
 }
 
 // newPartScheme builds the scheme for parent expanded into leaves (already in
-// PartitionDesc order), or nil when the table is outside today's scope.
-func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves []*catalog.Table) *partScheme {
-	if parent == nil || !partitionsSound(desc) || len(parent.PartitionKey) == 0 || len(leaves) < 2 {
+// PartitionDesc order), of all of its partitions, or nil when the table is outside today's scope.
+func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves, all []*catalog.Table) *partScheme {
+	if parent == nil || !partitionsSound(desc) || len(parent.PartitionKey) == 0 || len(all) < 2 {
 		return nil
 	}
 	exprKey := false
@@ -61,7 +64,7 @@ func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves []*catalo
 			exprKey = true
 		}
 	}
-	for _, l := range leaves {
+	for _, l := range all {
 		if l.PartitionParentOID != parent.OID {
 			return nil
 		}
@@ -82,7 +85,7 @@ func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves []*catalo
 			return nil
 		}
 	}
-	return &partScheme{parent: parent, desc: desc, parts: leaves, keyPos: keyPos, exprKey: exprKey}
+	return &partScheme{parent: parent, desc: desc, parts: leaves, all: all, keyPos: keyPos, exprKey: exprKey}
 }
 
 // keyType is the i-th partition key column's type.
@@ -126,11 +129,26 @@ func sliceAt(s []string, i int) string {
 // in PartitionDesc order, the same bound — so partition i of one side can
 // only hold rows that join with partition i of the other.
 func partitionBoundsEqual(a, b *partScheme) bool {
-	if !samePartitionScheme(a, b) || len(a.parts) != len(b.parts) {
+	if !samePartitionScheme(a, b) || len(a.all) != len(b.all) {
 		return false
 	}
-	same, err := partition.SameBounds(nil, a.desc, a.parts, b.desc, b.parts)
+	same, err := partition.SameBounds(nil, a.desc, a.all, b.desc, b.all)
 	return same && err == nil
+}
+
+// livePairs are the places in a.parts and b.parts of the partitions that
+// pruning left on both sides; an inner join with a pruned one has no rows.
+func livePairs(a, b *partScheme) [][2]int {
+	place := func(ps *partScheme, part *catalog.Table) int {
+		return slices.IndexFunc(ps.parts, func(p *catalog.Table) bool { return p.OID == part.OID })
+	}
+	var pairs [][2]int
+	for i := range a.all {
+		if x, y := place(a, a.all[i]), place(b, b.all[i]); x >= 0 && y >= 0 {
+			pairs = append(pairs, [2]int{x, y})
+		}
+	}
+	return pairs
 }
 
 // partkeyEquiJoined is have_partkey_equi_join (joinrels.c): every partition

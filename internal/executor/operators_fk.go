@@ -9,6 +9,7 @@ package executor
 // queued in BasicSession.deferredFKChecks and run by execCommit.
 
 import (
+	"cmp"
 	"errors"
 	"context"
 	"fmt"
@@ -320,13 +321,13 @@ func assertParentExists(ctx *Context, fkOwnerTbl *catalog.Table, reportTbl *cata
 		if reportTbl != nil {
 			reportName = reportTbl.Name
 		}
-		return &ExecError{
+		return (&ExecError{
 			Code: "23503",
 			Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q",
 				reportName, fkConstraintName(fkOwnerTbl, fk)),
 			Detail: fmt.Sprintf("Key (%s)=(%s) is not present in table %q.",
 				strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, fkOwnerTbl, fk.Columns, vals), parentTbl.Name),
-		}
+		}).aboutConstraint(cmp.Or(reportTbl, fkOwnerTbl), fkConstraintName(fkOwnerTbl, fk))
 	}
 	return nil
 }
@@ -355,6 +356,42 @@ func fkConstraintName(childTbl *catalog.Table, fk catalog.ForeignKey) string {
 		col = fk.Columns[0]
 	}
 	return fmt.Sprintf("%s_%s_fkey", tbl, col)
+}
+
+// checkFkeyPermissions requires REFERENCES on the referenced table or on each
+// of its key columns.
+func checkFkeyPermissions(ctx *Context, fk catalog.ForeignKey) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || ctx.NonSuperuserRole == "" {
+		return nil
+	}
+	ref := im.ReferencedTable(&fk, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if ref == nil {
+		return nil
+	}
+	role, want := currentRoleOID(im, ctx), []privWant{{letter: 'x'}}
+	obj := relationACLObject(im, ref, ref.OID)
+	if aclAnyHeld(im, role, obj, want) {
+		return nil
+	}
+	cols := fk.RefColumns
+	if len(cols) == 0 {
+		for _, idx := range im.IndexesOnTable(ref, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			if idx.Primary {
+				cols = idx.Columns
+			}
+		}
+	}
+	for _, name := range cols {
+		i := slices.IndexFunc(ref.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, name) })
+		if i < 0 || !aclAnyHeld(im, role, columnACLObject(im, obj, ref.OID, int16(ref.Columns[i].Ordinal+1)), want) {
+			return permissionDeniedFor("table", ref.Name)
+		}
+	}
+	if len(cols) > 0 {
+		return nil
+	}
+	return permissionDeniedFor("table", ref.Name)
 }
 
 // checkReferencedIndex refuses a foreign key whose referenced columns have no
@@ -618,13 +655,13 @@ func detachPartitionFKRefCheck(ctx *Context, parentTbl, childTbl *catalog.Table)
 			if suffix > 0 {
 				cname = fmt.Sprintf("%s_%d", cname, suffix)
 			}
-			return &ExecError{
+			return (&ExecError{
 				Code: "23503",
 				Message: fmt.Sprintf("removing partition %q violates foreign key constraint %q",
 					childTbl.Name, cname),
 				Detail: fmt.Sprintf("Key (%s)=(%s) is still referenced from table %q.",
 					strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, fkTbl, fk.Columns, violating), fkTbl.Name),
-			}
+			}).aboutConstraint(fkTbl, cname)
 		}
 	}
 	return nil
@@ -1268,6 +1305,19 @@ func datumEquals(a, b Datum) bool {
 	return a.Format() == b.Format()
 }
 
+// rowValueTypeName is the type to give a value of a column in SQL text made for
+// its row. A char(n) is bpchar there: char alone is char(1), which cuts it.
+func rowValueTypeName(t catalog.Type) string {
+	name := t.Name
+	if len(t.Args) > 0 && (name == "char" || name == "character") {
+		name = "bpchar"
+	}
+	if t.IsArray {
+		name += "[]"
+	}
+	return name
+}
+
 // checkConstraints evaluates all CHECK constraints on tbl for the given row.
 // Returns SQLSTATE 23514 (check_violation) if any constraint fails. M0097-0014.
 func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
@@ -1314,12 +1364,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 		colVals := make([]string, len(tbl.Columns))
 		params := make([]Datum, 0, len(tbl.Columns))
 		for i, col := range tbl.Columns {
-			// An array column carries its ELEMENT name in Type.Name plus
-			// IsArray, so the cast has to re-add the "[]".
-			typeName := col.Type.Name
-			if col.Type.IsArray {
-				typeName += "[]"
-			}
+			typeName := rowValueTypeName(col.Type)
 			if i < len(row) && !row[i].IsNull() {
 				params = append(params, row[i])
 				colVals[i] = fmt.Sprintf("$%d::%s", len(params), typeName)
@@ -1412,11 +1457,11 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 			if name != "" {
 				msg = fmt.Sprintf("new row for relation %q violates check constraint %q", tbl.Name, name)
 			}
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23514",
 				Message: msg,
 				Detail:  formatRowForDetail(ctx, tbl.Columns, row),
-			}
+			}).aboutConstraint(tbl, name)
 		}
 	}
 	return nil
@@ -1435,25 +1480,20 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
+	types, err := domainColumns(ctx, cols)
+	if err != nil {
+		return err
 	}
-	for i := range cols {
-		if cols[i].DeclaredTypeName == "" || cols[i].Dropped || i >= len(row) {
+	for _, dc := range types {
+		if dc.col >= len(row) {
 			continue
 		}
-		c, err := domainCheckerFor(ctx, im, cols[i].DeclaredTypeName)
-		if err != nil {
-			return err
-		}
-		if c == nil {
-			continue
-		}
-		if cols[i].Type.IsArray && im.IsArrayOfDomain(cols[i].Type, c.domain, ctx.CurrentDatabaseOid) {
-			err = c.checkElements(ctx, cols[i].Type, row[i])
-		} else {
-			err = c.check(ctx, row[i])
+		v := row[dc.col]
+		switch {
+		case dc.domain != nil:
+			err = dc.domain.check(ctx, v)
+		case !v.IsNull():
+			_, err = typedFieldInput(ctx, dc.typ, string(v.AppendValueText(nil)), 0)
 		}
 		if err != nil {
 			return err
@@ -1477,11 +1517,11 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row) error {
 	for i, col := range cols {
 		if col.NotNull && i < len(row) && row[i].IsNull() {
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23502",
 				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, tbl.Name),
 				Detail:  formatRowForDetail(ctx, cols, row),
-			}
+			}).aboutColumn(tbl, col.Name)
 		}
 	}
 	if len(tbl.CheckConstraints) > 0 {

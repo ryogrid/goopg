@@ -179,7 +179,7 @@ func TestAnalyzeWindowFunctionUnsupportedRejected(t *testing.T) {
 	// case is now a genuine non-aggregate, non-window scalar function.
 	expectAnalyzeCode(t, cat,
 		"SELECT abs(aid) OVER () FROM pgbench_accounts",
-		"0A000")
+		"42809")
 }
 
 // TestAnalyzeSRFInLimitOffsetRejected pins M0134-0180 (tsrf.sql): PG rejects

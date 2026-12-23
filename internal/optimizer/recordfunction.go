@@ -78,22 +78,6 @@ func functionArgContext(lateralCtx *resolveContext, cat catalog.Catalog) *resolv
 	return lateralCtx
 }
 
-func argumentTypeNames(args []parser.Expr, lateralCtx *resolveContext, cat catalog.Catalog) []string {
-	ctx := functionArgContext(lateralCtx, cat)
-	types := make([]string, len(args))
-	for i, a := range args {
-		types[i] = "unknown"
-		if e, err := resolveExpr(a, ctx); err == nil {
-			if t := exprType(e); t.Name != "" {
-				if _, literal := e.(*StringConst); !literal {
-					types[i] = pgTypeofDisplayName(t)
-				}
-			}
-		}
-	}
-	return types
-}
-
 func undefinedFunction(pos int, name string, types []string) *PlanError {
 	return &PlanError{Pos: pos, Code: "42883",
 		Message: fmt.Sprintf("function %s(%s) does not exist", name, strings.Join(types, ", ")),

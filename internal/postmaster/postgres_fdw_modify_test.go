@@ -44,9 +44,6 @@ var fdwModifyDiffers = differs(map[string][]string{
 		`INSERT INTO t2 VALUES (302, 'x', 1) RETURNING a, (SELECT count(*) FROM loc WHERE loc.a < t2.c + 2)`,
 		`DELETE FROM t2 WHERE a = 302 RETURNING a, (SELECT max(b) FROM loc WHERE loc.a = t2.c)`,
 	},
-	"extra_float_digits has no effect on a column, of local tables too": {
-		`UPDATE types SET dd = '29.02.2020', f8 = 1.0 / 3 WHERE id = 1 RETURNING dd, f8`,
-	},
 	"DELETE on a local table filters what USING reads after the scan": {`DELETE FROM loc USING t2 WHERE t2.a = loc.a AND t2.a = 2`},
 	"a NULL parameter is not made a constant":                         {`EXECUTE upd(110, NULL)`},
 	"refused before the scan starts":                                  {`UPDATE t2 SET a = 1 WHERE CURRENT OF c`},

@@ -17,7 +17,11 @@ package executor
 // (bytea.go:319), the shared KindString→bytea widening helper already used
 // at other bytea operator sites (M0125-0021).
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
 
 func TestStringAggByteaUntypedDelimiter(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
@@ -47,13 +51,8 @@ func TestStringAggByteaUntypedDelimiter(t *testing.T) {
 			if colType != "bytea" {
 				t.Fatalf("planner-advertised column type = %q, want %q", colType, "bytea")
 			}
-			// string_agg(bytea) already returns rendered text (see
-			// TestCopyByteaAcceptsStringAggResult), not a KindBytes datum.
-			if d.Kind != KindString {
-				t.Fatalf("Kind = %d, want KindString (%d)", d.Kind, KindString)
-			}
-			if d.StringValue() != tc.want {
-				t.Errorf("string_agg(bytea, ',') mode=%q = %q, want %q", tc.mode, d.StringValue(), tc.want)
+			if got := byteaText(ctx, d); got != tc.want {
+				t.Errorf("string_agg(bytea, ',') mode=%q = %q, want %q", tc.mode, got, tc.want)
 			}
 		})
 	}
@@ -77,8 +76,8 @@ func TestStringAggByteaTypedDelimiterUnchanged(t *testing.T) {
 		`(values ('\x0102'::bytea),('\xff5c'::bytea),('\x41'::bytea)) v(b)`
 	d, _ := byteaExprResult(t, ctx, sql)
 	const want = `\001\002,\377\\,A`
-	if d.StringValue() != want {
-		t.Errorf("string_agg(bytea, ','::bytea) = %q, want %q", d.StringValue(), want)
+	if byteaText(ctx, d) != want {
+		t.Errorf("string_agg(bytea, ','::bytea) = %q, want %q", byteaText(ctx, d), want)
 	}
 }
 
@@ -102,9 +101,9 @@ func TestStringAggByteaHexEscapeDelimiter(t *testing.T) {
 	d, _ := byteaExprResult(t, ctx, sql)
 	// 0x01 + 0x41('A') + 0x02, hex-rendered.
 	const want = `\x01` + `41` + `02`
-	if d.StringValue() != want {
+	if byteaText(ctx, d) != want {
 		t.Errorf("string_agg(bytea, '\\x41') = %q, want %q (delimiter should be 1 byte 0x41, "+
-			"not the 4 literal chars of the source string)", d.StringValue(), want)
+			"not the 4 literal chars of the source string)", byteaText(ctx, d), want)
 	}
 }
 
@@ -128,8 +127,8 @@ func TestStringAggByteaNullOrInvalidDelimiter(t *testing.T) {
 			`(values ('\x01'::bytea),('\x02'::bytea)) v(b)`
 		d, _ := byteaExprResult(t, ctx, sql)
 		const want = `\x0102`
-		if d.StringValue() != want {
-			t.Errorf("string_agg(bytea, NULL) = %q, want %q", d.StringValue(), want)
+		if byteaText(ctx, d) != want {
+			t.Errorf("string_agg(bytea, NULL) = %q, want %q", byteaText(ctx, d), want)
 		}
 	})
 
@@ -140,8 +139,12 @@ func TestStringAggByteaNullOrInvalidDelimiter(t *testing.T) {
 			`(values ('\x01'::bytea),('\x02'::bytea)) v(b)`
 		d, _ := byteaExprResult(t, ctx, sql)
 		const want = `\x0102`
-		if d.StringValue() != want {
-			t.Errorf("string_agg(bytea, invalid delim) = %q, want %q", d.StringValue(), want)
+		if byteaText(ctx, d) != want {
+			t.Errorf("string_agg(bytea, invalid delim) = %q, want %q", byteaText(ctx, d), want)
 		}
 	})
+}
+
+func byteaText(ctx *Context, d Datum) string {
+	return OutputText(ctx, catalog.Type{Name: "bytea"}, d)
 }

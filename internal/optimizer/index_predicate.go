@@ -45,6 +45,6 @@ func IndexPredicateExpr(idx *catalog.Index) parser.Expr {
 }
 
 // ResolveIndexPredicateOf is ResolveIndexPredicate over IndexPredicateExpr.
-func ResolveIndexPredicateOf(idx *catalog.Index, tbl *catalog.Table) (Expr, error) {
-	return ResolveIndexPredicate(IndexPredicateExpr(idx), tbl)
+func ResolveIndexPredicateOf(cat catalog.Catalog, idx *catalog.Index, tbl *catalog.Table) (Expr, error) {
+	return ResolveIndexPredicate(cat, IndexPredicateExpr(idx), tbl)
 }

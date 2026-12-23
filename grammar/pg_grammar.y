@@ -140,7 +140,7 @@
 %type <b>	opt_verbose_kw opt_nowait
 %type <lrels>	lock_rel_list
 %type <lrel>	lock_rel
-%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item opt_call_named_args call_named_arg_list call_named_arg
+%type <node>	at_constraint at_constr_tail fn_type fn_return fn_attrs fn_attrs1 fn_attr func_arg fn_drop_item
 %type <fargs>	opt_func_args func_arg_list_p
 %type <fitems>	fn_drop_extras
 %type <str>	fn_param_name fn_number fn_lang_name fn_set_values fn_config_name
@@ -160,7 +160,7 @@
 %type <strs>	opt_view_with
 %type <ctt>	ct_tail_list ct_tail_item
 %type <str>	opt_tablespace opt_idx_tablespace check_body opt_ins_alias
-%type <expr>	func_arg_expr
+%type <node>	func_arg_expr func_arg_list opt_func_arg_list
 %type <exprs>	array_expr array_expr_list substr_list overlay_list position_list
 %type <exprs>	trim_list
 %type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
@@ -173,7 +173,6 @@
 %type <node>	trunc_name_list trunc_name
 %type <exprs>	opt_func_call_args
 %type <node>	opt_call_args call_arg_list call_arg
-%type <exprs>	opt_func_arg_list func_arg_list
 %type <rvar>	relation_expr_opt_alias
 %type <qn>	qualified_name
 %type <expr>	a_expr c_expr where_clause having_clause b_expr name_or_call field_select_expr
@@ -1903,13 +1902,13 @@ func_table_expr:
 		qualified_name '(' opt_func_arg_list ')'
 			{
 				ft := splitFuncName($1)
-				ft.ref = newTableFuncRef($1.pos, funcTableName(ft.schema, ft.name), $3, false, nil)
+				ft.ref = tableFuncCall($1.pos, funcTableName(ft.schema, ft.name), $3.(*callArgs), false)
 				$$ = ft
 			}
 	| qualified_name '(' opt_func_arg_list ')' WITH_LA ORDINALITY
 			{
 				ft := splitFuncName($1)
-				ft.ref = newTableFuncRef($1.pos, funcTableName(ft.schema, ft.name), $3, true, nil)
+				ft.ref = tableFuncCall($1.pos, funcTableName(ft.schema, ft.name), $3.(*callArgs), true)
 				$$ = ft
 			}
 	| ROWS FROM '(' row_from_list ')' opt_with_ordinality
@@ -1938,35 +1937,29 @@ row_from_list:
 row_from_entry_one:
 		qualified_name '(' opt_func_arg_list ')'
 			{
-				$$ = RowsFromEntry{pos: $1.pos, Name: rowsFromName($1.parts), Args: $3}
+				$$ = rowsFromCall($1.pos, rowsFromName($1.parts), $3.(*callArgs))
 			}
 	| qualified_name '(' opt_func_arg_list ')' AS '(' column_definitions ')'
 			{
-				$$ = RowsFromEntry{pos: $1.pos, Name: rowsFromName($1.parts), Args: $3, ColDefs: $7}
+				$$ = rowsFromCall($1.pos, rowsFromName($1.parts), $3.(*callArgs))
+				$$.ColDefs = $7
 			}
 
 opt_func_arg_list:
-		/* empty */ { $$ = nil }
+		/* empty */ { $$ = (*callArgs)(nil) }
 	| func_arg_list { $$ = $1 }
 
 /* func_arg_expr — gram.y :16160: a positional argument or a named one
-   (`name => value`, `name := value`). Legacy DROPS the name and keeps the
-   value, as call_arg does for expression-position calls. */
+   (`name => value`, `name := value`), as call_arg. */
 func_arg_expr:
-		a_expr                          { $$ = $1 }
-	| a_expr EQUALS_GREATER a_expr      { $$ = $3 }
-	| a_expr COLON_EQUALS a_expr        { $$ = $3 }
-	| VARIADIC a_expr                   { $$ = $2 } /* legacy keeps the array unflagged on a table function */
+		a_expr                          { $$ = callArg{expr: $1} }
+	| a_expr EQUALS_GREATER a_expr      { $$ = namedArg(yylex, $1, $<p>2, "=>", $3) }
+	| a_expr COLON_EQUALS a_expr        { $$ = namedArg(yylex, $1, $<p>2, ":=", $3) }
+	| VARIADIC func_arg_expr            { $$ = variadicArg(yylex, $<p>1, $2.(callArg)) }
 
 func_arg_list:
-		func_arg_expr
-			{
-				$$ = []Expr{$1}
-			}
-	| func_arg_list ',' func_arg_expr
-			{
-				$$ = append($1, $3)
-			}
+		func_arg_expr                   { $$ = appendTableArg(yylex, nil, $1.(callArg)) }
+	| func_arg_list ',' func_arg_expr   { $$ = appendTableArg(yylex, $1.(*callArgs).more(yylex, $<p>2), $3.(callArg)) }
 
 /* opt_derived_alias — AS alias / bare IDENT / +column list; missing alias
    triggers the synthetic __sq_<pos> fallback (legacy :1427-1432 mirrors
@@ -3348,19 +3341,16 @@ opt_call_args:
 	| call_arg_list                    { $$ = $1 }
 
 call_arg_list:
-		call_arg                       { $$ = appendCallArg(nil, $1.(callArg)) }
-	| call_arg_list ',' call_arg       { $$ = appendCallArg($1.(*callArgs), $3.(callArg)) }
+		call_arg                       { $$ = appendCallArg(yylex, nil, $1.(callArg)) }
+	| call_arg_list ',' call_arg       { $$ = appendCallArg(yylex, $1.(*callArgs).more(yylex, $<p>2), $3.(callArg)) }
 
+/* The name is an a_expr rather than a ColId so that it cannot be ambiguous
+   with the positional alternative; namedArg takes the name out of it. */
 call_arg:
 		a_expr                         { $$ = callArg{expr: $1} }
-	| VARIADIC a_expr                  { $$ = callArg{expr: $2, variadic: true} }
-	/* Named arguments `name => value` / `name := value`. Legacy DROPS the name
-	   and keeps only the value (PostgreSQL maps named arguments positionally
-	   for built-ins; internal/parser/select.go parseFuncCallTail). Written with
-	   an a_expr on the left rather than ColId so it cannot be ambiguous with
-	   the plain-argument alternative above. */
-	| a_expr EQUALS_GREATER a_expr     { $$ = callArg{expr: $3} }
-	| a_expr COLON_EQUALS a_expr       { $$ = callArg{expr: $3} }
+	| VARIADIC call_arg                { $$ = variadicArg(yylex, $<p>1, $2.(callArg)) }
+	| a_expr EQUALS_GREATER a_expr     { $$ = namedArg(yylex, $1, $<p>2, "=>", $3) }
+	| a_expr COLON_EQUALS a_expr       { $$ = namedArg(yylex, $1, $<p>2, ":=", $3) }
 
 /* name_or_call — merged ColumnRef/FuncCall disambiguation: after
    qualified_name, seeing '(' shifts into FuncCall; anything else reduces

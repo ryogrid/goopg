@@ -328,14 +328,7 @@ func partitionSessionText(ctx *Context, typ catalog.Type, text string) (string, 
 	if err != nil {
 		return "", err
 	}
-	setting := func(name, unset string) string {
-		if v, ok := ctx.GetSetting(name); ok && v != "" {
-			return v
-		}
-		return unset
-	}
-	style, order, _ := strings.Cut(setting("datestyle", "ISO, MDY"), ",")
-	return datumToCopyText(typ, d, strings.TrimSpace(style), strings.TrimSpace(order), setting("timezone", "UTC"), setting("bytea_output", "hex"), ctx.Catalog, true)
+	return OutputText(ctx, typ, d), nil
 }
 
 // partitionKeyType is what the catalogs of PostgreSQL say about a column of a

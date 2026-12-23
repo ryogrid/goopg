@@ -44,6 +44,11 @@ func evalRounding(name string, arg optimizer.Expr, v Datum, scale int) (_ Datum,
 		}
 		return floatTextDatum(PGFloatOut(f, 64)), true
 	}
+	return roundNumeric(name, v, scale)
+}
+
+// roundNumeric is numeric_ceil, _floor, _round, _trunc and _sign.
+func roundNumeric(name string, v Datum, scale int) (_ Datum, ok bool) {
 	switch special := numericSpecialOf(v); {
 	case special == numFinite:
 	case name == "sign" && special == numPInf:

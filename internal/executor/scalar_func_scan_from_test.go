@@ -97,8 +97,8 @@ func TestScalarFuncScanFrom_CompositeExpands(t *testing.T) {
 	if len(rows[0]) != 2 {
 		t.Fatalf("got %d columns, want 2 (composite must expand — row=%v)", len(rows[0]), rows[0])
 	}
-	if rows[0][0].StringValue() != "1" || rows[0][1].StringValue() != "2" {
-		t.Errorf("got col0=%v col1=%v, want \"1\", \"2\"", rows[0][0], rows[0][1])
+	if rows[0][0].Int != 1 || rows[0][1].Int != 2 {
+		t.Errorf("got col0=%v col1=%v, want 1, 2", rows[0][0], rows[0][1])
 	}
 }
 

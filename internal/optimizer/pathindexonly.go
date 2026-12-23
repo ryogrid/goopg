@@ -216,7 +216,7 @@ func (s *searchCtx) indexOnlyLeafClauses(cat catalog.Catalog, rel *RelOptInfo, t
 	// PG's hash AM cannot return index tuples (amcanreturn is NULL,
 	// hashhandler in hash.c), so a `USING hash` index never drives an Index
 	// Only Scan (M0146-0060).
-	if idx == nil || idx.DeclaredHash || !partialIndexUsable(tbl, idx, conjuncts) {
+	if idx == nil || idx.DeclaredHash || !partialIndexUsable(cat, tbl, idx, conjuncts) {
 		return nil, false
 	}
 	covered, ok := indexCoversColumns(cat, idx, needed)

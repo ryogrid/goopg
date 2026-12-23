@@ -91,6 +91,11 @@ type Context struct {
 	// calling planner.Plan so that unqualified table names resolve via the
 	// session's search_path. Falls back to Catalog when nil. M0097-0022.
 	PlanCatalog catalog.Catalog
+	// callerPlanCatalog is PlanCatalog of the session while PlanCatalog has the
+	// search path of a function body (Routine.BodyPath).
+	callerPlanCatalog catalog.Catalog
+	aggRoutines       map[aggRoutineKey]*catalog.Routine
+
 	TxnMgr      *transam.Manager
 	Tx          transam.Transaction
 	Snap        transam.Snapshot
@@ -220,6 +225,8 @@ type Context struct {
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker
+	// domainColumns are the columns with such constraints.
+	domainColumns map[columnList][]domainColumn
 
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)
@@ -847,6 +854,12 @@ type Context struct {
 	// so without this hook the two role-DDL paths silently diverge
 	// (root-0021; the recurring sibling-path trap). Set by dispatch.
 	OnRoleDropped func(name string)
+
+	// CompatDDL runs the statements the grammar does not have and the server
+	// layer handles from their text: CREATE / ALTER ROLE, ALTER DATABASE and
+	// CREATE SCHEMA. PL/pgSQL offers it what the parser refuses. handled is
+	// false for any other text.
+	CompatDDL func(c *Context, sql string) (handled bool, err error)
 
 	// OnCommitDDL, when non-nil, notifies the server layer that the COMMIT
 	// transaction pass ran a catalog-changing DDL (an ON COMMIT DROP). The

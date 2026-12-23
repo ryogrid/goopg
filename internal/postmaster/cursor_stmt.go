@@ -124,11 +124,12 @@ func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context,
 			return &extendedQueryResult{CommandTag: fmt.Sprintf("MOVE %d", len(rows))}, nil
 		}
 		res := &extendedQueryResult{Fields: s.cursorFields(cur, ectx.CurrentDatabaseOid), CommandTag: fmt.Sprintf("FETCH %d", len(rows))}
+		out := schemaOutput(ectx, cur.Schema)
 		for _, row := range rows {
 			cells := make([][]byte, len(row))
 			for i, d := range row {
 				if !d.IsNull() {
-					cells[i] = s.cursorCell([]byte{}, d, cur, i, ectx)
+					cells[i] = out.Append([]byte{}, i, d)
 				}
 			}
 			res.Rows = append(res.Rows, cells)
@@ -136,12 +137,4 @@ func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context,
 		return res, nil
 	}
 	return nil, fmt.Errorf("unexpected statement %T", stmt)
-}
-
-// cursorCell appends the output text of column i of a cursor's row.
-func (s *Server) cursorCell(dst []byte, d executor.Datum, cur *cursorEntry, i int, ectx *executor.Context) []byte {
-	if i >= len(cur.Schema) {
-		return d.AppendValueText(dst)
-	}
-	return s.appendSessionCellText(dst, d, cur.Schema[i].Type, ectx)
 }

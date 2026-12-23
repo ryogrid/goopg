@@ -42,6 +42,7 @@ package executor
 
 import (
 	"context"
+	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -160,10 +161,13 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	// Listing the reasoning rather than the assignments keeps this function
 	// from drifting into a second, stale copy of NewContext.
 
+	// ── settings: a copy, as RestoreGUCState gives a worker ──────────────
+	w.GetSetting = workerSettings(leader)
+
 	// ── forbidden: connection callbacks stay nil ─────────────────────────
-	// NewContext() leaves every func field nil, so this is also a no-op by
+	// NewContext() leaves every other func field nil, so this is also a no-op by
 	// construction. Stated explicitly because it is a load-bearing property:
-	// a worker calling GetSetting/SetSetting/CancelBackend/QueueNotify/the
+	// a worker calling SetSetting/CancelBackend/QueueNotify/the
 	// Pg*Rows catalog row sources must panic at the call site, not silently
 	// mutate connection state. The planner refuses such plans (P6); this is
 	// the backstop for when it misses one.
@@ -287,4 +291,33 @@ func NewPortalContext(stmt *Context) *Context {
 	p.NoticesWithDetail = nil
 	p.Warnings = nil
 	return &p
+}
+
+// workerSettingNames are the settings that expressions and the memory limits of
+// operators read.
+var workerSettingNames = [...]string{
+	"datestyle", "timezone", "timezone_abbreviations", "intervalstyle", "extra_float_digits",
+	"bytea_output", "lc_monetary", "lc_numeric", "xmloption", "client_encoding", "search_path",
+	"hash_mem_multiplier", "enable_partition_pruning",
+}
+
+// workerSettings copies them, since the session is not the worker's to read while
+// the leader runs. A name that is not in the copy is unknown to the worker.
+func workerSettings(leader *Context) func(string) (string, bool) {
+	if leader.GetSetting == nil {
+		return nil
+	}
+	values := make(map[string]string, len(workerSettingNames))
+	for _, name := range workerSettingNames {
+		if v, ok := leader.GetSetting(name); ok {
+			values[name] = v
+		}
+	}
+	return func(name string) (string, bool) {
+		v, ok := values[name]
+		if !ok {
+			v, ok = values[strings.ToLower(name)]
+		}
+		return v, ok
+	}
 }

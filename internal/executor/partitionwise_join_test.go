@@ -76,11 +76,17 @@ func TestPartitionwiseJoin(t *testing.T) {
 	}
 	// Slice 4: a child rel is the partition's own scan, so it gets the
 	// partition's index paths — here the parameterised probe a nested loop
-	// binds per partition (PG plans the same probes; PG also prunes the
-	// partitions `t1.a < 10` excludes, which goopg does not yet).
+	// binds per partition.
+	nl := ps
+	nl.EnableHashJoin, nl.EnableMergeJoin = false, false
+	iq := "SELECT t1.a, t1.c, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 260"
+	if got := strings.Join(renderRows(runSQLWith(t, ctx, "EXPLAIN (COSTS OFF) "+iq, nl)), "\n"); !strings.Contains(got, "Index Scan using iprt1_p1_a on prt1_p1 t1_1\n              Index Cond: (a = t2_1.b)") {
+		t.Errorf("%s: no per-partition parameterised index probe:\n%s", iq, got)
+	}
+	// One partition of t1 is left, and so one pair to join.
 	sq := "SELECT t1.a, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.a < 10"
-	if got := strings.Join(renderRows(runSQLWith(t, ctx, "EXPLAIN (COSTS OFF) "+sq, ps)), "\n"); !strings.Contains(got, "Index Scan using iprt2_p1_b on prt2_p1 t2_1\n              Index Cond: (b = t1_1.a)") {
-		t.Errorf("%s: no per-partition parameterised index probe:\n%s", sq, got)
+	if got := strings.Join(renderRows(runSQLWith(t, ctx, "EXPLAIN (COSTS OFF) "+sq, ps)), "\n"); got != "Hash Join\n  Hash Cond: (t2.b = t1.a)\n  ->  Seq Scan on prt2_p1 t2\n  ->  Hash\n        ->  Seq Scan on prt1_p1 t1\n              Filter: (a < 10)" {
+		t.Errorf("%s:\n%s", sq, got)
 	}
 	if got := strings.Join(renderRows(runSQLWith(t, ctx, sq+" ORDER BY 1", ps)), ";"); got != "0|0000;6|0006" {
 		t.Errorf("%s: rows %q, want 0|0000;6|0006 (PG 18.3)", sq, got)

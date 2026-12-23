@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/rexpr"
 )
 
@@ -101,7 +102,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		} else if scope.TypeOID(out.Type) != n.Type() {
 			// goopg would read the value as another type. For some aggregates
 			// (bool_and, percentile_cont) it only declares another one.
-			if _, ok := n.(*rexpr.Aggref); !ok || n.Type() >= rexpr.FirstGenbkiObjectID {
+			if _, ok := n.(*rexpr.Aggref); !ok || n.Type() >= parsefunc.FirstGenbkiObjectID {
 				return -1
 			}
 			out.Type = p.paramType(e, n.Type())

@@ -3,6 +3,7 @@ package executor
 import (
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -91,10 +92,33 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 		return asSlot(sch, make(Row, len(sch))), nil
 	}
 	if len(sch) > 1 && d.Kind == KindString {
-		row := decomposeCompositeText(d.StringValue(), len(sch))
+		row, err := functionResultRow(d.StringValue(), sch, o.ctx)
+		if err != nil {
+			return nil, err
+		}
 		return asSlot(sch, row), nil
 	}
 	return asSlot(sch, Row{d}), nil
+}
+
+// functionResultRow makes the columns of a function in FROM of its composite
+// result, which the function's evaluation returns as text.
+func functionResultRow(s string, sch optimizer.Schema, ctx *Context) (Row, error) {
+	row := decomposeCompositeText(s, len(sch))
+	for i := range row {
+		var err error
+		if row[i], err = CoerceParamToDeclaredType(row[i], typeSpelling(sch[i].Type), ctx); err != nil {
+			return nil, err
+		}
+	}
+	return row, nil
+}
+
+func typeSpelling(t catalog.Type) string {
+	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		return t.Name + "[]"
+	}
+	return t.Name
 }
 
 // decomposeCompositeText splits a PostgreSQL composite literal "(v1,v2,...)"

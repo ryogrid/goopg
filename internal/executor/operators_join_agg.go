@@ -15,6 +15,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor/hashsize"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/mmgr"
@@ -3950,7 +3951,7 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 				sfuncArgs := make([]Datum, 0, 1+len(argSlice))
 				sfuncArgs = append(sfuncArgs, state)
 				sfuncArgs = append(sfuncArgs, argSlice...)
-				newState, serr := executeSFuncCall(ua.SFunc, sfuncArgs, o.ctx)
+				newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
 				if sfuncRaised(serr) {
 					return nil, serr
 				}
@@ -4291,7 +4292,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				st.userState = userAggInitState(ua)
 				st.userStateSet = true
 			}
-			newState, serr := executeSFuncCall(ua.SFunc, []Datum{st.userState}, o.ctx)
+			newState, serr := executeAggFunc(ua, aggTransition, []Datum{st.userState}, o.ctx)
 			if sfuncRaised(serr) {
 				return serr
 			}
@@ -4727,10 +4728,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				return derr
 			}
 			if !dv.IsNull() {
-				delim = formatDatumDateStyle(dv, o.ctx)
+				delim = exprText(o.ctx, call.Arg2, dv)
 			}
 		}
-		sv := formatDatumDateStyle(arg, o.ctx)
+		sv := OutputText(o.ctx, call.InputType, arg)
 		// With the aggregate's own ORDER BY, concatenation must wait for the
 		// sort (M0125-0019) — see the strElems comment on aggRuntime.
 		if sortsAggInput(call) {
@@ -4783,7 +4784,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.arrayShape = shape
 			elemStr = text
 		} else if !isNull {
-			elemStr = formatDatumDateStyle(arg, o.ctx)
+			elemStr = fieldText(o.ctx, call.InputType, arg)
 		}
 		st.arrayElems = append(st.arrayElems, elemStr)
 		st.arrayElemNull = append(st.arrayElemNull, isNull)
@@ -4861,20 +4862,20 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				// For variadic aggregates, bundle all input args into a single array
 				// (the sfunc expects state + VARIADIC anyarray). M0097-0117.
 				var elems []string
-				elems = append(elems, formatDatumDateStyle(arg, o.ctx))
+				elems = append(elems, fieldText(o.ctx, call.InputType, arg))
 				if call.Arg2 != nil {
 					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
 					if a2err != nil {
 						return a2err
 					}
-					elems = append(elems, formatDatumDateStyle(a2, o.ctx))
+					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(call.Arg2), a2))
 				}
 				for _, ea := range call.ExtraArgs {
 					ev, everr := evalExprSlot(ea, slot, o.ctx)
 					if everr != nil {
 						return everr
 					}
-					elems = append(elems, formatDatumDateStyle(ev, o.ctx))
+					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(ea), ev))
 				}
 				sfuncArgs = append(sfuncArgs, NewStringDatum(formatTextArray(elems)))
 			} else {
@@ -4919,7 +4920,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				}
 				st.presortedSeen[k] = struct{}{}
 			}
-			newState, serr := executeSFuncCall(ua.SFunc, sfuncArgs, o.ctx)
+			newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
 			if sfuncRaised(serr) {
 				return serr
 			}
@@ -5718,7 +5719,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				sfuncArgs := make([]Datum, 0, 1+len(argSlice))
 				sfuncArgs = append(sfuncArgs, state)
 				sfuncArgs = append(sfuncArgs, argSlice...)
-				newState, serr := executeSFuncCall(ua.SFunc, sfuncArgs, o.ctx)
+				newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
 				if sfuncRaised(serr) {
 					return NullDatum, serr
 				}
@@ -5729,7 +5730,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 			if ua.FinalFunc == "" {
 				return state, nil
 			}
-			result, ferr := executeSFuncCall(ua.FinalFunc, []Datum{state}, o.ctx)
+			result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
 			if sfuncRaised(ferr) {
 				return NullDatum, ferr
 			}
@@ -5752,7 +5753,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 			return state, nil
 		}
 		// Call the final function.
-		result, ferr := executeSFuncCall(ua.FinalFunc, []Datum{state}, o.ctx)
+		result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
 		if sfuncRaised(ferr) {
 			return NullDatum, ferr
 		}
@@ -5921,13 +5922,8 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			}
 			out = b.String()
 		}
-		// Bytea mode: st.boolResult=true means out holds the RAW concatenated
-		// bytes (accumAgg no longer hex-encodes them early — M0134-0001 S12),
-		// rendered here through the SAME dispatch the scalar cast-to-text and
-		// wire renderers use, so `string_agg` over bytea honors `bytea_output`
-		// exactly like every other bytea-to-text site (Hard-won Rule #2).
-		if st.boolResult {
-			return NewStringDatum(byteaOutMode([]byte(out), byteaOutputModeFromCtx(o.ctx)))
+		if st.boolResult { // string_agg(bytea, bytea)
+			return NewBytesDatum([]byte(out))
 		}
 		return NewStringDatum(out)
 	case "array_agg":
@@ -6453,7 +6449,7 @@ func userAggInitState(ua *catalog.UserAggregate) Datum {
 	return NewStringDatum(ic)
 }
 
-// errSFuncNotFound is executeSFuncCall's "there was no routine to call"
+// errSFuncNotFound is executeAggFunc's "there was no routine to call"
 // outcome. It must stay distinguishable from "a routine ran and raised",
 // because the aggregate paths propagate the two in OPPOSITE directions
 // (M0125-0025): a raise aborts the statement, a missing routine keeps the
@@ -6470,13 +6466,13 @@ func (e *errSFuncNotFound) Unwrap() error { return e.inner }
 
 // sfuncRaised reports whether err came from a user-defined state, final or
 // combine function that WAS found, invoked, and failed — the only
-// executeSFuncCall failure that may reach the client.
+// executeAggFunc failure that may reach the client.
 //
 // PG has no equivalent choice to make: advance_transition_function invokes the
 // transition function through FunctionCallInvoke
 // (postgres/src/backend/executor/nodeAgg.c), so an ereport(ERROR) inside it
 // aborts the statement with the function's own SQLSTATE. goopg needs the
-// distinction only because executeSFuncCall doubles as the lookup for the
+// distinction only because executeAggFunc doubles as the lookup for the
 // built-in state functions it models inline above.
 func sfuncRaised(err error) bool {
 	if err == nil {
@@ -6486,13 +6482,82 @@ func sfuncRaised(err error) bool {
 	return !errors.As(err, &nf)
 }
 
-// executeSFuncCall invokes a named state-transition or final function for a
+// aggFuncKind is one of the functions of an aggregate.
+type aggFuncKind byte
+
+const (
+	aggTransition aggFuncKind = iota
+	aggFinal
+	aggCombine
+)
+
+func (k aggFuncKind) of(ua *catalog.UserAggregate) string {
+	switch k {
+	case aggFinal:
+		return ua.FinalFunc
+	case aggCombine:
+		return ua.CombineFunc
+	}
+	return ua.SFunc
+}
+
+type aggRoutineKey struct {
+	agg  *catalog.UserAggregate
+	kind aggFuncKind
+}
+
+// aggRoutine is the user's function that CREATE AGGREGATE meant
+// (lookup_agg_function), or nil.
+func aggRoutine(ua *catalog.UserAggregate, kind aggFuncKind, nargs int, ctx *Context) *catalog.Routine {
+	key := aggRoutineKey{ua, kind}
+	if r, ok := ctx.aggRoutines[key]; ok {
+		return r
+	}
+	types := []string{ua.SType}
+	switch kind {
+	case aggTransition:
+		types = append(types, ua.ArgTypes...)
+	case aggCombine:
+		types = append(types, ua.SType)
+	}
+	name := parser.ObjectName{Name: kind.of(ua)}
+	if schema, f, ok := strings.Cut(name.Name, "."); ok {
+		name = parser.ObjectName{Schema: schema, Name: f}
+	}
+	var found *catalog.Routine
+	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
+	if len(types) == nargs {
+		args := make([]parsefunc.Arg, nargs)
+		for i, t := range types {
+			args[i].Type = c.TypeOID(catalog.Type{Name: t})
+		}
+		if fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, args); err == nil && fn.ProcInfo != nil {
+			found = c.Routine(fn.OID)
+		}
+	}
+	if rs := routineRegistry(ctx); found == nil && rs != nil {
+		for _, r := range rs.LookupByName(name) {
+			if len(r.ArgTypes) == nargs {
+				found = r
+				break
+			}
+		}
+	}
+	if ctx.aggRoutines == nil {
+		ctx.aggRoutines = map[aggRoutineKey]*catalog.Routine{}
+	}
+	ctx.aggRoutines[key] = found
+	return found
+}
+
+// executeAggFunc invokes the state-transition, final or combine function of a
 // user-defined aggregate.  Built-in SQL/PG functions are handled inline;
 // user-defined SQL functions are executed via executeStoredRoutine.
 //
 // A non-nil error means one of two different things; use sfuncRaised to tell
 // them apart before deciding whether to propagate.
-func executeSFuncCall(funcName string, args []Datum, ctx *Context) (Datum, error) {
+func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, ctx *Context) (Datum, error) {
+	funcName := kind.of(ua)
 	switch strings.ToLower(funcName) {
 	case "int8inc":
 		// int8inc(int8) → int8+1: counts every row
@@ -6584,41 +6649,8 @@ func executeSFuncCall(funcName string, args []Datum, ctx *Context) (Datum, error
 			return NewIntDatum(a), nil
 		}
 	}
-	// Try user-defined routine from the catalog.
-	rs := routineRegistry(ctx)
-	if rs != nil {
-		funcObjName := parser.ObjectName{Name: funcName}
-		candidates := rs.LookupByName(funcObjName)
-		if len(candidates) > 0 {
-			// A routine of this name exists, so the outcome can no longer be
-			// "does not exist": remember the FIRST error raised by a routine
-			// that actually ran and report it if none succeeds (M0125-0025).
-			// Candidates are matched by arity, not signature, so several may be
-			// tried where PG resolves exactly one — keep trying after a failure
-			// so every call that succeeds today still succeeds, and change only
-			// the all-failed outcome, which used to be misreported as 42883.
-			var raised error
-			for _, r := range candidates {
-				if len(r.ArgTypes) == len(args) {
-					result, rerr := executeStoredRoutine(r, args, ctx, 0)
-					if rerr == nil {
-						return result, nil
-					}
-					if raised == nil {
-						raised = rerr
-					}
-				}
-			}
-			// Fallback: try any candidate.
-			result, rerr := executeStoredRoutine(candidates[0], args, ctx, 0)
-			if rerr == nil {
-				return result, nil
-			}
-			if raised == nil {
-				raised = rerr
-			}
-			return NullDatum, raised
-		}
+	if r := aggRoutine(ua, kind, len(args), ctx); r != nil {
+		return executeStoredRoutine(r, args, ctx, 0)
 	}
 	return NullDatum, &errSFuncNotFound{&ExecError{Code: "42883", Message: fmt.Sprintf("aggregate state function %q does not exist", funcName)}}
 }
@@ -6786,7 +6818,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 					if d.IsNull() {
 						result2D[r][c] = "NULL"
 					} else {
-						result2D[r][c] = formatDatumDateStyle(d, ctx)
+						result2D[r][c] = fieldText(ctx, call.WithinGroupKeyType, d)
 					}
 				}
 			}
@@ -6807,7 +6839,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if d.IsNull() {
 					results[i] = "NULL"
 				} else {
-					results[i] = formatDatumDateStyle(d, ctx)
+					results[i] = fieldText(ctx, call.WithinGroupKeyType, d)
 				}
 			}
 			return NewStringDatum(formatTextArray(results))

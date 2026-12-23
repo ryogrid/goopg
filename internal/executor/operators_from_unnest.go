@@ -60,7 +60,7 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 				if pos < len(arr) {
 					elem := arr[pos]
 					if j < len(out) {
-						elem = coerceUnnestElem(elem, out[j].Type.Name)
+						elem = coerceUnnestElem(ctx, elem, out[j].Type.Name)
 					}
 					row[j] = elem
 				} else {
@@ -89,7 +89,7 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 	elems := expandArrayDatum(arrD)
 	o.rows = make([]Row, len(elems))
 	for i, elem := range elems {
-		o.rows[i] = Row{coerceUnnestElem(elem, elemType)}
+		o.rows[i] = Row{coerceUnnestElem(ctx, elem, elemType)}
 	}
 	return nil
 }
@@ -111,8 +111,15 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 // strings are coerced; text-family elements stay strings
 // (both join sides are already strings), and a cast failure falls back to the
 // raw element so a malformed synthetic array never aborts the scan.
-func coerceUnnestElem(d Datum, typeName string) Datum {
-	if d.IsNull() || !unnestElemNeedsTyping(typeName) {
+// Values of the types of elemInput depend on settings in their output.
+func coerceUnnestElem(ctx *Context, d Datum, typeName string) Datum {
+	if d.IsNull() || d.Kind != KindString {
+		return d
+	}
+	if v, ok := elemInput(ctx, typeName, d.StringValue()); ok {
+		return v
+	}
+	if !unnestElemNeedsTyping(typeName) {
 		return d
 	}
 	if c, err := evalCast(d, typeName, 0, nil); err == nil {

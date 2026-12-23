@@ -27,43 +27,27 @@ import (
 // concatenates EncodeCopyTextRow output into CopyData frames; v0
 // emits one row per CopyData frame.
 
-// EncodeCopyTextRow appends one COPY-text-formatted row to dst,
-// including the trailing newline. dateStyle/dateOrder select the DATE
-// column rendering (PostgreSQL's DateStyle GUC style/order components,
-// e.g. "ISO"/"MDY" — see config.ParseDateStyleValue); pass "ISO", "MDY"
-// for the boot default. byteaMode selects the `bytea_output` GUC's rendering
-// for a bytea column ("hex", the boot default, or "escape" —
-// M0134-0001 S12); pass "hex" (or "") for the boot default.
-func EncodeCopyTextRow(dst []byte, row Row, cols []catalog.Column, dateStyle, dateOrder, timeZone, byteaMode string, cat catalog.Catalog, qualify bool, visible ...func(schema string) bool) ([]byte, error) {
-	return EncodeCopyTextRowDelim(dst, row, cols, '\t', `\N`, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, visible...)
-}
-
-// EncodeCopyTextRowDelim is EncodeCopyTextRow with the COPY's DELIMITER and
-// NULL strings (CopyOneRowTo / CopyAttributeOutText): fields are separated by
-// delim, a delimiter inside a value is backslash-escaped, and NULL is written
-// as nullStr. M0149-0006.
-func EncodeCopyTextRowDelim(dst []byte, row Row, cols []catalog.Column, delim byte, nullStr string, dateStyle, dateOrder, timeZone, byteaMode string, cat catalog.Catalog, qualify bool, visible ...func(schema string) bool) ([]byte, error) {
-	if len(row) != len(cols) {
-		return nil, fmt.Errorf("EncodeCopyTextRow: %d cols vs %d datums", len(cols), len(row))
-	}
-	for i, c := range cols {
+// appendCopyTextRow is CopyOneRowTo for the format text: one row and the
+// newline. A delimiter inside a value is escaped with a backslash.
+func appendCopyTextRow(dst []byte, row Row, out *RowOutput, delim byte, nullStr string) ([]byte, error) {
+	out.NextRow()
+	for i, d := range row {
 		if i > 0 {
 			dst = append(dst, delim)
 		}
-		d := row[i]
 		if d.IsNull() {
 			dst = append(dst, nullStr...)
 			continue
 		}
-		s, err := datumToCopyText(c.Type, d, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, visible...)
-		if err != nil {
-			return nil, err
+		if d.Kind == KindToastPointer {
+			return nil, errToastPointerOutput
 		}
-		dst = appendCopyTextEscapedDelim(dst, s, delim)
+		dst = appendCopyTextEscapedDelim(dst, out.text(i, d), delim)
 	}
-	dst = append(dst, '\n')
-	return dst, nil
+	return append(dst, '\n'), nil
 }
+
+var errToastPointerOutput = errors.New("COPY: unexpected reference to a toasted value")
 
 // DecodeCopyTextRow parses a single COPY-text-formatted row (with no
 // trailing newline) into Datums shaped by cols. Returns an error
@@ -349,242 +333,50 @@ func decodeHexEscape(rest []byte) (byte, int) {
 	return v, n
 }
 
-// appendCopyTextEscaped appends s to dst with the COPY TEXT escapes
-// applied. Backslash, newline, carriage return, and tab are escaped;
-// other characters pass through unchanged.
 func appendCopyTextEscaped(dst []byte, s string) []byte {
 	return appendCopyTextEscapedDelim(dst, s, '\t')
 }
 
-// appendCopyTextEscapedDelim also escapes the delimiter, as
-// CopyAttributeOutText does for any c == delimc.
-func appendCopyTextEscapedDelim(dst []byte, s string, delim byte) []byte {
+// appendCopyTextEscapedDelim is CopyAttributeOutText: backslashes, the control
+// characters that have a letter, and the delimiter are escaped.
+func appendCopyTextEscapedDelim[T string | []byte](dst []byte, s T, delim byte) []byte {
+	start := 0
 	for i := 0; i < len(s); i++ {
-		if s[i] == delim && delim != '\t' {
-			dst = append(dst, '\\', delim)
+		c := s[i]
+		if c >= 0x20 && c != '\\' && c != delim {
 			continue
 		}
-		switch s[i] {
-		case '\\':
-			dst = append(dst, '\\', '\\')
+		switch c {
+		case '\b':
+			c = 'b'
+		case '\f':
+			c = 'f'
 		case '\n':
-			dst = append(dst, '\\', 'n')
+			c = 'n'
 		case '\r':
-			dst = append(dst, '\\', 'r')
+			c = 'r'
 		case '\t':
-			dst = append(dst, '\\', 't')
+			c = 't'
+		case '\v':
+			c = 'v'
+		case '\\', delim:
 		default:
-			dst = append(dst, s[i])
+			continue
 		}
+		dst = append(dst, s[start:i]...)
+		dst = append(dst, '\\', c)
+		start = i + 1
 	}
-	return dst
+	return append(dst, s[start:]...)
 }
 
-// datumToCopyText renders a non-null Datum into the byte string
-// COPY TEXT expects, before per-byte escaping.
-//
-// cat/qualify are M0119-0006 (68th slice): the catalog + search-path-qualify
-// flag the reg* arms need to render an OID as its name (RegOut), threaded as
-// value parameters rather than a *Context so the TEXT and CSV renderers share
-// exactly the narrow seam they already did. A nil cat preserves the pre-68th
-// numeric rendering.
-func datumToCopyText(t catalog.Type, d Datum, dateStyle, dateOrder, timeZone, byteaMode string, cat catalog.Catalog, qualify bool, visible ...func(schema string) bool) (string, error) {
-	// Array columns FIRST. A user array column is
-	// catalog.Type{Name:<ELEMENT type>, IsArray:true}, so every arm of the
-	// switch below would claim the array under its ELEMENT's name and reject
-	// the "{1,2}" KindString datum the heap decode produced — `COPY … TO` of an
-	// int4[] column was a flat "expected int datum for int4, got kind 3", and a
-	// date[] column "expected time datum for date, got kind 3" (only text[]
-	// worked, by falling through to the default arm). Upstream's CopyOneRowTo
-	// (postgres/src/backend/commands/copyto.c) calls the COLUMN's output
-	// function, which for an array column is array_out. goopg renders the array
-	// text at heap-decode time (decodeArrayValuePGStyled, under this session's
-	// DateStyle/TimeZone), so array_out's job is already done and the text is
-	// emitted as-is; the caller's per-byte TEXT escaping and the CSV writer's
-	// quoting then apply to it exactly as they do to any other string, which is
-	// what makes `{"has,comma"}` come out CSV-quoted like upstream. Same
-	// IsArray-before-the-switch guard internal/wal/pgoutput.go and
-	// encodeValuePG carry. M0119-0006.
-	if t.IsArray {
-		if d.Kind != KindString {
-			return "", fmt.Errorf("expected array text datum for %s[], got kind %d", t.Name, d.Kind)
-		}
-		return d.StringValue(), nil
-	}
-	// M0119-0006 (68th slice): reg* columns render through RegOut — the SAME
-	// OID→name renderer the SELECT wire path (appendTypedCellText) uses — so
-	// COPY TO cannot drift from SELECT. A non-KindInt datum (a KindString
-	// already rendered by a `::reg*` cast feeding `COPY (SELECT …) TO`) falls
-	// through to the Kind switch below, exactly as the SELECT path's
-	// fall-through does. This must sit BEFORE the type-name switch: the switch
-	// has no reg* case, so a regrole OID would otherwise hit the default arm
-	// and render numerically.
-	if isRegIdentifierTypeName(t.Name) && d.Kind == KindInt {
-		// visible is the regprocedure arglist's per-arg visibility predicate
-		// (73rd slice, deferral row 1342); an empty variadic keeps RegOut's
-		// bare-arglist behavior (RegOut == RegOutArgVisible with a nil
-		// predicate).
-		var argVisible func(s string) bool
-		if len(visible) > 0 {
-			argVisible = visible[0]
-		}
-		if argVisible != nil {
-			return RegOutVisible(t.Name, uint32(d.Int), cat, argVisible), nil
-		}
-		return RegOutArgVisible(t.Name, uint32(d.Int), cat, qualify, argVisible), nil
-	}
-	switch t.Name {
-	case "money":
-		// cash_out, as the SELECT renderer does (dispatch appendTypedCellText).
-		// M0149-0001k1.
-		return MoneyText(d), nil
-	case "int4", "integer", "int", "int8", "bigint":
-		if d.Kind != KindInt {
-			return "", fmt.Errorf("expected int datum for %s, got kind %d", t.Name, d.Kind)
-		}
-		return strconv.FormatInt(d.Int, 10), nil
-	case "bool", "boolean":
-		if d.Kind != KindBool {
-			return "", fmt.Errorf("expected bool datum, got kind %d", d.Kind)
-		}
-		if d.BoolValue() {
-			return "t", nil
-		}
-		return "f", nil
-	case "date":
-		// Previously unhandled: a DATE column fell through to the KindTime
-		// gap in the default branch below and made `COPY <table> TO/FROM`
-		// hard-error on any table with a date column. M-NIGHTLY (run
-		// 20260714-011651) DateStyle output-rendering follow-up.
-		if d.Kind != KindTime {
-			return "", fmt.Errorf("expected time datum for date, got kind %d", d.Kind)
-		}
-		if text, ok := infiniteTimeText(d); ok {
-			return text, nil
-		}
-		return misc.FormatDate(d.TimeValue(), dateStyle, dateOrder), nil
-	case "timestamp":
-		// DateStyle-aware, mirroring the "date" case above and dispatch.go's
-		// appendTypedCellText. M-NIGHTLY (run 20260714-011651) DateStyle
-		// output-rendering follow-up.
-		if d.Kind != KindTime {
-			return "", fmt.Errorf("expected time datum, got kind %d", d.Kind)
-		}
-		if text, ok := infiniteTimeText(d); ok {
-			return text, nil
-		}
-		return misc.FormatTimestamp(d.TimeValue().UTC(), dateStyle, dateOrder), nil
-	case "timestamptz":
-		// COPY TO emits the same text timestamptz_out does, so this must track
-		// dispatch.go's appendTypedCellText exactly: convert into the session
-		// TimeZone and print the zone (`COPY z TO STDOUT` under
-		// TimeZone='Asia/Kolkata' is "2020-06-15 15:30:00+05:30" upstream).
-		// Split off from the shared "timestamp" case in M0119-0006.
-		if d.Kind != KindTime {
-			return "", fmt.Errorf("expected time datum, got kind %d", d.Kind)
-		}
-		if text, ok := infiniteTimeText(d); ok {
-			return text, nil
-		}
-		return misc.FormatTimestampTZ(d.TimeValue(), dateStyle, dateOrder, timeZone), nil
-	case "time":
-		// M0119-0006 (49th slice): previously unhandled — a `time` column fell
-		// through to the default arm, whose Kind switch has no KindTime case, so
-		// `COPY <t> TO STDOUT` on any table with a time column hard-errored
-		// ("kind 5 cannot encode as time in COPY TEXT") and COPY TO → COPY FROM
-		// was not a round trip even though the FROM side has had a "time" arm
-		// all along (copyTextToDatum below). Hard-won Rule #2: the two
-		// directions of one codec must cover the same type-set.
-		//
-		// time_out ignores DateStyle entirely (postgres/src/backend/utils/adt/
-		// date.c: EncodeTimeOnly is called with USE_ISO_DATES unconditionally),
-		// so unlike the date/timestamp arms above this one takes no style
-		// argument.
-		if d.Kind != KindTime {
-			return "", fmt.Errorf("expected time datum for time, got kind %d", d.Kind)
-		}
-		return datetime.FormatTime(pgTimeMicros(d.TimeValue())), nil
-	case "bytea":
-		// COPY TO renders bytea per the session's `bytea_output` GUC — the
-		// SAME dispatch dispatch.go's appendTypedCellText (SELECT wire) uses —
-		// so COPY and SELECT cannot drift on this axis (Hard-won Rule #2).
-		// Previously unhandled: bytea fell to the default arm's KindBytes case,
-		// which wrote the RAW payload bytes into the text stream instead of an
-		// output-function-encoded string. M0134-0001 S12.
-		//
-		// A KindString datum reaching here is ALREADY output-function text —
-		// e.g. string_agg(bytea,...) advertises RetType bytea (pg_proc OID
-		// 3545) but returns its accumulated result as a KindString, the same
-		// shape dispatch.go's appendTypedCellText (SELECT wire, the sibling
-		// this arm must not drift from) already falls through to
-		// d.AppendValueText for — so it must pass through verbatim rather
-		// than error. Round 2 regression fix: an earlier version of this arm
-		// rejected non-KindBytes outright, which turned
-		// `COPY (SELECT string_agg(b,','::bytea) FROM zs) TO STDOUT` into a
-		// hard 500 instead of the working query it was on HEAD.
-		switch d.Kind {
-		case KindBytes:
-			return byteaOutMode(d.BytesValue(), byteaMode), nil
-		case KindString:
-			return d.StringValue(), nil
-		default:
-			return "", fmt.Errorf("expected bytes datum for bytea, got kind %d", d.Kind)
-		}
-	case "timetz":
-		// Sibling of the "time" arm; timetz_out prints the local time of day
-		// followed by the UTC offset. pgdatetime.FormatTimeTZ takes PG's own
-		// TimeTzADT.zone convention — seconds WEST of UTC — while the Datum
-		// stores seconds EAST (Scale, in minutes), hence the negation, exactly
-		// as the heap encoder does (codec.go's "timetz" arm). M0119-0006.
-		if d.Kind != KindTime {
-			return "", fmt.Errorf("expected time datum for timetz, got kind %d", d.Kind)
-		}
-		return datetime.FormatTimeTZ(pgTimeMicros(d.TimeValue()),
-			int32(-d.TimeTZOffsetSecs())), nil
-	default:
-		switch d.Kind {
-		case KindString:
-			// catalog.PadBpchar restores the declared width a bpchar column
-			// lost when coerceTextLikeDatum trimmed it on the way in; upstream
-			// CopyOneRowTo calls bpcharout, which trims nothing, so a
-			// `char(10)` holding 'ab' is written as 10 characters (measured
-			// against PG 18.3 in both TEXT and CSV). It is a no-op for every
-			// other type. M0119-0006 (57th slice).
-			return catalog.PadBpchar(t, d.StringValue()), nil
-		case KindBytes:
-			return string(d.BytesValue()), nil
-		case KindInt:
-			return strconv.FormatInt(d.Int, 10), nil
-		case KindBool:
-			if d.BoolValue() {
-				return "t", nil
-			}
-			return "f", nil
-		case KindNumeric:
-			return numericText(d), nil
-		case KindInterval:
-			// interval_out under the default 'postgres' IntervalStyle. There
-			// was no arm, so COPY TO of any interval column failed "kind 6
-			// cannot encode as interval" (M0146-0083).
-			return d.Format(), nil
-		case KindEnum:
-			// enum_out: the label. A user-defined enum column had no arm,
-			// so COPY TO of it — and a publisher's table sync — failed
-			// "kind 9 cannot encode as <type>" (M0149-0060).
-			return d.StringValue(), nil
-		default:
-			return "", fmt.Errorf("kind %d cannot encode as %s in COPY TEXT", d.Kind, t.Name)
-		}
-	}
-}
-
-// copyTextToDatum is the inverse of datumToCopyText. raw is the
+// copyTextToDatum is the inverse of OutputText. raw is the
 // already-unescaped byte representation of one column value. timeZone is the
 // session TimeZone GUC ("" = UTC), for the types whose input function consults
 // it when the text carries no zone of its own.
 func copyTextToDatum(t catalog.Type, raw []byte, timeZone string, dateOrder ...string) (Datum, error) {
-	// Array columns FIRST, the sibling of datumToCopyText's guard above (Rule
-	// #2: the two must agree on the type-set). Without it `COPY t FROM` into an
+	// Array columns FIRST, the sibling of the array case of OutputText (the
+	// two must agree on the type-set). Without it `COPY t FROM` into an
 	// int4[] column took the int4 arm and failed 'invalid integer "{1,2}"',
 	// while a date[] column pushed the whole array text through
 	// parseCopyTimestampZone. The canonical in-memory array value is its

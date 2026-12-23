@@ -349,24 +349,13 @@ func (w *targetPlacer) volatile(e Expr) bool {
 // with the procost of the user's functions.
 func (w *targetPlacer) targetOps(e Expr) float64 {
 	_, ops := targetExprOps(e)
-	rs := w.cat.Routines()
-	if rs == nil {
-		return ops
-	}
 	add := func(x Expr) {
 		fc, ok := x.(*FuncCall)
 		if !ok || fc.Op != nil {
 			return
 		}
-		name := parser.ObjectName{Name: fc.Name}
-		if dot := strings.LastIndexByte(fc.Name, '.'); dot >= 0 {
-			name = parser.ObjectName{Schema: fc.Name[:dot], Name: fc.Name[dot+1:]}
-		}
-		for _, r := range rs.LookupByName(name) {
-			if r.NumInputArgs() == len(fc.Args) {
-				ops += routineProCost(r) - 1
-				return
-			}
+		if r := fc.Routine(w.cat); r != nil {
+			ops += routineProCost(r) - 1
 		}
 	}
 	walkExprTree(e, func(x Expr) {
@@ -893,12 +882,8 @@ func holdsSet(e Expr, cat catalog.Catalog) bool {
 		if isNestedSRFName(fc.Name) || strings.EqualFold(fc.Name, "regexp_matches") {
 			return true
 		}
-		if rs := cat.Routines(); rs != nil {
-			for _, r := range rs.LookupByName(parser.ObjectName{Name: fc.Name}) {
-				if expandsAsUserSRF(r) && r.NumInputArgs() == len(fc.Args) {
-					return true
-				}
-			}
+		if r := fc.Routine(cat); r != nil && expandsAsUserSRF(r) {
+			return true
 		}
 		return false
 	}) != nil

@@ -2696,6 +2696,15 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// is part of the stored value the RETURNING row shows.
 			// M0149-0001h1a46.
 			if row[i].Kind == KindString {
+				// A literal has the spelling of the session, the index key and
+				// the output function take the canonical one.
+				if hasInputValue(col.Type.Name) {
+					canonical, cerr := evalCast(row[i], col.Type.Name+"[]", pos, ctx)
+					if cerr != nil {
+						return cerr
+					}
+					row[i] = canonical
+				}
 				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
 				if cerr != nil {
 					return cerr
@@ -2764,7 +2773,11 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// INSERT path. Parse through the SAME ParseIntervalBody tokenizer
 			// encodeValuePG uses (not evalCast's limited `<n> <unit>` arm), then
 			// apply AdjustIntervalForTypmod exactly as interval_in does at input.
-			coerced, cerr = roundIntervalDatumToTypmod(row[i], intervalColumnTypmod(col.Type))
+			v := row[i]
+			if v.Kind == KindString {
+				v = NewStringDatum(intervalBody(ctx, v.StringValue()))
+			}
+			coerced, cerr = roundIntervalDatumToTypmod(v, intervalColumnTypmod(col.Type))
 		case "numeric", "decimal":
 			coerced, cerr = evalCast(row[i], "numeric", pos, ctx)
 			// The column's numeric(p,s) typmod rounds and pads the stored
@@ -2773,7 +2786,8 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			if prec, scale, ok := numericColumnTypmod(col.Type); ok && cerr == nil {
 				coerced, cerr = applyNumericTypmod(coerced, prec, scale)
 			}
-		case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation":
+		case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation",
+			"regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
 			// M0119-0006 (reg* + cid 4-byte storage): resolve a bare quoted name
 			// literal to its OID before the heap arm stores it — a reg* name must
 			// be a catalog lookup (regclassin/regtypein/regprocin/regrolein/
@@ -2906,7 +2920,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// 2026-07-15 follow-up). Shared with every UPDATE new-row
 		// construction site via coerceRowForConstraintChecks
 		// (pattern_sibling_paths_must_agree).
-		if err := coerceRowForConstraintChecks(cols, row, func(i int) bool { return !insertMissing[i] }, o.ctx, o.plan.Pos()); err != nil {
+		if err := coerceAssigned(cols, row, func(i int) bool { return !insertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
+			return assignedBy(o.plan, o.child, i)
+		}); err != nil {
 			return nil, err
 		}
 		if err := applyDefaultNumericTypmods(cols, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {
@@ -3189,47 +3205,14 @@ func formatRowForDetail(ctx *Context, cols []catalog.Column, row Row) string {
 	return "Failing row contains (" + strings.Join(parts, ", ") + ")."
 }
 
-// detailValueText renders one non-NULL value of a constraint-violation
-// DETAIL ("Failing row contains (…)", "Key (…)=(…)") with its column type's
-// output function under the session's DateStyle, TimeZone and bytea_output.
-// PG's ExecBuildSlotValueDescription and BuildIndexValueDescription call
-// OidOutputFunctionCall per value; Datum.Format rendered a date as
-// 01-02-2020, a timestamp with six fraction digits, and a time with a
-// 1970-01-01 date (M0146-0083). datumToCopyText is the typed output path
-// COPY TO uses; on an error it falls back to Format.
+// detailValueText is the text of a value in a DETAIL ("Failing row contains (…)",
+// "Key (…)=(…)").
 func detailValueText(ctx *Context, typ catalog.Type, d Datum) string {
-	if ctx != nil && d.Kind == KindInt && !typ.IsArray && isRegIdentifierTypeName(typ.Name) {
-		return RegOutSession(ctx, typ.Name, uint32(d.Int))
+	// A row rejected before it is stored can hold a default or a literal as text.
+	if v, err := inputOfText(ctx, typ, d); err == nil {
+		d = v
 	}
-	dateStyle, dateOrder := dateStyleFromCtx(ctx)
-	timeZone := timeZoneFromCtx(ctx)
-	byteaMode := "hex"
-	var cat catalog.Catalog
-	qualify := false
-	var visible func(string) bool
-	if ctx != nil {
-		if ctx.GetSetting != nil {
-			if v, ok := ctx.GetSetting("bytea_output"); ok {
-				byteaMode = v
-			}
-		}
-		cat = ctx.Catalog
-		qualify = !RegObjectSchemaVisible(ctx, "public")
-		visible = func(s string) bool { return RegObjectSchemaVisible(ctx, s) }
-	}
-	// A row rejected before storage can still hold a DEFAULT or literal as
-	// its input text ('1 day 2 hours' for an interval column). PG has
-	// already run the type's input function by then, so do the same before
-	// rendering.
-	if d.Kind == KindString && !isTextTypeName(strings.ToLower(typ.Name)) && typ.Name != "" && !typ.IsArray {
-		if cv, err := evalCast(d, typ.Name, 0, ctx); err == nil && !cv.IsNull() {
-			d = cv
-		}
-	}
-	if s, err := datumToCopyText(typ, d, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, visible); err == nil {
-		return s
-	}
-	return d.Format()
+	return OutputText(ctx, typ, d)
 }
 
 // remapRowForPartition reorders a row from the parent's column layout to the
@@ -3316,7 +3299,7 @@ func partitionKeyExprValue(ctx *Context, parent *catalog.Table, key parser.Expr,
 		e = ctx.partKeyExprs[key]
 	}
 	if e == nil {
-		resolved, err := optimizer.ResolveIndexPredicate(key, parent)
+		resolved, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), key, parent)
 		if err != nil || resolved == nil {
 			return evalPartitionKeyExpr(key, parent.Columns, row)
 		}
@@ -5785,7 +5768,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
-			planExpr, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], tbl)
+			planExpr, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), *idx.ColExprs[i], tbl)
 			if err != nil || planExpr == nil {
 				return nil, err
 			}
@@ -6204,12 +6187,12 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			if n, _, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); err != nil || n < rows {
 				return err
 			}
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23505",
 				Pos:     pos,
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 				Detail:  nndDetail(ctx, idx, cols, row),
-			}
+			}).aboutConstraint(tbl, idx.Name)
 		}
 		p := beginUniqueProbe(ctx, idx, cols, nil)
 		if err := waitForKeyHolders(ctx, pos, func() error { return check(1) }); err != nil {
@@ -6228,7 +6211,7 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	}
 	detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
 	p := beginUniqueProbe(ctx, idx, cols, key)
-	p.check = func() error { return uniqueCheckWithWait(ctx, rel, tree, key, idx.Name, detail, pos) }
+	p.check = func() error { return uniqueCheckWithWait(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
 	if err := p.check(); err != nil {
 		return err
 	}
@@ -6276,7 +6259,7 @@ func checkExclusionConstraintsForInsert(ctx *Context, tbl *catalog.Table, cols [
 			}
 			detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
 			p := beginUniqueProbe(ctx, idx, cols, key)
-			once := func() error { return exclusionCheckOnce(ctx, rel, tree, key, idx.Name, detail, pos) }
+			once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
 			p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
 			if raiseErr := p.check(); raiseErr != nil {
 				return raiseErr
@@ -6341,18 +6324,18 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
 			return false, nil
 		}
-		return true, &ExecError{
+		return true, (&ExecError{
 			Code:    "23P01",
 			Pos:     pos,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
 			Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
 				pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	})
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.
-func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
+func exclusionCheckOnce(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
 	liveConflict := false
 	err := tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
@@ -6382,12 +6365,12 @@ func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTre
 		return err
 	}
 	if liveConflict {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23P01",
 			Pos:     pos,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idxName),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idxName)
 	}
 	return nil
 }
@@ -6471,7 +6454,7 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 // produces the <waiting ...> interleaving seen in read-write-unique.spec.
 // detail renders the DETAIL only when a conflict is raised: the typed output
 // path is too costly for every insert into a unique index (M0146-0083).
-func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
+func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
 	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
@@ -6556,12 +6539,12 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 	}
 
 	if liveConflict {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23505",
 			Pos:     pos,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
 			Detail:  detail(),
-		}
+		}).aboutConstraint(tbl, idxName)
 	}
 	return nil
 }
