@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -76,7 +75,7 @@ func queueDeferredExclusionCheck(ctx *Context, tbl *catalog.Table, idx *catalog.
 			return // NULL key column never conflicts.
 		}
 		sess.AddDeferredExclusionCheck(DeferredExclusionCheck{
-			TableName:   tbl.Name,
+			TableOID:    tbl.OID,
 			IndexName:   idx.Name,
 			ExclusionOp: "=",
 			Key:         append([]byte(nil), key...),
@@ -88,7 +87,7 @@ func queueDeferredExclusionCheck(ctx *Context, tbl *catalog.Table, idx *catalog.
 			return // NULL box never conflicts.
 		}
 		sess.AddDeferredExclusionCheck(DeferredExclusionCheck{
-			TableName:   tbl.Name,
+			TableOID:    tbl.OID,
 			IndexName:   idx.Name,
 			ExclusionOp: "&&",
 			BoxStr:      boxStr,
@@ -152,7 +151,7 @@ func runAllDeferredExclusionChecks(ctx *Context, checks []DeferredExclusionCheck
 		defer func() { ctx.Snap = savedSnap }()
 	}
 	for _, c := range checks {
-		tbl, ok := im.LookupTable(parser.ObjectName{Name: c.TableName})
+		tbl, ok := im.LookupTableByOID(c.TableOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}

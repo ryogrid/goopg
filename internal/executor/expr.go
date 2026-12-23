@@ -8980,7 +8980,12 @@ func ageClock(e optimizer.Expr, d Datum, zone *time.Location) time.Time {
 }
 
 // buildIndexDefString delegates to catalog.BuildIndexDef. M0097-0023.
-func buildIndexDefString(idx *catalog.Index) string {
+func buildIndexDefString(ctx *Context, idx *catalog.Index) string {
+	if isOwnTempSchema(ctx, idx.Schema) {
+		own := *idx
+		own.Schema = "pg_temp" // get_namespace_name_or_temp
+		idx = &own
+	}
 	return catalog.BuildIndexDef(idx)
 }
 
@@ -14081,7 +14086,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if colno != 0 {
 				return NewStringDatum(catalog.BuildIndexDefColumn(idx, colno)), nil
 			}
-			return NewStringDatum(buildIndexDefString(idx)), nil
+			return NewStringDatum(buildIndexDefString(ctx, idx)), nil
 		}
 		return NullDatum, nil
 

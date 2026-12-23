@@ -183,10 +183,6 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		cat := ctxPlanCatalog(o.ctx)
 		idx, ok := cat.LookupIndex(name)
 		if !ok {
-			// Try unqualified.
-			idx, ok = cat.LookupIndex(parser.ObjectName{Name: name.Name})
-		}
-		if !ok {
 			return nil, &ExecError{
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
@@ -208,11 +204,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		cat := ctxPlanCatalog(o.ctx)
 		tbl, ok := cat.LookupTable(name)
 		if !ok {
-			if tbl, ok = cat.LookupTable(parser.ObjectName{Name: name.Name}); !ok {
-				return nil, &ExecError{
-					Code:    "42P01",
-					Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
-				}
+			return nil, &ExecError{
+				Code:    "42P01",
+				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
 		}
 		if err := checkMaintainsTable(tbl); err != nil {
@@ -951,7 +945,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	name := idx.Name + "_ccnew"
 	for n := 1; ; n++ {
-		if _, taken := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: idx.Schema, Name: name}, dbOid); !taken {
+		if _, taken := o.ctx.Catalog.LookupIndex(catalog.ExplicitName(idx.Schema, name), dbOid); !taken {
 			break
 		}
 		name = fmt.Sprintf("%s_ccnew%d", idx.Name, n)
@@ -1017,7 +1011,7 @@ func (o *reindexOp) reindexDatabase() error {
 		if tbl.Temp && tbl.TempOwner != "" && tbl.TempOwner != owner {
 			continue
 		}
-		rels = append(rels, named{parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl.OID})
+		rels = append(rels, named{tbl.ExplicitName(), tbl.OID})
 	}
 	sort.Slice(rels, func(i, j int) bool { return rels[i].oid < rels[j].oid })
 	for _, r := range rels {

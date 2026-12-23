@@ -221,10 +221,13 @@ func (o *ddlOp) noteTempNamespaceAccess() {
 // requireSchema raises get_namespace_oid's 3F000 when schema (non-empty, not
 // the session's pg_temp) does not exist in the connection's database.
 func (o *ddlOp) requireSchema(schema string, pos int) error {
-	if schema == "" || schema == "pg_temp" || strings.HasPrefix(schema, "pg_temp_") {
+	if schema == "" || o.isOwnTempSchema(schema) {
 		return nil
 	}
 	if o.ctx.Catalog.SchemaExists(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		if isTempSchemaName(schema) {
+			return &ExecError{Code: "42P16", Pos: pos, Message: "cannot create relations in temporary schemas of other sessions"}
+		}
 		return nil
 	}
 	return &ExecError{Code: "3F000", Pos: pos, Message: fmt.Sprintf("schema %q does not exist", schema)}
@@ -1186,10 +1189,7 @@ func (o *ddlOp) execCreatePublication(s *parser.CreatePublicationStmt) error {
 	var rowFilters map[string]string
 	seenMember := map[string]bool{}
 	for i, t := range s.Tables {
-		tbl, ok := o.ctx.Catalog.LookupTable(t, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok && t.Schema == "" {
-			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: "public", Name: t.Name}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		}
+		tbl, ok := o.lookupTableWithSearch(t)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", qualifiedTableName(t))}
 		}
@@ -1870,10 +1870,7 @@ func (o *ddlOp) execAlterPublicationTables(s *parser.AlterPublicationTablesStmt)
 	var listed []member
 	seen := map[string]bool{}
 	for i, t := range s.Tables {
-		tbl, ok := o.ctx.Catalog.LookupTable(t, dbOid)
-		if !ok && t.Schema == "" {
-			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: "public", Name: t.Name}, dbOid)
-		}
+		tbl, ok := o.lookupTableWithSearch(t)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", qualifiedTableName(t))}
 		}
@@ -3450,27 +3447,6 @@ func columnTypeStorageCode(cat catalog.Catalog, col catalog.Column) byte {
 	return userTypeAttrsForOID(typOID).TypStorage
 }
 
-// restoreTempShadow undoes a TEMP-table shadow drop: if ctx.TempTableShadows
-// has an entry under key, the stashed permanent table is re-registered in the
-// catalog and the shadow entry is removed. This is the ONE notion of "undo a
-// shadow" — shared by the normal DROP TABLE restore (the temp relation was
-// dropped, so its permanent shadow comes back) and by execCreateTable's
-// failure-path rollback (the CREATE TEMP TABLE that triggered the shadow drop
-// itself failed, so the drop must not stick). M0097-0003, M0134-0018b.
-func restoreTempShadow(ctx *Context, key string) {
-	if ctx.TempTableShadows == nil {
-		return
-	}
-	permTbl, hasShadow := ctx.TempTableShadows[key]
-	if !hasShadow || permTbl == nil {
-		return
-	}
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		im.RegisterTable(permTbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	}
-	setTempShadow(ctx, key, nil)
-}
-
 // createTableHonoringPendingDrop installs a new table, routing through
 // InMemory.CreateTableReplacingPendingDrop instead of the ordinary
 // Catalog.CreateTable when this call is recreating a name whose collision
@@ -3684,17 +3660,28 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	}
 	// Temporary tables may only be created in the temp schema (pg_temp),
 	// not in a permanent schema like public.
-	if s.Temporary && s.Name.Schema != "" && s.Name.Schema != "pg_temp" {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "cannot create temporary relation in non-temporary schema"}
+	stmt := *s // may be run again, also by another session
+	s = &stmt
+	s.Name = o.creationName(s.Name)
+	temp := o.isOwnTempSchema(s.Name.Schema)
+	if s.Temporary {
+		if err := o.checkTempSchema(s.Name, s.Name.Pos()); err != nil {
+			return err
+		}
 	}
 	// Non-temporary, non-unlogged tables created in pg_temp are implicitly
 	// temporary (PG behavior). Unlogged tables may not be in the temp schema.
-	if !s.Temporary && s.Name.Schema == "pg_temp" {
+	if !s.Temporary && temp {
 		if s.Unlogged {
-			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "only temporary relations may be created in temporary schemas"}
+			return &ExecError{Code: "42P16", Pos: s.Name.Pos(), Message: "only temporary relations may be created in temporary schemas"}
 		}
 		s.Temporary = true
-		s.Name.Schema = "" // store under bare key like other temp tables
+	}
+	if s.Temporary {
+		s.Name.Schema = o.tempSchema()
+	}
+	if err := o.checkCreateReferences(s); err != nil {
+		return err
 	}
 	// ON COMMIT is only valid on temporary tables (DefineRelation guard,
 	// tablecmds.c:799-803). The implicit pg_temp promotion above has already
@@ -3714,6 +3701,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			s.Name.Schema = ws
 		}
+		s.Name.Schema = o.explicitSchema(s.Name.Schema)
 	}
 	// For the existence check, use a schema-qualified name so that unqualified
 	// names like "pg_attrdef" don't match pg_catalog virtual tables.
@@ -3735,10 +3723,8 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		// session and ROLLBACK still see it — but it must be INVISIBLE to this
 		// session's own collision check here, mirroring PG's MVCC-snapshot
 		// collision check in heap_create_with_catalog (a same-txn-deleted tuple
-		// is invisible to the creator too). Not applied to CREATE TEMP TABLE:
-		// the deferred-drop bookkeeping is for permanent-table drops, and the
-		// TEMP TABLE shadow path below is the established mechanism for that
-		// name-collision shape.
+		// is invisible to the creator too). For CREATE TEMP TABLE see
+		// applyPendingTempDrop.
 		if !s.Temporary {
 			if bsess, ok := o.ctx.Session.(*BasicSession); ok {
 				if pending := bsess.CancelPendingTableDropMatching(checkName); pending != nil {
@@ -3752,41 +3738,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 				fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
 			return nil
 		}
-		// TEMP TABLE shadows the permanent table: save the permanent table for
-		// restoration when the temp table is later dropped. M0097-0003.
-		if s.Temporary {
-			permTbl, _ := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			// The session's own temporary relation is in the way, not in the
-			// shadow (heap_create_with_catalog).
-			if permTbl.Temp && permTbl.TempOwner != "" && permTbl.TempOwner == sessionTempOwner(o.ctx) {
-				return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
-			}
-			// Save the permanent table in the context's shadow registry for
-			// restoration when the TEMP table is later dropped. M0097-0003.
-			key := strings.ToLower(s.Name.Name)
-			setTempShadow(o.ctx, key, permTbl)
-			// Drop the existing catalog entry (heap data preserved at old OID).
-			if err := o.ctx.Catalog.DropTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
-			}
-			// The shadow drop above must be transactional with respect to the
-			// CREATE it precedes: if anything below fails (CTAS SELECT
-			// resolution, partition-child validation, the ordinary column
-			// path, tablespace resolution, ...) restore the stashed permanent
-			// table instead of stranding it — the failing CREATE TEMP TABLE
-			// must not permanently delete a live permanent relation.
-			// Armed ONLY on this branch, since only this branch performed the
-			// drop. Mirrors the DROP TABLE restore (restoreTempShadow, shared
-			// with :6936-6945) so there is one notion of "undo a shadow", not
-			// two. M0134-0018b.
-			defer func() {
-				if retErr != nil {
-					restoreTempShadow(o.ctx, key)
-				}
-			}()
-		} else {
-			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
-		}
+		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 	}
 afterExistsCheck:
 
@@ -3900,6 +3852,9 @@ afterExistsCheck:
 			if !ok {
 				return &ExecError{Code: "42P01", Pos: s.Pos(),
 					Message: fmt.Sprintf("relation %q does not exist", parentName.String())}
+			}
+			if parent.Temp && !s.Temporary {
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot inherit from temporary relation \"%s\"", parent.Name)}
 			}
 			if parent.PartitionMethod != "" {
 				return &ExecError{Code: "42809", Pos: s.Pos(),
@@ -4021,7 +3976,7 @@ afterExistsCheck:
 		_ = likeCheckConstraints // will be populated below for LIKE INCLUDING CONSTRAINTS
 		likeByKey := make(map[string]*catalog.Table)
 		for _, likeName := range s.LikeTables {
-			src, ok := o.ctx.Catalog.LookupTable(likeName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			src, ok := o.lookupTableWithSearch(likeName)
 			if ok {
 				likeByKey["@@LIKE:"+likeName.String()] = src
 			} else if LookupSequence(likeName.String(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) != nil {
@@ -7040,7 +6995,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// If the table was created without an explicit schema qualifier, record the
 	// resolved writable schema so TablesInSchema() can find it for DROP CASCADE.
 	// M0097-0022.
-	if s.Name.Schema == "" {
+	if s.Name.Schema == "" && !s.Temporary {
 		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			tbl.Schema = ws
 		}
@@ -7755,21 +7710,32 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	// DefineView creates an unqualified view in the creation namespace, the
 	// first schema on search_path (RangeVarGetCreationNamespace), as CREATE
 	// TABLE pre-resolves above. A view over a temporary relation becomes a
-	// temporary view instead (view.c isQueryUsingTempRelation), and goopg
-	// keys temporary relations bare, so it stays unqualified. Without this a
+	// temporary view instead (view.c isQueryUsingTempRelation). Without this a
 	// view created under `search_path = s, public` landed in public, and
 	// DROP TABLE s.t CASCADE (scoped by schema since M0148-0001h) missed it.
-	viewIsTemp := s.Temporary
+	stmt := *s // may be run again, also by another session
+	s = &stmt
+	s.Name = o.creationName(s.Name)
+	if s.Temporary {
+		if err := o.checkTempSchema(s.Name, 0); err != nil {
+			return err
+		}
+	}
+	viewIsTemp := s.Temporary || o.isOwnTempSchema(s.Name.Schema)
 	if !viewIsTemp && s.Name.Schema == "" && o.viewQueryUsesTempRelation(s.Query) {
 		// DefineView (view.c): "If the user didn't explicitly ask for a
 		// temporary view, check whether we need one implicitly."
 		viewIsTemp = true
 		o.ctx.AddNotice(fmt.Sprintf("view %q will be a temporary view", s.Name.Name))
 	}
+	if viewIsTemp {
+		s.Name.Schema = o.tempSchema()
+	}
 	if s.Name.Schema == "" && !viewIsTemp {
 		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			s.Name.Schema = ws
 		}
+		s.Name.Schema = o.explicitSchema(s.Name.Schema)
 	}
 	if !s.OrReplace {
 		if existing, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok && existing.View == nil {
@@ -8070,14 +8036,14 @@ func (o *ddlOp) execDropView(s *parser.DropViewStmt) error {
 // behavior == DropCascade. The dropped map prevents infinite recursion on
 // circular view definitions. M0097-0021.
 func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int, dropped map[string]bool) error {
-	key := name.String()
+	key := strings.TrimPrefix(name.String(), "public.")
 	if dropped[key] {
 		return nil // already being dropped in this cascade
 	}
 	if ifExists && o.dropSchemaQualifiedNotice(name) {
 		return nil
 	}
-	tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	tbl, ok := o.lookupTableWithSearch(name)
 	if !ok {
 		if ifExists {
 			o.ctx.AddNotice(fmt.Sprintf("view %q does not exist, skipping", name.String()))
@@ -8095,15 +8061,15 @@ func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior 
 		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
 			deps := viewsDependingOnView(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			for _, depName := range deps {
-				if !dropped[depName.String()] {
-					if err := o.execDropOneView(depName, true, behavior, pos, dropped); err != nil {
+				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
+					if err := o.execDropOneView(catalog.ExplicitName(depName.Schema, depName.Name), true, behavior, pos, dropped); err != nil {
 						return err
 					}
 				}
 			}
 			matDeps := matViewsDependingOnRelation(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			for _, depName := range matDeps {
-				if !dropped[depName.String()] {
+				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
 					if err := o.execDropOneMatView(depName, true, behavior, pos, dropped, false); err != nil {
 						return err
 					}
@@ -8145,14 +8111,14 @@ func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior 
 // emitNotice controls whether this call emits its own NOTICE (false when called from execDropTable/View
 // which already emits the grouped notice at the top level).
 func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavior parser.DropBehavior, pos int, dropped map[string]bool, emitNotice bool) error {
-	key := name.String()
+	key := strings.TrimPrefix(name.String(), "public.")
 	if dropped[key] {
 		return nil // already being dropped in this cascade
 	}
 	if ifExists && o.dropSchemaQualifiedNotice(name) {
 		return nil
 	}
-	tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	tbl, ok := o.lookupTableWithSearch(name)
 	if !ok {
 		if ifExists {
 			o.ctx.AddNotice(fmt.Sprintf("materialized view %q does not exist, skipping", name.String()))
@@ -8173,7 +8139,7 @@ func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavi
 				// Emit cascade notice before dropping.
 				newDeps := make([]parser.ObjectName, 0, len(matDeps))
 				for _, dep := range matDeps {
-					if !dropped[dep.String()] {
+					if !dropped[strings.TrimPrefix(dep.String(), "public.")] {
 						newDeps = append(newDeps, dep)
 					}
 				}
@@ -8191,7 +8157,7 @@ func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavi
 				}
 			}
 			for _, depName := range matDeps {
-				if !dropped[depName.String()] {
+				if !dropped[strings.TrimPrefix(depName.String(), "public.")] {
 					if err := o.execDropOneMatView(depName, true, behavior, pos, dropped, false); err != nil {
 						return err
 					}
@@ -8337,16 +8303,7 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
 			continue
 		}
-		tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok && name.Schema == "" {
-			// search_path fallback: try each schema in search order (mirrors LOCK TABLE). M0097-0022.
-			for _, sc := range lockTableSearchSchemas(o.ctx) {
-				tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: name.Name}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if ok {
-					break
-				}
-			}
-		}
+		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("table %q does not exist, skipping", name.String()))
@@ -8482,7 +8439,7 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 				filterTempMismatch := func(deps []parser.ObjectName) []parser.ObjectName {
 					var out []parser.ObjectName
 					for _, dn := range deps {
-						dep, ok3 := im.LookupTable(dn, dropDBOid)
+						dep, ok3 := im.LookupTable(catalog.ExplicitName(dn.Schema, dn.Name), dropDBOid)
 						if ok3 && dep.Temp != tbl.Temp {
 							continue
 						}
@@ -8615,7 +8572,7 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 				droppedViews := map[string]bool{}
 				for _, d := range deps {
 					if d.kind == "view" {
-						if err := o.execDropOneView(d.viewName, true, parser.DropCascade, s.Pos(), droppedViews); err != nil {
+						if err := o.execDropOneView(catalog.ExplicitName(d.viewName.Schema, d.viewName.Name), true, parser.DropCascade, s.Pos(), droppedViews); err != nil {
 							return err
 						}
 					} else if d.kind == "materialized view" {
@@ -8720,12 +8677,11 @@ func selectRefsRelation(sel *parser.SelectStmt, schema, name, viewSchema string)
 // selectRefsRelation walks: true when one of them resolves to a temporary
 // relation.
 func (o *ddlOp) viewQueryUsesTempRelation(sel *parser.SelectStmt) bool {
-	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	return selectAnyRangeVar(sel, func(rv *parser.RangeVar) bool {
 		if rv.Name == "" {
 			return false
 		}
-		t, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, dbOid)
+		t, ok := o.lookupTableWithSearch(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
 		return ok && t.Temp
 	})
 }
@@ -8915,8 +8871,7 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table, allow
 				tbl.PartitionParentOID == 0 &&
 				tbl.DetachPendingEpoch == 0 &&
 				len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 &&
-				len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 &&
-				!o.dropHasTempShadow(name) {
+				len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 {
 				bsess.AddPendingTableDrop(PendingTableDrop{
 					Name:           name,
 					Table:          tbl,
@@ -8936,17 +8891,6 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table, allow
 		}
 	}
 	return o.dropTableByRefImmediate(name, tbl)
-}
-
-// dropHasTempShadow reports whether the named table is currently shadowing a
-// permanent table of the same name (so dropping it would restore the permanent
-// one). Deferring such a drop would leave the shadow/restore bookkeeping
-// inconsistent until COMMIT, so the deferral gate excludes it. M0118-0008.
-func (o *ddlOp) dropHasTempShadow(name parser.ObjectName) bool {
-	if o.ctx.TempTableShadows == nil {
-		return false
-	}
-	return o.ctx.TempTableShadows[strings.ToLower(name.Name)] != nil
 }
 
 // dropTableByRefImmediate performs the actual catalog/relfile/WAL removal for one
@@ -9004,7 +8948,7 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	// Use the table's stored name for DropTable so that bare-keyed tables
 	// (schema="") found via a schema-qualified lookup can be removed correctly.
 	// M0097-0023.
-	dropName := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+	dropName := tbl.ExplicitName()
 	// Record the drop for ROLLBACK TO SAVEPOINT if we're inside a savepoint.
 	// Restoring the catalog entry is sufficient: the storage is only removed
 	// if the dropping subtransaction commits (dropRelationStorage). M0097-0023.
@@ -9027,8 +8971,6 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 		DropSequence(seq, ctxSeqDBOid(o.ctx))
 		o.dropOwnedSequenceRelation(seq)
 	}
-	// If this table was shadowing a permanent one, restore it. M0097-0003.
-	restoreTempShadow(o.ctx, strings.ToLower(name.Name))
 	// The table's and its indexes' storage is removed at commit
 	// (dropRelationStorage), so a rolled-back DROP keeps the data.
 	if err := dropRelationStorage(o.ctx, rel, true); err != nil {
@@ -9253,7 +9195,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, indexNameColumns(s.Columns, s.ColExprs), s.IncludeColumns, "idx")
 	}
-	idxName := parser.ObjectName{Schema: tbl.Schema, Name: name}
+	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	if _, exists := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
 		if s.IfNotExists {
 			return nil
@@ -9591,7 +9533,7 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 			continue
 		}
 		childIdxName := parser.ObjectName{
-			Schema: childTbl.Schema,
+			Schema: o.explicitSchema(childTbl.Schema),
 			Name:   o.autoIndexNameWithIncludes(childTbl, nameCols, s.IncludeColumns, "idx"),
 		}
 		if err := o.createBTreeIndex(s.Pos(), childIdxName, childTbl, s.Columns, s.ColExprs, s.Unique, false, s.NullsNotDistinct, parentIdx.ColDescending, parentIdx.ColNullsFirst, props); err != nil {
@@ -9814,7 +9756,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		if isIM {
 			for _, child := range im.IndexPartitionChildren(idx.OID, dbOid) {
 				if !withParent[child.OID] {
-					n := parser.ObjectName{Schema: child.Schema, Name: child.Name}
+					n := child.ExplicitName()
 					withParent[child.OID], queued[n.String()] = true, true
 					queue = append(queue, n)
 				}
@@ -10432,8 +10374,13 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		}
 		// AlterTableNamespace resolves the relation first, then the target
 		// namespace (LookupCreationNamespace → get_namespace_oid's 3F000).
-		if err := o.requireSchema(s.SetSchema, 0); err != nil {
-			return err
+		if !isTempSchemaName(s.SetSchema) {
+			if err := o.requireSchema(s.SetSchema, 0); err != nil {
+				return err
+			}
+		}
+		if tbl.Temp || isTempSchemaName(s.SetSchema) { // CheckSetNamespace
+			return &ExecError{Code: "0A000", Message: "cannot move objects into or out of temporary schemas"}
 		}
 		var defaults []sequenceDefault
 		oldRegistered := sequenceName(tbl)
@@ -10477,7 +10424,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			seq := sequenceRelation(o.ctx.Catalog, name, ctxSeqDBOid(o.ctx))
 			move := *s
 			move.Foreign = false // of a foreign table, too
-			move.Name = parser.ObjectName{Schema: seq.Schema, Name: seq.Name}
+			move.Name = seq.ExplicitName()
 			if err := o.execAlterTable(&move); err != nil {
 				return err
 			}
@@ -10813,6 +10760,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.RefTable.String())}
 			}
 			if err := checkForeignReferenced(o.ctx, act.RefTable); err != nil {
+				return err
+			}
+			if err := checkReferencedPersistence(tbl.Temp, tbl.Unlogged, refTbl); err != nil {
 				return err
 			}
 			// 42710 duplicate-name guard: an explicit CONSTRAINT name must not
@@ -11664,7 +11614,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if tbl.IsSequence {
 				defaults = sequenceDefaults(o.ctx, tbl)
 			}
-			oldObjName := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+			oldObjName := tbl.ExplicitName()
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
 			if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
@@ -11958,6 +11908,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !ok {
 				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.InheritParent.String())}
 			}
+			if parentTbl.Temp && !tbl.Temp {
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot inherit from temporary relation \"%s\"", parentTbl.Name)}
+			}
 			// Take a transaction-scoped AccessExclusiveLock on the child being added
 			// to the inheritance tree, mirroring PG ATExecAddInherit. No-op in
 			// autocommit / for system catalogs. M0118-0008 (alter-table-4).
@@ -12045,7 +11998,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 		case parser.AlterTableNoInherit:
 			// NO INHERIT parent_table — unregister the inheritance relationship.
-			parentTbl, ok := o.ctx.Catalog.LookupTable(act.InheritParent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			parentTbl, ok := o.lookupTableWithSearch(act.InheritParent)
 			if !ok {
 				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.InheritParent.String())}
 			}
@@ -13418,7 +13371,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 	if name == "" {
 		name = tbl.Name + "_pkey"
 	}
-	idxName := parser.ObjectName{Schema: tbl.Schema, Name: name}
+	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	// OptConsTableSpace: USING INDEX TABLESPACE name. M0095-0004i7.
 	consTSOID, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.IndexTablespace)
 	if tsErr != nil {
@@ -13733,7 +13686,7 @@ func (o *ddlOp) adoptExistingIndexAsConstraint(tbl *catalog.Table, act parser.Al
 		if !isIM {
 			return nil, &ExecError{Code: "XX000", Pos: pos, Message: "catalog does not support index rename"}
 		}
-		oldObjName := parser.ObjectName{Schema: idx.Schema, Name: idx.Name}
+		oldObjName := idx.ExplicitName()
 		newObjName := parser.ObjectName{Schema: idx.Schema, Name: constraintName}
 		if err := im.RenameIndex(oldObjName, newObjName, dbOid); err != nil {
 			return nil, &ExecError{Code: "42P07", Pos: pos, Message: err.Error()}
@@ -14054,7 +14007,7 @@ func (o *ddlOp) execAlterTableAddUnique(tbl *catalog.Table, act parser.AlterTabl
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, act.Columns, act.IncludeColumns, "key")
 	}
-	idxName := parser.ObjectName{Schema: tbl.Schema, Name: name}
+	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	// OptConsTableSpace: USING INDEX TABLESPACE name. M0095-0004i7.
 	consTSOID, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.IndexTablespace)
 	if tsErr != nil {
@@ -14094,7 +14047,7 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, act.Columns, act.IncludeColumns, "excl")
 	}
-	idxName := parser.ObjectName{Schema: tbl.Schema, Name: name}
+	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	method := act.ExclusionMethod
 	if method == "" {
 		method = "btree"
@@ -17472,7 +17425,7 @@ func (o *ddlOp) autoIndexNameWithIncludes(tbl *catalog.Table, keyColumns, includ
 	base := tbl.Name + "_" + strings.Join(deduped, "_") + "_" + suffix
 	candidate := base
 	for i := 1; ; i++ {
-		if _, exists := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: tbl.Schema, Name: candidate}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); !exists {
+		if _, exists := o.ctx.Catalog.LookupIndex(catalog.ExplicitName(tbl.Schema, candidate), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); !exists {
 			return candidate
 		}
 		candidate = fmt.Sprintf("%s%d", base, i)
@@ -18055,7 +18008,7 @@ func RunOnCommitActions(ctx *Context, sess *BasicSession) error {
 			// (tablecmds.c:19331); skip. M0134-0072.
 			continue
 		}
-		name := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+		name := tbl.ExplicitName()
 		switch a.Action {
 		case parser.OnCommitDeleteRows:
 			// A storage-less partitioned table has no heap to truncate, and the
@@ -21947,10 +21900,27 @@ func isKnownSeqType(dt string) bool {
 // execCreateSequence registers a new sequence in the process-global registry.
 // M0097-0009.
 func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
+	stmt := *s // may be run again, also by another session
+	s = &stmt
+	s.Name = o.creationName(s.Name)
+	switch {
+	case s.Temporary || o.isOwnTempSchema(s.Name.Schema):
+		if err := o.checkTempSchema(s.Name, 0); err != nil {
+			return err
+		}
+		s.Temporary = true
+		s.Name.Schema = o.tempSchema()
+	case s.Name.Schema == "":
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
+			s.Name.Schema = ws
+		}
+	}
 	name := s.Name.String()
+	seqObjName := s.Name
+	seqObjName.Schema = o.explicitSchema(seqObjName.Schema)
 	seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	if LookupSequence(name, seqDBOid) != nil && s.IfNotExists {
-		o.ctx.AddNotice(fmt.Sprintf("relation %q already exists, skipping", name))
+		o.ctx.AddNotice(fmt.Sprintf("relation %q already exists, skipping", s.Name.Name))
 		return nil
 	}
 	// Validate data type.
@@ -22058,7 +22028,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	// a 'p' and a 'u' row for the same relation, and a PG standby resolved
 	// the name to the 'p' one and tried to read the unlogged sequence's
 	// missing main fork during recovery (M0149-0077e).
-	o.createSeqCatalogTable(s.Name, name, s.Temporary, s.Unlogged)
+	o.createSeqCatalogTable(seqObjName, name, s.Temporary, s.Unlogged)
 	// Restart persistence: WAL-log the full sequence definition (no-op for
 	// TEMPORARY sequences — session-scoped). See RecordKindSequenceState.
 	WALLogSequenceState(o.ctx, name)
@@ -22476,6 +22446,19 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	if o.ctx.Pool == nil || o.ctx.Catalog == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "CREATE MATERIALIZED VIEW requires storage"}
 	}
+	stmt := *s // may be run again, also by another session
+	s = &stmt
+	s.Name = o.creationName(s.Name)
+	temp := o.isOwnTempSchema(s.Name.Schema)
+	switch {
+	case temp:
+		s.Name.Schema = o.tempSchema()
+	case s.Name.Schema == "":
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
+			s.Name.Schema = ws
+		}
+		s.Name.Schema = o.explicitSchema(s.Name.Schema)
+	}
 	// Check for existing relation before planning to avoid spurious runtime
 	// errors (e.g. division by zero) from constant folding in the query.
 	if _, exists := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
@@ -22536,11 +22519,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	}
 	tbl.IsMatView = true
 	tbl.IsPopulated = !s.WithNoData
-	// Set schema from search_path if not explicitly specified (mirrors CREATE TABLE). M0097-0025.
-	if s.Name.Schema == "" {
-		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
-			tbl.Schema = ws
-		}
+	if temp {
+		tbl.Temp, tbl.TempOwner = true, sessionTempOwner(o.ctx)
+		o.adoptTempStorage(tbl)
 	}
 	// Store the SELECT AST as the view query (for REFRESH).
 	tbl.View = s.Query
@@ -22582,9 +22563,9 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	if s.Concurrently && s.WithNoData {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "CONCURRENTLY and WITH NO DATA options cannot be used together"}
 	}
-	tbl, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	tbl, ok := o.lookupTableWithSearch(s.Name)
 	if !ok {
-		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("materialized view %q does not exist", s.Name.String())}
+		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" does not exist", s.Name.String())}
 	}
 	if !tbl.IsMatView {
 		return &ExecError{Code: "42809", Pos: s.Pos(), Message: fmt.Sprintf("%q is not a materialized view", s.Name.String())}
@@ -22598,7 +22579,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 		return err
 	}
 	if !relationStillExists(o.ctx, tbl) {
-		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("materialized view %q does not exist", s.Name.String())}
+		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" does not exist", s.Name.String())}
 	}
 	// REFRESH without CONCURRENTLY on a non-populated matview is fine (it populates it).
 	// But CONCURRENTLY requires the matview to already be populated.
@@ -22631,13 +22612,14 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	// comment) — the raw o.ctx.Catalog previously used here made REFRESH
 	// MATERIALIZED VIEW fail with a bogus error on any non-default database
 	// whose matview's FROM-table lives under that same non-default dbOid.
-	if err := analyzer.Analyze(tbl.View, o.planCatalog()); err != nil {
+	planCat := optimizer.ViewCatalog(o.planCatalog(), tbl)
+	if err := analyzer.Analyze(tbl.View, planCat); err != nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
 	}
 	var selectPlan optimizer.Node
 	if !s.WithNoData {
 		var err error
-		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(tbl.View, o.planCatalog()) }); err != nil {
+		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(tbl.View, planCat) }); err != nil {
 			return planErrorAsExec(err)
 		}
 	}
@@ -22854,7 +22836,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 								continue
 							}
 							walk(c.OID)
-							n := parser.ObjectName{Schema: c.Schema, Name: c.Name}
+							n := c.ExplicitName()
 							if !inSchema[n.String()] {
 								partitions = append(partitions, n)
 							}
@@ -23390,6 +23372,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	if objType == "materialized view" {
 		dropped := map[string]bool{}
 		for _, name := range s.Names {
+			name = o.resolveRelationBySearchPath(name)
 			if err := o.execDropOneMatView(name, s.IfExists, s.Behavior, s.Pos(), dropped, true); err != nil {
 				return err
 			}
@@ -25824,7 +25807,7 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 		return err
 	}
 	for _, tn := range ac.TableNames {
-		tbl, ok := im.LookupTable(tn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(tn)
 		if !ok || tbl == nil {
 			continue
 		}
@@ -25984,7 +25967,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// path. pg_dump chooses the COMMENT ON keyword from relkind (relkind='m'
 		// → MATERIALIZED VIEW, relkind='f' → FOREIGN TABLE); the stored
 		// pg_description row is keyword-agnostic. DU-002 slices 145, 146, 435.
-		tbl, ok := im.LookupTable(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
 			return undefinedRelation()
 		}
@@ -26149,13 +26132,13 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		im.SetComment(oidPgCast, cst.OID, 0, s.Description, commentDBOid(o.ctx))
 	case "index":
-		idx, ok := im.LookupIndex(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		idx, ok := o.lookupIndexWithSearch(s.ObjName)
 		if !ok {
 			return undefinedRelation()
 		}
 		im.SetComment(oidPgClass, idx.OID, 0, s.Description, commentDBOid(o.ctx))
 	case "column":
-		tbl, ok := im.LookupTable(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
 			return undefinedRelation()
 		}
@@ -26168,7 +26151,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		return &ExecError{Code: "42703", Pos: s.Pos(),
 			Message: fmt.Sprintf("column %q of relation %q does not exist", s.SubName, s.ObjName.String())}
 	case "constraint":
-		tbl, ok := im.LookupTable(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
 			return undefinedRelation()
 		}
@@ -26263,7 +26246,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// 2620) and objsubid 0, then re-emits `COMMENT ON TRIGGER <name> ON
 		// <table> IS '...'`. Resolve the trigger by name on the named table.
 		// DU-002 slice 370.
-		tbl, ok := im.LookupTable(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
 			return undefinedRelation()
 		}
@@ -26281,7 +26264,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// and objsubid 0, then re-emits `COMMENT ON POLICY <name> ON <table>
 		// IS '...'`. Resolve the policy by name on the named table. DU-002
 		// slice 371.
-		tbl, ok := im.LookupTable(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
 			return undefinedRelation()
 		}
@@ -26300,7 +26283,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// goopg models each CREATE RULE as a catalog.RuleInfo (with its own OID)
 		// on the owning table (DU-002 slice 324); resolve the rule by name there.
 		// DU-002 slice 372.
-		tbl, ok := im.LookupTable(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
 			return undefinedRelation()
 		}
@@ -26374,7 +26357,7 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	// Resolve the table that this statistics object refers to.
 	var tableOID uint32
 	if s.FromTable.Name != "" {
-		tbl, ok := im.LookupTable(s.FromTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		tbl, ok := o.lookupTableWithSearch(s.FromTable)
 		if ok {
 			tableOID = tbl.OID
 		}
@@ -26393,7 +26376,7 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	// expression element. DU-002 slice 316.
 	var exprs []string
 	for _, e := range s.Exprs {
-		if tbl, ok := im.LookupTable(s.FromTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
+		if tbl, ok := o.lookupTableWithSearch(s.FromTable); ok {
 			if err := rejectUserOperators(o.ctx, e, tbl.Columns, "statistics expressions"); err != nil {
 				return err
 			}
@@ -29387,19 +29370,9 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 			dbOID = im.DBOID()
 		}
 	}
-	// Resolve search_path schemas for unqualified names.
-	searchSchemas := lockTableSearchSchemas(o.ctx)
 	visited := make(map[uint32]bool)
 	for _, rel := range s.Relations {
-		tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: rel.Schema, Name: rel.Name}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok && rel.Schema == "" {
-			for _, sc := range searchSchemas {
-				tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: rel.Name}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if ok {
-					break
-				}
-			}
-		}
+		tbl, ok := o.lookupTableWithSearch(parser.ObjectName{Schema: rel.Schema, Name: rel.Name})
 		if !ok {
 			return &ExecError{
 				Code:    "42P01",
@@ -29587,7 +29560,7 @@ func collectExprTableRefs(expr parser.Expr, out *[]parser.RangeVar) {
 // Mirrors PostgreSQL: omit the schema prefix when the schema is in the
 // current search_path (it's implicit), qualify otherwise. M0097-0022.
 func dropCascadeObjectName(name parser.ObjectName, ctx *Context) string {
-	if name.Schema == "" {
+	if name.Schema == "" || isTempSchemaName(name.Schema) {
 		return name.Name
 	}
 	for _, sc := range lockTableSearchSchemas(ctx) {
@@ -29599,7 +29572,7 @@ func dropCascadeObjectName(name parser.ObjectName, ctx *Context) string {
 }
 
 // resolveRelationBySearchPath is RangeVarGetRelid's namespace search for an
-// unqualified relation name: a temporary relation (goopg keys those bare)
+// unqualified relation name: a temporary relation
 // first, then each search_path schema in order. It returns the name
 // qualified with the schema it resolved in (public stays bare, matching the
 // catalog's keying), or name unchanged when nothing resolves. Views created
@@ -29630,19 +29603,11 @@ func (o *ddlOp) resolveRelationBySearchPath(name parser.ObjectName) parser.Objec
 	return name
 }
 
-// lookupTableWithSearch finds a table by name, falling back to search_path schemas
-// for unqualified names. M0097-0022.
+// lookupTableWithSearch finds a relation as a query does: the first of its name
+// on the search path. A name that a statement gives must not be looked up in the
+// catalog directly, which prefers public.
 func (o *ddlOp) lookupTableWithSearch(name parser.ObjectName) (*catalog.Table, bool) {
-	tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	if !ok && name.Schema == "" {
-		for _, sc := range lockTableSearchSchemas(o.ctx) {
-			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: name.Name}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if ok {
-				break
-			}
-		}
-	}
-	return tbl, ok
+	return lookupTableOnSearchPath(o.ctx, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 }
 
 // lookupIndexWithSearch is lookupTableWithSearch for an index.

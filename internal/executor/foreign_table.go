@@ -348,6 +348,52 @@ func checkForeignReferenced(ctx *Context, ref parser.ObjectName) error {
 	return nil
 }
 
+// checkReferencedPersistence is the check of ATAddForeignKeyConstraint on the
+// persistence of the two tables.
+func checkReferencedPersistence(temp, unlogged bool, ref *catalog.Table) error {
+	msg := ""
+	switch {
+	case temp:
+		if !ref.Temp {
+			msg = "constraints on temporary tables may reference only temporary tables"
+		}
+	case unlogged:
+		if ref.Temp {
+			msg = "constraints on unlogged tables may reference only permanent or unlogged tables"
+		}
+	case ref.Temp || ref.Unlogged:
+		msg = "constraints on permanent tables may reference only permanent tables"
+	}
+	if msg == "" {
+		return nil
+	}
+	return &ExecError{Code: "42P16", Message: msg}
+}
+
+// checkCreateReferences is checkReferencedPersistence for a table to be made.
+func (o *ddlOp) checkCreateReferences(s *parser.CreateTableStmt) error {
+	refs := []parser.ObjectName{}
+	for _, c := range s.Columns {
+		if c.RefTable.Name != "" {
+			refs = append(refs, c.RefTable)
+		}
+	}
+	for _, fk := range s.TableForeignKeys {
+		refs = append(refs, fk.RefTable)
+	}
+	for _, ref := range refs {
+		if s.Temporary && ref.Name == s.Name.Name && (ref.Schema == "" || o.isOwnTempSchema(ref.Schema)) {
+			continue // the table itself
+		}
+		if tbl, ok := lookupTableOnSearchPath(o.ctx, ref, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
+			if err := checkReferencedPersistence(s.Temporary, s.Unlogged, tbl); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // checkForeignTableConstraints refuses in CREATE FOREIGN TABLE the constraints
 // a foreign table cannot have.
 func checkForeignTableConstraints(s *parser.CreateTableStmt) error {

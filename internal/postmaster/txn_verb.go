@@ -237,14 +237,10 @@ func (s *Server) writeBackConnTxState(ctx *executor.Context, connTx *connTxState
 	if connTx == nil {
 		return
 	}
-	if ctx.TempTableShadows != nil {
-		connTx.TempTableShadows = ctx.TempTableShadows
-	}
 	// Carry the session's ON COMMIT {DELETE ROWS|DROP} registrations across
 	// messages: an autocommit CREATE TEMP TABLE ... ON COMMIT ... runs in a
 	// message-scoped throwaway session (dispatch.go) whose registrations must
-	// survive to a later explicit COMMIT. Mirrors the TempTableShadows
-	// write-back above. M0134-0072.
+	// survive to a later explicit COMMIT. M0134-0072.
 	if bs, ok := ctx.Session.(*executor.BasicSession); ok {
 		connTx.OnCommitActions = bs.OnCommitActions()
 	}

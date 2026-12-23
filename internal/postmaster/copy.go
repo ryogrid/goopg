@@ -305,7 +305,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		ectx.IsStandby = s.cfg.IsStandby()
 	}
 	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx.Catalog = s.sessionCatalog(sess)
 	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.MultiXact = s.cfg.MultiXact
 	// The free space map and visibility map, as dispatch wires them for

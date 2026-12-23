@@ -126,7 +126,7 @@ func (o *ddlOp) clonePartitionIndex(pos int, part *catalog.Table, parentIdx *cat
 	if parentIdx.Primary && slices.ContainsFunc(o.ctx.Catalog.IndexesOnTable(part, dbOid), func(i *catalog.Index) bool { return i.Primary }) {
 		return &ExecError{Code: "42P16", Pos: pos, Message: fmt.Sprintf("multiple primary keys for table \"%s\" are not allowed", part.Name)}
 	}
-	name := parser.ObjectName{Schema: part.Schema}
+	name := parser.ObjectName{Schema: o.explicitSchema(part.Schema)}
 	if isConstraintIndex(parentIdx) {
 		base := partitionCloneIndexName(part.Name, parentIdx)
 		name.Name = base

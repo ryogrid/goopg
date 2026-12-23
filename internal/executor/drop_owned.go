@@ -60,7 +60,7 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 		if strings.HasPrefix(t.Schema, "pg_temp") || strings.HasPrefix(t.Schema, "pg_toast") {
 			continue
 		}
-		if live, ok := im.LookupTable(parser.ObjectName{Schema: t.Schema, Name: t.Name}, dbOid); ok {
+		if live, ok := im.LookupTable(t.ExplicitName(), dbOid); ok {
 			roots = append(roots, d.dropTableObject(o, live))
 			droppedOIDs[t.OID] = true
 		}
@@ -98,7 +98,7 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 		if droppedOIDs[t.OID] || len(t.Policies) == 0 {
 			continue
 		}
-		live, ok := o.lookupTableWithSearch(parser.ObjectName{Schema: t.Schema, Name: t.Name})
+		live, ok := o.lookupTableWithSearch(t.ExplicitName())
 		if !ok {
 			continue
 		}

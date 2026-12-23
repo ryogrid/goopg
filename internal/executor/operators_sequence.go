@@ -617,7 +617,7 @@ func SetSequencePageState(name string, lastValue, logCnt int64, called bool, dbO
 
 // sequenceName is the name under which the registry knows a sequence relation.
 func sequenceName(tbl *catalog.Table) string {
-	if tbl.Schema == "" || tbl.Schema == "public" || tbl.Temp {
+	if tbl.Schema == "" || tbl.Schema == "public" {
 		return tbl.Name
 	}
 	return tbl.Schema + "." + tbl.Name
@@ -666,11 +666,11 @@ func resolveSeqCatalogTable(ctx *Context, name string, dbOid uint32) *catalog.Ta
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
-	on := parser.ObjectName{Name: name}
-	if i := strings.LastIndex(name, "."); i >= 0 {
-		on = parser.ObjectName{Schema: name[:i], Name: name[i+1:]}
+	schema, bare := splitSeqName(name) // as the registry has it
+	if tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: bare}, dbOid); ok {
+		return tbl
 	}
-	if tbl, ok := ctx.Catalog.LookupTable(on, dbOid); ok {
+	if tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, dbOid); ok {
 		return tbl
 	}
 	return nil
@@ -1145,11 +1145,7 @@ func sequenceIsUnlogged(ctx *Context, name string, dbOid uint32) bool {
 	if ctx == nil || ctx.Catalog == nil {
 		return false
 	}
-	tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, dbOid)
-	if !ok || tbl == nil {
-		if i := strings.LastIndexByte(name, '.'); i > 0 {
-			tbl, ok = ctx.Catalog.LookupTable(parser.ObjectName{Schema: name[:i], Name: name[i+1:]}, dbOid)
-		}
-	}
+	schema, bare := splitSeqName(name)
+	tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: schema, Name: bare}, dbOid)
 	return ok && tbl != nil && tbl.Unlogged
 }

@@ -104,7 +104,7 @@ func (l *catalogLock) note(c undoCapture) {
 // WithUndo returns a handle on the same catalog whose changes are handed to
 // record as undo functions.
 func (c *InMemory) WithUndo(record func(undo func())) *InMemory {
-	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}}
+	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}, tempOwner: c.tempOwner}
 	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record, version: &c.inMemoryState.version}
 	return v
 }

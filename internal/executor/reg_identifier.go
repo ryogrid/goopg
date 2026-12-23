@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strconv"
@@ -773,10 +774,12 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 			// 33). Empty dbOid keeps the DefaultDBOid default for the SELECT/COPY
 			// siblings, whose callers predate the scoping.
 			if tbl, ok := im.LookupTableByOID(oid, dbOid...); ok {
-				return regOutQualified(tbl.Schema, tbl.Name, qualify(tbl.Schema))
+				own, hidden := im.TempVisibility(tbl.Schema, tbl.Name, dbOid...)
+				return regOutQualified(cmp.Or(tbl.Schema, "public"), tbl.Name, !own && (hidden || qualify(tbl.Schema)))
 			}
 			if idx, ok := im.LookupIndexByOID(oid, dbOid...); ok {
-				return regOutQualified(idx.Schema, idx.Name, qualify(idx.Schema))
+				own, hidden := im.TempVisibility(idx.Schema, idx.Name, dbOid...)
+				return regOutQualified(cmp.Or(idx.Schema, "public"), idx.Name, !own && (hidden || qualify(idx.Schema)))
 			}
 			// A synthetic TOAST relation OID (parent OID + 100M) or TOAST index
 			// OID (+200M) lives only in the virtual pg_class builder, not

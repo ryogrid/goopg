@@ -546,7 +546,7 @@ func (o *ddlOp) newColumnSequenceName(tbl *catalog.Table, column string) string 
 		if i > 0 {
 			name += strconv.Itoa(i)
 		}
-		if _, taken := o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: tbl.Schema, Name: name}, dbOid); !taken {
+		if _, taken := o.ctx.Catalog.LookupTable(catalog.ExplicitName(tbl.Schema, name), dbOid); !taken {
 			return name
 		}
 	}
@@ -579,9 +579,6 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 		if option.from != nil {
 			*option.to = *option.from
 		}
-	}
-	if tbl.Temp {
-		name.Schema = ""
 	}
 	seq := foldSeqName(name.String())
 	saveSequences(o.ctx, false, dbOid, seq)

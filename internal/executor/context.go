@@ -709,9 +709,6 @@ type Context struct {
 	LastSeqSet  bool
 	LastSeqName string // name of sequence that produced LastSeqVal (for drop-detection)
 
-	// TempTableShadows maps table name → original permanent *catalog.Table for
-	// CREATE TEMP TABLE shadowing. Populated by execCreateTable; restored on DROP.
-	TempTableShadows map[string]*catalog.Table
 	// PendingEnumValues tracks enum labels added via ALTER TYPE … ADD VALUE inside
 	// the current explicit transaction.  They must not be used until COMMIT.
 	// map[enumTypeName][label]=true.  Nil when not in an explicit transaction.

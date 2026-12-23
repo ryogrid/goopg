@@ -15,8 +15,7 @@ import (
 // session call it. The namespace itself stays.
 //
 // The drops are those of DROP TABLE and its siblings: an entry removed from
-// the catalog alone leaves its catalog rows, files and sequences behind, and
-// a permanent table of the same name stays hidden.
+// the catalog alone leaves its catalog rows, files and sequences behind.
 func DropSessionTempRelations(ctx *Context) error {
 	defer recordCatalogChanges(ctx, false)()
 	im, ok := ctx.Catalog.(*catalog.InMemory)
@@ -65,6 +64,9 @@ func DropSessionTempRelations(ctx *Context) error {
 		}
 	}
 	dropRowtypeRoutines(ctx, im, rowtypes, dbOid)
+	if ctx.OnCommitDDL != nil {
+		ctx.OnCommitDDL() // plans of these relations
+	}
 	return errors.Join(errs...)
 }
 
@@ -118,21 +120,52 @@ func (o *ddlOp) applyPendingTempDrop(name parser.ObjectName) error {
 	return nil
 }
 
-// setTempShadow notes that a temporary table hides the permanent table tbl, or
-// with nil that it does no more.
-func setTempShadow(ctx *Context, key string, tbl *catalog.Table) {
-	if ctx.TempTableShadows == nil {
-		ctx.TempTableShadows = make(map[string]*catalog.Table)
+// tempSchema is the session's temporary schema, which exists afterwards
+// (AccessTempTableNamespace). Without a session identity, in tests, it is "".
+func (o *ddlOp) tempSchema() string {
+	owner := sessionTempOwner(o.ctx)
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		im.EnsureTempNamespace(owner)
 	}
-	shadows := ctx.TempTableShadows
-	set := func(t *catalog.Table) {
-		if t == nil {
-			delete(shadows, key)
-		} else {
-			shadows[key] = t
-		}
+	return catalog.TempSchemaName(owner)
+}
+
+// checkTempSchema refuses a temporary relation in another schema
+// (RangeVarAdjustRelationPersistence).
+func (o *ddlOp) checkTempSchema(name parser.ObjectName, pos int) error {
+	if name.Schema == "" || o.isOwnTempSchema(name.Schema) {
+		return nil
 	}
-	old := shadows[key]
-	recordCatalogUndo(ctx, func() { set(old) })
-	set(tbl)
+	return &ExecError{Code: "42P16", Pos: pos, Message: "cannot create temporary relation in non-temporary schema"}
+}
+
+// isOwnTempSchema reports a schema name that means the session's temporary
+// schema.
+func (o *ddlOp) isOwnTempSchema(schema string) bool { return isOwnTempSchema(o.ctx, schema) }
+
+func isOwnTempSchema(ctx *Context, schema string) bool {
+	return schema == "pg_temp" || schema != "" && schema == catalog.TempSchemaName(sessionTempOwner(ctx))
+}
+
+// creationName is name for a relation to be made. With pg_temp first on the
+// search path, one without a schema is made there.
+func (o *ddlOp) creationName(name parser.ObjectName) parser.ObjectName {
+	if name.Schema == "" && o.isOwnTempSchema(currentWritableSchema(o.ctx)) {
+		name.Schema = "pg_temp"
+	}
+	return name
+}
+
+// explicitSchema is schema, or public for the "" the catalog stores for it, in
+// a session with temporary relations: there a name without a schema means one
+// of those first (catalog.ExplicitName).
+func (o *ddlOp) explicitSchema(schema string) string {
+	if schema != "" {
+		return schema
+	}
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok || im.TempNamespaceOID(sessionTempOwner(o.ctx)) == 0 {
+		return ""
+	}
+	return "public"
 }

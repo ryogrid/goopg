@@ -5584,7 +5584,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 		vrv.Columns = cols
 		restoreOwner := setViewOwner(cat, tbl)
-		node, vb, err := planSubqueryRangeVar(vrv, cat, sourceIdx, lateralCtx, ps, scope)
+		node, vb, err := planSubqueryRangeVar(vrv, ViewCatalog(cat, tbl), sourceIdx, lateralCtx, ps, scope)
 		restoreOwner()
 		if err != nil {
 			return nil, rangeBinding{}, err

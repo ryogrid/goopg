@@ -199,7 +199,7 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 		return err
 	}
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	if err := ctx.Catalog.DropIndex(parser.ObjectName{Schema: idx.Schema, Name: idx.Name}, dbOid); err != nil {
+	if err := ctx.Catalog.DropIndex(idx.ExplicitName(), dbOid); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {

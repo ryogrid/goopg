@@ -2213,11 +2213,10 @@ func (s *Server) dropTempRelations(sess *misc.SessionRegistry, connTx *connTxSta
 	ectx := executor.NewContext()
 	defer ectx.CloseSubPlans()
 	ectx.Ctx = context.Background() // the connection's is cancelled
-	ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
+	ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.sessionCatalog(sess), s.cfg.TxnMgr
 	ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, tx
 	ectx.CurrentDatabaseOid = dbOid
 	ectx.AdvisorySessionIdentity = sess
-	ectx.TempTableShadows = connTx.TempTableShadows
 	if ectx.Snap, err = s.cfg.TxnMgr.SnapshotFor(tx); err != nil {
 		_ = s.cfg.TxnMgr.Rollback(tx)
 		return err
