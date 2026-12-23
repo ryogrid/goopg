@@ -42,6 +42,9 @@ type SchemaColumn struct {
 	Name           string
 	Type           catalog.Type
 	SourceTableIdx int16
+	// Alias is the name that the query gave the column of a table, if any
+	// (FROM t AS x (a, b)); Name stays the table's. For EXPLAIN and messages only.
+	Alias string
 	// Resjunk marks a column that rides the row for an enclosing operator's
 	// use but is not part of the user-visible output — PostgreSQL's resjunk
 	// targetlist mark. Today only the rowmark ctid columns injected by
@@ -851,6 +854,9 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// Aliases are the names of the elements of a whole-row reference to a table
+	// whose columns the query named.
+	Aliases []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
 }

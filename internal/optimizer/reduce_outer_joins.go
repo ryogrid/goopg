@@ -175,6 +175,7 @@ func collectTableNames(item *parser.FromExpr, cat catalog.Catalog, dst map[strin
 	// Base RangeVar
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: item.Base.Schema, Name: item.Base.Name})
 	if ok {
+		tbl = aliasedTable(item.Base, tbl)
 		if item.Base.Alias != "" {
 			dst[item.Base.Alias] = tbl
 		} else {
@@ -189,6 +190,7 @@ func collectTableNames(item *parser.FromExpr, cat catalog.Catalog, dst map[strin
 		}
 		tbl, ok := cat.LookupTable(parser.ObjectName{Schema: j.Right.Schema, Name: j.Right.Name})
 		if ok {
+			tbl = aliasedTable(j.Right, tbl)
 			if j.Right.Alias != "" {
 				dst[j.Right.Alias] = tbl
 			} else {
