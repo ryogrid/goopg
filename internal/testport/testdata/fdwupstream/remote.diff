@@ -1927,9 +1927,9 @@
 -               Cache Mode: binary
 +               Index Cond: (ref_0."C 1" <= 10)
 +               Filter: (ref_0."C 1" < 10)
-+         ->  Merge Right Join
++         ->  Hash Right Join
 +               Output: c2, c3, ref_3.c1, ref_3.c2, ref_3.c3, ref_3.c4, ref_3.c5, ref_3.c6, ref_3.c7, ref_3.c8
-+               Merge Cond: (ref_1.c3 = ref_3.c3)
++               Hash Cond: (ref_1.c3 = ref_3.c3)
                 ->  Foreign Scan on public.ft1 ref_1
 -                     Output: ref_1.c3, ref_0.c2
 -                     Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
@@ -1938,12 +1938,14 @@
 -         ->  Foreign Scan on public.ft2 ref_3
 -               Output: ref_3.c3
 -               Remote SQL: SELECT c3 FROM "S 1"."T 1" WHERE ((c3 = '00001'))
+-(19 rows)
 +                     Output: ref_1.c3
 +                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
-+               ->  Foreign Scan on public.ft2 ref_3
-+                     Output: ref_3.c3
-+                     Remote SQL: SELECT c3 FROM "S 1"."T 1"
- (19 rows)
++               ->  Hash
++                     ->  Foreign Scan on public.ft2 ref_3
++                           Output: ref_3.c3
++                           Remote SQL: SELECT c3 FROM "S 1"."T 1"
++(20 rows)
 #### 1126 subquery,output,unique,rtindex,columns
 # explain (verbose, costs off)
 # select sum(q.a), count(q.b) from ft4 left join (select 13, avg(ft1.c1), sum(ft2.c1) from ft1 right join ft2 on (ft1.c1 = ft2.c1)) q(a, b, c) on (ft4.c1 <= q.b);
@@ -3258,12 +3260,11 @@
 +--------------------------------------------------------------------------------
   LockRows
 -   Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
--   ->  Hash Join
++   Output: bar.f1, bar.f2
+    ->  Hash Join
 -         Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
 -         Inner Unique: true
-+   Output: bar.f1, bar.f2
-+   ->  Hash Semi Join
-+         Output: bar.f1, bar.f2, bar.tableoid
++         Output: bar.f1, bar.f2, bar.tableoid, f1
           Hash Cond: (bar.f1 = foo.f1)
           ->  Append
                 ->  Seq Scan on public.bar bar_1
@@ -3276,23 +3277,21 @@
 +                     Remote SQL: SELECT f1, f2, f3 FROM public.loct2 FOR UPDATE
           ->  Hash
 -               Output: foo.ctid, foo.f1, foo.*, foo.tableoid
--               ->  HashAggregate
+                ->  HashAggregate
 -                     Output: foo.ctid, foo.f1, foo.*, foo.tableoid
--                     Group Key: foo.f1
--                     ->  Append
--                           ->  Seq Scan on public.foo foo_1
++                     Output: f1
+                      Group Key: foo.f1
+                      ->  Append
+                            ->  Seq Scan on public.foo foo_1
 -                                 Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
--                           ->  Foreign Scan on public.foo2 foo_2
++                                 Output: foo_1.f1
+                            ->  Foreign Scan on public.foo2 foo_2
 -                                 Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
 -(23 rows)
-+               ->  Append
-+                     ->  Seq Scan on public.foo foo_1
-+                           Output: foo_1.f1
-+                     ->  Foreign Scan on public.foo2 foo_2
-+                           Output: f1
-+                           Remote SQL: SELECT f1 FROM public.loct1
-+(18 rows)
++                                 Output: f1
++                                 Remote SQL: SELECT f1 FROM public.loct1
++(21 rows)
 #### 2442 rowmark,join,output,unique,columns
 # explain (verbose, costs off)
 # select * from bar where f1 in (select f1 from foo) for share;
@@ -3302,12 +3301,11 @@
 +-------------------------------------------------------------------------------
   LockRows
 -   Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
--   ->  Hash Join
++   Output: bar.f1, bar.f2
+    ->  Hash Join
 -         Output: bar.f1, bar.f2, bar.ctid, foo.ctid, bar.*, bar.tableoid, foo.*, foo.tableoid
 -         Inner Unique: true
-+   Output: bar.f1, bar.f2
-+   ->  Hash Semi Join
-+         Output: bar.f1, bar.f2, bar.tableoid
++         Output: bar.f1, bar.f2, bar.tableoid, f1
           Hash Cond: (bar.f1 = foo.f1)
           ->  Append
                 ->  Seq Scan on public.bar bar_1
@@ -3320,23 +3318,21 @@
 +                     Remote SQL: SELECT f1, f2, f3 FROM public.loct2 FOR SHARE
           ->  Hash
 -               Output: foo.ctid, foo.f1, foo.*, foo.tableoid
--               ->  HashAggregate
+                ->  HashAggregate
 -                     Output: foo.ctid, foo.f1, foo.*, foo.tableoid
--                     Group Key: foo.f1
--                     ->  Append
--                           ->  Seq Scan on public.foo foo_1
++                     Output: f1
+                      Group Key: foo.f1
+                      ->  Append
+                            ->  Seq Scan on public.foo foo_1
 -                                 Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
--                           ->  Foreign Scan on public.foo2 foo_2
++                                 Output: foo_1.f1
+                            ->  Foreign Scan on public.foo2 foo_2
 -                                 Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
 -(23 rows)
-+               ->  Append
-+                     ->  Seq Scan on public.foo foo_1
-+                           Output: foo_1.f1
-+                     ->  Foreign Scan on public.foo2 foo_2
-+                           Output: f1
-+                           Remote SQL: SELECT f1 FROM public.loct1
-+(18 rows)
++                                 Output: f1
++                                 Remote SQL: SELECT f1 FROM public.loct1
++(21 rows)
 #### 2452 rowmark,join,output,unique,columns
 # explain (verbose, costs off)
 # select * from bar where f1 in (select f1 from foo2) for share;
@@ -3346,12 +3342,11 @@
 +-------------------------------------------------------------------------------
   LockRows
 -   Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
--   ->  Hash Join
++   Output: bar.f1, bar.f2
+    ->  Hash Join
 -         Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.tableoid
 -         Inner Unique: true
-+   Output: bar.f1, bar.f2
-+   ->  Hash Semi Join
-+         Output: bar.f1, bar.f2, bar.tableoid
++         Output: bar.f1, bar.f2, bar.tableoid, f1
           Hash Cond: (bar.f1 = foo2.f1)
           ->  Append
                 ->  Seq Scan on public.bar bar_1
@@ -3364,25 +3359,23 @@
 +                     Remote SQL: SELECT f1, f2, f3 FROM public.loct2 FOR SHARE
           ->  Hash
 -               Output: foo2.*, foo2.f1, foo2.tableoid
--               ->  HashAggregate
+                ->  HashAggregate
 -                     Output: foo2.*, foo2.f1, foo2.tableoid
--                     Group Key: foo2.f1
--                     ->  Append
--                           ->  Foreign Scan on public.foo2 foo2_1
++                     Output: f1
+                      Group Key: foo2.f1
+                      ->  Append
+                            ->  Foreign Scan on public.foo2 foo2_1
 -                                 Output: foo2_1.*, foo2_1.f1, foo2_1.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct1
--                           ->  Foreign Scan on public.foo2child foo2_2
++                                 Output: foo2_1.f1
++                                 Remote SQL: SELECT f1 FROM public.loct1
+                            ->  Foreign Scan on public.foo2child foo2_2
 -                                 Output: foo2_2.*, foo2_2.f1, foo2_2.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct4
 -(24 rows)
-+               ->  Append
-+                     ->  Foreign Scan on public.foo2 foo2_1
-+                           Output: foo2_1.f1
-+                           Remote SQL: SELECT f1 FROM public.loct1
-+                     ->  Foreign Scan on public.foo2child foo2_2
-+                           Output: foo2_2.f1
-+                           Remote SQL: SELECT f1 FROM public.loct4
-+(19 rows)
++                                 Output: foo2_2.f1
++                                 Remote SQL: SELECT f1 FROM public.loct4
++(22 rows)
 #### 2461 rowmark,join,output,unique,columns
 # explain (verbose, costs off)
 # select * from bar where f1 in (select f1 from foo2) for share;
@@ -3392,12 +3385,11 @@
 +-------------------------------------------------------------------------------
   LockRows
 -   Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
--   ->  Hash Join
++   Output: bar.f1, bar.f2
+    ->  Hash Join
 -         Output: bar.f1, bar.f2, bar.ctid, foo2.*, bar.*, bar.tableoid, foo2.ctid, foo2.tableoid
 -         Inner Unique: true
-+   Output: bar.f1, bar.f2
-+   ->  Hash Semi Join
-+         Output: bar.f1, bar.f2, bar.tableoid
++         Output: bar.f1, bar.f2, bar.tableoid, f1
           Hash Cond: (bar.f1 = foo2.f1)
           ->  Append
                 ->  Seq Scan on public.bar bar_1
@@ -3410,23 +3402,21 @@
 +                     Remote SQL: SELECT f1, f2, f3 FROM public.loct2 FOR SHARE
           ->  Hash
 -               Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
--               ->  HashAggregate
+                ->  HashAggregate
 -                     Output: foo2.*, foo2.f1, foo2.ctid, foo2.tableoid
--                     Group Key: foo2.f1
--                     ->  Append
--                           ->  Foreign Scan on public.foo2 foo2_1
++                     Output: f1
+                      Group Key: foo2.f1
+                      ->  Append
+                            ->  Foreign Scan on public.foo2 foo2_1
 -                                 Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
--                           ->  Seq Scan on public.foo2child foo2_2
++                                 Output: foo2_1.f1
++                                 Remote SQL: SELECT f1 FROM public.loct1
+                            ->  Seq Scan on public.foo2child foo2_2
 -                                 Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
 -(23 rows)
-+               ->  Append
-+                     ->  Foreign Scan on public.foo2 foo2_1
-+                           Output: foo2_1.f1
-+                           Remote SQL: SELECT f1 FROM public.loct1
-+                     ->  Seq Scan on public.foo2child foo2_2
-+                           Output: foo2_2.f1
-+(18 rows)
++                                 Output: foo2_2.f1
++(21 rows)
 #### 2468 inherit,output,unique
 # explain (verbose, costs off)
 # update bar set f2 = f2 + 100 where f1 in (select f1 from foo);
@@ -3456,8 +3446,8 @@
 +                       ->  Foreign Scan on public.foo2 foo_5
 +                             Output: f1
 +                             Remote SQL: SELECT f1 FROM public.loct1
-+         ->  Hash Semi Join
-+               Output: bar_2.f1, bar_2.f2, bar_2.f3, bar_2.ctid
++         ->  Hash Join
++               Output: bar_2.f1, bar_2.f2, bar_2.f3, bar_2.ctid, f1
 +               Hash Cond: (bar_2.f1 = foo.f1)
                 ->  Foreign Scan on public.bar2 bar_2
 -                     Output: bar_2.f2, bar_2.f1, bar_2.tableoid, bar_2.ctid, bar_2.*
@@ -3468,18 +3458,24 @@
 -               ->  HashAggregate
 -                     Output: foo.ctid, foo.f1, foo.*, foo.tableoid
 -                     Group Key: foo.f1
-+               ->  Hash
-                      ->  Append
-                            ->  Seq Scan on public.foo foo_1
+-                     ->  Append
+-                           ->  Seq Scan on public.foo foo_1
 -                                 Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
-+                                 Output: foo_1.f1
-                            ->  Foreign Scan on public.foo2 foo_2
+-                           ->  Foreign Scan on public.foo2 foo_2
 -                                 Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
 -(25 rows)
-+                                 Output: f1
-+                                 Remote SQL: SELECT f1 FROM public.loct1
-+(28 rows)
++               ->  Hash
++                     ->  HashAggregate
++                           Output: f1
++                           Group Key: foo.f1
++                           ->  Append
++                                 ->  Seq Scan on public.foo foo_1
++                                       Output: foo_1.f1
++                                 ->  Foreign Scan on public.foo2 foo_2
++                                       Output: f1
++                                       Remote SQL: SELECT f1 FROM public.loct1
++(31 rows)
 #### 2475 inherit,output
 # explain (verbose, costs off)
 # update bar set f2 = f2 + 100

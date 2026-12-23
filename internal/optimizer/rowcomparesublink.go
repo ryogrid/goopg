@@ -63,8 +63,6 @@ func checkAnySublink(x *parser.InExpr, cat catalog.Catalog, op Expr, inner Node)
 		if row, ok := op.(*RowExpr); ok {
 			want = len(row.Elems) // ROW(t.*) is expanded
 		}
-	} else if _, wholeRow := op.(*RowExpr); wholeRow {
-		return op, nil
 	}
 	have := len(visibleColumns(inner))
 	switch {
@@ -72,6 +70,10 @@ func checkAnySublink(x *parser.InExpr, cat catalog.Catalog, op Expr, inner Node)
 		return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "subquery has too many columns"}
 	case have < want:
 		return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "subquery has too few columns"}
+	}
+	if whole, ok := op.(*RowExpr); ok && !isRow {
+		// A table's row is one value; without this its columns would be compared.
+		return &RowExpr{pos: whole.pos, Elems: []Expr{whole}, Types: []catalog.Type{{Name: "record"}}}, nil
 	}
 	left := []Expr{op}
 	if c, ok := op.(*StringConst); ok && c.IsUntyped() && want == 1 && isComparisonName(anyOperatorName(x)) {

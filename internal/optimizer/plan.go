@@ -371,7 +371,7 @@ type ExistsExpr struct {
 	//
 	// `Plan` is produced eagerly, at expression-resolution time, by
 	// `planExistsExpr` -> `planSelectWithParent` — a full recursive planner
-	// run that happens BEFORE `unnestSubqueriesInPlan` and before either
+	// run that happens before the
 	// join search (planner.go:1499 vs :1539/:1540). That ordering is the
 	// route defect `m0142-0008a-3i-lateral-route-recon.md` names: by the
 	// time the unnest turns this sublink into a pinned Semi/Anti join, its
@@ -610,8 +610,7 @@ func (*ColumnRef) exprNode()  {}
 // the parent chain instead of locally.
 //
 // SourceTableIdx mirrors `ColumnRef.SourceTableIdx` for the
-// outer-scope binding, used by `unnestExistsExpr.resolveOuterIdx`
-// (M0071-0009) to disambiguate self-join outer references when
+// outer-scope binding, to disambiguate self-join outer references when
 // the Anti-join's residual `l3.l_suppkey <> l1.l_suppkey`
 // otherwise falls back to the original (potentially stale) Index.
 type OuterColumnRef struct {
@@ -632,17 +631,6 @@ type OuterColumnRef struct {
 
 func (e *OuterColumnRef) Pos() int { return e.pos }
 func (*OuterColumnRef) exprNode()  {}
-
-// unnestParam records one correlation pair extracted from an
-// unnestable subquery: the outer-scope column reference and
-// the subquery-side column it is equijoined with.
-type unnestParam struct {
-	OuterRef *OuterColumnRef
-	SubCol   *ColumnRef
-	// Aliases are further occurrences of the same correlation pair
-	// (dedupeUnnestParams): the clone replaces them like OuterRef.
-	Aliases []*OuterColumnRef
-}
 
 // ParamRef passes through a bind-parameter placeholder. The executor
 // supplies values at execute time.
@@ -1730,26 +1718,10 @@ type Join struct {
 	// RelOptInfo.Rows has baserestrictinfo selectivity already applied (§3.23).
 	OuterRows float64
 	InnerRows float64
-	// SJInfo is an inert SpecialJoinInfo attached by unnestExistsExpr for
-	// JoinTypeSemi/JoinTypeAnti joins built from EXISTS/NOT EXISTS
-	// unnesting. M0142-0008a-2: nil for every other join constructor, and
-	// UNREAD by every existing consumer — it exists so a future DP-search
-	// participant (M0142-0008a-3) has a ready-built value rather than
-	// reconstructing it, not to change today's plan shape. See
-	// docs/design/0100-0149/m0142-0008a-1-semi-anti-sji-design.md §4.1.
+	// SJInfo is the placeholder SpecialJoinInfo of a SEMI or ANTI join that the
+	// outer-join reduction made (demotedAntiSJInfo); nil for other joins.
 	SJInfo *SpecialJoinInfo
-	// FlattenedRHS marks a Semi/Anti join whose Right side is a flattened
-	// sublink body — real scan leaves and body quals spliced in place of the
-	// opaque planned subtree (M0142-0008a-3i-route-a step 2). It is set by
-	// the unnest only when the retained parser body passes
-	// `sublinkBodyIsSimple` AND `decomposeFlatBodyTree` decomposes the plan
-	// cleanly; `extractSearchLeaves` then emits one leaf per body relation
-	// instead of the single opaque RHS leaf. False everywhere else — an
-	// unmarked Semi/Anti keeps its whole RHS as one synthetic leaf, the
-	// pre-step-2 shape. The flag changes nothing outside the seam walk:
-	// whether or not the search runs, the join executes the same rows.
-	FlattenedRHS bool
-	schema       Schema
+	schema Schema
 }
 
 func (n *Join) Pos() int { return n.pos }
@@ -1766,8 +1738,7 @@ func (n *Join) WithSchemaForTest(schema Schema) *Join {
 // M0125-0008: Semi / Anti joins emit the OUTER (Left) row only, so
 // their layout is by definition Left's *current* output. Every
 // construction site already sets `schema` to a copy of
-// `Left.Output()` (unnest.go, three sites) and predp.go refreshes it
-// after join-order search — but `rewriteMultiWayChain` runs later and
+// `Left.Output()` — but `rewriteMultiWayChain` runs later and
 // re-sorts the subtree below the pinned semi/anti spine IN PLACE,
 // which leaves that copy a stale *permutation* of the real layout.
 // A pass that re-resolved an ancestor's keys by name did so

@@ -106,12 +106,12 @@ after `pullUpSublinksIntoJointree` and before the quals are partitioned. It give
 the outer references become `ExecParamRef`s **before the body is planned**, so that no nested loop in it can take them for its own (§2.0). Then
 `relidsOfExpr`, `translateToLayout`, narrowing and the executor need no special case. The restrictions in `preLowerSpanningScalarSublinks`
 (pulled-up subqueries, `sublinkArgsNameBaseRelations`) go once Args are resolved through `ctx.pulledDerived` like any other column.
-What still looks for `OuterColumnRef` after planning, `unnestSubqueriesInPlan` and the EXISTS→ANY conversion, must come first (2.8).
+What still looks for `OuterColumnRef` after planning, the EXISTS→ANY conversion, must come first (2.8).
 
-**Done**, with one deviation: the body is still planned with `OuterColumnRef`s. Replacing them earlier needs the pull-up decision before the body is planned, which the legacy conversion (P16-8) does not allow. Instead one function, `lowerSublink`, makes the references of a finished
+**Done**, with one deviation: the body is still planned with `OuterColumnRef`s. Replacing them earlier needs the pull-up decision before the body is planned. Instead one function, `lowerSublink`, makes the references of a finished
 sublink its Args, for every kind (scalar, EXISTS, IN also of rows, `ARRAY(SELECT)`) and every node in the body (set operations, windows, lateral joins); §2.0 has its own correction. `lowerClauseSublinks` calls it in the search for each condition of WHERE and of inner and outer ON clauses
-before the conditions are placed, also with pulled-up subqueries and references to a query further out. Such a condition is then evaluated at its join, or in the scan if it reads one relation. Two kinds wait: a WHERE condition that
-`unnestSubqueriesInPlan` still makes a join of, and one on a single relation that is placed already as it is. If a sublink cannot be lowered (it reads a correlated CTE of an outer query, or a row of UPDATE's SET list), WHERE is evaluated above the tree and an ON clause of an outer join makes the search decline.
+before the conditions are placed, also with pulled-up subqueries and references to a query further out. Such a condition is then evaluated at its join, or in the scan if it reads one relation. One kind waits: a condition
+on a single relation that is placed already as it is. If a sublink cannot be lowered (it reads a correlated CTE of an outer query, or a row of UPDATE's SET list), WHERE is evaluated above the tree and an ON clause of an outer join makes the search decline.
 Found on the way: a correlated CTE read from a nested sublink took its outer columns from the wrong level (`plannedCTE.declLevel`).
 
 Trial: counting the references at the delay tests corrected the WHERE cases. Declining the search when the ON of an outer join has such a sublink corrected the first
@@ -119,7 +119,7 @@ query. Counting them *without* lowering makes things worse (11 and 14 `out of ra
 
 ### 2.2 `walkExprTree` does not see all children
 
-`walkExprTree` (`optimizer/unnest.go:1130`, 129 mentions) has its own list of node kinds. IS DISTINCT FROM, IS TRUE, COLLATE, IN and the escape of LIKE are
+`walkExprTree` (`optimizer/planwalk.go`, 129 mentions) has its own list of node kinds. IS DISTINCT FROM, IS TRUE, COLLATE, IN and the escape of LIKE are
 missing. A correlated sublink below them counts as uncorrelated and becomes an InitPlan, or its parameter is never set.
 Change: build it on `exprChildSlots` (`exprwalk.go`), which knows all kinds and fails for an unknown one, and drop the
 second visit of the operand in `deepVisitSublinkChildren` (:693). Trial: the classes `depth=0` and `$-1` disappear.
@@ -189,20 +189,33 @@ A RIGHT JOIN that is first in its chain now takes part in the search and gets Po
 both. `joinrestrict.go:309` sets `isEquijoin` without looking at volatility, and its comment names the rule. PostgreSQL: `check_mergejoinable` and `check_hashjoinable`
 (initsplan.c) refuse clauses with volatile functions; the plan is a nested loop. Upstream line 1067 (`join`) is this.
 
-**Done** in all places that make keys: the clauses of the search (`dropVolatileKeys`), joins planned without it and the late list of keys (`forEachEqualityForHash`). The legacy conversions of sublinks
+**Done** in all places that make keys: the clauses of the search (`dropVolatileKeys`), joins planned without it and the late list of keys (`forEachEqualityForHash`). The conversions of sublinks
 refuse a volatile left side of IN and a volatile condition of EXISTS, as `convert_ANY_sublink_to_join` and `convert_EXISTS_sublink_to_join` do. Upstream 1067 has PostgreSQL's shape now; its entry stays for `output,names`.
 
-### 2.8 ANY sublinks: two conversions, both too eager
+### 2.8 EXISTS and ANY sublinks: one conversion
 
 - `1 IN (SELECT ... WHERE <correlated>)`: XX000. `convert_ANY_sublink_to_join` (subselect.c:1333) requires that the test expression contains Vars of the upper query. Add the
-  test to `anyPullupConjunct` (`jointreepullup.go:1504`) and `canUnnestInExprDepth` (`unnest.go:2378`).
-- `unnestInExpr` (`unnest.go:2518`) keeps the body as one opaque input with one output column, though the correlated conditions left over read other
+  test to `anyPullupConjunct`.
+- `unnestInExpr` (`unnest.go`, gone) kept the body as one opaque input with one output column, though the correlated conditions left over read other
   columns of it: XX000, a panic, or silently `r3.a < r3.a`. Decline when the body is not flattened and conditions are left over.
 
 **Done** (`readsOwnLevel`, for the uncorrelated form too). `1 IN (SELECT ...)` is a SubPlan now, as in PostgreSQL.
-`unnest.go` (4425 lines) works on finished plans and exists because the pull-up declined shapes. Correlated derived bodies ("any-derived-body-correlated",
-:1647) are the last frequent one; PostgreSQL makes them LATERAL. Plan: 2.1 first, then the pull-up accepts these, then the legacy path is deleted for EXISTS and
-IN. That is worth its own task (P16-8), because the two paths decide differently about the same query.
+There were two conversions: the pull-up into the join tree, and `unnest.go` (4425 lines), which rewrote finished plans whatever the pull-up had declined. They decided differently about the same query,
+so a sublink's fate depended on the shape of its FROM. **Done (P16-8)**: only `pullUpSublinksIntoJointree` (`jointreepullup.go`) is left, and it follows prepjointree.c and subselect.c:
+
+- EXISTS: `simplifyExistsQuery` is `simplify_EXISTS_query` (no aggregate, HAVING, set operation, window, OFFSET, locking clause or WITH; a constant LIMIT > 0, ORDER BY, GROUP BY, DISTINCT and the target list are dropped).
+  The condition must read the upper query and be free of volatile functions, the rest of the body must not read it. A FROM of plain relations and joins becomes leaves of the search; any other FROM is planned as one leaf that emits the columns that the condition reads.
+- ANY, with every operator and for rows: the body becomes leaves if it is a simple query, otherwise one subquery leaf. A body that reads the upper query is a **lateral** leaf: `bms_union` of `convert_ANY_sublink_to_join`, here
+  `RelOptInfo.lateral`, and its paths are parameterised by the relations that it reads, so that only a nested loop with these outside is possible.
+- The body's own sublinks are pulled up in the body, also when they read the grandparent. An `x IN` or EXISTS in the ON clause of an inner join is one in WHERE (`takeInnerOnSublinks`), as in `pull_up_sublinks_jointree_recurse`.
+- A sublink that is not converted is a SubPlan. Nothing else makes a join of it later, scalar sublinks included.
+
+Wrong results that went with the second conversion: 11 of 725 forms of a sublink (a body with a FULL or LEFT JOIN, a function of an outer column in FROM, a row in IN, a keyless semi join); `from v, unnest(j.a) x where x = v.p` inside a body
+compared text with int. Below NOT EXISTS a nested sublink was joined to the query outside, which removed rows that the anti join must keep. Two semijoins on the same column gave XX000, because a clause between their two inner sides was derived (`semiecderive.go`).
+`testdata/selectitems/pulled_sublinks.sql` and `lateral_functions.sql` hold all of them.
+
+What is different from PostgreSQL: a sublink in the ON clause of an outer join stays a SubPlan (PostgreSQL pulls it into the nullable side if it reads nothing else); a derived body inside a pulled body that reads the grandparent stays one; `NOT (NOT EXISTS ...)` is pulled up here and
+not in PostgreSQL; a lateral FROM item written by the user stays outside the search, a semi join is then made above FROM; a lateral leaf is never part of a parallel plan; a semi join to a body that is unique per row is shown as `Nested Loop Semi Join` where PostgreSQL shows a plain Nested Loop.
 
 ### 2.9 The server ends the connection
 
@@ -468,7 +481,7 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 | P16-5 | Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted | P16-4 | M | `jointreepullup.go`, `specialjoin.go`, `joinsearchseam.go`, `remove_self_joins.go`, `foreignclause.go` | generator; join and dmljoin tests |
 | P16-6 | `tableoid` of a missing row (§4) | – | S | `planner.go`, `foreignsearch.go` | join "tableoid is not NULL for the missing row" |
 | P16-7 | Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6) | P16-5 | L | `parser/ast.go`, grammar, `planner.go`, `reduce_outer_joins.go`, `derivedpullup.go`, `foreigndirect.go` | generator at zero; 585, 607, 1567, probably 1383 and 1473; join "does not reduce this FULL join"; dmljoin "a subquery or a view in FROM", "an outer join in USING" |
-| P16-8 | One conversion of EXISTS and IN; lateral bodies; the legacy one deleted | P16-4, P16-7 | L | `jointreepullup.go`, `unnest.go` | probably 1419; TPC-DS plans compared |
+| P16-8 | One conversion of EXISTS and IN; lateral bodies; the legacy one deleted (**done**, 2.8) | P16-4, P16-7 | L | `jointreepullup.go`, `unnest.go` | 1419 is another cause (order of the entries, 14); TPC-DS plans compared |
 | P16-9 | Aggregate levels (§5) | P16-4 | M | resolver, `planner.go` | 914, 925 |
 | P16-10 | FULL joins in the search, 0A000 when no path exists; identity 3 for outer joins; tie order (§8) | P16-7 | M | `joinpaths.go`, `specialjoin.go`, `operators_join_agg.go` | 316, 320, 548, 3294; join and upper "another plan" with FULL |
 | P16-11 | `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW | P14-1, P14-7b, P14-7c, P16-5, P16-7, P17-1 | L | `planchange.go` (new), `planner.go`, `plan.go`, `foreignmodify.go`, `epqplan.go`, `operators_storage.go`, `operators_explain.go` | isolation family with `eval-plan-qual`; regress `update`, `delete`, `join`, `rowsecurity`, `updatable_views`; the 3000-row case under 20 ms; EXPLAIN as PostgreSQL's. From P14-14: 1557, 1600, 1621, 1630 lose `epq` |

@@ -576,6 +576,14 @@ type resolveContext struct {
 	// they rename) and the bodies' resolved WHERE conjuncts, ANDed into this
 	// scope's WHERE by planSelect.
 	pulledDerived []*pulledDerivedRel
+	// pullupModes holds the sublinks that are not to be pulled up as flat lists
+	// of relations, by body (demotePullup); opaqueFrom says that the FROM clause
+	// is one leaf (searchAboveFrom).
+	pullupModes map[*parser.SelectStmt]pullupMode
+	opaqueFrom  bool
+	// repeatPullup pulls the sublinks up again without the one that the search
+	// refused. false if there is none.
+	repeatPullup func() bool
 	// foreignNeed and foreignRTLen are what the query reads and the length of its
 	// range table, for foreign scans (annotateForeignLeaves).
 	foreignNeed  *foreignNeed
@@ -1408,8 +1416,7 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 
 // planSelectWithSettings plans one SELECT scope through the jointree-first
 // pipeline (M0145): WHERE sublinks pulled up into the jointree before the
-// join-order search, one search problem per scope, the post-hoc unnest for
-// what the pull-up declined. Every planning scope re-enters here —
+// join-order search, one search problem per scope. Every planning scope re-enters here —
 // subqueries, CTE bodies, set-op branches — matching the way PG's
 // subquery_planner recurses per Query. The legacy node-tree pipeline and
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
@@ -2038,6 +2045,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			pulledQuals = append(pulledQuals[:len(pulledQuals):len(pulledQuals)], change.viewQual)
 		}
 	}
+	if ctx != nil {
+		pulledQuals = append(takeInnerOnSublinks(node, 0, ctx), pulledQuals...)
+	}
 	if s.Where != nil || len(pulledQuals) > 0 {
 		// M0127-P5.6-g-iv: PG's `canonicalize_qual` (prepqual.c), which
 		// upstream runs from `preprocess_expression` at exactly this point —
@@ -2188,24 +2198,27 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// into leaf entries + SpecialJoinInfo on ctx.jtPullup, which
 		// tryJoinSearch folds into the one search problem
 		// (jointreepullup.go). The predicate itself is NOT rewritten: a
-		// pulled sublink keeps its planned body, so a declined search
-		// falls back to the syntactic shape, and the post-hoc unnest
-		// below pins the spine AFTER the search. (The legacy S5a pre-DP
-		// arm — search below a pinned spine, then again above it — was
-		// deleted with the legacy pipeline, M0145-0008.)
+		// pulled sublink keeps its planned body, and is a SubPlan if the
+		// search declines it.
 		if f, okf := node.(*Filter); okf {
 			ctx.groupingSetsWrapAll = statementHasGroupingSets(s)
+			joinlistBefore := ctx.joinlist
 			ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
 			numberPulledSublinks(f.Child, ctx.jtPullup)
+			ctx.repeatPullup = func() bool {
+				if ctx.jtPullup == nil || !ctx.demotePullup(ctx.jtPullup.refused) {
+					return false
+				}
+				ctx.joinlist = joinlistBefore
+				ctx.jtPullup = pullUpSublinksIntoJointree(f.Predicate, ctx, cat, plannerSet)
+				numberPulledSublinks(f.Child, ctx.jtPullup)
+				return true
+			}
 			if ctx.jtPullup != nil {
 				// M0145-0007 slice 3 census (nlicensus.go).
 				noteSublinkRoute(spineRouteJointree)
 			} else if countSublinksInExpr(f.Predicate) > 0 {
-				// M0145-0005 slice 7: pull-up declined every
-				// sublink-bearing conjunct, so the statement falls
-				// through to the single-pass search and the
-				// post-hoc unnest builds the pinned spine above it.
-				noteSublinkRoute(spineRoutePosthoc)
+				noteSublinkRoute(spineRouteKept)
 			}
 		}
 		// R40/K69: a fully-stripped WHERE (stripForcingNullQuals elided
@@ -2350,12 +2363,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
-	// Unnest correlated subqueries the jointree pull-up did not take
-	// (declined sublinks, scalar-family sublinks): unnestable ones are
-	// rewritten to semi/anti joins or GROUP BY aggregate + hash join
-	// AFTER the join search. See unnest.go.
-	node = unnestSubqueriesInPlan(node, cat)
-
 	// The MultiHashJoin packing pass (`rewriteMultiWayChain`, guarded by
 	// `mhjPackingEnabled`) ran here until M0127-P6.2 deleted it (08 §4). PG has
 	// no MHJ, so the search's binary tree is now final and the
@@ -2371,14 +2378,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// (M0054-0006's nested-loop-index post-pass, rewriteJoinsToNLI, ran
 	// here until M0147-0051 deleted it: PG has no such pass, and once
 	// M0147-0053 let the search build its last customer it rewrote no join.)
-	// R77: price the rewrite-built SEMI/ANTI NLIs BEFORE the upper
-	// elections (aggregate stage, ORDER BY arm) read their seeds —
-	// otherwise the elections stamp winners priced on the seam base
-	// while EXPLAIN-time derivation reprices the rest (mixed
-	// old/new in one plan). Idempotent with the end-of-pipeline
-	// call below (carrier-set nodes are skipped), which additionally
-	// catches nodes rebuilt by later passes.
-	stampSemiProbePrices(node, cat, plannerSet.costParams())
 	// `remapColumnRefsAfterRewrite(node)` ran here until C-20b (take3 08
 	// §9.2): a tree walk that had mutated nothing since M0127-P6.2 deleted
 	// the MHJ posmap it was built around. joinlayout.go carries the proof.
@@ -3203,9 +3202,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	if orderSort != nil {
 		stampSortInputTarget(orderSort, out)
 	}
-	// R77: stamp arm-priced costs onto legacy-built SEMI/ANTI NLI nodes
-	// (nlipricesplice.go). Final-tree post-pass — idempotent, fail-closed.
-	stampSemiProbePrices(out, cat, plannerSet.costParams())
 	return wrapDMLCTEPrefix(out, dmlPlans), nil
 }
 
@@ -4565,6 +4561,13 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			bindings = itemBindings
 			continue
 		}
+		if lateral {
+			var settled Node
+			if settled, lateral = settleLateral(itemNode); settled != itemNode {
+				jtTab.replaceLeaf(itemNode, settled)
+				itemNode = settled
+			}
+		}
 		shift := len(root.Output())
 		shifted := make([]rangeBinding, len(itemBindings))
 		for i := range itemBindings {
@@ -4577,7 +4580,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			Left:    root,
 			Right:   itemNode,
 			schema:  appendSchema(root.Output(), itemNode.Output()),
-			Lateral: lateral && nodeReferencesOuter(itemNode),
+			Lateral: lateral,
 		}
 		bindings = append(bindings, shifted...)
 	}
@@ -4682,13 +4685,17 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 			continue
 		}
 		b.offset += len(root.Output())
+		lateral := lateralCtx != nil
+		if lateral {
+			n, lateral = settleLateral(n)
+		}
 		root = &Join{
 			pos:     rv.Pos(),
 			Type:    JoinTypeCross,
 			Left:    root,
 			Right:   n,
 			schema:  appendSchema(root.Output(), n.Output()),
-			Lateral: lateralCtx != nil && nodeReferencesOuter(n),
+			Lateral: lateral,
 		}
 		bindings = append(bindings, b)
 	}
@@ -4716,157 +4723,31 @@ func withoutSiblings(lateral *resolveContext, cat catalog.Catalog) *resolveConte
 	return &resolveContext{parent: withoutSiblings(lateral.parent, cat)}
 }
 
-// nodeReferencesOuter reports whether the planned right-side FROM item
-// resolved any expression against the lateral outer context — i.e. the
-// item's evaluation depends on the row produced by the left siblings.
-// The executor uses this to switch the wrapping Join to its per-outer-
-// row lateral driver instead of the materialise-both-sides default.
-//
-// Today only the pg_get_publication_tables FROM-clause SRF gets routed
-// through `lateralCtx`, so the only positive case is a
-// *PgGetPublicationTables whose argument list contains a *ColumnRef.
-// Generic LATERAL subqueries / table funcs would extend this helper
-// with their own walker.
-func nodeReferencesOuter(n Node) bool {
-	switch x := n.(type) {
-	case *GenerateSeries:
-		// `FROM t, LATERAL generate_series(1, t.n)`: the arguments are plain
-		// *ColumnRefs against the left sibling, bound per outer row.
-		for _, a := range [...]Expr{x.Start, x.Stop, x.Step, x.Zone} {
-			if a != nil && exprContainsColumnRef(a) {
-				return true
-			}
-		}
-		return false
-	case *PgGetPublicationTables:
-		for _, a := range x.Args {
-			if exprContainsColumnRef(a) {
-				return true
-			}
-		}
-		return false
-	case *VerifyHeapam:
-		// A correlated arg (e.g. verify_heapam(relation := c.oid)) resolves to a
-		// plain *ColumnRef against the left sibling's schema; route the wrapping
-		// Join through the per-outer-row lateral driver. M0110-0003 gap #6.
-		return exprContainsColumnRef(x.Arg) ||
-			exprContainsColumnRef(x.StartBlock) ||
-			exprContainsColumnRef(x.EndBlock)
-	case *PgWalSummaryContents:
-		// `FROM pg_available_wal_summaries() s, pg_wal_summary_contents(s.tli,
-		// s.start_lsn, s.end_lsn)`: correlated arguments bind per outer row.
-		for _, a := range x.Args {
-			if exprContainsColumnRef(a) {
-				return true
-			}
-		}
-		return false
-	case *PgGetSequenceData:
-		// pg_dump's getSequences comma-joins pg_get_sequence_data(seqrelid) with
-		// pg_sequence; the seqrelid argument is a correlated *ColumnRef against
-		// the left sibling, so route the wrapping Join through the per-outer-row
-		// lateral driver. DU-002 slice 32 (M0110-0001).
-		for _, a := range x.Args {
-			if exprContainsColumnRef(a) {
-				return true
-			}
-		}
-		return false
-	case *FromUnnest:
-		// `FROM tbl, unnest(tbl.arr_col) AS t(m)` (or the explicit-LATERAL
-		// spelling): the array argument resolves to a plain *ColumnRef against
-		// the left sibling's schema (fromUnnestOp.Open reads ctx.OuterRows
-		// itself, same driver as openLateral's general per-outer-row path —
-		// unlike PgGetPublicationTables/VerifyHeapam/PgGetSequenceData above,
-		// which use the separate BindLateralOuter mechanism). Ledger row
-		// 2026-07-04 (M0122-0002 FROM-clause follow-up).
-		if exprContainsColumnRef(x.ArrExpr) {
-			return true
-		}
-		for _, a := range x.ArrExprs {
-			if exprContainsColumnRef(a) {
-				return true
-			}
-		}
-		return false
-	case *FromRegexpMatches:
-		// Same driver as *FromUnnest above (fromRegexpMatchesOp.Open also
-		// reads ctx.OuterRows directly).
-		return exprContainsColumnRef(x.StringExpr) ||
-			exprContainsColumnRef(x.PatternExpr) ||
-			exprContainsColumnRef(x.FlagsExpr)
-	case *BuiltinSRFScan:
-		// `FROM pg_ls_dir(d) f, pg_stat_file(d || '/' || f) s`
-		// (009_twophase): builtinSRFScanOp.Open reads ctx.OuterRows, the
-		// same driver as *FromUnnest. M0149-0016c.
-		for _, a := range x.Args {
-			if exprContainsColumnRef(a) {
-				return true
-			}
-		}
-		return false
-	case *PgPartitionTree:
-		// `FROM t, LATERAL pg_partition_tree(t.oid)`: a lateral argument, as
-		// for pg_options_to_table below. M0149-0062a.
-		return exprContainsColumnRef(x.Arg)
-	case *PgOptionsToTable:
-		// `FROM t, LATERAL pg_options_to_table(t.opts)`: the argument is a
-		// plain *ColumnRef against the left sibling, so the wrapping Join has
-		// to run through the per-outer-row lateral driver. Without this case
-		// the join stayed a plain nested loop, nothing ever bound an outer
-		// row, and the query died with "column ref opts/1 on nil slot"
-		// (review/260831-2 EO2-6).
-		return exprContainsColumnRef(x.Arg)
-	case *Join:
-		// `FROM p, LATERAL f(p.x) g JOIN t ON …`: the lateral reference sits
-		// in a leaf of an explicit JOIN that is itself the comma item
-		// (check_publications_origin's query). A lateral Join's right side
-		// binds to its own left sibling, not to this scope. M0149-0062a.
-		// The general walk (outer refs anywhere, the join's own predicates
-		// included) still applies.
-		return planHasOuterRef(x) || nodeReferencesOuter(x.Left) || (!x.Lateral && nodeReferencesOuter(x.Right))
-	case *OrdinalityWrap:
-		// WITH ORDINALITY wraps the underlying SRF node; unwrap so a
-		// correlated argument is still detected under the wrapper.
-		return nodeReferencesOuter(x.Child)
+// settleLateral reports whether n, a FROM item planned with its left siblings as
+// level 1, reads one of them, so that the join has to run it for each left row.
+// An item that reads only an enclosing query is returned as if it had been planned
+// without the siblings; a join keeps its levels and is run for each left row.
+func settleLateral(n Node) (Node, bool) {
+	switch n.(type) {
 	case *CTEScan:
-		// A CTE reference never reads a FROM sibling: its body belongs to
-		// the WITH list's own query level, where no sibling is in scope, so
-		// its outer references name ENCLOSING levels (PG makes such a CTE
-		// an initplan/subplan of the WITH owner; ctescan.c shares one
-		// tuplestore among every reference). Counting them made the join
-		// over two references of a correlated CTE lateral, and the lateral
-		// driver then pushed the left row where the body's level-1 outer
-		// reference resolves: `(WITH c AS MATERIALIZED (SELECT g*2 AS k)
-		// SELECT c.k || '/' || c2.k FROM c, c AS c2)` gave 2/4 for 2/2
-		// (M0146-0071). The enclosing level's correlation is the
-		// subplan's, tracked by planHasEscapingOuterRef, not this join's.
-		return false
-	case *ScalarFuncScan:
-		// A user-defined non-SETOF routine used as a FROM source, e.g.
-		// `FROM t, LATERAL f(t.col)`; the arg resolves to a plain
-		// *ColumnRef against the left sibling's schema (same convention as
-		// PgGetPublicationTables above) and scalarFuncScanOp reads
-		// ctx.OuterRows-independent BindLateralOuter instead. M0134-0126.
-		if fc, ok := x.Func.(*FuncCall); ok {
-			for _, a := range fc.Args {
-				if exprContainsColumnRef(a) {
-					return true
-				}
-			}
-		}
-		return false
-	case *UserSrfScan:
-		// Same as *ScalarFuncScan, for the SETOF sibling. M0134-0126.
-		for _, a := range x.Args {
-			if exprContainsColumnRef(a) {
-				return true
-			}
-		}
-		return false
+		// The body belongs to the query of its WITH list, where no sibling
+		// is visible (M0146-0071).
+		return n, false
+	case *Join:
+		return n, planHasOuterRef(n)
 	}
-	// General case: walk the plan tree for OuterColumnRef expressions.
-	return planHasOuterRef(n)
+	refs := escapingRefs(n)
+	switch {
+	case !refs.ok:
+		return n, planHasOuterRef(n)
+	case refs.own || !refs.above:
+		return n, refs.own
+	}
+	lowered, ok := lowerOuterRefs(n)
+	if !ok {
+		return n, true
+	}
+	return lowered, false
 }
 
 // ExprContainsColumnRef reports whether a resolved planner expression references
@@ -4970,6 +4851,10 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		}
 		if err != nil {
 			return nil, nil, nil, err
+		}
+		lateral := joinLateralCtx != nil
+		if lateral {
+			rightNode, lateral = settleLateral(rightNode)
 		}
 		for i := range rightBindings {
 			rightBindings[i].offset += len(leftCtx.schema)
@@ -5100,7 +4985,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			Right:     rightNode,
 			Predicate: pred,
 			schema:    mergedSchema,
-			Lateral:   joinLateralCtx != nil && nodeReferencesOuter(rightNode),
+			Lateral:   lateral,
 		}
 		// R40 §4d / K69: Semi/Anti publish only the left (outer/probe)
 		// side — `Join.Output()` (plan.go) already special-cases this at
@@ -5111,21 +4996,15 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// chained after this one (Q78's `... JOIN date_dim` following the
 		// ANTI-demoted `web_returns` link) would place its columns at
 		// offsets that still budget space for the now-invisible right
-		// side — silently wrong data or an out-of-range panic. Mirrors
-		// `unnest.go`'s own Semi/Anti construction, which already stores
-		// a left-only `schema` at construction rather than deferring to
-		// `Output()`.
+		// side — silently wrong data or an out-of-range panic.
 		if joinType == JoinTypeSemi || joinType == JoinTypeAnti {
 			jn.schema = append(Schema(nil), leftCtx.schema...)
 			// R40/K69: every SEMI/ANTI reaching planFromItem comes from the
-			// outer-join reduction — the unnest rewrite builds its own joins
-			// in unnest.go, never here. See Join.FromOuterReduction for why
+			// outer-join reduction. See Join.FromOuterReduction for why
 			// the NLI cost gate needs to tell the two populations apart.
 			jn.FromOuterReduction = true
-			// M0142-0008a-3i-plumbing-c19 (design doc §55): give this
-			// producer the same placeholder `.SJInfo` `existsUnnestSJInfo`
-			// already attaches for its own SEMI/ANTI joins — see
-			// `demotedAntiSJInfo`'s doc comment (specialjoin.go) for why
+			// M0142-0008a-3i-plumbing-c19 (design doc §55): a
+			// placeholder `.SJInfo` — see `demotedAntiSJInfo`'s doc comment (specialjoin.go) for why
 			// `ctx.joinInfoList` cannot supply one instead.
 			jn.SJInfo = demotedAntiSJInfo(joinType)
 		}
@@ -5184,7 +5063,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 					// switch had no ANTI arm, so the join kept the nested-loop
 					// default and probed the inner index once per outer row —
 					// 1.4M descents on TPC-DS Q78's store_sales arm, measured at
-					// 16s -> 54s. Hash is the same algorithm `unnest.go` already
+					// 16s -> 54s. Hash is the same algorithm the search
 					// builds its own SEMI/ANTI joins with (JoinAlgoHash), so this
 					// is an exercised executor path, not a new one. PG picks a
 					// Merge Anti Join for this shape; choosing between hash and
@@ -5346,6 +5225,10 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		return planSubqueryRangeVar(rv, cat, sourceIdx, lateralCtx, ps, scope)
 	}
 	if rv.TableFunc != nil {
+		if lateralCtx != nil {
+			// The siblings are a level of their own, as for a subquery.
+			lateralCtx = &resolveContext{cat: cat, parent: lateralCtx, settings: ps, rtScope: scope}
+		}
 		node, b, err := planTableFuncRangeVar(rv, cat, sourceIdx, lateralCtx)
 		b.qualifiedOnly = rv.OfTarget
 		if err != nil {
@@ -8346,17 +8229,7 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
-		elemTypeName := "text"
-		arrType := exprType(arrExpr)
-		{
-			base := arrType.Name
-			for strings.HasSuffix(base, "[]") {
-				base = base[:len(base)-2]
-			}
-			if base != arrType.Name && base != "" {
-				elemTypeName = base
-			}
-		}
+		elemTypeName := unnestElementType(arrExpr).Name
 		colName := alias
 		if len(colAliases) > 0 {
 			colName = colAliases[0]
@@ -8394,17 +8267,7 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		if i < len(colAliases) {
 			colName = colAliases[i]
 		}
-		elemTypeName := "text"
-		arrType := exprType(arrExpr)
-		{
-			base := arrType.Name
-			for strings.HasSuffix(base, "[]") {
-				base = base[:len(base)-2]
-			}
-			if base != arrType.Name && base != "" {
-				elemTypeName = base
-			}
-		}
+		elemTypeName := unnestElementType(arrExpr).Name
 		elemType := catalog.Type{Name: elemTypeName}
 		tableCols = append(tableCols, catalog.Column{Name: colName, Type: elemType, Ordinal: i})
 		schema = append(schema, SchemaColumn{Name: colName, Type: elemType, SourceTableIdx: sourceIdx})

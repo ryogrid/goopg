@@ -32,12 +32,8 @@ func correlatedLeafFixture(t *testing.T) (*Context, optimizer.PlannerSettings) {
 //	      Filter: ((t)::numeric > (SubPlan 2))
 //
 // with count 801 — TPC-DS Q1/Q30/Q81's shape, avg()*1.2 included. goopg held
-// the qual above the whole join. PG never decorrelates a scalar sublink, so
-// goopg's scalar-aggregate unnest post-pass is switched off to read the
-// placement; TestUnnestedLeafSublinkKeepsJoinWidth covers it switched on.
+// the qual above the whole join.
 func TestCorrelatedSublinkIsBaseRestriction(t *testing.T) {
-	optimizer.SetSubqueryUnnestEnabled(false)
-	defer optimizer.SetSubqueryUnnestEnabled(true)
 	ctx, ps := correlatedLeafFixture(t)
 	const q = "WITH r AS (SELECT k, s, sum(v) t FROM ca GROUP BY k, s) " +
 		"SELECT count(*) FROM r r1, cb WHERE r1.k = cb.k AND r1.t > (SELECT avg(t) * 1.2 FROM r r2 WHERE r2.s = r1.s)"
@@ -69,12 +65,9 @@ func TestCorrelatedSublinkIsBaseRestriction(t *testing.T) {
 	}
 }
 
-// TestUnnestedLeafSublinkKeepsJoinWidth pins the join-input half of
-// M0146-0005bu: a base-restriction sublink on a plain table is still
-// decorrelated by goopg's scalar-aggregate unnest, which appends the
-// aggregate's columns to the host. Under a join that widened input shifted
-// cb's coordinates and the count read 0; PG 18.3 answers 993 and 801.
-func TestUnnestedLeafSublinkKeepsJoinWidth(t *testing.T) {
+// TestLeafSublinkKeepsJoinWidth: a scalar subquery in the restriction of a join
+// input leaves the columns of the join where they are.
+func TestLeafSublinkKeepsJoinWidth(t *testing.T) {
 	ctx, ps := correlatedLeafFixture(t)
 	const cte = "WITH r AS (SELECT k, s, sum(v) t FROM ca GROUP BY k, s) "
 	for _, c := range []struct{ q, want string }{

@@ -1105,6 +1105,9 @@ func tableRows(tbl *catalog.Table) int64 {
 // `dpEntry.rows` from `filteredRows`, and Slice C's 3-part
 // hash-join cost reads the same field for build / probe inputs.
 type baseRelInfo struct {
+	// lateral are the relations whose columns the leaf reads: leaves of the
+	// statement, or items of the problem once searchOneProblem has the info.
+	lateral    RelSet
 	bindingIdx int
 	// sourceIdx mirrors `rangeBinding.sourceIdx` so
 	// `inferAnchoredEqualities` can translate a

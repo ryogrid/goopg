@@ -544,3 +544,36 @@ func TestPlanCtidRowMarkAbsentColumnKeepsNegativeColPos(t *testing.T) {
 			got[1])
 	}
 }
+
+// TestForUpdateLeavesSublinkTablesAlone: the tables of a sublink that becomes a
+// join are not locked.
+func TestForUpdateLeavesSublinkTablesAlone(t *testing.T) {
+	cat := jtpCatalog(t)
+	for _, sql := range []string{
+		"select tag from jtp_o where k in (select j from jtp_i) for update",
+		"select tag from jtp_o where k in (select max(j) from jtp_i group by v) for update",
+		"select tag from jtp_o where exists (select 1 from (select j from jtp_i limit 5) d where j = k) for update",
+	} {
+		node, err := Plan(parseOne(t, sql), cat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lr, ok := node.(*LockRows)
+		if !ok {
+			t.Fatalf("%s: root is %T, want *LockRows", sql, node)
+		}
+		if len(lr.Locks) != 1 {
+			t.Errorf("%s: %d locks, want that of jtp_o", sql, len(lr.Locks))
+		}
+		var walk func(Node)
+		walk = func(n Node) {
+			if _, ok := n.(*LockRows); ok {
+				t.Errorf("%s: a second LockRows", sql)
+			}
+			for _, c := range legacyDisplayChildren(n) {
+				walk(c)
+			}
+		}
+		walk(lr.Child)
+	}
+}

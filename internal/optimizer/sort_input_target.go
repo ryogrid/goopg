@@ -21,7 +21,7 @@ import "fmt"
 //   - Sort keys: one visitColumnRefsByName (the fail-closed walkExprRefs
 //     collector shared with collectJoinQualNames / mergeSortKeyNames) per
 //     key Expr — the same per-key walkExprTree enumeration walkPlanExprs'
-//     Sort arm performs (unnest.go:1076-1080). Desc / NullsFirst are ordering
+//     Sort arm performs (planwalk.go:1076-1080). Desc / NullsFirst are ordering
 //     flags, not column reads, and contribute nothing by construction.
 //   - Above-needed columns: the plan chain above the Sort walked top-down
 //     via enclosingNodeScopeOf (enclosingtree.go:122-123 for the Sort arm),

@@ -101,7 +101,7 @@ func splitAllEqualitiesForHash(pred Expr, leftWidth int, cat catalog.Catalog) []
 //
 // WHY IT RUNS AS ONE LATE PASS RATHER THAN AT EACH CONSTRUCTION SITE.
 // Nine sites assign `LeftKey`/`RightKey` (planner.go, pushdown.go,
-// bushy.go, unnest.go ×5, inner_join_qual_pushdown.go) and at least six
+// bushy.go, planwalk.go ×5, inner_join_qual_pushdown.go) and at least six
 // later passes REWRITE the key or predicate expressions in place —
 // bushy's subRemap, FoldConstants,
 // `lowerSubPlanParams`, the qual-placement passes, and (until P2.2
