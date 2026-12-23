@@ -22519,6 +22519,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	}
 	tbl.IsMatView = true
 	tbl.IsPopulated = !s.WithNoData
+	if role := o.ctx.ActingRole(); role != "" {
+		tbl.Owner = role
+	}
 	if temp {
 		tbl.Temp, tbl.TempOwner = true, sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -22570,6 +22573,9 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	if !tbl.IsMatView {
 		return &ExecError{Code: "42809", Pos: s.Pos(), Message: fmt.Sprintf("%q is not a materialized view", s.Name.String())}
 	}
+	if !maintenancePermitted(o.ctx, tbl) { // RangeVarCallbackMaintainsTable
+		return permissionDenied(tbl)
+	}
 	// Before anything else about the view is read.
 	if s.Concurrently {
 		if err := o.ctx.acquireRelLockHeld(o.ctx.Catalog.RelFileNode(tbl), lmgr.ExclusiveLock); err != nil {
@@ -22615,6 +22621,12 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	planCat := optimizer.ViewCatalog(o.planCatalog(), tbl)
 	if err := analyzer.Analyze(tbl.View, planCat); err != nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
+	}
+	// The query runs as the owner (RefreshMatViewByOid).
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && tbl.Owner != "" {
+		if oid, ok := im.RoleOID(tbl.Owner); ok {
+			defer enterRole(o.ctx, im, oid, tbl.Owner)()
+		}
 	}
 	var selectPlan optimizer.Node
 	if !s.WithNoData {
@@ -25822,6 +25834,10 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 				if attNum == 0 {
 					continue
 				}
+				privs, err := grantableColumnPrivs(o.ctx, im, tbl, attNum, colName, privs, ac.Revoke)
+				if err != nil {
+					return err
+				}
 				if !touched[attNum] {
 					recordCatalogUndo(o.ctx, im.SnapshotColumnACL(tbl.OID, attNum))
 				}
@@ -25848,6 +25864,46 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 		}
 	}
 	return nil
+}
+
+// grantableColumnPrivs is restrict_and_check_grant for a column: the privileges
+// of privs that the current user can grant or revoke, by a grant option on the
+// table or on the column.
+func grantableColumnPrivs(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, attNum int16, col string, privs []string, revoke bool) ([]string, error) {
+	if ctx.NonSuperuserRole == "" {
+		return privs, nil
+	}
+	role, known := im.RoleOID(ctx.NonSuperuserRole)
+	table := relationACLObject(im, tbl, tbl.OID)
+	column := columnACLObject(im, table, tbl.OID, attNum)
+	held := func(want ...privWant) bool {
+		return known && (aclAnyHeld(im, role, table, want) || aclAnyHeld(im, role, column, want))
+	}
+	var out []string
+	for _, p := range privs {
+		if held(privWant{letter: tablePrivNames[p], gopt: true}) {
+			out = append(out, p)
+		}
+	}
+	col = strings.ToLower(col)
+	verb := "were granted"
+	if revoke {
+		verb = "could be revoked"
+	}
+	switch {
+	case len(out) == 0:
+		any := false
+		for _, l := range []byte("arwx") {
+			any = any || held(privWant{letter: l}, privWant{letter: l, gopt: true})
+		}
+		if !any {
+			return nil, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for column %q of relation %q", col, tbl.Name)}
+		}
+		ctx.AddWarning(fmt.Sprintf("no privileges %s for column %q of relation %q", verb, col, tbl.Name))
+	case len(out) < len(privs) && len(privs) < len(attrACLAllPrivs):
+		ctx.AddWarning(fmt.Sprintf("not all privileges %s for column %q of relation %q", verb, col, tbl.Name))
+	}
+	return out, nil
 }
 
 // columnByAttNum returns the catalog column at the given 1-based attnum on tbl.
@@ -29561,14 +29617,14 @@ func collectExprTableRefs(expr parser.Expr, out *[]parser.RangeVar) {
 // current search_path (it's implicit), qualify otherwise. M0097-0022.
 func dropCascadeObjectName(name parser.ObjectName, ctx *Context) string {
 	if name.Schema == "" || isTempSchemaName(name.Schema) {
-		return name.Name
+		return pgQuoteIdent(name.Name)
 	}
 	for _, sc := range lockTableSearchSchemas(ctx) {
 		if sc == name.Schema {
-			return name.Name
+			return pgQuoteIdent(name.Name)
 		}
 	}
-	return name.String()
+	return pgQuoteIdent(name.Schema) + "." + pgQuoteIdent(name.Name)
 }
 
 // resolveRelationBySearchPath is RangeVarGetRelid's namespace search for an

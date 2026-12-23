@@ -174,6 +174,12 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st := planStateOf(cat)
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
+	outermost := !st.permsTaken
+	var perms []RelPermission
+	if outermost && !st.schemaOnly { // before anything rewrites the statement
+		perms = statementPermissions(stmt, cat)
+	}
+	st.permsTaken = true
 	if _, isExplain := stmt.(*parser.ExplainStmt); !isExplain {
 		st.depth++
 		defer func() { st.depth-- }()
@@ -327,6 +333,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	}
 	if st.depth == 1 {
 		node = placeTargets(node, cat, plannerSet.FirstRows)
+	}
+	if outermost {
+		if err := stampPermissions(node, perms); err != nil {
+			return nil, 0, err
+		}
 	}
 	return node, int(scope.next - 1), nil
 }
@@ -5613,9 +5624,16 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		}
 		// The view keeps its own rowtype: a whole-row reference to it is
 		// of type reltype, not record (M0149-0001h1a36).
-		if vb.table != nil && tbl.RowTypeOID != 0 {
+		// Without an alias, schema.view.column names it, too.
+		if vb.table != nil {
 			vt := *vb.table
 			vt.RowTypeOID = tbl.RowTypeOID
+			if rv.Alias == "" {
+				vt.Schema = tbl.Schema
+				if vt.Schema == "" {
+					vt.Schema = "public"
+				}
+			}
 			vb.table = &vt
 		}
 		return node, vb, nil
@@ -20872,7 +20890,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 				// Pseudo-tables (e.g. ON CONFLICT's `excluded`) reach name
 				// resolution only via their alias.
 				if b.alias != "" && strings.EqualFold(x.Table, b.alias) &&
-					(x.Schema == "" || x.Schema == b.table.Schema) {
+					(x.Schema == "" || b.table.InSchema(x.Schema)) {
 					matches = append(matches, b)
 				}
 				continue
@@ -21172,7 +21190,7 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 			if b.qualifiedOnly || b.notReferenceable || b.pulledHidden || b.alias == "" || b.table == nil {
 				continue
 			}
-			if schema != "" && schema != b.table.Schema {
+			if schema != "" && !b.table.InSchema(schema) {
 				continue
 			}
 			if strings.EqualFold(b.alias, b.table.Name) {
@@ -21192,7 +21210,7 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 }
 
 func bindingMatchesRelation(b rangeBinding, table, schema string) bool {
-	if schema != "" && schema != b.table.Schema {
+	if schema != "" && !b.table.InSchema(schema) {
 		return false
 	}
 	if table == "" {

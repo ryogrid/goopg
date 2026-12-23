@@ -221,6 +221,7 @@ func TestExecACLChangeGrantedByOtherRoleErrors(t *testing.T) {
 func TestExecAttrACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
 	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	tbl := attrACLTestTable(t, cat, "attracl_grantedby_noop")
+	tbl.Owner = "bob" // who may not grant on the table of another
 	op := &ddlOp{ctx: &Context{Catalog: cat, NonSuperuserRole: "bob"}}
 
 	ac := &parser.AttrACLChange{

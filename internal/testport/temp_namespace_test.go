@@ -98,6 +98,7 @@ func TestPort_TemporaryNamesPerSession(t *testing.T) {
 		{session: "A", sql: `SELECT * FROM public.t`, want: "1|perm"},
 		{session: "A", sql: `SELECT max(a) FROM pg_temp.t`, want: "102"},
 		{session: "A", sql: `SELECT * FROM v`, want: "perm"},
+		{session: "A", sql: `CREATE TABLE upd (a int); CREATE VIEW vupd AS SELECT a FROM upd WHERE a > 0; CREATE TEMP TABLE upd (a int); INSERT INTO vupd VALUES (1), (2); UPDATE vupd SET a = 3 WHERE a = 2; DELETE FROM vupd WHERE a = 1; SELECT (SELECT count(*) FROM upd), (SELECT sum(a) FROM public.upd)`, want: "0|3"},
 		{session: "B", sql: `INSERT INTO t VALUES (2, 'B'); SELECT count(*) FROM t`, want: "2"},
 		{session: "B", sql: `CREATE TEMP TABLE t (z int); INSERT INTO t VALUES (5); SELECT * FROM t`, want: "5"},
 		{session: "A", sql: `SELECT min(a) FROM t`, want: "100"},

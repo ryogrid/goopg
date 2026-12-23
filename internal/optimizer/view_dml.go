@@ -54,6 +54,7 @@ func viewAutoUpdatableChain(tbl *catalog.Table, cat catalog.Catalog) (chain []*c
 	if len(v.From) != 1 || hasJoinClauses(v.FromExprs) {
 		return nil, nil, nil, false
 	}
+	cat = ViewCatalog(cat, tbl)
 	rv := v.From[0]
 	if rv.Subquery != nil || rv.TableFunc != nil {
 		return nil, nil, nil, false
@@ -251,7 +252,7 @@ func viewQualOnBase(tbl *catalog.Table, innerNames []string, innerColMap []int, 
 		resolveTbl = viewProxyTable(base, innerNames, innerColMap)
 	}
 	ctx := singleBindingContext(resolveTbl, alias, ps)
-	ctx.cat = cat
+	ctx.cat = ViewCatalog(cat, tbl)
 	return resolveExpr(tbl.View.Where, ctx)
 }
 

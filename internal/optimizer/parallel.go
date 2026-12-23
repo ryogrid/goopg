@@ -89,7 +89,15 @@ type ParallelSettings struct {
 //
 // It never mutates root or anything below it.
 func MaybeAddGather(root Node, s ParallelSettings) Node {
-	return maybeAddGatherInner(root, s, false)
+	out := maybeAddGatherInner(root, s, false)
+	if out != root { // a new top has the statement's permissions too
+		if perms := findPermissions(root); perms != nil {
+			if h, ok := out.(permissionHolder); ok {
+				h.setRelPermissions(perms)
+			}
+		}
+	}
+	return out
 }
 
 // maybeAddGatherInner is MaybeAddGather with the sublink-nesting rule
