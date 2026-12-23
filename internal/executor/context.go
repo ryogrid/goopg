@@ -1712,6 +1712,7 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 			}
 			return out
 		}
+		defer c.noteLockWaiter(xid)()
 		if registerTupleLockWait(xid, blockers) {
 			return errDeadlock()
 		}
@@ -1922,7 +1923,7 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	err := tableLockMgr.AcquireWithTimeout(lockCtx, c.TxnLockBackendID, tag, mode, c.deadlockTimeout())
+	err := c.waitRelLock(lockCtx, c.TxnLockBackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}
@@ -2154,7 +2155,7 @@ func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	err := tableLockMgr.AcquireWithTimeout(lockCtx, c.BackendID, tag, mode, c.deadlockTimeout())
+	err := c.waitRelLock(lockCtx, c.BackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}

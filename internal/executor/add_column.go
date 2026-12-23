@@ -309,7 +309,9 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	}
 	if isRoot && add.sequence != "" {
 		// Its pg_depend row names the column, which must exist.
-		o.createColumnSequence(parser.ObjectName{Schema: tbl.Schema, Name: add.sequence}, tbl, col)
+		if err := o.createColumnSequence(parser.ObjectName{Schema: tbl.Schema, Name: add.sequence}, tbl, col); err != nil {
+			return err
+		}
 	}
 	if err := o.fillAddedColumn(tbl, add); err != nil {
 		return err
@@ -523,7 +525,7 @@ func (o *ddlOp) newColumnSequenceName(tbl *catalog.Table, column string) string 
 // createColumnSequence makes the sequence name of a serial or identity column
 // (generateSerialExtraStmts). A sequence relation of its own lets pg_dump find
 // it.
-func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table, c catalog.Column) {
+func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table, c catalog.Column) error {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	serial := ""
 	if catalog.IsSerialTypeName(c.Type.Name) {
@@ -563,7 +565,9 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 	if tbl.Temp {
 		SetSequenceTemporary(seq, true, dbOid)
 	}
-	o.createSeqCatalogTable(name, seq, tbl.Temp, tbl.Unlogged)
+	if err := o.createSeqCatalogTable(name, seq, tbl.Temp, tbl.Unlogged); err != nil {
+		return err
+	}
 	// pg_attribute has int4 for a serial column: which column the sequence
 	// belongs to, and how, is stored with the sequence.
 	var identity byte
@@ -575,6 +579,7 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 	}
 	SetSequenceColumnMarker(seq, serial, identity, dbOid)
 	WALLogSequenceState(o.ctx, seq)
+	return nil
 }
 
 // withoutPosition is for expressions PG checks after transformAlterTableStmt,

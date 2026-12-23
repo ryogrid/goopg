@@ -47,8 +47,8 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 	}
 	// pg_logical_slot_get_changes_guts: CheckLogicalDecodingRequirements
 	// before the slot is acquired. M0149-0039.
-	if s.standbyWalLevelInsufficient() {
-		return nil, &executor.ExecError{Code: "55000", Message: standbyWalLevelMsg}
+	if msg := s.walLevelInsufficient(); msg != "" {
+		return nil, &executor.ExecError{Code: "55000", Message: msg}
 	}
 	if err := s.cfg.Slots.Acquire(slotName, pid); err != nil {
 		if errors.Is(err, xlog.ErrSlotNotFound) {

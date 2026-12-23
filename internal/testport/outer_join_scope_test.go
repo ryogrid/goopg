@@ -58,6 +58,18 @@ func TestPort_OuterJoinScope(t *testing.T) {
 		"select r1.id from f1 r1 where exists (select 1 from f2 a join f3 b on a.id = b.id where a.id = r1.id and exists (select 1 from (select w as g, max(v) as m from f4 group by 1) c where b.v <= c.m)) order by 1",
 		// The value of an enum column goes into another table.
 		"insert into e2 select x from e1 returning x",
+		// A whole row of a relation has a type and can be a column.
+		"create table c1 as select f4 from f4 where id < 6; select f4, (f4).w from c1 order by 1",
+		"create view w1 as select b, x.id from f1 x left join f4 b on x.id = b.id; select b from w1 order by id",
+		"create function sf() returns setof f4 language sql as 'select * from f4 where id > 8'; create table c2 as select q from sf() q; select q from c2 order by 1",
+		"select b into c3 from (f1 a join f4 b on a.id = b.id); create materialized view w2 as select w1 from w1; select count(b) + (select count(*) from w2) from c3",
+		"create function rf() returns f4 language sql as $$ select 1, 'x'::text, 3 $$; select rf(), (rf()).w, * from rf()",
+		// The tables of a join with USING are visible in UPDATE, DELETE and MERGE.
+		"update f1 r1 set w = b.w || c.v from f4 b join f2 c using (id) where r1.id = c.id and b.id = 5 returning *",
+		"update f1 r1 set w = b.v || 'x' from f4 b full join f2 c using (id) as j where r1.id = j.id and r1.id = 3 returning r1, b, c, j, *",
+		"update f1 r1 set v = k from (f4 b join f3 c using (id)) right join f2 d using (id) where r1.id = d.id and c.id = 8 returning b.tableoid::regclass, c, *",
+		"with d as (delete from f1 r1 using f4 b natural left join f2 c where r1.id = b.id returning r1.id, b, c, b.id as i) select * from d order by 1",
+		"merge into f1 r1 using f4 b join f2 c using (id) on r1.id = c.id and c.id = 10 when not matched and b.id > 9 then insert values (id, c.v, b.w) returning *",
 	}
 	results := map[string][]string{}
 	for _, kind := range pgAndGoopg {

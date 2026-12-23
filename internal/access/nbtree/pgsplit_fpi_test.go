@@ -7,22 +7,16 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// TestSplitBareBlocksKeepFirstTouchFPI is the M0131-S26b regression guard.
-//
-// `MarkDirtyWithLSNLocked` advances the slot's native-image watermark, which
-// asserts "an image of this page exists in WAL at that LSN" and suppresses the
-// page's first-touch full-page image for the rest of the checkpoint epoch. That
-// is true for the blocks an xl_btree_split rebuilds from the record (the right
-// half, registered WILL_INIT with the full item list) and false for the ones it
-// registers BARE — the old right sibling (block 2) and the incomplete-split
-// child (block 3), which carry neither image nor data and whose single mutation
-// redo re-derives from the page it finds. Suppressing their FPI leaves those
-// re-derivations reading a page that may be torn.
+// TestSplitBareBlocksCarryFirstTouchImage pins which pages of a split need an
+// image. Redo rebuilds only the right half from the record; the left half (a
+// change of the page), the old right sibling and the incomplete-split child
+// (bare references) are re-derived from the page it finds, which a crash may
+// have torn. So on their first change after a checkpoint the split record
+// itself must carry their images — a separate record after it comes too late.
 //
 // The test publishes a redo pointer above every page's watermark (so every page
-// owes a fresh image), then drives one split of a NON-rightmost leaf and asserts
-// the sibling was imaged. Before the fix no image was emitted for it.
-func TestSplitBareBlocksKeepFirstTouchFPI(t *testing.T) {
+// owes a fresh image), then drives one split of a NON-rightmost leaf.
+func TestSplitBareBlocksCarryFirstTouchImage(t *testing.T) {
 	dir := t.TempDir()
 	mgr := storage.NewManager(storage.ManagerConfig{DataDir: dir})
 	defer mgr.Close()
@@ -44,18 +38,17 @@ func TestSplitBareBlocksKeepFirstTouchFPI(t *testing.T) {
 
 	type splitCall struct {
 		left, right, sib storage.BlockNumber
-		leftIncremental  bool
+		leftImage        bool
+		rightImage       bool
+		sibImage         bool
 	}
 	var splits []splitCall
-	logSplit := func(_ storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, _ storage.Page, _ storage.BlockNumber) (storage.LSN, error) {
+	logSplit := func(_ storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, _ storage.Page, _ storage.BlockNumber, images ...storage.Page) (storage.LSN, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		nextLSN += 8
-		// The primary must pick its left-page stamp by the same predicate the
-		// encoder picks the record's left-block form with.
-		_, incremental := SplitLeftIsIncremental(prePage, leftPage, rightPage, newItem, readOpaque(leftPage).Level, rightBlk)
 		if recording {
-			splits = append(splits, splitCall{leftBlk, rightBlk, sibBlk, incremental})
+			splits = append(splits, splitCall{leftBlk, rightBlk, sibBlk, images[0] != nil, images[1] != nil, images[2] != nil})
 		}
 		return nextLSN, nil
 	}
@@ -95,6 +88,12 @@ func TestSplitBareBlocksKeepFirstTouchFPI(t *testing.T) {
 	// Odd keys land in the interior leaves, so these splits DO relink an old
 	// right sibling.
 	for i := 0; i < 3000 && len(splits) == 0; i++ {
+		// A checkpoint before every insert: the one that splits is then the
+		// first change of all its pages, not only of the sibling.
+		mu.Lock()
+		pool.PublishRedoRecPtr(uint64(nextLSN))
+		fpiBlocks = nil
+		mu.Unlock()
 		ptr := storage.ItemPointer{Block: storage.BlockNumber(i + 1), Offset: 2}
 		if err := bt.Insert(EncodeInt4(int32(i*2+1)), ptr); err != nil {
 			t.Fatalf("Insert(%d): %v", i*2+1, err)
@@ -110,20 +109,15 @@ func TestSplitBareBlocksKeepFirstTouchFPI(t *testing.T) {
 	if sc.sib == storage.InvalidBlockNumber {
 		t.Fatalf("first observed split (left=%d right=%d) was rightmost; the test needs an interior split", sc.left, sc.right)
 	}
-	imaged := func(blk storage.BlockNumber) bool {
-		for _, b := range fpiBlocks {
-			if b == blk {
-				return true
-			}
+	if !sc.sibImage || !sc.leftImage {
+		t.Errorf("image of the sibling %v, of the left half %v; the split record must carry both", sc.sibImage, sc.leftImage)
+	}
+	if sc.rightImage {
+		t.Error("the right half, which redo rebuilds, has an image too")
+	}
+	for _, blk := range fpiBlocks {
+		if blk == sc.left || blk == sc.right || blk == sc.sib {
+			t.Errorf("block %d has a separate image record", blk)
 		}
-		return false
-	}
-	if !imaged(sc.sib) {
-		t.Errorf("sibling block %d took no first-touch FPI across the split (imaged blocks: %v); "+
-			"a bare block reference must not advance the native-image watermark", sc.sib, fpiBlocks)
-	}
-	if sc.leftIncremental && !imaged(sc.left) {
-		t.Errorf("left block %d was logged incrementally (no image in the record) yet took no "+
-			"first-touch FPI (imaged blocks: %v)", sc.left, fpiBlocks)
 	}
 }

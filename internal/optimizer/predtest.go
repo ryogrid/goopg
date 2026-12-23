@@ -156,7 +156,12 @@ func plainNullTest(x *IsNullExpr) bool {
 		return true
 	}
 	t, ok := ExprResultType(x.Operand)
-	return ok && (t.IsArray || catalog.TypeNameToOID(commonTypeCanonical(t.Name)) != 0) && !strings.EqualFold(t.Name, "record")
+	if !ok || t.IsArray {
+		return ok
+	}
+	name := commonTypeCanonical(t.Name)
+	oid := catalog.TypeNameToOID(name)
+	return oid != 0 && (oid != catalog.OIDText || name == "text") && name != "record" // text stands for unknown names
 }
 
 // classify is predicate_classify, with the items at once.

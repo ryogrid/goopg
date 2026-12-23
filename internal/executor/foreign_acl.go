@@ -117,17 +117,17 @@ func (d *foreignDDL) changeACLOwner(t aclTarget, newOwner uint32) error {
 	}
 	var merged []aclItem
 	for _, it := range items {
-		if it.grantee == t.owner {
-			it.grantee = newOwner
+		if it.Grantee == t.owner {
+			it.Grantee = newOwner
 		}
-		if it.grantor == t.owner {
-			it.grantor = newOwner
+		if it.Grantor == t.owner {
+			it.Grantor = newOwner
 		}
-		i := slices.IndexFunc(merged, func(m aclItem) bool { return m.grantee == it.grantee && m.grantor == it.grantor })
+		i := slices.IndexFunc(merged, func(m aclItem) bool { return m.Grantee == it.Grantee && m.Grantor == it.Grantor })
 		if i < 0 {
 			merged = append(merged, it)
 		} else {
-			merged[i].mode |= it.mode
+			merged[i].Mode |= it.Mode
 		}
 	}
 	t.owner = newOwner

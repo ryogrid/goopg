@@ -18,6 +18,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // ApplyPreparedHooks is the server's two-phase machinery as an apply worker
@@ -28,7 +29,8 @@ type ApplyPreparedHooks interface {
 	// PrepareApplyTransaction prepares tx (PrepareTransactionBlock): it
 	// writes the prepare record and parks the transaction under gid; tx
 	// is no longer the caller's.
-	PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32) error
+	// lockID owns the transaction's relation locks, which stay with it.
+	PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32, lockID lmgr.BackendID) error
 	// FinishPreparedApply commits or rolls back the prepared transaction
 	// gid (FinishPreparedTransaction); found is false when there is none.
 	// origin is the finishing session's replication origin state.
@@ -92,11 +94,12 @@ func (w *ApplyWorker) applyPrepare(m *xlog.DecodedMessage) error {
 	// apply_handle_prepare: a skipped transaction still prepares (empty),
 	// then subskiplsn is cleared. M0149-0071b.
 	w.stopSkipping()
-	if err := w.prepared.PrepareApplyTransaction(w.currentTx, gid, dbOid); err != nil {
+	if err := w.prepared.PrepareApplyTransaction(w.currentTx, gid, dbOid, w.lockID()); err != nil {
 		w.SafeRollback()
 		return err
 	}
 	// The transaction now belongs to the prepared-transaction registry.
+	w.handOverLocks()
 	w.inXact = false
 	w.leaderHandle.Store(0)
 	w.currentTx = transam.Transaction{}

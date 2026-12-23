@@ -837,6 +837,8 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// RowTypeName names that type (rowTypeName).
+	RowTypeName string
 }
 
 func (e *RowExpr) Pos() int { return e.pos }

@@ -769,6 +769,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// XLogLogicalInfoActive for the heap emitters: at wal_level logical a
 		// catalog's prune / visible records carry isCatalogRel. M0149-0039a.
 		xlog.SetWALLevelLogical(stringGUC(registry, "wal_level", "replica") == "logical")
+		rt.Pool.SetWALLogHints(boolGUC(registry, "wal_log_hints", false))
 		if im, ok := rt.Catalog.(*catalog.InMemory); ok && im != nil {
 			// RelationIsUsedAsCatalogTable for user relations: a table with
 			// user_catalog_table, found by its heap's relfilenode. M0149-0039.
@@ -789,16 +790,14 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// autovacuum_naptime seconds and reading its trigger thresholds from
 		// the same registry so SET/postgresql.conf take effect.
 		if boolGUC(registry, "autovacuum", true) {
-			napSec := intGUC(registry, "autovacuum_naptime", 60)
 			l := autovacuum.NewLauncher(rt.Pool, rt.TxnMgr, rt.Catalog)
 			l.FSM = rt.FSM
 			l.VM = rt.VM
 			l.MultiXact = cfg.MultiXact
 			l.GUCs = registry
-			l.NapInterval = time.Duration(napSec) * time.Second
 			cfg.AutovacuumLauncher = l
 			logger.Info("autovacuum launcher enabled",
-				"event", "autovacuum_launcher_enabled", "naptime_s", napSec)
+				"event", "autovacuum_launcher_enabled", "naptime_s", intGUC(registry, "autovacuum_naptime", 60))
 		}
 		cfg.FSM = rt.FSM
 		cfg.VM = rt.VM

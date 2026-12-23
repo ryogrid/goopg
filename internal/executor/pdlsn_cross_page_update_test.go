@@ -14,8 +14,8 @@ import (
 //
 // That branch mutates TWO pages — the new version lands on a fresh page, the
 // old version's page gets the xmax + forward-t_ctid stamp — and describes both
-// with ONE xl_heap_update record. Only the new page went through
-// MarkDirtyLogicalChange; the old page got a plain MarkDirty, which stamps
+// with ONE xl_heap_update record. Only the new page was stamped with its LSN;
+// the old page got a plain MarkDirty, which stamps
 // pd_lsn only as a side effect of a first-touch FPI. Once the old page had
 // already been imaged in the current checkpoint epoch (the common case for a
 // hot catalog page) its pd_lsn stayed BEHIND the record that mutated it:
@@ -41,7 +41,7 @@ func TestCrossPageCatalogUpdateStampsOldPageLSN(t *testing.T) {
 		return nextLSN, nil
 	}
 	logUpdate := func(_ storage.RelFileNode, _ storage.BlockNumber, _ uint16,
-		_ storage.BlockNumber, _ uint16, _ storage.TransactionID, _ []byte, init bool) (storage.LSN, error) {
+		_ storage.BlockNumber, _ uint16, _ storage.TransactionID, _ []byte, init bool, _ ...storage.Page) (storage.LSN, error) {
 		nextLSN++
 		updateLSN, initPage = nextLSN, init
 		return nextLSN, nil
