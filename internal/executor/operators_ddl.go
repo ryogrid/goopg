@@ -29644,14 +29644,14 @@ func collectExprTableRefs(expr parser.Expr, out *[]parser.RangeVar) {
 // current search_path (it's implicit), qualify otherwise. M0097-0022.
 func dropCascadeObjectName(name parser.ObjectName, ctx *Context) string {
 	if name.Schema == "" {
-		return name.Name
+		return pgQuoteIdent(name.Name)
 	}
 	for _, sc := range lockTableSearchSchemas(ctx) {
 		if sc == name.Schema {
-			return name.Name
+			return pgQuoteIdent(name.Name)
 		}
 	}
-	return name.String()
+	return pgQuoteIdent(name.Schema) + "." + pgQuoteIdent(name.Name)
 }
 
 // resolveRelationBySearchPath is RangeVarGetRelid's namespace search for an
