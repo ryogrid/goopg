@@ -711,6 +711,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 	}
 
+	if err := xlog.RemoveTempSegments(filepath.Join(abs, "pg_wal")); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: remove temporary WAL segments: %w", err)
+	}
 	walCfg := xlog.Config{
 		WALDir:              filepath.Join(abs, "pg_wal"),
 		SegmentSize:         opts.WALSegmentSize, // 0 → wal.DefaultSegmentSize
