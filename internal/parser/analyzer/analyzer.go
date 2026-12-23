@@ -4011,6 +4011,10 @@ func isComparable(left, right catalog.Type) bool {
 	if isUnknownType(left) || isUnknownType(right) {
 		return true
 	}
+	isArray := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	if isArray(left) || isArray(right) {
+		return true // the planner resolves the operator
+	}
 	if strings.EqualFold(left.Name, right.Name) {
 		return true
 	}

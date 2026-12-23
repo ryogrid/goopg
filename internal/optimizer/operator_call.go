@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -160,14 +161,21 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
-// checkArraySublinkOperator looks up the operator of ARRAY(SELECT ...), whose
-// type the analyzer does not know.
-func checkArraySublinkOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
+// checkArrayOperator looks up the comparison of an array, and any operator of
+// ARRAY(SELECT ...): the analyzer leaves them to the planner.
+func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
 	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
-	if cat == nil || !isSublink(l) && !isSublink(r) {
+	isArray := func(e Expr) bool { t := exprType(e); return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	check := isSublink(l) || isSublink(r)
+	switch x.Op {
+	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+		check = check || isArray(l) || isArray(r)
+	}
+	if cat == nil || !check {
 		return nil
 	}
-	if res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r}); err != nil && res != nil && res.Builtin {
+	res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r})
+	if e, ok := err.(*PlanError); ok && e.Code != "0A000" && res != nil && res.Builtin {
 		return err
 	}
 	return nil
