@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -916,6 +917,10 @@ func (o *ddlOp) execAlterCollation(s *parser.AlterCollationStmt) error {
 		newSchema := s.NewSchema
 		if newSchema == "" {
 			newSchema = "public"
+		}
+		if newSchema != schema && im.FindCollation(s.Name.Name, newSchema, dbOid) != nil {
+			return &ExecError{Code: "42710", Pos: s.Pos(),
+				Message: fmt.Sprintf("collation %q for encoding %q already exists in schema %q", s.Name.Name, "UTF8", newSchema)}
 		}
 		if !im.SetCollationSchema(s.Name.Name, schema, newSchema, dbOid) {
 			return notFound()
@@ -8017,14 +8022,6 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			return fmt.Errorf("DDL catalog sync: %w", syncErr)
 		}
 	}
-	// Register view→PK-constraint dependencies so DROP CONSTRAINT RESTRICT
-	// can detect that this view relies on the constraint. M0097-0036.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		viewKey := s.Name.String()
-		for _, dep := range collectViewPKDeps(s.Query, o.ctx.Catalog, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			im.RegisterViewConstraintDep(viewKey, dep.tableOID, dep.constraintName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		}
-	}
 	return nil
 }
 
@@ -8216,10 +8213,6 @@ func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior 
 			return nil
 		}
 		return &ExecError{Code: "42P01", Pos: pos, Message: err.Error()}
-	}
-	// Clean up constraint dependencies registered by CREATE VIEW. M0097-0036.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		im.UnregisterViewConstraintDeps(name.String(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
 	// Restart persistence (M0119-0004 follow-up): stamp xmax on the on-disk
 	// pg_class/pg_attribute rows this view's own CREATE VIEW wrote via
@@ -10490,8 +10483,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// (AlterTableNamespaceInternal). M0149-0053b.
 		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
 			if err := im.SetTableSchema(tbl, s.SetSchema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-				if errors.Is(err, catalog.ErrRelationExistsInSchema) {
-					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", tbl.Name, s.SetSchema)}
+				var taken *catalog.RelationExistsInSchema
+				if errors.As(err, &taken) {
+					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", taken.Name, s.SetSchema)}
 				}
 				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
 			}
@@ -10660,12 +10654,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					// index. Previously fell through to the "silently accept in
 					// v0" default below — the command tag reported success but
 					// no catalog mutation ever happened (DU-002 slice 443).
-					oldSchema, oldName := idx.Schema, idx.Name
-					oldObjName := parser.ObjectName{Schema: oldSchema, Name: oldName}
-					newObjName := parser.ObjectName{Schema: oldSchema, Name: act.NewName}
+					oldObjName := idx.ExplicitName()
+					newObjName := parser.ObjectName{Schema: idx.Schema, Name: act.NewName}
 					im, isIM := o.ctx.Catalog.(*catalog.InMemory)
 					if !isIM {
 						return &ExecError{Code: "XX000", Pos: act.Pos(), Message: "catalog does not support index rename"}
+					}
+					if err := checkIndexConstraintRename(idx, newObjName.Name); err != nil {
+						return err
 					}
 					if err := im.RenameIndex(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 						return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
@@ -11986,11 +11982,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !okRC {
 				return &ExecError{Code: "XX000", Pos: act.Pos(), Message: "catalog does not support index rename"}
 			}
-			oldObjName := parser.ObjectName{Schema: renameIdx.Schema, Name: oldName}
+			oldObjName := renameIdx.ExplicitName()
 			newObjName := parser.ObjectName{Schema: renameIdx.Schema, Name: newName}
 			// RenameIndex renames index AND constraint in one call (constraint
 			// name == index name), wrapping any name collision as 42P07 exactly
 			// as ALTER INDEX RENAME does.
+			if err := checkIndexConstraintRename(renameIdx, newName); err != nil {
+				return err
+			}
 			if err := imRC.RenameIndex(oldObjName, newObjName, dbOidRC); err != nil {
 				return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
 			}
@@ -14840,9 +14839,15 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if isIM && act.Restrict {
-		deps := im.ViewsDependingOnConstraint(tbl.OID, act.ConstraintName)
-		if len(deps) > 0 {
-			viewName := deps[0]
+		if view := o.primaryKeyView(im, tbl, pkIdx); view != nil {
+			d, err := o.foreignDDL()
+			if err != nil {
+				return err
+			}
+			kind := "view"
+			if view.IsMatView {
+				kind = "materialized view"
+			}
 			return &ExecError{
 				Code: "2BP01",
 				Pos:  act.Pos(),
@@ -14850,8 +14855,8 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 					"cannot drop constraint %s on table %s because other objects depend on it",
 					act.ConstraintName, tbl.Name),
 				Detail: fmt.Sprintf(
-					"view %s depends on constraint %s on table %s",
-					viewName, act.ConstraintName, tbl.Name),
+					"%s %s depends on constraint %s on table %s",
+					kind, d.visibleName(cmp.Or(view.Schema, "public"), view.Name), pkIdx.Name, tbl.Name),
 				Hint: "Use DROP ... CASCADE to drop the dependent objects too.",
 			}
 		}
@@ -15402,120 +15407,6 @@ func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog
 			}
 			return false, assertParentExists(o.ctx, fkOwnerTbl, leafTbl, fk, vals)
 		})
-}
-
-// pkConstraintRef is a (tableOID, constraintName, tableName) triple recording
-// a view's dependency on a PK constraint for GROUP BY functional dependency.
-type pkConstraintRef struct {
-	tableOID       uint32
-	constraintName string
-	tableName      string
-}
-
-// collectViewPKDeps scans a view's SELECT body AST and returns all PK constraints
-// that the view relies on via GROUP BY functional dependency. Used by CREATE VIEW
-// to register dependencies for DROP CONSTRAINT RESTRICT enforcement. M0097-0036.
-func collectViewPKDeps(sel *parser.SelectStmt, cat catalog.Catalog, dbOid uint32) []pkConstraintRef {
-	seen := make(map[string]bool)
-	var out []pkConstraintRef
-	walkSelectPKDeps(sel, cat, &out, seen, dbOid)
-	return out
-}
-
-func walkSelectPKDeps(sel *parser.SelectStmt, cat catalog.Catalog, out *[]pkConstraintRef, seen map[string]bool, dbOid uint32) {
-	if sel == nil {
-		return
-	}
-	// UNION/INTERSECT/EXCEPT: this SelectStmt is the left branch; recurse into right.
-	if sel.SetOp != nil {
-		walkSelectPKDeps(sel.SetOp.Right, cat, out, seen, dbOid)
-	}
-	// A grouping node's left branch is its parenthesised operand. M0125-0020.
-	if sel.SetOpOperand != nil {
-		walkSelectPKDeps(sel.SetOpOperand, cat, out, seen, dbOid)
-	}
-	// Main SELECT body with GROUP BY.
-	if len(sel.GroupBy) > 0 {
-		addGroupByPKDeps(sel, cat, out, seen, dbOid)
-	}
-	// Recurse into WHERE subqueries.
-	if sel.Where != nil {
-		walkExprPKDeps(sel.Where, cat, out, seen, dbOid)
-	}
-}
-
-func walkExprPKDeps(e parser.Expr, cat catalog.Catalog, out *[]pkConstraintRef, seen map[string]bool, dbOid uint32) {
-	if e == nil {
-		return
-	}
-	switch v := e.(type) {
-	case *parser.InExpr:
-		if v.Subquery != nil {
-			walkSelectPKDeps(v.Subquery, cat, out, seen, dbOid)
-		}
-	case *parser.SubqueryExpr:
-		walkSelectPKDeps(v.Inner, cat, out, seen, dbOid)
-	case *parser.ExistsExpr:
-		walkSelectPKDeps(v.Subquery, cat, out, seen, dbOid)
-	}
-}
-
-func addGroupByPKDeps(sel *parser.SelectStmt, cat catalog.Catalog, out *[]pkConstraintRef, seen map[string]bool, dbOid uint32) {
-	// Build the set of column names present in GROUP BY (lower-cased).
-	groupBySet := make(map[string]bool)
-	for _, gb := range sel.GroupBy {
-		if cr, ok := gb.(*parser.ColumnRef); ok {
-			col := strings.ToLower(cr.Column)
-			groupBySet[col] = true
-			if cr.Table != "" {
-				groupBySet[strings.ToLower(cr.Table)+"."+col] = true
-			}
-		}
-	}
-	// For each table-valued FROM entry, check if its full PK is covered.
-	for _, rv := range sel.From {
-		if rv.Subquery != nil {
-			walkSelectPKDeps(rv.Subquery, cat, out, seen, dbOid)
-			continue
-		}
-		if rv.Name == "" {
-			continue
-		}
-		tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, dbOid)
-		if !ok {
-			continue
-		}
-		alias := strings.ToLower(rv.Alias)
-		if alias == "" {
-			alias = strings.ToLower(rv.Name)
-		}
-		tblNameLower := strings.ToLower(rv.Name)
-		for _, idx := range cat.IndexesOnTable(tbl, dbOid) {
-			if !idx.Primary {
-				continue
-			}
-			allCovered := true
-			for _, col := range idx.Columns {
-				c := strings.ToLower(col)
-				if !groupBySet[c] && !groupBySet[alias+"."+c] && !groupBySet[tblNameLower+"."+c] {
-					allCovered = false
-					break
-				}
-			}
-			if !allCovered {
-				continue
-			}
-			key := fmt.Sprintf("%d:%s", tbl.OID, idx.Name)
-			if !seen[key] {
-				seen[key] = true
-				*out = append(*out, pkConstraintRef{
-					tableOID:       tbl.OID,
-					constraintName: idx.Name,
-					tableName:      tbl.Name,
-				})
-			}
-		}
-	}
 }
 
 // applyExclusionPredicate stores a partial-EXCLUDE `WHERE (pred)` on the backing
@@ -26293,6 +26184,9 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 	obj, _ := im.LookupStatistics(name)
 	switch s.Action {
 	case "rename":
+		if obj != nil && im.StatisticsExists(obj.Schema, s.NewName) {
+			return statisticsExist(s.NewName, obj.Schema)
+		}
 		if !im.RenameStatisticsObject(name, s.NewName) {
 			return notFound()
 		}
@@ -26317,6 +26211,9 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 		}
 		return nil
 	case "setschema":
+		if obj != nil && cmp.Or(obj.Schema, "public") != s.NewSchema && im.StatisticsExists(s.NewSchema, obj.Name) {
+			return statisticsExist(obj.Name, s.NewSchema)
+		}
 		if !im.SetStatisticsSchema(name, s.NewSchema) {
 			return notFound()
 		}
@@ -26675,6 +26572,26 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	return nil
 }
 
+// checkIndexConstraintRename refuses a new name for the index of a constraint
+// that a constraint without an index has: RenameConstraintById. The other names
+// are taken in pg_class.
+func checkIndexConstraintRename(idx *catalog.Index, name string) error {
+	tbl := idx.Table
+	if tbl == nil || !(idx.Primary || idx.IsConstraint || idx.IsExclusion) {
+		return nil
+	}
+	if slices.ContainsFunc(tbl.NamedChecks, func(c catalog.NamedCheckConstraint) bool { return c.Name == name }) ||
+		slices.ContainsFunc(tbl.ForeignKeys, func(c catalog.ForeignKey) bool { return c.Name == name }) ||
+		slices.ContainsFunc(tbl.NotNullConstraints, func(c catalog.NamedNotNullConstraint) bool { return c.Name == name }) {
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("constraint \"%s\" for relation \"%s\" already exists", name, tbl.Name)}
+	}
+	return nil
+}
+
+func statisticsExist(name, schema string) error {
+	return &ExecError{Code: "42710", Message: fmt.Sprintf("statistics object \"%s\" already exists in schema \"%s\"", name, cmp.Or(schema, "public"))}
+}
+
 // execAlterAggregateRename handles ALTER AGGREGATE name(args) RENAME TO newname. M0097-0035.
 func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
@@ -26683,6 +26600,15 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 	}
 	oldName := s.OldName.Name
 	newName := s.NewName
+	if old, ok := im.LookupUserAggregateByName(oldName); ok {
+		if other, taken := im.LookupUserAggregateByName(newName); taken {
+			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
+				return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", desc, cmp.Or(im.SchemaNameForOID(other.NamespaceOID), "public"))}
+			}
+			// The registry holds one aggregate of a name.
+			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
+		}
+	}
 	if !im.RenameUserAggregate(oldName, newName) {
 		return &ExecError{Code: "42883", Pos: s.Pos(),
 			Message: fmt.Sprintf("aggregate %s does not exist", oldName)}
@@ -27615,6 +27541,9 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	// (42710) for `ALTER TYPE <composite> RENAME TO ...`. M0122-0005
 	// (m0097-0017 follow-up).
 	if s.RenameTo != "" {
+		if err := checkRenamedTypeName(o.ctx, "", s.RenameTo); err != nil {
+			return err
+		}
 		if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
 			if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
@@ -28112,6 +28041,9 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 	}
 	switch s.Action {
 	case "rename":
+		if err := checkRenamedTypeName(o.ctx, s.Schema, s.NewName); err != nil {
+			return err
+		}
 		if err := cat.RenameDomain(name, s.NewName, dbOid); err != nil {
 			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 		}
