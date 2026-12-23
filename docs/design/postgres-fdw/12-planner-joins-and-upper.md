@@ -149,6 +149,11 @@ A clause without columns is placed by `distribute_qual_to_rels` in this order; o
 3. in the top join domain (no outer join above it that could add rows): all relations of the domain, a gate at the top of the plan.
 4. otherwise, below the nullable side of an outer join: its syntactic level, a gate there. This is the query of row 4.
 
+**Rows 2 to 4 done (P16-5).** `pu.outerQuals` go through the delay test and are held above the outer join like a WHERE condition. `pulledSemiJoinInfo` adds the lower outer joins to `MinLefthand`. PostgreSQL may still make the right side unique, or
+reduce the semijoin to an inner join, and join it first; its condition is then a filter at the outer join (`RINFO_IS_PUSHED_DOWN`). The search has no filter at a join below the top, so it does neither when the condition reads a nullable side
+(`readsNullableSide`): right rows, sometimes a worse plan. An inner ON condition without columns below a nullable side makes the search decline, and the written tree keeps it at its join; it is a `Join Filter` there and not yet PostgreSQL's gate.
+`foreignClausePlaces` and `semiAcrossOuterJoin` are gone: held conditions get their relids for every statement (`placeHeldClauses`), and a condition on the nullable side is no longer checked a second time at the outer join (`nullableSideFilters` deleted).
+
 The last three rows of the table also explain wrong rows with `EXISTS` conditions that read only outer columns. Trial: declining the search in these cases corrects all repros. Declining
 is a possible first commit; it costs plans, so it is only a step.
 
@@ -159,7 +164,9 @@ runs before. The nonnullable relations of pulled conditions must be added there;
 
 `t3 r1 JOIN t3 r2 ON r1.a=r2.a FULL JOIN t4 r3 ON r1.e=r3.a`: 5 rows, not 7. `remove_self_joins.go:255-294` puts the derived `a IS NOT NULL` into WHERE, above the FULL
 join. PostgreSQL's `remove_self_join_rel` (analyzejoins.c) adds it to the kept relation. Change: put it into the ON condition of the join that is removed, or of the next link of the same
-inner group; if only an outer link remains, do not remove the join until §3 allows a condition at a base relation. Not tried.
+inner group; if only an outer link remains, do not remove the join until §3 allows a condition at a base relation.
+
+**Done**, for RIGHT joins too; a condition on the removed relation (`r1.e=2`) had the same defect. Below LEFT joins only, WHERE stays the place.
 
 ### 2.6 RIGHT JOIN first in a chain
 
@@ -391,8 +398,8 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 | place | becomes |
 |---|---|
 | `keepWrittenSides`, gate in `reduce_outer_joins.go:219` | general (2.6), then removed by §3 |
-| `foreignClausePlaces`, gate `hasForeign` in `relfromjoinlist.go:694` | general: relids of an ON clause of an outer join (2.4). Lifted in the trial without a new difference |
-| `semiAcrossOuterJoin`, `joinsearchlevel.go:251, 264` | `MinLefthand` (2.4) |
+| `foreignClausePlaces` | done: `placeHeldClauses`, for every statement (2.4) |
+| `semiAcrossOuterJoin` | done: `MinLefthand` and `readsNullableSide` (2.4) |
 | `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7) |
 | `targetJoinsSafe` | removed (§6) |
 | `planForeignChange` beside `planUpdate` | one path (§6) |

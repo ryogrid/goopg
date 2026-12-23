@@ -891,12 +891,15 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		// Under real grouping sets PG's pull-up wraps the RHS outputs in
 		// PlaceHolderVars (ctx.groupingSetsWrapAll), so neither proof sees a
 		// plain Var: the semijoin stays, and unique-ifying its RHS is paid.
-		if !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
+		sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, spans, ctx.joinInfoList)
+		// An inner join in place of the semijoin could come before an outer join
+		// whose nullable side the clauses read; see joinIsLegal.
+		if !readsNullableSide(sj, ctx.joinInfoList) && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
 			notePullupClassify("semijoin-reduced-to-inner")
 			pos += n
 			continue
 		}
-		if sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, spans); sj != nil && !joinInfoListHas(ctx.joinInfoList, sj) {
+		if !joinInfoListHas(ctx.joinInfoList, sj) {
 			// M0145-0008ab: a derived ANY_subquery proven distinct on its
 			// output unique-ifies for free — see SpecialJoinInfo.SemiRhsDistinct.
 			sj.SemiRhsDistinct = pb.derived && pb.distinct && pb.subtreeLeaves == 1 && !ctx.groupingSetsWrapAll
@@ -913,14 +916,15 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 //
 //	syn_lefthand  = every emitting rel (the syntactic left scope)
 //	syn_righthand = the body's leaves
-//	min_lefthand  = clause relids ∩ left
+//	min_lefthand  = clause relids ∩ left, with the lower outer joins that
+//	                have to come first
 //	min_righthand = the whole body — its own leaves are inner-joined,
 //	                so PG's inner_join_rels union covers them all
 //	lhs_strict    = a spanning clause exists (same approximation
 //	                existsUnnestSJInfo makes for params)
 //	semi_rhs_exprs / can_btree / can_hash = from the AND'ed equality
 //	clauses, mirroring inUnnestSJInfo's population.
-func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, spanning []Expr, allSpans []leafSpan) *SpecialJoinInfo {
+func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, spanning []Expr, allSpans []leafSpan, lower []*SpecialJoinInfo) *SpecialJoinInfo {
 	sj := &SpecialJoinInfo{
 		Jointype:     jointype,
 		SynLefthand:  emittingBits,
@@ -931,6 +935,21 @@ func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, span
 	for _, q := range spanning {
 		if rs, ok := relidsOfExpr(q, allSpans); ok {
 			sj.MinLefthand |= rs & emittingBits
+		}
+	}
+	// A lower outer join whose nullable side the clauses read has to come first
+	// (make_outerjoininfo, "Lower OJ is in our LHS"); a FULL join always.
+	for _, other := range lower {
+		both := other.SynLefthand | other.SynRighthand
+		switch other.Jointype {
+		case parser.JoinLeft:
+			if relsOverlap(sj.MinLefthand, other.SynRighthand) {
+				sj.MinLefthand |= both & emittingBits
+			}
+		case parser.JoinFull:
+			if relsOverlap(emittingBits, both) {
+				sj.MinLefthand |= both & emittingBits
+			}
 		}
 	}
 	if jointype != parser.JoinSemi {

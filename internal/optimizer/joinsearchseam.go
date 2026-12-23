@@ -81,7 +81,8 @@ package optimizer
 //   - an outer link inside ANOTHER outer link's nullable side. C-04c admitted
 //     this shape, measured it, and put the decline back: `(a LEFT JOIN b)
 //     RIGHT JOIN c` returned rows PG does not, because
-//     `buildJoinRelRestrictList` re-applies the LOWER link's own `ON` clause at
+//     `buildJoinRelRestrictList` re-applied (until P16-5; the shape has not
+//     been tried again since) the LOWER link's own `ON` clause at
 //     the upper join as an outer-join filter clause — its relids are a subset
 //     of the upper SJI's nullable hand, and goopg re-scans one flat clause list
 //     per pair where upstream removes an applied clause from the per-rel
@@ -889,7 +890,18 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			traceSeamDecline("pullup-classify", nrels, len(scans))
 			return node, pred, false
 		}
-		conjuncts = append(conjuncts, pu.outerQuals...)
+		// check_outerjoin_delay holds for them as for the WHERE conjuncts.
+		var nullable RelSet
+		for _, lk := range outerLinks {
+			nullable |= lk.nullable
+		}
+		for _, c := range pu.outerQuals {
+			if rs, ok := relidsWithSublinks(c, spans); !ok || relsOverlap(rs, nullable) {
+				heldAbovePrefix = append(heldAbovePrefix, c)
+			} else {
+				conjuncts = append(conjuncts, c)
+			}
+		}
 	}
 	// M0146-0127: a semijoin's equalities are equivalence-class members in
 	// PG (distribute_qual_to_rels: no nullable side, so maybe_equivalence),
@@ -1743,6 +1755,11 @@ func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, 
 			if !ok {
 				// Unattributable: the seam cannot say which side it reads,
 				// so it cannot say the residual would be a safe place.
+				return false
+			}
+			if rs == 0 {
+				// It names no relation, so it would become a gate above the
+				// outer join and remove the preserved rows too.
 				return false
 			}
 			if !relsOverlap(rs, nullable) {
