@@ -53,6 +53,11 @@ func TestPort_OuterJoinScope(t *testing.T) {
 		"with q as (select * from f4) select r1.id from f1 r1 join f2 r2 on r1.id = r2.id where exists (select 1 from q c where c.id = r1.id and c::text like '%d5%')",
 		"select r1.id, b, c from f1 r1 left join (f4 b left join f3 c on b.id = c.id) on r1.id = b.id order by r1.id, c.k for update of r1",
 		"update f1 r1 set w = coalesce(b::text, 'none') from f1 z left join (f4 b left join f2 c on b.id = c.id) on z.id = b.id where z.id = r1.id and z.id = 1 returning r1, z, b, c",
+		// A derived table on no nullable side, or with a row whose NULLs come from
+		// an outer join inside it, has a row and not NULL.
+		"select r1.id, u from f1 r1 left join f4 b on r1.id = b.id left join lateral (select b.w) u on true order by 1",
+		"select r1.id, u, u is null from f1 r1 left join lateral (select b.w, b.v from f4 a left join f4 b on b.id = a.id + 100 where a.id = r1.id offset 0) u on true order by 1",
+		"select r1.id, u::text is distinct from b::text from f1 r1 left join f4 b on r1.id = b.id cross join lateral (select c.w, c.v from f3 a full join f4 c on a.id = c.id where a.id = r1.id) u order by 1, 2",
 		// Planning ended never: the grouped subquery in the inner EXISTS is one
 		// leaf of the join, and each attempt met it as a new statement.
 		"select r1.id from f1 r1 where exists (select 1 from f2 a join f3 b on a.id = b.id where a.id = r1.id and exists (select 1 from (select w as g, max(v) as m from f4 group by 1) c where b.v <= c.m)) order by 1",
