@@ -40,7 +40,7 @@ func JoinColumns(j parser.JoinExpr, left, right []JoinColumn) (cols []JoinColumn
 		if err != nil {
 			return nil, nil, err
 		}
-		if j.Type == parser.JoinRight { // buildMergedJoinVar
+		if j.WrittenType() == parser.JoinRight { // buildMergedJoinVar
 			l = r
 		}
 		cols = append(cols, l)

@@ -1686,7 +1686,7 @@ type Join struct {
 	NullAware bool
 	// FromOuterReduction marks a JoinTypeAnti produced by the LEFT->ANTI
 	// outer-join reduction (reduce_outer_joins.go's S9.3 rule, transplanted
-	// to the plan by demotedForPlan) rather than by the unnest rewrite.
+	// to the plan by reduceOuterJoins) rather than by the unnest rewrite.
 	// R40/K69.
 	//
 	// It exists because the NLI cost gate's SEMI/ANTI arm

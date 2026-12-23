@@ -14,3 +14,9 @@ select a.id, (select count(*) from b, generate_series(1,b.id) g join c on g=c.id
 select a.id, (select count(*) from b, c left join lateral (select b.y+c.z+a.x as q) s on s.q>a.x+30 and c.id=a.id) from a order by 1;
 select a.id from a where a.id in (select c.id from b, c left join d on c.id=d.k and c.id=a.id and exists (select 1 from b b2 where b2.id=a.id and b2.id=c.id)) order by 1;
 select a.id, (select count(*) from b, c left join lateral (select b.y+c.z+a.x as q) s on s.q>a.x and c.id>0) from a order by 1;
+select a.id, s.q from a join (b join lateral (select a.x+b.y as q) s on true) on a.id=b.id order by 1;
+select a.id, s.q from a left join (b left join lateral (select a.x+b.y as q) s on true) on a.id=b.id order by 1;
+select a.id, s.q from a, b left join (c join lateral (select a.x+c.z as q) s on true) on b.id=c.id order by 1,2;
+select a.id, g from a join (b join generate_series(1,a.id) g on g=b.id) on true order by 1,2;
+select a.id, (select sum(q) from b join (c join lateral (select a.x+c.z+b.y as q) s on true) on b.id=c.id) from a order by 1;
+select a.id, (select sum(q) from b join (c join lateral (select a.x+c.z as q where exists (select 1 from d where d.k=a.id)) s on true) on b.id=c.id) from a order by 1;

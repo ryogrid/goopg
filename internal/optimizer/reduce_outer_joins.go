@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -9,398 +10,147 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// reduceOuterJoins demotes outer joins to inner joins when a strict qual above
-// them constrains the nullable side. It implements both the reduction (pass 2)
-// and the RIGHT→LEFT flip of PG's reduce_outer_joins
-// (postgres/src/backend/optimizer/prep/prepjointree.c).
+// reduceOuterJoins is reduce_outer_joins (prepjointree.c) for one FROM item: an
+// outer join whose nullable side a strict condition above it reads becomes an
+// inner join, FULL becomes LEFT or RIGHT, and LEFT becomes ANTI. It returns a
+// copy, so that the statement can be planned again.
 //
-// RIGHT→LEFT flip (S9.4): first-position RIGHT and FULL→RIGHT joins are
-// flipped to LEFT by swapping Base↔Right. Deeper RIGHT/FULL→RIGHT joins
-// need a nested JoinExpr AST (parser.FromExpr is a flat left-deep chain)
-// and are ledgred — their RIGHT→ANTI path is unavailable.
+// RIGHT stays RIGHT here, where PostgreSQL exchanges the sides: the relations
+// are numbered in the order written, in the plan and in the special joins
+// (makeSpecialJoinInfoForSets makes a LEFT join of it).
 //
-// Algorithm (simplified from PG's recursive two-pass by the flat join chain):
-//  1. Walk the unresolved WHERE clause to collect table names/aliases in
-//     strict-operator positions — these rels are forced non-null if the
-//     WHERE passes. This is the "upper" nonnullable set.
-//  2. For each FromExpr, walk its flat join chain. At each join:
-//     a. Compute local nonnullable rels from the ON clause.
-//     b. Check whether the nullable side overlaps the accumulated nonnullable
-//        set (upper + any merged from prior INNER JOIN ON clauses). If so,
-//        demote.
-//     c. Propagate: INNER merges local ON findings into the accumulated set
-//        for subsequent joins; LEFT passes only the upper set forward (the
-//        right side can be null-extended); RIGHT/FULL reset or narrow the set.
-//
-// It modifies from in-place: JoinExpr.Type is changed when demotion fires.
-// This is a pessimisation fix — it never produces a wrong answer, only
-// opportunities it misses for lack of strictness information.
-func reduceOuterJoins(from []parser.FromExpr, where parser.Expr, cat catalog.Catalog) {
-	// Build a table-name → *catalog.Table lookup from the FROM clause so
-	// collectNonNullableTableNames can resolve column types for operator
-	// strictness checks.
-	tableMap := buildTableMap(from, cat)
-	upperNN := collectNonNullableTableNames(where, tableMap, cat)
-	// Collect forced-null table names from WHERE (IS NULL predicates).
-	// These drive LEFT→ANTI demotion at S9.3. Unqualified refs are
-	// resolved through tableMap+cat (unique column ownership), so a
-	// CTE-shaped `WHERE wr_order_number IS NULL` attributes to web_returns
-	// exactly as PG's analyzer would (varno assignment); ambiguous or
-	// unresolvable refs are skipped (conservative = old behavior).
-	upperFN := collectForcedNullTableNames(where, tableMap, cat)
-	// R40/K69: column-granularity forced-null set for the S9.3 ANTI rule.
-	upperFNCols := collectForcedNullColumnKeys(where, tableMap, cat)
-	for i := range from {
-		applyDemotion(&from[i], upperNN, upperFN, upperFNCols, tableMap, cat)
-	}
-}
-
-// demotedForPlan returns a COPY of `item` carrying the same demotion verdicts
-// `reduceOuterJoins` computes, WITHOUT the S9.4 RIGHT->LEFT flip (R27 §4a).
-//
-// The problem it solves: `reduceOuterJoins` runs AFTER `planFromClause` has
-// built the node tree, so its demotions reach the jointree deconstruction but
-// never the plan. The plan keeps `JoinTypeLeft` while `root->join_info_list`
-// (built from the demoted items) says there is no outer join;
-// `outerLinksHaveSJInfos` then declines the statement, and a declined
-// statement cannot converge on PG's plan by any costing work (K27). Measured:
-// TPC-DS Q49 emits 3 `Hash Left Join` where PG emits none at all.
-//
-// Why not simply move the call, and why not suppress the flip — both were
-// tried and measured:
-//
-//   - MOVING IT breaks values. The S9.4 flip SWAPS `Base` and
-//     `Joins[0].Right`, and `planFromItem` assigns
-//     `SchemaColumn.SourceTableIdx` and binding offsets in FROM ORDER, so a
-//     swapped item re-points column references. PG is immune because it
-//     references columns by `Var`.
-//   - SUPPRESSING THE FLIP breaks five tests that pin it: the jointree
-//     deconstruction consumes it, so it is contractual, not an internal
-//     detail of the analysis.
-//
-// So the analysis runs on a throwaway copy and only the join-TYPE verdicts are
-// transplanted onto a fresh copy in the ORIGINAL orientation. The caller plans
-// from that; `s.FromExprs` is untouched, so the late `reduceOuterJoins` call
-// and everything downstream behave exactly as before. The two consumers then
-// agree on join TYPE — all `outerLinksHaveSJInfos` compares — while each keeps
-// the representation it needs.
-//
-// Only the INNER verdict is transplanted. It is orientation-free, so a
-// verdict reached in the flipped orientation still applies to the original;
-// and it drops no qual. LEFT->ANTI is declined because that conversion is not
-// plan-complete in goopg (see the loop). An un-demoted join is today's
-// behaviour, a mis-converted one is wrong rows.
-// demotedForPlan's second return value is the set of "table\x00column" keys
-// whose `IS NULL` conjunct forced a LEFT->ANTI conversion it transplanted in
-// this item — R40/K69. Empty (nil) in the common case where no ANTI verdict
-// fired. The caller unions this across every s.FromExprs item and uses it to
-// strip exactly those conjuncts from WHERE before it is resolved
-// (stripForcingNullQuals); see planner.go's antiForcedNullCols.
-//
-// COLUMN keys, not table names: PG's ANTI rule is var-granular
-// (mbms_overlap_sets), so a table may have one column forcing the conversion
-// and others doing unrelated filtering work that must survive.
-func demotedForPlan(item parser.FromExpr, where parser.Expr, cat catalog.Catalog) (parser.FromExpr, map[string]bool) {
+// The second result is the set of "table\x00column" keys whose IS NULL conjunct
+// made a LEFT join an ANTI join. PostgreSQL drops the conjunct; the caller strips
+// it from WHERE, because the output of an anti join has no nullable side.
+func reduceOuterJoins(item parser.FromExpr, where parser.Expr, cat catalog.Catalog) (parser.FromExpr, map[string]bool) {
 	if len(item.Joins) == 0 {
 		return item, nil
 	}
-	tableMap := buildTableMap([]parser.FromExpr{item}, cat)
-	upperNN := collectNonNullableTableNames(where, tableMap, cat)
-	upperFN := collectForcedNullTableNames(where, tableMap, cat)
-	upperFNCols := collectForcedNullColumnKeys(where, tableMap, cat)
-
-	work := item
-	work.Joins = make([]parser.JoinExpr, len(item.Joins))
-	copy(work.Joins, item.Joins)
-	antiForcedCols := applyDemotion(&work, upperNN, upperFN, upperFNCols, tableMap, cat)
-
-	out := item
-	out.Joins = make([]parser.JoinExpr, len(item.Joins))
-	copy(out.Joins, item.Joins)
-	for i := range out.Joins {
-		got := work.Joins[i].Type
-		if got == out.Joins[i].Type {
-			continue
-		}
-		// R40/K69: the LEFT->ANTI verdict (S9.3) is now transplanted too.
-		// It was declined here until now because PG's conversion also DROPS
-		// the `IS NULL` qual that forced it — an anti-join's output has no
-		// nullable-side columns for it to test — and goopg's plan-tree
-		// transplant used to leave both the type AND the qual untouched,
-		// which filters every surviving row (0 rows where 1 is correct,
-		// measured on `TestLeftJoinSearchAdmissionValues`). The caller now
-		// completes the conversion: it strips the specific forcing qual
-		// (stripForcingNullQuals) using the table name recorded here, and
-		// `mapJoinType` (planner.go) maps this verdict to `JoinTypeAnti`
-		// with the per-item schema narrowed to match (planFromItem, R40 §4d)
-		// — an un-narrowed schema would let a later join in the same chain
-		// (Q78's `... JOIN date_dim`) resolve columns at offsets that still
-		// budget space for the now-invisible nullable side.
-		if got == parser.JoinAnti {
-			out.Joins[i].Type = parser.JoinAnti
-			continue
-		}
-		// ONLY INNER and ANTI verdicts are transplanted, deliberately.
-		// INNER is safe unconditionally: it is orientation-free (so the
-		// flipped first join needs no special case) and it drops no qual —
-		// a strict qual that licensed the demotion stays true above the
-		// join. Any other verdict declines: an un-demoted join is today's
-		// shipped behaviour, a mis-converted one is wrong rows.
-		if got != parser.JoinInner {
-			continue
-		}
-		out.Joins[i].Type = parser.JoinInner
-	}
-	return out, antiForcedCols
+	item.Joins = slices.Clone(item.Joins)
+	r := outerJoinReducer{tableMap: buildTableMap([]parser.FromExpr{item}, cat), cat: cat}
+	r.reduce(&item, collectNonNullableTableNames(where, r.tableMap, cat), collectForcedNullColumnKeys(where, r.tableMap, cat))
+	return item, r.antiForced
 }
 
-// applyDemotion walks one FromExpr's flat join chain and demotes outer joins
-// whose nullable side is constrained by strict quals. The nonnullable set
-// evolves as we walk the chain: local ON-clause findings are merged for INNER
-// joins (PG's reduce_outer_joins_pass2 propagation).
-//
-// The join chain is strictly left-deep: (((Base ⋈ J0.Right) ⋈ J1.Right) ⋈ …).
-// For a LEFT JOIN at position i, the right (nullable) side is Joins[i].Right
-// (a single RangeVar). For a RIGHT JOIN, the left (accumulated) side is
-// nullable and we check whether ANY of its tables are in nonnullable. For a
-// FULL JOIN, each side is checked independently.
-//
-// S9.4 RIGHT→LEFT flip (PG reduce_outer_joins_pass2 lines 3366-3376):
-// RIGHT joins are flipped to LEFT before demotion checks so that LEFT→ANTI
-// and other LEFT-specific reductions apply. The flip swaps the join's children
-// (larg↔rarg in PG). In goopg's flat chain, this means swapping Base↔Right
-// for the first join. Deeper RIGHT joins need a nested AST and are ledgred.
-//
-// FULL→RIGHT→LEFT: when only the right side of a FULL join is constrained,
-// PG demotes FULL→RIGHT first (prepjointree.c:3334-3340), then the
-// RIGHT→LEFT flip at line 3366 converts it. We do both in one step for the
-// simple (first-join) case: swap Base↔Right and change to LEFT.
-//
-// Parameters:
-//   - upperNN: nonnullable rels from the WHERE clause (the "upper" set).
-//     This is the starting accumulated set; it is never mutated.
-//
-// applyDemotion returns the set of "table\x00column" keys whose IS NULL
-// conjunct forced a LEFT->ANTI conversion (R40/K69). Empty unless an ANTI
-// verdict fired; `demotedForPlan` hands these to `stripForcingNullQuals`,
-// since PG's conversion also drops exactly those conjuncts.
-func applyDemotion(item *parser.FromExpr, upperNN, upperFN, upperFNCols map[string]bool, tableMap map[string]*catalog.Table, cat catalog.Catalog) map[string]bool {
-	// accumulatedNN is the working set that evolves as we walk the chain.
-	// It starts as a copy of upperNN (WHERE-clause findings).
-	accumulatedNN := make(map[string]bool, len(upperNN))
-	for name := range upperNN {
-		accumulatedNN[name] = true
-	}
-	// accumulatedFN is the parallel forced-null set (IS NULL predicates).
-	// It drives LEFT→ANTI demotion (S9.3) and propagates by the same rules
-	// as accumulatedNN.
-	accumulatedFN := make(map[string]bool, len(upperFN))
-	for name := range upperFN {
-		accumulatedFN[name] = true
-	}
-	// accumulatedFNCols is the COLUMN-granularity twin of accumulatedFN, and
-	// is what the S9.3 LEFT->ANTI rule actually tests (R40/K69): PG's ANTI
-	// check is find_nonnullable_VARS vs forced_null_vars, not the relation-
-	// level set the INNER check uses. It propagates by the identical rules.
-	accumulatedFNCols := make(map[string]bool, len(upperFNCols))
-	for key := range upperFNCols {
-		accumulatedFNCols[key] = true
-	}
-	// antiForced accumulates the forcing column keys of every ANTI verdict
-	// this walk reaches.
-	var antiForced map[string]bool
+type outerJoinReducer struct {
+	tableMap   map[string]*catalog.Table
+	cat        catalog.Catalog
+	antiForced map[string]bool // see reduceOuterJoins
+}
 
-	// S9.4: RIGHT→LEFT flip for the first join (PG pass2 lines 3366-3376).
-	// This normalises RIGHT to LEFT so that LEFT-specific reductions
-	// (LEFT→ANTI, etc.) apply. For the first join, the swap is trivial:
-	// RIGHT(A,B) → LEFT(B,A) by swapping Base↔Right.
-	if len(item.Joins) > 0 {
-		first := &item.Joins[0]
-		defer keepWrittenSides(item, first.Right)()
-		if first.Type == parser.JoinRight {
-			item.Base, first.Right = first.Right, item.Base
-			first.Type = parser.JoinLeft
-		} else if first.Type == parser.JoinFull {
-			// FULL→RIGHT→LEFT: when only the right side is constrained,
-			// PG demotes FULL→RIGHT, then RIGHT→LEFT flip. Do both at once.
-			// PG prepjointree.c:3334-3340 (FULL→RIGHT) + 3366-3376 (flip).
-			baseName := rangeVarPrimaryName(item.Base)
-			rightName := rangeVarPrimaryName(first.Right)
-			if !accumulatedNN[baseName] && accumulatedNN[rightName] {
-				item.Base, first.Right = first.Right, item.Base
-				first.Type = parser.JoinLeft
-			}
-		}
+// reduce is reduce_outer_joins_pass2, from the top join of the chain down.
+// nonnull are the relations that conditions above need to be not NULL, forced the
+// columns that they need to be NULL. It reports whether a type has changed.
+//
+// forced comes from WHERE alone: only there the conjunct can be dropped.
+func (r *outerJoinReducer) reduce(item *parser.FromExpr, nonnull, forced map[string]bool) (changed bool) {
+	left := make([][]string, len(item.Joins))
+	names := rangeVarNames(item.Base)
+	for i, j := range item.Joins {
+		left[i] = slices.Clip(names)
+		names = append(left[i], rangeVarNames(j.Right)...)
 	}
-
-	// Accumulated set of table names on the left.
-	leftNames := rangeVarNames(item.Base)
-
-	for i := range item.Joins {
+	for i := len(item.Joins) - 1; i >= 0; i-- {
 		j := &item.Joins[i]
-		rightName := rangeVarPrimaryName(j.Right)
-
-		// Compute local nonnullable and forced-null rels from the ON clause.
-		// For INNER joins these become real constraints on the result and
-		// propagate to subsequent joins; for outer joins they only apply
-		// within the nullable side (which may still be null-extended).
-		localNN := collectNonNullableTableNames(j.On, tableMap, cat)
-		localFN := collectForcedNullTableNames(j.On, tableMap, cat)
-		// Column-granularity twins for the S9.3 ANTI rule (R40/K69).
-		localNNCols := collectNonNullableColumnKeys(j.On, tableMap, cat)
-		localFNCols := collectForcedNullColumnKeys(j.On, tableMap, cat)
-
-		// ---- demotion check ----
+		right := rangeVarNames(j.Right)
+		inner, nested := j.Right.GroupedJoin()
+		to := j.Type
 		switch j.Type {
 		case parser.JoinLeft:
-			// Left side is preserved, right side is nullable.
-			if accumulatedNN[rightName] {
-				j.Type = parser.JoinInner
+			if anyNameIn(right, nonnull) {
+				to = parser.JoinInner
 			}
-			// S9.3 LEFT→ANTI: the SAME right-side COLUMN is forced-null
-			// from upper quals (IS NULL) and held non-null by this join's
-			// own ON clause → the ON can never be TRUE for any row where
-			// the upper quals pass → ANTI join suffices.
-			// PG reduce_outer_joins_pass2 lines 3379-3403.
-			//
-			// R40/K69: this test is COLUMN-granular, matching PG's
-			// `mbms_overlap_sets(nonnullable_vars, forced_null_vars)`.
-			// It used to compare TABLE names, which over-fires: in
-			// `a LEFT JOIN b ON a.id = b.id WHERE b.y IS NULL` the ON is
-			// strict for b.id while the WHERE forces b.y — different
-			// columns, and PG keeps the LEFT join (oracle-verified:
-			// `Merge Left Join` + `Filter: (b.y IS NULL)`). The relation-
-			// level set is still correct for the LEFT->INNER check above,
-			// which is PG's find_nonnullable_RELS — the two granularities
-			// are deliberate on both sides.
-			if forcing := antiForcingColumns(accumulatedFNCols, localNNCols, rangeVarNames(j.Right)); j.Type == parser.JoinLeft && len(forcing) > 0 {
-				j.Type = parser.JoinAnti
-				if antiForced == nil {
-					antiForced = make(map[string]bool)
-				}
-				for key := range forcing {
-					antiForced[key] = true
-				}
-			}
-
 		case parser.JoinRight:
-			// RIGHT join not at first position (first-position RIGHT was
-			// flipped to LEFT above). Only RIGHT→INNER demotion is possible
-			// without the flip; RIGHT→ANTI needs a nested AST.
-			// S9.4 ledger: deeper RIGHT joins can't be flipped.
-			//
-			// R27/2 (K29): judged against `upperNN` — quals from ABOVE — and
-			// NOT `accumulatedNN`, which also carries ON-clause strictness
-			// merged from INNER joins BELOW this one. Those do not survive
-			// this join: its nullable side IS that accumulated left arm, and
-			// it null-extends the arm after the inner joins produced it.
-			//
-			// Using the accumulated set demoted RIGHT→INNER on
-			//   rj_a JOIN rj_b ON rj_a.id = rj_b.aid
-			//   RIGHT JOIN rj_c ON rj_b.cid = rj_c.id  WHERE rj_a.id IS NULL
-			// because the inner ON is strict on {rj_a, rj_b} — destroying the
-			// null-extended rows that are the only rows the query returns
-			// (0 rows where 1 is correct). PG does not make this mistake:
-			// `reduce_outer_joins_pass2` only lets quals from above a join
-			// constrain it.
-			//
-			// Conservative by construction: `upperNN` is a subset of
-			// `accumulatedNN`, so this can only DECLINE demotions that were
-			// previously made, never add one. An un-demoted join is today's
-			// shipped behaviour; a wrongly-demoted one drops rows.
-			if anyNameIn(leftNames, upperNN) {
-				j.Type = parser.JoinInner
+			if anyNameIn(left[i], nonnull) {
+				to = parser.JoinInner
 			}
-
 		case parser.JoinFull:
-			// Both sides are nullable. Check each independently.
-			// PG prepjointree.c:3319-3341.
-			// R27/2 (K29): same rule as the RIGHT arm above — a FULL join's
-			// LEFT side is nullable too, so strictness merged from INNER
-			// joins below does not survive it. Quals from above only.
-			leftConstrained := anyNameIn(leftNames, upperNN)
-			rightConstrained := accumulatedNN[rightName]
-			if leftConstrained && rightConstrained {
-				j.Type = parser.JoinInner
-			} else if leftConstrained {
-				// Only left constrained → LEFT (PG: JOIN_LEFT).
-				// Left side is nonnullable, right side is still nullable.
-				j.Type = parser.JoinLeft
-			} else if rightConstrained {
-				// Only right constrained.
-				// First join: already flipped by pre-loop above → won't reach here.
-				// Deeper joins: FULL→RIGHT needed, but RIGHT is unrepresentable
-				// in the flat chain. Ledgered at S9.4.
+			switch l, r := anyNameIn(left[i], nonnull), anyNameIn(right, nonnull); {
+			case l && r:
+				to = parser.JoinInner
+			case l:
+				to = parser.JoinLeft
+			case r:
+				to = parser.JoinRight
 			}
 		}
-
-		// ---- propagation: update accumulatedNN + accumulatedFN for next iteration ----
-		// PG reduce_outer_joins_pass2: inner merges upper+local; outer
-		// passes local only to the nullable side, upper only to the
-		// preserved side. In a left-deep chain the "preserved left"
-		// continues to the next join, so the rules are:
-		switch j.Type {
-		case parser.JoinInner:
-			// Both sides are truly combined — ON clause strict quals are
-			// real constraints on the result. Merge local findings.
-			for name := range localNN {
-				accumulatedNN[name] = true
+		if to == parser.JoinLeft && !nested {
+			// The condition cannot be true for a row whose column is NULL. As in
+			// PostgreSQL this compares columns, not relations.
+			for key := range antiForcingColumns(forced, collectNonNullableColumnKeys(j.On, r.tableMap, r.cat), right) {
+				to = parser.JoinAnti
+				if r.antiForced == nil {
+					r.antiForced = map[string]bool{}
+				}
+				r.antiForced[key] = true
 			}
-			for name := range localFN {
-				accumulatedFN[name] = true
+		}
+		if to != j.Type {
+			j.Reduce(to)
+			changed = true
+		}
+		// What the sides see: the conditions above reach the sides that this join
+		// keeps, its own one those that it may make NULL.
+		var on map[string]bool
+		if to != parser.JoinFull {
+			on = r.nonNullIn(*j, left[i], right)
+		}
+		nonnullRight, forcedRight := nonnull, forced
+		switch to {
+		case parser.JoinInner, parser.JoinCross, parser.JoinSemi:
+			nonnull = maps.Clone(nonnull)
+			if nonnull == nil {
+				nonnull = map[string]bool{}
 			}
-			for key := range localFNCols {
-				accumulatedFNCols[key] = true
-			}
-
+			maps.Copy(nonnull, on)
+			nonnullRight = nonnull
 		case parser.JoinLeft, parser.JoinAnti:
-			// Preserved left side keeps the upper set unchanged.
-			// The right (nullable) side can be null-extended (LEFT) or
-			// excluded (ANTI), so its tables do NOT join the accumulated
-			// nonnullable set. accumulatedNN/accumulatedFN stay as-is.
-
+			nonnullRight, forcedRight = on, nil
 		case parser.JoinRight:
-			// Preserved right, nullable left. The left (accumulated)
-			// side may be null-extended for subsequent joins, so reset
-			// accumulatedNN: only right-side tables constrained by localNN
-			// survive.
-			// NOTE: first-position RIGHT is flipped to LEFT above, so this
-			// branch is now dead for i==0. It remains for deeper chains where
-			// the flip is unrepresentable (S9.4 ledger).
-			next := make(map[string]bool)
-			for name := range localNN {
-				if name == rightName || containsName(rangeVarNames(j.Right), name) {
-					next[name] = true
-				}
-			}
-			accumulatedNN = next
-			// Same reset for forced-null.
-			nextFN := make(map[string]bool)
-			for name := range localFN {
-				if name == rightName || containsName(rangeVarNames(j.Right), name) {
-					nextFN[name] = true
-				}
-			}
-			accumulatedFN = nextFN
-			nextFNCols := make(map[string]bool)
-			for key := range localFNCols {
-				if containsName(rangeVarNames(j.Right), colKeyTable(key)) {
-					nextFNCols[key] = true
-				}
-			}
-			accumulatedFNCols = nextFNCols
-
+			nonnull, forced = on, nil
 		case parser.JoinFull:
-			// Both sides nullable — nothing propagates through.
-			accumulatedNN = make(map[string]bool)
-			accumulatedFN = make(map[string]bool)
-			accumulatedFNCols = make(map[string]bool)
+			nonnull, forced, nonnullRight, forcedRight = nil, nil, nil, nil
 		}
-
-		// Accumulate right side's names for the next iteration.
-		leftNames = append(leftNames, rangeVarNames(j.Right)...)
+		if nested {
+			inner.Joins = slices.Clone(inner.Joins)
+			if r.reduce(&inner, nonnullRight, forcedRight) {
+				sub := *j.Right.Subquery
+				sub.FromExprs = []parser.FromExpr{inner}
+				j.Right.Subquery = &sub
+				changed = true
+			}
+		}
 	}
-	return antiForced
+	return changed
+}
+
+// nonNullIn are the relations that must not be NULL for the condition of j to
+// be true.
+func (r *outerJoinReducer) nonNullIn(j parser.JoinExpr, left, right []string) map[string]bool {
+	if len(j.Using) == 0 {
+		return collectNonNullableTableNames(j.On, r.tableMap, r.cat)
+	}
+	out := map[string]bool{}
+	for _, col := range j.Using {
+		for _, side := range [][]string{left, right} {
+			owner, n := "", 0
+			for _, name := range side {
+				tbl := r.tableMap[name]
+				if tbl == nil && len(side) > 1 {
+					n = 2 // it may have the column
+				} else if tbl == nil {
+					owner, n = name, 1
+				} else if _, ok := r.cat.LookupColumn(tbl, col); ok {
+					owner = name
+					n++
+				}
+			}
+			if n == 1 {
+				out[owner] = true
+			}
+		}
+	}
+	return out
 }
 
 // containsName reports whether name is present in names.
@@ -433,6 +183,10 @@ func collectTableNames(item *parser.FromExpr, cat catalog.Catalog, dst map[strin
 	}
 	// JoinExpr chain (each JoinExpr's Right is a RangeVar)
 	for _, j := range item.Joins {
+		if inner, ok := j.Right.GroupedJoin(); ok {
+			collectTableNames(&inner, cat, dst)
+			continue
+		}
 		tbl, ok := cat.LookupTable(parser.ObjectName{Schema: j.Right.Schema, Name: j.Right.Name})
 		if ok {
 			if j.Right.Alias != "" {
@@ -764,61 +518,10 @@ func collectColumnRefTableNamesWalk(e parser.Expr, dst map[string]bool, tableMap
 	}
 }
 
-// collectForcedNullTableNames walks a WHERE expression and returns the set of
-// table names/aliases whose columns are tested with IS NULL at the top level.
-// This is the goopg analogue of PG's find_forced_null_vars (clauses.c), simplified
-// to table-level granularity.
-//
-// Only top-level IS NULL and AND are examined: PG's find_forced_null_vars only
-// checks NullTest IS_NULL at the top level and AND combinations, but does not
-// descend into OR, NOT, or function calls.
-func collectForcedNullTableNames(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) map[string]bool {
-	return collectForcedNullWalk(e, true, tableMap, cat)
-}
-
-func collectForcedNullWalk(e parser.Expr, topLevel bool, tableMap map[string]*catalog.Table, cat catalog.Catalog) map[string]bool {
-	if e == nil {
-		return nil
-	}
-	result := make(map[string]bool)
-
-	switch x := e.(type) {
-	case *parser.IsNullExpr:
-		// IS NULL (not IS NOT NULL): the column IS forced to be null if the
-		// clause passes. PG's find_forced_null_var accepts only a plain
-		// `var IS NULL` — a compound operand (coalesce(a,b), f(x), a+b, …)
-		// forces nullness on nothing it names, so collecting all of its
-		// refs over-marks tables/columns as forcing. M0146-0015j.
-		if !x.Negated {
-			if _, ok := x.Operand.(*parser.ColumnRef); ok {
-				for _, name := range collectColumnRefTableNames(x.Operand, tableMap, cat) {
-					result[name] = true
-				}
-			}
-		}
-
-	case *parser.BinaryOp:
-		// AND: union of children (at top level only — PG's
-		// find_forced_null_vars does not descend into OR).
-		if x.Op == parser.OpAnd && topLevel {
-			left := collectForcedNullWalk(x.Left, true, tableMap, cat)
-			right := collectForcedNullWalk(x.Right, true, tableMap, cat)
-			for name := range left {
-				result[name] = true
-			}
-			for name := range right {
-				result[name] = true
-			}
-		}
-	}
-
-	return result
-}
-
 // stripForcingNullQuals returns a REWRITTEN copy of `where` with the
 // top-level `IS NULL` conjunct(s) that forced a LEFT->ANTI demotion
-// (R40/K69, `applyDemotion`'s S9.3 rule) elided. It mirrors
-// `collectForcedNullWalk`'s top-level-AND-only descent exactly, so it can
+// (R40/K69, `reduceOuterJoins`'s S9.3 rule) elided. It mirrors
+// `collectForcedNullColumnKeysWalk`'s top-level-AND-only descent exactly, so it can
 // only drop a conjunct that function already certified as forcing the
 // demotion — never a nested OR/NOT/function-call qual PG's own
 // `find_forced_null_vars` would not have looked at either.
@@ -875,7 +578,7 @@ func stripForcingNullWalk(e parser.Expr, topLevel bool, antiCols map[string]bool
 
 	case *parser.BinaryOp:
 		// AND: strip each child independently (top level only — same
-		// no-OR-descent rule as collectForcedNullWalk). A dropped child
+		// no-OR-descent rule as collectForcedNullColumnKeysWalk). A dropped child
 		// collapses the AND to its surviving sibling; dropping both
 		// collapses to nil (no residual predicate at this node).
 		if x.Op == parser.OpAnd && topLevel {
@@ -904,6 +607,13 @@ func stripForcingNullWalk(e parser.Expr, topLevel bool, antiCols map[string]bool
 // rangeVarNames returns the names by which a RangeVar can be referenced:
 // its alias (if any) and its relation name.
 func rangeVarNames(rv parser.RangeVar) []string {
+	if inner, ok := rv.GroupedJoin(); ok {
+		names := rangeVarNames(inner.Base)
+		for _, j := range inner.Joins {
+			names = append(names, rangeVarNames(j.Right)...)
+		}
+		return names
+	}
 	if rv.Alias != "" {
 		return []string{rv.Alias}
 	}
@@ -1055,9 +765,8 @@ func collectNonNullableColumnKeysWalk(e parser.Expr, dst map[string]bool, tableM
 	}
 }
 
-// collectForcedNullColumnKeys is collectForcedNullTableNames at column
-// granularity — goopg's find_forced_null_vars. Same top-level-AND-only
-// descent (never into OR), matching PG.
+// collectForcedNullColumnKeys is find_forced_null_vars (clauses.c): it descends
+// into top-level AND, never into OR.
 func collectForcedNullColumnKeys(e parser.Expr, tableMap map[string]*catalog.Table, cat catalog.Catalog) map[string]bool {
 	result := make(map[string]bool)
 	collectForcedNullColumnKeysWalk(e, true, result, tableMap, cat)
@@ -1190,7 +899,7 @@ func readsBeside(s *parser.SelectStmt, key string, on parser.Expr, tableMap map[
 		}
 		for _, j := range fe.Joins {
 			if j.On != on && reads(j.On) || j.Natural || slices.ContainsFunc(j.Using, hasColumn) ||
-				j.Right.Lateral && reads(j.Right.Subquery) || j.Right.TableFunc != nil && reads(j.Right.TableFunc) {
+				j.Right.Subquery != nil && j.Right.MayBeLateral() && reads(j.Right.Subquery) || j.Right.TableFunc != nil && reads(j.Right.TableFunc) {
 				return true
 			}
 		}

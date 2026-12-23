@@ -263,6 +263,14 @@ Change:
 **Done so far**: the output columns of a join. `analyzer.JoinColumns` lists them as `transformFromClauseItem` does, for the analyzer and the planner: `*` over several FROM items, the order of `NATURAL JOIN`, and the
 three errors of USING. A view is stored as text with its `*`, so a view from before would have changed the meaning of its column names: `parser.StoreViewQuery` marks new texts, and a text without the mark keeps the old order.
 
+**Then**: the parser keeps `FromExpr` and the synthetic `SELECT *`, unlike the `JoinTree` above: views store the text and about 100 readers of `.Joins` need no change. `RangeVar.GroupedJoin()` returns
+the join behind parentheses without an alias, and everything that works on the tree of joins recurses into it: `planFromItem` with the bindings of both sides in one context, the special joins (`innerRels` for the
+`inner_join_rels` part of `min_righthand`), the leaves of the search, `reduceOuterJoins` (now `reduce_outer_joins_pass2`, from the top down; RIGHT keeps its written sides), `checkLockedNullable` and the analyzer.
+A FULL join, at any depth, still keeps the whole item out of the search. An ANTI join is not made of a LEFT join whose right side is a join in parentheses, nor of a RIGHT join.
+
+The analyzer has what a `ParseNamespaceItem` has (`analyzer/lateral.go`): entries that exist and are hidden, and entries that a LATERAL item sees and must not read (42P10, to the left of RIGHT and FULL). It checks
+the names in ON; the types there are left to the planner. `(a JOIN b ...) j` is part of the query level like a join without alias.
+
 Size L, about 1500 lines changed; views store the parse tree, so their deparse and stored form must be checked. Doing less (a list of names for USING) corrects only the first query. The risk is
 in plans that change where FULL and RIGHT are now reduced: run the TPC plan captures.
 

@@ -200,17 +200,30 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 			}
 		}
 	}
-	for _, it := range s.FromExprs {
+	var chain func(it parser.FromExpr) error
+	chain = func(it parser.FromExpr) error {
 		if err := item(it.Base); err != nil {
 			return err
 		}
 		for _, j := range it.Joins {
-			if err := item(j.Right); err != nil {
+			var err error
+			if inner, ok := j.Right.GroupedJoin(); ok {
+				err = chain(inner)
+			} else {
+				err = item(j.Right)
+			}
+			if err != nil {
 				return err
 			}
 			if err := w.in("JOIN conditions", func() error { return w.expr(j.On) }); err != nil {
 				return err
 			}
+		}
+		return nil
+	}
+	for _, it := range s.FromExprs {
+		if err := chain(it); err != nil {
+			return err
 		}
 	}
 	for _, t := range s.Targets {

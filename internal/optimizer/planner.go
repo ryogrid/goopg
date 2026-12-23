@@ -116,7 +116,7 @@ func ResolveExprOver(e parser.Expr, cat catalog.Catalog, construct string, table
 	ctx.cat = withPlanState(cat)
 	r, err := resolveExpr(e, ctx)
 	if err == nil && construct != "" {
-		err = requireBoolean(r, construct)
+		err = coerceToBoolean(&r, construct)
 	}
 	return r, err
 }
@@ -689,7 +689,7 @@ type resolveContext struct {
 	scalarSublinkBody bool
 
 	// antiForcedNullCols: the "table\x00column" keys whose IS NULL conjunct
-	// forced a LEFT->ANTI conversion demotedForPlan (reduce_outer_joins.go)
+	// forced a LEFT->ANTI conversion reduceOuterJoins (reduce_outer_joins.go)
 	// transplanted in this statement (R40/K69). Those conjuncts must not
 	// reach resolveExpr — the ANTI join's Output() (plan.go) no longer
 	// carries the nullable side's columns, and PG's own reduce_outer_joins
@@ -2047,7 +2047,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// is shared with the view/rule deparsers, which must keep rendering
 		// the query as written.
 		//
-		// R40/K69: same discipline, same reason — a demotedForPlan LEFT->
+		// R40/K69: same discipline, same reason — a reduceOuterJoins LEFT->
 		// ANTI transplant (planFromClause, reduce_outer_joins.go) needs the
 		// specific WHERE conjunct that forced it stripped before the qual
 		// reaches resolveExpr, since the ANTI join's Output() no longer
@@ -2064,7 +2064,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if whereClause != nil {
 			whereQual = canonicalizeQual(whereClause)
 		}
-		// R40/K69: whereQual can be nil here when a demotedForPlan
+		// R40/K69: whereQual can be nil here when a reduceOuterJoins
 		// ANTI transplant's forcing conjunct was the ENTIRE WHERE
 		// clause (stripForcingNullQuals above) — mirror the
 		// single-relation arm's `rewritten == nil` convention
@@ -2078,7 +2078,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if err != nil {
 				return nil, err
 			}
-			if err = requireBoolean(pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			// R44/K83 step A: see the sibling call in the single-relation
@@ -4490,7 +4490,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	jtTab := &jtScopeTable{}
 	// antiForcedNullCols (R40/K69): the union, across every FROM item, of
 	// the column keys whose IS NULL conjunct forced a LEFT->ANTI conversion
-	// demotedForPlan transplanted. Stashed on rctx below so the
+	// reduceOuterJoins transplanted. Stashed on rctx below so the
 	// WHERE-handling arm in planSelect can strip exactly those conjuncts
 	// before they are resolved — see stripForcingNullQuals and
 	// resolveContext.antiForcedNullCols.
@@ -4499,11 +4499,8 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	// derived" sentinel for SchemaColumn.SourceTableIdx.
 	nextSourceIdx := int16(1)
 	ownWhere := antiJoinWhere(s, s.Where, cat)
+	reduced := make([]parser.FromExpr, len(items))
 	for itemIdx, rawItem := range items {
-		// R27 §4a / K28: plan from a copy carrying the outer-join demotions
-		// that `reduceOuterJoins` (below, unchanged) computes, so the PLAN and
-		// `root->join_info_list` agree on join TYPE. See `demotedForPlan` for
-		// why the call below cannot simply be moved up here instead.
 		// M0146-0028d: an item of a pulled-up body is demoted against the
 		// BODY's WHERE — the quals that stood above its outer joins before
 		// the pull-up — never the statement's.
@@ -4512,7 +4509,8 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		if owner != nil {
 			demoteWhere = antiJoinWhere(owner.body, owner.body.Where, cat)
 		}
-		item, itemAntiCols := demotedForPlan(rawItem, demoteWhere, cat)
+		item, itemAntiCols := reduceOuterJoins(rawItem, demoteWhere, cat)
+		reduced[itemIdx] = item
 		if owner != nil && len(itemAntiCols) > 0 {
 			// A LEFT->ANTI demotion drops the nullable side's columns from
 			// the join's output, which a body target may still name; the
@@ -4529,7 +4527,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		// the partial FROM-list context is threaded down so each
 		// item's SRF args see siblings to its left.
 		var lateralCtx *resolveContext
-		lateral := fromItemMayBeLateral(item)
+		// A join pushes its left row only for such an item, which costs the
+		// outer references in the item one level.
+		lateral := item.MayBeLateral()
 		if len(bindings) > 0 && lateral {
 			lateralCtx = newResolveContext(bindings, root.Output(), ps)
 			lateralCtx.parent = planParentOf(cat)
@@ -4617,60 +4617,22 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	// M0127-P5.8: decide what enters one search problem HERE, where the FROM
 	// walk that numbered these bindings is still the current walk (collapse.go).
 	// Inert until P5.9 — nothing reads `joinlist` yet.
-	// M0128-P4.1: reduce outer joins before deconstruction so that
-	// demoted joins enter the joinlist as plain INNER joins.
-	// M0146-0028d: the statement's WHERE reduces the statement's own outer
-	// joins; each pulled body's WHERE reduces the body's (the Joins slices
-	// are shared between `items` and the partitions below, so reducing the
-	// partitions reduces `items`).
-	// M0146-0005bn: on a private copy — the verdicts are the deconstruction's
-	// alone, and writing them through into the statement's AST made a second
-	// planning of the same SELECT (a CTE body re-planned as a derived table)
-	// see LEFT joins already turned ANTI with their forcing IS NULL still in
-	// its WHERE.
-	items = cloneFromJoins(items)
-	if len(cands) == 0 {
-		reduceOuterJoins(items, ownWhere, cat)
-		rctx.reducedFrom = items
-	} else {
-		var own []parser.FromExpr
-		for i, it := range items {
-			if pulledCandidateOwning(cands, i) == nil {
-				own = append(own, it)
-			}
-		}
-		reduceOuterJoins(own, ownWhere, cat)
-		// M0146-0007i: each body reduces only the items it owns directly;
-		// a nested body's items answer to its own WHERE.
-		for _, c := range cands {
-			var direct []parser.FromExpr
-			var at []int
-			for i := c.itemLo; i < c.itemHi; i++ {
-				if pulledCandidateOwning(cands, i) == c {
-					direct = append(direct, items[i])
-					at = append(at, i)
-				}
-			}
-			reduceOuterJoins(direct, antiJoinWhere(c.body, c.body.Where, cat), cat)
-			for k, i := range at {
-				items[i] = direct[k]
-			}
-		}
+	items = reduced
+	rctx.reducedFrom = items
+	if len(cands) > 0 {
 		// A pulled derived item stood in the written list as a join-free
 		// Base, so the statement's own items are what an inner-only test
 		// over the written list would have seen reduced.
-		rctx.reducedFrom = own
-		if rctx.reducedFrom == nil {
-			rctx.reducedFrom = []parser.FromExpr{}
+		rctx.reducedFrom = []parser.FromExpr{}
+		for i, it := range items {
+			if pulledCandidateOwning(cands, i) == nil {
+				rctx.reducedFrom = append(rctx.reducedFrom, it)
+			}
 		}
 	}
 	if lock := mustPlanState(cat).lock; lock.inherited.strength != 0 || len(lock.clauses) > 0 {
-		for i, it := range items {
-			where := ownWhere
-			if c := pulledCandidateOwning(cands, i); c != nil {
-				where = c.body.Where
-			}
-			if err := checkLockedNullable(it, where, lock, bindings, cat); err != nil {
+		for _, it := range items {
+			if err := checkLockedNullable(it, lock, bindings, cat); err != nil {
 				return nil, nil, false, err
 			}
 		}
@@ -4705,7 +4667,7 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 		// `pg_get_publication_tables(p.pubname)` resolves p.pubname
 		// against earlier FROM items. nil for the first item.
 		var lateralCtx *resolveContext
-		if len(bindings) > 0 && mayBeLateral(rv) {
+		if len(bindings) > 0 && rv.MayBeLateral() {
 			lateralCtx = newResolveContext(bindings, root.Output(), ps)
 			lateralCtx.parent = planParentOf(cat)
 			// A-01(ii) cut 2: carry the statement scope (see planFromClause).
@@ -4743,20 +4705,6 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 	// `sub_members <= 1` merge (collapse.go, 03 §6).
 	rctx.joinlist = deconstructRangeVars(len(bindings))
 	return root, rctx, nil
-}
-
-// mayBeLateral reports whether rv can read the FROM items before it: a LATERAL
-// subquery, a function, or a join that has one. Only then does the join above it
-// push its left row, which costs the outer references in rv one level.
-func mayBeLateral(rv parser.RangeVar) bool {
-	if rv.GroupedJoinUnaliased || rv.AliasedJoin() {
-		return slices.ContainsFunc(rv.Subquery.FromExprs, fromItemMayBeLateral)
-	}
-	return rv.Lateral || rv.TableFunc != nil
-}
-
-func fromItemMayBeLateral(it parser.FromExpr) bool {
-	return mayBeLateral(it.Base) || slices.ContainsFunc(it.Joins, func(j parser.JoinExpr) bool { return mayBeLateral(j.Right) })
 }
 
 // withoutSiblings is the outer scope of the ON clauses in a FROM item that is
@@ -4956,14 +4904,15 @@ func exprContainsColumnRef(e Expr) bool {
 }
 
 func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, []rangeBinding, *jtScopeTable, error) {
-	nullableFrom := 0 // the relations before this link are on a nullable side
+	nullable := scope.takeNullable() // the whole item is
+	nullableFrom := 0                // the relations before this link are on a nullable side
 	for i, j := range item.Joins {
 		if j.Type == parser.JoinRight || j.Type == parser.JoinFull {
 			nullableFrom = i + 1
 		}
 	}
 	if scope != nil {
-		scope.nullable = nullableFrom > 0
+		scope.nullable = nullable || nullableFrom > 0
 	}
 	onParent := withoutSiblings(lateralCtx, cat)
 	leftNode, leftBinding, err := planScanRangeVar(item.Base, cat, *nextSourceIdx, lateralCtx, ps, scope)
@@ -4999,37 +4948,39 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// `a.q1` in `FROM a, x LEFT JOIN LATERAL (SELECT a.q1 ...)` to
 		// position 0 of x's row — x.q1. Chain them instead: the left side
 		// at level 1, the earlier items as its parent at level 2.
-		joinLateralCtx := leftCtx
-		if lateralCtx != nil {
+		var joinLateralCtx *resolveContext
+		if j.Right.MayBeLateral() {
 			chained := *leftCtx
-			chained.parent = lateralCtx
+			if chained.parent = lateralCtx; lateralCtx == nil {
+				chained.parent = planParentOf(cat)
+			}
 			joinLateralCtx = &chained
 		}
-		if !mayBeLateral(j.Right) {
-			joinLateralCtx = nil
-		}
 		if scope != nil {
-			scope.nullable = ji+1 < nullableFrom || j.Type == parser.JoinLeft || j.Type == parser.JoinFull || j.Type == parser.JoinAnti
+			scope.nullable = nullable || ji+1 < nullableFrom || j.Type == parser.JoinLeft || j.Type == parser.JoinFull || j.Type == parser.JoinAnti
 		}
-		rightNode, rightBinding, err := planScanRangeVar(j.Right, cat, *nextSourceIdx, joinLateralCtx, ps, scope)
+		var rightNode Node
+		var rightBindings []rangeBinding
+		var rightTab *jtScopeTable // of a join on the right side
+		if inner, ok := j.Right.GroupedJoin(); ok {
+			// The parentheses of a join do not hide its tables.
+			rightNode, rightBindings, rightTab, err = planFromItem(inner, cat, nextSourceIdx, joinLateralCtx, ps, scope)
+		} else {
+			rightBindings = make([]rangeBinding, 1)
+			rightNode, rightBindings[0], err = planScanRangeVar(j.Right, cat, *nextSourceIdx, joinLateralCtx, ps, scope)
+			*nextSourceIdx++
+		}
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		*nextSourceIdx++
-		rightBinding.offset = len(leftCtx.schema)
+		for i := range rightBindings {
+			rightBindings[i].offset += len(leftCtx.schema)
+		}
 		// For JOIN USING / NATURAL JOIN, collect the shared column names so we
 		// can hide them from unqualified lookup in the MERGED context (preventing
-		// "column is ambiguous"). We do NOT set usingHidden on rightBinding itself
+		// "column is ambiguous"). We do NOT set usingHidden on rightBindings itself
 		// because rightCtx (used by buildUsingPredicate) still needs to resolve
 		// those column names against the right table. M0097-0003.
-		// The parentheses of a join on the right side do not hide its tables.
-		rightBindings := []rangeBinding{rightBinding}
-		if grouped, err := groupedJoinBindings(j.Right, cat, rightBinding, len(rightNode.Output()), scope); err != nil {
-			return nil, nil, nil, err
-		} else if grouped != nil {
-			rightBindings = grouped
-			*nextSourceIdx += int16(len(grouped) - 1)
-		}
 		joined, usingCols, err := joinBindings(j, leftCtx.bindings, rightBindings)
 		if err != nil {
 			return nil, nil, nil, err
@@ -5051,13 +5002,13 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			// right side's for a RIGHT JOIN, COALESCE of both for a FULL JOIN
 			// and the left side's otherwise.
 			hide := mergedBindings[len(leftCtx.bindings):]
-			if j.Type == parser.JoinRight {
+			if j.WrittenType() == parser.JoinRight {
 				hide = mergedBindings[:len(leftCtx.bindings)]
 			}
 			for i := range hide {
 				hide[i].usingHidden = append(slices.Clip(hide[i].usingHidden), usingCols...)
 			}
-			if j.Type == parser.JoinFull {
+			if j.WrittenType() == parser.JoinFull {
 				for _, uc := range usingCols {
 					if err := mergeFullColumn(j.Pos(), uc, mergedBindings, leftCtx, rightCtx); err != nil {
 						return nil, nil, nil, err
@@ -5091,7 +5042,8 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// `splitEqualityForHash` accepts. Outer-only conjuncts
 		// CANNOT move (LEFT JOIN preserves unmatched outer
 		// rows); they stay in the join Predicate.
-		if joinType == JoinTypeLeft && pred != nil {
+		// The relations of a join on the right side have no node to filter.
+		if joinType == JoinTypeLeft && pred != nil && rightTab == nil {
 			leftWidth := len(leftCtx.schema)
 			totalWidth := leftWidth + len(rightNode.Output())
 			conjuncts := splitAnd(pred)
@@ -5224,7 +5176,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 				case JoinTypeInner, JoinTypeLeft:
 					jn.Algo = JoinAlgoHash
 				case JoinTypeAnti:
-					// R40/K69: ANTI became reachable here when demotedForPlan
+					// R40/K69: ANTI became reachable here when reduceOuterJoins
 					// started transplanting the S9.3 LEFT->ANTI verdict. This
 					// switch had no ANTI arm, so the join kept the nested-loop
 					// default and probed the inner index once per outer row —
@@ -5236,7 +5188,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 					// merge on cost is join-METHOD parity and stays out of scope
 					// here — what this arm fixes is the absence of any choice.
 					// SEMI is deliberately absent: mapJoinType never emits it
-					// (applyDemotion produces no SEMI verdict), so an arm for it
+					// (reduceOuterJoins produces no SEMI verdict), so an arm for it
 					// would be unreachable.
 					jn.Algo = JoinAlgoHash
 				case JoinTypeRight, JoinTypeFull:
@@ -5271,7 +5223,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		} // close else from allLeavesAreTableScans guard
 		// M0145-0005 slice 3: record the link + right leaf (or fold the
 		// table to one opaque leaf for a non-descendable join type).
-		tab.addJoin(jn)
+		tab.addJoin(jn, rightTab)
 		leftNode = jn
 		// R40 §4d / K69: for Semi/Anti, `jn`'s Output() (plan.go) and its
 		// now-narrowed `.schema` (set above) equal exactly what `leftCtx`
@@ -5287,8 +5239,8 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	return leftNode, leftCtx.bindings, tab, nil
 }
 
-// groupedJoinBindings are the tables of an unaliased parenthesized join on the
-// right side of a join, or in UPDATE's FROM or DELETE's USING. It is planned as
+// groupedJoinBindings are the tables of an unaliased parenthesized join in
+// UPDATE's FROM or DELETE's USING. It is planned as
 // the subquery SELECT * that whole stands for, so each table's columns follow
 // those of the tables before it. nil if rv is something else, or merges columns
 // (USING).
@@ -6787,7 +6739,7 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 	// consistent with the executor's OuterRows stack. For a join right side
 	// the incoming ctx is already the binding-free marker M0146-0015h
 	// built, so the strip is a no-op there.
-	if !rv.Lateral && lateralCtx != nil {
+	if !rv.MayBeLateral() && lateralCtx != nil {
 		stripped := *lateralCtx
 		stripped.bindings = nil
 		stripped.schema = nil
@@ -9269,7 +9221,7 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx, paren
 		if onErr != nil {
 			return nil, onErr
 		}
-		if onErr = requireBoolean(onPred, "JOIN/ON"); onErr != nil {
+		if onErr = coerceToBoolean(&onPred, "JOIN/ON"); onErr != nil {
 			return nil, onErr
 		}
 		// M0145-0017 step 1: census sublinks sitting in an explicit join's ON
@@ -9470,12 +9422,12 @@ func mapJoinType(t parser.JoinType) JoinType {
 	case parser.JoinCross:
 		return JoinTypeCross
 	case parser.JoinAnti:
-		// R40/K69: demotedForPlan now transplants the LEFT->ANTI verdict
+		// R40/K69: reduceOuterJoins now transplants the LEFT->ANTI verdict
 		// (reduce_outer_joins.go's S9.3 rule) onto the plan tree; before
 		// this case existed it silently fell to JoinTypeInner below,
 		// which would have been wrong rows, not a no-op — the guard was
 		// never exercised because no ANTI verdict reached here until now.
-		// JoinTypeSemi is deliberately NOT added: applyDemotion never
+		// JoinTypeSemi is deliberately NOT added: reduceOuterJoins never
 		// produces one (grep-confirmed), so mapping it would be
 		// speculative code with no caller.
 		return JoinTypeAnti
@@ -10991,7 +10943,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
-		if err = requireBoolean(having, "HAVING"); err != nil {
+		if err = coerceToBoolean(&having, "HAVING"); err != nil {
 			return nil, nil, nil, nil, err
 		}
 	}
@@ -11820,7 +11772,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 				return nil, err
 			}
 			if x.Operand == nil {
-				if err := requireBoolean(when, "CASE/WHEN"); err != nil {
+				if err := coerceToBoolean(&when, "CASE/WHEN"); err != nil {
 					return nil, err
 				}
 			}
@@ -13714,7 +13666,7 @@ func buildMinMaxInitPlan(s *parser.SelectStmt, cat catalog.Catalog, ctx *resolve
 		if err != nil {
 			return nil, SchemaColumn{}, false, err
 		}
-		if err = requireBoolean(wherePred, "WHERE"); err != nil {
+		if err = coerceToBoolean(&wherePred, "WHERE"); err != nil {
 			return nil, SchemaColumn{}, false, err
 		}
 		walkExprTree(wherePred, func(e Expr) {
@@ -16610,7 +16562,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = requireBoolean(pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
 		}
@@ -16680,7 +16632,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = requireBoolean(pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
@@ -16809,7 +16761,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = requireBoolean(pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
 		}
@@ -16872,7 +16824,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err != nil {
 				return nil, err
 			}
-			if err = requireBoolean(pred, "WHERE"); err != nil {
+			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
@@ -16971,7 +16923,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	if err != nil {
 		return nil, err
 	}
-	if err = requireBoolean(onExpr, "JOIN/ON"); err != nil {
+	if err = coerceToBoolean(&onExpr, "JOIN/ON"); err != nil {
 		return nil, err
 	}
 
@@ -17218,7 +17170,56 @@ func expandQualifiedStarToRowExpr(star *parser.StarExpr, ctx *resolveContext) (*
 	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType}, nil
 }
 
+// expandOuterStar expands `t.*` where t is a relation of an enclosing query, or
+// one left of this LATERAL subquery (refnameNamespaceItem looks at all levels).
+func expandOuterStar(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema, bool, error) {
+	has := func(c *resolveContext) (rangeBinding, bool) {
+		for _, b := range c.bindings {
+			if !b.notReferenceable && !b.pulledHidden && bindingMatchesRelation(b, star.Table, star.Schema) {
+				return b, true
+			}
+		}
+		return rangeBinding{}, false
+	}
+	for cur := ctx; cur != nil; cur = cur.parent {
+		var names []string
+		if b, ok := has(cur); ok {
+			for _, c := range b.table.Columns {
+				names = append(names, c.Name)
+			}
+		} else if r := pulledDerivedAliasMatches(cur, star.Table, star.Schema); r != nil {
+			names = r.names
+		} else {
+			continue
+		}
+		if cur == ctx {
+			return nil, nil, false, nil
+		}
+		qualifier := []string{star.Table}
+		if star.Schema != "" {
+			qualifier = []string{star.Schema, star.Table}
+		}
+		var exprs []Expr
+		var cols Schema
+		for _, name := range names {
+			e, err := resolveColumnRef(parser.NewColumnRef(star.Pos(), append(qualifier[:len(qualifier):len(qualifier)], name)), ctx)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			exprs = append(exprs, e)
+			cols = append(cols, SchemaColumn{Name: name, Type: exprType(e)})
+		}
+		return exprs, cols, true, nil
+	}
+	return nil, nil, false, nil
+}
+
 func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema, error) {
+	if star.Table != "" || star.Schema != "" {
+		if exprs, cols, ok, err := expandOuterStar(star, ctx); ok || err != nil {
+			return exprs, cols, err
+		}
+	}
 	if len(ctx.bindings) == 0 {
 		return nil, nil, &PlanError{Pos: star.Pos(), Code: "42601", Message: "SELECT * with no FROM clause"}
 	}
@@ -20102,7 +20103,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 			return nil, err
 		}
 		if x.Operand == nil {
-			if err := requireBoolean(when, "CASE/WHEN"); err != nil {
+			if err := coerceToBoolean(&when, "CASE/WHEN"); err != nil {
 				return nil, err
 			}
 		}
@@ -20146,7 +20147,7 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 			return nil, err
 		}
 		if x.Operand == nil {
-			if err := requireBoolean(when, "CASE/WHEN"); err != nil {
+			if err := coerceToBoolean(&when, "CASE/WHEN"); err != nil {
 				return nil, err
 			}
 		}
@@ -20737,6 +20738,9 @@ func resolveColumnRef(x *parser.ColumnRef, ctx *resolveContext) (Expr, error) {
 				level++
 			}
 		}
+	}
+	if x.Table != "" {
+		return nil, errorMissingRTEPlan(x.Pos(), x.Schema, x.Table, ctx)
 	}
 	pe := &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %q does not exist", x.Column)}
 	// Unqualified miss: PG's errorMissingColumn (parse_relation.c) still

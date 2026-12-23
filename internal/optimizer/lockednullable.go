@@ -1,7 +1,7 @@
 package optimizer
 
 import (
-	"maps"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -9,59 +9,30 @@ import (
 )
 
 // checkLockedNullable is the check of make_outerjoininfo (initsplan.c): no
-// locked relation may be on the nullable side of an outer join that is left when
-// where and the ON clauses have reduced the others.
-func checkLockedNullable(it parser.FromExpr, where parser.Expr, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) error {
-	if len(it.Joins) == 0 {
-		return nil
-	}
-	tables := buildTableMap([]parser.FromExpr{it}, cat)
-	strict := collectNonNullableTableNames(where, tables, cat)
-	left := make([][]parser.RangeVar, len(it.Joins))
-	rels := []parser.RangeVar{it.Base}
-	for i, j := range it.Joins {
-		left[i] = rels[:len(rels):len(rels)]
-		rels = append(rels, j.Right)
-	}
-	names := func(rvs []parser.RangeVar) (out []string) {
-		for _, rv := range rvs {
-			out = append(out, rangeVarNames(rv)...)
+// locked relation may be on the nullable side of an outer join that
+// reduceOuterJoins has left.
+func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) error {
+	left := []parser.RangeVar{it.Base}
+	for _, j := range it.Joins {
+		var nullable []parser.RangeVar
+		if j.Type == parser.JoinRight || j.Type == parser.JoinFull {
+			nullable = left
 		}
-		return out
-	}
-	// From the top join down, as reduce_outer_joins_pass2.
-	for i := len(it.Joins) - 1; i >= 0; i-- {
-		j := it.Joins[i]
-		right := []parser.RangeVar{j.Right}
-		leftNullable := (j.Type == parser.JoinRight || j.Type == parser.JoinFull) && !anyNameIn(names(left[i]), strict)
-		rightNullable := j.Type == parser.JoinAnti || (j.Type == parser.JoinLeft || j.Type == parser.JoinFull) && !anyNameIn(names(right), strict)
-		for _, side := range []struct {
-			nullable bool
-			rels     []parser.RangeVar
-		}{{leftNullable, left[i]}, {rightNullable, right}} {
-			if !side.nullable {
-				continue
-			}
-			for _, rv := range side.rels {
-				if m := rowMarkOf(rv, lock, bindings, cat); m.strength != 0 {
-					return &PlanError{Pos: -1, Code: "0A000",
-						Message: lockStrengthSQL(m.parsed) + " cannot be applied to the nullable side of an outer join"}
-				}
+		if j.Type == parser.JoinLeft || j.Type == parser.JoinFull || j.Type == parser.JoinAnti {
+			nullable = append(slices.Clip(nullable), j.Right)
+		}
+		for _, rv := range nullable {
+			if m := rowMarkOf(rv, lock, bindings, cat); m.strength != 0 {
+				return &PlanError{Pos: -1, Code: "0A000",
+					Message: lockStrengthSQL(m.parsed) + " cannot be applied to the nullable side of an outer join"}
 			}
 		}
-		// What is left of strict holds for the left side.
-		switch on := collectNonNullableTableNames(j.On, tables, cat); {
-		case leftNullable && rightNullable:
-			strict = nil
-		case leftNullable:
-			strict = on
-		case !rightNullable:
-			strict = maps.Clone(strict)
-			if strict == nil {
-				strict = map[string]bool{}
+		if inner, ok := j.Right.GroupedJoin(); ok {
+			if err := checkLockedNullable(inner, lock, bindings, cat); err != nil {
+				return err
 			}
-			maps.Copy(strict, on)
 		}
+		left = append(left, j.Right)
 	}
 	return nil
 }
