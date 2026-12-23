@@ -10451,15 +10451,18 @@ func (c *InMemory) registerSystemTables() {
 	// pg_roles projects pg_authid's rows (oid, rolname, rolsuper, rolinherit,
 	// rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls,
 	// rolconnlimit, rolpassword, rolvaliduntil) into the view's column order.
-	// rolconfig is NULL: per-role settings (ALTER ROLE ... SET) are not
-	// recorded in a pg_db_role_setting goopg exposes here.
 	pgRoles.VirtualRows = func() [][]string {
 		src := pgAuthid.VirtualRows()
 		out := make([][]string, 0, len(src))
 		for _, r := range src {
+			config := VirtualNull
+			oid, _ := strconv.ParseUint(r[0], 10, 32)
+			if entries := c.RoleConfigEntries(uint32(oid), 0); len(entries) > 0 {
+				config = ArrayTextLiteral(entries)
+			}
 			out = append(out, []string{
 				r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[9],
-				"********", r[11], r[8], VirtualNull, r[0],
+				"********", r[11], r[8], config, r[0],
 			})
 		}
 		return out
@@ -18367,6 +18370,15 @@ func (c *InMemory) RoleOID(name string) (uint32, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.roleOIDLocked(name)
+}
+
+// HasRole reports a role that is not one of the predefined ones.
+func (c *InMemory) HasRole(name string) bool {
+	key := strings.ToLower(name)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.roles[key]
+	return ok || key == "postgres"
 }
 
 // IndexRelkind is pg_class.relkind for an index: 'I' (partitioned index)

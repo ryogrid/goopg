@@ -464,12 +464,6 @@ type Server struct {
 	controlListener *control.Listener
 	controlPath     string
 
-	// rolesMu guards the in-memory role set used by CREATE/DROP ROLE.
-	// Pre-populated with "postgres" on construction. Roles are tracked
-	// in memory only; persistence via pg_auth is deferred.
-	rolesMu sync.RWMutex
-	roles   map[string]struct{}
-
 	// pc is the cross-session normalized-query plan cache. M0098-0005.
 	// nil when the server is in protocol-only mode (no catalog/storage).
 	pc *planCache
@@ -513,7 +507,6 @@ func New(cfg Config) *Server {
 		cfg:           cfg,
 		ready:         make(chan struct{}),
 		cancelReg:     newCancelRegistry(),
-		roles:         map[string]struct{}{"postgres": {}},
 		notify:        newNotifyHub(),
 		preparedXacts: newPreparedXactStore(),
 		walsndStopping: make(chan struct{}),
@@ -524,14 +517,6 @@ func New(cfg Config) *Server {
 			"value", cfg.LogStatement, "expected", "none|ddl|mod|all")
 	} else if lvl != logStmtNone {
 		cfg.Logger.Info("statement logging enabled", "log_statement", strings.ToLower(strings.TrimSpace(cfg.LogStatement)))
-	}
-	// Seed the connection-time role set from the catalog role registry, which
-	// initdb.Open restored from the pg_authid heap + role WAL records
-	// (root-0021) — so roles created before a restart keep authenticating.
-	if im, ok := cfg.Catalog.(*catalog.InMemory); ok && im != nil {
-		for _, rs := range im.AllRoleStates() {
-			s.roles[rs.Name] = struct{}{}
-		}
 	}
 	s.nextPID.Store(0)
 	// Initialize plan cache when storage handles are present (M0098-0005).
@@ -704,48 +689,6 @@ func (s *Server) Addr() *net.TCPAddr { return s.addr.Load() }
 func (s *Server) Ready() <-chan struct{} { return s.ready }
 
 // Run binds the listener and serves connections until ctx is cancelled or
-// registerRole adds a role to the in-memory role set.
-// If the role already exists this is a no-op (idempotent).
-func (s *Server) registerRole(name string) {
-	s.rolesMu.Lock()
-	s.roles[name] = struct{}{}
-	s.rolesMu.Unlock()
-}
-
-// unregisterRole removes a role from the in-memory role set.
-// Returns an error if the role does not exist and ifExists is false.
-func (s *Server) unregisterRole(name string, ifExists bool) error {
-	s.rolesMu.Lock()
-	defer s.rolesMu.Unlock()
-	if _, ok := s.roles[name]; !ok {
-		if ifExists {
-			return nil
-		}
-		return fmt.Errorf("role %q does not exist", name)
-	}
-	delete(s.roles, name)
-	return nil
-}
-
-// roleExists reports whether a role is in the in-memory set.
-func (s *Server) roleExists(name string) bool {
-	s.rolesMu.RLock()
-	_, ok := s.roles[name]
-	s.rolesMu.RUnlock()
-	return ok
-}
-
-// allRoles returns a snapshot of all role names in the set.
-func (s *Server) allRoles() []string {
-	s.rolesMu.RLock()
-	defer s.rolesMu.RUnlock()
-	out := make([]string, 0, len(s.roles))
-	for name := range s.roles {
-		out = append(out, name)
-	}
-	return out
-}
-
 // a non-recoverable Accept error occurs. It returns nil on a clean shutdown
 // (ctx cancelled), or the underlying error otherwise.
 func (s *Server) Run(ctx context.Context) error {
@@ -1476,8 +1419,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 
 	// M0110-0003 (AC-002 gap #7b): reject a connection whose role does not exist,
 	// mirroring PG's InitializeSessionUserId FATAL 28000 `role "%s" does not
-	// exist` (utils/init/miscinit.c). goopg's in-memory role set (seeded with
-	// `postgres`, maintained by CREATE/DROP ROLE) together with any UserStore
+	// exist` (utils/init/miscinit.c). The catalog's roles together with any UserStore
 	// (pg_auth) account form the runtime authority for which roles exist. The
 	// trust auth method never consults either store, so without this an unknown
 	// role would connect and the backend would exit 0 — pg_amcheck's
@@ -1490,7 +1432,10 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 	// keep their prior behaviour.
 	if user != "" && !isReplication {
 		if _, isRegistry := s.cfg.Catalog.(databaseRegistry); isRegistry {
-			known := s.roleExists(user)
+			known := false
+			if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+				known = im.HasRole(user)
+			}
 			if !known && s.cfg.UserStore != nil {
 				if _, ok := s.cfg.UserStore.Lookup(user); ok {
 					known = true

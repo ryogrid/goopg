@@ -89,6 +89,11 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "ALTER OPERATOR FAMILY"
 	case *parser.CreateOpClassStmt:
 		return "CREATE OPERATOR CLASS"
+	case *parser.RoleStmt:
+		if stmt.(*parser.RoleStmt).Alter {
+			return "ALTER ROLE"
+		}
+		return "CREATE ROLE"
 	case *parser.AlterDefaultPrivilegesStmt:
 		return "ALTER DEFAULT PRIVILEGES"
 	}

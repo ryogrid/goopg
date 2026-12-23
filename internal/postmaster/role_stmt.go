@@ -140,12 +140,12 @@ func (a roleActor) resolve(name, special string) string {
 	return name
 }
 
-// parseRoleStmt parses the forms with an option list. ok is false for every
-// other statement, among them ALTER ROLE ... RENAME / SET / RESET.
-func parseRoleStmt(sql string, who roleActor) (st roleStmt, ok bool, err error) {
+// parseRoleStmt parses the forms with an option list; ALTER ROLE ... RENAME /
+// SET / RESET have been read before.
+func parseRoleStmt(sql string, who roleActor) (st roleStmt, err error) {
 	toks, lexErr := parser.Lex(sql)
 	if lexErr != nil {
-		return st, false, nil
+		return st, lexErr
 	}
 	p := &roleStmtParser{toks: toks}
 	switch {
@@ -153,7 +153,7 @@ func parseRoleStmt(sql string, who roleActor) (st roleStmt, ok bool, err error) 
 	case p.word("alter"):
 		st.alter = true
 	default:
-		return st, false, nil
+		return st, p.syntaxErr()
 	}
 	group := false
 	switch {
@@ -163,27 +163,31 @@ func parseRoleStmt(sql string, who roleActor) (st roleStmt, ok bool, err error) 
 	case p.word("group"):
 		group = true
 	default:
-		return st, false, nil
+		return st, p.syntaxErr()
 	}
 	namePos := p.peek().Pos + 1
 	name, special, err := p.roleSpec()
 	if err != nil {
-		return st, true, err
+		return st, err
 	}
 	if !st.alter && special != "" {
 		msg := strings.ToUpper(special) + " cannot be used as a role name here"
 		if special == "public" {
 			msg = `role name "public" is reserved`
 		}
-		return st, true, &roleError{code: errcodes.ReservedName, msg: msg, pos: namePos}
+		return st, &roleError{code: errcodes.ReservedName, msg: msg, pos: namePos}
 	}
 	st.name = who.resolve(name, special)
 	if st.alter {
-		// The other ALTER forms have handlers of their own.
+		// The other ALTER forms: what is wrong is behind the keyword.
 		switch t := p.peek(); t.Value {
 		case "rename", "set", "reset", "in":
 			if t.Kind != parser.TokenStringLit && t.Kind != parser.TokenQuotedIdent {
-				return st, false, nil
+				p.i++
+				if t.Value == "rename" {
+					p.word("to")
+				}
+				return st, p.syntaxErr()
 			}
 		}
 	}
@@ -194,25 +198,25 @@ func parseRoleStmt(sql string, who roleActor) (st roleStmt, ok bool, err error) 
 		case p.word("drop"):
 			st.members = -1
 		default:
-			return st, true, p.syntaxErr()
+			return st, p.syntaxErr()
 		}
 		if !p.word("user") {
-			return st, true, p.syntaxErr()
+			return st, p.syntaxErr()
 		}
 		if st.opts.roleMembers, err = p.roleList(who); err != nil {
-			return st, true, err
+			return st, err
 		}
-		return st, true, p.end()
+		return st, p.end()
 	}
 	st.members = 1
 	p.word("with")
 	for {
 		t := p.peek()
 		if t.Kind == parser.TokenEOF || t.Value == ";" && t.Kind != parser.TokenStringLit && t.Kind != parser.TokenQuotedIdent {
-			return st, true, p.end()
+			return st, p.end()
 		}
 		if err := p.option(&st, who); err != nil {
-			return st, true, err
+			return st, err
 		}
 	}
 }
@@ -378,7 +382,7 @@ func (p *roleStmtParser) option(st *roleStmt, who roleActor) error {
 }
 
 // apply folds the named options into attrs.
-func (o *roleOptions) apply(role string, attrs *catalog.RoleAttrs, resolveCurrent currentGUCResolver) error {
+func (o *roleOptions) apply(role string, attrs *catalog.RoleAttrs, run *roleRun) error {
 	for _, f := range []struct {
 		from *bool
 		to   *bool
@@ -407,14 +411,22 @@ func (o *roleOptions) apply(role string, attrs *catalog.RoleAttrs, resolveCurren
 	// A password that resolves to the empty string is never stored: libpq
 	// takes it for no password at all.
 	if o.passNull || passwordVerifiesEmpty(role, *o.password) {
+		if !o.passNull {
+			run.ectx.AddNotice("empty string is not a valid password, clearing password")
+		}
 		attrs.CredType, attrs.Secret = 0, ""
 		return nil
 	}
-	secret, credType, err := encryptRolePassword(role, *o.password, resolveCurrent)
+	secret, credType, err := encryptRolePassword(role, *o.password, run.resolve)
 	if err != nil {
 		return err
 	}
 	attrs.CredType, attrs.Secret = credType, secret
+	if warn, _ := run.setting("md5_password_warnings"); credType == 2 && warn != "off" {
+		run.ectx.AddWarningFields("01P01", "setting an MD5-encrypted password",
+			"MD5 password support is deprecated and will be removed in a future release of PostgreSQL.",
+			"Refer to the PostgreSQL documentation for details about migrating to another password type.", "")
+	}
 	return nil
 }
 
@@ -437,12 +449,15 @@ type roleRights struct {
 	attrs catalog.RoleAttrs
 }
 
-// rights returns nil when there is no role catalog to check against.
-func (s *Server) rights(who roleActor) *roleRights {
-	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+func (run *roleRun) rights() (*roleRights, error) {
+	im, ok := run.ectx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return nil
+		return nil, &roleError{code: errcodes.FeatureNotSupported, msg: "this catalog has no roles"}
 	}
+	return rightsOf(im, run.who), nil
+}
+
+func rightsOf(im *catalog.InMemory, who roleActor) *roleRights {
 	r := &roleRights{im: im}
 	// An unknown role has no attributes, so every check below refuses it.
 	r.oid, _ = im.RoleOID(who.name())
@@ -561,69 +576,42 @@ func (r *roleRights) checkRename(name string, oid uint32) error {
 }
 
 // createRole implements CreateRole (commands/user.c).
-func (s *Server) createRole(st *roleStmt, who roleActor, resolveCurrent currentGUCResolver) error {
+func (run *roleRun) createRole(st *roleStmt) error {
 	o := &st.opts
 	if err := o.checkConnLimit(); err != nil {
 		return err
 	}
-	r := s.rights(who)
-	if r != nil {
-		if err := r.checkCreate(o); err != nil {
-			return err
-		}
+	r, err := run.rights()
+	if err != nil {
+		return err
+	}
+	if err := r.checkCreate(o); err != nil {
+		return err
 	}
 	if isReservedRoleName(st.name) {
 		return reservedRoleNameErr(st.name)
 	}
-	if exists := s.roleExists(st.name) || strings.EqualFold(st.name, "postgres"); exists {
+	if _, exists := r.im.RoleOID(st.name); exists {
 		return roleAlreadyExistsErr(st.name)
-	} else if r != nil {
-		if _, exists := r.im.RoleOID(st.name); exists {
-			return roleAlreadyExistsErr(st.name)
-		}
 	}
 	attrs := catalog.RoleAttrs{CanLogin: st.isUser, Inherit: true, ConnLimit: -1}
-	if err := o.apply(st.name, &attrs, resolveCurrent); err != nil {
+	if err := o.apply(st.name, &attrs, run); err != nil {
 		return err
 	}
-	s.registerRole(st.name)
-	if s.cfg.Catalog != nil {
-		s.cfg.Catalog.RegisterRole(st.name)
+	r.im.RegisterRole(st.name)
+	if err := run.store(r.im, st.name, attrs); err != nil {
+		return err
 	}
-	if r != nil {
-		r.im.SetRoleAttrs(st.name, attrs)
-	}
-	s.applyRoleCredential(st.name, attrs)
-	err := s.runRoleTxn(func(ectx *executor.Context) error {
-		if r == nil {
-			return nil
-		}
-		if err := syncRoleRow(ectx, r.im, st.name, attrs); err != nil {
-			return err
-		}
-		var selfInherit, selfSet bool
-		if resolveCurrent != nil {
-			v, _ := resolveCurrent("createrole_self_grant")
-			selfInherit, selfSet, _ = misc.RoleSelfGrant(v)
-		}
-		return executor.CreateRoleMemberships(ectx, executor.NewRoleMemberships{
-			Role: st.name, Creator: r.oid, CreatorIsSuperuser: r.super, CreatorName: who.name(), SelfInherit: selfInherit, SelfSet: selfSet,
-			AddTo: o.addRoleTo, Members: o.roleMembers, Admins: o.adminMembers,
-		})
-	})
-	if err != nil {
-		// Memory and disk must agree. This also drops the memberships.
-		_ = s.unregisterRole(st.name, true)
-		if s.cfg.Catalog != nil {
-			s.cfg.Catalog.UnregisterRole(st.name)
-		}
-		s.removeRoleCredential(st.name)
-	}
-	return err
+	v, _ := run.setting("createrole_self_grant")
+	selfInherit, selfSet, _ := misc.RoleSelfGrant(v)
+	return roleErrFrom(executor.CreateRoleMemberships(run.ectx, executor.NewRoleMemberships{
+		Role: st.name, Creator: r.oid, CreatorIsSuperuser: r.super, CreatorName: run.who.name(), SelfInherit: selfInherit, SelfSet: selfSet,
+		AddTo: o.addRoleTo, Members: o.roleMembers, Admins: o.adminMembers,
+	}))
 }
 
 // alterRole implements AlterRole (commands/user.c), ALTER GROUP included.
-func (s *Server) alterRole(st *roleStmt, who roleActor, resolveCurrent currentGUCResolver) error {
+func (run *roleRun) alterRole(st *roleStmt) error {
 	o := &st.opts
 	if isReservedRoleName(st.name) {
 		return alterReservedRoleErr(st.name)
@@ -631,59 +619,51 @@ func (s *Server) alterRole(st *roleStmt, who roleActor, resolveCurrent currentGU
 	if err := o.checkConnLimit(); err != nil {
 		return err
 	}
-	isBootstrap := strings.EqualFold(st.name, "postgres")
-	if !s.roleExists(st.name) && !isBootstrap {
+	r, err := run.rights()
+	if err != nil {
+		return err
+	}
+	oid, exists := r.im.RoleOID(st.name)
+	if !exists {
 		return roleDoesNotExistErr(st.name)
 	}
 	// Start from the recorded attributes: an ALTER only changes what it names.
+	isBootstrap := oid == catalog.BootstrapSuperuserOID
 	attrs := catalog.RoleAttrs{CanLogin: isBootstrap, Superuser: isBootstrap, Inherit: true, ConnLimit: -1}
-	r := s.rights(who)
-	var oid uint32
-	if r != nil {
-		if cur, found := r.im.LookupRoleAttrs(st.name); found {
-			attrs = cur
-		}
-		oid, _ = r.im.RoleOID(st.name)
-		if err := r.checkAlter(st.name, oid, attrs.Superuser, st); err != nil {
-			return err
-		}
+	if cur, found := r.im.LookupRoleAttrs(st.name); found {
+		attrs = cur
+	}
+	if err := r.checkAlter(st.name, oid, attrs.Superuser, st); err != nil {
+		return err
 	}
 	if isBootstrap && o.superuser != nil && !*o.superuser {
 		return &roleError{code: errcodes.FeatureNotSupported, msg: "permission denied to alter role",
 			detail: "The bootstrap superuser must have the SUPERUSER attribute."}
 	}
-	if err := o.apply(st.name, &attrs, resolveCurrent); err != nil {
+	if err := o.apply(st.name, &attrs, run); err != nil {
 		return err
 	}
-	if o.roleMembers != nil && r != nil {
-		err := s.runRoleTxn(func(ectx *executor.Context) error {
-			return executor.AlterRoleMembers(ectx, st.name, r.oid, o.roleMembers, st.members < 0)
-		})
-		if err != nil {
-			return err
-		}
+	if err := run.store(r.im, st.name, attrs); err != nil {
+		return err
 	}
-	if r != nil {
-		r.im.SetRoleAttrs(st.name, attrs)
+	if o.roleMembers != nil {
+		return roleErrFrom(executor.AlterRoleMembers(run.ectx, st.name, r.oid, o.roleMembers, st.members < 0))
 	}
-	s.applyRoleCredential(st.name, attrs)
-	return s.syncAuthidHeapRow(st.name, oid, attrs)
+	return nil
 }
 
-// runRoleTxn runs fn in a transaction of its own, and also when there are no
-// catalog heaps, where only the registries change.
-func (s *Server) runRoleTxn(fn func(*executor.Context) error) error {
-	ran := false
-	err := s.runAuthidHeapTxn(func(ectx *executor.Context) error {
-		ran = true
-		return fn(ectx)
-	})
-	if err == nil && !ran && s.cfg.Catalog != nil {
-		ectx := executor.NewContext()
-		ectx.Catalog = s.cfg.Catalog
-		err = fn(ectx)
+// store makes attrs the attributes of a role that exists.
+func (run *roleRun) store(im *catalog.InMemory, name string, attrs catalog.RoleAttrs) error {
+	im.SetRoleAttrs(name, attrs)
+	run.s.changeCredential(run.ectx, name, &attrs)
+	return roleErrFrom(syncRoleRow(run.ectx, im, name, attrs))
+}
+
+func (run *roleRun) setting(name string) (string, bool) {
+	if run.resolve == nil {
+		return "", false
 	}
-	return roleErrFrom(err)
+	return run.resolve(name)
 }
 
 // roleErrFrom keeps the fields of an executor error.

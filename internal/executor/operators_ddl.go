@@ -447,6 +447,8 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execAlterTablespace(s)
 	case *parser.CompatNoopStmt:
 		return nil, o.execCompatNoop(s)
+	case *parser.RoleStmt:
+		return nil, o.execRoleStmt(s)
 	case *parser.CreateFdwStmt, *parser.AlterFdwStmt, *parser.CreateForeignServerStmt, *parser.AlterForeignServerStmt,
 		*parser.CreateUserMappingStmt, *parser.AlterUserMappingStmt, *parser.DropUserMappingStmt, *parser.ImportForeignSchemaStmt:
 		return nil, o.execForeignDDL(s)
