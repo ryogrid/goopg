@@ -310,6 +310,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 	}
 	var pu *jtPullup
 	for _, c := range splitAnd(pred) {
+		checkInterrupts(ps.ctx)
 		// M0146-0028f: a conjunct of a pulled-up FROM subquery's WHERE binds
 		// its sublinks against the body's context, whose relations the
 		// statement's own lookup hides (pull_up_simple_subquery runs

@@ -548,6 +548,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		reg.UpdateState(connTx.ProcNum, "active", q)
 	}
 
+	planPrepared := func(stmt parser.Stmt, declared []catalog.Type) (optimizer.Node, error) {
+		stmtCtx, _, cancel := statementContext(ctx, sess)
+		defer cancel()
+		cat := withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx)
+		return planForSchema(stmt, withParamTypes(cat, declared), sessionPlannerSettings(sess).WithContext(stmtCtx))
+	}
 	for i, stmt := range stmts {
 		if i == len(stmts)-1 {
 			w.HoldCommandComplete() // until the message's transaction has committed
@@ -663,7 +669,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := planForSchema(ps.Query, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), declaredParamTypes(declared)), sessionPlannerSettings(sess)); planErr == nil {
+					if plan, planErr := planPrepared(ps.Query, declaredParamTypes(declared)); interruptedPlanning(planErr) {
+						prepStmts.Delete(ps.Name)
+						return s.writePlanError(w, planErr)
+					} else if planErr == nil {
 						schema := plan.Output()
 						if len(schema) > 0 {
 							resultTypes := make([]string, len(schema))
@@ -710,9 +719,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
 						replan := func() (optimizer.Node, error) {
-							return planForSchema(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess))
+							return planPrepared(prepDef.stmt, prepDef.declared)
 						}
 						plan, planErr := replan()
+						if interruptedPlanning(planErr) {
+							return s.writePlanError(w, planErr)
+						}
 						if planErr == nil {
 							// RevalidateCachedQuery has the locks here.
 							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
@@ -962,11 +974,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				precached, ectx.PlanRels = cached, rels
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
 				if perr != nil {
 					stmtCancel()
-					code, msg := planErrorFields(perr)
-					return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
+					return s.writePlanError(w, perr)
 				}
 				if planCacheIsCacheable(freshNode) {
 					s.pc.Put(cacheKey, freshNode, ectx.LockEpoch)
@@ -1595,7 +1606,7 @@ func ctxPlannerSettings(ctx *executor.Context) optimizer.PlannerSettings {
 	if ctx == nil || ctx.GetSetting == nil {
 		return optimizer.DefaultPlannerSettings()
 	}
-	ps := plannerSettingsFrom(ctx.GetSetting)
+	ps := plannerSettingsFrom(ctx.GetSetting).WithContext(ctx.Ctx)
 	if lit := ctx.PreparedLiterals; lit != nil {
 		ps.TimeZone, ps.DateStyle, ps.TimezoneAbbreviations = lit.TimeZone, lit.DateStyle, lit.TimezoneAbbreviations
 	}
@@ -1875,6 +1886,20 @@ func sessionPushFunctionConfig(sess *misc.SessionRegistry) func(config []string)
 		}
 		return func() { sess.PopSaveLevel(level) }, nil
 	}
+}
+
+// interruptedPlanning reports planning that a cancel or statement_timeout ended.
+func interruptedPlanning(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, _ := planErrorFields(err)
+	return code == "57014"
+}
+
+func (s *Server) writePlanError(w *libpq.FrameWriter, err error) error {
+	code, msg := planErrorFields(err)
+	return s.writeQueryError(w, code, msg, planErrorHintFields(err)...)
 }
 
 // planForSchema plans stmt for its result columns only. Nothing runs, so where

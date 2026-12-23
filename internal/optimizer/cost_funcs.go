@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"context"
 	"math"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
@@ -33,6 +34,7 @@ import (
 // test asserts the two agree. Threaded from the session at path-generation time
 // (C3.2/C4); until then the defaults are used.
 type costParams struct {
+	ctx               context.Context // of the statement
 	seqPageCost       float64
 	randomPageCost    float64
 	cpuTupleCost      float64
