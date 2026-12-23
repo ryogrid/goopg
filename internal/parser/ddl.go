@@ -1421,10 +1421,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			}
 			member.Schema = funcName.Schema
 			member.Name = funcName.Name
-			// Skip the function's own argument-type list.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.skipBalancedParens()
-			}
+			member.ArgTypes = p.parseOpClassFuncArgs()
 			// FUNCTION 2 is the hash extended support function.
 			if supportNum == 2 {
 				stmt.HashFuncName = strings.ToLower(funcName.String())
@@ -1438,6 +1435,24 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 		}
 	}
 	return stmt, nil
+}
+
+// parseOpClassFuncArgs reads the argument types of a support function, nil if
+// there is no list.
+func (p *parser) parseOpClassFuncArgs() []string {
+	if !p.acceptSymbol("(") {
+		return nil
+	}
+	args := []string{}
+	for !p.acceptSymbol(")") {
+		t, err := p.parseTypeNameAfterCast()
+		if err != nil {
+			return args
+		}
+		args = append(args, strings.ToLower(t.String()))
+		p.acceptSymbol(",")
+	}
+	return args
 }
 
 // parseAlterOpFamilyTail picks up after "ALTER OPERATOR FAMILY". Grammar
@@ -1552,10 +1567,7 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 			}
 			member.Schema = funcName.Schema
 			member.Name = funcName.Name
-			// Skip the function's own argument-type list.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.skipBalancedParens()
-			}
+			member.ArgTypes = p.parseOpClassFuncArgs()
 			stmt.Members = append(stmt.Members, member)
 		} else {
 			// STORAGE (rejected by AlterOpFamilyAdd itself) or any unexpected
@@ -3129,152 +3141,6 @@ func (p *parser) parseCreateTableTail(pos int, unlogged bool) (Stmt, error) {
 			return nil, err
 		}
 		poc := &PartitionOfClause{pos: pos, Parent: parentName}
-		// Optional column definition list: `(col_name UNIQUE [, ...])`.
-		// We extract UNIQUE constraints; other column attributes are ignored.
-		// M0097-0028.
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			p.advance()
-			if !p.acceptSymbol(")") {
-				// Parse each column entry looking for UNIQUE.
-				// Grammar: col_name [type] [constraint ...] [, ...]
-				// We track depth so nested parens (e.g. DEFAULT values) are skipped.
-				depth := 1
-				var curColName string
-				inTableConstraint := false
-				seenCols := make(map[string]bool)
-				for depth > 0 && p.cur().Kind != TokenEOF {
-					t := p.cur()
-					if t.Kind == TokenSymbol && t.Value == "(" {
-						depth++
-						p.advance()
-					} else if t.Kind == TokenSymbol && t.Value == ")" {
-						depth--
-						if depth > 0 {
-							p.advance()
-						}
-					} else if depth == 1 && t.Kind == TokenSymbol && t.Value == "," {
-						curColName = ""
-						inTableConstraint = false
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && curColName == "" && t.Kind == TokenKeyword &&
-						t.Keyword == KwConstraint {
-						// Table-level CONSTRAINT name CHECK (expr) in PARTITION OF column list.
-						// Parse name + CHECK expression if present; otherwise skip.
-						p.advance() // consume CONSTRAINT
-						var constraintName string
-						if p.cur().Kind == TokenIdent || p.cur().Kind == TokenKeyword {
-							constraintName = p.cur().Value
-							p.advance()
-						}
-						if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwCheck {
-							p.advance() // consume CHECK
-							// Collect the expression text inside the balanced parens.
-							if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-								p.advance() // consume opening (
-								var exprTokens []string
-								exprDepth := 1
-								for exprDepth > 0 && p.cur().Kind != TokenEOF {
-									tok := p.cur()
-									if tok.Kind == TokenSymbol && tok.Value == "(" {
-										exprDepth++
-										exprTokens = append(exprTokens, tok.Value)
-										p.advance()
-									} else if tok.Kind == TokenSymbol && tok.Value == ")" {
-										exprDepth--
-										if exprDepth > 0 {
-											exprTokens = append(exprTokens, tok.Value)
-										}
-										p.advance()
-									} else {
-										exprTokens = append(exprTokens, tok.Value)
-										p.advance()
-									}
-								}
-								if constraintName != "" {
-									poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{
-										Name: constraintName,
-										Expr: strings.Join(exprTokens, " "),
-									})
-								}
-							}
-						}
-						inTableConstraint = true
-					} else if depth == 1 && !inTableConstraint && curColName == "" && t.Kind == TokenKeyword &&
-						(t.Keyword == KwCheck || t.Keyword == KwPrimary || t.Keyword == KwForeign) {
-						// Other table-level constraint (CHECK without CONSTRAINT name, FK, PK) — skip.
-						inTableConstraint = true
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && curColName == "" && (t.Kind == TokenIdent || t.Kind == TokenKeyword) {
-						colLower := strings.ToLower(t.Value)
-						if seenCols[colLower] && poc.DuplicateColumn == "" {
-							poc.DuplicateColumn = t.Value
-						}
-						seenCols[colLower] = true
-						curColName = t.Value
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwUnique && curColName != "" {
-						poc.UniqueColumns = append(poc.UniqueColumns, curColName)
-						p.advance()
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwNot && curColName != "" {
-						// NOT NULL constraint in PARTITION OF column override list.
-						p.advance()
-						if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwNull {
-							poc.NotNullColumns = append(poc.NotNullColumns, curColName)
-							p.advance()
-						}
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwDefault && curColName != "" {
-						// DEFAULT expr override in PARTITION OF column override list.
-						p.advance()
-						expr, err := p.parseExpr()
-						if err == nil {
-							poc.ColDefaults = append(poc.ColDefaults, PartitionColDefault{
-								ColName: curColName,
-								Expr:    expr,
-							})
-						}
-					} else if depth == 1 && !inTableConstraint && t.Kind == TokenKeyword && t.Keyword == KwWith && curColName != "" {
-						// WITH OPTIONS GENERATED ALWAYS AS (expr) STORED — child-partition
-						// generated-column expression override. M0100-0010.
-						p.advance() // consume WITH
-						if p.acceptIdentKeyword("options") && p.acceptIdentKeyword("generated") && p.acceptIdentKeyword("always") {
-							if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwAs {
-								p.advance() // consume AS
-								if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-									p.advance() // consume (
-									var exprToks []Token
-									exprDepth := 1
-									for exprDepth > 0 && p.cur().Kind != TokenEOF {
-										tok := p.cur()
-										if tok.Kind == TokenSymbol && tok.Value == "(" {
-											exprDepth++
-											exprToks = append(exprToks, tok)
-										} else if tok.Kind == TokenSymbol && tok.Value == ")" {
-											exprDepth--
-											if exprDepth > 0 {
-												exprToks = append(exprToks, tok)
-											}
-										} else {
-											exprToks = append(exprToks, tok)
-										}
-										p.advance()
-									}
-									_ = p.acceptIdentKeyword("stored")
-									poc.ColGeneratedExprs = append(poc.ColGeneratedExprs, PartitionColGenerated{
-										ColName: curColName,
-										Expr:    joinGeneratedExprTokens(exprToks),
-									})
-								}
-							}
-						}
-					} else {
-						p.advance()
-					}
-				}
-				if !p.acceptSymbol(")") {
-					return nil, p.errAtCur("expected ')'")
-				}
-			}
-		}
 		// FOR VALUES … or bare DEFAULT (both forms accepted by PostgreSQL).
 		// `CREATE TABLE child PARTITION OF parent DEFAULT` is the short form
 		// for the default partition; `FOR VALUES DEFAULT` is also valid.

@@ -24,7 +24,7 @@ import (
 //     link clause is `operand = col0`, and `jtPulledBody.distinct` is
 //     `query_is_distinct_for` on col0 (M0145-0008ab).
 //   - RTE_RELATION — a base-table leaf with a non-partial UNIQUE index whose
-//     every column is equated, by a plain `=` between same-typed columns, to
+//     every column is equated, by a plain `=` between operands of one type, to
 //     something on the left-hand side (`relation_has_unique_index_for`).
 //
 // Everything else answers false, which keeps the SpecialJoinInfo — the
@@ -51,8 +51,8 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 		if inner == nil {
 			continue
 		}
-		if oc, isCol := other.(*ColumnRef); !isCol || oc.Type.Name != inner.Type.Name {
-			// Keep the proof to same-typed column pairs, whose `=` is the
+		if exprType(other).Name != inner.Type.Name {
+			// Keep the proof to operands of the same type, whose `=` is the
 			// operator the unique index (or the grouping) itself used.
 			continue
 		}

@@ -6,14 +6,12 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// TestTopDelayedConjunctsClosesOverOuterJoins pins M0146-0224 slice 3's
-// placement: a held WHERE conjunct is a pushed-down restriction of the
-// search's top joinrel when closing its relids over every outer join whose
-// nullable side it reads (check_outerjoin_delay) covers every leaf. TPC-DS
+// TestDelayedQualClosesOverOuterJoins pins where a WHERE conjunct that reads the
+// nullable side of an outer join is applied (distribute_qual_to_rels). TPC-DS
 // Q78's `coalesce(ws_qty,0) > 0 or coalesce(cs_qty,0) > 0` reads both legs of
 // `ss LEFT JOIN ws LEFT JOIN cs`; a conjunct on ws alone completes only the
-// first outer join, so it is not placed at the top.
-func TestTopDelayedConjunctsClosesOverOuterJoins(t *testing.T) {
+// first outer join, so it does not wait for cs.
+func TestDelayedQualClosesOverOuterJoins(t *testing.T) {
 	spans := []leafSpan{{0, 2}, {2, 4}, {4, 6}}
 	links := []outerChainLink{
 		{jointype: parser.JoinLeft, preserved: relsetOf(0), nullable: relsetOf(1)},
@@ -23,13 +21,17 @@ func TestTopDelayedConjunctsClosesOverOuterJoins(t *testing.T) {
 		return &BinaryOp{Op: parser.OpGt, Left: &ColumnRef{Index: idx, Name: "q"}, Right: &IntegerConst{Value: 0}}
 	}
 	both := &BinaryOp{Op: parser.OpOr, Left: gt(3), Right: gt(5)}
-	wsOnly := gt(3)
-	got := topDelayedConjuncts([]Expr{both, wsOnly}, links, spans, relsetOf(0, 1, 2))
-	if len(got) != 1 || got[0] != Expr(both) {
-		t.Fatalf("only the conjunct reading both nullable legs is top-delayed, got %d", len(got))
+	all := relsetOf(0, 1, 2)
+	for _, c := range []struct {
+		cond Expr
+		want RelSet
+	}{{both, all}, {gt(3), relsetOf(0, 1)}, {gt(5), all}, {gt(1), relsetOf(0)}} {
+		if got := newDelayedQual(delayedCondition{c.cond, all}, links, nil, spans).relids; got != c.want {
+			t.Errorf("%v waits for %#x, want %#x", c.cond, got, c.want)
+		}
 	}
-	if got := topDelayedConjuncts([]Expr{both}, nil, spans, relsetOf(0, 1, 2)); got != nil {
-		t.Fatalf("no outer links: nothing is delayed, got %d", len(got))
+	if got := newDelayedQual(delayedCondition{both, relsetOf(1, 2)}, links, nil, spans).relids; got != relsetOf(1, 2) {
+		t.Errorf("a join above the condition counts: %#x", got)
 	}
 }
 
@@ -46,7 +48,7 @@ func TestPushedDownRestrictionIsNeverAJoinKey(t *testing.T) {
 			ecID: noEquivClass, pushedDown: pushed}
 	}
 	join, pushed := eq(false), eq(true)
-	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), []*restrictInfo{join, pushed})
+	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), []*restrictInfo{join, pushed}, true)
 	if len(keys) != 1 || keys[0] != join || len(residual) != 1 || residual[0] != pushed {
 		t.Fatalf("keys=%d residual=%d: the pushed-down equality must stay in the residual", len(keys), len(residual))
 	}

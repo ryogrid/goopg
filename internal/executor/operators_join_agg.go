@@ -189,6 +189,8 @@ type joinOp struct {
 	// wrong-key join. See join_merge_key.go.
 	mergeKeys     []optimizer.JoinKeyPair
 	mergeResidual optimizer.Expr
+	// mergeConstFalse is mj_ConstFalseJoin: a condition is FALSE or NULL.
+	mergeConstFalse bool
 
 	// E-05 (EX4-02): the merge twin of the execExprs slab above —
 	// compiled merge-side key accessors + residual, evaluated with

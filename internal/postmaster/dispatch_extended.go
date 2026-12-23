@@ -189,7 +189,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if stmt != nil && !cursor {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
+		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
@@ -538,7 +538,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 
 	if foreignPlanCat != nil {
 		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess))
+		node, perr = optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}
@@ -552,7 +552,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			stmt = stmts[0]
 		}
 		cat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess))
+		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if err != nil {
 			return nil, err
 		}

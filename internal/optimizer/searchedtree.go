@@ -521,9 +521,6 @@ func searchedBoundaryRebuild(p *Path, exemplar Schema) (r Node) {
 	if w == 0 {
 		return nil
 	}
-	if p.Rel != nil && p.Rel.foreign != nil && p.Rel.foreign.tookPushed && foreignPathOf(p) == nil {
-		return nil // the seam put no filter above the tree this one replaces
-	}
 	n, lay := createPlanNode(p)
 	if n == nil || lay == nil || len(lay) != len(n.Output()) {
 		return nil

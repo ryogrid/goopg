@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/executor/hashsize"
+import (
+	"context"
+
+	"github.com/goopg/goopg/internal/executor/hashsize"
+)
 
 // PlannerSettings is the per-statement planner context: the session-settable
 // values goopg's cost model reads, PG's PlannerGlobal analogue.
@@ -26,6 +30,8 @@ import "github.com/goopg/goopg/internal/executor/hashsize"
 //
 // design: docs/design/not_ralph/planner_refactor_take2/impl/P2-A-planner-context.md
 type PlannerSettings struct {
+	ctx context.Context // of the statement, see WithContext
+
 	// FirstRows is set for the query of DECLARE CURSOR, which may not be read
 	// to the end (CURSOR_OPT_FAST_PLAN with cursor_tuple_fraction below 1). Only
 	// placeTargets looks at it, the costs do not.
@@ -78,13 +84,6 @@ type PlannerSettings struct {
 	// the input's disabled_nodes count (costsize.c:2144). The producer
 	// (sortPathFor) still builds the Sort path when off, so a query whose
 	// only legal plan sorts still plans.
-	//
-	// There is deliberately no EnableMaterial SESSION wire: M0146-0010 added
-	// the Material path and reads the toggle through cp.enableMaterial
-	// (materialize.go), but no registry bridge carries the GUC into
-	// PlannerSettings — the flag exists so tests can close the producer, not
-	// because a session can reach it yet. Deferred with the rest of the
-	// P2-02 remainder.
 	EnableSort bool
 
 	// EnableIncrementalSort is PG's `enable_incremental_sort` (default on).
@@ -98,7 +97,6 @@ type PlannerSettings struct {
 	// EnableMaterial is PG's `enable_material` — a generation gate at the
 	// producer (joinpath.c:1897), not a counted flag like the methods above:
 	// the matpath is simply never created when it is off.
-	// PlannerSettings.costParams copies it; nothing sets it from the session.
 	EnableMaterial bool
 
 	// EnableSeqScan / EnableIndexScan / EnableBitmapScan are PG's
@@ -352,6 +350,7 @@ func DefaultPlannerSettings() PlannerSettings {
 // the boundary the postmaster fills.
 func (ps PlannerSettings) costParams() costParams {
 	return costParams{
+		ctx:                ps.ctx,
 		seqPageCost:        ps.SeqPageCost,
 		randomPageCost:     ps.RandomPageCost,
 		cpuTupleCost:       ps.CPUTupleCost,

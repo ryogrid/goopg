@@ -26,7 +26,7 @@ import (
 // (BasicSession.deferredExclChecks) filled at INSERT time and drained at COMMIT.
 //
 //   - excludeCheckDeferred decides, per exclusion index, whether the INSERT-time
-//     enforcement site (checkExclusionConstraintsForInsert) should queue instead
+//     enforcement site (checkExclusionConstraint) should queue instead
 //     of raising immediately.
 //   - queueDeferredExclusionCheck captures the candidate's exclusion key (the
 //     encoded btree key for a `WITH =` constraint, or the box text for a
@@ -275,6 +275,9 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
 			return false, nil
 		}
+		if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, row); err != nil || !in {
+			return false, err
+		}
 		overlapCount++
 		if existBoxStr != boxStr {
 			existBox = existBoxStr
@@ -297,8 +300,9 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 	return nil
 }
 
-// boxesOverlap compares two boxes given by their upper right and lower left
-// corners.
+// boxesOverlap is box_ov for two boxes given by their upper right and lower left
+// corners, with the tolerance of geo_ops.h's FPle.
 func boxesOverlap(aUR, aLL, bUR, bLL [2]float64) bool {
-	return !(aUR[0] < bLL[0] || bUR[0] < aLL[0] || aUR[1] < bLL[1] || bUR[1] < aLL[1])
+	le := func(a, b float64) bool { return a <= b+1.0e-06 }
+	return le(aLL[0], bUR[0]) && le(bLL[0], aUR[0]) && le(aLL[1], bUR[1]) && le(bLL[1], aUR[1])
 }

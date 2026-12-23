@@ -74,6 +74,8 @@ type planState struct {
 	// the first error of a wrapper: the join search cannot return it, its
 	// caller falls back to another plan on any error.
 	foreignLeaves bool
+	// virtualMembers says that a projection has virtualMember.
+	virtualMembers bool
 	fdwErr        error
 	fdwMemo       map[any]any
 	// change is the UPDATE or DELETE of a foreign table whose subplan is being

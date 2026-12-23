@@ -136,9 +136,6 @@ type mergeRunCursor struct {
 
 func newMergeSortedSource(o *joinOp, child Operator, isLeft bool) (*mergeSortedSource, error) {
 	keyExprs := o.mergeSideKeyExprs(isLeft)
-	if len(keyExprs) == 0 {
-		return nil, errMergeKeyNil()
-	}
 	for _, e := range keyExprs {
 		if e == nil {
 			return nil, errMergeKeyNil()
@@ -631,6 +628,9 @@ func (m *mergeJoinStream) stepMerge() (Row, bool, error) {
 	cmp, err := compareMergeKeys(m.lr.keys, m.rr.keys, m.o.plan.Pos(), m.o.mergeKeyText, m.o.mergeKeyDesc)
 	if err != nil {
 		return nil, false, err
+	}
+	if cmp == 0 && m.o.mergeConstFalse {
+		cmp = 1 // mj_ConstFalseJoin
 	}
 	switch {
 	case cmp < 0:

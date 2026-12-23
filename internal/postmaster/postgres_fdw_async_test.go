@@ -25,11 +25,13 @@ var fdwAsyncDiffers = differs(map[string][]string{
 		`\plan INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 		`INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 	},
-	"a rescan replays the rows that were kept, where PostgreSQL reads them again": {
-		`INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
+	"a DISTINCT subquery is not known to be unique, for local tables too": {
+		`\plan SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
 	},
-	"a join has no parameterized path into an append": {
-		`\plan SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
+	"which of two servers with two cursors each answers first": {
+		`SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
+	},
+	"cursors are numbered when a scan is opened, which one that is pruned at run time never is": {
 		`SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
 	},
 	"a scan below an append reads all columns": {
@@ -40,22 +42,11 @@ var fdwAsyncDiffers = differs(map[string][]string{
 		`\ext SELECT sum(a) FROM (SELECT * FROM async_p1 UNION ALL SELECT * FROM laterr) x`,
 		`\plan SELECT a FROM base_tbl WHERE (a, random() > 0) IN (SELECT a, random() > 0 FROM foreign_tbl)`,
 	},
-	"a one-time filter is above the append, for local tables too": {
-		`\plan SELECT * FROM async_pt WHERE CURRENT_USER = SESSION_USER`,
-		`\plan SELECT * FROM ((SELECT * FROM async_p1 WHERE b < 10) UNION ALL (SELECT * FROM async_p2 WHERE b < 10)) s WHERE CURRENT_USER = SESSION_USER`,
-	},
 	"cursors are numbered when a scan is opened, which that of an InitPlan is at its first use": {
 		`SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,
 	},
 	"cursors are numbered when a scan is opened, which a local member's is after the first requests": {
 		`WITH x AS MATERIALIZED (SELECT * FROM async_p1 WHERE b < 10) SELECT a FROM x UNION ALL SELECT a FROM async_p1 WHERE b < 10`,
-	},
-	"an order is not pushed into an append": {
-		`\plan SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
-		`SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
-		`\plan SELECT * FROM async_pt ORDER BY a`,
-		`SELECT a, c FROM async_pt WHERE b < 10 ORDER BY a`,
-		`SELECT * FROM async_pt WHERE b = 505 ORDER BY a`,
 	},
 	"constants and subqueries are written differently, for local tables too": {
 		`\plan SELECT a FROM async_p1 UNION ALL SELECT a FROM (SELECT a, random() AS r FROM async_p2) x WHERE r < 2`,
@@ -133,8 +124,12 @@ var (
 )
 
 // asRecorded leaves out the parentheses that goopg has around a function call as
-// a filter, for local tables too.
+// a filter, for local tables too, the line about the storage of a Materialize
+// node, which goopg does not have, and the numbers of prepared statements, which
+// depend on the connection that answers first.
 func asRecorded(reply string) string {
+	reply = regexp.MustCompile(`(?m)^.*  Storage: Memory  Maximum Storage: .*\n`).ReplaceAllString(reply, "")
+	reply = regexp.MustCompile(`pgsql_fdw_prep_\d+`).ReplaceAllString(reply, "pgsql_fdw_prep")
 	return byServer(regexp.MustCompile(`(?m)(Filter: )\((leq\([^()]*\))\)$`).ReplaceAllString(reply, "$1$2"))
 }
 

@@ -111,7 +111,8 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		AddColumns([]Expr{q}, n.Needed)
 		AddColumns([]Expr{q}, n.Above)
 	}
-	if c.Join == nil && c.Upper == nil && c.Scan.copiesRow() {
+	// Those of a parameterized scan are also for partitionPruneFor.
+	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil) {
 		if n.recheck, err = c.recheckQuals(best, fp); err != nil {
 			return nil, nil, err
 		}
@@ -140,7 +141,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 	}
 	for i := range s.relInfos {
 		rel := s.findRel(RelSet(1) << uint(i))
-		if rel == nil {
+		if rel == nil || rel.foreign != nil {
 			continue
 		}
 		scan, quals := foreignLeafOf(rel.baseLeaf)
@@ -164,7 +165,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 // buildInitialRels gave every leaf.
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
 	for i := range s.relInfos {
-		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil {
+		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
 			if err := rel.foreign.setForeignPathlist(); err != nil {
 				return noteFdwError(cat, err)
 			}
@@ -611,7 +612,11 @@ func schemaHasColumn(s Schema, name string) bool {
 // annotateForeignLeaves tells the foreign scans of a FROM list what the query
 // reads. A subquery planned on its own has done so for its scans already.
 func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) {
-	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
+	st := planStateOf(cat)
+	if st != nil && st.virtualMembers {
+		dropUnusedVirtual(from, func() *foreignNeed { return statementNeed(s, ctx) })
+	}
+	if st == nil || !st.foreignLeaves {
 		return
 	}
 	leaves := unannotatedForeign(from)

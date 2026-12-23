@@ -403,83 +403,21 @@ func TestResolveArbiterIndexAcceptsExclusionConstraintArbiter(t *testing.T) {
 	}
 }
 
-// TestResolveArbiterIndexRejectsDeferrableExclusionArbiter (M0134-0005af,
-// bucket F8) is the direct-call twin of
-// TestResolveArbiterIndexAcceptsExclusionConstraintArbiter and the
-// planner-side counterpart of analyzer_test.go's
-// TestAnalyzeOnConflictRejectsDeferrableExclusionArbiter: a deferrable
-// (INITIALLY DEFERRED) exclusion constraint is not a legal ON CONFLICT
-// arbiter (execIndexing.c:604-610, indimmediate check), and must surface
-// 55000, not the plain 42P10 "is not a unique constraint".
-func TestResolveArbiterIndexRejectsDeferrableExclusionArbiter(t *testing.T) {
-	cat := pgbenchCatalog(t)
-	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "pgbench_accounts"})
-	idx, err := cat.CreateIndex(parser.ObjectName{Name: "pgbench_accounts_dexcl"}, tbl, []string{"aid"}, false, "btree", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	idx.IsExclusion = true
-	idx.ExclusionOp = "="
-	idx.Deferrable = true
-	idx.InitiallyDeferred = true
-	stmt := parseOne(t,
-		"INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0) "+
-			"ON CONFLICT ON CONSTRAINT pgbench_accounts_dexcl DO NOTHING").(*parser.InsertStmt)
-	_, _, err = resolveArbiterIndex(stmt.OnConflict.Target, tbl, nil, cat)
-	if err == nil {
-		t.Fatal("expected 55000 error, got nil")
-	}
-	pe, ok := err.(*PlanError)
-	if !ok {
-		t.Fatalf("err type=%T, want *PlanError", err)
-	}
-	if pe.Code != "55000" {
-		t.Errorf("code=%s, want 55000", pe.Code)
-	}
-}
-
-// TestResolveArbiterIndexRejectsMerelyDeferrableArbiter (M0134-0161) pins the
-// narrower half of the indimmediate rule that goopg previously got wrong: a
-// constraint declared just `DEFERRABLE` — i.e. INITIALLY IMMEDIATE, so
-// InitiallyDeferred is false — is STILL non-immediate and STILL rejected as an
-// ON CONFLICT arbiter. index_create derives indimmediate from the DEFERRABLE
-// flag alone (postgres/src/backend/catalog/index.c:1049, 2080-2082), so keying
-// the check on InitiallyDeferred silently accepted these. Oracle-verified on
-// PG 18.3: `INSERT … ON CONFLICT ON CONSTRAINT u_defer DO NOTHING` against a
-// `UNIQUE (b) DEFERRABLE` constraint raises 55000.
-func TestResolveArbiterIndexRejectsMerelyDeferrableArbiter(t *testing.T) {
+// TestResolveArbiterIndexTakesDeferrable: the planner picks a deferrable index
+// like any other, by name or by columns, and leaves the refusal to the executor
+// (infer_arbiter_indexes: "Let executor complain about !indimmediate case").
+func TestResolveArbiterIndexTakesDeferrable(t *testing.T) {
 	cat := pgbenchCatalog(t)
 	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "pgbench_accounts"})
 	idx, err := cat.CreateIndex(parser.ObjectName{Name: "pgbench_accounts_dkey"}, tbl, []string{"aid"}, true, "btree", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx.Deferrable = true
-	idx.InitiallyDeferred = false // DEFERRABLE INITIALLY IMMEDIATE
-	if idx.IsImmediate() {
-		t.Fatal("IsImmediate() = true for a DEFERRABLE index, want false")
-	}
-	// Both arbiter-resolution branches must reject it: the explicit
-	// ON CONSTRAINT form and the inferred-by-column form. PG rejects both
-	// (execIndexing.c:604-610 runs after infer_arbiter_indexes has already
-	// selected the index — plancat.c:817).
-	for _, sql := range []string{
-		"INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0) " +
-			"ON CONFLICT ON CONSTRAINT pgbench_accounts_dkey DO NOTHING",
-		"INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0) " +
-			"ON CONFLICT (aid) DO NOTHING",
-	} {
-		stmt := parseOne(t, sql).(*parser.InsertStmt)
-		_, _, err := resolveArbiterIndex(stmt.OnConflict.Target, tbl, nil, cat)
-		if err == nil {
-			t.Fatalf("%s: expected 55000 error, got nil", sql)
-		}
-		pe, ok := err.(*PlanError)
-		if !ok {
-			t.Fatalf("%s: err type=%T, want *PlanError", sql, err)
-		}
-		if pe.Code != "55000" {
-			t.Errorf("%s: code=%s (%s), want 55000", sql, pe.Code, pe.Message)
+	idx.IsConstraint, idx.Deferrable = true, true
+	for _, target := range []string{"ON CONSTRAINT pgbench_accounts_dkey", "(aid)"} {
+		stmt := parseOne(t, "INSERT INTO pgbench_accounts (aid, abalance) VALUES (1, 0) ON CONFLICT "+target+" DO NOTHING").(*parser.InsertStmt)
+		if got, _, err := resolveArbiterIndex(stmt.OnConflict.Target, tbl, nil, cat); err != nil || got != idx {
+			t.Errorf("%s: got %v, %v", target, got, err)
 		}
 	}
 }

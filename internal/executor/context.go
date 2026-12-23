@@ -224,6 +224,9 @@ type Context struct {
 	generatedCols  map[*catalog.Column]generatedCols
 	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
 	columnDefaults map[parser.Expr]optimizer.Expr
+	// parentVirtual holds the virtual columns of a table for rows of another one
+	// that is below it, by their column lists.
+	parentVirtual map[[2]*catalog.Column][]optimizer.VirtualColumn
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker
 	// domainColumns are the columns with such constraints.

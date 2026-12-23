@@ -79,9 +79,12 @@ func immovableRels(links []outerChainLink, sjis []*SpecialJoinInfo) func(Expr, R
 	of := map[Expr]RelSet{}
 	for i, lk := range links {
 		rels := lk.preserved
+		if lk.jointype == parser.JoinFull {
+			rels |= lk.nullable
+		}
 		for j, m := range links {
 			if i != j && relsSubset(m.preserved|m.nullable, lk.nullable) {
-				rels |= m.nullable
+				rels |= m.nulls()
 			}
 		}
 		for _, c := range splitAnd(lk.pred) {

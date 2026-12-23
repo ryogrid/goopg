@@ -42,10 +42,16 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 
 	// Whole-row reference to a relation: the RowExpr's elements are the
 	// relation's columns.
-	if relName, ok := fieldSelectRelationName(x.Arg, ctx); ok {
+	if relName, pulled, ok := fieldSelectRelationName(x.Arg, ctx); ok {
 		if row, isRow := arg.(*RowExpr); isRow {
-			for _, el := range row.Elems {
-				if strings.EqualFold(fieldSelectElemName(el), field) {
+			for i, el := range row.Elems {
+				name := fieldSelectElemName(el)
+				if i < len(row.Aliases) {
+					name = row.Aliases[i]
+				} else if pulled != nil {
+					name = pulled.names[i]
+				}
+				if strings.EqualFold(name, field) {
 					return el, nil
 				}
 			}
@@ -62,7 +68,7 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 // grouped-output resolution already maps onto its GROUP BY slot; any other
 // operand resolves through the aggregate surface first.
 func resolveFieldSelectAfterAggregate(x *parser.FieldSelect, agg *aggregateSurface) (Expr, error) {
-	if _, ok := fieldSelectRelationName(x.Arg, agg.input); ok {
+	if _, _, ok := fieldSelectRelationName(x.Arg, agg.input); ok {
 		if row, err := resolveExpr(x.Arg, agg.input); err == nil {
 			if _, isRow := row.(*RowExpr); isRow {
 				parts := []string{fieldSelectRelationRef(x.Arg), strings.ToLower(x.Field)}
@@ -166,25 +172,32 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 
 // fieldSelectRelationName reports the relation a bare `(b)` / `(b.*)`
 // operand names, when it names one in scope and no column of that name
-// exists (a column wins, as in transformColumnRef).
-func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, bool) {
+// exists (a column wins, as in transformColumnRef). A pulled-up item is returned
+// too, as the row's elements do not have the names of its columns.
+func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, *pulledDerivedRel, bool) {
 	var name string
 	switch a := arg.(type) {
 	case *parser.ColumnRef:
 		if a.Table != "" || a.Schema != "" {
-			return "", false
+			return "", nil, false
 		}
 		name = a.Column
 	case *parser.StarExpr:
 		if a.Table == "" {
-			return "", false
+			return "", nil, false
 		}
 		name = a.Table
 	default:
-		return "", false
+		return "", nil, false
 	}
 	for cur := ctx; cur != nil; cur = cur.parent {
+		if r := pulledDerivedAliasMatches(cur, name, ""); r != nil {
+			return strings.ToLower(r.alias), r, true
+		}
 		for _, b := range cur.bindings {
+			if b.pulledHidden {
+				continue
+			}
 			alias := b.alias
 			if alias == "" && b.table != nil {
 				alias = b.table.Name
@@ -193,12 +206,12 @@ func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, bool
 				continue
 			}
 			if b.table != nil && b.table.Name != "" {
-				return strings.ToLower(b.table.Name), true
+				return strings.ToLower(b.table.Name), nil, true
 			}
-			return strings.ToLower(name), true
+			return strings.ToLower(name), nil, true
 		}
 	}
-	return "", false
+	return "", nil, false
 }
 
 // fieldSelectElemName is the column name a whole-row element reads. A shape
