@@ -24095,11 +24095,11 @@ func (fk *ForeignKey) References(t *Table) bool {
 
 // ReferencedTable is the table that fk refers to, or nil.
 func (c *InMemory) ReferencedTable(fk *ForeignKey, dbOid uint32) *Table {
-	if fk.RefOID != 0 {
-		t, _ := c.LookupTableByOID(fk.RefOID, dbOid)
-		return t
-	}
 	t, _ := c.LookupTable(parser.ObjectName{Name: fk.RefTable}, dbOid)
+	if fk.RefOID != 0 && (t == nil || t.OID != fk.RefOID) {
+		// It has another name or is in another schema. This looks at all tables.
+		t, _ = c.LookupTableByOID(fk.RefOID, dbOid)
+	}
 	return t
 }
 
