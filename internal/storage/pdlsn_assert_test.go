@@ -101,11 +101,13 @@ func TestPDLSNAssertSilentForStampingAndUnloggedVariants(t *testing.T) {
 	s.Page()[300]++
 	pool.MarkDirtyWithLSNLocked(s, 500)
 	s.Page()[301]++
-	pool.MarkDirtyCoveredByRecordLocked(s, 600)
+	if err := pool.LogChange(func([]Page) (LSN, error) { return 600, nil }, ChangeBlock{Slot: s}); err != nil {
+		t.Fatal(err)
+	}
 	s.Page()[302]++
 	pool.MarkDirtyUnlogged(s, "test: deliberate class-B mutation")
-	s.Unlock()
 	pool.MarkDirtyHint(s)
+	s.Unlock()
 
 	if len(msgs) != 0 {
 		t.Fatalf("reports = %v, want none from the stamping/unlogged/hint variants", msgs)

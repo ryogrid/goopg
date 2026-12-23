@@ -1,6 +1,7 @@
 package initdb
 
 import (
+	"cmp"
 	"fmt"
 
 	"github.com/goopg/goopg/internal/access/transam"
@@ -51,7 +52,62 @@ func reloadObjectACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog 
 			return err
 		}
 	}
-	return nil
+	return reloadParameterACLs(mgr, cat, clog, false)
+}
+
+// scanACLRows reads a catalog that is nothing but ACLs. A row that cannot be
+// decoded is an error, not a row to skip: it may hold a REVOKE.
+func scanACLRows[T any](mgr *storage.Manager, clog *transam.CLog, rel storage.RelFileNode, name string, cols []catalog.Column, replay bool, row func(executor.Row) (T, error)) ([]T, error) {
+	var bad error
+	raw, err := scanCatalogHeapRows(mgr, rel, clog, name, func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+		d := make(executor.Row, len(cols))
+		err := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil)
+		var r T
+		if err == nil {
+			r, err = row(d)
+		}
+		if err != nil && bad == nil {
+			bad = fmt.Errorf("%s row (%d,%d): %w", name, tid.Block, tid.Offset, err)
+		}
+		return r, replay, err
+	})
+	if err = cmp.Or(err, bad); err != nil {
+		return nil, err
+	}
+	rows := make([]T, len(raw))
+	for i, r := range raw {
+		rows[i] = r.(T)
+	}
+	return rows, nil
+}
+
+func reloadDefaultACLs(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, dbOid uint32, replay bool) error {
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: 826, Fork: storage.MainFork}
+	rows, err := scanACLRows(mgr, clog, rel, "pg_default_acl", executor.PGDefaultACLColumnsPG18(), replay, func(d executor.Row) (catalog.DefaultACL, error) {
+		items, err := executor.DecodeACLItems(d[4].BytesValue())
+		if err == nil && len(d[3].StringValue()) != 1 {
+			err = fmt.Errorf("defaclobjtype %q", d[3].StringValue())
+		}
+		if err != nil {
+			return catalog.DefaultACL{}, err
+		}
+		return catalog.DefaultACL{OID: uint32(d[0].Int), RoleOID: uint32(d[1].Int), SchemaOID: uint32(d[2].Int), ObjType: d[3].StringValue()[0], Items: items}, nil
+	})
+	if err == nil {
+		cat.ReplaceDefaultACLs(dbOid, rows)
+	}
+	return err
+}
+
+func reloadParameterACLs(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, replay bool) error {
+	rows, err := scanACLRows(mgr, clog, catalog.SharedCatalogRelFileNode(6243), "pg_parameter_acl", executor.PGParameterACLColumnsPG18(), replay, func(d executor.Row) (catalog.ParameterACL, error) {
+		items, err := executor.DecodeACLItems(d[2].BytesValue())
+		return catalog.ParameterACL{OID: uint32(d[0].Int), Name: d[1].StringValue(), Items: items}, err
+	})
+	if err == nil {
+		cat.ReplaceParameterACLs(rows)
+	}
+	return err
 }
 
 // reloadObjectACLsForDB reloads one database's ACLs. With replay set it is a
@@ -63,7 +119,10 @@ func reloadObjectACLsForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *tr
 			return err
 		}
 	}
-	return reloadColumnACLs(mgr, cat, clog, dbOid, replay)
+	if err := reloadColumnACLs(mgr, cat, clog, dbOid, replay); err != nil {
+		return err
+	}
+	return reloadDefaultACLs(mgr, cat, clog, dbOid, replay)
 }
 
 func columnIndex(cols []catalog.Column, name string) int {

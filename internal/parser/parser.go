@@ -415,12 +415,13 @@ func buildTypeACLChange(revoke, isDomain bool, toks []Token) *TypeACLChange {
 	tac := &TypeACLChange{
 		Revoke:          revoke,
 		IsDomain:        isDomain,
-		Privileges:      splitTokPrivileges(toks[:onIdx]),
 		TypeNames:       splitTokObjectNames(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,
 		GrantedBy:       grantedBy,
 	}
+	tac.GrantOptionFor, tac.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
+	tac.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(tac.Privileges) == 0 || len(tac.TypeNames) == 0 || len(tac.Grantees) == 0 {
 		return nil
 	}
@@ -447,12 +448,7 @@ func buildLargeObjectACLChange(revoke bool, toks []Token) *LargeObjectACLChange 
 	roleStart := sepIdx + 1
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
 	lc := &LargeObjectACLChange{Revoke: revoke, WithGrantOption: withGrantOption, GrantedBy: grantedBy}
-	privToks := toks[:onIdx]
-	if revoke && len(privToks) >= 3 && strings.EqualFold(privToks[0].Value, "grant") &&
-		strings.EqualFold(privToks[1].Value, "option") && strings.EqualFold(privToks[2].Value, "for") {
-		lc.GrantOptionFor, privToks = true, privToks[3:]
-	}
-	lc.Privileges = splitTokPrivileges(privToks)
+	lc.GrantOptionFor, lc.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
 	for _, run := range splitTokRuns(toks[nameStart:sepIdx]) {
 		var b strings.Builder
 		for _, tk := range run {
@@ -461,15 +457,21 @@ func buildLargeObjectACLChange(revoke bool, toks []Token) *LargeObjectACLChange 
 		lc.Objects = append(lc.Objects, b.String())
 	}
 	lc.Grantees = splitTokRoles(toks[roleStart:roleEnd])
-	for _, tk := range toks[roleEnd:] {
-		if strings.EqualFold(tk.Value, "cascade") {
-			lc.Cascade = true
-		}
-	}
+	lc.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(lc.Privileges) == 0 || len(lc.Objects) == 0 || len(lc.Grantees) == 0 {
 		return nil
 	}
 	return lc
+}
+
+// splitTokGrantOptionFor reads the privileges of a GRANT or REVOKE, and
+// whether GRANT OPTION FOR comes before them.
+func splitTokGrantOptionFor(revoke bool, toks []Token) (bool, []string) {
+	if revoke && len(toks) >= 3 && strings.EqualFold(toks[0].Value, "grant") &&
+		strings.EqualFold(toks[1].Value, "option") && strings.EqualFold(toks[2].Value, "for") {
+		return true, splitTokPrivileges(toks[3:])
+	}
+	return false, splitTokPrivileges(toks)
 }
 
 // grantObjectClass reads the object class and, for ON ALL … IN SCHEMA, the
@@ -605,12 +607,13 @@ func buildDatabaseACLChange(revoke bool, toks []Token) *DatabaseACLChange {
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
 	dac := &DatabaseACLChange{
 		Revoke:          revoke,
-		Privileges:      splitTokPrivileges(toks[:onIdx]),
 		DatabaseNames:   splitTokRoles(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,
 		GrantedBy:       grantedBy,
 	}
+	dac.GrantOptionFor, dac.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
+	dac.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(dac.Privileges) == 0 || len(dac.DatabaseNames) == 0 || len(dac.Grantees) == 0 {
 		return nil
 	}
@@ -662,12 +665,13 @@ func buildParameterACLChange(revoke bool, toks []Token) *ParameterACLChange {
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
 	pac := &ParameterACLChange{
 		Revoke:          revoke,
-		Privileges:      splitTokPrivileges(toks[:onIdx]),
 		ParamNames:      splitTokDottedNames(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,
 		GrantedBy:       grantedBy,
 	}
+	pac.GrantOptionFor, pac.Privileges = splitTokGrantOptionFor(revoke, toks[:onIdx])
+	pac.Cascade = tokIndexOf(toks, roleEnd, "cascade") >= 0
 	if len(pac.Privileges) == 0 || len(pac.ParamNames) == 0 || len(pac.Grantees) == 0 {
 		return nil
 	}
@@ -791,6 +795,7 @@ func buildAlterDefaultPrivileges(toks []Token) (*AlterDefaultPrivilegesStmt, err
 			roleEnd = j
 		case "cascade", "restrict":
 			roleEnd = j
+			stmt.Cascade = strings.EqualFold(toks[j].Value, "cascade")
 		default:
 			continue
 		}
@@ -2649,8 +2654,7 @@ func (p *parser) parseLockTable(pos int) (*LockTableStmt, error) {
 	// parse relation list: [ONLY] schema.table [*] [, ...]
 	var rels []LockTableRelation
 	for {
-		// skip optional ONLY keyword
-		p.acceptIdentKeyword("only")
+		only := p.acceptIdentKeyword("only")
 		// relation name: must be ident or keyword (for reserved-word table names)
 		tok := p.cur()
 		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
@@ -2673,7 +2677,7 @@ func (p *parser) parseLockTable(pos int) (*LockTableStmt, error) {
 		if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
 			p.advance()
 		}
-		rels = append(rels, LockTableRelation{Schema: schema, Name: name})
+		rels = append(rels, LockTableRelation{Schema: schema, Name: name, Only: only})
 		if p.cur().Kind != TokenSymbol || p.cur().Value != "," {
 			break
 		}

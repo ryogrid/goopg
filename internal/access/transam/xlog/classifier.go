@@ -237,6 +237,9 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		}
 		return d.applyLogicalMessage(storage.TransactionID(h.XID), r.EndLSN, m)
 	}
+	if h.Rmid == RmgrHeap2 && h.Info&xlogHeapOpMask == xlogHeap2MultiInsert {
+		return d.applyMultiInsert(r)
+	}
 	if h.Rmid != RmgrHeap {
 		return nil
 	}
@@ -263,6 +266,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		// (HEAP_INSERT_NO_LOGICAL — a table rewrite) is not a change.
 		// M0149-0061l.
 		if xlogHeapInsertFlags(r.XLog.MainData)&xlhInsertContainsNewTuple == 0 {
+			d.noteTransaction(storage.TransactionID(h.XID), r.EndLSN)
 			return nil
 		}
 		xid := storage.TransactionID(h.XID)
@@ -286,8 +290,14 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		if storage.TransactionID(xmax) == storage.InvalidTransactionID {
 			return nil
 		}
+		if flags&xlhDeleteIsSuper != 0 {
+			// INSERT ... ON CONFLICT takes back the row that it had put in to
+			// see whether there is a conflict: nothing has happened.
+			d.buf.dropInsert(d.topLevel(storage.TransactionID(xmax)), block.Rel, block.Block, offnum)
+			return nil
+		}
 		var oldTuple []byte
-		if flags&xlhDeleteContainsOldTuple != 0 && len(r.XLog.MainData) > sizeOfXLogHeapDeleteData {
+		if flags&(xlhDeleteContainsOldTuple|xlhDeleteContainsOldKey) != 0 && len(r.XLog.MainData) > sizeOfXLogHeapDeleteData {
 			oldTuple, err = reconstructMarshaledTupleFromHeader(r.XLog.MainData[sizeOfXLogHeapDeleteData:])
 			if err != nil {
 				return err
@@ -301,10 +311,16 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 			LineSlot: offnum,
 			OldTuple: oldTuple,
 		})
-	case xlogHeapHotUpdate:
+	case xlogHeapHotUpdate, xlogHeapUpdate:
 		_, oldOffnum, _, flags, _, newOffnum, err := decodeXLogHeapUpdateMainData(r.XLog.MainData)
 		if err != nil {
 			return err
+		}
+		// DecodeUpdate: a record without the new tuple (its page image took
+		// the tuple's place) was not logically logged.
+		if flags&xlhUpdateContainsNewTuple == 0 {
+			d.noteTransaction(storage.TransactionID(h.XID), r.EndLSN)
+			return nil
 		}
 		xid := storage.TransactionID(h.XID)
 		tuple, err := decodeXLogHeapInsertTuple(block, xid, newOffnum)
@@ -330,6 +346,39 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 			LineSlot: oldOffnum,
 			NewTuple: tuple,
 			OldTuple: oldTuple,
+		})
+	}
+	return nil
+}
+
+// applyMultiInsert is DecodeMultiInsert: PostgreSQL's COPY has the rows of a page
+// in one record.
+func (d *Decoder) applyMultiInsert(r Record) error {
+	xid := storage.TransactionID(r.XLog.Header.XID)
+	block, ok := xlogBlockRefByID(r.XLog, 0)
+	if !ok {
+		return nil
+	}
+	flags, offsets, err := decodeXLogHeapMultiInsertMainData(r.XLog.MainData, r.XLog.Header.Info&xlogHeapInit != 0)
+	if err != nil {
+		return err
+	}
+	if flags&xlhInsertContainsNewTuple == 0 {
+		d.noteTransaction(xid, r.EndLSN)
+		return nil
+	}
+	tuples, err := decodeXLogMultiInsertTuples(block.Data, len(offsets))
+	if err != nil {
+		return err
+	}
+	for i, offnum := range offsets {
+		d.ApplyChange(xid, Change{
+			Kind:     ChangeInsert,
+			LSN:      r.EndLSN,
+			Rel:      block.Rel,
+			Block:    block.Block,
+			LineSlot: offnum,
+			NewTuple: buildTupleFromXLogHeapHeader(tuples[i].header, tuples[i].data, xid, block.Block, offnum),
 		})
 	}
 	return nil

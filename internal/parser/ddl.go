@@ -6156,11 +6156,11 @@ func (p *parser) parseDrop() (Stmt, error) {
 		var roles []string
 		for {
 			tok := p.cur()
-			if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
+			if tok.Kind != TokenIdent && tok.Kind != TokenKeyword && tok.Kind != TokenQuotedIdent {
 				return nil, p.errAtCur("expected role name")
 			}
 			p.advance()
-			roles = append(roles, strings.ToLower(tok.Value))
+			roles = append(roles, tok.Value)
 			if !p.acceptSymbol(",") {
 				break
 			}

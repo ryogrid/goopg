@@ -175,24 +175,6 @@ func truncateForeign(ctx *Context, entries []*truncateTableEntry, cascade, resta
 	return nil
 }
 
-// checkForeignTrigger holds CreateTriggerFiringOn's rules for foreign tables.
-func checkForeignTrigger(tbl *catalog.Table, timing catalog.TriggerTiming, isConstraint, transitionTables bool) error {
-	detail := ""
-	switch {
-	case tbl.ForeignServerName == "":
-		return nil
-	case timing == catalog.TriggerInsteadOf:
-		detail = "Foreign tables cannot have INSTEAD OF triggers."
-	case isConstraint:
-		detail = "Foreign tables cannot have constraint triggers."
-	case transitionTables:
-		detail = "Triggers on foreign tables cannot have transition tables."
-	default:
-		return nil
-	}
-	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is a foreign table", tbl.Name), Detail: detail}
-}
-
 // foreignPartitionIndexError refuses a foreign partition of a partitioned
 // table that has a unique index (DefineRelation, AttachPartitionEnsureIndexes).
 func (o *ddlOp) foreignPartitionIndexError(parent *catalog.Table, attached string) error {
@@ -254,7 +236,12 @@ func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) er
 				Detail:  "The new partition may contain only the columns present in parent."}
 		}
 	}
-	// MergeAttributesIntoExisting
+	return checkMergedColumns(cat, parent, child)
+}
+
+// checkMergedColumns holds MergeAttributesIntoExisting's checks of the columns
+// of a table that becomes a child or a partition of parent.
+func checkMergedColumns(cat catalog.Catalog, parent, child *catalog.Table) error {
 	for _, p := range parent.Columns {
 		if p.Dropped {
 			continue
@@ -273,6 +260,31 @@ func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) er
 		}
 		if differs("attcollation") {
 			return &ExecError{Code: "42P21", Message: fmt.Sprintf("child table \"%s\" has different collation for column \"%s\"", child.Name, p.Name)}
+		}
+		c := &child.Columns[i]
+		named := func(t *catalog.Table) bool {
+			return slices.ContainsFunc(t.NotNullConstraints, func(n catalog.NamedNotNullConstraint) bool {
+				return strings.EqualFold(n.ColName, p.Name) && !(t == parent && n.NoInherit)
+			})
+		}
+		if named(parent) && !c.NotNull && !named(child) {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" in child table \"%s\" must be marked NOT NULL", p.Name, child.Name)}
+		}
+		if p.GeneratedAlways && !c.GeneratedAlways {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" in child table must be a generated column", p.Name)}
+		}
+		if c.GeneratedAlways && !p.GeneratedAlways {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" in child table must not be a generated column", p.Name)}
+		}
+		if p.GeneratedAlways && p.GeneratedVirtual != c.GeneratedVirtual {
+			kind := func(virtual bool) string {
+				if virtual {
+					return "VIRTUAL"
+				}
+				return "STORED"
+			}
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" inherits from generated column of different kind", p.Name),
+				Detail: fmt.Sprintf("Parent column is %s, child column is %s.", kind(p.GeneratedVirtual), kind(c.GeneratedVirtual))}
 		}
 	}
 	return nil
@@ -343,6 +355,52 @@ func checkForeignReferenced(ctx *Context, ref parser.ObjectName) error {
 	for _, t := range refs {
 		if t.ForeignServerName != "" {
 			return &ExecError{Code: "42809", Message: fmt.Sprintf("referenced relation \"%s\" is not a table", t.Name)}
+		}
+	}
+	return nil
+}
+
+// checkReferencedPersistence is the check of ATAddForeignKeyConstraint on the
+// persistence of the two tables.
+func checkReferencedPersistence(temp, unlogged bool, ref *catalog.Table) error {
+	msg := ""
+	switch {
+	case temp:
+		if !ref.Temp {
+			msg = "constraints on temporary tables may reference only temporary tables"
+		}
+	case unlogged:
+		if ref.Temp {
+			msg = "constraints on unlogged tables may reference only permanent or unlogged tables"
+		}
+	case ref.Temp || ref.Unlogged:
+		msg = "constraints on permanent tables may reference only permanent tables"
+	}
+	if msg == "" {
+		return nil
+	}
+	return &ExecError{Code: "42P16", Message: msg}
+}
+
+// checkCreateReferences is checkReferencedPersistence for a table to be made.
+func (o *ddlOp) checkCreateReferences(s *parser.CreateTableStmt) error {
+	refs := []parser.ObjectName{}
+	for _, c := range s.Columns {
+		if c.RefTable.Name != "" {
+			refs = append(refs, c.RefTable)
+		}
+	}
+	for _, fk := range s.TableForeignKeys {
+		refs = append(refs, fk.RefTable)
+	}
+	for _, ref := range refs {
+		if s.Temporary && ref.Name == s.Name.Name && (ref.Schema == "" || o.isOwnTempSchema(ref.Schema)) {
+			continue // the table itself
+		}
+		if tbl, ok := lookupTableOnSearchPath(o.ctx, ref, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
+			if err := checkReferencedPersistence(s.Temporary, s.Unlogged, tbl); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

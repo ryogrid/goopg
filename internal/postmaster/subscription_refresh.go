@@ -183,7 +183,14 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 // pg_subscription_rel row of rels (upstream's tablesync workers), logs each
 // failed rel as an ERROR, and promotes the completed ones to READY. It
 // returns the manager-level errors and whether any rel failed.
+//
+// A copy whose table is locked counts as failed, without an error in the log, and
+// is tried again later (waitForTableSyncLock). PG's worker waits, but nobody
+// waits for that worker: here the statement does, whose own transaction can have
+// the table locked, and so do the changes of the other tables, while the apply
+// worker is held.
 func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs []string, rels map[uint32]*refreshRel) ([]string, bool) {
+	var proc *executor.ApplyProc // of the copy that runs; there is one at a time
 	subName := "" // for log messages
 	if sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok {
 		subName = sub.Name
@@ -209,10 +216,16 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 			}
 			return &replication.ConnPair{Reader: pc.Reader, Writer: pc.Writer, Close: pc.Close}, nil
 		},
-		OpenWriter: s.refreshOpenWriter(subOID, rels),
+		OpenWriter: s.refreshOpenWriter(subOID, rels, &proc),
 		// The table sync worker's pg_stat_subscription row. M0149-0081a.
 		OpenStat: func(_ context.Context, relOID uint32) (*replication.StatPair, error) {
-			return s.applyLauncher.OpenTableSyncStat(subOID, relOID), nil
+			sub := catalog.Subscription{OID: subOID}
+			if cur, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok {
+				sub = *cur
+			}
+			var stat *replication.StatPair
+			proc, stat = s.applyLauncher.OpenTableSyncStat(sub, relOID)
+			return stat, nil
 		},
 	})
 	var syncErrs []string
@@ -225,8 +238,10 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 	// missing replicated columns"), leaving the rel's row at 'i' / 'd'
 	// for a retry. goopg's sync is synchronous, so it logs the same
 	// ERROR here and leaves the row for the next refresh. M0149-0044b.
+	errored := false
 	for _, r := range results {
-		if r.Err != nil {
+		if r.Err != nil && !errors.Is(r.Err, errTableSyncBusy) {
+			errored = true
 			// start_table_sync's PG_CATCH. M0149-0082a.
 			executor.ReportSubscriptionError(s.cfg.PubSub, subOID, false)
 			s.cfg.Logger.Error(tableSyncErrorMessage(r.Err), "subscription", subName, "relation", r.Relname)
@@ -268,7 +283,7 @@ func (s *Server) runSubscriptionTableSyncs(subOID uint32, conninfo string, pubs 
 	if _, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); !ok && len(orphans) > 0 {
 		_, _ = s.applyLauncher.DropPublisherSyncSlots(conninfo, orphans)
 	}
-	if failed {
+	if errored {
 		// The tablesync worker's PG_CATCH (tablesync.c start_table_sync):
 		// with disable_on_error the failure disables the subscription; the
 		// retry timer then finds it disabled and stops. M0149-0071a.
@@ -296,28 +311,26 @@ func (s *Server) subscriptionBinary(subOID uint32) bool {
 // tablesync workers commit one transaction per table) plus a
 // CopyFromExecutor bound to the local rel with every column in order
 // (the publisher's COPY stream is the full table).
-func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel) func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
+func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel, proc **executor.ApplyProc) func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
 	return func(ctx context.Context, relOID uint32, remoteCols []string) (*replication.WriterPair, error) {
 		rr, ok := rels[relOID]
 		if !ok {
 			return nil, fmt.Errorf("subscription refresh: relation %d is not a fetched published table", relOID)
 		}
-		tbl := rr.tbl
-		// copy_table: COPY local_table (remote columns) FROM the
-		// publisher's stream, so the subscriber's extra columns take their
-		// defaults; a replicated column missing locally is
-		// logicalrep_report_missing_attrs' error. M0149-0044a.
-		colIdx, err := copyColumnIndex(tbl, remoteCols)
-		if err != nil {
-			return nil, err
+		claim := [2]uint32{subOID, relOID}
+		if _, busy := s.tableSyncs.LoadOrStore(claim, true); busy {
+			return nil, errTableSyncBusy
 		}
-		if s.subscriptionBinary(subOID) {
-			cols := make([]catalog.Column, len(colIdx))
-			for i, j := range colIdx {
-				cols[i] = tbl.Columns[j]
+		opened := false
+		defer func() {
+			if !opened {
+				s.tableSyncs.Delete(claim)
 			}
-			if err := executor.BinaryInputUnavailable(s.cfg.Catalog, cols, rr.dbOid); err != nil {
-				return nil, err
+		}()
+		p := *proc
+		releaseLocks := func() {
+			if p != nil {
+				executor.ReleaseTableLocks(p.LockID)
 			}
 		}
 		tx, err := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
@@ -329,30 +342,50 @@ func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel) f
 			_ = s.cfg.TxnMgr.Rollback(tx)
 			return nil, err
 		}
-		ectx := executor.NewContext()
+		ectx := s.newExecContext()
 		ectx.Ctx = ctx
-		ectx.Pool = s.cfg.Pool
-		ectx.Catalog = s.cfg.Catalog
-		ectx.TxnMgr = s.cfg.TxnMgr
-		ectx.MultiXact = s.cfg.MultiXact
-		ectx.FSM = s.cfg.FSM
-		ectx.VM = s.cfg.VM
-		ectx.WAL = s.cfg.WAL
 		ectx.Tx = tx
 		ectx.Snap = snap
 		ectx.CurrentDatabaseOid = rr.dbOid
-		// As InitializeLogRepWorker: no foreign key checks, and only the
-		// triggers for replicas.
-		ectx.GetSetting = func(name string) (string, bool) {
-			if strings.EqualFold(name, "session_replication_role") {
-				return "replica", true
+		// session_replication_role = replica comes with p: no foreign key checks,
+		// and only the triggers for replicas.
+		p.Bind(ectx)
+		fail := func(err error) (*replication.WriterPair, error) {
+			_ = s.cfg.TxnMgr.Rollback(ectx.Tx)
+			releaseLocks()
+			return nil, err
+		}
+		// LogicalRepSyncTableStart: the lock comes first, and stays until the
+		// copy has been committed. The table can have changed until then.
+		tbl, busy, err := executor.LockTableSyncTarget(ectx, relOID, rr.dbOid, 0)
+		if err != nil {
+			return fail(err)
+		}
+		if sr, ok := s.cfg.PubSub.LookupSubscriptionRel(subOID, relOID); busy || !ok ||
+			sr.State == catalog.SubRelStateReady || sr.State == catalog.SubRelStateSyncDone {
+			return fail(errTableSyncBusy)
+		}
+		// copy_table: COPY local_table (remote columns) FROM the
+		// publisher's stream, so the subscriber's extra columns take their
+		// defaults; a replicated column missing locally is
+		// logicalrep_report_missing_attrs' error. M0149-0044a.
+		colIdx, err := copyColumnIndex(tbl, remoteCols)
+		if err != nil {
+			return fail(err)
+		}
+		if s.subscriptionBinary(subOID) {
+			cols := make([]catalog.Column, len(colIdx))
+			for i, j := range colIdx {
+				cols[i] = tbl.Columns[j]
 			}
-			return "", false
+			if err := executor.BinaryInputUnavailable(s.cfg.Catalog, cols, rr.dbOid); err != nil {
+				return fail(err)
+			}
 		}
 		// The copy commits under the table sync's replication origin
 		// (replorigin_session_setup before copy_table), so its rows'
 		// commit timestamps carry it. M0149-0071b.
-		s.cfg.TxnMgr.SetTxnOrigin(tx, executor.TableSyncOrigin())
+		s.cfg.TxnMgr.SetTxnOrigin(ectx.Tx, executor.TableSyncOrigin())
 		from, err := executor.NewCopyFromExecutor(ectx, &optimizer.Copy{
 			Direction:   optimizer.CopyFrom,
 			Table:       tbl,
@@ -360,23 +393,33 @@ func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel) f
 			Endpoint:    optimizer.CopyEndpointStdin,
 		})
 		if err != nil {
-			_ = s.cfg.TxnMgr.Rollback(tx)
-			return nil, err
+			return fail(err)
+		}
+		opened = true
+		end := func(fn func() error) error {
+			defer s.tableSyncs.Delete(claim)
+			defer releaseLocks()
+			return fn()
 		}
 		return &replication.WriterPair{
 			Writer: from,
 			Close: func() error {
-				ferr := from.Finish()
-				if ferr != nil {
-					_ = s.cfg.TxnMgr.Rollback(tx)
-					return ferr
-				}
-				return ectx.CommitTransaction(tx)
+				return end(func() error {
+					if ferr := from.Finish(); ferr != nil {
+						_ = s.cfg.TxnMgr.Rollback(ectx.Tx)
+						return ferr
+					}
+					return ectx.CommitTransaction(ectx.Tx)
+				})
 			},
-			Abort: func() { _ = s.cfg.TxnMgr.Rollback(tx) },
+			Abort: func() { _ = end(func() error { return s.cfg.TxnMgr.Rollback(ectx.Tx) }) },
 		}, nil
 	}
 }
+
+// errTableSyncBusy ends a table copy that did not get its table's lock at once,
+// or that another copy makes unnecessary. It is tried again without a message.
+var errTableSyncBusy = errors.New("the table is locked, or another copy of it runs")
 
 // refreshRel is one resolved published relation: the local table,
 // the publisher-side qualified COPY name, and the database it lives in.
@@ -476,14 +519,7 @@ func (s *Server) journalSubscriptionRel(sub catalog.Subscription, sr catalog.Sub
 		_ = s.cfg.TxnMgr.Rollback(tx)
 		return
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
-	ectx.FSM = s.cfg.FSM
-	ectx.VM = s.cfg.VM
-	ectx.WAL = s.cfg.WAL
+	ectx := s.newExecContext()
 	ectx.Tx = tx
 	ectx.Snap = snap
 	ectx.CurrentDatabaseOid = sub.DBOid

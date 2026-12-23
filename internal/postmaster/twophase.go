@@ -95,6 +95,10 @@ func (p *preparedXactStore) putRecovered(r initdb.RecoveredPrepared) {
 // server started — a standby's promotion (RecoverPreparedTransactions).
 func (s *Server) AddRecoveredPrepared(list []initdb.RecoveredPrepared) {
 	for _, rp := range list {
+		if len(rp.Locks) > 0 {
+			rp.LockID = s.newLockID()
+			executor.RecoverRelationLocks(rp.LockID, rp.Locks)
+		}
 		s.preparedXacts.putRecovered(rp)
 	}
 }
@@ -321,7 +325,7 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 	if ctx != nil {
 		db = ctx.CurrentDatabaseOid
 	}
-	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.actingRole()))
+	_, end, err := s.writePrepareRecord(tx, gid, db, s.resolveActingRoleOID(connTx.actingRole()), connTx.LockBackendID)
 	if err != nil {
 		return err
 	}
@@ -338,7 +342,7 @@ func (s *Server) logPrepare(ctx *executor.Context, connTx *connTxState, tx trans
 // its two-phase state is written as an XLOG_XACT_PREPARE record and flushed,
 // and the manager registers it as prepared. It returns the xid and the
 // record's end.
-func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owner uint32) (storage.TransactionID, uint64, error) {
+func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owner uint32, lockID lmgr.BackendID) (storage.TransactionID, uint64, error) {
 	xid, err := s.cfg.TxnMgr.AssignXID(tx)
 	if err != nil {
 		return 0, 0, fmt.Errorf("PREPARE TRANSACTION: assign xid: %w", err)
@@ -356,6 +360,7 @@ func (s *Server) writePrepareRecord(tx transam.Transaction, gid string, db, owne
 		Owner:           owner,
 		GID:             gid,
 		Subxacts:        subxacts,
+		Locks:           executor.HeldRelationLocks(lockID),
 		CommitRels:      s.cfg.TxnMgr.PendingRelDeletes(xid),
 		AbortRels:       s.cfg.TxnMgr.PendingAbortRelDeletes(xid),
 		OriginLSN:       origin.LSN,
@@ -430,6 +435,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 			s.preparedXacts.putRecovered(rp)
 			return s.writeQueryError(w, errcodes.InternalError, ferr.Error())
 		}
+		executor.ReleaseTableLocks(rp.LockID)
 		// FinishPreparedTransaction → SyncRepWaitForLSN: the finish record
 		// waits for the synchronous standbys like any commit (M0149-0016).
 		if ctx != nil && ctx.SyncRep != nil && ctx.WAL != nil &&

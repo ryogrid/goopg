@@ -1088,7 +1088,15 @@ func (d *viewDeparser) exprColumnType(e parser.Expr) string {
 // it, and a relation is visible when the first path schema holding its name
 // is its own schema.
 func relationVisibleFunc(ctx *Context, cat *catalog.InMemory) func(schema, name string) bool {
-	path := searchPathSchemas(ctx)
+	path := slices.Clone(searchPathSchemas(ctx))
+	if own := sessionTempOwner(ctx); own != "" {
+		temp := catalog.TempNamespaceName(own)
+		if i := slices.Index(path, "pg_temp"); i >= 0 {
+			path[i] = temp
+		} else {
+			path = append([]string{temp}, path...)
+		}
+	}
 	if !slices.Contains(path, "pg_catalog") {
 		path = append([]string{"pg_catalog"}, path...)
 	}

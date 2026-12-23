@@ -817,8 +817,7 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 // (mirrors dbcommands.c createdb()'s get_db_info ERRCODE_UNDEFINED_DATABASE
 // check). Beyond that, three shapes are distinguished:
 //
-//   - templateName resolves to catalog.DefaultDBOid ("postgres",
-//     see the dual-mirror note below), or genuinely has zero user content:
+//   - the template has no user content:
 //     returns (0, nil, nil, nil, nil) — "nothing to copy", the caller
 //     proceeds exactly like a plain CREATE DATABASE (unchanged pre-existing
 //     behavior, relied on by TestTryHandleDatabaseDDLCreateEmptyTemplateSucceeds).
@@ -842,23 +841,8 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 //     radius bounded, without also having to invent index-file cloning or
 //     typed-table cloning in the same pass.
 //
-// The emptiness/kind checks are skipped entirely when templateName resolves
-// to catalog.DefaultDBOid: "template1" and "postgres" both alias that one
-// shared oid in goopg's current architecture (the pre-existing postgres/
-// DefaultDBOid dual-mirror, design 0122-0018-per-database-catalog-
-// namespace.md) — a legacy namespace that predates per-database storage
-// isolation and that every fixture and pre-4c code path still writes real
-// user tables into. There is no way to tell "template1's own content" apart
-// from "postgres's own content" at that shared oid, so any check there would
-// misfire on every server that has ever created a table (the overwhelmingly
-// common case) — skip it and keep the exact pre-existing behavior (silently
-// produce an empty new database) there, same as before this loop. Only a
-// template that resolves to its OWN distinct, CreateDatabase-allocated dbOid
-// (any other registered database, or template0's fixed, never-aliased oid 4)
-// gets the new checks, since only there are they reliable/meaningful
-// questions. A catalog that doesn't expose databaseTemplateRegistry (some
-// test/embedded paths) skips every check, matching every other soft-typed-
-// interface fallback in this file.
+// A catalog that doesn't expose databaseTemplateRegistry (some test/embedded
+// paths) skips every check.
 func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint32, tables []*catalog.Table, sequences []executor.SeqInfo, views []*catalog.Table, matViews []*catalog.Table, err error) {
 	tmpl, ok := s.cfg.Catalog.(databaseTemplateRegistry)
 	if !ok {
@@ -879,9 +863,6 @@ func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint
 			msg:  fmt.Sprintf("cannot use invalid database \"%s\" as template", templateName),
 			hint: "Use DROP DATABASE to drop invalid databases.",
 		}
-	}
-	if oid == catalog.DefaultDBOid {
-		return 0, nil, nil, nil, nil, nil
 	}
 	// Indexes on plain user tables are copied with their tables
 	// (copyTemplateTables, M0149-0029a). An index on anything else — a
@@ -1237,6 +1218,10 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for table %q: %w", srcTbl.Name, err)
 		}
+		if err := s.copyTemplateToast(oldRel, newRel); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("copying the TOAST data of table %q: %w", srcTbl.Name, err)
+		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("syncing catalog heap for table %q: %w", srcTbl.Name, err)
@@ -1480,6 +1465,10 @@ func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for materialized view %q: %w", srcMV.Name, err)
 		}
+		if err := s.copyTemplateToast(oldRel, newRel); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("copying the TOAST data of materialized view %q: %w", srcMV.Name, err)
+		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("syncing catalog heap for materialized view %q: %w", srcMV.Name, err)
@@ -1626,9 +1615,7 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 		// own nil-Pool fallback.
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = newOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		// pg_attribute isn't registered as a real heap-backed table in this
@@ -1651,10 +1638,8 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 	if err != nil {
 		return fmt.Errorf("snapshot for catalog-heap sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := fn(ectx); err != nil {
 		return err
 	}
@@ -1700,9 +1685,7 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = catalog.DefaultDBOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
@@ -1721,10 +1704,8 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if err != nil {
 		return fmt.Errorf("snapshot for pg_database sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := fn(ectx); err != nil {
 		return err
 	}
@@ -1746,9 +1727,7 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = catalog.DefaultDBOid // resolve pg_attribute for the heap-sync guard
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
@@ -1767,10 +1746,8 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if err != nil {
 		return fmt.Errorf("snapshot for pg_db_role_setting sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := executor.SyncDbRoleSettingRow(ectx, setDatabase, setRole, entries); err != nil {
 		return err
 	}
@@ -1881,6 +1858,9 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			return true, "", err
 		}
 		if err := s.checkCopyDatabase(templateName, actingRole); err != nil {
+			return true, "", err
+		}
+		if err := s.checkTemplateObjects(templateName); err != nil {
 			return true, "", err
 		}
 		// M0122-0008: validate ENCODING option before creating the
@@ -2064,9 +2044,8 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// SCHEMA writes them — before the relation copy, whose tables may
 		// live in those schemas. M0119-0006.
 		//
-		// srcOid 0 is a template without user objects, or postgres, whose
-		// other objects are not copied (resolveCreateDatabaseTemplate).
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && (srcOid != 0 || templateName == "postgres") {
+		// srcOid 0 is a template without user objects.
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && srcOid != 0 {
 			for _, schema := range im.CopyUserSchemas(srcOid, oid) {
 				if s.cfg.Pool == nil {
 					continue

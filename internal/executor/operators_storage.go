@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -146,6 +145,8 @@ func wfgReaches(from, to storage.TransactionID) bool {
 		seen[cur] = true
 		if next, ok := waitForGraph[cur]; ok {
 			todo = append(todo, next)
+		} else if blockers, ok := relLockWaits[cur]; ok {
+			todo = append(todo, blockers()...)
 		} else if resolve, ok := tupleLockWaits[cur]; ok {
 			todo = append(todo, resolve()...)
 		} else if resolve, ok := wfgPseudo[cur]; ok {
@@ -316,6 +317,7 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 		return false, nil
 	}
 	if ctx.Tx.XID != storage.InvalidTransactionID {
+		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, blockingXID) {
 			// We are the deadlock victim. Flag the statement so the wire
 			// dispatch layer aborts this transaction's XID in place on the
@@ -2115,8 +2117,8 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			if needsXminHintBit {
 				o.pinned.Lock()
 				storage.SetXminHintBit(o.activePage, o.curSlot-1, true)
-				o.pinned.Unlock()
 				o.ctx.Pool.MarkDirtyHintBit(o.pinned)
+				o.pinned.Unlock()
 			}
 			// M0092-0007: stack-aliased slot reused across
 			// Next() calls; matches the M0092-0002 contract
@@ -2596,7 +2598,7 @@ func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
 
 // storedForeign takes a row that was routed to foreign table leaf.
 func (o *insertOp) storedForeign(leaf *catalog.Table) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
 		o.retTID, o.hasRetTID = tid, has
 		return o.appendInsertRetRow(row)
 	})
@@ -2933,7 +2935,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// runs, mirroring upstream ExecInitStoredGenerated/ExecComputeStoredGenerated
 		// ordering. The same helper rung 13 uses on the apply path applies
 		// here: missing[i]=true for every column NOT in plan.ColumnIndex.
-		if err := fillMissingDefaults(o.ctx, cols, row, insertMissing); err != nil {
+		if err := fillMissingDefaults(o.ctx, o.plan.Table, row, insertMissing); err != nil {
 			return nil, err
 		}
 
@@ -2967,6 +2969,19 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		}
 		if err := applyDefaultNumericTypmods(cols, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {
 			return nil, err
+		}
+		if o.plan.Table.View != nil {
+			newRow, ok, err := insteadOfTriggers(o.ctx, o.plan.Table, "insert", nil, row, o.plan.ViewCheckQual, o.plan.ViewCheckNames)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				o.rowsAffected++
+				if err := o.appendInsertRetRow(newRow); err != nil {
+					return nil, err
+				}
+			}
+			continue
 		}
 
 		if o.route != nil {
@@ -3032,8 +3047,8 @@ func (o *insertOp) Next() (TupleSlot, error) {
 
 		// WITH CHECK OPTION of the view that the INSERT named.
 		if o.plan.ViewCheckQual != nil && !isPartitioned {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
-				return nil, err
+			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+				return nil, withFailingRow(o.ctx, err, cols, row)
 			}
 		}
 
@@ -3090,8 +3105,8 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			}
 			row = remapRowForPartition(partTable.Columns, cols, partRow)
 			if o.plan.ViewCheckQual != nil {
-				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
-					return nil, err
+				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+					return nil, withFailingRow(o.ctx, err, cols, row)
 				}
 			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
@@ -3582,32 +3597,40 @@ func extractScan(child optimizer.Node) (seq *optimizer.SeqScan, pred optimizer.E
 		// but also return the IndexScan so the caller can use
 		// the B-tree directly.
 		scan := &optimizer.SeqScan{Table: c.Table}
-		return scan, indexScanPredicate(c), c, nil
+		pred, err := indexScanCondition(c)
+		return scan, pred, c, err
 	case *optimizer.Filter:
 		switch inner := c.Child.(type) {
 		case *optimizer.SeqScan:
 			return inner, c.Predicate, nil, nil
 		case *optimizer.IndexScan:
 			scan := &optimizer.SeqScan{Table: inner.Table}
-			idxPred := indexScanPredicate(inner)
-			var combined optimizer.Expr
-			if idxPred == nil {
-				// No synthesised predicate (e.g. catalog-inconsistency
-				// fallback) — the Filter predicate alone is the full
-				// condition.
-				combined = c.Predicate
-			} else {
-				combined = &optimizer.BinaryOp{
-					Op:    parser.OpAnd,
-					Left:  c.Predicate,
-					Right: idxPred,
-				}
+			idxPred, err := indexScanCondition(inner)
+			if err != nil {
+				return nil, nil, nil, err
 			}
-			return scan, combined, inner, nil
+			if idxPred == nil {
+				return scan, c.Predicate, inner, nil
+			}
+			return scan, &optimizer.BinaryOp{
+				Op:    parser.OpAnd,
+				Left:  c.Predicate,
+				Right: idxPred,
+			}, inner, nil
 		}
 		return nil, nil, nil, &ExecError{Code: "XX000", Pos: c.Pos(), Message: "Update/Delete: Filter child is not SeqScan or IndexScan"}
 	}
 	return nil, nil, nil, &ExecError{Code: "XX000", Pos: child.Pos(), Message: "Update/Delete: unsupported child plan"}
+}
+
+// indexScanCondition is indexScanPredicate for a change, which must not go on
+// without the condition: it would change every row.
+func indexScanCondition(ix *optimizer.IndexScan) (optimizer.Expr, error) {
+	pred := indexScanPredicate(ix)
+	if pred == nil && (ix.Key != nil || len(ix.Keys) > 0 || len(ix.SAOPKeys) > 0 || ix.LowKey != nil || ix.HighKey != nil) {
+		return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("index \"%s\" does not match the columns of its scan", ix.Index.Name)}
+	}
+	return pred, nil
 }
 
 // indexScanColumnRef resolves the given index-column name against the
@@ -3953,10 +3976,8 @@ func markHeapHotUpdateDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
-	// MarkDirtyLogicalChange — see markHeapInsertDirty for the
-	// rationale.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logHot(rel, blk, oldLineSlot, newLineSlot, xmax, tupleBytes, oldTuple)
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logHot(rel, blk, oldLineSlot, newLineSlot, xmax, tupleBytes, oldTuple, image)
 	})
 }
 
@@ -4205,6 +4226,9 @@ func stampUpdaterXmaxNonHOT(ctx *Context, page storage.Page, slot uint16, hdr st
 	}
 	if ok {
 		if cerr := storage.PageSetHeapTupleXmaxMulti(page, slot, storage.TransactionID(multi), im, im2); cerr != nil {
+			return cerr
+		}
+		if cerr := storage.PageClearHeapTupleHotUpdated(page, slot); cerr != nil {
 			return cerr
 		}
 		// M0129-S8.3: stamp the deleting command id (cmax) on the old
@@ -4587,6 +4611,9 @@ type updateOp struct {
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
+	if p.Table.View != nil {
+		return &updateOp{plan: p}, nil
+	}
 	scan, pred, idxScan, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
@@ -4690,7 +4717,7 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 
 // storedForeign takes a row that was moved to foreign table leaf.
 func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
 		o.retTID, o.hasRetTID = tid, has
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
@@ -5024,6 +5051,9 @@ type deleteOp struct {
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
+	if p.Table.View != nil {
+		return &deleteOp{plan: p}, nil
+	}
 	scan, pred, idxScan, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
@@ -5065,7 +5095,7 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 		// the generic heap scan against the virtual catalog.
 		return true, nil
 	}
-	tbl, found := im.LookupTableByOID(oid)
+	tbl, found := im.LookupTableByOID(oid, ctxSeqDBOid(o.ctx))
 	if !found || tbl == nil {
 		return true, nil // already gone → 0 rows affected
 	}
@@ -5116,7 +5146,7 @@ func (o *deleteOp) pgClassDeleteTargetOID() (uint32, bool) {
 		}
 	case "relname":
 		if name := d.StringValue(); name != "" {
-			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil {
+			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, ctxSeqDBOid(o.ctx)); ok && tbl != nil {
 				return tbl.OID, true
 			}
 		}
@@ -7470,8 +7500,8 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		if logUpdate == nil {
 			ctx.Pool.MarkDirty(oldSlotBuf)
 		} else {
-			derr = ctx.Pool.MarkDirtyLogicalChange(oldSlotBuf, func() (storage.LSN, error) {
-				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false)
+			derr = ctx.Pool.MarkDirtyChangeRecordImage(oldSlotBuf, func(image storage.Page) (storage.LSN, error) {
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false, image)
 			})
 		}
 		if ctx.FSM != nil {
@@ -7585,26 +7615,15 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			return newTID, err
 		}
 		var derr error
-		var recLSN storage.LSN
 		if logUpdate == nil {
 			ctx.Pool.MarkDirty(newBuf)
-		} else {
-			derr = ctx.Pool.MarkDirtyLogicalChange(newBuf, func() (storage.LSN, error) {
-				lsn, lerr := logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage)
-				recLSN = lsn
-				return lsn, lerr
-			})
-		}
-		// The OLD page was mutated too (PageStampUpdatedOldTuple above) and is
-		// described by the SAME record — so it must carry that record's LSN,
-		// not just a dirty bit. A plain MarkDirty here left pd_lsn stale
-		// whenever the page had already been imaged this checkpoint epoch,
-		// which both breaks WAL-before-data for the xmax stamp and makes a
-		// replaying PG re-apply the record over the page (M0131-S26).
-		if recLSN != 0 {
-			ctx.Pool.MarkDirtyCoveredByRecordLocked(oldBuf, recLSN)
-		} else {
 			ctx.Pool.MarkDirty(oldBuf)
+		} else {
+			// One record describes both pages (log_heap_update: block 0 the
+			// new version's, block 1 the old one's).
+			derr = ctx.Pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage, images...)
+			}, storage.ChangeBlock{Slot: newBuf, WillInit: initPage}, storage.ChangeBlock{Slot: oldBuf})
 		}
 		if ctx.FSM != nil {
 			ctx.FSM.RecordFreeSpaceForPage(rel, newBlk, newBuf.Page())
@@ -7623,7 +7642,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 }
 
 // markHeapInsertDirty centralises the choice between
-// MarkDirtyChangeRecord (when a heap-insert WAL hook is wired)
+// the change record (when a heap-insert WAL hook is wired)
 // and the conservative fallback MarkDirty (when none is). The
 // caller must hold slot.Lock; the change-record path also reads
 // the page bytes inline, which is safe under exclusive content
@@ -7641,16 +7660,15 @@ func markHeapInsertDirty(
 	// this is the single choke point every fresh-insert path funnels through.
 	// Both the stored page AND tupleBytes are stamped: goopg's native
 	// RecordKindHeapInsert carries the whole tuple verbatim, so redo must
-	// reconstruct the same self-pointing t_ctid (and the FPI captured below by
-	// MarkDirtyLogicalChange must see it too). isChainTailCTID treats a
+	// reconstruct the same self-pointing t_ctid (and the page image attached
+	// below must have it too). isChainTailCTID treats a
 	// self-pointing t_ctid identically to the old sentinel. Caller holds slot.Lock.
 	self := storage.ItemPointer{Block: blk, Offset: lineSlot}
 	if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, self); err != nil {
 		return err
 	}
 	if len(tupleBytes) >= 18 {
-		binary.LittleEndian.PutUint32(tupleBytes[12:16], uint32(blk))
-		binary.LittleEndian.PutUint16(tupleBytes[16:18], lineSlot)
+		storage.PutItemPointer(tupleBytes[12:18], self)
 	}
 
 	if logHeap == nil {
@@ -7667,14 +7685,14 @@ func markHeapInsertDirty(
 	if cnt, cerr := storage.PageLinePointerCount(slot.Page()); cerr == nil && cnt == 1 {
 		initPage = true
 	}
-	// MarkDirtyLogicalChange (not MarkDirtyChangeRecord): the logical
-	// HeapInsert record MUST always be emitted so the M0008 logical
-	// decoder sees the per-row change. MarkDirtyChangeRecord would
-	// suppress the logical record on first-dirty-in-epoch in favour
-	// of a bare PageImage — fine for redo, fatal for logical
-	// replication. See docs/design/0103-0018-heap-fpi-and-logical-record-coexistence.md.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logHeap(rel, blk, lineSlot, tupleBytes, initPage)
+	if initPage {
+		// Redo builds the page from the record (REGBUF_WILL_INIT): no image.
+		return pool.MarkDirtyWillInitRecord(slot, func() (storage.LSN, error) {
+			return logHeap(rel, blk, lineSlot, tupleBytes, true)
+		})
+	}
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logHeap(rel, blk, lineSlot, tupleBytes, false, image)
 	})
 }
 
@@ -7682,8 +7700,8 @@ func markHeapInsertDirty(
 // stamp paths (UPDATE old image + DELETE). oldTuple carries the
 // pre-delete heap-tuple bytes for logical replication; pass nil
 // when not needed (DDL, UPSERT). When the pool has a LogHeapDelete
-// hook configured, subsequent dirties of the same page in an epoch
-// emit a logical record instead of a full FPI.
+// hook configured, it emits the change record, with the page's image
+// when one is due.
 func markHeapDeleteDirty(
 	pool *storage.Pool, slot *storage.Slot,
 	rel storage.RelFileNode, blk storage.BlockNumber,
@@ -7695,10 +7713,8 @@ func markHeapDeleteDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
-	// MarkDirtyLogicalChange — see markHeapInsertDirty for the
-	// rationale.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logDel(rel, blk, lineSlot, xmax, oldTuple)
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logDel(rel, blk, lineSlot, xmax, oldTuple, image)
 	})
 }
 

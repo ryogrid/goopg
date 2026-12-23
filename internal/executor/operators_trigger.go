@@ -103,15 +103,15 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 		if !ok {
 			continue
 		}
-		if timingLow == "before" {
+		if timingLow != "after" {
 			if retRow == nil {
 				return nil, false, nil // RETURN NULL suppresses the row
 			}
-			// BEFORE INSERT/UPDATE: use the returned row.
+			// INSERT/UPDATE: use the returned row.
 			if eventLow == "insert" || eventLow == "update" {
 				newRow = retRow
 			}
-			// BEFORE DELETE: if trigger returned OLD (non-nil), proceed.
+			// DELETE: if trigger returned OLD (non-nil), proceed.
 		}
 	}
 	return newRow, true, nil
@@ -320,6 +320,10 @@ func triggerMatchesEvent(trig *catalog.Trigger, timing, event string) bool {
 		}
 	case "after":
 		if trig.Timing != catalog.TriggerAfter {
+			return false
+		}
+	case "instead of":
+		if trig.Timing != catalog.TriggerInsteadOf {
 			return false
 		}
 	default:

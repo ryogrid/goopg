@@ -242,8 +242,8 @@ func (s *lockState) grantedExcept(b BackendID) Mask {
 // canGrantImmediately reports whether a request for mode `m` by backend
 // `b` can be satisfied without blocking. It captures two upstream cases:
 //
-//  1. No conflict with other backends' holdings and no waiter queued —
-//     the plain immediate grant in LockAcquireExtended (lock.c).
+//  1. No conflict with other backends' holdings nor with the request of a
+//     waiter — the plain immediate grant in LockAcquireExtended (lock.c).
 //  2. `b` already holds a lock on the tag and would be inserted ahead of
 //     a waiter whose requested mode conflicts with what `b` holds, and
 //     the new request conflicts neither with the requests ahead of that
@@ -260,7 +260,11 @@ func (s *lockState) grantedExcept(b BackendID) Mask {
 // simply decline and let the normal wait path / deadlock detector run.
 func (s *lockState) canGrantImmediately(b BackendID, m Mode) bool {
 	others := s.grantedExcept(b)
-	if len(s.waiters) == 0 {
+	var waitMask Mask
+	for _, w := range s.waiters {
+		waitMask |= bit(w.Mode)
+	}
+	if !ConflictsWith(m, waitMask) {
 		return !ConflictsWith(m, others)
 	}
 	// Early-grant special case only applies when b already holds a lock
@@ -378,11 +382,11 @@ var ErrLockNotAvailable = errors.New("lockmgr: could not obtain lock immediately
 
 // TryAcquire is the non-blocking variant of Acquire used by SELECT
 // FOR UPDATE NOWAIT (M0021-0003 follow-up). On grant it returns
-// nil; on contention (or any queued waiter ahead) it returns
+// nil; on contention (or a queued waiter with a conflicting request) it returns
 // ErrLockNotAvailable instead of waiting. The fast path is
 // otherwise byte-identical to Acquire's first branch — same
-// idempotency, same FIFO fairness rule (don't grant past queued
-// waiters even when there's no current holder conflict). Locks
+// idempotency, same FIFO fairness rule (don't grant past a waiter
+// that wants a conflicting mode). Locks
 // granted via TryAcquire are tracked in the same state and
 // released identically by Release / ReleaseAll.
 func (lm *LockManager) TryAcquire(b BackendID, t LockTag, m Mode) error {
@@ -452,8 +456,8 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 		return nil
 	}
 	endStrong := lm.beginStrongLocked(t, st, m)
-	// Grant immediately when there's no conflict and no waiter to fall
-	// in behind, or when this backend already holds a lock here and may
+	// Grant immediately when there's no conflict, also not with a waiter's
+	// request, or when this backend already holds a lock here and may
 	// jump ahead of a conflicting waiter (canGrantImmediately captures
 	// both upstream cases). Otherwise queueing behind waiters preserves
 	// FIFO fairness so a strong waiter doesn't get starved by a stream
@@ -551,8 +555,8 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 // tag t) from the wait queue after the wait was abandoned (ctx cancellation
 // or lock_timeout). It is splice-and-repair: if a racing Release promoted us
 // to holder between the wakeup and our taking lm.mu, the momentarily-set
-// holder bit is dropped and the queue re-pumped so the abandoned grant does
-// not strand the next waiter.
+// holder bit is dropped. Those behind it may have waited only for its request,
+// so the queue is looked at in any case (RemoveFromWaitQueue, CleanUpLock).
 func (lm *LockManager) unparkWaiter(t LockTag, w *Waiter, b BackendID, m Mode) {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
@@ -573,8 +577,8 @@ func (lm *LockManager) unparkWaiter(t LockTag, w *Waiter, b BackendID, m Mode) {
 		}
 		st.recomputeGranted()
 		lm.syncStrongLocked(t, st)
-		lm.wakePassLocked(t, st)
 	}
+	lm.wakePassLocked(t, st)
 	lm.gcLocked(t, st)
 }
 
@@ -627,25 +631,24 @@ func (lm *LockManager) ReleaseAll(b BackendID) {
 	}
 }
 
-// wakePassLocked walks the waiter queue head-first; promotes each
-// waiter whose mode no longer conflicts with the rest of the
-// granted mask. Stops at the first head that can't be promoted —
-// strict head-of-line FIFO is the simplest starvation-safe wake
-// rule for v0.
+// wakePassLocked is ProcLockWakeup: it grants the lock to each waiter whose mode
+// conflicts neither with the locks of others nor with the request of a waiter
+// before it.
 //
 // Caller must hold lm.mu.
 func (lm *LockManager) wakePassLocked(_ LockTag, st *lockState) {
-	for len(st.waiters) > 0 {
-		w := st.waiters[0]
-		others := st.grantedExcept(w.Backend)
-		if ConflictsWith(w.Mode, others) {
-			return
+	var aheadRequests Mask
+	stay := make([]*Waiter, 0, len(st.waiters))
+	for _, w := range st.waiters {
+		if ConflictsWith(w.Mode, aheadRequests) || ConflictsWith(w.Mode, st.grantedExcept(w.Backend)) {
+			aheadRequests |= bit(w.Mode)
+			stay = append(stay, w)
+			continue
 		}
 		st.holders[w.Backend] |= bit(w.Mode)
 		st.granted |= bit(w.Mode)
 		lm.noteExclusiveLocked(bit(w.Mode))
 		lm.syncStrongLocked(w.tag, st)
-		st.waiters = st.waiters[1:]
 		// Buffered chan of size 1 so the send is non-blocking even
 		// if the waiter goroutine hasn't reached its select yet.
 		select {
@@ -653,6 +656,7 @@ func (lm *LockManager) wakePassLocked(_ LockTag, st *lockState) {
 		default:
 		}
 	}
+	st.waiters = stay
 }
 
 // gcLocked deletes empty lockState entries so the table doesn't

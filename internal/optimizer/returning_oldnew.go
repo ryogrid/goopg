@@ -46,7 +46,7 @@ func resolveReturningOf(targets []parser.ResTarget, options []parser.ReturningOp
 		wanted = true
 		b := target
 		n := len(b.table.Columns)
-		ctx.bindings = append(ctx.bindings, rangeBinding{table: b.table, star: b.star, view: b.view, alias: name, offset: at + i*(n+1),
+		ctx.bindings = append(ctx.bindings, rangeBinding{table: b.table, base: b.base, star: b.star, viewCols: b.viewCols, view: b.view, alias: name, offset: at + i*(n+1),
 			sourceIdx: next + int16(i) + 1, qualifiedOnly: true, mergeRowKind: i + 1, ctidColIdx: n})
 	}
 	if wanted {
@@ -99,6 +99,14 @@ func oldNewColumns(exprs []Expr, n, at int) (oldRead, newRead []bool) {
 	oldRead, newRead = read[at:at+n+1], read[at+n+1:]
 	for _, e := range exprs {
 		WalkExprHostScope(e, func(x Expr) {
+			// Needs to know whether there is a row.
+			if r, ok := x.(*ReturningExpr); ok {
+				if r.IsOld {
+					oldRead[0] = true
+				} else {
+					newRead[0] = true
+				}
+			}
 			if w, ok := x.(*MergeWholeRowRef); ok {
 				row := newRead
 				if w.IsOld {
@@ -107,6 +115,7 @@ func oldNewColumns(exprs []Expr, n, at int) (oldRead, newRead []bool) {
 				for i := range row[:n] {
 					row[i] = true
 				}
+				AddColumns(w.Computed, read)
 			}
 		})
 	}

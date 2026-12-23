@@ -51,8 +51,8 @@ func runArchiveFeeder(ctx context.Context, done chan struct{}, rt *initdb.Runtim
 
 // feedFromArchive restores segments until the archive has no more. It
 // returns an error only for a FATAL restore failure (a signal or an
-// unrunnable command, or a file of the wrong size); "not in the archive" is
-// the normal end of a round.
+// unrunnable command, or a file that is too long); "not in the archive", or
+// only a part of the file, is the normal end of a round.
 func feedFromArchive(ctx context.Context, rt *initdb.Runtime, registry *misc.Registry, logger *slog.Logger) error {
 	if rt == nil || rt.WAL == nil {
 		return nil
@@ -81,6 +81,11 @@ func feedFromArchive(ctx context.Context, rt *initdb.Runtime, registry *misc.Reg
 		_ = os.Remove(path)
 		if rerr != nil {
 			return fmt.Errorf("could not read file \"%s\": %w", path, rerr)
+		}
+		if int64(len(data)) < segSize {
+			// The archive_command is probably still copying it.
+			logger.Debug(fmt.Sprintf("archive file \"%s\" has wrong size: %d instead of %d", name, len(data), segSize))
+			return nil
 		}
 		if int64(len(data)) != segSize {
 			return fmt.Errorf("archive file \"%s\" has wrong size: %d instead of %d", name, len(data), segSize)
