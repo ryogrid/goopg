@@ -3398,6 +3398,17 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
 	case *optimizer.Aggregate:
+		// The sublinks of the arguments and FILTERs, as for a Project's targets.
+		for i := range p.Aggs {
+			a := &p.Aggs[i]
+			exprs := append([]optimizer.Expr{a.Arg, a.Arg2, a.Filter}, a.ExtraArgs...)
+			for _, k := range a.OrderBy {
+				exprs = append(exprs, k.Expr)
+			}
+			for _, e := range exprs {
+				formatExprQual(e, reg, qualify)
+			}
+		}
 		// S5 (0134-0001 P2): PG's show_agg_keys prints a `Group Key:` line
 		// for ANY grouped aggregate, regardless of strategy — AGG_HASHED
 		// included (explain.c:2616-2636); show_hashagg_info emits no key
@@ -4710,9 +4721,9 @@ type subPlanReg struct {
 	// from the node below that computes them (lockRowsOutput).
 	passed []subPlanEntry
 
-	// initPlanQueued holds the initPlans already queued for printing
+	// planQueued holds the initPlans and SubPlans already queued for printing
 	// (M0146-0104): one plan, one `InitPlan N` section.
-	initPlanQueued map[optimizer.Node]bool
+	planQueued map[optimizer.Node]bool
 	// rel is the render's range-table name table (M0125-0039). It lives
 	// here rather than in its own parameter because subPlanReg is already
 	// the one piece of per-EXPLAIN state threaded through every walker and
@@ -5421,14 +5432,16 @@ func (r *subPlanReg) assignHashed(e optimizer.Expr, plan optimizer.Node, hashed 
 	// many expression copies reach it — the level top queues it from the
 	// node's own expressions (claimLevelInitPlans), and a rendered copy (a
 	// HAVING qual) must not queue it a second time.
-	if ok && optimizer.SublinkIsInitPlan(e) {
-		if r.initPlanQueued[plan] {
+	// So is a SubPlan that a second node's list refers to (printed_subplans in
+	// explain.c ExplainSubPlans).
+	if ok {
+		if r.planQueued[plan] {
 			return n
 		}
-		if r.initPlanQueued == nil {
-			r.initPlanQueued = map[optimizer.Node]bool{}
+		if r.planQueued == nil {
+			r.planQueued = map[optimizer.Node]bool{}
 		}
-		r.initPlanQueued[plan] = true
+		r.planQueued[plan] = true
 	}
 	var owner optimizer.Node
 	switch {

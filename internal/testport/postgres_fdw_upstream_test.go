@@ -549,7 +549,6 @@ var fdwUpstreamReasons = map[string]string{
 	"param":         "goopg has no parameter of an outer relation in a foreign join or below an outer join, and so no Memoize there",
 	"group":         "goopg's costs prefer sorted grouping where PostgreSQL's prefer hashing, or the other way",
 	"aggregate":     "goopg does not push ordered-set and VARIADIC aggregates or expressions over aggregates; it pushes the parts",
-	"agglevel":      "an aggregate of the outer query inside a subquery is computed locally and shown without the subquery",
 	"limit":         "goopg does not push LIMIT over this semijoin",
 	"lock":          "goopg locks the rows of a local table below the join",
 	"epq":           "goopg has no local join plan below a foreign join for rechecks in UPDATE and DELETE, nor where the foreign join answers the whole locking query (design 06 §7)",

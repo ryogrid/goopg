@@ -227,6 +227,31 @@ func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope
 	return &OuterScope{inner: s}
 }
 
+// WithCTEs adds the CTEs that the planner has planned already.
+func (o *OuterScope) WithCTEs(ctes map[string]*catalog.Table) *OuterScope {
+	o.inner.ctes = ctes
+	return o
+}
+
+// Enter is the scope of s, a query level below o (nil: the statement itself),
+// and the relations in its FROM.
+func (o *OuterScope) Enter(s *parser.SelectStmt, cat catalog.Catalog) (*OuterScope, []OuterRelation, error) {
+	c := &scope{cat: cat}
+	if o != nil {
+		c.parent = o.inner
+	}
+	if err := analyzeWith(s.With, c, true); err != nil {
+		return nil, nil, err
+	}
+	rels, err := buildSelectScopeIn(s, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.rels = rels
+	out, err := outerRelations(rels, nil)
+	return &OuterScope{inner: c}, out, err
+}
+
 // SetOuterScope wires the lexical-scope parent for the next Analyze call
 // over cat, on cat's per-statement OuterScopeCarrier slot. Returns a
 // restorer; defer it to guarantee cleanup. A cat without a carrier has no

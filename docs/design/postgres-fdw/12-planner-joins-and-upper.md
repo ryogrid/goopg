@@ -291,11 +291,17 @@ Cause: whether an aggregate belongs to an outer query is decided on the syntax: 
 PostgreSQL: `check_agglevels_and_constraints` and `check_agg_arguments` (parse_agg.c:307, :645): the level is the smallest of the Vars and aggregates in the arguments and FILTER, or 0
 without any; direct arguments are only checked. The outer level then computes the aggregate, and the subquery reads it like an outer column (`Aggref` in `SS_replace_correlation_vars`).
 
-Change: a pass `assignAggLevels` in the resolver, before a level is planned: for each aggregate resolve its columns and set `FuncCall.AggLevelsUp`. A level collects its aggregates from itself and from all subqueries below
-with a matching level; they get a slot of its `Aggregate`. In the subquery the call becomes an `OuterColumnRef` to that slot, and the subquery keeps its FROM, WHERE and row count. The syntactic tests are deleted.
-Errors with it, all 42803: nested calls "aggregate function calls cannot be nested"; "outer-level aggregate cannot contain a lower-level variable in its direct arguments"; and per clause of the
-*owning* level ("aggregate functions are not allowed in WHERE", ...). GROUPING follows the same rule. A sublink in FILTER (925) then works like any expression.
-Risk: views and the EXPLAIN names of such columns. Size M. Entries: 914, 925 (`agglevel`).
+Done (P16-9), in `optimizer/agglevel.go`:
+
+- `aggLevel` is `check_agg_arguments`. The columns are resolved by name: first in the FROM lists of the SELECTs between, taken from the syntax tree (`analyzer.OuterScope.Enter`), then in the contexts of the levels that are planned already.
+- `checkAggLevels` runs once for a statement, after the analyzer, and reports the errors, all 42803 (a nested CTE 0A000): nested calls; "outer-level aggregate cannot contain a lower-level variable in its direct arguments"; and per clause of the
+  *owning* level ("aggregate functions are not allowed in WHERE", ...). GROUPING follows the same rule ("grouping operations").
+- `ownAggCalls` collects the calls of a level from itself and from all subqueries below; they get a slot of its `Aggregate`. In the subquery `resolveOuterAgg` makes the call an `OuterColumnRef` to that slot, and the subquery keeps its FROM, WHERE and
+  row count. The syntactic tests are deleted.
+- A column of a grouped level that a sublink of its target list, HAVING or ORDER BY reads becomes the grouped column (`groupedOuterRef`), or "subquery uses ungrouped column "a.y" from outer query".
+
+Deviation: the level is not stored in `parser.FuncCall`. The syntax tree is shared by the sessions of a prepared statement and by views; the level is computed again where it is needed, which costs a walk of the target list.
+A sublink in FILTER (925) works like any expression, and EXPLAIN shows it below the aggregate. Entries 914 and 925 have the plan of PostgreSQL; the names in Output still differ.
 
 ## 6. UPDATE and DELETE
 
