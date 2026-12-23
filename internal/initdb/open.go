@@ -2044,7 +2044,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			mainRels = append(mainRels, cat.RelFileNode(tbl))
 		}
 		if err := executor.SeedToastOIDCounter(pool, mainRels); err != nil {
-			slog.Warn("TOAST OID counter reseed failed", "err", err)
+			slog.Error("could not read all chunk_ids of the TOAST tables", "err", err)
 		}
 	}
 
