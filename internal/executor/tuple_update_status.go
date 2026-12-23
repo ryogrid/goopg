@@ -154,6 +154,13 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 		}
 		s.RLock()
 		tup, gerr := storage.PageGetHeapTuple(s.Page(), t.ptr.Offset)
+		var st tmResult
+		var f tmFailure
+		if gerr == nil {
+			// With the page locked: an updater writes t_ctid after xmax, and must not
+			// do that and commit in between. The row would look deleted.
+			st, f = ctx.heapTupleUpdateStatus(&tup.Header, t.ptr)
+		}
 		s.RUnlock()
 		ctx.Pool.Unpin(s)
 		// An empty line pointer, or another row in it: the row was deleted and
@@ -161,7 +168,6 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 		if gerr != nil || prior != storage.InvalidTransactionID && tup.Header.Xmin != prior {
 			return tmDeleted, tmFailure{}, nil, nil
 		}
-		st, f := ctx.heapTupleUpdateStatus(&tup.Header, t.ptr)
 		var wait []storage.TransactionID
 		switch st {
 		case tmOK:
