@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"strconv"
 	"testing"
 )
@@ -47,6 +48,32 @@ func TestSQLFunctionCompositeParamFieldSelect(t *testing.T) {
 				continue
 			}
 			t.Errorf("%s = %v, want %d", q, rows[0][0], want)
+		}
+	}
+}
+
+// The names of parameters and of the function are compared exactly
+// (sql_fn_post_column_ref).
+func TestSQLFunctionParamNamesAreExact(t *testing.T) {
+	ctx, _, cleanup := newDDLFixture(t)
+	t.Cleanup(cleanup)
+	for _, q := range []string{
+		`CREATE FUNCTION fn1("P" int, p int) RETURNS int LANGUAGE sql AS 'SELECT 10 * "P" + P + 1000 * FN1."P"'`,
+		`CREATE FUNCTION fn2("P" int) RETURNS int LANGUAGE sql AS 'SELECT p'`,
+		`CREATE FUNCTION fn3(p int) RETURNS int LANGUAGE sql AS 'SELECT "Fn3".p'`,
+	} {
+		if err := runDDL(t, ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if rows, err := runQueryErr(t, ctx, "SELECT fn1(1, 2)"); err != nil || rows[0][0].Int != 1012 {
+		t.Errorf("fn1(1, 2): %v, %v; want 1012", rows, err)
+	}
+	for q, want := range map[string]string{"SELECT fn2(1)": "42703", "SELECT fn3(1)": "42P01"} {
+		_, err := runQueryErr(t, ctx, q)
+		var xe *ExecError
+		if !errors.As(err, &xe) || xe.Code != want {
+			t.Errorf("%s: %v, want SQLSTATE %s", q, err, want)
 		}
 	}
 }
