@@ -48,6 +48,12 @@ func (p *ddlPermissions) keepSystemCatalogs(stmt parser.Stmt) error {
 	switch s := stmt.(type) {
 	case *parser.CreateTableStmt:
 		created = s.Name
+		for i := range s.Columns {
+			changed = append(changed, s.Columns[i].RefTable)
+		}
+		for i := range s.TableForeignKeys {
+			changed = append(changed, s.TableForeignKeys[i].RefTable)
+		}
 	case *parser.CreateViewStmt:
 		created = s.Name
 	case *parser.CreateMatViewStmt:
@@ -60,6 +66,8 @@ func (p *ddlPermissions) keepSystemCatalogs(stmt parser.Stmt) error {
 		}
 	case *parser.CreateIndexStmt:
 		changed = []parser.ObjectName{s.Table}
+	case *parser.CreateStatisticsStmt:
+		changed = []parser.ObjectName{s.FromTable}
 	case *parser.CreateTriggerStmt:
 		changed = []parser.ObjectName{s.Table}
 	case *parser.CreateRuleStmt:
@@ -68,6 +76,9 @@ func (p *ddlPermissions) keepSystemCatalogs(stmt parser.Stmt) error {
 		changed = []parser.ObjectName{s.Table}
 	case *parser.AlterTableStmt:
 		changed = []parser.ObjectName{s.Name}
+		for _, a := range s.Actions {
+			changed = append(changed, a.RefTable, a.Column.RefTable)
+		}
 	case *parser.DropTableStmt:
 		changed = s.Names
 	case *parser.DropIndexStmt:
@@ -86,11 +97,24 @@ func (p *ddlPermissions) keepSystemCatalogs(stmt parser.Stmt) error {
 			Detail: "System catalog modifications are currently disallowed."}
 	}
 	for _, n := range changed {
-		if obj := p.relation(n); obj != nil && system(obj.schema) && !allowed() {
-			return insufficientPrivilege("", "permission denied: \"%s\" is a system catalog", obj.written)
+		if n.Name != "" && p.systemRelation(n) && !allowed() {
+			return insufficientPrivilege("", "permission denied: \"%s\" is a system catalog", n.Name)
 		}
 	}
 	return nil
+}
+
+const firstUnpinnedObjectID = 12000 // access/transam.h
+
+// systemRelation is IsSystemClass. The OID tells a catalog from a user's table
+// that was moved to pg_catalog.
+func (p *ddlPermissions) systemRelation(name parser.ObjectName) bool {
+	if obj := p.relation(name); obj != nil {
+		return obj.schema == "pg_toast" || obj.schema == "pg_catalog" && catalog.IsSystemRelation(obj.table.OID)
+	}
+	// The indexes of the catalogs are no objects here.
+	oid, ok := catalog.SystemRelOIDByName(cmp.Or(name.Schema, "pg_catalog"), name.Name)
+	return ok && (oid < firstUnpinnedObjectID || name.Schema == "pg_toast")
 }
 
 // ownedObject is an object as an ownership error names it.
