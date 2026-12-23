@@ -1,0 +1,425 @@
+# 12 — Joins, subqueries and grouping in the planner
+
+- Status: draft
+- Date: 2026-12-23
+
+Scope: wrong results and plan differences of joins, sublinks, aggregates of outer levels, the joins of UPDATE and DELETE, and what is
+pushed to a foreign server above a scan. Partitions and appends are in document 13, target lists and column order in document 14.
+goopg paths are relative to `internal/`, PostgreSQL files are those of 18.3. "Trial" means: tried in a copy, not in the tree, and
+checked only with the queries here and the comparison of §1; no goopg test suite was run on the trials.
+
+Almost everything here is a defect of the core that local tables show too. Four corrections exist already, but only for statements with foreign
+tables (§9). They become general; most of the difference lists follow from that.
+
+## 1. How the defects were found
+
+A generator makes random queries over five tables of 5 to 7 rows with NULLs: inner, LEFT, RIGHT and FULL joins, nested in parentheses, EXISTS / IN /
+ANY / ALL / scalar sublinks in WHERE, ON and the select list, derived tables, LATERAL, UNION, GROUP BY. It runs each on goopg and PostgreSQL 18.3 for a minute
+(18,000 to 34,000 queries), compares the sorted rows and the SQLSTATE, and shrinks what differs. One run of the present state, by symptom:
+
+| symptom | queries | causes (§) |
+|---|---|---|
+| other rows | 55 | 2.1–2.7, 3, 4 |
+| `column ref ... out of VirtualSlot range` (XX000) | 30 | 2.8 |
+| the connection ends (panic while planning) | 6 (13 with another seed) | 2.9 |
+| `outer column ref out of range (depth=0/width=0)` | 6 | 2.2 |
+| `outer column ref n out of range (width=n)`, `column ref n out of range` | 3 | 2.1 |
+| no error where PostgreSQL has 21000 | 2 | 5 |
+| `SubPlan parameter $-1 read before assignment` | 2 | 2.2 |
+
+With the trials of §2 a run finds 11 or 18, all from a sublink that reads two sides of a join (2.1) or a join in parentheses (§3).
+
+**No longer seen.** These were reported earlier. Each was compared with PostgreSQL in at least one form and gave the same rows. The queries go into the test of P16-1:
+
+| reported | query |
+|---|---|
+| two NULL groups above a merge LEFT JOIN | `SELECT r2.b, count(*) FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a GROUP BY r2.b` (the test must also force the merge join) |
+| the same table name at two levels | `SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a AND EXISTS (SELECT 1 FROM t1 WHERE t1.b=t2.b))` |
+| ON condition at the wrong join | `... t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a LEFT JOIN t3 r3 ON r1.b=r3.a AND r2.b=1` |
+| rows lost by RIGHT JOIN on `<>` | `t1 r1 RIGHT JOIN t2 r2 ON r1.a<>r2.a`, also with a second `<>` |
+| empty whole rows above a hash join | `SELECT r2, r2 IS NULL, r1 FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a`; the same with FULL |
+| names inside a parenthesised join | with ON they work; with USING they do not (§3) |
+| IS NULL antijoins | 12 forms: on the join column, another column, two conditions, OR, IS NOT DISTINCT FROM, chains, RIGHT, FULL, a derived table with a constant. All equal, and none in the random runs |
+| `oid::regclass` outside `postgres` | in a second database: `'zz'::regclass::oid::regclass`, a subquery on `pg_class` with `::regclass`, `tableoid::regclass` |
+
+"An aggregate of outer columns only" is **not** gone: §5.
+
+These runs could not find §2.0 and §2.10: with small tables the search hardly takes an index on the inner side, no join key mixed two levels, and every scalar sublink ended in an aggregate or LIMIT. §10 adds all three.
+
+## 2. Wrong rows from joins and sublinks
+
+### 2.0 The parameter of a nested loop and a column of the outer query are the same thing
+
+`l1(a,b)` has the rows (1,1), (2,2), (3,3); `st(id primary key, v)` has 5000 rows with `v = id*10`. Default settings, local tables:
+
+    SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a+o.a WHERE i.b<=o.b) FROM l1 o        -- 20, 60, 120; PostgreSQL 20, 70, 150
+      Index Cond: (id = (i.a + i.a))                                                                  -- PostgreSQL: (i.a + o.a)
+    SELECT o.a FROM l1 o WHERE EXISTS (SELECT 1 FROM l1 i JOIN st s ON s.id=i.a+o.a WHERE s.v=(i.a+o.a)*10 AND i.b<>o.b)      -- other rows
+      Index Cond: (id = (o.a + o.a))   Filter: (v = ((o.a + o.a) * 10))
+
+Also wrong: the same with LEFT JOIN, with LATERAL, and with the outer column two levels up. With nested loops forced, a filter alone is enough: `ON s.id=i.a AND s.v>o.b*10`.
+A subquery whose only outer reference is such a key can also become an InitPlan, computed once.
+
+Cause: a nested loop with an inner index scan is a `Join{Lateral}`. The executor pushes the left row on `ctx.OuterRows` (`join_lateral_stream.go`, `bindOuter`), and `outerParamKey` (`optimizer/createplannl.go:190`)
+turns the columns of the left side into `OuterColumnRef{Level: 1}`. An `OuterColumnRef` that was in the expression already, a column of the enclosing query, keeps its level although one more row now lies on the stack. So it reads the
+left row. The same holds for the leaf conditions that the probe absorbs (`absorbableLeafCond`, `nliProbeWithCond`): they are not translated at all.
+`planEscapesBy` (`planner.go:19990`) counts the lateral join as a binder, so it takes the unshifted reference as bound; this gives the InitPlan.
+
+| place | state |
+|---|---|
+| `createplannl.go:336` index keys, and the absorbed `leafCond` | wrong rows |
+| `paramjoin.go:389` `bindParamProbe` (index keys, bitmap keys, recheck), also from `paramappend.go:392`; `createplanjoin.go:706` parameterised join filter | same function, so same defect by reading; no query of its own yet |
+| `createNestLoopBitmapJoinPlan` and the Memoize form (fused `NestedLoopIndexJoin`) | rows are right, since the outer side is not pushed as a level; only the bitmap form's EXPLAIN prints `i.a` for `o.a` |
+
+PostgreSQL has two different things here: correlation is a Param since `SS_replace_correlation_vars`, before the body is planned, and `replace_nestloop_params` (createplan.c) makes other Params for the left side.
+
+Change: whatever is moved below a `Join{Lateral}` gets the levels of its existing outer references raised by one: in `outerParamKey`, for `leafCond`, and for conditions inside a probe that is itself a join or an append. References in the plan of a sublink inside the
+expression count from their own depth; the trial ignored them (`scopeIgnore`), so test a sublink in an absorbed filter. EXPLAIN must name the columns by the same levels: with the trial it still printed `r1.a` for `r3.a` in one plan. The EXPLAIN of the fused bitmap join needs the same view of levels.
+After §2.1 correlation is a parameter with its own slot, and the shift finds nothing more to do; it must not wait for that.
+
+Trial: the shift in `outerParamKey` and for `leafCond`, 15 lines, corrects all queries above under the default settings and with hash and merge joins off, except the one of two levels, which also has the defect of §2.10; with both corrected it is right too.
+3600 random queries with the large table: exactly two differ from the unpatched binary, both now equal to PostgreSQL. In 3000 more, with the correction of §2.10, one query became wrong that was right before: its WHERE
+condition is used as `Join Filter` (§2.1), and its reduced forms are wrong without the trial too.
+
+### 2.1 The outer references of a sublink are not columns of the clause
+
+    SELECT r1.*, r2.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.b=r2.a AND (SELECT count(*) FROM t2 r3 WHERE r3.d<r2.d) <> r1.b   -- other rows
+    SELECT ... ON r1.b=r2.a AND (SELECT r2.d) + r1.b = 3                                                               -- column ref d/5 out of range
+    SELECT 3 FROM t3 r1 LEFT JOIN t1 r3 ON r1.a<>r3.a WHERE r1.e=(SELECT count(*) FROM t4 r5 WHERE 1<>r3.c)             -- WHERE used as ON
+
+Cause: a sublink keeps `OuterColumnRef{Level, Index}` in its plan until `lowerSubPlanParams` runs after planning. Two things go wrong before that.
+(a) `relidsOfExpr` (`optimizer/joinrestrict.go:887`) does not count these references, so the delay test in `joinsearchseam.go` believes that the
+clause does not read the nullable side. (b) `translateToLayout` (`optimizer/createplanjoin.go:228`) renumbers the clause for the join row but
+steps over the inner plan. Its comment says the reference is bound through the scope chain; for a join clause that is not so. When the join
+exchanges its sides, the sublink reads another column. Hash Right Join does that, so whether the result is right depends on costs.
+`preLowerSpanningScalarSublinks` (`sublinkjoinclause.go`) already solves it, but only for scalar sublinks, inner clauses, and statements without a pulled-up subquery.
+
+PostgreSQL: `SS_replace_correlation_vars` and `SS_process_sublinks` (subselect.c) run in `preprocess_expression`, before `deconstruct_jointree`: correlation is replaced in the body before the body is planned.
+The references are then `args` of the SubPlan, ordinary Vars that `pull_varnos` and setrefs.c handle.
+
+Change: `lowerSublinks(e, ctx)` for **every** sublink that pull-up leaves, of every kind and in every clause (WHERE, ON of outer links, HAVING, targets),
+after `pullUpSublinksIntoJointree` and before the quals are partitioned. It gives the node `Args` and `ParParam` as `rebaseQualKeptSubplans` does. Inside the body
+the outer references become `ExecParamRef`s **before the body is planned**, so that no nested loop in it can take them for its own (§2.0). Then
+`relidsOfExpr`, `translateToLayout`, narrowing and the executor need no special case. The restrictions in `preLowerSpanningScalarSublinks`
+(pulled-up subqueries, `sublinkArgsNameBaseRelations`) go once Args are resolved through `ctx.pulledDerived` like any other column.
+What still looks for `OuterColumnRef` after planning, `unnestSubqueriesInPlan` and the EXISTS→ANY conversion, must come first (2.8).
+
+Trial: counting the references at the delay tests corrected the WHERE cases. Declining the search when the ON of an outer join has such a sublink corrected the first
+query. Counting them *without* lowering makes things worse (11 and 14 `out of range` errors per run), so the two belong into one commit.
+
+### 2.2 `walkExprTree` does not see all children
+
+`walkExprTree` (`optimizer/unnest.go:1130`, 129 mentions) has its own list of node kinds. IS DISTINCT FROM, IS TRUE, COLLATE, IN and the escape of LIKE are
+missing. A correlated sublink below them counts as uncorrelated and becomes an InitPlan, or its parameter is never set.
+Change: build it on `exprChildSlots` (`exprwalk.go`), which knows all kinds and fails for an unknown one, and drop the
+second visit of the operand in `deepVisitSublinkChildren` (:693). Trial: the classes `depth=0` and `$-1` disappear.
+Risk: callers that relied on not seeing a kind; read the callers that rewrite.
+
+### 2.3 ANY and ALL ignore NULL elements
+
+Over (2, NULL), as an array or as a subquery: `1 <> ALL` and `1 < ALL` are true instead of NULL, so rows appear; `3 < ANY` is false instead of NULL, which matters below NOT. `= ANY` and NOT IN are right. `executor/expr.go:10541-10590`
+and `NotEqualAny` skip NULLs, as a documented simplification. PostgreSQL: `ExecScanSubPlan` (nodeSubplan.c) and
+`ExecEvalScalarArrayOp` (execExprInterp.c): remember `resnull`, end early only on a deciding value. Trial done, a few lines.
+
+### 2.4 Clauses at the wrong side of an outer join
+
+| repro | cause | PostgreSQL | change |
+|---|---|---|---|
+| `t1 r1 LEFT JOIN t4 r2 ON (1=r1.b OR (1<>r1.c AND r2.a=1))` loses rows | `extractRestrictionOrClauses` (`orclauses.go:32`) also derives a condition for the preserved side | `join_clause_is_movable_to` (restrictinfo.c), called in `extract_restriction_or_clauses` | carry `outerRelids` in the clause and apply that test |
+| `t1 r1 LEFT JOIN t1 r2 ON r1.a=r2.b WHERE r2.a = ANY (SELECT 2 FROM t3 r3 WHERE r3.e=r1.b)`: 3 rows, not 1 | `classifyPulledQuals` (`jointreepullup.go:751`) puts what a pulled body says about outer relations among the leaf conditions, without the delay test that WHERE gets | `distribute_qual_to_rels` treats both the same | send `pu.outerQuals` and the spanning quals through the delay test; a delayed one becomes a condition above the outer join |
+| `t4 r1 LEFT JOIN t3 r2 ON r1.b<>1 WHERE EXISTS (SELECT 1 FROM t3 r13 WHERE r13.a=r1.f AND r13.e=r2.a)` | the semijoin's right side is made unique and joined first; its condition on the nullable side becomes an ON condition. `semiAcrossOuterJoin` (`foreignclause.go:70`) prevents it for foreign tables only | `make_outerjoininfo` (initsplan.c): the lower outer join belongs to `min_lefthand` of the semijoin | compute `MinLefthand` like that in `specialjoin.go`; delete `semiAcrossOuterJoin` |
+| `t1 r1 JOIN t3 r2 ON false RIGHT JOIN t3 r6 ON r2.a=r6.a`: 0 rows, not 4 | an inner ON condition without columns has no relids, passes the test for `belowNullable` (`joinsearchseam.go`, loop over `onQuals`) and ends up above the outer join, where `gatePseudoconstantQuals` (`pseudoconstant_gate.go:42`) makes the whole result empty | `distribute_qual_to_rels` (initsplan.c), see below | the same four cases |
+
+A clause without columns is placed by `distribute_qual_to_rels` in this order; only the last two become a gate (`pseudoconstant`, `One-Time Filter`):
+
+1. ON condition of an outer join: the relids of that join (`ojscope`). It stays a join condition and is no gate; as one it would remove preserved rows.
+2. volatile (`random()<0.5`): its original syntactic level, tested for each row there, no gate.
+3. in the top join domain (no outer join above it that could add rows): all relations of the domain, a gate at the top of the plan.
+4. otherwise, below the nullable side of an outer join: its syntactic level, a gate there. This is the query of row 4.
+
+The last three rows of the table also explain wrong rows with `EXISTS` conditions that read only outer columns. Trial: declining the search in these cases corrects all repros. Declining
+is a possible first commit; it costs plans, so it is only a step.
+
+Outer joins that a semijoin's condition makes inner (PostgreSQL shows `Hash Join` for the second and third row) come from `reduce_outer_joins` running after `pull_up_sublinks`. goopg's
+runs before. The nonnullable relations of pulled conditions must be added there; this affects only plans.
+
+### 2.5 Self-join removal
+
+`t3 r1 JOIN t3 r2 ON r1.a=r2.a FULL JOIN t4 r3 ON r1.e=r3.a`: 5 rows, not 7. `remove_self_joins.go:255-294` puts the derived `a IS NOT NULL` into WHERE, above the FULL
+join. PostgreSQL's `remove_self_join_rel` (analyzejoins.c) adds it to the kept relation. Change: put it into the ON condition of the join that is removed, or of the next link of the same
+inner group; if only an outer link remains, do not remove the join until §3 allows a condition at a base relation. Not tried.
+
+### 2.6 RIGHT JOIN first in a chain
+
+    SELECT id FROM f1 RIGHT JOIN f2 USING (id) LEFT JOIN f3 USING (id) WHERE id=3      -- no row instead of one
+    ... FROM t4 r1 RIGHT JOIN t1 r2 ON true LEFT JOIN t0 r3 ON r1.a<r3.b WHERE r1.a<>1
+
+`applyDemotion` (`reduce_outer_joins.go:187`) exchanges `Base` and the right side to make the join LEFT, and what refers to the written sides (merged columns, the
+sides of later links) is not adjusted. `keepWrittenSides` (:219) corrects it, behind `hasForeignTable`. Trial: without that gate the second query is right.
+Change: remove the gate now; with §3 the exchange is a swap of `Left` and `Right` in the tree and `keepWrittenSides` goes away.
+
+### 2.7 Volatile hash keys
+
+`t1 r1 JOIN t2 r2 ON r1.a = random()*r2.b` is planned with the condition as `Hash Cond` **and** as `Join Filter`: it is computed twice with two values, and a pair must pass
+both. `joinrestrict.go:309` sets `isEquijoin` without looking at volatility, and its comment names the rule. PostgreSQL: `check_mergejoinable` and `check_hashjoinable`
+(initsplan.c) refuse clauses with volatile functions; the plan is a nested loop. Upstream line 1067 (`join`) is this.
+
+### 2.8 ANY sublinks: two conversions, both too eager
+
+- `1 IN (SELECT ... WHERE <correlated>)`: XX000. `convert_ANY_sublink_to_join` (subselect.c:1333) requires that the test expression contains Vars of the upper query. Add the
+  test to `anyPullupConjunct` (`jointreepullup.go:1504`) and `canUnnestInExprDepth` (`unnest.go:2378`).
+- `unnestInExpr` (`unnest.go:2518`) keeps the body as one opaque input with one output column, though the correlated conditions left over read other
+  columns of it: XX000, a panic, or silently `r3.a < r3.a`. Decline when the body is not flattened and conditions are left over.
+
+Trial of both: the 30 queries of the class are gone, no new class appeared.
+`unnest.go` (4425 lines) works on finished plans and exists because the pull-up declined shapes. Correlated derived bodies ("any-derived-body-correlated",
+:1647) are the last frequent one; PostgreSQL makes them LATERAL. Plan: 2.1 first, then the pull-up accepts these, then the legacy path is deleted for EXISTS and
+IN. That is worth its own task (P16-8), because the two paths decide differently about the same query.
+
+### 2.9 The server ends the connection
+
+    SELECT 1, k FROM (SELECT 3 AS p, 1 AS q, 1 AS k FROM (SELECT 1 AS p, r10.b AS k FROM t4 r9 JOIN t4 r10 ON r9.f<>r10.a) r8) r7
+     WHERE EXISTS (SELECT 1 FROM t1 r14 WHERE r14.a=r7.k)
+
+Two panics. `assertSearchedTreeNeedsNoReconcile` (`searchedtree.go:379`) resolves columns by *name* and compares; derived tables may repeat names, so the assertion is wrong and not
+the plan. Delete it and the pass behind it for searched trees. The second, `createPlan: join clause references binding column n`, comes from the set of needed
+columns: `addPulledBodyColumnNames` (`derivedpullup.go`) collects names of the pulled body, but the names inside a second, nested derived table are not in it, and an index-only or narrowed
+input drops the column. In the trial, treating the set as unknown for nested bodies left 1 of 8 and 0 of 10; the one left has the nested table inside a
+sublink. P18-4 of document 14 replaces names by resolved columns and removes the cause; until then use "unknown" for both.
+A panic in planning should be an XX000 error of the statement and not the end of the session, whatever its cause.
+
+### 2.10 The value map of a scalar sublink
+
+    SELECT o.a, (SELECT o.b FROM l1 m WHERE m.a=o.a) FROM l1 o                          -- 1, 1, 1; PostgreSQL 1, 2, 3
+    SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a) FROM l1 o                          -- x has duplicates: the last y; PostgreSQL 21000
+    SELECT o.a, (SELECT 10/m.x FROM zz m WHERE m.x=o.a) FROM l1 o                       -- zz has a row 0: division by zero; PostgreSQL rows
+
+Cause: for `Project(Filter(SeqScan, col = outer value))` `subqueryImpl` (`executor/expr.go:11419`) scans the inner table once into a map from key to value (`extractCorrSubqHashInfo` :11572, `buildCorrSubqHashMap` :11639). The target is
+computed once per inner row, so a second outer reference keeps the value of the first outer row, and errors come from rows that no outer row asks for. A duplicate key overwrites the first. It concerns every size of table.
+PostgreSQL has no such map for a scalar sublink. Change: admit only a plain column of the scan as target, and keep a mark for a duplicate key, so that the lookup raises 21000 "more than one row returned by a subquery used as an expression".
+Trial of the first half: queries one and three and the two-level query of §2.0 are right. The mark was not tried; without it 21 of 27 missing 21000 errors in 3000 random queries remain.
+
+## 3. A join on the right side is planned as a subquery
+
+    SELECT b.x FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=b.x                       -- 42P01; also c.x, b.*, c.*
+    SELECT r2.b FROM t2 r1 JOIN (t2 r2 JOIN t3 r3 ON true) ON true WHERE r2.b<3       -- wrong rows: index condition on r1
+    SELECT r1.a FROM t4 r1 WHERE EXISTS (SELECT 1 FROM t4 r2 RIGHT JOIN (t3 r3 JOIN t3 r4 ON r3.e=r4.e AND r3.a<r1.b) ON r2.a<r4.e)   -- r1.b is read as r2.b
+
+Cause: `FromExpr{Base, Joins}` is a left-deep chain. The parser turns a join in parentheses on the right into `SELECT *` (`RangeVar.GroupedJoinUnaliased`,
+`parser/support.go:176`). Consequences: a query level that does not exist (third query: the level of an outer reference is off by one); merged columns that hide
+`b.x` (`groupedJoinBindings`, `planner.go:5272`, gives up for USING); the rule-based index choice `rewriteScanInputsWithSingleTablePredicates`
+(`scan_input_rewrite.go`) that finds its scan by column name; no reduction of a RIGHT or FULL join deeper than the first link; "subqueries under an
+outer join keep their parentheses" in the join test.
+
+PostgreSQL: `JoinExpr{larg, rarg, quals, usingClause, alias, join_using_alias}` in the grammar, `transformFromClauseItem` (parse_clause.c) makes a namespace
+item for each side; everything after recurses over it.
+
+Change:
+
+- `parser.JoinTree`: `FromItem` is a `RangeVar` or a `*JoinExpr{Left, Right FromItem, Type, On, Using, Natural, Alias, UsingAlias}`. `FromExprs` becomes `[]FromItem`. An
+  accessor `chain()` gives Base and Joins for left-deep trees, so consumers can move one by one. About 100 places read `.Joins`; the main ones are `reduce_outer_joins.go`, `remove_self_joins.go`, `subquerypushqual_ast.go`, `derivedpullup.go`.
+- `planFromItem` (`planner.go:4935`) recurses for the right side with the same `resolveContext`. An unaliased join adds no level and no binding of its own. The bindings of both sides are
+  visible with their names; USING adds the merged names (`COALESCE` for FULL). An aliased join hides the names inside.
+- `extractSearchLeaves` walks both sides. `outerChainLink` already has `preserved` and `nullable` as sets, so nested links need no new data.
+- `reduce_outer_joins`: port of `reduce_outer_joins_pass1/2` (prepjointree.c) over the tree. This gives FULL to LEFT to INNER at every depth.
+- `rewriteScanInputsWithSingleTablePredicates`: the search chooses index paths; delete the pass, or run it only where no search ran, by relation and not by name.
+- Errors by `errorMissingRTE` (parse_relation.c:3739): `invalid reference to FROM-clause entry for table "b"` with the DETAIL for a name hidden by an alias. Today it is "missing FROM-clause entry".
+- `JOIN ... USING (x) AS u` (`opt_alias_clause_for_join_using`) is a syntax error today and comes with the new node. So does 42702 for `(b JOIN c ON ...) y(a)` when a second column is called `a`.
+
+Size L, about 1500 lines changed; views store the parse tree, so their deparse and stored form must be checked. Doing less (a list of names for USING) corrects only the first query. The risk is
+in plans that change where FULL and RIGHT are now reduced: run the TPC plan captures.
+
+## 4. tableoid and system columns of a missing row
+
+`SELECT b.tableoid FROM a LEFT JOIN b ON false` gives the table, PostgreSQL NULL; also with FULL, `IS NULL` and `count(b.tableoid)`. `resolveTableoidForBinding`
+(`planner.go:21321`) returns the constant `TableOidExpr`. In PostgreSQL it is a Var that the scan fills and the join sets to NULL.
+Change: `rangeBinding.tableOidColIdx` exists for partitioned tables (`wrapWithTableoid`, :857). Use it for each relation on the nullable side of an outer join when the level reads its `tableoid`;
+the constant stays for all others, so that ordinary plans do not get wider. `optimizer/foreignsearch.go` gives the same slot to a foreign scan, which knows its table. Document 14 (P18-4) later decides from resolved columns which level needs it; this task does not wait for that.
+`b.xmin`, `cmin`, `xmax` in a join fail with 42703; the same slot mechanism as for `ctid` (`ctidColIdx`) serves them. Low priority, in the same task if cheap.
+
+## 5. The level of an aggregate
+
+| query (a has 3 rows) | goopg | PostgreSQL |
+|---|---|---|
+| `SELECT (SELECT sum(a.x) FROM b) FROM a`, b has several rows | 6 | 21000 |
+| the same `FROM b WHERE false` | 6 | NULL |
+| `SELECT (SELECT (SELECT count(a.x))) FROM a` | one row for each of a | one row |
+| `SELECT (SELECT (SELECT count(b.x) FROM c) FROM b LIMIT 1) FROM a`, c has several rows | no error | 21000 |
+| `SELECT x, (SELECT max(a.y) FROM b WHERE b.x=a.x) FROM a GROUP BY x` | `column ref y/1 out of range` | rows |
+
+Cause: whether an aggregate belongs to an outer query is decided on the syntax: `exprAllAggregatesAreOuterRef` (`planner.go:12420`) compares aliases and takes unqualified names as local;
+:10938 and `collectHavingSubqueryAggCalls` (:12092) look only one level down. An outer aggregate then replaces the whole subquery, FROM included.
+
+PostgreSQL: `check_agglevels_and_constraints` and `check_agg_arguments` (parse_agg.c:307, :645): the level is the smallest of the Vars and aggregates in the arguments and FILTER, or 0
+without any; direct arguments are only checked. The outer level then computes the aggregate, and the subquery reads it like an outer column (`Aggref` in `SS_replace_correlation_vars`).
+
+Change: a pass `assignAggLevels` in the resolver, before a level is planned: for each aggregate resolve its columns and set `FuncCall.AggLevelsUp`. A level collects its aggregates from itself and from all subqueries below
+with a matching level; they get a slot of its `Aggregate`. In the subquery the call becomes an `OuterColumnRef` to that slot, and the subquery keeps its FROM, WHERE and row count. The syntactic tests are deleted.
+Errors with it, all 42803: nested calls "aggregate function calls cannot be nested"; "outer-level aggregate cannot contain a lower-level variable in its direct arguments"; and per clause of the
+*owning* level ("aggregate functions are not allowed in WHERE", ...). GROUPING follows the same rule. A sublink in FILTER (925) then works like any expression.
+Risk: views and the EXPLAIN names of such columns. Size M. Entries: 914, 925 (`agglevel`).
+
+## 6. UPDATE and DELETE
+
+Local `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not go through the join search. `planUpdate` (`planner.go:16787`) gives the executor a list of scans and one predicate;
+`updateWithFrom` (`executor/operators_storage.go:8199`) and `deleteWithUsing` (:8829) test every combination. Without FROM, sublinks in WHERE stay SubPlans. Consequences:
+
+- 3000 × 3000 rows, one equality: 1637 ms against 7 ms. It is quadratic. `WHERE EXISTS` with 3000 rows: 830 ms against 6 ms.
+- `UPDATE d1 ... FROM d2, LATERAL (... d2.b ...)` fails with 42P01, as does a joined `USING` in parentheses or with a merged column (`DELETE ... USING d2 z JOIN t1 USING (a) ... RETURNING z.*`).
+- EXPLAIN shows no join; conditions are evaluated for pairs that a join would not build, and errors in them are dropped (document 13 §2).
+- Foreign targets have a second planner path, `planForeignChange` (`foreignmodify.go:287`), and `targetJoinsSafe` (`foreigndirect.go:142`) stops pushdown below outer joins and pulled-up subqueries because of the
+  wrong rows of §2. That is the whole reason of `dmljoin`.
+
+PostgreSQL: `preprocess_targetlist` (preptlist.c) adds the row identity to the target list; the statement is planned as a query; `ModifyTable` changes what the subplan returns.
+
+Change, as document 13 §6 describes it, with a division between the two documents:
+
+- **Here (P16-11)**: the node `ModifyTable{Op, Targets, Child, Set, Returning, TableOIDCol, IdentCols}` for one local target without children, and the row functions `updateRow` / `deleteRow` cut out of the loops. P14-14 is merged into this task
+  (document 15 §2): **document 10 §13 is the specification of the recheck** and of `planChange(target, setExprs, from, where)` in `optimizer/planchange.go`, which generalises what `planForeignChange` builds and serves both kinds of target. Its list entries and tests move along.
+- `Set` is the projection of the new row and stays in the node. After a recheck NEW is computed **again** from the newest version of the target and the marked rows of the others; a finished new row from the child would write back old values.
+- Needed before: P14-1, P14-7b (junk `tableoid` and `ctid`), P14-7c, P16-5, P16-7, P17-1. Afterwards: P14-15, P16-12 (MERGE) and P17-10 build on the node.
+- **Document 13 (P17-10)**: trees of tables: Append below, `tableoid` as junk column, foreign members, `ModifyTree` removed.
+- A row that is matched twice is changed once: the first row of the child wins, the others see their own command's change (`TM_SelfModified` in `ExecUpdate`, nodeModifyTable.c). Then the order of the plan decides *which* partner
+  is used. This is unspecified in SQL, but tests of goopg may depend on the present nested order.
+- READ COMMITTED: after waiting for a concurrent change, `EvalPlanQual` runs the child again with the new version of the target and the rows of the others fixed. goopg has it for LockRows (`rowRecheck`, `executor/epq.go`; `epqplan.go`); the loops have
+  their own version (:8619). Use the former, as document 10 §13 says. This is the riskiest part: run the isolation tests `eval-plan-qual`, `eval-plan-qual-trigger`, `merge-*`, `update-locked-tuple`, `partition-key-update-*`.
+- The subplan must not see changes of its own command (snapshot and command id). Keep collecting the target rows first where the present code does; remove this when a test for the Halloween case passes without it.
+- MERGE: `transform_MERGE_to_join` (prepjointree.c) makes a LEFT, RIGHT or FULL join. Same node, third step; most of `operators_merge.go` (1253 lines) remains for the actions.
+
+Size: L, about 1200 lines for UPDATE and DELETE, 500 for MERGE. The factor in time and three failing statements justify it.
+
+**`targetJoinsSafe` can go earlier.** It needs only §2.1, 2.4, 2.6 and §3, not the new node: foreign targets already use the search. Delete it in P16-7 with the dmljoin test, whose `\changes` steps compare the
+remote tables. That removes "a subquery or a view in FROM", "an outer join in USING" (dmljoin) and 1567.
+
+## 7. Plans: conditions and constants
+
+| difference | cause in goopg | PostgreSQL | change |
+|---|---|---|---|
+| conditions on the outer row are tested for each row of the subquery instead of above it: `WHERE l.a+x.id<0 AND l.b>5` | `isPseudoconstantConjunct` (`pseudoconstant_gate.go:127`) refuses outer references on purpose, because goopg's Result evaluates its condition only at Open | `create_gating_plan` (createplan.c:1022); nodeResult.c tests again after a rescan with changed parameters | after §2.1 these are parameters: admit them; `resultOp.Rescan` resets the test |
+| HAVING with an InitPlan only stays above the grouping | `havingClauseMovable` (`havingtowhere.go:95`) works on syntax and refuses every sublink | planner.c:1159: `contain_subplans` is false, an uncorrelated EXISTS is a Param by then; without an empty grouping set it moves to WHERE | admit uncorrelated EXISTS and scalar sublinks; the gate above then makes `One-Time Filter` |
+| `x.a=y.a AND x.a=$1\|4`: y gets `a = x.a` | only written equalities take part in `inferTransitiveEqualities`; `foreignConstantClasses` (`foreignclause.go:87`) is right but only for foreign tables | `generate_base_implied_equalities_const` (equivclass.c): every member against the constant, no pair | make it the general rule |
+| `l LEFT JOIN y ON l.a=y.id+100 WHERE l.a=1`: y is not restricted | the constant is carried only for columns | `reconsider_outer_join_clauses` (equivclass.c:2135), any expression | extend `deriveOuterLinkConstants` to expressions |
+| `a=1 AND a=2` is executed | no check of contradicting constants | `generate_base_implied_equalities_const` makes `2=1`, which folds to false | P17-6 of document 13 |
+| `EXECUTE j(2)` keeps `$1\|4` | expressions over parameters of a custom plan are not folded | `eval_const_expressions` with `boundParams` | fold after parameters are substituted; with document 11 |
+
+Restriction: the general constant rule removes join clauses, so estimates and TPC plans change. PostgreSQL does the same, but keep it a commit of its own.
+
+A `security_barrier` view is flattened, but its own condition is still tested first: with a cheap leaking function goopg showed no hidden row, in WHERE, in ON or below a join.
+The difference is the missing `Subquery Scan` and the condition order by `security_level`. PostgreSQL does not flatten such a view (`is_simple_subquery`, prepjointree.c) and pushes only leakproof conditions (`qual_is_pushdown_safe`, allpaths.c). Do that:
+the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go` tests it, and `subquerypushqual_ast.go` needs `contain_leaked_vars`. The present order is luck of the cost sort and must not be relied on.
+
+## 8. Plans: joins, sorts, upper relations
+
+**FULL joins take no part in the search.** `joinpaths.go:253` offers no path; `planFromItem` always picks a merge join (`planner.go:5224`), or a nested loop. So there is no `Hash Full Join`, no order for what is above, and
+wide inputs. It also hides an error: `a FULL JOIN b ON a.a<b.id` returns rows, PostgreSQL has 0A000 "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions" (joinrels.c:961), raised when no path was found.
+`ON true`, `ON false` and an extra condition beside an equality (`a.a=b.id AND a.b<2`) are legal and work in both. Change: hash and merge paths for `JOIN_FULL` in `hash_inner_and_outer` / `sort_inner_and_outer` manner (joinpath.c), the barrier as in `make_rel_from_joinlist`. The executor marks matched rows for RIGHT, so the hash join needs one more pass.
+The nested loop remains only for a condition without columns; when the pathlist stays empty, raise the error. Size M.
+Entries: 316, 320, 3294, 3304, part of 569 and 585, join "another plan" (4 of 6), upper `FULL JOIN` count.
+
+**Memoize.** `memoizeCacheKeys` (`joinpathsmemoize.go:353`) takes keys only from `IndexClauses`. `get_memoize_path` (joinpath.c:675) takes `ppi_clauses` and `lateral_vars` of any inner path. Change: keys from `paramClauses`
+of the path (foreign scans have them in `foreignparam.go`) and from the lateral references of a subquery. Keep PostgreSQL's refusals: SEMI and ANTI without a unique inner side, volatile functions, a unique inner side whose condition is not completely parameterised. `Cache Mode: binary` for
+lateral references. Entries: 681, scan "goopg has no Memoize above a foreign scan".
+
+**Parameters of an outer relation.** A parameterised path for a *join* relation does not exist for foreign tables, nor for subqueries whose body reads the outer relation below an outer join (1100, 4051).
+`get_joinrel_parampathinfo` (relnode.c) and `reparameterize_path` for appends. The wrapper's part is there: `GetForeignJoinPaths` gets the required outer relations in the `FdwRelContext`; `foreignparam.go` calls it as for base relations. Size M.
+
+**Sorting what is sorted.** `SELECT DISTINCT a ... ORDER BY a` and `row_number() OVER (ORDER BY a)` put a Sort above an index scan with that order. `distinctCandidates` (`distinctpaths.go:282`) and the window step (`planner.go:9850-9900`) work on one finished input
+node. PostgreSQL loops over the whole pathlist and adds a sort only if `pathkeys_count_contained_in` fails (`create_final_distinct_paths` :5043, `create_one_window_path` :4620, planner.c). Change:
+
+- one function `sortedInputs(rel, keys)` that returns for each kept path itself, an incremental sort or a full sort, used for grouping, DISTINCT, windows and ORDER BY;
+- the pathkeys of windows and DISTINCT must be among the `query_pathkeys` (`standard_qp_callback`), or the search drops the ordered path. `setQueryPathkeys` has the place;
+- `LIMIT` over DISTINCT then gets `Unique` over the index scan without another change.
+
+Size M. Entries: scan "DISTINCT and window functions sort what is sorted", the plan part of 271, 649, 657, and upper `LIMIT 2` (4).
+
+**Join order at equal cost** (548, 1398, 1419, 1449, dmljoin "put together in another order"; 1368 and 1547 write another member of the class). Causes, in the order to look at them: the sides of a semijoin (1419 is another tree since the inner EXISTS joins
+the outer list), `t3 LEFT JOIN (t2 LEFT JOIN t1)` against `(t3 LEFT JOIN t2) LEFT JOIN t1`, which is identity 3 of the optimizer README with `commute_above_l/r` in `make_outerjoininfo` (missing in goopg's `SpecialJoinInfo`), and the order in which pairs are tried. The first
+probably follows from §2.8, the second is part of P16-10. What remains then is a tie; look again afterwards.
+585 and 607 are not ties: goopg does not reduce `FULL` and `LEFT` below `RIGHT`. §3 removes them. In 1383 and 1473 a semijoin lies in the nullable side of an outer join. The local plan has PostgreSQL's shape, but the join of the two parts is not offered to the wrapper. The likely reason is that the nullable side reaches the search as one finished input; P16-7 has to confirm this.
+
+**What the server can group.** `groupForeign` (`foreignupper.go:310`) offers finished plan nodes to `GetForeignGroupingPaths`. PostgreSQL calls `GetForeignUpperPaths(root, stage, input_rel, output_rel, extra)` for each upper relation; a partitionwise child grouping needs it per child. Replace the two calls by one with the stage; the
+relations exist (`upperRels`). Together with P17's partitionwise aggregation. In the wrapper (`contrib/postgresfdw/rexpr/resolve.go`):
+
+- `aggregate()` :1172 refuses hypothetical-set aggregates and more than one direct argument. Resolve the direct arguments, then the sort columns; for kind `h` unify each direct argument with its sort column as `ParseFuncOrColumn` does (`unify_hypothetical_args`, parse_func.c). Deparse writes them correctly already. (929, 934)
+- the direct argument of `percentile_cont` needs the implicit cast to float8, which `functionArguments` adds. (929)
+- VARIADIC: the aggregate of 959 is `VARIADIC anyarray`. `collectVariadic` builds the array, but the statement is not pushed; the cause was not traced (candidates: the polymorphic type in `funcCandidate`, or that `ALTER EXTENSION ... ADD AGGREGATE` does not make it shippable). An explicit `VARIADIC array` must be kept in `AggregateCall`. (959)
+- 848, 858, 1088 and 1147 have the same plan. They differ in repeated or unused columns and names: document 14. So do all `group` entries but 872 (constant group key: PostgreSQL drops an InitPlan key as redundant, `groupkeyconst.go` does not).
+
+**The rest.** `lock` (573): one scan returns the rows and the LockRows node with whole-row marks is missing; it appears when `rowCopies` counts marks of subqueries (`foreignsearch.go:299`). `epq` (713 and others): the recheck plan is right, and differs in join order and columns; compare again after P16-9 and document 14; until then their reason is `join`.
+`ORDER BY` an expression that a view computes: the pathkey is the view's column and not its expression; expand it when the view is flattened (`setQueryPathkeys` runs with `ctx.pulledDerived` known). A hashed subquery is planned before its use is known: `subplan_is_hashable` (subselect.c) decides after planning in PostgreSQL too, but on
+the columns that the outer query needs; P18-5. "Another scan order": which side starts first follows from the plan; what then remains is a test matter.
+
+**Permissions.** `SELECT s2.a FROM s2, s1 WHERE false` and `EXPLAIN` of any query succeed without rights on s1. Each scan checks for itself when it opens (`executor/operators_storage.go:1609`, `operators_indexonly.go:152`, `fdwapi.go:326`). PostgreSQL checks all `RTEPermissionInfo` in `InitPlan` →
+`ExecCheckPermissions` (execMain.c:582), so also for EXPLAIN and for relations that the plan dropped. Change: the resolver records `(relation, role, required bits, columns)` per statement in `rtableScope` and the root plan carries the list; `checkPermissions` runs before the first Open, in EXPLAIN too, and the checks in the scans go away.
+The role of an entry is *empty* for "the user who runs the statement" (`checkAsUser` = 0) and is filled in at the check; relations inside a view carry the view's owner. The check runs at **every execution**, also of a finished plan: a plan
+in the cache is shared by all sessions (document 15 §7), and `PREPARE; SET ROLE; EXECUTE` must fail or pass for the new role. A role fixed while planning would give the rights of whoever planned first. Test both, and a view, with two roles.
+No row leaks today, but existence and plans do. The error has no position: goopg prints a LINE that PostgreSQL does not. Size M; removes "permissions are checked when a scan starts" (scan).
+
+## 9. Violations of the coupling rule
+
+The core has rules for "a foreign table is present" where PostgreSQL has none. All are corrections that belong to every statement:
+
+| place | becomes |
+|---|---|
+| `keepWrittenSides`, gate in `reduce_outer_joins.go:219` | general (2.6), then removed by §3 |
+| `foreignClausePlaces`, gate `hasForeign` in `relfromjoinlist.go:694` | general: relids of an ON clause of an outer join (2.4). Lifted in the trial without a new difference |
+| `semiAcrossOuterJoin`, `joinsearchlevel.go:251, 264` | `MinLefthand` (2.4) |
+| `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7) |
+| `targetJoinsSafe` | removed (§6) |
+| `planForeignChange` beside `planUpdate` | one path (§6) |
+| `FdwUpperRoutine` with finished nodes | `GetForeignUpperPaths` per stage (§8) |
+
+`addForeignJoinPaths` (`foreignjoin.go:113`) is called at the place of `add_paths_to_joinrel` and is right as it is.
+
+## 10. Tests
+
+- `internal/testport/join_semantics_test.go` (P16-1): the queries of §1 to §5 with rows recorded from PostgreSQL 18.3, on local tables. Queries that depend on the plan run under each of `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop` off.
+- §2.0 and §2.10 with their tables, each query also under `enable_hashjoin` and `enable_mergejoin` off, and with `enable_bitmapscan` off.
+- The generator as a tool, `scripts/join-fuzz.py`, as described below. Not in a gate, since it needs a PostgreSQL. Each task of §2 and §3 runs seeds 1 to 6 with and without the large table before and after, and records the counts. The goal after P16-7 is zero of 20,000.
+- Every task that touches the planner: `scripts/tpch-spotcheck.sh`, the TPC-DS SF0.25 gate, TPC plan captures. Row counts alone do not show a plan change.
+- Isolation tests for §6, the regression cases `join`, `subselect`, `aggregates`, `update`, `merge`, `rowsecurity`, `privileges`: the number of differing lines must fall.
+
+### The generator
+
+About 230 lines of Python, no library; one persistent `psql -X -q -At` per server with `VERBOSITY=verbose` and `statement_timeout` 5 s. A query ends with `\echo` of a counter; end of file means a lost connection, and the session is opened again, with a pause and a limit.
+PostgreSQL can be lost too: the oracle is an assertion build and aborted three times (two assertions, `execUtils.c:648` and `pathkeys.c:1268`), each time on LATERAL over a UNION ALL. Discard such a query and wait for the recovery, or use `NO=union`.
+
+- **Tables**, analyzed, all but t0 and t5 with 4 to 6 rows and NULLs: `t0(a,b)` empty; `t1(a primary key, b, c)`; `t2(a, b, d not null)`, index (b,a); `t3(a unique not null, e)`; `t4(a, b, f)`, index (a). With `BIG=1` also
+  **`t5(a primary key, b, c)`, 3000 rows**, `b = nullif(i%50,7)` with an index, `c = nullif(i%7,3)`: small outer sides then take an index on it. At most one t5 in a query, or it runs into the timeout.
+- **Grammar**: random and recursive. A node is `N(parts, alts)`: parts are texts and nodes, alts are simpler replacements (`true` for a condition, one side for a join, `1` for a value, nothing for a WHERE).
+  - FROM: 1 to 4 relations split at random; inner, LEFT, RIGHT, FULL; a right side of several relations in parentheses; ON is a comparison of both sides plus random conditions. A relation is a table, a derived table (plain, DISTINCT, GROUP BY with HAVING, a set operation) or LATERAL.
+  - With `BIG=1` half of the joins inside a sublink or LATERAL have a key that **mixes a sibling and an outer column**: `s.a = i.a + o.a`.
+  - Values: columns, constants, `coalesce`, `+1`, scalar sublinks (an aggregate, an aggregate of outer columns, `ORDER BY 1 LIMIT 1`, and with `BIG=1` a bare `SELECT value FROM t WHERE t.x = outer` without LIMIT, where the value may read the outer row: §2.10).
+  - Conditions: comparisons, IS NULL, IS DISTINCT FROM, AND, OR, NOT, EXISTS, IN, NOT IN, ANY, ALL; in sublinks half of the WHERE conditions compare with an outer column.
+- **Verdict**: PostgreSQL first. An error there other than 21000 discards the query. Then sorted rows are compared; two errors are equal if the SQLSTATE is. Classes: `W` other rows, `M` missing error, `E` plus the message with numbers and names masked.
+- **Shrinking**: replace nodes by their alternatives as long as the class stays the same, at most 400 attempts, for the first K queries of a class.
+- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct). Output: number of queries, queries per class, shortest examples.
+- **Comparing two builds**: same seed with `N` and `K=0`, then `diff` of the two `LOG` files. A run limited by time does not compare the same queries.
+
+## Tasks
+
+| id | what | needs | size | files mostly | verified by; entries removed |
+|---|---|---|---|---|---|
+| P16-1 | Tests of §10 with a list of known failures; the generator | – | S | `testport/join_semantics_test.go`, `scripts/join-fuzz.py` | – |
+| P16-2 | Small wrong results, in this order: **levels of outer references below a nested loop (2.0)**, the value map (2.10), NULL in ANY/ALL (2.3), `walkExprTree` (2.2), upper Vars and leftover conditions of ANY (2.8), volatile keys (2.7), OR clauses (2.4), gate of `keepWrittenSides` (2.6) | P16-1 | M, one commit each | `createplannl.go`, `paramjoin.go`, `createplanjoin.go`, `executor/expr.go`, `unnest.go`, `jointreepullup.go`, `joinrestrict.go`, `orclauses.go`, `reduce_outer_joins.go` | the queries of 2.0 and 2.10; generator, also with `BIG=1`; 1067 |
+| P16-3 | Panics (2.9); a panic in planning becomes an error | – | S | `searchedtree.go`, `derivedpullup.go`, `postmaster` | generator: no lost connection |
+| P16-4 | Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1) | P16-2 | L | `sublinkjoinclause.go`, `subplan_lower.go`, `joinsearchseam.go`, `unnest.go` | generator; TPC plans unchanged |
+| P16-5 | Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted | P16-4 | M | `jointreepullup.go`, `specialjoin.go`, `joinsearchseam.go`, `remove_self_joins.go`, `foreignclause.go` | generator; join and dmljoin tests |
+| P16-6 | `tableoid` of a missing row (§4) | – | S | `planner.go`, `foreignsearch.go` | join "tableoid is not NULL for the missing row" |
+| P16-7 | Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6) | P16-5 | L | `parser/ast.go`, grammar, `planner.go`, `reduce_outer_joins.go`, `derivedpullup.go`, `foreigndirect.go` | generator at zero; 585, 607, 1567, probably 1383 and 1473; join "does not reduce this FULL join"; dmljoin "a subquery or a view in FROM", "an outer join in USING" |
+| P16-8 | One conversion of EXISTS and IN; lateral bodies; the legacy one deleted | P16-4, P16-7 | L | `jointreepullup.go`, `unnest.go` | probably 1419; TPC-DS plans compared |
+| P16-9 | Aggregate levels (§5) | P16-4 | M | resolver, `planner.go` | 914, 925 |
+| P16-10 | FULL joins in the search, 0A000 when no path exists; identity 3 for outer joins; tie order (§8) | P16-7 | M | `joinpaths.go`, `specialjoin.go`, `operators_join_agg.go` | 316, 320, 548, 3294; join and upper "another plan" with FULL |
+| P16-11 | `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW | P14-1, P14-7b, P14-7c, P16-5, P16-7, P17-1 | L | `planchange.go` (new), `planner.go`, `plan.go`, `foreignmodify.go`, `epqplan.go`, `operators_storage.go`, `operators_explain.go` | isolation family with `eval-plan-qual`; regress `update`, `delete`, `join`, `rowsecurity`, `updatable_views`; the 3000-row case under 20 ms; EXPLAIN as PostgreSQL's. From P14-14: 1557, 1600, 1621, 1630 lose `epq` |
+| P16-12 | MERGE as a join | P16-11 | M | `operators_merge.go`, `planner.go` | regress `merge`, isolation `merge-*` |
+| P16-13 | Constants, gates on outer rows, HAVING (§7) | P16-4 | M | `pseudoconstant_gate.go`, `havingtowhere.go`, `foreignclause.go`, `joinsearchseam.go` | 696; join "a constant is not carried over", "checks the condition on the outer row above"; upper "keeps a condition on an InitPlan" |
+| P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
+| P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
+| P16-16 | Permission checks before execution (§8) | – | M | `rtableScope`, `executor`, `postmaster` | scan "permissions are checked when a scan starts" |
+| P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |
+| P16-18 | `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8) | – | M | `foreignupper.go`, `contrib/postgresfdw/upper.go`, `rexpr/resolve.go` | 929, 934, 959 |
+
+Entries with `output`, `unique`, `rtindex` or `columns` as a second reason stay listed until document 14 has removed that part.
+
+Order: the waves of document 15 §5. P16-1, P16-2, P16-3 and P16-6 come first; the first item of P16-2 (§2.0) gives wrong rows for ordinary queries with default settings and must not wait for anything. P16-4, P16-5 and P16-9 follow. P16-7 is the key to the rest. P16-11 is the most expensive and riskiest task, and the one with the largest gain in time; P14-15, P16-12 and P17-10 wait for it.
+P16-14, -16, -17 and -18 can be done at any time.

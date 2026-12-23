@@ -43,6 +43,12 @@ beforehand. The framework itself is core functionality, as upstream.
 | [07-expressions-and-deparse.md](07-expressions-and-deparse.md) | Resolved expression IR, shippability, remote SQL generation |
 | [08-utility-commands.md](08-utility-commands.md) | EXPLAIN, ANALYZE, TRUNCATE, COPY, IMPORT, partitions, async append |
 | [09-testing-and-rollout.md](09-testing-and-rollout.md) | Oracle setup, differential tests, gates, phase order |
+| [10-core-durability-ddl-triggers.md](10-core-durability-ddl-triggers.md) | Part two: restart and crash safety of DDL, triggers, locks, exact names (P14) |
+| [11-core-types-functions-expressions.md](11-core-types-functions-expressions.md) | Part two: function resolution, domains, folding, inlining, text search, messages (P15) |
+| [12-planner-joins-and-upper.md](12-planner-joins-and-upper.md) | Part two: sublinks, outer joins, UPDATE and DELETE as joins, aggregates (P16) |
+| [13-planner-partitions-and-appends.md](13-planner-partitions-and-appends.md) | Part two: routing, pruning, constraint exclusion, partitionwise plans (P17) |
+| [14-target-lists-and-explain.md](14-target-lists-and-explain.md) | Part two: evaluation order, target lists, Inner Unique, EXPLAIN (P18) |
+| [15-roadmap-part-two.md](15-roadmap-part-two.md) | Order, owners, coupling and data of old clusters for P14 to P18 |
 | [appendix/](appendix/) | Survey of goopg at 63f27f2eb with `file:line` references (inputs to this design) |
 
 Line numbers of goopg files are as of commit 63f27f2eb and will drift; function

@@ -1,0 +1,395 @@
+# 10 — Durability, DDL, triggers and row changes in the core
+
+- Status: proposed
+- Date: 2026-12-23
+
+Oracle: PostgreSQL 18.3 under `postgres/`; C paths are relative to `src/backend`. goopg paths are relative to `internal/`, lines as of
+79d9d5008. Every finding was run against goopg and PostgreSQL side by side, on local tables. All of it is core work without mention of
+foreign tables. Two existing workarounds for foreign tables disappear: `withPartitionTriggers` (§9) and `setLocalJoin` for UPDATE and DELETE (§13).
+
+## 1. Findings
+
+| # | Finding | Kind | Section |
+|---|---|---|---|
+| 1 | A row changed twice by one statement (`WITH u AS (UPDATE t ...) UPDATE t ...`) becomes two live rows, also with a primary key | corrupt data | 2 |
+| 2 | UPDATE ... FROM without RETURNING loses its change when the row was changed concurrently | lost update | 2 |
+| 3 | DROP COLUMN renumbers the columns; column privileges move to another column at once, indexes after a restart, and a primary key can vanish | wrong privileges, corrupt data | 3 |
+| 4 | Lost at every restart: triggers, indexes of partitioned tables, rules, comments, default ACLs, parameter ACLs, languages; schemas with upper-case letters unreachable | lost objects | 4, 5 |
+| 5 | Names that differ only in case are one name: `DROP SCHEMA "Sc" CASCADE` drops the tables of `sc` | data loss, false error | 5 |
+| 6 | A template and its clone share ACLs | wrong privileges | 6 |
+| 7 | DROP FUNCTION ignores all dependents but partition keys, functions and wrappers | broken objects | 7 |
+| 8 | Uncommitted DDL is visible to all sessions; CREATE ROLE is not undone by ROLLBACK | wrong result | 8 |
+| 9 | Triggers of partitioned tables: not cloned, not fired by UPDATE and DELETE nor by changes of the partition itself | not executed | 9 |
+| 10 | FOR UPDATE on a partitioned table returns the old version; in a join it locks nothing | lost lock | 10 |
+| 11 | FOR UPDATE accepted where PostgreSQL refuses it, and locks nothing | missing error | 10 |
+| 12 | A field of OLD/NEW without a row is an error; no `xmin`, `xmax`, `cmin`, `cmax`; no `RETURNING WITH` | false error | 11 |
+| 13 | A data-modifying WITH runs to its end when it is first read | order | 12 |
+| 14 | UPDATE ... FROM and DELETE ... USING: quadratic, not in EXPLAIN, incomplete recheck | slow, wrong result | 13 |
+| 15 | `pg_get_viewdef` returns the source text for most views | wrong text | 14 |
+| 0 | Statements that rewrite a table do it in place: a crash in an open DROP COLUMN, ALTER COLUMN TYPE or TRUNCATE leaves the table empty; ALTER COLUMN TYPE leaves all its indexes empty, also when it commits | data loss, wrong result | 16 |
+| 16 | A row that references itself violates its own foreign key: `CREATE TABLE s(x int PRIMARY KEY, z int REFERENCES s)`, `INSERT INTO s VALUES (1,1)` | false error | 2 |
+
+**Did not reproduce.**
+- *CHECK constraint lost in a database made with TEMPLATE.* The test passes 8 of 8 times here; on 122a70841^ it failed 1 of 8. Cause:
+  `LookupTableByOIDAllDBs` (`catalog/catalog.go:8244`) iterates a Go map, and template and clone have the same table OIDs, so the
+  constraints of both were sometimes attached to one of them. Fixed by 122a70841 (`tableOfHeapRow`, `initdb/table_reload.go:69`). The remaining callers have the same defect (§6).
+- *"short read at block"* for `FOR UPDATE OF` with ORDER BY over a FULL-join subquery: equal to PostgreSQL in every form tried; probably fixed by P13-2. Remove the entry.
+- *EPQ of joins missing altogether.* 18 forms with RETURNING already agree (join, view, partition, subquery, function, CTE, LEFT JOIN, self-join, MERGE). README and 06 §7 are partly stale. What remains is in §2, §10, §13.
+- *pg_get_viewdef ignores search_path*: only where it falls back to the source text.
+
+## 2. Rows changed twice
+
+**Repro.** `t(a int primary key, b int)` holds (1,1).
+
+| Statement | PostgreSQL | goopg |
+|---|---|---|
+| `WITH u AS (UPDATE t SET b=b+1 RETURNING b) UPDATE t SET b=b+10 RETURNING b` | one row (1,11) | (1,2) and (1,11) |
+| `WITH u AS (UPDATE t ...) DELETE FROM t RETURNING b` | no row | (1,2) remains |
+| `WITH u AS (UPDATE ..+1), v AS (UPDATE ..+100) SELECT (SELECT count(*) FROM u),(SELECT count(*) FROM v)` | 1, 0; one row | 1, 1; two rows |
+
+**Cause.** `isSelfModifiedWrite` (`executor/operators_storage.go:4737`) is asked only on the delete-and-insert path of UPDATE (6061, 7102).
+`tryApplyHOTUpdateOut` (5182) checks only for *other* transactions at 5291 and stamps a row that this command has changed already. The DELETE loop (7989) checks
+only for others too. The test does not look at cmax, so it cannot tell "same command" from "a trigger's command".
+
+**PostgreSQL.** `HeapTupleSatisfiesUpdate` gives the status, the *caller* decides (all in nodeModifyTable.c). "Same command" is `tmfd.cmax == es_output_cid`; "later" is a trigger or a volatile function.
+
+| Status | UPDATE (`ExecUpdate`) | DELETE (`ExecDelete`) | MERGE (`ExecMergeMatched`) | ON CONFLICT (`ExecOnConflictUpdate`) |
+|---|---|---|---|---|
+| own change, same command | skip | skip | 21000 `MERGE command cannot affect row a second time` + HINT | XX000 `unexpected self-updated tuple`; cannot happen |
+| own change, later command | 27000 `tuple to be updated was already modified by an operation triggered by the current command` + HINT | same, `deleted` | same, `updated or deleted` | as above; from its `ExecUpdate`, after a BEFORE trigger, the 27000 of UPDATE |
+| invisible | XX000 | XX000 | – | own xmin: 21000 `ON CONFLICT DO UPDATE command cannot affect row a second time` + HINT; else XX000 |
+| updated by another | lock the newest version, recheck, retry | same | recheck the join; no longer matched → NOT MATCHED | start the row again (look for a conflict anew) |
+| moved to another partition | 40001 `tuple to be locked was already moved to another partition due to concurrent update` (heapam_handler.c:415) | same | same; 40001 `tuple to be merged was ...` (3399) when the lock succeeds | as "updated" |
+| deleted by another | skip | skip | go on with NOT MATCHED | start again |
+| updated or moved / deleted, REPEATABLE READ and up | 40001 `could not serialize access due to concurrent update` / `... concurrent delete` | same | same | same |
+
+goopg today: both 21000 are right for rows matched twice (`mod.hasDuplicate`, `operators_merge.go:550`; `writtenPtrs`, `operators_upsert.go:490,610`) and **must stay**; none of the 27000 is raised (tried: UPDATE, DELETE, MERGE, ON CONFLICT with a BEFORE
+trigger that updates the row); the moved row has 0A000 (`errMovedToAnotherPartition`, `operators_storage.go:970`, and 8582); a concurrent delete is reported as `concurrent update`. MERGE after a data-modifying WITH that changed the row multiplies it (5 rows for 2 keys).
+
+**Change.** One function `heapTupleUpdateStatus(ctx, hdr) tmResult` (`tmOK`, `tmInvisible`, `tmSelfModified` with cmax, `tmUpdated`, `tmDeleted`, `tmBeingModified`), a port of
+`HeapTupleSatisfiesUpdate` with `tmDeleted` and a flag "moved" (ctid sentinel) besides, in a new `executor/tuple_update_status.go`. Every place that stamps an xmax calls it under the page lock: the HOT path, both
+UPDATE loops, DELETE, `updateWithFrom`, `deleteWithUsing`, MERGE, ON CONFLICT, the partition move, foreign key actions. `isSelfModifiedWrite` and
+`concurrentlyUpdated` stay as thin wrappers until no caller is left. `cmax` comes from the combo store (`transam.GetCmax`). The HOT function returns the status instead of a bool; each caller applies its
+column of the table. The function itself never decides to skip.
+
+**Lost updates of UPDATE ... FROM** (`updateWithFrom` 8199, `deleteWithUsing` 8829), fixed in the loops now, since §13 is large:
+- `fromPortion` is kept only for RETURNING (`needFromForReturning`). Without it, the recheck evaluates `FromPred` without the FROM columns and drops the row
+  (`UPDATE t SET b=t.b+1 FROM s WHERE s.a=t.a` against a concurrent `b=50`: PostgreSQL 51, goopg 50). Always keep it.
+- `seen[key]=true` (8449, 8966) is set before the recheck. A second join row for the same target is never tried when the first fails. Set it only after the change;
+  collect all join rows of a target in join order.
+- BEFORE ROW triggers get the old version of the row before the wait. Order as in `ExecBRUpdateTriggers` → `GetTupleForTrigger`: lock, recheck, then fire with the new OLD row and recomputed NEW.
+- `NOT EXISTS` in DELETE: PostgreSQL rechecks only rows of marked relations and deletes; goopg evaluates the sublink again and keeps. Needs §13.
+
+**Self-referencing foreign key.** The check runs inside the row loop, before the row is visible to it. PostgreSQL's `RI_FKey_check_ins` is an AFTER ROW trigger and fires at the end of the statement.
+Queue the immediate checks with the after-row triggers (`after_trigger.go`) under the same ordering by trigger name; `VALUES (2,3),(3,2)` must pass as well. Deferred checks already work this way.
+
+**Risks.** Rows that a trigger or a volatile function of the same transaction changed now raise 27000 where goopg silently went on; that is PostgreSQL's behaviour, but the
+regress expected files must be compared. pgbench smoke covers the hot path; the extra test is one comparison of an already loaded header.
+**Tests.** Table test for the status function, and one SQL case for each cell of the table that can be reached, the two 21000 among them (duplicate source rows with UPDATE and with DELETE; duplicate keys in VALUES); the statements above with and without index, HOT and not HOT, inside a savepoint; isolation family (`eval-plan-qual*`, `update-locked-tuple`, `merge-*`, `partition-key-update-*`).
+
+## 3. Attribute numbers after DROP COLUMN
+
+**Repro.** `CREATE TABLE agr(a int, b int, c int); GRANT SELECT(b) ON agr TO r; ALTER TABLE agr DROP COLUMN a;` → `r` may now read `c` and not `b`.
+`CREATE TABLE dk(a int, b int, c int UNIQUE, d int, e int); CREATE INDEX dk_e ON dk(e); ALTER TABLE dk DROP COLUMN b; ALTER TABLE dk ADD COLUMN n int;`, restart:
+`dk_c_key` is on `d`, `dk_e` on `n`. Uniqueness of `c` is no longer enforced and the index holds keys of another column. If the old number is larger than the number of columns, the loader drops the key: `t(a, b, c int PRIMARY KEY)`, DROP COLUMN `b`, restart:
+the table has **no primary key and accepts a duplicate**. Extended statistics lose a column in the same way.
+
+**Cause.** `ddlOp.dropColumn` (`executor/operators_ddl.go:30295`) rewrites the heap without the column (§16) and renumbers the others (phase 2). It writes new
+pg_attribute rows but leaves the numbers in the other catalogs: pg_index.indkey, pg_statistic_ext.stxkeys, column ACLs (`attrACLs`), and probably pg_statistic.staattnum,
+pg_partitioned_table.partattrs, pg_publication_rel.prattrs, pg_depend.refobjsubid, column comments. The reload reads `tbl.Columns[attnum-1]` (`initdb/open.go:5004`, 5067).
+
+**PostgreSQL.** `RemoveAttributeById` (catalog/heap.c) keeps the number: `attisdropped`, `atttypid = 0`, name `........pg.dropped.N........`. The heap is not rewritten, so an older snapshot still sees the rows.
+
+**Decision.** Keep removing the column physically, but safely (§16), and renumber everything (P14-2). `attisdropped` is not done first: `tbl.Columns` is read in about 1800 places outside tests and its length in about 570. A place that is missed decodes the wrong column
+without an error, the same class of damage as today. The way chosen touches one function, and the new file is needed for the other statements anyway.
+1. *P14-2:* `renumberAttributes(ctx, tbl, dropIdx)`: for every catalog in the list above stamp the old row, write the new one, shift the keys of the in-memory maps, with undo. A test walks the catalogs that hold attribute numbers
+   (`pg_catalog_fk_data.go`) and fails for one that is neither handled nor listed as exempt.
+2. *Later, a milestone of its own:* `attisdropped`. The gain is `attnum` as in PostgreSQL, physical standby and `pg_upgrade` compatibility. It needs no conversion: tables without the column are valid tables that never had it.
+
+**Clusters that are already wrong.** At load, an `indkey` larger than the number of columns, or one that differs from the `conkey` of its constraint, is certain damage: WARNING with table and index, and the index is marked invalid instead of being left out or used. An
+`indkey` that is only shifted cannot be recognised. The guide says for every table that ever had a column dropped:
+look for a missing primary key (`SELECT oid::regclass FROM pg_class c WHERE relkind='r' AND oid>=16384 AND NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=c.oid AND contype='p')`), look for duplicates
+(`SELECT key, count(*) FROM t GROUP BY key HAVING count(*)>1`), then drop and create its indexes and constraints; REINDEX does not help. Check column GRANTs (`\dp`) and extended statistics too.
+
+## 4. Catalog rows that are not written
+
+After a clean stop, and equally after `kill -9`, these are gone:
+
+| Object | Now | Catalog to write and reload |
+|---|---|---|
+| user triggers, `tgenabled` | `tbl.Triggers` only (`execCreateTrigger`, `operators_ddl.go:22785`) | pg_trigger 2620 (§9), pg_class.relhastriggers |
+| indexes of partitioned tables, their pg_inherits links, `relispartition` | written, but skipped by `loadUserIndexesFromHeapForDB` (`initdb/open.go:4782`); a partition created later gets **no index** and its primary key is not enforced | read relkind `I`, then `IndexPartitionChildren` from pg_inherits |
+| foreign key to a partitioned table | loads as `REFERENCES p()` because the key above is missing | follows from the line above |
+| rules | `tbl.Rules` and a compat registry (`execCreateRule` 23054) | pg_rewrite 2618; views already do (`sys_pg_rewrite.go`) |
+| comments | `catalog.SetComment` | pg_description 2609, pg_shdescription 2396 |
+| default privileges | `catalog/default_acl.go` | pg_default_acl 826 |
+| `GRANT ... ON PARAMETER` | `parameterACLOIDs` | pg_parameter_acl 6243 |
+| user languages | `userLanguages` | pg_language 2612 |
+| list bound `IN (7, NULL)` of an attached partition | printed as `IN (7, )`, gone after a restart | `relpartbound` text of the pg_class row |
+
+The heaps exist as empty files (`initdb/initdb.go:1872`). All other kinds tried (constraints, policies, statistics, operators, aggregates, casts, collations, reloptions,
+column ACLs, sequences, partition bounds, extensions, text search, access methods) survive.
+
+**Old clusters: partitioned indexes.** Partitions made after a restart have no index and may hold duplicates. Once P14-4 loads the parent's index it would look valid, and the planner's uniqueness proofs would trust it. So at load, compare for each partitioned index the partitions of
+the table with the index partitions (pg_inherits). If one is missing: `indisvalid = false` on the parent, which PostgreSQL also uses for this state (`validatePartitionedIndex`), and a WARNING naming index and partition. Uniqueness is then neither trusted nor a target of ON CONFLICT or a new foreign key.
+The guide: find duplicates with `SELECT k, count(*) FROM parent GROUP BY k HAVING count(*) > 1`, remove them, then `CREATE UNIQUE INDEX i ON part (k)` and `ALTER INDEX parent_idx ATTACH PARTITION i`, which makes the parent valid when the last one is attached. For a primary key:
+`ALTER TABLE part ADD PRIMARY KEY (k)` first. P14-4 has to test that these statements work on such a cluster.
+
+**Change.** Follow the existing pattern of `sys_pg_policy.go`: a file `executor/sys_pg_<name>.go` with column list, writer, stamping by OID, index entries, and a loader in `runCatalogReloads`
+(`initdb/catalog_heap_reload.go:2399`) that runs after tables and functions. Order: trigger → index of partitioned table → description → the rest. The action of a rule is stored as text in `ev_action` in
+the form the view writer uses for non-canonical trees; which rules goopg executes does not change here.
+A generic guard: `TestCatalogRestartParity` creates one object of every kind, compares a fixed list of catalog queries before and after a restart, and fails on any difference. The kinds of the table and of the list above are its start.
+
+**Also seen.** After a clean stop, sequences and identity columns skip up to 32 values. PostgreSQL logs 32 ahead (`SEQ_LOG_VALS`) but the page holds the true value, so only a crash skips. The reload must take
+`last_value` from the page; `sys_pg_sequence.go`. `nextval('"S 1"."Sq"')` does not parse quoted names: use the splitter of `to_regclass`.
+
+## 5. Names are case-sensitive
+
+**Symptom.** Columns `n` and `"N"` are refused (42701 false), `cc."N"` is ambiguous, NATURAL and USING join `n` with `"N"`; types, aggregates, roles, collations, publications, CTEs, FROM aliases and windows collide;
+`"Ag"(x)` runs `ag`; schemas `"Sc"` and `sc` are one, so dropping one drops both. After a restart `"S 1"."T 1"` does not exist.
+
+**Cause.** The lexer folds correctly (`parser/lexer.go:188`), so every name after it is exact. But the code folds and compares without case again: `EqualFold`/`ToLower` occur in catalog 277, executor 1082,
+optimizer 569, parser 474, postmaster 117 places. Roughly 290 concern columns, 250 relations and aliases, 110 schemas, 47 roles, 330 types. Tables are already exact (`key`, `catalog.go:14269`), schemas are folded:
+`RegisterSchema` 15304, `SchemaOID` 14925, `schemaOIDInLocked` 14998, `SchemaHeapTID` 15066, rename 15423, reload `catalog_heap_reload.go:277`. `SchemaNameForOID` returns the folded name, so the reloaded table gets the key `s 1.T 1`.
+The pg_namespace heap has the true name.
+
+**PostgreSQL.** `NameData` comparison with `strcmp`; only `downcase_truncate_identifier` in the scanner folds. A few places compare options with `pg_strcasecmp` (EXPLAIN options, GUC names, storage parameters: exact after folding).
+
+**Change.** Replace per object kind, exact comparison everywhere, no compatibility layer, since a folded map key would keep the collision. Each kind is one commit:
+1. *Schemas* (S/M, 110 places). Fixes the restart loss, the wrong `DROP SCHEMA`, and `search_path = "Sc"`. Heaps need no conversion.
+2. *Columns* (M/L): duplicate checks `operators_ddl.go:4010`, 4205, 7216, `copy.go:179`, `planner.go:15920`; name resolution `planner.go:21094-21238`, `analyzer.go:2431-2512`; USING/NATURAL; index, constraint, trigger and
+   ACL lookups; `_old_<col>` in PL/pgSQL. First `catalog.Table.ColumnIndex(name) int` and `SameName(a, b)`, which is `==`; then replace.
+3. *Aliases, CTEs, windows, cursors, prepared statements* (S).
+4. *Types* (M): `domainKey` 4822, `enumKey` 4871, `compositeKey` 4879, `rangeKey` 4887 become (schema, name); today two schemas cannot have types of the same name either. Built-in type names need an alias table for the grammar only.
+5. *Functions, aggregates, operators, collations, publications, roles, tablespaces* (M): `routines.go:266,791,870`, aggregates 5549-5659 (also not separate per database), roles 18450-18752. Overlaps with document 11 §2; after P15-2.
+
+**Risk.** A place that relied on folding because a *caller* builds a name in upper case (virtual catalogs, `"char"` types, information_schema, internal SQL). Therefore after each kind: the whole regress runner against the pinned results, not picked cases,
+and `rg` for the removed helper. A vet-style test `TestNoCaseFoldingOfIdentifiers` lists the remaining allowed files and fails for new ones.
+
+## 6. State keyed by OID only
+
+`tableACLs map[uint32]…` (`catalog.go:3471`) and the other ACL maps (`tableACLGrantor`, `tableACLOrder`, `aclItems`, `relACLEmptied`, `relACLOwnerRevoked`, `aclOwnerDisplay`, `attrACLs`, `attrACLOrder`, `attrACLGrantor`, `tableACLChangeXID`)
+have the OID as key. A clone made with TEMPLATE has the OIDs of its template, as in PostgreSQL: `REVOKE` in the template and `GRANT INSERT` in the clone show the same ACL in both, also after a restart.
+
+**Change.** Type `objKey{db, oid uint32}`, db = 0 for shared objects (`IsSharedRelation`, roles, databases, tablespaces, parameters). All accessors in `acl_restore.go`, `initdb/acl_reload.go`, `SnapshotACLEntry` and
+`SnapshotColumnACL` take it. Comments already have the database in their key. Then remove `LookupTableByOIDAllDBs` and `LookupIndexByOIDAllDBs`: callers `sys_pg_statistic_ext.go:86`, `heap_fillfactor.go:37`, `operators_vacuum.go:624,653`,
+`operators_lockrows.go:1129`, `catalog_heap_reload.go:1144,1226,1401,3126,3301,4576`, `foreign_depend.go:167`, `acl_restore.go:233`, `publishable.go:135,185`, each knows its database or the RelFileNode. The lookups without a database argument
+(`deferred_unique.go:105`, `operators_ddl.go:9622`, `routingRoot` `operators_storage.go:8817`, `IndexPartitionChildren` 6346) use the default database and are wrong elsewhere; make the argument mandatory so that the compiler finds them.
+**Test.** Two databases by TEMPLATE; ACL, column ACL, statistics, VACUUM fillfactor and deferred unique in each, before and after a restart.
+
+## 7. Dependencies of functions
+
+**Symptom.** DROP FUNCTION succeeds although an operator, aggregate, default, CHECK, generated column, view, index expression, trigger, cast, policy, operator class, domain or SQL-body function uses it. The operator then fails with a wrong message.
+PostgreSQL: 2BP01 `cannot drop function f(integer) because other objects depend on it`, DETAIL per object, HINT; CASCADE drops them with a NOTICE. Similarly DROP COLUMN and ALTER TYPE of a column that a view uses are allowed.
+
+**Cause.** `execDropFunction` (`operators_ddl.go:21135`) knows three cases by hand. goopg has no general pg_depend; there are two engines: `planDrop`/`performDeletions` (`drop_foreign.go:33,102`), a port of
+`findDependentObjects` and `reportDependentObjects`, and `drop_type_dependents.go` with its own `typeDepNode`.
+
+**PostgreSQL.** `recordDependencyOnExpr` (catalog/dependency.c) at creation; `performMultipleDeletions` at drop.
+
+**Change.** Do not write pg_depend rows now (that is M/L more and needs every creator). Compute the reverse edges at drop time from the catalog, through the existing engine:
+- `exprRefs(expr) []ObjectAddress` over the *resolved* expression: functions, operators, types, columns, collations (`find_expr_references_walker`). Matching by name as today (`funcExprContainsName`) is wrong with overloads and schemas.
+- `dependentsOf(addr) []*dropObject` walks the kinds of the list above. `dropObject` gets constructors per kind: `dropOperatorObject`, `dropAggregateObject`, `dropTriggerObject`, `dropConstraintObject`, `dropDefaultObject`, `dropViewObject` ...; those of `typeDepNode` move there and its engine goes away.
+- `execDropFunction`, DROP OPERATOR, AGGREGATE, CAST, DROP COLUMN and DROP TYPE use `performDeletions`. Rename `drop_foreign.go` to `dependency.go`; it is not specific to foreign objects.
+
+**Risk.** Regress files where goopg accepted a DROP by mistake and later statements depend on it; order of DETAIL lines (`compareDropObjects`, newest OID first).
+**Tests.** One statement per kind, RESTRICT and CASCADE, message compared; regress `create_function_sql`, `create_operator`, `create_aggregate`, `dependency`, `drop_if_exists`.
+
+## 8. Uncommitted DDL
+
+**Symptom.** Of 23 kinds of DDL tried, other sessions see 21 before the commit: names of new tables, schemas, types, roles; GRANT, COMMENT, OR REPLACE, RENAME, ADD COLUMN, dropped types and views. Script line 3199: `DROP TYPE "Colors" CASCADE` in an open
+transaction, and the remote session already gets `???` as the type name. ALTER TABLE does not block a reader (`AccessExclusiveLock` is not taken for ADD COLUMN and RENAME; DROP TABLE and TRUNCATE do block).
+
+**Cause.** The registries of `catalog.InMemory` hold one value per object. The undo journal (`catalog/undo_journal.go`) restores it at ROLLBACK; nothing hides it before.
+
+**PostgreSQL.** Catalog rows are MVCC; `systable_beginscan` reads with a catalog snapshot, `AcceptInvalidationMessages` runs at lock time.
+
+**The real fix** is smaller than a versioned catalog, because the locks allow only one uncommitted writer for an object: keep the *before-image*. The journal already computes (map, key, old, new) for every change of a transaction.
+- `inMemoryState` gets `uncommitted map[entryRef]beforeImage{xid, old any, had bool}`; the journal adds an entry at the first change of a key and removes it at commit or abort. Later changes of the same transaction keep the first image.
+- Every session reads through a view that knows its top-level XID, as DDL statements already do with `WithUndo`. A lookup that hits an entry with another XID returns the before-image; the usual case costs one test of an atomic counter ("no uncommitted DDL anywhere").
+- `*catalog.Table` and other pointers are changed in place in about 66 assignments; these must become copy-on-write (`im.MutateTable(oid, func(*Table))`), otherwise the before-image changes too. This is most of the work.
+- Commit publishes under one lock, so that another session sees all or nothing.
+
+- *Plan cache.* `s.pc` (`postmaster/plancache.go`) is shared by all sessions, and `Invalidate` runs at the end of the DDL *statement* (`dispatch.go:3738`, `dispatch_extended.go:666`), not at commit. Today that works, since everybody sees the change at once. With before-images another
+  session would put a plan of the old state into the cache after that, and use it after the commit. So: a session with uncommitted DDL neither reads nor fills the cache (a flag at its first journal entry), and commit, abort and ROLLBACK TO clear it *after* publishing. `Put` compares a
+  catalog generation taken before planning, or a plan made across the commit slips in. Prepared statements keep the same generation. Test: B runs `SELECT *` four times before, during and after A's transaction with DROP or ADD COLUMN, for commit and rollback.
+
+Size: about 60 registries, 420 direct accesses to the six largest maps, plus ALTER TABLE's lock level (`AlterTableGetLockLevel`). XL as a whole (3000 to 5000 lines), but it can be done by registry, each step complete.
+
+**Smallest correct step (P14-9):** the mechanism with the four type registries (enum, composite, domain, range) and `MutateTable` for column lists. It hides CREATE and DROP TYPE, ADD, DROP and ALTER COLUMN, and removes line 3199 as far as the type name; that line also lacks
+`CONTEXT: importing foreign table "t5"`, which belongs to the error context of document 11 (P15-11). Not chosen: delaying the drop to the commit as `SetTablePendingDropXID` does for tables. The own transaction must not see the type any more, which the script requires.
+Then tables and indexes, functions, schemas, roles and ACLs, in that order (P14-18).
+
+**CREATE ROLE and ROLLBACK.** `postmaster/role_ddl.go:107` uses `s.cfg.Catalog`, not the session's view, so the journal does not see it; the role remains. Credentials and `registerRole` are a second copy. Move the statement to `ddlOp` and derive the credential from the catalog (S, P14-8).
+
+**Risk.** Visibility of a before-image to code that needs the newest state: unique names (PostgreSQL waits on the unique index, then 23505; goopg must wait on the writer's XID), DROP of an object that another session is creating, autovacuum. Isolation tests with DDL cover most of it.
+
+## 9. Triggers
+
+**Symptom.** With `BEFORE/AFTER ... FOR EACH ROW` triggers on partitioned `pp`: INSERT fires them with `TG_TABLE_NAME = 'pp'` (PostgreSQL: the partition); UPDATE fires no BEFORE trigger of the parent; DELETE fires AFTER only through the parent; a change of the partition itself
+fires none. Partitions created or attached later have no trigger, and pg_trigger shows none. DISABLE TRIGGER does not reach partitions. A BEFORE trigger may move the row to another partition. Ordinary inheritance is right.
+
+**Cause.** `partitionTriggers` (`executor/partition_triggers.go`) collects the ancestors' triggers at run time and only for INSERT; `updateOp` and `deleteOp` read `scanTbl.Triggers`. For foreign partitions `withPartitionTriggers` (`optimizer/foreigntree.go`, ~355) merges them at plan time.
+
+**PostgreSQL.** `CreateTriggerFiringOn` (commands/trigger.c) recurses to partitions with `tgparentid`; `CloneRowTriggersToPartition` (tablecmds.c) at CREATE and ATTACH, `DropClonedTriggersFromPartition` at DETACH; `EnableDisableTrigger` and `renametrig` recurse. The executor only looks at the leaf's triggers.
+
+**Change.** Clones, as in PostgreSQL:
+- `catalog.Trigger` gets `OID`, `ParentOID`, `Internal`; all are written to pg_trigger (`sys_pg_trigger.go`: tgrelid, tgparentid, tgname, tgfoid, tgtype, tgenabled, tgisinternal, tgconstrrelid, tgconstrindid, tgconstraint, tgdeferrable, tginitdeferred, tgnargs, tgattr, tgargs, tgqual, tgoldtable, tgnewtable: 19 columns, order of pg_trigger.h).
+  `CreateDatabase` (`postmaster/database_ddl.go:1299`) then copies rows and no list.
+- *Rows of a cluster made by PostgreSQL.* Its foreign keys and deferrable unique constraints have rows with `tgisinternal`, `tgconstraint <> 0` and a function `RI_FKey_*` or `unique_key_recheck`. goopg enforces these from pg_constraint, so the loader must not register them as triggers to fire
+  (they would fail or check twice). Rule: `tgisinternal` and a function of these names → keep the row for pg_trigger only, do not fire. A clone (`tgparentid <> 0`) is not internal in PostgreSQL 18 and is loaded as a trigger. `CREATE CONSTRAINT TRIGGER` has a `tgconstraint` too and does fire. DROP CONSTRAINT
+  stamps the kept rows. goopg itself writes no RI rows; that is unchanged.
+- `cloneRowTriggers(parent, child)` in CREATE TABLE PARTITION OF and ATTACH, with WHEN and column list mapped by name to the child's numbers; statement triggers are not cloned. Removal at DETACH.
+- DROP, RENAME, ENABLE and DISABLE recurse; `cannot drop trigger x on table p1 because trigger x on table p requires it` (2BP01) with the HINT; 42710 for a name that exists on a partition.
+- INSERT, UPDATE, DELETE, MERGE, COPY and foreign routing fire the leaf's triggers. `TG_RELID`, `TG_TABLE_NAME`, `TG_TABLE_SCHEMA` are then right. `partition_triggers.go` and `withPartitionTriggers` are deleted.
+- `ExecBRInsertTriggers`: after a BEFORE ROW trigger of a cloned trigger, check the partition constraint: 0A000 `moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported`, DETAIL as there.
+- UPDATE that moves a row: BEFORE UPDATE on the source, then BEFORE DELETE and BEFORE INSERT, AFTER DELETE and AFTER INSERT; no AFTER UPDATE row trigger (`ExecCrossPartitionUpdate`).
+- ROW triggers with transition tables on a partitioned table: 0A000 (trigger.c:261); on partitions and inheritance children 465, 469.
+- Statement triggers with REFERENCING are skipped silently in `fireStatementTriggersCols`. Raise 0A000 until they work; the full feature (tuplestores per statement and command) is M, P14-17.
+
+**Upgrade.** Clusters of 79d9d5008 have no pg_trigger rows and nothing to convert. But a cluster written between P14-4 and P14-5 has parent triggers without clones. P14-5 therefore creates missing clones at load: for each row trigger of a partitioned table that is not internal and each partition without a row with
+that `tgparentid`, in the first transaction after recovery (not on a standby, where they are added in memory only). A name that is taken on the partition gives a WARNING and no clone.
+**Risk.** Trigger order: by name among the leaf's triggers; the clone has the parent's name, so the order changes only where goopg fired parent triggers separately. Deferred triggers keep the leaf's OID. pg_dump must not dump clones (`tgparentid <> 0`).
+**Tests.** Matrix of operation × through parent or leaf × created before, after, attached, detached, two levels; regress `triggers`; upstream lines of foreign partitions unchanged.
+
+## 10. Locking clauses
+
+**Missing errors.** `analyzeLockingClauses` (`parser/analyzer/analyzer.go:512`) knows GROUP BY, HAVING and the built-in aggregates by name. PostgreSQL's `CheckSelectLocking` (parser/analyze.c:3387) also refuses DISTINCT, window functions, set-returning functions in the target list
+and all aggregates, and names the strength (`FOR SHARE is not allowed with ...`, 0A000). `transformLockingClause` recurses into subqueries and views, which gives the error for `SELECT * FROM (SELECT count(*) FROM t) s FOR UPDATE`; it refuses `OF` for functions, joins, VALUES, CTEs, table functions with their own texts.
+`make_outerjoininfo` (optimizer/plan/initsplan.c:1722) refuses the nullable side: `FOR UPDATE cannot be applied to the nullable side of an outer join`.
+Change: port the first two over the analysed query, called for each level with the strength; move the third to the place where goopg builds its outer-join list, after views and subqueries are merged. Aggregates are recognised by catalog, not by name.
+
+**Partitioned tables.** A single partitioned table waits and then returns the *old* row; in a join it neither waits nor locks. `findScanLeafForRel` (`executor/operators_lockrows.go:565`) finds no leaf for the parent's RelFileNode below an Append in a join, and `refetchRow` (2013) decodes with the parent.
+Change: the append's children emit `tableoid` and `ctid` as resjunk columns (`add_row_identity_var`), LockRows takes the relation from the row (`ExecLockRows`: `erm->relid`), and the walk over operators to find a scan is deleted for this case. P14-7b owns these junk columns (`tableoid`, `ctid` from an append); P16-11 and P17-10 use them.
+
+**Recheck.** `recheckChildren` (`optimizer/epqplan.go:223`) and `canRecheckRows` (308) do not know set operations, function scans and materialized CTEs. There goopg returns a row that no longer matches. PostgreSQL gives these relations `ROW_MARK_COPY`: the whole row is carried
+and handed to the recheck plan (`EvalPlanQualFetchRowMark`). Change: `RecheckLeaves` gets the kind "copy", whose row comes from the current join row; Append over partitions uses the locked child.
+**Risk.** Plan shape of FOR UPDATE queries through the new junk columns; compare the plan gates. **Tests.** `lockp`-style pairs of sessions per node kind as isolation specs; regress `select_distinct`, `privileges`, `updatable_views`.
+
+## 11. OLD and NEW, system columns, RETURNING WITH
+
+**No row.** `injectTriggerVars` (`executor/plpgsql_runtime.go:3685`) adds `_old_<col>` only if there is a row, `lowerPLpgSQLExpr` (3176) then raises 42703. In PostgreSQL since 11 the record is NULL with the table's structure, so `OLD.b` in an INSERT trigger is NULL (pl_exec.c, `plpgsql_exec_trigger`).
+Change: always add all columns, typed NULLs without a row; also for statement triggers. A field that does not exist: `record "new" has no field "x"` (42703, pl_exec.c:5238).
+
+**System columns.** `xmin`, `xmax`, `cmin`, `cmax` give 42703 on every table. Only `ctid` and `tableoid` exist (`optimizer/ctidcolumn.go`). Change: extend `wrapWithCtid`/`statementCtidNeed` to a set of system columns: the need is computed per statement, the scan appends the wanted ones from the tuple header.
+Values as `heap_getsysattr` (access/common/heaptuple.c): xmin and xmax raw (also multixact), cmin and cmax the raw command id. Index-only scans are not possible with them; `heapSystemColumnNames` (`pathindexonly.go:176`) has the list. NULL on the nullable side, by the mechanism that P16-6 makes for `tableoid`. RETURNING reads the new version's header.
+Also refuse them as column names (42701 `column name "xmin" conflicts with a system column name`).
+
+**RETURNING WITH.** `grammar/pg_grammar.y:4088`: add `returning_with_clause`, `returning_options`, `returning_option_kind` (gram.y:12377). `resolveReturning` (`optimizer/returning_oldnew.go:30`) has the names `old` and `new` built in; pass them from the parse node. `transformReturningClause` (analyze.c:2645):
+42601 `OLD cannot be specified multiple times`; 42712 for a name that is in use; if renamed, `old.x` is a missing FROM entry (42P01). If a table is called `old`, the default name is not added. INSERT, UPDATE, DELETE, MERGE and ON CONFLICT share the rule.
+
+## 12. Data-modifying WITH on demand
+
+**Symptom.** Lines 3838, 3847, 3856: the trigger sees 0 rows twice, PostgreSQL 0 and 1.
+**Cause.** Since M0125-0054 the CTE runs when it is first read, and unread ones after the main plan in reverse order (`executor/operators_cte_dml.go`, `runPending`), which is right. But `materializedCTEScanOp.Open` runs it to the *end*, and the DML operators change all rows in their first `Next` and only then give out the RETURNING rows.
+**PostgreSQL.** `CteScanNext` (nodeCtescan.c:90) pulls one row when its reader is at the end of the shared tuplestore. `ExecModifyTable` returns after each row. `ExecPostprocessPlan` (execMain.c:1494) finishes the rest.
+**Change.**
+- `dmlCTEState{op, rows, eof}` per CTE in `cteDMLPrefixOp`; `materializedCTEScanOp.Next` reads `rows` and pulls one more at the end; `runPending` drains. The snapshot swap is done around each pull. An error in a pull closes the operator.
+- `insertOp`, `updateOp`, `deleteOp`, `mergeOp`: with RETURNING, `Next` handles one collected row and returns it. The collecting phase stays, so the loop index moves into the operator. Without RETURNING nothing changes. AFTER triggers stay queued to the end of the statement.
+- EXPLAIN: print the CTE as `CTE t` below the main plan with `CTE Scan on t`, not the node `CTE DML`; `operators_explain.go:4944,9023,9490`. Removes the reason `cte` of 1613 and 4155.
+
+**Risk.** Interleaved changes of the same table rely on §2. A batch insert into a foreign table reads several rows ahead (`BatchSize`), which PostgreSQL does too. **Tests.** The three upstream statements against a local table; three unread CTEs; LIMIT on the main query; a cursor closed early.
+
+## 13. UPDATE ... FROM and DELETE ... USING through the planner
+
+**Symptom.** FROM items are read into memory and combined with every row of the target (`updateWithFrom`, `deleteWithUsing`): quadratic (13 §1: 2055 ms against 13), no join in EXPLAIN, LATERAL references to the target's neighbours fail (`missing FROM-clause entry`).
+`planForeignChange` (`optimizer/foreignmodify.go:250`) already plans the same statement for a foreign target as an internal SELECT.
+
+**Decision.** P16-11 (document 12 §6) implements this; P17-10 puts the Append below it. This section is the specification of the recheck and of the errors. Interface: the junk columns of P14-7b, the old row where needed, and one row mark for each other relation.
+- `planChangeQuery` (12 §6, from `planForeignChange`): the SELECT goes through the normal join search with the target as an ordinary relation. FOR UPDATE semantics are *not* requested; the change itself locks.
+- The executor keeps the row functions behind the loops, `updateRow` and `deleteRow` (names of 13 §6), with §2's status function. The first join row of a target changes it; later ones get `tmSelfModified` and are skipped (UPDATE and DELETE only; MERGE raises 21000, §2).
+- On `tmUpdated`: lock the newest version, call `rowRecheck` (`executor/epq.go`) with it and the marks of the other relations, compute NEW from the result, go on. Every further join row is tried by itself, which gives PostgreSQL's result for a second match.
+  Only marked relations are replaced; the inner side of an anti join is not marked and is rescanned with the old snapshot, hence PostgreSQL's DELETE with NOT EXISTS.
+- For a foreign join below the change `localJoinPath` (`epqplan.go:137`) gives the local plan. The special case for LockRows only goes away, and EXPLAIN shows it.
+- Halloween: the scan reads with the statement's snapshot and command id, so new versions are invisible to it. Hash joins read the target first; index scans may meet the new version but the command id hides it. Keep collecting (`pending`) until the isolation family passes, then remove it.
+- MERGE: P16-12.
+
+**Risk.** The highest here: views with checks, WHERE CURRENT OF, generated columns, triggers, RI, order of RETURNING rows. Keep the old loops behind a build-internal switch for one commit and compare both on the regress suite; then delete them.
+**Entries.** 1557, 1600, 1621, 1630 lose the reason `epq` (their reason `output` stays until document 14 is done). 713, 718, 728, 733 are SELECT ... FOR UPDATE whose local plan exists but uses another join method or sort; their reason `epq` is stale, change it to `join`. The text of the reason and 06 §7 are to be corrected.
+
+## 14. pg_get_viewdef
+
+**Cause.** `executor/viewdef_deparse.go` re-parses the source text and knows single SELECTs over plain tables; for joins, sublinks, set operations, CTEs, windows, constants it gives up and returns the *text of CREATE VIEW*. So `search_path`, renamed tables and columns and PostgreSQL's layout are ignored.
+`pg_get_constraintdef`, `pg_get_indexdef` and `pg_get_expr` always print the schema of a function; not-null constraints print an empty definition; `PRIMARY KEY (C 1)` is not quoted.
+**PostgreSQL.** `get_query_def` (utils/adt/ruleutils.c) over the stored query tree.
+**Change.** Deparse from the *analysed* query. Since objects are referenced by OID there, renames are followed. The reload already rebuilds the query from `ev_action` (`nodes.RebuildViewQuery`), so for canonical rules the tree exists. Steps: (a) `get_from_clause`/`get_from_clause_item` with joins and `set_deparse_for_query` for unique
+aliases; (b) sublinks, set operations, CTEs, windows, GROUPING SETS; (c) `get_rule_expr` completed and shared with constraint, index and default printing, with `generate_function_name` and `generate_relation_name` for visibility; (d) keep the old text only for a tree that could not be stored, and log it.
+Size L (ruleutils.c is 13000 lines, about 4000 needed). It is display and pg_dump, not a wrong answer: last. The expression part should use the resolved calls of P15-2.
+**Tests.** Round trip: create the view from the printed text and print again; regress `create_view`, `rules`; pg_dump tests.
+
+## 15. Overlaps
+
+- Document 13: §2 and §13 against P17-1 and P17-10 (same loops; do P14-1 first, then P17-1). §10 owns the junk columns. Document 12: §13 is specification for P16-11; `tableoid` of a missing row is P16-6. Document 15 decides ownership.
+- Document 11: §5 step 5 and §7 need its function resolution (P15-2); CONTEXT of 3199 (P15-11); "UPDATE FROM swallows errors" is P17-1.
+- M0149 on `after-embd-pfdw` changes `operators_ddl.go` and the analyzer; merge it before §5.
+
+## 16. Statements that rewrite a table
+
+**Repro.** 1000 rows, with or without CHECKPOINT; the statement in an open transaction, `kill -9`, start. "Reader" is another session during the open transaction.
+
+| Statement | Reader | After the crash | Otherwise |
+|---|---|---|---|
+| DROP COLUMN, also by `DROP TYPE ... CASCADE` | 0 rows, not blocked | **0 rows** | a REPEATABLE READ snapshot taken before sees 0 rows after the commit; PostgreSQL all |
+| ALTER COLUMN TYPE | 0 rows, not blocked | **0 rows** | **committed, no crash: every index of the table is empty.** `WHERE pk = 5` by index finds nothing, a duplicate key is accepted; REINDEX repairs or finds the duplicates |
+| TRUNCATE | blocked, right | **0 rows** | – |
+| REFRESH MATERIALIZED VIEW | 1000, not blocked (PostgreSQL blocks without CONCURRENTLY) | heap right, **indexes empty** | the same after a plain ROLLBACK |
+| ALTER INDEX SET TABLESPACE | right | **`short read at block`**: the old file is removed at once | – |
+| ADD COLUMN with a volatile default, identity, `bigserial`, GENERATED STORED | right | right | **old rows get NULL**: goopg never rewrites; with NOT NULL it refuses a table that has rows |
+| VACUUM FULL, CLUSTER | – | right | do not rewrite: no space is returned, no order |
+| table SET TABLESPACE, REINDEX, constant default | right | right | new file, pending deletes: the model to follow |
+| SET LOGGED, SET UNLOGGED | – | – | 0A000 |
+
+**Cause.** `dropColumn` phase 3 (`operators_ddl.go:30476`), `execAlterColumnType` phase 3 (30959), `truncateTableAndPartitions` (19711) and `materializeView` (23961, indexes) call `TruncateRelation` on the live file; the file system does not wait for the commit. The before-image is in the session's memory only (`recordRewriteUndo` 30615,
+`TruncateUndoEntry`), and REFRESH has none. ALTER TYPE writes the rows back with `writeHeapRow`, which does not maintain indexes, and its index trees were made empty before that.
+
+**PostgreSQL.** `RelationSetNewRelfilenumber` (relcache.c) for TRUNCATE; `ATRewriteTables` → `make_new_heap` / `finish_heap_swap` (cluster.c) for ALTER TYPE and volatile defaults, `REFRESH` likewise; indexes by `reindex_relation`. `RelationCreateStorage` and `RelationDropStorage` (catalog/storage.c) register both files.
+A relation that is new in the same subtransaction may be truncated in place.
+
+**Change.** New `executor/rewrite_table.go`, on the pieces REINDEX uses (`operators_reindex.go:337`, `rel_drop_storage.go`):
+- `newRelationStorage(rel)`: number from `AllocOID` that has no file yet, `createdRelationStorage`; `swapRelationStorage(tbl|idx|toast, new)`: set the file number, session undo, `dropRelationStorage(old)`, new pg_class row. Heap, every index, TOAST heap; FSM and VM start empty.
+- *TRUNCATE*: empty new files. *ALTER TYPE, ADD COLUMN that needs values* (volatile, identity, serial, stored generated; NOT NULL is then checked per row): scan old, write new, then `bulkBuildBTreeFull` for each index. *REFRESH*: the same with the query as source; CONCURRENTLY keeps the file and deletes and inserts rows with index maintenance, under `ExclusiveLock` (`refresh_by_match_merge`, matview.c). *ALTER INDEX SET TABLESPACE*: `deferTablespaceMove` for indexes.
+- *DROP COLUMN*: copy page by page to the same block and line pointer, taking the attribute out of each tuple. A tuple never grows by that (offsets and alignment are monotone, the bitmap gets no longer). All headers, dead versions and ctid chains stay, so TIDs, the remaining indexes and older snapshots remain valid:
+  nothing to rebuild, and PostgreSQL's visibility although the file is new. TOAST stays as it is; the values of the column remain there as garbage, as in PostgreSQL. Tuples with fewer attributes than the table (ADD COLUMN) keep their short form.
+- *WAL*: the pages of the new file as full page images (`log_newpage`), `SMGR_CREATE` before, no truncate record; no logical decoding. Unlogged and temporary tables write none (init fork for unlogged).
+- *End*: commit unlinks the old files after its record, abort the new ones; replay does the same from the record's list. A crash without an abort record leaves the new file as an orphan, in PostgreSQL too; it must not be *used* again: the OID counter is logged ahead, and the existence test above covers the rest.
+  ROLLBACK TO: the undo swaps back; the file stays until the end (`endPendingRelDeletes` forgets it at commit; remove that exception for these entries).
+- *Lock*: `acquireDDLLockTxn(AccessExclusiveLock)` before the first read of the catalog, on table, TOAST and indexes. A reader that waited must plan again: it was planned on the uncommitted columns, and after a ROLLBACK would decode with the wrong ones. PostgreSQL locks before analysis; goopg gets a generation test after each lock that had to wait, as for the plan cache in §8.
+- `recordRewriteUndo`, `TruncateUndoEntry`, `restoreTruncateUndo` and `logRelationTruncate` are deleted. Old WAL records of truncation must still replay.
+- VACUUM FULL and CLUSTER on the same functions, with headers kept (`rewriteheap.c`), are a separate step (M, no damage today), as are SET LOGGED and UNLOGGED.
+
+**Old clusters.** Rows lost by a crash are gone. After any ALTER COLUMN TYPE the indexes may lack rows: the guide asks for `REINDEX DATABASE` once after the upgrade; it reports the duplicates that were let in (23505), which have to be removed first. Rows with NULL from ADD COLUMN need an UPDATE. No format changes.
+
+**Risk.** Code that takes the table's OID for its file number: search `RelOid` in standby replay, logical decoding, statistics, autovacuum, `tableOfHeapRow`; a test runs regress with a table that was truncated once. Disk space doubles during a rewrite.
+**Tests.** For each statement: kill in the open transaction with and without a checkpoint, kill after the commit, ROLLBACK, ROLLBACK TO, two rewrites in one transaction, concurrent reader (waits, then right result for commit and rollback), older snapshot; each result by sequential and by index scan; no file left (`018_wal_optimize`); standby.
+
+## Tasks
+
+Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.
+
+| Id | Task | Needs | Size | Files | Verified by | Removes |
+|---|---|---|---|---|---|---|
+| P14-20 | Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16) | – ; before P14-2, 3, 4 | L (a M, b M, c S) | `executor/rewrite_table.go` (new), `operators_ddl.go`, `rel_drop_storage.go`, `session.go`, `access/transam/pending_rel_delete.go` | crash matrix of §16; `018_wal_optimize`; regress `alter_table`, `truncate`, `matview`; standby test | none |
+| P14-1 | `heapTupleUpdateStatus` at every stamp, each caller with its column of the table; moved and deleted rows; lost updates and second match in UPDATE ... FROM; self-referencing foreign key (§2) | – | M (upper end) | `executor/tuple_update_status.go` (new), `operators_storage.go`, `operators_merge.go`, `operators_upsert.go`, `operators_fk.go`, `operators_lockrows.go` | a case per cell, both 21000; isolation family; pgbench smoke | core defects, no entry |
+| P14-2 | Renumber attributes in all catalogs at DROP COLUMN; damaged indexes marked at load (§3) | P14-20b | M | `executor/operators_ddl.go`, `sys_pg_*.go`, `catalog/catalog.go`, `initdb/open.go` | restart test per catalog; primary key on the last column; column ACL; guard over catalogs; a data directory of 79d9d5008 | none |
+| P14-3 | Schema names exact (§5.1) | – | M | `catalog/catalog.go`, `initdb/catalog_heap_reload.go`, `executor`, `optimizer` | restart with `"S 1"."T 1"`; `DROP SCHEMA "Sc"` keeps `sc`; all of regress | TODO: quoted schemas after a restart |
+| P14-4 | pg_trigger rows and reload; rule for RI rows; indexes of partitioned tables reloaded, incomplete ones invalid; `TestCatalogRestartParity` (§4, §9) | P14-20 (same file) | M | `executor/sys_pg_trigger.go` (new), `operators_ddl.go`, `initdb/open.go`, `catalog_heap_reload.go`, `postmaster/database_ddl.go` | parity test after stop and after kill; new partition has its index; a data directory of 79d9d5008 with a partition without index; a cluster made by PostgreSQL with foreign keys | TODO: user triggers lost |
+| P14-5 | Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9) | P14-4 | L | `operators_ddl.go`, `operators_ddl_partition.go`, `operators_trigger.go`, `partition_triggers.go`, `foreign_route.go`, `optimizer/foreigntree.go` | trigger matrix; regress `triggers`; upstream lists unchanged | TODO: partition triggers, `TG_TABLE_NAME` |
+| P14-6 | ACL maps keyed by database and OID; `...AllDBs` lookups removed (§6) | – | M | `catalog/catalog.go`, `acl_restore.go`, `initdb/acl_reload.go`, callers in §6 | template and clone, before and after a restart | TODO: template and clone share ACLs |
+| P14-7 | Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10) | c: P14-1 | S + M + M | `parser/analyzer/analyzer.go`, `optimizer/planner.go`, `epqplan.go`, `executor/operators_lockrows.go`, `epq.go` | texts against PostgreSQL; two-session specs per node kind | TODO: FOR UPDATE over aggregates or UNION; "short read" (stale) |
+| P14-8 | Remaining lost objects: rules, comments, default and parameter ACLs, languages; sequence value after a clean stop; CREATE ROLE undone (§4, §8) | P14-4 | M | new `executor/sys_pg_{description,default_acl,parameter_acl,language}.go`, `sys_pg_rewrite.go`, `postmaster/role_ddl.go` | parity test extended | none |
+| P14-9 | Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8) | P14-20, P14-2 | L | `catalog/undo_journal.go`, `catalog.go`, `executor/ddl_catalog_undo.go`, `operators_ddl.go` | two-session script of the kinds covered; plan cache with two sessions; race gate | Up 3199 (with P15-11 for its CONTEXT) |
+| P14-10 | OLD/NEW without a row; `RETURNING WITH` (§11) | – | S + S | `executor/plpgsql_runtime.go`, `grammar/pg_grammar.y`, `optimizer/returning_oldnew.go` | statements of §11; regress `returning`, `triggers` | TODO: OLD/NEW, RETURNING WITH |
+| P14-11 | System columns (§11) | P16-6 | M | `optimizer/ctidcolumn.go`, `planner.go`, `pathindexonly.go`, scan operators | values against PostgreSQL in savepoints, combo ids, multixacts; plan gates | TODO: `xmax` |
+| P14-12 | Column names exact, then aliases, CTEs, windows (§5.2, 5.3) | merge of M0149 | L | `catalog`, `optimizer/planner.go`, `parser/analyzer`, `executor/operators_ddl.go`, `copy.go`, `plpgsql_runtime.go` | all of regress; `n` and `"N"` in every statement kind | TODO: columns that differ in case |
+| P14-13 | Dependencies through one engine; DROP FUNCTION, OPERATOR, COLUMN, TYPE (§7) | P15-2 for resolved calls | L | `executor/dependency.go` (from `drop_foreign.go`), `drop_type_dependents.go`, `operators_ddl.go` | one case per kind, RESTRICT and CASCADE; regress `dependency` | TODO: DROP FUNCTION and operators |
+| P14-15 | Data-modifying WITH row by row, EXPLAIN as CTE (§12) | P14-1, P16-11 | M | `executor/operators_cte_dml.go`, `operators_storage.go`, `operators_merge.go`, `operators_explain.go` | upstream statements on local tables; regress `with` | Up 3838, 3847, 3856 (`cteorder`); reason `cte` of 1613, 4155 (`output` stays) |
+| P14-16 | Types, functions, roles and the other names exact, types by schema (§5.4, 5.5) | P14-12, P15-2 | L | `catalog/catalog.go`, `routines.go`, `pubsub.go`, `executor` | all of regress | Up 1310, 1311 (`typeschema`) as far as they need the type's schema |
+| P14-17 | Transition tables for statement triggers (§9) | P14-5 | M | `executor/operators_trigger.go`, `after_trigger.go`, `plpgsql_runtime.go` | regress `triggers` | none |
+| P14-18 | Before-images for the remaining registries, one commit each (§8) | P14-9 | XL | `catalog`, all users of the maps | two-session script, 23 of 23; isolation family | TODO: DDL seen before commit |
+| P14-19 | View and expression deparser over the query tree (§14) | P15-2, P14-16 | L | `executor/viewdef_deparse.go`, `expr.go`, `internal/nodes` | round trips; regress `create_view`, `rules` | TODO: pg_get_viewdef |
+
+P14-14 is merged into P16-11 (document 12); §13 is part of its specification. With it go reason `epq` of up 1557, 1600, 1621, 1630, the change of 713, 718, 728, 733 to `join`, and the TODO entry about the join in EXPLAIN. P14-7b, c come before it.
+
+Order by value: P14-20, 1, 2, 3, 4 (lost, damaged or wrong data), 5, 6, 7 (triggers, privileges, locks that do not work), then 8, 10, 11, 12, 13, 15 (after P16-11), 9, then 16 to 19.
+P14-18 and P14-19 can be left out without a known wrong answer in the upstream lists; P14-18 is the only one that I would plan as a milestone of its own, together with `attisdropped` (§3).
+P14-1 is independent of the others. P14-20, 2, 3 and 4 share `operators_ddl.go` and are done in this order.

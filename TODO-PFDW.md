@@ -133,6 +133,121 @@ Commits use `git commit -n` except at the phase gates (`Gn`), which run the full
 - [x] P13-3 User documentation, `docs/design/README.md` entry, ledger rows
 - [x] G13 Final gate
 
+# Part two (P14 to P18)
+
+Design: documents 10 to 14, order and owners in [document 15](docs/design/postgres-fdw/15-roadmap-part-two.md). The number says the document: P14 → 10, P15 → 11, P16 → 12, P17 → 13, P18 → 14.
+Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-11.
+
+- [x] P14-D Investigation, design documents 10 to 15, two independent agent reviews, revision
+- [ ] P14-0 Merge `after-embd-pfdw` into `emb-pfdw`
+
+## Wave 1 — damaged data, wrong rows
+
+- [ ] P15-0 First. Interrupted lock waits: a) ON CONFLICT (one line), b) the other sites
+- [ ] P14-1 `heapTupleUpdateStatus` at every stamp, each caller with its column of the table; moved and deleted rows; lost updates and second match in UPDATE ... FROM; self-referencing foreign key (§2)
+- [ ] P17-1 UPDATE/DELETE: grandchildren, dropped errors, `tableoid` of FROM items, false ambiguity (§2)
+- [ ] P14-20 Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16)
+- [ ] P14-2 Renumber attributes in all catalogs at DROP COLUMN; damaged indexes marked at load (§3)
+- [ ] P14-3 Schema names exact (§5.1)
+- [ ] P14-4 pg_trigger rows and reload; rule for RI rows; indexes of partitioned tables reloaded, incomplete ones invalid; `TestCatalogRestartParity` (§4, §9)
+- [ ] P16-1 Tests of §10 with a list of known failures; the generator
+- [ ] P16-2 Small wrong results, in this order: levels of outer references below a nested loop (2.0), the value map (2.10), NULL in ANY/ALL (2.3), `walkExprTree` (2.2), upper Vars and leftover conditions of ANY (2.8), volatile keys (2.7), OR clauses (2.4), gate of `keepWrittenSides` (2.6)
+- [ ] P16-3 Panics (2.9); a panic in planning becomes an error
+- [ ] P16-6 `tableoid` of a missing row (§4)
+- [ ] P15-3 Report swallowed errors; the guard; lazy COALESCE; EXISTS
+- [ ] P15-4a Domains in DML: checks of base domains, exact IN, errors in checks reported
+- [ ] P17-2a Refusal of partitions that cannot be read; package `partition`: typed key and bounds, `Describe`, `Route`, `CheckNewBound`; key by attribute number; bounds evaluated at CREATE, old text read and repaired; broken bounds (§3)
+- [ ] P17-2b Partition constraint for rows that name a partition, for ATTACH and for a new partition beside a default; `get_qual_from_partbound`; DETAIL (§3)
+- [ ] P17-2c PostgreSQL's form of bounds and keys: nodes, writer, reader, `pg_get_expr`, `pg_partitioned_table`. New hash tables keep the old form until P17-3, and hash tables of PostgreSQL stay refused for changes (§3)
+- [ ] P17-2d `goopg check-partitions` with `--move` and `--convert` for RANGE and LIST; WARNING at the start; query and statement in the guide, release note (§3)
+- [ ] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
+- [ ] P18-2 Proof of uniqueness: immediate, family, inheritance (§5.1)
+- [ ] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
+- [ ] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+
+## Wave 2 — foundations
+
+- [ ] P14-7 Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10)
+- [ ] P14-10 OLD/NEW without a row; `RETURNING WITH` (§11)
+- [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
+- [ ] P14-6 ACL maps keyed by database and OID; `...AllDBs` lookups removed (§6)
+- [ ] P14-8 Remaining lost objects: rules, comments, default and parameter ACLs, languages; sequence value after a clean stop; CREATE ROLE undone (§4, §8)
+- [ ] P16-4 Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
+- [ ] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
+- [ ] P16-9 Aggregate levels (§5)
+- [ ] P15-1a Move `rexpr` to `internal/rexpr`
+- [ ] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
+- [ ] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies
+- [ ] P15-4b `CoerceToDomain` for casts, arguments and results; the check in text input
+- [ ] P15-4c Error fields schema, table, column, data type, constraint
+- [ ] P15-8 `OutputText`: a) function and wire, b) other boundaries, c) canonical arrays and records, reg*, d) reg* input, with the shippability of reg* constants
+- [ ] P17-4 Pruning at planning, all strategies and levels, `enable_partition_pruning`; `partitionExcluded` replaced (§4)
+- [ ] P17-5 Pruning at run time, initial and exec, "Subplans Removed" (§4)
+- [ ] P17-6 `predtest.go`, `relExcludedByConstraints`, `constraint_exclusion`; contradicting constants in classes (§5)
+- [ ] P18-4 `levelNeeds` from resolved expressions; `foreignNeed` replaced (§6)
+- [ ] P18-5 Unused outputs of subqueries and inlined CTEs (§4)
+- [ ] G-W2 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+
+## Wave 3 — plans and lists
+
+- [ ] P14-11 System columns (§11)
+- [ ] P14-12 Column names exact, then aliases, CTEs, windows (§5.2, 5.3)
+- [ ] P14-13 Dependencies through one engine; DROP FUNCTION, OPERATOR, COLUMN, TYPE (§7)
+- [ ] P16-7 Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6)
+- [ ] P16-8 One conversion of EXISTS and IN; lateral bodies; the legacy one deleted
+- [ ] P16-10 FULL joins in the search, 0A000 when no path exists; identity 3 for outer joins; tie order (§8)
+- [ ] P16-13 Constants, gates on outer rows, HAVING (§7)
+- [ ] P15-5 Assignment coercion at parse analysis, its messages, FROM name errors; the row check of domains goes; what a shared plan may hold: IntervalStyle in input and key, no storing with `'now'`
+- [ ] P15-6a One simplifier in the core, without parameters
+- [ ] P15-6b Bound parameters, after which `boundParams` and the folding in `rexpr` are removed; exempt class; `choose_custom_plan` with counters; Parse and Describe without a plan
+- [ ] P15-7a Inline scalar functions; `InlinedFunctions`, the EXECUTE check at each use of a stored plan
+- [ ] P15-7b Inline set-returning functions
+- [ ] P15-12 Whole-row values: record_in, CONTEXT, `record_eq`/`record_cmp`
+- [ ] P17-9 An operator that can rescan itself is not cached by a nested loop (§7)
+- [ ] P17-7 Appends: flattening, Merge Append for every appendrel, foreign members with their own context, parameterized members (§7)
+- [ ] P18-3 Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5)
+- [ ] P18-6 `PlanTargets`, Hash Output, joins, sorts, scans (§7)
+- [ ] P18-7a Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9)
+- [ ] P18-8 Reltarget and order handed to the wrapper; repeated group key (§6)
+- [ ] P18-10 Range-table numbers when allocated (§8)
+- [ ] G-W3 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+
+## Wave 4 — UPDATE and DELETE as joins, partitionwise plans
+
+- [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
+- [ ] P16-12 MERGE as a join
+- [ ] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
+- [ ] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
+- [ ] P14-16 Types, functions, roles and the other names exact, types by schema (§5.4, 5.5)
+- [ ] P14-17 Transition tables for statement triggers (§9)
+- [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)
+- [ ] P16-14 Ordered inputs for DISTINCT and windows; pathkeys through views (§8)
+- [ ] P16-15 Memoize for any parameterised inner path; parameterised joins and subqueries (§8)
+- [ ] P16-16 Permission checks before execution (§8)
+- [ ] P16-17 `security_barrier` views as subqueries, leakproof test (§7)
+- [ ] P16-18 `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8)
+- [ ] P15-9 Functions by `oprcode`/`castfunc`; make_interval, OVERLAPS, jsonb_typeof, inet, array `=`, point; formatting.c input
+- [ ] P15-10 `USING` and sorting by a user's operator class; qualified class in CREATE INDEX
+- [ ] P15-11 Error context stack: a) PL/pgSQL, SPI, SQL functions, b) lock waits, c) COPY, d) partition DETAIL, DROP ROLE, type names
+- [ ] P15-13 pg_stat_get_activity
+- [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
+- [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
+- [ ] P17-12 Partitionwise aggregation, full and partial (§9)
+- [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
+- [ ] P18-9 Whole row fetched as a row (§6)
+- [ ] P18-11 Names by origin, typed constants, collations (§9)
+- [ ] P18-12 Catalog scans, `CTE t`, Subquery Scan (§9)
+- [ ] G-W4 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+
+## Wave 5 — large single pieces
+
+- [ ] P14-18 Before-images for the remaining registries, one commit each (§8)
+- [ ] P14-19 View and expression deparser over the query tree (§14)
+- [ ] P15-14 Text search stage A: catalog, regconfig, default configuration
+- [ ] P15-15 Stage B: types, parser, simple dictionary, functions, `@@`
+- [ ] P15-16 Stage C: generated stemmers, stop words
+- [ ] G-W5 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+
 ## Open differences
 
 See the deviation table in the design README. Additional items found during implementation are listed here.
@@ -142,6 +257,7 @@ See the deviation table in the design README. Additional items found during impl
 - P4 (existing defect, not part of this work): PL/pgSQL statements get no fresh snapshot under READ COMMITTED, so the documented upsert retry loop never ends when another session inserts the key first. Needs its own task.
 - P2: ALTER EXTENSION ADD/DROP of rare object kinds (cast, transform, collation, ...) and SET SCHEMA of extensions with types or operators raise 0A000. postgres_fdw is not affected.
 - Gates G1, G2, G4 were run together on 293a25720: units, `internal/postmaster`, `internal/initdb` (needs more than the gate's 10 minutes on a busy host), extension/foreign testport tests, tpch-spotcheck, TPC-DS SF0.25 (99 of 99, plans unchanged).
+- (Entries P7, P9/P10, "Existing goopg defects" and P13-1 are worked on in part two.)
 - P7: differences from the original's plans are listed with reasons in the scan test; the main ones are in design 05. Existing goopg defects reported by the P7 agent, not yet confirmed, outside this work: `float8` arithmetic took NULL for 0 (fixed in d5c50de3d); a parameterised nested loop in a correlated subquery can use the wrong outer reference; an aggregate whose arguments are all outer columns is computed at the wrong level.
 - P9/P10: partitionwise joins and aggregates over foreign partitions, and hypothetical-set aggregates, run locally. The target of an UPDATE or DELETE is not pushed down in a join with an outer join, a subquery or a view in FROM (design 06 §5), because goopg plans some of these wrongly, with local tables too; lift this when the defects below are fixed. Steps whose plan differs from the original's are listed with reasons in the join and upper tests.
 - P11: ANALYZE of several tables is one transaction; relative `n_distinct` is stored as a number.
@@ -153,7 +269,7 @@ See the deviation table in the design README. Additional items found during impl
   - After a restart, tables in a schema whose name needs quotes are not found, and user triggers are lost.
   - A cast to a domain does not check its constraints.
   - With overloads `f(int)` and `f(bigint)`, a call is an error (`function f is not unique`): the overload is chosen from the values, which have no integer width.
-  - Not tried again: a template and its clone share table ACLs; `DROP FUNCTION` ignores dependent operators; some `IS NULL` antijoins fail; `FOR UPDATE OF` with ORDER BY over a FULL-join subquery fails with "short read at block"; a semijoin made unique before an outer join gives wrong rows.
+  - Not tried again: a template and its clone share table ACLs; `DROP FUNCTION` ignores dependent operators; some `IS NULL` antijoins fail; `FOR UPDATE OF` with ORDER BY over a FULL-join subquery fails with "short read at block" (not seen any more, P14-7); a semijoin made unique before an outer join gives wrong rows.
   - No longer seen: two NULL groups above a merge LEFT JOIN; the same table name at two query levels; an aggregate of outer columns only; the ON condition of a LEFT JOIN at the wrong join; rows lost by a RIGHT JOIN on `<>`; empty whole rows above a hash join; names inside a parenthesised join; `oid::regclass` outside the `postgres` database.
 - P13-1: `TestPort_PostgresFdwUpstream` runs all 1980 statements of `postgres_fdw.sql`. Statements that differ from PostgreSQL (lines), before and after: with goopg as the remote server 400 (4110) and 243 (about 2910), with PostgreSQL as the remote server 368 (3781) and 234 (about 2820). Each is listed in `internal/testport/testdata/fdwupstream/` with its reasons, which `fdwUpstreamReasons` explains. Most are EXPLAIN output. Answers other than plans that differ:
   - no text search (`to_tsvector`: 465 to 477, line numbers of the script); no sort by the operator class of a user-defined operator (1014 to 1054); no `constraint_exclusion` (1744 to 1758); no `pg_stat_get_activity()` in FROM (4276, 4282);
