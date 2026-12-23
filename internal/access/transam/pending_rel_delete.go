@@ -26,6 +26,10 @@ type PendingRelDelete struct {
 	Xid storage.TransactionID
 	// AtCommit selects a drop (true) or a create (false).
 	AtCommit bool
+	// Rewrite marks a created file that replaces the one of an existing
+	// relation. The rollback of its subtransaction gives the relation the old
+	// file back, so this one goes at commit as well.
+	Rewrite bool
 	// Drop removes the storage: buffers, files, in-memory maps.
 	Drop func()
 }
@@ -63,7 +67,7 @@ func (m *Manager) PendingRelDeletes(top storage.TransactionID) []storage.RelFile
 	defer p.mu.Unlock()
 	var rels []storage.RelFileNode
 	for _, e := range p.byTop[top] {
-		if e.AtCommit && !m.subxactTreeAborted(e.Xid) {
+		if m.dropsAtCommit(e) {
 			rels = append(rels, e.Rel)
 		}
 	}
@@ -92,7 +96,8 @@ func (m *Manager) PendingAbortRelDeletes(top storage.TransactionID) []storage.Re
 //
 // A create inside a savepoint that was rolled back is forgotten at commit,
 // not removed: PG removes it at the subtransaction's abort, but goopg keeps
-// such a table in the catalog (filed), so its storage must stay too.
+// such a table in the catalog (filed), so its storage must stay too. The new
+// file of a rewrite does go (Rewrite).
 func (m *Manager) endPendingRelDeletes(top storage.TransactionID, commit bool) {
 	p := &m.pendingRelDel
 	p.mu.Lock()
@@ -100,14 +105,19 @@ func (m *Manager) endPendingRelDeletes(top storage.TransactionID, commit bool) {
 	delete(p.byTop, top)
 	p.mu.Unlock()
 	for _, e := range entries {
-		if e.Drop == nil || e.AtCommit != commit {
-			continue
-		}
-		if commit && m.subxactTreeAborted(e.Xid) {
+		if e.Drop == nil || commit && !m.dropsAtCommit(e) || !commit && e.AtCommit {
 			continue
 		}
 		e.Drop()
 	}
+}
+
+// dropsAtCommit reports whether e's storage goes when its transaction commits.
+func (m *Manager) dropsAtCommit(e PendingRelDelete) bool {
+	if e.AtCommit {
+		return !m.subxactTreeAborted(e.Xid)
+	}
+	return e.Rewrite && m.subxactTreeAborted(e.Xid)
 }
 
 // subxactTreeAborted reports whether xid, or any subtransaction between it

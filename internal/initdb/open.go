@@ -4180,6 +4180,13 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 					}
 				}
 			}
+			// Dead versions too: WAL written before a rewrite names the
+			// table by its old file, and logical decoding still reads it.
+			if row.RelFileNode != 0 && row.RelFileNode != row.OID {
+				cat.NoteRelfilenumber(heapDBOid, row.RelFileNode, row.OID)
+				cat.NoteRelfilenumber(heapDBOid, catalog.ToastRelOID(row.RelFileNode), catalog.ToastRelOID(row.OID))
+				cat.AdvanceNextOIDPast(row.RelFileNode)
+			}
 			// Legacy-layout rows require a locally-committed xmin
 			// (requireCommittedXmin = !physicalRow); PG18-canonical rows
 			// keep the basebackup pass-through.
@@ -4932,6 +4939,15 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 	}
 
 	// --- Pass 3: for each index row, resolve column names and register ---
+	emptied := map[*catalog.Table]bool{}
+	defer func() {
+		for tbl := range emptied {
+			for _, idx := range cat.IndexesOnTable(tbl, nsDBOid) {
+				idx.Invalid = true
+			}
+			slog.Warn("the indexes of a table are not used because a column type was changed without rebuilding them; repair them with REINDEX TABLE", "table", tbl.Schema+"."+tbl.Name)
+		}
+	}()
 	for _, ir := range indexRows {
 		pgIdx, ok := byIndexRelid[ir.oid]
 		if !ok {
@@ -5026,6 +5042,12 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			}
 			if i < len(pgIdx.indCollation) {
 				collOID = pgIdx.indCollation[i]
+			}
+			// ALTER COLUMN TYPE of an earlier version left the old type's
+			// class in the row, and all indexes of the table empty.
+			if exprKey == nil && !catalog.OpclassAcceptsType(classOID, col.Type.Name) {
+				emptied[tbl] = true
+				classOID = 0
 			}
 			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, btreeMethodOID))
 			// M0130-S11.6: indcollation is no longer "nonzero iff explicit

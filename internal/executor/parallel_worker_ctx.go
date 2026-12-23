@@ -80,6 +80,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.LockMgr = leader.LockMgr
 	w.BackendID = leader.BackendID
 	w.TxnLockBackendID = leader.TxnLockBackendID
+	w.FastLocks, w.TxnFastLocks = leader.FastLocks, leader.TxnFastLocks
 	w.ProcNum = leader.ProcNum
 	w.Params = leader.Params
 	w.indexReadSets = leader.indexReadSets

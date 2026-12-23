@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"math/big"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
-	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/parser/analyzer"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/activity"
@@ -643,138 +641,11 @@ func resolveTablespaceClause(ctx *Context, pos int, name string) (uint32, error)
 	return oid, nil
 }
 
-// relocateRelationPhysicalFile physically moves a table's or index's
-// MainFork data file from oldRel's tablespace-scoped location to newRel's,
-// for ALTER TABLE/INDEX ... SET TABLESPACE (M0122-0007). Before this, SET
-// TABLESPACE only updated pg_class.reltablespace — the file itself always
-// stayed under the original base/<dbOid> (or pg_tblspc/<old>/...) path.
-// Only MainFork is handled: goopg has no real backing file for FSM/VM/Init
-// forks (nothing outside internal/executor/expr.go's pg_relation_size
-// helpers references those fork constants), and non-btree index AMs
-// (gist/spgist/gin/brin) have no physical storage at all — REINDEX's
-// physical-rebuild path makes the same assumption.
-//
-// Crash-safety is copy-then-switch, mirroring upstream's
-// copy_relation_data + pending-delete (NOT rename-then-switch): the new
-// file is fully copied and fsynced here, BEFORE the caller commits the
-// catalog/heap/WAL mutation that makes the new tablespace authoritative.
-// Only after that commit succeeds does the caller remove the old file
-// (relocateRelationPhysicalFileCleanupOld). A crash between this call and
-// the commit leaves a harmless orphaned copy at the new location (the
-// catalog still names the old one, authoritative and untouched); a crash
-// after the commit but before cleanup leaves the correct, complete new
-// file authoritative and an orphaned old file (never referenced again).
-// Neither case loses data.
-//
-// The caller must hold an AccessExclusiveLock on the relation (already
-// true of both ALTER TABLE and ALTER INDEX's existing lock acquisition)
-// and must call this BEFORE mutating tbl.Tablespace/idx.Tablespace, since
-// oldRel/newRel are derived from the catalog identity before/after that
-// change.
-func (o *ddlOp) relocateRelationPhysicalFile(oldRel, newRel storage.RelFileNode) error {
-	if oldRel == newRel {
-		return nil
-	}
-	if o.ctx.Pool == nil {
-		// Embedded/test contexts with no cluster filesystem: nothing to move.
-		return nil
-	}
-	mgr := o.ctx.Pool.Manager()
-	// mgr.DataDir(), NOT o.ctx.DataDir, is the authoritative root for actual
-	// relation files: some test fixtures deliberately point ctx.DataDir at a
-	// different directory than the Manager's own (they only exercise
-	// pg_tblspc/<oid> admin-directory bookkeeping, never real relation
-	// files) — using ctx.DataDir here would build a path the Manager never
-	// resolves anything under, even though mgr.Exists(oldRel) (which DOES
-	// use the Manager's own root) correctly reports the file present.
-	dataDir := mgr.DataDir()
-	if dataDir == "" {
-		return nil
-	}
-	if !mgr.Exists(oldRel) {
-		// No physical file yet (relation never written) — nothing to copy;
-		// the new location is created lazily on first write, same as today.
-		return nil
-	}
-	// Flush every buffered write for this relation to the OLD file before
-	// reading it — InvalidateRel alone would DISCARD dirty pages instead of
-	// writing them (correct for DROP TABLE, wrong here: it would silently
-	// drop not-yet-evicted writes from the copy).
-	if err := o.ctx.Pool.FlushRel(oldRel); err != nil {
-		return fmt.Errorf("flush before tablespace move: %w", err)
-	}
-	o.ctx.Pool.InvalidateRel(oldRel)
-
-	oldPath := filepath.Join(dataDir, mgr.RelPath(oldRel))
-	newPath := filepath.Join(dataDir, mgr.RelPath(newRel))
-	if err := os.MkdirAll(filepath.Dir(newPath), fileperm.Dir()); err != nil {
-		return fmt.Errorf("mkdir %s: %w", filepath.Dir(newPath), err)
-	}
-	if err := copyFileFsync(oldPath, newPath); err != nil {
-		return fmt.Errorf("copy %s to %s: %w", oldPath, newPath, err)
-	}
-	// Forget the OLD cached handle now that its content has been copied —
-	// any later access under the old tag (there shouldn't be one once the
-	// caller's catalog mutation lands, but a stale cached *os.File must not
-	// linger) re-resolves through relFile() from scratch.
-	mgr.CloseRelation(oldRel)
-	return nil
-}
-
-// relocateRelationPhysicalFileCleanupOld best-effort removes the relation's
-// now-superseded OLD file after the caller has durably committed the
-// tablespace change (relocateRelationPhysicalFile already copied and
-// fsynced the new one). A failure here (e.g. the file was already gone) is
-// deliberately non-fatal: it only leaves harmless orphaned bytes on disk,
-// never lost or duplicated data — the caller has already committed to the
-// new location being authoritative.
-// deferTablespaceMove makes ALTER TABLE SET TABLESPACE transactional, as PG's
-// new-relfilenode copy is (ATExecSetTableSpace + RelationCreateStorage /
-// RelationDropStorage). The old file is removed at commit and listed in the
-// commit record. A full ROLLBACK, or a ROLLBACK TO the savepoint that made
-// the move, restores the tablespace and drops the copy. Before this, the
-// rolled-back move stayed in effect, and the rows written afterwards went
-// into a file the catalog no longer named after a restart (018_wal_optimize
-// spc_abort). It reports whether the old file's removal was deferred; outside
-// a transaction-managed context the caller removes it at once.
-// M0149-0006.
-func (o *ddlOp) deferTablespaceMove(tbl *catalog.Table, oldTablespace uint32, oldRel, newRel storage.RelFileNode) bool {
-	if oldRel == newRel || o.ctx.Pool == nil || o.ctx.TxnMgr == nil || o.ctx.WAL == nil {
-		return false
-	}
-	if err := dropRelationStorage(o.ctx, oldRel, true); err != nil {
-		return false
-	}
-	createdRelationStorage(o.ctx, newRel, true)
-	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
-		pool, fsm, vm := o.ctx.Pool, o.ctx.FSM, o.ctx.VM
-		sess.RecordSavepointUndo(func() {
-			tbl.Tablespace = oldTablespace
-			_ = removeRelationStorage(pool, fsm, vm, newRel, true)
-		})
-	}
-	return true
-}
-
-func (o *ddlOp) relocateRelationPhysicalFileCleanupOld(oldRel storage.RelFileNode) {
-	if o.ctx.Pool == nil {
-		return
-	}
-	mgr := o.ctx.Pool.Manager()
-	dataDir := mgr.DataDir()
-	if dataDir == "" {
-		return
-	}
-	oldPath := filepath.Join(dataDir, mgr.RelPath(oldRel))
-	_ = os.Remove(oldPath)
-}
-
 // removeShadowRelationFile best-effort removes a shadow file created by
 // REINDEX ... CONCURRENTLY's build-then-swap sequence
 // (operators_reindex.go) that turned out not to be needed — a sibling
 // index's build failed, or the post-build CONCURRENTLY wait itself errored
-// — mirroring relocateRelationPhysicalFileCleanupOld's non-fatal "harmless
-// orphaned bytes, never lost data" contract.
+// (then the bytes are orphaned, never data lost).
 func (o *ddlOp) removeShadowRelationFile(shadowRel storage.RelFileNode) {
 	if o.ctx.Pool == nil {
 		return
@@ -787,33 +658,6 @@ func (o *ddlOp) removeShadowRelationFile(shadowRel storage.RelFileNode) {
 	o.ctx.Pool.InvalidateRel(shadowRel)
 	mgr.CloseRelation(shadowRel)
 	_ = os.Remove(filepath.Join(dataDir, mgr.RelPath(shadowRel)))
-}
-
-// copyFileFsync copies src to dst byte-for-byte and fsyncs dst before
-// returning, so the new tablespace's file is durable on disk before the
-// caller commits the catalog change that makes it authoritative (see
-// relocateRelationPhysicalFile's crash-safety doc comment). dst is created
-// with O_EXCL-free O_TRUNC semantics — a leftover dst from a prior crashed
-// attempt is safe to overwrite since it was never made authoritative.
-func copyFileFsync(src, dst string) (err error) {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, fileperm.File())
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if cerr := out.Close(); err == nil {
-			err = cerr
-		}
-	}()
-	if _, err = io.Copy(out, in); err != nil {
-		return err
-	}
-	return out.Sync()
 }
 
 // execCreateCollation registers a CREATE COLLATION in the runtime
@@ -7041,7 +6885,14 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if s.WithNoData {
 		planCat = optimizer.WithSchemaOnly(planCat)
 	}
-	selectNode, err := optimizer.Plan(s.SelectSource, planCat)
+	plan := func() (optimizer.Node, error) { return optimizer.Plan(s.SelectSource, planCat) }
+	var selectNode optimizer.Node
+	var err error
+	if s.WithNoData {
+		selectNode, err = plan()
+	} else {
+		selectNode, err = planLocked(o.ctx, plan)
+	}
 	if err != nil {
 		return ctasError(err, "42601", s.Pos())
 	}
@@ -11207,38 +11058,23 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				if act.Kind == parser.AlterTableSetTablespace {
-					// ALTER INDEX name SET TABLESPACE tablespace_name — updates
-					// pg_class.reltablespace AND physically relocates the
-					// index's on-disk main-fork file (M0122-0007 physical
-					// relocation; same treatment as the table form above). A
-					// non-btree index (gist/spgist/gin/brin) has no physical
-					// file to begin with (mgr.Exists is false), so
-					// relocateRelationPhysicalFile is a no-op for those — only
-					// the catalog metadata moves, matching how CREATE INDEX
-					// never built physical storage for them either. Restart-
-					// durable via the heap-persisted reltablespace column
-					// loadUserIndexesFromHeap now restores (M0122-0007
-					// tablespace-restart-durability follow-up);
-					// resyncIndexClassHeapRow already stamps the old pg_class
-					// row's xmax before writing the fresh one.
+					// ALTER INDEX name SET TABLESPACE tablespace_name.
 					oid, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.TablespaceName)
 					if tsErr != nil {
 						return tsErr
 					}
-					oldRel := o.ctx.Catalog.IndexRelFileNode(idx)
-					newRel := oldRel
-					newRel.TblOid = oid
-					if err := o.relocateRelationPhysicalFile(oldRel, newRel); err != nil {
-						return fmt.Errorf("could not move index %q to tablespace: %w", idx.Name, err)
-					}
-					idx.Tablespace = oid
-					if catalogHeapSyncAvailable(o.ctx) {
-						if syncErr := resyncIndexClassHeapRow(o.ctx, idx); syncErr != nil {
-							return syncErr
+					if oid != idx.Tablespace {
+						if idx.Table != nil {
+							if err := o.ctx.lockForRewrite(idx.Table); err != nil {
+								return err
+							}
 						}
-					}
-					if oldRel != newRel {
-						o.relocateRelationPhysicalFileCleanupOld(oldRel)
+						if err := o.ctx.lockRelationExclusive(o.ctx.Catalog.IndexRelFileNode(idx)); err != nil {
+							return err
+						}
+						if err := o.moveIndex(idx, oid); err != nil {
+							return err
+						}
 					}
 				}
 				if act.Kind == parser.AlterTableRenameTable {
@@ -11335,6 +11171,12 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	if tbl.DetachPendingEpoch != 0 && tbl.PartitionParentOID != 0 {
 		return &ExecError{Code: "55000", Pos: s.Pos(),
 			Message: fmt.Sprintf("cannot alter partition %q with an incomplete detach", tbl.Name)}
+	}
+	if locked, err := o.lockAlteredTable(s, tbl); err != nil {
+		return err
+	} else if !locked {
+		// Dropped or replaced while the statement waited.
+		return o.execAlterTable(s)
 	}
 	// View-relkind guard (ATT_VIEW). PG checks every subcommand's permission
 	// (ATSimplePermissions, called from ATPrepCmd) BEFORE Phase 2 executes any
@@ -13308,41 +13150,25 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// defaults. Acts on the same live catalog.Table fields as SET. M0118-0001.
 			o.execAlterTableResetReloptions(tbl, act)
 		case parser.AlterTableSetTablespace:
-			// SET TABLESPACE name — update pg_class.reltablespace AND
-			// physically relocate the table's on-disk main-fork file
-			// (M0122-0007 physical relocation; previously catalog-metadata
-			// only, see the deferral ledger's 2026-07-08 row). Restart-durable
-			// via the same heap-persisted reltablespace column
-			// loadUserTablesFromHeap now restores (M0122-0007
-			// tablespace-restart-durability follow-up) — resync immediately so
-			// an uncheckpointed crash right after this statement doesn't lose
-			// the change.
+			// SET TABLESPACE name: the pages are copied to a new file there.
 			oid, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.TablespaceName)
 			if tsErr != nil {
 				return tsErr
 			}
-			oldRel := o.ctx.Catalog.RelFileNode(tbl)
-			newRel := oldRel
-			newRel.TblOid = oid
-			if err := o.relocateRelationPhysicalFile(oldRel, newRel); err != nil {
-				return fmt.Errorf("could not move table %q to tablespace: %w", tbl.Name, err)
+			if oid == tbl.Tablespace {
+				break
 			}
-			oldTablespace := tbl.Tablespace
-			tbl.Tablespace = oid
-			deferred := o.deferTablespaceMove(tbl, oldTablespace, oldRel, newRel)
-			if catalogHeapSyncAvailable(o.ctx) {
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					xmax := o.ctx.Tx.XID
-					for _, dbOid := range tableCatalogDBOids(o.ctx) {
-						deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-					}
+			if o.ctx.Pool == nil || len(tbl.PartitionKey) > 0 {
+				prev := tbl.Tablespace
+				if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+					sess.RecordSavepointUndo(func() { tbl.Tablespace = prev })
 				}
-				if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-					return fmt.Errorf("DDL catalog sync: %w", syncErr)
-				}
+				tbl.Tablespace = oid
+			} else if err := o.moveTable(tbl, oid); err != nil {
+				return err
 			}
-			if oldRel != newRel && !deferred {
-				o.relocateRelationPhysicalFileCleanupOld(oldRel)
+			if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
+				return err
 			}
 		case parser.AlterTableSetAccessMethod:
 			// SET ACCESS METHOD { name | DEFAULT } — ATPrepSetAccessMethod.
@@ -13942,19 +13768,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if err := o.execAlterColumnType(tbl, act, s.Only); err != nil {
 				return err
 			}
-			// pg_attribute is a heap row: the new atttypid / atttypmod must
-			// replace it, as for the other column alterations above.
-			if catalogHeapSyncAvailable(o.ctx) {
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					xmax := o.ctx.Tx.XID
-					for _, dbOid := range tableCatalogDBOids(o.ctx) {
-						deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-					}
-				}
-				if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-					return fmt.Errorf("DDL catalog sync: %w", syncErr)
-				}
-			}
 		case parser.AlterTableDropColumn:
 			if err := o.execAlterDropColumn(tbl, act, s.Only); err != nil {
 				return err
@@ -14224,7 +14037,7 @@ func (o *ddlOp) execAlterTableSetReloptions(tbl *catalog.Table, act parser.Alter
 		// Drop this session's memoised reserve so the next insert re-reads
 		// it (M0134-0175a); PG gets the same effect from relcache
 		// invalidation on the ALTER.
-		o.ctx.invalidateHeapFillfactor(tbl.OID)
+		o.ctx.invalidateHeapFillfactor()
 	}
 	if autovacEnabled != nil {
 		tbl.AutovacuumEnabled = *autovacEnabled
@@ -14247,7 +14060,7 @@ func (o *ddlOp) execAlterTableResetReloptions(tbl *catalog.Table, act parser.Alt
 			tbl.ParallelWorkersSet = false
 		case "fillfactor":
 			tbl.Fillfactor = 0
-			o.ctx.invalidateHeapFillfactor(tbl.OID)
+			o.ctx.invalidateHeapFillfactor()
 		case "autovacuum_enabled":
 			tbl.AutovacuumEnabled = false
 			tbl.AutovacuumEnabledSet = false
@@ -19340,14 +19153,18 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// explicit transaction so a concurrent scan of the parent (AccessShareLock)
 	// blocks until the TRUNCATE transaction commits (inherit-temp's last two
 	// permutations: s2_select_p on inh_parent blocks while s2_select_c on its
-	// own temp child proceeds — design 0118-0037). In autocommit the lock is
-	// acquired transiently — the WAIT still happens during acquisition, so a
-	// TRUNCATE issued while another session holds the table open blocks until
-	// that session commits (truncate-conflict's granted permutations — design
-	// 0118-0039). Both via acquireRelLockMaybeTransient. M0118-0008.
+	// own temp child proceeds — design 0118-0037). In autocommit it is held to
+	// the commit, too: until then the new files may still go away again. The
+	// partitions and children are locked with their parent. M0118-0008.
 	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := o.ctx.acquireRelLockMaybeTransient(o.ctx.Catalog.RelFileNode(entry.tbl), lmgr.AccessExclusiveLock); err != nil {
-			return err
+		targets := []*catalog.Table{entry.tbl}
+		if !entry.only {
+			targets = append(targets, o.truncateChildren(entry.tbl, true)...)
+		}
+		for _, tbl := range targets {
+			if err := o.ctx.lockForRewrite(tbl); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -19365,7 +19182,7 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// Truncate all tables (and their partition children unless ONLY).
 	var loggedRelids []uint32
 	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := o.truncateTableAndPartitions(entry.tbl, s.Pos(), entry.only, &loggedRelids); err != nil {
+		if err := o.truncateTableAndPartitions(entry.tbl, s.Pos(), entry.only, tempTables, &loggedRelids); err != nil {
 			return err
 		}
 	}
@@ -19396,41 +19213,6 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 			}
 			restartTruncatedSequences(o.ctx, entry.tbl, seqDBOid, restore)
 		}
-	}
-
-	// take2 P1-03b: the relation is now empty, so its statistics describe a
-	// table that no longer exists. Measured before this reset — goopg kept
-	// reporting relpages/reltuples 222/50000 and estimating 50000 rows for an
-	// empty table, where PostgreSQL resets to 0/-1 and estimates its 10-page
-	// floor (2550 on the same fixture).
-	//
-	// The reset is PG's new-relfilenode state exactly: the truncate replaces
-	// the relfilenode, and RelationSetNewRelfilenode writes the pg_class tuple
-	// with relpages=0, reltuples=-1 (the "never vacuumed or analyzed"
-	// sentinel), relallvisible=0. The per-column pg_statistic rows SURVIVE
-	// (they key on the relation OID, which the truncate keeps), so the
-	// planner's next probe of the empty relation uses the analyzed widths —
-	// the M-NIGHTLY post-TRUNCATE cost parity: PG probes `(id int, pad
-	// text)`@(101) at 61 rows/page (rows=610), where dropping the whole Stats
-	// struct probed at the type defaults (127 rows/page, rows=1270). The
-	// sentinel rides the sidecar as rowcount=-1 so a restart reloads the
-	// unanalyzed state (initdb/open.go decode arm), mirroring pg_class's own
-	// persistence.
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if entry.tbl.ForeignServerName != "" {
-			continue
-		}
-		if entry.tbl.Stats != nil {
-			// Pointer-replace (as UpdateRelStats does): a concurrent planner
-			// never sees a torn struct. Columns (pg_statistic) are kept.
-			merged := *entry.tbl.Stats
-			merged.RowCount, merged.Pages, merged.Analyzed = 0, 0, false
-			merged.AllVisible, merged.AllVisibleSet = 0, false
-			entry.tbl.Stats = &merged
-		}
-		// Non-fatal, as in the VACUUM path: a TRUNCATE that has already done
-		// its work must not fail on a statistics write.
-		_ = persistRelSize(o.ctx, entry.tbl, -1, 0)
 	}
 
 	// Fire AFTER TRUNCATE FOR EACH STATEMENT triggers on all tables.
@@ -19710,101 +19492,95 @@ func restoreTruncateUndo(ctx *Context, entry TruncateUndoEntry) {
 // M0097-0028 fix: without recursion, TRUNCATE on a multi-level partitioned
 // table left data in grandchild partitions, causing subsequent tests to see
 // stale rows.
-func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only bool, logged *[]uint32) error {
+func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only, tempTables bool, logged *[]uint32) error {
 	if relationIsLogicallyLogged(tbl) {
 		*logged = append(*logged, tbl.OID)
 	}
-	// Recurse into partition/inheritance children unless ONLY was specified.
 	if !only {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-				// A partition pending detach (incomplete DETACH … CONCURRENTLY) is
-				// no longer logically part of the parent: TRUNCATE on the parent
-				// must not touch it. Mirrors PG's find_all_inheritors omitting
-				// inhdetachpending children. M0118-0008
-				// (detach-partition-concurrently-3).
-				if child.DetachPendingEpoch != 0 {
-					continue
-				}
-				if err := o.truncateTableAndPartitions(child, pos, false, logged); err != nil {
-					return err
-				}
-			}
-			// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP):
-			// TRUNCATE inh_parent must not touch another backend's temp child.
-			// Design 0118-0036 (M0118-0008 inherit-temp).
-			for _, child := range catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx)) {
-				if err := o.truncateTableAndPartitions(child, pos, false, logged); err != nil {
-					return err
-				}
+		for _, child := range o.truncateChildren(tbl, false) {
+			if err := o.truncateTableAndPartitions(child, pos, false, tempTables, logged); err != nil {
+				return err
 			}
 		}
 	}
 	// PG's ExecuteTruncateGuts skips partitioned parents: "Skip partitioned
-	// tables as there is nothing to do" (tablecmds.c:2148-2150). A partitioned
-	// parent (relkind='p') carries no storage of its own in PG (relfilenode
-	// 0, no file), so all leaf truncation happens in the recursion above and
-	// the parent-level heap/FSM/VM/index work below must not run. goopg
-	// parents carry a synthesized relfilenode, so this guard is what keeps
-	// TRUNCATE from materialising a 0-byte file through the smgr
-	// (M-NIGHTLY 0-byte relfilenode-file class).
+	// tables as there is nothing to do" (tablecmds.c:2148-2150). They have no
+	// storage of their own.
 	if len(tbl.PartitionKey) > 0 || tbl.ForeignServerName != "" {
 		return nil
 	}
-	idxs := o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	rel := o.ctx.Catalog.RelFileNode(tbl)
+	if tempTables {
+		return o.truncateTempInPlace(tbl)
+	}
+	return o.truncateToNewFile(tbl)
+}
 
-	// Snapshot pages before truncation for transactional rollback support.
-	// TracksDDLUndo() (not InExplicitTransaction()) so a message-scoped
-	// autocommit-batch throwaway session (NewAutocommitUndoSession) also
-	// records this for undo if a LATER statement in the same batch aborts —
-	// root-0024 residual (1), TRUNCATE half, M0110-0001.
-	if sess, isBas := o.ctx.Session.(*BasicSession); isBas && sess.TracksDDLUndo() {
-		entry, err := truncateUndoFor(o.ctx, rel, idxs)
-		if err != nil {
-			return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
-		}
-		sess.RecordTruncate(entry)
+// truncateChildren lists the partitions and inheritance children a TRUNCATE of
+// tbl reaches; all of them with deep, else the next level.
+func (o *ddlOp) truncateChildren(tbl *catalog.Table, deep bool) []*catalog.Table {
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
 	}
+	var out []*catalog.Table
+	for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
+		// A partition pending detach (incomplete DETACH … CONCURRENTLY) is
+		// no longer logically part of the parent: TRUNCATE on the parent
+		// must not touch it. Mirrors PG's find_all_inheritors omitting
+		// inhdetachpending children. M0118-0008
+		// (detach-partition-concurrently-3).
+		if child.DetachPendingEpoch == 0 {
+			out = append(out, child)
+		}
+	}
+	// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP):
+	// TRUNCATE inh_parent must not touch another backend's temp child.
+	// Design 0118-0036 (M0118-0008 inherit-temp).
+	out = append(out, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))...)
+	if deep {
+		for _, child := range out[:len(out):len(out)] {
+			out = append(out, o.truncateChildren(child, true)...)
+		}
+	}
+	return out
+}
 
-	// AI-20261103-004134-005: TRUNCATE holds the relation exclusively, so a
-	// pinned buffer is a transient bgwriter/checkpointer/autovacuum pin —
-	// wait it out and discard the page (DropRelationBuffers), or its later
-	// eviction flush writes past the re-extended relation's end.
-	o.ctx.Pool.InvalidateRelForTruncate(rel)
-	if err := logRelationTruncate(o.ctx, tbl, rel); err != nil {
-		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
-	}
-	if err := o.ctx.Pool.Manager().TruncateRelation(rel); err != nil {
-		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
-	}
-	// M0090-0001: clear FSM + VM entries for the truncated
-	// heap. Without this, the next INSERT consults the FSM,
-	// gets a stale block number, calls Pin → ReadBlock and
-	// errors with `short read at block` because nblocks=0
-	// post-truncate.
-	if o.ctx.FSM != nil {
-		o.ctx.FSM.DropRelation(rel)
-	}
-	if o.ctx.VM != nil {
-		// The truncate record carries SMGR_TRUNCATE_VM (M0149-0002).
-		o.ctx.VM.DropRelationNoWAL(rel)
-	}
-	for _, idx := range idxs {
-		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-		o.ctx.Pool.InvalidateRelForTruncate(idxRel)
-		if err := logRelationTruncate(o.ctx, tbl, idxRel); err != nil {
-			return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+// truncateTempInPlace is heap_truncate, the ON COMMIT DELETE ROWS truncation:
+// the transaction is committing, so the table keeps its files. No WAL is
+// written for a temporary table.
+func (o *ddlOp) truncateTempInPlace(tbl *catalog.Table) error {
+	ctx := o.ctx
+	rel := ctx.Catalog.RelFileNode(tbl)
+	empty := func(r storage.RelFileNode) error {
+		ctx.Pool.InvalidateRelForTruncate(r)
+		if err := ctx.Pool.Manager().TruncateRelation(r); err != nil {
+			return &ExecError{Code: "XX000", Message: err.Error()}
 		}
-		if err := o.ctx.Pool.Manager().TruncateRelation(idxRel); err != nil {
-			return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+		return nil
+	}
+	if err := empty(rel); err != nil {
+		return err
+	}
+	if toast := ToastRelFor(rel); ctx.Pool.Exists(toast) {
+		if err := empty(toast); err != nil {
+			return err
 		}
-		// FSM/VM are heap-relation maps; index relfiles
-		// have no entries to clear. (Btrees track their
-		// own free space inline.) Pair the FSM/VM cleanup
-		// only with the heap rel above.
-		if _, err := createIndexBTree(o.ctx, idx, idxRel); err != nil {
-			return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
+	}
+	// Else the next INSERT would look for a page the map remembers.
+	// M0090-0001.
+	if ctx.FSM != nil {
+		ctx.FSM.DropRelation(rel)
+	}
+	if ctx.VM != nil {
+		ctx.VM.DropRelationNoWAL(rel)
+	}
+	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		idxRel := ctx.Catalog.IndexRelFileNode(idx)
+		if err := empty(idxRel); err != nil {
+			return err
+		}
+		if _, err := createIndexBTree(ctx, idx, idxRel); err != nil {
+			return &ExecError{Code: "XX000", Message: err.Error()}
 		}
 	}
 	return nil
@@ -23941,7 +23717,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		// evaluation errors (e.g. division by zero) — the query will never execute.
 		selectPlan, err = optimizer.PlanSchemaOnly(s.Query, o.planCatalog())
 	} else {
-		selectPlan, err = optimizer.Plan(s.Query, o.planCatalog())
+		selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(s.Query, o.planCatalog()) })
 	}
 	if err != nil {
 		return planErrorAsExec(err)
@@ -24000,69 +23776,12 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// CREATE MATERIALIZED VIEW, matview.c:389's else-arm).
 	if !s.WithNoData {
 		o.reportProcessed = true
-		if err := o.materializeView(tbl, selectPlan); err != nil {
+		rel := o.ctx.Catalog.RelFileNode(tbl)
+		if err := o.fillMatView(selectPlan, func(row Row) error {
+			o.processed++
+			return writeHeapRow(o.ctx, rel, tbl.Columns, row)
+		}); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// materializeView executes the view's SELECT query and writes results
-// to the materialized view heap, then rebuilds all btree indexes.
-// Used by both initial populate and REFRESH. M0097-0013.
-func (o *ddlOp) materializeView(tbl *catalog.Table, selectPlan optimizer.Node) error {
-	op, err := Build(selectPlan)
-	if err != nil {
-		return err
-	}
-	if err := op.Open(o.ctx); err != nil {
-		op.Close()
-		return err
-	}
-	defer op.Close()
-	rel := o.ctx.Catalog.RelFileNode(tbl)
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
-		return err
-	}
-	for {
-		slot, err := op.Next()
-		if err == EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		row := slotRow(slot)
-		if werr := writeHeapRow(o.ctx, rel, tbl.Columns, row); werr != nil {
-			return werr
-		}
-		o.processed++
-	}
-	// Rebuild all btree indexes on the matview after population.
-	// This also detects unique constraint violations (duplicate rows). M0097-0025.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for _, idx := range im.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-			// Truncate (clear) the index storage before rebuilding.
-			o.ctx.Pool.InvalidateRel(idxRel)
-			if err := o.ctx.Pool.Manager().TruncateRelation(idxRel); err != nil {
-				return err
-			}
-			// Resolve column name → *catalog.Column for each index column.
-			cols := make([]*catalog.Column, len(idx.Columns))
-			for i, colName := range idx.Columns {
-				if colName == "" {
-					continue // expression column
-				}
-				col, ok2 := o.ctx.Catalog.LookupColumn(tbl, colName)
-				if ok2 {
-					cols[i] = col
-				}
-			}
-			idxName := idx.QualifiedName()
-			if err := o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idxName, 0, nil); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -24084,6 +23803,17 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	if !tbl.IsMatView {
 		return &ExecError{Code: "42809", Pos: s.Pos(), Message: fmt.Sprintf("%q is not a materialized view", s.Name.String())}
 	}
+	// Before anything else about the view is read.
+	if s.Concurrently {
+		if err := o.ctx.acquireRelLockHeld(o.ctx.Catalog.RelFileNode(tbl), lmgr.ExclusiveLock); err != nil {
+			return err
+		}
+	} else if err := o.ctx.lockForRewrite(tbl); err != nil {
+		return err
+	}
+	if !relationStillExists(o.ctx, tbl) {
+		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("materialized view %q does not exist", s.Name.String())}
+	}
 	// REFRESH without CONCURRENTLY on a non-populated matview is fine (it populates it).
 	// But CONCURRENTLY requires the matview to already be populated.
 	// refreshErrName returns "schema.name" for error messages, using "public"
@@ -24101,32 +23831,13 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 			Hint: "Use the REFRESH MATERIALIZED VIEW command."}
 	}
 	// CONCURRENTLY requires at least one unique index with no WHERE clause.
+	var uniqueCols []int
 	if s.Concurrently {
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			hasUnique := false
-			for _, idx := range im.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-				if !idx.Unique || idx.HasPredicate {
-					continue // partial or non-unique — not suitable for CONCURRENTLY
-				}
-				// Check for expression columns (not suitable for CONCURRENTLY).
-				allPlain := true
-				for _, e := range idx.ColExprs {
-					if e != nil {
-						allPlain = false
-						break
-					}
-				}
-				if allPlain {
-					hasUnique = true
-					break
-				}
-			}
-			if !hasUnique {
-				return &ExecError{Code: "55000", Pos: s.Pos(),
-					Message: fmt.Sprintf("cannot refresh materialized view %q concurrently",
-						refreshErrName()),
-					Hint: "Create a unique index with no WHERE clause on one or more columns of the materialized view."}
-			}
+		if uniqueCols = o.matViewUniqueColumns(tbl); uniqueCols == nil {
+			return &ExecError{Code: "55000", Pos: s.Pos(),
+				Message: fmt.Sprintf("cannot refresh materialized view %q concurrently",
+					refreshErrName()),
+				Hint: "Create a unique index with no WHERE clause on one or more columns of the materialized view."}
 		}
 	}
 	// Re-plan the SELECT from the stored query. Same dbOid-aware
@@ -24137,11 +23848,13 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	if err := analyzer.Analyze(tbl.View, o.planCatalog()); err != nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
 	}
-	selectPlan, err := optimizer.Plan(tbl.View, o.planCatalog())
-	if err != nil {
-		return planErrorAsExec(err)
+	var selectPlan optimizer.Node
+	if !s.WithNoData {
+		var err error
+		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(tbl.View, o.planCatalog()) }); err != nil {
+			return planErrorAsExec(err)
+		}
 	}
-	// Truncate existing data (stamp xmax on all rows).
 	rel := o.ctx.Catalog.RelFileNode(tbl)
 	// SSI: REFRESH logically mass-deletes and rewrites the entire matview heap,
 	// so under SERIALIZABLE it must record an rw-conflict in from every
@@ -24153,66 +23866,48 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	if serr := ssiRecordTableWrite(o.ctx, rel); serr != nil {
 		return serr
 	}
-	if err := truncateRelation(o.ctx, rel); err != nil {
+	if prev := tbl.IsPopulated; prev != !s.WithNoData {
+		if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+			sess.RecordSavepointUndo(func() { tbl.IsPopulated = prev })
+		}
+		tbl.IsPopulated = !s.WithNoData
+	}
+	if !s.Concurrently {
+		return o.refreshMatView(tbl, selectPlan)
+	}
+	if err := o.mergeMatView(tbl, selectPlan, uniqueCols); err != nil {
 		return err
 	}
-	// Re-populate. Translate 23505 unique violations to PG-compatible messages.
-	if err := o.materializeView(tbl, selectPlan); err != nil {
-		if ee, ok := err.(*ExecError); ok && ee.Code == "23505" {
-			if s.Concurrently {
-				// REFRESH CONCURRENTLY duplicate → "new data contains duplicate rows".
-				return &ExecError{Code: "55000", Pos: s.Pos(),
-					Message: fmt.Sprintf("new data for materialized view %q contains duplicate rows without any null columns", s.Name.String())}
-			}
-			// Non-concurrent REFRESH → "could not create unique index 'name'",
-			// carrying the inner build's DETAIL ("Key (…)=(…) is duplicated.")
-			// and no errposition (Pos stays 0). M0134-0002 C3 slice 2.
-			idxName := ""
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				for _, idx := range im.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					if idx.Unique {
-						idxName = idx.Name
-						break
-					}
-				}
-			}
-			return &ExecError{Code: "23505", Pos: 0,
-				Message: fmt.Sprintf("could not create unique index %q", idxName),
-				Detail:  ee.Detail}
-		}
-		return err
+	// The query may have dropped the index. M0097-0025.
+	if o.matViewUniqueColumns(tbl) == nil {
+		return &ExecError{Code: "55000", Pos: s.Pos(),
+			Message: fmt.Sprintf("could not find suitable unique index on materialized view %q",
+				s.Name.String())}
 	}
-	// For CONCURRENTLY refresh, verify the unique index still exists after
-	// materialization (it might have been dropped during the SELECT query).
-	// M0097-0025.
-	if s.Concurrently {
-		if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-			hasUnique := false
-			for _, idx := range im.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-				if !idx.Unique || idx.HasPredicate {
-					continue
-				}
-				allPlain := true
-				for _, e := range idx.ColExprs {
-					if e != nil {
-						allPlain = false
-						break
-					}
-				}
-				if allPlain {
-					hasUnique = true
-					break
-				}
-			}
-			if !hasUnique {
-				return &ExecError{Code: "55000", Pos: s.Pos(),
-					Message: fmt.Sprintf("could not find suitable unique index on materialized view %q",
-						s.Name.String())}
-			}
-		}
-	}
-	tbl.IsPopulated = true
 	return nil
+}
+
+// matViewUniqueColumns returns the positions of the columns of all unique
+// indexes REFRESH ... CONCURRENTLY can match rows by (is_usable_unique_index):
+// those with plain columns and without a predicate. Nil without any.
+func (o *ddlOp) matViewUniqueColumns(tbl *catalog.Table) []int {
+	var out []int
+next:
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		if !idx.Unique || idx.HasPredicate || idx.Invalid {
+			continue
+		}
+		var cols []int
+		for i, name := range idx.Columns {
+			c := tableColumnIndex(tbl, name)
+			if c < 0 || i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
+				continue next
+			}
+			cols = append(cols, c)
+		}
+		out = append(out, cols...)
+	}
+	return out
 }
 
 // it emits a NOTICE; otherwise it silently succeeds (no catalog check). M0097-0008.
@@ -30434,6 +30129,43 @@ func (o *ddlOp) dropColumnFromChildren(tbl *catalog.Table, act parser.AlterTable
 	return nil
 }
 
+// lockAlteredTable takes the AccessExclusiveLock of the subcommands that change
+// the table's columns or files (AlterTableGetLockLevel) before anything of the
+// table is read, on its children too when the statement reaches them. It
+// reports false when the name no longer means tbl.
+func (o *ddlOp) lockAlteredTable(s *parser.AlterTableStmt, tbl *catalog.Table) (bool, error) {
+	recurse, exclusive := false, false
+	for _, act := range s.Actions {
+		switch act.Kind {
+		case parser.AlterTableAddColumn, parser.AlterTableDropColumn, parser.AlterTableAlterColumnType:
+			recurse, exclusive = true, true
+		case parser.AlterTableSetTablespace:
+			exclusive = true
+		}
+	}
+	if !exclusive || tbl.View != nil || tbl.Virtual {
+		return true, nil
+	}
+	if err := o.ctx.lockForRewrite(tbl); err != nil {
+		return false, err
+	}
+	if now, ok := o.lookupTableWithSearch(s.Name); !ok || now.OID != tbl.OID {
+		return false, nil
+	}
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !recurse || !ok {
+		return true, nil
+	}
+	children := allDescendants(im, tbl, 0)
+	sort.Slice(children, func(i, j int) bool { return children[i].OID < children[j].OID })
+	for _, child := range children {
+		if err := o.ctx.lockForRewrite(child); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
 // dropColumn is ALTER TABLE … DROP COLUMN's body. fromDependency marks a
 // column removed by a dependency cascade (DROP TYPE / DROP DOMAIN …
 // CASCADE): PG deletes it through doDeletion → RemoveAttributeById, which
@@ -30921,19 +30653,6 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table", tbl.Name)}
 	}
 
-	// Resolve the USING expression against the OLD column schema BEFORE any
-	// mutation, so ColumnRefs still resolve to old-column positions (PG
-	// parses the USING expr against the original row type —
-	// tablecmds.c:14373 ATPrepAlterColumnType). M0134-0002 C2 slice 5.
-	var plannedUsing optimizer.Expr
-	if act.UsingExpr != nil {
-		var rerr error
-		plannedUsing, rerr = optimizer.ResolveExprOver(act.UsingExpr, o.planCatalog(), "", []*catalog.Table{tbl}, []string{""})
-		if rerr != nil {
-			return rerr
-		}
-	}
-
 	// No-op when the type name is unchanged — unless a USING clause is
 	// present, in which case PG still rewrites the column (the USING expr
 	// result must still be coerced to the target type).
@@ -30955,198 +30674,63 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		return noUsingCoercionError(act.ColumnName, newCatalogType.Name)
 	}
 
-	// If no storage pool is available, just update the catalog type.
-	if o.ctx.Pool == nil {
-		tbl.Columns[colIdx].Type = newCatalogType
-		tbl.Columns[colIdx].DeclaredTypeName = newDeclaredType
-		return nil
+	change := &columnTypeChange{column: act.ColumnName, newType: newCatalogType, declared: newDeclaredType, using: act.UsingExpr, pos: act.Pos()}
+	targets := []*catalog.Table{tbl}
+	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+		children := allDescendants(im, tbl, 0)
+		if only && len(children) > 0 {
+			return &ExecError{Code: "42P16",
+				Message: fmt.Sprintf("type of inherited column %q must be changed in child tables too", act.ColumnName)}
+		}
+		sort.Slice(children, func(i, j int) bool { return children[i].OID < children[j].OID })
+		targets = append(targets, children...)
+		for _, child := range children {
+			if err := o.checkChildColumnType(im, targets, child, act.ColumnName); err != nil {
+				return err
+			}
+		}
 	}
-
-	rel := o.ctx.Catalog.RelFileNode(tbl)
-	nBlocks, err := o.heapBlocks(tbl)
-	if err != nil {
-		return &ExecError{Code: "XX000", Pos: act.Pos(), Message: err.Error()}
-	}
-
-	// If the table is empty, just update the catalog — nothing to rewrite.
-	if nBlocks == 0 {
-		if err := o.recordRewriteUndo(tbl, storage.RelFileNode{}, tbl.Columns, nil); err != nil {
+	for _, t := range targets {
+		if err := checkGeneratedFrom(t, act.ColumnName); err != nil {
 			return err
 		}
-		tbl.Columns[colIdx].Type = newCatalogType
-		tbl.Columns[colIdx].DeclaredTypeName = newDeclaredType
-		return o.rewriteTypeChangedIndexRows(tbl)
 	}
-
-	// Phase 1: read all visible rows using the OLD column schema.
-	// Build a copy of the columns slice with the old type for decoding.
-	oldCols := make([]catalog.Column, len(tbl.Columns))
-	copy(oldCols, tbl.Columns)
-	// oldCols[colIdx] already has the old type.
-
-	var allRows []Row
-	// A per-row conversion failure must be reported AFTER the current page's
-	// slot is RUnlock()ed and Unpin()ed — returning from inside the blk loop
-	// would leak the slot's read lock + pin (a leaked reader then deadlocks
-	// the next writeHeapRow against the checkpointer's flushBatch). Captured
-	// here and returned after both loops unwind. M0134-0002 C2 slice 5.
-	var convErr error
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		bufSlot, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if perr != nil {
-			continue
-		}
-		bufSlot.RLock()
-		page := bufSlot.Page()
-		if storage.IsNew(page) {
-			bufSlot.RUnlock()
-			o.ctx.Pool.Unpin(bufSlot)
-			continue
-		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			bufSlot.RUnlock()
-			o.ctx.Pool.Unpin(bufSlot)
-			continue
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tuple, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.TxnMgr, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.MultiXact) {
-				continue
-			}
-			row := acquireRow(len(oldCols))
-			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(row, oldCols, tuple.Data, tuple.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			// Convert the changed column to the new type. With USING, evaluate
-			// the USING expression against the OLD row and coerce its result
-			// to the target type; without, coerce the old datum directly.
-			// PG's ATRewriteTable evaluates ex->expr per old tuple with the
-			// old slot as scantuple (tablecmds.c:6126). M0134-0002 C2 slice 5.
-			if colIdx < len(row) {
-				src := row[colIdx]
-				if act.UsingExpr != nil {
-					val, verr := evalExpr(plannedUsing, row, o.ctx)
-					if verr != nil {
-						// Expression evaluation error (e.g. div-by-zero, a bad
-						// inner cast): propagate as-is, NOT as a coercion error.
-						convErr = verr
-						break
-					}
-					src = val
-				}
-				// Evaluation-time cast failures (22P02 etc.) carry no errposition:
-				// PG performs the coercion during ATRewriteTable's expression
-				// evaluation, which has no source location. pos 0.
-				converted, cErr := evalCast(src, newCatalogType.Name, 0, o.ctx)
-				if cErr == nil && !newCatalogType.IsArray {
-					if prec, scale, ok := numericColumnTypmod(newCatalogType); ok && isTypmodNumericColumn(catalog.Column{Type: newCatalogType}) {
-						converted, cErr = applyNumericTypmod(converted, prec, scale)
-						if cErr != nil {
-							convErr = cErr
-							break
-						}
-					}
-				}
-				if cErr != nil {
-					// Coercion failure: propagate deterministically BEFORE
-					// Phase 2 (catalog mutation) / Phase 3 (heap truncation)
-					// run, so the table stays intact. Map to PG's
-					// ATPrepAlterColumnType message (tablecmds.c:14495-14511).
-					// PG's coercion ereports carry NO parser_errposition
-					// (tablecmds.c:14500-14517), so Pos is 0 — not act.Pos(),
-					// which now resolves to the column-name location.
-					if act.UsingExpr != nil {
-						convErr = &ExecError{Code: "42804", Pos: 0,
-							Message: fmt.Sprintf("result of USING clause for column %q cannot be cast automatically to type %s", act.ColumnName, newCatalogType.Name),
-							Hint:    "You might need to add an explicit cast."}
-					} else {
-						convErr = noUsingCoercionError(act.ColumnName, newCatalogType.Name)
-					}
-					break
-				}
-				// A value the new type's typmod rejects (`value too long`) must
-				// fail here: Phase 4 runs after the heap has been truncated, so
-				// an error there would lose every row.
-				if !converted.IsNull() {
-					if _, encErr := encodeValuePGCtx(newCatalogType, converted, o.ctx, 0); encErr != nil {
-						convErr = encErr
-						break
-					}
-				}
-				row[colIdx] = converted
-			}
-			// Deep-copy the row so arena-backed string Datums survive
-			// beyond the page pin (cloneRowOwned allocates fresh backing).
-			allRows = append(allRows, cloneRowOwned(row))
-			releaseRow(row)
-		}
-		bufSlot.RUnlock()
-		o.ctx.Pool.Unpin(bufSlot)
-		if convErr != nil {
-			break
+	for _, t := range targets {
+		if err := o.alterColumnType(t, change); err != nil {
+			return err
 		}
 	}
-	if convErr != nil {
-		return convErr
-	}
+	return nil
+}
 
-	// Before anything changes: ROLLBACK / ROLLBACK TO restore the pages and
-	// the column type. M0149-0105.
-	if err := o.recordRewriteUndo(tbl, rel, oldCols, nil); err != nil {
-		return err
+// checkChildColumnType is ATPrepAlterColumnType's test of a child: it has the
+// column, and not also from a parent that is not altered along.
+func (o *ddlOp) checkChildColumnType(im *catalog.InMemory, targets []*catalog.Table, child *catalog.Table, column string) error {
+	if tableColumnIndex(child, column) < 0 {
+		return &ExecError{Code: "42703", Message: fmt.Sprintf("column %q of relation %q does not exist", column, child.Name)}
 	}
-
-	// Phase 2: update the catalog column type.
-	tbl.Columns[colIdx].Type = newCatalogType
-	tbl.Columns[colIdx].DeclaredTypeName = newDeclaredType
-
-	// Phase 3: truncate the heap. The record keeps replay from laying the new
-	// rows among the old ones, away from the TIDs the rebuilt indexes hold.
-	o.ctx.Pool.InvalidateRelForTruncate(rel)
-	if err := logRelationTruncate(o.ctx, tbl, rel); err != nil {
-		return err
-	}
-	if terr := o.ctx.Pool.Manager().TruncateRelation(rel); terr != nil {
-		return &ExecError{Code: "XX000", Pos: act.Pos(), Message: terr.Error()}
-	}
-	if o.ctx.FSM != nil {
-		o.ctx.FSM.DropRelation(rel)
-	}
-	if o.ctx.VM != nil {
-		o.ctx.VM.DropRelation(rel)
-	}
-
-	// Phase 4: re-insert all rows with the new encoding — a rewrite, not
-	// changes: not logically decoded.
-	endNoLogical, nerr := beginRewriteNoLogical(o.ctx, rel)
-	if nerr != nil {
-		return nerr
-	}
-	defer endNoLogical()
-	for _, row := range allRows {
-		if werr := writeHeapRow(o.ctx, rel, tbl.Columns, row); werr != nil {
-			return werr
+	for _, parentOID := range child.InheritsParentOIDs {
+		altered := false
+		for _, t := range targets {
+			altered = altered || t.OID == parentOID
+		}
+		if !altered && o.parentStillHasColumn(im, parentOID, child.OID, column) {
+			return &ExecError{Code: "42P16", Message: fmt.Sprintf("cannot alter inherited column %q of relation %q", column, child.Name)}
 		}
 	}
-	// Another ALTER TYPE in this statement reads the rows just written.
-	o.ctx.CommandCounterIncrement()
-	o.ctx.CmdID = o.ctx.GetCurrentCommandId(true)
+	return nil
+}
 
-	// Phase 5: every row has a new TID and the column a new type, so every
-	// index is built again (finish_heap_swap's reindex_relation). A unique
-	// index reports the values the conversion made equal.
-	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		delete(o.ctx.pgKeyDescCache, idx.OID)
+// checkGeneratedFrom refuses a new type for a column a generated column is
+// computed from (RememberAllDependentForRebuilding).
+func checkGeneratedFrom(tbl *catalog.Table, column string) error {
+	for _, c := range tbl.Columns {
+		if c.GeneratedExpr != "" && !c.Dropped && !strings.EqualFold(c.Name, column) && sqlExprUsesColumn(c.GeneratedExpr, column) {
+			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used by a generated column",
+				Detail: fmt.Sprintf("Column \"%s\" is used by generated column \"%s\".", column, c.Name)}
+		}
 	}
-	if err := (&reindexOp{ctx: o.ctx}).rebuildTableIndexes(tbl, 0); err != nil {
-		return err
-	}
-	return o.rewriteTypeChangedIndexRows(tbl)
+	return nil
 }
 
 // rewriteTypeChangedIndexRows writes the catalog rows of tbl's indexes anew

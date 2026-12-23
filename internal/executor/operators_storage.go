@@ -5158,7 +5158,7 @@ func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode) bool {
 	if !ok {
 		return false
 	}
-	tbl, found := im.LookupTableByOID(rel.RelOid, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	tbl, found := im.LookupTableByOID(ctx.relidOf(rel), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if !found || tbl == nil || tbl.Temp || tbl.Unlogged {
 		return false
 	}

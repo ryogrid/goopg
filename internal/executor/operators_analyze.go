@@ -151,6 +151,13 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 // PG's vacuum() calls analyze_rel after vacuum_rel when VACOPT_ANALYZE is
 // set (M0146-0009j).
 func analyzeTableStats(ctx *Context, tbl *catalog.Table) error {
+	if ctx.Pool != nil {
+		_, release, _, err := ctx.gateRelation(tbl, lmgr.ShareUpdateExclusiveLock, false)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	stats, err := analyzeRelationCtx(ctx, tbl)
 	if err != nil {
 		return err

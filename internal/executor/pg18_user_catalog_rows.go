@@ -522,7 +522,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		// must not disagree (the RelkindHasStorage comment below).
 		relkind = "f"
 	}
-	// relfilenode: the relation OID for kinds with storage, 0 otherwise. The
+	// relfilenode: the relation's file number for kinds with storage, 0 otherwise. The
 	// rule is catalog.RelkindHasStorage (upstream RELKIND_HAS_STORAGE), shared
 	// with the two virtual pg_class builders in internal/catalog/catalog.go so
 	// the heap-persisted and live renderings of the same relation cannot
@@ -530,7 +530,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	// no virtual twin.
 	relfilenode := int64(0)
 	if catalog.RelkindHasStorage(relkind) {
-		relfilenode = int64(tbl.OID)
+		relfilenode = int64(tbl.FileOID())
 	}
 	isPartition := tbl.PartitionParentOID != 0
 	if !isPartition {

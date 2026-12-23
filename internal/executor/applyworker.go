@@ -439,7 +439,7 @@ func (w *ApplyWorker) shouldApplyChangesForRel(r *applyRel) bool {
 	}
 	// Resolve the local rel's OID from the catalog so the gate keys off
 	// the same identifier the tablesync transport used to seed the row.
-	localOID := w.cat.RelFileNode(r.local).RelOid
+	localOID := r.local.OID
 	sr, tracked := w.pubsub.LookupSubscriptionRel(w.subOID, localOID)
 	if !tracked {
 		return false
