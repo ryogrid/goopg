@@ -8,11 +8,10 @@ package postmaster
 // intercepts them before the generic compatNoopCommandTag path so that:
 //   - CREATE ROLE / CREATE USER / CREATE GROUP: registers the role in the
 //     server's in-memory role set (Server.roles) and the catalog role
-//     registry, parses the attribute list (PASSWORD, LOGIN/NOLOGIN,
-//     SUPERUSER/NOSUPERUSER), and mirrors the credential into the live auth
+//     registry, applies the option list (role_stmt.go), and mirrors the credential into the live auth
 //     UserStore so password/md5/scram logins authenticate immediately.
-//   - ALTER ROLE / ALTER USER (attribute form): applies the same attribute
-//     parsing to an existing role.
+//   - ALTER ROLE / ALTER USER (attribute form), ALTER GROUP: the same for an
+//     existing role.
 //   - ALTER ROLE / ALTER USER ... RENAME TO: re-keys the role registry entry
 //     (preserving its OID) and the live auth credential (root-0021 follow-up).
 //   - DROP ROLE / DROP USER / DROP GROUP: unregisters everywhere.
@@ -59,9 +58,12 @@ import (
 // assumed. Only the wire-dispatch call sites (dispatch.go,
 // dispatch_extended.go) pass the caller's real effective role.
 func (s *Server) tryHandleRoleDDL(sql string, dbName string, resolveCurrent currentGUCResolver, actingRole ...string) (bool, error) {
-	acting := ""
+	var who roleActor
 	if len(actingRole) > 0 {
-		acting = actingRole[0]
+		who.acting = actingRole[0]
+	}
+	if len(actingRole) > 1 {
+		who.session = actingRole[1]
 	}
 	norm := normalizeCompatSQL(sql)
 	if isUserMappingDDL(norm) {
@@ -76,95 +78,25 @@ func (s *Server) tryHandleRoleDDL(sql string, dbName string, resolveCurrent curr
 	switch {
 	case strings.HasPrefix(norm, "create role "), strings.HasPrefix(norm, "create user "),
 		strings.HasPrefix(norm, "create group "):
-		name := roleNameFromCreate(norm)
-		if name == "" {
-			return false, nil // malformed; let caller handle
+		st, ok, err := parseRoleStmt(sql, who)
+		if !ok || err != nil {
+			return ok, err
 		}
-		// CreateRole (postgres/src/backend/commands/user.c) rejects the
-		// reserved "pg_" namespace before it even opens pg_authid — i.e.
-		// before the duplicate-name check below, matching PG's error
-		// precedence for `CREATE ROLE pg_x` even when pg_x already exists.
-		if isReservedRoleName(name) {
-			return true, reservedRoleNameErr(name)
-		}
-		// PG defaults: CREATE USER implies LOGIN; CREATE ROLE/GROUP imply
-		// NOLOGIN (postgres/src/backend/commands/user.c CreateRole).
-		// Explicit LOGIN/NOLOGIN below overrides.
-		attrs := catalog.RoleAttrs{CanLogin: strings.HasPrefix(norm, "create user "), Inherit: true, ConnLimit: -1}
-		if err := applyRoleAttrOptions(sql, norm, name, &attrs, resolveCurrent); err != nil {
-			return true, err
-		}
-		if acting != "" {
-			if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
-				if err := checkCreateRolePrivileges(im, acting, attrs); err != nil {
-					return true, err
-				}
-			}
-		}
-		s.registerRole(name)
-		// Also register in catalog so executor-level DROP ROLE IF EXISTS can check.
-		if s.cfg.Catalog != nil {
-			s.cfg.Catalog.RegisterRole(name)
-			if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
-				im.SetRoleAttrs(name, attrs)
-			}
-		}
-		s.applyRoleCredential(name, attrs)
-		if err := s.persistRoleState(name, attrs); err != nil {
-			// Roll back the registrations so memory and disk agree
-			// (mirrors tryHandleDatabaseDDL's rollback-on-append-failure).
-			_ = s.unregisterRole(name, true)
-			if s.cfg.Catalog != nil {
-				s.cfg.Catalog.UnregisterRole(name)
-			}
-			s.removeRoleCredential(name)
-			return true, err
-		}
-		return true, nil
+		return true, s.createRole(&st, who, resolveCurrent)
 
-	case strings.HasPrefix(norm, "alter role "), strings.HasPrefix(norm, "alter user "):
+	case strings.HasPrefix(norm, "alter role "), strings.HasPrefix(norm, "alter user "),
+		strings.HasPrefix(norm, "alter group "):
 		if op, ok := parseAlterRoleConfig(sql); ok {
-			return s.applyAlterRoleConfig(op, dbName, resolveCurrent)
+			return s.applyAlterRoleConfig(op, dbName, resolveCurrent, who)
 		}
 		if oldName, newName, ok := roleRenameFromAlter(norm); ok {
-			return true, s.renameRole(oldName, newName)
+			return true, s.renameRole(oldName, newName, who)
 		}
-		name, hasAttrs := roleNameFromAlter(norm)
-		if name == "" || !hasAttrs {
-			// Not the attribute form (e.g. SET/RESET guc) — leave it to the
-			// pre-existing compat no-op path.
-			return false, nil
+		st, ok, err := parseRoleStmt(sql, who)
+		if !ok || err != nil {
+			return ok, err
 		}
-		isBootstrap := strings.EqualFold(name, "postgres")
-		if !s.roleExists(name) && !isBootstrap {
-			return true, roleDoesNotExistErr(name)
-		}
-		// Start from the recorded attributes so an ALTER only changes what it
-		// names (PG semantics: unspecified attributes keep their value). The
-		// bootstrap superuser defaults to superuser+login.
-		attrs := catalog.RoleAttrs{CanLogin: isBootstrap, Superuser: isBootstrap, Inherit: true, ConnLimit: -1}
-		im, isInMem := s.cfg.Catalog.(*catalog.InMemory)
-		if isInMem {
-			if cur, found := im.LookupRoleAttrs(name); found {
-				attrs = cur
-			}
-		}
-		if err := applyRoleAttrOptions(sql, norm, name, &attrs, resolveCurrent); err != nil {
-			return true, err
-		}
-		if acting != "" && isInMem {
-			if err := checkAlterRoleAttrPrivileges(im, acting, norm); err != nil {
-				return true, err
-			}
-		}
-		if isInMem {
-			im.SetRoleAttrs(name, attrs)
-		}
-		s.applyRoleCredential(name, attrs)
-		if err := s.persistRoleState(name, attrs); err != nil {
-			return true, err
-		}
-		return true, nil
+		return true, s.alterRole(&st, who, resolveCurrent)
 
 	case strings.HasPrefix(norm, "drop role "), strings.HasPrefix(norm, "drop user "),
 		strings.HasPrefix(norm, "drop group "):
@@ -201,18 +133,6 @@ func (s *Server) tryHandleRoleDDL(sql string, dbName string, resolveCurrent curr
 		return true, nil
 	}
 	return false, nil
-}
-
-// persistRoleState makes a role mutation (CREATE/ALTER) durable by journaling
-// the role's current pg_authid heap row (B4.5): a real XLOG_HEAP_INSERT on
-// global/1260 that a PG standby replays, replacing the retired whole-file
-// SyncPgAuthidFile + RecordKindRoleState(67). See the file header.
-func (s *Server) persistRoleState(name string, attrs catalog.RoleAttrs) error {
-	var oid uint32
-	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
-		oid, _ = im.RoleOID(name)
-	}
-	return s.syncAuthidHeapRow(strings.ToLower(name), oid, attrs)
 }
 
 // syncAuthidHeapRow re-syncs the single pg_authid row for a role (CREATE/ALTER/
@@ -300,17 +220,20 @@ func (s *Server) runCatalogHeapTxn(dbOid uint32, fn func(*executor.Context) erro
 // role-exists (42704), reserved-"pg_"-prefix on the new name (42939), and
 // new-name-already-exists (42710) checks, then re-keys the catalog role
 // registry (preserving the OID), the connection-time role set, the live auth
-// credential, and appends the WAL rename record. root-0021 follow-up
-// (M0119-0004). Not modelled here (see the deferral ledger): PG's
-// "session/current user cannot be renamed" guard, which needs per-connection
-// session-role context this SQL-string-level handler does not have, and the
-// superuser-may-only-rename-superuser privilege check, which — like every
-// other role-DDL privilege check in this handler — is accept-and-ignore
-// today.
-func (s *Server) renameRole(name, newName string) error {
+// credential. root-0021 follow-up (M0119-0004).
+func (s *Server) renameRole(name, newName string, who roleActor) error {
 	isBootstrap := strings.EqualFold(name, "postgres")
 	if !s.roleExists(name) && !isBootstrap {
 		return roleDoesNotExistErr(name)
+	}
+	if strings.EqualFold(name, who.resolve("", "session_user")) {
+		return &roleError{code: errcodes.FeatureNotSupported, msg: "session user cannot be renamed"}
+	}
+	if strings.EqualFold(name, who.name()) {
+		return &roleError{code: errcodes.FeatureNotSupported, msg: "current user cannot be renamed"}
+	}
+	if r := s.rights(who); isBootstrap && r != nil && !r.super {
+		return r.checkRename(name, catalog.BootstrapSuperuserOID)
 	}
 	if isBootstrap {
 		// The bootstrap superuser's identity is hardcoded to the literal
@@ -326,6 +249,12 @@ func (s *Server) renameRole(name, newName string) error {
 		return roleAlreadyExistsErr(newName)
 	}
 	im, isInMem := s.cfg.Catalog.(*catalog.InMemory)
+	if r := s.rights(who); r != nil {
+		oid, _ := im.RoleOID(name)
+		if err := r.checkRename(name, oid); err != nil {
+			return err
+		}
+	}
 	// MD5 secrets are salted with the role name (pg_md5_encrypt(password +
 	// rolname)), so a rename invalidates the stored verifier outright — PG
 	// clears rolpassword whenever the pre-rename secret is MD5-shaped
@@ -381,93 +310,6 @@ func (s *Server) renameRole(name, newName string) error {
 // system roles.
 func isReservedRoleName(name string) bool {
 	return strings.HasPrefix(strings.ToLower(name), "pg_")
-}
-
-// applyRoleAttrOptions scans the option list of a CREATE/ALTER ROLE statement
-// and folds the recognised attributes into attrs. norm is the lower-cased
-// normalised statement (keyword matching); sql is the ORIGINAL statement —
-// the password literal (and the VALID UNTIL timestamp literal) must be taken
-// from it because normalizeCompatSQL lower-cases the whole line and would
-// corrupt a case-sensitive value. CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS/
-// CONNECTION LIMIT/VALID UNTIL are recognised (DU-002 slice 439 follow-up),
-// as is INHERIT/NOINHERIT (M0134-0162);
-// IN ROLE/ADMIN/ROLE/USER/SYSID (membership + the legacy numeric-OID clause)
-// remain unrecognised and ignored, matching the handler's historical
-// accept-and-ignore behaviour for options outside RoleAttrs' scope.
-func applyRoleAttrOptions(sql, norm, role string, attrs *catalog.RoleAttrs, resolveCurrent currentGUCResolver) error {
-	if strings.Contains(norm, " nosuperuser") {
-		attrs.Superuser = false
-	} else if strings.Contains(norm, " superuser") {
-		attrs.Superuser = true
-	}
-	if strings.Contains(norm, " nologin") {
-		attrs.CanLogin = false
-	} else if strings.Contains(norm, " login") {
-		attrs.CanLogin = true
-	}
-	// INHERIT/NOINHERIT (M0134-0162). The leading space that every option
-	// probe here relies on is what keeps this from self-matching the role
-	// NAME in roleattributes.sql's `CREATE ROLE regress_test_inherit WITH
-	// NOINHERIT` — "regress_test_inherit" is preceded by '_', not ' '.
-	if strings.Contains(norm, " noinherit") {
-		attrs.Inherit = false
-	} else if strings.Contains(norm, " inherit") {
-		attrs.Inherit = true
-	}
-	if strings.Contains(norm, " nocreatedb") {
-		attrs.CreateDB = false
-	} else if strings.Contains(norm, " createdb") {
-		attrs.CreateDB = true
-	}
-	if strings.Contains(norm, " nocreaterole") {
-		attrs.CreateRole = false
-	} else if strings.Contains(norm, " createrole") {
-		attrs.CreateRole = true
-	}
-	if strings.Contains(norm, " noreplication") {
-		attrs.Replication = false
-	} else if strings.Contains(norm, " replication") {
-		attrs.Replication = true
-	}
-	if strings.Contains(norm, " nobypassrls") {
-		attrs.BypassRLS = false
-	} else if strings.Contains(norm, " bypassrls") {
-		attrs.BypassRLS = true
-	}
-	if n, ok := extractRoleConnLimit(norm); ok {
-		attrs.ConnLimit = n
-	}
-	if v, ok := extractRoleValidUntil(sql, norm); ok {
-		if v != "" {
-			v = executor.NormalizeValidUntilText(v)
-		}
-		attrs.ValidUntil = v
-	}
-	if pw, isNull, ok := extractRolePassword(sql, norm); ok {
-		if isNull {
-			attrs.CredType = 0
-			attrs.Secret = ""
-		} else if passwordVerifiesEmpty(role, pw) {
-			// PG never stores a password that resolves to the empty string —
-			// libpq treats an empty password as "no password" and would never
-			// even attempt to authenticate with it, so storing one would
-			// silently lock the account for libpq clients while other
-			// clients might still try it (postgres/src/backend/commands/
-			// user.c CreateRole/AlterRole, "empty string is not a valid
-			// password" NOTICE — the NOTICE text itself is not yet wired to
-			// the wire protocol from this call site; ledgered M0134-0148).
-			attrs.CredType = 0
-			attrs.Secret = ""
-		} else {
-			secret, credType, err := encryptRolePassword(role, pw, resolveCurrent)
-			if err != nil {
-				return err
-			}
-			attrs.CredType = credType
-			attrs.Secret = secret
-		}
-	}
-	return nil
 }
 
 // encryptRolePassword mirrors PostgreSQL's encrypt_password (postgres/src/
@@ -618,123 +460,6 @@ const (
 	rolePasswordSCRAM
 )
 
-// extractRolePassword finds `[ENCRYPTED] PASSWORD 'secret'` (or PASSWORD
-// NULL) in a CREATE/ALTER ROLE statement. The keyword is located on the
-// normalised string; the literal's bytes are read from the ORIGINAL sql
-// (case-preserved), handling doubled-single-quote escapes. It does NOT
-// classify the secret's encryption shape — that is classifyPasswordSecret's
-// job (called by encryptRolePassword/passwordVerifiesEmpty), matching
-// PostgreSQL's separation of parsing the PASSWORD clause from
-// get_password_type's format sniffing.
-func extractRolePassword(sql, norm string) (secret string, isNull bool, ok bool) {
-	idx := strings.Index(norm, " password ")
-	if idx < 0 {
-		return "", false, false
-	}
-	rest := strings.TrimSpace(norm[idx+len(" password "):])
-	if rest == "null" || strings.HasPrefix(rest, "null ") || strings.HasPrefix(rest, "null;") {
-		return "", true, true
-	}
-	if !strings.HasPrefix(rest, "'") {
-		return "", false, false
-	}
-	// Locate the literal in the ORIGINAL sql: the first quote after the
-	// (case-insensitive) password keyword.
-	lowSQL := strings.ToLower(sql)
-	kw := strings.Index(lowSQL, "password")
-	if kw < 0 {
-		return "", false, false
-	}
-	open := strings.Index(sql[kw:], "'")
-	if open < 0 {
-		return "", false, false
-	}
-	start := kw + open + 1
-	// SQL single-quote escaping: '' inside the literal is a literal quote.
-	var b strings.Builder
-	i := start
-	for i < len(sql) {
-		if sql[i] == '\'' {
-			if i+1 < len(sql) && sql[i+1] == '\'' {
-				b.WriteByte('\'')
-				i += 2
-				continue
-			}
-			break
-		}
-		b.WriteByte(sql[i])
-		i++
-	}
-	return b.String(), false, true
-}
-
-// extractRoleConnLimit finds `CONNECTION LIMIT <n>` in a CREATE/ALTER ROLE
-// statement's normalised text. n may be negative (PG allows CONNECTION LIMIT
-// -1 to mean "no limit", the default). ok is false when the clause is absent
-// or the following token is not an integer.
-func extractRoleConnLimit(norm string) (n int32, ok bool) {
-	idx := strings.Index(norm, " connection limit ")
-	if idx < 0 {
-		return 0, false
-	}
-	rest := strings.TrimSpace(norm[idx+len(" connection limit "):])
-	end := strings.IndexAny(rest, " \t\n\r;,")
-	if end >= 0 {
-		rest = rest[:end]
-	}
-	v, err := strconv.ParseInt(rest, 10, 32)
-	if err != nil {
-		return 0, false
-	}
-	return int32(v), true
-}
-
-// extractRoleValidUntil finds `VALID UNTIL '<literal>'` in a CREATE/ALTER
-// ROLE statement. The literal's bytes are read from the ORIGINAL sql
-// (case-preserved), matching extractRolePassword's approach; single-quote
-// doubling is unescaped the same way. `VALID UNTIL NULL` and `'infinity'`
-// are both recognised — goopg stores the raw literal text verbatim and never
-// evaluates it (no password-expiry enforcement), so both round-trip through
-// pg_authid.rolvaliduntil as the text pg_dump emitted.
-func extractRoleValidUntil(sql, norm string) (value string, ok bool) {
-	idx := strings.Index(norm, " valid until ")
-	if idx < 0 {
-		return "", false
-	}
-	rest := strings.TrimSpace(norm[idx+len(" valid until "):])
-	if rest == "null" || strings.HasPrefix(rest, "null ") || strings.HasPrefix(rest, "null;") {
-		return "", true // NULL clears any previously-set expiration
-	}
-	if !strings.HasPrefix(rest, "'") {
-		return "", false
-	}
-	lowSQL := strings.ToLower(sql)
-	kw := strings.Index(lowSQL, "valid")
-	if kw < 0 {
-		return "", false
-	}
-	open := strings.Index(sql[kw:], "'")
-	if open < 0 {
-		return "", false
-	}
-	start := kw + open + 1
-	var b strings.Builder
-	i := start
-	for i < len(sql) {
-		if sql[i] == '\'' {
-			if i+1 < len(sql) && sql[i+1] == '\'' {
-				b.WriteByte('\'')
-				i += 2
-				continue
-			}
-			break
-		}
-		b.WriteByte(sql[i])
-		i++
-	}
-	return b.String(), true
-}
-
 // applyRoleCredential mirrors the role's credential into the live auth
 // UserStore so password/md5/scram logins authenticate immediately (the
 // exchange in internal/auth consults cfg.UserStore). No-ops when the store
@@ -758,38 +483,6 @@ func (s *Server) removeRoleCredential(name string) {
 	if store, ok := s.cfg.UserStore.(*auth.MapUserStore); ok && store != nil {
 		store.Remove(strings.ToLower(name))
 	}
-}
-
-// roleNameFromAlter extracts the role name from a normalised ALTER ROLE/USER
-// statement and reports whether the statement is the attribute form this
-// handler owns (PASSWORD/LOGIN/SUPERUSER/...). RENAME TO / SET / RESET / IN
-// DATABASE forms return hasAttrs=false so the legacy compat no-op keeps
-// handling them.
-func roleNameFromAlter(norm string) (name string, hasAttrs bool) {
-	var rest string
-	switch {
-	case strings.HasPrefix(norm, "alter role "):
-		rest = strings.TrimSpace(norm[len("alter role "):])
-	case strings.HasPrefix(norm, "alter user "):
-		rest = strings.TrimSpace(norm[len("alter user "):])
-	default:
-		return "", false
-	}
-	name = extractFirstSQLIdent(norm, rest)
-	if name == "" {
-		return "", false
-	}
-	pos := strings.Index(rest, name)
-	if pos < 0 {
-		return "", false
-	}
-	opts := strings.TrimSpace(rest[pos+len(name):])
-	if opts == "" || strings.HasPrefix(opts, "rename ") ||
-		strings.HasPrefix(opts, "set ") || strings.HasPrefix(opts, "reset ") ||
-		strings.HasPrefix(opts, "in database ") {
-		return name, false
-	}
-	return name, true
 }
 
 // roleConfigRegistry is the subset of catalog.Catalog the ALTER ROLE ...
@@ -942,13 +635,20 @@ func parseAlterRoleConfig(sql string) (alterRoleConfigOp, bool) {
 // other than the connection's own liveDBName via IN DATABASE is a silent
 // no-op — see applyAlterDatabaseConfig's doc comment for why (goopg v0 has
 // no GUC-override storage for a database it isn't connected to).
-func (s *Server) applyAlterRoleConfig(op alterRoleConfigOp, liveDBName string, resolveCurrent currentGUCResolver) (bool, error) {
+func (s *Server) applyAlterRoleConfig(op alterRoleConfigOp, liveDBName string, resolveCurrent currentGUCResolver, who roleActor) (bool, error) {
 	if s.cfg.Catalog == nil {
 		return false, nil
 	}
 	var roleOid uint32
+	roleName := strings.Trim(op.roleName, `"`)
 	if !op.allRoles {
-		roleName := strings.Trim(op.roleName, `"`)
+		if isReservedRoleName(roleName) {
+			return true, alterReservedRoleErr(roleName)
+		}
+		switch special := strings.ToLower(op.roleName); special {
+		case "current_role", "current_user", "session_user":
+			roleName = who.resolve(roleName, special)
+		}
 		var found bool
 		roleOid, found = s.cfg.Catalog.RoleOID(roleName)
 		if !found {
@@ -963,6 +663,12 @@ func (s *Server) applyAlterRoleConfig(op alterRoleConfigOp, liveDBName string, r
 	if !ok {
 		return false, nil
 	}
+	r := s.rights(who)
+	if r != nil && (roleOid != 0 || !op.hasDatabase) {
+		if err := r.checkAlterSetting(roleName, roleOid); err != nil {
+			return true, err
+		}
+	}
 	var dbOid uint32
 	if op.hasDatabase {
 		// IN DATABASE names any database; the row is keyed by its own
@@ -971,6 +677,12 @@ func (s *Server) applyAlterRoleConfig(op alterRoleConfigOp, liveDBName string, r
 		if !found {
 			return true, &roleError{code: errcodes.UndefinedDatabase,
 				msg: fmt.Sprintf("database %q does not exist", strings.Trim(op.dbName, `"`))}
+		}
+		if roleOid == 0 {
+			// The same as ALTER DATABASE ... SET, with the same check.
+			if err := s.checkDatabaseOwner(s.settingDatabaseName(op.dbName), who.acting); err != nil {
+				return true, &roleError{code: databaseDDLErrorSQLState(err), msg: err.Error()}
+			}
 		}
 		dbOid = oid
 	}
@@ -1025,6 +737,8 @@ func roleRenameFromAlter(norm string) (name, newName string, ok bool) {
 		rest = strings.TrimSpace(norm[len("alter role "):])
 	case strings.HasPrefix(norm, "alter user "):
 		rest = strings.TrimSpace(norm[len("alter user "):])
+	case strings.HasPrefix(norm, "alter group "):
+		rest = strings.TrimSpace(norm[len("alter group "):])
 	default:
 		return "", "", false
 	}
@@ -1073,151 +787,15 @@ func reservedRoleNameErr(name string) error {
 	}
 }
 
-// checkCreateRolePrivileges ports the CREATEROLE-privilege gate from
-// CreateRole (postgres/src/backend/commands/user.c ~313-343, "Check some
-// permissions first"): a non-superuser actingRole must itself hold
-// CREATEROLE to create ANY role at all, and beyond that may only hand a new
-// role SUPERUSER/CREATEDB/REPLICATION/BYPASSRLS if it holds that exact
-// attribute itself — SUPERUSER can never be handed out by a non-superuser,
-// full stop, matching user.c's unconditional `if (issuper)` (no matching
-// "unless you have SUPERUSER yourself" escape hatch, unlike the other
-// three). Callers only invoke this when actingRole != "" (the
-// connTx.NonSuperuserRole convention for "not the bootstrap superuser");
-// "" bypasses the whole gate here, exactly mirroring
-// `if (!superuser_arg(currentUserId))` wrapping this entire block upstream.
-// An actingRole with no recorded RoleAttrs (LookupRoleAttrs miss) fails
-// closed as "no privileges" rather than skipping the check, since every
-// live session's effective role is registered in practice by the time DDL
-// runs. M0134-0114.
-func checkCreateRolePrivileges(im *catalog.InMemory, actingRole string, newAttrs catalog.RoleAttrs) error {
-	curAttrs, found := im.LookupRoleAttrs(actingRole)
-	if !found {
-		curAttrs = catalog.RoleAttrs{}
-	}
-	if curAttrs.Superuser {
-		return nil
-	}
-	if !curAttrs.CreateRole {
-		return &roleError{
-			code:   errcodes.InsufficientPrivilege,
-			msg:    "permission denied to create role",
-			detail: "Only roles with the CREATEROLE attribute may create roles.",
-		}
-	}
-	if newAttrs.Superuser {
-		return createOrAlterRoleAttrDeniedErr("create", "SUPERUSER")
-	}
-	if newAttrs.CreateDB && !curAttrs.CreateDB {
-		return createOrAlterRoleAttrDeniedErr("create", "CREATEDB")
-	}
-	if newAttrs.Replication && !curAttrs.Replication {
-		return createOrAlterRoleAttrDeniedErr("create", "REPLICATION")
-	}
-	if newAttrs.BypassRLS && !curAttrs.BypassRLS {
-		return createOrAlterRoleAttrDeniedErr("create", "BYPASSRLS")
-	}
-	return nil
-}
-
-// checkAlterRoleAttrPrivileges ports the simple, non-ownership-scoped half
-// of AlterRole's permission gate (user.c ~757-816): touching the SUPERUSER
-// attribute at all — SUPERUSER or NOSUPERUSER, regardless of the role's
-// CURRENT superuser status — always requires actingRole itself be
-// superuser (`!superuser() && dissuper`), and once past that, touching
-// CREATEDB/REPLICATION/BYPASSRLS (again: either polarity) requires
-// actingRole hold that same attribute itself
-// (`dcreatedb && !have_createdb_privilege()` etc).
-//
-// This deliberately does NOT port the surrounding CREATEROLE+ADMIN-OPTION-
-// on-target gate (upstream's `if (!have_createrole_privilege() ||
-// !is_admin_of_role(currentUserId, roleid))` block, which additionally
-// requires ADMIN OPTION on the specific target role for ANY attribute
-// change) — that needs role-ownership/admin-option tracking the text-
-// substitution ALTER ROLE path here does not have; ledgered as a follow-up
-// (M0134-0114 deferral ledger row). norm is the already-lower-cased,
-// trimmed ALTER ROLE statement text; attribute presence is detected the
-// same substring way applyRoleAttrOptions itself parses values, so the two
-// stay in lockstep by construction.
-func checkAlterRoleAttrPrivileges(im *catalog.InMemory, actingRole, norm string) error {
-	curAttrs, found := im.LookupRoleAttrs(actingRole)
-	if !found {
-		curAttrs = catalog.RoleAttrs{}
-	}
-	if curAttrs.Superuser {
-		return nil
-	}
-	if alterRoleTouchesAttr(norm, "superuser") {
-		return createOrAlterRoleAttrDeniedErr("alter", "SUPERUSER")
-	}
-	if alterRoleTouchesAttr(norm, "createdb") && !curAttrs.CreateDB {
-		return createOrAlterRoleAttrDeniedErr("alter", "CREATEDB")
-	}
-	if alterRoleTouchesAttr(norm, "replication") && !curAttrs.Replication {
-		return createOrAlterRoleAttrDeniedErr("alter", "REPLICATION")
-	}
-	if alterRoleTouchesAttr(norm, "bypassrls") && !curAttrs.BypassRLS {
-		return createOrAlterRoleAttrDeniedErr("alter", "BYPASSRLS")
-	}
-	return nil
-}
-
-// alterRoleTouchesAttr reports whether norm's ALTER ROLE attribute list
-// mentions attr in either polarity (e.g. "superuser" or "nosuperuser") —
-// mirrors applyRoleAttrOptions' own `strings.Contains(norm, " no"+attr)` /
-// `strings.Contains(norm, " "+attr)` pair, since PG treats naming an
-// attribute at all (any value) as "touched" for permission purposes.
-func alterRoleTouchesAttr(norm, attr string) bool {
-	return strings.Contains(norm, " "+attr) || strings.Contains(norm, " no"+attr)
-}
-
-// createOrAlterRoleAttrDeniedErr builds the shared "Only roles with the X
-// attribute may VERB roles/this role with/the X attribute" 42501 errdetail
-// user.c emits at every one of these 8 near-identical call sites (4 in
-// CreateRole, 4 in AlterRole) — the two verbs/phrasings differ only in
-// "create"/"alter" and "roles with"/"change the".
-func createOrAlterRoleAttrDeniedErr(verb, attr string) error {
-	if verb == "create" {
-		return &roleError{
-			code:   errcodes.InsufficientPrivilege,
-			msg:    "permission denied to create role",
-			detail: fmt.Sprintf("Only roles with the %s attribute may create roles with the %s attribute.", attr, attr),
-		}
-	}
-	return &roleError{
-		code:   errcodes.InsufficientPrivilege,
-		msg:    "permission denied to alter role",
-		detail: fmt.Sprintf("Only roles with the %s attribute may change the %s attribute.", attr, attr),
-	}
-}
-
 type roleError struct {
 	code   errcodes.Code
 	msg    string
 	detail string
+	hint   string
+	pos    int // 1-based byte offset, 0 for none
 }
 
 func (e *roleError) Error() string { return e.msg }
-
-// roleNameFromCreate extracts the role name from a normalised CREATE ROLE/USER statement.
-// The input is already lower-cased and trimmed.
-func roleNameFromCreate(norm string) string {
-	var rest string
-	switch {
-	case strings.HasPrefix(norm, "create role "):
-		rest = strings.TrimSpace(norm[len("create role "):])
-	case strings.HasPrefix(norm, "create user "):
-		rest = strings.TrimSpace(norm[len("create user "):])
-	case strings.HasPrefix(norm, "create group "):
-		rest = strings.TrimSpace(norm[len("create group "):])
-	default:
-		return ""
-	}
-	// Skip optional WITH keyword.
-	if rest == "with" || strings.HasPrefix(rest, "with ") {
-		rest = strings.TrimSpace(rest[4:])
-	}
-	return extractFirstSQLIdent(norm, rest)
-}
 
 // roleNameFromDrop extracts (name, ifExists) from a normalised DROP ROLE/USER statement.
 func roleNameFromDrop(norm string) (name string, ifExists bool) {
@@ -1404,10 +982,20 @@ func roleErrorSQLState(err error) errcodes.Code {
 // error's errdetail, if any (e.g. reservedRoleNameErr's fixed pg_-prefix
 // detail text). Empty for role errors with no PG errdetail counterpart.
 func roleErrorDetailFields(err error) []libpq.ErrorField {
-	if re, ok := err.(*roleError); ok && re.detail != "" {
-		return []libpq.ErrorField{{Code: libpq.FieldDetail, Value: re.detail}}
+	var out []libpq.ErrorField
+	if re, ok := err.(*roleError); ok {
+		for _, f := range []libpq.ErrorField{
+			{Code: libpq.FieldDetail, Value: re.detail}, {Code: libpq.FieldHint, Value: re.hint},
+		} {
+			if f.Value != "" {
+				out = append(out, f)
+			}
+		}
+		if re.pos > 0 {
+			out = append(out, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(re.pos)})
+		}
 	}
-	return nil
+	return out
 }
 
 // roleErrorDetail returns a role error's bare errdetail text (the
@@ -1439,4 +1027,18 @@ func roleDDLReadOnlyTag(norm string) string {
 		}
 	}
 	return ""
+}
+
+func roleErrorHint(err error) string {
+	if re, ok := err.(*roleError); ok {
+		return re.hint
+	}
+	return ""
+}
+
+func roleErrorPos(err error) int {
+	if re, ok := err.(*roleError); ok {
+		return re.pos
+	}
+	return 0
 }

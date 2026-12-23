@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,8 +17,12 @@ import (
 // the row (ROW_MARK_COPY).
 
 const (
-	ctidMarkPrefix = "ctid"
-	copyMarkPrefix = "wholerow"
+	ctidMarkPrefix     = "ctid"
+	tableoidMarkPrefix = "tableoid"
+	copyMarkPrefix     = "wholerow"
+	// The columns of a row that a node of this server computed are carried one
+	// by one, after a column that is not null.
+	nodeCopyMarkPrefix = "row"
 )
 
 // IsRowCopyMark reports a junk column that is a copy of a row.
@@ -221,12 +226,26 @@ func planForeignMarks(root Node, cat catalog.Catalog) error {
 // each. ok is false for nodes it does not know, whose rows LockRows can only
 // compare with their own scan's condition.
 func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
+	if copiedLeaf(n) {
+		return nil, true, true
+	}
 	switch x := n.(type) {
 	case *Project:
+		if x.rowCopy {
+			return nil, true, true
+		}
 		return []Node{x.Child}, false, true
+	case *Result:
+		return []Node{x.Child}, false, true
+	case *ProjectSet:
+		return []Node{x.Child}, false, true
+	case *SetOp:
+		return AppendMembers(x), false, true
 	case *Filter:
 		return []Node{x.Child}, false, true
 	case *Sort:
+		return []Node{x.Child}, false, true
+	case *IncrementalSort:
 		return []Node{x.Child}, false, true
 	case *Limit:
 		return []Node{x.Child}, false, true
@@ -235,13 +254,10 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 	case *Memoize:
 		return []Node{x.Child}, false, true
 	case *Join:
-		if x.NullAware {
-			return nil, false, false
-		}
 		if x.Type == JoinTypeSemi || x.Type == JoinTypeAnti {
 			// No row mark is on the inner side, and it is read again. With the
 			// outer row bound that needs nodes that find it on the stack.
-			if x.Lateral && !recheckable(x.Right) {
+			if x.Lateral && !rebindable(x.Right) {
 				return nil, false, false
 			}
 			return []Node{x.Left}, false, true
@@ -251,17 +267,24 @@ func recheckChildren(n Node) (kids []Node, leaf, ok bool) {
 		}
 		return []Node{x.Left, x.Right}, false, true
 	case *NestedLoopIndexJoin:
-		inner, isScan := x.Inner.(*IndexScan)
-		if !isScan || inner.RowCompare != nil || x.Type == JoinTypeSemi || x.Type == JoinTypeAnti ||
-			x.Type == JoinTypeRight || x.Type == JoinTypeFull {
+		switch x.Type {
+		case JoinTypeSemi, JoinTypeAnti:
+			return []Node{x.Outer}, false, true
+		case JoinTypeInner, JoinTypeLeft:
+		default:
 			return nil, false, false
 		}
-		return []Node{x.Outer, x.Inner}, false, true
+		switch inner := x.Inner.(type) {
+		case *IndexScan:
+			return []Node{x.Outer, x.Inner}, false, inner.RowCompare == nil
+		case *BitmapHeapScan:
+			return []Node{x.Outer, x.Inner}, false, len(inner.BitmapQual) > 0
+		}
+		return nil, false, false
 	case *SeqScan:
 		return nil, true, isRecheckedHeap(x.Table, x.schema)
 	case *IndexScan:
-		return nil, true, isRecheckedHeap(x.Table, x.schema) && x.LeadingNullTest == IndexNullTestNone && len(x.ExtraNullTests) == 0 &&
-			len(x.ExtraBounds) == 0 && x.TrailingSAOP == nil && x.SkipPrefix == 0
+		return nil, true, isRecheckedHeap(x.Table, x.schema)
 	case *BitmapHeapScan:
 		return nil, true, isRecheckedHeap(x.Table, x.schema)
 	case *ForeignScan:
@@ -303,29 +326,112 @@ func RecheckLeaves(n Node) []Node {
 	return out
 }
 
+// rebindable reports a plan without copied leaves, whose operators read the
+// outer row from the stack.
+func rebindable(n Node) bool {
+	if copiedLeaf(n) {
+		return false
+	}
+	kids, _, ok := recheckChildren(n)
+	for _, k := range kids {
+		ok = ok && rebindable(k)
+	}
+	return ok
+}
+
+// copiedLeaf reports a node whose rows are carried to LockRows as a whole
+// (ROW_MARK_COPY), as those of subqueries, functions and WITH queries: there is
+// no tuple to read them from again.
+func copiedLeaf(n Node) bool {
+	switch x := n.(type) {
+	case *SetOp:
+		return !isMemberAppend(x)
+	case *Result:
+		return x.Child == nil
+	case *SubqueryScan, *CTEScan, *MaterializedCTEScan, *WorkTableScan, *RecursiveUnion, *LockRows,
+		*Aggregate, *WindowAgg, *Distinct, *DistinctOn, *OrdinalityWrap, *Values,
+		*GenerateSeries, *UserSrfScan, *FromUnnest, *ScalarFuncScan, *BuiltinSRFScan:
+		return true
+	}
+	return false
+}
+
+// isMemberAppend reports the top link of an Append of the members of a relation,
+// or of their joins.
+func isMemberAppend(s *SetOp) bool {
+	return isInheritanceAppendRel(s) || len(s.PartitionwiseParents) > 0 || s.SubpartitionMerge
+}
+
+// lockOf is the entry of locks for the relation whose rows a heap scan returns.
+func lockOf(leaf Node, locks []LockedRel, scope *rtableScope) *LockedRel {
+	tbl, alias, _ := heapScanOf(leaf)
+	if tbl == nil {
+		return nil
+	}
+	rtid := scope.markedRel(leafRTID(leaf))
+	for i := range locks {
+		lk := &locks[i]
+		if lk.Table == nil {
+			continue
+		}
+		if rtid != 0 && lk.RTID != 0 {
+			if rtid == lk.RTID {
+				return lk
+			}
+			continue
+		}
+		if lk.CtidResno == -1 && tbl.OID == lk.Table.OID && markedName(alias, tbl) == markedName(lk.Alias, tbl) {
+			return lk
+		}
+	}
+	return nil
+}
+
 // canRecheckRows reports whether LockRows can compute its child again, and
-// whether every locked table has a scan in it.
-func canRecheckRows(root Node, locks []LockedRel) bool {
+// whether each scan of a locked table is one of the leaves.
+func canRecheckRows(root Node, locks []LockedRel, scope *rtableScope) bool {
 	if !recheckable(root) {
 		return false
 	}
-	leaves := RecheckLeaves(root)
-	for i := range locks {
-		found := false
-		for _, l := range leaves {
-			tbl, alias, _ := heapScanOf(l)
-			found = found || tbl != nil && locks[i].Table != nil && tbl.OID == locks[i].Table.OID &&
-				markedName(alias, tbl) == markedName(locks[i].Alias, tbl)
+	isLeaf := map[Node]bool{}
+	for _, l := range RecheckLeaves(root) {
+		isLeaf[l] = true
+	}
+	found := map[*LockedRel]bool{}
+	hidden := false
+	forEachPlanNodeDeep(root, func(n Node) {
+		if lk := lockOf(n, locks, scope); lk != nil {
+			found[lk] = true
+			hidden = hidden || !isLeaf[n]
 		}
-		if !found {
+	})
+	for i := range locks {
+		// A relation without a scan returns no rows. A catalog has no tuples.
+		if !found[&locks[i]] && (locks[i].Table == nil || locks[i].Table.OID < catalog.FirstNormalObjectId) {
 			return false
 		}
 	}
-	return true
+	return !hidden
 }
 
 // CtidName is the name of the junk column with the ctid of the relation's rows.
 func (l *LockedRel) CtidName() string { return ctidMarkPrefix + strconv.Itoa(l.RowMarkId) }
+
+// TableoidName is the name of the junk column with the OID of the member of an
+// Append that the relation's row is from.
+func (l *LockedRel) TableoidName() string { return tableoidMark(l.CtidName()) }
+
+// tableoidMark is the name of the column that goes with a ctid column.
+func tableoidMark(ctid string) string {
+	return tableoidMarkPrefix + strings.TrimPrefix(ctid, ctidMarkPrefix)
+}
+
+// TableoidMark is the position in schema of the tableoid column for the scan's
+// junk column named ctid, or -1.
+func TableoidMark(schema Schema, ctid string) int {
+	name := tableoidMark(ctid)
+	return slices.IndexFunc(schema, func(c SchemaColumn) bool { return c.Resjunk && c.Name == name })
+}
 
 // ScanTable is the table of a heap scan among RecheckLeaves.
 func ScanTable(n Node) *catalog.Table {
@@ -350,6 +456,166 @@ func heapScanOf(n Node) (*catalog.Table, string, *Schema) {
 		return x.Table, x.Alias, &x.schema
 	}
 	return nil, "", nil
+}
+
+// RowCopyWidth is the number of columns of the node whose rows the projection
+// copies to junk columns, which begin with one that is not null; -1 if it copies
+// none.
+func (p *Project) RowCopyWidth() int {
+	if !p.rowCopy {
+		return -1
+	}
+	return len(p.Child.Output())
+}
+
+// copyRows is a projection of n that carries its rows for EvalPlanQual.
+func copyRows(n Node, id int) *Project {
+	in := n.Output()
+	p := &Project{pos: n.Pos(), Child: n, rowCopy: true, schema: slices.Clone(in)}
+	for i, c := range in {
+		p.Targets = append(p.Targets, &ColumnRef{pos: p.pos, Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
+	}
+	name := nodeCopyMarkPrefix + strconv.Itoa(id)
+	p.Targets = append(p.Targets, &BooleanConst{pos: p.pos, Value: true})
+	p.schema = append(p.schema, SchemaColumn{Name: name, Type: catalog.Type{Name: "bool"}, SourceTableIdx: -1, Resjunk: true})
+	for i, c := range in {
+		p.carryMark(i, SchemaColumn{Name: fmt.Sprintf("%s_%d", name, i+1), Type: c.Type})
+	}
+	return p
+}
+
+// markOtherLeaves gives junk columns, numbered from next, to the leaves of the
+// relations that are not locked, and returns the number of relations.
+func markOtherLeaves(root Node, next int, oldW map[Node]int, scope *rtableScope) int {
+	first := next
+	appendIDs := map[int32]int{}
+	var walk func(n Node)
+	walk = func(n Node) {
+		kids, leaf, _ := recheckChildren(n)
+		if leaf {
+			id := next
+			rtid := leafRTID(n)
+			if parent := scope.markedRel(rtid); parent != rtid && ScanTable(n) != nil {
+				if at, ok := appendIDs[parent]; ok {
+					id = at
+				} else {
+					appendIDs[parent] = id
+				}
+			}
+			if addRecheckMark(n, id) && id == next {
+				next++
+			}
+			return
+		}
+		for _, k := range kids {
+			if copiedLeaf(k) {
+				p := copyRows(k, next)
+				next++
+				oldW[p] = len(k.Output())
+				setPlanChildrenInPlace(n, func(c Node) Node {
+					if c == k {
+						return p
+					}
+					return c
+				})
+				continue
+			}
+			walk(k)
+		}
+	}
+	walk(root)
+	return next - first
+}
+
+// alignAppendMarks gives all members of an Append the same junk columns: those
+// that one of them has, and with a ctid the member's tableoid
+// (expand_single_inheritance_child). rebase moves the references in a member to
+// the columns that got another position.
+func alignAppendMarks(top *SetOp, rebase func(Node) []int) {
+	var slots []*Node
+	var collect func(s *SetOp)
+	collect = func(s *SetOp) {
+		for _, side := range [...]*Node{&s.Left, &s.Right} {
+			if l, ok := (*side).(*SetOp); ok && l.All && l.Op == parser.SetOpUnion {
+				collect(l)
+			} else {
+				slots = append(slots, side)
+			}
+		}
+	}
+	collect(top)
+	var marks Schema
+	remaps := make([][]int, len(slots))
+	for i, side := range slots {
+		remaps[i] = rebase(*side)
+		for _, c := range (*side).Output() {
+			if c.Resjunk && !slices.ContainsFunc(marks, func(m SchemaColumn) bool { return m.Name == c.Name }) {
+				marks = append(marks, c)
+			}
+		}
+	}
+	if len(marks) == 0 {
+		return
+	}
+	for i, side := range slots {
+		*side = withMarks(*side, remaps[i], marks)
+	}
+}
+
+// withMarks is a projection of a member to the columns that remap has the
+// positions of, and to marks.
+func withMarks(member Node, remap []int, marks Schema) Node {
+	in := member.Output()
+	p, ok := member.(*Project)
+	var own []Expr // its targets, if there is no need for another projection
+	if ok && !p.rowCopy && len(p.Targets) == len(in) && slices.Equal(remap, identityRemap(len(remap))) {
+		own = p.Targets
+		p.Targets, p.schema = slices.Clip(own[:len(remap)]), slices.Clip(in[:len(remap)])
+	} else {
+		p = &Project{pos: member.Pos(), Child: member}
+		for _, at := range remap {
+			c := in[at]
+			p.Targets = append(p.Targets, &ColumnRef{pos: p.pos, Index: at, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
+			p.schema = append(p.schema, c)
+		}
+	}
+	add := func(e Expr, c SchemaColumn) {
+		p.Targets = append(p.Targets, e)
+		p.schema = append(p.schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
+	}
+	for _, m := range marks {
+		at := slices.IndexFunc(in, func(c SchemaColumn) bool { return c.Resjunk && c.Name == m.Name })
+		e := Expr(&NullConst{pos: p.pos, Type: m.Type})
+		if at >= 0 && own != nil {
+			e = own[at]
+		} else if at >= 0 {
+			e = markRef(p.pos, at, m)
+		}
+		add(e, m)
+		if !strings.HasPrefix(m.Name, ctidMarkPrefix) {
+			continue
+		}
+		oid := SchemaColumn{Name: tableoidMark(m.Name), Type: catalog.Type{Name: "oid"}}
+		e = &NullConst{pos: p.pos, Type: oid.Type}
+		if tbl := tableOfMark(member, m.Name); tbl != nil {
+			e = &IntegerConst{pos: p.pos, Value: int64(tbl.OID)}
+		}
+		add(e, oid)
+	}
+	return p
+}
+
+// tableOfMark is the table of the scan below n that returns the ctid column.
+func tableOfMark(n Node, ctid string) *catalog.Table {
+	if tbl, _, schema := heapScanOf(n); tbl != nil && RowMarkColumn(*schema) == ctid {
+		return tbl
+	}
+	for _, k := range boundaryWalkChildren(n) {
+		if tbl := tableOfMark(k, ctid); tbl != nil {
+			return tbl
+		}
+	}
+	return nil
 }
 
 // addRecheckMark adds the junk column to a scan that has none.

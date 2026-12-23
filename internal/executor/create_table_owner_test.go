@@ -18,6 +18,15 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
+// allowCreateInPublic lets every role create in public, which PostgreSQL 15
+// and later give nobody by default.
+func allowCreateInPublic(t *testing.T, ctx *Context) {
+	t.Helper()
+	if err := runDDL(t, ctx, "GRANT CREATE ON SCHEMA public TO PUBLIC"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestCreateTableStampsCreatingRoleAsOwner covers acceptance criterion 1:
 // a non-superuser role that creates a table via plain CREATE TABLE can then
 // INSERT into and SELECT from it with no GRANT.
@@ -27,6 +36,7 @@ func TestCreateTableStampsCreatingRoleAsOwner(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	im.RegisterRole("alice")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE TABLE owntbl (a int)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
@@ -68,6 +78,7 @@ func TestCreateTableAsStampsCreatingRoleAsOwner(t *testing.T) {
 	}
 	im.GrantTablePrivilege(srcTbl.OID, "alice", "SELECT")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE TABLE ctas_owner AS SELECT a FROM ctas_src"); err != nil {
 		t.Fatalf("CREATE TABLE ... AS SELECT: %v", err)
@@ -99,6 +110,7 @@ func TestCreateTableOwnerNegativeGuardDeniesOtherRole(t *testing.T) {
 	im.RegisterRole("alice")
 	im.RegisterRole("bob")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE TABLE alice_tbl (a int)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
@@ -161,6 +173,7 @@ func TestCreateTablePartitionOfStampsCreatingRoleAsOwner(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	im.RegisterRole("alice")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"
 	if err := runDDL(t, ctx, "CREATE TABLE part_parent (a int) PARTITION BY RANGE (a)"); err != nil {
 		t.Fatalf("CREATE TABLE ... PARTITION BY: %v", err)
@@ -181,5 +194,48 @@ func TestCreateTablePartitionOfStampsCreatingRoleAsOwner(t *testing.T) {
 	}
 	if err := openSelect(t, ctx, "SELECT a FROM part_child"); err != nil {
 		t.Fatalf("SELECT by owner alice with no GRANT: %v", err)
+	}
+}
+
+// TestNewObjectsFollowSearchPath: unqualified types and aggregates go to the
+// first schema of the search path, and a schema without USAGE is not part of
+// it.
+func TestNewObjectsFollowSearchPath(t *testing.T) {
+	ctx, cat, cleanup := newDDLFixture(t)
+	defer cleanup()
+	im := cat.(*catalog.InMemory)
+	im.RegisterRole("alice")
+	ctx.GetSetting = func(name string) (string, bool) { return "closed, open", name == "search_path" }
+	for _, q := range []string{
+		"CREATE SCHEMA closed", "CREATE SCHEMA open", "GRANT USAGE, CREATE ON SCHEMA open TO alice",
+		"CREATE TYPE bysuper AS ENUM ('a')",
+	} {
+		if err := runDDL(t, ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	ctx.NonSuperuserRole = "alice"
+	for _, q := range []string{
+		"CREATE TYPE byalice AS ENUM ('a')", "CREATE AGGREGATE ag (int) (SFUNC = int4pl, STYPE = int)",
+	} {
+		if err := runDDL(t, ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for name, want := range map[string]string{"bysuper": "closed", "byalice": "open"} {
+		et, ok := im.LookupEnum(name)
+		if !ok {
+			t.Fatalf("no type %s", name)
+		}
+		if got := im.SchemaNameForOID(et.NamespaceOID); got != want {
+			t.Errorf("type %s is in %q, want %q", name, got, want)
+		}
+	}
+	a, ok := im.LookupUserAggregateByName("ag")
+	if !ok {
+		t.Fatal("no aggregate ag")
+	}
+	if got := im.SchemaNameForOID(a.NamespaceOID); got != "open" {
+		t.Errorf("aggregate ag is in %q, want open", got)
 	}
 }

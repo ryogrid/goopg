@@ -356,7 +356,7 @@ func (d *foreignDDL) dropForeignTableRoot(o *ddlOp, n parser.ObjectName, missing
 		}
 		return nil, undefinedObject("foreign table \"%s\" does not exist", n.Name)
 	}
-	if err := dropWrongRelkind(tbl, true); err != nil {
+	if err := dropWrongRelkind(tbl, "foreign table"); err != nil {
 		return nil, err
 	}
 	owner, _ := d.im.RoleOID(tbl.Owner)
@@ -366,24 +366,18 @@ func (d *foreignDDL) dropForeignTableRoot(o *ddlOp, n parser.ObjectName, missing
 	return d.dropTableObject(o, tbl), nil
 }
 
-// dropWrongRelkind is DropErrorMsgWrongType for DROP TABLE of a foreign table
-// and DROP FOREIGN TABLE of anything else.
-func dropWrongRelkind(tbl *catalog.Table, wantForeign bool) error {
-	if (tbl.ForeignServerName != "") == wantForeign {
+// dropWrongRelkind is DropErrorMsgWrongType: DROP <want> names a relation of
+// another kind.
+func dropWrongRelkind(tbl *catalog.Table, want string) error {
+	kind := map[string]string{"S": "sequence", "m": "materialized view", "v": "view", "f": "foreign table"}[catalog.TableRelkind(tbl)]
+	if kind == "" {
+		kind = "table"
+	}
+	if kind == want {
 		return nil
 	}
-	want, hint := "a foreign table", "Use DROP TABLE to remove a table."
-	switch {
-	case !wantForeign:
-		want, hint = "a table", "Use DROP FOREIGN TABLE to remove a foreign table."
-	case tbl.IsSequence:
-		hint = "Use DROP SEQUENCE to remove a sequence."
-	case tbl.IsMatView:
-		hint = "Use DROP MATERIALIZED VIEW to remove a materialized view."
-	case tbl.View != nil:
-		hint = "Use DROP VIEW to remove a view."
-	}
-	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not %s", tbl.Name, want), Hint: hint}
+	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a %s", tbl.Name, want),
+		Hint: fmt.Sprintf("Use DROP %s to remove a %s.", strings.ToUpper(kind), kind)}
 }
 
 // inheritedChildDesc describes a child that DROP TABLE ... CASCADE takes along.

@@ -85,10 +85,15 @@ func relationACLObject(im *catalog.InMemory, tbl *catalog.Table, relOID uint32) 
 	} else {
 		obj.aclText = im.RelaclText(relOID, tbl.Owner)
 	}
-	if catalog.IsSystemRelation(relOID) || tbl.Virtual && tbl.Schema == "pg_catalog" {
+	if catalog.IsSystemRelation(relOID) || tbl.Virtual && (tbl.Schema == "pg_catalog" || tbl.Schema == "information_schema") {
 		// What initdb grants is not in aclText; dmlPrivilegePermittedAs has
 		// the same rules.
-		if !isPublicRevokedCatalog(tbl) {
+		if catalog.IsSystemCatalog(tbl) {
+			obj.superuserOnly = "awdD"
+		}
+		if tbl.Name == "pg_settings" {
+			obj.implied[0] = "rw"
+		} else if !isPublicRevokedCatalog(tbl) {
 			obj.implied[0] = "r"
 		} else if statsReadableViews[tbl.Name] {
 			obj.implied[roleOIDPgReadAllStats] = "r"

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -86,6 +87,9 @@ type aclObject struct {
 	// (aclmask's pg_read_all_data / pg_write_all_data / pg_maintain arms).
 	// Those under key 0 are PUBLIC's.
 	implied map[uint32]string
+	// superuserOnly are the privileges that only a superuser has, whatever
+	// the ACL says (pg_class_aclmask_ext).
+	superuserOnly string
 }
 
 // aclAnyHeld is object_aclcheck with ACLMASK_ANY: true when role holds any
@@ -95,6 +99,11 @@ type aclObject struct {
 func aclAnyHeld(im *catalog.InMemory, role uint32, obj aclObject, want []privWant) bool {
 	if role != aclPublicRole && im.IsSuperuser(role) {
 		return true
+	}
+	if obj.superuserOnly != "" {
+		want = slices.DeleteFunc(slices.Clone(want), func(w privWant) bool {
+			return !w.gopt && strings.IndexByte(obj.superuserOnly, w.letter) >= 0
+		})
 	}
 	held, gopts := map[byte]bool{}, map[byte]bool{}
 	if role != aclPublicRole && (role == obj.owner || im.HasPrivsOfRole(role, obj.owner)) {

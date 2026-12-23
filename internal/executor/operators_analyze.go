@@ -97,7 +97,7 @@ func (o *analyzeOp) Next() (TupleSlot, error) {
 		// WARNING), so those denied relations never reach `targets` at all; this
 		// check only needs to fire for the explicit-target-list path, where a
 		// partition child can be denied independently of its parent.
-		if len(o.stmt.Targets) > 0 && !maintenancePermitted(o.ctx, tbl) {
+		if len(o.stmt.Targets) > 0 && !vacuumPermitted(o.ctx, tbl) {
 			o.ctx.AddWarning(fmt.Sprintf("permission denied to analyze %q, skipping it", tbl.Name))
 			continue
 		}
@@ -349,7 +349,7 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 				if tbl.Temp && tbl.TempOwner != "" && tbl.TempOwner != owner {
 					continue
 				}
-				if tbl.ForeignServerName != "" || !maintenancePermitted(o.ctx, tbl) {
+				if tbl.ForeignServerName != "" || !vacuumPermitted(o.ctx, tbl) {
 					continue
 				}
 				if tbl.PartitionMethod != "" && !treeHasForeignMember(o.ctx, tbl) {
@@ -366,15 +366,6 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 		if !ok {
 			return nil, nil, &ExecError{Code: "42P01", Pos: o.stmt.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 		}
-		// Per-relation column list (ANALYZE tab (col, ...)): validate the names
-		// before the permission check. PG resolves va_cols in analyze_rel
-		// (analyze.c:372-400) and aborts the statement on a bad column
-		// (42703/42701). No per-column stats restriction yet (deferred).
-		if i < len(o.stmt.TargetCols) && o.stmt.TargetCols[i] != nil {
-			if cerr := resolveAnalyzeColumns(tbl, o.stmt.TargetCols[i], o.stmt.Pos()); cerr != nil {
-				return nil, nil, cerr
-			}
-		}
 		// Maintenance-privilege check (vacuum_is_permitted_to_vacuum, analyze
 		// verb) on the EXPLICITLY named relation, at expansion time — mirrors
 		// expand_vacuum_rel's call to vacuum_is_permitted_for_relation()
@@ -386,12 +377,21 @@ func (o *analyzeOp) expandAnalyzeTargets() ([]vacuumTarget, []*catalog.Table, *E
 		// and independently checked regardless of this result. M0118-0008
 		// (vacuum-conflict); design doc
 		// docs/design/m0134-0021-vacuum-partition-child-permission.md.
-		if !maintenancePermitted(o.ctx, tbl) {
+		if !vacuumPermitted(o.ctx, tbl) {
 			o.ctx.AddWarning(fmt.Sprintf("permission denied to analyze %q, skipping it", tbl.Name))
 			if tbl.PartitionMethod != "" && im != nil {
 				expandChildren(tbl)
 			}
 			continue
+		}
+		// Per-relation column list (ANALYZE tab (col, ...)): validate the names
+		// after the permission check. PG resolves va_cols in analyze_rel
+		// (analyze.c:372-400) and aborts the statement on a bad column
+		// (42703/42701). No per-column stats restriction yet (deferred).
+		if i < len(o.stmt.TargetCols) && o.stmt.TargetCols[i] != nil {
+			if cerr := resolveAnalyzeColumns(tbl, o.stmt.TargetCols[i], o.stmt.Pos()); cerr != nil {
+				return nil, nil, cerr
+			}
 		}
 		add(tbl, true)
 	}

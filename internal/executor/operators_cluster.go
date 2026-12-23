@@ -61,7 +61,7 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Target.Name),
 			}
 		}
-		if err := checkMaintainsTable(tbl); err != nil {
+		if err := checkMaintainsTable(o.ctx, tbl); err != nil {
 			return nil, err
 		}
 		// CLUSTER takes an AccessExclusiveLock on the table (cluster.c

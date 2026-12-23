@@ -531,9 +531,16 @@ func (o *ddlOp) alterForeignOptions(tbl *catalog.Table, catalogOID uint32, old [
 }
 
 // checkMaintainsTable is the relkind check of RangeVarCallbackMaintainsTable.
-func checkMaintainsTable(tbl *catalog.Table) error {
+func checkMaintainsTable(ctx *Context, tbl *catalog.Table) error {
 	switch catalog.TableRelkind(tbl) {
 	case "r", "m", "p":
+		if !maintenancePermitted(ctx, tbl) {
+			kind := "table"
+			if tbl.IsMatView {
+				kind = "materialized view"
+			}
+			return permissionDeniedFor(kind, tbl.Name)
+		}
 		return nil
 	}
 	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table or materialized view", tbl.Name)}

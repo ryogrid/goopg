@@ -6694,6 +6694,13 @@ func (c *InMemory) DatabaseOwner(name string) uint32 {
 	return BootstrapSuperuserOID
 }
 
+// SetDatabaseOwner records a new datdba (ALTER DATABASE ... OWNER TO).
+func (c *InMemory) SetDatabaseOwner(name string, owner uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.databaseOwner[name] = owner
+}
+
 // DatabaseOid returns the real `pg_database.oid` allocated for name via
 // CreateDatabase/RegisterDatabaseDuringRecovery, or 0 if name was never
 // registered through either (the bootstrap postgres/template0/template1
@@ -18097,6 +18104,20 @@ func (c *InMemory) RenameTablespace(oldName, newName string) bool {
 	return true
 }
 
+// TablespaceOwner is the owner's OID.
+func (c *InMemory) TablespaceOwner(name string) uint32 {
+	c.mu.RLock()
+	owner := ""
+	if ts, ok := c.tablespaces[strings.ToLower(name)]; ok {
+		owner = ts.owner
+	}
+	c.mu.RUnlock()
+	if oid, ok := c.RoleOID(owner); ok {
+		return oid
+	}
+	return BootstrapSuperuserOID
+}
+
 // SetTablespaceOwner records a new owner role name for a tablespace. Reports
 // whether the tablespace was present. M0134-0176.
 func (c *InMemory) SetTablespaceOwner(name, owner string) bool {
@@ -26738,7 +26759,14 @@ type SearchPathCatalog struct {
 	// ParamTyper is an optimizer.ParamTyper while the types of undeclared
 	// parameters are being found, else nil.
 	ParamTyper any
+	// ColumnParams is an analyzer.ColumnParams for a statement that can name its
+	// parameters, else nil.
+	ColumnParams any
 }
+
+// ColumnParameters returns ColumnParams; the analyzer finds it by walking the
+// catalog wrappers.
+func (c *SearchPathCatalog) ColumnParameters() any { return c.ColumnParams }
 
 // ParameterTyper returns ParamTyper; the planner finds it by walking the
 // catalog wrappers.

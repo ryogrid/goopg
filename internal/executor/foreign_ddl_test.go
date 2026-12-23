@@ -41,6 +41,7 @@ func foreignFixture(t *testing.T) (*Context, *catalog.InMemory) {
 		im.RegisterRole(r)
 	}
 	im.SetRoleAttrs("root2", catalog.RoleAttrs{Superuser: true})
+	allowCreateInPublic(t, ctx)
 	return ctx, im
 }
 

@@ -8,7 +8,6 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
-	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // dml_local.go changes the rows of local tables for UPDATE and DELETE, with and
@@ -45,11 +44,11 @@ type dmlMember struct {
 	attrs *indexAttrs
 }
 
-// indexAttrs are the columns that the indexes of a table use: those of keys, and
-// the others of INCLUDE, predicates and expressions.
+// indexAttrs are the columns that the indexes of a table use: those that a
+// foreign key can refer to, and the others.
 type indexAttrs struct{ key, other []int }
 
-// indexChanged is HeapDetermineColumnsInfo: whether the values of index keys, or
+// indexChanged is HeapDetermineColumnsInfo: whether the values of such keys, or
 // of any column that an index uses, differ. The columns of SET do not tell it if a
 // trigger or a generated column has changed another one.
 func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
@@ -57,9 +56,9 @@ func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
 		m.attrs = &indexAttrs{}
 		for _, idx := range ctx.Catalog.IndexesOnTable(m.tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 			for i, col := range m.cols {
-				if slices.Contains(idx.Columns, col.Name) {
+				if slices.Contains(idx.Columns, col.Name) && isKeyIndex(idx) {
 					m.attrs.key = append(m.attrs.key, i)
-				} else if slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
+				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
 					slices.Contains(indexExpressionColumns(idx, m.tbl), col.Name) {
 					m.attrs.other = append(m.attrs.other, i)
 				}
@@ -97,19 +96,77 @@ func (m *dmlMember) detoasted(ctx *Context, row Row) (Row, error) {
 	return DetoastRow(ctx, m.rel, m.cols, row)
 }
 
-// dmlMembers returns the local tables that a statement on target changes, and
-// locks them.
-func dmlMembers(ctx *Context, target *catalog.Table, only bool, tree *foreignTree, refused string) ([]*dmlMember, error) {
-	tables := []*catalog.Table{target}
-	partition := map[uint32]bool{}
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && !only {
-		db := catalog.NamespaceDBOid(target.DBOid)
-		for _, leaf := range collectDMLPartitionLeaves(im, target.OID, ctx.Snap.PartitionDetachEpoch, db) {
-			partition[leaf.OID] = true
-			tables = append(tables, leaf)
-		}
-		tables = append(tables, im.AllInheritors(target.OID, db, sessionTempOwner(ctx))...)
+// paramText is the text of a parameter that is not NULL.
+func (c *Context) paramText(p *optimizer.ParamRef) (string, bool) {
+	d, err := evalExpr(p, nil, c)
+	return d.Format(), err == nil && !d.IsNull()
+}
+
+// dmlTables returns target and its members, without the partitions for which
+// cond, which may be nil, is never true (expand_partitioned_rtentry). partition
+// says which are partitions.
+func dmlTables(ctx *Context, target *catalog.Table, only bool, cond optimizer.Expr) (tables []*catalog.Table, partition map[uint32]bool) {
+	tables = []*catalog.Table{target}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || only {
+		return tables, nil
 	}
+	db := catalog.NamespaceDBOid(target.DBOid)
+	if target.PartitionMethod != "" {
+		partition = map[uint32]bool{}
+		for _, leaf := range collectDMLPartitionLeaves(im, target.OID, ctx.Snap.PartitionDetachEpoch, db) {
+			if !optimizer.PartitionExcluded(im, target, leaf, cond, ctx.paramText) {
+				partition[leaf.OID] = true
+				tables = append(tables, leaf)
+			}
+		}
+	}
+	return append(tables, im.AllInheritors(target.OID, db, sessionTempOwner(ctx))...), partition
+}
+
+// lockTargetMembers locks what the Update, Delete or Merge n changes besides its
+// target, which is locked.
+func lockTargetMembers(ctx *Context, n optimizer.Node) error {
+	var target *catalog.Table
+	var only bool
+	var cond optimizer.Expr
+	switch x := n.(type) {
+	case *optimizer.Update:
+		target, only = x.Table, x.Only
+		if cond = x.FromPred; len(x.FromScans) == 0 && target.PartitionMethod != "" && x.Child != nil {
+			_, cond, _, _ = extractScan(x.Child)
+		}
+	case *optimizer.Delete:
+		target, only = x.Table, x.Only
+		if cond = x.UsingPred; len(x.UsingScans) == 0 && target.PartitionMethod != "" && x.Child != nil {
+			_, cond, _, _ = extractScan(x.Child)
+		}
+	case *optimizer.Merge:
+		target, only, cond = x.Target, x.Only, mergeTargetCondition(x)
+	}
+	tables, _ := dmlTables(ctx, target, only, cond)
+	for _, tbl := range tables[1:] {
+		if tbl.ForeignServerName != "" {
+			continue // its own node in the plan
+		}
+		if err := lockTargetMember(ctx, target, tbl); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func lockTargetMember(ctx *Context, target, tbl *catalog.Table) error {
+	if target.PartitionMethod != "" {
+		return lockRoutingPathPartitions(ctx, target, tbl)
+	}
+	return ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(tbl))
+}
+
+// dmlMembers returns the local tables that a statement on target changes, and
+// locks them. cond is as in dmlTables.
+func dmlMembers(ctx *Context, target *catalog.Table, only bool, cond optimizer.Expr, tree *foreignTree, refused string) ([]*dmlMember, error) {
+	tables, partition := dmlTables(ctx, target, only, cond)
 	tables = tree.locals(tables)
 	if refused == "" {
 		if err := refuseForeignHeap(ctx, tables...); err != nil {
@@ -119,12 +176,25 @@ func dmlMembers(ctx *Context, target *catalog.Table, only bool, tree *foreignTre
 		return nil, err
 	}
 	members := make([]*dmlMember, 0, len(tables))
+	im, _ := underlyingInMemory(ctx.Catalog)
 	for _, tbl := range tables {
-		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID]}
 		if tbl != target {
-			if err := ctx.acquireRelLock(m.rel, lmgr.RowExclusiveLock); err != nil {
+			if err := lockTargetMember(ctx, target, tbl); err != nil {
 				return nil, err
 			}
+			// It can have been changed or dropped while this waited
+			// (find_all_inheritors).
+			if im != nil {
+				var ok bool
+				if tbl, ok = im.LookupTableByOID(tbl.OID, catalog.NamespaceDBOid(target.DBOid)); !ok {
+					continue
+				}
+			}
+		} else if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
+			return nil, err
+		}
+		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID]}
+		if tbl != target {
 			if !partitionColOrderMatches(target.Columns, tbl.Columns) {
 				m.colMap = buildInheritColMap(target.Columns, tbl.Columns)
 			}
@@ -335,7 +405,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		return false, err
 	}
 	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusNoKeyUpdate}
-	if o.keysChanged {
+	if o.keysChanged { // the lock for triggers: ExecUpdateLockMode
 		t.req = multixact.StatusUpdate
 	}
 	// recheck is EvalPlanQual for the version latest, which another transaction
@@ -431,8 +501,9 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 				}
 			}
 			hot := o.hot && m.tbl == o.plan.Table
-			if otherColumns {
+			if otherColumns || o.keysChanged {
 				key, any := m.indexChanged(ctx, row, newRow)
+				t.req = multixact.StatusNoKeyUpdate
 				if key {
 					t.req = multixact.StatusUpdate
 				}
@@ -696,7 +767,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 
 // prepare finds out what SET changes.
 func (o *updateOp) prepare() {
-	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateChangesIndexKeys(o.plan, o.ctx)
+	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateSetsIndexColumn(o.plan, o.ctx, true)
 	o.fks = o.childFKsToRecheck()
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		o.isPartition = partitionParentTable(im, o.plan.Table) != nil
@@ -714,7 +785,7 @@ func (o *updateOp) updateLocal() error {
 	if err := o.begin(ctx, o.plan); err != nil {
 		return err
 	}
-	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.tree, optimizer.ForeignUpdateRefused)
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignUpdateRefused)
 	if err != nil {
 		return err
 	}
@@ -837,7 +908,7 @@ func (o *deleteOp) deleteLocal() error {
 	if o.plan.Table.View != nil {
 		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
 	}
-	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.tree, optimizer.ForeignDeleteRefused)
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignDeleteRefused)
 	if err != nil {
 		return err
 	}

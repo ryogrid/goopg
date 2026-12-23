@@ -23,6 +23,9 @@ type RelPermission struct {
 	RoleSet bool
 
 	Select, Insert, Update, Delete bool
+	// RowLock: Update is there for FOR UPDATE or FOR SHARE only. Copy: the
+	// statement is COPY.
+	RowLock, Copy bool
 	// The columns read and written as indexes into Table.Columns. No column at
 	// all means that a right on any column is enough.
 	Selected, Inserted, Updated []int
@@ -201,6 +204,7 @@ func (c *permCollector) copyTable(s *parser.CopyStmt) {
 		return
 	}
 	p := c.add(t)
+	p.Copy = true
 	list := &p.Selected
 	if s.Direction == parser.CopyFrom {
 		p.Insert, list = true, &p.Inserted
@@ -361,10 +365,10 @@ func (c *permCollector) lock(l *parser.LockingClause, sc *permScope) {
 			continue
 		}
 		if r.perm != nil {
-			r.perm.Update = true
+			r.perm.Update, r.perm.RowLock = true, true
 		}
 		for _, p := range r.below {
-			p.Update = true
+			p.Update, p.RowLock = true, true
 		}
 	}
 }
@@ -416,7 +420,7 @@ func (c *permCollector) rangeVar(rv parser.RangeVar, sc, level *permScope) []per
 			c.from(rv.Subquery.FromExprs, rv.Subquery.From, in, level)
 			return in.rels
 		}
-		if rv.AliasedJoin() {
+		if rv.GroupedJoin() {
 			in := &permScope{parent: sc}
 			c.from(rv.Subquery.FromExprs, rv.Subquery.From, in, level)
 			j := permRel{alias: rv.Alias, parts: in.rels}

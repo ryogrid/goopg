@@ -212,7 +212,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// ledgered asymmetry this case does not touch (design doc "Scope
 		// explicitly excluded"). goopg's database-wide arm does no filtering at
 		// all yet; this check must not change that.
-		if len(vs.Targets) > 0 && !maintenancePermitted(o.ctx, tbl) {
+		if len(vs.Targets) > 0 && !vacuumPermitted(o.ctx, tbl) {
 			o.ctx.AddWarning(fmt.Sprintf("permission denied to vacuum %q, skipping it", tbl.Name))
 			continue
 		}
@@ -260,6 +260,10 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// left 0 → vacuumCore derives it). horizons.spec (M0118-0009).
 		relOpts := opts
 		relOpts.Aggressive = aggressiveFor(tbl)
+		if vt.heapRel == nil {
+			tag := o.ctx.relLockTag(rel)
+			relOpts.LockForTruncate = TruncateLocker(tag.DB, tag.Rel, o.ctx.BackendID)
+		}
 		if tbl.Temp {
 			relOpts.Horizon = o.ctx.TxnMgr.OldestXminForProc(int32(o.ctx.Tx.Handle) - 1)
 		}
@@ -547,7 +551,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			// expanded and independently checked regardless of this result.
 			// M0118-0008 (vacuum-conflict); design doc
 			// docs/design/m0134-0021-vacuum-partition-child-permission.md.
-			if !maintenancePermitted(o.ctx, tbl) {
+			if !vacuumPermitted(o.ctx, tbl) {
 				o.ctx.AddWarning(fmt.Sprintf("permission denied to vacuum %q, skipping it", tbl.Name))
 				if tbl.PartitionMethod != "" && im != nil {
 					expandChildren(tbl)
@@ -610,14 +614,21 @@ func maintenancePermitted(ctx *Context, tbl *catalog.Table) bool {
 	if role == "" {
 		return true // bootstrap superuser: full privileges
 	}
-	if tbl.Owner != "" && strings.EqualFold(tbl.Owner, role) {
-		return true
-	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
 		oid, ok := im.RoleOID(role)
 		return ok && aclAnyHeld(im, oid, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: 'm'}})
 	}
 	return ctx.Catalog.HasTablePrivilege(tbl.OID, role, "MAINTAIN")
+}
+
+// vacuumPermitted is vacuum_is_permitted_for_relation: MAINTAIN, or the
+// ownership of the database for a relation that is not shared.
+func vacuumPermitted(ctx *Context, tbl *catalog.Table) bool {
+	if maintenancePermitted(ctx, tbl) {
+		return true
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	return ok && tbl.OID >= catalog.FirstUserOID && im.HasPrivsOfRole(currentRoleOID(im, ctx), im.DatabaseOwner(ctx.CurrentDatabase))
 }
 
 // relationStillExists reports whether tbl is still present in the catalog,

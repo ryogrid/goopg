@@ -266,6 +266,7 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 // Text path: the wire layer splits CopyData payloads on '\n' and calls PushLine.
 // Binary path: the wire layer accumulates CopyData payloads and calls PushBinaryData.
 type CopyFromExecutor struct {
+	leaves routedLeaves
 	ctx    *Context
 	plan   *optimizer.Copy
 	cols   []catalog.Column // table's full column list, in declared order
@@ -1026,7 +1027,7 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err != nil {
 		return err
 	}
-	if err := lockRoutingPathPartitions(c.ctx, c.plan.Table, leaf); err != nil {
+	if err := c.leaves.lock(c.ctx, c.plan.Table, leaf); err != nil {
 		return err
 	}
 	leafRow := remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row)

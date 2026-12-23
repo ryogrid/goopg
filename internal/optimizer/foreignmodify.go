@@ -249,6 +249,7 @@ type foreignChange struct {
 	checkQual Expr
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
+	options   []parser.ReturningOption
 
 	bound     bool
 	outExprs  []Expr // of RETURNING
@@ -271,6 +272,7 @@ type foreignChangeInput struct {
 	where     parser.Expr
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
+	options   []parser.ReturningOption
 	currentOf bool
 
 	dmlTarget
@@ -286,7 +288,7 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 	}
 	t.setViewChain(in.chain)
 	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
-		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning}
+		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options}
 	if ch.alias == "" {
 		ch.alias = strings.ToLower(t.Table.Name)
 		if t.View != nil {
@@ -535,7 +537,7 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 	}
 	if len(ch.returning) > 0 {
 		var err error
-		if ch.outExprs, ch.outSchema, t.OldNewAt, err = resolveReturning(ch.returning, ctx); err != nil {
+		if ch.outExprs, ch.outSchema, t.OldNewAt, err = resolveReturning(ch.returning, ch.options, ctx); err != nil {
 			return nil, nil, err
 		}
 		read := make([]bool, len(ctx.schema))

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +28,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// maxWFGHops is the maximum chain length walked during WFG cycle detection.
-// Limits the O(N) scan to a constant bound under adversarial workloads.
+// maxWFGHops bounds the dump of a cycle (dumpWFGCycle), not the search for one.
 const maxWFGHops = 64
 
 // Process-global wait-for graph for EPQ deadlock detection.
@@ -36,6 +36,9 @@ const maxWFGHops = 64
 var (
 	wfgMu        sync.Mutex
 	waitForGraph = make(map[storage.TransactionID]storage.TransactionID)
+	// tupleLockWaits has the transactions that wait for a tuple lock, with a
+	// function for those in the way, which change while it waits.
+	tupleLockWaits = make(map[storage.TransactionID]func() []storage.TransactionID)
 )
 
 // errTupleAlreadyModified builds PostgreSQL's TM_SelfModified error for a DML
@@ -105,7 +108,7 @@ var wfgDebugInfo = make(map[storage.TransactionID]wfgEdgeInfo)
 var wfgDebugActivity atomic.Pointer[activity.ActivityRegistry]
 
 // registerWFGAndCheckCycle adds the edge myXID→blockingXID and walks the
-// graph up to maxWFGHops looking for a cycle (deadlock). Returns true when
+// graph looking for a cycle (deadlock). Returns true when
 // a cycle is detected; the edge is removed before returning (caller must NOT
 // call deregisterWFG). Returns false when no cycle is found; the caller must
 // call deregisterWFG after the wait completes.
@@ -116,33 +119,64 @@ func registerWFGAndCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	if wfgDebug {
 		wfgDebugInfo[myXID] = wfgEdgeInfo{since: time.Now(), site: wfgCallSite(), target: wfgDebugTarget[myXID]}
 	}
-	cur := blockingXID
-	for i := 0; i < maxWFGHops; i++ {
-		if cur == myXID {
-			if wfgDebug {
-				dumpWFGCycle(myXID, blockingXID)
-				delete(wfgDebugInfo, myXID)
-			}
-			delete(waitForGraph, myXID)
+	if !wfgReaches(blockingXID, myXID) {
+		return false
+	}
+	if wfgDebug {
+		dumpWFGCycle(myXID, blockingXID)
+		delete(wfgDebugInfo, myXID)
+	}
+	delete(waitForGraph, myXID)
+	return true
+}
+
+// wfgReaches reports whether from is, or waits for, to. Called with wfgMu held.
+func wfgReaches(from, to storage.TransactionID) bool {
+	seen := map[storage.TransactionID]bool{}
+	todo := []storage.TransactionID{from}
+	for len(todo) > 0 {
+		cur := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if cur == to {
 			return true
 		}
-		next, ok := waitForGraph[cur]
-		if !ok {
+		if cur == storage.InvalidTransactionID || seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		if next, ok := waitForGraph[cur]; ok {
+			todo = append(todo, next)
+		} else if resolve, ok := tupleLockWaits[cur]; ok {
+			todo = append(todo, resolve()...)
+		} else if resolve, ok := wfgPseudo[cur]; ok {
 			// A pseudo node (a logical-replication leader apply worker,
 			// whose "wait" is on whatever its current transaction or the
 			// parallel worker it is finishing waits for) resolves its edge
 			// on demand. M0149-0063c.
-			resolve, pok := wfgPseudo[cur]
-			if !pok {
-				return false
-			}
-			if next = resolve(); next == storage.InvalidTransactionID {
-				return false
-			}
+			todo = append(todo, resolve())
 		}
-		cur = next
 	}
 	return false
+}
+
+// registerTupleLockWait is registerWFGAndCheckCycle for the wait for a tuple
+// lock; blockers names those that have it or are to get it first.
+func registerTupleLockWait(myXID storage.TransactionID, blockers func() []storage.TransactionID) (deadlock bool) {
+	wfgMu.Lock()
+	defer wfgMu.Unlock()
+	for _, xid := range blockers() {
+		if wfgReaches(xid, myXID) {
+			return true
+		}
+	}
+	tupleLockWaits[myXID] = blockers
+	return false
+}
+
+func deregisterTupleLockWait(myXID storage.TransactionID) {
+	wfgMu.Lock()
+	delete(tupleLockWaits, myXID)
+	wfgMu.Unlock()
 }
 
 // registerWFGFeedingCheckCycle is registerWFGAndCheckCycle for a waiter that
@@ -251,8 +285,8 @@ func deregisterWFG(myXID storage.TransactionID) {
 	wfgMu.Unlock()
 }
 
-// wfgCallSite names the waitForRowHolder/waitPgClassInplaceXID caller that created the
-// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, waitForRowHolder).
+// wfgCallSite names the waitForXact/waitPgClassInplaceXID caller that created the
+// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, waitForXact).
 func wfgCallSite() string {
 	if _, file, line, ok := runtime.Caller(3); ok {
 		return filepath.Base(file) + ":" + strconv.Itoa(line)
@@ -436,7 +470,7 @@ type epqChainResult struct {
 //     a tail here), or
 //   - points at (curBlk, curSlot) itself (the latest version self-CTID).
 //
-// Shared by rowTarget.settle (EPQ chain walk) and lockRowsOp.stampLockInner
+// Shared by rowTarget.settle (EPQ chain walk) and lockRowsOp.lockVersion
 // (FOR UPDATE/SHARE chain-follow after a committed updater) so both sibling
 // paths terminate identically; following a sentinel CTID would Pin a
 // non-existent block and surface storage.ErrShortRead.
@@ -461,6 +495,11 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 	}
 	s.Lock()
 	cerr := storage.PageSetHeapTupleCtid(s.Page(), slot, newPtr)
+	if cerr == nil {
+		// The page may have been written since the version was marked deleted.
+		// Without the link a waiting UPDATE takes the row for deleted.
+		ctx.Pool.MarkDirty(s)
+	}
 	s.Unlock()
 	ctx.Pool.Unpin(s)
 	if cerr != nil {
@@ -1380,7 +1419,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// (detach-partition-concurrently-3).
 	if o.lockParentOID != 0 {
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID, ctxSeqDBOid(ctx)); ok2 {
+			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID, catalog.NamespaceDBOid(o.tbl.DBOid)); ok2 {
 				if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(parentTbl)); err != nil {
 					if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.pos
@@ -2210,6 +2249,7 @@ func (o *seqScanOp) releasePinned() {
 // xmin = ctx.Tx.XID, and writes them through the buffer pool. Each
 // successful insert bumps RowsAffected.
 type insertOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Insert
 	ctx          *Context
 	child        Operator
@@ -2474,6 +2514,9 @@ func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole s
 				return true
 			}
 		}
+	}
+	if priv != "SELECT" && catalog.IsSystemCatalog(tbl) {
+		return false
 	}
 	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
 		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
@@ -3010,7 +3053,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				// ACCESS EXCLUSIVE on the default blocks this routed INSERT — and vice
 				// versa — until one transaction commits, then the live catalog is
 				// re-checked. partition-concurrent-attach (design 0118-0079).
-				if lerr := lockRoutingPathPartitions(o.ctx, o.plan.Table, routedPart); lerr != nil {
+				if lerr := o.leaves.lock(o.ctx, o.plan.Table, routedPart); lerr != nil {
 					if ee, ok := lerr.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.plan.Pos()
 					}
@@ -3476,13 +3519,10 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 	return leaves
 }
 
-// lockRoutingPathPartitions takes a transaction-scoped ROW EXCLUSIVE lock on every
-// INTERMEDIATE partition the router descended through on the way from the named
-// INSERT target down to the routed leaf — i.e. every node strictly between the two.
-// The named target itself is already locked in insertOp.Open and the leaf is the
-// heap-write target (its locking is unchanged), so this fills in only the
-// in-between partitions, mirroring PostgreSQL, where ExecInsert opens every
-// partition a tuple is routed into in RowExclusiveLock.
+// lockRoutingPathPartitions locks the leaf that a row goes to and every partition
+// between it and the named target in ROW EXCLUSIVE mode for the transaction, as
+// ExecInitPartitionInfo opens them. The target itself is locked already. Without
+// the leaf's lock a VACUUM or TRUNCATE of the leaf would not know of the row.
 //
 // The load-bearing case is an intermediate DEFAULT partition that is itself
 // sub-partitioned (partition-concurrent-attach): an INSERT INTO tpart whose row
@@ -3497,27 +3537,43 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 // (checkDefaultPartitionDataConflict) finds the rows and raises 23P01 (perm 3).
 //
 // RowExclusive is self-compatible and conflicts only with DDL-grade lock modes, so
-// ordinary concurrent partitioned INSERTs never block each other. A single-level
-// partitioned table (leaf's parent IS the named target) has no intermediates, so
-// this is a no-op there. M0118-0008 (design 0118-0079).
+// ordinary concurrent partitioned INSERTs never block each other. M0118-0008
+// (design 0118-0079).
 func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 	if err := checkForeignDroppedColumn(leaf); err != nil {
 		return err
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok || named == nil || leaf == nil || leaf.PartitionParentOID == 0 {
-		return nil
-	}
-	cur, found := im.LookupTableByOID(leaf.PartitionParentOID, ctxSeqDBOid(ctx))
-	for guard := 0; found && cur != nil && cur.OID != named.OID && guard < 8; guard++ {
+	im, _ := underlyingInMemory(ctx.Catalog)
+	for cur := leaf; cur != nil && cur != named && (named == nil || cur.OID != named.OID); {
 		if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(cur)); err != nil {
 			return err
 		}
-		if cur.PartitionParentOID == 0 {
+		if cur.PartitionParentOID == 0 || im == nil {
 			break
 		}
-		cur, found = im.LookupTableByOID(cur.PartitionParentOID, ctxSeqDBOid(ctx))
+		cur, _ = im.LookupTableByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(cur.DBOid))
 	}
+	return nil
+}
+
+// routedLeaves remembers the partitions a statement has locked for its rows.
+type routedLeaves struct {
+	last   *catalog.Table
+	locked map[*catalog.Table]bool
+}
+
+func (r *routedLeaves) lock(ctx *Context, named, leaf *catalog.Table) error {
+	if leaf == r.last || r.locked[leaf] {
+		r.last = leaf
+		return nil
+	}
+	if err := lockRoutingPathPartitions(ctx, named, leaf); err != nil {
+		return err
+	}
+	if r.locked == nil {
+		r.locked = map[*catalog.Table]bool{}
+	}
+	r.last, r.locked[leaf] = leaf, true
 	return nil
 }
 
@@ -3648,12 +3704,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 	case len(ix.Keys) != 0:
 		var combined optimizer.Expr
 		for i, key := range ix.Keys {
-			if i >= len(ix.Index.Columns) {
+			// A skip scan's keys are those of the columns after the prefix.
+			at := ix.SkipPrefix + i
+			if at >= len(ix.Index.Columns) {
 				// Catalog inconsistency (more keys than indexed
 				// columns) — conservative: drop the predicate.
 				return nil
 			}
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[at])
 			if !ok {
 				return nil
 			}
@@ -3836,15 +3894,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 }
 
 func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
-	if updateChangesIndexKeys(plan, ctx) {
+	if updateSetsIndexColumn(plan, ctx, false) {
 		return false
 	}
 	// RelationGetIndexAttrBitmap's HOT-blocking set also holds the INCLUDE
 	// columns and the predicate's columns (M0148-0001c3): changing an
 	// INCLUDE column must refresh the stored value, and changing a
 	// predicate column can move the row into or out of a partial index.
-	// Neither is a KEY attribute, so updateChangesIndexKeys (the lock
-	// strength and HEAP_KEYS_UPDATED) leaves them out.
+	// Neither is a KEY attribute, so updateSetsIndexColumn leaves them out.
 	for _, idx := range ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(idx, plan.Table)...)
 		// …and the columns its key expressions read (M0148-0001c3a8b).
@@ -3860,12 +3917,21 @@ func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
 	return true
 }
 
-// updateChangesIndexKeys reports whether the UPDATE assigns an index key
-// column — goopg's INDEX_ATTR_BITMAP_KEY: the update is then a key update
-// (StatusUpdate, HEAP_KEYS_UPDATED) that conflicts with FOR KEY SHARE.
-func updateChangesIndexKeys(plan *optimizer.Update, ctx *Context) bool {
+// isKeyIndex says whether a foreign key can refer to the columns of idx. They
+// are INDEX_ATTR_BITMAP_KEY: an update that changes them conflicts with FOR KEY
+// SHARE (isKey in RelationGetIndexAttrBitmap).
+func isKeyIndex(idx *catalog.Index) bool {
+	return idx != nil && (idx.Unique || idx.Primary) && !idx.HasPredicate && !slices.Contains(idx.Columns, "")
+}
+
+// updateSetsIndexColumn reports whether the UPDATE assigns a key column of an
+// index, or with keys, of an index that a foreign key can refer to.
+func updateSetsIndexColumn(plan *optimizer.Update, ctx *Context, keys bool) bool {
 	indexes := ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	for _, idx := range indexes {
+		if keys && !isKeyIndex(idx) {
+			continue
+		}
 		for _, idxCol := range idx.Columns {
 			for i, set := range plan.Set {
 				if set == nil {
@@ -3984,7 +4050,7 @@ func multixactFirstActiveMember(mxs *multixact.Store, txnMgr *transam.Manager, o
 // MultiXactId — NOT a transaction id — so the real updater member is resolved
 // from the member store before it ever reaches waitForRowHolder / WaitForXID / the
 // wait-for graph / snap.HasInProgress / HasAbortedXID / IsXIDActive. This is the
-// write-path twin of stampLockInner's read-side multi resolution (commit
+// write-path twin of lockVersion's read-side multi resolution (commit
 // ab3881e8) and of heapTupleUpdateStatus's own resolution (which the caller has
 // already run, so an updater member is present). Falls back to the raw xmax only
 // when the multi is unresolvable (store nil / membership lost after a restart),
@@ -5425,7 +5491,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 // that lock across statements. The lockmgr tuple tag is statement-scoped
 // (ReleaseAll at each Query message's end), so a cross-statement holder has
 // already dropped it — cross-statement blocking instead rides this persisted
-// lock-only xmax, the same durable signal stampLockInner's wait branch reads.
+// lock-only xmax, the same durable signal lockVersion's wait branch reads.
 //
 // reqStatus is StatusUpdate for a DELETE or a key-column UPDATE (conflicts with
 // every lock strength incl. FOR KEY SHARE) and StatusNoKeyUpdate for a no-key
@@ -5442,7 +5508,7 @@ func conflictingRowLockHolders(ctx *Context, h storage.HeapTupleHeader, reqStatu
 	if ctx.TxnMgr == nil {
 		return nil
 	}
-	if h.Xmax == storage.InvalidTransactionID || ctx.isOwnXID(h.Xmax) {
+	if h.Xmax == storage.InvalidTransactionID || !storage.IsHeapTupleXmaxMulti(h.Infomask) && ctx.isOwnXID(h.Xmax) {
 		return nil
 	}
 	// The updater in a multixact may have rolled back, and the others that it
@@ -5523,7 +5589,7 @@ func selfRowLockMember(ctx *Context, h storage.HeapTupleHeader) bool {
 
 // waitForConflictingRowLock blocks the current write until no still-active
 // foreign transaction holds a conflicting row lock on (rel,blk,slot). It is the
-// write-path counterpart to the lock-only wait branch in stampLockInner: a row
+// write-path counterpart to the lock-only wait branch in lockVersion: a row
 // lock propagated forward by heap_lock_updated_tuple onto a live version must
 // stall a conflicting UPDATE / DELETE until the holder commits or aborts (the
 // heap_update / heap_delete MultiXactIdWait / XactLockTableWait step). A
@@ -5571,12 +5637,9 @@ func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storag
 			tupleTagged = true
 		}
 		for _, hx := range holders {
-			if dl, terr := waitForRowHolder(ctx, hx); terr != nil {
-				terr.Pos = pos
-				return terr
-			} else if dl {
-				return &ExecError{Code: "40001", Pos: pos,
-					Message: "could not serialize access due to concurrent update (deadlock)"}
+			if err := waitForXact(ctx, hx); err != nil {
+				err.Pos = pos
+				return err
 			}
 		}
 	}
@@ -6517,18 +6580,9 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
 		for holder != storage.InvalidTransactionID {
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				if registerWFGAndCheckCycle(ctx.Tx.XID, holder) {
-					return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
-				}
-			}
-			// Block until the other transaction commits or rolls back.
-			werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, holder)
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				deregisterWFG(ctx.Tx.XID)
-			}
-			if werr != nil {
-				return statementCanceled(werr)
+			if err := waitForXact(ctx, holder); err != nil {
+				err.Pos = pos
+				return err
 			}
 			if err := scanOnce(); err != nil {
 				return err

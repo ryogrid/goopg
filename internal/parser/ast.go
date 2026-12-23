@@ -335,6 +335,8 @@ type MergeStmt struct {
 	// Returning holds the RETURNING target list. M0097-0016.
 	// Parsed but not executed (v0 no-op).
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 	// With is a leading WITH clause (gram.y MergeStmt: opt_with_clause),
 	// whose CTEs the source, ON and WHEN clauses may reference. M0146-0085.
 	With *WithClause
@@ -746,7 +748,6 @@ type RangeVar struct {
 	// reference earlier FROM items, which is what makes a FROM
 	// permutation unsafe (planner/joinorder.go, M0125-0034)
 	GroupedJoinUnaliased bool // synthetic unaliased parenthesized JOIN; R104
-	aliasedJoin          bool `dump:"omitempty"` // see AliasedJoin
 
 	// TableSample carries a TABLESAMPLE clause written on this FROM item
 	// (M0134-0175). Upstream models this as a separate RangeTableSample node
@@ -755,10 +756,13 @@ type RangeVar struct {
 	// the sample descriptor hangs off the RangeVar instead. Nil when the
 	// item carries no TABLESAMPLE clause.
 	TableSample *RangeTableSample
+
+	groupedJoin bool `dump:"omitempty"`
 }
 
-// AliasedJoin says that Subquery stands for a join in parentheses with an alias.
-func (r RangeVar) AliasedJoin() bool { return r.aliasedJoin }
+// GroupedJoin says that Subquery stands for a JOIN in parentheses, with or
+// without an alias.
+func (r RangeVar) GroupedJoin() bool { return r.groupedJoin }
 
 // RangeTableSample is a TABLESAMPLE clause — gram.y:14001's RangeTableSample.
 // Method is the downcased sampling-method name as written ("system",
@@ -969,26 +973,45 @@ type LockingClause struct {
 	pos        int
 	Strength   LockStrength
 	Targets    []string
-	targetPos  []lockTargetPos // of each target, if it was written
 	WaitPolicy LockWaitPolicy
+	// names are the Targets as written, with schema and position.
+	names []RangeVar `dump:"omitempty"`
+}
+
+// LockedOperand is SetOpOperand with the locking clauses written behind its
+// parentheses (insertSelectOptions).
+func (s *SelectStmt) LockedOperand() *SelectStmt {
+	if len(s.Locking) == 0 {
+		return s.SetOpOperand
+	}
+	op := *s.SetOpOperand
+	op.Locking = append(op.Locking[:len(op.Locking):len(op.Locking)], s.Locking...)
+	return &op
+}
+
+// Target is the i-th name behind OF as it was written.
+func (c *LockingClause) Target(i int) RangeVar {
+	if i < len(c.names) {
+		return c.names[i]
+	}
+	return RangeVar{pos: c.pos, Name: c.Targets[i]}
+}
+
+// String is LCS_asString.
+func (s LockStrength) String() string {
+	switch s {
+	case LockStrengthForNoKeyUpdate:
+		return "FOR NO KEY UPDATE"
+	case LockStrengthForShare:
+		return "FOR SHARE"
+	case LockStrengthForKeyShare:
+		return "FOR KEY SHARE"
+	}
+	return "FOR UPDATE"
 }
 
 // Pos returns the position of the leading `FOR` keyword.
 func (c *LockingClause) Pos() int { return c.pos }
-
-// Target returns the position of Targets[i], and whether it was written with a
-// schema.
-func (c *LockingClause) Target(i int) (pos int, qualified bool) {
-	if i >= len(c.targetPos) {
-		return c.pos, false
-	}
-	return c.targetPos[i].pos, c.targetPos[i].qualified
-}
-
-type lockTargetPos struct {
-	pos       int
-	qualified bool
-}
 
 type SelectStmt struct {
 	pos      int
@@ -1135,6 +1158,24 @@ type InsertStmt struct {
 	Overriding    OverridingKind `dump:"omitempty"`
 	OnConflict    *OnConflictClause
 	Returning     []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
+}
+
+// ReturningOption is another name for the row before the change (OLD) or after
+// it (NEW) in a RETURNING list.
+type ReturningOption struct {
+	pos  int
+	New  bool
+	Name string
+}
+
+func (o ReturningOption) Pos() int { return o.pos }
+
+// returningClause is a RETURNING clause for the grammar.
+type returningClause struct {
+	options []ReturningOption
+	targets []ResTarget
 }
 
 // OnConflictAction enumerates the action the conflict resolver runs
@@ -1231,6 +1272,8 @@ type UpdateStmt struct {
 	Where     Expr       // nil when absent
 	CurrentOf string     // cursor name for WHERE CURRENT OF cursor. M0097-0069.
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 }
 
 func (s *UpdateStmt) Pos() int  { return s.pos }
@@ -1250,6 +1293,8 @@ type DeleteStmt struct {
 	Where     Expr       // nil when absent
 	CurrentOf string     // cursor name for WHERE CURRENT OF cursor. M0097-0069.
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 }
 
 func (s *DeleteStmt) Pos() int  { return s.pos }

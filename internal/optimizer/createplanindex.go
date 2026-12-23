@@ -286,6 +286,7 @@ func scanIdentityOf(n Node) *scanIdentity {
 			uniqueKeys:            s.UniqueKeys,
 			privilegeCheckRole:    s.PrivilegeCheckRole,
 			privilegeCheckRoleSet: s.PrivilegeCheckRoleSet,
+			lockParentOID:         s.LockParentOID,
 		}
 	case *ForeignScan:
 		if s.Rels != nil {
@@ -597,6 +598,7 @@ func createIndexScanPlan(p *Path) Node {
 			Table:                 id.table,
 			Alias:                 id.alias,
 			RTID:                  id.rtid,
+			LockParentOID:         id.lockParentOID,
 			Index:                 p.IndexInfo,
 			Covered:               append([]catalog.Column(nil), p.IndexOnlyCovered...),
 			schema:                schema,
@@ -734,12 +736,13 @@ func createIndexScanPlan(p *Path) Node {
 		Backward: p.IndexScanDir == BackwardScanDirection,
 		// The alias, the schema and the small-dimension answer are the leaf's,
 		// not re-derived — see the file header for what each one's loss costs.
-		Alias:      id.alias,
-		RTID:       id.rtid,
-		Index:      p.IndexInfo,
-		schema:     id.schema,
-		SmallDim:   id.smallDim,
-		UniqueKeys: id.uniqueKeys,
+		Alias:         id.alias,
+		RTID:          id.rtid,
+		LockParentOID: id.lockParentOID,
+		Index:         p.IndexInfo,
+		schema:        id.schema,
+		SmallDim:      id.smallDim,
+		UniqueKeys:    id.uniqueKeys,
 		// Carried although `mhj_input_rewrite`'s equivalent substitution does
 		// not: the check role is what a view-owner scan is authorised AS
 		// (M0122-0008), and a scan that loses it is checked against the wrong
@@ -838,6 +841,7 @@ func createRangeIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) 
 		Table:                 id.table,
 		Alias:                 id.alias,
 		RTID:                  id.rtid,
+		LockParentOID:         id.lockParentOID,
 		Index:                 p.IndexInfo,
 		Backward:              p.IndexScanDir == BackwardScanDirection,
 		schema:                id.schema,
@@ -1035,6 +1039,7 @@ func createSAOPIndexScanPlan(p *Path, id *scanIdentity, rewrap scanLeafRewrap) N
 		Table:                 id.table,
 		Alias:                 id.alias,
 		RTID:                  id.rtid,
+		LockParentOID:         id.lockParentOID,
 		Index:                 p.IndexInfo,
 		SAOPKeys:              append([]Expr(nil), c.saop...),
 		SAOPOp:                c.saopOp,

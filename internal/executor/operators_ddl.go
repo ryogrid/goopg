@@ -148,6 +148,37 @@ func (o *ddlOp) checkCreationNamespace() error {
 	return o.requireSchema(schema, pos)
 }
 
+// placeNewObject gives the unqualified name of a new type or aggregate the
+// schema that new objects go to (QualifiedNameGetCreationNamespace). The
+// statement stays as it is: a cached plan may run again under another
+// search_path. Collations, conversions and text search objects still go to
+// public, since their lookup knows no search_path.
+func (o *ddlOp) placeNewObject() {
+	schema := currentWritableSchema(o.ctx)
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok || schema == "public" || isTempSchemaName(schema) || im.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
+		return
+	}
+	var placed parser.Stmt
+	switch s := o.plan.Stmt.(type) {
+	case *parser.CreateTypeStmt:
+		if s.Schema == "" {
+			c := *s
+			c.Schema, placed = schema, &c
+		}
+	case *parser.CreateAggregateStmt:
+		if s.Name.Schema == "" {
+			c := *s
+			c.Name.Schema, placed = schema, &c
+		}
+	}
+	if placed != nil {
+		plan := *o.plan
+		plan.Stmt = placed
+		o.plan = &plan
+	}
+}
+
 // isTempSchemaName reports whether schema names the session's temporary
 // namespace (pg_temp, or its pg_temp_N spelling).
 func isTempSchemaName(schema string) bool {
@@ -264,6 +295,10 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, err
 	}
 	if err := o.checkCreationNamespace(); err != nil {
+		return nil, err
+	}
+	o.placeNewObject()
+	if err := o.checkDDLPermissions(o.plan.Stmt); err != nil {
 		return nil, err
 	}
 	o.noteTempNamespaceAccess()
@@ -682,7 +717,7 @@ func (o *ddlOp) execCreateCollation(s *parser.CreateCollationStmt) error {
 	}
 	uc := &catalog.UserCollation{
 		Name:          s.Name.Name,
-		Owner:         10, // postgres superuser
+		Owner:         o.currentDDLOwnerOID(),
 		Encoding:      -1, // encoding-independent unless a built-in source says otherwise
 		Deterministic: true,
 	}
@@ -1034,11 +1069,7 @@ func (o *ddlOp) checkCommentObjectOwnerOID(ownerOID uint32, kind, name string) e
 	if !ok {
 		return nil
 	}
-	currentOID := o.currentDDLOwnerOID()
-	if im.IsSuperuser(currentOID) {
-		return nil
-	}
-	if ownerOID != currentOID {
+	if !im.HasPrivsOfRole(o.currentDDLOwnerOID(), aclOwnerOrBootstrap(ownerOID)) {
 		return &ExecError{Code: "42501",
 			Message: fmt.Sprintf("must be owner of %s %s", kind, name)}
 	}
@@ -1055,22 +1086,8 @@ func (o *ddlOp) checkCommentObjectOwner(ownerName, kind, name string) error {
 	if !ok {
 		return nil
 	}
-	currentOID := o.currentDDLOwnerOID()
-	if im.IsSuperuser(currentOID) {
-		return nil
-	}
-	if ownerName == "" {
-		ownerName = "postgres"
-	}
-	ownerOID, ok := im.RoleOID(ownerName)
-	if !ok {
-		ownerOID = 10
-	}
-	if ownerOID != currentOID {
-		return &ExecError{Code: "42501",
-			Message: fmt.Sprintf("must be owner of %s %s", kind, name)}
-	}
-	return nil
+	ownerOID, _ := im.RoleOID(ownerName)
+	return o.checkCommentObjectOwnerOID(ownerOID, kind, name)
 }
 
 // execCreatePublication / execDropPublication / execCreateSubscription
@@ -1202,6 +1219,10 @@ func (o *ddlOp) execCreatePublication(s *parser.CreatePublicationStmt) error {
 			filter = q
 		}
 		only := i < len(s.TableOnly) && s.TableOnly[i]
+		if catalog.IsSystemCatalog(tbl) {
+			return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", tbl.Name),
+				Detail: "This operation is not supported for system tables."}
+		}
 		for _, m := range o.publicationMemberTables(tbl, only) {
 			if m.ForeignServerName != "" {
 				return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", m.Name),
@@ -1893,6 +1914,10 @@ func (o *ddlOp) execAlterPublicationTables(s *parser.AlterPublicationTablesStmt)
 				return &ExecError{Code: "42601", Message: "column list must not be specified in ALTER PUBLICATION ... DROP"}
 			}
 			colNames = s.TableColumns[i]
+		}
+		if s.Action != "drop" && catalog.IsSystemCatalog(tbl) {
+			return &ExecError{Code: "22023", Message: fmt.Sprintf("cannot add relation \"%s\" to publication", tbl.Name),
+				Detail: "This operation is not supported for system tables."}
 		}
 		for _, m := range o.publicationMemberTables(tbl, only) {
 			if m.ForeignServerName != "" {
@@ -3037,11 +3062,10 @@ func (o *ddlOp) execAlterEventTrigger(s *parser.AlterEventTriggerStmt) error {
 			return err
 		}
 		// AlterEventTriggerOwner_internal (event_trigger.c): the new owner
-		// must itself be a superuser. goopg's role model tracks no per-role
-		// rolsuper attribute — OID 10 (bootstrap superuser) is the only
-		// superuser — so this is the closest faithful approximation.
-		if ownerOID != 10 {
-			return &ExecError{Code: "42501", Pos: s.Pos(), Message: fmt.Sprintf("permission denied to change owner of event trigger %q", s.Name)}
+		// must itself be a superuser.
+		if im, ok := underlyingInMemory(o.ctx.Catalog); ok && !im.IsSuperuser(ownerOID) {
+			return insufficientPrivilege("The owner of an event trigger must be a superuser.",
+				"permission denied to change owner of event trigger \"%s\"", s.Name)
 		}
 		if err := im.SetEventTriggerOwner(s.Name, ownerOID); err != nil {
 			return notFoundErr(err)
@@ -5545,6 +5569,9 @@ afterExistsCheck:
 			if err := checkReferencedIndex(o.ctx, fk); err != nil {
 				return err
 			}
+			if err := checkFkeyPermissions(o.ctx, fk); err != nil {
+				return err
+			}
 			tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
 		}
 	}
@@ -5580,6 +5607,9 @@ afterExistsCheck:
 			NotEnforced:       tfk.NotEnforced,
 		}
 		if err := checkReferencedIndex(o.ctx, fk); err != nil {
+			return err
+		}
+		if err := checkFkeyPermissions(o.ctx, fk); err != nil {
 			return err
 		}
 		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
@@ -5961,6 +5991,7 @@ afterExistsCheck:
 					}
 					newName := deriveStatisticsName(srcStat.Name, lss.src.Name, tbl.Name)
 					newStat := im.RegisterStatistics(srcStat.Schema, newName, tbl.OID)
+					newStat.Owner = o.currentDDLOwnerOID()
 					// Copy any existing comment for this statistics object.
 					if desc, ok := im.GetComment(oidPgStatExt, srcStat.OID, 0, commentDBOid(o.ctx)); ok && desc != "" {
 						im.SetComment(oidPgStatExt, newStat.OID, 0, desc, commentDBOid(o.ctx))
@@ -7713,7 +7744,8 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			// Ignore feature-not-supported (0A000) and circular-view (42P10)
 			// errors — PostgreSQL allows circular/forward-referencing views;
 			// they only error when accessed, not when defined.
-			if pe.Code != "0A000" && pe.Code != "42P10" {
+			// A locking clause over rows that cannot be locked is refused here too.
+			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && len(s.Query.Locking) > 0 {
 				return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Pos: pe.Pos}
 			}
 		} else {
@@ -8024,6 +8056,11 @@ func (o *ddlOp) execDropView(s *parser.DropViewStmt) error {
 	dropped := make(map[string]bool)
 	for _, name := range s.Names {
 		name = o.resolveRelationBySearchPath(name)
+		if tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
+			if err := dropWrongRelkind(tbl, "view"); err != nil {
+				return err
+			}
+		}
 		// Before dropping, collect all transitive deps and emit ONE aggregate notice.
 		if s.Behavior == parser.DropCascade {
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
@@ -8336,7 +8373,7 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("table %q does not exist", name.String())}
 		}
 		if !foreignToo {
-			if err := dropWrongRelkind(tbl, false); err != nil {
+			if err := dropWrongRelkind(tbl, "table"); err != nil {
 				return err
 			}
 		}
@@ -10352,6 +10389,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		if tbl.Temp || isTempSchemaName(s.SetSchema) { // CheckSetNamespace
 			return &ExecError{Code: "0A000", Message: "cannot move objects into or out of temporary schemas"}
 		}
+		if err := checkSetNamespace(tbl, s.SetSchema); err != nil {
+			return err
+		}
 		var defaults []sequenceDefault
 		oldRegistered := sequenceName(tbl)
 		if tbl.IsSequence {
@@ -10596,7 +10636,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	// Reject structural modifications to system catalogs. pg_catalog and
 	// information_schema tables are virtual — mutating them corrupts the
 	// catalog state for the rest of the session. PG returns 42501 here.
-	if tbl.Schema == "pg_catalog" || tbl.Schema == "information_schema" {
+	// The OID tells them from a user's table that was moved there.
+	if (tbl.Schema == "pg_catalog" || tbl.Schema == "information_schema") && catalog.IsSystemRelation(tbl.OID) {
 		return &ExecError{Code: "42501", Pos: s.Pos(),
 			Message: fmt.Sprintf("permission denied: %q is a system catalog", tbl.Name)}
 	}
@@ -10798,6 +10839,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				InitiallyDeferred: act.InitiallyDeferred,
 			}
 			if err := checkReferencedIndex(o.ctx, fk); err != nil {
+				return err
+			}
+			if err := checkFkeyPermissions(o.ctx, fk); err != nil {
 				return err
 			}
 			// 23503 existing-row scan: unless NOT VALID, ADD FOREIGN KEY validates
@@ -11487,6 +11531,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				// Phase 2: finalize the detach.
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints, mirroring PG's
@@ -11520,6 +11565,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			} else {
 				// Plain DETACH / DETACH FINALIZE: single-phase. FINALIZE also
 				// completes a partition left in the incomplete-detach state by a
@@ -11548,6 +11596,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 					return werr
 				}
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints — twin of the
@@ -11580,6 +11629,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			}
 
 		case parser.AlterTableRenameTable:
@@ -15212,13 +15264,29 @@ func (o *ddlOp) validateFKConstraintExistingRows(fkOwnerTbl *catalog.Table, fk c
 		return err
 	}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
+		for _, child := range foreignKeyPartitions(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
 			if err := o.validateFKConstraintExistingRowsRel(fkOwnerTbl, child, fk); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// keepForeignKeys gives a detached partition the foreign keys that it had from
+// its parents as its own.
+func (o *ddlOp) keepForeignKeys(tbl *catalog.Table, fks []catalog.ForeignKey) error {
+	if len(fks) == 0 {
+		return nil
+	}
+	before := tbl.ForeignKeys
+	recordCatalogUndo(o.ctx, func() { tbl.ForeignKeys = before })
+	tbl.ForeignKeys = slices.Clip(before)
+	for _, fk := range fks {
+		fk.OID = o.allocConstraintOID(fk.Name)
+		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
+	}
+	return o.syncConstraintCatalogRow(tbl)
 }
 
 // validateFKConstraintExistingRowsRel scans every live row of exactly
@@ -17554,6 +17622,34 @@ func sortedTruncateTableSet(tableSet map[uint32]*truncateTableEntry, nameOrder m
 	return entries
 }
 
+// checkSetNamespace is CheckSetNamespace for a relation.
+func checkSetNamespace(tbl *catalog.Table, schema string) error {
+	if tbl.Temp || isTempSchemaName(schema) {
+		return &ExecError{Code: "0A000", Message: "cannot move objects into or out of temporary schemas"}
+	}
+	if schema == "pg_toast" || tbl.Schema == "pg_toast" {
+		return &ExecError{Code: "0A000", Message: "cannot move objects into or out of TOAST schema"}
+	}
+	return nil
+}
+
+// checkTruncateRel is truncate_check_rel.
+func (o *ddlOp) checkTruncateRel(tbl *catalog.Table) error {
+	if tbl.IsSequence || tbl.IsMatView || tbl.View != nil || catalog.IsSystemView(tbl) {
+		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table", tbl.Name)}
+	}
+	if catalog.IsSystemCatalog(tbl) {
+		mods := ""
+		if o.ctx.GetSetting != nil {
+			mods, _ = o.ctx.GetSetting("allow_system_table_mods")
+		}
+		if mods != "on" && mods != "true" {
+			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied: \"%s\" is a system catalog", tbl.Name)}
+		}
+	}
+	return nil
+}
+
 // execTruncate truncates the named relations. tempTables marks an ON COMMIT
 // DELETE ROWS truncate: the FK-check failure then raises PG's temp-specific
 // message (heap_truncate_check_FKs tempTables branch, catalog/heap.c:3738)
@@ -17570,6 +17666,9 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
+		}
+		if err := o.checkTruncateRel(tbl); err != nil {
+			return err
 		}
 		only := len(s.Only) > i && s.Only[i]
 		if _, exists := tableSet[tbl.OID]; !exists {
@@ -18632,9 +18731,10 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 					}
 				}
 			}
-		case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
-			// OK if they have RETURNING — we don't check that here
 		default:
+			if returningStmt(last) {
+				break
+			}
 			return &ExecError{
 				Code:    "42P13",
 				Pos:     s.Pos(),
@@ -18646,6 +18746,22 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	}
 
 	return nil
+}
+
+// returningStmt reports a change with RETURNING, which can end an SQL function
+// (check_sql_stmt_retval).
+func returningStmt(stmt parser.Stmt) bool {
+	switch s := stmt.(type) {
+	case *parser.InsertStmt:
+		return len(s.Returning) > 0
+	case *parser.UpdateStmt:
+		return len(s.Returning) > 0
+	case *parser.DeleteStmt:
+		return len(s.Returning) > 0
+	case *parser.MergeStmt:
+		return len(s.Returning) > 0
+	}
+	return false
 }
 
 // checkSQLFuncReturnTypeBasic does lightweight return-type checking for
@@ -22628,6 +22744,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				o.ctx.OnRoleDropped(roleName)
 			}
 		}
+		if err := o.checkDropRoles(s); err != nil {
+			return err
+		}
 		for _, name := range s.Names {
 			roleName := strings.ToLower(name.Name)
 			// Predefined "pg_*" roles are pinned objects (OID below PG's
@@ -22660,9 +22779,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				}
 			}
 			if s.IfExists {
-				if !exists {
-					o.ctx.AddNotice(fmt.Sprintf("role %q does not exist, skipping", name.Name))
-				} else {
+				if exists {
 					oid, _ := o.ctx.Catalog.RoleOID(roleName)
 					o.ctx.Catalog.UnregisterRole(roleName)
 					persistDrop(roleName, oid)
@@ -24569,10 +24686,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		if schema == "" {
 			schema = "public"
 		}
-		owner := uint32(10) // bootstrap superuser (postgres)
 		uc := &catalog.UserConversion{
 			Name:        s.ObjName.Name,
-			Owner:       owner,
+			Owner:       o.currentDDLOwnerOID(),
 			ForEncoding: forEnc,
 			ToEncoding:  toEnc,
 			ProcSchema:  s.ConvFuncName.Schema,
@@ -24630,7 +24746,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		}
 		ud := &catalog.UserTSDict{
 			Name:       s.ObjName.Name,
-			Owner:      uint32(10), // bootstrap superuser (postgres)
+			Owner:      o.currentDDLOwnerOID(),
 			Template:   templOID,
 			InitOption: serializeTSDictOptions(s.TSDictOptions),
 		}
@@ -24712,7 +24828,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		}
 		uc := &catalog.UserTSConfig{
 			Name:   s.ObjName.Name,
-			Owner:  uint32(10), // bootstrap superuser (postgres)
+			Owner:  o.currentDDLOwnerOID(),
 			Parser: parserOID,
 		}
 		if _, err := im.CreateTSConfig(uc, schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
@@ -25349,23 +25465,14 @@ func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
 		if tc.IsDomain && kind != typeKindDomain {
 			return &ExecError{Code: "42809", Message: fmt.Sprintf("%q is not a domain", tn.Name)}
 		}
-		// restrict_and_check_grant: a grantor that is neither superuser nor
-		// owner needs the grant option; holding no privilege at all is
-		// 42501, holding one without the option is a WARNING and a no-op.
-		if role := strings.ToLower(o.ctx.NonSuperuserRole); role != "" {
-			_, _, owner, _ := typeUsageTarget(im, tn.Name)
-			roid, _ := im.RoleOID(role)
-			if roid != owner && !im.HoldsGrantOption(oid, role, "USAGE") {
-				if ok, _ := typeUsagePermitted(o.ctx, tn.Name); !ok {
-					return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for type %s", strings.ToLower(tn.Name))}
-				}
-				if tc.Revoke {
-					o.ctx.AddWarning(fmt.Sprintf("no privileges could be revoked for %q", strings.ToLower(tn.Name)))
-				} else {
-					o.ctx.AddWarning(fmt.Sprintf("no privileges were granted for %q", strings.ToLower(tn.Name)))
-				}
-				continue
-			}
+		_, typeName, owner, _ := typeUsageTarget(im, tn.Name)
+		allowed, grantor, err := restrictOldGrant(o.ctx, im, aclGrantSpec{revoke: tc.Revoke, class: "type", objName: typeName},
+			owner, im.TypeACLText(oid, im.RoleNameForOID(aclOwnerOrBootstrap(owner))), "U", "U", []string{"USAGE"})
+		if err != nil {
+			return err
+		}
+		if len(allowed) == 0 {
+			continue
 		}
 		if err := claimACLChange(o.ctx, im, oid); err != nil {
 			return err
@@ -25394,7 +25501,7 @@ func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
 				im.GrantTablePrivilege(oid, "PUBLIC", "USAGE")
 			}
 			for _, role := range grantees {
-				im.GrantTablePrivilegeAs(oid, role, "USAGE", tc.WithGrantOption, o.ctx.ActingRole())
+				im.GrantTablePrivilegeAs(oid, role, "USAGE", tc.WithGrantOption, grantor)
 			}
 		}
 		if err := o.resyncTypeACLHeapRow(im, oid, kind); err != nil {
@@ -25522,6 +25629,10 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 		touched := make(map[int16]bool)
 		for _, cp := range ac.Privileges {
 			privs := expandColumnPrivs(cp.Privilege)
+			if tbl.IsSequence && slices.ContainsFunc(privs, func(p string) bool { return p != "SELECT" }) {
+				o.ctx.AddWarningWithHint("0LP01", fmt.Sprintf("sequence \"%s\" only supports SELECT column privileges", tbl.Name), "")
+				privs = slices.DeleteFunc(slices.Clone(privs), func(p string) bool { return p != "SELECT" })
+			}
 			if len(privs) == 0 {
 				continue
 			}
@@ -26136,6 +26247,7 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 		exprs = append(exprs, defaultExprToSQL(e))
 	}
 	obj := im.RegisterStatisticsFull(schema, s.Name.Name, tableOID, s.Kinds, s.Columns, exprs, s.HasExpr)
+	obj.Owner = o.currentDDLOwnerOID()
 	// B5 Bstat: CREATE STATISTICS journals a real pg_statistic_ext heap row
 	// (base/<dbOid>/3381) instead of the retired RecordKindCreateStatistics(95)
 	// record; the reload (loadStatisticsExtFromHeap) re-registers it. A real PG
@@ -26564,6 +26676,12 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
 	agg.NamespaceOID = nsOID
+	agg.Owner = o.currentDDLOwnerOID()
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		if old, found := im.LookupUserAggregateByName(agg.Name); found {
+			agg.Owner = old.Owner // a replaced one keeps its owner
+		}
+	}
 	o.ctx.Catalog.RegisterUserAggregate(agg)
 	// B2.2 slice 2 (doc 02d §1): the aggregate journals PG-style — a
 	// prokind='a' pg_proc row (routine funnel: heap + 2690/2691) plus the
@@ -29146,6 +29264,9 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		// acquireRelLockTxn becomes a no-op (display-only), preserving the
 		// historical behaviour for any exotic mode.
 		lmMode, _ := lmgr.ParseMode(s.Mode)
+		if err := checkLockTable(o.ctx, tbl, lmMode); err != nil {
+			return err
+		}
 		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, o.ctx.Catalog, visited); err != nil {
 			return err
 		}
@@ -29409,12 +29530,24 @@ func currentWritableSchema(ctx *Context) string {
 		return "public"
 	}
 	for _, s := range misc.SearchPath(searchPath) {
-		if s == "$user" || s == "pg_catalog" || s == "information_schema" {
+		if s == "$user" || s == "pg_catalog" || s == "information_schema" || !schemaInPath(ctx, s) {
 			continue
 		}
 		return s
 	}
 	return "public"
+}
+
+// schemaInPath reports whether recomputeNamespacePath keeps the schema for the
+// current role: without USAGE it is not part of the search path.
+func schemaInPath(ctx *Context, schema string) bool {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if ctx.NonSuperuserRole == "" || !ok || isTempSchemaName(schema) {
+		return true
+	}
+	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	oid := im.SchemaOID(schema, db)
+	return oid == 0 || aclAnyHeld(im, currentRoleOID(im, ctx), schemaACLObject(im, schema, oid, db), []privWant{{letter: 'U'}})
 }
 
 // buildFunctionArgsList returns a comma-separated arg type list for a Routine,

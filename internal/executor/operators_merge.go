@@ -4,9 +4,9 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // mergeOp executes a MERGE INTO … USING … ON … WHEN … statement.
@@ -19,6 +19,7 @@ import (
 //
 // M0096-0010.
 type mergeOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Merge
 	updCols      map[string]bool // updateColumns' cache
 	ctx          *Context
@@ -31,8 +32,8 @@ type mergeOp struct {
 	when             []optimizer.Expr // the conditions of the clauses
 	conds, returning memberExprs
 
-	retRows      [][]Datum // collected RETURNING rows
-	retIdx       int       // next retRows index to yield
+	retRows [][]Datum // collected RETURNING rows
+	retIdx  int       // next retRows index to yield
 }
 
 func newMergeOp(p *optimizer.Merge) *mergeOp { return &mergeOp{plan: p} }
@@ -96,7 +97,7 @@ func (mr *mergeRow) outcome(t *rowTarget, st tmResult, f tmFailure, row Row, err
 func (mr *mergeRow) returning() bool { return mr != nil && len(mr.op.plan.Returning) > 0 }
 
 func (o *mergeOp) Schema() optimizer.Schema { return o.plan.ReturningSchema }
-func (o *mergeOp) RowsAffected() int64   { return o.rowsAffected }
+func (o *mergeOp) RowsAffected() int64      { return o.rowsAffected }
 
 func (o *mergeOp) Open(ctx *Context) error {
 	if err := checkXactReadOnlyTarget(ctx, "MERGE", o.plan.Target); err != nil {
@@ -111,7 +112,8 @@ func (o *mergeOp) Close() error { return nil }
 // collectReturningRow evaluates the RETURNING expressions for one MERGE action.
 // oldRow is the pre-action target row (nil = NULLs for INSERT).
 // newRow is the post-action target row (nil = NULLs for DELETE).
-// The evaluation row has layout: [std || old || new || source] where std is the
+// src is the source row (nil = NULLs for WHEN NOT MATCHED BY SOURCE).
+// The evaluation row has layout: [std || old || new || src] where std is the
 // post-action row for INSERT/UPDATE and pre-action row for DELETE.
 // M0100-0007.
 func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *catalog.Table, oldRow, newRow, src Row) error {
@@ -137,8 +139,8 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *cat
 		newR = newRow
 	}
 
-	combined := make(Row, 3*n, 3*n+len(src))
-	combined = append(combined, src...)
+	combined := make(Row, 3*n+len(o.plan.Source.Output()))
+	copy(combined[3*n:], src)
 	if len(stdRow) > 0 {
 		copy(combined[0:n], stdRow)
 	}
@@ -265,6 +267,15 @@ func (o *mergeOp) next() (TupleSlot, error) {
 	return nil, EOF
 }
 
+// mergeTargetCondition is what ON asks of a target row, unless rows that do not
+// match are changed too.
+func mergeTargetCondition(p *optimizer.Merge) optimizer.Expr {
+	if p.Target.PartitionMethod == "" || slices.ContainsFunc(p.Clauses, func(c *optimizer.MergeWhenClause) bool { return !c.Matched && c.BySource }) {
+		return nil
+	}
+	return p.On
+}
+
 // merge is ExecMerge for all rows of the join.
 func (o *mergeOp) merge() error {
 	ctx, tbl := o.ctx, o.plan.Target
@@ -287,7 +298,7 @@ func (o *mergeOp) merge() error {
 	if tbl.View != nil {
 		return o.mergeView(source)
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, nil, "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), nil, "")
 	if err != nil {
 		return err
 	}
@@ -603,6 +614,9 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 			part, partErr := routeToPartition(tbl, row, im, o.ctx)
 			if partErr != nil {
 				return partErr
+			}
+			if err := o.leaves.lock(o.ctx, tbl, part); err != nil {
+				return err
 			}
 			insertTbl = part
 			insertRel = o.ctx.Catalog.RelFileNode(part)
