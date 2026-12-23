@@ -371,12 +371,7 @@ func (r *foreignRefs) collect(v reflect.Value, nested bool) (sublink bool) {
 			return false
 		case *parser.StarExpr:
 			if x.Table != "" || !nested {
-				if r.whole == nil {
-					r.whole = map[string]bool{}
-				}
-				r.whole[strings.ToLower(x.Table)] = true
-				r.seq = append(r.seq, foreignRef{strings.ToLower(x.Table), foreignRowRef})
-				r.at = append(r.at, foreignRefPos{}) // never found again
+				r.addStar(x.Table)
 			}
 			return false
 		case *parser.SelectStmt:
@@ -406,25 +401,29 @@ func (r *foreignRefs) collect(v reflect.Value, nested bool) (sublink bool) {
 	return sublink
 }
 
-func (n *foreignNeed) addStatement(s *parser.SelectStmt) {
+func (n *foreignNeed) addStatement(s *parser.SelectStmt, by *needCollector) {
 	n.rowCopies = n.rowCopies || len(s.Locking) > 0
 	above := *s
 	above.Where, above.With, above.SetOp = nil, nil, nil
 	above.FromExprs, above.From = nil, nil
 	for _, t := range s.Targets {
 		from := len(n.refs.seq)
-		n.refs.collect(reflect.ValueOf(t), false)
+		by.collect(&n.refs, reflect.ValueOf(t.Expr))
 		if _, ok := t.Expr.(*parser.StarExpr); ok && len(n.refs.seq) > from {
 			n.refs.seq[from].col = "*"
 		}
 	}
 	above.Targets = nil
-	n.refs.collect(reflect.ValueOf(above), false)
-	n.addQual(s.Where)
+	// The name of an output column stands for what the select list has there
+	// (findTargetlistEntrySQL92).
+	above.OrderBy = slices.DeleteFunc(slices.Clone(s.OrderBy), func(o parser.SortBy) bool { return namesOutput(o.Expr, s.Targets) })
+	above.DistinctOn = slices.DeleteFunc(slices.Clone(s.DistinctOn), func(e parser.Expr) bool { return namesOutput(e, s.Targets) })
+	by.collect(&n.refs, reflect.ValueOf(above))
+	n.addQual(s.Where, by)
 	item := func(rv parser.RangeVar) {
 		// Only a LATERAL item reads its neighbours. A function is one always.
 		if rv.Subquery == nil || rv.Lateral {
-			n.refs.collect(reflect.ValueOf(rv), true)
+			by.collect(&n.refs, reflect.ValueOf(rv))
 		}
 	}
 	for _, rv := range s.From {
@@ -440,22 +439,22 @@ func (n *foreignNeed) addStatement(s *parser.SelectStmt) {
 			for _, u := range j.Using {
 				n.refs.add("", u)
 			}
-			n.addQual(j.On)
+			n.addQual(j.On, by)
 		}
 	}
 }
 
-func (n *foreignNeed) addQual(e parser.Expr) {
+func (n *foreignNeed) addQual(e parser.Expr, by *needCollector) {
 	if e == nil {
 		return
 	}
 	if b, ok := e.(*parser.BinaryOp); ok && b.Op == parser.OpAnd {
-		n.addQual(b.Left)
-		n.addQual(b.Right)
+		n.addQual(b.Left, by)
+		n.addQual(b.Right, by)
 		return
 	}
 	c := foreignConjunct{pos: e.Pos()}
-	c.sublink = c.refs.collect(reflect.ValueOf(e), false)
+	c.sublink = by.collect(&c.refs, reflect.ValueOf(e))
 	c.nrefs = c.refs.n
 	for i := range n.conjuncts {
 		o := &n.conjuncts[i]
@@ -534,8 +533,9 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	if alias == "" {
 		alias = strings.ToLower(scan.Table.Name)
 	}
+	key := scan.needKey
 	mine := func(qual string) bool {
-		return qual == "" || qual == alias || scan.member
+		return qual == "" || qual == alias || qual == key || scan.member
 	}
 	reads := func(r *foreignRefs, i int) bool {
 		for q := range r.cols[strings.ToLower(scan.schema[i].Name)] {
@@ -611,7 +611,7 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 	var own []*ForeignScan
 	for _, l := range leaves {
 		if l.need == nil {
-			l.need = need
+			l.setNeed(need)
 			own = append(own, l)
 		}
 	}
@@ -646,11 +646,11 @@ func foreignLeavesOf(from Node) []*ForeignScan {
 
 func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 	need := &foreignNeed{}
-	need.addStatement(s)
+	need.addStatement(s, &needCollector{ctx: ctx})
 	for _, r := range ctx.pulledDerived {
 		body := *r.body
 		body.Targets = nil
-		need.addStatement(&body)
+		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
 	}
 	need.resolvePulled(ctx.pulledDerived)
 	if st := planStateOf(ctx.cat); st != nil && len(st.lock.clauses) > 0 {

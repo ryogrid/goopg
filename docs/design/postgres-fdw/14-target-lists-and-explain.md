@@ -224,7 +224,19 @@ FROM fa t1 JOIN (SELECT id FROM fa WHERE y='a') s ON ... JOIN (SELECT id y FROM 
                                                                                  -- goopg: r1.id, r6.id, r7.id, r1.y, r7.y
 ```
 
-### Change
+### Done (P18-4), smaller than planned
+
+`foreignNeed` stays, because its conjuncts are matched by position with the clauses that the wrapper takes, and that works. What was wrong
+is how it was filled: by name. `optimizer/levelneeds.go` (`needCollector`) resolves each reference in the scope it was written in and enters
+the relation number and column. References of a subquery's own level are left out; what it reads of this level counts. A pulled-up
+subquery keeps its scope (`pulledDerivedRel.scope`) for its WHERE and ON. A scan notes its relation number when the needs are
+collected (`needKey`), since a sublink that becomes a join gets new numbers. The columns that a planned sublink reads
+are found one by one too (`AddColumns`). Names remain only for what does not resolve as a column. The first statement above now fetches `r1.id, r4.id`.
+
+Still all columns: the common columns' relations of a NATURAL join, partitions under a column alias list, sources of UPDATE, DELETE and MERGE (row marks). Not
+done of the plan below: the `attrs` order with RTIDs and clause sets, which P18-6 and P18-8 need, and `narrowcostinputs.go`.
+
+### Plan
 
 One structure per query level, filled from **resolved** expressions, `optimizer/levelneeds.go`:
 
@@ -398,7 +410,7 @@ UPDATE/DELETE and RETURNING 44, whole row 20, source of INSERT 19, order or name
 | P18-1 | Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3) | — | M | `optimizer/planner.go`, new `evalplace.go`, `sort_input_target.go`, `executor/operators.go` (`sortOp`), `operators_project_set.go` | `eval_place_test.go`, timing, plan captures. Corrects results; part of `output` |
 | P18-2 | Proof of uniqueness: immediate, family, inheritance (§5.1) | — | S | `createplannl.go`, `joinkeyproof.go`, `remove_useless_joins.go`, `reduce_unique_semijoins.go`, `joinrelsize.go`, `hashjoin_innerunique.go` | the queries of §5, 2400 for `ou JOIN du`; TPC plans unchanged. Corrects results |
 | P18-3 | Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5) | P18-2 | M | `joinpaths*.go`, `createplan*.go`, `plan.go`, `operators_join_agg.go`, `join_nl_stream.go`, `operators_nljoin.go`, merge stream | join tests with each method; `unique` (14) |
-| P18-4 | `levelNeeds` from resolved expressions; `foreignNeed` replaced (§6) | — | L | new `levelneeds.go`, `foreignsearch.go`, `foreignjoin.go`, `foreignmodify.go`, resolver | `columns`, `rowmark`; join "all columns of a subquery are fetched"; modify and dmljoin "a subquery in RETURNING ..."; "only the columns of a subquery's table ..." |
+| P18-4 (done, see §6 for what is left to P18-6 and P18-8) | `foreignNeed` filled from resolved references (§6) | — | L | new `levelneeds.go`, `foreignsearch.go`, `foreignjoin.go`, `foreignmodify.go`, resolver | `columns`, `rowmark`; join "all columns of a subquery are fetched"; modify and dmljoin "a subquery in RETURNING ..."; "only the columns of a subquery's table ..." |
 | P18-5 | Unused outputs of subqueries and inlined CTEs (§4) | P18-4 | M | `planner.go`, `derivedpullup.go`, `with.go` | `eval_place_test.go`; plan captures reviewed |
 | P18-6 | `PlanTargets`, Hash Output, joins, sorts, scans (§7) | P18-1, P18-4 | L | new `targetlist.go`, `lockedoutput.go` (removed), `operators_explain.go`, `explain_foreign.go` | `output` of SELECT, `epq`; regress A/B |
 | P18-7a | Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9) | P18-6 | L | `operators_explain.go`, `explain_*.go` | `output` of INSERT (19); modify "EXPLAIN writes INSERT, Result ..."; partition "EXPLAIN has other properties ..." |

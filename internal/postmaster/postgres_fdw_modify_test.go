@@ -41,10 +41,6 @@ var fdwModifyDiffers = differs(map[string][]string{
 	"the columns of a row are fetched, not the row": {
 		`UPDATE other.t2 SET c = o.c + localf(1) FROM public.t2 o WHERE t2.a = 300 AND o.a = t2.a RETURNING t2.c`,
 	},
-	"a subquery in RETURNING makes all columns come back": {
-		`INSERT INTO t2 VALUES (302, 'x', 1) RETURNING a, (SELECT count(*) FROM loc WHERE loc.a < t2.c + 2)`,
-		`DELETE FROM t2 WHERE a = 302 RETURNING a, (SELECT max(b) FROM loc WHERE loc.a = t2.c)`,
-	},
 	"extra_float_digits has no effect on a column, of local tables too": {
 		`UPDATE types SET dd = '29.02.2020', f8 = 1.0 / 3 WHERE id = 1 RETURNING dd, f8`,
 	},

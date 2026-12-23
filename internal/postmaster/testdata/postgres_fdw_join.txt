@@ -829,3 +829,77 @@ SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id AND 1 / (x.id - y.id) > 0
   s1: DECLARE c1 CURSOR FOR SELECT r1.id FROM (public.t1 r1 INNER JOIN public.t2 r2 ON ((((1 / (r1.id - r2.id)) > 0)) AND ((r1.id = r2.id))))
   s1: FETCH 100 FROM c1
   s1: ABORT TRANSACTION
+# columns by relation, not by name
+SELECT x.id, y.id FROM t1 x JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id
+  = 2|2
+  = 4|4
+  = 8|8
+  = 10|10
+  = 12|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r4.id FROM (public.t1 r1 INNER JOIN public.t2 r4 ON (((r1.id = r4.id)) AND ((r4.a < 3))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, s.id, u.a FROM t1 x JOIN (SELECT id FROM t2 WHERE a > 0) s ON x.id = s.id JOIN (SELECT id AS a FROM t3 WHERE d > 'd') u ON u.a = s.id
+  = 2|2|2
+  = 4|4|4
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r6.id, r7.id FROM ((public.t1 r1 INNER JOIN public.t2 r6 ON (((r1.id = r6.id)) AND ((r6.a > 0)))) INNER JOIN public.t3 r7 ON (((r1.id = r7.id)) AND ((r7.d > 'd'))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM loc a WHERE b = 'l' || y.w)
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.w FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, (SELECT max(b) FROM loc WHERE a = x.a) FROM t1 x JOIN t2 y ON x.id = y.id
+  = 2|two
+  = 4|NULL
+  = 6|one
+  = 8|NULL
+  = 10|NULL
+  = 12|two
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r1.a FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT s.a, s.k FROM (SELECT x.id AS a, y.w AS k FROM t1 x JOIN t2 y ON x.id = y.a WHERE x.b <> y.c) s WHERE s.k > 1
+  = 1|5
+  = 2|2
+  = 2|6
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r2.id, r3.w FROM (public.t1 r2 INNER JOIN public.t2 r3 ON (((r2.b <> r3.c)) AND ((r2.id = r3.a)) AND ((r3.w > 1))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, z.d FROM t1 x JOIN t3 z ON x.id = z.id JOIN LATERAL (SELECT c, a FROM t2 WHERE t2.id = x.a) y ON y.a = z.a ORDER BY z.a
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.d, r2.a FROM ((public.t1 r1 INNER JOIN public.t3 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t2 r6 ON (((r1.a = r6.id)) AND ((r2.a = r6.a))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT s.id FROM (SELECT q.id, q.a FROM (SELECT y.id, y.a FROM t2 y JOIN t3 z ON y.w = z.id WHERE y.c <> z.d OR z.a = y.a) q WHERE q.a > 0) s JOIN t1 x ON x.id = s.id
+  = 2
+  = 4
+  = 10
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r5.id FROM ((public.t2 r5 INNER JOIN public.t3 r6 ON ((((r5.c <> r6.d) OR (r6.a = r5.a))) AND ((r5.w = r6.id)) AND ((r5.a > 0)))) INNER JOIN public.t1 r2 ON (((r5.id = r2.id))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a
+  = 2|2
+  = 4|4
+  = 6|6
+  = 8|8
+  = 10|10
+  = 12|12
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r2.id, r1.id FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) ORDER BY r1.id ASC NULLS LAST
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION

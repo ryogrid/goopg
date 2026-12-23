@@ -45,6 +45,9 @@ type aggWalker struct {
 	call   func(e parser.Expr) error
 	column func(*parser.ColumnRef)
 	rel    func(parser.RangeVar)
+	// enterQuery is called for each subquery, bareStar for a `*` in a select list
+	// or a call.
+	enterQuery, bareStar func()
 }
 
 func isAggCall(e parser.Expr, cat catalog.Catalog) bool {
@@ -95,6 +98,8 @@ func (w *aggWalker) walk(v reflect.Value) error {
 		case *parser.StarExpr:
 			if w.column != nil && x.Table != "" {
 				w.column(&parser.ColumnRef{Schema: x.Schema, Table: x.Table, Column: "*"})
+			} else if w.bareStar != nil && x.Table == "" {
+				w.bareStar()
 			}
 			return nil
 		case *parser.SelectStmt:
@@ -169,6 +174,9 @@ const aggInFrom = "FROM clause of their own query level"
 func (w *aggWalker) query(s *parser.SelectStmt) error {
 	if s == nil {
 		return nil
+	}
+	if w.enterQuery != nil {
+		w.enterQuery()
 	}
 	sc := &aggScope{stmt: s}
 	w.scopes = append(w.scopes, sc)

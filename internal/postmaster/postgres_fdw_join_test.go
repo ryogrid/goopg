@@ -64,8 +64,11 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT l.a FROM loc l WHERE l.a = 9 OR NOT EXISTS (SELECT 1 FROM t1 x LEFT JOIN t2 y ON x.id <> y.a AND y.w > (SELECT min(a) FROM loc) WHERE l.a + x.id < 0)`,
 		`SELECT l.a, s.n FROM loc l CROSS JOIN LATERAL (SELECT x.id AS n FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = l.a OFFSET 0) s`,
 	},
-	"the columns are in another order": {
-		`\plan SELECT w1.c, z.d FROM w1 JOIN t3 z ON w1.id = z.id`, `SELECT w1.c, z.d FROM w1 JOIN t3 z ON w1.id = z.id`,
+	"the join is ordered by the other side of the equality": {
+		`SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a`,
+	},
+	"a LATERAL subquery that reads two tables of a join is not joined on the server": {
+		`SELECT x.id, z.d FROM t1 x JOIN t3 z ON x.id = z.id JOIN LATERAL (SELECT c, a FROM t2 WHERE t2.id = x.a) y ON y.a = z.a ORDER BY z.a`,
 	},
 })
 
