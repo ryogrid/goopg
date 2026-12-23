@@ -5357,6 +5357,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		if gs, ok := node.(*GenerateSeries); ok && gs.RTID == 0 {
 			gs.RTID = rtid
 		}
+		if us, ok := node.(*UserSrfScan); ok && us.RTID == 0 {
+			us.RTID = rtid
+		}
 		return node, b, nil
 	}
 	// CTE substitution (M0016-0002): an unschemed name takes the
@@ -7793,17 +7796,22 @@ func exprOutputName(e parser.Expr) string {
 func wrapOrdinality(node Node, b rangeBinding, rv parser.RangeVar, sourceIdx int16) (Node, rangeBinding) {
 	ordColName := "ordinality"
 	// If column aliases were provided, the last one names the ordinality column.
-	// The preceding ones were already applied when planning the child node.
-	if len(rv.Columns) > 0 {
-		ordColName = rv.Columns[len(rv.Columns)-1]
-	}
+	// The preceding ones were already applied when planning the child node. With
+	// fewer aliases than the child has columns, the last is one of the child's.
 	childSchema := node.Output()
+	childCols := b.table.Columns
+	if n := len(rv.Columns); n > len(childCols) {
+		ordColName = rv.Columns[n-1]
+	} else if n > 0 {
+		childSchema, childCols = slices.Clone(childSchema), slices.Clone(childCols)
+		childSchema[n-1].Name, childCols[n-1].Name = rv.Columns[n-1], rv.Columns[n-1]
+	}
 	ordCol := SchemaColumn{Name: ordColName, Type: catalog.Type{Name: "int8"}, SourceTableIdx: sourceIdx}
 	newSchema := append(append(Schema(nil), childSchema...), ordCol)
 	wrapped := &OrdinalityWrap{pos: node.Pos(), Child: node, OrdColName: ordColName, schema: newSchema}
 	// Also extend the binding table columns
-	newCols := append(append([]catalog.Column(nil), b.table.Columns...), catalog.Column{
-		Name: ordColName, Type: catalog.Type{Name: "int8"}, Ordinal: len(b.table.Columns),
+	newCols := append(append([]catalog.Column(nil), childCols...), catalog.Column{
+		Name: ordColName, Type: catalog.Type{Name: "int8"}, Ordinal: len(childCols),
 	})
 	newTbl := &catalog.Table{Name: b.table.Name, Columns: newCols, Virtual: b.table.Virtual}
 	return wrapped, rangeBinding{table: newTbl, alias: b.alias, offset: b.offset, sourceIdx: b.sourceIdx}
@@ -7834,6 +7842,9 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	// ROWS FROM(func1, func2, ...) [WITH ORDINALITY]
 	if len(tf.RowsFuncs) > 0 {
 		return planRowsFrom(rv, cat, sourceIdx, lateralCtx)
+	}
+	if analyzer.IsRecordFunction(tf.Name) {
+		return planJSONRecord(rv, cat, sourceIdx, lateralCtx)
 	}
 	if strings.EqualFold(tf.Name, "pg_input_error_info") {
 		return planPgInputErrorInfo(rv, sourceIdx)
@@ -8041,6 +8052,9 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 					userSrfColAliases = userSrfColAliases[:len(userSrfColAliases)-1]
 				}
 				cols := userRoutineColumnSchema(cat, r, alias, userSrfColAliases)
+				if len(tf.ColDefs) > 0 {
+					return planRecordRoutine(rv, cat, r, resolvedArgs, sourceIdx)
+				}
 				tbl := &catalog.Table{Name: alias, Columns: cols}
 				var schema Schema
 				for _, c := range cols {
@@ -8069,6 +8083,9 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 				}
 				return node, b, nil
 			}
+		}
+		if !catalog.IsBuiltinProcName(tf.Name) {
+			return nil, rangeBinding{}, undefinedFunction(tf.Pos(), tf.Name, argumentTypeNames(tf.Args, lateralCtx, cat))
 		}
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "0A000",
 			Message: fmt.Sprintf("table-valued function %q not supported", tf.Name)}
@@ -8154,6 +8171,9 @@ func planRowsFrom(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 		}
 		call := *tf
 		call.Name, call.Args, call.RowsFuncs, call.WithOrdinality = entry.Name, entry.Args, nil, false
+		if len(entry.ColDefs) > 0 {
+			call.ColDefs = entry.ColDefs
+		}
 		item.TableFunc = &call
 		node, b, err := planTableFuncRangeVar(item, cat, sourceIdx, lateralCtx)
 		if err != nil {

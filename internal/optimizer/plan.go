@@ -2721,7 +2721,14 @@ type GenerateSeries struct {
 
 // UserSrfScan executes a user-defined SETOF SQL/plpgsql function in the FROM
 // clause and emits each returned value as one output row. M0097-0153.
+//
+// RecordColumns are the columns of a function that returns record, from the
+// column definition list. Such a function need not return a set; json_to_record
+// and the like have a routine without a body.
 type UserSrfScan struct {
+	RecordColumns []catalog.Column
+	RTID          int32 // as in GenerateSeries
+
 	pos     int
 	Routine *catalog.Routine
 	Args    []Expr

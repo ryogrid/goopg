@@ -203,6 +203,8 @@ type plpgsqlFrame struct {
 	// returnNextRows accumulates values from RETURN NEXT for SETOF
 	// functions. M0097-0073.
 	returnNextRows []Datum
+	// record takes the rows of a function that returns record.
+	record *recordResult
 	// compositeVarFields maps lower-case variable name → ordered field list
 	// for variables declared as composite types.  Populated at DECLARE time
 	// (and for function arguments) so that field access / assignment works
@@ -350,7 +352,7 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 				connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 				parts[i] = regclassOIDToName(ctx, connDBOid, uint32(d.Int))
 			} else {
-				parts[i] = d.Format()
+				parts[i] = recordFieldText(d)
 			}
 		}
 		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: sc.Type.Name}
@@ -977,16 +979,23 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			}
 			// Several output parameters make the result a record of the final
 			// row's columns (M0146-0165).
-			if routineOutParamCount(r) > 1 {
+			if routineOutParamCount(r) > 1 || makesRecord(ctx, r, op.Schema()) {
 				out = NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)))
 			} else if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(row) > 1 {
 				out = NewStringDatum(rowToCompositeText(ctx, cols, row))
 			}
-			if _, nextErr2 := op.Next(); nextErr2 != EOF {
-				if nextErr2 != nil {
-					return Datum{}, wrapSQLFunctionContext(nextErr2, r.Name, stmtNum)
+			// The first row is the result. Only a data-modifying statement runs
+			// to its end (postquel_getnext).
+			if _, ok := stmt.(*parser.SelectStmt); !ok {
+				for {
+					_, err := op.Next()
+					if err == EOF {
+						break
+					}
+					if err != nil {
+						return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+					}
 				}
-				return Datum{}, &ExecError{Code: "21000", Pos: pos, Message: fmt.Sprintf("SQL function %s returned more than one row", r.QualifiedName())}
 			}
 		}
 		if ctx != nil {
@@ -1118,6 +1127,10 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos int) ([]Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
+	rec := ctx.takeRecordResult()
+	if r.Strict && anyNull(args) {
+		return nil, nil
+	}
 	inTypes, inNames := routineInputParams(r)
 	restore, cerr := enterRoutineConfig(r, ctx, pos)
 	if cerr != nil {
@@ -1166,6 +1179,11 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		node, err := planNested(child, stmt)
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+		}
+		if rec != nil && i == len(stmts)-1 {
+			if err := rec.checkQuery(child, node.Output()); err != nil {
+				return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+			}
 		}
 		op, err := buildStatementScoped(node)
 		if err != nil {
@@ -1221,13 +1239,25 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				out = append(out, NullDatum)
 				continue
 			}
+			if rec != nil {
+				if err := rec.addQueryRow(row); err != nil {
+					if rec.single {
+						return nil, err // of the caller: the function has given its record
+					}
+					return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+				}
+				if _, ok := stmt.(*parser.SelectStmt); ok && !r.ReturnsSet {
+					break // the first row is the result
+				}
+				continue
+			}
 			if compositeCols != nil && len(row) > 1 {
 				out = append(out, NewStringDatum(rowToCompositeText(ctx, compositeCols, row)))
 				continue
 			}
 			// Several output parameters (OUT, INOUT or RETURNS TABLE columns):
 			// each row is a record of them (M0146-0165).
-			if nOut > 1 {
+			if nOut > 1 || makesRecord(ctx, r, op.Schema()) {
 				out = append(out, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
 				continue
 			}
@@ -1338,6 +1368,7 @@ func plpgsqlOutParamResult(ctx *Context, r *catalog.Routine, frame *plpgsqlFrame
 func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos int) ([]Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
+	rec := ctx.takeRecordResult()
 	inTypes, inNames := routineInputParams(r)
 	ctx.loadPLpgSQL()
 	// STRICT: if any argument is NULL, return empty set without executing the body.
@@ -1367,6 +1398,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	child.Params = make([]Datum, len(args))
 	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
+	frame.record = rec
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
@@ -1660,6 +1692,7 @@ func hasPolymorphicArgType(argTypes []catalog.Type) bool {
 func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
+	rec := ctx.takeRecordResult()
 	inTypes, inNames := routineInputParams(r)
 	if strings.ToLower(r.Language) != "plpgsql" {
 		return Datum{}, &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("function language %q is not executable in v0", r.Language)}
@@ -1689,6 +1722,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	child.Params = make([]Datum, len(args))
 	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
+	frame.record = rec
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
@@ -2180,7 +2214,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if !r.IsProcedure && routineHasOutParams(r) {
 				return plpgsqlOutParamResult(ctx, r, frame), flowReturn, nil
 			}
-			if !strings.EqualFold(r.ReturnType.Name, "void") {
+			if !r.ReturnsSet && !strings.EqualFold(r.ReturnType.Name, "void") {
 				return Datum{}, flowNone, &ExecError{
 					Code:    "42601",
 					Pos:     s.Pos(),
@@ -2218,6 +2252,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if frame.trig != nil {
 			return v, flowReturn, nil
 		}
+		if frame.record != nil && !r.ReturnsSet {
+			return NullDatum, flowReturn, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
+		}
 		v, err = plpgsqlAssignCoerce(v, r.ReturnType, s.Pos(), "RETURN", ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
@@ -2238,6 +2275,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		v, err := evalPLpgSQLExpr(s.Expr, frame, ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
+		}
+		if frame.record != nil {
+			return Datum{}, flowNone, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "wrong record type supplied in RETURN NEXT")
 		}
 		frame.returnNextRows = append(frame.returnNextRows, v)
 		return Datum{}, flowNone, nil
@@ -2266,6 +2306,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if perr != nil {
 			return Datum{}, flowNone, perr
 		}
+		if frame.record != nil {
+			if perr := frame.record.checkRow(ctx, columnsOfSchema(plan.Output()), "structure of query does not match function result type"); perr != nil {
+				return Datum{}, flowNone, perr
+			}
+		}
 		op, perr := buildStatementScoped(plan)
 		if perr != nil {
 			return Datum{}, flowNone, perr
@@ -2287,6 +2332,13 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				continue
 			}
 			row := slot.Row()
+			if frame.record != nil {
+				if rerr := frame.record.addRow(row); rerr != nil {
+					op.Close()
+					return Datum{}, flowNone, rerr
+				}
+				continue
+			}
 			if len(row) == 1 {
 				frame.returnNextRows = append(frame.returnNextRows, row[0].MaterializeArena())
 			} else if len(row) > 1 {
@@ -3220,8 +3272,8 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if val.IsNull() {
 								return &optimizer.NullConst{}, nil
 							}
-							fieldVal := extractCompositeField(val.StringValue(), i)
-							if fieldVal == "" {
+							fieldVal, ok := extractCompositeField(val.StringValue(), i)
+							if !ok {
 								return &optimizer.NullConst{}, nil
 							}
 							if n, err2 := strconv.ParseInt(fieldVal, 10, 64); err2 == nil {
@@ -4726,44 +4778,24 @@ func rowToCompositeText(ctx *Context, cols []catalog.Column, row Row) string {
 // composite literal like "(1,2,3)". Returns "" for NULL / missing fields.
 // This implementation handles simple (non-quoted) scalar fields that arise
 // from bigint / integer composite types (avg_state etc.).
-func extractCompositeField(s string, idx int) string {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "(") || !strings.HasSuffix(s, ")") {
-		return ""
+func extractCompositeField(s string, idx int) (string, bool) {
+	fields, nulls, err := parseRecordText(s)
+	if err != nil || idx >= len(fields) || nulls[idx] {
+		return "", false
 	}
-	inner := s[1 : len(s)-1]
-	parts := strings.Split(inner, ",")
-	if idx >= len(parts) {
-		return ""
-	}
-	return strings.TrimSpace(parts[idx])
+	return fields[idx], true
 }
 
 // updateCompositeField returns a new composite literal Datum where the field
 // at fieldIdx (0-based) has been replaced by newVal.  If current is NULL the
 // other fields are initialised to empty (NULL).
 func updateCompositeField(current Datum, fieldIdx, nFields int, newVal Datum) Datum {
-	var parts []string
-	if current.IsNull() {
-		parts = make([]string, nFields)
-	} else {
-		s := strings.TrimSpace(current.StringValue())
-		if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-			inner := s[1 : len(s)-1]
-			parts = strings.Split(inner, ",")
-		} else {
-			parts = make([]string, nFields)
-		}
+	row := make(Row, nFields)
+	if !current.IsNull() {
+		copy(row, decomposeCompositeText(current.StringValue(), nFields))
 	}
-	for len(parts) < nFields {
-		parts = append(parts, "")
-	}
-	if newVal.IsNull() {
-		parts[fieldIdx] = ""
-	} else {
-		parts[fieldIdx] = newVal.Format()
-	}
-	return NewStringDatum("(" + strings.Join(parts, ",") + ")")
+	row[fieldIdx] = newVal
+	return NewStringDatum(recordText(row))
 }
 
 // skipSQLSpace returns the index of the first non-whitespace byte of s at or

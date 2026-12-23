@@ -304,6 +304,7 @@ func EstimateRows(n Node) int64 {
 		if x.Routine != nil && x.Routine.ReturnsSet {
 			return int64(routineProRows(x.Routine))
 		}
+		return 1
 	case *FromUnnest:
 		// string_to_table has no support function: set_function_size_estimates
 		// takes its prorows, 1000 (M0149-0001h1a78f). A plain unnest keeps

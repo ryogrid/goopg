@@ -72,6 +72,10 @@ type Context struct {
 	// M0134-0131 (infinite_recurse.sql).
 	RoutineDepth int
 
+	// recordResult is set for the call of a function that returns record. The
+	// function takes it and puts its rows there.
+	recordResult *recordResult
+
 	// Mctx is the statement-level memory context (M0107-0001).
 	// Operators acquire child ExprContexts from it for per-row
 	// scratch; nil disables mctx-backed arena Datums (tests that

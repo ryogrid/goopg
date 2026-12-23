@@ -801,13 +801,33 @@ type TableFuncRef struct {
 	Args           []Expr
 	WithOrdinality bool            // WITH ORDINALITY appends a bigint ordinal column
 	RowsFuncs      []RowsFromEntry // non-nil when ROWS FROM(...) syntax was used
+	// ColDefs is the column definition list written behind the alias of the item.
+	ColDefs []ColumnDefinition `dump:"omitempty"`
 }
 
 // RowsFromEntry is one function call in a ROWS FROM(...) list.
 type RowsFromEntry struct {
-	Name string
-	Args []Expr
+	pos     int
+	Name    string
+	Args    []Expr
+	ColDefs []ColumnDefinition `dump:"omitempty"`
 }
+
+func (r RowsFromEntry) Pos() int { return r.pos }
+
+// ColumnDefinition is one column of the list that says what a function
+// returning record returns: a TableFuncElement of gram.y.
+type ColumnDefinition struct {
+	pos       int
+	Name      string
+	Type      ColumnType
+	SetOf     bool
+	Collation *ObjectName `dump:"omitempty"`
+	collPos   int
+}
+
+func (d ColumnDefinition) Pos() int          { return d.pos }
+func (d ColumnDefinition) CollationPos() int { return d.collPos }
 
 func (r TableFuncRef) Pos() int { return r.pos }
 

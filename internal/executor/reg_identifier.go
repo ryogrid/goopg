@@ -1060,6 +1060,7 @@ func init() {
 	// (the cast itself resolves them).
 	// Array spellings check their element type; float and dec are the SQL
 	// aliases gram.y rewrites. M0149-0001h1a85a.
+	analyzer.ResolveColumnDefinition = resolveColumnDefinition
 	analyzer.TypeNameExists = func(cat catalog.Catalog, schema, name string) bool {
 		for strings.HasSuffix(name, "[]") {
 			name = strings.TrimSuffix(name, "[]")

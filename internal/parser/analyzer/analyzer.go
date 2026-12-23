@@ -2695,21 +2695,26 @@ func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error
 // functions fall back to a single column named after the alias (the
 // pre-M0103-0008 behaviour, sufficient for generate_series).
 //
-// WITH ORDINALITY appends a trailing int8 column, named from the last
-// explicit column alias when given (else "ordinality") — mirrors
-// wrapOrdinality (internal/planner/planner.go). The trailing alias is
-// stripped before dispatch so per-function cases below see only the
-// base-column aliases, same as the planner's colAliases[:len-1] slices.
+// WITH ORDINALITY appends an int8 column, named by the alias behind those of the
+// function's columns, else "ordinality".
 func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
-	ordColName := "ordinality"
-	if tf.WithOrdinality && len(colAliases) > 0 {
-		ordColName = colAliases[len(colAliases)-1]
-		colAliases = colAliases[:len(colAliases)-1]
+	if len(tf.ColDefs) > 0 {
+		cols, _ := DefinedColumns(cat, tf.ColDefs)
+		return cols
+	}
+	if tf.WithOrdinality {
+		fn := *tf
+		fn.WithOrdinality = false
+		cols, name := tableFuncColumns(cat, &fn, alias, colAliases), "ordinality"
+		if len(colAliases) > len(cols) {
+			name = colAliases[len(cols)]
+		}
+		return append(cols, catalog.Column{Name: name, Type: catalog.Type{Name: "int8"}, Ordinal: len(cols)})
 	}
 	var cols []catalog.Column
 	if len(tf.RowsFuncs) > 0 {
 		for _, f := range tf.RowsFuncs {
-			for _, c := range tableFuncColumns(cat, &parser.TableFuncRef{Name: f.Name, Args: f.Args}, f.Name, nil) {
+			for _, c := range tableFuncColumns(cat, &parser.TableFuncRef{Name: f.Name, Args: f.Args, ColDefs: f.ColDefs}, f.Name, nil) {
 				if c.Ordinal = len(cols); c.Ordinal < len(colAliases) {
 					c.Name = colAliases[c.Ordinal]
 				}
@@ -2723,9 +2728,6 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 	// as the planner's binding has them (M0146-0165).
 	if uc := userFuncColumns(cat, tf, alias, colAliases); uc != nil {
 		cols = uc
-	}
-	if tf.WithOrdinality {
-		cols = append(cols, catalog.Column{Name: ordColName, Type: catalog.Type{Name: "int8"}, Ordinal: len(cols)})
 	}
 	return cols
 }

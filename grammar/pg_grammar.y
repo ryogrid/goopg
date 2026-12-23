@@ -82,6 +82,9 @@
 %type <node>	func_table_expr
 %type <rfes>	row_from_list
 %type <rfe>	row_from_entry_one
+%type <node>	opt_func_alias
+%type <cdef>	column_definition
+%type <cdefs>	column_definitions
 
 %type <strs>	pk_cols uq_cols col_alias_list cte_col_list opt_name_list_p
 %type <onames>	drop_name_list
@@ -1890,44 +1893,8 @@ base_table_ref:
 				$$ = derivedRangeVar(yylex.(*lexerState), pos, sub, alias, cols, lateral)
 			}
 
-	| func_table_expr opt_derived_alias
-			{
-				lateral := false
-				alias := ""
-				var cols []string
-				if da, ok := $2.(*derivedAlias); ok && da != nil {
-					alias, cols = da.alias, da.cols
-					lateral = da.lateral
-				}
-				ft, _ := $1.(*funcTable)
-				if ft == nil {
-					ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
-				}
-				rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", alias)
-				rv.TableFunc = ft.ref
-				rv.Lateral = lateral
-				rv.Columns = cols
-				$$ = rv
-			}
-	| LATERAL_P func_table_expr opt_derived_alias
-			{
-				lateral := false
-				alias := ""
-				var cols []string
-				if da, ok := $3.(*derivedAlias); ok && da != nil {
-					alias, cols = da.alias, da.cols
-					lateral = da.lateral
-				}
-				ft, _ := $2.(*funcTable)
-				if ft == nil {
-					ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
-				}
-				rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", alias)
-				rv.TableFunc = ft.ref
-				rv.Lateral = lateral
-				rv.Columns = cols
-				$$ = rv
-			}
+	| func_table_expr opt_func_alias            { $$ = funcRangeVar($1, $2) }
+	| LATERAL_P func_table_expr opt_func_alias  { $$ = funcRangeVar($2, $3) }
 
 /* func_table_expr — gram.y func_table :13930ish subset: name(args)
    [WITH ORDINALITY] and ROWS FROM(name(args), ...) [WITH ORDINALITY].
@@ -1971,7 +1938,11 @@ row_from_list:
 row_from_entry_one:
 		qualified_name '(' opt_func_arg_list ')'
 			{
-				$$ = RowsFromEntry{Name: rowsFromName($1.parts), Args: $3}
+				$$ = RowsFromEntry{pos: $1.pos, Name: rowsFromName($1.parts), Args: $3}
+			}
+	| qualified_name '(' opt_func_arg_list ')' AS '(' column_definitions ')'
+			{
+				$$ = RowsFromEntry{pos: $1.pos, Name: rowsFromName($1.parts), Args: $3, ColDefs: $7}
 			}
 
 opt_func_arg_list:
@@ -2026,9 +1997,32 @@ opt_derived_alias:
 			{
 				$$ = &derivedAlias{alias: $1, cols: $3}
 			}
-	| IDENT '(' col_alias_list ')'
+
+/* opt_func_alias — gram.y func_alias_clause, column_definitions is its
+   TableFuncElementList. */
+opt_func_alias:
+		opt_derived_alias                          { $$ = $1 }
+	| AS '(' column_definitions ')'            { $$ = &derivedAlias{defs: $3} }
+	| AS ColId '(' column_definitions ')'      { $$ = &derivedAlias{alias: $2, defs: $4} }
+	| ColId '(' column_definitions ')'         { $$ = &derivedAlias{alias: $1, defs: $3} }
+
+column_definitions:
+		column_definition                          { $$ = []ColumnDefinition{$1} }
+	| column_definitions ',' column_definition { $$ = append($1, $3) }
+
+column_definition:
+		ColId col_type_name
+			{ $$ = columnDefinition(yylex, $<p>1, $1, $2, $<p>2) }
+	| ColId SETOF col_type_name
 			{
-				$$ = &derivedAlias{alias: $1, cols: $3}
+				$$ = columnDefinition(yylex, $<p>1, $1, $3, $<p>3)
+				$$.SetOf = true
+			}
+	| column_definition COLLATE qualified_name
+			{
+				name := objectNameFromQn($3)
+				$$ = $1
+				$$.Collation, $$.collPos = &name, $<p>2
 			}
 
 opt_alias_ident:

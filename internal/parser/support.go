@@ -242,7 +242,34 @@ const (
 type derivedAlias struct {
 	alias   string
 	cols    []string
+	defs    []ColumnDefinition
 	lateral bool
+}
+
+// funcRangeVar is a function in FROM with its alias.
+func funcRangeVar(fn, alias any) RangeVar {
+	ft, _ := fn.(*funcTable)
+	if ft == nil {
+		ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
+	}
+	da, _ := alias.(*derivedAlias)
+	if da == nil {
+		da = &derivedAlias{}
+	}
+	rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", da.alias)
+	rv.TableFunc = ft.ref
+	rv.TableFunc.ColDefs = da.defs
+	rv.Lateral = da.lateral
+	rv.Columns = da.cols
+	return rv
+}
+
+func columnDefinition(l yyLexer, pos int, name string, typ any, typPos int) ColumnDefinition {
+	tw, _ := typ.(*typeWithArgs)
+	if tw == nil {
+		tw = &typeWithArgs{}
+	}
+	return ColumnDefinition{pos: pos, Name: name, Type: colTypeOf(l, tw, typPos)}
 }
 
 // lerr records a mid-parse hard error (first wins), like gateSyntaxError.
