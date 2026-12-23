@@ -926,6 +926,7 @@ func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, 
 	if derr != nil {
 		return storage.ItemPointer{}, nil, false, derr
 	}
+	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return ptr, row, true, nil
 }
 
@@ -1735,6 +1736,7 @@ func (o *upsertOp) probeSpeculativeConflict(rel storage.RelFileNode, cols []cata
 				stop = true
 				return false
 			}
+			applyEnumColumns(row, o.ctx.enumColumns(cols))
 			foundPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
 			foundRow = row
 			found = true

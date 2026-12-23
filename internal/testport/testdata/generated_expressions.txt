@@ -1,0 +1,237 @@
+int | i + 1
+int | l
+int | n
+smallint | i * 5000
+bigint | i::bigint * l
+numeric | i / 3.0
+numeric(6,1) | n * 2
+numeric(3,1) | n * 100
+text | i
+text | n
+text | b
+text | i::text || '-' || t
+varchar(4) | t
+varchar(4) | v
+char(8) | t
+char(20) | v
+varchar | c
+text | c
+text | c || 'x'
+float8 | i / 2.0
+float8 | f * r
+real | f
+float8 | sqrt(abs(f))
+float8 | power(f, 2)
+numeric | round(n, 1)
+numeric | trunc(n, -1)
+int | floor(n)
+int | ceil(f)
+int | round(f)
+int | mod(i, 3)
+int | i % 3
+int | abs(i)
+int | sign(n)
+int | -i
+int | ~i
+int | i & 5
+int | i | 5
+int | i # 5
+int | i << 2
+int | i >> 1
+int | length(t)
+int | char_length(c)
+int | octet_length(t)
+int | bit_length(t)
+text | upper(t)
+text | lower(v)
+text | initcap(t)
+text | substr(t, 2, 3)
+text | substring(t from 2 for 3)
+text | substring(t from 'l+')
+text | left(t, 3)
+text | right(t, -3)
+text | lpad(t, 14, '*')
+text | rpad(v, 9)
+text | ltrim(v)
+text | rtrim(c)
+text | btrim(t, 'Hd')
+text | replace(t, 'l', 'LL')
+text | translate(t, 'lo', '01')
+text | reverse(t)
+text | repeat(v, 2)
+text | split_part(t, ' ', 2)
+text | overlay(t placing 'XX' from 2 for 3)
+int | position('o' in t)
+int | strpos(t, 'W')
+int | ascii(t)
+text | chr(abs(i) + 60)
+text | md5(t)
+text | quote_literal(t)
+text | quote_ident(t)
+text | regexp_replace(t, 'o', '0', 'g')
+text[] | regexp_split_to_array(t, ' ')
+text[] | regexp_match(t, '(l+)(o)')
+text[] | string_to_array(t, ' ')
+text | to_hex(i)
+text | encode(by, 'hex')
+bytea | decode(md5(t), 'hex')
+bytea | sha256(by)
+bytea | t::bytea
+bytea | by || '\x01'
+int | length(by)
+int | get_byte('\x0102'::bytea, 1)
+bool | i > 0
+bool | not b
+bool | b and i > 0
+bool | b or i is null
+bool | t like 'H%'
+bool | t ilike 'h%'
+bool | t ~ 'W'
+bool | t !~* 'w'
+bool | t similar to '%World'
+bool | i between 1 and 10
+bool | i in (7, 9)
+bool | i not in (7, 9)
+bool | t in ('', 'x')
+bool | i = any (array[7,8])
+bool | i <> all (ia)
+bool | i is distinct from 7
+bool | t is null
+bool | b is true
+bool | b is not false
+bool | b is unknown
+bool | i::bool
+int | b::int
+text | case when i > 0 then 'pos' when i < 0 then 'neg' else 'null' end
+text | case i when 7 then 'seven' else t end
+numeric | case when b then i else n end
+int | coalesce(i, 0)
+text | coalesce(t, v, 'none')
+int | nullif(i, 7)
+int | greatest(i, i2, 0)
+int | least(i, i2)
+numeric | greatest(i, n)
+date | d + 1
+date | d - i
+int | d - '2024-01-01'::date
+timestamp | d + iv
+timestamp | ts + interval '1 day'
+timestamp | ts
+date | ts
+date | ts::date
+time | ts
+timestamp | d
+timestamp(0) | ts
+timestamp(3) | ts
+timestamp | date_trunc('month', ts)
+int | extract(year from d)
+int | extract(epoch from ts)
+numeric | extract(epoch from ts)
+float8 | date_part('hour', ts)
+int | extract(dow from ts)
+timestamp | tz at time zone 'UTC'
+timestamptz | ts at time zone 'Asia/Tokyo'
+interval | age(ts, '2000-01-01'::timestamp)
+interval | iv * 2
+interval | iv + iv
+interval | justify_hours(iv)
+time | tm + interval '1 hour'
+bool | d > '2000-01-01'
+bool | ts between '2024-01-01' and '2025-01-01'
+bool | isfinite(d)
+text | f::text
+text | f
+text | r
+text | u
+uuid | u
+uuid | md5(t)::uuid
+int | t::int
+int | (i::text)::int
+numeric | n::text::numeric
+int | (j ->> 'a')::int
+text | j ->> 'a'
+text | j #>> '{b,2,c}'
+bool | j @> '{"a":1}'
+jsonb | j || '{"z":2}'
+jsonb | js::jsonb
+text | js ->> 'a'
+json | js -> 'b'
+int | ia[1]
+int[] | ia || 4
+int[] | ia[1:2]
+int[] | array[i, i2]
+int[] | array_append(ia, i)
+int | array_length(ia, 1)
+int | cardinality(ta)
+int | array_position(ia, 1)
+int[] | array_remove(ia, 1)
+bool | ia @> array[1]
+bool | 1 = any(ia)
+text | ta[3]
+text[] | ta || 'q'::text
+text[] | ia::text[]
+bigint[] | ia
+numeric[] | ia
+bool | ir @> 5
+int4range | int4range(i2, i)
+bigint | o::bigint
+int | bt::int
+bit(4) | ~bt
+varbit | bt || vb
+int | bit_count(bt)
+text | na
+name | t
+text | na || 'x'
+money | mo * 2
+mood | m
+bool | m > 'sad'
+mood | case when b then 'happy'::mood else m end
+posint | i
+posint | i2 + 100
+intarr | ia
+intarr | array[i, 5]
+shortt | t
+shortt | v
+num2 | n
+num2 | i / 3.0
+text | format_type(23, null)
+float8 | ln(abs(f))
+int | gcd(i, 14)
+numeric | scale(n)
+text | 'x' || i
+text | i || t
+text | t || null
+bool | (i, i2) = (7, 3)
+bool | row(i, t) is null
+bool | (i, t) is not null
+bool | starts_with(t, 'He')
+text | normalize(t)
+text | unistr('\0041') || t
+int | i / i2
+int | 10 / (i - 7)
+int | i2 * 20000
+float8 | 'NaN'::float8 + f
+int | crc32(by)
+text | t collate "C"
+bool | t < v
+bool | t collate "C" < 'a'
+text | concat(t, i)
+text | to_char(n, '999.99')
+text | i::text::varchar(1)
+text | n::numeric(10,1)
+text | t::char(3)
+text | (c::char(3)) || '|'
+int | '12'
+text | null
+int | 5
+text | array_to_string(ia, ',')
+text | array_to_string(ta, ',', '?')
+text | ir
+text | j
+timestamp | make_timestamp(2020,1,2,3,4,5.5)
+text | b::text
+"char" | t::"char"
+smallint | l
+regclass | o
+point | point(f, f)
+text | current_user

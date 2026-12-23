@@ -864,7 +864,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -1041,7 +1041,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		if i < len(r.ArgTypes) {
 			declared = normalizeCatalogType(r.ArgTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return nil, err
 		}
@@ -1145,7 +1145,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return nil, err
 		}
@@ -1364,7 +1364,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return nil, err
 		}
@@ -1686,7 +1686,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -3089,6 +3089,25 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 	return out, true
 }
 
+// enumLiteral gives a string literal the type of the enum value on the other
+// side of an operator. Left as text it would be compared by its label.
+func (f *plpgsqlFrame) enumLiteral(e, other optimizer.Expr) optimizer.Expr {
+	lit, ok := e.(*optimizer.StringConst)
+	if !ok || f == nil || f.cat == nil {
+		return e
+	}
+	t := optimizer.ExprType(other)
+	if t.IsArray || t.Name == "" || t.Name == "text" || catalog.TypeNameToOID(t.Name) != catalog.OIDText {
+		return e
+	}
+	if im, ok := underlyingInMemory(f.cat); ok {
+		if _, ok := im.LookupEnum(t.Name); ok {
+			return &optimizer.CastExpr{Operand: lit, TargetType: t.Name}
+		}
+	}
+	return e
+}
+
 func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error) {
 	switch x := e.(type) {
 	case *parser.IntegerConst:
@@ -3273,6 +3292,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
+		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
 		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so
@@ -3447,6 +3467,13 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 			(isTimeTypeName(tn) && !timeOfDay) || isIntervalTypeName(tn) {
 			return evalCast(v, typ.Name, 0, ctx)
 		}
+		if et, ok := enumInputType(ctx, typ.Name); ok {
+			order, err := enumIn(ctx, et, v.StringValue(), 0)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewEnumDatum(order, v.StringValue()), nil
+		}
 	}
 	out, err := coerceDatumToType(v, typ, pos, subject)
 	if err == nil {
@@ -3467,6 +3494,20 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 		target += "[]"
 	}
 	return evalCast(asText, target, 0, ctx)
+}
+
+// coerceArgument is coerceDatumToType for argument i of a routine; an enum's
+// label becomes the enum value.
+func coerceArgument(ctx *Context, v Datum, typ catalog.Type, pos, i int) (Datum, error) {
+	v, err := coerceDatumToType(v, typ, pos, fmt.Sprintf("argument %d", i+1))
+	if err != nil || v.Kind != KindString || typ.IsArray {
+		return v, err
+	}
+	if et, ok := enumInputType(ctx, typ.Name); ok {
+		order, err := enumIn(ctx, et, v.StringValue(), pos)
+		return NewEnumDatum(order, v.StringValue()), err
+	}
+	return v, nil
 }
 
 func coerceDatumToType(v Datum, typ catalog.Type, pos int, subject string) (Datum, error) {
@@ -3693,6 +3734,9 @@ func isIntervalTypeName(name string) bool {
 // "_old_<colname>" / "_new_<colname>" so lowerPLpgSQLExpr can resolve
 // OLD.col / NEW.col references. M0096-0012.
 func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
+	enums := ctx.enumColumns(trig.Cols)
+	applyEnumColumns(trig.OldRow, enums)
+	applyEnumColumns(trig.NewRow, enums)
 	for i, col := range trig.Cols {
 		colKey := strings.ToLower(col.Name)
 		typ := normalizeCatalogType(col.Type)
