@@ -935,11 +935,11 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		// NOT NULL constraint enforcement.
 		for i, col := range c.cols {
 			if col.NotNull && i < len(row) && row[i].IsNull() {
-				return &ExecError{
+				return (&ExecError{
 					Code:    "23502",
 					Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, c.plan.Table.Name),
 					Detail:  formatRowForDetail(c.ctx, c.cols, row),
-				}
+				}).aboutColumn(c.plan.Table, col.Name)
 			}
 		}
 

@@ -18171,7 +18171,7 @@ func (c *InMemory) allSchemasLocked(dbOid uint32) []struct {
 		out = append(out, struct {
 			name string
 			oid  uint32
-		}{tempNamespaceName(owner), oid})
+		}{TempNamespaceName(owner), oid})
 	}
 	return out
 }
@@ -18207,9 +18207,9 @@ func (c *InMemory) PGNamespaceRowsForDBOid(dbOid uint32) [][]string {
 // initdb installs it over the WAL writer's counters. M0149-0007.
 var PgStatWalRowFunc func() []string
 
-// tempNamespaceName renders the pg_temp_<id> namespace name for a temp-owner
+// TempNamespaceName renders the pg_temp_<id> namespace name for a temp-owner
 // token ("s<id>" → "pg_temp_<id>"). Mirrors PostgreSQL's pg_temp_N naming.
-func tempNamespaceName(owner string) string {
+func TempNamespaceName(owner string) string {
 	return "pg_temp_" + strings.TrimPrefix(owner, "s")
 }
 

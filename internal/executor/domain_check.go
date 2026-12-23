@@ -92,10 +92,10 @@ func compileDomainCheck(ctx *Context, base catalog.Type, text string) (optimizer
 // is checked too: CHECK (VALUE IS NOT NULL) refuses it.
 func (c *domainChecker) check(ctx *Context, v Datum) error {
 	if c.notNull && v.IsNull() {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23502",
-			Message: fmt.Sprintf("domain %s does not allow null values", strings.ToLower(c.domain.Name)),
-		}
+			Message: fmt.Sprintf("domain %s does not allow null values", formatTypeWithTypmod(ctx, c.domain.OID, -1)),
+		}).aboutDomain(ctx, c.domain, "")
 	}
 	for _, ck := range c.checks {
 		ok, err := evalExpr(ck.expr, Row{v}, ctx)
@@ -103,10 +103,10 @@ func (c *domainChecker) check(ctx *Context, v Datum) error {
 			return err
 		}
 		if !ok.IsNull() && !(ok.Kind == KindBool && ok.BoolValue()) {
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23514",
-				Message: fmt.Sprintf("value for domain %s violates check constraint %q", strings.ToLower(c.domain.Name), ck.name),
-			}
+				Message: fmt.Sprintf("value for domain %s violates check constraint %q", formatTypeWithTypmod(ctx, c.domain.OID, -1), ck.name),
+			}).aboutDomain(ctx, c.domain, ck.name)
 		}
 	}
 	return nil
@@ -325,7 +325,7 @@ func (o *ddlOp) scanDomainColumns(cat *catalog.InMemory, name string, dbOid uint
 					return err
 				}
 				if !ok {
-					return &ExecError{Code: code, Message: fmt.Sprintf(message, tbl.Columns[c.Column].Name, tbl.Name)}
+					return (&ExecError{Code: code, Message: fmt.Sprintf(message, tbl.Columns[c.Column].Name, tbl.Name)}).aboutColumn(tbl, tbl.Columns[c.Column].Name)
 				}
 			}
 			return nil

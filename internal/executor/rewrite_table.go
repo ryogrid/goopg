@@ -567,8 +567,8 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 				return err
 			}
 			if val.IsNull() && newCols[col].NotNull {
-				return &ExecError{Code: "23502",
-					Message: fmt.Sprintf("column %q of relation %q contains null values", newCols[col].Name, tbl.Name)}
+				return (&ExecError{Code: "23502",
+					Message: fmt.Sprintf("column %q of relation %q contains null values", newCols[col].Name, tbl.Name)}).aboutColumn(tbl, newCols[col].Name)
 			}
 			row[col] = val
 			rows++

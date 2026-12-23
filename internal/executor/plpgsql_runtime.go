@@ -2748,13 +2748,19 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				v = NewStringDatum(frame.caughtErr.Detail)
 			case "PG_EXCEPTION_HINT":
 				v = NewStringDatum(frame.caughtErr.Hint)
+			case "COLUMN_NAME":
+				v = NewStringDatum(frame.caughtErr.Column)
+			case "CONSTRAINT_NAME":
+				v = NewStringDatum(frame.caughtErr.Constraint)
+			case "PG_DATATYPE_NAME":
+				v = NewStringDatum(frame.caughtErr.DataType)
+			case "TABLE_NAME":
+				v = NewStringDatum(frame.caughtErr.Table)
+			case "SCHEMA_NAME":
+				v = NewStringDatum(frame.caughtErr.Schema)
 			default:
 				// PG_CONTEXT / PG_EXCEPTION_CONTEXT need the PL/pgSQL error
-				// context stack, and COLUMN_NAME / CONSTRAINT_NAME /
-				// PG_DATATYPE_NAME / TABLE_NAME / SCHEMA_NAME the error's
-				// object-name fields (edata); ExecError carries neither, and an
-				// empty string would be a wrong value for, e.g., a unique
-				// violation (ledgered).
+				// context stack.
 				return Datum{}, flowNone, &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("GET DIAGNOSTICS %s is not supported", it.Item)}
 			}
 			cv, err := plpgsqlAssignCoerce(v, frame.types[idx], s.Pos(), fmt.Sprintf("variable %q", it.Target), ctx)
@@ -2778,6 +2784,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return v, flow, nil
 		}
 		// Determine SQLSTATE, condition name, and message text from error.
+		err = planErrorAsExec(err)
 		sqlstate := "XX000"
 		condName := ""
 		errMsg := err.Error()
@@ -4324,6 +4331,7 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		return frame.caughtErr
 	}
 	var code, condname, msg, detail, hint string
+	var object ErrorObject
 	haveMsg, haveDetail, haveHint := false, false, false
 	if s.SQLState != "" {
 		code = s.SQLState
@@ -4382,9 +4390,15 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 			}
 			hint, haveHint = text, true
 		default:
-			// COLUMN / CONSTRAINT / DATATYPE / TABLE / SCHEMA: evaluated (so a
-			// NULL still errors) but not carried — ExecError has no
-			// object-name fields (deferral ledger 2026-11-17).
+			field := map[string]*string{"COLUMN": &object.Column, "CONSTRAINT": &object.Constraint,
+				"DATATYPE": &object.DataType, "TABLE": &object.Table, "SCHEMA": &object.Schema}[o.Name]
+			if field == nil {
+				continue
+			}
+			if *field != "" {
+				return dup
+			}
+			*field = text
 		}
 	}
 	level := strings.ToLower(s.Level)
@@ -4402,7 +4416,7 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		}
 	}
 	if isError {
-		return &ExecError{Code: code, Message: msg, Detail: detail, Hint: hint, ConditionName: s.ConditionName}
+		return &ExecError{Code: code, Message: msg, Detail: detail, Hint: hint, ConditionName: s.ConditionName, ErrorObject: object}
 	}
 	if ctx == nil {
 		return nil

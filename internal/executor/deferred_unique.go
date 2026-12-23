@@ -287,12 +287,12 @@ func recheckDeferredNNDUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.
 	}
 	count, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 2)
 	if count >= 2 {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23505",
 			Pos:     0,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
 }
@@ -420,12 +420,12 @@ func recheckDeferredUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		return true, nil
 	})
 	if live >= 2 {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23505",
 			Pos:     0,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
 }

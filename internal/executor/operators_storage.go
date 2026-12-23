@@ -6240,12 +6240,12 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 			if n, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); n < rows {
 				return nil
 			}
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23505",
 				Pos:     pos,
 				Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idx.Name),
 				Detail:  nndDetail(ctx, idx, cols, row),
-			}
+			}).aboutConstraint(tbl, idx.Name)
 		}
 		p := beginUniqueProbe(ctx, idx, cols, nil)
 		if err := waitForKeyHolders(ctx, pos, func() error { return check(1) }); err != nil {
@@ -6264,7 +6264,7 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	}
 	detail := func() string { return buildUniqueConstraintDetail(ctx, idx, cols, row) }
 	p := beginUniqueProbe(ctx, idx, cols, key)
-	p.check = func() error { return uniqueCheckWithWait(ctx, rel, tree, key, idx.Name, detail, pos) }
+	p.check = func() error { return uniqueCheckWithWait(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
 	if err := p.check(); err != nil {
 		return err
 	}
@@ -6312,7 +6312,7 @@ func checkExclusionConstraintsForInsert(ctx *Context, tbl *catalog.Table, cols [
 			}
 			detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
 			p := beginUniqueProbe(ctx, idx, cols, key)
-			once := func() error { return exclusionCheckOnce(ctx, rel, tree, key, idx.Name, detail, pos) }
+			once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
 			p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
 			if raiseErr := p.check(); raiseErr != nil {
 				return raiseErr
@@ -6419,12 +6419,12 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 				ctx.Pool.Unpin(s)
 				detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
 					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr)
-				return &ExecError{
+				return (&ExecError{
 					Code:    "23P01",
 					Pos:     pos,
 					Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
 					Detail:  detail,
-				}
+				}).aboutConstraint(tbl, idx.Name)
 			}
 		}
 		s.RUnlock()
@@ -6434,7 +6434,7 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.
-func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
+func exclusionCheckOnce(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
 	liveConflict := false
 	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
@@ -6461,12 +6461,12 @@ func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTre
 		return !stop, nil
 	})
 	if liveConflict {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23P01",
 			Pos:     pos,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idxName),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idxName)
 	}
 	return nil
 }
@@ -6550,7 +6550,7 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 // produces the <waiting ...> interleaving seen in read-write-unique.spec.
 // detail renders the DETAIL only when a conflict is raised: the typed output
 // path is too costly for every insert into a unique index (M0146-0083).
-func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
+func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
 	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
@@ -6628,12 +6628,12 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 	}
 
 	if liveConflict {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23505",
 			Pos:     pos,
 			Message: fmt.Sprintf("duplicate key value violates unique constraint %q", idxName),
 			Detail:  detail(),
-		}
+		}).aboutConstraint(tbl, idxName)
 	}
 	return nil
 }

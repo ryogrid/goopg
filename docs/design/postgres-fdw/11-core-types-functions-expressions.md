@@ -191,7 +191,8 @@ Only DML runs `checkDomainConstraintsForRow` (`operators_fk.go:2121`), for the o
   `convalidated` for domains, so pg_constraint shows a NOT VALID constraint as valid.
 - Not done: ADD COLUMN with values for the rows that exist (P14-20c), assignment to a field of a column (`SET c.p = …`), `value[1].field` in a CHECK
   (the grammar has no field after a subscript; using such a domain is an error).
-- `ExecError` gets `Schema, Table, Column, DataType, Constraint`, sent as fields s, t, c, d, n; also filled for 23502, 23503, 23505, 23514 of tables.
+- `ExecError` gets `Schema, Table, Column, DataType, Constraint`, sent as fields s, t, c, d, n; also filled for 23502, 23503, 23505, 23514 of tables. `aboutTable`, `aboutColumn`, `aboutConstraint`, `aboutDomain`
+  (`error_object.go`) are errtable() and its relatives. RAISE … USING and GET STACKED DIAGNOSTICS know the fields; a NOTICE does not carry them.
 
 **Risks.** Double checks (cost only) and a missed path (wrong data): keep the row check until a test covers each path. Domain columns
 keep `Type` = base type (rule of `after-embd-pfdw`); take the domain from `DeclaredTypeName`. Existing clusters may hold values that violate a check; reading does not check, as in PostgreSQL.

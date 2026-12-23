@@ -337,8 +337,8 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				return nil, ferr
 			}
 			if leaf == nil {
-				return nil, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}
+				return nil, (&ExecError{Code: "23514", Pos: o.plan.Pos(),
+					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}).aboutTable(o.plan.Table)
 			}
 			rel = o.ctx.Catalog.RelFileNode(leaf)
 			cols = leaf.Columns

@@ -11304,7 +11304,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 								if err := o.forEachLiveRow(tbl, func(row Row, relName string) error {
 									if row[colIdx].IsNull() {
 										return &ExecError{Code: "23502", Pos: 0,
-											Message: fmt.Sprintf("column %q of relation %q contains null values", colName, relName)}
+											Message: fmt.Sprintf("column %q of relation %q contains null values", colName, relName), ErrorObject: ErrorObject{Column: colName}}
 									}
 									return nil
 								}); err != nil {
@@ -13132,7 +13132,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if err := o.forEachLiveRow(tbl, func(row Row, relName string) error {
 				if row[colIdx].IsNull() {
 					return &ExecError{Code: "23502", Pos: 0,
-						Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName)}
+						Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName), ErrorObject: ErrorObject{Column: act.ColumnName}}
 				}
 				return nil
 			}); err != nil {
@@ -13403,7 +13403,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := o.forEachLiveRow(tbl, func(row Row, relName string) error {
 					if row[colIdx].IsNull() {
 						return &ExecError{Code: "23502", Pos: 0,
-							Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName)}
+							Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName), ErrorObject: ErrorObject{Column: act.ColumnName}}
 					}
 					return nil
 				}); err != nil {
@@ -14258,7 +14258,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 			for _, ci := range pkv {
 				if row[ci].IsNull() {
 					return &ExecError{Code: "23502", Pos: 0,
-						Message: fmt.Sprintf("column %q of relation %q contains null values", tbl.Columns[ci].Name, relName)}
+						Message: fmt.Sprintf("column %q of relation %q contains null values", tbl.Columns[ci].Name, relName), ErrorObject: ErrorObject{Column: tbl.Columns[ci].Name}}
 				}
 			}
 			return nil
@@ -16110,6 +16110,9 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 			}
 			if fnErr := fn(passRow, leafTbl.Name); fnErr != nil {
 				o.ctx.Pool.Unpin(slot)
+				if ee, ok := fnErr.(*ExecError); ok && ee.ErrorObject != (ErrorObject{}) {
+					ee.aboutTable(leafTbl)
+				}
 				return fnErr
 			}
 		}
@@ -16194,7 +16197,7 @@ func (o *ddlOp) validateCheckConstraintRows(tbl *catalog.Table, conName, exprSQL
 			return nil
 		}
 		return &ExecError{Code: "23514", Pos: 0,
-			Message: fmt.Sprintf("check constraint %q of relation %q is violated by some row", conName, relName)}
+			Message: fmt.Sprintf("check constraint %q of relation %q is violated by some row", conName, relName), ErrorObject: ErrorObject{Constraint: conName}}
 	}
 	if noInherit {
 		return o.forEachLiveRowRel(tbl, tbl, scanFn)
@@ -17044,9 +17047,9 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 						// the still-in-scope row (NULL key columns as the literal
 						// "null", genam.c:246-247). No errposition — Pos stays 0.
 						// M0134-0002 C3 slice 2.
-						return nil, &ExecError{Code: "23505", Pos: 0,
+						return nil, (&ExecError{Code: "23505", Pos: 0,
 							Message: fmt.Sprintf("could not create unique index %q", indexName),
-							Detail:  btreeBuildKeyDescription(idx, cols, row, true) + " is duplicated."}
+							Detail:  btreeBuildKeyDescription(idx, cols, row, true) + " is duplicated."}).aboutConstraint(tbl, indexName)
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
@@ -17109,13 +17112,13 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// `errdetail("Key %s conflicts with key %s.", error_new,
 				// error_existing)`), unlike the one-sided unique-index
 				// wording above. M0134-0005af.
-				return nil, &ExecError{Code: "23P01", Pos: 0,
+				return nil, (&ExecError{Code: "23P01", Pos: 0,
 					Message: fmt.Sprintf("could not create exclusion constraint %q", indexName),
-					Detail:  entries[di-1].KeyDesc + " conflicts with key " + entries[di].KeyDesc[len("Key "):] + "."}
+					Detail:  entries[di-1].KeyDesc + " conflicts with key " + entries[di].KeyDesc[len("Key "):] + "."}).aboutConstraint(tbl, indexName)
 			}
-			return nil, &ExecError{Code: "23505", Pos: 0,
+			return nil, (&ExecError{Code: "23505", Pos: 0,
 				Message: fmt.Sprintf("could not create unique index %q", indexName),
-				Detail:  entries[di].KeyDesc + " is duplicated."}
+				Detail:  entries[di].KeyDesc + " is duplicated."}).aboutConstraint(tbl, indexName)
 		}
 	}
 	return append(entries, nullEntries...), nil
@@ -17209,7 +17212,7 @@ func (o *ddlOp) backfillBTree(tree *nbtree.BTree, tbl *catalog.Table, cols []*ca
 					}
 					if _, dup := seenNull[string(ndk)]; dup {
 						o.ctx.Pool.Unpin(slot)
-						return &ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}
+						return (&ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}).aboutConstraint(tbl, indexName)
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
@@ -17222,7 +17225,7 @@ func (o *ddlOp) backfillBTree(tree *nbtree.BTree, tbl *catalog.Table, cols []*ca
 			if unique {
 				if _, exists := seen[string(key)]; exists {
 					o.ctx.Pool.Unpin(slot)
-					return &ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}
+					return (&ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}).aboutConstraint(tbl, indexName)
 				}
 				seen[string(key)] = struct{}{}
 			}

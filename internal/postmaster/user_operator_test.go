@@ -19,9 +19,8 @@ var userOperatorsDiffer = differs(map[string][]string{
 		`select oprname, oprnamespace::regnamespace, oprleft::regtype, oprright::regtype, oprcode, oprrest, oprjoin, oprcanhash, oprcanmerge, oprkind, oprcom::regoperator from pg_operator where oid > 16000 and oprcode <> 0 order by 1,3`,
 	},
 	"a name built-in operators have too is printed with its schema": {`select pg_get_viewdef('v3'::regclass)`},
-	"with any operator: a cast to a domain does not check it":       {`select 6::dm`},
-	"with any operator: the schema of the function, of the domain": {
-		`select pg_get_triggerdef(oid) from pg_trigger where tgrelid='t'::regclass`, `insert into public.dt values (6)`,
+	"with any operator: the schema of the function": {
+		`select pg_get_triggerdef(oid) from pg_trigger where tgrelid='t'::regclass`,
 	},
 	"refused, as these expressions are evaluated without the operator lookup": {
 		`create table g(a int, b bool generated always as (a === 1) stored)`, `insert into g values (1)`, `select * from g`,
