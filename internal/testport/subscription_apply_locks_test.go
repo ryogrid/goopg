@@ -66,6 +66,7 @@ func TestSubscriptionApplyLocksHeld(t *testing.T) {
 		prepared              bool
 	}{
 		{"simple", "streaming = off", "logical replication apply worker", nil, false},
+		{"streamed", "streaming = on", "logical replication apply worker", []string{"logical_decoding_work_mem = 64kB"}, false},
 		{"parallel", "streaming = parallel", "logical replication parallel worker", []string{"logical_decoding_work_mem = 64kB"}, false},
 		{"prepared", "streaming = off, two_phase = on", "logical replication apply worker", nil, true},
 	} {
@@ -75,7 +76,7 @@ func TestSubscriptionApplyLocksHeld(t *testing.T) {
 			gate.QuerySafe("BEGIN; INSERT INTO gate VALUES (1)")
 			tx := pub.BackgroundPSQL("postgres", true)
 			tx.QuerySafe("BEGIN; INSERT INTO t VALUES (1, 'x'); INSERT INTO p VALUES (5, 5); INSERT INTO gate VALUES (1); INSERT INTO t SELECT i, repeat('y', 200) FROM generate_series(2, 3000) i")
-			if m.name == "simple" {
+			if m.name == "simple" || m.name == "streamed" {
 				tx.QuerySafe("COMMIT")
 			} else if m.prepared {
 				tx.QuerySafe("PREPARE TRANSACTION 'g'")
@@ -176,6 +177,21 @@ func TestSubscriptionApplyLockWait(t *testing.T) {
 	waitForSubCatchup(t, pub, "sub")
 	if got := sub.SafePSQL("postgres", "SELECT a FROM t"); got != "2" {
 		t.Errorf("rows after the lock timeout = %q, want 2", got)
+	}
+
+	sub.AppendConf("lock_timeout = 0")
+	sub.Reload()
+	holder.QuerySafe("BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+	pub.SafePSQL("postgres", "INSERT INTO t VALUES (3, 'z')")
+	wantPoll(t, sub, workerWaitQ, waiting, "wait before DROP SUBSCRIPTION")
+	start = time.Now()
+	sub.SafePSQL("postgres", "DROP SUBSCRIPTION sub")
+	if d := time.Since(start); d > 20*time.Second {
+		t.Errorf("DROP SUBSCRIPTION took %v while the worker waited", d)
+	}
+	holder.QuerySafe("COMMIT")
+	if got := sub.SafePSQL("postgres", "SELECT (SELECT string_agg(a::text, ',') FROM t), (SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'logical replication%')"); got != "2|0" {
+		t.Errorf("rows|workers after DROP SUBSCRIPTION = %s, want 2|0", got)
 	}
 }
 
