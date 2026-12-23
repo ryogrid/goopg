@@ -51,11 +51,10 @@ func (p *ddlPermissions) keepSystemCatalogs(stmt parser.Stmt) error {
 	switch s := stmt.(type) {
 	case *parser.CreateTableStmt:
 		created = s.Name
-		for i := range s.Columns {
-			changed = append(changed, s.Columns[i].RefTable)
-		}
-		for i := range s.TableForeignKeys {
-			changed = append(changed, s.TableForeignKeys[i].RefTable)
+		for _, c := range s.Constraints {
+			if c.ForeignKey != nil {
+				changed = append(changed, c.ForeignKey.RefTable)
+			}
 		}
 	case *parser.CreateViewStmt:
 		created = s.Name

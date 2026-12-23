@@ -356,6 +356,9 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 
 	case *optimizer.CastExpr:
 		child, out := noExpr, castOutput(ctx, t)
+		if t.Column != nil {
+			out = nil // evalCastValue
+		}
 		if out != nil {
 			child = s.buildExprCtx(t.Operand, ctx)
 		}

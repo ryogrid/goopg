@@ -147,7 +147,7 @@ func stampPlanCost(n Node, p *Path) {
 // MergeAppend's children included, as there). goopg's Path.Children are the
 // plan's inputs in the same sense.
 func pathSelfDisabled(p *Path) bool {
-	if p == nil || p.DisabledNodes == 0 {
+	if p == nil || p.DisabledNodes == 0 || p.disabledBelow {
 		return false
 	}
 	children := 0

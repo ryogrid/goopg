@@ -264,6 +264,12 @@ func changeOf(cat catalog.Catalog, s *parser.SelectStmt) *foreignChange {
 	return nil
 }
 
+// isTarget says that rv is the item that planForeignChange made for the target,
+// whose description can be that of readThrough.
+func (c *foreignChange) isTarget(rv *parser.RangeVar, tbl *catalog.Table) bool {
+	return rv.Only && rv.Pos() == c.stmt.From[0].Pos() && rv.Alias == c.scanAlias && tbl.OID == c.target.Table.OID
+}
+
 // foreignChangeInput is an UPDATE or DELETE statement on a foreign table.
 type foreignChangeInput struct {
 	pos       int

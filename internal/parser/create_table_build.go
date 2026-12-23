@@ -4,187 +4,177 @@ package parser
 // (elems)`: the columns, table constraints and LIKE clauses, without the
 // clauses that follow the element list.
 func createTableFromElems(yylex yyLexer, tbl ObjectName, elems []*tableElem) *CreateTableStmt {
-	var cols []ColumnDef
-	var pk []string
-	var uqs [][]string
-	var uqIncludes [][]string
-	var uqNullsNotDistinct, uqDeferrable, uqInitiallyDeferred []bool
-	var named []TableConstraintDef
-	var exclusions []TableConstraintDef
-	var likes []ObjectName
-	var bodyOrder []string
-	var namedChecks []PartitionCheckConstraint
-	var fks []TableForeignKeyDef
-	var pkIncl []string
-	var pkDeferrable, pkInitiallyDeferred bool
-	var checks []string
-	var checkNoInherit, checkNotEnforced []bool
-	var nnNames, nnCols []string
-	hasNoInheritCheck := false
-	var nnNoInherit []bool
-	for _, e := range elems {
-		switch {
-		case e.col != nil:
-			c := e.col
-			cd := NewColumnDefAt(c.namePos, c.typePos, c.name, NewColumnType(c.schema, c.typ, c.args, c.isArray))
-			applyColConstraints(yylex, cd, c.constraints)
-			cols = append(cols, *cd)
-			bodyOrder = append(bodyOrder, c.name)
-			if c.constraints.primary {
-				// Legacy records a column-level PRIMARY KEY in the
-				// statement's PrimaryKey list as well as on the
-				// ColumnDef; downstream DDL reads the list.
-				pk = append(pk, c.name)
-			}
-		default:
-			pk = append(pk, e.pk...)
-			if len(e.pk) > 0 {
-				pkIncl = e.pkIncl
-				if a := e.pkAttrs; a != nil {
-					pkDeferrable, pkInitiallyDeferred = a.deferrable, a.initiallyDeferred
-				}
-			}
-			for _, u := range e.uq {
-				// TableUniques has four PARALLEL slices; legacy
-				// appends to all five per anonymous UNIQUE
-				// (internal/parser/ddl.go:3958-4016), and canonDump
-				// distinguishes ∅ from [false].
-				uqs = append(uqs, u)
-				uqIncludes = append(uqIncludes, e.uqIncl)
-				uqNullsNotDistinct = append(uqNullsNotDistinct, e.uqNND)
-				def, initDef := false, false
-				if a := e.uqAttrs; a != nil {
-					def, initDef = a.deferrable, a.initiallyDeferred
-				}
-				uqDeferrable = append(uqDeferrable, def)
-				uqInitiallyDeferred = append(uqInitiallyDeferred, initDef)
-			}
-			if e.fkDef != nil {
-				fks = append(fks, *e.fkDef)
-			}
-			if e.namedPk != nil {
-				named = append(named, *e.namedPk)
-			}
-			if e.namedUq != nil {
-				named = append(named, *e.namedUq)
-			}
-			if e.exclusion != nil {
-				exclusions = append(exclusions, *e.exclusion)
-			}
-			if e.notNull != nil {
-				nnNames = append(nnNames, e.notNull.name)
-				nnCols = append(nnCols, e.notNull.col)
-				nnNoInherit = append(nnNoInherit, e.notNull.noInherit)
-				// Legacy ALSO emits a ColumnDef with an EMPTY type
-				// for the standalone item — but ONLY when the
-				// column has no definition of its own in the same
-				// list, where the NOT NULL is just an attribute of
-				// an existing column instead.
-				if !elemsDefineColumn(elems, e.notNull.col) {
-					ncd := NewColumnDef(e.notNull.col, NewColumnType("", "", nil, false))
-					// NotNullExplicit stays FALSE: legacy sets it only
-					// for a NOT NULL written on the column itself.
-					ncd.NotNull = true
-					ncd.NotNullNoInherit = e.notNull.noInherit
-					ncd.NotNullConstraintName = e.notNull.name
-					cols = append(cols, *ncd)
-					bodyOrder = append(bodyOrder, e.notNull.col)
-				}
-			}
-			if e.like != nil {
-				likes = append(likes, *e.like)
-				// Legacy interleaves a "@@LIKE:<dotted name>"
-				// marker into BodyOrder at the element's position,
-				// so BodyOrder has to be built in the loop rather
-				// than from the column list afterwards.
-				mk := e.like.Name
-				if e.like.Schema != "" {
-					mk = e.like.Schema + "." + mk
-				}
-				bodyOrder = append(bodyOrder, "@@LIKE:"+mk+e.likeOpts)
-			}
-			if e.check != "" {
-				if e.checkName != "" {
-					// CONSTRAINT c CHECK (...) -> TableNamedChecks,
-					// and legacy does NOT touch the anonymous
-					// parallel slices for it (ddl.go:4191-4238).
-					namedChecks = append(namedChecks, PartitionCheckConstraint{Name: e.checkName, Expr: e.check, NoInherit: e.checkNoInh, NotEnforced: e.checkNotEnf})
-				} else {
-					checks = append(checks, e.check)
-					checkNoInherit = append(checkNoInherit, e.checkNoInh)
-					checkNotEnforced = append(checkNotEnforced, e.checkNotEnf)
-				}
-				if e.checkNoInh {
-					hasNoInheritCheck = true
-				}
-			}
-		}
-	}
-	ct := NewCreateTableStmt(0, tbl, cols, pk)
-	ct.BodyOrder = bodyOrder
-	for _, e := range elems {
-		if e.keyPos > 0 {
-			ct.KeyConstraintPos = e.keyPos
-			break
-		}
-	}
-	ct.TableUniques = uqs
-	ct.TableUniqueIncludes = uqIncludes
-	ct.TableUniqueNullsNotDistinct = uqNullsNotDistinct
-	ct.TableUniqueDeferrable = uqDeferrable
-	ct.TableUniqueInitiallyDeferred = uqInitiallyDeferred
-	ct.NamedConstraints = named
-	ct.TableExclusions = exclusions
-	ct.LikeTables = likes
-	ct.TableNamedChecks = namedChecks
-	ct.TableForeignKeys = fks
-	ct.PrimaryKeyInclude = pkIncl
-	ct.PrimaryKeyDeferrable = pkDeferrable
-	ct.PrimaryKeyInitiallyDeferred = pkInitiallyDeferred
-	ct.TableNotNullNames = nnNames
-	ct.TableNotNullCols = nnCols
-	ct.TableNotNullNoInherit = nnNoInherit
-	ct.TableChecks = checks
-	ct.TableHasNoInheritCheck = hasNoInheritCheck
-	ct.TableCheckNoInherit = checkNoInherit
-	ct.TableCheckNotEnforced = checkNotEnforced
+	ct := NewCreateTableStmt(0, tbl, nil, nil)
+	ct.addElements(yylex, elems)
 	return ct
 }
 
-// applyColConstraints puts the qualifiers of a column definition on cd, for
-// CREATE TABLE and ALTER TABLE ... ADD COLUMN.
-func applyColConstraints(yylex yyLexer, cd *ColumnDef, c *colConstraints) {
-	cd.NotNull = c.notNull || c.primary
-	cd.NotNullExplicit = c.notNull
-	cd.Primary = c.primary
-	cd.Unique = c.unique
-	cd.UniqueNullsNotDistinct = c.nullsNotDistinct
-	cd.GeneratedAlways = c.genAlways
-	cd.GeneratedExpr = c.genExpr
-	cd.GeneratedVirtual = c.genVirtual
-	cd.IdentityColumn = c.identity
-	cd.IdentityAlways = c.identityAlways
-	applyIdentityOpts(cd, c.identitySeq)
-	copyColConstraints(cd, c.collation, c.compression, c.nnName, c.uqName, c.checkName, c.nnNoInherit, c.checkNoInherit, c.checkNotEnforced, c.storage)
-	cd.FDWOptions, cd.KeyConstraintPos = c.fdwOptions, c.keyPos
-	applyNotNullOccurrences(yylex, cd, c.nnOccur)
-	// DEFERRABLE goes to the constraint the column declared.
-	if c.unique {
-		cd.UniqueDeferrable, cd.UniqueInitiallyDeferred = c.deferrable, c.initiallyDeferred
+// addElements puts the elements of a table's definition on the statement.
+func (ct *CreateTableStmt) addElements(yylex yyLexer, elems []*tableElem) {
+	primaryKeys := 0
+	primaryKey := func(pos int) {
+		if primaryKeys++; primaryKeys == 2 {
+			ct.SecondPrimaryKeyPos = pos
+		}
 	}
-	if c.primary {
-		cd.PrimaryDeferrable, cd.PrimaryInitiallyDeferred = c.deferrable, c.initiallyDeferred
+	for _, e := range elems {
+		if e.col != nil {
+			c := e.col
+			cd := NewColumnDefAt(c.namePos, c.typePos, c.name, NewColumnType(c.schema, c.typ, c.args, c.isArray))
+			applyColConstraints(yylex, cd, c.constraints)
+			ct.Columns = append(ct.Columns, *cd)
+			ct.BodyOrder = append(ct.BodyOrder, c.name)
+			// A column-level PRIMARY KEY is in PrimaryKey as well as on the
+			// ColumnDef.
+			for _, k := range cd.Constraints {
+				if k.Key != nil && k.Key.IsPrimary {
+					primaryKey(k.Pos)
+					ct.PrimaryKey = append(ct.PrimaryKey, c.name)
+				}
+			}
+			ct.Constraints = append(ct.Constraints, cd.Constraints...)
+			continue
+		}
+		if e.ofCol != nil {
+			for _, k := range e.ofCol.Constraints {
+				if k.Key != nil && k.Key.IsPrimary {
+					primaryKey(k.Pos)
+					ct.PrimaryKey = append(ct.PrimaryKey, e.ofCol.Name)
+				}
+			}
+			ct.Constraints = append(ct.Constraints, e.ofCol.Constraints...)
+			continue
+		}
+		addKey := func(k TableConstraintDef) {
+			ct.Constraints = append(ct.Constraints, TableConstraint{Pos: e.keyPos, Key: &k})
+		}
+		if e.keyPos > 0 && ct.KeyConstraintPos == 0 {
+			ct.KeyConstraintPos = e.keyPos
+		}
+		if len(e.pk) > 0 {
+			primaryKey(e.keyPos)
+			ct.PrimaryKey, ct.PrimaryKeyInclude = append(ct.PrimaryKey, e.pk...), e.pkIncl
+			if a := e.pkAttrs; a != nil {
+				ct.PrimaryKeyDeferrable, ct.PrimaryKeyInitiallyDeferred = a.deferrable, a.initiallyDeferred
+			}
+			if e.namedPk == nil {
+				addKey(TableConstraintDef{Columns: e.pk, IncludeColumns: e.pkIncl, IsPrimary: true,
+					Deferrable: ct.PrimaryKeyDeferrable, InitiallyDeferred: ct.PrimaryKeyInitiallyDeferred})
+			}
+		}
+		for _, u := range e.uq {
+			// TableUniques has four parallel slices.
+			def, initDef := false, false
+			if a := e.uqAttrs; a != nil {
+				def, initDef = a.deferrable, a.initiallyDeferred
+			}
+			ct.TableUniques = append(ct.TableUniques, u)
+			ct.TableUniqueIncludes = append(ct.TableUniqueIncludes, e.uqIncl)
+			ct.TableUniqueNullsNotDistinct = append(ct.TableUniqueNullsNotDistinct, e.uqNND)
+			ct.TableUniqueDeferrable = append(ct.TableUniqueDeferrable, def)
+			ct.TableUniqueInitiallyDeferred = append(ct.TableUniqueInitiallyDeferred, initDef)
+			addKey(TableConstraintDef{Columns: u, IncludeColumns: e.uqIncl, NullsNotDistinct: e.uqNND, Deferrable: def, InitiallyDeferred: initDef})
+		}
+		if e.fkDef != nil {
+			ct.TableForeignKeys = append(ct.TableForeignKeys, *e.fkDef)
+			ct.Constraints = append(ct.Constraints, TableConstraint{Pos: e.keyPos, ForeignKey: e.fkDef})
+		}
+		if e.namedPk != nil {
+			ct.NamedConstraints = append(ct.NamedConstraints, *e.namedPk)
+			addKey(*e.namedPk)
+		}
+		if e.namedUq != nil {
+			ct.NamedConstraints = append(ct.NamedConstraints, *e.namedUq)
+			addKey(*e.namedUq)
+		}
+		if e.exclusion != nil {
+			ct.TableExclusions = append(ct.TableExclusions, *e.exclusion)
+			addKey(*e.exclusion)
+		}
+		if nn := e.notNull; nn != nil {
+			ct.TableNotNullNames = append(ct.TableNotNullNames, nn.name)
+			ct.TableNotNullCols = append(ct.TableNotNullCols, nn.col)
+			ct.TableNotNullNoInherit = append(ct.TableNotNullNoInherit, nn.noInherit)
+			// There is a ColumnDef without a type for it too, unless the list
+			// defines the column or has no definitions.
+			if ct.PartitionOf == nil && ct.OfType == nil && !elemsDefineColumn(elems, nn.col) {
+				ncd := NewColumnDef(nn.col, NewColumnType("", "", nil, false))
+				// NotNullExplicit is only for a NOT NULL on the column itself.
+				ncd.NotNull = true
+				ncd.NotNullNoInherit = nn.noInherit
+				ncd.NotNullConstraintName = nn.name
+				ct.Columns = append(ct.Columns, *ncd)
+				ct.BodyOrder = append(ct.BodyOrder, nn.col)
+			}
+		}
+		if e.like != nil {
+			ct.LikeTables = append(ct.LikeTables, *e.like)
+			// BodyOrder has a marker "@@LIKE:<dotted name>" at the place of
+			// the element.
+			mk := e.like.Name
+			if e.like.Schema != "" {
+				mk = e.like.Schema + "." + mk
+			}
+			ct.BodyOrder = append(ct.BodyOrder, "@@LIKE:"+mk+e.likeOpts)
+		}
+		if e.check != "" {
+			ct.Constraints = append(ct.Constraints, TableConstraint{Check: &PartitionCheckConstraint{
+				Name: e.checkName, Expr: e.check, NoInherit: e.checkNoInh, NotEnforced: e.checkNotEnf}})
+			if e.checkName != "" {
+				ct.TableNamedChecks = append(ct.TableNamedChecks, PartitionCheckConstraint{Name: e.checkName, Expr: e.check, NoInherit: e.checkNoInh, NotEnforced: e.checkNotEnf})
+			} else {
+				ct.TableChecks = append(ct.TableChecks, e.check)
+				ct.TableCheckNoInherit = append(ct.TableCheckNoInherit, e.checkNoInh)
+				ct.TableCheckNotEnforced = append(ct.TableCheckNotEnforced, e.checkNotEnf)
+			}
+			if e.checkNoInh {
+				ct.TableHasNoInheritCheck = true
+			}
+		}
 	}
-	cd.DefaultExpr = c.defExpr
-	cd.CheckExpr = c.checkText
-	if c.fk != nil {
-		cd.FKDeferrable, cd.FKInitiallyDeferred = c.deferrable, c.initiallyDeferred
-		cd.RefTable = c.fk.refTable
-		cd.RefColumns = c.fk.refCols
-		cd.OnDelete = c.fk.onDel
-		cd.OnUpdate = c.fk.onUp
-		cd.OnDeleteSetCols = c.fk.delSetCols
-		cd.FKMatchFull = c.fk.matchFull
-		cd.FKNotValid, cd.FKNotEnforced = c.fkNotValid, c.fkNotEnforced
+}
+
+// applyTypedElements puts the element list of a typed table on the statement.
+func (ct *CreateTableStmt) applyTypedElements(yylex yyLexer, elems []*tableElem) {
+	for _, e := range elems {
+		if e.ofCol != nil {
+			ct.OfTypeColumnOptions = append(ct.OfTypeColumnOptions, *e.ofCol)
+		}
 	}
+	ct.addElements(yylex, elems)
+}
+
+// applyPartitionElements is applyTypedElements for a partition.
+func (ct *CreateTableStmt) applyPartitionElements(yylex yyLexer, elems []*tableElem) {
+	for _, e := range elems {
+		if e.ofCol != nil {
+			ct.PartitionOf.ColumnOptions = append(ct.PartitionOf.ColumnOptions, *e.ofCol)
+		}
+	}
+	ct.addElements(yylex, elems)
+}
+
+// columnOptions is an entry of the element list of a typed table or a
+// partition, which has gram.y's ColQualList and not the clauses before it.
+func columnOptions(yylex yyLexer, name string, pos int, c *colConstraints) *tableElem {
+	cd := NewColumnDefAt(pos, pos, name, NewColumnType("", "", nil, false))
+	e := &tableElem{ofCol: cd}
+	for _, k := range c.list {
+		switch k.kind {
+		case "storage", "compression", "fdwoptions":
+			word := map[string]string{"storage": "STORAGE", "compression": "COMPRESSION", "fdwoptions": "OPTIONS"}[k.kind]
+			raiseErr(yylex, &SyntaxError{Pos: k.pos, Raw: true, Message: "syntax error at or near \"" + sourceWord(yylex, k.pos, word) + "\""})
+			return e
+		}
+	}
+	applyColConstraints(yylex, cd, c)
+	return e
+}
+
+// sourceWord is the word at pos as it was written.
+func sourceWord(yylex yyLexer, pos int, word string) string {
+	if ls, ok := yylex.(*lexerState); ok && pos >= 0 && pos+len(word) <= len(ls.src) {
+		return ls.src[pos : pos+len(word)]
+	}
+	return word
 }

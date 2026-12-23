@@ -1875,3 +1875,16 @@ select pg_typeof(pi()), pi(), pg_typeof(factorial(3));	double precision|3.141592
 select half(3,4), half_round(7), half_pl(7, 3.5), half_pl(-3, -7);	3.5|3.5|3.5 1.75 2 2|-1.5 -3.5 2 -4
 create function factorial(int) returns int language sql as 'select -$1';	
 select factorial(4), factorial(4::int8), round(7)/2, "round"(2.55,1), pg_catalog.round(7)/2;	-4|24|3.5|2.6|3.5
+select f ^ 3 from (values (1e200::float8)) v(f);	22003 value out of range: overflow
+select f ^ '3' from (values (1e200::float8)) v(f);	22003 value out of range: overflow
+select f ^ (-3) from (values (1e200::float8)) v(f);	22003 value out of range: underflow
+select f ^ 30 from (values (1e30::float4)) v(f);	22003 value out of range: overflow
+select f * '1e200' from (values (1e200::float8)) v(f);	22003 value out of range: overflow
+select f / '1e-200' from (values (1e200::float8)) v(f);	22003 value out of range: overflow
+select '1e200' * f from (values (1e200::float8)) v(f);	22003 value out of range: overflow
+select f * '1e30' from (values (1e30::float4)) v(f);	22003 value out of range: overflow
+select f::float4 from (values (1e200::float8)) v(f);	22003 value out of range: overflow
+select (1 / f)::float4 from (values (1e200::float8)) v(f);	22003 value out of range: underflow
+select f::float4 from (values ('infinity'::float8)) v(f);	Infinity
+select f ^ 3 from (values ('-infinity'::float8)) v(f);	-Infinity
+select f ^ '-3' from (values ('-infinity'::float8)) v(f);	-0

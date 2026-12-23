@@ -36,8 +36,9 @@ type fkEvent struct {
 }
 
 type fkCheck struct {
-	fk   catalog.ForeignKey
-	vals []Datum
+	table *catalog.Table // that has fk: owner, or stored or a partition between them
+	fk    catalog.ForeignKey
+	vals  []Datum
 }
 
 // fkCheckOf returns the event for a row that was stored: RI_FKey_check_ins, or
@@ -48,7 +49,15 @@ func fkCheckOf(ctx *Context, owner, stored *catalog.Table, ptr storage.ItemPoint
 	if more := parentForeignKeys(ctx, owner); len(more) > 0 {
 		fks = append(slices.Clip(fks), more...)
 	}
+	checks := make([]fkCheck, 0, len(fks))
 	for _, fk := range fks {
+		checks = append(checks, fkCheck{table: owner, fk: fk})
+	}
+	if stored != owner {
+		checks = append(checks, partitionForeignKeys(ctx, owner, stored, fks)...)
+	}
+	for _, check := range checks {
+		fk := check.fk
 		// A constraint that is not enforced has no triggers.
 		if fk.NotEnforced || !triggerModeFires(ctx, fk.CheckTrigEnabled) {
 			continue
@@ -70,9 +79,30 @@ func fkCheckOf(ctx *Context, owner, stored *catalog.Table, ptr storage.ItemPoint
 		if ev == nil {
 			ev = &fkEvent{owner: owner, stored: stored, ptr: ptr}
 		}
-		ev.checks = append(ev.checks, fkCheck{fk: fk, vals: vals})
+		ev.checks = append(ev.checks, fkCheck{table: check.table, fk: fk, vals: vals})
 	}
 	return ev
+}
+
+// partitionForeignKeys gives the foreign keys that stored, a partition of owner,
+// and the partitions between the two have of their own. An attached partition
+// also has a copy of each of the owner's, which are fks.
+func partitionForeignKeys(ctx *Context, owner, stored *catalog.Table, fks []catalog.ForeignKey) []fkCheck {
+	var out []fkCheck
+	im, _ := ctx.Catalog.(*catalog.InMemory)
+	for t := stored; t != nil && t.OID != owner.OID; t = partitionParentTable(im, t) {
+		var own []fkCheck
+		for _, fk := range t.ForeignKeys {
+			if !slices.ContainsFunc(fks, func(o catalog.ForeignKey) bool {
+				return o.RefOID == fk.RefOID && strings.EqualFold(o.RefTable, fk.RefTable) && slices.EqualFunc(o.Columns, fk.Columns, strings.EqualFold) &&
+					o.NotEnforced == fk.NotEnforced && o.Deferrable == fk.Deferrable && o.InitiallyDeferred == fk.InitiallyDeferred
+			}) {
+				own = append(own, fkCheck{table: t, fk: fk})
+			}
+		}
+		out = append(own, out...)
+	}
+	return out
 }
 
 // parentForeignKeys are the foreign keys that a partition has from the tables
@@ -155,11 +185,11 @@ func (ev *fkEvent) run(ctx *Context) error {
 		// SET CONSTRAINTS decides when the event fires, not when it is queued.
 		if fkCheckDeferred(ctx, c.fk) {
 			if sess, ok := ctx.Session.(*BasicSession); ok {
-				sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: ev.owner.OID, FK: c.fk})
+				sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: c.table.OID, FK: c.fk})
 				continue
 			}
 		}
-		if err := assertParentExists(ctx, ev.owner, ev.stored, c.fk, c.vals); err != nil {
+		if err := assertParentExists(ctx, c.table, ev.stored, c.fk, c.vals); err != nil {
 			return err
 		}
 	}

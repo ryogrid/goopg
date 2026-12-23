@@ -87,8 +87,8 @@ leaf used for local tables is not used.
 - Parameterised paths only with `use_remote_estimate`, as upstream. They are executed by the existing
   `Join{NestedLoop, Lateral}` contract, since `nliInner` accepts index scans only (`createNestLoopForeignPlan`). There is no Memoize above them,
   and none is built for a relation whose own restrictions contain a subquery.
-- goopg plans the body of a view by itself, so conditions on the view would not reach the server. A view that reads only foreign tables is therefore pulled up like a
-  derived table (`foreignViewAsDerivedItem`), its tables being read as the view's owner. Views with `security_barrier`, a subquery or grouping, below an outer join or mixed with local tables stay apart.
+- A view is pulled up like a derived table (`viewAsDerivedItem`), its tables being read as the view's owner, so that conditions on it reach the server, the partitions and
+  the indexes. Views with `security_barrier`, a subquery or grouping, or below an outer join stay apart, planned by themselves.
 
 Rows and layout: base and join `ForeignScan`s return goopg's **full-width binding layout** with
 unfetched columns NULL. Nothing above a pushed join has to be rewritten.

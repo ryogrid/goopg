@@ -172,6 +172,9 @@ const (
 	// PathForeign is a ForeignPath: what a foreign-data wrapper offers for its
 	// relation (fdwapi.go).
 	PathForeign
+	// PathAppendMember is a path of an appendrel's member with the member's
+	// columns put in the place of the appendrel's (appendrelmember.go).
+	PathAppendMember
 )
 
 // Path is one way to produce a relation, with a cost and an ordering. It is kept
@@ -188,6 +191,11 @@ type Path struct {
 	// pwFills, per child join, are the parent-layout columns the child's
 	// bare scans do not emit (tableoid) and the constant each takes.
 	pwFills []map[int]Expr
+	// pwNumbers are the numbers of those members of a UNION ALL that keep their
+	// query level (SetOp.appendMemberLeft), 0 for the others.
+	pwNumbers []int
+	// member is a PathAppendMember's translation.
+	member *appendMember
 	// pwMerge makes a PathPartitionwiseAppend a Merge Append over its
 	// children in Pathkeys order (M0148-0001c3a10 slice 5,
 	// addMergeAppendRelChildPaths); children that do not deliver the
@@ -469,6 +477,9 @@ type Path struct {
 	// order, so adding a further enable_* later is a data change at the
 	// producer, not a code change to the comparison.
 	DisabledNodes int
+	// disabledBelow: DisabledNodes counts nodes of the finished plan in node,
+	// which are marked already.
+	disabledBelow bool
 
 	// RequiredOuter is the set of outer relations a parameterized path depends on
 	// (the minimal analogue of PG's ParamPathInfo, design ch. 03 §3.1). Empty for
@@ -616,6 +627,12 @@ type RelOptInfo struct {
 	pathkeyClass func(a, b Expr) bool
 	// foreign is set for a relation its foreign-data wrapper plans.
 	foreign *FdwRelContext
+
+	// memberKeys and memberNeeded are for the table of an appendrel's member:
+	// the query's path keys by the name of the column, and the columns that the
+	// statement reads. Neither can be found by the names of the statement.
+	memberKeys   map[string]Expr
+	memberNeeded []catalog.Column
 	// ecWant is the search's EXPLAIN orientation of its equivalence-class
 	// equalities (orientECJoinClauses), recorded on the search's own upper
 	// rel so a candidate rebuilt from this rel's paths after the seam

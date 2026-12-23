@@ -381,7 +381,7 @@ func (sc *sjiScope) addLeaf(rv parser.RangeVar, cat catalog.Catalog, leafIdx int
 		if rv.Schema == "" && lookupPlannedCTE(cat, rv.Name) != nil {
 			// CTE-owned name: structural (alias) matching only.
 		} else if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}); ok {
-			lf.table = tbl
+			lf.table = aliasedTable(rv, tbl)
 			lf.schema = tbl.Schema
 		}
 	}

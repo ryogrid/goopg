@@ -16,8 +16,8 @@ import (
 //
 // STANDALONE per M0141-S7-exec-a's scope: constructed directly in tests,
 // zero createPlanNode/Plan() callers (that wiring is M0141-S7-exec-b).
-// All-in-memory []Row, no spill-to-disk / packed-tuple retention / ctid
-// passthrough (sortOp's harder features) — deferred to M0141-S7-exec-d; none
+// All-in-memory []Row, no spill-to-disk / packed-tuple retention
+// (sortOp's harder features) — deferred to M0141-S7-exec-d; none
 // of the 14 TPC-DS witnesses this task exists for need them (see fix_plan's
 // M0141-S7-exec-d entry).
 type incrementalSortOp struct {
@@ -38,6 +38,10 @@ type incrementalSortOp struct {
 	next    Row
 	nextKV  []Datum
 	hasNext bool
+	// wantCTIDs is like sortOp's; then ctids goes with group, nextCTID with next.
+	wantCTIDs bool
+	ctids     []sortCTID
+	nextCTID  sortCTID
 	// eof records that the child returned EOF.
 	eof    bool
 	pulled int
@@ -63,14 +67,14 @@ func (o *incrementalSortOp) Schema() optimizer.Schema { return o.child.Schema() 
 // the same rows in the same order but always paid for the whole input.
 func (o *incrementalSortOp) Open(ctx *Context) error {
 	o.ctx = ctx
-	o.group, o.groupKeys = o.group[:0], o.groupKeys[:0]
+	o.group, o.groupKeys, o.ctids = o.group[:0], o.groupKeys[:0], o.ctids[:0]
 	o.ri = 0
 	o.next, o.nextKV, o.hasNext = nil, nil, false
 	o.eof = false
 	o.pulled = 0
 	o.emitted = 0
 	// A `ctid` key reads the child's carried tid (M0146-0052).
-	if sortKeysUseCTID(o.keys) {
+	if o.wantCTIDs || sortKeysUseCTID(o.keys) {
 		markSortWantCTIDs(o.child)
 	}
 	return o.child.Open(ctx)
@@ -87,7 +91,7 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 		o.group[i] = nil
 	}
 	o.emitted += int64(len(o.group))
-	o.group, o.groupKeys = o.group[:0], o.groupKeys[:0]
+	o.group, o.groupKeys, o.ctids = o.group[:0], o.groupKeys[:0], o.ctids[:0]
 	o.ri = 0
 	prevKV := []Datum(nil)
 	// Rows of the group that the reader can still take, and the keys of the
@@ -97,6 +101,9 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 	if o.hasNext {
 		o.group = append(o.group, o.next)
 		o.groupKeys = append(o.groupKeys, o.nextKV)
+		if o.wantCTIDs {
+			o.ctids = append(o.ctids, o.nextCTID)
+		}
 		prevKV = o.nextKV
 		o.next, o.nextKV, o.hasNext = nil, nil, false
 	}
@@ -126,6 +133,7 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 		}
 		if prevKV != nil && !sortPrefixEqual(prevKV, kv, o.keys, o.presortedCount) {
 			o.next, o.nextKV, o.hasNext = row, kv, true
+			o.nextCTID = sortCTID{block: ms.ctidBlock, off: ms.ctidOff, has: ms.hasCTID}
 			break
 		}
 		if threshold != nil {
@@ -137,6 +145,9 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 		}
 		o.group = append(o.group, row)
 		o.groupKeys = append(o.groupKeys, kv)
+		if o.wantCTIDs {
+			o.ctids = append(o.ctids, sortCTID{block: ms.ctidBlock, off: ms.ctidOff, has: ms.hasCTID})
+		}
 		prevKV = kv
 		if o.hasBound && int64(len(o.group))-want > max(want, 32) {
 			if err := o.sortGroup(o.group, o.groupKeys); err != nil {
@@ -145,6 +156,9 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 			clear(o.group[want:])
 			clear(o.groupKeys[want:])
 			o.group, o.groupKeys = o.group[:want], o.groupKeys[:want]
+			if o.wantCTIDs {
+				o.ctids = o.ctids[:want]
+			}
 			threshold = o.groupKeys[want-1]
 		}
 	}
@@ -233,7 +247,7 @@ func (o *incrementalSortOp) sortGroup(rows []Row, keyvals [][]Datum) error {
 	if sortErr != nil {
 		return sortErr
 	}
-	applySortPerm(perm, rows, keyvals, nil)
+	applySortPerm(perm, rows, keyvals, o.ctids)
 	return nil
 }
 
@@ -247,13 +261,17 @@ func (o *incrementalSortOp) Next() (TupleSlot, error) {
 			return nil, EOF
 		}
 	}
-	row := o.group[o.ri]
+	slot := SlotFromRow(o.Schema(), o.group[o.ri])
+	if o.wantCTIDs {
+		c := o.ctids[o.ri]
+		slot.ctidBlock, slot.ctidOff, slot.hasCTID = c.block, c.off, c.has
+	}
 	o.ri++
-	return SlotFromRow(o.Schema(), row), nil
+	return slot, nil
 }
 
 func (o *incrementalSortOp) Close() error {
-	o.group, o.groupKeys = nil, nil
+	o.group, o.groupKeys, o.ctids = nil, nil, nil
 	o.ri = 0
 	o.next, o.nextKV, o.hasNext = nil, nil, false
 	o.ctx = nil
