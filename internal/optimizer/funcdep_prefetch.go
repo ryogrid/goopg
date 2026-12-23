@@ -70,6 +70,12 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 	}
 }
 
+// ParserColumnRefs visits every column reference of an expression without
+// subqueries, such as that of an index or a constraint.
+func ParserColumnRefs(e parser.Expr, visit func(*parser.ColumnRef)) {
+	walkParserColumnRefs(reflect.ValueOf(&e), visit, func(parser.Expr) bool { return false }, 0)
+}
+
 // walkParserColumnRefs visits every *parser.ColumnRef reachable from v through
 // exported fields, stopping at aggregate calls, nested SELECTs and any
 // expression `stop` claims (a grouping expression).

@@ -5082,6 +5082,13 @@ func (c *InMemory) DropStatistics(name, schema string) bool {
 	return true
 }
 
+// RestoreStatistics puts back the object a rolled-back statement dropped.
+func (c *InMemory) RestoreStatistics(obj *StatisticsObject) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.statisticsObjs[obj.qualifiedKey()] = obj
+}
+
 // DropStatisticsDuringRecovery is the recovery-replay counterpart to
 // DropStatistics; a missing object is a silent no-op (the record it created
 // may predate the last checkpoint this recovery pass starts from).

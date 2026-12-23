@@ -373,6 +373,38 @@ func SetSequenceOwnedBy(name, owner string, dbOid ...uint32) {
 	s.mu.Unlock()
 }
 
+// sequencesOwnedByColumn returns the registered names of the sequences a column
+// owns. An owned sequence is in the schema of its table, which ownedBy lacks
+// unless ALTER SEQUENCE ... OWNED BY named it.
+func sequencesOwnedByColumn(tbl *catalog.Table, column string, dbOid uint32) []string {
+	oid := resolveSeqDBOid([]uint32{dbOid})
+	owner := strings.ToLower(tbl.Name) + "." + strings.ToLower(column)
+	var names []string
+	seqRegistry.Range(func(k, v any) bool {
+		s := v.(*seqState)
+		if s.dbOid != oid {
+			return true
+		}
+		s.mu.Lock()
+		owned := (s.ownedBy == owner || s.ownedBy == strings.ToLower(tbl.Schema)+"."+owner) && s.inSchemaOf(tbl)
+		s.mu.Unlock()
+		if owned {
+			names = append(names, strings.TrimPrefix(k.(string), fmt.Sprintf("%d:", oid)))
+		}
+		return true
+	})
+	return names
+}
+
+// inSchemaOf reports whether the sequence is in tbl's schema. The caller holds
+// s.mu.
+func (s *seqState) inSchemaOf(tbl *catalog.Table) bool {
+	if s.temporary || tbl.Temp {
+		return s.temporary == tbl.Temp
+	}
+	return strings.EqualFold(normViewDepSchema(s.schema), normViewDepSchema(tbl.Schema))
+}
+
 // DropSequencesOwnedByTable drops all sequences in dbOid's database whose
 // ownedBy field starts with "tableName." (case-insensitive). Called by DROP
 // TABLE to cascade-drop owned sequences.

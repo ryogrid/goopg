@@ -9505,14 +9505,7 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	for _, seqName := range dropSequencesOwnedByTable(func(name string) {
 		saveSequences(o.ctx, false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), name)
 	}, tbl.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if o.ctx.WAL != nil {
-			dropSequenceCatalogHeapRow(o.ctx, seqName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) // B1.3: pg_sequence heap row
-		}
-		seqObj := parser.ObjectName{Name: seqName}
-		if i := lastDotIndex(seqName); i >= 0 {
-			seqObj = parser.ObjectName{Schema: seqName[:i], Name: seqName[i+1:]}
-		}
-		dropSequenceRelation(o.ctx, seqObj, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		o.dropOwnedSequenceRelation(seqName)
 	}
 	// If this table was shadowing a permanent one, restore it. M0097-0003.
 	restoreTempShadow(o.ctx, strings.ToLower(name.Name))
@@ -19392,98 +19385,6 @@ func extractNextvalSeqNameFromExpr(expr parser.Expr) string {
 		name = name[idx+1:]
 	}
 	return strings.ToLower(strings.TrimSpace(name))
-}
-
-// snapshotRelPages reads all pages of rel into a relPageSnapshot before truncation.
-// Reads each page through the pool (so dirty in-memory pages are captured).
-// Returns an empty snapshot if the relation has no pages. An unreadable page is
-// an error: without it a ROLLBACK could not bring the relation back.
-func snapshotRelPages(ctx *Context, rel storage.RelFileNode) (relPageSnapshot, error) {
-	if ctx.Pool == nil {
-		return relPageSnapshot{Rel: rel}, nil
-	}
-	nBlocks, err := ctx.Pool.Manager().NBlocks(rel)
-	if err != nil || nBlocks == 0 {
-		return relPageSnapshot{Rel: rel}, nil
-	}
-	pages := make([][]byte, nBlocks)
-	for i := storage.BlockNumber(0); i < nBlocks; i++ {
-		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: i})
-		if perr != nil {
-			return relPageSnapshot{}, fmt.Errorf("could not read block %d to undo the truncation later: %w", i, perr)
-		}
-		s.RLock()
-		cp := make([]byte, storage.BlockSize)
-		copy(cp, s.Page())
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-		pages[i] = cp
-	}
-	return relPageSnapshot{Rel: rel, Pages: pages}, nil
-}
-
-// truncateUndoFor is the before-image of a heap and its indexes.
-func truncateUndoFor(ctx *Context, rel storage.RelFileNode, idxs []*catalog.Index) (TruncateUndoEntry, error) {
-	heap, err := snapshotRelPages(ctx, rel)
-	if err != nil {
-		return TruncateUndoEntry{}, err
-	}
-	entry := TruncateUndoEntry{Heap: heap}
-	for _, idx := range idxs {
-		snap, err := snapshotRelPages(ctx, ctx.Catalog.IndexRelFileNode(idx))
-		if err != nil {
-			return TruncateUndoEntry{}, err
-		}
-		entry.Indexes = append(entry.Indexes, snap)
-	}
-	return entry, nil
-}
-
-// restoreTruncateUndo re-creates the physical files for one TruncateUndoEntry.
-// Called during ROLLBACK to undo a TRUNCATE performed in a rolled-back transaction.
-func restoreTruncateUndo(ctx *Context, entry TruncateUndoEntry) {
-	mgr := ctx.Pool.Manager()
-
-	restoreRel := func(snap relPageSnapshot) {
-		if len(snap.Pages) == 0 {
-			return
-		}
-		// Discard any pool-buffered pages for this rel (they belong to the
-		// rolled-back tx). The truncating transaction still holds the relation
-		// exclusively, so a pinned one is only a transient pin of the bgwriter,
-		// the checkpointer or autovacuum: skipping it left the rolled-back page
-		// in the pool over the restored one, and its rows were lost. M0146-0205.
-		ctx.Pool.InvalidateRelForTruncate(snap.Rel)
-		// Re-truncate to zero so we start fresh (handles case where new pages were added).
-		_ = mgr.TruncateRelation(snap.Rel)
-		// Re-extend with the saved pages. TRUNCATE logged an
-		// XLOG_SMGR_TRUNCATE, so each restored page is logged as a full-page
-		// image (log_newpage) too: replay would otherwise truncate the
-		// relation and never bring the rolled-back rows back. M0149-0002.
-		logImage := ctx.Pool.LogPageImage()
-		for blk, pg := range snap.Pages {
-			if logImage != nil {
-				if lsn, err := logImage(snap.Rel, storage.BlockNumber(blk), storage.Page(pg)); err == nil && lsn != 0 {
-					storage.PageHeader{Page: storage.Page(pg)}.SetLSN(lsn)
-				}
-			}
-			_, _ = mgr.Extend(snap.Rel, pg)
-		}
-		// Invalidate again so the pool re-reads from disk on next access.
-		ctx.Pool.InvalidateRelForTruncate(snap.Rel)
-	}
-
-	restoreRel(entry.Heap)
-	// Clear FSM/VM stale entries — they'll be rebuilt on next access.
-	if ctx.FSM != nil {
-		ctx.FSM.DropRelation(entry.Heap.Rel)
-	}
-	if ctx.VM != nil {
-		ctx.VM.DropRelation(entry.Heap.Rel)
-	}
-	for _, idxSnap := range entry.Indexes {
-		restoreRel(idxSnap)
-	}
 }
 
 // truncateTableAndPartitions truncates a single table's heap + indexes and
@@ -30060,12 +29961,8 @@ func (o *ddlOp) execDropDomain(s *parser.DropDomainStmt) error {
 // It updates the column type in the catalog and, when storage is available,
 // rewrites existing heap rows to re-encode the column value in the new type.
 // M0097-0022.
-// execAlterDropColumn implements ALTER TABLE ... DROP COLUMN via a table
-// rewrite: reads all visible rows with the OLD schema, removes the dropped
-// column's slot, updates the catalog, truncates the heap + indexes, then
-// re-inserts all rows and rebuilds indexes. Mirrors execAlterColumnType.
-// Indexes referencing only the dropped column become empty orphans (harmless
-// for now; a future pass can DROP them explicitly).
+// execAlterDropColumn implements ALTER TABLE ... DROP COLUMN for a table and
+// its children (removeColumn).
 func (o *ddlOp) execAlterDropColumn(tbl *catalog.Table, act parser.AlterTableAction, only bool) error {
 	// The column's presence before the drop decides whether children are
 	// visited (DROP COLUMN IF EXISTS on a missing column recurses nowhere).
@@ -30182,6 +30079,9 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	if tbl.OfTypeOID != 0 && !fromDependency {
 		return &ExecError{Code: "42809", Pos: 0, Message: "cannot drop column from typed table"}
 	}
+	if err := o.ctx.lockForRewrite(tbl); err != nil {
+		return err
+	}
 	// Find the column to drop.
 	dropIdx := -1
 	for i, col := range tbl.Columns {
@@ -30253,167 +30153,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
-	// Save old columns for decoding existing heap rows.
-	oldCols := make([]catalog.Column, len(tbl.Columns))
-	copy(oldCols, tbl.Columns)
-
-	// If no storage pool is available, just update the catalog (test/unit path).
-	if o.ctx.Pool == nil || tbl.ForeignServerName != "" {
-		if err := o.recordRewriteUndo(tbl, storage.RelFileNode{}, oldCols, nil); err != nil {
-			return err
-		}
-		tbl.Columns = append(tbl.Columns[:dropIdx], tbl.Columns[dropIdx+1:]...)
-		for i := range tbl.Columns {
-			tbl.Columns[i].Ordinal = i
-		}
-		return o.syncConstraintCatalogRow(tbl)
-	}
-
-	rel := o.ctx.Catalog.RelFileNode(tbl)
-	nBlocks, err := o.ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return &ExecError{Code: "XX000", Pos: act.Pos(), Message: err.Error()}
-	}
-
-	// Phase 1: read all visible rows using the OLD column schema.
-	var allRows []Row
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		bufSlot, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if perr != nil {
-			continue
-		}
-		bufSlot.RLock()
-		page := bufSlot.Page()
-		if storage.IsNew(page) {
-			bufSlot.RUnlock()
-			o.ctx.Pool.Unpin(bufSlot)
-			continue
-		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			bufSlot.RUnlock()
-			o.ctx.Pool.Unpin(bufSlot)
-			continue
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tuple, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.TxnMgr, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.MultiXact) {
-				continue
-			}
-			row := acquireRow(len(oldCols))
-			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(row, oldCols, tuple.Data, tuple.Bitmap, storedNatts, nil); decErr != nil {
-				releaseRow(row)
-				continue
-			}
-			// Build a new row with the dropped column removed.
-			newRow := make(Row, len(oldCols)-1)
-			copy(newRow[:dropIdx], row[:dropIdx])
-			copy(newRow[dropIdx:], row[dropIdx+1:])
-			allRows = append(allRows, cloneRowOwned(newRow))
-			releaseRow(row)
-		}
-		bufSlot.RUnlock()
-		o.ctx.Pool.Unpin(bufSlot)
-	}
-
-	// The indexes that reference the dropped column (key or INCLUDE) are
-	// dropped with it.
-	droppedColName := strings.ToLower(act.ColumnName)
-	var droppedIdxs []*catalog.Index
-	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		refsDropped := false
-		for _, c := range idx.Columns {
-			if strings.EqualFold(c, droppedColName) {
-				refsDropped = true
-				break
-			}
-		}
-		if !refsDropped {
-			for _, c := range idx.IncludeColumns {
-				if strings.EqualFold(c, droppedColName) {
-					refsDropped = true
-					break
-				}
-			}
-		}
-		if refsDropped {
-			droppedIdxs = append(droppedIdxs, idx)
-		}
-	}
-	// Before anything changes: ROLLBACK / ROLLBACK TO restore the pages, the
-	// column list and the dropped indexes. M0149-0105.
-	if err := o.recordRewriteUndo(tbl, rel, oldCols, droppedIdxs); err != nil {
-		return err
-	}
-
-	// Phase 2: update the catalog — remove the dropped column and update ordinals.
-	tbl.Columns = append(tbl.Columns[:dropIdx], tbl.Columns[dropIdx+1:]...)
-	for i := range tbl.Columns {
-		tbl.Columns[i].Ordinal = i
-	}
-
-	// Phase 3: drop the indexes that reference the dropped column, then
-	// truncate the heap and remaining indexes.
-	for _, idx := range droppedIdxs {
-		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-		o.ctx.Pool.InvalidateRel(idxRel)
-		_ = o.ctx.Pool.Manager().TruncateRelation(idxRel)
-		idxName := parser.ObjectName{Schema: idx.Schema, Name: idx.Name}
-		_ = o.ctx.Catalog.DropIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	}
-	o.ctx.Pool.InvalidateRel(rel)
-	if terr := o.ctx.Pool.Manager().TruncateRelation(rel); terr != nil {
-		return &ExecError{Code: "XX000", Pos: act.Pos(), Message: terr.Error()}
-	}
-	if o.ctx.FSM != nil {
-		o.ctx.FSM.DropRelation(rel)
-	}
-	if o.ctx.VM != nil {
-		o.ctx.VM.DropRelation(rel)
-	}
-	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-		o.ctx.Pool.InvalidateRel(idxRel)
-		_ = o.ctx.Pool.Manager().TruncateRelation(idxRel)
-		_, _ = createIndexBTree(o.ctx, idx, idxRel)
-	}
-
-	// Phase 4: re-insert all rows with the new column layout and rebuild indexes.
-	// The re-inserts are a rewrite, not changes: not logically decoded.
-	endNoLogical, nerr := beginRewriteNoLogical(o.ctx, rel)
-	if nerr != nil {
-		return nerr
-	}
-	for _, row := range allRows {
-		ptr, werr := writeHeapRowReturning(o.ctx, rel, tbl.Columns, row)
-		if werr != nil {
-			endNoLogical()
-			return werr
-		}
-		if err := maintainUniqueIndexesForInsert(o.ctx, tbl, tbl.Columns, row, ptr); err != nil {
-			return err
-		}
-	}
-	endNoLogical()
-
-	// Phase 5: update catalog heap — delete old pg_class/pg_attribute rows and
-	// re-sync so the dropped column is no longer visible via pg_attribute scans.
-	if catalogHeapSyncAvailable(o.ctx) {
-		if err := o.ctx.MaterializeWriterXID(); err == nil {
-			xmax := o.ctx.Tx.XID
-			for _, dbOid := range tableCatalogDBOids(o.ctx) {
-				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-			}
-		}
-		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-			return fmt.Errorf("DDL catalog sync: %w", syncErr)
-		}
-	}
-	return nil
+	return o.removeColumn(tbl, dropIdx)
 }
 
 // recordAddColumnUndo makes ALTER TABLE ... ADD COLUMN undoable: ROLLBACK,
@@ -30479,46 +30219,6 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
 	return nil
 }
 
-// recordRewriteUndo makes an in-place table rewrite (DROP COLUMN, ALTER
-// COLUMN TYPE) undoable. Both read every row, truncate the heap and its
-// indexes, and re-insert under the current (sub)transaction, so after a
-// ROLLBACK the old tuples were physically gone and the new ones dead: the
-// table came back empty, and its column list stayed changed.
-//
-// PG never loses the old rows: ATRewriteTable writes into a new relfilenode
-// (make_new_heap / finish_heap_swap) whose old file is removed only at
-// commit, and DROP COLUMN only marks the attribute attisdropped. goopg keeps
-// the in-place rewrite and records, before it starts, the before-image of
-// the heap and every index (the TRUNCATE undo, restored by ROLLBACK and by
-// ROLLBACK TO a savepoint taken earlier) and an undo that puts back oldCols
-// and the indexes the rewrite drops. rel zero records only the column undo
-// (a rewrite with no rows to move). M0149-0105.
-func (o *ddlOp) recordRewriteUndo(tbl *catalog.Table, rel storage.RelFileNode, oldCols []catalog.Column, droppedIdxs []*catalog.Index) error {
-	sess, ok := o.ctx.Session.(*BasicSession)
-	if !ok || !sess.TracksDDLUndo() {
-		return nil
-	}
-	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-	if o.ctx.Pool != nil && rel != (storage.RelFileNode{}) {
-		entry, err := truncateUndoFor(o.ctx, rel, o.ctx.Catalog.IndexesOnTable(tbl, dbOid))
-		if err != nil {
-			return &ExecError{Code: "XX000", Message: err.Error()}
-		}
-		sess.RecordTruncate(entry)
-	}
-	cols := append([]catalog.Column(nil), oldCols...)
-	im, _ := o.ctx.Catalog.(*catalog.InMemory)
-	sess.RecordSavepointUndo(func() {
-		tbl.Columns = cols
-		if im != nil {
-			for _, idx := range droppedIdxs {
-				im.RestoreIndex(idx, dbOid)
-			}
-		}
-	})
-	return nil
-}
-
 // canAssignCast is the static assignment-coercibility gate for ALTER TYPE
 // without USING. PG's ATExecAlterColumnType coerces the old column datum with
 // COERCION_ASSIGNMENT (postgres/src/backend/commands/tablecmds.c:14491-14496);
@@ -30554,18 +30254,6 @@ func noUsingCoercionError(colName, targetType string) *ExecError {
 		Message: fmt.Sprintf("column %q cannot be cast automatically to type %s", colName, targetType),
 		Hint:    fmt.Sprintf("You might need to specify \"USING %s::%s\".", colName, targetType),
 	}
-}
-
-// beginRewriteNoLogical opens an in-place rewrite's no-logical window: the
-// rows it re-inserts into rel are HEAP_INSERT_NO_LOGICAL, as PG's rewrite
-// into a relrewrite transient heap is never decoded (xlog
-// no_logical_insert.go). Call the returned function once the re-insert is
-// done. M0149-0061l.
-func beginRewriteNoLogical(ctx *Context, rel storage.RelFileNode) (func(), error) {
-	if err := ctx.MaterializeWriterXID(); err != nil {
-		return nil, err
-	}
-	return xlog.BeginNoLogicalInserts(rel, effectiveWriterXID(ctx)), nil
 }
 
 func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAction, only bool) error {
@@ -30733,13 +30421,13 @@ func checkGeneratedFrom(tbl *catalog.Table, column string) error {
 	return nil
 }
 
-// rewriteTypeChangedIndexRows writes the catalog rows of tbl's indexes anew
-// after ALTER COLUMN TYPE: they name the column's old type and its default
-// operator class (pg_attribute.atttypid, pg_index.indclass). PG drops and
-// creates the indexes (ATPostAlterTypeCleanup); here they keep their OID. Read
-// back with the old class after a restart, a tree would be searched in another
-// key format than it was built in.
-func (o *ddlOp) rewriteTypeChangedIndexRows(tbl *catalog.Table) error {
+// rewriteTableIndexRows writes the catalog rows of tbl's indexes anew. After
+// ALTER COLUMN TYPE they name the column's old type and its default operator
+// class (pg_attribute.atttypid, pg_index.indclass). PG drops and creates the
+// indexes (ATPostAlterTypeCleanup); here they keep their OID. Read back with
+// the old class after a restart, a tree would be searched in another key
+// format than it was built in. After DROP COLUMN they have old column numbers.
+func (o *ddlOp) rewriteTableIndexRows(tbl *catalog.Table) error {
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 		delete(o.ctx.pgKeyDescCache, idx.OID)
 		if err := rewriteIndexCatalogRows(o.ctx, idx); err != nil {
