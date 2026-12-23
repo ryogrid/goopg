@@ -186,6 +186,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-40 USAGE on a schema is not checked: a role with a privilege on the object can use it without USAGE on its schema (PostgreSQL: 42501, and the schema is skipped in the search path)
 - [ ] P14-41 A GRANT on a column by a superuser stores the superuser as grantor, not the table's owner; `ALTER ... OWNER TO` does not adapt attacl
 - [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
+- [ ] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
 - [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [ ] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [ ] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
