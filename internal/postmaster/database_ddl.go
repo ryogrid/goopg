@@ -536,18 +536,21 @@ func databaseRenameFromAlter(norm string) (name, newName string, ok bool) {
 // new-name-already-exists (42710) checks, then re-keys the catalog database
 // registry (preserving the oid). liveDBName is the calling connection's own
 // database (tryHandleDatabaseDDL's parameter of the same name), needed for
-// the currently-open-database check. Not modelled here (see the deferral
-// ledger): the superuser/CREATEDB-and-owner privilege check PG runs before
-// the rename (like every other database-DDL privilege check in this
-// handler, accept-and-ignore today). The shared pg_database heap row gets the
+// the currently-open-database check. The shared pg_database heap row gets the
 // new name too (M0149-0128). M0134-0117.
-func (s *Server) renameDatabase(name, newName, liveDBName string) error {
+func (s *Server) renameDatabase(name, newName, liveDBName, actingRole string) error {
 	im, isInMem := s.cfg.Catalog.(*catalog.InMemory)
 	if !isInMem || im == nil {
 		return &databaseDDLError{code: errcodes.SystemError, msg: "database rename requires an in-memory catalog"}
 	}
 	if !im.HasDatabase(name) {
 		return &databaseDDLError{code: errcodes.UndefinedObject, msg: fmt.Sprintf("database %q does not exist", name)}
+	}
+	if err := s.checkDatabaseOwner(name, actingRole); err != nil {
+		return err
+	}
+	if !s.mayCreateDatabases(actingRole) {
+		return &databaseDDLError{code: errcodes.InsufficientPrivilege, msg: "permission denied to rename database"}
 	}
 	if strings.EqualFold(name, liveDBName) {
 		return &databaseDDLError{code: errcodes.FeatureNotSupported, msg: "current database cannot be renamed"}
@@ -774,13 +777,7 @@ func extractFirstIdentifierSpan(s string) (name string, end int) {
 // for a CREATE/DROP/ALTER(SET/RESET) DATABASE statement. Mirrors
 // upstream's tag.
 func databaseDDLCommandTag(sql string) string {
-	if _, _, ok := parseAlterDatabaseTablespace(sql); ok {
-		return "ALTER DATABASE"
-	}
-	if _, ok := parseAlterDatabaseConfig(sql); ok {
-		return "ALTER DATABASE"
-	}
-	if _, _, ok := databaseRenameFromAlter(normalizeCompatSQL(sql)); ok {
+	if strings.HasPrefix(normalizeCompatSQL(sql), "alter database ") {
 		return "ALTER DATABASE"
 	}
 	kind, _ := classifyDatabaseDDL(sql)
@@ -796,10 +793,8 @@ func databaseDDLCommandTag(sql string) string {
 
 // resolveActingRoleOID resolves actingRole (the connTx.NonSuperuserRole
 // convention: "" means the bootstrap superuser) to a role OID, for recording
-// as pg_database.datdba / checking DROP DATABASE ownership. Falls back to
-// catalog.BootstrapSuperuserOID when the catalog doesn't expose RoleOID or
-// the name isn't registered — defensive; a live session's own effective role
-// is always registered in practice.
+// as pg_database.datdba and for the permission checks. Falls back to
+// catalog.BootstrapSuperuserOID only when the catalog has no roles.
 func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 	if actingRole == "" {
 		return catalog.BootstrapSuperuserOID
@@ -808,10 +803,10 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 	if !ok {
 		return catalog.BootstrapSuperuserOID
 	}
-	if oid, found := im.RoleOID(actingRole); found {
-		return oid
-	}
-	return catalog.BootstrapSuperuserOID
+	// 0, no role at all, when the role was dropped under the session: it must
+	// not act as the bootstrap superuser.
+	oid, _ := im.RoleOID(actingRole)
+	return oid
 }
 
 // resolveCreateDatabaseTemplate resolves templateName to the real dbOid
@@ -1204,7 +1199,7 @@ func (s *Server) removeDatabasePhysicalDirectory(oid uint32) {
 // whole new database registration/directory, but rollbackTemplateCopy keeps
 // the in-memory catalog's per-oid namespace map from carrying a half-copied
 // table set even for that brief window.
-func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table) error {
+func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table, objects *catalog.TemplateObjects) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1231,7 +1226,7 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// copied, as PG copies the template's catalogs verbatim: owner,
 		// NOT NULL and CHECK constraints, relfilenode, reloptions
 		// (M0149-0029a; before, only the name and columns were carried).
-		newTbl := cloneTemplateTable(srcTbl, newOid)
+		newTbl := cloneTemplateTable(srcTbl, newOid, objects)
 		if err := im.TryRegisterUserTable(newTbl, newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)
@@ -1278,7 +1273,7 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 // the template, and the planner statistics dropped (the new database has
 // its own pg_statistic, empty until ANALYZE — PG copies pg_statistic too,
 // ledgered).
-func cloneTemplateTable(src *catalog.Table, newOid uint32) *catalog.Table {
+func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.TemplateObjects) *catalog.Table {
 	t := *src
 	t.DBOid = newOid
 	t.Stats = nil
@@ -1288,6 +1283,16 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32) *catalog.Table {
 	t.NotNullConstraints = append([]catalog.NamedNotNullConstraint(nil), src.NotNullConstraints...)
 	t.ForeignKeys = append([]catalog.ForeignKey(nil), src.ForeignKeys...)
 	t.Triggers = append([]catalog.Trigger(nil), src.Triggers...)
+	for i := range t.Triggers {
+		trig := &t.Triggers[i]
+		if objects != nil && trig.FuncOID >= catalog.FirstUserOID {
+			trig.FuncOID = objects.OIDs[catalog.ObjectAddress{Class: catalog.ProcedureRelationId, OID: trig.FuncOID}]
+		}
+		if trig.WhenExpr != nil {
+			trig.StoredWhen = "" // it may call functions of the template
+		}
+	}
+	t.InternalTriggers = append([]catalog.Trigger(nil), src.InternalTriggers...)
 	t.Policies = append([]catalog.PolicyInfo(nil), src.Policies...)
 	t.Rules = append([]catalog.RuleInfo(nil), src.Rules...)
 	t.ForeignOptions = append([]string(nil), src.ForeignOptions...)
@@ -1776,18 +1781,6 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	return nil
 }
 
-// actingRoleIsSuperuser reports whether actingRole (see resolveActingRoleOID)
-// currently holds the SUPERUSER attribute — the escape hatch dropdb()'s
-// object_ownercheck grants a superuser regardless of database ownership.
-func (s *Server) actingRoleIsSuperuser(actingRole string) bool {
-	oid := s.resolveActingRoleOID(actingRole)
-	im, ok := s.cfg.Catalog.(*catalog.InMemory)
-	if !ok {
-		return oid == catalog.BootstrapSuperuserOID
-	}
-	return im.IsSuperuser(oid)
-}
-
 // tryHandleDatabaseDDL returns (handled, notice, err). When handled is true
 // the dispatch path should NOT fall through to compatNoopCommandTag.
 //
@@ -1831,14 +1824,30 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		return true, "", s.alterDatabaseSetTablespace(db, spc, liveDBName, actingRole)
 	}
 	if op, ok := parseAlterDatabaseConfig(sql); ok {
+		if err := s.checkDatabaseOwner(s.settingDatabaseName(op.dbName), actingRole); err != nil {
+			return true, "", err
+		}
 		return s.applyAlterDatabaseConfig(op, liveDBName, resolveCurrent)
 	}
 	if oldName, newName, ok := databaseRenameFromAlter(normalizeCompatSQL(sql)); ok {
-		return true, "", s.renameDatabase(oldName, newName, liveDBName)
+		return true, "", s.renameDatabase(oldName, newName, liveDBName, actingRole)
+	}
+	if db, owner, ok := parseAlterDatabaseOwner(sql); ok {
+		return true, "", s.alterDatabaseOwner(db, owner, roleActor{acting: actingRole, session: st.sessionUser()})
+	}
+	if m := alterDatabaseNameRe.FindStringSubmatch(sql); m != nil {
+		// The option list and REFRESH COLLATION VERSION, which the
+		// compatibility tier accepts without effect.
+		err := s.checkDatabaseOwner(sqlIdentName(m[1]), actingRole)
+		return err != nil, "", err
 	}
 	kind, name := classifyDatabaseDDL(sql)
 	if kind == databaseDDLNone {
 		return false, "", nil
+	}
+	if st != nil && st.inBlock {
+		return true, "", &databaseDDLError{code: errcodes.ActiveSQLTransaction,
+			msg: databaseDDLCommandTag(sql) + " cannot run inside a transaction block"}
 	}
 	if name == "" {
 		return true, "", &databaseDDLError{code: errcodes.SyntaxError, msg: "missing database name"}
@@ -1863,8 +1872,15 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		if err != nil {
 			return true, "", err
 		}
+		owner, err := s.checkCreateDatabase(sql, actingRole)
+		if err != nil {
+			return true, "", err
+		}
 		srcOid, tmplTables, tmplSequences, tmplViews, tmplMatViews, err := s.resolveCreateDatabaseTemplate(templateName)
 		if err != nil {
+			return true, "", err
+		}
+		if err := s.checkCopyDatabase(templateName, actingRole); err != nil {
 			return true, "", err
 		}
 		// M0122-0008: validate ENCODING option before creating the
@@ -1951,7 +1967,6 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 				}
 			}
 		}
-		owner := s.resolveActingRoleOID(actingRole)
 		oid, err := cat.CreateDatabase(name, owner)
 		if err != nil {
 			if errors.Is(err, catalog.ErrDatabaseExists) {
@@ -2077,7 +2092,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			// register fresh catalog.Table entries under the new dbOid BEFORE
 			// the WAL append below makes the CREATE durable — same physical-
 			// artifact-before-commit ordering as createDatabasePhysicalDirectory.
-			if cerr := s.copyTemplateTables(srcOid, oid, tmplTables); cerr != nil {
+			if cerr := s.copyTemplateTables(srcOid, oid, tmplTables, tmplObjects); cerr != nil {
 				s.rollbackTemplateCopy(oid)
 				_ = cat.DropDatabase(name)
 				s.removeDatabasePhysicalDirectory(oid)
@@ -2181,11 +2196,8 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// aclchk.c's "must be owner of database %s"). Checked immediately
 		// after the existence lookup, before every other guard below —
 		// matches dbcommands.c's real ordering.
-		if owner := cat.DatabaseOwner(name); owner != s.resolveActingRoleOID(actingRole) && !s.actingRoleIsSuperuser(actingRole) {
-			return true, "", &databaseDDLError{
-				code: errcodes.InsufficientPrivilege,
-				msg:  fmt.Sprintf("must be owner of database %s", name),
-			}
+		if err := s.checkDatabaseOwner(name, actingRole); err != nil {
+			return true, "", err
 		}
 		// PG: dropdb(), "Disallow dropping a DB that is marked istemplate"
 		// (ERRCODE_WRONG_OBJECT_TYPE). goopg has no ALTER DATABASE ...
@@ -2631,6 +2643,15 @@ func (s *Server) markDatabaseInvalid(name string, oid uint32) bool {
 type ddlCallState struct {
 	ctx         context.Context
 	lockBackend lmgr.BackendID
+	session     string // session user
+	inBlock     bool   // inside a transaction block
+}
+
+func (st *ddlCallState) sessionUser() string {
+	if st == nil {
+		return ""
+	}
+	return st.session
 }
 
 func (st *ddlCallState) context() context.Context {

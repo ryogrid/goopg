@@ -408,7 +408,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 			// pronamespace: use schema OID. public=2200, pg_catalog=11.
 			// For user-created schemas, look up the OID from the catalog.
 			ns := "2200" // default to public
-			switch strings.ToLower(r.Schema) {
+			switch r.Schema {
 			case "pg_catalog":
 				ns = "11"
 			case "public", "":

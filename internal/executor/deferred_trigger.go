@@ -135,7 +135,7 @@ func fireDeferredTriggerEvents(ctx *Context, events []DeferredTriggerEvent) erro
 		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
-			continue
+			return missingTriggerFunction(trig)
 		}
 		trigCtx := &plpgsqlTrigCtx{
 			OldRow:  e.OldRow,

@@ -308,7 +308,7 @@ func (o *foreignScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 // locks them.
 func openForeignRels(ctx *Context, plan *optimizer.ForeignScan) error {
 	for _, rel := range plan.BaseRels() {
-		if !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
+		if !ctx.permsChecked && !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", rel.Table.Name)}
 		}
 	}

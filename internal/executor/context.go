@@ -30,6 +30,9 @@ import (
 type Context struct {
 	// portal marks the context of a cursor's plan (NewPortalContext).
 	portal bool
+	// permsChecked says that checkPlanPermissions accepted the running
+	// statement; a plan that did not pass there is checked by its scans.
+	permsChecked bool
 	// Ctx, when non-nil, is the per-query cancellable context. Operators
 	// poll Ctx.Err() periodically to detect query cancellation
 	// (CancelRequest / psql Ctrl-C → SQLSTATE 57014).
@@ -841,6 +844,12 @@ type Context struct {
 	// so without this hook the two role-DDL paths silently diverge
 	// (root-0021; the recurring sibling-path trap). Set by dispatch.
 	OnRoleDropped func(name string)
+
+	// CompatDDL runs the statements the grammar does not have and the server
+	// layer handles from their text: CREATE / ALTER ROLE, ALTER DATABASE and
+	// CREATE SCHEMA. PL/pgSQL offers it what the parser refuses. handled is
+	// false for any other text.
+	CompatDDL func(c *Context, sql string) (handled bool, err error)
 
 	// OnCommitDDL, when non-nil, notifies the server layer that the COMMIT
 	// transaction pass ran a catalog-changing DDL (an ON COMMIT DROP). The

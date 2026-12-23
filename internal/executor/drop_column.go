@@ -90,11 +90,18 @@ func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 	tbl.ForeignKeys = slices.DeleteFunc(slices.Clone(fks), func(fk catalog.ForeignKey) bool {
 		return slices.ContainsFunc(fk.Columns, is)
 	})
+	if err := removeInternalTriggers(ctx, func(t *catalog.Trigger) bool {
+		return slices.ContainsFunc(fks, func(fk catalog.ForeignKey) bool {
+			return fk.OID == t.ConstraintOID && slices.ContainsFunc(fk.Columns, is)
+		})
+	}); err != nil {
+		return err
+	}
 	tbl.NotNullConstraints = slices.DeleteFunc(slices.Clone(notNull), func(nn catalog.NamedNotNullConstraint) bool {
 		return is(nn.ColName)
 	})
 
-	for _, seq := range sequencesOwnedByColumn(tbl, column, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, seq := range ownedSequences(ctx.Catalog, tbl.OID, column, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		saveSequences(ctx, false, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), seq)
 		DropSequence(seq, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		o.dropOwnedSequenceRelation(seq)
@@ -199,6 +206,11 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 		if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
 			sess.RecordSavepointUndo(func() { im.RestoreIndex(idx, dbOid) })
 		}
+	}
+	if err := removeInternalTriggers(ctx, func(t *catalog.Trigger) bool {
+		return t.FuncOID == uniqueKeyRecheckOID && t.ConstrIndOID == idx.OID
+	}); err != nil {
+		return err
 	}
 	if ctx.Pool != nil && ctx.Pool.Exists(rel) {
 		if err := dropRelationStorage(ctx, rel, false); err != nil {

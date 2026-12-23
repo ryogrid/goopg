@@ -78,7 +78,7 @@ func appendRefQualifiers(b *strings.Builder, v reflect.Value, depth int) {
 		}
 		if cr, ok := v.Interface().(*parser.ColumnRef); ok {
 			b.WriteByte('|')
-			b.WriteString(strings.ToLower(cr.Schema))
+			b.WriteString(cr.Schema)
 			b.WriteByte('.')
 			b.WriteString(strings.ToLower(cr.Table))
 			return

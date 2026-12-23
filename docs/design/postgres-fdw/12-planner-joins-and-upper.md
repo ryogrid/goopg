@@ -396,11 +396,43 @@ relations exist (`upperRels`). Together with P17's partitionwise aggregation. In
 `ORDER BY` an expression that a view computes: the pathkey is the view's column and not its expression; expand it when the view is flattened (`setQueryPathkeys` runs with `ctx.pulledDerived` known). A hashed subquery is planned before its use is known: `subplan_is_hashable` (subselect.c) decides after planning in PostgreSQL too, but on
 the columns that the outer query needs; P18-5. "Another scan order": which side starts first follows from the plan; what then remains is a test matter.
 
-**Permissions.** `SELECT s2.a FROM s2, s1 WHERE false` and `EXPLAIN` of any query succeed without rights on s1. Each scan checks for itself when it opens (`executor/operators_storage.go:1609`, `operators_indexonly.go:152`, `fdwapi.go:326`). PostgreSQL checks all `RTEPermissionInfo` in `InitPlan` →
-`ExecCheckPermissions` (execMain.c:582), so also for EXPLAIN and for relations that the plan dropped. Change: the resolver records `(relation, role, required bits, columns)` per statement in `rtableScope` and the root plan carries the list; `checkPermissions` runs before the first Open, in EXPLAIN too, and the checks in the scans go away.
-The role of an entry is *empty* for "the user who runs the statement" (`checkAsUser` = 0) and is filled in at the check; relations inside a view carry the view's owner. The check runs at **every execution**, also of a finished plan: a plan
-in the cache is shared by all sessions (document 15 §7), and `PREPARE; SET ROLE; EXECUTE` must fail or pass for the new role. A role fixed while planning would give the rights of whoever planned first. Test both, and a view, with two roles.
-No row leaks today, but existence and plans do. The error has no position: goopg prints a LINE that PostgreSQL does not. Size M; removes "permissions are checked when a scan starts" (scan).
+**Permissions (P16-16, done).** Before, each scan checked for itself when it opened, so `SELECT s2.a FROM s2, s1 WHERE false` and `EXPLAIN` of any query succeeded without rights on s1, a scan type could be forgotten (the bitmap scan was, and returned rows), `MERGE` and `UPDATE ... WHERE` missed rights,
+and a right on columns counted for nothing. PostgreSQL checks all `RTEPermissionInfo` in `InitPlan` → `ExecCheckPermissions` (execMain.c:582). Now `optimizer/permissions.go` lists the relations with the role, the bits and the columns, the top node of the plan carries the list, and `LockPlan`, which every execution
+passes, checks it (`executor/permissions.go`), in EXPLAIN too.
+- The list comes from a pass of its own over the statement as parsed, not from the planner's resolver: the planner rewrites the statement (views, sublinks, CTEs, dropped joins) before it resolves names, and resolves some of them several times. The pass resolves names only. One that it cannot resolve counts as a whole-row reference to every relation in sight, so a gap refuses and does not leak.
+- System catalogs: everybody may read the virtual ones, nothing more. Only a superuser writes a system catalog, whatever was granted (`pg_class_aclmask_ext`; `aclObject.superuserOnly`), and nobody truncates one. A system view, a virtual table here, is refused as a view that cannot be updated, except `UPDATE pg_settings`. `LOCK TABLE` needs the rights of `LockTableAclCheck`, below a view those of its owner. `TestPort_RelationPermissions` compares each relation of `pg_catalog` and `information_schema`, and each kind of user relation under each grant, with PostgreSQL 18.3. The first version let every role write the virtual catalogs.
+- The role of an entry is *empty* for "the user who runs the statement" (`checkAsUser` = 0) and is filled in at the check, since a plan in the cache is shared by all sessions (document 15 §7) and `PREPARE; SET ROLE; EXECUTE` must go by the new role. Relations inside a view carry the view's owner, whom a superuser too is checked as.
+- The checks in the scans stay for a plan that is opened without `LockPlan` (tests do), and are skipped otherwise (`Context.permsChecked`).
+- Rights on columns count now, so a column `GRANT` checks the grantor (`grantableColumnPrivs`). A right on a system column (`GRANT SELECT (tableoid)`) is not stored, and refused.
+- `MERGE` marks its names by the clause: an INSERT sees the source only. A CTE that nothing refers to asks for nothing.
+- Row security is not part of this: goopg stores policies and does not apply them.
+
+**Permissions of DDL (P16-24).** Statements that change objects had almost no permission checks. The first part covers
+roles and databases, which the grammar does not have: `postmaster/role_stmt.go` parses the option list of `CREATE` / `ALTER ROLE`
+from tokens (before, options were looked for in the text, so a password with ` superuser ` in it made a superuser) and holds
+the rules of `commands/user.c`; `postmaster/database_perm.go` those of `commands/dbcommands.c`. A role that a
+`CREATEROLE` user creates is granted to that user with the admin option by the bootstrap superuser, as `CreateRole` does; without
+that the user could not alter it. Roles that an older version created this way have no such grant: a superuser has to
+give it (`GRANT r TO creator WITH ADMIN OPTION, INHERIT FALSE, SET FALSE`). PL/pgSQL hands text that the parser refuses to
+`Context.CompatDDL`, and reports a syntax error for the rest; before, `EXECUTE` dropped it without a word.
+
+The second part covers all other objects. `executor/ddl_permissions.go` checks a statement before it looks at anything else, so that a
+missing right is reported before a missing column or a dependency: ownership (`check_object_ownership`), `CREATE` on the schema or
+database, the rules for a new owner, and for everybody that system catalogs stay as they are. An object that does not exist is left to
+the statement. `REINDEX`, `CLUSTER`, `VACUUM`, `ANALYZE` and `CHECKPOINT` check in their operators, a foreign key where it is made
+(`REFERENCES` on the referenced columns), GRANT on a type, database or parameter through `restrictOldGrant`. Internal work runs as
+the bootstrap superuser, or below this check, and is not affected.
+
+- Collations, conversions, text search objects, aggregates and extended statistics now record who creates them. Those from an older
+  version belong to the bootstrap superuser, as before.
+- Unqualified collations, conversions and text search objects still go to `public`, whatever `search_path` says; the check is on
+  `public` too.
+- Statements that goopg accepts without doing anything are not checked: `COMMENT ON` a database, role, tablespace, language, event
+  trigger, publication, subscription, operator, conversion or text search object, `ALTER MATERIALIZED VIEW ... RENAME` / `SET`,
+  `ALTER OPERATOR`, `GRANT ON TABLESPACE`. Whoever implements one adds its check.
+
+The answers in `testport/testdata/permissions/*.txt` come from PostgreSQL 18.3
+(`go test -run TestPort_DDLPermissions -args -permissions-oracle <dsn>` writes them).
 
 ## 9. Violations of the coupling rule
 
@@ -463,7 +495,8 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 | P16-13 | Constants, gates on outer rows, HAVING (§7) | P16-4 | M | `pseudoconstant_gate.go`, `havingtowhere.go`, `foreignclause.go`, `joinsearchseam.go` | 696; join "a constant is not carried over", "checks the condition on the outer row above"; upper "keeps a condition on an InitPlan" |
 | P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
 | P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
-| P16-16 | Permission checks before execution (§8) | – | M | `rtableScope`, `executor`, `postmaster` | scan "permissions are checked when a scan starts" |
+| P16-16 | done: permission checks before execution (§8) | – | M | `optimizer/permissions.go`, `executor/permissions.go` | scan "permissions are checked when a scan starts" |
+| P16-24 | done: permission checks of DDL (§8) | – | L | `executor/ddl_permissions.go`, `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
 | P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |
 | P16-18 | `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8) | – | M | `foreignupper.go`, `contrib/postgresfdw/upper.go`, `rexpr/resolve.go` | 929, 934, 959 |
 

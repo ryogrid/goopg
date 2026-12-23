@@ -35,6 +35,7 @@ func TestNextvalRequiresUsageOrUpdatePrivilege(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	im.RegisterRole("bob")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "bob"
 	if err := runDDL(t, ctx, "CREATE SEQUENCE seq_nextval_acl"); err != nil {
 		t.Fatalf("create sequence: %v", err)
@@ -101,6 +102,7 @@ func TestCurrvalRequiresSelectOrUsagePrivilege(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	im.RegisterRole("bob")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "bob"
 	if err := runDDL(t, ctx, "CREATE SEQUENCE seq_currval_acl"); err != nil {
 		t.Fatalf("create sequence: %v", err)
@@ -168,6 +170,7 @@ func TestSetvalRequiresUpdatePrivilege(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	im.RegisterRole("bob")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "bob"
 	if err := runDDL(t, ctx, "CREATE SEQUENCE seq_setval_acl"); err != nil {
 		t.Fatalf("create sequence: %v", err)
@@ -222,6 +225,7 @@ func TestLastvalRequiresSelectOrUsagePrivilege(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	im.RegisterRole("bob")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "bob"
 	if err := runDDL(t, ctx, "CREATE SEQUENCE seq_lastval_acl"); err != nil {
 		t.Fatalf("create sequence: %v", err)
@@ -297,6 +301,7 @@ func TestSequenceOwnerACLRevokedDeniesOwner(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	im.RegisterRole("bob")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "bob"
 	if err := runDDL(t, ctx, "CREATE SEQUENCE seq_owner_revoked_acl"); err != nil {
 		t.Fatalf("create sequence: %v", err)
@@ -383,6 +388,7 @@ func TestAlterSequenceRequiresOwnership(t *testing.T) {
 	im.RegisterRoleWithOID("bob", 100001)
 	im.RegisterRoleWithOID("alice", 100002)
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "bob"
 	if err := runDDL(t, ctx, "CREATE SEQUENCE seq_alter_acl"); err != nil {
 		t.Fatalf("create sequence: %v", err)

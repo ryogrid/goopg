@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,7 +57,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// DATABASE need no such pre-check because the parser has no grammar for
 	// them at all (parser.Parse always fails, hitting the bypass below).
 	if kind, _ := classifyDatabaseDDL(sql); kind == databaseDDLDrop {
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 	}
@@ -80,7 +81,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			}
 			return s.writeQueryError(w, qerr.Code, qerr.Message, extra...)
 		}
-		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
+		if handled, err := s.handleDatabaseDDLBypass(&ddlCallState{ctx: ctx, lockBackend: connTx.LockBackendID, session: connTx.SessionUser, inBlock: connTx.InExplicit()}, sql, connTx.DBName, connTx.actingRole(), resolveCurrentGUC, w); handled {
 			return err
 		}
 		// A multi-statement batch whose FIRST statement is CREATE/DROP ROLE
@@ -91,7 +92,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		// Peel the leading role statement off, handle it, then recurse on the
 		// remainder so every statement runs. M0118-0008.
 		if first, rest, ok := splitLeadingRoleDDL(sql); ok {
-			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.actingRole()); handled {
+			if handled, herr := s.tryHandleRoleDDL(first, connTx.DBName, resolveCurrentGUC, connTx.actingRole(), connTx.SessionUser); handled {
 				if herr != nil {
 					return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
 				}
@@ -108,7 +109,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		// Role DDL (CREATE/DROP ROLE/USER) is not yet in the parser but needs
 		// actual role tracking so DROP ROLE fails on nonexistent roles.
-		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.actingRole()); handled {
+		if handled, herr := s.tryHandleRoleDDL(sql, connTx.DBName, resolveCurrentGUC, connTx.actingRole(), connTx.SessionUser); handled {
 			if herr != nil {
 				return s.writeQueryError(w, roleErrorSQLState(herr), herr.Error(), roleErrorDetailFields(herr)...)
 			}
@@ -129,7 +130,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		}
 		if first, rest, tag, ok := splitLeadingCompatNoopDDL(sql); ok {
 			if tag == "CREATE SCHEMA" {
-				if werr := s.registerCompatNoopSchema(first, connTx.actingRole(), connTx.SessionUser); werr != nil {
+				if werr := s.registerCompatNoopSchema(first, connTx.DBName, connTx.actingRole(), connTx.SessionUser); werr != nil {
 					return s.writeQueryError(w, compatNoopSchemaErrorCode(werr), werr.Error())
 				}
 			}
@@ -147,7 +148,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if !isMultiStatementSQL(sql) {
 			if tag, ok := compatNoopCommandTag(sql); ok {
 				if tag == "CREATE SCHEMA" {
-					if werr := s.registerCompatNoopSchema(sql, connTx.actingRole(), connTx.SessionUser); werr != nil {
+					if werr := s.registerCompatNoopSchema(sql, connTx.DBName, connTx.actingRole(), connTx.SessionUser); werr != nil {
 						return s.writeQueryError(w, compatNoopSchemaErrorCode(werr), werr.Error())
 					}
 				}
@@ -506,6 +507,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	ectx.OnRoleDropped = func(name string) {
 		_ = s.unregisterRole(name, true)
 		s.removeRoleCredential(name)
+	}
+	ectx.CompatDDL = func(c *executor.Context, sql string) (bool, error) {
+		return s.compatDDLInFunction(c, sql, sess)
 	}
 	// ON COMMIT DROP at transaction COMMIT changes the catalog with no DDL
 	// statement to trip the per-statement invalidation below; runOnCommit
@@ -2052,16 +2056,10 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 // into an ordered list of user schemas (pg_catalog and information_schema excluded).
 func parseSearchPathSchemas(sp string) []string {
 	var out []string
-	for _, raw := range strings.Split(sp, ",") {
-		s := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
-		if s == "" || s == "$user" {
-			continue
+	for _, s := range misc.SearchPath(sp) {
+		if s != "$user" && s != "pg_catalog" && s != "information_schema" {
+			out = append(out, s)
 		}
-		lc := strings.ToLower(s)
-		if lc == "pg_catalog" || lc == "information_schema" {
-			continue
-		}
-		out = append(out, s)
 	}
 	if len(out) == 0 {
 		out = []string{"public"}
@@ -2100,13 +2098,7 @@ func publicSchemaVisible(getSetting func(name string) (string, bool)) bool {
 			sp = eff
 		}
 	}
-	for _, raw := range strings.Split(sp, ",") {
-		s := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
-		if strings.EqualFold(s, "public") {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(misc.SearchPath(sp), "public")
 }
 
 func compatNoopCommandTag(sql string) (string, bool) {
@@ -2198,7 +2190,7 @@ func splitLeadingCompatNoopDDL(sql string) (first, rest, tag string, ok bool) {
 // registers and persists identically regardless of which protocol the
 // client used. M0119-0004-ACLHEAP follow-up (loop #86, item (3) of the
 // loop #84 row).
-func (s *Server) registerCompatNoopSchema(sql string, actingRole, sessionUser string) error {
+func (s *Server) registerCompatNoopSchema(sql, database, actingRole, sessionUser string) error {
 	norm := normalizeCompatSQL(sql)
 	// PG parity (parse_utilcmd.c transformCreateSchemaStmt/setSchemaName,
 	// ERRCODE_INVALID_SCHEMA_DEFINITION): every schema-qualified object name
@@ -2237,34 +2229,49 @@ func (s *Server) registerCompatNoopSchema(sql string, actingRole, sessionUser st
 	if schemaName == "" {
 		return nil
 	}
-	s.cfg.Catalog.RegisterSchema(schemaName, catalog.NamespaceDBOid(s.currentDatabaseOidForCompat()))
-	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+	dbOid := uint32(catalog.DefaultDBOid)
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if ok {
+		if oid, found := im.ResolveDatabaseOid(database); found {
+			dbOid = oid
+		}
+		who := roleActor{acting: actingRole, session: sessionUser}
+		owner := uint32(0)
+		if hdr, ok := parseCreateSchemaHeader(norm); ok && hdr.authRole != "" {
+			name := resolveSchemaAuthRole(hdr.authRole, actingRole, sessionUser)
+			if name == "" {
+				name = "postgres"
+			}
+			oid, found := im.RoleOID(name)
+			if !found {
+				return &roleError{code: errcodes.UndefinedObject, msg: fmt.Sprintf("role \"%s\" does not exist", name)}
+			}
+			owner = oid
+		}
+		if err := executor.CheckCreateSchema(im, s.rights(who).oid, owner, database); err != nil {
+			return roleErrFrom(err)
+		}
+	}
+	s.cfg.Catalog.RegisterSchema(schemaName, catalog.NamespaceDBOid(dbOid))
+	if ok {
 		role := actingRole
 		if hdr, ok := parseCreateSchemaHeader(norm); ok && hdr.authRole != "" {
 			role = resolveSchemaAuthRole(hdr.authRole, actingRole, sessionUser)
 		}
 		if owner, ok := im.RoleOID(role); ok && owner != catalog.BootstrapSuperuserOID {
-			im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(s.currentDatabaseOidForCompat()))
+			im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(dbOid))
 		}
-		executor.ApplySchemaDefaultACL(im, schemaName, s.currentDatabaseOidForCompat())
+		executor.ApplySchemaDefaultACL(im, schemaName, dbOid)
 	}
 	// B1.1: persist via a real pg_namespace heap row (frozen-xid variant —
 	// this branch handles CREATE SCHEMA forms the parser rejects and runs
 	// without a live transaction). The parsed CompatNoopStmt path journals
 	// the same row from execCompatNoop under the statement's xid. Replaces
 	// the bespoke RecordKindCreateSchema record (M0110-0003, retired).
-	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok || s.cfg.Pool == nil {
 		return nil
 	}
-	return executor.SyncCompatSchemaToCatalogHeap(s.cfg.Pool, im, s.currentDatabaseOidForCompat(), schemaName)
-}
-
-// currentDatabaseOidForCompat resolves the catalog-write database for the
-// parse-recovery compat paths (no session in scope): DefaultDBOid routing,
-// same as every catalog write from the postgres/default databases.
-func (s *Server) currentDatabaseOidForCompat() uint32 {
-	return catalog.DefaultDBOid
+	return executor.SyncCompatSchemaToCatalogHeap(s.cfg.Pool, im, dbOid, schemaName)
 }
 
 // schemaNameFromCreate extracts the schema name from a normalised CREATE SCHEMA statement.
@@ -2296,6 +2303,10 @@ func (e *schemaQualMismatchError) Error() string { return e.msg }
 func compatNoopSchemaErrorCode(err error) errcodes.Code {
 	if _, ok := err.(*schemaQualMismatchError); ok {
 		return errcodes.InvalidSchemaDefinition
+	}
+	var re *roleError
+	if errors.As(err, &re) {
+		return re.code
 	}
 	return errcodes.SystemError
 }

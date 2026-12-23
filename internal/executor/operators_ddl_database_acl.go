@@ -109,8 +109,17 @@ func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
 	if len(privs) == 0 {
 		return nil
 	}
-	for _, dbOid := range oids {
-		if err := o.applyDatabaseACLChange(im, dc, dbOid, privs, grantees); err != nil {
+	for i, dbOid := range oids {
+		name := strings.Trim(dc.DatabaseNames[i], `"`)
+		allowed, grantor, err := restrictOldGrant(o.ctx, im, aclGrantSpec{revoke: dc.Revoke, class: "database", objName: name},
+			im.DatabaseOwner(name), im.DatabaseACLText(dbOid), "CTc", "Tc", privs)
+		if err != nil {
+			return err
+		}
+		if len(allowed) == 0 {
+			continue
+		}
+		if err := o.applyDatabaseACLChange(im, dc, dbOid, allowed, grantees, grantor); err != nil {
 			return err
 		}
 	}
@@ -123,7 +132,7 @@ func (o *ddlOp) execDatabaseACLChange(dc *parser.DatabaseACLChange) error {
 // one — the single-database version of this code lived inline, which is how
 // "only the live database" became a property of the statement rather than of
 // the loop that drives it.
-func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.DatabaseACLChange, dbOid uint32, privs, grantees []string) error {
+func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.DatabaseACLChange, dbOid uint32, privs, grantees []string, grantor string) error {
 	if err := claimACLChange(o.ctx, im, dbOid); err != nil {
 		return err
 	}
@@ -153,7 +162,7 @@ func (o *ddlOp) applyDatabaseACLChange(im *catalog.InMemory, dc *parser.Database
 		}
 		for _, role := range grantees {
 			for _, p := range privs {
-				im.GrantTablePrivilegeAs(dbOid, role, p, dc.WithGrantOption, o.ctx.ActingRole())
+				im.GrantTablePrivilegeAs(dbOid, role, p, dc.WithGrantOption, grantor)
 			}
 		}
 	}

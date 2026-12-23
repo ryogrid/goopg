@@ -335,7 +335,7 @@ func statsResolveRelation(ctx *Context, schema, rel string, pos int) (tbl *catal
 			return nil, false, &ExecError{Code: "42809", Pos: pos,
 				Message: fmt.Sprintf("cannot modify statistics for relation \"%s\"", t.Name)}
 		}
-		if !maintenancePermitted(ctx, t) {
+		if !vacuumPermitted(ctx, t) {
 			return nil, false, &ExecError{Code: "42501", Pos: pos,
 				Message: fmt.Sprintf("permission denied for table %s", t.Name)}
 		}

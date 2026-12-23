@@ -76,6 +76,11 @@ func TestExecTypeACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 func TestExecDatabaseACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	dbOid := cat.DBOID()
+	if err := (&ddlOp{ctx: &Context{Catalog: cat, CurrentDatabase: "postgres"}}).execDatabaseACLChange(&parser.DatabaseACLChange{
+		Privileges: []string{"CONNECT"}, DatabaseNames: []string{"postgres"}, Grantees: []string{"bob"}, WithGrantOption: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	op := &ddlOp{ctx: &Context{Catalog: cat, CurrentDatabase: "postgres", NonSuperuserRole: "bob"}}
 
 	dc := &parser.DatabaseACLChange{
@@ -87,7 +92,7 @@ func TestExecDatabaseACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 		t.Fatalf("execDatabaseACLChange: %v", err)
 	}
 
-	want := "{=Tc/postgres,postgres=CTc/postgres,charlie=c/bob}"
+	want := "{=Tc/postgres,postgres=CTc/postgres,bob=c*/postgres,charlie=c/bob}"
 	if got := cat.DatabaseACLText(dbOid); got != want {
 		t.Fatalf("datacl after impersonated GRANT = %q; want %q", got, want)
 	}
@@ -98,6 +103,11 @@ func TestExecDatabaseACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 // the same grantor-aware GrantTablePrivilegeAs primitive.
 func TestExecParameterACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
+	if err := (&ddlOp{ctx: &Context{Catalog: cat, GetSetting: sessionGetSetting()}}).execParameterACLChange(&parser.ParameterACLChange{
+		Privileges: []string{"SET"}, ParamNames: []string{"work_mem"}, Grantees: []string{"bob"}, WithGrantOption: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	op := &ddlOp{ctx: &Context{Catalog: cat, GetSetting: sessionGetSetting(), NonSuperuserRole: "bob"}}
 
 	pc := &parser.ParameterACLChange{
@@ -110,7 +120,7 @@ func TestExecParameterACLChangeStampsActingRoleAsGrantor(t *testing.T) {
 	}
 
 	oid := cat.ParameterACLOID("work_mem")
-	want := "{postgres=sA/postgres,charlie=s/bob}"
+	want := "{postgres=sA/postgres,bob=s*/postgres,charlie=s/bob}"
 	if got := cat.ParameterACLText(oid); got != want {
 		t.Fatalf("paracl after impersonated GRANT = %q; want %q", got, want)
 	}
@@ -221,6 +231,7 @@ func TestExecACLChangeGrantedByOtherRoleErrors(t *testing.T) {
 func TestExecAttrACLChangeGrantedByCurrentUserIsNoop(t *testing.T) {
 	cat := catalogWithRoles("alice", "bob", "charlie", "r1", "grantee_p")
 	tbl := attrACLTestTable(t, cat, "attracl_grantedby_noop")
+	tbl.Owner = "bob" // who may not grant on the table of another
 	op := &ddlOp{ctx: &Context{Catalog: cat, NonSuperuserRole: "bob"}}
 
 	ac := &parser.AttrACLChange{
