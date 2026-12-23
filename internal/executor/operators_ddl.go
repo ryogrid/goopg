@@ -22667,6 +22667,22 @@ func resyncIndexHeapRow(ctx *Context, idx *catalog.Index) error {
 	return nil
 }
 
+// rewriteIndexCatalogRows writes idx's pg_class, pg_attribute and pg_index rows
+// anew from its present state.
+func rewriteIndexCatalogRows(ctx *Context, idx *catalog.Index) error {
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	for _, dbOid := range tableCatalogDBOids(ctx) {
+		deleteCatalogRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
+		stampIndexRowsForIndexOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
+	}
+	return syncIndexToCatalogHeap(ctx, idx)
+}
+
 // SyncIndexToCatalogHeap is syncIndexToCatalogHeap for callers outside the
 // executor: CREATE DATABASE ... TEMPLATE writes the pg_class / pg_index rows
 // of each index it copies into the new database (M0149-0029a).
@@ -30959,7 +30975,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		}
 		tbl.Columns[colIdx].Type = newCatalogType
 		tbl.Columns[colIdx].DeclaredTypeName = newDeclaredType
-		return nil
+		return o.rewriteTypeChangedIndexRows(tbl)
 	}
 
 	// Phase 1: read all visible rows using the OLD column schema.
@@ -31089,8 +31105,12 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	tbl.Columns[colIdx].Type = newCatalogType
 	tbl.Columns[colIdx].DeclaredTypeName = newDeclaredType
 
-	// Phase 3: truncate the heap and all indexes.
-	o.ctx.Pool.InvalidateRel(rel)
+	// Phase 3: truncate the heap. The record keeps replay from laying the new
+	// rows among the old ones, away from the TIDs the rebuilt indexes hold.
+	o.ctx.Pool.InvalidateRelForTruncate(rel)
+	if err := logRelationTruncate(o.ctx, tbl, rel); err != nil {
+		return err
+	}
 	if terr := o.ctx.Pool.Manager().TruncateRelation(rel); terr != nil {
 		return &ExecError{Code: "XX000", Pos: act.Pos(), Message: terr.Error()}
 	}
@@ -31099,12 +31119,6 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	}
 	if o.ctx.VM != nil {
 		o.ctx.VM.DropRelation(rel)
-	}
-	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
-		o.ctx.Pool.InvalidateRel(idxRel)
-		_ = o.ctx.Pool.Manager().TruncateRelation(idxRel)
-		_, _ = createIndexBTree(o.ctx, idx, idxRel)
 	}
 
 	// Phase 4: re-insert all rows with the new encoding — a rewrite, not
@@ -31122,6 +31136,32 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// Another ALTER TYPE in this statement reads the rows just written.
 	o.ctx.CommandCounterIncrement()
 	o.ctx.CmdID = o.ctx.GetCurrentCommandId(true)
+
+	// Phase 5: every row has a new TID and the column a new type, so every
+	// index is built again (finish_heap_swap's reindex_relation). A unique
+	// index reports the values the conversion made equal.
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		delete(o.ctx.pgKeyDescCache, idx.OID)
+	}
+	if err := (&reindexOp{ctx: o.ctx}).rebuildTableIndexes(tbl, 0); err != nil {
+		return err
+	}
+	return o.rewriteTypeChangedIndexRows(tbl)
+}
+
+// rewriteTypeChangedIndexRows writes the catalog rows of tbl's indexes anew
+// after ALTER COLUMN TYPE: they name the column's old type and its default
+// operator class (pg_attribute.atttypid, pg_index.indclass). PG drops and
+// creates the indexes (ATPostAlterTypeCleanup); here they keep their OID. Read
+// back with the old class after a restart, a tree would be searched in another
+// key format than it was built in.
+func (o *ddlOp) rewriteTypeChangedIndexRows(tbl *catalog.Table) error {
+	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		delete(o.ctx.pgKeyDescCache, idx.OID)
+		if err := rewriteIndexCatalogRows(o.ctx, idx); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
