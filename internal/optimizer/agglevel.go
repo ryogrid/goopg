@@ -211,17 +211,30 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 			}
 		}
 	}
-	for _, it := range s.FromExprs {
+	var chain func(it parser.FromExpr) error
+	chain = func(it parser.FromExpr) error {
 		if err := item(it.Base); err != nil {
 			return err
 		}
 		for _, j := range it.Joins {
-			if err := item(j.Right); err != nil {
+			var err error
+			if inner, ok := j.Right.GroupedJoin(); ok {
+				err = chain(inner)
+			} else {
+				err = item(j.Right)
+			}
+			if err != nil {
 				return err
 			}
 			if err := w.in("JOIN conditions", func() error { return w.expr(j.On) }); err != nil {
 				return err
 			}
+		}
+		return nil
+	}
+	for _, it := range s.FromExprs {
+		if err := chain(it); err != nil {
+			return err
 		}
 	}
 	for _, t := range s.Targets {
@@ -344,7 +357,8 @@ func (w *aggWalker) level(c *parser.ColumnRef) int {
 }
 
 func ctxHasRelation(ctx *resolveContext, c *parser.ColumnRef) bool {
-	return pulledDerivedAliasMatches(ctx, c.Table, c.Schema) != nil ||
+	u, _ := usingAliasOf(ctx, c.Table, c.Schema)
+	return u != nil || pulledDerivedAliasMatches(ctx, c.Table, c.Schema) != nil ||
 		slices.ContainsFunc(ctx.bindings, func(b rangeBinding) bool { return bindingMatchesRelation(b, c.Table, c.Schema) })
 }
 
@@ -358,7 +372,8 @@ func (w *aggWalker) scopeHas(i int, c *parser.ColumnRef, wholeRow bool) bool {
 		rel = c.Column
 	}
 	if rel != "" {
-		return slices.ContainsFunc(sc.stmt.From, func(rv parser.RangeVar) bool { return rangeVarAnswersTo(rv, rel, c.Schema) })
+		return slices.ContainsFunc(sc.stmt.From, func(rv parser.RangeVar) bool { return rangeVarAnswersTo(rv, rel, c.Schema) }) ||
+			c.Schema == "" && hasUsingAlias(sc.stmt.FromExprs, rel)
 	}
 	if sc = w.enter(i); sc.unknown {
 		return true
@@ -371,6 +386,18 @@ func (w *aggWalker) scopeHas(i int, c *parser.ColumnRef, wholeRow bool) bool {
 			return true
 		}
 		return slices.ContainsFunc(r.Table.Columns, func(col catalog.Column) bool { return strings.EqualFold(col.Name, c.Column) })
+	})
+}
+
+func hasUsingAlias(from []parser.FromExpr, name string) bool {
+	return slices.ContainsFunc(from, func(f parser.FromExpr) bool {
+		if inner, ok := f.Base.GroupedJoin(); ok && hasUsingAlias([]parser.FromExpr{inner}, name) {
+			return true
+		}
+		return slices.ContainsFunc(f.Joins, func(j parser.JoinExpr) bool {
+			inner, ok := j.Right.GroupedJoin()
+			return strings.EqualFold(j.UsingAlias, name) || ok && hasUsingAlias([]parser.FromExpr{inner}, name)
+		})
 	})
 }
 

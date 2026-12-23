@@ -442,7 +442,7 @@ func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarge
 	}
 	conds := from.remoteConds
 	var returning []rexpr.TargetEntry
-	if !onlyInnerJoins(p.rel) {
+	if !canTakeOut(p.rel, t.RTIndex) {
 		return nil, nil
 	}
 	if p.rel.Kind == JoinRel {
@@ -477,11 +477,17 @@ func (Routine) PlanDirectModify(env *optimizer.FdwEnv, t *optimizer.ForeignTarge
 	return plan, err
 }
 
-// onlyInnerJoins says that the target can be taken out of the joins of rel, which
-// leaves their conditions to WHERE. The planner offers no other joins of it.
-func onlyInnerJoins(rel *RelInfo) bool {
-	return rel.Kind == BaseRel || rel.Kind == JoinRel && rel.JoinType == JoinInner &&
-		!rel.MakeOuterSubquery && !rel.MakeInnerSubquery && onlyInnerJoins(rel.Outer) && onlyInnerJoins(rel.Inner)
+// canTakeOut says that the target can be taken out of the joins of rel, which
+// leaves the conditions of inner joins to WHERE. The planner offers no other joins
+// of it.
+func canTakeOut(rel *RelInfo, target int) bool {
+	if rel.Kind != JoinRel || !rel.member(target) {
+		return rel.Kind == BaseRel || rel.Kind == JoinRel
+	}
+	if rel.Outer.member(target) {
+		return (rel.JoinType == JoinInner || rel.JoinType == JoinLeft && rel.Outer.Kind == JoinRel) && !rel.MakeOuterSubquery && canTakeOut(rel.Outer, target)
+	}
+	return rel.JoinType == JoinInner && !rel.MakeInnerSubquery && canTakeOut(rel.Inner, target)
 }
 
 // directState is PgFdwDirectModifyState.

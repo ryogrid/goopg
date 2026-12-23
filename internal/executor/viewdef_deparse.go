@@ -192,7 +192,8 @@ func (d *viewDeparser) selectQuery(sel *parser.SelectStmt, colnames []string) {
 	if sel.Distinct {
 		d.appendString(" DISTINCT")
 	}
-	d.targetList(d.expandStar(sel.Targets, colnames), colnames)
+	targets := d.expandStar(sel.Targets, colnames)
+	d.targetList(targets, colnames)
 	d.fromClause(sel.From)
 	if sel.Where != nil {
 		d.contextKeyword(" WHERE ", -prettyIndentStd, prettyIndentStd, 1)
@@ -204,7 +205,7 @@ func (d *viewDeparser) selectQuery(sel *parser.SelectStmt, colnames []string) {
 			if i > 0 {
 				d.appendString(", ")
 			}
-			d.sortGroupExpr(g, sel.Targets)
+			d.sortGroupExpr(g, targets)
 		}
 	}
 	if sel.Having != nil {
@@ -217,7 +218,7 @@ func (d *viewDeparser) selectQuery(sel *parser.SelectStmt, colnames []string) {
 			if i > 0 {
 				d.appendString(", ")
 			}
-			d.sortGroupExpr(sb.Expr, sel.Targets)
+			d.sortGroupExpr(sb.Expr, targets)
 			d.sortOptions(sb)
 		}
 	}
@@ -328,18 +329,33 @@ func figureColname(t parser.ResTarget) string {
 	return "?column?"
 }
 
-// expandStar replaces a lone `*` over one relation by the columns it stood for
+// expandStar replaces each `*` over one relation by the columns it stood for
 // when the view was made: the first ones, as columns are only added at the end.
 func (d *viewDeparser) expandStar(targets []parser.ResTarget, colnames []string) []parser.ResTarget {
-	if len(targets) != 1 || len(d.rtes) != 1 || d.rtes[0].dropped || d.rtes[0].types == nil || len(colnames) > len(d.rtes[0].cols) {
+	stars := 0
+	for _, t := range targets {
+		if star, ok := t.Expr.(*parser.StarExpr); ok {
+			if stars++; len(d.rtes) != 1 || star.Table != "" && star.Table != d.rtes[0].refname {
+				return targets
+			}
+		}
+	}
+	if stars == 0 || d.rtes[0].dropped || d.rtes[0].types == nil {
 		return targets
 	}
-	if star, ok := targets[0].Expr.(*parser.StarExpr); !ok || star.Table != "" && star.Table != d.rtes[0].refname {
+	n := len(colnames) - (len(targets) - stars)
+	if n < 0 || n%stars != 0 || n/stars > len(d.rtes[0].cols) {
 		return targets
 	}
-	out := make([]parser.ResTarget, len(colnames))
-	for i := range out {
-		out[i].Expr = &parser.ColumnRef{Column: d.rtes[0].cols[i]}
+	var out []parser.ResTarget
+	for _, t := range targets {
+		if _, ok := t.Expr.(*parser.StarExpr); !ok {
+			out = append(out, t)
+			continue
+		}
+		for _, c := range d.rtes[0].cols[:n/stars] {
+			out = append(out, parser.ResTarget{Expr: &parser.ColumnRef{Column: c}})
+		}
 	}
 	return out
 }

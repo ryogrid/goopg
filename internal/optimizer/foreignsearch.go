@@ -429,10 +429,15 @@ func (n *foreignNeed) addStatement(s *parser.SelectStmt, by *needCollector) {
 	for _, rv := range s.From {
 		item(rv)
 	}
-	for _, fe := range s.FromExprs {
+	var chain func(fe parser.FromExpr)
+	chain = func(fe parser.FromExpr) {
 		item(fe.Base)
 		for _, j := range fe.Joins {
-			item(j.Right)
+			if inner, ok := j.Right.GroupedJoin(); ok {
+				chain(inner)
+			} else {
+				item(j.Right)
+			}
 			if j.Natural {
 				n.all = true
 			}
@@ -441,6 +446,9 @@ func (n *foreignNeed) addStatement(s *parser.SelectStmt, by *needCollector) {
 			}
 			n.addQual(j.On, by)
 		}
+	}
+	for _, fe := range s.FromExprs {
+		chain(fe)
 	}
 }
 

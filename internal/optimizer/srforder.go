@@ -65,46 +65,27 @@ func isSetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 }
 
 // withSetKeys adds the set-returning ORDER BY items that are not in the select
-// list to its end, as findTargetlistEntrySQL92 does: they make rows, too. A `*`
-// next to a set-returning function is replaced by its columns, which
-// buildSelectSrfProjectSet needs one by one. items has the ORDER BY of s with
-// names and positions replaced. The caller drops the targets from
-// len(result)-hidden on again.
-func withSetKeys(s, items *parser.SelectStmt, written int, cat catalog.Catalog, names selectListNames) (_ *parser.SelectStmt, hidden int, err error) {
+// list to its end, as findTargetlistEntrySQL92 does: they make rows, too. items
+// has the ORDER BY of s with names and positions replaced. The caller drops the
+// targets from len(result)-hidden on again. The stars of s are expanded
+// (expandStars).
+func withSetKeys(s, items *parser.SelectStmt, written int, cat catalog.Catalog) (_ *parser.SelectStmt, hidden int) {
+	if s.Distinct && len(s.DistinctOn) == 0 {
+		return s, 0
+	}
 	var keys []parser.ResTarget
-	if !s.Distinct || len(s.DistinctOn) > 0 {
-		for _, sb := range items.OrderBy[:written] {
-			if returnsSet(sb.Expr, cat) && targetNumber(sb.Expr, s.Targets) < 0 && targetNumber(sb.Expr, keys) < 0 {
-				// No ORDER BY item can have this name.
-				keys = append(keys, parser.ResTarget{Alias: "\x00", Expr: sb.Expr})
-			}
+	for _, sb := range items.OrderBy[:written] {
+		if returnsSet(sb.Expr, cat) && targetNumber(sb.Expr, s.Targets) < 0 && targetNumber(sb.Expr, keys) < 0 {
+			// No ORDER BY item can have this name.
+			keys = append(keys, parser.ResTarget{Alias: "\x00", Expr: sb.Expr})
 		}
 	}
-	star, set := false, len(keys) > 0
-	for _, t := range s.Targets {
-		star = star || isStarTarget(t)
-		set = set || returnsSet(t.Expr, cat)
-	}
-	if len(keys) == 0 && !(star && set) {
-		return s, 0, nil
+	if len(keys) == 0 {
+		return s, 0
 	}
 	c := *s
-	c.Targets = nil
-	for i, t := range s.Targets {
-		if !isStarTarget(t) {
-			c.Targets = append(c.Targets, t)
-			continue
-		}
-		cols, schema, err := names.resolve(s.Targets[i : i+1])
-		if err != nil {
-			return nil, 0, err
-		}
-		for k, col := range cols {
-			c.Targets = append(c.Targets, parser.ResTarget{Alias: schema[k].Name, Expr: &starColumn{t.Expr, col}})
-		}
-	}
-	c.Targets = append(c.Targets, keys...)
-	return &c, len(keys), nil
+	c.Targets = append(s.Targets[:len(s.Targets):len(s.Targets)], keys...)
+	return &c, len(keys)
 }
 
 // setBelow refuses a set-returning function that PostgreSQL expands before it

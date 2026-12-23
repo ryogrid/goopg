@@ -28,9 +28,6 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT x.id, y.c FROM (SELECT * FROM t1 WHERE a > 1) x FULL JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id`,
 		`SELECT x.id, w3.c, w3.d FROM t1 x LEFT JOIN w3 ON x.id = w3.a`,
 	},
-	"goopg does not reduce this FULL join": {
-		`SELECT x.id, z.id FROM t1 y FULL JOIN t2 x ON y.id = x.id, t3 z WHERE z.d IS NOT NULL AND x.a = z.a`,
-	},
 	"another plan": {
 		`SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2`,
 		`SELECT x.id, l.a FROM t1 x FULL JOIN loc l ON x.id = l.a`,

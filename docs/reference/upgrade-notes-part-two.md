@@ -67,6 +67,49 @@ REINDEX TABLE orders;      -- one table
 REINDEX DATABASE mydb;     -- everything, while connected to mydb
 ```
 
+## CHECK constraints
+
+Older versions let rows in that break a `CHECK` constraint, and wrote some
+constraints down wrongly:
+
+- `CHECK` constraints of partitions were not tested for rows written through
+  the partitioned table.
+- A `CHECK` in `CREATE TABLE ... PARTITION OF` was saved without the quotes of
+  its strings: `CHECK (k = 'a')` became `k = a`, a comparison with column `a`.
+  This version tests the constraint as it was saved, so it refuses correct rows,
+  or every row with `operator does not exist` or `column does not exist`.
+
+This shows the constraints. Look for strings without quotes:
+
+```sql
+SELECT conrelid::regclass AS "table", conname AS "check",
+       pg_get_expr(conbin, conrelid) AS "expression"
+FROM pg_constraint WHERE contype = 'c' ORDER BY 1, 2;
+```
+
+Replace the wrong ones. `ADD CONSTRAINT` also tests the rows that are there:
+
+```sql
+ALTER TABLE orders_2026 DROP CONSTRAINT state_ok;
+ALTER TABLE orders_2026 ADD CONSTRAINT state_ok CHECK (state <> 'x');
+```
+
+Then this counts the rows that break a constraint, table by table (run it with
+`psql`, in every database):
+
+```sql
+SET constraint_exclusion = off;
+SELECT format('SELECT %L AS "table", %L AS "check", count(*) AS "rows" FROM ONLY %s WHERE NOT (%s)',
+              conrelid::regclass, conname, conrelid::regclass, pg_get_expr(conbin, conrelid))
+FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0
+\gexec
+```
+
+Two defects are still in this version. A `CHECK` on a `char(n)` column sees only
+the first character of the value, so `CHECK (k = 'a')` accepts `'axx'`; and an
+unnamed `CHECK` in `CREATE TABLE ... PARTITION OF` is dropped without a message.
+Give such constraints a name, or add them with `ALTER TABLE`.
+
 ## Indexes on serial columns
 
 ```

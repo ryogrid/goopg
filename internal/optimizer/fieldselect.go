@@ -287,51 +287,14 @@ type compositeField struct {
 // compositeTypeFields lists typ's fields when it is a composite type: a
 // CREATE TYPE ... AS (...) type, or a table's row type.
 func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeField, bool) {
-	if cat == nil || typ.IsArray || typ.Name == "" {
-		return nil, false
+	cols, ok := catalog.CompositeColumns(cat, typ)
+	out := make([]compositeField, len(cols))
+	for i, c := range cols {
+		out[i] = compositeField{name: strings.ToLower(c.Name), typ: c.Type}
 	}
-	name := strings.ToLower(typ.Name)
-	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {
-		out := make([]compositeField, len(fs))
-		for i, f := range fs {
-			out[i] = compositeField{name: strings.ToLower(f.Name), typ: compositeFieldType(f.ColType)}
-		}
-		return out, true
-	}
-	if tbl, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil && tbl.View == nil {
-		out := make([]compositeField, 0, len(tbl.Columns))
-		for _, c := range tbl.Columns {
-			out = append(out, compositeField{name: strings.ToLower(c.Name), typ: c.Type})
-		}
-		return out, true
-	}
-	return nil, false
+	return out, ok
 }
 
-// compositeFieldType converts a CompositeField.ColType string (parser tokens
-// joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
-// catalog type: the base name, single-spaced, plus the array flag.
-func compositeFieldType(colType string) catalog.Type {
-	s := strings.ToLower(strings.TrimSpace(colType))
-	isArray := false
-	if i := strings.IndexByte(s, '['); i >= 0 {
-		isArray = true
-		s = s[:i]
-	}
-	if i := strings.IndexByte(s, '('); i >= 0 {
-		s = s[:i]
-	}
-	// A schema-qualified field type ("public . tst_comp_basic_t", as the
-	// parser joins the tokens) names the type by its bare name for the
-	// lookups below — the sibling of the executor's
-	// compositeFieldBaseTypeName. Without it `((a).a).a` on a nested
-	// composite field was 42809 "… which is not a composite type"
-	// (subscription/t/002_types.pl, M0149-0046j).
-	if i := strings.LastIndexByte(s, '.'); i >= 0 {
-		s = s[i+1:]
-	}
-	return catalog.Type{Name: strings.Join(strings.Fields(s), " "), IsArray: isArray}
-}
 
 // typeNameWithArray spells t as a cast target name.
 func typeNameWithArray(t catalog.Type) string {

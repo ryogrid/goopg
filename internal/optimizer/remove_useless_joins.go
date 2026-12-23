@@ -62,7 +62,7 @@ func removeOneUselessLeftJoin(s *parser.SelectStmt, cat catalog.Catalog) (*parse
 			return nil, false
 		}
 		for _, j := range it.Joins {
-			if j.Right.Lateral || j.Right.TableFunc != nil {
+			if j.Right.MayBeLateral() {
 				// A later LATERAL item may read B; the name collector does
 				// not attribute FROM-clause function arguments.
 				return nil, false

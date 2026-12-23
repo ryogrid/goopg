@@ -86,7 +86,7 @@ type Cluster struct {
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
-	exited chan struct{} // closed when the last started process has exited
+	exited chan struct{} // closed when the last started process group has exited
 }
 
 // BackgroundPSQL is a long-lived psql session started by StartPSQL.
@@ -256,8 +256,16 @@ func (c *Cluster) Start() error {
 	args = append(args, c.startArgs...)
 	cmd := exec.Command(c.goopgCommand[0], args...)
 	cmd.Dir = c.repoRoot
+	// The server writes the file itself. Through a pipe that this process
+	// copies, a line reaches the file some time after the server went on, so a
+	// test that waits for the server's effect and then reads the log missed it,
+	// and a copy that stalled stopped the server's own writes.
 	cmd.Stdout = f
 	cmd.Stderr = f
+	logStart := int64(0)
+	if fi, err := f.Stat(); err == nil {
+		logStart = fi.Size()
+	}
 	// M0106-0010 batched-55: put the goopg server (and any subprocesses such
 	// as the `go run` wrapper's child binary, walwriter, checkpointer, …)
 	// into a dedicated process group so Kill() can SIGKILL the whole group
@@ -266,21 +274,18 @@ func (c *Cluster) Start() error {
 	// INSERTs that should have been routed to the promoted PG standby
 	// (see TestE2E_FailoverGoopgToPG/async).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// DEBUG: also tee to a fixed log
-	_ = os.MkdirAll("/tmp/goopg_cluster_debug", 0755)
-	debugF, _ := os.OpenFile("/tmp/goopg_cluster_debug/"+c.name+".log", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if debugF != nil {
-		cmd.Stdout = io.MultiWriter(f, debugF)
-		cmd.Stderr = io.MultiWriter(f, debugF)
-	}
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()
 		return err
 	}
+	release := killGroupWithParent(cmd.Process.Pid)
 	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		waitGroupGone(cmd.Process.Pid, 30*time.Second)
+		release()
 		_ = f.Close()
+		c.keepLogCopy(logStart)
 		close(exited)
 	}()
 	c.cmd = cmd
@@ -308,6 +313,58 @@ func (c *Cluster) Start() error {
 	mem := cgroupMemoryNote(cmd.Process.Pid)
 	return fmt.Errorf("start timeout after %s (see %s)%s%s%s",
 		c.startupWait, c.logPath, tail, mem, c.stuckStartStacks(cmd, exited))
+}
+
+// killGroupWithParent kills process group pgid once this process is gone, so a
+// test binary that dies without its cleanup (a -timeout panic, a SIGKILL)
+// leaves no server behind. A shell waits for the end of a pipe that only this
+// process holds open. release ends the watch.
+func killGroupWithParent(pgid int) (release func()) {
+	w := exec.Command("/bin/sh", "-c", `read _; kill -s KILL -- "-$1"`, "sh", strconv.Itoa(pgid))
+	w.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdin, err := w.StdinPipe()
+	if err != nil {
+		return func() {}
+	}
+	if err := w.Start(); err != nil {
+		_ = stdin.Close()
+		return func() {}
+	}
+	return func() {
+		_ = w.Process.Kill()
+		_ = w.Wait()
+	}
+}
+
+// waitGroupGone waits until no process is left in group pgid: the `go run`
+// wrapper can be gone before the server it started.
+func waitGroupGone(pgid int, timeout time.Duration) {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+			return
+		}
+	}
+}
+
+// keepLogCopy stores what the finished server logged, from offset on, in
+// /tmp/goopg_cluster_debug, where it outlives the test's directory.
+func (c *Cluster) keepLogCopy(offset int64) {
+	src, err := os.Open(c.logPath)
+	if err != nil {
+		return
+	}
+	defer src.Close()
+	if _, err := src.Seek(offset, io.SeekStart); err != nil {
+		return
+	}
+	const dir = "/tmp/goopg_cluster_debug"
+	_ = os.MkdirAll(dir, 0o755)
+	dst, err := os.Create(filepath.Join(dir, c.name+".log"))
+	if err != nil {
+		return
+	}
+	defer dst.Close()
+	_, _ = io.Copy(dst, src)
 }
 
 // defaultStartupWait is the start budget when Options.StartupWait is unset.
@@ -547,8 +604,7 @@ func (c *Cluster) Kill() error {
 		return fmt.Errorf("kill pgrp -%d: %w", pgid, err)
 	}
 	// Until the killed server is gone its PID holds postmaster.pid, and a
-	// Start right after would be refused. Its end closes the output pipe
-	// that exited waits for.
+	// Start right after would be refused. exited waits for the whole group.
 	if c.exited != nil {
 		select {
 		case <-c.exited:

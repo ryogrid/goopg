@@ -7207,7 +7207,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// version. Otherwise add as a locally-defined constraint. M0097-0023.
 	for _, pcc := range poc.CheckConstraints {
 		if pcc.Name == "" {
-			continue
+			pcc.Name = o.autoCheckName(tbl, pcc.Expr)
 		}
 		// Check if already inherited from parent.
 		alreadyInherited := false
@@ -7842,11 +7842,21 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if len(planSchema) > 0 {
 		// Use plan-derived schema: handles * expansion, multi-table FROM, etc.
 		cols = make([]catalog.Column, len(planSchema))
+		plain := slices.IndexFunc(s.Query.Targets, func(t parser.ResTarget) bool {
+			switch t.Expr.(type) {
+			case *parser.StarExpr, *parser.IndirectionStar:
+				return true // the targets behind it are not at their positions
+			}
+			return false
+		})
+		if plain < 0 {
+			plain = len(s.Query.Targets)
+		}
 		for i, sc := range planSchema {
 			name := ""
 			if i < len(s.Columns) {
 				name = s.Columns[i]
-			} else if i < len(s.Query.Targets) {
+			} else if i < plain {
 				tgt := s.Query.Targets[i]
 				if tgt.Alias != "" {
 					name = tgt.Alias
@@ -27271,7 +27281,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			return &ExecError{Code: "42601", Pos: pos,
 				Message: "operator argument types must be specified in ALTER OPERATOR FAMILY"}
 		}
-		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, o.ctx.CurrentDatabaseOid)
+		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, classOID, o.ctx.CurrentDatabaseOid)
 		if !ok {
 			continue
 		}
@@ -27332,7 +27342,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 // the lefttype/righttype OIDs to record (the entry's own explicit operand
 // types when given, else the resolved operator's own oprleft/oprright —
 // mirroring assignOperTypes, opclasscmds.c). DU-002 (M0119-0004) slice 411.
-func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, classOID, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
 	if m.LeftType != "" {
 		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
 			return op.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
@@ -27343,7 +27353,21 @@ func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClas
 		if bop, found := catalog.LookupBuiltinOperator(m.Name, m.LeftType, m.RightType); found {
 			return bop.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
 		}
-		return 0, 0, 0, false
+		return builtinOpClassOperator(m.Name, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType))
+	}
+	// "Default to binary op on input datatype" (DefineOpClass).
+	for _, c := range im.ListUserOperatorClasses() {
+		if c.OID != classOID {
+			continue
+		}
+		for _, op := range im.UserOperatorsByName(m.Name, dbOid) {
+			if l, r := op.OperandOIDs(); l == c.InTypeOID && r == l {
+				return op.OID, l, r, true
+			}
+		}
+		if operOID, leftOID, rightOID, ok = builtinOpClassOperator(m.Name, c.InTypeOID, c.InTypeOID); ok {
+			return operOID, leftOID, rightOID, true
+		}
 	}
 	op, found := im.LookupUserOperatorByName(m.Name, dbOid)
 	if !found {
@@ -27351,6 +27375,15 @@ func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClas
 	}
 	leftOID, rightOID = op.OperandOIDs()
 	return op.OID, leftOID, rightOID, true
+}
+
+func builtinOpClassOperator(name string, left, right uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+	for _, e := range catalog.BuiltinOperatorsByName(name) {
+		if e.LeftType == left && e.RightType == right {
+			return e.OID, left, right, true
+		}
+	}
+	return 0, 0, 0, false
 }
 
 // resolveOpClassFunction resolves a FUNCTION entry to its function OID plus

@@ -1,0 +1,24 @@
+-- Conditions that are not boolean, and literals as conditions.
+create temp table a(id int, x int, k bool); insert into a values (1,10,true),(2,20,false),(4,40,null);
+create temp table b(id int, y int); insert into b values (1,11),(3,31),(4,41);
+select a.id from a join b on k order by 1;
+select a.id from a join b on a.id order by 1;
+select a.id from a join b on (a.id) order by 1;
+select a.id from a join b on null order by 1;
+select a.id from a join b on 'true' order by 1;
+select a.id from a join b on 1 order by 1;
+select b.id from unnest('{1,3}'::int[]) u(t) join b on u.t=b.id order by 1;
+select b.id from unnest('{1,3}'::int[]) u(t), b where u.t=b.id order by 1;
+select b.id from unnest('{1,3}'::int[]) u(t) join b on u.t+1=b.id+1 order by 1;
+select b.id from (values (null),(1)) u(t) join b on u.t=b.id order by 1;
+select b.id from (values (true)) u(t) join b on u.t order by 1;
+select b.id from (select true t) u join b on u.t order by 1;
+select b.id from (select 't' t) u join b on u.t order by 1;
+select a.id from a where 'true' order by 1;
+select a.id from a where 'f' order by 1;
+select a.id from a join b on 'x' order by 1;
+select 1 from a where 1;
+select 1 from a where 1.5;
+select count(*) from a having 'yes';
+select case when 'no' then 1 else 2 end;
+select a.id from a left join b on 'f' order by 1;

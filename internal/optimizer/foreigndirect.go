@@ -127,30 +127,22 @@ func (t *ForeignTarget) setReturnedOrder(returning []Expr) {
 	}
 }
 
-// onlyInnerJoins reports whether c is a table, or made of such by inner joins.
-// The server cannot lock the target of a command on the nullable side of an outer
-// join, and PostgreSQL sends no semi join: a row mark reads its inner side.
-func (c *FdwRelContext) onlyInnerJoins() bool {
-	return c.Join == nil || c.Join.Type == parser.JoinInner && c.Join.Outer.onlyInnerJoins() && c.Join.Inner.onlyInnerJoins()
-}
-
-// targetJoinsSafe reports whether the joins of an UPDATE's or DELETE's target
-// can be left to the server; from is the FROM list of its subplan. goopg plans
-// some outer joins and pulled-up subqueries wrongly, also of local tables ("Joins
-// of the target" in docs/design/postgres-fdw/06-executor-and-dml.md). Nothing is
-// sent for such shapes, as a wrong row would be changed.
-func targetJoinsSafe(from Node, ctx *resolveContext) bool {
-	if len(ctx.pulledDerived) > 0 {
+// joinsOfTargetOK reports whether the server can join the target of a command as c
+// does: never on the nullable side of an outer join, where it cannot be locked,
+// and with no semi join, as in PostgreSQL, whose row mark reads the inner side.
+func (c *FdwRelContext) joinsOfTargetOK() bool {
+	if c.Join == nil {
+		return true
+	}
+	if c.Join.Type == parser.JoinSemi || !c.Join.Outer.joinsOfTargetOK() || !c.Join.Inner.joinsOfTargetOK() {
 		return false
 	}
-	safe := true
-	forEachPlanNodeDeep(from, func(n Node) {
-		if j, ok := n.(*Join); ok && j.Type != JoinTypeInner && j.Type != JoinTypeCross {
-			safe = false
-		}
-		if scan, ok := n.(*ForeignScan); ok && scan.Planned {
-			safe = false // of a subquery
-		}
-	})
-	return safe
+	isTarget := func(b *FdwRelContext) bool { return b.Scan.target }
+	switch {
+	case slices.ContainsFunc(c.Join.Outer.BaseContexts(), isTarget):
+		return c.Join.Type == parser.JoinInner || c.Join.Type == parser.JoinLeft
+	case slices.ContainsFunc(c.Join.Inner.BaseContexts(), isTarget):
+		return c.Join.Type == parser.JoinInner
+	}
+	return true
 }

@@ -308,11 +308,11 @@ var joinSemanticsQueries = []struct {
 	{"2.1", false, "select r1.a, r2.a from t3 r1 left join t3 r2 on r1.e < r2.a and 0 <> all (select r7.b from t1 r7 left join t1 r8 on r7.a <> r8.c where r1.e <= r7.a and r8.b < r2.a) left join t2 r3 on r1.e <> r3.a where exists (select 1 from t1 r4 where r4.c < r3.b and r4.a = r1.a)"},
 
 	// Joins in parentheses on the right.
-	{"3", true, "SELECT b.x FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=b.x"},
-	{"3", true, "SELECT a.x, b.*, c.* FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=c.x"},
-	{"3", true, "SELECT r2.b FROM t2 r1 JOIN (t2 r2 JOIN t3 r3 ON true) ON true WHERE r2.b<3"},
-	{"3", true, "SELECT r1.a FROM t4 r1 WHERE EXISTS (SELECT 1 FROM t4 r2 RIGHT JOIN (t3 r3 JOIN t3 r4 ON r3.e=r4.e AND r3.a<r1.b) ON r2.a<r4.e)"},
-	{"3", true, "SELECT x, u.x FROM b JOIN c USING (x) AS u"},
+	{"3", false, "SELECT b.x FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=b.x"},
+	{"3", false, "SELECT a.x, b.*, c.* FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=c.x"},
+	{"3", false, "SELECT r2.b FROM t2 r1 JOIN (t2 r2 JOIN t3 r3 ON true) ON true WHERE r2.b<3"},
+	{"3", false, "SELECT r1.a FROM t4 r1 WHERE EXISTS (SELECT 1 FROM t4 r2 RIGHT JOIN (t3 r3 JOIN t3 r4 ON r3.e=r4.e AND r3.a<r1.b) ON r2.a<r4.e)"},
+	{"3", false, "SELECT x, u.x FROM b JOIN c USING (x) AS u"},
 
 	// System columns of a missing row.
 	{"4", false, "SELECT a.x, b.tableoid::regclass FROM a LEFT JOIN b ON false"},

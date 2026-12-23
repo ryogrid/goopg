@@ -15,7 +15,10 @@ func AppendMembers(top *SetOp) []Node {
 }
 
 func appendMembers(p *SetOp, members []Node, inner []*SetOp) ([]Node, []*SetOp) {
-	for _, side := range [...]Node{p.Left, p.Right} {
+	for i, side := range [...]Node{p.Left, p.Right} {
+		if p.removed[i] {
+			continue
+		}
 		if l, ok := side.(*SetOp); ok && l.All && l.Op == parser.SetOpUnion &&
 			(len(l.MergeKeys) > 0) == (len(p.MergeKeys) > 0) {
 			members, inner = appendMembers(l, members, append(inner, l))

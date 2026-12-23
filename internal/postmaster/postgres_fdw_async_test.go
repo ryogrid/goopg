@@ -28,15 +28,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a rescan replays the rows that were kept, where PostgreSQL reads them again": {
 		`INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 	},
-	"partitions are not pruned by <, neither while planning nor at the start": {
-		`\plan SELECT * FROM async_pt WHERE a < 3000`,
-		`\plan SELECT * FROM async_pt WHERE a < 2000`,
-		`\plan EXECUTE async_pt_query (3000, 505)`,
-		`\plan EXECUTE async_pt_query (2000, 505)`,
-		`EXECUTE async_pt_query (2000, 505)`,
-		`\plan SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,
-		`SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,
-	},
 	"a join has no parameterized path into an append": {
 		`\plan SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
 		`SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
@@ -52,6 +43,9 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a one-time filter is above the append, for local tables too": {
 		`\plan SELECT * FROM async_pt WHERE CURRENT_USER = SESSION_USER`,
 		`\plan SELECT * FROM ((SELECT * FROM async_p1 WHERE b < 10) UNION ALL (SELECT * FROM async_p2 WHERE b < 10)) s WHERE CURRENT_USER = SESSION_USER`,
+	},
+	"cursors are numbered when a scan is opened, which that of an InitPlan is at its first use": {
+		`SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,
 	},
 	"cursors are numbered when a scan is opened, which a local member's is after the first requests": {
 		`WITH x AS MATERIALIZED (SELECT * FROM async_p1 WHERE b < 10) SELECT a FROM x UNION ALL SELECT a FROM async_p1 WHERE b < 10`,
@@ -145,7 +139,8 @@ func asRecorded(reply string) string {
 }
 
 // byServer sorts what the remote servers got by server, since the order between
-// connections is a matter of chance. So is how far one gets until another fails.
+// connections is a matter of chance. So is how far one gets until another fails,
+// and so is the order of the rows of an asynchronous Append that are inserted.
 func byServer(reply string) string {
 	var lines []string
 	for _, l := range strings.Split(reply, "\n") {
@@ -165,6 +160,13 @@ func byServer(reply string) string {
 		return ""
 	}
 	slices.SortStableFunc(lines, func(a, b string) int { return strings.Compare(key(a), key(b)) })
+	insert := func(s string) bool { return strings.Contains(s, ": INSERT INTO ") }
+	for i := 0; i < len(lines); i++ {
+		if n := slices.IndexFunc(lines[i:], func(s string) bool { return !insert(s) }); n > 0 {
+			slices.Sort(lines[i : i+n])
+			i += n
+		}
+	}
 	if strings.HasPrefix(reply, "ERROR") {
 		lines = slices.CompactFunc(lines, func(a, b string) bool { return a == b && strings.Contains(a, ": FETCH ") })
 	}

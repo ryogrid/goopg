@@ -24,9 +24,6 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 		return n
 	}
 	keys := sortGroupKeys(s)
-	if len(keys) > 0 && slices.ContainsFunc(s.Targets, func(t parser.ResTarget) bool { return isPullupStarTarget(t.Expr) }) {
-		return n // the places in the list are not those of the outputs
-	}
 	switch x := n.(type) {
 	case *Limit:
 		if child := removeUnusedOutputs(x.Child, names, rv, stmt, cat); child != x.Child {
@@ -60,7 +57,7 @@ func removeUnusedOutputs(n Node, names []string, rv *parser.RangeVar, stmt parse
 		var u *outputUses
 		var out *Project
 		for i, t := range x.Targets {
-			if i >= len(names) || isPlainOutput(t) || isSortGroupKey(keys, i, s.Targets) || targetIsVolatile(t, cat) {
+			if i >= len(names) || isPlainOutput(t) || isSortGroupKey(keys, i, len(x.Targets), s.Targets) || targetIsVolatile(t, cat) {
 				continue
 			}
 			if u == nil {
@@ -127,15 +124,30 @@ func sortGroupKeys(s *parser.SelectStmt) []parser.Expr {
 	return keys
 }
 
-func isSortGroupKey(keys []parser.Expr, i int, targets []parser.ResTarget) bool {
-	if len(keys) == 0 || i >= len(targets) {
+// isSortGroupKey reports whether output i of n is a key. For a column of a star
+// that cannot be told; a plain one is no matter here.
+func isSortGroupKey(keys []parser.Expr, i, n int, targets []parser.ResTarget) bool {
+	if len(keys) == 0 {
 		return false
+	}
+	star := func(t parser.ResTarget) bool {
+		_, fields := t.Expr.(*parser.IndirectionStar)
+		return fields || isPullupStarTarget(t.Expr)
+	}
+	t := i
+	if first := slices.IndexFunc(targets, star); first >= 0 && i >= first {
+		if t = i - n + len(targets); t <= first || slices.ContainsFunc(targets[t:], star) {
+			return true
+		}
+	}
+	if t >= len(targets) {
+		return true
 	}
 	return slices.ContainsFunc(keys, func(k parser.Expr) bool {
 		if c, ok := k.(*parser.IntegerConst); ok {
 			return c.Value == int64(i+1)
 		}
-		return namesOutput(k, targets[i:i+1]) || parserExprsSame(targets[i].Expr, k)
+		return namesOutput(k, targets[t:t+1]) || parserExprsSame(targets[t].Expr, k)
 	})
 }
 

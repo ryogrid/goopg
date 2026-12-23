@@ -86,6 +86,8 @@ type planState struct {
 	// passGroup has the clauses themselves if that level is a join in
 	// parentheses: its relations are those of this query.
 	passGroup []*parser.LockingClause
+
+	prune pruneState
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for

@@ -82,6 +82,9 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 	sch := o.Schema()
 	// When the schema has multiple OUT-parameter columns, the datum is a
 	// composite text "(v1,v2,...)" — decompose it into individual column values.
+	if len(sch) > 1 && d.Kind == KindNull {
+		return asSlot(sch, make(Row, len(sch))), nil
+	}
 	if len(sch) > 1 && d.Kind == KindString {
 		row := decomposeCompositeText(d.StringValue(), len(sch))
 		return asSlot(sch, row), nil

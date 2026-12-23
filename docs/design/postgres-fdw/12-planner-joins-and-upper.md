@@ -256,12 +256,20 @@ Change:
   visible with their names; USING adds the merged names (`COALESCE` for FULL: done for the chain in `optimizer/joinusing.go`; before, the left column was overwritten). An aliased join hides the names inside.
 - `extractSearchLeaves` walks both sides. `outerChainLink` already has `preserved` and `nullable` as sets, so nested links need no new data.
 - `reduce_outer_joins`: port of `reduce_outer_joins_pass1/2` (prepjointree.c) over the tree. This gives FULL to LEFT to INNER at every depth.
-- `rewriteScanInputsWithSingleTablePredicates`: the search chooses index paths; delete the pass, or run it only where no search ran, by relation and not by name.
+- `rewriteScanInputsWithSingleTablePredicates`: the search chooses index paths; delete the pass, or run it only where no search ran, by relation and not by name. (Done: `findSeqScanOfColumn` follows the position of the column and stops at a nullable side.)
 - Errors by `errorMissingRTE` (parse_relation.c:3739): `invalid reference to FROM-clause entry for table "b"` with the DETAIL for a name hidden by an alias. Today it is "missing FROM-clause entry".
-- `JOIN ... USING (x) AS u` (`opt_alias_clause_for_join_using`) is a syntax error today and comes with the new node. So does 42702 for `(b JOIN c ON ...) y(a)` when a second column is called `a`.
+- `JOIN ... USING (x) AS u` (`opt_alias_clause_for_join_using`) names only the merged columns (`scopeRel.usingAs`, `rangeBinding.usingAs`). `y.a` is ambiguous (42702) when `y` has two columns `a`: `(b JOIN c ON ...) y(a)`, a subquery.
 
 **Done so far**: the output columns of a join. `analyzer.JoinColumns` lists them as `transformFromClauseItem` does, for the analyzer and the planner: `*` over several FROM items, the order of `NATURAL JOIN`, and the
 three errors of USING. A view is stored as text with its `*`, so a view from before would have changed the meaning of its column names: `parser.StoreViewQuery` marks new texts, and a text without the mark keeps the old order.
+
+**Then**: the parser keeps `FromExpr` and the synthetic `SELECT *`, unlike the `JoinTree` above: views store the text and about 100 readers of `.Joins` need no change. `RangeVar.GroupedJoin()` returns
+the join behind parentheses without an alias, and everything that works on the tree of joins recurses into it: `planFromItem` with the bindings of both sides in one context, the special joins (`innerRels` for the
+`inner_join_rels` part of `min_righthand`), the leaves of the search, `reduceOuterJoins` (now `reduce_outer_joins_pass2`, from the top down; RIGHT keeps its written sides), `checkLockedNullable` and the analyzer.
+A FULL join, at any depth, still keeps the whole item out of the search. An ANTI join is not made of a LEFT join whose right side is a join in parentheses, nor of a RIGHT join.
+
+The analyzer has what a `ParseNamespaceItem` has (`analyzer/lateral.go`): entries that exist and are hidden, and entries that a LATERAL item sees and must not read (42P10, to the left of RIGHT and FULL). It checks
+the names in ON; the types there are left to the planner. `(a JOIN b ...) j` is part of the query level like a join without alias.
 
 Size L, about 1500 lines changed; views store the parse tree, so their deparse and stored form must be checked. Doing less (a list of names for USING) corrects only the first query. The risk is
 in plans that change where FULL and RIGHT are now reduced: run the TPC plan captures.
@@ -314,7 +322,7 @@ Local `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not go through the jo
 - 3000 × 3000 rows, one equality: 1637 ms against 7 ms. It is quadratic. `WHERE EXISTS` with 3000 rows: 830 ms against 6 ms.
 - `UPDATE d1 ... FROM d2, LATERAL (... d2.b ...)` fails with 42P01, as does a joined `USING` in parentheses or with a merged column (`DELETE ... USING d2 z JOIN t1 USING (a) ... RETURNING z.*`).
 - EXPLAIN shows no join; conditions are evaluated for pairs that a join would not build, and errors in them are dropped (document 13 §2).
-- Foreign targets have a second planner path, `planForeignChange` (`foreignmodify.go:287`), and `targetJoinsSafe` (`foreigndirect.go:142`) stops pushdown below outer joins and pulled-up subqueries because of the
+- Foreign targets have a second planner path, `planForeignChange` (`foreignmodify.go:287`), and `targetJoinsSafe` (now deleted) stopped pushdown below outer joins and pulled-up subqueries because of the
   wrong rows of §2. That is the whole reason of `dmljoin`.
 
 PostgreSQL: `preprocess_targetlist` (preptlist.c) adds the row identity to the target list; the statement is planned as a query; `ModifyTable` changes what the subplan returns.
@@ -335,8 +343,8 @@ Change, as document 13 §6 describes it, with a division between the two documen
 
 Size: L, about 1200 lines for UPDATE and DELETE, 500 for MERGE. The factor in time and three failing statements justify it.
 
-**`targetJoinsSafe` can go earlier.** It needs only §2.1, 2.4, 2.6 and §3, not the new node: foreign targets already use the search. Delete it in P16-7 with the dmljoin test, whose `\changes` steps compare the
-remote tables. That removes "a subquery or a view in FROM", "an outer join in USING" (dmljoin) and 1567.
+**`targetJoinsSafe` is deleted** (P16-7): the server joins the target with subqueries, views and outer joins of FROM. What remains different is the number that a pulled-up subquery takes, and a condition of WHERE on the
+nullable side (`s.d IS NULL`), which stays above all joins and keeps such a statement from being sent whole.
 
 ## 7. Plans: conditions and constants
 
@@ -444,7 +452,7 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 | `foreignClausePlaces` | done: `placeHeldClauses`, for every statement (2.4) |
 | `semiAcrossOuterJoin` | done: `MinLefthand` and `readsNullableSide` (2.4) |
 | `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7) |
-| `targetJoinsSafe` | removed (§6) |
+| `targetJoinsSafe` | removed (§6, done) |
 | `planForeignChange` beside `planUpdate` | one path (§6) |
 | `FdwUpperRoutine` with finished nodes | `GetForeignUpperPaths` per stage (§8) |
 

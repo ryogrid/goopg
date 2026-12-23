@@ -134,12 +134,14 @@ func newJoinSpec(natural bool, kind string) *joinSpec {
 type joinQual struct {
 	on    Expr
 	using []string
+	alias string
 }
 
 // buildJoin assembles one JoinExpr and validates the qualifier combination
 // like parseJoinClause (:1329-1360): NATURAL CROSS JOIN rejected.
 func buildJoin(l *lexerState, spec *joinSpec, right RangeVar, q joinQual) JoinExpr {
 	j := NewJoinExpr(spec.pos, spec.jt, spec.natural, right, q.on, q.using)
+	j.UsingAlias = q.alias
 	if spec.jt == JoinCross && spec.natural {
 		l.err = &SyntaxError{Message: "NATURAL CROSS JOIN is not supported", Raw: true, Pos: spec.pos}
 		return j
@@ -1961,7 +1963,7 @@ func copyColConstraints(cd *ColumnDef, collation, compression, nnName, uqName, c
 // partOfElem is one entry of `CREATE TABLE c PARTITION OF p ( ... )`. Legacy
 // keeps these on the PartitionOfClause rather than as columns (ddl.go:3290-
 // 3410): a named CHECK, and per-column NOT NULL / UNIQUE / DEFAULT / GENERATED
-// overrides. An anonymous CHECK is accepted and DROPPED there.
+// overrides. The executor names an anonymous CHECK.
 type partOfElem struct {
 	col       string
 	notNull   bool
@@ -1988,9 +1990,7 @@ func applyPartOfElems(poc *PartitionOfClause, elems []*partOfElem) {
 		}
 		switch {
 		case e.hasCheck:
-			if e.checkName != "" {
-				poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{Name: e.checkName, Expr: e.checkExpr})
-			}
+			poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{Name: e.checkName, Expr: e.checkExpr})
 		default:
 			if e.notNull {
 				poc.NotNullColumns = append(poc.NotNullColumns, e.col)

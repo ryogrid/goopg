@@ -1,0 +1,74 @@
+select x, x from booleans | ttff
+select x, not x from booleans | fftt
+select not x, x from booleans | fftt
+select not x, not x from booleans | ttff
+select x is not null, x from booleans | tfff
+select x is not null, x is null from integers | fftt
+select x is null, x is not null from integers | fftt
+select x is not true, x from booleans | fftt
+select x, x is not true from booleans | ffff
+select x is false, x from booleans | fftt
+select x, x is false from booleans | fftt
+select x is unknown, x from booleans | fftt
+select x, x is unknown from booleans | ffff
+select x is null, x from booleans | fftt
+select x, x is null from booleans | ffft
+select strictf(x,y), x is null from booleans | ffft
+select (x is not null) is not true, x from booleans | fftt
+select strictf(x,y), (x is not null) is false from booleans | ffft
+select x > y, (y < x) is false from integers | fftt
+select x, x and y from booleans | ttff
+select not x, x and y from booleans | fftt
+select x, not x and y from booleans | fftt
+select x or y, x from booleans | ttff
+select x and y, x from booleans | ffff
+select x and y, not x from booleans | fftt
+select x and y, y and x from booleans | ttff
+select not y, y and x from booleans | fftt
+select x or y, y or x from booleans | ttff
+select x or y or z, x or z from booleans | ttff
+select x and z, x and y and z from booleans | ttff
+select z or w, x or y from booleans | ffff
+select z and w, x or y from booleans | ffff
+select x, (x and y) or (x and z) from booleans | ttff
+select (x and y) or z, y and x from booleans | ttff
+select (not x or not y) and z, y and x from booleans | fftt
+select y or x, (x or y) and z from booleans | ttff
+select not x and not y, (x or y) and z from booleans | fftt
+select x <= y, x < y from integers | ttff
+select x <= y, x > y from integers | fftt
+select x <= y, y >= x from integers | ttff
+select x <= y, y > x and y < x+2 from integers | ttff
+select x <= 5, x <= 7 from integers | ffff
+select x <= 5, x > 7 from integers | fftt
+select x <= 5, 7 > x from integers | ffff
+select 5 >= x, 7 > x from integers | ffff
+select 5 >= x, x > 7 from integers | fftt
+select 5 = x, x = 7 from integers | fftt
+select x is not null, x > 7 from integers | tfff
+select x is not null, int4lt(x,8) from integers | tfff
+select x is null, x > 7 from integers | fftt
+select x is null, int4lt(x,8) from integers | fftt
+select x is not null, x < 'foo' from (values ('aaa'::varchar), ('zzz'::varchar), (null)) as v(x) | tfff
+select x <= 5, x in (1,3,5) from integers | ttff
+select x <= 5, x in (1,3,5,7) from integers | ffff
+select x <= 5, x in (1,3,5,null) from integers | tfff
+select x in (null,1,3,5,7), x in (1,3,5) from integers | ttff
+select x <= 5, x < all(array[1,3,5]) from integers | ttff
+select x <= y, x = any(array[1,3,y]) from integers | ffff
+select x is not null, x = any(z) from integers | tfff
+select x is not null, x <> all(z) from integers | ffff
+select x is not null, x <> all(array[ 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28, 29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53, 54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78, 79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101 ]) from integers | tfff
+select x is not null, x <> all(array[ 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28, 29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53, 54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78, 79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,y ]) from integers | tfff
+select x is not null, x = any(z) from integers | tfff
+select x is not null, x <> all(z) from integers | ffff
+select x is not null, strictf(true, x = any(z)) from integers | ffff
+select x is null, x = any(z) from integers | fftt
+select x is null, x <> all(z) from integers | ffff
+select x is null, x <> all(array[ 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28, 29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53, 54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78, 79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101 ]) from integers | fftt
+select x is null, x = any(z) from integers | fftt
+select x is null, x <> all(z) from integers | ffff
+select x is null, strictf(true, x = any(z)) from integers | ffff
+select x = any(z), x is null from integers | ffft
+select x = any(z), z is null from integers | ffft
+select x = all(z), x is null from integers | ffff

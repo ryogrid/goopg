@@ -116,10 +116,9 @@ its server. Without direct modify the pushed join returns the target's `ctid` (a
 With direct modify the other tables become the `FROM`/`USING` of the remote statement. For it `ForeignDirect` describes the join: the new values and the
 columns RETURNING reads, both as columns of the join, and a synthetic table for the returned rows (the target's columns, `ctid`, then the other tables' columns).
 
-A wrong row here changes data, so the target's joins stay local in more cases than upstream's (`targetJoinsSafe`, `onlyInnerJoins`):
+The target's joins stay local in these cases (`joinsOfTargetOK`):
 
-- FROM has an outer join, or a subquery or view that was pulled up. For some of these goopg places a condition at the wrong join, or takes a column of the
-  nullable side for not NULL, with local tables too. Only the target's join is held back: joins among the other tables are pushed as in a SELECT.
+- The target would be on the nullable side of an outer join. Upstream cannot get there either, as the target is only inner-joined.
 - Semi joins (`EXISTS`, `IN`). Upstream does not send them in UPDATE and DELETE either.
 - The target is a member of a partitioned or inherited target. Upstream joins the append of the members, which is never sent. Here each member has a join of its
   own, and one that also changed the rows would let the joins of the other members see the change.

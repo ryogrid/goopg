@@ -271,20 +271,20 @@ func pushOneConjunct(node Node, c Expr, cat catalog.Catalog) bool {
 	if !ok {
 		return false
 	}
-	// Try children first so the deepest matching Join wins. The nullable side
+	// The deepest join that has all relations of c takes it. The nullable side
 	// of an outer join is out: c tests the rows after the join, and this moves
 	// it, not a copy.
-	inner := j.Type == JoinTypeInner || j.Type == JoinTypeCross
-	if (inner || j.Type == JoinTypeLeft || j.Type == JoinTypeSemi || j.Type == JoinTypeAnti) && pushOneConjunct(j.Left, c, cat) {
-		return true
-	}
-	if (inner || j.Type == JoinTypeRight) && pushOneConjunct(j.Right, c, cat) {
-		return true
-	}
 	leftWidth := len(j.Left.Output())
 	totalWidth := leftWidth + len(j.Right.Output())
-	side := classifyConjunctSide(c, leftWidth, totalWidth)
-	if side != sideMixed {
+	inner := j.Type == JoinTypeInner || j.Type == JoinTypeCross
+	switch side := classifyConjunctSide(c, leftWidth, totalWidth); {
+	case side == sideLeft && (inner || j.Type == JoinTypeLeft || j.Type == JoinTypeSemi || j.Type == JoinTypeAnti):
+		return pushOneConjunct(j.Left, c, cat)
+	case side == sideRight && (inner || j.Type == JoinTypeRight):
+		// The columns of a join on the right side count from its own first one.
+		shifted, ok := rebaseChainQual(c, -leftWidth)
+		return ok && pushOneConjunct(j.Right, shifted, cat)
+	case side != sideMixed:
 		return false
 	}
 	// Width-based classification can produce a sideMixed verdict for

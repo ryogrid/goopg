@@ -179,6 +179,9 @@ func fromHasOuterJoin(s *parser.SelectStmt) bool {
 			case parser.JoinLeft, parser.JoinRight, parser.JoinFull:
 				return true
 			}
+			if inner, ok := j.Right.GroupedJoin(); ok && fromHasOuterJoin(&parser.SelectStmt{FromExprs: []parser.FromExpr{inner}}) {
+				return true
+			}
 		}
 	}
 	return false

@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/analyzer"
 )
@@ -85,8 +86,16 @@ func shiftMergedColumn(e Expr, by, level int) Expr {
 
 // isMergedColumn reports whether x is the unqualified name of a merged column.
 func isMergedColumn(x *parser.ColumnRef, ctx *resolveContext) bool {
-	if x.Table != "" || x.Schema != "" {
+	if namesTable(x, ctx) {
 		return false
+	}
+	if u, _ := usingAliasOf(ctx, x.Table, x.Schema); u != nil {
+		at := slices.IndexFunc(u.table.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, x.Column) })
+		if at < 0 {
+			return false
+		}
+		_, plain := u.cols[at].(*ColumnRef)
+		return !plain
 	}
 	for i := range ctx.bindings {
 		b := &ctx.bindings[i]
@@ -97,6 +106,84 @@ func isMergedColumn(x *parser.ColumnRef, ctx *resolveContext) bool {
 		}
 	}
 	return false
+}
+
+// usingAlias is the alias of JOIN USING (join_using_alias): a name for the merged
+// columns only. cols are as if the binding that carries it were at offset 0.
+type usingAlias struct {
+	table *catalog.Table
+	cols  []Expr
+}
+
+// addUsingAlias gives the first binding of ctx, the join j, its USING alias.
+func addUsingAlias(j parser.JoinExpr, using []string, ctx *resolveContext) error {
+	first := &ctx.bindings[0]
+	u := usingAlias{table: &catalog.Table{Name: j.UsingAlias}}
+	for _, name := range using {
+		e, err := resolveColumnRef(&parser.ColumnRef{Column: name}, ctx)
+		if err != nil {
+			return err
+		}
+		u.table.Columns = append(u.table.Columns, catalog.Column{Name: name, Type: exprType(e)})
+		u.cols = append(u.cols, shiftMergedColumn(e, -first.offset, 0))
+	}
+	first.usingAs = append(slices.Clip(first.usingAs), u)
+	return nil
+}
+
+// usingAliasOf is the USING alias with this name in ctx and the offset of its
+// binding, or nil.
+func usingAliasOf(ctx *resolveContext, name, schema string) (*usingAlias, int) {
+	if schema != "" || name == "" {
+		return nil, 0
+	}
+	for i := range ctx.bindings {
+		b := &ctx.bindings[i]
+		for k := range b.usingAs {
+			if strings.EqualFold(b.usingAs[k].table.Name, name) {
+				return &b.usingAs[k], b.offset
+			}
+		}
+	}
+	return nil, 0
+}
+
+// namesTable reports whether x is a table's own column by its name, not one that
+// a join has merged.
+func namesTable(x *parser.ColumnRef, ctx *resolveContext) bool {
+	if x.Table == "" {
+		return x.Schema != ""
+	}
+	u, _ := usingAliasOf(ctx, x.Table, x.Schema)
+	return u == nil
+}
+
+// withoutUsingAlias is x for u.x, if e is that and both mean the same column.
+func withoutUsingAlias(e parser.Expr, ctx *resolveContext) parser.Expr {
+	c, ok := e.(*parser.ColumnRef)
+	if !ok || ctx == nil {
+		return e
+	}
+	if u, _ := usingAliasOf(ctx, c.Table, c.Schema); u == nil {
+		return e
+	}
+	plain := parser.NewColumnRef(c.Pos(), []string{c.Column})
+	a, err := resolveColumnRef(c, ctx)
+	b, err2 := resolveColumnRef(plain, ctx)
+	if err != nil || err2 != nil || !exprEqual(a, b) {
+		return e
+	}
+	return plain
+}
+
+func readsOwnRow(e Expr) bool {
+	reads := false
+	walkExprTree(e, func(x Expr) {
+		if _, ok := x.(*ColumnRef); ok {
+			reads = true
+		}
+	})
+	return reads
 }
 
 // joinedBindings is what the joins of one FROM item make of its n bindings: the
