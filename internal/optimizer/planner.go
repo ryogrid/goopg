@@ -10122,7 +10122,7 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 				outTyp = catalog.Type{Name: "numeric"}
 			}
 		case "min", "max":
-			outTyp = inputTyp
+			outTyp = minMaxType(inputTyp)
 		}
 		return WindowFunc{pos: fc.Pos(), Name: name, Type: outTyp, Args: []Expr{argResolved}, Filter: filterExpr, InputType: inputTyp}, nil
 	case "first_value", "last_value":
@@ -12960,7 +12960,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			outType = catalog.Type{Name: "text"}
 		}
 	case "min", "max":
-		outType = typeWithoutTypmod(exprType(argExpr))
+		outType = minMaxType(exprType(argExpr))
 	case "regr_count":
 		outType = catalog.Type{Name: "int8"}
 	case "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
@@ -17842,32 +17842,13 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 		if fc.Name == "array_construct" {
 			return "array", exprType(e)
 		}
-		// array_subscript is the lowered form of arr[idx]. PG's FigureColname
-		// follows the array operand's element type (e.g. (rainbow[])[2] → "rainbow").
-		// The parser strips [] from cast types (::rainbow[] stored as TargetType "rainbow"),
-		// so the first argument's declared type IS the element type of the array.
-		// Fall back to "array" when the type cannot be determined. M0097-enum-sub.
-		if fc.Name == "array_subscript" {
-			if len(fc.Args) > 0 {
-				elemType := exprType(fc.Args[0]).Name
-				// Strip [] suffix: subscripting rainbow[] yields element type "rainbow".
-				// The TargetType preserves "[]" from the parser; we strip it here for the label.
-				if strings.HasSuffix(elemType, "[]") {
-					elemType = elemType[:len(elemType)-2]
-				}
-				if elemType != "" && elemType != "unknown" && elemType != "text" {
-					return elemType, exprType(e)
-				}
-			}
-			return "array", exprType(e)
-		}
-		// array_slice is the lowered form of arr[lower:upper]. PG's
+		// array_subscript and array_slice are arr[idx] and arr[lower:upper]. PG's
 		// FigureColnameInternal (parse_target.c T_A_Indirection) skips pure
 		// subscripts/slices entirely (no field-name String in the
 		// indirection list) and recurses into the base expression's own
 		// name — e.g. `(array_agg(x))[1:2]` labels as "array_agg", not a
 		// name derived from the slice itself. M0134-0079.
-		if fc.Name == "array_slice" && len(fc.Args) > 0 {
+		if (fc.Name == "array_subscript" || fc.Name == "array_slice") && len(fc.Args) > 0 {
 			name, _ := targetMeta(fc.Args[0], t)
 			return name, exprType(e)
 		}
@@ -18363,6 +18344,16 @@ func typeWithoutTypmod(t catalog.Type) catalog.Type {
 	return t
 }
 
+// minMaxType: the reg* types have no min and max of their own, they use those of oid.
+func minMaxType(arg catalog.Type) catalog.Type {
+	switch t := strings.ToLower(arg.Name); {
+	case arg.IsArray, !strings.HasPrefix(t, "reg"):
+	case catalog.TypeNameToOID(t) != catalog.OIDText:
+		return catalog.Type{Name: "oid"}
+	}
+	return typeWithoutTypmod(arg)
+}
+
 // typeWithCommonTypmod keeps t's typmod only when every expression has the same
 // one, as exprTypmod does for CASE, COALESCE and GREATEST / LEAST.
 func typeWithCommonTypmod(t catalog.Type, exprs []Expr) catalog.Type {
@@ -18695,7 +18686,7 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "int4"} // M0149-0001h1a13
 		case "pg_get_replica_identity_index":
 			return catalog.Type{Name: "regclass"} // M0149-0041c
-		case "regproc", "regprocedure", "regclass", "regtype", "regnamespace", "regrole", "regcollation", "regoper", "regoperator":
+		case "regproc", "regprocedure", "regclass", "regtype", "regnamespace", "regrole", "regcollation", "regoper", "regoperator", "regconfig", "regdictionary":
 			// a one-argument call named after a type is that cast
 			return catalog.Type{Name: strings.TrimPrefix(strings.ToLower(x.Name), "pg_catalog.")}
 		case "to_regclass", "to_regtype", "to_regrole", "to_regcollation", "to_regproc", "to_regprocedure", "to_regnamespace", "to_regoper", "to_regoperator":

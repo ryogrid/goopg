@@ -330,11 +330,15 @@ untyped formatter and so writes OIDs for reg* types.
 - A literal stored in an array column, assigned to a PL/pgSQL variable or read by COPY goes through array_in or record_in, as an index key is made of the canonical text.
 - Input under `IntervalStyle` sql_standard: one leading sign holds for all fields (`DecodeInterval`). Not yet for COPY FROM and an untyped literal next to an operator.
 - `EncodeInterval` (utils/adt/datetime.c) for sql_standard, postgres_verbose, iso_8601; `float8out_internal`/`float4out`: `extra_float_digits > 0` → shortest, else `%.*g` with 15 (6) + digits.
-- Input of reg* arrays gives OIDs; comparison `regclass = ANY` works on OIDs. An error position in a reg* literal points at the literal.
-- `regconfig`, `regdictionary`, `regcollation` input looks the name up: 42704 "text search configuration \"%s\" does not exist" (`regconfigin`).
+- A reg* value, scalar or element, is the OID (`regIdentifierInput`, `regCast`); a cast from an integer no longer makes the name. The error position of a literal is that of the literal, also
+  where INSERT or UPDATE assigns it (`coerceAssigned`: looked up when the input fails); what fails for a value of a row has no position.
+- `regconfig`, `regdictionary`, `regcollation` input looks the name up: 42704 "text search configuration \"%s\" does not exist" (`regconfigin`). The objects of initdb have the OIDs that
+  initdb of 18.3 gives them (`reg_textsearch.go`), although pg_ts_config does not show them before §12.
+- On disk, `regnamespace`, `regoper`, `regoperator`, `regconfig` and `regdictionary` stay variable-length text: the digits of the OID. Older versions stored what the statement said; a name of initdb is
+  read as its OID, any other name stays text until the row is written again.
 
-- **postgres_fdw, in the same commit**: `foreignexpr.go:111` accepts every constant because "reg* constants never resolve". As soon as they do (here or in §7), it needs the switch on
-  `consttype` of `foreign_expr_walker` (contrib/postgres_fdw/deparse.c:393–458): `is_shippable` of the object, NULL allowed. Without it, goopg would send names of objects that the remote does not have.
+- **postgres_fdw, in the same commit**: `constShippable` (`foreignexpr.go`) is the switch on `consttype` of `foreign_expr_walker` (contrib/postgres_fdw/deparse.c:393–458): `is_shippable` of the
+  object, NULL allowed. `rexpr` still refuses reg* literals, so the condition is evaluated locally; who folds the first one (§7) sets `rexpr.Const.Object` to the OID, without it the constant is not sent.
 
 `SET extra_float_digits = 3` and `intervalstyle = postgres` on the remote session (`set_transmission_modes`) stay in postgres_fdw as upstream.
 

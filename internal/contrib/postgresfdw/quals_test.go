@@ -158,6 +158,42 @@ func TestSessionSettings(t *testing.T) {
 	}
 }
 
+// TestRegConstants: a constant of a reg* type is sent if its object is known to the
+// remote server (deparse.c, foreign_expr_walker).
+func TestRegConstants(t *testing.T) {
+	const ours, member = 20001, 20002
+	f := newFixture(t)
+	classes := map[uint32]uint32{}
+	f.rel.Server.ExtensionOf = func(class, oid uint32) uint32 {
+		if oid == member {
+			classes[class]++
+			return testExtension
+		}
+		return 0
+	}
+	sent := func(typ, object uint32, value string) bool {
+		w := exprWalker{cat: f.cat, rel: f.rel, relids: f.rel.scanRel().Relids()}
+		return w.walk(&rexpr.Const{Base: rexpr.Base{TypeOID: typ, TypeMod: -1}, Object: object, Value: value}, &locCxt{}, nil)
+	}
+	for typ, class := range map[uint32]uint32{
+		24: 1255, 2202: 1255, 2203: 2617, 2204: 2617, 2205: 1259, 2206: 1247,
+		3734: 3602, 3769: 3600, 4089: 2615, 4096: 1260, 4191: 3456,
+	} {
+		initdb := typ == 3734 || typ == 3769 // text search objects of initdb
+		if !sent(typ, 11, "x") || !sent(typ, 0, "-") || sent(typ, 0, "x") || sent(typ, ours, "x") || sent(typ, 13228, "x") != initdb {
+			t.Errorf("type %d", typ)
+		}
+		classes = map[uint32]uint32{}
+		if !sent(typ, member, "x") || classes[class] != 1 {
+			t.Errorf("type %d: member of an extension, classes %v", typ, classes)
+		}
+		w := exprWalker{cat: f.cat, rel: f.rel}
+		if !w.constShippable(&rexpr.Const{Base: rexpr.Base{TypeOID: typ}, IsNull: true}) {
+			t.Errorf("type %d: NULL", typ)
+		}
+	}
+}
+
 // TestExtensionMembership: the functions the fixtures ship need the extension.
 func TestExtensionMembership(t *testing.T) {
 	f := newFixture(t)

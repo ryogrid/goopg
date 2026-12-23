@@ -49,6 +49,8 @@ type Const struct {
 	Base
 	Value  string
 	IsNull bool
+	// Object is the OID that a constant of a reg* type holds; Value is a name.
+	Object uint32
 }
 
 // ParamKind is nodes.h's, reduced to what expressions here can hold.

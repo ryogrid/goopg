@@ -2780,7 +2780,8 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			if prec, scale, ok := numericColumnTypmod(col.Type); ok && cerr == nil {
 				coerced, cerr = applyNumericTypmod(coerced, prec, scale)
 			}
-		case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation":
+		case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation",
+			"regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
 			// M0119-0006 (reg* + cid 4-byte storage): resolve a bare quoted name
 			// literal to its OID before the heap arm stores it — a reg* name must
 			// be a catalog lookup (regclassin/regtypein/regprocin/regrolein/
@@ -2911,7 +2912,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// 2026-07-15 follow-up). Shared with every UPDATE new-row
 		// construction site via coerceRowForConstraintChecks
 		// (pattern_sibling_paths_must_agree).
-		if err := coerceRowForConstraintChecks(cols, row, func(i int) bool { return !insertMissing[i] }, o.ctx, o.plan.Pos()); err != nil {
+		if err := coerceAssigned(cols, row, func(i int) bool { return !insertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
+			return assignedBy(o.plan, o.child, i)
+		}); err != nil {
 			return nil, err
 		}
 		if err := applyDefaultNumericTypmods(cols, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {

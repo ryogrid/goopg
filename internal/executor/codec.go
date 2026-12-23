@@ -2286,6 +2286,17 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		if err != nil {
 			return Datum{}, 0, fmt.Errorf("decode %q as varlena: %w", t.Name, err)
 		}
+		switch tname {
+		case "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
+			// The digits of the OID. Columns of old versions can hold what was
+			// written in the statement; that stays text.
+			if oid, digits, oerr := parseRegDashOrOid(string(payload)); digits && oerr == nil {
+				return NewIntDatum(int64(oid)), n, nil
+			}
+			if oid, ok := builtinTextSearchObject(tname, string(payload)); ok && isTextSearchRegType(tname) {
+				return NewIntDatum(int64(oid)), n, nil
+			}
+		}
 		if sctx != nil {
 			moff, mlen := sctx.AllocBytes(payload)
 			return newStringArenaDatum(sctx, moff, mlen), n, nil

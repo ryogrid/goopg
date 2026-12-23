@@ -16,6 +16,12 @@ const (
 	ProcedureRelationID      = 1255
 	OperatorRelationID       = 2617
 	OperatorFamilyRelationID = 2753
+	RelationRelationID       = 1259
+	AuthIDRelationID         = 1260
+	NamespaceRelationID      = 2615
+	CollationRelationID      = 3456
+	TSDictionaryRelationID   = 3600
+	TSConfigRelationID       = 3602
 )
 
 // ServerInfo is what shippability needs to know about a foreign server.

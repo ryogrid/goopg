@@ -499,7 +499,7 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row) (Row, error) {
 			}
 		}
 	}
-	if err := coerceRowForConstraintChecks(cols, row, isSet, ctx, o.plan.Pos()); err != nil {
+	if err := coerceAssigned(cols, row, isSet, ctx, o.plan.Pos(), func(i int) optimizer.Expr { return set[i] }); err != nil {
 		return nil, err
 	}
 	if m.colMap != nil {

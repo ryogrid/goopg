@@ -112,7 +112,7 @@ func TestRegArrayCastResolvesElements(t *testing.T) {
 		// e.g. pg_proc.proargtypes::regtype[] produces) must still work after
 		// adding the brace-literal guard that routes '{...}' input to the new
 		// name→OID arm instead. int4's builtin OID is 23, date's is 1082.
-		rows := runQuery(t, ctx, "SELECT ('23 1082')::regtype[]")
+		rows := runQuery(t, ctx, "SELECT ('23 1082')::regtype[]::text")
 		if len(rows) != 1 {
 			t.Fatalf("rows=%d, want 1", len(rows))
 		}

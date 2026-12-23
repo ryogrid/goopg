@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/rexpr"
 )
@@ -53,6 +54,46 @@ func IsForeignExpr(cat *rexpr.Catalog, rel *RelInfo, n rexpr.Node) bool {
 }
 
 func (w *exprWalker) shippable(oid, class uint32) bool { return w.rel.Server.IsShippable(oid, class) }
+
+// constShippable: a constant of a reg* type names an object, which the remote server
+// must have as well.
+func (w *exprWalker) constShippable(c *rexpr.Const) bool {
+	if c.IsNull {
+		return true
+	}
+	class := uint32(0)
+	switch c.TypeOID {
+	case catalog.OIDRegproc, catalog.OIDRegprocedure:
+		class = ProcedureRelationID
+	case catalog.OIDRegoper, catalog.OIDRegoperator:
+		class = OperatorRelationID
+	case catalog.OIDRegclass:
+		class = RelationRelationID
+	case catalog.OIDRegtype:
+		class = TypeRelationID
+	case catalog.OIDRegcollation:
+		class = CollationRelationID
+	case catalog.OIDRegconfig, catalog.OIDRegdictionary:
+		// What initdb makes has no fixed OID, but it is on every server.
+		if c.Object != 0 && c.Object < catalog.FirstNormalObjectId {
+			return true
+		}
+		class = TSConfigRelationID
+		if c.TypeOID == catalog.OIDRegdictionary {
+			class = TSDictionaryRelationID
+		}
+	case catalog.OIDRegnamespace:
+		class = NamespaceRelationID
+	case catalog.OIDRegrole:
+		class = AuthIDRelationID
+	default:
+		return true
+	}
+	if c.Object == 0 && c.Value != "-" {
+		return false // whoever made the constant did not look up the name
+	}
+	return w.shippable(c.Object, class)
+}
 
 // derived is the state of a node whose collation comes from its inputs.
 func derived(coll uint32, inner locCxt) collateState {
@@ -109,8 +150,12 @@ func (w *exprWalker) walk(n rexpr.Node, outer, caseArg *locCxt) bool {
 		} else {
 			state = untraced(coll)
 		}
-	case *rexpr.Const, *rexpr.Param:
-		// reg* constants never resolve, so no object lookup is needed here.
+	case *rexpr.Const:
+		if !w.constShippable(x) {
+			return false
+		}
+		state = untraced(coll)
+	case *rexpr.Param:
 		state = untraced(coll)
 	case *rexpr.SubscriptingRef:
 		var up, low locCxt
