@@ -54,6 +54,10 @@ import (
 // rather than per connection. Adding a field here means adding it to
 // postmaster's New wiring too.
 type Config struct {
+	// WalLevel is the server's wal_level; "" is not checked. Below logical a
+	// record's page image takes the place of the tuple data logical decoding
+	// needs.
+	WalLevel string
 	// StandbyWalLevelInsufficient is CheckLogicalDecodingRequirements'
 	// standby test: the server is in recovery and the primary's replayed
 	// wal_level (GetActiveWalLevelOnStandby, pg_control) is below logical.
@@ -528,8 +532,8 @@ func (s *Handler) replyCreateReplicationSlot(w *libpq.FrameWriter, args, dbName 
 			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
 				"logical decoding requires a database connection")
 		}
-		if s.standbyWalLevelInsufficient() {
-			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, standbyWalLevelMsg)
+		if msg := s.walLevelInsufficient(); msg != "" {
+			return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, msg)
 		}
 		dbOID, ok := uint32(0), false
 		if im, isIM := s.cfg.Catalog.(*catalog.InMemory); isIM {
@@ -893,8 +897,8 @@ func (s *Handler) replyStartReplication(ctx context.Context, r *libpq.FrameReade
 		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState,
 			"logical decoding requires a database connection")
 	}
-	if args.Mode == "LOGICAL" && s.standbyWalLevelInsufficient() {
-		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, standbyWalLevelMsg)
+	if msg := s.walLevelInsufficient(); msg != "" && args.Mode == "LOGICAL" {
+		return s.writeQueryError(w, errcodes.ObjectNotInPrerequisiteState, msg)
 	}
 	if args.SlotName != "" {
 		if s.cfg.Slots == nil {
@@ -1780,6 +1784,14 @@ func (s *Handler) inRecovery() bool {
 	return s.cfg.IsStandby != nil && s.cfg.IsStandby()
 }
 
-func (s *Handler) standbyWalLevelInsufficient() bool {
-	return s.cfg.StandbyWalLevelInsufficient != nil && s.cfg.StandbyWalLevelInsufficient()
+// walLevelInsufficient is CheckLogicalDecodingRequirements' wal_level tests:
+// the error message, or "" when logical decoding can run.
+func (s *Handler) walLevelInsufficient() string {
+	if s.cfg.WalLevel != "" && !strings.EqualFold(s.cfg.WalLevel, "logical") {
+		return `logical decoding requires "wal_level" >= "logical"`
+	}
+	if s.cfg.StandbyWalLevelInsufficient != nil && s.cfg.StandbyWalLevelInsufficient() {
+		return standbyWalLevelMsg
+	}
+	return ""
 }
