@@ -21,6 +21,9 @@ func TestSubPlanExecParamSourcesSupportedOwners(t *testing.T) {
 	}{
 		{"scalar", &optimizer.SubqueryExpr{ParParam: []int{7}, Args: []optimizer.Expr{source}}},
 		{"exists", &optimizer.ExistsExpr{ParParam: []int{7}, Args: []optimizer.Expr{source}}},
+		{"row in", &optimizer.InExpr{Operand: &optimizer.RowExpr{}, ParParam: []int{7}, Args: []optimizer.Expr{source}}},
+		{"array", &optimizer.ArraySubqueryExpr{ParParam: []int{7}, Args: []optimizer.Expr{source}}},
+		{"beside a forwarded one", &optimizer.ExistsExpr{ParParam: []int{7, 8}, Args: []optimizer.Expr{source, &optimizer.ExecParamRef{ID: 4}}}},
 		{"in", &optimizer.InExpr{Operand: &optimizer.ColumnRef{Name: "probe"}, ParParam: []int{7}, Args: []optimizer.Expr{source}}},
 	}
 	for _, tc := range cases {
@@ -46,8 +49,6 @@ func TestSubPlanExecParamSourcesDeclinesWholeMalformedOwner(t *testing.T) {
 		{"nil arg", &optimizer.ExistsExpr{ParParam: []int{1}, Args: []optimizer.Expr{(*optimizer.ColumnRef)(nil)}}},
 		{"non column arg", &optimizer.ExistsExpr{ParParam: []int{1}, Args: []optimizer.Expr{&optimizer.IntegerConst{Value: 1}}}},
 		{"forwarded exec param", &optimizer.ExistsExpr{ParParam: []int{1}, Args: []optimizer.Expr{&optimizer.ExecParamRef{ID: 4}}}},
-		{"mixed owner", &optimizer.ExistsExpr{ParParam: []int{1, 2}, Args: []optimizer.Expr{col("a"), &optimizer.ExecParamRef{ID: 4}}}},
-		{"row in", &optimizer.InExpr{Operand: &optimizer.RowExpr{}, ParParam: []int{1}, Args: []optimizer.Expr{col("a")}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

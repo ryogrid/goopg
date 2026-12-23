@@ -146,7 +146,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P15-0 First. Interrupted lock waits: a) ON CONFLICT (one line), b) the other sites
 - [x] P14-1 `heapTupleUpdateStatus` at every stamp, each caller with its column of the table; moved and deleted rows; lost updates and second match in UPDATE ... FROM; self-referencing foreign key (§2)
 - [x] P17-1 UPDATE/DELETE: grandchildren, dropped errors, `tableoid` of FROM items, false ambiguity (§2)
-- [~] P14-20 (a, b and the indexes of serial columns done; c with the constraints of ADD COLUMN) Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16)
+- [x] P14-20 Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16)
 - [x] P14-2 Renumber attributes in all catalogs at DROP COLUMN; damaged indexes marked at load (§3)
 - [ ] P14-3 Schema names exact (§5.1)
 - [ ] P14-4 pg_trigger rows and reload; rule for RI rows; indexes of partitioned tables reloaded, incomplete ones invalid; `TestCatalogRestartParity` (§4, §9)
@@ -170,13 +170,21 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-7 Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10)
 - [ ] P14-10 OLD/NEW without a row; `RETURNING WITH` (§11)
 - [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
+- [x] P14-24a Replay writes a page image, and initialises a page, without reading the old page: a page torn by a crash kept the server from starting
+- [ ] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
+- [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
+- [ ] P15-19 Found with it. Wrong results: `array_agg(DISTINCT x)` sorts by text, `lower`/`upper` of a range as text, precision of numeric `power`/`ln`/`exp`, `-0`, enums in `IN` and `CASE` of PL/pgSQL, elements of arrays over nested domains. Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, jsonb `?` and `-`, ...); non-immutable casts accepted in generated columns
+- [ ] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
 - [ ] P14-22 Data directories made by PostgreSQL: tables with dropped columns (`attisdropped`; refused with 0A000 now), INCLUDE indexes written without their columns, indexes that goopg cannot load and does not maintain but PostgreSQL trusts
 - [ ] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions
 - [ ] P14-6 ACL maps keyed by database and OID; `...AllDBs` lookups removed (§6)
 - [ ] P14-8 Remaining lost objects: rules, comments, default and parameter ACLs, languages; sequence value after a clean stop; CREATE ROLE undone (§4, §8)
-- [~] P16-4 (sublinks in ON of outer joins) Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
-- [ ] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
-- [ ] P16-9 Aggregate levels (§5)
+- [x] P16-4 (sublinks in ON of outer joins) Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
+- [x] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
+- [x] P16-9 Aggregate levels (§5)
+- [x] P16-4a Found with it: merged column of FULL JOIN USING, aliases of CTE references, `LIKE ANY/ALL (SELECT …)`, one list of volatile builtins, no system columns on system views
+- [ ] P16-19 Small wrong results: `int = ANY (SELECT text)` false instead of 42883, negative LIMIT from an outer row ignored, `name`/`text LIKE char(n)`, DISTINCT ON with expressions, `whole_row IN (SELECT whole_row …)`; missing errors: FOR UPDATE on a nullable side, ambiguous ORDER BY names; wrong errors: `ARRAY(SELECT …) = ARRAY[…]`, `VALUES … ORDER BY column1+1`, DISTINCT ON of a sublink
+- [ ] P16-20 `pg_temp` functions survive a restart; `row_to_json` and `information_schema.tables` are missing; `pg_get_viewdef` prints raw text for some views
 - [x] P15-1a Move `rexpr` to `internal/rexpr`
 - [ ] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
 - [ ] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies

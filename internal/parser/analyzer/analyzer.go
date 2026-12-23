@@ -128,7 +128,7 @@ type scope struct {
 // RTE_RELATION): a FROM subquery, CTE, view or function has none. M0146-0238;
 // the planner's twin is bindingIsRelation.
 func scopeRelIsRelation(r scopeRel) bool {
-	return r.table != nil && r.table.OID != 0 && r.table.View == nil
+	return catalog.HasSystemColumns(r.table)
 }
 
 type scopeRel struct {
@@ -225,6 +225,31 @@ func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope
 		s.parent = parent.inner
 	}
 	return &OuterScope{inner: s}
+}
+
+// WithCTEs adds the CTEs that the planner has planned already.
+func (o *OuterScope) WithCTEs(ctes map[string]*catalog.Table) *OuterScope {
+	o.inner.ctes = ctes
+	return o
+}
+
+// Enter is the scope of s, a query level below o (nil: the statement itself),
+// and the relations in its FROM.
+func (o *OuterScope) Enter(s *parser.SelectStmt, cat catalog.Catalog) (*OuterScope, []OuterRelation, error) {
+	c := &scope{cat: cat}
+	if o != nil {
+		c.parent = o.inner
+	}
+	if err := analyzeWith(s.With, c, true); err != nil {
+		return nil, nil, err
+	}
+	rels, err := buildSelectScopeIn(s, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.rels = rels
+	out, err := outerRelations(rels, nil)
+	return &OuterScope{inner: c}, out, err
 }
 
 // SetOuterScope wires the lexical-scope parent for the next Analyze call
@@ -3378,6 +3403,7 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			return nil, err
 		}
 		tbl = applyRangeVarColumnAliases(item.Base, tbl)
+		first := len(rels)
 		if item.Base.GroupedJoinUnaliased {
 			groupedRels, err := buildSelectScopeIn(item.Base.Subquery, &scope{parent: ctx, cat: ctx.cat})
 			if err != nil {
@@ -3412,17 +3438,39 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if grouped, err := groupedJoinRels(j.Right, ctx); err != nil {
 				return nil, err
 			} else if grouped != nil {
+				merged := mergedColumns(j, rels[first:], grouped)
 				for _, g := range grouped {
-					g.usingHidden = append(append([]string(nil), g.usingHidden...), j.Using...)
+					g.usingHidden = append(append([]string(nil), g.usingHidden...), merged...)
 					rels = append(rels, g)
 				}
 				continue
 			}
 			rt = applyRangeVarColumnAliases(j.Right, rt)
-			rels = append(rels, scopeRel{table: rt, alias: j.Right.Alias, usingHidden: j.Using})
+			right := scopeRel{table: rt, alias: j.Right.Alias}
+			right.usingHidden = mergedColumns(j, rels[first:], []scopeRel{right})
+			rels = append(rels, right)
 		}
 	}
 	return rels, nil
+}
+
+// mergedColumns names the columns that a join with USING or NATURAL merges.
+func mergedColumns(j parser.JoinExpr, left, right []scopeRel) []string {
+	if !j.Natural {
+		return j.Using
+	}
+	var names []string
+	for _, r := range right {
+		for _, c := range r.table.Columns {
+			for _, l := range left {
+				if _, ok := lookupColumn(l.table, c.Name); ok {
+					names = append(names, c.Name)
+					break
+				}
+			}
+		}
+	}
+	return names
 }
 
 // joinsMergeColumns reports a USING or NATURAL join inside a parenthesized

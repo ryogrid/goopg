@@ -81,7 +81,8 @@ package optimizer
 //   - an outer link inside ANOTHER outer link's nullable side. C-04c admitted
 //     this shape, measured it, and put the decline back: `(a LEFT JOIN b)
 //     RIGHT JOIN c` returned rows PG does not, because
-//     `buildJoinRelRestrictList` re-applies the LOWER link's own `ON` clause at
+//     `buildJoinRelRestrictList` re-applied (until P16-5; the shape has not
+//     been tried again since) the LOWER link's own `ON` clause at
 //     the upper join as an outer-join filter clause — its relids are a subset
 //     of the upper SJI's nullable hand, and goopg re-scans one flat clause list
 //     per pair where upstream removes an applied clause from the per-rel
@@ -611,7 +612,13 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// partition would evaluate the sublink a second time beside the
 	// join. On the legacy pipeline `predConjuncts` is exactly
 	// `splitAnd(pred)`.
-	predConjuncts := splitAndExcludingPulled(pred, ctx.jtPullup)
+	predConjuncts := lowerClauseSublinks(splitAndExcludingPulled(pred, ctx.jtPullup), true, scans, spans, ctx)
+	for i := range onQuals {
+		onQuals[i].pred = combineAnd(lowerClauseSublinks(splitAnd(onQuals[i].pred), false, scans, spans, ctx))
+	}
+	for i := range outerLinks {
+		outerLinks[i].pred = combineAnd(lowerClauseSublinks(splitAnd(outerLinks[i].pred), false, scans, spans, ctx))
+	}
 	var conjuncts, heldAbovePrefix []Expr
 	switch {
 	case len(outerLinks) == 0:
@@ -742,7 +749,6 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			traceSeamDecline("outer-link-no-sjinfo", nrels, nprefix)
 			return node, pred, false
 		}
-		lowerOuterJoinSublinks(outerLinks, scans, spans, ctx)
 		if !outerOnQualsOK(outerLinks, spans) {
 			traceSeamDecline("outer-on-qual", nrels, nprefix)
 			return node, pred, false
@@ -889,7 +895,18 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			traceSeamDecline("pullup-classify", nrels, len(scans))
 			return node, pred, false
 		}
-		conjuncts = append(conjuncts, pu.outerQuals...)
+		// check_outerjoin_delay holds for them as for the WHERE conjuncts.
+		var nullable RelSet
+		for _, lk := range outerLinks {
+			nullable |= lk.nullable
+		}
+		for _, c := range pu.outerQuals {
+			if rs, ok := relidsWithSublinks(c, spans); !ok || relsOverlap(rs, nullable) {
+				heldAbovePrefix = append(heldAbovePrefix, c)
+			} else {
+				conjuncts = append(conjuncts, c)
+			}
+		}
 	}
 	// M0146-0127: a semijoin's equalities are equivalence-class members in
 	// PG (distribute_qual_to_rels: no nullable side, so maybe_equivalence),
@@ -901,9 +918,6 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	}
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, conjuncts[semiTail:], spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
-	// M0146-0012a slice A: a correlated scalar sublink whose outer
-	// references name another relation makes its clause a join clause.
-	preLowerSpanningScalarSublinks(conjuncts, spans, ctx)
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, ctx.scalarSublinkBody)
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are
@@ -1743,6 +1757,11 @@ func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, 
 			if !ok {
 				// Unattributable: the seam cannot say which side it reads,
 				// so it cannot say the residual would be a safe place.
+				return false
+			}
+			if rs == 0 {
+				// It names no relation, so it would become a gate above the
+				// outer join and remove the preserved rows too.
 				return false
 			}
 			if !relsOverlap(rs, nullable) {

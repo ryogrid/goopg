@@ -21,7 +21,7 @@ const nestLoopParamLevel = 0
 // and every reference that leaves the inner side is one level further out. Nodes
 // on the way to a change are copied, all others are shared with n.
 func moveBelowParamLoop(what string, n Node) Node {
-	r := &levelRaiser{seen: map[levelKey]any{}}
+	r := newPlanRewriter(raiseLevel)
 	out := r.node(n, 0)
 	if r.failed {
 		panic(fmt.Sprintf("createPlan: %s: an expression below a parameterised nested loop is not enumerated in exprChildSlots", what))
@@ -32,9 +32,23 @@ func moveBelowParamLoop(what string, n Node) Node {
 // raiseOuterRefs returns e with every reference that leaves it, also from
 // inside a sublink's plan, one level further out.
 func raiseOuterRefs(e Expr) (Expr, bool) {
-	r := &levelRaiser{seen: map[levelKey]any{}}
+	r := newPlanRewriter(raiseLevel)
 	out := r.expr(e, 0)
 	return out, !r.failed
+}
+
+func raiseLevel(n Expr, depth int) (Expr, bool) {
+	if o, isOuter := n.(*OuterColumnRef); isOuter {
+		switch {
+		case o.Level == nestLoopParamLevel && depth == 0:
+			o.Level = 1
+			return o, true
+		case o.Level > depth:
+			o.Level++
+			return o, true
+		}
+	}
+	return n, false
 }
 
 // RaiseHostOuterRefs is raiseOuterRefs for EXPLAIN, which moves a join's clause to
@@ -53,19 +67,36 @@ type levelKey struct {
 	depth int
 }
 
-// levelRaiser: depth counts the levels between the place it is at and the inner
-// side it started with. References up to depth are bound on the way.
-type levelRaiser struct {
-	seen   map[levelKey]any
-	failed bool
+// planRewriter applies on to every expression of a plan, of each node kind and
+// also inside sublinks. It copies what lies on the way to a change and shares the
+// rest. depth counts the levels between an expression and the plan it started
+// with: outer references up to depth are bound on the way. on gets a copy it may
+// change, with its children done, and reports whether it did.
+type planRewriter struct {
+	on func(n Expr, depth int) (Expr, bool)
+	// sublink, if set, sees each sublink before its plan is visited. done
+	// leaves that plan alone.
+	sublink func(n Expr, depth int) (done, changed bool)
+	// leaveCTE is asked about each CTE scan, whose plan all references to the
+	// CTE share: true leaves it alone.
+	leaveCTE func(n *CTEScan, depth int) bool
+	seen     map[levelKey]any
+	failed   bool
 }
 
-func (r *levelRaiser) node(n Node, depth int) Node {
+func newPlanRewriter(on func(Expr, int) (Expr, bool)) *planRewriter {
+	return &planRewriter{on: on, seen: map[levelKey]any{}}
+}
+
+func (r *planRewriter) node(n Node, depth int) Node {
 	if n == nil {
 		return nil
 	}
 	v := reflect.ValueOf(n)
 	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return n
+	}
+	if cte, ok := n.(*CTEScan); ok && r.leaveCTE != nil && r.leaveCTE(cte, depth) {
 		return n
 	}
 	key := levelKey{n, depth}
@@ -104,7 +135,7 @@ func (r *levelRaiser) node(n Node, depth int) Node {
 	return out
 }
 
-func (r *levelRaiser) exprs(es []Expr, depth int) ([]Expr, bool) {
+func (r *planRewriter) exprs(es []Expr, depth int) ([]Expr, bool) {
 	out, changed := make([]Expr, len(es)), false
 	for i, e := range es {
 		out[i] = r.expr(e, depth)
@@ -118,7 +149,7 @@ func (r *levelRaiser) exprs(es []Expr, depth int) ([]Expr, bool) {
 
 // fields replaces the plans and expressions in the exported fields of the
 // struct v, which the caller owns.
-func (r *levelRaiser) fields(v reflect.Value, depth int) bool {
+func (r *planRewriter) fields(v reflect.Value, depth int) bool {
 	changed := false
 	for i := 0; i < v.NumField(); i++ {
 		if f := v.Field(i); f.CanSet() && r.value(f, depth) {
@@ -128,7 +159,7 @@ func (r *levelRaiser) fields(v reflect.Value, depth int) bool {
 	return changed
 }
 
-func (r *levelRaiser) value(f reflect.Value, depth int) bool {
+func (r *planRewriter) value(f reflect.Value, depth int) bool {
 	switch {
 	case !carriesExprs(f.Type()):
 		return false
@@ -178,7 +209,7 @@ func (r *levelRaiser) value(f reflect.Value, depth int) bool {
 	}
 }
 
-func (r *levelRaiser) expr(e Expr, depth int) Expr {
+func (r *planRewriter) expr(e Expr, depth int) Expr {
 	if e == nil {
 		return nil
 	}
@@ -188,20 +219,17 @@ func (r *levelRaiser) expr(e Expr, depth int) Expr {
 	}
 	changed := false
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
-		if o, isOuter := n.(*OuterColumnRef); isOuter {
-			switch {
-			case o.Level == nestLoopParamLevel && depth == 0:
-				n.(*OuterColumnRef).Level = 1
-			case o.Level > depth:
-				n.(*OuterColumnRef).Level++
-			default:
-				return n
-			}
-			changed = true
-			return n
+		done := false
+		if r.sublink != nil {
+			var ch bool
+			done, ch = r.sublink(n, depth)
+			changed = changed || ch
 		}
 		slots, _ := exprChildSlots(n)
 		for _, s := range slots {
+			if done {
+				break
+			}
 			switch s.kind {
 			case slotInnerPlan:
 				if p := r.node(*s.plan, depth+1); p != *s.plan {
@@ -217,7 +245,9 @@ func (r *levelRaiser) expr(e Expr, depth int) Expr {
 				}
 			}
 		}
-		return n
+		out, ch := r.on(n, depth)
+		changed = changed || ch
+		return out
 	}})
 	if !ok {
 		r.failed = true

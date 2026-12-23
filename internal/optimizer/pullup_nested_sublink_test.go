@@ -59,38 +59,32 @@ func TestBodyQualsAdmitSublinks(t *testing.T) {
 		}
 	})
 
-	t.Run("a kept sublink escaping past the emitting scope declines", func(t *testing.T) {
-		// Level 3 at body depth 0 lands above the emitting statement —
-		// hops = 3 - 0 - 1 = 2 > depth + 1 = 1.
+	t.Run("a kept sublink may read a row outside the statement", func(t *testing.T) {
 		nested := &ExistsExpr{Plan: &Filter{
 			Predicate: &BinaryOp{Op: parser.OpEq,
 				Left:  &OuterColumnRef{Level: 3},
 				Right: &IntegerConst{Value: 1}},
 		}}
-		why, ok := bodyQualsAdmitSublinks(nestedSublinkQual(t, nested), nil, 0, nil)
-		if ok || why != "nested-sublink-deep-ref" {
-			t.Fatalf("a ref escaping above the emitting scope must decline "+
-				"nested-sublink-deep-ref, got (%q, %v)", why, ok)
+		if why, ok := bodyQualsAdmitSublinks(nestedSublinkQual(t, nested), nil, 0, nil); !ok {
+			t.Fatalf("declined: %q", why)
 		}
 	})
 
-	t.Run("an uncloneable kept plan declines", func(t *testing.T) {
-		// *Distinct is outside planCloneSupported's node set — the pulled
-		// arm cannot take a plan it would have to share with the fallback.
-		nested := &ExistsExpr{Plan: &Distinct{}}
-		why, ok := bodyQualsAdmitSublinks(nestedSublinkQual(t, nested), nil, 0, nil)
-		if ok || why != "nested-sublink-uncloneable" {
-			t.Fatalf("an uncloneable kept plan must decline "+
-				"nested-sublink-uncloneable, got (%q, %v)", why, ok)
+	// The scans of a CTE share its plan, so its outer references cannot become
+	// parameters of one of them.
+	correlatedCTE := func() Expr {
+		return &ExistsExpr{Plan: &CTEScan{Child: &Filter{
+			Predicate: &OuterColumnRef{Level: 1}, Child: &SeqScan{}}}}
+	}
+	t.Run("a kept sublink over a correlated CTE declines", func(t *testing.T) {
+		why, ok := bodyQualsAdmitSublinks(nestedSublinkQual(t, correlatedCTE()), nil, 0, nil)
+		if ok || why != "nested-sublink-unmodelled" {
+			t.Fatalf("want nested-sublink-unmodelled, got (%q, %v)", why, ok)
 		}
 	})
 
 	t.Run("onQuals are checked too", func(t *testing.T) {
-		nested := &ExistsExpr{Plan: &Filter{
-			Predicate: &BinaryOp{Op: parser.OpEq,
-				Left:  &OuterColumnRef{Level: 3},
-				Right: &IntegerConst{Value: 1}},
-		}}
+		nested := correlatedCTE()
 		if why, ok := bodyQualsAdmitSublinks(nil, []Expr{nestedSublinkQual(t, nested)}, 0, nil); ok {
 			t.Fatalf("an ON qual carrying an escaping kept sublink must decline, got ok (why=%q)", why)
 		}

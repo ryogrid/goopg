@@ -471,7 +471,7 @@ func pullupSafeTargetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	}
 	name := strings.ToLower(fc.Name.Name)
 	known := catalog.IsBuiltinProcName(name)
-	if catalog.BuiltinProcReturnsSet(name) || catalog.BuiltinProcIsVolatile(name) || pullupVolatileBuiltins[name] {
+	if catalog.BuiltinProcReturnsSet(name) || catalog.FuncNameIsVolatile(name) {
 		return false
 	}
 	if cat != nil {

@@ -289,7 +289,7 @@ func defaultExprVolatile(ctx *Context, e parser.Expr) bool {
 	case *parser.FuncCall:
 		name := strings.ToLower(x.Name.Name)
 		if name != "nextval" {
-			if volatileBuiltins[name] {
+			if catalog.FuncNameIsVolatile(name) {
 				return true
 			}
 			if ctx != nil && ctx.Catalog != nil {

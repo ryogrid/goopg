@@ -378,11 +378,6 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	if left == nil || right == nil || !sameForeignServer(left, right) || x.Lateral || x.NullAware {
 		return nil
 	}
-	for _, in := range []*foreignTree{t.left, t.right} {
-		if in.join != nil && len(in.join.UsingLeftCols) > 0 {
-			return nil // a merged column only exists above the join
-		}
-	}
 	j := &FdwJoin{Outer: left, Inner: right}
 	switch x.Type {
 	case JoinTypeInner, JoinTypeCross:
@@ -448,20 +443,6 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	}
 	c.Needed = foreignNeedAbove(c, func(n *foreignNeed) []Expr { return done[n] }, open)
 	rel.Width = c.NeededWidth()
-	if len(x.UsingLeftCols) > 0 {
-		// The left column stands for the merged one, which nothing below the
-		// projection above the join may read.
-		if len(t.where) > 0 {
-			return nil
-		}
-		for i, l := range x.UsingLeftCols {
-			for _, col := range []int{l, x.UsingRightCols[i]} {
-				if at := c.OutputColumn(t.coords[col]); at >= 0 {
-					c.Needed[at] = true
-				}
-			}
-		}
-	}
 	if err := r.GetForeignJoinPaths(c); err != nil {
 		return err
 	}
@@ -565,11 +546,7 @@ func (t *foreignTree) pushed() (Node, error) {
 		n = &Filter{pos: scan.pos, Child: n, Predicate: combineAnd(local), LeafLocal: true}
 		stampPlanCost(n, best)
 	}
-	merged := map[int]int{}
-	for i, l := range t.join.UsingLeftCols {
-		merged[l] = t.join.UsingRightCols[i]
-	}
-	same := len(merged) == 0 && len(t.coords) == len(scan.schema)
+	same := len(t.coords) == len(scan.schema)
 	for i := range t.coords {
 		same = same && t.coords[i] == t.ctx.column(i)
 	}
@@ -590,11 +567,7 @@ func (t *foreignTree) pushed() (Node, error) {
 		return &ColumnRef{pos: scan.pos, Index: at, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx}
 	}
 	for i := range out {
-		e := column(i)
-		if r, ok := merged[i]; ok {
-			e = &FuncCall{pos: scan.pos, Name: "coalesce", Args: []Expr{e, column(r)}}
-		}
-		p.Targets = append(p.Targets, e)
+		p.Targets = append(p.Targets, column(i))
 	}
 	stampPlanCost(p, best)
 	return p, nil
