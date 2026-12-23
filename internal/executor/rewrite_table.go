@@ -55,6 +55,25 @@ func RelationLockedExclusively(dbOid, relid uint32) bool {
 	return relationLockedByOther(dbOid, relid, 0)
 }
 
+// TruncateLocker is VacuumOptions.LockForTruncate for the relation, with the lock
+// identity self. Nothing locks a system catalog that it reads, so their pages
+// stay.
+func TruncateLocker(dbOid, relid uint32, self lmgr.BackendID) func() (vacuum.TruncateLock, bool) {
+	if relid < firstNormalObjectOID || self == 0 {
+		return nil
+	}
+	tag := lmgr.LockTag{DB: dbOid, Rel: relid}
+	return func() (vacuum.TruncateLock, bool) {
+		if tableLockMgr.TryAcquire(self, tag, lmgr.AccessExclusiveLock) != nil {
+			return vacuum.TruncateLock{}, false
+		}
+		return vacuum.TruncateLock{
+			Release: func() { tableLockMgr.Release(self, tag, lmgr.AccessExclusiveLock) },
+			Wanted:  func() bool { return len(tableLockMgr.Waiters(tag)) > 0 },
+		}, true
+	}
+}
+
 func relationLockedByOther(dbOid, relid uint32, self lmgr.BackendID) bool {
 	for b, modes := range tableLockMgr.Holders(lmgr.LockTag{DB: dbOid, Rel: relid}) {
 		if b != self && modes&(1<<lmgr.AccessExclusiveLock) != 0 {
