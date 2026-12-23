@@ -1161,6 +1161,9 @@ type baseRelInfo struct {
 	// subproblemBaseRows; nested sub-problems' entries are merged in. Nil for
 	// any other leaf.
 	subproblemBaseVars map[int16]subproblemBaseVar
+	// statsTable has the statistics of the columns of table, if table does
+	// not have them itself (inheritedStats).
+	statsTable *catalog.Table
 	// appendrel mirrors `rangeBinding.appendrel` (M0145-0004): this leaf
 	// is a UNION ALL subquery the jointree pipeline marked at
 	// planSubqueryRangeVar. `addAppendRelPartialPaths` reads it to hoist
@@ -1219,6 +1222,7 @@ func estimateBaseRelInfo(binding rangeBinding, scan Node, local Expr) baseRelInf
 	singleLeaf := false
 	if binding.singleLeafOID != 0 {
 		if leaf := singleLeafScanTable(scan, binding.singleLeafOID); leaf != nil {
+			info.statsTable = inheritedStats(binding.table)
 			binding.table = leaf
 			info.table = leaf
 			singleLeaf = true
@@ -1239,6 +1243,7 @@ func estimateBaseRelInfo(binding rangeBinding, scan Node, local Expr) baseRelInf
 		// empty inheritance parent or a storage-less partitioned one.
 		if fanOutAppendRel(binding.table, scan) {
 			info.baseRows = appendRelMemberRows(scan.(*SetOp))
+			info.statsTable = inheritedStats(binding.table)
 		}
 		// The one member is sized as set_append_rel_size sizes each member
 		// (appendRelMemberRows: the scan's own estimate_rel_size).
@@ -1252,6 +1257,14 @@ func estimateBaseRelInfo(binding rangeBinding, scan Node, local Expr) baseRelInf
 	}
 	info.filteredRows = applyLocalFilterSelectivity(info.baseRows, binding, scan, local)
 	return info
+}
+
+// statistics is the table to look up the statistics of a column in.
+func (info *baseRelInfo) statistics() *catalog.Table {
+	if info.statsTable != nil {
+		return info.statsTable
+	}
+	return info.table
 }
 
 // appendRelMemberRows is set_append_rel_size's Σ over the members, each

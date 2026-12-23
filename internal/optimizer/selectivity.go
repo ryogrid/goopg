@@ -392,6 +392,9 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 		// old default (defaultEqSelectivity), so the delegation is
 		// bit-identical where there are no statistics and
 		// stats-driven where there are.
+		if bothOfOneRelation(left, right, child) {
+			return defaultEqSelectivity
+		}
 		if cr, isCol := left.(*ColumnRef); isCol {
 			return varEqNonConstSelectivity(columnStatsForChild(cr.Index, child), columnRawRowsForChild(cr.Index, child))
 		} else if cr, isCol := right.(*ColumnRef); isCol {
@@ -401,6 +404,26 @@ func eqOpSelectivity(left, right Expr, child Node) float64 {
 	}
 	stats := columnStatsForChild(col.Index, child)
 	return eqSelectivityForColumn(stats, val, columnRawRowsForChild(col.Index, child), col.Type.Name)
+}
+
+// bothOfOneRelation reports an equality with columns of one relation on both
+// sides, for which eqsel gives DEFAULT_EQ_SEL: no side is free of the relation
+// (get_restriction_variable).
+func bothOfOneRelation(left, right Expr, child Node) bool {
+	lcols, _ := groupVarsOfExpr(left)
+	rcols, _ := groupVarsOfExpr(right)
+	for _, l := range lcols {
+		lb, ok := resolveBaseColumn(l.Index, child)
+		if !ok {
+			continue
+		}
+		for _, r := range rcols {
+			if rb, ok := resolveBaseColumn(r.Index, child); ok && lb.scan == rb.scan {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isBpcharTypeName reports whether typeName is in PG's bpchar family —
@@ -635,7 +658,7 @@ type endpointProbe func(wantMax bool) (string, bool)
 // actualRangeProbe is the endpointProbe for column col of base table tbl,
 // through the startup-wired catalog.ActualVariableRangeFunc (M0146-0233).
 func actualRangeProbe(tbl *catalog.Table, col string) endpointProbe {
-	if catalog.ActualVariableRangeFunc == nil || tbl == nil || col == "" {
+	if catalog.ActualVariableRangeFunc == nil || tbl == nil || tbl.OID == 0 || col == "" {
 		return nil
 	}
 	return func(wantMax bool) (string, bool) {
@@ -1558,6 +1581,9 @@ func eqOpSelectivityWithSource(left, right Expr, child Node) selectivityEstimate
 	if !ok {
 		// Same delegation as eqOpSelectivity above; reliable iff the
 		// column resolves against statistics.
+		if bothOfOneRelation(left, right, child) {
+			return selectivityEstimate{value: defaultEqSelectivity, reliable: false}
+		}
 		if cr, isCol := left.(*ColumnRef); isCol {
 			if stats := columnStatsForChild(cr.Index, child); stats != nil {
 				return selectivityEstimate{value: varEqNonConstSelectivity(stats, columnRawRowsForChild(cr.Index, child)), reliable: true}

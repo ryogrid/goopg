@@ -186,7 +186,7 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	if vs.Full {
 		lmMode = lmgr.AccessExclusiveLock
 	}
-	targets, parents, terr := o.expandVacuumTargets(vs)
+	targets, terr := o.expandVacuumTargets(vs)
 	if terr != nil {
 		// A bad column list aborts the whole VACUUM ANALYZE (not suppressed).
 		return nil, terr
@@ -251,6 +251,15 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 		if tbl.ForeignServerName != "" {
 			o.ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- cannot vacuum non-tables or special system tables", tbl.Name), "", "", "")
+			continue
+		}
+		if tbl.PartitionMethod != "" {
+			// It has no storage. ANALYZE takes the statistics of the tree.
+			if vs.Analyze {
+				if err := analyzeRel(o.ctx, tbl, vs.Verbose); err != nil {
+					return nil, analyzeError(err, vs.Pos())
+				}
+			}
 			continue
 		}
 		// A TEMPORARY relation is private to its owning backend, so reclamation
@@ -391,28 +400,6 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		}
 	}
 
-	// VACUUM (ANALYZE) of a partitioned table also gathers inheritance-tree
-	// statistics for the parent, which reads every leaf partition under an
-	// AccessShareLock acquired unconditionally — SKIP_LOCKED does NOT cover this
-	// inheritance scan (analyze.c acquire_inherited_sample_rows). So a child held
-	// under a conflicting lock by another session makes ANALYZE wait here even
-	// though the per-relation SKIP_LOCKED pass above skipped it. Plain VACUUM
-	// (no ANALYZE) does no such scan and never blocks. M0118-0008.
-	if vs.Analyze {
-		var local []*catalog.Table
-		for _, parent := range parents {
-			if treeHasForeignMember(o.ctx, parent) {
-				if err := analyzeRel(o.ctx, parent, vs.Verbose); err != nil {
-					return nil, analyzeError(err, vs.Pos())
-				}
-				continue
-			}
-			analyzeInheritanceWait(o.ctx, parent)
-			local = append(local, parent)
-		}
-		rollupPartitionedParentStats(o.ctx, local)
-	}
-
 	// Advance pg_database.datfrozenxid on disk to the freshly recomputed
 	// cluster horizon (vac_update_datfrozenxid; M0117-0008 Part B). Runs
 	// unconditionally — like PG, whose VACOPT_VACUUM call site is
@@ -462,12 +449,21 @@ type vacuumTarget struct {
 	heapRel *storage.RelFileNode
 }
 
-// expandVacuumTargets resolves the VACUUM target list into the concrete heap
-// relations to process, expanding any partitioned table into its leaf
-// partitions (the parent itself has no storage). It returns the flat target
-// list plus the partitioned parents encountered, which the caller uses to drive
-// the inheritance-statistics AccessShare scan when ANALYZE is requested.
-func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, []*catalog.Table, *ExecError) {
+// childTargets are the partitions or inheritance children of tbl, as
+// expand_vacuum_rel lists them, whoever owns tbl or them: each is checked when
+// it is its turn (vacuum.c:1003-1005; regress vacuum.out, "Only one partition
+// owned by other user").
+func childTargets(ctx *Context, tbl *catalog.Table) []vacuumTarget {
+	var out []vacuumTarget
+	for _, child := range relationTree(ctx, tbl)[1:] {
+		out = append(out, vacuumTarget{tbl: child})
+	}
+	return out
+}
+
+// expandVacuumTargets resolves the VACUUM target list into relations: each
+// named one and its partitions or inheritance children.
+func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, *ExecError) {
 	// Named targets resolve through ctxPlanCatalog — the per-connection,
 	// DB-scoped catalog SELECT plans against — mirroring expandAnalyzeTargets
 	// (sibling paths change together): a raw ctx.Catalog.LookupTable keys off
@@ -478,29 +474,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 	im, _ := o.ctx.Catalog.(*catalog.InMemory)
 	nsOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	var out []vacuumTarget
-	var parents []*catalog.Table
-	var add func(tbl *catalog.Table, explicit bool)
-	// expandChildren records tbl as a partitioned parent (for the inheritance
-	// ANALYZE pass) and recurses into its leaf partitions, WITHOUT adding tbl
-	// itself to `out` (it has no storage). Deliberately independent of
-	// whether tbl passed its own permission check below: PG's
-	// expand_vacuum_rel() appends partition children to the target list
-	// unconditionally, regardless of the named relation's own ownership
-	// result (vacuum.c:1003-1005 — "we do not yet check the ownership of the
-	// partitions/tables ... Ownership will be checked later on anyway"), so a
-	// denied parent still yields independent per-child WARNINGs for any
-	// denied child (postgres/src/test/regress/expected/vacuum.out:646-648,
-	// "Only one partition owned by other user").
-	expandChildren := func(tbl *catalog.Table) {
-		if im == nil {
-			return
-		}
-		parents = append(parents, tbl)
-		for _, child := range im.PartitionChildren(tbl.OID, nsOid) {
-			add(child, false)
-		}
-	}
-	add = func(tbl *catalog.Table, explicit bool) {
+	add := func(tbl *catalog.Table, explicit bool) {
 		if tbl == nil {
 			return
 		}
@@ -518,11 +492,10 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			}
 			tbl, heapRel = &cp, &rel
 		}
-		if tbl.PartitionMethod != "" && im != nil {
-			expandChildren(tbl)
-			return
-		}
 		out = append(out, vacuumTarget{tbl: tbl, explicit: explicit, heapRel: heapRel})
+		if heapRel == nil {
+			out = append(out, childTargets(o.ctx, tbl)...)
+		}
 	}
 	if len(vs.Targets) > 0 {
 		for i, name := range vs.Targets {
@@ -537,7 +510,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			// only the ANALYZE verb validates.
 			if vs.Analyze && i < len(vs.TargetCols) && vs.TargetCols[i] != nil {
 				if cerr := resolveAnalyzeColumns(tbl, vs.TargetCols[i], vs.Pos()); cerr != nil {
-					return nil, nil, cerr
+					return nil, cerr
 				}
 			}
 			// Maintenance-privilege check (vacuum_is_permitted_to_vacuum) on the
@@ -547,20 +520,18 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			// relation's own permission (a denial here excludes it from the
 			// flattened target list entirely, so vacuum_rel()'s per-target
 			// check — the main loop's maintenancePermitted call in Next() — is
-			// never reached for it). A partitioned table's children are still
+			// never reached for it). The children of the relation are still
 			// expanded and independently checked regardless of this result.
 			// M0118-0008 (vacuum-conflict); design doc
 			// docs/design/m0134-0021-vacuum-partition-child-permission.md.
 			if !vacuumPermitted(o.ctx, tbl) {
 				o.ctx.AddWarning(fmt.Sprintf("permission denied to vacuum %q, skipping it", tbl.Name))
-				if tbl.PartitionMethod != "" && im != nil {
-					expandChildren(tbl)
-				}
+				out = append(out, childTargets(o.ctx, tbl)...)
 				continue
 			}
 			add(tbl, true)
 		}
-		return out, parents, nil
+		return out, nil
 	}
 	// Database-wide VACUUM: every user table of the CURRENT database
 	// (get_all_vacuum_rels, vacuum.c), none "explicitly" named, so a
@@ -575,29 +546,7 @@ func (o *vacuumOp) expandVacuumTargets(vs *parser.VacuumStmt) ([]vacuumTarget, [
 			}
 		}
 	}
-	return out, parents, nil
-}
-
-// analyzeInheritanceWait reproduces the AccessShareLock that ANALYZE of a
-// partitioned table takes on each leaf partition to read inheritance-tree
-// sample rows. The lock is acquired (blocking, so a conflicting holder makes
-// ANALYZE wait) and released immediately — goopg does not yet compute inherited
-// statistics, but the lock interaction is what the vacuum-skip-locked isolation
-// spec observes (ANALYZE of a partitioned parent waits on a child locked in
-// ACCESS EXCLUSIVE, but not one locked in SHARE). M0118-0008.
-func analyzeInheritanceWait(ctx *Context, parent *catalog.Table) {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	for _, child := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if child.PartitionMethod != "" {
-			analyzeInheritanceWait(ctx, child) // sub-partitioned: recurse
-			continue
-		}
-		rel := ctx.Catalog.RelFileNode(child)
-		_ = ctx.acquireRelLockMaybeTransient(rel, lmgr.AccessShareLock)
-	}
+	return out, nil
 }
 
 // maintenancePermitted reports whether the session's effective role may run a

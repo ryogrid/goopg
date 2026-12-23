@@ -1014,7 +1014,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		// at 0 — and a lone GROUP BY / DISTINCT output column is marked
 		// isunique (:5865-5883). leafBaseScan strips a leaf-local *Filter
 		// wrapper without touching the classification.
-		if isSubplanLeaf(scans[i]) {
+		// A table that is scanned with its children has its own (statsTable).
+		if relInfos[i].statsTable == nil && isSubplanLeaf(scans[i]) {
 			if t := EstimateRows(scans[i]); t > 0 {
 				relInfos[i].leafTuples = float64(t)
 				if r := EstimateRows(leaves[i]); r > 0 {
