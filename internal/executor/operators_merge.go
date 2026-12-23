@@ -19,6 +19,7 @@ import (
 //
 // M0096-0010.
 type mergeOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Merge
 	updCols      map[string]bool // updateColumns' cache
 	ctx          *Context
@@ -41,7 +42,8 @@ func newMergeOp(p *optimizer.Merge) *mergeOp { return &mergeOp{plan: p} }
 // UPDATE and DELETE, but a row that turns out to be another version, or gone,
 // goes through the WHEN clauses again (ExecMergeMatched).
 type mergeRow struct {
-	op *mergeOp
+	op  *mergeOp
+	src Row // of the source, if there is one
 
 	latest Row // the version found in its place, if any
 	ptr    storage.ItemPointer
@@ -111,10 +113,11 @@ func (o *mergeOp) Close() error { return nil }
 // collectReturningRow evaluates the RETURNING expressions for one MERGE action.
 // oldRow is the pre-action target row (nil = NULLs for INSERT).
 // newRow is the post-action target row (nil = NULLs for DELETE).
-// The evaluation row has layout: [std || old || new] where std is the
+// src is the source row (nil = NULLs for WHEN NOT MATCHED BY SOURCE).
+// The evaluation row has layout: [std || old || new || src] where std is the
 // post-action row for INSERT/UPDATE and pre-action row for DELETE.
 // M0100-0007.
-func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *catalog.Table, oldRow, newRow Row) error {
+func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *catalog.Table, oldRow, newRow, src Row) error {
 	if len(o.plan.Returning) == 0 {
 		return nil
 	}
@@ -137,7 +140,8 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *cat
 		newR = newRow
 	}
 
-	combined := make(Row, 3*n)
+	combined := make(Row, 3*n+len(o.plan.Source.Output()))
+	copy(combined[3*n:], src)
 	if len(stdRow) > 0 {
 		copy(combined[0:n], stdRow)
 	}
@@ -264,6 +268,15 @@ func (o *mergeOp) next() (TupleSlot, error) {
 	return nil, EOF
 }
 
+// mergeTargetCondition is what ON asks of a target row, unless rows that do not
+// match are changed too.
+func mergeTargetCondition(p *optimizer.Merge) optimizer.Expr {
+	if p.Target.PartitionMethod == "" || slices.ContainsFunc(p.Clauses, func(c *optimizer.MergeWhenClause) bool { return !c.Matched && c.BySource }) {
+		return nil
+	}
+	return p.On
+}
+
 // merge is ExecMerge for all rows of the join.
 func (o *mergeOp) merge() error {
 	ctx, tbl := o.ctx, o.plan.Target
@@ -271,7 +284,7 @@ func (o *mergeOp) merge() error {
 	if err != nil {
 		return err
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, nil, nil, "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, mergeTargetCondition(o.plan), nil, "")
 	if err != nil {
 		return err
 	}
@@ -376,7 +389,7 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 		}
 		joined := mergedRow(m.toTarget(target), from)
 		conds := o.conds.of(o.when, o.plan.Target, m.tbl)
-		mr.latest, mr.gone = nil, false
+		mr.latest, mr.gone, mr.src = nil, false, src
 		for i, c := range o.plan.Clauses {
 			if c.Matched != (src != nil) || !c.Matched && !c.BySource {
 				continue
@@ -509,6 +522,9 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 			if partErr != nil {
 				return partErr
 			}
+			if err := o.leaves.lock(o.ctx, tbl, part); err != nil {
+				return err
+			}
 			insertTbl = part
 			insertRel = o.ctx.Catalog.RelFileNode(part)
 			row = remapRowForPartition(tbl.Columns, part.Columns, row)
@@ -564,7 +580,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 		return err
 	}
 	o.rowsAffected++
-	return o.collectReturningRow(optimizer.MergeActionInsert, insertTbl, nil, parentRow)
+	return o.collectReturningRow(optimizer.MergeActionInsert, insertTbl, nil, parentRow, src)
 }
 
 // mergedRow returns a new row that is the concatenation of target and source rows.

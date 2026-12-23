@@ -96,7 +96,7 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBa
 	var tbl *catalog.Table
 	var err error
 	switch {
-	case grouped || rv.AliasedJoin():
+	case grouped || rv.InParentheses():
 		// The join is part of this query level. An alias hides its tables.
 		beside.siblings, beside.checkOn = true, ctx.checkOn
 		rels, err := buildSelectScopeIn(rv.Subquery, beside)

@@ -546,25 +546,29 @@ func checkAggLevels(stmt parser.Stmt, cat catalog.Catalog) error {
 		if s.OnConflict != nil {
 			set, where = s.OnConflict.UpdateSet, s.OnConflict.UpdateWhere
 		}
-		return w.change([]parser.RangeVar{s.Target}, "VALUES", s.Rows, "UPDATE", set, "WHERE", where, "RETURNING", s.Returning)
+		return w.change([]parser.RangeVar{s.Target}, s.ReturningOptions, "VALUES", s.Rows, "UPDATE", set, "WHERE", where, "RETURNING", s.Returning)
 	case *parser.UpdateStmt:
-		return w.change(append([]parser.RangeVar{s.Target}, s.From...), "UPDATE", s.Set, "WHERE", s.Where, "RETURNING", s.Returning)
+		return w.change(append([]parser.RangeVar{s.Target}, s.From...), s.ReturningOptions, "UPDATE", s.Set, "WHERE", s.Where, "RETURNING", s.Returning)
 	case *parser.DeleteStmt:
-		return w.change(append([]parser.RangeVar{s.Target}, s.Using...), "WHERE", s.Where, "RETURNING", s.Returning)
+		return w.change(append([]parser.RangeVar{s.Target}, s.Using...), s.ReturningOptions, "WHERE", s.Where, "RETURNING", s.Returning)
 	case *parser.MergeStmt:
 		parts := []any{aggInFrom, s.Source.Subquery, "JOIN conditions", s.On}
 		for _, c := range s.Clauses {
 			parts = append(parts, "MERGE WHEN conditions", c.Condition, "UPDATE", c.UpdateAssigns, "VALUES", c.InsertValues)
 		}
-		return w.change([]parser.RangeVar{s.Target, s.Source}, append(parts, "RETURNING", s.Returning)...)
+		return w.change([]parser.RangeVar{s.Target, s.Source}, s.ReturningOptions, append(parts, "RETURNING", s.Returning)...)
 	}
 	return nil
 }
 
 // change walks the parts of a data-modifying statement, given as pairs of clause
 // and syntax tree, with its relations as one query level.
-func (w *aggWalker) change(rels []parser.RangeVar, parts ...any) error {
-	for _, name := range []string{"excluded", "old", "new"} {
+func (w *aggWalker) change(rels []parser.RangeVar, returning []parser.ReturningOption, parts ...any) error {
+	names := []string{"excluded", "old", "new"}
+	for _, o := range returning {
+		names = append(names, o.Name)
+	}
+	for _, name := range names {
 		rels = append(rels, parser.RangeVar{Schema: rels[0].Schema, Name: rels[0].Name, Alias: name})
 	}
 	w.scopes = append(w.scopes, &aggScope{stmt: &parser.SelectStmt{From: rels}})

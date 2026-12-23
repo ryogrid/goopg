@@ -564,7 +564,7 @@ func harvestIndexKeyParams(node Node) []unnestParam {
 		// four unnest_indexkey tests pin that (DESIGN §19 prerequisite 2).
 		if bhs, ok := n.(*BitmapHeapScan); ok {
 			if bis, ok := bhs.Outer.(*BitmapIndexScan); ok {
-				n = &IndexScan{pos: bis.Pos(), Table: bis.Table, Alias: bis.Alias,
+				n = &IndexScan{pos: bis.Pos(), Table: bis.Table, Alias: bis.Alias, LockParentOID: bhs.LockParentOID,
 					Index: bis.Index, Key: bis.Key, Keys: bis.Keys,
 					LowKey: bis.LowKey, HighKey: bis.HighKey, LowOp: bis.LowOp, HighOp: bis.HighOp,
 					schema: bhs.Output()}
@@ -1026,6 +1026,35 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		}
 	case *FromUnnest:
 		walkExprTree(n.ArrExpr, visit)
+		for _, a := range n.ArrExprs {
+			walkExprTree(a, visit)
+		}
+	case *UserSrfScan:
+		for _, a := range n.Args {
+			walkExprTree(a, visit)
+		}
+	case *ScalarFuncScan:
+		walkExprTree(n.Func, visit)
+	case *BuiltinSRFScan:
+		for _, a := range n.Args {
+			walkExprTree(a, visit)
+		}
+	case *RowsFrom:
+		for _, f := range n.Funcs {
+			walkPlanExprs(f, visit)
+		}
+	case *FromRegexpMatches:
+		walkExprTree(n.StringExpr, visit)
+		walkExprTree(n.PatternExpr, visit)
+		walkExprTree(n.FlagsExpr, visit)
+	case *FromRegexpSplitToTable:
+		walkExprTree(n.StringExpr, visit)
+		walkExprTree(n.PatternExpr, visit)
+		walkExprTree(n.FlagsExpr, visit)
+	case *PgSequenceParameters:
+		walkExprTree(n.Arg, visit)
+	case *TSTokenType:
+		walkExprTree(n.Arg, visit)
 	case *PgInputErrorInfo:
 		walkExprTree(n.Value, visit)
 		walkExprTree(n.Type, visit)

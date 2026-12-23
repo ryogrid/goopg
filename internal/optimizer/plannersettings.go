@@ -187,8 +187,8 @@ type PlannerSettings struct {
 	// foreign scans asynchronously (asyncappend.go).
 	EnableAsyncAppend bool
 
-	// KeepAppendRelsWhole is set by the planner (never by a GUC) for a
-	// row-locking SELECT and for UPDATE / DELETE / MERGE: their EPQ recheck
+	// KeepAppendRelsWhole is set by the planner (never by a GUC) for
+	// UPDATE / DELETE / MERGE: their EPQ recheck
 	// reads a restriction kept above the appendrel's scan chain
 	// (planTakesRowMarksOrModifies), so no path may move it into a member —
 	// neither a partitionwise join nor a per-member child scan

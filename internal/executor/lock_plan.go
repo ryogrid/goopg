@@ -55,6 +55,7 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 	first, before := node, childDefinitions(ctx, rels)
 	for {
 		added := false
+		path := uint32(0) // the parent of partitions whose ancestors are locked
 		for _, r := range rels {
 			if held[r.Table.OID] {
 				continue
@@ -62,9 +63,22 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 			mode := lmgr.AccessShareLock
 			if r.Write {
 				mode = lmgr.RowExclusiveLock
+			} else if r.RowLock {
+				mode = lmgr.RowShareLock
 			}
 			if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(r.Table), mode); err != nil {
 				return nil, err
+			}
+			if r.Root != 0 && r.Table.PartitionParentOID != 0 && r.Table.PartitionParentOID != path {
+				path = r.Table.PartitionParentOID
+				if err := lockPartitionPath(ctx, r.Root, r.Table, mode); err != nil {
+					return nil, err
+				}
+			}
+			if r.Modify != nil {
+				if err := lockTargetMembers(ctx, r.Modify); err != nil {
+					return nil, err
+				}
 			}
 			added = true
 		}
@@ -94,6 +108,20 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 		}
 		before = nil
 	}
+}
+
+// lockPartitionPath locks the partitions between leaf and the partitioned table
+// root, and root.
+func lockPartitionPath(ctx *Context, root uint32, leaf *catalog.Table, mode lmgr.Mode) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	for cur := leaf; ok && cur.OID != root && cur.PartitionParentOID != 0; {
+		if cur, ok = im.LookupTableByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(cur.DBOid)); ok {
+			if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(cur), mode); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func checkForeignDroppedColumn(t *catalog.Table) error {
