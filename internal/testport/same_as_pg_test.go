@@ -39,8 +39,9 @@ func answers(t *testing.T, n *tapnode.Node, script string) (statements, out []st
 }
 
 // sameAsPG runs script on a new cluster of each server and compares the answer
-// to every statement, errors with SQLSTATE and message included.
-func sameAsPG(t *testing.T, script string) {
+// to every statement, errors with SQLSTATE and message included. initdb has
+// options for both.
+func sameAsPG(t *testing.T, script string, initdb ...string) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("starts servers")
@@ -50,7 +51,7 @@ func sameAsPG(t *testing.T, script string) {
 	var got [2][]string
 	var statements []string
 	for i, kind := range pgAndGoopg {
-		n := kind.new(t, repo, kind.name)
+		n := kind.new(t, repo, kind.name, initdb...)
 		n.Start()
 		statements, got[i] = answers(t, n, script)
 		n.Stop("fast")

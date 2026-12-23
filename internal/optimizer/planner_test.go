@@ -711,7 +711,7 @@ func TestPlanInsertDefaultValuesExpandsToColumnDefaults(t *testing.T) {
 // implicit column list, matching PostgreSQL's checkInsertTargets (it does
 // not filter attgenerated out of the default target list). `DEFAULT VALUES`
 // expands to one DefaultMarker per column including the generated one; the
-// executor still recomputes it via computeGeneratedColumns regardless of
+// executor still recomputes it via computeStoredGenerated regardless of
 // the placeholder that lands in its slot. Previously (through M0134-0186)
 // this excluded the generated column, which broke `INSERT INTO t VALUES
 // (v, DEFAULT)` — an explicit DEFAULT targeting the generated column's own
@@ -794,7 +794,7 @@ func TestPlanInsertValuesRejectsNonDefaultIntoGeneratedColumn(t *testing.T) {
 // time, exactly like the no-column-list padding above already does
 // for trailing columns. Before this fix `INSERT INTO t (y) VALUES
 // ('Y')` left column z out of the target list entirely and the
-// executor's `applyDefaultsForMissing` mini-evaluator (which cannot
+// executor's `fillMissingDefaults` mini-evaluator (which cannot
 // evaluate `currval`) silently filled it with NULL. §17 of
 // docs/design/0134-0005-constraints-sql-divergence.md.
 func TestPlanInsertExplicitColumnListOmittedDefaultColumnSubstituted(t *testing.T) {
@@ -845,7 +845,7 @@ func TestPlanInsertExplicitColumnListOmittedDefaultColumnSubstituted(t *testing.
 // M0134-0005j negative guard — a column with NO DefaultExpr that is
 // omitted from an explicit column list must NOT be appended by the
 // new substitution (it stays unmapped, so the executor's
-// applyDefaultsForMissing/NOT NULL machinery still handles it exactly
+// fillMissingDefaults/NOT NULL machinery still handles it exactly
 // as before — NULL for a nullable column, a constraint violation for
 // a NOT NULL one).
 func TestPlanInsertExplicitColumnListOmittedNoDefaultColumnStaysUnmapped(t *testing.T) {
@@ -1094,8 +1094,8 @@ func TestPlanDeleteUsing(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := node.(*Delete)
-	if len(del.UsingTables) != 1 || del.UsingTables[0].Name != "pgbench_accounts" {
-		t.Fatalf("UsingTables=%+v", del.UsingTables)
+	if len(del.UsingScans) != 1 || del.UsingScans[0].(*SeqScan).Table.Name != "pgbench_accounts" {
+		t.Fatalf("UsingScans=%+v", del.UsingScans)
 	}
 	if del.UsingPred == nil {
 		t.Fatal("UsingPred should be populated when USING + WHERE are present")

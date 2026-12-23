@@ -178,3 +178,15 @@ func BuiltinTypnameOID(tn string) (uint32, bool) {
 	}
 	return BuiltinTypeOIDByFormatName(tn)
 }
+
+// BuiltinCastContext is pg_cast.castcontext of a built-in cast: 'i', 'a' or
+// 'e'. It is 'e' as well when there is no such cast.
+func BuiltinCastContext(source, target uint32) byte {
+	s, t := strconv.FormatUint(uint64(source), 10), strconv.FormatUint(uint64(target), 10)
+	for _, r := range seedPgCastRows {
+		if r[1] == s && r[2] == t {
+			return r[4][0]
+		}
+	}
+	return 'e'
+}

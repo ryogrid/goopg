@@ -4,15 +4,9 @@ package executor
 
 // operators_fk.go — FK referential integrity enforcement.
 //
-// M0096-0011: implements REFERENCES … ON DELETE {CASCADE | RESTRICT |
-// SET NULL | NO ACTION} for inline column constraints declared in
-// CREATE TABLE. DEFERRABLE INITIALLY DEFERRED constraints are queued
-// in BasicSession.deferredFKChecks and verified by execCommit at commit time.
-//
-// Call sites:
-//   insertOp.Next  → checkFKInsert  (parent must exist)
-//   deleteOp.Next  → enforceFKOnDelete (cascade / restrict / set null)
-//   execCommit     → runAllDeferredFKChecks
+// The checks and actions themselves are in ri_event.go. Here are the scans they
+// use, and the checks of DEFERRABLE INITIALLY DEFERRED constraints, which are
+// queued in BasicSession.deferredFKChecks and run by execCommit.
 
 import (
 	"errors"
@@ -93,184 +87,6 @@ func fkCheckDeferred(ctx *Context, fk catalog.ForeignKey) bool {
 	return fk.InitiallyDeferred
 }
 
-// checkFKInsert verifies all FK constraints on fkOwnerTbl for the given
-// inserted row. Returns a 23503 (foreign_key_violation) error when a
-// referenced parent row does not exist.
-//
-// fkOwnerTbl is the table whose ForeignKeys are iterated and whose name is
-// used to synthesise the auto-generated constraint name (the partitioned
-// parent for partition-routed INSERTs).  reportTbl is the table whose name
-// appears in the MESSAGE — the routed leaf partition for partition-routed
-// INSERTs.  Pass reportTbl==nil to default to fkOwnerTbl.
-func checkFKInsert(ctx *Context, fkOwnerTbl *catalog.Table, reportTbl *catalog.Table, row Row) error {
-	return checkFKInsertForConstraints(ctx, fkOwnerTbl, reportTbl, row, fkOwnerTbl.ForeignKeys)
-}
-
-// checkFKInsertForConstraints is checkFKInsert restricted to a caller-supplied
-// subset of the owner table's foreign keys. INSERT passes every constraint;
-// UPDATE passes only those whose referencing columns the SET list changed
-// (mirrors PostgreSQL firing the RI_FKey_check AFTER trigger only when a key
-// column is modified). M0118-0008 (detach-partition-concurrently-4).
-func checkFKInsertForConstraints(ctx *Context, fkOwnerTbl *catalog.Table, reportTbl *catalog.Table, row Row, fks []catalog.ForeignKey) error {
-	for _, fk := range fks {
-		// A NOT ENFORCED FK (PG18) gets no RI check trigger at all in real PG
-		// (addFkRecurseReferencing's `if (fkconstraint->is_enforced)` gate,
-		// tablecmds.c:11065) — skip the parent-exists check entirely rather
-		// than merely deferring it. DU-002 slice 431.
-		if fk.NotEnforced {
-			continue
-		}
-		// The RI check triggers on the referencing table are disabled
-		// (ALTER TABLE … DISABLE TRIGGER ALL, or the replica
-		// session_replication_role for an 'O' trigger). M0146-0082.
-		if !triggerModeFires(ctx, fk.CheckTrigEnabled) {
-			continue
-		}
-		// Gather the FK column values.
-		vals, allNull := fkColValues(fkOwnerTbl.Columns, fk.Columns, row)
-		if allNull {
-			continue // NULL FK values are always allowed
-		}
-		// DEFERRABLE constraint deferred (by INITIALLY DEFERRED or an in-effect
-		// SET CONSTRAINTS … DEFERRED) inside an explicit transaction: queue. 0119-0004.
-		if fkCheckDeferred(ctx, fk) {
-			if sess, ok := ctx.Session.(*BasicSession); ok {
-				sess.AddDeferredFKCheck(DeferredFKCheck{ChildTableName: fkOwnerTbl.Name, FK: fk})
-				continue
-			}
-		}
-		if err := assertParentExists(ctx, fkOwnerTbl, reportTbl, fk, vals); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// enforceFKOnDelete applies referential actions for all FK constraints where
-// parentTbl is the REFERENCED table and parentRow is the deleted row.
-func enforceFKOnDelete(ctx *Context, parentTbl *catalog.Table, parentRow Row) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	// When the deleted row lives in a LEAF PARTITION of a partitioned referenced
-	// table (DELETE FROM the partitioned parent routes the tuple to a leaf),
-	// PostgreSQL fires the per-partition cloned RI trigger, so a NO ACTION /
-	// RESTRICT violation must name the LEAF partition and its ordinal-suffixed
-	// constraint clone (`pfk_a_fkey_1` on table `ppk1`) — not the partitioned
-	// parent. Route the row to its leaf so enforceFKOnDeletePartitionAncestor can
-	// name it, and suppress the parent-named assertNoChildRows below in that
-	// case. (When the DELETE targets a leaf directly, parentTbl already IS the
-	// leaf and routing is a no-op.) fk-partitioned-2.
-	leafTbl := parentTbl
-	if len(im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid))) > 0 {
-		if leaf, rerr := routeToPartition(parentTbl, parentRow, im, ctx); rerr == nil && leaf != nil {
-			leafTbl = leaf
-		}
-	}
-	leafIsPartition := leafTbl != parentTbl && im.IsPartitionChild(leafTbl.OID)
-	refs := im.FindFKsReferencingTable(parentTbl.Name)
-	for _, ref := range refs {
-		// A NOT ENFORCED FK (PG18) gets no action trigger at all in real PG
-		// (addFkRecurseReferenced's `if (fkconstraint->is_enforced)` gate,
-		// tablecmds.c:10920) — CASCADE/SET NULL/RESTRICT/NO ACTION are all
-		// skipped, not merely deferred. DU-002 slice 431.
-		if ref.FK.NotEnforced {
-			continue
-		}
-		// The RI action triggers on the referenced table are disabled, so
-		// no cascade and no NO ACTION/RESTRICT check runs (M0146-0082).
-		if !triggerModeFires(ctx, ref.FK.ActionTrigEnabled) {
-			continue
-		}
-		// Get the referenced column values from the deleted parent row.
-		refCols := ref.FK.RefColumns
-		if len(refCols) == 0 {
-			// Default: use parent PK column(s).
-			refCols = pkColumns(ctx, parentTbl)
-		}
-		vals, allNull := fkColValues(parentTbl.Columns, refCols, parentRow)
-		if allNull {
-			continue
-		}
-		fk := ref.FK
-		// M0100-0005w: wait on any concurrent xact that has inserted a
-		// referencing row into the child table that our snapshot cannot
-		// see.  Surfaces 40001 under RR/Serializable (mirrors upstream's
-		// RI_FKey_*_del crosscheck-snapshot serialization error) and
-		// refreshes the snapshot under RC so the scans below process the
-		// now-committed row normally.  Deferred FK checks (NO ACTION,
-		// deferred by INITIALLY DEFERRED or SET CONSTRAINTS … DEFERRED) skip
-		// this because they run at COMMIT time when no concurrent inserter can
-		// still be in-flight against us. 0119-0004.
-		if !fkCheckDeferred(ctx, fk) {
-			if err := fkChildWaitForInFlightInsert(ctx, ref.Child, fk.Columns, vals); err != nil {
-				return err
-			}
-		}
-		switch fk.OnDelete {
-		case parser.FKActionCascade:
-			if err := fkCascadeDelete(ctx, ref.Child, fk, vals); err != nil {
-				return err
-			}
-		case parser.FKActionSetNull:
-			if err := fkSetNull(ctx, ref.Child, fk, vals); err != nil {
-				return err
-			}
-		case parser.FKActionSetDefault:
-			// Treat as SET NULL for simplicity.
-			if err := fkSetNull(ctx, ref.Child, fk, vals); err != nil {
-				return err
-			}
-		case parser.FKActionRestrict:
-			// RESTRICT: always immediate. When the deleted row lives in a leaf
-			// partition of the referenced table, the leaf-named clone constraint
-			// is reported by the partition-ancestor pass below instead.
-			if !leafIsPartition {
-				if err := assertNoChildRows(ctx, ref.Child, fk, vals); err != nil {
-					return err
-				}
-			}
-		default: // NO ACTION
-			if fkCheckDeferred(ctx, fk) {
-				if sess, ok := ctx.Session.(*BasicSession); ok {
-					sess.AddDeferredFKCheck(DeferredFKCheck{ChildTableName: ref.Child.Name, FK: fk})
-					continue
-				}
-			}
-			// Leaf-partition deletes defer the violation to the partition-ancestor
-			// pass (leaf-named clone constraint); the unconditional wait above
-			// already serialised against any concurrent referencing INSERT.
-			if !leafIsPartition {
-				if err := assertNoChildRows(ctx, ref.Child, fk, vals); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	// Referenced-side check for a row that lives in a LEAF PARTITION of a
-	// referenced table: the FK's action triggers are cloned to each partition of
-	// the referenced side, so deleting from `ppk1` (a partition of the referenced
-	// `ppk`) must still verify no referencing row depends on it. fk-partitioned-1.
-	if err := enforceFKOnDeletePartitionAncestor(ctx, leafTbl, parentRow); err != nil {
-		return err
-	}
-	return nil
-}
-
-// enforceFKOnDeletePartitionAncestor handles the referenced-side FK check when
-// the row being deleted (or whose key is being updated) lives in a LEAF
-// PARTITION of a table that is referenced by a foreign key. PostgreSQL clones
-// the FK's referenced-side action triggers down to every partition of the
-// referenced table, so `DELETE FROM ppk1` (ppk1 a partition of the referenced
-// `ppk`) must still reject the delete when a referencing row exists. The
-// violation names the LEAF partition as the referenced table, the per-partition
-// cloned constraint `<fkname>_<N>` (N = the leaf's 1-based ordinal among the
-// referenced parent's partition children — ChooseConstraintName's dedup suffix,
-// the same scheme as detachPartitionFKRefCheck), and the referencing (FK-owning)
-// table. fk-partitioned-1 Class B. The concurrent variant (a delete blocking
-// `<waiting ...>` behind an uncommitted ATTACH that holds the referenced rows)
-// is a separate slice — this only covers the committed-attach perms.
 // partitionParentTable returns the partitioned parent of child, preferring the
 // Table.PartitionParentOID field (set on the CREATE TABLE … PARTITION OF path)
 // and falling back to the live partitionChildren map (ATTACH PARTITION leaves
@@ -292,137 +108,6 @@ func partitionParentTable(im *catalog.InMemory, child *catalog.Table) *catalog.T
 		return nil
 	}
 	return parent
-}
-
-func enforceFKOnDeletePartitionAncestor(ctx *Context, leafTbl *catalog.Table, leafRow Row) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok || leafTbl == nil {
-		return nil
-	}
-	// One pass either fires the 23503, finds nothing, or waits on an in-flight
-	// concurrent ATTACH PARTITION (returning retry=true). After a wait the attach
-	// has committed (or aborted), so re-run the walk: a committed attach is now a
-	// registered partition child whose clone is skipped, letting the ROOT
-	// partitioned table name the violation. Capped to bound a pathological chain
-	// of successive concurrent attaches (in practice 1 wait suffices).
-	for attempt := 0; attempt < 8; attempt++ {
-		retry, err := fkDeleteAncestorPass(ctx, im, leafTbl, leafRow)
-		if err != nil {
-			return err
-		}
-		if !retry {
-			return nil
-		}
-	}
-	return nil
-}
-
-// fkDeleteAncestorPass performs a single referenced-side partition check for a
-// deleted leaf row. It returns retry=true after blocking on a concurrent,
-// still-uncommitted ATTACH PARTITION whose cloned foreign key references the
-// deleted key — the caller re-runs the walk once the attach resolves.
-func fkDeleteAncestorPass(ctx *Context, im *catalog.InMemory, leafTbl *catalog.Table, leafRow Row) (bool, error) {
-	// Walk the partition-ancestor chain (leaf → … → root partitioned parent),
-	// firing any FK that references an ancestor. partitionParentTable consults the
-	// live partitionChildren map (works for both PARTITION OF and ATTACH).
-	child := leafTbl
-	for child != nil {
-		parent := partitionParentTable(im, child)
-		if parent == nil {
-			break
-		}
-		// 1-based ordinal of `child` among `parent`'s partition children — the
-		// dedup suffix PostgreSQL appends to the cloned per-partition constraint.
-		suffix := 0
-		for i, c := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
-			if c != nil && c.OID == child.OID {
-				suffix = i + 1
-				break
-			}
-		}
-		for _, ref := range im.FindFKsReferencingTable(parent.Name) {
-			// Skip per-partition FK clones (e.g. the copy ATTACH PARTITION places on
-			// pfk1) once they are committed: the violation must name the FK's ROOT
-			// partitioned table (pfk), and scanning that root already descends into
-			// every partition, so the clone is redundant. Matches PG, which reports
-			// the referencing relation where the constraint was declared, not the
-			// leaf partition.
-			if ref.Child != nil && im.IsPartitionChild(ref.Child.OID) {
-				continue
-			}
-			fk := ref.FK
-			if !triggerModeFires(ctx, fk.ActionTrigEnabled) {
-				continue // RI action triggers disabled (M0146-0082)
-			}
-			refCols := fk.RefColumns
-			if len(refCols) == 0 {
-				refCols = pkColumns(ctx, parent)
-			}
-			vals, allNull := fkColValues(leafTbl.Columns, refCols, leafRow)
-			if allNull {
-				continue
-			}
-			// Deferrable INITIALLY DEFERRED FK: the referenced-side check runs at
-			// COMMIT, not now — the referenced row may be re-inserted before commit
-			// (fk-snapshot's DELETE + re-INSERT in one txn). Queue the deferred
-			// check (deduped against the parent-keyed first-loop queue in
-			// enforceFKOnDelete) and skip the immediate raise. fk-snapshot. The
-			// deferral honours SET CONSTRAINTS too (0119-0004).
-			if fkCheckDeferred(ctx, fk) {
-				if sess, ok := ctx.Session.(*BasicSession); ok {
-					sess.AddDeferredFKCheck(DeferredFKCheck{ChildTableName: ref.Child.Name, FK: fk})
-					continue
-				}
-			}
-			found, err := scanTableForMatch(ctx, ref.Child, fk.Columns, vals)
-			if err != nil {
-				return false, err
-			}
-			if !found {
-				continue
-			}
-			// ref.Child holds a referencing row for the deleted key but is not (yet)
-			// a registered partition child. If a concurrent transaction is in the
-			// middle of ATTACHing it (the clone FK is visible but the partition
-			// registration is deferred to that transaction's COMMIT), block until
-			// that attach resolves — PG holds FOR KEY SHARE on the referenced rows
-			// to commit, so this DELETE waits, then re-evaluates (the now-committed
-			// clone is skipped and the ROOT pfk names the violation).
-			// fk-partitioned-1 concurrent Class B.
-			if axid, ok := im.PendingAttachXID(ref.Child.OID); ok &&
-				!ctx.isOwnXID(storage.TransactionID(axid)) && ctx.TxnMgr != nil &&
-				ctx.TxnMgr.IsXIDActive(storage.TransactionID(axid)) {
-				qctx := ctx.Ctx
-				if qctx == nil {
-					qctx = context.Background()
-				}
-				if werr := ctx.TxnMgr.WaitForXID(qctx, storage.TransactionID(axid)); werr != nil {
-					// Connection close / query timeout: stop waiting and let the
-					// caller fall through to a non-retry pass.
-					return false, nil
-				}
-				// Refresh the snapshot so the re-evaluation sees the attach's
-				// committed catalog state.
-				if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
-					ctx.Snap = snap.Clone()
-				}
-				return true, nil
-			}
-			cname := fkConstraintName(ref.Child, fk)
-			if suffix > 0 {
-				cname = fmt.Sprintf("%s_%d", cname, suffix)
-			}
-			return false, &ExecError{
-				Code: "23503",
-				Message: fmt.Sprintf("update or delete on table %q violates foreign key constraint %q on table %q",
-					leafTbl.Name, cname, ref.Child.Name),
-				Detail: fmt.Sprintf("Key (%s)=(%s) is still referenced from table %q.",
-					strings.Join(refCols, ", "), fkValsForDetail(ctx, leafTbl, refCols, vals), ref.Child.Name),
-			}
-		}
-		child = parent
-	}
-	return false, nil
 }
 
 // runAllDeferredFKChecks verifies every queued deferred FK constraint.
@@ -465,7 +150,7 @@ func runAllDeferredFKChecks(ctx *Context, checks []DeferredFKCheck) error {
 		defer func() { ctx.Snap = savedSnap }()
 	}
 	for _, check := range checks {
-		childTbl, ok := im.LookupTable(parser.ObjectName{Name: check.ChildTableName}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+		childTbl, ok := im.LookupTableByOID(check.ChildOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}
@@ -481,7 +166,7 @@ func runAllDeferredFKChecks(ctx *Context, checks []DeferredFKCheck) error {
 // constraint checks at COMMIT time.
 //
 // childTbl is frequently the storage-less partitioned ROOT: the deferred-FK
-// queue (checkFKInsertForConstraints, operators_storage.go) and ALTER TABLE
+// queue (fkEvent.run, operators_storage.go) and ALTER TABLE
 // callers only ever know the FK owner's root name (FK definitions live only
 // on the root), never the leaf a row was actually routed into. A root has
 // zero physical blocks, so scanning only childTbl silently finds nothing —
@@ -661,8 +346,8 @@ func assertParentExists(ctx *Context, fkOwnerTbl *catalog.Table, reportTbl *cata
 	if !ok {
 		return nil
 	}
-	parentTbl, ok := im.LookupTable(parser.ObjectName{Name: fk.RefTable}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	if !ok {
+	parentTbl := im.ReferencedTable(&fk, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if parentTbl == nil {
 		return nil // referenced table not found (CREATE TABLE out of order) — skip
 	}
 	// Determine the referenced columns.
@@ -691,7 +376,7 @@ func assertParentExists(ctx *Context, fkOwnerTbl *catalog.Table, reportTbl *cata
 			Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q",
 				reportName, fkConstraintName(fkOwnerTbl, fk)),
 			Detail: fmt.Sprintf("Key (%s)=(%s) is not present in table %q.",
-				strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, fkOwnerTbl, fk.Columns, vals), fk.RefTable),
+				strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, fkOwnerTbl, fk.Columns, vals), parentTbl.Name),
 		}
 	}
 	return nil
@@ -737,8 +422,8 @@ func checkFKColumnTypeCompatibility(ctx *Context, childTbl *catalog.Table, fk ca
 		return nil
 	}
 	// Look up the referenced table.
-	refTbl, found := ctx.Catalog.LookupTable(parser.ObjectName{Name: fk.RefTable}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	if !found || refTbl == nil {
+	refTbl := im.ReferencedTable(&fk, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if refTbl == nil {
 		return nil
 	}
 	// Determine referenced column name.
@@ -817,208 +502,6 @@ func fkValsForDetail(ctx *Context, tbl *catalog.Table, colNames []string, vals [
 		sb.WriteString(v.Format())
 	}
 	return sb.String()
-}
-
-// assertNoChildRows verifies that no child rows reference the given parent
-// values via the FK constraint. Returns 23503 if child rows exist.
-func assertNoChildRows(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKey, vals []Datum) error {
-	found, err := scanTableForMatch(ctx, childTbl, fk.Columns, vals)
-	if err != nil {
-		return err
-	}
-	if found {
-		constraintName := fkConstraintName(childTbl, fk)
-		// Resolve the referenced (parent) columns for the DETAIL line.
-		// If RefColumns is empty, the FK references the parent's PK.
-		refCols := fk.RefColumns
-		if len(refCols) == 0 {
-			if parentTbl, ok2 := ctx.Catalog.(*catalog.InMemory); ok2 {
-				if pt, ok3 := parentTbl.LookupTable(parser.ObjectName{Name: fk.RefTable}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok3 {
-					refCols = pkColumns(ctx, pt)
-				}
-			}
-		}
-		return &ExecError{
-			Code: "23503",
-			Message: fmt.Sprintf("update or delete on table %q violates foreign key constraint %q on table %q",
-				fk.RefTable, constraintName, childTbl.Name),
-			Detail: fmt.Sprintf("Key (%s)=(%s) is still referenced from table %q.",
-				strings.Join(refCols, ", "), fkValsForDetail(ctx, childTbl, fk.Columns, vals), childTbl.Name),
-		}
-	}
-	return nil
-}
-
-// fkCascadeDelete deletes all child rows in childTbl (and its partition/inheritance
-// children) whose FK columns match vals.
-func fkCascadeDelete(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKey, vals []Datum) error {
-	// Collect all relation tables to scan (parent + partition/inheritance children).
-	tables := []*catalog.Table{childTbl}
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		tables = append(tables, im.PartitionChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
-		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
-	}
-
-	type victim struct {
-		tbl  *catalog.Table
-		blk  storage.BlockNumber
-		slot uint16
-		row  Row
-	}
-	var victims []victim
-
-	for _, scanTbl := range tables {
-		rel := ctx.Catalog.RelFileNode(scanTbl)
-		cols := scanTbl.Columns
-		fkIdx := fkColumnIndexes(cols, fk.Columns)
-		nBlocks, err := ctx.Pool.NBlocks(rel)
-		if err != nil {
-			continue
-		}
-		for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-			s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-			if err != nil {
-				return err
-			}
-			s.RLock()
-			page := s.Page()
-			if storage.IsNew(page) {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				continue
-			}
-			count, err := storage.PageLinePointerCount(page)
-			if err != nil {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				return err
-			}
-			for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-				tuple, err := storage.PageGetHeapTuple(page, slotIdx)
-				if err != nil {
-					continue
-				}
-				if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-					continue
-				}
-				row, err := DecodeHeapTupleRow(cols, tuple, nil)
-				if err != nil {
-					continue
-				}
-				if fkRowMatchesAt(fkIdx, row, vals) {
-					victims = append(victims, victim{tbl: scanTbl, blk: blk, slot: slotIdx, row: row})
-				}
-			}
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-		}
-	}
-
-	for _, v := range victims {
-		// Recursively enforce FK constraints on the child table (for multi-level cascades).
-		if err := enforceFKOnDelete(ctx, v.tbl, v.row); err != nil {
-			return err
-		}
-		rel := ctx.Catalog.RelFileNode(v.tbl)
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: v.blk})
-		if err != nil {
-			return err
-		}
-		s.Lock()
-		if err := storage.PageSetHeapTupleXmax(s.Page(), v.slot, effectiveWriterXID(ctx)); err != nil {
-			s.Unlock()
-			ctx.Pool.Unpin(s)
-			continue // slot may have been reused; skip
-		}
-		markHeapDeleteDirtyAndClearVM(ctx, s, rel, v.blk, v.slot, effectiveWriterXID(ctx), nil)
-		s.Unlock()
-		ctx.Pool.Unpin(s)
-	}
-	return nil
-}
-
-// fkSetNull updates FK columns to NULL in child rows that match vals.
-func fkSetNull(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignKey, vals []Datum) error {
-	rel := ctx.Catalog.RelFileNode(childTbl)
-	cols := childTbl.Columns
-	fkIdx := fkColumnIndexes(cols, fk.Columns)
-
-	type pendingUpdate struct {
-		blk    storage.BlockNumber
-		slot   uint16
-		newRow Row
-	}
-	var pending []pendingUpdate
-
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return err
-	}
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return err
-		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			return err
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tuple, err := storage.PageGetHeapTuple(page, slotIdx)
-			if err != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-				continue
-			}
-			row, err := DecodeHeapTupleRow(cols, tuple, nil)
-			if err != nil {
-				continue
-			}
-			if !fkRowMatchesAt(fkIdx, row, vals) {
-				continue
-			}
-			newRow := make(Row, len(cols))
-			copy(newRow, row)
-			for _, i := range fkIdx {
-				if i >= 0 {
-					newRow[i] = NullDatum
-				}
-			}
-			pending = append(pending, pendingUpdate{blk: blk, slot: slotIdx, newRow: newRow})
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-
-	for _, pu := range pending {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: pu.blk})
-		if err != nil {
-			return err
-		}
-		s.Lock()
-		if err := storage.PageSetHeapTupleXmax(s.Page(), pu.slot, effectiveWriterXID(ctx)); err != nil {
-			s.Unlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		markHeapDeleteDirtyAndClearVM(ctx, s, rel, pu.blk, pu.slot, effectiveWriterXID(ctx), nil)
-		s.Unlock()
-		ctx.Pool.Unpin(s)
-		if err := writeHeapRow(ctx, rel, cols, pu.newRow); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // scanTableForMatch returns true if tbl has a visible row where the named
@@ -1132,7 +615,7 @@ func detachPartitionFKRefCheck(ctx *Context, parentTbl, childTbl *catalog.Table)
 			continue
 		}
 		for _, fk := range fkTbl.ForeignKeys {
-			if !strings.EqualFold(fk.RefTable, parentTbl.Name) {
+			if !fk.References(parentTbl) {
 				continue
 			}
 			violating, verr := scanRefTableForDetachedPartitionMatch(ctx, im, fkTbl, fk, parentTbl, childTbl)
@@ -1600,7 +1083,7 @@ func scanRelForFKMatchSeq(ctx *Context, tbl *catalog.Table, colNames []string, v
 }
 
 // scanRelForFKMatch finds whether a live parent row exists in tbl matching
-// colNames==vals, for FK enforcement (INSERT-time checkFKInsert and ADD
+// colNames==vals, for FK enforcement (INSERT-time fkEvent.run and ADD
 // CONSTRAINT-time fullTableFKCheckRel). When a unique index covers exactly
 // colNames — which PG's own FK-creation rule guarantees whenever the FK was
 // actually creatable — the lookup is an O(log parent rows) index probe
@@ -1627,13 +1110,13 @@ func scanRelForFKMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals
 // semantics for FK enforcement (M0100-0005q).  When the scan finds a matching
 // parent row whose xmax is from an in-flight non-self transaction, it waits
 // for that transaction to commit or abort, then either:
-//   - raises 0A000 "tuple to be locked was already moved to another partition
+//   - raises 40001 "tuple to be locked was already moved to another partition
 //     due to concurrent update" when the updater committed a cross-partition
 //     UPDATE and stamped the moved-partition sentinel on the old slot, or
 //   - refreshes the snapshot and re-scans (covers updater abort and
 //     same-partition UPDATEs that may or may not preserve the FK key).
 //
-// pos is the AST position used for the 0A000 error.  Pass 0 if unavailable.
+// pos is the AST position used for the error.  Pass 0 if unavailable.
 func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum, pos int) (bool, error) {
 	// Defensive iteration cap: the wait loop terminates whenever the
 	// updater commits / aborts, and a series of cross-partition UPDATEs
@@ -1676,10 +1159,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		}
 		if ctx.TxnMgr != nil {
 			if werr := ctx.TxnMgr.WaitForXID(qctx, pending.xid); werr != nil {
-				// ctx cancelled (connection close, query timeout) — surface
-				// "not found" so the caller emits 23503; the outer dispatcher
-				// will translate the ctx-error wrapping.
-				return false, nil
+				return false, statementCanceled(werr)
 			}
 		}
 		// Refresh the snapshot so the next scan iteration sees the updater's
@@ -1687,7 +1167,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		// move-sentinel check because we need snapshot.HasAborted to filter
 		// out aborted updaters — sentinel bytes are stamped at UPDATE-time,
 		// not commit-time, so they persist across ROLLBACK and would
-		// otherwise produce a spurious 0A000.
+		// otherwise produce a spurious error.
 		if ctx.TxnMgr != nil {
 			if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
 				ctx.Snap = snap.Clone()
@@ -1828,9 +1308,7 @@ func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols 
 		}
 		if ctx.TxnMgr != nil {
 			if werr := ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
-				// ctx cancelled (connection close, query timeout) — surface
-				// no error; the outer dispatch translates ctx cancellation.
-				return nil
+				return statementCanceled(werr)
 			}
 		}
 		// RR / Serializable: if the inserter committed, the FK enforcement
@@ -2158,7 +1636,7 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 // domain NOT NULL/CHECK constraints against a fully-materialized row before it
 // is written by an UPDATE (or upsert DO UPDATE). insertOp.Next already runs
 // this same trio inline for INSERT; UPDATE's several write paths
-// (updateOp.Next, updateViaIndex, updateWithFrom) previously ran none of them,
+// (updateOp.Next, updateViaIndex, updateRow) previously ran none of them,
 // silently allowing NULLs into NOT NULL columns and values violating
 // CHECK/domain constraints on UPDATE. M0122-0005 follow-up (deferral ledger
 // 2026-07-06 "UPDATE enforces no table-level NOT NULL/CHECK constraints").

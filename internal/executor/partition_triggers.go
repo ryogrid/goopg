@@ -59,6 +59,9 @@ func (p *partitionTriggers) beforeRow(row Row, flush func() error) (Row, bool, e
 		return nil, false, err
 	}
 	if at == nil || at.OID != leaf.OID {
+		if err := computeStoredGenerated(p.ctx, leaf, leaf.Columns, out); err != nil {
+			return nil, false, err
+		}
 		return nil, false, &ExecError{Code: "23514", Message: fmt.Sprintf("new row for relation %q violates partition constraint", leaf.Name),
 			Detail: formatRowForDetail(p.ctx, leaf.Columns, out)}
 	}

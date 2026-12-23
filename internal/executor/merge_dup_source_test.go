@@ -17,7 +17,7 @@ import (
 // src/backend/executor/nodeModifyTable.c ExecMergeMatched. goopg detects the
 // duplicate during the target scan (operators_merge.go, hasDuplicate) and
 // raises the error only AFTER applying the first modification (and after any
-// epqWait blocking), matching upstream's observable ordering.
+// waitForRowHolder blocking), matching upstream's observable ordering.
 //
 // The cross-partition-move case is the specific scenario the
 // unimplemented_feat.json M0100-0007 backlog entry flagged as unverified:

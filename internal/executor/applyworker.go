@@ -163,7 +163,7 @@ func NewApplyWorker(cat catalog.Catalog, pool *storage.Pool, txnMgr *transam.Man
 }
 
 // dbOid returns the subscription's own database oid so sequence-registry
-// calls (autoGenerateSerialValues, applyDefaultsForMissing's nextval())
+// calls (autoGenerateSerialValues, fillMissingDefaults's nextval())
 // resolve the subscribing database's own sequences instead of always
 // DefaultDBOid's — mirrors w.cat's SearchPathCatalog wrapping
 // (server.applyWorkerCatalog, M0122-0007 4d-ii-part-2b item 1). w.cat is

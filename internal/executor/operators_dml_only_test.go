@@ -5,7 +5,7 @@ package executor
 // descendants, exactly as PG does. `RangeVar.Only` was already parsed
 // correctly but silently dropped between the planner and the four
 // execution-time expansion sites in operators_storage.go (updateOp.Next,
-// updateOp.updateWithFrom, deleteOp.Next, deleteOp.deleteWithUsing).
+// updateOp.updateRow, deleteOp.Next, deleteOp.deleteRow).
 // Precedent: the SELECT side already honors ONLY via the `!rv.Only` gate
 // at internal/optimizer/planner.go:3047 (planScanRangeVar); this test
 // covers the DML twin.
@@ -147,7 +147,7 @@ func TestUpdateInheritNoOnlyRegression(t *testing.T) {
 }
 
 // TestDeleteFromOnlyUsingInherit covers the cross-product variant
-// (deleteOp.deleteWithUsing).
+// (deleteOp.deleteRow).
 func TestDeleteFromOnlyUsingInherit(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -181,7 +181,7 @@ func TestDeleteFromOnlyUsingInherit(t *testing.T) {
 }
 
 // TestUpdateOnlyFromInherit covers the cross-product variant
-// (updateOp.updateWithFrom).
+// (updateOp.updateRow).
 func TestUpdateOnlyFromInherit(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()

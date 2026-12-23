@@ -36,13 +36,6 @@ func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 	return !pv.IsNull() && pv.Kind == KindBool && pv.BoolValue(), nil
 }
 
-// indexPredicateAdmits is partialIndexAdmits for the callers in
-// operators_storage.go that do not take the error yet.
-func indexPredicateAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row) bool {
-	ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row)
-	return ok || err != nil
-}
-
 // tableLayoutRow re-lays row (one value per cols entry) out in tbl.Columns
 // order, which is the layout ResolveIndexPredicate's column references index.
 // A column cols does not carry is NULL.

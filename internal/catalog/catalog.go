@@ -2123,6 +2123,9 @@ type ForeignKey struct {
 	OID        uint32
 	Columns    []string // columns in THIS table
 	RefTable   string   // referenced table name (unschemed)
+	// RefOID is the referenced table. Zero if it did not exist when the
+	// constraint was made; the name decides then.
+	RefOID     uint32
 	RefColumns []string // referenced columns (empty = use parent PK)
 	OnDelete   parser.FKAction
 	OnUpdate   parser.FKAction
@@ -2248,6 +2251,18 @@ type PartitionBound struct {
 	IsHash         bool   // true for HASH partitions
 	IsDefault      bool   // true for DEFAULT partitions
 	ChildName      string // name of the child partition that owns this bound
+
+	// Stored is pg_class.relpartbound as it was written or read. Later writes of
+	// the row copy it, so that no ALTER changes the form of a stored bound.
+	Stored string
+}
+
+// Text is what pg_class.relpartbound holds for this bound.
+func (pb *PartitionBound) Text() string {
+	if pb.Stored != "" {
+		return pb.Stored
+	}
+	return FormatPartitionBound(*pb)
 }
 
 // FormatPartitionBound formats a PartitionBound as the "FOR VALUES ..." string
@@ -3115,12 +3130,17 @@ type InMemory struct {
 
 // newInMemory returns the plain handle on st.
 func newInMemory(st *inMemoryState) *InMemory {
-	return &InMemory{inMemoryState: st, mu: catalogLock{rw: &st.rw}}
+	return &InMemory{inMemoryState: st, mu: catalogLock{rw: &st.rw, version: &st.version}}
 }
 
 // inMemoryState is the catalog every handle shares.
 type inMemoryState struct {
 	rw sync.RWMutex // taken through InMemory.mu
+	// version counts the critical sections that could change the catalog, see
+	// InMemory.Version.
+	version atomic.Uint64
+	// partitionDescs caches the descriptors of package partition by table OID.
+	partitionDescs sync.Map
 	// relSizer, when installed, returns a relation's LIVE size in blocks —
 	// the O(1) in-memory counter read that answers PostgreSQL's
 	// RelationGetNumberOfBlocks(), not a statistics lookup and not a scan.
@@ -4702,6 +4722,10 @@ const GoopgRelStatsRelationId uint32 = storage.GoopgRelStatsRelOid
 // reserved for system catalogs.
 const FirstUserOID uint32 = 16384
 
+// PartitionedTableRow gives t's row of pg_partitioned_table. The executor sets
+// it: the types and operator classes of a key are its matter.
+var PartitionedTableRow func(c *InMemory, t *Table) []string
+
 // VirtualNull is the sentinel a VirtualRows cell uses to denote SQL NULL for a
 // column type whose empty string is a legitimate non-NULL value (most notably
 // `text`: an empty `collicurules` / `collcollate` must read as NULL, not ”).
@@ -5843,6 +5867,26 @@ func AccessibleInheritanceChildren(children []*Table, sessionTempOwner string) [
 	return out
 }
 
+// AllInheritors returns the inheritance children of a table at all levels, level
+// by level and each once (find_all_inheritors, pg_inherits.c), without the
+// temporary tables of other sessions.
+func (c *InMemory) AllInheritors(parentOID, dbOid uint32, sessionTempOwner string) []*Table {
+	var out []*Table
+	seen := map[uint32]bool{parentOID: true}
+	queue := AccessibleInheritanceChildren(c.InheritanceChildren(parentOID, dbOid), sessionTempOwner)
+	for i := 0; i < len(queue); i++ {
+		child := queue[i]
+		if seen[child.OID] {
+			continue
+		}
+		seen[child.OID] = true
+		out = append(out, child)
+		next := AccessibleInheritanceChildren(c.InheritanceChildren(child.OID, NamespaceDBOid(child.DBOid)), sessionTempOwner)
+		queue = append(queue[:len(queue):len(queue)], next...)
+	}
+	return out
+}
+
 // tablesByChildOIDs resolves a child-OID list to *Table values in ONE pass over
 // the namespace, preserving the order of oids and dropping the ones that have
 // no table.
@@ -5893,6 +5937,13 @@ func (c *InMemory) inheritanceChildrenUntracked(parentOID uint32, dbOid ...uint3
 	}
 	return c.tablesByChildOIDs(children, resolveDBOid(dbOid))
 }
+
+// Version changes with every change of the catalog. Who reads it before the
+// catalog can keep what they built from it until the version is another one.
+func (c *InMemory) Version() uint64 { return c.version.Load() }
+
+// PartitionDescCache is the cache of partition.Describe.
+func (c *InMemory) PartitionDescCache() *sync.Map { return &c.partitionDescs }
 
 // PartitionChildren returns the OIDs of partition children for a partitioned table.
 // Returns nil if the table has no partitions registered.  M0096-0007.
@@ -6425,254 +6476,6 @@ func (c *InMemory) LookupIndexByOIDAllDBs(oid uint32) (*Index, uint32, bool) {
 		}
 	}
 	return nil, 0, false
-}
-
-// FindPartitionForValue finds the partition child that matches a given key value
-// string for a LIST-partitioned table. Returns nil if no partition matches.
-// M0096-0007.
-func (c *InMemory) FindPartitionForValue(parentOID uint32, keyValue string, dbOid ...uint32) *Table {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var defaultPart *Table
-	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
-			if t.OID != childOID {
-				continue
-			}
-			for _, pb := range t.PartitionBounds {
-				if pb.IsDefault {
-					defaultPart = t
-					continue
-				}
-				for _, v := range pb.InValues {
-					if v == keyValue {
-						return t
-					}
-				}
-			}
-		}
-	}
-	return defaultPart // fall back to DEFAULT partition
-}
-
-// FindRangePartitionForValue finds the RANGE partition child that contains keyValue.
-// M0096-0007.
-func (c *InMemory) FindRangePartitionForValue(parentOID uint32, keyValue int64, dbOid ...uint32) *Table {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var defaultPart *Table
-	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
-			if t.OID != childOID {
-				continue
-			}
-			for _, pb := range t.PartitionBounds {
-				if pb.IsDefault {
-					defaultPart = t
-					continue
-				}
-				if pb.From == "" && pb.To == "" {
-					continue
-				}
-				var from, to int64 = -1 << 62, 1 << 62
-				if pb.From != "" && pb.From != "MINVALUE" {
-					fmt.Sscanf(pb.From, "%d", &from)
-				}
-				if pb.To != "" && pb.To != "MAXVALUE" {
-					fmt.Sscanf(pb.To, "%d", &to)
-				}
-				if keyValue >= from && keyValue < to {
-					return t
-				}
-			}
-		}
-	}
-	return defaultPart // fall back to DEFAULT partition
-}
-
-// FindRangePartitionForDatums routes a row to its RANGE partition using a
-// multi-column key tuple expressed as string-formatted values (one per
-// partition-key column). Tuple comparison is lexicographic:
-// (k1,k2,...) >= (f1,f2,...) AND (k1,k2,...) < (t1,t2,...).
-// "MINVALUE" and "MAXVALUE" are special sentinels (-∞ and +∞).
-func (c *InMemory) FindRangePartitionForDatums(parentOID uint32, keyStrs []string, dbOid ...uint32) *Table {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var defaultPart *Table
-	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
-			if t.OID != childOID {
-				continue
-			}
-			for _, pb := range t.PartitionBounds {
-				if pb.IsDefault {
-					defaultPart = t
-					continue
-				}
-				if len(pb.FromValues) == 0 && len(pb.ToValues) == 0 {
-					continue
-				}
-				if rangeStrTupleGE(keyStrs, pb.FromValues, pb.FromUnbounded, pb.FromUnboundMax) &&
-					rangeStrTupleLT(keyStrs, pb.ToValues, pb.ToUnbounded, pb.ToUnboundMax) {
-					return t
-				}
-			}
-		}
-	}
-	return defaultPart
-}
-
-// rangeStrTupleGE returns true if key >= bound (lexicographic tuple comparison).
-// unb/max are the per-element unbounded-edge flags parallel to bound (may be
-// shorter/nil for pre-slice-261 bounds, in which case the legacy string sentinel
-// is used). DU-002 slice 261.
-func rangeStrTupleGE(key, bound []string, unb, max []bool) bool {
-	for i := range key {
-		if i >= len(bound) {
-			break
-		}
-		cmp := compareKeyToRangeBound(key[i], bound[i], boundElemUnbounded(bound, unb, i), boundElemUnboundMax(bound, max, i))
-		if cmp > 0 {
-			return true
-		}
-		if cmp < 0 {
-			return false
-		}
-	}
-	return true // equal on all compared positions: satisfies >=
-}
-
-// rangeStrTupleLT returns true if key < bound (lexicographic tuple comparison).
-func rangeStrTupleLT(key, bound []string, unb, max []bool) bool {
-	for i := range key {
-		if i >= len(bound) {
-			break
-		}
-		cmp := compareKeyToRangeBound(key[i], bound[i], boundElemUnbounded(bound, unb, i), boundElemUnboundMax(bound, max, i))
-		if cmp < 0 {
-			return true
-		}
-		if cmp > 0 {
-			return false
-		}
-	}
-	return false // equal on all compared positions: does NOT satisfy < (exclusive upper bound)
-}
-
-// boundElemUnbounded reports whether bound element i is an unbounded edge,
-// preferring the explicit flag and falling back to the legacy string sentinel
-// for bounds created before slice 261 (no flags captured). DU-002 slice 261.
-func boundElemUnbounded(bound []string, unb []bool, i int) bool {
-	if i < len(unb) {
-		return unb[i]
-	}
-	return bound[i] == "MINVALUE" || bound[i] == "MAXVALUE"
-}
-
-// boundElemUnboundMax reports whether unbounded element i is +∞ (MAXVALUE) vs
-// -∞ (MINVALUE). Meaningful only when boundElemUnbounded is true.
-func boundElemUnboundMax(bound []string, max []bool, i int) bool {
-	if i < len(max) {
-		return max[i]
-	}
-	return bound[i] == "MAXVALUE"
-}
-
-// compareKeyToRangeBound compares a string-formatted key value against a
-// partition bound element. Returns -1, 0, +1 (sign of key − bound).
-// When the bound element is an unbounded edge, isMax distinguishes +∞ (key < it
-// → -1) from -∞ (key > it → +1); the bound string is then ignored. Unlike the
-// pre-slice-261 helper, the KEY is always treated as a concrete value — a real
-// text key "MINVALUE"/"MAXVALUE" is no longer mistaken for ±∞. DU-002 slice 261.
-func compareKeyToRangeBound(keyStr, boundStr string, unbounded, isMax bool) int {
-	if unbounded {
-		if isMax {
-			return -1 // anything < +∞
-		}
-		return 1 // anything > -∞
-	}
-	// Try integer comparison first (covers int, bigint, etc.).
-	var ki, bi int64
-	_, kerr := fmt.Sscanf(keyStr, "%d", &ki)
-	_, berr := fmt.Sscanf(boundStr, "%d", &bi)
-	if kerr == nil && berr == nil {
-		if ki < bi {
-			return -1
-		}
-		if ki > bi {
-			return 1
-		}
-		return 0
-	}
-	// Fall back to lexicographic string comparison (text, char, etc.).
-	if keyStr < boundStr {
-		return -1
-	}
-	if keyStr > boundStr {
-		return 1
-	}
-	return 0
-}
-
-// FindHashPartitionForValue finds the HASH partition child that owns the given
-// key value's hash bucket. Uses a simple FNV-inspired hash. M0097-0015.
-func (c *InMemory) FindHashPartitionForValue(parentOID uint32, keyValue string, dbOid ...uint32) *Table {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	// Compute a simple hash of the key value.
-	h := uint64(14695981039346656037)
-	for _, b := range []byte(keyValue) {
-		h ^= uint64(b)
-		h *= 1099511628211
-	}
-	var defaultPart *Table
-	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
-			if t.OID != childOID {
-				continue
-			}
-			for _, pb := range t.PartitionBounds {
-				if pb.IsDefault {
-					defaultPart = t
-					continue
-				}
-				if pb.IsHash && pb.Modulus > 0 {
-					if int64(h%uint64(pb.Modulus)) == pb.Remainder {
-						return t
-					}
-				}
-			}
-		}
-	}
-	return defaultPart // fall back to DEFAULT partition
-}
-
-// FindHashPartitionByHash returns the partition whose modulus/remainder matches
-// the given pre-computed hash value. Used when a user-defined operator class
-// provides the hash function. M0097-0022.
-func (c *InMemory) FindHashPartitionByHash(parentOID uint32, h uint64, dbOid ...uint32) *Table {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var defaultPart *Table
-	for _, childOID := range c.partitionChildren[parentOID] {
-		for _, t := range c.ns(NamespaceDBOid(resolveDBOid(dbOid))).tables {
-			if t.OID != childOID {
-				continue
-			}
-			for _, pb := range t.PartitionBounds {
-				if pb.IsDefault {
-					defaultPart = t
-					continue
-				}
-				if pb.IsHash && pb.Modulus > 0 {
-					if int64(h%uint64(pb.Modulus)) == pb.Remainder {
-						return t
-					}
-				}
-			}
-		}
-	}
-	return defaultPart
 }
 
 // HasDatabase reports whether the given database name is registered
@@ -8839,7 +8642,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 				if cand.Virtual || cand.OID == 0 {
 					continue
 				}
-				if strings.EqualFold(cand.Name, fk.RefTable) {
+				if fk.References(cand) {
 					refTbl = cand
 					break
 				}
@@ -9221,7 +9024,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// Build relpartbound: "FOR VALUES ..." string for partition children.
 		partBound := ""
 		if t.PartitionParentOID != 0 && len(t.PartitionBounds) > 0 {
-			partBound = FormatPartitionBound(t.PartitionBounds[0])
+			partBound = t.PartitionBounds[0].Text()
 		}
 		relpers := "p"
 		if t.Unlogged {
@@ -13352,12 +13155,6 @@ func (c *InMemory) registerSystemTables() {
 	//   pg_opclass c JOIN pg_am a ON c.opcmethod = a.oid WHERE opcname =
 	//   'enum_ops' AND opcnamespace = 'pg_catalog'::regnamespace AND amname =
 	//   'hash') = ANY(partclass)
-	// goopg surfaces partition membership through pg_class.relkind='p'/'P' and
-	// pg_inherits, not a separate per-partition-key heap, so an empty view (0
-	// rows) is correct here — no user partitioned tables exist in the dumped
-	// schema, identical to a stock PG cluster with none. With 0 rows the
-	// `= ANY(partclass)` predicate is never evaluated, so the oidvector column
-	// is fine. Schema matches PG's pg_partitioned_table (pg_partitioned_table.h):
 	// partrelid oid, partstrat "char", partnatts int2, partdefid oid, partattrs
 	// int2vector, partclass oidvector, partcollation oidvector, partexprs
 	// pg_node_tree. goopg represents int2vector/oidvector as int2[]/oid[] (see
@@ -13376,7 +13173,16 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3350,
 	}
-	pgPartitionedTable.VirtualRows = func() [][]string { return nil }
+	pgPartitionedTable.VirtualRowsForDB = func(dbOid uint32) [][]string {
+		var rows [][]string
+		for _, t := range c.AllTables(NamespaceDBOid(dbOid)) {
+			if t.PartitionMethod != "" && PartitionedTableRow != nil {
+				rows = append(rows, PartitionedTableRow(c, t))
+			}
+		}
+		return rows
+	}
+	pgPartitionedTable.VirtualRows = func() [][]string { return pgPartitionedTable.VirtualRowsForDB(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_partitioned_table"] = pgPartitionedTable
 
 	// pg_trigger — trigger catalog (OID 2620). After getTableAttrs, pg_dump's
@@ -24278,25 +24084,51 @@ type FKRef struct {
 	FK    ForeignKey
 }
 
-// FindFKsReferencingTable returns all FKRef entries where FK.RefTable
-// matches the given table name (case-insensitive). Used by the executor
+// References says whether the foreign key refers to t.
+func (fk *ForeignKey) References(t *Table) bool {
+	if fk.RefOID != 0 {
+		return fk.RefOID == t.OID
+	}
+	return strings.EqualFold(fk.RefTable, t.Name)
+}
+
+// ReferencedTable is the table that fk refers to, or nil.
+func (c *InMemory) ReferencedTable(fk *ForeignKey, dbOid uint32) *Table {
+	t, _ := c.LookupTable(parser.ObjectName{Name: fk.RefTable}, dbOid)
+	if fk.RefOID != 0 && (t == nil || t.OID != fk.RefOID) {
+		// It has another name or is in another schema. This looks at all tables.
+		t, _ = c.LookupTableByOID(fk.RefOID, dbOid)
+	}
+	return t
+}
+
+// FindFKsReferencingTable returns all FKRef entries where FK refers to parent.
+// Used by the executor
 // to find FK constraints that need enforcement when a parent row is
 // deleted or updated. M0096-0011.
-func (c *InMemory) FindFKsReferencingTable(tableName string) []FKRef {
+//
+// The order is that in which the constraints were made, as the triggers of
+// PostgreSQL fire.
+func (c *InMemory) FindFKsReferencingTable(parent *Table) []FKRef {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	name := strings.ToLower(tableName)
 	var out []FKRef
-	for _, t := range c.ns(DefaultDBOid).tables {
+	for _, t := range c.ns(NamespaceDBOid(parent.DBOid)).tables {
 		if t.Virtual {
 			continue
 		}
 		for _, fk := range t.ForeignKeys {
-			if strings.ToLower(fk.RefTable) == name {
+			if fk.References(parent) {
 				out = append(out, FKRef{Child: t, FK: fk})
 			}
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].FK.OID != out[j].FK.OID {
+			return out[i].FK.OID < out[j].FK.OID
+		}
+		return out[i].Child.OID < out[j].Child.OID
+	})
 	return out
 }
 

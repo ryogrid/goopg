@@ -24,6 +24,10 @@ func TestPort_ForeignScripts(t *testing.T) { runOracleScripts(t, "foreign") }
 // LANGUAGE c functions and extensions.
 func TestPort_ExtensionScripts(t *testing.T) { runOracleScripts(t, "extension") }
 
+// TestPort_DMLScripts does the same for testdata/dml: INSERT, UPDATE, DELETE,
+// MERGE and COPY on local tables.
+func TestPort_DMLScripts(t *testing.T) { runOracleScripts(t, "dml") }
+
 func runOracleScripts(t *testing.T, dir string) {
 	if testing.Short() {
 		t.Skip("skipping cluster test in short mode")

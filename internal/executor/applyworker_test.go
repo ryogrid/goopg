@@ -1414,11 +1414,11 @@ func TestApplyWorkerCommitWithoutPromotionLeavesUncrossedRelAtS(t *testing.T) {
 	_ = subTbl // silence unused if scan removed
 }
 
-// TestApplyDefaultsForMissingFillsSlots pins M0103-0007 rung 13's helper.
+// TestFillMissingDefaultsFillsSlots pins M0103-0007 rung 13's helper.
 // Subscriber-extra columns flagged missing[i]=true should be filled by
 // evaluating the column's DefaultExpr; columns without a DEFAULT stay at
 // their incoming value (typically NullDatum from the pgoutput decoder).
-func TestApplyDefaultsForMissingFillsSlots(t *testing.T) {
+func TestFillMissingDefaultsFillsSlots(t *testing.T) {
 	cols := []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}, NotNull: true},
 		{Name: "v", Type: catalog.Type{Name: "text"}},
@@ -1431,7 +1431,9 @@ func TestApplyDefaultsForMissingFillsSlots(t *testing.T) {
 	row := Row{NewIntDatum(1), NewStringDatum("hello"), NullDatum, NullDatum}
 	missing := []bool{false, false, true, true}
 
-	applyDefaultsForMissing(cols, row, missing)
+	if err := fillMissingDefaults(&Context{Catalog: catalog.NewInMemory()}, cols, row, missing); err != nil {
+		t.Fatal(err)
+	}
 
 	if row[0].Int != 1 {
 		t.Errorf("row[0] mutated: got %v want 1", row[0])
@@ -1447,10 +1449,10 @@ func TestApplyDefaultsForMissingFillsSlots(t *testing.T) {
 	}
 }
 
-// TestApplyDefaultsForMissingIgnoresFalseMask: a slot that is NOT missing
+// TestFillMissingDefaultsIgnoresFalseMask: a slot that is NOT missing
 // is NEVER overwritten, even when the column carries a DEFAULT (the
 // publisher's value wins).
-func TestApplyDefaultsForMissingIgnoresFalseMask(t *testing.T) {
+func TestFillMissingDefaultsIgnoresFalseMask(t *testing.T) {
 	cols := []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}},
 		{Name: "v", Type: catalog.Type{Name: "text"},
@@ -1459,7 +1461,9 @@ func TestApplyDefaultsForMissingIgnoresFalseMask(t *testing.T) {
 	row := Row{NewIntDatum(1), NewStringDatum("publisher-value")}
 	missing := []bool{false, false}
 
-	applyDefaultsForMissing(cols, row, missing)
+	if err := fillMissingDefaults(&Context{Catalog: catalog.NewInMemory()}, cols, row, missing); err != nil {
+		t.Fatal(err)
+	}
 
 	if string(row[1].Buf) != "publisher-value" {
 		t.Errorf("row[1] overwritten despite missing[1]=false: got %q", row[1].Buf)

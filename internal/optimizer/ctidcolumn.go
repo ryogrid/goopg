@@ -177,10 +177,10 @@ func wrapWithCtid(child Node, sourceIdx int16, pos int) Node {
 	return &Project{pos: pos, Child: child, Targets: targets, schema: out}
 }
 
-// bindingHasCtid reports a binding that names a relation, the only range
-// entry with a ctid.
-func bindingHasCtid(b rangeBinding) bool {
-	return b.table != nil && b.table.OID != 0 && b.table.View == nil && !b.cteRef
+// bindingIsRelation reports a binding that names a relation, the only range
+// entry with system columns.
+func bindingIsRelation(b rangeBinding) bool {
+	return b.table != nil && b.table.OID != 0 && b.table.View == nil && !b.cteRef && !b.view
 }
 
 // resolveCtidForBinding is a `ctid` reference to binding b: its ctid column

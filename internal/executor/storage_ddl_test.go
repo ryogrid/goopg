@@ -21,6 +21,30 @@ func advanceStmtCounter(ctx *Context) {
 	ctx.CmdID = ctx.GetCurrentCommandId(true)
 }
 
+// runRejected runs a statement that is to fail in a transaction of its own, which
+// it rolls back: the check may come after the row was changed. What was done before
+// is committed.
+func runRejected(t *testing.T, ctx *Context, sql string) error {
+	t.Helper()
+	next := func(end func(transam.Transaction) error) {
+		t.Helper()
+		err := end(ctx.Tx)
+		if err == nil {
+			ctx.Tx, err = ctx.TxnMgr.Begin(transam.IsolationReadCommitted)
+		}
+		if err == nil {
+			ctx.Snap, err = ctx.TxnMgr.SnapshotFor(ctx.Tx)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	next(ctx.TxnMgr.Commit)
+	err := runDDL(t, ctx, sql)
+	next(ctx.TxnMgr.Rollback)
+	return err
+}
+
 func runDDL(t *testing.T, ctx *Context, sql string) error {
 	t.Helper()
 	// M0129-S8.3: advance the command counter between statements.

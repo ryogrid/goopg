@@ -61,6 +61,7 @@ type ExecError struct {
 	ConditionName string // set for RAISE condition_name; used for exception matching. M0097-0003.
 	InternalQuery string // internalerrquery: the statement the server made itself, and
 	InternalPos   int    // the position of the error in it, 0-based; 0 = unset
+	noPartition   bool   // no partition takes a row (findLeafPartition)
 }
 
 func (e *ExecError) Error() string {
@@ -5611,7 +5612,7 @@ func roundFloat4ToInt(d Datum, pos int) (int64, error) {
 // `name` (see the evalFuncCall case list above). All ten families are STRICT
 // (PG: proisstrict) — a NULL primary argument returns NULL without
 // evaluating the seed. The *extended siblings return bigint (the full
-// pgHashUint32Extended/pgHashBytesExtended 64-bit result); the plain siblings
+// hashUint32Extended/hashBytesExtended 64-bit result); the plain siblings
 // return int4 (the low 32 bits, matching hash_uint32/hash_bytes's C uint32
 // return type — PG relies on this for cross-type hash-join compatibility
 // between int2/int4/int8, hence hashint8's fold-to-32-bit-key trick below).
@@ -5646,12 +5647,12 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	uint32Result := func(key uint32) (Datum, error) {
 		if extended {
-			return Datum{Kind: KindInt, Int: int64(pgHashUint32Extended(key, seed))}, nil
+			return Datum{Kind: KindInt, Int: int64(hashUint32Extended(key, seed))}, nil
 		}
-		return Datum{Kind: KindInt, Int: int64(int32(pgHashUint32(key)))}, nil
+		return Datum{Kind: KindInt, Int: int64(int32(hashUint32Extended(key, 0)))}, nil
 	}
 	bytesResult := func(b []byte) (Datum, error) {
-		h := pgHashBytesExtended(b, seed)
+		h := hashBytesExtended(b, seed)
 		if extended {
 			return Datum{Kind: KindInt, Int: int64(h)}, nil
 		}
@@ -5688,7 +5689,7 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 		// hashint8/hashint8extended (hashfunc.c): fold to a 32-bit key
 		// compatible with hashint4/hashint2 for cross-type hash joins — xor
 		// the high half into the low half, complementing the high half first
-		// when negative. Mirrors pgHashInt8's own derivation (M0134-0071).
+		// when negative. See hashInt64Extended (M0134-0071).
 		if v.Kind != KindInt {
 			return typeErr()
 		}
@@ -5710,18 +5711,11 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 		// hashfunc.c): zero short-circuits to 0 (or the bare seed, for the
 		// extended form — hash_any_extended's own zero-length-independent
 		// seed passthrough), NaN is normalized to a canonical value first.
-		if f == 0 {
-			if extended {
-				return Datum{Kind: KindInt, Int: int64(seed)}, nil
-			}
-			return Datum{Kind: KindInt, Int: 0}, nil
+		h := hashFloatExtended(f, seed)
+		if extended {
+			return Datum{Kind: KindInt, Int: int64(h)}, nil
 		}
-		if math.IsNaN(f) {
-			f = math.NaN()
-		}
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(f))
-		return bytesResult(buf[:])
+		return Datum{Kind: KindInt, Int: int64(int32(uint32(h)))}, nil
 	case "hashname", "hashtext", "hashbpchar":
 		if v.Kind != KindString {
 			return typeErr()
@@ -6906,6 +6900,10 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			clock, _ := sessionClock(d.TimeValue(), ctx)
 			return NewTimeOfDayDatum(clock), nil
 		}
+		if d.Kind == KindTime && (d.TimeSub == TimeSubTime || d.TimeSub == TimeSubTimeTZ) {
+			// No date to strip; 24:00:00 must stay.
+			return NewTimeOfDayDatum(d.TimeValue()), nil
+		}
 		if d.Kind == KindTime {
 			t := d.TimeValue().UTC()
 			// Re-anchor to epoch to strip any date component.
@@ -6930,6 +6928,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		if d.Kind == KindTime && d.TimeSub == TimeSubTimestampTZ {
 			clock, offset := sessionClock(d.TimeValue(), ctx)
 			return NewTimeTZDatum(clock, offset), nil
+		}
+		if d.Kind == KindTime && (d.TimeSub == TimeSubTime || d.TimeSub == TimeSubTimeTZ) {
+			return NewTimeTZDatum(d.TimeValue(), d.TimeTZOffsetSecs()), nil
 		}
 		if d.Kind == KindTime {
 			t := d.TimeValue().UTC()
@@ -9011,167 +9012,6 @@ func buildConstraintDefString(idx *catalog.Index) string {
 	return def
 }
 
-// buildPartitionConstraintDef renders the pg_get_partition_constraintdef text
-// for a single-level partition child, given its parent (the table carrying
-// PARTITION BY) and the child's own bound. Dispatches to a per-strategy local
-// builder (LIST / RANGE / HASH), each mirroring the matching
-// get_qual_for_{list,range,hash} in postgres/src/backend/partitioning/partbounds.c.
-// Returns "" for any case out of scope for this slice: an expression-based
-// partition key, or a multi-column RANGE key (see the per-strategy builders).
-// Design 0134-0005ag; option 2 (local builder) — deliberately independent of
-// the shared defaultExprToSQL deparser (operators_ddl.go), whose *IsNullExpr
-// case does not self-parenthesize and is shared with the CHECK-constraint and
-// index-predicate deparse paths.
-func buildPartitionConstraintDef(parent *catalog.Table, pb catalog.PartitionBound) string {
-	keys := parent.PartitionKey
-	if len(keys) == 0 {
-		return ""
-	}
-	for i := range keys {
-		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
-			// Expression-based partition key — deferred (M0134-0005ag ledger row).
-			return ""
-		}
-	}
-	switch strings.ToUpper(parent.PartitionMethod) {
-	case "LIST":
-		return buildListPartitionConstraintDef(keys, pb)
-	case "RANGE":
-		return buildRangePartitionConstraintDef(keys, pb)
-	case "HASH":
-		return buildHashPartitionConstraintDef(parent.OID, keys, pb)
-	}
-	return ""
-}
-
-// buildListPartitionConstraintDef mirrors get_qual_for_list (partbounds.c:4065)
-// for single-column LIST partitioning (PG only supports single-column LIST
-// keys — Assert(key->partnatts == 1) — so len(keys) is always 1 for a
-// well-formed catalog; the length check is defensive).
-//
-// Non-NULL values build an equality (single value) or `= ANY (ARRAY[...])`
-// (multiple values) OpExpr/ScalarArrayOpExpr, ANDed with a `keyCol IS NOT
-// NULL` NullTest. If the LIST bound includes NULL (list_has_null), PG instead
-// ORs a `keyCol IS NULL` NullTest with the value-equality expr (get_qual_for_
-// list :4176-4200). Every deparsed AND_EXPR/OR_EXPR self-wraps in an extra
-// outer paren pair on top of each arm's own parens because PRETTYFLAG_PAREN
-// is not set (ruleutils.c:9465 — see the design doc's "paren hazard"
-// section); replicated here by always parenthesizing each atom and adding
-// the outer wrap only when two atoms are joined.
-func buildListPartitionConstraintDef(keys []string, pb catalog.PartitionBound) string {
-	if len(keys) != 1 {
-		return ""
-	}
-	k := keys[0]
-	var nonNullVals []string
-	hasNull := false
-	for i, raw := range pb.InValues {
-		if strings.EqualFold(raw, "null") {
-			hasNull = true
-			continue
-		}
-		var lit string
-		if i < len(pb.InValueLiterals) {
-			lit = pb.InValueLiterals[i]
-		}
-		if lit == "" {
-			// Can't safely re-render this value as a SQL literal — bail to
-			// NULL rather than emit a wrong-but-plausible qual.
-			return ""
-		}
-		nonNullVals = append(nonNullVals, lit)
-	}
-	var opexpr string
-	switch len(nonNullVals) {
-	case 0:
-	case 1:
-		opexpr = "(" + k + " = " + nonNullVals[0] + ")"
-	default:
-		opexpr = "(" + k + " = ANY (ARRAY[" + strings.Join(nonNullVals, ", ") + "]))"
-	}
-	if hasNull {
-		nulltest := "(" + k + " IS NULL)"
-		if opexpr == "" {
-			return nulltest
-		}
-		return "(" + nulltest + " OR " + opexpr + ")"
-	}
-	nulltest := "(" + k + " IS NOT NULL)"
-	if opexpr == "" {
-		return nulltest
-	}
-	return "(" + nulltest + " AND " + opexpr + ")"
-}
-
-// buildRangePartitionConstraintDef mirrors get_qual_for_range (partbounds.c:
-// 4274) for the common single-column case: `(keyCol IS NOT NULL) AND (keyCol
-// >= lower) AND (keyCol < upper)`, omitting either comparison arm when its
-// bound is MINVALUE/MAXVALUE (get_range_key_properties returns no Const for
-// an unbounded edge, so no arm is emitted for it). Multi-column RANGE keys
-// require the lexicographic OR-chain construction in get_qual_for_range
-// (partbounds.c:4236-4266 comment) — out of scope for this slice (no
-// constraints.sql fixture forces it); returns "" (deferred, M0134-0005ag
-// ledger row).
-func buildRangePartitionConstraintDef(keys []string, pb catalog.PartitionBound) string {
-	if len(keys) != 1 {
-		return ""
-	}
-	if len(pb.FromValues) != 1 || len(pb.ToValues) != 1 {
-		return ""
-	}
-	if len(pb.FromUnbounded) != 1 || len(pb.ToUnbounded) != 1 {
-		// Legacy bound predating DU-002 slice 261 (no explicit unbounded
-		// flags) — bail to NULL rather than guess from the sentinel string.
-		return ""
-	}
-	k := keys[0]
-	fromUnbounded := pb.FromUnbounded[0]
-	toUnbounded := pb.ToUnbounded[0]
-	var fromLit, toLit string
-	if !fromUnbounded {
-		if len(pb.FromValueLiterals) != 1 || pb.FromValueLiterals[0] == "" {
-			return ""
-		}
-		fromLit = pb.FromValueLiterals[0]
-	}
-	if !toUnbounded {
-		if len(pb.ToValueLiterals) != 1 || pb.ToValueLiterals[0] == "" {
-			return ""
-		}
-		toLit = pb.ToValueLiterals[0]
-	}
-	arms := []string{"(" + k + " IS NOT NULL)"}
-	if !fromUnbounded {
-		arms = append(arms, "("+k+" >= "+fromLit+")")
-	}
-	if !toUnbounded {
-		arms = append(arms, "("+k+" < "+toLit+")")
-	}
-	if len(arms) == 1 {
-		return arms[0]
-	}
-	return "(" + strings.Join(arms, " AND ") + ")"
-}
-
-// buildHashPartitionConstraintDef mirrors get_qual_for_hash (partbounds.c:
-// 3982): a single call to the built-in satisfies_hash_partition(parentoid,
-// modulus, remainder, k1, k2, ...). No NOT NULL conjunct (HASH partitioning
-// has no DEFAULT partition in PG, and NULL routes to a specific bucket like
-// any other value), and no self-parenthesization at the top level (a bare
-// FuncExpr does not get PG's need_paren wrap).
-func buildHashPartitionConstraintDef(parentOID uint32, keys []string, pb catalog.PartitionBound) string {
-	if len(keys) == 0 {
-		return ""
-	}
-	args := []string{
-		fmt.Sprintf("%d", parentOID),
-		fmt.Sprintf("%d", pb.Modulus),
-		fmt.Sprintf("%d", pb.Remainder),
-	}
-	args = append(args, keys...)
-	return "satisfies_hash_partition(" + strings.Join(args, ", ") + ")"
-}
-
 // buildForeignKeyDefString builds the pg_get_constraintdef text for a FOREIGN
 // KEY constraint, mirroring ruleutils.c pg_get_constraintdef_worker. pg_dump
 // runs with search_path=” so the referenced relation is fully schema-qualified
@@ -9185,7 +9025,7 @@ func buildForeignKeyDefString(ctx *Context, im *catalog.InMemory, fk catalog.For
 		if t.Virtual || t.OID == 0 {
 			continue
 		}
-		if strings.EqualFold(t.Name, fk.RefTable) {
+		if fk.References(t) {
 			refTbl = t
 			break
 		}
@@ -14526,18 +14366,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 
 	case "pg_get_partition_constraintdef":
 		// pg_get_partition_constraintdef(relation oid) → text. M0134-0005ag.
-		// ruleutils.c:2096 pg_get_partition_constraintdef → partcache.c:299
-		// get_partition_qual_relid → partcache.c:337 generate_partition_qual →
-		// partbounds.c:249 get_qual_from_partbound, dispatching by the PARENT's
-		// strategy to get_qual_for_list / get_qual_for_range / get_qual_for_hash
-		// (partbounds.c). Returns SQL NULL (never an error) when the relation
-		// is not a partition, the OID is unknown, or the computed qual is
-		// deliberately deferred (DEFAULT partition, multi-level partitioning,
-		// expression-based partition keys, multi-column RANGE keys) — see
-		// docs/design/0134-0005ag-partition-constraintdef.md. Design option 2
-		// (local builder below) is used instead of touching the shared
-		// defaultExprToSQL deparser, to avoid perturbing its CHECK-constraint
-		// and index-predicate siblings.
+		// The constraint a partition has by its bound and those above it, NULL for
+		// any other table.
 		if len(x.Args) < 1 {
 			return NullDatum, nil
 		}
@@ -14557,30 +14387,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, nil
 		}
 		tbl, found := im.LookupTableByOID(targetOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-		if !found || tbl.PartitionParentOID == 0 || len(tbl.PartitionBounds) == 0 {
-			return NullDatum, nil
-		}
-		parent, found := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found {
 			return NullDatum, nil
 		}
-		// Multi-level partitioning: generate_partition_qual recurses and ANDs
-		// every ancestor level's own qual (partcache.c:387-390). Not attempted
-		// here — deferred (M0134-0005ag ledger row).
-		if parent.PartitionParentOID != 0 {
-			return NullDatum, nil
-		}
-		pb := tbl.PartitionBounds[0]
-		if pb.IsDefault {
-			// DEFAULT-partition constraint is the negation of every sibling
-			// partition's own qual (get_qual_for_list :4099-4225 /
-			// get_qual_for_range :4300-4368) — not derivable from this
-			// partition's own bound alone. Deferred (M0134-0005ag ledger row).
-			return NullDatum, nil
-		}
-		def := buildPartitionConstraintDef(parent, pb)
-		if def == "" {
-			return NullDatum, nil
+		def, err := partitionConstraint(ctx, tbl)
+		if err != nil || def == "" {
+			return NullDatum, err
 		}
 		return NewStringDatum(def), nil
 
@@ -14670,6 +14482,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, nil
 			}
 			if text := treeArg.StringValue(); text != "" {
+				if len(x.Args) >= 2 && (strings.HasPrefix(text, "{PARTITIONBOUNDSPEC") || strings.HasPrefix(text, "FOR VALUES ") || strings.HasPrefix(text, "({") ||
+					strings.HasPrefix(text, "RANGE (") || strings.HasPrefix(text, "LIST (") || strings.HasPrefix(text, "HASH (")) {
+					rel, err := evalExprSlot(x.Args[1], slot, ctx)
+					if err != nil || rel.IsNull() {
+						return NullDatum, err
+					}
+					if s, ok := storedPartitionBoundText(ctx, uint32(rel.Int), text); ok {
+						return NewStringDatum(s), nil
+					}
+				}
 				if len(x.Args) == 3 {
 					pretty, err := evalExprSlot(x.Args[2], slot, ctx)
 					if err != nil || pretty.IsNull() {
@@ -15175,108 +14997,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		render := RegOutRendererVisible(ctx.Catalog, func(s string) bool { return RegObjectSchemaVisible(ctx, s) }, pt.dbOid)
 		return NewStringDatum(render("regclass", rootOID)), nil
 	case "satisfies_hash_partition":
-		// satisfies_hash_partition(tableoid, modulus, remainder, val...) → bool
-		// Full implementation: Jenkins Bob hash + hash_combine64. M0097-0027.
-		if len(x.Args) < 3 || ctx == nil || ctx.Catalog == nil {
-			return NewBoolDatum(false), nil
-		}
-		modulusDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		remainderDatum, err := evalExprSlot(x.Args[2], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		// NULL modulus or NULL remainder → false (PG behavior)
-		if modulusDatum.IsNull() || remainderDatum.IsNull() {
-			return NewBoolDatum(false), nil
-		}
-		modulus := int(modulusDatum.Int)
-		remainder := int(remainderDatum.Int)
-		if modulus <= 0 {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: "modulus for hash partition must be an integer value greater than zero"}
-		}
-		if remainder < 0 {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: "remainder for hash partition must be an integer value greater than or equal to zero"}
-		}
-		if remainder >= modulus {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: "remainder for hash partition must be less than modulus"}
-		}
-		tableoidDatum, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		if tableoidDatum.IsNull() {
-			return NewBoolDatum(false), nil
-		}
-		if tableoidDatum.Kind != KindInt {
-			return NullDatum, &ExecError{Code: "XX000",
-				Message: "could not open relation with OID 0"}
-		}
-		tableOID := uint32(tableoidDatum.Int)
-		if tableOID == 0 {
-			return NullDatum, &ExecError{Code: "XX000",
-				Message: "could not open relation with OID 0"}
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NewBoolDatum(false), nil
-		}
-		tbl, found := im.LookupTableByOID(tableOID)
-		if !found {
-			return NullDatum, &ExecError{Code: "XX000",
-				Message: fmt.Sprintf("could not open relation with OID %d", tableOID)}
-		}
-		if tbl.PartitionMethod != "HASH" || tbl.PartitionParentOID != 0 {
-			return NullDatum, &ExecError{Code: "42809",
-				Message: fmt.Sprintf("%q is not a hash partitioned table", tbl.Name)}
-		}
-		numKeys := len(tbl.PartitionKey)
-		numArgs := len(x.Args) - 3
-		if numArgs != numKeys {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: fmt.Sprintf("number of partitioning columns (%d) does not match number of partition keys provided (%d)",
-					numKeys, numArgs)}
-		}
-		// Type-check args against partition key column types (PG behavior: check even for NULLs).
-		// Non-variadic: no quotes around type names; variadic: quoted type names.
-		for i := 0; i < numKeys; i++ {
-			colType := ""
-			for _, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, tbl.PartitionKey[i]) {
-					colType = strings.ToLower(col.Type.Name)
-					break
-				}
-			}
-			argTypeName := hashPartTypeName(x.Args[3+i])
-			if argTypeName != "" {
-				colPGName := pgFormatTypeName(colType)
-				if !hashPartTypesCompatible(colType, argTypeName) {
-					if x.Variadic {
-						return NullDatum, &ExecError{Code: "22023",
-							Message: fmt.Sprintf("column %d of the partition key has type %q, but supplied value is of type %q",
-								i+1, colPGName, argTypeName)}
-					}
-					return NullDatum, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("column %d of the partition key has type %s, but supplied value is of type %s",
-							i+1, colPGName, argTypeName)}
-				}
-			}
-		}
-		// Compute hash: for each non-NULL key value, call the operator class hash
-		// function (or the built-in type default) and fold with hash_combine64.
-		// Shared with INSERT-time HASH partition routing — M0134-0053.
-		rowHash, herr := computeHashPartitionRowHash(tbl, im, ctx, x.Pos(), func(i int) (Datum, error) {
-			return evalExprSlot(x.Args[3+i], slot, ctx)
-		})
-		if herr != nil {
-			return NullDatum, herr
-		}
-		return NewBoolDatum(uint64(rowHash)%uint64(modulus) == uint64(remainder)), nil
+		return evalSatisfiesHashPartition(x, slot, ctx)
 	case "merge_action":
 		// merge_action() → text — returns 'INSERT', 'UPDATE', or 'DELETE' within MERGE RETURNING.
 		// Stub: return NULL (MERGE RETURNING is not yet executed). M0097-0016.
@@ -18466,32 +18187,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					typmod = modArg.Int
 				}
 			}
-			name := formatTypeOID(typeOID, typmod)
-			if name == "???" && typmod < 0 {
-				// format_type_be over the full pg_catalog type set
-				// (M0149-0001h1a21); the switch above is a hand list.
-				if n, ok := catalog.BuiltinFormatTypeName(uint32(typeOID)); ok {
-					name = n
-				}
-			}
-			if name == "???" && ctx != nil && ctx.Catalog != nil {
-				// A user-defined type's pg_type OID is dynamically allocated,
-				// so formatTypeOID (built-ins only) returns the unknown
-				// sentinel; resolve it via the shared enum/domain/composite/
-				// range/multirange lookup (also used by the ::regtype cast).
-				// format_type only schema-qualifies when the type's ACTUAL
-				// schema (from its NamespaceOID, slice A) is not visible on
-				// the effective search_path — a per-schema predicate — and
-				// renders via regOutQualified (quote_qualified_identifier),
-				// matching format_type_extended (format_type.c:303-326).
-				// e.g. pg_dump's search_path='' (ALWAYS_SECURE_SEARCH_PATH_SQL)
-				// makes every schema non-visible, forcing the qualified form.
-				// DU-002 slices 88-90/249-251/(M0110-0001); M0119-0006 slice B.
-				if uname, ok := userTypeNameForOID(ctx.Catalog, uint32(typeOID), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
-					name = uname
-				}
-			}
-			return NewStringDatum(name), nil
+			return NewStringDatum(formatTypeWithTypmod(ctx, uint32(typeOID), typmod)), nil
 		}
 	case "pg_encoding_to_char":
 		// pg_encoding_to_char(int4) → name: the canonical encoding name for a
@@ -19206,8 +18902,8 @@ case "pg_char_to_encoding":
 	// in \df and hash-opclass FUNCTION 1/2 lookups) but no scalar dispatch
 	// existed, so any direct SELECT hashint4(...) call fell through to the
 	// generic 42883 "does not exist". Reuses the Jenkins-hash primitives
-	// hash_partition.go already ports PG-faithfully (pgHashUint32Extended /
-	// pgHashBytesExtended / pgHashInt8, M0097-0027 + M0134-0071) — this slice
+	// hash_partition.go already ports PG-faithfully (hashUint32Extended /
+	// hashBytesExtended / pgHashInt8, M0097-0027 + M0134-0071) — this slice
 	// is pure wiring, not new hash-algorithm work. M0134-0128 (hash_func.sql).
 	// hash_numeric/hash_array/hash_record/hash_range/hash_multirange/
 	// hash_aclitem/hashmacaddr[8]/hashinet/time_hash/timetz_hash/
@@ -21274,49 +20970,6 @@ func isValidBoolInput(v string) bool {
 	return ok
 }
 
-// hashPartTypesCompatible returns true if the arg type is compatible with the column type
-// for satisfies_hash_partition type checking.
-func hashPartTypesCompatible(colType, argTypeName string) bool {
-	col := pgFormatTypeName(colType)
-	arg := strings.ToLower(argTypeName)
-	if col == arg {
-		return true
-	}
-	// Integer family compatibility
-	intFamily := map[string]bool{"integer": true, "smallint": true, "bigint": true, "int4": true, "int2": true, "int8": true}
-	if intFamily[col] && intFamily[arg] {
-		return true
-	}
-	return false
-}
-
-// hashPartTypeName returns the user-visible PG type name for a planner expression,
-// used to build satisfies_hash_partition type mismatch messages. Returns "" if unknown.
-func hashPartTypeName(e optimizer.Expr) string {
-	switch x := e.(type) {
-	case *optimizer.CastExpr:
-		return pgFormatTypeName(x.TargetType)
-	case *optimizer.IntegerConst:
-		return "integer"
-	case *optimizer.NumericConst:
-		return "numeric"
-	case *optimizer.StringConst:
-		return "text"
-	case *optimizer.BooleanConst:
-		return "boolean"
-	case *optimizer.FuncCall:
-		switch strings.ToLower(x.Name) {
-		case "now", "current_timestamp":
-			return "timestamp with time zone"
-		case "current_date":
-			return "date"
-		case "current_time":
-			return "time with time zone"
-		}
-	}
-	return ""
-}
-
 // pgFormatTypeName converts internal type names to PG user-visible names.
 func pgFormatTypeName(t string) string {
 	switch strings.ToLower(t) {
@@ -21687,6 +21340,37 @@ func formatIntervalTypmod(typmod int64) string {
 		return fmt.Sprintf("%s(%d)", fieldstr, precision)
 	}
 	return fieldstr
+}
+
+// formatTypeWithTypmod is format_type_with_typemod: the name of any type, with
+// its schema when that is not visible.
+func formatTypeWithTypmod(ctx *Context, typeOID uint32, typmod int64) string {
+	name := formatTypeOID(int64(typeOID), typmod)
+	if name == "???" && typmod < 0 {
+		// format_type_be over the full pg_catalog type set
+		// (M0149-0001h1a21); the switch above is a hand list.
+		if n, ok := catalog.BuiltinFormatTypeName(typeOID); ok {
+			name = n
+		}
+	}
+	if name == "???" && ctx != nil && ctx.Catalog != nil {
+		// A user-defined type's pg_type OID is dynamically allocated,
+		// so formatTypeOID (built-ins only) returns the unknown
+		// sentinel; resolve it via the shared enum/domain/composite/
+		// range/multirange lookup (also used by the ::regtype cast).
+		// format_type only schema-qualifies when the type's ACTUAL
+		// schema (from its NamespaceOID, slice A) is not visible on
+		// the effective search_path — a per-schema predicate — and
+		// renders via regOutQualified (quote_qualified_identifier),
+		// matching format_type_extended (format_type.c:303-326).
+		// e.g. pg_dump's search_path='' (ALWAYS_SECURE_SEARCH_PATH_SQL)
+		// makes every schema non-visible, forcing the qualified form.
+		// DU-002 slices 88-90/249-251/(M0110-0001); M0119-0006 slice B.
+		if uname, ok := userTypeNameForOID(ctx.Catalog, typeOID, func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
+			name = uname
+		}
+	}
+	return name
 }
 
 // formatTypeOID implements PostgreSQL's format_type(oid, typemod) built-in.
@@ -23306,7 +22990,7 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 				part = "(" + part + ")"
 			}
 		} else {
-			part = colName
+			part = pgQuoteIdent(colName)
 		}
 		if i < len(tbl.PartitionKeyOpClasses) && tbl.PartitionKeyOpClasses[i] != "" {
 			part += " " + tbl.PartitionKeyOpClasses[i]
@@ -23314,7 +22998,7 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 		if i < len(tbl.PartitionKeyCollations) {
 			coll := tbl.PartitionKeyCollations[i]
 			if coll != "" && strings.ToLower(coll) != "default" && strings.ToLower(coll) != "pg_default" {
-				part += ` COLLATE "` + coll + `"`
+				part += " COLLATE " + pgQuoteIdent(coll)
 			}
 		}
 		parts = append(parts, part)

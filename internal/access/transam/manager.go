@@ -482,7 +482,7 @@ func (m *Manager) Begin(iso IsolationLevel, procNums ...int32) (Transaction, err
 //
 // CRITICAL: callers MUST refresh their Transaction.XID with the
 // returned value BEFORE any code that consults tx.XID as a real
-// XID — in particular before isConcurrentlyUpdated (M0090),
+// XID — in particular before heapTupleUpdateStatus (M0090),
 // NewHeapTuple xmin, PageSetHeapTupleXmax, PageSetHeapTupleLockOnly.
 // Use executor.Context.MaterializeWriterXID() which does this
 // atomically for the common executor call sites.
@@ -1001,9 +1001,7 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	}
 
 	// Broadcast to unblock any goroutine waiting in WaitForXID.
-	m.waitMu.Lock()
-	m.commitCond.Broadcast()
-	m.waitMu.Unlock()
+	m.wakeWaiters()
 
 	// Remove the storage the transaction dropped, now that its commit record
 	// is written, or forget it on abort (smgrDoPendingDeletes, which
@@ -1034,6 +1032,15 @@ func (m *Manager) SetOnTxnEnd(fn func(xid storage.TransactionID)) {
 	m.onTxnEndMu.Unlock()
 }
 
+// wakeWaiters wakes everything parked on commitCond. The lock matters: a waiter
+// that has just looked at its context and is about to park would miss a
+// broadcast sent without it, and then sleep through its own cancel or timeout.
+func (m *Manager) wakeWaiters() {
+	m.waitMu.Lock()
+	m.commitCond.Broadcast()
+	m.waitMu.Unlock()
+}
+
 // WaitForXID blocks until the transaction identified by xid is no longer
 // in-progress (committed or aborted) or ctx is cancelled.  Returns nil when
 // the transaction has finished, or ctx.Err() on cancellation.
@@ -1053,7 +1060,7 @@ func (m *Manager) WaitForXID(ctx context.Context, xid storage.TransactionID) err
 		select {
 		case <-ctx.Done():
 			// Wake up the Cond.Wait below so it can check ctx.
-			m.commitCond.Broadcast()
+			m.wakeWaiters()
 		case <-done:
 		}
 	}()
@@ -1068,7 +1075,7 @@ func (m *Manager) WaitForXID(ctx context.Context, xid storage.TransactionID) err
 	var lockDeadline time.Time
 	if hasLockTimeout {
 		lockDeadline = time.Now().Add(lockTimeout)
-		lt := time.AfterFunc(lockTimeout, func() { m.commitCond.Broadcast() })
+		lt := time.AfterFunc(lockTimeout, m.wakeWaiters)
 		defer lt.Stop()
 	}
 
@@ -1150,7 +1157,7 @@ func (m *Manager) WaitForPinnedSnapshotsReleased(ctx context.Context, active []i
 	go func() {
 		select {
 		case <-ctx.Done():
-			m.commitCond.Broadcast()
+			m.wakeWaiters()
 		case <-done:
 		}
 	}()
@@ -1283,10 +1290,10 @@ func (m *Manager) WaitForSlotsToCommit(ctx context.Context, active []int) error 
 	go func() {
 		select {
 		case <-ctx.Done():
-			m.commitCond.Broadcast()
+			m.wakeWaiters()
 		case <-lockTimeoutCh:
 			close(timedOut)
-			m.commitCond.Broadcast()
+			m.wakeWaiters()
 		case <-done:
 		}
 	}()
@@ -1434,9 +1441,7 @@ func (m *Manager) ReleaseXIDWaiters(xid storage.TransactionID) {
 	m.releasedWaiterXIDs[xid] = struct{}{}
 	m.releasedWaiterMu.Unlock()
 
-	m.waitMu.Lock()
-	m.commitCond.Broadcast()
-	m.waitMu.Unlock()
+	m.wakeWaiters()
 }
 
 // HasAbortedXID reports whether xid is recorded in the manager's aborted

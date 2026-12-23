@@ -143,6 +143,7 @@ func TestDeleteStampsXmax(t *testing.T) {
 	}
 	_ = op.Close()
 
+	advanceStmtCounter(ctx) // the deleting command itself still sees the rows
 	scan := newSeqScanOp(&optimizer.SeqScan{Table: tbl})
 	_ = scan.Open(ctx)
 	defer scan.Close()
@@ -183,6 +184,7 @@ func TestDeleteAllRowsWithoutPredicate(t *testing.T) {
 	}
 	_ = op.Close()
 
+	advanceStmtCounter(ctx) // the deleting command itself still sees the rows
 	scan := newSeqScanOp(&optimizer.SeqScan{Table: tbl})
 	_ = scan.Open(ctx)
 	defer scan.Close()

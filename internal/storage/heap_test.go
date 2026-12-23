@@ -527,7 +527,7 @@ func TestPageSetHeapTupleMovedPartitionInvalidSlot(t *testing.T) {
 // TestPageSetHeapTupleXmaxClearsHeapXmaxInvalid pins the fix for the
 // M0100-0005 regression: canonical-WAL inserts stamp HeapXmaxInvalid on
 // fresh tuples to mark "xmax is not a deleter". PageSetHeapTupleXmax MUST
-// clear that flag so isConcurrentlyUpdated returns true and the EPQ wait
+// clear that flag so heapTupleUpdateStatus returns true and the EPQ wait
 // fires on concurrent DELETE/UPDATE. Without the fix, external-cluster
 // isolation tests that use canonical WAL see the DELETE/UPDATE complete
 // immediately instead of blocking on the in-flight xmax.

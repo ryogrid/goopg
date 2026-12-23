@@ -569,7 +569,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	// matching PG. Mirrors catalog.go's VirtualRows pg_class path (sibling).
 	relpartbound := ""
 	if isPartition && len(tbl.PartitionBounds) > 0 {
-		relpartbound = catalog.FormatPartitionBound(tbl.PartitionBounds[0])
+		relpartbound = tbl.PartitionBounds[0].Text()
 	}
 	replIdent := catalog.ReplIdentOrDefault(tbl.ReplicaIdentity) // 'd' default; FULL/NOTHING via ALTER, DU-002 slice 305
 	// reloptions: shared builder with catalog.go's live VirtualRows pg_class

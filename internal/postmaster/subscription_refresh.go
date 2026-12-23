@@ -341,6 +341,14 @@ func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel) f
 		ectx.Tx = tx
 		ectx.Snap = snap
 		ectx.CurrentDatabaseOid = rr.dbOid
+		// As InitializeLogRepWorker: no foreign key checks, and only the
+		// triggers for replicas.
+		ectx.GetSetting = func(name string) (string, bool) {
+			if strings.EqualFold(name, "session_replication_role") {
+				return "replica", true
+			}
+			return "", false
+		}
 		// The copy commits under the table sync's replication origin
 		// (replorigin_session_setup before copy_table), so its rows'
 		// commit timestamps carry it. M0149-0071b.
