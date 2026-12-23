@@ -223,7 +223,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-12 Column names exact, then aliases, CTEs, windows (§5.2, 5.3)
 - [ ] P14-13 Dependencies through one engine; DROP FUNCTION, OPERATOR, COLUMN, TYPE (§7)
 - [x] P16-7 Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6)
-- [ ] P16-8 One conversion of EXISTS and IN; lateral bodies; the legacy one deleted
+- [x] P16-8 One conversion of EXISTS and IN; lateral bodies; the legacy one deleted
 - [ ] P16-10 FULL joins in the search, 0A000 when no path exists; identity 3 for outer joins; tie order (§8)
 - [ ] P16-13 Constants, gates on outer rows, HAVING (§7)
 - [ ] P15-5 Assignment coercion at parse analysis, its messages, FROM name errors; the row check of domains goes; what a shared plan may hold: IntervalStyle in input and key, no storing with `'now'`

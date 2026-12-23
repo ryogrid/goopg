@@ -18,18 +18,7 @@ import "github.com/goopg/goopg/internal/parser"
 // are -0008c-4 — this function therefore always takes the paid Sort+Unique
 // route, never the free NOOP one.
 //
-// Reachable domain today: `sjinfo.SemiRhsExprs` is populated only by
-// `existsUnnestSJInfo` (unnest.go), for the EXISTS/IN-unnest SEMI join whose
-// RHS is the whole subquery body wrapped as ONE atomic search participant
-// (design doc §16, the "atomic-RHS" note) — `makeSpecialJoinInfoScoped`
-// leaves it empty because ordinary FROM-clause SEMI never reaches
-// deconstruction (specialjoin.go's own comment). That atomic wrapping is a
-// `PathPrebuilt` (newPrebuiltPath) over the subquery's already-planned Node,
-// so `cr.Index` in each `SemiRhsExprs` entry is a position in THAT node's own
-// `Output()` — requiring `subpath.Kind == PathPrebuilt` below is not a
-// temporary restriction, it is the entire domain PG's own mechanism reaches
-// for goopg today (SEMI/ANTI are planner-internal; only ANTI reaches ordinary
-// deconstruction, per specialjoin.go).
+// `sjinfo.SemiRhsExprs` is populated by pulledSemiJoinInfo (jointreepullup.go).
 //
 // HASH is NOT implemented (a real, if currently unreached, gap — recorded in
 // the deferral ledger as M0142-0008c-1a): PG's UNIQUE_PATH_HASH
@@ -42,7 +31,7 @@ import "github.com/goopg/goopg/internal/parser"
 // subset-with-passthrough node to reuse. Building one is new executor
 // surface, which contradicts this item's "reuse `Unique`/`DistinctOn`, no new
 // executor code" boundary from the design doc's original sizing — found only
-// once this producer was actually written. `existsUnnestSJInfo` always sets
+// once this producer was actually written. pulledSemiJoinInfo always sets
 // `SemiCanBtree`/`SemiCanHash` together (never independently), so
 // `!SemiCanBtree && SemiCanHash` is unreachable for the one live caller and
 // this gate never actually declines a real query today.
@@ -85,9 +74,8 @@ func createUniquePath(rel *RelOptInfo, subpath *Path, sjinfo *SpecialJoinInfo, c
 		cr, ok := e.(*ColumnRef)
 		if !ok {
 			// PG's uniq_exprs may be arbitrary expressions (pathnode.c
-			// builds a fresh TargetEntry per uniqexpr); goopg's one live
-			// producer only ever emits bare column refs
-			// (existsUnnestSJInfo's params are always a *ColumnRef pair).
+			// builds a fresh TargetEntry per uniqexpr); goopg takes
+			// bare column refs only.
 			// Decline on anything else rather than guess a position.
 			return nil
 		}

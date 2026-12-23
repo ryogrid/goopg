@@ -94,7 +94,42 @@ type selectLimit struct {
 	count    Expr // LIMIT n / FETCH n
 	offset   Expr // OFFSET n
 	withTies bool        // FETCH ... WITH TIES
+	tiesPos  int         // of WITH
 	set      bool
+}
+
+// apply is the part of insertSelectOptions (gram.y) for LIMIT, after the sort
+// and the locking clauses of m.
+func (sl *selectLimit) apply(l *lexerState, m *SelectStmt) {
+	if sl == nil {
+		return
+	}
+	m.Limit, m.Offset, m.WithTies = sl.count, sl.offset, sl.withTies
+	if !sl.withTies || l.err != nil {
+		return
+	}
+	if len(m.OrderBy) == 0 {
+		l.err = &SyntaxError{Message: "WITH TIES cannot be specified without ORDER BY clause", Raw: true, Pos: sl.tiesPos}
+		return
+	}
+	for _, lock := range m.Locking {
+		if lock.WaitPolicy == LockWaitSkipLocked {
+			l.err = &SyntaxError{Message: "SKIP LOCKED and WITH TIES options cannot be used together", Raw: true, Pos: sl.tiesPos}
+			return
+		}
+	}
+}
+
+// liftLimit moves the LIMIT and OFFSET of from to the query to that it is the
+// last member of.
+func liftLimit(to, from *SelectStmt) {
+	if to.Limit == nil && from.Limit != nil {
+		to.Limit, to.WithTies = from.Limit, from.WithTies
+		from.Limit, from.WithTies = nil, false
+	}
+	if to.Offset == nil && from.Offset != nil {
+		to.Offset, from.Offset = from.Offset, nil
+	}
 }
 
 // gateSyntaxError records a mid-parse hard error (the LIMIT #,# shape,
@@ -208,7 +243,34 @@ const (
 type derivedAlias struct {
 	alias   string
 	cols    []string
+	defs    []ColumnDefinition
 	lateral bool
+}
+
+// funcRangeVar is a function in FROM with its alias.
+func funcRangeVar(fn, alias any) RangeVar {
+	ft, _ := fn.(*funcTable)
+	if ft == nil {
+		ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
+	}
+	da, _ := alias.(*derivedAlias)
+	if da == nil {
+		da = &derivedAlias{}
+	}
+	rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", da.alias)
+	rv.TableFunc = ft.ref
+	rv.TableFunc.ColDefs = da.defs
+	rv.Lateral = da.lateral
+	rv.Columns = da.cols
+	return rv
+}
+
+func columnDefinition(l yyLexer, pos int, name string, typ any, typPos int) ColumnDefinition {
+	tw, _ := typ.(*typeWithArgs)
+	if tw == nil {
+		tw = &typeWithArgs{}
+	}
+	return ColumnDefinition{pos: pos, Name: name, Type: colTypeOf(l, tw, typPos)}
 }
 
 // lerr records a mid-parse hard error (first wins), like gateSyntaxError.
@@ -516,14 +578,7 @@ func foldSetOps(base *SelectStmt, pairs []setopPair) *SelectStmt {
 				left.OrderBy = right.OrderBy
 				right.OrderBy = nil
 			}
-			if left.Limit == nil && right.Limit != nil {
-				left.Limit = right.Limit
-				right.Limit = nil
-			}
-			if left.Offset == nil && right.Offset != nil {
-				left.Offset = right.Offset
-				right.Offset = nil
-			}
+			liftLimit(left, right)
 		}
 	}
 	return base
@@ -1508,11 +1563,11 @@ func tableFuncCall(pos int, name string, ca *callArgs, ord bool) *TableFuncRef {
 	return ref
 }
 
-func rowsFromCall(name string, ca *callArgs) RowsFromEntry {
+func rowsFromCall(pos int, name string, ca *callArgs) RowsFromEntry {
 	if ca == nil {
-		return RowsFromEntry{Name: name}
+		return RowsFromEntry{pos: pos, Name: name}
 	}
-	return RowsFromEntry{Name: name, Args: ca.exprs, ArgNames: ca.names, Variadic: ca.explicitArray()}
+	return RowsFromEntry{pos: pos, Name: name, Args: ca.exprs, ArgNames: ca.names, Variadic: ca.explicitArray()}
 }
 
 func callStmt(pos, namePos int, name ObjectName, ca *callArgs) *CallStmt {
@@ -1898,8 +1953,7 @@ type parenTail struct {
 	op      *opSpec
 	right   *SelectStmt
 	orderBy []SortBy
-	limit   Expr
-	offset  Expr
+	limit   *selectLimit
 }
 
 // parenGroup reproduces legacy parseParenthesisedSelectStmt's wrapper
@@ -1908,7 +1962,7 @@ type parenTail struct {
 // node — never into the operand. A bare (unparenthesised) right branch of the
 // set operation gives up its trailing ORDER BY / LIMIT / OFFSET to the wrapper,
 // the same lift foldSetOps applies.
-func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
+func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 	inner.Parenthesized = true
 	grp := NewSelectStmt(pos)
 	grp.SetOpOperand = inner
@@ -1918,16 +1972,12 @@ func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 			if grp.OrderBy == nil && r.OrderBy != nil {
 				grp.OrderBy, r.OrderBy = r.OrderBy, nil
 			}
-			if grp.Limit == nil && r.Limit != nil {
-				grp.Limit, r.Limit = r.Limit, nil
-			}
-			if grp.Offset == nil && r.Offset != nil {
-				grp.Offset, r.Offset = r.Offset, nil
-			}
+			liftLimit(grp, r)
 		}
 		return grp
 	}
-	grp.OrderBy, grp.Limit, grp.Offset = t.orderBy, t.limit, t.offset
+	grp.OrderBy = t.orderBy
+	t.limit.apply(l, grp)
 	return grp
 }
 

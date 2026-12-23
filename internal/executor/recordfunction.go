@@ -1,0 +1,656 @@
+package executor
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
+	"github.com/goopg/goopg/internal/utils/adt/array"
+)
+
+// recordResult is the result of a function that returns record. The column
+// definition list of the query says which columns it must have.
+type recordResult struct {
+	cols   []catalog.Column
+	in     *ForeignInput
+	from   []catalog.Column // the columns of the query of a SQL function
+	single bool             // from is one column that holds the record
+	rows   []Row
+}
+
+func (ctx *Context) takeRecordResult() *recordResult {
+	if ctx == nil {
+		return nil
+	}
+	rec := ctx.recordResult
+	ctx.recordResult = nil
+	return rec
+}
+
+// callRecordFunction is ExecMakeTableFunctionResult for a function that returns
+// record.
+func callRecordFunction(ctx *Context, r *catalog.Routine, args []Datum, cols []catalog.Column, pos int) ([]Row, error) {
+	rec := &recordResult{cols: cols, in: newForeignRowInput(ctx, cols)}
+	var err error
+	switch {
+	case r.OID == 0 && r.Language == "internal":
+		err = jsonToRecord(ctx, rec, r.Name, args[0])
+	case r.Language == "c":
+		var rows []Row
+		if rows, err = evalCFunctionSetof(r, args, ctx); err == nil {
+			for _, row := range rows {
+				if err = rec.addRow(row); err != nil {
+					break
+				}
+			}
+		}
+	case r.ReturnsSet && r.Language == "plpgsql":
+		ctx.recordResult = rec
+		_, err = evalPLpgSQLFunctionSetof(r, args, ctx, pos)
+	case r.Language == "plpgsql":
+		ctx.recordResult = rec
+		_, err = executeStoredRoutine(r, args, ctx, pos)
+	default:
+		ctx.recordResult = rec
+		_, err = evalSQLFunctionSetof(r, args, ctx, pos)
+	}
+	ctx.recordResult = nil
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case r.ReturnsSet:
+	case len(rec.rows) == 0:
+		rec.rows = []Row{make(Row, len(cols))}
+	default:
+		rec.rows = rec.rows[:1]
+	}
+	return rec.rows, nil
+}
+
+// addRow adds a row whose values have the types of the columns or are text.
+func (rec *recordResult) addRow(row Row) error {
+	if len(row) != len(rec.cols) {
+		return recordCountError(len(row), len(rec.cols))
+	}
+	out := make(Row, len(row))
+	for i, d := range row {
+		var err error
+		if out[i], err = rec.in.Datum(i, d.MaterializeArena()); err != nil {
+			return err
+		}
+	}
+	rec.rows = append(rec.rows, out)
+	return nil
+}
+
+// recordCountError is the error of tupledesc_match.
+func recordCountError(got, want int) error {
+	attrs := "attributes"
+	if got == 1 {
+		attrs = "attribute"
+	}
+	return &ExecError{Code: "42804", Message: "function return row and query-specified return row do not match",
+		Detail: fmt.Sprintf("Returned row contains %d %s, but query expects %d.", got, attrs, want)}
+}
+
+// addText adds a record in its text form.
+func (rec *recordResult) addText(text string) error {
+	fields, nulls, err := parseRecordText(text)
+	if err != nil {
+		return &ExecError{Code: "22P02", Message: fmt.Sprintf("malformed record literal: %q", text), Detail: capitalizeDetail(err.Error())}
+	}
+	if len(fields) != len(rec.cols) {
+		return recordCountError(len(fields), len(rec.cols))
+	}
+	row := make(Row, len(fields))
+	for i, f := range fields {
+		if !nulls[i] {
+			row[i] = NewStringDatum(f)
+		}
+	}
+	return rec.addRow(row)
+}
+
+// checkQuery is check_sql_fn_retval: the columns of the last statement must be
+// assignable to those of the result, or it has one column that is a record.
+func (rec *recordResult) checkQuery(ctx *Context, out optimizer.Schema) error {
+	rec.from = columnsOfSchema(out)
+	rec.single = isOneRecord(ctx, rec.from)
+	if rec.single {
+		return nil
+	}
+	mismatch := func(detail string, args ...any) error {
+		return &ExecError{Code: "42P13", Message: "return type mismatch in function declared to return record", Detail: fmt.Sprintf(detail, args...)}
+	}
+	for i, c := range rec.from {
+		if i >= len(rec.cols) {
+			return mismatch("Final statement returns too many columns.")
+		}
+		src, dst := columnTypeOf(ctx, c), columnTypeOf(ctx, rec.cols[i])
+		if !src.assignable(ctx, dst) {
+			return mismatch("Final statement returns %s instead of %s at column %d.", src.name(ctx, false), dst.name(ctx, false), i+1)
+		}
+	}
+	if len(rec.from) < len(rec.cols) {
+		return mismatch("Final statement returns too few columns.")
+	}
+	return nil
+}
+
+// isOneRecord reports a query that gives one column, which is a record.
+func isOneRecord(ctx *Context, cols []catalog.Column) bool {
+	if len(cols) != 1 || cols[0].Type.IsArray {
+		return false
+	}
+	name := cols[0].Type.Name
+	_, composite := compositeCastTarget(ctx, name)
+	return composite || strings.EqualFold(name, "record")
+}
+
+// makesRecord reports that the columns of the last statement of r make up the
+// record that r returns. A function with one output column returns its value.
+func makesRecord(ctx *Context, r *catalog.Routine, out optimizer.Schema) bool {
+	return routineOutParamCount(r) == 0 && strings.EqualFold(r.ReturnType.Name, "record") && !r.ReturnType.IsArray && !isOneRecord(ctx, columnsOfSchema(out))
+}
+
+func (rec *recordResult) addQueryRow(row Row) error {
+	if !rec.single {
+		row = append(Row(nil), row...)
+		for i := range row {
+			// The datum does not show that it is a float, which is rounded to even.
+			if row[i].IsNull() || !isIntegerTypeName(rec.cols[i].Type.Name) || rec.cols[i].Type.IsArray {
+				continue
+			}
+			round := roundFloatToInt
+			switch catalog.TypeNameToOID(strings.ToLower(rec.from[i].Type.Name)) {
+			case catalog.OIDFloat4:
+				round = roundFloat4ToInt
+			case catalog.OIDFloat8:
+			default:
+				continue
+			}
+			n, err := round(row[i], 0)
+			if err != nil {
+				return err
+			}
+			row[i] = NewIntDatum(n)
+		}
+		return rec.addRow(row)
+	}
+	if row[0].IsNull() {
+		rec.rows = append(rec.rows, make(Row, len(rec.cols)))
+		return nil
+	}
+	return rec.addText(row[0].StringValue())
+}
+
+// checkRow is convert_tuples_by_position for a row with the columns from.
+func (rec *recordResult) checkRow(ctx *Context, from []catalog.Column, msg string) error {
+	for i, c := range rec.cols {
+		if i >= len(from) {
+			break
+		}
+		src, dst := columnTypeOf(ctx, from[i]), columnTypeOf(ctx, c)
+		if src.oid != dst.oid || src.typmod != dst.typmod && dst.typmod >= 0 {
+			return &ExecError{Code: "42804", Message: msg, Detail: fmt.Sprintf(
+				"Returned type %s does not match expected type %s in column \"%s\" (position %d).", src.name(ctx, true), dst.name(ctx, true), c.Name, i+1)}
+		}
+	}
+	if len(from) != len(rec.cols) {
+		return &ExecError{Code: "42804", Message: msg, Detail: fmt.Sprintf(
+			"Number of returned columns (%d) does not match expected column count (%d).", len(from), len(rec.cols))}
+	}
+	return nil
+}
+
+// addValue adds the record that a PL/pgSQL expression has given. from are its
+// columns, nil if they are not known.
+func (rec *recordResult) addValue(ctx *Context, v Datum, from []catalog.Column, msg string) error {
+	if v.IsNull() {
+		rec.rows = append(rec.rows, make(Row, len(rec.cols)))
+		return nil
+	}
+	if from == nil && v.Kind == KindString {
+		if fields, _, err := parseRecordText(v.StringValue()); err == nil && len(fields) != len(rec.cols) {
+			return &ExecError{Code: "42804", Message: msg, Detail: fmt.Sprintf(
+				"Number of returned columns (%d) does not match expected column count (%d).", len(fields), len(rec.cols))}
+		}
+	}
+	if from != nil {
+		if err := rec.checkRow(ctx, from, msg); err != nil {
+			return err
+		}
+	}
+	return rec.addText(v.StringValue())
+}
+
+// recordTypes are the columns of the record that e gives, nil if e does not show
+// them.
+func (f *plpgsqlFrame) recordTypes(e parser.Expr) []catalog.Column {
+	switch x := e.(type) {
+	case *parser.ColumnRef:
+		if x.Table != "" {
+			return nil
+		}
+		var cols []catalog.Column
+		for _, c := range f.compositeVarFields[strings.ToLower(x.Column)] {
+			cols = append(cols, catalog.Column{Name: c.Name, Type: typeFromSpelling(c.ColType)})
+		}
+		return cols
+	case *parser.RowExpr:
+		return f.elementTypes(x.Elems)
+	case *parser.FuncCall:
+		if x.Name.Schema == "" && strings.EqualFold(x.Name.Name, "row") {
+			return f.elementTypes(x.Args)
+		}
+	}
+	return nil
+}
+
+func (f *plpgsqlFrame) elementTypes(elems []parser.Expr) []catalog.Column {
+	cols := make([]catalog.Column, len(elems))
+	for i, el := range elems {
+		if _, star := el.(*parser.StarExpr); star {
+			return nil
+		}
+		le, err := lowerPLpgSQLExpr(el, f)
+		if err != nil {
+			return nil
+		}
+		if cols[i].Type = optimizer.ExprType(le); cols[i].Type.Name == "" {
+			return nil
+		}
+	}
+	return cols
+}
+
+// typeFromSpelling reads a type name with its modifier and brackets.
+func typeFromSpelling(s string) catalog.Type {
+	t := catalog.Type{Name: strings.ToLower(strings.TrimSpace(s))}
+	t.Name, t.IsArray = strings.CutSuffix(t.Name, "[]")
+	if i, j := strings.IndexByte(t.Name, '('), strings.IndexByte(t.Name, ')'); i > 0 && j > i {
+		for _, a := range strings.Split(t.Name[i+1:j], ",") {
+			var n int64
+			fmt.Sscan(strings.TrimSpace(a), &n)
+			t.Args = append(t.Args, n)
+		}
+		t.Name = strings.TrimSpace(t.Name[:i] + t.Name[j+1:])
+	}
+	return t
+}
+
+func columnsOfSchema(s optimizer.Schema) []catalog.Column {
+	cols := make([]catalog.Column, 0, len(s))
+	for _, c := range s {
+		if !c.Resjunk {
+			cols = append(cols, catalog.Column{Name: c.Name, Type: c.Type})
+		}
+	}
+	return cols
+}
+
+// columnType is atttypid and atttypmod.
+type columnType struct {
+	oid    uint32
+	typmod int64
+}
+
+func columnTypeOf(ctx *Context, c catalog.Column) columnType {
+	im, _ := underlyingInMemory(ctx.Catalog)
+	c.Type.Name = strings.ToLower(c.Type.Name)
+	if elem, ok := strings.CutSuffix(c.Type.Name, "[]"); ok {
+		c.Type.Name, c.Type.IsArray = elem, true
+	}
+	if c.Type.Name == "unknown" || c.Type.Name == "" {
+		c.Type = catalog.Type{Name: "text"}
+	}
+	if c.DeclaredTypeName == "" {
+		c.DeclaredTypeName = c.Type.Name
+	}
+	tbl := &catalog.Table{DBOid: catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)}
+	row := buildUserPGAttributeRow(im, tbl, c)
+	return columnType{oid: uint32(row[2].Int), typmod: row[5].Int}
+}
+
+func (t columnType) name(ctx *Context, typmod bool) string {
+	if typmod {
+		return formatTypeWithTypmod(ctx, t.oid, t.typmod)
+	}
+	return formatTypeWithTypmod(ctx, t.oid, -1)
+}
+
+// assignable is can_coerce_type for an assignment, for a value that is no
+// literal.
+func (t columnType) assignable(ctx *Context, to columnType) bool {
+	im, _ := underlyingInMemory(ctx.Catalog)
+	base := func(oid uint32) uint32 {
+		if im == nil {
+			return oid
+		}
+		for _, d := range im.AllDomains() {
+			if d.OID == oid {
+				if o := columnTypeOf(ctx, catalog.Column{Type: d.Base}).oid; d.Base.Name != "" {
+					return o
+				}
+			}
+		}
+		return oid
+	}
+	from, dst := base(t.oid), base(to.oid)
+	if from == dst || to.oid == catalog.OIDText {
+		return true
+	}
+	if ctxt := catalog.BuiltinCastContext(from, dst); ctxt == 'i' || ctxt == 'a' {
+		return true
+	}
+	switch dst {
+	case catalog.OIDText, catalog.OIDVarChar, catalog.OIDBpChar, catalog.OIDName:
+		return true // through the output and input functions
+	}
+	if im != nil {
+		if c := im.CastByTypes(formatTypeWithTypmod(ctx, from, -1), formatTypeWithTypmod(ctx, dst, -1)); c != nil {
+			return c.Context == "i" || c.Context == "a"
+		}
+	}
+	src, sok := strings.CutSuffix(formatTypeWithTypmod(ctx, from, -1), "[]")
+	elem, dok := strings.CutSuffix(formatTypeWithTypmod(ctx, dst, -1), "[]")
+	if sok && dok {
+		return columnTypeOf(ctx, catalog.Column{Type: catalog.Type{Name: src}}).assignable(ctx, columnTypeOf(ctx, catalog.Column{Type: catalog.Type{Name: elem}}))
+	}
+	return false
+}
+
+// resolveColumnDefinition is the type and the collation of a column definition
+// (typenameTypeIdAndMod, GetColumnDefCollation).
+func resolveColumnDefinition(cat catalog.Catalog, d parser.ColumnDefinition) (catalog.Column, error) {
+	c := catalog.Column{Name: d.Name, Type: catalog.Type{Name: strings.ToLower(d.Type.Name), Args: d.Type.Args, IsArray: d.Type.IsArray}}
+	im, sp := sessionTypeScope(cat)
+	if im == nil {
+		return c, nil
+	}
+	ctx := &Context{Catalog: im}
+	schemas := []string{"public"}
+	if sp != nil {
+		ctx.CurrentDatabaseOid, schemas = sp.DBOid, sp.GetSchemas()
+	}
+	shown := d.Type.Name
+	if d.Type.Schema != "" {
+		shown = d.Type.Schema + "." + shown
+	}
+	missing := &ExecError{Code: "42704", Pos: d.Type.Pos(), Message: fmt.Sprintf("type \"%s\" does not exist", shown)}
+	switch c.Type.Name {
+	case "serial", "serial2", "serial4", "serial8", "smallserial", "bigserial":
+		return c, missing // known to CREATE TABLE only
+	}
+	if !analyzer.TypeNameExists(cat, d.Type.Schema, d.Type.Name) {
+		return c, missing
+	}
+	if pseudoTypeName(c.Type.Name) {
+		return c, &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", d.Name, c.Type.Name)}
+	}
+	var dom *catalog.Domain
+	if d.Type.Schema != "" {
+		dom, _ = im.LookupDomain(d.Type.Schema+"."+c.Type.Name, ctx.CurrentDatabaseOid)
+	} else if !isBuiltinTypeName(c.Type.Name) {
+		dom = domainOnSearchPath(im, schemas, ctx.CurrentDatabaseOid, c.Type.Name)
+	}
+	if dom != nil {
+		c.DeclaredTypeName = im.DomainReference(dom)
+		if base, ok := im.DomainBaseType(c.DeclaredTypeName, dom.DBOid); ok {
+			c.Type = domainColumnType(c.Type, base)
+		}
+	} else if name := im.ResolveColumnType(c.Type.Name); name != c.Type.Name {
+		c.Type.Name, c.DeclaredTypeName = name, c.Type.Name
+	}
+	if d.Collation != nil {
+		if _, err := resolveDomainCollation(ctx, d.CollationPos(), *d.Collation); err != nil {
+			return c, err
+		}
+		if err := validateColumnCollation(d.Collation.Name, d.Type.Name, c.Type.Name, d.CollationPos()); err != nil {
+			return c, err
+		}
+		c.Collation = d.Collation.Name
+	}
+	return c, nil
+}
+
+// pseudoTypeName reports the pseudo-types that CheckAttributeType refuses
+// although it accepts record.
+func pseudoTypeName(name string) bool {
+	switch name {
+	case "any", "cstring", "void", "trigger", "event_trigger", "internal", "language_handler", "fdw_handler",
+		"table_am_handler", "index_am_handler", "tsm_handler", "unknown", "pg_ddl_command",
+		"anymultirange", "anycompatiblemultirange", "anyenum":
+		return true
+	}
+	return isPolymorphicTypeName(name)
+}
+
+// jsonValue is a JsValue: a part of a json or jsonb value.
+type jsonValue struct {
+	binary bool   // jsonb
+	raw    string // "" if there is none
+}
+
+func (v jsonValue) isNull() bool   { return v.raw == "" || v.raw == "null" }
+func (v jsonValue) isString() bool { return v.raw != "" && v.raw[0] == '"' }
+
+// text is the value for an input function: a string without its quotes.
+func (v jsonValue) text() string {
+	if v.isString() {
+		var s string
+		if json.Unmarshal([]byte(v.raw), &s) == nil {
+			return s
+		}
+	}
+	return v.raw
+}
+
+func (v jsonValue) elements() []jsonValue {
+	var raw []json.RawMessage
+	_ = json.Unmarshal([]byte(v.raw), &raw) // the value has been checked
+	out := make([]jsonValue, len(raw))
+	for i, r := range raw {
+		out[i] = jsonValue{v.binary, string(r)}
+	}
+	return out
+}
+
+// fields are those of an object. Of several with one name the last counts.
+func (v jsonValue) fields() map[string]jsonValue {
+	out := map[string]jsonValue{}
+	dec := json.NewDecoder(bytes.NewReader([]byte(v.raw)))
+	if _, err := dec.Token(); err != nil {
+		return out
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			break
+		}
+		var r json.RawMessage
+		if dec.Decode(&r) != nil {
+			break
+		}
+		if k, ok := key.(string); ok {
+			out[k] = jsonValue{v.binary, string(r)}
+		}
+	}
+	return out
+}
+
+// jsonToRecord is populate_record_worker and populate_recordset_worker for the
+// functions without a record argument.
+func jsonToRecord(ctx *Context, rec *recordResult, fn string, arg Datum) error {
+	if arg.IsNull() {
+		return nil
+	}
+	text := strings.TrimSpace(arg.StringValue())
+	v := jsonValue{binary: strings.HasPrefix(fn, "jsonb"), raw: text}
+	if l := (&jsonLexer{in: text, lineNo: 1, needEscapes: true}); l.parse() != jsonOK {
+		return jsonInputError(text, true)
+	}
+	invalid := func(format string) error {
+		return &ExecError{Code: "22023", Message: fmt.Sprintf(format, fn)}
+	}
+	if !strings.HasSuffix(fn, "set") {
+		row, err := populateRecord(ctx, rec.cols, v)
+		if err == nil {
+			rec.rows = append(rec.rows, row)
+		}
+		return err
+	}
+	switch {
+	case v.binary && v.raw[0] != '[':
+		return invalid("cannot call %s on a non-array")
+	case v.raw[0] == '{':
+		return invalid("cannot call %s on an object")
+	case v.raw[0] != '[':
+		return invalid("cannot call %s on a scalar")
+	}
+	for _, el := range v.elements() {
+		if el.raw[0] != '{' {
+			return invalid("argument of %s must be an array of objects")
+		}
+		row, err := populateRecord(ctx, rec.cols, el)
+		if err != nil {
+			return err
+		}
+		rec.rows = append(rec.rows, row)
+	}
+	return nil
+}
+
+// populateRecord is populate_composite and populate_record.
+func populateRecord(ctx *Context, cols []catalog.Column, v jsonValue) (Row, error) {
+	switch v.raw[0] {
+	case '{':
+	case '[':
+		return nil, &ExecError{Code: "22023", Message: "cannot call populate_composite on an array"}
+	default:
+		return nil, &ExecError{Code: "22023", Message: "cannot call populate_composite on a scalar"}
+	}
+	fields := v.fields()
+	row := make(Row, len(cols))
+	in := newForeignRowInput(ctx, cols)
+	for i, c := range cols {
+		text, err := populateField(ctx, c.Type, c.Name, fields[c.Name])
+		if err != nil {
+			return nil, err
+		}
+		if row[i], err = in.Value(i, text); err != nil {
+			return nil, err
+		}
+	}
+	return row, nil
+}
+
+// populateField is populate_record_field. It gives the text for the input
+// function of typ, nil for NULL.
+func populateField(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]byte, error) {
+	if v.isNull() {
+		return nil, nil
+	}
+	if elem, ok := strings.CutSuffix(typ.Name, "[]"); ok {
+		typ.Name, typ.IsArray = elem, true
+	}
+	if !v.isString() {
+		if typ.IsArray {
+			return populateArray(ctx, typ, key, v)
+		}
+		if fields, ok := compositeCastTarget(ctx, typ.Name); ok {
+			row, err := populateRecord(ctx, fields, v)
+			if err != nil {
+				return nil, err
+			}
+			return []byte(rowToCompositeText(ctx, fields, row)), nil
+		}
+	}
+	if name := strings.ToLower(typ.Name); !typ.IsArray && (name == "json" || name == "jsonb") {
+		return []byte(v.raw), nil
+	}
+	return []byte(v.text()), nil
+}
+
+// populateArray is populate_array. The first element of each level that is no
+// array gives the number of dimensions.
+func populateArray(ctx *Context, typ catalog.Type, key string, v jsonValue) ([]byte, error) {
+	elemType := typ
+	elemType.IsArray = false
+	var ndims int
+	var dims, sizes []int
+	expected := func(ndim int) error {
+		e := &ExecError{Code: "22P02", Message: "expected JSON array"}
+		at := ""
+		for _, s := range sizes[:min(ndim, len(sizes))] {
+			at += fmt.Sprintf("[%d]", s)
+		}
+		switch {
+		case at == "" && key != "":
+			e.Hint = fmt.Sprintf("See the value of key \"%s\".", key)
+		case at != "" && key != "":
+			e.Hint = fmt.Sprintf("See the array element %s of key \"%s\".", at, key)
+		case at != "":
+			e.Hint = fmt.Sprintf("See the array element %s.", at)
+		}
+		return e
+	}
+	delim := string(array.ElemDelim(elemType.Name))
+	var fill func(v jsonValue, ndim int) (string, error)
+	fill = func(v jsonValue, ndim int) (string, error) {
+		if v.raw[0] != '[' {
+			return "", expected(ndim - 1)
+		}
+		elems := v.elements()
+		if ndims == 0 && (len(elems) == 0 || elems[0].raw[0] != '[') {
+			ndims = ndim
+			dims, sizes = make([]int, ndim), make([]int, ndim)
+			for i := range dims {
+				dims[i] = -1
+			}
+		}
+		parts := make([]string, len(elems))
+		for i, el := range elems {
+			if ndims > 0 && ndim >= ndims {
+				text, err := populateField(ctx, elemType, "", el)
+				if err != nil {
+					return "", err
+				}
+				if parts[i] = "NULL"; text != nil {
+					parts[i] = quoteArrayTextElem(string(text))
+				}
+				sizes[ndim-1]++
+				continue
+			}
+			var err error
+			if parts[i], err = fill(el, ndim+1); err != nil {
+				return "", err
+			}
+			if n := sizes[ndim]; dims[ndim] == -1 {
+				dims[ndim] = n
+			} else if dims[ndim] != n {
+				return "", &ExecError{Code: "22P02", Message: "malformed JSON array",
+					Detail: "Multidimensional arrays must have sub-arrays with matching dimensions."}
+			}
+			sizes[ndim] = 0
+			sizes[ndim-1]++
+		}
+		return "{" + strings.Join(parts, delim) + "}", nil
+	}
+	text, err := fill(v, 1)
+	if err != nil {
+		return nil, err
+	}
+	for i := 1; i < ndims; i++ {
+		if dims[i] == 0 {
+			text = "{}"
+		}
+	}
+	return []byte(text), nil
+}

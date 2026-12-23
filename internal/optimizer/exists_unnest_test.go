@@ -51,10 +51,6 @@ func TestUnnestExistsMixedEquiAndNonEqui(t *testing.T) {
 	}
 }
 
-// TestUnnestExistsNonEquijoinStays verifies that a correlated EXISTS
-// whose correlation is NOT an equijoin (range predicate) falls
-// through to the existing SubPlan path; canUnnestExistsExpr's
-// equijoin gate must reject it.
 func TestUnnestExistsNonEquijoinBecomesNLSemi(t *testing.T) {
 	// S4a (D3.2, matrix M14): a zero-equijoin EXISTS whose correlation
 	// is entirely liftable residuals now decorrelates to a NESTED-LOOP

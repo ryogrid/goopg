@@ -55,9 +55,8 @@ func TestMemoizeKeyNDistinctAppliesRestrictionTerm(t *testing.T) {
 	}
 }
 
-// TestClonedNLIKeepsItsCache pins M0146-0199's second half: the kept-sublink
-// rebase clones a SubPlan's plan through clonePlanReplacingOuter, and the
-// clone used to drop InnerMemo, so a join costed with PG's Memoize (TPC-DS
+// TestClonedNLIKeepsItsCache pins M0146-0199's second half: a copy
+// of a plan used to drop InnerMemo, so a join costed with PG's Memoize (TPC-DS
 // SF1 Q32, Nested Loop 996.41) ran and printed without one. The cache must
 // survive the clone and the offset remap, wrap the clone's own probe, and be
 // keyed on that probe's keys.
@@ -101,8 +100,6 @@ func TestClonedNLIKeepsItsCache(t *testing.T) {
 			t.Fatalf("%s: EstEntries %d, want 128", name, nli.InnerMemo.EstEntries)
 		}
 	}
-	cl, err := clonePlanReplacingOuter(orig, nil)
-	check("clonePlanReplacingOuter", cl, err)
 	rm, err := remapSourceTableIdx(orig, 2)
 	check("remapSourceTableIdx", rm, err)
 

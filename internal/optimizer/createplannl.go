@@ -139,6 +139,9 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 	if innerPath != nil && innerPath.RequiredOuter != 0 && innerPath.Kind == PathForeign {
 		return createNestLoopForeignPlan(p, innerPath)
 	}
+	if innerPath != nil && innerPath.RequiredOuter != 0 && innerPath.Kind == PathPrebuilt {
+		return createNestLoopLateralPlan(p, innerPath)
+	}
 	if innerPath != nil && innerPath.RequiredOuter != 0 {
 		return createNestLoopIndexJoinPlan(p, innerPath)
 	}
@@ -169,6 +172,64 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 		SJInfo:    p.SJInfo,
 	}
 	return j, in.publishedLayout(jt)
+}
+
+// createNestLoopLateralPlan joins a leaf that reads columns of the statement
+// (baseRelInfo.lateral) to an outer side that has them. The leaf was planned one
+// level below the statement's row, and the join pushes its outer row instead of
+// it, so only the columns change. The join clauses become the leaf's filter, as
+// the parameterised subquery scan has them in PostgreSQL.
+func createNestLoopLateralPlan(p *Path, innerPath *Path) (Node, outputLayout) {
+	in := joinInputsFor(p, "PathNestLoop(lateral)", p.Children[0], innerPath)
+	jt := planJoinTypeFor(p, "PathNestLoop(lateral)")
+	if jt != JoinTypeSemi && jt != JoinTypeInner {
+		panic(fmt.Sprintf("createPlan: PathNestLoop(lateral) with jointype %v", jt))
+	}
+	outerIndex := in.outerLay.bindingIndex()
+	r := newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
+		o, isOuter := e.(*OuterColumnRef)
+		if !isOuter || o.Level != depth+1 {
+			return e, false
+		}
+		pos, ok := outerIndex[o.Index]
+		if !ok {
+			panic(fmt.Sprintf("createPlan: a lateral leaf reads column %d (%s), which the outer side does not have", o.Index, o.Name))
+		}
+		o.Index = pos
+		return o, true
+	})
+	inner := r.node(in.inner, 0)
+	if r.failed {
+		panic("createPlan: a lateral leaf has an expression that is not enumerated in exprChildSlots")
+	}
+	if pred := in.joinPredicate("PathNestLoop(lateral)", nil, p.Residual, p.ecClausesLast()); pred != nil {
+		pred, ok := cloneExprRefs(pred, scopeIgnore, exprRewriter{Rewrite: func(e Expr) Expr {
+			switch c := e.(type) {
+			case *ColumnRef:
+				if c.Index < in.outerCols {
+					return &OuterColumnRef{pos: c.pos, Level: 1, Index: c.Index, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+				}
+				c.Index -= in.outerCols
+			case *OuterColumnRef:
+				c.Level++
+			}
+			return e
+		}})
+		if !ok {
+			panic("createPlan: the clause of a lateral leaf has an expression that is not enumerated in exprChildSlots")
+		}
+		inner = &Filter{pos: inner.Pos(), Child: inner, Predicate: pred}
+	}
+	return &Join{
+		pos:     in.outer.Pos(),
+		Type:    jt,
+		Algo:    JoinAlgoNestedLoop,
+		Lateral: true,
+		Left:    in.outer,
+		Right:   inner,
+		schema:  in.publishedSchema(jt),
+		SJInfo:  p.SJInfo,
+	}, in.publishedLayout(jt)
 }
 
 // outerParamKey translates a probe-key expression onto the outer layout
