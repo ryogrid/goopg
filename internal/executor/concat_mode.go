@@ -86,7 +86,10 @@ func concatModeOf(l, r optimizer.Expr) concatMode {
 func concatNeedsTypes(ctx *Context, x *optimizer.BinaryOp) bool {
 	needs := func(e optimizer.Expr) bool {
 		t, ok := optimizer.ExprResultType(e)
-		return ok && !t.IsArray && castNeedsType(ctx, t)
+		if !ok || t.IsArray {
+			return false
+		}
+		return castNeedsType(ctx, t)
 	}
 	switch concatModeOf(x.Left, x.Right) {
 	case concatText, concatGuess:
@@ -134,6 +137,41 @@ func concatOperands(ctx *Context, x *optimizer.BinaryOp, mode concatMode, left, 
 		if left.Kind == KindString || right.Kind == KindString {
 			return text(x.Left, left), text(x.Right, right)
 		}
+	}
+	return left, right
+}
+
+// concatOfUserType tells whether an operand could be of a domain or a row type,
+// which cannot be looked up without a Context.
+func concatOfUserType(x *optimizer.BinaryOp) bool {
+	for _, e := range []optimizer.Expr{x.Left, x.Right} {
+		if t, ok := optimizer.ExprResultType(e); ok && !t.IsArray && outputFuncFor(nil, t).kind == outputByDatum {
+			return true
+		}
+	}
+	return false
+}
+
+// concatOperandNodes is concatOperands for compiled operands of a concatText.
+func (s *exprTreeSlab) concatOperandNodes(ctx *Context, x *optimizer.BinaryOp, left, right int32) (int32, int32) {
+	if concatModeOf(x.Left, x.Right) != concatText {
+		return left, right
+	}
+	lt, _ := optimizer.ExprResultType(x.Left)
+	rt, _ := optimizer.ExprResultType(x.Right)
+	asText := func(child int32, t catalog.Type) int32 {
+		if child == noExpr || !castNeedsType(ctx, t) {
+			return child
+		}
+		child = s.textOutputNode(child, newTextOutput(ctx, t))
+		(*s)[child].payload[0] = 1 // evalConcat has its own rule for bytea
+		return child
+	}
+	switch ls, rs := isCharacterStringType(lt), isCharacterStringType(rt); {
+	case rs && !ls:
+		left = asText(left, lt)
+	case ls && !rs:
+		right = asText(right, rt)
 	}
 	return left, right
 }

@@ -445,12 +445,47 @@ func appendFloatOut(dst []byte, d Datum, bits, digits int) []byte {
 		}
 	} else {
 		text := d.Format()
+		if digits > 0 && isShortestFloatText(text, bits) {
+			return append(dst, text...)
+		}
 		var err error
 		if v, err = strconv.ParseFloat(text, bits); err != nil {
 			return append(dst, text...)
 		}
 	}
 	return append(dst, floatOut(v, bits, digits)...)
+}
+
+// isShortestFloatText reports whether PGFloatOut would write the number as it
+// stands: in fixed notation, with nothing to drop, and with no more digits than
+// every float of the size keeps (DBL_DIG, FLT_DIG), so that no other such number
+// reads as the same float.
+func isShortestFloatText(s string, bits int) bool {
+	limit := 15
+	if bits == 32 {
+		limit = 6
+	}
+	s = strings.TrimPrefix(s, "-")
+	digits, point := 0, -1
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '.' && point < 0:
+			point = i
+		case c < '0' || c > '9':
+			return false
+		case digits > 0 || c != '0':
+			digits++
+		case point >= 0 && i-point > 3:
+			return false // below 0.0001
+		}
+	}
+	whole := s
+	if point >= 0 {
+		if whole = s[:point]; s[len(s)-1] == '0' || point == len(s)-1 {
+			return false
+		}
+	}
+	return digits <= limit && whole != "" && (whole[0] != '0' || whole == "0")
 }
 
 // floatOut is float8out_internal: the shortest text that reads back as v, or %.*g when
