@@ -923,6 +923,13 @@ func tableSchemaWithSource(t *catalog.Table, sourceIdx int16) Schema {
 	return out
 }
 
+// tooManyColumnAliases is ERRCODE_INVALID_COLUMN_REFERENCE with no error
+// position, as buildRelationAliases raises it (M0146-0028g).
+func tooManyColumnAliases(alias string, have, want int) error {
+	return &PlanError{Code: "42P10",
+		Message: fmt.Sprintf("table %q has %d columns available but %d columns specified", alias, have, want)}
+}
+
 // cteRefSchema is a CTE reference's published row: the body's columns,
 // each stamped with the reference's own range-table id. The body's ids
 // number another query level, so two references to one CTE (TPC-DS Q39's
@@ -5436,7 +5443,22 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				rv.TableSample == nil && len(rv.Columns) <= len(ce.schema) {
 				return planCTEReferenceAsSubquery(rv, ce, alias, cat, sourceIdx, lateralCtx, ps, scope)
 			}
+			if len(rv.Columns) > len(ce.schema) {
+				return nil, rangeBinding{}, tooManyColumnAliases(alias, len(ce.schema), len(rv.Columns))
+			}
+			schema := cteRefSchema(ce.schema, sourceIdx)
 			b := rangeBinding{table: ce.table, alias: alias, offset: 0, sourceIdx: sourceIdx, cteRef: true}
+			if len(rv.Columns) > 0 {
+				renamed := *ce.table
+				renamed.Columns = slices.Clone(ce.table.Columns)
+				for i, name := range rv.Columns {
+					schema[i].Name = name
+					if i < len(renamed.Columns) {
+						renamed.Columns[i].Name = name
+					}
+				}
+				b.table = &renamed
+			}
 			if ce.isDML {
 				// DML CTE: rows are materialized at runtime in
 				// ctx.MaterializedCTEs; use MaterializedCTEScan.
@@ -5444,7 +5466,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					pos:       rv.Pos(),
 					Name:      ce.name,
 					Alias:     alias,
-					schema:    ce.schema,
+					schema:    schema,
 					RTID:      rtid,
 					SourceIdx: sourceIdx,
 				}
@@ -5470,7 +5492,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				Name:      ce.name,
 				Alias:     alias,
 				Child:     ce.bodyAtLevel(queryLevel(planParentOf(cat))),
-				schema:    cteRefSchema(ce.schema, sourceIdx),
+				schema:    schema,
 				cte:       ce,
 				RTID:      rtid,
 				SourceIdx: sourceIdx,
@@ -5494,13 +5516,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// PostgreSQL raises an error only if MORE aliases are given than there are columns.
 	// Partial alias lists (fewer aliases than columns) are allowed. M0097-0003.
 	if len(rv.Columns) > 0 && len(rv.Columns) > len(tbl.Columns) {
-		// ERRCODE_INVALID_COLUMN_REFERENCE with no error position, as
-		// buildRelationAliases raises it (M0146-0028g).
-		return nil, rangeBinding{}, &PlanError{
-			Code: "42P10",
-			Message: fmt.Sprintf("table %q has %d columns available but %d columns specified",
-				rv.Alias, len(tbl.Columns), len(rv.Columns)),
-		}
+		return nil, rangeBinding{}, tooManyColumnAliases(rv.Alias, len(tbl.Columns), len(rv.Columns))
 	}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx, rtid: rtid}
 	baseSchema := tableSchemaWithSource(tbl, sourceIdx)

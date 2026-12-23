@@ -346,6 +346,15 @@ var joinSemanticsQueries = []struct {
 	{"4", false, "BEGIN; DELETE FROM f1 USING pt2, f3 WHERE f1.id=pt2.id RETURNING f1.id, pt2.id, f3.id, f3.k, pt2.tableoid::regclass; ROLLBACK"},
 
 	// The level of an aggregate.
+	// Column aliases of a CTE reference.
+	{"3", false, "WITH s AS MATERIALIZED (SELECT x,y FROM a) SELECT p,q FROM s u(p,q)"},
+	{"3", false, "WITH s AS (SELECT x,y FROM a) SELECT u.p, u.y, v.r FROM s u(p) JOIN s v(r,t) ON u.p=v.r"},
+	{"3", false, "WITH s AS MATERIALIZED (SELECT x,y FROM a) SELECT x FROM s u(p)"},
+	{"3", false, "WITH s AS MATERIALIZED (SELECT x,y FROM a) SELECT * FROM s u(p,q,r)"},
+	{"3", false, "WITH s AS MATERIALIZED (SELECT x,y FROM a) SELECT p, (SELECT max(q.k) FROM s q(k) WHERE q.k<=u.p) FROM s u(p)"},
+	{"3", false, "WITH s AS MATERIALIZED (SELECT x,y FROM a) SELECT p FROM s u(p) JOIN a USING (y)"},
+	{"3", false, "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT k+1 FROM s r(k) WHERE k<3) SELECT m FROM s t(m)"},
+
 	// The merged column of USING and NATURAL.
 	{"3", false, "SELECT a, t1.a, t2.a, t1.b, d FROM t1 FULL JOIN t2 USING (a)"},
 	{"3", false, "SELECT * FROM t1 FULL JOIN t2 USING (a)"},
