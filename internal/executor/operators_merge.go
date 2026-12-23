@@ -271,7 +271,7 @@ func (o *mergeOp) merge() error {
 	if err != nil {
 		return err
 	}
-	members, err := dmlMembers(ctx, tbl, o.plan.Only, nil, "")
+	members, err := dmlMembers(ctx, tbl, o.plan.Only, nil, nil, "")
 	if err != nil {
 		return err
 	}

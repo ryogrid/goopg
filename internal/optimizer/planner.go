@@ -174,6 +174,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st := planStateOf(cat)
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
+	return planPruned(stmt, cat, plannerSet)
+}
+
+func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
+	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
 	// (parallel.go). A bare SELECT is the one shape the post-pass has ever
 	// parallelised; every other top-level statement — DML, DDL, utility — is
@@ -225,6 +230,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// M0148-0001k: a restriction on an inheritance / partition appendrel
 	// filters at every member scan, as set_append_rel_size gives each
 	// child rel its own translated copy (appendrel_pushdown.go).
+	node = prunePlan(node, cat)
 	pushAppendRelRestrictions(node)
 	if st.foreignLeaves {
 		// Before the passes that rewrite expressions, so that the wrappers'
@@ -321,7 +327,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if sel, ok := stmt.(*parser.SelectStmt); ok {
 		stampTargetOrigins(sel, node, cat)
 	}
-	return node, int(scope.next - 1), nil
+	return node, int(scope.next-1) - st.prune.dropped, nil
 }
 
 func planStmt(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
@@ -5679,7 +5685,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// concurrently detach-pending at or before this statement's
 			// snapshot epoch (snapshot-relative partition visibility).
 			// Design 0118-0059 (M0118-0008).
-			leaves := collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))
+			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat)))
 			// M0148-0001c3a5 (a): one leaf in the parent's column order. PG's
 			// appendrel of one child plans the child as the rel's only member
 			// and drops the single-child Append (setrefs), so EXPLAIN shows the
@@ -5732,7 +5738,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				// `<parent>_N` (`Seq Scan on pp1 pp_1`) once the Append has
 				// claimed the bare name (M0148-0001k).
 				memberAlias := rv.Alias
-				if memberAlias == "" && len(leaves) > 1 {
+				if memberAlias == "" {
 					memberAlias = strings.ToLower(tbl.Name)
 				}
 				// expand_partitioned_rtentry gives an intermediate
@@ -5801,8 +5807,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if top.AppendRelName == "" {
 						top.AppendRelName = strings.ToLower(tbl.Name)
 					}
-					top.partScheme = newPartScheme(describePartitions(cat, tbl), tbl, leaves)
+					top.partScheme = newPartScheme(describePartitions(cat, tbl), tbl, leaves, partitioned.allOf(leaves))
 					top.subpartRTIDs = subpartRTIDs
+					top.partitioned = partitioned
 				}
 				if root != nil {
 					b.tableOidColIdx = len(b.table.Columns)

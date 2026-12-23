@@ -1,0 +1,82 @@
+Append
+  ->  Hash Join
+        Hash Cond: (p1_1.a = p2_1.a)
+        ->  Seq Scan on p1b p1_1
+              Filter: (a < 250)
+        ->  Hash
+              ->  Seq Scan on p2b p2_1
+                    Filter: (a >= 100)
+  ->  Hash Join
+        Hash Cond: (p2_2.a = p1_2.a)
+        ->  Seq Scan on p2c p2_2
+              Filter: (a >= 100)
+        ->  Hash
+              ->  Seq Scan on p1c p1_2
+                    Filter: (a < 250)
+3750|3654375|3654375|2
+Hash Join
+  Hash Cond: (p1.a = p2.a)
+  ->  Seq Scan on p1b p1
+        Filter: (a < 200)
+  ->  Hash
+        ->  Seq Scan on p2b p2
+              Filter: (a >= 100)
+2500|2373750|2373750|1
+Hash Join
+  Hash Cond: (p2.a = p1.a)
+  ->  Seq Scan on p2a p2
+        Filter: (a < 300)
+  ->  Hash
+        ->  Seq Scan on p1a p1
+              Filter: (a < 50)
+1250|1040625|1040625|p1a|p2a
+Seq Scan on p1d p1
+  Filter: (a = 350)
+Seq Scan on p1b x
+  Filter: (a = 150)
+Append
+  ->  Seq Scan on p1b p1_1
+        Filter: (a = ANY ('{150,350,NULL}'::integer[]))
+  ->  Seq Scan on p1d p1_2
+        Filter: (a = ANY ('{150,350,NULL}'::integer[]))
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Nested Loop
+  ->  Seq Scan on p1a x
+        Filter: (a = 1)
+  ->  Aggregate
+        ->  Seq Scan on p2a p2
+              Filter: ((a < 100) AND (b = x.b))
+Hash Left Join
+  Hash Cond: (one.x = p1.b)
+  ->  Seq Scan on one
+  ->  Hash
+        ->  Append
+              ->  Seq Scan on p1b p1_1
+                    Filter: ((a >= 120) AND (a <= 220))
+              ->  Seq Scan on p1c p1_2
+                    Filter: ((a >= 120) AND (a <= 220))
+Seq Scan on hp0 hp
+  Filter: ((a = 1) AND (b = 'xxx'::text))
+Seq Scan on hp2 hp
+  Filter: ((a IS NULL) AND (b = 'xxx'::text))
+Append
+  ->  Seq Scan on hp0 hp_1
+        Filter: (a = 1)
+  ->  Seq Scan on hp1 hp_2
+        Filter: (a = 1)
+  ->  Seq Scan on hp2 hp_3
+        Filter: (a = 1)
+  ->  Seq Scan on hp3 hp_4
+        Filter: (a = 1)
+Append
+  ->  Seq Scan on p1a p1_1
+        Filter: (a = 350)
+  ->  Seq Scan on p1b p1_2
+        Filter: (a = 350)
+  ->  Seq Scan on p1c p1_3
+        Filter: (a = 350)
+  ->  Seq Scan on p1d p1_4
+        Filter: (a = 350)

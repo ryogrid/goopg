@@ -171,6 +171,10 @@ type PlannerSettings struct {
 	// defaults); PG's is off.
 	EnablePartitionwiseJoin bool
 
+	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions
+	// that hold no row a condition is true for are left out.
+	EnablePartitionPruning bool
+
 	// EnableAsyncAppend is `enable_async_append`: whether an Append may run
 	// foreign scans asynchronously (asyncappend.go).
 	EnableAsyncAppend bool
@@ -297,6 +301,7 @@ func DefaultPlannerSettings() PlannerSettings {
 		EnableGatherMerge: true,
 		EnableMemoize:   true,
 		EnablePartitionwiseJoin: true,
+		EnablePartitionPruning:  true,
 		EnableAsyncAppend: true,
 		EnableMaterial:  true,
 

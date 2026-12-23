@@ -284,6 +284,13 @@ var exprSwitchInventory = map[string]walkerRole{
 	// innerJoinPushTarget above. Fail-open is a DECLINE here: ok=false
 	// keeps the legacy copy-pass verdict and consults no delay proof.
 	"outerjoin_delay.go:qualSrcRelSet": nonRecursiveClassifier,
+	// Partition pruning (P17-4) looks at the node on top; what is not named matches
+	// no key. pruneArgClass is the callback of a walkExprRefs driver.
+	"partprune.go:(pruneGen).matchClause":  nonRecursiveClassifier,
+	"partprune.go:(pruneGen).stripRelabel": nonRecursiveClassifier,
+	"partprune.go:negatedClause":           nonRecursiveClassifier,
+	"partprune.go:pruneArgClass":           nonRecursiveClassifier,
+	"partprune.go:pruneArgType":            nonRecursiveClassifier,
 	// `mhj_input_rewrite.go` was renamed `scan_input_rewrite.go` by M0127-P6.2,
 	// which deleted its MultiHashJoin half: `cloneExprForShift` and
 	// `pushSingleSourceFiltersIntoMHJTables` went with the node (rows deleted,
@@ -356,7 +363,6 @@ var exprSwitchInventory = map[string]walkerRole{
 	// required for correctness.
 	// Partition exclusion: AND, OR, IN and comparisons of the key with a
 	// constant. Any other type excludes nothing.
-	"foreigntree.go:keyExcluded":                 nonRecursiveClassifier,
 	// The operand types of one node; the walk is resolveExpr's, and any other
 	// type leaves a parameter without a type.
 	"paramdeduce.go:deduceNode": nonRecursiveClassifier,

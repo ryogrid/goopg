@@ -234,23 +234,28 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
 
 ### Change
 
-- **Steps** in `internal/partition/prune.go`: `GenSteps(key, clauses, target)`, `Match(ctx, steps) Bitset`, both a direct port, with the three
+- **Steps** in `internal/partition/prune.go`: `StepList` makes them from comparisons and `Desc.Matching` evaluates them, with the three
   targets (planner, initial, exec) and the flags `contradictory`, `has_mutable_op`, `has_mutable_arg`, `has_exec_param`. The clauses are
-  `optimizer.Expr`, so the matcher of clauses is in `optimizer/partprune.go` and only the steps and `Match` are in the package.
-- **Constants.** The planner needs values of the key type. `partkey_datum_from_expr` corresponds to a hook `optimizer.EvalPartitionConst(expr, type)
-  (partition.Value, ok)`, set by the executor, which evaluates immutable expressions only. An error in it means "no pruning
+  `optimizer.Expr`, so the matcher of clauses is in `optimizer/partprune.go`.
+- **Not ported** are two defects of PostgreSQL 18.3 that lose rows of a default partition. `get_matching_range_bounds` without values leaves out
+  a gap at the end of the bounds, so `a IS NOT NULL AND (a > 7 OR a > 8)` has an empty intersection; and it takes a bound like `(5, MAXVALUE)` for
+  the end of all keys, so `a = 6 AND b < 7` finds nothing. goopg scans the default partition in both cases.
+- **Constants.** The planner needs values of the key type. `partkey_datum_from_expr` corresponds to a hook `optimizer.EvalPruneArg`,
+  set by the executor; the planner calls it for immutable expressions only. An error in it means "no pruning
   by this clause" here; the error is raised when the clause runs. PostgreSQL's constant folding would have raised it earlier anyway.
 - **Comparison across types.** `a < 2.5` for int `a` is `numeric` comparison of a cast column and matches no key in PostgreSQL either.
   int2/int4/int8, date/timestamp/timestamptz and name/text are in one opfamily: use the cross-type function of the family.
   date and timestamptz compare by the session time zone, which is stable, so only run-time pruning may use it (`has_mutable_op`).
 - **Where.** goopg expands the tree while planning FROM (`planScanRangeVar`, `optimizer/planner.go:5584`), before WHERE is known, and distributes
-  the restrictions later. Prune at one function, `pruneAppendRel(so *SetOp, quals []Expr)`, called
-  (a) in the join search when the leaf gets its restrictions, before it is sized (`buildInitialRels`, `optimizer/joinsearch.go:444`, and the
-  one-relation admission in `relfromjoinlist.go`), so that rows and costs are those of the live partitions, and
-  (b) in `planWithRtableSize` next to `pushAppendRelRestrictions` (`:216`) for statements the search declines. It is idempotent.
+  the restrictions later. Prune at one function, `pruneAppendRel`, called
+  (a) in the join search when the leaf gets its restrictions, before it is sized (`joinsearchseam.go`, for a single relation too),
+  so that rows and costs are those of the live partitions, and
+  (b) in `planOnce` next to `pushAppendRelRestrictions` (`prunePlan`) for relations the search does not see.
   It includes ON conditions of the nullable side, and constants derived from equivalence classes (`r.a = s.a AND s.a = 5`).
 - **Result.** Survivors rebuild the chain with `rebuildUnionAllChain`. One survivor becomes the bare member with the alias of the parent
-  (`Seq Scan on r1 r`), none becomes `dummyRelResult`. Children are numbered among the survivors (`r_1`, `r_2`), and the size of the range table,
+  (`Seq Scan on r1 r`), none becomes `dummyRelResult`. A bare table is another kind of leaf from the start of planning (index paths, parallel scans, foreign
+  joins), so the statement is planned a second time with the partitions found (`planPruned`) if a table is left with one.
+  A partitionwise join compares the bounds before pruning and joins the partitions that are left on both sides. A table left with one partition takes part too (`singlePartScheme`), so that the other table is limited to the partner. Children are numbered among the survivors (`r_1`, `r_2`), and the size of the range table,
   on which later aliases depend, counts only them, as PostgreSQL does not open pruned children. Planning must still lock and check privileges of the parent only.
 - **Multi-level.** `newPartScheme` returns nil for a sub-partitioned table. Replace by a tree of `partition.Desc`; pruning walks it, and the append stays flat.
   One `PartitionedRelPruneInfo` per level, as `make_partitionedrel_pruneinfo`.
@@ -259,11 +264,11 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
   if all are removed, the Append has no child in EXPLAIN (checked:
   `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. The async variant computes `as_valid_asyncplans` (`classify_matching_subplans`), so that no request is sent to a removed member.
 - **UPDATE, DELETE.** `optimizer/foreigntree.go:408-571` (`partitionExcluded`, `keyExcluded`) is an own small pruning for foreign targets only.
-  Delete it and call the common function in both the local loops and `planForeignMembers`; foreign members are pruned as before, also with bounds in the old form. This keeps the rule in one place until section 6.
+  It is replaced by the common function in both the local loops, where it runs at the start of the execution, and `planForeignMembers`; with bounds in the old form foreign members are no longer pruned either. This keeps the rule in one place until section 6.
 - `enable_partition_pruning` is declared (`utils/misc/defaults.go:1560`) but read nowhere. Add it to `PlannerSettings`, to the reader
   (`postmaster/dispatch.go:1701`) and to the key of the plan cache (`:1838`). A cached generic plan prunes at run time, never by a value of a parameter.
 
-- Pruning uses a level of the tree only if its bounds are in the new form and its `Desc` is not broken (section 3): `Desc.Prunable()`, asked by planning, run time, ordered appends and partitionwise joins. In the old form all partitions of the level are members, as today. The steps use the hash function of the table, which is then always PostgreSQL's.
+- Pruning uses a level of the tree only if its bounds are in the new form and its `Desc` is not broken (section 3): `Desc.Sound()`, asked by planning, run time, ordered appends and partitionwise joins. In the old form all partitions of the level are members, as today. The steps use the hash function of the table, which is then always PostgreSQL's.
 
 Risk: a wrong step silently loses rows, and so does a right step over a misplaced row. The first is tested with `enable_partition_pruning` off and on, the second only with a data directory of the old binary, see section 11.
 

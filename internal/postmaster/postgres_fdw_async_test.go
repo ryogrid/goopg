@@ -28,13 +28,10 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a rescan replays the rows that were kept, where PostgreSQL reads them again": {
 		`INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 	},
-	"partitions are not pruned by <, neither while planning nor at the start": {
-		`\plan SELECT * FROM async_pt WHERE a < 3000`,
-		`\plan SELECT * FROM async_pt WHERE a < 2000`,
+	"partitions are not pruned at the start": {
 		`\plan EXECUTE async_pt_query (3000, 505)`,
 		`\plan EXECUTE async_pt_query (2000, 505)`,
 		`EXECUTE async_pt_query (2000, 505)`,
-		`\plan SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,
 		`SELECT * FROM local_tbl t1 LEFT JOIN (SELECT *, (SELECT count(*) FROM async_pt WHERE a < 3000) FROM async_pt WHERE a < 3000) t2 ON t1.a = t2.a`,
 	},
 	"a join has no parameterized path into an append": {

@@ -3767,6 +3767,8 @@ type SetOp struct {
 	// this appendrel to the RTID expand_partitioned_rtentry gives it, for a
 	// nested Merge Append that names it (M0148-0001c3a8c).
 	subpartRTIDs map[uint32]int32
+	// partitioned is what this chain scans if that is a partitioned table.
+	partitioned *partitionedRel
 	// SubpartitionMerge marks the Merge Append of a sub-partitioned member
 	// under its parent's ordered Append. Its RTID names the intermediate
 	// partition (apprelids), but its Sort Key deparses through its first

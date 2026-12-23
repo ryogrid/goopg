@@ -557,5 +557,5 @@ var fdwUpstreamReasons = map[string]string{
 	"cte":           "goopg shows a data-modifying WITH as a node of its own",
 	"inherit":       "goopg plans an UPDATE or DELETE of an inheritance tree for every member, and PostgreSQL one join with an Append",
 	"partitionwise": "goopg has no partitionwise join or aggregation for foreign partitions",
-	"prune":         "goopg does not exclude partitions by < and has no pruning at run time",
+	"prune":         "goopg has no pruning at run time",
 }

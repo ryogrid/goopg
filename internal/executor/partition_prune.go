@@ -1,0 +1,146 @@
+package executor
+
+import (
+	"cmp"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/partition"
+)
+
+// What the optimizer needs of the executor for partition pruning: the values
+// that the clauses compare a partition key with.
+
+func init() {
+	optimizer.PruneEnv = pruneEnv
+	optimizer.EvalPruneArg = evalPruneArg
+	optimizer.PruneArrayElements = pruneArrayElements
+}
+
+func pruneEnv(im *catalog.InMemory, s optimizer.PlannerSettings) partition.Env {
+	ctx := NewContext()
+	ctx.Catalog = im
+	ctx.GetSetting = func(name string) (string, bool) {
+		v := ""
+		switch strings.ToLower(name) {
+		case "timezone":
+			v = s.TimeZone
+		case "datestyle":
+			v = s.DateStyle
+		case "timezone_abbreviations":
+			v = s.TimezoneAbbreviations
+		}
+		return v, v != ""
+	}
+	return ctx
+}
+
+func partitionPruningOn(ctx *Context) bool {
+	if ctx.GetSetting == nil {
+		return true
+	}
+	v, ok := ctx.GetSetting("enable_partition_pruning")
+	return !ok || !strings.EqualFold(v, "off")
+}
+
+// recoverPrune turns a panic of the evaluator into an error: the clause is then
+// not used, and fails or not where the plan evaluates it.
+func recoverPrune(err *error) {
+	if r := recover(); r != nil {
+		*err = &ExecError{Code: "XX000", Message: "could not evaluate an expression for partition pruning"}
+	}
+}
+
+func evalPruneArg(env partition.Env, key *partition.Key, i int, e optimizer.Expr, from, to string) (arg partition.Arg, err error) {
+	defer recoverPrune(&err)
+	ctx := env.(*Context)
+	d, err := evalExpr(e, nil, ctx)
+	if err != nil {
+		return arg, err
+	}
+	return pruneArgOf(ctx, key, i, d, from, to)
+}
+
+// pruneArgOf makes d, of type from, what column i of the key is compared with.
+// The comparison is that of operands of the types of the key and to.
+func pruneArgOf(ctx *Context, key *partition.Key, i int, d Datum, from, to string) (partition.Arg, error) {
+	var arg partition.Arg
+	if d.IsNull() {
+		arg.Value.Kind = partition.Null
+		return arg, nil
+	}
+	typ := key.Cols[i].Type
+	var err error
+	switch {
+	case from == optimizer.UnknownTypeName && d.Kind == KindString:
+		// The type of the operator has no length or precision.
+		if isCharType(strings.ToLower(typ.Name)) && len(typ.Args) > 0 {
+			typ.Name = "bpchar"
+		}
+		typ.Args = nil
+		d, err = typedFieldInput(ctx, typ, d.StringValue(), 0)
+	case from == optimizer.UnknownTypeName:
+		if !typ.IsArray {
+			d, err = evalCast(d, strings.ToLower(typ.Name), 0, ctx)
+		}
+	case from == "bpchar" && to == "text":
+		d = NewStringDatum(strings.TrimRight(d.StringValue(), " "))
+	case from != to:
+		d, err = evalCast(d, to, 0, ctx)
+	}
+	if err != nil {
+		return arg, err
+	}
+	name := strings.ToLower(typ.Name)
+	switch {
+	case typ.IsArray || from == optimizer.UnknownTypeName:
+	case to == "timestamptz" && isPlainTimeTypeName(name):
+		arg.Value.Int = d.Int
+		arg.Compare = func(env partition.Env, bound, arg partition.Value) (int, error) {
+			b := Datum{Kind: KindTime, Int: bound.Int}
+			if name == "date" {
+				b.TimeSub = TimeSubDate
+			}
+			b, err := evalCast(b, "timestamptz", 0, env.(*Context))
+			return cmp.Compare(b.Int, arg.Int), err
+		}
+		return arg, nil
+	case (name == "timestamptz" || name == "timestamp with time zone") && to != "timestamptz":
+		if d, err = evalCast(d, "timestamptz", 0, ctx); err != nil {
+			return arg, err
+		}
+	}
+	if arg.Value, err = partitionValue(ctx, key, i, d); err != nil {
+		return arg, err
+	}
+	if kept, ok := arg.Value.V.(Datum); ok {
+		arg.Value.V = kept.MaterializeArena()
+	}
+	return arg, nil
+}
+
+func isPlainTimeTypeName(name string) bool {
+	return name == "date" || name == "timestamp" || name == "timestamp without time zone"
+}
+
+func pruneArrayElements(env partition.Env, e optimizer.Expr, elem string) (out []optimizer.Expr, err error) {
+	defer recoverPrune(&err)
+	d, err := evalExpr(e, nil, env.(*Context))
+	if err != nil || d.IsNull() {
+		return nil, err
+	}
+	a, ok := parseMDArrayText(d.StringValue(), ',')
+	if !ok {
+		return nil, &ExecError{Code: "22P02", Message: "malformed array literal: \"" + d.StringValue() + "\""}
+	}
+	out = make([]optimizer.Expr, len(a.elems))
+	for i, x := range a.elems {
+		if !x.Quoted && strings.EqualFold(x.Text, "null") {
+			out[i] = &optimizer.NullConst{}
+			continue
+		}
+		out[i] = &optimizer.CastExpr{Operand: &optimizer.StringConst{Value: x.Text}, TargetType: elem, SourceType: optimizer.UnknownTypeName}
+	}
+	return out, nil
+}

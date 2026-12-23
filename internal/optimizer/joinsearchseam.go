@@ -938,6 +938,14 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	relInfos := make([]baseRelInfo, nleaves)
 	bindings := make([]rangeBinding, nleaves)
 	copy(bindings, ctx.bindings[:nReal])
+	for i, preds := range locals.byBinding {
+		at := rangeBinding{offset: spans[i].lo}
+		local := make([]Expr, len(preds))
+		for n, p := range preds {
+			local[n] = localizeExprToLeaf(p, at)
+		}
+		scans[i] = pruneAppendRel(scans[i], local, cat, ctx.settings)
+	}
 	for i, b := range ctx.bindings[:nReal] {
 		leaves[i] = scans[i]
 		var local Expr

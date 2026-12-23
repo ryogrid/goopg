@@ -724,19 +724,18 @@ func TestCreateOperatorClassMembersPopulateAmopAmproc(t *testing.T) {
 }
 
 // TestCreateOperatorClassMemberUnresolvableBuiltinDropped documents the
-// slice-411 scope boundary: an OPERATOR entry naming a builtin operator
-// (goopg has no builtin-operator catalog — deferred, see the ledger) is
+// slice-411 scope boundary: an OPERATOR entry naming an unknown operator is
 // silently dropped rather than raising an error, matching the pre-slice-411
 // behavior for every AS-list entry. DU-002 (M0119-0004) slice 411.
 func TestCreateOperatorClassMemberUnresolvableBuiltinDropped(t *testing.T) {
 	ctx := NewContext()
 	ctx.Catalog = catalog.NewInMemory()
-	if err := runDDL(t, ctx, `CREATE OPERATOR CLASS public.op_class FOR TYPE int4 USING btree AS OPERATOR 1 =`); err != nil {
+	if err := runDDL(t, ctx, `CREATE OPERATOR CLASS public.op_class FOR TYPE int4 USING btree AS OPERATOR 1 ===`); err != nil {
 		t.Fatalf("CREATE OPERATOR CLASS: %v", err)
 	}
 	im := ctx.Catalog.(*catalog.InMemory)
 	if rows := pgAmopVirtualRows(t, im); len(rows) != 0 {
-		t.Fatalf("pg_amop VirtualRows = %v, want empty (unresolvable builtin operator)", rows)
+		t.Fatalf("pg_amop VirtualRows = %v, want empty (unknown operator)", rows)
 	}
 }
 
