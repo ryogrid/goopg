@@ -1,0 +1,228 @@
+package testport
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/goopg/goopg/internal/testutil/tapnode"
+)
+
+// joinSemanticsSetup: t0 to t4 are the tables of scripts/join-fuzz.py.
+const joinSemanticsSetup = `create table t0(a int, b int); create table t1(a int primary key, b int, c int); create table t2(a int, b int, d int not null);
+create table t3(a int not null unique, e int); create table t4(a int, b int, f int); create index on t4(a); create index on t2(b,a);
+insert into t1 values (1,1,1),(2,2,null),(3,null,2),(4,1,3),(5,null,null);
+insert into t2 values (1,1,1),(1,2,2),(2,null,3),(null,1,1),(null,null,2),(3,3,0);
+insert into t3 values (1,1),(2,null),(3,2),(6,3);
+insert into t4 values (1,null,1),(2,2,2),(2,2,2),(null,3,null),(4,1,0);
+create table l1(a int, b int); insert into l1 select i, i from generate_series(1,3) i;
+create table st(id int primary key, v int); insert into st select i, i*10 from generate_series(1,5000) i;
+create table sb(id int, v int); create index on sb(id); insert into sb select i%500, i from generate_series(1,5000) i;
+create table dd(x int, y int); insert into dd values (1,10),(1,11),(2,20);
+create table zz(x int); insert into zz values (0),(1),(2),(3);
+create table f1(id int, v int); create table f2(id int, w int); create table f3(id int, k int);
+insert into f1 values (1,1),(2,2); insert into f2 values (2,2),(3,3); insert into f3 values (3,3),(4,4);
+create table a(x int, y int); create table b(x int, z int); create table c(x int, w int);
+insert into a values (1,1),(2,2),(3,3); insert into b values (1,1),(2,2); insert into c values (1,1),(2,2),(2,3);
+create sequence sq;
+analyze t0; analyze t1; analyze t2; analyze t3; analyze t4; analyze l1; analyze st; analyze sb; analyze dd; analyze zz; analyze f1; analyze f2; analyze f3; analyze a; analyze b; analyze c;`
+
+// joinSemanticsQueries: section of docs/design/postgres-fdw/12, statement, and
+// known = true while goopg still differs under one of the settings.
+var joinSemanticsQueries = []struct {
+	section string
+	known   bool
+	sql     string
+}{
+	// Reported once, not seen any more.
+	{"1", false, "SELECT r2.b, count(*) FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a GROUP BY r2.b"},
+	{"1", false, "SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a AND EXISTS (SELECT 1 FROM t1 WHERE t1.b=t2.b))"},
+	{"1", false, "SELECT * FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a LEFT JOIN t3 r3 ON r1.b=r3.a AND r2.b=1"},
+	{"1", false, "SELECT * FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a<>r2.a"},
+	{"1", false, "SELECT * FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a<>r2.a AND r1.b<>r2.b"},
+	{"1", false, "SELECT r2, r2 IS NULL, r1 FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a"},
+	{"1", false, "SELECT r2, r2 IS NULL, r1 FROM t1 r1 FULL JOIN t2 r2 ON r1.a=r2.a"},
+	{"1", false, "SELECT r1.a, r2.d, r3.e FROM t1 r1 LEFT JOIN (t2 r2 JOIN t3 r3 ON r2.a=r3.a) ON r1.a=r2.a"},
+	{"1", false, "SELECT r1.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a WHERE r2.a IS NULL"},
+	{"1", false, "SELECT r1.*, r2.d FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a WHERE r2.b IS NULL"},
+	{"1", false, "SELECT r1.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a AND r1.b=r2.b WHERE r2.d IS NULL"},
+	{"1", false, "SELECT r1.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a OR r1.b=r2.b WHERE r2.d IS NULL"},
+	{"1", false, "SELECT r1.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.b IS NOT DISTINCT FROM r2.b WHERE r2.d IS NULL"},
+	{"1", false, "SELECT r1.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a LEFT JOIN t3 r3 ON r3.a=r2.a WHERE r3.a IS NULL"},
+	{"1", false, "SELECT r2.* FROM t1 r1 RIGHT JOIN t2 r2 ON r1.a=r2.a WHERE r1.a IS NULL"},
+	{"1", false, "SELECT * FROM t1 r1 FULL JOIN t2 r2 ON r1.a=r2.a WHERE r1.a IS NULL"},
+	{"1", false, "SELECT r1.* FROM t1 r1 LEFT JOIN (SELECT a, 1 AS k FROM t2) r2 ON r1.a=r2.a WHERE r2.k IS NULL"},
+
+	// The parameter of a nested loop and a column of the outer query.
+	{"2.0", true, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a+o.a WHERE i.b<=o.b) FROM l1 o"},
+	{"2.0", true, "SELECT o.a FROM l1 o WHERE EXISTS (SELECT 1 FROM l1 i JOIN st s ON s.id=i.a+o.a WHERE s.v=(i.a+o.a)*10 AND i.b<>o.b)"},
+	{"2.0", true, "SELECT o.a, (SELECT sum(s.v) FROM l1 i LEFT JOIN st s ON s.id=i.a+o.a WHERE i.b<=o.b) FROM l1 o"},
+	{"2.0", true, "SELECT o.a, x.* FROM l1 o, LATERAL (SELECT i.a AS i, s.v FROM l1 i JOIN st s ON s.id=i.a+o.a OFFSET 0) x"},
+	{"2.0", true, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a+o.a) FROM l1 o"},
+	{"2.0", true, "SELECT o.a, (SELECT sum((SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a+o.a WHERE i.b<=m.b)) FROM l1 m) FROM l1 o"},
+	{"2.0", true, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a AND s.v>o.b*10) FROM l1 o"},
+	{"2.0", false, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a AND s.v>(SELECT max(z.x)*o.b FROM zz z WHERE z.x<=o.a)) FROM l1 o"},
+	{"2.0", false, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a AND s.v>(SELECT max(z.x)*5 FROM zz z WHERE z.x<=s.id)*o.a) FROM l1 o"},
+	{"2.0", true, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN sb s ON s.id=i.a+o.a WHERE i.b<=o.b) FROM l1 o"},
+	{"2.0", true, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN sb s ON s.id=i.a AND s.v>o.b*700) FROM l1 o"},
+	{"2.0", false, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN (sb s JOIN zz z ON z.x=s.v%4) ON s.id=i.a+o.a WHERE i.b<=o.b) FROM l1 o"},
+	{"2.0", true, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN (SELECT * FROM st UNION ALL SELECT * FROM sb) s ON s.id=i.a+o.a WHERE i.b<=o.b) FROM l1 o"},
+	{"2.0", false, "SELECT o.a, (SELECT sum(s.v) FROM l1 i JOIN st s ON s.id=i.a AND i.a<>o.a JOIN sb t ON t.id=s.id+o.a) FROM l1 o"},
+
+	// Outer references of a sublink are columns of the clause.
+	{"2.1", true, "SELECT r1.*, r2.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.b=r2.a AND (SELECT count(*) FROM t2 r3 WHERE r3.d<r2.d) <> r1.b"},
+	{"2.1", true, "SELECT r1.*, r2.* FROM t1 r1 LEFT JOIN t2 r2 ON r1.b=r2.a AND (SELECT r2.d) + r1.b = 3"},
+	{"2.1", true, "SELECT 3 FROM t3 r1 LEFT JOIN t1 r3 ON r1.a<>r3.a WHERE r1.e=(SELECT count(*) FROM t4 r5 WHERE 1<>r3.c)"},
+	{"2.1", true, "SELECT 1 FROM t2 r1 LEFT JOIN t3 r2 ON r1.a < ANY (SELECT 1 FROM t1 r6 JOIN t3 r7 ON true WHERE r7.a=r2.e)"},
+
+	// References below nodes that walkExprTree did not visit.
+	{"2.2", true, "SELECT 1 FROM t1 r1 WHERE EXISTS (SELECT 1 FROM t4 r5 LEFT JOIN t4 r6 ON r5.a=r6.f WHERE r6.f=r1.b AND 1 IS DISTINCT FROM r1.a)"},
+	{"2.2", true, "SELECT 1 FROM t3 r1 JOIN t1 r5 ON true WHERE (SELECT 1 FROM t3 r7 WHERE 1=r1.e ORDER BY 1 LIMIT 1) IS DISTINCT FROM r5.b"},
+	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE (r2.a=r1.a) IS NOT TRUE) FROM t1 r1"},
+	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE (r1.a::text COLLATE \"C\")='1') FROM t1 r1"},
+	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE r2.a IN (r1.a, r1.b)) FROM t1 r1"},
+	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE 'a_1' LIKE 'a#_1' ESCAPE (CASE WHEN r1.a=1 THEN '#' ELSE '!' END)) FROM t1 r1"},
+
+	// NULL elements of ANY and ALL.
+	{"2.3", true, "SELECT 1 <> ALL (ARRAY[2,NULL]), 1 < ALL (ARRAY[2,NULL]), 3 < ANY (ARRAY[2,NULL]), 1 = ANY (ARRAY[2,NULL]), 2 <> ANY (ARRAY[2,NULL]), 1 = ALL (ARRAY[1,NULL])"},
+	{"2.3", false, "SELECT 3 < ALL (ARRAY[2,NULL]), 1 < ANY (ARRAY[2,NULL]), 2 <> ALL (ARRAY[2,NULL]), 1 = ALL (ARRAY[2,NULL]), 1 <> ANY (ARRAY[2,NULL])"},
+	{"2.3", true, "SELECT 1 <> ALL (SELECT e+1 FROM t3), 0 < ALL (SELECT e FROM t3), 3 < ANY (SELECT e FROM t3), 9 = ANY (SELECT e FROM t3), 9 NOT IN (SELECT e FROM t3)"},
+	{"2.3", true, "SELECT NULL::int <> ALL (SELECT a FROM t0), NULL::int < ANY (SELECT a FROM t0), NULL::int < ALL (SELECT a FROM t1), NULL::int < ANY (SELECT a FROM t1), NULL::int < ALL ('{}'::int[]), 1 < ANY (NULL::int[])"},
+	{"2.3", true, "SELECT 1 FROM t1 r1 JOIN t2 r2 ON true WHERE NOT r2.d < ANY (SELECT r5.f FROM t4 r5)"},
+	{"2.3", true, "SELECT a FROM t1 r1 WHERE r1.b <> ALL (SELECT f FROM t4 r5 WHERE r5.a=r1.a OR r5.a IS NULL)"},
+
+	// Clauses at the wrong side of an outer join.
+	{"2.4", true, "SELECT * FROM t1 r1 LEFT JOIN t4 r2 ON (1=r1.b OR (1<>r1.c AND r2.a=1))"},
+	{"2.4", false, "SELECT * FROM t1 r1 RIGHT JOIN t4 r2 ON (1=r2.b OR (1<>r2.f AND r1.a=1))"},
+	{"2.4", true, "SELECT r1.a, r2.a, r3.a FROM t1 r1 JOIN t2 r3 ON r1.a=r3.a LEFT JOIN t4 r2 ON (r1.b=1 AND r2.b=2) OR (r1.b=2 AND r2.b=1)"},
+	{"2.4", true, "SELECT 1 FROM t1 r1 LEFT JOIN t1 r2 ON r1.a=r2.b WHERE r2.a = ANY (SELECT 2 FROM t3 r3 WHERE r3.e=r1.b)"},
+	{"2.4", true, "SELECT 1 FROM t4 r1 LEFT JOIN t3 r2 ON r1.b<>1 WHERE EXISTS (SELECT 1 FROM t3 r13 WHERE r13.a=r1.f AND r13.e=r2.a)"},
+	{"2.4", true, "SELECT r6.a FROM t1 r1 JOIN t3 r2 ON false RIGHT JOIN t3 r6 ON r2.a=r6.a"},
+
+	{"2.5", true, "SELECT r1.a, r3.a FROM t3 r1 JOIN t3 r2 ON r1.a=r2.a FULL JOIN t4 r3 ON r1.e=r3.a"},
+
+	// RIGHT JOIN first in a chain.
+	{"2.6", true, "SELECT id FROM f1 RIGHT JOIN f2 USING (id) LEFT JOIN f3 USING (id) WHERE id=3"},
+	{"2.6", true, "SELECT 1 FROM t4 r1 RIGHT JOIN t1 r2 ON true LEFT JOIN t0 r3 ON r1.a<r3.b WHERE r1.a<>1"},
+	{"2.6", true, "SELECT * FROM f1 RIGHT JOIN f2 USING (id) JOIN f3 USING (id)"},
+	{"2.6", false, "SELECT r1.*, r2.*, r3.* FROM t4 r1 RIGHT JOIN t1 r2 ON r1.a=r2.a JOIN t3 r3 ON r3.a=r1.b"},
+
+	// A volatile clause is evaluated once for each pair, never as a key.
+	{"2.7", true, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x JOIN l1 y ON x.a = y.a + nextval('sq')*0; SELECT last_value FROM sq"},
+
+	// ANY sublinks.
+	{"2.8", true, "SELECT r1.a FROM t4 r1 WHERE 1 IN (SELECT coalesce(1, 1) FROM t2 r2 WHERE r2.d < r1.a)"},
+	{"2.8", true, "SELECT r2.a FROM t2 r2 WHERE 1 IN (SELECT 1 FROM t2 r4 JOIN t1 r5 ON r4.b=r5.b WHERE r4.d <= r2.d)"},
+	{"2.8", true, "SELECT count(*) FROM t2 r2 WHERE 1 IN (SELECT 1 FROM (SELECT r5.b AS q FROM t1 r5) r4 WHERE r2.b=coalesce(r4.q, 1))"},
+	{"2.8", false, "SELECT r1.a FROM t1 r1 WHERE r1.a IN (SELECT r2.a FROM t2 r2 LEFT JOIN t3 r3 ON r2.a=r3.a WHERE r3.e=r1.b)"},
+	{"2.8", false, "SELECT r1.a FROM t1 r1 WHERE r1.a NOT IN (SELECT r2.d FROM t2 r2 LEFT JOIN t3 r3 ON r2.a=r3.a WHERE r3.e=r1.b)"},
+
+	// Panics while planning.
+	{"2.9", true, "SELECT 1, k FROM (SELECT 3 AS p, 1 AS q, 1 AS k FROM (SELECT 1 AS p, r10.b AS k FROM t4 r9 JOIN t4 r10 ON r9.f<>r10.a) r8) r7 WHERE EXISTS (SELECT 1 FROM t1 r14 WHERE r14.a=r7.k)"},
+	{"2.9", true, "SELECT 1, count(*) FROM t0 r1 LEFT JOIN (SELECT 1 AS p, r3.a AS k FROM t3 r3 WHERE 1 IN (SELECT 1 FROM t4 r4 JOIN t2 r5 ON r4.b=r5.a WHERE r4.a<r3.a)) r2 ON r1.b<r2.p GROUP BY 1"},
+	{"2.9", true, "SELECT count(*) FROM t2 r1, LATERAL (SELECT 1 FROM (SELECT 1 AS p, 1 AS q, coalesce(r5.b, 5) AS k FROM t1 r5 WHERE 1 = ANY (SELECT 1 FROM t1 r6 JOIN t0 r7 ON r6.a=r7.a WHERE r6.a<r5.b)) r4) r2"},
+
+	// The value map of a scalar sublink.
+	{"2.10", true, "SELECT o.a, (SELECT o.b FROM l1 m WHERE m.a=o.a) FROM l1 o"},
+	{"2.10", true, "SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a) FROM l1 o"},
+	{"2.10", false, "SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a) FROM l1 o WHERE o.a>1"},
+	{"2.10", true, "SELECT o.a, (SELECT 10/m.x FROM zz m WHERE m.x=o.a) FROM l1 o"},
+	{"2.10", false, "SELECT o.a, (SELECT m.y+o.b FROM dd m WHERE m.x=o.a AND m.y>10) FROM l1 o"},
+
+	// Joins in parentheses on the right.
+	{"3", true, "SELECT b.x FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=b.x"},
+	{"3", true, "SELECT a.x, b.*, c.* FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=c.x"},
+	{"3", true, "SELECT r2.b FROM t2 r1 JOIN (t2 r2 JOIN t3 r3 ON true) ON true WHERE r2.b<3"},
+	{"3", true, "SELECT r1.a FROM t4 r1 WHERE EXISTS (SELECT 1 FROM t4 r2 RIGHT JOIN (t3 r3 JOIN t3 r4 ON r3.e=r4.e AND r3.a<r1.b) ON r2.a<r4.e)"},
+	{"3", true, "SELECT x, u.x FROM b JOIN c USING (x) AS u"},
+
+	// System columns of a missing row.
+	{"4", true, "SELECT a.x, b.tableoid::regclass FROM a LEFT JOIN b ON false"},
+	{"4", true, "SELECT a.x, b.tableoid::regclass, a.tableoid::regclass FROM a LEFT JOIN b ON a.x=b.x"},
+	{"4", true, "SELECT a.tableoid::regclass, c.tableoid::regclass, c.w FROM (SELECT * FROM a WHERE x>2) q RIGHT JOIN c ON q.x=c.x LEFT JOIN a ON a.x=c.w+1"},
+	{"4", true, "SELECT f1.tableoid::regclass, f2.tableoid::regclass FROM f1 FULL JOIN f2 ON f1.id=f2.id"},
+	{"4", true, "SELECT a.x FROM a LEFT JOIN b ON a.x=b.x WHERE b.tableoid IS NULL"},
+	{"4", true, "SELECT count(b.tableoid), count(*) FROM a LEFT JOIN b ON a.x=b.x"},
+	{"4", true, "SELECT b.tableoid::regclass, count(*) FROM a LEFT JOIN b ON a.x=b.x GROUP BY b.tableoid"},
+	{"4", true, "SELECT f1.id, f2.tableoid::regclass, f3.tableoid::regclass FROM f1 LEFT JOIN (f2 JOIN f3 ON f2.id=f3.id) ON f1.id=f2.id"},
+	{"4", true, "SELECT f1.id, (SELECT f2.tableoid::regclass) FROM f1 LEFT JOIN f2 ON f1.id=f2.id"},
+	{"4", false, "SELECT f1.id, q.t::regclass FROM f1 LEFT JOIN (SELECT id, tableoid AS t FROM f2) q ON f1.id=q.id"},
+
+	// The level of an aggregate.
+	{"5", true, "SELECT (SELECT sum(a.x) FROM b) FROM a"},
+	{"5", true, "SELECT (SELECT sum(a.x) FROM b WHERE false) FROM a"},
+	{"5", true, "SELECT (SELECT (SELECT count(a.x))) FROM a"},
+	{"5", true, "SELECT (SELECT (SELECT count(b.x) FROM c) FROM b LIMIT 1) FROM a"},
+	{"5", true, "SELECT x, (SELECT max(a.y) FROM b WHERE b.x=a.x) FROM a GROUP BY x"},
+}
+
+// joinSemanticsSettings: where a wrong level or key shows depends on the join
+// that the costs choose.
+var joinSemanticsSettings = []string{
+	"",
+	"set enable_hashjoin=off;",
+	"set enable_mergejoin=off;",
+	"set enable_nestloop=off;",
+	"set enable_hashjoin=off; set enable_mergejoin=off;",
+	"set enable_hashjoin=off; set enable_mergejoin=off; set enable_bitmapscan=off;",
+	"set enable_hashjoin=off; set enable_mergejoin=off; set enable_indexscan=off; set enable_memoize=off;",
+}
+
+var joinSemanticsState = regexp.MustCompile(`(?m)ERROR:\s+(\w{5}):`)
+
+// joinSemanticsAnswer is the sorted rows, or the SQLSTATE.
+func joinSemanticsAnswer(n *tapnode.Node, sql string) string {
+	out, stderr, rc := n.PSQLExit("postgres", "\\set VERBOSITY verbose\n\\pset null ~\n"+sql)
+	if rc != 0 {
+		if m := joinSemanticsState.FindStringSubmatch(stderr); m != nil {
+			return "ERROR " + m[1]
+		}
+		return "ERROR " + stderr
+	}
+	rows := strings.Split(out, "\n")
+	slices.Sort(rows)
+	return strings.Join(rows, "\n")
+}
+
+// TestPort_JoinSemantics: joins, sublinks and aggregate levels give the rows (or
+// the SQLSTATE) of PostgreSQL 18.3 whatever join method is chosen. An entry
+// marked known must still differ, so that the mark goes with the defect.
+func TestPort_JoinSemantics(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping server test in short mode")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	pg, g := tapnode.NewPG(t, repo, "pg"), tapnode.NewGoopg(t, repo, "goopg")
+	for _, n := range []*tapnode.Node{pg, g} {
+		n.Start()
+		n.SafePSQL("postgres", joinSemanticsSetup)
+	}
+	for _, q := range joinSemanticsQueries {
+		want := joinSemanticsAnswer(pg, q.sql)
+		differs := false
+		for _, set := range joinSemanticsSettings {
+			got := joinSemanticsAnswer(g, set+q.sql)
+			if got == want {
+				continue
+			}
+			differs = true
+			if !q.known {
+				t.Errorf("§%s %s%s\ngoopg:\n%s\nPG 18.3:\n%s", q.section, set, q.sql, got, want)
+				break
+			}
+		}
+		if q.known && !differs {
+			t.Errorf("§%s %s\nis equal to PostgreSQL now: remove its known mark", q.section, q.sql)
+		}
+	}
+	// The name of a relation in another database.
+	for _, n := range []*tapnode.Node{pg, g} {
+		n.SafePSQL("postgres", "create database db2")
+		n.SafePSQL("db2", "create table zz2 (a int); insert into zz2 values (1)")
+		if got := n.SafePSQL("db2", "select 'zz2'::regclass::oid::regclass, tableoid::regclass, (select oid::regclass from pg_class where relname='zz2') from zz2"); got != "zz2|zz2|zz2" {
+			t.Errorf("regclass in a second database: %s", got)
+		}
+	}
+}

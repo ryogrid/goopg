@@ -373,7 +373,8 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 
 ## 10. Tests
 
-- `internal/testport/join_semantics_test.go` (P16-1): the queries of §1 to §5 with rows recorded from PostgreSQL 18.3, on local tables. Queries that depend on the plan run under each of `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop` off.
+- `internal/testport/join_semantics_test.go` (P16-1): the queries of §1 to §5 on local tables, compared with a PostgreSQL 18.3 that the test starts. Every query runs under seven settings of `enable_*`.
+  An entry marked `known` still differs under one of them; the test fails when it no longer does, so the mark goes with the defect. The present list has 59 marks.
 - §2.0 and §2.10 with their tables, each query also under `enable_hashjoin` and `enable_mergejoin` off, and with `enable_bitmapscan` off.
 - The generator as a tool, `scripts/join-fuzz.py`, as described below. Not in a gate, since it needs a PostgreSQL. Each task of §2 and §3 runs seeds 1 to 6 with and without the large table before and after, and records the counts. The goal after P16-7 is zero of 20,000.
 - Every task that touches the planner: `scripts/tpch-spotcheck.sh`, the TPC-DS SF0.25 gate, TPC plan captures. Row counts alone do not show a plan change.
@@ -381,7 +382,7 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 
 ### The generator
 
-About 230 lines of Python, no library; one persistent `psql -X -q -At` per server with `VERBOSITY=verbose` and `statement_timeout` 5 s. A query ends with `\echo` of a counter; end of file means a lost connection, and the session is opened again, with a pause and a limit.
+`scripts/join-fuzz.py [--setup] GOOPG_PORT PG_PORT`, Python without libraries; one persistent `psql -X -q -At` per server with `VERBOSITY=verbose` and `statement_timeout` 5 s (1 s for PostgreSQL, whose slow queries are discarded). A query ends with `\echo` of a counter; end of file means a lost connection, and the session is opened again, with a pause and a limit.
 PostgreSQL can be lost too: the oracle is an assertion build and aborted three times (two assertions, `execUtils.c:648` and `pathkeys.c:1268`), each time on LATERAL over a UNION ALL. Discard such a query and wait for the recovery, or use `NO=union`.
 
 - **Tables**, analyzed, all but t0 and t5 with 4 to 6 rows and NULLs: `t0(a,b)` empty; `t1(a primary key, b, c)`; `t2(a, b, d not null)`, index (b,a); `t3(a unique not null, e)`; `t4(a, b, f)`, index (a). With `BIG=1` also
@@ -393,7 +394,7 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
   - Conditions: comparisons, IS NULL, IS DISTINCT FROM, AND, OR, NOT, EXISTS, IN, NOT IN, ANY, ALL; in sublinks half of the WHERE conditions compare with an outer column.
 - **Verdict**: PostgreSQL first. An error there other than 21000 discards the query. Then sorted rows are compared; two errors are equal if the SQLSTATE is. Classes: `W` other rows, `M` missing error, `E` plus the message with numbers and names masked.
 - **Shrinking**: replace nodes by their alternatives as long as the class stays the same, at most 400 attempts, for the first K queries of a class.
-- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct). Output: number of queries, queries per class, shortest examples.
+- **Environment**: `SEED`, `T` (seconds) or `N` (number of queries), `K`, `LOG` (file for all differing queries), `BIG`, `SET` (settings for goopg, separated by `;`), `NO` (parts to leave out: outeragg, sublink, outeron, subq, group, union, full, lateral, distinct). Output: number of queries, sums by kind (other rows, XX000, lost connections, other errors, missing errors, timeouts), queries per class, shortest examples.
 - **Comparing two builds**: same seed with `N` and `K=0`, then `diff` of the two `LOG` files. A run limited by time does not compare the same queries.
 
 ## Tasks
