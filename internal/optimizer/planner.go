@@ -5542,6 +5542,15 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// Materialized views that have been populated are stored as heap data —
 	// do NOT replan their SELECT body (treat them as regular heap tables).
 	// Unpopulated matviews (WITH NO DATA) return 0 rows (also heap, just empty).
+	if tbl.UnreadableRule != "" && !tbl.IsMatView {
+		return nil, rangeBinding{}, &PlanError{
+			Pos:     rv.Pos(),
+			Code:    "0A000",
+			Message: fmt.Sprintf("the query of view %q, which a PostgreSQL server stored, cannot be read", tbl.Name),
+			Detail:  tbl.UnreadableRule,
+			Hint:    "Create the view again.",
+		}
+	}
 	if tbl.View != nil && !tbl.IsMatView {
 		// Cycle guard: prevent infinite recursion on circular view definitions.
 		depth := viewPlanDepth.Add(1)

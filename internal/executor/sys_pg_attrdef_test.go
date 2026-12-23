@@ -95,7 +95,7 @@ func TestCanonicalAttrdefText(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := canonicalAttrdefText(tc.col)
+			got := canonicalAttrdefText(NewContext(), &catalog.Table{}, tc.col)
 			if got == "" {
 				t.Fatalf("canonicalAttrdefText returned empty")
 			}
@@ -114,7 +114,7 @@ func TestCanonicalAttrdefText(t *testing.T) {
 
 // TestCanonicalAttrdefTextNilDefault guards the nil-DefaultExpr fast path.
 func TestCanonicalAttrdefTextNilDefault(t *testing.T) {
-	if got := canonicalAttrdefText(catalog.Column{Type: catalog.Type{Name: "int4"}}); got != "" {
+	if got := canonicalAttrdefText(NewContext(), &catalog.Table{}, catalog.Column{Type: catalog.Type{Name: "int4"}}); got != "" {
 		t.Fatalf("nil DefaultExpr = %q, want empty", got)
 	}
 }

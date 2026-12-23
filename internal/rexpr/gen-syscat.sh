@@ -4,7 +4,7 @@
 # PostgreSQL 18.3:
 #
 #   scripts/pgfdw-oracle.sh start syscat 5599
-#   internal/contrib/postgresfdw/rexpr/gen-syscat.sh -h 127.0.0.1 -p 5599 -U postgres
+#   internal/rexpr/gen-syscat.sh -h 127.0.0.1 -p 5599 -U postgres
 #   scripts/pgfdw-oracle.sh destroy syscat
 #
 # The arguments are passed to psql. The first column is the row kind; see

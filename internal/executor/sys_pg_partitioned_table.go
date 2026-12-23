@@ -101,20 +101,29 @@ func partitionedTableRowOf(im *catalog.InMemory, tbl *catalog.Table) partitioned
 	// for every table before.
 	r.exprsIsSet = true
 	if complete {
-		rel := &nodes.RelationInfo{Relid: tbl.OID, Relname: tbl.Name, Relkind: 'p'}
-		for _, col := range tbl.Columns {
-			if oid, typmod, coll, ok := viewColumnCanonicalType(im, tbl, col); ok && !col.Dropped && (coll == 0 || coll == nodes.DefaultCollationOid) {
-				// The nodes of functions and operators get the default collation.
-				rel.Columns = append(rel.Columns, nodes.ColumnInfo{Name: col.Name, Attno: int32(col.Ordinal + 1), TypeOID: oid, Typmod: typmod, Collation: coll})
-			}
-		}
 		var ok bool
-		if r.exprs, ok = nodes.EncodeKeyExprs(exprs, rel, attributeNames(tbl)); ok {
+		if r.exprs, ok = nodes.EncodeKeyExprs(exprs, relationOfNodes(im, tbl), attributeNames(tbl)); ok {
 			return r
 		}
 	}
 	r.exprs = PartitionKeyDef(tbl)
 	return r
+}
+
+// relationOfNodes is tbl for the writer of expression nodes, with the columns
+// that it can write.
+func relationOfNodes(im *catalog.InMemory, tbl *catalog.Table) *nodes.RelationInfo {
+	rel := &nodes.RelationInfo{Relid: tbl.OID, Relname: tbl.Name, Relkind: 'r'}
+	if tbl.PartitionMethod != "" {
+		rel.Relkind = 'p'
+	}
+	for _, col := range tbl.Columns {
+		if oid, typmod, coll, ok := viewColumnCanonicalType(im, tbl, col); ok && !col.Dropped && (coll == 0 || coll == nodes.DefaultCollationOid) {
+			// The nodes of functions and operators get the default collation.
+			rel.Columns = append(rel.Columns, nodes.ColumnInfo{Name: col.Name, Attno: int32(col.Ordinal + 1), TypeOID: oid, Typmod: typmod, Collation: coll})
+		}
+	}
+	return rel
 }
 
 // attributeNames are tbl's column names by attribute number.

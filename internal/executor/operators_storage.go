@@ -3483,6 +3483,9 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 // partitioned table (leaf's parent IS the named target) has no intermediates, so
 // this is a no-op there. M0118-0008 (design 0118-0079).
 func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
+	if err := checkForeignDroppedColumn(leaf); err != nil {
+		return err
+	}
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok || named == nil || leaf == nil || leaf.PartitionParentOID == 0 {
 		return nil

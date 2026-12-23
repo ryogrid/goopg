@@ -527,7 +527,7 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		if err := o.rewriteTableIndexRows(tbl); err != nil {
 			return err
 		}
-		return resyncTableClassHeapRowForIndexSet(ctx, tbl)
+		return rewriteTableCatalogRows(ctx, tbl)
 	}
 
 	w, err := beginTableRewrite(ctx, tbl)
@@ -588,6 +588,9 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		return err
 	}
 	if err := o.rebuildAfterRewrite(tbl, rows); err != nil {
+		return err
+	}
+	if err := rewriteTableCatalogRows(ctx, tbl); err != nil {
 		return err
 	}
 	if err := o.rewriteTableIndexRows(tbl); err != nil {

@@ -4,10 +4,10 @@ import (
 	"math"
 	"slices"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the parts of postgres_fdw.c that push joins down.

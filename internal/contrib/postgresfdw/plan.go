@@ -6,11 +6,11 @@ import (
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/fdw"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the planning part of postgres_fdw.c. This file has base relations and

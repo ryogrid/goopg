@@ -304,6 +304,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 // could be mid-read of the very pages TruncateRelation is about to discard —
 // while the rebuild is in flight.
 func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
+	if err := checkForeignDroppedColumn(idx.Table); err != nil {
+		return err
+	}
 	if idx == nil || idx.Method != "btree" || idx.Table == nil {
 		return nil
 	}
@@ -512,6 +515,9 @@ func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
 // flight is not guaranteed to appear in the rebuilt index (M0122-0007,
 // design 0122-0007-reindex-physical-rebuild "Deferral").
 func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error {
+	if err := checkForeignDroppedColumn(idx.Table); err != nil {
+		return err
+	}
 	if idx == nil || idx.Table == nil || idx.Method != "btree" {
 		// Non-btree access method: catalog-only, matches the pre-existing no-op.
 		return nil

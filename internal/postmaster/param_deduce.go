@@ -7,10 +7,10 @@ import (
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // A parameter whose type the Parse message leaves open gets the type of its

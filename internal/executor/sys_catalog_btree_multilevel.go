@@ -102,7 +102,7 @@ func descendSysBtreeToLeaf(ctx *Context, rel storage.RelFileNode, rootBlk uint32
 		// high key (P_HIKEY). Subsequent slots hold real (key, child)
 		// pairs; pick the last slot whose key is ≤ newKey.
 		first := firstDataSlot(page)
-		raw1, err := storage.PageGetItemRawNoCopy(page, first)
+		raw1, err := storage.PageGetItemRawAllowDeadNoCopy(page, first)
 		if err != nil {
 			slot.Unlock()
 			ctx.Pool.Unpin(slot)
@@ -110,7 +110,7 @@ func descendSysBtreeToLeaf(ctx *Context, rel storage.RelFileNode, rootBlk uint32
 		}
 		next := decodeChildFromTID(raw1)
 		for i := first + 1; i <= uint16(count); i++ {
-			raw, err := storage.PageGetItemRawNoCopy(page, i)
+			raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, i)
 			if err != nil {
 				slot.Unlock()
 				ctx.Pool.Unpin(slot)
@@ -151,7 +151,7 @@ func collectAllLeafTuples(ctx *Context, rel storage.RelFileNode, rootBlk uint32,
 		// The leftmost page of a level is not rightmost once the level
 		// has siblings: its slot 1 is then the high key.
 		first := firstDataSlot(page)
-		raw, err := storage.PageGetItemRawNoCopy(page, first)
+		raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, first)
 		if err != nil {
 			slot.Unlock()
 			ctx.Pool.Unpin(slot)
@@ -182,7 +182,7 @@ func collectAllLeafTuples(ctx *Context, rel storage.RelFileNode, rootBlk uint32,
 			startSlot = 2 // skip P_HIKEY
 		}
 		for i := startSlot; i <= uint16(count); i++ {
-			raw, err := storage.PageGetItemRawNoCopy(page, i)
+			raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, i)
 			if err != nil {
 				slot.Unlock()
 				ctx.Pool.Unpin(slot)
@@ -557,7 +557,7 @@ func insertIntoExistingLeaf(ctx *Context, indexOID uint32, rel storage.RelFileNo
 	newKey := indexTuple[sysIndexTupleHoff:]
 	insertSlot := uint16(count + 1)
 	for i := dataStart; i <= uint16(count); i++ {
-		raw, err := storage.PageGetItemRawNoCopy(page, i)
+		raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, i)
 		if err != nil {
 			slot.Unlock()
 			ctx.Pool.Unpin(slot)

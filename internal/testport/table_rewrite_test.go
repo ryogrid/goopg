@@ -62,6 +62,8 @@ func TestPort_TableRewriteCrash(t *testing.T) {
 		"savepoint": {`SAVEPOINT s`, `TRUNCATE %s`, `ROLLBACK TO s`, `ALTER TABLE %s ALTER b TYPE bigint`},
 		"dropcol":   {`ALTER TABLE %s DROP x`},
 		"dropback":  {`SAVEPOINT s`, `ALTER TABLE %s DROP x`, `ROLLBACK TO s`, `UPDATE %s SET x = 'y' WHERE a < 5`},
+		"addcol":    {`ALTER TABLE %s ADD y int GENERATED ALWAYS AS (length(x)) STORED, ADD z serial`},
+		"addback":   {`SAVEPOINT s`, `ALTER TABLE %s ADD y serial`, `ROLLBACK TO s`, `ALTER TABLE %s ADD y uuid DEFAULT gen_random_uuid()`},
 		"refill":    {`TRUNCATE %s`, `INSERT INTO %s (a, b, c) SELECT g, g, 'n' FROM generate_series(1, 20) g`},
 	}
 	for _, checkpoint := range []bool{true, false} {
@@ -95,7 +97,7 @@ func TestPort_TableRewriteCrash(t *testing.T) {
 						t.Fatal(err)
 					}
 					want[table] = rewriteState(t, c, table)
-					if strings.HasPrefix(name, "drop") && want[table] != before {
+					if (strings.HasPrefix(name, "drop") || strings.HasPrefix(name, "add")) && want[table] != before {
 						t.Errorf("%s: %s, want the other columns as they were, %s", table, want[table], before)
 					}
 				case "rollback":
