@@ -14328,6 +14328,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
+	case "goopg_partition_state", "goopg_partition_stray", "goopg_partition_convert":
+		if !PartitionMaintenance || len(x.Args) != 1 {
+			return NullDatum, partitionMaintenanceMissing(name)
+		}
+		arg, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil || arg.IsNull() {
+			return NullDatum, err
+		}
+		return evalPartitionMaintenance(ctx, name, arg)
+
 	case "pg_get_partition_constraintdef":
 		// pg_get_partition_constraintdef(relation oid) → text. M0134-0005ag.
 		// The constraint a partition has by its bound and those above it, NULL for

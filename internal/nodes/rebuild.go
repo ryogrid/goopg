@@ -321,6 +321,9 @@ func rebuildRelabelType(r *RelabelType, rec func(Node) (parser.Expr, error)) (pa
 	case 2:
 		return rec(r.Arg)
 	case 1:
+		if r.Resulttype != OidNumeric || r.Resulttypmod != -1 {
+			return nil, fmt.Errorf("pgnodes: Rebuild: unsupported RelabelType to type %d", r.Resulttype)
+		}
 		inner, err := rec(r.Arg)
 		if err != nil {
 			return nil, err

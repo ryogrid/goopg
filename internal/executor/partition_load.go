@@ -140,6 +140,7 @@ func LoadPartitionBounds(im *catalog.InMemory, timeZone string) {
 	for _, t := range tables {
 		repairRenamedColumns(im, t)
 	}
+	var old []string // the tables in the old form
 	for _, parent := range tables {
 		// The copies in tables are older than the repairs.
 		parent, ok := im.LookupTableByOID(parent.OID, catalog.NamespaceDBOid(parent.DBOid))
@@ -177,6 +178,12 @@ func LoadPartitionBounds(im *catalog.InMemory, timeZone string) {
 		if len(d.Broken) > 0 {
 			slog.Warn(brokenPartitionsMessage(d))
 		}
+		if d.OldForm {
+			old = append(old, fmt.Sprintf("\"%s\"", parent.Name))
+		}
+	}
+	if len(old) > 0 {
+		slog.Warn("the partitions of " + strings.Join(old, ", ") + " were made by an older version and are not pruned; \"goopg check-partitions --convert\" changes that")
 	}
 }
 
@@ -216,6 +223,7 @@ func repairRenamedColumns(im *catalog.InMemory, table *catalog.Table) {
 					slog.Warn(err.Error())
 					break
 				}
+				renamedChildren[child.OID] = true
 				if i < len(parts) {
 					renamePartitionKeyColumn(parent, old, name)
 				}

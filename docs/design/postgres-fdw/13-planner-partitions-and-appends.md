@@ -201,6 +201,11 @@ What the statements do:
 3. If the tree has a hash level: after 2 the constraint uses PostgreSQL's function, so about (n-1)/n of the rows of n partitions are misplaced. The same UPDATE through the root moves them, leaf by leaf, and the query must then find nothing, else the transaction is rolled back. No duplicate can arise if step 1 was clean.
    It needs room for the moved rows twice until VACUUM and writes them to the WAL.
 
+4. The names of columns that an old RENAME left unchanged in the catalog rows of partitions and child tables (loading repairs them in memory only; pg_dump reads the catalog) are written, also for plain inheritance.
+
+The command runs the server in its own process, on a socket in a private directory, with autovacuum and logical replication off, and works through SQL. What SQL has no words for are three functions that only this server has (`executor/partition_maintenance.go`): the state of a table, its rows in the heap of a parent, the conversion.
+A tree with a foreign partition below a hash level is not converted. The guide is `docs/reference/partition-upgrade.md`.
+
 A table is thus pruned exactly when its form is new; the state "rows are checked" needs no mark of its own. Without the command everything works as today, without pruning, and the start logs one WARNING with the names of the tables in the old form.
 Without a stop of the server: `CREATE TABLE new (LIKE old INCLUDING ALL) PARTITION BY …`, its partitions, `INSERT INTO new SELECT * FROM old`, rename; or dump and restore.
 The present pruning of foreign targets (`foreigntree.go`) continues for both forms: it never skips local partitions.

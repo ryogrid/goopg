@@ -62,6 +62,8 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 		{2680, []catIdxKey{{0, catKeyOid}, {2, catKeyInt4}}}, // pg_inherits_relid_seqno_index
 		{2187, []catIdxKey{{1, catKeyOid}}},                  // pg_inherits_parent_index
 	},
+	// pg_partitioned_table (3350): partrelid 0.
+	3350: {{3351, []catIdxKey{{0, catKeyOid}}}}, // pg_partitioned_table_partrelid_index
 	// pg_auth_members (1261, shared): oid 0, roleid 1, member 2, grantor 3.
 	1261: {
 		{6303, []catIdxKey{{0, catKeyOid}}},

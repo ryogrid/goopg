@@ -1,6 +1,7 @@
 package partition
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -80,6 +81,9 @@ func OwnBound(t *catalog.Table) *catalog.PartitionBound {
 func NewForm(b *catalog.PartitionBound) bool { return strings.HasPrefix(b.Text(), "{") }
 
 func describe(env Env, cat *catalog.InMemory, parent *catalog.Table, children []*catalog.Table) (*Desc, error) {
+	// The order they were loaded in is not always the same.
+	children = slices.Clone(children)
+	slices.SortFunc(children, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
 	var first [2]*catalog.Table // the first partition in the old and in the new form
 	for _, t := range children {
 		if b := OwnBound(t); b != nil {
