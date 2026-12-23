@@ -313,17 +313,19 @@ func TestDMLRequiresTablePrivilege(t *testing.T) {
 	assertDenied(t, deleteStmt(), "DELETE")
 
 	// GRANT the matching privilege one at a time: each op starts passing.
-	im.GrantTablePrivilege(tbl.OID, "alice", "INSERT")
+	grantOn(im, tbl, "alice", "INSERT")
 	assertAllowed(t, insertStmt(), "INSERT")
 	assertDenied(t, updateStmt(), "UPDATE")
-	im.GrantTablePrivilege(tbl.OID, "alice", "UPDATE")
+	grantOn(im, tbl, "alice", "UPDATE")
 	assertAllowed(t, updateStmt(), "UPDATE")
 	assertDenied(t, deleteStmt(), "DELETE")
-	im.GrantTablePrivilege(tbl.OID, "alice", "DELETE")
+	grantOn(im, tbl, "alice", "DELETE")
 	assertAllowed(t, deleteStmt(), "DELETE")
 
 	// The table owner passes without any GRANT.
 	ctx.NonSuperuserRole = "bob"
+	im.RegisterRole("bob")
+	im.ResetObjectACL(catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
 	tbl.Owner = "bob"
 	assertAllowed(t, deleteStmt(), "DELETE (owner)")
 	tbl.Owner = ""
@@ -376,11 +378,13 @@ func TestSeqScanRequiresSelectPrivilege(t *testing.T) {
 	ctx.NonSuperuserRole = "alice"
 	assertDenied(t)
 
-	im.GrantTablePrivilege(tbl.OID, "alice", "SELECT")
+	grantOn(im, tbl, "alice", "SELECT")
 	assertAllowed(t)
 
 	// The table owner passes without any GRANT.
 	ctx.NonSuperuserRole = "bob"
+	im.RegisterRole("bob")
+	im.ResetObjectACL(catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
 	tbl.Owner = "bob"
 	assertAllowed(t)
 	tbl.Owner = ""
@@ -433,6 +437,7 @@ func TestScanOperatorsUseViewOwnerPrivilegeOverride(t *testing.T) {
 	defer cleanup()
 	im := cat.(*catalog.InMemory)
 	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "items"})
+	im.RegisterRole("bob")
 	tbl.Owner = "bob"
 
 	// The querying session is "alice", who holds no grant on items at all —
@@ -475,7 +480,7 @@ func TestScanOperatorsUseViewOwnerPrivilegeOverride(t *testing.T) {
 	}
 
 	// A GRANT to the tagged role (rather than ownership) is honored too.
-	im.GrantTablePrivilege(tbl.OID, "carol", "SELECT")
+	grantOn(im, tbl, "carol", "SELECT")
 	seqOpGranted := &seqScanOp{tbl: tbl, cols: tbl.Columns, privilegeCheckRole: "carol", privilegeCheckRoleSet: true}
 	if err := seqOpGranted.Open(ctx); err != nil {
 		t.Fatalf("seqScanOp.Open: expected success via tagged-role grant, got %v", err)

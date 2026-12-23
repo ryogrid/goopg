@@ -77,17 +77,14 @@ func relationACLObject(im *catalog.InMemory, tbl *catalog.Table, relOID uint32) 
 			owner = o
 		}
 	}
-	obj := aclObject{owner: owner, letters: "arwdDxtm", defaultOwner: "arwdDxtm",
-		implied: map[uint32]string{roleReadAllData: "r", roleWriteAllData: "awd", roleMaintain: "m"}}
+	obj := storedACLObject(im, catalog.ObjectACLKey(tbl.DBOid, relOID), aclObject{owner: owner, defaultOwner: aclRelationLetters,
+		implied: map[uint32]string{roleReadAllData: "r", roleWriteAllData: "awd", roleMaintain: "m"}})
 	if tbl.IsSequence {
-		obj.aclText, obj.letters, obj.defaultOwner = im.SequenceRelaclText(relOID, tbl.Owner), "rwU", "rwU"
+		obj.defaultOwner = aclSequenceLetters
 		obj.implied = map[uint32]string{roleReadAllData: "r", roleWriteAllData: "w"}
-	} else {
-		obj.aclText = im.RelaclText(relOID, tbl.Owner)
 	}
 	if catalog.IsSystemRelation(relOID) || tbl.Virtual && (tbl.Schema == "pg_catalog" || tbl.Schema == "information_schema") {
-		// What initdb grants is not in aclText; dmlPrivilegePermittedAs has
-		// the same rules.
+		// What initdb grants is not in the store.
 		if catalog.IsSystemCatalog(tbl) {
 			obj.superuserOnly = "awdD"
 		}
@@ -180,9 +177,8 @@ func columnAttnumState(tbl *catalog.Table, col Datum) (attnum int16, exists bool
 
 // columnACLObject is pg_attribute_aclmask's view: acldefault('c') is empty
 // and the table owner holds the grant options.
-func columnACLObject(im *catalog.InMemory, tblObj aclObject, relOID uint32, attnum int16) aclObject {
-	return aclObject{owner: tblObj.owner, aclText: im.AttrACLText(relOID, attnum), letters: "arwx",
-		defaultOwner: "", defaultPublic: ""}
+func columnACLObject(im *catalog.InMemory, tblObj aclObject, tbl *catalog.Table, attnum int16) aclObject {
+	return storedACLObject(im, catalog.ColumnACLKey(tbl.DBOid, tbl.OID, attnum), aclObject{owner: tblObj.owner})
 }
 
 // evalHasColumnPrivilege is has_column_privilege's twelve overloads
@@ -226,7 +222,7 @@ func evalHasColumnPrivilege(args []Datum, ctx *Context, pos int) (Datum, error) 
 		return NullDatum, nil
 	}
 	tblObj := relationACLObject(im, tbl, relOID)
-	if attnum > 0 && aclAnyHeld(im, role, columnACLObject(im, tblObj, relOID, attnum), want) {
+	if attnum > 0 && aclAnyHeld(im, role, columnACLObject(im, tblObj, tbl, attnum), want) {
 		return NewBoolDatum(true), nil
 	}
 	return NewBoolDatum(aclAnyHeld(im, role, tblObj, want)), nil
@@ -266,7 +262,7 @@ func evalHasAnyColumnPrivilege(args []Datum, ctx *Context, pos int) (Datum, erro
 		if c.Dropped {
 			continue
 		}
-		if aclAnyHeld(im, role, columnACLObject(im, tblObj, relOID, int16(c.Ordinal+1)), want) {
+		if aclAnyHeld(im, role, columnACLObject(im, tblObj, tbl, int16(c.Ordinal+1)), want) {
 			return NewBoolDatum(true), nil
 		}
 	}
@@ -358,8 +354,7 @@ func evalHasFunctionPrivilege(args []Datum, ctx *Context, pos int) (Datum, error
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: owner, aclText: procACLText(im, procOID, im.RoleNameForOID(owner)), letters: "X",
-		defaultOwner: "X", defaultPublic: "X"}
+	obj := storedACLObject(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, procOID), aclObject{owner: owner, defaultOwner: "X", defaultPublic: "X"})
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }
 
@@ -377,12 +372,8 @@ func checkRoutineExecute(ctx *Context, r *catalog.Routine, name string) error {
 	if !ok {
 		return nil
 	}
-	owner := r.OwnerOrDefault()
-	text := im.ProcACLText(r.OID, im.RoleNameForOID(owner))
-	if text == "" {
-		return nil // acldefault: PUBLIC may execute
-	}
-	if aclAnyHeld(im, currentRoleOID(im, ctx), aclObject{owner: owner, aclText: text, letters: "X"}, []privWant{{'X', false}}) {
+	obj := storedACLObject(im, catalog.ObjectACLKey(r.DBOid, r.OID), aclObject{owner: r.OwnerOrDefault(), defaultPublic: "X"})
+	if !obj.stored || aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
 		return nil
 	}
 	kind := "function"
@@ -483,8 +474,7 @@ func evalHasTypePrivilege(args []Datum, ctx *Context, pos int) (Datum, error) {
 	if err != nil {
 		return Datum{}, err
 	}
-	obj := aclObject{owner: owner, aclText: im.TypeACLText(aclOID, im.RoleNameForOID(owner)), letters: "U",
-		defaultOwner: "U", defaultPublic: "U"}
+	obj := storedACLObject(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, aclOID), aclObject{owner: owner, defaultOwner: "U", defaultPublic: "U"})
 	return NewBoolDatum(aclAnyHeld(im, role, obj, want)), nil
 }
 

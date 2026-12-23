@@ -59,26 +59,26 @@ func TestNextvalRequiresUsageOrUpdatePrivilege(t *testing.T) {
 	}
 
 	// USAGE alone is sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "USAGE")
+	grantOn(im, tbl, "alice", "USAGE")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT nextval('seq_nextval_acl')"); err != nil {
 		t.Fatalf("nextval with USAGE: unexpected error: %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "USAGE")
+	revokeOn(im, tbl, "alice", "USAGE")
 
 	// UPDATE alone is sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "UPDATE")
+	grantOn(im, tbl, "alice", "UPDATE")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT nextval('seq_nextval_acl')"); err != nil {
 		t.Fatalf("nextval with UPDATE: unexpected error: %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "UPDATE")
+	revokeOn(im, tbl, "alice", "UPDATE")
 
 	// SELECT alone is NOT sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "SELECT")
+	grantOn(im, tbl, "alice", "SELECT")
 	_, err = runSQLCtxErr(t, ctx, "SELECT nextval('seq_nextval_acl')")
 	if err == nil || mustExecErr(t, err).Code != "42501" {
 		t.Fatalf("nextval with only SELECT: expected 42501, got %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "SELECT")
+	revokeOn(im, tbl, "alice", "SELECT")
 
 	// The sequence owner always passes without any GRANT.
 	ctx.NonSuperuserRole = "bob"
@@ -128,26 +128,26 @@ func TestCurrvalRequiresSelectOrUsagePrivilege(t *testing.T) {
 	}
 
 	// SELECT alone is sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "SELECT")
+	grantOn(im, tbl, "alice", "SELECT")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT currval('seq_currval_acl')"); err != nil {
 		t.Fatalf("currval with SELECT: unexpected error: %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "SELECT")
+	revokeOn(im, tbl, "alice", "SELECT")
 
 	// USAGE alone is sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "USAGE")
+	grantOn(im, tbl, "alice", "USAGE")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT currval('seq_currval_acl')"); err != nil {
 		t.Fatalf("currval with USAGE: unexpected error: %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "USAGE")
+	revokeOn(im, tbl, "alice", "USAGE")
 
 	// UPDATE alone is NOT sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "UPDATE")
+	grantOn(im, tbl, "alice", "UPDATE")
 	_, err = runSQLCtxErr(t, ctx, "SELECT currval('seq_currval_acl')")
 	if err == nil || mustExecErr(t, err).Code != "42501" {
 		t.Fatalf("currval with only UPDATE: expected 42501, got %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "UPDATE")
+	revokeOn(im, tbl, "alice", "UPDATE")
 
 	// The owner always passes.
 	ctx.NonSuperuserRole = "bob"
@@ -187,21 +187,21 @@ func TestSetvalRequiresUpdatePrivilege(t *testing.T) {
 	}
 
 	// SELECT/USAGE alone is NOT sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "SELECT")
-	im.GrantTablePrivilege(tbl.OID, "alice", "USAGE")
+	grantOn(im, tbl, "alice", "SELECT")
+	grantOn(im, tbl, "alice", "USAGE")
 	_, err = runSQLCtxErr(t, ctx, "SELECT setval('seq_setval_acl', 5)")
 	if err == nil || mustExecErr(t, err).Code != "42501" {
 		t.Fatalf("setval with SELECT/USAGE only: expected 42501, got %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "SELECT")
-	im.RevokeTablePrivilege(tbl.OID, "alice", "USAGE")
+	revokeOn(im, tbl, "alice", "SELECT")
+	revokeOn(im, tbl, "alice", "USAGE")
 
 	// UPDATE is sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "UPDATE")
+	grantOn(im, tbl, "alice", "UPDATE")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT setval('seq_setval_acl', 5)"); err != nil {
 		t.Fatalf("setval with UPDATE: unexpected error: %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "UPDATE")
+	revokeOn(im, tbl, "alice", "UPDATE")
 
 	// The owner always passes.
 	ctx.NonSuperuserRole = "bob"
@@ -246,26 +246,26 @@ func TestLastvalRequiresSelectOrUsagePrivilege(t *testing.T) {
 	}
 
 	// SELECT alone is sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "SELECT")
+	grantOn(im, tbl, "alice", "SELECT")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT lastval()"); err != nil {
 		t.Fatalf("lastval with SELECT: unexpected error: %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "SELECT")
+	revokeOn(im, tbl, "alice", "SELECT")
 
 	// USAGE alone is sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "USAGE")
+	grantOn(im, tbl, "alice", "USAGE")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT lastval()"); err != nil {
 		t.Fatalf("lastval with USAGE: unexpected error: %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "USAGE")
+	revokeOn(im, tbl, "alice", "USAGE")
 
 	// UPDATE alone is NOT sufficient.
-	im.GrantTablePrivilege(tbl.OID, "alice", "UPDATE")
+	grantOn(im, tbl, "alice", "UPDATE")
 	_, err = runSQLCtxErr(t, ctx, "SELECT lastval()")
 	if err == nil || mustExecErr(t, err).Code != "42501" {
 		t.Fatalf("lastval with only UPDATE: expected 42501, got %v", err)
 	}
-	im.RevokeTablePrivilege(tbl.OID, "alice", "UPDATE")
+	revokeOn(im, tbl, "alice", "UPDATE")
 
 	// The owner always passes.
 	ctx.NonSuperuserRole = "bob"
@@ -291,10 +291,7 @@ func TestLastvalRequiresSelectOrUsagePrivilege(t *testing.T) {
 // implicit-default bypass) restores only that specific right — matching the
 // REVOKE-then-selective-GRANT sub-block in
 // postgres/src/test/regress/sql/sequence.sql lines ~645-786 (role
-// regress_seq_user). The catalog-level plumbing (MaterializeOwnerACL under
-// the "postgres" owner-ACL sentinel + RevokeTablePrivilege) mirrors exactly
-// what object_acl.go's execObjectACLChange now does when the REVOKE target is
-// the object's actual owner.
+// regress_seq_user).
 func TestSequenceOwnerACLRevokedDeniesOwner(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -320,15 +317,10 @@ func TestSequenceOwnerACLRevokedDeniesOwner(t *testing.T) {
 		t.Fatalf("nextval as owner before revoke: unexpected error: %v", err)
 	}
 
-	// REVOKE ALL ON SEQUENCE seq_owner_revoked_acl FROM bob: materialize the
-	// owner's full implicit default (USAGE, SELECT, UPDATE) under the
-	// "postgres" owner-ACL sentinel key, then strip every privilege — the
-	// same sequence execObjectACLChange now performs for a REVOKE naming the
-	// actual owner (rather than the literal role "postgres").
+	// REVOKE ALL ON SEQUENCE seq_owner_revoked_acl FROM bob.
 	allSeqPrivs := []string{"USAGE", "SELECT", "UPDATE"}
-	im.MaterializeOwnerACL(tbl.OID, "postgres", allSeqPrivs)
 	for _, p := range allSeqPrivs {
-		im.RevokeTablePrivilege(tbl.OID, "postgres", p)
+		revokeOn(im, tbl, "bob", p)
 	}
 
 	// The owner is now denied every operation, exactly like a stranger role.
@@ -352,7 +344,7 @@ func TestSequenceOwnerACLRevokedDeniesOwner(t *testing.T) {
 	// still ERRORs). Since M0149-0057f a materialized owner aclitem is
 	// authoritative, so setval — which needs UPDATE — stays denied; it used
 	// to pass because any owner re-grant restored the full owner bypass.
-	im.GrantTablePrivilege(tbl.OID, "postgres", "SELECT")
+	grantOn(im, tbl, "bob", "SELECT")
 	if _, err := runSQLCtxErr(t, ctx, "SELECT currval('seq_owner_revoked_acl')"); err != nil {
 		t.Fatalf("currval as owner after selective SELECT re-grant: unexpected error: %v", err)
 	}
@@ -398,9 +390,9 @@ func TestAlterSequenceRequiresOwnership(t *testing.T) {
 		t.Fatal("sequence catalog table not found")
 	}
 	// Even a full ACL grant does not substitute for ownership.
-	im.GrantTablePrivilege(tbl.OID, "alice", "USAGE")
-	im.GrantTablePrivilege(tbl.OID, "alice", "UPDATE")
-	im.GrantTablePrivilege(tbl.OID, "alice", "SELECT")
+	grantOn(im, tbl, "alice", "USAGE")
+	grantOn(im, tbl, "alice", "UPDATE")
+	grantOn(im, tbl, "alice", "SELECT")
 
 	ctx.NonSuperuserRole = "alice"
 	err := runDDL(t, ctx, "ALTER SEQUENCE seq_alter_acl START WITH 1")

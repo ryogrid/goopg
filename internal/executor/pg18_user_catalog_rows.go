@@ -1143,7 +1143,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// read. cat==nil (unit fixtures) leaves attacl NULL. M0119-0004-ACLHEAP.
 	attaclDatum := NullDatum
 	if im, ok := underlyingInMemory(cat); ok {
-		attaclDatum = aclDatum(im, im.AttrACLText(tbl.OID, int16(col.Ordinal+1)))
+		attaclDatum = storedACLDatum(im, catalog.ColumnACLKey(tbl.DBOid, tbl.OID, int16(col.Ordinal+1)))
 	}
 	// Fast defaults (M0131-S14.2). `ALTER TABLE … ADD COLUMN … DEFAULT
 	// <const>` records the evaluated default on the column as MissingValue
@@ -3021,10 +3021,7 @@ func userRelACLDatum(cat catalog.Catalog, tbl *catalog.Table) Datum {
 	if !ok {
 		return NullDatum
 	}
-	if tbl.IsSequence {
-		return aclDatum(im, im.SequenceRelaclText(tbl.OID, tbl.Owner))
-	}
-	return aclDatum(im, im.RelaclText(tbl.OID, tbl.Owner))
+	return storedACLDatum(im, catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
 }
 
 // domainTypanalyze is the typanalyze DefineDomain copies from the base type

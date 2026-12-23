@@ -514,7 +514,7 @@ func grantObjectClass(toks []Token) (class string, allInSchema bool, n int) {
 // buildObjectACLChange parses a GRANT / REVOKE (toks: every token after the
 // keyword, no ';') on an object class grantObjectClass knows. Column
 // privileges in the list are left to buildAttrACLChange. It returns nil for
-// another class, an unparseable form, and a list of column privileges only.
+// another class and for an unparseable form.
 // M0146-0161a.
 func (p *parser) buildObjectACLChange(revoke bool, toks []Token) *ObjectACLChange {
 	index := func(from int, kw string) int {
@@ -577,7 +577,7 @@ func (p *parser) buildObjectACLChange(revoke bool, toks []Token) *ObjectACLChang
 			oc.Cascade = true
 		}
 	}
-	if len(oc.Privileges) == 0 || len(oc.Objects)+len(oc.Routines) == 0 || len(oc.Grantees) == 0 {
+	if len(oc.Privileges) == 0 && !grantHasColumnList(toks) || len(oc.Objects)+len(oc.Routines) == 0 || len(oc.Grantees) == 0 {
 		return nil
 	}
 	return oc
@@ -992,9 +992,13 @@ func buildAttrACLChange(revoke bool, toks []Token) *AttrACLChange {
 	}
 	roleStart := sepIdx + 1
 	roleEnd, withGrantOption, grantedBy := scanGrantTrailingClause(toks, roleStart)
+	privToks := toks[:onIdx]
+	if revoke && len(privToks) >= 3 && strings.EqualFold(privToks[0].Value, "grant") {
+		privToks = privToks[3:] // GRANT OPTION FOR
+	}
 	aac := &AttrACLChange{
 		Revoke:          revoke,
-		Privileges:      splitTokColumnPrivileges(toks[:onIdx]),
+		Privileges:      splitTokColumnPrivileges(privToks),
 		TableNames:      splitTokObjectNames(toks[nameStart:sepIdx]),
 		Grantees:        splitTokRoles(toks[roleStart:roleEnd]),
 		WithGrantOption: withGrantOption,

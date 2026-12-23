@@ -614,11 +614,12 @@ func maintenancePermitted(ctx *Context, tbl *catalog.Table) bool {
 	if role == "" {
 		return true // bootstrap superuser: full privileges
 	}
-	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		oid, ok := im.RoleOID(role)
-		return ok && aclAnyHeld(im, oid, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: 'm'}})
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return false
 	}
-	return ctx.Catalog.HasTablePrivilege(tbl.OID, role, "MAINTAIN")
+	oid, ok := im.RoleOID(role)
+	return ok && aclAnyHeld(im, oid, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: 'm'}})
 }
 
 // vacuumPermitted is vacuum_is_permitted_for_relation: MAINTAIN, or the

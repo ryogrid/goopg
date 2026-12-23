@@ -2490,16 +2490,13 @@ func checkRevokedFunctionExecute(ctx *Context, procOID uint32, name string) erro
 	if !ok {
 		return &ExecError{Code: "XX000", Message: name + ": catalog unavailable"}
 	}
-	obj := aclObject{owner: catalog.BootstrapSuperuserOID, aclText: procACLText(im, procOID, ""),
-		letters: "X", defaultOwner: "X"}
+	obj := storedACLObject(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, procOID), aclObject{owner: catalog.BootstrapSuperuserOID, defaultOwner: "X"})
 	if !aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{'X', false}}) {
 		return &ExecError{Code: "42501", Message: "permission denied for function " + name}
 	}
 	return nil
 }
 
-// roleOIDPgReadAllData is ROLE_PG_READ_ALL_DATA.
-const roleOIDPgReadAllData = 6181
 const roleOIDPgReadAllStats = 3375
 
 func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole string) bool {
@@ -2509,65 +2506,19 @@ func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole s
 	if checkRole == "" {
 		return true // effective role is the bootstrap superuser (e.g. a superuser-owned view)
 	}
-	if checkRole != ctx.NonSuperuserRole {
-		// A view owned by a superuser other than the bootstrap one.
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if oid, found := im.RoleOID(checkRole); found && im.IsSuperuser(oid) {
-				return true
-			}
-		}
-	}
-	if priv != "SELECT" && catalog.IsSystemCatalog(tbl) {
-		return false
-	}
-	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
-		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
-		// catalogs (pg_authid's password hashes, pg_largeobject's data,
-		// pg_statistic's sampled values, ...). Only an explicit grant, the
-		// owner (the bootstrap superuser) or pg_read_all_data
-		// (pg_class_aclmask_ext) reads them.
-		if ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv) {
-			return true
-		}
-		if im, ok := underlyingInMemory(ctx.Catalog); ok {
-			if m, ok := im.RoleOID(checkRole); ok {
-				return im.HasPrivsOfRole(m, roleOIDPgReadAllData) ||
-					statsReadableViews[tbl.Name] && im.HasPrivsOfRole(m, roleOIDPgReadAllStats)
-			}
-		}
-		return false
-	}
-	if priv == "SELECT" && tbl != nil && catalog.IsSystemRelation(tbl.OID) {
-		// PostgreSQL seeds every system catalog/view with an implicit PUBLIC
-		// SELECT grant at initdb time (pg_init_privs) so any role can read
-		// pg_catalog/information_schema for introspection (psql \d, pg_dump,
-		// driver metadata queries). goopg has no per-catalog default-ACL
-		// seeding, so mirror that outcome by always permitting SELECT on
-		// relations below FirstNormalObjectId. M0097-0040 SELECT follow-up.
-		return true
-	}
-	if tbl.Owner != "" && (strings.EqualFold(tbl.Owner, checkRole) || roleHasPrivsOfOwner(ctx, checkRole, tbl.Owner)) {
-		if !ctx.Catalog.IsOwnerACLRevoked(tbl.OID) {
-			return true
-		}
-		// The owner's remaining aclitem, or a privilege the owner's own role
-		// reaches through PUBLIC / its memberships (aclmask over relacl).
-		return ctx.Catalog.HasOwnerPrivilege(tbl.OID, priv) || ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-	}
-	return ctx.Catalog.HasTablePrivilege(tbl.OID, checkRole, priv)
-}
-
-// roleHasPrivsOfOwner is pg_class_aclmask's owner test for a non-owner:
-// has_privs_of_role(role, owner) — a member through INHERIT memberships holds
-// the owner's implicit privileges (M0149-0058a, 033_run_as_table_owner).
-func roleHasPrivsOfOwner(ctx *Context, role, owner string) bool {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return false
 	}
-	r, ok1 := im.RoleOID(role)
-	o, ok2 := im.RoleOID(owner)
-	return ok1 && ok2 && r != o && !im.IsSuperuser(r) && im.HasPrivsOfRole(r, o)
+	role, known := im.RoleOID(checkRole)
+	if !known {
+		role = aclPublicRole // dropped under the session, see currentRoleOID
+	}
+	letter := tablePrivNames[priv]
+	if priv == "USAGE" {
+		letter = 'U' // of a sequence
+	}
+	return aclAnyHeld(im, role, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: letter}})
 }
 
 // dmlPrivilegePermittedAsAny is dmlPrivilegePermittedAs but ORs the check

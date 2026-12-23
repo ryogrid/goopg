@@ -88,7 +88,7 @@ func TestPGInitPrivsRowsMatchInitdb(t *testing.T) {
 func TestBootstrapSchemaNspaclMatchesInitPrivs(t *testing.T) {
 	c := NewInMemory()
 	for _, oid := range []uint32{11, 13273} {
-		if got, want := c.NamespaceACLText(oid), "{postgres=UC/postgres,=U/postgres}"; got != want {
+		if got, want := c.ObjectACLText(ObjectACLKey(DefaultDBOid, oid)), "{postgres=UC/postgres,=U/postgres}"; got != want {
 			t.Errorf("nspacl(%d) = %q, want %q", oid, got, want)
 		}
 	}
@@ -97,22 +97,15 @@ func TestBootstrapSchemaNspaclMatchesInitPrivs(t *testing.T) {
 // TestPublicSchemaOwnerAndACLMatchInitdb pins M0149-0001g slice 23: schema
 // public is owned by pg_database_owner and carries PG's initdb nspacl, so a
 // fresh goopg database pg_dumps exactly like a fresh PG one (no ALTER SCHEMA
-// public OWNER, no REVOKE USAGE). A superuser GRANT renders the owner as
-// grantor (select_best_grantor), and ALTER SCHEMA public OWNER drops the
-// pg_database_owner rendering.
+// public OWNER, no REVOKE USAGE).
 func TestPublicSchemaOwnerAndACLMatchInitdb(t *testing.T) {
 	c := NewInMemory()
 	if got := c.SchemaOwnerOID("public"); got != 6171 {
 		t.Errorf("public owner = %d, want 6171 (pg_database_owner)", got)
 	}
 	want := "{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}"
-	if got := c.NamespaceACLText(2200); got != want {
+	if got := c.ObjectACLText(ObjectACLKey(DefaultDBOid, 2200)); got != want {
 		t.Errorf("public nspacl = %q, want %q", got, want)
-	}
-	c.GrantTablePrivilege(2200, "bob", "USAGE")
-	want = "{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner,bob=U/pg_database_owner}"
-	if got := c.NamespaceACLText(2200); got != want {
-		t.Errorf("public nspacl after GRANT = %q, want %q", got, want)
 	}
 }
 

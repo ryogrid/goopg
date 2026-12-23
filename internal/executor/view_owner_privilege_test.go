@@ -122,7 +122,7 @@ func TestViewOwnerPrivilegeGrantsThroughView(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the base_t relation")
 	}
-	im.GrantTablePrivilege(baseTbl.OID, "alice", "SELECT")
+	grantOn(im, baseTbl, "alice", "SELECT")
 	if err := openSelect(t, ctx, "SELECT a FROM v_base"); err != nil {
 		t.Fatalf("expected success once the view owner (alice) has SELECT on base_t, got %v", err)
 	}

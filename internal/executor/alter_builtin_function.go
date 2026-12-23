@@ -41,6 +41,7 @@ func (o *ddlOp) alterBuiltinFunctionOwner(s *parser.AlterFunctionStmt, argTypes 
 		}
 		ownerOID = oid
 	}
+	// The ACL is left alone: checks take the bootstrap superuser for the owner.
 	im.SetBuiltinProcOwner(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), procOID, ownerOID)
 	return true, nil
 }
@@ -79,33 +80,9 @@ func builtinFunctionOID(fn parser.ObjectName, argTypes []catalog.Type, hasArgs b
 	return oid, ok, nil
 }
 
-// procACLText is a function's proacl. A built-in function that nobody has
-// granted or revoked has the one of initdb; "" is NULL.
-func procACLText(im *catalog.InMemory, oid uint32, owner string) string {
-	if text := im.ProcACLText(oid, owner); text != "" {
-		return text
-	}
-	return catalog.BuiltinProcInitACL(oid, aclPutid(im.RoleNameForOID(catalog.BootstrapSuperuserOID)))
-}
-
-// syncBuiltinProcACL writes a built-in function's ACL to its pg_proc row. The
-// ACL store is keyed by OID and built-in functions have the same one in every
-// database, so the ACL is cluster-wide here, as that of schema public: every
-// database's queries see it, and the default database's row is read back.
+// syncBuiltinProcACL writes a built-in function's ACL to its pg_proc row.
 func syncBuiltinProcACL(ctx *Context, im *catalog.InMemory, oid uint32) error {
-	saved := ctx.CurrentDatabaseOid
-	defer func() { ctx.CurrentDatabaseOid = saved }()
-	acl := aclDatum(im, procACLText(im, oid, ""))
-	for _, db := range []uint32{catalog.NamespaceDBOid(saved), catalog.DefaultDBOid} {
-		ctx.CurrentDatabaseOid = db
-		if err := writeBuiltinProcACL(ctx, oid, acl); err != nil {
-			return err
-		}
-		if db == catalog.DefaultDBOid {
-			break
-		}
-	}
-	return nil
+	return writeBuiltinProcACL(ctx, oid, storedACLDatum(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, oid)))
 }
 
 // writeBuiltinProcACL replaces proacl, the last column, and keeps the stored

@@ -76,7 +76,7 @@ func TestCreateTableAsStampsCreatingRoleAsOwner(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the ctas_src relation")
 	}
-	im.GrantTablePrivilege(srcTbl.OID, "alice", "SELECT")
+	grantOn(im, srcTbl, "alice", "SELECT")
 
 	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "alice"

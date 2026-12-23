@@ -19125,7 +19125,13 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 			}
 			ownerOID = oid
 		}
+		im, _ := underlyingInMemory(o.ctx.Catalog)
 		for _, r := range routines {
+			if im != nil {
+				if err := changeACLOwner(o.ctx, im, catalog.ObjectACLKey(r.DBOid, r.OID), r.OwnerOrDefault(), ownerOID); err != nil {
+					return err
+				}
+			}
 			r.Owner = ownerOID
 			if o.ctx.Pool != nil {
 				if err := updateRoutineCatalogHeapRow(o.ctx, r); err != nil {
@@ -20122,7 +20128,7 @@ func fillTypeACL(ctx *Context, row Row) {
 	if !ok || len(row) < 5 {
 		return
 	}
-	row[len(row)-1] = aclDatum(im, im.TypeACLText(uint32(row[0].Int), im.RoleNameForOID(uint32(row[3].Int))))
+	row[len(row)-1] = storedACLDatum(im, catalog.ObjectACLKey(ctx.CurrentDatabaseOid, uint32(row[0].Int)))
 }
 
 // writeTypeHeapRowWithIndexes writes one pg_type heap row and maintains
@@ -24197,17 +24203,6 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			return err
 		}
 	}
-	// A column-level GRANT/REVOKE — `GRANT <priv>(<col>) ON [TABLE] <name> …` —
-	// changes pg_attribute.attacl, which is heap-backed exactly like pg_type.typacl,
-	// so it must update the (relOID, attnum)-keyed column ACL store AND re-sync the
-	// affected pg_attribute heap rows. The server excludes a parenthesised-column
-	// GRANT from its fast path (isHeapACLObject in query.go) so it reaches the
-	// executor here with an *executor.Context in scope. M0119-0004-ACLHEAP.
-	if s.AttrACL != nil {
-		if err := o.execAttrACLChange(s.AttrACL); err != nil {
-			return err
-		}
-	}
 	// A GRANT/REVOKE … ON DATABASE … changes pg_database.datacl, also
 	// heap-backed (a SHARED cluster-wide catalog). query.go's isHeapACLObject
 	// excludes it from the server's virtual-ACL fast path so it reaches the
@@ -24228,7 +24223,11 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		}
 	}
 	if s.ObjectACL != nil {
-		if err := o.execObjectACLChange(s.ObjectACL); err != nil {
+		var columns []parser.ColumnPrivilege
+		if s.AttrACL != nil {
+			columns = s.AttrACL.Privileges
+		}
+		if err := o.execObjectACLChange(s.ObjectACL, columns); err != nil {
 			return err
 		}
 	}
@@ -25433,160 +25432,23 @@ func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
 		class = "domain"
 	}
 	return o.execObjectACLChange(&parser.ObjectACLChange{Revoke: tc.Revoke, Privileges: tc.Privileges, ObjClass: class, Objects: tc.TypeNames,
-		Grantees: tc.Grantees, WithGrantOption: tc.WithGrantOption, GrantOptionFor: tc.GrantOptionFor, Cascade: tc.Cascade, GrantedBy: tc.GrantedBy})
+		Grantees: tc.Grantees, WithGrantOption: tc.WithGrantOption, GrantOptionFor: tc.GrantOptionFor, Cascade: tc.Cascade, GrantedBy: tc.GrantedBy}, nil)
 }
 
-// attrACLAllPrivs is the expansion of GRANT ALL [PRIVILEGES] (cols) ON a TABLE:
-// the column-grantable privilege subset, in PostgreSQL's canonical attacl bit
-// order (INSERT/SELECT/UPDATE/REFERENCES). DELETE/TRUNCATE/TRIGGER/MAINTAIN are
-// table-only and never appear in attacl. M0119-0004-ACLHEAP (attacl half).
-var attrACLAllPrivs = []string{"INSERT", "SELECT", "UPDATE", "REFERENCES"}
-
-// expandColumnPrivs maps a parsed column-privilege keyword to the concrete
-// privilege set it grants. "ALL"/"ALL PRIVILEGES" fans out to the full
-// column-grantable subset; any single recognised keyword passes through; an
-// unrecognised keyword yields nil (a no-op grant). M0119-0004-ACLHEAP.
-func expandColumnPrivs(priv string) []string {
-	switch strings.ToUpper(strings.TrimSpace(priv)) {
-	case "ALL", "ALL PRIVILEGES":
-		return attrACLAllPrivs
-	case "INSERT", "SELECT", "UPDATE", "REFERENCES":
-		return []string{strings.ToUpper(priv)}
-	default:
-		return nil
-	}
-}
-
-// columnAttNum resolves a column name (case-insensitive) to its 1-based
+// columnAttNum resolves a column name (the exact one before one in another case) to its 1-based
 // pg_attribute.attnum on tbl, or 0 when the column does not exist. attnum is
 // Ordinal+1 (the same mapping buildUserPGAttributeRow writes). M0119-0004-ACLHEAP.
 func columnAttNum(tbl *catalog.Table, colName string) int16 {
+	folded := int16(0)
 	for _, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, colName) {
+		if c.Name == colName {
 			return int16(c.Ordinal + 1)
 		}
-	}
-	return 0
-}
-
-// execAttrACLChange applies a column-level GRANT/REVOKE to the (relOID, attnum)-
-// keyed column ACL store and re-syncs the heap-backed pg_attribute.attacl for each
-// touched column. A column has no acldefault('c', owner) entry, so — unlike
-// execTypeACLChange — there is no implicit owner/PUBLIC seeding: a plain GRANT
-// adds exactly the granted grantee→priv entries and a REVOKE removes exactly
-// them, with attacl returning to NULL once the last column privilege is revoked.
-// Unknown table/column names are a successful no-op. The grantor stamped on
-// each grant is the session's current effective role (o.ctx.NonSuperuserRole,
-// empty meaning the bootstrap superuser), mirroring aclApplyGrant's
-// grantor attribution for relacl/nspacl/proacl/typacl/datacl. An explicit
-// GRANTED BY clause naming a role other than the acting one is rejected 0A000
-// (checkGrantedByCurrentUser), mirroring execTypeACLChange's table/type/
-// database/parameter check. M0119-0004-ACLHEAP (attacl grantor half).
-func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
-	if err := checkGrantOptionToPublic(ac.Revoke, ac.WithGrantOption, ac.Grantees); err != nil {
-		return err
-	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	if err := aclCheckGrantedBy(o.ctx, im, ac.GrantedBy); err != nil {
-		return err
-	}
-	grantees, err := aclRoleNames(o.ctx, im, ac.Grantees)
-	if err != nil {
-		return err
-	}
-	for _, tn := range ac.TableNames {
-		tbl, ok := o.lookupTableWithSearch(tn)
-		if !ok || tbl == nil {
-			continue
-		}
-		touched := make(map[int16]bool)
-		for _, cp := range ac.Privileges {
-			privs := expandColumnPrivs(cp.Privilege)
-			if tbl.IsSequence && slices.ContainsFunc(privs, func(p string) bool { return p != "SELECT" }) {
-				o.ctx.AddWarningWithHint("0LP01", fmt.Sprintf("sequence \"%s\" only supports SELECT column privileges", tbl.Name), "")
-				privs = slices.DeleteFunc(slices.Clone(privs), func(p string) bool { return p != "SELECT" })
-			}
-			if len(privs) == 0 {
-				continue
-			}
-			for _, colName := range cp.Columns {
-				attNum := columnAttNum(tbl, colName)
-				if attNum == 0 {
-					continue
-				}
-				privs, err := grantableColumnPrivs(o.ctx, im, tbl, attNum, colName, privs, ac.Revoke)
-				if err != nil {
-					return err
-				}
-				if !touched[attNum] {
-					recordCatalogUndo(o.ctx, im.SnapshotColumnACL(tbl.OID, attNum))
-				}
-				touched[attNum] = true
-				for _, role := range grantees {
-					for _, priv := range privs {
-						if ac.Revoke {
-							im.RevokeColumnPrivilege(tbl.OID, attNum, role, priv)
-						} else {
-							im.GrantColumnPrivilegeAs(tbl.OID, attNum, role, priv, ac.WithGrantOption, o.ctx.ActingRole())
-						}
-					}
-				}
-			}
-		}
-		for attNum := range touched {
-			col, ok := columnByAttNum(tbl, attNum)
-			if !ok {
-				continue
-			}
-			if err := o.resyncAttrACLHeapRow(im, tbl, col, attNum); err != nil {
-				return err
-			}
+		if strings.EqualFold(c.Name, colName) {
+			folded = int16(c.Ordinal + 1)
 		}
 	}
-	return nil
-}
-
-// grantableColumnPrivs is restrict_and_check_grant for a column: the privileges
-// of privs that the current user can grant or revoke, by a grant option on the
-// table or on the column.
-func grantableColumnPrivs(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, attNum int16, col string, privs []string, revoke bool) ([]string, error) {
-	if ctx.NonSuperuserRole == "" {
-		return privs, nil
-	}
-	role, known := im.RoleOID(ctx.NonSuperuserRole)
-	table := relationACLObject(im, tbl, tbl.OID)
-	column := columnACLObject(im, table, tbl.OID, attNum)
-	held := func(want ...privWant) bool {
-		return known && (aclAnyHeld(im, role, table, want) || aclAnyHeld(im, role, column, want))
-	}
-	var out []string
-	for _, p := range privs {
-		if held(privWant{letter: tablePrivNames[p], gopt: true}) {
-			out = append(out, p)
-		}
-	}
-	col = strings.ToLower(col)
-	verb := "were granted"
-	if revoke {
-		verb = "could be revoked"
-	}
-	switch {
-	case len(out) == 0:
-		any := false
-		for _, l := range []byte("arwx") {
-			any = any || held(privWant{letter: l}, privWant{letter: l, gopt: true})
-		}
-		if !any {
-			return nil, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for column %q of relation %q", col, tbl.Name)}
-		}
-		ctx.AddWarning(fmt.Sprintf("no privileges %s for column %q of relation %q", verb, col, tbl.Name))
-	case len(out) < len(privs) && len(privs) < len(attrACLAllPrivs):
-		ctx.AddWarning(fmt.Sprintf("not all privileges %s for column %q of relation %q", verb, col, tbl.Name))
-	}
-	return out, nil
+	return folded
 }
 
 // columnByAttNum returns the catalog column at the given 1-based attnum on tbl.
@@ -28908,6 +28770,16 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
 	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
 		old := tbl.Owner
 		sess.RecordSavepointUndo(func() { tbl.Owner = old })
+	}
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		from := aclRelationTarget(im, tbl).owner
+		to, known := im.RoleOID(cmp.Or(owner, "postgres"))
+		if !known {
+			return undefinedObject("role \"%s\" does not exist", owner)
+		}
+		if err := changeACLOwner(o.ctx, im, catalog.ObjectACLKey(tbl.DBOid, tbl.OID), from, to); err != nil {
+			return err
+		}
 	}
 	tbl.Owner = owner
 	// The owner is in the pg_type rows of the row type, too.
