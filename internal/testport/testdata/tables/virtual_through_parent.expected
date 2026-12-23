@@ -1,0 +1,334 @@
+-- A virtual generated column has the value of the table that the query names: a row
+-- of a child with its own expression has another one through the parent.
+create table p(a int, b int, v int generated always as (a+b) virtual) partition by list(a);
+CREATE TABLE
+create table p1 partition of p for values in (1);
+CREATE TABLE
+create table p2 partition of p (v with options generated always as (a*100) virtual) for values in (2);
+CREATE TABLE
+create table p3(b int, x int, a int, v int generated always as (b*1000) virtual); alter table p3 drop column x; alter table p attach partition p3 for values in (3);
+CREATE TABLE
+ALTER TABLE
+ALTER TABLE
+insert into p values (1,1),(2,2),(3,3);
+INSERT 0 3
+select * from p order by a; select * from p2; select * from p3;
+ a | b | v 
+---+---+---
+ 1 | 1 | 2
+ 2 | 2 | 4
+ 3 | 3 | 6
+(3 rows)
+
+ a | b |  v  
+---+---+-----
+ 2 | 2 | 200
+(1 row)
+
+ b | a |  v   
+---+---+------
+ 3 | 3 | 3000
+(1 row)
+
+select a from p where v = 4; select a from p where v = 200; select a from p2 where v = 200;
+ a 
+---
+ 2
+(1 row)
+
+ a 
+---
+(0 rows)
+
+ a 
+---
+ 2
+(1 row)
+
+select p from p order by a; select sum(v), max(v) from p;
+    p    
+---------
+ (1,1,2)
+ (2,2,4)
+ (3,3,6)
+(3 rows)
+
+ sum | max 
+-----+-----
+  12 |   6
+(1 row)
+
+select x.a, y.v from p x join p y on x.v = y.v order by 1;
+ a | v 
+---+---
+ 1 | 2
+ 2 | 4
+ 3 | 6
+(3 rows)
+
+update p set b = b + 1 where v = 4 returning a, b, v;
+ a | b | v 
+---+---+---
+ 2 | 3 | 5
+(1 row)
+
+UPDATE 1
+update p2 set b = b + 1 returning a, b, v;
+ a | b |  v  
+---+---+-----
+ 2 | 4 | 200
+(1 row)
+
+UPDATE 1
+delete from p where v = 6 returning *;
+ a | b | v 
+---+---+---
+ 2 | 4 | 6
+ 3 | 3 | 6
+(2 rows)
+
+DELETE 2
+merge into p using (values (1),(2)) s(k) on p.a = s.k when matched and v > 2 then update set b = 10 returning p.*;
+ a | b | v 
+---+---+---
+(0 rows)
+
+MERGE 0
+select v from p order by v for update;
+ v 
+---
+ 2
+(1 row)
+
+create table i(a int, v int generated always as (a+1) virtual); create table ic(c int, v int generated always as (a+2) virtual) inherits(i);
+CREATE TABLE
+NOTICE:  merging column "v" with inherited definition
+CREATE TABLE
+insert into i values (1); select * from i; select * from ic; select * from only i; select tableoid::regclass, v from i where v = 2;
+INSERT 0 1
+ a | v 
+---+---
+ 1 | 2
+(1 row)
+
+ a | v | c 
+---+---+---
+(0 rows)
+
+ a | v 
+---+---
+ 1 | 2
+(1 row)
+
+ tableoid | v 
+----------+---
+ i        | 2
+(1 row)
+
+create view vw as select a, v from p; select * from vw order by 1;
+CREATE VIEW
+ a | v 
+---+---
+ 1 | 2
+(1 row)
+
+create table s(a int, v int generated always as (a+1) stored); create table sc(v int generated always as (a+2) stored) inherits(s); insert into sc values (1); select * from s;
+CREATE TABLE
+NOTICE:  moving and merging column "v" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+CREATE TABLE
+INSERT 0 1
+ a | v 
+---+---
+ 1 | 3
+(1 row)
+
+copy (select * from p order by a) to stdout;
+1	1	2
+insert into p values (2,7) returning *; 
+ a | b | v 
+---+---+---
+ 2 | 7 | 9
+(1 row)
+
+INSERT 0 1
+create unique index on p(a); 
+CREATE INDEX
+truncate p; insert into p values (2,7),(3,5);
+TRUNCATE TABLE
+INSERT 0 2
+update p set a = 2 where a = 3 and v < 100 returning old.*, new.*;
+ERROR:  duplicate key value violates unique constraint "p2_a_idx"
+DETAIL:  Key (a)=(2) already exists.
+delete from p where a = 2; update p set a = 2 where a = 3 returning old.*, new.*, p;
+DELETE 1
+ a | b | v | a | b | v |    p    
+---+---+---+---+---+---+---------
+ 3 | 5 | 8 | 2 | 5 | 7 | (2,5,7)
+(1 row)
+
+UPDATE 1
+merge into p using (values (2),(1)) s(k) on p.a = s.k when matched and p.v < 100 then delete when not matched then insert values (3, 9) returning merge_action(), p.*;
+ merge_action | a | b | v  
+--------------+---+---+----
+ DELETE       | 2 | 5 |  7
+ INSERT       | 3 | 9 | 12
+(2 rows)
+
+MERGE 2
+delete from p using (values (12)) s(k) where p.v = s.k returning p.v, s.k;
+ v  | k  
+----+----
+ 12 | 12
+(1 row)
+
+DELETE 1
+create table e(a int, v int generated always as (10/a) virtual); create table ec(v int generated always as (a) virtual) inherits(e);
+CREATE TABLE
+NOTICE:  moving and merging column "v" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+CREATE TABLE
+insert into ec values (0); select a from e; select v from e; update e set a = 5 where v = 1; select a from e where a > 1 and v = 2;
+INSERT 0 1
+ a 
+---
+ 0
+(1 row)
+
+ERROR:  division by zero
+ERROR:  division by zero
+ a 
+---
+(0 rows)
+
+create table n(a numeric, v numeric(6,2) generated always as (a/3) virtual, c char(4) generated always as ('x') virtual); create table nc(v numeric(6,2) generated always as (a) virtual, c char(4) generated always as ('y') virtual) inherits (n);
+CREATE TABLE
+NOTICE:  moving and merging column "v" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+NOTICE:  moving and merging column "c" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+CREATE TABLE
+insert into nc values (1); select v, c, length(c), c::text||'|' from n; select c||'|' from nc; update n set a = 2 returning v, c;
+INSERT 0 1
+  v   |  c   | length | ?column? 
+------+------+--------+----------
+ 0.33 | x    |      1 | x|
+(1 row)
+
+ ?column? 
+----------
+ y|
+(1 row)
+
+  v   |  c   
+------+------
+ 0.67 | x   
+(1 row)
+
+UPDATE 1
+select a from (select * from n) x; select count(*) from e; select e.a from e join p on e.a > p.a; select e.* from e; update ec set a = 0; select a from e where exists (select 1 from p where p.a > e.a); select max(a) from e; select a, v from e;
+ a 
+---
+ 2
+(1 row)
+
+ count 
+-------
+     1
+(1 row)
+
+ a 
+---
+(0 rows)
+
+ERROR:  division by zero
+UPDATE 1
+ a 
+---
+(0 rows)
+
+ max 
+-----
+   0
+(1 row)
+
+ERROR:  division by zero
+create table w(a text, v varchar(3) generated always as (a) virtual, d date default '2020-01-01', y int generated always as (extract(year from d)) virtual); create table wc(v varchar(3) generated always as ('q') virtual, y int generated always as (0) virtual) inherits(w);
+CREATE TABLE
+NOTICE:  moving and merging column "v" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+NOTICE:  moving and merging column "y" with inherited definition
+DETAIL:  User-specified column moved to the position of the inherited column.
+CREATE TABLE
+insert into wc(a) values ('abcdef'), ('ab'); select v from w; select v from w where a = 'ab'; select y, count(*) from w group by y; select a from w order by y, a;
+INSERT 0 2
+ERROR:  value too long for type character varying(3)
+ v  
+----
+ ab
+(1 row)
+
+  y   | count 
+------+-------
+ 2020 |     2
+(1 row)
+
+   a    
+--------
+ ab
+ abcdef
+(2 rows)
+
+prepare q(int) as select a, v from p where v > $1 order by a; execute q(1); execute q(100);
+PREPARE
+ a | v 
+---+---
+(0 rows)
+
+ a | v 
+---+---
+(0 rows)
+
+begin; declare c cursor for select v from p order by a; fetch 1 from c; commit;
+BEGIN
+DECLARE CURSOR
+ v 
+---
+(0 rows)
+
+COMMIT
+create table pp(a int, v int generated always as (a) virtual) partition by range(a); create table pp1 partition of pp for values from (0) to (10) partition by range (a); create table pp11 partition of pp1 (v with options generated always as (-a) virtual) for values from (0) to (5);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into pp values (3); select * from pp; select * from pp1; select * from pp11; update pp set a = 4 returning v; update pp1 set a = 2 where v = 4 returning v; delete from pp where v = -2; delete from pp where v = 2;
+INSERT 0 1
+ a | v 
+---+---
+ 3 | 3
+(1 row)
+
+ a | v 
+---+---
+ 3 | 3
+(1 row)
+
+ a | v  
+---+----
+ 3 | -3
+(1 row)
+
+ v 
+---
+ 4
+(1 row)
+
+UPDATE 1
+ v 
+---
+ 2
+(1 row)
+
+UPDATE 1
+DELETE 0
+DELETE 1

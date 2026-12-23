@@ -27,6 +27,10 @@ type dmlMember struct {
 	colMap    []int
 	inView    []optimizer.Expr // for a MERGE into a view: what makes a row one of its
 	partition bool
+	// virtual are the target's virtual columns that the table computes in
+	// another way.
+	target  *catalog.Table
+	virtual []optimizer.VirtualColumn
 
 	// setRefs are the columns that SET reads, for updateSetRefCols.
 	setRefs    []int
@@ -86,7 +90,19 @@ func (m *dmlMember) referenced(ctx *Context) bool {
 }
 
 // toTarget returns row in the column order of the target.
-func (m *dmlMember) toTarget(row Row) Row { return inParentOrder(row, m.colMap) }
+func (m *dmlMember) toTarget(ctx *Context, row Row) (Row, error) {
+	if len(m.virtual) == 0 {
+		return inParentOrder(row, m.colMap), nil
+	}
+	row, err := m.detoasted(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	return withVirtual(ctx, m.target, m.virtual, slices.Clone(inParentOrder(row, m.colMap)))
+}
+
+// likeTarget says that a row of the table is one of the target as it is.
+func (m *dmlMember) likeTarget() bool { return m.colMap == nil && len(m.virtual) == 0 }
 
 // detoasted returns row with its out-of-line values.
 func (m *dmlMember) detoasted(ctx *Context, row Row) (Row, error) {
@@ -196,6 +212,11 @@ func dmlMembers(ctx *Context, target *catalog.Table, only bool, cond optimizer.E
 			if !partitionColOrderMatches(target.Columns, tbl.Columns) {
 				m.colMap = buildInheritColMap(target.Columns, tbl.Columns)
 			}
+			var err error
+			m.target = target
+			if m.virtual, err = virtualThrough(ctx, target, tbl.Columns); err != nil {
+				return nil, err
+			}
 		}
 		members = append(members, m)
 	}
@@ -296,7 +317,10 @@ func rowQualifies(ctx *Context, m *dmlMember, quals []optimizer.Expr, version, f
 	if err != nil {
 		return false, err
 	}
-	row = withJoined(m.toTarget(row), from)
+	if row, err = m.toTarget(ctx, row); err != nil {
+		return false, err
+	}
+	row = withJoined(row, from)
 	return allHold(ctx, quals, &MaterializedSlot{row: row, hasCTID: true, ctidBlock: uint32(at.Block), ctidOff: at.Offset})
 }
 
@@ -346,7 +370,7 @@ func (c *Context) ownCommand() func() {
 // command itself has changed.
 func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr storage.ItemPointer, row, from Row) (bool, error)) error {
 	var scanPred optimizer.Expr
-	recheck := len(sets) > 0 || m.colMap != nil || m.match != nil
+	recheck := len(sets) > 0 || !m.likeTarget() || m.match != nil
 	if !recheck {
 		if len(m.own) > 0 {
 			scanPred = m.own[0]
@@ -370,7 +394,10 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 			if err != nil {
 				return err
 			}
-			pair.row = append(pair.row[:0], m.toTarget(whole)...)
+			if whole, err = m.toTarget(ctx, whole); err != nil {
+				return err
+			}
+			pair.row = append(pair.row[:0], whole...)
 			pair.ctidBlock, pair.ctidOff = uint32(blk), slot
 		}
 		width := len(pair.row)
@@ -535,17 +562,19 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row) (Row, error) {
 	ctx, cols := o.ctx, o.plan.Table.Columns
 	var read Row
 	var err error
-	if m.colMap == nil && len(from) == 0 && o.merge == nil {
+	if m.likeTarget() && len(from) == 0 && o.merge == nil {
 		read, err = detoastUpdateEvalRow(ctx, m.rel, m.cols, version, m.setRefs, m.setRefsAll)
 	} else if read, err = m.detoasted(ctx, version); err == nil {
-		read = withJoined(m.toTarget(read), from)
+		if read, err = m.toTarget(ctx, read); err == nil {
+			read = withJoined(read, from)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	// A subquery for several columns is evaluated once for each row.
 	clear(ctx.MultiAssignSubqCache)
-	old := m.toTarget(version)
+	old := inParentOrder(version, m.colMap) // the member computes its own columns
 	row := make(Row, len(cols))
 	copy(row, old)
 	set := o.set.of(o.plan.Set, o.plan.Table, m.tbl)
@@ -587,9 +616,13 @@ func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error)
 			return nil, nil, nil
 		}
 		// The row cannot leave the table that the statement names.
-		return nil, nil, checkPartitionConstraint(o.ctx, target, target.Columns, m.toTarget(newRow), nil)
+		row, err := m.toTarget(o.ctx, newRow)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, checkPartitionConstraint(o.ctx, target, target.Columns, row, nil)
 	}
-	dst, err := findLeafPartition(o.ctx, target, m.toTarget(newRow))
+	dst, err := findLeafPartition(o.ctx, target, inParentOrder(newRow, m.colMap)) // a key has no generated column
 	if err != nil {
 		return nil, nil, err
 	}
@@ -601,7 +634,7 @@ func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error)
 	if err != nil {
 		return nil, nil, err
 	}
-	row := m.toTarget(full)
+	row := inParentOrder(full, m.colMap)
 	if dst.ForeignServerName != "" {
 		if err := o.tree.checkRoute(dst); err != nil {
 			return nil, nil, err
@@ -645,7 +678,9 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err != nil {
 		return err
 	}
-	oldParent = m.toTarget(oldParent)
+	if oldParent, err = m.toTarget(ctx, oldParent); err != nil {
+		return err
+	}
 	// The row is gone for the foreign keys that refer to the partition itself. For
 	// those that refer to the target it has changed (below).
 	var action *fkEvent
@@ -688,7 +723,10 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err := maintainUniqueIndexesForInsert(ctx, dst, dst.Columns, row, ptr); err != nil {
 		return err
 	}
-	parentRow := remapRowForPartition(dst.Columns, o.plan.Table.Columns, row)
+	parentRow, err := rowOfParent(ctx, o.plan.Table, dst.Columns, row)
+	if err != nil {
+		return err
+	}
 	if err := queueAfterRowEvent(ctx, dst, "insert", nil, row, nil, fkCheckOf(ctx, o.plan.Table, dst, ptr, nil, parentRow, o.plan.Table.ForeignKeys)); err != nil {
 		return err
 	}
@@ -707,7 +745,7 @@ func (o *updateOp) updated(m *dmlMember, old, stored storage.ItemPointer, oldRow
 	var check *fkEvent
 	switch {
 	case m.partition:
-		check = fkCheckOf(o.ctx, o.plan.Table, m.tbl, stored, m.toTarget(oldRow), m.toTarget(newRow), o.fks)
+		check = fkCheckOf(o.ctx, o.plan.Table, m.tbl, stored, inParentOrder(oldRow, m.colMap), inParentOrder(newRow, m.colMap), o.fks)
 	case m.tbl == o.plan.Table:
 		check = fkCheckOf(o.ctx, m.tbl, m.tbl, stored, oldRow, newRow, o.fks)
 	default:
@@ -733,7 +771,13 @@ func (o *updateOp) updated(m *dmlMember, old, stored storage.ItemPointer, oldRow
 			return err
 		}
 	}
-	return o.changed(m.tbl, old, stored, m.toTarget(oldRow), m.toTarget(newRow), from)
+	if oldRow, err = m.toTarget(o.ctx, oldRow); err != nil {
+		return err
+	}
+	if newRow, err = m.toTarget(o.ctx, newRow); err != nil {
+		return err
+	}
+	return o.changed(m.tbl, old, stored, oldRow, newRow, from)
 }
 
 // changed checks the condition of a view, and evaluates RETURNING. The rows are
@@ -846,7 +890,11 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			}
 			if m.partition {
 				// Until partitions have copies of their parent's triggers (P14-5).
-				if err := queueAfterRowTriggers(ctx, o.plan.Table, "delete", m.toTarget(row), nil, nil); err != nil {
+				old, err := m.toTarget(ctx, row)
+				if err != nil {
+					return false, err
+				}
+				if err := queueAfterRowTriggers(ctx, o.plan.Table, "delete", old, nil, nil); err != nil {
 					return false, err
 				}
 			}
@@ -870,11 +918,14 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 	if err != nil {
 		return false, err
 	}
+	if full, err = m.toTarget(ctx, full); err != nil {
+		return false, err
+	}
 	if o.merge != nil {
-		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, m.toTarget(full), nil, from, t.ptr, t.ptr)
+		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, full, nil, from, t.ptr, t.ptr)
 	}
 	o.retTID, o.hasRetTID, o.retFrom = t.ptr, true, m.tbl
-	return true, o.appendDeleteRetRowWithUsing(m.toTarget(full), from)
+	return true, o.appendDeleteRetRowWithUsing(full, from)
 }
 
 func (o *deleteOp) condition() optimizer.Expr {

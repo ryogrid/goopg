@@ -219,3 +219,14 @@ func TestSpillRejectsAnUnknownTimeSubtype(t *testing.T) {
 			"rather than silently degrade the value to a bare timestamp")
 	}
 }
+
+// A float keeps its text form through a spill file: 3e-05, not 0.00003.
+func TestSpillKeepsFloatExponent(t *testing.T) {
+	for _, s := range []string{"3e-05", "-2e+20", "0.25"} {
+		d := floatTextDatum(s)
+		got, _, err := decodeDatum(encodeDatum(d, nil))
+		if err != nil || got.Format() != s {
+			t.Errorf("%s: %q, %v", s, got.Format(), err)
+		}
+	}
+}

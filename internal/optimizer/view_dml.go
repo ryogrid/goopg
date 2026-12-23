@@ -157,7 +157,7 @@ func viewLevelOf(tbl *catalog.Table, cat catalog.Catalog, cmds viewCmds) (lvl vi
 		return refuse("Views containing TABLESAMPLE are not automatically updatable.")
 	}
 	lvl = viewLevel{view: tbl, from: rv}
-	if !lvl.columns(b) {
+	if !lvl.columns(aliasedTable(rv, b)) {
 		return refuse(notSingle)
 	}
 	if cmds&(viewCmdInsert|viewCmdUpdate) != 0 {
@@ -353,13 +353,52 @@ func (t *viewTarget) binding(k int, prefer []string) rangeBinding {
 		}
 		if from == nil {
 			from = new(rangeBinding)
-			*from = t.binding(k+1, nil)
-			from.alias = fromAlias(lvl.from)
+			*from = t.source(k)
 		}
 		b.viewCols = append(b.viewCols, viewColumn{name: c.Name, view: lvl.view, expr: lvl.exprs[i], from: from})
 		b.star[i] = -len(b.viewCols)
 	}
 	return b
+}
+
+// source is the binding of what level k selects from, with the names that its
+// query uses.
+func (t *viewTarget) source(k int) rangeBinding {
+	b, from := t.binding(k+1, nil), t.levels[k].from
+	b.alias = fromAlias(from)
+	if len(from.Columns) == 0 {
+		return b
+	}
+	if b.base == nil {
+		b.table, b.base = aliasedTable(from, b.table), b.table
+		return b
+	}
+	b.viewCols = slices.Clone(b.viewCols)
+	for i, name := range from.Columns { // table is a copy already
+		if i >= len(b.star) {
+			break
+		}
+		if at := b.star[i]; at >= 0 {
+			b.table.Columns[at].Name = name
+		} else {
+			b.viewCols[-1-at].name = name
+		}
+	}
+	return b
+}
+
+// aliasedTable is tbl with the column names that the FROM item rv gives it, to
+// look up names of the query. Indexes and the like have the names of tbl.
+func aliasedTable(rv parser.RangeVar, tbl *catalog.Table) *catalog.Table {
+	if len(rv.Columns) == 0 || len(rv.Columns) > len(tbl.Columns) {
+		return tbl
+	}
+	out := *tbl
+	out.Columns = slices.Clone(tbl.Columns)
+	for i, name := range rv.Columns {
+		out.Columns[i].Name = name
+	}
+	return &out
 }
 
 // viewColumnAt resolves the column that star has i < 0 for, in a query level
@@ -380,13 +419,17 @@ func (b *rangeBinding) viewColumnAt(i int, ctx *resolveContext, level int) (Expr
 	return e, err
 }
 
-// columnName is the name of the i-th column in plans.
-func (b *rangeBinding) columnName(i int) string {
+// relation is the table as plans know it: base, or table without one. table is
+// only for looking up the names of the statement.
+func (b *rangeBinding) relation() *catalog.Table {
 	if b.base != nil {
-		return b.base.Columns[i].Name
+		return b.base
 	}
-	return b.table.Columns[i].Name
+	return b.table
 }
+
+// columnName is the name of the i-th column in plans.
+func (b *rangeBinding) columnName(i int) string { return b.relation().Columns[i].Name }
 
 // viewColumnNamed is viewColumnAt for a name; nil if there is none.
 func (b *rangeBinding) viewColumnNamed(name string, ctx *resolveContext, level int) (Expr, error) {
@@ -412,8 +455,7 @@ func (t *viewTarget) quals(pos int, ps PlannerSettings) (all, checked Expr, name
 		cat = ViewCatalog(cat, lvl.view)
 		var q Expr
 		if lvl.view.View.Where != nil {
-			b := t.binding(k+1, nil)
-			b.alias = fromAlias(lvl.from)
+			b := t.source(k)
 			ctx := newResolveContext([]rangeBinding{b}, tableSchemaWithSource(b.table, 1), ps)
 			ctx.cat = cat
 			if q, err = resolveExpr(lvl.view.View.Where, ctx); err != nil {

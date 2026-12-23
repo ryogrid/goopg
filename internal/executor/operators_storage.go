@@ -2881,6 +2881,20 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// regcollationin), not the numeric parse encodeValuePG's oid arm would
 			// otherwise run on it. (67th slice: regrole/regcollation joined.)
 			coerced, cerr = regIdentifierInput(row[i], col.Type.Name, ctx, pos)
+		case "point", "lseg", "box", "line", "circle", "path", "polygon", "inet", "cidr", "macaddr", "macaddr8":
+			// RETURNING, triggers and constraints see what the output function
+			// prints, not the spelling of the input.
+			if row[i].Kind != KindString {
+				continue
+			}
+			var text string
+			text, cerr = coerceTextLikeDatum(col.Type, row[i])
+			coerced = NewStringDatum(text)
+		case "uuid", "jsonb":
+			if row[i].Kind != KindString {
+				continue
+			}
+			coerced, cerr = evalCast(row[i], strings.ToLower(col.Type.Name), pos, ctx)
 		default:
 			continue
 		}
@@ -3148,16 +3162,15 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
 			}
-			row = remapRowForPartition(partTable.Columns, cols, partRow)
+			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
+				return nil, err
+			}
 			if o.plan.ViewCheckQual != nil {
 				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
 					return nil, withFailingRow(o.ctx, err, cols, row)
 				}
 			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
-				return nil, uerr
-			}
-			if uerr := checkExclusionConstraintsForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return nil, uerr
 			}
 			ptr, werr := writeHeapRowReturning(o.ctx, targetRel, partTable.Columns, partRow)
@@ -3218,9 +3231,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			return nil, cerr
 		}
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
-			return nil, uerr
-		}
-		if uerr := checkExclusionConstraintsForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
 			return nil, uerr
 		}
 		ptr, werr := writeHeapRowReturning(o.ctx, targetRel, cols, row)
@@ -5853,6 +5863,14 @@ func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointe
 // its key. The key is nil when the row has no entry: a NULL key in an index
 // that does not store them.
 func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
+	if idx.IsExclusion && idx.ExclusionOp == "&&" {
+		// There is no entry: the others find the row in the heap.
+		if p := takeUniqueProbe(ctx, row, idx); p != nil {
+			*p.own = ptr
+			return nil, insertUnique(p.stripe, p, func() error { return nil })
+		}
+		return nil, nil
+	}
 	tree, err := openIndexForInsert(ctx, idx, ptr)
 	if tree == nil || err != nil {
 		return nil, err
@@ -6201,7 +6219,7 @@ func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.Unique && !idx.Primary || exceptOID != 0 && idx.OID == exceptOID {
+		if !idx.Unique && !idx.Primary && !idx.IsExclusion || exceptOID != 0 && idx.OID == exceptOID {
 			continue
 		}
 		// A row outside a partial unique index's predicate is not in the
@@ -6282,7 +6300,7 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 	dropUniqueProbes(ctx)
 	rel := ctx.Catalog.RelFileNode(tbl)
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.Unique && !idx.Primary {
+		if !idx.Unique && !idx.Primary && !idx.IsExclusion {
 			continue
 		}
 		// A partial unique index constrains only the rows its predicate
@@ -6321,6 +6339,9 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
 	if idx.Order.Wrong() {
 		return misorderedIndexError(idx)
+	}
+	if idx.IsExclusion {
+		return checkExclusionConstraint(ctx, tbl, idx, cols, row, rel, pos)
 	}
 	tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
 	if err != nil {
@@ -6389,55 +6410,38 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	return nil
 }
 
-// checkExclusionConstraintsForInsert enforces exclusion-constraint violations at
-// INSERT time. For btree EXCLUDE ... WITH = constraints (equality exclusion),
-// this is equivalent to a uniqueness check. Returns 23P01 (exclusion_violation)
-// if a live tuple with the same exclusion-column values already exists.
-func checkExclusionConstraintsForInsert(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, pos int) error {
-	if ctx.Catalog == nil || ctx.Pool == nil {
+// checkExclusionConstraint is checkUniqueIndex for the index of an EXCLUDE
+// constraint: 23P01 if a live row conflicts with row. For EXCLUDE ... WITH = on
+// a btree this is a uniqueness check.
+func checkExclusionConstraint(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode, pos int) error {
+	// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
+	// candidate for a COMMIT-time re-probe instead of raising now, so a
+	// transient conflict resolved before COMMIT is allowed. 0119-0004.
+	if excludeCheckDeferred(ctx, idx) {
+		queueDeferredExclusionCheck(ctx, tbl, idx, cols, row)
 		return nil
 	}
-	rel := ctx.Catalog.RelFileNode(tbl)
-	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if !idx.IsExclusion {
-			continue
+	switch idx.ExclusionOp {
+	case "=":
+		tree, err := openIndexBTree(ctx, idx, ctx.Catalog.IndexRelFileNode(idx))
+		if err != nil {
+			return nil
 		}
-		if idx.Order.Wrong() {
-			return misorderedIndexError(idx)
+		key, err := ctx.indexRowProbeKey(idx, cols, row)
+		if err != nil || key == nil {
+			return nil
 		}
-		// DEFERRABLE INITIALLY DEFERRED (or SET CONSTRAINTS … DEFERRED): queue the
-		// candidate for a COMMIT-time re-probe instead of raising now, so a
-		// transient conflict resolved before COMMIT is allowed. 0119-0004.
-		if excludeCheckDeferred(ctx, idx) {
-			queueDeferredExclusionCheck(ctx, tbl, idx, cols, row)
-			continue
+		detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
+		p := beginUniqueProbe(ctx, idx, cols, key)
+		once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
+		p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+		if err := p.check(); err != nil {
+			return err
 		}
-		switch idx.ExclusionOp {
-		case "=":
-			idxRel := ctx.Catalog.IndexRelFileNode(idx)
-			tree, err := openIndexBTree(ctx, idx, idxRel)
-			if err != nil {
-				continue
-			}
-			key, err := ctx.indexRowProbeKey(idx, cols, row)
-			if err != nil || key == nil {
-				continue
-			}
-			detail := buildExclusionConstraintDetail(ctx, idx, cols, row)
-			p := beginUniqueProbe(ctx, idx, cols, key)
-			once := func() error { return exclusionCheckOnce(ctx, tbl, rel, tree, key, idx.Name, detail, pos) }
-			p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
-			if raiseErr := p.check(); raiseErr != nil {
-				return raiseErr
-			}
-			p.free = func() bool { return once() == nil }
-			keepUniqueProbe(ctx, row, p)
-		case "&&":
-			// GiST overlap exclusion: seqscan heap and check box overlap.
-			if raiseErr := checkGistOverlapExclusion(ctx, tbl, idx, cols, row, rel, pos); raiseErr != nil {
-				return raiseErr
-			}
-		}
+		p.free = func() bool { return once() == nil }
+		keepUniqueProbe(ctx, row, p)
+	case "&&":
+		return checkGistOverlapExclusion(ctx, tbl, idx, cols, row, rel, pos)
 	}
 	return nil
 }
@@ -6481,23 +6485,42 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 		return nil
 	}
 	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
-	return scanHeap(ctx, rel, tbl.Columns, holds, func(_ storage.ItemPointer, _ storage.HeapTuple, old Row) (bool, error) {
-		existBoxStr, ok := datumAsString(old[excColIdx])
-		if !ok {
-			return false, nil
-		}
-		exUR, exLL, ok := parseBoxText(existBoxStr)
-		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
-			return false, nil
-		}
-		return true, (&ExecError{
-			Code:    "23P01",
-			Pos:     pos,
-			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
-			Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-				pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
-		}).aboutConstraint(tbl, idx.Name)
-	})
+	var own storage.ItemPointer
+	once := func() error {
+		return scanHeap(ctx, rel, tbl.Columns, holds, func(ptr storage.ItemPointer, tup storage.HeapTuple, old Row) (bool, error) {
+			if own.Offset != 0 && ptr == own {
+				return false, nil
+			}
+			existBoxStr, ok := datumAsString(old[excColIdx])
+			if !ok {
+				return false, nil
+			}
+			exUR, exLL, ok := parseBoxText(existBoxStr)
+			if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+				return false, nil
+			}
+			if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, old); err != nil || !in {
+				return false, err
+			}
+			noteKeyHolder(ctx, tup.Header)
+			return true, (&ExecError{
+				Code:    "23P01",
+				Pos:     pos,
+				Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
+				Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
+					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
+			}).aboutConstraint(tbl, idx.Name)
+		})
+	}
+	// Boxes that overlap are not equal, so the whole index is one stripe.
+	p := beginUniqueProbe(ctx, idx, cols, nil)
+	p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+	if err := p.check(); err != nil {
+		return err
+	}
+	p.free, p.own = func() bool { return once() == nil }, &own
+	keepUniqueProbe(ctx, row, p)
+	return nil
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.

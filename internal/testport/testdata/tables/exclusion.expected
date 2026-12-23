@@ -1,0 +1,175 @@
+-- EXCLUDE constraints: their condition, and every statement that stores rows.
+create table a(a int, b int);
+CREATE TABLE
+insert into a values (1,null),(1,null),(1,5);
+INSERT 0 3
+alter table a add exclude using btree (a with =) where (b is not null);
+ALTER TABLE
+insert into a values (1,null);
+INSERT 0 1
+insert into a values (1,6);
+ERROR:  conflicting key value violates exclusion constraint "a_a_excl"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+update a set b = 7 where b is null;
+ERROR:  conflicting key value violates exclusion constraint "a_a_excl"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+update a set b = b + 1;
+UPDATE 4
+update a set a = 2, b = 1 where b is null;
+ERROR:  conflicting key value violates exclusion constraint "a_a_excl"
+DETAIL:  Key (a)=(2) conflicts with existing key (a)=(2).
+select * from a order by 1, 2;
+ a | b 
+---+---
+ 1 | 6
+ 1 |  
+ 1 |  
+ 1 |  
+(4 rows)
+
+create table c(a int, b int, exclude using btree (a with =) where (b > 3));
+CREATE TABLE
+insert into c values (1,1),(1,2),(1,4);
+INSERT 0 3
+insert into c values (1,5);
+ERROR:  conflicting key value violates exclusion constraint "c_a_excl"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+insert into c values (2,5), (2,1);
+INSERT 0 2
+update c set a = 1 where b = 5;
+ERROR:  conflicting key value violates exclusion constraint "c_a_excl"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+update c set b = 9 where a = 2 and b = 1;
+ERROR:  conflicting key value violates exclusion constraint "c_a_excl"
+DETAIL:  Key (a)=(2) conflicts with existing key (a)=(2).
+copy c from stdin;
+COPY 2
+copy c from stdin;
+ERROR:  conflicting key value violates exclusion constraint "c_a_excl"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+CONTEXT:  COPY c, line 1
+merge into c using (values (1,7)) v(x,y) on c.a = v.x and c.b = v.y when not matched then insert values (x,y);
+ERROR:  conflicting key value violates exclusion constraint "c_a_excl"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+merge into c using (values (1,2)) v(x,y) on c.a = v.x and c.b = v.y when matched then update set b = 11;
+ERROR:  conflicting key value violates exclusion constraint "c_a_excl"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+insert into c values (1,7) on conflict do nothing;
+INSERT 0 0
+insert into c values (1,3) on conflict do nothing;
+INSERT 0 1
+insert into c values (1,7) on conflict (a) do nothing;
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+select * from c order by 1, 2;
+ a | b 
+---+---
+ 1 | 1
+ 1 | 2
+ 1 | 3
+ 1 | 4
+ 2 | 1
+ 2 | 5
+ 3 | 1
+ 3 | 9
+(8 rows)
+
+create table d(a int, b int, constraint dx exclude using btree (a with =) deferrable initially deferred);
+CREATE TABLE
+begin; insert into d values (1,1), (1,2); delete from d where b = 2; commit;
+BEGIN
+INSERT 0 2
+DELETE 1
+COMMIT
+begin; insert into d values (2,1); update d set a = 1; commit;
+BEGIN
+INSERT 0 1
+UPDATE 2
+ERROR:  conflicting key value violates exclusion constraint "dx"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+begin; insert into d values (2,1); update d set a = 1; set constraints dx immediate; rollback;
+BEGIN
+INSERT 0 1
+UPDATE 2
+ERROR:  conflicting key value violates exclusion constraint "dx"
+DETAIL:  Key (a)=(1) conflicts with existing key (a)=(1).
+ROLLBACK
+select * from d;
+ a | b 
+---+---
+ 1 | 1
+(1 row)
+
+create table g(b box, k int, exclude using gist (b with &&) where (k > 0));
+CREATE TABLE
+insert into g values ('(1,1),(0,0)', 0), ('(1,1),(0,0)', 1), ('(1,1),(0,0)', 0);
+INSERT 0 3
+insert into g values ('(2,2),(1,1)', 2);
+ERROR:  conflicting key value violates exclusion constraint "g_b_excl"
+DETAIL:  Key (b)=((2,2),(1,1)) conflicts with existing key (b)=((1,1),(0,0)).
+insert into g values ('(5,5),(4,4)', 2);
+INSERT 0 1
+update g set b = '(1,1),(0,0)' where k = 2;
+ERROR:  conflicting key value violates exclusion constraint "g_b_excl"
+DETAIL:  Key (b)=((1,1),(0,0)) conflicts with existing key (b)=((1,1),(0,0)).
+update g set k = 3 where k = 2;
+UPDATE 1
+update g set k = 1;
+ERROR:  conflicting key value violates exclusion constraint "g_b_excl"
+DETAIL:  Key (b)=((1,1),(0,0)) conflicts with existing key (b)=((1,1),(0,0)).
+select * from g order by k, b::text;
+      b      | k 
+-------------+---
+ (1,1),(0,0) | 0
+ (1,1),(0,0) | 0
+ (1,1),(0,0) | 1
+ (5,5),(4,4) | 3
+(4 rows)
+
+create table p(a int, b int) partition by list (a);
+CREATE TABLE
+create table p1 partition of p (constraint px exclude using btree (b with =) where (b > 1)) for values in (1);
+CREATE TABLE
+create table p2 partition of p for values in (2);
+CREATE TABLE
+insert into p values (1,1), (1,1), (1,2), (2,2), (2,2);
+INSERT 0 5
+insert into p values (1,2);
+ERROR:  conflicting key value violates exclusion constraint "px"
+DETAIL:  Key (b)=(2) conflicts with existing key (b)=(2).
+update p set a = 1 where a = 2;
+ERROR:  conflicting key value violates exclusion constraint "px"
+DETAIL:  Key (b)=(2) conflicts with existing key (b)=(2).
+update p set b = 2;
+ERROR:  conflicting key value violates exclusion constraint "px"
+DETAIL:  Key (b)=(2) conflicts with existing key (b)=(2).
+select * from p order by 1, 2;
+ a | b 
+---+---
+ 1 | 1
+ 1 | 1
+ 1 | 2
+ 2 | 2
+ 2 | 2
+(5 rows)
+
+\set VERBOSITY verbose
+create index on a(a) where nope > 1;
+ERROR:  42703: column "nope" does not exist
+LINE 1: create index on a(a) where nope > 1;
+                                   ^
+create index on a(a) where b;
+ERROR:  42804: argument of WHERE must be type boolean, not type integer
+LINE 1: create index on a(a) where b;
+                                   ^
+alter table a add exclude using btree (a with =) where (nope is not null);
+ERROR:  42703: column "nope" does not exist
+LINE 1: ...table a add exclude using btree (a with =) where (nope is no...
+                                                             ^
+create table e(a int, exclude using btree (a with =) where (nope > 1));
+ERROR:  42703: column "nope" does not exist
+LINE 1: ...le e(a int, exclude using btree (a with =) where (nope > 1))...
+                                                             ^
+create table e(a int, exclude using btree (a with =) where (a));
+ERROR:  42804: argument of WHERE must be type boolean, not type integer
+LINE 1: ...te table e(a int, exclude using btree (a with =) where (a));
+                                                                   ^

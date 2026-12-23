@@ -168,6 +168,20 @@ func foreignRowOf(ctx *Context, cols []catalog.Column, text string) (Row, error)
 	return row, nil
 }
 
+func (r *rowRecheck) project(child optimizer.Node, targets []optimizer.Expr) (Row, bool, error) {
+	in, ok, err := r.row(child)
+	if !ok || err != nil {
+		return nil, false, err
+	}
+	out := make(Row, len(targets))
+	for i, t := range targets {
+		if out[i], err = r.eval(t, in); err != nil {
+			return nil, false, err
+		}
+	}
+	return out, true, nil
+}
+
 // row computes the row of n. ok is false if it has none.
 func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 	switch x := n.(type) {
@@ -177,32 +191,9 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 			row, ok := r.rows[recheckRow{mark: x.Output()[n].Name}]
 			return concatRows(row, nullRow(len(x.Output())-n)), ok, nil
 		}
-		in, ok, err := r.row(x.Child)
-		if !ok || err != nil {
-			return nil, false, err
-		}
-		out := make(Row, len(x.Targets))
-		for i, t := range x.Targets {
-			if out[i], err = r.eval(t, in); err != nil {
-				return nil, false, err
-			}
-		}
-		return out, true, nil
-	case *optimizer.Result:
-		in, ok, err := r.row(x.Child)
-		if ok && err == nil {
-			ok, err = r.holds(x.OneTimeFilter, nil)
-		}
-		if !ok || err != nil {
-			return nil, false, err
-		}
-		out := make(Row, len(x.Targets))
-		for i, t := range x.Targets {
-			if out[i], err = r.eval(t, in); err != nil {
-				return nil, false, err
-			}
-		}
-		return out, true, nil
+		return r.project(x.Child, x.Targets)
+	case *optimizer.Result: // the one-time filter held already
+		return r.project(x.Child, x.Targets)
 	case *optimizer.ProjectSet:
 		in, ok, err := r.row(x.Child)
 		if !ok || err != nil {

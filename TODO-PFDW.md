@@ -189,18 +189,22 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
 - [ ] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
 - [ ] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
-- [ ] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
+- [x] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
 - [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
 - [ ] P14-47 Names without a schema in views, defaults, checks, policies and other stored expressions are looked up in the search path of the session that runs them, not fixed at creation: a view can return the rows of another table with its owner's rights, and foreign functions can run with the caller's rights (with P14-42)
 - [ ] P14-48 Functions, aggregates, enum and composite types outside of the search path are found without a schema; `pg_temp.x` and `information_schema.tables` do not exist; a function RETURNS SETOF s.t fails when called; PREPARE and CREATE FUNCTION do not check that tables exist; ROWS FROM drops the schema of a function
 - [ ] P14-49 A column of a composite type (`CREATE TABLE x(c t)`) has atttypid text in pg_attribute, so \d shows text
 - [ ] P14-51 DROP FUNCTION ignores the operators that use the function (without CASCADE no error, with it they are left): every later use of an operator of that name fails with 0A000
 - [ ] P14-52 A sequence goes on 32 values later after a clean stop
-- [ ] P14-53 The walsender filters changes by the publications as they are when it decodes, not as they were at the change: after ALTER PUBLICATION, rows that the subscriber had not received yet are lost, or rows of other tables are sent
+- [x] P14-53 The walsender filters changes by the publications as they are when it decodes, not as they were at the change: after ALTER PUBLICATION, rows that the subscriber had not received yet are lost, or rows of other tables are sent
+- [ ] P14-59 DROP OWNED drops a function but leaves the operators that use it; CREATE FUNCTION does not check the operators in a SQL body
+- [ ] P14-60 A view with `pg_relation_size('s.t')` asks the reader for USAGE on s
+- [ ] P14-61 After `ALTER SCHEMA ... RENAME`, the CHECK and the default of the schema's domains are not used for columns until the next restart: violating values are stored
 - [ ] P14-54 The histories of relations and publications for logical decoding (relhistory.go) do not survive a restart of the publisher
 - [ ] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
 - [ ] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
 - [ ] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
+- [ ] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
 - [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [x] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [x] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
@@ -210,7 +214,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
 - [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
 - [x] P15-20 Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, `to_json`, jsonb `?` and `-`, multiranges, ...); non-immutable casts accepted in generated columns; `IF CASE ... END THEN` in PL/pgSQL; `round`/`ceil`/`floor`/`trunc`/`sign` of an integer are double precision; `div`, `cbrt`; `regtype` and other reg types as arguments of `concat`, `concat_ws`, `format` print their number
-- [ ] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
+- [x] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
 - [x] P14-22a, P14-22b Catalogs that PostgreSQL can read: indexes on catalogs, pg_constraint and pg_depend rows of tables
 - [ ] P14-22 Data directories made by PostgreSQL: tables with dropped columns (`attisdropped`; refused with 0A000 now), INCLUDE indexes written without their columns, indexes that goopg cannot load and does not maintain but PostgreSQL trusts (22c, 22d are left)
 - [x] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions
@@ -234,7 +238,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P18-4 `levelNeeds` from resolved expressions; `foreignNeed` replaced (§6)
 - [x] P18-5a Computed outputs of a subquery that nobody reads are not computed (§4)
 - [ ] P18-5b The rest, before the subquery is planned (plain columns, index-only scans, UNION ALL members, several levels): unused outputs of subqueries and inlined CTEs (§4)
-- [ ] G-W2 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+- [x] G-W2 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists.
+  Result: all testport tests (784), units, postmaster, initdb; TPC-H spotcheck and TPC-DS SF0.25 (oracle's rows and checksums). TPC-H and TPC-DS results and plans as before the wave, instructions 629 → 626 G (22 queries; Q19 measured again alone) and 924.0 → 921.3 G. pgbench, instructions per transaction: −1 to +7 % (P16-47).
+  Fails as before the wave: `TestPort_Scripts010Clusterdb`; `TestTPCHScaleLoadAndQueryRun`, Q20 only (time limit of 20 minutes): its tables have no indexes, and the correlated SubPlan reads lineitem for each row, with the same plan before and after the wave. The replication tests ran before the last four fixes (`f41ee99df`, `9b175e790`, `b265a039b`, `71c3ad326`).
 
 ## Wave 3 — plans and lists
 
@@ -243,7 +249,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-13 Dependencies through one engine; DROP FUNCTION, OPERATOR, COLUMN, TYPE (§7)
 - [x] P16-7 Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6)
 - [x] P16-8 One conversion of EXISTS and IN; lateral bodies; the legacy one deleted
-- [ ] P16-10 FULL joins in the search, 0A000 when no path exists; identity 3 for outer joins; tie order (§8)
+- [x] P16-10 FULL joins in the search, 0A000 when no path exists; identity 3 for outer joins; tie order (§8)
 - [ ] P16-13 Constants, gates on outer rows, HAVING (§7)
 - [ ] P15-5 Assignment coercion at parse analysis, its messages, FROM name errors; the row check of domains goes; what a shared plan may hold: IntervalStyle in input and key, no storing with `'now'`
 - [ ] P15-6a One simplifier in the core, without parameters
@@ -251,8 +257,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P15-7a Inline scalar functions; `InlinedFunctions`, the EXECUTE check at each use of a stored plan
 - [ ] P15-7b Inline set-returning functions
 - [ ] P15-12 Whole-row values: record_in, CONTEXT, `record_eq`/`record_cmp`
-- [ ] P17-9 An operator that can rescan itself is not cached by a nested loop (§7)
-- [ ] P17-7 Appends: flattening, Merge Append for every appendrel, foreign members with their own context, parameterized members (§7)
+- [x] P17-9 An operator that can rescan itself is not cached by a nested loop (§7)
+- [x] P17-7 Appends: flattening, Merge Append for every appendrel, foreign members with their own context, parameterized members (§7)
 - [ ] P18-3 Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5)
 - [ ] P18-6 `PlanTargets`, Hash Output, joins, sorts, scans (§7)
 - [ ] P18-7a Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9)
@@ -287,14 +293,20 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-36 Wrongly accepted: ALTER SEQUENCE OWNED BY a table of another owner, DISABLE TRIGGER ALL by the owner, DROP COLUMN with a dependent view, foreign keys between temporary and permanent tables; ALTER DEFAULT PRIVILEGES IN SCHEMA does not reach an unqualified CREATE TABLE; CREATE and ALTER ROLE are not transactional
 - [ ] P16-37 Set-returning functions in window clauses and in GROUP BY only (0A000); TABLESAMPLE arguments with outer references; `EXISTS (... OFFSET 0)` becomes a semi join
 - [ ] P16-38 21000 is missing for `r3.a <> all (select (select max(r13.a) from t4 r14) from t4 r13)` when the outer input is empty (joins-fuzz on pfdw-w2; shortened form does not show it)
-- [ ] P16-39 (1373dc4ab, for wave 3) `statement_timeout` and a cancel do not stop planning
+- [x] P16-39 (1373dc4ab, for wave 3) `statement_timeout` and a cancel do not stop planning
 - [x] P16-40 The whole row of `left join lateral (select b.w) u on true` is NULL instead of `()`
 - [x] P16-41 `UPDATE ... FROM s1 JOIN s2 USING (x)` and DELETE USING do not find `s2.x`; `CREATE TABLE AS SELECT t FROM t` fails since P16-28
-- [ ] P16-42 A column alias list that reuses names of other columns (`FROM s AS x(b, a)`) reads the wrong index: rows are missing
+- [x] P16-42 A column alias list that reuses names of other columns (`FROM s AS x(b, a)`) reads the wrong index: rows are missing
 - [ ] P16-43 `v = v` on a row with a NULL field gives NULL instead of true; `$1.a` in SQL functions and `table.function` are not supported
 - [ ] P16-44 CREATE ROLE in a query string of several statements and `FROM ONLY t x(b, a)` are syntax errors
-- [ ] P16-45 A user-defined `=` in a btree or hash operator family is not used for merge or hash joins; with P16-10 a FULL JOIN on one fails (0A000), it ran before
+- [x] P16-45 A user-defined `=` in a btree or hash operator family is not used for merge or hash joins; with P16-10 a FULL JOIN on one fails (0A000), it ran before
 - [ ] P16-46 Virtual generated columns are not expanded in the planner: filters on them are priced too low (generated_virtual: nested loop instead of hash join)
+- [ ] P16-47 pgbench takes 2 to 7 % more instructions per transaction after wave 2 than after wave 1: find what costs it
+- [ ] P16-48 The support functions of a user-defined operator family are used by no sort, merge or hash; `ORDER BY ... USING` such an operator is 0A000
+- [ ] P16-49 An index on an expression is never used for WHERE (`(id+1) = 77`), nor one on a user's function for ORDER BY
+- [ ] P16-50 PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables do not check their length
+- [x] P16-52 Rows lost without an error: a nested loop, LockRows or hash join that notes ctids switched off the read-ahead of a filter below a hash join only after it had been opened (since `ffe1d020f`)
+- [ ] P16-51 `TestTPCHScaleLoadAndQueryRun` cannot finish Q20: give its tables the indexes of the TPC-H schema, or compare the plan and the time with PostgreSQL on the same tables
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
@@ -307,12 +319,13 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P15-22 A column-level `CONSTRAINT name` is lost for REFERENCES and PRIMARY KEY; CHECK, DEFAULT and CREATE AGGREGATE accept unknown functions; the position of a bad literal in a UNION branch points at the first branch
 - [ ] P15-23 `FOREACH` in PL/pgSQL; `array_replace`, `range_agg`, `to_jsonb`; `COPY ... WITH ;`
 - [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`; nondeterministic collations
-- [ ] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
+- [x] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
 - [ ] P15-26 `INSERT INTO t(a[1])` is a syntax error; literals in a column DEFAULT and in BEGIN ATOMIC are read under the settings of the executing session
-- [ ] P17-21 `INSERT ... ON CONFLICT ON CONSTRAINT` with an exclusion constraint fails with "short read at block"
-- [ ] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables
+- [x] P17-21 `INSERT ... ON CONFLICT ON CONSTRAINT` with an exclusion constraint fails with "short read at block"
+- [x] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables
 - [ ] P15-13 pg_stat_get_activity
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
+- [ ] P17-22 Inherited statistics: ANALYZE of a partitioned table or a parent collects them for all trees (now only with foreign members), and the planner uses them; default selectivities now
 - [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)

@@ -1,0 +1,74 @@
+-- A disabled join does not win because it has the order of a LIMIT query.
+create table a(k int, v int); create table b(k int, w int); insert into a select i, 2000 - i from generate_series(1, 2000) i; insert into b select i, i from generate_series(1, 2000) i;
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2000
+INSERT 0 2000
+create index on a(v); create index on b(k); create index on a(k); analyze a; analyze b;
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+ANALYZE
+ANALYZE
+explain (costs off) select * from a left join b on a.k = b.k order by a.v limit 5;
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  Nested Loop Left Join
+         ->  Index Scan using a_v_idx on a
+         ->  Index Scan using b_k_idx on b
+               Index Cond: (k = a.k)
+(5 rows)
+
+set enable_nestloop = off;
+SET
+explain (costs off) select * from a left join b on a.k = b.k order by a.v limit 5;
+              QUERY PLAN               
+---------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: a.v
+         ->  Hash Left Join
+               Hash Cond: (a.k = b.k)
+               ->  Seq Scan on a
+               ->  Hash
+                     ->  Seq Scan on b
+(8 rows)
+
+set enable_hashjoin = off;
+SET
+explain (costs off) select * from a left join b on a.k = b.k order by a.v limit 5;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: a.v
+         ->  Merge Left Join
+               Merge Cond: (a.k = b.k)
+               ->  Index Scan using a_k_idx on a
+               ->  Index Scan using b_k_idx on b
+(7 rows)
+
+select * from a left join b on a.k = b.k order by a.v limit 5;
+  k   | v |  k   |  w   
+------+---+------+------
+ 2000 | 0 | 2000 | 2000
+ 1999 | 1 | 1999 | 1999
+ 1998 | 2 | 1998 | 1998
+ 1997 | 3 | 1997 | 1997
+ 1996 | 4 | 1996 | 1996
+(5 rows)
+
+set enable_mergejoin = off;
+SET
+explain (costs off) select * from a left join b on a.k = b.k order by a.v limit 5;
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  Nested Loop Left Join
+         Disabled: true
+         ->  Index Scan using a_v_idx on a
+         ->  Index Scan using b_k_idx on b
+               Index Cond: (k = a.k)
+(6 rows)
+

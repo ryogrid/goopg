@@ -215,3 +215,68 @@ func hasConstantFalseConjunct(n Node) bool {
 		n = f.Child
 	}
 }
+
+// gateAppendMembers puts the one-time filter of an Append into its members: the
+// condition belongs to the relation, and every child has a copy of it
+// (apply_child_basequals, create_gating_plan). A subquery that was not pulled up
+// keeps it above. This comes last, so that few passes have to look through the
+// Results.
+func gateAppendMembers(root Node) Node {
+	seen := map[Node]bool{}
+	var walk func(Node) Node
+	walk = func(n Node) Node {
+		if n == nil || seen[n] {
+			return n
+		}
+		seen[n] = true
+		if gate, ok := n.(*Result); ok && gate.OneTimeFilter != nil && passesColumnsThrough(gate) {
+			below := gate.Child
+			var over *Filter
+			for f, ok := below.(*Filter); ok; f, ok = below.(*Filter) {
+				if b, isConst := f.Predicate.(*BooleanConst); over == nil && !(isConst && b.Value) {
+					over = f
+				}
+				below = f.Child
+			}
+			if so, ok := below.(*SetOp); ok && (isInheritanceAppendRel(so) || so.IsUnionAllAppendRel() || len(so.PartitionwiseParents) > 0) {
+				gateMembers(so, gate.OneTimeFilter)
+				// What the top of a query level carries goes on.
+				if over != nil {
+					n, over.InitPlanCharge = over, mergeCharge(over.InitPlanCharge, gate.InitPlanCharge)
+				} else {
+					n, so.InitPlanCharge = so, mergeCharge(so.InitPlanCharge, gate.InitPlanCharge)
+				}
+				seen[n] = true
+			}
+		}
+		for _, sp := range NodeSubplans(n) {
+			walk(sp)
+		}
+		setPlanChildrenInPlace(n, walk)
+		return n
+	}
+	return walk(root)
+}
+
+func passesColumnsThrough(r *Result) bool {
+	if r.Child == nil || len(r.Targets) != len(r.Child.Output()) {
+		return false
+	}
+	for i, t := range r.Targets {
+		if c, ok := t.(*ColumnRef); !ok || c.Index != i {
+			return false
+		}
+	}
+	return true
+}
+
+func gateMembers(so *SetOp, filter Expr) {
+	for _, side := range []*Node{&so.Left, &so.Right} {
+		if l, ok := (*side).(*SetOp); ok && l.All && l.Op == so.Op {
+			gateMembers(l, filter)
+			continue
+		}
+		out := (*side).Output()
+		*side = &Result{pos: so.pos, Targets: identityResultTargets(out), OneTimeFilter: filter, Child: *side, schema: out}
+	}
+}

@@ -1,0 +1,69 @@
+-- A sort keeps the place of each row.
+create table t(a int, b int); insert into t select i/2,i from generate_series(1,20000) i; create index on t(a); analyze t;
+CREATE TABLE
+INSERT 0 20000
+CREATE INDEX
+ANALYZE
+explain (costs off) select ctid, a from t order by a, b limit 3;
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  Incremental Sort
+         Sort Key: a, b
+         Presorted Key: a
+         ->  Index Scan using t_a_idx on t
+(5 rows)
+
+select ctid, a from t order by a, b limit 3;
+ ctid  | a 
+-------+---
+ (0,1) | 0
+ (0,2) | 1
+ (0,3) | 1
+(3 rows)
+
+select ctid, a from (select ctid, a, b from t order by a, b limit 5) s order by a desc, b desc;
+ ctid  | a 
+-------+---
+ (0,5) | 2
+ (0,4) | 2
+ (0,3) | 1
+ (0,2) | 1
+ (0,1) | 0
+(5 rows)
+
+-- the bounded sort of a large group
+create table g(a int, b int); insert into g select i/5000, 10000-i from generate_series(1,20000) i; create index on g(a); analyze g;
+CREATE TABLE
+INSERT 0 20000
+CREATE INDEX
+ANALYZE
+set enable_seqscan = off;
+SET
+explain (costs off) select ctid, a, b from g order by a, b limit 3;
+                QUERY PLAN                 
+-------------------------------------------
+ Limit
+   ->  Incremental Sort
+         Sort Key: a, b
+         Presorted Key: a
+         ->  Index Scan using g_a_idx on g
+(5 rows)
+
+select ctid, a, b from g order by a, b limit 3;
+  ctid   | a |  b   
+---------+---+------
+ (22,27) | 0 | 5001
+ (22,26) | 0 | 5002
+ (22,25) | 0 | 5003
+(3 rows)
+
+select ctid, a, b from g order by a, b offset 4998 limit 4;
+  ctid   | a |  b   
+---------+---+------
+ (0,1)   | 0 | 9999
+ (44,55) | 1 |    1
+ (44,54) | 1 |    2
+ (44,53) | 1 |    3
+(4 rows)
+

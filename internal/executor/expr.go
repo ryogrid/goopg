@@ -784,19 +784,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			if err := checkFloatRange(x.Op, lf, rf, fResult); err != nil {
 				return Datum{}, err
 			}
-			fs := PGFloatOut(fResult, bits)
-			if fs == "-0" {
-				return negativeZero, nil
-			}
-			// For integer-valued results like -1 or 1, parseNumericFast gives the clean
-			// representation (no trailing ".0"). For scientific notation or fractional
-			// values, keep as string for float-format display.
-			if m, s, ok := parseNumericFast(fs); ok {
-				return Datum{Kind: KindNumeric, Int: m, Scale: s}, nil
-			}
-			// Scientific notation or fractional float: keep as string so dispatch
-			// can format it with strconv.FormatFloat rather than big.Int decimal expansion.
-			return NewStringDatum(fs), nil
+			return floatTextDatum(PGFloatOut(fResult, bits)), nil
 		}
 		// Two character-string operands compare as text, whatever their
 		// values look like (M0146-0053; the compiled twin reads the same
@@ -1305,7 +1293,14 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 		}
 	}
 
-	return libm.Pow(a, b), nil
+	result := libm.Pow(a, b)
+	if math.IsInf(result, 0) {
+		return 0, errFloatOverflow
+	}
+	if result == 0 && a != 0 {
+		return 0, errFloatUnderflow
+	}
+	return result, nil
 }
 
 // evalBinary handles arithmetic, comparison, and boolean operators.
@@ -1881,31 +1876,11 @@ func parsePointText(s string) ([2]float64, bool) {
 	return [2]float64{x, y}, true
 }
 
-// parseBoxText parses a PostgreSQL box literal "(x1,y1),(x2,y2)" into upper-right, lower-left.
+// parseBoxText gives the upper right and the lower left corner of a box, in
+// whatever order it was written.
 func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
-	s = strings.TrimSpace(s)
-	// Find the comma between the two coordinate pairs.
-	depth := 0
-	split := -1
-	for i, c := range s {
-		if c == '(' {
-			depth++
-		} else if c == ')' {
-			depth--
-		} else if c == ',' && depth == 0 {
-			split = i
-			break
-		}
-	}
-	if split < 0 {
-		return
-	}
-	p1, ok1 := parsePointText(s[:split])
-	p2, ok2 := parsePointText(s[split+1:])
-	if !ok1 || !ok2 {
-		return
-	}
-	return p1, p2, true
+	hx, hy, lx, ly, ok := parseBoxLiteral(s)
+	return [2]float64{hx, hy}, [2]float64{lx, ly}, ok
 }
 
 // parseBoxLiteral reproduces box_in's parsing (via path_decode/pair_decode,
@@ -1920,9 +1895,7 @@ func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
 // NOT simply "swap the two points" when the box is degenerate/crossed.
 // M0134-0094: this is the single chokepoint a box(n) column's assignment
 // coercion, a `box '...'` typed literal, and pg_input_is_valid('...','box')
-// all share; distinct from parseBoxText above, which parses an
-// already-canonical "(x,y),(x,y)" string for the exclusion-constraint path
-// and does not validate or reorder.
+// all share.
 func parseBoxLiteral(s string) (hx, hy, lx, ly float64, ok bool) {
 	skipWS := func(t string) string {
 		return strings.TrimLeft(t, " \t\n\r\v\f")
@@ -5509,6 +5482,17 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 					return floatTextDatum(PGFloatOut(f, 64)), nil
 				}
 			}
+		case "float4", "real":
+			if !isFloat4Source { // dtof
+				out, err := evalCast(d, targetType, pos, ctx)
+				if ee, ok := err.(*ExecError); ok && ee.Code == "22003" {
+					if f, _ := datumToFloat64(d); math.Abs(f) < 1 {
+						return Datum{}, errFloatUnderflow
+					}
+					return Datum{}, errFloatOverflow
+				}
+				return out, err
+			}
 		case "int2", "smallint":
 			n, err := roundFn(d, pos)
 			if err != nil {
@@ -6067,6 +6051,8 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return NewStringDatum("false"), nil
 		case KindInt:
 			return NewStringDatum(strconv.FormatInt(d.Int, 10)), nil
+		case KindNumeric:
+			return NewStringDatum(numericText(d)), nil
 		case KindTime:
 			if isTimeOnlyValue(d.TimeValue()) {
 				return NewStringDatum(string(appendTimeOnlyValueText(nil, d.TimeValue()))), nil
@@ -6523,7 +6509,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// M0097-0056: prevents 'foo'::numeric from succeeding silently.
 		switch d.Kind {
 		case KindNumeric:
-			d.Flags &^= flagNegativeZero // numeric has no -0
+			d.Flags &^= flagNegativeZero | flagFloatExp // numeric has neither
 			return d, nil
 		case KindInt:
 			return numericFromInt(d.Int), nil
@@ -8457,11 +8443,9 @@ func buildConstraintDefString(idx *catalog.Index) string {
 		// Partial EXCLUDE WHERE predicate — pg_get_constraintdef renders the
 		// exclusion def via pg_get_indexdef_worker, which appends ` WHERE (%s)`
 		// (ruleutils.c:1564) after the operator/INCLUDE list and BEFORE the
-		// DEFERRABLE clauses that the shared tail adds. PredicateString already
-		// carries the fully-parenthesized predicate (defaultExprToSQL), matching
-		// PG's `WHERE (pred)`. DU-002 slice 310.
+		// DEFERRABLE clauses that the shared tail adds. DU-002 slice 310.
 		if idx.PredicateString != "" {
-			def += " WHERE " + idx.PredicateString
+			def += " WHERE (" + idx.PredicateString + ")"
 		}
 		// DEFERRABLE [INITIALLY DEFERRED] — ruleutils.c appends ` DEFERRABLE` for a
 		// deferrable EXCLUDE constraint (after the WHERE predicate, which goopg does
@@ -15841,7 +15825,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				m, sc, perr := parseNumeric(sv)
 				if perr == nil {
-					return newNumeric(m, int(sc)), nil
+					r := newNumeric(m, int(sc))
+					r.Flags |= v.Flags & flagFloatExp
+					return r, nil
 				}
 			}
 			return v, nil
@@ -16147,7 +16133,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		sessionPRNGMu.Lock()
 		v := sessionPRNG.Float64()
 		sessionPRNGMu.Unlock()
-		return NewStringDatum(strconv.FormatFloat(v, 'f', 15, 64)), nil
+		return floatTextDatum(strconv.FormatFloat(v, 'f', 15, 64)), nil
 
 	case "setseed":
 		// setseed(double precision) — seed ∈ [-1, 1]. M0097-0071.
@@ -16196,7 +16182,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		z := math.Sqrt(-2*math.Log(u1)) * math.Cos(2*math.Pi*u2)
 		result := mean + stddev*z
-		return NewStringDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
+		return floatTextDatum(strconv.FormatFloat(result, 'f', 15, 64)), nil
 
 	// ── float8 aggregate state functions ─────────────────────────────────
 	// These back stddev, variance, regression aggregates in PostgreSQL.
@@ -20442,6 +20428,9 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 }
 
 func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	if x.Column != nil {
+		return assignTo(ctx, x.Column, v)
+	}
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {
 		return Datum{}, err

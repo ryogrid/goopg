@@ -43,6 +43,9 @@ type SchemaColumn struct {
 	Name           string
 	Type           catalog.Type
 	SourceTableIdx int16
+	// Alias is the name that the query gave the column of a table, if any
+	// (FROM t AS x (a, b)); Name stays the table's. For EXPLAIN and messages only.
+	Alias string
 	// Resjunk marks a column that rides the row for an enclosing operator's
 	// use but is not part of the user-visible output — PostgreSQL's resjunk
 	// targetlist mark. Today only the rowmark ctid columns injected by
@@ -763,6 +766,9 @@ type BinaryOp struct {
 	// it stays ONE argument of the enclosing same-kind clause, so EXPLAIN
 	// prints `((a = 1) OR ((b = 3) OR (b = 7)))` (M0148-0001c3a2).
 	Nested bool
+	// NoMerge and NoHash are set for a user-defined "=" that is not
+	// mergejoinable or not hashjoinable (joinableEqualities).
+	NoMerge, NoHash bool
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.
@@ -800,6 +806,9 @@ type CastExpr struct {
 	// coercion, index-key alignment). EXPLAIN shows only explicit casts
 	// (ruleutils' COERCE_EXPLICIT_CAST) — M0146-0005cw.
 	Explicit bool
+	// Column is set on the coercion of an assigned value to the length or
+	// precision of this column's type: one that is too long is an error.
+	Column *catalog.Column
 }
 
 func (e *CastExpr) Pos() int { return e.pos }
@@ -852,6 +861,9 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// Aliases are the names of the elements of a whole-row reference to a table
+	// whose columns the query named.
+	Aliases []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
 }
@@ -2404,6 +2416,9 @@ type Project struct {
 	// place is set on the projection of a select list until evalPlace has put
 	// it where PostgreSQL evaluates it.
 	place *evalPlace
+	// virtual is set on the projection of a child table until dropUnusedVirtual
+	// has seen it.
+	virtual *virtualMember
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
@@ -3452,6 +3467,10 @@ type OnConflictPlan struct {
 	// shape (no-target — executor must check every unique index).
 	ArbiterIndex *catalog.Index
 
+	// ExclusionArbiter is the arbiter instead of ArbiterIndex if it is the index
+	// of an EXCLUDE constraint that has no keys to be probed with.
+	ExclusionArbiter *catalog.Index
+
 	// AllArbiters is ON CONFLICT DO NOTHING without a target: a conflict on any
 	// unique index skips the row, not only one on ArbiterIndex. M0149-0124.
 	AllArbiters bool
@@ -3847,6 +3866,12 @@ type SetOp struct {
 	appendRel         *appendRelLabel
 	appendMemberLeft  int
 	appendMemberRight int
+	// pulledUp says of each side that it is a member of the appendrel without a
+	// query level of its own.
+	pulledUp [2]bool
+	// ordered says that the rows of the members one after the other are in an
+	// order that the plan relies on, so that no member can run ahead.
+	ordered bool
 	// UnionDistinctInput marks a UNION ALL link of the chain a UNION
 	// (distinct) folds its branches into (M0141-S2b-4a/4b). PG plans that
 	// input inside generate_union_paths, never as an appendrel, so only the

@@ -232,7 +232,7 @@ func TestDatabaseDDLReloadAcrossRestart(t *testing.T) {
 	// M0143-0003e: a named btree-equality EXCLUDE constraint. Unlike UNIQUE,
 	// catalog.Index.IsExclusion had NO reload path at all before this fix —
 	// so restoring it wrong would not just mislabel the index (like the
-	// UNIQUE gap did), it would leave checkExclusionConstraintsForInsert with
+	// UNIQUE gap did), it would leave checkExclusionConstraint with
 	// nothing to gate on, silently disabling enforcement entirely.
 	runChainDDLDurable(t, rt1, s1, "r1",
 		"CREATE TABLE gauge (id int4 PRIMARY KEY, level int4 CONSTRAINT gauge_level_check CHECK (level >= 0), code text CONSTRAINT gauge_code_not_null NOT NULL, tag text CONSTRAINT gauge_tag_unique UNIQUE, zone int4, CONSTRAINT gauge_zone_excl EXCLUDE USING btree (zone WITH =))")
@@ -377,7 +377,7 @@ func TestDatabaseDDLReloadAcrossRestart(t *testing.T) {
 	}
 
 	// M0143-0003e: the EXCLUDE constraint row itself, then actual runtime
-	// enforcement — checkExclusionConstraintsForInsert gates on
+	// enforcement — checkExclusionConstraint gates on
 	// idx.IsExclusion/idx.ExclusionOp, neither of which reloaded before this
 	// fix, so a pre-fix restart left the row AND the check both silently gone
 	// (not merely mislabeled, unlike the UNIQUE case above).

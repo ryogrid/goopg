@@ -27,6 +27,7 @@ package optimizer
 // wrong-answer bug if reused here (rule #2).
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -242,6 +243,32 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			expandScope(r.body)
 		}
 	}
+	for _, set := range sets {
+		addTableColumnNames(set, ctx.bindings)
+	}
+}
+
+// addTableColumnNames adds to the needed names, which are those of the
+// statement, the tables' own names of the columns that have an alias.
+func addTableColumnNames(set map[string]bool, bindings []rangeBinding) {
+	added := map[string]bool{}
+	for i := range bindings {
+		b := &bindings[i]
+		if b.base == nil {
+			continue
+		}
+		qual := b.alias
+		if qual == "" {
+			qual = b.table.Name
+		}
+		for k, c := range b.table.Columns {
+			if neededColumnNamedFor(set, qual, c.Name) || neededColumnNamedFor(set, qual, strings.ToLower(c.Name)) {
+				added[b.base.Columns[k].Name] = true
+				added[neededQualKey(qual, b.base.Columns[k].Name)] = true
+			}
+		}
+	}
+	maps.Copy(set, added)
 }
 
 // groupedFromItems is from with the tables of a join in parentheses without an
@@ -500,6 +527,9 @@ func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
 		if qual == "" {
 			qual = rv.Name
 		}
+		if len(rv.Columns) > 0 && rv.Subquery == nil && rv.TableFunc == nil {
+			dst[neededAliasPrefix+strings.Join(append([]string{rv.Schema, rv.Name, qual}, rv.Columns...), "\x00")] = true
+		}
 		if rv.Subquery != nil || !dst[neededUnqualKey(qual)] {
 			continue
 		}
@@ -516,11 +546,25 @@ func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
 // (expandWholeRowColumnNames).
 const neededRowPrefix = "\x00r\x00"
 
+// neededAliasPrefix marks a table of a sublink's body whose columns have other
+// names there.
+const neededAliasPrefix = "\x00a\x00"
+
 // addSublinkRows adds to set the columns of the relations marked in it. It
 // reports false when it does not know them.
 func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
 	var rows []string
+	var aliased []rangeBinding
 	for k := range set {
+		if strings.HasPrefix(k, neededAliasPrefix) {
+			f := strings.Split(k[len(neededAliasPrefix):], "\x00")
+			if _, cte := plannedCTEsOf(cat)[strings.ToLower(f[1])]; cte && f[0] == "" {
+				continue // its plan has the names of the query
+			}
+			if t, ok := cat.LookupTable(parser.ObjectName{Schema: f[0], Name: f[1]}); ok {
+				aliased = append(aliased, rangeBinding{table: aliasedTable(parser.RangeVar{Columns: f[3:]}, t), base: t, alias: f[2]})
+			}
+		}
 		if strings.HasPrefix(k, neededRowPrefix) {
 			rows = append(rows, k[len(neededRowPrefix):])
 		}
@@ -543,6 +587,7 @@ func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
 			set[neededQualKey(f[2], n)] = true
 		}
 	}
+	addTableColumnNames(set, aliased)
 	return true
 }
 

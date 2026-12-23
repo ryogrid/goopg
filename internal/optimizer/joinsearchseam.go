@@ -645,6 +645,16 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	for i := range outerLinks {
 		outerLinks[i].pred = combineAnd(lowerClauseSublinks(splitAnd(outerLinks[i].pred), false, scans, spans, ctx))
 	}
+	// postgres_fdw must see the operator that it cannot send.
+	if !planStateOf(cat).hasForeignLeaves() {
+		predConjuncts = joinableEqualities(predConjuncts, spans)
+		for i := range onQuals {
+			onQuals[i].pred = combineAnd(joinableEqualities(splitAnd(onQuals[i].pred), spans))
+		}
+		for i := range outerLinks {
+			outerLinks[i].pred = combineAnd(joinableEqualities(splitAnd(outerLinks[i].pred), spans))
+		}
+	}
 	var conjuncts, heldAbovePrefix []Expr
 	switch {
 	case len(outerLinks) == 0:
@@ -936,7 +946,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	relInfos := make([]baseRelInfo, nleaves)
 	bindings := make([]rangeBinding, nleaves)
 	copy(bindings, ctx.bindings[:nReal])
-	for i, preds := range locals.byBinding {
+	for i := range scans {
+		preds := locals.byBinding[i]
 		at := rangeBinding{offset: spans[i].lo}
 		local := make([]Expr, len(preds))
 		for n, p := range preds {

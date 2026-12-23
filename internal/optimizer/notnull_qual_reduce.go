@@ -252,7 +252,7 @@ func scopeNonNullable(bindings []rangeBinding) func(Expr) bool {
 			if local < 0 || local >= len(b.table.Columns) {
 				return false
 			}
-			col := b.table.Columns[local]
+			col := b.relation().Columns[local]
 			return col.NotNull && strings.EqualFold(col.Name, cr.Name)
 		}
 		return false

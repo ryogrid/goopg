@@ -178,7 +178,8 @@ func runAllDeferredFKChecks(ctx *Context, checks []DeferredFKCheck) error {
 			}
 			continue
 		}
-		owner, ok := current(c.row.owner)
+		// Not c.row.owner: the constraint can be one of a partition of it.
+		owner, ok := im.LookupTableByOID(c.ChildOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			continue
 		}
@@ -1393,8 +1394,8 @@ func datumEquals(a, b Datum) bool {
 	if a.IsNull() || b.IsNull() {
 		return false
 	}
-	a.Flags &^= flagNegativeZero
-	b.Flags &^= flagNegativeZero
+	a.Flags &^= flagNegativeZero | flagFloatExp
+	b.Flags &^= flagNegativeZero | flagFloatExp
 	return a.Format() == b.Format()
 }
 
@@ -1409,6 +1410,21 @@ func rowValueTypeName(t catalog.Type) string {
 		name += "[]"
 	}
 	return name
+}
+
+// checksByName lists the CHECK constraints of tbl in the order they are tested
+// in, which is that of their names (CheckConstraintCmp).
+func checksByName(tbl *catalog.Table) []int {
+	order := make([]int, len(tbl.CheckConstraints))
+	for i := range order {
+		order[i] = i
+	}
+	if len(order) > 1 && len(tbl.NamedChecks) == len(order) {
+		slices.SortStableFunc(order, func(a, b int) int {
+			return strings.Compare(tbl.NamedChecks[a].Name, tbl.NamedChecks[b].Name)
+		})
+	}
+	return order
 }
 
 // checkConstraints evaluates all CHECK constraints on tbl for the given row.
@@ -1435,7 +1451,8 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 	colNames = append(colNames, "tableoid")
 	colNamesJoined := strings.Join(colNames, ", ")
 
-	for ci, exprSQL := range tbl.CheckConstraints {
+	for _, ci := range checksByName(tbl) {
+		exprSQL := tbl.CheckConstraints[ci]
 		if exprSQL == "" {
 			continue
 		}

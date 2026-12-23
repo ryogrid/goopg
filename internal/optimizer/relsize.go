@@ -67,7 +67,7 @@ func applyRelSizeFallback(info *baseRelInfo, binding rangeBinding, scan Node, lo
 	if info == nil || info.filteredRows > 0 {
 		return
 	}
-	rows := relSizeFallbackRows(cat, binding.table)
+	rows := relSizeFallbackRows(cat, binding.relation())
 	if rows <= 0 {
 		return
 	}
