@@ -4295,8 +4295,8 @@ afterExistsCheck:
 			}
 			typeName := strings.ToLower(c.Type.Name)
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				if resolved := im.ResolveColumnType(typeName); resolved != typeName {
-					typeName = resolved
+				if base, ok := im.DomainBaseType(typeName); ok {
+					typeName, c.Type.IsArray = base.Name, c.Type.IsArray || base.IsArray
 				}
 			}
 			// A declared STORAGE mode must be compatible with the column type's
@@ -4323,7 +4323,7 @@ afterExistsCheck:
 			}
 			cols = append(cols, catalog.Column{
 				Name:             c.Name,
-				Type:             catalog.Type{Name: typeName, Args: append([]int64(nil), c.Type.Args...)},
+				Type:             catalog.Type{Name: typeName, Args: append([]int64(nil), c.Type.Args...), IsArray: c.Type.IsArray},
 				NotNull:          c.NotNull,
 				GeneratedExpr:    c.GeneratedExpr,
 				GeneratedAlways:  c.GeneratedAlways,
@@ -13421,8 +13421,10 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 		// compositeFieldColumnType and resolve any domain to its base type.
 		ctt := compositeFieldColumnType(f.ColType)
 		typeName := strings.ToLower(ctt.Name)
-		if resolved := im.ResolveColumnType(typeName); resolved != typeName {
-			typeName = resolved
+		if base, ok := im.DomainBaseType(typeName); ok && !ctt.IsArray {
+			typeName, ctt.IsArray = strings.ToLower(base.Name), base.IsArray
+		} else if ok {
+			typeName = im.ResolveColumnType(typeName)
 		}
 		expected := catalog.Type{Name: typeName, Args: append([]int64(nil), ctt.Args...), IsArray: ctt.IsArray}
 		if expected.Name != col.Type.Name || expected.IsArray != col.Type.IsArray ||
@@ -24430,10 +24432,7 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	if d != nil {
 		declared := im.DomainReference(d)
 		if base, isDomain := im.DomainBaseType(declared, d.DBOid); isDomain {
-			t.Name = strings.ToLower(base.Name)
-			if len(t.Args) == 0 {
-				t.Args = append([]int64(nil), base.Args...)
-			}
+			t = domainColumnType(t, base)
 		}
 		return t, declared, nil
 	}
@@ -24443,15 +24442,27 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 			return t, "", nil
 		}
 	}
-	resolved := im.ResolveColumnType(name)
-	if resolved == name {
-		return t, "", nil
+	if base, isDomain := im.DomainBaseType(name, ctx.CurrentDatabaseOid); isDomain {
+		return domainColumnType(t, base), name, nil
 	}
-	t.Name = resolved
-	if base, isDomain := im.DomainBaseType(name, ctx.CurrentDatabaseOid); isDomain && len(t.Args) == 0 {
+	if resolved := im.ResolveColumnType(name); resolved != name {
+		t.Name = resolved
+		return t, name, nil
+	}
+	return t, "", nil
+}
+
+// domainColumnType is type t of a column that was declared with a domain over
+// base. The name keeps the suffix for an array of a domain over an array type.
+func domainColumnType(t, base catalog.Type) catalog.Type {
+	if t.IsArray && base.IsArray {
+		base.Name += "[]"
+	}
+	t.Name, t.IsArray = strings.ToLower(base.Name), t.IsArray || base.IsArray
+	if len(t.Args) == 0 {
 		t.Args = append([]int64(nil), base.Args...)
 	}
-	return t, name, nil
+	return t
 }
 
 // domainOffSearchPath reports a bare type name that names only domains in
@@ -29594,7 +29605,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	if err := checkTypeUsage(o.ctx, act.NewType.Name); err != nil {
 		return err
 	}
-	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...)}
+	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
 	newCatalogType, newDeclaredType, rerr := resolveDomainColumnType(o.ctx, declaredCatalogType, act.NewType.Schema, act.NewType.Pos())
 	if rerr != nil {
 		return rerr
