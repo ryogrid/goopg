@@ -3,10 +3,12 @@ package optimizer
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // returnsSet reports whether e, as written, calls a set-returning function at
@@ -50,18 +52,10 @@ func isSetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	if isNestedSRFName(fc.Name.Name) || strings.EqualFold(fc.Name.Name, "regexp_matches") || builtinSRFRoutine(fc) != nil {
 		return true
 	}
-	if rs := cat.Routines(); rs != nil {
-		args, err := withDefaultArgs(rs, fc.Name, fc.Args)
-		if err != nil {
-			return false
-		}
-		for _, r := range rs.LookupByName(fc.Name) {
-			if expandsAsUserSRF(r) && r.NumInputArgs() == len(args) {
-				return true
-			}
-		}
-	}
-	return false
+	// The types of the arguments are not known yet.
+	rc := funcCallAsWritten(fc)
+	name := parsefunc.FuncName{Schema: rc.name.Schema, Name: rc.name.Name, NArgs: len(rc.args), ArgNames: rc.argNames, Variadic: rc.variadic}
+	return slices.ContainsFunc(parsefunc.NewCatalog(cat).RoutinesByArity(name), expandsAsUserSRF)
 }
 
 // withSetKeys adds the set-returning ORDER BY items that are not in the select

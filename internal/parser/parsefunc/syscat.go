@@ -898,12 +898,20 @@ func BuiltinTypeName(name string) string {
 // RoutineByArity returns a function of a user that can be called with this
 // number of arguments, whatever their types.
 func (c *Catalog) RoutineByArity(f FuncName) *catalog.Routine {
-	for _, cd := range c.functions(f) {
-		if r := c.Routine(cd.OID); r != nil {
-			return r
-		}
+	if rs := c.RoutinesByArity(f); len(rs) > 0 {
+		return rs[0]
 	}
 	return nil
+}
+
+// RoutinesByArity returns all functions that RoutineByArity chooses from.
+func (c *Catalog) RoutinesByArity(f FuncName) (out []*catalog.Routine) {
+	for _, cd := range c.functions(f) {
+		if r := c.Routine(cd.OID); r != nil {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // IsBuiltinFunction reports whether pg_catalog has a function of this name.
