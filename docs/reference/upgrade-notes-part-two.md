@@ -126,13 +126,25 @@ duplicates were accepted:
 WARN indexes of partitioned tables are invalid because an earlier version of the server did not create them on all partitions; look for duplicate keys and attach an index for each partition named indexes="public.ev_pkey (public.ev2)"
 ```
 
-Until it is repaired, `ON CONFLICT` and foreign keys that refer to the table are
-refused. Look for duplicates, then give each named partition its index. It
-becomes valid with the last one:
+Until it is repaired, the named partitions **go on accepting duplicates**, and
+`ON CONFLICT` and foreign keys that refer to the table are refused. Look for
+duplicates and remove them. Then drop the constraint and add it again in one
+statement; that builds the index in all partitions:
 
 ```sql
 SELECT id, count(*) FROM ev GROUP BY id HAVING count(*) > 1;
 
+ALTER TABLE ev DROP CONSTRAINT ev_pkey, ADD PRIMARY KEY (id);
+ALTER TABLE ev DROP CONSTRAINT ev_ref_key, ADD CONSTRAINT ev_ref_key UNIQUE (id, ref);
+```
+
+If duplicates are left, the statement fails with `could not create unique index
+"ev2_pkey"` and changes nothing.
+
+For a plain index, or to go partition by partition, give each named partition its
+index. The parent's becomes valid with the last one:
+
+```sql
 -- primary key, or ADD CONSTRAINT ... UNIQUE (...) for a unique constraint
 ALTER TABLE ev2 ADD PRIMARY KEY (id);
 ALTER INDEX ev_pkey ATTACH PARTITION ev2_pkey;
@@ -141,6 +153,11 @@ ALTER INDEX ev_pkey ATTACH PARTITION ev2_pkey;
 CREATE INDEX ev2_d ON ev2 (d);
 ALTER INDEX ev_d ATTACH PARTITION ev2_d;
 ```
+
+Do this before the data goes anywhere else. `pg_dump` writes the constraint with
+`ALTER TABLE ONLY`: a restore, also in PostgreSQL, gives the same invalid constraint without
+an error message. A PostgreSQL that opens the directory itself does not see that
+the index is invalid, and accepts duplicates and `ON CONFLICT`.
 
 This lists what is still to be done:
 
