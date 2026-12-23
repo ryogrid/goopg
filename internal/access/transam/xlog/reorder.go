@@ -25,7 +25,11 @@
 // See docs/design/0008-0001-logical-decoding-pipeline.md.
 package xlog
 
-import "github.com/goopg/goopg/internal/storage"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/storage"
+)
 
 // ChangeKind discriminates one row-level change event. Mirrors the
 // `B` / `C` / `R` framing that pgoutput emits — those are
@@ -152,6 +156,25 @@ func (rb *ReorderBuffer) Append(xid storage.TransactionID, c Change) {
 	sz := changeSize(c)
 	t.size += sz
 	rb.size += sz
+}
+
+// dropInsert takes the insertion of a row out of the queue of xid
+// (REORDER_BUFFER_CHANGE_INTERNAL_SPEC_ABORT). It is among the last changes.
+func (rb *ReorderBuffer) dropInsert(xid storage.TransactionID, rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16) {
+	t, ok := rb.txns[xid]
+	if !ok {
+		return
+	}
+	for i := len(t.changes) - 1; i >= 0; i-- {
+		c := t.changes[i]
+		if c.Kind == ChangeInsert && c.Rel == rel && c.Block == blk && c.LineSlot == offnum {
+			t.changes = slices.Delete(t.changes, i, i+1)
+			sz := changeSize(c)
+			t.size -= sz
+			rb.size -= sz
+			return
+		}
+	}
 }
 
 // note returns the entry of xid, which must be valid, and makes it if needed;
