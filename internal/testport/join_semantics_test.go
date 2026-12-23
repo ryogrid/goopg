@@ -39,6 +39,12 @@ var joinSemanticsQueries = []struct {
 	known   bool
 	sql     string
 }{
+	// A CTE that reads an outer row, named from a query level further in.
+	{"2.1", false, "SELECT o.a, (WITH c AS MATERIALIZED (SELECT o.a*10 AS k) SELECT (SELECT k FROM c)) FROM t1 o"},
+	{"2.1", false, "SELECT o.a, (WITH c AS MATERIALIZED (SELECT o.a*10 AS k FROM t2) SELECT sum((SELECT max(k)+r.a FROM c)) FROM t2 r) FROM t1 o"},
+	{"2.1", false, "SELECT o.a, (WITH c AS MATERIALIZED (SELECT o.a*10 AS k), d AS MATERIALIZED (SELECT k+o.a AS m FROM c) SELECT (SELECT m FROM d)+(SELECT sum(k) FROM c, d)) FROM t1 o"},
+	{"2.1", false, "SELECT o.a, (WITH RECURSIVE c(k) AS (SELECT o.a UNION ALL SELECT k+1 FROM c WHERE k<o.a+3) SELECT (SELECT sum(k) FROM c)) FROM t1 o"},
+
 	// Reported once, not seen any more.
 	{"1", false, "SELECT r2.b, count(*) FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a GROUP BY r2.b"},
 	{"1", false, "SELECT a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a AND EXISTS (SELECT 1 FROM t1 WHERE t1.b=t2.b))"},
