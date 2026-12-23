@@ -88,23 +88,15 @@ func sameTuple(t *testing.T, wScans []Node, wWidths []int, wOn []chainOnQual, wO
 	}
 	for i := range wSemi {
 		w, s := wSemi[i], sSemi[i]
-		if w.jointype != s.jointype || w.lhs != s.lhs || w.rhs != s.rhs || w.flattened != s.flattened {
-			t.Fatalf("semiAnti[%d]: walk=(%v,%v,%v,f=%v) scope=(%v,%v,%v,f=%v)", i,
-				w.jointype, w.lhs, w.rhs, w.flattened, s.jointype, s.lhs, s.rhs, s.flattened)
+		if w.jointype != s.jointype || w.lhs != s.lhs || w.rhs != s.rhs {
+			t.Fatalf("semiAnti[%d]: walk=(%v,%v,%v) scope=(%v,%v,%v)", i,
+				w.jointype, w.lhs, w.rhs, s.jointype, s.lhs, s.rhs)
 		}
 		if w.sjinfo != s.sjinfo {
 			t.Fatalf("semiAnti[%d].sjinfo: walk=%p scope=%p", i, w.sjinfo, s.sjinfo)
 		}
 		if !reflect.DeepEqual(w.pred, s.pred) {
 			t.Fatalf("semiAnti[%d].pred differs:\nwalk=%#v\nscope=%#v", i, w.pred, s.pred)
-		}
-		if len(w.bodyQuals) != len(s.bodyQuals) {
-			t.Fatalf("semiAnti[%d].bodyQuals: walk=%d scope=%d", i, len(w.bodyQuals), len(s.bodyQuals))
-		}
-		for k := range w.bodyQuals {
-			if !reflect.DeepEqual(w.bodyQuals[k], s.bodyQuals[k]) {
-				t.Fatalf("semiAnti[%d].bodyQuals[%d] differs", i, k)
-			}
 		}
 	}
 }

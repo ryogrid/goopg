@@ -111,9 +111,8 @@ func TestUpdateFromPredicateStaysUnlowered(t *testing.T) {
 	}
 }
 
-// TestWalkPlanExprsStillSkipsDML protects the two shared-walker callers
-// that mutate (remapOuterRefsInSubplan) or harvest (collectUnnestParams)
-// rather than merely detect: walkPlanExprs itself must NOT descend into a
+// TestWalkPlanExprsStillSkipsDML protects the callers that mutate
+// (remapOuterRefsInSubplan) rather than merely detect: walkPlanExprs itself must NOT descend into a
 // DML node's child, or those passes would newly see CTE-DML bodies.
 func TestWalkPlanExprsStillSkipsDML(t *testing.T) {
 	cat := threeTablesCatalog(t)

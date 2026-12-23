@@ -1,0 +1,12 @@
+create table so(id int); insert into so values (1),(2);
+create function va(variadic a int[]) returns setof int language sql as 'select unnest(a)';
+create function dd(a int, b int default 2) returns setof int language sql as 'select generate_series(a,b)';
+create function ov(a int) returns int language sql as 'select a';
+create function ov(a text) returns setof int language sql as 'select generate_series(1,2)';
+select id from so order by va(3,1), id;
+select id from so order by va(variadic array[3,1]), id;
+select id from so order by dd(1), id;
+select id from so order by dd(b=>3,a=>1), id;
+select id from so order by ov('x'::text), id;
+select id from so order by ov(id) desc;
+drop function va, dd, ov(int), ov(text); drop table so;

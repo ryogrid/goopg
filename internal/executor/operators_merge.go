@@ -32,8 +32,8 @@ type mergeOp struct {
 	when             []optimizer.Expr // the conditions of the clauses
 	conds, returning memberExprs
 
-	retRows      [][]Datum // collected RETURNING rows
-	retIdx       int       // next retRows index to yield
+	retRows      []Row // collected RETURNING rows
+	retIdx       int   // next retRows index to yield
 }
 
 func newMergeOp(p *optimizer.Merge) *mergeOp { return &mergeOp{plan: p} }
@@ -42,8 +42,7 @@ func newMergeOp(p *optimizer.Merge) *mergeOp { return &mergeOp{plan: p} }
 // UPDATE and DELETE, but a row that turns out to be another version, or gone,
 // goes through the WHEN clauses again (ExecMergeMatched).
 type mergeRow struct {
-	op  *mergeOp
-	src Row // of the source, if there is one
+	op *mergeOp
 
 	latest Row // the version found in its place, if any
 	ptr    storage.ItemPointer
@@ -110,58 +109,27 @@ func (o *mergeOp) Open(ctx *Context) error {
 
 func (o *mergeOp) Close() error { return nil }
 
-// collectReturningRow evaluates the RETURNING expressions for one MERGE action.
-// oldRow is the pre-action target row (nil = NULLs for INSERT).
-// newRow is the post-action target row (nil = NULLs for DELETE).
-// src is the source row (nil = NULLs for WHEN NOT MATCHED BY SOURCE).
-// The evaluation row has layout: [std || old || new || src] where std is the
-// post-action row for INSERT/UPDATE and pre-action row for DELETE.
-// M0100-0007.
-func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *catalog.Table, oldRow, newRow, src Row) error {
+// collectReturningRow evaluates RETURNING for one action. The rows of the target
+// are in its column order; there is no oldRow for an INSERT and no newRow for a
+// DELETE. src is the row of the source; oldTID and newTID are the places of the
+// rows, and tbl has the last one.
+func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, tbl *catalog.Table, oldRow, newRow, src Row, oldTID, newTID storage.ItemPointer) error {
 	if len(o.plan.Returning) == 0 {
 		return nil
 	}
-	n := len(o.plan.Target.Columns)
-	nullRow := make(Row, n)
-
-	var stdRow, oldR, newR Row
-	switch action {
-	case optimizer.MergeActionInsert:
-		stdRow = newRow
-		oldR = nullRow
-		newR = newRow
-	case optimizer.MergeActionDelete:
-		stdRow = oldRow
-		oldR = oldRow
-		newR = nullRow
-	default: // UPDATE
-		stdRow = newRow
-		oldR = oldRow
-		newR = newRow
+	row, tid := newRow, newTID
+	if action == optimizer.MergeActionDelete {
+		row, tid = oldRow, oldTID
 	}
-
-	combined := make(Row, 3*n+len(o.plan.Source.Output()))
-	copy(combined[3*n:], src)
-	if len(stdRow) > 0 {
-		copy(combined[0:n], stdRow)
+	n, at := len(row), o.plan.OldNewAt
+	row = withOldNew(o.ctx, mergedRow(row, src), at, oldRow, newRow, tidDatum(tid, true))
+	if at > 0 && oldRow != nil {
+		row[at+n] = tidDatum(oldTID, true)
 	}
-	if len(oldR) > 0 {
-		copy(combined[n:2*n], oldR)
-	}
-	if len(newR) > 0 {
-		copy(combined[2*n:3*n], newR)
-	}
-
 	o.ctx.MergeAction = action
-	o.ctx.MergeOldRow = oldRow
-	o.ctx.MergeNewRow = newRow
-	retRow := make([]Datum, len(o.plan.Returning))
-	for i, expr := range o.returning.of(o.plan.Returning, o.plan.Target, tbl) {
-		val, err := evalExpr(expr, combined, o.ctx)
-		if err != nil {
-			return err
-		}
-		retRow[i] = val
+	retRow, err := evalReturning(o.ctx, o.returning.of(o.plan.Returning, o.plan.Target, tbl), returningSlot(row, tid, true))
+	if err != nil {
+		return err
 	}
 	o.retRows = append(o.retRows, retRow)
 	return nil
@@ -389,7 +357,7 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 		}
 		joined := mergedRow(m.toTarget(target), from)
 		conds := o.conds.of(o.when, o.plan.Target, m.tbl)
-		mr.latest, mr.gone, mr.src = nil, false, src
+		mr.latest, mr.gone = nil, false
 		for i, c := range o.plan.Clauses {
 			if c.Matched != (src != nil) || !c.Matched && !c.BySource {
 				continue
@@ -403,7 +371,7 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 			case optimizer.MergeActionUpdate:
 				_, err = o.updates[i].updateRow(m, ptr, row, from)
 			case optimizer.MergeActionDelete:
-				_, err = o.deletes.deleteRow(m, ptr, row, nil)
+				_, err = o.deletes.deleteRow(m, ptr, row, from)
 			}
 			if err != nil {
 				return err
@@ -580,7 +548,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 		return err
 	}
 	o.rowsAffected++
-	return o.collectReturningRow(optimizer.MergeActionInsert, insertTbl, nil, parentRow, src)
+	return o.collectReturningRow(optimizer.MergeActionInsert, insertTbl, nil, parentRow, src, ptr, ptr)
 }
 
 // mergedRow returns a new row that is the concatenation of target and source rows.

@@ -141,20 +141,16 @@ func TestLowerSingleLevelExists(t *testing.T) {
 // grows a param whose Arg is itself an ExecParamRef.
 func TestLowerTwoLevelForwarding(t *testing.T) {
 	cat := threeTablesCatalog(t)
-	// The inner correlation is deliberately NON-equi (`t3.a > t1.x`):
-	// an equijoin inner would be decorrelated inside the outer subplan
-	// into a semi join carrying the Level-2 ref on a join predicate —
-	// the LATERAL shape the lowering analysis conservatively refuses.
-	// Non-equi-only correlation bails the unnest (M14), so both levels
-	// survive as a true SubPlan chain.
-	sql := "SELECT x FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.y = 1 AND EXISTS (SELECT 1 FROM t3 WHERE t3.a > t1.x))"
+	// The OR keeps the outer sublink from being pulled up; the inner one
+	// does not read the query around it.
+	sql := "SELECT x FROM t1 WHERE x = 0 OR EXISTS (SELECT 1 FROM t2 WHERE t2.y = 1 AND EXISTS (SELECT 1 FROM t3 WHERE t3.a > t1.x))"
 	node, err := Plan(parseOne(t, sql), cat)
 	if err != nil {
 		t.Fatal(err)
 	}
 	outerEx := findExistsExprIn(node)
 	if outerEx == nil {
-		t.Fatalf("outer ExistsExpr missing (hasNestedSub guard should keep it):\n%s", planString(node))
+		t.Fatalf("outer ExistsExpr missing:\n%s", planString(node))
 	}
 	if len(outerEx.ParParam) != 1 {
 		t.Fatalf("outer ParParam = %v, want exactly one forwarded slot", outerEx.ParParam)

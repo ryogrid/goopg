@@ -83,11 +83,6 @@ func isAnalyzerAggregateName(name string) bool {
 // the clauses cover inside its subqueries and views is checked when those are
 // planned.
 func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
-	for _, lc := range s.Locking {
-		if s.WithTies && lc.WaitPolicy == parser.LockWaitSkipLocked {
-			return analyzeError(lc.Pos(), "0A000", "SKIP LOCKED and WITH TIES options cannot be used together")
-		}
-	}
 	if len(s.ValuesRows) > 0 {
 		return analyzeError(0, "0A000", s.Locking[0].Strength.String()+" cannot be applied to VALUES")
 	}

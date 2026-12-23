@@ -2448,19 +2448,18 @@ opt_nowait:
    last yacc-side rejects in already-routed classes.
 
    INTO is optional in legacy (parser.go parseMerge accepts a bare `MERGE t`),
-   and both the target and the source are base_table_refs — the same
-   nonterminal UPDATE/DELETE use — so a parenthesised sub-select source with an
-   alias comes for free.
+   the target is a base_table_ref, the nonterminal UPDATE/DELETE use, and the
+   source a table_ref, which may be a join.
    ========================================================================= */
 
 merge_stmt:
-		MERGE opt_INTO_kw base_table_ref USING base_table_ref ON a_expr merge_when_list opt_returning
-			{ $$ = setReturning(NewMergeStmt($<p>1, $3, $5, $7, $8), $9) }
+		MERGE opt_INTO_kw base_table_ref USING table_ref ON a_expr merge_when_list opt_returning
+			{ $$ = setReturning(NewMergeStmt($<p>1, $3, joinOperand(yylex.(*lexerState), $5), $7, $8), $9) }
 	/* gram.y MergeStmt: opt_with_clause MERGE INTO … (M0146-0085). Anchored at
 	   the MERGE keyword, as `with_clause DELETE_P` anchors at DELETE. */
-	| with_clause MERGE opt_INTO_kw base_table_ref USING base_table_ref ON a_expr merge_when_list opt_returning
+	| with_clause MERGE opt_INTO_kw base_table_ref USING table_ref ON a_expr merge_when_list opt_returning
 			{
-				m := NewMergeStmt($<p>2, $4, $6, $8, $9)
+				m := NewMergeStmt($<p>2, $4, joinOperand(yylex.(*lexerState), $6), $8, $9)
 				m.With = $1
 				$$ = setReturning(m, $10)
 			}

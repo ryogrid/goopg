@@ -60,6 +60,9 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 	if r == nil {
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "0A000", Message: "a cast is not supported as a function in FROM"}
 	}
+	if len(tf.ColDefs) > 0 {
+		return planRecordRoutine(rv, cat, r, bound.args, sourceIdx)
+	}
 	alias := rv.Alias
 	if alias == "" {
 		alias = strings.ToLower(tf.Name)

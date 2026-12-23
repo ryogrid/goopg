@@ -304,6 +304,7 @@ func EstimateRows(n Node) int64 {
 		if x.Routine != nil && x.Routine.ReturnsSet {
 			return int64(routineProRows(x.Routine))
 		}
+		return 1
 	case *FromUnnest:
 		// string_to_table has no support function: set_function_size_estimates
 		// takes its prorows, 1000 (M0149-0001h1a78f). A plain unnest keeps
@@ -1104,6 +1105,9 @@ func tableRows(tbl *catalog.Table) int64 {
 // `dpEntry.rows` from `filteredRows`, and Slice C's 3-part
 // hash-join cost reads the same field for build / probe inputs.
 type baseRelInfo struct {
+	// lateral are the relations whose columns the leaf reads: leaves of the
+	// statement, or items of the problem once searchOneProblem has the info.
+	lateral    RelSet
 	bindingIdx int
 	// sourceIdx mirrors `rangeBinding.sourceIdx` so
 	// `inferAnchoredEqualities` can translate a

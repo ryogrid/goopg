@@ -413,6 +413,9 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		if exprHasWindowFunc(expr) {
 			return analyzeError(expr.Pos(), "0A000", "window functions are not allowed in GROUP BY")
 		}
+		if expr == g && namesStarColumn(expr, s.Targets, ctx) {
+			continue
+		}
 		if _, err := analyzeExpr(expr, ctx); err != nil {
 			return err
 		}
@@ -493,6 +496,12 @@ func namesStarColumn(e parser.Expr, targets []parser.ResTarget, ctx *scope) bool
 				if col.Name == c.Column {
 					return true
 				}
+			}
+		}
+		if is, ok := t.Expr.(*parser.IndirectionStar); ok && !is.OfFunction() {
+			fields, known := rowFields(is.Source, ctx, ctx.cat)
+			if !known || slices.ContainsFunc(fields, func(f catalog.Column) bool { return f.Name == c.Column }) {
+				return true // or the planner reports it
 			}
 		}
 	}
@@ -2492,21 +2501,26 @@ func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error
 // functions fall back to a single column named after the alias (the
 // pre-M0103-0008 behaviour, sufficient for generate_series).
 //
-// WITH ORDINALITY appends a trailing int8 column, named from the last
-// explicit column alias when given (else "ordinality") — mirrors
-// wrapOrdinality (internal/planner/planner.go). The trailing alias is
-// stripped before dispatch so per-function cases below see only the
-// base-column aliases, same as the planner's colAliases[:len-1] slices.
+// WITH ORDINALITY appends an int8 column, named by the alias behind those of the
+// function's columns, else "ordinality".
 func tableFuncColumns(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
-	ordColName := "ordinality"
-	if tf.WithOrdinality && len(colAliases) > 0 {
-		ordColName = colAliases[len(colAliases)-1]
-		colAliases = colAliases[:len(colAliases)-1]
+	if len(tf.ColDefs) > 0 {
+		cols, _ := DefinedColumns(cat, tf.ColDefs)
+		return cols
+	}
+	if tf.WithOrdinality {
+		fn := *tf
+		fn.WithOrdinality = false
+		cols, name := tableFuncColumns(cat, schema, &fn, alias, colAliases), "ordinality"
+		if len(colAliases) > len(cols) {
+			name = colAliases[len(cols)]
+		}
+		return append(cols, catalog.Column{Name: name, Type: catalog.Type{Name: "int8"}, Ordinal: len(cols)})
 	}
 	var cols []catalog.Column
 	if len(tf.RowsFuncs) > 0 {
 		for _, f := range tf.RowsFuncs {
-			for _, c := range tableFuncColumns(cat, "", &parser.TableFuncRef{Name: f.Name, Args: f.Args, ArgNames: f.ArgNames, Variadic: f.Variadic}, f.Name, nil) {
+			for _, c := range tableFuncColumns(cat, "", &parser.TableFuncRef{Name: f.Name, Args: f.Args, ArgNames: f.ArgNames, Variadic: f.Variadic, ColDefs: f.ColDefs}, f.Name, nil) {
 				if c.Ordinal = len(cols); c.Ordinal < len(colAliases) {
 					c.Name = colAliases[c.Ordinal]
 				}
@@ -2520,9 +2534,6 @@ func tableFuncColumns(cat catalog.Catalog, schema string, tf *parser.TableFuncRe
 	// as the planner's binding has them (M0146-0165).
 	if uc := userFuncColumns(cat, schema, tf, alias, colAliases); uc != nil {
 		cols = uc
-	}
-	if tf.WithOrdinality {
-		cols = append(cols, catalog.Column{Name: ordColName, Type: catalog.Type{Name: "int8"}, Ordinal: len(cols)})
 	}
 	return cols
 }
@@ -2547,13 +2558,17 @@ func plainFunctionExists(cat catalog.Catalog, name string) bool {
 // Package optimizer sets it: the choice needs the types of the arguments.
 var RangeFunction func(cat catalog.Catalog, schema string, tf *parser.TableFuncRef) *catalog.Routine
 
-// userFuncColumns returns the result columns of a user-defined function called
-// in FROM, or nil when tf calls none.
-func userFuncColumns(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
+func rangeRoutine(cat catalog.Catalog, schema string, tf *parser.TableFuncRef) *catalog.Routine {
 	if cat == nil || len(tf.RowsFuncs) > 0 || RangeFunction == nil {
 		return nil
 	}
-	r := RangeFunction(cat, schema, tf)
+	return RangeFunction(cat, schema, tf)
+}
+
+// userFuncColumns returns the result columns of a user-defined function called
+// in FROM, or nil when tf calls none.
+func userFuncColumns(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
+	r := rangeRoutine(cat, schema, tf)
 	if r == nil {
 		return nil
 	}
@@ -4129,6 +4144,9 @@ func suggestConflictColumnHint(cols []catalog.Column, tblName, want string) stri
 // suggestAnalyzerColumnHint returns a HINT when a column in cols is within
 // edit distance 1 of want. Mirrors suggestColumnHint in the planner.
 func suggestAnalyzerColumnHint(cols []catalog.Column, qualifier, want string) string {
+	if len(want) < 2 {
+		return "" // more than half of it would be different (updateFuzzyAttrMatchState)
+	}
 	wl := strings.ToLower(want)
 	for _, c := range cols {
 		cl := strings.ToLower(c.Name)
@@ -4603,13 +4621,30 @@ var TypeNameExists func(cat catalog.Catalog, schema, name string) bool
 // them; false if the type of e is not known here.
 func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column, bool) {
 	anonymous := func(elems []parser.Expr) ([]catalog.Column, bool) {
-		cols := make([]catalog.Column, len(elems))
-		for i, el := range elems {
+		var cols []catalog.Column
+		add := func(t catalog.Type) {
+			cols = append(cols, catalog.Column{Name: fmt.Sprintf("f%d", len(cols)+1), Type: t})
+		}
+		for _, el := range elems {
+			of := el
+			if is, ok := el.(*parser.IndirectionStar); ok {
+				of = is.Source
+			}
+			if _, star := of.(*parser.StarExpr); star || of != el {
+				fields, known := rowFields(of, ctx, cat)
+				if !known {
+					return nil, false
+				}
+				for _, f := range fields {
+					add(f.Type)
+				}
+				continue
+			}
 			t, err := analyzeExpr(el, ctx)
 			if err != nil {
 				return nil, false
 			}
-			cols[i] = catalog.Column{Name: fmt.Sprintf("f%d", i+1), Type: t}
+			add(t)
 		}
 		return cols, true
 	}

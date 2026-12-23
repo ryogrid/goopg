@@ -10135,7 +10135,7 @@ func evalRowFuncCallVsSubqueryExpr(op parser.OpCode, rowArgs []optimizer.Expr, s
 	if err != nil {
 		return Datum{}, err
 	}
-	rightRow := slotRow(innerSlot)
+	rightRow := cloneRowOwned(slotRow(innerSlot))
 
 	// Drain: exactly one row allowed.
 	if _, err2 := innerOp.Next(); err2 != EOF {
@@ -10492,7 +10492,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 				if len(r) != 1 {
 					return nil, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("subquery used as IN argument returned %d columns, expected 1", len(r))}
 				}
-				out = append(out, r[0])
+				out = append(out, r[0].MaterializeArena())
 			}
 			pop()
 			if cacheable {
@@ -10518,7 +10518,7 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 			if len(r) != 1 {
 				return nil, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("subquery used as IN argument returned %d columns, expected 1", len(r))}
 			}
-			out = append(out, r[0])
+			out = append(out, r[0].MaterializeArena())
 		}
 		// Cache the result so subsequent rows with the same
 		// correlation values skip the inner-plan execution.
@@ -11052,7 +11052,7 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 	if len(row) != 1 {
 		return Datum{}, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("scalar subquery returned %d columns, expected 1", len(row))}
 	}
-	val := row[0]
+	val := row[0].MaterializeArena()
 	// Drain to ensure the subquery returned at most one row.
 	if _, err := op.Next(); err != EOF {
 		if err == nil {
@@ -11222,8 +11222,7 @@ func evalMultiAssignSubqRow(x *optimizer.MultiAssignSubqRow, row Row, ctx *Conte
 		return nil, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("subquery returned %d columns, expected %d", len(resultRow), x.NCols)}
 	}
 	// Clone result so it outlives the operator close.
-	result := make([]Datum, len(resultRow))
-	copy(result, resultRow)
+	result := []Datum(cloneRowOwned(resultRow))
 	// Drain to detect multiple rows.
 	if _, err2 := op.Next(); err2 != EOF {
 		if err2 == nil {
