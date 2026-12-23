@@ -118,11 +118,10 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	usable := true
 	if sj != nil {
 		j.Type = sj.Jointype
-		usable = (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
+		usable = (sj.Jointype == parser.JoinLeft || sj.Jointype == parser.JoinFull || sj.Jointype == parser.JoinSemi) && !sj.NullAware &&
 			relsSubset(sj.MinLefthand, outer.Relids) && relsSubset(sj.MinRighthand, inner.Relids)
 	}
 	var plain, implied, onEqual []Expr
-	pushed := false
 	for _, ri := range clauses {
 		if ri == nil {
 			continue
@@ -135,9 +134,8 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		}
 		switch {
 		case ri.pushedDown:
-			pushed = true
 			plain = append(plain, ri.clause)
-		case j.Type == parser.JoinLeft:
+		case j.Type == parser.JoinLeft || j.Type == parser.JoinFull:
 			// distribute_qual_to_rels puts the clauses that can be merged aside.
 			if ri.isEquijoin && !ri.ojHeld {
 				onEqual = append(onEqual, ri.clause)
@@ -161,7 +159,6 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 
 	c := newForeignJoinContext(outer.foreign.Env, joinrel, j)
 	c.search, c.QueryPathkeys = s, outer.foreign.QueryPathkeys
-	c.tookPushed = pushed
 	joinrel.foreign = c
 	r, ok := c.Scan.Routine.(FdwJoinRoutine)
 	if !ok || !usable || !c.joinable() {
@@ -295,21 +292,12 @@ func (s *searchCtx) foreignJoinNeed(c *FdwRelContext, relids RelSet) []bool {
 			continue
 		}
 		pos := ri.clause.Pos()
-		if relsSubset(ri.relids, relids) && !ri.pushedDown {
+		if relsSubset(ri.relids, relids) {
 			if _, isOpen := done[pos]; !isOpen || done[pos] != nil {
 				done[pos] = append(done[pos], ri.clause)
 			}
 		} else {
 			done[pos] = nil
-			open = append(open, ri.clause)
-		}
-	}
-	if c.tookPushed {
-		for _, ri := range s.pushedDown {
-			done[ri.clause.Pos()] = append(done[ri.clause.Pos()], ri.clause)
-		}
-	} else {
-		for _, ri := range s.pushedDown {
 			open = append(open, ri.clause)
 		}
 	}
@@ -634,21 +622,6 @@ func isColumnProject(p *Project) bool {
 		}
 	}
 	return true
-}
-
-// foreignTookPushed reports a searched tree whose foreign join has the delayed
-// conditions of WHERE already.
-func foreignTookPushed(n Node) bool {
-	for {
-		if fs, ok := n.(*ForeignScan); ok {
-			return fs.ctx != nil && fs.ctx.tookPushed
-		}
-		kids, _ := planChildNodes(n)
-		if len(kids) != 1 {
-			return false
-		}
-		n = kids[0]
-	}
 }
 
 // RelationIndex is a number for the relation that no other of the query has: the

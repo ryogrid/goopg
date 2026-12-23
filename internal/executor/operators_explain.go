@@ -3876,6 +3876,9 @@ func formatJoinFilter(p *optimizer.Join, reg *subPlanReg, qualify bool) string {
 	// M0146-0129: a lone constant prints bare — show_qual deparses the
 	// qual as written and ruleutils never parenthesizes a Const
 	// (`Join Filter: false` over a dummy nullable side).
+	if _, null := residual.(*optimizer.NullConst); null {
+		return "NULL::boolean"
+	}
 	if isLiteralOneTimeFilterConst(residual) {
 		return formatExprQual(residual, reg, qualify)
 	}

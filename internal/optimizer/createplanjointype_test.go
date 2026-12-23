@@ -62,10 +62,8 @@ func TestPlanJoinTypeForMapsEveryGeneratedJointype(t *testing.T) {
 	if got := planJoinTypeFor(nil, "test"); got != JoinTypeInner {
 		t.Errorf("planJoinTypeFor(nil) = %v, want JoinTypeInner", got)
 	}
-	// FULL has no arm. It is declined at path generation, so arriving here is
-	// a producer bug and must be loud rather than silently planned as an inner
-	// join that drops the rows a full join exists to keep.
-	for _, bad := range []parser.JoinType{parser.JoinFull, parser.JoinCross} {
+	// CROSS has no arm: the search makes INNER of it.
+	for _, bad := range []parser.JoinType{parser.JoinCross} {
 		func() {
 			defer func() {
 				if recover() == nil {

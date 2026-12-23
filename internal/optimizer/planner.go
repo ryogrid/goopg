@@ -259,6 +259,9 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// child rel its own translated copy (appendrel_pushdown.go).
 	node = prunePlan(node, cat)
 	pushAppendRelRestrictions(node)
+	if st.fdwErr != nil {
+		return nil, 0, st.fdwErr
+	}
 	if st.foreignLeaves {
 		// Before the passes that rewrite expressions, so that the wrappers'
 		// expressions take part in them.

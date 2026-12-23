@@ -1,6 +1,8 @@
 package optimizer
 
 import (
+	"strings"
+
 	"math"
 	"sort"
 
@@ -63,6 +65,8 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			cost := 1.0
 			if n.Op != nil {
 				cost = n.Op.Cost
+			} else if strings.EqualFold(n.Name, "coalesce") {
+				cost = 0 // cost_qual_eval_walker has no charge for a CoalesceExpr
 			}
 			perTuple += cost
 		case *IsDistinctFromExpr:

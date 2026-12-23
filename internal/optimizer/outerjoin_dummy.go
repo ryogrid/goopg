@@ -71,6 +71,9 @@ func dummyJoin(j *Join) bool {
 	return false
 }
 
+// NeverMatches reports whether the join condition is FALSE or NULL.
+func (n *Join) NeverMatches() bool { return constantFalseConjunct(n.Predicate) }
+
 // constantFalseConjunct reports whether e has a top-level conjunct that is a
 // constant FALSE or NULL (restriction_is_constant_false).
 func constantFalseConjunct(e Expr) bool {

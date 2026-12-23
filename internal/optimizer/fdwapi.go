@@ -88,8 +88,6 @@ type FdwRelContext struct {
 	joinNumber int
 	// localPath computes a join here, for EvalPlanQual.
 	localPath *Path
-	// tookPushed says that the join has the delayed conditions of WHERE.
-	tookPushed bool
 }
 
 // ForeignPlan is what GetForeignPlan decides about a ForeignScan.

@@ -139,6 +139,30 @@ func mergeableKeys(keys, residual []*restrictInfo) (mkeys, mres []*restrictInfo)
 	return mkeys, append(mres, residual...)
 }
 
+// mergeAllowed is mergejoin_allowed (select_mergejoin_clauses, joinpath.c): the
+// joins that emit unmatched inner rows need every clause to be a merge clause.
+// A constant does not count, so FULL JOIN ON true is a merge join without a
+// clause.
+func mergeAllowed(jt parser.JoinType, residual []*restrictInfo) bool {
+	if !useAllMergeClauses(jt) {
+		return true
+	}
+	for _, ri := range residual {
+		if ri.pushedDown {
+			continue
+		}
+		if _, isConst := ri.clause.(*BooleanConst); !isConst && !constantFalseConjunct(ri.clause) {
+			return false
+		}
+	}
+	return true
+}
+
+// useAllMergeClauses is useallclauses of match_unsorted_outer.
+func useAllMergeClauses(jt parser.JoinType) bool {
+	return jt == parser.JoinRight || jt == parser.JoinRightAnti || jt == parser.JoinFull
+}
+
 // isKeyableFor is `clause_sides_match_join` for one clause: the equality's two
 // operands must land on opposite sides of this join, in either order.
 //
@@ -197,14 +221,10 @@ func isKeyableFor(ri *restrictInfo, outer, inner RelSet) bool {
 // such handling, so a merge path for SEMI/ANTI would multiply rows exactly
 // the way this comment used to warn ALL keyed operators would.
 //
-// FULL is DECLINED outright, in both directions (C-03c). goopg's executor has
-// no FULL hash semantics, so `createPlanNode` has no arm that could emit one and
-// every arm below would silently drop the unmatched rows a full join exists to
-// keep. A FULL joinrel therefore ends the level with an empty pathlist, which
-// `joinSearch` reports as an error (joinsearchlevel.go:305) and the planner
-// answers by falling back to the syntactic join shape — the same outcome the
-// pre-C-03 tree reaches by declining the whole search for FULL, and the reason
-// this is inert. Deferral ledger: `C-03c FULL-join-search-decline`.
+// FULL is the same join in both directions (joinrels.c, JOIN_FULL). It has hash
+// and merge paths only; if no clause allows one, the joinrel has no path and
+// joinSearch raises errFullJoinConditions.
+//
 // uniqueSide is joinpath.c's private JOIN_UNIQUE_OUTER/JOIN_UNIQUE_INNER
 // sentinel (joinpath.c:116-121, quoted in design doc §16.1): PG's own comment
 // is explicit that these "are not allowed to propagate outside this module"
@@ -248,8 +268,7 @@ func jointypeForDirection(sjinfo *SpecialJoinInfo, outer, inner *RelOptInfo, cp 
 		// synthesises one must not accidentally take the outer-join path.
 		return parser.JoinInner, uniqueSideNone, true
 	case parser.JoinFull:
-		// See the FULL note above: no direction, no path, no plan.
-		return parser.JoinFull, uniqueSideNone, false
+		return parser.JoinFull, uniqueSideNone, true
 	case parser.JoinLeft:
 		// Forward: the outer covers MinLefthand, the inner MinRighthand —
 		// PG's JOIN_LEFT arm (joinrels.c:932-935).
@@ -518,7 +537,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 		// M0146-0207: a SubPlan key is a hash clause only; the merge arms
 		// evaluate it with the residual.
 		mkeys, mres := mergeableKeys(keys, residual)
-		if len(mkeys) > 0 {
+		if mergeAllowed(jt, mres) && (len(mkeys) > 0 || jt == parser.JoinFull) {
 			if !mergeDeclined {
 				// extra->inner_unique (joinpath.c:152-179): false for SEMI
 				// and ANTI, true for a unique-ified inner, else whether the
@@ -542,7 +561,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 					return s.mergeJoinTuples(mc, outer.Rows, inner.Rows)
 				}
 				scanSelFor := func(mc []*restrictInfo) mergeScanSel {
-					return s.mergeJoinScanSel(mc, outer.Relids)
+					return s.mergeJoinScanSel(mc, outer.Relids).forJoin(jt)
 				}
 				sortInnerAndOuter(s, joinrel, outer, inner, cp, jt, innerUnique, mkeys, mres, mergeTuplesFor, scanSelFor, paramSrc, mu)
 				// PG's arm 2, `match_unsorted_outer` (:290), sits between arm 1

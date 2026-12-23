@@ -165,7 +165,7 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 	pairs := make([]joinKeyPair, 0, len(keys))
 	equated := make(map[string]bool, len(keys))
 	for _, ri := range keys {
-		pair, ok := s.joinKeyPairOf(ri, outer.Relids, inner.Relids)
+		pair, ok := s.uniqueKeyPairOf(ri, outer.Relids, inner.Relids)
 		if !ok {
 			if skipNonKeys {
 				continue
@@ -196,11 +196,31 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 		groupedLeafDistinctFor(inner.baseLeaf, innerRel, pairs)
 }
 
+// uniqueKeyPairOf is joinKeyPairOf whose outer operand may be any expression, as
+// in relation_has_unique_index_for: `f(outer) = inner.key` finds one row. The
+// pair has relation -1 for it.
+func (s *searchCtx) uniqueKeyPairOf(ri *restrictInfo, outer, inner RelSet) (joinKeyPair, bool) {
+	if p, ok := s.joinKeyPairOf(ri, outer, inner); ok || ri == nil || !ri.isEquijoin {
+		return p, ok
+	}
+	lr, lcol, lok, rr, rcol, rok := s.joinKeyOperandCols(ri)
+	if rok && relsSubset(ri.rightRelids, inner) && relsSubset(ri.leftRelids, outer) {
+		return joinKeyPair{rel: [2]int{-1, rr}, col: [2]string{"", rcol}, usable: true}, true
+	}
+	if lok && relsSubset(ri.leftRelids, inner) && relsSubset(ri.rightRelids, outer) {
+		return joinKeyPair{rel: [2]int{lr, -1}, col: [2]string{lcol, ""}, usable: true}, true
+	}
+	return joinKeyPair{}, false
+}
+
 // joinKeyType is the type of the pair's operand on side k: the column
 // reference's own, or the table column's where the reference carries none.
 func (s *searchCtx) joinKeyType(key Expr, pair joinKeyPair, k int) catalog.Type {
 	if t := exprType(key); t.Name != "" {
 		return t
+	}
+	if pair.rel[k] < 0 {
+		return catalog.Type{}
 	}
 	if tbl := s.relInfos[pair.rel[k]].table; tbl != nil {
 		for i := range tbl.Columns {

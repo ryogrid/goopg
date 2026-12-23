@@ -123,7 +123,7 @@ func (t *jtScopeTable) replaceLeaf(from, to Node) {
 func (t *jtScopeTable) addJoin(jn *Join, right *jtScopeTable) {
 	loLeft, loRight := 0, len(t.leaves)
 	switch jn.Type {
-	case JoinTypeInner, JoinTypeCross, JoinTypeLeft, JoinTypeRight:
+	case JoinTypeInner, JoinTypeCross, JoinTypeLeft, JoinTypeRight, JoinTypeFull:
 		if right != nil {
 			t.appendTable(right)
 		} else {
@@ -133,7 +133,7 @@ func (t *jtScopeTable) addJoin(jn *Join, right *jtScopeTable) {
 			t.poisoned = true
 			return
 		}
-		if jn.Type == JoinTypeLeft || jn.Type == JoinTypeRight {
+		if jn.Type == JoinTypeLeft || jn.Type == JoinTypeRight || jn.Type == JoinTypeFull {
 			t.links = append(t.links, jtScopeLink{kind: jtLinkOuter, loLeft: loLeft, loRight: loRight, hiRight: len(t.leaves), jn: jn})
 			return
 		}
