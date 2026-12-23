@@ -447,7 +447,7 @@ Found on the way: an index on a `serial` column was written with a collation in 
 
 **WAL of older versions.** There the image is the next record that names the page. When a change meets a page whose checksum fails, `restoreTornFromNextImage` takes that image first, with its own LSN; the change is then older than the page and is skipped. If the next record that names the page has no image of it, the error stays. That hides nothing: the image replaces the page in any case. A standby that streams old WAL does not do it; its restart does.
 
-**Not covered.** A row lock shared by several transactions (multixact) and the in-place change of `pg_database` have no change record, only the image on the first change; they are lost by a crash, as before.
+**Not covered.** A row lock shared by several transactions (multixact) and the in-place change of `pg_database` had no change record, only the image on the first change; §18 has them now.
 
 **Tests.** `testport/recovery_torn_page_test.go`: every page changed since the redo pointer is torn after a kill, with and without checksums; PostgreSQL 18.3 recovers such a directory. `change_record_image_test.go`: each record over torn pages, tuple kept or not, old WAL.
 
@@ -493,11 +493,44 @@ other rows cannot be decided; they are visible again. The server log names the t
 and the ctids of the rows that are visible again, before their pages change. `multixact-wal` in
 `goopg_features` ends this after the next checkpoint. A standby does not do it.
 
-Open: freezing and truncation. VACUUM leaves multis in the tables, relminmxid and
-datminmxid stay 1, and goopg never writes TRUNCATE_ID. This is right, since a smaller
-value is always allowed, and PostgreSQL's VACUUM on the directory freezes and truncates
-as usual; but pg_multixact only grows, and after two thousand million multis VACUUM does
-not end the error. relfrozenxid has the same gap: goopg has it in memory only.
+Freezing and truncation: next section.
+
+### Freezing, relfrozenxid and truncation
+
+goopg kept relfrozenxid in memory. The oldest one of the tables that had one was the
+limit up to which a checkpoint removed pg_xact, so a table that no VACUUM had frozen
+was left out: after a million transactions a rolled back row of such a table was
+visible. relminmxid did not exist.
+
+- `commands/vacuum/cutoffs.go` is `vacuum_get_cutoffs`, `freeze.go` is
+  `heap_prepare_freeze_tuple` and `FreezeMultiXactId`. xmin stays and gets
+  `HEAP_XMIN_FROZEN`. A page is frozen if one of its tuples has to be; PostgreSQL also
+  does it when that costs no extra image, goopg does not. A tuple whose xmin has
+  aborted or whose multi is not known is no error, but stays and holds the table's
+  horizon back; the log names the relation. An all-frozen page has no ids at all.
+- A new table starts with the oldest running transaction. VACUUM writes relfrozenxid and
+  relminmxid into the pg_class row and datfrozenxid and datminmxid, the minimum of
+  pg_class, into pg_database, in place with `XLOG_HEAP_INPLACE`
+  (`executor/frozen_ids.go`). They never go back. goopg's TOAST tables have no pg_class
+  row, so the horizon of the table is that of both. A VACUUM of the database takes
+  the catalogs too, and `goopg_relstats`, which is in no catalog and is read
+  for the minimum.
+- The autovacuum launcher takes the database with the oldest datfrozenxid or datminmxid
+  if that is older than autovacuum_freeze_max_age or its multixact sibling, also
+  template0.
+- VACUUM warns about a horizon that is held back and about multixacts near wraparound as
+  `vacuum_get_cutoffs` does. A full pg_multixact/members lowers the age
+  (`MultiXactMemberFreezeThreshold`).
+- A standby of goopg takes both ids into its catalog when it replays the in-place change
+  of a pg_class row (`StreamReplayer.SetInplaceReplayHook`).
+- After a checkpoint pg_xact is truncated up to the oldest datfrozenxid, pg_subtrans up to
+  the oldest running transaction, and pg_multixact up to the oldest datminmxid with
+  `XLOG_MULTIXACT_TRUNCATE_ID`. A transaction can have read a multi just before
+  VACUUM removed it from the row, so those that run when the horizon is seen must end
+  first, and a later checkpoint truncates. pg_control has oldestXid and oldestMulti, and a start
+  takes older transactions for committed.
+- A directory without `frozen-ids` in `goopg_features` gets datfrozenxid from its pg_class
+  rows at the first start. Until then nothing is truncated.
 
 ## 19. Foreign key queries lock the rows they find
 

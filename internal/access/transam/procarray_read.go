@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -61,6 +62,9 @@ func (m *Manager) assignXID(s *procSlot) storage.TransactionID {
 	m.xidMu.Lock()
 	defer m.xidMu.Unlock()
 	if next := m.xidgen.Peek(); next <= xidMaxSafe {
+		if mxs := m.multis.Load(); mxs != nil {
+			s.oldestMulti.Store(uint32(mxs.Next()))
+		}
 		s.xid.Store(uint64(next))
 	}
 	return m.xidgen.Allocate()
@@ -118,6 +122,61 @@ func (m *Manager) oldestProcXmin(snapshots bool) storage.TransactionID {
 		}
 	}
 }
+
+// OldestMulti is GetOldestMultiXactId: no running transaction is a member of a
+// MultiXactId before it.
+func (m *Manager) OldestMulti() multixact.MultiXactId {
+	mxs := m.multis.Load()
+	if mxs == nil {
+		return multixact.FirstMultiXactId
+	}
+	oldest := mxs.Next()
+	for i := range m.procArray.slots {
+		s := &m.procArray.slots[i]
+		if s.inTxn.Load() == 0 || s.xid.Load() == 0 {
+			continue
+		}
+		multi := multixact.MultiXactId(s.oldestMulti.Load())
+		if multi == multixact.InvalidMultiXactId {
+			multi = max(mxs.Counters().Oldest, multixact.FirstMultiXactId)
+		}
+		if multixact.Precedes(multi, oldest) {
+			oldest = multi
+		}
+	}
+	return oldest
+}
+
+// Running are transactions that ran at one time, also those without an xid.
+type Running map[*procSlot]uint32
+
+// RunningNow returns the transactions that run now.
+func (m *Manager) RunningNow() Running {
+	r := Running{}
+	for i := range m.procArray.slots {
+		s := &m.procArray.slots[i]
+		// In this order: a transaction that ends in between is not missed, only
+		// taken for one that runs on.
+		serial := s.serial.Load()
+		if s.inTxn.Load() != 0 {
+			r[s] = serial
+		}
+	}
+	return r
+}
+
+// Ended says whether all of them have ended.
+func (r Running) Ended() bool {
+	for s, serial := range r {
+		if s.serial.Load() == serial {
+			return false
+		}
+	}
+	return true
+}
+
+// SetMultiXacts tells the manager where MultiXactIds come from.
+func (m *Manager) SetMultiXacts(mxs *multixact.Store) { m.multis.Store(mxs) }
 
 // captureSnapshotFor takes a snapshot for the transaction in the slot s, whose
 // xmin is the lowest of its snapshots.

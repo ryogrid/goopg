@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -56,6 +57,7 @@ type StreamReplayer struct {
 	onPreparedFinish func(xid storage.TransactionID)
 	// onCatalogReplay / catalogDBs: the live catalog refresh (M0149-0010a).
 	onCatalogReplay func(dbOid uint32)
+	onInplaceReplay func(tag storage.BufferTag, line uint16)
 	// onApplied runs after each record is applied (SetAppliedHook).
 	onApplied func()
 	// onStatsDropReplay: pgstat_execute_transactional_drops (M0149-0032c).
@@ -163,6 +165,25 @@ func (sr *StreamReplayer) SetTwoPhaseReplayHooks(prepare func(endLSN uint64, sta
 // invalidation PG's commit records carry (XACT_XINFO_HAS_INVALS): the hook
 // refreshes the running standby's catalog so relations the primary created
 // become visible without a restart. Must be called before Run. M0149-0010a.
+// SetInplaceReplayHook installs fn, called after an XLOG_HEAP_INPLACE record of
+// pg_class changed the tuple at line: no commit follows, whose
+// refresh would find it. Must be called before Run.
+func (sr *StreamReplayer) SetInplaceReplayHook(fn func(tag storage.BufferTag, line uint16)) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	sr.onInplaceReplay = fn
+}
+
+func (sr *StreamReplayer) noteInplace(rec Record) {
+	x := rec.XLog
+	if sr.onInplaceReplay == nil || x == nil || x.Header.Rmid != RmgrHeap || x.Header.Info&xlogHeapOpMask != xlogHeapInplace || len(x.MainData) < 2 {
+		return
+	}
+	if b, ok := xlogBlockRefByID(x, 0); ok && b.Rel.RelOid == catalog.RelationRelationId {
+		sr.onInplaceReplay(storage.BufferTag{Rel: b.Rel, Block: b.Block}, binary.LittleEndian.Uint16(x.MainData))
+	}
+}
+
 // SetSequenceReplayHook installs fn, called after an XLOG_SEQ_LOG record
 // rebuilt the page of sequence relation rel (seq_redo), so the server's
 // sequence state follows the replayed page. M0149-0077a.
@@ -437,6 +458,7 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		// because the mvcc.Manager has its own lock; holding both would
 		// risk a deadlock with concurrent snapshot takers.
 		sr.noteCatalogBlocks(rec)
+		sr.noteInplace(rec)
 		if sr.onSeqReplay != nil && rec.XLog != nil && rec.XLog.Header.Rmid == RmgrSeq &&
 			rec.XLog.Header.Info&XLRRmgrInfoMask == xlogSeqLog {
 			if b, ok := xlogBlockRefByID(rec.XLog, 0); ok {

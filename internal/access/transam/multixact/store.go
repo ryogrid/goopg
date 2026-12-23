@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -62,13 +63,13 @@ const cacheSize = 4096
 // whoever waits for one could miss the member (MultiXactIdExpand, multixact.c).
 // The same set gets the same id while it is in memory (mXactCacheGetBySet).
 //
-// VACUUM does not truncate them yet: no table's relminmxid moves on, so Oldest
-// stays what PostgreSQL or the start has set.
+// A checkpoint removes those that no table can have any more (Truncate).
 type Store struct {
 	// mu is an RWMutex because Members is called for every row with a multi,
 	// while creation is rare (review/260831 TA-8).
 	mu         sync.RWMutex
 	next       MultiXactId
+	published  atomic.Uint32 // next, for Next
 	nextOffset uint32
 	oldest     MultiXactId
 	oldestDB   uint32
@@ -112,26 +113,26 @@ func NewStoreAt(next MultiXactId) *Store {
 	if next < FirstMultiXactId {
 		next = FirstMultiXactId
 	}
-	return &Store{
-		next: next,
-		cur:  newGeneration(),
-	}
+	s := &Store{cur: newGeneration()}
+	s.setNext(next)
+	return s
+}
+
+func (s *Store) setNext(next MultiXactId) {
+	s.next = next
+	s.published.Store(uint32(next))
 }
 
 // Next reports the MultiXactId that will be assigned to the next freshly-created
 // set (analogous to pg_control's nextMXact). A re-used set does not advance it.
-func (s *Store) Next() MultiXactId {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.next
-}
+func (s *Store) Next() MultiXactId { return MultiXactId(s.published.Load()) }
 
 // AdvancePast makes sure that multi is not given out (MultiXactAdvanceNextMXact).
 func (s *Store) AdvancePast(multi MultiXactId) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if int32(multi-s.next) >= 0 {
-		s.next = nextMulti(multi)
+		s.setNext(nextMulti(multi))
 		s.trimmed = false
 	}
 }
@@ -251,7 +252,8 @@ func (s *Store) CreateFromMembers(members []Member) (MultiXactId, error) {
 			return InvalidMultiXactId, fmt.Errorf("could not write MultiXactId %d to pg_multixact: %w", id, err)
 		}
 	}
-	s.next, s.nextOffset = nextMulti(id), end
+	s.nextOffset = end
+	s.setNext(nextMulti(id))
 	s.remember(id, sorted)
 	return id, nil
 }

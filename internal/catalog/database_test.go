@@ -215,8 +215,8 @@ func TestRegisterDatabaseDuringRecoveryAdvancesNextOID(t *testing.T) {
 // TestPgDatabaseExposesFrozenXidColumns pins the M0117-0008 catalog-parity
 // addition: pg_database now projects datfrozenxid and datminmxid so monitoring
 // queries (`age(datfrozenxid)`) and the intra-grant-inplace-db isolation spec
-// resolve the columns. With no user heap frozen yet datfrozenxid reports the
-// bootstrap FrozenTransactionID(2); datminmxid is the FirstMultiXactId(1) floor.
+// resolve the columns. Without an on-disk pg_database they are those of a
+// new cluster: FirstNormalTransactionId(3) and FirstMultiXactId(1).
 func TestPgDatabaseExposesFrozenXidColumns(t *testing.T) {
 	c := NewInMemory()
 	tbl, ok := c.ns(DefaultDBOid).tables["pg_catalog.pg_database"]
@@ -240,8 +240,8 @@ func TestPgDatabaseExposesFrozenXidColumns(t *testing.T) {
 		t.Fatalf("pg_database returned no rows")
 	}
 	for _, r := range rows {
-		if r[fi] != "2" {
-			t.Errorf("datfrozenxid = %q for db %q, want bootstrap floor 2", r[fi], r[1])
+		if r[fi] != "3" {
+			t.Errorf("datfrozenxid = %q for db %q, want FirstNormalTransactionId 3", r[fi], r[1])
 		}
 		if r[mi] != "1" {
 			t.Errorf("datminmxid = %q for db %q, want FirstMultiXactId 1", r[mi], r[1])

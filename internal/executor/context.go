@@ -671,11 +671,6 @@ type Context struct {
 	// after verifying all tuples are universally visible.
 	VM *storage.VisibilityMap
 
-	// FreezeMinAge is the vacuum_freeze_min_age GUC value (M0046-0005).
-	// VACUUM rewrites xmin → FrozenTransactionID for tuples older than
-	// currentXID − FreezeMinAge. Zero disables freezing.
-	FreezeMinAge int64
-
 	// Notices accumulates NOTICE messages emitted during statement execution
 	// (e.g. "table X does not exist, skipping" from DROP IF EXISTS).
 	// The server reads this after each statement and emits NoticeResponse

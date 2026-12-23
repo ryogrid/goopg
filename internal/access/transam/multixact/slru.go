@@ -327,9 +327,10 @@ func (s *Store) CatchUp(scan bool) error {
 	defer s.files.mu.Unlock()
 	s.trimmed = false
 	if f := s.files; f.next != InvalidMultiXactId && int32(f.next-s.next) > 0 {
-		s.next, s.nextOffset = f.next, f.nextOffset
+		s.nextOffset = f.nextOffset
+		s.setNext(f.next)
 	}
-	if f := s.files; f.oldest != InvalidMultiXactId && precedes(s.oldest, f.oldest) {
+	if f := s.files; f.oldest != InvalidMultiXactId && Precedes(s.oldest, f.oldest) {
 		s.oldest, s.oldestDB = f.oldest, f.oldestDB
 	}
 	s.limits = limits{}
@@ -344,7 +345,8 @@ func (s *Store) CatchUp(scan bool) error {
 		if end == 0 {
 			return nil
 		}
-		s.next, s.nextOffset = nextMulti(s.next), end
+		s.nextOffset = end
+		s.setNext(nextMulti(s.next))
 	}
 }
 

@@ -173,7 +173,7 @@ func clonePgDatabaseRowForCreate(tmpl Row, newOid uint32, name string, owner uin
 }
 
 // readPgDatabaseHeapRow scans the pg_database heap for the live tuple whose oid
-// matches, decoding it into a Row. Mirrors persistDatFrozenXID's page scan +
+// matches, decoding it into a Row. Mirrors the page scan +
 // liveness filter (a row is live iff xmin valid and xmax invalid).
 func readPgDatabaseHeapRow(ctx *Context, cols []catalog.Column, oid uint32) (Row, bool, error) {
 	if ctx == nil || ctx.Pool == nil {
@@ -232,7 +232,7 @@ func decodePgDatabaseRowOnPage(ctx *Context, slot *storage.Slot, cols []catalog.
 
 // PersistDatConnLimit does an in-place update of the on-disk pg_database
 // heap tuple (global/1262) for the database identified by dbOid, setting
-// datconnlimit to newLimit. It mirrors persistDatFrozenXID's heap_inplace_update
+// datconnlimit to newLimit. It mirrors the heap_inplace_update
 // pattern: scan every page, locate the live tuple whose oid matches dbOid,
 // decode it, overwrite the datconnlimit column, re-encode, and
 // PageReplaceItemRaw. The caller (nextVirtualPgDatabase) treats any error as
@@ -240,8 +240,7 @@ func decodePgDatabaseRowOnPage(ctx *Context, slot *storage.Slot, cols []catalog.
 // this heap write exists purely for restart durability and standby parity
 // (M0122-0006).
 //
-// Unlike persistDatFrozenXID, which hard-codes the session database's OID, this
-// takes dbOid explicitly because the UPDATE's WHERE clause can name any
+// This takes dbOid explicitly because the UPDATE's WHERE clause can name any
 // database.
 func PersistDatConnLimit(ctx *Context, dbOid uint32, newLimit int32) error {
 	if !catalogHeapSyncAvailable(ctx) {
@@ -303,7 +302,6 @@ func PersistDatTablespace(ctx *Context, dbOid, spcOid uint32) error {
 // tuple whose oid matches dbOid, performs an in-place overwrite of the
 // fixed-width column at ordinal ord (datconnlimit, dattablespace), and marks
 // the page dirty. done is true once the row has been located on this page.
-// Mirrors updatePgDatabaseTupleOnPage (operators_vacuum_datfrozenxid.go).
 func updatePgDatabaseIntColumnOnPage(ctx *Context, slot *storage.Slot, cols []catalog.Column, dbOid uint32, ord int, val int64) (updated, done bool, err error) {
 	slot.Lock()
 	defer slot.Unlock()

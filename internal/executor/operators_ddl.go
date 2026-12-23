@@ -5483,6 +5483,7 @@ afterExistsCheck:
 	}
 	tbl.OfTypeOID = ofTypeOID // typed table `OF type` → pg_class.reloftype (DU-002 slice 374)
 	tbl.Temp = s.Temporary
+	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
 		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -6866,6 +6867,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		return err
 	}
 	tbl.Temp = s.Temporary
+	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
 		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -7074,6 +7076,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		return err
 	}
 	tbl.Temp = s.Temporary
+	startFrozenIDs(o.ctx, tbl)
 	if s.Temporary {
 		tbl.TempOwner = sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)

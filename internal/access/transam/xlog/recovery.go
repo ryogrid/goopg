@@ -2997,10 +2997,7 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 			}
 			return true, nil
 		case xlogHeapInplace:
-			// xlogHeapInplace (M0117-0008 Part B, datfrozenxid-advanced
-			// pg_database) is emitted with full-page images; restore each
-			// block from its FPI.
-			if err := replayDecodedXLogHeapFPIBlocks(mgr, r, xlog); err != nil {
+			if err := replayDecodedXLogHeapInplace(mgr, r, xlog); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -3290,6 +3287,20 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 	default:
 		return false, unsupportedDecodedXLogOpcode(r)
 	}
+}
+
+// replayDecodedXLogHeapInplace is heap_xlog_inplace.
+func replayDecodedXLogHeapInplace(mgr *storage.Manager, r Record, xlog *XLogDecodedRecord) error {
+	block, ok := xlogBlockRefByID(xlog, 0)
+	if !ok || len(xlog.MainData) < 2 {
+		return fmt.Errorf("wal: xlog heap-inplace without block 0 or offset")
+	}
+	if block.HasImage && block.ImageApply {
+		return restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN))
+	}
+	return replayExistingXLogBlock(mgr, block, storage.LSN(r.EndLSN), func(page storage.Page) error {
+		return storage.PageOverwriteTuple(page, binary.LittleEndian.Uint16(xlog.MainData), block.Data)
+	})
 }
 
 // replayDecodedXLogHeapFPIBlocks restores all block references that carry a
@@ -5711,11 +5722,11 @@ const sizeOfLegacyXLHPFreezePlan = 11
 
 // decodeXLogHeapPrune parses a PG xl_heap_prune record's main data + block-0
 // sub-records into goopg's page-mutation inputs: the HOT redirect pairs, the
-// now-unused (reclaimed) slots, and the frozen slots (from the freeze plans'
+// now-unused (reclaimed) slots, and the freeze plans with their slots (from the
 // trailing offset array). Sub-records appear in flag order — freeze plans,
 // redirections, dead items (skipped; goopg has none), now-unused — with the
 // freeze offset array trailing after all of them.
-func decodeXLogHeapPrune(mainData, blockData []byte) (redirects [][2]uint16, dead, unused, frozenSlots []uint16, err error) {
+func decodeXLogHeapPrune(mainData, blockData []byte) (redirects [][2]uint16, dead, unused []uint16, plans []storage.FreezePlan, err error) {
 	if len(mainData) < sizeOfXLogHeapPruneData {
 		return nil, nil, nil, nil, fmt.Errorf("wal: invalid xlog heap-prune main-data len %d (want >= %d)", len(mainData), sizeOfXLogHeapPruneData)
 	}
@@ -5730,7 +5741,6 @@ func decodeXLogHeapPrune(mainData, blockData []byte) (redirects [][2]uint16, dea
 		return v, nil
 	}
 
-	nFreezeTuples := 0
 	if flags&xlhpHasFreezePlans != 0 {
 		nplans, e := read16()
 		if e != nil {
@@ -5751,8 +5761,9 @@ func decodeXLogHeapPrune(mainData, blockData []byte) (redirects [][2]uint16, dea
 			if off+planSize > len(blockData) {
 				return nil, nil, nil, nil, fmt.Errorf("wal: truncated xlog heap-prune freeze plan")
 			}
-			ntuples := binary.LittleEndian.Uint16(blockData[off+ntuplesAt : off+ntuplesAt+2])
-			nFreezeTuples += int(ntuples)
+			le, plan := binary.LittleEndian, blockData[off:]
+			plans = append(plans, storage.FreezePlan{Xmax: storage.TransactionID(le.Uint32(plan)), Infomask2: le.Uint16(plan[4:]), Infomask: le.Uint16(plan[6:]),
+				Slots: make([]uint16, le.Uint16(plan[ntuplesAt:]))})
 			off += planSize
 		}
 	}
@@ -5802,17 +5813,14 @@ func decodeXLogHeapPrune(mainData, blockData []byte) (redirects [][2]uint16, dea
 			unused[i] = v
 		}
 	}
-	if nFreezeTuples > 0 {
-		frozenSlots = make([]uint16, nFreezeTuples)
-		for i := range frozenSlots {
-			v, e := read16()
-			if e != nil {
-				return nil, nil, nil, nil, e
+	for _, plan := range plans {
+		for i := range plan.Slots {
+			if plan.Slots[i], err = read16(); err != nil {
+				return nil, nil, nil, nil, err
 			}
-			frozenSlots[i] = v
 		}
 	}
-	return redirects, dead, unused, frozenSlots, nil
+	return redirects, dead, unused, plans, nil
 }
 
 // replayDecodedXLogHeapPrune applies a PG xl_heap_prune to block 0's page:
@@ -5829,7 +5837,7 @@ func replayDecodedXLogHeapPrune(mgr *storage.Manager, r Record, xlog *XLogDecode
 	if block.HasImage && block.ImageApply {
 		return restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN))
 	}
-	redirects, dead, unused, frozenSlots, err := decodeXLogHeapPrune(xlog.MainData, block.Data)
+	redirects, dead, unused, plans, err := decodeXLogHeapPrune(xlog.MainData, block.Data)
 	if err != nil {
 		return err
 	}
@@ -5850,17 +5858,22 @@ func replayDecodedXLogHeapPrune(mgr *storage.Manager, r Record, xlog *XLogDecode
 	// line-pointer array, moving no tuple byte. The runtime twin is
 	// vacuum.vacuumDeadItemsPass -> storage.PageVacuumDeadItems.
 	if xlog.MainData[1]&xlhpCleanupLock == 0 && len(unused) > 0 &&
-		len(redirects) == 0 && len(dead) == 0 && len(frozenSlots) == 0 {
+		len(redirects) == 0 && len(dead) == 0 && len(plans) == 0 {
 		if _, err := storage.PageVacuumDeadItems(page, unused); err != nil {
 			return fmt.Errorf("wal: xlog heap vacuum-cleanup: %w", err)
 		}
 		storage.MustHeader(page).SetLSN(storage.LSN(r.EndLSN))
 		return mgr.WriteBlock(block.Rel, block.Block, page)
 	}
-	if len(frozenSlots) > 0 {
-		if err := storage.PageFreezeBySlots(page, frozenSlots); err != nil {
-			return fmt.Errorf("wal: xlog heap-prune freeze: %w", err)
-		}
+	// An odd length is the layout of old records, whose plans are no use
+	// (decodeXLogHeapPrune).
+	if len(block.Data)%2 == 1 && len(plans) > 0 {
+		err = storage.PageFreezeBySlots(page, plans[0].Slots)
+	} else {
+		err = storage.PageExecuteFreezePlans(page, plans)
+	}
+	if err != nil {
+		return fmt.Errorf("wal: xlog heap-prune freeze: %w", err)
 	}
 	for _, rd := range redirects {
 		if err := storage.PageSetItemIDRedirect(page, rd[0], rd[1]); err != nil {

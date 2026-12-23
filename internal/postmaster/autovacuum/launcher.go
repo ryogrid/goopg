@@ -123,12 +123,15 @@ func (l *Launcher) Run(ctx context.Context) error {
 func (l *Launcher) tick(ctx context.Context, log *slog.Logger) {
 	log.Debug("autovacuum launcher tick")
 
+	p := l.params()
+	if err := l.vacuumOldDatabase(log, p); err != nil {
+		log.Error("autovacuum: vacuum to prevent wraparound failed", "error", err)
+	}
 	tables := l.loadTables()
 	if len(tables) == 0 {
 		return
 	}
 
-	p := l.params()
 	now := time.Now()
 
 	// Collect candidates with decisions, then process anti-wraparound
@@ -195,6 +198,38 @@ func (l *Launcher) tick(ctx context.Context, log *slog.Logger) {
 	}
 }
 
+// vacuumOldDatabase vacuums the database with the oldest datfrozenxid or
+// datminmxid if that is too old, also one that nobody can connect to
+// (do_start_worker). Else it would hold back the truncation of pg_xact.
+func (l *Launcher) vacuumOldDatabase(log *slog.Logger, p avParams) error {
+	if l.TxnMgr == nil || l.Pool == nil {
+		return nil
+	}
+	old, ok, err := executor.OldestFrozenIDs(l.Pool, l.TxnMgr, l.MultiXact)
+	if err != nil || !ok {
+		return err
+	}
+	var db uint32
+	if int64(int32(l.TxnMgr.NextXID()-old.XID)) > p.freeze.MaxAge {
+		db = old.XIDDatabase
+	} else if l.MultiXact != nil && int64(int32(l.MultiXact.Next()-old.Multi)) > l.MultiXact.FreezeMaxAge(p.freeze.MultiMaxAge) {
+		db = old.MultiDatabase
+	} else {
+		return nil
+	}
+	log.Info("autovacuum: vacuuming a database to prevent wraparound", "oid", db, "datfrozenxid", old.XID, "datminmxid", old.Multi)
+	ctx := executor.NewContext()
+	ctx.Pool, ctx.TxnMgr, ctx.Catalog, ctx.MultiXact = l.Pool, l.TxnMgr, l.Cat, l.MultiXact
+	ctx.FSM, ctx.VM, ctx.CurrentDatabaseOid = l.FSM, l.VM, db
+	if l.GUCs != nil {
+		ctx.GetSetting = func(name string) (string, bool) {
+			v, ok := l.GUCs.Get(name)
+			return v.Value, ok
+		}
+	}
+	return executor.VacuumDatabase(ctx)
+}
+
 // runVacuum executes one autovacuum pass for a table. Anti-wraparound passes
 // run aggressively and ignore VM skips; regular passes skip all-visible pages
 // and honor the relfrozenxid skip-guard.
@@ -216,16 +251,8 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 		return
 	}
 	log.Info("autovacuum: running vacuum", "table", key, "wraparound", wrap)
-	nextXID := storage.TransactionID(0)
-	if l.TxnMgr != nil {
-		nextXID = l.TxnMgr.NextXID()
-	}
-
-	freezeBelow := freezeCutoff(nextXID, l.OldestXmin(), p, reloptionFreezeMinAge(tbl))
-	aggressive := wrap || aggressiveByAge(nextXID, tbl.RelFrozenXID, p)
-
 	vo := vacuum.VacuumOptions{
-		FSM: l.FSM, VM: l.VM, FreezeBelow: freezeBelow, Aggressive: aggressive,
+		FSM: l.FSM, VM: l.VM, MultiXact: l.MultiXact, Horizon: l.OldestXmin(),
 		Truncate: true, FailsafeAge: p.failsafeAge,
 		LockForTruncate: executor.TruncateLocker(rel.DBOid, tbl.OID, 0),
 	}
@@ -248,6 +275,22 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 	}
 	vo.CostLimit = limit
 	vo.CostPageHit, vo.CostPageMiss, vo.CostPageDirty = 1, 2, 20
+	ages := p.freeze
+	if tbl.AutovacuumFreezeMinAgeSet {
+		ages.MinAge = int64(tbl.AutovacuumFreezeMinAge)
+	}
+	if tbl.AutovacuumMultixactFreezeMinAgeSet {
+		ages.MultiMinAge = int64(tbl.AutovacuumMultixactFreezeMinAge)
+	}
+	dbOid := catalog.NamespaceDBOid(tbl.DBOid)
+	freezing, err := executor.StartFreezing(&vo, l.Pool, l.TxnMgr, l.Cat, dbOid, tbl, ages)
+	if err != nil {
+		log.Error("autovacuum: vacuum failed", "table", key, "error", err)
+		return
+	}
+	for _, w := range vo.Cutoffs.Warnings {
+		log.Warn(w, "table", key, "hint", vacuum.HeldBackHint)
+	}
 	stats, err := vacuum.VacuumWithOptions(l.Pool, l.TxnMgr, rel, vo)
 	if err != nil {
 		log.Error("autovacuum: vacuum failed", "table", key, "error", err)
@@ -259,21 +302,24 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 	// once every index is clean (lazy_vacuum, vacuumlazy.c; M0145-0008v).
 	if len(stats.DeadTIDs) > 0 && executor.VacuumRelationIndexes(l.Pool, l.TxnMgr, l.Cat, tbl, stats.DeadTIDs) {
 		if _, err := vacuum.VacuumDeadItems(l.Pool, rel, stats.DeadTIDs,
-			vacuum.Visibility{VM: l.VM, OldestXmin: stats.OldestXmin, FreezeBelow: freezeBelow}); err != nil {
+			vacuum.Visibility{VM: l.VM, OldestXmin: stats.OldestXmin}); err != nil {
 			log.Error("autovacuum: second heap pass failed", "table", key, "error", err)
 		}
 	}
 
-	// relfrozenxid skip-guard: non-aggressive passes that skipped
-	// visible-not-frozen pages cannot advance (vacuumlazy.c:884–892).
-	guardedSkip := stats.RelfrozenxidGuarded(aggressive)
-	if freezeBelow > 0 && !guardedSkip {
-		switch {
-		case stats.NewFrozenXID != 0:
-			tbl.RelFrozenXID = stats.NewFrozenXID
-		case stats.Frozen > 0:
-			tbl.RelFrozenXID = freezeBelow
-		}
+	parts := []vacuum.Stats{stats}
+	toast, has, err := executor.VacuumToast(l.Pool, l.TxnMgr, rel, vo)
+	if has {
+		parts = append(parts, toast)
+	}
+	if err == nil {
+		err = freezing.Finish(parts...)
+	}
+	if err == nil {
+		err = executor.UpdateDatabaseFrozenIDs(l.Pool, l.TxnMgr, l.MultiXact, l.Cat, dbOid)
+	}
+	if err != nil {
+		log.Error("autovacuum: vacuum failed", "table", key, "error", err)
 	}
 	log.Info("autovacuum: vacuum done", "table", key,
 		"pages", stats.Pages, "dead", stats.Dead, "live", stats.Live,
@@ -335,9 +381,7 @@ type avParams struct {
 	insThresh      int64
 	insScale       float64
 	maxThreshold   int64
-	freezeMaxAge   int64
-	freezeMinAge   int64
-	freezeTableAge int64
+	freeze         vacuum.FreezeAges
 	failsafeAge    int64
 }
 
@@ -349,8 +393,8 @@ func (l *Launcher) params() avParams {
 		// autovacuum_vacuum_max_threshold: guc_tables.c boot 100000000;
 		// -1 disables the cap (autovacuum.c: vac_max_thresh >= 0).
 		maxThreshold: 100_000_000,
-		freezeMaxAge: 200_000_000, freezeMinAge: 50_000_000, freezeTableAge: 150_000_000,
-		failsafeAge: 1_600_000_000,
+		freeze:       vacuum.DefaultFreezeAges(),
+		failsafeAge:  1_600_000_000,
 	}
 	g := func(name string) (int64, bool) {
 		if l.GUCs == nil {
@@ -401,21 +445,9 @@ func (l *Launcher) params() avParams {
 	if v, ok := g("autovacuum_vacuum_max_threshold"); ok && v >= -1 {
 		p.maxThreshold = v
 	}
-	if v, ok := g("autovacuum_freeze_max_age"); ok && v > 0 {
-		p.freezeMaxAge = v
-	}
-	if v, ok := g("vacuum_freeze_min_age"); ok && v >= 0 {
-		p.freezeMinAge = v
-	}
+	p.freeze.Read(g)
 	if v, ok := g("vacuum_failsafe_age"); ok && v > 0 {
 		p.failsafeAge = v
-	}
-	if v, ok := g("vacuum_freeze_table_age"); ok && v > 0 {
-		fta := v
-		if cap95 := p.freezeMaxAge * 95 / 100; fta > cap95 { // vacuum.c:1246
-			fta = cap95
-		}
-		p.freezeTableAge = fta
 	}
 	return p
 }
@@ -443,56 +475,23 @@ func (l *Launcher) OldestXmin() storage.TransactionID {
 	return l.TxnMgr.OldestXmin()
 }
 
-// freezeCutoff is vacuum.FreezeCutoff with autovacuum's parameters.
-// reloptionMinAge overrides the GUC min-age when set.
-func freezeCutoff(nextXID, oldestXmin storage.TransactionID, p avParams, reloptionMinAge int) storage.TransactionID {
-	eff := p.freezeMinAge
-	if reloptionMinAge > 0 {
-		eff = int64(reloptionMinAge)
-	}
-	return vacuum.FreezeCutoff(nextXID, oldestXmin, eff, p.freezeMaxAge)
-}
-
-// reloptionFreezeMinAge extracts the table's WITH (autovacuum_freeze_min_age)
-// override; 0 when unset (caller falls back to the GUC).
-func reloptionFreezeMinAge(tbl *catalog.Table) int {
-	if tbl.AutovacuumFreezeMinAgeSet {
-		return tbl.AutovacuumFreezeMinAge
-	}
-	return 0
-}
-
-// aggressiveByAge reports whether a table's relfrozenxid age has reached the
-// freeze_table_age cutoff. InvalidTransactionID/0 counts as INFINITE age —
-// upstream creates heaps with relfrozenxid = InvalidTransactionId (heap.c:325)
-// so a never-vacuumed table's first pass is aggressive (vacuum.c:1247–1249).
-func aggressiveByAge(nextXID, relFrozenXID storage.TransactionID, p avParams) bool {
-	if p.freezeTableAge <= 0 {
-		return true
-	}
-	var age int64
-	switch {
-	case relFrozenXID == storage.InvalidTransactionID || relFrozenXID == 0:
-		age = int64(nextXID)
-	default:
-		if nextXID > relFrozenXID {
-			age = int64(nextXID - relFrozenXID)
-		}
-	}
-	return age >= p.freezeTableAge
-}
-
-// wraparound reports the anti-wraparound emergency condition:
-// relfrozenxid older than nextXID − autovacuum_freeze_max_age
-// (autovacuum.c:3056–3062). Never-set relfrozenxid does NOT trigger here —
-// upstream guards with TransactionIdIsNormal (autovacuum.c:3064).
+// wraparound reports whether a table's relfrozenxid or relminmxid is so old that
+// it must be vacuumed (relation_needs_vacanalyze).
 func (l *Launcher) wraparound(tbl *catalog.Table, p avParams) bool {
-	if l.TxnMgr == nil || tbl.RelFrozenXID == storage.InvalidTransactionID || tbl.RelFrozenXID == 0 {
+	if l.TxnMgr == nil {
 		return false
 	}
-	nextXID := l.TxnMgr.NextXID()
-	return nextXID > tbl.RelFrozenXID &&
-		int64(nextXID-tbl.RelFrozenXID) > p.freezeMaxAge
+	maxAge, multiMaxAge := p.freeze.MaxAge, p.freeze.MultiMaxAge
+	if tbl.AutovacuumFreezeMaxAgeSet {
+		maxAge = min(maxAge, int64(tbl.AutovacuumFreezeMaxAge))
+	}
+	if tbl.AutovacuumMultixactFreezeMaxAgeSet {
+		multiMaxAge = min(multiMaxAge, int64(tbl.AutovacuumMultixactFreezeMaxAge))
+	}
+	if tbl.RelFrozenXID >= storage.FirstNormalTransactionID && int64(int32(l.TxnMgr.NextXID()-tbl.RelFrozenXID)) > maxAge {
+		return true
+	}
+	return l.MultiXact != nil && tbl.RelMinMXID != multixact.InvalidMultiXactId && int64(int32(l.MultiXact.Next()-tbl.RelMinMXID)) > l.MultiXact.FreezeMaxAge(multiMaxAge)
 }
 
 // loadTables returns every user table the launcher should consider for

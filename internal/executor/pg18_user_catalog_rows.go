@@ -598,6 +598,9 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	// gap into `index "…" contains corrupted page at block 0` (blocker #12).
 	// See pgClassRelhasindex for why it is not simply `len(indexes) > 0`.
 	frozenXID, frozenMXID := PGClassFrozenIDs(relkind)
+	if frozenXID != 0 {
+		frozenXID, frozenMXID = max(frozenXID, int64(tbl.RelFrozenXID)), max(frozenMXID, int64(tbl.RelMinMXID))
+	}
 	return Row{
 		NewIntDatum(int64(tbl.OID)), // oid
 		NewStringDatum(tbl.Name),    // relname (name)
