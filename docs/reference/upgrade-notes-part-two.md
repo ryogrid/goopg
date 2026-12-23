@@ -301,6 +301,41 @@ goopg.
 - Wrong options of `CREATE SEQUENCE` and `ALTER SEQUENCE` have the SQLSTATE 22023 as in
   PostgreSQL; it was 22003.
 
+## ALTER TABLE ... INHERIT and NO INHERIT
+
+Older versions kept what these statements change in memory only. After a restart a query
+of the parent **left out the rows** of a table added with `INHERIT`, and returned the rows
+of a table removed with `NO INHERIT` again. The new version finds the directory in that
+state and cannot know what was meant. Compare this list with what you expect, and repeat
+the statement where it differs:
+
+```sql
+SELECT inhparent::regclass AS parent, inhrelid::regclass AS child
+FROM pg_inherits JOIN pg_class ON oid = inhparent WHERE relkind = 'r' ORDER BY 1, 2;
+```
+
+`INHERIT` also added the columns that the child lacked. It is an error now, as in
+PostgreSQL, when a column is missing, has another type or lacks the parent's NOT NULL,
+and `NO INHERIT` is an error when the table is not a child.
+
+## Databases other than postgres
+
+In every database but `postgres`, older versions silently skipped some work:
+
+- **Constraint triggers that are `INITIALLY DEFERRED` were not run at COMMIT.** What such a
+  trigger should have refused is stored. To find them, in each database:
+
+  ```sql
+  SELECT tgrelid::regclass, tgname, tgfoid::regproc FROM pg_trigger
+  WHERE tgdeferrable AND NOT tgisinternal;
+  ```
+
+- Temporary tables with `ON COMMIT DELETE ROWS` or `ON COMMIT DROP` kept their rows.
+- Inherited columns could be dropped, renamed or given another type in one child or
+  partition only.
+- `pg_get_constraintdef`, `pg_indexes_size` and `satisfies_hash_partition` gave NULL or
+  an error.
+
 ## Directories that PostgreSQL uses too
 
 **Views and tables that are refused now.** For a directory made by PostgreSQL,

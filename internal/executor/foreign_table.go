@@ -236,7 +236,12 @@ func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) er
 				Detail:  "The new partition may contain only the columns present in parent."}
 		}
 	}
-	// MergeAttributesIntoExisting
+	return checkMergedColumns(cat, parent, child)
+}
+
+// checkMergedColumns holds MergeAttributesIntoExisting's checks of the columns
+// of a table that becomes a child or a partition of parent.
+func checkMergedColumns(cat catalog.Catalog, parent, child *catalog.Table) error {
 	for _, p := range parent.Columns {
 		if p.Dropped {
 			continue
@@ -255,6 +260,31 @@ func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) er
 		}
 		if differs("attcollation") {
 			return &ExecError{Code: "42P21", Message: fmt.Sprintf("child table \"%s\" has different collation for column \"%s\"", child.Name, p.Name)}
+		}
+		c := &child.Columns[i]
+		named := func(t *catalog.Table) bool {
+			return slices.ContainsFunc(t.NotNullConstraints, func(n catalog.NamedNotNullConstraint) bool {
+				return strings.EqualFold(n.ColName, p.Name) && !(t == parent && n.NoInherit)
+			})
+		}
+		if named(parent) && !c.NotNull && !named(child) {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" in child table \"%s\" must be marked NOT NULL", p.Name, child.Name)}
+		}
+		if p.GeneratedAlways && !c.GeneratedAlways {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" in child table must be a generated column", p.Name)}
+		}
+		if c.GeneratedAlways && !p.GeneratedAlways {
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" in child table must not be a generated column", p.Name)}
+		}
+		if p.GeneratedAlways && p.GeneratedVirtual != c.GeneratedVirtual {
+			kind := func(virtual bool) string {
+				if virtual {
+					return "VIRTUAL"
+				}
+				return "STORED"
+			}
+			return &ExecError{Code: "42804", Message: fmt.Sprintf("column \"%s\" inherits from generated column of different kind", p.Name),
+				Detail: fmt.Sprintf("Parent column is %s, child column is %s.", kind(p.GeneratedVirtual), kind(c.GeneratedVirtual))}
 		}
 	}
 	return nil

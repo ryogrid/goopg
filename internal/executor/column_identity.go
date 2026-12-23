@@ -254,11 +254,10 @@ func (o *ddlOp) dropExpression(tbl *catalog.Table, act parser.AlterTableAction, 
 	if only && o.hasInheritanceChildren(tbl) {
 		return &ExecError{Code: "0A000", Message: "ALTER TABLE / DROP EXPRESSION must be applied to child tables too"}
 	}
-	at, err := alteredColumn(tbl, act.ColumnName)
-	if err != nil {
+	if _, err := alteredColumn(tbl, act.ColumnName); err != nil {
 		return err
 	}
-	if tbl.Columns[at].Inherited && o.colStillInherited(tbl, act.ColumnName) {
+	if o.colStillInherited(tbl, act.ColumnName) {
 		return &ExecError{Code: "42P16", Message: "cannot drop generation expression from inherited column"}
 	}
 	targets := []*catalog.Table{tbl}

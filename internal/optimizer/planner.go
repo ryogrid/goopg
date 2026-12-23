@@ -5760,7 +5760,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if len(leaves) > 1 {
 						var chain []*catalog.Table
 						for anc := leaf; anc != nil && anc.PartitionParentOID != 0 && anc.PartitionParentOID != tbl.OID; {
-							p, ok := im.LookupTableByOID(anc.PartitionParentOID)
+							p, ok := im.LookupTableByOID(anc.PartitionParentOID, catalog.NamespaceDBOid(anc.DBOid))
 							if !ok {
 								break
 							}

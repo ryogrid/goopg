@@ -104,7 +104,7 @@ func partitionParentTable(im *catalog.InMemory, child *catalog.Table) *catalog.T
 			return nil
 		}
 	}
-	parent, ok := im.LookupTableByOID(poid)
+	parent, ok := im.LookupTableByOID(poid, catalog.NamespaceDBOid(child.DBOid))
 	if !ok {
 		return nil
 	}
@@ -596,7 +596,7 @@ func detachPartitionFKRefCheck(ctx *Context, parentTbl, childTbl *catalog.Table)
 			break
 		}
 	}
-	for _, fkTbl := range im.AllTables() {
+	for _, fkTbl := range im.AllTables(ctxSeqDBOid(ctx)) {
 		if fkTbl == nil {
 			continue
 		}

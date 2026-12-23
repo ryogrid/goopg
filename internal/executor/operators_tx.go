@@ -210,7 +210,10 @@ func (o *transactionOp) execCommit() error {
 		ApplyPendingPartitionAttaches(o.ctx, sess)
 		// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT (the
 		// inheritance link change was invisible to other sessions until now).
-		ApplyPendingInheritanceChanges(o.ctx, sess)
+		if err := ApplyPendingInheritanceChanges(o.ctx, sess); err != nil {
+			o.abortCommit(tx)
+			return err
+		}
 		// M0118-0008 (alter-table-4 perm 3): apply DROP TABLE removals deferred to
 		// COMMIT (the table's catalog row + the dropper's AccessExclusiveLock were
 		// kept visible to other sessions until now).

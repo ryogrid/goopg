@@ -1789,7 +1789,7 @@ func (o *ddlOp) checkPublicationsOrigin(subName, conninfo string, pubs []string,
 	if subRelsOf != "" && o.ctx.PubSub != nil {
 		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
 			for _, r := range o.ctx.PubSub.SubscriptionRels(o.ctx.PubSub.SubscriptionOID(subRelsOf, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-				if tbl, ok := im.LookupTableByOID(r.RelOID); ok && tbl != nil {
+				if tbl, ok := im.LookupTableByOID(r.RelOID, ctxSeqDBOid(o.ctx)); ok && tbl != nil {
 					schema := tbl.Schema
 					if schema == "" {
 						schema = "public"
@@ -4255,7 +4255,7 @@ afterExistsCheck:
 			}
 			typeName := strings.ToLower(c.Type.Name)
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				if base, ok := im.DomainBaseType(typeName); ok {
+				if base, ok := im.DomainBaseType(typeName, o.ctx.CurrentDatabaseOid); ok {
 					typeName, c.Type.IsArray = base.Name, c.Type.IsArray || base.IsArray
 				}
 			}
@@ -7812,7 +7812,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			if typ.Name == "" {
 				typ = catalog.Type{Name: "unknown"}
 			}
-			cols[i] = catalog.Column{Name: name, Type: typ, DeclaredTypeName: declaredTypeOfOrigin(o.ctx.Catalog, sc)}
+			cols[i] = catalog.Column{Name: name, Type: typ, DeclaredTypeName: declaredTypeOfOrigin(o.ctx, sc)}
 		}
 	} else {
 		// Fallback: use target list when planning fails (0A000 cases or cycles).
@@ -8949,7 +8949,7 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	// no-op in autocommit), so a concurrent SELECT on the parent blocks until the
 	// dropping transaction commits. M0118-0008 (detach-partition-concurrently-3).
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && tbl.DetachPendingEpoch != 0 && tbl.PartitionParentOID != 0 {
-		if parentTbl, ok2 := im.LookupTableByOID(tbl.PartitionParentOID); ok2 {
+		if parentTbl, ok2 := im.LookupTableByOID(tbl.PartitionParentOID, ctxSeqDBOid(o.ctx)); ok2 {
 			if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(parentTbl), lmgr.AccessExclusiveLock); err != nil {
 				if ee, ok3 := err.(*ExecError); ok3 && ee.Pos == 0 {
 					ee.Pos = name.Pos()
@@ -9911,7 +9911,7 @@ func ApplyPendingPartitionAttaches(ctx *Context, sess *BasicSession) {
 		return
 	}
 	for _, a := range attaches {
-		childTbl, ok := im.LookupTableByOID(a.ChildOID)
+		childTbl, ok := im.LookupTableByOID(a.ChildOID, ctxSeqDBOid(ctx))
 		if !ok {
 			// The child was dropped within the same transaction before commit;
 			// nothing to register.
@@ -9925,7 +9925,7 @@ func ApplyPendingPartitionAttaches(ctx *Context, sess *BasicSession) {
 		// arm (MergeAttributesIntoExisting, tablecmds.c:17500) — an ATTACH that
 		// was deferred to COMMIT must also mark the child's same-named columns
 		// Inherited, else the inherited-DDL guards stay off on the ATTACHed child.
-		if parentTbl, ok := im.LookupTableByOID(a.ParentOID); ok {
+		if parentTbl, ok := im.LookupTableByOID(a.ParentOID, ctxSeqDBOid(ctx)); ok {
 			markAttachedColumnsInherited(parentTbl, childTbl)
 		}
 		// fk-partitioned-1 (design 0118-0120): the partition is now registered
@@ -9937,76 +9937,6 @@ func ApplyPendingPartitionAttaches(ctx *Context, sess *BasicSession) {
 		// partition link too (M0149-0061k).
 		childTbl.PartitionParentOID = a.ParentOID
 		_ = resyncPartitionLinkCtx(ctx, childTbl)
-	}
-}
-
-// ApplyPendingInheritanceChanges performs the deferred catalog mutation for every
-// ALTER TABLE … {NO} INHERIT the AlterTableInherit/AlterTableNoInherit cases
-// deferred to COMMIT (the inheritance link was kept at its pre-statement state so
-// concurrent sessions did not see the change until now). Must run BEFORE
-// TxnMgr.Commit, mirroring ApplyPendingPartitionAttaches. A ROLLBACK discards the
-// changes via DiscardPendingInheritanceChanges instead. Design 0118-0080
-// (M0118-0008 alter-table-4).
-func ApplyPendingInheritanceChanges(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	changes := sess.TakePendingInheritanceChanges()
-	if len(changes) == 0 {
-		return
-	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	for _, ch := range changes {
-		if ch.NoInherit {
-			// Un-absorb the child's NOT NULL constraints BEFORE unregistering
-			// the edge, matching the immediate NO INHERIT path's ordering
-			// (RemoveInheritance's decrement loop runs while the relationship
-			// is still live) and mergeNotNullOnAttach's own twin call in the
-			// immediate AlterTableInherit case. M0134-0005r round 2.
-			if childTbl, okc := im.LookupTableByOID(ch.ChildOID); okc {
-				if parentTbl, okp := im.LookupTableByOID(ch.ParentOID); okp {
-					unmergeNotNullOnDetach(parentTbl, childTbl)
-				}
-			}
-			im.UnregisterInheritanceChild(ch.ParentOID, ch.ChildOID)
-		} else {
-			// Copy parent columns the child doesn't already have, matching the
-			// immediate (autocommit) INHERIT path. In alter-table-4 the child
-			// already has matching columns so this is a no-op.
-			if childTbl, okc := im.LookupTableByOID(ch.ChildOID); okc {
-				if parentTbl, okp := im.LookupTableByOID(ch.ParentOID); okp {
-					childCols := make(map[string]bool, len(childTbl.Columns))
-					for _, c := range childTbl.Columns {
-						childCols[strings.ToLower(c.Name)] = true
-					}
-					for _, pc := range parentTbl.Columns {
-						if !childCols[strings.ToLower(pc.Name)] {
-							childTbl.Columns = append(childTbl.Columns, pc)
-						}
-					}
-					// Absorb the child's NOT NULL constraints, matching the
-					// immediate AlterTableInherit path's mergeNotNullOnAttach
-					// call. ApplyPendingInheritanceChanges runs at COMMIT with
-					// no error-return channel (M0118-0008 alter-table-4) and PG
-					// raises these conflicts (42P17/42804) synchronously from
-					// ATExecAddInherit at ALTER TABLE statement time, not at
-					// commit — so reaching here with a still-live pending
-					// change means the statement-time path already accepted
-					// it. goopg does not yet re-run the equivalent check at
-					// statement time on the deferred path (M0118-0008's
-					// transactional-visibility deferral predates this merge),
-					// so a genuine conflict is possible here; ignore it rather
-					// than invent a mid-commit abort path — deferral candidate,
-					// M0134-0005r round 2.
-					_ = mergeNotNullOnAttach(parentTbl, childTbl, false)
-				}
-			}
-			im.RegisterInheritanceChild(ch.ParentOID, ch.ChildOID)
-		}
-		im.UnmarkInheritanceChangePending()
 	}
 }
 
@@ -11913,169 +11843,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 			}
 			return nil
-		case parser.AlterTableInherit:
-			// M0134-0183: a typed table's inheritance may not be changed.
-			// ATPrepAddInherit (postgres/src/backend/commands/tablecmds.c:
-			// 17237-17241) checks this before ATExecAddInherit even looks up
-			// the named parent, so it must precede the parent lookup below.
-			// 42809, no errposition.
-			if tbl.OfTypeOID != 0 {
-				return &ExecError{Code: "42809", Pos: 0, Message: "cannot change inheritance of typed table"}
-			}
-			// INHERIT parent_table — register the named table as a parent of tbl
-			// so that scanning the parent includes tbl's rows (M0097-0048).
-			parentTbl, ok := o.lookupTableWithSearch(act.InheritParent)
-			if !ok {
-				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.InheritParent.String())}
-			}
-			if parentTbl.Temp && !tbl.Temp {
-				return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot inherit from temporary relation \"%s\"", parentTbl.Name)}
-			}
-			// Take a transaction-scoped AccessExclusiveLock on the child being added
-			// to the inheritance tree, mirroring PG ATExecAddInherit. No-op in
-			// autocommit / for system catalogs. M0118-0008 (alter-table-4).
-			if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
-				if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
-					ee.Pos = act.Pos()
-				}
+		case parser.AlterTableInherit, parser.AlterTableNoInherit:
+			if err := o.changeInheritance(tbl, act, act.Kind == parser.AlterTableInherit); err != nil {
 				return err
-			}
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				// Self-inheritance.
-				if parentTbl.OID == tbl.OID {
-					return &ExecError{Code: "42P07", Pos: act.Pos(),
-						Message: fmt.Sprintf("cannot make relation inherit from itself")}
-				}
-				// Circular inheritance: tbl is already an ancestor of parentTbl.
-				if im.IsInheritanceDescendant(tbl.OID, parentTbl.OID) {
-					return &ExecError{Code: "42P07", Pos: act.Pos(),
-						Message: fmt.Sprintf("circular inheritance not allowed"),
-						Detail:  fmt.Sprintf("%q is an ancestor of %q", tbl.Name, parentTbl.Name)}
-				}
-				// Duplicate parent.
-				for _, existing := range im.InheritanceChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
-					if existing.OID == tbl.OID {
-						return &ExecError{Code: "42710", Pos: act.Pos(),
-							Message: fmt.Sprintf("relation %q would be inherited from more than once", parentTbl.Name)}
-					}
-				}
-				// Inside an explicit transaction, defer the registration (and the
-				// column/constraint merge below) to COMMIT so the new inheritance
-				// link is invisible to concurrent sessions until commit — PG
-				// transactional-DDL visibility (alter-table-4). In autocommit,
-				// apply immediately.
-				if defSess := o.inheritDeferSession(); defSess != nil {
-					defSess.AddPendingInheritanceChange(PendingInheritanceChange{
-						ParentOID:      parentTbl.OID,
-						ChildOID:       tbl.OID,
-						NoInherit:      false,
-						SavepointDepth: defSess.SavepointDepth(),
-					})
-					im.MarkInheritanceChangePending()
-					break
-				}
-				// Copy parent columns that the child doesn't already have.
-				// In PostgreSQL, ALTER TABLE child INHERIT parent validates that
-				// child already has matching columns; goopg v0 just ensures they
-				// are present.
-				childColByName := make(map[string]bool, len(tbl.Columns))
-				for _, c := range tbl.Columns {
-					childColByName[strings.ToLower(c.Name)] = true
-				}
-				for _, pc := range parentTbl.Columns {
-					if !childColByName[strings.ToLower(pc.Name)] {
-						tbl.Columns = append(tbl.Columns, pc)
-					}
-				}
-				// Absorb the child's NOT NULL constraints into the parent's,
-				// mirroring PG's CreateInheritance → MergeConstraintsIntoExisting
-				// (tablecmds.c:17422, :17636-17817), reached from ATExecAddInherit
-				// with ispartition=false. Run BEFORE registering the inheritance
-				// edge, matching PG's ordering (duplicate-parent check, then
-				// MergeAttributesIntoExisting/column merge, then
-				// MergeConstraintsIntoExisting, then StoreCatalogInheritance1) —
-				// a failed merge must NOT leave a half-registered edge behind, or
-				// a retried INHERIT falsely trips the duplicate-parent check
-				// above. M0134-0005r (design doc §25.4).
-				if err := mergeNotNullOnAttach(parentTbl, tbl, false); err != nil {
-					// PG raises these from MergeConstraintsIntoExisting
-					// (tablecmds.c:17638-17817) with no errposition(), so no
-					// cursor position is stamped — M0134-0005u.
-					return err
-				}
-				if catalogHeapSyncAvailable(o.ctx) {
-					if err := o.ctx.MaterializeWriterXID(); err == nil {
-						xmax := o.ctx.Tx.XID
-						for _, dbOid := range tableCatalogDBOids(o.ctx) {
-							deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-						}
-					}
-					if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-						return fmt.Errorf("DDL catalog sync: %w", syncErr)
-					}
-				}
-				im.RegisterInheritanceChild(parentTbl.OID, tbl.OID)
-			}
-		case parser.AlterTableNoInherit:
-			// NO INHERIT parent_table — unregister the inheritance relationship.
-			parentTbl, ok := o.lookupTableWithSearch(act.InheritParent)
-			if !ok {
-				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.InheritParent.String())}
-			}
-			// Take a transaction-scoped AccessExclusiveLock on the child being
-			// removed from the inheritance tree, mirroring PG ATExecDropInherit, so
-			// a concurrent SELECT on the parent that still includes this child (the
-			// unlink is deferred to commit below) blocks on this lock until commit.
-			// No-op in autocommit / for system catalogs. M0118-0008 (alter-table-4).
-			if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
-				if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
-					ee.Pos = act.Pos()
-				}
-				return err
-			}
-			// Un-absorb the child's NOT NULL constraints, mirroring PG's
-			// RemoveInheritance (tablecmds.c:17950-18144, decrement loop
-			// :18103-18125) — twin of the mergeNotNullOnAttach call in the
-			// AlterTableInherit case above. Run before the edge is unregistered
-			// / col.Inherited is cleared below, matching RemoveInheritance's own
-			// ordering (the decrement loop runs while the relationship is still
-			// live). M0134-0005r (design doc §25.4).
-			unmergeNotNullOnDetach(parentTbl, tbl)
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				// Inside an explicit transaction, defer the unregister to COMMIT so
-				// concurrent sessions keep seeing the child until commit (and a
-				// parent scan keeps including it, blocking on the lock above). In
-				// autocommit, unregister immediately. Silently ignores a relation
-				// that is not currently a child (matches PG on repeated NO INHERIT).
-				if defSess := o.inheritDeferSession(); defSess != nil {
-					defSess.AddPendingInheritanceChange(PendingInheritanceChange{
-						ParentOID:      parentTbl.OID,
-						ChildOID:       tbl.OID,
-						NoInherit:      true,
-						SavepointDepth: defSess.SavepointDepth(),
-					})
-					im.MarkInheritanceChangePending()
-				} else {
-					im.UnregisterInheritanceChild(parentTbl.OID, tbl.OID)
-				}
-			}
-			// M0134-0002 C9: clear the Inherited flag on the columns that came from
-			// this parent (PG decrements attinhcount per parent, ATExecDropInherit
-			// tablecmds.c ~17000). Without this the C9 inherited-DDL guards would
-			// keep firing on a now-local column after NO INHERIT (the atacc3 regress
-			// case), refusing renames/drops PG allows. A column shared with another
-			// surviving parent stays flagged — only single-parent columns flip here;
-			// per-parent attinhcount is the follow-up bookkeeping slice.
-			for i := range tbl.Columns {
-				if !tbl.Columns[i].Inherited {
-					continue
-				}
-				for _, pc := range parentTbl.Columns {
-					if strings.EqualFold(pc.Name, tbl.Columns[i].Name) {
-						tbl.Columns[i].Inherited = false
-						break
-					}
-				}
 			}
 		case parser.AlterTableSetStorage:
 			// SET STORAGE type — record on the catalog column AND rewrite the
@@ -13083,7 +12853,7 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 		// compositeFieldColumnType and resolve any domain to its base type.
 		ctt := compositeFieldColumnType(f.ColType)
 		typeName := strings.ToLower(ctt.Name)
-		if base, ok := im.DomainBaseType(typeName); ok && !ctt.IsArray {
+		if base, ok := im.DomainBaseType(typeName, o.ctx.CurrentDatabaseOid); ok && !ctt.IsArray {
 			typeName, ctt.IsArray = strings.ToLower(base.Name), base.IsArray
 		} else if ok {
 			typeName = im.ResolveColumnType(typeName)
@@ -17334,7 +17104,7 @@ func (o *ddlOp) colStillInherited(tbl *catalog.Table, colName string) bool {
 	if !ok {
 		return false
 	}
-	for _, parentOID := range tbl.InheritsParentOIDs {
+	for _, parentOID := range o.inheritanceParents(tbl) {
 		if o.parentStillHasColumn(im, parentOID, tbl.OID, colName) {
 			return true
 		}
@@ -17366,14 +17136,14 @@ func (o *ddlOp) colStillInherited(tbl *catalog.Table, colName string) bool {
 // regardless of any lingering column flag.
 func (o *ddlOp) parentStillHasColumn(im *catalog.InMemory, parentOID, childOID uint32, colName string) bool {
 	live := false
-	for _, child := range im.InheritanceChildren(parentOID) {
+	for _, child := range im.InheritanceChildren(parentOID, ctxSeqDBOid(o.ctx)) {
 		if child.OID == childOID {
 			live = true
 			break
 		}
 	}
 	if !live {
-		for _, child := range im.PartitionChildren(parentOID) {
+		for _, child := range im.PartitionChildren(parentOID, ctxSeqDBOid(o.ctx)) {
 			if child.OID == childOID {
 				live = true
 				break
@@ -17383,7 +17153,7 @@ func (o *ddlOp) parentStillHasColumn(im *catalog.InMemory, parentOID, childOID u
 	if !live {
 		return false
 	}
-	parent, ok := im.LookupTableByOID(parentOID)
+	parent, ok := im.LookupTableByOID(parentOID, ctxSeqDBOid(o.ctx))
 	if !ok {
 		return false
 	}
@@ -18041,7 +17811,7 @@ func RunOnCommitActions(ctx *Context, sess *BasicSession) error {
 	}
 	var toDrop []onCommitDropEntry
 	for _, a := range actions {
-		tbl, ok := im.LookupTableByOID(a.RelOID)
+		tbl, ok := im.LookupTableByOID(a.RelOID, ctxSeqDBOid(ctx))
 		if !ok {
 			// Relation already gone (dropped earlier, or its entry was left
 			// stale by a ROLLBACK). PG ignores entries marked deleted
@@ -18073,7 +17843,7 @@ func RunOnCommitActions(ctx *Context, sess *BasicSession) error {
 		}
 	}
 	for _, d := range toDrop {
-		if _, still := im.LookupTableByOID(d.tbl.OID); !still {
+		if _, still := im.LookupTableByOID(d.tbl.OID, ctxSeqDBOid(ctx)); !still {
 			// Already dropped this transaction — e.g. a partition whose parent's
 			// ON COMMIT DROP cascaded through it (temp.sql's
 			// temp_parted_oncommit_test2). PG's performMultipleDeletions passes
@@ -19742,7 +19512,7 @@ func (o *ddlOp) execDropFunction(s *parser.DropFunctionStmt) error {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			funcLower := strings.ToLower(s.Name.Name)
 			var depTables []string
-			for _, tbl := range im.AllTables() {
+			for _, tbl := range im.AllTables(ctxSeqDBOid(o.ctx)) {
 				for _, expr := range tbl.PartitionKeyExprs {
 					if funcExprContainsName(expr, funcLower) {
 						depTables = append(depTables, tbl.Name)
@@ -28951,7 +28721,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 	// live-hierarchy check keeps the guard off stale Inherited flags (a
 	// parent-side DROP COLUMN leaves the child flag set). PG emits no errposition
 	// here, so Pos is 0. 42P16.
-	if !fromDependency && tbl.Columns[dropIdx].Inherited && o.colStillInherited(tbl, act.ColumnName) {
+	if !fromDependency && o.colStillInherited(tbl, act.ColumnName) {
 		return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("cannot drop inherited column %q", act.ColumnName)}
 	}
 
@@ -29129,7 +28899,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	// (ATExecAlterColumnType, postgres/src/backend/commands/tablecmds.c:14436-14440),
 	// so Pos is act.Pos(). This fires BEFORE the partition-key guard, matching
 	// tablecmds.c's order (inherited :14436 precedes has_partition_attrs :14443).
-	if tbl.Columns[colIdx].Inherited && o.colStillInherited(tbl, act.ColumnName) {
+	if o.colStillInherited(tbl, act.ColumnName) {
 		return &ExecError{Code: "42P16", Pos: act.Pos(),
 			Message: fmt.Sprintf("cannot alter inherited column %q", act.ColumnName)}
 	}

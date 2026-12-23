@@ -355,7 +355,7 @@ func (t *partitionTree) strayRows() (bool, error) {
 			return false, err
 		}
 		list := cols[0][0]
-		if err := t.exec(fmt.Sprintf("WITH stray AS (DELETE FROM ONLY %s RETURNING %s) INSERT INTO %s (%s) SELECT %s FROM stray",
+		if err := t.exec(fmt.Sprintf("WITH stray AS (DELETE FROM ONLY %s RETURNING %s) INSERT INTO %s (%s) OVERRIDING SYSTEM VALUE SELECT %s FROM stray",
 			p.name, list, t.name, list, list)); err != nil {
 			return false, err
 		}

@@ -418,7 +418,7 @@ func partitionParentOf(cat catalog.Catalog, child *catalog.Table) *catalog.Table
 	if !ok {
 		return nil
 	}
-	t, ok := lk.LookupTableByOID(child.PartitionParentOID)
+	t, ok := lk.LookupTableByOID(child.PartitionParentOID, catalog.NamespaceDBOid(child.DBOid))
 	if !ok {
 		return nil
 	}

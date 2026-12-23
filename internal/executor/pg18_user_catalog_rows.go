@@ -671,7 +671,7 @@ func pgClassRelhasindex(cat catalog.Catalog, tbl *catalog.Table) bool {
 	if !pgIndexTupleKeys || cat == nil || tbl == nil {
 		return false
 	}
-	idxs := cat.IndexesOnTable(tbl)
+	idxs := cat.IndexesOnTable(tbl, catalog.NamespaceDBOid(tbl.DBOid))
 	if len(idxs) == 0 {
 		return false
 	}

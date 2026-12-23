@@ -111,7 +111,7 @@ func relationByArg(d Datum, im *catalog.InMemory, ctx *Context) (*catalog.Table,
 		}
 		relOID = uint32(r.Int)
 	}
-	tbl, ok := im.LookupTableByOID(relOID)
+	tbl, ok := im.LookupTableByOID(relOID, ctxSeqDBOid(ctx))
 	if !ok {
 		if d.Kind == KindInt {
 			return nil, relOID, false, nil

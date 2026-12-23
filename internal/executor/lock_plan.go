@@ -117,6 +117,9 @@ type relDefinition struct {
 
 func (ctx *Context) relDefinition(t *catalog.Table) relDefinition {
 	d := relDefinition{rel: ctx.Catalog.RelFileNode(t), columns: slices.Clone(t.Columns)}
+	for i := range d.columns { // no matter to a plan, and NO INHERIT clears it
+		d.columns[i].Inherited = false
+	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(t, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		d.indexes = append(d.indexes, ctx.Catalog.IndexRelFileNode(idx))
 	}

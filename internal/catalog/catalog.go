@@ -5374,7 +5374,7 @@ func (c *InMemory) StatisticsByOID(oid uint32) (*StatisticsObject, bool) {
 // the FROM relation is schema-qualified to match pg_dump's empty search_path.
 // Returns "" when the object carries an expression target (not reconstructable by
 // this simple-column path). DU-002 slice 314.
-func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject) string {
+func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject, dbOid ...uint32) string {
 	// Decline only when the ON list had an expression target that could not be
 	// captured (HasExpr set but no deparsed Exprs) — reconstructing it would drop
 	// the expression and silently corrupt the object on restore. DU-002 slice 316.
@@ -5444,7 +5444,7 @@ func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject) string {
 	// generate_relation_name always qualifies).
 	sb.WriteString(" FROM ")
 	relSchema, relName := schema, ""
-	if tbl, ok := c.LookupTableByOID(obj.TableOID); ok {
+	if tbl, ok := c.LookupTableByOID(obj.TableOID, dbOid...); ok {
 		relName = tbl.Name
 		if tbl.Schema != "" {
 			relSchema = tbl.Schema

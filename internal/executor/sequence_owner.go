@@ -109,7 +109,7 @@ func columnSequence(cat catalog.Catalog, tbl *catalog.Table, column string, dbOi
 			return ""
 		}
 		if parent, ok := im.PartitionParentOf(tbl.OID); ok {
-			if p, ok := im.LookupTableByOID(parent); ok {
+			if p, ok := im.LookupTableByOID(parent, dbOid); ok {
 				return columnSequence(cat, p, column, dbOid)
 			}
 		}

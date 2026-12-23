@@ -1380,7 +1380,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// (detach-partition-concurrently-3).
 	if o.lockParentOID != 0 {
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID); ok2 {
+			if parentTbl, ok2 := im.LookupTableByOID(o.lockParentOID, ctxSeqDBOid(ctx)); ok2 {
 				if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(parentTbl)); err != nil {
 					if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.pos
@@ -3508,7 +3508,7 @@ func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 	if !ok || named == nil || leaf == nil || leaf.PartitionParentOID == 0 {
 		return nil
 	}
-	cur, found := im.LookupTableByOID(leaf.PartitionParentOID)
+	cur, found := im.LookupTableByOID(leaf.PartitionParentOID, ctxSeqDBOid(ctx))
 	for guard := 0; found && cur != nil && cur.OID != named.OID && guard < 8; guard++ {
 		if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(cur)); err != nil {
 			return err
@@ -3516,7 +3516,7 @@ func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 		if cur.PartitionParentOID == 0 {
 			break
 		}
-		cur, found = im.LookupTableByOID(cur.PartitionParentOID)
+		cur, found = im.LookupTableByOID(cur.PartitionParentOID, ctxSeqDBOid(ctx))
 	}
 	return nil
 }
@@ -5043,7 +5043,7 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 		// the generic heap scan against the virtual catalog.
 		return true, nil
 	}
-	tbl, found := im.LookupTableByOID(oid)
+	tbl, found := im.LookupTableByOID(oid, ctxSeqDBOid(o.ctx))
 	if !found || tbl == nil {
 		return true, nil // already gone → 0 rows affected
 	}
@@ -5094,7 +5094,7 @@ func (o *deleteOp) pgClassDeleteTargetOID() (uint32, bool) {
 		}
 	case "relname":
 		if name := d.StringValue(); name != "" {
-			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil {
+			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, ctxSeqDBOid(o.ctx)); ok && tbl != nil {
 				return tbl.OID, true
 			}
 		}

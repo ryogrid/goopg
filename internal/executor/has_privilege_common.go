@@ -204,7 +204,7 @@ func evalHasTablePrivilege(args []Datum, ctx *Context, pos int) (Datum, error) {
 		}
 		relOID = uint32(d.Int)
 	}
-	tbl, ok := im.LookupTableByOID(relOID)
+	tbl, ok := im.LookupTableByOID(relOID, ctxSeqDBOid(ctx))
 	if !ok {
 		if objArg.Kind == KindInt {
 			return NullDatum, nil
@@ -247,7 +247,7 @@ func evalHasSchemaPrivilege(args []Datum, ctx *Context, pos int) (Datum, error) 
 		}
 	} else {
 		name = objArg.StringValue()
-		oid = im.SchemaOID(name)
+		oid = im.SchemaOID(name, ctxSeqDBOid(ctx))
 		if oid == 0 {
 			return Datum{}, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", name)}
 		}
