@@ -1223,7 +1223,7 @@ func relKindHasSystemAttributes(tbl *catalog.Table) bool {
 // "column \"ctid\" does not exist" (M0149-0001e). Values checked against a
 // scratch PG 18.3 initdb: attstorage 'p', attnotnull true, attislocal true,
 // attcollation 0, every nullable trailing column NULL.
-func buildUserPGSystemAttributeRows(relOID uint32) []Row {
+func buildUserPGSystemAttributeRows(im *catalog.InMemory, tbl *catalog.Table) []Row {
 	sys := []struct {
 		num   int64
 		name  string
@@ -1241,8 +1241,12 @@ func buildUserPGSystemAttributeRows(relOID uint32) []Row {
 	}
 	rows := make([]Row, 0, len(sys))
 	for _, a := range sys {
+		attacl := NullDatum
+		if im != nil {
+			attacl = storedACLDatum(im, catalog.ColumnACLKey(tbl.DBOid, tbl.OID, int16(a.num)))
+		}
 		rows = append(rows, Row{
-			NewIntDatum(int64(relOID)), // attrelid
+			NewIntDatum(int64(tbl.OID)), // attrelid
 			NewStringDatum(a.name),     // attname
 			NewIntDatum(a.typ),         // atttypid
 			NewIntDatum(a.len),         // attlen
@@ -1263,7 +1267,7 @@ func buildUserPGSystemAttributeRows(relOID uint32) []Row {
 			NewIntDatum(0),             // attinhcount
 			NewIntDatum(0),             // attcollation
 			NullDatum,                  // attstattarget
-			NullDatum,                  // attacl
+			attacl,                     // attacl
 			NullDatum,                  // attoptions
 			NullDatum,                  // attfdwoptions
 			NullDatum,                  // attmissingval

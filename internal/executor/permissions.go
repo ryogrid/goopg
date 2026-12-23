@@ -192,12 +192,13 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 	}
 	var obj aclObject
 	known := false
-	column := func(want []privWant, i int) bool {
+	attribute := func(want []privWant, attNum int16) bool {
 		if !known {
 			obj, known = relationACLObject(im, p.Table, p.Table.OID), true
 		}
-		return aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table, int16(p.Table.Columns[i].Ordinal+1)), want)
+		return aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table, attNum), want)
 	}
+	column := func(want []privWant, i int) bool { return attribute(want, int16(p.Table.Columns[i].Ordinal+1)) }
 	// all of cols, or any column at all if the statement names none
 	columns := func(want []privWant, cols []int, every bool) bool {
 		if len(cols) == 0 || every {
@@ -219,9 +220,16 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 	if p.Delete && !relation('d') {
 		return false
 	}
-	if p.Select && !relation('r') &&
-		(p.SystemColumn || !columns([]privWant{{letter: 'r'}}, p.Selected, p.AllColumns)) {
-		return false
+	if p.Select && !relation('r') {
+		sel := []privWant{{letter: 'r'}}
+		for _, name := range p.SystemColumns {
+			if !attribute(sel, systemAttNums[strings.ToLower(name)]) {
+				return false
+			}
+		}
+		if (len(p.Selected) > 0 || p.AllColumns || len(p.SystemColumns) == 0) && !columns(sel, p.Selected, p.AllColumns) {
+			return false
+		}
 	}
 	if p.Insert && !relation('a') && !columns([]privWant{{letter: 'a'}}, p.Inserted, false) {
 		return false

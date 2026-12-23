@@ -20091,7 +20091,8 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	// M0149-0001e: the six system attributes (ctid … tableoid) every
 	// table-like relation carries in PG (heap.c AddNewAttributeTuples).
 	if relKindHasSystemAttributes(tbl) {
-		for _, row := range buildUserPGSystemAttributeRows(tbl.OID) {
+		im, _ := underlyingInMemory(ctx.Catalog)
+		for _, row := range buildUserPGSystemAttributeRows(im, tbl) {
 			attrTID, err := writeHeapRowCanonical(ctx, attrRel, pgAttributeColumnsPG18(), row)
 			if err != nil {
 				return fmt.Errorf("pg_attribute system column %s: %w", row[1].StringValue(), err)
@@ -24970,7 +24971,12 @@ func (o *ddlOp) resyncAttrACLHeapRow(im *catalog.InMemory, tbl *catalog.Table, c
 		RelOid: catalog.AttributeRelationId,
 		Fork:   storage.MainFork,
 	}
-	row := buildUserPGAttributeRow(im, tbl, col)
+	var row Row
+	if attNum > 0 {
+		row = buildUserPGAttributeRow(im, tbl, col)
+	} else {
+		row = buildUserPGSystemAttributeRows(im, tbl)[-attNum-1]
+	}
 	attrTID, err := writeHeapRowCanonical(ctx, attrRel, pgAttributeColumnsPG18(), row)
 	if err != nil {
 		return err

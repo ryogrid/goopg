@@ -247,8 +247,9 @@ func (o *ddlOp) changeColumnACLs(im *catalog.InMemory, t aclTarget, relation []a
 		for _, name := range cp.Columns {
 			n := columnAttNum(t.table, name)
 			if n == 0 {
-				if _, system := systemAttNums[name]; system {
-					return unsupported("privileges on the system column \"%s\" are not supported", name)
+				if n = systemAttNums[name]; n != 0 && relKindHasSystemAttributes(t.table) {
+					byColumn[n] |= bits
+					continue
 				}
 				return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", name, t.name)}
 			}
@@ -273,7 +274,7 @@ func (o *ddlOp) changeColumnACL(im *catalog.InMemory, t aclTarget, relation []ac
 	col, stored := columnByAttNum(t.table, attNum)
 	for name, n := range systemAttNums {
 		if n == attNum {
-			col.Name = name
+			col.Name, stored = name, true
 		}
 	}
 	_, had := im.ObjectACL(key)

@@ -197,3 +197,17 @@ select proname, proacl from pg_proc where proname = 'pg_ls_waldir' order by oid;
 revoke all on o1 from oc;
 \c otherdb
 select relname, relacl from pg_class where relname in ('o1', 'o2', 'o3') order by 1;
+-- privileges on system columns
+create role sya; create table sy (a int, b int); insert into sy values (1, 2);
+create view syv as select a from sy; grant select (ctid) on syv to sya;
+grant select (a, tableoid), update (xmin) on sy to sya;
+select attname, attacl from pg_attribute where attrelid = 'sy'::regclass and attacl is not null order by 1;
+set role sya; select a from sy; select tableoid::regclass, a from sy; select tableoid::regclass from sy;
+select ctid from sy; select xmin is null from sy; select b, tableoid from sy; select count(*) from sy; reset role;
+\restart
+select attname, attacl from pg_attribute where attrelid = 'sy'::regclass and attacl is not null order by 1;
+set role sya; select tableoid::regclass, a from sy; select ctid from sy; reset role;
+alter table sy add column c int; revoke select on sy from sya;
+select attname, attacl from pg_attribute where attrelid = 'sy'::regclass and attacl is not null order by 1;
+set role sya; select tableoid::regclass from sy; reset role;
+drop table sy cascade; drop role sya;

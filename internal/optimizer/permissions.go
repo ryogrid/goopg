@@ -29,8 +29,10 @@ type RelPermission struct {
 	// The columns read and written as indexes into Table.Columns. No column at
 	// all means that a right on any column is enough.
 	Selected, Inserted, Updated []int
-	// AllColumns is a whole-row reference, SystemColumn one to a system column.
-	AllColumns, SystemColumn bool
+	// AllColumns is a whole-row reference.
+	AllColumns bool
+	// SystemColumns are the names of those read.
+	SystemColumns []string
 
 	depth int
 	// ctes are the CTEs around the relation. One that nothing refers to is not
@@ -853,6 +855,12 @@ func (r *permRel) wholeRow() {
 	}
 }
 
+func (p *RelPermission) systemColumn(name string) {
+	if p.Select = true; !slices.Contains(p.SystemColumns, name) {
+		p.SystemColumns = append(p.SystemColumns, name)
+	}
+}
+
 func isSystemColumn(name string) bool {
 	switch strings.ToLower(name) {
 	case "ctid", "xmin", "cmin", "xmax", "cmax", "tableoid":
@@ -875,7 +883,7 @@ func (c *permCollector) columnRef(x *parser.ColumnRef, sc *permScope) {
 				switch {
 				case r.column(x.Column) || r.perm == nil:
 				case isSystemColumn(x.Column):
-					r.perm.Select, r.perm.SystemColumn = true, true
+					r.perm.systemColumn(x.Column)
 				default: // a function of the row, written as a column
 					r.wholeRow()
 				}
@@ -902,7 +910,8 @@ func (c *permCollector) columnRef(x *parser.ColumnRef, sc *permScope) {
 		found := false
 		for _, r := range s.rels {
 			if r.perm != nil {
-				r.perm.Select, r.perm.SystemColumn, found = true, true, true
+				r.perm.systemColumn(x.Column)
+				found = true
 			}
 		}
 		if found {
