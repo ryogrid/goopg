@@ -965,7 +965,7 @@ func (o *updateOp) updateViaIndex(m *dmlMember) error {
 		}
 		row := make(Row, len(m.cols))
 		if err := DecodeRowIntoMctxPGTuple(row, m.cols, tup.Data, tup.Bitmap, int(tup.Header.Infomask2&0x07FF), nil); err != nil {
-			return true, nil // as scanMatching
+			return false, unreadableTuple(m.rel, at, err)
 		}
 		if ok, err := rowQualifies(ctx, m, m.quals, row, nil, at); err != nil || !ok {
 			return err == nil, err

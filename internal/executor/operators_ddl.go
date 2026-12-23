@@ -15770,56 +15770,19 @@ func (o *ddlOp) validateFKConstraintExistingRows(fkOwnerTbl *catalog.Table, fk c
 // correctly. fkOwnerTbl is passed through to assertParentExists purely for
 // constraint-name synthesis when fk.Name is unset.
 func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog.Table, fk catalog.ForeignKey) error {
-	rel := o.ctx.Catalog.RelFileNode(leafTbl)
-	nBlocks, err := o.heapBlocks(leafTbl)
-	if err != nil {
-		return &ExecError{Code: "XX000", Message: err.Error()}
+	if leafTbl.ForeignServerName != "" {
+		return nil // it has no storage
 	}
-	sctx := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
-	defer sctx.Release()
-	var scanRow Row
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return &ExecError{Code: "XX000", Message: err.Error()}
-		}
-		page := slot.Page()
-		if storage.IsNew(page) {
-			o.ctx.Pool.Unpin(slot)
-			continue
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			o.ctx.Pool.Unpin(slot)
-			return &ExecError{Code: "XX000", Message: err.Error()}
-		}
-		for i := uint16(1); i <= uint16(count); i++ {
-			tuple, terr := storage.PageGetHeapTuple(page, i)
-			if terr != nil {
-				continue
-			}
-			// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
-			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
-				continue
-			}
-			if scanRow == nil || len(scanRow) != len(leafTbl.Columns) {
-				scanRow = make(Row, len(leafTbl.Columns))
-			}
-			if decErr := DecodeHeapTupleRowInto(scanRow, leafTbl.Columns, tuple, sctx); decErr != nil {
-				continue
-			}
-			vals, allNull := fkColValues(leafTbl.Columns, fk.Columns, scanRow)
+	return scanHeap(o.ctx, o.ctx.Catalog.RelFileNode(leafTbl), leafTbl.Columns,
+		// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
+		func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(o.ctx, *h) },
+		func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+			vals, allNull := fkColValues(leafTbl.Columns, fk.Columns, row)
 			if allNull {
-				continue
+				return false, nil
 			}
-			if perr := assertParentExists(o.ctx, fkOwnerTbl, leafTbl, fk, vals); perr != nil {
-				o.ctx.Pool.Unpin(slot)
-				return perr
-			}
-		}
-		o.ctx.Pool.Unpin(slot)
-	}
-	return nil
+			return false, assertParentExists(o.ctx, fkOwnerTbl, leafTbl, fk, vals)
+		})
 }
 
 // pkConstraintRef is a (tableOID, constraintName, tableName) triple recording
@@ -16493,7 +16456,8 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// the null bitmap is respected — rows with null non-key columns (e.g. box)
 			// were previously skipped with a "truncated" decode error.
 			if decErr := DecodeHeapTupleRowInto(scanRow, tbl.Columns, tuple, sctxDDL); decErr != nil {
-				continue
+				o.ctx.Pool.Unpin(slot)
+				return nil, unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, decErr)
 			}
 			row := scanRow
 			// For enum columns, convert KindString labels to KindEnum (sort order)

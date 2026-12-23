@@ -906,9 +906,9 @@ func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, 
 		// No NULL key column — the normal key probe above already covered it.
 		return storage.ItemPointer{}, nil, false, nil
 	}
-	ptr, ok := checkNullsNotDistinctViaHeapScan(o.ctx, tbl, idx, cols, inserted, rel)
-	if !ok {
-		return storage.ItemPointer{}, nil, false, nil
+	ptr, ok, err := checkNullsNotDistinctViaHeapScan(o.ctx, tbl, idx, cols, inserted, rel)
+	if err != nil || !ok {
+		return storage.ItemPointer{}, nil, false, err
 	}
 	// Decode the conflicting tuple so DO UPDATE can target it.
 	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
