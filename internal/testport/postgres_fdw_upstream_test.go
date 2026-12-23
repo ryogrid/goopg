@@ -544,7 +544,6 @@ var fdwUpstreamReasons = map[string]string{
 	// Plans of another shape with the same result.
 	"join":          "goopg chooses another join order or method, or joins a subquery, semijoin or cross join locally",
 	"sort":          "goopg sorts elsewhere: it does not push the order of a join of subqueries or with HAVING, sends a sort key more, or takes the order of a scan where PostgreSQL sorts",
-	"mergeappend":   "goopg sorts the result of UNION ALL and does not merge sorted inputs",
 	"param":         "goopg has no parameter of an outer relation in a foreign join or below an outer join, and so no Memoize there",
 	"group":         "goopg's costs prefer sorted grouping where PostgreSQL's prefer hashing, or the other way",
 	"aggregate":     "goopg does not push ordered-set and VARIADIC aggregates or expressions over aggregates; it pushes the parts",

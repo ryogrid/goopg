@@ -323,6 +323,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// M0146-0093: an appendrel's members PG keeps as subquery RTEs get
 	// their "*SELECT* n" SubqueryScan, before the renumbering that reads
 	// the levels the wrappers mark and the strip that decides them.
+	flattenAppendRels(node)
 	wrapAppendRelMembers(node)
 	// M0146-0005df: renumber RTIDs into PG's flattened range-table order
 	// while the SubqueryScan wrappers still mark the levels PG keeps.
@@ -1575,6 +1576,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				}
 			}
 		}
+		// flatten_simple_union_all, and pull_up_simple_union_all for a subquery.
+		flatUnion := !slices.ContainsFunc(segments, func(seg setOpSegment) bool {
+			return seg.cutAt == nil || seg.opType != parser.SetOpUnion || !seg.opAll
+		})
 		savedSetOps := make([]*parser.SetOpClause, len(segments)+1)
 		savedSetOps[0] = s.SetOp
 		s.SetOp = nil
@@ -1623,6 +1628,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// directly from this parameter — never parent/lateral — so each
 		// operand's join search prices under the session's GUCs.
 		left, err := planSelectWithSettings(s, cat, plannerSet, scope)
+		leftSafe := err == nil && flatUnion && isSafeAppendMember(s, left, scope)
 		// Restore everything (plan cache may reuse the AST).
 		s.SetOp = savedSetOps[0]
 		for i, seg := range segments {
@@ -1638,7 +1644,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			return nil, err
 		}
 		leftAppendMember := 0
-		if appendRel != nil && !isSafeAppendMember(s, left, scope) {
+		if appendRel != nil && !leftSafe {
 			leftAppendMember = 1
 		}
 		// planSegment plans segment i's operand alone.
@@ -1707,11 +1713,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// carry, decided on the branches as planned (before any cast
 			// Project the unification below adds).
 			memberLeft, memberRight := 0, 0
+			rightSafe := flatUnion && isSafeAppendMember(seg.stmt, right, scope)
 			if appendRel != nil {
 				if i == 0 {
 					memberLeft = leftAppendMember
 				}
-				if !isSafeAppendMember(seg.stmt, right, scope) {
+				if !rightSafe {
 					memberRight = i + 2
 				}
 			}
@@ -1758,6 +1765,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if seg.opAll {
 				out, err := createSetOpPaths(upper, &SetOp{pos: s.Pos(), Left: acc, Right: right, Op: seg.opType, All: true,
 					TlistTypesDiffer: typesDiffer, appendRel: appendRel,
+					pulledUp:         [2]bool{i == 0 && leftSafe, rightSafe},
 					appendMemberLeft: memberLeft, appendMemberRight: memberRight}, plannerSet, setOpTupleFraction)
 				if err == nil {
 					unionFolds[out] = unionFoldRec{leaves: leaves, all: true}

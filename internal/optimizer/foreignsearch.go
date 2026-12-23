@@ -111,7 +111,8 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		AddColumns([]Expr{q}, n.Needed)
 		AddColumns([]Expr{q}, n.Above)
 	}
-	if c.Join == nil && c.Upper == nil && c.Scan.copiesRow() {
+	// Those of a parameterized scan are also for partitionPruneFor.
+	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil) {
 		if n.recheck, err = c.recheckQuals(best, fp); err != nil {
 			return nil, nil, err
 		}

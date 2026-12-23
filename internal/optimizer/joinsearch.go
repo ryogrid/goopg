@@ -529,6 +529,12 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// its child-rel paths are not (inherit's pm `order by a + 1`);
 			// ledgered.
 			p.Cost = c
+		} else if ri.appendrel && len(bindings) == 1 {
+			// An Append, not a SubqueryScan over one. In a join it still has the
+			// price of the scan.
+			pc := upperInputPathCost(leaf)
+			p.Cost = Cost{Startup: pc.StartupCost, Total: pc.TotalCost}
+			p.DisabledNodes = prebuiltLeafDisabledNodes(cp, leaf)
 		} else if c, ok := costFunctionScanLeaf(cp, ri, leaf); ok {
 			// M0149-0001h1a80: a function scan is cost_functionscan, not a
 			// sub-plan.

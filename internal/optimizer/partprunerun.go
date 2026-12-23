@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -200,6 +201,12 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 				for _, c := range x.ctx.Restrict {
 					// The others are not what lowering has made of them.
 					if ownLevelOnly(c) {
+						add(c, x.ctx.Scan)
+					}
+				}
+				// And the join clauses of a parameterized scan.
+				for _, c := range x.recheck {
+					if !slices.ContainsFunc(x.ctx.Restrict, func(r Expr) bool { return exprEqual(r, c) }) {
 						add(c, x.ctx.Scan)
 					}
 				}

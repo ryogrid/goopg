@@ -1,0 +1,364 @@
+-- The members of an Append: every one is planned like a table, in its own columns.
+\pset footer off
+set client_min_messages=error;
+SET
+set max_parallel_workers_per_gather=0;
+SET
+create table p(a int, b int, c text);
+CREATE TABLE
+create table c1(d int) inherits (p);
+CREATE TABLE
+create table c2(x int, c text, b int, a int);
+CREATE TABLE
+alter table c2 inherit p;
+ALTER TABLE
+insert into p select i, i%10, 'p'||i from generate_series(1,2000) i;
+INSERT 0 2000
+insert into c1 select i, i%10, 'c'||i, i from generate_series(1,3000) i;
+INSERT 0 3000
+insert into c2 select i, 'd'||i, i%10, i from generate_series(1,4000) i;
+INSERT 0 4000
+create index on p(a);
+CREATE INDEX
+create index on c1(a);
+CREATE INDEX
+create index on c2(a);
+CREATE INDEX
+create index on c2(b,a);
+CREATE INDEX
+create table pt(a int, b int, c text) partition by hash (a);
+CREATE TABLE
+create table pt1 partition of pt for values with (modulus 2, remainder 0);
+CREATE TABLE
+create table pt2 (c text, b int, a int);
+CREATE TABLE
+alter table pt attach partition pt2 for values with (modulus 2, remainder 1);
+ALTER TABLE
+insert into pt select i, i%10, 'p'||i from generate_series(1,6000) i;
+INSERT 0 6000
+create index on pt(a);
+CREATE INDEX
+analyze;
+ANALYZE
+-- every member has an index in the order
+explain (costs off) select * from p order by a;
+                QUERY PLAN                 
+-------------------------------------------
+ Merge Append
+   Sort Key: p.a
+   ->  Index Scan using p_a_idx on p p_1
+   ->  Index Scan using c1_a_idx on c1 p_2
+   ->  Index Scan using c2_a_idx on c2 p_3
+
+explain (costs off) select * from p order by a limit 5;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: p.a
+         ->  Index Scan using p_a_idx on p p_1
+         ->  Index Scan using c1_a_idx on c1 p_2
+         ->  Index Scan using c2_a_idx on c2 p_3
+
+select * from p order by a, c limit 5;
+ a | b | c  
+---+---+----
+ 1 | 1 | c1
+ 1 | 1 | d1
+ 1 | 1 | p1
+ 2 | 2 | c2
+ 2 | 2 | d2
+
+explain (costs off) select a,c from p where b = 3 order by a limit 5;
+                    QUERY PLAN                     
+---------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: p.a
+         ->  Index Scan using p_a_idx on p p_1
+               Filter: (b = 3)
+         ->  Index Scan using c1_a_idx on c1 p_2
+               Filter: (b = 3)
+         ->  Index Scan using c2_b_a_idx on c2 p_3
+               Index Cond: (b = 3)
+
+select a,c from p where b = 3 order by a, c limit 5;
+ a  |  c  
+----+-----
+  3 | c3
+  3 | d3
+  3 | p3
+ 13 | c13
+ 13 | d13
+
+-- a partition with its columns in another order
+explain (costs off) select * from pt order by a limit 5;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: pt.a
+         ->  Index Scan using pt1_a_idx on pt1 pt_1
+         ->  Index Scan using pt2_a_idx on pt2 pt_2
+
+select * from pt order by a limit 5;
+ a | b | c  
+---+---+----
+ 1 | 1 | p1
+ 2 | 2 | p2
+ 3 | 3 | p3
+ 4 | 4 | p4
+ 5 | 5 | p5
+
+-- members of UNION ALL that are parents themselves
+explain (costs off) select a, b from p union all select a, b from c2 order by a limit 5;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: p.a
+         ->  Index Scan using p_a_idx on p
+         ->  Index Scan using c1_a_idx on c1 p_1
+         ->  Index Scan using c2_a_idx on c2 p_2
+         ->  Index Scan using c2_a_idx on c2
+
+select a, b from p union all select a, b from c2 order by a, b limit 5;
+ a | b 
+---+---
+ 1 | 1
+ 1 | 1
+ 1 | 1
+ 1 | 1
+ 2 | 2
+
+explain (costs off) select * from (select 1 t, a from pt union all select 2, x from c2) s order by t, a limit 5;
+               QUERY PLAN               
+----------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: (1), pt.a
+         ->  Append
+               ->  Seq Scan on pt1 pt
+               ->  Seq Scan on pt2 pt_1
+               ->  Seq Scan on c2
+
+select * from (select 1 t, a from pt union all select 2, x from c2) s order by t, a limit 5;
+ t | a 
+---+---
+ 1 | 1
+ 1 | 2
+ 1 | 3
+ 1 | 4
+ 1 | 5
+
+explain (costs off) select * from (select 1 t, a from c1 union all select 2, x from c2) s order by t;
+         QUERY PLAN         
+----------------------------
+ Sort
+   Sort Key: (1)
+   ->  Append
+         ->  Seq Scan on c1
+         ->  Seq Scan on c2
+
+explain (costs off) select a, count(*) from p group by a;
+           QUERY PLAN           
+--------------------------------
+ HashAggregate
+   Group Key: p.a
+   ->  Append
+         ->  Seq Scan on p p_1
+         ->  Seq Scan on c1 p_2
+         ->  Seq Scan on c2 p_3
+
+explain (costs off) select max(a), min(a) from p;
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ Result
+   InitPlan 1
+     ->  Limit
+           ->  Merge Append
+                 Sort Key: p.a DESC
+                 ->  Index Only Scan Backward using p_a_idx on p p_1
+                       Index Cond: (a IS NOT NULL)
+                 ->  Index Only Scan Backward using c1_a_idx on c1 p_2
+                       Index Cond: (a IS NOT NULL)
+                 ->  Index Only Scan Backward using c2_a_idx on c2 p_3
+                       Index Cond: (a IS NOT NULL)
+   InitPlan 2
+     ->  Limit
+           ->  Merge Append
+                 Sort Key: p_4.a
+                 ->  Index Only Scan using p_a_idx on p p_5
+                       Index Cond: (a IS NOT NULL)
+                 ->  Index Only Scan using c1_a_idx on c1 p_6
+                       Index Cond: (a IS NOT NULL)
+                 ->  Index Only Scan using c2_a_idx on c2 p_7
+                       Index Cond: (a IS NOT NULL)
+
+select max(a), min(a) from p;
+ max  | min 
+------+-----
+ 4000 |   1
+
+explain (costs off) select * from (select * from pt union all select * from pt1) s where a = 5;
+                 QUERY PLAN                 
+--------------------------------------------
+ Append
+   ->  Index Scan using pt2_a_idx on pt2 pt
+         Index Cond: (a = 5)
+   ->  Index Scan using pt1_a_idx on pt1
+         Index Cond: (a = 5)
+
+select * from (select * from pt union all select * from pt1) s where a = 5;
+ a | b | c  
+---+---+----
+ 5 | 5 | p5
+
+-- backwards
+explain (costs off) select * from p order by a desc limit 5;
+                        QUERY PLAN                        
+----------------------------------------------------------
+ Limit
+   ->  Merge Append
+         Sort Key: p.a DESC
+         ->  Index Scan Backward using p_a_idx on p p_1
+         ->  Index Scan Backward using c1_a_idx on c1 p_2
+         ->  Index Scan Backward using c2_a_idx on c2 p_3
+
+select * from p order by a desc, c limit 5;
+  a   | b |   c   
+------+---+-------
+ 4000 | 0 | d4000
+ 3999 | 9 | d3999
+ 3998 | 8 | d3998
+ 3997 | 7 | d3997
+ 3996 | 6 | d3996
+
+explain (costs off) select * from (select a+1 as z from p union all select x from c2) s order by z limit 3;
+              QUERY PLAN              
+--------------------------------------
+ Limit
+   ->  Sort
+         Sort Key: ((p.a + 1))
+         ->  Append
+               ->  Seq Scan on p
+               ->  Seq Scan on c1 p_1
+               ->  Seq Scan on c2 p_2
+               ->  Seq Scan on c2
+
+select * from (select a+1 as z from p union all select x from c2) s order by z limit 3;
+ z 
+---
+ 1
+ 2
+ 2
+
+-- an index with a value of the outer row, and one member without an index
+create table o(k int); insert into o values (5),(7); analyze o;
+CREATE TABLE
+INSERT 0 2
+ANALYZE
+explain (costs off) select * from o join (select a, c from p union all select x, c from c2) s on s.a = o.k;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Nested Loop
+   ->  Seq Scan on o
+   ->  Append
+         ->  Index Scan using p_a_idx on p
+               Index Cond: (a = o.k)
+         ->  Index Scan using c1_a_idx on c1 p_1
+               Index Cond: (a = o.k)
+         ->  Index Scan using c2_a_idx on c2 p_2
+               Index Cond: (a = o.k)
+         ->  Seq Scan on c2
+               Filter: (o.k = x)
+
+select * from o join (select a, c from p union all select x, c from c2) s on s.a = o.k order by 1,2,3;
+ k | a | c  
+---+---+----
+ 5 | 5 | c5
+ 5 | 5 | d5
+ 5 | 5 | d5
+ 5 | 5 | p5
+ 7 | 7 | c7
+ 7 | 7 | d7
+ 7 | 7 | d7
+ 7 | 7 | p7
+
+select * from o join p on p.a = o.k order by k, c;
+ k | a | b | c  
+---+---+---+----
+ 5 | 5 | 5 | c5
+ 5 | 5 | 5 | d5
+ 5 | 5 | 5 | p5
+ 7 | 7 | 7 | c7
+ 7 | 7 | 7 | d7
+ 7 | 7 | 7 | p7
+
+select * from (select a, b from p union all select x, b from c2) s order by a, b limit 5;
+ a | b 
+---+---
+ 1 | 1
+ 1 | 1
+ 1 | 1
+ 1 | 1
+ 2 | 2
+
+select * from (select a from p union all select a from pt) s order by a limit 4;
+ a 
+---
+ 1
+ 1
+ 1
+ 1
+
+-- a sort below the append keeps the place of the row
+create table r(a int, b int) partition by range(a); create table r1 partition of r for values from (0) to (1000);
+CREATE TABLE
+CREATE TABLE
+create table r2 partition of r for values from (1000) to (2000); create table r3(b int, a int); alter table r attach partition r3 for values from (2000) to (3000);
+CREATE TABLE
+CREATE TABLE
+ALTER TABLE
+insert into r select i, i from generate_series(0,2999) i; create index on r1(a); analyze r;
+INSERT 0 3000
+CREATE INDEX
+ANALYZE
+explain (costs off) select ctid, a from r where a < 2500 order by a limit 2;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Limit
+   ->  Append
+         ->  Index Scan using r1_a_idx on r1 r_1
+               Index Cond: (a < 2500)
+         ->  Sort
+               Sort Key: r_2.a
+               ->  Seq Scan on r2 r_2
+                     Filter: (a < 2500)
+         ->  Sort
+               Sort Key: r_3.a
+               ->  Seq Scan on r3 r_3
+                     Filter: (a < 2500)
+
+select ctid, tableoid::regclass, a from r where a in (5, 1500, 2500) order by a;
+  ctid  | tableoid |  a   
+--------+----------+------
+ (0,6)  | r1       |    5
+ (2,49) | r2       | 1500
+ (2,49) | r3       | 2500
+
+create table h(a int, b int); create table h1() inherits (h); insert into h select i,i from generate_series(1,2000) i; insert into h1 select i,i from generate_series(1,2000) i; create index on h(a); analyze h, h1;
+CREATE TABLE
+CREATE TABLE
+INSERT 0 2000
+INSERT 0 2000
+CREATE INDEX
+ANALYZE
+select ctid, tableoid::regclass, a from h where a < 3 order by a, tableoid::regclass::text;
+ ctid  | tableoid | a 
+-------+----------+---
+ (0,1) | h        | 1
+ (0,1) | h1       | 1
+ (0,2) | h        | 2
+ (0,2) | h1       | 2
+

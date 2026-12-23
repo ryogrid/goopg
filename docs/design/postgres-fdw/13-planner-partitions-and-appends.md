@@ -375,6 +375,9 @@ Smallest useful step if it is not done: section 2 plus pruning in the loops. The
   order nor pruning reaches the inner members.
 - **Parameterized paths** (`get_cheapest_parameterized_child_path`, :2048). `optimizer/paramappend.go` builds them only for UNION ALL members with index or bitmap scans. Extend to partition
   and inheritance members and to foreign paths with `RequiredOuter`; all members must have the same outer relations. Exec pruning then applies per outer row.
+  As built (P17-7): `appendrelmember.go` makes a relation of every member, with the restrictions, columns and statistics of its table (`splitAppendMember`, `memberRel`), local or foreign; the sizes of all members are known before the first path is made.
+  `flattenAppendRels` runs before the search and pulls the members of an append below into the one above when they only choose columns (`SetOp.pulledUp`). An append whose order the plan relies on is not asynchronous (`SetOp.ordered`).
+  A member without an index for the parameter reads its table with the clause as a filter, as PostgreSQL's does.
 - **Restrictions into members.** `pushAppendRelRestrictions` leaves clauses with outer references and sublinks on the Append and does not work below LockRows (line 3309). PostgreSQL
   gives each child its translated copy of every restriction (`apply_child_basequals`, inherit.c:842). A sublink that is copied to n members is one SubPlan or InitPlan printed n times.
 - **One-time filters**: `gatePseudoconstantQuals` puts one Result above the append; PostgreSQL has one in each member, since each child has the pseudoconstant clause.

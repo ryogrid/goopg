@@ -439,6 +439,9 @@ func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer
 	var out []SortKey
 	for _, k := range keys {
 		n, reason := scope.Resolve(k.Expr)
+		if _, isConst := n.(*rexpr.Const); isConst && reason == "" {
+			continue // what a member of UNION ALL has for the column
+		}
 		if reason != "" || !p.hasVar(n) || containVolatileFunctions(p.cat, n) {
 			return nil, false
 		}

@@ -51,7 +51,9 @@ func markAsyncAppends(root Node, cat catalog.Catalog) {
 		if !ok || !so.All || so.Op != parser.SetOpUnion || len(so.MergeKeys) > 0 || so.ParallelAware {
 			return
 		}
-		tops = append(tops, so)
+		if !so.ordered {
+			tops = append(tops, so)
+		}
 		_, inner := appendMembers(so, nil, nil)
 		for _, l := range inner {
 			below[l] = true

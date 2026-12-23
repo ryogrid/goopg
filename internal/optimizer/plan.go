@@ -3766,6 +3766,12 @@ type SetOp struct {
 	appendRel         *appendRelLabel
 	appendMemberLeft  int
 	appendMemberRight int
+	// pulledUp says of each side that it is a member of the appendrel without a
+	// query level of its own.
+	pulledUp [2]bool
+	// ordered says that the rows of the members one after the other are in an
+	// order that the plan relies on, so that no member can run ahead.
+	ordered bool
 	// UnionDistinctInput marks a UNION ALL link of the chain a UNION
 	// (distinct) folds its branches into (M0141-S2b-4a/4b). PG plans that
 	// input inside generate_union_paths, never as an appendrel, so only the

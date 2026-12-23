@@ -162,6 +162,9 @@ type indexPathClause struct {
 	// the lossy bound on c0, local the comparison, which the scan checks
 	// exactly per entry (IndexScan.RowCompare).
 	rowCompare bool
+	// memberFirst is for a clause that filteredMemberPath checks: how it is
+	// written.
+	memberFirst bool
 }
 
 // indexPathClauses is `build_index_paths`' `index_clauses` accumulation
