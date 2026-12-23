@@ -1113,7 +1113,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		}
 		o.releaseScanState()
 	}
-	if o.tbl != nil && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
+	if o.tbl != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.pos, Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
 	}
 	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
@@ -2567,7 +2567,7 @@ func (o *insertOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Insert requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "INSERT") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "INSERT") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if err := refuseForeignTarget(ctx, optimizer.ForeignInsertRefused, o.plan.Table); err != nil {
@@ -4651,7 +4651,7 @@ func (o *updateOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Update requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if o.plan.Tree == nil {
@@ -5108,7 +5108,7 @@ func (o *deleteOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Delete requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if o.plan.Tree == nil {

@@ -2466,6 +2466,7 @@ func (n *SubqueryScan) Output() Schema { return n.schema }
 // rows are collected into ctx.MaterializedCTEs[Names[i]] for CTEScan
 // (IsDML=true) consumers.
 type CTEDMLPrefix struct {
+	planPermissions
 	pos   int
 	Names []string // CTE name for each DML plan
 	DMls  []Node   // DML plans to execute first
@@ -3161,6 +3162,7 @@ func (n *VerifyHeapam) Output() Schema { return n.schema }
 // nil for a plain INSERT — every existing test path keeps that
 // nil-default. Non-nil for the upstream-compatible UPSERT shape.
 type Insert struct {
+	planPermissions
 	pos             int
 	Table           *catalog.Table
 	Source          Node
@@ -3420,6 +3422,7 @@ type OnConflictPlan struct {
 // combined row. The FromSchema field holds the concatenated schema
 // of all FROM tables so the executor can allocate the right row size.
 type Update struct {
+	planPermissions
 	pos             int
 	Table           *catalog.Table
 	Child           Node
@@ -3460,6 +3463,7 @@ func (n *Update) Output() Schema { return n.ReturningSchema }
 // Delete — marks the visible rows of Table that survive the child's
 // filter as dead.
 type Delete struct {
+	planPermissions
 	pos             int
 	Table           *catalog.Table
 	Child           Node
@@ -3524,6 +3528,7 @@ type MergeWhenClause struct {
 // Merge is the plan node for MERGE INTO target USING source ON cond WHEN ….
 // Source is the planned USING clause. Target is the merge-target table.
 type Merge struct {
+	planPermissions
 	pos             int
 	Target          *catalog.Table
 	Only            bool // MERGE INTO ONLY
@@ -3640,6 +3645,7 @@ func (n *Call) Output() Schema { return nil }
 // JSON / verbose-mode rendering. Zero-value Options preserves
 // the pre-M0018 bare-EXPLAIN behaviour.
 type Explain struct {
+	planPermissions
 	pos     int
 	Options parser.ExplainOptions
 	Child   Node
@@ -3691,6 +3697,7 @@ const (
 // centralised in the executor so the wire layer doesn't have to
 // agree on a normalisation path.
 type Copy struct {
+	planPermissions
 	pos         int
 	Direction   CopyDirection
 	Table       *catalog.Table

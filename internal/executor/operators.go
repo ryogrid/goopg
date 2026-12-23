@@ -88,7 +88,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 		tbl := o.plan.VirtualSource
 		// A virtual catalog PG revokes from PUBLIC (pg_authid) is checked
 		// like a heap scan of it would be.
-		if isPublicRevokedCatalog(tbl) && !dmlPrivilegePermitted(ctx, tbl, "SELECT") {
+		if !ctx.permsChecked && isPublicRevokedCatalog(tbl) && !dmlPrivilegePermitted(ctx, tbl, "SELECT") {
 			kind := "table"
 			if publicRevokedViewFunctions[tbl.Name] != "" {
 				kind = "view"

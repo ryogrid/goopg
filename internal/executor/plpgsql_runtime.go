@@ -566,6 +566,12 @@ func enterSecurityDefiner(r *catalog.Routine, ctx *Context) func() {
 	if !ok {
 		return func() {}
 	}
+	return enterRole(ctx, im, ownerOID, owner)
+}
+
+// enterRole makes a role the current user (SetUserIdAndSecContext) and returns
+// the restore.
+func enterRole(ctx *Context, im *catalog.InMemory, ownerOID uint32, owner string) func() {
 	savedUser, savedRole := ctx.SecurityDefinerUser, ctx.NonSuperuserRole
 	ctx.SecurityDefinerUser = owner
 	if im.IsSuperuser(ownerOID) {

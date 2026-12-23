@@ -175,6 +175,7 @@ func derivedRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols
 func groupedJoinRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols []string, lateral bool) RangeVar {
 	rv := derivedRangeVar(l, pos, sub, alias, cols, lateral)
 	rv.GroupedJoinUnaliased = alias == ""
+	rv.GroupedJoinAliased = alias != ""
 	return rv
 }
 

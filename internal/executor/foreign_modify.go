@@ -68,7 +68,7 @@ func checkForeignTarget(ctx *Context, t *optimizer.ForeignTarget, cmd string) er
 	if err := checkXactReadOnlyTarget(ctx, cmd, t.Table); err != nil {
 		return err
 	}
-	if t.Root != nil {
+	if t.Root != nil || ctx.permsChecked {
 		return lockForeignTarget(ctx, t.Table)
 	}
 	role := ctx.NonSuperuserRole

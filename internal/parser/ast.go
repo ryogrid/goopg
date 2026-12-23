@@ -734,6 +734,9 @@ type RangeVar struct {
 	// reference earlier FROM items, which is what makes a FROM
 	// permutation unsafe (planner/joinorder.go, M0125-0034)
 	GroupedJoinUnaliased bool // synthetic unaliased parenthesized JOIN; R104
+	// GroupedJoinAliased is a parenthesized JOIN with an alias: Subquery stands
+	// for the join, nobody wrote it.
+	GroupedJoinAliased bool `dump:"omitempty"`
 
 	// TableSample carries a TABLESAMPLE clause written on this FROM item
 	// (M0134-0175). Upstream models this as a separate RangeTableSample node

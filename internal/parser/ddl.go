@@ -8140,6 +8140,21 @@ func (p *parser) parseAlter() (Stmt, error) {
 				return &AlterTableStmt{pos: t.Pos, Name: mvName, SetSchema: schemaName, TagOverride: "ALTER MATERIALIZED VIEW"}, nil
 			}
 		}
+		if p.acceptIdentKeyword("owner") {
+			if _, err := p.expectKeyword(KwTo); err != nil {
+				return nil, err
+			}
+			owner := &AlterTableStmt{pos: t.Pos, Name: mvName, OwnerTo: "current_user", TagOverride: "ALTER MATERIALIZED VIEW"}
+			if p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role") {
+				return owner, nil
+			}
+			tok, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			owner.OwnerTo = identText(tok)
+			return owner, nil
+		}
 		// Other ALTER MATERIALIZED VIEW actions — consume until ';'.
 		for p.cur().Kind != TokenEOF {
 			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {

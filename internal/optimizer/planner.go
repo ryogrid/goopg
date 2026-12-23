@@ -174,6 +174,12 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st := planStateOf(cat)
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
+	outermost := !st.permsTaken
+	var perms []RelPermission
+	if outermost && !st.schemaOnly { // before anything rewrites the statement
+		perms = statementPermissions(stmt, cat)
+	}
+	st.permsTaken = true
 	if _, isExplain := stmt.(*parser.ExplainStmt); !isExplain {
 		st.depth++
 		defer func() { st.depth-- }()
@@ -327,6 +333,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	}
 	if st.depth == 1 {
 		node = placeTargets(node, cat, plannerSet.FirstRows)
+	}
+	if outermost {
+		if err := stampPermissions(node, perms); err != nil {
+			return nil, 0, err
+		}
 	}
 	return node, int(scope.next - 1), nil
 }
