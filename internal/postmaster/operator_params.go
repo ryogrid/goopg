@@ -12,9 +12,6 @@ import (
 // inferOperatorParams gives a $n operand of a user-defined operator the type
 // the operator is declared with (variable_coerce_param_hook).
 func inferOperatorParams(cat catalog.Catalog, call *parser.FuncCall, colType map[string]string, types []string) {
-	if optimizer.ResolveOperator == nil {
-		return
-	}
 	args := make([]optimizer.Expr, len(call.Args))
 	open := make([]int, len(call.Args))
 	for i, a := range call.Args {

@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/rexpr"
 )
 
@@ -60,7 +61,7 @@ func derived(coll uint32, inner locCxt) collateState {
 		return collateNone
 	case inner.state == collateSafe && coll == inner.collation:
 		return collateSafe
-	case coll == rexpr.DefaultCollationOID:
+	case coll == parsefunc.DefaultCollationOID:
 		return collateNone
 	}
 	return collateUnsafe
@@ -73,7 +74,7 @@ func inputOK(inColl uint32, inner locCxt) bool {
 }
 
 func untraced(coll uint32) collateState {
-	if coll == 0 || coll == rexpr.DefaultCollationOID {
+	if coll == 0 || coll == parsefunc.DefaultCollationOID {
 		return collateNone
 	}
 	return collateUnsafe
@@ -222,9 +223,9 @@ func (w *exprWalker) walk(n rexpr.Node, outer, caseArg *locCxt) bool {
 	if state > outer.state {
 		*outer = locCxt{coll, state}
 	} else if state == outer.state && state == collateSafe && coll != outer.collation {
-		if outer.collation == rexpr.DefaultCollationOID {
+		if outer.collation == parsefunc.DefaultCollationOID {
 			outer.collation = coll
-		} else if coll != rexpr.DefaultCollationOID {
+		} else if coll != parsefunc.DefaultCollationOID {
 			outer.state = collateUnsafe
 		}
 	}

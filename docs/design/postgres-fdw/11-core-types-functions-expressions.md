@@ -89,7 +89,9 @@ operators resolve only because `rexpr/operator.go:11` sets `optimizer.ResolveOpe
      `fail`. Tried in a build overlay: these 1700 lines compile and import only `catalog` and `parser`. `syscat.go:301` needs `columnTypmod`, so `executor.AttTypmodForOID` moves to `catalog`; `ColumnTypeIdentity` can stay, only `rexpr` calls it.
      The rest cannot simply move, since `operator.go` and `resolve.go` take `optimizer.Expr` and return `optimizer.PlanError`: an import cycle. The selection in them becomes functions over
      `parsefunc.Arg{Type uint32, UnknownLiteral bool}` with their own result and error types. Thin adapters in `optimizer` turn expressions into `Arg` and errors into `PlanError`; they replace the `ResolveOperator` hook.
-     The node-level half of `coerce.go`, `collate.go`, `consts.go` and `simplify.go` stay in `rexpr`.
+     The node-level half of `coerce.go`, `collate.go`, `consts.go` and `simplify.go` stay in `rexpr`, whose `Catalog` embeds that of `parsefunc`.
+     The types of the arguments come from `optimizer/arg_type.go`, not from `exprType`: that one serves the wire and the executor, has no domains, says `text` for an untyped literal
+     and guesses the result of operators. Functions and operators use the strict `search_path` (`SearchPathCatalog.OperatorSchemas`).
 2. **Grammar**: `func_arg_expr` returns `parser.NamedArg{Name, Expr}`; accept `VARIADIC` with names. Errors 42601 "positional argument
    cannot follow named argument" and "argument name \"%s\" used more than once" from `ParseFuncOrColumn`.
 3. **`parsefunc.ResolveFunction(cat, name, args []Arg, argNames, variadic) (FuncResolution, error)`**: OID of the routine, declared types after

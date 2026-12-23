@@ -15,7 +15,7 @@ func checkSortUsing(cat catalog.Catalog, sb parser.SortBy, e Expr) error {
 	if sb.UsingOp == "" {
 		return checkOrderingType(e, sb.Expr.Pos())
 	}
-	if cat == nil || ResolveOperator == nil {
+	if cat == nil {
 		return nil
 	}
 	schema, name, qualified := strings.Cut(sb.UsingOp, ".")

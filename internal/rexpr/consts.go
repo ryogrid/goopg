@@ -18,6 +18,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 var (
@@ -45,60 +46,56 @@ var (
 func (r *resolver) input(typ uint32, typmod int32, s string) string {
 	t := r.c.Type(typ)
 	if t == nil {
-		fail("unknown type")
+		parsefunc.Fail("unknown type")
 	}
 	if typmod != -1 {
-		fail("interval literal with a type modifier")
+		parsefunc.Fail("interval literal with a type modifier")
 	}
 	if t.TypType == 'e' {
-		if e, ok := r.c.mem.LookupEnumByOID(typ); ok {
-			for _, v := range e.Values {
-				if v.Label == s {
-					return s
-				}
-			}
+		if r.c.EnumLabel(typ, s) {
+			return s
 		}
-		fail("no such enum label")
+		parsefunc.Fail("no such enum label")
 	}
 	if t.Subscript == 'a' {
 		return r.arrayInput(t.Elem, s)
 	}
 	trimmed := strings.Trim(s, " \t\n\r\v\f")
 	switch typ {
-	case textOID, varcharOID, bpcharOID:
+	case parsefunc.TextOID, parsefunc.VarcharOID, parsefunc.BpcharOID:
 		return s
-	case nameOID:
+	case parsefunc.NameOID:
 		if len(s) < 64 {
 			return s
 		}
-	case charOID:
+	case parsefunc.CharOID:
 		if len(s) == 1 && s[0] < utf8.RuneSelf && s[0] != '\\' {
 			return s
 		}
-	case boolOID:
+	case parsefunc.BoolOID:
 		if v, ok := parseBool(trimmed); ok {
 			return v
 		}
-	case int2OID, int4OID, int8OID:
-		bits := map[uint32]int{int2OID: 16, int4OID: 32, int8OID: 64}[typ]
+	case parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID:
+		bits := map[uint32]int{parsefunc.Int2OID: 16, parsefunc.Int4OID: 32, parsefunc.Int8OID: 64}[typ]
 		if intText.MatchString(trimmed) {
 			if n, err := strconv.ParseInt(trimmed, 10, bits); err == nil {
 				return strconv.FormatInt(n, 10)
 			}
 		}
-	case oidOID:
+	case parsefunc.OIDOID:
 		if n, err := strconv.ParseUint(trimmed, 10, 32); err == nil && intText.MatchString(trimmed) {
 			return strconv.FormatUint(n, 10)
 		}
-	case tidOID:
+	case parsefunc.TidOID:
 		if tid, err := executor.ParseTID(s); err == nil {
 			return fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)
 		}
-	case float4OID, float8OID:
-		return floatInput(trimmed, typ == float4OID)
-	case numericOID:
+	case parsefunc.Float4OID, parsefunc.Float8OID:
+		return floatInput(trimmed, typ == parsefunc.Float4OID)
+	case parsefunc.NumericOID:
 		return r.numericInput(trimmed)
-	case byteaOID:
+	case parsefunc.ByteaOID:
 		if hexBytes.MatchString(s) {
 			return strings.ToLower(s)
 		}
@@ -110,17 +107,17 @@ func (r *resolver) input(typ uint32, typmod int32, s string) string {
 			}
 			return string(b)
 		}
-	case bitOID, varbitOID:
+	case parsefunc.BitOID, parsefunc.VarbitOID:
 		if len(s) > 0 && (s[0] == 'b' || s[0] == 'B') {
 			s = s[1:]
 		}
 		if bitText.MatchString(s) {
 			return s
 		}
-	case jsonOID:
+	case parsefunc.JSONOID:
 		r.eval(literalSQL(s)+"::json", typ)
 		return s
-	case dateOID, timeOID, timestampOID, timestamptzOID, timetzOID:
+	case parsefunc.DateOID, parsefunc.TimeOID, parsefunc.TimestampOID, parsefunc.TimestamptzOID, parsefunc.TimetzOID:
 		if !dateWords.MatchString(s) {
 			return r.checked(typ, r.eval(literalSQL(s)+"::"+t.Name, typ))
 		}
@@ -131,26 +128,26 @@ func (r *resolver) input(typ uint32, typmod int32, s string) string {
 		if a, err := netip.ParseAddr(s); err == nil && a.Is4() {
 			return a.String()
 		}
-	case jsonbOID:
+	case parsefunc.JSONBOID:
 		if !strings.Contains(s, `\u0000`) { // an error goopg does not raise
 			return r.eval(literalSQL(s)+"::jsonb", typ)
 		}
-	case intervalOID, 2950 /* uuid */, 829, /* macaddr */
+	case parsefunc.IntervalOID, 2950 /* uuid */, 829, /* macaddr */
 		3904, 3906, 3912, 3926 /* int4, num, date and int8 ranges */ :
 		return r.checked(typ, r.eval(literalSQL(s)+"::"+t.Name, typ))
 	}
-	fail("literal of type " + t.Name)
+	parsefunc.Fail("literal of type " + t.Name)
 	return ""
 }
 
 // checked accepts text only if it is of the form typ's output function prints.
 func (r *resolver) checked(typ uint32, text string) string {
 	form := map[uint32]*regexp.Regexp{
-		dateOID: dateOut, timeOID: timeOut, timetzOID: timetzOut, timestampOID: timestampOut, timestamptzOID: tstzOut,
-		intervalOID: intervalOut, 2950: uuidOut, 829: macaddrOut, numericOID: numericOut,
+		parsefunc.DateOID: dateOut, parsefunc.TimeOID: timeOut, parsefunc.TimetzOID: timetzOut, parsefunc.TimestampOID: timestampOut, parsefunc.TimestamptzOID: tstzOut,
+		parsefunc.IntervalOID: intervalOut, 2950: uuidOut, 829: macaddrOut, parsefunc.NumericOID: numericOut,
 	}[typ]
 	if form != nil && (text == "" || !form.MatchString(text)) {
-		fail("no canonical text")
+		parsefunc.Fail("no canonical text")
 	}
 	return text
 }
@@ -194,10 +191,10 @@ func floatInput(s string, single bool) string {
 	}
 	f, err := strconv.ParseFloat(s, bits)
 	if err != nil || !floatText.MatchString(s) {
-		fail("float literal")
+		parsefunc.Fail("float literal")
 	}
 	if f == 0 && strings.ContainsAny(strings.ToLower(s)[:strings.IndexAny(strings.ToLower(s)+"e", "e")], "123456789") {
-		fail("float literal out of range")
+		parsefunc.Fail("float literal out of range")
 	}
 	if f == 0 && math.Signbit(f) {
 		return "-0"
@@ -225,9 +222,9 @@ func (r *resolver) numericInput(s string) string {
 		return out
 	}
 	if !floatText.MatchString(s) {
-		fail("numeric literal")
+		parsefunc.Fail("numeric literal")
 	}
-	return r.checked(numericOID, r.eval(literalSQL(s)+"::numeric", numericOID))
+	return r.checked(parsefunc.NumericOID, r.eval(literalSQL(s)+"::numeric", parsefunc.NumericOID))
 }
 
 func (r *resolver) arrayInput(elem uint32, s string) string {
@@ -245,7 +242,7 @@ func (r *resolver) arrayInput(elem uint32, s string) string {
 func parseArray(elem uint32, s string) []Node {
 	s = strings.Trim(s, " \t\n\r\v\f")
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		fail("array literal")
+		parsefunc.Fail("array literal")
 	}
 	body := s[1 : len(s)-1]
 	if strings.Trim(body, " \t\n\r\v\f") == "" {
@@ -263,7 +260,7 @@ func parseArray(elem uint32, s string) []Node {
 			switch ch := body[i]; {
 			case ch == '"':
 				if quoted || b.Len() > 0 {
-					fail("array literal")
+					parsefunc.Fail("array literal")
 				}
 				quoted = true
 				for i++; i < len(body) && body[i] != '"'; i++ {
@@ -275,16 +272,16 @@ func parseArray(elem uint32, s string) []Node {
 					}
 				}
 				if i >= len(body) {
-					fail("array literal")
+					parsefunc.Fail("array literal")
 				}
 				end = b.Len()
 			case ch == '{' || ch == '}':
-				fail("multidimensional array literal")
+				parsefunc.Fail("multidimensional array literal")
 			case ch == '\\':
-				fail("array literal")
+				parsefunc.Fail("array literal")
 			case quoted:
 				if !isSpace(ch) {
-					fail("array literal")
+					parsefunc.Fail("array literal")
 				}
 			default:
 				b.WriteByte(ch)
@@ -298,7 +295,7 @@ func parseArray(elem uint32, s string) []Node {
 		item := &Const{Base: Base{TypeOID: elem, TypeMod: -1}}
 		switch {
 		case !quoted && text == "":
-			fail("array literal")
+			parsefunc.Fail("array literal")
 		case !quoted && strings.EqualFold(text, "null"):
 			item.IsNull = true
 		default:
@@ -364,12 +361,12 @@ var evalCatalog = sync.OnceValue(func() catalog.Catalog { return catalog.NewInMe
 // eval runs a constant expression in goopg and returns the text of its result,
 // which has type typ.
 func (r *resolver) eval(sql string, typ uint32) string {
-	if (typ == timestamptzOID || typ == timetzOID) && r.s.Settings == nil {
-		fail("the session's time zone is not known")
+	if (typ == parsefunc.TimestamptzOID || typ == parsefunc.TimetzOID) && r.s.Settings == nil {
+		parsefunc.Fail("the session's time zone is not known")
 	}
-	if typ == intervalOID && r.s.Settings != nil {
+	if typ == parsefunc.IntervalOID && r.s.Settings != nil {
 		if v, _ := r.s.Settings("intervalstyle"); strings.EqualFold(v, "sql_standard") {
-			fail("interval under IntervalStyle sql_standard") // it changes how signs are read, which goopg ignores
+			parsefunc.Fail("interval under IntervalStyle sql_standard") // it changes how signs are read, which goopg ignores
 		}
 	}
 	in := executor.ConstContext(evalCatalog(), r.s.Settings)
@@ -396,10 +393,10 @@ func (r *resolver) eval(sql string, typ uint32) string {
 	}
 	text, isNull, err := executor.EvalConstSQL(sql, ct, in, out)
 	if err != nil {
-		fail(err.Error())
+		parsefunc.Fail(err.Error())
 	}
 	if isNull {
-		fail("unexpected NULL")
+		parsefunc.Fail("unexpected NULL")
 	}
 	return text
 }
@@ -408,7 +405,7 @@ func (r *resolver) eval(sql string, typ uint32) string {
 func (r *resolver) constSQL(c *Const) string {
 	t := r.c.Type(c.TypeOID)
 	if t == nil || t.Schema != "" {
-		fail("constant of a user type")
+		parsefunc.Fail("constant of a user type")
 	}
 	name := t.Name
 	if t.Subscript == 'a' {
@@ -420,7 +417,7 @@ func (r *resolver) constSQL(c *Const) string {
 	if c.IsNull {
 		return "(NULL::" + name + ")"
 	}
-	if c.TypeOID == bitOID && len(c.Value) != 1 {
+	if c.TypeOID == parsefunc.BitOID && len(c.Value) != 1 {
 		name = "bit(" + strconv.Itoa(max(len(c.Value), 1)) + ")"
 	}
 	return "(" + literalSQL(c.Value) + "::" + name + ")"
@@ -429,19 +426,19 @@ func (r *resolver) constSQL(c *Const) string {
 // output turns goopg's text of a computed value into the canonical one.
 func (r *resolver) output(typ uint32, text string) string {
 	switch typ {
-	case textOID, varcharOID:
+	case parsefunc.TextOID, parsefunc.VarcharOID:
 		return text
-	case boolOID, int2OID, int4OID, int8OID, oidOID, float4OID, float8OID, numericOID, bitOID, varbitOID, byteaOID:
+	case parsefunc.BoolOID, parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID, parsefunc.OIDOID, parsefunc.Float4OID, parsefunc.Float8OID, parsefunc.NumericOID, parsefunc.BitOID, parsefunc.VarbitOID, parsefunc.ByteaOID:
 		return r.input(typ, -1, text)
-	case dateOID, timeOID, timestampOID, timestamptzOID, timetzOID, intervalOID:
+	case parsefunc.DateOID, parsefunc.TimeOID, parsefunc.TimestampOID, parsefunc.TimestamptzOID, parsefunc.TimetzOID, parsefunc.IntervalOID:
 		return r.checked(typ, text)
 	}
-	if e := r.c.getElementType(typ); e != 0 {
+	if e := r.c.GetElementType(typ); e != 0 {
 		switch e {
-		case textOID, varcharOID, int2OID, int4OID, int8OID, numericOID, boolOID:
+		case parsefunc.TextOID, parsefunc.VarcharOID, parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID, parsefunc.NumericOID, parsefunc.BoolOID:
 			return r.arrayInput(e, text)
 		}
 	}
-	fail("result type of a constant expression")
+	parsefunc.Fail("result type of a constant expression")
 	return ""
 }

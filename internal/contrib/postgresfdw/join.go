@@ -7,6 +7,7 @@ import (
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/rexpr"
 )
 
@@ -240,7 +241,7 @@ func (p *relPrivate) targetVars(c *optimizer.FdwRelContext, cols []int, base boo
 }
 
 func wholeRow(rtindex int) *rexpr.Var {
-	return &rexpr.Var{Base: rexpr.Base{TypeOID: rexpr.RecordOID, TypeMod: -1}, RTIndex: rtindex}
+	return &rexpr.Var{Base: rexpr.Base{TypeOID: parsefunc.RecordOID, TypeMod: -1}, RTIndex: rtindex}
 }
 
 // joinTarget is build_tlist_to_deparse for a join: the columns needed above it,
