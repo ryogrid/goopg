@@ -663,14 +663,10 @@ func resolveOuterAgg(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	return outerRefOf(r, level), nil
 }
 
-// groupedOuterRef makes e, which a subquery reads from the level cur, read the
-// row that cur has after its aggregation (check_ungrouped_columns).
-func groupedOuterRef(e Expr, x *parser.ColumnRef, cur *resolveContext, level int) (Expr, error) {
-	agg := cur.havingAgg
-	if agg == nil {
-		return e, nil
-	}
-	var err error
+// groupedColumns makes the columns in e that a subquery reads from the level of
+// agg, or with level 0 this level itself, columns of the aggregate's output.
+// missing is one that is not grouped.
+func (agg *aggregateSurface) groupedColumns(e Expr, level int) (out Expr, missing *ColumnRef) {
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 		var col *ColumnRef
 		switch c := n.(type) {
@@ -689,30 +685,54 @@ func groupedOuterRef(e Expr, x *parser.ColumnRef, cur *resolveContext, level int
 		}
 		slot := agg.columnSlot(col)
 		if slot < 0 {
-			if err == nil {
-				name := agg.columnName(col)
-				if _, column := outerRefOf(e, 1).(*OuterColumnRef); !column { // a whole row
-					name = x.Column + ".*"
-				}
-				err = &PlanError{Pos: x.Pos(), Code: "42803", Message: "subquery uses ungrouped column \"" + name + "\" from outer query"}
+			if missing == nil {
+				missing = col
 			}
 			return n
 		}
-		sc := agg.output.schema[slot]
-		grouped := &ColumnRef{pos: col.pos, Index: slot, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx, DomainTypeOID: col.DomainTypeOID, DomainElemOID: col.DomainElemOID}
+		grouped := agg.slotRef(slot, col.pos)
+		grouped.DomainTypeOID, grouped.DomainElemOID = col.DomainTypeOID, col.DomainElemOID
 		if level == 0 {
 			return grouped
 		}
 		return outerRefOf(grouped, level)
 	}})
-	if err == nil && !ok {
-		err = &PlanError{Pos: x.Pos(), Code: "0A000", Message: "unsupported reference to a grouped query"}
+	if !ok {
+		panic("groupedColumns: a column reference is not cloneable") // columns, rows, COALESCE and casts
 	}
-	return out, err
+	return out, missing
+}
+
+func (agg *aggregateSurface) slotRef(slot, pos int) *ColumnRef {
+	sc := agg.output.schema[slot]
+	return &ColumnRef{pos: pos, Index: slot, Name: sc.Name, Type: sc.Type, SourceTableIdx: sc.SourceTableIdx}
+}
+
+// groupedOuterRef makes e, which a subquery reads from the level cur, read the
+// row that cur has after its aggregation (check_ungrouped_columns).
+func groupedOuterRef(e Expr, x *parser.ColumnRef, cur *resolveContext, level int) (Expr, error) {
+	agg := cur.havingAgg
+	if agg == nil {
+		return e, nil
+	}
+	// PostgreSQL does not look for a grouped expression below its own level, so
+	// the merged column of a FULL JOIN is not one here.
+	out, missing := agg.groupedColumns(e, level)
+	if missing == nil {
+		return out, nil
+	}
+	name := agg.columnName(missing)
+	if _, row := e.(*RowExpr); row {
+		name = x.Column + ".*"
+	}
+	return nil, &PlanError{Pos: x.Pos(), Code: "42803", Message: "subquery uses ungrouped column \"" + name + "\" from outer query"}
 }
 
 // outerRefOf is a column of an outer query's row, as a subquery reads it.
 func outerRefOf(e Expr, level int) Expr {
+	if level == 0 {
+		return e
+	}
 	switch c := e.(type) {
 	case *ColumnRef:
 		return &OuterColumnRef{pos: c.pos, Level: level, Index: c.Index, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx,

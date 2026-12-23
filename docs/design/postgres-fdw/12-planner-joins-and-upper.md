@@ -253,7 +253,7 @@ Change:
 - `parser.JoinTree`: `FromItem` is a `RangeVar` or a `*JoinExpr{Left, Right FromItem, Type, On, Using, Natural, Alias, UsingAlias}`. `FromExprs` becomes `[]FromItem`. An
   accessor `chain()` gives Base and Joins for left-deep trees, so consumers can move one by one. About 100 places read `.Joins`; the main ones are `reduce_outer_joins.go`, `remove_self_joins.go`, `subquerypushqual_ast.go`, `derivedpullup.go`.
 - `planFromItem` (`planner.go:4935`) recurses for the right side with the same `resolveContext`. An unaliased join adds no level and no binding of its own. The bindings of both sides are
-  visible with their names; USING adds the merged names (`COALESCE` for FULL). An aliased join hides the names inside.
+  visible with their names; USING adds the merged names (`COALESCE` for FULL: done for the chain in `optimizer/joinusing.go`; before, the left column was overwritten). An aliased join hides the names inside.
 - `extractSearchLeaves` walks both sides. `outerChainLink` already has `preserved` and `nullable` as sets, so nested links need no new data.
 - `reduce_outer_joins`: port of `reduce_outer_joins_pass1/2` (prepjointree.c) over the tree. This gives FULL to LEFT to INNER at every depth.
 - `rewriteScanInputsWithSingleTablePredicates`: the search chooses index paths; delete the pass, or run it only where no search ran, by relation and not by name.

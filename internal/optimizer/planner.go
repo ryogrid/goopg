@@ -809,6 +809,7 @@ type rangeBinding struct {
 	// column is the canonical reference. Prevents "column is ambiguous" errors
 	// when both join sides have the same column name. M0097-0003.
 	usingHidden []string
+	merged      []mergedColumn // of FULL JOIN USING
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -3727,8 +3728,6 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 				rebaseExprRefsSeen(kp.Left, merged, seen)
 				rebaseExprRefsSeen(kp.Right, merged, seen)
 			}
-			remapIntPositions(v.UsingLeftCols, merged)
-			remapIntPositions(v.UsingRightCols, merged)
 			if v.Type == JoinTypeSemi || v.Type == JoinTypeAnti {
 				return lm
 			}
@@ -5062,14 +5061,21 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		mergedBindings = append(mergedBindings, rightBindings...)
 		if len(usingCols) > 0 {
 			// buildMergedJoinVar (parse_clause.c): the merged column is the
-			// right side's for a RIGHT JOIN and the left side's otherwise.
-			// (For FULL the executor puts COALESCE there.)
+			// right side's for a RIGHT JOIN, COALESCE of both for a FULL JOIN
+			// and the left side's otherwise.
 			hide := mergedBindings[len(leftCtx.bindings):]
 			if j.Type == parser.JoinRight {
 				hide = mergedBindings[:len(leftCtx.bindings)]
 			}
 			for i := range hide {
 				hide[i].usingHidden = append(slices.Clip(hide[i].usingHidden), usingCols...)
+			}
+			if j.Type == parser.JoinFull {
+				for _, uc := range usingCols {
+					if err := mergeFullColumn(j.Pos(), uc, mergedBindings, leftCtx, rightCtx); err != nil {
+						return nil, nil, nil, err
+					}
+				}
 			}
 		}
 		mergedSchema := appendSchema(leftCtx.schema, rightNode.Output())
@@ -5180,34 +5186,6 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			// `demotedAntiSJInfo`'s doc comment (specialjoin.go) for why
 			// `ctx.joinInfoList` cannot supply one instead.
 			jn.SJInfo = demotedAntiSJInfo(joinType)
-		}
-		// M0097-0060: For FULL JOIN USING / FULL JOIN NATURAL, populate
-		// UsingLeftCols/UsingRightCols so the executor can coalesce USING
-		// column values from the right side into the left-column positions
-		// when the left side has no matching row (right-only FULL JOIN row).
-		if joinType == JoinTypeFull && len(usingCols) > 0 {
-			leftW := len(leftCtx.schema)
-			for _, uc := range usingCols {
-				// The left side's column that the bare name means.
-				leftIdx := -1
-				if l, err := resolveColumnRef(&parser.ColumnRef{Column: uc}, leftCtx); err == nil {
-					if cr, ok := l.(*ColumnRef); ok {
-						leftIdx = cr.Index
-					}
-				}
-				// Find right-side column index (relative to merged schema).
-				rightIdx := -1
-				for i, c := range rightBinding.table.Columns {
-					if strings.EqualFold(c.Name, uc) {
-						rightIdx = leftW + i
-						break
-					}
-				}
-				if leftIdx >= 0 && rightIdx >= 0 {
-					jn.UsingLeftCols = append(jn.UsingLeftCols, leftIdx)
-					jn.UsingRightCols = append(jn.UsingRightCols, rightIdx)
-				}
-			}
 		}
 		// Pick a specialised equality join algorithm when the
 		// predicate decomposes into disjoint-side keys:
@@ -11370,6 +11348,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		skipMatch := false
 		if cr, isColRef := e.(*parser.ColumnRef); isColRef && cr.Table != "" {
 			skipMatch = agg.groupByMergedByName[strings.ToLower(cr.Column)]
+		} else if isColRef && isMergedColumn(cr, agg.input) {
+			// GROUP BY t1.f1 of a FULL JOIN does not group COALESCE(t1.f1, t2.f1).
+			_, grouped := agg.groupByExprQual[qualifiedGroupKey(e)]
+			skipMatch = !grouped
 		}
 		// M0125-0044: when several GROUP BY items share this key, the key names
 		// no slot in particular — a self-joined table's aliases all hash to it,
@@ -11490,6 +11472,15 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return oc, nil
 		}
 		col, isCol := resolved.(*ColumnRef)
+		if !isCol && isMergedColumn(x, agg.input) {
+			// Its two columns may be grouped (flatten_join_alias_vars).
+			out, missing := agg.groupedColumns(resolved, 0)
+			if missing != nil {
+				return nil, &PlanError{Pos: x.Pos(), Code: "42803",
+					Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", agg.columnName(missing))}
+			}
+			return out, nil
+		}
 		if !isCol {
 			// A bare relation name is a whole-row reference (a RowExpr of
 			// its columns), which no grouping column covers: PG's
@@ -17377,6 +17368,11 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 					continue
 				}
 			}
+			if m := b.mergedAt(i, 0); m != nil && !qualified {
+				outExpr = append(outExpr, m)
+				outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: exprType(m)})
+				continue
+			}
 			outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
 			outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
 		}
@@ -21110,6 +21106,9 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			idx := b.offset + i
 			if found != nil {
 				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
+			}
+			if found = b.mergedAt(i, level); found != nil {
+				continue
 			}
 			dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
 			if level == 0 {
