@@ -5481,7 +5481,7 @@ func conflictingRowLockHolders(ctx *Context, h storage.HeapTupleHeader, reqStatu
 	if ctx.TxnMgr == nil {
 		return nil
 	}
-	if h.Xmax == storage.InvalidTransactionID || ctx.isOwnXID(h.Xmax) {
+	if h.Xmax == storage.InvalidTransactionID || !storage.IsHeapTupleXmaxMulti(h.Infomask) && ctx.isOwnXID(h.Xmax) {
 		return nil
 	}
 	// The updater in a multixact may have rolled back, and the others that it
