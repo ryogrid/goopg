@@ -14,6 +14,7 @@ import (
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // RecoveredPrepared is a prepared transaction a restart brought back.
@@ -26,6 +27,10 @@ type RecoveredPrepared struct {
 	Database   uint32
 	Owner      uint32
 	PreparedAt int64
+	// Locks are the relation locks from its state file, and LockID has them in
+	// the running server.
+	Locks  []xlog.TwoPhaseLock
+	LockID lmgr.BackendID
 }
 
 // restoreTwoPhaseData is restoreTwoPhaseData + the PREPARE half of crash
@@ -164,7 +169,7 @@ func restoreTwoPhaseData(dataDir string, txnMgr *transam.Manager, standby bool) 
 		}
 		slog.Info("recovering prepared transaction", "xid", x, "gid", p.st.GID, "subxacts", len(p.st.Subxacts))
 		out = append(out, RecoveredPrepared{
-			GID: p.st.GID, XID: x, Tx: tx, Database: p.st.Database, Owner: p.st.Owner, PreparedAt: p.st.PreparedAt,
+			GID: p.st.GID, XID: x, Tx: tx, Database: p.st.Database, Owner: p.st.Owner, PreparedAt: p.st.PreparedAt, Locks: p.st.Locks,
 		})
 	}
 	return out, nil

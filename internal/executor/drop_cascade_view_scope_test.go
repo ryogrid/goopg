@@ -121,7 +121,8 @@ func (s viewTempSessionStub) UniqueID() uint64 { return s.id }
 func TestImplicitTempViewIsSessionScoped(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
 	t.Cleanup(cleanup)
-	ctx.AdvisorySessionIdentity = viewTempSessionStub{id: 42}
+	asTempSession(ctx, 42)
+	cat = ctx.Catalog
 	runSQL(t, ctx, "create temp table tt5 (a int)")
 	ctx.TakeNotices()
 	runSQL(t, ctx, "create view v5 as select * from tt5")

@@ -61,10 +61,13 @@ func TestFPIRedoPublicationClosesWindow(t *testing.T) {
 		}
 		s.Unlock()
 	}
-	emitViaLogicalChange := func() {
+	emitViaChangeRecordImage := func() {
 		s.Lock()
 		s.Page()[302]++
-		if err := pool.MarkDirtyLogicalChange(s, func() (LSN, error) {
+		if err := pool.MarkDirtyChangeRecordImage(s, func(image Page) (LSN, error) {
+			if image != nil {
+				images++
+			}
 			nextLSN++
 			return nextLSN, nil
 		}); err != nil {
@@ -90,9 +93,9 @@ func TestFPIRedoPublicationClosesWindow(t *testing.T) {
 	pool.PublishRedoRecPtr(uint64(nextLSN) + 10)
 	nextLSN += 20
 
-	emitViaLogicalChange() // logical record + fresh image (window closed)
+	emitViaChangeRecordImage() // the record carries a fresh image (window closed)
 	if images != 2 {
-		t.Fatalf("post-publication MarkDirtyLogicalChange: images=%d, want 2", images)
+		t.Fatalf("post-publication MarkDirtyChangeRecordImage: images=%d, want 2", images)
 	}
 	// pd_lsn is now above the published redo again — no further images.
 	touch()

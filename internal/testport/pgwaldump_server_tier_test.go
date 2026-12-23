@@ -37,6 +37,7 @@ package testport
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -166,7 +167,12 @@ UPDATE t1 SET b = 'updated' WHERE a = 2;
 	segs := listWALSegments(t, walDir)
 	var nonZero []string
 	for _, s := range segs {
-		if segmentIsAllZero(t, filepath.Join(walDir, s)) {
+		if path := filepath.Join(walDir, s); segmentIsAllZero(t, path) {
+			// Without a segment argument pg_waldump reads the segment size
+			// from whichever file the directory lists first.
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
 			continue
 		}
 		nonZero = append(nonZero, s)

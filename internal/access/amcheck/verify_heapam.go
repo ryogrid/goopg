@@ -401,9 +401,9 @@ func verifyHeapPage(p storage.Page, blkno storage.BlockNumber, rel RelDesc, xidS
 
 		// If this tuple's CTID points to another tuple on the same page,
 		// record that tuple as the successor (verify_heapam.c first loop).
-		nextblk := storage.BlockNumber(binary.LittleEndian.Uint32(p[lpOff+12 : lpOff+16]))
-		nextoff := binary.LittleEndian.Uint16(p[lpOff+16 : lpOff+18])
-		if nextblk == blkno && nextoff != offnum &&
+		next := storage.ItemPointerAt(p[lpOff+12 : lpOff+18])
+		nextoff := next.Offset
+		if next.Block == blkno && nextoff != offnum &&
 			nextoff >= firstOffsetNumber && int(nextoff) <= maxoff {
 			entries[offnum].successor = nextoff
 		}
@@ -739,11 +739,8 @@ func isHeapOnly(p storage.Page, lpOff int) bool {
 // On-disk tuple header layout (storage/heap.go MarshalBinary):
 //
 //	off+0..4  xmin        off+4..8   xmax
-//	off+12..16 t_ctid.block (uint32)  off+16..18 t_ctid.offset (uint16)
+//	off+12..18 t_ctid
 //	off+18..20 t_infomask2  off+20..22 t_infomask  off+22 t_hoff
-//
-// Note goopg stores t_ctid.block as a plain uint32 at off+12..16, not as
-// upstream's bi_hi/bi_lo BlockIdData split.
 func checkTupleHeader(p storage.Page, lpOff, lpLen int, offnum uint16, report func(uint16, string)) bool {
 	infomask2 := binary.LittleEndian.Uint16(p[lpOff+18 : lpOff+20])
 	infomask := binary.LittleEndian.Uint16(p[lpOff+20 : lpOff+22])

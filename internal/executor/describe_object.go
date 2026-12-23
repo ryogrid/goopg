@@ -117,6 +117,8 @@ func describeRelation(ctx *Context, im *catalog.InMemory, oid uint32) (string, b
 			kind = "materialized view"
 		case t.View != nil:
 			kind = "view"
+		case t.ForeignServerName != "":
+			kind = "foreign table"
 		}
 		return kind + " " + regclassOIDToName(ctx, dbOid, oid), true
 	}

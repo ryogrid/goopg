@@ -37,7 +37,7 @@ const (
 // loParseACL parses lomacl text, or builds acldefault('L', owner).
 func loParseACL(im *catalog.InMemory, text string, owner uint32) ([]aclItem, error) {
 	if text == "" {
-		return []aclItem{{grantee: owner, grantor: owner, mode: loPrivAll}}, nil
+		return []aclItem{{Grantee: owner, Grantor: owner, Mode: loPrivAll}}, nil
 	}
 	return aclParseItems(im, text)
 }
@@ -162,35 +162,11 @@ func loACLDatum(ctx *Context, aclText string) (Datum, error) {
 }
 
 // loDefaultACLText is get_user_default_acl(OBJECT_LARGEOBJECT, owner,
-// InvalidOid) (aclchk.c): the owner's global pg_default_acl entry for
-// LARGE OBJECTS, or "" (NULL lomacl) when there is none or it equals
-// acldefault('L', owner). goopg renders a global entry's implicit owner
-// item and grantors as "postgres" (DefaultACLText); for another owner those
-// are re-pointed at the owner, as SetDefaultACL would have recorded them.
-func loDefaultACLText(im *catalog.InMemory, owner uint32) (string, error) {
-	if !im.HasDefaultACL(owner, 0, catalog.DefaultACLObjTypeLargeObject) {
-		return "", nil
-	}
-	text := im.DefaultACLText(im.DefaultACLOID(owner, 0, catalog.DefaultACLObjTypeLargeObject), catalog.DefaultACLObjTypeLargeObject)
-	if text == "" {
-		return "", nil
-	}
-	items, err := loParseACL(im, text, owner)
-	if err != nil {
+// InvalidOid) as text; "" is a NULL lomacl.
+func loDefaultACLText(ctx *Context, im *catalog.InMemory, owner uint32) (string, error) {
+	items, ok, err := userDefaultACL(ctx, im, catalog.DefaultACLObjTypeLargeObject, owner, 0)
+	if err != nil || !ok {
 		return "", err
-	}
-	if owner != 10 {
-		for i := range items {
-			if items[i].grantor == 10 {
-				items[i].grantor = owner
-			}
-			if items[i].grantee == 10 && i == 0 {
-				items[i].grantee = owner
-			}
-		}
-	}
-	if len(items) == 1 && items[0] == (aclItem{grantee: owner, grantor: owner, mode: loPrivAll}) {
-		return "", nil // equal to acldefault: the hardwired default (NULL)
 	}
 	return aclFormatItems(im, items), nil
 }
@@ -250,16 +226,16 @@ func (o *ddlOp) execAlterLargeObjectOwner(s *parser.AlterLargeObjectOwnerStmt) e
 		}
 		var merged []aclItem
 		for _, it := range items {
-			if it.grantee == owner {
-				it.grantee = newOwner
+			if it.Grantee == owner {
+				it.Grantee = newOwner
 			}
-			if it.grantor == owner {
-				it.grantor = newOwner
+			if it.Grantor == owner {
+				it.Grantor = newOwner
 			}
 			dup := false
 			for i := range merged {
-				if merged[i].grantee == it.grantee && merged[i].grantor == it.grantor {
-					merged[i].mode |= it.mode
+				if merged[i].Grantee == it.Grantee && merged[i].Grantor == it.Grantor {
+					merged[i].Mode |= it.Mode
 					dup = true
 					break
 				}

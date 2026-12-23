@@ -30,33 +30,29 @@ import (
 // typeUsageTarget resolves a type spelling (`public.t`, `t[]`, `_t`,
 // `varchar(5)`) to the user type whose typacl governs it. ok is false for a
 // built-in or unknown type (their typacl is the PUBLIC default).
-func typeUsageTarget(im *catalog.InMemory, spelling string) (oid uint32, name string, owner uint32, ok bool) {
+func typeUsageTarget(ctx *Context, im *catalog.InMemory, spelling string) (oid uint32, name string, owner uint32, ok bool) {
 	base, _ := depTypeRef(spelling)
 	if base == "" {
 		return 0, "", 0, false
 	}
-	lookup := func(n string) (uint32, uint32, bool) {
-		if et, ok := im.LookupEnum(n); ok && et != nil {
-			return et.OID, et.OwnerOrDefault(), true
+	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	lookup := func(n string) bool {
+		if t, found := im.LookupEnum(n, db); found {
+			oid, name, owner = t.OID, n, t.OwnerOrDefault()
+		} else if t, found := im.LookupDomain(n, db); found {
+			oid, name, owner = t.OID, n, t.OwnerOrDefault()
+		} else if t := im.LookupCompositeType(n, db); t != nil {
+			oid, name, owner = t.OID, n, t.OwnerOrDefault()
+		} else if t, found := im.LookupRangeType(n, db); found {
+			oid, name, owner = t.OID, n, t.OwnerOrDefault()
+		} else if t, found := im.LookupRangeTypeByMultirangeName(n, db); found { // a multirange's ACL is its range's
+			oid, name, owner = t.OID, t.Name, t.OwnerOrDefault()
 		}
-		if d, ok := im.LookupDomain(n); ok && d != nil {
-			return d.OID, d.OwnerOrDefault(), true
-		}
-		if ct := im.LookupCompositeType(n); ct != nil {
-			return ct.OID, ct.OwnerOrDefault(), true
-		}
-		return 0, 0, false
-	}
-	if o, ow, found := lookup(base); found {
-		return o, base, ow, true
+		return oid != 0
 	}
 	// `_t` spells t's array type; its ACL is t's.
-	if strings.HasPrefix(base, "_") {
-		if o, ow, found := lookup(base[1:]); found {
-			return o, base[1:], ow, true
-		}
-	}
-	return 0, "", 0, false
+	ok = lookup(base) || strings.HasPrefix(base, "_") && lookup(base[1:])
+	return oid, name, owner, ok
 }
 
 // typeUsagePermitted reports whether the session's current role holds USAGE
@@ -69,7 +65,7 @@ func typeUsagePermitted(ctx *Context, spelling string) (bool, string) {
 	if !ok {
 		return true, ""
 	}
-	oid, name, owner, found := typeUsageTarget(im, spelling)
+	oid, name, owner, found := typeUsageTarget(ctx, im, spelling)
 	if !found {
 		return true, ""
 	}

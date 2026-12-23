@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -449,17 +451,9 @@ type Column struct {
 	// Only meaningful when IdentityColumn is true. pg_dump reads attidentity to
 	// emit `ADD GENERATED ALWAYS|BY DEFAULT AS IDENTITY`. M0110-0001 (DU-002 slice 120).
 	IdentityAlways bool
-	// IdentityStart is the START WITH value from the sequence options (0 = use default=1).
-	IdentityStart int64
-	// IdentityIncrement/Min/Max/Cache hold the remaining identity sequence options
-	// (nil = type/PG default); IdentityCycle records CYCLE. Threaded to the backing
-	// sequence so pg_dump's ADD GENERATED ... AS IDENTITY (...) round-trips the
-	// non-default INCREMENT BY / MINVALUE / MAXVALUE / CACHE / CYCLE. DU-002.
-	IdentityIncrement *int64
-	IdentityMin       *int64
-	IdentityMax       *int64
-	IdentityCache     *int64
-	IdentityCycle     bool
+	// IdentityOptions are the options for the sequence of an identity column
+	// that is being created. They are stored with the sequence.
+	IdentityOptions *parser.AlterSequenceStmt
 	// Dropped is true for columns removed via ALTER TABLE DROP COLUMN.
 	// The column's heap slot (Ordinal) is retained for tuple compatibility;
 	// dropped columns are invisible in SELECT *, RETURNING *, and column lookups.
@@ -3203,6 +3197,9 @@ type InMemory struct {
 	// touched holds objects a WithUndo handle's user changes in place, as
 	// they were before (Track, TrackRelations).
 	touched *objectTracker
+
+	// tempOwner is the session the handle belongs to (ForSession).
+	tempOwner string
 }
 
 // newInMemory returns the plain handle on st.
@@ -3438,12 +3435,6 @@ type inMemoryState struct {
 	// synthesized for pg_dump / catalog parity. DU-002 (M0110-0001).
 	rangeTypes map[string]*RangeType
 
-	// constraintViewDeps maps "tableOID:constraintName" → []"dbOid:viewName"
-	// for views that rely on the constraint for GROUP BY functional
-	// dependency. Used to enforce DROP CONSTRAINT RESTRICT. M0097-0036 /
-	// functional_deps. Values are dbOid-qualified since M0122-0007 4e — see
-	// RegisterViewConstraintDep/UnregisterViewConstraintDeps.
-	constraintViewDeps map[string][]string
 
 	// opClassHashFuncs maps operator class name → hash extended routine name.
 	// Only FUNCTION 2 (hash extended) entries are registered; used by
@@ -3689,46 +3680,10 @@ type inMemoryState struct {
 	// pre-existing default. M0119-0004-ACLHEAP (attacl grantor half).
 	attrACLGrantor map[attrACLKey]map[string]string
 
-	// parameterACLOIDs assigns a synthetic pg_parameter_acl.oid to each
-	// GUC-level `GRANT SET|ALTER SYSTEM ON PARAMETER <name> ...` target, keyed
-	// by the lower-cased dotted parameter name (mirroring
-	// convert_GUC_name_for_parameter_acl, guc.c). Unlike typacl/datacl,
-	// pg_parameter_acl has no backing real-world object to look an OID up
-	// against — PostgreSQL lazily creates the row on first GRANT
-	// (ParameterAclCreate) — so goopg mints one from the shared nextOID
-	// counter the same way. The OID is otherwise a plain key into the shared
-	// tableACLs store (privileges rendered via ParameterACLText).
-	// M0119-0004-ACLHEAP (parameter ACL half).
-	parameterACLOIDs map[string]uint32
-
-	// parameterACLNames is the reverse of parameterACLOIDs (oid → original
-	// lower-cased parname), so pg_parameter_acl's VirtualRows can project
-	// every GUC that has ever been granted, in a stable order.
-	// M0119-0004-ACLHEAP (parameter ACL half).
-	parameterACLNames map[uint32]string
-
-	// defaultACLOIDs assigns a synthetic pg_default_acl.oid to each
-	// `ALTER DEFAULT PRIVILEGES [FOR ROLE ...] [IN SCHEMA ...] ...` target
-	// triple (defaclrole, defaclnamespace-or-0, defaclobjtype), keyed by
-	// defaultACLKey — mirrors parameterACLOIDs' lazy-minting pattern (real
-	// PostgreSQL only rows a pg_default_acl tuple once a GRANT/REVOKE
-	// materializes one, and deletes it again once the ACL returns to its
-	// implicit default; SetDefaultACL, aclchk.c). defaultACLKeys is the
-	// reverse lookup, so pg_default_acl's VirtualRows can project every
-	// minted triple. M0110-0001 (DU-002 slice 438 follow-up).
-	defaultACLOIDs map[defaultACLKey]uint32
-	defaultACLKeys map[uint32]defaultACLKey
-
-	// defaultACLGlobal records, per minted OID, whether the entry is a
-	// global default (no IN SCHEMA — defaclnamespace = 0) or a
-	// schema-scoped one. A global entry's implicit baseline is the target
-	// role's full acldefault() rights for the object type (merged in via the
-	// shared tableACLs/relaclTextLockedFor owner-injection machinery, exactly
-	// like pg_class.relacl); a schema-scoped entry's baseline is empty (no
-	// implicit owner entry at all) — real PostgreSQL's SetDefaultACL seeds
-	// `old_acl` from acldefault(objtype, roleid) only when nspid is invalid
-	// (aclchk.c). M0110-0001 (DU-002 slice 438 follow-up).
-	defaultACLGlobal map[uint32]bool
+	// parameterACLs is pg_parameter_acl by parname, defaultACLs is
+	// pg_default_acl of every database. M0119-0004-ACLHEAP, M0110-0001, P14-38.
+	parameterACLs map[string]ParameterACL
+	defaultACLs   map[defaultACLKey]DefaultACL
 
 	// compatObjects tracks objects created via noop CompatNoopStmt (e.g. CREATE CONVERSION,
 	// CREATE OPERATOR). Key: objType (e.g. "conversion") → set of names. M0097-drop_if_exists.
@@ -5045,7 +5000,6 @@ func NewInMemory() *InMemory {
 		compositeTypeFields:    make(map[string][]CompositeField),
 		compositeTypes:         make(map[string]*CompositeType),
 		rangeTypes:             make(map[string]*RangeType),
-		constraintViewDeps:     make(map[string][]string),
 		opClassHashFuncs:       make(map[string]string),
 		opClassSchemas:         make(map[string]string),
 		userAggregates:         make(map[string]*UserAggregate),
@@ -5088,11 +5042,8 @@ func NewInMemory() *InMemory {
 		attrACLs:           make(map[attrACLKey]map[string]map[string]bool),
 		attrACLOrder:       make(map[attrACLKey][]string),
 		attrACLGrantor:     make(map[attrACLKey]map[string]string),
-		parameterACLOIDs:   make(map[string]uint32),
-		parameterACLNames:  make(map[uint32]string),
-		defaultACLOIDs:     make(map[defaultACLKey]uint32),
-		defaultACLKeys:     make(map[uint32]defaultACLKey),
-		defaultACLGlobal:   make(map[uint32]bool),
+		parameterACLs:      make(map[string]ParameterACL),
+		defaultACLs:        make(map[defaultACLKey]DefaultACL),
 		comments:           defaultInitdbComments(),
 		statisticsObjs:     make(map[string]*StatisticsObject),
 		extensions:         make(map[extensionKey]*Extension),
@@ -5303,6 +5254,14 @@ func (c *InMemory) SetStatisticsSchema(name, newSchema string) bool {
 	return true
 }
 
+// StatisticsExists reports whether schema has a statistics object of the name.
+func (c *InMemory) StatisticsExists(schema, name string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.statisticsObjs[cmp.Or(schema, "public")+"."+name]
+	return ok
+}
+
 // RenameStatisticsObjectDuringRecovery is the discard-result recovery
 // counterpart to RenameStatisticsObject, mirroring
 // RenameCollationDuringRecovery. DU-002 restart-persistence follow-up
@@ -5379,7 +5338,7 @@ func (c *InMemory) StatisticsByOID(oid uint32) (*StatisticsObject, bool) {
 // the FROM relation is schema-qualified to match pg_dump's empty search_path.
 // Returns "" when the object carries an expression target (not reconstructable by
 // this simple-column path). DU-002 slice 314.
-func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject) string {
+func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject, dbOid ...uint32) string {
 	// Decline only when the ON list had an expression target that could not be
 	// captured (HasExpr set but no deparsed Exprs) — reconstructing it would drop
 	// the expression and silently corrupt the object on restore. DU-002 slice 316.
@@ -5449,7 +5408,7 @@ func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject) string {
 	// generate_relation_name always qualifies).
 	sb.WriteString(" FROM ")
 	relSchema, relName := schema, ""
-	if tbl, ok := c.LookupTableByOID(obj.TableOID); ok {
+	if tbl, ok := c.LookupTableByOID(obj.TableOID, dbOid...); ok {
 		relName = tbl.Name
 		if tbl.Schema != "" {
 			relSchema = tbl.Schema
@@ -6004,6 +5963,14 @@ func (c *InMemory) InheritanceChildren(parentOID uint32, dbOid ...uint32) []*Tab
 	ts := c.inheritanceChildrenUntracked(parentOID, dbOid...)
 	c.touch(ts...)
 	return ts
+}
+
+// HasInheritanceChildren is pg_class.relhassubclass of a table that is not
+// partitioned.
+func (c *InMemory) HasInheritanceChildren(oid uint32) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.inheritanceChildren[oid]) > 0
 }
 
 func (c *InMemory) inheritanceChildrenUntracked(parentOID uint32, dbOid ...uint32) []*Table {
@@ -10743,11 +10710,8 @@ func (c *InMemory) registerSystemTables() {
 
 	// pg_parameter_acl — GUC-level ACLs (`GRANT SET|ALTER SYSTEM ON PARAMETER
 	// ...`). Registered so pg_dumpall's getParameterACLs query resolves
-	// instead of failing with "relation does not exist"; rows are projected
-	// from the parameterACLOIDs/parameterACLNames registry, populated lazily
-	// by execParameterACLChange on the first GRANT ON PARAMETER for a given
-	// GUC name (mirrors PostgreSQL's own lazy ParameterAclCreate — a GUC never
-	// appears here until it has been granted at least once).
+	// instead of failing with "relation does not exist"; the rows are those
+	// of SetParameterACL.
 	// M0119-0004-ACLHEAP (parameter ACL half).
 	pgParameterACL := &Table{
 		Schema: "pg_catalog",
@@ -10760,25 +10724,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     6243, // upstream's ParameterAclRelationId
 		Virtual: true,
 	}
-	pgParameterACL.VirtualRows = func() [][]string {
-		entries := c.ParameterACLEntries()
-		if len(entries) == 0 {
-			return nil
-		}
-		out := make([][]string, 0, len(entries))
-		for _, e := range entries {
-			paracl := VirtualNull
-			if aclText := c.ParameterACLText(e.OID); aclText != "" {
-				paracl = aclText
-			}
-			out = append(out, []string{
-				strconv.FormatUint(uint64(e.OID), 10),
-				e.Parname,
-				paracl,
-			})
-		}
-		return out
-	}
+	pgParameterACL.VirtualRows = c.parameterACLRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_parameter_acl"] = pgParameterACL
 
 	// pg_tables — HammerDB probes
@@ -13035,11 +12981,7 @@ func (c *InMemory) registerSystemTables() {
 	//   defaclacl, CASE WHEN defaclnamespace = 0 THEN acldefault(CASE WHEN
 	//   defaclobjtype = 'S' THEN 's'::"char" ELSE defaclobjtype END, defaclrole)
 	//   ELSE '{}' END AS acldefault FROM pg_default_acl
-	// Rows are projected from the defaultACLOIDs registry, populated by
-	// execAlterDefaultPrivileges on `ALTER DEFAULT PRIVILEGES ... GRANT/REVOKE
-	// ...` (mirrors pg_parameter_acl's lazy-materialization pattern above) —
-	// empty until the first such statement, exactly like real PostgreSQL never
-	// rowing a pg_default_acl tuple until SetDefaultACL first materializes one.
+	// The rows are those of SetDefaultACL.
 	// The acldefault CASE projection above is evaluated by the executor's
 	// existing evalAclDefault (expr.go) against this row's own
 	// defaclrole/defaclobjtype, not computed here. Schema matches PG's
@@ -13057,27 +12999,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 826,
 	}
-	pgDefaultACL.VirtualRows = func() [][]string {
-		entries := c.DefaultACLEntries()
-		if len(entries) == 0 {
-			return nil
-		}
-		out := make([][]string, 0, len(entries))
-		for _, e := range entries {
-			acl := VirtualNull
-			if aclText := c.DefaultACLText(e.OID, e.ObjType); aclText != "" {
-				acl = aclText
-			}
-			out = append(out, []string{
-				strconv.FormatUint(uint64(e.OID), 10),
-				strconv.FormatUint(uint64(e.RoleOID), 10),
-				strconv.FormatUint(uint64(e.SchemaOID), 10),
-				string(e.ObjType),
-				acl,
-			})
-		}
-		return out
-	}
+	pgDefaultACL.VirtualRows = func() [][]string { return c.defaultACLRows(DefaultDBOid) }
+	pgDefaultACL.VirtualRowsForDB = c.defaultACLRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_default_acl"] = pgDefaultACL
 
 	// pg_conversion — encoding-conversion catalog (OID 2607). After
@@ -14197,7 +14120,12 @@ func key(name parser.ObjectName) string {
 // LookupTable yet missed its entry: after a restart, DROP VIEW of a view
 // created before it failed "view does not exist" while \dv still listed it
 // (M0148-0001c3b). Callers hold c.mu.
-func lookupTableKeyLocked(ns *tableNamespace, name parser.ObjectName) (*Table, string, bool) {
+func (c *InMemory) lookupTableKeyLocked(ns *tableNamespace, name parser.ObjectName) (*Table, string, bool) {
+	if k, only := c.tempName(name); k != "" {
+		if t, ok := ns.tables[k]; ok || only {
+			return t, k, ok
+		}
+	}
 	if t, ok := ns.tables[key(name)]; ok {
 		return t, key(name), true
 	}
@@ -14238,6 +14166,11 @@ func (c *InMemory) lookupTableUntracked(name parser.ObjectName, dbOid ...uint32)
 	defer c.mu.RUnlock()
 	resolved := resolveDBOid(dbOid)
 	ns := c.ns(resolved)
+	if k, only := c.tempName(name); k != "" {
+		if t, ok := ns.tables[k]; ok || only {
+			return t, ok
+		}
+	}
 	if t, ok := ns.tables[key(name)]; ok {
 		return t, true
 	}
@@ -14351,6 +14284,11 @@ func (c *InMemory) lookupIndexUntracked(name parser.ObjectName, dbOid ...uint32)
 // same logical index under two different literal keys.
 func (c *InMemory) lookupIndexLocked(name parser.ObjectName, dbOid uint32) (*Index, string, bool) {
 	ns := c.ns(dbOid)
+	if k, only := c.tempName(name); k != "" {
+		if idx, ok := ns.indexes[k]; ok || only {
+			return idx, k, ok
+		}
+	}
 	if idx, ok := ns.indexes[key(name)]; ok {
 		return idx, key(name), ok
 	}
@@ -14363,7 +14301,7 @@ func (c *InMemory) lookupIndexLocked(name parser.ObjectName, dbOid uint32) (*Ind
 	} else {
 		// Schema-qualified lookup failed: fall back to bare name for indexes
 		// created without an explicit schema in the catalog key.
-		if idx, ok := ns.indexes[name.Name]; ok {
+		if idx, ok := ns.indexes[name.Name]; ok && (cmp.Or(idx.Schema, "public") == name.Schema || idx.Table != nil && idx.Table.Schema == name.Schema) {
 			return idx, name.Name, ok
 		}
 	}
@@ -14378,7 +14316,7 @@ func (c *InMemory) CreateTable(name parser.ObjectName, cols []Column, dbOid ...u
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.tables[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	for i := range cols {
 		cols[i].Ordinal = i
@@ -14413,7 +14351,7 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.tables[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	for i := range cols {
 		cols[i].Ordinal = i
@@ -14478,7 +14416,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.indexes[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	idx := &Index{
 		Schema:  name.Schema,
@@ -14530,12 +14468,15 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.ns(resolveDBOid(dbOid))
-	newK := key(new)
-	tbl, oldK, exists := lookupTableKeyLocked(ns, old)
+	tbl, oldK, exists := c.lookupTableKeyLocked(ns, old)
 	if !exists {
 		return fmt.Errorf("relation %q does not exist", key(old))
 	}
-	if _, exists2 := ns.tables[newK]; exists2 {
+	if tbl.Temp {
+		new.Schema = tbl.Schema // the caller has the name as it was written
+	}
+	newK := key(new)
+	if c.relationNameTakenLocked(resolveDBOid(dbOid), new.Schema, new.Name) {
 		// root-0031: report the BARE new relation name, not the schema-qualified
 		// catalog key. PG's RenameRelationInternal raises
 		// errmsg("relation \"%s\" already exists", newrelname) with the bare name
@@ -14555,8 +14496,25 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 	return nil
 }
 
+// relationNameTakenLocked reports whether a table, view, sequence or index has
+// the name: they share pg_class.
+func (c *InMemory) relationNameTakenLocked(dbOid uint32, schema, name string) bool {
+	if _, _, taken := c.lookupTableKeyLocked(c.ns(dbOid), ExplicitName(schema, name)); taken {
+		return true
+	}
+	idx, _, ok := c.lookupIndexLocked(ExplicitName(schema, name), dbOid)
+	return ok && cmp.Or(idx.Schema, "public") == cmp.Or(schema, "public")
+}
+
 // ErrRelationExistsInSchema is SetTableSchema's collision error.
 var ErrRelationExistsInSchema = errors.New("relation already exists in schema")
+
+// RelationExistsInSchema is ErrRelationExistsInSchema with the name that is
+// taken, the table's or that of one of its indexes.
+type RelationExistsInSchema struct{ Name string }
+
+func (e *RelationExistsInSchema) Error() string { return ErrRelationExistsInSchema.Error() }
+func (e *RelationExistsInSchema) Unwrap() error { return ErrRelationExistsInSchema }
 
 // SetTableSchema moves table tbl and its indexes to schema newSchema
 // (ALTER TABLE ... SET SCHEMA, AlterTableNamespaceInternal: the relation
@@ -14572,16 +14530,16 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 	defer c.mu.Unlock()
 	resolved := resolveDBOid(dbOid)
 	ns := c.ns(resolved)
-	cur, oldK, exists := lookupTableKeyLocked(ns, parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name})
+	cur, oldK, exists := c.lookupTableKeyLocked(ns, tbl.ExplicitName())
 	if !exists || cur != tbl {
 		return fmt.Errorf("relation %q does not exist", key(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}))
 	}
 	newK := key(parser.ObjectName{Schema: newSchema, Name: tbl.Name})
-	if newK == oldK {
+	if cmp.Or(tbl.Schema, "public") == cmp.Or(newSchema, "public") {
 		return nil
 	}
-	if _, _, taken := lookupTableKeyLocked(ns, parser.ObjectName{Schema: newSchema, Name: tbl.Name}); taken {
-		return ErrRelationExistsInSchema
+	if c.relationNameTakenLocked(resolved, newSchema, tbl.Name) {
+		return &RelationExistsInSchema{tbl.Name}
 	}
 	type move struct {
 		idx        *Index
@@ -14590,8 +14548,8 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 	var moves []move
 	for k, idx := range ns.byTable[tbl.OID] {
 		nk := key(parser.ObjectName{Schema: newSchema, Name: idx.Name})
-		if other, _, taken := c.lookupIndexLocked(parser.ObjectName{Schema: newSchema, Name: idx.Name}, resolved); taken && other != idx {
-			return ErrRelationExistsInSchema
+		if c.relationNameTakenLocked(resolved, newSchema, idx.Name) {
+			return &RelationExistsInSchema{idx.Name}
 		}
 		moves = append(moves, move{idx, k, nk})
 	}
@@ -14658,8 +14616,8 @@ func (c *InMemory) RenameIndex(old, new parser.ObjectName, dbOid ...uint32) erro
 		return fmt.Errorf("relation %q does not exist", key(old))
 	}
 	newK := key(parser.ObjectName{Schema: idx.Schema, Name: new.Name})
-	if _, _, collides := c.lookupIndexLocked(parser.ObjectName{Schema: idx.Schema, Name: new.Name}, resolved); collides {
-		return fmt.Errorf("relation %q already exists", newK)
+	if c.relationNameTakenLocked(resolved, idx.Schema, new.Name) {
+		return fmt.Errorf("relation %q already exists", new.Name)
 	}
 	if idx.Table != nil {
 		c.noteIndex(ns, oldK, idx.Table.OID)
@@ -14711,26 +14669,42 @@ func (c *InMemory) RenameIndexDuringRecovery(schema, oldName, newName string) {
 // parser SELECT for later expansion at planning time. cols
 // derive from the explicit alias list when present, otherwise
 // from the inner SELECT's target list (caller's
-// responsibility — passes already-typed []Column). orReplace
-// drops an existing same-name view first; CREATE VIEW (without
-// REPLACE) over an existing object is an error per upstream.
+// responsibility — passes already-typed []Column). With orReplace an
+// existing view keeps its identity and its columns, of which cols is an
+// extension; CREATE VIEW (without REPLACE) over an existing object is an
+// error per upstream.
 func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []string, query *parser.SelectStmt, orReplace bool, dbOid ...uint32) (*Table, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
+	if _, old, ok := c.lookupTableKeyLocked(ns, name); ok && orReplace {
+		k = old // a reloaded table is under "public.", a new one is not
+	}
 	c.noteTable(ns, k)
+	for i := range cols {
+		cols[i].Ordinal = i
+	}
 	if existing, ok := ns.tables[k]; ok {
 		if !orReplace {
-			return nil, fmt.Errorf("relation %q already exists", k)
+			return nil, fmt.Errorf("relation %q already exists", name.Name)
 		}
 		if existing.View == nil {
 			return nil, fmt.Errorf("%q is not a view", k)
 		}
-		delete(ns.tables, k)
-	}
-	for i := range cols {
-		cols[i].Ordinal = i
+		// The same relation with another rule, so owner, privileges, triggers
+		// and what refers to its OID stay.
+		t := *existing
+		if n := len(t.Columns); n <= len(cols) {
+			cols = append(slices.Clone(t.Columns), cols[n:]...)
+		}
+		t.Columns, t.View, t.ViewColumnAliases = cols, query, slices.Clone(aliases)
+		t.ViewDef, t.RuleIsCanonical, t.UnreadableRule = "", false, ""
+		t.CheckOption = ""
+		t.SecurityBarrier, t.SecurityBarrierSet = false, false
+		t.SecurityInvoker, t.SecurityInvokerSet = false, false
+		ns.tables[k] = &t
+		return &t, nil
 	}
 	t := &Table{
 		Schema:            name.Schema,
@@ -14796,13 +14770,33 @@ func (c *InMemory) UpdateRelStats(table *Table, pages int, tuples int64) {
 	table.Stats = &merged
 }
 
+// WithoutView runs f while the view does not exist for name lookups, so that
+// planning a replacement's body does not go through the old definition.
+func (c *InMemory) WithoutView(name parser.ObjectName, dbOid uint32, f func()) {
+	c.mu.Lock()
+	ns := c.ns(dbOid)
+	t, k, ok := c.lookupTableKeyLocked(ns, name)
+	if ok {
+		delete(ns.tables, k)
+	}
+	c.mu.Unlock()
+	f()
+	if ok {
+		c.mu.Lock()
+		if _, taken := ns.tables[k]; !taken {
+			ns.tables[k] = t
+		}
+		c.mu.Unlock()
+	}
+}
+
 // DropView removes a view from the catalog. Errors when the
 // name resolves to a non-view relation; respects ifExists.
 func (c *InMemory) DropView(name parser.ObjectName, ifExists bool, dbOid ...uint32) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.ns(resolveDBOid(dbOid))
-	t, k, ok := lookupTableKeyLocked(ns, name)
+	t, k, ok := c.lookupTableKeyLocked(ns, name)
 	if !ok {
 		if ifExists {
 			return nil
@@ -14844,6 +14838,9 @@ func (c *InMemory) SchemaOID(name string, dbOid ...uint32) uint32 {
 // dbOid, of every database (the default database first, then the others in
 // oid order, so the answer is deterministic). Must be called with c.mu held.
 func (c *InMemory) schemaOIDLocked(name string, dbOid []uint32) (uint32, bool) {
+	if oid, ok := c.tempSchemaOIDLocked(name); ok {
+		return oid, true
+	}
 	if len(dbOid) > 0 {
 		db := NamespaceDBOid(dbOid[0])
 		if oid, ok := c.bootstrapSchemaLocked(name, db); ok {
@@ -14932,11 +14929,20 @@ func (c *InMemory) SchemaNameForOID(oid uint32) string {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.schemaNameForOIDLocked(oid)
+}
+
+func (c *InMemory) schemaNameForOIDLocked(oid uint32) string {
 	// The bootstrap OIDs are distinct (NewInMemory uses the real PG18
 	// values), so this reverse scan is unambiguous.
 	for name, o := range c.schemas {
 		if o == oid {
 			return name
+		}
+	}
+	for owner, o := range c.tempNamespaces {
+		if o == oid {
+			return TempNamespaceName(owner)
 		}
 	}
 	dbs := make([]uint32, 0, len(c.namespaces))
@@ -15692,7 +15698,6 @@ func (c *InMemory) RenameCollation(name, schema, newName string, dbOid ...uint32
 		}
 		if strings.EqualFold(uc.Name, name) {
 			target = uc
-			continue
 		}
 		if strings.EqualFold(uc.Name, newName) {
 			return fmt.Errorf("collation %q already exists: %w", newName, ErrRenameNameConflict)
@@ -19292,102 +19297,6 @@ var typeACLPrivOrder = []aclPrivLetter{
 // to the function EXECUTE default (ownerFunctionACLString). M0119-0004-ACLHEAP.
 const ownerTypeACLString = "U"
 
-// parameterACLPrivOrder lists the GUC-level (pg_parameter_acl) privileges in
-// PostgreSQL's canonical aclitemout bit order: SET('s') precedes ALTER
-// SYSTEM('A') (ACL_ALL_RIGHTS_STR, acl.h — "...csAm"). pg_dumpall's
-// dumpRoleGUCPrivs diffs a parameter's paracl against acldefault('p',
-// BOOTSTRAP_SUPERUSERID) client-side in buildACLCommands and re-emits `GRANT
-// … ON PARAMETER …`, so projecting the privilege set in this order matches
-// the aclitem[] text PG stores in pg_parameter_acl.paracl. M0119-0004-ACLHEAP
-// (parameter ACL half).
-var parameterACLPrivOrder = []aclPrivLetter{
-	{"SET", 's'},
-	{"ALTER SYSTEM", 'A'},
-}
-
-// ownerParameterACLString is the privilege-letter string for the owner's full
-// set of parameter privileges, i.e. "sA" (ACL_ALL_RIGHTS_PARAMETER_ACL =
-// SET|ALTER_SYSTEM). Unlike TYPE/FUNCTION, PUBLIC gets NO implicit default
-// (acldefault('p', …)'s world_default is ACL_NO_RIGHTS) — structurally
-// identical to the plain table-privilege pattern (ownerTableACLString), not
-// the owner+PUBLIC pattern. PostgreSQL treats every parameter ACL as owned by
-// the bootstrap superuser (ExecGrant_Parameter hardcodes ownerId =
-// BOOTSTRAP_SUPERUSERID), matching goopg's single "postgres" owner/grantor.
-// M0119-0004-ACLHEAP (parameter ACL half).
-const ownerParameterACLString = "sA"
-
-// ParameterACLOID returns the synthetic pg_parameter_acl.oid for the
-// lower-cased dotted GUC name parname, minting one from the shared nextOID
-// counter and registering it in parameterACLNames on first use (mirrors
-// PostgreSQL's lazy ParameterAclCreate). Repeated calls for the same
-// parname are idempotent. M0119-0004-ACLHEAP (parameter ACL half).
-func (c *InMemory) ParameterACLOID(parname string) uint32 {
-	parname = strings.ToLower(strings.TrimSpace(parname))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if oid, ok := c.parameterACLOIDs[parname]; ok {
-		return oid
-	}
-	oid := c.allocOIDLocked()
-	c.parameterACLOIDs[parname] = oid
-	c.parameterACLNames[oid] = parname
-	return oid
-}
-
-// HasParameterACL reports whether parname already has a pg_parameter_acl
-// entry, without minting one. Mirrors ParameterAclLookup(parameter,
-// missing_ok=true): real PostgreSQL only runs
-// check_GUC_name_for_parameter_acl (name validation) inside
-// ParameterAclCreate, i.e. the first time a GRANT mints the entry — a
-// second GRANT, or any REVOKE, on an already-materialized parameter skips
-// the check. Callers use this to gate name validation the same way.
-func (c *InMemory) HasParameterACL(parname string) bool {
-	parname = strings.ToLower(strings.TrimSpace(parname))
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	_, ok := c.parameterACLOIDs[parname]
-	return ok
-}
-
-// ParameterACLText renders the materialized pg_parameter_acl.paracl text for
-// the GUC identified by paramOID, or "" (SQL NULL) when no privilege has been
-// granted away. Parameters share the OID-keyed ACL store with relations,
-// schemas, routines, types, and databases (goopg mints parameter-ACL OIDs
-// from the same nextOID counter, so there is no collision). M0119-0004-ACLHEAP
-// (parameter ACL half).
-func (c *InMemory) ParameterACLText(paramOID uint32) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(paramOID, parameterACLPrivOrder, ownerParameterACLString, aclNoWorldDefault)
-}
-
-// ParameterACLEntries returns every granted GUC's (oid, parname) pair, sorted
-// by parname, so pg_parameter_acl's VirtualRows can project a deterministic
-// row set mirroring pg_dumpall's `ORDER BY 1` (getParameterACLs/
-// dumpRoleGUCPrivs). Only parameters that have ever received a GRANT appear
-// here — PostgreSQL itself never rows a GUC in pg_parameter_acl until its
-// first GRANT (ParameterAclCreate is lazy). M0119-0004-ACLHEAP (parameter ACL
-// half).
-func (c *InMemory) ParameterACLEntries() []struct {
-	OID     uint32
-	Parname string
-} {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make([]struct {
-		OID     uint32
-		Parname string
-	}, 0, len(c.parameterACLNames))
-	for oid, name := range c.parameterACLNames {
-		out = append(out, struct {
-			OID     uint32
-			Parname string
-		}{OID: oid, Parname: name})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Parname < out[j].Parname })
-	return out
-}
-
 // foreignServerACLPrivOrder lists the foreign-server (pg_foreign_server)
 // privileges in PostgreSQL's canonical aclitemout order. A foreign server has
 // a single privilege, USAGE('U'). pg_dump's getForeignServers diffs a server's
@@ -19491,7 +19400,36 @@ const ownerDatabaseACLString = "CTc"
 func (c *InMemory) DatabaseACLText(dbOID uint32) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(dbOID, databaseACLPrivOrder, ownerDatabaseACLString, aclHasWorldDefault)
+	return c.relaclTextLockedFor(dbOID, databaseACLPrivOrder, ownerDatabaseACLString, aclHasWorldDefault, c.databaseOwnerNameLocked(dbOID))
+}
+
+func (c *InMemory) databaseOwnerNameLocked(dbOID uint32) string {
+	for name, oid := range c.databaseOIDsLocked() {
+		if oid == dbOID && c.databaseOwner[name] != 0 {
+			if role, ok := c.roleNameForOIDLocked(c.databaseOwner[name]); ok {
+				return role
+			}
+		}
+	}
+	return aclOwnerRole
+}
+
+// databaseOIDsLocked is ResolveDatabaseOid of all databases.
+func (c *InMemory) databaseOIDsLocked() map[string]uint32 {
+	oids := maps.Clone(c.databaseOid)
+	if oids == nil {
+		oids = map[string]uint32{}
+	}
+	oids["postgres"], oids["template1"], oids["template0"] = c.dbOid, Template1NamespaceDBOid, 4
+	return oids
+}
+
+// DatabaseOwnerName is the role that owns a database, by the OID its ACL is
+// kept under.
+func (c *InMemory) DatabaseOwnerName(dbOID uint32) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.databaseOwnerNameLocked(dbOID)
 }
 
 // attrACLKey identifies one table column for column-level (pg_attribute.attacl)
@@ -19690,7 +19628,7 @@ func (c *InMemory) AttrACLText(relOID uint32, attNum int16) string {
 		}
 		items = append(items, aclQuoteName(grantee)+"="+letters+"/"+aclQuoteName(grantor))
 	}
-	return "{" + strings.Join(items, ",") + "}"
+	return aclitem.Array(items)
 }
 
 // relaclTextLockedFor is the object-type-agnostic core of relaclTextLocked: it
@@ -19854,7 +19792,7 @@ func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter,
 		}
 		items = append(items, aclQuoteName(grantee)+"="+letters+"/"+aclQuoteName(grantor))
 	}
-	return "{" + strings.Join(items, ",") + "}"
+	return aclitem.Array(items)
 }
 
 // aclOwnerRole is the lower-cased name of the object owner in goopg's single
@@ -19879,35 +19817,8 @@ func renderACLLetters(privs map[string]bool, privOrder []aclPrivLetter) string {
 	return letters.String()
 }
 
-// aclQuoteName reproduces PostgreSQL's putid (src/backend/utils/adt/acl.c): a
-// role name used inside an aclitem is double-quoted when any byte is not
-// "safe", where is_safe_acl_char(c, false) admits only ASCII alphanumerics and
-// underscore (a high-bit/multibyte byte is unsafe on output). An internal
-// double quote is doubled. The empty string (the PUBLIC pseudo-grantee) and an
-// all-safe name are returned verbatim. DU-002 slice 336.
-func aclQuoteName(s string) string {
-	safe := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	var b strings.Builder
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		if s[i] == '"' {
-			b.WriteByte('"')
-		}
-		b.WriteByte(s[i])
-	}
-	b.WriteByte('"')
-	return b.String()
-}
+// aclQuoteName is putid (acl.c).
+func aclQuoteName(s string) string { return aclitem.Putid(s) }
 
 // RegisterCompatObject records a noop-created object (e.g. CREATE CONVERSION as noop).
 // Used so that DROP X (without IF EXISTS) can succeed when CREATE X was also a noop.
@@ -22925,7 +22836,7 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.ns(resolveDBOid(dbOid))
-	tbl, k, exists := lookupTableKeyLocked(ns, name)
+	tbl, k, exists := c.lookupTableKeyLocked(ns, name)
 	if !exists {
 		return fmt.Errorf("relation %q does not exist", key(name))
 	}
@@ -23394,76 +23305,6 @@ func (c *InMemory) AllIndexes(dbOid ...uint32) []*Index {
 		out = append(out, idx)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID })
-	return out
-}
-
-// RegisterViewConstraintDep records that a view relies on a PK constraint for
-// GROUP BY functional dependency. Called by CREATE VIEW. M0097-0036. dbOid
-// qualifies the stored viewName (M0122-0007 4e) so a same-named view in a
-// different database is never conflated by UnregisterViewConstraintDeps;
-// tableOID/constraintName need no such qualifier since nextOID is a single
-// cluster-wide counter and a view can only reference tables in its own
-// database.
-func (c *InMemory) RegisterViewConstraintDep(viewName string, tableOID uint32, constraintName string, dbOid ...uint32) {
-	key := fmt.Sprintf("%d:%s", tableOID, constraintName)
-	qualified := fmt.Sprintf("%d:%s", resolveDBOid(dbOid), viewName)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, existing := range c.constraintViewDeps[key] {
-		if existing == qualified {
-			return
-		}
-	}
-	c.constraintViewDeps[key] = append(c.constraintViewDeps[key], qualified)
-}
-
-// UnregisterViewConstraintDeps removes all constraint dependencies recorded for
-// the given view name. Called by DROP VIEW. M0097-0036. dbOid scopes the
-// removal (M0122-0007 4e) to the view being dropped's own database, matching
-// the qualifier RegisterViewConstraintDep stored — without it, DROP VIEW in
-// one database could erase a same-named view's dependency tracking in
-// another, silently defeating that other view's DROP CONSTRAINT RESTRICT
-// check.
-func (c *InMemory) UnregisterViewConstraintDeps(viewName string, dbOid ...uint32) {
-	qualified := fmt.Sprintf("%d:%s", resolveDBOid(dbOid), viewName)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key, names := range c.constraintViewDeps {
-		var kept []string
-		for _, n := range names {
-			if n != qualified {
-				kept = append(kept, n)
-			}
-		}
-		if len(kept) == 0 {
-			delete(c.constraintViewDeps, key)
-		} else {
-			c.constraintViewDeps[key] = kept
-		}
-	}
-}
-
-// ViewsDependingOnConstraint returns the names of views that depend on the
-// given PK constraint via GROUP BY functional dependency. M0097-0036. Stored
-// values are dbOid-qualified (M0122-0007 4e); the qualifier is stripped here
-// since callers only use the bare name for RESTRICT error messages, and
-// tableOID already pins the result to one database.
-func (c *InMemory) ViewsDependingOnConstraint(tableOID uint32, constraintName string) []string {
-	key := fmt.Sprintf("%d:%s", tableOID, constraintName)
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	src := c.constraintViewDeps[key]
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]string, len(src))
-	for i, qualified := range src {
-		if idx := strings.IndexByte(qualified, ':'); idx >= 0 {
-			out[i] = qualified[idx+1:]
-		} else {
-			out[i] = qualified
-		}
-	}
 	return out
 }
 
@@ -25879,15 +25720,13 @@ func (c *InMemory) RenameDomainConstraint(domainName, oldName, newName string, d
 	if idx == -1 && !isNotNull {
 		return fmt.Errorf("constraint %q for domain %s does not exist", oldName, d.Name)
 	}
-	if oldName != newName {
-		for _, ck := range d.Checks {
-			if ck.Name == newName {
-				return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
-			}
-		}
-		if d.NotNullOID != 0 && d.NotNullName == newName {
+	for _, ck := range d.Checks {
+		if ck.Name == newName {
 			return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
 		}
+	}
+	if d.NotNullOID != 0 && d.NotNullName == newName {
+		return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
 	}
 	if isNotNull {
 		d.NotNullName = newName
@@ -26674,6 +26513,16 @@ type SearchPathCatalog struct {
 	// OperatorSchemas is the search path of user-defined operators, nil for
 	// GetSchemas.
 	OperatorSchemas func() []string
+	// Usage reports whether the current user has USAGE on a schema; nil allows
+	// all. A schema without it is not searched. Resolved says that the names
+	// were looked up earlier, by another user, so that nobody sets Usage.
+	Usage    func(schema string) bool
+	Resolved bool
+	// Written reports whether the statement itself has the name without a schema.
+	// Others come from a default or a constraint, whose text does not say where
+	// they were found, so that a schema without USAGE does not hide them. nil
+	// stands for all names.
+	Written func(name string) bool
 	// OnUserOperator is told the schema of each user-defined operator that was
 	// found along the search path, with its position.
 	OnUserOperator func(pos int, schema string)
@@ -26766,6 +26615,70 @@ func (c *SearchPathCatalog) ForeignDataSession() any { return c.FdwSession }
 // unqualified name.
 func WithSearchPath(cat Catalog, getSchemas func() []string) *SearchPathCatalog {
 	return &SearchPathCatalog{Catalog: cat, GetSchemas: getSchemas}
+}
+
+// Usable reports whether schema may be searched.
+func (c *SearchPathCatalog) Usable(schema string) bool { return c.Usage == nil || c.Usage(schema) }
+
+// Hides reports whether an object outside of the search path that the statement
+// names without a schema must not be found, because the user may not use the
+// schema that holds it.
+func (c *SearchPathCatalog) Hides(schema, name string) bool {
+	return !c.Usable(schema) && (c.Written == nil || c.Written(name))
+}
+
+// TablePath and OperatorPath are the schemas that GetSchemas and
+// OperatorSchemas list and the user may use.
+func (c *SearchPathCatalog) TablePath() []string { return c.usable(c.GetSchemas) }
+
+func (c *SearchPathCatalog) OperatorPath() []string {
+	if c.OperatorSchemas != nil {
+		return c.usable(c.OperatorSchemas)
+	}
+	return c.usable(c.GetSchemas)
+}
+
+func (c *SearchPathCatalog) usable(list func() []string) []string {
+	if list == nil {
+		return nil
+	}
+	path := list()
+	if c.Usage == nil {
+		return path
+	}
+	out := make([]string, 0, len(path))
+	for _, s := range path {
+		if c.Usage(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// SchemaUsage returns the session's Usage.
+func (c *SearchPathCatalog) SchemaUsage() func(string) bool { return c.Usage }
+
+// IgnoreUsage lets lookups through c find everything until the returned
+// function is called.
+func (c *SearchPathCatalog) IgnoreUsage() func() {
+	was := c.Usage
+	if was == nil {
+		return func() {}
+	}
+	c.Usage = nil
+	return func() { c.Usage = was }
+}
+
+// LookupUserAggregateByName hides the aggregates of schemas that the user may
+// not use.
+func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
+	a, ok := c.Catalog.LookupUserAggregateByName(name)
+	if ok && c.Usage != nil {
+		if im, isMem := c.Catalog.(*InMemory); isMem && c.Hides(im.SchemaNameForOID(a.NamespaceOID), name) {
+			return nil, false
+		}
+	}
+	return a, ok
 }
 
 // CurrentTempOwner returns the querying session's temp-relation ownership token
@@ -26915,7 +26828,7 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 	}
 	found := ""
 	if ok {
-		if tbl.Temp {
+		if tbl.Temp && !slices.Contains(c.GetSchemas(), "pg_temp") {
 			return tbl, ok
 		}
 		found = tbl.Schema
@@ -26926,13 +26839,16 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 			found = "public"
 		}
 	}
-	for _, sc := range c.GetSchemas() {
-		if ok && sc == found {
+	for _, sc := range c.TablePath() {
+		if ok && (sc == found || tbl.Temp && sc == "pg_temp") {
 			return tbl, ok
 		}
 		if t, hit := c.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid...); hit {
 			return t, true
 		}
+	}
+	if ok && !c.Usable(found) {
+		return nil, false
 	}
 	return tbl, ok
 }
@@ -26943,7 +26859,19 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 // (index names aren't schema-search-path resolved the way unqualified table
 // names are; callers that need that already qualify the constraint name).
 func (c *SearchPathCatalog) LookupIndex(name parser.ObjectName, dbOid ...uint32) (*Index, bool) {
-	return c.Catalog.LookupIndex(name, c.effectiveDBOid(dbOid)...)
+	dbOid = c.effectiveDBOid(dbOid)
+	if name.Schema == "" && c.GetSchemas != nil {
+		schemas := c.TablePath()
+		if !slices.Contains(schemas, "pg_temp") {
+			schemas = append([]string{"pg_temp"}, schemas...)
+		}
+		for _, sc := range schemas {
+			if idx, ok := c.Catalog.LookupIndex(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid...); ok {
+				return idx, true
+			}
+		}
+	}
+	return c.Catalog.LookupIndex(name, dbOid...)
 }
 
 // IndexesOnTable overrides the embedded Catalog.IndexesOnTable to key the

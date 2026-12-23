@@ -247,14 +247,10 @@ func (s *Server) writeBackConnTxState(ctx *executor.Context, connTx *connTxState
 	if connTx == nil {
 		return
 	}
-	if ctx.TempTableShadows != nil {
-		connTx.TempTableShadows = ctx.TempTableShadows
-	}
 	// Carry the session's ON COMMIT {DELETE ROWS|DROP} registrations across
 	// messages: an autocommit CREATE TEMP TABLE ... ON COMMIT ... runs in a
 	// message-scoped throwaway session (dispatch.go) whose registrations must
-	// survive to a later explicit COMMIT. Mirrors the TempTableShadows
-	// write-back above. M0134-0072.
+	// survive to a later explicit COMMIT. M0134-0072.
 	if bs, ok := ctx.Session.(*executor.BasicSession); ok {
 		connTx.OnCommitActions = bs.OnCommitActions()
 	}
@@ -472,7 +468,10 @@ func (s *Server) applyTransactionVerb(ctx *executor.Context, connTx *connTxState
 				executor.ApplyPendingPartitionAttaches(ctx, sess)
 				// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT
 				// (the simple-query path bypasses execCommit).
-				executor.ApplyPendingInheritanceChanges(ctx, sess)
+				if err := executor.ApplyPendingInheritanceChanges(ctx, sess); err != nil {
+					s.abortFailedCommit(ctx, connTx)
+					return txnVerbOutcome{Handled: true, Err: newTxnVerbError(err)}
+				}
 				// M0118-0008 (alter-table-4 perm 3): apply DROP TABLE removals
 				// deferred to COMMIT (the simple-query path bypasses execCommit).
 				executor.ApplyPendingTableDrops(ctx, sess)

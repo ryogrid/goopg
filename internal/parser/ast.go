@@ -284,6 +284,16 @@ func (s *CloseStmt) stmtNode() {}
 // MergeActionKind discriminates the action in a MERGE WHEN clause.
 type MergeActionKind int
 
+// OverridingKind is the OVERRIDING clause of an INSERT: which value an identity
+// column gets.
+type OverridingKind int
+
+const (
+	OverridingNotSet OverridingKind = iota
+	OverridingUserValue
+	OverridingSystemValue
+)
+
 const (
 	MergeActionUpdate MergeActionKind = iota + 1
 	MergeActionDelete
@@ -311,6 +321,7 @@ type MergeWhenClause struct {
 	// InsertColumnPos has the positions of InsertColumns.
 	InsertColumnPos []int
 	InsertValues  []Expr // nil → DEFAULT VALUES
+	Overriding    OverridingKind `dump:"omitempty"`
 }
 
 func (w *MergeWhenClause) Pos() int { return w.pos }
@@ -1219,6 +1230,7 @@ type InsertStmt struct {
 	// DefaultMarkers sized to the target's insertable columns. M0103-0007
 	// rung 17.
 	DefaultValues bool
+	Overriding    OverridingKind `dump:"omitempty"`
 	OnConflict    *OnConflictClause
 	Returning     []ResTarget
 	// ReturningOptions are the entries of RETURNING WITH (…).
@@ -1461,6 +1473,11 @@ type ColumnDef struct {
 	IdentityMax       *int64
 	IdentityCache     *int64
 	IdentityCycle     bool
+	// IdentityHasStart tells START WITH 0 from no START.
+	IdentityHasStart bool `dump:"omitempty"`
+	// SEQUENCE NAME, and "logged" or "unlogged".
+	IdentitySequence ObjectName `dump:"omitempty"`
+	IdentityLogged   string     `dump:"omitempty"`
 
 	// DefaultExpr holds the parsed AST of the column's DEFAULT clause when
 	// one was given (`col INT DEFAULT 0`). nil for columns without a DEFAULT.
@@ -2810,6 +2827,8 @@ type TypeACLChange struct {
 	TypeNames       []ObjectName
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -2829,6 +2848,8 @@ type DatabaseACLChange struct {
 	DatabaseNames   []string
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -2984,6 +3005,8 @@ type ParameterACLChange struct {
 	ParamNames      []string // lower-cased dotted GUC names
 	Grantees        []string // role list after TO|FROM ("PUBLIC" preserved verbatim)
 	WithGrantOption bool     // GRANT … WITH GRANT OPTION
+	GrantOptionFor  bool     // REVOKE GRANT OPTION FOR …
+	Cascade         bool     // REVOKE … CASCADE
 	GrantedBy       string   // optional explicit grantor; "" = current session role
 }
 
@@ -3051,6 +3074,7 @@ type AlterDefaultPrivilegesStmt struct {
 	Grantees []string
 	// WithGrantOption is GRANT ... WITH GRANT OPTION.
 	WithGrantOption bool
+	Cascade         bool // REVOKE ... CASCADE
 }
 
 func (s *AlterDefaultPrivilegesStmt) Pos() int { return s.pos }
@@ -3218,6 +3242,7 @@ func (s *AlterDomainStmt) stmtNode() {}
 type LockTableRelation struct {
 	Schema string
 	Name   string
+	Only   bool `dump:"omitempty"` // not the children
 }
 
 // LockTableStmt — `LOCK [TABLE] [ONLY] rel [, ...] [IN lock_mode MODE] [NOWAIT]`.
@@ -3811,6 +3836,16 @@ const (
 	// typed table from its originating composite type by clearing
 	// pg_class.reloftype. PG grammar gram.y's `NOT OF`; M0134-0002 C2 slice 11.
 	AlterTableDropOf
+	// AlterTableAddIdentity — `ALTER COLUMN name ADD GENERATED ... AS IDENTITY`.
+	// Column has the kind and the options.
+	AlterTableAddIdentity
+	// AlterTableSetIdentity — `ALTER COLUMN name {SET GENERATED ... | SET
+	// sequence_option | RESTART}...`. Identity has the options.
+	AlterTableSetIdentity
+	AlterTableDropIdentity
+	// AlterTableSetExpression has the expression in Column.GeneratedExpr.
+	AlterTableSetExpression
+	AlterTableDropExpression
 )
 
 // FDWOptionVerb tags one entry of an `ALTER FOREIGN TABLE ... OPTIONS (...)`
@@ -3838,6 +3873,13 @@ type FDWOptionChange struct {
 // simpler ADD [COLUMN] coldef form, and the ADD CONSTRAINT name
 // FOREIGN KEY (cols) REFERENCES table (cols) shape HammerDB TPC-H
 // uses for its post-load FK pass.
+// IdentityChange is what AlterTableSetIdentity changes.
+type IdentityChange struct {
+	Generated string // "", "always" or "default"
+	Conflict  bool   // SET GENERATED was given twice
+	Sequence  *AlterSequenceStmt
+}
+
 type AlterTableAction struct {
 	pos            int
 	Kind           AlterTableActionKind
@@ -3846,6 +3888,7 @@ type AlterTableAction struct {
 	Columns        []string  // populated for AddPrimaryKey + AddForeignKey (local cols)
 	IncludeColumns []string  // non-key covering columns from INCLUDE (…) for PK/UNIQUE
 	Column         ColumnDef // populated for AddColumn
+	Identity       *IdentityChange `dump:"omitempty"`
 
 	// Foreign-key extras (only populated for AddForeignKey).
 	RefTable   ObjectName

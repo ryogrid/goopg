@@ -285,7 +285,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if o.uncheckedInserted == nil {
 			o.uncheckedInserted = uncheckedColumns(parentCols, o.plan.Uncertain, upsertMissing)
 		}
-		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
+		if err := fillMissingDefaults(o.ctx, o.plan.Table, inserted, upsertMissing); err != nil {
 			return nil, err
 		}
 		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, parentCols, inserted, upsertMissing); err != nil {
@@ -328,7 +328,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				if !o.route.opts.DoNothing {
 					return nil, refuseForeignTarget(o.ctx, optimizer.ForeignInsertRefused, leaf)
 				}
-				if err := o.route.insert(leaf, inserted, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0,
+				if err := o.route.insert(leaf, inserted, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0,
 					func(row Row, tid storage.ItemPointer, has bool) error {
 						o.retTID, o.hasRetTID = tid, has
 						return o.appendUpsertRetRow(nil, row)

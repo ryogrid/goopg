@@ -40,6 +40,10 @@ type SessionRegistry struct {
 	reserved []string
 	inTx     bool
 
+	// SchemaUsage returns what tells whether the session's current user may use
+	// a schema, nil for a superuser. The server sets it when the session starts.
+	SchemaUsage func() func(schema string) bool
+
 	// xactOpen marks an autocommit transaction in progress — a simple-query
 	// message or an extended-protocol Execute that runs outside an explicit
 	// block (BeginImplicitTransaction). Like an explicit transaction it

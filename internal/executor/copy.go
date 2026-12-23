@@ -238,6 +238,7 @@ type CopyFromExecutor struct {
 	// triggers and the foreign keys.
 	hasRowBefore    bool
 	hasStmtTriggers bool
+	insteadOf bool // INSTEAD OF INSERT triggers of a view take the rows
 	stmtBegun       bool
 	stmtEnded       bool
 	after           afterTriggerQuery
@@ -411,7 +412,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		if col.NotNull || col.DeclaredTypeName != "" {
 			needsConstraints = true
 		}
-		if missing[i] && col.DefaultExpr != nil {
+		if missing[i] && col.DefaultExpr != nil { // a domain's needs DeclaredTypeName
 			needsConstraints = true
 		}
 	}
@@ -423,15 +424,19 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 	// autoGenerateSerialValues'), exactly as planInsert's
 	// defaultAppendableColumns excludes them.
 	var defaults []optimizer.Expr
+	var cat catalog.Catalog
+	if ctx != nil {
+		cat = ctx.Catalog
+	}
 	for i, col := range cols {
-		if !missing[i] || col.DefaultExpr == nil || col.GeneratedAlways {
+		if !missing[i] || col.GeneratedAlways {
 			continue
 		}
-		var cat catalog.Catalog
-		if ctx != nil {
-			cat = ctx.Catalog
+		def := optimizer.ColumnDefault(cat, plan.Table, i)
+		if def == nil {
+			continue
 		}
-		pe, err := optimizer.ResolveColumnDefault(col.DefaultExpr, cat)
+		pe, err := optimizer.ResolveColumnDefault(def, cat)
 		if err != nil {
 			return nil, err
 		}
@@ -441,9 +446,13 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		defaults[i] = pe
 	}
 
-	var hasRowBefore, hasStmtTriggers bool
+	var hasRowBefore, hasStmtTriggers, insteadOf bool
 	for i := range plan.Table.Triggers {
 		tr := &plan.Table.Triggers[i]
+		if triggerMatchesEvent(tr, "instead of", "insert") {
+			insteadOf = true
+			continue
+		}
 		if !triggerMatchesEvent(tr, "before", "insert") && !triggerMatchesEvent(tr, "after", "insert") {
 			continue
 		}
@@ -469,6 +478,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		hasRowBefore:     hasRowBefore,
 		parts:            newPartitionTriggers(ctx, plan.Table),
 		hasStmtTriggers:  hasStmtTriggers,
+		insteadOf:        insteadOf,
 		format:           format,
 		headerPending:    format.hasHeader(),
 		missing:          missing,
@@ -792,6 +802,13 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		if err := autoGenerateSerialValues(c.ctx, c.plan.Table, c.cols, row, c.missing); err != nil {
 			return err
 		}
+	}
+
+	if c.insteadOf {
+		// Counts also if the trigger returns NULL (CopyFrom).
+		c.rowsIn++
+		_, _, err := fireTriggers(c.ctx, c.plan.Table, "instead of", "insert", nil, row)
+		return err
 	}
 
 	if c.route != nil {
@@ -1293,7 +1310,12 @@ func (c *CopyFromExecutor) fillMarkedDefaults(row Row, defMask []bool) error {
 		}
 		tgt := c.plan.ColumnIndex[srcIdx]
 		col := c.cols[tgt]
-		if col.DefaultExpr == nil || col.GeneratedAlways {
+		var cat catalog.Catalog
+		if c.ctx != nil {
+			cat = c.ctx.Catalog
+		}
+		def := optimizer.ColumnDefault(cat, c.plan.Table, tgt)
+		if def == nil || col.GeneratedAlways {
 			return &ExecError{Code: "22P04", Pos: c.plan.Pos(), Message: "unexpected default marker in COPY data",
 				Detail: fmt.Sprintf("Column %q has no default value.", col.Name), Context: c.copyContext()}
 		}
@@ -1302,11 +1324,7 @@ func (c *CopyFromExecutor) fillMarkedDefaults(row Row, defMask []bool) error {
 		}
 		e, ok := c.markedDefaults[tgt]
 		if !ok {
-			var cat catalog.Catalog
-			if c.ctx != nil {
-				cat = c.ctx.Catalog
-			}
-			pe, err := optimizer.ResolveColumnDefault(col.DefaultExpr, cat)
+			pe, err := optimizer.ResolveColumnDefault(def, cat)
 			if err != nil {
 				return err
 			}

@@ -84,6 +84,8 @@ func subPlanExprVolatile(e optimizer.Expr, ctx *Context) bool {
 			return
 		}
 		switch x := sub.(type) {
+		case *optimizer.MergeActionExpr, *optimizer.MergeWholeRowRef, *optimizer.ReturningExpr:
+			vol = true // of the current row, which is no parameter
 		case *optimizer.FuncCall:
 			name := strings.ToLower(x.Name)
 			if catalog.FuncNameIsVolatile(name) {

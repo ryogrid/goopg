@@ -105,7 +105,7 @@ func (l *catalogLock) note(c undoCapture) {
 // WithUndo returns a handle on the same catalog whose changes are handed to
 // record as undo functions.
 func (c *InMemory) WithUndo(record func(undo func())) *InMemory {
-	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}}
+	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}, tempOwner: c.tempOwner}
 	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record, version: &c.inMemoryState.version}
 	return v
 }
@@ -120,7 +120,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.toastRenames),
 		captureObjects(&s.enumTypes), captureObjects(&s.domains), captureObjects(&s.rangeTypes),
 		captureValues(&s.compositeTypeNames), captureValues(&s.compositeTypeFields), captureObjects(&s.compositeTypes),
-		captureValues(&s.constraintViewDeps), captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
+		captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
 		captureObjects(&s.userAggregates),
 		captureList(&s.userCollations), captureList(&s.userConversions), captureList(&s.userLanguages),
 		captureList(&s.userTSDicts), captureList(&s.userTSConfigs),
@@ -130,7 +130,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.eventTriggerHeapTIDs), captureValues(&s.publicationHeapTIDs),
 		captureValues(&s.tsDictHeapTIDs), captureValues(&s.tsConfigHeapTIDs),
 		captureValues(&s.roles), captureObjects(&s.roleAttrs),
-		captureValues(&s.parameterACLOIDs), captureValues(&s.parameterACLNames),
+		captureValues(&s.parameterACLs), captureValues(&s.defaultACLs),
 		captureValues(&s.compatObjects), captureObjects(&s.fdws), captureObjects(&s.accessMethods),
 		captureObjects(&s.eventTriggers), s.foreignRowUndo(captureObjects(&s.foreignServers)), s.foreignRowUndo(captureObjects(&s.userMappings)),
 		captureObjects(&s.casts), captureObjects(&s.transforms),
@@ -168,9 +168,6 @@ var undoJournalExempt = map[string]string{
 	"attrACLs":           "SnapshotColumnACL",
 	"attrACLOrder":       "SnapshotColumnACL",
 	"attrACLGrantor":     "SnapshotColumnACL",
-	"defaultACLOIDs":     "SnapshotACLEntry",
-	"defaultACLKeys":     "SnapshotACLEntry",
-	"defaultACLGlobal":   "SnapshotACLEntry",
 	"tableACLChangeXID":  "transaction-status marks",
 	"aclWriterXID":       "transaction-status marks",
 	"tablePendingDropXID": "transaction-status marks",

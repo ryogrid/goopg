@@ -403,6 +403,22 @@ type ItemPointer struct {
 	Offset uint16
 }
 
+// PutItemPointer writes an ItemPointerData: the block number is a BlockIdData,
+// its high half first and each half little-endian.
+func PutItemPointer(dst []byte, tid ItemPointer) {
+	binary.LittleEndian.PutUint16(dst[0:2], uint16(tid.Block>>16))
+	binary.LittleEndian.PutUint16(dst[2:4], uint16(tid.Block))
+	binary.LittleEndian.PutUint16(dst[4:6], tid.Offset)
+}
+
+// ItemPointerAt reads what PutItemPointer writes.
+func ItemPointerAt(src []byte) ItemPointer {
+	return ItemPointer{
+		Block:  BlockNumber(binary.LittleEndian.Uint16(src[0:2]))<<16 | BlockNumber(binary.LittleEndian.Uint16(src[2:4])),
+		Offset: binary.LittleEndian.Uint16(src[4:6]),
+	}
+}
+
 // IsMovedToAnotherPartition reports whether `ctid` carries the
 // upstream "moved to another partition" sentinel (block ==
 // InvalidBlockNumber, offset == MovedPartitionsOffsetNumber).
@@ -526,8 +542,7 @@ func (t HeapTuple) MarshalBinary() ([]byte, error) {
 	binary.LittleEndian.PutUint32(out[0:4], uint32(t.Header.Xmin))
 	binary.LittleEndian.PutUint32(out[4:8], uint32(t.Header.Xmax))
 	binary.LittleEndian.PutUint32(out[8:12], uint32(t.Header.Xvac))
-	binary.LittleEndian.PutUint32(out[12:16], uint32(t.Header.CTID.Block))
-	binary.LittleEndian.PutUint16(out[16:18], t.Header.CTID.Offset)
+	PutItemPointer(out[12:18], t.Header.CTID)
 	binary.LittleEndian.PutUint16(out[18:20], t.Header.Infomask2)
 	binary.LittleEndian.PutUint16(out[20:22], t.Header.Infomask)
 	out[22] = byte(hoff)
@@ -589,7 +604,7 @@ func parseHeapTupleAliasInto(raw []byte, t *HeapTuple) error {
 		Xmin:      TransactionID(binary.LittleEndian.Uint32(raw[0:4])),
 		Xmax:      TransactionID(binary.LittleEndian.Uint32(raw[4:8])),
 		Xvac:      TransactionID(binary.LittleEndian.Uint32(raw[8:12])),
-		CTID:      ItemPointer{Block: BlockNumber(binary.LittleEndian.Uint32(raw[12:16])), Offset: binary.LittleEndian.Uint16(raw[16:18])},
+		CTID:      ItemPointerAt(raw[12:18]),
 		Infomask2: infomask2,
 		Infomask:  infomask,
 		Hoff:      uint8(hoff),
@@ -1746,9 +1761,7 @@ func PageSetHeapTupleMovedPartition(p Page, slot uint16, xmax TransactionID) err
 		return fmt.Errorf("%w: slot=%d off=%d", ErrCorruptTuple, slot, off)
 	}
 	binary.LittleEndian.PutUint32(p[off+4:off+8], uint32(xmax))
-	// t_ctid sits at off+12 (block, 4 bytes) and off+16 (offset, 2 bytes).
-	binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(InvalidBlockNumber))
-	binary.LittleEndian.PutUint16(p[off+16:off+18], MovedPartitionsOffsetNumber)
+	PutItemPointer(p[off+12:off+18], ItemPointer{Block: InvalidBlockNumber, Offset: MovedPartitionsOffsetNumber})
 	infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
 	// Also clear HeapXmaxInvalid — canonical-WAL inserts set it to mark
 	// "xmax is not a deleter"; a moved-partition stamp IS a real xmax and
@@ -1756,6 +1769,8 @@ func PageSetHeapTupleMovedPartition(p Page, slot uint16, xmax TransactionID) err
 	// update. Mirrors PageSetHeapTupleXmax and PG's heap_update behaviour.
 	infomask &^= HeapXmaxLockOnly | HeapXmaxLockMask | HeapXmaxInvalid | HeapXmaxIsMulti
 	binary.LittleEndian.PutUint16(p[off+20:off+22], infomask)
+	infomask2 := binary.LittleEndian.Uint16(p[off+18 : off+20])
+	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2&^HeapHotUpdated)
 	pageSetPrunablePG(p, xmax)
 	// A deleting or updating xmax clears PD_ALL_VISIBLE, as heap_delete /
 	// heap_update do (M0122-0012 C47); a row lock stamps through
@@ -1794,8 +1809,7 @@ func PageSetHeapTupleCtid(p Page, slot uint16, ctid ItemPointer) error {
 	if off+18 > len(p) {
 		return fmt.Errorf("%w: slot=%d off=%d", ErrCorruptTuple, slot, off)
 	}
-	binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(ctid.Block))
-	binary.LittleEndian.PutUint16(p[off+16:off+18], ctid.Offset)
+	PutItemPointer(p[off+12:off+18], ctid)
 	return nil
 }
 
@@ -1862,6 +1876,9 @@ func PageSetHeapTupleLockOnly(p Page, slot uint16, xmax TransactionID, lockStren
 	infomask |= HeapXmaxLockOnly
 	infomask |= lockStrength & HeapXmaxLockMask
 	binary.LittleEndian.PutUint16(p[off+20:off+22], infomask)
+	// The version of an update that rolled back is no successor (heap_lock_tuple).
+	infomask2 := binary.LittleEndian.Uint16(p[off+18 : off+20])
+	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2&^HeapHotUpdated)
 	return nil
 }
 
@@ -1929,8 +1946,7 @@ func PageApplyHeapLockRedo(p Page, slot uint16, xmax TransactionID, infomaskBits
 
 	if isHeapXmaxLockedOnlyPG(infomask) {
 		infomask2 &^= HeapHotUpdated
-		binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(blk))
-		binary.LittleEndian.PutUint16(p[off+16:off+18], slot)
+		PutItemPointer(p[off+12:off+18], ItemPointer{Block: blk, Offset: slot})
 	}
 	binary.LittleEndian.PutUint32(p[off+4:off+8], uint32(xmax))
 	binary.LittleEndian.PutUint32(p[off+8:off+12], uint32(FirstCommandId))
@@ -2077,11 +2093,9 @@ func PageApplyHeapDeleteRedo(p Page, slot uint16, xmax TransactionID, infomaskBi
 	infomask &^= HeapComboCID
 
 	if movedPartitions {
-		binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(InvalidBlockNumber))
-		binary.LittleEndian.PutUint16(p[off+16:off+18], MovedPartitionsOffsetNumber)
+		PutItemPointer(p[off+12:off+18], ItemPointer{Block: InvalidBlockNumber, Offset: MovedPartitionsOffsetNumber})
 	} else {
-		binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(blk))
-		binary.LittleEndian.PutUint16(p[off+16:off+18], slot)
+		PutItemPointer(p[off+12:off+18], ItemPointer{Block: blk, Offset: slot})
 	}
 
 	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2)
@@ -2127,8 +2141,7 @@ func PageApplyHeapUpdateOldRedo(p Page, oldSlot uint16, xmax TransactionID, info
 	binary.LittleEndian.PutUint32(p[off+8:off+12], uint32(FirstCommandId))
 	infomask &^= HeapComboCID
 
-	binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(newBlk))
-	binary.LittleEndian.PutUint16(p[off+16:off+18], newSlot)
+	PutItemPointer(p[off+12:off+18], ItemPointer{Block: newBlk, Offset: newSlot})
 
 	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2)
 	binary.LittleEndian.PutUint16(p[off+20:off+22], infomask)
@@ -2165,6 +2178,18 @@ func heapRedoTupleOffset(p Page, slot uint16) (int, error) {
 		return 0, fmt.Errorf("%w: slot=%d off=%d", ErrCorruptTuple, slot, off)
 	}
 	return off, nil
+}
+
+// PageClearHeapTupleHotUpdated clears HEAP_HOT_UPDATED, which an update that
+// rolled back may have left, for a delete or an update that is not HOT.
+func PageClearHeapTupleHotUpdated(p Page, slot uint16) error {
+	off, err := heapRedoTupleOffset(p, slot)
+	if err != nil {
+		return err
+	}
+	infomask2 := binary.LittleEndian.Uint16(p[off+18 : off+20])
+	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2&^HeapHotUpdated)
+	return nil
 }
 
 // PageSetHeapTupleXmaxMulti stamps the given heap tuple's xmax with a
@@ -2213,6 +2238,9 @@ func PageSetHeapTupleXmaxMulti(p Page, slot uint16, multi TransactionID, infomas
 	infomask2 := binary.LittleEndian.Uint16(p[off+18 : off+20])
 	infomask2 &^= HeapKeysUpdated
 	infomask2 |= infomask2Bits & HeapKeysUpdated
+	if infomaskBits&HeapXmaxLockOnly != 0 {
+		infomask2 &^= HeapHotUpdated // of an update that rolled back, as in heap_lock_tuple
+	}
 	binary.LittleEndian.PutUint16(p[off+18:off+20], infomask2)
 
 	infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
@@ -2263,8 +2291,7 @@ func PageStampHotOldTuple(p Page, oldSlot uint16, xmax TransactionID, blk BlockN
 	// Set xmax.
 	binary.LittleEndian.PutUint32(p[off+4:off+8], uint32(xmax))
 	// Set CTID to (blk, newSlot) — same-page chain link.
-	binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(blk))
-	binary.LittleEndian.PutUint16(p[off+16:off+18], newSlot)
+	PutItemPointer(p[off+12:off+18], ItemPointer{Block: blk, Offset: newSlot})
 	// Update t_infomask at [20:22]: clear lock-only bits (a delete supersedes
 	// any lingering row-lock).
 	infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
@@ -2316,8 +2343,7 @@ func PageStampUpdatedOldTuple(p Page, oldSlot uint16, xmax TransactionID, blk Bl
 		return fmt.Errorf("%w: slot=%d off=%d", ErrCorruptTuple, oldSlot, off)
 	}
 	binary.LittleEndian.PutUint32(p[off+4:off+8], uint32(xmax))
-	binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(blk))
-	binary.LittleEndian.PutUint16(p[off+16:off+18], newSlot)
+	PutItemPointer(p[off+12:off+18], ItemPointer{Block: blk, Offset: newSlot})
 	infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
 	infomask &^= HeapXmaxLockOnly | HeapXmaxLockMask | HeapXmaxInvalid | HeapXmaxIsMulti
 	binary.LittleEndian.PutUint16(p[off+20:off+22], infomask)
@@ -2376,8 +2402,7 @@ func PageStampHotOldTupleMulti(p Page, oldSlot uint16, multi TransactionID, info
 	// Set xmax to the MultiXactId.
 	binary.LittleEndian.PutUint32(p[off+4:off+8], uint32(multi))
 	// Set CTID to (blk, newSlot) — same-page HOT chain link.
-	binary.LittleEndian.PutUint32(p[off+12:off+16], uint32(blk))
-	binary.LittleEndian.PutUint16(p[off+16:off+18], newSlot)
+	PutItemPointer(p[off+12:off+18], ItemPointer{Block: blk, Offset: newSlot})
 	// t_infomask2 at [18:20]: refresh HEAP_KEYS_UPDATED from the multi hint,
 	// and mark the HOT chain — HEAP_HOT_UPDATED lives in this field, not in
 	// t_infomask (M0131-S11; htup_details.h:550).

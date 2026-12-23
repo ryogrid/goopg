@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -239,7 +240,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	stmtCtx := mmgr.Acquire(sessCtxForStmt, mmgr.KindStmt)
 	defer stmtCtx.Release()
 
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	own.ectx = ectx
 	// Stage 9 (D4.2): SubPlan handles keep sublink operator trees open
 	// across outer rows for rescan; tear them down when the dispatch
@@ -248,11 +249,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	defer ectx.CloseSubPlans()
 	ectx.Mctx = stmtCtx
 	ectx.Ctx = ctx
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx.Catalog = s.sessionCatalog(sess)
 	// PlanCatalog will be set to a search-path-aware wrapper after sess is wired.
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
 	ectx.Tx = own.tx
 	// Wire the per-connection session into the executor so advisory locks
 	// and other session-scoped state are properly tracked.
@@ -293,9 +291,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 			bs.SetOnCommitActions(connTx.OnCommitActions)
 		}
-		// Share the per-connection TEMP TABLE shadow map so it persists
-		// across statements in the same connection. M0097-0003.
-		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
 		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
@@ -305,21 +300,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		wireSubxacts(sess, connTx, ectx)
 		// Wire per-connection sequence session state (currval/lastval) so
 		// values persist across statements within the same connection. M0097-0042.
-		if connTx.SeqCurrVals != nil {
-			ectx.CurrSeqVals = connTx.SeqCurrVals
-		}
-		ectx.LastSeqVal = connTx.SeqLastVal
-		ectx.LastSeqSet = connTx.SeqLastSet
-		ectx.LastSeqName = connTx.SeqLastName
-		// Save sequence session state back to the connection after dispatch.
-		defer func() {
-			if ectx.CurrSeqVals != nil {
-				connTx.SeqCurrVals = ectx.CurrSeqVals
-			}
-			connTx.SeqLastVal = ectx.LastSeqVal
-			connTx.SeqLastSet = ectx.LastSeqSet
-			connTx.SeqLastName = ectx.LastSeqName
-		}()
+		defer wireSequences(ectx, connTx)()
 	}
 	ectx.Snap = snap
 	ectx.Checkpointer = s.cfg.Checkpointer
@@ -420,8 +401,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		own.advisoryOwner = ectx.Session
 	}
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.FSM = s.cfg.FSM
-	ectx.VM = s.cfg.VM
 	ectx.FreezeMinAge = sessionFreezeMinAge(sess)
 	ectx.PubSub = s.cfg.PubSub
 	ectx.LockMgr = s.cfg.LockMgr
@@ -479,7 +458,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.XactCallbacks = connTx.XactCallbacks
 		ectx.SessionModules = connTx.Modules
 	}
-	ectx.WAL = s.cfg.WAL
 	ectx.SyncRep = s.cfg.SyncRep
 	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
 	ectx.AsyncCommit = sessionAsyncCommit(sess)
@@ -1001,7 +979,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		var precached optimizer.Node
 		var cacheKey string
 		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !isCurrentOfDML(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess))
+			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess)+s.tempFingerprint(sess))
 			if cached, rels, ok := s.pc.Get(cacheKey); ok {
 				precached, ectx.PlanRels = cached, rels
 			} else {
@@ -1080,10 +1058,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if err := own.beginNext(ectx); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
-		}
-		// Write back the temp-table shadow map so it persists across statements. M0097-0003.
-		if connTx != nil && ectx.TempTableShadows != nil {
-			connTx.TempTableShadows = ectx.TempTableShadows
 		}
 		// Write back the session's ON COMMIT registrations so an autocommit
 		// CREATE TEMP TABLE ... ON COMMIT ... registration made in a
@@ -1836,7 +1810,7 @@ func sessionPlannerFingerprint(sess *misc.SessionRegistry) string {
 		sessionScanToggleOff(sess, "enable_indexscan"),
 		sessionScanToggleOff(sess, "enable_bitmapscan"),
 		sessionScanToggleOff(sess, "enable_indexonlyscan")) +
-		"\x1f" + strings.Join(searchPathSchemas(sess), ",")
+		"\x1f" + strings.Join(usableSchemas(sess), ",")
 }
 
 // plannerCacheFingerprint formats every planner input the cache key must
@@ -1948,15 +1922,51 @@ func planForSchemaOnly(stmt parser.Stmt, cat catalog.Catalog, settings optimizer
 	return node, true, err
 }
 
+// catalogOf is the handle on cat for the session id, whose temporary relations
+// it resolves (catalog.InMemory.ForSession).
+func catalogOf(cat catalog.Catalog, id interface{ UniqueID() uint64 }) catalog.Catalog {
+	im, ok := cat.(*catalog.InMemory)
+	if !ok || id == nil || id.UniqueID() == 0 {
+		return cat
+	}
+	return im.ForSession("s" + strconv.FormatUint(id.UniqueID(), 10))
+}
+
+func (s *Server) sessionCatalog(sess *misc.SessionRegistry) catalog.Catalog {
+	if sess == nil {
+		return s.cfg.Catalog
+	}
+	return catalogOf(s.cfg.Catalog, sess)
+}
+
+// tempFingerprint tells the cached plans of a session that has temporary
+// relations from those of others: the same name can mean another relation.
+func (s *Server) tempFingerprint(sess *misc.SessionRegistry) string {
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok || sess == nil {
+		return ""
+	}
+	owner := "s" + strconv.FormatUint(sess.UniqueID(), 10)
+	if im.TempNamespaceOID(owner) == 0 {
+		return ""
+	}
+	return "\x02" + owner
+}
+
+func (s *Server) extendedFingerprint(sess *misc.SessionRegistry, declared []catalog.Type) string {
+	return extendedPlanFingerprint(sess, declared) + s.tempFingerprint(sess)
+}
+
 func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid uint32) catalog.Catalog {
 	if sess == nil {
 		return base
 	}
-	wrapped := catalog.WithSearchPath(base, func() []string {
+	wrapped := catalog.WithSearchPath(catalogOf(base, sess), func() []string {
 		return searchPathSchemas(sess)
 	})
 	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
 	wrapped.Settings = func(name string) (string, bool) { _, eff, ok := sess.Get(name); return eff, ok }
+	wrapped.Usage = schemaUsage(sess)
 	wrapped.DBOid = dbOid
 	// Carry the session's temp-relation ownership token so the planner drops
 	// other-session temp inheritance children during expansion. Must match
@@ -2035,6 +2045,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 		return optimizer.WithFdwSession(base, ctx)
 	}
 	getSetting := ctx.GetSetting // capture
+	if id, ok := ctx.AdvisorySessionIdentity.(interface{ UniqueID() uint64 }); ok {
+		base = catalogOf(base, id)
+	}
 	wrapped := catalog.WithSearchPath(base, func() []string {
 		sp, ok := getSetting("search_path")
 		if !ok || sp == "" {
@@ -2049,6 +2062,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.Settings = getSetting
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	wrapped.FdwSession = ctx
+	if role := ctx.NonSuperuserRole; role != "" {
+		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(ctx.Catalog, role, ctx.CurrentDatabaseOid, schema) }
+	}
 	// A resolved temporary relation marks the transaction block's session
 	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
 	wrapped.OnTempAccess = func() { executor.MarkSessionAccessedTempNamespace(ctx) }
@@ -2112,6 +2128,23 @@ func searchPathSchemas(sess *misc.SessionRegistry) []string {
 		return []string{"public"}
 	}
 	return parseSearchPathSchemas(eff)
+}
+
+// usableSchemas is searchPathSchemas without those that the user may not use.
+func usableSchemas(sess *misc.SessionRegistry) []string {
+	path := searchPathSchemas(sess)
+	usage := schemaUsage(sess)
+	if usage == nil {
+		return path
+	}
+	return slices.DeleteFunc(path, func(s string) bool { return !usage(s) })
+}
+
+func schemaUsage(sess *misc.SessionRegistry) func(string) bool {
+	if sess == nil || sess.SchemaUsage == nil {
+		return nil
+	}
+	return sess.SchemaUsage()
 }
 
 func compatNoopCommandTag(sql string) (string, bool) {
@@ -2274,7 +2307,9 @@ func (s *Server) registerCompatNoopSchema(sql, database, actingRole, sessionUser
 		if owner, ok := im.RoleOID(role); ok && owner != catalog.BootstrapSuperuserOID {
 			im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(dbOid))
 		}
-		executor.ApplySchemaDefaultACL(im, schemaName, dbOid)
+		if err := executor.ApplySchemaDefaultACL(&executor.Context{Catalog: im, CurrentDatabaseOid: dbOid}, schemaName); err != nil {
+			return err
+		}
 	}
 	// B1.1: persist via a real pg_namespace heap row (frozen-xid variant —
 	// this branch handles CREATE SCHEMA forms the parser rejects and runs

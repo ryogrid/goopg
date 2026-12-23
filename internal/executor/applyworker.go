@@ -26,6 +26,7 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -39,6 +40,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // ApplyWorker drives one subscription's apply loop. Construct
@@ -53,7 +55,12 @@ type ApplyWorker struct {
 	streams   map[storage.TransactionID][]spooledChange
 	// Parallel apply (applyworker_parallel.go, M0149-0063c): streaming =
 	// onParallelStart is SetParallelWorkerHook's function.
-	onParallelStart func() func()
+	onParallelStart func() (*ApplyProc, func())
+	// The worker's locks and waits (applyworker_locks.go). heldRels are the
+	// relations that the open transaction has locked, by OID.
+	proc     *ApplyProc
+	ctx      context.Context
+	heldRels map[uint32]lmgr.Mode
 	// parallel hands streamed transactions to paWorkers.
 	parallel  bool
 	setting   func(name string) (string, bool)
@@ -150,6 +157,7 @@ type applyRel struct {
 	// local DDL can change the other, which columnMapValid checks.
 	localIdx []int
 	claimed  []bool
+	close    func()
 }
 
 // NewApplyWorker wires an apply worker to local storage handles.
@@ -329,6 +337,7 @@ func (w *ApplyWorker) ApplyMessage(m *xlog.DecodedMessage) (uint64, error) {
 	default:
 		err = fmt.Errorf("applyworker: unsupported pgoutput kind %q", m.Kind)
 	}
+	err = w.stopped(err)
 	var ee *ExecError
 	if errors.As(err, &ee) && ee.Context == "" {
 		// apply_error_callback: the CONTEXT naming the remote transaction
@@ -355,9 +364,7 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 		// Defensive: a B inside an open xact means the previous
 		// transaction was never finalised. Roll it back to keep
 		// state consistent before opening the new one.
-		_ = w.txnMgr.Rollback(w.currentTx)
-		w.inXact = false
-		w.leaderHandle.Store(0)
+		w.rollbackTx()
 	}
 	if err := w.applyCheckOwnerSuperuser(); err != nil {
 		return err
@@ -369,6 +376,7 @@ func (w *ApplyWorker) applyBegin(m *xlog.DecodedMessage) error {
 	w.currentTx = tx
 	w.leaderHandle.Store(uint64(tx.Handle))
 	w.inXact = true
+	w.reportState("active")
 	// replorigin_session_origin: the apply worker's transactions carry
 	// its subscription's replication origin into their commit
 	// timestamps (track_commit_timestamp), so a later change can tell a
@@ -406,15 +414,23 @@ func (w *ApplyWorker) applyRelation(m *xlog.DecodedMessage) error {
 // so it looks the name up for every change (one map lookup). A table that
 // was dropped and re-created, or renamed, is then no longer written through
 // the old catalog entry, which lost the rows. columnMap checks the column
-// map the same way. PG also holds a table lock from here to the end of the
-// transaction; the apply worker takes none, so DDL running concurrently
-// with a change is not covered (M0149-0110). M0149-0080c.
-func (w *ApplyWorker) openRel(verb string, remoteOID uint32) (*applyRel, error) {
+// map the same way. M0149-0080c.
+//
+// The table is locked in mode to the end of the transaction. r.close releases
+// the lock early, for a relation that is not to be applied.
+func (w *ApplyWorker) openRel(verb string, remoteOID uint32, mode lmgr.Mode) (*applyRel, error) {
 	r, ok := w.relations[remoteOID]
 	if !ok {
 		return nil, fmt.Errorf("applyworker: %s for unknown rel_oid %d (no R message seen)", verb, remoteOID)
 	}
-	local, _ := w.cat.LookupTable(parser.ObjectName{Schema: r.remote.Schema, Name: r.remote.Name})
+	local, release, err := w.lockedRel(mode, func() *catalog.Table {
+		t, _ := w.cat.LookupTable(parser.ObjectName{Schema: r.remote.Schema, Name: r.remote.Name})
+		return t
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.close = release
 	if local != r.local {
 		r.local, r.localIdx, r.claimed = local, nil, nil
 	}
@@ -462,7 +478,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: INSERT outside transaction")
 	}
-	r, err := w.openRel("INSERT", m.RelOID)
+	r, err := w.openRel("INSERT", m.RelOID, lmgr.RowExclusiveLock)
 	if err != nil {
 		return err
 	}
@@ -474,6 +490,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// the local table via the tablesync worker. State 'r'
 	// (ready) is the only state where streaming applies.
 	if !w.shouldApplyChangesForRel(r) {
+		r.close()
 		return nil
 	}
 	row, unchanged, missing, err := r.decodeTuple(m.NewTuple)
@@ -492,12 +509,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// writeHeapRow expects a Context carrying Pool / Tx. Build
 	// a minimal one — the apply worker doesn't have a session
 	// or planner state.
-	ctx := NewContext()
-	ctx.Pool = w.pool
-	ctx.Catalog = w.cat
-	ctx.TxnMgr = w.txnMgr
-	ctx.Tx = w.currentTx
-	ctx.CurrentDatabaseOid = w.dbOid()
+	ctx := w.newContext()
 	// The conflict search (applyFindConflicts) reads under the apply
 	// transaction's snapshot.
 	if w.txnMgr != nil {
@@ -513,7 +525,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// stay NullDatum (matches PG's behaviour when NOT NULL is absent;
 	// a NOT NULL column without DEFAULT will fail the heap write).
 	// M0103-0007 rung 13 — see docs/design/0103-0036.
-	if err := fillMissingDefaults(ctx, r.local.Columns, row, missing); err != nil {
+	if err := fillMissingDefaults(ctx, r.local, row, missing); err != nil {
 		return err
 	}
 	// A subscriber-only serial or identity column takes its sequence's
@@ -529,11 +541,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// M0149-0056b.
 	tgt := r.local
 	if len(r.local.PartitionKey) > 0 {
-		im, ok := underlyingInMemory(w.cat)
-		if !ok {
-			return fmt.Errorf("applyworker: INSERT into partitioned %q needs an in-memory catalog", r.local.Name)
-		}
-		leaf, rerr := routeToPartition(r.local, row, im, ctx)
+		leaf, rerr := w.routeAndLock(ctx, r.local, row)
 		if rerr != nil {
 			return rerr
 		}
@@ -608,11 +616,8 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 // triggers fire (TriggerEnabled). M0149-0040c.
 func (w *ApplyWorker) triggerContext(ctx *Context) *Context {
 	ctx.CurrentDatabaseOid = w.dbOid()
-	ctx.GetSetting = func(name string) (string, bool) {
-		if strings.EqualFold(name, "session_replication_role") {
-			return "replica", true
-		}
-		return "", false
+	if w.proc == nil || w.proc.Settings == nil {
+		ctx.GetSetting = ApplySetting(w.setting)
 	}
 	return ctx
 }
@@ -636,11 +641,12 @@ func (w *ApplyWorker) applyDelete(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: DELETE outside transaction")
 	}
-	r, err := w.openRel("DELETE", m.RelOID)
+	r, err := w.openRel("DELETE", m.RelOID, lmgr.RowExclusiveLock)
 	if err != nil {
 		return err
 	}
 	if !w.shouldApplyChangesForRel(r) {
+		r.close()
 		return nil
 	}
 	// Empty old-tuple means we have no key to find the row — skip.
@@ -698,11 +704,12 @@ func (w *ApplyWorker) applyUpdate(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: UPDATE outside transaction")
 	}
-	r, err := w.openRel("UPDATE", m.RelOID)
+	r, err := w.openRel("UPDATE", m.RelOID, lmgr.RowExclusiveLock)
 	if err != nil {
 		return err
 	}
 	if !w.shouldApplyChangesForRel(r) {
+		r.close()
 		return nil
 	}
 	newRow, newUnchanged, newMissing, err := r.decodeTuple(m.NewTuple)
@@ -846,9 +853,14 @@ func (w *ApplyWorker) applyTruncate(m *xlog.DecodedMessage) error {
 	if !w.inXact {
 		return errors.New("applyworker: TRUNCATE outside transaction")
 	}
-	ctx := w.applyContext()
+	im, _ := underlyingInMemory(w.cat)
+	dbOid := catalog.NamespaceDBOid(w.dbOid())
+	// Every relation is locked before the first is truncated, and before the
+	// snapshot that says which rows there are.
+	var named, targets []*catalog.Table
+	seen := map[uint32]bool{}
 	for _, oid := range m.TruncateRels {
-		r, err := w.openRel("TRUNCATE", oid)
+		r, err := w.openRel("TRUNCATE", oid, lmgr.AccessExclusiveLock)
 		if err != nil {
 			return err
 		}
@@ -858,28 +870,51 @@ func (w *ApplyWorker) applyTruncate(m *xlog.DecodedMessage) error {
 		// partitioned table has no storage of its own, so truncating only
 		// its relfilenode left every row in place. M0149-0061d.
 		if !w.shouldApplyChangesForRel(r) {
+			r.close()
 			continue
 		}
-		targets := []*catalog.Table{r.local}
-		if im, ok := underlyingInMemory(w.cat); ok && (r.local.PartitionMethod != "" || len(r.local.PartitionKey) > 0) {
-			for i := 0; i < len(targets); i++ {
-				targets = append(targets, im.PartitionChildren(targets[i].OID, catalog.NamespaceDBOid(w.dbOid()))...)
+		named = append(named, r.local)
+		tree := []*catalog.Table{r.local}
+		for i := 0; i < len(tree); i++ {
+			if t := tree[i]; !seen[t.OID] {
+				seen[t.OID] = true
+				targets = append(targets, t)
 			}
-		}
-		for _, t := range targets {
-			if t == nil {
+			if im == nil || tree[i].PartitionMethod == "" && len(tree[i].PartitionKey) == 0 {
 				continue
 			}
-			if err := truncateRelation(ctx, w.cat.RelFileNode(t)); err != nil {
-				return fmt.Errorf("applyworker: truncate %q: %w", t.Name, err)
+			for _, c := range im.PartitionChildren(tree[i].OID, dbOid) {
+				if c == nil {
+					continue
+				}
+				child, _, err := w.lockedRel(lmgr.AccessExclusiveLock, func() *catalog.Table {
+					t, _ := im.LookupTableByOID(c.OID, dbOid)
+					return t
+				})
+				if err != nil {
+					return err
+				}
+				if child != nil { // dropped during the wait
+					tree = append(tree, child)
+				}
 			}
 		}
-		// TRUNCATE_RESTART_SEQS (logicalrep_write_truncate's option bit
-		// 2): apply_handle_truncate passes restart_seqs to
-		// ExecuteTruncateGuts, which resets the table's owned sequences.
-		// M0149-0047.
-		if m.TruncateOption&truncateOptRestartSeqs != 0 {
-			restartTruncatedSequences(ctx, r.local, w.dbOid(), nil)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	ctx := w.applyContext()
+	for _, t := range targets {
+		if err := truncateRelation(ctx, w.cat.RelFileNode(t)); err != nil {
+			return fmt.Errorf("applyworker: truncate %q: %w", t.Name, err)
+		}
+	}
+	// TRUNCATE_RESTART_SEQS (logicalrep_write_truncate's option bit 2):
+	// apply_handle_truncate passes restart_seqs to ExecuteTruncateGuts, which
+	// resets the tables' owned sequences. M0149-0047.
+	if m.TruncateOption&truncateOptRestartSeqs != 0 {
+		for _, t := range named {
+			restartTruncatedSequences(ctx, t, w.dbOid(), nil)
 		}
 	}
 	return nil
@@ -896,11 +931,7 @@ const truncateOptRestartSeqs = 2
 // as InvalidTransactionID (0) — which would be invisible to future
 // readers because Xmax=0 means "no deleter".
 func (w *ApplyWorker) applyContext() *Context {
-	ctx := NewContext()
-	ctx.Pool = w.pool
-	ctx.Catalog = w.cat
-	ctx.TxnMgr = w.txnMgr
-	ctx.Tx = w.currentTx
+	ctx := w.newContext()
 	if err := ctx.MaterializeWriterXID(); err == nil && ctx.Tx.XID != w.currentTx.XID {
 		// Sync the newly materialized XID back to the apply worker's
 		// transaction so subsequent Commit calls use the right XID state.
@@ -1121,6 +1152,7 @@ func (w *ApplyWorker) applyCommit(m *xlog.DecodedMessage) error {
 		if err := w.txnMgr.Commit(w.currentTx); err != nil {
 			return fmt.Errorf("applyworker: commit (commit_lsn=%d): %w", m.CommitLSN, err)
 		}
+		w.releaseLocks()
 		w.inXact = false
 		w.leaderHandle.Store(0)
 		w.currentTx = transam.Transaction{}
@@ -1403,10 +1435,7 @@ func parsePgoutputText(t catalog.Type, data []byte) (Datum, error) {
 func (w *ApplyWorker) SafeRollback() {
 	w.ResetStreams()
 	if w.inXact {
-		_ = w.txnMgr.Rollback(w.currentTx)
-		w.inXact = false
-		w.leaderHandle.Store(0)
-		w.currentTx = transam.Transaction{}
+		w.rollbackTx()
 	}
 }
 
