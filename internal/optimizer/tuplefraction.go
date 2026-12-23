@@ -317,7 +317,7 @@ func limitTuplesFromEstimates(count, offset int64, withTies bool) float64 {
 // positive estimate, -1 present-but-not-constant); on a resolution error it
 // returns -1 and the later build raises the error itself.
 func limitTuplesForOrderedSort(s *parser.SelectStmt, ctx *resolveContext) float64 {
-	if s == nil || s.WithTies {
+	if s == nil || s.WithTies || len(s.DistinctOn) > 0 {
 		return -1
 	}
 	var count, offset int64

@@ -3480,6 +3480,9 @@ func evalLikeEscapePattern(x *optimizer.LikeEscapePattern, slot SlotView, ctx *C
 	if esc.IsNull() {
 		return NullDatum, nil
 	}
+	// like_escape(text, text)
+	pat, esc = comparisonOperandsAsBpchar(parser.OpEq, pat, esc,
+		declaredBpcharTypmod(x.Pattern), declaredBpcharTypmod(x.Escape), false, false)
 	patStr, patOK := datumAsString(pat)
 	escStr, escOK := datumAsString(esc)
 	if !patOK || !escOK {
@@ -11639,6 +11642,13 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context
 
 	var elems []string
 	var nulls []bool
+	// Arrays become the sub-arrays of the result (accumArrayResultArr).
+	elem := catalog.Type{}
+	if out := x.Plan.Output(); len(out) > 0 {
+		elem = out[0].Type
+	}
+	ofArrays := elem.IsArray || strings.HasSuffix(elem.Name, "[]")
+	var dims []int
 	for {
 		slot, err := op.Next()
 		if err == EOF {
@@ -11652,15 +11662,42 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context
 			return Datum{}, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("ARRAY subquery returned %d columns, expected 1", len(r))}
 		}
 		d := r[0]
-		if d.IsNull() {
+		if ofArrays {
+			text, shape, err := subArrayElement(d, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if len(elems) > 0 && !sameArrayShape(shape, dims) {
+				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate arrays of different dimensionality"}
+			} else if len(shape) == 0 {
+				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate empty arrays"}
+			}
+			dims, elems = shape, append(elems, text)
+		} else if d.IsNull() {
 			elems = append(elems, "")
 			nulls = append(nulls, true)
 		} else {
-			elems = append(elems, d.Format())
+			elems = append(elems, formatDatumDateStyle(d, ctx))
 			nulls = append(nulls, false)
 		}
 	}
+	if ofArrays {
+		return NewStringDatum("{" + strings.Join(elems, ",") + "}"), nil
+	}
 	return NewStringDatum(formatTextArrayWithNulls(elems, nulls)), nil
+}
+
+// subArrayElement is an array that array_agg or ARRAY(SELECT) accumulates.
+func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
+	if d.IsNull() {
+		return "", nil, &ExecError{Code: "22004", Message: "cannot accumulate null arrays"}
+	}
+	text := formatDatumDateStyle(d, ctx)
+	shape, ok := arrayTextShape(text)
+	if !ok {
+		return "", nil, &ExecError{Code: "0A000", Message: "array_agg over arrays with non-default lower bounds is not supported"}
+	}
+	return text, shape, nil
 }
 
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
@@ -11952,6 +11989,11 @@ func concatOperandsAsText(op parser.OpCode, left, right Datum, lbp, rbp int64) (
 func comparisonOperandsAsBpchar(op parser.OpCode, left, right Datum, lbp, rbp int64, lLit, rLit bool) (Datum, Datum) {
 	switch op {
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	case parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike,
+		parser.OpRegexMatch, parser.OpRegexNoMatch, parser.OpRegexIMatch, parser.OpRegexINoMatch:
+		// bpchar ~~ text and text ~~ text are the only candidates: the pattern
+		// is cast to text, the value of the left side keeps its blanks.
+		lbp, lLit, rLit = 0, false, false
 	default:
 		return left, right
 	}

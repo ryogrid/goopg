@@ -734,6 +734,7 @@ type RangeVar struct {
 	// reference earlier FROM items, which is what makes a FROM
 	// permutation unsafe (planner/joinorder.go, M0125-0034)
 	GroupedJoinUnaliased bool // synthetic unaliased parenthesized JOIN; R104
+	aliasedJoin          bool `dump:"omitempty"` // see AliasedJoin
 
 	// TableSample carries a TABLESAMPLE clause written on this FROM item
 	// (M0134-0175). Upstream models this as a separate RangeTableSample node
@@ -743,6 +744,9 @@ type RangeVar struct {
 	// item carries no TABLESAMPLE clause.
 	TableSample *RangeTableSample
 }
+
+// AliasedJoin says that Subquery stands for a join in parentheses with an alias.
+func (r RangeVar) AliasedJoin() bool { return r.aliasedJoin }
 
 // RangeTableSample is a TABLESAMPLE clause — gram.y:14001's RangeTableSample.
 // Method is the downcased sampling-method name as written ("system",
@@ -953,11 +957,26 @@ type LockingClause struct {
 	pos        int
 	Strength   LockStrength
 	Targets    []string
+	targetPos  []lockTargetPos // of each target, if it was written
 	WaitPolicy LockWaitPolicy
 }
 
 // Pos returns the position of the leading `FOR` keyword.
 func (c *LockingClause) Pos() int { return c.pos }
+
+// Target returns the position of Targets[i], and whether it was written with a
+// schema.
+func (c *LockingClause) Target(i int) (pos int, qualified bool) {
+	if i >= len(c.targetPos) {
+		return c.pos, false
+	}
+	return c.targetPos[i].pos, c.targetPos[i].qualified
+}
+
+type lockTargetPos struct {
+	pos       int
+	qualified bool
+}
 
 type SelectStmt struct {
 	pos      int

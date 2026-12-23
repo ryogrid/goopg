@@ -343,6 +343,7 @@ type limitState struct {
 	tieKeyVals     Row     // key values of last emitted row (set at limit boundary)
 	limitCount     int64   // -1 means unlimited (resolved at Open time)
 	offsetCount    int64
+	boundErr       error // of LIMIT and OFFSET, for the first row
 	emitted        int64
 	skipped        int64
 	withTies       bool
@@ -688,42 +689,28 @@ func opOpen(tree *opTreeSlab, idx int32, ctx *Context) error {
 		s.skipped = 0
 		s.limitCount = -1
 		s.offsetCount = 0
+		s.boundErr = nil
 		s.inTiesPhase = false
 		s.tieKeyVals = nil
 		s.ctx = ctx
 		if err := opOpen(tree, n.childA, ctx); err != nil {
 			return err
 		}
-		if s.limitExprIdx != noExpr {
-			v, err := evalFastExpr(tree.exprs, s.limitExprIdx, nil, ctx)
-			if err != nil {
-				return err
-			}
-			if v.IsNull() {
-				// NULL LIMIT means no limit (return all rows) — unless WITH TIES. M0097-0042.
-				if s.withTies {
-					return &ExecError{Code: "22004",
-						Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
-				}
-			} else {
-				if v.Kind != KindInt {
-					return &ExecError{Code: "42804", Message: "LIMIT must be integer"}
-				}
-				s.limitCount = v.Int
-			}
-		}
 		if s.offsetExprIdx != noExpr {
 			v, err := evalFastExpr(tree.exprs, s.offsetExprIdx, nil, ctx)
 			if err != nil {
 				return err
 			}
-			// NULL OFFSET means no offset (start from beginning). M0097-0042.
-			if !v.IsNull() {
-				if v.Kind != KindInt {
-					return &ExecError{Code: "42804", Message: "OFFSET must be integer"}
-				}
-				s.offsetCount = v.Int
+			if s.offsetCount, s.boundErr = offsetBound(v); s.boundErr != nil {
+				return nil
 			}
+		}
+		if s.limitExprIdx != noExpr {
+			v, err := evalFastExpr(tree.exprs, s.limitExprIdx, nil, ctx)
+			if err != nil {
+				return err
+			}
+			s.limitCount, s.boundErr = limitBound(v)
 		}
 		return nil
 
@@ -954,6 +941,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 // WITH TIES support added M0097-0042.
 func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	s := n.state.(*limitState)
+	if s.boundErr != nil {
+		return s.boundErr
+	}
 	for s.skipped < s.offsetCount {
 		if err := opNext(tree, n.childA, dst); err != nil {
 			return err

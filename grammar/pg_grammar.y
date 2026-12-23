@@ -203,7 +203,7 @@
 %type <strs>	opt_include
 %type <b>	opt_unique_nnd
 %type <node>	opt_for_locking for_locking_clause for_locking_item for_locking_strength opt_lock_wait_policy
-%type <strs>	opt_locked_rels
+%type <node>	opt_locked_rels locked_rel_list
 %type <exprs>	values_item_list
 %type <expr>	values_item
 %type <ival>	like_op
@@ -871,7 +871,7 @@ for_locking_item:
 				/* $<p>1 — the FOR keyword, which propagates through
 				   for_locking_strength's first terminal. */
 				$$ = NewLockingClause($<p>1,
-					$1.(LockStrength), $2, $3.(LockWaitPolicy))
+					$1.(LockStrength), $2.([]qname), $3.(LockWaitPolicy))
 			}
 
 for_locking_strength:
@@ -881,8 +881,13 @@ for_locking_strength:
 	| FOR KEY SHARE           { $$ = LockStrengthForKeyShare }
 
 opt_locked_rels:
-		/* empty */           { $$ = nil }
-	| OF colid_list           { $$ = $2 }
+		/* empty */           { $$ = []qname(nil) }
+	| OF locked_rel_list      { $$ = $2 }
+
+locked_rel_list:
+		qualified_name        { $$ = []qname{$1} }
+	| locked_rel_list ',' qualified_name
+			{ $$ = append($1.([]qname), $3) }
 
 opt_lock_wait_policy:
 		/* empty */           { $$ = LockWaitBlock }
@@ -4131,7 +4136,7 @@ insert_source:
 				// executor see legacy's InsertStmt.Rows shape.
 				sel, _ := $1.(*SelectStmt)
 				i := &insSrc{}
-				if sel != nil && len(sel.ValuesRows) > 0 {
+				if isBareValues(sel) {
 					i.rows = sel.ValuesRows
 					sel.ValuesRows = nil
 				} else if sel != nil {

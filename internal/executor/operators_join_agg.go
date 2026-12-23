@@ -4765,13 +4765,9 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			// (array_userfuncs.c): every input is a sub-array of the result,
 			// one dimension deeper — `{{1},{2}}`, never the text array
 			// `{"{1}","{2}"}` the element arm produces.
-			if isNull {
-				return &ExecError{Code: "22004", Message: "cannot accumulate null arrays"}
-			}
-			text := formatDatumDateStyle(arg, o.ctx)
-			shape, ok := arrayTextShape(text)
-			if !ok {
-				return &ExecError{Code: "0A000", Message: "array_agg over arrays with non-default lower bounds is not supported"}
+			text, shape, err := subArrayElement(arg, o.ctx)
+			if err != nil {
+				return err
 			}
 			// accumArrayResultArr's order: the first input may not be
 			// empty; every later one (empty included) must match its dims.

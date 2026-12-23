@@ -882,6 +882,7 @@ type limitOp struct {
 	offsetExpr  optimizer.Expr
 	limitCount  int64 // -1 for no limit
 	offsetCount int64
+	boundErr    error // of LIMIT and OFFSET, for Next
 	emitted     int64
 	skipped     int64
 	withTies    bool
@@ -921,48 +922,63 @@ func (o *limitOp) Open(ctx *Context) error {
 	// (review/260831-2 EO1-2).
 	o.limitCount = -1
 	o.offsetCount = 0
+	o.boundErr = nil
 	if err := o.child.Open(ctx); err != nil {
 		return err
-	}
-	if o.limitExpr != nil {
-		v, err := evalExpr(o.limitExpr, nil, ctx)
-		if err != nil {
-			return err
-		}
-		if v.IsNull() {
-			// NULL LIMIT means no limit (return all rows) — unless WITH TIES,
-			// which requires a concrete row count. M0097-0042.
-			if o.withTies {
-				return &ExecError{Code: "22004", Pos: o.limitExpr.Pos(),
-					Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
-			}
-		} else {
-			if v.Kind != KindInt {
-				return &ExecError{Code: "42804", Pos: o.limitExpr.Pos(), Message: "LIMIT must be integer"}
-			}
-			o.limitCount = v.Int
-		}
 	}
 	if o.offsetExpr != nil {
 		v, err := evalExpr(o.offsetExpr, nil, ctx)
 		if err != nil {
 			return err
 		}
-		// NULL OFFSET means no offset (start from beginning). M0097-0042.
-		if !v.IsNull() {
-			if v.Kind != KindInt {
-				return &ExecError{Code: "42804", Pos: o.offsetExpr.Pos(), Message: "OFFSET must be integer"}
-			}
-			o.offsetCount = v.Int
+		if o.offsetCount, o.boundErr = offsetBound(v); o.boundErr != nil {
+			return nil
 		}
 	}
+	if o.limitExpr != nil {
+		v, err := evalExpr(o.limitExpr, nil, ctx)
+		if err != nil {
+			return err
+		}
+		o.limitCount, o.boundErr = limitBound(v)
+	}
 	return nil
+}
+
+// offsetBound and limitBound are recompute_limits (nodeLimit.c); NULL is no
+// offset and no limit (-1). The errors wait for the first row: a plan that is
+// opened and never read raises none.
+func offsetBound(v Datum) (int64, error) {
+	switch {
+	case v.IsNull():
+		return 0, nil
+	case v.Kind != KindInt:
+		return 0, &ExecError{Code: "42804", Message: "OFFSET must be integer"}
+	case v.Int < 0:
+		return 0, &ExecError{Code: "2201X", Message: "OFFSET must not be negative"}
+	}
+	return v.Int, nil
+}
+
+func limitBound(v Datum) (int64, error) {
+	switch {
+	case v.IsNull():
+		return -1, nil
+	case v.Kind != KindInt:
+		return -1, &ExecError{Code: "42804", Message: "LIMIT must be integer"}
+	case v.Int < 0:
+		return -1, &ExecError{Code: "2201W", Message: "LIMIT must not be negative"}
+	}
+	return v.Int, nil
 }
 
 func (o *limitOp) Schema() optimizer.Schema { return o.child.Schema() }
 func (o *limitOp) Close() error           { return o.child.Close() }
 
 func (o *limitOp) Next() (TupleSlot, error) {
+	if o.boundErr != nil {
+		return nil, o.boundErr
+	}
 	for o.skipped < o.offsetCount {
 		if _, err := o.child.Next(); err != nil {
 			return nil, err
