@@ -377,13 +377,6 @@ func TestJointreePullupDeclineParity(t *testing.T) {
 		// Correlation outside the WHERE only — here the body's own
 		// WHERE is absent; same upstream gate.
 		"uncorrelated-where": `select tag from jtp_o where exists (select 1 from jtp_i where j = 3)`,
-		// GROUP BY body — sublinkBodyIsSimple (simplify_EXISTS_query
-		// equivalent) rejects.
-		"group-by": `select tag from jtp_o where exists (select j from jtp_i where j = k group by j)`,
-		// ORDER BY body — same gate.
-		"order-by": `select tag from jtp_o where exists (select j from jtp_i where j = k order by j)`,
-		// LIMIT body — same gate.
-		"limit": `select tag from jtp_o where exists (select j from jtp_i where j = k limit 1)`,
 		// Derived-table body — sublinkBodyFromIsFlat rejects non-bare
 		// FROM items.
 		"derived": `select tag from jtp_o where exists (select 1 from (select j from jtp_i) d where d.j = k)`,
@@ -424,6 +417,23 @@ func TestJointreePullupDeclineParity(t *testing.T) {
 				t.Errorf("post-hoc route fired %d times, want 1", n)
 			}
 		})
+	}
+}
+
+// TestJointreePullupSimplifiedBody: simplify_EXISTS_query drops what does not
+// decide whether there is a row, and the rest is pulled up.
+func TestJointreePullupSimplifiedBody(t *testing.T) {
+	for _, body := range []string{
+		"select j from jtp_i where j = k group by j",
+		"select j from jtp_i where j = k order by j",
+		"select j from jtp_i where j = k limit 1",
+		"select distinct j + 1 from jtp_i where j = k order by 1 limit 2 - 1",
+	} {
+		delete(sublinkRouteCounts, spineRouteJointree)
+		node := planOnPipeline(t, "select tag from jtp_o where exists ("+body+")", jtpCatalog(t))
+		if findSemiOrAntiJoin(node) == nil || sublinkRouteCounts[spineRouteJointree] != 1 {
+			t.Errorf("%s: not pulled up; tree: %s", body, describePlanTree(node))
+		}
 	}
 }
 
