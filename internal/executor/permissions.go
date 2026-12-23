@@ -160,21 +160,14 @@ func checkLockTable(ctx *Context, tbl *catalog.Table, mode lmgr.Mode) error {
 
 // relPermitted is ExecCheckOneRelPerms.
 func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
-	role := ctx.NonSuperuserRole
-	if p.RoleSet {
-		role = p.Role
-	}
 	im, ok := underlyingInMemory(ctx.Catalog)
-	if role == "" || !ok {
+	if !ok || !p.RoleSet && ctx.NonSuperuserRole == "" {
 		return true
 	}
+	oid := selectPrivilegeCheckRole(ctx, p.RoleSet, p.Role)
 	const letters = "arwd"
 	compute := func() uint64 {
-		oid, known := im.RoleOID(role)
-		switch {
-		case !known:
-			return 0
-		case im.IsSuperuser(oid):
+		if im.IsSuperuser(oid) {
 			return ^uint64(0)
 		}
 		held, obj := uint64(0), relationACLObject(im, p.Table, p.Table.OID)
@@ -189,7 +182,7 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 	if p.Table.OID == 0 {
 		rights = compute()
 	} else {
-		rights = im.Rights(catalog.RightsKey{Role: role, Rel: p.Table.OID, DB: p.Table.DBOid, Owner: p.Table.Owner}, compute)
+		rights = im.Rights(catalog.RightsKey{Role: oid, Rel: p.Table.OID, DB: p.Table.DBOid, Owner: p.Table.OwnerOID()}, compute)
 	}
 	if rights == ^uint64(0) {
 		return true
@@ -198,14 +191,12 @@ func relPermitted(ctx *Context, p *optimizer.RelPermission) bool {
 		return true // a system view, which initdb lets everyone read
 	}
 	var obj aclObject
-	oid, known := uint32(0), false
+	known := false
 	column := func(want []privWant, i int) bool {
 		if !known {
-			if oid, known = im.RoleOID(role); known {
-				obj = relationACLObject(im, p.Table, p.Table.OID)
-			}
+			obj, known = relationACLObject(im, p.Table, p.Table.OID), true
 		}
-		return known && aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table, int16(p.Table.Columns[i].Ordinal+1)), want)
+		return aclAnyHeld(im, oid, columnACLObject(im, obj, p.Table, int16(p.Table.Columns[i].Ordinal+1)), want)
 	}
 	// all of cols, or any column at all if the statement names none
 	columns := func(want []privWant, cols []int, every bool) bool {

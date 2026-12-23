@@ -21,7 +21,7 @@ type ModifyTree struct {
 	List []ModifyMember
 	// CheckRole is ForeignTarget.PrivilegeCheckRole for rows moved to foreign
 	// partitions.
-	CheckRole    string
+	CheckRole    uint32
 	CheckRoleSet bool
 
 	root *catalog.Table

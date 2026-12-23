@@ -103,7 +103,7 @@ func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
 				continue
 			}
 			relations[t.OID] = true
-			owner, _ := c.roleOIDLocked(t.Owner)
+			owner := t.OwnerOID()
 			d := SharedDependency{DB: db, Class: shdepClassPgClass, Obj: t.OID}
 			owned(d, owner)
 			for _, k := range columns[ACLKey{DB: db, OID: t.OID}] {

@@ -2191,10 +2191,13 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// LoginUser/SessionUser seed the session_user()/current_user() identity
 	// from the same StartupMessage "user" value already written into the
 	// session_authorization GUC (server.go, checkAuth caller) so the two
-	// cannot drift. LoginUser is immutable; SessionUser moves with SET/RESET
+	// cannot drift. LoginUser changes only with the name of the role; SessionUser moves with SET/RESET
 	// SESSION AUTHORIZATION. M0134-0009.
 	connTx.LoginUser = loginUser
 	connTx.SessionUser = loginUser
+	if im := s.roleCatalog(); im != nil {
+		connTx.noteRole(im, loginUser)
+	}
 	s.refreshSessionRole(connTx)
 	sess.SchemaUsage = func() func(string) bool {
 		role := connTx.NonSuperuserRole

@@ -459,10 +459,7 @@ func aclOwnerOrBootstrap(owner uint32) uint32 {
 
 func aclRelationTarget(im *catalog.InMemory, tbl *catalog.Table) aclTarget {
 	t := aclTarget{obj: ACLObject{Kind: ACLRelation, OID: tbl.OID},
-		name: tbl.Name, owner: catalog.BootstrapSuperuserOID, allowed: aclRelationLetters, table: tbl}
-	if oid, ok := im.RoleOID(tbl.Owner); ok && tbl.Owner != "" {
-		t.owner = oid
-	}
+		name: tbl.Name, owner: tbl.OwnerOID(), allowed: aclRelationLetters, table: tbl}
 	if tbl.IsSequence {
 		t.allowed = aclSequenceLetters
 	}

@@ -19,7 +19,7 @@ type RelPermission struct {
 	// Role is checked instead of the user who runs the statement if RoleSet
 	// (checkAsUser): the owner of the view that names the relation. A plan is
 	// shared by all sessions, so the running user is known only at execution.
-	Role    string
+	Role    uint32
 	RoleSet bool
 
 	Select, Insert, Update, Delete bool
@@ -172,7 +172,7 @@ func searchPathOf(cat catalog.Catalog) *catalog.SearchPathCatalog {
 type permCollector struct {
 	cat     catalog.Catalog
 	perms   []*RelPermission
-	role    string
+	role    uint32
 	roleSet bool
 	views   int // depth of view expansion
 	depth   int
@@ -568,7 +568,7 @@ func (c *permCollector) asOwnerOf(v *catalog.Table, read func()) {
 	c.depth += 100 // after the query's own
 	c.role, c.roleSet = v.Owner, true
 	if v.SecurityInvokerSet && v.SecurityInvoker {
-		c.role, c.roleSet = "", false
+		c.role, c.roleSet = 0, false
 	}
 	if c.views <= int(maxViewPlanDepth) { // the planner reports the circle
 		read()

@@ -157,6 +157,11 @@ type connTxState struct {
 	// updated only by SET/RESET SESSION AUTHORIZATION — SET ROLE never
 	// touches it. M0134-0009.
 	SessionUser string
+	// roleOIDs are the roles by the names this session took them on under, as of
+	// catalog version rolesVersion: the names are what the fields here and their
+	// snapshots hold, and another session can rename the role (followRenames).
+	roleOIDs     map[string]uint32
+	rolesVersion uint64
 	// LocalRolePriorValue, when non-nil, is the NonSuperuserRole value
 	// captured just before the first SET LOCAL ROLE / SET LOCAL SESSION
 	// AUTHORIZATION within the current explicit transaction. End() restores

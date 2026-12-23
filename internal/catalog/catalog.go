@@ -961,17 +961,9 @@ type Table struct {
 	// 0118-0036 (RELATION_IS_OTHER_TEMP inheritance exclusion).
 	TempOwner string
 
-	// Owner records the table's owning role NAME, as set by
-	// `ALTER TABLE ... OWNER TO role`. Empty means the bootstrap superuser (OID
-	// 10) — goopg's default for every freshly created relation. It drives the
-	// ownership half of the VACUUM/ANALYZE/CLUSTER maintenance-privilege check
-	// (vacuum_is_permitted_to_vacuum): a non-superuser session (SET ROLE) may
-	// only run those commands on a relation it owns (or holds MAINTAIN on),
-	// otherwise the command skips the relation with a WARNING. Stored as the role
-	// name (case-insensitive) to compare against Context.NonSuperuserRole. The
-	// pg_class.relowner OID column is still rendered as the bootstrap superuser
-	// (catalog/dump output unaffected). M0118-0008 (vacuum-conflict / cluster-conflict).
-	Owner string
+	// Owner is the role that owns the relation (pg_class.relowner), 0 the
+	// bootstrap superuser. An index has the owner of its table.
+	Owner uint32
 
 	// Fillfactor stores the table's `WITH (fillfactor=N)` storage parameter
 	// (10–100). Zero means unset (PG's default 100 / no reloptions). pg_class's
@@ -3810,6 +3802,14 @@ type StatisticsObject struct {
 	// TO`. 0 means "unset, defaults to the bootstrap superuser" — see
 	// OwnerOrDefault. DU-002 slice 441.
 	Owner uint32
+}
+
+// OwnerOID is the owner, the bootstrap superuser if none was recorded.
+func (t *Table) OwnerOID() uint32 {
+	if t.Owner == 0 {
+		return BootstrapSuperuserOID
+	}
+	return t.Owner
 }
 
 // OwnerOrDefault returns s.Owner, falling back to the bootstrap superuser OID
@@ -8242,10 +8242,7 @@ func (c *InMemory) PGTablesRowsForDBOid(dbOid uint32) [][]string {
 		if schema == "" {
 			schema = "public"
 		}
-		owner := "postgres"
-		if t.Owner != "" {
-			owner = t.Owner
-		}
+		owner := c.roleTextLocked(t.OwnerOID())
 		out = append(out, []string{schema, t.Name, owner})
 	}
 	return out
@@ -8987,12 +8984,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// relowner: the creating role (heap_create_with_catalog's ownerId =
 		// GetUserId(), so SET ROLE counts) or ALTER ... OWNER TO's target.
 		// M0149-0001h1a26.
-		relOwner := "10"
-		if t.Owner != "" {
-			if oid, ok := c.roleOIDLocked(t.Owner); ok {
-				relOwner = strconv.Itoa(int(oid))
-			}
-		}
+		relOwner := strconv.FormatUint(uint64(t.OwnerOID()), 10)
 		relacl := c.objectACLTextLocked(ObjectACLKey(dbOid, t.OID))
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)),        // 0:  oid
@@ -9254,10 +9246,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		idxFilenode := RelfilenodeForRelkind(idxRelkind, idx.FileOID())
 		// relowner: an index is owned by its table's owner (index_create).
 		idxOwner := "10"
-		if idx.Table != nil && idx.Table.Owner != "" {
-			if oid, ok := c.roleOIDLocked(idx.Table.Owner); ok {
-				idxOwner = strconv.Itoa(int(oid))
-			}
+		if idx.Table != nil {
+			idxOwner = strconv.FormatUint(uint64(idx.Table.OwnerOID()), 10)
 		}
 		out = append(out, []string{
 			strconv.Itoa(int(idx.OID)),  // 0:  oid

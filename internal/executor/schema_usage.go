@@ -21,12 +21,12 @@ func SchemaUsable(cat catalog.Catalog, role string, dbOid uint32, schema string)
 		return true
 	}
 	db := catalog.NamespaceDBOid(dbOid)
-	return im.Rights(catalog.RightsKey{Role: role, Schema: schema, DB: db}, func() uint64 {
+	roleOID, _ := im.RoleOID(role)
+	return im.Rights(catalog.RightsKey{Role: roleOID, Schema: schema, DB: db}, func() uint64 {
 		oid := im.SchemaOID(schema, db)
 		if oid == 0 {
 			return 1
 		}
-		roleOID, _ := im.RoleOID(role)
 		if aclAnyHeld(im, roleOID, schemaACLObject(im, schema, oid, db), []privWant{{letter: 'U'}}) {
 			return 1
 		}

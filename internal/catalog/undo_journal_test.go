@@ -119,9 +119,9 @@ func TestTrackedUndoRestoresOnlyChangedFields(t *testing.T) {
 	tbl.Columns[0].NotNull = true
 	tbl.RowSecurity = true
 	undo := v.TrackedUndo()
-	tbl.Owner = "later"
+	tbl.Owner = 16500
 	undo()
-	if tbl.Columns[0].NotNull || tbl.RowSecurity || tbl.Owner != "later" {
+	if tbl.Columns[0].NotNull || tbl.RowSecurity || tbl.Owner != 16500 {
 		t.Errorf("after undo: %+v", tbl)
 	}
 }

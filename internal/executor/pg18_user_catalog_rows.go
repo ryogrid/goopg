@@ -606,7 +606,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(int64(namespaceOIDForSchema(cat, tbl.Schema, dbOid...))), // relnamespace
 		NewIntDatum(int64(tbl.RowTypeOID)),              // reltype (the relation's rowtype; 0 for a sequence, M0149-0001h1a34)
 		NewIntDatum(int64(tbl.OfTypeOID)),               // reloftype (typed table `OF type`; 0 otherwise, DU-002 slice 374)
-		NewIntDatum(tableOwnerOID(cat, tbl)),            // relowner (M0149-0001h1a26)
+		NewIntDatum(int64(tbl.OwnerOID())),              // relowner (M0149-0001h1a26)
 		NewIntDatum(int64(catalog.TableRelam(tbl, relkind))), // relam (explicit table AM, M0110-0001d; 0 for sequences/views — relcache.c:1841 asserts it)
 		NewIntDatum(relfilenode),                        // relfilenode
 		NewIntDatum(int64(tbl.Tablespace)),              // reltablespace (0 = default; explicit CREATE TABLE ... TABLESPACE otherwise, M0122-0007)
@@ -2133,7 +2133,7 @@ func buildUserPGTypeRowForRelation(cat catalog.Catalog, tbl *catalog.Table, dbOi
 	ct := &catalog.CompositeType{Name: tbl.Name, OID: tbl.RowTypeOID, ArrayOID: tbl.RowTypeOID - 1, RelOID: tbl.OID}
 	row := buildUserPGTypeRowForComposite(ct)
 	row[2] = NewIntDatum(int64(relationTypeNamespaceOID(cat, tbl, dbOid...)))
-	row[3] = NewIntDatum(tableOwnerOID(cat, tbl))
+	row[3] = NewIntDatum(int64(tbl.OwnerOID()))
 	return row
 }
 
@@ -2143,7 +2143,7 @@ func buildUserPGTypeRowForRelationArray(cat catalog.Catalog, tbl *catalog.Table,
 	ct := &catalog.CompositeType{Name: tbl.Name, OID: tbl.RowTypeOID, ArrayOID: tbl.RowTypeOID - 1, RelOID: tbl.OID}
 	row := buildUserPGTypeRowForCompositeArray(ct)
 	row[2] = NewIntDatum(int64(relationTypeNamespaceOID(cat, tbl, dbOid...)))
-	row[3] = NewIntDatum(tableOwnerOID(cat, tbl))
+	row[3] = NewIntDatum(int64(tbl.OwnerOID()))
 	return row
 }
 
@@ -3054,19 +3054,6 @@ func domainTypsubscript(base catalog.Type) int64 {
 	return 0
 }
 
-// tableOwnerOID is pg_class.relowner for tbl: the creating role (SET ROLE
-// counts — heap_create_with_catalog's ownerId = GetUserId()) or ALTER ...
-// OWNER TO's target, the bootstrap superuser when unset. Sibling of the
-// catalog's virtual pg_class row. M0149-0001h1a26.
-func tableOwnerOID(cat catalog.Catalog, tbl *catalog.Table) int64 {
-	if tbl.Owner != "" && cat != nil {
-		if oid, ok := cat.RoleOID(tbl.Owner); ok {
-			return int64(oid)
-		}
-	}
-	return bootstrapSuperuserOID
-}
-
 // catalogRelfilenodeForIndex is relfilenode for an index's pg_class row: 0
 // for a partitioned index (no storage), its file (FileOID) otherwise.
 func catalogRelfilenodeForIndex(idx *catalog.Index) uint32 {
@@ -3078,7 +3065,7 @@ func catalogRelfilenodeForIndex(idx *catalog.Index) uint32 {
 // (index_create). M0149-0001h1a28.
 func indexOwnerOID(cat catalog.Catalog, idx *catalog.Index) int64 {
 	if idx != nil && idx.Table != nil {
-		return tableOwnerOID(cat, idx.Table)
+		return int64(idx.Table.OwnerOID())
 	}
 	return bootstrapSuperuserOID
 }

@@ -326,9 +326,9 @@ func TestDMLRequiresTablePrivilege(t *testing.T) {
 	ctx.NonSuperuserRole = "bob"
 	im.RegisterRole("bob")
 	im.ResetObjectACL(catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
-	tbl.Owner = "bob"
+	tbl.Owner = roleOID(ctx, "bob")
 	assertAllowed(t, deleteStmt(), "DELETE (owner)")
-	tbl.Owner = ""
+	tbl.Owner = 0
 
 	// The bootstrap superuser (no SET ROLE) always passes.
 	ctx.NonSuperuserRole = ""
@@ -385,9 +385,9 @@ func TestSeqScanRequiresSelectPrivilege(t *testing.T) {
 	ctx.NonSuperuserRole = "bob"
 	im.RegisterRole("bob")
 	im.ResetObjectACL(catalog.ObjectACLKey(tbl.DBOid, tbl.OID))
-	tbl.Owner = "bob"
+	tbl.Owner = roleOID(ctx, "bob")
 	assertAllowed(t)
-	tbl.Owner = ""
+	tbl.Owner = 0
 
 	// The bootstrap superuser (no SET ROLE) always passes.
 	ctx.NonSuperuserRole = ""
@@ -438,14 +438,15 @@ func TestScanOperatorsUseViewOwnerPrivilegeOverride(t *testing.T) {
 	im := cat.(*catalog.InMemory)
 	tbl, _ := cat.LookupTable(parser.ObjectName{Name: "items"})
 	im.RegisterRole("bob")
-	tbl.Owner = "bob"
+	im.RegisterRole("carol")
+	tbl.Owner = roleOID(ctx, "bob")
 
 	// The querying session is "alice", who holds no grant on items at all —
 	// direct access would be denied. tagViewOwnerScans has stamped the scan
 	// with "bob" (the view's owner and items' owner), so it must succeed.
 	ctx.NonSuperuserRole = "alice"
 
-	seqOp := &seqScanOp{tbl: tbl, cols: tbl.Columns, privilegeCheckRole: "bob", privilegeCheckRoleSet: true}
+	seqOp := &seqScanOp{tbl: tbl, cols: tbl.Columns, privilegeCheckRole: roleOID(ctx, "bob"), privilegeCheckRoleSet: true}
 	if err := seqOp.Open(ctx); err != nil {
 		t.Fatalf("seqScanOp.Open: expected success via owner override, got %v", err)
 	}
@@ -459,20 +460,20 @@ func TestScanOperatorsUseViewOwnerPrivilegeOverride(t *testing.T) {
 	// owner nor a grantee must be denied regardless of the querying
 	// session's own privileges — proves checkRole REPLACES the querying
 	// role rather than merely supplementing it.
-	idxOpDenied := &indexScanOp{plan: &optimizer.IndexScan{Table: tbl, PrivilegeCheckRole: "carol", PrivilegeCheckRoleSet: true}}
+	idxOpDenied := &indexScanOp{plan: &optimizer.IndexScan{Table: tbl, PrivilegeCheckRole: roleOID(ctx, "carol"), PrivilegeCheckRoleSet: true}}
 	if err := idxOpDenied.openPrep(ctx); err == nil {
 		t.Fatal("indexScanOp.openPrep: expected 42501 for untagged non-owner role, got nil")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "42501" {
 		t.Fatalf("indexScanOp.openPrep: expected 42501, got %#v", err)
 	}
-	ionOpDenied := &indexOnlyScanOp{plan: &optimizer.IndexOnlyScan{Table: tbl, PrivilegeCheckRole: "carol", PrivilegeCheckRoleSet: true}}
+	ionOpDenied := &indexOnlyScanOp{plan: &optimizer.IndexOnlyScan{Table: tbl, PrivilegeCheckRole: roleOID(ctx, "carol"), PrivilegeCheckRoleSet: true}}
 	if err := ionOpDenied.Open(ctx); err == nil {
 		t.Fatal("indexOnlyScanOp.Open: expected 42501 for untagged non-owner role, got nil")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "42501" {
 		t.Fatalf("indexOnlyScanOp.Open: expected 42501, got %#v", err)
 	}
 
-	seqOpDenied := &seqScanOp{tbl: tbl, cols: tbl.Columns, privilegeCheckRole: "carol", privilegeCheckRoleSet: true}
+	seqOpDenied := &seqScanOp{tbl: tbl, cols: tbl.Columns, privilegeCheckRole: roleOID(ctx, "carol"), privilegeCheckRoleSet: true}
 	if err := seqOpDenied.Open(ctx); err == nil {
 		t.Fatal("seqScanOp.Open: expected 42501 for untagged non-owner role, got nil")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "42501" {
@@ -481,7 +482,7 @@ func TestScanOperatorsUseViewOwnerPrivilegeOverride(t *testing.T) {
 
 	// A GRANT to the tagged role (rather than ownership) is honored too.
 	grantOn(im, tbl, "carol", "SELECT")
-	seqOpGranted := &seqScanOp{tbl: tbl, cols: tbl.Columns, privilegeCheckRole: "carol", privilegeCheckRoleSet: true}
+	seqOpGranted := &seqScanOp{tbl: tbl, cols: tbl.Columns, privilegeCheckRole: roleOID(ctx, "carol"), privilegeCheckRoleSet: true}
 	if err := seqOpGranted.Open(ctx); err != nil {
 		t.Fatalf("seqScanOp.Open: expected success via tagged-role grant, got %v", err)
 	}
@@ -499,7 +500,7 @@ func TestSystemCatalogSelectAlwaysPermitted(t *testing.T) {
 	_ = cat
 	ctx.NonSuperuserRole = "alice"
 
-	sysTbl := &catalog.Table{OID: 1259, Name: "pg_class", Owner: "postgres"} // < FirstUserOID (16384)
+	sysTbl := &catalog.Table{OID: 1259, Name: "pg_class"} // < FirstUserOID (16384)
 	if !dmlPrivilegePermitted(ctx, sysTbl, "SELECT") {
 		t.Fatal("expected system catalog SELECT to always be permitted")
 	}

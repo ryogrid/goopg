@@ -163,7 +163,7 @@ func reloadACLColumn(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.
 	for _, raw := range rows {
 		r := raw.(aclRow)
 		if replay && c.name == "pg_class" {
-			cat.SetTableOwnerDuringReplay(r.oid, cat.RoleNameForOID(r.owner))
+			cat.SetTableOwnerDuringReplay(r.oid, r.owner)
 		}
 		if key := catalog.ObjectACLKey(dbOid, r.oid); r.null {
 			cat.ResetObjectACL(key)

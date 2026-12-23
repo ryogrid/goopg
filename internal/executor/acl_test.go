@@ -73,3 +73,16 @@ func TestACLFollowsRoleOID(t *testing.T) {
 		t.Errorf("after OWNER TO: %q, want %q", got, want)
 	}
 }
+
+// ownerName is the owner of tbl, "" for the bootstrap superuser.
+func ownerName(ctx *Context, tbl *catalog.Table) string {
+	if tbl.OwnerOID() == catalog.BootstrapSuperuserOID {
+		return ""
+	}
+	return ctx.Catalog.(*catalog.InMemory).RoleNameForOID(tbl.Owner)
+}
+
+func roleOID(ctx *Context, name string) uint32 {
+	oid, _ := ctx.Catalog.(*catalog.InMemory).RoleOID(name)
+	return oid
+}

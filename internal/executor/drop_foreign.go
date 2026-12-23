@@ -358,8 +358,7 @@ func (d *foreignDDL) dropForeignTableRoot(o *ddlOp, n parser.ObjectName, missing
 	if err := dropWrongRelkind(tbl, "foreign table"); err != nil {
 		return nil, err
 	}
-	owner, _ := d.im.RoleOID(tbl.Owner)
-	if !d.owns(owner) && !d.owns(d.im.SchemaOwnerOID(tbl.Schema, d.dbOid)) {
+	if !d.owns(tbl.OwnerOID()) && !d.owns(d.im.SchemaOwnerOID(tbl.Schema, d.dbOid)) {
 		return nil, insufficientPrivilege("", "must be owner of foreign table %s", tbl.Name)
 	}
 	return d.dropTableObject(o, tbl), nil

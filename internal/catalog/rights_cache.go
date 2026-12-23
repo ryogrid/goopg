@@ -5,8 +5,8 @@ import "sync"
 // RightsKey names a role and an object whose rights are kept: a schema by its
 // name, a relation by its OID with the owner, which changes in place.
 type RightsKey struct {
-	Role, Schema, Owner string
-	DB, Rel             uint32
+	Schema               string
+	Role, DB, Rel, Owner uint32
 }
 
 // rightsCache keeps what a role may do until the next change of the catalog,

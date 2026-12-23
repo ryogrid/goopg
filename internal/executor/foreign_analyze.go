@@ -364,5 +364,5 @@ func convertToParentRows(parent, child *catalog.Table, rows []Row) []Row {
 
 // TableOwnerOID is relowner.
 func TableOwnerOID(ctx *Context, tbl *catalog.Table) uint32 {
-	return uint32(tableOwnerOID(ctx.Catalog, tbl))
+	return tbl.OwnerOID()
 }

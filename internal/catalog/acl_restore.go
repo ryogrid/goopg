@@ -24,17 +24,12 @@ func (c *InMemory) NoteRoleSpelling(name string) {
 
 // SetTableOwnerDuringReplay sets a relation's owner on a running standby, whose
 // catalog refresh leaves relations it already knows as they are. M0146-0161.
-func (c *InMemory) SetTableOwnerDuringReplay(relOID uint32, owner string) {
-	if strings.EqualFold(owner, aclOwnerRole) {
-		owner = ""
-	}
+func (c *InMemory) SetTableOwnerDuringReplay(relOID, owner uint32) {
 	tbl, _, ok := c.LookupTableByOIDAllDBs(relOID)
 	if !ok || relOID < FirstUserOID {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if tbl.Owner != owner {
-		tbl.Owner = owner
-	}
+	tbl.Owner = owner
 }

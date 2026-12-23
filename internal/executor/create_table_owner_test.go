@@ -45,8 +45,8 @@ func TestCreateTableStampsCreatingRoleAsOwner(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the owntbl relation after CREATE TABLE")
 	}
-	if tbl.Owner != "alice" {
-		t.Fatalf("Owner = %q after CREATE TABLE by alice, want %q", tbl.Owner, "alice")
+	if ownerName(ctx, tbl) != "alice" {
+		t.Fatalf("Owner = %q after CREATE TABLE by alice, want %q", ownerName(ctx, tbl), "alice")
 	}
 
 	if err := runDDL(t, ctx, "INSERT INTO owntbl VALUES (1)"); err != nil {
@@ -87,8 +87,8 @@ func TestCreateTableAsStampsCreatingRoleAsOwner(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the ctas_owner relation after CREATE TABLE AS")
 	}
-	if tbl.Owner != "alice" {
-		t.Fatalf("Owner = %q after CREATE TABLE AS by alice, want %q", tbl.Owner, "alice")
+	if ownerName(ctx, tbl) != "alice" {
+		t.Fatalf("Owner = %q after CREATE TABLE AS by alice, want %q", ownerName(ctx, tbl), "alice")
 	}
 
 	if err := runDDL(t, ctx, "INSERT INTO ctas_owner VALUES (3)"); err != nil {
@@ -144,8 +144,8 @@ func TestCreateTableBootstrapSuperuserOwnerEmpty(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the root_tbl relation")
 	}
-	if tbl.Owner != "" {
-		t.Errorf("Owner = %q after CREATE TABLE by bootstrap superuser, want empty sentinel", tbl.Owner)
+	if ownerName(ctx, tbl) != "" {
+		t.Errorf("Owner = %q after CREATE TABLE by bootstrap superuser, want empty sentinel", ownerName(ctx, tbl))
 	}
 
 	if err := runDDL(t, ctx, "CREATE TABLE root_ctas AS SELECT a FROM root_tbl"); err != nil {
@@ -155,8 +155,8 @@ func TestCreateTableBootstrapSuperuserOwnerEmpty(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the root_ctas relation")
 	}
-	if ctasTbl.Owner != "" {
-		t.Errorf("Owner = %q after CREATE TABLE AS by bootstrap superuser, want empty sentinel", ctasTbl.Owner)
+	if ownerName(ctx, ctasTbl) != "" {
+		t.Errorf("Owner = %q after CREATE TABLE AS by bootstrap superuser, want empty sentinel", ownerName(ctx, ctasTbl))
 	}
 }
 
@@ -185,8 +185,8 @@ func TestCreateTablePartitionOfStampsCreatingRoleAsOwner(t *testing.T) {
 	if !ok {
 		t.Fatalf("catalog lost the part_child relation after CREATE TABLE PARTITION OF")
 	}
-	if tbl.Owner != "alice" {
-		t.Fatalf("Owner = %q after CREATE TABLE PARTITION OF by alice, want %q", tbl.Owner, "alice")
+	if ownerName(ctx, tbl) != "alice" {
+		t.Fatalf("Owner = %q after CREATE TABLE PARTITION OF by alice, want %q", ownerName(ctx, tbl), "alice")
 	}
 
 	if err := runDDL(t, ctx, "INSERT INTO part_child VALUES (1)"); err != nil {

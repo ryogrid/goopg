@@ -71,13 +71,7 @@ func missingObjectResult(im *catalog.InMemory, role uint32, privs string, names 
 // relationACLObject is pg_class_aclmask's view of a relation: a sequence
 // carries only rwU; the predefined data roles imply SELECT / write rights.
 func relationACLObject(im *catalog.InMemory, tbl *catalog.Table, relOID uint32) aclObject {
-	owner := catalog.BootstrapSuperuserOID
-	if tbl.Owner != "" {
-		if o, ok := im.RoleOID(tbl.Owner); ok {
-			owner = o
-		}
-	}
-	obj := storedACLObject(im, catalog.ObjectACLKey(tbl.DBOid, relOID), aclObject{owner: owner, defaultOwner: aclRelationLetters,
+	obj := storedACLObject(im, catalog.ObjectACLKey(tbl.DBOid, relOID), aclObject{owner: tbl.OwnerOID(), defaultOwner: aclRelationLetters,
 		implied: map[uint32]string{roleReadAllData: "r", roleWriteAllData: "awd", roleMaintain: "m"}})
 	if tbl.IsSequence {
 		obj.defaultOwner = aclSequenceLetters

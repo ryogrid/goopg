@@ -33,7 +33,7 @@ type FdwSession interface {
 	FdwSetting(name string) (string, bool)
 	// FdwUserOID is the role that accesses a relation: checkAsUser if a view
 	// set one, or else the current user.
-	FdwUserOID(checkAsUser string, set bool) uint32
+	FdwUserOID(checkAsUser uint32, set bool) uint32
 }
 
 // FdwEnv is what planning callbacks can use besides the relation.

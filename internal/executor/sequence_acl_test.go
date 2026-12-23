@@ -44,8 +44,8 @@ func TestNextvalRequiresUsageOrUpdatePrivilege(t *testing.T) {
 	if !ok {
 		t.Fatal("sequence catalog table not found")
 	}
-	if tbl.Owner != "bob" {
-		t.Fatalf("expected sequence owner %q, got %q", "bob", tbl.Owner)
+	if ownerName(ctx, tbl) != "bob" {
+		t.Fatalf("expected sequence owner %q, got %q", "bob", ownerName(ctx, tbl))
 	}
 
 	// Non-owner, no grants: denied.
@@ -307,8 +307,8 @@ func TestSequenceOwnerACLRevokedDeniesOwner(t *testing.T) {
 	if !ok {
 		t.Fatal("sequence catalog table not found")
 	}
-	if tbl.Owner != "bob" {
-		t.Fatalf("expected sequence owner %q, got %q", "bob", tbl.Owner)
+	if ownerName(ctx, tbl) != "bob" {
+		t.Fatalf("expected sequence owner %q, got %q", "bob", ownerName(ctx, tbl))
 	}
 
 	// Before any revoke, the owner passes unconditionally (also primes

@@ -1472,6 +1472,7 @@ identLedStatement:
 				// PG's `GRANT <role> TO PUBLIC`, always rejected by PG itself)
 				// falls back to the pre-existing no-op. M0119-0004-ACLHEAP.
 				ns.RoleMembership = buildRoleMembershipChange(strings.EqualFold(t.Value, "revoke"), toks)
+				ns.Tag += " ROLE"
 			}
 			return ns, nil
 		case "comment":

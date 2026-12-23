@@ -45,10 +45,10 @@ func TestPgClassOwnerAndPartitionedIndexRelkind(t *testing.T) {
 	if !ok {
 		t.Fatal("owner_probe role missing")
 	}
-	if got := tableOwnerOID(ctx.Catalog, &catalog.Table{Owner: "owner_probe"}); got != int64(oid) {
+	if got := (&catalog.Table{Owner: oid}).OwnerOID(); got != oid {
 		t.Errorf("relowner for Owner=owner_probe = %d, want %d", got, oid)
 	}
-	if got := tableOwnerOID(ctx.Catalog, &catalog.Table{}); got != 10 {
+	if got := (&catalog.Table{}).OwnerOID(); got != 10 {
 		t.Errorf("relowner for an unset owner = %d, want 10", got)
 	}
 	if got := catalogIndexRelkindProbe(); got != "i" {

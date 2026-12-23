@@ -1099,20 +1099,6 @@ func (o *ddlOp) checkCommentObjectOwnerOID(ownerOID uint32, kind, name string) e
 	return nil
 }
 
-// checkCommentObjectOwner is checkCommentObjectOwnerOID's sibling for
-// catalog.Table.Owner, which is stored as a role NAME string (empty means
-// "owned by the bootstrap superuser") rather than an OID — see
-// catalog.Table.Owner's doc comment and the CREATE TABLE owner-stamping site
-// (currentDDLOwnerName's counterpart). M0134-0005ai.
-func (o *ddlOp) checkCommentObjectOwner(ownerName, kind, name string) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	ownerOID, _ := im.RoleOID(ownerName)
-	return o.checkCommentObjectOwnerOID(ownerOID, kind, name)
-}
-
 // execCreatePublication / execDropPublication / execCreateSubscription
 // / execDropSubscription drive the *catalog.PubSub registry attached
 // via Context.PubSub. The five virtual catalog views
@@ -5436,16 +5422,8 @@ afterExistsCheck:
 			}
 		}
 	}()
-	// Stamp the creating role as owner (PG: tablecmds.c DefineRelation ->
-	// heap_create_with_catalog(ownerId = GetUserId())), so a non-superuser
-	// role's own CREATE TABLE (including CREATE TEMP TABLE, which shares this
-	// construction point) doesn't get "permission denied" on itself. The
-	// bootstrap superuser leaves Owner at its zero-value sentinel
-	// (catalog.go:611-621) so every existing table's behavior is unchanged.
-	// M0134-0004 S2.
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	// heap_create_with_catalog(ownerId = GetUserId()).
+	tbl.Owner = o.currentDDLOwnerOID()
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
@@ -6850,15 +6828,8 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 	}
-	// Stamp the creating role as owner (PG: tablecmds.c DefineRelation ->
-	// heap_create_with_catalog(ownerId = GetUserId())), so a non-superuser
-	// role's own CREATE TABLE ... AS SELECT doesn't get "permission denied"
-	// on itself. The bootstrap superuser leaves Owner at its zero-value
-	// sentinel (catalog.go:611-621) so every existing table's behavior is
-	// unchanged. M0134-0004 S2.
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	// heap_create_with_catalog(ownerId = GetUserId()).
+	tbl.Owner = o.currentDDLOwnerOID()
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
@@ -7057,15 +7028,8 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	} else if terr := o.touchHeapMainForkFile(tbl); terr != nil {
 		return terr
 	}
-	// Stamp the creating role as owner (PG: tablecmds.c DefineRelation ->
-	// heap_create_with_catalog(ownerId = GetUserId())), so a non-superuser
-	// role's own CREATE TABLE ... PARTITION OF doesn't get "permission
-	// denied" on itself. The bootstrap superuser leaves Owner at its
-	// zero-value sentinel (catalog.go:611-621) so every existing table's
-	// behavior is unchanged. M0134-0004 S2 round 2.
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	// heap_create_with_catalog(ownerId = GetUserId()).
+	tbl.Owner = o.currentDDLOwnerOID()
 	if err := o.placeTableInTablespace(tbl, tablespaceOID); err != nil {
 		return err
 	}
@@ -7963,7 +7927,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		// PostgreSQL, not a replacing CREATE OR REPLACE) rather than
 		// re-stamping the replacing role's identity.
 		if replaced == nil {
-			vt.Owner = o.ctx.ActingRole()
+			vt.Owner = o.currentDDLOwnerOID()
 		}
 		vt.ViewDef = s.RawDef
 		// A temporary view — declared TEMP, or implicitly temporary over a
@@ -10569,13 +10533,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			return err
 		}
-		// The parser sentinel "current_user" covers SESSION_USER and
-		// CURRENT_ROLE too.
-		owner := s.OwnerTo
-		if strings.EqualFold(owner, "current_user") {
-			owner = o.ctx.ActingRole()
-		} else if _, found := o.ctx.Catalog.RoleOID(owner); !found {
-			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", owner)}
+		owner, err := o.resolveNewOwnerOID(s.OwnerTo, s.Pos())
+		if err != nil {
+			return err
 		}
 		return o.changeTableOwner(tbl, owner)
 	}
@@ -11240,7 +11200,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 			if d, err := o.foreignDDL(); err != nil {
 				return err
-			} else if !d.owns(uint32(tableOwnerOID(o.ctx.Catalog, childTbl))) {
+			} else if !d.owns(uint32(int64(childTbl.OwnerOID()))) {
 				return insufficientPrivilege("", "must be owner of %s %s", kind, childTbl.Name)
 			}
 			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && im.IsPartitionChild(childTbl.OID) {
@@ -17670,13 +17630,13 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	// counts, truncate_check_perms). This runs BEFORE any lock is acquired so
 	// an unprivileged TRUNCATE fails immediately instead of waiting for a
 	// conflicting lock — matching PostgreSQL's pre-lock ACL check.
-	if role := o.ctx.NonSuperuserRole; role != "" {
+	if o.ctx.NonSuperuserRole != "" {
 		for _, name := range s.Names {
 			tbl, ok := o.lookupTableWithSearch(name)
 			if !ok {
 				continue
 			}
-			if !dmlPrivilegePermittedAs(o.ctx, tbl, "TRUNCATE", role) {
+			if !dmlPrivilegePermitted(o.ctx, tbl, "TRUNCATE") {
 				kind := "table"
 				if tbl.ForeignServerName != "" {
 					kind = "foreign table"
@@ -21927,7 +21887,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	// a 'p' and a 'u' row for the same relation, and a PG standby resolved
 	// the name to the 'p' one and tried to read the unlogged sequence's
 	// missing main fork during recovery (M0149-0077e).
-	if err := o.createSeqCatalogTable(seqObjName, name, s.Temporary, s.Unlogged, o.ctx.ActingRole()); err != nil {
+	if err := o.createSeqCatalogTable(seqObjName, name, s.Temporary, s.Unlogged, o.currentDDLOwnerOID()); err != nil {
 		return err
 	}
 	// Restart persistence: WAL-log the full sequence definition (no-op for
@@ -21944,7 +21904,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 // schema-qualified; SequenceRowData resolves both). Shared by the explicit
 // CREATE SEQUENCE path and the implicit IDENTITY-column registration so an
 // identity sequence is discoverable by pg_dump. M0110-0001 (DU-002 slice 120).
-func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool, owner string) error {
+func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool, owner uint32) error {
 	CreateSequenceCatalogRelation(o.ctx.Catalog, seqObjName, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	// B1.3b: the sequence's pg_class row is the reload's ONLY source of its
 	// name/schema (the retired kind-65 carried them before). Write it like
@@ -21959,18 +21919,7 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		if unlogged {
 			seqTbl.Unlogged = true
 		}
-		// Stamp the creating role as owner, mirroring CREATE TABLE's owner
-		// stamp (tablecmds.c DefineRelation -> heap_create_with_catalog
-		// ownerId = GetUserId(), see the CREATE TABLE call site above) — a
-		// non-superuser role's CREATE SEQUENCE otherwise leaves Owner at the
-		// zero-value sentinel (= bootstrap superuser), which made the new
-		// nextval/currval/setval/lastval ACL checks (M0134-0069 bucket 5)
-		// deny the creating role immediate, ungranted use of its own
-		// sequence — a pre-existing gap this brief's ACL enforcement
-		// exposed rather than one it introduced.
-		if owner != "" {
-			seqTbl.Owner = owner
-		}
+		seqTbl.Owner = owner
 		// get_user_default_acl(OBJECT_SEQUENCE, ...) — ALTER DEFAULT
 		// PRIVILEGES ... ON SEQUENCES. M0149-0001h1a7.
 		if err := applyRelationDefaultACL(o.ctx, seqTbl); err != nil {
@@ -22133,10 +22082,10 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		// RangeVarCallbackOwnsRelation shared with ALTER TABLE →
 		// object_ownercheck → aclcheck_error). Reuses the COMMENT-path owner
 		// checker (checkCommentObjectOwner), the only "must be owner of"
-		// idiom already landed for goopg's Table.Owner string field — no ALTER
+		// idiom already landed for goopg's Table.Owner field — no ALTER
 		// TABLE owner-check idiom exists yet to mirror instead (grepped,
 		// M0134-0069 bucket 5).
-		if err := o.checkCommentObjectOwner(tbl.Owner, "sequence", tbl.Name); err != nil {
+		if err := o.checkCommentObjectOwnerOID(tbl.OwnerOID(), "sequence", tbl.Name); err != nil {
 			if ee, ok := err.(*ExecError); ok {
 				ee.Pos = s.Pos()
 			}
@@ -22340,9 +22289,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	}
 	tbl.IsMatView = true
 	tbl.IsPopulated = !s.WithNoData
-	if role := o.ctx.ActingRole(); role != "" {
-		tbl.Owner = role
-	}
+	tbl.Owner = o.currentDDLOwnerOID()
 	if temp {
 		tbl.Temp, tbl.TempOwner = true, sessionTempOwner(o.ctx)
 		o.adoptTempStorage(tbl)
@@ -22447,9 +22394,9 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
 	}
 	// The query runs as the owner (RefreshMatViewByOid).
-	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && tbl.Owner != "" {
-		if oid, ok := im.RoleOID(tbl.Owner); ok {
-			defer enterRole(o.ctx, im, oid, tbl.Owner)()
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		if name, ok := im.RoleNameAtOID(tbl.OwnerOID()); ok {
+			defer enterRole(o.ctx, im, tbl.OwnerOID(), name)()
 		}
 	}
 	var selectPlan optimizer.Node
@@ -25804,7 +25751,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// BEFORE pg_description is touched. Superusers bypass. goopg's
 		// COMMENT ON otherwise performs no ownership check for any object kind
 		// (out of scope here — M0134-0005ai; see deferral candidate in report).
-		if err := o.checkCommentObjectOwner(tbl.Owner, "relation", tbl.Name); err != nil {
+		if err := o.checkCommentObjectOwnerOID(tbl.OwnerOID(), "relation", tbl.Name); err != nil {
 			return err
 		}
 		im.SetComment(oidPgConstraint, constrOID, 0, s.Description, commentDBOid(o.ctx))
@@ -28758,28 +28705,19 @@ func (o *ddlOp) recordAddColumnUndo(tbl *catalog.Table) {
 	})
 }
 
-// changeTableOwner is ATExecChangeOwner: it sets tbl's owner ("" is the
-// bootstrap superuser) and rewrites its pg_class row, then does the same for
-// the sequences its columns own (change_owner_recurse_to_sequences). Both are
-// undone when the transaction or savepoint rolls back. M0146-0162.
-func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
-	if strings.EqualFold(owner, "postgres") {
-		owner = ""
-	}
-	if strings.EqualFold(tbl.Owner, owner) {
+// changeTableOwner is ATExecChangeOwner: it sets tbl's owner and rewrites its
+// pg_class row, then does the same for the sequences its columns own
+// (change_owner_recurse_to_sequences). Both are undone when the transaction or
+// savepoint rolls back. M0146-0162.
+func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner uint32) error {
+	from := tbl.OwnerOID()
+	if from == owner {
 		return nil
 	}
-	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
-		old := tbl.Owner
-		sess.RecordSavepointUndo(func() { tbl.Owner = old })
-	}
+	old := tbl.Owner
+	o.ctx.OnRollback(func() { tbl.Owner = old })
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		from := aclRelationTarget(im, tbl).owner
-		to, known := im.RoleOID(cmp.Or(owner, "postgres"))
-		if !known {
-			return undefinedObject("role \"%s\" does not exist", owner)
-		}
-		if err := changeACLOwner(o.ctx, im, catalog.ObjectACLKey(tbl.DBOid, tbl.OID), from, to); err != nil {
+		if err := changeACLOwner(o.ctx, im, catalog.ObjectACLKey(tbl.DBOid, tbl.OID), from, owner); err != nil {
 			return err
 		}
 	}
