@@ -693,6 +693,7 @@ type filterOp struct {
 	// filterBatchSize child rows before emitting the first, which moves that
 	// position past the row being emitted.
 	noReadAhead bool
+	opened      bool
 	// predExprs / predIdx are pred compiled once into an exprTreeSlab, the
 	// form the slab path's OpFilter evaluates (filterOpNext). nextPerRow
 	// runs it through evalFastExpr instead of re-walking pred with the
@@ -716,7 +717,7 @@ func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 }
 
 func (o *filterOp) Open(ctx *Context) error {
-	o.ctx = ctx
+	o.ctx, o.opened = ctx, true
 	o.batchEnabled = !o.noReadAhead && batchFilterEligible(o.pred)
 	o.batchRows = o.batchRows[:0]
 	o.batchLeft = o.batchLeft[:0]
@@ -737,6 +738,7 @@ func (o *filterOp) Open(ctx *Context) error {
 }
 func (o *filterOp) Schema() optimizer.Schema  { return o.child.Schema() }
 func (o *filterOp) Close() error {
+	o.opened = false
 	o.batchRows = o.batchRows[:0]
 	o.batchLeft = o.batchLeft[:0]
 	o.batchRight = o.batchRight[:0]
