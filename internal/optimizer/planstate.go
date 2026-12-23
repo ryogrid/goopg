@@ -96,6 +96,9 @@ type inheritedLock struct {
 	strength LockStrength
 	parsed   parser.LockStrength // the same in the clause
 	wait     parser.LockWaitPolicy
+	// filtered says that the level outside has a WHERE clause, which PostgreSQL
+	// may use to reduce the outer joins of this one.
+	filtered bool
 	// marked says that the level outside locks the local relations itself, as it
 	// does for a join in parentheses.
 	marked bool
@@ -107,6 +110,7 @@ type inheritedLock struct {
 type lockScope struct {
 	inherited inheritedLock
 	clauses   []*parser.LockingClause
+	filtered  bool // the level has a WHERE clause
 }
 
 // on is the strongest lock on the relation called name.
@@ -123,6 +127,7 @@ func (l lockScope) passTo(name string) inheritedLock {
 			best = inheritedLock{strength: s, parsed: lc.Strength, wait: lc.WaitPolicy}
 		}
 	}
+	best.filtered = l.filtered || l.inherited.filtered
 	return best
 }
 

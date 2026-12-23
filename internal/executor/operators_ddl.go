@@ -7793,7 +7793,8 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			// Ignore feature-not-supported (0A000) and circular-view (42P10)
 			// errors — PostgreSQL allows circular/forward-referencing views;
 			// they only error when accessed, not when defined.
-			if pe.Code != "0A000" && pe.Code != "42P10" {
+			// A locking clause over rows that cannot be locked is refused here too.
+			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && len(s.Query.Locking) > 0 {
 				return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Pos: pe.Pos}
 			}
 		} else {
@@ -11685,6 +11686,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				// Phase 2: finalize the detach.
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints, mirroring PG's
@@ -11718,6 +11720,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			} else {
 				// Plain DETACH / DETACH FINALIZE: single-phase. FINALIZE also
 				// completes a partition left in the incomplete-detach state by a
@@ -11746,6 +11751,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 					return werr
 				}
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints — twin of the
@@ -11778,6 +11784,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			}
 
 		case parser.AlterTableRenameTable:
@@ -15560,13 +15569,29 @@ func (o *ddlOp) validateFKConstraintExistingRows(fkOwnerTbl *catalog.Table, fk c
 		return err
 	}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
+		for _, child := range foreignKeyPartitions(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
 			if err := o.validateFKConstraintExistingRowsRel(fkOwnerTbl, child, fk); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// keepForeignKeys gives a detached partition the foreign keys that it had from
+// its parents as its own.
+func (o *ddlOp) keepForeignKeys(tbl *catalog.Table, fks []catalog.ForeignKey) error {
+	if len(fks) == 0 {
+		return nil
+	}
+	before := tbl.ForeignKeys
+	recordCatalogUndo(o.ctx, func() { tbl.ForeignKeys = before })
+	tbl.ForeignKeys = slices.Clip(before)
+	for _, fk := range fks {
+		fk.OID = o.allocConstraintOID(fk.Name)
+		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
+	}
+	return o.syncConstraintCatalogRow(tbl)
 }
 
 // validateFKConstraintExistingRowsRel scans every live row of exactly
@@ -19017,9 +19042,10 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 					}
 				}
 			}
-		case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
-			// OK if they have RETURNING — we don't check that here
 		default:
+			if returningStmt(last) {
+				break
+			}
 			return &ExecError{
 				Code:    "42P13",
 				Pos:     s.Pos(),
@@ -19031,6 +19057,22 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	}
 
 	return nil
+}
+
+// returningStmt reports a change with RETURNING, which can end an SQL function
+// (check_sql_stmt_retval).
+func returningStmt(stmt parser.Stmt) bool {
+	switch s := stmt.(type) {
+	case *parser.InsertStmt:
+		return len(s.Returning) > 0
+	case *parser.UpdateStmt:
+		return len(s.Returning) > 0
+	case *parser.DeleteStmt:
+		return len(s.Returning) > 0
+	case *parser.MergeStmt:
+		return len(s.Returning) > 0
+	}
+	return false
 }
 
 // checkSQLFuncReturnTypeBasic does lightweight return-type checking for

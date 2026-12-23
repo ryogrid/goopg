@@ -693,6 +693,33 @@ func (lm *LockManager) Holders(t LockTag) map[BackendID]Mask {
 	return out
 }
 
+// Blockers returns the backends that keep b from getting mode m on t: those that
+// hold a conflicting mode, and those that wait for one before b, or before a
+// request that b has yet to make.
+func (lm *LockManager) Blockers(b BackendID, t LockTag, m Mode) []BackendID {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	st := lm.states[t]
+	if st == nil {
+		return nil
+	}
+	var out []BackendID
+	for h, held := range st.holders {
+		if h != b && ConflictsWith(m, held) {
+			out = append(out, h)
+		}
+	}
+	for _, w := range st.waiters {
+		if w.Backend == b {
+			break
+		}
+		if ConflictsWith(m, bit(w.Mode)) {
+			out = append(out, w.Backend)
+		}
+	}
+	return out
+}
+
 // Waiters returns a snapshot of the FIFO waiter queue for `t`. Used
 // by tests and the upcoming wait-for-graph deadlock detector.
 func (lm *LockManager) Waiters(t LockTag) []Waiter {

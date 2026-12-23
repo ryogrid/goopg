@@ -7405,6 +7405,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return txt
 	}
 	if txt, ok := lockedOutput(n, reg, qualify); ok {
+		if so, isSetOp := n.(*optimizer.SetOp); isSetOp && setOpRendersAsAppend(so) {
+			return nil
+		}
 		return txt
 	}
 	if txt, ok := placedOutput(n, reg, qualify); ok {

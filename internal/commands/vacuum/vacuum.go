@@ -71,6 +71,10 @@ type VacuumOptions struct {
 	// Truncate drops trailing all-empty blocks after the scan
 	// (vacuum_truncate GUC / reloption / statement param).
 	Truncate bool
+	// LockForTruncate tries to lock the relation against all others
+	// (ConditionalLockRelation with AccessExclusiveLock). Without it nothing is
+	// truncated: a row that another session puts into the tail would be lost.
+	LockForTruncate func() (TruncateLock, bool)
 	// FailsafeAge, when > 0 and the horizon's XID age reaches it, disables
 	// skipping AND cost delays for this pass (upstream failsafe,
 	// vacuumlazy.c:793–800 analog; GUC vacuum_failsafe_age).
@@ -423,25 +427,108 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 
 	// Tail truncation (vacuum_truncate): drop trailing never-populated /
 	// fully-empty blocks. WAL-first emission + invalidation + smgr shrink are
-	// encapsulated in the pool helper; a missing hook (test harnesses) makes
-	// this a no-op rather than an unsafe truncate.
-	if opts.Truncate {
-		keep := lastNonEmpty + 1
-		if keep < nBlocks && shouldAttemptTruncation(nBlocks, keep) {
-			if err := pool.TruncateRelationTail(rel, keep); err == nil {
-				// smgrtruncate truncates the FSM with the heap
-				// (FreeSpaceMapPrepareTruncateRel): a free-space entry
-				// left for a removed block sends the next insert past EOF.
-				opts.FSM.TruncateRel(rel, keep)
-				// Same for the visibility map (visibilitymap_prepare_truncate):
-				// a stale all-visible bit past the new end would over-report
-				// relallvisible and hand a re-extended page visibility it
-				// never earned.
-				opts.VM.TruncateRel(rel, keep)
-			}
+	// encapsulated in the pool helper.
+	if keep := lastNonEmpty + 1; opts.Truncate && opts.LockForTruncate != nil && keep < nBlocks && shouldAttemptTruncation(nBlocks, keep) {
+		if err := truncateHeap(pool, rel, nBlocks, keep, opts); err != nil {
+			return stats, err
 		}
 	}
 	return stats, nil
+}
+
+// TruncateLock is an AccessExclusiveLock on the relation.
+type TruncateLock struct {
+	Release func()
+	// Wanted reports whether somebody waits for a lock on the relation.
+	Wanted func() bool
+}
+
+// vacuumlazy.c's VACUUM_TRUNCATE_LOCK_CHECK_INTERVAL, _WAIT_INTERVAL and
+// _TIMEOUT.
+const (
+	truncateLockCheckInterval = 20 * time.Millisecond
+	truncateLockWaitInterval  = 50 * time.Millisecond
+	truncateLockTimeout       = 5 * time.Second
+)
+
+// truncateHeap is lazy_truncate_heap: it removes the pages from nonempty on that
+// are still empty once nobody else uses the relation, which had nBlocks when the
+// scan began. If the lock is not to be had, the pages stay.
+func truncateHeap(pool *storage.Pool, rel storage.RelFileNode, nBlocks, nonempty storage.BlockNumber, opts VacuumOptions) error {
+	for {
+		var lock TruncateLock
+		for start := time.Now(); ; time.Sleep(truncateLockWaitInterval) {
+			var ok bool
+			if lock, ok = opts.LockForTruncate(); ok {
+				break
+			}
+			if time.Since(start) > truncateLockTimeout {
+				return nil
+			}
+		}
+		again, err := func() (bool, error) {
+			defer lock.Release()
+			// Pages that were added since then are not empty.
+			if n, err := pool.NBlocks(rel); err != nil || n != nBlocks {
+				return false, err
+			}
+			keep, wanted, err := countNondeletablePages(pool, rel, nBlocks, nonempty, lock)
+			if err != nil || keep >= nBlocks {
+				return false, err
+			}
+			if err := pool.TruncateRelationTail(rel, keep); err != nil {
+				return false, err
+			}
+			// smgrtruncate truncates the FSM with the heap
+			// (FreeSpaceMapPrepareTruncateRel): a free-space entry
+			// left for a removed block sends the next insert past EOF.
+			opts.FSM.TruncateRel(rel, keep)
+			// Same for the visibility map (visibilitymap_prepare_truncate):
+			// a stale all-visible bit past the new end would over-report
+			// relallvisible and hand a re-extended page visibility it
+			// never earned.
+			opts.VM.TruncateRel(rel, keep)
+			nBlocks = keep
+			return wanted && keep > nonempty, nil
+		}()
+		if err != nil || !again {
+			return err
+		}
+	}
+}
+
+// countNondeletablePages is count_nondeletable_pages: it looks again, from the
+// end, whether the pages are empty, since others could write to them until the
+// lock was taken. It stops early if somebody else wants a lock.
+func countNondeletablePages(pool *storage.Pool, rel storage.RelFileNode, nBlocks, nonempty storage.BlockNumber, lock TruncateLock) (keep storage.BlockNumber, wanted bool, err error) {
+	checked := time.Now()
+	for blk := nBlocks; blk > nonempty; {
+		if blk%32 == 0 && time.Since(checked) >= truncateLockCheckInterval {
+			if lock.Wanted() {
+				return blk, true, nil
+			}
+			checked = time.Now()
+		}
+		blk--
+		s, err := pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
+		if err != nil {
+			return nBlocks, false, err
+		}
+		s.RLock()
+		used := 0
+		if !storage.IsNew(s.Page()) {
+			used, err = storage.PageUsedLinePointerCount(s.Page())
+		}
+		s.RUnlock()
+		pool.Unpin(s)
+		if err != nil {
+			return nBlocks, false, err
+		}
+		if used > 0 {
+			return blk + 1, false, nil
+		}
+	}
+	return nonempty, false, nil
 }
 
 // relTruncateMinimum and relTruncateFraction are vacuumlazy.c's

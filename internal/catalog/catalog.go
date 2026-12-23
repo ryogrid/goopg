@@ -26615,7 +26615,14 @@ type SearchPathCatalog struct {
 	// ParamTyper is an optimizer.ParamTyper while the types of undeclared
 	// parameters are being found, else nil.
 	ParamTyper any
+	// ColumnParams is an analyzer.ColumnParams for a statement that can name its
+	// parameters, else nil.
+	ColumnParams any
 }
+
+// ColumnParameters returns ColumnParams; the analyzer finds it by walking the
+// catalog wrappers.
+func (c *SearchPathCatalog) ColumnParameters() any { return c.ColumnParams }
 
 // ParameterTyper returns ParamTyper; the planner finds it by walking the
 // catalog wrappers.

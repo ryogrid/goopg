@@ -30,7 +30,8 @@ SELECT id FROM few ORDER BY generate_series(1,2), generate_series(1,3), id;
 SELECT id FROM few UNION SELECT 1 ORDER BY generate_series(1,2);
 SELECT id FROM few ORDER BY id, generate_series(1,2) FETCH FIRST 1 ROW WITH TIES;
 CREATE VIEW vv AS SELECT id FROM few ORDER BY id, generate_series(1,2); SELECT * FROM vv; SELECT count(*) FROM vv;
-INSERT INTO cc SELECT id+10 FROM few ORDER BY id, generate_series(1,2); SELECT count(*) FROM cc;
+CREATE TABLE fewer (id int);
+INSERT INTO fewer SELECT id+10 FROM few ORDER BY id, generate_series(1,2); SELECT count(*) FROM fewer;
 SELECT id IN (SELECT id FROM few ORDER BY generate_series(1,2)) FROM few;
 SELECT ARRAY(SELECT id FROM few ORDER BY id, generate_series(1,2));
 PREPARE p(int) AS SELECT id FROM few ORDER BY id, generate_series(1,$1); EXECUTE p(2); 
@@ -46,4 +47,4 @@ SELECT id FROM few ORDER BY generate_series(1,(row_number() OVER (ORDER BY id)):
 SELECT DISTINCT generate_series(1,2), row_number() OVER () FROM few ORDER BY 1,2;
 SELECT id, generate_series(1,2) FROM few FOR UPDATE;
 DROP VIEW vv;
-DROP TABLE few, cc;
+DROP TABLE few, fewer;

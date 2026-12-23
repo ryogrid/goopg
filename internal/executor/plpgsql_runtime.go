@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,15 +46,6 @@ func wrapSQLFunctionContext(err error, funcName string, stmtNum int) error {
 	return &ExecError{Code: "XX000", Message: err.Error(), Context: ctx}
 }
 
-// rewriteSQLNamedParams replaces named parameter references in a SQL function
-// body with positional $n references. This supports SQL functions that reference
-// their arguments by name (e.g. "select value + seed" → "select $1 + $2").
-// namedParamREs caches the per-argument-name regexp rewriteSQLNamedParams
-// needs. review/260831 ES-7: it used to call regexp.MustCompile once per
-// argument on EVERY routine invocation, so a three-argument PL/pgSQL function
-// paid three compilations per call. The key set is the set of argument
-// identifiers appearing in the database's routines, so it is bounded by the
-// schema, not by traffic.
 // plpgsqlBlockCache maps a routine BODY to its parsed PL/pgSQL block.
 //
 // review/260831 ES-9: the body was re-parsed on every call and every trigger
@@ -75,120 +65,6 @@ func parsePLpgSQLBody(body string) (*plpgsql.Block, error) {
 	}
 	plpgsqlBlockCache.Store(body, blk)
 	return blk, nil
-}
-
-var namedParamREs sync.Map // string -> *regexp.Regexp
-
-func namedParamRE(name string) *regexp.Regexp {
-	if v, ok := namedParamREs.Load(name); ok {
-		return v.(*regexp.Regexp)
-	}
-	// Match either a string literal (to skip) OR the parameter name as a
-	// whole word. String literals come first in the alternation so they're
-	// consumed without replacement.
-	re := regexp.MustCompile(`'(?:[^'\\]|\\.)*'|(?i)\b` + regexp.QuoteMeta(name) + `\b`)
-	namedParamREs.Store(name, re)
-	return re
-}
-
-func rewriteSQLNamedParams(body string, argNames []string) string {
-	return rewriteSQLNamedParamsFor(body, "", argNames)
-}
-
-// rewriteSQLNamedParamsFor is rewriteSQLNamedParams for the body of function
-// funcName, which also accepts PG's `funcname.param` qualification
-// (sql_fn_post_column_ref: a two- or three-part name whose first part is the
-// function's name and whose second part is a parameter).
-func rewriteSQLNamedParamsFor(body, funcName string, argNames []string) string {
-	for i, name := range argNames {
-		if name == "" {
-			continue
-		}
-		re := namedParamRE(name)
-		pos := i + 1 // 1-based
-		var b strings.Builder
-		last := 0
-		for _, loc := range re.FindAllStringIndex(body, -1) {
-			m := body[loc[0]:loc[1]]
-			start := loc[0]
-			if m[0] != '\'' && funcName != "" {
-				if q, ok := funcQualifierStart(body, loc[0], funcName); ok && q >= last {
-					start = q // `funcname.param`: drop the qualifier
-				}
-			}
-			b.WriteString(body[last:start])
-			last = loc[1]
-			switch {
-			case m[0] == '\'':
-				b.WriteString(m) // leave string literals unchanged
-			case start == loc[0] && precededByDot(body, loc[0]):
-				// `x.name` is the second part of a qualified column
-				// reference, not the parameter (PG's
-				// sql_fn_post_column_ref binds a parameter only as the
-				// FIRST name, or second after the function's own name —
-				// handled above).
-				b.WriteString(m)
-			case followedByDot(body, loc[1]):
-				// `name.field`: a field of a composite parameter. `$1.field`
-				// is not valid syntax, so emit `($1).field` (PG's
-				// sql_fn_post_column_ref resolves the two-part name to a
-				// FieldSelect over the Param). M0148-0001j4 item (3).
-				fmt.Fprintf(&b, "($%d)", pos)
-			default:
-				fmt.Fprintf(&b, "$%d", pos)
-			}
-		}
-		b.WriteString(body[last:])
-		body = b.String()
-	}
-	return body
-}
-
-// funcQualifierStart reports where a `funcName.` qualifier directly before
-// the identifier at i begins, when there is one and it is itself the first
-// part of the name (not preceded by another `.`).
-func funcQualifierStart(s string, i int, funcName string) (int, bool) {
-	j := i
-	for j > 0 && (s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\n' || s[j-1] == '\r') {
-		j--
-	}
-	if j == 0 || s[j-1] != '.' {
-		return 0, false
-	}
-	j--
-	for j > 0 && (s[j-1] == ' ' || s[j-1] == '\t' || s[j-1] == '\n' || s[j-1] == '\r') {
-		j--
-	}
-	end := j
-	for j > 0 && isIdentByte(s[j-1]) {
-		j--
-	}
-	if j == end || !strings.EqualFold(s[j:end], funcName) {
-		return 0, false
-	}
-	if j > 0 && (isIdentByte(s[j-1]) || precededByDot(s, j)) {
-		return 0, false
-	}
-	return j, true
-}
-
-// precededByDot reports whether the identifier starting at i is directly
-// preceded by `.` (spaces allowed), i.e. it is a qualified name's later part.
-func precededByDot(s string, i int) bool {
-	for i > 0 && (s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r') {
-		i--
-	}
-	return i > 0 && s[i-1] == '.'
-}
-
-// followedByDot reports whether the identifier ending at j is directly
-// followed by `.` and then an identifier or `*` (not `..`, nor a number).
-func followedByDot(s string, j int) bool {
-	if j >= len(s) || s[j] != '.' || j+1 >= len(s) {
-		return false
-	}
-	c := s[j+1]
-	return c == '*' || c == '"' || c == '_' || (c|0x20 >= 'a' && c|0x20 <= 'z')
 }
 
 // plpgsqlFrame is the local variable frame for one routine call.
@@ -1002,11 +878,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
 	inTypes, inNames := routineInputParams(r)
-	body := r.Body
-	if len(inNames) > 0 {
-		body = rewriteSQLNamedParamsFor(body, r.Name, inNames)
-	}
-	stmts, err := parser.Parse(body)
+	stmts, err := parser.Parse(r.Body)
 	if err != nil {
 		return Datum{}, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("invalid SQL body for function %s: %v", r.QualifiedName(), err)}
 	}
@@ -1061,7 +933,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// postquel_getnext calls CommandCounterIncrement for each
 			// command of a volatile function).
 			routineCommandCounterIncrement(child, r)
-			node, err := planNested(child, stmt)
+			node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
 			if err != nil {
 				return Datum{}, wrapSQLFunctionContext(err, r.Name, si+1)
 			}
@@ -1100,7 +972,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile function).
 		routineCommandCounterIncrement(child, r)
-		node, err := planNested(child, stmt)
+		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
 		if err != nil {
 			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1142,25 +1014,18 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			if len(row) > 0 {
 				out = row[0].MaterializeArena()
 			}
-			// Several output parameters or the columns of a composite result
-			// type make the result a record of the final row's columns
-			// (M0146-0165).
-			if routineOutParamCount(r) > 1 || makesRecord(ctx, r, op.Schema()) {
-				out = NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row))
-			} else if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(row) > 1 {
-				out = NewStringDatum(rowToCompositeText(ctx, cols, row))
+			if sqlResultIsRecord(child, r, op.Schema()) {
+				text, err := sqlResultRecord(ctx, child, r, op.Schema(), row)
+				if err != nil {
+					return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
+				}
+				out = NewStringDatum(text)
 			}
-			// The first row is the result. Only a data-modifying statement runs
-			// to its end (postquel_getnext).
-			if _, ok := stmt.(*parser.SelectStmt); !ok {
-				for {
-					_, err := op.Next()
-					if err == EOF {
-						break
-					}
-					if err != nil {
-						return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
-					}
+			// The first row is the result. A change goes on to its end, a SELECT
+			// stops here (lazyEval in fmgr_sql).
+			for nextErr == nil && changesRows(stmt) {
+				if _, nextErr = op.Next(); nextErr != nil && nextErr != EOF {
+					return Datum{}, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
 				}
 			}
 		}
@@ -1187,6 +1052,51 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	return NullDatum, nil
 }
 
+// sqlResultIsRecord reports that the columns of the last statement of an SQL
+// function together are its result: it has several output parameters, or returns
+// a composite type and the statement no value of that type (check_sql_stmt_retval).
+func sqlResultIsRecord(ctx *Context, r *catalog.Routine, sch optimizer.Schema) bool {
+	if routineOutParamCount(r) > 1 || makesRecord(ctx, r, sch) {
+		return true
+	}
+	if r.ReturnType.IsArray {
+		return false
+	}
+	n := 0
+	if fields, ok := compositeCastTarget(ctx, r.ReturnType.Name); ok {
+		n = len(fields)
+	} else if tbl, ok := ctxPlanCatalog(ctx).LookupTable(parser.ObjectName{Name: strings.ToLower(r.ReturnType.Name)}); ok {
+		n = len(tbl.Columns)
+	}
+	if n == 0 || len(sch) != n {
+		return false
+	}
+	return n > 1 || !strings.EqualFold(sch[0].Type.Name, r.ReturnType.Name)
+}
+
+// sqlResultRecord is the text of a row for which sqlResultIsRecord holds.
+func sqlResultRecord(ctx, child *Context, r *catalog.Routine, sch optimizer.Schema, row Row) (string, error) {
+	if routineOutParamCount(r) <= 1 {
+		if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(cols) == len(row) {
+			if err := checkDomainConstraintsForRow(ctx, cols, row); err != nil {
+				return "", err
+			}
+			return rowToCompositeText(ctx, cols, row), nil
+		}
+	}
+	return recordOf(ctx, schemaTypes(sch), row), nil
+}
+
+// changesRows reports INSERT, UPDATE, DELETE and MERGE, and a SELECT that has one
+// of them in its WITH clause.
+func changesRows(stmt parser.Stmt) bool {
+	s, ok := stmt.(*parser.SelectStmt)
+	if !ok {
+		return true
+	}
+	return s.With != nil && slices.ContainsFunc(s.With.CTEs, func(c *parser.CommonTableExpr) bool { return c.DMLBody != nil })
+}
+
 // executeSQLProcedure runs a SQL-language PROCEDURE body.
 // Unlike executeSQLRoutine (functions), procedures may have multiple statements
 // and do not return a scalar value. Named parameters are rewritten to $1, $2 etc.
@@ -1207,11 +1117,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		return nil, cerr
 	}
 	defer restore()
-	body := r.Body
-	if len(r.ArgNames) > 0 {
-		body = rewriteSQLNamedParamsFor(body, r.Name, r.ArgNames)
-	}
-	stmts, err := parser.Parse(body)
+	stmts, err := parser.Parse(r.Body)
 	if err != nil {
 		return nil, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("invalid SQL body for procedure %s: %v", r.QualifiedName(), err)}
 	}
@@ -1249,7 +1155,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile procedure).
 		routineCommandCounterIncrement(child, r)
-		node, err := planNested(child, stmt)
+		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, r.ArgNames))
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1306,11 +1212,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		return nil, cerr
 	}
 	defer restore()
-	body := r.Body
-	if len(inNames) > 0 {
-		body = rewriteSQLNamedParamsFor(body, r.Name, inNames)
-	}
-	stmts, err := parser.Parse(body)
+	stmts, err := parser.Parse(r.Body)
 	if err != nil {
 		return nil, &ExecError{Code: "42601", Pos: pos, Message: fmt.Sprintf("invalid SQL body for function %s: %v", r.QualifiedName(), err)}
 	}
@@ -1327,7 +1229,6 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		*child = *ctx
 		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 	}
-	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
 	for i, arg := range args {
@@ -1345,7 +1246,8 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	// Execute all statements except the last as side effects; collect rows from last.
 	for i, stmt := range stmts {
 		stmtNum := i + 1
-		node, err := planNested(child, stmt)
+		routineCommandCounterIncrement(child, r)
+		node, err := planNested(child, bindSQLFuncParams(child, stmt, r.Name, inNames))
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1380,21 +1282,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		defer op.Close()
 		var out []Datum
 		retType := normalizeCatalogType(r.ReturnType)
-		// A SETOF <composite-table-type> function's body yields one row per
-		// output tuple with N columns (N = the composite's arity), not a
-		// single pre-packed composite Datum — e.g. `RETURNS SETOF rngfunc2`
-		// with a body of `SELECT * FROM rngfunc2 ...` produces 2-column
-		// rows. Serialize each such row into composite text notation so the
-		// caller (userSrfScanOp.Next, decomposeCompositeText) can decompose
-		// it back into individual columns, matching the OUT-parameter /
-		// non-SETOF composite convention elsewhere in this file
-		// (rowToCompositeText). Before this fix only row[0] was kept,
-		// silently dropping every column past the first. M0134-0059.
-		nOut := routineOutParamCount(r)
-		var compositeCols []catalog.Column
-		if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(cols) > 0 {
-			compositeCols = cols
-		}
+		record := sqlResultIsRecord(child, r, op.Schema())
 		for {
 			slot, nextErr := op.Next()
 			if nextErr == EOF {
@@ -1418,22 +1306,17 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 					}
 					return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 				}
-				if _, ok := stmt.(*parser.SelectStmt); ok && !r.ReturnsSet {
+				if !r.ReturnsSet && !changesRows(stmt) {
 					break // the first row is the result
 				}
 				continue
 			}
-			if compositeCols != nil && len(row) > 1 {
-				if err := checkDomainConstraintsForRow(ctx, compositeCols, row); err != nil {
+			if record {
+				text, err := sqlResultRecord(ctx, child, r, op.Schema(), row)
+				if err != nil {
 					return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 				}
-				out = append(out, NewStringDatum(rowToCompositeText(ctx, compositeCols, row)))
-				continue
-			}
-			// Several output parameters (OUT, INOUT or RETURNS TABLE columns):
-			// each row is a record of them (M0146-0165).
-			if nOut > 1 || makesRecord(ctx, r, op.Schema()) {
-				out = append(out, NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row)))
+				out = append(out, NewStringDatum(text))
 				continue
 			}
 			coerced, err := coerceDatumToType(ctx, row[0].MaterializeArena(), retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
@@ -1867,6 +1750,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		idx, ok := frame.lookup(s.Target)
 		if !ok {
+			if frame.trig != nil && (strings.HasPrefix(s.Target, "_old_") || strings.HasPrefix(s.Target, "_new_")) {
+				return Datum{}, flowNone, &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", s.Target[1:4], s.Target[5:])}
+			}
 			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.Target)}
 		}
 		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx)
@@ -3358,7 +3244,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				idx, ok := frame.lookup(varKey)
 				if !ok {
 					return nil, &ExecError{Code: "42703", Pos: x.Pos(),
-						Message: fmt.Sprintf("column %q not found in trigger %s record", x.Column, which)}
+						Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", which, x.Column)}
 				}
 				return &optimizer.ColumnRef{Index: idx, Name: varKey, Type: frame.types[idx]}, nil
 			}
@@ -3904,7 +3790,8 @@ func isIntervalTypeName(name string) bool {
 
 // injectTriggerVars adds OLD/NEW column values as mangled frame variables
 // "_old_<colname>" / "_new_<colname>" so lowerPLpgSQLExpr can resolve
-// OLD.col / NEW.col references. M0096-0012.
+// OLD.col / NEW.col references. The fields of a row that the event does not have
+// are NULL (plpgsql_exec_trigger). M0096-0012.
 func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	enums := ctx.enumColumns(trig.Cols)
 	applyEnumColumns(trig.OldRow, enums)
@@ -3912,19 +3799,18 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 	for i, col := range trig.Cols {
 		colKey := strings.ToLower(col.Name)
 		typ := normalizeCatalogType(col.Type)
-		if trig.OldRow != nil {
-			val := NullDatum
-			if i < len(trig.OldRow) {
-				val = trig.OldRow[i]
-			}
-			_ = frame.add("_old_"+colKey, typ, val)
+		if col.Dropped {
+			continue
 		}
-		if trig.NewRow != nil {
+		for _, rec := range []struct {
+			prefix string
+			row    Row
+		}{{"_old_", trig.OldRow}, {"_new_", trig.NewRow}} {
 			val := NullDatum
-			if i < len(trig.NewRow) {
-				val = trig.NewRow[i]
+			if i < len(rec.row) {
+				val = rec.row[i]
 			}
-			_ = frame.add("_new_"+colKey, typ, val)
+			_ = frame.add(rec.prefix+colKey, typ, val)
 		}
 	}
 	// Inject TG_* string variables.
@@ -4223,19 +4109,21 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx, cat catalog.Catalog
 		} else {
 			row = trig.NewRow
 		}
-		if row == nil {
-			continue
+		literal := func(i int) string {
+			val := NullDatum
+			if i < len(row) {
+				val = row[i]
+			}
+			return typedSQLLiteral(val, trig.Cols[i].Type, cat)
 		}
 		// Replace "OLD.*" / "NEW.*" with "val1, val2, ..."
 		star := strings.ToUpper(which) + ".*"
 		if strings.Contains(strings.ToUpper(sql), star) {
-			vals := make([]string, len(trig.Cols))
-			for i := range trig.Cols {
-				val := NullDatum
-				if i < len(row) {
-					val = row[i]
+			var vals []string
+			for i, col := range trig.Cols {
+				if !col.Dropped {
+					vals = append(vals, literal(i))
 				}
-				vals[i] = typedSQLLiteral(val, trig.Cols[i].Type, cat)
 			}
 			replacement := strings.Join(vals, ", ")
 			sql = replaceRecordRef(sql, star, replacement)
@@ -4243,14 +4131,10 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx, cat catalog.Catalog
 		// Replace "OLD.colname" / "NEW.colname" with literal values.
 		for i, col := range trig.Cols {
 			ref := strings.ToUpper(which) + "." + strings.ToUpper(col.Name)
-			if !strings.Contains(strings.ToUpper(sql), ref) {
+			if col.Dropped || !strings.Contains(strings.ToUpper(sql), ref) {
 				continue
 			}
-			val := NullDatum
-			if i < len(row) {
-				val = row[i]
-			}
-			sql = replaceRecordRef(sql, ref, typedSQLLiteral(val, col.Type, cat))
+			sql = replaceRecordRef(sql, ref, literal(i))
 		}
 	}
 	return sql
@@ -4261,30 +4145,80 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx, cat catalog.Catalog
 // identifier character, and, unless ref ends in '*', not followed by one.
 // A bare substring match replaced NEW.id inside NEW.id2 and left "2"
 // behind (018_wal_optimize's ins_trig). M0149-0006.
+//
+// Strings and quoted names are no references: a value that was put in for
+// another one can look like one.
 func replaceRecordRef(sql, ref, replacement string) string {
 	isIdent := func(b byte) bool {
 		return b == '_' || b == '$' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
 	}
-	upperRef := strings.ToUpper(ref)
 	var out strings.Builder
-	i := 0
-	for {
-		j := strings.Index(strings.ToUpper(sql[i:]), upperRef)
-		if j < 0 {
-			out.WriteString(sql[i:])
-			return out.String()
+	for i := 0; i < len(sql); {
+		if end := quotedEnd(sql, i); end > i {
+			out.WriteString(sql[i:end])
+			i = end
+			continue
 		}
-		start, end := i+j, i+j+len(ref)
-		before := start > 0 && isIdent(sql[start-1])
-		after := !strings.HasSuffix(ref, "*") && end < len(sql) && isIdent(sql[end])
-		out.WriteString(sql[i:start])
-		if before || after {
-			out.WriteString(sql[start:end])
-		} else {
+		end := i + len(ref)
+		if end <= len(sql) && strings.EqualFold(sql[i:end], ref) && (i == 0 || !isIdent(sql[i-1])) &&
+			(strings.HasSuffix(ref, "*") || end == len(sql) || !isIdent(sql[end])) {
 			out.WriteString(replacement)
+			i = end
+			continue
 		}
-		i = end
+		out.WriteByte(sql[i])
+		i++
 	}
+	return out.String()
+}
+
+// quotedEnd is the end of the string or quoted name that begins at sql[i], or i.
+func quotedEnd(sql string, i int) int {
+	switch q := sql[i]; q {
+	case '\'', '"':
+		escapes := q == '\'' && i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i == 1 || !isIdentContByte(sql[i-2]))
+		for j := i + 1; j < len(sql); j++ {
+			if escapes && sql[j] == '\\' {
+				j++
+			} else if sql[j] == q {
+				if j+1 < len(sql) && sql[j+1] == q {
+					j++
+					continue
+				}
+				return j + 1
+			}
+		}
+		return len(sql)
+	case '$':
+		if i > 0 && isIdentContByte(sql[i-1]) {
+			return i
+		}
+		j := i + 1
+		for j < len(sql) && isIdentContByte(sql[j]) && sql[j] != '$' && !(j == i+1 && sql[j] >= '0' && sql[j] <= '9') {
+			j++
+		}
+		if j >= len(sql) || sql[j] != '$' {
+			return i
+		}
+		tag := sql[i : j+1]
+		if k := strings.Index(sql[j+1:], tag); k >= 0 {
+			return j + 1 + k + len(tag)
+		}
+		return len(sql)
+	}
+	return i
+}
+
+// nullLiteral is a NULL of type t, if the type has a plain name.
+func nullLiteral(t catalog.Type) string {
+	if t.Name == "" || t.Name == "char" || t.Name == "record" || t.Name == "unknown" ||
+		strings.ContainsFunc(t.Name, func(r rune) bool { return r != '_' && (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
+		return "NULL"
+	}
+	if t.IsArray {
+		return "NULL::" + t.Name + "[]"
+	}
+	return "NULL::" + t.Name
 }
 
 // datumToSQLLiteral formats a Datum as a SQL literal string suitable for

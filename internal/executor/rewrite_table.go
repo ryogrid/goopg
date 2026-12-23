@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
@@ -53,6 +54,32 @@ func (c *Context) lockForRewrite(tbl *catalog.Table) error {
 // rewrite takes its lock first and then waits for the gate.
 func RelationLockedExclusively(dbOid, relid uint32) bool {
 	return relationLockedByOther(dbOid, relid, 0)
+}
+
+// vacuumIdentity is a lock identity that no session gets: they count from 1. The
+// VACUUM gate keeps two of its users apart.
+const vacuumIdentity = lmgr.BackendID(math.MaxUint32)
+
+// TruncateLocker is VacuumOptions.LockForTruncate for the relation, with the lock
+// identity self, or, if that is 0, as autovacuum has none, with vacuumIdentity.
+// Nothing locks a system catalog that it reads, so their pages stay.
+func TruncateLocker(dbOid, relid uint32, self lmgr.BackendID) func() (vacuum.TruncateLock, bool) {
+	if relid < firstNormalObjectOID {
+		return nil
+	}
+	if self == 0 {
+		self = vacuumIdentity
+	}
+	tag := lmgr.LockTag{DB: dbOid, Rel: relid}
+	return func() (vacuum.TruncateLock, bool) {
+		if tableLockMgr.TryAcquire(self, tag, lmgr.AccessExclusiveLock) != nil {
+			return vacuum.TruncateLock{}, false
+		}
+		return vacuum.TruncateLock{
+			Release: func() { tableLockMgr.Release(self, tag, lmgr.AccessExclusiveLock) },
+			Wanted:  func() bool { return len(tableLockMgr.Waiters(tag)) > 0 },
+		}, true
+	}
 }
 
 func relationLockedByOther(dbOid, relid uint32, self lmgr.BackendID) bool {

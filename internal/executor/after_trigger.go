@@ -71,6 +71,8 @@ type afterTriggerQuery struct {
 	// foreign key queries share as long as nothing else runs between them.
 	firing bool
 	riSnap *transam.Snapshot
+	// parentFKs has the answers of parentForeignKeys.
+	parentFKs map[*catalog.Table][]catalog.ForeignKey
 }
 
 func stmtKey(tbl *catalog.Table, event string) stmtTriggerKey {
