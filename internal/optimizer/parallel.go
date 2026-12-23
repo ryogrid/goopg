@@ -574,7 +574,7 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// funnels ~5.9 M rows through the Gather into ONE leader-side
 		// aggregate to produce four groups, and measurement shows that serial
 		// tail pinning the query at ~7.1 s no matter how many workers run.
-		if agg, isAgg := cur.(*Aggregate); isAgg && aggregateSplitIsSafe(agg) &&
+		if agg, isAgg := cur.(*Aggregate); isAgg && aggregateSplitIsSafe(agg) && aggregateExprsParallelSafe(agg, nil) &&
 			drivingScan(agg.Child) != nil && !subtreeHasParallelRestrictedQual(agg.Child) {
 			// The gate has to run HERE, not after the walk. Refusing must let
 			// the loop fall through terminatesPartial(*Aggregate) and place
@@ -2792,8 +2792,22 @@ func partialSubtreeExprsParallelSafe(n Node) bool {
 	return safe
 }
 
-// subtreeHasParallelRestrictedQual reports whether a qual inside n — a
-// Filter, a join's residual, an index nested loop's residual — is not
+// aggregateExprsParallelSafe is make_grouping_rel's test for what the workers of
+// a partial aggregation evaluate.
+func aggregateExprsParallelSafe(agg *Aggregate, cat catalog.Catalog) bool {
+	if !exprListParallelSafe(cat, agg.GroupExprs) {
+		return false
+	}
+	for _, a := range agg.Aggs {
+		if !exprsParallelSafe(cat, a.Arg, a.Arg2, a.Filter) || !exprListParallelSafe(cat, a.ExtraArgs) {
+			return false
+		}
+	}
+	return true
+}
+
+// subtreeHasParallelRestrictedQual reports whether a qual or a target list inside
+// n — a Filter, a join's residual, an index nested loop's residual — is not
 // parallel-safe: a correlated SubPlan (PARAM_EXEC args, so
 // subplan->parallel_safe is false), a PARAM_EXEC Param, a restricted
 // function (M0146-0130). PG never builds a partial path for a rel holding
@@ -2817,6 +2831,11 @@ func subtreeHasParallelRestrictedQual(n Node) bool {
 			pred = x.Predicate
 		case *NestedLoopIndexJoin:
 			pred = x.Predicate
+		case *Project:
+			if !exprListParallelSafe(nil, x.Targets) {
+				restricted = true
+				return
+			}
 		}
 		if pred != nil && !isParallelSafeExpr(pred, nil) {
 			restricted = true
