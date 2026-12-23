@@ -189,6 +189,29 @@ Check with `\d inv` that `NOT NULL`, `CHECK`, `GENERATED` and `IDENTITY` are the
 missing constraints with `ALTER TABLE`, and drop and add a generated or identity
 column again.
 
+## Defaults that were not stored
+
+The older version could not store some defaults and said nothing: those with
+`IN`, `= ANY`, `ILIKE`, `SIMILAR TO`, `^`, `->`, `extract()`, an array element or an
+interval of several units, and functions in a schema whose name needs quotes.
+They worked until the restart; after it, new rows **got NULL**. The functions are
+found again. For the others the text is lost, and an INSERT that needs one now fails:
+
+```
+WARN default of a column cannot be read; an INSERT that needs it fails until it is set again with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT relation=public.inv column=kind err="..."
+ERROR:  the default of column "kind" of table public.inv cannot be read
+```
+
+Set each default again and look for the rows without a value:
+
+```sql
+ALTER TABLE inv ALTER kind SET DEFAULT ('a' IN ('a', 'b'));
+SELECT count(*) FROM inv WHERE kind IS NULL;
+```
+
+A default with a cast lost its length: `'abcdef'::varchar(3)` in a `text` column
+became `'abcdef'`. `\d inv` shows the defaults; compare those with a cast.
+
 ## Sequences of serial and identity columns
 
 Outside the schema `public` the definition of such a sequence was not stored. It
