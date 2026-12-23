@@ -1328,8 +1328,8 @@ func datumEquals(a, b Datum) bool {
 	if a.IsNull() || b.IsNull() {
 		return false
 	}
-	a.Flags &^= flagNegativeZero
-	b.Flags &^= flagNegativeZero
+	a.Flags &^= flagNegativeZero | flagFloatExp
+	b.Flags &^= flagNegativeZero | flagFloatExp
 	return a.Format() == b.Format()
 }
 

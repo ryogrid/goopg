@@ -306,7 +306,7 @@ func arrayKeyElemRenderer(name string, st array.OutputStyle) func(Datum) (string
 		}
 	case isFloat8Type(name):
 		return func(d Datum) (string, error) {
-			f, perr := strconv.ParseFloat(d.StringValue(), 64)
+			f, perr := strconv.ParseFloat(d.Format(), 64)
 			if perr != nil {
 				return "", fmt.Errorf("btree: array element float key: %w", perr)
 			}

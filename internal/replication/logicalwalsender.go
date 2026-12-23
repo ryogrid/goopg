@@ -1149,6 +1149,9 @@ type livePublicationFilter struct {
 	gen    uint64
 	loaded bool
 	cur    *publicationFilter
+	// lsn is the end of the change to be decided; cur holds for the changes in
+	// (after, until].
+	lsn, after, until uint64
 	// cat evaluates the publications' row filters (M0149-0059c).
 	cat catalog.Catalog
 }
@@ -1168,12 +1171,21 @@ func newLivePublicationFilter(ps *catalog.PubSub, names []string, dbOid ...uint3
 	return &livePublicationFilter{ps: ps, names: names, dbOid: dbOid}
 }
 
-// load (re)builds the filter when it has not been loaded yet or the
-// registry generation moved.
+// SetPosition implements xlog.PositionedFilter.
+func (f *livePublicationFilter) SetPosition(lsn uint64) (changed bool) {
+	f.lsn = lsn
+	was := f.cur
+	return f.load() != was && was != nil
+}
+
+// load (re)builds the filter when it has not been loaded yet, the registry
+// generation moved, or the change is outside the positions it is valid for.
 func (f *livePublicationFilter) load() *publicationFilter {
-	if g := f.ps.PublicationGeneration(); !f.loaded || g != f.gen {
+	if g := f.ps.PublicationGeneration(); !f.loaded || g != f.gen || f.lsn != 0 && (f.lsn <= f.after || f.lsn > f.until) {
 		f.gen, f.loaded = g, true
-		f.cur = buildPublicationFilterMissing(f.ps, f.names, func(name string) {
+		var ps *catalog.PubSub
+		ps, f.after, f.until = f.ps.PublicationsAt(f.lsn)
+		f.cur = buildPublicationFilterMissing(ps, f.names, func(name string) {
 			slog.Warn(fmt.Sprintf("skipped loading publication \"%s\"", name),
 				"detail", "The publication does not exist at this point in the WAL.",
 				"hint", "Create the publication if it does not exist.")

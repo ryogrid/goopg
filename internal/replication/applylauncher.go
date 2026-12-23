@@ -489,6 +489,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 		setting = cfg.SettingFor(sub)
 	}
 	apply.SetSettingFunc(setting)
+	apply.SetFlushTracking(true)
 	apply.SetContext(ctx)
 
 	slotName := sub.SlotName
@@ -586,6 +587,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 		Apply:           apply,
 
 		StatusIntervalFunc: statusIntervalOf(setting),
+		FlushPollFunc:      walWriterDelayOf(setting),
 	})
 	defer apply.SafeRollback()
 	return rec.Run(ctx)

@@ -35,6 +35,20 @@ func (c *statusClock) due() bool {
 	return true
 }
 
+// walWriterDelayOf reads wal_writer_delay.
+func walWriterDelayOf(setting func(name string) (string, bool)) func() time.Duration {
+	return func() time.Duration {
+		if setting != nil {
+			if v, ok := setting("wal_writer_delay"); ok {
+				if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+					return time.Duration(n) * time.Millisecond
+				}
+			}
+		}
+		return 200 * time.Millisecond
+	}
+}
+
 // statusIntervalOf reads wal_receiver_status_interval.
 func statusIntervalOf(setting func(name string) (string, bool)) func() time.Duration {
 	if setting == nil {
