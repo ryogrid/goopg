@@ -1440,7 +1440,7 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
-	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil {
+	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
 		saved := st.lock
 		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil}
 		if st.passGroup != nil {
@@ -3636,9 +3636,15 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 				rebaseExprRefsSeen(kp.Right, merged, seen)
 			}
 			if v.Type == JoinTypeSemi || v.Type == JoinTypeAnti {
+				if carry {
+					v.marks = marksOf(v.Type, v.Right)
+				}
 				return lm
 			}
 			if v.Type.IsRightSemiAnti() {
+				if carry {
+					v.marks = marksOf(v.Type, v.Left)
+				}
 				return rm
 			}
 			return merged
@@ -3660,7 +3666,10 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 				}
 			}
 			if v.Type == JoinTypeSemi || v.Type == JoinTypeAnti {
-				v.schema = v.Outer.Output()
+				if carry {
+					v.marks = marksOf(v.Type, v.Inner)
+				}
+				v.schema = withInnerMarks(v.Outer, v.Inner, v.marks)
 				return om
 			}
 			return merged
@@ -4089,7 +4098,7 @@ func surfaceRowMarkCtid(n Node, ctidName string, ctidType catalog.Type) int {
 			v.schema = appendSchema(v.Left.Output(), v.Right.Output())
 		}
 	case *NestedLoopIndexJoin:
-		v.schema = v.Outer.Output()
+		v.schema = withInnerMarks(v.Outer, v.Inner, v.marks)
 		if v.Type != JoinTypeSemi && v.Type != JoinTypeAnti {
 			v.schema = appendSchema(v.Outer.Output(), v.Inner.Output())
 		}

@@ -105,6 +105,9 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 			r.RowMarks[rt] = lock
 		}
 	}
+	if jointype == JoinSemi && j.Inner.CopiesRows() {
+		return nil // semijoin_target_ok: EXISTS returns nothing of the inner side
+	}
 	shippable := func(e optimizer.Expr) []rexpr.Node {
 		nodes, reason := scope.ResolveQual(e)
 		if reason != "" || slices.ContainsFunc(nodes, func(n rexpr.Node) bool { return !IsForeignExpr(p.cat, r, n) }) {

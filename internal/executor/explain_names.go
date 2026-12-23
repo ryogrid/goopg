@@ -1150,7 +1150,7 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 func joinOutputSide(j optimizer.Node, jt optimizer.JoinType, left, right optimizer.Node, idx int) (optimizer.Node, int) {
 	switch jt {
 	case optimizer.JoinTypeSemi, optimizer.JoinTypeAnti:
-		if left != nil && len(j.Output()) == len(left.Output()) && idx < len(left.Output()) {
+		if left != nil && idx < len(left.Output()) {
 			return left, idx
 		}
 		return nil, -1

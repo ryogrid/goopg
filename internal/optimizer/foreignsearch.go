@@ -661,7 +661,7 @@ func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
 	}
 	need.resolvePulled(ctx.pulledDerived)
-	if st := planStateOf(ctx.cat); st != nil && len(st.lock.clauses) > 0 {
+	if st := planStateOf(ctx.cat); st != nil && (len(st.lock.clauses) > 0 || st.lock.marks) {
 		need.rowCopies = true
 	}
 	return need
