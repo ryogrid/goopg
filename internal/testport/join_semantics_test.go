@@ -83,8 +83,8 @@ var joinSemanticsQueries = []struct {
 	{"2.1", true, "SELECT 1 FROM t2 r1 LEFT JOIN t3 r2 ON r1.a < ANY (SELECT 1 FROM t1 r6 JOIN t3 r7 ON true WHERE r7.a=r2.e)"},
 
 	// References below nodes that walkExprTree did not visit.
-	{"2.2", true, "SELECT 1 FROM t1 r1 WHERE EXISTS (SELECT 1 FROM t4 r5 LEFT JOIN t4 r6 ON r5.a=r6.f WHERE r6.f=r1.b AND 1 IS DISTINCT FROM r1.a)"},
-	{"2.2", true, "SELECT 1 FROM t3 r1 JOIN t1 r5 ON true WHERE (SELECT 1 FROM t3 r7 WHERE 1=r1.e ORDER BY 1 LIMIT 1) IS DISTINCT FROM r5.b"},
+	{"2.2", false, "SELECT 1 FROM t1 r1 WHERE EXISTS (SELECT 1 FROM t4 r5 LEFT JOIN t4 r6 ON r5.a=r6.f WHERE r6.f=r1.b AND 1 IS DISTINCT FROM r1.a)"},
+	{"2.2", false, "SELECT 1 FROM t3 r1 JOIN t1 r5 ON true WHERE (SELECT 1 FROM t3 r7 WHERE 1=r1.e ORDER BY 1 LIMIT 1) IS DISTINCT FROM r5.b"},
 	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE (r2.a=r1.a) IS NOT TRUE) FROM t1 r1"},
 	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE (r1.a::text COLLATE \"C\")='1') FROM t1 r1"},
 	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE r2.a IN (r1.a, r1.b)) FROM t1 r1"},

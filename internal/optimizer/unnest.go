@@ -687,9 +687,8 @@ func walkExprTreeDeep(e Expr, planDepth int, visit func(Expr, int)) {
 	})
 }
 
-// deepVisitSublinkChildren descends into the parts of a sublink node
-// the shallow walkers skip: host-scope expression children at the same
-// depth, and the inner Plan at depth+1.
+// deepVisitSublinkChildren descends into the part of a sublink node the
+// shallow walkers skip, the inner Plan, at depth+1.
 func deepVisitSublinkChildren(e Expr, planDepth int, visit func(Expr, int)) {
 	switch x := e.(type) {
 	case *SubqueryExpr:
@@ -697,14 +696,6 @@ func deepVisitSublinkChildren(e Expr, planDepth int, visit func(Expr, int)) {
 	case *ExistsExpr:
 		walkPlanExprsDeep(x.Plan, planDepth+1, visit)
 	case *InExpr:
-		// Operand and List evaluate in the host scope; walkExprTree
-		// treats the whole InExpr as a leaf, so without this descent an
-		// OuterColumnRef hiding inside the operand is invisible to
-		// every analysis built on the shallow walkers.
-		walkExprTreeDeep(x.Operand, planDepth, visit)
-		for _, le := range x.List {
-			walkExprTreeDeep(le, planDepth, visit)
-		}
 		if x.Plan != nil {
 			walkPlanExprsDeep(x.Plan, planDepth+1, visit)
 		}
@@ -1124,51 +1115,25 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 	}
 }
 
-// walkExprTree visits every expression node in a tree, calling
-// visit for each. Named walkExprTree to avoid collision with
-// the parser-level walkExpr in planner.go.
+// walkExprTree visits e and every expression below it that is evaluated in the
+// same scope; the plan of a sublink is not entered. The children come from
+// exprChildSlots, so a new kind of expression needs no second list here.
 func walkExprTree(e Expr, visit func(Expr)) {
 	if e == nil {
 		return
 	}
 	visit(e)
-	switch x := e.(type) {
-	case *BinaryOp:
-		walkExprTree(x.Left, visit)
-		walkExprTree(x.Right, visit)
-	case *UnaryOp:
-		walkExprTree(x.Operand, visit)
-	case *CastExpr:
-		walkExprTree(x.Operand, visit)
-	case *FuncCall:
-		for _, a := range x.Args {
-			walkExprTree(a, visit)
-		}
-	case *CaseExpr:
-		walkExprTree(x.Operand, visit)
-		for _, w := range x.Whens {
-			walkExprTree(w.When, visit)
-			walkExprTree(w.Then, visit)
-		}
-		walkExprTree(x.Else, visit)
-	case *ExtractExpr:
-		walkExprTree(x.Source, visit)
-	case *IsNullExpr:
-		// IS [NOT] NULL wraps a single operand (plan.go IsNullExpr,
-		// mirroring parser.IsNullExpr). Without this arm the walker
-		// visited the IsNullExpr node but never descended into the
-		// *ColumnRef under Operand, so ExprContainsColumnRef reported
-		// false for `col IS NOT NULL` and CREATE INDEX const-folded a
-		// column predicate onto a nil slot (aggregates regress ERROR).
-		walkExprTree(x.Operand, visit)
-	case *RowExpr:
-		for _, elem := range x.Elems {
-			walkExprTree(elem, visit)
-		}
-	case *MultiAssignSubqElem:
+	if x, ok := e.(*MultiAssignSubqElem); ok {
 		// Visit the shared row node so planHasOuterRef can detect
 		// the inner plan's outer references.
 		visit(x.Row)
+		return
+	}
+	slots, _ := exprChildSlots(e)
+	for _, s := range slots {
+		if s.kind == slotSameScope && *s.expr != nil {
+			walkExprTree(*s.expr, visit)
+		}
 	}
 }
 

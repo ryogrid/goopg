@@ -117,7 +117,7 @@ query. Counting them *without* lowering makes things worse (11 and 14 `out of ra
 missing. A correlated sublink below them counts as uncorrelated and becomes an InitPlan, or its parameter is never set.
 Change: build it on `exprChildSlots` (`exprwalk.go`), which knows all kinds and fails for an unknown one, and drop the
 second visit of the operand in `deepVisitSublinkChildren` (:693). Trial: the classes `depth=0` and `$-1` disappear.
-Risk: callers that relied on not seeing a kind; read the callers that rewrite.
+**Done.** All callers were read. Those that rewrite (`rebaseLateralRefs`, `renumberPulledBlock`, `stripSublinkBodies`, `rewriteExistsToAnyQual`, `fillJoinHashKeys`) do nothing on a second visit; the others only look for something.
 
 ### 2.3 ANY and ALL ignore NULL elements
 
