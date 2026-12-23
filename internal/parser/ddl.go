@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // parseTSObjectNameLoose parses a possibly schema-qualified `[schema.]name`
@@ -4394,6 +4396,9 @@ func joinGeneratedExprTokens(toks []Token) string {
 	renderTok := func(t Token) string {
 		if t.Kind == TokenStringLit {
 			return "'" + strings.ReplaceAll(t.Value, "'", "''") + "'"
+		}
+		if t.Kind == TokenQuotedIdent {
+			return sqlkeywords.QuoteIdentifier(t.Value)
 		}
 		return t.Value
 	}
