@@ -200,11 +200,11 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P16-19 Small wrong results: `int = ANY (SELECT text)` false instead of 42883, negative LIMIT from an outer row ignored, `name`/`text LIKE char(n)`, DISTINCT ON with expressions, `whole_row IN (SELECT whole_row …)`; missing errors: FOR UPDATE on a nullable side, ambiguous ORDER BY names; wrong errors: `ARRAY(SELECT …) = ARRAY[…]`, `VALUES … ORDER BY column1+1`, DISTINCT ON of a sublink
 - [ ] P16-20 `pg_temp` functions survive a restart; `row_to_json` and `information_schema.tables` are missing; `pg_get_viewdef` prints raw text for some views
 - [x] P15-1a Move `rexpr` to `internal/rexpr`
-- [ ] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
-- [ ] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies
-- [ ] P15-4b `CoerceToDomain` for casts, arguments and results; the check in text input
-- [ ] P15-4c Error fields schema, table, column, data type, constraint
-- [ ] P15-8 `OutputText`: a) function and wire, b) other boundaries, c) canonical arrays and records, reg*, d) reg* input, with the shippability of reg* constants
+- [x] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
+- [x] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies
+- [x] P15-4b `CoerceToDomain` for casts, arguments and results; the check in text input
+- [x] P15-4c Error fields schema, table, column, data type, constraint
+- [x] P15-8 `OutputText`: a) function and wire, b) other boundaries, c) canonical arrays and records, reg*, d) reg* input, with the shippability of reg* constants
 - [x] P17-4 Pruning at planning, all strategies and levels, `enable_partition_pruning`; `partitionExcluded` replaced (§4)
 - [x] P17-5 Pruning at run time, initial and exec, "Subplans Removed" (§4)
 - [x] P17-6 `predtest.go`, `relExcludedByConstraints`, `constraint_exclusion`; contradicting constants in classes (§5)
