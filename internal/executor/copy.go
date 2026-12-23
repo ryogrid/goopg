@@ -919,12 +919,18 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// and before the constraints check them, the INSERT path's order
 	// (ExecComputeStoredGenerated in CopyFrom). COPY never computed them, so
 	// a GENERATED ALWAYS ... STORED column was stored NULL (M0146-0055).
-	_ = computeGeneratedColumns(c.cols, row)
+	if c.plan.Table.PartitionMethod == "" {
+		if err := computeStoredGenerated(c.ctx, c.plan.Table, c.cols, row); err != nil {
+			return err
+		}
+	}
 	if c.foreign != nil {
 		return c.storeForeignRow(row)
 	}
 
-	if c.needsConstraints {
+	// A row of a partitioned table is checked against its leaf
+	// (storeRoutedRow), which has the parent's constraints and its own.
+	if c.needsConstraints && c.plan.Table.PartitionMethod == "" {
 
 		// NOT NULL constraint enforcement.
 		for i, col := range c.cols {
@@ -947,6 +953,12 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		// Domain NOT NULL / CHECK constraint enforcement for domain-typed
 		// columns.
 		if err := checkDomainConstraintsForRow(c.ctx, c.cols, row); err != nil {
+			return err
+		}
+	}
+
+	if c.plan.Table.PartitionParentOID != 0 && c.plan.Table.PartitionMethod == "" {
+		if err := checkPartitionConstraint(c.ctx, c.plan.Table, c.cols, row, nil); err != nil {
 			return err
 		}
 	}
@@ -1033,32 +1045,19 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err != nil {
 		return err
 	}
-	if leaf == nil {
-		return &ExecError{Code: "23514", Pos: c.plan.Pos(),
-			Message: fmt.Sprintf("no partition of relation %q found for row", c.plan.Table.Name)}
-	}
 	if err := lockRoutingPathPartitions(c.ctx, c.plan.Table, leaf); err != nil {
 		return err
 	}
 	leafRow := remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row)
-	if err := checkDefaultPartitionInsertConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
+	if err := computeStoredGenerated(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
 		return err
 	}
-	for i, col := range leaf.Columns {
-		if col.NotNull && i < len(leafRow) && leafRow[i].IsNull() {
-			return &ExecError{
-				Code:    "23502",
-				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, leaf.Name),
-				Detail:  formatRowForDetail(c.ctx, leaf.Columns, leafRow),
-			}
-		}
+	if err := checkPartitionConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Table); err != nil {
+		return err
 	}
-	if len(leaf.CheckConstraints) > 0 {
-		if err := checkConstraints(c.ctx, leaf, leafRow); err != nil {
-			return err
-		}
+	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
+		return err
 	}
-	_ = computeGeneratedColumns(leaf.Columns, leafRow)
 	if err := checkUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
 		return err
 	}
@@ -1067,6 +1066,7 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 		c.bulk = newBulkInsertState(rel)
 	}
 	c.ctx.bulkInsert = c.bulk
+	row = remapRowForPartition(leaf.Columns, c.plan.Table.Columns, leafRow)
 	ptr, err := writeHeapRowReturning(c.ctx, rel, leaf.Columns, leafRow)
 	c.ctx.bulkInsert = nil
 	if err != nil {
@@ -1420,7 +1420,7 @@ func (c *CopyFromExecutor) fillMarkedDefaults(row Row, defMask []bool) error {
 // the full expression evaluator, then coerces the value to the column type
 // the way the INSERT path coerces its appended defaults. An evaluation
 // error fails the COPY, as PG's ExecEvalExpr does — never a silent NULL
-// (M0146-0054; the old applyDefaultsForMissing route knew only a handful
+// (M0146-0054; the old fillMissingDefaults route knew only a handful
 // of functions and left anything else NULL).
 func (c *CopyFromExecutor) fillDefaults(row Row) error {
 	if c.defaults == nil {

@@ -347,6 +347,7 @@ type limitState struct {
 	skipped        int64
 	withTies       bool
 	inTiesPhase    bool
+	ctx            *Context
 }
 
 // opAdapterState wraps a legacy Operator for non-migrated operators.
@@ -689,6 +690,7 @@ func opOpen(tree *opTreeSlab, idx int32, ctx *Context) error {
 		s.offsetCount = 0
 		s.inTiesPhase = false
 		s.tieKeyVals = nil
+		s.ctx = ctx
 		if err := opOpen(tree, n.childA, ctx); err != nil {
 			return err
 		}
@@ -978,8 +980,11 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		}
 		// Evaluate ORDER BY key exprs on the new row and compare to tieKeyVals.
 		for i, idx := range s.tieKeyExprIdxs {
-			v, err := evalFastExpr(tree.exprs, idx, dst, nil)
-			if err != nil || !datumEquals(v, s.tieKeyVals[i]) {
+			v, err := evalFastExpr(tree.exprs, idx, dst, s.ctx)
+			if err != nil {
+				return err
+			}
+			if !datumEquals(v, s.tieKeyVals[i]) {
 				return EOF
 			}
 		}
@@ -993,7 +998,7 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	if s.withTies && s.limitCount >= 0 && s.emitted == s.limitCount {
 		s.tieKeyVals = make(Row, len(s.tieKeyExprIdxs))
 		for i, idx := range s.tieKeyExprIdxs {
-			v, err := evalFastExpr(tree.exprs, idx, dst, nil)
+			v, err := evalFastExpr(tree.exprs, idx, dst, s.ctx)
 			if err != nil {
 				return err
 			}

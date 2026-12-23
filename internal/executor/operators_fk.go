@@ -9,6 +9,7 @@ package executor
 // queued in BasicSession.deferredFKChecks and run by execCommit.
 
 import (
+	"errors"
 	"context"
 	"fmt"
 	"strconv"
@@ -1510,6 +1511,15 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 		// tableoid binding above fixes ONE cause of an unevaluable CHECK,
 		// but any other cause must still be loud, not silently skipped.
 		unevaluable := func(stage string, cause error) error {
+			// An error of the expression is the user's (ExecRelCheck adds nothing).
+			var ee *ExecError
+			if errors.As(cause, &ee) && !strings.HasPrefix(ee.Code, "XX") {
+				return ee
+			}
+			var pe *optimizer.PlanError // folded while planning
+			if errors.As(cause, &pe) && strings.HasPrefix(pe.Code, "22") {
+				return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+			}
 			name := ""
 			if ci < len(tbl.NamedChecks) {
 				name = tbl.NamedChecks[ci].Name
@@ -1604,61 +1614,19 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 	if !ok {
 		return nil
 	}
-	for i, col := range cols {
-		if col.DeclaredTypeName == "" || i >= len(row) {
+	for i := range cols {
+		if cols[i].DeclaredTypeName == "" || cols[i].Dropped || i >= len(row) {
 			continue
 		}
-		dom, isDomain := im.LookupDomain(col.DeclaredTypeName, ctx.CurrentDatabaseOid)
-		if !isDomain {
+		c, err := domainCheckerFor(ctx, im, cols[i].DeclaredTypeName)
+		if err != nil {
+			return err
+		}
+		if c == nil {
 			continue
 		}
-		v := row[i]
-		if v.IsNull() {
-			if dom.NotNull {
-				return &ExecError{
-					Code:    "23502",
-					Message: fmt.Sprintf("domain %s does not allow null values", strings.ToLower(dom.Name)),
-				}
-			}
-			continue
-		}
-		if len(dom.Checks) == 0 {
-			continue
-		}
-		// Format() (not StringValue(), which only extracts KindString's Buf
-		// payload) renders every Kind's canonical text form, e.g. KindInt's
-		// Int field as a decimal string.
-		label := v.Format()
-		for _, ck := range dom.Checks {
-			if len(ck.InValues) > 0 {
-				found := false
-				for _, allowed := range ck.InValues {
-					if strings.EqualFold(label, allowed) {
-						found = true
-						break
-					}
-				}
-				if !found {
-					return &ExecError{
-						Code:    "23514",
-						Message: fmt.Sprintf("value for domain %s violates check constraint %q", strings.ToLower(dom.Name), ck.Name),
-					}
-				}
-				continue
-			}
-			if ck.Expr == "" {
-				continue
-			}
-			passed, err := evalDomainCheckExpr(ctx, ck.Expr, v, col.Type.Name)
-			if err != nil {
-				return err
-			}
-			if !passed {
-				return &ExecError{
-					Code:    "23514",
-					Message: fmt.Sprintf("value for domain %s violates check constraint %q", strings.ToLower(dom.Name), ck.Name),
-				}
-			}
+		if err := c.check(ctx, row[i]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1692,66 +1660,6 @@ func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalo
 		}
 	}
 	return checkDomainConstraintsForRow(ctx, cols, row)
-}
-
-// evalDomainCheckExpr evaluates a generic (non `VALUE IN (...)`) domain CHECK
-// predicate against a single coerced value, mirroring checkConstraints' mini-query
-// approach: `SELECT (expr) FROM (VALUES (value::basetype)) AS _chk(value)`. The
-// domain CHECK expression's only column reference is the `VALUE` placeholder,
-// which the lexer case-folds to the identifier `value` on parse — matching the
-// synthetic column name here, so no VALUE-specific rewriting is needed. Parse/
-// plan/build failures are treated as a pass (matches checkConstraints' leniency)
-// rather than blocking the DML statement on an internal evaluation gap.
-func evalDomainCheckExpr(ctx *Context, exprSQL string, v Datum, baseType string) (bool, error) {
-	// Bound parameter, not interpolated Format() text — same reason as
-	// checkConstraints (review/260831-2 EO1-9): a `date` value renders as
-	// "05-06-2020", which does not re-parse as a date, and every failure in
-	// this function is treated as a PASS, so a domain CHECK over such a type
-	// was silently NOT ENFORCED (PG 18.3: `value for domain zzdd violates
-	// check constraint "zzdd_check"`).
-	valSQL := "NULL::" + baseType
-	var params []Datum
-	if !v.IsNull() {
-		params = []Datum{v}
-		valSQL = "$1::" + baseType
-	}
-	fullSQL := "SELECT (" + exprSQL + ") FROM (VALUES (" + valSQL + ")) AS _chk(value)"
-	stmts, err := parser.Parse(fullSQL)
-	if err != nil || len(stmts) == 0 {
-		return true, nil
-	}
-	plan, err := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
-	if err != nil {
-		return true, nil
-	}
-	op, err := buildStatementScoped(plan)
-	if err != nil {
-		return true, nil
-	}
-	synthCtx := *ctx
-	synthCtx.Params = params
-	if err := op.Open(&synthCtx); err != nil {
-		op.Close()
-		return true, nil
-	}
-	slot, err2 := op.Next()
-	var result Datum
-	hasResult := false
-	if err2 == nil && slot != nil {
-		sr := slotRow(slot)
-		if len(sr) > 0 {
-			result = sr[0]
-			hasResult = true
-		}
-	}
-	op.Close()
-	if !hasResult || result.IsNull() {
-		return true, nil
-	}
-	if result.Kind == KindBool && !result.BoolValue() {
-		return false, nil
-	}
-	return true, nil
 }
 
 // checkViewCheckOption evaluates a `WITH CHECK OPTION` view's defining WHERE

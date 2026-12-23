@@ -53,7 +53,7 @@ func (o *pgPartitionTreeOp) Open(ctx *Context) error {
 	}
 	argVal, err := evalExprSlot(o.plan.Arg, slot, ctx)
 	if err != nil || argVal.IsNull() {
-		return nil
+		return err
 	}
 
 	oid, ok := partitionResolveRegclass(argVal, ctx)

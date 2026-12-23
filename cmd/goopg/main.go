@@ -647,7 +647,8 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		xlog.SetArchiveRecoveryRequested(fileExists(filepath.Join(*dataDir, "standby.signal")) ||
 			fileExists(filepath.Join(*dataDir, "recovery.signal")))
 		rt, err = initdb.Open(initdb.OpenOptions{
-			DataDir: *dataDir,
+			DataDir:  *dataDir,
+			TimeZone: stringGUC(registry, "TimeZone", ""),
 			// A shutdown request (SIGTERM/SIGINT/SIGQUIT cancel ctx) stops
 			// crash replay at its next record.
 			Interrupted:           func() bool { return ctx.Err() != nil },

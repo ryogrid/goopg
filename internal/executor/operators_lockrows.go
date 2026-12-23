@@ -1532,7 +1532,9 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 							// it no longer qualifies, drop the row; otherwise yield
 							// the updated version.
 							if o.filterPred != nil && len(o.filterCols) > 0 {
-								if skip := o.epqRecheckFilter(rel, latest); skip {
+								if skip, err := o.epqRecheckFilter(rel, latest); err != nil {
+									return storage.ItemPointer{}, false, false, err
+								} else if skip {
 									return storage.ItemPointer{}, false, true, nil // epqSkipped
 								}
 							}
@@ -1722,7 +1724,9 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 		// updated row values. If the filter no longer passes, skip the row and
 		// signal the caller to continue draining for more candidates.
 		if o.filterPred != nil && len(o.filterCols) > 0 {
-			if skip := o.epqRecheckFilter(rel, succ); skip {
+			if skip, err := o.epqRecheckFilter(rel, succ); err != nil {
+				return storage.ItemPointer{}, false, false, err
+			} else if skip {
 				return storage.ItemPointer{}, false, true, nil // epqSkipped
 			}
 		}
@@ -1964,27 +1968,30 @@ func (o *lockRowsOp) anotherRealUpdaterArrived(h storage.HeapTupleHeader) bool {
 // o.filterCols, and re-evaluates o.filterPred. Returns true (skip) when the
 // predicate fails or the tuple cannot be read. Returns false (keep) when the
 // predicate passes — side-effecting quals fire as a result.
-func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemPointer) (skip bool) {
+func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemPointer) (skip bool, err error) {
 	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 	if err != nil {
-		return true
+		return true, nil
 	}
 	slot.RLock()
 	tup, gerr := storage.PageGetHeapTuple(slot.Page(), ptr.Offset)
 	slot.RUnlock()
 	o.ctx.Pool.Unpin(slot)
 	if gerr != nil {
-		return true
+		return true, nil
 	}
 	row, decErr := DecodeHeapTupleRow(o.filterCols, tup, nil)
 	if decErr != nil {
-		return true
+		return true, nil
 	}
 	pv, perr := evalExpr(o.filterPred, row, o.ctx)
-	if perr != nil || pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
-		return true
+	if perr != nil {
+		return false, perr
 	}
-	return false
+	if pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
+		return true, nil
+	}
+	return false, nil
 }
 
 // refetchRow reads and decodes the heap tuple at (rel, ptr) using the table

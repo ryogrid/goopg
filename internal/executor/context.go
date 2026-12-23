@@ -204,6 +204,13 @@ type Context struct {
 	// statement, not once per row (P0-E31).
 	partKeyExprs map[parser.Expr]optimizer.Expr
 
+	// generatedCols and columnDefaults hold compiled generation expressions, by
+	// the column list they are for, and DEFAULTs of the statement's targets.
+	generatedCols  map[*catalog.Column][]generatedCol
+	columnDefaults map[parser.Expr]optimizer.Expr
+	// domainCheckers holds the compiled constraints of each domain by its name.
+	domainCheckers map[string]*domainChecker
+
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)
 	// rescan-not-rebuild engine. Keyed by the sublink expression's

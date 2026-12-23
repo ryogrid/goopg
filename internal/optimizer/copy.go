@@ -154,8 +154,7 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	if len(s.Columns) == 0 {
 		colIndex = make([]int, 0, len(tbl.Columns))
 		for i, c := range tbl.Columns {
-			// CopyGetAttnums also leaves these out for a local table.
-			if tbl.ForeignServerName != "" && (c.GeneratedAlways || c.Dropped) {
+			if c.GeneratedExpr != "" || c.Dropped { // CopyGetAttnums
 				continue
 			}
 			colIndex = append(colIndex, i)
@@ -171,6 +170,11 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 					Code:    "42703",
 					Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name),
 				}
+			}
+			if col.GeneratedExpr != "" {
+				return nil, &PlanError{Pos: s.Pos(), Code: "42P10",
+					Message: fmt.Sprintf("column \"%s\" is a generated column", col.Name),
+					Detail:  "Generated columns cannot be used in COPY."}
 			}
 			if _, dup := seen[col.Ordinal]; dup {
 				return nil, &PlanError{

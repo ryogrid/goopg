@@ -219,6 +219,10 @@ type OpenOptions struct {
 	// (goopg start's SIGTERM / SIGINT / SIGQUIT).
 	Interrupted func() bool
 
+	// TimeZone is the server's TimeZone setting. Partition bounds stored by
+	// older versions can hold a timestamptz without a zone.
+	TimeZone string
+
 	// PoolSlots is the number of buffer pool slots to allocate.
 	// Defaults to 16384 when zero (128 MB at BlockSize=8 KB), which
 	// matches upstream PostgreSQL's `shared_buffers` boot default.
@@ -3081,6 +3085,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_opclass/pg_opfamily reload: %w", err)
 	}
+	executor.LoadPartitionBounds(cat, opts.TimeZone)
 
 	// fix-05: last WAL-scanning recovery pass done — release the memoized WAL
 	// decode now (the deferred EndRecoveryCache remains as a harmless no-op).
@@ -4358,10 +4363,13 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		}
 		// A partition's bound (relpartbound); its parent link is restored
 		// from pg_inherits by loadPartitionsFromHeap. M0149-0061k.
+		// LoadPartitionBounds reads the text when the partition keys are known.
 		if tr.RelPartBound != "" {
-			if pb, perr := executor.ParsePartitionBoundText(tr.RelPartBound, tr.RelName); perr == nil {
-				tbl.PartitionBounds = []catalog.PartitionBound{pb}
-			}
+			tbl.PartitionBounds = []catalog.PartitionBound{{Stored: tr.RelPartBound, ChildName: tr.RelName}}
+		}
+		// loadPartitionKeysFromHeap replaces this by the key.
+		if tr.RelKind == "p" {
+			executor.SetUnreadablePartitionKey(tbl)
 		}
 		// Restore pg_class.reltablespace (M0122-0007 tablespace-restart-
 		// durability follow-up) — otherwise a CREATE/ALTER TABLE ... TABLESPACE

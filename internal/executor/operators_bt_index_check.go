@@ -516,7 +516,10 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 		// Partial index: rows outside the predicate legitimately have no entry.
 		if predExpr != nil {
 			pv, pErr := evalExpr(predExpr, row, ctx)
-			if pErr != nil || pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
+			if pErr != nil {
+				return nbtree.LeafEntry{}, false, pErr
+			}
+			if pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
 				return nbtree.LeafEntry{}, false, nil
 			}
 		}

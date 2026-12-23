@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"errors"
 	"fmt"
 	"slices"
 
@@ -351,7 +350,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			return false, err
 		}
 		newRow = ret
-		if err := computeGeneratedColumns(m.cols, newRow); err != nil {
+		if err := computeStoredGenerated(ctx, m.tbl, m.cols, newRow); err != nil {
 			return false, err
 		}
 		otherColumns = true
@@ -359,7 +358,8 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 	deleteFired := false
 	for {
 		dst, dstRow, err := o.leaves(m, newRow)
-		moves := dst != nil || err == errNoPartition
+		noPartition := err
+		moves := dst != nil || isNoPartition(err)
 		if err != nil && !moves {
 			return false, err
 		}
@@ -396,8 +396,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			}
 			if moved && dst == nil {
 				// Only the insert that comes after the delete looks for a partition.
-				return false, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}
+				return false, noPartition
 			}
 			if moved {
 				return true, o.moveRow(m, dst, t.ptr, row, dstRow, from)
@@ -487,44 +486,33 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row) (Row, error) {
 	if m.colMap != nil {
 		row = remapParentRowToChild(row, version, cols, m.cols)
 	}
-	return row, computeGeneratedColumns(m.cols, row)
+	if tableHasTrigger(m.tbl, "before", "update", true) {
+		// The trigger does not see the generated columns, and they are computed
+		// from what it returns.
+		for i := range m.cols {
+			if m.cols[i].GeneratedExpr != "" {
+				row[i] = NullDatum
+			}
+		}
+		return row, nil
+	}
+	return row, computeStoredGenerated(ctx, m.tbl, m.cols, row)
 }
-
-// errNoPartition says that no partition takes the row.
-var errNoPartition = errors.New("no partition for the row")
 
 // leaves returns the other partition that newRow belongs to, and the row in its
 // column order; for a foreign table, in the target's.
 func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error) {
 	target := o.plan.Table
-	if target.PartitionMethod == "" && o.partTop == nil {
-		return nil, nil, nil
-	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil, nil, nil
-	}
-	row := m.toTarget(newRow)
-	if o.partTop != nil {
-		at, err := routeToAnyPartition(o.partTop, remapRowForPartition(target.Columns, o.partTop.Columns, row), im, o.ctx)
-		if err != nil || at != nil && at.OID == m.tbl.OID {
-			return nil, nil, err
+	if target.PartitionMethod == "" {
+		if !o.isPartition {
+			return nil, nil, nil
 		}
-		for up := at; up == nil || up.OID != target.OID; up = partitionParentTable(im, up) {
-			// The row cannot leave the table that the statement names.
-			if up == nil {
-				return nil, nil, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-					Message: fmt.Sprintf("new row for relation %q violates partition constraint", target.Name),
-					Detail:  formatRowForDetail(o.ctx, target.Columns, row)}
-			}
-		}
+		// The row cannot leave the table that the statement names.
+		return nil, nil, checkPartitionConstraint(o.ctx, target, target.Columns, m.toTarget(newRow), nil)
 	}
-	dst, err := routeToAnyPartition(target, row, im, o.ctx)
+	dst, err := findLeafPartition(o.ctx, target, m.toTarget(newRow))
 	if err != nil {
 		return nil, nil, err
-	}
-	if dst == nil {
-		return nil, nil, errNoPartition
 	}
 	if dst.OID == m.tbl.OID {
 		return nil, nil, nil
@@ -534,7 +522,7 @@ func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error)
 	if err != nil {
 		return nil, nil, err
 	}
-	row = m.toTarget(full)
+	row := m.toTarget(full)
 	if dst.ForeignServerName != "" {
 		if err := o.tree.checkRoute(dst); err != nil {
 			return nil, nil, err
@@ -601,7 +589,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 		}
 		row = ret
 	}
-	if err := computeGeneratedColumns(dst.Columns, row); err != nil {
+	if err := computeStoredGenerated(ctx, dst, dst.Columns, row); err != nil {
 		return err
 	}
 	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row); err != nil {
@@ -691,9 +679,7 @@ func (o *updateOp) prepare() {
 	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateChangesIndexKeys(o.plan, o.ctx)
 	o.fks = o.childFKsToRecheck()
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for up := partitionParentTable(im, o.plan.Table); up != nil; up = partitionParentTable(im, up) {
-			o.partTop = up
-		}
+		o.isPartition = partitionParentTable(im, o.plan.Table) != nil
 	}
 }
 

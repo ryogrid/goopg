@@ -5746,7 +5746,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if top.AppendRelName == "" {
 						top.AppendRelName = strings.ToLower(tbl.Name)
 					}
-					top.partScheme = newPartScheme(tbl, leaves)
+					top.partScheme = newPartScheme(describePartitions(cat, tbl), tbl, leaves)
 					top.subpartRTIDs = subpartRTIDs
 				}
 				if root != nil {
@@ -6232,7 +6232,7 @@ func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, detach
 		// snapshots after the detach. Design 0118-0059 (M0118-0008).
 		kids := catalog.VisiblePartitionChildren(im.PartitionChildren(oid, catalog.NamespaceDBOid(root.DBOid)), detachEpoch) // M0150-0001: the root's database
 		if parent != nil {
-			kids = partitionDescOrder(parent, kids)
+			kids = partitionDescOrder(describePartitions(im, parent), kids)
 		}
 		for _, child := range kids {
 			if seen[child.OID] {
@@ -15653,7 +15653,7 @@ func defaultMarkerReplacement(tbl *catalog.Table, ordinal int) parser.Expr {
 // tbl's columns that are eligible to receive an appended DEFAULT-expression
 // value for an INSERT that omits them: not already supplied (per the
 // `present` map), not GENERATED ALWAYS AS (computed later by
-// computeGeneratedColumns), and carrying a real catalog DefaultExpr.
+// computeStoredGenerated), and carrying a real catalog DefaultExpr.
 // Serial/identity columns are deliberately excluded — catalog.Column.
 // DefaultExpr is left nil for them by convention (see
 // defaultMarkerReplacement's doc comment above) so autoGenerateSerialValues
@@ -15716,7 +15716,7 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 		// simply omitted, when the row is shorter than the column count) —
 		// enforced by the "cannot insert a non-DEFAULT value" check in the
 		// row loop below; the value itself is always recomputed by
-		// computeGeneratedColumns regardless of what lands in the slot.
+		// computeStoredGenerated regardless of what lands in the slot.
 		colIndex = make([]int, 0, len(tbl.Columns))
 		for i := range tbl.Columns {
 			colIndex = append(colIndex, i)
@@ -15750,7 +15750,7 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 		// serial/identity columns, so keying strictly on DefaultExpr != nil
 		// avoids a double sequence advance (§17.3 decision 3). GENERATED
 		// ALWAYS AS columns are excluded too — they are computed by
-		// computeGeneratedColumns, not substituted here (§17.3 decision 5).
+		// computeStoredGenerated, not substituted here (§17.3 decision 5).
 		present := make(map[int]bool, len(colIndex))
 		for _, ord := range colIndex {
 			present[ord] = true
@@ -15976,7 +15976,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// rewriteInsertDefaultMarkers built its own colIndex the same way and
 	// already rejected any row supplying a real value there, so by the time
 	// planInsert runs every generated-column cell is a harmless DEFAULT
-	// stand-in that computeGeneratedColumns overwrites — the two colIndex
+	// stand-in that computeStoredGenerated overwrites — the two colIndex
 	// derivations must stay in lockstep (see that function's doc comment).
 	// For a view target, the source-row order is the VIEW's own column
 	// order (outerColMap), not base's physical order — root-0025 deferred
@@ -17303,12 +17303,12 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			Action:   MergeActionKind(wc.Action),
 		}
 		if wc.Condition != nil {
-			// transformMergeStmt: there is no target row to look at.
-			scope := mergedCtx
+			// The condition of NOT MATCHED [BY TARGET] sees the source only.
+			condCtx := mergedCtx
 			if !wc.Matched && !wc.BySource {
-				scope = sourceOnly
+				condCtx = sourceOnly
 			}
-			cond, err := resolveExpr(wc.Condition, scope)
+			cond, err := resolveExpr(wc.Condition, condCtx)
 			if err != nil {
 				return nil, err
 			}
@@ -19927,14 +19927,82 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	// A-01(ii) cut 2 (F4): shares the statement scope (see planSubqueryExpr).
 	// B-12f: and the statement's settings (parent.settings) — same
 	// hand-threading as planSubqueryExpr.
-	inner, err := planSelectWithParent(x.Subquery, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
+	sub := withoutConstantTargets(x.Subquery)
+	inner, err := planSelectWithParent(sub, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}
+	inner = withoutComputedTargets(inner)
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
 	return &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
-		Subquery: x.Subquery, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+}
+
+// withoutConstantTargets and withoutComputedTargets are the part of
+// simplify_EXISTS_query (subselect.c) that can be observed: the target list of
+// EXISTS is not evaluated, so `EXISTS (SELECT 1/0)` is true. The first replaces
+// constant expressions before they are folded, the second drops a projection
+// that computes something. Plain columns, `*` and `1` stay as they are.
+func withoutConstantTargets(s *parser.SelectStmt) *parser.SelectStmt {
+	if s == nil || s.SetOp != nil || s.Having != nil || len(s.GroupBy) > 0 {
+		return s
+	}
+	var constant func(e parser.Expr) (ok, computed bool)
+	constant = func(e parser.Expr) (bool, bool) {
+		switch x := e.(type) {
+		case *parser.IntegerConst, *parser.NumericConst, *parser.StringConst, *parser.BooleanConst, *parser.NullConst:
+			return true, false
+		case *parser.UnaryOp:
+			ok, _ := constant(x.Operand)
+			return ok, true
+		case *parser.CastExpr:
+			ok, _ := constant(x.Operand)
+			return ok, true
+		case *parser.BinaryOp:
+			l, _ := constant(x.Left)
+			r, _ := constant(x.Right)
+			return l && r, true
+		}
+		return false, false
+	}
+	var out *parser.SelectStmt
+	for i, t := range s.Targets {
+		if ok, computed := constant(t.Expr); !ok || !computed {
+			continue
+		}
+		if out == nil {
+			c := *s
+			c.Targets = append([]parser.ResTarget(nil), s.Targets...)
+			out = &c
+		}
+		out.Targets[i].Expr = parser.NewIntegerConst(t.Expr.Pos(), 1)
+	}
+	if out == nil {
+		return s
+	}
+	return out
+}
+
+func withoutComputedTargets(n Node) Node {
+	p, ok := n.(*Project)
+	if !ok || p.Child == nil {
+		return n
+	}
+	computed := false
+	for _, t := range p.Targets {
+		if findFirstNestedSRF(t) != nil {
+			return n
+		}
+		_, call := t.(*FuncCall)
+		if slots, known := exprChildSlots(t); call || !known || len(slots) > 0 {
+			computed = true
+		}
+	}
+	if !computed {
+		return n
+	}
+	return p.Child
 }
 
 // planHasOuterRef reports whether any expression anywhere in the

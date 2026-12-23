@@ -136,6 +136,10 @@ func readNode(t *tokenizer) (Node, error) {
 		n, err = readVar(t)
 	case "ALIAS":
 		n, err = readAlias(t)
+	case "PARTITIONBOUNDSPEC":
+		n, err = readPartitionBoundSpec(t)
+	case "PARTITIONRANGEDATUM":
+		n, err = readPartitionRangeDatum(t)
 	default:
 		return nil, fmt.Errorf("pgnodes: unsupported node tag %q", label)
 	}

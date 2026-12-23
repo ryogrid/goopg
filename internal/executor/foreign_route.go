@@ -145,7 +145,7 @@ func (r *foreignRouter) insert(tbl *catalog.Table, row Row, stored func(Row, Dat
 			}
 		}
 	}
-	if err := computeGeneratedColumns(cols, out); err != nil {
+	if err := computeStoredGenerated(r.ctx, l.target.Table, cols, out); err != nil {
 		return err
 	}
 	out = cloneRowOwned(out)

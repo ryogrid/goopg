@@ -986,14 +986,12 @@ func (o *seqScanOp) Schema() optimizer.Schema { return o.schema }
 
 // gistRowMatches evaluates the GiST spatial-SSI predicate against an
 // already-decoded leaf-local row, returning whether the row matches the scan's
-// spatial filter. Used only in gist-SSI mode (gistSSIIdxOID != 0); returns false
-// on any eval error or non-boolean result. Design 0118-0137.
+// spatial filter. Used only in gist-SSI mode (gistSSIIdxOID != 0). A row for which
+// the predicate fails counts as a match: the filter reports the error if the row
+// is visible, and an unneeded lock does no harm. Design 0118-0137.
 func (o *seqScanOp) gistRowMatches(row Row) bool {
 	res, err := evalExpr(o.ssiGistPred, row, o.ctx)
-	if err != nil || res.Kind != KindBool {
-		return false
-	}
-	return res.BoolValue()
+	return err != nil || res.Kind == KindBool && res.BoolValue()
 }
 
 // gistTupleMatches decodes an INVISIBLE tuple into the reusable gist scratch row
@@ -2828,10 +2826,10 @@ func (o *insertOp) Next() (TupleSlot, error) {
 	}
 	// insertMissing[i]=true for every target column the source row does
 	// not provide. Computed once per Open since ColumnIndex is immutable
-	// across rows; applyDefaultsForMissing reads it to evaluate per-column
+	// across rows; fillMissingDefaults reads it to evaluate per-column
 	// DEFAULT expressions (rung 14). Generated and SERIAL columns are
-	// marked missing too, but applyDefaultsForMissing leaves them alone
-	// (DefaultExpr is nil for those) so the existing computeGeneratedColumns
+	// marked missing too, but fillMissingDefaults leaves them alone
+	// (DefaultExpr is nil for those) so the existing computeStoredGenerated
 	// / nextval paths below stay authoritative.
 	insertMissing := make([]bool, len(cols))
 	for i := range insertMissing {
@@ -2875,7 +2873,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// runs, mirroring upstream ExecInitStoredGenerated/ExecComputeStoredGenerated
 		// ordering. The same helper rung 13 uses on the apply path applies
 		// here: missing[i]=true for every column NOT in plan.ColumnIndex.
-		applyDefaultsForMissing(cols, row, insertMissing, ctxSeqDBOid(o.ctx))
+		if err := fillMissingDefaults(o.ctx, cols, row, insertMissing); err != nil {
+			return nil, err
+		}
 
 		// Auto-generate values for SERIAL / BIGSERIAL / SMALLSERIAL columns
 		// and GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY columns.
@@ -2951,51 +2951,23 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			row = newRow
 		}
 
-		// Compute generated columns (GENERATED ALWAYS AS … STORED). Must run
-		// AFTER before-insert triggers (which see the pre-generation row, same
-		// as upstream ExecBRInsertTriggers before ExecComputeStoredGenerated)
-		// and BEFORE any constraint enforcement below — NOT NULL/CHECK on a
-		// generated column must see its computed value, not the placeholder
-		// NULL left by the DEFAULT-marker substitution. Moved up from just
-		// before partition routing (M0134-0187); still runs before routing,
-		// since PARTITION BY may key on a generated column's value.
-		// M0096-0008.
-		_ = computeGeneratedColumns(cols, row)
-
-		// NOT NULL constraint enforcement.
-		// For partitioned tables, defer until after routing so the error names
-		// the leaf partition (matches PG behavior).
+		// Generated columns: after the BEFORE triggers, which do not see them, and
+		// before the constraints. A row for a partition is computed and checked
+		// there: the partition can have other expressions and constraints.
 		if !isPartitioned {
-			for i, col := range cols {
-				if col.NotNull && i < len(row) && row[i].IsNull() {
-					return nil, &ExecError{
-						Code:    "23502",
-						Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, o.plan.Table.Name),
-						Detail:  formatRowForDetail(o.ctx, cols, row),
-					}
-				}
-			}
-		}
-
-		// CHECK constraint enforcement (M0097-0014).
-		if len(o.plan.Table.CheckConstraints) > 0 {
-			if err := checkConstraints(o.ctx, o.plan.Table, row); err != nil {
+			if err := computeStoredGenerated(o.ctx, o.plan.Table, cols, row); err != nil {
 				return nil, err
 			}
 		}
 
-		// Domain NOT NULL / CHECK constraint enforcement for domain-typed
-		// columns (M0122-0005). Deferred for partitioned tables until after
-		// routing, matching the NOT NULL check above.
 		if !isPartitioned {
-			if err := checkDomainConstraintsForRow(o.ctx, cols, row); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, o.plan.Table, cols, row); err != nil {
 				return nil, err
 			}
 		}
 
-		// WITH CHECK OPTION enforcement: the INSERT's original target was a
-		// CHECK OPTION view rewritten onto Table. M0119-0004 slice-365 follow-up.
-		if o.plan.ViewCheckQual != nil {
+		// WITH CHECK OPTION of the view that the INSERT named.
+		if o.plan.ViewCheckQual != nil && !isPartitioned {
 			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
 				return nil, err
 			}
@@ -3014,10 +2986,6 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				routedPart, routeErr = routeToPartition(o.plan.Table, row, im, o.ctx)
 				if routeErr != nil {
 					return nil, routeErr
-				}
-				if routedPart == nil {
-					return nil, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-						Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}
 				}
 				// Lock every intermediate partition along the routing path (esp. a
 				// sub-partitioned DEFAULT) so a concurrent ATTACH PARTITION that holds
@@ -3040,32 +3008,28 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			// Partition children may have columns in a different order (ATTACH
 			// PARTITION allows mismatched column order). M0096-0013.
 			partRow := remapRowForPartition(o.plan.Table.Columns, partTable.Columns, row)
+			// The partition may have another generation expression.
+			if err := computeStoredGenerated(o.ctx, partTable, partTable.Columns, partRow); err != nil {
+				return nil, err
+			}
 			// Default-partition constraint (M0118-0008, design 0118-0078): a row
 			// routed to (or directly inserted into) a default partition must not
 			// belong to a non-default sibling. After a concurrent ATTACH PARTITION
 			// commits, the new sibling is visible by the time this INSERT's lock is
 			// granted, so re-routing claims the row and we raise 23514 —
 			// partition-concurrent-attach.
-			if cerr := checkDefaultPartitionInsertConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); cerr != nil {
+			if cerr := checkPartitionConstraint(o.ctx, partTable, partTable.Columns, partRow, o.plan.Table); cerr != nil {
 				return nil, cerr
 			}
-			// NOT NULL check at the leaf partition level (PG names the child table).
-			for i, col := range partTable.Columns {
-				if col.NotNull && i < len(partRow) && partRow[i].IsNull() {
-					return nil, &ExecError{
-						Code:    "23502",
-						Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, partTable.Name),
-						Detail:  formatRowForDetail(o.ctx, partTable.Columns, partRow),
-					}
-				}
-			}
-			// Domain NOT NULL / CHECK constraint enforcement at the leaf
-			// partition level (PG names the child table). M0122-0005.
-			if err := checkDomainConstraintsForRow(o.ctx, partTable.Columns, partRow); err != nil {
+			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
 			}
-			// Recompute generated columns using partition child's schema.
-			_ = computeGeneratedColumns(partTable.Columns, partRow)
+			row = remapRowForPartition(partTable.Columns, cols, partRow)
+			if o.plan.ViewCheckQual != nil {
+				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
+					return nil, err
+				}
+			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
 				return nil, uerr
 			}
@@ -3126,7 +3090,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// partition constraint — a direct INSERT into a leaf default partition must
 		// not write a row owned by a non-default sibling (design 0118-0078). No-op
 		// for non-partition-child tables (the walk exits when there is no parent).
-		if cerr := checkDefaultPartitionInsertConstraint(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); cerr != nil {
+		if cerr := checkPartitionConstraint(o.ctx, o.plan.Table, cols, row, nil); cerr != nil {
 			return nil, cerr
 		}
 		if uerr := checkUniqueIndexesForInsert(o.ctx, o.plan.Table, cols, row, o.plan.Pos()); uerr != nil {
@@ -3260,7 +3224,6 @@ func detailValueText(ctx *Context, typ catalog.Type, d Datum) string {
 	return d.Format()
 }
 
-// routeToPartition finds the partition child table that matches the given row
 // remapRowForPartition reorders a row from the parent's column layout to the
 // partition child's column layout. PostgreSQL's ATTACH PARTITION allows the
 // child to have columns in a different order (as long as names and types match).
@@ -3311,20 +3274,25 @@ func partitionColOrderMatches(parentCols, childCols []catalog.Column) bool {
 	return true
 }
 
-// based on the parent's partition key. Returns nil if no partition matches.
+// routeToPartition finds the partition child table that matches the given row
+// based on the parent's partition key.
 // M0096-0007.
 func routeToPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context) (*catalog.Table, error) {
-	leaf, err := routeToAnyPartition(parent, row, im, ctx)
-	if err != nil || leaf == nil || leaf.ForeignServerName == "" {
+	leaf, err := findLeafPartition(ctx, parent, row)
+	if err != nil || leaf.ForeignServerName == "" {
 		return leaf, err
 	}
 	return nil, refuseForeignTarget(ctx, optimizer.ForeignInsertRefused, leaf)
 }
 
 // routeToAnyPartition is routeToPartition for callers that can insert into
-// foreign partitions.
+// foreign partitions. It returns nil if no partition takes the row.
 func routeToAnyPartition(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context) (*catalog.Table, error) {
-	return routeToPartitionDepth(parent, row, im, ctx, 0)
+	leaf, err := findLeafPartition(ctx, parent, row)
+	if isNoPartition(err) {
+		return nil, nil
+	}
+	return leaf, err
 }
 
 // partitionKeyExprValue computes a partition key expression's value for row,
@@ -3490,163 +3458,6 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 	return leaves
 }
 
-// routeToPartitionDepth recurses through nested partition hierarchies. The
-// depth guard (max 8) prevents infinite loops on circular catalog states.
-func routeToPartitionDepth(parent *catalog.Table, row Row, im *catalog.InMemory, ctx *Context, depth int) (*catalog.Table, error) {
-	if (len(parent.PartitionKey) == 0 && len(parent.PartitionKeyExprs) == 0) || depth > 8 {
-		return nil, nil
-	}
-
-	// resolvePartitionKeyDatum returns the datum for the i-th partition key entry,
-	// either by reading the named column or evaluating the key expression. M0097-0023.
-	resolvePartitionKeyDatum := func(i int) (Datum, error) {
-		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
-			return partitionKeyExprValue(ctx, parent, parent.PartitionKeyExprs[i], row)
-		}
-		keyColName := parent.PartitionKey[i]
-		for j, col := range parent.Columns {
-			if strings.EqualFold(col.Name, keyColName) {
-				if j < len(row) {
-					return row[j], nil
-				}
-				return NullDatum, nil
-			}
-		}
-		return NullDatum, nil
-	}
-
-	// Find the column index for the first partition key (used by LIST/HASH).
-	keyDatum, err := resolvePartitionKeyDatum(0)
-	if err != nil {
-		return nil, err
-	}
-
-	var child *catalog.Table
-	switch parent.PartitionMethod {
-	case "LIST":
-		keyStr := partitionKeyDatumToListStr(keyDatum)
-		child = im.FindPartitionForValue(parent.OID, keyStr, parent.DBOid)
-		// Also try short boolean format if no match with long format.
-		if child == nil && keyDatum.Kind == KindBool {
-			short := "f"
-			if keyDatum.Int != 0 {
-				short = "t"
-			}
-			child = im.FindPartitionForValue(parent.OID, short, parent.DBOid)
-		}
-	case "RANGE":
-		// Build a string-formatted key tuple covering all partition key columns.
-		// This supports both single-column (PartitionKey len=1) and multi-column
-		// (PartitionKey len>1) RANGE partitioning.
-		keyStrs := make([]string, 0, len(parent.PartitionKey))
-		for ki := range parent.PartitionKey {
-			d, kerr := resolvePartitionKeyDatum(ki)
-			if kerr != nil {
-				return nil, kerr
-			}
-			switch d.Kind {
-			case KindInt:
-				keyStrs = append(keyStrs, fmt.Sprintf("%d", d.Int))
-			case KindString:
-				keyStrs = append(keyStrs, d.StringValue())
-			case KindNumeric:
-				keyStrs = append(keyStrs, d.StringValue())
-			case KindBool:
-				// The bound text a boolean bound stores (exprToString):
-				// "false" < "true" lexically, which is bool's order.
-				keyStrs = append(keyStrs, partitionKeyDatumToListStr(d))
-			default:
-				if d.IsNull() {
-					keyStrs = append(keyStrs, "null")
-				} else {
-					keyStrs = append(keyStrs, d.Format())
-				}
-			}
-		}
-		child = im.FindRangePartitionForDatums(parent.OID, keyStrs, parent.DBOid)
-	case "HASH":
-		// Fold the hash of ALL partition-key columns (not just column 0) via
-		// the shared satisfies_hash_partition() algorithm, then match against
-		// each partition's (modulus, remainder) bound — mirrors PG's
-		// satisfies_hash_partition()/compute_partition_hash_value() in
-		// postgres/src/backend/partitioning/partbounds.c. M0134-0053.
-		rowHash, herr := computeHashPartitionRowHash(parent, im, ctx, 0, resolvePartitionKeyDatum)
-		if herr != nil {
-			return nil, herr
-		}
-		child = im.FindHashPartitionByHash(parent.OID, rowHash, parent.DBOid)
-	}
-	// Snapshot-relative partition visibility: a child marked detach-pending by an
-	// in-progress ALTER TABLE … DETACH PARTITION … CONCURRENTLY is invisible to
-	// any statement whose snapshot epoch is at or after the detach epoch, so
-	// routing an INSERT to it must fail with "no partition found" — exactly as the
-	// SELECT-side planner expansion omits it (sibling-paths discipline). A
-	// REPEATABLE READ transaction (snapshot frozen before the detach) keeps routing
-	// to it. Design 0118-0059 (M0118-0008 detach-partition-concurrently-1, s3ins2).
-	if child != nil && ctx != nil && child.DetachPendingEpoch != 0 &&
-		ctx.Snap.PartitionDetachEpoch >= child.DetachPendingEpoch {
-		child = nil
-	}
-	if child == nil {
-		return nil, nil
-	}
-	// Recurse into nested partitions (multi-level partition hierarchies).
-	// The child row may need to be remapped to the child's column order first.
-	if len(child.PartitionKey) > 0 {
-		childRow := remapRowForPartition(parent.Columns, child.Columns, row)
-		if nested, err := routeToPartitionDepth(child, childRow, im, ctx, depth+1); err != nil {
-			return nil, err
-		} else if nested != nil {
-			return nested, nil
-		}
-	}
-	return child, nil
-}
-
-// checkDefaultPartitionInsertConstraint enforces a DEFAULT partition's partition
-// constraint at INSERT time: a row written into (or routed to) a default partition
-// must NOT belong to any of its non-default sibling partitions. PostgreSQL attaches
-// this implicit constraint (the negation of every sibling's bounds) to the default
-// partition and checks it on every insert — direct or partition-routed — via
-// ExecPartitionCheck. goopg has no per-row partition-constraint expression, so we
-// reconstruct the check from the live catalog: walk the leaf's partition ancestry
-// and, for every ancestor that is a DEFAULT partition, re-route the row's
-// corresponding parent partition-key value through the parent's scheme; if it lands
-// on a non-default sibling, the default's constraint is violated.
-//
-// This is what makes partition-concurrent-attach fail correctly: when a concurrent
-// ALTER TABLE … ATTACH PARTITION commits while this INSERT is blocked on the default
-// partition's lock, the newly attached non-default sibling is visible by the time
-// the lock is granted, so the re-routing now claims the row and we raise 23514 —
-// exactly as PG (design 0118-0078). leafCols/leafRow are in the routed leaf's column
-// order; a partition child always carries every ancestor partition-key column by
-// name, so an ancestor's key resolves directly from a leaf-ordered row. Returns nil
-// when no default ancestor claims the row (the normal case, including ordinary
-// routing to a default that legitimately owns the value).
-func checkDefaultPartitionInsertConstraint(ctx *Context, leaf *catalog.Table, leafCols []catalog.Column, leafRow Row, pos int) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	cur := leaf
-	for guard := 0; cur != nil && cur.PartitionParentOID != 0 && guard < 8; guard++ {
-		parent, ok := im.LookupTableByOID(cur.PartitionParentOID)
-		if !ok || parent == nil {
-			break
-		}
-		if isDefaultPartitionChild(cur) {
-			sib := routePartitionKeyToImmediateChild(parent, leafCols, leafRow, im, ctx)
-			if sib != nil && sib.OID != cur.OID {
-				return &ExecError{Code: "23514", Pos: pos,
-					Message: fmt.Sprintf("new row for relation %q violates partition constraint", cur.Name),
-					Detail:  formatRowForDetail(ctx, leafCols, leafRow)}
-			}
-		}
-		cur = parent
-	}
-	return nil
-}
-
 // lockRoutingPathPartitions takes a transaction-scoped ROW EXCLUSIVE lock on every
 // INTERMEDIATE partition the router descended through on the way from the named
 // INSERT target down to the routed leaf — i.e. every node strictly between the two.
@@ -3687,93 +3498,6 @@ func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 		cur, found = im.LookupTableByOID(cur.PartitionParentOID)
 	}
 	return nil
-}
-
-// isDefaultPartitionChild reports whether t is a DEFAULT partition.
-func isDefaultPartitionChild(t *catalog.Table) bool {
-	for _, pb := range t.PartitionBounds {
-		if pb.IsDefault {
-			return true
-		}
-	}
-	return false
-}
-
-// routePartitionKeyToImmediateChild routes a row to the IMMEDIATE partition child
-// of parent (no recursion into sub-partitions), reading parent's partition-key
-// columns by NAME from leafCols/leafRow. Returns nil for unsupported key shapes
-// (expression keys, HASH) so the caller never raises a false-positive constraint
-// violation.
-func routePartitionKeyToImmediateChild(parent *catalog.Table, leafCols []catalog.Column, leafRow Row, im *catalog.InMemory, ctx *Context) *catalog.Table {
-	if len(parent.PartitionKey) == 0 {
-		return nil // expression-key partitioning: out of scope, no false positive
-	}
-	resolve := func(name string) (Datum, bool) {
-		for idx, c := range leafCols {
-			if strings.EqualFold(c.Name, name) && idx < len(leafRow) {
-				return leafRow[idx], true
-			}
-		}
-		return NullDatum, false
-	}
-	switch parent.PartitionMethod {
-	case "RANGE":
-		keyStrs := make([]string, 0, len(parent.PartitionKey))
-		for _, kc := range parent.PartitionKey {
-			d, ok := resolve(kc)
-			if !ok {
-				return nil
-			}
-			keyStrs = append(keyStrs, partitionKeyDatumToRangeStr(d))
-		}
-		return im.FindRangePartitionForDatums(parent.OID, keyStrs, parent.DBOid)
-	case "LIST":
-		d, ok := resolve(parent.PartitionKey[0])
-		if !ok {
-			return nil
-		}
-		return im.FindPartitionForValue(parent.OID, partitionKeyDatumToListStr(d), parent.DBOid)
-	}
-	return nil
-}
-
-// partitionKeyDatumToRangeStr formats a datum the way FindRangePartitionForDatums
-// expects (mirrors the RANGE arm of routeToPartitionDepth).
-func partitionKeyDatumToRangeStr(d Datum) string {
-	switch d.Kind {
-	case KindInt:
-		return fmt.Sprintf("%d", d.Int)
-	case KindString, KindNumeric:
-		return d.StringValue()
-	default:
-		if d.IsNull() {
-			return "null"
-		}
-		return d.Format()
-	}
-}
-
-// partitionKeyDatumToListStr formats a datum the way FindPartitionForValue expects.
-// This is the single formatter used by BOTH the LIST arm of
-// routeToPartitionDepth and routePartitionKeyToImmediateChild — do not let
-// them drift apart again (M0134-0012).
-func partitionKeyDatumToListStr(d Datum) string {
-	switch d.Kind {
-	case KindInt:
-		return fmt.Sprintf("%d", d.Int)
-	case KindString:
-		return d.StringValue()
-	case KindBool:
-		if d.Int != 0 {
-			return "true"
-		}
-		return "false"
-	default:
-		if d.IsNull() {
-			return "null"
-		}
-		return d.Format()
-	}
 }
 
 // extractScanAndPredicate walks an Update/Delete child plan and pulls
@@ -4793,8 +4517,7 @@ type updateOp struct {
 	// What prepare finds out.
 	hot, keysChanged bool
 	fks              []catalog.ForeignKey // those whose check may be needed
-	// partTop is the topmost partitioned table above the target.
-	partTop *catalog.Table
+	isPartition      bool                 // the target is a partition
 
 	// given are the values of a foreign key action for columns that the plan has a
 	// placeholder for.
@@ -5933,7 +5656,9 @@ func maintainUniqueIndexesForInsert(ctx *Context, tbl *catalog.Table, cols []cat
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
-		if !indexPredicateAdmits(ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		if _, err := insertIndexEntry(ctx, idx, tbl, cols, row, ptr); err != nil {
@@ -6368,7 +6093,9 @@ func checkUniqueIndexesForInsertExcept(ctx *Context, tbl *catalog.Table, cols []
 		}
 		// A row outside a partial unique index's predicate is not in the
 		// index and cannot conflict there (M0148-0001c3).
-		if !indexPredicateAdmits(ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		if err := checkUniqueIndex(ctx, tbl, idx, cols, row, rel, pos); err != nil {
@@ -6448,10 +6175,19 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 		// A partial unique index constrains only the rows its predicate
 		// admits; an update that moves a row INTO the predicate must be
 		// probed even with its key unchanged (M0148-0001c3).
-		if !indexPredicateAdmits(ctx, idx, tbl, cols, newRow) {
+		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, newRow); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
-		newlyAdmitted := idx.HasPredicate && oldRow != nil && !indexPredicateAdmits(ctx, idx, tbl, cols, oldRow)
+		newlyAdmitted := false
+		if idx.HasPredicate && oldRow != nil {
+			was, err := partialIndexAdmits(ctx, idx, tbl, cols, oldRow)
+			if err != nil {
+				return err
+			}
+			newlyAdmitted = !was
+		}
 		if !forceAll && oldRow != nil && !newlyAdmitted && !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog) {
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
 			continue

@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"fmt"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -485,7 +484,9 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 	// default-substitution machinery as plain INSERT (no separate
 	// default-skipping code path; see
 	// postgres/src/backend/executor/nodeModifyTable.c ExecMergeMatched).
-	applyDefaultsForMissing(tbl.Columns, row, insertMissing, ctxSeqDBOid(o.ctx))
+	if err := fillMissingDefaults(o.ctx, tbl.Columns, row, insertMissing); err != nil {
+		return err
+	}
 	autoGenerateSerialValues(o.ctx, tbl.Name, tbl.Columns, row, insertMissing)
 	// The INSERT path's coercion of the provided values to the
 	// column types (assignment coercion, range checks), before
@@ -496,7 +497,6 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 	if err := applyDefaultNumericTypmods(tbl.Columns, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {
 		return err
 	}
-	_ = computeGeneratedColumns(tbl.Columns, row)
 
 	// Partition routing: route the row to the correct leaf partition.
 	insertTbl := tbl
@@ -507,14 +507,9 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 			if partErr != nil {
 				return partErr
 			}
-			if part == nil {
-				return &ExecError{Code: "23514", Pos: o.plan.Pos(),
-					Message: fmt.Sprintf("no partition of relation %q found for row", tbl.Name)}
-			}
 			insertTbl = part
 			insertRel = o.ctx.Catalog.RelFileNode(part)
 			row = remapRowForPartition(tbl.Columns, part.Columns, row)
-			_ = computeGeneratedColumns(part.Columns, row)
 		}
 	}
 
@@ -534,12 +529,14 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 	// CHECK and domain constraints, checked against the routed leaf
 	// so a partition's error names the partition, as insertOp does.
 	// The INSERT action skipped all three (M0146-0075).
-	_ = computeGeneratedColumns(insertTbl.Columns, row)
+	if err := computeStoredGenerated(o.ctx, insertTbl, insertTbl.Columns, row); err != nil {
+		return err
+	}
 	if err := checkRowConstraintsForWrite(o.ctx, insertTbl, insertTbl.Columns, row); err != nil {
 		return err
 	}
 
-	if err := checkDefaultPartitionInsertConstraint(o.ctx, insertTbl, insertTbl.Columns, row, o.plan.Pos()); err != nil {
+	if err := checkPartitionConstraint(o.ctx, insertTbl, insertTbl.Columns, row, tbl); err != nil {
 		return err
 	}
 

@@ -83,11 +83,11 @@ comparison (`compareBoundValue`, `optimizer/partitiondesc.go`), DDL a fourth (`e
 New package `internal/partition` (imports `catalog`, not the optimizer or executor):
 
 ```go
-type Key struct { Strategy byte; Cols []KeyCol }       // RelationGetPartitionKey
-type KeyCol struct { AttNum int; Expr parser.Expr; Type catalog.Type; Cmp CompareFunc; Hash HashFunc; Collation uint32 }
-type Value struct { Null bool; Kind int8; V any }      // Kind: MINVALUE, finite, MAXVALUE; V: decoded, comparable
+type Key struct { Strategy Strategy; Cols []KeyCol; OldHash, OwnOrder, Ext }   // RelationGetPartitionKey
+type KeyCol struct { AttNum int; Expr parser.Expr; Type catalog.Type; Collation string; Input, Compare, Hash func }
+type Value struct { Null bool; Kind Kind; V any }      // Kind: MINVALUE, finite, MAXVALUE; V: decoded, comparable
 type BoundInfo struct { ... }                          // PartitionBoundInfoData: Datums, Kinds, Indexes, NullIndex, DefaultIndex, Interleaved
-type Desc struct { Key *Key; Parts []*catalog.Table; Bounds *BoundInfo }
+type Desc struct { Key *Key; Parts []*catalog.Table; Bounds *BoundInfo; Broken []Problem; OldForm bool }
 func Describe(cat, parent) (*Desc, error)              // RelationBuildPartitionDesc, cached per catalog version
 func (d *Desc) Route(vals []Value) int                 // get_partition_for_tuple
 func CheckNewBound(d *Desc, b *Bound) error            // check_new_partition_bound
@@ -97,9 +97,13 @@ func CheckNewBound(d *Desc, b *Bound) error            // check_new_partition_bo
   function of the key type and sorts as `create_range_bounds`, `create_list_bounds` and `create_hash_bounds` do. The order of `Parts` is
   PostgreSQL's canonical order, which `partitionDescOrder` imitates today.
 - Input, comparison and hash functions belong to types and live in the executor, which `catalog` and `optimizer` cannot import. The
-  package has a registry `partition.RegisterType(oid, TypeOps)` filled by the executor's `init`, in the style of
-  `optimizer.EvalConstFunc` (`executor/fold_func.go:11`). A type without an entry is an error at CREATE (42704, "data type %s has no
-  default operator class for access method …"), never a comparison of text. Comparison uses the collation of the key.
+  executor sets two hooks, `partition.ResolveKey` and `partition.ReadBound`, in the style of `optimizer.EvalConstFunc`
+  (`executor/fold_func.go:11`). A registry by type OID would not do: arrays, ranges, composite types, domains and operator classes of
+  users have no fixed OID. A type without a comparison is an error at CREATE, never a comparison of text.
+- Text is compared by bytes, as every operator of goopg does; only a nondeterministic ICU collation uses its own order (`Key.OwnOrder`),
+  and such a table is not pruned. Its hash is that of goopg's collation key, not that of ICU's sort key as in PostgreSQL.
+- jsonb keys use a port of `compareJsonbContainers`. tsvector has no comparison in goopg and is refused (0A000).
+- Ordered append works for RANGE keys of every type.
 - Users: routing (`routeToPartitionDepth`), the check of the default partition, `CheckNewBound`, `partitionBoundsEqual`,
   `satisfies_hash_partition`, and pruning. The string comparers in `catalog`, `partitiondesc.go` and `operators_ddl_partition.go` go away.
 - `CheckNewBound` raises PostgreSQL's errors: `partition "%s" would overlap partition "%s"` and `empty range bound specified for
@@ -116,10 +120,11 @@ The fix would move existing rows to other partitions, so the function is a prope
 `ParsePartitionBoundText` fails and `initdb/open.go:4362` ignores that, so the partition is loaded without a bound and pg_dump writes a statement that is a syntax error.
 CREATE and ATTACH must evaluate the bound (`transformPartitionBoundValue`, parse_utilcmd.c: coerce, fold, no columns or subqueries) and store the value as a typed literal.
 The loader reads the old text too: `&{<pos> <number>}` and `&{<pos> <type> <text>}` give the value back; `&{92 + 0x27cb… 0x27cb…}` holds only Go pointers and is lost. The next rewrite of that pg_class row would
-delete what can still be read, so P17-2a writes the repaired text (`FROM (1.2)`, still the old form) at the first start. A bound that cannot be read makes the table *broken* (below), never one without a bound.
+delete what can still be read, so the loader repairs the text (`FROM (1.2)`, still the old form) in memory and any rewrite of the row stores the repaired one; what cannot be read is kept as it is in `PartitionBound.Stored`. A bound that cannot be read makes the table *broken* (below), never one without a bound. LIST values of other types than integer, string and boolean were written as nothing (`IN (1, )`) and are lost.
 
 **Key.** The key is kept by column name, in memory and in `pg_partitioned_table.partexprs` as the text `RANGE (a)` (`writePartitionedTableRow`, `executor/sys_pg_partitioned_table.go`). RENAME COLUMN changes neither (checked, also after a restart). `Key` holds attribute numbers;
-the loader (`loadPartitionKeysFromHeap`, `initdb/catalog_heap_reload.go`) takes them from `partattrs`, which old rows have right, and uses the text only for expressions and operator classes.
+the loader (`loadPartitionKeysFromHeap`, `initdb/catalog_heap_reload.go`) takes them from `partattrs`, which old rows have right except after RENAME COLUMN (0 there), and uses the text only for expressions and operator classes.
+The old RENAME COLUMN also left the columns of the partitions unrenamed, and the parent then read NULL for them. The loader finds such pairs by position and renames them in memory at each start, with a warning. The catalog's `Table` still keeps the key by name, and RENAME COLUMN now changes it.
 
 **Partition constraint.** `ExecPartitionCheck` (execMain.c) runs for every INSERT, COPY and UPDATE whose result relation is a partition that was named directly, and for a routed row after a BEFORE trigger.
 goopg checks only default partitions reached by routing (`checkDefaultPartitionInsertConstraint`). Repro: `ii1` for 0 to 10, `INSERT INTO ii1 VALUES (15)` succeeds; PostgreSQL raises 23514. ATTACH must scan the table
@@ -174,10 +179,10 @@ it fires ON DELETE CASCADE and needs a column list. If the key already exists in
 
 - **One form per parent.** The form of the present partitions decides that of a new or attached one; a parent without partitions gives the new form. Two hash functions below one parent are therefore impossible. If both forms are found (damage), the table is broken. Each level of a tree has its own form, and pruning stops at the first level in the old one.
 - **Existing code.** `internal/nodes` has `Out`, `Read`, `Const` with PostgreSQL's datum bytes, and constructors for 18 types; column defaults, policies, publications and views use it. New there: `PartitionBoundSpec` and `PartitionRangeDatum` in `ir.go`, `outfuncs.go`, `readfuncs.go`
-  (fields in the order of `outfuncs.funcs.c`, all locations -1). A `Const` for any key type, also uuid, enum and user-defined ones, takes `constlen` and `constbyval` from pg_type and its bytes from the encoder of heap tuples (`executor/codec.go`), not from a constructor per type.
+  (fields in the order of `outfuncs.funcs.c`, all locations -1). A `Const` for any key type, also uuid, enum and user-defined ones, takes `constlen` and `constbyval` from pg_type and its bytes from the encoder of heap tuples (`executor/codec.go`), not from a constructor per type. inet, cidr, macaddr, bit, money and the like are written in PostgreSQL's form; an enum value is its OID; jsonb, ranges and composite values keep goopg's text.
 - **Writer**: the executor, once, in CREATE ... PARTITION OF and ATTACH, after the bound is evaluated. It keeps the string in `PartitionBound.Stored`. Both producers of pg_class rows (`catalog/catalog.go:9203`, `executor/pg18_user_catalog_rows.go:566`) copy `Stored`, so a later ALTER, RENAME or SET SCHEMA cannot change the form. In the old form they copy the old text.
 - **Reader**: `initdb/open.go:4362` chooses by the first character: `{` → `nodes.Read` and the decoder of heap values, otherwise `ParsePartitionBoundText`. An error is no longer ignored: the table is broken.
-- **Key**: the same for `pg_partitioned_table`. New tables get PostgreSQL's row: `partattrs`, `partclass`, `partcollation`, `partexprs` as node list, `partdefid`, updated when the default partition comes or goes (`update_default_partition_oid`). The reader takes both. The catalog shows no rows of this table in SQL today; it shows them after this.
+- **Key**: the same for `pg_partitioned_table`. New tables get PostgreSQL's row: `partattrs`, `partclass`, `partcollation`, `partexprs` as node list (the old key text if goopg cannot write the expression as nodes), `partdefid`, updated when the default partition comes or goes (`update_default_partition_oid`). The reader takes both. The catalog shows no rows of this table in SQL today; it shows them after this.
 
 What the statements do:
 
@@ -201,7 +206,8 @@ Without a stop of the server: `CREATE TABLE new (LIKE old INCLUDING ALL) PARTITI
 The present pruning of foreign targets (`foreigntree.go`) continues for both forms: it never skips local partitions.
 
 **Clusters of PostgreSQL.** goopg cannot read their partitions today: INSERT into the partitioned table stores the row *in the parent itself* (checked for hash and numeric RANGE), where PostgreSQL never looks. With the reader above they work as tables in the new form.
-Refused, until read: relkind `p` without a usable key, or a partition with an unreadable bound. SELECT works; INSERT, COPY, a moving UPDATE, CREATE ... PARTITION OF and ATTACH raise XX000 `invalid relpartbound for relation %u` or `could not read the partition key of relation "%s"`. This refusal is the first commit of P17-2a.
+Refused, until read: relkind `p` without a usable key, or a partition with an unreadable bound. SELECT works; with an unusable key, INSERT, COPY, a moving UPDATE, CREATE ... PARTITION OF and ATTACH raise XX000 `could not read the partition key of relation "%s"`, with an unreadable bound a row that fits no other partition raises 55000 as above.
+Not readable are bounds of the types jsonb, range and composite, whose values goopg stores in another form than PostgreSQL, and key expressions with COALESCE or CASE.
 Rows that an old goopg has already put into the parent: `SELECT count(*) FROM ONLY` does not show them for relkind `p` in PostgreSQL. `check-partitions` reads the heap of a parent that has a file with pages, and `--move` inserts them through the root.
 
 ### Dump and restore
