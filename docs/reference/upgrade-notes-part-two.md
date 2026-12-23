@@ -156,8 +156,8 @@ ALTER INDEX ev_d ATTACH PARTITION ev2_d;
 
 Do this before the data goes anywhere else. `pg_dump` writes the constraint with
 `ALTER TABLE ONLY`: a restore, also in PostgreSQL, gives the same invalid constraint without
-an error message. A PostgreSQL that opens the directory itself does not see that
-the index is invalid, and accepts duplicates and `ON CONFLICT`.
+an error message. A PostgreSQL that opens the directory itself shows such a
+table as empty until then, even after `check-partitions --convert`.
 
 This lists what is still to be done:
 
