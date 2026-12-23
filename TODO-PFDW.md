@@ -201,6 +201,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
 - [ ] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
 - [ ] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
+- [ ] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
 - [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [x] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [x] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
@@ -210,7 +211,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
 - [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
 - [x] P15-20 Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, `to_json`, jsonb `?` and `-`, multiranges, ...); non-immutable casts accepted in generated columns; `IF CASE ... END THEN` in PL/pgSQL; `round`/`ceil`/`floor`/`trunc`/`sign` of an integer are double precision; `div`, `cbrt`; `regtype` and other reg types as arguments of `concat`, `concat_ws`, `format` print their number
-- [ ] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
+- [x] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
 - [x] P14-22a, P14-22b Catalogs that PostgreSQL can read: indexes on catalogs, pg_constraint and pg_depend rows of tables
 - [ ] P14-22 Data directories made by PostgreSQL: tables with dropped columns (`attisdropped`; refused with 0A000 now), INCLUDE indexes written without their columns, indexes that goopg cannot load and does not maintain but PostgreSQL trusts (22c, 22d are left)
 - [x] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions
