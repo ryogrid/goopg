@@ -23138,14 +23138,11 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	return nil
 }
 
-// DropSessionTempObjects removes every temporary relation owned by the session
-// identified by owner ("s<id>"), along with their indexes and ACLs. It backs
-// DISCARD TEMP (drop the calling session's temp objects, keep the namespace) and
-// connection teardown (full cleanup). It does NOT remove the temp namespace
-// itself — DISCARD TEMP keeps it (PostgreSQL reuses pg_temp_N), and session exit
-// calls DropTempNamespace separately. Returns the number of relations dropped.
-// M0118-0009 (temp-schema-cleanup, design 0118-0091).
-func (c *InMemory) DropSessionTempObjects(owner string) int {
+// DropSessionTempObjects removes the temporary relations and enums of a
+// session from memory, and only there. executor.DropSessionTempRelations drops
+// the relations; this is for the enums and for relations it could not drop. It
+// returns the number of relations. The namespace stays (DropTempNamespace).
+func (c *InMemory) DropSessionTempObjects(owner string, dbOid ...uint32) int {
 	if owner == "" {
 		return 0
 	}
@@ -23153,21 +23150,22 @@ func (c *InMemory) DropSessionTempObjects(owner string) int {
 	defer c.mu.Unlock()
 	// The session's temp enums go with its temp namespace. M0095-0004i1.
 	c.dropSessionTempEnumsLocked(owner)
+	ns := c.ns(resolveDBOid(dbOid))
 	var victims []string
-	for k, t := range c.ns(DefaultDBOid).tables {
+	for k, t := range ns.tables {
 		if t != nil && t.Temp && t.TempOwner == owner {
 			victims = append(victims, k)
 		}
 	}
 	for _, k := range victims {
-		tbl := c.ns(DefaultDBOid).tables[k]
-		if idxs, ok := c.ns(DefaultDBOid).byTable[tbl.OID]; ok {
+		tbl := ns.tables[k]
+		if idxs, ok := ns.byTable[tbl.OID]; ok {
 			for idxKey := range idxs {
-				delete(c.ns(DefaultDBOid).indexes, idxKey)
+				delete(ns.indexes, idxKey)
 			}
-			delete(c.ns(DefaultDBOid).byTable, tbl.OID)
+			delete(ns.byTable, tbl.OID)
 		}
-		delete(c.ns(DefaultDBOid).tables, k)
+		delete(ns.tables, k)
 		delete(c.tableACLs, tbl.OID)
 		delete(c.tableACLOrder, tbl.OID)
 		delete(c.aclItems, tbl.OID)
@@ -23175,27 +23173,21 @@ func (c *InMemory) DropSessionTempObjects(owner string) int {
 	return len(victims)
 }
 
-// SessionTempTableNames returns the (bare) names of every temporary relation
-// owned by owner ("s<id>"). It is read-only and is used by temporary-object
-// cleanup (DISCARD TEMP / backend exit) to cascade drops to (possibly non-temp)
-// routines that depend on a temp table's implicit composite rowtype — the
-// rowtype shares the table's name, so the table name is the dependency signal
-// goopg uses in lieu of an OID-level pg_depend graph. Call it BEFORE
-// DropSessionTempObjects (which removes the tables). M0118-0009
-// (temp-schema-cleanup).
-func (c *InMemory) SessionTempTableNames(owner string) []string {
+// SessionTempRelations returns the temporary relations of the session in one
+// database.
+func (c *InMemory) SessionTempRelations(owner string, dbOid ...uint32) []*Table {
 	if owner == "" {
 		return nil
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	var names []string
-	for _, t := range c.ns(DefaultDBOid).tables {
+	var out []*Table
+	for _, t := range c.ns(resolveDBOid(dbOid)).tables {
 		if t != nil && t.Temp && t.TempOwner == owner {
-			names = append(names, t.Name)
+			out = append(out, t)
 		}
 	}
-	return names
+	return out
 }
 
 // DropIndex removes an index from the catalog.

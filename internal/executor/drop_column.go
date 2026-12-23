@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 
@@ -195,6 +196,37 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 	for _, dbOid := range tableCatalogDBOids(ctx) {
 		deleteCatalogRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
 		stampIndexRowsForIndexOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
+		stampConstraintRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
 	}
 	return nil
+}
+
+// dropIndexConstraint is ALTER TABLE ... DROP CONSTRAINT for a constraint that
+// is an index.
+func (o *ddlOp) dropIndexConstraint(tbl *catalog.Table, idx *catalog.Index) error {
+	if idx.PartitionParentOID != 0 {
+		return &ExecError{Code: "42P16", Message: fmt.Sprintf("cannot drop inherited constraint %q of relation %q", idx.Name, tbl.Name)}
+	}
+	return o.dropConstraintIndex(tbl, idx)
+}
+
+// dropConstraintIndex removes a constraint that is an index, and the indexes
+// of the partitions that belong to it.
+func (o *ddlOp) dropConstraintIndex(tbl *catalog.Table, idx *catalog.Index) error {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		for _, part := range im.PartitionChildren(tbl.OID, dbOid) {
+			for _, child := range o.ctx.Catalog.IndexesOnTable(part, dbOid) {
+				if child.PartitionParentOID == idx.OID {
+					if err := o.dropConstraintIndex(part, child); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	if err := o.dropTableIndex(idx); err != nil {
+		return err
+	}
+	return o.syncConstraintCatalogRow(tbl)
 }

@@ -3469,7 +3469,7 @@ func restoreTempShadow(ctx *Context, key string) {
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 		im.RegisterTable(permTbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	}
-	delete(ctx.TempTableShadows, key)
+	setTempShadow(ctx, key, nil)
 }
 
 // createTableHonoringPendingDrop installs a new table, routing through
@@ -3724,6 +3724,11 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if checkName.Schema == "" && !s.Temporary {
 		checkName.Schema = "public"
 	}
+	if s.Temporary {
+		if err := o.applyPendingTempDrop(checkName); err != nil {
+			return err
+		}
+	}
 	if _, exists := o.ctx.Catalog.LookupTable(checkName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
 		// M0134-0023: a name this same session DROPped inside the current
 		// explicit transaction stays physically present in the shared catalog
@@ -3752,13 +3757,15 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 		// restoration when the temp table is later dropped. M0097-0003.
 		if s.Temporary {
 			permTbl, _ := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			// The session's own temporary relation is in the way, not in the
+			// shadow (heap_create_with_catalog).
+			if permTbl.Temp && permTbl.TempOwner != "" && permTbl.TempOwner == sessionTempOwner(o.ctx) {
+				return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
+			}
 			// Save the permanent table in the context's shadow registry for
 			// restoration when the TEMP table is later dropped. M0097-0003.
-			if o.ctx.TempTableShadows == nil {
-				o.ctx.TempTableShadows = make(map[string]*catalog.Table)
-			}
 			key := strings.ToLower(s.Name.Name)
-			o.ctx.TempTableShadows[key] = permTbl
+			setTempShadow(o.ctx, key, permTbl)
 			// Drop the existing catalog entry (heap data preserved at old OID).
 			if err := o.ctx.Catalog.DropTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
@@ -9609,34 +9616,24 @@ func ApplyDeferredRoutineDrops(ctx *Context, sess *BasicSession) {
 	if len(drops) == 0 {
 		return
 	}
-	rs := routineRegistry(ctx)
 	for _, d := range drops {
-		if d.Routine == nil {
-			continue
+		if d.Routine != nil {
+			removeRoutine(ctx, d.Routine)
 		}
-		// Best-effort: the routine may already be gone (e.g. an early-applied
-		// recreate in the same transaction). DropRoutine is idempotent on a
-		// missing routine; skip rather than abort an in-progress commit.
-		if rs != nil {
-			if err := rs.DropRoutine(d.Routine); err == nil {
-				// DU-002 restart-persistence follow-up (M0119-0004, loop #71
-				// ledger resume point). This function only runs at actual
-				// COMMIT (operators_tx.go execCommit / dispatch.go's
-				// simple-query TxCommit case) — never at ROLLBACK, which
-				// discards the deferred entries via TakeDeferredRoutineDrops
-				// without ever calling this — so logging here is inherently
-				// rollback-safe, unlike a log-at-statement-time approach
-				// would be for a deferred-to-commit drop.
-				if ctx.Pool != nil {
-					// B1.2: deferred-at-commit drop journals the pg_proc
-					// heap DELETE (bespoke record retired).
-					_ = deleteRoutineCatalogHeapRow(ctx, d.Routine.OID)
-				}
-			}
-		}
-		funcStats.dropFunction(d.Routine.OID)
-		noteFunctionStatsDrop(ctx, d.Routine.OID)
 	}
+}
+
+// removeRoutine takes a routine out of the registry and deletes its pg_proc
+// row. It may be gone already, for example after CREATE OR REPLACE in the same
+// transaction.
+func removeRoutine(ctx *Context, r *catalog.Routine) {
+	if rs := routineRegistry(ctx); rs != nil {
+		if err := rs.DropRoutine(r); err == nil && ctx.Pool != nil {
+			_ = deleteRoutineCatalogHeapRow(ctx, r.OID)
+		}
+	}
+	funcStats.dropFunction(r.OID)
+	noteFunctionStatsDrop(ctx, r.OID)
 }
 
 func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
@@ -15889,17 +15886,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if uqIdx != nil {
-		if isIM {
-			// P0-E5/M0143-0008: DropUniqueConstraint only unregisters uqIdx
-			// from the name-keyed index maps (like DROP INDEX) — it does not
-			// mutate the *catalog.Index itself — so the existing DROP-inside-
-			// savepoint restore mechanism (RestoreIndex) undoes it verbatim.
-			if sess, ok := o.ctx.Session.(*BasicSession); ok {
-				sess.RecordDDLDrop(DDLDropUndoEntry{Indexes: []*catalog.Index{uqIdx}, SavepointDepth: sess.SavepointDepth()})
-			}
-			im.DropUniqueConstraint(tbl, act.ConstraintName)
-		}
-		return nil
+		return o.dropIndexConstraint(tbl, uqIdx)
 	}
 
 	// 3.5. EXCLUDE constraints — also index-backed like UNIQUE/PRIMARY KEY, but
@@ -15915,15 +15902,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if exclIdx != nil {
-		if isIM {
-			// P0-E5/M0143-0008: see the UNIQUE branch above — same
-			// map-removal-only shape, same RestoreIndex undo path.
-			if sess, ok := o.ctx.Session.(*BasicSession); ok {
-				sess.RecordDDLDrop(DDLDropUndoEntry{Indexes: []*catalog.Index{exclIdx}, SavepointDepth: sess.SavepointDepth()})
-			}
-			im.DropExclusionConstraint(tbl, act.ConstraintName)
-		}
-		return nil
+		return o.dropIndexConstraint(tbl, exclIdx)
 	}
 
 	// 3.7. NOT NULL constraints (contype='n', PG 18+) — matched by constraint
@@ -16065,15 +16044,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 			}
 		}
 	}
-	if isIM {
-		// P0-E5/M0143-0008: see the UNIQUE branch above — same
-		// map-removal-only shape, same RestoreIndex undo path.
-		if sess, ok := o.ctx.Session.(*BasicSession); ok {
-			sess.RecordDDLDrop(DDLDropUndoEntry{Indexes: []*catalog.Index{pkIdx}, SavepointDepth: sess.SavepointDepth()})
-		}
-		im.DropPrimaryKeyConstraint(tbl, act.ConstraintName)
-	}
-	return nil
+	return o.dropIndexConstraint(tbl, pkIdx)
 }
 
 // execAlterTableAlterConstraint handles `ALTER TABLE t ALTER CONSTRAINT name
