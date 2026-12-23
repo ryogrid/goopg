@@ -931,12 +931,18 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// and before the constraints check them, the INSERT path's order
 	// (ExecComputeStoredGenerated in CopyFrom). COPY never computed them, so
 	// a GENERATED ALWAYS ... STORED column was stored NULL (M0146-0055).
-	_ = computeGeneratedColumns(c.cols, row)
+	if c.plan.Table.PartitionMethod == "" {
+		if err := computeStoredGenerated(c.ctx, c.plan.Table, c.cols, row); err != nil {
+			return err
+		}
+	}
 	if c.foreign != nil {
 		return c.storeForeignRow(row)
 	}
 
-	if c.needsConstraints {
+	// A row of a partitioned table is checked against its leaf
+	// (storeRoutedRow), which has the parent's constraints and its own.
+	if c.needsConstraints && c.plan.Table.PartitionMethod == "" {
 
 		// NOT NULL constraint enforcement.
 		for i, col := range c.cols {
@@ -1041,24 +1047,15 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 		return err
 	}
 	leafRow := remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row)
+	if err := computeStoredGenerated(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
+		return err
+	}
 	if err := checkDefaultPartitionInsertConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
 		return err
 	}
-	for i, col := range leaf.Columns {
-		if col.NotNull && i < len(leafRow) && leafRow[i].IsNull() {
-			return &ExecError{
-				Code:    "23502",
-				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, leaf.Name),
-				Detail:  formatRowForDetail(c.ctx, leaf.Columns, leafRow),
-			}
-		}
+	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
+		return err
 	}
-	if len(leaf.CheckConstraints) > 0 {
-		if err := checkConstraints(c.ctx, leaf, leafRow); err != nil {
-			return err
-		}
-	}
-	_ = computeGeneratedColumns(leaf.Columns, leafRow)
 	if err := checkUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
 		return err
 	}

@@ -99,9 +99,9 @@ func (o *mergeOp) Close() error { return nil }
 // The evaluation row has layout: [std || old || new] where std is the
 // post-action row for INSERT/UPDATE and pre-action row for DELETE.
 // M0100-0007.
-func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, oldRow, newRow Row) {
+func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, oldRow, newRow Row) error {
 	if len(o.plan.Returning) == 0 {
-		return
+		return nil
 	}
 	n := len(o.plan.Target.Columns)
 	nullRow := make(Row, n)
@@ -138,10 +138,14 @@ func (o *mergeOp) collectReturningRow(action optimizer.MergeActionKind, oldRow, 
 	o.ctx.MergeNewRow = newRow
 	retRow := make([]Datum, len(o.plan.Returning))
 	for i, expr := range o.plan.Returning {
-		val, _ := evalExpr(expr, combined, o.ctx)
+		val, err := evalExpr(expr, combined, o.ctx)
+		if err != nil {
+			return err
+		}
 		retRow[i] = val
 	}
 	o.retRows = append(o.retRows, retRow)
+	return nil
 }
 
 // Next fires the statement-level triggers around the single processing
@@ -277,9 +281,9 @@ func (o *mergeOp) next() (TupleSlot, error) {
 	scanTables := []*catalog.Table{tbl}
 	if len(tbl.PartitionKey) > 0 {
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			children := im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))
-			if len(children) > 0 {
-				scanTables = children // replace parent with children
+			// Leaves at every level: a sub-partitioned partition has no rows.
+			if leaves := collectDMLPartitionLeaves(im, tbl.OID, o.ctx.Snap.PartitionDetachEpoch, catalog.NamespaceDBOid(tbl.DBOid)); len(leaves) > 0 {
+				scanTables = leaves
 			}
 		}
 	}
@@ -287,6 +291,7 @@ func (o *mergeOp) next() (TupleSlot, error) {
 	if err := refuseForeignHeap(o.ctx, scanTables...); err != nil {
 		return nil, err
 	}
+	on := newJoinQual(o.plan.On)
 	for _, scanTbl := range scanTables {
 		scanRel := o.ctx.Catalog.RelFileNode(scanTbl)
 		// Lock child partitions (parent already locked above).
@@ -366,11 +371,11 @@ func (o *mergeOp) next() (TupleSlot, error) {
 				// copies of the source and target rows.
 				onScratch = appendMergedRow(onScratch, vtTgtRow, srcRows[si].row)
 				combined := onScratch
-				v, err := evalExpr(o.plan.On, combined, o.ctx)
+				ok, err := on.passes(combined, o.ctx)
 				if err != nil {
-					continue
+					return nil, err
 				}
-				if v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
+				if !ok {
 					continue
 				}
 				// ON matched. If a previous source row already matched this target
@@ -391,7 +396,9 @@ func (o *mergeOp) next() (TupleSlot, error) {
 					if !clause.Matched {
 						continue
 					}
-					if !mergeClauseCondMatches(clause, combined, o.ctx) {
+					if ok, err := mergeClauseCondMatches(clause, combined, o.ctx); err != nil {
+						return nil, err
+					} else if !ok {
 						continue
 					}
 					switch clause.Action {
@@ -404,8 +411,7 @@ func (o *mergeOp) next() (TupleSlot, error) {
 							}
 							val, err := evalExpr(clause.UpdateSet[i], combined, o.ctx)
 							if err != nil {
-								newRow[i] = vtTgtRow[i]
-								continue
+								return nil, err
 							}
 							newRow[i] = val
 						}
@@ -414,7 +420,6 @@ func (o *mergeOp) next() (TupleSlot, error) {
 						if cerr := coerceRowForConstraintChecks(tbl.Columns, newRow, func(i int) bool { return i < len(clause.UpdateSet) && clause.UpdateSet[i] != nil }, o.ctx, o.plan.Pos()); cerr != nil {
 							return nil, cerr
 						}
-						_ = computeGeneratedColumns(tbl.Columns, newRow)
 						// tgtRow/newRow in parent order; applyMod remaps to child at write.
 						mods = append(mods, mergePendingMod{rel: scanRel, tblRef: scanTbl, blk: blk, slot: vt.slotIdx,
 							action: optimizer.MergeActionUpdate, newRow: newRow,
@@ -460,7 +465,9 @@ func (o *mergeOp) next() (TupleSlot, error) {
 				if clause.Matched || !clause.BySource {
 					continue
 				}
-				if !mergeClauseCondMatches(clause, combined, o.ctx) {
+				if ok, err := mergeClauseCondMatches(clause, combined, o.ctx); err != nil {
+					return nil, err
+				} else if !ok {
 					continue
 				}
 				switch clause.Action {
@@ -473,8 +480,7 @@ func (o *mergeOp) next() (TupleSlot, error) {
 						}
 						val, err := evalExpr(clause.UpdateSet[i], combined, o.ctx)
 						if err != nil {
-							newRow[i] = utTgtRow[i]
-							continue
+							return nil, err
 						}
 						newRow[i] = val
 					}
@@ -483,7 +489,6 @@ func (o *mergeOp) next() (TupleSlot, error) {
 					if cerr := coerceRowForConstraintChecks(tbl.Columns, newRow, func(i int) bool { return i < len(clause.UpdateSet) && clause.UpdateSet[i] != nil }, o.ctx, o.plan.Pos()); cerr != nil {
 						return nil, cerr
 					}
-					_ = computeGeneratedColumns(tbl.Columns, newRow)
 					// Store tgtRow/newRow in parent order; applyMod remaps to child for write.
 					mods = append(mods, mergePendingMod{
 						rel: ut.rel, tblRef: ut.tblRef, blk: ut.blk, slot: ut.slot,
@@ -540,9 +545,12 @@ func (o *mergeOp) next() (TupleSlot, error) {
 			// Collect RETURNING row using post-EPQ values (mod is a pointer so
 			// applyMod's EPQ re-evaluation of mod.newRow propagates here).
 			if mod.action == optimizer.MergeActionUpdate {
-				o.collectReturningRow(optimizer.MergeActionUpdate, mod.tgtRow, mod.newRow)
+				err = o.collectReturningRow(optimizer.MergeActionUpdate, mod.tgtRow, mod.newRow)
 			} else if mod.action == optimizer.MergeActionDelete {
-				o.collectReturningRow(optimizer.MergeActionDelete, mod.tgtRow, nil)
+				err = o.collectReturningRow(optimizer.MergeActionDelete, mod.tgtRow, nil)
+			}
+			if err != nil {
+				return nil, err
 			}
 			// Raise duplicate-source error AFTER the apply (and any epqWait blocking)
 			// so concurrent callers see the <waiting...> / <...completed> sequence that
@@ -561,7 +569,7 @@ func (o *mergeOp) next() (TupleSlot, error) {
 			continue
 		}
 		for _, clause := range o.plan.Clauses {
-			if clause.Matched {
+			if clause.Matched || clause.BySource {
 				continue
 			}
 			if clause.Action != optimizer.MergeActionInsert && clause.Action != optimizer.MergeActionDoNothing {
@@ -571,7 +579,7 @@ func (o *mergeOp) next() (TupleSlot, error) {
 			if clause.Condition != nil {
 				cv, err := evalExpr(clause.Condition, sr.row, o.ctx)
 				if err != nil {
-					continue
+					return nil, err
 				}
 				if cv.IsNull() || cv.Kind != KindBool || !cv.BoolValue() {
 					continue
@@ -608,7 +616,9 @@ func (o *mergeOp) next() (TupleSlot, error) {
 			// default-substitution machinery as plain INSERT (no separate
 			// default-skipping code path; see
 			// postgres/src/backend/executor/nodeModifyTable.c ExecMergeMatched).
-			applyDefaultsForMissing(tbl.Columns, row, insertMissing, ctxSeqDBOid(o.ctx))
+			if err := fillMissingDefaults(o.ctx, tbl.Columns, row, insertMissing); err != nil {
+				return nil, err
+			}
 			autoGenerateSerialValues(o.ctx, tbl.Name, tbl.Columns, row, insertMissing)
 			// The INSERT path's coercion of the provided values to the
 			// column types (assignment coercion, range checks), before
@@ -619,7 +629,6 @@ func (o *mergeOp) next() (TupleSlot, error) {
 			if err := applyDefaultNumericTypmods(tbl.Columns, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {
 				return nil, err
 			}
-			_ = computeGeneratedColumns(tbl.Columns, row)
 
 			// Partition routing: route the row to the correct leaf partition.
 			insertTbl := tbl
@@ -634,7 +643,6 @@ func (o *mergeOp) next() (TupleSlot, error) {
 						insertTbl = part
 						insertRel = o.ctx.Catalog.RelFileNode(part)
 						row = remapRowForPartition(tbl.Columns, part.Columns, row)
-						_ = computeGeneratedColumns(part.Columns, row)
 					}
 				}
 			}
@@ -655,7 +663,9 @@ func (o *mergeOp) next() (TupleSlot, error) {
 			// CHECK and domain constraints, checked against the routed leaf
 			// so a partition's error names the partition, as insertOp does.
 			// The INSERT action skipped all three (M0146-0075).
-			_ = computeGeneratedColumns(insertTbl.Columns, row)
+			if err := computeStoredGenerated(o.ctx, insertTbl, insertTbl.Columns, row); err != nil {
+				return nil, err
+			}
 			if err := checkRowConstraintsForWrite(o.ctx, insertTbl, insertTbl.Columns, row); err != nil {
 				return nil, err
 			}
@@ -682,7 +692,9 @@ func (o *mergeOp) next() (TupleSlot, error) {
 				}
 			}
 			o.rowsAffected++
-			o.collectReturningRow(optimizer.MergeActionInsert, nil, row)
+			if err := o.collectReturningRow(optimizer.MergeActionInsert, nil, row); err != nil {
+				return nil, err
+			}
 			break // first matching clause wins
 		}
 	}
@@ -725,7 +737,18 @@ func (o *mergeOp) applyMod(rel storage.RelFileNode, tbl *catalog.Table, n int, m
 		}
 		switch mod.action {
 		case optimizer.MergeActionUpdate:
-			err = mergeApplyUpdate(o.ctx, rel, tbl, tbl.Columns, mod.blk, mod.slot, writeNewRow, writeTgtRow, destRel, destCols, destTbl, o.plan.Pos(), o.updateColumns())
+			var stored Row
+			err = mergeApplyUpdate(&stored, o.ctx, rel, tbl, tbl.Columns, mod.blk, mod.slot, writeNewRow, writeTgtRow, destRel, destCols, destTbl, o.plan.Pos(), o.updateColumns())
+			if err == nil {
+				if stored == nil {
+					return false, nil // suppressed by a BEFORE trigger
+				}
+				// RETURNING shows the row as stored: triggers and generated columns.
+				if destTbl != parentTbl {
+					stored = remapRowForPartition(destCols, parentTbl.Columns, stored)
+				}
+				mod.newRow = stored
+			}
 		case optimizer.MergeActionDelete:
 			err = mergeApplyDelete(o.ctx, rel, tbl, tbl.Columns, mod.blk, mod.slot, writeTgtRow, o.plan.Pos())
 		default:
@@ -750,8 +773,11 @@ func (o *mergeOp) applyMod(rel storage.RelFileNode, tbl *catalog.Table, n int, m
 		}
 		// Re-evaluate WHEN MATCHED conditions against the new live row.
 		combined := mergedRow(epqTgtNorm, mod.srcRow)
-		v, evErr := evalExpr(o.plan.On, combined, o.ctx)
-		if evErr != nil || v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
+		onOK, evErr := newJoinQual(o.plan.On).passes(combined, o.ctx)
+		if evErr != nil {
+			return false, evErr
+		}
+		if !onOK {
 			// ON failed after EPQ: the concurrent commit changed the target row
 			// so it no longer matches this source. Report the live row so the
 			// caller can route it through WHEN NOT MATCHED BY SOURCE. M0100-0007.
@@ -767,7 +793,9 @@ func (o *mergeOp) applyMod(rel storage.RelFileNode, tbl *catalog.Table, n int, m
 			if !clause.Matched {
 				continue
 			}
-			if !mergeClauseCondMatches(clause, combined, o.ctx) {
+			if ok, err := mergeClauseCondMatches(clause, combined, o.ctx); err != nil {
+				return false, err
+			} else if !ok {
 				continue
 			}
 			switch clause.Action {
@@ -778,7 +806,10 @@ func (o *mergeOp) applyMod(rel storage.RelFileNode, tbl *catalog.Table, n int, m
 						newRow[i] = epqTgtNorm[i]
 						continue
 					}
-					val, _ := evalExpr(clause.UpdateSet[i], combined, o.ctx)
+					val, err := evalExpr(clause.UpdateSet[i], combined, o.ctx)
+					if err != nil {
+						return false, err
+					}
 					newRow[i] = val
 				}
 				// SET values take the column type and typmod (assignment coercion,
@@ -786,7 +817,6 @@ func (o *mergeOp) applyMod(rel storage.RelFileNode, tbl *catalog.Table, n int, m
 				if cerr := coerceRowForConstraintChecks(parentTbl.Columns, newRow, func(i int) bool { return i < len(clause.UpdateSet) && clause.UpdateSet[i] != nil }, o.ctx, o.plan.Pos()); cerr != nil {
 					return false, cerr
 				}
-				_ = computeGeneratedColumns(parentTbl.Columns, newRow)
 				mod.blk = epqErr.newBlk
 				mod.slot = epqErr.newSlot
 				mod.tgtRow = epqTgtNorm // parent order for RETURNING
@@ -854,7 +884,9 @@ func (o *mergeOp) applyNotMatchedBySource(epqRel storage.RelFileNode, epqTbl *ca
 		if clause.Matched || !clause.BySource {
 			continue
 		}
-		if !mergeClauseCondMatches(clause, combined, o.ctx) {
+		if ok, err := mergeClauseCondMatches(clause, combined, o.ctx); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		switch clause.Action {
@@ -865,7 +897,10 @@ func (o *mergeOp) applyNotMatchedBySource(epqRel storage.RelFileNode, epqTbl *ca
 					newRow[i] = tgtRow[i]
 					continue
 				}
-				val, _ := evalExpr(clause.UpdateSet[i], combined, o.ctx)
+				val, err := evalExpr(clause.UpdateSet[i], combined, o.ctx)
+				if err != nil {
+					return err
+				}
 				newRow[i] = val
 			}
 			// SET values take the column type and typmod (assignment coercion,
@@ -873,7 +908,6 @@ func (o *mergeOp) applyNotMatchedBySource(epqRel storage.RelFileNode, epqTbl *ca
 			if cerr := coerceRowForConstraintChecks(parentTbl.Columns, newRow, func(i int) bool { return i < len(clause.UpdateSet) && clause.UpdateSet[i] != nil }, o.ctx, o.plan.Pos()); cerr != nil {
 				return cerr
 			}
-			_ = computeGeneratedColumns(parentTbl.Columns, newRow)
 			mod := &mergePendingMod{
 				rel: epqRel, tblRef: epqTbl,
 				blk: blk, slot: slot,
@@ -885,7 +919,9 @@ func (o *mergeOp) applyNotMatchedBySource(epqRel storage.RelFileNode, epqTbl *ca
 			}
 			if applied {
 				o.rowsAffected++
-				o.collectReturningRow(optimizer.MergeActionUpdate, tgtRow, newRow)
+				if err := o.collectReturningRow(optimizer.MergeActionUpdate, mod.tgtRow, mod.newRow); err != nil {
+					return err
+				}
 			}
 		case optimizer.MergeActionDelete:
 			mod := &mergePendingMod{
@@ -899,7 +935,9 @@ func (o *mergeOp) applyNotMatchedBySource(epqRel storage.RelFileNode, epqTbl *ca
 			}
 			if applied {
 				o.rowsAffected++
-				o.collectReturningRow(optimizer.MergeActionDelete, tgtRow, nil)
+				if err := o.collectReturningRow(optimizer.MergeActionDelete, tgtRow, nil); err != nil {
+					return err
+				}
 			}
 		case optimizer.MergeActionDoNothing:
 			// skip
@@ -947,15 +985,15 @@ func appendMergedRow(dst, tgt, src Row) Row {
 
 // mergeClauseCondMatches reports whether clause.Condition is nil (always matches)
 // or evaluates to true against row.
-func mergeClauseCondMatches(clause *optimizer.MergeWhenClause, row Row, ctx *Context) bool {
+func mergeClauseCondMatches(clause *optimizer.MergeWhenClause, row Row, ctx *Context) (bool, error) {
 	if clause.Condition == nil {
-		return true
+		return true, nil
 	}
 	v, err := evalExpr(clause.Condition, row, ctx)
 	if err != nil {
-		return false
+		return false, err
 	}
-	return !v.IsNull() && v.Kind == KindBool && v.BoolValue()
+	return !v.IsNull() && v.Kind == KindBool && v.BoolValue(), nil
 }
 
 // mergeApplyUpdate stamps xmax on the old tuple and writes a new version.
@@ -966,7 +1004,8 @@ func mergeClauseCondMatches(clause *optimizer.MergeWhenClause, row Row, ctx *Con
 // mergeApplyUpdate writes a MERGE MATCHED UPDATE.  destRel/destCols specify the
 // destination partition for cross-partition moves (same as rel/cols when the row
 // stays in the same partition). M0100-0007.
-func mergeApplyUpdate(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, blk storage.BlockNumber, slot uint16, newRow, tgtRow Row, destRel storage.RelFileNode, destCols []catalog.Column, destTbl *catalog.Table, pos int, updCols map[string]bool) error {
+// *stored receives the row as written, nil if a trigger suppressed it.
+func mergeApplyUpdate(stored *Row, ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, blk storage.BlockNumber, slot uint16, newRow, tgtRow Row, destRel storage.RelFileNode, destCols []catalog.Column, destTbl *catalog.Table, pos int, updCols map[string]bool) error {
 	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 	if err != nil {
 		return &ExecError{Code: "XX000", Pos: pos, Message: err.Error()}
@@ -1037,6 +1076,15 @@ func mergeApplyUpdate(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 			return nil // trigger RETURN NULL — skip this row
 		}
 		newRow = retRow
+	}
+
+	// ExecUpdatePrepareSlot: after the BEFORE triggers.
+	genTbl := destTbl
+	if genTbl == nil {
+		genTbl = tbl
+	}
+	if err := computeStoredGenerated(ctx, genTbl, destCols, newRow); err != nil {
+		return err
 	}
 
 	// ExecConstraints on the new row, as every UPDATE write path does
@@ -1118,6 +1166,7 @@ func mergeApplyUpdate(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	if werr != nil {
 		return werr
 	}
+	*stored = newRow
 	// The new version is written non-HOT, so every index on the destination
 	// needs an entry for it, as UPDATE's index path files one
 	// (ExecUpdate → ExecInsertIndexTuples, execIndexing.c). Without it an

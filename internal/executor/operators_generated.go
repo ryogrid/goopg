@@ -25,8 +25,114 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
+
+// generatedCol is a generation expression compiled for one column list.
+type generatedCol struct {
+	idx  int
+	expr optimizer.Expr
+}
+
+// computeStoredGenerated is ExecComputeStoredGenerated (nodeModifyTable.c): it
+// computes the generated columns of row, a row of tbl laid out as cols, with the
+// normal evaluator, and raises its errors. goopg stores virtual columns too, so
+// their errors are raised at the write, PostgreSQL's when they are read.
+func computeStoredGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row) error {
+	if len(cols) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = &Context{}
+	}
+	gen, ok := ctx.generatedCols[&cols[0]]
+	if !ok {
+		var err error
+		if gen, err = compileGenerated(ctx, tbl, cols); err != nil {
+			return err
+		}
+		if ctx.generatedCols == nil {
+			ctx.generatedCols = map[*catalog.Column][]generatedCol{}
+		}
+		ctx.generatedCols[&cols[0]] = gen
+	}
+	if len(gen) == 0 {
+		return nil
+	}
+	vals := make([]Datum, len(gen))
+	for k, g := range gen {
+		v, err := evalExpr(g.expr, row, ctx)
+		if err != nil {
+			return err
+		}
+		vals[k] = v.MaterializeArena()
+	}
+	for k, g := range gen {
+		row[g.idx] = vals[k]
+	}
+	return coerceRowForConstraintChecks(cols, row, func(i int) bool { return cols[i].GeneratedExpr != "" }, ctx, 0)
+}
+
+func compileGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column) ([]generatedCol, error) {
+	var out []generatedCol
+	var cat catalog.Catalog
+	over := catalog.Table{}
+	if tbl != nil {
+		over.OID, over.Name, over.Schema, over.DBOid = tbl.OID, tbl.Name, tbl.Schema, tbl.DBOid
+	}
+	over.Columns = cols
+	for i := range cols {
+		if cols[i].GeneratedExpr == "" || cols[i].Dropped {
+			continue
+		}
+		if cat == nil && ctx.Catalog != nil {
+			cat = ctxPlanCatalog(ctx)
+		}
+		e, err := optimizer.VirtualColumnExpr(cat, &over, i)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, generatedCol{i, e})
+	}
+	return out, nil
+}
+
+// fillMissingDefaults computes the DEFAULT of each column with missing[i] set
+// (slot_fill_defaults of the apply worker, rewriteTargetListIU elsewhere). A
+// column without a DEFAULT keeps its value.
+func fillMissingDefaults(ctx *Context, cols []catalog.Column, row Row, missing []bool) error {
+	filled := false
+	has := func(i int) bool {
+		return i < len(missing) && missing[i] && cols[i].DefaultExpr != nil
+	}
+	for i := range cols {
+		if !has(i) {
+			continue
+		}
+		e, ok := ctx.columnDefaults[cols[i].DefaultExpr]
+		if !ok {
+			var err error
+			if e, err = optimizer.ResolveColumnDefault(cols[i].DefaultExpr, ctxPlanCatalog(ctx)); err != nil {
+				return err
+			}
+			if ctx.columnDefaults == nil {
+				ctx.columnDefaults = map[parser.Expr]optimizer.Expr{}
+			}
+			ctx.columnDefaults[cols[i].DefaultExpr] = e
+		}
+		v, err := evalExprSlot(e, nil, ctx)
+		if err != nil {
+			return err
+		}
+		row[i] = v.MaterializeArena()
+		filled = true
+	}
+	if !filled {
+		return nil
+	}
+	return coerceRowForConstraintChecks(cols, row, has, ctx, 0)
+}
 
 // computeGeneratedColumns fills in any generated-column slots in row that
 // were left as NullDatum by the INSERT/UPDATE logic.  cols is the table's

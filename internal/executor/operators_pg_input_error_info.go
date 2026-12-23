@@ -45,11 +45,17 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 
 	// Evaluate the arguments.
 	valDatum, err := evalExpr(o.plan.Value, nil, o.ctx)
-	if err != nil || valDatum.IsNull() {
+	if err != nil {
+		return nil, err
+	}
+	if valDatum.IsNull() {
 		return nil, EOF
 	}
 	typDatum, err := evalExpr(o.plan.Type, nil, o.ctx)
-	if err != nil || typDatum.IsNull() {
+	if err != nil {
+		return nil, err
+	}
+	if typDatum.IsNull() {
 		return nil, EOF
 	}
 

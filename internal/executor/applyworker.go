@@ -489,16 +489,6 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 				r.local.Name, i)
 		}
 	}
-	// Subscriber-extra columns (missing[i]=true): evaluate the column's
-	// DEFAULT clause so logical replication preserves CREATE TABLE
-	// DEFAULT semantics across schema-extended subscribers. Mirrors
-	// upstream's slot_fill_defaults() in
-	// src/backend/replication/logical/worker.c. Columns with no DEFAULT
-	// stay NullDatum (matches PG's behaviour when NOT NULL is absent;
-	// a NOT NULL column without DEFAULT will fail the heap write).
-	// M0103-0007 rung 13 — see docs/design/0103-0036.
-	applyDefaultsForMissing(r.local.Columns, row, missing, w.dbOid())
-
 	// writeHeapRow expects a Context carrying Pool / Tx. Build
 	// a minimal one — the apply worker doesn't have a session
 	// or planner state.
@@ -514,6 +504,17 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 		if snap, serr := w.txnMgr.SnapshotFor(w.currentTx); serr == nil {
 			ctx.Snap = snap
 		}
+	}
+	// Subscriber-extra columns (missing[i]=true): evaluate the column's
+	// DEFAULT clause so logical replication preserves CREATE TABLE
+	// DEFAULT semantics across schema-extended subscribers. Mirrors
+	// upstream's slot_fill_defaults() in
+	// src/backend/replication/logical/worker.c. Columns with no DEFAULT
+	// stay NullDatum (matches PG's behaviour when NOT NULL is absent;
+	// a NOT NULL column without DEFAULT will fail the heap write).
+	// M0103-0007 rung 13 — see docs/design/0103-0036.
+	if err := fillMissingDefaults(ctx, r.local.Columns, row, missing); err != nil {
+		return err
 	}
 	// A subscriber-only serial or identity column takes its sequence's
 	// next value, as slot_fill_defaults' nextval() default does in PG
@@ -558,7 +559,9 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// ExecComputeStoredGenerated after the BEFORE ROW triggers: the
 	// subscriber computes its own generated columns (a published column
 	// never maps onto one — columnMap rejects that).
-	_ = computeGeneratedColumns(tgt.Columns, row)
+	if err := computeStoredGenerated(ctx, tgt, tgt.Columns, row); err != nil {
+		return err
+	}
 
 	rel := w.cat.RelFileNode(tgt)
 	// insert_exists / multiple_unique_conflicts (CheckAndReportConflict).
@@ -928,7 +931,9 @@ func applyUpdateFound(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table,
 	// The subscriber's generated columns are recomputed from the new row
 	// (ExecComputeStoredGenerated in ExecSimpleRelationUpdate), after any
 	// BEFORE ROW trigger has run.
-	_ = computeGeneratedColumns(cols, newRow)
+	if err := computeStoredGenerated(ctx, tbl, cols, newRow); err != nil {
+		return err
+	}
 	if found != nil {
 		if err := applyDeleteTuple(ctx, rel, found.ptr); err != nil {
 			return err

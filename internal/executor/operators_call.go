@@ -93,13 +93,18 @@ func (o *callOp) Open(ctx *Context) error {
 	// OUT param values will be replaced with NULL after name-reordering below.
 	frame := newPLpgSQLFrame()
 	args := make([]Datum, len(st.Args))
+	var argErrs []error // by caller position, nil if none
 	for i, arg := range st.Args {
 		d, err := evalPLpgSQLExpr(arg, frame, ctx)
 		if err != nil {
 			// For OUT param placeholder expressions like 1/0, PG says the expression
-			// is "not evaluated". Swallow execution errors and use NULL so that e.g.
-			// CALL ptest9(1/0) succeeds. Type-mismatch errors remain via matching below.
+			// is "not evaluated", so CALL ptest9(1/0) succeeds. Which arguments are
+			// OUT is known after the resolution: argumentError raises the others.
 			args[i] = NullDatum
+			if argErrs == nil {
+				argErrs = make([]error, len(st.Args))
+			}
+			argErrs[i] = err
 		} else {
 			args[i] = d
 		}
@@ -202,6 +207,10 @@ func (o *callOp) Open(ctx *Context) error {
 
 	r := o.routine
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
+		return err
+	}
+
+	if err := callArgumentError(r, callerArgNames, argErrs); err != nil {
 		return err
 	}
 
@@ -804,4 +813,28 @@ func isKnownBuiltinFunction(name string) bool {
 		return true
 	}
 	return false
+}
+
+// callArgumentError returns the first error among the arguments of a CALL that
+// are evaluated: those of OUT parameters are not (ExecuteCallStmt).
+func callArgumentError(r *catalog.Routine, names []string, errs []error) error {
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		param := -1
+		if i < len(names) && names[i] != "" {
+			for j, n := range r.ArgNames {
+				if strings.EqualFold(n, names[i]) {
+					param = j
+				}
+			}
+		} else if len(errs) == len(r.ArgTypes) {
+			param = i
+		}
+		if param < 0 || param >= len(r.ArgModes) || r.ArgModes[param] != "o" {
+			return err
+		}
+	}
+	return nil
 }
