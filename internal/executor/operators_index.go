@@ -1573,7 +1573,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		slot.RUnlock()
 		o.ctx.Pool.Unpin(slot)
 		if decErr != nil {
-			continue // skip undecodable tuple (consistent with scanMatching)
+			return nil, unreadableTuple(o.heapRel, storage.ItemPointer{Block: ptr.Block, Offset: actualSlot}, decErr)
 		}
 		row := o.scanRow
 		// Convert KindString enum column values to KindEnum (sort order) so
@@ -1590,8 +1590,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 	if needsDetoastPrefix(row, survivorBound) {
 		detoasted, err := DetoastRowBound(o.ctx, o.heapRel, o.plan.Table.Columns, row, survivorBound)
 			if err != nil {
-				// Skip undetoastable tuple, try the next TID.
-				continue
+				return nil, err
 			}
 			row = detoasted
 		}

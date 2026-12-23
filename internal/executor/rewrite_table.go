@@ -3,7 +3,6 @@ package executor
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -308,51 +307,16 @@ func scanForRewrite(ctx *Context, rel storage.RelFileNode, cols []catalog.Column
 }
 
 func scanForRewriteTID(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, fn func(storage.ItemPointer, Row) error) error {
-	n, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return &ExecError{Code: "XX000", Message: err.Error()}
-	}
 	snap := ctx.Snap
 	if ctx.TxnMgr != nil {
 		snap = ctx.TxnMgr.FreshSnapshot()
 	}
-	buf := make(storage.Page, storage.BlockSize)
-	for blk := storage.BlockNumber(0); blk < n; blk++ {
-		if err := checkInterrupts(ctx); err != nil {
-			return err
-		}
-		if err := readPageCopy(ctx, rel, blk, buf); err != nil {
-			return err
-		}
-		if storage.IsNew(buf) {
-			continue
-		}
-		count, err := storage.PageLinePointerCount(buf)
-		if err != nil {
-			return &ExecError{Code: "XX001", Message: fmt.Sprintf("invalid page in block %d of relation %d: %v", blk, rel.RelOid, err)}
-		}
-		for i := uint16(1); i <= uint16(count); i++ {
-			tuple, err := storage.PageGetHeapTuple(buf, i)
-			if errors.Is(err, storage.ErrUnsupportedItem) {
-				continue // not a tuple: unused, dead or redirected
-			}
-			if err != nil {
-				return &ExecError{Code: "XX001", Message: fmt.Sprintf("invalid tuple (%d,%d) of relation %d: %v", blk, i, rel.RelOid, err)}
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-				continue
-			}
-			row := make(Row, len(cols))
-			natts := int(tuple.Header.Infomask2 & 0x07FF)
-			if err := DecodeRowIntoMctxPGTuple(row, cols, tuple.Data, tuple.Bitmap, natts, nil); err != nil {
-				return &ExecError{Code: "XX001", Message: fmt.Sprintf("could not read tuple (%d,%d) of relation %d: %v", blk, i, rel.RelOid, err)}
-			}
-			if err := fn(storage.ItemPointer{Block: blk, Offset: i}, row); err != nil {
-				return err
-			}
-		}
+	live := func(h *storage.HeapTupleHeader) bool {
+		return transam.TupleVisibleSubxact(*h, snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact)
 	}
-	return nil
+	return scanHeap(ctx, rel, cols, live, func(ptr storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+		return false, fn(ptr, row)
+	})
 }
 
 // noLogical opens the window in which inserts into the new files are not

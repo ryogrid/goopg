@@ -555,8 +555,10 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 				continue
 			}
 			row, err := DecodeHeapTupleRow(toastCols, t, nil)
-			if err != nil || len(row) < 3 {
-				continue
+			if err != nil {
+				slot.RUnlock()
+				ctx.Pool.Unpin(slot)
+				return nil, unreadableTuple(toastRel, storage.ItemPointer{Block: blk, Offset: s}, err)
 			}
 			if row[0].Kind != KindInt || uint32(row[0].Int) != oid {
 				continue
