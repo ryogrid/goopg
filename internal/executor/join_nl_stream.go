@@ -186,6 +186,9 @@ func (o *joinOp) openNestedLoop(ctx *Context, captureCTID bool) error {
 		// store_sales (M0146-0010b, design doc m0146-0010-materialize-node.md
 		// §7).
 		inner = rs
+	} else if rescansItself(o.right) && o.plan.Type != optimizer.JoinTypeRight && o.plan.Type != optimizer.JoinTypeFull {
+		// RIGHT and FULL need the rows in the same order in every pass.
+		inner = &rescanByReexec{op: o.right, ctx: ctx, reopen: true}
 	} else if nlBareReexec {
 		// The strict bare-inner arm: no Materialize node means PG's cost
 		// model priced (and chose) a rescan that RE-EXECUTES the inner —

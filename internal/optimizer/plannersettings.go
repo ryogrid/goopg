@@ -78,13 +78,6 @@ type PlannerSettings struct {
 	// the input's disabled_nodes count (costsize.c:2144). The producer
 	// (sortPathFor) still builds the Sort path when off, so a query whose
 	// only legal plan sorts still plans.
-	//
-	// There is deliberately no EnableMaterial SESSION wire: M0146-0010 added
-	// the Material path and reads the toggle through cp.enableMaterial
-	// (materialize.go), but no registry bridge carries the GUC into
-	// PlannerSettings — the flag exists so tests can close the producer, not
-	// because a session can reach it yet. Deferred with the rest of the
-	// P2-02 remainder.
 	EnableSort bool
 
 	// EnableIncrementalSort is PG's `enable_incremental_sort` (default on).
@@ -98,7 +91,6 @@ type PlannerSettings struct {
 	// EnableMaterial is PG's `enable_material` — a generation gate at the
 	// producer (joinpath.c:1897), not a counted flag like the methods above:
 	// the matpath is simply never created when it is off.
-	// PlannerSettings.costParams copies it; nothing sets it from the session.
 	EnableMaterial bool
 
 	// EnableSeqScan / EnableIndexScan / EnableBitmapScan are PG's

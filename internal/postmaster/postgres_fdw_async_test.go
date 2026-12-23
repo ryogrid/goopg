@@ -25,9 +25,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 		`\plan INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 		`INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 	},
-	"a rescan replays the rows that were kept, where PostgreSQL reads them again": {
-		`INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
-	},
 	"a join has no parameterized path into an append": {
 		`\plan SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
 		`SELECT * FROM local_tbl, async_pt WHERE local_tbl.a = async_pt.a AND local_tbl.c = 'bar'`,
@@ -133,8 +130,12 @@ var (
 )
 
 // asRecorded leaves out the parentheses that goopg has around a function call as
-// a filter, for local tables too.
+// a filter, for local tables too, the line about the storage of a Materialize
+// node, which goopg does not have, and the numbers of prepared statements, which
+// depend on the connection that answers first.
 func asRecorded(reply string) string {
+	reply = regexp.MustCompile(`(?m)^.*  Storage: Memory  Maximum Storage: .*\n`).ReplaceAllString(reply, "")
+	reply = regexp.MustCompile(`pgsql_fdw_prep_\d+`).ReplaceAllString(reply, "pgsql_fdw_prep")
 	return byServer(regexp.MustCompile(`(?m)(Filter: )\((leq\([^()]*\))\)$`).ReplaceAllString(reply, "$1$2"))
 }
 

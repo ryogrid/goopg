@@ -316,6 +316,8 @@ func (o *materializeOp) Close() error {
 type rescanByReexec struct {
 	op  Operator
 	ctx *Context
+	// reopen: op rescans itself when it is opened again (rescansItself).
+	reopen bool
 	// started is set by the first Next since the last Open/Rescan. A Rescan
 	// on a never-started inner is a no-op: PG's ExecReScan there only rewinds
 	// state, but goopg's Close+Open can rebuild an expensive subtree (a hash
@@ -338,10 +340,43 @@ func (r *rescanByReexec) Rescan() error {
 		return nil
 	}
 	r.started = false
-	if err := r.op.Close(); err != nil {
-		return err
+	if !r.reopen {
+		if err := r.op.Close(); err != nil {
+			return err
+		}
 	}
 	return r.op.Open(r.ctx)
+}
+
+// rescansItself reports whether Open on the open op is its ExecReScan, with
+// all that a new scan can keep, such as a remote cursor. A nested loop runs such
+// an inner side again; any other keeps its rows in the join (nlBareReexec).
+func rescansItself(op Operator) bool {
+	for {
+		switch o := op.(type) {
+		case *instrumentedOp:
+			op = o.inner
+		case *projectOp:
+			op = o.child
+		case *filterOp:
+			op = o.child
+		case *opNodeOperator:
+			i := o.idx
+			for i != noChild && (o.tree.ops[i].Kind == OpFilter || o.tree.ops[i].Kind == OpProject) {
+				i = o.tree.ops[i].childA
+			}
+			if i == noChild || o.tree.ops[i].Kind != OpAdapter {
+				return false
+			}
+			op = o.tree.ops[i].state.(*opAdapterState).op
+		case *foreignScanOp:
+			return o.plan.Operation == optimizer.ForeignSelect
+		case *asyncAppendOp:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // planMaterializeOp digs the materializeOp a `*optimizer.Materialize` plan

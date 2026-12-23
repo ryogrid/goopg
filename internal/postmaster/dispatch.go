@@ -1719,6 +1719,7 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readBool("enable_indexscan", &ps.EnableIndexScan)
 	readBool("enable_bitmapscan", &ps.EnableBitmapScan)
 	readBool("enable_sort", &ps.EnableSort)
+	readBool("enable_material", &ps.EnableMaterial)
 	readBool("enable_incremental_sort", &ps.EnableIncrementalSort)
 	readBool("enable_hashjoin", &ps.EnableHashJoin)
 	readBool("enable_parallel_hash", &ps.EnableParallelHash)
@@ -1852,6 +1853,8 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		bit(ps.EnableMergeJoin),
 		bit(ps.EnableNestLoop),
 		bit(ps.EnableSort),
+		bit(ps.EnableMaterial),
+		bit(ps.EnableIncrementalSort),
 		bit(ps.EnableSeqScan),
 		bit(ps.EnableIndexScan),
 		bit(ps.EnableBitmapScan),
