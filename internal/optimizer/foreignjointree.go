@@ -9,8 +9,8 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// The join search declines FROM lists with a FULL join, and outer joins nested
-// in ways its leaf list cannot express. Their joins stay as written. This pass
+// The join search declines some FROM lists, such as those with a LATERAL item
+// that is not flattened. Their joins stay as written. This pass
 // then offers each of them to the foreign data wrapper, from the bottom up.
 
 // foreignTree is a part of such a FROM list: a relation or a join.
@@ -405,6 +405,7 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	j.FilterImplied = make([]bool, len(j.Filters))
 
 	rel := newRelOptInfo(1, foreignTreeRows(x, left, right), 0)
+	j.OnSel = min(1, rel.Rows/max(1, left.Rel.Rows*right.Rel.Rows))
 	c := newForeignJoinContext(left.Env, rel, j)
 	b.number++
 	c.joinNumber = b.number

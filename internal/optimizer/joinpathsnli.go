@@ -325,12 +325,7 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 	// parameterized probe — unmatched preserved rows surface from no probe
 	// execution, so no driver (fused NLI, decomposed lateral, bitmap) can
 	// emit them (Q13 dropped its 50,000 zero-order customers, 34→33 rows).
-	// The admitted set mirrors partialHashJoinTypeOK (Inner/Left/Semi/Anti);
-	// FULL never reaches here (jointypeForDirection declines it). The Right
-	// direction itself stays legal for hash/merge/plain-NL — only this arm
-	// declines, and addNestLoopPath must keep admitting Right (a complete
-	// inner is sweepable by the generic driver).
-	if jt == parser.JoinRight {
+	if !nestJoinOK(jt) {
 		noteNLIPathGate(jt, "jointype-right")
 		return
 	}

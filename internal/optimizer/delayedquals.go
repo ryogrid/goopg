@@ -50,6 +50,28 @@ func completedJoins(rels, scope RelSet, links []outerChainLink, sjis []*SpecialJ
 	}
 }
 
+// semiQualScope reports whether the condition c of a pulled-up subquery reads a
+// relation of nullable, and the relations whose joins are below it. The
+// condition of an antijoin does not wait: it is applied at that join alone, which
+// has the outer join in its min_lefthand.
+func semiQualScope(c Expr, nullable RelSet, sjis []*SpecialJoinInfo, spans []leafSpan) (RelSet, bool) {
+	rels, ok := relidsWithSublinks(c, spans)
+	if !ok || !relsOverlap(rels, nullable) || sublinkReadsRow(c) {
+		return 0, false
+	}
+	var of *SpecialJoinInfo
+	for _, sj := range sjis {
+		if (sj.Jointype == parser.JoinSemi || sj.Jointype == parser.JoinAnti) && relsOverlap(rels, sj.SynLefthand) &&
+			relsOverlap(rels, sj.SynRighthand) && (of == nil || relsSubset(sj.SynRighthand, of.SynRighthand)) {
+			of = sj
+		}
+	}
+	if of == nil {
+		return leafRangeRelSet(0, len(spans)), true
+	}
+	return of.SynLefthand | of.SynRighthand, of.Jointype == parser.JoinSemi
+}
+
 // delayedCondition is a condition written above the joins inside scope.
 type delayedCondition struct {
 	clause Expr

@@ -146,6 +146,12 @@ func EstimateRows(n Node) int64 {
 	case *Values:
 		return int64(x.RowCount())
 	case *Filter:
+		if _, isJoin := x.Child.(*Join); isJoin {
+			// The otherquals of a join of the search: its rows count them.
+			if r, ok := stampedUpperRows(&x.PlanCost); ok {
+				return r
+			}
+		}
 		child := EstimateRows(x.Child)
 		if child <= 0 {
 			return 0

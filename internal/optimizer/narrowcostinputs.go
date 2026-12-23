@@ -515,10 +515,7 @@ func narrowJoinWidths(p *Path) {
 
 	// SEMI/ANTI publish the LHS only — the same rule the rel level applies via
 	// `joinPublishesInner`. Keyed on Jointype because the SpecialJoinInfo is
-	// not in scope at the constructors. JoinRight publishes BOTH sides;
-	// JoinFull never produces a path today, but is deliberately in the
-	// publishes-both arm so a future FULL executor cannot silently inherit the
-	// SEMI branch by falling through.
+	// not in scope at the constructors. RIGHT and FULL publish BOTH sides.
 	if p.Jointype == parser.JoinSemi || p.Jointype == parser.JoinAnti {
 		p.NCols = pathNCols(outer)
 		p.AvgVarBytes = pathAvgVarBytes(outer)

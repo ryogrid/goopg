@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"math"
 	"math/bits"
 	"slices"
 	"strings"
@@ -35,6 +34,8 @@ type FdwJoin struct {
 	// conditions of an inner or semi join, and those of WHERE above an outer
 	// join.
 	On, Filters []Expr
+	// OnSel is the selectivity of On.
+	OnSel float64
 	// FilterImplied tells which Filters come from an equivalence class.
 	FilterImplied []bool
 }
@@ -114,7 +115,7 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	if joinrel.foreign != nil || !sameForeignServer(outer.foreign, inner.foreign) {
 		return nil
 	}
-	j := &FdwJoin{Type: parser.JoinInner, Outer: outer.foreign, Inner: inner.foreign}
+	j := &FdwJoin{Type: parser.JoinInner, Outer: outer.foreign, Inner: inner.foreign, OnSel: 1}
 	usable := true
 	if sj != nil {
 		j.Type = sj.Jointype
@@ -136,6 +137,7 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 		case ri.pushedDown:
 			plain = append(plain, ri.clause)
 		case j.Type == parser.JoinLeft || j.Type == parser.JoinFull:
+			j.OnSel *= s.joinClauseSelectivity(ri)
 			// distribute_qual_to_rels puts the clauses that can be merged aside.
 			if ri.isEquijoin && !ri.ojHeld {
 				onEqual = append(onEqual, ri.clause)
@@ -301,11 +303,38 @@ func (s *searchCtx) foreignJoinNeed(c *FdwRelContext, relids RelSet) []bool {
 			open = append(open, ri.clause)
 		}
 	}
+	for _, sub := range c.subproblems() {
+		for _, ri := range sub.clauses.all {
+			if pos := ri.clause.Pos(); done[pos] != nil || !hasKey(done, pos) {
+				done[pos] = append(done[pos], ri.clause)
+			}
+		}
+	}
 	var quals []Expr
 	for _, list := range done {
 		quals = append(quals, list...)
 	}
 	return foreignNeedAbove(c, func(*foreignNeed) []Expr { return quals }, open)
+}
+
+func hasKey[K comparable, V any](m map[K]V, k K) bool {
+	_, ok := m[k]
+	return ok
+}
+
+// subproblems are the searches that made the joins below c, other than its own.
+func (c *FdwRelContext) subproblems() []*searchCtx {
+	var out []*searchCtx
+	if c.Join == nil {
+		return nil
+	}
+	for _, in := range []*FdwRelContext{c.Join.Outer, c.Join.Inner} {
+		if in.Join != nil && in.search != nil && in.search != c.search {
+			out = append(out, in.search)
+		}
+		out = append(out, in.subproblems()...)
+	}
+	return out
 }
 
 // foreignNeedAbove finds the output columns that something other than the
@@ -590,16 +619,6 @@ func (c *FdwRelContext) allToOutput(list []Expr) ([]Expr, error) {
 		out[i] = n
 	}
 	return out, nil
-}
-
-// JoinRowsEstimate is clauselist_selectivity of the join's own conditions, taken
-// back from goopg's estimate of its size.
-func (c *FdwRelContext) JoinRowsEstimate() float64 {
-	in := c.Join.Outer.Rel.Rows * c.Join.Inner.Rel.Rows
-	if in <= 0 {
-		return 1
-	}
-	return math.Min(1, c.Rel.Rows/in)
 }
 
 // foreignJoinLayout is the layout of the scan a PathForeign is built as.

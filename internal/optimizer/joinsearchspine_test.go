@@ -1,20 +1,8 @@
 package optimizer
 
-// M0127-P5.9-s — the pinned OUTER spine and the inner prefix below it
-// (`splitOuterSpine`, joinsearchseam.go; `pinnedItem` / `pinnedOuter` /
-// `innerPrefixBelowOuterSpine`, collapse.go).
-//
-// Two claims are under test and they fail in opposite directions, so both are
-// needed:
-//
-//   - the peel must WORK, because every explicit-JOIN query in both corpora is
-//     topped by an outer link and P5.9-r's INNER walk therefore never fired on a
-//     real statement (09 §3.19). Failure here is a search that still does
-//     nothing;
-//   - the peel must not admit a link it cannot honour, because a searched prefix
-//     is a prefix the seam pushes conjuncts INTO. Failure there is a wrong
-//     answer: a LEFT JOIN planned as an INNER JOIN, or a `WHERE` qual on a
-//     nullable side evaluated before the null-extension that makes it true.
+// Outer joins above inner ones. A conjunct pushed too far gives a wrong answer: a
+// LEFT JOIN planned as an INNER JOIN, or a `WHERE` qual on a nullable side
+// evaluated before the null-extension that makes it true.
 //
 // The fixtures therefore assert where each qual ENDED UP, never just `used`.
 

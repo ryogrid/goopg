@@ -646,6 +646,12 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	if err != nil {
 		return joinlistRel{}, err
 	}
+	for i, it := range items {
+		// The joins above can still be offered to the wrapper of this one.
+		if it.rel != nil && it.rel.foreign != nil && it.rel.foreign.Join != nil {
+			s.findRel(RelSet(1) << uint(i)).foreign = it.rel.foreign
+		}
+	}
 	hasForeign, err := s.sizeForeignRels(prob.cat, prob.queryPathkeys)
 	if err != nil {
 		return joinlistRel{}, err

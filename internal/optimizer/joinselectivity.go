@@ -713,14 +713,14 @@ func (s *searchCtx) joinClauseSelectivityExt(ri *restrictInfo) (float64, bool) {
 	return sel, isdefault
 }
 
-// restrictionSelectivity is clause_selectivity of a condition that reads one
-// relation, estimated on that relation.
-func (s *searchCtx) restrictionSelectivity(ri *restrictInfo) (float64, bool) {
-	rel := s.findRel(ri.reads)
+// restrictionSelectivity is clause_selectivity of a condition that reads the one
+// relation of reads, estimated on that relation.
+func (s *searchCtx) restrictionSelectivity(clause Expr, reads RelSet) (float64, bool) {
+	rel := s.findRel(reads)
 	if rel == nil || rel.baseLeaf == nil {
 		return 0, false
 	}
-	c, ok := cloneExprRefs(ri.clause, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
+	c, ok := cloneExprRefs(clause, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
 		if cr, isCol := n.(*ColumnRef); isCol {
 			cr.Index -= rel.baseOffset
 		}
@@ -742,7 +742,7 @@ func (s *searchCtx) joinClauseSelectivityExtUncached(ri *restrictInfo) (float64,
 	// relation, so PG's clause_selectivity prices it as a restriction
 	// (restriction_selectivity), not as a join clause.
 	if ri.delayed && relLevel(ri.reads) == 1 {
-		if sel, ok := s.restrictionSelectivity(ri); ok {
+		if sel, ok := s.restrictionSelectivity(ri.clause, ri.reads); ok {
 			return sel, false
 		}
 	}
@@ -925,14 +925,41 @@ func (s *searchCtx) orArmRangeSelectivity(g *orArmRange) float64 {
 // two aliases of one table — Q7's `n1.n_name`/`n2.n_name` case exactly —
 // while the index the clause builder resolved at build time does not.
 //
-// Shapes with no restriction estimator here (multi-relation conjuncts,
-// unattributable columns, CTE/subquery sides with no recorded identity,
-// general-ANY lists) keep today's whole-OR default contribution
-// (`defaultUnhandledClauseSel`, a guess) rather than inventing a number.
-// Each such shape is an independent, falsifiable follow-up, and the guess
-// flag keeps the fallback clamp available while any of them is present
-// (the clamp itself fires only on an all-default estimate).
+// Other shapes go to the restriction path if they read one relation, and to
+// eqjoinsel if they compare two. What remains is `defaultUnhandledClauseSel`, a
+// guess.
 func (s *searchCtx) orConjunctSelectivity(c Expr) (float64, bool) {
+	sel, isdefault := s.orConstConjunctSelectivity(c)
+	if !isdefault || sel != defaultUnhandledClauseSel || len(s.itemSpans) == 0 {
+		return sel, isdefault
+	}
+	rels, ok := relidsOfExpr(c, s.itemSpans)
+	if !ok {
+		return sel, true
+	}
+	if relLevel(rels) == 1 {
+		if one, ok := s.restrictionSelectivity(c, rels); ok {
+			return one, true
+		}
+		return sel, true
+	}
+	bo, isBin := c.(*BinaryOp)
+	if !isBin || bo.Op != parser.OpEq && bo.Op != parser.OpNe {
+		return sel, true
+	}
+	l, okL := relidsOfExpr(bo.Left, s.itemSpans)
+	r, okR := relidsOfExpr(bo.Right, s.itemSpans)
+	if !okL || !okR || l == 0 || r == 0 {
+		return sel, true
+	}
+	eq, isdefault := eqJoinSelectivityExt(s.examineJoinVar(bo.Left, l), s.examineJoinVar(bo.Right, r))
+	if bo.Op == parser.OpNe {
+		eq = clampSelectivity(1 - eq)
+	}
+	return eq, isdefault
+}
+
+func (s *searchCtx) orConstConjunctSelectivity(c Expr) (float64, bool) {
 	if bc, ok := c.(*BooleanConst); ok {
 		if bc.Value {
 			return 1.0, false

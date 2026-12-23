@@ -66,8 +66,6 @@ type relPrivate struct {
 	// remoteHaving are the conditions of HAVING that the server checks, as
 	// goopg's expressions.
 	remoteHaving []optimizer.Expr
-	// remoteSel is the selectivity of what the server checks.
-	remoteSel float64
 	// target are the output columns of a join in the order of the query.
 	target   []int
 	rowMarks []rowMark
@@ -118,7 +116,7 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 	if !ok {
 		return nil, internalError("postgres_fdw cannot plan outside a session")
 	}
-	p := &relPrivate{ctx: ctx, relStartup: -1, relTotal: -1, retrievedRows: -1, remoteSel: 1, relName: &relName{}}
+	p := &relPrivate{ctx: ctx, relStartup: -1, relTotal: -1, retrievedRows: -1, relName: &relName{}}
 	p.scanSettings = scanSettings{startupCost: defaultFdwStartupCost, tupleCost: defaultFdwTupleCost, fetchSize: defaultFetchSize}
 	server := &ServerInfo{}
 	var err error
@@ -232,9 +230,6 @@ func (Routine) GetForeignRelSize(c *optimizer.FdwRelContext) error {
 	}
 	c.SetBaserelSizeEstimates()
 	p.rows, p.width, p.startup, p.total, err = p.estimatePathCostSize(c, nil, pathExtra{})
-	if c.Tuples > 0 {
-		p.remoteSel = math.Min(1, c.Rel.Rows/p.localCondsSel/c.Tuples)
-	}
 	return err
 }
 

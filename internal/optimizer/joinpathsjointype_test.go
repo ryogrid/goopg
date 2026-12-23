@@ -1,12 +1,8 @@
 package optimizer
 
 // C-03b (docs/design/planner-c03-jointype-search/DESIGN.md §4) — jointype-aware
-// `addPaths`, landed INERT. The slice's gate is DPPATH OFFERED/ACCEPTED
-// adjudication on HAND-BUILT outer/semi/anti problems, because no such pairing
-// reaches `makeJoinRel` in production yet (§3: LEFT/RIGHT are peeled by
-// `splitOuterSpine`, SEMI/ANTI are declined at the seam gate, FULL declines the
-// whole search). C-04 deletes that gate; until then the search is the only
-// place these arms can be exercised, and it must be driven directly.
+// `addPaths`: DPPATH OFFERED/ACCEPTED adjudication on HAND-BUILT outer, semi,
+// anti and full problems.
 //
 // The traps this file is written against, both with a history in this area:
 //

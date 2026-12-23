@@ -298,13 +298,8 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	}
 	// M0145-0005 slice 1 (m0145-0005 design doc §"Slice 1"): the search
 	// consumes the whole node tree and the unpeeled joinlist in one pass —
-	// no outer spine is peeled. Since C-04a/b relaxed LEFT and RIGHT to
-	// collapse-dependent, `joinPinned` pins only FULL (plus a LEFT/RIGHT
-	// stacked over a FULL pin), and a pin the search cannot build declines
-	// at `extractSearchLeaves`' leaf-count check or at
-	// `makeRelFromJoinlist`'s `pinnedUnsearchable` arm — the `used=false`
-	// fall-back to the syntactic tree. (The legacy pipeline's outer-spine
-	// peel and splice were deleted in M0145-0008.)
+	// no outer spine is peeled. A FULL join is a sub-joinlist of its own, as in
+	// deconstruct_recurse.
 	chain, jl := node, ctx.joinlist
 	var ok bool
 	// The prefix's own width, in FROM items. Everything below is written against
@@ -396,6 +391,12 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	if !ok {
 		traceSeamDecline("chain-not-flattenable", nrels, len(scans))
 		return node, pred, false
+	}
+	for i := range onQuals {
+		onQuals[i].pred = withoutTrue(onQuals[i].pred)
+	}
+	for i := range outerLinks {
+		outerLinks[i].pred = withoutTrue(outerLinks[i].pred)
 	}
 	// walkWidths is the walk-order leaf-width table BEFORE the pulled
 	// splice — the coordinate space the walk rebased the extracted links'
@@ -801,9 +802,6 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 				// would push it into the preserved scan, dropping rows the
 				// join null-extends. It travels as a held outer-join qual, as
 				// does one that must not go into the nullable side.
-				if b, isConst := c.(*BooleanConst); isConst && b.Value {
-					continue
-				}
 				if rs, ok := relidsOfExpr(c, spans); ok && (relsSubset(rs, lk.preserved) ||
 					relsSubset(rs, lk.nullable) && heldNullable(c, rs, lk, outerLinks, spans)) {
 					// The search performs the link where its minimum hands meet,
@@ -907,10 +905,20 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	for _, lk := range outerLinks {
 		outerNullable |= lk.nulls()
 	}
-	if reduced := reducedPulledEqualities(ecInner, conjuncts[semiTail:], spans, leafRangeRelSet(nReal, len(scans)), ctx.joinInfoList, outerNullable); len(reduced) > 0 {
-		conjuncts = append(conjuncts, reduced...)
+	// Those that read the nullable side of an outer join on the left wait for it.
+	semiQuals := slices.Clone(conjuncts[semiTail:])
+	conjuncts = conjuncts[:semiTail]
+	for _, c := range semiQuals {
+		scope, isDelayed := semiQualScope(c, outerNullable, ctx.joinInfoList, spans)
+		if !isDelayed {
+			conjuncts = append(conjuncts, c)
+			continue
+		}
+		delayedQuals = append(delayedQuals, newDelayedQual(delayedCondition{c, scope}, outerLinks, ctx.joinInfoList, spans))
 	}
-	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, conjuncts[semiTail:], spans, ctx.joinInfoList, outerNullable)
+	reduced := reducedPulledEqualities(ecInner, semiQuals, spans, leafRangeRelSet(nReal, len(scans)), ctx.joinInfoList, outerNullable)
+	conjuncts = append(conjuncts, reduced...)
+	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, ctx.scalarSublinkBody, nReal)
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
@@ -1558,6 +1566,23 @@ func outerOnQualsOK(links []outerChainLink, spans []leafSpan) bool {
 		}
 	}
 	return true
+}
+
+// withoutTrue removes the conjuncts that are the constant TRUE, as
+// eval_const_expressions does. The result is nil when none is left.
+func withoutTrue(pred Expr) Expr {
+	quals := splitAnd(pred)
+	left := slices.DeleteFunc(slices.Clone(quals), func(c Expr) bool {
+		b, ok := c.(*BooleanConst)
+		return ok && b.Value
+	})
+	switch len(left) {
+	case len(quals):
+		return pred
+	case 0:
+		return nil
+	}
+	return combineAnd(left)
 }
 
 // lowerNullable are the relations that outer joins on the nullable side of lk

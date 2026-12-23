@@ -31,7 +31,7 @@ package optimizer
 //     Semi/Anti a planFromClause chain can carry) records a link and
 //     appends its right node as a SYNTHETIC leaf, matching the walk's
 //     opaque-RHS append;
-//   - any other join type (FULL) folds the accumulated chain into ONE
+//   - any other join type folds the accumulated chain into ONE
 //     opaque leaf — exactly the walk's "not an admitted join type" arm,
 //     which treats the whole node as a leaf;
 //   - link leaf ranges are recorded as indices into the leaf table;
@@ -112,10 +112,10 @@ func (t *jtScopeTable) replaceLeaf(from, to Node) {
 //     only when the join carries a qual (a nil-Predicate inner link is a
 //     pass-through, and a CROSS carrying one is a shape planFromItem never
 //     builds — the walk declines it, so the table poisons);
-//   - Left/Right: descendable — right side is one leaf, link recorded
+//   - Left/Right/Full: descendable — right side is one leaf, link recorded
 //     unconditionally (an outerChainLink exists even for a nil pred);
 //   - Semi/Anti: right side is a SYNTHETIC leaf, link recorded;
-//   - anything else (FULL): the whole accumulated chain folds into one
+//   - anything else: the whole accumulated chain folds into one
 //     opaque leaf — the walk treats the node as a leaf and everything
 //     inside it disappears from the flat problem.
 //

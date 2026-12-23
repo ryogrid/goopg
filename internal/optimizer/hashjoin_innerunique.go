@@ -81,7 +81,7 @@ func (s *searchCtx) hashJoinFinalCostInputFor(joinrel, outer, inner *RelOptInfo,
 		return base
 	}
 	base.innerUnique = true
-	base.outerMatchFrac, base.matchCount = s.innerUniqueMatchFactors(inner, clauses)
+	base.outerMatchFrac, base.matchCount = s.innerUniqueMatchFactors(inner, joinQualsOnly(clauses))
 	return base
 }
 

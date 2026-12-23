@@ -647,7 +647,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 	// "SEMI/ANTI are nestloop-only", but M0142-0008a-3(iii) (joinpaths.go's
 	// `addPathsToJoinrel`, mergeDeclined comment) already lifted the hash
 	// arm's SEMI/ANTI decline — only MERGE stays nestloop-only for those
-	// jointypes. FULL is still declined outright.
+	// jointypes.
 	jt := planJoinTypeFor(p, "PathHashJoin")
 	j := &Join{
 		pos:  in.outer.Pos(),
