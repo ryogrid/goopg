@@ -25,7 +25,21 @@ import (
 // isolation level allows one, and replan makes the plan again.
 //
 // rels are node's relations when the caller has them, as with a cached plan.
+//
+// Every execution of a plan passes here, so the permissions are checked here as
+// well (ExecCheckPermissions).
 func LockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, refresh func() error, replan func() (optimizer.Node, error)) (optimizer.Node, error) {
+	node, err := lockPlan(ctx, node, rels, refresh, replan)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPlanPermissions(ctx, node); err != nil {
+		return nil, err
+	}
+	return node, nil
+}
+
+func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, refresh func() error, replan func() (optimizer.Node, error)) (optimizer.Node, error) {
 	if ctx.BackendID == 0 && ctx.TxnLockBackendID == 0 {
 		return node, nil
 	}

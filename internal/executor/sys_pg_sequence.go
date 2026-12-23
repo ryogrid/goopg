@@ -97,7 +97,7 @@ type seqHeapEntry struct {
 var seqHeapTIDs sync.Map // seqKey → seqHeapEntry
 
 func seqDefSig(seqrelid uint32, p xlog.SequenceStatePayload) string {
-	return fmt.Sprintf("%d|%s|%d|%d|%d|%d|%d|%v", seqrelid, p.DataType, p.Start, p.Increment, p.Max, p.Min, p.Cache, p.Cycle)
+	return fmt.Sprintf("%d|%s|%d|%d|%d|%d|%d|%v|%d|%s", seqrelid, p.DataType, p.Start, p.Increment, p.Max, p.Min, p.Cache, p.Cycle, p.OwnerTable, p.OwnerColumn)
 }
 
 // pgSequenceRel returns the pg_sequence heap relfile for the catalog-write DB.
@@ -376,45 +376,25 @@ func writeSequenceForkAndLog(ctx *Context, name string, dbOid uint32, fork stora
 	ctx.Pool.Unpin(slot)
 }
 
-// syncSequenceOwnedByDependRow resolves p.OwnedBy ("table.column" or
-// "schema.table.column") to (tableOID, attnum) and maintains the pg_depend
-// auto row. Empty OwnedBy stamps any existing row (OWNED BY NONE).
+// syncSequenceOwnedByDependRow maintains the pg_depend row that ties the
+// sequence to the column it belongs to.
 func syncSequenceOwnedByDependRow(ctx *Context, seqrelid uint32, p xlog.SequenceStatePayload) {
-	if p.OwnedBy == "" {
+	tbl, at := ownerColumn(ctx.Catalog, p)
+	if tbl == nil {
 		if ctx.MaterializeWriterXID() == nil {
 			deleteSequenceOwnedByDependRow(ctx, seqrelid, ctx.Tx.XID)
 			mirrorDependCatalogFiles(ctx)
 		}
 		return
 	}
-	lastDot := strings.LastIndex(p.OwnedBy, ".")
-	if lastDot < 0 {
-		return
+	// An identity column's sequence is an internal dependency of it ('i'), a
+	// serial or OWNED BY sequence an auto one ('a'). getIdentitySequence looks
+	// only for 'i' (M0149-0003).
+	deptype := "a"
+	if tbl.Columns[at].IdentityColumn {
+		deptype = "i"
 	}
-	tblName, colName := p.OwnedBy[:lastDot], p.OwnedBy[lastDot+1:]
-	obj := parser.ObjectName{Name: tblName}
-	if i := strings.LastIndex(tblName, "."); i >= 0 {
-		obj = parser.ObjectName{Schema: tblName[:i], Name: tblName[i+1:]}
-	}
-	tbl, ok := ctx.Catalog.LookupTable(obj, catalog.NamespaceDBOid(p.DBOid))
-	if !ok || tbl == nil {
-		return
-	}
-	for i := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[i].Name, colName) {
-			// An identity column's sequence is an internal dependency of it
-			// ('i', DEPENDENCY_INTERNAL); a serial or OWNED BY sequence an
-			// auto one ('a'). getIdentitySequence looks only for 'i', so a
-			// PG server found no sequence for an identity column goopg
-			// created (M0149-0003).
-			deptype := "a"
-			if tbl.Columns[i].IdentityColumn {
-				deptype = "i"
-			}
-			if writeSequenceOwnedByDependRow(ctx, seqrelid, tbl.OID, int32(i+1), deptype) == nil {
-				mirrorDependCatalogFiles(ctx)
-			}
-			return
-		}
+	if writeSequenceOwnedByDependRow(ctx, seqrelid, tbl.OID, int32(at+1), deptype) == nil {
+		mirrorDependCatalogFiles(ctx)
 	}
 }

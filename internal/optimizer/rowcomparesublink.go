@@ -48,7 +48,7 @@ func markRowCompareSublink(pos int, op parser.OpCode, l, r Expr) (bool, error) {
 // has as many columns as the left side (transformSubLink, parse_expr.c), and a
 // row takes only operators with an ordering (make_row_comparison_op). It returns
 // the left side as a RowExpr, for ROW(a) its element.
-func checkAnySublink(x *parser.InExpr, op Expr, inner Node) (Expr, error) {
+func checkAnySublink(x *parser.InExpr, cat catalog.Catalog, op Expr, inner Node) (Expr, error) {
 	want := 1
 	elems, isRow := rowConstructorElems(x.Operand)
 	if isRow {
@@ -59,6 +59,9 @@ func checkAnySublink(x *parser.InExpr, op Expr, inner Node) (Expr, error) {
 				row.Types = append(row.Types, exprType(a))
 			}
 			op = row
+		}
+		if row, ok := op.(*RowExpr); ok {
+			want = len(row.Elems) // ROW(t.*) is expanded
 		}
 	} else if _, wholeRow := op.(*RowExpr); wholeRow {
 		return op, nil
@@ -71,11 +74,18 @@ func checkAnySublink(x *parser.InExpr, op Expr, inner Node) (Expr, error) {
 		return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "subquery has too few columns"}
 	}
 	left := []Expr{op}
+	if c, ok := op.(*StringConst); ok && c.IsUntyped() && want == 1 && isComparisonName(anyOperatorName(x)) {
+		// The unknown literal takes the type of the other side.
+		t := visibleColumns(inner)[0].Type
+		if cat, _, ok := commonTypeCategory(commonTypeCanonical(t.Name)); ok && cat != 'S' && !t.IsArray {
+			return &CastExpr{pos: c.pos, Operand: c, TargetType: t.Name, SourceType: UnknownTypeName}, nil
+		}
+	}
 	if row, ok := op.(*RowExpr); ok && isRow {
 		left = row.Elems
 	}
 	for i, c := range visibleColumns(inner) {
-		if err := checkPatternOperands(x, left[i], c.Type); err != nil {
+		if err := checkAnyOperator(x, cat, left[i], c.Type); err != nil {
 			return nil, err
 		}
 	}
@@ -107,46 +117,49 @@ func visibleColumns(n Node) []SchemaColumn {
 	return out
 }
 
-// noPatternOperator are types without LIKE and regular expression operators and
-// without an implicit cast to a type that has them.
-var noPatternOperator = map[string]string{
-	"int2": "smallint", "smallint": "smallint", "int4": "integer", "int": "integer", "integer": "integer",
-	"int8": "bigint", "bigint": "bigint", "numeric": "numeric", "decimal": "numeric",
-	"float4": "real", "real": "real", "float8": "double precision", "double precision": "double precision",
-	"bool": "boolean", "boolean": "boolean", "date": "date",
-	"timestamp": "timestamp without time zone", "timestamptz": "timestamp with time zone",
+// checkAnyOperator is the operator lookup of make_op for one column of an ANY,
+// ALL or IN subquery. What the resolver cannot type stays with the executor.
+func checkAnyOperator(x *parser.InExpr, cat catalog.Catalog, l Expr, rt catalog.Type) error {
+	lt := exprType(l)
+	if ResolveOperator == nil || cat == nil || rt.Name == "" || rt.Name == UnknownTypeName {
+		return nil
+	}
+	name := anyOperatorName(x)
+	if name == "" {
+		return nil
+	}
+	if ln, rn := commonTypeCanonical(lt.Name), commonTypeCanonical(rt.Name); ln == rn && !lt.IsArray && !rt.IsArray {
+		if _, _, simple := commonTypeCategory(ln); simple && isComparisonName(name) {
+			return nil
+		}
+	}
+	// The right side is a value of the subquery's column type, not a column here.
+	r, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: name}, []Expr{l, &OuterColumnRef{Level: 1, Name: "col", Type: rt}})
+	if err == nil || r == nil || !r.Builtin {
+		return nil
+	}
+	if pe, ok := err.(*PlanError); ok && (pe.Code == "42883" || pe.Code == "42725") {
+		return pe
+	}
+	return nil
 }
 
-// checkPatternOperands is the operator lookup of LIKE and the regular
-// expression operators, which the executor would report only for a row.
-func checkPatternOperands(x *parser.InExpr, l Expr, rt catalog.Type) error {
-	switch x.AnyOp {
-	case parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike,
-		parser.OpRegexMatch, parser.OpRegexNoMatch, parser.OpRegexIMatch, parser.OpRegexINoMatch:
-	default:
-		return nil
+func anyOperatorName(x *parser.InExpr) string {
+	switch {
+	case x.NotEqualAny:
+		return "<>"
+	case x.AnyOp == parser.OpUnknown:
+		return "="
 	}
-	name := func(t catalog.Type) (string, bool) {
-		if t.IsArray {
-			return t.Name, false
-		}
-		n, bad := noPatternOperator[strings.ToLower(t.Name)]
-		if !bad {
-			n = strings.ToLower(t.Name)
-		}
-		return n, bad
+	return opToName(x.AnyOp)
+}
+
+func isComparisonName(op string) bool {
+	switch op {
+	case "=", "<>", "<", "<=", ">", ">=":
+		return true
 	}
-	ln, badLeft := name(exprType(l))
-	if _, ok := l.(*StringConst); ok {
-		ln = "unknown"
-	}
-	rn, badRight := name(rt)
-	if !badLeft && !badRight {
-		return nil
-	}
-	return &PlanError{Pos: x.Pos(), Code: "42883",
-		Message: "operator does not exist: " + ln + " " + opToName(x.AnyOp) + " " + rn,
-		Hint:    "No operator matches the given name and argument types. You might need to add explicit type casts."}
+	return false
 }
 
 // RowCompareSublinkWidth is the number of visible (non-resjunk) output

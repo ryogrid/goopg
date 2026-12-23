@@ -140,6 +140,11 @@ var exprSwitchInventory = map[string]walkerRole{
 	// M-NIGHTLY NULL-key guard (2026-09-24): decides whether a top-level AND
 	// conjunct strictly tests one column; descends only through AND, and an
 	// unenumerated type answers "not proven", which keeps the index guard.
+	// Placement of the select list around the Sort (P18-1): no recursion here.
+	"evalplace.go:(targetPlacer).placeSublinks": nonRecursiveClassifier, // a walkExprTree callback: which sublinks read a part of their rows
+	"evalplace.go:distinctBelowTargets":         nonRecursiveClassifier, // a key target: column, constant or neither
+	"evalplace.go:moveColumns":                  nonRecursiveClassifier, // the Rewrite callback of cloneExprRefs
+	"evalplace.go:plainTarget":                  nonRecursiveClassifier, // a target that costs nothing; an unknown kind is computed
 	"pseudoconstant_gate.go:SublinkIsInitPlan":        nonRecursiveClassifier, // M0145-0008o: sublink kind -> InitPlan or SubPlan, no recursion
 	"pseudoconstant_gate.go:isPseudoconstantConjunct": nonRecursiveClassifier, // M0145-0008o: a walkExprRefs Visit callback; the recursion is the driver's
 	"rangequery.go:isRangePseudoConstant":             nonRecursiveClassifier, // M0146-0184: a walkExprRefs Visit callback; the recursion is the driver's

@@ -1830,7 +1830,7 @@ func TestLockRowsJoinCtidShift(t *testing.T) {
 			"SELECT a.id, b.label FROM items a JOIN items2 b ON a.id=b.id ORDER BY a.id FOR UPDATE OF a",
 			"SELECT a.id, b.label FROM items a JOIN items2 b ON a.id=b.id ORDER BY a.id"},
 		{"distinct_star",
-			"SELECT DISTINCT * FROM items a JOIN items2 b ON a.id=b.id FOR UPDATE OF a",
+			"SELECT DISTINCT * FROM (SELECT * FROM items a JOIN items2 b ON a.id=b.id FOR UPDATE OF a) s",
 			"SELECT DISTINCT * FROM items a JOIN items2 b ON a.id=b.id"},
 		{"self_join_bare",
 			"SELECT a.id FROM items a JOIN items b ON a.id=b.id FOR UPDATE",

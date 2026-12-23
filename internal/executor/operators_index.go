@@ -531,7 +531,7 @@ func (o *indexScanOp) openPrep(ctx *Context) error {
 	if ctx.Pool == nil || ctx.Catalog == nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "IndexScan requires storage handles in Context"}
 	}
-	if o.plan.Table != nil && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
+	if o.plan.Table != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.plan.Table, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if err := refuseForeignHeap(ctx, o.plan.Table); err != nil {
@@ -1573,7 +1573,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 		slot.RUnlock()
 		o.ctx.Pool.Unpin(slot)
 		if decErr != nil {
-			continue // skip undecodable tuple (consistent with scanMatching)
+			return nil, unreadableTuple(o.heapRel, storage.ItemPointer{Block: ptr.Block, Offset: actualSlot}, decErr)
 		}
 		row := o.scanRow
 		// Convert KindString enum column values to KindEnum (sort order) so
@@ -1590,8 +1590,7 @@ func (o *indexScanOp) Next() (TupleSlot, error) {
 	if needsDetoastPrefix(row, survivorBound) {
 		detoasted, err := DetoastRowBound(o.ctx, o.heapRel, o.plan.Table.Columns, row, survivorBound)
 			if err != nil {
-				// Skip undetoastable tuple, try the next TID.
-				continue
+				return nil, err
 			}
 			row = detoasted
 		}

@@ -19,6 +19,7 @@ import (
 	"math/bits"
 	mathrand "math/rand"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3505,6 +3506,9 @@ func evalLikeEscapePattern(x *optimizer.LikeEscapePattern, slot SlotView, ctx *C
 	if esc.IsNull() {
 		return NullDatum, nil
 	}
+	// like_escape(text, text)
+	pat, esc = comparisonOperandsAsBpchar(parser.OpEq, pat, esc,
+		declaredBpcharTypmod(x.Pattern), declaredBpcharTypmod(x.Escape), false, false)
 	patStr, patOK := datumAsString(pat)
 	escStr, escOK := datumAsString(esc)
 	if !patOK || !escOK {
@@ -7613,7 +7617,7 @@ func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (
 			return cat.RelFileNode(tbl), catalog.RelkindHasStorage(catalog.TableRelkind(tbl))
 		}
 		if idx, ok := cat.LookupIndexByOID(oid, db); ok {
-			return cat.IndexRelFileNode(idx), catalog.RelkindHasStorage(cat.IndexRelkind(idx))
+			return cat.IndexRelFileNode(idx), catalog.RelkindHasStorage(catalog.IndexRelkind(idx))
 		}
 	}
 	// A system relation's seeded pg_class row is the authority on its
@@ -7639,7 +7643,7 @@ func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (
 		return cat.RelFileNode(tbl), true
 	}
 	if idx, ok := cat.LookupIndexByOID(oid); ok {
-		if !catalog.RelkindHasStorage(cat.IndexRelkind(idx)) {
+		if !catalog.RelkindHasStorage(catalog.IndexRelkind(idx)) {
 			return storage.RelFileNode{}, false
 		}
 		return cat.IndexRelFileNode(idx), true
@@ -9180,7 +9184,7 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 	} else {
 		b.WriteString("CREATE TRIGGER ")
 	}
-	b.WriteString(trig.Name)
+	b.WriteString(pgQuoteIdent(trig.Name))
 	b.WriteByte(' ')
 	switch trig.Timing {
 	case catalog.TriggerBefore:
@@ -9234,9 +9238,9 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		schema = "public"
 	}
 	b.WriteString(" ON ")
-	b.WriteString(schema)
+	b.WriteString(pgQuoteIdent(schema))
 	b.WriteByte('.')
-	b.WriteString(tbl.Name)
+	b.WriteString(pgQuoteIdent(tbl.Name))
 	b.WriteByte(' ')
 	// A constraint trigger emits its deferrability right after the ON-table name
 	// (ruleutils.c pg_get_triggerdef_worker): `[NOT ]DEFERRABLE INITIALLY
@@ -9286,17 +9290,19 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 	// pair → `WHEN ((new.b <> old.b))`. DU-002 slice 329.
 	if trig.WhenExpr != nil {
 		b.WriteString("WHEN (")
-		b.WriteString(defaultExprToSQL(trig.WhenExpr))
+		b.WriteString(triggerWhenSQL(trig.WhenExpr, trig.WhenSQL))
 		b.WriteString(") ")
 	}
 	fnSchema := trig.FuncSchema
-	if fnSchema == "" {
-		fnSchema = "public"
-	}
 	b.WriteString("EXECUTE FUNCTION ")
-	b.WriteString(fnSchema)
-	b.WriteByte('.')
-	b.WriteString(trig.FuncName)
+	if builtinTriggerFunctions[trig.FuncName] != trig.FuncOID || trig.FuncOID == 0 {
+		if fnSchema == "" {
+			fnSchema = "public"
+		}
+		b.WriteString(pgQuoteIdent(fnSchema))
+		b.WriteByte('.')
+	}
+	b.WriteString(pgQuoteIdent(trig.FuncName))
 	b.WriteByte('(')
 	for i, a := range trig.Args {
 		if i > 0 {
@@ -11677,6 +11683,13 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context
 
 	var elems []string
 	var nulls []bool
+	// Arrays become the sub-arrays of the result (accumArrayResultArr).
+	elem := catalog.Type{}
+	if out := x.Plan.Output(); len(out) > 0 {
+		elem = out[0].Type
+	}
+	ofArrays := elem.IsArray || strings.HasSuffix(elem.Name, "[]")
+	var dims []int
 	for {
 		slot, err := op.Next()
 		if err == EOF {
@@ -11690,15 +11703,42 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context
 			return Datum{}, &ExecError{Code: "42601", Pos: x.Pos(), Message: fmt.Sprintf("ARRAY subquery returned %d columns, expected 1", len(r))}
 		}
 		d := r[0]
-		if d.IsNull() {
+		if ofArrays {
+			text, shape, err := subArrayElement(d, ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if len(elems) > 0 && !sameArrayShape(shape, dims) {
+				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate arrays of different dimensionality"}
+			} else if len(shape) == 0 {
+				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate empty arrays"}
+			}
+			dims, elems = shape, append(elems, text)
+		} else if d.IsNull() {
 			elems = append(elems, "")
 			nulls = append(nulls, true)
 		} else {
-			elems = append(elems, d.Format())
+			elems = append(elems, formatDatumDateStyle(d, ctx))
 			nulls = append(nulls, false)
 		}
 	}
+	if ofArrays {
+		return NewStringDatum("{" + strings.Join(elems, ",") + "}"), nil
+	}
 	return NewStringDatum(formatTextArrayWithNulls(elems, nulls)), nil
+}
+
+// subArrayElement is an array that array_agg or ARRAY(SELECT) accumulates.
+func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
+	if d.IsNull() {
+		return "", nil, &ExecError{Code: "22004", Message: "cannot accumulate null arrays"}
+	}
+	text := formatDatumDateStyle(d, ctx)
+	shape, ok := arrayTextShape(text)
+	if !ok {
+		return "", nil, &ExecError{Code: "0A000", Message: "array_agg over arrays with non-default lower bounds is not supported"}
+	}
+	return text, shape, nil
 }
 
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
@@ -11990,6 +12030,11 @@ func concatOperandsAsText(op parser.OpCode, left, right Datum, lbp, rbp int64) (
 func comparisonOperandsAsBpchar(op parser.OpCode, left, right Datum, lbp, rbp int64, lLit, rLit bool) (Datum, Datum) {
 	switch op {
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	case parser.OpLike, parser.OpNotLike, parser.OpILike, parser.OpNotILike,
+		parser.OpRegexMatch, parser.OpRegexNoMatch, parser.OpRegexIMatch, parser.OpRegexINoMatch:
+		// bpchar ~~ text and text ~~ text are the only candidates: the pattern
+		// is cast to text, the value of the left side keeps its blanks.
+		lbp, lLit, rLit = 0, false, false
 	default:
 		return left, right
 	}
@@ -13986,25 +14031,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err1 != nil || err2 != nil || tbl.IsNull() || col.IsNull() {
 				return NullDatum, cmp.Or(err1, err2)
 			}
-			tblArg := strings.ToLower(strings.TrimSpace(tbl.StringValue()))
-			colName := strings.ToLower(strings.TrimSpace(col.StringValue()))
-			// Ownership is recorded under the bare table name (see
-			// SetSequenceOwnedBy call sites in operators_ddl.go/
-			// operators_sequence.go), so strip any schema qualifier the
-			// caller passed before matching.
-			bareTbl := tblArg
-			if i := strings.LastIndex(tblArg, "."); i >= 0 {
-				bareTbl = tblArg[i+1:]
-			}
-			seqName := FindSequenceOwnedBy(bareTbl+"."+colName, ctxSeqDBOid(ctx))
-			if seqName == "" {
-				return NullDatum, nil
-			}
-			schema := "public"
-			if s := LookupSequence(seqName, ctxSeqDBOid(ctx)); s != nil && s.schema != "" {
-				schema = s.schema
-			}
-			return NewStringDatum(pgQuoteIdent(schema) + "." + pgQuoteIdent(seqName)), nil
+			return serialSequence(ctx, tbl.StringValue(), col.StringValue())
 		}
 		return NullDatum, nil
 	case "pg_get_indexdef":
@@ -14292,13 +14319,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-				if tbl.Virtual || tbl.OID == 0 {
-					continue
-				}
-				for _, trig := range tbl.Triggers {
+			for _, tbl := range im.TablesWithTriggers(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+				for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
 					if trig.OID == 0 || trig.OID != targetOID {
 						continue
+					}
+					if r := lookupTriggerRoutine(ctx, &trig); r != nil {
+						trig.FuncName, trig.FuncSchema = r.Name, r.Schema
 					}
 					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
 				}
@@ -16370,6 +16397,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return NullDatum, err
 				}
 				scale = int(s.Int)
+				// Only numeric has the form with a scale; an integer is cast.
+				if v.Kind == KindInt {
+					v = NewNumericInt64Datum(v.Int, 0)
+				}
 			}
 			if name == "ceiling" {
 				name = "ceil"
@@ -20740,19 +20771,16 @@ func searchPathSchemas(ctx *Context) []string {
 	}
 	user := "postgres"
 	var out []string
-	for _, rawSchema := range strings.Split(searchPath, ",") {
-		s := strings.TrimSpace(rawSchema)
-		s = strings.Trim(s, `"'`)
+	for _, s := range misc.SearchPath(searchPath) {
 		if s == "$user" {
 			s = user
 		}
-		if s == "" {
-			continue
+		if slices.Contains(out, s) {
+			continue // recomputeNamespacePath
 		}
-		lc := strings.ToLower(s)
-		switch lc {
+		switch s {
 		case "pg_catalog", "information_schema", "public":
-			out = append(out, lc)
+			out = append(out, s)
 			continue
 		}
 		// User-created schemas: present if registered, even when empty.
@@ -20845,7 +20873,7 @@ func currentSchemasArray(ctx *Context, includeImplicit bool) (Datum, error) {
 	if len(schemas) == 0 {
 		return NewStringDatum("{}"), nil
 	}
-	return NewStringDatum("{" + strings.Join(schemas, ",") + "}"), nil
+	return NewStringDatum(formatTextArray(schemas)), nil
 }
 
 func isValidBoolInput(v string) bool {

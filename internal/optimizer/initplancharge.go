@@ -24,6 +24,7 @@ package optimizer
 // InitPlanCharge is embedded in the plan nodes that can be the top of a
 // query level. It holds that level's initPlan cost (zero elsewhere).
 type InitPlanCharge struct {
+	planPermissions
 	initPlanCharge float64
 	// levelTop marks a derived table's top that the join search priced as a
 	// query level of its own (M0146-0005dw); the tail walk charges it as one.

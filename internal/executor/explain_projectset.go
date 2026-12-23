@@ -94,7 +94,7 @@ func projectSetVerboseLists(ps *optimizer.ProjectSet, reg *subPlanReg, qualify b
 				psOut = append(psOut, txt)
 				continue
 			}
-			psOut = append(psOut, formatExprQual(otherExprAt(ps, i), reg, qualify))
+			psOut = append(psOut, otherExprText(ps, i, reg, qualify))
 		}
 		return psOut, nil
 	}
@@ -137,9 +137,8 @@ func projectSetVerboseLists(ps *optimizer.ProjectSet, reg *subPlanReg, qualify b
 			}
 			resultOut = append(resultOut, txt)
 		default:
-			e := otherExprAt(ps, i)
-			resultOut = append(resultOut, formatExprQual(e, reg, qualify))
-			noteVars(e)
+			resultOut = append(resultOut, otherExprText(ps, i, reg, qualify))
+			noteVars(otherExprAt(ps, i))
 		}
 	}
 	// The ProjectSet's SRF entries are in the order the SELECT list reaches
@@ -180,6 +179,19 @@ func otherExprAt(ps *optimizer.ProjectSet, i int) optimizer.Expr {
 		return ps.OtherExprs[i]
 	}
 	return nil
+}
+
+// otherExprText deparses entry i, which the node below may have computed.
+func otherExprText(ps *optimizer.ProjectSet, i int, reg *subPlanReg, qualify bool) string {
+	e := otherExprAt(ps, i)
+	if _, isCol := e.(*optimizer.ColumnRef); isCol {
+		if e, _ = optimizer.PlacedExpr(e, ps.Child); e != nil {
+			if _, isCol = e.(*optimizer.ColumnRef); !isCol {
+				return forceParen(formatExprQual(e, reg, qualify))
+			}
+		}
+	}
+	return formatExprQual(e, reg, qualify)
 }
 
 // emitSRFResultOutput prints the VERBOSE Output of the Result synthesised

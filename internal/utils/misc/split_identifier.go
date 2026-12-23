@@ -2,6 +2,14 @@ package misc
 
 import "strings"
 
+// SearchPath returns the schemas a search_path value names, exactly as written,
+// $user included. Like PG's check_search_path it takes a value that is no
+// identifier list for an empty one.
+func SearchPath(value string) []string {
+	items, _ := SplitIdentifierList(value)
+	return items
+}
+
 // SplitIdentifierList is varlena.c SplitIdentifierString with a ','
 // separator, the parser list GUCs such as log_destination use. Elements
 // are separated by commas with optional whitespace. A double-quoted

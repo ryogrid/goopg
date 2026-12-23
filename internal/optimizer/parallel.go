@@ -89,7 +89,15 @@ type ParallelSettings struct {
 //
 // It never mutates root or anything below it.
 func MaybeAddGather(root Node, s ParallelSettings) Node {
-	return maybeAddGatherInner(root, s, false)
+	out := maybeAddGatherInner(root, s, false)
+	if out != root { // a new top has the statement's permissions too
+		if perms := findPermissions(root); perms != nil {
+			if h, ok := out.(permissionHolder); ok {
+				h.setRelPermissions(perms)
+			}
+		}
+	}
+	return out
 }
 
 // maybeAddGatherInner is MaybeAddGather with the sublink-nesting rule
@@ -622,8 +630,8 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// until after this walk has chosen a target.
 		if srt, isSort := cur.(*Sort); isSort && len(srt.Keys) > 0 &&
 			!s.DisableGatherMerge &&
-			drivingScan(srt.Child) != nil &&
-			partialSortRootPays(srt, computeParallelWorkers(srt.Child, s), s.LeaderParticipates) {
+			drivingScan(srt.Child) != nil && movedTargetsSafe(srt.Child) &&
+			partialSortRootPays(unplacedSort(srt), computeParallelWorkers(srt.Child, s), s.LeaderParticipates) {
 			return partialTarget{node: srt, mergeKeys: srt.Keys}, true
 		}
 		if terminatesPartial(cur) {
@@ -641,6 +649,11 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// walk descends to the Sort itself instead, so P7 places a
 		// GatherMerge over it. Sorts OFF the spine — a join build side,
 		// replicated whole per worker — are unaffected, as before.
+		if p, ok := cur.(*Project); ok && !movedTargetsSafe(p) {
+			// The projection stays in the leader, above the Gather.
+			cur = p.Child
+			continue
+		}
 		if drivingScan(cur) != nil && !drivingScanCrossesSort(cur) {
 			return partialTarget{node: cur}, true
 		}

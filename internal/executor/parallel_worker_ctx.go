@@ -99,6 +99,7 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.SyncCommitMode = leader.SyncCommitMode
 	w.AsyncCommit = leader.AsyncCommit
 	w.NonSuperuserRole = leader.NonSuperuserRole
+	w.permsChecked = leader.permsChecked
 	// SessionUser/SetRoleIsActive are NonSuperuserRole's M0134-0009
 	// siblings — PostgreSQL propagates session/current user identity to
 	// parallel workers deliberately (variable.c check_session_authorization's
@@ -279,6 +280,7 @@ func MergeWorkerContext(leader, worker *Context) {
 // sets Mctx and, per FETCH, Ctx.
 func NewPortalContext(stmt *Context) *Context {
 	p := *stmt
+	p.portal = true
 	p.tempFiles = newTempFileRegistry()
 	p.SubPlanHandles = nil
 	p.Notices = nil

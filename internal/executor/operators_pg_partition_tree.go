@@ -189,7 +189,7 @@ func (pt partitionTree) tableTree(root *catalog.Table) []Row {
 
 // indexTree is pg_partition_tree for a partitioned index hierarchy.
 func (pt partitionTree) indexTree(root *catalog.Index) []Row {
-	if root.PartitionParentOID == 0 && len(pt.im.IndexPartitionChildren(root.OID)) == 0 {
+	if root.PartitionParentOID == 0 && len(pt.im.IndexPartitionChildren(root.OID, pt.dbOid)) == 0 {
 		return nil
 	}
 	type item struct {
@@ -209,7 +209,7 @@ func (pt partitionTree) indexTree(root *catalog.Index) []Row {
 		visited[cur.idx.OID] = true
 		isLeaf := cur.idx.Table == nil || len(cur.idx.Table.PartitionKey) == 0
 		rows = append(rows, Row{oidDatum(cur.idx.OID), oidDatum(cur.parent), NewBoolDatum(isLeaf), NewIntDatum(int64(cur.level))})
-		for _, child := range pt.im.IndexPartitionChildren(cur.idx.OID) {
+		for _, child := range pt.im.IndexPartitionChildren(cur.idx.OID, pt.dbOid) {
 			queue = append(queue, item{idx: child, parent: cur.idx.OID, level: cur.level + 1})
 		}
 	}
@@ -242,7 +242,7 @@ func (pt partitionTree) tableAncestors(start *catalog.Table) []Row {
 
 // indexAncestors is pg_partition_ancestors for an index.
 func (pt partitionTree) indexAncestors(start *catalog.Index) []Row {
-	if start.PartitionParentOID == 0 && len(pt.im.IndexPartitionChildren(start.OID)) == 0 {
+	if start.PartitionParentOID == 0 && len(pt.im.IndexPartitionChildren(start.OID, pt.dbOid)) == 0 {
 		return nil
 	}
 	var rows []Row

@@ -47,7 +47,7 @@ func (o *ddlOp) alterBuiltinFunctionOwner(s *parser.AlterFunctionStmt, argTypes 
 
 // builtinFunctionOID is LookupFuncWithArgs over pg_catalog.
 func builtinFunctionOID(fn parser.ObjectName, argTypes []catalog.Type, hasArgs bool, pos int) (uint32, bool, error) {
-	if fn.Schema != "" && !strings.EqualFold(fn.Schema, "pg_catalog") {
+	if fn.Schema != "" && fn.Schema != "pg_catalog" {
 		return 0, false, nil
 	}
 	name := strings.ToLower(fn.Name)

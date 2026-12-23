@@ -54,8 +54,8 @@ func operatorSearchPath(sess *misc.SessionRegistry) []string {
 		return []string{"public"}
 	}
 	var out []string
-	for _, raw := range strings.Split(eff, ",") {
-		if s := strings.Trim(strings.TrimSpace(raw), `"' `); s != "" && s != "$user" {
+	for _, s := range misc.SearchPath(eff) {
+		if s != "$user" {
 			out = append(out, s)
 		}
 	}

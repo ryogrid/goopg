@@ -339,16 +339,17 @@ func EncodeHeapHotUpdatePGOld(rel storage.RelFileNode, blk storage.BlockNumber, 
 // reached via indexes) and places the new version at new_offnum.
 func EncodeHeapUpdatePG(rel storage.RelFileNode, oldBlk storage.BlockNumber, oldSlot uint16,
 	newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, newTuple []byte) ([]byte, error) {
-	return EncodeHeapUpdatePGVis(rel, oldBlk, oldSlot, newBlk, newSlot, xmax, newTuple, false, false)
+	return EncodeHeapUpdatePGVis(rel, oldBlk, oldSlot, newBlk, newSlot, xmax, newTuple, false, false, false)
 }
 
 // EncodeHeapUpdatePGVis is EncodeHeapUpdatePG for an update that cleared
 // visibility-map bits: oldCleared sets XLH_UPDATE_OLD_ALL_VISIBLE_CLEARED
 // (the old version's page), newCleared XLH_UPDATE_NEW_ALL_VISIBLE_CLEARED
 // (the new version's page, only when it is another page), as heap_update
-// does.
+// does. initPage says that the new version is the only tuple of its page
+// (XLOG_HEAP_INIT_PAGE), which redo then makes instead of reading it.
 func EncodeHeapUpdatePGVis(rel storage.RelFileNode, oldBlk storage.BlockNumber, oldSlot uint16,
-	newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, newTuple []byte, oldCleared, newCleared bool) ([]byte, error) {
+	newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, newTuple []byte, oldCleared, newCleared, initPage bool) ([]byte, error) {
 	if len(newTuple) < storage.SizeOfHeapTupleHeaderData {
 		return nil, fmt.Errorf("wal: heap-update new tuple %d bytes < fixed header %d", len(newTuple), storage.SizeOfHeapTupleHeaderData)
 	}
@@ -367,12 +368,16 @@ func EncodeHeapUpdatePGVis(rel storage.RelFileNode, oldBlk storage.BlockNumber, 
 	binary.LittleEndian.PutUint16(mainData[12:14], newSlot) // new_offnum
 
 	blocks := []BlockRef{{
-		ID: 0, Rel: rel, Block: newBlk, Data: heapHeaderPlusData(newTuple),
+		ID: 0, Rel: rel, Block: newBlk, Data: heapHeaderPlusData(newTuple), WillInit: initPage,
 	}}
 	if oldBlk != newBlk {
 		blocks = append(blocks, BlockRef{ID: 1, Rel: rel, Block: oldBlk})
 	}
-	return framedAssemble(RmgrHeap, xlogHeapUpdate, uint32(xmax), mainData, blocks)
+	info := xlogHeapUpdate
+	if initPage {
+		info |= xlogHeapInit
+	}
+	return framedAssemble(RmgrHeap, info, uint32(xmax), mainData, blocks)
 }
 
 // EncodeBtreeInsertUpperPG builds the xl_btree_insert record PG writes for an

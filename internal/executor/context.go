@@ -27,6 +27,11 @@ import (
 // Open / Next call. It is constructed by the wire-protocol path at
 // statement start and torn down at statement end.
 type Context struct {
+	// portal marks the context of a cursor's plan (NewPortalContext).
+	portal bool
+	// permsChecked says that checkPlanPermissions accepted the running
+	// statement; a plan that did not pass there is checked by its scans.
+	permsChecked bool
 	// Ctx, when non-nil, is the per-query cancellable context. Operators
 	// poll Ctx.Err() periodically to detect query cancellation
 	// (CancelRequest / psql Ctrl-C → SQLSTATE 57014).

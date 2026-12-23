@@ -487,7 +487,9 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 	if err := fillMissingDefaults(o.ctx, tbl.Columns, row, insertMissing); err != nil {
 		return err
 	}
-	autoGenerateSerialValues(o.ctx, tbl.Name, tbl.Columns, row, insertMissing)
+	if err := autoGenerateSerialValues(o.ctx, tbl, tbl.Columns, row, insertMissing); err != nil {
+		return err
+	}
 	// The INSERT path's coercion of the provided values to the
 	// column types (assignment coercion, range checks), before
 	// triggers and constraints see the row.
