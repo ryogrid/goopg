@@ -170,7 +170,6 @@ table_element:
 				// type literally named "text[]" on 36 regress fragments.
 				ct := colTypeOf(yylex, tw, $<p>2)
 				cs.schema, cs.typ, cs.isArray = ct.Schema, ct.Name, ct.IsArray
-				cc := $3.(*colConstraints)
 				// The typmod lives on the TYPE carrier, not the constraint
 				// carrier: `col_type_name '(' ICONST ')'` stashes it in
 				// tw.args. Reading it from cc dropped every column typmod
@@ -179,23 +178,7 @@ table_element:
 				// correctly — a classic sibling-path divergence. CREATE TABLE
 				// is routed, so this silently created unconstrained columns.
 				cs.args = ct.Args
-				cs.notNull, cs.primary, cs.unique, cs.defExpr =
-					cc.notNull, cc.primary, cc.unique, cc.defExpr
-				// create_table_stmt (:33-42) already consumes these two, but
-				// nothing ever produced them: column-level CHECK and
-				// REFERENCES parsed cleanly and were then silently dropped.
-				cs.checkText, cs.fkInfo = cc.checkText, cc.fk
-				cs.fkNotValid, cs.fkNotEnforced = cc.fkNotValid, cc.fkNotEnforced
-				cs.nullsNotDistinct = cc.nullsNotDistinct
-				cs.deferrable, cs.initiallyDeferred = cc.deferrable, cc.initiallyDeferred
-				cs.genExpr, cs.genAlways, cs.genVirtual = cc.genExpr, cc.genAlways, cc.genVirtual
-				cs.identity, cs.identityAlways, cs.identitySeq = cc.identity, cc.identityAlways, cc.identitySeq
-				cs.checkName, cs.nnName, cs.uqName = cc.checkName, cc.nnName, cc.uqName
-				cs.collation, cs.compression = cc.collation, cc.compression
-				cs.nnNoInherit, cs.checkNoInherit = cc.nnNoInherit, cc.checkNoInherit
-				cs.checkNotEnforced, cs.storage = cc.checkNotEnforced, cc.storage
-				cs.nnOccur = cc.nnOccur
-				cs.fdwOptions, cs.keyPos = cc.fdwOptions, cc.keyPos
+				cs.constraints = $3.(*colConstraints)
 				$$ = &tableElem{col: cs}
 			}
 	| PRIMARY KEY pk_cols opt_include opt_constr_attrs
@@ -1232,28 +1215,7 @@ alter_table_action:
 				cc := $4.(*colConstraints)
 				ct := $3.(*typeWithArgs)
 				cd := NewColumnDefAt($<p>2, $<p>3, $2, colTypeOf(yylex, ct, $<p>3))
-				cd.NotNull = cc.notNull
-				cd.NotNullExplicit = cc.notNull // legacy parseColumnDef, ddl.go:5104
-				cd.DefaultExpr = cc.defExpr
-				// CHECK and REFERENCES were dropped here as well — the same
-				// sibling-path divergence as identity below.
-				cd.CheckExpr = cc.checkText
-				if cc.fk != nil {
-					cd.RefTable = cc.fk.refTable
-					cd.RefColumns = cc.fk.refCols
-					cd.OnDelete = cc.fk.onDel
-					cd.OnUpdate = cc.fk.onUp
-					cd.OnDeleteSetCols = cc.fk.delSetCols
-					cd.FKMatchFull = cc.fk.matchFull
-				}
-				// Identity was silently DROPPED here while CREATE TABLE kept
-				// it — the classic sibling-path divergence, and `add column`
-				// is routed.
-				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
-				applyIdentityOpts(cd, cc.identitySeq)
-				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
-				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
-				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
+				applyColConstraints(yylex, cd, cc)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.Column = *cd
 				$$ = a
@@ -1269,28 +1231,7 @@ alter_table_action:
 				cc := $5.(*colConstraints)
 				ct := $4.(*typeWithArgs)
 				cd := NewColumnDefAt($<p>3, $<p>4, $3, colTypeOf(yylex, ct, $<p>4))
-				cd.NotNull = cc.notNull
-				cd.NotNullExplicit = cc.notNull // legacy parseColumnDef, ddl.go:5104
-				cd.DefaultExpr = cc.defExpr
-				// CHECK and REFERENCES were dropped here as well — the same
-				// sibling-path divergence as identity below.
-				cd.CheckExpr = cc.checkText
-				if cc.fk != nil {
-					cd.RefTable = cc.fk.refTable
-					cd.RefColumns = cc.fk.refCols
-					cd.OnDelete = cc.fk.onDel
-					cd.OnUpdate = cc.fk.onUp
-					cd.OnDeleteSetCols = cc.fk.delSetCols
-					cd.FKMatchFull = cc.fk.matchFull
-				}
-				// Identity was silently DROPPED here while CREATE TABLE kept
-				// it — the classic sibling-path divergence, and `add column`
-				// is routed.
-				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
-				applyIdentityOpts(cd, cc.identitySeq)
-				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
-				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
-				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
+				applyColConstraints(yylex, cd, cc)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.Column = *cd
 				$$ = a
@@ -1306,28 +1247,7 @@ alter_table_action:
 				cc := $7.(*colConstraints)
 				ct := $6.(*typeWithArgs)
 				cd := NewColumnDefAt($<p>5, $<p>6, $5, colTypeOf(yylex, ct, $<p>6))
-				cd.NotNull = cc.notNull
-				cd.NotNullExplicit = cc.notNull // legacy parseColumnDef, ddl.go:5104
-				cd.DefaultExpr = cc.defExpr
-				// CHECK and REFERENCES were dropped here as well — the same
-				// sibling-path divergence as identity below.
-				cd.CheckExpr = cc.checkText
-				if cc.fk != nil {
-					cd.RefTable = cc.fk.refTable
-					cd.RefColumns = cc.fk.refCols
-					cd.OnDelete = cc.fk.onDel
-					cd.OnUpdate = cc.fk.onUp
-					cd.OnDeleteSetCols = cc.fk.delSetCols
-					cd.FKMatchFull = cc.fk.matchFull
-				}
-				// Identity was silently DROPPED here while CREATE TABLE kept
-				// it — the classic sibling-path divergence, and `add column`
-				// is routed.
-				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
-				applyIdentityOpts(cd, cc.identitySeq)
-				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
-				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
-				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
+				applyColConstraints(yylex, cd, cc)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.IfExists = true
 				a.Column = *cd
@@ -1344,28 +1264,7 @@ alter_table_action:
 				cc := $8.(*colConstraints)
 				ct := $7.(*typeWithArgs)
 				cd := NewColumnDefAt($<p>6, $<p>7, $6, colTypeOf(yylex, ct, $<p>7))
-				cd.NotNull = cc.notNull
-				cd.NotNullExplicit = cc.notNull // legacy parseColumnDef, ddl.go:5104
-				cd.DefaultExpr = cc.defExpr
-				// CHECK and REFERENCES were dropped here as well — the same
-				// sibling-path divergence as identity below.
-				cd.CheckExpr = cc.checkText
-				if cc.fk != nil {
-					cd.RefTable = cc.fk.refTable
-					cd.RefColumns = cc.fk.refCols
-					cd.OnDelete = cc.fk.onDel
-					cd.OnUpdate = cc.fk.onUp
-					cd.OnDeleteSetCols = cc.fk.delSetCols
-					cd.FKMatchFull = cc.fk.matchFull
-				}
-				// Identity was silently DROPPED here while CREATE TABLE kept
-				// it — the classic sibling-path divergence, and `add column`
-				// is routed.
-				cd.IdentityColumn, cd.IdentityAlways = cc.identity, cc.identityAlways
-				applyIdentityOpts(cd, cc.identitySeq)
-				copyColConstraints(cd, cc.collation, cc.compression, cc.nnName, cc.uqName, cc.checkName, cc.nnNoInherit, cc.checkNoInherit, cc.checkNotEnforced, cc.storage)
-				cd.FDWOptions, cd.KeyConstraintPos = cc.fdwOptions, cc.keyPos
-				applyNotNullOccurrences(yylex, cd, cc.nnOccur)
+				applyColConstraints(yylex, cd, cc)
 				a := NewATActionAt(AlterTableAddColumn, $<p>2)
 				a.IfExists = true
 				a.Column = *cd
