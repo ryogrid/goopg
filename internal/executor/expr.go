@@ -10533,14 +10533,23 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return NullDatum, nil
 	}
+	// A comparison that gives NULL makes the result NULL unless another one
+	// decides it (ExecScanSubPlan in nodeSubplan.c, ExecEvalScalarArrayOp in
+	// execExprInterp.c).
+	sawNull := false
+	orNull := func(result bool) Datum {
+		if sawNull {
+			return NullDatum
+		}
+		return NewBoolDatum(result)
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
-	// fails the comparison. NULL elements are skipped (same simplification
-	// as the ANY branch below, not full three-valued NULL propagation).
-	// M0122-0004.
+	// fails the comparison. M0122-0004.
 	if x.AnyOp != 0 && x.AllOp {
 		for i, v := range values {
 			if v.IsNull() {
+				sawNull = true
 				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
@@ -10549,11 +10558,14 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
+			if res.IsNull() {
+				sawNull = true
+			}
 			if res.Kind == KindBool && !res.BoolValue() {
 				return NewBoolDatum(false), nil
 			}
 		}
-		return NewBoolDatum(true), nil
+		return orNull(true), nil
 	}
 	// op ANY semantics (ScalarArrayOpExpr): `left op ANY(array)` — OR of
 	// (left op elem) for each element. Used for non-equality operators like
@@ -10561,6 +10573,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	if x.AnyOp != 0 {
 		for i, v := range values {
 			if v.IsNull() {
+				sawNull = true
 				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
@@ -10569,18 +10582,22 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
+			if res.IsNull() {
+				sawNull = true
+			}
 			if res.Kind == KindBool && res.BoolValue() {
 				return NewBoolDatum(true), nil
 			}
 		}
-		return NewBoolDatum(false), nil
+		return orNull(false), nil
 	}
 	// != ANY semantics: return true if operand != at least one element (OR
 	// of inequality comparisons). M0097-0067.
 	if x.NotEqualAny {
 		for i, v := range values {
 			if v.IsNull() {
-				continue // skip nulls in the list
+				sawNull = true
+				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(parser.OpEq, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
@@ -10588,13 +10605,15 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
-			if !(eq.Kind == KindBool && eq.BoolValue()) {
+			if eq.IsNull() {
+				sawNull = true
+			} else if !eq.BoolValue() {
 				// operand != v → found at least one mismatch → true
 				return NewBoolDatum(true), nil
 			}
 		}
 		// All elements equal operand (or list empty) → false
-		return NewBoolDatum(false), nil
+		return orNull(false), nil
 	}
 	// Stage 11 (S3/D4.3): plain-equality IN/NOT IN over an uncorrelated
 	// subquery probes a hashed value set instead of scanning linearly.
@@ -10619,7 +10638,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 	}
 	coerced := litList.coercedItems(operand.Kind, opBP, opLit)
-	sawNull := false
 	for i, v := range values {
 		if v.IsNull() {
 			sawNull = true
@@ -10665,6 +10683,17 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 		leftElems[i] = v
 	}
 	nCols := len(leftElems)
+
+	// The operator of one row's comparison, and whether all rows must pass
+	// (make_row_comparison_op in parse_expr.c, ExecScanSubPlan in
+	// nodeSubplan.c).
+	rowCmp, all := parser.OpEq, false
+	switch {
+	case x.NotEqualAny:
+		rowCmp = parser.OpNe
+	case x.AnyOp != 0:
+		rowCmp, all = x.AnyOp, x.AllOp
+	}
 
 	// Push outer row for correlated subquery resolution.
 	outerRow := slotToRow(slot)
@@ -10716,46 +10745,29 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 					nCols, len(rightRow)),
 			}
 		}
-		// Compare element-by-element with 3-valued logic:
-		// rowFalse=true → at least one element is definitely not equal.
-		// rowNull=true  → at least one element comparison is indeterminate (NULL).
-		rowFalse := false
-		rowNull := false
-		for i := 0; i < nCols; i++ {
-			left, right := leftElems[i], rightRow[i]
-			if left.IsNull() || right.IsNull() {
-				rowNull = true
-				continue
-			}
+		res, err := compareRowValues(rowCmp, leftElems, rightRow, func(i int) (Datum, Datum) {
 			var rbp int64
 			if i < len(innerBP) && innerBP[i] {
 				rbp = 1
 			}
-			left, right = comparisonOperandsAsBpchar(parser.OpEq, left, right,
+			return comparisonOperandsAsBpchar(parser.OpEq, leftElems[i], rightRow[i],
 				declaredBpcharTypmod(rowOp.Elems[i]), rbp,
 				isBareStringLit(rowOp.Elems[i]), false)
-			eq, err := compareEq(left, right)
-			if err != nil {
-				return Datum{}, err
-			}
-			if !(eq.Kind == KindBool && eq.BoolValue()) {
-				rowFalse = true
-				break
-			}
+		}, rowOp.Elems)
+		if err != nil {
+			return Datum{}, err
 		}
-		if !rowFalse && !rowNull {
-			// All elements matched.
-			return NewBoolDatum(!x.Negated), nil
-		}
-		if !rowFalse && rowNull {
-			// No definitive mismatch but some NULLs — result may be NULL.
+		if res.IsNull() {
 			sawNullRow = true
+		} else if res.BoolValue() != all {
+			// ANY: this row matches; ALL: this row does not.
+			return NewBoolDatum(!all != x.Negated), nil
 		}
 	}
 	if sawNullRow {
 		return NullDatum, nil
 	}
-	return NewBoolDatum(x.Negated), nil
+	return NewBoolDatum(all != x.Negated), nil
 }
 
 // evalRowFuncCallVsSubqueryExpr handles ROW(a,b,...) = (SELECT x,y,... FROM ...)
@@ -11447,7 +11459,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		if info, ok := extractCorrSubqHashInfo(x.Plan); ok &&
 			subPlanResultCacheable(ctx, x, x.Plan, false) {
 			if ctx.CorrSubqHashMaps == nil {
-				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]Datum)
+				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]corrSubqValue)
 			}
 			hm, built := ctx.CorrSubqHashMaps[x]
 			if built {
@@ -11502,7 +11514,10 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 			if !found {
 				return NullDatum, nil
 			}
-			return result, nil
+			if result.dup {
+				return Datum{}, moreThanOneRow(x)
+			}
+			return result.val, nil
 		}
 	}
 
@@ -11549,13 +11564,20 @@ func planIsIndexScanBased(n optimizer.Node) bool {
 	return false
 }
 
+// corrSubqValue is the sublink's value for one key; dup: several inner rows
+// have it, which is an error only when an outer row asks for the key.
+type corrSubqValue struct {
+	val Datum
+	dup bool
+}
+
 // corrSubqHashInfo holds the components extracted from a hash-joinable
 // correlated scalar subquery plan: Project(Filter(SeqScan, col = OuterColumnRef)).
 type corrSubqHashInfo struct {
 	scan       *optimizer.SeqScan        // inner table to scan
 	scanColIdx int                     // index of the join key column in SeqScan output
 	outerRef   optimizer.Expr // outer join-key value: OuterColumnRef or (lowered) ExecParamRef
-	projExpr   optimizer.Expr            // project expression to evaluate for result
+	valueIdx   int                     // index of the result column in SeqScan output
 	// innerBP / outerBP mark bpchar-typed join keys: the map hashes the
 	// bcTruelen image and the probe trims identically, the same
 	// normalisation hash-join buildKeyTrim/probeKeyTrim applies —
@@ -11570,13 +11592,21 @@ type corrSubqHashInfo struct {
 // wrapper Aggregate(same) — and returns the components needed to build a hash
 // map for O(N) build + O(1) lookup per outer row.
 func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
-	var projectTarget optimizer.Expr
+	var target *optimizer.ColumnRef
 	switch x := n.(type) {
 	case *optimizer.Project:
 		if len(x.Targets) != 1 {
 			return corrSubqHashInfo{}, false
 		}
-		projectTarget = x.Targets[0]
+		// Only a column of the scan: the map has one value for each inner row,
+		// computed before any outer row asks for it. Another outer reference
+		// would keep the first outer row's value, and an error would come from
+		// rows that no outer row matches.
+		c, isCol := x.Targets[0].(*optimizer.ColumnRef)
+		if !isCol {
+			return corrSubqHashInfo{}, false
+		}
+		target = c
 		n = x.Child
 	default:
 		return corrSubqHashInfo{}, false
@@ -11624,7 +11654,7 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 		scan:       scan,
 		scanColIdx: innerCol.Index,
 		outerRef:   outerRef,
-		projExpr:   projectTarget,
+		valueIdx:   target.Index,
 		innerBP:    innerBP,
 		// PG's rule for the probe side mirrors comparisonOperandsAsBpchar:
 		// a bpchar outer value trims under bpchareq; a text outer value
@@ -11635,8 +11665,8 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 }
 
 // buildCorrSubqHashMap scans the inner SeqScan once and builds
-// key → value map where key = datumKey(scan[joinColIdx]) and value = eval(projExpr).
-func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum, error) {
+// key → value map where key = datumKey(scan[scanColIdx]) and value = scan[valueIdx].
+func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]corrSubqValue, error) {
 	scanOp, err := buildNode(info.scan, deformBoundNone, ctx.explainScope)
 	if err != nil {
 		return nil, err
@@ -11646,7 +11676,7 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum
 		return nil, err
 	}
 	defer func() { _ = scanOp.Close() }()
-	result := make(map[string]Datum)
+	result := make(map[string]corrSubqValue)
 	for {
 		slot, nerr := scanOp.Next()
 		if nerr == EOF {
@@ -11656,18 +11686,20 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum
 			return nil, nerr
 		}
 		row := slotRow(slot)
-		if info.scanColIdx >= len(row) {
-			continue
+		if info.scanColIdx >= len(row) || info.valueIdx >= len(row) {
+			return nil, &ExecError{Code: "XX000", Message: "correlated subquery reads a column its scan does not have"}
 		}
 		keyDatum := row[info.scanColIdx]
 		if info.innerBP {
 			keyDatum = trimStringDatum(keyDatum)
 		}
-		valDatum, verr := evalExprSlot(info.projExpr, slot, ctx)
-		if verr != nil {
-			return nil, verr
+		key := datumKey(keyDatum)
+		if _, dup := result[key]; dup {
+			result[key] = corrSubqValue{val: NullDatum, dup: true}
+			continue
 		}
-		result[datumKey(keyDatum)] = valDatum
+		// The map outlives the scan's row memory.
+		result[key] = corrSubqValue{val: row[info.valueIdx].MaterializeArena()}
 	}
 	return result, nil
 }
@@ -11690,11 +11722,15 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 	// Drain to ensure the subquery returned at most one row.
 	if _, err := op.Next(); err != EOF {
 		if err == nil {
-			return Datum{}, &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+			return Datum{}, moreThanOneRow(x)
 		}
 		return Datum{}, err
 	}
 	return val, nil
+}
+
+func moreThanOneRow(x *optimizer.SubqueryExpr) error {
+	return &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
 }
 
 // evalArraySubquery implements ARRAY(SELECT ...) — runs the inner plan and

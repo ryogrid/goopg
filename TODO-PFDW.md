@@ -150,8 +150,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-2 Renumber attributes in all catalogs at DROP COLUMN; damaged indexes marked at load (§3)
 - [ ] P14-3 Schema names exact (§5.1)
 - [ ] P14-4 pg_trigger rows and reload; rule for RI rows; indexes of partitioned tables reloaded, incomplete ones invalid; `TestCatalogRestartParity` (§4, §9)
-- [ ] P16-1 Tests of §10 with a list of known failures; the generator
-- [ ] P16-2 Small wrong results, in this order: levels of outer references below a nested loop (2.0), the value map (2.10), NULL in ANY/ALL (2.3), `walkExprTree` (2.2), upper Vars and leftover conditions of ANY (2.8), volatile keys (2.7), OR clauses (2.4), gate of `keepWrittenSides` (2.6)
+- [x] P16-1 Tests of §10 with a list of known failures; the generator
+- [~] P16-2 (levels, value map done) Small wrong results, in this order: levels of outer references below a nested loop (2.0), the value map (2.10), NULL in ANY/ALL (2.3), `walkExprTree` (2.2), upper Vars and leftover conditions of ANY (2.8), volatile keys (2.7), OR clauses (2.4), gate of `keepWrittenSides` (2.6)
 - [ ] P16-3 Panics (2.9); a panic in planning becomes an error
 - [ ] P16-6 `tableoid` of a missing row (§4)
 - [~] P15-3 (rest: UPDATE, DELETE, INSERT, partial indexes) Report swallowed errors; the guard; lazy COALESCE; EXISTS
@@ -172,7 +172,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
 - [ ] P14-6 ACL maps keyed by database and OID; `...AllDBs` lookups removed (§6)
 - [ ] P14-8 Remaining lost objects: rules, comments, default and parameter ACLs, languages; sequence value after a clean stop; CREATE ROLE undone (§4, §8)
-- [ ] P16-4 Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
+- [~] P16-4 (sublinks in ON of outer joins) Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
 - [ ] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
 - [ ] P16-9 Aggregate levels (§5)
 - [ ] P15-1a Move `rexpr` to `internal/rexpr`

@@ -622,7 +622,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			nullable |= lk.nullable
 		}
 		for _, c := range predConjuncts {
-			rs, attributable := relidsOfExpr(c, spans)
+			rs, attributable := relidsWithSublinks(c, spans)
 			// Unattributable is DELAYED, not distributed: a conjunct whose
 			// relids the seam cannot see exactly is one it cannot prove does
 			// not reach a nullable side. Holding it above is always correct
@@ -660,7 +660,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	for _, q := range onQuals {
 		for _, c := range splitAnd(q.pred) {
 			if q.belowNullable != 0 {
-				rs, attributable := relidsOfExpr(c, spans)
+				rs, attributable := relidsWithSublinks(c, spans)
 				if !attributable || relsOverlap(rs, q.belowNullable) {
 					traceSeamDecline("inner-on-qual-above-outer", nrels, nprefix)
 					return node, pred, false
@@ -742,6 +742,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			traceSeamDecline("outer-link-no-sjinfo", nrels, nprefix)
 			return node, pred, false
 		}
+		lowerOuterJoinSublinks(outerLinks, scans, spans, ctx)
 		if !outerOnQualsOK(outerLinks, spans) {
 			traceSeamDecline("outer-on-qual", nrels, nprefix)
 			return node, pred, false
@@ -772,7 +773,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 					// The search performs the link where its minimum hands meet,
 					// which may be below the join of its whole sides.
 					sj := outerLinkSJInfo(lk, ctx.joinInfoList)
-					if !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
+					if sublinkReadsRow(c) || !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
 						traceSeamDecline("outer-on-qual-hand", nrels, nprefix)
 						return node, pred, false
 					}
@@ -907,7 +908,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are
 	// sized below (orclauses.go).
-	orClauseSelDivisor := extractRestrictionOrClauses(searchConjuncts, spans, ctx.bindings[:nReal], scans[:nReal], &locals, cat)
+	orClauseSelDivisor := extractRestrictionOrClauses(searchConjuncts, spans, ctx.bindings[:nReal], scans[:nReal], immovableRels(outerLinks, ctx.joinInfoList), &locals, cat)
 	// M0142-0008a-3i-plumbing-c2 (design doc §36, gaps 2-3): `leaves`/
 	// `relInfos`/the bindings handed to the search all grow from `nprefix` to
 	// `nprefix+len(semiAnti)` — one extra slot per synthetic Semi/Anti RHS
@@ -1756,6 +1757,24 @@ func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, 
 		}
 	}
 	return true
+}
+
+// relidsWithSublinks is relidsOfExpr with the relations that sublinks in e read
+// as outer references: pull_varnos counts them, since they are arguments of the
+// SubPlan. A condition may not go below an outer join that makes them NULL.
+func relidsWithSublinks(e Expr, spans []leafSpan) (RelSet, bool) {
+	rs, ok := relidsOfExpr(e, spans)
+	if !ok {
+		return 0, false
+	}
+	walkExprTreeDeep(e, 0, func(x Expr, depth int) {
+		if o, isOuter := x.(*OuterColumnRef); isOuter && depth > 0 && o.Level == depth {
+			r, good := relidsOfExpr(&ColumnRef{Index: o.Index}, spans)
+			ok = ok && good
+			rs |= r
+		}
+	})
+	return rs, ok
 }
 
 // searchConsumes reports whether the join search placed `c` somewhere in the
@@ -2724,8 +2743,7 @@ type outerChainLink struct {
 // semiAntiChainLink is the SEMI/ANTI analogue of outerChainLink, kept as its
 // own type rather than a `jointype`-discriminated arm of outerChainLink
 // (M0142-0008a-3i-plumbing, design doc §15 item 2): SEMI/ANTI never
-// null-extends in either direction (`reresolveJoinByName`'s own doc comment —
-// "emit Outer (=Left) only at runtime"), so `outerChainLink`'s
+// null-extends in either direction (they emit the outer row only), so `outerChainLink`'s
 // preserved/nullable fields, and every consumer built on that NULL-extension
 // contract (`outerOnQualsOK`, `deriveOuterLinkConstants`), do not apply and
 // must not be reused by encoding one side as "nullable" purely to satisfy

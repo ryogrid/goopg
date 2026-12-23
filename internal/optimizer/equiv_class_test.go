@@ -267,7 +267,7 @@ func TestPushdownInfersTransitiveEquality(t *testing.T) {
 	})
 
 	f := &Filter{Child: cross, Predicate: pred}
-	out := pushPredicatesIntoCrossJoins(f)
+	out := pushPredicatesIntoCrossJoins(f, nil)
 
 	// After pushdown: the CROSS must have been promoted to INNER by at least
 	// one of the spanning equalities (l_x = ra_x). The ra_x = rb_x conjunct

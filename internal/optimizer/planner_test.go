@@ -241,16 +241,14 @@ func TestPlanGroupByAliasAndPositional(t *testing.T) {
 
 // M0127-P4.2 (design leftdeep-joins/07 §3) turned the RIGHT/FULL merge PIN
 // into a merge DEFAULT: with no row estimates on either side there is nothing
-// to price the sorts against, so merge stands — which is also what PG 18.3
-// picks for these very tables (Merge Right Join / Merge Full Join, verified
-// against the oracle). The pin's retirement is asserted by
-// TestPlanJoinRightFullTakesHashOnceCostable, not here.
-func TestPlanJoinKeepsMergeForRightFullWithoutStats(t *testing.T) {
+// to price the sorts against, so merge stands. The pin's retirement is asserted
+// by TestPlanJoinRightFullTakesHashOnceCostable, not here. A RIGHT JOIN goes
+// through the join search (TestPort_JoinSemantics compares its plan).
+func TestPlanJoinKeepsMergeForFullWithoutStats(t *testing.T) {
 	cat := pgbenchCatalog(t)
 	cases := []struct {
 		sql string
 	}{
-		{"SELECT a.aid FROM pgbench_accounts a RIGHT JOIN pgbench_history h ON a.aid = h.aid"},
 		{"SELECT a.aid FROM pgbench_accounts a FULL JOIN pgbench_history h ON h.aid = a.aid"},
 	}
 	for _, tc := range cases {

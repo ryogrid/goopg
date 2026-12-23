@@ -317,7 +317,41 @@ SELECT x.id, y.ctid IS NULL, x.tableoid::regclass, y.tableoid::regclass FROM t1 
   = 1|t|t1|NULL
   = 2|f|t1|t2
   s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN 16405 END, CASE WHEN (r2.*)::text IS NOT NULL THEN 16409 END FROM (public.t1 r1 LEFT JOIN public.t2 r2 ON (((r1.id = r2.id)))) WHERE ((r1.id < 3))
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, r2.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN <oid> END, CASE WHEN (r2.*)::text IS NOT NULL THEN <oid> END FROM (public.t1 r1 LEFT JOIN public.t2 r2 ON (((r1.id = r2.id)))) WHERE ((r1.id < 3))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.tableoid IS NULL OR y.tableoid IS NULL ORDER BY 1, 2
+  = 3|NULL
+  = 4|NULL
+  = 5|NULL
+  = 6|NULL
+  = 7|NULL
+  = 8|NULL
+  (14 lines)
+  = NULL|16
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id, a FROM public.t2
+  s1: FETCH 100 FROM c1
+  s1: DECLARE c2 CURSOR FOR SELECT id FROM public.t1
+  s1: FETCH 100 FROM c2
+  s1: CLOSE c2
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT l.a, y.tableoid::regclass, y.id FROM loc l LEFT JOIN t2 y ON l.a = y.id AND y.tableoid = 't2'::regclass
+  = 1|NULL|NULL
+  = 2|t2|2
+  = NULL|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT id FROM public.t2
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+SELECT x.id, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3 FOR UPDATE OF x
+  = 1|NULL
+  = 2|t2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.id, CASE WHEN (r2.*)::text IS NOT NULL THEN <oid> END, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1.id, r1.a, r1.b, r1.v) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2.id, r2.a, r2.c, r2.w) END FROM (public.t1 r1 LEFT JOIN public.t2 r2 ON (((r1.id = r2.id)))) WHERE ((r1.id < 3)) FOR UPDATE OF r1
   s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s1: COMMIT TRANSACTION

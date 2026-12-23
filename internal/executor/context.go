@@ -198,7 +198,7 @@ type Context struct {
 	// O(1) lookups per outer row, avoiding O(N²) correlated SeqScan patterns
 	// even when no btree index exists. Keys are datumKey(inner_col_value);
 	// values are the projected result datum.
-	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]Datum
+	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]corrSubqValue
 	// partKeyExprs caches each partition key expression resolved against
 	// its partitioned table, so tuple routing resolves it once per
 	// statement, not once per row (P0-E31).

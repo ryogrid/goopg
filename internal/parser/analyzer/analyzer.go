@@ -2505,7 +2505,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		if strings.EqualFold(x.Column, "tableoid") {
 			var match *scopeRel
 			for i := range ctx.rels {
-				if ctx.rels[i].qualifiedOnly {
+				if ctx.rels[i].qualifiedOnly || !scopeRelHasCtid(ctx.rels[i]) {
 					continue
 				}
 				if match != nil {

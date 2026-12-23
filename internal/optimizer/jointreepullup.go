@@ -1506,10 +1506,23 @@ func anyPullupConjunct(c Expr) (*InExpr, bool) {
 	if !ok || in.Subquery == nil || in.Operand == nil {
 		return nil, false
 	}
-	if in.Negated || !inExprIsPlainEquality(in) {
+	if in.Negated || !inExprIsPlainEquality(in) || !readsOwnLevel(in.Operand) {
 		return nil, false
 	}
 	return in, true
+}
+
+// readsOwnLevel reports whether the left side of `x IN (SELECT ...)` has a Var
+// of its query. Without one there is nothing to join on, and
+// convert_ANY_sublink_to_join (subselect.c) leaves the SubPlan.
+func readsOwnLevel(operand Expr) bool {
+	found := exprContainsColumnRef(operand)
+	walkExprTree(operand, func(x Expr) {
+		_, ctid := x.(*CTIDExpr)
+		_, tableoid := x.(*TableOidExpr)
+		found = found || ctid || tableoid
+	})
+	return found
 }
 
 // pullUpAnyBody is `convert_ANY_sublink_to_join` (subselect.c:1333) at

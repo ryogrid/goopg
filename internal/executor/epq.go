@@ -330,6 +330,12 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
+	if x.TableoidColumn {
+		// The copy has the table's columns only.
+		n := len(x.Table.Columns)
+		row = append(row, nullRow(max(0, n+1-len(row)))...)
+		row[n] = Datum{Kind: KindInt, Int: int64(x.Table.OID)}
+	}
 	if err := computeVirtual(r.ctx, x.Virtual, row); err != nil {
 		return nil, false, err
 	}

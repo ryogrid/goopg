@@ -3,27 +3,17 @@ package optimizer
 import (
 	"slices"
 
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// The corrections in this file hold for all queries, but plans without foreign
-// tables are left as they are for now.
-
-// hasForeignTable reports whether one of the tables is a foreign table.
-func hasForeignTable(tables map[string]*catalog.Table) bool {
-	for _, t := range tables {
-		if t != nil && t.ForeignServerName != "" {
-			return true
-		}
-	}
-	return false
-}
+// The corrections in this file hold for all queries. Except for keepWrittenSides,
+// plans without foreign tables are left as they are for now.
 
 // keepWrittenSides returns a function that gives the first join of item its
 // sides back after RIGHT was turned into LEFT, unless it became an antijoin. The
 // relations are numbered in the order written, in the plan and in the special
-// joins made of the chain.
+// joins made of the chain, and merged columns and later links refer to the sides
+// as written.
 func keepWrittenSides(item *parser.FromExpr, right parser.RangeVar) func() {
 	return func() {
 		first := &item.Joins[0]

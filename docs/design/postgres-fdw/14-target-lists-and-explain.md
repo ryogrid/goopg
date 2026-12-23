@@ -128,7 +128,7 @@ columns at the Sort. TPC-DS has queries with arithmetic above an aggregate and L
 
 `remove_unused_subquery_outputs` (path/allpaths.c:4126) replaces outputs nobody reads by `NULL::type`, unless the subquery has
 DISTINCT (not ON), set operations, or the column has a sortgroupref, returns a set or is volatile. goopg plans the subquery as written. Effects:
-finding 4, columns fetched for nothing, no index-only scan.
+finding 4, columns fetched for nothing, no index-only scan. Outputs with a sublink are done by name (`unusedsublink.go`, P16-2); this section replaces that.
 
 Change: before `planSelect` of a FROM subquery that stays a subquery, replace the unused outputs in a copy of its target list. This runs
 after qualifier pushdown, as in `set_subquery_pathlist`. Used are the outputs in the level's needs (§6), those in conditions that were **not**

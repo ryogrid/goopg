@@ -1963,7 +1963,7 @@ func joinEquiPairs(j *Join) []JoinKeyPair {
 		return j.HashKeys
 	}
 	if j.Left != nil && j.Predicate != nil {
-		if pairs := splitAllEqualitiesForHash(j.Predicate, len(j.Left.Output())); len(pairs) > 0 {
+		if pairs := splitAllEqualitiesForHash(j.Predicate, len(j.Left.Output()), nil); len(pairs) > 0 {
 			return pairs
 		}
 	}

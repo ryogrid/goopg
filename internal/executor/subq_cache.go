@@ -119,12 +119,12 @@ func (c *Context) corrSubqHashMapReserve(scan optimizer.Node) (int64, bool) {
 // map's measured size. If the measured size no longer fits, the
 // reservation is dropped and false is returned — the caller must not
 // register the map (it may still answer the current row from it).
-func (c *Context) corrSubqHashMapReconcile(reserved int64, hm map[string]Datum) bool {
+func (c *Context) corrSubqHashMapReconcile(reserved int64, hm map[string]corrSubqValue) bool {
 	c.subqBudget.Release(reserved)
 	var actual int64
 	const perKeyOverhead = 64
 	for k, v := range hm {
-		actual += int64(len(k)) + int64(len(datumKey(v))) + perKeyOverhead
+		actual += int64(len(k)) + int64(len(datumKey(v.val))) + perKeyOverhead
 	}
 	return c.subqBudget.Reserve(actual)
 }

@@ -1,0 +1,260 @@
+package optimizer
+
+import (
+	"fmt"
+	"reflect"
+)
+
+// A nested loop that binds a parameter pushes its outer row on the executor's
+// stack of outer rows, so whatever runs on its inner side sees one more level
+// than it did where it was planned. PostgreSQL has no such step: correlation is
+// a Param since SS_replace_correlation_vars, and replace_nestloop_params
+// (createplan.c) makes other Params for the outer side. Here both are
+// OuterColumnRefs, and moveBelowParamLoop keeps them apart.
+
+// nestLoopParamLevel marks a reference to the outer row of the loop that is
+// being built, until moveBelowParamLoop numbers all levels at once.
+const nestLoopParamLevel = 0
+
+// moveBelowParamLoop returns the inner side of a Join{Lateral} with its levels
+// counted from below that join: the parameters outerParamKey made are level 1,
+// and every reference that leaves the inner side is one level further out. Nodes
+// on the way to a change are copied, all others are shared with n.
+func moveBelowParamLoop(what string, n Node) Node {
+	r := &levelRaiser{seen: map[levelKey]any{}}
+	out := r.node(n, 0)
+	if r.failed {
+		panic(fmt.Sprintf("createPlan: %s: an expression below a parameterised nested loop is not enumerated in exprChildSlots", what))
+	}
+	return out
+}
+
+// raiseOuterRefs returns e with every reference that leaves it, also from
+// inside a sublink's plan, one level further out.
+func raiseOuterRefs(e Expr) (Expr, bool) {
+	r := &levelRaiser{seen: map[levelKey]any{}}
+	out := r.expr(e, 0)
+	return out, !r.failed
+}
+
+// RaiseHostOuterRefs is raiseOuterRefs for EXPLAIN, which moves a join's clause to
+// the inner scan's lines: the plans of sublinks stay the ones it has numbered.
+func RaiseHostOuterRefs(e Expr) (Expr, bool) {
+	return cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
+		if o, ok := n.(*OuterColumnRef); ok {
+			o.Level++
+		}
+		return n
+	}})
+}
+
+type levelKey struct {
+	n     any // Node or Expr
+	depth int
+}
+
+// levelRaiser: depth counts the levels between the place it is at and the inner
+// side it started with. References up to depth are bound on the way.
+type levelRaiser struct {
+	seen   map[levelKey]any
+	failed bool
+}
+
+func (r *levelRaiser) node(n Node, depth int) Node {
+	if n == nil {
+		return nil
+	}
+	v := reflect.ValueOf(n)
+	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return n
+	}
+	key := levelKey{n, depth}
+	if out, ok := r.seen[key]; ok {
+		return out.(Node)
+	}
+	cp := reflect.New(v.Elem().Type())
+	cp.Elem().Set(v.Elem())
+	changed := false
+	if j, ok := n.(*Join); ok && j.Lateral {
+		c := cp.Interface().(*Join)
+		c.Right = r.node(j.Right, depth+1)
+		changed = c.Right != j.Right
+		right := cp.Elem().FieldByName("Right")
+		kept := right.Interface()
+		right.SetZero()
+		changed = r.fields(cp.Elem(), depth) || changed
+		right.Set(reflect.ValueOf(kept))
+	} else {
+		changed = r.fields(cp.Elem(), depth)
+	}
+	if fs, ok := cp.Interface().(*ForeignScan); ok {
+		// The unexported part, which reflection does not set.
+		if es, ch := r.exprs(fs.recheck, depth); ch {
+			fs.recheck, changed = es, true
+		}
+		if lj := r.node(fs.localJoin, depth); lj != fs.localJoin {
+			fs.localJoin, changed = lj, true
+		}
+	}
+	out := n
+	if changed {
+		out = cp.Interface().(Node)
+	}
+	r.seen[key] = out
+	return out
+}
+
+func (r *levelRaiser) exprs(es []Expr, depth int) ([]Expr, bool) {
+	out, changed := make([]Expr, len(es)), false
+	for i, e := range es {
+		out[i] = r.expr(e, depth)
+		changed = changed || out[i] != e
+	}
+	if !changed {
+		return es, false
+	}
+	return out, true
+}
+
+// fields replaces the plans and expressions in the exported fields of the
+// struct v, which the caller owns.
+func (r *levelRaiser) fields(v reflect.Value, depth int) bool {
+	changed := false
+	for i := 0; i < v.NumField(); i++ {
+		if f := v.Field(i); f.CanSet() && r.value(f, depth) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (r *levelRaiser) value(f reflect.Value, depth int) bool {
+	switch {
+	case !carriesExprs(f.Type()):
+		return false
+	case f.Type() == nodeIfaceType, f.Type() == exprIfaceType:
+		if f.IsNil() {
+			return false
+		}
+		var out any
+		if f.Type() == nodeIfaceType {
+			out = r.node(f.Interface().(Node), depth)
+		} else {
+			out = r.expr(f.Interface().(Expr), depth)
+		}
+		if out == f.Interface() {
+			return false
+		}
+		f.Set(reflect.ValueOf(out))
+		return true
+	case f.Kind() == reflect.Pointer:
+		if f.IsNil() {
+			return false
+		}
+		var out any
+		if n, ok := f.Interface().(Node); ok {
+			out = r.node(n, depth)
+		} else if e, ok := f.Interface().(Expr); ok {
+			out = r.expr(e, depth)
+		}
+		if out == nil || out == f.Interface() {
+			return false
+		}
+		f.Set(reflect.ValueOf(out))
+		return true
+	case f.Kind() == reflect.Slice:
+		cp := reflect.MakeSlice(f.Type(), f.Len(), f.Len())
+		reflect.Copy(cp, f)
+		changed := false
+		for i := 0; i < cp.Len(); i++ {
+			changed = r.value(cp.Index(i), depth) || changed
+		}
+		if changed {
+			f.Set(cp)
+		}
+		return changed
+	default: // a struct held by value, like SortKey
+		return r.fields(f, depth)
+	}
+}
+
+func (r *levelRaiser) expr(e Expr, depth int) Expr {
+	if e == nil {
+		return nil
+	}
+	key := levelKey{e, depth}
+	if out, ok := r.seen[key]; ok {
+		return out.(Expr) // a join's LeftKey is HashKeys[0].Left
+	}
+	changed := false
+	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
+		if o, isOuter := n.(*OuterColumnRef); isOuter {
+			switch {
+			case o.Level == nestLoopParamLevel && depth == 0:
+				n.(*OuterColumnRef).Level = 1
+			case o.Level > depth:
+				n.(*OuterColumnRef).Level++
+			default:
+				return n
+			}
+			changed = true
+			return n
+		}
+		slots, _ := exprChildSlots(n)
+		for _, s := range slots {
+			switch s.kind {
+			case slotInnerPlan:
+				if p := r.node(*s.plan, depth+1); p != *s.plan {
+					*s.plan, changed = p, true
+				}
+			case slotSubqRow:
+				if row := *s.row; row != nil {
+					if p := r.node(row.Plan, depth+1); p != row.Plan {
+						cp := *row
+						cp.Plan = p
+						*s.row, changed = &cp, true
+					}
+				}
+			}
+		}
+		return n
+	}})
+	if !ok {
+		r.failed = true
+		return e
+	}
+	if !changed {
+		out = e
+	}
+	r.seen[key] = out
+	return out
+}
+
+var (
+	exprIfaceType = reflect.TypeOf((*Expr)(nil)).Elem()
+	optimizerPkg  = reflect.TypeOf(Join{}).PkgPath()
+)
+
+// carriesExprs reports whether a plan node's field of type t holds plans or
+// expressions of the plan. Pointers to anything else (tables, special joins,
+// paths) are not followed.
+func carriesExprs(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Interface:
+		return t == nodeIfaceType || t == exprIfaceType
+	case reflect.Pointer:
+		return t.Implements(nodeIfaceType) || t.Implements(exprIfaceType)
+	case reflect.Slice:
+		return carriesExprs(t.Elem())
+	case reflect.Struct:
+		if t.PkgPath() != optimizerPkg {
+			return false
+		}
+		for i := 0; i < t.NumField(); i++ {
+			if f := t.Field(i); f.IsExported() && carriesExprs(f.Type) {
+				return true
+			}
+		}
+	}
+	return false
+}

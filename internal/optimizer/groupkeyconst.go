@@ -292,14 +292,5 @@ func deepenOuterRefs(e Expr) (Expr, bool) {
 	if hasSublink {
 		return nil, false
 	}
-	return cloneExprRefs(e, scopeIgnore, exprRewriter{
-		Rewrite: func(n Expr) Expr {
-			if o, ok := n.(*OuterColumnRef); ok {
-				cp := *o
-				cp.Level++
-				return &cp
-			}
-			return n
-		},
-	})
+	return raiseOuterRefs(e)
 }
