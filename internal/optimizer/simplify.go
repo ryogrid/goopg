@@ -51,6 +51,9 @@ func isConstForm(e Expr) (isNull, ok bool) {
 		if s, literal := x.Operand.(*StringConst); literal && castTargetTakesStringLiteral(x.TargetType) && namesCurrentTime(s.Value) {
 			return false, false
 		}
+		if _, null := x.Operand.(*NullConst); null && !strings.HasSuffix(x.TargetType, "[]") && parsefunc.BuiltinTypeName(x.TargetType) == "" {
+			return false, false // it may be a domain that is NOT NULL
+		}
 		switch x.Operand.(type) {
 		case *StringConst, *NullConst, *IntegerConst, *NumericConst:
 			return isConstForm(x.Operand)
@@ -105,10 +108,13 @@ func (f *folder) simplify(e Expr) (out Expr) {
 	}
 	if p.user {
 		st := planStateOf(f.cat)
-		if st == nil || st.schemaOnly || fdwSessionOf(f.cat) == nil {
+		if st == nil || st.schemaOnly {
 			return nil
 		}
 		st.unshared = true
+		if fdwSessionOf(f.cat) == nil {
+			return nil
+		}
 	}
 	v, err := EvalConst(f.cat, e, typ, p.user)
 	if err != nil {
@@ -406,6 +412,15 @@ func LiteralSetting(cat catalog.Catalog, name string) string {
 		return st.settings.IntervalStyle
 	}
 	return ""
+}
+
+// SessionCatalog returns the catalog with the session's search path that cat is made of,
+// or nil.
+func SessionCatalog(cat catalog.Catalog) catalog.Catalog {
+	if sp := searchPathOf(cat); sp != nil {
+		return sp
+	}
+	return nil
 }
 
 // FdwSessionOf returns the session that a statement is planned for, or nil.

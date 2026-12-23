@@ -917,6 +917,10 @@ type FuncCall struct {
 	RoutineOID uint32
 	ResultOID  uint32
 	Types      *RoutineTypes
+	// Cost is the procost of the function of the user.
+	Cost float64
+	// Recursive says that the call is in the inlined body of the same function.
+	Recursive bool
 }
 
 // withArgs returns the same call of other arguments.

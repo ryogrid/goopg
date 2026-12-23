@@ -241,30 +241,32 @@ What a literal means depends on settings, so §7 "What a shared plan may hold" i
 
 Checked on PostgreSQL 18.3 for SECURITY DEFINER, SET, `ROWS FROM`, the composite column and the subplan.
 
-**Change.** New file `optimizer/inline_function.go`.
-- `inlineFunction(ps, call *FuncCall) (Expr, bool, error)`, called by the simplifier of §7 after the arguments are simplified, with the
-  `active` OIDs. The body is resolved with the parameters as `ParamRef` of the *actual* argument types and the input collation of the call (`prepare_sql_fn_parse_info`), then coerced to the result type
-  (`check_sql_fn_retval`), substituted and simplified again.
-- **Resolved bodies are not cached.** A string body depends on the caller's `search_path`, on the actual types of polymorphic parameters, on the input collation and on the settings that read literals. Only the raw parse tree is kept, by OID and catalog generation;
-  PostgreSQL analyses the body at each planning too, and the plan cache covers repeated statements. `BEGIN ATOMIC` bodies are resolved under the `search_path` stored at CREATE (§2, step 6), never the caller's.
-- `inlineSetReturningFunction(ps, rte)` at the start of `subquery_planner`'s counterpart, before pull-up; result is a subquery.
-- Errors in the body get CONTEXT `SQL function "%s" during inlining` and the inner query and position (`sql_inline_error_callback`).
-- Expressions of indexes, CHECKs and partition keys go through the same simplifier, else an index on `odd(id)` no longer matches a condition that has been inlined.
-- The plan records the inlined OIDs (`record_plan_function_dependency`); `CREATE OR REPLACE` and `ALTER FUNCTION` clear the cache.
+**Change.** New file `optimizer/inline_function.go`; the executor supplies the parsed body and its catalog (`InlineBody`), because it checks EXECUTE and knows the session.
+- A call is inlined at two places. When it is resolved (`inlineResolved`), unless all of its arguments are constants, so that sort and group keys, partition keys, indexes, `ON CONFLICT` and foreign tables see the same expression as the rest of the statement. And in the
+  simplifier of §7 after `evaluate_function` (`inlineOrKeep`). Only whole statements inline: the executor keeps single expressions (defaults, checks) for every user.
+- The body is resolved with the parameters as `ParamRef` of the *actual* argument types, then coerced to the result type (`check_sql_fn_retval`), substituted and simplified again. Output columns keep the name and the lack of a length that the call has.
+- **Resolved bodies are not cached.** A string body depends on the caller's `search_path`, on the actual types of polymorphic parameters and on the settings that read literals. Only the raw parse tree is kept. `BEGIN ATOMIC` bodies are resolved under the `search_path` stored at CREATE
+  (§2, step 6), never the caller's.
+- `inline_set_returning_function` comes before pull-up; its result is a subquery (P15-7b).
+- Errors in the body get CONTEXT `SQL function "%s" during inlining` and the inner query and position (`sql_inline_error_callback`). An error of the body's own constants (`x + 1/0`) has no CONTEXT.
+- `CREATE OR REPLACE`, `ALTER` and `DROP FUNCTION` clear the plans of all sessions.
+- An unused argument that is a literal of a domain or of an array of one is not read during analysis here, so such a call is not inlined: its error would be lost.
+- PostgreSQL does not run a statement in parallel that calls a PARALLEL UNSAFE function, which is the default (`max_parallel_hazard` on the statement before inlining). goopg planned such statements in parallel; now they are planned again without workers. A user function has its `procost`.
 
-**EXECUTE and the shared cache.** A plan is found by text, database and settings, not by role (`planCacheKey`), and an inlined call leaves no node that checks. Without a rule, a role without EXECUTE runs a function that another role's plan has inlined. Therefore:
-- `optimizer` returns with the plan `InlinedFunctions []uint32` and `NotInlinedForACL bool`. A plan with the second set is not stored.
-- Every use of a stored plan (simple and extended protocol, named statements, plans held by PL/pgSQL and SQL functions) first checks EXECUTE on `InlinedFunctions` for the role of that moment. If one is missing, the entry is a **miss**: the statement is planned again for this
-  role, the call is not inlined, and the executor's own check raises 42501 "permission denied for function sec", at the time PostgreSQL does it (`ExecInitFunc`). The check itself raises nothing, and other roles keep the entry. Plans that inlined nothing pay one length test.
-- The role is always the current user, inside SECURITY DEFINER functions their owner. A **view does not carry its owner here**: `SELECT FROM v` of a superuser's view that calls `sec` is refused for a reader without EXECUTE, in PostgreSQL and in goopg today. Document 15 §7 "views carry their owner" is for relations only.
-- One difference from PostgreSQL remains: after `SET ROLE`, an existing generic plan of the same session still runs there, because nothing invalidates it. goopg refuses, today and with this rule. It is the stricter side and a consequence of shared plans; accepted.
+**EXECUTE and the shared cache.** A plan is found by text, database and settings, not by role (`planCacheKey`), and an inlined call leaves no node that checks. Therefore a plan with an inlined body, and one that kept a call because EXECUTE is missing, is private to the session (`PlanIsPrivate`), as
+one with the result of a user function already was. No list of functions and no check at each use is needed.
+- A plan that Parse makes without a session inlines nothing and is made again at execution.
+- A generic plan of the session survives `SET ROLE`, as in PostgreSQL, where nothing invalidates it either. PL/pgSQL plans its statements at each call, so there the role of that moment counts; PostgreSQL keeps the plan of the function's first calls and may still run the body after `SET ROLE`.
+  goopg is on the stricter side.
+- Without EXECUTE the call stays and fails when it is evaluated. PostgreSQL fails in `ExecInitFunc`, so also for EXPLAIN and for a scan without rows.
+- A **view does not carry its owner here**: `SELECT FROM v` of a superuser's view that calls `sec` is refused for a reader without EXECUTE, in PostgreSQL and in goopg. Document 15 §7 "views carry their owner" is for relations only.
 
 `rexpr/simplify.go` has its own `inline` for 13 built-ins and refuses user functions ("SQL function …"). It then sees expressions already
 inlined, and that refusal stays only for functions that PostgreSQL does not inline either.
 
 **Risks.** Rights first: a two-role test runs one text as the owner until it is cached (three times), then as a role without EXECUTE: in the simple protocol, as unnamed and named statement, through a view, in a PL/pgSQL function, with REVOKE in between, and then again as the owner.
 A volatile argument evaluated twice, and NULL with STRICT: both have negative tests, as has each refusal above. Plans of local queries change, so the TPC gates must run.
-**Removes** the 4 + 18 entries "goopg does not inline SQL functions".
+**Removes** the 4 + 18 entries "goopg does not inline SQL functions"; two of them become "another plan of about the same cost".
 
 ## 7. One constant folder, with parameters
 
@@ -499,7 +501,7 @@ Total about 13–16k lines by hand, of these 6k text search, plus 43k generated.
 | P15-5 | Assignment coercion at parse analysis, its messages, FROM name errors; the row check of domains goes; what a shared plan may hold: IntervalStyle in input and key, no storing with `'now'` | P15-1b, P15-4b | M | `optimizer/planner.go`, new `assign.go`, `postmaster/dispatch.go` (key), `utils/adt/datetime` | regress insert, update; modify test; one text in two sessions with other DateStyle, TimeZone, IntervalStyle; `'now'` repeated | modify: 4 "converted when assigned", 4 "other words" |
 | P15-6a | One simplifier in the core, without parameters | P15-1b, P15-5, **P15-8d** | L | `optimizer/foldconst.go` → `simplify.go`, `executor/fold_func.go` | `quals.out`; TPC row and plan gates | quals 8; constants in `declined` |
 | P15-6b | Bound parameters, after which `boundParams` and the folding in `rexpr` are removed; exempt class; `choose_custom_plan` with counters; Parse and Describe without a plan | P15-6a | L | `postmaster/{dispatch,dispatch_extended,extended,conn_tx,plancache}.go`, `optimizer`, `postgresfdw/plan.go`, `rexpr/simplify.go` | `params.out`; the three statements of §7 under both forced modes; counters after 7 executions; pgbench in three modes | 1193, 1196–1201; scan 2, modify 1, join 3 |
-| P15-7a | Inline scalar functions; `InlinedFunctions`, the EXECUTE check at each use of a stored plan | P15-2, P15-6a | M | new `optimizer/inline_function.go`, `postmaster/plancache.go` and its users, `executor/plpgsql_runtime.go` | two-role test and each refusal of §6; TPC gates | join 4, upper 18 |
+| P15-7a | Inline scalar functions; plans with an inlined body are private | P15-2, P15-6a | M | new `optimizer/inline_function.go`, `postmaster/plancache.go` and its users, `executor/plpgsql_runtime.go` | two-role test and each refusal of §6; TPC gates | join 4, upper 18 |
 | P15-7b | Inline set-returning functions | P15-7a | M | the same, `optimizer/planner.go` | the same, for its own refusals | – |
 | P15-8 | `OutputText`: a) function and wire, b) other boundaries, c) canonical arrays and records, reg*, d) reg* input, with the shippability of reg* constants | P15-1b for d | L | `executor/{expr,datum,copy_text,codec_array}.go`, `postmaster/dispatch.go`, `utils/adt/datetime`, `postgresfdw/foreignexpr.go` | matrix; benchmark of a wide scan before and after | scan 1 (IntervalStyle), modify 1 (extra_float_digits) |
 | P15-9 | Functions by `oprcode`/`castfunc`; make_interval, OVERLAPS, jsonb_typeof, inet, array `=`, point; formatting.c input | make_interval: P15-2 | L | `executor/builtin_*.go`, `grammar`, new `utils/adt/formatting` | quals test; regress inet, point, horology (parts) | quals: 7 "not accepted" (trim by merge), 3 "another error" |

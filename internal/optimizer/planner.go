@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"math"
@@ -210,7 +211,14 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		st.depth++
 		defer func() { st.depth-- }()
 	}
+	st.statement = true
+	before := *st
 	node, size, err := planPruned(stmt, cat, plannerSet)
+	if err == nil && st.parallelUnsafe && plannerSet.MaxParallelWorkersPerGather > 0 && subtreeHasGather(node) {
+		*st = before
+		plannerSet.MaxParallelWorkersPerGather = 0
+		node, size, err = planPruned(stmt, cat, plannerSet)
+	}
 	if err != nil {
 		return node, size, err
 	}
@@ -225,6 +233,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if st.unshared {
 		if h, ok := node.(permissionHolder); ok {
 			h.setPrivate()
+		}
+	}
+	if st.parallelUnsafe {
+		if h, ok := node.(permissionHolder); ok {
+			h.setSerial()
 		}
 	}
 	return node, size, nil
@@ -17319,6 +17332,14 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 // (matching PostgreSQL's FigureColname() for typed literals); otherwise
 // a synthetic "?column?" matching upstream.
 func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
+	name, typ := targetNameType(e, t)
+	if _, ok := t.Expr.(*parser.FuncCall); ok && callsRoutine(t.Expr) {
+		typ.Args = nil // e may be its body, which has a length
+	}
+	return name, typ
+}
+
+func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	if t.Alias != "" {
 		return t.Alias, exprType(e)
 	}
@@ -17338,6 +17359,9 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// expression, not what it folds to: `case when true then vc end` is
 	// `case` (a CASE without a strong ELSE name), `vc collate "C"` is its
 	// operand's name. M0149-0001h1a41.
+	if callsRoutine(t.Expr) { // e may be its body
+		return cmp.Or(parser.FigureIndexColname(t.Expr), "?column?"), exprType(e)
+	}
 	switch t.Expr.(type) {
 	case *parser.ParamRef: // e is its value in a custom plan
 		return "?column?", exprType(e)

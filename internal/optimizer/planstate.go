@@ -89,7 +89,7 @@ type planState struct {
 
 	prune pruneState
 
-	// unshared says that the plan has the result of a function of a user.
+	// unshared says that the plan has the result or the body of a function of a user.
 	unshared bool
 
 	// schemas are the names with a schema in constants that parse analysis has made
@@ -97,6 +97,13 @@ type planState struct {
 	schemas []parser.ObjectName
 	// inView is set inside the body of a view.
 	inView bool
+
+	// statement says that a whole statement is planned, not an expression that the
+	// executor may keep for every user.
+	statement bool
+	inline    inlining
+	// parallelUnsafe says that the statement calls a function that is PARALLEL UNSAFE.
+	parallelUnsafe bool
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for

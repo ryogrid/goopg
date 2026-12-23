@@ -9,10 +9,6 @@ import (
 // fdwJoinDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwJoinDiffers = differs(map[string][]string{
-	"goopg does not inline SQL functions": {
-		`\plan SELECT x.b, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE odd(x.a)`, `SELECT x.b, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE odd(x.a)`,
-		`\plan SELECT x.id, y.c FROM t1 x LEFT JOIN t2 y ON odd(x.id) AND x.id = y.id`, `SELECT x.id, y.c FROM t1 x LEFT JOIN t2 y ON odd(x.id) AND x.id = y.id`,
-	},
 	"a hashed subquery is planned before the columns of the outer query are known, and its scan starts later": {
 		`SELECT x.id FROM t1 x WHERE x.id NOT IN (SELECT y.id FROM t2 y)`,
 	},

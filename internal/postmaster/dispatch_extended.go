@@ -209,7 +209,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 		if undecided {
 			foreignPlanCat = planCat
-		} else if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
+		} else if errors.Is(perr, optimizer.ErrFdwSessionRequired) || perr == nil && optimizer.PlanIsPrivate(node) {
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)

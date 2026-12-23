@@ -164,7 +164,7 @@ func maybeAddGatherInner(root Node, s ParallelSettings, ancGathered bool) Node {
 		// query under SERIALIZABLE from v12, and it was not cheap.
 		return StripGather(root)
 	}
-	if !statementIsParallelSafe(root) {
+	if h, ok := root.(permissionHolder); ok && h.isSerial() || !statementIsParallelSafe(root) {
 		return StripGather(root)
 	}
 

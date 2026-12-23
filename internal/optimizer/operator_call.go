@@ -113,7 +113,19 @@ func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, 
 	if op.Schema == "" {
 		noteUserOperator(cat, pos, r.Call.Schema)
 	}
-	return operatorFuncCall(pos, r, args), nil
+	return inlineOperator(cat, operatorFuncCall(pos, r, args))
+}
+
+// inlineOperator is inlineResolved for the function of a user's operator.
+func inlineOperator(cat catalog.Catalog, e Expr) (Expr, error) {
+	fc, ok := e.(*FuncCall)
+	if !ok || fc.Op == nil || fc.Op.ProcSchema == "" {
+		return e, nil
+	}
+	if rs := cat.Routines(); rs != nil {
+		noteRoutine(cat, rs.LookupByOID(fc.Op.Proc))
+	}
+	return inlineResolved(cat, fc)
 }
 
 // resolveOverloadedOperator looks for a user-defined operator with the symbol
@@ -144,7 +156,8 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 		return nil, false, err
 	}
 	noteUserOperator(cat, pos, r.Call.Schema)
-	return operatorFuncCall(pos, r, args), true, nil
+	e, err = inlineOperator(cat, operatorFuncCall(pos, r, args))
+	return e, err == nil, err
 }
 
 // overBaseType is an operand of a built-in operator: a domain's operators are

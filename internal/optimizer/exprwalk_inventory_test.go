@@ -268,6 +268,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	"exprwalk.go:shallowCloneExpr":                              exprwalkPrimitive,
 	"foldconst.go:(folder).fold":                                walkerPending, // 15 of 32 arms
 	"simplify.go:(folder).procOf":                               nonRecursiveClassifier,
+	"inline_function.go:(folder).nodeProc":                      nonRecursiveClassifier,
 	"simplify.go:foldOperands":                                  nonRecursiveClassifier,
 	"simplify.go:isConstForm":                                   nonRecursiveClassifier, // looks through one cast
 	"foldconst.go:toLiteralValue":                               nonRecursiveClassifier,

@@ -63,6 +63,8 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			cost := 1.0
 			if n.Op != nil {
 				cost = n.Op.Cost
+			} else if n.RoutineOID != 0 {
+				cost = n.Cost
 			}
 			perTuple += cost
 		case *IsDistinctFromExpr:

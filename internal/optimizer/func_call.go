@@ -135,12 +135,22 @@ func resolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(pa
 	if bc.cast != "" {
 		return &CastExpr{pos: x.Pos(), Operand: bc.args[0], TargetType: bc.cast, SourceType: exprType(bc.args[0]).Name, Explicit: true}, true, nil
 	}
-	return bc.call(x.Pos(), x.Name.String()), true, nil
+	noteRoutine(cat, bc.routine)
+	e, err = inlineResolved(cat, bc.call(x.Pos(), x.Name.String()))
+	return e, err == nil, err
+}
+
+// noteRoutine is max_parallel_hazard for a function of a user: the parse tree is
+// searched, so a function counts that is inlined later.
+func noteRoutine(cat catalog.Catalog, r *catalog.Routine) {
+	if st := planStateOf(cat); st != nil && r != nil && r.Parallel != "s" && r.Parallel != "r" {
+		st.parallelUnsafe = true
+	}
 }
 
 func (bc *boundCall) call(pos int, name string) *FuncCall {
 	return &FuncCall{pos: pos, Name: name, Args: bc.args, Variadic: bc.variadic, ReturnType: typeNameWithArray(bc.routine.ReturnType),
-		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types}
+		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types, Cost: routineProCost(bc.routine)}
 }
 
 // ResolveRoutineCall is resolveRoutineCall for the expressions of PL/pgSQL,

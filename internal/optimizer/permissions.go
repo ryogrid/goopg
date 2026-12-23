@@ -44,8 +44,12 @@ type planPermissions struct {
 	schemas *[]parser.ObjectName
 	// private says that the plan has values that hold for its session only.
 	private bool
+	// serial says that no part of the plan may run in a parallel worker.
+	serial bool
 }
 
+func (p *planPermissions) setSerial()                       { p.serial = true }
+func (p *planPermissions) isSerial() bool                   { return p.serial }
 func (p *planPermissions) setPrivate()                      { p.private = true }
 func (p *planPermissions) isPrivate() bool                  { return p.private }
 func (p *planPermissions) relPermissions() *[]RelPermission { return p.perms }
@@ -62,6 +66,8 @@ func (p *planPermissions) setRelPermissions(l *[]RelPermission, schemas []parser
 type permissionHolder interface {
 	setPrivate()
 	isPrivate() bool
+	setSerial()
+	isSerial() bool
 	relPermissions() *[]RelPermission
 	schemaRefs() []parser.ObjectName
 	setRelPermissions(*[]RelPermission, []parser.ObjectName)
