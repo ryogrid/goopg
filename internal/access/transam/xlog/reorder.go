@@ -147,15 +147,22 @@ func (rb *ReorderBuffer) Append(xid storage.TransactionID, c Change) {
 		// queueing under xid=0 and conflating distinct xacts.
 		return
 	}
-	t, ok := rb.txns[xid]
-	if !ok {
-		t = &txn{xid: xid, beginLSN: c.LSN, restartLSN: rb.curStart}
-		rb.txns[xid] = t
-	}
+	t := rb.note(xid, c.LSN)
 	t.changes = append(t.changes, c)
 	sz := changeSize(c)
 	t.size += sz
 	rb.size += sz
+}
+
+// note returns the entry of xid, which must be valid, and makes it if needed;
+// lsn is then the transaction's begin LSN.
+func (rb *ReorderBuffer) note(xid storage.TransactionID, lsn uint64) *txn {
+	t, ok := rb.txns[xid]
+	if !ok {
+		t = &txn{xid: xid, beginLSN: lsn, restartLSN: rb.curStart}
+		rb.txns[xid] = t
+	}
+	return t
 }
 
 // Commit returns the changes queued under `xid` (in append order)

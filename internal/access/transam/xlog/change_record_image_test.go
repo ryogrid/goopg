@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
@@ -195,7 +196,7 @@ func mustFrame(b []byte, err error) []byte {
 
 // TestImageKeepsTupleForLogicalDecoding pins REGBUF_KEEP_DATA: beside an image
 // the new tuple stays in the record only at wal_level logical and not for a
-// catalog; without it the record says so and decoding skips it.
+// catalog; without it the record says so and is no change to decoding.
 func TestImageKeepsTupleForLogicalDecoding(t *testing.T) {
 	defer SetWALLevelLogical(false)
 	img := make(storage.Page, storage.BlockSize)
@@ -218,12 +219,21 @@ func TestImageKeepsTupleForLogicalDecoding(t *testing.T) {
 			if kept := len(rec.XLog.Blocks[0].Data) > 0; kept != tc.kept || !rec.XLog.Blocks[0].HasImage {
 				t.Errorf("%s of %d, logical %v: tuple kept %v, image %v", name, tc.oid, tc.logical, kept, rec.XLog.Blocks[0].HasImage)
 			}
-			d := NewDecoder(&recordingPlugin{})
+			p := &recordingPlugin{}
+			d := NewDecoder(p)
 			if err := Classify(d, rec); err != nil {
 				t.Errorf("%s: %v", name, err)
 			}
-			if decoded := d.Active() == 1; decoded != tc.kept {
-				t.Errorf("%s of %d, logical %v: decoded %v", name, tc.oid, tc.logical, decoded)
+			if err := Classify(d, Record{Payload: EncodeXactCommit(90), EndLSN: 200}); err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			// The transaction goes out in either case (SnapBuildProcessChange).
+			want := "Begin Commit"
+			if tc.kept {
+				want = "Begin Change Commit"
+			}
+			if got := strings.Join(p.calls, " "); got != want {
+				t.Errorf("%s of %d, logical %v: %s, want %s", name, tc.oid, tc.logical, got, want)
 			}
 		}
 	}

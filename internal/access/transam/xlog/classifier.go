@@ -263,6 +263,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		// (HEAP_INSERT_NO_LOGICAL — a table rewrite) is not a change.
 		// M0149-0061l.
 		if xlogHeapInsertFlags(r.XLog.MainData)&xlhInsertContainsNewTuple == 0 {
+			d.noteTransaction(storage.TransactionID(h.XID), r.EndLSN)
 			return nil
 		}
 		xid := storage.TransactionID(h.XID)
@@ -309,6 +310,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		// DecodeUpdate: a record without the new tuple (its page image took
 		// the tuple's place) was not logically logged.
 		if flags&xlhUpdateContainsNewTuple == 0 {
+			d.noteTransaction(storage.TransactionID(h.XID), r.EndLSN)
 			return nil
 		}
 		xid := storage.TransactionID(h.XID)
