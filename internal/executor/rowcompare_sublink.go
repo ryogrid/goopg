@@ -25,26 +25,32 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 	if !found {
 		return NullDatum, nil
 	}
-	n := len(leftElems)
-	if len(right) < n {
-		n = len(right)
-	}
-	sawNull := false
-	for i := 0; i < n; i++ {
-		lDat, err := evalExprSlot(leftElems[i], slot, ctx)
-		if err != nil {
+	left := make([]Datum, len(leftElems))
+	for i, e := range leftElems {
+		if left[i], err = evalExprSlot(e, slot, ctx); err != nil {
 			return Datum{}, err
 		}
-		rDat := right[i]
-		if lDat.IsNull() || rDat.IsNull() {
+	}
+	return compareRowValues(op, left, right, func(i int) (Datum, Datum) {
+		return comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
+			declaredBpcharTypmod(leftElems[i]), 0, isBareStringLit(leftElems[i]), false)
+	}, leftElems)
+}
+
+// compareRowValues compares two rows column by column: `=` is the AND and `<>`
+// the OR of the results, and with an ordering operator the first unequal pair
+// decides. pair gives the operands of a pair without a NULL.
+func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Datum, Datum), leftElems []optimizer.Expr) (Datum, error) {
+	sawNull := false
+	for i := 0; i < min(len(left), len(right)); i++ {
+		if left[i].IsNull() || right[i].IsNull() {
 			if op == parser.OpEq || op == parser.OpNe {
 				sawNull = true
 				continue
 			}
 			return NullDatum, nil
 		}
-		lDat, rDat = comparisonOperandsAsBpchar(parser.OpEq, lDat, rDat,
-			declaredBpcharTypmod(leftElems[i]), 0, isBareStringLit(leftElems[i]), false)
+		lDat, rDat := pair(i)
 		// PG resolves each pair to one operator, so a character-string left
 		// element makes the pair a string comparison.
 		cmp, err := compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&

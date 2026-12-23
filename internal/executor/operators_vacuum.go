@@ -268,16 +268,23 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// above is only waited for). SKIP_LOCKED skips a relation another
 		// VACUUM or autovacuum is processing.
 		var releaseVacuum func()
-		if vs.SkipLocked {
+		if vt.heapRel != nil {
+			releaseVacuum = vacuum.LockRelationForVacuum(rel)
+		} else {
 			var ok bool
-			if releaseVacuum, ok = vacuum.TryLockRelationForVacuum(rel); !ok {
+			var err error
+			if rel, releaseVacuum, ok, err = o.ctx.gateRelation(tbl, lmMode, vs.SkipLocked); err != nil {
+				continue
+			} else if !ok {
 				if vt.explicit {
 					o.ctx.AddWarning(fmt.Sprintf("skipping vacuum of %q --- lock not available", tbl.Name))
 				}
 				continue
 			}
-		} else {
-			releaseVacuum = vacuum.LockRelationForVacuum(rel)
+			if !relationStillExists(o.ctx, tbl) {
+				releaseVacuum()
+				continue
+			}
 		}
 		// The deferred release keeps a panic in either pass from leaving the
 		// relation's VACUUM gate held.

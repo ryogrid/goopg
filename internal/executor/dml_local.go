@@ -139,7 +139,10 @@ func joinRows(sets [][]Row, prefix Row, fn func(Row) error) error {
 		return fn(prefix)
 	}
 	for _, row := range sets[0] {
-		if err := joinRows(sets[1:], append(prefix[:len(prefix):len(prefix)], row...), fn); err != nil {
+		if len(prefix) > 0 {
+			row = append(prefix[:len(prefix):len(prefix)], row...)
+		}
+		if err := joinRows(sets[1:], row, fn); err != nil {
 			return err
 		}
 	}
@@ -280,6 +283,7 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 			scanPred = m.own[0]
 		}
 	}
+	pair := MaterializedSlot{hasCTID: true} // the target's row and a joined one
 	return scanMatching(ctx, m.rel, m.tbl.OID, m.cols, scanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
 		ptr := storage.ItemPointer{Block: blk, Offset: slot}
 		if recheck {
@@ -292,11 +296,26 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 			return err
 		}
 		done := false
-		return joinRows(sets, nil, func(from Row) error {
-			ok, err := rowQualifies(ctx, m, m.joint, row, from, ptr)
-			if err != nil || !ok || done {
+		if len(m.joint) > 0 {
+			whole, err := m.detoasted(ctx, row)
+			if err != nil {
 				return err
 			}
+			pair.row = append(pair.row[:0], m.toTarget(whole)...)
+			pair.ctidBlock, pair.ctidOff = uint32(blk), slot
+		}
+		width := len(pair.row)
+		return joinRows(sets, nil, func(from Row) error {
+			if len(m.joint) > 0 {
+				pair.row = append(pair.row[:width], from...)
+				if ok, err := allHold(ctx, m.joint, &pair); err != nil || !ok {
+					return err
+				}
+			}
+			if done {
+				return nil
+			}
+			var err error
 			done, err = change(ptr, row, from)
 			return err
 		})
@@ -524,7 +543,10 @@ func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error)
 	}
 	row := m.toTarget(full)
 	if dst.ForeignServerName != "" {
-		return dst, row, o.tree.checkRoute(dst)
+		if err := o.tree.checkRoute(dst); err != nil {
+			return nil, nil, err
+		}
+		return dst, row, nil
 	}
 	return dst, remapRowForPartition(o.plan.Table.Columns, dst.Columns, row), nil
 }

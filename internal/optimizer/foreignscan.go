@@ -42,6 +42,8 @@ type ForeignScan struct {
 	// an expression directly above the scan reads.
 	CtidColumn bool
 	NeedCtid   bool
+	// TableoidColumn says that the output has a column tableoid, the last one.
+	TableoidColumn bool
 	// RowMark is the strongest FOR UPDATE/SHARE clause on the table, or zero.
 	RowMark LockStrength
 	// Operation is what the scan does instead of reading if the wrapper runs an
@@ -162,6 +164,12 @@ func (n *ForeignScan) addCtidColumn(sourceIdx int16) {
 	n.CtidColumn, n.NeedCtid = true, true
 	n.schema = append(n.schema[:len(n.schema):len(n.schema)],
 		SchemaColumn{Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: sourceIdx})
+}
+
+func (n *ForeignScan) addTableoidColumn(sourceIdx int16) {
+	n.TableoidColumn = true
+	n.schema = append(n.schema[:len(n.schema):len(n.schema)],
+		SchemaColumn{Name: "tableoid", Type: catalog.Type{Name: "oid"}, SourceTableIdx: sourceIdx})
 }
 
 // HasForeignScan reports whether a plan reads or modifies a foreign table

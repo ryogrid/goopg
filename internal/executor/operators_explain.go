@@ -661,32 +661,31 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	// duration (upstream's push_ancestor_plan): a correlated reference
 	// inside the sublink is deparsed against THIS node's namespace, not
 	// the relation the sublink itself scans.
-	prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-	reg.ancestor, reg.paramInner = n, false
+	leaveSublinks := reg.enterSublinks(n)
 	deferred := reg.deferSubPlans()
 	emitSubPlanSubtrees(rows, detailIndent, opts, reg, nil, func(sub optimizer.Node, subIndent int) {
 		walkPlanFiltered(sub, subIndent, rows, opts, nil, nil, reg)
 	})
-	reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+	leaveSublinks()
 	// The subPlan list prints after the children (deferSubPlans).
 	defer func() {
 		if len(deferred) == 0 {
 			return
 		}
-		prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-		reg.ancestor, reg.paramInner = n, false
+		leaveSublinks := reg.enterSublinks(n)
 		reg.requeueSubPlans(deferred)
 		emitSubPlanSubtrees(rows, detailIndent, opts, reg, nil, func(sub optimizer.Node, subIndent int) {
 			walkPlanFiltered(sub, subIndent, rows, opts, nil, nil, reg)
 		})
-		reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+		leaveSublinks()
 	}()
 
 	for _, c := range renderChildren(n, reg.cte) {
 		if paramInnerChild(n, c) {
 			if q, _, applies := renderedParamQual(n); applies && q != nil {
-				restoreRow := reg.enterParamRow(n)
+				restoreRow, restore := reg.enterParamRow(n), reg.enterParamInner(n, c)
 				walkPlanFiltered(c, childIndent, rows, opts, q, c, reg)
+				restore()
 				restoreRow()
 				continue
 			}
@@ -4452,7 +4451,10 @@ func formatIndexCondKey(e optimizer.Expr, reg *subPlanReg) string {
 		qualify = reg.names().qualify()
 	}
 	if oc, ok := e.(*optimizer.OuterColumnRef); ok && qualify {
-		if t, ok := nestLoopParamThroughOuter(oc, reg, false); ok {
+		at, restore := reg.atOuterLevel(oc)
+		t, ok := nestLoopParamThroughOuter(at, reg, false)
+		restore()
+		if ok {
 			return t
 		}
 	}
@@ -4724,6 +4726,11 @@ type subPlanReg struct {
 	// prints (enterParamInner): ancestor is then the loop's outer input and
 	// an OuterColumnRef is that loop's NestLoop param (M0146-0005cq).
 	paramInner bool
+	// paramLevel: the loop of paramInner pushes its outer row as a level
+	// (Join.Lateral; the fused NestedLoopIndexJoin does not). up is the
+	// state before the last sublink or inner side was entered.
+	paramLevel bool
+	up         *outerScope
 	// current is the plan node whose own lines are being rendered. A plain
 	// column in its detail lines is resolved against that node's subtree
 	// first (explainNames.columnIn), the way PG deparses a Var against the
@@ -5046,7 +5053,7 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 			}
 		}
 	}
-	owner := reg.ancestorNode()
+	owner := reg.sublinkHost()
 	if reg.execParamOwner != nil {
 		owner = reg.execParamOwner
 	}
@@ -5185,9 +5192,69 @@ func (r *subPlanReg) enterParamInner(n, c optimizer.Node) func() {
 	if outer == nil {
 		return func() {}
 	}
-	prev, prevInner := r.ancestor, r.paramInner
-	r.ancestor, r.paramInner = outer, true
-	return func() { r.ancestor, r.paramInner = prev, prevInner }
+	_, pushes := n.(*optimizer.Join)
+	return r.enterScope(outerScope{ancestor: outer, paramInner: true, paramLevel: pushes})
+}
+
+// outerScope is what an OuterColumnRef of level 1 refers to while a sublink
+// (its host node) or a nested loop's inner side (the loop's outer input)
+// prints.
+type outerScope struct {
+	ancestor               optimizer.Node
+	paramInner, paramLevel bool
+	up                     *outerScope
+}
+
+func (r *subPlanReg) setScope(s outerScope) {
+	r.ancestor, r.paramInner, r.paramLevel, r.up = s.ancestor, s.paramInner, s.paramLevel, s.up
+}
+
+func (r *subPlanReg) enterScope(s outerScope) (restore func()) {
+	prev := outerScope{r.ancestor, r.paramInner, r.paramLevel, r.up}
+	s.up = &prev
+	r.setScope(s)
+	return func() { r.setScope(prev) }
+}
+
+// enterSublinks makes n the ancestor while the sublinks of its lines print.
+func (r *subPlanReg) enterSublinks(n optimizer.Node) (restore func()) {
+	return r.enterScope(outerScope{ancestor: n})
+}
+
+// sublinkHost is the host node of the sublink being printed, also from the inner
+// side of a nested loop in it.
+func (r *subPlanReg) sublinkHost() optimizer.Node {
+	s := &outerScope{r.ancestor, r.paramInner, r.paramLevel, r.up}
+	for s.paramInner && s.up != nil {
+		s = s.up
+	}
+	return s.ancestor
+}
+
+// atOuterLevel goes out to the scope x refers to and returns x as seen from
+// there, at level 1: a column of the enclosing query below a nested loop is not
+// a column of the loop's outer side, whatever its name.
+func (r *subPlanReg) atOuterLevel(x *optimizer.OuterColumnRef) (*optimizer.OuterColumnRef, func()) {
+	if r == nil {
+		return x, func() {}
+	}
+	prev := outerScope{r.ancestor, r.paramInner, r.paramLevel, r.up}
+	level := x.Level
+	for r.up != nil {
+		if !r.paramInner || r.paramLevel {
+			if level <= 1 {
+				break
+			}
+			level--
+		}
+		r.setScope(*r.up)
+	}
+	if level != x.Level {
+		cp := *x
+		cp.Level = level
+		x = &cp
+	}
+	return x, func() { r.setScope(prev) }
 }
 
 // indexCondAndText joins an index qual's clauses the way PG prints its
@@ -5614,6 +5681,8 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// with that relation's set_rtable_names label: binding ids restart
 		// per query level, so `SourceTableIdx` names the first level's
 		// `web_sales` where PG prints `web_sales_1` (TPC-DS Q88/Q90).
+		x, restore := reg.atOuterLevel(x)
+		defer restore()
 		if reg != nil && reg.paramInner {
 			if rel := reg.names().resolveLabelInAncestor(reg.ancestorNode(), x.Name); rel != "" {
 				return rel + "." + x.Name
@@ -7997,25 +8066,23 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 
 	// Sublink subtrees keep their instrumentation: stats is passed
 	// through so inner nodes still report actual rows / loops.
-	prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-	reg.ancestor, reg.paramInner = n, false
+	leaveSublinks := reg.enterSublinks(n)
 	deferred := reg.deferSubPlans()
 	emitSubPlanSubtrees(rows, detailIndent, opts, reg, spStats, func(sub optimizer.Node, subIndent int) {
 		walkPlanAnalyzeFiltered(sub, subIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
 	})
-	reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+	leaveSublinks()
 	// The subPlan list prints after the children (deferSubPlans).
 	defer func() {
 		if len(deferred) == 0 {
 			return
 		}
-		prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-		reg.ancestor, reg.paramInner = n, false
+		leaveSublinks := reg.enterSublinks(n)
 		reg.requeueSubPlans(deferred)
 		emitSubPlanSubtrees(rows, detailIndent, opts, reg, spStats, func(sub optimizer.Node, subIndent int) {
 			walkPlanAnalyzeFiltered(sub, subIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
 		})
-		reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+		leaveSublinks()
 	}()
 
 	for _, c := range renderChildren(n, reg.cte) {
@@ -8024,8 +8091,9 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 				// The moved part's rejections are the inner scan's
 				// `Rows Removed by Filter` (M0146-0005aj).
 				removed, _ := splitParamQualRejections(n, stats[n])
-				restoreRow := reg.enterParamRow(n)
+				restoreRow, restore := reg.enterParamRow(n), reg.enterParamInner(n, c)
 				walkPlanAnalyzeFiltered(c, childIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, q, c, removed, reg)
+				restore()
 				restoreRow()
 				continue
 			}

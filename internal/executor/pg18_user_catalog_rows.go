@@ -439,6 +439,12 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
 		typOID = catalog.OIDChar
 	}
+	switch strings.ToLower(col.Type.Name) {
+	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
+		// The live column keeps this spelling, which TypeNameToOID takes for
+		// text; read back as a collated int4 key, the index found nothing.
+		return 0
+	}
 	base := userTypeAttrsForOID(typOID).TypCollation
 	// A column of a domain takes the domain's typcollation (its COLLATE
 	// clause), as buildUserPGAttributeRow's attcollation does. M0110-0001e1.
@@ -522,7 +528,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		// must not disagree (the RelkindHasStorage comment below).
 		relkind = "f"
 	}
-	// relfilenode: the relation OID for kinds with storage, 0 otherwise. The
+	// relfilenode: the relation's file number for kinds with storage, 0 otherwise. The
 	// rule is catalog.RelkindHasStorage (upstream RELKIND_HAS_STORAGE), shared
 	// with the two virtual pg_class builders in internal/catalog/catalog.go so
 	// the heap-persisted and live renderings of the same relation cannot
@@ -530,7 +536,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	// no virtual twin.
 	relfilenode := int64(0)
 	if catalog.RelkindHasStorage(relkind) {
-		relfilenode = int64(tbl.OID)
+		relfilenode = int64(tbl.FileOID())
 	}
 	isPartition := tbl.PartitionParentOID != 0
 	if !isPartition {
@@ -1543,6 +1549,11 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		collOID := cat.ResolveIndexColumnCollationOID(explicitCollation)
 		if collOID == 0 {
 			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
+		}
+		if collOID == 0 && idx.OutdatedRow {
+			// Another change of the row must not lose the mark by which the next
+			// start of the server knows that REINDEX is due.
+			collOID = 100
 		}
 		indcollationOIDs[i] = collOID
 	}

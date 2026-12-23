@@ -34,7 +34,7 @@ func resolveReturning(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, 
 		wanted = true
 		b := bindings[0]
 		n := len(b.table.Columns)
-		ctx.bindings = append(ctx.bindings, rangeBinding{table: b.table, star: b.star, alias: name, offset: at + i*(n+1),
+		ctx.bindings = append(ctx.bindings, rangeBinding{table: b.table, star: b.star, view: b.view, alias: name, offset: at + i*(n+1),
 			sourceIdx: next + int16(i) + 1, qualifiedOnly: true, mergeRowKind: i + 1, ctidColIdx: n})
 	}
 	if wanted {

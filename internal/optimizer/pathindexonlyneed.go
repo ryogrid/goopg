@@ -437,15 +437,15 @@ func collectSublinkOuterNames(e parser.Expr, dst map[string]bool) bool {
 			}
 		}
 		if x.Subquery != nil {
-			return collectStmtColumnNames(x.Subquery, dst)
+			return collectSublinkBodyNames(x.Subquery, dst)
 		}
 		return true
 	case *parser.ExtractExpr:
 		return collectSublinkOuterNames(x.Source, dst)
 	case *parser.ExistsExpr:
-		return collectStmtColumnNames(existsBodyForColumns(x.Subquery), dst)
+		return collectSublinkBodyNames(existsBodyForColumns(x.Subquery), dst)
 	case *parser.SubqueryExpr:
-		return collectStmtColumnNames(scalarBodyForColumns(x.Inner), dst)
+		return collectSublinkBodyNames(scalarBodyForColumns(x.Inner), dst)
 	default:
 		return false
 	}
@@ -472,6 +472,52 @@ func collectWithBodyColumnNames(w *parser.WithClause, dst map[string]bool) bool 
 		}
 	}
 	return true
+}
+
+// collectSublinkBodyNames is collectStmtColumnNames for the query of a sublink,
+// with the derived tables of its FROM list: they may read the outer query's
+// columns, and when the sublink becomes a join they are pulled up with it.
+func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
+	if !collectStmtColumnNames(s, dst) {
+		return false
+	}
+	return collectFromBodyNames(s, dst)
+}
+
+func collectFromBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
+	for i := range s.From {
+		if q := s.From[i].Subquery; q != nil && !collectDerivedBodyNames(q, dst) {
+			return false
+		}
+	}
+	return true
+}
+
+func collectDerivedBodyNames(q *parser.SelectStmt, dst map[string]bool) bool {
+	for _, row := range q.ValuesRows {
+		for _, e := range row {
+			if !collectExprColumnNames(e, dst) {
+				return false
+			}
+		}
+	}
+	if q.SetOp == nil && q.SetOpOperand == nil && len(q.ValuesRows) == 0 {
+		return collectSublinkBodyNames(q, dst)
+	}
+	// An arm of a set operation is planned by itself: a star there reads its
+	// own tables only, and ORDER BY names output columns.
+	if q.SetOp != nil && !collectDerivedBodyNames(q.SetOp.Right, dst) {
+		return false
+	}
+	if q.SetOpOperand != nil {
+		return collectDerivedBodyNames(q.SetOpOperand, dst)
+	}
+	if len(q.ValuesRows) != 0 {
+		return true
+	}
+	arm := *scalarBodyForColumns(q)
+	arm.SetOp, arm.OrderBy = nil, nil
+	return collectSublinkBodyNames(&arm, dst)
 }
 
 // collectStmtColumnNames walks one SELECT's non-FROM clauses. Derived tables
@@ -647,7 +693,7 @@ func collectExprColumnNames(e parser.Expr, dst map[string]bool) bool {
 		if x.Subquery != nil {
 			// A correlated subquery reads OUTER columns by name, so its own
 			// walk keeps those in this set too.
-			return collectStmtColumnNames(x.Subquery, dst)
+			return collectSublinkBodyNames(x.Subquery, dst)
 		}
 		return true
 	case *parser.ExtractExpr:
@@ -661,9 +707,9 @@ func collectExprColumnNames(e parser.Expr, dst map[string]bool) bool {
 		// exactly the plan take2 P4-01 is justified by.
 		return collectExprColumnNames(x.Source, dst)
 	case *parser.ExistsExpr:
-		return collectStmtColumnNames(existsBodyForColumns(x.Subquery), dst)
+		return collectSublinkBodyNames(existsBodyForColumns(x.Subquery), dst)
 	case *parser.SubqueryExpr:
-		return collectStmtColumnNames(scalarBodyForColumns(x.Inner), dst)
+		return collectSublinkBodyNames(scalarBodyForColumns(x.Inner), dst)
 	default:
 		// `StarExpr`, `IndirectionStar`, `RowExpr`, the array forms, and any
 		// node added after this file was written. Declining is the only answer
@@ -779,7 +825,7 @@ func addBareStarOnlyNeededColumns(ctx *resolveContext, s *parser.SelectStmt) {
 		return
 	}
 	for _, r := range ctx.pulledDerived {
-		if !collectStmtColumnNames(r.body, m) {
+		if !collectPulledColumnNames(r, m) {
 			return
 		}
 	}

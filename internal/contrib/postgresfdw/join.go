@@ -224,7 +224,7 @@ func (p *relPrivate) targetVars(c *optimizer.FdwRelContext, cols []int, base boo
 		if reason != "" {
 			return nil, false
 		}
-		if v, ok := n.(*rexpr.Var); !ok || v.AttNo < 0 && v.AttNo != ctidAttNo {
+		if v, ok := n.(*rexpr.Var); !ok || v.AttNo < 0 && v.AttNo != ctidAttNo && v.AttNo != tableOidAttNo {
 			return nil, false
 		}
 		out = append(out, n)

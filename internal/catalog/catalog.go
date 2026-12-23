@@ -1377,12 +1377,17 @@ func (t *Table) ToastOID() uint32 {
 	return ToastRelOID(t.OID)
 }
 
-// ToastFileOID is the relfilenode of t's TOAST relation. M0149-0029c.
+// ToastFileOID is the relfilenode of t's TOAST relation: the one pg_class
+// names (M0149-0029c), or t's own file number plus toastRelidOffset, so that a
+// new file of the table comes with a new TOAST file.
 func (t *Table) ToastFileOID() uint32 {
 	if t.PGToastRelFileNode != 0 {
 		return t.PGToastRelFileNode
 	}
-	return t.ToastOID()
+	if t.PGToastRelOID != 0 {
+		return t.PGToastRelOID
+	}
+	return ToastRelOID(t.FileOID())
 }
 
 // toastOverrideParentLocked finds the table in dbOid whose pg_class row names
@@ -1819,14 +1824,14 @@ func (c *InMemory) ToastParentTable(toastOID uint32) (*Table, bool) {
 func (c *InMemory) ToastRelFileNode(parentRel storage.RelFileNode) (storage.RelFileNode, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	t, ok := c.tableByOID(parentRel.RelOid, DefaultDBOid)
+	t, ok := c.tableByOID(c.RelidByRelfilenumber(parentRel), NamespaceDBOid(parentRel.DBOid))
 	if !ok || !tableHasToastRelation(t) {
 		return storage.RelFileNode{}, false
 	}
 	toast := parentRel
-	toast.RelOid = parentRel.RelOid + toastRelidOffset
-	if t.PGToastRelOID != 0 {
-		toast.RelOid = t.ToastFileOID()
+	toast.RelOid = t.ToastFileOID()
+	if toast.RelOid != t.ToastOID() {
+		c.noteRelfilenumber(toast.DBOid, toast.RelOid, t.ToastOID())
 	}
 	return toast, true
 }
@@ -2616,6 +2621,12 @@ type Index struct {
 	// NotReady is pg_index.indisready = false: a failed concurrent build
 	// never reached index_concurrently_build's ready flip.
 	NotReady bool
+	// OutdatedRow says that the start of the server found a pg_index row of an
+	// earlier version that REINDEX is to write anew.
+	OutdatedRow bool
+	// Order is set with OutdatedRow. It finds out whether the entries are in
+	// the order of the index's comparison.
+	Order *IndexOrder
 	// Fillfactor stores the index's `WITH (fillfactor=N)` storage parameter
 	// (btree/hash/gist accept it; range 10–100). Zero means unset — no
 	// reloptions are emitted, so a plain index dumps byte-identically. The
@@ -3141,6 +3152,12 @@ type inMemoryState struct {
 	// reads it once per FROM item and must not contend on the catalog lock.
 	// M0125-0003.
 	relSizer atomic.Pointer[func(storage.RelFileNode) (int64, bool)]
+
+	// relidByFile maps file numbers that are not OIDs to their relation
+	// (relfilenumber_map.go); relidByFileUsed says it has entries.
+	relidByFile     sync.Map
+	relidByFileUsed atomic.Bool
+
 	// namespaces holds the per-database table/index catalog (see
 	// tableNamespace), keyed by real physical dbOid. Access it via
 	// ns(dbOid), never directly — see ns()'s own comment for the locking
@@ -8023,14 +8040,8 @@ func (c *InMemory) IsUserCatalogTableRelfilenode(relfilenode uint32) bool {
 		return false
 	}
 	defer c.mu.RUnlock()
-	fileOf := func(t *Table) uint32 {
-		if t.RelFileNodeOID != 0 {
-			return t.RelFileNodeOID
-		}
-		return t.OID
-	}
 	for nsOid := range c.namespaces {
-		if t, ok := c.tableByOID(relfilenode, nsOid); ok && fileOf(t) == relfilenode {
+		if t, ok := c.tableByOID(relfilenode, nsOid); ok && t.FileOID() == relfilenode {
 			return t.UserCatalogTable
 		}
 	}
@@ -9101,7 +9112,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// storage-less ones (view / foreign table / partitioned table).
 		// Hoisted to a local for the same reason as relOfType above — keeping
 		// the row literal's single-token column width. M0134-0164.
-		relFilenode := RelfilenodeForRelkind(relkind, t.OID)
+		relFilenode := RelfilenodeForRelkind(relkind, t.FileOID())
 		// relowner: the creating role (heap_create_with_catalog's ownerId =
 		// GetUserId(), so SET ROLE counts) or ALTER ... OWNER TO's target.
 		// M0149-0001h1a26.
@@ -23608,13 +23619,13 @@ func (c *InMemory) RelationBlocks(table *Table) (int64, bool) {
 func (c *InMemory) RelFileNode(table *Table) storage.RelFileNode {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	relOID := table.OID
-	if table.RelFileNodeOID != 0 {
-		relOID = table.RelFileNodeOID
-	}
+	relOID := table.FileOID()
 	dbOid := c.dbOid
 	if table.DBOid != 0 && table.DBOid != DefaultDBOid {
 		dbOid = table.DBOid
+	}
+	if relOID != table.OID {
+		c.noteRelfilenumber(dbOid, relOID, table.OID)
 	}
 	return storage.RelFileNode{TblOid: table.Tablespace, DBOid: dbOid, RelOid: relOID, Fork: storage.MainFork}
 }
@@ -23637,6 +23648,9 @@ func (c *InMemory) IndexRelFileNode(index *Index) storage.RelFileNode {
 	dbOid := c.dbOid
 	if index.DBOid != 0 && index.DBOid != DefaultDBOid {
 		dbOid = index.DBOid
+	}
+	if index.RelFileNodeOID != 0 {
+		c.noteRelfilenumber(dbOid, index.RelFileNodeOID, index.OID)
 	}
 	return storage.RelFileNode{TblOid: index.Tablespace, DBOid: dbOid, RelOid: index.FileOID(), Fork: storage.MainFork}
 }
@@ -24081,11 +24095,11 @@ func (fk *ForeignKey) References(t *Table) bool {
 
 // ReferencedTable is the table that fk refers to, or nil.
 func (c *InMemory) ReferencedTable(fk *ForeignKey, dbOid uint32) *Table {
-	if fk.RefOID != 0 {
-		t, _ := c.LookupTableByOID(fk.RefOID, dbOid)
-		return t
-	}
 	t, _ := c.LookupTable(parser.ObjectName{Name: fk.RefTable}, dbOid)
+	if fk.RefOID != 0 && (t == nil || t.OID != fk.RefOID) {
+		// It has another name or is in another schema. This looks at all tables.
+		t, _ = c.LookupTableByOID(fk.RefOID, dbOid)
+	}
 	return t
 }
 

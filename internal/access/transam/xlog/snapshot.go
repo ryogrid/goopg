@@ -227,7 +227,7 @@ func (s *CatalogSnapshot) Lookup(rel storage.RelFileNode) (*RelationDef, bool) {
 		return nil, false
 	}
 	s.mu.RLock()
-	def, ok := s.rels[rel.RelOid]
+	def, ok := s.rels[s.live.RelidByRelfilenumber(rel)]
 	s.mu.RUnlock()
 	return def, ok
 }
@@ -256,7 +256,8 @@ func (s *CatalogSnapshot) Current(rel storage.RelFileNode) (def *RelationDef, ch
 	if s.live == nil || rel.RelOid < catalog.FirstNormalObjectId {
 		return def, false, ok
 	}
-	t, found := s.live.LookupTableByOID(rel.RelOid, s.dbOid...)
+	relid := s.live.RelidByRelfilenumber(rel)
+	t, found := s.live.LookupTableByOID(relid, s.dbOid...)
 	if !found {
 		return def, false, ok
 	}
@@ -265,7 +266,7 @@ func (s *CatalogSnapshot) Current(rel storage.RelFileNode) (def *RelationDef, ch
 	}
 	fresh := relationDefFor(s.live, t, s.dbOid...)
 	s.mu.Lock()
-	s.rels[rel.RelOid] = fresh
+	s.rels[relid] = fresh
 	s.mu.Unlock()
 	return fresh, true, true
 }

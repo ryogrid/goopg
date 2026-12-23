@@ -892,7 +892,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// postquel_getnext calls CommandCounterIncrement for each
 			// command of a volatile function).
 			routineCommandCounterIncrement(child, r)
-			node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+			node, err := planNested(child, stmt)
 			if err != nil {
 				return Datum{}, wrapSQLFunctionContext(err, r.Name, si+1)
 			}
@@ -931,7 +931,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile function).
 		routineCommandCounterIncrement(child, r)
-		node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+		node, err := planNested(child, stmt)
 		if err != nil {
 			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1063,7 +1063,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile procedure).
 		routineCommandCounterIncrement(child, r)
-		node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+		node, err := planNested(child, stmt)
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1155,7 +1155,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	// Execute all statements except the last as side effects; collect rows from last.
 	for i, stmt := range stmts {
 		stmtNum := i + 1
-		node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+		node, err := planNested(child, stmt)
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -2254,7 +2254,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if perr != nil || len(stmts) == 0 {
 			return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("RETURN QUERY: %v", perr)}
 		}
-		plan, perr := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, perr := planNested(ctx, stmts[0])
 		if perr != nil {
 			return Datum{}, flowNone, perr
 		}
@@ -2348,7 +2348,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
 			return Datum{}, flowNone, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
 		}
-		plan, perr := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, perr := planNested(ctx, stmts[0])
 		if perr != nil {
 			return Datum{}, flowNone, perr
 		}
@@ -2473,7 +2473,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
 		}
-		plan, err := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, err := planNested(ctx, stmts[0])
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2571,7 +2571,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
 		}
-		plan, err := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, err := planNested(ctx, stmts[0])
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2921,7 +2921,7 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 	stmt := &parser.SelectStmt{
 		Targets: []parser.ResTarget{{Expr: e}},
 	}
-	plan, err := optimizer.Plan(stmt, ctxPlanCatalog(ctx))
+	plan, err := planNested(ctx, stmt)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -3013,7 +3013,7 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, error) {
 	if sq.Inner == nil {
 		return Datum{}, &ExecError{Code: "42601", Pos: sq.Pos(), Message: "empty subquery in PL/pgSQL expression"}
 	}
-	plan, err := optimizer.Plan(sq.Inner, ctxPlanCatalog(ctx))
+	plan, err := planNested(ctx, sq.Inner)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -3915,7 +3915,7 @@ func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int,
 	// can derive FOUND (PostgreSQL sets FOUND from the final query's row count).
 	rows := 0
 	for _, stmt := range stmts {
-		plan, err := optimizer.Plan(stmt, ctxPlanCatalog(ctx))
+		plan, err := planNested(ctx, stmt)
 		if err != nil {
 			return 0, err
 		}

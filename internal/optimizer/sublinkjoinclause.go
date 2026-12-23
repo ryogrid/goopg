@@ -1,5 +1,7 @@
 package optimizer
 
+import "strings"
+
 // sublinkjoinclause.go — M0146-0012a slice A: a correlated scalar sublink's
 // clause is a JOIN clause.
 //
@@ -165,4 +167,83 @@ func paramExecScalarSublinksOnly(e Expr) bool {
 		OnUnknown: func(Expr) { ok = false },
 	})
 	return walked && ok && found
+}
+
+// sublinkReadsRow reports whether a sublink of e reads this scope's row through
+// an OuterColumnRef. Its position is that of the statement's row and no search
+// step translates it, so such a clause may only be evaluated above the searched
+// tree, or with those references as Args.
+func sublinkReadsRow(e Expr) bool {
+	raw := false
+	walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+		for _, p := range ExprSubplans(n) {
+			if !raw && planHasOuterRef(p) {
+				walkPlanExprsDeep(p, 1, func(x Expr, depth int) {
+					if o, ok := x.(*OuterColumnRef); ok && o.Level == depth {
+						raw = true
+					}
+				})
+			}
+		}
+		return !raw
+	}})
+	return raw
+}
+
+// lowerOuterJoinSublinks gives the sublinks in the ON conditions of outer joins
+// their references to this scope as Args: such a condition has to be evaluated at
+// its join, whose row has the columns in another order, or not all of them. A
+// condition that cannot be rewritten stays, and the search declines it.
+func lowerOuterJoinSublinks(links []outerChainLink, scans []Node, spans []leafSpan, ctx *resolveContext) {
+	if len(ctx.pulledDerived) > 0 || (ctx.jtPullup != nil && ctx.jtPullup.nLeaves > 0) {
+		return // see preLowerSpanningScalarSublinks
+	}
+	for i := range links {
+		conjuncts, changed := splitAnd(links[i].pred), false
+		for j, c := range conjuncts {
+			if !sublinkReadsRow(c) {
+				continue
+			}
+			cl, ok := cloneExprRefs(c, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr { return n }})
+			if !ok || cl == nil || !rebaseQualKeptSubplans(cl, nil, nil, len(ctx.schema), ctx, nil, nil) ||
+				sublinkReadsRow(cl) || !sublinkArgsMatchLeaves(cl, scans, spans, ctx) {
+				continue
+			}
+			conjuncts[j], changed = cl, true
+		}
+		if changed {
+			links[i].pred = combineAnd(conjuncts)
+		}
+	}
+}
+
+// sublinkArgsMatchLeaves reports whether every column that a sublink of e has as
+// an Arg is the column of that position in the leaf.
+func sublinkArgsMatchLeaves(e Expr, scans []Node, spans []leafSpan, ctx *resolveContext) bool {
+	good := true
+	walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+		var args []Expr
+		if x, ok := n.(*SubqueryExpr); ok {
+			args = x.Args
+		} else if x, ok := n.(*ExistsExpr); ok {
+			args = x.Args
+		} else if x, ok := n.(*InExpr); ok {
+			args = x.Args
+		}
+		for _, a := range args {
+			cr, isCol := a.(*ColumnRef)
+			good = good && isCol
+			if !good {
+				break
+			}
+			leaf := tableForCol(cr, spans)
+			good = leaf >= 0 && leaf < len(scans) && leaf < len(ctx.bindings) && ctx.bindings[leaf].offset == spans[leaf].lo
+			if good {
+				out, at := scans[leaf].Output(), cr.Index-spans[leaf].lo
+				good = at < len(out) && strings.EqualFold(out[at].Name, cr.Name)
+			}
+		}
+		return good
+	}})
+	return good
 }

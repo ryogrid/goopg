@@ -1116,6 +1116,9 @@ type baseRelInfo struct {
 	localFilter      Expr
 	hasLocalFilter   bool
 	isSmallDimension bool
+	// inhParent: the leaf reads table together with its inheritance
+	// children, so no index of table proves anything about its rows.
+	inhParent bool
 	// isSemiAntiSyntheticLeaf marks a leaf built by joinsearchseam.go's
 	// Semi/Anti admission arm for a link's own opaque RHS subtree (the
 	// `j.Right` spliced in wholesale, `table` left nil because it is not a
@@ -1198,6 +1201,7 @@ func estimateBaseRelInfo(binding rangeBinding, scan Node, local Expr) baseRelInf
 		localFilter:    local,
 		hasLocalFilter: local != nil,
 		appendrel:      binding.appendrel,
+		inhParent:      isInheritanceParentBinding(&binding),
 	}
 	// M0148-0001c3a5 (a): a partitioned table collapsed to its one leaf
 	// (planScanRangeVar) is that leaf's rel — its indexes, its size —
@@ -1963,7 +1967,7 @@ func joinEquiPairs(j *Join) []JoinKeyPair {
 		return j.HashKeys
 	}
 	if j.Left != nil && j.Predicate != nil {
-		if pairs := splitAllEqualitiesForHash(j.Predicate, len(j.Left.Output())); len(pairs) > 0 {
+		if pairs := splitAllEqualitiesForHash(j.Predicate, len(j.Left.Output()), nil); len(pairs) > 0 {
 			return pairs
 		}
 	}

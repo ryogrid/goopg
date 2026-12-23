@@ -375,7 +375,7 @@ func groupForeign(agg *Aggregate, having, target []Expr, local PlanCost, cat cat
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Rels, scan.relCols, scan.schema = in.ctx.Scan.BaseRels(), nil, nil
 	scan.Alias, scan.RTIndex, scan.RTID, scan.need = "", 0, 0, nil
-	scan.CtidColumn, scan.NeedCtid, scan.SkipIfVanished = false, false, false
+	scan.CtidColumn, scan.NeedCtid, scan.TableoidColumn, scan.SkipIfVanished = false, false, false, false
 	scan.LockParentOID, scan.InheritParentOID = 0, 0
 	scan.Table = &catalog.Table{ForeignServerName: scan.Table.ForeignServerName, DBOid: scan.Table.DBOid}
 	scan.grouping = agg

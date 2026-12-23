@@ -120,3 +120,13 @@ INSERT INTO o VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = excluded.tableoid:
 INSERT INTO o VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET b = 5 WHERE excluded.ctid IS NULL;
 CREATE VIEW ov AS SELECT * FROM o;
 UPDATE ov SET b = 3 RETURNING tableoid;
+-- MERGE: conditions of WHEN NOT MATCHED see the source only
+CREATE TABLE wt (tid int, balance int DEFAULT -1);
+CREATE TABLE ws (balance int, sid int);
+INSERT INTO ws VALUES (100, 1), (200, 2);
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED AND s.balance <> 100 THEN INSERT (tid) VALUES (s.sid) RETURNING t.*;
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED AND t.balance = 100 THEN INSERT (tid) VALUES (s.sid);
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED THEN INSERT (tid) VALUES (t.tid);
+MERGE INTO wt t USING ws s ON t.tid = s.sid WHEN NOT MATCHED AND s.sid = 1 AND balance = 100 THEN INSERT VALUES (sid, balance) WHEN MATCHED AND s.balance > 1 THEN UPDATE SET balance = 7;
+MERGE INTO wt t USING ws s ON t.tid = s.sid AND s.sid > 1 WHEN NOT MATCHED BY SOURCE AND t.balance > 50 THEN DELETE WHEN NOT MATCHED AND s.tableoid = 'ws'::regclass THEN INSERT VALUES (9, 9);
+SELECT * FROM wt ORDER BY tid;

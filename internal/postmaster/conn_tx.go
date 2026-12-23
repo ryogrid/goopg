@@ -205,6 +205,10 @@ type connTxState struct {
 	// executor.ReleaseTableLocks) on COMMIT/ROLLBACK. Assigned once at
 	// connection start in runPostStartupLoop. M0118-0003 (lock-nowait).
 	LockBackendID lmgr.BackendID
+
+	// StmtFastLocks and TxnFastLocks are the connection's fast-path lock slots,
+	// for a statement outside a transaction block and for a block.
+	StmtFastLocks, TxnFastLocks *lmgr.FastPathLocks
 	// BackendPID is this connection's backend PID (the value in BackendKeyData /
 	// pg_backend_pid). Stamped once at connection start; used as the source PID
 	// of NOTIFY deliveries (the int32 of the 'A' NotificationResponse).
@@ -345,7 +349,7 @@ func (c *connTxState) Fail() {
 	// them and let End() release them on the eventual COMMIT/ROLLBACK. The
 	// release is idempotent: End() releases again under the same identity.
 	if c.sess != nil && c.sess.SavepointDepth() == 0 {
-		executor.ReleaseTableLocks(c.LockBackendID)
+		c.releaseTableLocks()
 	}
 	c.mu.Unlock()
 }
@@ -610,7 +614,7 @@ func (c *connTxState) End() {
 		// stable per-connection backend identity. Per-statement locks use a
 		// different (per-Query) BackendID and are released in dispatch.go;
 		// these survive until end-of-transaction. M0118-0003 (lock-nowait).
-		executor.ReleaseTableLocks(c.LockBackendID)
+		c.releaseTableLocks()
 		c.sess.EndExplicitTransaction()
 	}
 	c.active = false
@@ -1004,4 +1008,10 @@ func (c *connTxState) dropPortals() {
 	}
 	c.mu.Unlock()
 	closeCursorPortals(drop, true)
+}
+
+// releaseTableLocks drops the relation locks of the transaction block.
+func (c *connTxState) releaseTableLocks() {
+	c.TxnFastLocks.Release()
+	executor.ReleaseTableLocks(c.LockBackendID)
 }

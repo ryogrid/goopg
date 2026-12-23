@@ -54,7 +54,8 @@ type FdwRelContext struct {
 	Env *FdwEnv
 	Rel *RelOptInfo
 	// Scan is the leaf: table, server, alias, range-table index, row mark and
-	// user. Its output is the columns of the table, then ctid if Scan.CtidColumn.
+	// user. Its output is the columns of the table, then ctid if Scan.CtidColumn,
+	// then tableoid if Scan.TableoidColumn.
 	Scan *ForeignScan
 	// Offset is what the search's coordinates (QueryPathkeys) add to a column
 	// index of the relation. Restrict is in the relation's own coordinates.
