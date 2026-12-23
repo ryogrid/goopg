@@ -26124,7 +26124,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 		// table/schema qualifier is dropped because the expression is already
 		// scoped to one relation. DU-002 slice 323. (Previously absent: a column
 		// ref fell through to fmt.Sprintf("%v"), emitting a Go pointer string.)
-		return v.Column
+		return sqlkeywords.QuoteIdentifier(v.Column)
 	case *parser.IntegerConst:
 		return fmt.Sprintf("%d", v.Value)
 	case *parser.NumericConst:

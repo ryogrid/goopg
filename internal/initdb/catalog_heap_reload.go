@@ -501,7 +501,7 @@ func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 				continue
 			}
 			if col.GeneratedAlways {
-				col.GeneratedExpr = ad.adbin
+				col.GeneratedExpr = executor.StoredGenerationExpr(tbl, ad.adbin)
 			} else if expr, perr := rebuildAttrdefExpr(ad.adbin); perr == nil {
 				col.DefaultExpr = expr
 			}

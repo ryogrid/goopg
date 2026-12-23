@@ -179,6 +179,8 @@ func (s *viewRebuildScope) rebuildExpr(n Node) (parser.Expr, error) {
 		return rebuildCaseExprWith(v, s.rebuildExpr)
 	case *DistinctExpr:
 		return rebuildDistinctExprWith(v, s.rebuildExpr)
+	case *RelabelType:
+		return rebuildRelabelType(v, s.rebuildExpr)
 	default:
 		return nil, fmt.Errorf("pgnodes: RebuildViewQuery: unsupported node %T", n)
 	}

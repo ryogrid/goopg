@@ -5666,8 +5666,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// Partition-aware scan (M0096-0007): when scanning a partitioned table,
 	// produce a union of SeqScans over all leaf partitions (recursing through
 	// nested partitioned children). Multi-level partition hierarchies require
-	// collecting ALL leaf descendants, not only direct children.
-	if len(tbl.PartitionKey) > 0 {
+	// collecting ALL leaf descendants, not only direct children. FROM ONLY reads
+	// the table itself, which has no rows.
+	if len(tbl.PartitionKey) > 0 && !rv.Only {
 		if im := inMemoryCat(cat); im != nil {
 			// Collect all leaf partitions recursively, dropping any child
 			// concurrently detach-pending at or before this statement's

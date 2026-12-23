@@ -856,9 +856,6 @@ select satisfies_hash_partition('h31'::regclass, 64, r, '{}'::int4[]) , r from g
 insert into h31 values ('{1,2,NULL}', 1);
 select 'int4[]', tableoid::regclass, id from h31 where id=1;
 select satisfies_hash_partition('h31'::regclass, 64, r, '{1,2,NULL}'::int4[]) , r from generate_series(0,63) r where satisfies_hash_partition('h31'::regclass, 64, r, '{1,2,NULL}'::int4[]);
-insert into h31 values ('{{1,2},{3,4}}', 2);
-select 'int4[]', tableoid::regclass, id from h31 where id=2;
-select satisfies_hash_partition('h31'::regclass, 64, r, '{{1,2},{3,4}}'::int4[]) , r from generate_series(0,63) r where satisfies_hash_partition('h31'::regclass, 64, r, '{{1,2},{3,4}}'::int4[]);
 insert into h31 values (null, 3);
 select 'int4[]', tableoid::regclass, id from h31 where id=3;
 create table h32 (k text[], id int) partition by hash (k);

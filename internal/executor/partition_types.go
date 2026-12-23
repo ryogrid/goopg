@@ -11,6 +11,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/partition"
 )
 
@@ -59,7 +60,7 @@ func resolvePartitionKey(im *catalog.InMemory, parent *catalog.Table, oldHash bo
 			}
 			setPartitionHash(im, parent, col, opclass)
 		}
-		if !typ.IsArray && isTextType(typ.Name) && nondeterministicCollators(&Context{Catalog: im}, []catalog.Column{{Collation: col.Collation}}) != nil {
+		if !typ.IsArray && isTextTypeName(typ.Name) && nondeterministicCollators(&Context{Catalog: im}, []catalog.Column{{Collation: col.Collation}}) != nil {
 			key.OwnOrder = true
 		}
 		value := ext[i].value
@@ -102,10 +103,7 @@ func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partitio
 			if err != nil || e == nil {
 				return nil, partition.KeyError(parent)
 			}
-			var ok bool
-			if col.Type, ok = optimizer.ExprResultType(e); !ok {
-				col.Type = optimizer.ExprType(e)
-			}
+			col.Type = partitionExprType(im, parent, col.Expr, e)
 			col.Name = strings.TrimSpace(defaultExprToSQL(col.Expr))
 		} else {
 			col.AttNum = slices.IndexFunc(parent.Columns, func(c catalog.Column) bool {
@@ -134,6 +132,27 @@ func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partitio
 		key.Cols = append(key.Cols, col)
 	}
 	return key, nil
+}
+
+// partitionExprType is the type of a key expression that is resolved to e.
+func partitionExprType(im *catalog.InMemory, parent *catalog.Table, expr parser.Expr, e optimizer.Expr) catalog.Type {
+	if t, ok := optimizer.ExprResultType(e); ok {
+		return t
+	}
+	// Functions take a varchar or char(n) as text.
+	asText := *parent
+	asText.Columns = slices.Clone(parent.Columns)
+	for i := range asText.Columns {
+		if t := &asText.Columns[i].Type; !t.IsArray && isTextTypeName(t.Name) {
+			*t = catalog.Type{Name: "text"}
+		}
+	}
+	if te, err := optimizer.ResolveExprOver(expr, im, "", []*catalog.Table{&asText}, []string{""}); err == nil && te != nil {
+		if t, ok := optimizer.ExprResultType(te); ok {
+			return t
+		}
+	}
+	return optimizer.ExprType(e)
 }
 
 // oldPartitionHash is the hash function of tables in the old form.

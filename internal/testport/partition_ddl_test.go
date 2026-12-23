@@ -235,3 +235,61 @@ select tableoid::regclass, * from z;
 select tableoid::regclass, * from z5;
 `, "--encoding=UTF8", "--locale=C")
 }
+
+// TestPort_PartitionKeyFunctionsOfVarchar: functions take varchar and char(n) as
+// text, which is then the type of the key.
+func TestPort_PartitionKeyFunctionsOfVarchar(t *testing.T) {
+	sameAsPG(t, `
+CREATE TABLE r (v varchar(10), w character varying, i int) PARTITION BY RANGE (lower(v), (v || w), length(w));
+CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('a', 'a', 1) TO ('b', 'b', 2);
+CREATE TABLE rd PARTITION OF r DEFAULT;
+INSERT INTO r VALUES ('A', 'x', 9), ('b', 'a', 1), ('B', 'a', 2) RETURNING tableoid::regclass, *;
+CREATE TABLE h (v varchar(10), w char(5)) PARTITION BY HASH (lower(v), upper(w));
+CREATE TABLE h0 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE h1 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO h SELECT 'V' || i, 'w' || i FROM generate_series(1, 20) i;
+SELECT tableoid::regclass, * FROM h ORDER BY 2;
+SELECT partclass, partcollation FROM pg_partitioned_table ORDER BY 1;
+`)
+}
+
+// TestPort_QuotedNamesInStoredExpressions: names that need quotes, and string
+// literals, in the expressions that the catalog keeps as text.
+func TestPort_QuotedNamesInStoredExpressions(t *testing.T) {
+	sameAsPG(t, `
+CREATE TABLE "Q" ("A b" int, "select" text, c text GENERATED ALWAYS AS ("select" || '"x') STORED, CONSTRAINT q CHECK ("A b" > 0));
+INSERT INTO "Q" VALUES (1, 'v') RETURNING *;
+INSERT INTO "Q" VALUES (0, 'v');
+SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '"Q"'::regclass;
+CREATE TABLE p ("A b" int, b text) PARTITION BY LIST ("A b");
+CREATE TABLE p1 PARTITION OF p (CONSTRAINT cc CHECK (b <> 'X y' AND "A b" <> 7)) FOR VALUES IN (1, 7);
+INSERT INTO p VALUES (1, 'X y');
+INSERT INTO p VALUES (7, 'x');
+INSERT INTO p VALUES (1, 'x y') RETURNING *;
+`)
+}
+
+// TestPort_SelectFromOnlyPartitioned: ONLY leaves out the partitions, and the
+// partitioned table itself has no rows.
+func TestPort_SelectFromOnlyPartitioned(t *testing.T) {
+	sameAsPG(t, `
+CREATE TABLE p (a int) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2) PARTITION BY LIST (a);
+CREATE TABLE p21 PARTITION OF p2 FOR VALUES IN (2);
+INSERT INTO p VALUES (1), (2);
+SELECT * FROM ONLY p;
+SELECT * FROM ONLY p2;
+SELECT * FROM ONLY p1;
+SELECT count(*), max(a) FROM ONLY p;
+SELECT * FROM ONLY p JOIN p q USING (a);
+SELECT a, p.tableoid::regclass FROM p LEFT JOIN ONLY p2 USING (a) ORDER BY a;
+CREATE VIEW v AS SELECT * FROM ONLY p;
+SELECT * FROM v;
+SELECT (SELECT count(*) FROM ONLY p), EXISTS (SELECT FROM ONLY p);
+INSERT INTO p1 SELECT * FROM ONLY p;
+UPDATE ONLY p SET a = a RETURNING *;
+DELETE FROM ONLY p RETURNING *;
+SELECT count(*) FROM p;
+`)
+}

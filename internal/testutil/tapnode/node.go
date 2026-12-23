@@ -96,10 +96,20 @@ func ModulesBinDir(t testing.TB, repo string) string {
 // initArgs are extra `goopg init` arguments (Cluster.pm's init extra).
 func NewGoopg(t testing.TB, repo, name string, initArgs ...string) *Node {
 	t.Helper()
+	n := OpenGoopg(t, repo, name, filepath.Join(t.TempDir(), name), initArgs...)
+	if err := n.g.Init(); err != nil {
+		t.Fatalf("tapnode %s: init: %v", name, err)
+	}
+	return n
+}
+
+// OpenGoopg is NewGoopg for a data directory that exists.
+func OpenGoopg(t testing.TB, repo, name, dataDir string, initArgs ...string) *Node {
+	t.Helper()
 	g, err := cluster.New(name, cluster.Options{
 		InitArgs:     initArgs,
 		RepoRoot:     repo,
-		DataDir:      filepath.Join(t.TempDir(), name),
+		DataDir:      dataDir,
 		PSQLPath:     filepath.Join(BinDir(repo), "psql"),
 		StartupWait:  60 * time.Second,
 		ShutdownWait: 30 * time.Second,
@@ -108,9 +118,6 @@ func NewGoopg(t testing.TB, repo, name string, initArgs ...string) *Node {
 	})
 	if err != nil {
 		t.Fatalf("tapnode %s: cluster.New: %v", name, err)
-	}
-	if err := g.Init(); err != nil {
-		t.Fatalf("tapnode %s: init: %v", name, err)
 	}
 	n := &Node{t: t, name: name, flavor: Goopg, repo: repo, binDir: BinDir(repo), g: g}
 	t.Cleanup(n.cleanup)

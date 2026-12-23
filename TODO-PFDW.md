@@ -143,9 +143,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 
 ## Wave 1 — damaged data, wrong rows
 
-- [~] P15-0 (a done) First. Interrupted lock waits: a) ON CONFLICT (one line), b) the other sites
-- [ ] P14-1 `heapTupleUpdateStatus` at every stamp, each caller with its column of the table; moved and deleted rows; lost updates and second match in UPDATE ... FROM; self-referencing foreign key (§2)
-- [ ] P17-1 UPDATE/DELETE: grandchildren, dropped errors, `tableoid` of FROM items, false ambiguity (§2)
+- [x] P15-0 First. Interrupted lock waits: a) ON CONFLICT (one line), b) the other sites
+- [x] P14-1 `heapTupleUpdateStatus` at every stamp, each caller with its column of the table; moved and deleted rows; lost updates and second match in UPDATE ... FROM; self-referencing foreign key (§2)
+- [x] P17-1 UPDATE/DELETE: grandchildren, dropped errors, `tableoid` of FROM items, false ambiguity (§2)
 - [~] P14-20 (a, b and the indexes of serial columns done; c with the constraints of ADD COLUMN) Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16)
 - [x] P14-2 Renumber attributes in all catalogs at DROP COLUMN; damaged indexes marked at load (§3)
 - [ ] P14-3 Schema names exact (§5.1)
@@ -154,13 +154,13 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P16-2 Small wrong results, in this order: levels of outer references below a nested loop (2.0), the value map (2.10), NULL in ANY/ALL (2.3), `walkExprTree` (2.2), upper Vars and leftover conditions of ANY (2.8), volatile keys (2.7), OR clauses (2.4), gate of `keepWrittenSides` (2.6)
 - [x] P16-3 Panics (2.9); a panic in planning becomes an error
 - [x] P16-6 `tableoid` of a missing row (§4)
-- [~] P15-3 (rest: UPDATE, DELETE, INSERT, partial indexes) Report swallowed errors; the guard; lazy COALESCE; EXISTS
-- [~] P15-4a (rest with P15-3) Domains in DML: checks of base domains, exact IN, errors in checks reported
-- [ ] P17-2a Refusal of partitions that cannot be read; package `partition`: typed key and bounds, `Describe`, `Route`, `CheckNewBound`; key by attribute number; bounds evaluated at CREATE, old text read and repaired; broken bounds (§3)
-- [ ] P17-2b Partition constraint for rows that name a partition, for ATTACH and for a new partition beside a default; `get_qual_from_partbound`; DETAIL (§3)
-- [ ] P17-2c PostgreSQL's form of bounds and keys: nodes, writer, reader, `pg_get_expr`, `pg_partitioned_table`. New hash tables keep the old form until P17-3, and hash tables of PostgreSQL stay refused for changes (§3)
-- [ ] P17-2d `goopg check-partitions` with `--move` and `--convert` for RANGE and LIST; WARNING at the start; query and statement in the guide, release note (§3)
-- [ ] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
+- [x] P15-3 Report swallowed errors; the guard; lazy COALESCE; EXISTS
+- [x] P15-4a Domains in DML: checks of base domains, exact IN, errors in checks reported
+- [x] P17-2a Refusal of partitions that cannot be read; package `partition`: typed key and bounds, `Describe`, `Route`, `CheckNewBound`; key by attribute number; bounds evaluated at CREATE, old text read and repaired; broken bounds (§3)
+- [x] P17-2b Partition constraint for rows that name a partition, for ATTACH and for a new partition beside a default; `get_qual_from_partbound`; DETAIL (§3)
+- [x] P17-2c PostgreSQL's form of bounds and keys: nodes, writer, reader, `pg_get_expr`, `pg_partitioned_table`. New hash tables keep the old form until P17-3, and hash tables of PostgreSQL stay refused for changes (§3)
+- [x] P17-2d `goopg check-partitions` with `--move` and `--convert` for RANGE and LIST; WARNING at the start; query and statement in the guide, release note (§3)
+- [x] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
 - [x] P18-2 Proof of uniqueness: immediate, family, inheritance (§5.1)
 - [ ] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
 - [ ] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
