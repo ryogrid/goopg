@@ -1530,6 +1530,10 @@ func (o *lockRowsOp) lockVersion(rel storage.RelFileNode, ptr storage.ItemPointe
 		unlock()
 		return lockSkip, none, noXID, nil // written by this command
 	}
+	if o.holdsLock(hdr) {
+		unlock()
+		return lockTaken, none, noXID, nil
+	}
 
 	var wait []storage.TransactionID
 	updater := o.updaterXID(hdr)
@@ -1643,6 +1647,28 @@ func (o *lockRowsOp) lockBesideUpdater(slot *storage.Slot, rel storage.RelFileNo
 
 func errConcurrentUpdate() *ExecError {
 	return &ExecError{Code: "40001", Message: "could not serialize access due to concurrent update"}
+}
+
+// holdsLock reports whether this transaction has a lock on the version that is
+// as strong as the wanted one. That lock stays; a weaker one in its place would
+// let others in.
+func (o *lockRowsOp) holdsLock(hdr storage.HeapTupleHeader) bool {
+	if hdr.Xmax == storage.InvalidTransactionID || hdr.Infomask&storage.HeapXmaxInvalid != 0 {
+		return false
+	}
+	held := func(m multixact.Member) bool {
+		return !m.Status.IsUpdate() && m.Status >= o.lockMemberStatus() && o.isSelfXID(m.Xid) &&
+			(o.ctx.TxnMgr == nil || !o.ctx.TxnMgr.IsAborted(m.Xid))
+	}
+	if storage.IsHeapTupleXmaxMulti(hdr.Infomask) {
+		if o.ctx.MultiXact == nil {
+			return false
+		}
+		members, _ := o.ctx.MultiXact.Members(multixact.MultiXactId(hdr.Xmax))
+		return slices.ContainsFunc(members, held)
+	}
+	return storage.IsHeapTupleLockOnly(hdr.Infomask) &&
+		held(multixact.Member{Xid: hdr.Xmax, Status: lockOnlyMemberStatus(hdr.Infomask, hdr.Infomask2)})
 }
 
 // stampOwnLock writes this transaction's row lock into the tuple, whose page

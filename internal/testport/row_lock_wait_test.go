@@ -136,3 +136,47 @@ func TestPort_RowLockDeadlock(t *testing.T) {
 		})
 	}
 }
+
+// A row lock that a transaction asks for does not weaken the one it has.
+func TestPort_WeakerRowLockKeepsStronger(t *testing.T) {
+	conns := rowLockSessions(t, "weaker_row_lock", 2)
+	ctx := context.Background()
+	exec := func(c *sql.Conn, q string) error {
+		_, err := c.ExecContext(ctx, q)
+		return err
+	}
+	const row = "select from r where a = 1 "
+	for _, tc := range []struct {
+		name, held, other string
+		free              bool
+	}{
+		{"update, key share", row + "for update; " + row + "for key share", "for no key update", false},
+		{"update, share", row + "for update; " + row + "for share", "for key share", false},
+		{"no key update, key share", row + "for no key update; " + row + "for key share", "for share", false},
+		{"no key update, key share, others' key share", row + "for no key update; " + row + "for key share", "for key share", true},
+		{"share, key share", row + "for share; " + row + "for key share", "for no key update", false},
+		{"changed, key share", "update r set b = 1 where a = 1; " + row + "for key share", "for share", false},
+		{"weaker in a savepoint", row + "for update; savepoint s; " + row + "for key share", "for no key update", false},
+		{"weaker in a savepoint, rolled back", row + "for update; savepoint s; " + row + "for key share; rollback to s", "for key share", false},
+		{"stronger in a savepoint", "savepoint s; " + row + "for update; release s; " + row + "for key share", "for key share", false},
+		{"stronger in a savepoint, rolled back", row + "for key share; savepoint s; " + row + "for update; rollback to s", "for share", true},
+		{"stronger in a savepoint, rolled back, others' update", row + "for key share; savepoint s; " + row + "for update; rollback to s", "for update", false},
+		{"key share after a rolled back update", "savepoint s; " + row + "for update; rollback to s; " + row + "for key share", "for update", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := exec(conns[0], "begin; "+tc.held); err != nil {
+				t.Fatal(err)
+			}
+			want := "55P03"
+			if tc.free {
+				want = ""
+			}
+			if err := exec(conns[1], row+tc.other+" nowait"); sqlState(err) != want {
+				t.Errorf("%s nowait: %v, want %q", tc.other, err, want)
+			}
+			if err := exec(conns[0], "rollback"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
