@@ -612,7 +612,13 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// partition would evaluate the sublink a second time beside the
 	// join. On the legacy pipeline `predConjuncts` is exactly
 	// `splitAnd(pred)`.
-	predConjuncts := splitAndExcludingPulled(pred, ctx.jtPullup)
+	predConjuncts := lowerClauseSublinks(splitAndExcludingPulled(pred, ctx.jtPullup), true, scans, spans, ctx)
+	for i := range onQuals {
+		onQuals[i].pred = combineAnd(lowerClauseSublinks(splitAnd(onQuals[i].pred), false, scans, spans, ctx))
+	}
+	for i := range outerLinks {
+		outerLinks[i].pred = combineAnd(lowerClauseSublinks(splitAnd(outerLinks[i].pred), false, scans, spans, ctx))
+	}
 	var conjuncts, heldAbovePrefix []Expr
 	switch {
 	case len(outerLinks) == 0:
@@ -743,7 +749,6 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			traceSeamDecline("outer-link-no-sjinfo", nrels, nprefix)
 			return node, pred, false
 		}
-		lowerOuterJoinSublinks(outerLinks, scans, spans, ctx)
 		if !outerOnQualsOK(outerLinks, spans) {
 			traceSeamDecline("outer-on-qual", nrels, nprefix)
 			return node, pred, false
@@ -913,9 +918,6 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	}
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, conjuncts[semiTail:], spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
-	// M0146-0012a slice A: a correlated scalar sublink whose outer
-	// references name another relation makes its clause a join clause.
-	preLowerSpanningScalarSublinks(conjuncts, spans, ctx)
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, ctx.scalarSublinkBody)
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are

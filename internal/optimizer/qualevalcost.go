@@ -94,7 +94,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 				return true
 			}
 			length := len(n.List)
-			if length == 0 {
+			if length == 0 || length == 1 && n.Quantified && !n.SplicedArray && arrayOfUnknownLength(n.List[0]) {
 				length = defaultArrayLength
 			}
 			if length >= minArraySizeForHashedSAOP && allConstExprs(n.List) {
@@ -236,6 +236,15 @@ func isPlanTimeConst(e Expr) bool {
 		return true
 	}})
 	return walked && constant
+}
+
+// arrayOfUnknownLength reports an array that is made at run time.
+func arrayOfUnknownLength(e Expr) bool {
+	if _, ok := e.(*ArraySubqueryExpr); ok {
+		return true
+	}
+	t, ok := ExprResultType(e)
+	return ok && t.IsArray && !isPlanTimeConst(e)
 }
 
 func allConstExprs(es []Expr) bool {

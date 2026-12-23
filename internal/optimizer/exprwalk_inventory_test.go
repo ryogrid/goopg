@@ -366,6 +366,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	"selectivity.go:clauseSelectivityWithSource": walkerPending, // 4 of 32 arms
 	"selectivity.go:formatExprConstant":          nonRecursiveClassifier,
 	"selectivity.go:isConstExpr":                 nonRecursiveClassifier,
+	"sublinkjoinclause.go:postSearchUnnests":     nonRecursiveClassifier,
 	"subplan_lower.go:handleFor":                 nonRecursiveClassifier,
 	// R33 (K44): the sublink-graft classifiers — decide-and-return over
 	// the five/six sublink shapes, no descent (descent rides

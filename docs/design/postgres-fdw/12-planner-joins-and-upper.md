@@ -108,9 +108,11 @@ the outer references become `ExecParamRef`s **before the body is planned**, so t
 (pulled-up subqueries, `sublinkArgsNameBaseRelations`) go once Args are resolved through `ctx.pulledDerived` like any other column.
 What still looks for `OuterColumnRef` after planning, `unnestSubqueriesInPlan` and the EXISTS→ANY conversion, must come first (2.8).
 
-**Done in part**, so that no sublink reads another column (the rest of P16-4 stays as described): `lowerOuterJoinSublinks` gives the sublinks in ON conditions of outer joins their Args; where it cannot (a pulled-up subquery, `ARRAY(SELECT)`, a row compared with a sublink, a reference to a
-query further out) the search declines and the written tree is used. Any other condition whose sublink still reads the row (`sublinkReadsRow`) is no clause of a searched join and is evaluated above the tree. `planFromItem` took
-`r2.b = ANY (ARRAY(SELECT ... r1.b))` for a condition on `r2` alone and moved it into the scan. What P16-4 gains: such conditions at their join (inner joins, and statements the search declines now), and scans that evaluate them.
+**Done**, with one deviation: the body is still planned with `OuterColumnRef`s. Replacing them earlier needs the pull-up decision before the body is planned, which the legacy conversion (P16-8) does not allow. Instead one function, `lowerSublink`, makes the references of a finished
+sublink its Args, for every kind (scalar, EXISTS, IN also of rows, `ARRAY(SELECT)`) and every node in the body (set operations, windows, lateral joins); §2.0 has its own correction. `lowerClauseSublinks` calls it in the search for each condition of WHERE and of inner and outer ON clauses
+before the conditions are placed, also with pulled-up subqueries and references to a query further out. Such a condition is then evaluated at its join, or in the scan if it reads one relation. Two kinds wait: a WHERE condition that
+`unnestSubqueriesInPlan` still makes a join of, and one on a single relation that is placed already as it is. If a sublink cannot be lowered (it reads a correlated CTE of an outer query, or a row of UPDATE's SET list), WHERE is evaluated above the tree and an ON clause of an outer join makes the search decline.
+Found on the way: a correlated CTE read from a nested sublink took its outer columns from the wrong level (`plannedCTE.declLevel`).
 
 Trial: counting the references at the delay tests corrected the WHERE cases. Declining the search when the ON of an outer join has such a sublink corrected the first
 query. Counting them *without* lowering makes things worse (11 and 14 `out of range` errors per run), so the two belong into one commit.
