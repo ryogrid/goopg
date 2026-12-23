@@ -231,6 +231,7 @@ func (c *partitionChecker) checkDatabase() error {
 // was done about it.
 var catalogStates = map[string][2]string{
 	"renamed":  {"the catalog has old names for columns that were renamed in its parent", "wrote the names of renamed columns"},
+	"index":    {"PostgreSQL would not find all of its rows through an index", "built its indexes anew"},
 	"children": {"PostgreSQL does not see the rows of its child tables", "noted for PostgreSQL that it has child tables"},
 }
 

@@ -363,6 +363,18 @@ see in PostgreSQL whether any is left (no row should come back):
 SELECT DISTINCT inhparent::regclass FROM pg_inherits JOIN pg_class ON oid = inhparent WHERE NOT relhassubclass;
 ```
 
+**Catalog rows that PostgreSQL does not find.** In each data directory that an older
+version made, some indexes of the system catalogs do not lead to all rows: `pg_depend` in
+every database, and with some hundred tables also `pg_constraint`, `pg_class` and others.
+goopg reads the catalogs without these indexes. PostgreSQL uses them: it may, for example,
+leave an index on a column that it drops. `goopg check-partitions -D <data-directory>
+--convert` names the catalogs concerned (`built its indexes anew`) and repairs them. In
+PostgreSQL, before anything else is changed, the same can be done for one database with
+
+```
+PGOPTIONS='-P' reindexdb --system -d <database>
+```
+
 **Tables that PostgreSQL does not find.** This affects directories in which the older
 goopg rolled back an `ALTER TABLE`, a `CREATE INDEX` or the like, and that PostgreSQL
 opened afterwards. The older version marked the old catalog rows as deleted at once,

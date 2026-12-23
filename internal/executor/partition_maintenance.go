@@ -23,6 +23,9 @@ func evalPartitionMaintenance(ctx *Context, name string, oid Datum) (Datum, erro
 	if !ok {
 		return NullDatum, partitionMaintenanceMissing(name)
 	}
+	if oid := uint32(oid.Int); oid < catalog.FirstUserOID && name != "goopg_partition_stray" {
+		return systemCatalogState(ctx, oid, name == "goopg_partition_convert")
+	}
 	tbl, ok := im.LookupTableByOID(uint32(oid.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if !ok {
 		return NullDatum, nil // a system catalog

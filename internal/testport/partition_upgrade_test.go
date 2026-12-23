@@ -142,7 +142,8 @@ UNION ALL SELECT count(*) FROM hh;`
 	out := checkPartitions(t, bin, dir, 1)
 	for _, want := range []string{oldOverlap[:strings.Index(oldOverlap, "\n")], "postgres: public.dt_d: 46 rows belong into other partitions\n",
 		"postgres: public.num_d: 5 rows belong into other partitions\n", "postgres: public.ic: the catalog has old names",
-		"postgres: public.dt: PostgreSQL does not see the rows of its child tables; --convert corrects it\n"} {
+		"postgres: public.dt: PostgreSQL does not see the rows of its child tables; --convert corrects it\n",
+		"other: pg_depend: PostgreSQL would not find all of its rows through an index; --convert corrects it\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in\n%s", want, out)
 		}
@@ -152,7 +153,8 @@ UNION ALL SELECT count(*) FROM hh;`
 	}
 	out = checkPartitions(t, bin, dir, 1, "--move", "--convert")
 	for _, want := range []string{oldOverlap[:strings.Index(oldOverlap, "\n")], "postgres: public.dt: moved 46 rows out of public.dt_d, converted\n", "other: public.\"Od d\": converted\n",
-		"postgres: public.h: converted\n", "postgres: public.dt: noted for PostgreSQL that it has child tables\n", "2 partitioned tables have problems"} {
+		"postgres: public.h: converted\n", "postgres: public.dt: noted for PostgreSQL that it has child tables\n",
+		"other: pg_depend: built its indexes anew\n", "2 partitioned tables have problems"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in\n%s", want, out)
 		}
@@ -197,6 +199,11 @@ FROM pg_class WHERE oid >= 16384 AND relname <> 'en' AND (relkind = 'p' OR oid I
 	}
 	if got := back.SafePSQL("postgres", "SELECT count(*) FROM pg_class c WHERE relkind IN ('I', 'p') AND NOT relhassubclass"); got != "0" {
 		t.Errorf("%s partitioned tables or indexes without relhassubclass", got)
+	}
+	for _, db := range []string{"postgres", "other"} {
+		if got := catalogIndexMisses(back, db); got != "" {
+			t.Errorf("%s: rows not found through their index: %s", db, got)
+		}
 	}
 }
 
