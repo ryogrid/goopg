@@ -833,6 +833,9 @@ type rangeBinding struct {
 	// returns and returnsOID are the composite type that a function in FROM returns.
 	returns    string
 	returnsOID uint32
+	// neverNull: no outer join of the statement can replace the row by NULLs. It is
+	// not set while the FROM clause itself is planned.
+	neverNull bool
 	// view marks the target of UPDATE or DELETE that is a view: it has no system
 	// columns, though table is its base table.
 	view bool
@@ -4646,6 +4649,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	// Inert until P5.9 — nothing reads `joinlist` yet.
 	items = reduced
 	rctx.reducedFrom = items
+	markNeverNull(rctx.bindings, items)
 	if len(cands) > 0 {
 		// A pulled derived item stood in the written list as a join-free
 		// Base, so the statement's own items are what an inner-only test
@@ -6818,7 +6822,82 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 	// the triviality pass needs every derived scope's boundary to bound
 	// column-consumption per scope (setrefs.c trivial_subqueryscan).
 	scope.recordDerivedSubtree(inner)
+	if !rv.GroupedJoinUnaliased {
+		inner = ownNullsOf(inner)
+	}
 	return inner, b, nil
+}
+
+// ownNullsOf sets OwnNulls on the select list of the derived table n where it can
+// matter.
+func ownNullsOf(n Node) Node {
+	switch x := n.(type) {
+	case *Project:
+		if !slices.ContainsFunc(x.Targets, func(e Expr) bool {
+			_, outer := e.(*OuterColumnRef)
+			_, col := e.(*ColumnRef)
+			return outer || col && hasOuterJoin(x.Child)
+		}) {
+			return n
+		}
+		c := *x
+		c.OwnNulls = true
+		return &c
+	case *SubqueryScan:
+		x.Child = ownNullsOf(x.Child)
+	case *Sort:
+		x.Child = ownNullsOf(x.Child)
+	case *Limit:
+		x.Child = ownNullsOf(x.Child)
+	}
+	return n
+}
+
+func hasOuterJoin(n Node) bool {
+	if j, ok := n.(*Join); ok && (j.Type == JoinTypeLeft || j.Type == JoinTypeRight || j.Type == JoinTypeFull) {
+		return true
+	}
+	return n != nil && slices.ContainsFunc(PlanChildren(n), hasOuterJoin)
+}
+
+// markNeverNull tells the relations that no outer join of items can replace by
+// NULLs.
+func markNeverNull(bindings []rangeBinding, items []parser.FromExpr) {
+	nullable := map[string]bool{} // has the relations of items only
+	add := func(names []string, is bool) {
+		for _, n := range names {
+			n = strings.ToLower(n)
+			nullable[n] = nullable[n] || is
+		}
+	}
+	var walk func(item parser.FromExpr)
+	walk = func(item parser.FromExpr) {
+		left := rangeVarNames(item.Base)
+		add(left, false)
+		if inner, ok := item.Base.GroupedJoin(); ok {
+			walk(inner)
+		}
+		for _, j := range item.Joins {
+			right := rangeVarNames(j.Right)
+			add(right, j.Type != parser.JoinInner && j.Type != parser.JoinCross && j.Type != parser.JoinRight)
+			add(left, j.Type == parser.JoinRight || j.Type == parser.JoinFull)
+			if inner, ok := j.Right.GroupedJoin(); ok {
+				walk(inner)
+			}
+			left = append(slices.Clip(left), right...)
+		}
+	}
+	for _, item := range items {
+		walk(item)
+	}
+	for i := range bindings {
+		name := bindings[i].alias
+		if name == "" && bindings[i].table != nil {
+			name = bindings[i].table.Name
+		}
+		is, known := nullable[strings.ToLower(name)]
+		bindings[i].neverNull = known && !is
+	}
 }
 
 // projectWithSchema is p, or a copy of it, with the names and sources of
@@ -20867,12 +20946,16 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 				notNull = i + 1
 			}
 		}
+		if b.neverNull {
+			notNull = -1
+		}
 		row := &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}
 		row.RowTypeOID, row.RowTypeName = b.rowTypeOf()
 		return row, true, nil
 	}
 	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
-		row := &RowExpr{pos: x.Pos()}
+		// The alias of a join is a row of its columns, no relation's (flatten_join_alias_vars).
+		row := &RowExpr{pos: x.Pos(), NotNullElem: -1}
 		for i, c := range u.table.Columns {
 			row.Elems = append(row.Elems, shiftMergedColumn(u.cols[i], at, level))
 			row.Types = append(row.Types, c.Type)
