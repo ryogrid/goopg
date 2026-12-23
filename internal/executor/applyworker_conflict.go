@@ -63,7 +63,9 @@ func sortIndexesByOID(idxs []*catalog.Index) {
 func applyFindConflicts(ctx *Context, rel storage.RelFileNode, tbl *catalog.Table, cols []catalog.Column, row Row, skip *storage.ItemPointer) ([]applyConflict, error) {
 	var out []applyConflict
 	for _, idx := range applyConflictIndexes(ctx, tbl) {
-		if !indexPredicateAdmits(ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(ctx, idx, tbl, cols, row); err != nil {
+			return nil, err
+		} else if !ok {
 			continue
 		}
 		key := make(Row, len(cols))

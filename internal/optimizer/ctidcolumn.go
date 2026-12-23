@@ -62,32 +62,32 @@ func statementCtidNeed(s *parser.SelectStmt, pulled bool) *ctidNeed {
 		return nil
 	}
 	n := &ctidNeed{}
-	collectCtidRefs(reflect.ValueOf(s), n, 0)
+	collectCtidRefs(reflect.ValueOf(s), "ctid", n, 0)
 	if !n.all && len(n.quals) == 0 {
 		return nil
 	}
 	return n
 }
 
-// collectCtidRefs records every `ctid` reference reachable from v — the
+// collectCtidRefs records every reference to the system column col reachable from v — the
 // statement's own clauses, its sublinks (a correlated `t.ctid` inside one
 // names this level's t) and its FROM subqueries. A subquery's own reference
 // over-states the need, which costs only a wrapped scan.
-func collectCtidRefs(v reflect.Value, n *ctidNeed, depth int) {
+func collectCtidRefs(v reflect.Value, col string, n *ctidNeed, depth int) {
 	if depth > 128 || !v.IsValid() {
 		return
 	}
 	switch v.Kind() {
 	case reflect.Interface:
 		if !v.IsNil() {
-			collectCtidRefs(v.Elem(), n, depth+1)
+			collectCtidRefs(v.Elem(), col, n, depth+1)
 		}
 	case reflect.Ptr:
 		if v.IsNil() || !v.CanInterface() {
 			return
 		}
 		if cr, ok := v.Interface().(*parser.ColumnRef); ok {
-			if strings.EqualFold(cr.Column, "ctid") {
+			if strings.EqualFold(cr.Column, col) {
 				if cr.Table == "" {
 					n.all = true
 				} else {
@@ -99,21 +99,21 @@ func collectCtidRefs(v reflect.Value, n *ctidNeed, depth int) {
 			}
 			return
 		}
-		collectCtidRefs(v.Elem(), n, depth+1)
+		collectCtidRefs(v.Elem(), col, n, depth+1)
 	case reflect.Struct:
 		for i := 0; i < v.NumField(); i++ {
 			if f := v.Field(i); f.CanInterface() {
-				collectCtidRefs(f, n, depth+1)
+				collectCtidRefs(f, col, n, depth+1)
 			}
 		}
 	case reflect.Slice, reflect.Array:
 		for i := 0; i < v.Len(); i++ {
-			collectCtidRefs(v.Index(i), n, depth+1)
+			collectCtidRefs(v.Index(i), col, n, depth+1)
 		}
 	case reflect.Map:
 		iter := v.MapRange()
 		for iter.Next() {
-			collectCtidRefs(iter.Value(), n, depth+1)
+			collectCtidRefs(iter.Value(), col, n, depth+1)
 		}
 	}
 }
@@ -177,10 +177,10 @@ func wrapWithCtid(child Node, sourceIdx int16, pos int) Node {
 	return &Project{pos: pos, Child: child, Targets: targets, schema: out}
 }
 
-// bindingHasCtid reports a binding that names a relation, the only range
-// entry with a ctid.
-func bindingHasCtid(b rangeBinding) bool {
-	return b.table != nil && b.table.OID != 0 && b.table.View == nil && !b.cteRef
+// bindingIsRelation reports a binding that names a relation, the only range
+// entry with system columns.
+func bindingIsRelation(b rangeBinding) bool {
+	return catalog.HasSystemColumns(b.table) && !b.cteRef && !b.view
 }
 
 // resolveCtidForBinding is a `ctid` reference to binding b: its ctid column
@@ -205,11 +205,56 @@ func (s *rtableScope) foreignCtidWants(alias, name string) bool {
 		return false
 	}
 	n := &ctidNeed{}
-	collectCtidRefs(reflect.ValueOf(s.ctidStmt), n, 0)
+	collectCtidRefs(reflect.ValueOf(s.ctidStmt), "ctid", n, 0)
 	if alias == "" {
 		alias = name
 	}
 	return n.wants(alias)
+}
+
+// tableoidWants reports whether the statement reads tableoid of a table with
+// this alias or name.
+func (s *rtableScope) tableoidWants(alias, name string) bool {
+	if s == nil || s.ctidStmt == nil {
+		return false
+	}
+	if s.tableoidStmt != s.ctidStmt {
+		s.tableoidStmt, s.tableoid = s.ctidStmt, &ctidNeed{}
+		collectCtidRefs(reflect.ValueOf(s.ctidStmt), "tableoid", s.tableoid, 0)
+	}
+	if alias == "" {
+		alias = name
+	}
+	return s.tableoid.wants(alias)
+}
+
+// addTableoidColumn makes tableoid a column of a scan on the nullable side of an
+// outer join: only so is it NULL in a row that the join did not find. Elsewhere
+// it is a constant (resolveTableoidForBinding).
+func addTableoidColumn(n Node, b *rangeBinding, sourceIdx int16, pos int) Node {
+	oid := b.table.OID
+	if b.singleLeafOID != 0 {
+		oid = b.singleLeafOID
+	}
+	b.tableOidColIdx = len(n.Output())
+	if fs, ok := n.(*ForeignScan); ok {
+		// The wrapper knows the column, so that a join of the scan can still be
+		// done by the remote server.
+		fs.addTableoidColumn(sourceIdx)
+		return fs
+	}
+	return wrapWithTableoid(n, oid, sourceIdx, pos)
+}
+
+// takeNullable tells whether the FROM item planned now is on the nullable side
+// of an outer join. What is planned inside it is not.
+func (s *rtableScope) takeNullable() bool {
+	if s == nil {
+		return false
+	}
+	n := s.nullable
+	s.nullable = false
+	return n
 }
 
 // setCtidStmt makes s the statement foreignCtidWants reads, until the returned

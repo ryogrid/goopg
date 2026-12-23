@@ -18,10 +18,8 @@ import (
 // conjuncts are the join-residual conjuncts partitionConjunctsForJoinPlanning
 // left for the search; the derived restriction for binding b is appended to
 // locals.byBinding[b] (binding coordinates, localized later with the leaf's
-// other quals). Only real FROM bindings (< nReal) receive one: the conjuncts
-// the partition sees already exclude every nullable-side relation (the seam
-// holds those above the prefix), which is PG's join_clause_is_movable_to for
-// this flat inner pool.
+// other quals). Only real FROM bindings (< nReal) receive one, and none that
+// immovable names for the clause.
 //
 // The returned map is PG's selectivity compensation: `consider_new_or_clause`
 // divides the ORIGINAL join clause's cached norm_selec by the derived
@@ -30,7 +28,7 @@ import (
 // relations divides once per relation, as PG's sequential updates of the one
 // cached value do. joinClauseSelectivityExt applies it.
 func extractRestrictionOrClauses(conjuncts []Expr, spans []leafSpan, bindings []rangeBinding, scans []Node,
-	locals *relationLocalFilters, cat catalog.Catalog) map[Expr]float64 {
+	immovable func(c Expr, relids RelSet) RelSet, locals *relationLocalFilters, cat catalog.Catalog) map[Expr]float64 {
 	var divisors map[Expr]float64
 	for _, c := range conjuncts {
 		bin, ok := c.(*BinaryOp)
@@ -41,8 +39,9 @@ func extractRestrictionOrClauses(conjuncts []Expr, spans []leafSpan, bindings []
 		if !attributable || relLevel(rs) < 2 {
 			continue
 		}
+		movable := rs &^ immovable(c, rs)
 		for b := range bindings {
-			if b >= len(scans) || scans[b] == nil || !relsOverlap(rs, RelSet(1)<<uint(b)) {
+			if b >= len(scans) || scans[b] == nil || !relsOverlap(movable, RelSet(1)<<uint(b)) {
 				continue
 			}
 			or := extractOrClauseFor(c, b, spans, cat)
@@ -69,6 +68,36 @@ func extractRestrictionOrClauses(conjuncts []Expr, spans []leafSpan, bindings []
 		}
 	}
 	return divisors
+}
+
+// immovableRels is join_clause_is_movable_to (restrictinfo.c): the relations of
+// a join clause that must not be filtered with a part of it. For the condition
+// of an outer or an anti join these are its preserved side, whose rows stay
+// without a match, and what an outer join below it has made NULL. (Conditions
+// from above an outer join that read its nullable side are not in the pool.)
+func immovableRels(links []outerChainLink, sjis []*SpecialJoinInfo) func(Expr, RelSet) RelSet {
+	of := map[Expr]RelSet{}
+	for i, lk := range links {
+		rels := lk.preserved
+		for j, m := range links {
+			if i != j && relsSubset(m.preserved|m.nullable, lk.nullable) {
+				rels |= m.nullable
+			}
+		}
+		for _, c := range splitAnd(lk.pred) {
+			of[c] = rels
+		}
+	}
+	return func(c Expr, relids RelSet) RelSet {
+		rels := of[c]
+		for _, sj := range sjis {
+			// Only its own condition reads the right side of an anti join.
+			if sj != nil && sj.Jointype == parser.JoinAnti && relsOverlap(relids, sj.SynRighthand) {
+				rels |= sj.SynLefthand
+			}
+		}
+		return rels
+	}
 }
 
 // extractOrClauseFor is PG's extract_or_clause: from every arm of the OR,

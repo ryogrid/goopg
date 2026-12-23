@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -36,6 +37,7 @@ type catalogLock struct {
 	rw       *sync.RWMutex
 	captures func() []undoCapture
 	record   func(undo func())
+	version  *atomic.Uint64 // see InMemory.Version; nil for other stores
 
 	// pending belongs to the critical section the handle is in; rw guards it.
 	pending []undoCapture
@@ -59,6 +61,7 @@ func (l *catalogLock) Lock() {
 }
 
 func (l *catalogLock) Unlock() {
+	l.changed()
 	if l.record == nil {
 		l.rw.Unlock()
 		return
@@ -78,10 +81,17 @@ func (l *catalogLock) Unlock() {
 	l.record(func() {
 		rw.Lock()
 		defer rw.Unlock()
+		defer l.changed()
 		for _, u := range slices.Backward(undos) {
 			u()
 		}
 	})
+}
+
+func (l *catalogLock) changed() {
+	if l.version != nil {
+		l.version.Add(1)
+	}
 }
 
 // note adds a capture to the critical section the caller is in.
@@ -95,7 +105,7 @@ func (l *catalogLock) note(c undoCapture) {
 // record as undo functions.
 func (c *InMemory) WithUndo(record func(undo func())) *InMemory {
 	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}}
-	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record}
+	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record, version: &c.inMemoryState.version}
 	return v
 }
 

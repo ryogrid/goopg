@@ -318,6 +318,22 @@ func TestExplainUncorrelatedArraySublinkIsInitPlan(t *testing.T) {
 	}
 }
 
+// TestExplainSublinkOfAggregate: the sublinks in the arguments and the FILTER of
+// an aggregate hang off its node, each once.
+func TestExplainSublinkOfAggregate(t *testing.T) {
+	ctx, cleanup := newMemoizeFixture(t)
+	defer cleanup()
+
+	for _, verbose := range []string{"", ", VERBOSE"} {
+		out := strings.Join(runExplainRows(t, ctx, "EXPLAIN (COSTS OFF"+verbose+") SELECT sum(k) FILTER (WHERE k IN (SELECT id FROM mi)), (SELECT max(mo.pad) FROM mi) FROM mo"), "\n")
+		for _, w := range []string{"  SubPlan 1\n", "  SubPlan 2\n"} {
+			if strings.Count(out, w) != 1 {
+				t.Errorf("not one %q:\n%s", w, out)
+			}
+		}
+	}
+}
+
 // TestExplainAnalyzeBitmapIndexRecheckRemoved pins M0122-0021 residual 14: a
 // lossy bitmap page is walked whole and every tuple rechecked against the
 // original index qual; the ones the recheck rejects are PG's nfiltered2 on the

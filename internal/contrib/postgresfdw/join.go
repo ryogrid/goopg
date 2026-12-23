@@ -4,10 +4,10 @@ import (
 	"math"
 	"slices"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Port of the parts of postgres_fdw.c that push joins down.
@@ -224,7 +224,7 @@ func (p *relPrivate) targetVars(c *optimizer.FdwRelContext, cols []int, base boo
 		if reason != "" {
 			return nil, false
 		}
-		if v, ok := n.(*rexpr.Var); !ok || v.AttNo < 0 && v.AttNo != ctidAttNo {
+		if v, ok := n.(*rexpr.Var); !ok || v.AttNo < 0 && v.AttNo != ctidAttNo && v.AttNo != tableOidAttNo {
 			return nil, false
 		}
 		out = append(out, n)

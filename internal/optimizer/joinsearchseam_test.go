@@ -381,7 +381,7 @@ func TestSearchedTreeIsOpaqueToTheLegacyRewrites(t *testing.T) {
 		searched := build()
 		c := rfjEq(names, 0, 1)
 		f := &Filter{Child: searched, Predicate: c}
-		out := pushPredicatesIntoCrossJoins(f)
+		out := pushPredicatesIntoCrossJoins(f, nil)
 		if out != Node(f) || f.Predicate != c {
 			t.Fatal("the pass rehomed a conjunct onto a searched join")
 		}

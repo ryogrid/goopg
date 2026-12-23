@@ -211,6 +211,10 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 		return
 	}
 	defer release()
+	if rewriteInProgress(l.Cat, tbl, rel) {
+		log.Info("autovacuum: skipping vacuum, relation locked", "table", key)
+		return
+	}
 	log.Info("autovacuum: running vacuum", "table", key, "wraparound", wrap)
 	nextXID := storage.TransactionID(0)
 	if l.TxnMgr != nil {
@@ -276,6 +280,12 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 		"skipped_frozen", stats.SkippedAllFrozen, "frozen", stats.Frozen)
 }
 
+// rewriteInProgress reports, once the gate of tbl's file rel is held, that a
+// transaction may be giving the table a new file, or has done so.
+func rewriteInProgress(cat catalog.Catalog, tbl *catalog.Table, rel storage.RelFileNode) bool {
+	return cat.RelFileNode(tbl) != rel || executor.RelationLockedExclusively(rel.DBOid, tbl.OID)
+}
+
 // runAnalyze executes one autoanalyze pass using the executor-grade sampled
 // analyzer so planner-grade column statistics are produced (parity bundle F5).
 // The catalog sidecar TableStats is what the planner reads; pg_statistic heap
@@ -284,6 +294,20 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 func (l *Launcher) runAnalyze(log *slog.Logger, tbl *catalog.Table,
 	key string, now time.Time) {
 
+	if tbl.ForeignDroppedColumn {
+		return // it cannot read the rows
+	}
+	rel := l.Cat.RelFileNode(tbl)
+	release, ok := vacuum.TryLockRelationForVacuum(rel)
+	if !ok {
+		log.Info("autovacuum: skipping analyze, relation busy", "table", key)
+		return
+	}
+	defer release()
+	if rewriteInProgress(l.Cat, tbl, rel) {
+		log.Info("autovacuum: skipping analyze, relation locked", "table", key)
+		return
+	}
 	log.Info("autovacuum: running analyze", "table", key)
 	ts, err := executor.AnalyzeRelationSampled(l.Pool, l.TxnMgr, l.Cat, tbl)
 	if err != nil {

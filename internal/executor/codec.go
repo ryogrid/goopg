@@ -1100,6 +1100,9 @@ func encodeValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]byte, e
 		// pg_node_tree is varlena-text; PG only reads it conditionally
 		// (e.g. relpartbound when relispartition=true). Empty varlena.
 		s := d.StringValue()
+		if long := nodeTreeDatum(s); long.Kind == KindBytes {
+			return long.BytesValue(), nil
+		}
 		return varlenaTextBytes(s), nil
 	case "pg_ndistinct", "pg_dependencies", "pg_mcv_list", "_pg_statistic":
 		// B-05a: extended-statistics varlena blobs (pg_statistic_ext_data

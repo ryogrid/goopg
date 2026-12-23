@@ -81,7 +81,8 @@ package optimizer
 //   - an outer link inside ANOTHER outer link's nullable side. C-04c admitted
 //     this shape, measured it, and put the decline back: `(a LEFT JOIN b)
 //     RIGHT JOIN c` returned rows PG does not, because
-//     `buildJoinRelRestrictList` re-applies the LOWER link's own `ON` clause at
+//     `buildJoinRelRestrictList` re-applied (until P16-5; the shape has not
+//     been tried again since) the LOWER link's own `ON` clause at
 //     the upper join as an outer-join filter clause — its relids are a subset
 //     of the upper SJI's nullable hand, and goopg re-scans one flat clause list
 //     per pair where upstream removes an applied clause from the per-rel
@@ -611,7 +612,13 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// partition would evaluate the sublink a second time beside the
 	// join. On the legacy pipeline `predConjuncts` is exactly
 	// `splitAnd(pred)`.
-	predConjuncts := splitAndExcludingPulled(pred, ctx.jtPullup)
+	predConjuncts := lowerClauseSublinks(splitAndExcludingPulled(pred, ctx.jtPullup), true, scans, spans, ctx)
+	for i := range onQuals {
+		onQuals[i].pred = combineAnd(lowerClauseSublinks(splitAnd(onQuals[i].pred), false, scans, spans, ctx))
+	}
+	for i := range outerLinks {
+		outerLinks[i].pred = combineAnd(lowerClauseSublinks(splitAnd(outerLinks[i].pred), false, scans, spans, ctx))
+	}
 	var conjuncts, heldAbovePrefix []Expr
 	switch {
 	case len(outerLinks) == 0:
@@ -622,7 +629,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			nullable |= lk.nullable
 		}
 		for _, c := range predConjuncts {
-			rs, attributable := relidsOfExpr(c, spans)
+			rs, attributable := relidsWithSublinks(c, spans)
 			// Unattributable is DELAYED, not distributed: a conjunct whose
 			// relids the seam cannot see exactly is one it cannot prove does
 			// not reach a nullable side. Holding it above is always correct
@@ -660,7 +667,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	for _, q := range onQuals {
 		for _, c := range splitAnd(q.pred) {
 			if q.belowNullable != 0 {
-				rs, attributable := relidsOfExpr(c, spans)
+				rs, attributable := relidsWithSublinks(c, spans)
 				if !attributable || relsOverlap(rs, q.belowNullable) {
 					traceSeamDecline("inner-on-qual-above-outer", nrels, nprefix)
 					return node, pred, false
@@ -772,7 +779,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 					// The search performs the link where its minimum hands meet,
 					// which may be below the join of its whole sides.
 					sj := outerLinkSJInfo(lk, ctx.joinInfoList)
-					if !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
+					if sublinkReadsRow(c) || !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
 						traceSeamDecline("outer-on-qual-hand", nrels, nprefix)
 						return node, pred, false
 					}
@@ -888,7 +895,18 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			traceSeamDecline("pullup-classify", nrels, len(scans))
 			return node, pred, false
 		}
-		conjuncts = append(conjuncts, pu.outerQuals...)
+		// check_outerjoin_delay holds for them as for the WHERE conjuncts.
+		var nullable RelSet
+		for _, lk := range outerLinks {
+			nullable |= lk.nullable
+		}
+		for _, c := range pu.outerQuals {
+			if rs, ok := relidsWithSublinks(c, spans); !ok || relsOverlap(rs, nullable) {
+				heldAbovePrefix = append(heldAbovePrefix, c)
+			} else {
+				conjuncts = append(conjuncts, c)
+			}
+		}
 	}
 	// M0146-0127: a semijoin's equalities are equivalence-class members in
 	// PG (distribute_qual_to_rels: no nullable side, so maybe_equivalence),
@@ -900,14 +918,11 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	}
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, conjuncts[semiTail:], spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
-	// M0146-0012a slice A: a correlated scalar sublink whose outer
-	// references name another relation makes its clause a join clause.
-	preLowerSpanningScalarSublinks(conjuncts, spans, ctx)
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, ctx.scalarSublinkBody)
 	// M0146-0005 slice 4: PG's extract_restriction_or_clauses — redundant
 	// base restrictions derived from join OR clauses, before the leaves are
 	// sized below (orclauses.go).
-	orClauseSelDivisor := extractRestrictionOrClauses(searchConjuncts, spans, ctx.bindings[:nReal], scans[:nReal], &locals, cat)
+	orClauseSelDivisor := extractRestrictionOrClauses(searchConjuncts, spans, ctx.bindings[:nReal], scans[:nReal], immovableRels(outerLinks, ctx.joinInfoList), &locals, cat)
 	// M0142-0008a-3i-plumbing-c2 (design doc §36, gaps 2-3): `leaves`/
 	// `relInfos`/the bindings handed to the search all grow from `nprefix` to
 	// `nprefix+len(semiAnti)` — one extra slot per synthetic Semi/Anti RHS
@@ -1744,6 +1759,11 @@ func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, 
 				// so it cannot say the residual would be a safe place.
 				return false
 			}
+			if rs == 0 {
+				// It names no relation, so it would become a gate above the
+				// outer join and remove the preserved rows too.
+				return false
+			}
 			if !relsOverlap(rs, nullable) {
 				continue
 			}
@@ -1756,6 +1776,24 @@ func innerOnQualsBelowNullableOK(onQuals []chainOnQual, links []outerChainLink, 
 		}
 	}
 	return true
+}
+
+// relidsWithSublinks is relidsOfExpr with the relations that sublinks in e read
+// as outer references: pull_varnos counts them, since they are arguments of the
+// SubPlan. A condition may not go below an outer join that makes them NULL.
+func relidsWithSublinks(e Expr, spans []leafSpan) (RelSet, bool) {
+	rs, ok := relidsOfExpr(e, spans)
+	if !ok {
+		return 0, false
+	}
+	walkExprTreeDeep(e, 0, func(x Expr, depth int) {
+		if o, isOuter := x.(*OuterColumnRef); isOuter && depth > 0 && o.Level == depth {
+			r, good := relidsOfExpr(&ColumnRef{Index: o.Index}, spans)
+			ok = ok && good
+			rs |= r
+		}
+	})
+	return rs, ok
 }
 
 // searchConsumes reports whether the join search placed `c` somewhere in the
@@ -2724,8 +2762,7 @@ type outerChainLink struct {
 // semiAntiChainLink is the SEMI/ANTI analogue of outerChainLink, kept as its
 // own type rather than a `jointype`-discriminated arm of outerChainLink
 // (M0142-0008a-3i-plumbing, design doc §15 item 2): SEMI/ANTI never
-// null-extends in either direction (`reresolveJoinByName`'s own doc comment —
-// "emit Outer (=Left) only at runtime"), so `outerChainLink`'s
+// null-extends in either direction (they emit the outer row only), so `outerChainLink`'s
 // preserved/nullable fields, and every consumer built on that NULL-extension
 // contract (`outerOnQualsOK`, `deriveOuterLinkConstants`), do not apply and
 // must not be reused by encoding one side as "nullable" purely to satisfy

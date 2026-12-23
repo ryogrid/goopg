@@ -95,6 +95,7 @@ func fetchHeapRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Ro
 	if err != nil {
 		return nil, err
 	}
+	applyEnumColumns(row, ctx.enumColumns(tbl.Columns))
 	return cloneRowOwned(row), nil
 }
 
@@ -330,6 +331,12 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 	if !ok {
 		return nil, false, nil
 	}
+	if x.TableoidColumn {
+		// The copy has the table's columns only.
+		n := len(x.Table.Columns)
+		row = append(row, nullRow(max(0, n+1-len(row)))...)
+		row[n] = Datum{Kind: KindInt, Int: int64(x.Table.OID)}
+	}
 	if err := computeVirtual(r.ctx, x.Virtual, row); err != nil {
 		return nil, false, err
 	}
@@ -397,11 +404,7 @@ func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
 	case hasLeft && keepLeft:
 		return concatRows(left, nullRow(len(x.Right.Output()))), true, nil
 	case hasRight && keepRight:
-		merged := concatRows(nullRow(len(x.Left.Output())), right)
-		for i, l := range x.UsingLeftCols {
-			merged[l] = merged[x.UsingRightCols[i]]
-		}
-		return merged, true, nil
+		return concatRows(nullRow(len(x.Left.Output())), right), true, nil
 	}
 	return nil, false, nil
 }

@@ -242,7 +242,7 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 	scan := &proto
 	scan.PlanCost, scan.searchedTree, scan.InitPlanCharge = PlanCost{}, searchedTree{}, InitPlanCharge{}
 	scan.Alias, scan.RTIndex, scan.RTID, scan.RowMark = "", 0, 0, 0
-	scan.CtidColumn, scan.NeedCtid, scan.need = false, false, nil
+	scan.CtidColumn, scan.NeedCtid, scan.TableoidColumn, scan.need = false, false, false, nil
 	scan.rowCopies, scan.recheck, scan.localJoin, scan.localCols = nil, nil, nil, nil
 	scan.LockParentOID, scan.InheritParentOID, scan.SkipIfVanished = 0, 0, false
 	scan.schema, scan.relCols, scan.Rels = nil, nil, nil
@@ -272,6 +272,8 @@ func newForeignJoinContext(env *FdwEnv, rel *RelOptInfo, j *FdwJoin) *FdwRelCont
 		stored := catalog.Column{Name: "ctid", Type: catalog.Type{Name: "tid"}}
 		if at < len(base.Table.Columns) {
 			stored = base.Table.Columns[at]
+		} else if base.TableoidColumn && at == len(base.schema)-1 {
+			stored = catalog.Column{Name: "tableoid", Type: catalog.Type{Name: "oid"}}
 		}
 		stored.Ordinal = i
 		c.columns = append(c.columns, col.coord)

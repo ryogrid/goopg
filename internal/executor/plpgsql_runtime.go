@@ -864,7 +864,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -880,7 +880,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	// started (changing CmdID mid-plan would make the outer UPDATE see CTE
 	// writes it must not see).
 	defer func() {
-		if ctx != nil {
+		if ctx != nil && ctx.cmdCounterExt == nil {
 			ctx.cmdCounter = child.cmdCounter
 		}
 	}()
@@ -892,7 +892,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// postquel_getnext calls CommandCounterIncrement for each
 			// command of a volatile function).
 			routineCommandCounterIncrement(child, r)
-			node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+			node, err := planNested(child, stmt)
 			if err != nil {
 				return Datum{}, wrapSQLFunctionContext(err, r.Name, si+1)
 			}
@@ -931,7 +931,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile function).
 		routineCommandCounterIncrement(child, r)
-		node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+		node, err := planNested(child, stmt)
 		if err != nil {
 			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1041,7 +1041,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		if i < len(r.ArgTypes) {
 			declared = normalizeCatalogType(r.ArgTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return nil, err
 		}
@@ -1051,7 +1051,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	// M0129-S8.3h: sync parent command counter after procedure body runs.
 	// Only cmdCounter is synced, NOT CmdID — see executeSQLRoutine.
 	defer func() {
-		if ctx != nil {
+		if ctx != nil && ctx.cmdCounterExt == nil {
 			ctx.cmdCounter = child.cmdCounter
 		}
 	}()
@@ -1063,7 +1063,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		// postquel_getnext calls CommandCounterIncrement for each
 		// command of a volatile procedure).
 		routineCommandCounterIncrement(child, r)
-		node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+		node, err := planNested(child, stmt)
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1145,7 +1145,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return nil, err
 		}
@@ -1155,7 +1155,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 	// Execute all statements except the last as side effects; collect rows from last.
 	for i, stmt := range stmts {
 		stmtNum := i + 1
-		node, err := optimizer.Plan(stmt, ctxPlanCatalog(child))
+		node, err := planNested(child, stmt)
 		if err != nil {
 			return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1364,7 +1364,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return nil, err
 		}
@@ -1686,7 +1686,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceArgument(ctx, arg, declared, pos, i)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -2254,7 +2254,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if perr != nil || len(stmts) == 0 {
 			return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(), Message: fmt.Sprintf("RETURN QUERY: %v", perr)}
 		}
-		plan, perr := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, perr := planNested(ctx, stmts[0])
 		if perr != nil {
 			return Datum{}, flowNone, perr
 		}
@@ -2348,7 +2348,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
 			return Datum{}, flowNone, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
 		}
-		plan, perr := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, perr := planNested(ctx, stmts[0])
 		if perr != nil {
 			return Datum{}, flowNone, perr
 		}
@@ -2473,7 +2473,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
 		}
-		plan, err := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, err := planNested(ctx, stmts[0])
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2571,7 +2571,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
 		}
-		plan, err := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, err := planNested(ctx, stmts[0])
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2921,7 +2921,7 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 	stmt := &parser.SelectStmt{
 		Targets: []parser.ResTarget{{Expr: e}},
 	}
-	plan, err := optimizer.Plan(stmt, ctxPlanCatalog(ctx))
+	plan, err := planNested(ctx, stmt)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -3013,7 +3013,7 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, error) {
 	if sq.Inner == nil {
 		return Datum{}, &ExecError{Code: "42601", Pos: sq.Pos(), Message: "empty subquery in PL/pgSQL expression"}
 	}
-	plan, err := optimizer.Plan(sq.Inner, ctxPlanCatalog(ctx))
+	plan, err := planNested(ctx, sq.Inner)
 	if err != nil {
 		return Datum{}, err
 	}
@@ -3087,6 +3087,25 @@ func expandRecordStar(e parser.Expr, frame *plpgsqlFrame) ([]optimizer.Expr, boo
 		out = append(out, &optimizer.ColumnRef{Index: idx, Name: n, Type: frame.types[idx]})
 	}
 	return out, true
+}
+
+// enumLiteral gives a string literal the type of the enum value on the other
+// side of an operator. Left as text it would be compared by its label.
+func (f *plpgsqlFrame) enumLiteral(e, other optimizer.Expr) optimizer.Expr {
+	lit, ok := e.(*optimizer.StringConst)
+	if !ok || f == nil || f.cat == nil {
+		return e
+	}
+	t := optimizer.ExprType(other)
+	if t.IsArray || t.Name == "" || t.Name == "text" || catalog.TypeNameToOID(t.Name) != catalog.OIDText {
+		return e
+	}
+	if im, ok := underlyingInMemory(f.cat); ok {
+		if _, ok := im.LookupEnum(t.Name); ok {
+			return &optimizer.CastExpr{Operand: lit, TargetType: t.Name}
+		}
+	}
+	return e
 }
 
 func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error) {
@@ -3273,6 +3292,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
+		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
 		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so
@@ -3447,6 +3467,13 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 			(isTimeTypeName(tn) && !timeOfDay) || isIntervalTypeName(tn) {
 			return evalCast(v, typ.Name, 0, ctx)
 		}
+		if et, ok := enumInputType(ctx, typ.Name); ok {
+			order, err := enumIn(ctx, et, v.StringValue(), 0)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewEnumDatum(order, v.StringValue()), nil
+		}
 	}
 	out, err := coerceDatumToType(v, typ, pos, subject)
 	if err == nil {
@@ -3467,6 +3494,20 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 		target += "[]"
 	}
 	return evalCast(asText, target, 0, ctx)
+}
+
+// coerceArgument is coerceDatumToType for argument i of a routine; an enum's
+// label becomes the enum value.
+func coerceArgument(ctx *Context, v Datum, typ catalog.Type, pos, i int) (Datum, error) {
+	v, err := coerceDatumToType(v, typ, pos, fmt.Sprintf("argument %d", i+1))
+	if err != nil || v.Kind != KindString || typ.IsArray {
+		return v, err
+	}
+	if et, ok := enumInputType(ctx, typ.Name); ok {
+		order, err := enumIn(ctx, et, v.StringValue(), pos)
+		return NewEnumDatum(order, v.StringValue()), err
+	}
+	return v, nil
 }
 
 func coerceDatumToType(v Datum, typ catalog.Type, pos int, subject string) (Datum, error) {
@@ -3693,6 +3734,9 @@ func isIntervalTypeName(name string) bool {
 // "_old_<colname>" / "_new_<colname>" so lowerPLpgSQLExpr can resolve
 // OLD.col / NEW.col references. M0096-0012.
 func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
+	enums := ctx.enumColumns(trig.Cols)
+	applyEnumColumns(trig.OldRow, enums)
+	applyEnumColumns(trig.NewRow, enums)
 	for i, col := range trig.Cols {
 		colKey := strings.ToLower(col.Name)
 		typ := normalizeCatalogType(col.Type)
@@ -3915,7 +3959,7 @@ func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int,
 	// can derive FOUND (PostgreSQL sets FOUND from the final query's row count).
 	rows := 0
 	for _, stmt := range stmts {
-		plan, err := optimizer.Plan(stmt, ctxPlanCatalog(ctx))
+		plan, err := planNested(ctx, stmt)
 		if err != nil {
 			return 0, err
 		}

@@ -90,7 +90,7 @@ func readSysBtreePageImage(ctx *Context, rel storage.RelFileNode, blk uint32) (s
 	img.level = le.Uint32(page[off+8 : off+12])
 	img.flags = le.Uint16(page[off+12 : off+14])
 	for i := uint16(1); i <= uint16(count); i++ {
-		raw, err := storage.PageGetItemRawNoCopy(page, i)
+		raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, i)
 		if err != nil {
 			return img, fmt.Errorf("read slot %d of blk %d: %w", i, blk, err)
 		}
@@ -192,17 +192,23 @@ func insertSysBtreeMultiLevel(ctx *Context, indexOID uint32, rel storage.RelFile
 	if err == nil || !errors.Is(err, storage.ErrNoSpaceInPage) {
 		return err
 	}
+	return splitSysBtreeLeafAndInsert(ctx, rel, leafBlk, path, level, indexTuple, cmp, meta.nkeyatts)
+}
+
+// splitSysBtreeLeafAndInsert splits the full leaf at leafBlk, reached by path,
+// around the new tuple.
+func splitSysBtreeLeafAndInsert(ctx *Context, rel storage.RelFileNode, leafBlk uint32, path []uint32, level uint32, indexTuple []byte, cmp keyCompareFn, nkeyatts uint16) error {
 	leaf, err := readSysBtreePageImage(ctx, rel, leafBlk)
 	if err != nil {
 		return err
 	}
 	merged, _ := mergeSortedSlice(leaf.items, indexTuple, cmp)
 	leaf.items = merged
-	rightBlk, sepTuple, err := splitSysBtreePage(ctx, rel, leafBlk, leaf, meta.nkeyatts)
+	rightBlk, sepTuple, err := splitSysBtreePage(ctx, rel, leafBlk, leaf, nkeyatts)
 	if err != nil {
 		return fmt.Errorf("split leaf blk %d: %w", leafBlk, err)
 	}
-	return insertSysBtreeDownlink(ctx, rel, path, leafBlk, rightBlk, sepTuple, meta.nkeyatts, level)
+	return insertSysBtreeDownlink(ctx, rel, path, leafBlk, rightBlk, sepTuple, nkeyatts, level)
 }
 
 // splitSysBtreePage writes img (already holding the new item) as the pair

@@ -33,6 +33,7 @@ package executor
 import (
 	"strings"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -48,6 +49,10 @@ type afterTriggerEvent struct {
 	// updCols is an UPDATE event's target column set
 	// (updateTargetColumns); nil when unknown or for other events.
 	updCols map[string]bool
+	// fk is the part of the event for foreign keys, and nil without one. noUser
+	// says that there are no triggers of the user, and no rows.
+	fk     *fkEvent
+	noUser bool
 }
 
 type stmtTriggerKey struct {
@@ -62,6 +67,10 @@ type afterTriggerQuery struct {
 	bsFired map[stmtTriggerKey]bool
 	// failed is for Context.StatementFailed.
 	failed bool
+	// firing is set while the events fire. riSnap is the snapshot that the
+	// foreign key queries share as long as nothing else runs between them.
+	firing bool
+	riSnap *transam.Snapshot
 }
 
 func stmtKey(tbl *catalog.Table, event string) stmtTriggerKey {
@@ -161,38 +170,71 @@ func queueAfterStatementTriggers(ctx *Context, tbl *catalog.Table, event string,
 // (ExecAR*Triggers). updCols is the UPDATE target column set (nil for
 // other events).
 func queueAfterRowTriggers(ctx *Context, tbl *catalog.Table, event string, oldRow, newRow Row, updCols map[string]bool) error {
-	if !tableHasTrigger(tbl, "after", event, true) {
+	return queueAfterRowEvent(ctx, tbl, event, oldRow, newRow, updCols, nil)
+}
+
+// queueAfterRowEvent is queueAfterRowTriggers with what the foreign keys do for
+// the row, if anything.
+func queueAfterRowEvent(ctx *Context, tbl *catalog.Table, event string, oldRow, newRow Row, updCols map[string]bool, fk *fkEvent) error {
+	noUser := !tableHasTrigger(tbl, "after", event, true)
+	if noUser && fk == nil {
 		return nil
 	}
+	ev := afterTriggerEvent{tbl: tbl, event: strings.ToLower(event), updCols: updCols, fk: fk, noUser: noUser}
 	q := ctx.afterTrigQuery
+	if !noUser && q != nil {
+		oldRow, newRow = cloneRow(oldRow), cloneRow(newRow)
+	}
+	if !noUser {
+		ev.oldRow, ev.newRow = oldRow, newRow
+	}
 	if q == nil {
-		_, _, err := fireTriggersCols(ctx, tbl, "after", event, oldRow, newRow, updCols)
-		return err
-	}
-	ev := afterTriggerEvent{tbl: tbl, event: strings.ToLower(event), updCols: updCols}
-	if oldRow != nil {
-		ev.oldRow = cloneRow(oldRow)
-	}
-	if newRow != nil {
-		ev.newRow = cloneRow(newRow)
+		return ev.fire(ctx)
 	}
 	q.events = append(q.events, ev)
 	return nil
+}
+
+// fire runs the triggers of a row event in the order of their names.
+func (ev *afterTriggerEvent) fire(ctx *Context) error {
+	user := func(first bool) error {
+		if ev.noUser {
+			return nil
+		}
+		if q := ctx.afterTrigQuery; q != nil {
+			q.riSnap = nil
+		}
+		_, _, err := fireTriggersNamed(ctx, ev.tbl, "after", ev.event, ev.oldRow, ev.newRow, ev.updCols, func(name string) bool {
+			return ev.fk == nil || (name < riTriggerName) == first
+		})
+		return err
+	}
+	if err := user(true); err != nil || ev.fk == nil {
+		return err
+	}
+	if err := ev.fk.run(ctx); err != nil {
+		return err
+	}
+	return user(false)
 }
 
 // fireAfterTriggerQuery fires q's queued events in queue order
 // (AfterTriggerEndQuery). q stays the current level while they run, so a
 // trigger body's own statements open levels of their own beneath it.
 func fireAfterTriggerQuery(ctx *Context, q *afterTriggerQuery) error {
+	q.firing = true
+	defer func() { q.firing, q.riSnap = false, nil }()
 	for i := 0; i < len(q.events); i++ {
 		ev := q.events[i]
+		q.events[i] = afterTriggerEvent{} // its rows are not needed again
 		if ev.stmt {
+			q.riSnap = nil
 			if err := fireStatementTriggersCols(ctx, ev.tbl, "after", ev.event, ev.updCols); err != nil {
 				return err
 			}
 			continue
 		}
-		if _, _, err := fireTriggersCols(ctx, ev.tbl, "after", ev.event, ev.oldRow, ev.newRow, ev.updCols); err != nil {
+		if err := ev.fire(ctx); err != nil {
 			return err
 		}
 	}

@@ -90,9 +90,9 @@ func TestReduceOuterJoinsRightDemotion(t *testing.T) {
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("RIGHT JOIN with strict WHERE on nullable (left) side: got %v, want JoinInner", got)
 	}
-	// After the flip, Base should be the original right side (b → preserved).
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	// The sides stay as written (keepWrittenSides).
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
 }
 
@@ -115,14 +115,13 @@ func TestReduceOuterJoinsRightNoDemotion(t *testing.T) {
 
 	reduceOuterJoins(from, where, nil)
 
-	// After S9.4 flip: RIGHT(A,B) → LEFT(B,A). B is preserved, A is nullable.
-	// B is constrained (b.x = 5) but that doesn't demote LEFT further.
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("RIGHT JOIN with strict WHERE on preserved side: got %v, want JoinLeft (after flip)", got)
+	// B is preserved and constrained (b.x = 5), which demotes nothing. The sides
+	// stay as written (keepWrittenSides).
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("RIGHT JOIN with strict WHERE on preserved side: got %v, want JoinRight", got)
 	}
-	// After the flip, Base should be B (the original right side → now preserved).
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
 }
 
@@ -175,15 +174,15 @@ func TestReduceOuterJoinsFullDemotionOneSide(t *testing.T) {
 
 	reduceOuterJoins(from, where, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("FULL JOIN with strict WHERE on right side only: got %v, want JoinLeft", got)
+	// With the sides as written (keepWrittenSides) that is a RIGHT JOIN b.
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("FULL JOIN with strict WHERE on right side only: got %v, want JoinRight", got)
 	}
-	// After FULL→RIGHT→LEFT flip: Base should be B, right should be A.
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("FULL→RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
-	if got := from[0].Joins[0].Right.Name; got != "a" {
-		t.Errorf("FULL→RIGHT→LEFT flip: expected Right 'a', got %q", got)
+	if got := from[0].Joins[0].Right.Name; got != "b" {
+		t.Errorf("expected Right 'b', got %q", got)
 	}
 }
 
@@ -956,9 +955,9 @@ func TestReduceOuterJoinsForcedNullWithOrNoDemotion(t *testing.T) {
 
 // ---- S9.4: RIGHT→LEFT flip tests ----
 
-func TestReduceOuterJoinsRightToLeftFlipFirstPosition(t *testing.T) {
-	// RIGHT JOIN at first position is flipped to LEFT.
-	// RIGHT(A,B) → LEFT(B,A): Base and Right are swapped.
+func TestReduceOuterJoinsRightKeepsWrittenSides(t *testing.T) {
+	// RIGHT JOIN at first position is examined as LEFT(B,A) and, if it is not
+	// reduced, gets its sides back: merged columns and later links refer to them.
 	from := []parser.FromExpr{{
 		Base: parser.RangeVar{Name: "a"},
 		Joins: []parser.JoinExpr{
@@ -968,14 +967,14 @@ func TestReduceOuterJoinsRightToLeftFlipFirstPosition(t *testing.T) {
 
 	reduceOuterJoins(from, nil, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("RIGHT JOIN first position: got %v, want JoinLeft (flipped)", got)
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("RIGHT JOIN first position: got %v, want JoinRight", got)
 	}
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
-	if got := from[0].Joins[0].Right.Name; got != "a" {
-		t.Errorf("RIGHT→LEFT flip: expected Right 'a', got %q", got)
+	if got := from[0].Joins[0].Right.Name; got != "b" {
+		t.Errorf("expected Right 'b', got %q", got)
 	}
 }
 
@@ -1109,11 +1108,12 @@ func TestReduceOuterJoinsFullRightFlipFirstPosition(t *testing.T) {
 
 	reduceOuterJoins(from, where, nil)
 
-	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
-		t.Errorf("FULL→RIGHT→LEFT flip: got %v, want JoinLeft", got)
+	// The sides as written (keepWrittenSides).
+	if got := from[0].Joins[0].Type; got != parser.JoinRight {
+		t.Errorf("FULL→RIGHT: got %v, want JoinRight", got)
 	}
-	if got := from[0].Base.Name; got != "b" {
-		t.Errorf("FULL→RIGHT→LEFT flip: expected Base 'b', got %q", got)
+	if got := from[0].Base.Name; got != "a" {
+		t.Errorf("expected Base 'a', got %q", got)
 	}
 }
 

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -128,6 +129,9 @@ type IndexExprKey struct {
 // over tbl, so restart can restore an expression index's keys instead of
 // dropping them. M0148-0001c3a8.
 func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error) {
+	if strings.HasPrefix(text, "({") {
+		return storedIndexKeys(text, tbl)
+	}
 	stmts, err := parser.Parse("SELECT " + text)
 	if err != nil {
 		return nil, err
@@ -141,16 +145,7 @@ func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error
 	}
 	out := make([]IndexExprKey, 0, len(sel.Targets))
 	for _, t := range sel.Targets {
-		e := t.Expr
-		k := IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
-		if tbl != nil {
-			if pe, err := optimizer.ResolveIndexPredicate(e, tbl); err == nil && pe != nil {
-				if rt, ok := optimizer.ExprResultType(pe); ok {
-					k.TypeName = rt.Name
-				}
-			}
-		}
-		out = append(out, k)
+		out = append(out, indexExprKeyOf(t.Expr, tbl))
 	}
 	return out, nil
 }

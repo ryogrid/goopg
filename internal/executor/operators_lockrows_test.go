@@ -608,7 +608,7 @@ func TestUpdateBlocksOnForeignTupleLock(t *testing.T) {
 
 	// The UPDATE must still be parked on session 1's XACT (the tuple tag
 	// only sequences waiters; "wait until the holder's txn ends" rides the
-	// persisted lock-only xmax via epqWait). Ending session 1's transaction
+	// persisted lock-only xmax via waitForRowHolder). Ending session 1's transaction
 	// is what unblocks it.
 	select {
 	case err := <-done:
@@ -798,7 +798,7 @@ func TestUpdateViaIndexScanBlocksOnForeignTupleLock(t *testing.T) {
 
 	// The UPDATE must still be parked on session 1's XACT (the tuple tag
 	// only sequences waiters; "wait until the holder's txn ends" rides the
-	// persisted lock-only xmax via epqWait). Ending session 1's transaction
+	// persisted lock-only xmax via waitForRowHolder). Ending session 1's transaction
 	// is what unblocks it.
 	select {
 	case err := <-done:
@@ -1120,12 +1120,13 @@ func TestForShareFormsLockOnlyMultiXact(t *testing.T) {
 }
 
 // TestForShareJoinsInProgressUpdaterFormsMultiXact pins the updater-bearing
-// MultiXact producer (M0118-0003): branch (a) of stampLockInner. A FOR SHARE
+// MultiXact producer (M0118-0003): branch (a) of stampLockInner. A FOR KEY SHARE
 // lock arriving on a row whose xmax is another transaction's in-progress no-key
 // UPDATE must combine BOTH holders into a single updater-bearing MultiXactId
 // (HEAP_XMAX_LOCK_ONLY clear, GetUpdateXid resolving to the updater) rather than
 // silently dropping the lock (the pre-M0118 skip). This is the twin of
-// TestForShareFormsLockOnlyMultiXact for the non-lock-only case.
+// TestForShareFormsLockOnlyMultiXact for the non-lock-only case. FOR SHARE itself
+// conflicts with the update and waits for it.
 func TestForShareJoinsInProgressUpdaterFormsMultiXact(t *testing.T) {
 	ctx, cat, cleanup := newStorageFixture(t)
 	defer cleanup()
@@ -1165,12 +1166,12 @@ func TestForShareJoinsInProgressUpdaterFormsMultiXact(t *testing.T) {
 	}
 	lm.ReleaseAll(1)
 
-	// Session B: FOR SHARE on id=1. Under READ COMMITTED sB still sees the old
+	// Session B: FOR KEY SHARE on id=1. Under READ COMMITTED sB still sees the old
 	// version (sA uncommitted) and locks it → branch (a) forms the multi.
 	sB := mkSession(2)
 	defer ctx.TxnMgr.Rollback(sB.Tx)
-	if _, err := runForUpdate(t, sB, "SELECT id FROM items WHERE id = 1 FOR SHARE"); err != nil {
-		t.Fatalf("session-B FOR SHARE: %v", err)
+	if _, err := runForUpdate(t, sB, "SELECT id FROM items WHERE id = 1 FOR KEY SHARE"); err != nil {
+		t.Fatalf("session-B FOR KEY SHARE: %v", err)
 	}
 
 	// The old version's xmax is now an updater-bearing MultiXactId: IS_MULTI set,
@@ -1179,7 +1180,7 @@ func TestForShareJoinsInProgressUpdaterFormsMultiXact(t *testing.T) {
 		return storage.IsHeapTupleXmaxMulti(h.Infomask) && !storage.IsHeapTupleLockOnly(h.Infomask)
 	})
 	if !storage.IsHeapTupleXmaxMulti(hdr.Infomask) {
-		t.Fatal("no tuple carries an updater-bearing MultiXactId xmax after FOR SHARE met an in-progress updater")
+		t.Fatal("no tuple carries an updater-bearing MultiXactId xmax after FOR KEY SHARE met an in-progress updater")
 	}
 	if storage.IsHeapTupleLockOnly(hdr.Infomask) {
 		t.Errorf("updater-bearing multi must NOT be lock-only (Infomask=%#x)", hdr.Infomask)
@@ -1198,7 +1199,7 @@ func TestForShareJoinsInProgressUpdaterFormsMultiXact(t *testing.T) {
 	if st, ok := byXid[sA.Tx.XID]; !ok || st != multixact.StatusNoKeyUpdate {
 		t.Errorf("updater sA (xid=%d) member missing/wrong status=%v members=%+v", sA.Tx.XID, st, members)
 	}
-	if st, ok := byXid[sB.Tx.XID]; !ok || st != multixact.StatusForShare {
+	if st, ok := byXid[sB.Tx.XID]; !ok || st != multixact.StatusForKeyShare {
 		t.Errorf("locker sB (xid=%d) member missing/wrong status=%v members=%+v", sB.Tx.XID, st, members)
 	}
 	if upd, has := multixact.GetUpdateXid(members); !has || upd != sA.Tx.XID {

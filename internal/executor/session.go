@@ -17,7 +17,7 @@ import (
 // DEFERRABLE INITIALLY DEFERRED constraints queue checks here instead of
 // enforcing immediately. M0096-0011.
 type DeferredFKCheck struct {
-	ChildTableName string
+	ChildOID uint32
 	FK             catalog.ForeignKey
 }
 
@@ -224,25 +224,6 @@ type DeferredRoutineDrop struct {
 	SavepointDepth int
 }
 
-// relPageSnapshot captures the full page contents of one relation before
-// a TRUNCATE so that ROLLBACK can restore them.
-type relPageSnapshot struct {
-	Rel   storage.RelFileNode
-	Pages [][]byte // one entry per block; each slice is BlockSize bytes
-}
-
-// TruncateUndoEntry records the before-image of one table (heap + indexes)
-// truncated inside an explicit transaction. Used by ROLLBACK to restore.
-type TruncateUndoEntry struct {
-	Heap    relPageSnapshot
-	Indexes []relPageSnapshot
-	// Depth is the savepoint depth the truncate or rewrite ran at
-	// (RecordTruncate sets it): ROLLBACK TO restores the entries at or above
-	// its level, ROLLBACK all of them, RELEASE moves them to the parent's.
-	// M0149-0105.
-	Depth int
-}
-
 // SeqRestoreEntry records the pre-restart sequence counter for rollback.
 type SeqRestoreEntry struct {
 	Name      string
@@ -274,7 +255,6 @@ type BasicSession struct {
 	tx                  transam.Transaction
 	snap                transam.Snapshot
 	pendingDDL          []DDLUndoEntry             // DDL creates pending rollback
-	pendingTruncates    []TruncateUndoEntry        // heap/index page snapshots for TRUNCATE rollback
 	pendingSeqRestores  []SeqRestoreEntry          // sequence counter restores for RESTART IDENTITY rollback
 	savepointDDLDrops   []DDLDropUndoEntry         // DROP TABLE inside savepoints, for ROLLBACK TO (M0097-0023)
 	savepointUndos      []savepointUndo            // undo for ROLLBACK TO and ROLLBACK, by savepoint depth (M0149-0006)
@@ -301,6 +281,7 @@ type BasicSession struct {
 	activeQueryTables   map[uint32]bool            // OIDs of tables currently in active DML (M0097-0023)
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
+	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
 	cmdCounter          CommandCounter             // per-transaction command counter (M0129-S8.3)
 	onCommitActions     []OnCommitAction           // ON COMMIT {DELETE ROWS|DROP} registrations (M0134-0072)
 	pendingAlterIndex   []AlterIndexUndoEntry      // ALTER TABLE ADD CONSTRAINT ... USING INDEX field mutations pending rollback (P0-E5/M0143-0008)
@@ -363,6 +344,7 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 	s.snap = snap.Clone()
 	s.inTx = true
 	s.cmdCounter.Reset() // M0129-S8.3: fresh command counter per transaction
+	s.comboCIDs.Reset()
 	// MyXactFlags is per transaction (StartTransaction clears it); the
 	// connection reuses its session across blocks.
 	s.accessedTempNamespace = false
@@ -372,6 +354,9 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 // so dispatch can seed a fresh Context with the correct prior-command state.
 // M0129-S8.3.
 func (s *BasicSession) CmdCounter() *CommandCounter { return &s.cmdCounter }
+
+// ComboCIDStore returns the combo command ids of the session's transaction.
+func (s *BasicSession) ComboCIDStore() *transam.ComboCIDStore { return &s.comboCIDs }
 
 // RelocateTransaction updates the session's cached transaction handle after the
 // transaction has been moved to a dedicated proc slot (PREPARE TRANSACTION
@@ -452,7 +437,6 @@ func (s *BasicSession) EndExplicitTransaction() {
 	s.snap = transam.Snapshot{}
 	s.inTx = false
 	s.pendingDDL = nil
-	s.pendingTruncates = nil
 	s.pendingSeqRestores = nil
 	s.pendingRelStats = nil // committed (or already restored by ROLLBACK)
 	s.savepointDDLDrops = nil
@@ -483,6 +467,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	// transaction reads live values again. M0118-0009 (stats_fetch_consistency).
 	s.statsSnapshot = nil
 	s.cmdCounter.Reset() // M0129-S8.3: reset command counter at transaction boundary
+	s.comboCIDs.Reset()
 }
 
 // ensureStatsSnapshot returns the session's per-transaction cumulative-stats
@@ -503,11 +488,10 @@ func (s *BasicSession) ClearStatsSnapshot() { s.statsSnapshot = nil }
 // AddDeferredFKCheck queues a FK constraint to be checked at COMMIT time.
 // M0096-0011.
 func (s *BasicSession) AddDeferredFKCheck(check DeferredFKCheck) {
-	// Deduplicate: if an identical (ChildTableName, FK.Columns, FK.RefTable)
+	// Deduplicate: if an identical
 	// check is already queued, skip — one full-table scan at COMMIT suffices.
 	for _, existing := range s.deferredFKChecks {
-		if existing.ChildTableName == check.ChildTableName &&
-			existing.FK.RefTable == check.FK.RefTable {
+		if existing.ChildOID == check.ChildOID && existing.FK.OID == check.FK.OID && existing.FK.Name == check.FK.Name {
 			return
 		}
 	}
@@ -912,9 +896,6 @@ func (s *BasicSession) releaseSubxactsFrom(idx int) {
 	for i := range s.cursorCloses {
 		s.cursorCloses[i].depth = min(s.cursorCloses[i].depth, depth)
 	}
-	for i := range s.pendingTruncates {
-		s.pendingTruncates[i].Depth = min(s.pendingTruncates[i].Depth, depth)
-	}
 	for i := range s.savepointDDLDrops {
 		s.savepointDDLDrops[i].SavepointDepth = min(s.savepointDDLDrops[i].SavepointDepth, depth)
 	}
@@ -1031,39 +1012,6 @@ func (s *BasicSession) TakePendingDropConstraintUndos() []DropConstraintUndoEntr
 	p := append([]DropConstraintUndoEntry(nil), s.pendingDropConstAlt...)
 	s.pendingDropConstAlt = nil
 	return p
-}
-
-// RecordTruncate saves the before-image of a table (heap + indexes) so
-// ROLLBACK can restore them. Must be called BEFORE the physical truncation.
-func (s *BasicSession) RecordTruncate(e TruncateUndoEntry) {
-	e.Depth = s.SavepointDepth()
-	s.pendingTruncates = append(s.pendingTruncates, e)
-}
-
-// TakePendingTruncatesToDepth returns, newest first, and forgets the
-// truncate undo entries recorded at savepoint depth >= depth (ROLLBACK TO).
-// M0149-0105.
-func (s *BasicSession) TakePendingTruncatesToDepth(depth int) []TruncateUndoEntry {
-	var keep, run []TruncateUndoEntry
-	for _, e := range s.pendingTruncates {
-		if e.Depth >= depth {
-			run = append(run, e)
-		} else {
-			keep = append(keep, e)
-		}
-	}
-	s.pendingTruncates = keep
-	for i, j := 0, len(run)-1; i < j; i, j = i+1, j-1 {
-		run[i], run[j] = run[j], run[i]
-	}
-	return run
-}
-
-// TakePendingTruncates returns and clears the queued truncate undo entries.
-func (s *BasicSession) TakePendingTruncates() []TruncateUndoEntry {
-	t := s.pendingTruncates
-	s.pendingTruncates = nil
-	return t
 }
 
 // RecordSeqRestore records a sequence's current counter for RESTART IDENTITY rollback.

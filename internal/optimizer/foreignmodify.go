@@ -361,6 +361,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		b.alias = ch.alias
 		b.star = ch.star
 	}
+	b.view = t.View != nil
 	b.blockOriginalName = ch.explicit
 	t.RTIndex = int(b.rtid)
 	t.Width = len(ctx.schema)

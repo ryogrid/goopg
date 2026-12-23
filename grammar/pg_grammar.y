@@ -2651,6 +2651,22 @@ a_expr:
 			{ $$ = quantifiedAny(yylex, $<p>2, $1, OpCode($2), nil, $5, $<p>5) }
 	| a_expr like_op ALL '(' expr_list ')'
 			{ $$ = quantifiedAll(yylex, $<p>2, $1, OpCode($2), $5, $<p>5) }
+	| a_expr like_op any_or_some select_with_parens
+			{
+				sub, _ := $4.(*SelectStmt)
+				if sub == nil {
+					sub = NewSelectStmt(0)
+				}
+				$$ = quantifiedAny(yylex, $<p>2, $1, OpCode($2), sub, nil, 0)
+			}
+	| a_expr like_op ALL select_with_parens
+			{
+				sub, _ := $4.(*SelectStmt)
+				if sub == nil {
+					sub = NewSelectStmt(0)
+				}
+				$$ = NewInExpr($<p>2, $1, false, OpCode($2), true, sub, nil)
+			}
 	| a_expr subq_op ANY '(' expr_list ')'
 			{
 				$$ = quantifiedOp(yylex, $<p>2, $1, $2, false, $5, $<p>5)

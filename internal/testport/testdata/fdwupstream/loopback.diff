@@ -1587,33 +1587,30 @@
     Relations: Aggregate on (public.ft1)
     Remote SQL: SELECT sum(("C 1" % 3)), sum(DISTINCT ("C 1" % 3) ORDER BY (("C 1" % 3)) ASC NULLS LAST) FILTER (WHERE (("C 1" % 3) < 2)), c2 FROM "S 1"."T 1" WHERE ((c2 = 6)) GROUP BY 3
  (4 rows)
-#### 914 agglevel,output
+#### 914 output,names
 # explain (verbose, costs off)
 # select distinct (select count(*) filter (where t2.c2 = 6 and t2.c1 < 10) from ft1 t1 where t1.c1 = 6) from ft2 t2 where t2.c2 % 6 = 0 order by 1;
--                                                          QUERY PLAN                                                          
--------------------------------------------------------------------------------------------------------------------------------
-- Unique
+                                                           QUERY PLAN                                                          
+ ------------------------------------------------------------------------------------------------------------------------------
+  Unique
 -   Output: ((SubPlan 1))
--   ->  Sort
++   Output: count
+    ->  Sort
 -         Output: ((SubPlan 1))
 -         Sort Key: ((SubPlan 1))
--         ->  Foreign Scan
++         Output: count
++         Sort Key: count
+          ->  Foreign Scan
 -               Output: (SubPlan 1)
--               Relations: Aggregate on (public.ft2 t2)
--               Remote SQL: SELECT count(*) FILTER (WHERE ((c2 = 6) AND ("C 1" < 10))) FROM "S 1"."T 1" WHERE (((c2 % 6) = 0))
--               SubPlan 1
--                 ->  Foreign Scan on public.ft1 t1
++               Output: count
+                Relations: Aggregate on (public.ft2 t2)
+                Remote SQL: SELECT count(*) FILTER (WHERE ((c2 = 6) AND ("C 1" < 10))) FROM "S 1"."T 1" WHERE (((c2 % 6) = 0))
+                SubPlan 1
+                  ->  Foreign Scan on public.ft1 t1
 -                       Output: (count(*) FILTER (WHERE ((t2.c2 = 6) AND (t2.c1 < 10))))
--                       Remote SQL: SELECT NULL FROM "S 1"."T 1" WHERE (("C 1" = 6))
--(13 rows)
-+                                  QUERY PLAN                                  
-+------------------------------------------------------------------------------
-+ Aggregate
-+   Output: count
-+   ->  Foreign Scan on public.ft2 t2
-+         Output: c1, c2
-+         Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" WHERE (((c2 % 6) = 0))
-+(5 rows)
++                       Output: $0
+                        Remote SQL: SELECT NULL FROM "S 1"."T 1" WHERE (("C 1" = 6))
+ (13 rows)
 #### 918 output,names
 # explain (verbose, costs off)
 # select distinct (select count(t1.c1) filter (where t2.c2 = 6 and t2.c1 < 10) from ft1 t1 where t1.c1 = 6) from ft2 t2 where t2.c2 % 6 = 0 order by 1;
@@ -1660,25 +1657,24 @@
 -               Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1"
 +               Remote SQL: SELECT "C 1", c2 FROM "S 1"."T 1" ORDER BY c2 ASC NULLS LAST
  (9 rows)
-#### 925 agglevel,output
+#### 925 output
 # explain (verbose, costs off)
 # select sum(c2) filter (where c2 in (select c2 from ft1 where c2 < 5)) from ft1;
 -                                  QUERY PLAN                                   
 --------------------------------------------------------------------------------
-+                   QUERY PLAN                   
-+------------------------------------------------
++                            QUERY PLAN                             
++-------------------------------------------------------------------
   Aggregate
 -   Output: sum(ft1.c2) FILTER (WHERE (ANY (ft1.c2 = (hashed SubPlan 1).col1)))
 +   Output: sum
     ->  Foreign Scan on public.ft1
           Output: ft1.c2
           Remote SQL: SELECT c2 FROM "S 1"."T 1"
--   SubPlan 1
--     ->  Foreign Scan on public.ft1 ft1_1
--           Output: ft1_1.c2
--           Remote SQL: SELECT c2 FROM "S 1"."T 1" WHERE ((c2 < 5))
--(9 rows)
-+(5 rows)
+    SubPlan 1
+      ->  Foreign Scan on public.ft1 ft1_1
+            Output: ft1_1.c2
+            Remote SQL: SELECT c2 FROM "S 1"."T 1" WHERE ((c2 < 5))
+ (9 rows)
 #### 929 aggregate,output
 # explain (verbose, costs off)
 # select c2, rank('10'::varchar) within group (order by c6), percentile_cont(c2/10::numeric) within group (order by c1) from ft1 where c2 < 10 group by c2 having percentile_cont(c2/10::numeric) within group (order by c1) < 500 order by c2;
@@ -1856,36 +1852,30 @@
 +ERROR:  sorting by the operator class of operator <^ is not supported
 +LINE 2: select array_agg(c1 order by c1 using operator(public.<^)) f...
 +                                              ^
-#### 1067 join,output
+#### 1067 output,names
 # explain (verbose, costs off)
 # select count(t1.c3) from ft2 t1 left join ft2 t2 on (t1.c1 = random() * t2.c2);
 -                                        QUERY PLAN                                         
 --------------------------------------------------------------------------------------------
-+                            QUERY PLAN                             
-+-------------------------------------------------------------------
++                                         QUERY PLAN                                          
++---------------------------------------------------------------------------------------------
   Aggregate
     Output: count(t1.c3)
--   ->  Nested Loop Left Join
+    ->  Nested Loop Left Join
 -         Output: t1.c3
 -         Join Filter: ((t1.c1)::double precision = (random() * (t2.c2)::double precision))
--         ->  Foreign Scan on public.ft2 t1
++         Output: t1.c1, t1.c2, t1.c3, t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8
++         Join Filter: (t1.c1 = (random() * t2.c2))
+          ->  Foreign Scan on public.ft2 t1
 -               Output: t1.c3, t1.c1
--               Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1"
--         ->  Materialize
-+   ->  Hash Right Join
-+         Output: t2.c1, t2.c2, t2.c3, t1.c1, t1.c2, t1.c3
-+         Hash Cond: ((random() * t2.c2) = t1.c1)
-+         Join Filter: ((random() * t2.c2) = t1.c1)
-+         ->  Foreign Scan on public.ft2 t2
-                Output: t2.c2
--               ->  Foreign Scan on public.ft2 t2
--                     Output: t2.c2
--                     Remote SQL: SELECT c2 FROM "S 1"."T 1"
-+               Remote SQL: SELECT c2 FROM "S 1"."T 1"
-+         ->  Hash
-+               ->  Foreign Scan on public.ft2 t1
-+                     Output: t1.c1, t1.c3
-+                     Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1"
++               Output: t1.c1, t1.c3
+                Remote SQL: SELECT "C 1", c3 FROM "S 1"."T 1"
+          ->  Materialize
+-               Output: t2.c2
++               Output: t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8
+                ->  Foreign Scan on public.ft2 t2
+                      Output: t2.c2
+                      Remote SQL: SELECT c2 FROM "S 1"."T 1"
  (13 rows)
 #### 1071 output,unique
 # explain (verbose, costs off)
@@ -2640,25 +2630,26 @@
 -   Relations: ((public.ft2 ft2_1) LEFT JOIN ((public.ft2) SEMI JOIN (public.ft4))) SEMI JOIN (public.ft4 ft4_1)
 -   Remote SQL: SELECT s9.c1 FROM ("S 1"."T 1" r6 LEFT JOIN (SELECT r4."C 1" FROM "S 1"."T 1" r4 WHERE ((r4.c2 < 10)) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r5 WHERE ((r4."C 1" = r5.c1)))) s9(c1) ON (((s9.c1 = r6."C 1")))) WHERE ((r6.c2 < 10)) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r7 WHERE ((r6."C 1" = r7.c1))) ORDER BY s9.c1 ASC NULLS LAST LIMIT 10::bigint
 -(4 rows)
-+                                                                                                    QUERY PLAN                                                                                                     
-+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++                                                                                                       QUERY PLAN                                                                                                        
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 + Limit
 +   Output: c1, c1
 +   ->  Sort
 +         Output: c1, c1
 +         Sort Key: ft2.c1
-+         ->  Merge Right Join
-+               Output: c1, c2, c3, c4, c5, c6, c7, c8, c1, c2, c3, c4, c5, c6, c7, c8
-+               Merge Cond: (ft2.c1 = ft4.c1)
-+               ->  Foreign Scan
-+                     Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8
-+                     Relations: (public.ft2) SEMI JOIN (public.ft4)
-+                     Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1.c2 < 10)) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r2 WHERE ((r1."C 1" = r2.c1)))
++         ->  Hash Left Join
++               Output: c1, c2, c3, c4, c5, c6, c7, c8, c1
++               Hash Cond: (ft4_1.c1 = ft2_1.c1)
 +               ->  Foreign Scan
 +                     Output: ft2_1.c1, ft2_1.c2, ft2_1.c3, ft2_1.c4, ft2_1.c5, ft2_1.c6, ft2_1.c7, ft2_1.c8
 +                     Relations: (public.ft2 ft2_1) SEMI JOIN (public.ft4 ft4_1)
 +                     Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1.c2 < 10)) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r2 WHERE ((r1."C 1" = r2.c1)))
-+(16 rows)
++               ->  Hash
++                     ->  Foreign Scan
++                           Output: ft2.c1, ft2.c2, ft2.c3, ft2.c4, ft2.c5, ft2.c6, ft2.c7, ft2.c8
++                           Relations: (public.ft2) SEMI JOIN (public.ft4)
++                           Remote SQL: SELECT r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8 FROM "S 1"."T 1" r1 WHERE ((r1.c2 < 10)) AND EXISTS (SELECT NULL FROM "S 1"."T 3" r2 WHERE ((r1."C 1" = r2.c1)))
++(17 rows)
 #### 1489 join,output
 # EXPLAIN (verbose, costs off)
 # SELECT ft1.c1 FROM ft1 JOIN ft2 on ft1.c1 = ft2.c1 WHERE
@@ -5023,8 +5014,8 @@
 -         ->  CTE Scan on t
 -               Output: t.a, t.b, t.c
 -(23 rows)
-+                                                   QUERY PLAN                                                    
-+-----------------------------------------------------------------------------------------------------------------
++                                         QUERY PLAN                                         
++--------------------------------------------------------------------------------------------
 + CTE DML
 +   ->  Update on public.remote_tbl
 +         Output: remote_tbl.a, remote_tbl.b, remote_tbl.c
@@ -5032,7 +5023,7 @@
 +               Remote SQL: UPDATE public.base_tbl3 SET c = (c || c) RETURNING a, b, c
 +   ->  Insert on public.join_tbl
 +         ->  Nested Loop Left Join
-+               Output: async_pt.a, async_pt.b, async_pt.c, async_pt.tableoid, async_pt.a, async_pt.b, async_pt.c
++               Output: async_pt.a, async_pt.b, async_pt.c, async_pt.tableoid, t.a, t.b, t.c
 +               Join Filter: ((async_pt.a = t.a) AND (async_pt.b = t.b))
 +               ->  Append
 +                     Filter: (async_pt.b === 505)
@@ -5045,7 +5036,7 @@
 +                     ->  Seq Scan on public.async_p3 async_pt_3
 +                           Output: async_pt_3.a, async_pt_3.b, async_pt_3.c
 +               ->  CTE t
-+                     Output: async_pt.a, async_pt.b, async_pt.c
++                     Output: t.a, t.b, t.c
 +(21 rows)
 #### 4174 output
 # EXPLAIN (VERBOSE, COSTS OFF)

@@ -979,7 +979,11 @@ func (o *limitOp) Next() (TupleSlot, error) {
 			o.inTiesPhase = true
 		}
 		row := slotRow(slot)
-		if !o.tiesRowMatches(row) {
+		match, err := o.tiesRowMatches(row)
+		if err != nil {
+			return nil, err
+		}
+		if !match {
 			return nil, EOF
 		}
 		return slot, nil
@@ -1007,17 +1011,17 @@ func (o *limitOp) Next() (TupleSlot, error) {
 
 // tiesRowMatches returns true when the supplied row has ORDER BY key values
 // equal to tieKeyVals (the boundary values saved from the last within-limit row).
-func (o *limitOp) tiesRowMatches(row Row) bool {
+func (o *limitOp) tiesRowMatches(row Row) (bool, error) {
 	for i, expr := range o.tieKeyExprs {
 		v, err := evalExpr(expr, row, o.ctx)
 		if err != nil {
-			return false
+			return false, err
 		}
 		if !datumEquals(v, o.tieKeyVals[i]) {
-			return false
+			return false, nil
 		}
 	}
-	return true
+	return true, nil
 }
 
 // sortOp buffers the child's output then sorts under the supplied

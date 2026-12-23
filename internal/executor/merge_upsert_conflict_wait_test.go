@@ -10,7 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
-// These tests prove the M0119-0009 wiring: mergeApplyUpdate, mergeApplyDelete,
+// These tests prove the M0119-0009 wiring: MERGE UPDATE, MERGE DELETE,
 // and upsertOp.applyUpdate must wait for a still-active foreign row lock that
 // conflicts with the write before stamping the old tuple's xmax, mirroring
 // the plain UPDATE/DELETE write-path wait (waitForConflictingRowLock,
@@ -19,7 +19,7 @@ import (
 // "Also still deferred" note and the M0118-0004 ledger row appended loop #44.
 //
 // Session 2's Context never sets Ctx (the stdlib context.Context field), so
-// epqWait's WaitForXID call is skipped and waitForConflictingRowLock instead
+// waitForRowHolder's WaitForXID call is skipped and waitForConflictingRowLock instead
 // busy-spins its outer retry loop until session 1 releases — the same
 // test-only quirk TestUpdateBlocksOnForeignTupleLock already relies on (real
 // server dispatch always sets Ctx, so production blocking is a real
@@ -34,7 +34,6 @@ func TestMergeApplyUpdateWaitsOnForeignConflictingLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx.MultiXact = multixact.NewStore()
-	rel := ctx.Catalog.RelFileNode(tbl)
 
 	lm := lmgr.New()
 
@@ -74,17 +73,15 @@ func TestMergeApplyUpdateWaitsOnForeignConflictingLock(t *testing.T) {
 	s2.Snap = s2snap
 	defer ctx.TxnMgr.Rollback(s2tx)
 
-	// Called directly (bypassing MERGE's SQL grammar/join logic — the row-lock
-	// wait, not MERGE's matching, is under test) on id=1 (block 0, slot 1).
-	newRow := Row{NewIntDatum(1), NewStringDatum("merged")}
 	done := make(chan error, 1)
 	go func() {
-		done <- mergeApplyUpdate(s2, rel, tbl, tbl.Columns, 0, 1, newRow, nil, rel, tbl.Columns, tbl, 0, nil)
+		_, err := runForUpdate(t, s2, "MERGE INTO items t USING (SELECT 1 AS k) s ON t.id = s.k WHEN MATCHED THEN UPDATE SET label = 'merged'")
+		done <- err
 	}()
 
 	select {
 	case err := <-done:
-		t.Fatalf("mergeApplyUpdate returned early (err=%v) — did not wait for session 1's conflicting lock", err)
+		t.Fatalf("MERGE UPDATE returned early (err=%v) — did not wait for session 1's conflicting lock", err)
 	case <-time.After(300 * time.Millisecond):
 		// still blocked, as expected
 	}
@@ -95,10 +92,10 @@ func TestMergeApplyUpdateWaitsOnForeignConflictingLock(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Errorf("mergeApplyUpdate after release: %v", err)
+			t.Errorf("MERGE UPDATE after release: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("mergeApplyUpdate did not unblock after session 1 released its lock")
+		t.Fatal("MERGE UPDATE did not unblock after session 1 released its lock")
 	}
 }
 
@@ -111,7 +108,6 @@ func TestMergeApplyDeleteWaitsOnForeignConflictingLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx.MultiXact = multixact.NewStore()
-	rel := ctx.Catalog.RelFileNode(tbl)
 
 	lm := lmgr.New()
 
@@ -152,15 +148,15 @@ func TestMergeApplyDeleteWaitsOnForeignConflictingLock(t *testing.T) {
 	s2.Snap = s2snap
 	defer ctx.TxnMgr.Rollback(s2tx)
 
-	// id=2 is block 0, slot 2.
 	done := make(chan error, 1)
 	go func() {
-		done <- mergeApplyDelete(s2, rel, tbl, tbl.Columns, 0, 2, nil, 0)
+		_, err := runForUpdate(t, s2, "MERGE INTO items t USING (SELECT 2 AS k) s ON t.id = s.k WHEN MATCHED THEN DELETE")
+		done <- err
 	}()
 
 	select {
 	case err := <-done:
-		t.Fatalf("mergeApplyDelete returned early (err=%v) — did not wait for session 1's conflicting lock", err)
+		t.Fatalf("MERGE DELETE returned early (err=%v) — did not wait for session 1's conflicting lock", err)
 	case <-time.After(300 * time.Millisecond):
 		// still blocked, as expected
 	}
@@ -171,10 +167,10 @@ func TestMergeApplyDeleteWaitsOnForeignConflictingLock(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Errorf("mergeApplyDelete after release: %v", err)
+			t.Errorf("MERGE DELETE after release: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("mergeApplyDelete did not unblock after session 1 released its lock")
+		t.Fatal("MERGE DELETE did not unblock after session 1 released its lock")
 	}
 }
 

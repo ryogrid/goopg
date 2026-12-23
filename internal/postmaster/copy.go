@@ -239,6 +239,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		connDBName = connTx.DBName
 	}
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName))
+	lockEpoch := executor.ExclusiveLockEpoch()
 	node, err := optimizer.PlanWithSettings(stmts[0], planCat, sessionPlannerSettings(sess))
 	// Such a COPY is planned below, once ectx exists.
 	needsSession := errors.Is(err, optimizer.ErrFdwSessionRequired)
@@ -321,11 +322,13 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		sess := connTx.Session()
 		ectx.Session = sess
 		ectx.SetCmdCounter(sess.CmdCounter())
-		ectx.CommandCounterIncrement()
-		ectx.CmdID = ectx.GetCurrentCommandId(true)
+		ectx.SetComboCIDStore(sess.ComboCIDStore())
 		ectx.TxnLockBackendID = connTx.LockBackendID
 	}
+	ectx.CommandCounterIncrement()
+	ectx.CmdID = ectx.GetCurrentCommandId(true)
 	ectx.Snap = snap
+	own.wireStatementLocks(ectx, lockEpoch)
 	// Session identity, exactly as dispatch wires every other statement: the
 	// pgstat relation counters (COPY's recordRelInsert staging/pending tiers)
 	// are keyed by sessionStatsID(ectx), and pg_stat_force_next_flush() from
@@ -428,14 +431,20 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		}
 		return nil, e.readyForQuery(w)
 	}
-	if needsSession {
-		node, err := optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess))
-		if err != nil {
-			code, msg := planErrorFields(err)
-			return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
-		}
-		plan = node.(*optimizer.Copy)
+	planNow := func() (optimizer.Node, error) {
+		return optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess))
 	}
+	if needsSession {
+		node, err = planNow()
+	}
+	if err == nil {
+		node, err = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
+	}
+	if err != nil {
+		code, msg := planErrorFields(err)
+		return nil, s.copyQueryError(w, e, code, msg, planErrorHintFields(err)...)
+	}
+	plan = node.(*optimizer.Copy)
 	switch plan.Direction {
 	case optimizer.CopyTo:
 		if plan.Endpoint == optimizer.CopyEndpointFile {
@@ -521,7 +530,13 @@ func (s *Server) runInlineCopy(r *libpq.FrameReader, w *libpq.FrameWriter, ectx 
 	// database even though the standalone path (dispatchCopyViaExecutor,
 	// fixed the same loop) and every other statement in the batch resolved
 	// it (M0122-0015a Rule-#2 twin: `BEGIN; COPY t1 TO STDOUT; COMMIT`).
-	node, perr := optimizer.PlanWithSettings(cs, ctxPlanCatalog(ectx, s.cfg.Catalog), ctxPlannerSettings(ectx))
+	planNow := func() (optimizer.Node, error) {
+		return optimizer.PlanWithSettings(cs, ctxPlanCatalog(ectx, s.cfg.Catalog), ctxPlannerSettings(ectx))
+	}
+	node, perr := planNow()
+	if perr == nil {
+		node, perr = executor.LockPlan(ectx, node, nil, s.snapshotRefresher(ectx), planNow)
+	}
 	if perr != nil {
 		code, msg := planErrorFields(perr)
 		return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)

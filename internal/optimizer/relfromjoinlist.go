@@ -690,10 +690,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// outerjoin-delayed in PG's distribute_qual_to_rels), so its RHS's
 	// clauses stay out of the equivalence classes.
 	s.clauses = buildRestrictInfosExcluding(prob.conjuncts, 0, itemSpans, antiRighthands(sjis))
+	s.clauses.dropVolatileKeys(prob.cat)
 	s.clauses.appendOJHeld(prob.ojHeldQuals, itemSpans)
-	if hasForeign {
-		s.clauses.foreignClausePlaces(sjis, itemSpans)
-	}
+	s.clauses.placeHeldClauses(sjis, itemSpans)
 	// M0146-0224: the delayed WHERE conjuncts, on the root problem only —
 	// the joinrel of every FROM item is where check_outerjoin_delay places
 	// them. One that does not resolve to this problem's items is left to

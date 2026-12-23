@@ -61,7 +61,7 @@ only for others too. The test does not look at cmax, so it cannot tell "same com
 | updated by another | lock the newest version, recheck, retry | same | recheck the join; no longer matched → NOT MATCHED | start the row again (look for a conflict anew) |
 | moved to another partition | 40001 `tuple to be locked was already moved to another partition due to concurrent update` (heapam_handler.c:415) | same | same; 40001 `tuple to be merged was ...` (3399) when the lock succeeds | as "updated" |
 | deleted by another | skip | skip | go on with NOT MATCHED | start again |
-| updated or moved / deleted, REPEATABLE READ and up | 40001 `could not serialize access due to concurrent update` / `... concurrent delete` | same | same | same |
+| updated or moved / deleted, REPEATABLE READ and up | 40001 `could not serialize access due to concurrent update` / `... concurrent delete` | same | only for deleted; updated as above | same |
 
 goopg today: both 21000 are right for rows matched twice (`mod.hasDuplicate`, `operators_merge.go:550`; `writtenPtrs`, `operators_upsert.go:490,610`) and **must stay**; none of the 27000 is raised (tried: UPDATE, DELETE, MERGE, ON CONFLICT with a BEFORE
 trigger that updates the row); the moved row has 0A000 (`errMovedToAnotherPartition`, `operators_storage.go:970`, and 8582); a concurrent delete is reported as `concurrent update`. MERGE after a data-modifying WITH that changed the row multiplies it (5 rows for 2 keys).
@@ -83,6 +83,16 @@ column of the table. The function itself never decides to skip.
 **Self-referencing foreign key.** The check runs inside the row loop, before the row is visible to it. PostgreSQL's `RI_FKey_check_ins` is an AFTER ROW trigger and fires at the end of the statement.
 Queue the immediate checks with the after-row triggers (`after_trigger.go`) under the same ordering by trigger name; `VALUES (2,3),(3,2)` must pass as well. Deferred checks already work this way.
 
+**As built (deviations).**
+- The old loops are gone, not patched: `executor/dml_local.go` has one set of member tables, one `updateRow` and one `deleteRow` for plain, FROM/USING and index access;
+  MERGE and ON CONFLICT use the same `rowTarget.settle` (`tuple_update_status.go`), which locks, waits and follows `t_ctid`. `isSelfModifiedWrite`, `concurrentlyUpdated` and the `epq*` helpers have no caller left and were removed.
+- "Invisible" is SQLSTATE 55000 `attempted to update invisible tuple`, not XX000 (heapam.c, `ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE`).
+- MERGE in REPEATABLE READ follows a row that another transaction updated; `ExecMergeMatched` checks the isolation level only for a deleted row. The last line of the table is corrected.
+- Foreign keys are events of the after-row queue on both sides (`ri_event.go`), ordered by trigger name, also for COPY. ON UPDATE CASCADE / SET NULL / SET DEFAULT did not exist and were added; RESTRICT is 23001.
+- A foreign key remembers the OID of the table it refers to (`ForeignKey.RefOID`); lookups by name found the wrong table, or none, outside `public`.
+- HOT is decided from the columns that differ after BEFORE triggers and generated columns, not from the SET list; before, such an update left the index without an entry.
+- WITH CHECK OPTION and "no partition found" are checked where `ExecUpdate` does it, after the old row is settled, so that 21000 and 27000 come first.
+
 **Risks.** Rows that a trigger or a volatile function of the same transaction changed now raise 27000 where goopg silently went on; that is PostgreSQL's behaviour, but the
 regress expected files must be compared. pgbench smoke covers the hot path; the extra test is one comparison of an already loaded header.
 **Tests.** Table test for the status function, and one SQL case for each cell of the table that can be reached, the two 21000 among them (duplicate source rows with UPDATE and with DELETE; duplicate keys in VALUES); the statements above with and without index, HOT and not HOT, inside a savepoint; isolation family (`eval-plan-qual*`, `update-locked-tuple`, `merge-*`, `partition-key-update-*`).
@@ -102,11 +112,11 @@ pg_partitioned_table.partattrs, pg_publication_rel.prattrs, pg_depend.refobjsubi
 
 **Decision.** Keep removing the column physically, but safely (§16), and renumber everything (P14-2). `attisdropped` is not done first: `tbl.Columns` is read in about 1800 places outside tests and its length in about 570. A place that is missed decodes the wrong column
 without an error, the same class of damage as today. The way chosen touches one function, and the new file is needed for the other statements anyway.
-1. *P14-2:* `renumberAttributes(ctx, tbl, dropIdx)`: for every catalog in the list above stamp the old row, write the new one, shift the keys of the in-memory maps, with undo. A test walks the catalogs that hold attribute numbers
-   (`pg_catalog_fk_data.go`) and fails for one that is neither handled nor listed as exempt.
+1. *P14-2 (done):* `renumberAttributes` (`executor/renumber_attributes.go`): for every catalog in the list above stamp the old row, write the new one, shift the keys of the in-memory maps, with undo. `pg_statistic_ext_data` holds numbers inside its values;
+   its rows are deleted and ANALYZE builds them again. `renumberedCatalogs` lists the columns that hold attribute numbers; a test compares it with `pg_catalog_fk_data.go`.
 2. *Later, a milestone of its own:* `attisdropped`. The gain is `attnum` as in PostgreSQL, physical standby and `pg_upgrade` compatibility. It needs no conversion: tables without the column are valid tables that never had it.
 
-**Clusters that are already wrong.** At load, an `indkey` larger than the number of columns, or one that differs from the `conkey` of its constraint, is certain damage: WARNING with table and index, and the index is marked invalid instead of being left out or used. An
+**Clusters that are already wrong.** At load, an `indkey` larger than the number of columns, or one that differs from the `conkey` of its constraint, is certain damage, and so is a primary key on a nullable column: WARNING with table, index and the columns of its constraint, and the index is not loaded. (Marked invalid, as first planned, it would still have checked uniqueness on the wrong column, and its name would be in the way of the repair.) An
 `indkey` that is only shifted cannot be recognised. The guide says for every table that ever had a column dropped:
 look for a missing primary key (`SELECT oid::regclass FROM pg_class c WHERE relkind='r' AND oid>=16384 AND NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid=c.oid AND contype='p')`), look for duplicates
 (`SELECT key, count(*) FROM t GROUP BY key HAVING count(*)>1`), then drop and create its indexes and constraints; REINDEX does not help. Check column GRANTs (`\dp`) and extended statistics too.
@@ -347,17 +357,19 @@ A relation that is new in the same subtransaction may be truncated in place.
 
 **Change.** New `executor/rewrite_table.go`, on the pieces REINDEX uses (`operators_reindex.go:337`, `rel_drop_storage.go`):
 - `newRelationStorage(rel)`: number from `AllocOID` that has no file yet, `createdRelationStorage`; `swapRelationStorage(tbl|idx|toast, new)`: set the file number, session undo, `dropRelationStorage(old)`, new pg_class row. Heap, every index, TOAST heap; FSM and VM start empty.
-- *TRUNCATE*: empty new files. *ALTER TYPE, ADD COLUMN that needs values* (volatile, identity, serial, stored generated; NOT NULL is then checked per row): scan old, write new, then `bulkBuildBTreeFull` for each index. *REFRESH*: the same with the query as source; CONCURRENTLY keeps the file and deletes and inserts rows with index maintenance, under `ExclusiveLock` (`refresh_by_match_merge`, matview.c). *ALTER INDEX SET TABLESPACE*: `deferTablespaceMove` for indexes.
+- *TRUNCATE*: empty new files. *ALTER TYPE, ADD COLUMN that needs values* (volatile, identity, serial, stored generated; NOT NULL is then checked per row): scan old, write new, then `bulkBuildBTreeFull` for each index. A default with one value for all rows is evaluated once and stored with the column (`attmissingval`), without a rewrite, for every type and expression; a virtual generated column is filled like a stored one, because goopg stores it. The constraints in the column definition (PRIMARY KEY, UNIQUE, CHECK, REFERENCES) are added after all other actions of the statement. *REFRESH*: the same with the query as source; CONCURRENTLY keeps the file and deletes and inserts rows with index maintenance, under `ExclusiveLock` (`refresh_by_match_merge`, matview.c). *ALTER INDEX SET TABLESPACE*: `deferTablespaceMove` for indexes.
 - *DROP COLUMN*: copy page by page to the same block and line pointer, taking the attribute out of each tuple. A tuple never grows by that (offsets and alignment are monotone, the bitmap gets no longer). All headers, dead versions and ctid chains stay, so TIDs, the remaining indexes and older snapshots remain valid:
-  nothing to rebuild, and PostgreSQL's visibility although the file is new. TOAST stays as it is; the values of the column remain there as garbage, as in PostgreSQL. Tuples with fewer attributes than the table (ADD COLUMN) keep their short form.
+  nothing to rebuild, and PostgreSQL's visibility although the file is new. The TOAST heap is copied in the same way, without the chunks of the dropped column (PostgreSQL keeps them as garbage). Tuples with fewer attributes than the table (ADD COLUMN) keep their short form.
 - *WAL*: the pages of the new file as full page images (`log_newpage`), `SMGR_CREATE` before, no truncate record; no logical decoding. Unlogged and temporary tables write none (init fork for unlogged).
 - *End*: commit unlinks the old files after its record, abort the new ones; replay does the same from the record's list. A crash without an abort record leaves the new file as an orphan, in PostgreSQL too; it must not be *used* again: the OID counter is logged ahead, and the existence test above covers the rest.
   ROLLBACK TO: the undo swaps back; the file stays until the end (`endPendingRelDeletes` forgets it at commit; remove that exception for these entries).
 - *Lock*: `acquireDDLLockTxn(AccessExclusiveLock)` before the first read of the catalog, on table, TOAST and indexes. A reader that waited must plan again: it was planned on the uncommitted columns, and after a ROLLBACK would decode with the wrong ones. PostgreSQL locks before analysis; goopg gets a generation test after each lock that had to wait, as for the plan cache in §8.
+  Built as `executor/lock_plan.go`: statements keep their weak locks to the end of the statement, and an epoch that moves when an AccessExclusive lock is granted or released tells when to plan again. If only the inheritance tree changed, and that change is not committed, the first plan is kept (`find_all_inheritors` before the lock).
 - `recordRewriteUndo`, `TruncateUndoEntry`, `restoreTruncateUndo` and `logRelationTruncate` are deleted. Old WAL records of truncation must still replay.
 - VACUUM FULL and CLUSTER on the same functions, with headers kept (`rewriteheap.c`), are a separate step (M, no damage today), as are SET LOGGED and UNLOGGED.
 
 **Old clusters.** Rows lost by a crash are gone. After any ALTER COLUMN TYPE the indexes may lack rows: the guide asks for `REINDEX DATABASE` once after the upgrade; it reports the duplicates that were let in (23505), which have to be removed first. Rows with NULL from ADD COLUMN need an UPDATE. No format changes.
+Found on the way: an index on a `serial` column was written with a collation in `pg_index` and searched with a text comparison after a restart. The loader now ignores that collation, and the first use of such an index checks its order (`executor/index_order.go`); one in the wrong order is not used, and new entries are refused, until REINDEX.
 
 **Risk.** Code that takes the table's OID for its file number: search `RelOid` in standby replay, logical decoding, statistics, autovacuum, `tableOfHeapRow`; a test runs regress with a table that was truncated once. Disk space doubles during a rewrite.
 **Tests.** For each statement: kill in the open transaction with and without a checkpoint, kill after the commit, ROLLBACK, ROLLBACK TO, two rewrites in one transaction, concurrent reader (waits, then right result for commit and rollback), older snapshot; each result by sequential and by index scan; no file left (`018_wal_optimize`); standby.

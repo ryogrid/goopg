@@ -83,8 +83,7 @@ func TestConcurrentHOTUpdateDetectsRace(t *testing.T) {
 
 // TestSelfUpdateInSameTxnNotBlocked pins that re-updating a row
 // within the same transaction (legal, the xmax field would be our
-// own XID at that point) is NOT flagged as concurrent. The check at
-// `isConcurrentlyUpdated` excludes `h.Xmax == myXID`.
+// own XID at that point) is NOT flagged as concurrent.
 func TestSelfUpdateInSameTxnNotBlocked(t *testing.T) {
 	ctx, cat, cleanup := newStorageFixture(t)
 	defer cleanup()
@@ -97,6 +96,8 @@ func TestSelfUpdateInSameTxnNotBlocked(t *testing.T) {
 		t.Fatalf("seed insert: %v", err)
 	}
 
+	// A command does not change what it has inserted itself.
+	ctx.CommandCounterIncrement()
 	// First HOT-update under the same ctx.Tx — stamps slot 1's xmax
 	// = ctx.Tx.XID, writes new tuple at slot 2.
 	used1, err := tryApplyHOTUpdate(ctx, rel, cols, 0, 1,
@@ -114,98 +115,6 @@ func TestSelfUpdateInSameTxnNotBlocked(t *testing.T) {
 		t.Fatalf("second self-update err: %v (expected nil — xmax == myXID is not a concurrent update)", err)
 	}
 	_ = used2 // used may be false if HOT chain logistics differ; we only care no false-positive 40001.
-}
-
-// TestIsConcurrentlyUpdatedHelper directly unit-tests the helper's
-// classification of every xmax / infomask state we care about.
-// Note: the snapshot parameter is currently ignored by isConcurrentlyUpdated;
-// aborted-xmax disambiguation is handled in the EPQ retry loops.
-func TestIsConcurrentlyUpdatedHelper(t *testing.T) {
-	const myXID storage.TransactionID = 100
-
-	cases := []struct {
-		name string
-		h    storage.HeapTupleHeader
-		want bool
-	}{
-		{"unset xmax", storage.HeapTupleHeader{Xmax: 0, Infomask: 0}, false},
-		{"xmax=myXID", storage.HeapTupleHeader{Xmax: myXID, Infomask: 0}, false},
-		{"xmax=other", storage.HeapTupleHeader{Xmax: 50, Infomask: 0}, true},
-		// HEAP_HOT_UPDATED is a t_infomask2 bit (M0131-S11).
-		{"HeapHotUpdated bit set", storage.HeapTupleHeader{Xmax: 50, Infomask2: storage.HeapHotUpdated}, true},
-		{"HeapXmaxInvalid bit set with xmax=other", storage.HeapTupleHeader{Xmax: 50, Infomask: storage.HeapXmaxInvalid}, false},
-		{"lock-only xmax (FOR UPDATE)", storage.HeapTupleHeader{Xmax: 50, Infomask: storage.HeapXmaxLockOnly | storage.HeapXmaxExclLock}, false},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := isConcurrentlyUpdated(c.h, myXID, nil, nil); got != c.want {
-				t.Errorf("isConcurrentlyUpdated = %v, want %v", got, c.want)
-			}
-		})
-	}
-}
-
-// TestIsConcurrentlyUpdatedMultiXact pins the M0118-0003 visibility-consumer
-// slice: when a tuple's xmax is an updater-bearing MultiXactId (IS_MULTI set,
-// LOCK_ONLY clear), isConcurrentlyUpdated must resolve the real updater xid
-// from the member store rather than treating the raw MultiXactId as the
-// deleting transaction id. Lock-only and single-xid cases are covered by
-// TestIsConcurrentlyUpdatedHelper.
-func TestIsConcurrentlyUpdatedMultiXact(t *testing.T) {
-	const myXID storage.TransactionID = 100
-	store := multixact.NewStore()
-
-	// A multi whose updater is a DIFFERENT transaction (xid 60).
-	updByOther, err := store.CreateFromMembers([]multixact.Member{
-		{Xid: 50, Status: multixact.StatusForShare},    // locker
-		{Xid: 60, Status: multixact.StatusNoKeyUpdate}, // updater
-	})
-	if err != nil {
-		t.Fatalf("CreateFromMembers(other updater): %v", err)
-	}
-	// A multi whose updater is OUR OWN transaction.
-	updBySelf, err := store.CreateFromMembers([]multixact.Member{
-		{Xid: 50, Status: multixact.StatusForShare},
-		{Xid: myXID, Status: multixact.StatusUpdate},
-	})
-	if err != nil {
-		t.Fatalf("CreateFromMembers(self updater): %v", err)
-	}
-	// A multi with only lockers (no updater). Such a multi should normally
-	// carry LOCK_ONLY; we deliberately leave that bit clear to exercise the
-	// defensive "no resolvable updater" branch.
-	lockersOnly, err := store.CreateFromMembers([]multixact.Member{
-		{Xid: 50, Status: multixact.StatusForShare},
-		{Xid: 60, Status: multixact.StatusForKeyShare},
-	})
-	if err != nil {
-		t.Fatalf("CreateFromMembers(lockers only): %v", err)
-	}
-
-	mk := func(multi multixact.MultiXactId) storage.HeapTupleHeader {
-		// IS_MULTI set, LOCK_ONLY clear: an updater-bearing multixact xmax.
-		return storage.HeapTupleHeader{Xmax: storage.TransactionID(multi), Infomask: storage.HeapXmaxIsMulti}
-	}
-
-	cases := []struct {
-		name string
-		h    storage.HeapTupleHeader
-		mxs  *multixact.Store
-		want bool
-	}{
-		{"updater is another active xact", mk(updByOther), store, true},
-		{"updater is our own xact", mk(updBySelf), store, false},
-		{"multi has only lockers (no updater)", mk(lockersOnly), store, false},
-		{"updater-multi but store unavailable", mk(updByOther), nil, true},
-		{"updater-multi not present in store", mk(9999), store, true},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := isConcurrentlyUpdated(c.h, myXID, nil, c.mxs); got != c.want {
-				t.Errorf("isConcurrentlyUpdated = %v, want %v", got, c.want)
-			}
-		})
-	}
 }
 
 // TestMultixactUpdaterXIDHelper pins multixactUpdaterXID, the shared resolver

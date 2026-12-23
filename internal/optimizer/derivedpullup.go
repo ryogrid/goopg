@@ -68,6 +68,9 @@ type pulledDerivedRel struct {
 	// FROM order.
 	firstBinding int
 	body         *parser.SelectStmt
+	// inner are the pulled-up tables of body's own FROM list. Their names are
+	// not visible to the parent; their columns are its leaves' all the same.
+	inner []*pulledDerivedRel
 }
 
 // derivedPullupCandidate records one derived item chosen for pull-up while
@@ -468,7 +471,7 @@ func pullupSafeTargetCall(fc *parser.FuncCall, cat catalog.Catalog) bool {
 	}
 	name := strings.ToLower(fc.Name.Name)
 	known := catalog.IsBuiltinProcName(name)
-	if catalog.BuiltinProcReturnsSet(name) || catalog.BuiltinProcIsVolatile(name) || pullupVolatileBuiltins[name] {
+	if catalog.BuiltinProcReturnsSet(name) || catalog.FuncNameIsVolatile(name) {
 		return false
 	}
 	if cat != nil {
@@ -732,7 +735,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 				bodyCtx.pulledDerived = append(bodyCtx.pulledDerived, relOf[child])
 			}
 		}
-		rel := &pulledDerivedRel{alias: c.alias, firstBinding: c.bindLo, body: c.body}
+		rel := &pulledDerivedRel{alias: c.alias, firstBinding: c.bindLo, body: c.body, inner: bodyCtx.pulledDerived}
 		seen := map[string]bool{}
 		for ti, t := range c.body.Targets {
 			e, err := resolveExpr(t.Expr, bodyCtx)
@@ -923,21 +926,35 @@ func pulledDerivedTable(r *pulledDerivedRel) *catalog.Table {
 // cover what the body reads. Over-stating is the safe direction there.
 func addPulledBodyColumnNames(ctx *resolveContext) {
 	for _, r := range ctx.pulledDerived {
-		if ctx.neededColsKnown {
-			if !collectStmtColumnNames(r.body, ctx.neededCols) {
-				ctx.neededColsKnown = false
-			}
+		if ctx.neededColsKnown && !collectPulledColumnNames(r, ctx.neededCols) {
+			ctx.neededColsKnown = false
 		}
 		if ctx.outputColsKnown {
 			for _, e := range r.cols {
 				walkExprTree(e, func(x Expr) {
 					if cr, ok := x.(*ColumnRef); ok {
 						ctx.outputCols[cr.Name] = true
+						ctx.outputCols[neededUnqualKey(cr.Name)] = true
 					}
 				})
 			}
 		}
 	}
+}
+
+// collectPulledColumnNames collects the names of r's body and of the bodies
+// pulled up into it: an output that renames a column of an inner body
+// (`SELECT b AS k`) is read by the name k only.
+func collectPulledColumnNames(r *pulledDerivedRel, dst map[string]bool) bool {
+	if !collectStmtColumnNames(r.body, dst) {
+		return false
+	}
+	for _, in := range r.inner {
+		if !collectPulledColumnNames(in, dst) {
+			return false
+		}
+	}
+	return true
 }
 
 // ordinalThroughStarTargets resolves a 1-based ORDER BY position that lands

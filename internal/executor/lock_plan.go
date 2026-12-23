@@ -1,0 +1,174 @@
+package executor
+
+import (
+	"fmt"
+	"reflect"
+	"slices"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
+)
+
+// LockPlan locks the relations of node, which was planned after ctx.LockEpoch
+// was read, and returns a plan that is still right now that they are locked.
+//
+// goopg changes its catalog in place, so a plan made while another
+// transaction altered or rewrote a table can hold that transaction's column
+// list and file, and the statement's snapshot may not see the rows in the
+// file. PostgreSQL locks a table before it reads its definition and checks a
+// cached plan again once it has the locks (AcquireExecutorLocks,
+// RevalidateCachedQuery). Here an AccessExclusiveLock released since LockEpoch
+// means that this may have happened: refresh takes a new snapshot where the
+// isolation level allows one, and replan makes the plan again.
+//
+// rels are node's relations when the caller has them, as with a cached plan.
+func LockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, refresh func() error, replan func() (optimizer.Node, error)) (optimizer.Node, error) {
+	if ctx.BackendID == 0 && ctx.TxnLockBackendID == 0 {
+		return node, nil
+	}
+	held := map[uint32]bool(nil)
+	if rels == nil {
+		rels = optimizer.PlanRelations(node)
+	}
+	for _, r := range rels {
+		if err := checkForeignDroppedColumn(r.Table); err != nil {
+			return nil, err
+		}
+	}
+	first, before := node, childDefinitions(ctx, rels)
+	for {
+		added := false
+		for _, r := range rels {
+			if held[r.Table.OID] {
+				continue
+			}
+			mode := lmgr.AccessShareLock
+			if r.Write {
+				mode = lmgr.RowExclusiveLock
+			}
+			if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(r.Table), mode); err != nil {
+				return nil, err
+			}
+			added = true
+		}
+		// A plan whose relations were all locked before it was made cannot be
+		// out of date, whatever happened to others.
+		epoch := ExclusiveLockEpoch()
+		if !added || epoch == ctx.LockEpoch {
+			return node, nil
+		}
+		if held == nil {
+			held = map[uint32]bool{}
+		}
+		for _, r := range rels {
+			held[r.Table.OID] = true
+		}
+		ctx.LockEpoch = epoch
+		if err := refresh(); err != nil {
+			return nil, err
+		}
+		var err error
+		if node, err = replan(); err != nil {
+			return nil, err
+		}
+		rels = optimizer.PlanRelations(node)
+		if before != nil && before.keepPlan(ctx, rels) {
+			return first, nil
+		}
+		before = nil
+	}
+}
+
+func checkForeignDroppedColumn(t *catalog.Table) error {
+	if t == nil || !t.ForeignDroppedColumn {
+		return nil
+	}
+	return &ExecError{Code: "0A000",
+		Message: fmt.Sprintf("table \"%s\" has a column that a PostgreSQL server dropped", t.Name),
+		Detail:  "The rows still contain the column, and goopg cannot read or write them.",
+		Hint:    "Create the table again in PostgreSQL, for example with CREATE TABLE AS."}
+}
+
+// relDefinitions is what a plan took from the definitions of its relations.
+type relDefinitions map[*catalog.Table]relDefinition
+
+type relDefinition struct {
+	rel     storage.RelFileNode
+	columns []catalog.Column
+	indexes []storage.RelFileNode
+}
+
+func (ctx *Context) relDefinition(t *catalog.Table) relDefinition {
+	d := relDefinition{rel: ctx.Catalog.RelFileNode(t), columns: slices.Clone(t.Columns)}
+	for _, idx := range ctx.Catalog.IndexesOnTable(t, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		d.indexes = append(d.indexes, ctx.Catalog.IndexRelFileNode(idx))
+	}
+	return d
+}
+
+// childDefinitions records the relations of a plan while another transaction
+// is changing an inheritance tree. It returns nil when nobody is, or when the
+// relations may have changed since they were planned.
+func childDefinitions(ctx *Context, rels []optimizer.PlanRelation) relDefinitions {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || len(rels) < 2 || !im.HasPendingInheritanceChange() {
+		return nil
+	}
+	defs := relDefinitions{}
+	for _, r := range rels {
+		defs[r.Table] = ctx.relDefinition(r.Table)
+	}
+	if ExclusiveLockEpoch() != ctx.LockEpoch {
+		return nil
+	}
+	return defs
+}
+
+// keepPlan reports whether the plan the definitions were recorded for is to be
+// used although a new one, over rels, was made. PostgreSQL finds the children
+// of a table before it locks them (find_all_inheritors), so a child that was
+// taken out of the tree while the statement waited for it is still read.
+func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation) bool {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return false
+	}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	lost := false
+	for t, d := range defs {
+		lost = lost || !slices.ContainsFunc(rels, func(r optimizer.PlanRelation) bool { return r.Table == t })
+		if now, ok := im.LookupTableByOID(t.OID, dbOid); !ok || now != t || !reflect.DeepEqual(d, ctx.relDefinition(t)) {
+			return false
+		}
+	}
+	return lost
+}
+
+// planNested plans a statement a function or the system runs inside another
+// one, and locks its relations. ctx must be the function call's own: a table
+// rewritten since the outer statement began needs a newer snapshot.
+func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
+	return planLocked(ctx, func() (optimizer.Node, error) { return optimizer.Plan(stmt, ctxPlanCatalog(ctx)) })
+}
+
+// planLocked makes a plan and locks its relations.
+func planLocked(ctx *Context, plan func() (optimizer.Node, error)) (optimizer.Node, error) {
+	node, err := plan()
+	if err != nil {
+		return nil, err
+	}
+	return LockPlan(ctx, node, nil, func() error {
+		if ctx.TxnMgr == nil {
+			return nil
+		}
+		snap, err := ctx.TxnMgr.SnapshotFor(ctx.Tx)
+		if err != nil {
+			return err
+		}
+		ctx.Snap = snap
+		return nil
+	}, plan)
+}

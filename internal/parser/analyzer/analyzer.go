@@ -123,12 +123,12 @@ type scope struct {
 	ctes map[string]*catalog.Table
 }
 
-// scopeRelHasCtid reports a range entry that names a relation, the only one
-// with a ctid (PG's scanNSItemForColumn looks system columns up only for
+// scopeRelIsRelation reports a range entry that names a relation, the only one
+// with system columns (PG's scanNSItemForColumn looks system columns up only for
 // RTE_RELATION): a FROM subquery, CTE, view or function has none. M0146-0238;
-// the planner's twin is bindingHasCtid.
-func scopeRelHasCtid(r scopeRel) bool {
-	return r.table != nil && r.table.OID != 0 && r.table.View == nil
+// the planner's twin is bindingIsRelation.
+func scopeRelIsRelation(r scopeRel) bool {
+	return catalog.HasSystemColumns(r.table)
 }
 
 type scopeRel struct {
@@ -225,6 +225,31 @@ func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope
 		s.parent = parent.inner
 	}
 	return &OuterScope{inner: s}
+}
+
+// WithCTEs adds the CTEs that the planner has planned already.
+func (o *OuterScope) WithCTEs(ctes map[string]*catalog.Table) *OuterScope {
+	o.inner.ctes = ctes
+	return o
+}
+
+// Enter is the scope of s, a query level below o (nil: the statement itself),
+// and the relations in its FROM.
+func (o *OuterScope) Enter(s *parser.SelectStmt, cat catalog.Catalog) (*OuterScope, []OuterRelation, error) {
+	c := &scope{cat: cat}
+	if o != nil {
+		c.parent = o.inner
+	}
+	if err := analyzeWith(s.With, c, true); err != nil {
+		return nil, nil, err
+	}
+	rels, err := buildSelectScopeIn(s, c)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.rels = rels
+	out, err := outerRelations(rels, nil)
+	return &OuterScope{inner: c}, out, err
 }
 
 // SetOuterScope wires the lexical-scope parent for the next Analyze call
@@ -2433,15 +2458,12 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		matched := matches[0]
 		col, ok := lookupColumn(matched.table, x.Column)
 		if !ok {
-			// `<rel>.tableoid` system-column resolution. M0100-0005y.
-			if strings.EqualFold(x.Column, "tableoid") {
-				return catalog.Type{Name: "oid"}, true, nil
-			}
-			// `<rel>.ctid` system-column resolution — NOT allowed for the
-			// `excluded` pseudo-table (qualifiedOnly) since EXCLUDED is not
-			// a stored tuple and has no system columns. M0097-0038.
-			if strings.EqualFold(x.Column, "ctid") && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelHasCtid(matched) {
-				return catalog.Type{Name: "tid"}, true, nil
+			// `<rel>.tableoid` and `<rel>.ctid`: only a relation has system
+			// columns, not a subquery, function or CTE, nor the `excluded`
+			// pseudo-table (qualifiedOnly), which is not a stored tuple.
+			// M0100-0005y, M0097-0038.
+			if t, is := systemColumnType(x.Column); is && (!matched.qualifiedOnly || matched.rowVersion) && scopeRelIsRelation(matched) {
+				return t, true, nil
 			}
 			// DML CTE tables have no columns registered; the planner
 			// resolves column types at execution time from the
@@ -2498,14 +2520,12 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		found = &t
 	}
 	if found == nil {
-		// Unqualified `tableoid` system column. PG raises ambiguous
-		// when more than one binding could supply it; for a single
-		// non-qualified rel we resolve it to that binding's tableoid.
-		// M0100-0005y.
-		if strings.EqualFold(x.Column, "tableoid") {
+		// Unqualified system column: ambiguous if more than one relation of
+		// this level has it. M0100-0005y, M0097-0038.
+		if t, is := systemColumnType(x.Column); is {
 			var match *scopeRel
 			for i := range ctx.rels {
-				if ctx.rels[i].qualifiedOnly {
+				if ctx.rels[i].qualifiedOnly || !scopeRelIsRelation(ctx.rels[i]) {
 					continue
 				}
 				if match != nil {
@@ -2514,28 +2534,23 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 				match = &ctx.rels[i]
 			}
 			if match != nil {
-				return catalog.Type{Name: "oid"}, true, nil
-			}
-		}
-		// Unqualified `ctid` system column. M0097-0038.
-		if strings.EqualFold(x.Column, "ctid") {
-			var match *scopeRel
-			for i := range ctx.rels {
-				if ctx.rels[i].qualifiedOnly || !scopeRelHasCtid(ctx.rels[i]) {
-					continue
-				}
-				if match != nil {
-					return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
-				}
-				match = &ctx.rels[i]
-			}
-			if match != nil {
-				return catalog.Type{Name: "tid"}, true, nil
+				return t, true, nil
 			}
 		}
 		return catalog.Type{}, false, nil
 	}
 	return *found, true, nil
+}
+
+// systemColumnType is the type of the system columns that can be read.
+func systemColumnType(name string) (catalog.Type, bool) {
+	switch strings.ToLower(name) {
+	case "tableoid":
+		return catalog.Type{Name: "oid"}, true
+	case "ctid":
+		return catalog.Type{Name: "tid"}, true
+	}
+	return catalog.Type{}, false
 }
 
 // wholeRowTypeAt resolves an unqualified name as a whole-row reference to a
@@ -3388,6 +3403,7 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			return nil, err
 		}
 		tbl = applyRangeVarColumnAliases(item.Base, tbl)
+		first := len(rels)
 		if item.Base.GroupedJoinUnaliased {
 			groupedRels, err := buildSelectScopeIn(item.Base.Subquery, &scope{parent: ctx, cat: ctx.cat})
 			if err != nil {
@@ -3422,17 +3438,39 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if grouped, err := groupedJoinRels(j.Right, ctx); err != nil {
 				return nil, err
 			} else if grouped != nil {
+				merged := mergedColumns(j, rels[first:], grouped)
 				for _, g := range grouped {
-					g.usingHidden = append(append([]string(nil), g.usingHidden...), j.Using...)
+					g.usingHidden = append(append([]string(nil), g.usingHidden...), merged...)
 					rels = append(rels, g)
 				}
 				continue
 			}
 			rt = applyRangeVarColumnAliases(j.Right, rt)
-			rels = append(rels, scopeRel{table: rt, alias: j.Right.Alias, usingHidden: j.Using})
+			right := scopeRel{table: rt, alias: j.Right.Alias}
+			right.usingHidden = mergedColumns(j, rels[first:], []scopeRel{right})
+			rels = append(rels, right)
 		}
 	}
 	return rels, nil
+}
+
+// mergedColumns names the columns that a join with USING or NATURAL merges.
+func mergedColumns(j parser.JoinExpr, left, right []scopeRel) []string {
+	if !j.Natural {
+		return j.Using
+	}
+	var names []string
+	for _, r := range right {
+		for _, c := range r.table.Columns {
+			for _, l := range left {
+				if _, ok := lookupColumn(l.table, c.Name); ok {
+					names = append(names, c.Name)
+					break
+				}
+			}
+		}
+	}
+	return names
 }
 
 // joinsMergeColumns reports a USING or NATURAL join inside a parenthesized

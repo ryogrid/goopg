@@ -1,0 +1,986 @@
+package executor
+
+import (
+	"fmt"
+	"slices"
+
+	"github.com/goopg/goopg/internal/access/transam/multixact"
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
+)
+
+// dml_local.go changes the rows of local tables for UPDATE and DELETE, with and
+// without FROM and USING (ExecUpdate, ExecDelete and ExecCrossPartitionUpdate in
+// nodeModifyTable.c). A row is changed as soon as the scan finds it. The scan
+// does not meet the versions that the command writes: their command id hides
+// them.
+
+// dmlMember is a local table whose rows the statement changes: the target
+// itself, an inheritance child or a partition.
+type dmlMember struct {
+	tbl  *catalog.Table
+	rel  storage.RelFileNode
+	cols []catalog.Column
+	// colMap has the table's column for each column of the target; it is nil if
+	// they are the same.
+	colMap    []int
+	partition bool
+
+	// setRefs are the columns that SET reads, for updateSetRefCols.
+	setRefs    []int
+	setRefsAll bool
+
+	// match is a condition besides those of the statement.
+	match func(Row) bool
+
+	// quals are the conditions of the statement for a joined row; own are those
+	// of them that read the target only, joint those that read more.
+	quals, own, joint []optimizer.Expr
+
+	refs *bool // the answer of referenced
+
+	attrs *indexAttrs
+}
+
+// indexAttrs are the columns that the indexes of a table use: those of keys, and
+// the others of INCLUDE, predicates and expressions.
+type indexAttrs struct{ key, other []int }
+
+// indexChanged is HeapDetermineColumnsInfo: whether the values of index keys, or
+// of any column that an index uses, differ. The columns of SET do not tell it if a
+// trigger or a generated column has changed another one.
+func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
+	if m.attrs == nil {
+		m.attrs = &indexAttrs{}
+		for _, idx := range ctx.Catalog.IndexesOnTable(m.tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			for i, col := range m.cols {
+				if slices.Contains(idx.Columns, col.Name) {
+					m.attrs.key = append(m.attrs.key, i)
+				} else if slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
+					slices.Contains(indexExpressionColumns(idx, m.tbl), col.Name) {
+					m.attrs.other = append(m.attrs.other, i)
+				}
+			}
+		}
+	}
+	differ := func(attrs []int) bool {
+		return slices.ContainsFunc(attrs, func(i int) bool {
+			a, b := old[i], new[i]
+			return a.IsNull() != b.IsNull() || !a.IsNull() && (!datumEquals(a, b) || a.Format() != b.Format())
+		})
+	}
+	key = differ(m.attrs.key)
+	return key, key || differ(m.attrs.other)
+}
+
+// referenced says whether foreign keys refer to the table. It looks at all
+// tables, so it is asked only if the answer matters.
+func (m *dmlMember) referenced(ctx *Context) bool {
+	if m.refs == nil {
+		is := fkReferenced(ctx, m.tbl)
+		m.refs = &is
+	}
+	return *m.refs
+}
+
+// toTarget returns row in the column order of the target.
+func (m *dmlMember) toTarget(row Row) Row { return inParentOrder(row, m.colMap) }
+
+// detoasted returns row with its out-of-line values.
+func (m *dmlMember) detoasted(ctx *Context, row Row) (Row, error) {
+	if !needsDetoast(row) {
+		return row, nil
+	}
+	return DetoastRow(ctx, m.rel, m.cols, row)
+}
+
+// dmlMembers returns the local tables that a statement on target changes, and
+// locks them.
+func dmlMembers(ctx *Context, target *catalog.Table, only bool, tree *foreignTree, refused string) ([]*dmlMember, error) {
+	tables := []*catalog.Table{target}
+	partition := map[uint32]bool{}
+	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && !only {
+		db := catalog.NamespaceDBOid(target.DBOid)
+		for _, leaf := range collectDMLPartitionLeaves(im, target.OID, ctx.Snap.PartitionDetachEpoch, db) {
+			partition[leaf.OID] = true
+			tables = append(tables, leaf)
+		}
+		tables = append(tables, im.AllInheritors(target.OID, db, sessionTempOwner(ctx))...)
+	}
+	tables = tree.locals(tables)
+	if refused == "" {
+		if err := refuseForeignHeap(ctx, tables...); err != nil {
+			return nil, err
+		}
+	} else if err := refuseForeignTarget(ctx, refused, tables...); err != nil {
+		return nil, err
+	}
+	members := make([]*dmlMember, 0, len(tables))
+	for _, tbl := range tables {
+		m := &dmlMember{tbl: tbl, rel: ctx.Catalog.RelFileNode(tbl), cols: tbl.Columns, partition: partition[tbl.OID]}
+		if tbl != target {
+			if err := ctx.acquireRelLock(m.rel, lmgr.RowExclusiveLock); err != nil {
+				return nil, err
+			}
+			if !partitionColOrderMatches(target.Columns, tbl.Columns) {
+				m.colMap = buildInheritColMap(target.Columns, tbl.Columns)
+			}
+		}
+		members = append(members, m)
+	}
+	return members, nil
+}
+
+// joinRows calls fn with every combination of a row of each set.
+func joinRows(sets [][]Row, prefix Row, fn func(Row) error) error {
+	if len(sets) == 0 {
+		return fn(prefix)
+	}
+	for _, row := range sets[0] {
+		if len(prefix) > 0 {
+			row = append(prefix[:len(prefix):len(prefix)], row...)
+		}
+		if err := joinRows(sets[1:], row, fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// joinSets collects the rows of the items of FROM or USING that meet the
+// conditions which read one item only, and gives each member of target its
+// conditions. As in a join, a condition on several items is not looked at for rows
+// that others have dropped.
+func joinSets(ctx *Context, target *catalog.Table, members []*dmlMember, nodes []optimizer.Node, pred optimizer.Expr) ([][]Row, error) {
+	widths := []int{len(target.Columns)}
+	for _, n := range nodes {
+		widths = append(widths, len(n.Output()))
+	}
+	var alone [][]optimizer.Expr
+	var quals, own, joint []optimizer.Expr
+	if len(nodes) > 0 {
+		var equal []optimizer.Expr
+		alone, equal, joint = optimizer.JoinQuals(pred, widths...)
+		own, joint = alone[0], slices.Concat(equal, joint)
+		quals = slices.Concat(slices.Concat(alone...), joint)
+	} else if pred != nil {
+		quals = []optimizer.Expr{pred}
+		own = quals
+	}
+	for _, m := range members {
+		m.quals, m.own, m.joint = quals, own, joint
+		if m.tbl != target {
+			for _, q := range []*[]optimizer.Expr{&m.quals, &m.own, &m.joint} {
+				*q = optimizer.RetargetTableOid(*q, target.OID, m.tbl.OID)
+			}
+		}
+	}
+	sets := make([][]Row, len(nodes))
+	before := widths[0]
+	for i, n := range nodes {
+		rows, err := collectNodeRows(n, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if quals := alone[i+1]; len(quals) > 0 {
+			joined := make(Row, before+widths[i+1])
+			kept := rows[:0]
+			for _, row := range rows {
+				copy(joined[before:], row)
+				if ok, err := allHold(ctx, quals, &MaterializedSlot{row: joined}); err != nil {
+					return nil, err
+				} else if ok {
+					kept = append(kept, row)
+				}
+			}
+			rows = kept
+		}
+		sets[i] = rows
+		before += widths[i+1]
+	}
+	return sets, nil
+}
+
+// allHold is ExecQual: it stops at the first condition that is not true.
+func allHold(ctx *Context, quals []optimizer.Expr, slot SlotView) (bool, error) {
+	for _, q := range quals {
+		v, err := evalExprSlot(q, slot, ctx)
+		if err != nil || v.IsNull() || v.Kind != KindBool || !v.BoolValue() {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// rowQualifies evaluates conditions of the statement for a version of a row of m,
+// joined with from. at is what ctid reads.
+func rowQualifies(ctx *Context, m *dmlMember, quals []optimizer.Expr, version, from Row, at storage.ItemPointer) (bool, error) {
+	if m.match != nil && !m.match(version) {
+		return false, nil
+	}
+	if len(quals) == 0 {
+		return true, nil
+	}
+	row, err := m.detoasted(ctx, version)
+	if err != nil {
+		return false, err
+	}
+	row = withJoined(m.toTarget(row), from)
+	return allHold(ctx, quals, &MaterializedSlot{row: row, hasCTID: true, ctidBlock: uint32(at.Block), ctidOff: at.Offset})
+}
+
+// memberExprs are expressions with the tableoid of each member of the target.
+type memberExprs map[uint32][]optimizer.Expr
+
+func (e *memberExprs) of(exprs []optimizer.Expr, target, tbl *catalog.Table) []optimizer.Expr {
+	if tbl.OID == target.OID {
+		return exprs
+	}
+	own, ok := (*e)[tbl.OID]
+	if !ok {
+		own = optimizer.RetargetTableOid(exprs, target.OID, tbl.OID)
+		if *e == nil {
+			*e = memberExprs{}
+		}
+		(*e)[tbl.OID] = own
+	}
+	return own
+}
+
+func withJoined(row, from Row) Row {
+	if len(from) == 0 {
+		return row
+	}
+	return append(append(make(Row, 0, len(row)+len(from)), row...), from...)
+}
+
+// ownCommand gives the statement a command id if its caller has none, so that
+// its scan does not meet what it writes. The returned function takes it back.
+func (c *Context) ownCommand() func() {
+	if c.CmdID != storage.InvalidCommandId {
+		return func() {}
+	}
+	c.GetCurrentCommandId(true)
+	c.CommandCounterIncrement()
+	c.CmdID = c.GetCurrentCommandId(true)
+	return func() {
+		c.CommandCounterIncrement()
+		c.CmdID = storage.InvalidCommandId
+	}
+}
+
+// scanMembers finds the rows of m that meet the conditions, and calls change for
+// each of them, once for each row of the join. change says whether it is done
+// with the row: PostgreSQL skips the other join rows then, as rows that the
+// command itself has changed.
+func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr storage.ItemPointer, row, from Row) (bool, error)) error {
+	var scanPred optimizer.Expr
+	recheck := len(sets) > 0 || m.colMap != nil || m.match != nil
+	if !recheck {
+		if len(m.own) > 0 {
+			scanPred = m.own[0]
+		}
+	}
+	pair := MaterializedSlot{hasCTID: true} // the target's row and a joined one
+	return scanMatching(ctx, m.rel, m.tbl.OID, m.cols, scanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
+		ptr := storage.ItemPointer{Block: blk, Offset: slot}
+		if recheck {
+			if ok, err := rowQualifies(ctx, m, m.own, row, nil, ptr); err != nil || !ok {
+				return err
+			}
+		}
+		if len(sets) == 0 {
+			_, err := change(ptr, row, nil)
+			return err
+		}
+		done := false
+		if len(m.joint) > 0 {
+			whole, err := m.detoasted(ctx, row)
+			if err != nil {
+				return err
+			}
+			pair.row = append(pair.row[:0], m.toTarget(whole)...)
+			pair.ctidBlock, pair.ctidOff = uint32(blk), slot
+		}
+		width := len(pair.row)
+		return joinRows(sets, nil, func(from Row) error {
+			if len(m.joint) > 0 {
+				pair.row = append(pair.row[:width], from...)
+				if ok, err := allHold(ctx, m.joint, &pair); err != nil || !ok {
+					return err
+				}
+			}
+			if done {
+				return nil
+			}
+			var err error
+			done, err = change(ptr, row, from)
+			return err
+		})
+	})
+}
+
+// updateRow makes a new version of the row at ptr, whose version row the scan
+// found.
+func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
+	ctx := o.ctx
+	if err := o.reach(m.tbl, &o.retRows); err != nil {
+		return false, err
+	}
+	newRow, err := o.newVersion(m, row, from)
+	if err != nil {
+		return false, err
+	}
+	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusNoKeyUpdate}
+	if o.keysChanged {
+		t.req = multixact.StatusUpdate
+	}
+	// recheck is EvalPlanQual for the version latest, which another transaction
+	// wrote.
+	recheck := func(latest Row) (bool, error) {
+		if o.merge != nil {
+			o.merge.latest, o.merge.ptr = latest, t.ptr
+			return false, nil
+		}
+		ok, err := rowQualifies(ctx, m, m.quals, latest, from, t.ptr)
+		if err != nil || !ok {
+			return false, err
+		}
+		row = latest
+		newRow, err = o.newVersion(m, row, from)
+		return err == nil, err
+	}
+	// otherColumns says that columns besides those of SET may change.
+	otherColumns := m.tbl != o.plan.Table || slices.ContainsFunc(m.cols, func(c catalog.Column) bool { return c.GeneratedExpr != "" })
+	if tableHasTrigger(m.tbl, "before", "update", true) {
+		latest, gone, err := o.merge.lockRow(t)
+		if err != nil || gone {
+			return false, err
+		}
+		if latest != nil {
+			if ok, err := recheck(latest); err != nil || !ok {
+				return false, err
+			}
+		}
+		ret, ok, err := fireTriggersCols(ctx, m.tbl, "before", "update", row, newRow, o.updateColumns())
+		if err != nil || !ok {
+			return false, err
+		}
+		newRow = ret
+		if err := computeStoredGenerated(ctx, m.tbl, m.cols, newRow); err != nil {
+			return false, err
+		}
+		otherColumns = true
+	}
+	deleteFired := false
+	for {
+		dst, dstRow, err := o.leaves(m, newRow)
+		noPartition := err
+		moves := dst != nil || isNoPartition(err)
+		if err != nil && !moves {
+			return false, err
+		}
+		if moves {
+			// The row goes to another partition: ExecCrossPartitionUpdate.
+			t.req = multixact.StatusUpdate
+			if !deleteFired && tableHasTrigger(m.tbl, "before", "delete", true) {
+				latest, gone, err := o.merge.lockRow(t)
+				if err != nil || gone {
+					return false, err
+				}
+				if latest != nil {
+					if ok, err := recheck(latest); err != nil || !ok {
+						return false, err
+					}
+					continue
+				}
+				if _, ok, err := fireTriggers(ctx, m.tbl, "before", "delete", row, nil); err != nil || !ok {
+					return false, err
+				}
+				deleteFired = true
+			}
+			if err := o.checkMoveReferences(m); err != nil {
+				return false, err
+			}
+			if dst != nil && m.referenced(ctx) {
+				if err := waitForReferencingInserts(ctx, o.plan.Table, m.toTarget(row), remapRowForPartition(dst.Columns, o.plan.Table.Columns, dstRow)); err != nil {
+					return false, err
+				}
+			}
+			moved, err := t.stamp(true)
+			if err != nil {
+				return false, err
+			}
+			if moved && dst == nil {
+				// Only the insert that comes after the delete looks for a partition.
+				return false, noPartition
+			}
+			if moved {
+				return true, o.moveRow(m, dst, t.ptr, row, dstRow, from)
+			}
+		} else {
+			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow); err != nil {
+				return false, err
+			}
+			if o.keyMayChange(m) && m.referenced(ctx) {
+				if err := waitForReferencingInserts(ctx, m.tbl, row, newRow); err != nil {
+					return false, err
+				}
+			}
+			hot := o.hot && m.tbl == o.plan.Table
+			if otherColumns {
+				key, any := m.indexChanged(ctx, row, newRow)
+				if key {
+					t.req = multixact.StatusUpdate
+				}
+				hot = hot && !any
+			}
+			stored, ok, err := t.update(m.tbl, row, newRow, hot)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, o.updated(m, t.ptr, stored, row, newRow, from)
+			}
+		}
+		verb := "updated"
+		if moves {
+			verb = "deleted"
+		}
+		latest, gone, err := o.merge.settleRow(t, verb)
+		if err != nil || gone {
+			return false, err
+		}
+		if latest != nil {
+			if ok, err := recheck(latest); err != nil || !ok {
+				return false, err
+			}
+		}
+	}
+}
+
+// condition is what a row of the target has to meet.
+func (o *updateOp) condition() optimizer.Expr {
+	if len(o.plan.FromScans) > 0 {
+		return o.plan.FromPred
+	}
+	return o.pred
+}
+
+// newVersion evaluates SET for a version of a row of m, joined with from. A
+// column that is not assigned keeps its out-of-line value.
+func (o *updateOp) newVersion(m *dmlMember, version, from Row) (Row, error) {
+	ctx, cols := o.ctx, o.plan.Table.Columns
+	var read Row
+	var err error
+	if m.colMap == nil && len(from) == 0 && o.merge == nil {
+		read, err = detoastUpdateEvalRow(ctx, m.rel, m.cols, version, m.setRefs, m.setRefsAll)
+	} else if read, err = m.detoasted(ctx, version); err == nil {
+		read = withJoined(m.toTarget(read), from)
+	}
+	if err != nil {
+		return nil, err
+	}
+	// A subquery for several columns is evaluated once for each row.
+	clear(ctx.MultiAssignSubqCache)
+	old := m.toTarget(version)
+	row := make(Row, len(cols))
+	copy(row, old)
+	set := o.set.of(o.plan.Set, o.plan.Table, m.tbl)
+	isSet := func(i int) bool { return i < len(set) && set[i] != nil }
+	for i := range cols {
+		if isSet(i) {
+			if d, ok := o.given[i]; ok {
+				row[i] = d
+			} else if row[i], err = evalExpr(set[i], read, ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := coerceRowForConstraintChecks(cols, row, isSet, ctx, o.plan.Pos()); err != nil {
+		return nil, err
+	}
+	if m.colMap != nil {
+		row = remapParentRowToChild(row, version, cols, m.cols)
+	}
+	if tableHasTrigger(m.tbl, "before", "update", true) {
+		// The trigger does not see the generated columns, and they are computed
+		// from what it returns.
+		for i := range m.cols {
+			if m.cols[i].GeneratedExpr != "" {
+				row[i] = NullDatum
+			}
+		}
+		return row, nil
+	}
+	return row, computeStoredGenerated(ctx, m.tbl, m.cols, row)
+}
+
+// leaves returns the other partition that newRow belongs to, and the row in its
+// column order; for a foreign table, in the target's.
+func (o *updateOp) leaves(m *dmlMember, newRow Row) (*catalog.Table, Row, error) {
+	target := o.plan.Table
+	if target.PartitionMethod == "" {
+		if !o.isPartition {
+			return nil, nil, nil
+		}
+		// The row cannot leave the table that the statement names.
+		return nil, nil, checkPartitionConstraint(o.ctx, target, target.Columns, m.toTarget(newRow), nil)
+	}
+	dst, err := findLeafPartition(o.ctx, target, m.toTarget(newRow))
+	if err != nil {
+		return nil, nil, err
+	}
+	if dst.OID == m.tbl.OID {
+		return nil, nil, nil
+	}
+	// What is stored elsewhere cannot point into this table's TOAST table.
+	full, err := m.detoasted(o.ctx, newRow)
+	if err != nil {
+		return nil, nil, err
+	}
+	row := m.toTarget(full)
+	if dst.ForeignServerName != "" {
+		if err := o.tree.checkRoute(dst); err != nil {
+			return nil, nil, err
+		}
+		return dst, row, nil
+	}
+	return dst, remapRowForPartition(o.plan.Table.Columns, dst.Columns, row), nil
+}
+
+// keyMayChange is false if no key of m that a foreign key can refer to changes.
+func (o *updateOp) keyMayChange(m *dmlMember) bool {
+	return o.keysChanged || m.tbl != o.plan.Table || tableHasTrigger(m.tbl, "before", "update", true)
+}
+
+// checkMoveReferences refuses to move a row out of a partition if a foreign key
+// refers to a table between it and the target (ExecCrossPartitionUpdateForeignKey).
+func (o *updateOp) checkMoveReferences(m *dmlMember) error {
+	im, ok := o.ctx.Catalog.(*catalog.InMemory)
+	if !ok || !m.referenced(o.ctx) {
+		return nil
+	}
+	target := o.plan.Table
+	for up := partitionParentTable(im, m.tbl); up != nil && up.OID != target.OID; up = partitionParentTable(im, up) {
+		for _, ref := range im.FindFKsReferencingTable(up) {
+			if ref.FK.NotEnforced {
+				continue
+			}
+			return &ExecError{Code: "0A000", Pos: o.plan.Pos(),
+				Message: "cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key",
+				Detail:  fmt.Sprintf("A foreign key points to ancestor \"%s\" but not the root ancestor \"%s\".", up.Name, target.Name),
+				Hint:    fmt.Sprintf("Consider defining the foreign key on table \"%s\".", target.Name)}
+		}
+	}
+	return nil
+}
+
+// moveRow inserts the row that was deleted from m into the partition dst.
+func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPointer, oldRow, row, joined Row) error {
+	ctx := o.ctx
+	oldParent, err := m.detoasted(ctx, oldRow)
+	if err != nil {
+		return err
+	}
+	oldParent = m.toTarget(oldParent)
+	// The row is gone for the foreign keys that refer to the partition itself. For
+	// those that refer to the target it has changed (below).
+	var action *fkEvent
+	if m.referenced(ctx) {
+		action = action.withAction(m.tbl, oldRow, nil)
+		action.direct = true
+	}
+	if err := queueAfterRowEvent(ctx, m.tbl, "delete", oldRow, nil, nil, action); err != nil {
+		return err
+	}
+	if dst.ForeignServerName != "" {
+		// The router counts the row, if a trigger did not drop it, and has it for
+		// RETURNING.
+		return o.route.insert(dst, row, o.storedForeign(dst, oldParent, joined))
+	}
+	if tableHasTrigger(dst, "before", "insert", true) {
+		ret, ok, err := fireTriggers(ctx, dst, "before", "insert", nil, row)
+		if err != nil || !ok {
+			return err
+		}
+		row = ret
+	}
+	if err := computeStoredGenerated(ctx, dst, dst.Columns, row); err != nil {
+		return err
+	}
+	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row); err != nil {
+		return err
+	}
+	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos()); err != nil {
+		return err
+	}
+	rel := ctx.Catalog.RelFileNode(dst)
+	ptr, err := writeHeapRowReturning(ctx, rel, dst.Columns, row)
+	if err != nil {
+		return err
+	}
+	if err := ssiRecordTupleInsert(ctx, rel, ptr.Block); err != nil {
+		return err
+	}
+	if err := maintainUniqueIndexesForInsert(ctx, dst, dst.Columns, row, ptr); err != nil {
+		return err
+	}
+	parentRow := remapRowForPartition(dst.Columns, o.plan.Table.Columns, row)
+	if err := queueAfterRowEvent(ctx, dst, "insert", nil, row, nil, fkCheckOf(ctx, o.plan.Table, dst, ptr, nil, parentRow, o.plan.Table.ForeignKeys)); err != nil {
+		return err
+	}
+	if m.referenced(ctx) {
+		var changed *fkEvent
+		changed = changed.withAction(o.plan.Table, oldParent, parentRow)
+		if err := queueAfterRowEvent(ctx, o.plan.Table, "", nil, nil, nil, changed); err != nil {
+			return err
+		}
+	}
+	return o.changed(dst, from, ptr, oldParent, parentRow, joined)
+}
+
+// updated is ExecUpdateEpilogue.
+func (o *updateOp) updated(m *dmlMember, old, stored storage.ItemPointer, oldRow, newRow, from Row) error {
+	var check *fkEvent
+	switch {
+	case m.partition:
+		check = fkCheckOf(o.ctx, o.plan.Table, m.tbl, stored, m.toTarget(oldRow), m.toTarget(newRow), o.fks)
+	case m.tbl == o.plan.Table:
+		check = fkCheckOf(o.ctx, m.tbl, m.tbl, stored, oldRow, newRow, o.fks)
+	default:
+		check = fkCheckOf(o.ctx, m.tbl, m.tbl, stored, oldRow, newRow, m.tbl.ForeignKeys)
+	}
+	if o.keyMayChange(m) && m.referenced(o.ctx) {
+		check = check.withAction(m.tbl, oldRow, newRow)
+	}
+	if err := queueAfterRowEvent(o.ctx, m.tbl, "update", oldRow, newRow, o.updateColumns(), check); err != nil {
+		return err
+	}
+	o.syncPgClassRelStats(newRow) // M0146-0064
+	if o.plan.ViewCheckQual == nil && len(o.plan.Returning) == 0 && !o.merge.returning() {
+		o.rowsAffected++
+		return nil
+	}
+	newRow, err := m.detoasted(o.ctx, newRow)
+	if err != nil {
+		return err
+	}
+	if o.plan.OldNewAt > 0 || o.merge != nil {
+		if oldRow, err = m.detoasted(o.ctx, oldRow); err != nil {
+			return err
+		}
+	}
+	return o.changed(m.tbl, old, stored, m.toTarget(oldRow), m.toTarget(newRow), from)
+}
+
+// changed checks the condition of a view, and evaluates RETURNING. The rows are
+// in the target's column order; tbl has the new one.
+func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, oldRow, newRow, from Row) error {
+	if o.plan.ViewCheckQual != nil {
+		if err := checkViewCheckOption(o.ctx, o.check.of([]optimizer.Expr{o.plan.ViewCheckQual}, o.plan.Table, tbl)[0], o.plan.ViewCheckName, newRow); err != nil {
+			return withFailingRow(o.ctx, err, o.plan.Table.Columns, newRow)
+		}
+	}
+	o.rowsAffected++
+	if o.merge != nil {
+		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow)
+	}
+	o.retFrom, o.retOldTID = tbl, old
+	o.retTID, o.hasRetTID = stored, true
+	return o.appendUpdateRetRowWithFrom(oldRow, newRow, from)
+}
+
+// prepare finds out what SET changes.
+func (o *updateOp) prepare() {
+	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateChangesIndexKeys(o.plan, o.ctx)
+	o.fks = o.childFKsToRecheck()
+	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+		o.isPartition = partitionParentTable(im, o.plan.Table) != nil
+	}
+}
+
+// updateLocal changes the rows of the local members.
+func (o *updateOp) updateLocal() error {
+	ctx := o.ctx
+	defer ctx.ownCommand()()
+	if err := o.begin(ctx, o.plan); err != nil {
+		return err
+	}
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.tree, optimizer.ForeignUpdateRefused)
+	if err != nil {
+		return err
+	}
+	sets, err := joinSets(ctx, o.plan.Table, members, o.plan.FromScans, o.condition())
+	if err != nil {
+		return err
+	}
+	o.prepare()
+	for _, m := range members {
+		if m.colMap == nil {
+			m.setRefs, m.setRefsAll = updateSetRefCols(o.plan.Set, len(m.cols))
+		}
+		if len(sets) == 0 && len(members) == 1 && o.plan.Tree == nil && o.idxScan != nil && o.idxScan.Key != nil {
+			// One equality key; the scan below does any other index condition.
+			err = o.updateViaIndex(m)
+		} else {
+			err = scanMembers(ctx, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+				return o.updateRow(m, ptr, row, from)
+			})
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteRow deletes the row at ptr, whose version row the scan found.
+func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Row) (bool, error) {
+	ctx := o.ctx
+	if err := o.reach(m.tbl, &o.retRows); err != nil {
+		return false, err
+	}
+	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusUpdate}
+	recheck := func(latest Row) (bool, error) {
+		if o.merge != nil {
+			o.merge.latest, o.merge.ptr = latest, t.ptr
+			return false, nil
+		}
+		ok, err := rowQualifies(ctx, m, m.quals, latest, from, t.ptr)
+		if ok {
+			row = latest
+		}
+		return ok, err
+	}
+	if tableHasTrigger(m.tbl, "before", "delete", true) {
+		latest, gone, err := o.merge.lockRow(t)
+		if err != nil || gone {
+			return false, err
+		}
+		if latest != nil {
+			if ok, err := recheck(latest); err != nil || !ok {
+				return false, err
+			}
+		}
+		if _, ok, err := fireTriggers(ctx, m.tbl, "before", "delete", row, nil); err != nil || !ok {
+			return false, err
+		}
+	}
+	for {
+		if m.referenced(ctx) {
+			if err := waitForReferencingInserts(ctx, m.tbl, row, nil); err != nil {
+				return false, err
+			}
+		}
+		if ok, err := t.stamp(false); err != nil {
+			return false, err
+		} else if ok {
+			var action *fkEvent
+			if m.referenced(ctx) {
+				action = action.withAction(m.tbl, row, nil)
+			}
+			if err := queueAfterRowEvent(ctx, m.tbl, "delete", row, nil, nil, action); err != nil {
+				return false, err
+			}
+			if m.partition {
+				// Until partitions have copies of their parent's triggers (P14-5).
+				if err := queueAfterRowTriggers(ctx, o.plan.Table, "delete", m.toTarget(row), nil, nil); err != nil {
+					return false, err
+				}
+			}
+			break
+		}
+		latest, gone, err := o.merge.settleRow(t, "deleted")
+		if err != nil || gone {
+			return false, err
+		}
+		if latest != nil {
+			if ok, err := recheck(latest); err != nil || !ok {
+				return false, err
+			}
+		}
+	}
+	o.rowsAffected++
+	if len(o.plan.Returning) == 0 && !o.merge.returning() {
+		return true, nil
+	}
+	full, err := m.detoasted(ctx, row)
+	if err != nil {
+		return false, err
+	}
+	if o.merge != nil {
+		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, m.toTarget(full), nil)
+	}
+	o.retTID, o.hasRetTID, o.retFrom = t.ptr, true, m.tbl
+	return true, o.appendDeleteRetRowWithUsing(m.toTarget(full), from)
+}
+
+func (o *deleteOp) condition() optimizer.Expr {
+	if len(o.plan.UsingScans) > 0 {
+		return o.plan.UsingPred
+	}
+	return o.pred
+}
+
+// deleteLocal deletes the rows of the local members.
+func (o *deleteOp) deleteLocal() error {
+	ctx := o.ctx
+	defer ctx.ownCommand()()
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.tree, optimizer.ForeignDeleteRefused)
+	if err != nil {
+		return err
+	}
+	if err := o.tree.read(); err != nil {
+		return err
+	}
+	sets, err := joinSets(ctx, o.plan.Table, members, o.plan.UsingScans, o.condition())
+	if err != nil {
+		return err
+	}
+	for _, m := range members {
+		err := scanMembers(ctx, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+			return o.deleteRow(m, ptr, row, from)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stamp marks the version as deleted, by an UPDATE that makes a new one or by a
+// DELETE; moved says that the new one is in another partition. ok is false if the
+// row has changed: the caller has to settle it.
+func (t *rowTarget) stamp(moved bool) (ok bool, err error) {
+	s, tup, err := t.pin()
+	if err != nil || s == nil {
+		return false, err
+	}
+	old, err := tup.MarshalBinary()
+	if err == nil {
+		if moved {
+			err = stampMovedPartitionOldTuple(t.ctx, s.Page(), t.ptr.Offset)
+		} else {
+			err = stampUpdaterXmaxNonHOT(t.ctx, s.Page(), t.ptr.Offset, tup.Header, t.req == multixact.StatusUpdate)
+		}
+	}
+	if err == nil {
+		err = markHeapDeleteDirtyAndClearVM(t.ctx, s, t.rel, t.ptr.Block, t.ptr.Offset, effectiveWriterXID(t.ctx), old)
+	}
+	s.Unlock()
+	t.ctx.Pool.Unpin(s)
+	if err != nil {
+		return false, err
+	}
+	return true, ssiRecordTupleWrite(t.ctx, t.rel, t.ptr.Block, t.ptr.Offset)
+}
+
+// update makes newRow the next version of the row, with its index entries. ok is
+// as for stamp. The unique checks come after the old version is marked deleted,
+// so that they do not take it for a duplicate.
+func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (stored storage.ItemPointer, ok bool, err error) {
+	ctx := t.ctx
+	if hot {
+		var slot uint16
+		used, err := tryApplyHOTUpdateOut(ctx, t.rel, t.cols, t.ptr.Block, t.ptr.Offset, newRow, &slot)
+		if err != nil {
+			return stored, false, err
+		}
+		if used {
+			return storage.ItemPointer{Block: t.ptr.Block, Offset: slot}, true, ssiRecordTupleWrite(ctx, t.rel, t.ptr.Block, t.ptr.Offset)
+		}
+	}
+	if ok, err = t.stamp(false); err != nil || !ok {
+		return stored, ok, err
+	}
+	if err = checkUniqueIndexesForUpdate(ctx, tbl, t.cols, oldRow, newRow, false, 0); err != nil {
+		return stored, false, err
+	}
+	if stored, err = writeHeapRowReturning(ctx, t.rel, t.cols, newRow); err != nil {
+		return stored, false, err
+	}
+	if err = maintainUniqueIndexesForInsert(ctx, tbl, t.cols, newRow, stored); err != nil {
+		return stored, false, err
+	}
+	return stored, true, stampOldCtid(ctx, t.rel, t.ptr.Block, t.ptr.Offset, stored)
+}
+
+// updateViaIndex is updateLocal for a table where an index has the rows for an
+// equality condition. The rows are collected first: the index cannot be changed
+// while it is read.
+func (o *updateOp) updateViaIndex(m *dmlMember) error {
+	ctx, ix := o.ctx, o.idxScan
+	tree, err := openIndexBTree(ctx, ix.Index, ctx.Catalog.IndexRelFileNode(ix.Index))
+	if err != nil {
+		return &ExecError{Code: "XX000", Pos: ix.Pos(), Message: err.Error()}
+	}
+	key, err := evalExpr(ix.Key, nil, ctx)
+	if err != nil || key.IsNull() {
+		return err
+	}
+	col, ok := ctx.Catalog.LookupColumn(ix.Table, ix.Index.Columns[0])
+	if !ok {
+		return &ExecError{Code: "XX000", Pos: ix.Pos(), Message: fmt.Sprintf("indexed column %q not found on table %q", ix.Index.Columns[0], ix.Table.Name)}
+	}
+	lo, bad := ctx.indexProbeKey(ix.Index, []indexProbeKeyPart{{col: col, val: key, pos: ix.Key.Pos()}})
+	if bad != nil {
+		return bad
+	}
+	hi := lo
+	if len(ix.Index.Columns) > 1 {
+		hi = ctx.compositeUpperBound(ix.Index, lo)
+	}
+	type found struct {
+		ptr storage.ItemPointer
+		row Row
+	}
+	var rows []found
+	seen := map[storage.ItemPointer]bool(nil)
+	err = tree.RangeScan(lo, hi, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: m.rel, Block: ptr.Block})
+		if err != nil {
+			return false, err
+		}
+		s.RLock()
+		tup, slot, visible := followHOTChain(s.Page(), ptr.Offset, ctx.Snap, ctx.Tx.XID, ctx.MultiXact, ctx.CmdID, ctx.comboStore(), ctx.subxactResolver())
+		s.RUnlock()
+		ctx.Pool.Unpin(s)
+		if !visible {
+			return true, nil
+		}
+		// Every update that is not HOT leaves an entry behind until VACUUM, and
+		// all of them lead to the same version.
+		at := storage.ItemPointer{Block: ptr.Block, Offset: slot}
+		if len(rows) > 0 {
+			if seen == nil {
+				seen = map[storage.ItemPointer]bool{rows[0].ptr: true}
+			}
+			if seen[at] {
+				return true, nil
+			}
+			seen[at] = true
+		}
+		row := make(Row, len(m.cols))
+		if err := DecodeRowIntoMctxPGTuple(row, m.cols, tup.Data, tup.Bitmap, int(tup.Header.Infomask2&0x07FF), nil); err != nil {
+			return true, nil // as scanMatching
+		}
+		applyEnumColumns(row, ctx.enumColumns(m.cols))
+		if ok, err := rowQualifies(ctx, m, m.quals, row, nil, at); err != nil || !ok {
+			return err == nil, err
+		}
+		rows = append(rows, found{at, row})
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if _, err := o.updateRow(m, r.ptr, r.row, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}

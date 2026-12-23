@@ -1,6 +1,6 @@
 # 11 — Types, functions and expressions in the core
 
-- Status: proposed
+- Status: in progress
 - Date: 2026-12-23
 
 Oracle: PostgreSQL 18.3 under `postgres/`; C paths are relative to `src/backend` unless they say otherwise. goopg paths are relative
@@ -38,7 +38,7 @@ Everything here is core work without mention of foreign tables, except §13 (val
     INSERT INTO u VALUES (1, 'new') ON CONFLICT (k) DO NOTHING;   -- PostgreSQL: 55P03; goopg: INSERT 0 1
     -- after COMMIT or ROLLBACK of session 1 the primary key 1 is there twice
 
-75 of 75 runs, PostgreSQL 0 of 75: DO NOTHING and DO UPDATE; `lock_timeout`, `statement_timeout` and `pg_cancel_backend`; session 1 updating, deleting, changing the key or having
+(Fixed for ON CONFLICT with P15-0a.) 75 of 75 runs, PostgreSQL 0 of 75: DO NOTHING and DO UPDATE; `lock_timeout`, `statement_timeout` and `pg_cancel_backend`; session 1 updating, deleting, changing the key or having
 inserted it; commit or rollback; READ COMMITTED and REPEATABLE READ; partitioned table; second unique index. Without an interruption it does not occur (0 of 15).
 
 **Cause.** `probeArbiterWaiting` (`executor/operators_upsert.go:1021-1024`) answers a failed `WaitForXID` with "no conflict, no error". `applyInsert` leaves the arbiter index out of its
@@ -55,8 +55,15 @@ script then equal PostgreSQL, with its messages.
 | SELECT ... FOR UPDATE (`operators_lockrows.go:1670`) | returns the old row at once, without a lock on it | 57014 |
 | INSERT of the key (`operators_storage.go:10530`) | 23505 instead of 57014 | 57014 |
 
-Read as the same mistake, not run: `operators_storage.go:329`, `operators_lockrows.go` 1626, 1817, 2659. Every site returns `statementCanceled`. The comments say that the silent end serves connections that close and the drain of the isolation runner,
-so the isolation tests must run.
+(Fixed with P15-0b, together with the sites that were only read as the same mistake: the wait for a catalog row, both waits of `operators_lockrows.go`, the foreign key waits, the speculative
+token, `VACUUM`'s ACL wait and `CREATE`/`DROP INDEX CONCURRENTLY`.) Every site returns `statementCanceled`, whatever ended the wait. A closed connection gets the same error; there is nobody to read it.
+
+**Found while testing it, fixed with it** (all compared with PostgreSQL):
+
+- A plain INSERT of a key whose row an open transaction has deleted or updated answered 23505 at once; `_bt_check_unique` waits for that transaction and decides then.
+- In REPEATABLE READ and SERIALIZABLE the duplicate found after the wait was 40001; PostgreSQL reports 23505.
+- `SELECT ... FOR SHARE` did not wait for an uncommitted UPDATE that leaves the keys alone.
+- `WaitForXID` and the speculative token broadcast without the mutex, so a cancel between test and sleep was lost and the wait ended only with the next broadcast.
 
 ## 2. Static function resolution
 
@@ -139,6 +146,11 @@ folding must not raise for an argument never reached; EXISTS drops its target li
 to `_`, or when an `err != nil` branch of such a call neither uses nor returns it; exceptions in a list with a reason. Runs in seconds.
 
 **Risk.** Conditions evaluated in another order than in PostgreSQL now raise where they were silent. Some gaps in the evaluator were hidden this way; they become visible as errors, which is the purpose.
+
+**Generated columns (P15-18).** An expression is compiled once per statement and evaluated as in SELECT, so a stored value is as good as the evaluator: functions it lacks raise an error and store nothing. Two representations matter for whoever adds a path that writes rows:
+
+- A column over a domain on an array type has the type of the array (`IsArray`) plus the domain's name. Rows of older versions hold the array's text in the same place; `array.RenderTextStyled` accepts both.
+- An enum value read by a scan node carries its sort order, a decoded row only the label, which compares as text. Code that reads a tuple itself passes the row through `ctx.enumColumns` and `applyEnumColumns` before it evaluates a condition.
 
 ## 4. Domains
 
@@ -449,6 +461,7 @@ Total about 13–16k lines by hand, of these 6k text search, plus 43k generated.
 | P15-15 | Stage B: types, parser, simple dictionary, functions, `@@` | P15-14, P15-1b | L | new `internal/tsearch` | regress tstypes, tsearch (parts) | 465, 468, 474, 477 if the configuration maps to `simple`; see note |
 | P15-16 | Stage C: generated stemmers, stop words | P15-15 | M | new `tools/snowball2go`, `internal/tsearch/snowball` | word fixture for 29 languages | the same, for `english` |
 | P15-17 | Remaining built-ins, by family; text search D and E | P15-9, P15-15 | L each | — | regress per family | none |
+| P15-18 | Values of generated columns, columns of a domain over an array, enum values in DML | P15-3 | M | `executor/{operators_generated,enumcols,expr,domain_check}.go`, `catalog`, `optimizer/foreignvirtual.go` | generated columns × statement, 237 expressions and enum conditions against PostgreSQL | — (wrong data) |
 
 Note: the upstream script makes `custom_search` as a copy of `pg_catalog.english`, and the visible values (`'00642':1`) are numbers, which `english` maps to `simple`. Stage B thus should suffice for the
 listed output; stage C is still needed, as the words of `english` would be wrong without it, so do not ship B alone: until C, `english` must fail for word tokens with 0A000, never answer unstemmed.

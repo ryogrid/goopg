@@ -759,7 +759,7 @@ func joinLeftConsumers(p *optimizer.Join, consumers []optimizer.Expr) ([]optimiz
 	default:
 		return nil, false
 	}
-	if p.Lateral || p.NullAware || len(p.UsingLeftCols) > 0 {
+	if p.Lateral || p.NullAware {
 		return nil, false
 	}
 	leftW, rightW := deformSideWidth(p.Left), deformSideWidth(p.Right)

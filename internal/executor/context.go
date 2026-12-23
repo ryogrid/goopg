@@ -200,11 +200,19 @@ type Context struct {
 	// O(1) lookups per outer row, avoiding O(N²) correlated SeqScan patterns
 	// even when no btree index exists. Keys are datumKey(inner_col_value);
 	// values are the projected result datum.
-	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]Datum
+	CorrSubqHashMaps map[*optimizer.SubqueryExpr]map[string]corrSubqValue
 	// partKeyExprs caches each partition key expression resolved against
 	// its partitioned table, so tuple routing resolves it once per
 	// statement, not once per row (P0-E31).
 	partKeyExprs map[parser.Expr]optimizer.Expr
+
+	// generatedCols and columnDefaults hold compiled generation expressions, by
+	// the column list they are for, and DEFAULTs of the statement's targets.
+	generatedCols  map[*catalog.Column]generatedCols
+	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
+	columnDefaults map[parser.Expr]optimizer.Expr
+	// domainCheckers holds the compiled constraints of each domain by its name.
+	domainCheckers map[string]*domainChecker
 
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)
@@ -405,6 +413,14 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// replacedClassFlags has, between deleteCatalogRowsForOID and
+	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
+	// not keep in memory.
+	replacedClassFlags map[uint32]*pgClassFlags
+	// replacedPrimaryKeys has, over the same time, the pg_constraint row of the
+	// table's primary key, if PostgreSQL wrote one: goopg itself writes none.
+	replacedPrimaryKeys map[uint32]Row
+
 	// uniqueProbes are the passed unique checks of the row whose first datum
 	// is uniqueProbeRow, until its index entries are inserted
 	// (unique_insert.go). M0149-0124.
@@ -471,6 +487,22 @@ type Context struct {
 	// transaction" — execLockTable then falls back to display-only
 	// registration (no real blocking lock). M0118-0003 (lock-nowait).
 	TxnLockBackendID lmgr.BackendID
+
+	// FastLocks holds the weak relation locks of a statement outside a
+	// transaction block. The server releases them, with BackendID's locks, once
+	// the statement's transaction has ended; nil when nobody does, and then such
+	// a lock is only waited for.
+	FastLocks *lmgr.FastPathLocks
+
+	// TxnFastLocks is the same for the locks of a transaction block
+	// (TxnLockBackendID).
+	TxnFastLocks *lmgr.FastPathLocks
+
+	// LockEpoch is ExclusiveLockEpoch from before the statement's snapshot was
+	// taken and its plan was made; see LockPlan.
+	LockEpoch uint64
+	// PlanRels are the relations of the cached plan about to run.
+	PlanRels []optimizer.PlanRelation
 
 	// ProcNum is the backend's slot index in the Manager's ProcArray.
 	// Set once per connection in serveConn and carried on every ectx so
@@ -909,6 +941,10 @@ type Context struct {
 	// within this transaction at different command ids. Initialized
 	// lazily on first access; cleared per transaction. M0129-S8.3.
 	comboCIDStore transam.ComboCIDStore
+	// comboCIDs is the store in use: the transaction's (SetComboCIDStore), or
+	// the own one above. A child context copies the pointer, so a function
+	// body and its caller agree on what a combo id means.
+	comboCIDs *transam.ComboCIDStore
 
 	// pendingDMLCTEs is the cteDMLPrefixOp currently driving this statement,
 	// or nil. It is how a MaterializedCTEScan demands the DML CTE it reads:
@@ -1413,12 +1449,30 @@ func (c *Context) ResetCommandCounter() {
 // within this transaction at different command ids. Mirrors PostgreSQL's
 // comboCids (combocid.c). M0129-S8.3.
 func (c *Context) comboStore() *transam.ComboCIDStore {
-	return &c.comboCIDStore
+	if c.comboCIDs == nil {
+		c.comboCIDs = &c.comboCIDStore
+	}
+	return c.comboCIDs
+}
+
+// SetComboCIDStore gives the context the store of the open transaction: the
+// combo ids on the pages outlive the statement that made them.
+func (c *Context) SetComboCIDStore(ext *transam.ComboCIDStore) { c.comboCIDs = ext }
+
+// outputCommandID is es_output_cid: the command id a statement writes into the
+// rows it changes. A function that the statement calls advances the counter,
+// but not this.
+func (c *Context) outputCommandID() storage.CommandId {
+	cid := c.GetCurrentCommandId(true)
+	if c.CmdID != storage.InvalidCommandId {
+		return c.CmdID
+	}
+	return cid
 }
 
 // ResetComboCIDStore clears the combo CID store for a new transaction.
 func (c *Context) ResetComboCIDStore() {
-	c.comboCIDStore.Reset()
+	c.comboStore().Reset()
 }
 
 // CommitTransaction commits tx through TxnMgr, choosing the synchronous or
@@ -1571,7 +1625,7 @@ func (c *Context) acquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) error 
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	err := c.LockMgr.Acquire(lockCtx, c.BackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
@@ -1606,7 +1660,7 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	tag := tupleLockTag(rel, ptr)
+	tag := c.tupleLockTag(rel, ptr)
 	// LockTuple's ProcSleep shows as Lock:tuple in pg_stat_activity; report
 	// it only for an actual wait, so an uncontended row lock (the common case
 	// on this hot path) touches no wait-event state. TryAcquire keeps
@@ -1670,10 +1724,10 @@ func (c *Context) tupleLockManager() (*lmgr.LockManager, lmgr.BackendID, time.Du
 // relation tag (Block=0, Offset=0) are independent so
 // AccessShareLock / RowExclusiveLock at the relation never
 // blocks tuple-level acquirers.
-func tupleLockTag(rel storage.RelFileNode, ptr storage.ItemPointer) lmgr.LockTag {
+func (c *Context) tupleLockTag(rel storage.RelFileNode, ptr storage.ItemPointer) lmgr.LockTag {
 	return lmgr.LockTag{
 		DB:     rel.DBOid,
-		Rel:    rel.RelOid,
+		Rel:    c.relidOf(rel),
 		Block:  uint32(ptr.Block) + 1, // shift so Block=0 isn't an alias for "relation tag"
 		Offset: uint32(ptr.Offset) + 1,
 	}
@@ -1690,7 +1744,7 @@ func (c *Context) tryAcquireRelLock(rel storage.RelFileNode, mode lmgr.Mode) err
 	if c.LockMgr == nil {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	err := c.LockMgr.TryAcquire(c.BackendID, tag, mode)
 	if err == nil {
 		return nil
@@ -1767,7 +1821,10 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if c.TxnLockBackendID == 0 {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
+	if c.TxnFastLocks.Acquire(c.TxnLockBackendID, tag, mode) {
+		return nil
+	}
 	if nowait {
 		err := tableLockMgr.TryAcquire(c.TxnLockBackendID, tag, mode)
 		if err == nil {
@@ -1978,7 +2035,7 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 	if c.BackendID == 0 {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	// perf-optimize-take3 candidate A. This whole function is
 	// acquire-then-immediately-release, so its only observable contract is
 	// "block if something conflicting is held right now". When no strong lock
@@ -1992,9 +2049,24 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 	// Note this also removes the Lock:relation wait-event window, which was
 	// being reported around every acquire whether or not it blocked; upstream
 	// reports no wait for an uncontended fast-path grant either.
-	if tableLockMgr.NoConflictFastPath(tag, mode) {
+	//
+	// With slots to keep it in, the lock is held to the end of the statement
+	// instead (fastpath_held.go): what the statement scans or writes must not
+	// lose its file to a concurrent TRUNCATE or ALTER TABLE.
+	hold := c.FastLocks != nil && lmgr.EligibleForFastPath(mode)
+	if hold {
+		if c.FastLocks.Acquire(c.BackendID, tag, mode) {
+			return nil
+		}
+	} else if tableLockMgr.NoConflictFastPath(tag, mode) {
 		return nil
 	}
+	return c.acquireStatementRelLock(tag, mode, hold)
+}
+
+// acquireStatementRelLock takes a lock in the lock table under the statement's
+// BackendID, and releases it at once unless hold.
+func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold bool) error {
 	if c.Activity != nil {
 		c.Activity.WaitEventStart(c.ProcNum, activity.WaitTypeLock, activity.WaitRelationLock)
 	}
@@ -2007,7 +2079,9 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}
 	if err == nil {
-		tableLockMgr.Release(c.BackendID, tag, mode)
+		if !hold {
+			tableLockMgr.Release(c.BackendID, tag, mode)
+		}
 		return nil
 	}
 	if err == lmgr.ErrDeadlockDetected {
@@ -2018,6 +2092,52 @@ func (c *Context) acquireRelLockMaybeTransient(rel storage.RelFileNode, mode lmg
 	}
 	return &ExecError{Code: "XX000", Message: err.Error()}
 }
+
+// lockRelationExclusive takes AccessExclusiveLock on rel until the end of the
+// transaction, outside a transaction block too: a statement that gives a
+// relation a new file keeps readers out until its commit or rollback has
+// settled which file is the relation's.
+func (c *Context) lockRelationExclusive(rel storage.RelFileNode) error {
+	if rel.RelOid < firstNormalObjectOID {
+		return nil
+	}
+	c.logAccessExclusiveLock(rel)
+	return c.acquireRelLockHeld(rel, lmgr.AccessExclusiveLock)
+}
+
+// acquireRelLockHeld takes a lock to the end of the transaction, outside a
+// transaction block too, where the end of the statement releases it.
+func (c *Context) acquireRelLockHeld(rel storage.RelFileNode, mode lmgr.Mode) error {
+	if c.TxnLockBackendID != 0 {
+		return c.acquireRelLockTxn(rel, mode, false)
+	}
+	if c.BackendID == 0 {
+		return nil
+	}
+	return c.acquireStatementRelLock(c.relLockTag(rel), mode, c.FastLocks != nil)
+}
+
+// relidOf is the OID of the relation whose file is rel. Everything that
+// outlives a change of the file — locks, predicate locks, caches — is keyed by
+// it.
+func (c *Context) relidOf(rel storage.RelFileNode) uint32 {
+	if im, ok := underlyingInMemory(c.Catalog); ok {
+		return im.RelidByRelfilenumber(rel)
+	}
+	return rel.RelOid
+}
+
+// relLockTag is SET_LOCKTAG_RELATION for the relation whose file is rel.
+func (c *Context) relLockTag(rel storage.RelFileNode) lmgr.LockTag {
+	return lmgr.LockTag{DB: rel.DBOid, Rel: c.relidOf(rel)}
+}
+
+// ExclusiveLockEpoch moves whenever an AccessExclusiveLock on a relation is
+// granted or released; see lmgr.LockManager.ExclusiveEpoch.
+func ExclusiveLockEpoch() uint64 { return tableLockMgr.ExclusiveEpoch() }
+
+// NewFastPathLocks returns the fast-path lock slots for one connection.
+func NewFastPathLocks() *lmgr.FastPathLocks { return tableLockMgr.NewFastPathLocks() }
 
 // tryAcquireMaintenanceLock is the conditional (non-blocking) lock acquire that
 // backs VACUUM/ANALYZE (SKIP_LOCKED): it mirrors PostgreSQL's
@@ -2045,7 +2165,7 @@ func (c *Context) tryAcquireMaintenanceLock(rel storage.RelFileNode, mode lmgr.M
 	if backend == 0 {
 		return true
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	if err := tableLockMgr.TryAcquire(backend, tag, mode); err != nil {
 		return false
 	}
@@ -2078,7 +2198,7 @@ func (c *Context) waitForRelationLockers(rel storage.RelFileNode) error {
 	if rel.RelOid < firstNormalObjectOID {
 		return nil
 	}
-	tag := lmgr.LockTag{DB: rel.DBOid, Rel: rel.RelOid}
+	tag := c.relLockTag(rel)
 	lockCtx := context.Background()
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
@@ -2176,9 +2296,8 @@ func checkInterrupts(ctx *Context) error {
 
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises
 // only the two *timeout* causes — lock_timeout and statement_timeout — and
-// returns nil for a plain client cancellation. Lock-wait sites that retry on
-// connection teardown (epqWait, the row-lock chain walk) use it so only an
-// explicit timeout aborts the statement. M0118-0009.
+// returns nil for a plain client cancellation. A wait must not end on it alone:
+// after a cancel the lock is not held either. M0118-0009.
 func lockWaitTimeoutError(err error) *ExecError {
 	switch {
 	case errors.Is(err, lockwait.ErrLockTimeout):
@@ -2258,7 +2377,12 @@ func NewContext() *Context {
 	// registry from birth. Allocating here rather than lazily is what makes
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
-	return &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	c := &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	c.comboCIDs = &c.comboCIDStore
+	// Child contexts are copies; the pointer makes the counter one for the
+	// statement and the functions it calls, as currentCommandId is.
+	c.cmdCounterExt = &c.cmdCounter
+	return c
 }
 
 // MaterializeWriterXID ensures the context's transaction has a real
@@ -2269,7 +2393,7 @@ func NewContext() *Context {
 //
 // CRITICAL invariant — call this BEFORE any of:
 //
-//   - isConcurrentlyUpdated (M0090 concurrent-xmax race check). Calling
+//   - heapTupleUpdateStatus (M0090 concurrent-xmax race check). Calling
 //     after the check would silently feed it XID=0, producing false
 //     negatives that let orphan visible tuples slip through.
 //   - storage.NewHeapTuple(ctx.Tx.XID, ...) — would stamp xmin = 0
@@ -2400,7 +2524,7 @@ func (c *Context) logAccessExclusiveLock(rel storage.RelFileNode) {
 		dbOid = storage.StorageDBOid(c.CurrentDatabaseOid)
 	}
 	payload, err := xlog.EncodeStandbyLockPG(xid, []xlog.StandbyLock{{
-		Xid: xid, DbOid: dbOid, RelOid: rel.RelOid,
+		Xid: xid, DbOid: dbOid, RelOid: c.relidOf(rel),
 	}})
 	if err != nil {
 		return

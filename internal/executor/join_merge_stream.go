@@ -642,9 +642,7 @@ func (m *mergeJoinStream) stepMerge() (Row, bool, error) {
 	case cmp > 0:
 		m.haveR = false
 		if m.fillRight {
-			merged := concatRows(m.nullLeft, m.rr.row)
-			m.o.coalesceUsingRow(merged)
-			return merged, true, nil
+			return concatRows(m.nullLeft, m.rr.row), true, nil
 		}
 		return nil, false, nil
 	}
@@ -845,9 +843,7 @@ func (m *mergeJoinStream) stepGroupFill() (Row, bool, error) {
 		if m.groupMatched[i] {
 			continue
 		}
-		merged := concatRows(m.nullLeft, g)
-		m.o.coalesceUsingRow(merged)
-		return merged, true, nil
+		return concatRows(m.nullLeft, g), true, nil
 	}
 	return nil, false, m.endGroup()
 }
@@ -921,9 +917,7 @@ func (m *mergeJoinStream) stepTailRight() (Row, bool, error) {
 		return nil, false, nil
 	}
 	m.haveR = false
-	merged := concatRows(m.nullLeft, m.rr.row)
-	m.o.coalesceUsingRow(merged)
-	return merged, true, nil
+	return concatRows(m.nullLeft, m.rr.row), true, nil
 }
 
 func (m *mergeJoinStream) nextTailPhase() int {

@@ -176,26 +176,32 @@ func insertUnique(st *uniqueStripe, p *uniqueProbe, insert func() error) error {
 // noteKeyHolder remembers the open transaction, if any, that inserted or is
 // deleting a tuple a check counted as a conflict.
 func noteKeyHolder(ctx *Context, h storage.HeapTupleHeader) {
-	if ctx.TxnMgr == nil {
-		return
-	}
-	open := func(xid storage.TransactionID) bool {
-		return xid != storage.InvalidTransactionID && !xidIsSelf(ctx, xid) && ctx.TxnMgr.IsXIDActive(xid)
-	}
-	if open(h.Xmin) {
+	if openForeignXID(ctx, h.Xmin) {
 		ctx.uniqueHolder = h.Xmin
-		return
+	} else if xmax := openForeignDeleter(ctx, h); xmax != storage.InvalidTransactionID {
+		ctx.uniqueHolder = xmax
 	}
-	if storage.IsHeapTupleLockOnly(h.Infomask) {
-		return
-	}
+}
+
+// openForeignXID reports that xid is another transaction that is still open.
+func openForeignXID(ctx *Context, xid storage.TransactionID) bool {
+	return ctx.TxnMgr != nil && xid != storage.InvalidTransactionID && !xidIsSelf(ctx, xid) && ctx.TxnMgr.IsXIDActive(xid)
+}
+
+// openForeignDeleter is the other open transaction that deletes or updates the
+// tuple, or InvalidTransactionID.
+func openForeignDeleter(ctx *Context, h storage.HeapTupleHeader) storage.TransactionID {
 	xmax := h.Xmax
+	if xmax == storage.InvalidTransactionID || storage.IsHeapTupleLockOnly(h.Infomask) {
+		return storage.InvalidTransactionID
+	}
 	if storage.IsHeapTupleXmaxMulti(h.Infomask) {
 		xmax = multixactUpdaterXID(ctx.MultiXact, xmax)
 	}
-	if open(xmax) {
-		ctx.uniqueHolder = xmax
+	if !openForeignXID(ctx, xmax) {
+		return storage.InvalidTransactionID
 	}
+	return xmax
 }
 
 // waitForKeyHolders runs check until its result does not depend on an open
@@ -224,7 +230,7 @@ func waitForKeyHolders(ctx *Context, pos int, check func() error) error {
 			deregisterWFG(ctx.Tx.XID)
 		}
 		if werr != nil {
-			return werr
+			return statementCanceled(werr)
 		}
 	}
 }

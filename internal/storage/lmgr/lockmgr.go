@@ -330,6 +330,13 @@ type LockManager struct {
 	// strongCounts is the FastPathStrongRelationLocks->count[] analogue; see
 	// fastpath.go. Read without lm.mu, mutated only under it.
 	strongCounts [fastPathStrongBuckets]atomic.Int32
+
+	// fastPaths are the connections' fast-path slots (fastpath_held.go),
+	// guarded by mu.
+	fastPaths map[*FastPathLocks]struct{}
+
+	// exclusiveEpoch backs ExclusiveEpoch.
+	exclusiveEpoch atomic.Uint64
 }
 
 // New returns an empty lock manager with the default deadlock
@@ -393,9 +400,12 @@ func (lm *LockManager) TryAcquire(b BackendID, t LockTag, m Mode) error {
 	if st.holders[b]&bit(m) != 0 {
 		return nil
 	}
+	defer lm.beginStrongLocked(t, st, m)()
+	defer lm.gcLocked(t, st)
 	if st.canGrantImmediately(b, m) {
 		st.holders[b] |= bit(m)
 		st.granted |= bit(m)
+		lm.noteExclusiveLocked(bit(m))
 		lm.syncStrongLocked(t, st)
 		return nil
 	}
@@ -441,6 +451,7 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 		lm.mu.Unlock()
 		return nil
 	}
+	endStrong := lm.beginStrongLocked(t, st, m)
 	// Grant immediately when there's no conflict and no waiter to fall
 	// in behind, or when this backend already holds a lock here and may
 	// jump ahead of a conflicting waiter (canGrantImmediately captures
@@ -450,10 +461,19 @@ func (lm *LockManager) acquire(ctx context.Context, b BackendID, t LockTag, m Mo
 	if st.canGrantImmediately(b, m) {
 		st.holders[b] |= bit(m)
 		st.granted |= bit(m)
+		lm.noteExclusiveLocked(bit(m))
 		lm.syncStrongLocked(t, st)
+		endStrong()
 		lm.mu.Unlock()
 		return nil
 	}
+	// Until the wait ends, newcomers queue behind this request instead of
+	// taking the fast path past it.
+	defer func() {
+		lm.mu.Lock()
+		endStrong()
+		lm.mu.Unlock()
+	}()
 	// Simple deadlock: `b` already holds a lock here and would queue behind a
 	// conflicting waiter that itself conflicts with `b`'s held locks. Upstream
 	// (JoinWaitQueue) resolves this synchronously rather than parking and
@@ -581,6 +601,7 @@ func (lm *LockManager) Release(b BackendID, t LockTag, m Mode) {
 		delete(st.holders, b)
 	}
 	st.recomputeGranted()
+	lm.noteExclusiveLocked(bit(m))
 	lm.syncStrongLocked(t, st)
 	lm.wakePassLocked(t, st)
 	lm.gcLocked(t, st)
@@ -593,11 +614,13 @@ func (lm *LockManager) ReleaseAll(b BackendID) {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 	for t, st := range lm.states {
-		if _, ok := st.holders[b]; !ok {
+		held, ok := st.holders[b]
+		if !ok {
 			continue
 		}
 		delete(st.holders, b)
 		st.recomputeGranted()
+		lm.noteExclusiveLocked(held)
 		lm.syncStrongLocked(t, st)
 		lm.wakePassLocked(t, st)
 		lm.gcLocked(t, st)
@@ -620,6 +643,7 @@ func (lm *LockManager) wakePassLocked(_ LockTag, st *lockState) {
 		}
 		st.holders[w.Backend] |= bit(w.Mode)
 		st.granted |= bit(w.Mode)
+		lm.noteExclusiveLocked(bit(w.Mode))
 		lm.syncStrongLocked(w.tag, st)
 		st.waiters = st.waiters[1:]
 		// Buffered chan of size 1 so the send is non-blocking even
@@ -647,13 +671,24 @@ func (lm *LockManager) gcLocked(t LockTag, st *lockState) {
 func (lm *LockManager) Holders(t LockTag) map[BackendID]Mask {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
-	st := lm.states[t]
-	if st == nil {
-		return nil
+	var out map[BackendID]Mask
+	if st := lm.states[t]; st != nil {
+		out = make(map[BackendID]Mask, len(st.holders))
+		for k, v := range st.holders {
+			out[k] = v
+		}
 	}
-	out := make(map[BackendID]Mask, len(st.holders))
-	for k, v := range st.holders {
-		out[k] = v
+	for fp := range lm.fastPaths {
+		fp.mu.Lock()
+		for _, h := range fp.held {
+			if h.tag == t {
+				if out == nil {
+					out = make(map[BackendID]Mask)
+				}
+				out[fp.backend] |= h.modes
+			}
+		}
+		fp.mu.Unlock()
 	}
 	return out
 }
@@ -685,6 +720,8 @@ type LockHolding struct {
 	Backend BackendID
 	Mode    Mode
 	Granted bool
+	// FastPath says the lock is in its backend's fast-path slots.
+	FastPath bool
 }
 
 // AllLocks returns every currently-tracked lock holding and waiter across
@@ -715,6 +752,17 @@ func (lm *LockManager) AllLocks() []LockHolding {
 		for _, w := range st.waiters {
 			out = append(out, LockHolding{Tag: tag, Backend: w.Backend, Mode: w.Mode, Granted: false})
 		}
+	}
+	for fp := range lm.fastPaths {
+		fp.mu.Lock()
+		for _, h := range fp.held {
+			for m := AccessShareLock; m <= maxMode; m++ {
+				if h.modes&bit(m) != 0 {
+					out = append(out, LockHolding{Tag: h.tag, Backend: fp.backend, Mode: m, Granted: true, FastPath: true})
+				}
+			}
+		}
+		fp.mu.Unlock()
 	}
 	return out
 }

@@ -331,6 +331,38 @@ func (c *InMemory) SnapshotColumnACL(relOID uint32, attNum int16) func() {
 	}
 }
 
+// RemoveColumnACL forgets the privileges on column gone of a table and moves
+// those of the columns behind it, up to last, to the number before theirs. It
+// returns the function that takes both back.
+func (c *InMemory) RemoveColumnACL(relOID uint32, gone, last int16) func() {
+	undos := make([]func(), 0, last-gone+1)
+	for n := gone; n <= last; n++ {
+		undos = append(undos, c.SnapshotColumnACL(relOID, n))
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for n := gone; n <= last; n++ {
+		to, from := attrACLKey{relOID: relOID, attNum: n}, attrACLKey{relOID: relOID, attNum: n + 1}
+		moveEntry(c.attrACLs, to, from, n < last)
+		moveEntry(c.attrACLOrder, to, from, n < last)
+		moveEntry(c.attrACLGrantor, to, from, n < last)
+	}
+	return func() {
+		for _, undo := range undos {
+			undo()
+		}
+	}
+}
+
+func moveEntry[K comparable, V any](m map[K]V, to, from K, have bool) {
+	v, ok := m[from]
+	delete(m, to)
+	if ok && have {
+		m[to] = v
+		delete(m, from)
+	}
+}
+
 // SnapshotACLEntry captures every per-OID ACL map entry for aclOID (the
 // privileges, their order, grantors and the owner-revoked / emptied flags)
 // and returns a function that puts them back. ALTER DEFAULT PRIVILEGES

@@ -152,6 +152,16 @@ func TestPort_IsolationMixedProtocolBlock(t *testing.T) {
 	runIsoSpecStrict(t, root, c, "internal/testport/specs/mixed-protocol-block.spec")
 }
 
+// TestPort_IsolationDMLJoinConflict runs a spec of goopg's own, whose expected
+// output PostgreSQL 18.3's isolationtester printed.
+func TestPort_IsolationDMLJoinConflict(t *testing.T) {
+	root := repoRoot(t)
+	c := newCluster(t, "iso_dml_join_conflict")
+	mustInitStart(t, c)
+	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
+	runIsoSpecStrict(t, root, c, "internal/testport/specs/dml-join-conflict.spec")
+}
+
 // TestPort_IsolationReadWriteUnique2 exercises read-write-unique-2: two SSI
 // transactions both probe for i=42 then INSERT; one must see a 40001 SSI
 // failure (overlapping) or a 23505 unique violation (serialized).
@@ -1582,7 +1592,7 @@ func TestPort_IsolationFkPartitioned1(t *testing.T) {
 //     key constraint \"pfk_a_fkey_1\" on table \"pfk\"".
 //
 // Promoted M0118-0005 (design 0118-0121): scanTableForMatchFKWait raises 40001
-// on a committed key-changing parent updater under RR/SSI, and enforceFKOnDelete
+// on a committed key-changing parent updater under RR/SSI, and fkEvent.act
 // routes a partitioned-parent delete to its leaf so the referenced-side
 // violation names the per-partition clone.
 func TestPort_IsolationFkPartitioned2(t *testing.T) {

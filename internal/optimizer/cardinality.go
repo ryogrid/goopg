@@ -405,7 +405,7 @@ func seriesArgEstimable(e Expr) bool {
 		// estimate_expression_value folds immutable and stable calls only;
 		// a volatile or user-defined one keeps prorows.
 		if f.Star || f.Distinct || !catalog.IsBuiltinProcName(f.Name) ||
-			catalog.BuiltinProcIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
+			catalog.FuncNameIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
 			return false
 		}
 		return seriesArgsEstimable(f.Args)
@@ -1967,7 +1967,7 @@ func joinEquiPairs(j *Join) []JoinKeyPair {
 		return j.HashKeys
 	}
 	if j.Left != nil && j.Predicate != nil {
-		if pairs := splitAllEqualitiesForHash(j.Predicate, len(j.Left.Output())); len(pairs) > 0 {
+		if pairs := splitAllEqualitiesForHash(j.Predicate, len(j.Left.Output()), nil); len(pairs) > 0 {
 			return pairs
 		}
 	}

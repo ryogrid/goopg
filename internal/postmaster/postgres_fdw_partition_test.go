@@ -14,13 +14,12 @@ const fdwPartitionFile = "testdata/postgres_fdw_partition.txt"
 
 // fdwPartitionDiffers is like fdwScanDiffers. What the server stores is the same.
 var fdwPartitionDiffers = differs(map[string][]string{
-	"no DETAIL for a row without a partition, for local tables too": {`INSERT INTO pt VALUES (1, 'x'), (9, 'none')`},
-	"refused before the scan starts":                                {`UPDATE pt SET b = 'c' WHERE CURRENT OF c`, `UPDATE bar SET f2 = NULL WHERE CURRENT OF c`},
+	"refused before the scan starts": {`UPDATE pt SET b = 'c' WHERE CURRENT OF c`, `UPDATE bar SET f2 = NULL WHERE CURRENT OF c`},
 	"a scan below an append reads all columns": {
 		`SELECT tableoid::regclass, count(*) FROM bt GROUP BY 1 ORDER BY 1`, `SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2`, `FETCH c`,
 	},
 	"notices and errors about partitions have no context, for local tables too": {
-		"\\copy bt FROM STDIN | 1\tfoo | 9\tbar", "\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",
+		"\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",
 		"\\copy tr FROM STDIN | 2\tcopy",
 	},
 	"a partitioned table below a view is used as the caller, for local partitions too": {

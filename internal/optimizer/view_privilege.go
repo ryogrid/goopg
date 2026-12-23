@@ -27,9 +27,7 @@ func tagViewOwnerScans(n Node, owner string) {
 	})
 }
 
-// tagScanTree tags the scans of one plan tree, without its sublinks. A
-// ForeignScan is not among them: newForeignLeaf set it, the wrapper having to
-// know while planning.
+// tagScanTree tags the scans of one plan tree, without its sublinks.
 func tagScanTree(n Node, owner string) {
 	if n == nil {
 		return
@@ -51,6 +49,8 @@ func tagScanTree(n Node, owner string) {
 		if !p.PrivilegeCheckRoleSet {
 			p.PrivilegeCheckRole, p.PrivilegeCheckRoleSet = owner, true
 		}
+	case *ForeignScan:
+		// newForeignLeaf set it, the wrapper having to know while planning.
 	}
 	for _, c := range PlanChildren(n) {
 		tagScanTree(c, owner)

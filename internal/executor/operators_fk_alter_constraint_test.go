@@ -98,9 +98,11 @@ func TestFKAlterConstraint(t *testing.T) {
 			t.Fatalf("expected NotEnforced=true NotValid=true unchanged after rejected re-ENFORCED, got %+v", tbl.ForeignKeys[0])
 		}
 
-		// Clear the dangling reference, then the same re-ENFORCED succeeds:
+		// Clear the dangling reference, and the row of the rejected INSERT, which
+		// is checked after it is stored and which no rollback takes away here; then
+		// the same re-ENFORCED succeeds:
 		// pg_get_constraintdef must drop the trailer entirely.
-		if err := runDDL(t, ctx, `DELETE FROM acfk_child WHERE id = 2`); err != nil {
+		if err := runDDL(t, ctx, `DELETE FROM acfk_child WHERE pid = 999`); err != nil {
 			t.Fatalf("DELETE dangling row: %v", err)
 		}
 		if err := runDDL(t, ctx, `ALTER TABLE acfk_child ALTER CONSTRAINT acfk_fk ENFORCED`); err != nil {

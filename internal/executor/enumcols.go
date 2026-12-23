@@ -46,6 +46,42 @@ func resolveEnumColumns(cat catalog.Catalog, cols []catalog.Column) (types []*ca
 	return types, true
 }
 
+// columnList identifies a list of columns by its place.
+type columnList struct {
+	first *catalog.Column
+	n     int
+}
+
+// enumColumns is resolveEnumColumns in the session's database, resolved once
+// per statement. A row read outside a scan node has labels, which compare as
+// text; the statements that write rows apply it to what they read.
+func (ctx *Context) enumColumns(cols []catalog.Column) []*catalog.EnumType {
+	if len(cols) == 0 {
+		return nil
+	}
+	key := columnList{&cols[0], len(cols)}
+	types, ok := ctx.enumCols[key]
+	if ok {
+		return types
+	}
+	for i := range cols {
+		if cols[i].Dropped || cols[i].Type.IsArray {
+			continue
+		}
+		if et, ok := enumInputType(ctx, cols[i].Type.Name); ok {
+			if types == nil {
+				types = make([]*catalog.EnumType, len(cols))
+			}
+			types[i] = et
+		}
+	}
+	if ctx.enumCols == nil {
+		ctx.enumCols = map[columnList][]*catalog.EnumType{}
+	}
+	ctx.enumCols[key] = types
+	return types
+}
+
 // applyEnumColumns rewrites KindString values into KindEnum for the columns
 // resolved by resolveEnumColumns. It is the per-row half, and is a no-op
 // unless the scan actually has an enum column.

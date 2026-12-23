@@ -401,6 +401,9 @@ func (o *foreignScanOp) Next() (TupleSlot, error) {
 	if o.plan.CtidColumn {
 		row = append(row[:o.ncols:o.ncols], NewStringDatum(fmt.Sprintf("(%d,%d)", tid.Block, tid.Offset)))
 	}
+	if o.plan.TableoidColumn {
+		row = append(row[:len(row):len(row)], Datum{Kind: KindInt, Int: int64(o.plan.Table.OID)})
+	}
 	if o.plan.Operation == optimizer.ForeignSelect {
 		if err := computeVirtual(o.ctx, o.plan.Virtual, row); err != nil {
 			return nil, err

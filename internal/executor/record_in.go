@@ -92,7 +92,11 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 		}
 		return NewStringDatum(text), nil
 	}
-	return evalCast(NewStringDatum(text), typ.Name, pos, ctx)
+	name := typ.Name
+	if strings.EqualFold(name, "char") && len(typ.Args) > 0 {
+		name = "bpchar" // char(n); "char" alone is the type of one byte
+	}
+	return evalCast(NewStringDatum(text), name, pos, ctx)
 }
 
 // enumInputType finds the enum type typeName stands for, in the session's

@@ -18,8 +18,8 @@ import (
 // tests only exercise pg_tblspc/<oid> directory bookkeeping, never real
 // relation files) — wires ctx.DataDir to the SAME directory backing
 // ctx.Pool's Manager. Physical relocation (M0122-0007) needs both to agree:
-// relocateRelationPhysicalFile builds absolute paths via
-// filepath.Join(ctx.DataDir, mgr.RelPath(rel)), the same convention
+// the tests build absolute paths via filepath.Join(ctx.DataDir,
+// mgr.RelPath(rel)), the same convention
 // execCreateTablespace already uses for pg_tblspc/<oid> itself.
 func newTablespaceRelocateFixture(t *testing.T) (*Context, string, func()) {
 	t.Helper()
@@ -123,8 +123,11 @@ func TestAlterTableSetTablespacePhysicallyRelocatesFile(t *testing.T) {
 	}
 
 	// Every row survived the move — read straight off the smgr (below the
-	// buffer pool, which was invalidated as part of the move) to prove the
+	// buffer pool, which the move wrote the pages through) to prove the
 	// bytes on disk at the NEW location are correct, not just cached.
+	if err := ctx.Pool.FlushRel(newRel); err != nil {
+		t.Fatal(err)
+	}
 	ctx.Pool.InvalidateRel(newRel)
 	rows := runQuery(t, ctx, "SELECT a FROM t1 ORDER BY a")
 	if len(rows) != 5 {
@@ -194,6 +197,9 @@ func TestAlterIndexSetTablespacePhysicallyRelocatesFile(t *testing.T) {
 		t.Fatalf("expected pre-move index file %s to be gone, stat err = %v", oldPath, err)
 	}
 
+	if err := ctx.Pool.FlushRel(newRel); err != nil {
+		t.Fatal(err)
+	}
 	ctx.Pool.InvalidateRel(newRel)
 	rows := runQuery(t, ctx, "SELECT a FROM t1 WHERE a = 3")
 	if len(rows) != 1 || rows[0][0].Int != 3 {

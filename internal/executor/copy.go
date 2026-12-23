@@ -283,19 +283,17 @@ type CopyFromExecutor struct {
 	// before the first row, BEFORE ROW per row (ExecBRInsertTriggers,
 	// which may suppress the row), queues AFTER ROW events and fires them,
 	// then AFTER STATEMENT, when the statement ends (AfterTriggerEndQuery).
-	// hasRowBefore / hasRowAfter / hasStmtTriggers are computed once;
+	// hasRowBefore / hasStmtTriggers are computed once;
 	// stmtBegun / stmtEnded make the statement-level hooks fire exactly
 	// once whichever entry point (text, binary trailer, Finish) reaches
-	// them; afterRows holds the stored rows awaiting their AFTER ROW
-	// triggers.
+	// them; after holds the events of the stored rows for the AFTER ROW
+	// triggers and the foreign keys.
 	hasRowBefore    bool
-	hasRowAfter     bool
 	hasStmtTriggers bool
 	stmtBegun       bool
 	stmtEnded       bool
-	afterRows       []Row
+	after           afterTriggerQuery
 	parts           *partitionTriggers
-	afterLeaf       []afterTriggerEvent // the same for triggers of partitions
 	// lineNo is the 1-based physical line counter PG's CONTEXT message
 	// reports ("COPY tbl, line N", copyfromparse.c CopyFromErrorCallback).
 	// Incremented once per PushLine call, matching cur_lineno's per-line
@@ -533,7 +531,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		defaults[i] = pe
 	}
 
-	var hasRowBefore, hasRowAfter, hasStmtTriggers bool
+	var hasRowBefore, hasStmtTriggers bool
 	for i := range plan.Table.Triggers {
 		tr := &plan.Table.Triggers[i]
 		if !triggerMatchesEvent(tr, "before", "insert") && !triggerMatchesEvent(tr, "after", "insert") {
@@ -544,8 +542,6 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 			hasStmtTriggers = true
 		case tr.Timing == catalog.TriggerBefore:
 			hasRowBefore = true
-		case tr.Timing == catalog.TriggerAfter:
-			hasRowAfter = true
 		}
 	}
 
@@ -562,7 +558,6 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		defaults:         defaults,
 		hasRowBefore:     hasRowBefore,
 		parts:            newPartitionTriggers(ctx, plan.Table),
-		hasRowAfter:      hasRowAfter,
 		hasStmtTriggers:  hasStmtTriggers,
 		format:           format,
 		headerPending:    format.hasHeader(),
@@ -752,19 +747,12 @@ func (c *CopyFromExecutor) endStatement() error {
 		}
 		c.rowsIn += n
 	}
-	rows := c.afterRows
-	c.afterRows = nil
-	for _, row := range rows {
-		if _, _, err := fireTriggers(c.ctx, c.plan.Table, "after", "insert", nil, row); err != nil {
-			return err
-		}
-	}
-	leafRows := c.afterLeaf
-	c.afterLeaf = nil
-	for _, ev := range leafRows {
-		if _, _, err := fireTriggers(c.ctx, ev.tbl, "after", "insert", nil, ev.newRow); err != nil {
-			return err
-		}
+	saved := c.ctx.afterTrigQuery
+	c.ctx.afterTrigQuery = &c.after
+	err := fireAfterTriggerQuery(c.ctx, &c.after)
+	c.ctx.afterTrigQuery = saved
+	if err != nil {
+		return err
 	}
 	if c.hasStmtTriggers {
 		if err := fireStatementTriggers(c.ctx, c.plan.Table, "after", "insert"); err != nil {
@@ -931,12 +919,18 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// and before the constraints check them, the INSERT path's order
 	// (ExecComputeStoredGenerated in CopyFrom). COPY never computed them, so
 	// a GENERATED ALWAYS ... STORED column was stored NULL (M0146-0055).
-	_ = computeGeneratedColumns(c.cols, row)
+	if c.plan.Table.PartitionMethod == "" {
+		if err := computeStoredGenerated(c.ctx, c.plan.Table, c.cols, row); err != nil {
+			return err
+		}
+	}
 	if c.foreign != nil {
 		return c.storeForeignRow(row)
 	}
 
-	if c.needsConstraints {
+	// A row of a partitioned table is checked against its leaf
+	// (storeRoutedRow), which has the parent's constraints and its own.
+	if c.needsConstraints && c.plan.Table.PartitionMethod == "" {
 
 		// NOT NULL constraint enforcement.
 		for i, col := range c.cols {
@@ -963,11 +957,12 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		}
 	}
 
-	// AFTER ROW INSERT events are queued and fire at statement end
-	// (endStatement), after every row is stored — PG's after-trigger queue.
-	if c.hasRowAfter {
-		c.afterRows = append(c.afterRows, row)
+	if c.plan.Table.PartitionParentOID != 0 && c.plan.Table.PartitionMethod == "" {
+		if err := checkPartitionConstraint(c.ctx, c.plan.Table, c.cols, row, nil); err != nil {
+			return err
+		}
 	}
+
 	if c.multiInsert {
 		// CopyMultiInsertInfoStore + CopyMultiInsertInfoIsFull.
 		c.batch = append(c.batch, row)
@@ -1010,7 +1005,24 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 	// COPY insert counts one tuple (M-NIGHTLY, 2026-10-31).
 	recordRelInsert(c.ctx, tableOIDFromCatalog(c.plan.Table), 1)
 	c.rowsIn++
-	return nil
+	return c.queueStored(c.plan.Table, row, row, ptr)
+}
+
+// queueStored queues the AFTER ROW events of a row that was stored in tbl, the
+// target or a partition of it. row has the columns of the target, and stored
+// those of tbl. They fire when all rows are there (endStatement).
+func (c *CopyFromExecutor) queueStored(tbl *catalog.Table, row, stored Row, ptr storage.ItemPointer) error {
+	target := c.plan.Table
+	saved := c.ctx.afterTrigQuery
+	c.ctx.afterTrigQuery = &c.after
+	defer func() { c.ctx.afterTrigQuery = saved }()
+	if tbl != target {
+		// Until partitions have copies of their parent's triggers (P14-5).
+		if err := queueAfterRowTriggers(c.ctx, target, "insert", nil, row, nil); err != nil {
+			return err
+		}
+	}
+	return queueAfterRowEvent(c.ctx, tbl, "insert", nil, stored, nil, fkCheckOf(c.ctx, target, tbl, ptr, nil, row, target.ForeignKeys))
 }
 
 // storeRoutedRow is CopyFrom's tuple routing (copyfrom.c, proute =
@@ -1033,32 +1045,19 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err != nil {
 		return err
 	}
-	if leaf == nil {
-		return &ExecError{Code: "23514", Pos: c.plan.Pos(),
-			Message: fmt.Sprintf("no partition of relation %q found for row", c.plan.Table.Name)}
-	}
 	if err := lockRoutingPathPartitions(c.ctx, c.plan.Table, leaf); err != nil {
 		return err
 	}
 	leafRow := remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row)
-	if err := checkDefaultPartitionInsertConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
+	if err := computeStoredGenerated(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
 		return err
 	}
-	for i, col := range leaf.Columns {
-		if col.NotNull && i < len(leafRow) && leafRow[i].IsNull() {
-			return &ExecError{
-				Code:    "23502",
-				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, leaf.Name),
-				Detail:  formatRowForDetail(c.ctx, leaf.Columns, leafRow),
-			}
-		}
+	if err := checkPartitionConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Table); err != nil {
+		return err
 	}
-	if len(leaf.CheckConstraints) > 0 {
-		if err := checkConstraints(c.ctx, leaf, leafRow); err != nil {
-			return err
-		}
+	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
+		return err
 	}
-	_ = computeGeneratedColumns(leaf.Columns, leafRow)
 	if err := checkUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
 		return err
 	}
@@ -1067,6 +1066,7 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 		c.bulk = newBulkInsertState(rel)
 	}
 	c.ctx.bulkInsert = c.bulk
+	row = remapRowForPartition(leaf.Columns, c.plan.Table.Columns, leafRow)
 	ptr, err := writeHeapRowReturning(c.ctx, rel, leaf.Columns, leafRow)
 	c.ctx.bulkInsert = nil
 	if err != nil {
@@ -1075,12 +1075,9 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := maintainUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, ptr); err != nil {
 		return err
 	}
-	if c.parts != nil && tableHasTrigger(leaf, "after", "insert", true) {
-		c.afterLeaf = append(c.afterLeaf, afterTriggerEvent{tbl: leaf, newRow: leafRow})
-	}
 	recordRelInsert(c.ctx, tableOIDFromCatalog(leaf), 1)
 	c.rowsIn++
-	return nil
+	return c.queueStored(leaf, row, leafRow, ptr)
 }
 
 // bulkState returns the target relation and the COPY's bulk insert state,
@@ -1161,6 +1158,9 @@ func (c *CopyFromExecutor) flushBatch() error {
 			return at(i, err)
 		}
 		if err := maintainUniqueIndexesForInsert(c.ctx, c.plan.Table, c.cols, row, ptrs[i]); err != nil {
+			return at(i, err)
+		}
+		if err := c.queueStored(c.plan.Table, row, row, ptrs[i]); err != nil {
 			return at(i, err)
 		}
 	}
@@ -1420,7 +1420,7 @@ func (c *CopyFromExecutor) fillMarkedDefaults(row Row, defMask []bool) error {
 // the full expression evaluator, then coerces the value to the column type
 // the way the INSERT path coerces its appended defaults. An evaluation
 // error fails the COPY, as PG's ExecEvalExpr does — never a silent NULL
-// (M0146-0054; the old applyDefaultsForMissing route knew only a handful
+// (M0146-0054; the old fillMissingDefaults route knew only a handful
 // of functions and left anything else NULL).
 func (c *CopyFromExecutor) fillDefaults(row Row) error {
 	if c.defaults == nil {

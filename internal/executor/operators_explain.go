@@ -662,32 +662,31 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	// duration (upstream's push_ancestor_plan): a correlated reference
 	// inside the sublink is deparsed against THIS node's namespace, not
 	// the relation the sublink itself scans.
-	prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-	reg.ancestor, reg.paramInner = n, false
+	leaveSublinks := reg.enterSublinks(n)
 	deferred := reg.deferSubPlans()
 	emitSubPlanSubtrees(rows, detailIndent, opts, reg, nil, func(sub optimizer.Node, subIndent int) {
 		walkPlanFiltered(sub, subIndent, rows, opts, nil, nil, reg)
 	})
-	reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+	leaveSublinks()
 	// The subPlan list prints after the children (deferSubPlans).
 	defer func() {
 		if len(deferred) == 0 {
 			return
 		}
-		prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-		reg.ancestor, reg.paramInner = n, false
+		leaveSublinks := reg.enterSublinks(n)
 		reg.requeueSubPlans(deferred)
 		emitSubPlanSubtrees(rows, detailIndent, opts, reg, nil, func(sub optimizer.Node, subIndent int) {
 			walkPlanFiltered(sub, subIndent, rows, opts, nil, nil, reg)
 		})
-		reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+		leaveSublinks()
 	}()
 
 	for _, c := range renderChildren(n, reg.cte) {
 		if paramInnerChild(n, c) {
 			if q, _, applies := renderedParamQual(n); applies && q != nil {
-				restoreRow := reg.enterParamRow(n)
+				restoreRow, restore := reg.enterParamRow(n), reg.enterParamInner(n, c)
 				walkPlanFiltered(c, childIndent, rows, opts, q, c, reg)
+				restore()
 				restoreRow()
 				continue
 			}
@@ -902,9 +901,12 @@ func emitSubPlanSubtrees(rows *[]Row, detailIndent string, opts parser.ExplainOp
 				// owner's slot merely because the statement-wide IDs happen to
 				// share a number.
 				var prevParamSources map[int]*optimizer.ColumnRef
+				var prevParamNames map[int]string
 				var prevParamOwner, prevParamScope optimizer.Node
 				if reg != nil {
 					prevParamSources = reg.execParamSources
+					prevParamNames = reg.execParamNames
+					reg.execParamNames = forwardedParamNames(sp.expr, reg)
 					reg.execParamSources = subPlanExecParamSources(sp.expr)
 					prevParamOwner = reg.execParamOwner
 					reg.execParamOwner = sp.paramOwner
@@ -932,6 +934,7 @@ func emitSubPlanSubtrees(rows *[]Row, detailIndent string, opts parser.ExplainOp
 				render(sp.plan, len(detailIndent)/2+1)
 				if reg != nil {
 					reg.execParamSources = prevParamSources
+					reg.execParamNames = prevParamNames
 					reg.execParamOwner = prevParamOwner
 					reg.execParamScope = prevParamScope
 				}
@@ -3397,6 +3400,17 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
 	case *optimizer.Aggregate:
+		// The sublinks of the arguments and FILTERs, as for a Project's targets.
+		for i := range p.Aggs {
+			a := &p.Aggs[i]
+			exprs := append([]optimizer.Expr{a.Arg, a.Arg2, a.Filter}, a.ExtraArgs...)
+			for _, k := range a.OrderBy {
+				exprs = append(exprs, k.Expr)
+			}
+			for _, e := range exprs {
+				formatExprQual(e, reg, qualify)
+			}
+		}
 		// S5 (0134-0001 P2): PG's show_agg_keys prints a `Group Key:` line
 		// for ANY grouped aggregate, regardless of strategy — AGG_HASHED
 		// included (explain.c:2616-2636); show_hashagg_info emits no key
@@ -4454,7 +4468,10 @@ func formatIndexCondKey(e optimizer.Expr, reg *subPlanReg) string {
 		qualify = reg.names().qualify()
 	}
 	if oc, ok := e.(*optimizer.OuterColumnRef); ok && qualify {
-		if t, ok := nestLoopParamThroughOuter(oc, reg, false); ok {
+		at, restore := reg.atOuterLevel(oc)
+		t, ok := nestLoopParamThroughOuter(at, reg, false)
+		restore()
+		if ok {
 			return t
 		}
 	}
@@ -4706,9 +4723,9 @@ type subPlanReg struct {
 	// from the node below that computes them (lockRowsOutput).
 	passed []subPlanEntry
 
-	// initPlanQueued holds the initPlans already queued for printing
+	// planQueued holds the initPlans and SubPlans already queued for printing
 	// (M0146-0104): one plan, one `InitPlan N` section.
-	initPlanQueued map[optimizer.Node]bool
+	planQueued map[optimizer.Node]bool
 	// rel is the render's range-table name table (M0125-0039). It lives
 	// here rather than in its own parameter because subPlanReg is already
 	// the one piece of per-EXPLAIN state threaded through every walker and
@@ -4726,6 +4743,11 @@ type subPlanReg struct {
 	// prints (enterParamInner): ancestor is then the loop's outer input and
 	// an OuterColumnRef is that loop's NestLoop param (M0146-0005cq).
 	paramInner bool
+	// paramLevel: the loop of paramInner pushes its outer row as a level
+	// (Join.Lateral; the fused NestedLoopIndexJoin does not). up is the
+	// state before the last sublink or inner side was entered.
+	paramLevel bool
+	up         *outerScope
 	// current is the plan node whose own lines are being rendered. A plain
 	// column in its detail lines is resolved against that node's subtree
 	// first (explainNames.columnIn), the way PG deparses a Var against the
@@ -4809,8 +4831,11 @@ type subPlanReg struct {
 	// restored by emitSubPlanSubtrees), not statement-global: PG resolves
 	// PARAM_EXEC against the supplying ancestor SubPlan, and nested bodies
 	// must not see their parent's slot sources. Only direct ColumnRef Args
-	// enter the map; forwarded params and every doubtful shape retain `$N`.
+	// enter the map.
 	execParamSources map[int]*optimizer.ColumnRef
+	// execParamNames are the slots of that sublink that forward a parameter of
+	// the body around it, which have their name from there.
+	execParamNames map[int]string
 	// execParamOwner, when set, is where execParamSources resolve instead of
 	// the ancestor (subPlanEntry.paramOwner); body-scoped like the map.
 	execParamOwner optimizer.Node
@@ -4819,51 +4844,76 @@ type subPlanReg struct {
 	execParamScope optimizer.Node
 }
 
-// subPlanExecParamSources extracts the PARAM_EXEC sources supplied by one
-// lowerable sublink owner. Validation is atomic for the owner: a malformed
-// length, negative/duplicate slot, nil Arg, forwarded ExecParamRef, or any
-// non-ColumnRef expression rejects the whole map. That keeps EXPLAIN
-// fail-closed and avoids walking expression trees merely to decide whether
-// source expansion is safe.
+// subPlanExecParamSources gives the columns that fill the PARAM_EXEC slots of a
+// sublink. A malformed length, a negative or duplicate slot or a nil Arg rejects
+// the whole map; the slot of any other Arg is left out and prints as `$N`.
 func subPlanExecParamSources(e optimizer.Expr) map[int]*optimizer.ColumnRef {
-	var parParam []int
-	var args []optimizer.Expr
-	switch x := e.(type) {
-	case *optimizer.SubqueryExpr:
-		parParam, args = x.ParParam, x.Args
-	case *optimizer.ExistsExpr:
-		parParam, args = x.ParParam, x.Args
-	case *optimizer.InExpr:
-		if _, isRow := x.Operand.(*optimizer.RowExpr); isRow {
-			return nil
-		}
-		parParam, args = x.ParParam, x.Args
-	default:
-		return nil
-	}
+	parParam, args := sublinkParams(e)
 	if len(parParam) == 0 || len(parParam) != len(args) {
 		return nil
 	}
 
-	out := make(map[int]*optimizer.ColumnRef, len(parParam))
+	var out map[int]*optimizer.ColumnRef
+	seen := make(map[int]bool, len(parParam))
 	for i, id := range parParam {
-		if id < 0 {
+		if id < 0 || seen[id] {
 			return nil
 		}
-		if _, duplicate := out[id]; duplicate {
+		seen[id] = true
+		source, isCol := args[i].(*optimizer.ColumnRef)
+		if isCol && source == nil {
 			return nil
 		}
-		source, ok := args[i].(*optimizer.ColumnRef)
 		if oc, outer := args[i].(*optimizer.OuterColumnRef); outer && oc != nil && oc.Level == 1 {
 			// A parameterised nested loop's inner carries an outer-side
 			// Arg as its NestLoop param (M0146-0012a): the column is named
 			// the same way, and resolves in the loop (paramOwner).
-			source, ok = &optimizer.ColumnRef{Index: oc.Index, Name: oc.Name, Type: oc.Type, SourceTableIdx: oc.SourceTableIdx}, true
+			source = &optimizer.ColumnRef{Index: oc.Index, Name: oc.Name, Type: oc.Type, SourceTableIdx: oc.SourceTableIdx}
 		}
-		if !ok || source == nil {
-			return nil
+		if source == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[int]*optimizer.ColumnRef, len(parParam))
 		}
 		out[id] = source
+	}
+	return out
+}
+
+func sublinkParams(e optimizer.Expr) ([]int, []optimizer.Expr) {
+	switch x := e.(type) {
+	case *optimizer.SubqueryExpr:
+		return x.ParParam, x.Args
+	case *optimizer.ExistsExpr:
+		return x.ParParam, x.Args
+	case *optimizer.InExpr:
+		return x.ParParam, x.Args
+	case *optimizer.ArraySubqueryExpr:
+		return x.ParParam, x.Args
+	}
+	return nil, nil
+}
+
+// forwardedParamNames names the slots a sublink fills from parameters of the
+// sublink around it: a column of a query level further out. reg is still that of
+// the plan that evaluates e.
+func forwardedParamNames(e optimizer.Expr, reg *subPlanReg) map[int]string {
+	var out map[int]string
+	_, restore := reg.atOuterLevel(&optimizer.OuterColumnRef{Level: 2})
+	defer restore()
+	parParam, args := sublinkParams(e)
+	for i, a := range args {
+		p, ok := a.(*optimizer.ExecParamRef)
+		if !ok || i >= len(parParam) {
+			continue
+		}
+		if name := formatExecParamRef(p, reg); !strings.HasPrefix(name, "$") {
+			if out == nil {
+				out = map[int]string{}
+			}
+			out[parParam[i]] = name
+		}
 	}
 	return out
 }
@@ -5032,6 +5082,9 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 	if reg == nil || reg.rel == nil {
 		return fallback
 	}
+	if name := reg.execParamNames[x.ID]; name != "" {
+		return name
+	}
 	source := reg.execParamSources[x.ID]
 	if source == nil {
 		return fallback
@@ -5048,7 +5101,7 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 			}
 		}
 	}
-	owner := reg.ancestorNode()
+	owner := reg.sublinkHost()
 	if reg.execParamOwner != nil {
 		owner = reg.execParamOwner
 	}
@@ -5187,9 +5240,69 @@ func (r *subPlanReg) enterParamInner(n, c optimizer.Node) func() {
 	if outer == nil {
 		return func() {}
 	}
-	prev, prevInner := r.ancestor, r.paramInner
-	r.ancestor, r.paramInner = outer, true
-	return func() { r.ancestor, r.paramInner = prev, prevInner }
+	_, pushes := n.(*optimizer.Join)
+	return r.enterScope(outerScope{ancestor: outer, paramInner: true, paramLevel: pushes})
+}
+
+// outerScope is what an OuterColumnRef of level 1 refers to while a sublink
+// (its host node) or a nested loop's inner side (the loop's outer input)
+// prints.
+type outerScope struct {
+	ancestor               optimizer.Node
+	paramInner, paramLevel bool
+	up                     *outerScope
+}
+
+func (r *subPlanReg) setScope(s outerScope) {
+	r.ancestor, r.paramInner, r.paramLevel, r.up = s.ancestor, s.paramInner, s.paramLevel, s.up
+}
+
+func (r *subPlanReg) enterScope(s outerScope) (restore func()) {
+	prev := outerScope{r.ancestor, r.paramInner, r.paramLevel, r.up}
+	s.up = &prev
+	r.setScope(s)
+	return func() { r.setScope(prev) }
+}
+
+// enterSublinks makes n the ancestor while the sublinks of its lines print.
+func (r *subPlanReg) enterSublinks(n optimizer.Node) (restore func()) {
+	return r.enterScope(outerScope{ancestor: n})
+}
+
+// sublinkHost is the host node of the sublink being printed, also from the inner
+// side of a nested loop in it.
+func (r *subPlanReg) sublinkHost() optimizer.Node {
+	s := &outerScope{r.ancestor, r.paramInner, r.paramLevel, r.up}
+	for s.paramInner && s.up != nil {
+		s = s.up
+	}
+	return s.ancestor
+}
+
+// atOuterLevel goes out to the scope x refers to and returns x as seen from
+// there, at level 1: a column of the enclosing query below a nested loop is not
+// a column of the loop's outer side, whatever its name.
+func (r *subPlanReg) atOuterLevel(x *optimizer.OuterColumnRef) (*optimizer.OuterColumnRef, func()) {
+	if r == nil {
+		return x, func() {}
+	}
+	prev := outerScope{r.ancestor, r.paramInner, r.paramLevel, r.up}
+	level := x.Level
+	for r.up != nil {
+		if !r.paramInner || r.paramLevel {
+			if level <= 1 {
+				break
+			}
+			level--
+		}
+		r.setScope(*r.up)
+	}
+	if level != x.Level {
+		cp := *x
+		cp.Level = level
+		x = &cp
+	}
+	return x, func() { r.setScope(prev) }
 }
 
 // indexCondAndText joins an index qual's clauses the way PG prints its
@@ -5321,14 +5434,16 @@ func (r *subPlanReg) assignHashed(e optimizer.Expr, plan optimizer.Node, hashed 
 	// many expression copies reach it — the level top queues it from the
 	// node's own expressions (claimLevelInitPlans), and a rendered copy (a
 	// HAVING qual) must not queue it a second time.
-	if ok && optimizer.SublinkIsInitPlan(e) {
-		if r.initPlanQueued[plan] {
+	// So is a SubPlan that a second node's list refers to (printed_subplans in
+	// explain.c ExplainSubPlans).
+	if ok {
+		if r.planQueued[plan] {
 			return n
 		}
-		if r.initPlanQueued == nil {
-			r.initPlanQueued = map[optimizer.Node]bool{}
+		if r.planQueued == nil {
+			r.planQueued = map[optimizer.Node]bool{}
 		}
-		r.initPlanQueued[plan] = true
+		r.planQueued[plan] = true
 	}
 	var owner optimizer.Node
 	switch {
@@ -5616,6 +5731,8 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		// with that relation's set_rtable_names label: binding ids restart
 		// per query level, so `SourceTableIdx` names the first level's
 		// `web_sales` where PG prints `web_sales_1` (TPC-DS Q88/Q90).
+		x, restore := reg.atOuterLevel(x)
+		defer restore()
 		if reg != nil && reg.paramInner {
 			if rel := reg.names().resolveLabelInAncestor(reg.ancestorNode(), x.Name); rel != "" {
 				return rel + "." + x.Name
@@ -8002,25 +8119,23 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 
 	// Sublink subtrees keep their instrumentation: stats is passed
 	// through so inner nodes still report actual rows / loops.
-	prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-	reg.ancestor, reg.paramInner = n, false
+	leaveSublinks := reg.enterSublinks(n)
 	deferred := reg.deferSubPlans()
 	emitSubPlanSubtrees(rows, detailIndent, opts, reg, spStats, func(sub optimizer.Node, subIndent int) {
 		walkPlanAnalyzeFiltered(sub, subIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
 	})
-	reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+	leaveSublinks()
 	// The subPlan list prints after the children (deferSubPlans).
 	defer func() {
 		if len(deferred) == 0 {
 			return
 		}
-		prevAncestor, prevParamInner := reg.ancestor, reg.paramInner
-		reg.ancestor, reg.paramInner = n, false
+		leaveSublinks := reg.enterSublinks(n)
 		reg.requeueSubPlans(deferred)
 		emitSubPlanSubtrees(rows, detailIndent, opts, reg, spStats, func(sub optimizer.Node, subIndent int) {
 			walkPlanAnalyzeFiltered(sub, subIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
 		})
-		reg.ancestor, reg.paramInner = prevAncestor, prevParamInner
+		leaveSublinks()
 	}()
 
 	for _, c := range renderChildren(n, reg.cte) {
@@ -8029,8 +8144,9 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 				// The moved part's rejections are the inner scan's
 				// `Rows Removed by Filter` (M0146-0005aj).
 				removed, _ := splitParamQualRejections(n, stats[n])
-				restoreRow := reg.enterParamRow(n)
+				restoreRow, restore := reg.enterParamRow(n), reg.enterParamInner(n, c)
 				walkPlanAnalyzeFiltered(c, childIndent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, q, c, removed, reg)
+				restore()
 				restoreRow()
 				continue
 			}

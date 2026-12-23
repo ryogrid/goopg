@@ -1,10 +1,10 @@
 package executor
 
-// operators_dml_using_partition_test.go — M0134-0005ap: deleteOp.deleteWithUsing
+// operators_dml_using_partition_test.go — M0134-0005ap: deleteOp.deleteRow
 // was the only one of goopg's four DML descendant-expansion sites that never
 // appended PartitionChildren to its scan targets, so `DELETE FROM
 // <partitioned_parent> USING <other> WHERE ...` silently deleted zero rows from
-// every partition. Fixed by mirroring updateOp.updateWithFrom's partition loop
+// every partition. Fixed by mirroring updateOp.updateRow's partition loop
 // (operators_storage.go) inside the existing `!o.plan.Only` gate.
 //
 // PG oracle: postgres/src/backend/optimizer/util/inherit.c:expand_inherited_rtentry

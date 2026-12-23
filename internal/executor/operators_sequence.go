@@ -373,6 +373,38 @@ func SetSequenceOwnedBy(name, owner string, dbOid ...uint32) {
 	s.mu.Unlock()
 }
 
+// sequencesOwnedByColumn returns the registered names of the sequences a column
+// owns. An owned sequence is in the schema of its table, which ownedBy lacks
+// unless ALTER SEQUENCE ... OWNED BY named it.
+func sequencesOwnedByColumn(tbl *catalog.Table, column string, dbOid uint32) []string {
+	oid := resolveSeqDBOid([]uint32{dbOid})
+	owner := strings.ToLower(tbl.Name) + "." + strings.ToLower(column)
+	var names []string
+	seqRegistry.Range(func(k, v any) bool {
+		s := v.(*seqState)
+		if s.dbOid != oid {
+			return true
+		}
+		s.mu.Lock()
+		owned := (s.ownedBy == owner || s.ownedBy == strings.ToLower(tbl.Schema)+"."+owner) && s.inSchemaOf(tbl)
+		s.mu.Unlock()
+		if owned {
+			names = append(names, strings.TrimPrefix(k.(string), fmt.Sprintf("%d:", oid)))
+		}
+		return true
+	})
+	return names
+}
+
+// inSchemaOf reports whether the sequence is in tbl's schema. The caller holds
+// s.mu.
+func (s *seqState) inSchemaOf(tbl *catalog.Table) bool {
+	if s.temporary || tbl.Temp {
+		return s.temporary == tbl.Temp
+	}
+	return strings.EqualFold(normViewDepSchema(s.schema), normViewDepSchema(tbl.Schema))
+}
+
 // DropSequencesOwnedByTable drops all sequences in dbOid's database whose
 // ownedBy field starts with "tableName." (case-insensitive). Called by DROP
 // TABLE to cascade-drop owned sequences.
@@ -635,29 +667,34 @@ func autoGenerateSerialValues(ctx *Context, tableName string, cols []catalog.Col
 		if !row[i].IsNull() || !missing[i] {
 			continue
 		}
-		seqName := ""
-		switch strings.ToLower(col.Type.Name) {
-		case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
-			seqName = strings.ToLower(tableName) + "_" + strings.ToLower(col.Name) + "_seq"
-			// If the standard tablename_colname_seq was renamed, look up by ownership.
-			if LookupSequence(seqName, ctxSeqDBOid(ctx)) == nil {
-				if owned := FindSequenceOwnedBy(strings.ToLower(tableName)+"."+strings.ToLower(col.Name), ctxSeqDBOid(ctx)); owned != "" {
-					seqName = owned
-				}
-			}
-		default:
-			if col.IdentityColumn {
-				seqName = strings.ToLower(tableName) + "_" + strings.ToLower(col.Name) + "_seq"
-			}
-		}
-		if seqName == "" {
+		if !col.IdentityColumn && !catalog.IsSerialTypeName(col.Type.Name) {
 			continue
 		}
+		seqName := columnSequence(tableName, col.Name, ctxSeqDBOid(ctx))
 		v, err := evalNextval([]Datum{NewStringDatum(seqName)}, ctx)
 		if err == nil && !v.IsNull() {
 			row[i] = v
 		}
 	}
+}
+
+// columnSequence returns the sequence of a serial or identity column: the one
+// with the usual name, unless that belongs to something else or was renamed.
+func columnSequence(tableName, column string, dbOid uint32) string {
+	owner := strings.ToLower(tableName) + "." + strings.ToLower(column)
+	usual := strings.ToLower(tableName) + "_" + strings.ToLower(column) + "_seq"
+	if s := LookupSequence(usual, dbOid); s == nil || !s.isOwnedBy(owner) {
+		if owned := FindSequenceOwnedBy(owner, dbOid); owned != "" {
+			return owned
+		}
+	}
+	return usual
+}
+
+func (s *seqState) isOwnedBy(owner string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ownedBy == owner
 }
 
 // RestoreSequenceFromWAL re-registers a sequence from a replayed

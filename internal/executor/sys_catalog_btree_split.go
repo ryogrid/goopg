@@ -22,6 +22,7 @@ package executor
 // — duplicated because `executor` cannot import `initdb` (cycle).
 
 import (
+	"errors"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -352,9 +353,31 @@ func buildSysBtreeMinusInfDownlink(childBlock uint32) []byte {
 	return out
 }
 
+// btIsPosting is BT_IS_POSTING in t_tid's offset number: a posting list, made by
+// PostgreSQL's deduplication, follows the key at the offset in t_tid's block.
+const btIsPosting uint16 = 0x2000
+
+// withoutPostingList is the key of a leaf tuple alone (_bt_truncate): a pivot
+// must not carry the list.
+func withoutPostingList(tuple []byte) []byte {
+	le := binary.LittleEndian
+	tinfo, posid := le.Uint16(tuple[6:8]), le.Uint16(tuple[4:6])
+	if tinfo&indexAltTIDMask == 0 || posid&btIsPosting == 0 {
+		return tuple
+	}
+	end := int(le.Uint16(tuple[0:2]))<<16 | int(le.Uint16(tuple[2:4]))
+	if end < sizeOfIndexTupleHdr || end > len(tuple) {
+		return tuple
+	}
+	out := append([]byte(nil), tuple[:end]...)
+	le.PutUint16(out[6:8], tinfo&^(sysIndexSizeMask|indexAltTIDMask)|uint16(end))
+	return out
+}
+
 // buildSysBtreeInternalDownlink mirrors initdb.pgBuildBtreeInternalDownlink.
 // dataTuple must be the right leaf's first data tuple verbatim.
 func buildSysBtreeInternalDownlink(dataTuple []byte, childBlock uint32, nkeyatts uint16) []byte {
+	dataTuple = withoutPostingList(dataTuple)
 	out := make([]byte, len(dataTuple))
 	copy(out, dataTuple)
 	le := binary.LittleEndian
@@ -370,6 +393,7 @@ func buildSysBtreeInternalDownlink(dataTuple []byte, childBlock uint32, nkeyatts
 // Converts a data tuple into a PG18 V4 heapkeyspace pivot (high key) by
 // setting INDEX_ALT_TID_MASK in t_info and writing nkeyatts into ip_posid.
 func buildSysBtreeLeafHighKey(dataTuple []byte, nkeyatts uint16) []byte {
+	dataTuple = withoutPostingList(dataTuple)
 	out := make([]byte, len(dataTuple))
 	copy(out, dataTuple)
 	le := binary.LittleEndian
@@ -386,11 +410,18 @@ func writeSysBtreeMetapageInPlace(page []byte, rootBlk uint32, level uint32) err
 	if len(page) != storage.BlockSize {
 		return fmt.Errorf("metapage slice len=%d, want %d", len(page), storage.BlockSize)
 	}
+	// PostgreSQL's own index keeps btm_allequalimage: with the posting lists it
+	// has, PostgreSQL must not find it cleared.
+	allEqualImage := binary.LittleEndian.Uint32(page[storage.SizeOfPageHeaderData:]) == btreeMagicConst &&
+		page[storage.SizeOfPageHeaderData+40] == 1
 	for i := range page {
 		page[i] = 0
 	}
 	if err := storage.InitPage(page); err != nil {
 		return err
+	}
+	if allEqualImage {
+		page[storage.SizeOfPageHeaderData+40] = 1
 	}
 	const sizeofBTMetaPageData = 48
 	h := storage.MustHeader(storage.Page(page))
@@ -434,6 +465,10 @@ func mergeSortedSlice(existing [][]byte, newTuple []byte, cmp keyCompareFn) ([][
 	return merged, insertIdx
 }
 
+// errPGBuiltLeaf says that a leaf has tuples of a PostgreSQL server that
+// splitLeafRootAndInsert cannot place: names of variable length, posting lists.
+var errPGBuiltLeaf = errors.New("split: tuples of several sizes")
+
 // splitLeafRootAndInsert performs the PG-canonical leaf-root → 2-leaf +
 // internal-root split for the system btree at indexOID. The caller must
 // hold the lock on `leafSlot` (block 1) but must NOT have inserted
@@ -465,8 +500,7 @@ func splitLeafRootAndInsert(
 				len(indexTuple), indexOID)
 		}
 	} else if len(indexTuple) != meta.tupleSize {
-		return fmt.Errorf("split: tuple size %d does not match index %d expectation %d",
-			len(indexTuple), indexOID, meta.tupleSize)
+		return errPGBuiltLeaf
 	}
 
 	leafPage := leafSlot.Page()
@@ -479,7 +513,7 @@ func splitLeafRootAndInsert(
 	// there is no high key; all slots carry data tuples.
 	existing := make([][]byte, 0, count)
 	for i := 1; i <= count; i++ {
-		raw, err := storage.PageGetItemRawNoCopy(leafPage, uint16(i))
+		raw, err := storage.PageGetItemRawAllowDeadNoCopy(leafPage, uint16(i))
 		if err != nil {
 			return fmt.Errorf("split: read item %d: %w", i, err)
 		}
@@ -488,7 +522,7 @@ func splitLeafRootAndInsert(
 				return fmt.Errorf("split: existing item %d size=%d too small", i, len(raw))
 			}
 		} else if len(raw) != meta.tupleSize {
-			return fmt.Errorf("split: existing item %d size=%d, want %d", i, len(raw), meta.tupleSize)
+			return errPGBuiltLeaf
 		}
 		buf := make([]byte, len(raw))
 		copy(buf, raw)

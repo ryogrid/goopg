@@ -82,13 +82,7 @@ type upsertOp struct {
 	// multi-row UPSERTs over the same partition reuse a single
 	// open tree.  Keyed by leaf table OID.  M0100-0005t.
 	leafTrees map[uint32]*nbtree.BTree
-	// writtenPtrs tracks heap ItemPointers written by this statement
-	// (via applyInsert or applyUpdate).  When a subsequent row in the
-	// same multi-row INSERT conflicts with a pointer in this set, the
-	// conflict target was already affected in this statement and we must
-	// raise SQLSTATE 21000 "ON CONFLICT DO UPDATE command cannot affect
-	// row a second time".  M0097-0028.
-	writtenPtrs map[storage.ItemPointer]struct{}
+	members   map[uint32]*dmlMember // the tables whose rows were updated
 	// arbiterProbe is the arbiter check the current row passed, until its entry
 	// is inserted (unique_insert.go); writeTbl is the table the row goes to.
 	// M0149-0124.
@@ -241,6 +235,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		return nil, EOF
 	}
 	o.done = true
+	defer o.ctx.ownCommand()()
 	parentRel := o.ctx.Catalog.RelFileNode(o.plan.Table)
 	parentCols := o.plan.Table.Columns
 	parentTree := o.arbiterTree
@@ -284,7 +279,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		for _, tgtIdx := range o.plan.ColumnIndex {
 			upsertMissing[tgtIdx] = false
 		}
-		applyDefaultsForMissing(parentCols, inserted, upsertMissing, ctxSeqDBOid(o.ctx))
+		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
+			return nil, err
+		}
 		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, parentCols, inserted, upsertMissing)
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
@@ -381,10 +378,27 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			}
 		}
 
+		// ExecInsert computes them after the BEFORE triggers and before the probe:
+		// EXCLUDED shows them. ON CONFLICT stored NULL.
+		if err := computeStoredGenerated(o.ctx, writeTbl, cols, insertedForLeaf); err != nil {
+			return nil, err
+		}
+		if partLeaf != nil {
+			inserted = remapRowForPartition(partLeaf.Columns, parentCols, insertedForLeaf)
+		}
+
 		// probeArbiterWaiting calls encodeArbiterKey with o.plan.Table (parent)
 		// columns and reads inserted[parent_col_ord]. Always pass parent-order
 		// inserted for key encoding; conflictRow is decoded in leaf order (cols).
 		o.writeTbl = writeTbl
+		// A row that a trigger or a function of this statement wrote is this
+		// transaction's own, not one to wait for.
+		if o.ctx.Tx.XID == storage.InvalidTransactionID && o.ctx.TxnMgr != nil &&
+			(o.plan.OnConflict.Action == optimizer.OnConflictActionUpdate || o.ctx.TxnMgr.XIDOfHandle(o.ctx.Tx.Handle) != storage.InvalidTransactionID) {
+			if err := o.ctx.MaterializeWriterXID(); err != nil {
+				return nil, err
+			}
+		}
 		var (
 			arbiterKey  []byte
 			conflictPtr storage.ItemPointer
@@ -446,10 +460,8 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				conflictPtr = conflict.ptr
 				conflictRow = conflict.row
 			} else {
-				if len(writeTbl.Triggers) > 0 {
-					if err := queueAfterRowTriggers(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil); err != nil {
-						return nil, err
-					}
+				if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, specPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
+					return nil, err
 				}
 				if err := o.appendUpsertRetRow(nil, inserted); err != nil {
 					return nil, err
@@ -483,21 +495,6 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					return nil, err
 				}
 			}
-			// Detect "ON CONFLICT DO UPDATE command cannot affect row a second
-			// time": if the conflicting tuple was written by this statement
-			// (its ItemPointer is in writtenPtrs), reject immediately.
-			// This mirrors PostgreSQL's ExecOnConflictUpdate check that
-			// raises SQLSTATE 21000.  M0097-0028.
-			if o.writtenPtrs != nil {
-				if _, secondTime := o.writtenPtrs[conflictPtr]; secondTime {
-					return nil, &ExecError{
-						Code: "21000",
-						Pos:  o.plan.Pos(),
-						Message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
-						Hint: "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
-					}
-				}
-			}
 			// When the leaf has different column order, conflictRow is in leaf
 			// order. evalUpdate expects both rows in parent column order (the
 			// UpdateSet expressions are planned against the parent schema).
@@ -509,6 +506,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			// row after it was read.
 			rowChanged := false
 			for {
+				if err := o.checkSecondTime(rel, conflictPtr); err != nil {
+					return nil, err
+				}
 				updated, skip, err := o.evalUpdate(evalConflictRow, inserted)
 				if err != nil {
 					return nil, err
@@ -537,7 +537,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					if isInFlightInsert {
 						waited, serr := globalSpecReg.WaitForSpecToken(qctx, inProgressXID, o.ctx.backendPID(), o.ctx.Tx.XID)
 						if serr != nil {
-							return nil, serr
+							return nil, statementCanceled(serr)
 						}
 						if waited {
 							// Re-run arbiter expression after spec token released.
@@ -551,7 +551,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
 						globalSpecReg.DeregisterXIDWait(o.ctx.Tx.XID)
 						if werr != nil {
-							return nil, werr
+							return nil, statementCanceled(werr)
 						}
 					}
 					if isInFlightInsert && o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
@@ -594,27 +594,14 @@ func (o *upsertOp) next() (TupleSlot, error) {
 							}
 							continue
 						}
-						if len(writeTbl.Triggers) > 0 {
-							if err := queueAfterRowTriggers(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil); err != nil {
-								return nil, err
-							}
+						if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, retryPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
+							return nil, err
 						}
 						if err := o.appendUpsertRetRow(nil, inserted); err != nil {
 							return nil, err
 						}
 						o.rowsAffected++
 						continue nextSourceRow
-					}
-					// Re-check for second-time conflict after re-probe.
-					if o.writtenPtrs != nil {
-						if _, secondTime := o.writtenPtrs[conflictPtr]; secondTime {
-							return nil, &ExecError{
-								Code:    "21000",
-								Pos:     o.plan.Pos(),
-								Message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
-								Hint:    "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
-							}
-						}
 					}
 					// Update evalConflictRow for the re-probed conflict row.
 					evalConflictRow = conflictRow
@@ -624,11 +611,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					continue
 				}
 				// updated is in parent column order (from evalUpdate).
-				// For heap writes, remap to leaf order when column order differs.
-				updatedForLeaf := updated
-				if partLeaf != nil {
-					updatedForLeaf = remapRowForPartition(parentCols, partLeaf.Columns, updated)
-				}
+				// For heap writes, it is remapped below when column order differs.
 				// DO UPDATE SET values take the column type and typmod, as a
 				// plain UPDATE's do (M0146-0087).
 				setNames := o.updateColumns()
@@ -637,8 +620,22 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				}, o.ctx, o.plan.Pos()); cerr != nil {
 					return nil, cerr
 				}
+				updatedForLeaf := updated
+				if partLeaf != nil {
+					updatedForLeaf = remapRowForPartition(parentCols, partLeaf.Columns, updated)
+				}
 				// Fire BEFORE UPDATE trigger per-row before applying the update (M0100-0011).
-				if len(writeTbl.Triggers) > 0 {
+				if tableHasTrigger(writeTbl, "before", "update", true) {
+					// The trigger has to see the row that is updated after it.
+					t := o.conflictTarget(rel, cols, conflictPtr)
+					latest, gone, err := (*mergeRow)(nil).lockRow(t)
+					if err != nil {
+						return nil, err
+					}
+					if gone || latest != nil {
+						rowChanged = true
+						continue
+					}
 					ret, ok, err := fireTriggersCols(o.ctx, writeTbl, "before", "update", conflictRow, updatedForLeaf, o.updateColumns())
 					if err != nil {
 						return nil, err
@@ -653,6 +650,26 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						updated = updatedForLeaf
 					}
 				}
+				if err := computeStoredGenerated(o.ctx, writeTbl, cols, updatedForLeaf); err != nil {
+					return nil, err
+				}
+				if partLeaf != nil {
+					updated = remapRowForPartition(partLeaf.Columns, parentCols, updatedForLeaf)
+				}
+				if err := checkPartitionConstraint(o.ctx, writeTbl, cols, updatedForLeaf, nil); err != nil {
+					// ExecCrossPartitionUpdate
+					if e, ok := err.(*ExecError); ok && e.Code == "23514" {
+						err = &ExecError{Code: "0A000", Message: "invalid ON UPDATE specification",
+							Detail: "The result tuple would appear in a different partition than the original tuple."}
+					}
+					return nil, err
+				}
+				m := o.member(writeTbl, rel)
+				if m.referenced(o.ctx) {
+					if err := waitForReferencingInserts(o.ctx, writeTbl, conflictRow, updatedForLeaf); err != nil {
+						return nil, err
+					}
+				}
 				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, conflictRow, updatedForLeaf, updated); err != nil {
 					if !errors.Is(err, errConflictRowChanged) {
 						return nil, err
@@ -664,10 +681,12 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					rowChanged = true
 					continue
 				}
-				if len(writeTbl.Triggers) > 0 {
-					if err := queueAfterRowTriggers(o.ctx, writeTbl, "update", conflictRow, updatedForLeaf, o.updateColumns()); err != nil {
-						return nil, err
-					}
+				fk := fkCheckOf(o.ctx, o.plan.Table, writeTbl, o.retTID, evalConflictRow, updated, o.plan.Table.ForeignKeys)
+				if m.referenced(o.ctx) {
+					fk = fk.withAction(writeTbl, conflictRow, updatedForLeaf)
+				}
+				if err := queueAfterRowEvent(o.ctx, writeTbl, "update", conflictRow, updatedForLeaf, o.updateColumns(), fk); err != nil {
+					return nil, err
 				}
 				if err := o.appendUpsertRetRow(evalConflictRow, updated); err != nil {
 					return nil, err
@@ -712,9 +731,6 @@ func (o *upsertOp) routeAndOpenLeaf(inserted Row) (*catalog.Table, *nbtree.BTree
 	leaf, leafErr := routeToPartition(o.plan.Table, inserted, im, o.ctx)
 	if leafErr != nil {
 		return nil, nil, leafErr
-	}
-	if leaf == nil {
-		return nil, nil, nil
 	}
 	if o.leafTrees == nil {
 		o.leafTrees = make(map[uint32]*nbtree.BTree)
@@ -860,83 +876,10 @@ func (o *upsertOp) probeArbiter(rel storage.RelFileNode, cols []catalog.Column, 
 	return key, ptr, row, found, nil
 }
 
+// probeArbiterByKey sees what _bt_check_unique does with a dirty snapshot: the
+// changes of this command too, and what was committed after the snapshot.
 func (o *upsertOp) probeArbiterByKey(rel storage.RelFileNode, cols []catalog.Column, key []byte) (storage.ItemPointer, Row, bool, error) {
-	if o.arbiterTree == nil || key == nil {
-		return storage.ItemPointer{}, nil, false, nil
-	}
-	var (
-		foundPtr storage.ItemPointer
-		foundRow Row
-		found    bool
-	)
-	scanErr := o.arbiterTree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
-		if err != nil {
-			return false, err
-		}
-		slot.RLock()
-		tuple, err := storage.PageGetHeapTuple(slot.Page(), ptr.Offset)
-		slot.RUnlock()
-		o.ctx.Pool.Unpin(slot)
-		if err != nil {
-			if errors.Is(err, storage.ErrUnsupportedItem) {
-				return true, nil
-			}
-			return false, err
-		}
-		// M0100-0005x: upstream `_bt_check_unique` probes with
-		// HeapTupleSatisfiesDirty, which sees committed-after-snapshot
-		// commits and aborted deletes.  isLiveForUniqueCheck implements
-		// that subset: xmin live iff not aborted (committed-after counts
-		// as live); xmax dead iff committed (regardless of whether our
-		// frozen RR snapshot still thinks the deleter is in-progress).
-		// This is required so a wait-then-recheck on Case 2 (in-flight
-		// delete that commits during wait) clears the apparent conflict
-		// and lets the INSERT proceed — partition-key-update-3.spec
-		// permutations 1/5.  TupleVisible would still report the dead
-		// row as visible under RR's frozen snapshot.
-		if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
-			// HOT chain follow: if this dead tuple has a HeapHotUpdated flag,
-			// the CTID chain on the same page leads to the live successor.
-			// Re-pin the page and follow the chain so a concurrent HOT update
-			// doesn't leave the arbiter probe without a conflict match.
-			// M0100-0005 (Bug A — HOT path).
-			if tuple.Header.IsHotUpdated() && o.ctx.Pool != nil {
-				hotBuf, perr := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
-				if perr == nil {
-					hotBuf.RLock()
-					// The arbiter probe asks whether a row is LIVE for a
-					// uniqueness conflict, and a pre-image a DML CTE of this
-					// statement deleted is not (M0125-0053).
-					liveTuple, liveSlot, liveFound := followHOTChain(hotBuf.Page(), tuple.Header.CTID.Offset, o.ctx.Snap, o.ctx.Tx.XID, o.ctx.MultiXact, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.subxactResolver())
-					hotBuf.RUnlock()
-					o.ctx.Pool.Unpin(hotBuf)
-					if liveFound && tupleHoldsUniqueKey(o.ctx, liveTuple.Header) {
-						row, rerr := DecodeHeapTupleRow(cols, liveTuple, nil)
-						if rerr == nil {
-							foundPtr = storage.ItemPointer{Block: ptr.Block, Offset: liveSlot}
-							foundRow = row
-							found = true
-							return false, nil
-						}
-					}
-				}
-			}
-			return true, nil
-		}
-		row, err := DecodeHeapTupleRow(cols, tuple, nil)
-		if err != nil {
-			return false, err
-		}
-		foundPtr = ptr
-		foundRow = row
-		found = true
-		return false, nil
-	})
-	if scanErr != nil {
-		return storage.ItemPointer{}, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: scanErr.Error()}
-	}
-	return foundPtr, foundRow, found, nil
+	return o.probeSpeculativeConflict(rel, cols, key, storage.InvalidTransactionID)
 }
 
 // probeArbiterNND handles the NULLS NOT DISTINCT arbiter case.  When a
@@ -983,6 +926,7 @@ func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, 
 	if derr != nil {
 		return storage.ItemPointer{}, nil, false, derr
 	}
+	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return ptr, row, true, nil
 }
 
@@ -1019,8 +963,9 @@ func (o *upsertOp) probeArbiterWaiting(rel storage.RelFileNode, cols []catalog.C
 				deregisterWFG(o.ctx.Tx.XID)
 			}
 			if werr != nil {
-				// Context cancelled (e.g. IsolationRunner drain timeout).
-				return nil, storage.ItemPointer{}, nil, false, nil
+				// "No conflict" would store a second row with the key: applyInsert
+				// does not check the arbiter index again.
+				return nil, storage.ItemPointer{}, nil, false, statementCanceled(werr)
 			}
 		}
 		// M0100-0005x: under RR / SERIALIZABLE, if the in-flight conflict
@@ -1206,6 +1151,9 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf); cerr != nil {
 		return none, nil, cerr
 	}
+	if err := checkPartitionConstraint(o.ctx, tbl, cols, insertedLeaf, o.plan.Table); err != nil {
+		return none, nil, err
+	}
 	// The other unique indexes: a duplicate there is an error, or skips the row
 	// when the statement names no conflict target (ExecCheckIndexConstraints).
 	// M0149-0124.
@@ -1227,7 +1175,6 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 		return none, nil, err
 	}
 	o.retTID, o.hasRetTID = ptr, true
-	o.trackWrittenPtr(ptr)
 	// Insert the arbiter btree entry using the pre-computed Phase B key so the
 	// expression is not re-evaluated (avoiding extra NOTICEs for plain INSERT).
 	if phaseBKey != nil {
@@ -1300,13 +1247,49 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	return ptr, nil, nil
 }
 
-// trackWrittenPtr records an ItemPointer written in the current statement so
-// a subsequent conflict against the same row can be detected and rejected.
-func (o *upsertOp) trackWrittenPtr(ptr storage.ItemPointer) {
-	if o.writtenPtrs == nil {
-		o.writtenPtrs = make(map[storage.ItemPointer]struct{})
+// checkSecondTime is ExecOnConflictUpdate for a row that this command has
+// inserted or updated itself: TM_Invisible.
+func (o *upsertOp) checkSecondTime(rel storage.RelFileNode, ptr storage.ItemPointer) error {
+	s, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+	if err != nil {
+		return err
 	}
-	o.writtenPtrs[ptr] = struct{}{}
+	s.RLock()
+	tup, gerr := storage.PageGetHeapTuple(s.Page(), ptr.Offset)
+	s.RUnlock()
+	o.ctx.Pool.Unpin(s)
+	if gerr != nil {
+		return nil // vacuumed: applyUpdate finds out
+	}
+	if st, _ := o.ctx.heapTupleUpdateStatus(&tup.Header, ptr); st != tmInvisible || !o.ctx.isOwnXID(tup.Header.Xmin) {
+		return nil
+	}
+	return &ExecError{
+		Code:    "21000",
+		Pos:     o.plan.Pos(),
+		Message: "ON CONFLICT DO UPDATE command cannot affect row a second time",
+		Hint:    "Ensure that no rows proposed for insertion within the same command have duplicate constrained values.",
+	}
+}
+
+func (o *upsertOp) member(tbl *catalog.Table, rel storage.RelFileNode) *dmlMember {
+	if o.members == nil {
+		o.members = map[uint32]*dmlMember{}
+	}
+	m := o.members[tbl.OID]
+	if m == nil {
+		m = &dmlMember{tbl: tbl, rel: rel, cols: tbl.Columns}
+		o.members[tbl.OID] = m
+	}
+	return m
+}
+
+func (o *upsertOp) conflictTarget(rel storage.RelFileNode, cols []catalog.Column, ptr storage.ItemPointer) *rowTarget {
+	t := &rowTarget{ctx: o.ctx, rel: rel, cols: cols, ptr: ptr, req: multixact.StatusNoKeyUpdate}
+	if o.onConflictUpdateTouchesKeyColumn() {
+		t.req = multixact.StatusUpdate
+	}
+	return t
 }
 
 // applyUpdate stamps xmax on the conflicting tuple and writes the
@@ -1361,9 +1344,16 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if oldHdrTup, herr := storage.PageGetHeapTuple(pinned.Page(), oldPtr.Offset); herr == nil {
 		// heap_lock_tuple's TM_Updated / TM_Deleted: stamping the old version a
 		// second time would leave two live versions of the row. M0149-0124.
-		if o.updatedByOther(oldHdrTup.Header) {
+		st, f := o.ctx.heapTupleUpdateStatus(&oldHdrTup.Header, oldPtr)
+		if st != tmOK {
 			pinned.Unlock()
 			o.ctx.Pool.Unpin(pinned)
+			if st == tmSelfModified || st == tmInvisible {
+				if _, err := o.conflictTarget(rel, cols, oldPtr).found(st, f, "updated"); err != nil {
+					return err
+				}
+				return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "unexpected self-updated tuple"}
+			}
 			return errConflictRowChanged
 		}
 		upErr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), oldPtr.Offset, oldHdrTup.Header, o.onConflictUpdateTouchesKeyColumn())
@@ -1417,7 +1407,6 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	if cerr := stampOldCtid(o.ctx, rel, oldPtr.Block, oldPtr.Offset, newPtr); cerr != nil {
 		return cerr
 	}
-	o.trackWrittenPtr(newPtr)
 	// For expression-based arbiters, re-evaluate the arbiter expression for the
 	// updated row (corresponds to PG's btree insert in ExecInsertIndexTuples).
 	// This produces 2 NOTICEs for blurt_and_lock_* expression indexes, mirroring
@@ -1446,22 +1435,6 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		}
 	}
 	return nil
-}
-
-// updatedByOther reports that another transaction updated or deleted the tuple
-// and has not rolled back.
-func (o *upsertOp) updatedByOther(h storage.HeapTupleHeader) bool {
-	if o.ctx.TxnMgr == nil || storage.IsHeapTupleLockOnly(h.Infomask) {
-		return false
-	}
-	xmax := h.Xmax
-	if storage.IsHeapTupleXmaxMulti(h.Infomask) {
-		xmax = multixactUpdaterXID(o.ctx.MultiXact, xmax)
-	}
-	if xmax == storage.InvalidTransactionID || xidIsSelf(o.ctx, xmax) {
-		return false
-	}
-	return o.ctx.TxnMgr.IsXIDActive(xmax) || !isLiveForUniqueCheck(o.ctx, h.Xmin, xmax)
 }
 
 // onConflictUpdateTouchesKeyColumn reports whether the ON CONFLICT DO UPDATE
@@ -1552,7 +1525,9 @@ func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []c
 		}
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
-		if !indexPredicateAdmits(o.ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(o.ctx, idx, tbl, cols, row); err != nil {
+			return nil, err
+		} else if !ok {
 			continue
 		}
 		key, err := insertIndexEntry(o.ctx, idx, tbl, cols, row, ptr)
@@ -1584,7 +1559,9 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 		}
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
-		if !indexPredicateAdmits(o.ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(o.ctx, idx, tbl, cols, row); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		// The cache exists to avoid RE-EVALUATING a side-effectful expression
@@ -1759,6 +1736,7 @@ func (o *upsertOp) probeSpeculativeConflict(rel storage.RelFileNode, cols []cata
 				stop = true
 				return false
 			}
+			applyEnumColumns(row, o.ctx.enumColumns(cols))
 			foundPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
 			foundRow = row
 			found = true

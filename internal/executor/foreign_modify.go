@@ -399,7 +399,9 @@ func (o *foreignInsertOp) insertRows() error {
 		for from, to := range o.plan.ColumnIndex {
 			row[to] = src[from]
 		}
-		applyDefaultsForMissing(cols, row, missing, ctxSeqDBOid(o.ctx))
+		if err := fillMissingDefaults(o.ctx, cols, row, missing); err != nil {
+			return err
+		}
 		autoGenerateSerialValues(o.ctx, o.target.Table.Name, cols, row, missing)
 		if err := o.assign(row, o.target.UpdatedColumns); err != nil {
 			return err
@@ -411,7 +413,7 @@ func (o *foreignInsertOp) insertRows() error {
 		if !ok {
 			continue
 		}
-		if err := computeGeneratedColumns(cols, row); err != nil {
+		if err := computeStoredGenerated(o.ctx, o.target.Table, cols, row); err != nil {
 			return err
 		}
 		// The row waits in the queue, or for the triggers, longer than the slot.
@@ -552,7 +554,7 @@ func (o *foreignChangeOp) changeRows() error {
 			continue
 		}
 		if update {
-			if err := computeGeneratedColumns(cols, newRow); err != nil {
+			if err := computeStoredGenerated(o.ctx, o.target.Table, cols, newRow); err != nil {
 				return err
 			}
 			stored, err = o.state.Update(newRow, tid)

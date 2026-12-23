@@ -278,6 +278,7 @@ func (s *Server) execPrepareTransaction(w *libpq.FrameWriter, ctx *executor.Cont
 	// were taken under, and the connection gets a fresh one, so a later
 	// statement on this same connection waits for them like any other
 	// backend (037_invalid_database's DROP DATABASE). M0149-0005.
+	connTx.TxnFastLocks.MoveToTable()
 	executor.UnregisterLockBackendPID(px.LockBackendID)
 	connTx.LockBackendID = lmgr.BackendID(s.nextBackendID.Add(1))
 	executor.RegisterLockBackendPID(connTx.LockBackendID, connTx.BackendPID)
@@ -466,7 +467,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	defer func() {
 		ctx.Session, ctx.Tx, ctx.Snap = saved.Session, saved.Tx, saved.Snap
 		ctx.PendingEnumValues, ctx.PendingCreatedEnums = saved.PendingEnumValues, saved.PendingCreatedEnums
-		ctx.TxnLockBackendID = saved.TxnLockBackendID
+		ctx.TxnLockBackendID, ctx.TxnFastLocks = saved.TxnLockBackendID, saved.TxnFastLocks
 		ctx.BeginLocalTransaction, ctx.EndLocalTransaction = saved.BeginLocalTransaction, saved.EndLocalTransaction
 	}()
 	ctx.Session = px.Session()
@@ -476,7 +477,7 @@ func (s *Server) execFinalizePrepared(w *libpq.FrameWriter, ctx *executor.Contex
 	}
 	ctx.PendingEnumValues = px.PendingEnumValues
 	ctx.PendingCreatedEnums = px.PendingCreatedEnums
-	ctx.TxnLockBackendID = px.LockBackendID
+	ctx.TxnLockBackendID, ctx.TxnFastLocks = px.LockBackendID, nil
 	// The parked holder owns its own session/lock lifecycle via px.End() inside
 	// the canonical finalise path; the originating connection's SET LOCAL scope
 	// is unrelated to this backend's context, so suppress EndLocalTransaction.

@@ -178,7 +178,7 @@ func TestExecHashKeyPlanBpcharFamily(t *testing.T) {
 	t.Run("family spellings fold out of the residual", func(t *testing.T) {
 		for _, name := range []string{"char", "bpchar", "character", "text", "varchar", "numeric"} {
 			j := mkJoin(tn(name), tn(name))
-			fillOneJoinHashKeys(j)
+			fillOneJoinHashKeys(j, nil)
 			ek := j.ExecHashKeyPlan()
 			if len(ek.Keys) != 1 {
 				t.Errorf("%s: executor keys on %d pair(s), want the 1 safe pair", name, len(ek.Keys))
@@ -209,7 +209,7 @@ func TestExecHashKeyPlanBpcharFamily(t *testing.T) {
 		}
 		for _, tc := range cases {
 			j := mkJoin(tc.ltyp, tc.rtyp)
-			fillOneJoinHashKeys(j)
+			fillOneJoinHashKeys(j, nil)
 			ek := j.ExecHashKeyPlan()
 			// Keys[0] leads unconditionally — the pair goopg has hashed on
 			// since M0003 — but an unsafe lead keeps its residual re-check
@@ -254,7 +254,7 @@ func TestExecHashKeyPlanBpcharFamily(t *testing.T) {
 		// pair (float8). The float pair must NOT join the encoding, and the
 		// residual must carry exactly its conjunct.
 		j := mkJoin2(tn("char"), tn("char"), tn("float8"), tn("float8"))
-		fillOneJoinHashKeys(j)
+		fillOneJoinHashKeys(j, nil)
 		if len(j.HashKeys) != 2 {
 			t.Fatalf("plan carries %d hash pair(s), want 2 (HashKeys has no safety gate)", len(j.HashKeys))
 		}
@@ -270,7 +270,7 @@ func TestExecHashKeyPlanBpcharFamily(t *testing.T) {
 	t.Run("two safe pairs leave no residual", func(t *testing.T) {
 		// Q59-shape doll-house at unit level: char + numeric both fold.
 		j := mkJoin2(tn("char"), tn("char"), tn("numeric"), tn("numeric"))
-		fillOneJoinHashKeys(j)
+		fillOneJoinHashKeys(j, nil)
 		ek := j.ExecHashKeyPlan()
 		if len(ek.Keys) != 2 {
 			t.Errorf("executor keys on %d pair(s), want both (char, numeric)", len(ek.Keys))

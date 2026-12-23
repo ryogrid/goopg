@@ -61,6 +61,7 @@ type ExecError struct {
 	ConditionName string // set for RAISE condition_name; used for exception matching. M0097-0003.
 	InternalQuery string // internalerrquery: the statement the server made itself, and
 	InternalPos   int    // the position of the error in it, 0-based; 0 = unset
+	noPartition   bool   // no partition takes a row (findLeafPartition)
 }
 
 func (e *ExecError) Error() string {
@@ -1246,6 +1247,12 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// ResultType this predicate accepts to ExprAdapter — i.e. back to HERE
 		// — so if the two disagreed, the fallback would land in the branch it
 		// was diverted to avoid. M0127-PS6.2 sibling audit.
+		if isJSONBContains(x) {
+			if x.Op == parser.OpContainedBy {
+				left, right = right, left
+			}
+			return evalJSONBContains(left, right)
+		}
 		if isFloatResultType(x.ResultType) {
 			// The float operators are strict.
 			if left.IsNull() || right.IsNull() {
@@ -1268,6 +1275,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			} else {
 				rf = float64(right.Int)
 			}
+			lf, rf = floatOperand(x.Left, lf), floatOperand(x.Right, rf)
 			var fResult float64
 			switch x.Op {
 			case parser.OpAdd:
@@ -1289,10 +1297,15 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				// Fall through to normal evaluation for unsupported ops.
 				goto normalBinaryOp
 			}
-			// Format the float64 result using PostgreSQL's float8out format (%.15g).
-			// Return as a string datum — the dispatch layer's appendFloat8Text will
-			// re-parse it as float64 for proper scientific notation display. M0097-0003.
-			fs := strconv.FormatFloat(fResult, 'g', 15, 64)
+			// float8out, or float4out for two reals.
+			bits := 64
+			if isRealType(x.ResultType) {
+				bits, fResult = 32, float64(float32(fResult))
+			}
+			if err := checkFloatRange(x.Op, lf, rf, fResult); err != nil {
+				return Datum{}, err
+			}
+			fs := PGFloatOut(fResult, bits)
 			// For integer-valued results like -1 or 1, parseNumericFast gives the clean
 			// representation (no trailing ".0"). For scientific notation or fractional
 			// values, keep as string for float-format display.
@@ -1402,6 +1415,10 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 				return Datum{}, err
 			}
 			return NewBoolDatum(res), nil
+		}
+		if elems, ok := rowCtorElems(x.Operand); ok {
+			res, err := evalRowNullTest(&optimizer.RowExpr{Elems: elems}, x.Negated, slot, ctx)
+			return NewBoolDatum(res), err
 		}
 		operand, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
@@ -5611,7 +5628,7 @@ func roundFloat4ToInt(d Datum, pos int) (int64, error) {
 // `name` (see the evalFuncCall case list above). All ten families are STRICT
 // (PG: proisstrict) — a NULL primary argument returns NULL without
 // evaluating the seed. The *extended siblings return bigint (the full
-// pgHashUint32Extended/pgHashBytesExtended 64-bit result); the plain siblings
+// hashUint32Extended/hashBytesExtended 64-bit result); the plain siblings
 // return int4 (the low 32 bits, matching hash_uint32/hash_bytes's C uint32
 // return type — PG relies on this for cross-type hash-join compatibility
 // between int2/int4/int8, hence hashint8's fold-to-32-bit-key trick below).
@@ -5646,12 +5663,12 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	}
 	uint32Result := func(key uint32) (Datum, error) {
 		if extended {
-			return Datum{Kind: KindInt, Int: int64(pgHashUint32Extended(key, seed))}, nil
+			return Datum{Kind: KindInt, Int: int64(hashUint32Extended(key, seed))}, nil
 		}
-		return Datum{Kind: KindInt, Int: int64(int32(pgHashUint32(key)))}, nil
+		return Datum{Kind: KindInt, Int: int64(int32(hashUint32Extended(key, 0)))}, nil
 	}
 	bytesResult := func(b []byte) (Datum, error) {
-		h := pgHashBytesExtended(b, seed)
+		h := hashBytesExtended(b, seed)
 		if extended {
 			return Datum{Kind: KindInt, Int: int64(h)}, nil
 		}
@@ -5688,7 +5705,7 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 		// hashint8/hashint8extended (hashfunc.c): fold to a 32-bit key
 		// compatible with hashint4/hashint2 for cross-type hash joins — xor
 		// the high half into the low half, complementing the high half first
-		// when negative. Mirrors pgHashInt8's own derivation (M0134-0071).
+		// when negative. See hashInt64Extended (M0134-0071).
 		if v.Kind != KindInt {
 			return typeErr()
 		}
@@ -5710,18 +5727,11 @@ func evalHashFunc(name string, x *optimizer.FuncCall, slot SlotView, ctx *Contex
 		// hashfunc.c): zero short-circuits to 0 (or the bare seed, for the
 		// extended form — hash_any_extended's own zero-length-independent
 		// seed passthrough), NaN is normalized to a canonical value first.
-		if f == 0 {
-			if extended {
-				return Datum{Kind: KindInt, Int: int64(seed)}, nil
-			}
-			return Datum{Kind: KindInt, Int: 0}, nil
+		h := hashFloatExtended(f, seed)
+		if extended {
+			return Datum{Kind: KindInt, Int: int64(h)}, nil
 		}
-		if math.IsNaN(f) {
-			f = math.NaN()
-		}
-		var buf [8]byte
-		binary.LittleEndian.PutUint64(buf[:], math.Float64bits(f))
-		return bytesResult(buf[:])
+		return Datum{Kind: KindInt, Int: int64(int32(uint32(h)))}, nil
 	case "hashname", "hashtext", "hashbpchar":
 		if v.Kind != KindString {
 			return typeErr()
@@ -6906,6 +6916,10 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			clock, _ := sessionClock(d.TimeValue(), ctx)
 			return NewTimeOfDayDatum(clock), nil
 		}
+		if d.Kind == KindTime && (d.TimeSub == TimeSubTime || d.TimeSub == TimeSubTimeTZ) {
+			// No date to strip; 24:00:00 must stay.
+			return NewTimeOfDayDatum(d.TimeValue()), nil
+		}
 		if d.Kind == KindTime {
 			t := d.TimeValue().UTC()
 			// Re-anchor to epoch to strip any date component.
@@ -6930,6 +6944,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		if d.Kind == KindTime && d.TimeSub == TimeSubTimestampTZ {
 			clock, offset := sessionClock(d.TimeValue(), ctx)
 			return NewTimeTZDatum(clock, offset), nil
+		}
+		if d.Kind == KindTime && (d.TimeSub == TimeSubTime || d.TimeSub == TimeSubTimeTZ) {
+			return NewTimeTZDatum(d.TimeValue(), d.TimeTZOffsetSecs()), nil
 		}
 		if d.Kind == KindTime {
 			t := d.TimeValue().UTC()
@@ -8896,14 +8913,19 @@ func truncTimestampWall(unit string, t time.Time) (time.Time, bool) {
 // evalAge implements age(ts) and age(ts2, ts1) → interval. M0097-0004.
 func evalAge(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
 	var ts1, ts2 time.Time
+	zone := sessionTimeZoneLocation(timeZoneFromCtx(ctx))
 	switch len(x.Args) {
 	case 1:
 		d, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d.IsNull() || d.Kind != KindTime {
 			return NullDatum, err
 		}
-		ts1 = d.TimeValue().UTC()
-		ts2 = ctx.Now.UTC()
+		if d.IsTimestampPosInf() || d.IsTimestampNegInf() {
+			return NewIntervalInfinity(d.IsTimestampNegInf()), nil
+		}
+		// current_date at midnight.
+		y, m, day := ctx.Now.In(zone).Date()
+		ts1, ts2 = ageClock(x.Args[0], d, zone), time.Date(y, m, day, 0, 0, 0, 0, time.UTC)
 	case 2:
 		d2, err := evalExprSlot(x.Args[0], slot, ctx)
 		if err != nil || d2.IsNull() || d2.Kind != KindTime {
@@ -8913,27 +8935,53 @@ func evalAge(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil || d1.IsNull() || d1.Kind != KindTime {
 			return NullDatum, err
 		}
-		ts2 = d2.TimeValue().UTC()
-		ts1 = d1.TimeValue().UTC()
+		inf := func(d Datum) bool { return d.IsTimestampPosInf() || d.IsTimestampNegInf() }
+		switch {
+		case inf(d1) && inf(d2) && d1.Int == d2.Int:
+			return NullDatum, &ExecError{Code: "22008", Message: "interval out of range"}
+		case inf(d2):
+			return NewIntervalInfinity(d2.IsTimestampPosInf()), nil
+		case inf(d1):
+			return NewIntervalInfinity(d1.IsTimestampNegInf()), nil
+		}
+		ts2, ts1 = ageClock(x.Args[0], d2, zone), ageClock(x.Args[1], d1, zone)
 	default:
 		return NullDatum, nil
 	}
-	// Compute year/month/day difference the PostgreSQL way.
-	years := ts2.Year() - ts1.Year()
-	months := int(ts2.Month()) - int(ts1.Month())
-	days := ts2.Day() - ts1.Day()
+	// The symbolic difference of the later from the earlier (timestamp_age); a
+	// day that is short comes from the month of the earlier one.
+	sign, late, early := 1, ts2, ts1
+	if ts2.Before(ts1) {
+		sign, late, early = -1, ts1, ts2
+	}
+	clock := func(t time.Time) time.Duration {
+		return time.Duration(t.Hour())*time.Hour + time.Duration(t.Minute())*time.Minute +
+			time.Duration(t.Second())*time.Second + time.Duration(t.Nanosecond())
+	}
+	micros := (clock(late) - clock(early)).Microseconds()
+	days := late.Day() - early.Day()
+	months := (late.Year()-early.Year())*12 + int(late.Month()) - int(early.Month())
+	if micros < 0 {
+		micros += (24 * time.Hour).Microseconds()
+		days--
+	}
 	if days < 0 {
+		days += time.Date(early.Year(), early.Month()+1, 0, 0, 0, 0, 0, time.UTC).Day()
 		months--
-		// Days in the month prior to ts2.
-		prevMonth := time.Date(ts2.Year(), ts2.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -1)
-		days += prevMonth.Day()
 	}
-	if months < 0 {
-		years--
-		months += 12
+	return NewIntervalDatumFull(int32(sign*months), int32(sign*days), int64(sign)*micros), nil
+}
+
+// ageClock is the wall clock of d, the value of e: a timestamptz is taken in the
+// session's zone (timestamptz_age).
+func ageClock(e optimizer.Expr, d Datum, zone *time.Location) time.Time {
+	t := d.TimeValue().UTC()
+	switch strings.ToLower(optimizer.ExprType(e).Name) {
+	case "timestamptz", "timestamp with time zone":
+		t = t.In(zone)
+		t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 	}
-	totalMonths := int32(years*12 + months)
-	return NewIntervalDatum(totalMonths, int32(days)), nil
+	return t
 }
 
 // buildIndexDefString delegates to catalog.BuildIndexDef. M0097-0023.
@@ -9011,167 +9059,6 @@ func buildConstraintDefString(idx *catalog.Index) string {
 	return def
 }
 
-// buildPartitionConstraintDef renders the pg_get_partition_constraintdef text
-// for a single-level partition child, given its parent (the table carrying
-// PARTITION BY) and the child's own bound. Dispatches to a per-strategy local
-// builder (LIST / RANGE / HASH), each mirroring the matching
-// get_qual_for_{list,range,hash} in postgres/src/backend/partitioning/partbounds.c.
-// Returns "" for any case out of scope for this slice: an expression-based
-// partition key, or a multi-column RANGE key (see the per-strategy builders).
-// Design 0134-0005ag; option 2 (local builder) — deliberately independent of
-// the shared defaultExprToSQL deparser (operators_ddl.go), whose *IsNullExpr
-// case does not self-parenthesize and is shared with the CHECK-constraint and
-// index-predicate deparse paths.
-func buildPartitionConstraintDef(parent *catalog.Table, pb catalog.PartitionBound) string {
-	keys := parent.PartitionKey
-	if len(keys) == 0 {
-		return ""
-	}
-	for i := range keys {
-		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
-			// Expression-based partition key — deferred (M0134-0005ag ledger row).
-			return ""
-		}
-	}
-	switch strings.ToUpper(parent.PartitionMethod) {
-	case "LIST":
-		return buildListPartitionConstraintDef(keys, pb)
-	case "RANGE":
-		return buildRangePartitionConstraintDef(keys, pb)
-	case "HASH":
-		return buildHashPartitionConstraintDef(parent.OID, keys, pb)
-	}
-	return ""
-}
-
-// buildListPartitionConstraintDef mirrors get_qual_for_list (partbounds.c:4065)
-// for single-column LIST partitioning (PG only supports single-column LIST
-// keys — Assert(key->partnatts == 1) — so len(keys) is always 1 for a
-// well-formed catalog; the length check is defensive).
-//
-// Non-NULL values build an equality (single value) or `= ANY (ARRAY[...])`
-// (multiple values) OpExpr/ScalarArrayOpExpr, ANDed with a `keyCol IS NOT
-// NULL` NullTest. If the LIST bound includes NULL (list_has_null), PG instead
-// ORs a `keyCol IS NULL` NullTest with the value-equality expr (get_qual_for_
-// list :4176-4200). Every deparsed AND_EXPR/OR_EXPR self-wraps in an extra
-// outer paren pair on top of each arm's own parens because PRETTYFLAG_PAREN
-// is not set (ruleutils.c:9465 — see the design doc's "paren hazard"
-// section); replicated here by always parenthesizing each atom and adding
-// the outer wrap only when two atoms are joined.
-func buildListPartitionConstraintDef(keys []string, pb catalog.PartitionBound) string {
-	if len(keys) != 1 {
-		return ""
-	}
-	k := keys[0]
-	var nonNullVals []string
-	hasNull := false
-	for i, raw := range pb.InValues {
-		if strings.EqualFold(raw, "null") {
-			hasNull = true
-			continue
-		}
-		var lit string
-		if i < len(pb.InValueLiterals) {
-			lit = pb.InValueLiterals[i]
-		}
-		if lit == "" {
-			// Can't safely re-render this value as a SQL literal — bail to
-			// NULL rather than emit a wrong-but-plausible qual.
-			return ""
-		}
-		nonNullVals = append(nonNullVals, lit)
-	}
-	var opexpr string
-	switch len(nonNullVals) {
-	case 0:
-	case 1:
-		opexpr = "(" + k + " = " + nonNullVals[0] + ")"
-	default:
-		opexpr = "(" + k + " = ANY (ARRAY[" + strings.Join(nonNullVals, ", ") + "]))"
-	}
-	if hasNull {
-		nulltest := "(" + k + " IS NULL)"
-		if opexpr == "" {
-			return nulltest
-		}
-		return "(" + nulltest + " OR " + opexpr + ")"
-	}
-	nulltest := "(" + k + " IS NOT NULL)"
-	if opexpr == "" {
-		return nulltest
-	}
-	return "(" + nulltest + " AND " + opexpr + ")"
-}
-
-// buildRangePartitionConstraintDef mirrors get_qual_for_range (partbounds.c:
-// 4274) for the common single-column case: `(keyCol IS NOT NULL) AND (keyCol
-// >= lower) AND (keyCol < upper)`, omitting either comparison arm when its
-// bound is MINVALUE/MAXVALUE (get_range_key_properties returns no Const for
-// an unbounded edge, so no arm is emitted for it). Multi-column RANGE keys
-// require the lexicographic OR-chain construction in get_qual_for_range
-// (partbounds.c:4236-4266 comment) — out of scope for this slice (no
-// constraints.sql fixture forces it); returns "" (deferred, M0134-0005ag
-// ledger row).
-func buildRangePartitionConstraintDef(keys []string, pb catalog.PartitionBound) string {
-	if len(keys) != 1 {
-		return ""
-	}
-	if len(pb.FromValues) != 1 || len(pb.ToValues) != 1 {
-		return ""
-	}
-	if len(pb.FromUnbounded) != 1 || len(pb.ToUnbounded) != 1 {
-		// Legacy bound predating DU-002 slice 261 (no explicit unbounded
-		// flags) — bail to NULL rather than guess from the sentinel string.
-		return ""
-	}
-	k := keys[0]
-	fromUnbounded := pb.FromUnbounded[0]
-	toUnbounded := pb.ToUnbounded[0]
-	var fromLit, toLit string
-	if !fromUnbounded {
-		if len(pb.FromValueLiterals) != 1 || pb.FromValueLiterals[0] == "" {
-			return ""
-		}
-		fromLit = pb.FromValueLiterals[0]
-	}
-	if !toUnbounded {
-		if len(pb.ToValueLiterals) != 1 || pb.ToValueLiterals[0] == "" {
-			return ""
-		}
-		toLit = pb.ToValueLiterals[0]
-	}
-	arms := []string{"(" + k + " IS NOT NULL)"}
-	if !fromUnbounded {
-		arms = append(arms, "("+k+" >= "+fromLit+")")
-	}
-	if !toUnbounded {
-		arms = append(arms, "("+k+" < "+toLit+")")
-	}
-	if len(arms) == 1 {
-		return arms[0]
-	}
-	return "(" + strings.Join(arms, " AND ") + ")"
-}
-
-// buildHashPartitionConstraintDef mirrors get_qual_for_hash (partbounds.c:
-// 3982): a single call to the built-in satisfies_hash_partition(parentoid,
-// modulus, remainder, k1, k2, ...). No NOT NULL conjunct (HASH partitioning
-// has no DEFAULT partition in PG, and NULL routes to a specific bucket like
-// any other value), and no self-parenthesization at the top level (a bare
-// FuncExpr does not get PG's need_paren wrap).
-func buildHashPartitionConstraintDef(parentOID uint32, keys []string, pb catalog.PartitionBound) string {
-	if len(keys) == 0 {
-		return ""
-	}
-	args := []string{
-		fmt.Sprintf("%d", parentOID),
-		fmt.Sprintf("%d", pb.Modulus),
-		fmt.Sprintf("%d", pb.Remainder),
-	}
-	args = append(args, keys...)
-	return "satisfies_hash_partition(" + strings.Join(args, ", ") + ")"
-}
-
 // buildForeignKeyDefString builds the pg_get_constraintdef text for a FOREIGN
 // KEY constraint, mirroring ruleutils.c pg_get_constraintdef_worker. pg_dump
 // runs with search_path=” so the referenced relation is fully schema-qualified
@@ -9185,7 +9072,7 @@ func buildForeignKeyDefString(ctx *Context, im *catalog.InMemory, fk catalog.For
 		if t.Virtual || t.OID == 0 {
 			continue
 		}
-		if strings.EqualFold(t.Name, fk.RefTable) {
+		if fk.References(t) {
 			refTbl = t
 			break
 		}
@@ -10533,14 +10420,23 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return NullDatum, nil
 	}
+	// A comparison that gives NULL makes the result NULL unless another one
+	// decides it (ExecScanSubPlan in nodeSubplan.c, ExecEvalScalarArrayOp in
+	// execExprInterp.c).
+	sawNull := false
+	orNull := func(result bool) Datum {
+		if sawNull {
+			return NullDatum
+		}
+		return NewBoolDatum(result)
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
-	// fails the comparison. NULL elements are skipped (same simplification
-	// as the ANY branch below, not full three-valued NULL propagation).
-	// M0122-0004.
+	// fails the comparison. M0122-0004.
 	if x.AnyOp != 0 && x.AllOp {
 		for i, v := range values {
 			if v.IsNull() {
+				sawNull = true
 				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
@@ -10549,11 +10445,14 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
+			if res.IsNull() {
+				sawNull = true
+			}
 			if res.Kind == KindBool && !res.BoolValue() {
 				return NewBoolDatum(false), nil
 			}
 		}
-		return NewBoolDatum(true), nil
+		return orNull(true), nil
 	}
 	// op ANY semantics (ScalarArrayOpExpr): `left op ANY(array)` — OR of
 	// (left op elem) for each element. Used for non-equality operators like
@@ -10561,6 +10460,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	if x.AnyOp != 0 {
 		for i, v := range values {
 			if v.IsNull() {
+				sawNull = true
 				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
@@ -10569,18 +10469,22 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
+			if res.IsNull() {
+				sawNull = true
+			}
 			if res.Kind == KindBool && res.BoolValue() {
 				return NewBoolDatum(true), nil
 			}
 		}
-		return NewBoolDatum(false), nil
+		return orNull(false), nil
 	}
 	// != ANY semantics: return true if operand != at least one element (OR
 	// of inequality comparisons). M0097-0067.
 	if x.NotEqualAny {
 		for i, v := range values {
 			if v.IsNull() {
-				continue // skip nulls in the list
+				sawNull = true
+				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(parser.OpEq, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
@@ -10588,13 +10492,15 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
-			if !(eq.Kind == KindBool && eq.BoolValue()) {
+			if eq.IsNull() {
+				sawNull = true
+			} else if !eq.BoolValue() {
 				// operand != v → found at least one mismatch → true
 				return NewBoolDatum(true), nil
 			}
 		}
 		// All elements equal operand (or list empty) → false
-		return NewBoolDatum(false), nil
+		return orNull(false), nil
 	}
 	// Stage 11 (S3/D4.3): plain-equality IN/NOT IN over an uncorrelated
 	// subquery probes a hashed value set instead of scanning linearly.
@@ -10619,7 +10525,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 	}
 	coerced := litList.coercedItems(operand.Kind, opBP, opLit)
-	sawNull := false
 	for i, v := range values {
 		if v.IsNull() {
 			sawNull = true
@@ -10666,10 +10571,22 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 	}
 	nCols := len(leftElems)
 
-	// Push outer row for correlated subquery resolution.
-	outerRow := slotToRow(slot)
-	ctx.OuterRows = append(ctx.OuterRows, outerRow)
-	defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+	// The operator of one row's comparison, and whether all rows must pass
+	// (make_row_comparison_op in parse_expr.c, ExecScanSubPlan in
+	// nodeSubplan.c).
+	rowCmp, all := parser.OpEq, false
+	switch {
+	case x.NotEqualAny:
+		rowCmp = parser.OpNe
+	case x.AnyOp != 0:
+		rowCmp, all = x.AnyOp, x.AllOp
+	}
+
+	pop, err := bindSublinkRow(x, x.ParParam, x.Args, slotToRow(slot), ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
@@ -10716,46 +10633,29 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 					nCols, len(rightRow)),
 			}
 		}
-		// Compare element-by-element with 3-valued logic:
-		// rowFalse=true → at least one element is definitely not equal.
-		// rowNull=true  → at least one element comparison is indeterminate (NULL).
-		rowFalse := false
-		rowNull := false
-		for i := 0; i < nCols; i++ {
-			left, right := leftElems[i], rightRow[i]
-			if left.IsNull() || right.IsNull() {
-				rowNull = true
-				continue
-			}
+		res, err := compareRowValues(rowCmp, leftElems, rightRow, func(i int) (Datum, Datum) {
 			var rbp int64
 			if i < len(innerBP) && innerBP[i] {
 				rbp = 1
 			}
-			left, right = comparisonOperandsAsBpchar(parser.OpEq, left, right,
+			return comparisonOperandsAsBpchar(parser.OpEq, leftElems[i], rightRow[i],
 				declaredBpcharTypmod(rowOp.Elems[i]), rbp,
 				isBareStringLit(rowOp.Elems[i]), false)
-			eq, err := compareEq(left, right)
-			if err != nil {
-				return Datum{}, err
-			}
-			if !(eq.Kind == KindBool && eq.BoolValue()) {
-				rowFalse = true
-				break
-			}
+		}, rowOp.Elems)
+		if err != nil {
+			return Datum{}, err
 		}
-		if !rowFalse && !rowNull {
-			// All elements matched.
-			return NewBoolDatum(!x.Negated), nil
-		}
-		if !rowFalse && rowNull {
-			// No definitive mismatch but some NULLs — result may be NULL.
+		if res.IsNull() {
 			sawNullRow = true
+		} else if res.BoolValue() != all {
+			// ANY: this row matches; ALL: this row does not.
+			return NewBoolDatum(!all != x.Negated), nil
 		}
 	}
 	if sawNullRow {
 		return NullDatum, nil
 	}
-	return NewBoolDatum(x.Negated), nil
+	return NewBoolDatum(all != x.Negated), nil
 }
 
 // evalRowFuncCallVsSubqueryExpr handles ROW(a,b,...) = (SELECT x,y,... FROM ...)
@@ -10864,6 +10764,18 @@ func bindSubPlanParams(exprPtr any, parParam []int, args []optimizer.Expr, row R
 		sb.WriteString(datumKey(v))
 	}
 	return sb.String(), nil
+}
+
+// bindSublinkRow gives a sublink's plan the row it is evaluated for: through the
+// slots of its parameters, or, when it was not lowered, on ctx.OuterRows until
+// the returned function runs.
+func bindSublinkRow(exprPtr any, parParam []int, args []optimizer.Expr, row Row, ctx *Context) (func(), error) {
+	if len(parParam) > 0 {
+		_, err := bindSubPlanParams(exprPtr, parParam, args, row, ctx)
+		return func() {}, err
+	}
+	ctx.OuterRows = append(ctx.OuterRows, row)
+	return func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }, nil
 }
 
 // inListConst is a literal value list's evaluated items, kept per statement
@@ -11447,7 +11359,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		if info, ok := extractCorrSubqHashInfo(x.Plan); ok &&
 			subPlanResultCacheable(ctx, x, x.Plan, false) {
 			if ctx.CorrSubqHashMaps == nil {
-				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]Datum)
+				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]corrSubqValue)
 			}
 			hm, built := ctx.CorrSubqHashMaps[x]
 			if built {
@@ -11502,7 +11414,10 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 			if !found {
 				return NullDatum, nil
 			}
-			return result, nil
+			if result.dup {
+				return Datum{}, moreThanOneRow(x)
+			}
+			return result.val, nil
 		}
 	}
 
@@ -11549,13 +11464,20 @@ func planIsIndexScanBased(n optimizer.Node) bool {
 	return false
 }
 
+// corrSubqValue is the sublink's value for one key; dup: several inner rows
+// have it, which is an error only when an outer row asks for the key.
+type corrSubqValue struct {
+	val Datum
+	dup bool
+}
+
 // corrSubqHashInfo holds the components extracted from a hash-joinable
 // correlated scalar subquery plan: Project(Filter(SeqScan, col = OuterColumnRef)).
 type corrSubqHashInfo struct {
 	scan       *optimizer.SeqScan        // inner table to scan
 	scanColIdx int                     // index of the join key column in SeqScan output
 	outerRef   optimizer.Expr // outer join-key value: OuterColumnRef or (lowered) ExecParamRef
-	projExpr   optimizer.Expr            // project expression to evaluate for result
+	valueIdx   int                     // index of the result column in SeqScan output
 	// innerBP / outerBP mark bpchar-typed join keys: the map hashes the
 	// bcTruelen image and the probe trims identically, the same
 	// normalisation hash-join buildKeyTrim/probeKeyTrim applies —
@@ -11570,13 +11492,21 @@ type corrSubqHashInfo struct {
 // wrapper Aggregate(same) — and returns the components needed to build a hash
 // map for O(N) build + O(1) lookup per outer row.
 func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
-	var projectTarget optimizer.Expr
+	var target *optimizer.ColumnRef
 	switch x := n.(type) {
 	case *optimizer.Project:
 		if len(x.Targets) != 1 {
 			return corrSubqHashInfo{}, false
 		}
-		projectTarget = x.Targets[0]
+		// Only a column of the scan: the map has one value for each inner row,
+		// computed before any outer row asks for it. Another outer reference
+		// would keep the first outer row's value, and an error would come from
+		// rows that no outer row matches.
+		c, isCol := x.Targets[0].(*optimizer.ColumnRef)
+		if !isCol {
+			return corrSubqHashInfo{}, false
+		}
+		target = c
 		n = x.Child
 	default:
 		return corrSubqHashInfo{}, false
@@ -11624,7 +11554,7 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 		scan:       scan,
 		scanColIdx: innerCol.Index,
 		outerRef:   outerRef,
-		projExpr:   projectTarget,
+		valueIdx:   target.Index,
 		innerBP:    innerBP,
 		// PG's rule for the probe side mirrors comparisonOperandsAsBpchar:
 		// a bpchar outer value trims under bpchareq; a text outer value
@@ -11635,8 +11565,8 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 }
 
 // buildCorrSubqHashMap scans the inner SeqScan once and builds
-// key → value map where key = datumKey(scan[joinColIdx]) and value = eval(projExpr).
-func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum, error) {
+// key → value map where key = datumKey(scan[scanColIdx]) and value = scan[valueIdx].
+func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]corrSubqValue, error) {
 	scanOp, err := buildNode(info.scan, deformBoundNone, ctx.explainScope)
 	if err != nil {
 		return nil, err
@@ -11646,7 +11576,7 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum
 		return nil, err
 	}
 	defer func() { _ = scanOp.Close() }()
-	result := make(map[string]Datum)
+	result := make(map[string]corrSubqValue)
 	for {
 		slot, nerr := scanOp.Next()
 		if nerr == EOF {
@@ -11656,18 +11586,20 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum
 			return nil, nerr
 		}
 		row := slotRow(slot)
-		if info.scanColIdx >= len(row) {
-			continue
+		if info.scanColIdx >= len(row) || info.valueIdx >= len(row) {
+			return nil, &ExecError{Code: "XX000", Message: "correlated subquery reads a column its scan does not have"}
 		}
 		keyDatum := row[info.scanColIdx]
 		if info.innerBP {
 			keyDatum = trimStringDatum(keyDatum)
 		}
-		valDatum, verr := evalExprSlot(info.projExpr, slot, ctx)
-		if verr != nil {
-			return nil, verr
+		key := datumKey(keyDatum)
+		if _, dup := result[key]; dup {
+			result[key] = corrSubqValue{val: NullDatum, dup: true}
+			continue
 		}
-		result[datumKey(keyDatum)] = valDatum
+		// The map outlives the scan's row memory.
+		result[key] = corrSubqValue{val: row[info.valueIdx].MaterializeArena()}
 	}
 	return result, nil
 }
@@ -11690,11 +11622,15 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 	// Drain to ensure the subquery returned at most one row.
 	if _, err := op.Next(); err != EOF {
 		if err == nil {
-			return Datum{}, &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+			return Datum{}, moreThanOneRow(x)
 		}
 		return Datum{}, err
 	}
 	return val, nil
+}
+
+func moreThanOneRow(x *optimizer.SubqueryExpr) error {
+	return &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
 }
 
 // evalArraySubquery implements ARRAY(SELECT ...) — runs the inner plan and
@@ -11731,8 +11667,11 @@ func evalArraySubquery(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (D
 
 // evalArraySubqueryOnce runs the ARRAY sublink's plan for one outer row.
 func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (Datum, error) {
-	ctx.OuterRows = append(ctx.OuterRows, row)
-	defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+	pop, err := bindSublinkRow(x, x.ParParam, x.Args, row, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
@@ -12526,9 +12465,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// to the captured text below.
 		pretty := false
 		if len(x.Args) >= 2 {
-			if pv, perr := evalExprSlot(x.Args[1], slot, ctx); perr == nil && !pv.IsNull() {
-				pretty = pv.Kind != KindBool || pv.BoolValue()
+			pv, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || pv.IsNull() {
+				return NullDatum, err
 			}
+			pretty = pv.Kind != KindBool || pv.BoolValue()
 		}
 		if txt, ok := deparseViewDef(view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
 			return NewStringDatum(displayOperators(ctx, txt)), nil
@@ -14486,20 +14427,20 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
+	case "goopg_partition_state", "goopg_partition_stray", "goopg_partition_convert":
+		if !PartitionMaintenance || len(x.Args) != 1 {
+			return NullDatum, partitionMaintenanceMissing(name)
+		}
+		arg, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil || arg.IsNull() {
+			return NullDatum, err
+		}
+		return evalPartitionMaintenance(ctx, name, arg)
+
 	case "pg_get_partition_constraintdef":
 		// pg_get_partition_constraintdef(relation oid) → text. M0134-0005ag.
-		// ruleutils.c:2096 pg_get_partition_constraintdef → partcache.c:299
-		// get_partition_qual_relid → partcache.c:337 generate_partition_qual →
-		// partbounds.c:249 get_qual_from_partbound, dispatching by the PARENT's
-		// strategy to get_qual_for_list / get_qual_for_range / get_qual_for_hash
-		// (partbounds.c). Returns SQL NULL (never an error) when the relation
-		// is not a partition, the OID is unknown, or the computed qual is
-		// deliberately deferred (DEFAULT partition, multi-level partitioning,
-		// expression-based partition keys, multi-column RANGE keys) — see
-		// docs/design/0134-0005ag-partition-constraintdef.md. Design option 2
-		// (local builder below) is used instead of touching the shared
-		// defaultExprToSQL deparser, to avoid perturbing its CHECK-constraint
-		// and index-predicate siblings.
+		// The constraint a partition has by its bound and those above it, NULL for
+		// any other table.
 		if len(x.Args) < 1 {
 			return NullDatum, nil
 		}
@@ -14519,30 +14460,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NullDatum, nil
 		}
 		tbl, found := im.LookupTableByOID(targetOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-		if !found || tbl.PartitionParentOID == 0 || len(tbl.PartitionBounds) == 0 {
-			return NullDatum, nil
-		}
-		parent, found := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !found {
 			return NullDatum, nil
 		}
-		// Multi-level partitioning: generate_partition_qual recurses and ANDs
-		// every ancestor level's own qual (partcache.c:387-390). Not attempted
-		// here — deferred (M0134-0005ag ledger row).
-		if parent.PartitionParentOID != 0 {
-			return NullDatum, nil
-		}
-		pb := tbl.PartitionBounds[0]
-		if pb.IsDefault {
-			// DEFAULT-partition constraint is the negation of every sibling
-			// partition's own qual (get_qual_for_list :4099-4225 /
-			// get_qual_for_range :4300-4368) — not derivable from this
-			// partition's own bound alone. Deferred (M0134-0005ag ledger row).
-			return NullDatum, nil
-		}
-		def := buildPartitionConstraintDef(parent, pb)
-		if def == "" {
-			return NullDatum, nil
+		def, err := partitionConstraint(ctx, tbl)
+		if err != nil || def == "" {
+			return NullDatum, err
 		}
 		return NewStringDatum(def), nil
 
@@ -14632,6 +14555,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, nil
 			}
 			if text := treeArg.StringValue(); text != "" {
+				if len(x.Args) >= 2 && (strings.HasPrefix(text, "{PARTITIONBOUNDSPEC") || strings.HasPrefix(text, "FOR VALUES ") || strings.HasPrefix(text, "({") ||
+					strings.HasPrefix(text, "RANGE (") || strings.HasPrefix(text, "LIST (") || strings.HasPrefix(text, "HASH (")) {
+					rel, err := evalExprSlot(x.Args[1], slot, ctx)
+					if err != nil || rel.IsNull() {
+						return NullDatum, err
+					}
+					if s, ok := storedPartitionBoundText(ctx, uint32(rel.Int), text); ok {
+						return NewStringDatum(s), nil
+					}
+				}
 				if len(x.Args) == 3 {
 					pretty, err := evalExprSlot(x.Args[2], slot, ctx)
 					if err != nil || pretty.IsNull() {
@@ -15137,108 +15070,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		render := RegOutRendererVisible(ctx.Catalog, func(s string) bool { return RegObjectSchemaVisible(ctx, s) }, pt.dbOid)
 		return NewStringDatum(render("regclass", rootOID)), nil
 	case "satisfies_hash_partition":
-		// satisfies_hash_partition(tableoid, modulus, remainder, val...) → bool
-		// Full implementation: Jenkins Bob hash + hash_combine64. M0097-0027.
-		if len(x.Args) < 3 || ctx == nil || ctx.Catalog == nil {
-			return NewBoolDatum(false), nil
-		}
-		modulusDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		remainderDatum, err := evalExprSlot(x.Args[2], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		// NULL modulus or NULL remainder → false (PG behavior)
-		if modulusDatum.IsNull() || remainderDatum.IsNull() {
-			return NewBoolDatum(false), nil
-		}
-		modulus := int(modulusDatum.Int)
-		remainder := int(remainderDatum.Int)
-		if modulus <= 0 {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: "modulus for hash partition must be an integer value greater than zero"}
-		}
-		if remainder < 0 {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: "remainder for hash partition must be an integer value greater than or equal to zero"}
-		}
-		if remainder >= modulus {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: "remainder for hash partition must be less than modulus"}
-		}
-		tableoidDatum, err := evalExprSlot(x.Args[0], slot, ctx)
-		if err != nil {
-			return NullDatum, err
-		}
-		if tableoidDatum.IsNull() {
-			return NewBoolDatum(false), nil
-		}
-		if tableoidDatum.Kind != KindInt {
-			return NullDatum, &ExecError{Code: "XX000",
-				Message: "could not open relation with OID 0"}
-		}
-		tableOID := uint32(tableoidDatum.Int)
-		if tableOID == 0 {
-			return NullDatum, &ExecError{Code: "XX000",
-				Message: "could not open relation with OID 0"}
-		}
-		im, ok := ctx.Catalog.(*catalog.InMemory)
-		if !ok {
-			return NewBoolDatum(false), nil
-		}
-		tbl, found := im.LookupTableByOID(tableOID)
-		if !found {
-			return NullDatum, &ExecError{Code: "XX000",
-				Message: fmt.Sprintf("could not open relation with OID %d", tableOID)}
-		}
-		if tbl.PartitionMethod != "HASH" || tbl.PartitionParentOID != 0 {
-			return NullDatum, &ExecError{Code: "42809",
-				Message: fmt.Sprintf("%q is not a hash partitioned table", tbl.Name)}
-		}
-		numKeys := len(tbl.PartitionKey)
-		numArgs := len(x.Args) - 3
-		if numArgs != numKeys {
-			return NullDatum, &ExecError{Code: "22023",
-				Message: fmt.Sprintf("number of partitioning columns (%d) does not match number of partition keys provided (%d)",
-					numKeys, numArgs)}
-		}
-		// Type-check args against partition key column types (PG behavior: check even for NULLs).
-		// Non-variadic: no quotes around type names; variadic: quoted type names.
-		for i := 0; i < numKeys; i++ {
-			colType := ""
-			for _, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, tbl.PartitionKey[i]) {
-					colType = strings.ToLower(col.Type.Name)
-					break
-				}
-			}
-			argTypeName := hashPartTypeName(x.Args[3+i])
-			if argTypeName != "" {
-				colPGName := pgFormatTypeName(colType)
-				if !hashPartTypesCompatible(colType, argTypeName) {
-					if x.Variadic {
-						return NullDatum, &ExecError{Code: "22023",
-							Message: fmt.Sprintf("column %d of the partition key has type %q, but supplied value is of type %q",
-								i+1, colPGName, argTypeName)}
-					}
-					return NullDatum, &ExecError{Code: "22023",
-						Message: fmt.Sprintf("column %d of the partition key has type %s, but supplied value is of type %s",
-							i+1, colPGName, argTypeName)}
-				}
-			}
-		}
-		// Compute hash: for each non-NULL key value, call the operator class hash
-		// function (or the built-in type default) and fold with hash_combine64.
-		// Shared with INSERT-time HASH partition routing — M0134-0053.
-		rowHash, herr := computeHashPartitionRowHash(tbl, im, ctx, x.Pos(), func(i int) (Datum, error) {
-			return evalExprSlot(x.Args[3+i], slot, ctx)
-		})
-		if herr != nil {
-			return NullDatum, herr
-		}
-		return NewBoolDatum(uint64(rowHash)%uint64(modulus) == uint64(remainder)), nil
+		return evalSatisfiesHashPartition(x, slot, ctx)
 	case "merge_action":
 		// merge_action() → text — returns 'INSERT', 'UPDATE', or 'DELETE' within MERGE RETURNING.
 		// Stub: return NULL (MERGE RETURNING is not yet executed). M0097-0016.
@@ -16140,7 +15972,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			if s.IsNull() {
-				return NewStringDatum("NULL"), nil
+				return NullDatum, nil // strict, unlike quote_nullable
 			}
 			s = coerceBpcharArgDatum(x.Args[0], s)
 			return NewStringDatum(pgQuoteLiteral(s.StringValue())), nil
@@ -16565,6 +16397,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if v.Kind == KindInt && scale == 0 {
 				return v, nil
 			}
+			if len(x.Args) == 1 && isFloatResultType(optimizer.ExprType(x.Args[0]).Name) {
+				f, ferr := strconv.ParseFloat(v.Format(), 64)
+				if ferr != nil {
+					return v, nil // NaN
+				}
+				return floatTextDatum(PGFloatOut(math.RoundToEven(f), 64)), nil // dround
+			}
 			// numeric_round is exact decimal rounding (M0146-0087).
 			if v.Kind == KindNumeric && scale >= -1000 && scale <= 1000 {
 				return roundNumericExact(v, int(scale)), nil
@@ -16710,83 +16549,17 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			return newNumeric(m, scale), nil
 		}
-	case "sqrt":
+	case "sqrt", "exp", "ln":
 		if len(x.Args) == 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			f, ferr := strconv.ParseFloat(v.Format(), 64)
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			result := math.Sqrt(f)
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
+			return evalFloatMath(name, x, slot, ctx)
 		}
 	case "power", "pow":
 		if len(x.Args) == 2 {
-			base, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			exp, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil || base.IsNull() || exp.IsNull() {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			b, _ := strconv.ParseFloat(base.Format(), 64)
-			e, _ := strconv.ParseFloat(exp.Format(), 64)
-			result := math.Pow(b, e)
-			if result == math.Trunc(result) {
-				return Datum{Kind: KindInt, Int: int64(result)}, nil
-			}
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
+			return evalFloatMath("power", x, slot, ctx)
 		}
-	case "exp":
-		if len(x.Args) == 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			f, _ := strconv.ParseFloat(v.Format(), 64)
-			result := math.Exp(f)
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
-		}
-	case "ln", "log":
-		if len(x.Args) >= 1 {
-			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
-				return NullDatum, err
-			}
-			f, _ := strconv.ParseFloat(v.Format(), 64)
-			var result float64
-			if name == "ln" || len(x.Args) == 1 {
-				result = math.Log(f)
-			} else {
-				base, err := evalExprSlot(x.Args[1], slot, ctx)
-				if err != nil {
-					return NullDatum, err
-				}
-				b, _ := strconv.ParseFloat(base.Format(), 64)
-				result = math.Log(f) / math.Log(b)
-			}
-			sv := strconv.FormatFloat(result, 'f', 6, 64)
-			m, sc, perr := parseNumeric(sv)
-			if perr != nil {
-				return NewStringDatum(sv), nil
-			}
-			return newNumeric(m, int(sc)), nil
+	case "log":
+		if n := len(x.Args); n == 1 || n == 2 {
+			return evalFloatMath(name, x, slot, ctx)
 		}
 	case "gcd":
 		// gcd(a, b) — greatest common divisor, non-negative. M0097-0003.
@@ -17236,18 +17009,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil {
 				return NullDatum, cmp.Or(e1, e2)
 			}
-			var elems []string
-			if !arrD.IsNull() {
-				elems = parseTextArray(arrD.StringValue())
-			}
-			var elemStr string
-			if elemD.IsNull() {
-				elemStr = "NULL"
-			} else {
-				elemStr = elemD.Format()
-			}
-			elems = append(elems, elemStr)
-			return NewStringDatum(formatTextArray(elems)), nil
+			// The parsed elements do not tell NULL from "NULL"; `||` keeps it.
+			return evalArrayConcat(arrD, elemD, concatArrayAppend, ctx)
 		}
 
 	case "array_prepend":
@@ -17258,18 +17021,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e1 != nil || e2 != nil {
 				return NullDatum, cmp.Or(e1, e2)
 			}
-			var elems []string
-			if !arrD.IsNull() {
-				elems = parseTextArray(arrD.StringValue())
-			}
-			var elemStr string
-			if elemD.IsNull() {
-				elemStr = "NULL"
-			} else {
-				elemStr = elemD.Format()
-			}
-			elems = append([]string{elemStr}, elems...)
-			return NewStringDatum(formatTextArray(elems)), nil
+			// The parsed elements do not tell NULL from "NULL"; `||` keeps it.
+			return evalArrayConcat(elemD, arrD, concatArrayPrepend, ctx)
 		}
 
 	case "array_cat":
@@ -17305,8 +17058,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// PG's array_remove is NotStrict on the element (a NULL element removes the
 		// array's NULL entries) but returns NULL for a NULL array. Element matching
 		// uses the type's default btree equality; goopg's text-array representation
-		// compares the formatted element text, with a NULL element matching the
-		// "NULL" placeholder produced by the array_append/_cat siblings.
+		// compares the formatted element text.
 		if len(x.Args) == 2 {
 			arrD, e1 := evalExprSlot(x.Args[0], slot, ctx)
 			elemD, e2 := evalExprSlot(x.Args[1], slot, ctx)
@@ -17316,19 +17068,19 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if arrD.IsNull() {
 				return NullDatum, nil
 			}
-			target := "NULL"
+			target := ""
 			if !elemD.IsNull() {
 				target = elemD.Format()
 			}
-			src := parseTextArray(arrD.StringValue())
-			out := make([]string, 0, len(src))
-			for _, e := range src {
-				if e == target {
+			out, nulls := []string{}, []bool{}
+			for _, e := range parseTextArrayElems(arrD.StringValue()) {
+				null := !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL")
+				if null == elemD.IsNull() && (null || e.Text == target) {
 					continue
 				}
-				out = append(out, e)
+				out, nulls = append(out, e.Text), append(nulls, null)
 			}
-			return NewStringDatum(formatTextArray(out)), nil
+			return NewStringDatum(formatTextArrayWithNulls(out, nulls)), nil
 		}
 
 	case "array_dims":
@@ -18384,7 +18136,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// Runtime path: evaluate arg and map Datum kind to PG type name.
 			// KindString must map to "text" here (NOT the string value).
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if v.IsNull() {
 				return NewIntDatum(int64(pgTypeofOIDForName(cat, "unknown"))), nil
 			}
 			var typName string
@@ -18425,32 +18180,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					typmod = modArg.Int
 				}
 			}
-			name := formatTypeOID(typeOID, typmod)
-			if name == "???" && typmod < 0 {
-				// format_type_be over the full pg_catalog type set
-				// (M0149-0001h1a21); the switch above is a hand list.
-				if n, ok := catalog.BuiltinFormatTypeName(uint32(typeOID)); ok {
-					name = n
-				}
-			}
-			if name == "???" && ctx != nil && ctx.Catalog != nil {
-				// A user-defined type's pg_type OID is dynamically allocated,
-				// so formatTypeOID (built-ins only) returns the unknown
-				// sentinel; resolve it via the shared enum/domain/composite/
-				// range/multirange lookup (also used by the ::regtype cast).
-				// format_type only schema-qualifies when the type's ACTUAL
-				// schema (from its NamespaceOID, slice A) is not visible on
-				// the effective search_path — a per-schema predicate — and
-				// renders via regOutQualified (quote_qualified_identifier),
-				// matching format_type_extended (format_type.c:303-326).
-				// e.g. pg_dump's search_path='' (ALWAYS_SECURE_SEARCH_PATH_SQL)
-				// makes every schema non-visible, forcing the qualified form.
-				// DU-002 slices 88-90/249-251/(M0110-0001); M0119-0006 slice B.
-				if uname, ok := userTypeNameForOID(ctx.Catalog, uint32(typeOID), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
-					name = uname
-				}
-			}
-			return NewStringDatum(name), nil
+			return NewStringDatum(formatTypeWithTypmod(ctx, uint32(typeOID), typmod)), nil
 		}
 	case "pg_encoding_to_char":
 		// pg_encoding_to_char(int4) → name: the canonical encoding name for a
@@ -19165,8 +18895,8 @@ case "pg_char_to_encoding":
 	// in \df and hash-opclass FUNCTION 1/2 lookups) but no scalar dispatch
 	// existed, so any direct SELECT hashint4(...) call fell through to the
 	// generic 42883 "does not exist". Reuses the Jenkins-hash primitives
-	// hash_partition.go already ports PG-faithfully (pgHashUint32Extended /
-	// pgHashBytesExtended / pgHashInt8, M0097-0027 + M0134-0071) — this slice
+	// hash_partition.go already ports PG-faithfully (hashUint32Extended /
+	// hashBytesExtended / pgHashInt8, M0097-0027 + M0134-0071) — this slice
 	// is pure wiring, not new hash-algorithm work. M0134-0128 (hash_func.sql).
 	// hash_numeric/hash_array/hash_record/hash_range/hash_multirange/
 	// hash_aclitem/hashmacaddr[8]/hashinet/time_hash/timetz_hash/
@@ -21233,49 +20963,6 @@ func isValidBoolInput(v string) bool {
 	return ok
 }
 
-// hashPartTypesCompatible returns true if the arg type is compatible with the column type
-// for satisfies_hash_partition type checking.
-func hashPartTypesCompatible(colType, argTypeName string) bool {
-	col := pgFormatTypeName(colType)
-	arg := strings.ToLower(argTypeName)
-	if col == arg {
-		return true
-	}
-	// Integer family compatibility
-	intFamily := map[string]bool{"integer": true, "smallint": true, "bigint": true, "int4": true, "int2": true, "int8": true}
-	if intFamily[col] && intFamily[arg] {
-		return true
-	}
-	return false
-}
-
-// hashPartTypeName returns the user-visible PG type name for a planner expression,
-// used to build satisfies_hash_partition type mismatch messages. Returns "" if unknown.
-func hashPartTypeName(e optimizer.Expr) string {
-	switch x := e.(type) {
-	case *optimizer.CastExpr:
-		return pgFormatTypeName(x.TargetType)
-	case *optimizer.IntegerConst:
-		return "integer"
-	case *optimizer.NumericConst:
-		return "numeric"
-	case *optimizer.StringConst:
-		return "text"
-	case *optimizer.BooleanConst:
-		return "boolean"
-	case *optimizer.FuncCall:
-		switch strings.ToLower(x.Name) {
-		case "now", "current_timestamp":
-			return "timestamp with time zone"
-		case "current_date":
-			return "date"
-		case "current_time":
-			return "time with time zone"
-		}
-	}
-	return ""
-}
-
 // pgFormatTypeName converts internal type names to PG user-visible names.
 func pgFormatTypeName(t string) string {
 	switch strings.ToLower(t) {
@@ -21646,6 +21333,37 @@ func formatIntervalTypmod(typmod int64) string {
 		return fmt.Sprintf("%s(%d)", fieldstr, precision)
 	}
 	return fieldstr
+}
+
+// formatTypeWithTypmod is format_type_with_typemod: the name of any type, with
+// its schema when that is not visible.
+func formatTypeWithTypmod(ctx *Context, typeOID uint32, typmod int64) string {
+	name := formatTypeOID(int64(typeOID), typmod)
+	if name == "???" && typmod < 0 {
+		// format_type_be over the full pg_catalog type set
+		// (M0149-0001h1a21); the switch above is a hand list.
+		if n, ok := catalog.BuiltinFormatTypeName(typeOID); ok {
+			name = n
+		}
+	}
+	if name == "???" && ctx != nil && ctx.Catalog != nil {
+		// A user-defined type's pg_type OID is dynamically allocated,
+		// so formatTypeOID (built-ins only) returns the unknown
+		// sentinel; resolve it via the shared enum/domain/composite/
+		// range/multirange lookup (also used by the ::regtype cast).
+		// format_type only schema-qualifies when the type's ACTUAL
+		// schema (from its NamespaceOID, slice A) is not visible on
+		// the effective search_path — a per-schema predicate — and
+		// renders via regOutQualified (quote_qualified_identifier),
+		// matching format_type_extended (format_type.c:303-326).
+		// e.g. pg_dump's search_path='' (ALWAYS_SECURE_SEARCH_PATH_SQL)
+		// makes every schema non-visible, forcing the qualified form.
+		// DU-002 slices 88-90/249-251/(M0110-0001); M0119-0006 slice B.
+		if uname, ok := userTypeNameForOID(ctx.Catalog, typeOID, func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
+			name = uname
+		}
+	}
+	return name
 }
 
 // formatTypeOID implements PostgreSQL's format_type(oid, typemod) built-in.
@@ -23265,7 +22983,7 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 				part = "(" + part + ")"
 			}
 		} else {
-			part = colName
+			part = pgQuoteIdent(colName)
 		}
 		if i < len(tbl.PartitionKeyOpClasses) && tbl.PartitionKeyOpClasses[i] != "" {
 			part += " " + tbl.PartitionKeyOpClasses[i]
@@ -23273,7 +22991,7 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 		if i < len(tbl.PartitionKeyCollations) {
 			coll := tbl.PartitionKeyCollations[i]
 			if coll != "" && strings.ToLower(coll) != "default" && strings.ToLower(coll) != "pg_default" {
-				part += ` COLLATE "` + coll + `"`
+				part += " COLLATE " + pgQuoteIdent(coll)
 			}
 		}
 		parts = append(parts, part)

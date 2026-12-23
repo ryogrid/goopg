@@ -216,9 +216,7 @@ func applyDemotion(item *parser.FromExpr, upperNN, upperFN, upperFNCols map[stri
 	// RIGHT(A,B) → LEFT(B,A) by swapping Base↔Right.
 	if len(item.Joins) > 0 {
 		first := &item.Joins[0]
-		if hasForeignTable(tableMap) {
-			defer keepWrittenSides(item, first.Right)()
-		}
+		defer keepWrittenSides(item, first.Right)()
 		if first.Type == parser.JoinRight {
 			item.Base, first.Right = first.Right, item.Base
 			first.Type = parser.JoinLeft

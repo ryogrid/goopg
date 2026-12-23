@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/adt/similarto"
 	"github.com/goopg/goopg/internal/utils/misc"
@@ -383,6 +384,9 @@ func joinLegacyTokens(l yyLexer, from, to int) string {
 	render := func(tk Token) string {
 		if tk.Kind == TokenStringLit {
 			return "'" + strings.ReplaceAll(tk.Value, "'", "''") + "'"
+		}
+		if tk.Kind == TokenQuotedIdent {
+			return sqlkeywords.QuoteIdentifier(tk.Value)
 		}
 		return tk.Value
 	}
@@ -866,42 +870,14 @@ type updWhere struct {
 // colSpec carries one CREATE TABLE column definition before conversion to
 // ColumnDef (grammar carrier pattern).
 type colSpec struct {
-	checkText string
-	fkInfo    *fkInfo
-	fkNotValid    bool
-	fkNotEnforced bool
-	refTable ObjectName
-	refCols  []string
-	onDel    FKAction
-	onUp     FKAction
-	name     string
-	namePos  int // ColumnDef.pos: the column NAME's offset (ddl.go parseColumnDef)
-	typePos  int // ColumnType.pos: the type name's offset
-	schema   string
-	typ      string
-	args     []int64
-	isArray  bool
-	nullsNotDistinct  bool
-	deferrable        bool
-	initiallyDeferred bool
-	genExpr           string
-	genAlways         bool
-	genVirtual        bool
-	identity          bool
-	identityAlways    bool
-	identitySeq       *identityOpts
-	notNull  bool
-	primary  bool
-	unique   bool
-	defExpr  Expr
-	checkName, nnName, uqName string
-	collation, compression    string
-	nnNoInherit, checkNoInherit bool
-	checkNotEnforced bool
-	storage          string
-	nnOccur          []colNotNullOccurrence
-	fdwOptions       []FDWOptionChange
-	keyPos           int
+	name        string
+	namePos     int // ColumnDef.pos: the column NAME's offset (ddl.go parseColumnDef)
+	typePos     int // ColumnType.pos: the type name's offset
+	schema      string
+	typ         string
+	args        []int64
+	isArray     bool
+	constraints *colConstraints
 }
 
 // tableElem is one element of a CREATE TABLE parens list: a column spec or a
@@ -2032,11 +2008,9 @@ func applyPartOfElems(poc *PartitionOfClause, elems []*partOfElem) {
 	}
 }
 
-// tokenJoinLower reproduces legacy's token-join expression text
-// (joinGeneratedExprTokens / the PARTITION OF check capture): every token's
-// decoded Value between the two absolute positions, space-separated, keywords
-// and identifiers lower-cased, string literals kept as their content without
-// quotes — `upper ( a ) = X`.
+// tokenJoinLower is the text of an expression in PARTITION OF: the tokens
+// between the two absolute positions, space-separated, keywords and unquoted
+// identifiers lower-cased — `upper ( a ) = 'X'`.
 func tokenJoinLower(l yyLexer, from, to int) string {
 	ls, ok := l.(*lexerState)
 	if !ok {
@@ -2047,11 +2021,14 @@ func tokenJoinLower(l yyLexer, from, to int) string {
 		if tk.Pos < from || tk.Pos >= to {
 			continue
 		}
-		v := tk.Value
-		if tk.Kind != TokenStringLit {
-			v = strings.ToLower(v)
+		switch tk.Kind {
+		case TokenStringLit:
+			parts = append(parts, "'"+strings.ReplaceAll(tk.Value, "'", "''")+"'")
+		case TokenQuotedIdent:
+			parts = append(parts, sqlkeywords.QuoteIdentifier(tk.Value))
+		default:
+			parts = append(parts, strings.ToLower(tk.Value))
 		}
-		parts = append(parts, v)
 	}
 	return strings.Join(parts, " ")
 }
@@ -2304,7 +2281,7 @@ func insertTarget(q qname, alias string, cols []string) (RangeVar, []string) {
 // tokens between the parens — no spacing rules at all (`( y ) . a > 0`,
 // `a in ( 1 , 2 )`) — with string literals re-quoted. Distinct from the
 // generated-column join (joinLegacyTokens) and from the partition-of check
-// join (tokenJoinLower, which drops the quotes).
+// join (tokenJoinLower).
 func joinCheckTokens(l yyLexer, from, to int) string {
 	ls, ok := l.(*lexerState)
 	if !ok {
@@ -2317,6 +2294,8 @@ func joinCheckTokens(l yyLexer, from, to int) string {
 		}
 		if tk.Kind == TokenStringLit {
 			parts = append(parts, "'"+strings.ReplaceAll(tk.Value, "'", "''")+"'")
+		} else if tk.Kind == TokenQuotedIdent {
+			parts = append(parts, sqlkeywords.QuoteIdentifier(tk.Value))
 		} else {
 			parts = append(parts, tk.Value)
 		}

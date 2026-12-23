@@ -41,7 +41,7 @@ package optimizer
 // That makes the reordering Project the *materialisation* of §10's canonical
 // layout rather than a way around it, and it collapses the boundary map to the
 // identity for every consumer above: the enclosing tree needs no rewrite, the
-// `reconcileNLILayout` / `buildBindingsPosMap` family has nothing left to
+// `buildBindingsPosMap` family has nothing left to
 // correct (P5.5-f-ii asserts that, and tags the subtree so those passes skip),
 // and the map survives in exactly one place — here, as the Project's target
 // list.
@@ -142,11 +142,6 @@ func createPlanAtSearchRootRange(p *Path, base, width int, fill func(int) (Schem
 	if len(lay) != len(n.Output()) {
 		panic(fmt.Sprintf("createPlan: search root layout is %d columns but its output is %d", len(lay), len(n.Output())))
 	}
-	// M0127-P5.5-f-ii-a: the independent cross-check on the arms' coordinate
-	// arithmetic, run on the join tree BEFORE the boundary Project goes on top
-	// — on the Project itself the claim is false by design (searchedtree.go
-	// explains why that is the sharpest argument for the tag).
-	assertSearchedTreeNeedsNoReconcile(n)
 	// C-20b: `boundaryMap` below proves the layout is a PERMUTATION of the
 	// binding concatenation. It cannot say WHICH column sits at a position,
 	// and a valid permutation that assigns the wrong coordinate to a column
@@ -163,9 +158,7 @@ func createPlanAtSearchRootRange(p *Path, base, width int, fill func(int) (Schem
 		// The tag still goes on: the legacy posmap family must skip this
 		// subtree whether or not a Project was needed. In the identity case
 		// its map would come out the identity too and the skip would look
-		// optional — but only for the shapes where it does, and
-		// `reconcileNLILayout`'s name resolution can move a self-join's keys
-		// regardless of layout.
+		// optional — but only for the shapes where it does.
 		return stampSearchPathkeys(markSearchedTree(n), p)
 	}
 	return stampSearchPathkeys(markSearchedTree(projectToBindingOrder(n, m, fills)), p)
@@ -394,8 +387,7 @@ func projectToBindingOrder(child Node, m []int, fills map[int]SchemaColumn) Node
 // (`createPlanAtSearchRootRange`, relfromjoinlist.go) and each is a separate
 // map with the same obligation.
 //
-// It abstains on an unnamed target, for `assertSearchedTreeNeedsNoReconcile`'s
-// reason: name-based evidence says nothing where there is no name. Production
+// It abstains on an unnamed target: name-based evidence says nothing where there is no name. Production
 // targets come from resolved leaf schemas and carry one.
 func assertSearchedBoundariesIntact(root Node) {
 	if root == nil {

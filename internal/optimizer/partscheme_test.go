@@ -31,10 +31,13 @@ func TestPartSchemeMatching(t *testing.T) {
 		}
 		return &catalog.Table{Name: name, PartitionParentOID: p.OID, PartitionBounds: []catalog.PartitionBound{{ChildName: name, InValues: vals, InValueLiterals: lits}}}
 	}
+	scheme := func(p *catalog.Table, leaves []*catalog.Table) *partScheme {
+		return newPartScheme(testPartitionDesc(t, p, leaves), p, leaves)
+	}
 	p1, p2, p3 := parent(1, "RANGE", "a"), parent(2, "RANGE", "b"), parent(3, "RANGE", "a")
-	s1 := newPartScheme(p1, []*catalog.Table{rng(p1, "p1_1", "0", "250"), rng(p1, "p1_2", "250", "500")})
-	s2 := newPartScheme(p2, []*catalog.Table{rng(p2, "p2_1", "0", "250"), rng(p2, "p2_2", "250", "500")})
-	s3 := newPartScheme(p3, []*catalog.Table{rng(p3, "p3_1", "0", "250"), rng(p3, "p3_2", "250", "600")})
+	s1 := scheme(p1, []*catalog.Table{rng(p1, "p1_1", "0", "250"), rng(p1, "p1_2", "250", "500")})
+	s2 := scheme(p2, []*catalog.Table{rng(p2, "p2_1", "0", "250"), rng(p2, "p2_2", "250", "500")})
+	s3 := scheme(p3, []*catalog.Table{rng(p3, "p3_1", "0", "250"), rng(p3, "p3_2", "250", "600")})
 	if s1 == nil || s2 == nil || s3 == nil {
 		t.Fatalf("newPartScheme declined a one-level column-keyed table")
 	}
@@ -48,14 +51,14 @@ func TestPartSchemeMatching(t *testing.T) {
 		t.Errorf("a different upper bound matched")
 	}
 	pc := parent(4, "RANGE", "c")
-	sc := newPartScheme(pc, []*catalog.Table{rng(pc, "pc_1", "0", "250"), rng(pc, "pc_2", "250", "500")})
+	sc := scheme(pc, []*catalog.Table{rng(pc, "pc_1", "0", "250"), rng(pc, "pc_2", "250", "500")})
 	if samePartitionScheme(s1, sc) {
 		t.Errorf("int and text keys share a scheme")
 	}
 	pl1, pl2 := parent(5, "LIST", "c"), parent(6, "LIST", "c")
-	l1 := newPartScheme(pl1, []*catalog.Table{list(pl1, "l1a", "x", "y"), list(pl1, "l1b", "NULL", "z")})
-	l2 := newPartScheme(pl2, []*catalog.Table{list(pl2, "l2a", "y", "x"), list(pl2, "l2b", "z", "NULL")})
-	l3 := newPartScheme(pl2, []*catalog.Table{list(pl2, "l3a", "y", "x"), list(pl2, "l3b", "z")})
+	l1 := scheme(pl1, []*catalog.Table{list(pl1, "l1a", "x", "y"), list(pl1, "l1b", "NULL", "z")})
+	l2 := scheme(pl2, []*catalog.Table{list(pl2, "l2a", "y", "x"), list(pl2, "l2b", "z", "NULL")})
+	l3 := scheme(pl2, []*catalog.Table{list(pl2, "l3a", "y", "x"), list(pl2, "l3b", "z")})
 	if !partitionBoundsEqual(l1, l2) {
 		t.Errorf("equal list value sets in another order did not match")
 	}
@@ -67,13 +70,13 @@ func TestPartSchemeMatching(t *testing.T) {
 	// own; a sub-partitioned member carries none.
 	pe := parent(7, "RANGE", "a")
 	pe.PartitionKeyExprs = []parser.Expr{&parser.RowExpr{}}
-	es := newPartScheme(pe, []*catalog.Table{rng(pe, "e1", "0", "1"), rng(pe, "e2", "1", "2")})
+	es := scheme(pe, []*catalog.Table{rng(pe, "e1", "0", "1"), rng(pe, "e2", "1", "2")})
 	if es == nil || !es.exprKey || len(es.parts) != 2 {
 		t.Errorf("expression-keyed table: scheme %+v, want exprKey with two parts", es)
 	} else if samePartitionScheme(es, es) || partitionBoundsEqual(es, es) {
 		t.Errorf("an expression-keyed scheme matched for a partitionwise join")
 	}
-	if newPartScheme(p1, []*catalog.Table{rng(p1, "x1", "0", "1"), {Name: "deep", PartitionParentOID: 99}}) != nil {
+	if scheme(p1, []*catalog.Table{rng(p1, "x1", "0", "1"), {Name: "deep", PartitionParentOID: 99}}) != nil {
 		t.Errorf("a grandchild leaf got a scheme")
 	}
 
@@ -111,7 +114,7 @@ func TestPartSchemeStampedOnAppendrel(t *testing.T) {
 			t.Fatal(err)
 		}
 		ct.PartitionParentOID = p.OID
-		ct.PartitionBounds = []catalog.PartitionBound{{ChildName: c.name, FromValues: []string{c.from}, ToValues: []string{c.to}}}
+		ct.PartitionBounds = []catalog.PartitionBound{{ChildName: c.name, FromValues: []string{c.from}, ToValues: []string{c.to}, Stored: "{PARTITIONBOUNDSPEC"}}
 		cat.RegisterPartitionChild(p.OID, ct.OID)
 	}
 	stmts, err := parser.Parse("SELECT * FROM prt")
@@ -132,7 +135,8 @@ func TestPartSchemeStampedOnAppendrel(t *testing.T) {
 			found = so.partScheme
 			return
 		}
-		for _, c := range lowerNodeChildren(n) {
+		kids, _ := planChildNodes(n)
+		for _, c := range kids {
 			walk(c)
 		}
 	}

@@ -120,29 +120,21 @@ func TestAggApplyCompiledPath(t *testing.T) {
 	}
 }
 
-// TestAggOrderKeyFailureNulls pins error→NULL parity through the
-// order-key path: a div-by-zero sort key yields NULL (not an abort) on
-// both twins, and the row still accumulates.
-func TestAggOrderKeyFailureNulls(t *testing.T) {
+// TestAggOrderKeyFailureIsRaised: a sort key that fails aborts the aggregate,
+// as in PostgreSQL; it was sorted as NULL.
+func TestAggOrderKeyFailureIsRaised(t *testing.T) {
 	plan := &optimizer.Aggregate{Aggs: []optimizer.AggregateCall{
 		{Name: "array_agg", Arg: pcol(0, "int4"), OrderBy: []optimizer.SortKey{{Expr: pbin(parser.OpDiv, pint(1), pint(0))}}},
 	}}
 	o := &aggregateOp{plan: plan, ctx: NewContext()}
 	o.compileAggExprs()
-	slot := SlotFromRow(nil, aggParityRow())
-	keys := o.evalAggOrderByKeys(plan.Aggs[0].OrderBy, 0, slot)
-	if len(keys) != 1 {
-		t.Fatalf("order keys = %d, want 1", len(keys))
-	}
-	if !keys[0].IsNull() {
-		t.Fatalf("failing order key = %v, want NULL (not abort)", keys[0])
+	if _, err := o.evalAggOrderByKeys(plan.Aggs[0].OrderBy, 0, SlotFromRow(nil, aggParityRow())); err == nil {
+		t.Fatal("the division by zero was swallowed")
 	}
 }
 
-// TestAggArg2FailurePerSite pins the per-site error rule: the same
-// failing Arg2 (div-by-zero delimiter) at the strict-swallow, delim,
-// and regr sites — compiled and interpreted agree everywhere because
-// every site shares aggEvalList.
+// TestAggArg2FailurePerSite: a failing second argument (a delimiter that
+// divides by zero) aborts the aggregate at each site.
 func TestAggArg2FailurePerSite(t *testing.T) {
 	bad := pbin(parser.OpDiv, pint(1), pint(0))
 	for _, tc := range []struct {
@@ -158,11 +150,8 @@ func TestAggArg2FailurePerSite(t *testing.T) {
 			o.compileAggExprs()
 			slot := SlotFromRow(nil, aggParityRow())
 			var st aggRuntime
-			if err := o.applyAgg(&st, &plan.Aggs[0], slot, 0); err != nil {
-				t.Fatalf("applyAgg with failing Arg2: %v (must skip, not abort)", err)
-			}
-			if st.hasValue {
-				t.Fatal("failing-Arg2 row must be skipped on the compiled path")
+			if err := o.applyAgg(&st, &plan.Aggs[0], slot, 0); err == nil {
+				t.Fatal("the division by zero was swallowed")
 			}
 		})
 	}

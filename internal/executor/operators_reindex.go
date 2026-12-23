@@ -304,6 +304,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 // could be mid-read of the very pages TruncateRelation is about to discard —
 // while the rebuild is in flight.
 func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
+	if err := checkForeignDroppedColumn(idx.Table); err != nil {
+		return err
+	}
 	if idx == nil || idx.Method != "btree" || idx.Table == nil {
 		return nil
 	}
@@ -329,11 +332,15 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
-	release, err := o.acquireReindexLocks(idxRel, tblRel)
-	if err != nil {
+	// Held to the end of the transaction: until the swap is committed another
+	// session's row would go only into the new file, and a rollback loses it.
+	if err := o.ctx.acquireRelLockHeld(tblRel, lmgr.ShareLock); err != nil {
 		return err
 	}
-	defer release()
+	if err := o.ctx.lockRelationExclusive(idxRel); err != nil {
+		return err
+	}
+	idxRel = o.ctx.Catalog.IndexRelFileNode(idx)
 	// reindex_index → RelationSetNewRelfilenumber: the index is built into a
 	// new file under a fresh relfilenode (GetNewRelFileNumber draws from the
 	// OID counter); the new file goes if the transaction aborts, the old one
@@ -341,7 +348,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	// M0095-0004n2b.
 	newRel := idxRel
 	newRel.RelOid = o.ctx.Catalog.AllocOID()
-	scheduled := createdRelationStorage(o.ctx, newRel, false)
+	scheduled := createdRewriteStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
 	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
 		if !scheduled {
@@ -388,12 +395,28 @@ func (o *reindexOp) setIndexRelfilenode(idx *catalog.Index, oldRel, newRel stora
 // full is ready and valid again, whatever a failed CREATE INDEX CONCURRENTLY
 // left it as (index_set_state_flags). M0148-0001c3a8a.
 func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index) error {
-	if !idx.Invalid && !idx.NotReady {
+	if !idx.Invalid && !idx.NotReady && !idx.OutdatedRow {
 		return nil
 	}
-	idx.Invalid, idx.NotReady = false, false
-	if catalogHeapSyncAvailable(o.ctx) {
-		return resyncIndexHeapRow(o.ctx, idx)
+	invalid, notReady, outdated, order := idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order
+	recordCatalogUndo(o.ctx, func() {
+		idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order = invalid, notReady, outdated, order
+	})
+	idx.Invalid, idx.NotReady, idx.OutdatedRow, idx.Order = false, false, false, nil
+	if !catalogHeapSyncAvailable(o.ctx) {
+		return nil
+	}
+	if err := resyncIndexHeapRow(o.ctx, idx); err != nil {
+		return err
+	}
+	// The start of the server can have found the table's indexes invalid by
+	// the state of this one, so it is the last moment to record the others.
+	for _, other := range o.ctx.Catalog.IndexesOnTable(idx.Table, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+		if other != idx && other.Invalid {
+			if err := resyncIndexHeapRow(o.ctx, other); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -492,6 +515,9 @@ func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
 // flight is not guaranteed to appear in the rebuilt index (M0122-0007,
 // design 0122-0007-reindex-physical-rebuild "Deferral").
 func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error {
+	if err := checkForeignDroppedColumn(idx.Table); err != nil {
+		return err
+	}
 	if idx == nil || idx.Table == nil || idx.Method != "btree" {
 		// Non-btree access method: catalog-only, matches the pre-existing no-op.
 		return nil
@@ -728,7 +754,7 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
 	// RelationCreateStorage's pending delete: an abort removes the copy.
-	scheduled := createdRelationStorage(o.ctx, shadowRel, false)
+	scheduled := createdRewriteStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
 	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
@@ -786,8 +812,8 @@ func (o *reindexOp) acquireReindexLocks(idxRel, tblRel storage.RelFileNode) (fun
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	tblTag := lmgr.LockTag{DB: tblRel.DBOid, Rel: tblRel.RelOid}
-	idxTag := lmgr.LockTag{DB: idxRel.DBOid, Rel: idxRel.RelOid}
+	tblTag := c.relLockTag(tblRel)
+	idxTag := c.relLockTag(idxRel)
 	// A blocked relation-lock acquisition shows as Lock:relation (LockRelationOid
 	// → ProcSleep); report only a real wait (M-NIGHTLY AI-20261020-013101-002,
 	// reindex-schema).

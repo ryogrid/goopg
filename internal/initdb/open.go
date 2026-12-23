@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -219,6 +220,10 @@ type OpenOptions struct {
 	// (goopg start's SIGTERM / SIGINT / SIGQUIT).
 	Interrupted func() bool
 
+	// TimeZone is the server's TimeZone setting. Partition bounds stored by
+	// older versions can hold a timestamptz without a zone.
+	TimeZone string
+
 	// PoolSlots is the number of buffer pool slots to allocate.
 	// Defaults to 16384 when zero (128 MB at BlockSize=8 KB), which
 	// matches upstream PostgreSQL's `shared_buffers` boot default.
@@ -379,6 +384,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if err == nil {
 		// Cluster capabilities (goopg_features (formerly global/pg_goopg_features)): set before any
 		// index is read or written.
+		if err := adoptPostgresCluster(abs); err != nil {
+			return nil, err
+		}
 		features := readGoopgFeatures(abs)
 		catalog.SetNullKeyedIndexEntries(features[catalog.NullKeyedIndexEntriesFeature])
 		storage.SetHeapLinePointerLifecycle(features[storage.HeapLinePointerLifecycleFeature])
@@ -3081,6 +3089,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_opclass/pg_opfamily reload: %w", err)
 	}
+	executor.LoadPartitionBounds(cat, opts.TimeZone)
 
 	// fix-05: last WAL-scanning recovery pass done — release the memoized WAL
 	// decode now (the deferred EndRecoveryCache remains as a harmless no-op).
@@ -4180,6 +4189,13 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 					}
 				}
 			}
+			// Dead versions too: WAL written before a rewrite names the
+			// table by its old file, and logical decoding still reads it.
+			if row.RelFileNode != 0 && row.RelFileNode != row.OID {
+				cat.NoteRelfilenumber(heapDBOid, row.RelFileNode, row.OID)
+				cat.NoteRelfilenumber(heapDBOid, catalog.ToastRelOID(row.RelFileNode), catalog.ToastRelOID(row.OID))
+				cat.AdvanceNextOIDPast(row.RelFileNode)
+			}
 			// Legacy-layout rows require a locally-committed xmin
 			// (requireCommittedXmin = !physicalRow); PG18-canonical rows
 			// keep the basebackup pass-through.
@@ -4259,8 +4275,12 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		return nil // no attributes — can't reconstruct columns
 	}
 	attrByRelOID := map[uint32][]catalog.PGAttributeRow{}
+	hasDropped := map[uint32]bool{}
 	for _, r := range attrRows2 {
 		row := r.(catalog.PGAttributeRow)
+		if row.AttIsDropped && row.AttNum > 0 {
+			hasDropped[row.AttRelID] = true
+		}
 		if !row.AttIsDropped && row.AttRelID >= catalog.FirstUserOID && row.AttNum > 0 {
 			attrByRelOID[row.AttRelID] = append(attrByRelOID[row.AttRelID], row)
 		}
@@ -4326,6 +4346,8 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 			Name:    tr.RelName,
 			Columns: cols,
 			OID:     tr.OID,
+
+			ForeignDroppedColumn: hasDropped[tr.OID],
 			// M0125-0043: the sibling of the CREATE-TABLE site in
 			// internal/executor/operators_ddl.go — this used to reload
 			// `SmallDimension` from the literal relation names "region" /
@@ -4358,10 +4380,13 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		}
 		// A partition's bound (relpartbound); its parent link is restored
 		// from pg_inherits by loadPartitionsFromHeap. M0149-0061k.
+		// LoadPartitionBounds reads the text when the partition keys are known.
 		if tr.RelPartBound != "" {
-			if pb, perr := executor.ParsePartitionBoundText(tr.RelPartBound, tr.RelName); perr == nil {
-				tbl.PartitionBounds = []catalog.PartitionBound{pb}
-			}
+			tbl.PartitionBounds = []catalog.PartitionBound{{Stored: tr.RelPartBound, ChildName: tr.RelName}}
+		}
+		// loadPartitionKeysFromHeap replaces this by the key.
+		if tr.RelKind == "p" {
+			executor.SetUnreadablePartitionKey(tbl)
 		}
 		// Restore pg_class.reltablespace (M0122-0007 tablespace-restart-
 		// durability follow-up) — otherwise a CREATE/ALTER TABLE ... TABLESPACE
@@ -4932,6 +4957,42 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 	}
 
 	// --- Pass 3: for each index row, resolve column names and register ---
+	emptied := map[*catalog.Table]bool{}
+	var misplaced []indexClassRow
+	var damaged []indexClassRow
+	conKeys, err := constraintIndexKeys(mgr, clog, heapDBOid)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		var names []string
+		for _, ir := range misplaced {
+			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+				idx.OutdatedRow = true
+				executor.CheckIndexOrder(mgr, cat, idx)
+				names = append(names, idx.Schema+"."+idx.Name)
+			}
+		}
+		if len(names) > 0 {
+			slog.Warn("an earlier version of the server recorded a wrong collation for indexes on serial columns; run REINDEX INDEX on each. Until then the first use of such an index reads all of it", "indexes", strings.Join(names, " "))
+		}
+		for _, ir := range damaged {
+			row := byIndexRelid[ir.oid]
+			tbl, _ := cat.LookupTableByOID(row.indRelid, nsDBOid)
+			if slices.ContainsFunc(cat.IndexesOnTable(tbl, nsDBOid), func(i *catalog.Index) bool { return i.Name == ir.name }) {
+				continue // created again since
+			}
+			columns, _ := fkColumnNames(tbl, conKeys[ir.oid])
+			slog.Warn("an index is not used because an earlier DROP COLUMN left it on the wrong columns; look for duplicate keys and create it again",
+				"index", ir.name, "table", tbl.Schema+"."+tbl.Name, "primary", row.isPrimary, "unique", row.isUnique, "columns", strings.Join(columns, ", "))
+		}
+		for tbl := range emptied {
+			for _, idx := range cat.IndexesOnTable(tbl, nsDBOid) {
+				idx.Invalid = true
+			}
+			slog.Warn("the indexes of a table are not used because a column type was changed without rebuilding them; repair them with REINDEX TABLE", "table", tbl.Schema+"."+tbl.Name)
+		}
+	}()
 	for _, ir := range indexRows {
 		pgIdx, ok := byIndexRelid[ir.oid]
 		if !ok {
@@ -4951,6 +5012,13 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		nKeyAtts := int(pgIdx.indNKeyAtts)
 		if nKeyAtts < 0 || nKeyAtts > len(pgIdx.indKey) {
 			nKeyAtts = len(pgIdx.indKey)
+		}
+		if !indexKeyFits(tbl, pgIdx.indKey, nKeyAtts, pgIdx.isPrimary, conKeys[ir.oid]) {
+			// DROP COLUMN of an earlier version left the old column numbers in
+			// the row. Under any guess at the columns the index would refuse
+			// good rows, so it is as if it had been dropped.
+			damaged = append(damaged, ir)
+			continue
 		}
 		colNames := make([]string, 0, nKeyAtts)
 		colDescending := make([]bool, 0, nKeyAtts)
@@ -4972,6 +5040,12 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// M0148-0001c3a8 these were skipped, so a restart dropped an
 		// all-expression index and rebuilt (a, abs(b), c) as (a, c).
 		var exprKeys []executor.IndexExprKey
+		if strings.HasPrefix(pgIdx.exprsText, "({") && !catalog.ExpressionIndexTupleKeys() {
+			// PostgreSQL's index in a cluster that an earlier version opened:
+			// goopg would write keys in its own format into it.
+			slog.Warn("an index of a PostgreSQL server is neither used nor kept up to date; create it again", "index", ir.name, "table", tbl.QualifiedName())
+			continue
+		}
 		if pgIdx.exprsText != "" {
 			ek, err := executor.ParseIndexExprsText(pgIdx.exprsText, tbl)
 			if err != nil {
@@ -5027,6 +5101,12 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			if i < len(pgIdx.indCollation) {
 				collOID = pgIdx.indCollation[i]
 			}
+			// ALTER COLUMN TYPE of an earlier version left the old type's
+			// class in the row, and all indexes of the table empty.
+			if exprKey == nil && !catalog.OpclassAcceptsType(classOID, col.Type.Name) {
+				emptied[tbl] = true
+				classOID = 0
+			}
 			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, btreeMethodOID))
 			// M0130-S11.6: indcollation is no longer "nonzero iff explicit
 			// COLLATE" — it now carries the key column's own collation for
@@ -5040,10 +5120,17 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			// the column's collation.
 			collName := ""
 			if exprKey != nil {
-				// buildUserPGIndexRow writes a nonzero indcollation for an
-				// expression key only for an explicit COLLATE.
 				collName = cat.ResolveIndexColumnCollationName(collOID)
-			} else if collOID != 0 && collOID != executor.IndexKeyColumnCollationOID(cat, tbl, col.Name) {
+				if collOID == 100 {
+					collName = "" // the expression's own collation, not a COLLATE clause
+				}
+			} else if own := executor.IndexKeyColumnCollationOID(cat, tbl, col.Name); collOID != 0 && own == 0 {
+				// Written by an earlier version for a serial column. It
+				// searched the index with a text comparison after a restart.
+				if n := len(misplaced); n == 0 || misplaced[n-1].oid != ir.oid {
+					misplaced = append(misplaced, ir)
+				}
+			} else if collOID != own && collOID != 0 {
 				collName = cat.ResolveIndexColumnCollationName(collOID)
 			}
 			colCollations = append(colCollations, collName)
@@ -5090,6 +5177,9 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				idx.NotReady = !pgIdx.isReady
 			}
 		}
+		if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			executor.SetStoredIndexExprs(idx, tbl, pgIdx.exprsText, pgIdx.predText)
+		}
 		if colExprs != nil {
 			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok && idx.ColExprs == nil {
 				idx.ColExprs = colExprs
@@ -5120,6 +5210,40 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		}
 	}
 	return nil
+}
+
+// constraintIndexKeys reads the conkey of the UNIQUE and EXCLUDE constraints
+// by the OID of their index.
+func constraintIndexKeys(mgr *storage.Manager, clog *transam.CLog, heapDBOid uint32) (map[uint32][]int16, error) {
+	cols := executor.PGConstraintColumnsPG18()
+	keys := map[uint32][]int16{}
+	_, err := scanCatalogHeapRows(mgr, storage.RelFileNode{DBOid: heapDBOid, RelOid: 2606, Fork: storage.MainFork}, clog, "pg_constraint",
+		func(ht storage.HeapTuple, _ storage.ItemPointer) (any, bool, error) {
+			row := make(executor.Row, len(cols))
+			if err := executor.DecodeRowIntoMctxPGTuple(row, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil); err != nil {
+				return nil, false, err
+			}
+			if t := row[3].StringValue(); t == "u" || t == "x" {
+				keys[uint32(row[10].Int)] = fkAttnumsFromArrayText(row[20].StringValue())
+			}
+			return nil, false, errSkipBuiltinRow
+		})
+	return keys, err
+}
+
+// indexKeyFits reports whether an index's column numbers can be right: they
+// name columns of the table, those of its constraint if that is known, and for
+// a primary key columns that are NOT NULL.
+func indexKeyFits(tbl *catalog.Table, indKey []int16, nKeyAtts int, primary bool, conKey []int16) bool {
+	for i, n := range indKey {
+		if n < 0 || int(n) > len(tbl.Columns) {
+			return false
+		}
+		if n > 0 && primary && i < nKeyAtts && !tbl.Columns[n-1].NotNull {
+			return false
+		}
+	}
+	return len(conKey) == 0 || slices.Equal(conKey, indKey[:nKeyAtts])
 }
 
 // loadStatisticsFromHeap restores planner statistics for EVERY database:

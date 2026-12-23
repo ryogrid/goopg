@@ -19,11 +19,13 @@ package executor
 //   - Table constraints stay registry-only until B3.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -554,6 +556,47 @@ func stampUniqueConstraintRows(ctx *Context, dbOid, relOID uint32, xmax storage.
 	})
 }
 
+// stampPrimaryKeyConstraintRow is stampUniqueConstraintRows for the row
+// PostgreSQL wrote for the primary key, and returns that row.
+func stampPrimaryKeyConstraintRow(ctx *Context, dbOid, relOID uint32, xmax storage.TransactionID) Row {
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: pgConstraintRelOID, Fork: storage.MainFork}
+	cols := PGConstraintColumnsPG18()
+	var old Row
+	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
+		natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
+		decoded := make(Row, len(cols))
+		if err := DecodeRowIntoMctxPGTuple(decoded, cols, bytes.Clone(ht.Data), bytes.Clone(ht.Bitmap), natts, nil); err != nil ||
+			decoded[3].StringValue() != "p" || uint32(decoded[8].Int) != relOID {
+			return false
+		}
+		old = decoded
+		return true
+	})
+	return old
+}
+
+// rewritePrimaryKeyRow writes back what stampPrimaryKeyConstraintRow returned,
+// with today's column numbers. The row of a key that is gone stays deleted.
+func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) error {
+	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		if idx.OID != uint32(row[10].Int) {
+			continue
+		}
+		keys := make([]int16, len(idx.Columns))
+		for i, c := range idx.Columns {
+			keys[i] = int16(tableColumnIndex(tbl, c) + 1)
+		}
+		conkey, err := int2ArrayDatum(keys)
+		if err != nil {
+			return err
+		}
+		row[1], row[20] = NewStringDatum(idx.Name), conkey
+		_, err = writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), row)
+		return err
+	}
+	return nil
+}
+
 // writeNotNullConstraintRow journals one named NOT NULL constraint as a
 // pg_constraint heap INSERT into the TABLE's database (same per-DB routing as
 // writeCheckConstraintRow, M0143-0003d).
@@ -589,7 +632,18 @@ func stampNotNullConstraintRows(ctx *Context, dbOid, relOID uint32, xmax storage
 // pgConstraintTableRel — same per-DB routing writeForeignKeyConstraintRow
 // uses, R126's precedent, M0143-0003b).
 func writeCheckConstraintRow(ctx *Context, tbl *catalog.Table, nc catalog.NamedCheckConstraint) error {
-	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), buildPGConstraintRowForTableCheck(tbl, nc))
+	row := buildPGConstraintRowForTableCheck(tbl, nc)
+	if tree := storedCheck(ctx.Catalog, tbl, nc); tree != "" {
+		row[27] = NewStringDatum(tree)
+		if keys := nodes.VarColumns(tree); len(keys) > 0 {
+			conkey, err := int2ArrayDatum(keys)
+			if err != nil {
+				return err
+			}
+			row[20] = conkey
+		}
+	}
+	_, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), row)
 	return err
 }
 
@@ -639,7 +693,10 @@ func resolveFKCatalogKeys(ctx *Context, tbl *catalog.Table, fk catalog.ForeignKe
 	// another schema, while the view still displayed it: the exact bug this
 	// round exists to fix, reproduced one schema over.
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	refTbl := im.LookupTableByNameAnySchema(fk.RefTable, dbOid)
+	refTbl := im.ReferencedTable(&fk, dbOid)
+	if refTbl == nil {
+		refTbl = im.LookupTableByNameAnySchema(fk.RefTable, dbOid)
+	}
 	if refTbl == nil {
 		return 0, nil, nil, nil, false
 	}

@@ -7,7 +7,7 @@ package postgresfdw
 import (
 	"slices"
 
-	"github.com/goopg/goopg/internal/contrib/postgresfdw/rexpr"
+	"github.com/goopg/goopg/internal/rexpr"
 )
 
 // Catalog classes of objects an expression can refer to (pg_*_d.h).

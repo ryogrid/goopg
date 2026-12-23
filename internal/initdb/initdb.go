@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -271,13 +272,14 @@ func readGoopgFeatures(dataDir string) map[string]bool {
 	return out
 }
 
-// addGoopgFeature records capability name in dataDir's marker file, creating
+// addGoopgFeature records capability names in dataDir's marker file, creating
 // the file for a cluster older than it. The rewrite is atomic (temp + fsync +
 // rename): a torn marker must read as "capability absent", the conservative
 // side for every capability. M0146-0063.
-func addGoopgFeature(dataDir, name string) error {
+func addGoopgFeature(dataDir string, names ...string) error {
 	have := readGoopgFeatures(dataDir)
-	if have[name] {
+	names = slices.DeleteFunc(names, func(n string) bool { return have[n] })
+	if len(names) == 0 {
 		return nil
 	}
 	path := filepath.Join(dataDir, goopgFeaturesFile)
@@ -288,7 +290,7 @@ func addGoopgFeature(dataDir, name string) error {
 	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
 		raw = append(raw, '\n')
 	}
-	raw = append(raw, []byte(name+"\n")...)
+	raw = append(raw, []byte(strings.Join(names, "\n")+"\n")...)
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err

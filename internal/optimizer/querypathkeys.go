@@ -251,7 +251,7 @@ func adjustGroupPathkeysForGroupAgg(s *parser.SelectStmt, ctx *resolveContext, g
 			return group
 		}
 	}
-	calls, err := collectAggregateCalls(s, ctx.cat)
+	calls, _, err := ownAggCalls(s, ctx, ctx.cat)
 	if err != nil {
 		return group
 	}

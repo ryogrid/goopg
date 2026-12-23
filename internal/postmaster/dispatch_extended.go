@@ -51,14 +51,16 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	declared := boundParamTypes(params)
 	cacheFP := extendedPlanFingerprint(sess, declared)
 	var node optimizer.Node
+	var rels []optimizer.PlanRelation // of a cached plan
+	lockEpoch := executor.ExclusiveLockEpoch()
 	var stmt parser.Stmt // nil on a cache hit
 	isMove := false
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
 	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-		if cached, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
-			node = cached
+		if cached, r, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
+			node, rels = cached, r
 		}
 	}
 	if node == nil {
@@ -194,7 +196,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		} else if s.pc != nil && planCacheIsCacheable(node) && !isCurrentOfDML(stmt) {
-			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node)
+			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
 		}
 	}
 
@@ -205,16 +207,16 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// Begin/EndLocalTransaction hooks and the pending type-DDL queues.
 	txNode, isTxVerb := node.(*optimizer.Transaction)
 
-	if !isTxVerb && node != nil {
-		// P6: wrap AFTER the plan-cache read/write above, so the cache holds the
-		// SERIAL plan and the Gather is chosen per statement from this session's
-		// GUCs. See applyParallelPostPass in dispatch.go for why the placement
-		// matters.
-		//
-		// Note this path reads the GUCs from `sess` directly rather than from an
-		// executor context: on the extended protocol, planning happens ~40 lines
-		// before ectx exists.
-		node = optimizer.MaybeAddGather(node, optimizer.ParallelSettings{
+	// P6: wrap AFTER the plan-cache read/write above, so the cache holds the
+	// SERIAL plan and the Gather is chosen per statement from this session's
+	// GUCs. See applyParallelPostPass in dispatch.go for why the placement
+	// matters.
+	//
+	// Note this path reads the GUCs from `sess` directly rather than from an
+	// executor context: on the extended protocol, planning happens ~40 lines
+	// before ectx exists.
+	addGather := func(node optimizer.Node) optimizer.Node {
+		return optimizer.MaybeAddGather(node, optimizer.ParallelSettings{
 			MaxWorkersPerGather: sessionMaxParallelWorkersPerGather(sess),
 			MinTableScanBlocks:  sessionMinParallelTableScanSize(sess),
 			LeaderParticipates:  sessionParallelLeaderParticipation(sess),
@@ -224,6 +226,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			BlocksForTable: parallelBlocksForTableFrom(s.cfg.Pool, s.cfg.Catalog),
 			BlocksForIndex: parallelBlocksForIndexFrom(s.cfg.Catalog),
 		})
+	}
+	if !isTxVerb && node != nil {
+		node = addGather(node)
 	}
 
 	// An RR/SSI transaction pins its snapshot at its first snapshot-taking
@@ -279,6 +284,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		ectx.PLpgSQLCommitChain = own.chain
 	}
 	ectx.Snap = snap
+	own.wireStatementLocks(ectx, lockEpoch)
 	ectx.Checkpointer = s.cfg.Checkpointer
 	if s.cfg.WalSummarizer != nil {
 		ectx.WalSummarizerState = s.walSummarizerStatus
@@ -371,8 +377,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		if bs := connTx.Session(); bs != nil {
 			ectx.Session = bs
 			ectx.SetCmdCounter(bs.CmdCounter())
-			ectx.CommandCounterIncrement()
-			ectx.CmdID = ectx.GetCurrentCommandId(true)
+			ectx.SetComboCIDStore(bs.ComboCIDStore())
 		}
 		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
@@ -392,6 +397,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// what fires. M0132-S10.
 		ectx.Session = executor.NewAutocommitUndoSession()
 	}
+	ectx.CommandCounterIncrement()
+	ectx.CmdID = ectx.GetCurrentCommandId(true)
 	// Seed the statement session's ON COMMIT {DELETE ROWS|DROP} registrations
 	// from the connection's persisted list (sibling of dispatch.go's seeding)
 	// so an autocommit CREATE TEMP TABLE ... ON COMMIT ... registration made
@@ -536,6 +543,24 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}
+	}
+	node, err = executor.LockPlan(ectx, node, rels, s.snapshotRefresher(ectx), func() (optimizer.Node, error) {
+		if stmt == nil { // the plan came from the cache
+			stmts, _, err := parseWithMove(query)
+			if err != nil {
+				return nil, err
+			}
+			stmt = stmts[0]
+		}
+		cat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
+		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess))
+		if err != nil {
+			return nil, err
+		}
+		return addGather(n), nil
+	})
+	if err != nil {
+		return nil, newPlannerExtendedQueryError(err)
 	}
 	op, err := executor.Build(node)
 	if err != nil {

@@ -623,19 +623,6 @@ type lateralBindable interface {
 	BindLateralOuter(slot SlotView)
 }
 
-// coalesceUsingRow applies FULL JOIN USING coalescing: for each USING
-// column pair, copy the right-side value into the left-side position
-// so star-expansion sees the correct non-NULL value for unmatched right
-// rows. Modifies merged in place. M0097-0060.
-func (o *joinOp) coalesceUsingRow(merged Row) {
-	for k, lIdx := range o.plan.UsingLeftCols {
-		rIdx := o.plan.UsingRightCols[k]
-		if lIdx < len(merged) && rIdx < len(merged) {
-			merged[lIdx] = merged[rIdx]
-		}
-	}
-}
-
 // openLazyHashJoin builds a hash table from the build side and sets
 // up lazy output. The build side is consumed in a single pass — the
 // rows land in the hash table as they arrive (M0127-P0.2; see
@@ -2853,7 +2840,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 	}
 
 	// newGroup founds a group from its first input row.
-	newGroup := func(si int, set []int, allVals Row, slot TupleSlot) *groupRuntime {
+	newGroup := func(si int, set []int, allVals Row, slot TupleSlot) (*groupRuntime, error) {
 		// Evaluate passthrough (functionally-determined) columns from the first row.
 		var ptVals Row
 		if len(o.plan.Passthrough) > 0 {
@@ -2861,10 +2848,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 			for i, expr := range o.plan.Passthrough {
 				v, err := evalExprSlot(expr, slot, ctx)
 				if err != nil {
-					ptVals[i] = NullDatum
-				} else {
-					ptVals[i] = v
+					return nil, err
 				}
+				ptVals[i] = v
 			}
 		}
 		var gv Row
@@ -2884,7 +2870,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 		}
 		g := newGroupRuntime()
 		g.setIdx, g.groupValues, g.passthroughVals = si, gv, ptVals
-		return g
+		return g, nil
 	}
 
 	// M0122-0012 slice 24: the int64 group lane. A single grouping set over a
@@ -2970,7 +2956,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				if ik, ok := datumToInt64Key(allVals[set[0]]); ok {
 					gr = igroups.get(ik)
 					if gr == nil {
-						gr = newGroup(si, set, allVals, slot)
+						if gr, err = newGroup(si, set, allVals, slot); err != nil {
+							return err
+						}
 						igroups.put(ik, gr)
 						iorder = append(iorder, ik)
 						founded = append(founded, gr)
@@ -2989,7 +2977,9 @@ func (o *aggregateOp) Open(ctx *Context) error {
 				gr, ok = groups[string(o.gkBuf)]
 				if !ok {
 					key := string(o.gkBuf)
-					gr = newGroup(si, set, allVals, slot)
+					if gr, err = newGroup(si, set, allVals, slot); err != nil {
+						return err
+					}
 					groups[key] = gr
 					order = append(order, key)
 					founded = append(founded, gr)
@@ -3579,10 +3569,9 @@ func (o *aggregateOp) openSortedPartialEmit(ctx *Context) error {
 				for i, expr := range o.plan.Passthrough {
 					v, err := evalExprSlot(expr, slot, o.ctx)
 					if err != nil {
-						ptVals[i] = NullDatum
-					} else {
-						ptVals[i] = v
+						return err
 					}
+					ptVals[i] = v
 				}
 			}
 			var gv Row
@@ -4093,10 +4082,9 @@ func (o *aggregateOp) nextSorted() (TupleSlot, error) {
 				for i, expr := range o.plan.Passthrough {
 					v, err := evalExprSlot(expr, slot, o.ctx)
 					if err != nil {
-						ptVals[i] = NullDatum
-					} else {
-						ptVals[i] = v
+						return nil, err
 					}
+					ptVals[i] = v
 				}
 			}
 			// The group's values leave the scratch vector here, detached
@@ -4292,7 +4280,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 	// M0097-0007.
 	if call.Filter != nil {
 		fv, ferr := o.aggEvalList(o.aggFilterNodes, idx, call.Filter, slot)
-		if ferr != nil || fv.IsNull() || fv.Kind != KindBool || !fv.BoolValue() {
+		if ferr != nil {
+			return ferr
+		}
+		if fv.IsNull() || fv.Kind != KindBool || !fv.BoolValue() {
 			return nil // skip row — filter not satisfied
 		}
 	}
@@ -4405,13 +4396,19 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			return nil
 		}
 		if call.Arg2 != nil {
-			a2, _ := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
+			a2, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
+			if err != nil {
+				return err
+			}
 			if a2.IsNull() {
 				return nil
 			}
 		}
 		for ei, ea := range call.ExtraArgs {
-			eav, _ := o.aggEvalList2(o.aggExtraNodes, idx, ei, ea, slot)
+			eav, err := o.aggEvalList2(o.aggExtraNodes, idx, ei, ea, slot)
+			if err != nil {
+				return err
+			}
 			if eav.IsNull() {
 				return nil
 			}
@@ -4690,7 +4687,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			raw := string(arg.BytesValue())
 			delimRaw := ""
 			if call.Arg2 != nil {
-				dv, _ := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
+				dv, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
+				if err != nil {
+					return err
+				}
 				if !dv.IsNull() {
 					if b, ok := byteaOperand(dv); ok {
 						delimRaw = string(b)
@@ -4701,7 +4701,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if len(call.OrderBy) > 0 {
 				st.strElems = append(st.strElems, raw)
 				st.strDelims = append(st.strDelims, delimRaw)
-				st.strElemKeys = append(st.strElemKeys, o.evalAggOrderByKeys(call.OrderBy, idx, slot))
+				keys, err := o.evalAggOrderByKeys(call.OrderBy, idx, slot)
+				if err != nil {
+					return err
+				}
+				st.strElemKeys = append(st.strElemKeys, keys)
 				st.hasValue = true
 				break
 			}
@@ -4719,7 +4723,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		if call.Arg2 != nil {
 			dv, derr := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
 			if derr != nil {
-				break
+				return derr
 			}
 			if !dv.IsNull() {
 				delim = formatDatumDateStyle(dv, o.ctx)
@@ -4731,7 +4735,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		if len(call.OrderBy) > 0 {
 			st.strElems = append(st.strElems, sv)
 			st.strDelims = append(st.strDelims, delim)
-			st.strElemKeys = append(st.strElemKeys, o.evalAggOrderByKeys(call.OrderBy, idx, slot))
+			keys, err := o.evalAggOrderByKeys(call.OrderBy, idx, slot)
+			if err != nil {
+				return err
+			}
+			st.strElemKeys = append(st.strElemKeys, keys)
 			st.hasValue = true
 			break
 		}
@@ -4786,7 +4794,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		// E-06: compiled per-key eval (error→NULL preserved verbatim;
 		// materialization inside the helper, as before).
 		if len(call.OrderBy) > 0 {
-			st.arrayElemKeys = append(st.arrayElemKeys, o.evalAggOrderByKeys(call.OrderBy, idx, slot))
+			keys, err := o.evalAggOrderByKeys(call.OrderBy, idx, slot)
+			if err != nil {
+				return err
+			}
+			st.arrayElemKeys = append(st.arrayElemKeys, keys)
 		}
 		st.hasValue = true
 	case "any_value":
@@ -5013,7 +5025,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				break
 			}
 			arg2, a2err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
-			if a2err != nil || arg2.IsNull() {
+			if a2err != nil {
+				return a2err
+			}
+			if arg2.IsNull() {
 				break // skip row if either arg is NULL
 			}
 			y := aggDatumToFloat64(arg)
@@ -5041,23 +5056,20 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 
 // evalAggOrderByKeys evaluates an aggregate call's own ORDER BY expressions
 // against the current input row and materialises them, so finishAgg can sort
-// the accumulated pieces later. A key that fails to evaluate becomes NULL
-// rather than aborting the aggregate — the pre-existing array_agg behaviour
-// this was factored out of. E-06: per-key compiled eval via aggEvalList2
-// (error swallowed to NULL exactly as before).
-func (o *aggregateOp) evalAggOrderByKeys(orderBy []optimizer.SortKey, idx int, slot TupleSlot) []Datum {
+// the accumulated pieces later. E-06: per-key compiled eval via aggEvalList2.
+func (o *aggregateOp) evalAggOrderByKeys(orderBy []optimizer.SortKey, idx int, slot TupleSlot) ([]Datum, error) {
 	if len(orderBy) == 0 {
-		return nil
+		return nil, nil
 	}
 	keys := make([]Datum, 0, len(orderBy))
 	for ki, sk := range orderBy {
 		kv, err := o.aggEvalList2(o.aggOrderNodes, idx, ki, sk.Expr, slot)
 		if err != nil {
-			kv = NullDatum
+			return nil, err
 		}
 		keys = append(keys, o.retain(kv))
 	}
-	return keys
+	return keys, nil
 }
 
 // aggOrderBySortedIdx returns the permutation that puts the accumulated
@@ -6336,6 +6348,8 @@ func datumKey(d Datum) string {
 		return canonicalNumericKey(d.NumericMantissaValue(), int(d.Scale))
 	case KindString:
 		return "s:" + d.StringValue()
+	case KindEnum: // as the label, which a row that no scan read has
+		return "s:" + string(d.Buf)
 	case KindBytes:
 		return "x:" + string(d.BytesValue())
 	case KindTime:

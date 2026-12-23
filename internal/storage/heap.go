@@ -325,7 +325,7 @@ func (h *HeapTupleHeader) GetRawCommandId() CommandId {
 // The storage package cannot import internal/multixact (multixact imports
 // storage, so the dependency would cycle); instead the process owner wires this
 // callback from the process-shared multixact.Store at startup (cmd/goopg/main.go),
-// mirroring how mvcc.TupleVisible / executor.isConcurrentlyUpdated take the Store
+// mirroring how mvcc.TupleVisible / executor.heapTupleUpdateStatus take the Store
 // directly. The three return values mirror Store.Members + GetUpdateXid:
 //
 //   - resolved == false: the MultiXactId was not found in the member store, or
@@ -1528,11 +1528,11 @@ func PageSetHeapTupleXmax(p Page, slot uint16, xmax TransactionID) error {
 	// since-superseded SELECT FOR UPDATE. No-op when no bits
 	// were set (the pre-M0021 case).
 	infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
-	// Clear lock-only bits AND HeapXmaxInvalid so isConcurrentlyUpdated
+	// Clear lock-only bits AND HeapXmaxInvalid so heapTupleUpdateStatus
 	// sees a real delete/update stamp. HeapXmaxInvalid is set by PG
 	// physical-format inserts (writeHeapRowReturningPG) to signal "xmax is
 	// not a deleter" on fresh rows. Failing to clear it here causes
-	// isConcurrentlyUpdated to return false for any tuple written via that
+	// heapTupleUpdateStatus to return false for any tuple written via that
 	// path, silently skipping the EPQ wait loop on concurrent
 	// DELETE/UPDATE. Mirrors PG's heap_update / heap_delete which clear
 	// HEAP_XMAX_INVALID before re-stamping xmax.
@@ -1752,7 +1752,7 @@ func PageSetHeapTupleMovedPartition(p Page, slot uint16, xmax TransactionID) err
 	infomask := binary.LittleEndian.Uint16(p[off+20 : off+22])
 	// Also clear HeapXmaxInvalid — canonical-WAL inserts set it to mark
 	// "xmax is not a deleter"; a moved-partition stamp IS a real xmax and
-	// must clear the flag so isConcurrentlyUpdated detects the concurrent
+	// must clear the flag so heapTupleUpdateStatus detects the concurrent
 	// update. Mirrors PageSetHeapTupleXmax and PG's heap_update behaviour.
 	infomask &^= HeapXmaxLockOnly | HeapXmaxLockMask | HeapXmaxInvalid | HeapXmaxIsMulti
 	binary.LittleEndian.PutUint16(p[off+20:off+22], infomask)

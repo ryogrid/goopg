@@ -3536,7 +3536,7 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 	if err != nil {
 		return err
 	}
-	if notFound, err := redoInsertBlockNotFound(mgr, block, xlog.Header.Info&xlogHeapInit != 0); err != nil {
+	if notFound, err := redoInsertBlockNotFound(mgr, block, xlog.Header.Info&xlogHeapInit != 0, offnum); err != nil {
 		return fmt.Errorf("wal: xlog heap-insert: %w", err)
 	} else if notFound {
 		return nil
@@ -3575,10 +3575,14 @@ func replayDecodedXLogHeapInsert(mgr *storage.Manager, r Record, xlog *XLogDecod
 // before it stopped (recovery 040, M0149-0072f). As for the existing-page
 // skip, goopg records no invalid-page entry (ledger).
 //
-// heap update keeps the extending read: goopg's update emitter
-// (EncodeHeapUpdatePGVis) never sets XLOG_HEAP_INIT_PAGE, so a goopg
-// primary's update onto a new page would otherwise be lost (ledger).
-func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool) (bool, error) {
+// goopg's update emitter (EncodeHeapUpdatePGVis) never sets
+// XLOG_HEAP_INIT_PAGE, so heap update asks only for a tuple that cannot be the
+// first of a new page.
+//
+// offnum is the first line pointer the record fills. An all-zero page is not
+// found either (XLogReadBufferExtended), but goopg can have put a first tuple
+// there without the flag.
+func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool, offnum uint16) (bool, error) {
 	if init || block.WillInit {
 		return false, nil
 	}
@@ -3586,7 +3590,22 @@ func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool
 	if err != nil {
 		return false, err
 	}
-	return block.Block >= nblocks, nil
+	if block.Block >= nblocks {
+		return true, nil
+	}
+	if offnum <= 1 {
+		return false, nil
+	}
+	page := make(storage.Page, storage.BlockSize)
+	if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
+		return false, err
+	}
+	if storage.IsNew(page) {
+		return true, nil
+	}
+	// An earlier goopg made an empty page here and gave up recovery then.
+	count, err := storage.PageLinePointerCount(page)
+	return err == nil && count == 0 && storage.MustHeader(page).LSN() == 0, err
 }
 
 // redoHeapPageForBlock acquires the heap page a PG-format redo routine is about
@@ -3621,13 +3640,18 @@ func redoHeapPageForBlock(mgr *storage.Manager, block XLogBlockRef, endLSN stora
 	}
 	page := make(storage.Page, storage.BlockSize)
 	if block.Block < nblocks {
-		if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
-			return nil, false, err
+		// A page to be initialised is not read, it can be torn (see
+		// restoreDecodedXLogBlockImage).
+		init := forceInit || block.WillInit
+		if !init {
+			if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
+				return nil, false, err
+			}
+			if !storage.IsNew(page) && storage.MustHeader(page).LSN() >= endLSN {
+				return nil, true, nil
+			}
 		}
-		if !storage.IsNew(page) && storage.MustHeader(page).LSN() >= endLSN {
-			return nil, true, nil
-		}
-		if forceInit || block.WillInit || storage.IsNew(page) {
+		if init || storage.IsNew(page) {
 			if err := storage.InitPage(page); err != nil {
 				return nil, false, err
 			}
@@ -3760,7 +3784,7 @@ func replayDecodedXLogHeapMultiInsert(mgr *storage.Manager, r Record, xlog *XLog
 	if err != nil {
 		return err
 	}
-	if notFound, err := redoInsertBlockNotFound(mgr, block, isInit); err != nil {
+	if notFound, err := redoInsertBlockNotFound(mgr, block, isInit, offsets[0]); err != nil {
 		return fmt.Errorf("wal: xlog heap-multi-insert: %w", err)
 	} else if notFound {
 		return nil
@@ -3881,26 +3905,20 @@ func xlogBlockRefByID(xlog *XLogDecodedRecord, id byte) (XLogBlockRef, bool) {
 	return XLogBlockRef{}, false
 }
 
+// restoreDecodedXLogBlockImage writes a full-page image over whatever the block
+// holds, as XLogReadBufferForRedoExtended does (RBM_ZERO_AND_LOCK). The page on
+// disk must not be read: a crash in the middle of its write leaves it torn, so
+// its checksum fails and its LSN can already be the new one. Later records of
+// the page are replayed on top of the image.
 func restoreDecodedXLogBlockImage(mgr *storage.Manager, block XLogBlockRef, lsn storage.LSN) error {
 	if len(block.Image) != storage.BlockSize {
 		return fmt.Errorf("wal: xlog block image is %d bytes, want %d", len(block.Image), storage.BlockSize)
 	}
-	nblocks, err := mgr.NBlocks(block.Rel)
-	if err != nil {
-		return err
-	}
-	if block.Block < nblocks {
-		existing := make(storage.Page, storage.BlockSize)
-		if err := mgr.ReadBlock(block.Rel, block.Block, existing); err != nil {
-			return err
-		}
-		if !storage.IsNew(existing) && storage.MustHeader(existing).LSN() >= lsn {
-			return nil
-		}
-	}
 	page := make(storage.Page, storage.BlockSize)
 	copy(page, block.Image)
-	storage.MustHeader(page).SetLSN(lsn)
+	if !storage.IsNew(page) {
+		storage.MustHeader(page).SetLSN(lsn)
+	}
 	return writeBlockOrExtend(mgr, block.Rel, block.Block, page)
 }
 
@@ -4456,8 +4474,8 @@ func replayHeapVisible(mgr *storage.Manager, r Record) error {
 	}
 }
 
-// zeroUnverifiableVMPage is RBM_ZERO_ON_ERROR for a visibility-map page in
-// replayHeapVisible: a vm page that fails checksum verification is replaced by
+// zeroUnverifiableVMPage is RBM_ZERO_ON_ERROR for a visibility-map page: a vm
+// page that fails checksum verification is replaced by
 // an initialised (all-clear) one rather than failing recovery, as upstream's
 // redo reads the vm buffer (heap_xlog_visible). Clearing is the safe
 // direction: a cleared bit only costs a heap fetch. It covers a fork an older
@@ -4588,6 +4606,9 @@ func redoClearVMBitsForHeapBlock(mgr *storage.Manager, heapRel storage.RelFileNo
 	}
 	if vmBlk >= nblocks {
 		return nil
+	}
+	if err := zeroUnverifiableVMPage(mgr, vmRel, vmBlk); err != nil {
+		return err
 	}
 	page := make(storage.Page, storage.BlockSize)
 	if err := mgr.ReadBlock(vmRel, vmBlk, page); err != nil {
@@ -4773,11 +4794,22 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 	// references a page past the last flushed one, and an UPDATE that moves a
 	// row to a freshly extended page arrives with INIT_PAGE set and nothing on
 	// disk to read.
-	page, skip, err := redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), xlog.Header.Info&xlogHeapInit != 0)
-	if err != nil {
-		return err
-	}
 	samePage := oldBlock.Block == block.Block
+	init := xlog.Header.Info&xlogHeapInit != 0
+	var page storage.Page
+	skip := false
+	if samePage || newOffnum > 1 {
+		// Not a new page: if it is missing, the relation was dropped or
+		// truncated later.
+		if skip, err = redoInsertBlockNotFound(mgr, block, init, max(newOffnum, 2)); err != nil {
+			return fmt.Errorf("wal: xlog heap-update: %w", err)
+		}
+	}
+	if !skip {
+		if page, skip, err = redoHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN), init); err != nil {
+			return err
+		}
+	}
 	// M0131-S21h: old_infobits_set is the only place a record says the OLD
 	// version's xmax is a MultiXactId (an UPDATE of a row a concurrent xact
 	// holds FOR KEY SHARE). It used to be discarded, so such a stamp replayed
@@ -5565,22 +5597,10 @@ func replayDecodedXLogBtreeVacuum(mgr *storage.Manager, r Record, xlog *XLogDeco
 // replayInitedXLogBlock applies `apply` to a WILL_INIT block: the prior page
 // contents are irrelevant (apply rebuilds the page from scratch), so the block
 // need not exist yet — it is extended when the record is the first thing to
-// touch it. When it does exist and already carries an LSN at or past the
-// record's, the mutation is skipped as already applied.
+// touch it. A page that exists is not read, it can be torn (see
+// restoreDecodedXLogBlockImage).
 func replayInitedXLogBlock(mgr *storage.Manager, block XLogBlockRef, endLSN storage.LSN, apply func(storage.Page) error) error {
 	page := make(storage.Page, storage.BlockSize)
-	nblocks, err := mgr.NBlocks(block.Rel)
-	if err != nil {
-		return err
-	}
-	if block.Block < nblocks {
-		if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
-			return err
-		}
-		if !storage.IsNew(page) && storage.MustHeader(page).LSN() >= endLSN {
-			return nil // already applied
-		}
-	}
 	if err := apply(page); err != nil {
 		return err
 	}

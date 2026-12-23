@@ -328,7 +328,7 @@ func indexByNameOnTable(ctx *Context, tbl *catalog.Table, name string) *catalog.
 // duplicate as still live. A tuple with no HOT successor (isChainTailCTID) or
 // no successor at all IS the tail. Reuses isChainTailCTID for the "no
 // successor" test and maxCTIDChainWalk as the loop bound, and mirrors
-// epqFollowChainFull's per-hop traversal shape (Pin/RLock/copy/RUnlock/Unpin,
+// rowTarget.settle's per-hop traversal shape (Pin/RLock/copy/RUnlock/Unpin,
 // one page pinned at a time) — but WITHOUT its predicate/snapshot evaluation,
 // since this recheck needs only isLiveForUniqueCheck on the resolved tuple's
 // Xmin/Xmax, not full MVCC visibility. Defensive: bounded by maxCTIDChainWalk,

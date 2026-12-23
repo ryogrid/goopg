@@ -395,42 +395,15 @@ func surfaceRecheckMarks(root Node) bool {
 
 // rebaseLateralRefs moves the references of a lateral join's right side to the
 // columns of its left side, whose positions changed as remap says.
-func rebaseLateralRefs(right Node, remap []int) {
-	seen := map[*OuterColumnRef]bool{}
-	var walk func(n Node, depth int)
-	walk = func(n Node, depth int) {
-		visit := func(e Expr) {
-			walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(x Expr) bool {
-				if o, ok := x.(*OuterColumnRef); ok && o.Level == depth && !seen[o] && o.Index >= 0 && o.Index < len(remap) {
-					o.Index = remap[o.Index]
-					seen[o] = true
-				}
-				for _, p := range ExprSubplans(x) {
-					walk(p, depth+1)
-				}
-				return true
-			}})
+func rebaseLateralRefs(right Node, remap []int) (Node, bool) {
+	r := newPlanRewriter(func(e Expr, depth int) (Expr, bool) {
+		o, ok := e.(*OuterColumnRef)
+		if !ok || o.Level != depth+1 || o.Index < 0 || o.Index >= len(remap) || remap[o.Index] == o.Index {
+			return e, false
 		}
-		hook := func(n Node) (bool, bool) {
-			j, ok := n.(*Join)
-			if !ok || !j.Lateral {
-				return false, true
-			}
-			for _, e := range []Expr{j.Predicate, j.LeftKey, j.RightKey} {
-				if e != nil {
-					visit(e)
-				}
-			}
-			walk(j.Left, depth)
-			walk(j.Right, depth+1)
-			return true, true
-		}
-		if !lowerTraverseNodeHooked(n, func(e Expr) (Expr, bool, bool) {
-			visit(e)
-			return e, true, true
-		}, hook) {
-			walkPlanExprs(n, visit) // a kind of node that walk does not know
-		}
-	}
-	walk(right, 1)
+		o.Index = remap[o.Index]
+		return o, true
+	})
+	right = r.node(right, 0)
+	return right, !r.failed
 }

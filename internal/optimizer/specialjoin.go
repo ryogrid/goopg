@@ -834,3 +834,21 @@ func (jl joinlist) collectSpecialJoinInfos(dst []*SpecialJoinInfo) []*SpecialJoi
 	}
 	return dst
 }
+
+// readsNullableSide reports whether the clauses of semi read the nullable side
+// of an outer join below it.
+func readsNullableSide(semi *SpecialJoinInfo, infos []*SpecialJoinInfo) bool {
+	for _, sj := range infos {
+		switch sj.Jointype {
+		case parser.JoinLeft:
+			if relsOverlap(sj.SynRighthand, semi.MinLefthand) {
+				return true
+			}
+		case parser.JoinFull:
+			if relsOverlap(sj.SynLefthand|sj.SynRighthand, semi.MinLefthand) {
+				return true
+			}
+		}
+	}
+	return false
+}
