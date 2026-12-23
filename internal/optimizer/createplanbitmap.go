@@ -37,7 +37,7 @@ func createBitmapHeapScanPlan(p *Path) (Node, error) {
 	if k := p.Children[0].Kind; k == PathBitmapOr || (k == PathBitmapAnd && bitmapTreeExact(p.Children[0])) {
 		bitmapQual, drop := bitmapOrRecheck(p.Children[0], p.Rel.baseLeaf)
 		bhs := &BitmapHeapScan{
-			pos: id.pos, Table: id.table, Alias: id.alias, RTID: id.rtid,
+			pos: id.pos, Table: id.table, Alias: id.alias, RTID: id.rtid, LockParentOID: id.lockParentOID,
 			BitmapQual: bitmapQual, Outer: outer, schema: id.schema,
 			PrivilegeCheckRole: id.privilegeCheckRole, PrivilegeCheckRoleSet: id.privilegeCheckRoleSet,
 		}
@@ -98,10 +98,11 @@ func createBitmapHeapScanPlan(p *Path) (Node, error) {
 	}
 
 	bhs := &BitmapHeapScan{
-		pos:   id.pos,
-		Table: id.table,
-		Alias: id.alias,
-		RTID:  id.rtid,
+		pos:           id.pos,
+		Table:         id.table,
+		Alias:         id.alias,
+		RTID:          id.rtid,
+		LockParentOID: id.lockParentOID,
 		// BitmapQual: the original index qual + partial-index predicates,
 		// re-evaluated on lossy pages or when the index AM requires recheck.
 		BitmapQual:            bitmapQual,

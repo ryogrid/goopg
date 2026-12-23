@@ -70,6 +70,10 @@ type Manager struct {
 
 	xidgen    XidGen
 	procArray ProcArray
+	// See procarray_read.go. lastXmin is the highest xmin of a snapshot.
+	xidMu    sync.Mutex
+	ended    endedXIDs
+	lastXmin atomic.Uint64
 
 	// twoPhase is the prepared-transaction registry (twophase_registry.go).
 	twoPhase twoPhaseRegistry
@@ -335,19 +339,7 @@ func (m *Manager) ReplicationHorizons() (xmin, catalogXmin storage.TransactionID
 
 // oldestDataXmin is OldestXmin without the logical-slot catalog_xmin floor.
 func (m *Manager) oldestDataXmin() storage.TransactionID {
-	result := storage.TransactionID(m.xidgen.Peek())
-	for i := range m.procArray.slots {
-		s := &m.procArray.slots[i]
-		if s.inTxn.Load() == 0 {
-			continue
-		}
-		if xid := s.xid.Load(); xid != 0 && storage.TransactionID(xid) < result {
-			result = storage.TransactionID(xid)
-		}
-		if xmin := s.xmin.Load(); xmin != ^uint64(0) && storage.TransactionID(xmin) < result {
-			result = storage.TransactionID(xmin)
-		}
-	}
+	result := m.oldestProcXmin(true)
 	if src := m.slotXminSource.Load(); src != nil {
 		if sx := (*src)(); sx != 0 && storage.TransactionID(sx) < result {
 			result = storage.TransactionID(sx)
@@ -362,17 +354,7 @@ func (m *Manager) oldestDataXmin() storage.TransactionID {
 // count. A logical slot's catalog_xmin starts and advances from it
 // (CreateInitDecodingContext, LogicalIncreaseXminForSlot). M0149-0036.
 func (m *Manager) OldestRunningXid() storage.TransactionID {
-	result := storage.TransactionID(m.xidgen.Peek())
-	for i := range m.procArray.slots {
-		s := &m.procArray.slots[i]
-		if s.inTxn.Load() == 0 {
-			continue
-		}
-		if xid := s.xid.Load(); xid != 0 && storage.TransactionID(xid) < result {
-			result = storage.TransactionID(xid)
-		}
-	}
-	return result
+	return m.oldestProcXmin(false)
 }
 
 // xidWarnAge is how many XIDs before uint32 overflow to emit a warning.
@@ -421,11 +403,18 @@ func (m *Manager) Begin(iso IsolationLevel, procNums ...int32) (Transaction, err
 		// for detached prepared transactions (DetachToDedicatedSlot). M0118-0009.
 		sz := min(ConnSlotCount, len(m.procArray.slots))
 		for i := 1; i < sz; i++ {
-			if m.procArray.slots[i].inTxn.CompareAndSwap(0, 1) {
+			// The slot of a connection is not free between its transactions:
+			// both would begin and end in it, each ending the other's.
+			slot := &m.procArray.slots[i]
+			if !slot.connHeld.CompareAndSwap(slotFree, slotOfTxn) {
+				continue
+			}
+			if slot.inTxn.CompareAndSwap(0, 1) {
 				procNum = int32(i)
 				found = true
 				break
 			}
+			slot.connHeld.Store(slotFree)
 		}
 		if !found {
 			return Transaction{}, fmt.Errorf("mvcc: no free process slots for internal transaction")
@@ -477,6 +466,16 @@ func (m *Manager) Begin(iso IsolationLevel, procNums ...int32) (Transaction, err
 	return Transaction{Handle: handle, XID: storage.InvalidTransactionID, Isolation: iso}, nil
 }
 
+// AssignedXID is the XID that tx has got since the caller copied it, or
+// InvalidTransactionID.
+func (m *Manager) AssignedXID(tx Transaction) storage.TransactionID {
+	procNum := int32(tx.Handle) - 1
+	if procNum < 0 || int(procNum) >= len(m.procArray.slots) || m.procArray.slots[procNum].inTxn.Load() == 0 {
+		return storage.InvalidTransactionID
+	}
+	return storage.TransactionID(m.procArray.slots[procNum].xid.Load())
+}
+
 // AssignXID lazily allocates a real XID for tx (M0093, PG-parity).
 // Idempotent: returns the existing XID on subsequent calls.
 //
@@ -500,7 +499,7 @@ func (m *Manager) AssignXID(tx Transaction) (storage.TransactionID, error) {
 		return storage.TransactionID(existing), nil
 	}
 
-	newXID := m.xidgen.Allocate()
+	newXID := m.assignXID(s)
 	if newXID == ^storage.TransactionID(0) {
 		return 0, ErrXIDWraparound
 	}
@@ -512,9 +511,9 @@ func (m *Manager) AssignXID(tx Transaction) (storage.TransactionID, error) {
 			^storage.TransactionID(0)-newXID)
 	}
 	if err := m.extendSubtrans(newXID); err != nil {
+		m.ended.end(s, newXID)
 		return 0, err
 	}
-	s.xid.Store(uint64(newXID))
 
 	// M0104-0002: stamp the new top-level XID onto the SSI
 	// bookkeeping object so future slices that key conflict
@@ -599,19 +598,7 @@ func (m *Manager) SnapshotFor(tx Transaction) (Snapshot, error) {
 
 	switch tx.Isolation {
 	case IsolationReadCommitted:
-		snap := m.captureSnapshot()
-		// Update slot xmin to track the lowest seen Xmin for OldestXmin.
-		for {
-			cur := s.xmin.Load()
-			want := uint64(snap.Xmin)
-			if want >= cur {
-				break
-			}
-			if s.xmin.CompareAndSwap(cur, want) {
-				break
-			}
-		}
-		return snap, nil
+		return m.captureSnapshotFor(s), nil
 
 	case IsolationRepeatableRead, IsolationSerializable:
 		// SERIALIZABLE shares snapshot acquisition with RR pending the
@@ -625,9 +612,8 @@ func (m *Manager) SnapshotFor(tx Transaction) (Snapshot, error) {
 				// M0118-0001 (read-only-anomaly-3).
 				m.waitForSafeSnapshot(tx.Handle)
 			}
-			snap := m.captureSnapshot()
+			snap := m.captureSnapshotFor(s)
 			s.firstSnap = &snap
-			s.xmin.Store(uint64(snap.Xmin))
 			// Mark the slot as holding a snapshot pinned for the whole txn: DETACH
 			// PARTITION CONCURRENTLY must wait for such a session to finish (its
 			// snapshot keeps seeing the partition attached). RC sessions never set
@@ -661,7 +647,7 @@ func (m *Manager) SnapshotFor(tx Transaction) (Snapshot, error) {
 // any run with ~5 conn/s churn, found by the C3-S5 soak's wait-event
 // sampler). Slot 0 stays reserved for explicit-procNum callers.
 func (m *Manager) AcquireConnSlot() (int32, error) {
-	sz := min(ConnSlotCount, len(m.procArray.slots))
+	sz := min(ConnSlotCount-reservedInternalSlots, len(m.procArray.slots))
 	// Round-robin from a rotating cursor rather than lowest-free: always
 	// reusing the just-freed slot puts a brand-new connection on a
 	// procNum whose previous owner's peripheral state (activity registry,
@@ -677,7 +663,7 @@ func (m *Manager) AcquireConnSlot() (int32, error) {
 		// rotation in [0, sz-1) for every cursor value
 		// (review/260831-2 TA-4).
 		i := 1 + int32(uint32(start+off)%uint32(sz-1))
-		if m.procArray.slots[i].connHeld.CompareAndSwap(0, 1) {
+		if m.procArray.slots[i].connHeld.CompareAndSwap(slotFree, slotOfConn) {
 			return i, nil
 		}
 	}
@@ -691,7 +677,7 @@ func (m *Manager) ReleaseConnSlot(procNum int32) {
 	if procNum <= 0 || int(procNum) >= len(m.procArray.slots) {
 		return
 	}
-	m.procArray.slots[procNum].connHeld.Store(0)
+	m.procArray.slots[procNum].connHeld.Store(slotFree)
 }
 
 // Commit marks tx committed and removes it from the active set.
@@ -791,7 +777,7 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	old.pinnedSnap.Store(false)
 	old.xmin.Store(^uint64(0))
 	old.snapshotXmin = ^uint32(0)
-	old.inTxn.Store(0)
+	old.release()
 	return Transaction{Handle: TxnHandle(newProc + 1), XID: storage.TransactionID(xid), Isolation: tx.Isolation}, nil
 }
 
@@ -805,7 +791,7 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 // first so the parent has a real XID before sub-XIDs are allocated under
 // it.
 func (m *Manager) AllocateSubXid(parentXid storage.TransactionID) (storage.TransactionID, error) {
-	subXid := m.xidgen.Allocate()
+	subXid := m.allocateSubXID()
 	if subXid == ^storage.TransactionID(0) {
 		return 0, ErrXIDWraparound
 	}
@@ -958,12 +944,14 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 		abortedSubs = m.SubxidsOf(xid, false)
 	}
 
-	// Clear the slot.
-	s.xid.Store(0)
+	// Clear the slot (ProcArrayEndTransaction).
+	if xid != storage.InvalidTransactionID {
+		m.ended.end(s, xid)
+	}
 	s.firstSnap = nil
 	s.pinnedSnap.Store(false)
 	s.xmin.Store(^uint64(0))
-	s.inTxn.Store(0)
+	s.release()
 	if xid != storage.InvalidTransactionID {
 		m.xactEndFinished.Add(1)
 	}
@@ -1589,18 +1577,10 @@ func (m *Manager) TakeRelcacheInvalPending() bool {
 // captureSnapshot builds a consistent snapshot with a lock-free walk of
 // the proc-array slots.
 func (m *Manager) captureSnapshot() Snapshot {
-	xmax := m.xidgen.Peek()
-	inProgress := make([]storage.TransactionID, 0, 16)
+	xmax, inProgress := m.runningXIDs()
 	xmin := xmax
-	for i := range m.procArray.slots {
-		xid := storage.TransactionID(m.procArray.slots[i].xid.Load())
-		if xid == 0 || xid >= xmax {
-			continue
-		}
-		inProgress = append(inProgress, xid)
-		if xid < xmin {
-			xmin = xid
-		}
+	for _, xid := range inProgress {
+		xmin = min(xmin, xid)
 	}
 	// A hot standby's snapshot holds the prepared transactions replay knows
 	// about as running (KnownAssignedXids, which keeps prepared xacts until
@@ -1687,12 +1667,11 @@ func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint
 			finished := m.xactEndFinished.Load()
 			started := m.xactEndStarted.Load()
 			if started == finished {
-				snap := m.captureSnapshot()
+				snap := m.captureSnapshotFor(s)
 				lsn := insertLSN()
 				if m.xactEndStarted.Load() == started {
 					m.fencePending.Add(-1)
 					s.firstSnap = &snap
-					s.xmin.Store(uint64(snap.Xmin))
 					s.pinnedSnap.Store(true)
 					return lsn, nil
 				}

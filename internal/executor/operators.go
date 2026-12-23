@@ -1004,7 +1004,7 @@ func (o *limitOp) Next() (TupleSlot, error) {
 			if err != nil {
 				return nil, err
 			}
-			o.tieKeyVals[i] = v
+			o.tieKeyVals[i] = ownComputedValue(v)
 		}
 	}
 	return slot, nil
@@ -1018,7 +1018,7 @@ func (o *limitOp) tiesRowMatches(row Row) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if !datumEquals(v, o.tieKeyVals[i]) {
+		if datumKey(v) != datumKey(o.tieKeyVals[i]) {
 			return false, nil
 		}
 	}

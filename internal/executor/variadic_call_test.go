@@ -1,12 +1,15 @@
 package executor
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestVariadicFunctionCallCollapsesArgs pins the VARIADIC call-site
 // argument-matching gap recorded in the 2026-07-15 deferral-ledger row
 // (M0119-0004 DU-002 VARIADIC-array signature fix follow-up): a function
 // declared with a trailing VARIADIC parameter must accept any number of
-// positional call-site arguments — zero, one, or many — collapsing them
+// positional call-site arguments — one or many — collapsing them
 // into a single array value, mirroring PostgreSQL's
 // parse_func.c/func_match_argtypes VARIADIC calling convention. Previously
 // resolveRoutineOverload required an exact ArgTypes/args count match, so
@@ -25,14 +28,12 @@ $$`); err != nil {
 	}
 
 	cases := []struct {
-		sql      string
-		wantNull bool
-		want     int64
+		sql  string
+		want int64
 	}{
-		{`SELECT variadic_count(1, 2, 3)`, false, 3},
-		{`SELECT variadic_count(5)`, false, 1},
-		{`SELECT variadic_count()`, true, 0},
-		{`SELECT variadic_count(1, 2, 3, 4, 5)`, false, 5},
+		{`SELECT variadic_count(1, 2, 3)`, 3},
+		{`SELECT variadic_count(5)`, 1},
+		{`SELECT variadic_count(1, 2, 3, 4, 5)`, 5},
 	}
 	for _, tc := range cases {
 		rows := runQuery(t, ctx, tc.sql)
@@ -40,15 +41,14 @@ $$`); err != nil {
 			t.Fatalf("%s: unexpected result shape %v", tc.sql, rows)
 		}
 		got := rows[0][0]
-		if tc.wantNull {
-			if !got.IsNull() {
-				t.Errorf("%s = %v, want NULL", tc.sql, got)
-			}
-			continue
-		}
 		if got.Int != tc.want {
 			t.Errorf("%s = %d, want %d", tc.sql, got.Int, tc.want)
 		}
+	}
+	// FuncnameGetCandidates wants an argument for the VARIADIC parameter.
+	_, err := runQueryErr(t, ctx, `SELECT variadic_count()`)
+	if err == nil || !strings.Contains(err.Error(), "function variadic_count() does not exist") {
+		t.Errorf("variadic_count(): %v", err)
 	}
 }
 

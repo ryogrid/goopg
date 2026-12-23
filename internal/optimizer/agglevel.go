@@ -45,6 +45,9 @@ type aggWalker struct {
 	call   func(e parser.Expr) error
 	column func(*parser.ColumnRef)
 	rel    func(parser.RangeVar)
+	// enterQuery is called for each subquery, bareStar for a `*` in a select list
+	// or a call.
+	enterQuery, bareStar func()
 }
 
 func isAggCall(e parser.Expr, cat catalog.Catalog) bool {
@@ -95,6 +98,8 @@ func (w *aggWalker) walk(v reflect.Value) error {
 		case *parser.StarExpr:
 			if w.column != nil && x.Table != "" {
 				w.column(&parser.ColumnRef{Schema: x.Schema, Table: x.Table, Column: "*"})
+			} else if w.bareStar != nil && x.Table == "" {
+				w.bareStar()
 			}
 			return nil
 		case *parser.SelectStmt:
@@ -170,6 +175,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 	if s == nil {
 		return nil
 	}
+	if w.enterQuery != nil {
+		w.enterQuery()
+	}
 	sc := &aggScope{stmt: s}
 	w.scopes = append(w.scopes, sc)
 	defer func() { w.scopes = w.scopes[:len(w.scopes)-1] }()
@@ -188,6 +196,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 		}
 		if rv.TableFunc != nil {
 			return w.in("functions in FROM", func() error { return w.walk(reflect.ValueOf(rv.TableFunc)) })
+		}
+		if err := w.walk(reflect.ValueOf(rv.TableSample)); err != nil {
+			return err
 		}
 		sc.hidden = !rv.Lateral
 		defer func() { sc.hidden = false }()
@@ -243,6 +254,9 @@ func (w *aggWalker) query(s *parser.SelectStmt) error {
 		}
 	}
 	if err := w.in("GROUP BY", func() error { return w.exprs(s.GroupBy) }); err != nil {
+		return err
+	}
+	if err := w.in("GROUP BY", func() error { return w.walk(reflect.ValueOf(s.GroupingSets)) }); err != nil {
 		return err
 	}
 	if err := w.exprs(s.DistinctOn); err != nil {
@@ -546,25 +560,29 @@ func checkAggLevels(stmt parser.Stmt, cat catalog.Catalog) error {
 		if s.OnConflict != nil {
 			set, where = s.OnConflict.UpdateSet, s.OnConflict.UpdateWhere
 		}
-		return w.change([]parser.RangeVar{s.Target}, "VALUES", s.Rows, "UPDATE", set, "WHERE", where, "RETURNING", s.Returning)
+		return w.change([]parser.RangeVar{s.Target}, s.ReturningOptions, "VALUES", s.Rows, "UPDATE", set, "WHERE", where, "RETURNING", s.Returning)
 	case *parser.UpdateStmt:
-		return w.change(append([]parser.RangeVar{s.Target}, s.From...), "UPDATE", s.Set, "WHERE", s.Where, "RETURNING", s.Returning)
+		return w.change(append([]parser.RangeVar{s.Target}, s.From...), s.ReturningOptions, "UPDATE", s.Set, "WHERE", s.Where, "RETURNING", s.Returning)
 	case *parser.DeleteStmt:
-		return w.change(append([]parser.RangeVar{s.Target}, s.Using...), "WHERE", s.Where, "RETURNING", s.Returning)
+		return w.change(append([]parser.RangeVar{s.Target}, s.Using...), s.ReturningOptions, "WHERE", s.Where, "RETURNING", s.Returning)
 	case *parser.MergeStmt:
 		parts := []any{aggInFrom, s.Source.Subquery, "JOIN conditions", s.On}
 		for _, c := range s.Clauses {
 			parts = append(parts, "MERGE WHEN conditions", c.Condition, "UPDATE", c.UpdateAssigns, "VALUES", c.InsertValues)
 		}
-		return w.change([]parser.RangeVar{s.Target, s.Source}, append(parts, "RETURNING", s.Returning)...)
+		return w.change([]parser.RangeVar{s.Target, s.Source}, s.ReturningOptions, append(parts, "RETURNING", s.Returning)...)
 	}
 	return nil
 }
 
 // change walks the parts of a data-modifying statement, given as pairs of clause
 // and syntax tree, with its relations as one query level.
-func (w *aggWalker) change(rels []parser.RangeVar, parts ...any) error {
-	for _, name := range []string{"excluded", "old", "new"} {
+func (w *aggWalker) change(rels []parser.RangeVar, returning []parser.ReturningOption, parts ...any) error {
+	names := []string{"excluded", "old", "new"}
+	for _, o := range returning {
+		names = append(names, o.Name)
+	}
+	for _, name := range names {
 		rels = append(rels, parser.RangeVar{Schema: rels[0].Schema, Name: rels[0].Name, Alias: name})
 	}
 	w.scopes = append(w.scopes, &aggScope{stmt: &parser.SelectStmt{From: rels}})

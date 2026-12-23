@@ -2,6 +2,7 @@ package parser
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"fmt"
 	"strings"
@@ -93,7 +94,42 @@ type selectLimit struct {
 	count    Expr // LIMIT n / FETCH n
 	offset   Expr // OFFSET n
 	withTies bool        // FETCH ... WITH TIES
+	tiesPos  int         // of WITH
 	set      bool
+}
+
+// apply is the part of insertSelectOptions (gram.y) for LIMIT, after the sort
+// and the locking clauses of m.
+func (sl *selectLimit) apply(l *lexerState, m *SelectStmt) {
+	if sl == nil {
+		return
+	}
+	m.Limit, m.Offset, m.WithTies = sl.count, sl.offset, sl.withTies
+	if !sl.withTies || l.err != nil {
+		return
+	}
+	if len(m.OrderBy) == 0 {
+		l.err = &SyntaxError{Message: "WITH TIES cannot be specified without ORDER BY clause", Raw: true, Pos: sl.tiesPos}
+		return
+	}
+	for _, lock := range m.Locking {
+		if lock.WaitPolicy == LockWaitSkipLocked {
+			l.err = &SyntaxError{Message: "SKIP LOCKED and WITH TIES options cannot be used together", Raw: true, Pos: sl.tiesPos}
+			return
+		}
+	}
+}
+
+// liftLimit moves the LIMIT and OFFSET of from to the query to that it is the
+// last member of.
+func liftLimit(to, from *SelectStmt) {
+	if to.Limit == nil && from.Limit != nil {
+		to.Limit, to.WithTies = from.Limit, from.WithTies
+		from.Limit, from.WithTies = nil, false
+	}
+	if to.Offset == nil && from.Offset != nil {
+		to.Offset, from.Offset = from.Offset, nil
+	}
 }
 
 // gateSyntaxError records a mid-parse hard error (the LIMIT #,# shape,
@@ -176,7 +212,7 @@ func derivedRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols
 
 func groupedJoinRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols []string, lateral bool) RangeVar {
 	rv := derivedRangeVar(l, pos, sub, alias, cols, lateral)
-	rv.GroupedJoinUnaliased, rv.aliasedJoin = alias == "", alias != ""
+	rv.groupedJoin, rv.GroupedJoinUnaliased = true, alias == ""
 	return rv
 }
 
@@ -207,7 +243,34 @@ const (
 type derivedAlias struct {
 	alias   string
 	cols    []string
+	defs    []ColumnDefinition
 	lateral bool
+}
+
+// funcRangeVar is a function in FROM with its alias.
+func funcRangeVar(fn, alias any) RangeVar {
+	ft, _ := fn.(*funcTable)
+	if ft == nil {
+		ft = &funcTable{ref: NewTableFuncRef(0, "__missing__", nil, false, nil)}
+	}
+	da, _ := alias.(*derivedAlias)
+	if da == nil {
+		da = &derivedAlias{}
+	}
+	rv := NewRangeVar(ft.ref.Pos(), ft.schema, "", da.alias)
+	rv.TableFunc = ft.ref
+	rv.TableFunc.ColDefs = da.defs
+	rv.Lateral = da.lateral
+	rv.Columns = da.cols
+	return rv
+}
+
+func columnDefinition(l yyLexer, pos int, name string, typ any, typPos int) ColumnDefinition {
+	tw, _ := typ.(*typeWithArgs)
+	if tw == nil {
+		tw = &typeWithArgs{}
+	}
+	return ColumnDefinition{pos: pos, Name: name, Type: colTypeOf(l, tw, typPos)}
 }
 
 // lerr records a mid-parse hard error (first wins), like gateSyntaxError.
@@ -515,14 +578,7 @@ func foldSetOps(base *SelectStmt, pairs []setopPair) *SelectStmt {
 				left.OrderBy = right.OrderBy
 				right.OrderBy = nil
 			}
-			if left.Limit == nil && right.Limit != nil {
-				left.Limit = right.Limit
-				right.Limit = nil
-			}
-			if left.Offset == nil && right.Offset != nil {
-				left.Offset = right.Offset
-				right.Offset = nil
-			}
+			liftLimit(left, right)
 		}
 	}
 	return base
@@ -761,6 +817,9 @@ func buildIntervalLit(pos int, body string) Expr {
 	}
 	if val, unit, ok := SplitEmbeddedInterval(body); ok {
 		return NewIntervalLitEmbedded(pos, val, unit)
+	}
+	if SQLStandardIntervalBody(body) != body {
+		return nil // depends on IntervalStyle: interval_in at run time
 	}
 	if m, d, us, ok := ParseIntervalBody(body); ok {
 		return NewIntervalLitPre(pos, m, d, us)
@@ -1320,16 +1379,103 @@ func newExclusionConstraint(name, method string, elems []excludeElem, incl []str
 type callArgs struct {
 	exprs    []Expr
 	variadic []bool
+	names    []string // nil without a named argument, else parallel to exprs
+	array    Expr     // see FuncCall.VariadicArray
 }
 
 // callArg is one parsed argument before it joins the list.
 type callArg struct {
 	expr     Expr
 	variadic bool
-	// name/named are used only by CALL's argument list, whose named form
-	// keeps the name (CallStmt.ArgNames) instead of dropping it.
-	name  string
-	named bool
+	name     string
+	named    bool
+	pos      int // of the name
+}
+
+// namedArg is param_name `=>` a_expr. The name comes as an expression, of which
+// only a bare column reference is one.
+func namedArg(l yyLexer, name Expr, arrowPos int, arrow string, value Expr) callArg {
+	cr, ok := name.(*ColumnRef)
+	if !ok || cr.Table != "" || cr.Schema != "" {
+		raiseErr(l, &SyntaxError{Pos: arrowPos, Message: arrow})
+		return callArg{expr: value}
+	}
+	return callArg{expr: value, name: cr.Column, named: true, pos: cr.Pos()}
+}
+
+func variadicArg(l yyLexer, pos int, a callArg) callArg {
+	if a.variadic {
+		raiseErr(l, &SyntaxError{Pos: pos, Message: "variadic"})
+	}
+	a.variadic = true
+	return a
+}
+
+// more is called at the comma before a further argument: the one marked
+// VARIADIC must be the last.
+func (c *callArgs) more(l yyLexer, commaPos int) *callArgs {
+	if c.explicitArray() {
+		raiseErr(l, &SyntaxError{Pos: commaPos, Message: ","})
+	}
+	return c
+}
+
+// addName notes the name of the argument about to be appended, with
+// ParseFuncOrColumn's checks.
+func (c *callArgs) addName(l yyLexer, a callArg) {
+	switch {
+	case !a.named && c.names != nil:
+		raiseErr(l, &SyntaxError{Pos: a.expr.Pos(), Message: "positional argument cannot follow named argument", Raw: true})
+	case a.named:
+		if c.names == nil {
+			c.names = make([]string, len(c.exprs))
+		} else if slices.Contains(c.names, a.name) {
+			raiseErr(l, &SyntaxError{Pos: a.pos, Message: fmt.Sprintf("argument name \"%s\" used more than once", a.name), Raw: true})
+		}
+	default:
+		return
+	}
+	c.names = append(c.names, a.name)
+}
+
+// appendTableArg is appendCallArg for calls in FROM and CALL, which keep a
+// VARIADIC array whole.
+func appendTableArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
+	if acc == nil {
+		acc = &callArgs{}
+	}
+	acc.addName(l, a)
+	acc.exprs = append(acc.exprs, a.expr)
+	acc.variadic = append(acc.variadic, a.variadic)
+	return acc
+}
+
+func tableFuncCall(pos int, name string, ca *callArgs, ord bool) *TableFuncRef {
+	ref := newTableFuncRef(pos, name, nil, ord, nil)
+	if ca != nil {
+		ref.Args, ref.ArgNames, ref.Variadic = ca.exprs, ca.names, ca.explicitArray()
+	}
+	return ref
+}
+
+func rowsFromCall(pos int, name string, ca *callArgs) RowsFromEntry {
+	if ca == nil {
+		return RowsFromEntry{pos: pos, Name: name}
+	}
+	return RowsFromEntry{pos: pos, Name: name, Args: ca.exprs, ArgNames: ca.names, Variadic: ca.explicitArray()}
+}
+
+func callStmt(pos, namePos int, name ObjectName, ca *callArgs) *CallStmt {
+	st := &CallStmt{pos: pos, NamePos: namePos, Name: name, Args: []Expr{}}
+	if ca != nil {
+		st.Args, st.ArgNames, st.Variadic = ca.exprs, ca.names, ca.explicitArray()
+	}
+	return st
+}
+
+// explicitArray reports whether the last argument was marked VARIADIC.
+func (c *callArgs) explicitArray() bool {
+	return len(c.variadic) > 0 && c.variadic[len(c.variadic)-1]
 }
 
 // appendCallArg adds one argument, reproducing legacy's VARIADIC array
@@ -1337,11 +1483,11 @@ type callArg struct {
 // variadic, rather than one array argument (internal/parser/select.go
 // parseFuncCallTail, :4815-4875). Callers that skip the expansion produce a
 // silently different Variadic slice.
-func appendCallArg(acc *callArgs, a callArg) *callArgs {
+func appendCallArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
 	if acc == nil {
 		acc = &callArgs{}
 	}
-	if a.variadic {
+	if a.variadic && !a.named && acc.names == nil {
 		// `VARIADIC array[a,b]::int[]` — legacy strips the array suffix and
 		// pushes the ELEMENT type onto each expanded element as its own cast
 		// (select.go:4846-4860), so the cast has to be unwrapped before the
@@ -1355,6 +1501,7 @@ func appendCallArg(acc *callArgs, a callArg) *callArgs {
 			}
 		}
 		if arr, ok := expr.(*ArrayConstructorExpr); ok {
+			acc.array = a.expr
 			for _, el := range arr.Elements {
 				if elemCast != "" {
 					el = NewCastExpr(el.Pos(), el, ObjectName{Name: elemCast}, nil)
@@ -1365,9 +1512,7 @@ func appendCallArg(acc *callArgs, a callArg) *callArgs {
 			return acc
 		}
 	}
-	acc.exprs = append(acc.exprs, a.expr)
-	acc.variadic = append(acc.variadic, a.variadic)
-	return acc
+	return appendTableArg(l, acc, a)
 }
 
 // callFuncExpr builds a FuncCall from a callArgs carrier. NewFuncCall fills
@@ -1377,7 +1522,7 @@ func callFuncExpr(pos int, name ObjectName, ca *callArgs) *FuncCall {
 		return NewFuncCall(pos, name, nil, false)
 	}
 	fc := NewFuncCall(pos, name, ca.exprs, false)
-	fc.Variadic = ca.variadic
+	fc.Variadic, fc.ArgNames, fc.VariadicArray = ca.variadic, ca.names, ca.array
 	if name.Schema == "" {
 		switch strings.ToLower(name.Name) {
 		case "substring", "overlay", "position":
@@ -1703,8 +1848,8 @@ type parenTail struct {
 	op      *opSpec
 	right   *SelectStmt
 	orderBy []SortBy
-	limit   Expr
-	offset  Expr
+	limit   *selectLimit
+	locking any // []*LockingClause
 }
 
 // parenGroup reproduces legacy parseParenthesisedSelectStmt's wrapper
@@ -1716,7 +1861,7 @@ type parenTail struct {
 //
 // Around a query without a tail of its own the parentheses mean nothing, as in
 // gram.y, and there is no wrapper that the planner would have to look through.
-func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
+func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 	grp := inner
 	if inner.SetOp != nil || inner.SetOpOperand != nil || len(inner.OrderBy) > 0 || inner.Limit != nil || inner.Offset != nil ||
 		inner.WithTies || inner.With != nil || len(inner.Locking) > 0 {
@@ -1732,16 +1877,13 @@ func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 			if grp.OrderBy == nil && r.OrderBy != nil {
 				grp.OrderBy, r.OrderBy = r.OrderBy, nil
 			}
-			if grp.Limit == nil && r.Limit != nil {
-				grp.Limit, r.Limit = r.Limit, nil
-			}
-			if grp.Offset == nil && r.Offset != nil {
-				grp.Offset, r.Offset = r.Offset, nil
-			}
+			liftLimit(grp, r)
 		}
 		return grp
 	}
-	grp.OrderBy, grp.Limit, grp.Offset = t.orderBy, t.limit, t.offset
+	grp.OrderBy = t.orderBy
+	grp.Locking, _ = t.locking.([]*LockingClause)
+	t.limit.apply(l, grp)
 	return grp
 }
 
@@ -2601,32 +2743,6 @@ func dropProcNames(extras []DropFunctionItem) []ObjectName {
 		out = append(out, e.Name)
 	}
 	return out
-}
-
-// namedCallArgs accumulates CALL's argument list. Legacy fills ArgNames only
-// when at least one argument was written `name => value`; otherwise the field
-// stays nil even though every position has an (empty) name.
-type namedCallArgs struct {
-	exprs    []Expr
-	argNames []string
-	hasNamed bool
-}
-
-func (c *namedCallArgs) names() []string {
-	if c == nil || !c.hasNamed {
-		return nil
-	}
-	return c.argNames
-}
-
-func appendNamedCallArg(c *namedCallArgs, a callArg) *namedCallArgs {
-	if c == nil {
-		c = &namedCallArgs{exprs: []Expr{}, argNames: []string{}}
-	}
-	c.exprs = append(c.exprs, a.expr)
-	c.argNames = append(c.argNames, a.name)
-	c.hasNamed = c.hasNamed || a.named
-	return c
 }
 
 // joinBodyTokens renders every token from byte position `from` to the end of
@@ -3770,11 +3886,14 @@ func altDomDefault(e Expr) alterDomainOp {
 
 // altDomAddCheck reuses the domain-CHECK reader: the same `VALUE IN (...)`
 // special case and the same raw token join with VALUE upper-cased.
-func altDomAddCheck(l yyLexer, cname string, openParen int) alterDomainOp {
+func altDomAddCheck(l yyLexer, cname string, openParen int, attrs any) alterDomainOp {
 	expr, vals := domainCheckParts(l, openParen)
 	return func(name string) *AlterDomainStmt {
 		st := NewAlterDomainStmt(0, name, "addconstraint")
 		st.ConstraintName, st.CheckExpr, st.CheckInValues = cname, expr, vals
+		if a, ok := attrs.(*constrAttrs); ok && a != nil {
+			st.NotValid = a.notValid
+		}
 		return st
 	}
 }
@@ -3818,13 +3937,9 @@ func altDomOwner(owner string) alterDomainOp {
 // alterDomainAt re-stamps the statement with its real position: the action
 // rule builds the node before the position is known and pos is unexported.
 func alterDomainAt(pos int, st *AlterDomainStmt) Stmt {
-	out := NewAlterDomainStmt(pos, st.Name, st.Action)
-	out.NewName, out.NewOwner = st.NewName, st.NewOwner
-	out.ConstraintName, out.NewConstraintName = st.ConstraintName, st.NewConstraintName
-	out.CheckExpr, out.CheckInValues = st.CheckExpr, st.CheckInValues
-	out.IfExists, out.DefaultExpr = st.IfExists, st.DefaultExpr
-	out.Schema = st.Schema
-	return out
+	out := *st
+	out.pos = pos
+	return &out
 }
 
 // altTypeAttrCmds records the comma-separated attribute subcommand list and
@@ -4188,6 +4303,17 @@ func mergeReindexOpts(a, b *reindexOpts) *reindexOpts {
 		out.tablespace = b.tablespace
 	}
 	return &out
+}
+
+// lockedRel is a name behind FOR UPDATE OF.
+func lockedRel(n qname) RangeVar {
+	last := len(n.parts) - 1
+	return RangeVar{pos: n.pos, Schema: strings.Join(n.parts[:last], "."), Name: n.parts[last]}
+}
+
+func asRangeVars(v any) []RangeVar {
+	rvs, _ := v.([]RangeVar)
+	return rvs
 }
 
 // isBareValues is the opposite of transformInsertStmt's isGeneralSelect.

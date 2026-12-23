@@ -114,6 +114,12 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	if ctx == nil || s == nil || cat == nil {
 		return
 	}
+	if ctx.neededColsKnown && !addSublinkRows(ctx.neededCols, cat) {
+		ctx.neededCols, ctx.neededColsKnown = nil, false
+	}
+	if ctx.outputColsKnown && !addSublinkRows(ctx.outputCols, cat) {
+		ctx.outputCols, ctx.outputColsKnown = nil, false
+	}
 	var sets []map[string]bool
 	if ctx.neededColsKnown && ctx.neededCols != nil {
 		sets = append(sets, ctx.neededCols)
@@ -140,6 +146,46 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 		}
 		return t
 	}
+	// keep adds every column of rv to the sets.
+	var keep func(rv parser.RangeVar, depth int)
+	keep = func(rv parser.RangeVar, depth int) {
+		qual := rv.Alias
+		if qual == "" {
+			qual = rv.Name
+		}
+		add := func(cols []catalog.Column) {
+			for _, set := range sets {
+				for _, c := range cols {
+					set[c.Name] = true
+					set[neededQualKey(qual, c.Name)] = true
+				}
+			}
+		}
+		// The names the FROM item gives its columns, `AS t (c1, c2)`
+		// included.
+		for _, b := range ctx.bindings {
+			if b.table != nil && strings.EqualFold(b.alias, qual) {
+				add(b.table.Columns)
+			}
+		}
+		if t := lookup(rv); t != nil {
+			add(t.Columns)
+		}
+		// P0-E28: a derived table named bare (a whole-row reference)
+		// reads every column its body selects; over-keep every column of
+		// the body's own FROM tables (the safe direction), whether the
+		// body was pulled up or not.
+		if rv.Subquery == nil || depth > 16 {
+			return
+		}
+		body := pulledBodies[strings.ToLower(qual)]
+		if body == nil {
+			body = rv.Subquery
+		}
+		for _, in := range groupedFromItems(body.From) {
+			keep(in, depth+1)
+		}
+	}
 	// expandScope expands, in every set, each relation of `from` that the
 	// scope's own references name bare while no relation of the scope has a
 	// column of that name.
@@ -150,8 +196,9 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			// Unaccounted references: assume every relation is read whole.
 			written = nil
 		}
+		rels := groupedFromItems(stmt.From)
 		visible := map[string]bool{}
-		for _, rv := range stmt.From {
+		for _, rv := range rels {
 			switch {
 			case rv.Subquery != nil && pulledNames[strings.ToLower(rv.Alias)] != nil:
 				// A pulled body's names already apply its alias list,
@@ -175,7 +222,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 				}
 			}
 		}
-		for _, rv := range stmt.From {
+		for _, rv := range rels {
 			qual := rv.Alias
 			if qual == "" {
 				qual = rv.Name
@@ -186,56 +233,7 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			if visible[strings.ToLower(qual)] {
 				continue
 			}
-			// The names the FROM item gives its columns, `AS t (c1, c2)`
-			// included.
-			for _, b := range ctx.bindings {
-				if b.table == nil || !strings.EqualFold(b.alias, qual) {
-					continue
-				}
-				for _, set := range sets {
-					for _, c := range b.table.Columns {
-						set[c.Name] = true
-						set[neededQualKey(qual, c.Name)] = true
-					}
-				}
-			}
-			// P0-E28: a derived table named bare (a whole-row reference)
-			// reads every column its body selects; over-keep every column of
-			// the body's own FROM tables (the safe direction), whether the
-			// body was pulled up or not.
-			body := pulledBodies[strings.ToLower(qual)]
-			if body == nil {
-				body = rv.Subquery
-			}
-			if rv.Subquery != nil && body != nil {
-				for _, brv := range body.From {
-					bt := lookup(brv)
-					if bt == nil {
-						continue
-					}
-					bqual := brv.Alias
-					if bqual == "" {
-						bqual = brv.Name
-					}
-					for _, set := range sets {
-						for _, c := range bt.Columns {
-							set[c.Name] = true
-							set[neededQualKey(bqual, c.Name)] = true
-						}
-					}
-				}
-				continue
-			}
-			tbl := lookup(rv)
-			if tbl == nil {
-				continue
-			}
-			for _, set := range sets {
-				for _, c := range tbl.Columns {
-					set[c.Name] = true
-					set[neededQualKey(qual, c.Name)] = true
-				}
-			}
+			keep(rv, 0)
 		}
 	}
 	expandScope(s)
@@ -244,6 +242,20 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			expandScope(r.body)
 		}
 	}
+}
+
+// groupedFromItems is from with the tables of a join in parentheses without an
+// alias in its place: they are relations of the same scope.
+func groupedFromItems(from []parser.RangeVar) []parser.RangeVar {
+	var out []parser.RangeVar
+	for _, rv := range from {
+		if _, ok := rv.GroupedJoin(); ok {
+			out = append(out, groupedFromItems(rv.Subquery.From)...)
+		} else {
+			out = append(out, rv)
+		}
+	}
+	return out
 }
 
 // outputColumnNames returns every column name read ABOVE the statement's
@@ -483,7 +495,55 @@ func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
 	if !collectStmtColumnNames(s, dst) {
 		return false
 	}
+	for _, rv := range groupedFromItems(s.From) {
+		qual := rv.Alias
+		if qual == "" {
+			qual = rv.Name
+		}
+		if rv.Subquery != nil || !dst[neededUnqualKey(qual)] {
+			continue
+		}
+		if s.With != nil {
+			return false
+		}
+		dst[neededRowPrefix+strings.Join(append([]string{rv.Schema, rv.Name, qual}, rv.Columns...), "\x00")] = true
+	}
 	return collectFromBodyNames(s, dst)
+}
+
+// neededRowPrefix marks a relation of a sublink's body whose row may be read as a
+// whole. The join that the sublink becomes keeps all its columns
+// (expandWholeRowColumnNames).
+const neededRowPrefix = "\x00r\x00"
+
+// addSublinkRows adds to set the columns of the relations marked in it. It
+// reports false when it does not know them.
+func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
+	var rows []string
+	for k := range set {
+		if strings.HasPrefix(k, neededRowPrefix) {
+			rows = append(rows, k[len(neededRowPrefix):])
+		}
+	}
+	for _, r := range rows {
+		f := strings.Split(r, "\x00")
+		if _, cte := plannedCTEsOf(cat)[strings.ToLower(f[1])]; cte && f[0] == "" {
+			return false
+		}
+		t, ok := cat.LookupTable(parser.ObjectName{Schema: f[0], Name: f[1]})
+		if !ok {
+			return false
+		}
+		names := slices.Clone(f[3:])
+		for _, c := range t.Columns {
+			names = append(names, c.Name)
+		}
+		for _, n := range names {
+			set[n] = true
+			set[neededQualKey(f[2], n)] = true
+		}
+	}
+	return true
 }
 
 func collectFromBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {

@@ -163,27 +163,42 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
 - [x] P18-2 Proof of uniqueness: immediate, family, inheritance (§5.1)
 - [x] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
-- [ ] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+- [x] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists.
+  Result: all testport tests, units, postmaster, initdb; TPC-H spotcheck (Q12=2, Q13=35) and TPC-DS SF0.25 (99 of 99 with the oracle's rows and checksums); TPC-H and TPC-DS results and plans as before the wave, instructions 629.3 → 629.8 G and 924.0 → 923.1 G. pgbench, instructions per transaction: simple protocol +4 to +11 % before `d7f1c26ac`, `-S` +5.6 % after it (permission checks, `LockPlan`); extended and prepared between −5 and +10 %, one run each on a loaded host.
+  Fails as before the wave: `TestPort_Scripts010Clusterdb` (needs a database named like the user), `TestPort_PgWaldump001BasicServerTier`, `TestPgWaldumpHeapRecordsCarryVMCleared`; `TestE2E_FailoverPGtoGoopg` passes only with TMPDIR on a disk; `TestE2E_GoopgStandbyRestoresFromArchive` fails now and then (P14-30).
 
 ## Wave 2 — foundations
 
-- [ ] P14-7 Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10)
-- [ ] P14-10 OLD/NEW without a row; `RETURNING WITH` (§11)
+- [x] P14-7 Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10)
+- [x] P14-10 OLD/NEW without a row; `RETURNING WITH` (§11)
 - [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
 - [x] P14-24a Replay writes a page image, and initialises a page, without reading the old page: a page torn by a crash kept the server from starting
 - [x] P14-25 `TestPort_Subscription013Partition` fails now and then ("update/delete target row is missing in tab2_1", 2 of 29 runs on a477e3910, 0 of 28 on c47eb4acd): the conflicts are detected and logged, but not yet in the log when the publisher already shows the position as replayed. Find out whether the apply worker reports a position before it has applied it. The test prints both logs when it fails Seen again on 835e24445: both conflicts are in the log file, but the test read nothing after its offset. `TestPort_Recovery002ArchivingFull` failed once in the same way ("recovery_end_command failure" not seen). The test now prints offset, size and read error. Also with a PG publisher (1 run). To be settled: does a subscriber ever report flush/replay beyond what it applied (lost transactions after a crash), or is only the log read too early. Settled: the harness copied the log through a pipe, late; the server writes it itself now (68870ffa7). A test holds the apply and kills the subscriber: nothing is confirmed early (c06e2216c, comes with P14-24b)
-- [ ] P14-27 Concurrent `SELECT ... FOR UPDATE` + `UPDATE` of one row (5 clients or more, no restart): committed updates are lost, FOR UPDATE returns no row, the row is no longer found through its primary key and the same key can be inserted again. Also before wave 1. First of all. Found on the way: VACUUM cuts off tail pages without a second look; statements through a partitioned parent take no lock on the partition, so VACUUM or TRUNCATE run beside them (a row was lost)
+- [x] P14-27 Concurrent `SELECT ... FOR UPDATE` + `UPDATE` of one row (5 clients or more, no restart): committed updates are lost, FOR UPDATE returns no row, the row is no longer found through its primary key and the same key can be inserted again. Also before wave 1. First of all. Found on the way: VACUUM cuts off tail pages without a second look; statements through a partitioned parent take no lock on the partition, so VACUUM or TRUNCATE run beside them (a row was lost)
 - [ ] P14-31 `pg_constraint.conkey` is empty for CHECK constraints; their expressions are saved as written, not as PostgreSQL deparses them
 - [ ] P14-32 DROP TABLE and CREATE INDEX outside a transaction block do not wait for open writers; DETACH and DROP of a partition do not lock the parent, so others see them before COMMIT
-- [ ] P14-33 A transaction begun by the server itself (VACUUM, ANALYZE, login check, apply worker) can take the proc array slot of an idle connection; the transaction that ends first then ends the other one: aborted work can count as committed, needed rows are pruned, COMMIT fails with `mvcc: unknown transaction`. Fixed in db01fe37e on pfdw2-dml, being tested
+- [x] P14-33 A transaction begun by the server itself (VACUUM, ANALYZE, login check, apply worker) can take the proc array slot of an idle connection; the transaction that ends first then ends the other one: aborted work can count as committed, needed rows are pruned, COMMIT fails with `mvcc: unknown transaction`.
+- [ ] P14-35 `max_connections` has no effect; the only limit is the number of proc array slots
+- [ ] P14-36 Apply workers write without the visibility map set: a changed page may keep its all-visible bit, so index-only scans on the subscriber could return wrong rows (from reading, to be proved)
+- [ ] P14-38 Lost at a restart: comments, default privileges, privileges on parameters, `ALTER VIEW SET (security_barrier)`, casts on composite types (all with P16-35), user-defined base types
+- [ ] P14-39 `CREATE DATABASE ... TEMPLATE postgres` gives a database without the tables of postgres and says nothing; DROP SCHEMA ignores aggregates and leaves sequences behind with CASCADE; its DETAIL lacks the schema names
+- [ ] P14-37 Heap `t_ctid` has the halves of the block number in the wrong order; stale HEAP_HOT_UPDATED; no decoding of non-HOT updates from a PostgreSQL primary; `wal_receiver_status_interval` ignored; per-role settings not applied to workers; `autovacuum_naptime = 1s` rejected
+- [ ] P14-40 USAGE on a schema is not checked: a role with a privilege on the object can use it without USAGE on its schema (PostgreSQL: 42501, and the schema is skipped in the search path)
+- [ ] P14-41 A GRANT on a column by a superuser stores the superuser as grantor, not the table's owner; `ALTER ... OWNER TO` does not adapt attacl
+- [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
+- [ ] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
+- [ ] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
+- [ ] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
+- [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
+- [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [ ] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [ ] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
 - [ ] P14-28 Wrong data written, found by TestDMLRestartParity: INSTEAD OF triggers of views are ignored and the base table is written; GENERATED ALWAYS identity columns accept values (428C9), OVERRIDING is a syntax error; `UPDATE view SET c = DEFAULT` stores NULL, a domain's DEFAULT is ignored
-- [ ] P14-26 Durable pg_multixact: a committed row can disappear after a restart (UPDATE of another column in one session, FOR KEY SHARE by a second, ROLLBACK of the first, restart), since the members of a MultiXactId are only in memory (ledger M0131-S24). Then the KEY SHARE lock of foreign key checks
+- [ ] P14-26 Durable pg_multixact: a committed row can disappear after a restart (UPDATE of another column in one session, FOR KEY SHARE by a second, ROLLBACK of the first, restart), since the members of a MultiXactId are only in memory (ledger M0131-S24). Then the KEY SHARE lock of foreign key checks — first part done: a row whose MultiXactId is unknown after a restart is repaired or shown at the first start. Open: the WAL and files of multixacts (3d1252282 on pfdw3-multi)
 - [ ] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
 - [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
 - [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
-- [ ] P15-20 Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, `to_json`, jsonb `?` and `-`, multiranges, ...); non-immutable casts accepted in generated columns; `IF CASE ... END THEN` in PL/pgSQL; `round`/`ceil`/`floor`/`trunc`/`sign` of an integer are double precision; `div`, `cbrt`; `regtype` and other reg types as arguments of `concat`, `concat_ws`, `format` print their number
+- [x] P15-20 Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, `to_json`, jsonb `?` and `-`, multiranges, ...); non-immutable casts accepted in generated columns; `IF CASE ... END THEN` in PL/pgSQL; `round`/`ceil`/`floor`/`trunc`/`sign` of an integer are double precision; `div`, `cbrt`; `regtype` and other reg types as arguments of `concat`, `concat_ws`, `format` print their number
 - [ ] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
 - [ ] P14-22 Data directories made by PostgreSQL: tables with dropped columns (`attisdropped`; refused with 0A000 now), INCLUDE indexes written without their columns, indexes that goopg cannot load and does not maintain but PostgreSQL trusts
 - [ ] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions
@@ -196,16 +211,17 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P16-19 Small wrong results: `int = ANY (SELECT text)` false instead of 42883, negative LIMIT from an outer row ignored, `name`/`text LIKE char(n)`, DISTINCT ON with expressions, `whole_row IN (SELECT whole_row …)`; missing errors: FOR UPDATE on a nullable side, ambiguous ORDER BY names; wrong errors: `ARRAY(SELECT …) = ARRAY[…]`, `VALUES … ORDER BY column1+1`, DISTINCT ON of a sublink
 - [ ] P16-20 `pg_temp` functions survive a restart; `row_to_json` and `information_schema.tables` are missing; `pg_get_viewdef` prints raw text for some views
 - [x] P15-1a Move `rexpr` to `internal/rexpr`
-- [ ] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
-- [ ] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies
-- [ ] P15-4b `CoerceToDomain` for casts, arguments and results; the check in text input
-- [ ] P15-4c Error fields schema, table, column, data type, constraint
-- [ ] P15-8 `OutputText`: a) function and wire, b) other boundaries, c) canonical arrays and records, reg*, d) reg* input, with the shippability of reg* constants
-- [ ] P17-4 Pruning at planning, all strategies and levels, `enable_partition_pruning`; `partitionExcluded` replaced (§4)
-- [ ] P17-5 Pruning at run time, initial and exec, "Subplans Removed" (§4)
-- [ ] P17-6 `predtest.go`, `relExcludedByConstraints`, `constraint_exclusion`; contradicting constants in classes (§5)
-- [ ] P18-4 `levelNeeds` from resolved expressions; `foreignNeed` replaced (§6)
-- [ ] P18-5 Unused outputs of subqueries and inlined CTEs (§4)
+- [x] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
+- [x] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies
+- [x] P15-4b `CoerceToDomain` for casts, arguments and results; the check in text input
+- [x] P15-4c Error fields schema, table, column, data type, constraint
+- [x] P15-8 `OutputText`: a) function and wire, b) other boundaries, c) canonical arrays and records, reg*, d) reg* input, with the shippability of reg* constants
+- [x] P17-4 Pruning at planning, all strategies and levels, `enable_partition_pruning`; `partitionExcluded` replaced (§4)
+- [x] P17-5 Pruning at run time, initial and exec, "Subplans Removed" (§4)
+- [x] P17-6 `predtest.go`, `relExcludedByConstraints`, `constraint_exclusion`; contradicting constants in classes (§5)
+- [x] P18-4 `levelNeeds` from resolved expressions; `foreignNeed` replaced (§6)
+- [x] P18-5a Computed outputs of a subquery that nobody reads are not computed (§4)
+- [ ] P18-5b The rest, before the subquery is planned (plain columns, index-only scans, UNION ALL members, several levels): unused outputs of subqueries and inlined CTEs (§4)
 - [ ] G-W2 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
 
 ## Wave 3 — plans and lists
@@ -213,8 +229,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-11 System columns (§11)
 - [ ] P14-12 Column names exact, then aliases, CTEs, windows (§5.2, 5.3)
 - [ ] P14-13 Dependencies through one engine; DROP FUNCTION, OPERATOR, COLUMN, TYPE (§7)
-- [ ] P16-7 Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6)
-- [ ] P16-8 One conversion of EXISTS and IN; lateral bodies; the legacy one deleted
+- [x] P16-7 Join tree instead of the chain, USING alias, reduction at every depth (§3); `targetJoinsSafe` deleted (§6)
+- [x] P16-8 One conversion of EXISTS and IN; lateral bodies; the legacy one deleted
 - [ ] P16-10 FULL joins in the search, 0A000 when no path exists; identity 3 for outer joins; tie order (§8)
 - [ ] P16-13 Constants, gates on outer rows, HAVING (§7)
 - [ ] P15-5 Assignment coercion at parse analysis, its messages, FROM name errors; the row check of domains goes; what a shared plan may hold: IntervalStyle in input and key, no storing with `'now'`
@@ -248,13 +264,19 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-23 PL/pgSQL `DECLARE c CURSOR FOR`; pg_dump of a view with `*` that cannot be deparsed writes unqualified names and loses the column list; `pg_views` is missing
 - [x] P16-24 Ownership is not checked for DDL: any role can `ALTER TABLE ... OWNER TO` itself, add columns, create indexes, lock tables, replace views of other roles. Matrix of statement x object kind against PG 18.3
 - [x] P16-25 Role statements: options are searched in the statement text, literals included (`PASSWORD 'a superuser b'` makes a superuser; with P16-24); `IN ROLE` is ignored; a CREATEROLE user gets no ADMIN OPTION on the roles it creates; CREATE/ALTER ROLE survive ROLLBACK
-- [ ] P16-28 `SELECT t.*, generate_series(1,2) FROM t` returns the row as one column; `GROUP BY 1, 2` with a star in the list is refused ("position 1 is not in select list")
+- [x] P16-28 `SELECT t.*, generate_series(1,2) FROM t` returns the row as one column; `GROUP BY 1, 2` with a star in the list is refused ("position 1 is not in select list")
 - [ ] P16-29 A superuser's UPDATE, DELETE or MERGE on `pg_proc` or `pg_constraint` fails with XX001 "could not read tuple (0,1)", even with WHERE false; row locks on joined system views are accepted (0A000), and MERGE into `pg_settings`
 - [ ] P16-30 Wrong results seen by the P16-28 work: `MERGE ... RETURNING *` without the source columns, `row(a.*)` nested, set-returning functions only in ORDER BY do not multiply the rows, `VALUES ... WITH TIES`, `EXISTS (SELECT 1/0)`
 - [ ] P16-31 Accepted without error: duplicate column names in CREATE VIEW and CREATE TABLE AS (42701), `GROUP BY null`, `a.id = 'x'` for an integer, text into a date through `INSERT ... VALUES ... UNION`, `x IN (SELECT null)`
 - [ ] P16-32 Rejected although valid: GROUP BY a set-returning function of columns, `(y).*` of a record from a subquery, `(array_agg(c))[1].p`, column definition lists (`json_to_recordset(...) AS z(q int)`), EXECUTE with a `row()` parameter, `SIMILAR TO column`, WITH TIES on a set operation, `FOR UPDATE OF a` inside an aliased join, columns that differ only in case
 - [ ] P16-33 Views: a view over a composite function fails when the type gains a column, DROP TYPE CASCADE leaves the view behind, pg_dump of a view that cannot be deparsed loses its column list
 - [ ] P16-34 `ALTER POLICY ... RENAME` and `ALTER TRIGGER ... RENAME` are syntax errors; `SET SCHEMA pg_toast` for types and functions not compared; unqualified collations, conversions and text search objects are created in public whatever search_path is
+- [ ] P16-35 Statements that are accepted and do nothing: ALTER MATERIALIZED VIEW RENAME/SET, ALTER OPERATOR OWNER/RENAME/SET SCHEMA, ALTER DOMAIN SET SCHEMA/VALIDATE, ALTER AGGREGATE SET SCHEMA, GRANT on tablespaces and languages, many COMMENT ON kinds CREATE RULE does nothing and says nothing.
+- [ ] P16-36 Wrongly accepted: ALTER SEQUENCE OWNED BY a table of another owner, DISABLE TRIGGER ALL by the owner, DROP COLUMN with a dependent view, foreign keys between temporary and permanent tables; ALTER DEFAULT PRIVILEGES IN SCHEMA does not reach an unqualified CREATE TABLE; CREATE and ALTER ROLE are not transactional
+- [ ] P16-37 Set-returning functions in window clauses and in GROUP BY only (0A000); TABLESAMPLE arguments with outer references; `EXISTS (... OFFSET 0)` becomes a semi join
+- [ ] P16-38 21000 is missing for `r3.a <> all (select (select max(r13.a) from t4 r14) from t4 r13)` when the outer input is empty (joins-fuzz on pfdw-w2; shortened form does not show it)
+- [ ] P16-39 `statement_timeout` and a cancel do not stop planning
+- [ ] P16-40 The whole row of `left join lateral (select b.w) u on true` is NULL instead of `()`
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
@@ -267,6 +289,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P15-22 A column-level `CONSTRAINT name` is lost for REFERENCES and PRIMARY KEY; CHECK, DEFAULT and CREATE AGGREGATE accept unknown functions; the position of a bad literal in a UNION branch points at the first branch
 - [ ] P15-23 `FOREACH` in PL/pgSQL; `array_replace`, `range_agg`, `to_jsonb`; `COPY ... WITH ;`
 - [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`; nondeterministic collations
+- [ ] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
+- [ ] P15-26 `INSERT INTO t(a[1])` is a syntax error; literals in a column DEFAULT and in BEGIN ATOMIC are read under the settings of the executing session
 - [ ] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables
 - [ ] P15-13 pg_stat_get_activity
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)

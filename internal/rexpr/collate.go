@@ -2,6 +2,8 @@ package rexpr
 
 // Collation assignment, after parse_collate.c.
 
+import "github.com/goopg/goopg/internal/parser/parsefunc"
+
 type collStrength uint8
 
 const (
@@ -27,13 +29,13 @@ func (s *collState) merge(o collState) {
 	}
 	switch o.strength {
 	case collateImplicit:
-		if s.coll == DefaultCollationOID {
+		if s.coll == parsefunc.DefaultCollationOID {
 			s.coll = o.coll
-		} else if o.coll != DefaultCollationOID {
+		} else if o.coll != parsefunc.DefaultCollationOID {
 			s.strength = collateConflict
 		}
 	case collateExplicit:
-		fail("collation mismatch between explicit collations")
+		parsefunc.Fail("collation mismatch between explicit collations")
 	}
 }
 
@@ -81,7 +83,7 @@ func (c *Catalog) assignCollationsWalker(n Node, ctx *collState) {
 			c.assignCollationsWalker(ch, &loc)
 		}
 	}
-	if tc := c.typCollation(n.Type()); tc != 0 {
+	if tc := c.TypCollation(n.Type()); tc != 0 {
 		if loc.strength > collateNone {
 			own = loc
 		} else {
@@ -110,7 +112,7 @@ func (c *Catalog) assignTargetEntry(t TargetEntry, ctx *collState) {
 	var loc collState
 	c.assignCollationsWalker(t.Expr, &loc)
 	if loc.strength == collateConflict && t.Ref != 0 {
-		fail("collation mismatch between implicit collations")
+		parsefunc.Fail("collation mismatch between implicit collations")
 	}
 	ctx.merge(loc)
 }

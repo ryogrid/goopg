@@ -31,6 +31,9 @@ func TestPort_DMLScripts(t *testing.T) { runOracleScripts(t, "dml") }
 // TestPort_TableScripts does the same for testdata/tables: CREATE and ALTER
 // TABLE with constraints, partitions and parents.
 func TestPort_TableScripts(t *testing.T) { runOracleScripts(t, "tables") }
+// TestPort_TypeScripts does the same for testdata/types: the resolution of
+// functions, domains and the output of values.
+func TestPort_TypeScripts(t *testing.T) { runOracleScripts(t, "types") }
 
 func runOracleScripts(t *testing.T, dir string) {
 	if testing.Short() {

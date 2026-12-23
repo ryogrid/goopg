@@ -55,6 +55,9 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 	parts := make([]string, len(fields))
 	for i := range fields {
 		if nulls[i] {
+			if err := checkNullOf(ctx, fields[i].Type); err != nil {
+				return "", err
+			}
 			continue
 		}
 		d, err := typedFieldInput(ctx, fields[i].Type, vals[i], pos)
@@ -62,7 +65,7 @@ func recordIn(ctx *Context, typeName, s string, fields []catalog.Column, pos int
 			return "", err
 		}
 		if !d.IsNull() {
-			parts[i] = recordFieldText(d)
+			parts[i] = recordFieldQuote(fieldText(ctx, fields[i].Type, d))
 		}
 	}
 	return "(" + strings.Join(parts, ",") + ")", nil
@@ -79,6 +82,13 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 		}
 		return NewStringDatum(s), nil
 	}
+	if c, err := domainOfType(ctx, typ.Name); c != nil || err != nil {
+		if err != nil {
+			return Datum{}, err
+		}
+		// domain_in: the literal is input as the base type with its typmod.
+		return c.coerce(ctx, NewStringDatum(text), optimizer.NewCastExpr(pos, nil, typ.Name, false))
+	}
 	if fields, ok := compositeCastTarget(ctx, typ.Name); ok {
 		s, err := recordIn(ctx, typ.Name, text, fields, pos)
 		if err != nil {
@@ -92,6 +102,9 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 		}
 		return NewStringDatum(text), nil
 	}
+	if isRegIdentifierTypeName(typ.Name) {
+		return regIdentifierInput(NewStringDatum(text), strings.ToLower(typ.Name), ctx, pos)
+	}
 	name := typ.Name
 	if strings.EqualFold(name, "char") && len(typ.Args) > 0 {
 		name = "bpchar" // char(n); "char" alone is the type of one byte
@@ -99,10 +112,23 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 	return evalCast(NewStringDatum(text), name, pos, ctx)
 }
 
+// checkNullOf refuses a NULL element or field whose type is a domain that does
+// not allow it.
+func checkNullOf(ctx *Context, typ catalog.Type) error {
+	if typ.IsArray {
+		return nil
+	}
+	c, err := domainOfType(ctx, typ.Name)
+	if c == nil || err != nil {
+		return err
+	}
+	return c.check(ctx, NullDatum)
+}
+
 // enumInputType finds the enum type typeName stands for, in the session's
 // database first. A built-in name costs no catalog lookup.
 func enumInputType(ctx *Context, typeName string) (*catalog.EnumType, bool) {
-	if ctx == nil || typeName == "" {
+	if ctx == nil || typeName == "" || typeName == "text" {
 		return nil, false
 	}
 	if oid := catalog.TypeNameToOID(typeName); oid != catalog.OIDText || strings.EqualFold(typeName, "text") {
@@ -141,7 +167,18 @@ func enumIn(ctx *Context, et *catalog.EnumType, label string, pos int) (float64,
 // codec stores one dimension only).
 func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) {
 	s := strings.TrimSpace(text)
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' || arrayLiteralHasNestedBrace(s[1:len(s)-1]) {
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return text, nil
+	}
+	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
+		if uses, err := usesDomain(ctx, catalog.Type{Name: elemType}); !uses || err != nil {
+			return text, err
+		}
+		for _, sub := range splitArrayElements(s) {
+			if _, err := arrayInElems(ctx, elemType, sub, pos); err != nil {
+				return "", err
+			}
+		}
 		return text, nil
 	}
 	delim := array.ElemDelim(elemType)
@@ -153,6 +190,9 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 			b.WriteByte(delim)
 		}
 		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+			if err := checkNullOf(ctx, catalog.Type{Name: elemType}); err != nil {
+				return "", err
+			}
 			b.WriteString("NULL")
 			continue
 		}
@@ -164,7 +204,7 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 			b.WriteString("NULL")
 			continue
 		}
-		b.WriteString(quoteArrayTextElem(string(d.AppendValueText(nil))))
+		b.WriteString(quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elemType}, d)))
 	}
 	b.WriteByte('}')
 	return b.String(), nil
@@ -231,13 +271,7 @@ func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context
 	elemType, _ := strings.CutSuffix(x.ReturnType, "[]")
 	var elems []string
 	if !arr.IsNull() {
-		for _, e := range parseTextArrayElemsDelim(arr.StringValue(), array.ElemDelim(elemType)) {
-			if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
-				elems = append(elems, "NULL")
-			} else {
-				elems = append(elems, quoteArrayTextElem(e.Text))
-			}
-		}
+		elems = quotedArrayElems(arr.StringValue(), elemType)
 	}
 	const maxArraySize = 134217727
 	i := subD.Int
@@ -262,8 +296,22 @@ func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context
 		if err != nil {
 			return NullDatum, err
 		}
-		elems[i-1] = quoteArrayTextElem(string(d.AppendValueText(nil)))
+		elems[i-1] = quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elemType}, d))
 	}
 	delim := string(array.ElemDelim(elemType))
 	return NewStringDatum("{" + strings.Join(elems, delim) + "}"), nil
+}
+
+// quotedArrayElems splits the text of an array into the texts of its elements,
+// quoted as they are in the array.
+func quotedArrayElems(text, elemType string) []string {
+	var elems []string
+	for _, e := range parseTextArrayElemsDelim(text, array.ElemDelim(elemType)) {
+		if !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL") {
+			elems = append(elems, "NULL")
+		} else {
+			elems = append(elems, quoteArrayTextElem(e.Text))
+		}
+	}
+	return elems
 }

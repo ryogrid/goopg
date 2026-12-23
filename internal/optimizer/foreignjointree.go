@@ -389,7 +389,7 @@ func (b *foreignTreeBuilder) offerJoin(t *foreignTree) error {
 	case JoinTypeFull:
 		j.Type = parser.JoinFull
 	case JoinTypeSemi:
-		// Those of unnestSubqueriesInPlan have conditions outside Predicate.
+		// Without a condition of its own it is not worth a query.
 		if t.need == b.need {
 			return nil
 		}

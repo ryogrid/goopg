@@ -14,22 +14,23 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// TestAnyPullupConjunctRefusesNonPlainEquality pins the recognition gate.
+// TestAnyPullupConjunct pins the recognition gate.
 // NOT IN is the important one: it is `<> ALL`, an ALL_SUBLink, and PG's
 // pull_up_sublinks converts ANY and EXISTS only — the three-valued NULL
 // semantics of `<> ALL` are not an anti-join's (one NULL inner row makes the
 // predicate NULL where an anti-join would emit the outer row).
-func TestAnyPullupConjunctRefusesNonPlainEquality(t *testing.T) {
+func TestAnyPullupConjunct(t *testing.T) {
 	body := &parser.SelectStmt{}
 	operand := &ColumnRef{Index: 0, Name: "k"}
 
 	if _, ok := anyPullupConjunct(&InExpr{Operand: operand, Subquery: body}); !ok {
 		t.Fatal("a plain IN over a retained body must be recognised")
 	}
+	if _, ok := anyPullupConjunct(&InExpr{Operand: operand, Subquery: body, AnyOp: parser.OpLt}); !ok {
+		t.Fatal("op ANY over a retained body must be recognised")
+	}
 	cases := map[string]*InExpr{
 		"NOT IN":           {Operand: operand, Subquery: body, Negated: true},
-		"<> ANY":           {Operand: operand, Subquery: body, NotEqualAny: true},
-		"op ANY":           {Operand: operand, Subquery: body, AnyOp: parser.OpLt},
 		"ALL":              {Operand: operand, Subquery: body, AllOp: true},
 		"no retained body": {Operand: operand},
 		"no operand":       {Subquery: body},

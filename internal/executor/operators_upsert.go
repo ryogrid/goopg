@@ -61,6 +61,7 @@ import (
 //     M0017-0003 inherits — non-arbiter indexes are populated via
 //     CREATE INDEX backfill.
 type upsertOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Insert
 	updCols      map[string]bool // updateColumns' cache
 	ctx          *Context
@@ -288,7 +289,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
 		// insertOp.Next).
-		if err := coerceRowForConstraintChecks(parentCols, inserted, func(i int) bool { return !upsertMissing[i] }, o.ctx, o.plan.Pos()); err != nil {
+		if err := coerceAssigned(parentCols, inserted, func(i int) bool { return !upsertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
+			return assignedBy(o.plan, o.child, i)
+		}); err != nil {
 			return nil, err
 		}
 		if err := applyDefaultNumericTypmods(parentCols, inserted, upsertMissing, o.ctx, o.plan.Pos()); err != nil {
@@ -339,8 +342,8 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				return nil, ferr
 			}
 			if leaf == nil {
-				return nil, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}
+				return nil, (&ExecError{Code: "23514", Pos: o.plan.Pos(),
+					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}).aboutTable(o.plan.Table)
 			}
 			rel = o.ctx.Catalog.RelFileNode(leaf)
 			cols = leaf.Columns
@@ -550,10 +553,10 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					}
 					if o.ctx.TxnMgr != nil && hasInProgress {
 						globalSpecReg.RegisterXIDWait(o.ctx.backendPID(), o.ctx.Tx.XID, inProgressXID)
-						werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
+						err := waitForXact(o.ctx, inProgressXID)
 						globalSpecReg.DeregisterXIDWait(o.ctx.Tx.XID)
-						if werr != nil {
-							return nil, statementCanceled(werr)
+						if err != nil {
+							return nil, err
 						}
 					}
 					if isInFlightInsert && o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
@@ -733,6 +736,9 @@ func (o *upsertOp) routeAndOpenLeaf(inserted Row) (*catalog.Table, *nbtree.BTree
 	leaf, leafErr := routeToPartition(o.plan.Table, inserted, im, o.ctx)
 	if leafErr != nil {
 		return nil, nil, leafErr
+	}
+	if err := o.leaves.lock(o.ctx, o.plan.Table, leaf); err != nil {
+		return nil, nil, err
 	}
 	if o.leafTrees == nil {
 		o.leafTrees = make(map[uint32]*nbtree.BTree)
@@ -948,27 +954,11 @@ func (o *upsertOp) probeArbiterWaiting(rel storage.RelFileNode, cols []catalog.C
 		if !hasInProgress {
 			ptr, row, found, err := o.probeArbiterByKey(rel, cols, arbKey); return arbKey, ptr, row, found, err
 		}
-		qctx := o.ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		if o.ctx.TxnMgr != nil {
-			// The wait joins the wait-for graph, so a cycle is a deadlock error
-			// rather than a hang.
-			if o.ctx.Tx.XID != storage.InvalidTransactionID {
-				if registerWFGAndCheckCycle(o.ctx.Tx.XID, inProgressXID) {
-					return nil, storage.ItemPointer{}, nil, false, &ExecError{Code: "40P01", Pos: o.plan.Pos(), Message: "deadlock detected"}
-				}
-			}
-			werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
-			if o.ctx.Tx.XID != storage.InvalidTransactionID {
-				deregisterWFG(o.ctx.Tx.XID)
-			}
-			if werr != nil {
-				// "No conflict" would store a second row with the key: applyInsert
-				// does not check the arbiter index again.
-				return nil, storage.ItemPointer{}, nil, false, statementCanceled(werr)
-			}
+		if err := waitForXact(o.ctx, inProgressXID); err != nil {
+			// "No conflict" would store a second row with the key: applyInsert
+			// does not check the arbiter index again.
+			err.Pos = o.plan.Pos()
+			return nil, storage.ItemPointer{}, nil, false, err
 		}
 		// M0100-0005x: under RR / SERIALIZABLE, if the in-flight conflict
 		// was an INSERT (Case 1 — xmin in-progress) and the inserter
@@ -1071,7 +1061,7 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 			// For an updater-bearing multixact (IS_MULTI set, LOCK_ONLY clear)
 			// t_xmax is a MultiXactId — wait on its updater member, never on the
 			// raw MultiXactId.
-			if xmax != storage.InvalidTransactionID && !own(xmax) && !storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
+			if xmax != storage.InvalidTransactionID && !storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
 				effXmax := xmax
 				if storage.IsHeapTupleXmaxMulti(tuple.Header.Infomask) {
 					effXmax = multixactUpdaterXID(o.ctx.MultiXact, xmax)
@@ -1085,31 +1075,8 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 					return false
 				}
 			}
-			// Case 3: lock-only xmax (SELECT FOR UPDATE/SHARE) from a live
-			// transaction. Upstream _bt_check_unique blocks via
-			// ConditionalLockTuple until the lock holder releases, then
-			// re-probes. The row is still live (xmin settled, xmax is only a
-			// lock stamp) — we must wait because the lock holder may
-			// subsequently UPDATE or DELETE the conflicting row before
-			// committing, changing the arbiter outcome. For a lock-only
-			// multixact t_xmax is a MultiXactId of lock holders — wait on one
-			// live holder (the re-probe loop drains the rest), never on the
-			// MultiXactId itself.
-			if xmax != storage.InvalidTransactionID && !own(xmax) && storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
-				xminSettled := own(xmin) || o.ctx.Snap.SeesCommittedXID(xmin)
-				if xminSettled && o.ctx.TxnMgr != nil {
-					waitXID := xmax
-					if storage.IsHeapTupleXmaxMulti(tuple.Header.Infomask) {
-						waitXID = multixactFirstActiveMember(o.ctx.MultiXact, o.ctx.TxnMgr, own, xmax)
-					}
-					if waitXID != storage.InvalidTransactionID && o.ctx.TxnMgr.IsXIDActive(waitXID) {
-						foundXID = waitXID
-						case1 = false
-						stop = true
-						return false
-					}
-				}
-			}
+			// A row that is only locked is a conflict at once (HeapTupleSatisfiesDirty):
+			// DO NOTHING does not wait, and DO UPDATE locks the row afterwards.
 			return true // settled member — try the HOT successor
 		})
 		slot.RUnlock()
@@ -1467,13 +1434,10 @@ func (o *upsertOp) onConflictUpdateTouchesKeyColumn() bool {
 		return false
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if idx == nil || (!idx.Unique && !idx.Primary) {
+		if !isKeyIndex(idx) {
 			continue
 		}
 		for _, col := range idx.Columns {
-			if col == "" { // expression index column — no plain name to match
-				continue
-			}
 			if _, ok := setCols[col]; ok {
 				return true
 			}

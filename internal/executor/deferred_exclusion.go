@@ -225,12 +225,12 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 		return err
 	}
 	if live >= 2 {
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23P01",
 			Pos:     0,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
 }
@@ -291,12 +291,12 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 	if overlapCount >= 2 {
 		detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
 			pgQuoteIdent(excColName), boxStr, pgQuoteIdent(excColName), existBox)
-		return &ExecError{
+		return (&ExecError{
 			Code:    "23P01",
 			Pos:     0,
 			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
 			Detail:  detail,
-		}
+		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
 }

@@ -63,7 +63,6 @@ var fdwDMLJoinDiffers = differs(map[string][]string{
 	},
 	"a subquery in RETURNING makes all columns come back": {
 		`\plan DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.id, (SELECT b FROM loc WHERE loc.a = t2.w)`,
-		`DELETE FROM t1 USING t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.id, (SELECT b FROM loc WHERE loc.a = t2.w)`,
 	},
 	"the columns of a row are fetched, not the row": {
 		`\plan UPDATE t1 SET b = t2.c FROM t2 WHERE t1.id = t2.id AND t2.w < 4 RETURNING t2.w, t2, t1`,

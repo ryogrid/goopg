@@ -28,7 +28,7 @@ func TestCollectAllViewTransitiveDepsExcludesStartOnCycle(t *testing.T) {
 	if err := runDDL(t, ctx, `CREATE TABLE lock_tbl1a (a BIGINT)`); err != nil {
 		t.Fatalf("CREATE TABLE lock_tbl1a: %v", err)
 	}
-	if err := runDDL(t, ctx, `CREATE VIEW lock_view2 AS SELECT * FROM lock_tbl1, lock_tbl1a`); err != nil {
+	if err := runDDL(t, ctx, `CREATE VIEW lock_view2(a, b) AS SELECT * FROM lock_tbl1, lock_tbl1a`); err != nil {
 		t.Fatalf("CREATE VIEW lock_view2: %v", err)
 	}
 	if err := runDDL(t, ctx, `CREATE VIEW lock_view3 AS SELECT * FROM lock_view2`); err != nil {

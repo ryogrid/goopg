@@ -408,7 +408,7 @@ func TestVacuumTailTruncation(t *testing.T) {
 	if n, _ := pool.NBlocks(rel); int(n) != nBlocks {
 		t.Fatalf("pre-truncate nblocks=%d want %d", n, nBlocks)
 	}
-	st, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Truncate: true})
+	st, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Truncate: true, LockForTruncate: noOthers})
 	if err != nil {
 		t.Fatalf("vacuum: %v", err)
 	}
@@ -418,6 +418,56 @@ func TestVacuumTailTruncation(t *testing.T) {
 	}
 	if walCalls != 1 {
 		t.Fatalf("wal truncate calls=%d want 1", walCalls)
+	}
+}
+
+// A row that another session puts into the empty tail before VACUUM has the
+// relation for itself keeps its page; without the lock nothing is cut off.
+func TestVacuumTailTruncationLooksAgain(t *testing.T) {
+	pool, _, rel, cleanup := newRel(t)
+	defer cleanup()
+	mvccMgr := transam.NewManager()
+	tx, err := mvccMgr.Begin(transam.IsolationReadCommitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	xid, err := mvccMgr.AssignXID(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx.XID = xid
+	mvccMgr.Commit(tx)
+	if _, err := pool.ExtendRelationBatch(rel, 6); err != nil {
+		t.Fatal(err)
+	}
+	row := func(blk storage.BlockNumber) {
+		addTuple(t, pool, rel, blk, storage.NewHeapTuple(xid, storage.InvalidTransactionID, []byte("v")))
+	}
+	row(0)
+	vacuum := func(lock func() (TruncateLock, bool)) storage.BlockNumber {
+		t.Helper()
+		if _, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Truncate: true, LockForTruncate: lock}); err != nil {
+			t.Fatal(err)
+		}
+		n, err := pool.NBlocks(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := vacuum(nil); n != 6 {
+		t.Fatalf("no lock: %d pages, want 6", n)
+	}
+	if n := vacuum(func() (TruncateLock, bool) { row(3); return noOthers() }); n != 4 {
+		t.Fatalf("row in page 3: %d pages, want 4", n)
+	}
+	s, err := pool.Pin(storage.BufferTag{Rel: rel, Block: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Unpin(s)
+	if tup, err := storage.PageGetHeapTuple(s.Page(), 1); err != nil || string(tup.Data) != "v" {
+		t.Fatalf("the row is lost: %v %q", err, tup.Data)
 	}
 }
 
@@ -455,7 +505,7 @@ func TestVacuumTailTruncationThreshold(t *testing.T) {
 				fsm.RecordFreeSpace(rel, b, 8000)
 			}
 			pool.SetLogSmgrTruncateTo(func(storage.RelFileNode, storage.BlockNumber) error { return nil })
-			if _, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{FSM: fsm, Truncate: true}); err != nil {
+			if _, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{FSM: fsm, Truncate: true, LockForTruncate: noOthers}); err != nil {
 				t.Fatalf("vacuum: %v", err)
 			}
 			n, _ := pool.NBlocks(rel)
@@ -504,7 +554,7 @@ func TestVacuumTailTruncationKeepsVMSkippedBlocks(t *testing.T) {
 
 	pool.SetLogSmgrTruncateTo(func(rel storage.RelFileNode, keep storage.BlockNumber) error { return nil })
 
-	st, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{VM: vm, Truncate: true})
+	st, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{VM: vm, Truncate: true, LockForTruncate: noOthers})
 	if err != nil {
 		t.Fatalf("vacuum: %v", err)
 	}
@@ -556,7 +606,7 @@ func TestVacuumTailTruncationDropsUnusedTail(t *testing.T) {
 	// Pass 1: the index-less scan leaves dead items LP_DEAD for the
 	// (simulated) index pass; LP_DEAD still counts as used, so no
 	// truncation may happen yet.
-	st1, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Truncate: true})
+	st1, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Truncate: true, LockForTruncate: noOthers})
 	if err != nil {
 		t.Fatalf("vacuum pass 1: %v", err)
 	}
@@ -572,7 +622,7 @@ func TestVacuumTailTruncationDropsUnusedTail(t *testing.T) {
 	}
 
 	// Pass 2: the tail is now UNUSED-only and must go.
-	if _, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Truncate: true}); err != nil {
+	if _, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{Truncate: true, LockForTruncate: noOthers}); err != nil {
 		t.Fatalf("vacuum pass 2: %v", err)
 	}
 	if n, _ := pool.NBlocks(rel); n != filled {
@@ -610,7 +660,7 @@ func TestVacuumTailTruncationTruncatesVM(t *testing.T) {
 
 	// Aggressive disables the VM page skip so the stale tail bits cannot
 	// make the empty tail look non-empty through the skip path.
-	if _, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{VM: vm, Truncate: true, Aggressive: true}); err != nil {
+	if _, err := VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{VM: vm, Truncate: true, LockForTruncate: noOthers, Aggressive: true}); err != nil {
 		t.Fatalf("vacuum: %v", err)
 	}
 	if n, _ := pool.NBlocks(rel); n != filled {
@@ -631,4 +681,9 @@ func TestVacuumTailTruncationTruncatesVM(t *testing.T) {
 	if vm.AllVisible(rel, filled) {
 		t.Fatalf("re-extended block %d inherited a stale ALL_VISIBLE bit", filled)
 	}
+}
+
+// noOthers is VacuumOptions.LockForTruncate where nobody else is.
+func noOthers() (TruncateLock, bool) {
+	return TruncateLock{Release: func() {}, Wanted: func() bool { return false }}, true
 }

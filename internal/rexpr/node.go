@@ -2,62 +2,6 @@ package rexpr
 
 import "github.com/goopg/goopg/internal/optimizer"
 
-// Type OIDs the code names (pg_type_d.h).
-const (
-	boolOID                    = 16
-	byteaOID                   = 17
-	charOID                    = 18
-	nameOID                    = 19
-	int8OID                    = 20
-	int2OID                    = 21
-	int2vectorOID              = 22
-	int4OID                    = 23
-	textOID                    = 25
-	oidOID                     = 26
-	tidOID                     = 27
-	oidvectorOID               = 30
-	jsonOID                    = 114
-	float4OID                  = 700
-	float8OID                  = 701
-	unknownOID                 = 705
-	bpcharOID                  = 1042
-	varcharOID                 = 1043
-	dateOID                    = 1082
-	timeOID                    = 1083
-	timestampOID               = 1114
-	timestamptzOID             = 1184
-	intervalOID                = 1186
-	timetzOID                  = 1266
-	bitOID                     = 1560
-	varbitOID                  = 1562
-	numericOID                 = 1700
-	recordOID                  = 2249
-	recordArrayOID             = 2287
-	anyOID                     = 2276
-	anyArrayOID                = 2277
-	anyElementOID              = 2283
-	anyNonArrayOID             = 2776
-	anyEnumOID                 = 3500
-	jsonbOID                   = 3802
-	anyRangeOID                = 3831
-	anyMultirangeOID           = 4537
-	anyCompatibleMultirangeOID = 4538
-	anyCompatibleOID           = 5077
-	anyCompatibleArrayOID      = 5078
-	anyCompatibleNonArrayOID   = 5079
-	anyCompatibleRangeOID      = 5080
-	textArrayOID               = 1009
-)
-
-// RecordOID is the type of a row without a type of its own.
-const RecordOID = recordOID
-
-// Collation OIDs (pg_collation_d.h).
-const (
-	DefaultCollationOID = 100
-	CCollationOID       = 950
-)
-
 // CoercionForm is primnodes.h's: how a function call or cast was written.
 type CoercionForm uint8
 
@@ -105,6 +49,8 @@ type Const struct {
 	Base
 	Value  string
 	IsNull bool
+	// Object is the OID that a constant of a reg* type holds; Value is a name.
+	Object uint32
 }
 
 // ParamKind is nodes.h's, reduced to what expressions here can hold.

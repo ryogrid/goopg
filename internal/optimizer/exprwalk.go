@@ -672,7 +672,7 @@ func exprSelfKey(e Expr) (string, bool) {
 		if x.Op != nil {
 			return fmt.Sprintf("op:%d/%s", x.Op.OID, x.Op.Quantifier), true
 		}
-		return fmt.Sprintf("fn:%s/%t/%t", strings.ToLower(x.Name), x.Star, x.Variadic), true
+		return fmt.Sprintf("fn:%s/%t/%t/%d", strings.ToLower(x.Name), x.Star, x.Variadic, x.RoutineOID), true
 	case *RowExpr:
 		return "row", true
 	case *CaseExpr:

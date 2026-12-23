@@ -20,6 +20,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/access/transam/control"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
@@ -82,14 +83,8 @@ type Runtime struct {
 	// See docs/design/0005-0001-streaming-replication-architecture.md.
 	Standby bool
 
-	// NextMultiXact is pg_control's checkPointCopy.nextMulti as read at
-	// Open time — the MultiXactId the previous run would have handed out
-	// next. cmd/goopg seeds the process-shared multixact.Store from it
-	// (multixact.NewStoreAt) so a restarted cluster does not re-issue
-	// MultiXactIds the pre-restart run already stamped into tuple xmax
-	// fields. 0 when there was no usable control file; NewStoreAt clamps
-	// that up to FirstMultiXactId. M0131-S20.4.
-	NextMultiXact uint32
+	// MultiXact is the cluster's MultiXactIds (pg_multixact).
+	MultiXact *multixact.Store
 
 	// Recovery is true when `<DataDir>/recovery.signal` was present
 	// at Open time. cmd/goopg start uses this to enter archive recovery
@@ -512,6 +507,23 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: stamp pg_control DB_IN_CRASH_RECOVERY: %w", err)
+	}
+
+	// Before the first checkpoint, which records its counters, and before
+	// anything prunes. In storage a multi's updater is known by this hook only,
+	// for the import cycle.
+	mxStore, err := multixact.Open(abs, multixact.MultiXactId(recov.nextMulti), recov.nextMultiOffset)
+	if err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: %w", err)
+	}
+	storage.ResolveMultiUpdater = func(xmax storage.TransactionID) (storage.TransactionID, bool, bool) {
+		members, ok := mxStore.Members(multixact.MultiXactId(xmax))
+		if !ok {
+			return storage.InvalidTransactionID, false, false
+		}
+		upd, hasUpdater := multixact.GetUpdateXid(members)
+		return upd, hasUpdater, true
 	}
 
 	// M0131-S20.3: sweep every pg_internal.init in the cluster before a
@@ -2559,6 +2571,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// load them (a fork an older binary's shutdown wrote is neither).
 	var vmLogging, vmCapability atomic.Bool
 	vmCapability.Store(readGoopgFeatures(abs)[storage.VMWALLoggedFeature])
+	// multisRepaired: repairLostMultiXacts ran. The feature that says so is set
+	// after a checkpoint, for until then a crash can bring the old pages back.
+	var multisRepaired atomic.Bool
 	cp := xlog.NewCheckpointer(pool, walWriter, xlog.CheckpointerConfig{
 		DataDir:             abs,
 		SegmentSize:         walCfg.SegmentSize,
@@ -2645,6 +2660,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// mirroring upstream's Insert->fullPageWrites sample.
 		TimelineIDFn:     walWriter.TimelineID,
 		FullPageWritesFn: pool.FullPageWrites,
+		NextMultiXactFn:  mxStore.Counters,
 		// M0106-0011 follow-up (b): regenerate pg_internal.init after
 		// each checkpoint so PG standbys can always attach. Uses
 		// WithRelCacheInitLock to prevent TOCTOU races with concurrent
@@ -2658,6 +2674,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		PostCheckpointFn: func() error {
 			if abs == "" {
 				return nil
+			}
+			if multisRepaired.CompareAndSwap(true, false) {
+				if err := addGoopgFeature(abs, multiXactFilesFeature); err != nil {
+					multisRepaired.Store(true)
+					return err
+				}
 			}
 			return catalog.WithRelCacheInitLock(func() error {
 				return bootstrapRelcacheInitFiles(abs)
@@ -2728,6 +2750,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			commitStampMu.Unlock()
 			if err := clog.FlushAll(); err != nil {
 				return err
+			}
+			if !opts.FsyncDisabled {
+				if err := mxStore.Sync(); err != nil {
+					return fmt.Errorf("sync pg_multixact: %w", err)
+				}
 			}
 			// M0146-0063: the visibility map's forks are saved before the
 			// checkpoint record, like every other page the redo pointer
@@ -3332,7 +3359,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		DataDir:        abs,
 		Standby:        standby,
 		Recovery:       recovery,
-		NextMultiXact:  recov.nextMulti,
+		MultiXact:      mxStore,
 		FSM:            storage.NewFSM(),
 		VM:             vm,
 	}
@@ -3492,6 +3519,16 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
+	}
+
+	if !standby && !recovery && !readGoopgFeatures(abs)[multiXactFilesFeature] {
+		if err := repairLostMultiXacts(abs, pool, vm, cat, mxStore, txnMgr.IsPreparedXID); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: look for lost MultiXactIds: %w", err)
+		}
+		multisRepaired.Store(true)
 	}
 
 	// Background WAL writer loop (M0042-0003): timer-driven periodic flush

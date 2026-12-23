@@ -69,6 +69,7 @@ package optimizer
 // observer.
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -188,9 +189,7 @@ type joinlistProblem struct {
 
 	// corrAbove reports that this problem's statement reads an outer query
 	// level (a current-scope OuterColumnRef in its WHERE or searched ON
-	// quals): post-hoc machinery above the tree reads body-local columns no
-	// statement-level collector can see — the unnest rewrite's decorrelated
-	// group keys and probe keys. Parent-aware narrowing is declined here
+	// quals). Parent-aware narrowing is declined here, see exprHasOuterRef
 	// (the Slice-2 arms still run). Set by the seam, which owns the
 	// resolved predicate; subquery interiors are stepped over, so only the
 	// body's own correlation declines it. Take2 P4-01 Slice 3.
@@ -630,6 +629,22 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				it.lo, it.hi)
 		}
 		itemSpans[i] = sp
+	}
+	for i := range infos {
+		if infos[i].lateral == 0 {
+			continue
+		}
+		var need RelSet
+		for k, it := range items {
+			if r := leafRangeRelSet(it.lo, it.hi); relsOverlap(infos[i].lateral, r) {
+				need |= RelSet(1) << uint(k)
+				infos[i].lateral &^= r
+			}
+		}
+		if infos[i].lateral != 0 {
+			return joinlistRel{}, errors.New("join search: a LATERAL leaf reads a relation outside its problem")
+		}
+		infos[i].lateral = need
 	}
 
 	// C-04a fix (Q72): `root->join_info_list` is written in STATEMENT-LEAF

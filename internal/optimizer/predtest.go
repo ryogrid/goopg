@@ -464,15 +464,9 @@ func (p *prover) strictFunction(x *FuncCall) bool {
 	if x.Op != nil || x.Star || x.Variadic {
 		return false
 	}
-	if rs := p.im.Routines(); rs != nil {
-		if found := rs.LookupByName(parser.ObjectName{Name: strings.ToLower(x.Name)}); len(found) > 0 {
-			for _, r := range found {
-				if !r.Strict {
-					return false
-				}
-			}
-			return true
-		}
+	if x.RoutineOID != 0 {
+		r := x.Routine(p.cat)
+		return r != nil && r.Strict
 	}
 	oids := make([]uint32, len(x.Args))
 	for i, a := range x.Args {

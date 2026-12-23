@@ -550,6 +550,10 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// method still won on cost (M0145-0029 follow-up).
 			p.DisabledNodes = prebuiltLeafDisabledNodes(cp, leaf)
 		}
+		if ri.lateral != 0 {
+			// PG's subquery scan path with required_outer = lateral_relids.
+			p.RequiredOuter, p.ParallelSafe = ri.lateral, false
+		}
 		addPath(rel, p, "joinsearch.prebuilt")
 		setCheapest(rel)
 	}

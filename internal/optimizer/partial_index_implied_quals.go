@@ -22,7 +22,7 @@ import "github.com/goopg/goopg/internal/catalog"
 
 // dropPartialIndexImpliedQuals applies the rule throughout the plan, sublink
 // bodies included.
-func dropPartialIndexImpliedQuals(root Node) Node {
+func dropPartialIndexImpliedQuals(cat catalog.Catalog, root Node) Node {
 	if root == nil || planTakesRowMarksOrModifies(root) {
 		return root
 	}
@@ -38,7 +38,7 @@ func dropPartialIndexImpliedQuals(root Node) Node {
 		}
 		setPlanChildrenInPlace(n, walk)
 		if f, ok := n.(*Filter); ok {
-			if kept, changed := partialIndexFilterResidue(f); changed {
+			if kept, changed := partialIndexFilterResidue(cat, f); changed {
 				if kept == nil {
 					return f.Child
 				}
@@ -54,7 +54,7 @@ func dropPartialIndexImpliedQuals(root Node) Node {
 // predicate of the partial index scanned directly below f implies. changed is
 // false when f is not over such a scan or nothing is implied; kept is nil when
 // every conjunct is.
-func partialIndexFilterResidue(f *Filter) (kept Expr, changed bool) {
+func partialIndexFilterResidue(cat catalog.Catalog, f *Filter) (kept Expr, changed bool) {
 	if f.Predicate == nil {
 		return nil, false
 	}
@@ -78,7 +78,7 @@ func partialIndexFilterResidue(f *Filter) (kept Expr, changed bool) {
 	if idx == nil || tbl == nil || !idx.HasPredicate {
 		return nil, false
 	}
-	pred, err := ResolveIndexPredicateOf(idx, tbl)
+	pred, err := ResolveIndexPredicateOf(cat, idx, tbl)
 	if err != nil || pred == nil {
 		return nil, false
 	}

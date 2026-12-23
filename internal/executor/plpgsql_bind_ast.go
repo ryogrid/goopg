@@ -169,7 +169,8 @@ func frameVarLiteral(cr *parser.ColumnRef, frame *plpgsqlFrame) (parser.Expr, bo
 		}
 		return typedDatumLiteral(cr.Pos(), frame.values[fi], frame.types[fi]), true
 	}
-	if !frame.isRecordVar(cr.Table) {
+	trigRow := frame.trig != nil && (strings.EqualFold(cr.Table, "old") || strings.EqualFold(cr.Table, "new"))
+	if !trigRow && !frame.isRecordVar(cr.Table) {
 		return nil, false
 	}
 	fi, ok := frame.lookup("_" + strings.ToLower(cr.Table) + "_" + strings.ToLower(cr.Column))
@@ -180,11 +181,10 @@ func frameVarLiteral(cr *parser.ColumnRef, frame *plpgsqlFrame) (parser.Expr, bo
 }
 
 // typedDatumLiteral spells d as a literal of type t — PG's parameter of the
-// variable's declared type. A record-typed value stays an untyped literal
-// (an anonymous record has no input function).
+// variable's declared type.
 func typedDatumLiteral(pos int, d Datum, t catalog.Type) parser.Expr {
 	name := strings.ToLower(t.Name)
-	untyped := name == "" || name == "unknown" || name == "record"
+	untyped := name == "" || name == "unknown"
 	var lit parser.Expr
 	switch {
 	case d.IsNull():
@@ -199,7 +199,7 @@ func typedDatumLiteral(pos int, d Datum, t catalog.Type) parser.Expr {
 		}
 		lit = parser.NewStringConst(pos, strconv.FormatInt(d.Int, 10))
 	default:
-		lit = parser.NewStringConst(pos, d.Format())
+		lit = parser.NewStringConst(pos, literalText(t, d))
 	}
 	if untyped {
 		return lit

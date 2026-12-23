@@ -99,6 +99,9 @@ type ForeignScan struct {
 
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
+	// needKey is the relationKey its columns have in need. The relation can get
+	// another number later, when its query is pulled up.
+	needKey string
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool

@@ -1,0 +1,236 @@
+-- Text and arrays made of typed values: concat, ||, format, casts, aggregates, records, PL/pgSQL.
+set timezone='Asia/Tokyo';set extra_float_digits=1;
+SET
+SET
+select concat_ws(',', 1, null, 1e20::float8, true), format('%5s|%-6s|%L', 1.5::float4, true, 1e20::float8), quote_literal(1e20::float8);
+ concat_ws |        format        | quote_literal 
+-----------+----------------------+---------------
+ 1,1e+20,t |   1.5|t     |'1e+20' | '1e+20'
+(1 row)
+
+select concat(variadic array['a',null,'NULL']), array_to_string(array['NULL', null,'b'], ','), array_to_string(array['NULL', null,'b'], ',', '*');
+ concat | array_to_string | array_to_string 
+--------+-----------------+-----------------
+ aNULL  | NULL,b          | NULL,*,b
+(1 row)
+
+select 'a'::char(5) || '|', '|' || 'a'::char(5) || '|', concat('a'::char(5), '|'), row('a'::char(5)), array['a'::char(5)], format('%s|','a'::char(5));
+ ?column? | ?column? | concat |    row    |   array   | format 
+----------+----------+--------+-----------+-----------+--------
+ a|       | |a|      | a    | | ("a    ") | {"a    "} | a    |
+(1 row)
+
+select true || 'x', 'x' || false, concat(true), true::text, array[true] || false, row(true);
+ ?column? | ?column? | concat | text | ?column? | row 
+----------+----------+--------+------+----------+-----
+ truex    | xfalse   | t      | true | {t,f}    | (t)
+(1 row)
+
+select array_append(array[1.5::float8], 1e20), array_prepend(1e20::float8, array[1.5::float8]), array[1e20::float8] || 1e-7::float8;
+ array_append | array_prepend |   ?column?    
+--------------+---------------+---------------
+ {1.5,1e+20}  | {1e+20,1.5}   | {1e+20,1e-07}
+(1 row)
+
+select array_append('{1,2}'::int[], null), array_append(null::int[], 3), array_append('{a}'::text[], 'b c'), array_prepend('NULL', '{a}'::text[]);
+ array_append | array_append | array_append | array_prepend 
+--------------+--------------+--------------+---------------
+ {1,2,NULL}   | {3}          | {a,"b c"}    | {"NULL",a}
+(1 row)
+
+select array_remove(array['2020-01-01'::date, '2020-01-02'], '2020-01-01'), array_position(array['2020-01-01'::date, '2020-01-02'], '2020-01-02');
+ array_remove | array_position 
+--------------+----------------
+ {2020-01-02} |              2
+(1 row)
+
+select array_fill('a b'::text, array[2]), array_fill(1e20::float8, array[2]);
+  array_fill   |  array_fill   
+---------------+---------------
+ {"a b","a b"} | {1e+20,1e+20}
+(1 row)
+
+select array['2020-01-01'::date, 'tomorrow'::text::date] is null, array['2020-01-01'::date, '2020-02-01'];
+ ?column? |          array          
+----------+-------------------------
+ f        | {2020-01-01,2020-02-01}
+(1 row)
+
+select array['12:00'::time, '13:00:00.5'], array['12:00+02'::timetz], array['1 day'::interval, '02:00'];
+         array         |     array     |       array        
+-----------------------+---------------+--------------------
+ {12:00:00,13:00:00.5} | {12:00:00+02} | {"1 day",02:00:00}
+(1 row)
+
+select string_agg(x::text::bytea, ','::bytea), pg_typeof(string_agg(x::text::bytea, ','::bytea)), string_agg('a','b') from generate_series(1,3) x;
+  string_agg  | pg_typeof | string_agg 
+--------------+-----------+------------
+ \x312c322c33 | bytea     | ababa
+(1 row)
+
+select string_agg(x::text::bytea, ','::bytea order by x desc) from generate_series(1,3) x;
+  string_agg  
+--------------
+ \x332c322c31
+(1 row)
+
+select percentile_disc(array[0.5, 1]) within group (order by d) from (values ('2020-01-01'::date), ('2020-01-02')) v(d);
+     percentile_disc     
+-------------------------
+ {2020-01-01,2020-01-02}
+(1 row)
+
+select percentile_disc(0.5) within group (order by d) from (values ('2020-01-01'::date), ('2020-01-02')) v(d);
+ percentile_disc 
+-----------------
+ 2020-01-01
+(1 row)
+
+create type c2 as (a timestamptz, b text, c float8, d bool);
+CREATE TYPE
+create table k(x c2, y c2[]);
+CREATE TABLE
+insert into k values (row('2020-01-01', 'ab', 1e20, true), array[row('2020-01-01', 'ab', 1e20, true)::c2]);
+INSERT 0 1
+select * from k; select (x).a, (x).b, (x).c, (x).d, (y[1]).a from k;
+                   x                   |                      y                      
+---------------------------------------+---------------------------------------------
+ ("2020-01-01 00:00:00+09",ab,1e+20,t) | {"(\"2020-01-01 00:00:00+09\",ab,1e+20,t)"}
+(1 row)
+
+           a            | b  |   c   | d |           a            
+------------------------+----+-------+---+------------------------
+ 2020-01-01 00:00:00+09 | ab | 1e+20 | t | 2020-01-01 00:00:00+09
+(1 row)
+
+select unnest(array[1.5::float8, 1e20]), pg_typeof(unnest(array[1.5::float8]));
+ unnest |    pg_typeof     
+--------+------------------
+    1.5 | double precision
+  1e+20 | double precision
+(2 rows)
+
+do $$ declare s text; d date := '2020-01-02'; r record; f float8 := 1e20; b bool := true; c c2; begin s := d; raise notice '%', s; s := f; raise notice '% %', s, f; s := b; raise notice '% %', s, b; 
+ select d as d1, f as f1, b as b1, 'v'::text as r1 into r; raise notice '% % % %', r, r.d1, r.f1, r.b1; c.a := d; c.c := f; raise notice '% %', c, c.a; end $$;
+NOTICE:  2020-01-02
+NOTICE:  1e+20 1e+20
+NOTICE:  true t
+NOTICE:  (2020-01-02,1e+20,t,v) 2020-01-02 1e+20 t
+NOTICE:  ("2020-01-02 00:00:00+09",,1e+20,) 2020-01-02 00:00:00+09
+DO
+create function mf(out a date, out b float8, out c bool) language sql as $$ select '2020-01-01'::date, 1e20::float8, true $$;
+CREATE FUNCTION
+create function mp(out a date, out b float8, out c bool) language plpgsql as $$ begin a := '2020-01-01'; b := 1e20; c := true; end $$;
+CREATE FUNCTION
+create function ms() returns table (a date, b float8) language plpgsql as $$ begin return query select '2020-01-01'::date, 1e20::float8; end $$;
+CREATE FUNCTION
+select mf(), mp(), ms(); select * from mf(), mp(), ms(); 
+          mf          |          mp          |         ms         
+----------------------+----------------------+--------------------
+ (2020-01-01,1e+20,t) | (2020-01-01,1e+20,t) | (2020-01-01,1e+20)
+(1 row)
+
+     a      |   b   | c |     a      |   b   | c |     a      |   b   
+------------+-------+---+------------+-------+---+------------+-------
+ 2020-01-01 | 1e+20 | t | 2020-01-01 | 1e+20 | t | 2020-01-01 | 1e+20
+(1 row)
+
+set datestyle = 'SQL, DMY'; 
+SET
+select mf(), mp(), ms(); select * from mf(), mp(), ms(); 
+          mf          |          mp          |         ms         
+----------------------+----------------------+--------------------
+ (01/01/2020,1e+20,t) | (01/01/2020,1e+20,t) | (01/01/2020,1e+20)
+(1 row)
+
+     a      |   b   | c |     a      |   b   | c |     a      |   b   
+------------+-------+---+------------+-------+---+------------+-------
+ 01/01/2020 | 1e+20 | t | 01/01/2020 | 1e+20 | t | 01/01/2020 | 1e+20
+(1 row)
+
+select * from k;
+                   x                    |                      y                       
+----------------------------------------+----------------------------------------------
+ ("01/01/2020 00:00:00 JST",ab,1e+20,t) | {"(\"01/01/2020 00:00:00 JST\",ab,1e+20,t)"}
+(1 row)
+
+select (x).a, (x).b, (x).c, (x).d, (y[1]).a from k;
+            a            | b  |   c   | d |            a            
+-------------------------+----+-------+---+-------------------------
+ 01/01/2020 00:00:00 JST | ab | 1e+20 | t | 01/01/2020 00:00:00 JST
+(1 row)
+
+select '2020-01-02'::date || 'x', array['2020-01-02'::date] || '2020-03-04'::date, array['2020-01-02'::date]::text;
+  ?column?   |        ?column?         |    array     
+-------------+-------------------------+--------------
+ 02/01/2020x | {02/01/2020,04/03/2020} | {02/01/2020}
+(1 row)
+
+select ('2020-01-02'::date)::varchar(5), ('2020-01-02'::date)::name, (1e20::float8)::varchar, 12.5::money::text;
+ varchar |    name    | varchar |  text  
+---------+------------+---------+--------
+ 02/01   | 02/01/2020 | 1e+20   | $12.50
+(1 row)
+
+-- PL/pgSQL assignments between date and time types
+create table z(tz timestamptz);
+CREATE TABLE
+do $$ declare a timestamptz; d date := '2020-01-02'; ts timestamp := '2020-01-02'; e timestamptz := '2020-01-02'; begin a := d; raise notice '%', a; a := ts; raise notice '%', a; ts := e; raise notice '%', ts; d := e; raise notice '%', d; insert into z(tz) values (d); insert into z(tz) values (ts); end $$;
+NOTICE:  02/01/2020 00:00:00 JST
+NOTICE:  02/01/2020 00:00:00 JST
+NOTICE:  02/01/2020 00:00:00
+NOTICE:  02/01/2020
+DO
+select * from z;
+           tz            
+-------------------------
+ 02/01/2020 00:00:00 JST
+ 02/01/2020 00:00:00 JST
+(2 rows)
+
+create function rt(d date) returns timestamptz language plpgsql as $$ begin return d; end $$;
+CREATE FUNCTION
+create function rn(d date) returns setof text language plpgsql as $$ begin return next d; return next d; end $$;
+CREATE FUNCTION
+select rt('2020-01-02'), rn('2020-01-02');
+           rt            |     rn     
+-------------------------+------------
+ 02/01/2020 00:00:00 JST | 02/01/2020
+ 02/01/2020 00:00:00 JST | 02/01/2020
+(2 rows)
+
+select generate_subscripts(array[1,2],1); select generate_subscripts('{{1,2},{3,4}}'::int[],2);
+ generate_subscripts 
+---------------------
+                   1
+                   2
+(2 rows)
+
+ generate_subscripts 
+---------------------
+                   1
+                   2
+(2 rows)
+
+select generate_subscripts(array[1,2],1), generate_subscripts('[3:4]={1,2}'::int[],1), generate_subscripts(array[1,2],3); select generate_subscripts(null::int[],1); select generate_subscripts(a,1) s, a from (values (array[1,2]),(array[3])) v(a) order by a, s;
+ generate_subscripts | generate_subscripts | generate_subscripts 
+---------------------+---------------------+---------------------
+                   1 |                   3 |                    
+                   2 |                   4 |                    
+(2 rows)
+
+ generate_subscripts 
+---------------------
+(0 rows)
+
+ s |   a   
+---+-------
+ 1 | {1,2}
+ 2 | {1,2}
+ 1 | {3}
+(3 rows)
+
+do $$ declare a text[] := '{"x y",null}'; d date[]; begin a[3] := 'b, c'; a[4] := 'NULL'; raise notice '%', a; d[1] := '2020-01-02'; d[2] := date '2020-03-04'; raise notice '%', d; end $$;
+NOTICE:  {"x y",NULL,"b, c","NULL"}
+NOTICE:  {02/01/2020,04/03/2020}
+DO

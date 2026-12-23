@@ -75,7 +75,7 @@ func buildIndexOrderedScan(seqScan *SeqScan, idx *catalog.Index, aggNode *Aggreg
 	oldSchema := seqScan.Output()
 	nonNarrowing := func() (Node, bool) {
 		return &IndexScan{
-			pos: seqScan.pos, Table: seqScan.Table, Alias: seqScan.Alias,
+			pos: seqScan.pos, Table: seqScan.Table, Alias: seqScan.Alias, LockParentOID: seqScan.LockParentOID,
 			Index: idx, schema: oldSchema,
 			SmallDim: seqScan.SmallDim, UniqueKeys: seqScan.UniqueKeys,
 		}, true
@@ -252,7 +252,7 @@ func buildIndexOrderedScan(seqScan *SeqScan, idx *catalog.Index, aggNode *Aggreg
 	}
 
 	ios := &IndexOnlyScan{
-		pos: seqScan.pos, Table: seqScan.Table, Alias: seqScan.Alias, RTID: seqScan.RTID, Index: idx,
+		pos: seqScan.pos, Table: seqScan.Table, Alias: seqScan.Alias, RTID: seqScan.RTID, LockParentOID: seqScan.LockParentOID, Index: idx,
 		Covered: covered, schema: newSchema,
 	}
 	aggNode.GroupExprs = newGroupExprs

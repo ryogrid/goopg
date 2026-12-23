@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // TestArrayIndexOnlyScanReadsHeapForRefusedElement reproduces the defect this
@@ -215,7 +217,7 @@ func TestArrayIndexOnlyScanAnswersFromKey(t *testing.T) {
 			if len(rows) != 1 {
 				t.Fatalf("rows=%d want 1 (%v)", len(rows), rows)
 			}
-			if got := rows[0][0].Format(); got != c.want {
+			if got := OutputText(ctx, catalog.Type{Name: c.name, IsArray: true}, rows[0][0]); got != c.want {
 				t.Errorf("row=%q want %q", got, c.want)
 			}
 		})

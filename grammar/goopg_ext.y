@@ -2058,26 +2058,11 @@ fn_drop_extras:
 
 call_stmt:
 		CALL qualified_name
-			{ $$ = NewCallStmt($<p>1, objectNameFromQn($2), nil, nil) }
-	| CALL qualified_name '(' opt_call_named_args ')'
+			{ $$ = callStmt($<p>1, $<p>2, objectNameFromQn($2), &callArgs{}) }
+	| CALL qualified_name '(' opt_func_arg_list ')'
 			{
-				ca := $4.(*namedCallArgs)
-				$$ = NewCallStmt($<p>1, objectNameFromQn($2), ca.exprs, ca.names())
+				$$ = callStmt($<p>1, $<p>2, objectNameFromQn($2), $4.(*callArgs))
 			}
-
-opt_call_named_args:
-		/* empty */                { $$ = &namedCallArgs{exprs: []Expr{}} }
-	| call_named_arg_list          { $$ = $1 }
-
-call_named_arg_list:
-		call_named_arg                             { $$ = appendNamedCallArg(nil, $1.(callArg)) }
-	| call_named_arg_list ',' call_named_arg       { $$ = appendNamedCallArg($1.(*namedCallArgs), $3.(callArg)) }
-
-/* CALL's named form is `name => value` ONLY — legacy's `:=` handling lives in
-   the function-call path, not here (function.go parseCallStatement). */
-call_named_arg:
-		a_expr                              { $$ = callArg{expr: $1} }
-	| a_expr EQUALS_GREATER a_expr          { $$ = callArg{expr: $3, name: exprIdentName($1), named: true} }
 
 /* ============================================================================
    P5.3 — utility statements: transaction control (SAVEPOINT / RELEASE),
@@ -2402,21 +2387,20 @@ opt_nowait:
    last yacc-side rejects in already-routed classes.
 
    INTO is optional in legacy (parser.go parseMerge accepts a bare `MERGE t`),
-   and both the target and the source are base_table_refs — the same
-   nonterminal UPDATE/DELETE use — so a parenthesised sub-select source with an
-   alias comes for free.
+   the target is a base_table_ref, the nonterminal UPDATE/DELETE use, and the
+   source a table_ref, which may be a join.
    ========================================================================= */
 
 merge_stmt:
-		MERGE opt_INTO_kw base_table_ref USING base_table_ref ON a_expr merge_when_list opt_returning
-			{ $$ = NewMergeStmt($<p>1, $3, $5, $7, $8, $9) }
+		MERGE opt_INTO_kw base_table_ref USING table_ref ON a_expr merge_when_list opt_returning
+			{ $$ = setReturning(NewMergeStmt($<p>1, $3, joinOperand(yylex.(*lexerState), $5), $7, $8), $9) }
 	/* gram.y MergeStmt: opt_with_clause MERGE INTO … (M0146-0085). Anchored at
 	   the MERGE keyword, as `with_clause DELETE_P` anchors at DELETE. */
-	| with_clause MERGE opt_INTO_kw base_table_ref USING base_table_ref ON a_expr merge_when_list opt_returning
+	| with_clause MERGE opt_INTO_kw base_table_ref USING table_ref ON a_expr merge_when_list opt_returning
 			{
-				m := NewMergeStmt($<p>2, $4, $6, $8, $9, $10)
+				m := NewMergeStmt($<p>2, $4, joinOperand(yylex.(*lexerState), $6), $8, $9)
 				m.With = $1
-				$$ = m
+				$$ = setReturning(m, $10)
 			}
 
 opt_INTO_kw:
@@ -3489,9 +3473,9 @@ alter_domain_action:
 	| SET DEFAULT a_expr                      { e := $3; $$ = altDomDefault(e) }
 	| DROP DEFAULT                            { $$ = altDomAction("dropdefault") }
 	/* NOT VALID rides the domain constraint too (gram.y AlterDomainStmt's
-	   ConstraintAttributeSpec); legacy parses and drops it. */
-	| ADD_P check_body opt_constr_attrs               { $$ = altDomAddCheck(yylex, "", $<p>2) }
-	| ADD_P CONSTRAINT ColId check_body opt_constr_attrs { $$ = altDomAddCheck(yylex, $3, $<p>4) }
+	   ConstraintAttributeSpec). */
+	| ADD_P check_body opt_constr_attrs               { $$ = altDomAddCheck(yylex, "", $<p>2, $3) }
+	| ADD_P CONSTRAINT ColId check_body opt_constr_attrs { $$ = altDomAddCheck(yylex, $3, $<p>4, $5) }
 	/* The drop behaviour is parsed and DROPPED — AlterDomainStmt has no field
 	   for it, and ddl.go consumes the word the same way. */
 	| DROP CONSTRAINT opt_if_exists_drop ColId opt_drop_behavior { $$ = altDomDropConstraint($3, $4) }

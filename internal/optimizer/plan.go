@@ -371,7 +371,7 @@ type ExistsExpr struct {
 	//
 	// `Plan` is produced eagerly, at expression-resolution time, by
 	// `planExistsExpr` -> `planSelectWithParent` — a full recursive planner
-	// run that happens BEFORE `unnestSubqueriesInPlan` and before either
+	// run that happens before the
 	// join search (planner.go:1499 vs :1539/:1540). That ordering is the
 	// route defect `m0142-0008a-3i-lateral-route-recon.md` names: by the
 	// time the unnest turns this sublink into a pinned Semi/Anti join, its
@@ -610,8 +610,7 @@ func (*ColumnRef) exprNode()  {}
 // the parent chain instead of locally.
 //
 // SourceTableIdx mirrors `ColumnRef.SourceTableIdx` for the
-// outer-scope binding, used by `unnestExistsExpr.resolveOuterIdx`
-// (M0071-0009) to disambiguate self-join outer references when
+// outer-scope binding, to disambiguate self-join outer references when
 // the Anti-join's residual `l3.l_suppkey <> l1.l_suppkey`
 // otherwise falls back to the original (potentially stale) Index.
 type OuterColumnRef struct {
@@ -632,17 +631,6 @@ type OuterColumnRef struct {
 
 func (e *OuterColumnRef) Pos() int { return e.pos }
 func (*OuterColumnRef) exprNode()  {}
-
-// unnestParam records one correlation pair extracted from an
-// unnestable subquery: the outer-scope column reference and
-// the subquery-side column it is equijoined with.
-type unnestParam struct {
-	OuterRef *OuterColumnRef
-	SubCol   *ColumnRef
-	// Aliases are further occurrences of the same correlation pair
-	// (dedupeUnnestParams): the clone replaces them like OuterRef.
-	Aliases []*OuterColumnRef
-}
 
 // ParamRef passes through a bind-parameter placeholder. The executor
 // supplies values at execute time.
@@ -802,6 +790,11 @@ type CastExpr struct {
 func (e *CastExpr) Pos() int { return e.pos }
 func (*CastExpr) exprNode()  {}
 
+// NewCastExpr is a cast that the executor makes itself.
+func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastExpr {
+	return &CastExpr{pos: pos, Operand: operand, TargetType: targetType, Explicit: explicit}
+}
+
 // NewCastExprFromParser builds the resolved CastExpr for a parser-level cast
 // whose operand has already been lowered by a caller OUTSIDE this package —
 // today PL/pgSQL expression lowering in executor/plpgsql_runtime.go, which
@@ -830,7 +823,7 @@ type RowExpr struct {
 	Types []catalog.Type
 	// NotNullElem marks a whole-row reference to a relation (M0146-0047):
 	// 1 + the index of an element that reads one of the relation's NOT NULL
-	// columns, 0 when there is none. A NULL there can only come from an
+	// columns, 0 when there is none, -1 for a row that is never NULL. A NULL there can only come from an
 	// outer join's null extension, where PG's whole-row Var is NULL itself
 	// rather than a composite of NULL fields — `count(b)` over a LEFT
 	// JOIN's unmatched rows counts none of them. A real row whose fields are
@@ -893,6 +886,19 @@ type FuncCall struct {
 	// ArgWidth is the resolved overload width for width-sensitive builtins
 	// such as to_hex; empty means default int4.
 	ArgWidth string
+	// RoutineOID is the function of the user that parse analysis chose; 0 for
+	// what the executor dispatches by name. ResultOID is its result type, and
+	// Types its types in this call if it is polymorphic.
+	RoutineOID uint32
+	ResultOID  uint32
+	Types      *RoutineTypes
+}
+
+// withArgs returns the same call of other arguments.
+func (x *FuncCall) withArgs(args []Expr) *FuncCall {
+	out := *x
+	out.Args = args
+	return &out
 }
 
 func (e *FuncCall) Pos() int { return e.pos }
@@ -1072,6 +1078,9 @@ func (n *IndexScan) WithSchemaForTest(schema Schema) *IndexScan {
 type IndexScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
+
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
 
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost
@@ -1433,6 +1442,9 @@ type IndexOnlyScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
+
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost
 	// searchedTree: a one-relation search root is a bare scan, and an
@@ -1732,26 +1744,10 @@ type Join struct {
 	// RelOptInfo.Rows has baserestrictinfo selectivity already applied (§3.23).
 	OuterRows float64
 	InnerRows float64
-	// SJInfo is an inert SpecialJoinInfo attached by unnestExistsExpr for
-	// JoinTypeSemi/JoinTypeAnti joins built from EXISTS/NOT EXISTS
-	// unnesting. M0142-0008a-2: nil for every other join constructor, and
-	// UNREAD by every existing consumer — it exists so a future DP-search
-	// participant (M0142-0008a-3) has a ready-built value rather than
-	// reconstructing it, not to change today's plan shape. See
-	// docs/design/0100-0149/m0142-0008a-1-semi-anti-sji-design.md §4.1.
+	// SJInfo is the placeholder SpecialJoinInfo of a SEMI or ANTI join that the
+	// outer-join reduction made (demotedAntiSJInfo); nil for other joins.
 	SJInfo *SpecialJoinInfo
-	// FlattenedRHS marks a Semi/Anti join whose Right side is a flattened
-	// sublink body — real scan leaves and body quals spliced in place of the
-	// opaque planned subtree (M0142-0008a-3i-route-a step 2). It is set by
-	// the unnest only when the retained parser body passes
-	// `sublinkBodyIsSimple` AND `decomposeFlatBodyTree` decomposes the plan
-	// cleanly; `extractSearchLeaves` then emits one leaf per body relation
-	// instead of the single opaque RHS leaf. False everywhere else — an
-	// unmarked Semi/Anti keeps its whole RHS as one synthetic leaf, the
-	// pre-step-2 shape. The flag changes nothing outside the seam walk:
-	// whether or not the search runs, the join executes the same rows.
-	FlattenedRHS bool
-	schema       Schema
+	schema Schema
 }
 
 func (n *Join) Pos() int { return n.pos }
@@ -1768,8 +1764,7 @@ func (n *Join) WithSchemaForTest(schema Schema) *Join {
 // M0125-0008: Semi / Anti joins emit the OUTER (Left) row only, so
 // their layout is by definition Left's *current* output. Every
 // construction site already sets `schema` to a copy of
-// `Left.Output()` (unnest.go, three sites) and predp.go refreshes it
-// after join-order search — but `rewriteMultiWayChain` runs later and
+// `Left.Output()` — but `rewriteMultiWayChain` runs later and
 // re-sorts the subtree below the pinned semi/anti spine IN PLACE,
 // which leaves that copy a stale *permutation* of the real layout.
 // A pass that re-resolved an ancestor's keys by name did so
@@ -2357,6 +2352,8 @@ type Project struct {
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
+	// rowCopy: the junk columns are a copy of the row (copyRows).
+	rowCopy bool
 }
 
 func (n *Project) Pos() int       { return n.pos }
@@ -2723,7 +2720,14 @@ type GenerateSeries struct {
 
 // UserSrfScan executes a user-defined SETOF SQL/plpgsql function in the FROM
 // clause and emits each returned value as one output row. M0097-0153.
+//
+// RecordColumns are the columns of a function that returns record, from the
+// column definition list. Such a function need not return a set; json_to_record
+// and the like have a routine without a body.
 type UserSrfScan struct {
+	RecordColumns []catalog.Column
+	RTID          int32 // as in GenerateSeries
+
 	pos     int
 	Routine *catalog.Routine
 	Args    []Expr
@@ -3254,6 +3258,12 @@ type LockedRel struct {
 	// executor to locate the junk ctid column in the child row.
 	// M0128-P6.1 resjunk-ctid rowmark.
 	RowMarkId int
+	// RTID is that of the relation, to find its scans with.
+	RTID int32
+	// Leaves are the tables whose rows the plan returns for the relation: its
+	// members if it stands for an Append. Then the row of the child has the OID
+	// of its table in the junk column TableoidName, if there are several.
+	Leaves []*catalog.Table
 	// CtidResno is the column index of the resjunk ctid attribute in the
 	// child plan's output row. Set at plan-build time when the ctid column
 	// is appended to the scan's schema; lockRowsOp reads the TID from the
@@ -3286,13 +3296,10 @@ type LockRows struct {
 	Child Node
 	Locks []LockedRel
 
-	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions when a
-	// SKIP LOCKED query's Limit was lifted ABOVE this LockRows. PG plans
+	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions of the
+	// Limit directly above (liftLimitAboveLockRows). PG plans
 	// `Limit → LockRows → Sort` so the row lock claims rows in the LIMIT's
-	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows,
-	// skipping rows held by other transactions. goopg's default plan puts the
-	// Limit below the LockRows, which would cut the scan before locking and
-	// turn a skipped row into a missing result. The executor evaluates these
+	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows. The executor evaluates these
 	// at Open to cap drainAndStamp at LIMIT+OFFSET locked rows. nil when no
 	// Limit was lifted (unbounded drain). M0118-0003.
 	LimitCount  Expr
@@ -3309,6 +3316,10 @@ type LockRows struct {
 	// rows (EvalPlanQual): each of its scans has a last column that identifies
 	// or copies its row, and the child's output has all of these.
 	Recheck bool
+
+	// members has the RTID of the inheritance parent for those of the scans of
+	// its members, for EXPLAIN.
+	members map[int32]int32
 }
 
 func (n *LockRows) Pos() int { return n.pos }
@@ -3539,6 +3550,7 @@ type Merge struct {
 	Clauses         []*MergeWhenClause
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
+	OldNewAt        int    // as Insert.OldNewAt
 }
 
 // UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,
@@ -3634,6 +3646,8 @@ func (n *Checkpoint) Output() Schema { return nil }
 type Call struct {
 	pos  int
 	Stmt *parser.CallStmt
+	// Func has a value for every parameter, in order.
+	Func *FuncCall
 }
 
 func (n *Call) Pos() int       { return n.pos }
@@ -4142,6 +4156,9 @@ func (n *BitmapIndexScan) Output() Schema { return n.schema }
 type BitmapHeapScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
+
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
 
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost

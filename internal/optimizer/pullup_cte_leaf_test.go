@@ -37,13 +37,9 @@ func TestFlattenPulledBodyTreeAdmitsCTELeaf(t *testing.T) {
 	}
 }
 
-// TestFlattenPulledBodyTreeNonCTEDerivedStillDeclines pins the NARROWNESS of
-// the flat splice: it admits `*SeqScan` and `*CTEScan` and nothing else. A
-// `*Filter` over a scan (the "needs unwrapping" case the decline comment
-// names) must still decline, because the splice's qual rebase assumes the
-// leaf emits exactly its own Output() and a Filter changes the row count
-// without changing the schema.
-func TestFlattenPulledBodyTreeNonCTEDerivedStillDeclines(t *testing.T) {
+// TestFlattenPulledBodyTreeDerivedLeaf: any other item of the body's FROM is
+// one leaf as it is.
+func TestFlattenPulledBodyTreeDerivedLeaf(t *testing.T) {
 	cat := catalog.NewInMemory()
 	tbl, err := cat.CreateTable(parser.ObjectName{Name: "pcl_u"}, []catalog.Column{
 		{Name: "a", Type: catalog.Type{Name: "int4"}},
@@ -55,9 +51,8 @@ func TestFlattenPulledBodyTreeNonCTEDerivedStillDeclines(t *testing.T) {
 	filtered := &Filter{Child: &SeqScan{Table: tbl, schema: tableSchema(tbl)}}
 	body := &Join{Type: JoinTypeInner, Left: scan, Right: filtered}
 
-	if _, _, why, ok := flattenPulledBodyTree(body, 2); ok {
-		t.Fatalf("flat splice admitted a *Filter leaf; only *SeqScan and *CTEScan are leaves")
-	} else if why != "body-leaf-(*optimizer.Filter)" {
-		t.Fatalf("decline reason = %q, want body-leaf-(*optimizer.Filter)", why)
+	leaves, _, why, ok := flattenPulledBodyTree(body, 2)
+	if !ok || len(leaves) != 2 || leaves[1] != Node(filtered) {
+		t.Fatalf("leaves = %v (%s), want the scan and the filtered scan", leaves, why)
 	}
 }

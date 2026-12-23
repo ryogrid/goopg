@@ -227,6 +227,7 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 	vo := vacuum.VacuumOptions{
 		FSM: l.FSM, VM: l.VM, FreezeBelow: freezeBelow, Aggressive: aggressive,
 		Truncate: true, FailsafeAge: p.failsafeAge,
+		LockForTruncate: executor.TruncateLocker(rel.DBOid, tbl.OID, 0),
 	}
 	// Cost pacing: autovacuum_vacuum_cost_delay defaults to 2 ms upstream;
 	// limit -1 defers to vacuum_cost_limit (200).

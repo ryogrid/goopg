@@ -60,7 +60,7 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 				if pos < len(arr) {
 					elem := arr[pos]
 					if j < len(out) {
-						elem = coerceUnnestElem(elem, out[j].Type.Name)
+						elem = coerceUnnestElem(ctx, elem, out[j].Type.Name)
 					}
 					row[j] = elem
 				} else {
@@ -89,7 +89,7 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 	elems := expandArrayDatum(arrD)
 	o.rows = make([]Row, len(elems))
 	for i, elem := range elems {
-		o.rows[i] = Row{coerceUnnestElem(elem, elemType)}
+		o.rows[i] = Row{coerceUnnestElem(ctx, elem, elemType)}
 	}
 	return nil
 }
@@ -107,12 +107,19 @@ func (o *fromUnnestOp) Open(ctx *Context) error {
 //
 // hash "s:16403" against the numeric key and match nothing. Casting the element
 // to its declared type keeps the FROM-unnest path in sync with how scalar
-// values of that type are produced elsewhere. Only the numeric/oid/bool family
-// (where the divergence exists) is coerced; text-family elements stay strings
+// values of that type are produced elsewhere. Only the types whose values are not
+// strings are coerced; text-family elements stay strings
 // (both join sides are already strings), and a cast failure falls back to the
 // raw element so a malformed synthetic array never aborts the scan.
-func coerceUnnestElem(d Datum, typeName string) Datum {
-	if d.IsNull() || !unnestElemNeedsTyping(typeName) {
+// Values of the types of elemInput depend on settings in their output.
+func coerceUnnestElem(ctx *Context, d Datum, typeName string) Datum {
+	if d.IsNull() || d.Kind != KindString {
+		return d
+	}
+	if v, ok := elemInput(ctx, typeName, d.StringValue()); ok {
+		return v
+	}
+	if !unnestElemNeedsTyping(typeName) {
 		return d
 	}
 	if c, err := evalCast(d, typeName, 0, nil); err == nil {
@@ -124,7 +131,8 @@ func coerceUnnestElem(d Datum, typeName string) Datum {
 func unnestElemNeedsTyping(typeName string) bool {
 	switch strings.ToLower(typeName) {
 	case "oid", "xid", "xid8",
-		"float", "float4", "real", "float8", "double precision":
+		"float", "float4", "real", "float8", "double precision",
+		"date", "time", "timetz", "timestamp", "timestamptz", "interval", "uuid", "bytea":
 		return true
 	}
 	return isIntegerTypeName(typeName) || isNumericType(typeName) || isBoolTypeName(typeName)

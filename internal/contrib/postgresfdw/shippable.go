@@ -7,7 +7,7 @@ package postgresfdw
 import (
 	"slices"
 
-	"github.com/goopg/goopg/internal/rexpr"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // Catalog classes of objects an expression can refer to (pg_*_d.h).
@@ -16,6 +16,12 @@ const (
 	ProcedureRelationID      = 1255
 	OperatorRelationID       = 2617
 	OperatorFamilyRelationID = 2753
+	RelationRelationID       = 1259
+	AuthIDRelationID         = 1260
+	NamespaceRelationID      = 2615
+	CollationRelationID      = 3456
+	TSDictionaryRelationID   = 3600
+	TSConfigRelationID       = 3602
 )
 
 // ServerInfo is what shippability needs to know about a foreign server.
@@ -28,7 +34,7 @@ type ServerInfo struct {
 }
 
 // IsBuiltin is is_builtin: hand-assigned OIDs are the same on every server.
-func IsBuiltin(oid uint32) bool { return oid < rexpr.FirstGenbkiObjectID }
+func IsBuiltin(oid uint32) bool { return oid < parsefunc.FirstGenbkiObjectID }
 
 // IsShippable is is_shippable: built-in objects, and members of the extensions
 // the server's owner declared to be the same on both sides. ShippableCacheHash

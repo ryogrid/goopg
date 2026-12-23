@@ -209,6 +209,9 @@ func TestPort_LockRowsOneTimeFilter(t *testing.T) {
 	for _, tc := range []struct{ query, want string }{
 		{"SELECT 'x', a, b FROM p WHERE b < 5 AND current_user = session_user FOR UPDATE", "x 2 3;"},
 		{"SELECT a, 'x', b FROM p WHERE b < 5 AND current_user = session_user ORDER BY b FOR UPDATE", "2 x 3;"},
+		{"SELECT 'x', a, b FROM q WHERE b < 9 AND current_user = session_user FOR UPDATE", "x 6 7;"},
+		{"SELECT 'x', a, b FROM q WHERE b < 9 FOR UPDATE", "x 6 7;"},
+		{"SELECT q.a, p.b, 'x' FROM p, (VALUES (1), (2)) q(a) WHERE p.a = q.a AND b < 5 AND current_user = session_user FOR UPDATE OF p", "2 3 x;"},
 	} {
 		update, err := db.BeginTx(ctx, nil)
 		if err != nil {

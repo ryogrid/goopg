@@ -192,7 +192,7 @@ func TestFoldingActuallyFolds(t *testing.T) {
 // the take-7 design review caught (C2).
 //
 // gatherOp Opens the leader's child with the session Context but each worker
-// with a NewWorkerContext whose GetSetting is nil. If a session-sensitive
+// with a NewWorkerContext, which knows some settings only. If a session-sensitive
 // constant were folded, the leader and the workers would freeze DIFFERENT
 // values into two plans running the same query — a wrong answer that appears
 // only under parallelism and only for some session settings.
@@ -208,7 +208,7 @@ func TestFoldingDeclinesSessionDependentValues(t *testing.T) {
 		}
 		return "", false
 	}}
-	workerCtx := &Context{} // GetSetting nil, exactly as NewWorkerContext leaves it
+	workerCtx := &Context{} // knows no setting
 
 	withSession, err1 := evalExprSlot(lit, nil, sessionCtx)
 	withoutSession, err2 := evalExprSlot(lit, nil, workerCtx)

@@ -267,12 +267,14 @@ const (
 	// FieldInternalPosition is an offset into FieldInternalQuery.
 	FieldInternalPosition byte = 'p'
 	FieldInternalQuery    byte = 'q'
-	FieldSchema   byte = 's'
-	FieldTable    byte = 't'
-	FieldColumn   byte = 'c'
-	FieldFile     byte = 'F'
-	FieldLine     byte = 'L'
-	FieldRoutine  byte = 'R'
+	FieldSchema           byte = 's'
+	FieldTable            byte = 't'
+	FieldColumn           byte = 'c'
+	FieldDataType         byte = 'd'
+	FieldConstraint       byte = 'n'
+	FieldFile             byte = 'F'
+	FieldLine             byte = 'L'
+	FieldRoutine          byte = 'R'
 )
 
 // WriteErrorResponse emits 'E' / [code,value\0]+ / \0, drops a held

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -526,4 +527,75 @@ func TestPruneLPDeadLifecycleArms(t *testing.T) {
 			t.Fatalf("markUnusedNow left LP_DEAD items %v", dead)
 		}
 	})
+}
+
+// A transaction that waited for a row commits after a younger one. A chain's
+// middle can then be dead to all while its root, by its own xmax, is not. The
+// chain must stay whole: the root leads to what is left of it.
+func TestPagePruneChainWithUnorderedXIDs(t *testing.T) {
+	committed := XidCommitted
+	defer func() { XidCommitted = committed }()
+	XidCommitted = func(xid TransactionID) bool { return xid != 130 }
+
+	const horizon = 110
+	for _, tc := range []struct {
+		name string
+		// xmax of the versions; each one's xmin is the xmax before it.
+		xmax      []TransactionID
+		redirect  bool // the root is a redirect to the first version
+		redirects [][2]uint16
+		dead      []uint16
+		unused    []uint16
+	}{
+		{"middle dead", []TransactionID{120, 100, 0}, false, [][2]uint16{{1, 3}}, nil, []uint16{2}},
+		{"two dead ones apart", []TransactionID{120, 100, 121, 101, 0}, false, [][2]uint16{{1, 5}}, nil, []uint16{2, 3, 4}},
+		{"nothing dead", []TransactionID{120, 121, 0}, false, nil, nil, nil},
+		{"all dead", []TransactionID{120, 100}, false, nil, []uint16{1}, []uint16{2}},
+		{"open update at the end", []TransactionID{120, 100, 130, 0}, false, [][2]uint16{{1, 3}}, nil, []uint16{2}},
+		{"from a redirect", []TransactionID{120, 100, 0}, true, [][2]uint16{{1, 4}}, nil, []uint16{2, 3}},
+		{"from a redirect, all dead", []TransactionID{120, 100}, true, nil, []uint16{1}, []uint16{2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := make(Page, BlockSize)
+			if err := InitPage(page); err != nil {
+				t.Fatal(err)
+			}
+			slot := uint16(1)
+			if tc.redirect {
+				if _, err := PageAddHeapTuple(page, NewHeapTuple(1, 2, []byte("x"))); err != nil {
+					t.Fatal(err)
+				}
+				slot = 2
+			}
+			xmin := TransactionID(1)
+			for i, xmax := range tc.xmax {
+				tup := NewHeapTuple(xmin, xmax, []byte{byte(i)})
+				if i > 0 || tc.redirect {
+					tup.Header.SetHeapOnly()
+				}
+				tup.Header.CTID = ItemPointer{Offset: slot}
+				if i+1 < len(tc.xmax) {
+					tup.Header.SetHotUpdated()
+					tup.Header.CTID.Offset++
+				}
+				if got, err := PageAddHeapTuple(page, tup); err != nil || got != slot {
+					t.Fatalf("slot %d, want %d (%v)", got, slot, err)
+				}
+				slot++
+				xmin = xmax
+			}
+			if tc.redirect {
+				if err := PageSetItemIDRedirect(page, 1, 2); err != nil {
+					t.Fatal(err)
+				}
+			}
+			res, _, err := PageVacuumPrune(page, horizon, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(res.Redirects, tc.redirects) || !slices.Equal(res.Dead, tc.dead) || !slices.Equal(res.Unused, tc.unused) {
+				t.Errorf("redirects %v dead %v unused %v, want %v %v %v", res.Redirects, res.Dead, res.Unused, tc.redirects, tc.dead, tc.unused)
+			}
+		})
+	}
 }

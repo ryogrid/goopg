@@ -52,14 +52,17 @@ func isCursorStmt(stmt parser.Stmt) bool {
 func (s *Server) declareCursor(ectx *executor.Context, connTx *connTxState, dc *parser.DeclareCursorStmt, sql string) error {
 	// Without WITH HOLD the cursor would go at the end of this statement's
 	// transaction.
-	hold := parser.CursorWithHold(sql, dc.Pos())
-	if !hold && ectx.InTransactionBlock != nil && !ectx.InTransactionBlock() {
+	opts := parser.ReadCursorOptions(sql, dc.Pos())
+	if err := checkCursorLocking(dc.Query, opts); err != nil {
+		return err
+	}
+	if !opts.Hold && ectx.InTransactionBlock != nil && !ectx.InTransactionBlock() {
 		return &executor.ExecError{Code: "25P01", Message: "DECLARE CURSOR can only be used in transaction blocks"}
 	}
 	if _, dup := connTx.cursorLookup(dc.Name); dup {
 		return &executor.ExecError{Code: "42P03", Message: fmt.Sprintf("cursor \"%s\" already exists", dc.Name)}
 	}
-	connTx.cursorDeclare(dc.Name, sql, hold)
+	connTx.cursorDeclare(dc.Name, sql, opts.Hold)
 	// The plan is opened here and not at the first FETCH: the snapshot and the
 	// relation locks are those of the DECLARE (PortalStart), and so are the
 	// errors. M0118-0008.
@@ -68,6 +71,23 @@ func (s *Server) declareCursor(ectx *executor.Context, connTx *connTxState, dc *
 			connTx.cursorClose(dc.Name)
 			return err
 		}
+	}
+	return nil
+}
+
+// checkCursorLocking refuses the options that need a read-only query, if the
+// query locks its rows (transformDeclareCursorStmt).
+func checkCursorLocking(query parser.Stmt, opts parser.CursorOptions) error {
+	sel, ok := query.(*parser.SelectStmt)
+	if !ok || len(sel.Locking) == 0 {
+		return nil
+	}
+	lock := sel.Locking[0].Strength
+	switch {
+	case opts.Hold:
+		return &executor.ExecError{Code: "0A000", Message: fmt.Sprintf("DECLARE CURSOR WITH HOLD ... %s is not supported", lock), Detail: "Holdable cursors must be READ ONLY."}
+	case opts.Scroll:
+		return &executor.ExecError{Code: "0A000", Message: fmt.Sprintf("DECLARE SCROLL CURSOR ... %s is not supported", lock), Detail: "Scrollable cursors must be READ ONLY."}
 	}
 	return nil
 }
@@ -124,11 +144,12 @@ func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context,
 			return &extendedQueryResult{CommandTag: fmt.Sprintf("MOVE %d", len(rows))}, nil
 		}
 		res := &extendedQueryResult{Fields: s.cursorFields(cur, ectx.CurrentDatabaseOid), CommandTag: fmt.Sprintf("FETCH %d", len(rows))}
+		out := schemaOutput(ectx, cur.Schema)
 		for _, row := range rows {
 			cells := make([][]byte, len(row))
 			for i, d := range row {
 				if !d.IsNull() {
-					cells[i] = s.cursorCell([]byte{}, d, cur, i, ectx)
+					cells[i] = out.Append([]byte{}, i, d)
 				}
 			}
 			res.Rows = append(res.Rows, cells)
@@ -136,12 +157,4 @@ func (s *Server) extendedCursorStmt(ctx context.Context, ectx *executor.Context,
 		return res, nil
 	}
 	return nil, fmt.Errorf("unexpected statement %T", stmt)
-}
-
-// cursorCell appends the output text of column i of a cursor's row.
-func (s *Server) cursorCell(dst []byte, d executor.Datum, cur *cursorEntry, i int, ectx *executor.Context) []byte {
-	if i >= len(cur.Schema) {
-		return d.AppendValueText(dst)
-	}
-	return s.appendSessionCellText(dst, d, cur.Schema[i].Type, ectx)
 }

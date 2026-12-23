@@ -78,3 +78,45 @@ func TestFastPathHoldingDeadlock(t *testing.T) {
 		t.Fatalf("want one deadlock victim, got %v and %v", e1, e2)
 	}
 }
+
+// With many relations the slots are found through an index, which has to follow
+// the locks that a strong locker takes out.
+func TestFastPathLocksMany(t *testing.T) {
+	lm := New()
+	fp := lm.NewFastPathLocks()
+	defer fp.Close()
+	tag := func(i int) LockTag { return LockTag{DB: 1, Rel: uint32(i)} }
+	const n = 3 * fastPathIndexAt
+	for range 2 {
+		for i := range n {
+			if !fp.Acquire(7, tag(i), RowExclusiveLock) || !fp.Acquire(7, tag(i), AccessShareLock) {
+				t.Fatalf("lock %d not granted", i)
+			}
+		}
+		if len(fp.held) != n {
+			t.Fatalf("%d slots, want %d", len(fp.held), n)
+		}
+		for _, i := range []int{0, n / 2, n - 1} {
+			if lm.TryAcquire(8, tag(i), ShareLock) == nil {
+				t.Errorf("ShareLock on %d granted beside RowExclusiveLock", i)
+			}
+		}
+		if len(fp.held) != n-3 {
+			t.Errorf("%d slots after the transfer, want %d", len(fp.held), n-3)
+		}
+		for i := range fp.held {
+			if at := fp.find(fp.held[i].tag); at != i {
+				t.Errorf("slot %d found at %d", i, at)
+			}
+		}
+		if fp.find(tag(0)) >= 0 {
+			t.Error("a lock that was moved is still in the slots")
+		}
+		fp.Release()
+		lm.ReleaseAll(7)
+		if err := lm.TryAcquire(8, tag(1), AccessExclusiveLock); err != nil {
+			t.Error(err)
+		}
+		lm.ReleaseAll(8)
+	}
+}

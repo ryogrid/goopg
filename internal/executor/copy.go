@@ -11,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/utils/mb"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -132,43 +131,6 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 	if !binary {
 		format = copyToFormatFromOptions(plan.Options)
 	}
-	dateStyle, dateOrder := "ISO", "MDY"
-	// timeZone feeds the timestamptz columns only (config.FormatTimestampTZ);
-	// "" means the boot default, UTC.
-	timeZone := ""
-	// byteaMode feeds the bytea columns (M0134-0001 S12); "hex" is the boot
-	// default, matching dispatch.go's appendTypedCellText (SELECT wire) so
-	// COPY TO and SELECT agree on the same `bytea_output` GUC.
-	byteaMode := "hex"
-	if ctx.GetSetting != nil {
-		if v, ok := ctx.GetSetting("datestyle"); ok {
-			dateStyle, dateOrder = misc.ParseDateStyleValue(v)
-		}
-		if v, ok := ctx.GetSetting("timezone"); ok {
-			timeZone = v
-		}
-		if v, ok := ctx.GetSetting("bytea_output"); ok {
-			byteaMode = v
-		}
-	}
-	// M0119-0006 (68th slice): the catalog + search-path-qualify flag the reg*
-	// renderer needs. qualify is the negation of RegObjectSchemaVisible — a
-	// regtype name is schema-qualified only when "public" is NOT on the
-	// session's effective search_path, the same rule the SELECT path applies
-	// via internal/server's publicSchemaVisible. argVisible is the regprocedure
-	// ARGLIST's per-arg-type visibility predicate (73rd slice, deferral row
-	// 1342) — RegObjectSchemaVisible per schema, exactly what the SELECT wire
-	// path passes. A nil ctx keeps all nil/false (numeric rendering), matching
-	// the pre-68th callers.
-	var cat catalog.Catalog
-	qualify := false
-	var argVisible func(s string) bool
-	if ctx != nil {
-		cat = ctx.Catalog
-		qualify = !RegObjectSchemaVisible(ctx, "public")
-		argVisible = func(s string) bool { return RegObjectSchemaVisible(ctx, s) }
-	}
-
 	src, cols, projection, buildErr := buildCopySource(plan)
 	if buildErr != nil {
 		return 0, binary, buildErr
@@ -191,20 +153,7 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 		}
 	}
 
-	// Their names are those of the session's database, which the encoders do
-	// not know.
-	var regTypes []string
-	if ctx != nil && !binary {
-		for i, c := range cols {
-			if !c.Type.IsArray && isRegIdentifierTypeName(c.Type.Name) {
-				if regTypes == nil {
-					regTypes = make([]string, len(cols))
-				}
-				regTypes[i] = c.Type.Name
-			}
-		}
-	}
-
+	out := NewRowOutput(ctx, len(cols), func(i int) catalog.Type { return cols[i].Type })
 	var buf []byte
 	for {
 		slot, nextErr := src.Next()
@@ -222,22 +171,19 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 			}
 			row = projected
 		}
-		if regTypes != nil {
-			row = regFieldsAsNames(ctx, regTypes, row)
-		}
 		buf = buf[:0]
 		var encErr error
 		switch {
 		case binary:
 			buf, encErr = AppendCopyBinaryRow(buf, row, cols)
 		case format.csv:
-			buf, encErr = EncodeCopyCsvRow(buf, row, cols, format, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, argVisible)
+			buf, encErr = appendCopyCsvRow(buf, row, cols, format, out)
 		default:
 			delim, nullStr := format.delim, format.nullStr
 			if delim == 0 {
 				delim = '\t'
 			}
-			buf, encErr = EncodeCopyTextRowDelim(buf, row, cols, delim, nullStr, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, argVisible)
+			buf, encErr = appendCopyTextRow(buf, row, out, delim, nullStr)
 		}
 		if encErr != nil {
 			return count, binary, encErr
@@ -266,6 +212,8 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 // Text path: the wire layer splits CopyData payloads on '\n' and calls PushLine.
 // Binary path: the wire layer accumulates CopyData payloads and calls PushBinaryData.
 type CopyFromExecutor struct {
+	coerced []bool // the columns insertSourceRow coerces
+	leaves routedLeaves
 	ctx    *Context
 	plan   *optimizer.Copy
 	cols   []catalog.Column // table's full column list, in declared order
@@ -777,14 +725,18 @@ func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
 	// returns insertSourceRow's error as-is), so reg*in's own SQLSTATE reaches
 	// the wire rather than the 22P04 the decode path wraps.
 	// numeric(p,s) columns are admitted too, for the typmod (M0146-0087), and
-	// enum and range columns, for enum_in and range_in (P0-E25).
-	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool {
-		if isRegIdentifierTypeName(c.cols[i].Type.Name) || isTypmodNumericColumn(c.cols[i]) {
-			return true
+	// enum and range columns, for enum_in and range_in (P0-E25). Records and arrays
+	// get the canonical text of their parts.
+	if c.coerced == nil {
+		c.coerced = make([]bool, len(c.cols))
+		for i, col := range c.cols {
+			_, isEnum := enumInputType(c.ctx, col.Type.Name)
+			_, isRecord := compositeCastTarget(c.ctx, col.Type.Name)
+			c.coerced[i] = isRegIdentifierTypeName(col.Type.Name) || isTypmodNumericColumn(col) || isEnum || isRecord ||
+				rangeColumnType(c.ctx, col.Type.Name) || col.Type.IsArray && hasInputValue(col.Type.Name)
 		}
-		_, isEnum := enumInputType(c.ctx, c.cols[i].Type.Name)
-		return isEnum || rangeColumnType(c.ctx, c.cols[i].Type.Name)
-	}, c.ctx, c.plan.Pos()); err != nil {
+	}
+	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool { return c.coerced[i] }, c.ctx, c.plan.Pos()); err != nil {
 		return err
 	}
 
@@ -899,11 +851,11 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		// NOT NULL constraint enforcement.
 		for i, col := range c.cols {
 			if col.NotNull && i < len(row) && row[i].IsNull() {
-				return &ExecError{
+				return (&ExecError{
 					Code:    "23502",
 					Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, c.plan.Table.Name),
 					Detail:  formatRowForDetail(c.ctx, c.cols, row),
-				}
+				}).aboutColumn(c.plan.Table, col.Name)
 			}
 		}
 
@@ -1009,7 +961,7 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err != nil {
 		return err
 	}
-	if err := lockRoutingPathPartitions(c.ctx, c.plan.Table, leaf); err != nil {
+	if err := c.leaves.lock(c.ctx, c.plan.Table, leaf); err != nil {
 		return err
 	}
 	leafRow := remapRowForPartition(c.plan.Table.Columns, leaf.Columns, row)
