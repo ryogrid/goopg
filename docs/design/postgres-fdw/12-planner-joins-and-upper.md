@@ -136,6 +136,8 @@ and `NotEqualAny` skip NULLs, as a documented simplification. PostgreSQL: `ExecS
 | `t4 r1 LEFT JOIN t3 r2 ON r1.b<>1 WHERE EXISTS (SELECT 1 FROM t3 r13 WHERE r13.a=r1.f AND r13.e=r2.a)` | the semijoin's right side is made unique and joined first; its condition on the nullable side becomes an ON condition. `semiAcrossOuterJoin` (`foreignclause.go:70`) prevents it for foreign tables only | `make_outerjoininfo` (initsplan.c): the lower outer join belongs to `min_lefthand` of the semijoin | compute `MinLefthand` like that in `specialjoin.go`; delete `semiAcrossOuterJoin` |
 | `t1 r1 JOIN t3 r2 ON false RIGHT JOIN t3 r6 ON r2.a=r6.a`: 0 rows, not 4 | an inner ON condition without columns has no relids, passes the test for `belowNullable` (`joinsearchseam.go`, loop over `onQuals`) and ends up above the outer join, where `gatePseudoconstantQuals` (`pseudoconstant_gate.go:42`) makes the whole result empty | `distribute_qual_to_rels` (initsplan.c), see below | the same four cases |
 
+**Row 1 done** (`immovableRels`). It also held for `NOT EXISTS` with an OR over both queries: the anti join's left side got the derived condition and lost rows.
+
 A clause without columns is placed by `distribute_qual_to_rels` in this order; only the last two become a gate (`pseudoconstant`, `One-Time Filter`):
 
 1. ON condition of an outer join: the relids of that join (`ojscope`). It stays a join condition and is no gate; as one it would remove preserved rows.

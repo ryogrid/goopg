@@ -115,9 +115,14 @@ var joinSemanticsQueries = []struct {
 	{"2.3", false, "SELECT a FROM t2 WHERE (a,b) <> ALL (SELECT x.a, x.b FROM t2 x WHERE x.b=2)"},
 
 	// Clauses at the wrong side of an outer join.
-	{"2.4", true, "SELECT * FROM t1 r1 LEFT JOIN t4 r2 ON (1=r1.b OR (1<>r1.c AND r2.a=1))"},
+	{"2.4", false, "SELECT * FROM t1 r1 LEFT JOIN t4 r2 ON (1=r1.b OR (1<>r1.c AND r2.a=1))"},
 	{"2.4", false, "SELECT * FROM t1 r1 RIGHT JOIN t4 r2 ON (1=r2.b OR (1<>r2.f AND r1.a=1))"},
-	{"2.4", true, "SELECT r1.a, r2.a, r3.a FROM t1 r1 JOIN t2 r3 ON r1.a=r3.a LEFT JOIN t4 r2 ON (r1.b=1 AND r2.b=2) OR (r1.b=2 AND r2.b=1)"},
+	{"2.4", false, "SELECT r1.a, r2.a, r3.a FROM t1 r1 JOIN t2 r3 ON r1.a=r3.a LEFT JOIN t4 r2 ON (r1.b=1 AND r2.b=2) OR (r1.b=2 AND r2.b=1)"},
+	{"2.4", false, "SELECT r1.* FROM t1 r1 WHERE NOT EXISTS (SELECT 1 FROM t2 r2 WHERE (r2.a=1 AND r1.b=1) OR (r2.a=2 AND r1.b=2))"},
+	{"2.4", false, "SELECT r1.* FROM t1 r1 WHERE EXISTS (SELECT 1 FROM t2 r2 WHERE (r2.a=1 AND r1.b=1) OR (r2.a=2 AND r1.b=2))"},
+	{"2.4", false, "SELECT r1.a, r3.a FROM t1 r1 LEFT JOIN (t2 r2 LEFT JOIN t3 r3 ON r2.a=r3.a) ON (r1.b=1 AND r3.a IS NULL) OR (r1.b=2 AND r3.a=1)"},
+	{"2.4", false, "SELECT r1.a, r3.a FROM t1 r1 LEFT JOIN (t2 r2 JOIN t3 r3 ON (r2.a=1 AND r3.a=1) OR (r2.a=2 AND r3.a=3)) ON r1.a=r2.a"},
+	{"2.4", false, "SELECT r1.a, r3.a FROM t1 r1 LEFT JOIN t2 r2 ON r1.a=r2.a JOIN t3 r3 ON (r1.a=1 AND r3.a=1) OR (r1.b=2 AND r3.a=3)"},
 	{"2.4", true, "SELECT 1 FROM t1 r1 LEFT JOIN t1 r2 ON r1.a=r2.b WHERE r2.a = ANY (SELECT 2 FROM t3 r3 WHERE r3.e=r1.b)"},
 	{"2.4", true, "SELECT 1 FROM t4 r1 LEFT JOIN t3 r2 ON r1.b<>1 WHERE EXISTS (SELECT 1 FROM t3 r13 WHERE r13.a=r1.f AND r13.e=r2.a)"},
 	{"2.4", true, "SELECT r6.a FROM t1 r1 JOIN t3 r2 ON false RIGHT JOIN t3 r6 ON r2.a=r6.a"},
