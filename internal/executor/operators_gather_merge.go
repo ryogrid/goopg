@@ -60,6 +60,11 @@ type gatherMergeOp struct {
 	schema     optimizer.Schema
 	buildChild func(scope *instrumenter) (Operator, error)
 
+	// bound, when hasBound is set, is how many rows the reader takes at most:
+	// no participant has to return more (setTupleBound).
+	bound    int64
+	hasBound bool
+
 	group   *ParallelGroup
 	chans   []chan rowBatch
 	workers []*Context
@@ -139,7 +144,11 @@ func (o *gatherMergeOp) setInstrumentScope(s *instrumenter) { o.scope = s }
 // handoff, no mutex (M-NIGHTLY-instrumentscope-race-fix).
 func (o *gatherMergeOp) buildChildForSlot(slot int, wctx *Context) (Operator, error) {
 	if o.scope == nil {
-		return o.buildChild(nil)
+		op, err := o.buildChild(nil)
+		if err == nil && o.hasBound {
+			setTupleBound(op, o.bound)
+		}
+		return op, err
 	}
 	fresh := &instrumenter{timing: o.scope.timing, table: make(nodeStatsTable)}
 	op, err := o.buildChild(fresh)
@@ -154,6 +163,9 @@ func (o *gatherMergeOp) buildChildForSlot(slot int, wctx *Context) (Operator, er
 	}
 	if slot >= 0 && slot < len(o.workerTables) {
 		o.workerTables[slot] = fresh.table
+	}
+	if o.hasBound {
+		setTupleBound(op, o.bound)
 	}
 	return op, nil
 }

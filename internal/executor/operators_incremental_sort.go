@@ -41,6 +41,11 @@ type incrementalSortOp struct {
 	// eof records that the child returned EOF.
 	eof    bool
 	pulled int
+	// bound, when hasBound is set, is how many rows the reader takes at most
+	// (setTupleBound), emitted how many it has got from earlier groups.
+	bound    int64
+	hasBound bool
+	emitted  int64
 }
 
 func newIncrementalSortOp(child Operator, plan *optimizer.IncrementalSort, keys []optimizer.SortKey, presortedCount int) *incrementalSortOp {
@@ -63,6 +68,7 @@ func (o *incrementalSortOp) Open(ctx *Context) error {
 	o.next, o.nextKV, o.hasNext = nil, nil, false
 	o.eof = false
 	o.pulled = 0
+	o.emitted = 0
 	// A `ctid` key reads the child's carried tid (M0146-0052).
 	if sortKeysUseCTID(o.keys) {
 		markSortWantCTIDs(o.child)
@@ -80,9 +86,14 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 	for i := range o.group {
 		o.group[i] = nil
 	}
+	o.emitted += int64(len(o.group))
 	o.group, o.groupKeys = o.group[:0], o.groupKeys[:0]
 	o.ri = 0
 	prevKV := []Datum(nil)
+	// Rows of the group that the reader can still take, and the keys of the
+	// last of them once more were read.
+	want := max(o.bound-o.emitted, 1)
+	var threshold []Datum
 	if o.hasNext {
 		o.group = append(o.group, o.next)
 		o.groupKeys = append(o.groupKeys, o.nextKV)
@@ -117,9 +128,25 @@ func (o *incrementalSortOp) readGroup() (bool, error) {
 			o.next, o.nextKV, o.hasNext = row, kv, true
 			break
 		}
+		if threshold != nil {
+			if less, err := o.lessKeyVals(kv, threshold); err != nil {
+				return false, err
+			} else if !less {
+				continue
+			}
+		}
 		o.group = append(o.group, row)
 		o.groupKeys = append(o.groupKeys, kv)
 		prevKV = kv
+		if o.hasBound && int64(len(o.group))-want > max(want, 32) {
+			if err := o.sortGroup(o.group, o.groupKeys); err != nil {
+				return false, err
+			}
+			clear(o.group[want:])
+			clear(o.groupKeys[want:])
+			o.group, o.groupKeys = o.group[:want], o.groupKeys[:want]
+			threshold = o.groupKeys[want-1]
+		}
 	}
 	if len(o.group) == 0 {
 		return false, nil
@@ -206,11 +233,7 @@ func (o *incrementalSortOp) sortGroup(rows []Row, keyvals [][]Datum) error {
 	if sortErr != nil {
 		return sortErr
 	}
-	newRows := make([]Row, len(perm))
-	for i, p := range perm {
-		newRows[i] = rows[p]
-	}
-	copy(rows, newRows)
+	applySortPerm(perm, rows, keyvals, nil)
 	return nil
 }
 

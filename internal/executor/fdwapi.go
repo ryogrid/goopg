@@ -304,6 +304,22 @@ func newForeignScanOp(p *optimizer.ForeignScan) *foreignScanOp {
 
 func (o *foreignScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 
+// openForeignRels checks the privileges on the relations of a foreign scan and
+// locks them.
+func openForeignRels(ctx *Context, plan *optimizer.ForeignScan) error {
+	for _, rel := range plan.BaseRels() {
+		if !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
+			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", rel.Table.Name)}
+		}
+	}
+	for _, rel := range plan.BaseRels() {
+		if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(rel.Table)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Open is ExecInitForeignScan, or ExecReScanForeignScan for an open scan.
 func (o *foreignScanOp) Open(ctx *Context) error {
 	if o.state != nil {
@@ -322,17 +338,10 @@ func (o *foreignScanOp) Open(ctx *Context) error {
 	if !ok {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("foreign-data wrapper of \"%s\" cannot scan", tbl.Name)}
 	}
-	for _, rel := range o.plan.BaseRels() {
-		if !rel.SkipPrivilegeCheck && !dmlPrivilegePermittedAs(ctx, rel.Table, "SELECT", selectPrivilegeCheckRole(ctx, rel.PrivilegeCheckRoleSet, rel.PrivilegeCheckRole)) {
-			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for foreign table %s", rel.Table.Name)}
-		}
+	if err := openForeignRels(ctx, o.plan); err != nil {
+		return err
 	}
 	o.ctx = ctx
-	for _, rel := range o.plan.BaseRels() {
-		if err := ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(rel.Table)); err != nil {
-			return err
-		}
-	}
 	o.vanished = false
 	if o.plan.SkipIfVanished {
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {

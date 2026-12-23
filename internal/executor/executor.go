@@ -1071,6 +1071,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 				tieKeyExprIdxs: tieKeyExprIdxs,
 				limitCount:     -1,
 				withTies:       p.WithTies,
+				childPlan:      p.Child,
 			}}), nil
 
 	case *optimizer.Sort:
