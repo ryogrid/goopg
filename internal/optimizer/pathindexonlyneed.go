@@ -100,7 +100,7 @@ func neededColumnNamedFor(needed map[string]bool, qual, col string) bool {
 //   - the statement: its own references (the collectors do not descend into
 //     FROM subqueries; sublinks are included and see these relations), and
 //     the columns of its own FROM relations;
-//   - each pulled-up derived body: the names collected from the body alone,
+//   - each pulled-up derived body, at every depth: the names collected from the body alone,
 //     and the columns of the body's own FROM relations — a non-LATERAL
 //     derived table does not see its parent's FROM list.
 //
@@ -130,10 +130,8 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	if len(sets) == 0 {
 		return
 	}
-	pulledNames := map[string][]string{}
 	pulledBodies := map[string]*parser.SelectStmt{}
 	for _, r := range ctx.pulledDerived {
-		pulledNames[strings.ToLower(r.alias)] = r.names
 		pulledBodies[strings.ToLower(r.alias)] = r.body
 	}
 	lookup := func(rv parser.RangeVar) *catalog.Table {
@@ -188,8 +186,12 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	}
 	// expandScope expands, in every set, each relation of `from` that the
 	// scope's own references name bare while no relation of the scope has a
-	// column of that name.
-	expandScope := func(stmt *parser.SelectStmt) {
+	// column of that name. pulled are the pulled-up tables of `from`.
+	expandScope := func(stmt *parser.SelectStmt, pulled []*pulledDerivedRel) {
+		pulledNames := map[string][]string{}
+		for _, r := range pulled {
+			pulledNames[strings.ToLower(r.alias)] = r.names
+		}
 		written := make(map[string]bool, 16)
 		written[neededMarkersKey] = true
 		if !collectStmtColumnNames(stmt, written) {
@@ -236,12 +238,17 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			keep(rv, 0)
 		}
 	}
-	expandScope(s)
-	for _, r := range ctx.pulledDerived {
-		if r.body != nil {
-			expandScope(r.body)
+	expandScope(s, ctx.pulledDerived)
+	var expandBodies func([]*pulledDerivedRel)
+	expandBodies = func(pulled []*pulledDerivedRel) {
+		for _, r := range pulled {
+			if r.body != nil {
+				expandScope(r.body, r.inner)
+			}
+			expandBodies(r.inner)
 		}
 	}
+	expandBodies(ctx.pulledDerived)
 }
 
 // groupedFromItems is from with the tables of a join in parentheses without an

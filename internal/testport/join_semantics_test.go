@@ -465,6 +465,10 @@ var joinSemanticsQueries = []struct {
 	{"3", false, "SELECT a, t1.a FROM t1 NATURAL LEFT JOIN t3"},
 	{"3", false, "SELECT a, t1.a FROM t1 NATURAL RIGHT JOIN t3"},
 
+	// The whole row of a relation two derived tables down.
+	{"2.9", false, "select r5.k from t1 r1, (select r6.q as k from (select length(r7::text) as q from t1 r7 where r7.a=1) r6) r5"},
+	{"2.9", false, "select r1.a from t1 r1 where exists (select 1 from (select r6.q as k from (select 0 as p, length(r7::text) as q from t1 r7 where r7.b = 1 and false) r6) r5 join t3 r8 on r5.k < r8.a)"},
+	{"2.9", false, "select r1.a, k from t1 r1 left join lateral (select r6.q as k from (select r7::text as q from t4 r7 where r7.a=r1.a) r6) r5 on true"},
 	{"5", false, "SELECT (SELECT sum(a.x) FROM b) FROM a"},
 	{"5", false, "SELECT (SELECT sum(a.x) FROM b WHERE false) FROM a"},
 	{"5", false, "SELECT (SELECT (SELECT count(a.x))) FROM a"},
