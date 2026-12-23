@@ -890,7 +890,7 @@ func orderPreservingExpr(e Expr) bool {
 			// a scalar (`abs(b)`, `lower(k)`); a user-defined routine's
 			// volatility is not visible here. M0148-0001c3a8.
 			if f.ReturnType != "" || !catalog.IsBuiltinProcName(f.Name) ||
-				catalog.BuiltinProcIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
+				catalog.FuncNameIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
 				ok = false
 			}
 		default:

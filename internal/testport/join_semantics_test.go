@@ -367,6 +367,11 @@ var joinSemanticsQueries = []struct {
 	{"4", false, "SELECT (max(x),1) IN (SELECT 3,1), (max(x),1) IN (VALUES (3,1)), (max(x),2) FROM a"},
 	{"4", false, "SELECT x FROM a GROUP BY x HAVING (x,count(*)) IN (SELECT 2,1)"},
 
+	// Volatile functions other than random() and nextval().
+	{"4", false, "SELECT set_config('x.c','0',false); SELECT q.k, (SELECT set_config('x.c',(current_setting('x.c')::int+1)::text,false) WHERE q.k=q.k) FROM (VALUES (1),(1),(2)) q(k)"},
+	{"4", false, "SELECT set_config('x.c','0',false); SELECT x FROM dd GROUP BY x HAVING set_config('x.c',(current_setting('x.c')::int+1)::text,false)<>'' AND x>0; SELECT current_setting('x.c')"},
+	{"4", false, "RESET ALL; EXPLAIN (COSTS OFF) SELECT string_agg(k,',' ORDER BY set_config('x.c',k,false)) FROM (VALUES ('a'),('b')) q(k)"},
+
 	// The merged column of USING and NATURAL.
 	{"3", false, "SELECT a, t1.a, t2.a, t1.b, d FROM t1 FULL JOIN t2 USING (a)"},
 	{"3", false, "SELECT * FROM t1 FULL JOIN t2 USING (a)"},

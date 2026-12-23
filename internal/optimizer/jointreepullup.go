@@ -1421,24 +1421,9 @@ func exprListHasLocalAndLevel1Ref(es []Expr) bool {
 	return false
 }
 
-// pullupVolatileBuiltins mirrors the executor's volatileBuiltins
-// (internal/executor/subplan.go:87-93) — the builtin names whose result
-// can change within one statement, PG's provolatile 'v'. User routines
-// resolve through the catalog below; names in neither place are plain
-// builtins and treated as non-volatile, matching subPlanExprVolatile's
-// resolution order (refusing to decline on every unknown builtin would
-// disable pull-up wholesale, the opposite of PG's explicit markings).
-var pullupVolatileBuiltins = map[string]bool{
-	"random": true, "setseed": true,
-	"nextval": true, "currval": true, "lastval": true, "setval": true,
-	"clock_timestamp": true, "timeofday": true,
-	"gen_random_uuid": true, "gen_random_bytes": true, "uuid_generate_v4": true,
-	"pg_sleep": true, "txid_current": true, "pg_notify": true,
-}
-
 // exprListHasVolatileBuiltin reports whether any expression in es calls
-// a volatile builtin (pullupVolatileBuiltins, or any name PG 18.3's
-// pg_proc.dat marks provolatile 'v' — catalog.BuiltinProcIsVolatile,
+// a volatile builtin (any name PG 18.3's
+// pg_proc.dat marks provolatile 'v' — catalog.FuncNameIsVolatile,
 // M0146-0007h) or a volatile registered routine — the planner-side
 // half of `contain_volatile_functions` for the pull-up gate. Registry
 // volatility uses the same fields subPlanExprVolatile reads
@@ -1453,7 +1438,7 @@ func exprListHasVolatileBuiltin(es []Expr, cat catalog.Catalog) bool {
 				return
 			}
 			name := strings.ToLower(f.Name)
-			if pullupVolatileBuiltins[name] || catalog.BuiltinProcIsVolatile(name) {
+			if catalog.FuncNameIsVolatile(name) {
 				volatile = true
 				return
 			}

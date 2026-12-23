@@ -1,8 +1,9 @@
 package optimizer
 
 import (
-	"strings"
 	"sync/atomic"
+
+	"github.com/goopg/goopg/internal/catalog"
 )
 
 // Presorted aggregate keys — S8 Slice 2a of M0134-0001, retired by C-15.
@@ -145,19 +146,6 @@ func aggArgsAllVarConst(a *AggregateCall) bool {
 	return true
 }
 
-// presortedAggVolatileBuiltins mirrors the executor's volatileBuiltins
-// (internal/executor/subplan.go:87-93): builtins whose result can change
-// within one statement — PG provolatile 'v'. STABLE builtins (now,
-// current_timestamp, …) are deliberately absent: they are fixed for the
-// statement, so sorting by them is stable.
-var presortedAggVolatileBuiltins = map[string]bool{
-	"random": true, "setseed": true,
-	"nextval": true, "currval": true, "lastval": true, "setval": true,
-	"clock_timestamp": true, "timeofday": true,
-	"gen_random_uuid": true, "gen_random_bytes": true, "uuid_generate_v4": true,
-	"pg_sleep": true, "txid_current": true, "pg_notify": true,
-}
-
 // pathkeysContainVolatile reports whether any pathkey's expression calls a
 // volatile function — PG's has_volatile_pathkey (planner.c:3351). The planner
 // has no execution context, so the check is the builtin deny list only; a
@@ -171,7 +159,7 @@ func pathkeysContainVolatile(pks []PathKey) bool {
 				return
 			}
 			if fc, ok := sub.(*FuncCall); ok {
-				if presortedAggVolatileBuiltins[strings.ToLower(fc.Name)] {
+				if catalog.FuncNameIsVolatile(fc.Name) {
 					vol = true
 				}
 			}
