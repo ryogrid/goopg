@@ -11449,6 +11449,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if e, ok, err := resolveRoutineCall(agg.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
 			return e, err
 		}
+		x = systemCall(x)
 		// pg_typeof(non-agg-expr) in post-aggregate context: resolve arg and fold.
 		if strings.ToLower(x.Name.String()) == "pg_typeof" && len(x.Args) == 1 {
 			arg, err := resolveExprAfterAggregate(x.Args[0], agg)
@@ -11748,6 +11749,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if e, ok, err := resolveRoutineCall(win.input.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
 			return e, err
 		}
+		x = systemCall(x)
 		args := make([]Expr, 0, len(x.Args))
 		for _, a := range x.Args {
 			pa, err := resolveExprAfterWindow(a, win)
@@ -20294,6 +20296,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveRoutineCall(ctx.cat, x, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); ok || err != nil {
 			return e, err
 		}
+		x = systemCall(x)
 		// pg_typeof(expr) returns the static type of its argument. Fold it at
 		// plan time by replacing the arg with a StringConst holding the type name,
 		// while keeping the FuncCall wrapper so the column label stays "pg_typeof".

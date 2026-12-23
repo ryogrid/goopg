@@ -65,7 +65,43 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 	if err := o.renumberAttributes(tbl, drop); err != nil {
 		return err
 	}
-	return rewriteStoredRules(ctx, rules)
+	if err := rewriteStoredRules(ctx, rules); err != nil {
+		return err
+	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		return followColumnInViews(ctx, im, tbl.OID, columnChange{kind: 'd', at: drop, columns: oldCols})
+	}
+	return nil
+}
+
+// dropColumnUsers is what DROP COLUMN does to the views, triggers and policies
+// that name the column: an error, or with CASCADE they go.
+func (o *ddlOp) dropColumnUsers(tbl *catalog.Table, at int, behavior parser.DropBehavior) error {
+	d, err := o.foreignDDL()
+	if err != nil {
+		return nil // such a catalog has none
+	}
+	var users []*dropObject
+	for _, v := range viewsUsingColumn(o.ctx, d.im, tbl, at) {
+		users = append(users, d.dropTableObject(o, v))
+	}
+	for i := range tbl.Triggers {
+		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
+			users = append(users, d.dropTriggerObject(tbl, *t))
+		}
+	}
+	for _, p := range tbl.Policies {
+		if policyUsesColumn(o.ctx, tbl, p, at) {
+			users = append(users, d.dropPolicyObject(tbl, p))
+		}
+	}
+	if len(users) == 0 {
+		return nil
+	}
+	column := &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1,
+		desc: fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(shownTable(o.ctx, tbl))),
+		deps: func() []*dropObject { return users }}
+	return o.performDeletions([]*dropObject{column}, behavior)
 }
 
 // dropColumnDependents removes what has an automatic dependency on the column

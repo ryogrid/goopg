@@ -3,7 +3,11 @@ package parsefunc
 // Operator and function resolution, after parse_oper.c, parse_func.c and
 // namespace.c. Function names follow the C ones.
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
 
 // Candidate is a function or operator that might be meant (FuncCandidateList).
 type Candidate struct {
@@ -212,6 +216,10 @@ func (c *Catalog) functions(f FuncName) []Candidate {
 		if f.Schema == "" {
 			if pos = c.schemaPosition(p.Schema); pos < 0 {
 				pos = len(c.path) + 1 // see userRoutines
+			}
+		} else if catalog.IsStoredName(f.Schema) {
+			if oid, _ := catalog.StoredOID(f.Schema); oid != p.OID {
+				return
 			}
 		} else if have := p.Schema; have != f.Schema && !(have == "" && f.Schema == "pg_catalog") {
 			return

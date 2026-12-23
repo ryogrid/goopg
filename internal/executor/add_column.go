@@ -143,12 +143,13 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	if err := checkDefaultStorable(col.DefaultExpr); err != nil {
 		return nil, err
 	}
-	if col.DefaultExpr, err = bindTreeOperators(o.ctx, col.DefaultExpr, exprScope{}, "a default expression"); err != nil {
+	if col.DefaultExpr, err = bindDefault(o.ctx, col.DefaultExpr); err != nil {
 		return nil, err
 	}
 	if err := checkGeneratedExpr(o.ctx, col.GeneratedExpr, append(slices.Clone(tbl.Columns), col)); err != nil {
 		return nil, err
 	}
+	col.GeneratedExpr = bindExprNames(o.ctx, col.GeneratedExpr, tableScope("", append(slices.Clone(tbl.Columns), col)))
 	col.FDWOptions = nil
 	if len(def.FDWOptions) > 0 {
 		if col.FDWOptions, err = o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, nil, def.FDWOptions); err != nil {
@@ -223,7 +224,7 @@ func (o *ddlOp) resolveAddedDefault(add *addedColumn) error {
 		return nil
 	}
 	var err error
-	if add.def, err = optimizer.ResolveColumnDefault(e, o.planCatalog()); err != nil {
+	if add.def, err = optimizer.ResolveColumnDefault(e, storedPlanCatalog(o.ctx)); err != nil {
 		return withoutPosition(err)
 	}
 	if add.once = defaultHasOneValue(o.ctx, e); add.once {
@@ -302,6 +303,11 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	o.recordAddColumnUndo(tbl)
 	if _, err := ctx.Catalog.AddColumn(tbl, col, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	if im != nil {
+		if err := followColumnInViews(ctx, im, tbl.OID, columnChange{kind: 'a', columns: tbl.Columns[:len(tbl.Columns)-1]}); err != nil {
+			return err
+		}
 	}
 	if isRoot && add.sequence.Name != "" {
 		// Its pg_depend row names the column, which must exist.
@@ -414,7 +420,7 @@ func (o *ddlOp) addedColumnValue(tbl *catalog.Table, add *addedColumn) (func(Row
 		if err != nil {
 			return nil, err
 		}
-		gen, err := optimizer.ResolveExprOver(e, o.planCatalog(), "", []*catalog.Table{tbl}, []string{""})
+		gen, err := optimizer.ResolveExprOver(e, storedPlanCatalog(o.ctx), "", []*catalog.Table{tbl}, []string{""})
 		if err != nil {
 			return nil, err
 		}

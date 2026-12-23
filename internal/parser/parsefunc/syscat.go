@@ -851,7 +851,7 @@ func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 	var out []*catalog.Routine
 	add := func(schema string) {
 		for _, r := range rs.LookupByName(parser.ObjectName{Schema: schema, Name: name}) {
-			if r.Name == name && (schema != "" || c.session == nil || !c.session.Hides(cmp.Or(r.Schema, "public"), name)) {
+			if (r.Name == name || catalog.IsStoredName(schema)) && (schema != "" || c.session == nil || !c.session.Hides(cmp.Or(r.Schema, "public"), name)) {
 				out = append(out, r)
 			}
 		}

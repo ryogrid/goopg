@@ -540,6 +540,40 @@ and for entries without a grantor or with a number for a name,
 there REVOKE ALL and GRANT again; then repeat the grants to the role itself. The ACLs of
 functions and types are right.
 
+## 21. Names in stored expressions
+
+PostgreSQL resolves the names in a view, default, constraint, index, policy, trigger condition,
+partition key, statistics object or argument default once, at CREATE, and stores OIDs. goopg stores
+SQL text and looked the names up again at each use, with the `search_path` of whoever used the object:
+a view could read another user's table, and a rename broke or redirected it.
+
+**Form.** The text stays, but a name that was resolved gets a mark in the place of the schema:
+`"\x01<oid>".name` (`catalog.StoredName`). The parser needs no change; `LookupTable` and
+`Routines.LookupByName` find the object by the OID and ignore the name behind the mark. System functions
+that an exact match does not choose are written as `pg_catalog.f`. A client cannot use a mark:
+an ordinary role has no USAGE on such a schema, and a superuser gains nothing by it.
+`bindViewNames`, `bindTreeNames`, `bindExprNames` (`executor/stored_names.go`) make the text and keep the
+old one if it does not resolve to the same columns.
+
+**Columns of a view.** `*` and `(f()).*` are written out. A relation gets an alias list with the names its
+columns have at CREATE (`"\x01<oid>*"` if the query had none), and RENAME, ADD and DROP COLUMN change that
+list in all views (`followColumnInViews`), so the names in the query stay valid. A column added later has a
+name there that no query can use.
+
+**Dependencies.** `storedUses` and `viewReads` find the users of an object by the marks. DROP uses them, and
+so does ALTER COLUMN TYPE, which refuses a column that a view or policy names.
+
+**Display.** `displayNames` replaces the marks by the present name, with the schema if `search_path` does not
+find the object. Virtual catalogs pass through it in `valuesOp.Open`, EXPLAIN in `explainShown`.
+
+**CREATE DATABASE ... TEMPLATE** gives views, sequences and functions new OIDs; `StoredNumbers` translates the
+marks.
+
+Not covered: types and collations in casts, bodies of SQL functions, rule actions. PostgreSQL also has text in
+the body of an ordinary SQL function; BEGIN ATOMIC bodies and rules should follow. An older version cannot read a
+directory with such expressions. What older versions stored stays as it is: `SearchPathDependents` lists it in
+the log at each start; `docs/reference/upgrade-notes-part-two.md` says how to create it again.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.

@@ -138,7 +138,7 @@ func (o *explainOp) Open(ctx *Context) error {
 				root["Execution Time"] = nsToMs(execNs)
 			}
 			addExplainSettingsGroup(ctx, opts, root)
-			out, err := renderExplainTree(opts.Format, root)
+			out, err := renderExplainTree(opts.Format, explainShown(ctx, root))
 			if err != nil {
 				return err
 			}
@@ -147,6 +147,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		}
 		var b strings.Builder
 		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
+		o.showNames(ctx)
 		appendExplainSettingsRow(ctx, opts, &o.rows)
 		if summary {
 			o.rows = append(o.rows,
@@ -179,7 +180,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		if plainSummary {
 			root["Planning Time"] = nsToMs(o.plan.PlanningNs)
 		}
-		out, err := renderExplainTree(opts.Format, root)
+		out, err := renderExplainTree(opts.Format, explainShown(ctx, root))
 		if err != nil {
 			return err
 		}
@@ -188,6 +189,7 @@ func (o *explainOp) Open(ctx *Context) error {
 	}
 	var b strings.Builder
 	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
+	o.showNames(ctx)
 	appendExplainSettingsRow(ctx, opts, &o.rows)
 	if plainSummary {
 		o.rows = append(o.rows,
@@ -457,6 +459,40 @@ func (o *explainOp) Next() (TupleSlot, error) {
 	r := o.rows[o.idx]
 	o.idx++
 	return asSlot(o.Schema(), r), nil
+}
+
+func (o *explainOp) showNames(ctx *Context) {
+	for _, r := range o.rows {
+		if r[0].Kind == KindString {
+			r[0] = NewStringDatum(explainShown(ctx, r[0].StringValue()))
+		}
+	}
+}
+
+// explainShown is a value of the output with the functions of stored
+// expressions under their names.
+func explainShown[T any](ctx *Context, v T) T {
+	switch x := any(v).(type) {
+	case string:
+		return any(displayCalls(ctx, x)).(T)
+	case map[string]any:
+		for k := range x {
+			x[k] = explainShown(ctx, x[k])
+		}
+	case []any:
+		for i := range x {
+			x[i] = explainShown(ctx, x[i])
+		}
+	case []map[string]any:
+		for i := range x {
+			explainShown(ctx, x[i])
+		}
+	case []string:
+		for i := range x {
+			x[i] = explainShown(ctx, x[i])
+		}
+	}
+	return v
 }
 
 func (o *explainOp) Close() error { return nil }

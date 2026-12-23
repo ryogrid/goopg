@@ -77,6 +77,45 @@ var unlistedFuncNames = map[string]bool{
 	"goopg_partition_convert": true, "goopg_partition_state": true, "goopg_partition_stray": true,
 }
 
+// functionWatch is SearchPathCatalog.OnFunction, nil if nobody asks.
+func functionWatch(cat catalog.Catalog) func(int, uint32, bool) {
+	if sp := searchPathOf(cat); sp != nil {
+		return sp.OnFunction
+	}
+	return nil
+}
+
+// systemCall is a call that bindRoutineCall left to the dispatch by name, without
+// the schema pg_catalog: that only says that no function of a user is meant.
+func systemCall(x *parser.FuncCall) *parser.FuncCall {
+	if x.Name.Schema != "pg_catalog" {
+		return x
+	}
+	c := *x
+	c.Name.Schema = ""
+	return &c
+}
+
+// starWatch is SearchPathCatalog.OnStar.
+func starWatch(cat catalog.Catalog) func(int, []parser.ResTarget) {
+	if sp := searchPathOf(cat); sp != nil {
+		return sp.OnStar
+	}
+	return nil
+}
+
+// pauseWatch stops the reports of functions, operators and stars until the returned
+// function is called: what is resolved now is no part of the watched text.
+func pauseWatch(cat catalog.Catalog) func() {
+	sp := searchPathOf(cat)
+	if sp == nil || sp.OnFunction == nil && sp.OnUserOperator == nil {
+		return func() {}
+	}
+	f, o, s := sp.OnFunction, sp.OnUserOperator, sp.OnStar
+	sp.OnFunction, sp.OnUserOperator, sp.OnStar = nil, nil, nil
+	return func() { sp.OnFunction, sp.OnUserOperator, sp.OnStar = f, o, s }
+}
+
 // DispatchesByName reports whether the executor finds the function behind the
 // name itself, among PostgreSQL's built-in functions and types and goopg's own.
 func DispatchesByName(name string) bool {
@@ -95,11 +134,18 @@ func bindRoutineCall(cat catalog.Catalog, rc routineCall, resolve func(parser.Ex
 	if rs := cat.Routines(); rs != nil {
 		user = rs.HasName(rc.name.Name)
 	}
-	if !user && known && !rc.call && (rc.argNames == nil || unlistedFuncNames[rc.name.Name]) {
+	watch := functionWatch(cat)
+	if watch != nil && (catalog.IsStoredName(rc.name.Schema) || !parsefunc.IsBuiltinFunction(rc.name.Name) && !user) {
+		watch = nil
+	}
+	if watch == nil && !user && known && !rc.call && (rc.argNames == nil || unlistedFuncNames[rc.name.Name]) {
 		return nil, nil
 	}
 	c := parsefunc.NewCatalog(cat)
 	if rc.argNames == nil && known && !rc.call && !c.HasUserRoutine(rc.name.Schema, rc.name.Name) {
+		if watch != nil {
+			watch(rc.pos, 0, true) // a built-in function; its arguments are not looked at here
+		}
 		return nil, nil
 	}
 	args := make([]Expr, len(rc.args))
@@ -215,6 +261,10 @@ func bindFunction(cat catalog.Catalog, c *parsefunc.Catalog, rc routineCall, nam
 	}
 	if fn.Coercion != nil {
 		return &boundCall{args: args, cast: c.GoopgTypeName(fn.Result), result: fn.Result}, nil
+	}
+	if watch := functionWatch(cat); watch != nil {
+		watch(rc.pos, fn.OID, fn.OID < parsefunc.FirstGenbkiObjectID)
+		defer pauseWatch(cat)() // the defaults have positions of another text
 	}
 	defaults, err := parseDefaults(fn, rc.call)
 	if err != nil {

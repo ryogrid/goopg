@@ -1,0 +1,21 @@
+-- The columns of a composite result in a view, when the type gets more.
+create schema a; create schema b; create type a.ct as (x int, y text);
+create function a.mk(int) returns a.ct language sql as $$ select row($1, 'v')::a.ct $$;
+create function a.mks(int) returns setof a.ct language sql as $$ select $1, 'w' union all select $1+1, 'z' $$;
+set search_path = a; select 5, (mks(1)).x, (mks(1)).y;
+create view v5 as select (mk(3)).*;
+create view v6 as select 1 as one, (mk(3)).*;
+create view v7 as select (m).* from mks(1) m;
+create view v8 as select (mk(i)).x, mks(i) from generate_series(1,2) i;
+create view v9 as select m.*, m as w from mks(1) m;
+create view v10 as select (mks(i)).*, i from generate_series(1,2) i;
+select * from v9; select * from v10;
+alter type a.ct add attribute z int;
+create or replace function a.mk(int) returns a.ct language sql as $$ select row($1, 'v', 9)::a.ct $$;
+create or replace function a.mks(int) returns setof a.ct language sql as $$ select $1, 'w', 1 union all select $1+1, 'z', 2 $$;
+select * from v5; select * from v6; select * from v7;  select * from v9;
+set search_path = b;
+alter function a.mk(int) rename to mk2; alter function a.mks(int) rename to mks2;
+select * from a.v5; select * from a.v6; select * from a.v7; select * from a.v8;select * from a.v9;select * from a.v10;
+create function a.nm(k int, l text default 'd') returns a.ct language sql as $$ select row(k, l, 1)::a.ct $$;
+select (a.nm(l => 'q', k => 2)).*;

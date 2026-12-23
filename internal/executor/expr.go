@@ -13538,9 +13538,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				continue
 			}
 			if colno != 0 {
-				return NewStringDatum(catalog.BuildIndexDefColumn(idx, colno)), nil
+				return NewStringDatum(displayOperators(ctx, catalog.BuildIndexDefColumn(idx, colno))), nil
 			}
-			return NewStringDatum(buildIndexDefString(ctx, idx)), nil
+			return NewStringDatum(displayOperators(ctx, buildIndexDefString(ctx, idx))), nil
 		}
 		return NullDatum, nil
 
@@ -13686,7 +13686,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if def == "" {
 					return NullDatum, nil
 				}
-				return NewStringDatum(def), nil
+				if tbl, ok := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx)); ok {
+					if at := strings.LastIndex(def, " FROM "); at >= 0 {
+						def = def[:at] + " FROM " + displayRelation(ctx, im, tbl)
+					}
+				}
+				return NewStringDatum(displayOperators(ctx, def)), nil
 			}
 		}
 		return NullDatum, nil
@@ -13715,7 +13720,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				if def == "" {
 					return NullDatum, nil
 				}
-				return NewStringDatum(def), nil
+				return NewStringDatum(displayOperators(ctx, def)), nil
 			}
 		}
 		return NullDatum, nil
@@ -13829,7 +13834,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if idx.OID != targetOID || (!idx.IsConstraint && !idx.IsExclusion) {
 				continue
 			}
-			return NewStringDatum(buildConstraintDefString(idx)), nil
+			return NewStringDatum(displayOperators(ctx, buildConstraintDefString(idx))), nil
 		}
 		// CHECK constraints are not index-backed; they live in the owning
 		// table's NamedChecks. pg_dump's getTableConstraints query selects
@@ -13944,7 +13949,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if err != nil || def == "" {
 			return NullDatum, err
 		}
-		return NewStringDatum(def), nil
+		return NewStringDatum(displayOperators(ctx, def)), nil
 
 	case "array_to_string":
 		// array_to_string(anyarray, text [, text]) → text — joins array elements with separator.
@@ -14012,7 +14017,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !found || tbl.PartitionMethod == "" {
 			return NullDatum, nil
 		}
-		return NewStringDatum(PartitionKeyDef(tbl)), nil
+		return NewStringDatum(displayOperators(ctx, PartitionKeyDef(tbl))), nil
 
 	case "pg_get_expr":
 		// pg_get_expr(tree pg_node_tree, relation oid [, pretty bool]) → text
@@ -14593,7 +14598,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				return NullDatum, nil
 			}
-			return NewStringDatum(buildFunctionDef(r)), nil
+			return NewStringDatum(buildFunctionDef(ctx, r)), nil
 		}
 	case "pg_get_function_arguments":
 		// pg_get_function_arguments(oid) → text: comma-separated arg list
@@ -14604,7 +14609,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
-					return NewStringDatum(buildFunctionArguments(r, true)), nil
+					return NewStringDatum(buildFunctionArguments(ctx, r, true)), nil
 				}
 				// A built-in function: PG 18.3's own text (M0149-0001h1a23).
 				if sig, ok := catalog.LookupBuiltinFunctionSignature(uint32(oidArg.Int)); ok {
@@ -14627,7 +14632,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			if !oidArg.IsNull() && oidArg.Kind == KindInt {
 				if r := routineOrAggregateArgs(ctx.Catalog, uint32(oidArg.Int)); r != nil {
-					return NewStringDatum(buildFunctionArguments(r, false)), nil
+					return NewStringDatum(buildFunctionArguments(ctx, r, false)), nil
 				}
 				if sig, ok := catalog.LookupBuiltinFunctionSignature(uint32(oidArg.Int)); ok {
 					return NewStringDatum(sig.Identity), nil
@@ -21802,7 +21807,7 @@ func routineOrAggregateArgs(cat catalog.Catalog, oid uint32) *catalog.Routine {
 	return nil
 }
 
-func buildFunctionArguments(r *catalog.Routine, printDefaults bool) string {
+func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool) string {
 	if len(r.ArgTypes) == 0 {
 		return ""
 	}
@@ -21855,7 +21860,7 @@ func buildFunctionArguments(r *catalog.Routine, printDefaults bool) string {
 		// deparse-canonical default expression positionally in ArgDefaults.
 		if printDefaults && i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			part.WriteString(" DEFAULT ")
-			part.WriteString(r.ArgDefaults[i])
+			part.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
 		}
 		parts = append(parts, part.String())
 	}
@@ -21914,7 +21919,7 @@ func argIsInput(modes []string, i int) bool {
 // buildFunctionDef reconstructs the CREATE FUNCTION / CREATE PROCEDURE DDL
 // for pg_get_functiondef(). Matches PostgreSQL's output format: schema-qualified
 // name, arg types, optional modifiers (STABLE/STRICT/etc.), then body.
-func buildFunctionDef(r *catalog.Routine) string {
+func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 	var sb strings.Builder
 
 	// Header: CREATE OR REPLACE FUNCTION/PROCEDURE schema.name(args)
@@ -21972,7 +21977,7 @@ func buildFunctionDef(r *catalog.Routine) string {
 		// of buildFunctionArguments; output args never have a default).
 		if i < len(r.ArgDefaults) && r.ArgDefaults[i] != "" && argIsInput(r.ArgModes, i) {
 			sb.WriteString(" DEFAULT ")
-			sb.WriteString(r.ArgDefaults[i])
+			sb.WriteString(displayOperators(ctx, r.ArgDefaults[i]))
 		}
 	}
 	sb.WriteString(")\n")

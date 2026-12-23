@@ -1340,9 +1340,10 @@ func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog
 		if err != nil {
 			return nil, false, err
 		}
-		if base != nil && base.Schema != "" && base.Schema != "public" {
-			s.From[0].Schema = base.Schema
-			s.FromExprs[0].Base.Schema = base.Schema
+		if base != nil {
+			for _, rv := range []*parser.RangeVar{&s.From[0], &s.FromExprs[0].Base} {
+				rv.Schema, rv.Alias = catalog.StoredName(base.OID), rv.Name
+			}
 		}
 		return s, true, nil
 	}
@@ -1630,6 +1631,11 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 		}
 		tbl.View = sel
 		tbl.ViewDef, _ = parser.ReadViewQuery(r.evAction)
+		if canonical {
+			if text, query, ok := executor.ViewQueryText(sel); ok {
+				tbl.ViewDef, tbl.View = text, query
+			}
+		}
 		// M0123-S3 sub-slice 2c: a canonical ev_action restores relhasrules=true so
 		// a re-emitted pg_class row (post-restart ALTER re-sync) stays consistent
 		// with the row the standby already replayed at CREATE VIEW time.

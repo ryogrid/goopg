@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
@@ -264,6 +263,13 @@ func triggerDesc(ctx *Context, tbl *catalog.Table, t *catalog.Trigger) string {
 	return "trigger " + t.Name + " on " + relationDependencyDesc(&named)
 }
 
+func (d *foreignDDL) dropTriggerObject(tbl *catalog.Table, t catalog.Trigger) *dropObject {
+	return &dropObject{class: pgTriggerRelOID, oid: t.OID, desc: triggerDesc(d.ctx, tbl, &t),
+		drop: func() error {
+			return removeTriggers(d.ctx, tbl, func(g *catalog.Trigger) bool { return g.OID == t.OID })
+		}}
+}
+
 // triggersOfFunction lists the triggers that call the routine, for DROP
 // FUNCTION.
 func (d *foreignDDL) triggersOfFunction(oid uint32) (out []*dropObject) {
@@ -273,10 +279,7 @@ func (d *foreignDDL) triggersOfFunction(oid uint32) (out []*dropObject) {
 			if r := lookupTriggerRoutine(d.ctx, &t); r == nil || r.OID != oid {
 				continue
 			}
-			out = append(out, &dropObject{class: pgTriggerRelOID, oid: t.OID, desc: triggerDesc(d.ctx, tbl, &t),
-				drop: func() error {
-					return removeTriggers(d.ctx, tbl, func(g *catalog.Trigger) bool { return g.OID == t.OID })
-				}})
+			out = append(out, d.dropTriggerObject(tbl, t))
 		}
 	}
 	return out
@@ -304,41 +307,27 @@ func whenNamesColumn(t *catalog.Trigger, column string) bool {
 	return used
 }
 
-// dropTriggersOnColumn is what DROP COLUMN does to the triggers that name the
-// column: an error, or with CASCADE they go.
-func dropTriggersOnColumn(ctx *Context, tbl *catalog.Table, at int, cascade bool) error {
-	var using []string
-	gone := map[uint32]bool{}
-	for i := range tbl.Triggers {
-		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
-			using, gone[t.OID] = append(using, triggerDesc(ctx, tbl, t)), true
-		}
-	}
-	if len(using) == 0 {
+// checkColumnUsers refuses a new type for a column that a view, a trigger or a
+// policy names (RememberAllDependentForRebuilding).
+func checkColumnUsers(ctx *Context, tbl *catalog.Table, column string) error {
+	at := columnNumber(tbl, column)
+	if at < 0 {
 		return nil
 	}
-	column := fmt.Sprintf("column %s of %s", tbl.Columns[at].Name, relationDependencyDesc(tbl))
-	if !cascade {
-		for i := range using {
-			using[i] += " depends on " + column
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		for _, v := range viewsUsingColumn(ctx, im, tbl, at) {
+			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used by a view or rule",
+				Detail: fmt.Sprintf("rule %s on %s depends on column \"%s\"", viewRuleName, relationDependencyDesc(shownTable(ctx, v)), column)}
 		}
-		return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop %s because other objects depend on it", column),
-			Detail: strings.Join(using, "\n"), Hint: "Use DROP ... CASCADE to drop the dependent objects too."}
 	}
-	if len(using) == 1 {
-		ctx.AddNotice("drop cascades to " + using[0])
-	} else {
-		ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", len(using)), "drop cascades to "+strings.Join(using, "\ndrop cascades to "))
+	for _, p := range tbl.Policies {
+		if policyUsesColumn(ctx, tbl, p, at) {
+			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used in a policy definition",
+				Detail: fmt.Sprintf("policy %s on %s depends on column \"%s\"", p.Name, relationDependencyDesc(shownTable(ctx, tbl)), column)}
+		}
 	}
-	return removeTriggers(ctx, tbl, func(t *catalog.Trigger) bool { return gone[t.OID] })
-}
-
-// checkTriggersOnColumn refuses a new type for a column that a trigger names
-// (RememberAllDependentForRebuilding).
-func checkTriggersOnColumn(ctx *Context, tbl *catalog.Table, column string) error {
-	at := columnNumber(tbl, column)
 	for i := range tbl.Triggers {
-		if t := &tbl.Triggers[i]; at >= 0 && triggerUsesColumn(tbl, t, at) {
+		if t := &tbl.Triggers[i]; triggerUsesColumn(tbl, t, at) {
 			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used in a trigger definition",
 				Detail: fmt.Sprintf("%s depends on column \"%s\"", triggerDesc(ctx, tbl, t), column)}
 		}

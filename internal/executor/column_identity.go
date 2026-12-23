@@ -241,7 +241,7 @@ func (o *ddlOp) setExpression(tbl *catalog.Table, act parser.AlterTableAction, o
 		if err := checkGeneratedExpr(o.ctx, act.Column.GeneratedExpr, t.Columns); err != nil {
 			return err
 		}
-		if err := o.alterColumnType(t, &columnTypeChange{column: c.Name, generated: act.Column.GeneratedExpr}); err != nil {
+		if err := o.alterColumnType(t, &columnTypeChange{column: c.Name, generated: bindExprNames(o.ctx, act.Column.GeneratedExpr, tableScope("", t.Columns))}); err != nil {
 			return withoutPosition(err)
 		}
 	}

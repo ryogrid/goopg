@@ -20,6 +20,9 @@ func SchemaUsable(cat catalog.Catalog, role string, dbOid uint32, schema string)
 	if role == "" || !ok || isTempSchemaName(schema) {
 		return true
 	}
+	if catalog.IsStoredName(schema) {
+		return false // only a stored query has them, and that is not checked
+	}
 	db := catalog.NamespaceDBOid(dbOid)
 	roleOID, _ := im.RoleOID(role)
 	return im.Rights(catalog.RightsKey{Role: roleOID, Schema: schema, DB: db}, func() uint64 {
