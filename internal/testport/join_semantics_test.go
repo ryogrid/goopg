@@ -49,6 +49,20 @@ var joinSemanticsQueries = []struct {
 	{"2.8", false, "select r8.a, r8.e from t0 full join t3 r8 on t0.a = r8.e where r8.a in (select (select 1 from t1 r17 where r17.b = r16.a limit 1) from t4 r16)"},
 	{"2.8", false, "select r2.a from t3 r2 where exists (select 1 from t3 r3 where r3.a+1 = r2.a and r3.e = r2.e) and exists (select 1 from t2 r4 where r4.b = r2.e)"},
 
+	// Conditions on the outer row, HAVING without aggregates.
+	{"7", false, "select a, (select sum(r2.a) from t4 r2 where r1.a < 2 and r2.f > 0) from t1 r1"},
+	{"7", false, "select r1.a, s.a from t1 r1, lateral (select r2.a from t4 r2 where r1.a < 3 and r2.f > 0 order by 1 limit 1) s"},
+	{"7", false, "select a from t1 r1 where r1.a in (select r2.a from t4 r2 where r1.a < 3 and r2.f > 0 offset 0)"},
+	{"7", false, "select a, array(select r2.a from t4 r2 join t3 r3 on r3.a = r2.a where r1.a < 3 order by 1) from t1 r1"},
+	{"7", false, "select a, (select count(*) from t4 r2 where r1.a < 2) from t1 r1"},
+	{"7", false, "select b, count(*) from t4 group by b having exists (select 1 from t1 where a = 1)"},
+	{"7", false, "select b, count(*) from t4 group by b having exists (select 1 from t1 where a = 100)"},
+	{"7", false, "select b, count(*) from t4 group by b having b > (select min(a) from t1) and count(*) > 1"},
+	{"7", false, "select b, count(*) from t4 group by b having exists (select 1 from t1 where t1.a = t4.b)"},
+	{"7", false, "with c as (select 3 as x) select b, count(*) from t4 group by b having b < (select x from c)"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select a, (select sum(r2.a) from t4 r2 where r1.a < 2 and r2.f > 0) from t1 r1"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select b, count(*) from t4 group by b having exists (select 1 from t1 where a = 1)"},
+
 	// FULL joins, and conditions above outer joins, in the join search.
 	{"8", false, "select r1.a, r2.d from t1 r1 full join t2 r2 on r1.a < r2.a"},
 	{"8", false, "select r1.a, r2.a from t1 r1 full join t4 r2 on true"},
