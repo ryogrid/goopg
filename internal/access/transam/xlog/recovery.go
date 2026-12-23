@@ -3600,7 +3600,12 @@ func redoInsertBlockNotFound(mgr *storage.Manager, block XLogBlockRef, init bool
 	if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
 		return false, err
 	}
-	return storage.IsNew(page), nil
+	if storage.IsNew(page) {
+		return true, nil
+	}
+	// An earlier goopg made an empty page here and gave up recovery then.
+	count, err := storage.PageLinePointerCount(page)
+	return err == nil && count == 0 && storage.MustHeader(page).LSN() == 0, err
 }
 
 // redoHeapPageForBlock acquires the heap page a PG-format redo routine is about
