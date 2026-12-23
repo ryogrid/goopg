@@ -3737,6 +3737,9 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		child.PLpgSQLCommitChain = nil // atomic: not reached through CALL or DO
 		routineCommandCounterIncrement(child, r)
 		child.TriggerDepth = ctx.TriggerDepth + 1
+		if ctx.riCrosscheck != nil {
+			child.Snap, child.riCrosscheck = *ctx.riCrosscheck, nil
+		}
 		// Clear inherited notices so the child accumulates only its own;
 		// existing ctx.Notices are propagated by the parent, not re-propagated
 		// by the child's TakeNotices loop below. M0097-0140.

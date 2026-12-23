@@ -499,6 +499,38 @@ value is always allowed, and PostgreSQL's VACUUM on the directory freezes and tr
 as usual; but pg_multixact only grows, and after two thousand million multis VACUUM does
 not end the error. relfrozenxid has the same gap: goopg has it in memory only.
 
+## 19. Foreign key queries lock the rows they find
+
+The queries of `ri_triggers.c` end with `FOR KEY SHARE`. goopg only looked at the
+referenced row, and waited if another transaction was deleting it at that moment. For the
+other order (the reference is there, not committed, and somebody deletes the parent) each
+DELETE and key UPDATE of a referenced table first read the whole referencing table for
+rows of open transactions. Between those two looks a reference could get lost, and in
+REPEATABLE READ a reference that was committed after the snapshot was not seen at all.
+
+`lockMatchingRow` (`operators_fk.go`) is now that query for one row: it finds the row by
+the unique index, or by a scan of the table, and locks it with `lockRowsOp.stampLock`. A
+row that was deleted meanwhile is not there; one that was updated has to match again; in
+REPEATABLE READ both are 40001. The check of a new reference, NO ACTION and RESTRICT use
+it, and the lock is all that a concurrent DELETE has to wait for. ADD CONSTRAINT and
+ATTACH PARTITION check without row locks as before (`assertParentExists`), like
+`RI_Initial_Check`.
+
+**Snapshots** (`beginRIQuery`, for `ri_PerformCheck`). In REPEATABLE READ the check of a
+new reference uses the transaction's snapshot, unless the referenced table is partitioned.
+The other queries see all that is committed; if they come to change a row that the
+transaction's snapshot does not see, that is 40001 (`riCrosscheck`). A trigger function
+that they fire has the transaction's snapshot.
+
+**Deferred.** The session keeps the events, one per row, not the names of the constraints:
+at COMMIT or SET CONSTRAINTS each is checked as it would have been at the end of its
+statement, and a deleted parent gives the message of a deleted parent. PostgreSQL refuses to
+rewrite or truncate a table with pending events. goopg does not yet, so if the file of the
+table is another one than when the event was queued, the whole table is checked.
+
+**Cost.** One row lock with its WAL record per new reference, as in PostgreSQL; none if the
+transaction has the lock already.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.

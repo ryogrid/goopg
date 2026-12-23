@@ -474,11 +474,6 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 			if err := o.checkMoveReferences(m); err != nil {
 				return false, err
 			}
-			if dst != nil && m.referenced(ctx) {
-				if err := waitForReferencingInserts(ctx, o.plan.Table, m.toTarget(row), remapRowForPartition(dst.Columns, o.plan.Table.Columns, dstRow)); err != nil {
-					return false, err
-				}
-			}
 			moved, err := t.stamp(true)
 			if err != nil {
 				return false, err
@@ -493,11 +488,6 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		} else {
 			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow); err != nil {
 				return false, err
-			}
-			if o.keyMayChange(m) && m.referenced(ctx) {
-				if err := waitForReferencingInserts(ctx, m.tbl, row, newRow); err != nil {
-					return false, err
-				}
 			}
 			hot := o.hot && m.tbl == o.plan.Table
 			if otherColumns || o.keysChanged {
@@ -841,11 +831,6 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		}
 	}
 	for {
-		if m.referenced(ctx) {
-			if err := waitForReferencingInserts(ctx, m.tbl, row, nil); err != nil {
-				return false, err
-			}
-		}
 		if ok, err := t.stamp(false); err != nil {
 			return false, err
 		} else if ok {
