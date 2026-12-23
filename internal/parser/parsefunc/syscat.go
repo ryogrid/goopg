@@ -337,12 +337,12 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 	}
 	if t, isArray, ok := c.mem.LookupTableByRowTypeOID(oid); ok {
 		if isArray {
-			return arrayOf(t.RowTypeOID, t.Name, t.Schema, 0)
+			return arrayOf(t.RowTypeOID, t.Name, relSchema(t), 0)
 		}
-		return &TypeInfo{OID: oid, Name: t.Name, Schema: t.Schema, Len: -1, Category: 'C', TypType: 'c', Array: t.RowTypeOID - 1, Typmod: -1, Subscript: '-'}
+		return &TypeInfo{OID: oid, Name: t.Name, Schema: relSchema(t), Len: -1, Category: 'C', TypType: 'c', Array: t.RowTypeOID - 1, Typmod: -1, Subscript: '-'}
 	}
 	if t, ok := c.mem.LookupTableByOID(oid, c.db); ok && t.RowTypeOID == 0 {
-		return &TypeInfo{OID: oid, Name: t.Name, Schema: t.Schema, Len: -1, Category: 'C', TypType: 'c', Typmod: -1, Subscript: '-'}
+		return &TypeInfo{OID: oid, Name: t.Name, Schema: relSchema(t), Len: -1, Category: 'C', TypType: 'c', Typmod: -1, Subscript: '-'}
 	}
 	return nil
 }
@@ -357,6 +357,22 @@ func (c *Catalog) rowType(t *catalog.Table) (oid, array uint32) {
 		return b, 0
 	}
 	return t.OID, 0
+}
+
+// HasField reports whether a value of the row type can have a column of this
+// name; the columns of a RECORD are not known.
+func (c *Catalog) HasField(oid uint32, name string) bool {
+	if oid == RecordOID || c.mem == nil {
+		return true
+	}
+	oid = c.GetBaseType(oid)
+	if t, _, ok := c.mem.LookupTableByRowTypeOID(oid); ok {
+		return slices.ContainsFunc(t.Columns, func(col catalog.Column) bool { return col.Name == name })
+	}
+	if t, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
+		return slices.ContainsFunc(t.Fields, func(f catalog.CompositeField) bool { return f.Name == name })
+	}
+	return true
 }
 
 // inherits is typeInheritsFrom.
@@ -472,7 +488,7 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	if r, ok := c.mem.LookupRangeTypeByMultirangeName(name, c.db); ok && r != nil {
 		add(r.MultirangeOID, r.MultirangeArrayOID, c.schemaName(r.NamespaceOID))
 	}
-	if t, ok := c.cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, c.db); ok && t != nil && !t.Virtual {
+	if t, ok := c.cat.LookupTable(parser.ObjectName{Schema: schema, Name: name}, c.db); ok && t != nil && (!t.Virtual || t.OID >= catalog.FirstUserOID) {
 		oid, array := c.rowType(t)
 		add(oid, array, t.Schema)
 	}
@@ -817,7 +833,9 @@ func (c *Catalog) SortOperators(typeOID uint32) (lt, eq, gt uint32, ok bool) {
 }
 
 // userRoutines returns the routines of this name in schema, or in those of the
-// search path for "".
+// search path for "". A name that is nowhere on the path finds the routines of
+// other schemas: goopg keeps defaults, constraints and views as text, which
+// does not say where the names in it were found.
 func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 	if c.cat == nil {
 		return nil
@@ -847,6 +865,9 @@ func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 			add(s)
 		}
 	}
+	if out == nil && !IsBuiltinFunction(name) {
+		add("")
+	}
 	return out
 }
 
@@ -858,8 +879,35 @@ func (c *Catalog) Routine(oid uint32) *catalog.Routine {
 	return nil
 }
 
+// BuiltinTypeName is the typname behind goopg's name for a built-in type that
+// can have values; "" for the others.
+func BuiltinTypeName(name string) string {
+	name = strings.ToLower(strings.TrimPrefix(name, "pg_catalog."))
+	if a, ok := typeAliases[name]; ok {
+		name = a
+	}
+	if t := builtins().typeByName[name]; t != nil && t.TypType != 'p' && t.Name[0] != '_' {
+		return name
+	}
+	return ""
+}
+
+// RoutineByArity returns a function of a user that can be called with this
+// number of arguments, whatever their types.
+func (c *Catalog) RoutineByArity(f FuncName) *catalog.Routine {
+	for _, cd := range c.functions(f) {
+		if r := c.Routine(cd.OID); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
 // IsBuiltinFunction reports whether pg_catalog has a function of this name.
-func (c *Catalog) IsBuiltinFunction(name string) bool { return len(c.procByName[name]) > 0 }
+func IsBuiltinFunction(name string) bool { return len(builtins().procByName[name]) > 0 }
+
+// IsBuiltinType reports whether pg_catalog has a type of this name.
+func IsBuiltinType(name string) bool { return builtins().typeByName[name] != nil }
 
 // HasUserRoutine reports whether a function or procedure that a user made may
 // be meant by the name.
@@ -894,11 +942,14 @@ func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 		schema, name = name[:i], name[i+1:]
 	}
 	for _, cd := range c.functions(FuncName{Schema: schema, Name: name, NArgs: 1, Variadic: true}) {
-		if cd.Args[0] == state && cd.NDefault == 0 {
-			if f := c.Proc(cd.OID); f != nil && !IsPolymorphic(f.RetType) {
-				p.RetType = f.RetType
-				return p
+		if cd.NDefault != 0 || cd.Args[0] != state && !IsPolymorphic(cd.Args[0]) {
+			continue
+		}
+		if f := c.Proc(cd.OID); f != nil {
+			if p.RetType = f.RetType; IsPolymorphic(p.RetType) && !IsPolymorphic(state) {
+				p.RetType = c.EnforceGenericTypeConsistency([]uint32{state}, []uint32{cd.Args[0]}, p.RetType)
 			}
+			return p
 		}
 	}
 	return nil
@@ -943,4 +994,11 @@ func (c *Catalog) EnumLabel(oid uint32, label string) bool {
 		}
 	}
 	return false
+}
+
+func relSchema(t *catalog.Table) string {
+	if t.Schema == "" {
+		return "public"
+	}
+	return t.Schema
 }

@@ -241,42 +241,28 @@ func anonymousRecordFieldOrdinal(field string) (int, bool) {
 // outParamRecordFields lists the fields of a user function call's record
 // result when the function has several output parameters: its OUT and INOUT
 // parameters in declaration order, as get_expr_result_type builds the
-// row type from proallargtypes / proargnames (funcapi.c). The candidate is
-// the overload whose input arity matches the call (M0146-0165).
+// row type from proallargtypes / proargnames (funcapi.c). M0146-0165.
 func outParamRecordFields(cat catalog.Catalog, arg Expr) ([]compositeField, bool) {
 	fc, ok := arg.(*FuncCall)
 	if !ok || cat == nil {
 		return nil, false
 	}
-	rs := cat.Routines()
-	if rs == nil {
+	r := fc.Routine(cat)
+	if r == nil {
 		return nil, false
 	}
-	name := parser.ObjectName{Name: fc.Name}
-	if dot := strings.LastIndexByte(fc.Name, '.'); dot > 0 {
-		name = parser.ObjectName{Schema: fc.Name[:dot], Name: fc.Name[dot+1:]}
-	}
-	for _, r := range rs.LookupByName(name) {
-		var fields []compositeField
-		for i, t := range r.ArgTypes {
-			mode := "i"
-			if i < len(r.ArgModes) && r.ArgModes[i] != "" {
-				mode = r.ArgModes[i]
-			}
-			if mode != "o" && mode != "b" {
-				continue
-			}
-			fname := ""
-			if i < len(r.ArgNames) {
-				fname = strings.ToLower(r.ArgNames[i])
-			}
-			fields = append(fields, compositeField{name: fname, typ: t})
+	var fields []compositeField
+	for i, t := range r.ArgTypes {
+		if i >= len(r.ArgModes) || r.ArgModes[i] != "o" && r.ArgModes[i] != "b" {
+			continue
 		}
-		if r.NumInputArgs() == len(fc.Args) && len(fields) > 1 {
-			return fields, true
+		fname := ""
+		if i < len(r.ArgNames) {
+			fname = strings.ToLower(r.ArgNames[i])
 		}
+		fields = append(fields, compositeField{name: fname, typ: t})
 	}
-	return nil, false
+	return fields, len(fields) > 1
 }
 
 type compositeField struct {
@@ -298,7 +284,7 @@ func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeFiel
 		}
 		return out, true
 	}
-	if tbl, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil && tbl.View == nil {
+	if tbl, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil {
 		out := make([]compositeField, 0, len(tbl.Columns))
 		for _, c := range tbl.Columns {
 			out = append(out, compositeField{name: strings.ToLower(c.Name), typ: c.Type})

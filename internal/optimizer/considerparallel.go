@@ -42,7 +42,6 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 )
 
 // parallelModeOK is the query-wide gate `standard_planner` computes before any
@@ -660,20 +659,11 @@ func funcCallIsParallelSafe(fc *FuncCall, cat catalog.Catalog) bool {
 	if parallelRestrictedBuiltins[bare] {
 		return false
 	}
-	if cat != nil {
-		if rs := cat.Routines(); rs != nil {
-			on := parser.ObjectName{Name: name}
-			if i := strings.LastIndexByte(name, '.'); i >= 0 {
-				on = parser.ObjectName{Schema: name[:i], Name: name[i+1:]}
-			}
-			for _, r := range rs.LookupByName(on) {
-				if !routineIsParallelSafe(r) {
-					return false
-				}
-			}
-		}
+	if fc.RoutineOID == 0 {
+		// Not bound yet (BindFuncCall): it could be any of them.
+		return DispatchesByName(bare) || cat == nil || cat.Routines() == nil || !cat.Routines().HasName(bare)
 	}
-	return true
+	return routineIsParallelSafe(fc.Routine(cat))
 }
 
 // routineIsParallelSafe reads `proparallel`. CREATE FUNCTION's default is

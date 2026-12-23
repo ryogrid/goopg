@@ -919,6 +919,9 @@ func (r *resolver) call(x *optimizer.FuncCall) Node {
 		return r.op(name, r.expr(x.Args[0]), r.expr(x.Args[1]))
 	}
 	name := x.Name
+	if x.RoutineOID != 0 {
+		return r.routineCall(x)
+	}
 	if x.SQLName != "" {
 		name = x.SQLName
 	}
@@ -965,6 +968,21 @@ func (r *resolver) call(x *optimizer.FuncCall) Node {
 		schema, name = name[:i], name[i+1:]
 	}
 	return r.funcCall(schema, name, r.exprs(x.Args), ExplicitCall)
+}
+
+// routineCall is a call that the planner bound: x has all arguments of the
+// routine, in order, and the last ones of a VARIADIC routine in an array.
+func (r *resolver) routineCall(x *optimizer.FuncCall) Node {
+	p := r.c.Proc(x.RoutineOID)
+	if p == nil || p.Kind != 'f' || len(x.Args) != len(p.ArgTypes) {
+		parsefunc.Fail("function " + x.Name)
+	}
+	args := r.exprs(x.Args)
+	ret := r.functionArguments(args, p.ArgTypes, p.RetType)
+	if p.RetSet {
+		parsefunc.Fail("function " + x.Name)
+	}
+	return &FuncExpr{Base: Base{TypeOID: ret, TypeMod: -1}, Func: p.OID, Variadic: p.Variadic != 0, Format: ExplicitCall, Args: args}
 }
 
 func (r *resolver) subscript(x *optimizer.FuncCall) Node {

@@ -86,13 +86,18 @@ func PlanSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (_ Node, err erro
 // against the given table's column schema and returns a planner Expr that the
 // executor can evaluate via evalExpr. Returns nil if predicate is nil.
 // Used by the CREATE INDEX bulk-build path to filter rows for partial indexes.
-func ResolveIndexPredicate(predicate parser.Expr, tbl *catalog.Table) (Expr, error) {
+// Without a catalog the calls of user functions in it are bound at execution
+// (BindFuncCall) and have no known type.
+func ResolveIndexPredicate(cat catalog.Catalog, predicate parser.Expr, tbl *catalog.Table) (Expr, error) {
 	if predicate == nil {
 		return nil, nil
 	}
 	// DDL predicate resolution: no session, and no cost decision is taken
 	// from this context, so the planner defaults are the honest value.
 	ctx := singleBindingContext(tbl, tbl.Name, DefaultPlannerSettings())
+	if cat != nil {
+		ctx.cat = withPlanState(cat)
+	}
 	return resolveExpr(predicate, ctx)
 }
 
@@ -233,7 +238,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// M0148-0001c3: a partial index scan drops the restrictions its
 	// predicate implies (create_indexscan_plan's qpqual; locking and
 	// modifying plans keep them for the EPQ recheck).
-	node = dropPartialIndexImpliedQuals(node)
+	node = dropPartialIndexImpliedQuals(cat, node)
 	// M0127-P2.2 RETIRED `reselectDegenerateHashKeys` here. Qual placement
 	// (the two passes above plus the per-scope join pass) can pin a hash
 	// join's key column to a constant on BOTH inputs, which collapsed the
@@ -497,7 +502,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		return planCopy(s, cat, plannerSet, scope)
 
 	case *parser.CallStmt:
-		return &Call{pos: s.Pos(), Stmt: s}, nil
+		return planCall(s, cat)
 	}
 	return nil, &PlanError{
 		Pos:     stmt.Pos(),
@@ -7202,7 +7207,11 @@ func nestedSRFArityOK(fc *FuncCall) bool {
 // number of rows, so the argument is kept as a second argument that the
 // executor does not read; buildSelectSrfProjectSet finds the call there.
 func foldPgTypeof(pos int, arg Expr) *FuncCall {
-	args := []Expr{&StringConst{Value: pgTypeofDisplayName(exprType(arg))}}
+	typ := exprType(arg)
+	if p, ok := arg.(*ParamRef); ok {
+		typ = p.Type
+	}
+	args := []Expr{&StringConst{Value: pgTypeofDisplayName(typ)}}
 	// A whole-row reference to a relation is of the relation's rowtype: the
 	// argument carries the type OID itself (M0149-0001h1a36).
 	if row, ok := arg.(*RowExpr); ok && row.RowTypeOID != 0 {
@@ -7318,7 +7327,8 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	}
 	type userSrfEntry struct {
 		colIdx  int
-		fc      *parser.FuncCall
+		pos     int
+		args    []Expr
 		routine *catalog.Routine
 	}
 	type unnestEntry struct {
@@ -7337,10 +7347,6 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	var unnests []unnestEntry
 	var regexpMatchesEntries []regexpMatchesEntry
 	var userSrfs []userSrfEntry
-	var rs *catalog.Routines
-	if ctx != nil && ctx.cat != nil {
-		rs = ctx.cat.Routines()
-	}
 	for i, t := range s.Targets {
 		// Unwrap a CastExpr to find the underlying SRF (e.g. unnest(...)::int). M0097-0035.
 		targetExpr := t.Expr
@@ -7402,27 +7408,30 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		// itself for a SETOF scalar and the record for a multi-column
 		// result, as ExecMakeFunctionResultSet does. M0149-0035a.
 		if r := builtinSRFRoutine(fc); r != nil {
-			userSrfs = append(userSrfs, userSrfEntry{colIdx: i, fc: fc, routine: r})
+			args := make([]Expr, len(fc.Args))
+			for j, a := range fc.Args {
+				var err error
+				if args[j], err = resolveExpr(a, ctx); err != nil {
+					return nil, err
+				}
+			}
+			userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: args, routine: r})
 			continue
 		}
 		// Check if the function is a user-defined SETOF SQL function. M0097-0020.
-		if rs != nil {
-			args, err := withDefaultArgs(rs, fc.Name, fc.Args)
+		if ctx != nil {
+			e, ok, err := resolveRoutineCall(ctx.cat, fc, func(a parser.Expr) (Expr, error) {
+				if agg != nil {
+					return resolveExprAfterAggregate(a, agg)
+				}
+				return resolveExpr(a, ctx)
+			})
 			if err != nil {
 				return nil, err
 			}
-			for _, r := range rs.LookupByName(fc.Name) {
-				if expandsAsUserSRF(r) && r.NumInputArgs() == len(args) {
-					call := *fc
-					call.Args = args
-					userSrfs = append(userSrfs, userSrfEntry{colIdx: i, fc: &call, routine: r})
-					LogRoutineChoice("srf", fc.Name.String(), shadowBind(ctx.cat, funcCallAsWritten(fc), func(a parser.Expr) (Expr, error) {
-						if agg != nil {
-							return resolveExprAfterAggregate(a, agg)
-						}
-						return resolveExpr(a, ctx)
-					}), r, nil)
-					break
+			if call, isCall := e.(*FuncCall); ok && isCall {
+				if r := call.Routine(ctx.cat); r != nil && expandsAsUserSRF(r) {
+					userSrfs = append(userSrfs, userSrfEntry{colIdx: i, pos: fc.Pos(), args: call.Args, routine: r})
 				}
 			}
 		}
@@ -7461,17 +7470,11 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// nestedUserSRF is the SETOF sql/plpgsql routine a resolved call names, or
 	// nil — the routines the bare-target scan above expands as UserSrfCols.
 	nestedUserSRF := func(fc *FuncCall) *catalog.Routine {
-		if rs == nil || isNestedSRFName(fc.Name) || strings.EqualFold(fc.Name, "regexp_matches") {
+		if ctx == nil {
 			return nil
 		}
-		name := parser.ObjectName{Name: fc.Name}
-		if dot := strings.LastIndexByte(fc.Name, '.'); dot >= 0 {
-			name = parser.ObjectName{Schema: fc.Name[:dot], Name: fc.Name[dot+1:]}
-		}
-		for _, r := range rs.LookupByName(name) {
-			if expandsAsUserSRF(r) && r.NumInputArgs() == len(fc.Args) {
-				return r
-			}
+		if r := fc.Routine(ctx.cat); r != nil && expandsAsUserSRF(r) {
+			return r
 		}
 		return nil
 	}
@@ -7598,7 +7601,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			// Check if this is a user SRF and get its return type.
 			for _, u := range userSrfs {
 				if u.colIdx == i {
-					retType = catalog.Type{Name: u.routine.ReturnType.Name}
+					retType = catalog.Type{Name: typeNameWithArray(u.routine.ReturnType)}
 					break
 				}
 			}
@@ -7728,15 +7731,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// Resolve user SETOF function args against ctx. M0097-0020.
 	userSrfCols := make([]UserSrfCol, len(userSrfs))
 	for k, u := range userSrfs {
-		resolvedArgs := make([]Expr, len(u.fc.Args))
-		for j, arg := range u.fc.Args {
-			ra, err := resolveExpr(arg, ctx)
-			if err != nil {
-				return nil, err
-			}
-			resolvedArgs[j] = ra
-		}
-		userSrfCols[k] = UserSrfCol{ColIdx: u.colIdx, FuncPos: u.fc.Pos(), Args: resolvedArgs, Routine: u.routine}
+		userSrfCols[k] = UserSrfCol{ColIdx: u.colIdx, FuncPos: u.pos, Args: u.args, Routine: u.routine}
 	}
 
 	// Nested-SRF wrappers: each expands a generate_series into its temp slot
@@ -7892,6 +7887,17 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 	// ROWS FROM(func1, func2, ...) [WITH ORDINALITY]
 	if len(tf.RowsFuncs) > 0 {
 		return planRowsFrom(rv, cat, sourceIdx, lateralCtx)
+	}
+	bound, err := bindTableFunc(cat, rv.Schema, tf, tf.Name, tf.Args, tf.ArgNames, tf.Variadic, lateralCtx)
+	if err != nil {
+		return nil, rangeBinding{}, err
+	}
+	if bound != nil && bound.builtinArgs != nil {
+		cp := *tf
+		cp.Args, cp.ArgNames, cp.Variadic = bound.builtinArgs, nil, false
+		rv.TableFunc, tf = &cp, &cp
+	} else if bound != nil {
+		return planUserTableFunc(rv, cat, bound, sourceIdx)
 	}
 	if strings.EqualFold(tf.Name, "pg_input_error_info") {
 		return planPgInputErrorInfo(rv, sourceIdx)
@@ -8049,87 +8055,6 @@ func planTableFuncRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx in
 		return planGenerateSubscripts(rv, sourceIdx, lateralCtx)
 	}
 	if !strings.EqualFold(tf.Name, "generate_series") {
-		// Try user-defined SETOF functions from the Routines registry.
-		if rs := cat.Routines(); rs != nil {
-			fnName := parser.ObjectName{Name: tf.Name}
-			cands := rs.LookupByName(fnName)
-			callArgs := tf.Args
-			if r, _ := rs.SelectByArity(fnName, len(tf.Args)); r != nil {
-				cands = []*catalog.Routine{r}
-				var err error
-				if callArgs, err = withDefaultArgs(rs, fnName, tf.Args); err != nil {
-					return nil, rangeBinding{}, err
-				}
-			}
-			for _, r := range cands {
-				// Wire lateral siblings + outer-scope parent chain so
-				// correlated references (e.g. `lateral f(t.col)`, or a bare
-				// column from an earlier FROM item / VALUES row / SRF)
-				// resolve — mirrors the generate_series /
-				// pg_options_to_table arg-context construction above.
-				// M0134-0126.
-				// EX3-03 cut 1 (F5 audit): no session in scope on this
-				// fallback — stamp the defaults, never the zero value
-				// (a subquery in an SRF arg prices at defaults, as today).
-				ctx := &resolveContext{cat: cat, parent: planParentOf(cat), settings: DefaultPlannerSettings()}
-				if lateralCtx != nil {
-					if lateralCtx.parent == nil {
-						cp := *lateralCtx
-						cp.parent = planParentOf(cat)
-						ctx = &cp
-					} else {
-						ctx = lateralCtx
-					}
-				}
-				LogRoutineChoice("from", rv.Schema+"."+tf.Name, shadowBind(cat, routineCall{pos: tf.Pos(), name: parser.ObjectName{Schema: rv.Schema, Name: tf.Name}, args: tf.Args, argNames: tf.ArgNames, variadic: tf.Variadic},
-					func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }), r, nil)
-				resolvedArgs := make([]Expr, len(callArgs))
-				for i, a := range callArgs {
-					re, err := resolveExpr(a, ctx)
-					if err != nil {
-						return nil, rangeBinding{}, err
-					}
-					resolvedArgs[i] = re
-				}
-				alias := rv.Alias
-				if alias == "" {
-					alias = strings.ToLower(tf.Name)
-				}
-				// Strip ordinality alias if WITH ORDINALITY.
-				userSrfColAliases := rv.Columns
-				if tf.WithOrdinality && len(userSrfColAliases) > 0 {
-					userSrfColAliases = userSrfColAliases[:len(userSrfColAliases)-1]
-				}
-				cols := userRoutineColumnSchema(cat, r, alias, userSrfColAliases)
-				tbl := &catalog.Table{Name: alias, Columns: cols}
-				var schema Schema
-				for _, c := range cols {
-					schema = append(schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: sourceIdx})
-				}
-				var node Node
-				if r.ReturnsSet {
-					node = &UserSrfScan{pos: tf.Pos(), Routine: r, Args: resolvedArgs, Alias: alias, schema: schema}
-				} else {
-					// Non-SETOF (scalar or composite-returning) routine used as a
-					// FROM source. PG calls it exactly once and always produces
-					// exactly one row — postgres/src/backend/executor/execSRF.c:101
-					// ExecMakeTableFunctionResult, the no_function_result: block
-					// (~386-410) manufactures one all-NULL row even when the call
-					// itself returns NULL, never zero rows. scalarFuncScanOp
-					// already implements this one-call/one-row contract via the
-					// same executeStoredRoutine dispatch used for scalar-context
-					// calls like WHERE x = f(1). M0134-0015c.
-					fc := &FuncCall{pos: tf.Pos(), Name: strings.ToLower(tf.Name), Args: resolvedArgs}
-					node = &ScalarFuncScan{pos: tf.Pos(), Func: fc, schema: schema}
-				}
-				b := rangeBinding{table: tbl, alias: alias, offset: 0, sourceIdx: sourceIdx}
-				if tf.WithOrdinality {
-					node2, b2 := wrapOrdinality(node, b, rv, sourceIdx)
-					return node2, b2, nil
-				}
-				return node, b, nil
-			}
-		}
 		return nil, rangeBinding{}, &PlanError{Pos: tf.Pos(), Code: "0A000",
 			Message: fmt.Sprintf("table-valued function %q not supported", tf.Name)}
 	}
@@ -8206,85 +8131,21 @@ func planRowsFrom(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 	var schema Schema
 	var tableCols []catalog.Column
 	colOffset := 0
-	for i, entry := range tf.RowsFuncs {
-		// Build a fake RangeVar for this function entry.
-		entryRV := parser.RangeVar{}
-		entryRV = rv // copy alias/columns
-		entryRV.Columns = nil
-		entryRV.Alias = rv.Alias
-		// Assign a sub-block of column aliases to this function.
-		// We can't know in advance how many columns each function produces
-		// without type-resolution, so plan without aliases first, then rename.
-		fakeRef := &parser.TableFuncRef{}
-		*fakeRef = parser.TableFuncRef{} // zero value
-
-		// Plan the SRF using the user-SRF path.
+	for _, entry := range tf.RowsFuncs {
 		var entryNode Node
-		var entryBinding rangeBinding
-		var err error
-		if cat != nil && cat.Routines() != nil {
-			cands := cat.Routines().LookupByName(parser.ObjectName{Name: entry.Name})
-			for _, r := range cands {
-				if r.ReturnsSet {
-					ctx := &resolveContext{}
-					if lateralCtx != nil {
-						ctx = lateralCtx
-					}
-					LogRoutineChoice("rowsfrom", entry.Name, shadowBind(cat, routineCall{pos: tf.Pos(), name: parser.ObjectName{Name: entry.Name}, args: entry.Args, argNames: entry.ArgNames, variadic: entry.Variadic},
-						func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }), r, nil)
-					resolvedArgs := make([]Expr, len(entry.Args))
-					for j, a := range entry.Args {
-						re, err2 := resolveExpr(a, ctx)
-						if err2 != nil {
-							return nil, rangeBinding{}, err2
-						}
-						resolvedArgs[j] = re
-					}
-					alias := fmt.Sprintf("__rowsfunc_%d", i)
-					var outCols []catalog.Column
-					for k, mode := range r.ArgModes {
-						if mode == "o" || mode == "b" {
-							name := ""
-							if k < len(r.ArgNames) {
-								name = r.ArgNames[k]
-							}
-							if name == "" {
-								name = fmt.Sprintf("column%d", len(outCols)+1)
-							}
-							typ := catalog.Type{Name: "text"}
-							if k < len(r.ArgTypes) {
-								typ = r.ArgTypes[k]
-							}
-							outCols = append(outCols, catalog.Column{Name: name, Type: typ, Ordinal: len(outCols)})
-						}
-					}
-					var entrySchema Schema
-					var entryTableCols []catalog.Column
-					if len(outCols) > 0 {
-						for _, c := range outCols {
-							n := c.Name
-							if colOffset+len(entryTableCols) < len(colAliases) {
-								n = colAliases[colOffset+len(entryTableCols)]
-							}
-							entrySchema = append(entrySchema, SchemaColumn{Name: n, Type: c.Type, SourceTableIdx: sourceIdx})
-							entryTableCols = append(entryTableCols, catalog.Column{Name: n, Type: c.Type, Ordinal: len(tableCols) + len(entryTableCols)})
-						}
-					} else {
-						retType := catalog.Type{Name: "text"}
-						if r.ReturnType.Name != "" {
-							retType = r.ReturnType
-						}
-						n := strings.ToLower(entry.Name)
-						if colOffset+0 < len(colAliases) {
-							n = colAliases[colOffset]
-						}
-						entrySchema = Schema{SchemaColumn{Name: n, Type: retType, SourceTableIdx: sourceIdx}}
-						entryTableCols = []catalog.Column{{Name: n, Type: retType, Ordinal: len(tableCols)}}
-					}
-					entryNode = &UserSrfScan{pos: tf.Pos(), Routine: r, Args: resolvedArgs, schema: entrySchema}
-					entryBinding = rangeBinding{table: &catalog.Table{Name: alias, Columns: entryTableCols}, alias: alias, sourceIdx: sourceIdx}
-					break
-				}
+		bound, err := bindTableFunc(cat, "", tf, entry.Name, entry.Args, entry.ArgNames, entry.Variadic, lateralCtx)
+		if err != nil {
+			return nil, rangeBinding{}, err
+		}
+		if bound != nil && bound.builtinArgs != nil {
+			entry.Args = bound.builtinArgs
+		} else if bound != nil {
+			entryRV := parser.RangeVar{Alias: strings.ToLower(entry.Name), TableFunc: &parser.TableFuncRef{Name: entry.Name}}
+			if colOffset < len(colAliases) {
+				entryRV.Columns = colAliases[colOffset:]
+			}
+			if entryNode, _, err = planUserTableFunc(entryRV, cat, bound, sourceIdx); err != nil {
+				return nil, rangeBinding{}, err
 			}
 		}
 		if entryNode == nil {
@@ -8307,10 +8168,7 @@ func planRowsFrom(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 			}
 			entrySchema := Schema{SchemaColumn{Name: colName, Type: catalog.Type{Name: "text"}, SourceTableIdx: sourceIdx}}
 			entryNode = &UserSrfScan{pos: tf.Pos(), Routine: &catalog.Routine{Name: entry.Name, ReturnsSet: true, ReturnType: catalog.Type{Name: "text"}, ArgTypes: nil}, Args: resolvedArgs, schema: entrySchema}
-			entryBinding = rangeBinding{alias: entry.Name, sourceIdx: sourceIdx}
 		}
-		_ = err
-		_ = entryBinding
 		schema = append(schema, entryNode.Output()...)
 		for _, sc := range entryNode.Output() {
 			tableCols = append(tableCols, catalog.Column{Name: sc.Name, Type: sc.Type, Ordinal: len(tableCols)})
@@ -11762,6 +11620,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: agg.output.schema[b.index].Name, Type: b.typ}, nil
 		}
+		if e, ok, err := resolveRoutineCall(agg.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) }); ok || err != nil {
+			return e, err
+		}
 		// pg_typeof(non-agg-expr) in post-aggregate context: resolve arg and fold.
 		if strings.ToLower(x.Name.String()) == "pg_typeof" && len(x.Args) == 1 {
 			arg, err := resolveExprAfterAggregate(x.Args[0], agg)
@@ -11824,7 +11685,6 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
-		fc.Bound = shadowBind(agg.cat, funcCallAsWritten(x), func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) })
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -12046,6 +11906,9 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			}
 			return &ColumnRef{pos: x.Pos(), Index: b.index, Name: win.output.schema[b.index].Name, Type: b.typ}, nil
 		}
+		if e, ok, err := resolveRoutineCall(win.input.cat, x, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); ok || err != nil {
+			return e, err
+		}
 		args := make([]Expr, 0, len(x.Args))
 		for _, a := range x.Args {
 			pa, err := resolveExprAfterWindow(a, win)
@@ -12058,7 +11921,6 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			return resolveNamedOperator(win.input.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
-		fc.Bound = shadowBind(win.input.cat, funcCallAsWritten(x), func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) })
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -12732,6 +12594,12 @@ func aggregateCallKey(fc *parser.FuncCall) string {
 }
 
 func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catalog.Catalog) (AggregateCall, error) {
+	if fc.ArgNames != nil && len(fc.WithinGroup) == 0 {
+		if _, err := bindRoutineCall(cat, funcCallAsWritten(fc), func(a parser.Expr) (Expr, error) { return resolveExpr(a, inputCtx) }); err != nil {
+			return AggregateCall{}, err
+		}
+		return AggregateCall{}, &PlanError{Pos: fc.Pos(), Code: "0A000", Message: "aggregates cannot use named arguments"}
+	}
 	name := strings.ToLower(fc.Name.Name)
 	// Resolve the FILTER (WHERE ...) predicate up front so every return path
 	// below carries it — including count(*) and zero-arg aggregates, which
@@ -13183,6 +13051,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 						// For polymorphic stypes (anycompatible, anyelement, anyarray),
 						// resolve to the actual input-derived type. M0097-0035.
 						outType = resolvePolyAggOutputType(ua.SType, argExpr)
+					}
+					if t, ok := userAggregateType(cat, fc.Name, argExpr, argExpr2); ok && len(fc.Args) <= 2 {
+						outType = t
 					}
 				}
 				// Resolve ORDER BY inside the aggregate call.
@@ -14830,7 +14701,7 @@ func minmaxMemberIndex(cat catalog.Catalog, tbl *catalog.Table, col string) (idx
 			len(ix.Columns) != 1 || ix.Columns[0] != col {
 			continue
 		}
-		pred, err := ResolveIndexPredicateOf(ix, tbl)
+		pred, err := ResolveIndexPredicateOf(cat, ix, tbl)
 		if err != nil {
 			continue
 		}
@@ -15267,7 +15138,7 @@ func findBTreeIndexForColumn(cat catalog.Catalog, tbl *catalog.Table, col string
 			if queryClause == nil {
 				continue
 			}
-			resolvedPred, err := ResolveIndexPredicateOf(idx, tbl)
+			resolvedPred, err := ResolveIndexPredicateOf(cat, idx, tbl)
 			if err != nil || resolvedPred == nil {
 				continue
 			}
@@ -16030,7 +15901,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			viewCheckName = tbl.Name
 		}
 		outerColMap = colMaps[0]
-		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), outerColMap)
+		resolveTbl = viewProxyTable(base, tbl.RowTypeOID, viewColumnNames(tbl), outerColMap)
 		tbl = base
 	}
 	foreign, err := newForeignTarget(cat, tbl, true, ForeignInsert)
@@ -16954,7 +16825,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			viewCheckName = tbl.Name
 		}
 		viewStar = colMaps[0]
-		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), viewStar)
+		resolveTbl = viewProxyTable(base, tbl.RowTypeOID, viewColumnNames(tbl), viewStar)
 		tbl = base
 	}
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning,
@@ -17155,7 +17026,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 		viewQual = all
 		viewStar = colMaps[0]
-		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), viewStar)
+		resolveTbl = viewProxyTable(base, tbl.RowTypeOID, viewColumnNames(tbl), viewStar)
 		tbl = base
 	}
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning,
@@ -20855,6 +20726,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 				break // found havingAgg context but this aggregate is not in the outer query
 			}
 		}
+		if e, ok, err := resolveRoutineCall(ctx.cat, x, func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) }); ok || err != nil {
+			return e, err
+		}
 		// pg_typeof(expr) returns the static type of its argument. Fold it at
 		// plan time by replacing the arg with a StringConst holding the type name,
 		// while keeping the FuncCall wrapper so the column label stays "pg_typeof".
@@ -20934,17 +20808,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			}
 			return &FuncCall{pos: x.Pos(), Name: fname, Args: []Expr{resolvedArg}, ArgWidth: width}, nil
 		}
-		callArgs := x.Args
-		if ctx.cat != nil {
-			if rs := ctx.cat.Routines(); rs != nil {
-				var err error
-				if callArgs, err = withDefaultArgs(rs, x.Name, x.Args); err != nil {
-					return nil, err
-				}
-			}
-		}
-		args := make([]Expr, 0, len(callArgs))
-		for _, a := range callArgs {
+		args := make([]Expr, 0, len(x.Args))
+		for _, a := range x.Args {
 			pa, err := resolveExpr(a, ctx)
 			if err != nil {
 				return nil, err
@@ -20958,31 +20823,10 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 				break
 			}
 		}
-		returnType := ""
-		if ctx.cat != nil {
-			if rs := ctx.cat.Routines(); rs != nil {
-				cands := rs.LookupByName(x.Name)
-				if len(cands) == 1 {
-					returnType = cands[0].ReturnType.Name
-				} else if len(cands) > 1 {
-					allSame := true
-					for _, c := range cands[1:] {
-						if c.ReturnType.Name != cands[0].ReturnType.Name {
-							allSame = false
-							break
-						}
-					}
-					if allSame {
-						returnType = cands[0].ReturnType.Name
-					}
-				}
-			}
-		}
 		if x.Operator != nil {
 			return resolveNamedOperator(ctx.cat, x.Pos(), *x.Operator, args)
 		}
-		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp, ReturnType: returnType}
-		fc.Bound = shadowBind(ctx.cat, funcCallAsWritten(x), func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) })
+		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err

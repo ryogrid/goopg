@@ -211,7 +211,7 @@ func (c *Catalog) functions(f FuncName) []Candidate {
 		pos := 0
 		if f.Schema == "" {
 			if pos = c.schemaPosition(p.Schema); pos < 0 {
-				return
+				pos = len(c.path) + 1 // see userRoutines
 			}
 		} else if have := p.Schema; have != f.Schema && !(have == "" && f.Schema == "pg_catalog") {
 			return

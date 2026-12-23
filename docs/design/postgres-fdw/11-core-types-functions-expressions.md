@@ -108,6 +108,18 @@ operators resolve only because `rexpr/operator.go:11` sets `optimizer.ResolveOpe
 6. **`BEGIN ATOMIC`**: PostgreSQL binds the names at CREATE (`prosqlbody`). goopg keeps the text (`; SELECT k2 ( ) ;`) and resolves it at each call, which works only because the lookup ignores `search_path`. Once
    it honours the path, `atom2()` calling `s2.k2()` fails for a caller without `s2`. So the routine stores the `search_path` of its CREATE, and an atomic body is resolved under that. Dependencies of the body (DROP of `k2` is refused) are not included.
 
+What the code does beyond or other than the list above:
+
+- goopg keeps defaults, constraints, views and index expressions as text and resolves them under the caller's path. So a name that is nowhere on the
+  path, and is no built-in's, is looked for in all schemas.
+- Expressions of indexes and of partial indexes are resolved without a catalog, because the type found there selects the on-disk format of the key and
+  existing indexes must stay readable. A user function in them is bound when it first runs (`optimizer.BindFuncCall`).
+- The body path is `Routine.BodyPath`, in the JSON metadata. A routine of an older version has none; its body runs under the caller's path, as before.
+- Functions in FROM whose arguments refer to an outer query of unknown type are chosen by the number of arguments. A cast written as a function in FROM is 0A000.
+- `EXECUTE` of a prepared statement plans the text again, so it sees overloads made since; PostgreSQL keeps the resolution of `PREPARE`.
+- IMMUTABLE user functions are not folded for remote conditions: `f(1) = c1` stays local.
+- A whole-row reference to a view in UPDATE or DELETE has the row type of the view.
+
 Built-ins keep their dispatch by name in this step. A user function that shares a name with a built-in must compete with it:
 the candidate list has both (`syscat.tsv` has all of pg_proc), a built-in winner goes the old way.
 

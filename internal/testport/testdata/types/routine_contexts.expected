@@ -1,0 +1,170 @@
+CREATE TABLE base_tbl (a int PRIMARY KEY, b text DEFAULT 'Unspecified'); INSERT INTO base_tbl SELECT i, 'Row ' || i FROM generate_series(-2, 2) g(i);
+CREATE TABLE
+INSERT 0 5
+CREATE VIEW rw_view1 AS SELECT b AS bb, a AS aa FROM base_tbl;
+CREATE VIEW
+CREATE FUNCTION rw_view1_aa(x rw_view1) RETURNS int AS $$ SELECT x.aa $$ LANGUAGE sql;
+CREATE FUNCTION
+select rw_view1_aa(v) from rw_view1 v; 
+ rw_view1_aa 
+-------------
+          -2
+          -1
+           0
+           1
+           2
+(5 rows)
+
+UPDATE rw_view1 v SET bb='Updated row 2' WHERE rw_view1_aa(v)=2 RETURNING rw_view1_aa(v), v.bb;
+ rw_view1_aa |      bb       
+-------------+---------------
+           2 | Updated row 2
+(1 row)
+
+UPDATE 1
+create function bt(x base_tbl) returns int language sql as 'select x.a'; select bt(b) from base_tbl b; select bt(v) from rw_view1 v; select bt(base_tbl.*) from base_tbl; select (b).bt from base_tbl b;
+CREATE FUNCTION
+ERROR:  function bt(text) does not exist
+LINE 1: select bt(b) from base_tbl b;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function bt(rw_view1) does not exist
+LINE 1: select bt(v) from rw_view1 v;
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ bt 
+----
+ -2
+ -1
+  0
+  1
+  2
+(5 rows)
+
+ERROR:  column notation .bt applied to type text, which is not a composite type
+LINE 1: select (b).bt from base_tbl b;
+                ^
+create table rt(a int, b text);  create function ty(rt) returns text language sql as $$select 'rt'$$; create function ty(text) returns text language sql as $$select 'text'$$; create function ty2(record) returns text language plpgsql as $$begin return 'record'; end$$;
+CREATE TABLE
+CREATE FUNCTION
+CREATE FUNCTION
+CREATE FUNCTION
+create function tf() returns trigger language plpgsql as $$declare r rt; q record; begin raise notice '% % %', ty(NEW), ty2(NEW), 1; r := NEW; raise notice '% % %', ty(r), ty2(r), r; q := NEW; raise notice '%', ty2(q); if NEW is distinct from OLD then raise notice 'diff'; end if; if TG_OP = 'UPDATE' and OLD = NEW then raise notice 'same'; end if; return NEW; end$$;
+CREATE FUNCTION
+create trigger t before insert or update on rt for each row execute function tf(); insert into rt values (1, 'x y'); update rt set b = 'z,'; update rt set a = 1; select * from rt;
+CREATE TRIGGER
+NOTICE:  rt record 1
+NOTICE:  rt record (1,"x y")
+NOTICE:  record
+NOTICE:  diff
+INSERT 0 1
+NOTICE:  rt record 1
+NOTICE:  rt record (1,"z,")
+NOTICE:  record
+NOTICE:  diff
+UPDATE 1
+NOTICE:  rt record 1
+NOTICE:  rt record (1,"z,")
+NOTICE:  record
+NOTICE:  same
+UPDATE 1
+ a | b  
+---+----
+ 1 | z,
+(1 row)
+
+create type st as (total int, n int); create function f1(s st) returns int language sql as 'select (s).total'; select f1(row(5,2)::st); create type en as enum ('a'); create function f2(en) returns text language sql as $$select 'e' || $1$$; select f2('a'); select f2('a'::en);
+CREATE TYPE
+CREATE FUNCTION
+ f1 
+----
+  5
+(1 row)
+
+CREATE TYPE
+CREATE FUNCTION
+ f2 
+----
+ ea
+(1 row)
+
+ f2 
+----
+ ea
+(1 row)
+
+create function s1(anyarray, anyarray) returns anyarray language plpgsql immutable as $$begin return $1 || $2; end$$; create function f1(anyarray) returns anyarray language sql immutable as 'select $1';
+CREATE FUNCTION
+CREATE FUNCTION
+create aggregate a1(anyarray) (stype = anyarray, sfunc = s1, finalfunc = f1);
+CREATE AGGREGATE
+create function ea(x real[]) returns real[] language sql as 'select x';  select pg_typeof(a1(array[1.0::real])), pg_typeof(a1(array[1::int8]));
+CREATE FUNCTION
+ pg_typeof | pg_typeof 
+-----------+-----------
+ real[]    | bigint[]
+(1 row)
+
+create function ff(int) returns text language sql as $$select 'r' || $1$$; create aggregate a2(int) (stype = int, sfunc = int4pl, initcond = 1, finalfunc = ff); select a2(x), pg_typeof(a2(x)), length(a2(x)) from generate_series(1,3) x;
+CREATE FUNCTION
+CREATE AGGREGATE
+ a2 | pg_typeof | length 
+----+-----------+--------
+ r7 | text      |      2
+(1 row)
+
+create table pk1 (a int, b int) partition by range (plusone(a)); create function plusone(int) returns int language sql immutable as 'select $1+1';create table pk1 (a int, b int) partition by range (plusone(a));
+ERROR:  function plusone(integer) does not exist
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+CREATE FUNCTION
+CREATE TABLE
+create function plusv(int) returns int language sql as 'select $1+1';create table pk2 (a int, b int) partition by range (plusv(a)); create table pk1a partition of pk1 for values from (0) to (10); insert into pk1 values (1,1); insert into pk1 values (9,1); select * from pk1a; select * from pk1 where plusone(a) = 2; create index on pk1 (plusone(b)); create index on pk1 (nofn(b)); create index on pk1(a) where nofn(a) = 1; 
+CREATE FUNCTION
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+ERROR:  no partition of relation "pk1" found for row
+DETAIL:  Partition key of the failing row contains (plusone(a)) = (10).
+ a | b 
+---+---
+ 1 | 1
+(1 row)
+
+ a | b 
+---+---
+ 1 | 1
+(1 row)
+
+CREATE INDEX
+ERROR:  function nofn(integer) does not exist
+LINE 1: create index on pk1 (nofn(b));
+                             ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function nofn(integer) does not exist
+LINE 1: create index on pk1(a) where nofn(a) = 1;
+                                     ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+\d pk1
+          Partitioned table "public.pk1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 
+ b      | integer |           |          | 
+Partition key: RANGE (plusone(a))
+Indexes:
+    "pk1_plusone_idx" btree (plusone(b))
+Number of partitions: 1 (Use \d+ to list them.)
+
+create table ix(a int, b text); create index on ix (nofn(a)); create index on ix(a) where nofn(a) = 1; create index on ix ((a+nocol));
+CREATE TABLE
+ERROR:  function nofn(integer) does not exist
+LINE 1: create index on ix (nofn(a));
+                            ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  function nofn(integer) does not exist
+LINE 1: create index on ix(a) where nofn(a) = 1;
+                                    ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  column "nocol" does not exist
+LINE 1: create index on ix ((a+nocol));
+                               ^

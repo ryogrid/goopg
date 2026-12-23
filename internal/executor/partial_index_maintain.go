@@ -25,7 +25,7 @@ func partialIndexAdmits(ctx *Context, idx *catalog.Index, tbl *catalog.Table, co
 	if idx == nil || !idx.HasPredicate || tbl == nil {
 		return true, nil
 	}
-	pred, err := optimizer.ResolveIndexPredicateOf(idx, tbl)
+	pred, err := optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(ctx), idx, tbl)
 	if err != nil || pred == nil {
 		return true, nil
 	}
@@ -68,7 +68,7 @@ func indexPredicateColumns(idx *catalog.Index, tbl *catalog.Table) []string {
 	if idx == nil || !idx.HasPredicate || tbl == nil {
 		return nil
 	}
-	pred, err := optimizer.ResolveIndexPredicateOf(idx, tbl)
+	pred, err := optimizer.ResolveIndexPredicateOf(nil, idx, tbl)
 	if err != nil || pred == nil {
 		return nil
 	}
@@ -94,7 +94,7 @@ func indexExpressionColumns(idx *catalog.Index, tbl *catalog.Table) []string {
 		if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 			continue
 		}
-		e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], tbl)
+		e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], tbl)
 		if err != nil || e == nil {
 			all := make([]string, 0, len(tbl.Columns))
 			for _, c := range tbl.Columns {

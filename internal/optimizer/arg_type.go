@@ -69,6 +69,8 @@ func (a argTyper) expr(e Expr) uint32 {
 		return x.DomainTypeOID
 	case *OuterColumnRef:
 		return x.DomainTypeOID
+	case *ParamRef:
+		return a.named(x.Type)
 	case *CollateExpr:
 		return a.typeOf(x.Operand)
 	case *ExtractExpr:
@@ -138,6 +140,9 @@ func (a argTyper) common(es []Expr) uint32 {
 }
 
 func (a argTyper) call(x *FuncCall) uint32 {
+	if x.ResultOID != 0 {
+		return x.ResultOID
+	}
 	if x.Star || x.Variadic || x.Op != nil {
 		return 0
 	}
@@ -205,4 +210,33 @@ func (a argTyper) call(x *FuncCall) uint32 {
 		return 0
 	}
 	return a.c.EnforceGenericTypeConsistency(types, cd.Args[:len(types)], p.RetType)
+}
+
+// userAggregateType is the result type of a call of a user's aggregate.
+func userAggregateType(cat catalog.Catalog, name parser.ObjectName, args ...Expr) (t catalog.Type, ok bool) {
+	defer func() {
+		if p := recover(); p != nil {
+			if _, unresolved := p.(parsefunc.Unresolved); !unresolved {
+				panic(p)
+			}
+			t, ok = catalog.Type{}, false
+		}
+	}()
+	for len(args) > 0 && args[len(args)-1] == nil {
+		args = args[:len(args)-1]
+	}
+	a := argTyper{parsefunc.NewCatalog(cat)}
+	given := a.args(args)
+	fn, err := a.c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, given)
+	if err != nil || fn.ProcInfo == nil || fn.Kind != 'a' {
+		return catalog.Type{}, false
+	}
+	types := make([]uint32, len(given))
+	for i, g := range given {
+		types[i] = g.Type
+	}
+	if a.c.Enforce(fn, types) != nil {
+		return catalog.Type{}, false
+	}
+	return catalog.Type{Name: a.c.GoopgTypeName(fn.Result)}, true
 }

@@ -3308,7 +3308,7 @@ func partitionKeyExprValue(ctx *Context, parent *catalog.Table, key parser.Expr,
 		e = ctx.partKeyExprs[key]
 	}
 	if e == nil {
-		resolved, err := optimizer.ResolveIndexPredicate(key, parent)
+		resolved, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), key, parent)
 		if err != nil || resolved == nil {
 			return evalPartitionKeyExpr(key, parent.Columns, row)
 		}
@@ -5768,7 +5768,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			out = append(out, keyPart...)
 		} else if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
 			// Expression column — resolve then evaluate.
-			planExpr, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], tbl)
+			planExpr, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(ctx), *idx.ColExprs[i], tbl)
 			if err != nil || planExpr == nil {
 				return nil, err
 			}

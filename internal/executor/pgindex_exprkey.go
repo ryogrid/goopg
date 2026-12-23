@@ -30,7 +30,7 @@ func pgIndexExprKey(idx *catalog.Index, i int) (*catalog.Column, optimizer.Expr,
 		i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 		return nil, nil, false
 	}
-	e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], idx.Table)
+	e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[i], idx.Table)
 	if err != nil || e == nil {
 		return nil, nil, false
 	}
@@ -101,7 +101,7 @@ func expressionKeyDetail(ctx *Context, idx *catalog.Index, k int, row Row, nullT
 	if k >= len(idx.ColExprs) || idx.ColExprs[k] == nil || idx.Table == nil {
 		return name, nullText
 	}
-	e, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[k], idx.Table)
+	e, err := optimizer.ResolveIndexPredicate(nil, *idx.ColExprs[k], idx.Table)
 	if err != nil || e == nil {
 		return name, nullText
 	}
@@ -144,7 +144,7 @@ func ParseIndexExprsText(text string, tbl *catalog.Table) ([]IndexExprKey, error
 		e := t.Expr
 		k := IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
 		if tbl != nil {
-			if pe, err := optimizer.ResolveIndexPredicate(e, tbl); err == nil && pe != nil {
+			if pe, err := optimizer.ResolveIndexPredicate(nil, e, tbl); err == nil && pe != nil {
 				if rt, ok := optimizer.ExprResultType(pe); ok {
 					k.TypeName = rt.Name
 				}

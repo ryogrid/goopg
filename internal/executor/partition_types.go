@@ -77,6 +77,16 @@ func resolvePartitionKey(im *catalog.InMemory, parent *catalog.Table, oldHash bo
 	return key, nil
 }
 
+// partitionCatalog resolves the names in a partition key, which is kept as text:
+// the descriptor serves all sessions, so not by the path of one of them.
+func partitionCatalog(im *catalog.InMemory, parent *catalog.Table) catalog.Catalog {
+	path := []string{"public"}
+	if parent.Schema != "" && parent.Schema != "public" {
+		path = []string{parent.Schema, "public"}
+	}
+	return &catalog.SearchPathCatalog{Catalog: im, DBOid: parent.DBOid, GetSchemas: func() []string { return path }}
+}
+
 // partitionKeyColumns resolves what the columns of a key are, without the
 // functions of their types.
 func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partition.Key, error) {
@@ -99,7 +109,7 @@ func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partitio
 		col, domain := partition.KeyCol{AttNum: -1}, false
 		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
 			col.Expr = parent.PartitionKeyExprs[i]
-			e, err := optimizer.ResolveExprOver(col.Expr, im, "", []*catalog.Table{parent}, []string{""})
+			e, err := optimizer.ResolveExprOver(col.Expr, partitionCatalog(im, parent), "", []*catalog.Table{parent}, []string{""})
 			if err != nil || e == nil {
 				return nil, partition.KeyError(parent)
 			}
@@ -147,7 +157,7 @@ func partitionExprType(im *catalog.InMemory, parent *catalog.Table, expr parser.
 			*t = catalog.Type{Name: "text"}
 		}
 	}
-	if te, err := optimizer.ResolveExprOver(expr, im, "", []*catalog.Table{&asText}, []string{""}); err == nil && te != nil {
+	if te, err := optimizer.ResolveExprOver(expr, partitionCatalog(im, parent), "", []*catalog.Table{&asText}, []string{""}); err == nil && te != nil {
 		if t, ok := optimizer.ExprResultType(te); ok {
 			return t
 		}

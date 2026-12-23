@@ -21328,13 +21328,13 @@ yydefault:
 		yyDollar = yyS[yypt-2 : yypt+1]
 //line ../../tmp/goopg_grammar.y:7958
 		{
-			yyVAL.stmt = NewCallStmt(yyDollar[1].p, objectNameFromQn(yyDollar[2].qn), nil, nil)
+			yyVAL.stmt = callStmt(yyDollar[1].p, yyDollar[2].p, objectNameFromQn(yyDollar[2].qn), &callArgs{})
 		}
 	case 2363:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:7960
 		{
-			yyVAL.stmt = callStmt(yyDollar[1].p, objectNameFromQn(yyDollar[2].qn), yyDollar[4].node.(*callArgs))
+			yyVAL.stmt = callStmt(yyDollar[1].p, yyDollar[2].p, objectNameFromQn(yyDollar[2].qn), yyDollar[4].node.(*callArgs))
 		}
 	case 2364:
 		yyDollar = yyS[yypt-2 : yypt+1]

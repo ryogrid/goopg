@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -15,6 +16,7 @@ type routineCall struct {
 	args     []parser.Expr
 	argNames []string
 	variadic bool // the last argument is marked VARIADIC
+	call     bool // CALL
 }
 
 func funcCallAsWritten(x *parser.FuncCall) routineCall {
@@ -32,34 +34,72 @@ func funcCallAsWritten(x *parser.FuncCall) routineCall {
 
 // boundCall is what a routineCall means.
 type boundCall struct {
-	routine *catalog.Routine // nil for a built-in function
+	// routine is nil for a built-in function. Its polymorphic types are
+	// replaced by those of this call; types is set when there were any.
+	routine *catalog.Routine
+	types   *RoutineTypes
 	// args are the values of all input parameters. For a built-in function
 	// they are builtinArgs.
 	args        []Expr
 	builtinArgs []parser.Expr
 	cast        string // the type that a cast written as a call converts to
 	result      uint32
-	resultType  string
-	spread      bool // VARIADIC "any": the arguments are not collected
+	variadic    bool // VARIADIC array given to a parameter of type "any"
+}
+
+// RoutineTypes replaces the declared types of a polymorphic routine in one call.
+type RoutineTypes struct {
+	Args   []catalog.Type
+	Return catalog.Type
+}
+
+// Apply returns r with these types.
+func (t *RoutineTypes) Apply(r *catalog.Routine) *catalog.Routine {
+	if t == nil || len(t.Args) != len(r.ArgTypes) {
+		return r
+	}
+	cp := *r
+	cp.ArgTypes, cp.ReturnType = t.Args, t.Return
+	return &cp
+}
+
+// unlistedFuncNames are the calls that goopg's parser makes of syntax, and the
+// functions of extensions, that the executor knows by name.
+var unlistedFuncNames = map[string]bool{
+	"array_assign_subscript": true, "array_construct": true, "array_slice": true, "array_subscript": true,
+	"coalesce": true, "greatest": true, "least": true, "nullif": true, "row": true, "grouping": true, "merge_action": true,
+	"current_catalog": true, "current_date": true, "current_role": true, "current_time": true, "current_timestamp": true,
+	"localtime": true, "localtimestamp": true, "user": true,
+	"json_array": true, "json_exists": true, "json_object": true, "json_query": true, "json_scalar": true, "json_serialize": true, "json_value": true,
+	"xmlconcat": true, "xmlelement": true, "xmlexists": true, "xmlforest": true, "xmlparse": true, "xmlpi": true, "xmlroot": true, "xmlserialize": true,
+	"bt_index_check": true, "bt_index_parent_check": true, "verify_heapam": true, "digest": true,
+	"injection_points_attach": true, "injection_points_detach": true, "injection_points_wakeup": true,
+	"goopg_partition_convert": true, "goopg_partition_state": true, "goopg_partition_stray": true,
+}
+
+// DispatchesByName reports whether the executor finds the function behind the
+// name itself, among PostgreSQL's built-in functions and types and goopg's own.
+func DispatchesByName(name string) bool {
+	return unlistedFuncNames[name] || parsefunc.IsBuiltinFunction(name) || parsefunc.IsBuiltinType(name)
 }
 
 // bindRoutineCall is ParseFuncOrColumn for a name that a routine of the user
-// has, and expand_function_arguments. It returns nil when goopg's dispatch by
-// name decides: the name is that of a built-in function only, or the call can
-// be `column(row)`. resolve resolves an argument.
+// has or nothing, and expand_function_arguments. It returns nil when goopg's
+// dispatch by name decides: the name is that of a built-in function only, or
+// the call can be `column(row)`. resolve resolves an argument.
 func bindRoutineCall(cat catalog.Catalog, rc routineCall, resolve func(parser.Expr) (Expr, error)) (*boundCall, error) {
 	if cat == nil {
 		return nil, nil
 	}
-	user := false
+	user, known := false, DispatchesByName(rc.name.Name)
 	if rs := cat.Routines(); rs != nil {
 		user = rs.HasName(rc.name.Name)
 	}
-	if !user && rc.argNames == nil {
+	if !user && known && !rc.call && (rc.argNames == nil || unlistedFuncNames[rc.name.Name]) {
 		return nil, nil
 	}
 	c := parsefunc.NewCatalog(cat)
-	if user && !c.HasUserRoutine(rc.name.Schema, rc.name.Name) && rc.argNames == nil && c.IsBuiltinFunction(rc.name.Name) {
+	if rc.argNames == nil && known && !rc.call && !c.HasUserRoutine(rc.name.Schema, rc.name.Name) {
 		return nil, nil
 	}
 	args := make([]Expr, len(rc.args))
@@ -69,8 +109,78 @@ func bindRoutineCall(cat catalog.Catalog, rc routineCall, resolve func(parser.Ex
 			return nil, err
 		}
 	}
-	name := parsefunc.FuncName{Schema: rc.name.Schema, Name: rc.name.Name, ArgNames: givenNames(rc.argNames), Variadic: rc.variadic}
-	return bindFunction(c, rc, name, args, resolve)
+	name := parsefunc.FuncName{Schema: rc.name.Schema, Name: rc.name.Name, ArgNames: givenNames(rc.argNames), Variadic: rc.variadic, Call: rc.call}
+	return bindFunction(cat, c, rc, name, args, resolve)
+}
+
+// resolveRoutineCall resolves a call that bindRoutineCall binds. ok is false
+// for the calls that the executor dispatches by name.
+func resolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) (e Expr, ok bool, err error) {
+	if x.Operator != nil {
+		return nil, false, nil
+	}
+	bc, err := bindRoutineCall(cat, funcCallAsWritten(x), resolve)
+	if bc == nil || err != nil {
+		return nil, false, err
+	}
+	if bc.builtinArgs != nil {
+		y := *x
+		y.Args, y.ArgNames, y.Variadic, y.VariadicArray = bc.builtinArgs, nil, nil, nil
+		e, err = resolve(&y)
+		return e, err == nil, err
+	}
+	if err := checkPlainFunction(x); err != nil {
+		return nil, false, err
+	}
+	if bc.cast != "" {
+		return &CastExpr{pos: x.Pos(), Operand: bc.args[0], TargetType: bc.cast, SourceType: exprType(bc.args[0]).Name, Explicit: true}, true, nil
+	}
+	return bc.call(x.Pos(), x.Name.String()), true, nil
+}
+
+func (bc *boundCall) call(pos int, name string) *FuncCall {
+	return &FuncCall{pos: pos, Name: name, Args: bc.args, Variadic: bc.variadic, ReturnType: typeNameWithArray(bc.routine.ReturnType),
+		RoutineOID: bc.routine.OID, ResultOID: bc.result, Types: bc.types}
+}
+
+// ResolveRoutineCall is resolveRoutineCall for the expressions of PL/pgSQL,
+// which are not planned.
+func ResolveRoutineCall(cat catalog.Catalog, x *parser.FuncCall, resolve func(parser.Expr) (Expr, error)) (Expr, bool, error) {
+	return resolveRoutineCall(cat, x, resolve)
+}
+
+// BindFuncCall binds a call in an expression that was resolved without a
+// catalog. It returns nil when no routine of a user is meant.
+func BindFuncCall(cat catalog.Catalog, x *FuncCall) (*FuncCall, error) {
+	cat = withPlanState(cat)
+	name := parser.ObjectName{Name: x.Name}
+	if schema, f, ok := strings.Cut(x.Name, "."); ok {
+		name = parser.ObjectName{Schema: schema, Name: f}
+	}
+	rc := routineCall{pos: x.Pos(), name: name, variadic: x.Variadic}
+	ctx := &resolveContext{cat: cat, settings: DefaultPlannerSettings()}
+	bc, err := bindFunction(cat, parsefunc.NewCatalog(cat), rc, parsefunc.FuncName{Schema: name.Schema, Name: name.Name, Variadic: x.Variadic},
+		slices.Clone(x.Args), func(a parser.Expr) (Expr, error) { return resolveExpr(a, ctx) })
+	if err != nil || bc == nil || bc.routine == nil {
+		return nil, err
+	}
+	return bc.call(x.Pos(), x.Name), nil
+}
+
+// Routine returns the user's function that the call is bound to, or nil.
+func (x *FuncCall) Routine(cat catalog.Catalog) *catalog.Routine {
+	if x.RoutineOID == 0 || cat == nil {
+		return nil
+	}
+	rs := cat.Routines()
+	if rs == nil {
+		return nil
+	}
+	r := rs.LookupByOID(x.RoutineOID)
+	if r == nil {
+		return nil
+	}
+	return x.Types.Apply(r)
 }
 
 // givenNames drops the entries of the positional arguments.
@@ -83,7 +193,7 @@ func givenNames(names []string) []string {
 	return nil
 }
 
-func bindFunction(c *parsefunc.Catalog, rc routineCall, name parsefunc.FuncName, args []Expr, resolve func(parser.Expr) (Expr, error)) (bc *boundCall, err error) {
+func bindFunction(cat catalog.Catalog, c *parsefunc.Catalog, rc routineCall, name parsefunc.FuncName, args []Expr, resolve func(parser.Expr) (Expr, error)) (bc *boundCall, err error) {
 	defer func() {
 		if p := recover(); p != nil {
 			u, ok := p.(parsefunc.Unresolved)
@@ -97,8 +207,8 @@ func bindFunction(c *parsefunc.Catalog, rc routineCall, name parsefunc.FuncName,
 	given := t.args(args)
 	fn, err := c.ResolveFunction(name, given)
 	if err != nil {
-		if e, ok := err.(*parsefunc.Error); ok && e.Code == "42883" && len(args) == 1 && name.Schema == "" && !rc.variadic &&
-			name.ArgNames == nil && c.IsRowType(given[0].Type) {
+		if e, ok := err.(*parsefunc.Error); ok && e.Code == "42883" && !rc.call && len(args) == 1 && name.Schema == "" && !rc.variadic &&
+			name.ArgNames == nil && c.IsRowType(given[0].Type) && c.HasField(given[0].Type, name.Name) {
 			return nil, nil
 		}
 		return nil, analysisError(rc.pos, err)
@@ -106,7 +216,7 @@ func bindFunction(c *parsefunc.Catalog, rc routineCall, name parsefunc.FuncName,
 	if fn.Coercion != nil {
 		return &boundCall{args: args, cast: c.GoopgTypeName(fn.Result), result: fn.Result}, nil
 	}
-	defaults, err := parseDefaults(fn)
+	defaults, err := parseDefaults(fn, rc.call)
 	if err != nil {
 		return nil, err
 	}
@@ -140,14 +250,19 @@ func bindFunction(c *parsefunc.Catalog, rc routineCall, name parsefunc.FuncName,
 		args = append(args, d)
 		actual[i] = t.typeOf(d)
 	}
+	declared := slices.Clone(fn.Declared)
 	if err := c.Enforce(fn, actual); err != nil {
 		return nil, analysisError(0, err)
 	}
 	in := make([]Expr, len(args))
 	for i, p := range fn.Params {
 		in[p] = coerceArgument(c, args[i], actual[i], fn.Declared[i])
+		if t := paramTyper(cat); t != nil {
+			deduceNode(t, in[p])
+		}
 	}
-	bc = &boundCall{routine: r, args: in, result: fn.Result, resultType: c.GoopgTypeName(fn.Result)}
+	types := concreteTypes(c, r, actual, declared)
+	bc = &boundCall{routine: types.Apply(r), types: types, args: in, result: fn.Result}
 	switch {
 	case fn.NVArgs > 0 && fn.Variadic != parsefunc.AnyOID:
 		n := len(in) - fn.NVArgs
@@ -161,7 +276,7 @@ func bindFunction(c *parsefunc.Catalog, rc routineCall, name parsefunc.FuncName,
 		arr := &FuncCall{pos: args[n].Pos(), Name: "array_construct", Args: in[n:], ReturnType: c.GoopgTypeName(c.Type(elem).Array)}
 		bc.args = append(in[:n:n], arr)
 	case fn.Variadic == parsefunc.AnyOID:
-		bc.spread = true
+		bc.variadic = rc.variadic
 		if n := len(given) - 1; rc.variadic && c.GetBaseElementType(actual[n]) == 0 {
 			return nil, &PlanError{Pos: args[n].Pos(), Code: "42804", Message: "VARIADIC argument must be an array"}
 		}
@@ -169,8 +284,34 @@ func bindFunction(c *parsefunc.Catalog, rc routineCall, name parsefunc.FuncName,
 	return bc, nil
 }
 
+// concreteTypes resolves the polymorphic types of a routine's parameters, of
+// output parameters too (resolve_polymorphic_argtypes), and result; nil when it
+// has none.
+func concreteTypes(c *parsefunc.Catalog, r *catalog.Routine, actual, declared []uint32) *RoutineTypes {
+	resolve := func(t catalog.Type) catalog.Type {
+		if !strings.HasPrefix(t.Name, "any") {
+			return t
+		}
+		oid := c.TypeOID(t)
+		if !parsefunc.IsPolymorphic(oid) {
+			return t
+		}
+		return catalog.Type{Name: c.GoopgTypeName(c.EnforceGenericTypeConsistency(slices.Clone(actual), slices.Clone(declared), oid))}
+	}
+	out := &RoutineTypes{Args: make([]catalog.Type, len(r.ArgTypes)), Return: resolve(r.ReturnType)}
+	changed := out.Return.Name != r.ReturnType.Name
+	for i, t := range r.ArgTypes {
+		out.Args[i] = resolve(t)
+		changed = changed || out.Args[i].Name != t.Name
+	}
+	if !changed {
+		return nil
+	}
+	return out
+}
+
 // parseDefaults returns the default expressions by parameter.
-func parseDefaults(fn *parsefunc.Function) (map[int]parser.Expr, error) {
+func parseDefaults(fn *parsefunc.Function, call bool) (map[int]parser.Expr, error) {
 	if len(fn.Declared) == 0 || len(fn.DefaultSQL) == 0 {
 		return nil, nil
 	}
@@ -181,6 +322,9 @@ func parseDefaults(fn *parsefunc.Function) (map[int]parser.Expr, error) {
 	targets := stmts[0].(*parser.SelectStmt).Targets
 	out := make(map[int]parser.Expr, len(targets))
 	first := len(fn.ArgTypes) - len(targets)
+	if call { // no OUT parameter follows one with a default
+		first = len(fn.OutTypes) - len(targets)
+	}
 	for i, t := range targets {
 		out[first+i] = t.Expr
 	}

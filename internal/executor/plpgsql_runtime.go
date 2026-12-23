@@ -14,6 +14,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
@@ -413,13 +414,45 @@ func bindSelectIntoRow(targets []string, row Row, schema optimizer.Schema, frame
 	}
 }
 
-// evalStoredRoutineFuncCall resolves and executes user-defined
-// routines (M0015 Stage A runtime path) when a call is not one of
-// the built-ins handled directly in expr.go.
+// evalStoredRoutineFuncCall runs the user's function that parse analysis chose
+// (optimizer.FuncCall.RoutineOID). A call without one names no function that
+// evalFuncCall knows.
 func evalStoredRoutineFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
-	if x.Star {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: fmt.Sprintf("function %s does not exist", x.Name)}
+	if x.RoutineOID == 0 {
+		bound, err := optimizer.BindFuncCall(ctxPlanCatalog(ctx), x)
+		if err != nil {
+			return Datum{}, planErrorAsExec(err)
+		}
+		if bound == nil {
+			return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: fmt.Sprintf("function %s does not exist", x.Name)}
+		}
+		x = bound
 	}
+	r := boundRoutine(x, ctx)
+	if r == nil {
+		// Dropped after the statement was planned (fmgr_info_cxt_security).
+		return Datum{}, &ExecError{Code: "XX000", Pos: x.Pos(), Message: fmt.Sprintf("cache lookup failed for function %d", x.RoutineOID)}
+	}
+	return callBoundRoutine(r, x, slot, ctx)
+}
+
+// boundRoutine is the routine of a call that parse analysis bound, or nil.
+func boundRoutine(x *optimizer.FuncCall, ctx *Context) *catalog.Routine {
+	if x.RoutineOID == 0 {
+		return nil
+	}
+	rs := routineRegistry(ctx)
+	if rs == nil {
+		return nil
+	}
+	r := rs.LookupByOID(x.RoutineOID)
+	if r == nil {
+		return nil
+	}
+	return x.Types.Apply(r)
+}
+
+func callBoundRoutine(r *catalog.Routine, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
 	args := make([]Datum, len(x.Args))
 	for i, a := range x.Args {
 		d, err := evalExprSlot(a, slot, ctx)
@@ -427,39 +460,6 @@ func evalStoredRoutineFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 			return Datum{}, err
 		}
 		args[i] = d
-	}
-	rs := routineRegistry(ctx)
-	if rs == nil {
-		return Datum{}, &ExecError{Code: "42883", Pos: x.Pos(), Message: fmt.Sprintf("function %s does not exist", x.Name)}
-	}
-	routineName := parseRoutineName(x.Name)
-	r, err := resolveRoutineOverload(rs, routineName, args, x.Pos())
-	optimizer.LogRoutineChoice("call", x.Name, x.Bound, r, err)
-	if err != nil {
-		return Datum{}, err
-	}
-	// If it's a procedure, emit the "is a procedure" error using the
-	// call-site arg types (string literals show as "unknown", like PG).
-	if r.IsProcedure {
-		argTypeNames := make([]string, len(x.Args))
-		for i, a := range x.Args {
-			if _, isStr := a.(*optimizer.StringConst); isStr {
-				argTypeNames[i] = "unknown"
-			} else if i < len(r.ArgTypes) {
-				argTypeNames[i] = r.ArgTypes[i].Name
-			} else {
-				// Positions beyond the declared parameter list only occur
-				// when the trailing parameter is VARIADIC; every excess
-				// caller argument shares that parameter's declared type.
-				argTypeNames[i] = r.ArgTypes[len(r.ArgTypes)-1].Name
-			}
-		}
-		return NullDatum, &ExecError{
-			Code:    "42809",
-			Pos:     x.Pos(),
-			Message: fmt.Sprintf("%s(%s) is a procedure", r.Name, strings.Join(argTypeNames, ", ")),
-			Hint:    "To call a procedure, use CALL.",
-		}
 	}
 	// PG's planner folds a strict call with a constant NULL argument away, so
 	// that one is never checked (evaluate_function).
@@ -469,7 +469,6 @@ func evalStoredRoutineFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Contex
 	if err := checkRoutineExecute(ctx, r, r.Name); err != nil {
 		return Datum{}, err
 	}
-	args = bundleVariadicArgs(r.ArgModes, args)
 	return executeStoredRoutine(r, args, ctx, x.Pos())
 }
 
@@ -796,14 +795,32 @@ func internalArityError(name string, want, got int, pos int) error {
 	return &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("function %s() does not exist: expected %d argument(s), got %d", name, want, got)}
 }
 
-// bindSQLRoutineParamTypes gives the statements of a SQL-language function
+// bindRoutineScope gives the statements of a SQL-language function
 // body the declared types of $1..$n, as PG's sql_fn_parser_setup does, so the
 // planner can resolve `($1).field` / `(param).field` against a composite
 // argument (catalog.SearchPathCatalog.ParamTypes). M0148-0001j4 item (3).
 //
 // child.PlanCatalog is inherited by nested calls, so a routine without
 // parameters clears the caller's types instead of keeping them.
-func bindSQLRoutineParamTypes(child *Context, types []catalog.Type) {
+//
+// It also sets the search path that the names in the body are looked up in: for
+// a body that PostgreSQL parses at CREATE, that of the CREATE.
+func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) {
+	if len(r.BodyPath) > 0 {
+		if child.callerPlanCatalog == nil {
+			child.callerPlanCatalog = ctxPlanCatalogBase(child)
+		}
+		sp := catalog.WithSearchPath(child.callerPlanCatalog, nil)
+		if base, ok := child.callerPlanCatalog.(*catalog.SearchPathCatalog); ok {
+			*sp = *base
+		}
+		path := r.BodyPath
+		sp.GetSchemas = func() []string { return path }
+		sp.OperatorSchemas = sp.GetSchemas
+		child.PlanCatalog = sp
+	} else if child.callerPlanCatalog != nil {
+		child.PlanCatalog, child.callerPlanCatalog = child.callerPlanCatalog, nil
+	}
 	if len(types) == 0 {
 		if sp, ok := child.PlanCatalog.(*catalog.SearchPathCatalog); ok && sp.ParamTypes != nil {
 			cp := *sp
@@ -844,10 +861,8 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	if len(stmts) == 0 {
 		// Empty body with non-void return type → "final statement must be SELECT"
 		if retTypeName != "" && retTypeName != "void" {
-			// Resolve polymorphic return type if possible (e.g. anyarray → integer[]).
-			resolvedRetType := resolvePolymorphicReturnType(retTypeName, r.ArgTypes, args)
 			return Datum{}, &ExecError{Code: "42P13", Pos: pos,
-				Message: fmt.Sprintf("return type mismatch in function declared to return %s", canonicalReturnType(resolvedRetType)),
+				Message: fmt.Sprintf("return type mismatch in function declared to return %s", canonicalReturnType(retTypeName)),
 				Detail:  "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.",
 				Context: fmt.Sprintf("SQL function %q during startup", r.Name)}
 		}
@@ -871,7 +886,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		}
 		child.Params[i] = coerced
 	}
-	bindSQLRoutineParamTypes(child, inTypes)
+	bindRoutineScope(child, r, inTypes)
 	// M0129-S8.3h: sync parent command counter after function body runs so
 	// the caller sees the higher command id and subsequent statements don't
 	// hide writes that happened inside the function (PG's CommandCounterIncrement
@@ -1048,7 +1063,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		}
 		child.Params[i] = coerced
 	}
-	bindSQLRoutineParamTypes(child, r.ArgTypes)
+	bindRoutineScope(child, r, r.ArgTypes)
 	// M0129-S8.3h: sync parent command counter after procedure body runs.
 	// Only cmdCounter is synced, NOT CmdID — see executeSQLRoutine.
 	defer func() {
@@ -1152,7 +1167,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		}
 		child.Params[i] = coerced
 	}
-	bindSQLRoutineParamTypes(child, inTypes)
+	bindRoutineScope(child, r, inTypes)
 	// Execute all statements except the last as side effects; collect rows from last.
 	for i, stmt := range stmts {
 		stmtNum := i + 1
@@ -1358,7 +1373,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
-	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
+	bindRoutineScope(child, r, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
@@ -1426,64 +1441,6 @@ func parseRoutineName(name string) parser.ObjectName {
 	return parser.ObjectName{Schema: name[:dot], Name: name[dot+1:]}
 }
 
-func resolveRoutineOverload(rs *catalog.Routines, name parser.ObjectName, args []Datum, pos int) (*catalog.Routine, error) {
-	candidates := rs.LookupByName(name)
-	matches := make([]*catalog.Routine, 0, 1)
-	for _, c := range candidates {
-		callArgTypes, ok := callArgTypesForCandidate(c, len(args))
-		if !ok {
-			continue
-		}
-		if !routineArgsCompatible(callArgTypes, args) {
-			continue
-		}
-		matches = append(matches, c)
-	}
-	sig := name.String()
-	switch len(matches) {
-	case 0:
-		return nil, &ExecError{Code: "42883", Pos: pos, Message: fmt.Sprintf("function %s does not exist", sig)}
-	case 1:
-		return matches[0], nil
-	default:
-		// Prefer non-polymorphic overloads over polymorphic ones (anyenum,
-		// anyelement, anyarray, etc.).  This mirrors PostgreSQL's function
-		// overload resolution: a specific-type match beats a polymorphic one.
-		specific := make([]*catalog.Routine, 0, len(matches))
-		for _, c := range matches {
-			if !hasPolymorphicArgType(c.ArgTypes) {
-				specific = append(specific, c)
-			}
-		}
-		if len(specific) == 1 {
-			return specific[0], nil
-		}
-		if len(specific) == 0 {
-			specific = matches // fall back to polymorphic matches
-		}
-		// Second pass: prefer exact Datum-kind match over coercion-based match.
-		// E.g. fipshash(text) beats fipshash(bytea) when arg is KindString.
-		// Mirrors PostgreSQL's "exact match beats implicit cast" resolution.
-		exact := make([]*catalog.Routine, 0, len(specific))
-		for _, c := range specific {
-			if inTypes, _ := routineInputParams(c); routineArgsExactMatch(inTypes, args) {
-				exact = append(exact, c)
-			}
-		}
-		if len(exact) == 1 {
-			return exact[0], nil
-		}
-		return nil, &ExecError{Code: "42725", Pos: pos, Message: fmt.Sprintf("function %s is not unique", sig)}
-	}
-}
-
-// callArgTypesForCandidate returns the per-position parameter types to
-// type-check a call of n positional arguments against candidate c, or false
-// if n cannot possibly match c's signature. A trailing VARIADIC parameter
-// (PostgreSQL requires it to be the last parameter) accepts zero or more
-// call-site arguments of its element type — each later collapsed into one
-// array value by bundleVariadicArgs — mirroring parse_func.c's
-// func_match_argtypes VARIADIC handling.
 // routineInputParams returns the types and names of r's input parameters —
 // IN, INOUT and VARIADIC, in declaration order. A call's arguments, $n and
 // parameter names in the body all refer to these (functioncmds.c
@@ -1522,134 +1479,6 @@ func routineInputParams(r *catalog.Routine) ([]catalog.Type, []string) {
 	return types, names
 }
 
-func callArgTypesForCandidate(c *catalog.Routine, n int) ([]catalog.Type, bool) {
-	// A call supplies the input parameters only: OUT parameters and RETURNS
-	// TABLE columns are not arguments (M0146-0084).
-	inTypes, _ := routineInputParams(c)
-	variadicPos := -1
-	in := 0
-	for i := range c.ArgTypes {
-		mode := ""
-		if i < len(c.ArgModes) {
-			mode = c.ArgModes[i]
-		}
-		if mode == "o" {
-			continue
-		}
-		if mode == "v" {
-			variadicPos = in
-		}
-		in++
-	}
-	if variadicPos < 0 {
-		if len(inTypes) != n {
-			return nil, false
-		}
-		return inTypes, true
-	}
-	if n < variadicPos {
-		return nil, false
-	}
-	elemType := catalog.Type{Name: strings.TrimSuffix(strings.ToLower(inTypes[variadicPos].Name), "[]")}
-	types := make([]catalog.Type, n)
-	copy(types, inTypes[:variadicPos])
-	for i := variadicPos; i < n; i++ {
-		types[i] = elemType
-	}
-	return types, true
-}
-
-// bundleVariadicArgs collapses the positional arguments landing on and
-// after a VARIADIC parameter into a single array-typed argument, matching
-// PostgreSQL's variadic calling convention: the caller's trailing arguments
-// always wrap into one array value regardless of exact count (including the
-// zero- or one-argument cases). No-op when the routine has no VARIADIC
-// parameter, or the routine's declared VARIADIC position is beyond the
-// caller-supplied arguments.
-func bundleVariadicArgs(argModes []string, args []Datum) []Datum {
-	// vi counts input positions only: an OUT parameter is not an argument, so
-	// one declared before the VARIADIC parameter must not shift it
-	// (M0146-0165).
-	vi := 0
-	for _, mode := range argModes {
-		if mode == "o" {
-			continue
-		}
-		if mode != "v" || vi > len(args) {
-			vi++
-			continue
-		}
-		bundled := make([]Datum, 0, vi+1)
-		bundled = append(bundled, args[:vi]...)
-		bundled = append(bundled, buildArrayDatum(args[vi:]))
-		return bundled
-	}
-	return args
-}
-
-func routineArgsCompatible(argTypes []catalog.Type, args []Datum) bool {
-	if len(argTypes) != len(args) {
-		return false
-	}
-	for i := range argTypes {
-		if _, err := coerceDatumToType(args[i], argTypes[i], 0, "argument"); err != nil {
-			return false
-		}
-	}
-	return true
-}
-
-// routineArgsExactMatch returns true when every argument's Datum kind directly
-// maps to the declared parameter type without coercion. Used as a secondary
-// overload preference after compatibility is established. M0097-0025.
-func routineArgsExactMatch(argTypes []catalog.Type, args []Datum) bool {
-	if len(argTypes) != len(args) {
-		return false
-	}
-	for i, typ := range argTypes {
-		tn := strings.ToLower(typ.Name)
-		v := args[i]
-		var exact bool
-		switch v.Kind {
-		case KindInt:
-			exact = isIntegerTypeName(tn)
-		case KindNumeric:
-			exact = isNumericType(tn)
-		case KindString:
-			exact = isTextTypeName(tn)
-		case KindBool:
-			exact = isBoolTypeName(tn)
-		case KindBytes:
-			exact = (tn == "bytea")
-		case KindTime:
-			exact = isTimeTypeName(tn) || isIntervalTypeName(tn)
-		default:
-			exact = true // unknown kind: treat as exact to avoid false negatives
-		}
-		if !exact {
-			return false
-		}
-	}
-	return true
-}
-
-// hasPolymorphicArgType returns true when any declared argument type is a
-// PostgreSQL polymorphic pseudo-type (anyenum, anyelement, anyarray, etc.).
-// Used in resolveRoutineOverload to prefer specific-type overloads over
-// generic polymorphic ones.
-func hasPolymorphicArgType(argTypes []catalog.Type) bool {
-	for _, t := range argTypes {
-		switch strings.ToLower(t.Name) {
-		case "anyenum", "anyelement", "anyarray", "anynonarray",
-			"anyrange", "anymultirange", "anycompatible",
-			"anycompatiblearray", "anycompatiblerange",
-			"anycompatiblemultirange":
-			return true
-		}
-	}
-	return false
-}
-
 func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) (Datum, error) {
 	// Call arguments, $n and parameter names refer to the input parameters
 	// only; OUT parameters and RETURNS TABLE columns are not arguments.
@@ -1680,7 +1509,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	// not the parent's accumulated notices. M0100-0005.
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
-	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
+	bindRoutineScope(child, r, nil) // the caller's $n types are not this body's
 	frame := newPLpgSQLFrame()
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
@@ -2243,8 +2072,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// and execPLpgSQLEmbeddedSQL siblings do. Without this NO frame variable
 		// worked here (not even a function parameter): `return query select v+n`
 		// planned `v`/`n` as missing columns and raised 42703. M0134-0172.
+		frame.bindCatalog(ctx)
 		if frame.trig != nil {
-			sql = substituteTriggerRefs(sql, frame.trig)
+			sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
 		}
 		// The routine's own OUT / RETURNS TABLE column names are excluded: they
 		// are always-NULL frame variables that shadow the result column names,
@@ -2322,13 +2152,21 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		dynSQL := sqlDatum.StringValue()
 
 		// 2. Evaluate USING parameters and substitute $N placeholders.
+		using := make([]string, len(s.Using))
 		for i, argExpr := range s.Using {
 			argDatum, perr := evalPLpgSQLExpr(argExpr, frame, ctx)
 			if perr != nil {
 				return Datum{}, flowNone, perr
 			}
-			placeholder := fmt.Sprintf("$%d", i+1)
-			dynSQL = strings.ReplaceAll(dynSQL, placeholder, plpgsqlFormatDynArg(argDatum))
+			using[i] = plpgsqlFormatDynArg(argDatum)
+			if pe, lerr := lowerPLpgSQLExpr(argExpr, frame); lerr == nil {
+				if t := optimizer.ExprType(pe); t.Name != "" && t.Name != optimizer.UnknownTypeName {
+					using[i] = typedSQLLiteral(argDatum, t, frame.cat)
+				}
+			}
+		}
+		for i := len(using); i > 0; i-- { // $10 before $1
+			dynSQL = strings.ReplaceAll(dynSQL, fmt.Sprintf("$%d", i), using[i-1])
 		}
 
 		// 3. Execute the dynamic SQL and optionally capture INTO var. A CALL in
@@ -2458,8 +2296,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// to the named PL/pgSQL variable(s). The query has already had its
 		// INTO clause stripped by the parser. M0118-0008 (plpgsql-toast).
 		sql := s.SQL
+		frame.bindCatalog(ctx)
 		if frame.trig != nil {
-			sql = substituteTriggerRefs(sql, frame.trig)
+			sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
 		}
 		// Substitute PL/pgSQL frame variables (scalars and record-field refs
 		// like `r.a`) into the query before planning, mirroring the embedded
@@ -2532,8 +2371,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 	case *plpgsql.ForSelectStmt:
 		// FOR rec IN query LOOP ... END LOOP — query cursor loop. M0097-0012.
 		sql := s.SQL
+		frame.bindCatalog(ctx)
 		if frame.trig != nil {
-			sql = substituteTriggerRefs(sql, frame.trig)
+			sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
 		}
 		// FOR rec IN EXECUTE expr LOOP — dynamic SQL cursor. M0097-0073.
 		// The captured SQL text starts with EXECUTE; evaluate the rest as an
@@ -2965,6 +2805,12 @@ func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, c
 	return v, nil
 }
 
+func (f *plpgsqlFrame) bindCatalog(ctx *Context) {
+	if f != nil && f.cat == nil && ctx != nil && ctx.Catalog != nil {
+		f.cat = ctxPlanCatalogBase(ctx)
+	}
+}
+
 func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
 	// A top-level scalar subquery (`x := (SELECT ...)`) cannot be lowered to a
 	// planner.Expr — it must be planned and executed against the live catalog to
@@ -2980,9 +2826,7 @@ func evalPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame, ctx *Context) (Datum, e
 		}
 		return evalScalarSubquery(sq, ctx)
 	}
-	if frame != nil && frame.cat == nil && ctx != nil && ctx.Catalog != nil {
-		frame.cat = ctxPlanCatalogBase(ctx)
-	}
+	frame.bindCatalog(ctx)
 	pe, err := lowerPLpgSQLExpr(e, frame)
 	if err != nil {
 		// A sublink nested below the expression root (EXISTS(...), IN
@@ -3292,6 +3136,15 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if x.Over != nil {
 			return nil, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "window function calls are not supported in PL/pgSQL expressions in v0"}
 		}
+		if frame.cat != nil {
+			e, ok, err := optimizer.ResolveRoutineCall(frame.cat, x, frame.lowerArgument)
+			if err != nil {
+				return nil, planErrorAsExec(err)
+			}
+			if ok {
+				return e, nil
+			}
+		}
 		isRow := strings.EqualFold(x.Name.String(), "row")
 		args := make([]optimizer.Expr, 0, len(x.Args))
 		for _, a := range x.Args {
@@ -3396,6 +3249,34 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	default:
 		return nil, &ExecError{Code: "0A000", Pos: e.Pos(), Message: fmt.Sprintf("unsupported PL/pgSQL expression %T", e)}
 	}
+}
+
+// lowerArgument is lowerPLpgSQLExpr for an argument that selects a function: a
+// literal has no type yet, and a field of a composite variable has that of the
+// field.
+func (f *plpgsqlFrame) lowerArgument(e parser.Expr) (optimizer.Expr, error) {
+	le, err := lowerPLpgSQLExpr(e, f)
+	if err != nil {
+		return nil, err
+	}
+	switch x := e.(type) {
+	case *parser.StringConst, *parser.NullConst:
+		switch c := le.(type) {
+		case *optimizer.StringConst:
+			c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
+		case *optimizer.NullConst:
+			c.Type = catalog.Type{Name: optimizer.UnknownTypeName}
+		}
+	case *parser.ColumnRef:
+		if _, isColumn := le.(*optimizer.ColumnRef); !isColumn && x.Table != "" {
+			for _, field := range f.compositeVarFields[strings.ToLower(x.Table)] {
+				if strings.EqualFold(field.Name, x.Column) {
+					return &optimizer.CastExpr{Operand: le, TargetType: field.ColType}, nil
+				}
+			}
+		}
+	}
+	return le, nil
 }
 
 func catalogTypeFromColumnType(t parser.ColumnType) catalog.Type {
@@ -3564,50 +3445,10 @@ func coerceDatumToType(v Datum, typ catalog.Type, pos int, subject string) (Datu
 }
 
 // canonicalReturnType returns the canonical PG type name for error messages.
-// resolvePolymorphicReturnType attempts to resolve a polymorphic return type
-// (anyarray, anyelement) based on the actual call-time argument kinds.
-func resolvePolymorphicReturnType(retTypeName string, argTypes []catalog.Type, args []Datum) string {
-	switch strings.ToLower(retTypeName) {
-	case "anyarray":
-		// Find the anyelement argument to determine the element type.
-		for i, at := range argTypes {
-			if strings.ToLower(at.Name) == "anyelement" && i < len(args) {
-				if elem := datumKindToTypeName(args[i].Kind); elem != "" {
-					return elem + "[]"
-				}
-			}
-		}
-	case "anyelement":
-		// Resolve from the first anyarray argument.
-		for i, at := range argTypes {
-			if strings.ToLower(at.Name) == "anyarray" && i < len(args) {
-				if elem := datumKindToTypeName(args[i].Kind); elem != "" {
-					return elem
-				}
-			}
-		}
-	}
-	return retTypeName
-}
-
-// datumKindToTypeName maps a Datum kind to its PG type name for polymorphic resolution.
-func datumKindToTypeName(k DatumKind) string {
-	switch k {
-	case KindInt:
-		return "integer"
-	case KindBool:
-		return "boolean"
-	case KindString:
-		return "text"
-	case KindNumeric:
-		return "numeric"
-	case KindBytes:
-		return "bytea"
-	}
-	return ""
-}
-
 func canonicalReturnType(name string) string {
+	if elem, ok := strings.CutSuffix(name, "[]"); ok {
+		return canonicalReturnType(elem) + "[]"
+	}
 	switch strings.ToLower(name) {
 	case "int", "int4":
 		return "integer"
@@ -3752,16 +3593,28 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 	// names NEW in a branch a statement-level call never takes; leaving the
 	// variable undefined failed the whole statement with "column new does
 	// not exist" (M0146-0076).
+	rowType := strType
+	if trig.TGRel != nil {
+		rowType = catalog.Type{Name: rowTypeName(trig.TGRel)}
+	}
 	if trig.OldRow != nil {
-		_ = frame.add("old", strType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.OldRow)))
+		_ = frame.add("old", rowType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.OldRow)))
 	} else {
-		_ = frame.add("old", strType, NullDatum)
+		_ = frame.add("old", rowType, NullDatum)
 	}
 	if trig.NewRow != nil {
-		_ = frame.add("new", strType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.NewRow)))
+		_ = frame.add("new", rowType, NewStringDatum(rowToCompositeText(ctx, trig.Cols, trig.NewRow)))
 	} else {
-		_ = frame.add("new", strType, NullDatum)
+		_ = frame.add("new", rowType, NullDatum)
 	}
+}
+
+// rowTypeName is the name of a relation's row type.
+func rowTypeName(t *catalog.Table) string {
+	if t.Schema == "" {
+		return t.Name
+	}
+	return t.Schema + "." + t.Name
 }
 
 // executePLpgSQLTriggerBody executes a trigger function body with the given
@@ -3900,8 +3753,9 @@ func plpgsqlFormatDynArg(d Datum) string {
 
 func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, error) {
 	// Substitute OLD.* → VALUES(v1, v2, ...) and OLD.col → literal.
+	frame.bindCatalog(ctx)
 	if frame.trig != nil {
-		sql = substituteTriggerRefs(sql, frame.trig)
+		sql = substituteTriggerRefs(sql, frame.trig, frame.cat)
 	}
 	// Substitute PL/pgSQL frame variable references (tg_argv[N], tg_op, etc.).
 	sql = substitutePlpgsqlFrameVarsInSQL(sql, frame)
@@ -3971,7 +3825,7 @@ func planIsDMLStatement(plan optimizer.Node) bool {
 // substituteTriggerRefs replaces OLD.* / NEW.* / OLD.colname / NEW.colname
 // in a SQL text with the actual literal values from the trigger context.
 // Used by execPLpgSQLEmbeddedSQL for embedded SQL in trigger bodies. M0096-0012.
-func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx) string {
+func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx, cat catalog.Catalog) string {
 	// Replace "OLD.*" and "NEW.*" with their column value lists.
 	for _, which := range []string{"old", "new"} {
 		var row Row
@@ -3992,7 +3846,7 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx) string {
 				if i < len(row) {
 					val = row[i]
 				}
-				vals[i] = datumToSQLLiteral(val)
+				vals[i] = typedSQLLiteral(val, trig.Cols[i].Type, cat)
 			}
 			replacement := strings.Join(vals, ", ")
 			sql = replaceRecordRef(sql, star, replacement)
@@ -4007,7 +3861,7 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx) string {
 			if i < len(row) {
 				val = row[i]
 			}
-			sql = replaceRecordRef(sql, ref, datumToSQLLiteral(val))
+			sql = replaceRecordRef(sql, ref, typedSQLLiteral(val, col.Type, cat))
 		}
 	}
 	return sql
@@ -4066,6 +3920,36 @@ func datumToSQLLiteral(d Datum) string {
 		s := strings.ReplaceAll(d.Format(), "'", "''")
 		return "'" + s + "'"
 	}
+}
+
+// typedSQLLiteral is datumToSQLLiteral with the type of the variable, which
+// chooses among overloaded functions: `'5'::int8`. The literals whose type is
+// their own stay bare.
+func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
+	lit := datumToSQLLiteral(d)
+	name, isArray := strings.CutSuffix(t.Name, "[]")
+	isArray = isArray || t.IsArray
+	builtin := parsefunc.BuiltinTypeName(name)
+	if !isArray && !d.IsNull() && (d.Kind == KindBool && builtin == "bool" || d.Kind == KindInt && builtin == "int4") {
+		return lit
+	}
+	switch {
+	case !isArray && (builtin == "char" || builtin == "bit"):
+		return lit // bare, these names mean length 1
+	case builtin != "":
+		name = builtin
+	case cat == nil || parsefunc.IsBuiltinType(name) || parsefunc.NewCatalog(cat).TypeOID(catalog.Type{Name: name}) == 0:
+		return lit // record, or not known
+	default:
+		name = pgQuoteIdent(name)
+	}
+	if isArray {
+		name += "[]"
+	}
+	if !d.IsNull() && !strings.HasPrefix(lit, "'") {
+		lit = "'" + lit + "'"
+	}
+	return lit + "::" + name
 }
 
 // plpgsqlExtractMsgText extracts the displayable message text from a raw
@@ -4562,7 +4446,7 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 					if !(f < len(s1) && (s1[f] == '.' || s1[f] == '[')) {
 						fieldKey := "_" + strings.ToLower(varName) + "_" + strings.ToLower(s1[k:f])
 						if fi, ok := frame.lookup(fieldKey); ok {
-							out.WriteString(datumToSQLLiteral(frame.values[fi]))
+							out.WriteString(typedSQLLiteral(frame.values[fi], frame.types[fi], frame.cat))
 							i = f
 							continue
 						}
@@ -4571,7 +4455,7 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 			}
 			if !preceded && !followed && !excluded(varName) {
 				if fi, ok := frame.lookup(varName); ok {
-					out.WriteString(datumToSQLLiteral(frame.values[fi]))
+					out.WriteString(typedSQLLiteral(frame.values[fi], frame.types[fi], frame.cat))
 					i = j
 					continue
 				}

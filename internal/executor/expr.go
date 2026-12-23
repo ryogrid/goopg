@@ -12131,6 +12131,12 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 // no-arg time functions pgbench needs; HammerDB TPC-H also uses
 // to_timestamp(text, fmt) to load TIMESTAMP columns.
 func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if x.RoutineOID != 0 {
+		// goopg knows some functions of C libraries by name.
+		if r := boundRoutine(x, ctx); r != nil && (r.Language == "sql" || r.Language == "plpgsql") {
+			return callBoundRoutine(r, x, slot, ctx)
+		}
+	}
 	if x.Op != nil {
 		if d, done, err := evalOperatorCall(x, slot, ctx); done || err != nil {
 			return d, err

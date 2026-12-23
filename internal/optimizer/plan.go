@@ -888,8 +888,12 @@ type FuncCall struct {
 	// ArgWidth is the resolved overload width for width-sensitive builtins
 	// such as to_hex; empty means default int4.
 	ArgWidth string
-	// Bound is what bindRoutineCall chose, for LogRoutineChoice.
-	Bound string
+	// RoutineOID is the function of the user that parse analysis chose; 0 for
+	// what the executor dispatches by name. ResultOID is its result type, and
+	// Types its types in this call if it is polymorphic.
+	RoutineOID uint32
+	ResultOID  uint32
+	Types      *RoutineTypes
 }
 
 // withArgs returns the same call of other arguments.
@@ -3621,6 +3625,8 @@ func (n *Checkpoint) Output() Schema { return nil }
 type Call struct {
 	pos  int
 	Stmt *parser.CallStmt
+	// Func has a value for every parameter, in order.
+	Func *FuncCall
 }
 
 func (n *Call) Pos() int       { return n.pos }

@@ -2220,10 +2220,10 @@ fn_drop_extras:
 
 call_stmt:
 		CALL qualified_name
-			{ $$ = NewCallStmt($<p>1, objectNameFromQn($2), nil, nil) }
+			{ $$ = callStmt($<p>1, $<p>2, objectNameFromQn($2), &callArgs{}) }
 	| CALL qualified_name '(' opt_func_arg_list ')'
 			{
-				$$ = callStmt($<p>1, objectNameFromQn($2), $4.(*callArgs))
+				$$ = callStmt($<p>1, $<p>2, objectNameFromQn($2), $4.(*callArgs))
 			}
 
 /* ============================================================================

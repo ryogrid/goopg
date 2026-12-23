@@ -1538,12 +1538,11 @@ func rowsFromCall(name string, ca *callArgs) RowsFromEntry {
 	return RowsFromEntry{Name: name, Args: ca.exprs, ArgNames: ca.names, Variadic: ca.explicitArray()}
 }
 
-func callStmt(pos int, name ObjectName, ca *callArgs) *CallStmt {
-	if ca == nil {
-		return NewCallStmt(pos, name, []Expr{}, nil)
+func callStmt(pos, namePos int, name ObjectName, ca *callArgs) *CallStmt {
+	st := &CallStmt{pos: pos, NamePos: namePos, Name: name, Args: []Expr{}}
+	if ca != nil {
+		st.Args, st.ArgNames, st.Variadic = ca.exprs, ca.names, ca.explicitArray()
 	}
-	st := NewCallStmt(pos, name, ca.exprs, ca.names)
-	st.Variadic = ca.explicitArray()
 	return st
 }
 

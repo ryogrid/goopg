@@ -401,7 +401,6 @@ func FlagProvenanceTable() []FlagProvenance {
 // that is in neither the table nor this map, so a new plan-shaping flag cannot
 // be added without a decision about whether artefacts must name it.
 var flagProvenanceExempt = map[string]string{
-	"GOOPG_ROUTINE_LOG":        "diagnostic only: logs calls whose function the planner and the executor choose differently",
 	"GOOPG_PGSHAPED_DP_TRACE":  "diagnostic only: emits the enumeration trace, never changes a chosen plan",
 	"GOOPG_NLI_COSTGATE_DEBUG": "diagnostic only: logs the NLI cost-gate decision, never changes it",
 	"GOOPG_NLI_CENSUS":         "diagnostic only: counts which route built each NestedLoopIndexJoin, never changes which one is built",

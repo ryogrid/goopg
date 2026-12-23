@@ -4205,6 +4205,7 @@ func (s *CreateProcedureStmt) stmtNode() {}
 // Stage B (procedure follow-up) of M0015.
 type CallStmt struct {
 	pos      int
+	NamePos  int
 	Name     ObjectName
 	Args     []Expr   // expressions for IN arguments
 	ArgNames []string // parallel to Args; non-empty when caller used name=>val syntax

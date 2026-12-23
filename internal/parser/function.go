@@ -874,14 +874,12 @@ func (p *parser) parseCreateProcedureTail(pos int, orReplace bool) (Stmt, error)
 // Stage B (procedure follow-up) of M0015.
 func (p *parser) parseCallStatement(pos int) (Stmt, error) {
 	// CALL keyword already consumed
+	namePos := p.peek(0).Pos
 	name, err := p.parseObjectName()
 	if err != nil {
 		return nil, err
 	}
-	stmt := &CallStmt{
-		pos:  pos,
-		Name: name,
-	}
+	stmt := &CallStmt{pos: pos, NamePos: namePos, Name: name}
 	// Optional argument list; supports named args: CALL proc(name => val)
 	if p.acceptSymbol("(") {
 		args := make([]Expr, 0, 2)

@@ -339,9 +339,10 @@ func lookupTriggerRoutine(ctx *Context, trig *catalog.Trigger) *catalog.Routine 
 	if trig.FuncSchema != "" {
 		name.Schema = trig.FuncSchema
 	}
-	candidates := rs.LookupByName(name)
-	if len(candidates) == 0 {
-		return nil
+	for _, r := range rs.LookupByName(name) {
+		if len(r.ArgTypes) == 0 {
+			return r
+		}
 	}
-	return candidates[0]
+	return nil
 }
