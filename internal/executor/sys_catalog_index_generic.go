@@ -110,6 +110,12 @@ var catalogIndexDefs = map[uint32][]catIdxDef{
 		{3257, []catIdxKey{{0, catKeyOid}}},                  // pg_policy_oid_index
 		{3258, []catIdxKey{{2, catKeyOid}, {1, catKeyName}}}, // pg_policy_polrelid_polname_index
 	},
+	// pg_trigger (2620): oid 0, tgrelid 1, tgname 3, tgconstraint 10.
+	2620: {
+		{2702, []catIdxKey{{0, catKeyOid}}},                  // pg_trigger_oid_index
+		{2701, []catIdxKey{{1, catKeyOid}, {3, catKeyName}}}, // pg_trigger_tgrelid_tgname_index
+		{2699, []catIdxKey{{10, catKeyOid}}},                 // pg_trigger_tgconstraint_index
+	},
 	// pg_am (2601): oid 0, amname 1.
 	2601: {
 		{2652, []catIdxKey{{0, catKeyOid}}},  // pg_am_oid_index

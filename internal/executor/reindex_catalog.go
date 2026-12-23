@@ -21,6 +21,7 @@ var catalogRebuildColumns = map[uint32]func() []catalog.Column{
 	3381: PGStatisticExtColumnsPG18,   // pg_statistic_ext
 	6106: PGPublicationRelColumnsPG18, // pg_publication_rel
 	3256: PGPolicyColumnsPG18,         // pg_policy
+	2620: PGTriggerColumnsPG18,        // pg_trigger
 	2601: PGAccessMethodColumnsPG18,   // pg_am
 	2602: PGAmopColumnsPG18,           // pg_amop
 	2603: PGAmprocColumnsPG18,         // pg_amproc

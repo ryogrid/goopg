@@ -7607,7 +7607,7 @@ func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (
 			return cat.RelFileNode(tbl), catalog.RelkindHasStorage(catalog.TableRelkind(tbl))
 		}
 		if idx, ok := cat.LookupIndexByOID(oid, db); ok {
-			return cat.IndexRelFileNode(idx), catalog.RelkindHasStorage(cat.IndexRelkind(idx))
+			return cat.IndexRelFileNode(idx), catalog.RelkindHasStorage(catalog.IndexRelkind(idx))
 		}
 	}
 	// A system relation's seeded pg_class row is the authority on its
@@ -7633,7 +7633,7 @@ func relationStorageForOID(cat *catalog.InMemory, oid uint32, dbOid ...uint32) (
 		return cat.RelFileNode(tbl), true
 	}
 	if idx, ok := cat.LookupIndexByOID(oid); ok {
-		if !catalog.RelkindHasStorage(cat.IndexRelkind(idx)) {
+		if !catalog.RelkindHasStorage(catalog.IndexRelkind(idx)) {
 			return storage.RelFileNode{}, false
 		}
 		return cat.IndexRelFileNode(idx), true
@@ -9143,7 +9143,7 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 	} else {
 		b.WriteString("CREATE TRIGGER ")
 	}
-	b.WriteString(trig.Name)
+	b.WriteString(pgQuoteIdent(trig.Name))
 	b.WriteByte(' ')
 	switch trig.Timing {
 	case catalog.TriggerBefore:
@@ -9197,9 +9197,9 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 		schema = "public"
 	}
 	b.WriteString(" ON ")
-	b.WriteString(schema)
+	b.WriteString(pgQuoteIdent(schema))
 	b.WriteByte('.')
-	b.WriteString(tbl.Name)
+	b.WriteString(pgQuoteIdent(tbl.Name))
 	b.WriteByte(' ')
 	// A constraint trigger emits its deferrability right after the ON-table name
 	// (ruleutils.c pg_get_triggerdef_worker): `[NOT ]DEFERRABLE INITIALLY
@@ -9249,17 +9249,19 @@ func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
 	// pair → `WHEN ((new.b <> old.b))`. DU-002 slice 329.
 	if trig.WhenExpr != nil {
 		b.WriteString("WHEN (")
-		b.WriteString(defaultExprToSQL(trig.WhenExpr))
+		b.WriteString(triggerWhenSQL(trig.WhenExpr, trig.WhenSQL))
 		b.WriteString(") ")
 	}
 	fnSchema := trig.FuncSchema
-	if fnSchema == "" {
-		fnSchema = "public"
-	}
 	b.WriteString("EXECUTE FUNCTION ")
-	b.WriteString(fnSchema)
-	b.WriteByte('.')
-	b.WriteString(trig.FuncName)
+	if builtinTriggerFunctions[trig.FuncName] != trig.FuncOID || trig.FuncOID == 0 {
+		if fnSchema == "" {
+			fnSchema = "public"
+		}
+		b.WriteString(pgQuoteIdent(fnSchema))
+		b.WriteByte('.')
+	}
+	b.WriteString(pgQuoteIdent(trig.FuncName))
 	b.WriteByte('(')
 	for i, a := range trig.Args {
 		if i > 0 {
@@ -14221,13 +14223,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			targetOID = uint32(v)
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-				if tbl.Virtual || tbl.OID == 0 {
-					continue
-				}
-				for _, trig := range tbl.Triggers {
+			for _, tbl := range im.TablesWithTriggers(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+				for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
 					if trig.OID == 0 || trig.OID != targetOID {
 						continue
+					}
+					if r := lookupTriggerRoutine(ctx, &trig); r != nil {
+						trig.FuncName, trig.FuncSchema = r.Name, r.Schema
 					}
 					return NewStringDatum(displayOperators(ctx, buildTriggerDefString(tbl, trig))), nil
 				}

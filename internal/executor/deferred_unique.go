@@ -102,7 +102,7 @@ func uniqueCheckDeferToCommit(ctx *Context, idx *catalog.Index) bool {
 	}
 	cur := idx
 	for i := 0; i < maxPartitionParentWalk && cur.PartitionParentOID != 0; i++ {
-		parent, ok := im.LookupIndexByOID(cur.PartitionParentOID)
+		parent, ok := im.LookupIndexByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			break
 		}

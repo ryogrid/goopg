@@ -44,6 +44,7 @@ import (
 type viewRebuildScope struct {
 	relname  string
 	colnames []string
+	oldNew   bool // varno 1 is OLD and 2 is NEW (trigger_qual.go)
 }
 
 // RebuildViewQuery converts a canonical query-tree IR (as produced by
@@ -161,6 +162,15 @@ func (s *viewRebuildScope) rebuildExpr(n Node) (parser.Expr, error) {
 		name, err := s.columnName(v.Varattno)
 		if err != nil {
 			return nil, err
+		}
+		if s.oldNew {
+			switch v.Varno {
+			case 1:
+				return &parser.ColumnRef{Table: "old", Column: name}, nil
+			case 2:
+				return &parser.ColumnRef{Table: "new", Column: name}, nil
+			}
+			return nil, fmt.Errorf("pgnodes: varno %d in a trigger condition", v.Varno)
 		}
 		return &parser.ColumnRef{Column: name}, nil
 	case *Const:

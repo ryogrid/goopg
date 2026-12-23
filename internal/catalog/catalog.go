@@ -7,6 +7,8 @@
 package catalog
 
 import (
+	"cmp"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -843,6 +845,10 @@ type Table struct {
 	// Triggers holds row- and statement-level triggers defined on this
 	// table via CREATE TRIGGER. M0096-0012.
 	Triggers []Trigger
+	// InternalTriggers are the pg_trigger rows of the foreign keys and
+	// deferrable unique constraints of a cluster that PostgreSQL made. goopg
+	// checks these from pg_constraint: they are kept and shown, never fired.
+	InternalTriggers []Trigger
 
 	// ── Partition support (M0096-0007) ────────────────────────────────────
 	//
@@ -1578,20 +1584,6 @@ func TableRelkind(t *Table) string {
 	return "r"
 }
 
-// IndexRelkind is the pg_class.relkind of an index: 'I' for a partitioned
-// index (one with partition children, which has no storage of its own), else
-// 'i' — the virtual pg_class builder's rule.
-func (c *InMemory) IndexRelkind(idx *Index) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if len(c.indexPartitionChildren[idx.OID]) > 0 {
-		return "I"
-	}
-	// An index on a partitioned table is 'I' before any child attaches
-	// (package-level IndexRelkind). M0149-0001h1a28.
-	return IndexRelkind(idx)
-}
-
 // RelfilenodeForRelkind renders the pg_class.relfilenode cell for a relation of
 // the given kind: its own OID when the kind has storage, "0" otherwise. See
 // RelkindHasStorage. M0134-0164.
@@ -1962,6 +1954,7 @@ type Trigger struct {
 	// in pg_trigger.tgqual. goopg keeps the parsed expression for dump fidelity
 	// only — the condition is not evaluated at trigger-firing time. DU-002 slice 329.
 	WhenExpr   parser.Expr
+	WhenSQL    string // as written, "" when unknown
 	ForEachRow bool
 	FuncName   string // function/procedure name (unschemed)
 	FuncSchema string
@@ -1971,6 +1964,78 @@ type Trigger struct {
 	// 0 means 'O', the CREATE TRIGGER default. Read it through FireMode.
 	// M0146-0082.
 	Enabled byte
+	// FuncOID is tgfoid. 0 (never stored) means: look FuncName up.
+	FuncOID uint32
+	// ParentOID is tgparentid, the trigger of the partitioned table that this
+	// one is a copy of.
+	ParentOID uint32
+	// Internal, ConstrRelOID and ConstrIndOID are tgisinternal, tgconstrrelid
+	// and tgconstrindid.
+	Internal                   bool
+	ConstrRelOID, ConstrIndOID uint32
+	// StoredWhen is tgqual. WhenExpr is nil beside it when goopg cannot read it.
+	StoredWhen string
+}
+
+// The bits of pg_trigger.tgtype (pg_trigger.h). AFTER is neither BEFORE nor
+// INSTEAD.
+const (
+	triggerTypeRow     = 1 << 0
+	triggerTypeBefore  = 1 << 1
+	triggerTypeInstead = 1 << 6
+)
+
+var triggerEventBits = []struct {
+	event string
+	bit   int
+}{{"insert", 1 << 2}, {"delete", 1 << 3}, {"update", 1 << 4}, {"truncate", 1 << 5}}
+
+// TGType is pg_trigger.tgtype.
+func (t *Trigger) TGType() int {
+	typ := 0
+	if t.ForEachRow {
+		typ |= triggerTypeRow
+	}
+	switch t.Timing {
+	case TriggerBefore:
+		typ |= triggerTypeBefore
+	case TriggerInsteadOf:
+		typ |= triggerTypeInstead
+	}
+	for _, b := range triggerEventBits {
+		if slices.ContainsFunc(t.Events, func(e string) bool { return strings.EqualFold(e, b.event) }) {
+			typ |= b.bit
+		}
+	}
+	return typ
+}
+
+// SetTGType is the inverse of TGType.
+func (t *Trigger) SetTGType(typ int) {
+	t.ForEachRow = typ&triggerTypeRow != 0
+	switch {
+	case typ&triggerTypeBefore != 0:
+		t.Timing = TriggerBefore
+	case typ&triggerTypeInstead != 0:
+		t.Timing = TriggerInsteadOf
+	default:
+		t.Timing = TriggerAfter
+	}
+	t.Events = nil
+	for _, b := range triggerEventBits {
+		if typ&b.bit != 0 {
+			t.Events = append(t.Events, b.event)
+		}
+	}
+}
+
+// TGArgs is pg_trigger.tgargs: each argument followed by a zero byte.
+func (t *Trigger) TGArgs() []byte {
+	var out []byte
+	for _, a := range t.Args {
+		out = append(append(out, a...), 0)
+	}
+	return out
 }
 
 // FireMode returns the trigger's pg_trigger.tgenabled code.
@@ -3281,9 +3346,9 @@ type inMemoryState struct {
 	// referenced rows until the attaching transaction commits. fk-partitioned-1
 	// concurrent Class B (design 0118-0120).
 	pendingAttachXID map[uint32]uint32
-	// indexPartitionChildren maps parent index OID → slice of child index OIDs
-	// for partition index trees (ALTER INDEX parent ATTACH PARTITION child). M0097-0023.
-	indexPartitionChildren map[uint32][]uint32
+	// supersededIndexes: index OID → older indexes of the same name whose
+	// catalog rows are still there (SupersedeIndex).
+	supersededIndexes map[uint32][]uint32
 
 	// toastRenames maps a synthetic TOAST relation/index OID (parent OID +
 	// toastRelidOffset for the relation, + toastIndexOidOffset for its index) to
@@ -4970,7 +5035,6 @@ func NewInMemory() *InMemory {
 		roleSettings:           make(map[roleSettingKey][]string),
 		roleMembers:            make(map[roleMembershipKey]*RoleMembership),
 		partitionChildren:      make(map[uint32][]uint32),
-		indexPartitionChildren: make(map[uint32][]uint32),
 		toastRenames:           make(map[uint32]string),
 		catalogFileNodes:       make(map[uint32]map[uint32]uint32),
 		builtinProcOwners:      make(map[BuiltinProcKey]uint32),
@@ -5981,7 +6045,11 @@ func (c *InMemory) partitionChildrenUntracked(parentOID uint32, dbOid ...uint32)
 // M0096-0007.
 func (c *InMemory) RegisterPartitionChild(parentOID, childOID uint32) {
 	c.mu.Lock()
-	c.partitionChildren[parentOID] = append(c.partitionChildren[parentOID], childOID)
+	// CREATE DATABASE ... TEMPLATE keeps the OIDs, so that two databases may
+	// have the same pair.
+	if !slices.Contains(c.partitionChildren[parentOID], childOID) {
+		c.partitionChildren[parentOID] = append(c.partitionChildren[parentOID], childOID)
+	}
 	c.mu.Unlock()
 }
 
@@ -6365,16 +6433,25 @@ func (c *InMemory) setCatalogRelFileNodeLocked(db, relOID, fileNode uint32) {
 	m[relOID] = fileNode
 }
 
-// RegisterIndexPartitionChild registers childOID as a partition child of
-// parentOID in the index partition tree. M0097-0023.
-func (c *InMemory) RegisterIndexPartitionChild(parentOID, childOID uint32) {
+// SupersedeIndex records that the catalog still has the rows of an index that
+// an earlier version did not load and that was created again under its name.
+// They are deleted with those of the newer one.
+func (c *InMemory) SupersedeIndex(newer, older uint32) {
 	c.mu.Lock()
-	c.indexPartitionChildren[parentOID] = append(c.indexPartitionChildren[parentOID], childOID)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if c.supersededIndexes == nil {
+		c.supersededIndexes = map[uint32][]uint32{}
+	}
+	c.supersededIndexes[newer] = append(c.supersededIndexes[newer], older)
 }
 
-// IndexPartitionChildren returns the direct partition-child indexes of parentOID.
-// Returns nil if none are registered. M0097-0023.
+// SupersededIndexes returns what SupersedeIndex recorded for index oid.
+func (c *InMemory) SupersededIndexes(oid uint32) []uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.supersededIndexes[oid]
+}
+
 // ReassignIndexOID gives idx the OID newOID, as REINDEX CONCURRENTLY's
 // index_concurrently_swap leaves the rebuilt copy (a new index, new OID)
 // under the old one's name (catalog/index.c). The stores keyed by the index
@@ -6406,17 +6483,6 @@ func (c *InMemory) reassignIndexOIDLocked(idx *Index, from, to uint32) {
 			c.comments[k] = v
 		}
 	}
-	if kids, ok := c.indexPartitionChildren[from]; ok {
-		delete(c.indexPartitionChildren, from)
-		c.indexPartitionChildren[to] = kids
-	}
-	for parent, kids := range c.indexPartitionChildren {
-		for i, k := range kids {
-			if k == from {
-				c.indexPartitionChildren[parent][i] = to
-			}
-		}
-	}
 	for _, n := range c.namespaces {
 		for _, other := range n.indexes {
 			if other.PartitionParentOID == from {
@@ -6426,19 +6492,22 @@ func (c *InMemory) reassignIndexOIDLocked(idx *Index, from, to uint32) {
 	}
 }
 
-func (c *InMemory) IndexPartitionChildren(parentOID uint32) []*Index {
-	c.mu.RLock()
-	children := c.indexPartitionChildren[parentOID]
-	c.mu.RUnlock()
-	if len(children) == 0 {
+// IndexPartitionChildren returns the indexes attached to the partitioned index
+// parentOID, by OID (find_inheritance_children).
+func (c *InMemory) IndexPartitionChildren(parentOID uint32, dbOid ...uint32) []*Index {
+	if parentOID == 0 {
 		return nil
 	}
-	out := make([]*Index, 0, len(children))
-	for _, oid := range children {
-		if idx, ok := c.LookupIndexByOID(oid); ok {
+	c.mu.RLock()
+	var out []*Index
+	for _, idx := range c.ns(resolveDBOid(dbOid)).indexes {
+		if idx.PartitionParentOID == parentOID {
 			out = append(out, idx)
 		}
 	}
+	c.mu.RUnlock()
+	slices.SortFunc(out, func(a, b *Index) int { return cmp.Compare(a.OID, b.OID) })
+	c.touchIndex(out...)
 	return out
 }
 
@@ -9108,7 +9177,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// never probes pg_trigger for it and the trigger is silently dropped.
 		// Project 't' whenever the table owns at least one trigger. DU-002 slice 319.
 		relHasTriggers := "f"
-		if len(t.Triggers) > 0 {
+		if len(t.Triggers)+len(t.InternalTriggers) > 0 {
 			relHasTriggers = "t"
 		}
 		// relhasrules is true for a plain view whose pg_rewrite _RETURN rule
@@ -9291,6 +9360,10 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		}
 	}
 	// Emit index rows (relkind='i'/'I') so pg_class can be used to count indexes.
+	parentIndexes := map[uint32]bool{}
+	for _, idx := range c.ns(dbOid).indexes {
+		parentIndexes[idx.PartitionParentOID] = true
+	}
 	idxKeys := make([]string, 0, len(c.ns(dbOid).indexes))
 	for k := range c.ns(dbOid).indexes {
 		idxKeys = append(idxKeys, k)
@@ -9374,7 +9447,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// 'I' = partitioned index: any index on a partitioned table
 		// (index_create's relkind choice, RELKIND_PARTITIONED_INDEX), with or
 		// without attached children yet; 'i' otherwise. M0149-0001h1a26.
-		hasIdxChildren := len(c.indexPartitionChildren[idx.OID]) > 0
+		hasIdxChildren := parentIndexes[idx.OID]
 		idxIsPartition := "f"
 		if idx.PartitionParentOID != 0 {
 			idxIsPartition = "t"
@@ -17746,64 +17819,33 @@ func (c *InMemory) PGTriggerRowsForDBOid(dbOid uint32) [][]string {
 	defer c.mu.RUnlock()
 	var out [][]string
 	for _, tbl := range c.ns(dbOid).tables {
-		if tbl == nil || tbl.Virtual || tbl.OID == 0 || len(tbl.Triggers) == 0 {
+		if tbl == nil || tbl.OID == 0 || len(tbl.Triggers)+len(tbl.InternalTriggers) == 0 {
 			continue
 		}
-		for _, trig := range tbl.Triggers {
+		for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
 			if trig.OID == 0 {
 				continue // predates OID tracking → invisible to pg_dump
 			}
-			// tgtype bitmask (pg_trigger.h): ROW=1, BEFORE=2, INSERT=4,
-			// DELETE=8, UPDATE=16, TRUNCATE=32, INSTEAD=64. AFTER is the
-			// absence of the BEFORE and INSTEAD bits.
-			var tgtype int
-			if trig.ForEachRow {
-				tgtype |= 1 << 0
-			}
-			switch trig.Timing {
-			case TriggerBefore:
-				tgtype |= 1 << 1
-			case TriggerInsteadOf:
-				tgtype |= 1 << 6
-			}
-			for _, ev := range trig.Events {
-				switch strings.ToLower(ev) {
-				case "insert":
-					tgtype |= 1 << 2
-				case "delete":
-					tgtype |= 1 << 3
-				case "update":
-					tgtype |= 1 << 4
-				case "truncate":
-					tgtype |= 1 << 5
-				}
-			}
-			// tgfoid: resolve the trigger function's OID from the routine
-			// registry. pg_dump's getTriggers does not read tgfoid (it calls
-			// pg_get_triggerdef), so 0 (unresolved) is harmless, but project
-			// the real OID for catalog faithfulness.
-			var tgfoid uint32
-			fnSchema := trig.FuncSchema
-			if fnSchema == "" {
-				fnSchema = "public"
-			}
-			if c.routines != nil {
-				for _, r := range c.routines.LookupByName(parser.ObjectName{Schema: trig.FuncSchema, Name: trig.FuncName}) {
-					tgfoid = r.OID
-					break
+			tgfoid := trig.FuncOID
+			if tgfoid == 0 && c.routines != nil {
+				if rs := c.routines.LookupByName(parser.ObjectName{Schema: trig.FuncSchema, Name: trig.FuncName}, dbOid); len(rs) > 0 {
+					tgfoid = rs[0].OID
 				}
 			}
 			row := make([]string, 19)
 			row[0] = fmt.Sprintf("%d", trig.OID)      // oid
 			row[1] = fmt.Sprintf("%d", trig.TableOID) // tgrelid
-			row[2] = "0"                              // tgparentid
+			row[2] = fmt.Sprintf("%d", trig.ParentOID)
 			row[3] = trig.Name                        // tgname
 			row[4] = fmt.Sprintf("%d", tgfoid)        // tgfoid
-			row[5] = fmt.Sprintf("%d", tgtype)        // tgtype
+			row[5] = fmt.Sprintf("%d", trig.TGType()) // tgtype
 			row[6] = string(trig.FireMode())          // tgenabled
 			row[7] = "f"                              // tgisinternal
-			row[8] = "0"                              // tgconstrrelid
-			row[9] = "0"                              // tgconstrindid
+			if trig.Internal {
+				row[7] = "t"
+			}
+			row[8] = fmt.Sprintf("%d", trig.ConstrRelOID)
+			row[9] = fmt.Sprintf("%d", trig.ConstrIndOID)
 			// tgconstraint / tgdeferrable / tginitdeferred — a CREATE CONSTRAINT
 			// TRIGGER carries a non-zero tgconstraint (the implicit pg_constraint
 			// OID) so pg_get_triggerdef emits `CREATE CONSTRAINT TRIGGER` plus the
@@ -17811,7 +17853,7 @@ func (c *InMemory) PGTriggerRowsForDBOid(dbOid uint32) [][]string {
 			tgconstraint := "0"
 			tgdeferrable := "f"
 			tginitdeferred := "f"
-			if trig.IsConstraint {
+			if trig.IsConstraint || trig.Internal {
 				tgconstraint = fmt.Sprintf("%d", trig.ConstraintOID)
 				if trig.Deferrable {
 					tgdeferrable = "t"
@@ -17828,8 +17870,8 @@ func (c *InMemory) PGTriggerRowsForDBOid(dbOid uint32) [][]string {
 			// the 1-based attnums of an `UPDATE OF col1, col2` column list, or
 			// empty for every non-column-specific trigger. DU-002 slice 326.
 			row[14] = triggerUpdateColAttrs(tbl, trig.UpdateColumns)
-			row[15] = "" // tgargs (bytea; def built from catalog.Trigger.Args)
-			row[16] = "" // tgqual (pg_node_tree; WHEN unsupported)
+			row[15] = "\\x" + hex.EncodeToString(trig.TGArgs())
+			row[16] = trig.StoredWhen // tgqual
 			// tgoldtable / tgnewtable — the REFERENCING transition-table names
 			// (`OLD TABLE AS …` / `NEW TABLE AS …`), empty when absent. DU-002
 			// slice 328.
@@ -23124,6 +23166,9 @@ func BuildIndexDef(idx *Index) string {
 	sb.WriteString("INDEX ")
 	sb.WriteString(idx.Name)
 	sb.WriteString(" ON ")
+	if IndexRelkind(idx) == "I" {
+		sb.WriteString("ONLY ")
+	}
 	schema := idx.Schema
 	if schema == "" {
 		schema = "public"
@@ -23678,6 +23723,21 @@ func (c *InMemory) UserTableHandles(dbOid ...uint32) []*Table {
 		out = append(out, t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID })
+	return out
+}
+
+// TablesWithTriggers returns the live tables, views among them, that have a
+// row in pg_trigger, in OID order.
+func (c *InMemory) TablesWithTriggers(dbOid ...uint32) []*Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []*Table
+	for _, t := range c.ns(resolveDBOid(dbOid)).tables {
+		if t != nil && len(t.Triggers)+len(t.InternalTriggers) > 0 {
+			out = append(out, t)
+		}
+	}
+	slices.SortFunc(out, func(a, b *Table) int { return cmp.Compare(a.OID, b.OID) })
 	return out
 }
 

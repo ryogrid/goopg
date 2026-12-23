@@ -5573,6 +5573,9 @@ afterExistsCheck:
 			if err := checkFKColumnTypeCompatibility(o.ctx, tbl, fk, c.Type.Name, s.Pos()); err != nil {
 				return err
 			}
+			if err := checkReferencedIndex(o.ctx, fk); err != nil {
+				return err
+			}
 			tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
 		}
 	}
@@ -5606,6 +5609,9 @@ afterExistsCheck:
 			MatchFull:         tfk.MatchFull,
 			NotValid:          tfk.NotValid,
 			NotEnforced:       tfk.NotEnforced,
+		}
+		if err := checkReferencedIndex(o.ctx, fk); err != nil {
+			return err
 		}
 		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
 	}
@@ -7119,43 +7125,14 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 			return err
 		}
 	}
-	// Inherit parent's primary key / unique indexes onto the partition
-	// child (M0100-0005t).  Without these, INSERTs that route to a leaf
-	// never populate any unique index (the parent's index has no entries
-	// because writes go to leaves; the leaf had no indexes pre-fix), so
-	// upsertOp's arbiter probe and insertOp's runtime unique-constraint
-	// check both miss live duplicates on partitioned tables.  We mirror
-	// upstream PG's behaviour of materialising a matching index on each
-	// child partition.  Naming uses the standard auto-generated form
-	// (`<child>_pkey` for PRIMARY, `<child>_<col>_key` for UNIQUE) so
-	// adjacency between catalog/btree state and pg_class is predictable.
+	// The partition gets a copy of each index of the parent (DefineRelation).
+	// An index that is wrong for the parent as a whole is still right here.
 	for _, parentIdx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-		if s.ForeignServer != "" || parentIdx.Method != "btree" || (!parentIdx.Primary && !parentIdx.Unique) {
+		if s.ForeignServer != "" || parentIdx.Method != "btree" {
 			continue
 		}
-		childIdxName := parser.ObjectName{Schema: s.Name.Schema, Name: partitionCloneIndexName(tbl.Name, parentIdx)}
-		// M0134-0005f: forward the parent constraint index's Deferrable/
-		// InitiallyDeferred/IsConstraint so the clone honours SET CONSTRAINTS
-		// … DEFERRED and appears in pg_constraint — see btreeIndexProps'
-		// doc comment.
-		if err := o.createBTreeIndex(s.Pos(), childIdxName, tbl, parentIdx.Columns, nil, parentIdx.Unique, parentIdx.Primary, parentIdx.NullsNotDistinct, parentIdx.ColDescending, parentIdx.ColNullsFirst, &btreeIndexProps{
-			Deferrable:        parentIdx.Deferrable,
-			InitiallyDeferred: parentIdx.InitiallyDeferred,
-			IsConstraint:      parentIdx.IsConstraint,
-		}); err != nil {
+		if err := o.clonePartitionIndex(s.Pos(), tbl, parentIdx); err != nil {
 			return err
-		}
-		// M0134-0005g: wire the child index's PartitionParentOID (and the
-		// forward map) exactly as the CREATE INDEX cascade / ATTACH PARTITION
-		// index cascade already do (see :6846/:8610) so a deferred
-		// uniqueCheckDeferToCommit lookup can walk child->root to find the
-		// name the user typed in SET CONSTRAINTS (which is the PARENT
-		// constraint's name, not this auto-generated child name).
-		if childIdx, ok2 := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-			childIdx.PartitionParentOID = parentIdx.OID
-			if im, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-				im.RegisterIndexPartitionChild(parentIdx.OID, childIdx.OID)
-			}
 		}
 	}
 	// Create btree indexes for UNIQUE column constraints declared directly on
@@ -7172,58 +7149,6 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		// below (M0143-0003c) picks this up automatically once set.
 		if childIdx, ok := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
 			childIdx.IsConstraint = true
-		}
-	}
-	// Inherit regular (non-PK, non-unique) btree indexes from parent onto the
-	// partition child. PostgreSQL automatically creates matching indexes on each
-	// leaf partition when the parent has non-constraint indexes (e.g. partial
-	// indexes or expression indexes). We clone every non-PK/non-unique btree
-	// parent index and auto-generate a name using the partition name + column
-	// names + "_idx". Expression columns get "expr" as their name part so that
-	// two expression indexes on the same child get "_expr_idx" / "_expr_idx1".
-	for _, parentIdx := range o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if s.ForeignServer != "" || parentIdx.Method != "btree" || parentIdx.Primary || parentIdx.Unique {
-			continue
-		}
-		// Expression columns take FigureIndexColname's name, the parent
-		// index's attribute name (generateClonedIndexStmt's indexcolname).
-		nameCols := indexNameColumnsPtr(parentIdx.Columns, parentIdx.ColExprs)
-		childIdxName := parser.ObjectName{
-			Schema: s.Name.Schema,
-			Name:   o.autoIndexNameWithIncludes(tbl, nameCols, nil, "idx"),
-		}
-		// Reconstruct colExprs slice (parallel to parentIdx.Columns).
-		var colExprs []parser.Expr
-		if len(parentIdx.ColExprs) > 0 {
-			colExprs = make([]parser.Expr, len(parentIdx.ColExprs))
-			for i, ep := range parentIdx.ColExprs {
-				if ep != nil {
-					colExprs[i] = *ep
-				}
-			}
-		}
-		if err := o.createBTreeIndex(s.Pos(), childIdxName, tbl, parentIdx.Columns, colExprs, false, false, false, nil, nil); err != nil {
-			return err
-		}
-		// Copy predicate (WHERE clause) and ColExprStrings from parent index.
-		if idx, ok2 := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-			if parentIdx.HasPredicate {
-				idx.HasPredicate = parentIdx.HasPredicate
-				idx.Predicate = parentIdx.Predicate
-				idx.PredicateString = parentIdx.PredicateString
-			}
-			for i, s := range parentIdx.ColExprStrings {
-				if s != "" && i < len(idx.ColExprStrings) {
-					idx.ColExprStrings[i] = s
-				}
-			}
-			// The clone is a partition of the parent index (DefineIndex's
-			// IndexSetParentIndex: pg_inherits row, relispartition), as the
-			// unique-index clone loop above already records. M0149-0001h1a29.
-			idx.PartitionParentOID = parentIdx.OID
-			if im, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-				im.RegisterIndexPartitionChild(parentIdx.OID, idx.OID)
-			}
 		}
 	}
 	// Inherit named CHECK constraints from parent (non-NoInherit only). M0097-0023.
@@ -7641,6 +7566,24 @@ func defaultExprToSQL(e parser.Expr) string {
 			op = " IS NOT DISTINCT FROM "
 		}
 		return defaultExprToSQL(v.Left) + op + defaultExprToSQL(v.Right)
+	case *parser.StarExpr:
+		if v.Table != "" && v.Schema == "" {
+			return pgQuoteIdent(v.Table) + ".*"
+		}
+	case *parser.InExpr:
+		// PG prints `= ANY (ARRAY[...])`, which does not parse to the same tree
+		// here (Quantified).
+		if v.Subquery == nil && v.AnyOp == 0 && !v.Quantified && !v.NotEqualAny {
+			items := make([]string, len(v.List))
+			for i, x := range v.List {
+				items[i] = defaultExprToSQL(x)
+			}
+			op := " IN ("
+			if v.Negated {
+				op = " NOT IN ("
+			}
+			return "(" + defaultExprToSQL(v.Operand) + op + strings.Join(items, ", ") + "))"
+		}
 	}
 	return fmt.Sprintf("%v", e)
 }
@@ -9190,6 +9133,9 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 			}
 		}
 	}
+	if err := removeInternalTriggers(o.ctx, func(t *catalog.Trigger) bool { return t.ConstrRelOID == relOID }); err != nil {
+		return err
+	}
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && isDefaultPartition(tbl) {
 		if parent, ok := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(tbl.DBOid)); ok {
 			return updateDefaultPartition(o.ctx, parent)
@@ -9669,6 +9615,8 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		ColCollations:    parentIdx.ColCollations,
 		Fillfactor:       s.Fillfactor,
 		DeduplicateItems: s.DeduplicateItems,
+		// pg_dump and DROP INDEX treat the tree as one object.
+		PartitionParentOID: parentIdx.OID,
 	}
 	invalidateParent := false
 	for _, childTbl := range im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
@@ -9680,8 +9628,9 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		// one — even an invalid one, which then invalidates the parent
 		// (`invalidate_parent`). M0148-0001c3a8a.
 		if existing := o.matchingUnattachedIndex(childTbl, parentIdx); existing != nil {
-			existing.PartitionParentOID = parentIdx.OID
-			im.RegisterIndexPartitionChild(parentIdx.OID, existing.OID)
+			if err := setIndexParent(o.ctx, existing, parentIdx.OID); err != nil {
+				return err
+			}
 			if existing.Invalid {
 				invalidateParent = true
 			}
@@ -9698,12 +9647,6 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		if !ok2 {
 			continue
 		}
-		// Attach to the immediate parent index. pg_inherits then renders the
-		// child as inheriting from the parent index, so an external pg_dump
-		// recreates it implicitly via the parent CREATE INDEX (no standalone
-		// statement) and DROP/lock walks treat the tree as one object.
-		childIdx.PartitionParentOID = parentIdx.OID
-		im.RegisterIndexPartitionChild(parentIdx.OID, childIdx.OID)
 		// HasPredicate/PredicateString/IncludeColumns/ColOpClasses/
 		// ColCollations/Fillfactor/DeduplicateItems are already set by
 		// createBTreeIndex above (before its WAL emission, via
@@ -9759,7 +9702,7 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 // already a partition of another index; nil when there is none.
 func (o *ddlOp) matchingUnattachedIndex(childTbl *catalog.Table, parentIdx *catalog.Index) *catalog.Index {
 	for _, cand := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(childTbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-		if cand == nil || cand.OID == parentIdx.OID || cand.PartitionParentOID != 0 || cand.IsConstraint {
+		if cand == nil || cand.OID == parentIdx.OID || cand.IsConstraint {
 			continue
 		}
 		if attachIndexMatches(parentIdx, cand) {
@@ -9843,12 +9786,21 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 
 	flagInval := false
 	droppedOIDs := make([]uint32, 0, len(s.Names))
-	for _, name := range s.Names {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	im, isIM := underlyingInMemory(o.ctx.Catalog)
+	withParent := map[uint32]bool{} // partitions of an index in the list
+	queued := map[string]bool{}     // their names
+	for queue := slices.Clone(s.Names); len(queue) > 0; {
+		name := queue[0]
+		queue = queue[1:]
 		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
 			continue
 		}
-		idx, ok := o.ctx.Catalog.LookupIndex(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		idx, ok := o.ctx.Catalog.LookupIndex(name, dbOid)
 		if !ok {
+			if queued[name.String()] {
+				continue // in the list, too
+			}
 			if s.IfExists {
 				// Use just the index name (not schema-qualified) to match PostgreSQL's notice format.
 				o.ctx.AddNotice(fmt.Sprintf("index %q does not exist, skipping", name.Name))
@@ -9862,6 +9814,17 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		// still depends on the index). The constraint name == index name for all
 		// three kinds (goopg invariant). Fires for plain and CONCURRENTLY drops
 		// alike (both reach this loop).
+		if idx.PartitionParentOID != 0 && !withParent[idx.OID] && isIM {
+			parent, ok := im.LookupIndexByOID(idx.PartitionParentOID, dbOid)
+			if ok && !slices.ContainsFunc(s.Names, func(n parser.ObjectName) bool {
+				other, ok := o.ctx.Catalog.LookupIndex(n, dbOid)
+				return ok && other.OID == parent.OID
+			}) {
+				return &ExecError{Code: "2BP01", Pos: s.Pos(),
+					Message: fmt.Sprintf("cannot drop index %s because index %s requires it", idx.Name, parent.Name),
+					Hint:    fmt.Sprintf("You can drop index %s instead.", parent.Name)}
+			}
+		}
 		if idx.IsConstraint || idx.IsExclusion {
 			return &ExecError{
 				Code:    "2BP01",
@@ -9894,6 +9857,15 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		dropOID := idx.OID
 		dropSchema := idx.Schema
 		dropName := idx.Name
+		if isIM {
+			for _, child := range im.IndexPartitionChildren(idx.OID, dbOid) {
+				if !withParent[child.OID] {
+					n := parser.ObjectName{Schema: child.Schema, Name: child.Name}
+					withParent[child.OID], queued[n.String()] = true, true
+					queue = append(queue, n)
+				}
+			}
+		}
 		// Explicit transaction: defer the real removal to COMMIT (see the
 		// transactional-DDL note above). M0118-0008.
 		if deferSess != nil {
@@ -10197,7 +10169,7 @@ func (o *ddlOp) lockDropIndexChildren(idx *catalog.Index) error {
 	visited := make(map[uint32]bool)
 	var rec func(parentOID uint32) error
 	rec = func(parentOID uint32) error {
-		for _, ci := range im.IndexPartitionChildren(parentOID) {
+		for _, ci := range im.IndexPartitionChildren(parentOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 			if ci == nil || visited[ci.OID] {
 				continue
 			}
@@ -10619,7 +10591,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Name)
 	if !ok {
 		// Not a heap table — check if it's an index.
-		if idx, isIdx := o.ctx.Catalog.LookupIndex(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); isIdx {
+		if idx, isIdx := o.lookupIndexWithSearch(s.Name); isIdx {
 			for _, act := range s.Actions {
 				if act.Kind == parser.AlterTableAlterColumnSet || act.Kind == parser.AlterTableAlterColumnReset {
 					verb := "SET"
@@ -10643,16 +10615,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				if act.Kind == parser.AlterIndexAttachPartition {
-					childName := parser.ObjectName{Name: act.ChildIndexName}
-					childIdx, ok2 := o.ctx.Catalog.LookupIndex(childName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					if ok2 {
-						childIdx.PartitionParentOID = idx.OID
-						if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-							im2.RegisterIndexPartitionChild(idx.OID, childIdx.OID)
-							if err := o.validatePartitionedIndex(im2, idx); err != nil {
-								return err
-							}
-						}
+					if err := o.attachPartitionIndex(idx, act.ChildIndex); err != nil {
+						return err
 					}
 				}
 				if act.Kind == parser.AlterIndexSetReloptions {
@@ -10953,6 +10917,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				NotEnforced:     act.FKNotEnforced,
 
 				InitiallyDeferred: act.InitiallyDeferred,
+			}
+			if err := checkReferencedIndex(o.ctx, fk); err != nil {
+				return err
 			}
 			// 23503 existing-row scan: unless NOT VALID, ADD FOREIGN KEY validates
 			// existing rows before registering (validateForeignKeyConstraint,
@@ -11476,89 +11443,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if parentIdx.Method != "btree" || childTbl.ForeignServerName != "" {
 					continue
 				}
-				// AttachPartitionEnsureIndexes (tablecmds.c): a child index
-				// matching the parent's (CompareIndexInfo — columns,
-				// uniqueness, expressions, predicate) that is not yet a
-				// partition of another index is ATTACHED to it
-				// (IndexSetParentIndex); otherwise a clone is built. goopg used
-				// to skip a match without linking it, and to ignore non-unique
-				// parent indexes entirely. M0149-0001h1a29.
-				var matched *catalog.Index
-				for _, childIdx := range o.ctx.Catalog.IndexesOnTable(childTbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					// AttachPartitionEnsureIndexes skips an invalid index
-					// ("If this index is invalid, can't use it") and builds
-					// a clone instead. M0148-0001c3a8a.
-					if childIdx.PartitionParentOID != 0 || childIdx.Invalid || !attachIndexMatches(parentIdx, childIdx) {
-						continue
-					}
-					matched = childIdx
-					break
-				}
-				if matched != nil {
-					matched.PartitionParentOID = parentIdx.OID
-					if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-						im2.RegisterIndexPartitionChild(parentIdx.OID, matched.OID)
-					}
-					continue
-				}
-				if !parentIdx.Primary && !parentIdx.Unique {
-					nameCols := indexNameColumnsPtr(parentIdx.Columns, parentIdx.ColExprs)
-					cloneName := parser.ObjectName{Schema: childTbl.Schema, Name: o.autoIndexNameWithIncludes(childTbl, nameCols, nil, "idx")}
-					var colExprs []parser.Expr
-					if len(parentIdx.ColExprs) > 0 {
-						colExprs = make([]parser.Expr, len(parentIdx.ColExprs))
-						for i, ep := range parentIdx.ColExprs {
-							if ep != nil {
-								colExprs[i] = *ep
-							}
-						}
-					}
-					if err := o.createBTreeIndex(act.Pos(), cloneName, childTbl, parentIdx.Columns, colExprs, false, false, false, nil, nil); err != nil {
-						return err
-					}
-					if clone, ok2 := o.ctx.Catalog.LookupIndex(cloneName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-						if parentIdx.HasPredicate {
-							clone.HasPredicate = parentIdx.HasPredicate
-							clone.Predicate = parentIdx.Predicate
-							clone.PredicateString = parentIdx.PredicateString
-						}
-						clone.PartitionParentOID = parentIdx.OID
-						if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-							im2.RegisterIndexPartitionChild(parentIdx.OID, clone.OID)
-						}
-						// AttachPartitionEnsureIndexes builds the clone with
-						// DefineIndex, which recurses into a partitioned
-						// partition's own partitions (attaching a matching
-						// index there or building one). M0148-0001c3a8a.
-						if childTbl.PartitionMethod != "" {
-							var pred optimizer.Expr
-							if clone.HasPredicate {
-								pred, _ = optimizer.ResolveIndexPredicateOf(clone, childTbl)
-							}
-							sub := &parser.CreateIndexStmt{Columns: parentIdx.Columns, ColExprs: colExprs,
-								HasPredicate: parentIdx.HasPredicate, Predicate: parentIdx.Predicate}
-							if err := o.createPartitionChildIndexes(sub, childTbl, clone, pred); err != nil {
-								return err
-							}
-						}
-					}
-					continue
-				}
-				childIdxName := parser.ObjectName{Schema: childTbl.Schema, Name: partitionCloneIndexName(childTbl.Name, parentIdx)}
-				// M0134-0005f: same forwarding as the PARTITION OF clone loop
-				// above — see btreeIndexProps' doc comment.
-				_ = o.createBTreeIndex(act.Pos(), childIdxName, childTbl, parentIdx.Columns, nil, parentIdx.Unique, parentIdx.Primary, parentIdx.NullsNotDistinct, parentIdx.ColDescending, parentIdx.ColNullsFirst, &btreeIndexProps{
-					Deferrable:        parentIdx.Deferrable,
-					InitiallyDeferred: parentIdx.InitiallyDeferred,
-					IsConstraint:      parentIdx.IsConstraint,
-				})
-				// M0134-0005g: wire PartitionParentOID/forward map — same
-				// idiom as the PARTITION OF clone loop above.
-				if newChildIdx, ok2 := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-					newChildIdx.PartitionParentOID = parentIdx.OID
-					if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-						im2.RegisterIndexPartitionChild(parentIdx.OID, newChildIdx.OID)
-					}
+				if err := o.ensurePartitionIndex(act.Pos(), childTbl, parentIdx); err != nil {
+					return err
 				}
 			}
 		case parser.AlterTableDetachPartition:
@@ -11735,6 +11621,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				wasDefault := isDefaultPartition(childTbl)
 				childTbl.PartitionParentOID = 0
 				childTbl.PartitionBounds = nil
+				if err := o.detachPartitionIndexes(childTbl); err != nil {
+					return err
+				}
 				if wasDefault {
 					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 						return err
@@ -11792,6 +11681,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				wasDefault := isDefaultPartition(childTbl)
 				childTbl.PartitionParentOID = 0
 				childTbl.PartitionBounds = nil
+				if err := o.detachPartitionIndexes(childTbl); err != nil {
+					return err
+				}
 				if wasDefault {
 					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 						return err
@@ -11811,23 +11703,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				im.ClearPartitionDetachPending(childTbl.OID)
 			}
 
-		case parser.AlterIndexAttachPartition:
-			// ALTER INDEX parent ATTACH PARTITION child — register index partition hierarchy.
-			// Both parent and child must already exist as index catalog entries. M0097-0023.
-			parentName := parser.ObjectName{Name: act.ConstraintName}
-			parentIdx, ok := o.ctx.Catalog.LookupIndex(parentName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				break
-			}
-			childName := parser.ObjectName{Name: act.ChildIndexName}
-			childIdx, ok := o.ctx.Catalog.LookupIndex(childName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				break
-			}
-			childIdx.PartitionParentOID = parentIdx.OID
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				im.RegisterIndexPartitionChild(parentIdx.OID, childIdx.OID)
-			}
 		case parser.AlterTableRenameTable:
 			newName := act.NewName
 			var defaults []sequenceDefault
@@ -14911,6 +14786,9 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 				// the old tbl.OID-keyed lookup was scoped to DefaultDBOid and
 				// silently no-opped for a table in any other database.
 				im.DropForeignKeyConstraint(tbl, act.ConstraintName)
+				if err := removeInternalTriggers(o.ctx, func(t *catalog.Trigger) bool { return t.ConstraintOID == fk.OID }); err != nil {
+					return err
+				}
 			}
 			// R126: drop the heap row too, or the FK comes BACK at the next
 			// restart — a resurrected constraint being strictly worse than a
@@ -15889,6 +15767,8 @@ type btreeIndexProps struct {
 	Deferrable        bool
 	InitiallyDeferred bool
 	IsConstraint      bool
+	// PartitionParentOID is the partitioned index this one is a partition of.
+	PartitionParentOID uint32
 	// Concurrent marks a CREATE INDEX CONCURRENTLY build. PG commits the
 	// catalog entry (indisready = indisvalid = false, empty storage) before
 	// it builds, so a build error leaves that INVALID index behind
@@ -16014,6 +15894,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		idx.Deferrable = xp.Deferrable
 		idx.InitiallyDeferred = xp.InitiallyDeferred
 		idx.IsConstraint = xp.IsConstraint
+		idx.PartitionParentOID = xp.PartitionParentOID
 		if xp.IsExclusion {
 			// M0134-0005af: must be set BEFORE bulkBuildBTreeFull below so
 			// collectBTreeEntries' checkDup duplicate scan can see it and pick
@@ -20376,6 +20257,7 @@ func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax sto
 	stampForeignTableRows(ctx, relOID, xmax)
 	// M0149-0122: and its row-level security policies.
 	stampPolicyRowsOfTable(ctx, dbOid, relOID, xmax)
+	stampTriggerRowsOfTable(ctx, dbOid, relOID, xmax)
 }
 
 // syncEnumTypeToCatalogHeap writes a single pg_type row for an enum type into
@@ -21067,6 +20949,9 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 				return fmt.Errorf("pg_policy %q: %w", tbl.Policies[i].Name, err)
 			}
 		}
+		if err := writeTriggerRows(ctx, tbl); err != nil {
+			return err
+		}
 	}
 
 	// B5 Slice C: a view / materialized view's defining SELECT now journals as a
@@ -21363,6 +21248,11 @@ func syncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
 	if err != nil {
 		return fmt.Errorf("pg_index: %w", err)
 	}
+	if idx.PartitionParentOID != 0 {
+		if err := writeInheritsRow(ctx, idx.OID, idx.PartitionParentOID, 1); err != nil {
+			return fmt.Errorf("pg_inherits for index: %w", err)
+		}
+	}
 	// AI-20260810-011258-003 blocker #8: index the pg_index row. PG's
 	// RelationGetIndexList discovers a relation's indexes ONLY through
 	// pg_index_indrelid_index (2678) and then resolves each row through the
@@ -21643,6 +21533,10 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err != nil {
 		return err
 	}
+	whenSQL := s.WhenSQL
+	if whenExpr != s.WhenExpr {
+		whenSQL = "" // with operators by name
+	}
 	trig := catalog.Trigger{
 		Name:               s.Name,
 		OID:                o.ctx.Catalog.AllocOID(),
@@ -21656,30 +21550,60 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		OldTransitionTable: s.OldTransitionTable,
 		NewTransitionTable: s.NewTransitionTable,
 		WhenExpr:           whenExpr,
+		WhenSQL:            whenSQL,
 		ForEachRow:         s.ForEachRow,
 		FuncName:           s.FuncName.Name,
 		FuncSchema:         s.FuncName.Schema,
 		Args:               append([]string(nil), s.FuncArgs...),
 	}
+	oid, fn, err := triggerFunction(o.ctx, s.FuncName)
+	if err != nil {
+		return err
+	}
+	trig.FuncOID = oid
+	if fn != nil {
+		if err := checkRoutineExecute(o.ctx, fn, s.FuncName.String()); err != nil {
+			return err
+		}
+		if !strings.EqualFold(fn.ReturnType.Name, "trigger") {
+			return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type trigger", s.FuncName.String())}
+		}
+		trig.FuncName, trig.FuncSchema = fn.Name, fn.Schema
+	}
+	if slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("trigger \"%s\" for relation \"%s\" already exists", s.Name, tbl.Name)}
+	}
+	for i, c := range trig.UpdateColumns {
+		if columnNumber(tbl, c) < 0 {
+			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", c, tbl.Name)}
+		}
+		if slices.Contains(trig.UpdateColumns[:i], c) {
+			return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", c)}
+		}
+	}
 	// A CONSTRAINT TRIGGER carries an implicit pg_constraint row (contype 't');
 	// allocate its OID so pg_trigger.tgconstraint is non-zero and
 	// pg_get_triggerdef recognises the trigger as a constraint trigger. DU-002
 	// slice 327.
-	if err := checkRoutineExecute(o.ctx, lookupTriggerRoutine(o.ctx, &trig), s.FuncName.String()); err != nil {
-		return err
-	}
 	if s.IsConstraint {
 		trig.ConstraintOID = o.ctx.Catalog.AllocOID()
 	}
-	// Remove any existing trigger with the same name on this table.
-	filtered := tbl.Triggers[:0]
-	for _, t := range tbl.Triggers {
-		if t.Name != s.Name {
-			filtered = append(filtered, t)
+	first := len(tbl.Triggers)+len(tbl.InternalTriggers) == 0
+	was := tbl.Triggers
+	recordCatalogUndo(o.ctx, func() { tbl.Triggers = was })
+	tbl.Triggers = append(slices.Clone(was), trig)
+	if !catalogHeapSyncAvailable(o.ctx) {
+		return nil
+	}
+	if first { // relhastriggers
+		if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
+			return err
 		}
 	}
-	tbl.Triggers = append(filtered, trig)
-	return nil
+	if err := o.ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	return writeTriggerRow(o.ctx, tbl, &tbl.Triggers[len(was)])
 }
 
 // enableDisableTrigger applies ALTER TABLE … ENABLE [ALWAYS | REPLICA] /
@@ -21695,12 +21619,15 @@ func (o *ddlOp) enableDisableTrigger(tbl *catalog.Table, s *parser.AlterTableStm
 		return nil
 	}
 	mode := s.TriggerFireMode[0]
+	was, wasInternal := tbl.Triggers, tbl.InternalTriggers
+	recordCatalogUndo(o.ctx, func() { tbl.Triggers, tbl.InternalTriggers = was, wasInternal })
+	tbl.Triggers, tbl.InternalTriggers = slices.Clone(was), slices.Clone(wasInternal)
 	switch s.TriggerTargetKind {
 	case "name":
 		for i := range tbl.Triggers {
 			if tbl.Triggers[i].Name == s.TriggerName {
 				tbl.Triggers[i].Enabled = mode
-				return nil
+				return replaceTriggerRows(o.ctx, tbl)
 			}
 		}
 		return &ExecError{Code: "42704",
@@ -21711,7 +21638,13 @@ func (o *ddlOp) enableDisableTrigger(tbl *catalog.Table, s *parser.AlterTableStm
 		}
 	}
 	if s.TriggerTargetKind != "all" {
-		return nil
+		return replaceTriggerRows(o.ctx, tbl)
+	}
+	for i := range tbl.InternalTriggers {
+		tbl.InternalTriggers[i].Enabled = mode
+	}
+	if err := replaceTriggerRows(o.ctx, tbl); err != nil {
+		return err
 	}
 	for i := range tbl.ForeignKeys {
 		if !tbl.ForeignKeys[i].NotEnforced {
@@ -21910,9 +21843,7 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 	// Check schema-qualified table name for non-existent schema first.
 	if sc := s.Table.Schema; sc != "" {
-		switch sc {
-		case "public", "pg_catalog", "information_schema", "pg_toast":
-		default:
+		if !o.ctx.Catalog.SchemaExists(sc, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", sc))
 				return nil
@@ -21928,17 +21859,7 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 		}
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	filtered := tbl.Triggers[:0]
-	found := false
-	for _, t := range tbl.Triggers {
-		if t.Name == s.Name {
-			found = true
-			continue
-		}
-		filtered = append(filtered, t)
-	}
-	tbl.Triggers = filtered
-	if !found {
+	if !slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("trigger %q for relation %q does not exist, skipping", s.Name, s.Table.Name))
 			return nil
@@ -21946,7 +21867,7 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("trigger %q for table %q does not exist", s.Name, s.Table.Name)}
 	}
-	return nil
+	return removeTriggers(o.ctx, tbl, func(t *catalog.Trigger) bool { return !t.Internal && t.Name == s.Name })
 }
 
 // execDropRule handles DROP RULE: the rule exists when its `name@table` key is
@@ -22915,6 +22836,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 							// rebuilt Drop(name, r.ArgTypes, ...) stub would hit (no ArgModes
 							// carried through that call) — see funcArgModes/LookupWithArgModes.
 							if rs.DropRoutine(r) == nil {
+								if err := o.walLogDropRoutine(r.OID); err != nil {
+									return err
+								}
 								funcStats.dropFunction(r.OID)
 								noteFunctionStatsDrop(o.ctx, r.OID)
 							}
@@ -29195,6 +29119,9 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
+	if err := dropTriggersOnColumn(o.ctx, tbl, dropIdx, act.Behavior == parser.DropCascade); err != nil {
+		return err
+	}
 	return o.removeColumn(tbl, dropIdx)
 }
 
@@ -29419,6 +29346,9 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	}
 	for _, t := range targets {
 		if err := checkGeneratedFrom(t, act.ColumnName); err != nil {
+			return err
+		}
+		if err := checkTriggersOnColumn(o.ctx, t, act.ColumnName); err != nil {
 			return err
 		}
 	}
@@ -29768,6 +29698,20 @@ func (o *ddlOp) lookupTableWithSearch(name parser.ObjectName) (*catalog.Table, b
 		}
 	}
 	return tbl, ok
+}
+
+// lookupIndexWithSearch is lookupTableWithSearch for an index.
+func (o *ddlOp) lookupIndexWithSearch(name parser.ObjectName) (*catalog.Index, bool) {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if name.Schema != "" {
+		return o.ctx.Catalog.LookupIndex(name, dbOid)
+	}
+	for _, sc := range lockTableSearchSchemas(o.ctx) {
+		if idx, ok := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid); ok {
+			return idx, true
+		}
+	}
+	return nil, false
 }
 
 func lockTableSearchSchemas(ctx *Context) []string {
@@ -30130,33 +30074,6 @@ func ApplySchemaDefaultACL(im *catalog.InMemory, schemaName string, dbOid uint32
 	im.ApplyDefaultACL(oid, owner, 0, catalog.DefaultACLObjTypeNamespace)
 }
 
-// attachIndexMatches is CompareIndexInfo's test for ATTACH PARTITION: same
-// key columns (and expression texts), same uniqueness / primary-ness and the
-// same predicate. M0149-0001h1a29.
-func attachIndexMatches(parent, child *catalog.Index) bool {
-	if child.Method != parent.Method || child.Unique != parent.Unique || child.Primary != parent.Primary ||
-		len(child.Columns) != len(parent.Columns) || child.HasPredicate != parent.HasPredicate ||
-		child.PredicateString != parent.PredicateString {
-		return false
-	}
-	for k := range child.Columns {
-		if !strings.EqualFold(child.Columns[k], parent.Columns[k]) {
-			return false
-		}
-		var ce, pe string
-		if k < len(child.ColExprStrings) {
-			ce = child.ColExprStrings[k]
-		}
-		if k < len(parent.ColExprStrings) {
-			pe = parent.ColExprStrings[k]
-		}
-		if ce != pe {
-			return false
-		}
-	}
-	return true
-}
-
 // partitionCloneIndexName is the name DefineIndex gives the index it clones
 // onto a partition for a parent primary key / unique index:
 // ChooseIndexName → ChooseRelationName(child, ChooseIndexNameAddition(cols),
@@ -30233,7 +30150,7 @@ func (o *ddlOp) validatePartitionedIndex(im *catalog.InMemory, idx *catalog.Inde
 	for idx != nil && idx.Invalid && idx.Table != nil {
 		parts := im.PartitionChildren(idx.Table.OID, catalog.NamespaceDBOid(idx.Table.DBOid))
 		valid := 0
-		for _, child := range im.IndexPartitionChildren(idx.OID) {
+		for _, child := range im.IndexPartitionChildren(idx.OID, catalog.NamespaceDBOid(idx.Table.DBOid)) {
 			if child != nil && !child.Invalid {
 				valid++
 			}
@@ -30250,7 +30167,7 @@ func (o *ddlOp) validatePartitionedIndex(im *catalog.InMemory, idx *catalog.Inde
 		if idx.PartitionParentOID == 0 {
 			return nil
 		}
-		parent, ok := im.LookupIndexByOID(idx.PartitionParentOID)
+		parent, ok := im.LookupIndexByOID(idx.PartitionParentOID, catalog.NamespaceDBOid(idx.Table.DBOid))
 		if !ok {
 			return nil
 		}

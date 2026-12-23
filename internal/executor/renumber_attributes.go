@@ -32,7 +32,7 @@ var renumberedCatalogs = map[string]string{
 	"pg_statistic_ext.stxkeys":       "rows of the statistics objects",
 	"pg_statistic_ext.stxexprs":      "renumberStoredExprs, if it is a node tree",
 	"pg_statistic_ext_data":          "deleted, ANALYZE builds them",
-	"pg_trigger.tgattr":              "no rows yet, computed from the column names",
+	"pg_trigger.tgattr":              "written from the table, by column name",
 }
 
 // renumberAttributes follows a column out of tbl. PostgreSQL leaves the number

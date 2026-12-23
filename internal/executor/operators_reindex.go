@@ -610,6 +610,12 @@ func stampIndexRowsForIndexOID(ctx *Context, dbOid, oid uint32, xmax storage.Tra
 		row, err := catalog.DecodePGIndexPhysicalRow(data, nil)
 		return err == nil && row.IndexRelid == oid
 	})
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		for _, old := range im.SupersededIndexes(oid) {
+			deleteCatalogRowsForOID(ctx, dbOid, old, xmax)
+			stampIndexRowsForIndexOID(ctx, dbOid, old, xmax)
+		}
+	}
 }
 
 // stampConstraintRowsForOID deletes the pg_constraint heap row whose oid is

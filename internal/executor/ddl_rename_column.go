@@ -121,6 +121,7 @@ func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) erro
 	renamePartitionKeyColumn(tbl, old, newName)
 	renameSequenceOwnerColumn(o.ctx, tbl, old, newName)
 	renameInConstraints(o.ctx, tbl, old, newName)
+	renameInTriggers(o.ctx, tbl, old, newName)
 	exprIndexes := renameInIndexes(o.ctx, tbl, old, newName)
 	statistics := renameInStatistics(o.ctx, tbl, old, newName)
 	if isIM {

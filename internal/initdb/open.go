@@ -2344,6 +2344,22 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_constraint EXCLUDE reload: %w", err)
 	}
 
+	// After the constraints: they decide which index belongs to which.
+	if cat != nil {
+		if err := forEachCatalogDB(cat, func(heapDBOid uint32) error {
+			if names := executor.LinkPartitionedIndexes(cat, catalog.NamespaceDBOid(heapDBOid)); len(names) > 0 {
+				slog.Warn("indexes of partitioned tables are invalid because an earlier version of the server did not create them on all partitions; look for duplicate keys and attach an index for each partition named",
+					"indexes", strings.Join(names, "; "))
+			}
+			return nil
+		}); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, err
+		}
+	}
+
 	// B5 Slice C: view / materialized-view query persistence from the pg_rewrite
 	// HEAP _RETURN rules (base/<dbOid>/2618) written by writeViewRewriteRow,
 	// replacing the retired RecordKindCreateMatView(102)/RecordKindCreateView(103)
@@ -2993,6 +3009,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_proc reload: %w", err)
+	}
+	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadTriggersFromHeap(mgr, cat, clog, heapDBOid, false) }); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_trigger reload: %w", err)
 	}
 
 	// B2.2 slice 2: aggregates reload from their prokind='a' pg_proc rows
@@ -4809,7 +4831,7 @@ func loadUserIndexesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 // namespace the owning table is resolved in and the recovered index is
 // registered into. They differ only on the main pass — see its call site.
 func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid, nsDBOid uint32) error {
-	// --- Pass 1: collect index rows from pg_class (relkind='i') ---
+	// --- Pass 1: collect index rows from pg_class ---
 	classRel := storage.RelFileNode{
 		DBOid:  heapDBOid,
 		RelOid: catalog.RelationRelationId,
@@ -4829,6 +4851,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		relOptions string
 		tablespace uint32
 		filenode   uint32 // pg_class.relfilenode (M0095-0004n2b)
+		method     string
 	}
 	var indexRows []indexClassRow
 
@@ -4857,7 +4880,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				continue
 			}
 			// M0146-0039: an index on a leftover TEMP table goes with it.
-			if row.RelKind == "i" && row.RelPersistence != "t" && row.OID >= catalog.FirstUserOID {
+			if (row.RelKind == "i" || row.RelKind == "I") && row.RelPersistence != "t" && row.OID >= catalog.FirstUserOID {
 				// reloptions (attnum 33) is a varlena column past the fixed-offset
 				// prefix DecodePGClassPhysicalRow decodes, same gap
 				// loadUserTablesFromHeap works around for tables/views — re-decode
@@ -4875,7 +4898,13 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 						relOptions = decoded[reloptionsOrdinal].StringValue()
 					}
 				}
-				indexRows = append(indexRows, indexClassRow{oid: row.OID, name: row.RelName, nsp: row.RelNamespace, relOptions: relOptions, tablespace: row.RelTablespace, filenode: row.RelFileNode})
+				// goopg has no data in indexes of these methods; as a btree the
+				// planner would read them. (Its hash indexes are btrees.)
+				method := "btree"
+				if m, ok := catalog.AccessMethodNameByOID(row.RelAm); ok && m != "hash" && m != "heap" {
+					method = m
+				}
+				indexRows = append(indexRows, indexClassRow{method: method, oid: row.OID, name: row.RelName, nsp: row.RelNamespace, relOptions: relOptions, tablespace: row.RelTablespace, filenode: row.RelFileNode})
 			}
 		}
 	}
@@ -4960,6 +4989,34 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		}
 	}
 
+	// An earlier version did not load the indexes of partitioned tables, so
+	// that one could be created again. Of two with one name the newer counts.
+	type indexName struct {
+		nsp  uint32
+		name string
+	}
+	newest := map[indexName]uint32{}
+	usable := func(ir indexClassRow) bool {
+		row, ok := byIndexRelid[ir.oid]
+		if ok {
+			_, ok = cat.LookupTableByOID(row.indRelid, nsDBOid)
+		}
+		return ok
+	}
+	for _, ir := range indexRows {
+		if n := (indexName{ir.nsp, ir.name}); usable(ir) {
+			newest[n] = max(newest[n], ir.oid)
+		}
+	}
+	indexRows = slices.DeleteFunc(indexRows, func(ir indexClassRow) bool {
+		newer := newest[indexName{ir.nsp, ir.name}]
+		if !usable(ir) || ir.oid == newer {
+			return false
+		}
+		cat.SupersedeIndex(newer, ir.oid)
+		return true
+	})
+
 	// --- Pass 3: for each index row, resolve column names and register ---
 	emptied := map[*catalog.Table]bool{}
 	var misplaced []indexClassRow
@@ -5033,10 +5090,8 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// renderer and buildUserPGIndexRow's write side share (M0122-0006
 		// follow-up 3 — previously always nil here, so a checkpointed
 		// restart silently reverted every index's opclass/collation to the
-		// column type's plain default). btreeMethodOID is fixed since this
-		// driver only ever recovers "btree" indexes (see the
-		// RegisterIndexDuringRecovery call below).
-		btreeMethodOID := catalog.AccessMethodOIDByName("btree")
+		// column type's plain default).
+		methodOID := catalog.AccessMethodOIDByName(ir.method)
 		colOpClasses := make([]string, 0, nKeyAtts)
 		colCollations := make([]string, 0, nKeyAtts)
 		// indkey 0 marks an expression key whose expression is the next
@@ -5107,11 +5162,11 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			}
 			// ALTER COLUMN TYPE of an earlier version left the old type's
 			// class in the row, and all indexes of the table empty.
-			if exprKey == nil && !catalog.OpclassAcceptsType(classOID, col.Type.Name) {
+			if exprKey == nil && ir.method == "btree" && !catalog.OpclassAcceptsType(classOID, col.Type.Name) {
 				emptied[tbl] = true
 				classOID = 0
 			}
-			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, btreeMethodOID))
+			colOpClasses = append(colOpClasses, cat.ResolveIndexColumnOpclassName(classOID, col.Type.Name, methodOID))
 			// M0130-S11.6: indcollation is no longer "nonzero iff explicit
 			// COLLATE" — it now carries the key column's own collation for
 			// every collatable key, because a real PG 18.3 cannot compare an
@@ -5131,7 +5186,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			} else if own := executor.IndexKeyColumnCollationOID(cat, tbl, col.Name); collOID != 0 && own == 0 {
 				// Written by an earlier version for a serial column. It
 				// searched the index with a text comparison after a restart.
-				if n := len(misplaced); n == 0 || misplaced[n-1].oid != ir.oid {
+				if n := len(misplaced); ir.method == "btree" && (n == 0 || misplaced[n-1].oid != ir.oid) {
 					misplaced = append(misplaced, ir)
 				}
 			} else if collOID != own && collOID != 0 {
@@ -5173,7 +5228,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// Fillfactor/DeduplicateItems are restored via the separate
 		// ApplyIndexReloptions call just below (reads pg_class.reloptions
 		// text), not through this call.
-		cat.RegisterIndexDuringRecoveryForDB(nsDBOid, schema, ir.name, pgIdx.indRelid, colNames, pgIdx.isUnique, "btree", pgIdx.isPrimary, ir.oid, colDescending, colNullsFirst, pgIdx.hasPred, pgIdx.predText, includeColNames, colOpClasses, colCollations, 0, nil, pgIdx.nullsNotDistinct, ir.tablespace)
+		cat.RegisterIndexDuringRecoveryForDB(nsDBOid, schema, ir.name, pgIdx.indRelid, colNames, pgIdx.isUnique, ir.method, pgIdx.isPrimary, ir.oid, colDescending, colNullsFirst, pgIdx.hasPred, pgIdx.predText, includeColNames, colOpClasses, colCollations, 0, nil, pgIdx.nullsNotDistinct, ir.tablespace)
 		if !pgIdx.isValid || !pgIdx.isReady {
 			// indisvalid / indisready survive the restart (M0148-0001c3a8a).
 			if idx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
