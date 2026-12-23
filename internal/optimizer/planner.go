@@ -184,6 +184,23 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		st.depth++
 		defer func() { st.depth-- }()
 	}
+	node, size, err := planPruned(stmt, cat, plannerSet)
+	if err != nil {
+		return node, size, err
+	}
+	if st.depth == 1 {
+		node = placeTargets(node, cat, plannerSet.FirstRows)
+	}
+	if outermost {
+		if err := stampPermissions(node, perms); err != nil {
+			return nil, 0, err
+		}
+	}
+	return node, size, nil
+}
+
+func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
+	st := planStateOf(cat)
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
 	// (parallel.go). A bare SELECT is the one shape the post-pass has ever
 	// parallelised; every other top-level statement — DML, DDL, utility — is
@@ -235,6 +252,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// M0148-0001k: a restriction on an inheritance / partition appendrel
 	// filters at every member scan, as set_append_rel_size gives each
 	// child rel its own translated copy (appendrel_pushdown.go).
+	node = prunePlan(node, cat)
 	pushAppendRelRestrictions(node)
 	if st.foreignLeaves {
 		// Before the passes that rewrite expressions, so that the wrappers'
@@ -264,6 +282,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// bind that correlation to a PARAM_EXEC slot.
 	node = rewriteExistsToAny(node)
 	node = lowerSubPlanParams(node, &mustPlanState(cat).params)
+	attachPartitionPruning(node, cat)
 	// B-01c APPLYING half, slice (b): narrow the upper sites whose stamped
 	// input target the key-preservation gate passes (upper_narrow_apply.go).
 	//
@@ -331,15 +350,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if sel, ok := stmt.(*parser.SelectStmt); ok {
 		stampTargetOrigins(sel, node, cat)
 	}
-	if st.depth == 1 {
-		node = placeTargets(node, cat, plannerSet.FirstRows)
-	}
-	if outermost {
-		if err := stampPermissions(node, perms); err != nil {
-			return nil, 0, err
-		}
-	}
-	return node, int(scope.next - 1), nil
+	return node, int(scope.next-1) - st.prune.dropped + st.prune.excluded, nil
 }
 
 func planStmt(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
@@ -2176,6 +2187,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// M0146-0028: no parent WHERE (or a fully stripped one) — the
 			// pulled bodies' quals are the whole Filter.
 			node = &Filter{pos: s.Pos(), Child: node, Predicate: combineAnd(pulledQuals)}
+		}
+		if f, ok := node.(*Filter); ok && scopeExcluded(f.Child, f.Predicate, appendrelOtherMember, cat, ctx.settings.ConstraintExclusion) {
+			node, whereQual = dummyRelResult(f.Child), nil
 		}
 		// M0127-P5.9-b's `root->tuple_fraction` assignment lived HERE,
 		// inside the WHERE arm, until C-17 (P4-08) moved it to the
@@ -5642,7 +5656,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// concurrently detach-pending at or before this statement's
 			// snapshot epoch (snapshot-relative partition visibility).
 			// Design 0118-0059 (M0118-0008).
-			leaves := collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))
+			leaves, partitioned := planStateOf(cat).expanded(tbl, &rv, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat)))
 			// M0148-0001c3a5 (a): one leaf in the parent's column order. PG's
 			// appendrel of one child plans the child as the rel's only member
 			// and drops the single-child Append (setrefs), so EXPLAIN shows the
@@ -5695,7 +5709,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				// `<parent>_N` (`Seq Scan on pp1 pp_1`) once the Append has
 				// claimed the bare name (M0148-0001k).
 				memberAlias := rv.Alias
-				if memberAlias == "" && len(leaves) > 1 {
+				if memberAlias == "" {
 					memberAlias = strings.ToLower(tbl.Name)
 				}
 				// expand_partitioned_rtentry gives an intermediate
@@ -5764,8 +5778,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if top.AppendRelName == "" {
 						top.AppendRelName = strings.ToLower(tbl.Name)
 					}
-					top.partScheme = newPartScheme(describePartitions(cat, tbl), tbl, leaves)
+					top.partScheme = newPartScheme(describePartitions(cat, tbl), tbl, leaves, partitioned.allOf(leaves))
 					top.subpartRTIDs = subpartRTIDs
+					top.partitioned = partitioned
 				}
 				if root != nil {
 					b.tableOidColIdx = len(b.table.Columns)
@@ -5786,6 +5801,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		allDesc := im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 
 		if len(allDesc) > 0 {
+			members, inherited := planStateOf(cat).expanded(tbl, &rv, append([]*catalog.Table{tbl}, allDesc...))
 			// The Append is the parent RTE (apprelids) and every member —
 			// the parent's own scan included — is an expanded child RTE
 			// aliased with the parent's refname, so EXPLAIN prints
@@ -5796,47 +5812,68 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			if memberAlias == "" {
 				memberAlias = strings.ToLower(tbl.Name)
 			}
-			parentScan := &SeqScan{pos: rv.Pos(), Table: tbl, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: scope.Alloc(),
-				EstRelRows: stage1RelSizeRows(cat, tbl), SmallDim: smallDimensionTag(cat, tbl), UniqueKeys: uniqueKeyColumnSets(cat, tbl)}
-			// Add tableoid column to parent scan so per-row OID is available. M0097-0093.
-			parentNode, err := memberLeaf(cat, parentScan, rv, scope)
-			if err != nil {
-				return nil, rangeBinding{}, err
-			}
-			parentWrapped := wrapWithTableoid(parentNode, tbl.OID, sourceIdx, rv.Pos())
-			var root Node = parentWrapped
-			for _, child := range allDesc {
+			single := len(members) == 1
+			var root Node
+			for _, m := range members {
 				// Use the child's own physical schema for the SeqScan so that
 				// physical column indices are correct for the child's row layout.
-				childScanSchema := tableSchemaWithSource(child, sourceIdx)
-				// SkipIfVanished: this child was identified before locking it; if a
-				// concurrent DROP of the child commits while the scan waits on its
-				// lock, skip the now-gone child instead of erroring. M0118-0008
-				// (alter-table-4 perm 3). InheritParentOID drives the post-lock
-				// type re-validation against the parent (alter-table-4 perm 4).
-				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID.
-				childScan := &SeqScan{pos: rv.Pos(), Table: child, Alias: memberAlias, schema: childScanSchema, SkipIfVanished: true, InheritParentOID: tbl.OID, TableSample: tsSpec, RTID: scope.Alloc(),
-					EstRelRows: stage1RelSizeRows(cat, child), SmallDim: smallDimensionTag(cat, child), UniqueKeys: uniqueKeyColumnSets(cat, child)}
-				childNode, err := memberLeaf(cat, childScan, rv, scope)
+				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID; a
+				// table that is left alone has no Append above it to take rtid.
+				memberRTID := rtid
+				if !single {
+					memberRTID = scope.Alloc()
+				}
+				memberScan := &SeqScan{pos: rv.Pos(), Table: m, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: memberRTID,
+					EstRelRows: stage1RelSizeRows(cat, m), SmallDim: smallDimensionTag(cat, m), UniqueKeys: uniqueKeyColumnSets(cat, m)}
+				if m != tbl {
+					// SkipIfVanished: this child was identified before locking it; if a
+					// concurrent DROP of the child commits while the scan waits on its
+					// lock, skip the now-gone child instead of erroring. M0118-0008
+					// (alter-table-4 perm 3). InheritParentOID drives the post-lock
+					// type re-validation against the parent (alter-table-4 perm 4).
+					memberScan.schema, memberScan.SkipIfVanished, memberScan.InheritParentOID = tableSchemaWithSource(m, sourceIdx), true, tbl.OID
+				}
+				if single && (m == tbl || len(m.Columns) == len(tbl.Columns) && columnsInSameOrder(m.Columns, tbl.Columns)) {
+					// As for a partitioned table above: a search leaf like any table.
+					n, err := tableLeaf(cat, memberScan)
+					if err != nil {
+						return nil, rangeBinding{}, err
+					}
+					if m != tbl {
+						b.singleLeafOID = m.OID
+					}
+					if fs, ok := n.(*ForeignScan); ok && scope.foreignCtidWants(memberAlias, m.Name) {
+						fs.addCtidColumn(sourceIdx)
+						b.ctidColIdx = len(tbl.Columns)
+					}
+					if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
+						n = addTableoidColumn(n, &b, sourceIdx, rv.Pos())
+					}
+					ctx.schema = n.Output()
+					return n, b, nil
+				}
+				n, err := memberLeaf(cat, memberScan, rv, scope)
 				if err != nil {
 					return nil, rangeBinding{}, err
 				}
-				// If the child has a different column order than the parent,
-				// wrap the scan in a remap Project that emits columns in parent
-				// schema order (matching the UNION ALL left side).
-				childNode = buildInheritanceRemapProject(rv.Pos(), childNode, tbl, child, sourceIdx)
-				// Wrap with tableoid so each row carries the correct leaf OID.
-				childNode = wrapWithTableoid(childNode, child.OID, sourceIdx, rv.Pos())
-				root = &SetOp{
-					pos:   rv.Pos(),
-					Left:  root,
-					Right: childNode,
-					All:   true,
+				if m != tbl {
+					// If the child has a different column order than the parent,
+					// wrap the scan in a remap Project that emits columns in parent
+					// schema order (matching the UNION ALL left side).
+					n = buildInheritanceRemapProject(rv.Pos(), n, tbl, m, sourceIdx)
 				}
+				// Wrap with tableoid so each row carries the correct leaf OID.
+				n = wrapWithTableoid(n, m.OID, sourceIdx, rv.Pos())
+				if root == nil {
+					root = n
+					continue
+				}
+				root = &SetOp{pos: rv.Pos(), Left: root, Right: n, All: true}
 			}
 			if top, ok := root.(*SetOp); ok {
 				top.RTID = rtid
 				top.AppendRelName = memberAlias
+				top.partitioned = inherited
 			}
 			b.tableOidColIdx = len(b.table.Columns)
 			ctx.schema = root.Output()
