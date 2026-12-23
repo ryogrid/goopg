@@ -416,6 +416,9 @@ type Server struct {
 	// timer (tablesync_retry.go); a newer refresh replaces it.
 	tableSyncRetryMu sync.Mutex
 	tableSyncRetry   map[uint32]*time.Timer
+	// tableSyncs holds {subscription, relation} of the table copies that run
+	// or wait for their lock.
+	tableSyncs sync.Map
 
 	listener net.Listener
 	ready    chan struct{} // closed once listener is bound
@@ -610,6 +613,7 @@ func New(cfg Config) *Server {
 			},
 			Subscribers: cfg.WalSubscribers,
 			NextPID:     func() uint32 { return s.nextPID.Add(1) },
+			OpenProc:    s.openApplyProc,
 			// Two-phase apply (M0149-0068b).
 			PersistSubscription: s.persistSubscriptionRow,
 			ApplyPrepared:       applyPreparedHooks{s: s},
@@ -687,9 +691,7 @@ func New(cfg Config) *Server {
 			IsStandby:      func() bool { return s.cfg.IsStandby != nil && s.cfg.IsStandby() },
 		}, s.writeQueryError),
 	)
-	for _, rp := range cfg.RecoveredPrepared {
-		s.preparedXacts.putRecovered(rp)
-	}
+	s.AddRecoveredPrepared(cfg.RecoveredPrepared)
 	s.walsndHardCtx, s.walsndHardCancel = context.WithCancel(context.Background())
 	return s
 }

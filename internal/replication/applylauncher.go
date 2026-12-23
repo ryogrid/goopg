@@ -64,6 +64,9 @@ type ApplyLauncherConfig struct {
 	// Workers are registered only when both are set. M0149-0081a.
 	Subscribers *xlog.Subscribers
 	NextPID     func() uint32
+	// OpenProc gives a worker its lock identity and its pg_stat_activity row.
+	// nil: it takes no relation locks (tests without a server).
+	OpenProc func(sub catalog.Subscription, typ xlog.SubscriberWorkerType, pid uint32) *executor.ApplyProc
 
 	// User overrides the role used when the launcher dials the
 	// publisher. Empty falls back to "postgres" so the loopback /
@@ -479,6 +482,7 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	// subscriber's GUCs. M0149-0063c.
 	apply.SetStreamingParallel(sub.StreamingMode() == "parallel")
 	apply.SetSettingFunc(cfg.Setting)
+	apply.SetContext(ctx)
 
 	slotName := sub.SlotName
 	if slotName == "" {
@@ -540,11 +544,20 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 		openStat = func() (*xlog.Subscriber, func()) {
 			h, done := cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerApply, 0, 0)
 			leaderPID = h.PID()
-			return h, done
+			proc, closeProc := cfg.openProc(sub, xlog.SubscriberWorkerApply, h)
+			apply.SetProc(proc)
+			detach := proc.Attach()
+			return h, func() {
+				detach()
+				apply.SetProc(nil)
+				closeProc()
+				done()
+			}
 		}
-		apply.SetParallelWorkerHook(func() func() {
-			_, done := cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerParallelApply, 0, leaderPID)
-			return done
+		apply.SetParallelWorkerHook(func() (*executor.ApplyProc, func()) {
+			h, done := cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerParallelApply, 0, leaderPID)
+			proc, closeProc := cfg.openProc(sub, xlog.SubscriberWorkerParallelApply, h)
+			return proc, func() { closeProc(); done() }
 		})
 	}
 
@@ -586,12 +599,25 @@ func (cfg *ApplyLauncherConfig) OpenWorkerStat(subOID uint32, typ xlog.Subscribe
 	return h, func() { cfg.Subscribers.Unregister(h) }
 }
 
+// openProc opens the proc of the worker registered as h, and returns the
+// function that closes it.
+func (cfg *ApplyLauncherConfig) openProc(sub catalog.Subscription, typ xlog.SubscriberWorkerType, h *xlog.Subscriber) (*executor.ApplyProc, func()) {
+	if cfg.OpenProc == nil || h == nil {
+		return nil, func() {}
+	}
+	p := cfg.OpenProc(sub, typ, h.PID())
+	p.Open()
+	return p, p.Close
+}
+
 // OpenTableSyncStat registers a table sync worker of the subscription. As in
 // PG, it has no leader_pid, and the copy records no message statistics.
-// M0149-0081a.
-func (l *ApplyLauncher) OpenTableSyncStat(subOID, relOID uint32) *StatPair {
-	_, done := l.cfg.OpenWorkerStat(subOID, xlog.SubscriberWorkerTablesync, relOID, 0)
-	return &StatPair{Close: func() error { done(); return nil }}
+// M0149-0081a. The proc, which the pair closes, can be nil.
+func (l *ApplyLauncher) OpenTableSyncStat(sub catalog.Subscription, relOID uint32) (*executor.ApplyProc, *StatPair) {
+	h, done := l.cfg.OpenWorkerStat(sub.OID, xlog.SubscriberWorkerTablesync, relOID, 0)
+	proc, closeProc := l.cfg.openProc(sub, xlog.SubscriberWorkerTablesync, h)
+	detach := proc.Attach()
+	return proc, &StatPair{Close: func() error { detach(); closeProc(); done(); return nil }}
 }
 
 // applyWorkerCatalog seeds a catalog.SearchPathCatalog bound to subDBOid

@@ -146,6 +146,8 @@ func wfgReaches(from, to storage.TransactionID) bool {
 		seen[cur] = true
 		if next, ok := waitForGraph[cur]; ok {
 			todo = append(todo, next)
+		} else if blockers, ok := relLockWaits[cur]; ok {
+			todo = append(todo, blockers()...)
 		} else if resolve, ok := tupleLockWaits[cur]; ok {
 			todo = append(todo, resolve()...)
 		} else if resolve, ok := wfgPseudo[cur]; ok {
@@ -316,6 +318,7 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 		return false, nil
 	}
 	if ctx.Tx.XID != storage.InvalidTransactionID {
+		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, blockingXID) {
 			// We are the deadlock victim. Flag the statement so the wire
 			// dispatch layer aborts this transaction's XID in place on the
@@ -3523,11 +3526,12 @@ func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 	if err := checkForeignDroppedColumn(leaf); err != nil {
 		return err
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
+	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok || named == nil || leaf == nil || leaf.PartitionParentOID == 0 {
 		return nil
 	}
-	cur, found := im.LookupTableByOID(leaf.PartitionParentOID)
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	cur, found := im.LookupTableByOID(leaf.PartitionParentOID, dbOid)
 	for guard := 0; found && cur != nil && cur.OID != named.OID && guard < 8; guard++ {
 		if err := ctx.acquireWriteLockTxn(ctx.Catalog.RelFileNode(cur)); err != nil {
 			return err
@@ -3535,7 +3539,7 @@ func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 		if cur.PartitionParentOID == 0 {
 			break
 		}
-		cur, found = im.LookupTableByOID(cur.PartitionParentOID)
+		cur, found = im.LookupTableByOID(cur.PartitionParentOID, dbOid)
 	}
 	return nil
 }

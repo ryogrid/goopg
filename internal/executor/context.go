@@ -1692,6 +1692,7 @@ func (c *Context) acquireTupleLock(rel storage.RelFileNode, ptr storage.ItemPoin
 			}
 			return out
 		}
+		defer c.noteLockWaiter(xid)()
 		if registerTupleLockWait(xid, blockers) {
 			return errDeadlock()
 		}
@@ -1902,7 +1903,7 @@ func (c *Context) acquireRelLockTxn(rel storage.RelFileNode, mode lmgr.Mode, now
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	err := tableLockMgr.AcquireWithTimeout(lockCtx, c.TxnLockBackendID, tag, mode, c.deadlockTimeout())
+	err := c.waitRelLock(lockCtx, c.TxnLockBackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}
@@ -2019,7 +2020,7 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 	// concurrent DML write must register one — whereas a bare LOCK TABLE on the
 	// parent must not (it never touches the toast rel). M0118-0008
 	// (reindex-concurrently-toast, design 0118-0088).
-	if im, ok := c.Catalog.(*catalog.InMemory); ok {
+	if im, ok := underlyingInMemory(c.Catalog); ok {
 		if toastRel, has := im.ToastRelFileNode(rel); has {
 			if err := c.acquireRelLockMaybeTransient(toastRel, lmgr.RowExclusiveLock); err != nil {
 				return err
@@ -2134,7 +2135,7 @@ func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
-	err := tableLockMgr.AcquireWithTimeout(lockCtx, c.BackendID, tag, mode, c.deadlockTimeout())
+	err := c.waitRelLock(lockCtx, c.BackendID, tag, mode)
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
 	}

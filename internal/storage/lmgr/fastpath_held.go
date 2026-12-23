@@ -136,6 +136,26 @@ func (lm *LockManager) noteExclusiveLocked(mask Mask) {
 	}
 }
 
+// GrantRecovered gives b the lock without a look at conflicts: a prepared
+// transaction had it before the restart (lock_twophase_recover).
+func (lm *LockManager) GrantRecovered(b BackendID, t LockTag, m Mode) {
+	if m <= NoLock || m > maxMode {
+		return
+	}
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+	st := lm.states[t]
+	if st == nil {
+		st = &lockState{holders: make(map[BackendID]Mask)}
+		lm.states[t] = st
+	}
+	defer lm.beginStrongLocked(t, st, m)()
+	st.holders[b] |= bit(m)
+	st.granted |= bit(m)
+	lm.noteExclusiveLocked(bit(m))
+	lm.syncStrongLocked(t, st)
+}
+
 // MoveToTable puts the held locks into the lock table, where they stay when
 // the slots go to another lock owner: PREPARE TRANSACTION
 // (FastPathGetRelationLockEntry in AtPrepare_Locks).

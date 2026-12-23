@@ -19,6 +19,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // TestApplyWorkerAppliesStreamedTransactions pins M0149-0063b against PG
@@ -411,7 +412,7 @@ func (f *fakePreparedHooks) PreparedExists(gid string) bool {
 	_, ok := f.prepared[gid]
 	return ok
 }
-func (f *fakePreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32) error {
+func (f *fakePreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32, _ lmgr.BackendID) error {
 	f.prepared[gid] = tx
 	return nil
 }

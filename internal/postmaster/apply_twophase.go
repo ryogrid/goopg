@@ -14,6 +14,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/initdb"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // applyPreparedHooks implements executor.ApplyPreparedHooks. An apply
@@ -45,7 +46,7 @@ func (h applyPreparedHooks) PreparedExists(gid string) bool {
 // PrepareApplyTransaction is PrepareTransactionBlock + PrepareTransaction
 // for an apply worker's transaction: the prepare record, then the
 // transaction moves to a dedicated slot and is registered under gid.
-func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32) error {
+func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid string, dbOid uint32, lockID lmgr.BackendID) error {
 	s := h.s
 	if s.cfg.TxnMgr == nil || s.cfg.WAL == nil {
 		return fmt.Errorf("PREPARE TRANSACTION: no transaction manager or WAL")
@@ -53,7 +54,7 @@ func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid 
 	if s.preparedXacts.has(gid) {
 		return &executor.ExecError{Code: "42710", Message: "transaction identifier \"" + gid + "\" is already in use"}
 	}
-	xid, end, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */)
+	xid, end, err := s.writePrepareRecord(tx, gid, dbOid, 10 /* BOOTSTRAP_SUPERUSERID: the apply worker's role */, lockID)
 	if err != nil {
 		return err
 	}
@@ -68,6 +69,7 @@ func (h applyPreparedHooks) PrepareApplyTransaction(tx transam.Transaction, gid 
 	}
 	s.preparedXacts.putRecovered(initdb.RecoveredPrepared{
 		GID: gid, XID: xid, Tx: newTx, Database: dbOid, Owner: 10, PreparedAt: xlog.TimestampTzNow(),
+		LockID: lockID,
 	})
 	return nil
 }
@@ -95,6 +97,7 @@ func (h applyPreparedHooks) FinishPreparedApply(gid string, commit bool, origin 
 		s.preparedXacts.putRecovered(rp)
 		return true, err
 	}
+	executor.ReleaseTableLocks(rp.LockID)
 	return true, nil
 }
 
