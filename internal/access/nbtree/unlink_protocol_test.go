@@ -78,7 +78,7 @@ func TestUnlinkRecordEmittedUnderWriteLatches(t *testing.T) {
 		}
 		return storage.LSN(1234), nil
 	}
-	noopRoot := func(storage.RelFileNode, storage.BlockNumber, storage.Page, storage.BlockNumber, storage.BlockNumber, storage.Page) (storage.LSN, error) {
+	noopRoot := func(storage.RelFileNode, storage.BlockNumber, storage.Page, storage.BlockNumber, storage.BlockNumber, storage.Page, ...storage.Page) (storage.LSN, error) {
 		return storage.LSN(1234), nil
 	}
 	pool, err := storage.NewPool(mgr, storage.PoolConfig{

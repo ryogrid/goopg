@@ -1,154 +1,189 @@
 package storage
 
-import "testing"
+import (
+	"errors"
+	"testing"
+	"time"
+)
 
-// TestMarkDirtyCoveredByRecordStampsSecondaryPage pins the M0131-S26 contract
-// for the SECONDARY page of a multi-page change record (the cross-page heap
-// UPDATE's old page): the page must end up carrying the record's LSN, because
-//
-//   - flushSlots computes flushTo from max(pd_lsn) over the batch, so a stale
-//     pd_lsn lets the mutation reach disk ahead of its WAL record, and
-//   - a replaying PG skips a record only when pd_lsn is already at or past it
-//     (`lsn <= PageGetLSN(page)`), so a stale pd_lsn misdescribes which
-//     records the page already contains.
-//
-// The test also pins the two things the method must NOT do: emit a second
-// image for a page already imaged this epoch, and advance nativeImageLSN (no
-// image of THIS page exists at the record's LSN — advancing it would suppress
-// the page's next first-touch FPI).
-func TestMarkDirtyCoveredByRecordStampsSecondaryPage(t *testing.T) {
-	dir := t.TempDir()
-	mgr := NewManager(ManagerConfig{DataDir: dir})
-	defer mgr.Close()
-
-	var nextLSN LSN = 100
-	var images int
-	logFPI := func(_ RelFileNode, _ BlockNumber, _ Page) (LSN, error) {
-		images++
-		nextLSN++
-		return nextLSN, nil
+// newChangePool returns a pool with n pinned, initialised and locked pages of
+// one relation, and a counter that hands out record LSNs.
+func newChangePool(t *testing.T, checksums bool, n int) (*Pool, []*Slot, *LSN, *int) {
+	t.Helper()
+	mgr := NewManager(ManagerConfig{DataDir: t.TempDir(), ChecksumsEnabled: checksums})
+	t.Cleanup(func() { mgr.Close() })
+	lsn, separate := LSN(100), 0
+	image := func(RelFileNode, BlockNumber, Page) (LSN, error) {
+		separate++
+		lsn += 10
+		return lsn, nil
 	}
-	pool, err := NewPool(mgr, PoolConfig{
-		Slots:          4,
-		LogPageImage:   logFPI,
-		FullPageWrites: true,
-	})
+	pool, err := NewPool(mgr, PoolConfig{Slots: 8, LogPageImage: image, LogHintPageImage: image, FullPageWrites: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
-
+	t.Cleanup(func() { pool.Close() })
 	rel := RelFileNode{DBOid: 16384, RelOid: 626, Fork: MainFork}
-	s, _, err := pool.PinNew(rel)
-	if err != nil {
+	slots := make([]*Slot, n)
+	for i := range slots {
+		s, _, err := pool.PinNew(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Lock()
+		if err := InitPage(s.Page()); err != nil {
+			t.Fatal(err)
+		}
+		slots[i] = s
+	}
+	t.Cleanup(func() {
+		for _, s := range slots {
+			s.Unlock()
+			pool.Unpin(s)
+		}
+	})
+	return pool, slots, &lsn, &separate
+}
+
+// TestLogChangeDecidesPerPage pins XLogRecordAssemble's rule for a record that
+// registers several pages: each page on its first change since the redo pointer
+// goes into the record itself, a page redo rebuilds never does, no separate
+// image record is written, and every page ends up with the record's LSN, which
+// the WAL-before-data rule and a replaying PG depend on.
+func TestLogChangeDecidesPerPage(t *testing.T) {
+	pool, s, lsn, separate := newChangePool(t, false, 3)
+	var got []Page
+	record := func(images []Page) (LSN, error) {
+		got = append([]Page(nil), images...)
+		*lsn += 10
+		return *lsn, nil
+	}
+	check := func(name string, want ...bool) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: %d images, want %d", name, len(got), len(want))
+		}
+		for i := range want {
+			if (got[i] != nil) != want[i] {
+				t.Errorf("%s: image of block %d present %v, want %v", name, i, got[i] != nil, want[i])
+			}
+		}
+		if *separate != 0 {
+			t.Errorf("%s: %d separate image records", name, *separate)
+		}
+	}
+	all := []ChangeBlock{{Slot: s[0]}, {Slot: s[1], WillInit: true}, {}, {Slot: s[2]}}
+	if err := pool.LogChange(record, all...); err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Unpin(s)
-	if err := InitPage(s.Page()); err != nil {
+	check("first change", true, false, false, true)
+	for i := range s {
+		if l := MustHeader(s[i].Page()).LSN(); l != *lsn {
+			t.Errorf("page %d has LSN %d, want the record's %d", i, l, *lsn)
+		}
+	}
+	if err := pool.LogChange(record, all...); err != nil {
 		t.Fatal(err)
 	}
+	check("second change", false, false, false, false)
 
-	// First touch of the epoch: MarkDirty emits the image and stamps pd_lsn
-	// with the image's LSN. After this the page is "already imaged", which is
-	// precisely the state in which the old code left the secondary page's
-	// pd_lsn untouched.
-	s.Lock()
-	s.Page()[300]++
-	pool.MarkDirty(s)
-	s.Unlock()
-	if images != 1 {
-		t.Fatalf("first-touch images = %d, want 1", images)
+	// Only page 0 changes again after the next checkpoint: page 2 keeps
+	// owing its image, although a record names it.
+	pool.PublishRedoRecPtr(uint64(*lsn) + 1)
+	*lsn += 10
+	if err := pool.LogChange(record, ChangeBlock{Slot: s[0]}); err != nil {
+		t.Fatal(err)
 	}
-	imageLSN := MustHeader(s.Page()).LSN()
-	if imageLSN == 0 {
-		t.Fatal("first-touch MarkDirty left pd_lsn at 0")
+	check("after a checkpoint", true)
+	if err := pool.LogChange(record, ChangeBlock{Slot: s[0]}, ChangeBlock{Slot: s[2]}); err != nil {
+		t.Fatal(err)
 	}
-	imageWatermark := s.nativeImageLSN.Load()
+	check("one page already imaged", false, true)
 
-	// Now the secondary-page case: another page's MarkDirtyLogicalChange
-	// appended a record that also describes THIS page's mutation.
-	nextLSN += 10
-	recLSN := nextLSN
-	s.Lock()
-	s.Page()[301]++
-	pool.MarkDirtyCoveredByRecordLocked(s, recLSN)
-	s.Unlock()
+	pool.PublishRedoRecPtr(uint64(*lsn) + 1)
+	*lsn += 10
+	pool.SetFullPageWrites(false)
+	if err := pool.LogChange(record, all...); err != nil {
+		t.Fatal(err)
+	}
+	check("full_page_writes off", false, false, false, false)
 
-	if got := MustHeader(s.Page()).LSN(); got != recLSN {
-		t.Fatalf("pd_lsn = %d after the covering record at %d (image was %d); "+
-			"a stale pd_lsn breaks WAL-before-data and makes a replaying PG re-apply", got, recLSN, imageLSN)
+	before := MustHeader(s[0].Page()).LSN()
+	fail := errors.New("no WAL")
+	if err := pool.LogChange(func([]Page) (LSN, error) { return 0, fail }, all...); !errors.Is(err, fail) {
+		t.Fatalf("emitter error lost: %v", err)
 	}
-	if images != 1 {
-		t.Fatalf("images = %d; the page was already imaged this epoch, no second image is due", images)
-	}
-	if got := s.nativeImageLSN.Load(); got != imageWatermark {
-		t.Fatalf("nativeImageLSN = %d, want %d unchanged: no IMAGE of this page exists at the record's LSN, "+
-			"so advancing the watermark would suppress the next first-touch FPI", got, imageWatermark)
-	}
-
-	// pd_lsn is raised, never lowered: a covering record older than the page's
-	// current LSN (e.g. maybeEmitFPI just stamped a larger image LSN) must not
-	// rewind it.
-	s.Lock()
-	s.Page()[302]++
-	pool.MarkDirtyCoveredByRecordLocked(s, recLSN-5)
-	s.Unlock()
-	if got := MustHeader(s.Page()).LSN(); got != recLSN {
-		t.Fatalf("pd_lsn = %d after a LOWER covering LSN; want it held at %d", got, recLSN)
+	if l := MustHeader(s[0].Page()).LSN(); l != before {
+		t.Errorf("failed record moved the page LSN from %d to %d", before, l)
 	}
 }
 
-// TestMarkDirtyCoveredByRecordEmitsFirstTouchImage pins the other half: on the
-// first touch of an epoch the secondary page still owes an FPI exactly as
-// plain MarkDirty would emit one, and the resulting pd_lsn is the larger of
-// the image LSN and the covering record's LSN.
-func TestMarkDirtyCoveredByRecordEmitsFirstTouchImage(t *testing.T) {
-	dir := t.TempDir()
-	mgr := NewManager(ManagerConfig{DataDir: dir})
-	defer mgr.Close()
+// TestLoggedPageIsDirtyBeforeRedoMoves: a checkpoint that takes its redo
+// pointer after a record must find the record's page dirty. Otherwise it
+// completes without writing the page, and replay starts after the record.
+func TestLoggedPageIsDirtyBeforeRedoMoves(t *testing.T) {
+	emit := func(lsn *LSN) (LSN, error) { *lsn += 10; return *lsn, nil }
+	for name, change := range map[string]func(p *Pool, s *Slot, lsn *LSN, inside func()) error{
+		"LogChange": func(p *Pool, s *Slot, lsn *LSN, inside func()) error {
+			return p.LogChange(func([]Page) (LSN, error) { inside(); return emit(lsn) }, ChangeBlock{Slot: s})
+		},
+		"MarkDirtyChangeRecordImage": func(p *Pool, s *Slot, lsn *LSN, inside func()) error {
+			return p.MarkDirtyChangeRecordImage(s, func(Page) (LSN, error) { inside(); return emit(lsn) })
+		},
+	} {
+		pool, s, lsn, _ := newChangePool(t, false, 1)
+		s[0].Unlock()
+		if err := pool.FlushAll(); err != nil {
+			t.Fatal(err)
+		}
+		s[0].Lock()
+		dirty := make(chan bool, 1)
+		inside := func() {
+			go pool.PublishRedoBarrier(func() uint64 {
+				dirty <- s[0].state.Load()&slotDirtyBit != 0
+				return 1
+			})
+			time.Sleep(20 * time.Millisecond) // the barrier waits for the lock
+		}
+		if err := change(pool, s[0], lsn, inside); err != nil {
+			t.Fatal(err)
+		}
+		if !<-dirty {
+			t.Errorf("%s: the page was clean when the redo pointer moved past its record", name)
+		}
+	}
+}
 
-	var nextLSN LSN = 500
-	var images int
-	logFPI := func(_ RelFileNode, _ BlockNumber, _ Page) (LSN, error) {
-		images++
-		nextLSN++
-		return nextLSN, nil
-	}
-	pool, err := NewPool(mgr, PoolConfig{
-		Slots:          4,
-		LogPageImage:   logFPI,
-		FullPageWrites: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-
-	rel := RelFileNode{DBOid: 16384, RelOid: 627, Fork: MainFork}
-	s, _, err := pool.PinNew(rel)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Unpin(s)
-	if err := InitPage(s.Page()); err != nil {
-		t.Fatal(err)
-	}
-
-	// The covering record was appended BEFORE the image (the emitter runs
-	// first in MarkDirtyLogicalChange), so the image LSN is the larger one.
-	recLSN := nextLSN
-	s.Lock()
-	s.Page()[300]++
-	pool.MarkDirtyCoveredByRecordLocked(s, recLSN)
-	s.Unlock()
-
-	if images != 1 {
-		t.Fatalf("images = %d, want 1 (first touch of the epoch still owes an FPI)", images)
-	}
-	if got, want := MustHeader(s.Page()).LSN(), nextLSN; got != want {
-		t.Fatalf("pd_lsn = %d, want the image LSN %d (max of image and record LSN)", got, want)
-	}
-	if got, want := s.nativeImageLSN.Load(), uint64(nextLSN); got != want {
-		t.Fatalf("nativeImageLSN = %d, want %d (maybeEmitFPI's own image watermark)", got, want)
+// TestHintImage pins MarkBufferDirtyHint: with data checksums or wal_log_hints
+// the first hint on a clean page after a checkpoint logs its image and moves
+// pd_lsn; without them, or on a page dirty already, nothing is logged.
+func TestHintImage(t *testing.T) {
+	for _, tc := range []struct {
+		checksums, logHints bool
+		want                int
+	}{{false, false, 0}, {true, false, 1}, {false, true, 1}} {
+		pool, s, lsn, separate := newChangePool(t, tc.checksums, 1)
+		pool.SetWALLogHints(tc.logHints)
+		page := s[0].Page()
+		s[0].Unlock()
+		if err := pool.FlushAll(); err != nil {
+			t.Fatal(err)
+		}
+		s[0].Lock()
+		pool.PublishRedoRecPtr(uint64(*lsn) + 1)
+		*lsn += 10
+		*separate = 0
+		before := MustHeader(page).LSN()
+		pool.MarkDirtyHint(s[0])
+		pool.MarkDirtyHint(s[0])
+		if *separate != tc.want {
+			t.Errorf("checksums %v, wal_log_hints %v: %d images, want %d", tc.checksums, tc.logHints, *separate, tc.want)
+		}
+		if moved := MustHeader(page).LSN() != before; moved != (tc.want == 1) {
+			t.Errorf("checksums %v, wal_log_hints %v: page LSN moved %v", tc.checksums, tc.logHints, moved)
+		}
+		if s[0].state.Load()&slotDirtyBit == 0 {
+			t.Error("the hint left the page clean")
+		}
 	}
 }

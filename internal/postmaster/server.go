@@ -416,6 +416,9 @@ type Server struct {
 	// timer (tablesync_retry.go); a newer refresh replaces it.
 	tableSyncRetryMu sync.Mutex
 	tableSyncRetry   map[uint32]*time.Timer
+	// tableSyncs holds {subscription, relation} of the table copies that run
+	// or wait for their lock.
+	tableSyncs sync.Map
 
 	listener net.Listener
 	ready    chan struct{} // closed once listener is bound
@@ -598,18 +601,10 @@ func New(cfg Config) *Server {
 			TxnMgr:  cfg.TxnMgr,
 			Slots:   cfg.Slots,
 			Logger:  cfg.Logger,
-			Setting: func(name string) (string, bool) {
-				if cfg.Registry == nil {
-					return "", false
-				}
-				v, ok := cfg.Registry.Get(name)
-				if !ok {
-					return "", false
-				}
-				return v.Display(), true
-			},
+			SettingFor:  s.workerSetting,
 			Subscribers: cfg.WalSubscribers,
 			NextPID:     func() uint32 { return s.nextPID.Add(1) },
+			OpenProc:    s.openApplyProc,
 			// Two-phase apply (M0149-0068b).
 			PersistSubscription: s.persistSubscriptionRow,
 			ApplyPrepared:       applyPreparedHooks{s: s},
@@ -623,6 +618,7 @@ func New(cfg Config) *Server {
 	// replication.WriteQueryErrorFunc.
 	s.replHandler = replication.NewHandler(
 		replication.Config{
+			WalLevel: cfg.WalLevel,
 			// GetActiveWalLevelOnStandby: the primary's wal_level as the
 			// replayed XLOG_PARAMETER_CHANGE left it in pg_control.
 			// M0149-0039.
@@ -686,9 +682,7 @@ func New(cfg Config) *Server {
 			IsStandby:      func() bool { return s.cfg.IsStandby != nil && s.cfg.IsStandby() },
 		}, s.writeQueryError),
 	)
-	for _, rp := range cfg.RecoveredPrepared {
-		s.preparedXacts.putRecovered(rp)
-	}
+	s.AddRecoveredPrepared(cfg.RecoveredPrepared)
 	s.walsndHardCtx, s.walsndHardCancel = context.WithCancel(context.Background())
 	return s
 }
@@ -2156,11 +2150,10 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 	}
 	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
-		ectx := executor.NewContext()
+		ectx := s.newExecContext()
 		defer ectx.CloseSubPlans()
 		ectx.Ctx = context.Background() // the connection's is cancelled
-		ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
-		ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, connTx.Tx()
+		ectx.Tx = connTx.Tx()
 		if s.pc != nil {
 			ectx.OnCommitDDL = s.pc.Invalidate
 		}
@@ -2211,11 +2204,10 @@ func (s *Server) dropTempRelations(sess *misc.SessionRegistry, connTx *connTxSta
 	if err != nil {
 		return err
 	}
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	defer ectx.CloseSubPlans()
 	ectx.Ctx = context.Background() // the connection's is cancelled
-	ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
-	ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, tx
+	ectx.Tx = tx
 	ectx.CurrentDatabaseOid = dbOid
 	ectx.AdvisorySessionIdentity = sess
 	ectx.TempTableShadows = connTx.TempTableShadows

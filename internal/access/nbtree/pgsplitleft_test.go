@@ -227,7 +227,7 @@ func TestRealTreeSplitsAreDescribable(t *testing.T) {
 	rel := storage.RelFileNode{DBOid: 1, RelOid: 9211, Fork: storage.MainFork}
 
 	var splits, described, rootSplits int
-	logSplit := func(_ storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber) (storage.LSN, error) {
+	logSplit := func(_ storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber, _ ...storage.Page) (storage.LSN, error) {
 		splits++
 		if len(prePage) != storage.BlockSize || len(newItem) == 0 {
 			t.Fatalf("split %d reached the hook with no pre-split page / new item", splits)
