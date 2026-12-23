@@ -280,11 +280,13 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 			NewTuple: tuple,
 		})
 	case xlogHeapDelete:
-		xmax, offnum, _, flags, err := decodeXLogHeapDeleteMainData(r.XLog.MainData)
+		_, offnum, _, flags, err := decodeXLogHeapDeleteMainData(r.XLog.MainData)
 		if err != nil {
 			return err
 		}
-		if storage.TransactionID(xmax) == storage.InvalidTransactionID {
+		// The xmax can be a MultiXactId; DecodeDelete takes the record's xid too.
+		xid := storage.TransactionID(r.XLog.Header.XID)
+		if xid == storage.InvalidTransactionID {
 			return nil
 		}
 		var oldTuple []byte
@@ -294,7 +296,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 				return err
 			}
 		}
-		d.ApplyChange(storage.TransactionID(xmax), Change{
+		d.ApplyChange(xid, Change{
 			Kind:     ChangeDelete,
 			LSN:      r.EndLSN,
 			Rel:      block.Rel,

@@ -19,9 +19,10 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
-// multiXactFilesFeature says that every MultiXactId in the cluster's tables is in
-// pg_multixact. goopg had them in memory only before.
-const multiXactFilesFeature = "multixact-files"
+// multiXactWALFeature says that every MultiXactId in the cluster's tables is in
+// pg_multixact, and that a WAL record made it. goopg had them in memory only, and
+// then for a short time in the files without records.
+const multiXactWALFeature = "multixact-wal"
 
 // repairLostMultiXacts replaces the MultiXactIds that nobody knows any more. Rows
 // with one that had an updater are hidden. If the newer version is still there,

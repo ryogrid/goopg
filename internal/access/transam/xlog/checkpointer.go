@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam/control"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/utils/activity/stats"
 )
 
@@ -174,10 +175,9 @@ type CheckpointerConfig struct {
 	// the historical unconditional `on`.
 	FullPageWritesFn func() bool
 
-	// NextMultiXactFn, when non-nil, reports the multixact allocator's
-	// next-to-assign MultiXactId, its next member offset, and the oldest
-	// MultiXactId still needed. nil gives FirstMultiXactId/0/FirstMultiXactId.
-	NextMultiXactFn func() (next, nextOffset, oldest uint32)
+	// MultiXactFn reports the multixact counters. nil gives those of a cluster
+	// that never had a multixact.
+	MultiXactFn func() multixact.Counters
 
 	// PostCheckpointFn, when non-nil, is called at the end of each
 	// successful checkpoint (timed, volume-triggered, or on-demand).
@@ -1015,16 +1015,6 @@ func (c *Checkpointer) fullPageWrites() bool {
 	return c.cfg.FullPageWritesFn()
 }
 
-// nextMultiXact reports the multixact allocator state for the checkpoint
-// (M0131-S18.4). Without a hook it reports the bootstrap triple, which is
-// what the encoder hardcoded before.
-func (c *Checkpointer) nextMultiXact() (next, nextOffset, oldest uint32) {
-	if c.cfg.NextMultiXactFn == nil {
-		return firstMultiXactId, 0, firstMultiXactId
-	}
-	return c.cfg.NextMultiXactFn()
-}
-
 func (c *Checkpointer) runCheckpoint(ctx context.Context, spread, shutdown bool) error {
 	return c.runCheckpointOpts(ctx, checkpointOpts{spread: spread, shutdown: shutdown, timed: spread, immediate: shutdown})
 }
@@ -1253,7 +1243,11 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 		NextXid:        nextXid,
 		NextOid:        nextOid,
 	}
-	cpFields.NextMulti, cpFields.NextMultiOffset, cpFields.OldestMulti = c.nextMultiXact()
+	if c.cfg.MultiXactFn != nil {
+		m := c.cfg.MultiXactFn()
+		cpFields.NextMulti, cpFields.NextMultiOffset = uint32(m.Next), m.NextOffset
+		cpFields.OldestMulti, cpFields.OldestMultiDB = uint32(m.Oldest), m.OldestDB
+	}
 	// Resolve PrevTLI/OldestXidDB/OldestMultiDB and every floor now, so the
 	// pg_control writer below reads the same values the record encodes
 	// rather than re-deriving them.

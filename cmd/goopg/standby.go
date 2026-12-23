@@ -642,6 +642,9 @@ func (sc *standbyController) finalizePromotion() error {
 		walArchiver.Notify(xlog.TimelineHistoryFileName(newTLI))
 	}
 
+	if err := sc.rt.MultiXact.CatchUp(false); err != nil {
+		return fmt.Errorf("promote: %w", err)
+	}
 	if err := initdb.RemoveStandbySignal(sc.rt.DataDir); err != nil {
 		return fmt.Errorf("promote: remove standby.signal: %w", err)
 	}
@@ -1091,6 +1094,9 @@ type archiveRecoveryEnd struct {
 func promoteAfterRecovery(rt *initdb.Runtime, end archiveRecoveryEnd, logger *slog.Logger) error {
 	if rt.DataDir == "" {
 		return nil
+	}
+	if err := rt.MultiXact.CatchUp(false); err != nil {
+		return fmt.Errorf("promote after recovery: %w", err)
 	}
 	oldTLI, err := initdb.LoadOrCreateTimelineID(rt.DataDir)
 	if err != nil {

@@ -463,8 +463,21 @@ It writes through: a multi is in the files before CreateFromMembers returns, so
 before a page can have it, and a killed server loses none. A checkpoint makes the
 files durable after it has written the heap pages. Members are written first and the
 end of the multi, which is the start of the next one, last: a multi whose end is set
-is complete, and the start goes on from pg_control's counters over the complete
-ones. Memory has up to 8192 multis.
+is complete. Memory has up to 8192 multis.
+
+**WAL.** The records are PostgreSQL's (`multixact/wal.go`): ZERO_OFF_PAGE,
+ZERO_MEM_PAGE and CREATE_ID come before the change of any page that has the multi, and
+redo knows TRUNCATE_ID too. The records of delete, update and lock have the xmax and
+the flags that the page has after the change (`storage.TupleXmax`), with the
+transaction's own number in the header; the record of a HOT update also has the xmax of
+the new version, which are the lockers of the old one. The counters are pg_control's,
+moved on by redo; the files are not asked, since they can have multis that WAL lost.
+Only for a directory without `multixact-wal` in `goopg_features` the start looks into
+them.
+
+**Limits.** As in GetNewMultiXactId: error 54000 when the ids come within 3 million of
+half of the number space after the oldest one, or the members within a segment of the
+oldest one's.
 
 **Older directories.** The first start looks at all tables once (`repairLostMultiXacts`)
 and replaces each multi that is not in the files. The new version that the row points
@@ -473,12 +486,14 @@ is visible again. Without a new version the row was deleted, or its update was r
 back and pruned. A dead entry in a btree index, or none in the primary key, proves the
 delete, since older versions never took a row with an unknown multi for dead. The
 other rows cannot be decided; they are visible again. The server log names the table
-and the ctids of the rows that are visible again, before their pages change. `multixact-files` in
+and the ctids of the rows that are visible again, before their pages change. `multixact-wal` in
 `goopg_features` ends this after the next checkpoint. A standby does not do it.
 
-Open: WAL records (after a crash of the operating system the files can lack what
-heap pages have; a standby gets no multis), freezing and truncation, and with them the
-limits for the wraparound.
+Open: freezing and truncation. VACUUM leaves multis in the tables, relminmxid and
+datminmxid stay 1, and goopg never writes TRUNCATE_ID. This is right, since a smaller
+value is always allowed, and PostgreSQL's VACUUM on the directory freezes and truncates
+as usual; but pg_multixact only grows, and after two thousand million multis VACUUM does
+not end the error. relfrozenxid has the same gap: goopg has it in memory only.
 
 ## Tasks
 

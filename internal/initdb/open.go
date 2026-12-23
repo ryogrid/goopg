@@ -512,7 +512,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Before the first checkpoint, which records its counters, and before
 	// anything prunes. In storage a multi's updater is known by this hook only,
 	// for the import cycle.
-	mxStore, err := multixact.Open(abs, multixact.MultiXactId(recov.nextMulti), recov.nextMultiOffset)
+	mxStore, err := multixact.Open(abs, recov.multis)
 	if err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: %w", err)
@@ -622,6 +622,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	if _, err := xlog.ReplayFromDirWithMgrAtInterruptible(mgr, filepath.Join(abs, "pg_wal"), 0, recov.redoLSN, opts.Interrupted); err != nil {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: wal replay: %w", err)
+	}
+	// A directory of PostgreSQL has no features; there redo knows all multis.
+	features := readGoopgFeatures(abs)
+	if err := mxStore.CatchUp(len(features) > 0 && !features[multiXactWALFeature]); err != nil {
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: %w", err)
 	}
 	// M0149-0076: crash recovery ends where the WAL stops decoding, and
 	// PostgreSQL logs xlogreader.c's reason at LOG ("invalid record length at
@@ -871,7 +877,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Logical heap-delete (xmax stamp) change record.
 	// oldTuple carries the pre-delete heap-tuple bytes for logical
 	// replication; nil when the caller doesn't need logical decoding.
-	logHeapDelete := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
+	logHeapDelete := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TupleXmax, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
 		// A3: emit a PostgreSQL xl_heap_delete record (block ref + xmax/offnum
 		// main-data, old tuple for logical) instead of the goopg-native body.
 		payload, err := xlog.EncodeHeapDeletePGVis(rel, blk, lineSlot, xmax, oldTuple, visibleCleared(rel, blk), images...)
@@ -999,10 +1005,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 
 	// Row-lock (lock-only xmax + lock-strength) change record.
 	// M0021 tuple-level locking step 2 producer hook.
-	logHeapLock := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, infomask, infomask2 uint16, images ...storage.Page) (storage.LSN, error) {
+	logHeapLock := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TupleXmax, images ...storage.Page) (storage.LSN, error) {
 		// The lock clears the page's all-frozen bit right after logging, as
 		// the changes above do with their bits.
-		payload, err := xlog.EncodeHeapLockPG(rel, blk, lineSlot, xmax, infomask, infomask2, vm.AllFrozen(rel, blk), images...)
+		payload, err := xlog.EncodeHeapLockPG(rel, blk, lineSlot, xmax, vm.AllFrozen(rel, blk), images...)
 		if err != nil {
 			return 0, err
 		}
@@ -1012,6 +1018,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 		return storage.LSN(end), nil
 	}
+
+	mxStore.SetWAL(func(info uint8, data []byte) error {
+		payload, err := xlog.EncodeMultiXactPG(info, data)
+		if err == nil {
+			_, _, err = walWriter.Append(payload)
+		}
+		return err
+	})
 
 	// Opportunistic page-pruning change record (M0046-0002). Carries
 	// the freed slot list so replay can deterministically reclaim the
@@ -1049,7 +1063,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Atomic HOT-update change record (M0046-0001). Encodes the
 	// old-slot xmax stamp + new tuple bytes on the same page in one
 	// record so replay can reconstruct the HOT chain atomically.
-	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, tupleBytes, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
+	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TupleXmax, tupleBytes, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
 		// A4: emit a PostgreSQL xl_heap_update (HOT opcode) record instead of the
 		// goopg-native body. Recovery routes it to replayDecodedXLogHeapUpdate.
 		// oldTuple (REPLICA IDENTITY FULL at wal_level = logical) rides in main
@@ -2678,7 +2692,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// mirroring upstream's Insert->fullPageWrites sample.
 		TimelineIDFn:     walWriter.TimelineID,
 		FullPageWritesFn: pool.FullPageWrites,
-		NextMultiXactFn:  mxStore.Counters,
+		MultiXactFn:      mxStore.Counters,
 		// M0106-0011 follow-up (b): regenerate pg_internal.init after
 		// each checkpoint so PG standbys can always attach. Uses
 		// WithRelCacheInitLock to prevent TOCTOU races with concurrent
@@ -2694,7 +2708,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 				return nil
 			}
 			if multisRepaired.CompareAndSwap(true, false) {
-				if err := addGoopgFeature(abs, multiXactFilesFeature); err != nil {
+				if err := addGoopgFeature(abs, multiXactWALFeature); err != nil {
 					multisRepaired.Store(true)
 					return err
 				}
@@ -3539,7 +3553,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
 	}
 
-	if !standby && !recovery && !readGoopgFeatures(abs)[multiXactFilesFeature] {
+	if !standby && !recovery && !readGoopgFeatures(abs)[multiXactWALFeature] {
 		if err := repairLostMultiXacts(abs, pool, vm, cat, mxStore, txnMgr.IsPreparedXID); err != nil {
 			_ = pool.Close()
 			_ = walWriter.Close()

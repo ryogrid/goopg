@@ -16,6 +16,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -2927,6 +2928,12 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 		default:
 			return false, unsupportedDecodedXLogOpcode(r)
 		}
+	case RmgrMultiXact:
+		err := multixact.Redo(mgr.DataDir(), xlog.Header.Info&XLRRmgrInfoMask, xlog.MainData)
+		if errors.Is(err, multixact.ErrUnknownRecord) {
+			return false, unsupportedDecodedXLogOpcode(r)
+		}
+		return err == nil, err
 	case RmgrCLOG:
 		switch xlog.Header.Info & XLRRmgrInfoMask {
 		case xlogClogTruncate:
@@ -4800,7 +4807,7 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 	if !ok {
 		return fmt.Errorf("wal: xlog heap-update missing block 0")
 	}
-	oldXmax, oldOffnum, oldInfobits, flags, _, newOffnum, err := decodeXLogHeapUpdateMainData(xlog.MainData)
+	oldXmax, oldOffnum, oldInfobits, flags, newXmax, newOffnum, err := decodeXLogHeapUpdateMainData(xlog.MainData)
 	if err != nil {
 		return err
 	}
@@ -4899,6 +4906,7 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 		if err != nil {
 			return err
 		}
+		binary.LittleEndian.PutUint32(newTupleBytes[4:8], newXmax)
 		// M0131-S21c: place the new version AT new_offnum, exactly as
 		// heap_xlog_update's PageAddItemExtended(..., xlrec->new_offnum,
 		// PAI_OVERWRITE | PAI_IS_HEAP) does — the third member of the
