@@ -567,6 +567,9 @@ func stampPrimaryKeyConstraintRow(ctx *Context, dbOid, relOID uint32, xmax stora
 	cols := PGConstraintColumnsPG18()
 	var old Row
 	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
+		if !catalogTupleLive(ctx, ht.Header) {
+			return false // of a transaction that was rolled back
+		}
 		natts := int(ht.Header.Infomask2 & storage.HeapNattsMask)
 		decoded := make(Row, len(cols))
 		if err := DecodeRowIntoMctxPGTuple(decoded, cols, bytes.Clone(ht.Data), bytes.Clone(ht.Bitmap), natts, nil); err != nil ||
