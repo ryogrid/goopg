@@ -147,7 +147,7 @@ func TestSubqueryPushQualFullJoin(t *testing.T) {
 	cat := subqueryScanFixture(t)
 	plan := planSQL(t, cat,
 		"select t1.a from t1 full join (select a, count(a) c from t1 group by a) u "+
-			"on t1.a = u.a where u.c > 0")
+			"on t1.a = u.a where u.c is null")
 	if findFilterOnAgg(plan) != nil {
 		t.Error("nullable-side qual sank into the subquery's aggregate — " +
 			"it must evaluate post-null-extension at the join level")

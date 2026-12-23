@@ -5,14 +5,14 @@ package executor
 //
 // docs/design/0125-0025-sfunc-error-propagation.md
 //
-// Found by reading executeSFuncCall while writing M0125-0024's value gate, and
+// Found by reading executeAggFunc while writing M0125-0024's value gate, and
 // recorded as a ledger row (2026-07-30) that deliberately claimed a code path
 // rather than an observed wrong answer. It is an observed wrong answer: before
 // the fix every query below returned a plausible number or NULL with no error.
 //
 // Two distinct swallows produced that:
 //
-//   - executeSFuncCall itself discarded each candidate routine's error and fell
+//   - executeAggFunc itself discarded each candidate routine's error and fell
 //     through to `42883 aggregate state function "x" does not exist`, so a
 //     PRESENT sfunc that failed was reported as MISSING.
 //   - every caller then tested `if serr == nil { state = newState }`, keeping
@@ -86,7 +86,7 @@ func newRaisingAggFixture(t *testing.T) (*Context, func()) {
 
 // TestRaisingSFuncAbortsStatement is the wrong-answer gate. Each case asserts
 // BOTH halves of the fix: an error is returned at all (pre-fix: nil), and it is
-// the routine's OWN error rather than the misleading 42883 executeSFuncCall
+// the routine's OWN error rather than the misleading 42883 executeAggFunc
 // used to synthesise once every candidate had failed.
 func TestRaisingSFuncAbortsStatement(t *testing.T) {
 	for _, tc := range []struct {
@@ -142,7 +142,7 @@ func TestRaisingSFuncAbortsStatement(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantMsg) {
 				t.Errorf("%s\ngot error %q, want one containing %q — the routine's own "+
-					"error must survive; executeSFuncCall used to replace it with "+
+					"error must survive; executeAggFunc used to replace it with "+
 					"42883 \"does not exist\", reporting a PRESENT routine as MISSING.",
 					tc.sql, err.Error(), tc.wantMsg)
 			}
@@ -183,11 +183,11 @@ func TestRaisingSFuncInWindowFrameDoesNotAnswerSilently(t *testing.T) {
 	}
 }
 
-// TestMissingSFuncStillFallsThrough pins the half of executeSFuncCall's
+// TestMissingSFuncStillFallsThrough pins the half of executeAggFunc's
 // behaviour that must NOT change, and is the reason the fix needed a
 // decidability distinction rather than a blanket propagate.
 //
-// "No routine of that name exists" is not a failure: executeSFuncCall doubles
+// "No routine of that name exists" is not a failure: executeAggFunc doubles
 // as the lookup for the built-in transition functions it models inline, and an
 // aggregate declared with no FINALFUNC finishes on its state alone. Propagating
 // 42883 from those paths would have turned every such aggregate into an error.

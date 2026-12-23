@@ -101,6 +101,8 @@ func targetOrigins(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string][]
 			}
 			out = append(out, sc.cols...)
 			continue
+		case *parser.IndirectionStar:
+			return nil
 		case *parser.ColumnRef:
 			var o colOrigin
 			if x.Table != "" {

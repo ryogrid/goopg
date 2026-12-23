@@ -282,6 +282,7 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 	if !commitsMidway(o.plan.Stmt) {
 		defer recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))()
 	}
+	defer forgetDomains(o.ctx)
 	return o.execute()
 }
 
@@ -3262,23 +3263,8 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
 	frame := newPLpgSQLFrame()
 	for _, d := range block.Declarations {
-		typ := catalogTypeFromColumnType(d.Type)
-		value := NullDatum
-		if d.Default != nil {
-			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, o.ctx)
-			if err != nil {
-				return err
-			}
-		}
-		// The DECLARE default's assignment coercion, as in routine bodies
-		// (plpgsqlAssignCoerce, M0146-0080): `b bool := 'true'` stores a
-		// bool, `v text := 7` stores '7'.
-		value, err = plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), o.ctx)
-		if err != nil {
+		if err := frame.declare(d, o.ctx); err != nil {
 			return err
-		}
-		if addErr := frame.add(d.Name, typ, value); addErr != nil {
-			return &ExecError{Code: "42P13", Pos: s.Pos(), Message: addErr.Error()}
 		}
 	}
 	// Advance the command counter so the DO body sees the caller's writes,
@@ -6721,6 +6707,37 @@ func ctasColumnTypmod(t catalog.Type) []int64 {
 	return append([]int64(nil), t.Args...)
 }
 
+// checkAttributeNamesTypes is CheckAttributeNamesTypes (heap.c) for columns that
+// a query has given.
+func checkAttributeNamesTypes(cols []catalog.Column, view bool) error {
+	for _, c := range cols {
+		if !view && isSystemColumn(c.Name) {
+			return &ExecError{Code: "42701", Message: fmt.Sprintf("column name \"%s\" conflicts with a system column name", c.Name)}
+		}
+	}
+	if name := duplicateColumn(cols); name != "" {
+		return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
+	}
+	for _, c := range cols {
+		if strings.EqualFold(c.Type.Name, "record") {
+			return &ExecError{Code: "42P16", Message: fmt.Sprintf("column \"%s\" has pseudo-type %s", c.Name, map[bool]string{false: "record", true: "record[]"}[c.Type.IsArray])}
+		}
+	}
+	return nil
+}
+
+// duplicateColumn is a name that two of cols have, or "".
+func duplicateColumn(cols []catalog.Column) string {
+	seen := make(map[string]bool, len(cols))
+	for _, c := range cols {
+		if seen[c.Name] {
+			return c.Name
+		}
+		seen[c.Name] = true
+	}
+	return ""
+}
+
 func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	// ON COMMIT is only valid on temporary tables (DefineRelation guard,
 	// tablecmds.c:799-803). execCreateTable normally runs this before
@@ -6793,18 +6810,8 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			Name: colName, Type: catalog.Type{Name: strings.ToLower(typeName), Args: ctasColumnTypmod(sc.Type), IsArray: sc.Type.IsArray},
 		}
 	}
-	// M0134-0002 C8: PG validates CTAS column names — both the SELECT's output
-	// names and any column-alias list — through DefineRelation →
-	// heap_create_with_catalog → CheckAttributeNamesTypes (heap.c:478-483),
-	// which rejects a system-column name (createas.c:166-188 builds the
-	// ColumnDefs from tlist + colNames, createas.c:114 → DefineRelation).
-	// So `CREATE TABLE t (xmin) AS SELECT ...` and even `CREATE TABLE t AS
-	// SELECT xmin FROM ...` must both fail with 42701.
-	for _, c := range cols {
-		if isSystemColumn(c.Name) {
-			return &ExecError{Code: "42701", Pos: 0,
-				Message: fmt.Sprintf("column name %q conflicts with a system column name", c.Name)}
-		}
+	if err := checkAttributeNamesTypes(cols, false); err != nil {
+		return err
 	}
 	tablespaceOID, err := resolveTablespaceClause(o.ctx, s.Pos(), s.Tablespace)
 	if err != nil {
@@ -7175,7 +7182,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// version. Otherwise add as a locally-defined constraint. M0097-0023.
 	for _, pcc := range poc.CheckConstraints {
 		if pcc.Name == "" {
-			continue
+			pcc.Name = o.autoCheckName(tbl, pcc.Expr)
 		}
 		// Check if already inherited from parent.
 		alreadyInherited := false
@@ -7822,16 +7829,21 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if len(planSchema) > 0 {
 		// Use plan-derived schema: handles * expansion, multi-table FROM, etc.
 		cols = make([]catalog.Column, len(planSchema))
-		// With a star, the targets do not correspond to the columns.
-		aligned := !slices.ContainsFunc(s.Query.Targets, func(t parser.ResTarget) bool {
-			_, star := t.Expr.(*parser.StarExpr)
-			return star
+		plain := slices.IndexFunc(s.Query.Targets, func(t parser.ResTarget) bool {
+			switch t.Expr.(type) {
+			case *parser.StarExpr, *parser.IndirectionStar:
+				return true // the targets behind it are not at their positions
+			}
+			return false
 		})
+		if plain < 0 {
+			plain = len(s.Query.Targets)
+		}
 		for i, sc := range planSchema {
 			name := ""
 			if i < len(s.Columns) {
 				name = s.Columns[i]
-			} else if aligned && i < len(s.Query.Targets) {
+			} else if i < plain {
 				tgt := s.Query.Targets[i]
 				if tgt.Alias != "" {
 					name = tgt.Alias
@@ -7874,6 +7886,15 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 				cols = append(cols, catalog.Column{Name: name, Type: catalog.Type{Name: "unknown"}})
 			}
 		}
+	}
+	if len(planSchema) > 0 && len(s.Columns) > len(cols) {
+		return &ExecError{Code: "42601", Message: "CREATE VIEW specifies more column names than columns"}
+	}
+	if err := checkAttributeNamesTypes(cols, true); err != nil {
+		if oldViewOID != 0 && err.(*ExecError).Code == "42701" { // ATExecAddColumn
+			err = &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" already exists", duplicateColumn(cols), s.Name.Name)}
+		}
+		return err
 	}
 	// M0149-0001h1a81a: the view's date/time literals are read now, under
 	// this session's TimeZone and DateStyle, as PG's parse analysis does.
@@ -9252,6 +9273,17 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 			return err
 		}
 	}
+	// Parse analysis of the expressions and of the predicate, transformIndexStmt.
+	for _, e := range s.ColExprs {
+		if _, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), e, tbl); err != nil {
+			return planErrorAsExec(err)
+		}
+	}
+	if s.HasPredicate && s.Predicate != nil {
+		if _, err := optimizer.ResolveExprOver(s.Predicate, ctxPlanCatalog(o.ctx), "WHERE", []*catalog.Table{tbl}, []string{""}); err != nil {
+			return planErrorAsExec(err)
+		}
+	}
 	if merr := checkIndexExprMutability(s.ColExprs, o.ctx.Catalog, s.Pos()); merr != nil {
 		return merr
 	}
@@ -9368,7 +9400,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// For partial indexes, resolve the WHERE predicate so bulk build can filter rows.
 	var resolvedPred optimizer.Expr
 	if s.HasPredicate && s.Predicate != nil {
-		resolvedPred, _ = optimizer.ResolveIndexPredicate(s.Predicate, tbl)
+		resolvedPred, _ = optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), s.Predicate, tbl)
 	}
 	// Const-fold a partial-index predicate that references no table columns,
 	// mirroring PostgreSQL's eval_const_expressions over the index predicate in
@@ -11005,7 +11037,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 								if err := o.forEachLiveRow(tbl, func(row Row, relName string) error {
 									if row[colIdx].IsNull() {
 										return &ExecError{Code: "23502", Pos: 0,
-											Message: fmt.Sprintf("column %q of relation %q contains null values", colName, relName)}
+											Message: fmt.Sprintf("column %q of relation %q contains null values", colName, relName), ErrorObject: ErrorObject{Column: colName}}
 									}
 									return nil
 								}); err != nil {
@@ -12502,7 +12534,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if err := o.forEachLiveRow(tbl, func(row Row, relName string) error {
 				if row[colIdx].IsNull() {
 					return &ExecError{Code: "23502", Pos: 0,
-						Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName)}
+						Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName), ErrorObject: ErrorObject{Column: act.ColumnName}}
 				}
 				return nil
 			}); err != nil {
@@ -12773,7 +12805,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := o.forEachLiveRow(tbl, func(row Row, relName string) error {
 					if row[colIdx].IsNull() {
 						return &ExecError{Code: "23502", Pos: 0,
-							Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName)}
+							Message: fmt.Sprintf("column %q of relation %q contains null values", act.ColumnName, relName), ErrorObject: ErrorObject{Column: act.ColumnName}}
 					}
 					return nil
 				}); err != nil {
@@ -13293,7 +13325,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 			for _, ci := range pkv {
 				if row[ci].IsNull() {
 					return &ExecError{Code: "23502", Pos: 0,
-						Message: fmt.Sprintf("column %q of relation %q contains null values", tbl.Columns[ci].Name, relName)}
+						Message: fmt.Sprintf("column %q of relation %q contains null values", tbl.Columns[ci].Name, relName), ErrorObject: ErrorObject{Column: tbl.Columns[ci].Name}}
 				}
 			}
 			return nil
@@ -15142,6 +15174,9 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 			}
 			if fnErr := fn(passRow, leafTbl.Name); fnErr != nil {
 				o.ctx.Pool.Unpin(slot)
+				if ee, ok := fnErr.(*ExecError); ok && ee.ErrorObject != (ErrorObject{}) {
+					ee.aboutTable(leafTbl)
+				}
 				return fnErr
 			}
 		}
@@ -15226,7 +15261,7 @@ func (o *ddlOp) validateCheckConstraintRows(tbl *catalog.Table, conName, exprSQL
 			return nil
 		}
 		return &ExecError{Code: "23514", Pos: 0,
-			Message: fmt.Sprintf("check constraint %q of relation %q is violated by some row", conName, relName)}
+			Message: fmt.Sprintf("check constraint %q of relation %q is violated by some row", conName, relName), ErrorObject: ErrorObject{Constraint: conName}}
 	}
 	if noInherit {
 		return o.forEachLiveRowRel(tbl, tbl, scanFn)
@@ -15597,7 +15632,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 				// Resolve exactly as the build path does (resolveIndexKeyExprs,
 				// encodeExprIndexKey): ResolveIndexPredicate populates the
 				// ColumnRef Type that ExprResultType then reports.
-				planExpr, err := optimizer.ResolveIndexPredicate(colExprs[i], tbl)
+				planExpr, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), colExprs[i], tbl)
 				if err == nil && planExpr != nil {
 					if typ, ok := optimizer.ExprResultType(planExpr); ok {
 						if !isSupportedBTreeKeyType(typ.Name) {
@@ -15711,7 +15746,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			// expression's type (ComputeIndexAttrs uses exprType), so
 			// `((f1 || f2) text_ops)` normalises like a text column.
 			// M0148-0001c3a8.
-			if pe, rerr := optimizer.ResolveIndexPredicate(colExprs[i], tbl); rerr == nil && pe != nil {
+			if pe, rerr := optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
 				if rt, ok := optimizer.ExprResultType(pe); ok {
 					typeName = rt.Name
 				}
@@ -15749,7 +15784,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 	// M0119-0006: resolve expression key columns so the build indexes them too.
 	// Before this, `CREATE INDEX ON t(lower(c))` over pre-existing rows built an
 	// EMPTY index while INSERT-time maintenance did populate it.
-	keyExprs := resolveIndexKeyExprs(tbl, idx)
+	keyExprs := resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx)
 	buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
 	if buildErr != nil && xp != nil && xp.Concurrent {
 		// The concurrent build failed after PG's phase 1 committed the
@@ -16060,9 +16095,9 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 						// the still-in-scope row (NULL key columns as the literal
 						// "null", genam.c:246-247). No errposition — Pos stays 0.
 						// M0134-0002 C3 slice 2.
-						return nil, &ExecError{Code: "23505", Pos: 0,
+						return nil, (&ExecError{Code: "23505", Pos: 0,
 							Message: fmt.Sprintf("could not create unique index %q", indexName),
-							Detail:  btreeBuildKeyDescription(idx, cols, row, true) + " is duplicated."}
+							Detail:  btreeBuildKeyDescription(idx, cols, row, true) + " is duplicated."}).aboutConstraint(tbl, indexName)
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
@@ -16125,13 +16160,13 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// `errdetail("Key %s conflicts with key %s.", error_new,
 				// error_existing)`), unlike the one-sided unique-index
 				// wording above. M0134-0005af.
-				return nil, &ExecError{Code: "23P01", Pos: 0,
+				return nil, (&ExecError{Code: "23P01", Pos: 0,
 					Message: fmt.Sprintf("could not create exclusion constraint %q", indexName),
-					Detail:  entries[di-1].KeyDesc + " conflicts with key " + entries[di].KeyDesc[len("Key "):] + "."}
+					Detail:  entries[di-1].KeyDesc + " conflicts with key " + entries[di].KeyDesc[len("Key "):] + "."}).aboutConstraint(tbl, indexName)
 			}
-			return nil, &ExecError{Code: "23505", Pos: 0,
+			return nil, (&ExecError{Code: "23505", Pos: 0,
 				Message: fmt.Sprintf("could not create unique index %q", indexName),
-				Detail:  entries[di].KeyDesc + " is duplicated."}
+				Detail:  entries[di].KeyDesc + " is duplicated."}).aboutConstraint(tbl, indexName)
 		}
 	}
 	return append(entries, nullEntries...), nil
@@ -16225,7 +16260,7 @@ func (o *ddlOp) backfillBTree(tree *nbtree.BTree, tbl *catalog.Table, cols []*ca
 					}
 					if _, dup := seenNull[string(ndk)]; dup {
 						o.ctx.Pool.Unpin(slot)
-						return &ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}
+						return (&ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}).aboutConstraint(tbl, indexName)
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
@@ -16238,7 +16273,7 @@ func (o *ddlOp) backfillBTree(tree *nbtree.BTree, tbl *catalog.Table, cols []*ca
 			if unique {
 				if _, exists := seen[string(key)]; exists {
 					o.ctx.Pool.Unpin(slot)
-					return &ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}
+					return (&ExecError{Code: "23505", Pos: pos, Message: fmt.Sprintf("duplicate key value violates unique index %q", indexName)}).aboutConstraint(tbl, indexName)
 				}
 				seen[string(key)] = struct{}{}
 			}
@@ -16390,7 +16425,7 @@ func encodeCompositeBTreeKeyWithExprs(ctx *Context, row Row, cols []*catalog.Col
 // (idx.ColExprs, set where idx.Columns[i] == "") against tbl so the bulk-build
 // path can evaluate them per row. Returns nil when idx has no expression key
 // column, which keeps every plain index on the byte-for-byte-unchanged path.
-func resolveIndexKeyExprs(tbl *catalog.Table, idx *catalog.Index) []optimizer.Expr {
+func resolveIndexKeyExprs(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index) []optimizer.Expr {
 	if idx == nil || len(idx.ColExprs) == 0 {
 		return nil
 	}
@@ -16399,7 +16434,7 @@ func resolveIndexKeyExprs(tbl *catalog.Table, idx *catalog.Index) []optimizer.Ex
 		if name != "" || i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
 			continue
 		}
-		planExpr, err := optimizer.ResolveIndexPredicate(*idx.ColExprs[i], tbl)
+		planExpr, err := optimizer.ResolveIndexPredicate(cat, *idx.ColExprs[i], tbl)
 		if err != nil || planExpr == nil {
 			continue
 		}
@@ -18524,6 +18559,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		Owner:           o.currentDDLOwnerOID(),
 		Leakproof:       s.Leakproof,
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
+		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic || s.IsReturnForm),
 	}
 	// Extract dependency information for information_schema views (SQL functions only).
 	if lang == "sql" {
@@ -19365,6 +19401,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		Owner:           o.currentDDLOwnerOID(),
 		Volatile:        "v", // procedures default to volatile
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
+		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic),
 	}
 	replaced := routineToReplace(o.ctx, rs, r)
 	created, err := rs.Create(r, s.OrReplace)
@@ -22319,6 +22356,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 			name = s.ColumnAliases[i]
 		}
 		cols[i] = catalog.Column{Name: name, Type: sc.Type, Ordinal: i}
+	}
+	if err := checkAttributeNamesTypes(cols, false); err != nil {
+		return err
 	}
 	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
 		return err
@@ -26992,7 +27032,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			return &ExecError{Code: "42601", Pos: pos,
 				Message: "operator argument types must be specified in ALTER OPERATOR FAMILY"}
 		}
-		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, o.ctx.CurrentDatabaseOid)
+		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, classOID, o.ctx.CurrentDatabaseOid)
 		if !ok {
 			continue
 		}
@@ -27053,7 +27093,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 // the lefttype/righttype OIDs to record (the entry's own explicit operand
 // types when given, else the resolved operator's own oprleft/oprright —
 // mirroring assignOperTypes, opclasscmds.c). DU-002 (M0119-0004) slice 411.
-func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, classOID, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
 	if m.LeftType != "" {
 		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
 			return op.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
@@ -27064,7 +27104,21 @@ func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClas
 		if bop, found := catalog.LookupBuiltinOperator(m.Name, m.LeftType, m.RightType); found {
 			return bop.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
 		}
-		return 0, 0, 0, false
+		return builtinOpClassOperator(m.Name, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType))
+	}
+	// "Default to binary op on input datatype" (DefineOpClass).
+	for _, c := range im.ListUserOperatorClasses() {
+		if c.OID != classOID {
+			continue
+		}
+		for _, op := range im.UserOperatorsByName(m.Name, dbOid) {
+			if l, r := op.OperandOIDs(); l == c.InTypeOID && r == l {
+				return op.OID, l, r, true
+			}
+		}
+		if operOID, leftOID, rightOID, ok = builtinOpClassOperator(m.Name, c.InTypeOID, c.InTypeOID); ok {
+			return operOID, leftOID, rightOID, true
+		}
 	}
 	op, found := im.LookupUserOperatorByName(m.Name, dbOid)
 	if !found {
@@ -27072,6 +27126,15 @@ func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClas
 	}
 	leftOID, rightOID = op.OperandOIDs()
 	return op.OID, leftOID, rightOID, true
+}
+
+func builtinOpClassOperator(name string, left, right uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+	for _, e := range catalog.BuiltinOperatorsByName(name) {
+		if e.LeftType == left && e.RightType == right {
+			return e.OID, left, right, true
+		}
+	}
+	return 0, 0, 0, false
 }
 
 // resolveOpClassFunction resolves a FUNCTION entry to its function OID plus
@@ -28142,17 +28205,10 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 				return err
 			}
 		}
-		// PG's validateDomainCheckConstraint (typecmds.c:3196) calls
-		// get_rels_with_domain (typecmds.c:3215) to find every table
-		// column whose type transitively contains the domain, directly,
-		// via a composite field, a domain-of-domain, or a range subtype,
-		// and rejects before running the new CHECK against a single row.
-		// find_composite_type_dependencies (tablecmds.c:6936) raises this
-		// exact error/SQLSTATE (tablecmds.c:7039-7044,
-		// ERRCODE_FEATURE_NOT_SUPPORTED = 0A000) for a stored relation
-		// column. M0134-0067 Bucket 3.
-		if tableName, columnName, found := cat.FindColumnUsingDomainTransitively(name, dbOid); found {
-			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("cannot alter type %q because column \"%s.%s\" uses it", s.Name, tableName, columnName)}
+		if !s.NotValid {
+			if err := o.validateDomainCheck(cat, name, expr, dbOid); err != nil {
+				return err
+			}
 		}
 		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, s.CheckInValues, dbOid); err != nil {
 			code := "42704" // ERRCODE_UNDEFINED_OBJECT — missing domain, matches real PG's typenameTypeId
@@ -28177,6 +28233,8 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			}
 		}
 		return nil
+	case "validateconstraint":
+		return o.validateDomainConstraint(cat, name, s, dbOid)
 	case "dropconstraint":
 		// Capture the constraint's OID before the registry drop (B2.1b).
 		var dropConOID uint32
@@ -28218,10 +28276,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
 		return nil
 	case "setnotnull":
-		// SET NOT NULL — unlike real PG's AlterDomainNotNull, this does not
-		// scan existing table columns of this domain type for already-present
-		// NULL values (validateDomainNotNullConstraint's cross-table walk);
-		// see SetDomainNotNull's doc comment. M0122-0005 domain follow-up.
+		if d, ok := cat.LookupDomain(name, dbOid); ok && !d.NotNull {
+			if err := o.validateDomainNotNull(cat, name, dbOid); err != nil {
+				return err
+			}
+		}
 		oldNN := o.domainNotNullOID(cat, name, dbOid)
 		if !cat.SetDomainNotNull(name, true, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}

@@ -223,6 +223,16 @@ func extendedQueryErrorFromVerb(ve *txnVerbError) *extendedQueryError {
 			}
 		case libpq.FieldWhere:
 			qerr.Context = f.Value
+		case libpq.FieldSchema:
+			qerr.Object.Schema = f.Value
+		case libpq.FieldTable:
+			qerr.Object.Table = f.Value
+		case libpq.FieldColumn:
+			qerr.Object.Column = f.Value
+		case libpq.FieldDataType:
+			qerr.Object.DataType = f.Value
+		case libpq.FieldConstraint:
+			qerr.Object.Constraint = f.Value
 		}
 	}
 	return qerr

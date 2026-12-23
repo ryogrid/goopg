@@ -28,6 +28,8 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_ls_dir":    pgLsDir,
 	"pg_stat_file": pgStatFile,
 
+	"generate_subscripts": generateSubscripts,
+
 	"pg_logical_slot_get_binary_changes":  pgLogicalSlotGetBinaryChanges,
 	"pg_logical_slot_peek_binary_changes": pgLogicalSlotPeekBinaryChanges,
 	"pg_logical_slot_get_changes":         pgLogicalSlotGetChanges,
@@ -39,6 +41,33 @@ var builtinSRFFuncs = map[string]builtinSRFFunc{
 	"pg_available_extensions":         pgAvailableExtensions,
 	"pg_available_extension_versions": pgAvailableExtensionVersions,
 	"pg_extension_update_paths":       pgExtensionUpdatePaths,
+}
+
+// generateSubscripts is generate_subscripts (arrayfuncs.c) in a target list.
+func generateSubscripts(_ *Context, args []Datum) ([]Row, error) {
+	dim := args[1].Int
+	lower, n := int64(1), int64(0)
+	text := args[0].StringValue()
+	if bounds, elems, ok := strings.Cut(text, "="); ok && strings.HasPrefix(bounds, "[") {
+		text = elems
+		if d := strings.Split(strings.Trim(bounds, "[]"), "]["); dim >= 1 && dim <= int64(len(d)) {
+			if _, err := fmt.Sscanf(d[dim-1], "%d:", &lower); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if shape, ok := arrayTextShape(text); ok && dim >= 1 && dim <= int64(len(shape)) {
+		n = int64(shape[dim-1])
+	}
+	rows := make([]Row, n)
+	for i := range rows {
+		k := int64(i)
+		if len(args) == 3 && args[2].BoolValue() {
+			k = n - 1 - k
+		}
+		rows[i] = Row{NewIntDatum(lower + k)}
+	}
+	return rows, nil
 }
 
 // pgTimezoneNames is datetime.c pg_timezone_names(): every zone of the tz

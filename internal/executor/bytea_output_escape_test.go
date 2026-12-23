@@ -194,23 +194,14 @@ func TestCopyTextByteaHonorsByteaOutput(t *testing.T) {
 	}
 }
 
-// TestCopyByteaAcceptsStringAggResult is a Round-2 review regression guard:
-// string_agg(bytea, bytea) advertises its column as `bytea` (pg_proc OID
-// 3545, RetType 17) but returns its accumulated result as a KindString datum
-// (already output-function text — see operators_join_agg.go's finishAgg
-// "string_agg" case), NOT a KindBytes datum. An earlier version of
-// datumToCopyText's new "bytea" case rejected anything that was not
-// KindBytes outright, which turned this reachable, previously-working query
-// into a hard error:
+// TestCopyByteaAcceptsStringAggResult: string_agg(bytea, bytea) is a bytea, in the
+// plan and as a value.
 //
 //	CREATE TABLE zs(id int, b bytea);
 //	INSERT INTO zs VALUES (1,'\x0102'),(2,'\xff5c'),(3,'\x41');
 //	COPY (SELECT string_agg(b,','::bytea) FROM zs) TO STDOUT;
 //
-// PG 18.3 and goopg@HEAD both answer `\x01022cff5c2c41`. The fix mirrors the
-// shape dispatch.go's appendTypedCellText (SELECT wire) already uses: render
-// for KindBytes, pass a KindString straight through (it is already rendered
-// text), error only on anything else.
+// PG 18.3 answers `\x01022cff5c2c41`.
 func TestCopyByteaAcceptsStringAggResult(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -220,10 +211,8 @@ func TestCopyByteaAcceptsStringAggResult(t *testing.T) {
 	if colType != "bytea" {
 		t.Fatalf("planner-advertised column type = %q, want %q", colType, "bytea")
 	}
-	if d.Kind != KindString {
-		t.Fatalf("string_agg(bytea) result Kind = %d, want KindString (%d) — "+
-			"if this changed, the regression this guard exists for no longer applies "+
-			"and the guard should be revisited, not just re-asserted", d.Kind, KindString)
+	if d.Kind != KindBytes {
+		t.Fatalf("string_agg(bytea) result Kind = %d, want KindBytes (%d)", d.Kind, KindBytes)
 	}
 
 	col := catalog.Column{Name: "b", Type: catalog.Type{Name: colType}}

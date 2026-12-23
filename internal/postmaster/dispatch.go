@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/utils/misc"
-	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mb"
@@ -1719,6 +1717,10 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	readBool("enable_nestloop", &ps.EnableNestLoop)
 	readBool("enable_memoize", &ps.EnableMemoize)
 	readBool("enable_partitionwise_join", &ps.EnablePartitionwiseJoin)
+	readBool("enable_partition_pruning", &ps.EnablePartitionPruning)
+	if eff, ok := get("constraint_exclusion"); ok {
+		ps.ConstraintExclusion = optimizer.ConstraintExclusionNamed(eff)
+	}
 	readBool("enable_async_append", &ps.EnableAsyncAppend)
 	readBool("enable_hashagg", &ps.EnableHashAgg)
 	readBool("enable_presorted_aggregate", &ps.EnablePresortedAggregate)
@@ -1856,6 +1858,8 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		float(ps.GeqoSeed),
 		bit(ps.EnableMemoize),
 		bit(ps.EnablePartitionwiseJoin),
+		bit(ps.EnablePartitionPruning),
+		strconv.Itoa(int(ps.ConstraintExclusion)),
 		bit(ps.EnableAsyncAppend),
 		float(ps.HashMemMultiplier),
 		// C-19g's remainder: the parallel block. It used to be excluded
@@ -2110,26 +2114,6 @@ func searchPathSchemas(sess *misc.SessionRegistry) []string {
 		return []string{"public"}
 	}
 	return parseSearchPathSchemas(eff)
-}
-
-// publicSchemaVisible reports whether "public" is visible on the effective
-// search_path, mirroring internal/executor/expr.go's regObjectSchemaVisible
-// (used there to decide regproc/regoperator/regtype schema-qualification).
-// Unlike searchPathSchemas above, an explicitly empty search_path (pg_dump's
-// search_path=”, ALWAYS_SECURE_SEARCH_PATH_SQL) is NOT defaulted back to
-// public here — it correctly yields no visible schemas, forcing
-// RegtypeName's caller to schema-qualify a user-defined type name.
-// getSetting is nil-safe (a nil executor.Context.GetSetting, or no session
-// at all) and falls back to the same default search_path executor/expr.go's
-// searchPathSchemas uses. M0122-0005 pg_typeof()::oid follow-up.
-func publicSchemaVisible(getSetting func(name string) (string, bool)) bool {
-	sp := `"$user", public`
-	if getSetting != nil {
-		if eff, ok := getSetting("search_path"); ok {
-			sp = eff
-		}
-	}
-	return slices.Contains(misc.SearchPath(sp), "public")
 }
 
 func compatNoopCommandTag(sql string) (string, bool) {
@@ -3725,6 +3709,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		}
 	}
 
+	out := schemaOutput(ctx, schema)
 	var rowCount int64
 	for {
 		slot, err := op.Next()
@@ -3744,6 +3729,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 				_ = op.Close()
 				return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 			}
+			out.NextRow()
 			// M0092-0004: per-connection scratch buffers back the
 			// wire frame so the simple-query result loop is O(1)
 			// allocation across rows AND statements.
@@ -3754,11 +3740,7 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 					continue
 				}
 				start := len(valueBuf)
-				if i < len(schema) {
-					valueBuf = s.appendSessionCellText(valueBuf, d, schema[i].Type, ctx)
-				} else {
-					valueBuf = d.AppendValueText(valueBuf)
-				}
+				valueBuf = out.Append(valueBuf, i, d)
 				cell := valueBuf[start:len(valueBuf)]
 				if cell == nil {
 					// Non-null Datum rendered to zero bytes (empty
@@ -3946,188 +3928,9 @@ func rowsAffected(op executor.Operator) int64 {
 	return 0
 }
 
-// appendSessionCellText is appendTypedCellText for a session: the names that
-// stand for OIDs are those of its database and depend on its search_path.
-func (s *Server) appendSessionCellText(dst []byte, d executor.Datum, typ catalog.Type, ctx *executor.Context) []byte {
-	if d.Kind == executor.KindInt && !typ.IsArray && len(typ.Name) > 3 && strings.EqualFold(typ.Name[:3], "reg") && executor.IsRegIdentifierTypeName(typ.Name) {
-		return append(dst, executor.RegOutSession(ctx, typ.Name, uint32(d.Int))...)
-	}
-	return s.appendTypedCellText(dst, d, typ, ctx.GetSetting)
-}
-
-// appendTypedCellText formats a single result-row cell according to its
-// declared column type, matching PostgreSQL's per-type output function
-// (float4out/float8out/bpcharout/date_out/time_out/timetz_out/byteaout/
-// regclassout). Shared by the simple-query streaming path
-// (dispatchSimpleQueryViaExecutor) and the extended-query materializing path
-// (executeExtendedQueryViaExecutor) so both protocols render a given column
-// type identically — the extended path previously only special-cased
-// float4/float8 and fell back to AppendValueText for everything else,
-// diverging from simple-query on date/time/timetz/bytea/regclass columns.
-// visible is the regprocedure arglist's per-arg-type visibility predicate
-// (73rd slice, deferral row 1342); an empty variadic keeps RegOut's
-// bare-arglist behavior, so the ~30 direct-call test callers need no edit.
-func (s *Server) appendTypedCellText(dst []byte, d executor.Datum, typ catalog.Type, getSetting func(name string) (string, bool), visible ...func(schema string) bool) []byte {
-	switch strings.ToLower(typ.Name) {
-	case "money":
-		// cash_out ("$1,234.56"): goopg's money Datum is a scale-2 numeric of
-		// the Cash value. M0149-0001k1.
-		monetary := "C"
-		if getSetting != nil {
-			if v, ok := getSetting("lc_monetary"); ok {
-				monetary = v
-			}
-		}
-		return append(dst, executor.MoneyTextLocale(d, monetary)...)
-	case "float4", "real":
-		// float4/real uses float32 precision (~7 significant digits).
-		// Use strconv bit=32 so the shortest float32 round-trip representation
-		// is produced (e.g. 4.56789e+15 not 4.567889919082496e+15). M0097-0022.
-		return appendFloatText(dst, d, 32)
-	case "float8", "double precision", "double":
-		// float8/float4 values must display in PostgreSQL's output format:
-		// scientific notation for very large/small values, shortest decimal
-		// for normal ones. Convert KindNumeric to float64 and use %g. M0097-0003.
-		return appendFloat8Text(dst, d)
-	case "char", "bpchar":
-		// The comment this replaces claimed bpcharout trims via bcTruelen; it
-		// does not — bpcharout is a bare TextDatumGetCString
-		// (postgres/src/backend/utils/adt/varchar.c), so PG sends all N
-		// declared characters. Measured on PG 18.3: `SELECT c` from a
-		// `char(10)` holding 'ab' returns 10 bytes, goopg returned 2. Input
-		// coercion stores the value trimmed by design (codec.go's
-		// coerceTextLikeDatum), so the declared width is restored here, by the
-		// same catalog.PadBpchar the COPY and pgoutput renderers call.
-		// M0119-0006 (57th slice).
-		if d.Kind == executor.KindString {
-			return append(dst, catalog.PadBpchar(typ, d.StringValue())...)
-		}
-		return d.AppendValueText(dst)
-	case "date":
-		// Date columns render per the session's DateStyle GUC (style x
-		// order), matching PostgreSQL's date_out/EncodeDateOnly. Previously
-		// hardcoded ISO regardless of `SET datestyle`. M0097-0004,
-		// M-NIGHTLY (run 20260714-011651) DateStyle output-rendering
-		// follow-up.
-		if d.Kind == executor.KindTime && !d.IsTimestampNotFinite() {
-			style, order := "ISO", "MDY"
-			if getSetting != nil {
-				if v, ok := getSetting("datestyle"); ok {
-					style, order = misc.ParseDateStyleValue(v)
-				}
-			}
-			return append(dst, misc.FormatDate(d.TimeValue(), style, order)...)
-		}
-		return d.AppendValueText(dst)
-	case "timestamp":
-		// Timestamp columns render per the session's DateStyle GUC (style x
-		// order), matching PostgreSQL's EncodeDateTime with print_tz=false.
-		// Previously hardcoded ISO regardless of `SET datestyle`. M-NIGHTLY
-		// (run 20260714-011651) DateStyle output-rendering follow-up.
-		if d.Kind == executor.KindTime && !d.IsTimestampNotFinite() {
-			style, order := "ISO", "MDY"
-			if getSetting != nil {
-				if v, ok := getSetting("datestyle"); ok {
-					style, order = misc.ParseDateStyleValue(v)
-				}
-			}
-			return append(dst, misc.FormatTimestamp(d.TimeValue(), style, order)...)
-		}
-		return d.AppendValueText(dst)
-	case "timestamptz":
-		// timestamptz_out: convert the stored (UTC) instant into the session's
-		// TimeZone GUC and print the zone, which plain `timestamp` above does
-		// not. Split off from the shared "timestamp" case in M0119-0006 —
-		// before that, goopg printed a timestamptz with no zone at all and
-		// never left UTC, so under `SET TimeZone` the text READ as a different
-		// instant than the one stored.
-		if d.Kind == executor.KindTime && !d.IsTimestampNotFinite() {
-			style, order := "ISO", "MDY"
-			zone := ""
-			if getSetting != nil {
-				if v, ok := getSetting("datestyle"); ok {
-					style, order = misc.ParseDateStyleValue(v)
-				}
-				if v, ok := getSetting("timezone"); ok {
-					zone = v
-				}
-			}
-			return append(dst, misc.FormatTimestampTZ(d.TimeValue(), style, order, zone)...)
-		}
-		return d.AppendValueText(dst)
-	case "time":
-		// Time columns display as HH:MM:SS[.ffffff] with column precision. M0097-0004.
-		if d.Kind == executor.KindTime {
-			return appendTimeText(dst, d, typ)
-		}
-		return d.AppendValueText(dst)
-	case "timetz":
-		// Timetz displays as HH:MM:SS[.ffffff]±HH[:MM]. M0097-0004.
-		if d.Kind == executor.KindTime {
-			dst = appendTimeText(dst, d, typ)
-			return appendTimeTZOffset(dst, d.TimeTZOffsetSecs())
-		}
-		return d.AppendValueText(dst)
-	case "bytea":
-		// Bytea values render per the session's `bytea_output` GUC: hex
-		// (\xhexstring, the default) or escape (PG's traditional backslash-
-		// octal format). Previously hardcoded hex regardless of the GUC.
-		// M0097-0035, M0134-0001 S12.
-		if d.Kind == executor.KindBytes {
-			mode := "hex"
-			if getSetting != nil {
-				if v, ok := getSetting("bytea_output"); ok {
-					mode = v
-				}
-			}
-			return append(dst, array.ByteaOutStyled(d.BytesValue(), mode)...)
-		}
-		return d.AppendValueText(dst)
-	case "regclass", "regproc", "regprocedure", "regtype", "regrole", "regcollation", "regnamespace", "regoper", "regoperator":
-		// OID values of the reg* family display as the object's name
-		// (regclassout/regprocout/regprocedureout/regtypeout/regroleout/
-		// regcollationout) — a direct SELECT of a reg* column, pg_authid.rolname,
-		// pg_type.typinput, pg_typeof(...), an <oid>::reg* cast, etc. Rendered
-		// through the SAME executor.RegOut the COPY TO path (datumToCopyText)
-		// uses, so SELECT and COPY cannot drift apart again (Hard-won Rule #2,
-		// pattern_sibling_paths_must_agree; M0119-0006 68th slice). RegOut
-		// implements each reg*out's three-verdict shape: OID 0 (InvalidOid) →
-		// "-" (matching the ::reg* CastExpr special-cases in executor/expr.go),
-		// a catalog hit → the name (regtype schema-qualified when "public" is
-		// NOT visible on the session's effective search_path — e.g. pg_dump's
-		// search_path='' — matching real regtypeout; M0122-0005 pg_typeof()::oid
-		// follow-up), a dangling OID → numeric (RoleNameForOID/regroleout
-		// already render the numeral for a since-dropped role).
-		if d.Kind == executor.KindInt {
-			var argVisible func(s string) bool
-			if len(visible) > 0 {
-				argVisible = visible[0]
-			}
-			if argVisible != nil {
-				return append(dst, executor.RegOutVisible(typ.Name, uint32(d.Int), s.cfg.Catalog, argVisible)...)
-			}
-			return append(dst, executor.RegOutArgVisible(typ.Name, uint32(d.Int),
-				s.cfg.Catalog, !publicSchemaVisible(getSetting), argVisible)...)
-		}
-		return d.AppendValueText(dst)
-	case "xid8":
-		// xid8 is a 64-bit UNSIGNED transaction ID (xid8out, xid.c) but
-		// goopg's Datum.Int carries it as a signed int64 (e.g. the wrapped
-		// literal '-1'::xid8 stores the two's-complement bit pattern for
-		// 2^64-1). The default AppendValueText below does a plain SIGNED
-		// strconv.AppendInt and would render such a value as "-1" instead of
-		// "18446744073709551615" — the same unsigned-vs-signed mismatch the
-		// binary/COPY encoders already avoid via pgUnsignedIDFromDatum
-		// (internal/executor/codec.go); this is the TEXT-protocol twin,
-		// M0134-0087 (xid.sql sizing) uncovering the same class the
-		// binary path fixed earlier without extending it here.
-		if d.Kind == executor.KindInt {
-			return strconv.AppendUint(dst, uint64(d.Int), 10)
-		}
-		return d.AppendValueText(dst)
-	default:
-		return d.AppendValueText(dst)
-	}
+// schemaOutput holds the output functions of the columns of a result.
+func schemaOutput(ctx *executor.Context, schema optimizer.Schema) *executor.RowOutput {
+	return executor.NewRowOutput(ctx, len(schema), func(i int) catalog.Type { return schema[i].Type })
 }
 
 // maybeConvertCellsForClientEncoding transcodes each non-nil DataRow cell from
@@ -4168,144 +3971,6 @@ func (s *Server) maybeConvertCellsForClientEncoding(cells [][]byte, getSetting f
 		cells[i] = converted
 	}
 	return cells
-}
-
-// appendFloat8Text formats a datum for wire output as a float8/float4 value.
-// Uses strconv.FormatFloat so large/small values display in scientific notation
-// appendFloatText formats a datum for wire output using the specified bitSize (32 or 64).
-// bitSize=32 gives float32 precision (shortest round-trip via float32), bitSize=64 gives float8.
-func appendFloatText(dst []byte, d executor.Datum, bitSize int) []byte {
-	if d.IsNull() {
-		return dst
-	}
-	var f float64
-	switch d.Kind {
-	case executor.KindInt:
-		if bitSize == 32 {
-			f = float64(float32(d.Int))
-		} else {
-			f = float64(d.Int)
-		}
-	case executor.KindString:
-		s := d.StringValue()
-		if parsed, err := strconv.ParseFloat(s, bitSize); err == nil {
-			f = parsed
-		} else {
-			return append(dst, s...)
-		}
-	default:
-		s := d.Format()
-		if parsed, err := strconv.ParseFloat(s, bitSize); err == nil {
-			f = parsed
-		} else {
-			return append(dst, s...)
-		}
-	}
-	// PostgreSQL float4out/float8out: shortest round-trip decimal with PG's
-	// fixed-vs-scientific exponent thresholds (differs per type — see PGFloatOut).
-	return append(dst, executor.PGFloatOut(f, bitSize)...)
-}
-
-// (e.g. 1.2345678901234e+200) matching PostgreSQL's float8out behavior. M0097-0003.
-func appendFloat8Text(dst []byte, d executor.Datum) []byte {
-	if d.IsNull() {
-		return dst
-	}
-	// Convert datum to float64.
-	var f float64
-	switch d.Kind {
-	case executor.KindInt:
-		f = float64(d.Int)
-	case executor.KindString:
-		s := d.StringValue()
-		if parsed, err := strconv.ParseFloat(s, 64); err == nil {
-			f = parsed
-		} else {
-			// NaN / infinity / unparseable — return as-is.
-			return append(dst, s...)
-		}
-	default:
-		// KindNumeric: convert via text representation.
-		s := d.Format()
-		if parsed, err := strconv.ParseFloat(s, 64); err == nil {
-			f = parsed
-		} else {
-			return append(dst, s...)
-		}
-	}
-	// PostgreSQL's float8out uses the shortest round-trip representation with
-	// PG's fixed-vs-scientific exponent thresholds; PGFloatOut also renders the
-	// canonical special-value names (Infinity/-Infinity/NaN).
-	return append(dst, executor.PGFloatOut(f, 64)...)
-}
-
-// appendTimeText formats a KindTime datum as a time-of-day string matching PostgreSQL's
-// time output format: HH:MM:SS with optional fractional seconds up to the declared precision.
-// Precision 0 → "HH:MM:SS", precision N → "HH:MM:SS.ffffff" (N digits). M0097-0004.
-func appendTimeText(dst []byte, d executor.Datum, _ catalog.Type) []byte {
-	if d.IsNull() {
-		return dst
-	}
-	t := d.TimeValue()
-	h := t.Hour()
-	m := t.Minute()
-	s := t.Second()
-	ns := t.Nanosecond()
-	// 24:00:00 is stored as 1970-01-02 00:00:00 (next-day midnight).
-	if t.Day() == 2 && t.Month() == 1 && t.Year() == 1970 && h == 0 && m == 0 && s == 0 && ns == 0 {
-		return append(dst, "24:00:00"...)
-	}
-
-	dst = append(dst, byte('0'+h/10), byte('0'+h%10), ':',
-		byte('0'+m/10), byte('0'+m%10), ':',
-		byte('0'+s/10), byte('0'+s%10))
-
-	// Fractional seconds — only emit when non-zero. The declared precision is
-	// applied at INPUT now (roundTimeDatumToPrecision → AdjustTimeForTypmod), so
-	// the stored value already holds at most its precision's non-zero fractional
-	// digits and the render is verbatim: format the full 6 microsecond digits,
-	// strip trailing zeros. M0119-0006 (62nd slice).
-	if ns != 0 {
-		micro := ns / 1000
-		frac := make([]byte, 6)
-		for i := 5; i >= 0; i-- {
-			frac[i] = byte('0' + micro%10)
-			micro /= 10
-		}
-		// Strip trailing zeros.
-		for len(frac) > 0 && frac[len(frac)-1] == '0' {
-			frac = frac[:len(frac)-1]
-		}
-		if len(frac) > 0 {
-			dst = append(dst, '.')
-			dst = append(dst, frac...)
-		}
-	}
-	return dst
-}
-
-// appendTimeTZOffset appends the timezone offset to dst in PostgreSQL's format:
-// "+HH", "+HH:MM" or "+HH:MM:SS", and the same with "-". offsetSecs is seconds east of UTC.
-// UTC (0) is rendered as "+00".
-func appendTimeTZOffset(dst []byte, offsetSecs int) []byte {
-	if offsetSecs < 0 {
-		dst = append(dst, '-')
-		offsetSecs = -offsetSecs
-	} else {
-		dst = append(dst, '+')
-	}
-	h := offsetSecs / 3600
-	m := (offsetSecs % 3600) / 60
-	sec := offsetSecs % 60
-	dst = append(dst, byte('0'+h/10), byte('0'+h%10))
-	// EncodeTimezone: minutes when either part is nonzero, seconds when set.
-	if m != 0 || sec != 0 {
-		dst = append(dst, ':', byte('0'+m/10), byte('0'+m%10))
-	}
-	if sec != 0 {
-		dst = append(dst, ':', byte('0'+sec/10), byte('0'+sec%10))
-	}
-	return dst
 }
 
 // typeOIDFor maps a built-in goopg type name to the pg_type.oid the wire
@@ -4490,6 +4155,7 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 		}
 	}
 
+	out := schemaOutput(ectx, schema)
 	var rowCount int64
 	for _, row := range rows {
 		if schema != nil {
@@ -4500,7 +4166,7 @@ func (s *Server) executeFetch(ctx context.Context, w *libpq.FrameWriter, ectx *e
 					continue
 				}
 				start := len(valueBuf)
-				valueBuf = s.cursorCell(valueBuf, d, cur, i, ectx)
+				valueBuf = out.Append(valueBuf, i, d)
 				cell := valueBuf[start:len(valueBuf)]
 				if cell == nil {
 					// Non-null Datum rendered to zero bytes (empty

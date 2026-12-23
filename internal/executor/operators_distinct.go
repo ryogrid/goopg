@@ -101,7 +101,7 @@ func (o *distinctOp) Open(ctx *Context) error {
 			continue
 		}
 		seen[string(keyBuf)] = struct{}{}
-		o.rows = append(o.rows, cloneRow(row))
+		o.rows = append(o.rows, cloneRowOwned(row))
 	}
 	if o.unordered {
 		return nil

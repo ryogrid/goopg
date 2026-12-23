@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/catalog"
+
 )
 
 // goopg carries an array value as its text form, so array_in's work for date and
@@ -36,14 +37,6 @@ func datetimeElemName(name string) (string, bool) {
 		return "timestamptz", true
 	}
 	return "", false
-}
-
-// datetimeElemText is the element type's output function for a value of that type.
-func datetimeElemText(d Datum, elem string, ctx *Context) string {
-	if elem == "time" {
-		return timeOfDayText(d)
-	}
-	return formatDatumDateStyle(d, ctx)
 }
 
 // timeOfDayText is time_out: the clock, with fractional digits only when present.
@@ -100,7 +93,7 @@ func normalizeDatetimeArray(text, elem string, pos int, ctx *Context) (string, e
 		if err != nil {
 			return err
 		}
-		out.WriteString(quoteArrayTextElem(datetimeElemText(v, elem, ctx)))
+		out.WriteString(quoteArrayTextElem(fieldText(ctx, catalog.Type{Name: elem}, v)))
 		return nil
 	}
 	var level func() bool
@@ -185,15 +178,4 @@ func normalizeDatetimeArray(text, elem string, pos int, ctx *Context) (string, e
 		return malformed()
 	}
 	return out.String(), nil
-}
-
-// normalizeConstructedDatetimeArray applies array_in's rule to ARRAY[...] when its
-// element type is a date or time type, so an untyped element takes that type too.
-func normalizeConstructedDatetimeArray(x *optimizer.FuncCall, text string, ctx *Context) (string, error) {
-	t := optimizer.ExprType(x)
-	elem, ok := datetimeElemName(strings.TrimSuffix(strings.ToLower(t.Name), "[]"))
-	if !ok {
-		return text, nil
-	}
-	return normalizeDatetimeArray(text, elem, x.Pos(), ctx)
 }

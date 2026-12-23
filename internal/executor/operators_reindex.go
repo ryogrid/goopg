@@ -360,7 +360,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, tbl)
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
@@ -382,7 +382,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	newRel.RelOid = o.ctx.Catalog.AllocOID()
 	scheduled := createdRewriteStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
 		if !scheduled {
 			_ = removeRelationStorage(o.ctx.Pool, o.ctx.FSM, o.ctx.VM, newRel, false)
 		}
@@ -798,14 +798,14 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, tbl)
 	}
 	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
 	// RelationCreateStorage's pending delete: an abort removes the copy.
 	scheduled := createdRewriteStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
+	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
 		o.removeShadowFile(shadowRel)
 		return indexShadow{}, buildErr
@@ -1010,7 +1010,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, idx.Table)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, idx.Table)
 	}
 	dop := &ddlOp{ctx: o.ctx}
 	copyName := parser.ObjectName{Schema: idx.Schema, Name: name}

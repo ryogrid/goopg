@@ -120,7 +120,7 @@ func withLocalJoins(n Node) Node {
 }
 
 // rowCopies are the relations whose rows the scan of c copies. The inner side of
-// a semi join has no row marks.
+// a semi join has no row marks here (doc 10 §10).
 func (c *FdwRelContext) rowCopies() []*FdwRelContext {
 	switch {
 	case c.Upper != nil:

@@ -5,6 +5,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // OperatorCall is an operator expression resolved through pg_operator, as an
@@ -52,17 +53,55 @@ type OperatorResolution struct {
 	BuiltinOperator string
 }
 
+// estimators maps pg_proc's restriction estimators to a built-in operator that
+// is estimated by them.
+var estimators = map[uint32]parser.OpCode{
+	101: parser.OpEq, 102: parser.OpNe, 103: parser.OpLt, 104: parser.OpGt, 336: parser.OpLe, 337: parser.OpGe,
+}
+
+// analysisError gives an error of package parsefunc its position.
+func analysisError(pos int, err error) error {
+	if e, ok := err.(*parsefunc.Error); ok {
+		return &PlanError{Pos: pos, Code: e.Code, Message: e.Message, Detail: e.Detail, Hint: e.Hint}
+	}
+	return err
+}
+
 // ResolveOperator selects an operator for the operands as parse_oper.c does; the
-// error is a *PlanError. The expression resolver of postgres_fdw, which knows
-// PostgreSQL's operators and coercion rules, sets it.
-var ResolveOperator func(cat catalog.Catalog, pos int, op parser.OperatorName, args []Expr) (*OperatorResolution, error)
+// error is a *PlanError.
+func ResolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args []Expr) (res *OperatorResolution, err error) {
+	c := parsefunc.NewCatalog(cat)
+	defer func() {
+		if p := recover(); p != nil {
+			u, ok := p.(parsefunc.Unresolved)
+			if !ok {
+				panic(p)
+			}
+			res, err = &OperatorResolution{Builtin: true}, &PlanError{Pos: pos, Code: "0A000", Message: "cannot resolve operator " + op.String() + ": " + u.Reason}
+		}
+	}()
+	o, err := c.ResolveOperator(op, argTyper{c}.args(args))
+	if err != nil || o.Builtin {
+		return &OperatorResolution{Builtin: o.Builtin}, analysisError(pos, err)
+	}
+	p := o.Proc
+	call := &OperatorCall{OID: o.OID, Schema: o.Schema, Name: o.Name, Quantifier: op.Quantifier,
+		Proc: p.OID, ProcSchema: p.Schema, ProcName: p.Name, Strict: p.Strict, Volatile: p.Volatile, Cost: p.Cost, Restrict: estimators[o.Restrict]}
+	if o.Elem != 0 {
+		call.Elem = c.GoopgTypeName(o.Elem)
+	}
+	res = &OperatorResolution{Call: call, Result: c.GoopgTypeName(o.RetType), Display: o.Display, BuiltinOperator: o.BuiltinName}
+	for i, t := range o.Coerce {
+		if t != 0 {
+			res.Coerce[i] = c.GoopgTypeName(t)
+		}
+	}
+	return res, nil
+}
 
 // resolveNamedOperator is make_op for an operator without an OpCode.
 func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args []Expr) (Expr, error) {
 	unsupported := &PlanError{Pos: pos, Code: "0A000", Message: fmt.Sprintf("unsupported operator %q", op.Name)}
-	if ResolveOperator == nil {
-		return nil, unsupported
-	}
 	r, err := ResolveOperator(cat, pos, op, args)
 	if err != nil {
 		return nil, err
@@ -91,7 +130,7 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 		return nil, false, nil
 	}
 	name := code.String()
-	if !catalog.UserOperatorNamed(cat, name) || ResolveOperator == nil {
+	if !catalog.UserOperatorNamed(cat, name) {
 		return nil, false, nil
 	}
 	r, err := ResolveOperator(cat, pos, parser.OperatorName{Name: name}, args)
@@ -107,11 +146,25 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	return operatorFuncCall(pos, r, args), true, nil
 }
 
+// overBaseType is an operand of a built-in operator: a domain's operators are
+// those of its base type (oper() through getBaseType).
+func overBaseType(cat catalog.Catalog, e Expr) Expr {
+	name := exprType(e).Name
+	if cat == nil || name == "" || name == "text" || name == "unknown" || name == "record" || catalog.TypeNameToOID(name) != catalog.OIDText {
+		return e
+	}
+	c := parsefunc.NewCatalog(cat)
+	if base, ok := c.IsDomain(argTyper{c}.named(exprType(e))); ok {
+		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: c.GoopgTypeName(base), SourceType: name}
+	}
+	return e
+}
+
 // checkArraySublinkOperator looks up the operator of ARRAY(SELECT ...), whose
 // type the analyzer does not know.
 func checkArraySublinkOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
 	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
-	if cat == nil || ResolveOperator == nil || !isSublink(l) && !isSublink(r) {
+	if cat == nil || !isSublink(l) && !isSublink(r) {
 		return nil
 	}
 	if res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r}); err != nil && res != nil && res.Builtin {
@@ -134,6 +187,24 @@ func noteUserOperator(cat catalog.Catalog, pos int, schema string) {
 	}
 }
 
+// isConditionLeaf says that e has a type that is known for certain.
+func isConditionLeaf(e Expr) bool {
+	_, column := e.(*ColumnRef)
+	_, integer := e.(*IntegerConst)
+	_, numeric := e.(*NumericConst)
+	return column || integer || numeric
+}
+
+// coerceToBoolean is coerce_to_boolean (parse_coerce.c) for the condition of a
+// clause: a string literal becomes a boolean.
+func coerceToBoolean(e *Expr, construct string) error {
+	if s, ok := (*e).(*StringConst); ok && !s.BitString && (s.Type.Name == "" || s.Type.Name == UnknownTypeName) {
+		*e = &CastExpr{pos: s.Pos(), Operand: s, TargetType: "bool", SourceType: "unknown"}
+		return nil
+	}
+	return requireBoolean(*e, construct)
+}
+
 // requireBoolean is coerce_to_boolean for operators the analyzer cannot type:
 // those made by CREATE OPERATOR, and built-in ones with such a namesake.
 func requireBoolean(e Expr, construct string) error {
@@ -149,6 +220,7 @@ func requireBoolean(e Expr, construct string) error {
 		default:
 			return nil
 		}
+	} else if isConditionLeaf(e) {
 	} else if x, ok := e.(*UnaryOp); !ok || x.Op != parser.OpUnaryNeg && x.Op != parser.OpUnaryPos {
 		return nil
 	}

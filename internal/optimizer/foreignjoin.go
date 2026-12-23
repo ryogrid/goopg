@@ -205,7 +205,7 @@ func (s *searchCtx) derivedEquality(ri *restrictInfo, outer RelSet) Expr {
 func (c *FdwRelContext) joinable() bool {
 	seen := map[int]bool{}
 	for _, b := range c.BaseContexts() {
-		if b.Scan.target && (b.Scan.joinsHere || !c.onlyInnerJoins()) {
+		if b.Scan.target && (b.Scan.joinsHere || !c.joinsOfTargetOK()) {
 			return false
 		}
 		if b.Scan.NeedCtid && !b.Scan.CtidColumn || b.Scan.SkipIfVanished || b.Scan.RTIndex <= 0 || seen[b.Scan.RTIndex] {
@@ -553,10 +553,10 @@ func (c *FdwRelContext) firstUse(i int) (n int, inList bool) {
 	if alias == "" {
 		alias = strings.ToLower(rel.Table.Name)
 	}
-	name := strings.ToLower(rel.schema[col].Name)
+	name, key := strings.ToLower(rel.schema[col].Name), rel.needKey
 	find := func(refs *foreignRefs) bool {
 		for _, r := range refs.seq {
-			if (r.qual == "" || r.qual == alias) && (r.col == name || r.col == "*" || r.col == foreignRowRef || r.qual == "" && r.col == alias) {
+			if (r.qual == "" || r.qual == alias || r.qual == key) && (r.col == name || r.col == "*" || r.col == foreignRowRef || r.qual == "" && r.col == alias) {
 				return true
 			}
 			n++

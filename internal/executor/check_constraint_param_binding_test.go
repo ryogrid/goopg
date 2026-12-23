@@ -1,6 +1,9 @@
 package executor
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestCheckConstraintValuesBindAsParams pins review/260831-2 EO1-9:
 // checkConstraints used to re-render each column value with Datum.Format()
@@ -40,6 +43,37 @@ func TestCheckConstraintValuesBindAsParams(t *testing.T) {
 		t.Error("INSERT violating the date CHECK was accepted")
 	} else if ee, ok := err.(*ExecError); !ok || ee.Code != "23514" {
 		t.Errorf("violating INSERT: err = %v, want *ExecError{Code: 23514}", err)
+	}
+}
+
+// TestCheckConstraintSeesWholeValue: the value of a char(n) column was cut to one
+// character, and an unnamed CHECK in PARTITION OF was dropped, so rows that
+// violate the constraint were stored.
+func TestCheckConstraintSeesWholeValue(t *testing.T) {
+	ctx, _, cleanup := newDDLFixture(t)
+	defer cleanup()
+	for _, ddl := range []string{
+		`CREATE TABLE ck_char (c char(3) CHECK (c = 'a'))`,
+		`CREATE TABLE ck_part (a int, b int) PARTITION BY LIST (a)`,
+		`CREATE TABLE ck_part1 PARTITION OF ck_part (CHECK (b > 0)) FOR VALUES IN (1)`,
+	} {
+		if err := runDDL(t, ctx, ddl); err != nil {
+			t.Fatalf("%s: %v", ddl, err)
+		}
+	}
+	for _, c := range []struct{ insert, constraint string }{
+		{`INSERT INTO ck_char VALUES ('ab')`, "ck_char_c_check"},
+		{`INSERT INTO ck_part VALUES (1, -1)`, "ck_part1_b_check"},
+	} {
+		_, err := runSQLCtxErr(t, ctx, c.insert)
+		if ee, ok := err.(*ExecError); !ok || ee.Code != "23514" || !strings.Contains(ee.Message, c.constraint) {
+			t.Errorf("%s: %v", c.insert, err)
+		}
+	}
+	for _, insert := range []string{`INSERT INTO ck_char VALUES ('a')`, `INSERT INTO ck_part VALUES (1, 1)`} {
+		if _, err := runSQLCtxErr(t, ctx, insert); err != nil {
+			t.Errorf("%s: %v", insert, err)
+		}
 	}
 }
 

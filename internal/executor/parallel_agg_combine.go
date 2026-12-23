@@ -393,7 +393,7 @@ func combineUserAggState(ua *catalog.UserAggregate, dst, src *aggRuntime, ctx *C
 			return nil
 		}
 	}
-	out, err := executeSFuncCall(ua.CombineFunc, []Datum{dst.userState, in}, ctx)
+	out, err := executeAggFunc(ua, aggCombine, []Datum{dst.userState, in}, ctx)
 	if sfuncRaised(err) {
 		return err
 	}

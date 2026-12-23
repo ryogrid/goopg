@@ -24,7 +24,7 @@ func TempSchemaName(owner string) string {
 	if owner == "" {
 		return ""
 	}
-	return tempNamespaceName(owner)
+	return TempNamespaceName(owner)
 }
 
 // tempName is name in the temporary schema of the handle's session. only says
@@ -36,7 +36,7 @@ func (c *InMemory) tempName(name parser.ObjectName) (k string, only bool) {
 	if c.tempOwner == "" {
 		return "", false
 	}
-	return tempNamespaceName(c.tempOwner) + "." + name.Name, name.Schema != ""
+	return TempNamespaceName(c.tempOwner) + "." + name.Name, name.Schema != ""
 }
 
 // tempSchemaOIDLocked is the OID of a temporary schema.
@@ -76,7 +76,7 @@ func (c *InMemory) TempVisibility(schema, name string, dbOid ...uint32) (own, hi
 	if c.tempOwner == "" {
 		return false, false
 	}
-	temp := tempNamespaceName(c.tempOwner)
+	temp := TempNamespaceName(c.tempOwner)
 	if schema == temp {
 		return true, false
 	}

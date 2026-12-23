@@ -34,7 +34,7 @@ func resolveForTest(t *testing.T, sql string) Expr {
 	if err != nil {
 		t.Fatalf("parse %q: %v", sql, err)
 	}
-	e, err := ResolveIndexPredicate(pe, exprTypeFixture())
+	e, err := ResolveIndexPredicate(nil, pe, exprTypeFixture())
 	if err != nil || e == nil {
 		t.Fatalf("resolve %q: %v", sql, err)
 	}

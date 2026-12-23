@@ -129,6 +129,31 @@ UNION ALL SELECT count(*) FROM hh;`
 	n.SafePSQL("postgres", "DELETE FROM h WHERE ctid IN (SELECT max(ctid) FROM h1 GROUP BY a) AND tableoid = 'h1'::regclass;"+
 		"DELETE FROM h WHERE ctid IN (SELECT max(ctid) FROM h0 GROUP BY a) AND tableoid = 'h0'::regclass; TRUNCATE hh;"+
 		"INSERT INTO hh SELECT i, 'v'||i FROM generate_series(1,100) i;")
+	// scans says how many partitions each condition scans, and that pruning
+	// changes no result.
+	scans := func(want map[string]int) {
+		t.Helper()
+		for from, n1 := range want {
+			rows := fmt.Sprintf("SELECT count(*), md5(string_agg(t::text, ',' ORDER BY t::text)) FROM %s", from)
+			if got, all := n.SafePSQL("postgres", rows), n.SafePSQL("postgres", "SET enable_partition_pruning = off; "+rows); got != all {
+				t.Errorf("%s: %s with pruning, %s without", from, got, all)
+			}
+			if plan := n.SafePSQL("postgres", "EXPLAIN (COSTS OFF) SELECT * FROM "+from); strings.Count(plan, " on ") != n1 {
+				t.Errorf("%s: not %d partitions in\n%s", from, n1, plan)
+			}
+		}
+	}
+	scans(map[string]int{
+		"dt t WHERE d = '2024-02-05'":                        3,
+		"dt t WHERE d < '2024-01-20' OR d IS NULL":           3,
+		"num t WHERE k = 1.5":                                3,
+		"num t WHERE k > 2.5":                                3,
+		"rn t WHERE z = 11":                                  2,
+		"sub t WHERE a = 1 AND b = 1":                        2,
+		"h t WHERE a = 7 AND b = 't7'":                       2,
+		"hh t WHERE a = 77 AND t = 'v77'":                    3,
+		"ov t WHERE d BETWEEN '2024-02-01' AND '2024-02-28'": 2,
+	})
 	for _, sql := range []string{"INSERT INTO ov VALUES (1, '2024-01-20')", "INSERT INTO ln VALUES (1)"} {
 		if _, err := n.PSQL("postgres", sql); err == nil {
 			t.Errorf("%s: no error", sql)
@@ -169,6 +194,17 @@ UNION ALL SELECT count(*) FROM hh;`
 	n.Start()
 	query("SELECT tableoid::regclass, count(*), sum(id), sum(dbl) FROM dt GROUP BY 1 ORDER BY 1", "dt_1|17|153|306\ndt_2|29|928|1856\ndt_d|15|810|1620")
 	query("SELECT tableoid::regclass, v FROM num ORDER BY k", "num_1|a\nnum_1|b\nnum_1|c\nnum_2|d\nnum_2|e")
+	scans(map[string]int{
+		"dt t WHERE d = '2024-02-05'":                        1,
+		"dt t WHERE d < '2024-01-20' OR d IS NULL":           2,
+		"num t WHERE k = 1.5":                                1,
+		"num t WHERE k > 2.5":                                2,
+		"rn t WHERE z = 11":                                  1,
+		"sub t WHERE a = 1 AND b = 1":                        1,
+		"h t WHERE a = 7 AND b = 't7'":                       1,
+		"hh t WHERE a = 77 AND t = 'v77'":                    1,
+		"ov t WHERE d BETWEEN '2024-02-01' AND '2024-02-28'": 2,
+	})
 	// Neither foreign keys nor triggers saw the moves.
 	query("SELECT * FROM num_fk ORDER BY 1", "1.50\n2.70")
 	query("SELECT count(*) FROM pg_class WHERE relispartition AND relpartbound::text !~ '^{' AND relname !~ '^(ov|ln)_'", "0")

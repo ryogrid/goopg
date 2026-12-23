@@ -3,6 +3,7 @@ package executor
 import (
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -47,6 +48,11 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		args[i] = d
 	}
 	o.rows, o.records, o.idx = nil, nil, 0
+	if o.plan.RecordColumns != nil {
+		var err error
+		o.records, err = callRecordFunction(ctx, r, args, o.plan.RecordColumns, o.plan.Pos())
+		return err
+	}
 	if r.Language == "c" {
 		var err error
 		o.records, err = evalCFunctionSetof(r, args, ctx)
@@ -82,8 +88,11 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 	sch := o.Schema()
 	// When the schema has multiple OUT-parameter columns, the datum is a
 	// composite text "(v1,v2,...)" — decompose it into individual column values.
+	if len(sch) > 1 && d.Kind == KindNull {
+		return asSlot(sch, make(Row, len(sch))), nil
+	}
 	if len(sch) > 1 && d.Kind == KindString {
-		row, err := functionResultRow(o.ctx, d.StringValue(), sch, o.plan.Pos())
+		row, err := functionResultRow(o.ctx, d.StringValue(), sch)
 		if err != nil {
 			return nil, err
 		}
@@ -94,19 +103,28 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 
 // functionResultRow is the columns of a function's record, as values of their
 // types: as text, amounts would sort 11 before 2.
-func functionResultRow(ctx *Context, text string, sch optimizer.Schema, pos int) (Row, error) {
+func functionResultRow(ctx *Context, text string, sch optimizer.Schema) (Row, error) {
 	row := decomposeCompositeText(text, len(sch))
-	for i, d := range row {
-		if d.IsNull() || sch[i].Type.Name == "" || sch[i].Type.Name == "record" || sch[i].Type.Name == "unknown" {
-			continue
+	for i := range row {
+		if t := sch[i].Type; t.Name != "" && t.Name != "record" && t.Name != "unknown" {
+			var err error
+			if row[i], err = CoerceParamToDeclaredType(row[i], typeSpelling(t), ctx); err != nil {
+				return nil, err
+			}
 		}
-		v, err := typedFieldInput(ctx, sch[i].Type, d.StringValue(), pos)
-		if err != nil {
-			return nil, err
-		}
-		row[i] = v
 	}
 	return row, nil
+}
+
+func typeSpelling(t catalog.Type) string {
+	name := t.Name
+	if name == "char" && len(t.Args) > 0 {
+		name = "bpchar" // char(n); "char" alone is the type of one byte
+	}
+	if t.IsArray && !strings.HasSuffix(name, "[]") {
+		name += "[]"
+	}
+	return name
 }
 
 // decomposeCompositeText splits a PostgreSQL composite literal "(v1,v2,...)"

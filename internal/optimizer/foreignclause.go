@@ -6,24 +6,6 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// keepWrittenSides returns a function that gives the first join of item its
-// sides back after RIGHT was turned into LEFT, unless it became an antijoin. The
-// relations are numbered in the order written, in the plan and in the special
-// joins made of the chain, and merged columns and later links refer to the sides
-// as written.
-func keepWrittenSides(item *parser.FromExpr, right parser.RangeVar) func() {
-	return func() {
-		first := &item.Joins[0]
-		if rangeVarPrimaryName(first.Right) == rangeVarPrimaryName(right) || first.Type == parser.JoinAnti {
-			return
-		}
-		item.Base, first.Right = first.Right, item.Base
-		if first.Type == parser.JoinLeft {
-			first.Type = parser.JoinRight
-		}
-	}
-}
-
 // foreignConstantClasses does what generate_base_implied_equalities_const does
 // with an equivalence class that has a constant: each of its columns is compared
 // with the constant, and no two columns with each other. The value of an outer

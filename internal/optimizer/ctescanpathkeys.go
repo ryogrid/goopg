@@ -173,7 +173,7 @@ func (s *searchCtx) addSubqueryLeafAltPaths() {
 		return
 	}
 	for i, rel := range s.levelRels(1) {
-		if i < len(s.relInfos) && s.relInfos[i].subproblemAlts != nil {
+		if i < len(s.relInfos) && (s.relInfos[i].subproblemAlts != nil || s.relInfos[i].lateral != 0) {
 			continue
 		}
 		s.addSubqueryAltPaths(rel)

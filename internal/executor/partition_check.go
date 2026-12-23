@@ -58,7 +58,7 @@ func (o *ddlOp) checkDefaultPartitionContents(parent *catalog.Table, d *partitio
 		if attach {
 			name = leaf.Name
 		}
-		return &ExecError{Code: "23514", Message: fmt.Sprintf("updated partition constraint for default partition \"%s\" would be violated by some row", name)}
+		return (&ExecError{Code: "23514", Message: fmt.Sprintf("updated partition constraint for default partition \"%s\" would be violated by some row", name)}).aboutTable(leaf)
 	})
 }
 
@@ -66,7 +66,7 @@ func (o *ddlOp) checkDefaultPartitionContents(parent *catalog.Table, d *partitio
 // table: its rows must fit the bound, and parent's own partition constraint.
 func (o *ddlOp) checkAttachedRows(parent, child *catalog.Table, d *partition.Desc, b *partition.Bound) error {
 	violated := func(leaf *catalog.Table) error {
-		return &ExecError{Code: "23514", Message: fmt.Sprintf("partition constraint of relation \"%s\" is violated by some row", leaf.Name)}
+		return (&ExecError{Code: "23514", Message: fmt.Sprintf("partition constraint of relation \"%s\" is violated by some row", leaf.Name)}).aboutTable(leaf)
 	}
 	err := o.forEachPartitionKey(parent, child, d.Key, nil, func(leaf *catalog.Table, vals []partition.Value) error {
 		if b.Default {

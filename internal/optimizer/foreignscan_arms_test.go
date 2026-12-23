@@ -19,6 +19,7 @@ var seqScanOnly = map[string]struct {
 	why string
 }{
 	"cardinality.go:IsSmallDimensionSide":              {1, "reads a size hint that only heap scans get"},
+	"scan_input_rewrite.go:findSeqScanOfColumn":        {1, "looks for a scan to make an index scan of"},
 	"considerparallel.go:addBaseRelPartialPaths":       {1, "no parallel foreign scans"},
 	"considerparallel.go:subPlanParallelSafe":          {1, "unknown nodes are unsafe, as a foreign scan is"},
 	"foreigntree.go:memberScan":                        {1, "the scan of the local members, for EXPLAIN"},

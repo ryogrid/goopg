@@ -595,6 +595,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 
+	out := schemaOutput(ectx, schema)
 	var rowCount int64
 	for {
 		slot, err := op.Next()
@@ -616,34 +617,13 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 				return nil, newExtendedQueryError(err)
 			}
 			cells := make([][]byte, len(row))
+			out.NextRow()
 			for i, d := range row {
 				if d.IsNull() {
 					cells[i] = nil
 					continue
 				}
-				// Render through the same per-type formatter the
-				// simple-query path uses (appendTypedCellText) so both
-				// wire protocols agree on float/date/time/timetz/bytea/
-				// regclass output, not just AppendValueText's generic
-				// fallback. M0119-0004 (dispatch_extended vs dispatch
-				// type-switch divergence).
-				if i < len(schema) {
-					cells[i] = s.appendSessionCellText(nil, d, schema[i].Type, ectx)
-					if cells[i] == nil {
-						// Non-null Datum rendered to zero bytes (empty
-						// string/bytea) on a nil dest buffer: append(nil, ...)
-						// with no bytes yields nil, indistinguishable from the
-						// d.IsNull() sentinel above. Coerce to a non-nil
-						// zero-length slice so the DataRow encoder emits
-						// length 0, not the NULL length -1 (M0134-datarow-empty-string).
-						cells[i] = []byte{}
-					}
-					continue
-				}
-				cells[i] = d.AppendValueText(nil)
-				if cells[i] == nil {
-					cells[i] = []byte{}
-				}
+				cells[i] = out.Append([]byte{}, i, d) // not nil, which is NULL
 			}
 			res.Rows = append(res.Rows, cells)
 			rowCount++

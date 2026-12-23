@@ -190,8 +190,7 @@ func isKeyableFor(ri *restrictInfo, outer, inner RelSet) bool {
 // (joinpath.c:2229) and its executor early-outs on the first inner match.
 // goopg's hash-join operator (`join_batch.go:340,363`) already implements the
 // same early-exit/dedup semantics natively — it is not a plain INNER hash in
-// disguise — and is proven correct in production via `unnestExistsExpr`'s
-// hand-built Hash Semi/Anti nodes (M0142-0008a-1 §5's trace-through). So
+// disguise — (M0142-0008a-1 §5's trace-through). So
 // `addPathsToJoinrel` offers a hash path for SEMI/ANTI the same as any other
 // jointype (M0142-0008a-3(iii)) — see `mergeDeclined` below for what is
 // STILL declined: the merge-join executor (`join_merge_stream.go`) has no
@@ -411,8 +410,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	// trace-through (docs/design/0100-0149/m0142-0008a-1-semi-anti-sji-design.md)
 	// confirms `createHashJoinPlan`/`planJoinTypeFor` lower Semi/Anti on the
 	// same footing as INNER/LEFT, the executor's hash-join operator
-	// (`join_batch.go:340,363`) already implements Semi/Anti semantics in
-	// production via `unnestExistsExpr`'s hand-built nodes, and
+	// (`join_batch.go:340,363`) already implements Semi/Anti semantics, and
 	// `hashJoinFinalCostInputFor` fails closed for non-INNER (skips one
 	// PG-specific refinement, never wrong). See jointypeForDirection's
 	// contract note above.

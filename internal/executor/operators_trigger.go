@@ -358,8 +358,10 @@ func lookupTriggerRoutine(ctx *Context, trig *catalog.Trigger) *catalog.Routine 
 		}
 		return rs.LookupByOID(trig.FuncOID)
 	}
-	if len(candidates) == 0 {
-		return nil
+	for _, r := range candidates {
+		if len(r.ArgTypes) == 0 {
+			return r
+		}
 	}
-	return candidates[0]
+	return nil
 }

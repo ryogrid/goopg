@@ -379,7 +379,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.target = true
 		// PostgreSQL joins the append of a tree's members. A join of one member
 		// that also changes it would show its rows to the joins of the others.
-		scan.joinsHere = t.Root != nil || !targetJoinsSafe(from, ctx)
+		scan.joinsHere = t.Root != nil
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil
@@ -390,10 +390,10 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		s := *ch.stmt
 		s.Targets = s.Targets[:1]
 		need := statementNeed(&s, ctx)
+		scan.setNeed(need)
 		if ch.proxy != nil {
-			need.renameColumns(ch, t.Table.Columns)
+			need.renameColumns(ch, scan, t.Table.Columns)
 		}
-		scan.need = need
 	}
 	ch.bound = true
 	return nil
@@ -449,13 +449,14 @@ func (ch *foreignChange) readsTarget() bool {
 
 // renameColumns makes the references to a view's columns also name those of its
 // table.
-func (n *foreignNeed) renameColumns(ch *foreignChange, table []catalog.Column) {
+func (n *foreignNeed) renameColumns(ch *foreignChange, scan *ForeignScan, table []catalog.Column) {
+	key := scan.needKey
 	rename := func(refs *foreignRefs) {
 		written := refs.n
 		add := map[string]bool{}
 		for i, c := range ch.proxy.Columns {
 			by := refs.cols[strings.ToLower(c.Name)]
-			if c.Name != "" && (by[ch.alias] || by[""] || refs.whole[ch.alias] || refs.cols[ch.alias][""]) {
+			if c.Name != "" && (by[ch.alias] || by[""] || key != "" && by[key] || refs.whole[ch.alias] || refs.cols[ch.alias][""]) {
 				add[table[i].Name] = true
 			}
 		}

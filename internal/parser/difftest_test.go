@@ -35,7 +35,7 @@ func canonDump(v reflect.Value) string {
 		first := true
 		for i := 0; i < t.NumField(); i++ {
 			name := t.Field(i).Name
-			if name == "pos" || name == "Pos" || name == "typePos" || name == "usingPos" || name == "targetPos" || name == "KeyConstraintPos" {
+			if name == "pos" || name == "Pos" || name == "typePos" || name == "usingPos" || name == "targetPos" || name == "KeyConstraintPos" || name == "NamePos" {
 				continue // position-stripped canonical form
 			}
 			// A field tagged dump:"omitempty" prints only when set, so adding
@@ -121,7 +121,7 @@ func TestDifferentialSelectCore(t *testing.T) {
 		"SELECT a FROM t OFFSET 5 LIMIT 2",
 		"SELECT a FROM t FETCH FIRST 10 ROWS ONLY",
 		"SELECT a FROM t FETCH NEXT ROWS ONLY",
-		"SELECT a FROM t FETCH FIRST 10 ROWS WITH TIES",
+		"SELECT a FROM t ORDER BY a FETCH FIRST 10 ROWS WITH TIES",
 		"SELECT a FROM t WHERE x > 0 ORDER BY b LIMIT 3 OFFSET 1",
 		"SELECT * FROM t1 JOIN t2 ON t1.id = t2.id",
 		"SELECT * FROM t1 INNER JOIN t2 ON t1.id = t2.id",

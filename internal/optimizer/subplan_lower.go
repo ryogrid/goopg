@@ -145,10 +145,9 @@ func lowerSubPlanParams(root Node, a *paramAlloc) Node {
 // kind.
 //
 // R3-5: the DML cases live HERE rather than inside walkPlanExprs because
-// that walker is shared by ten call sites, and two of them are not
-// detectors that could absorb extra descent harmlessly:
-// remapOuterRefsInSubplan (bushy.go) MUTATES OuterColumnRef.Index, and
-// collectUnnestParams (unnest.go) HARVESTS equijoin pairs. DML nodes are
+// that walker is shared by ten call sites, and one of them is not a
+// detector that could absorb extra descent harmlessly:
+// remapOuterRefsInSubplan (bushy.go) MUTATES OuterColumnRef.Index. DML nodes are
 // already reachable from the shared walker through *CTEDMLPrefix, so
 // teaching it the DML cases in place would newly expose CTE-DML bodies to
 // both. planContainsLateralJoin additionally documents a paired-coverage

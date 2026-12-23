@@ -604,10 +604,6 @@ func NewDropProcedureStmt(pos int, ifExists bool, name ObjectName, names []Objec
 	return &DropProcedureStmt{pos: pos, IfExists: ifExists, Name: name, Names: names, Args: args, Behavior: behavior, ObjKind: objKind}
 }
 
-func NewCallStmt(pos int, name ObjectName, args []Expr, argNames []string) *CallStmt {
-	return &CallStmt{pos: pos, Name: name, Args: args, ArgNames: argNames}
-}
-
 func NewFunctionConfigOp(reset, resetAll bool, name, value string) FunctionConfigOp {
 	return FunctionConfigOp{Reset: reset, ResetAll: resetAll, Name: name, Value: value}
 }

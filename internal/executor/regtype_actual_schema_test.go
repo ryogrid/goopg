@@ -53,7 +53,7 @@ func TestRegtypeOffPathActualSchema(t *testing.T) {
 		{"enum", et.OID, "myschema.mood"},
 		{"domain", dom.OID, "myschema.posint"},
 	} {
-		rows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype", tc.oid))
+		rows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype::text", tc.oid))
 		if len(rows) != 1 || rows[0][0].StringValue() != tc.want {
 			t.Errorf("%d::regtype (off-path, default path) = %v, want %q", tc.oid, rows, tc.want)
 		}
@@ -63,7 +63,7 @@ func TestRegtypeOffPathActualSchema(t *testing.T) {
 	// still renders with its ACTUAL schema — NOT the old "public.mood" that the
 	// hardcoded prefix produced.
 	ctx.GetSetting = func(name string) (string, bool) { return "", true }
-	rows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype", et.OID))
+	rows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype::text", et.OID))
 	if len(rows) != 1 || rows[0][0].StringValue() != "myschema.mood" {
 		t.Errorf("%d::regtype (off-path, search_path='') = %v, want %q", et.OID, rows, "myschema.mood")
 	}
@@ -78,7 +78,7 @@ func TestRegtypeOffPathActualSchema(t *testing.T) {
 	if !found {
 		t.Fatal("public enum not registered")
 	}
-	rows = runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype", pet.OID))
+	rows = runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype::text", pet.OID))
 	if len(rows) != 1 || rows[0][0].StringValue() != "pubmood" {
 		t.Errorf("%d::regtype (on-path, default path) = %v, want %q", pet.OID, rows, "pubmood")
 	}
@@ -117,7 +117,7 @@ func TestRegtypeMixedCaseQuoted(t *testing.T) {
 	et.Name = "MyType" // simulate a case-preserving registry (see NOTE)
 
 	// Off-path under the default search_path → qualified AND quoted.
-	rows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype", et.OID))
+	rows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype::text", et.OID))
 	if len(rows) != 1 || rows[0][0].StringValue() != `myschema."MyType"` {
 		t.Errorf("%d::regtype = %v, want %q", et.OID, rows, `myschema."MyType"`)
 	}
@@ -131,7 +131,7 @@ func TestRegtypeMixedCaseQuoted(t *testing.T) {
 		t.Fatal("public enum not registered")
 	}
 	pet.Name = "PubMood" // simulate a case-preserving registry (see NOTE)
-	rows = runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype", pet.OID))
+	rows = runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype::text", pet.OID))
 	if len(rows) != 1 || rows[0][0].StringValue() != `"PubMood"` {
 		t.Errorf("%d::regtype (on-path) = %v, want %q", pet.OID, rows, `"PubMood"`)
 	}
@@ -167,7 +167,7 @@ func TestRegtypeSiblingAgreementOffPath(t *testing.T) {
 	ctx.GetSetting = func(name string) (string, bool) { return "", true }
 
 	// `::regtype` cast (per-schema predicate from RegObjectSchemaVisible).
-	cast := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype", et.OID))
+	cast := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype::text", et.OID))
 	if len(cast) != 1 {
 		t.Fatalf("%d::regtype = %v", et.OID, cast)
 	}

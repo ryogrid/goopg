@@ -1,0 +1,218 @@
+package analyzer
+
+import (
+	"fmt"
+	"reflect"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
+
+// lateralBar is p_lateral_ok of a ParseNamespaceItem with the reason: a LATERAL
+// item sees the relation, and a reference to it is an error.
+type lateralBar int
+
+const (
+	lateralOK       lateralBar = iota
+	lateralJoinType            // left of a RIGHT or FULL join
+	lateralTarget              // the target of UPDATE or DELETE
+)
+
+type hiddenRel struct {
+	scopeRel
+	ifLateral bool // LATERAL would make it visible
+}
+
+func (r scopeRel) refname() string {
+	if r.alias != "" {
+		return r.alias
+	}
+	return r.table.Name
+}
+
+// isEntryFor is the match of searchRangeTableForRel: by the relation or by the
+// alias.
+func (r scopeRel) isEntryFor(schema, table string) bool {
+	if schema != "" && !r.table.InSchema(schema) {
+		return false
+	}
+	return strings.EqualFold(table, r.table.Name) || schema == "" && strings.EqualFold(table, r.refname())
+}
+
+// lateralRefError is check_lateral_ref_ok (parse_relation.c).
+func (r scopeRel) lateralRefError(pos int) error {
+	if r.lateral == lateralOK {
+		return nil
+	}
+	err := analyzeError(pos, "42P10", fmt.Sprintf("invalid reference to FROM-clause entry for table %q", r.refname()))
+	if r.lateral == lateralTarget {
+		err.Hint = fmt.Sprintf("There is an entry for table %q, but it cannot be referenced from this part of the query.", r.refname())
+	} else {
+		err.Detail = "The combining JOIN type must be INNER or LEFT for a LATERAL reference."
+	}
+	return err
+}
+
+// hideRels are rels where they cannot be referenced. inSubquery says that this
+// is in a subquery beside them, which LATERAL would change.
+func hideRels(rels []scopeRel, inSubquery bool) []hiddenRel {
+	out := make([]hiddenRel, len(rels))
+	for i, r := range rels {
+		out[i] = hiddenRel{scopeRel: r, ifLateral: inSubquery && r.lateral == lateralOK}
+	}
+	return out
+}
+
+// barred are copies of rels as a LATERAL item right of them sees them.
+func barred(rels []scopeRel, bar lateralBar) []scopeRel {
+	out := append([]scopeRel(nil), rels...)
+	for i := range out {
+		if out[i].lateral == lateralOK {
+			out[i].lateral = bar
+		}
+	}
+	return out
+}
+
+// withoutSiblings is s as an expression sees it that is not LATERAL.
+func (s *scope) withoutSiblings(inSubquery bool) *scope {
+	if s == nil || !s.siblings {
+		return s
+	}
+	c := *s
+	c.parent = s.parent.withoutSiblings(inSubquery)
+	c.siblings, c.rels = false, nil
+	c.hidden = append(hideRels(s.rels, inSubquery), s.hidden...)
+	return &c
+}
+
+// fromItemRels are the relations of an item in FROM of the query level ctx.
+// left are the relations left of it, which it reads if it is LATERAL and bar
+// allows it.
+func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBar) ([]scopeRel, error) {
+	beside := &scope{parent: ctx, cat: ctx.cat, rels: barred(left, bar)}
+	_, grouped := rv.GroupedJoin()
+	var tbl *catalog.Table
+	var err error
+	switch {
+	case grouped || rv.InParentheses():
+		// The join is part of this query level. An alias hides its tables.
+		beside.siblings, beside.checkOn = true, ctx.checkOn
+		rels, err := buildSelectScopeIn(rv.Subquery, beside)
+		ctx.hidden = append(ctx.hidden, beside.hidden...)
+		if grouped || err != nil {
+			return rels, err
+		}
+		ctx.hidden = append(ctx.hidden, hideRels(rels, false)...)
+		cols := expandInnerStarColumns(&parser.StarExpr{}, &scope{cat: ctx.cat, rels: rels})
+		if len(rv.Columns) > len(cols) {
+			return nil, analyzeError(0, "42601", fmt.Sprintf("join expression %q has %d columns available but %d columns specified", rv.Alias, len(cols), len(rv.Columns)))
+		}
+		for i, name := range rv.Columns {
+			cols[i].Name = name
+		}
+		tbl = &catalog.Table{Name: rv.Alias, Columns: cols}
+	case rv.Subquery != nil:
+		if !rv.MayBeLateral() {
+			beside = &scope{parent: ctx.withoutSiblings(true), cat: ctx.cat, hidden: hideRels(beside.rels, true)}
+		}
+		tbl, err = synthesizeSubqueryTable(ctx.cat, rv, beside)
+	default:
+		if err := checkFunctionItem(rv.TableFunc, beside); err != nil {
+			return nil, err
+		}
+		if err := checkColumnDefinitions(ctx.cat, rv); err != nil {
+			return nil, err
+		}
+		tbl, err = resolveTable(ctx, rv)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget}}, nil
+}
+
+// checkFunctionItem checks the arguments of a function in FROM, which is always
+// LATERAL. Without the check, generate_series(0, a.f1) on the right side of a
+// RIGHT JOIN ran the series up to 2^31.
+func checkFunctionItem(tf *parser.TableFuncRef, beside *scope) error {
+	if tf == nil {
+		return nil
+	}
+	lists := [][]parser.Expr{tf.Args}
+	for _, rf := range tf.RowsFuncs {
+		lists = append(lists, rf.Args)
+	}
+	return checkRelationRefs(lists, beside)
+}
+
+// nameError is err if it is about a name. The other checks are left to the
+// planner where the types here are not exact enough for them.
+func nameError(err error) error {
+	if ae, ok := err.(*AnalyzeError); ok {
+		switch ae.Code {
+		case "42P01", "42P10", "42P20", "42702", "42703":
+			return err
+		}
+	}
+	return nil
+}
+
+// checkRelationRefs reports a name in lists that cannot be read in ctx.
+func checkRelationRefs(lists [][]parser.Expr, ctx *scope) error {
+	var found error
+	for _, l := range lists {
+		for _, e := range l {
+			visitColumnRefsOutsideSubqueries(reflect.ValueOf(e), func(cr *parser.ColumnRef) {
+				if found != nil {
+					return
+				}
+				_, err := analyzeExpr(cr, ctx)
+				found = nameError(err)
+			}, 0)
+		}
+	}
+	return found
+}
+
+// addFromList adds the items in FROM of UPDATE or USING of DELETE to s, whose
+// only relation is the target.
+func (s *scope) addFromList(items []parser.RangeVar) error {
+	from := &scope{parent: &scope{parent: s.parent, cat: s.cat, ctes: s.ctes}, cat: s.cat, checkOn: true}
+	target := barred(s.rels, lateralTarget)
+	for _, rv := range items {
+		rels, err := fromItemRels(rv, from, append(target[:len(target):len(target)], s.rels[1:]...), lateralOK)
+		if err != nil {
+			return err
+		}
+		if err := checkNameSpace(s.rels, rels); err != nil {
+			return err
+		}
+		s.rels = append(s.rels, rels...)
+	}
+	s.hidden = append(s.hidden, from.hidden...)
+	return nil
+}
+
+// hiddenColumn is the part of errorMissingColumn (parse_relation.c) for a name
+// that only relations have which cannot be referenced.
+func hiddenColumn(name string, ctx *scope) (detail, hint string) {
+	n := 0
+	for cur := ctx; cur != nil; cur = cur.parent {
+		for _, h := range cur.hidden {
+			if _, ok := lookupColumn(h.table, name); !ok {
+				continue
+			}
+			if n++; n > 1 {
+				return fmt.Sprintf("There are columns named %q, but they are in tables that cannot be referenced from this part of the query.", name),
+					"Try using a table-qualified name."
+			}
+			detail = fmt.Sprintf("There is a column named %q in table %q, but it cannot be referenced from this part of the query.", name, h.refname())
+			if h.ifLateral {
+				hint = "To reference that column, you must mark this subquery with LATERAL."
+			}
+		}
+	}
+	return detail, hint
+}

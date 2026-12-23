@@ -84,7 +84,7 @@ func structuralExprKey(e parser.Expr) string {
 // byte-for-byte what it was before.
 func funcCallTailKey(fc *parser.FuncCall) string {
 	if fc.Filter == nil && fc.Over == nil &&
-		len(fc.OrderBy) == 0 && len(fc.WithinGroup) == 0 && len(fc.Variadic) == 0 {
+		len(fc.OrderBy) == 0 && len(fc.WithinGroup) == 0 && len(fc.Variadic) == 0 && fc.ArgNames == nil {
 		return ""
 	}
 	var b strings.Builder
@@ -105,6 +105,9 @@ func funcCallTailKey(fc *parser.FuncCall) string {
 		b.WriteByte('=')
 		w.write(reflect.ValueOf(part.val), 1)
 		b.WriteByte('|')
+	}
+	if fc.ArgNames != nil {
+		fmt.Fprintf(&b, "argnames=%q|", fc.ArgNames)
 	}
 	return b.String()
 }

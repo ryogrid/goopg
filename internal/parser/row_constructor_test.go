@@ -70,10 +70,10 @@ func TestWholeRowStarExpression(t *testing.T) {
 		"SELECT count(t.*) FROM t",
 		"SELECT n.* AS x FROM t n",
 		"SELECT * FROM t",
+		"SELECT (n).* FROM t n", // the planner expands it
 	} {
 		assertParity(t, q)
 	}
-	assertBothReject(t, "SELECT (n).* FROM t n")
 }
 
 // TestIdentitySequenceOptions pins `GENERATED ... AS IDENTITY (START WITH n

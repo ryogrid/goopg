@@ -253,7 +253,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 	// M0119-0006 (67th slice).
 	if oid, ok, err := parseRegDashOrOid(name); ok {
 		if err != nil {
-			return NullDatum, err
+			return NullDatum, withPos(err, pos)
 		}
 		return NewIntDatum(int64(oid)), nil
 	}
@@ -261,6 +261,8 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		return v, nil
 	}
 	switch strings.ToLower(typeName) {
+	case "regconfig", "regdictionary":
+		return textSearchIn(ctx, typeName, name, pos)
 	case "regclass":
 		connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 		segs, nameOK := splitRegIdentifiers(name)
@@ -591,6 +593,14 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 	return v, nil
 }
 
+// withPos adds the position of a literal to the error of its input function.
+func withPos(err error, pos int) error {
+	if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
+		ee.Pos = pos
+	}
+	return err
+}
+
 // parseRegDashOrOid mirrors upstream parseDashOrOid (regproc.c:1865-1882): a
 // literal "-" is OID 0 (InvalidOid), and a pure-digit string is a numeric OID
 // parsed like oidin (IsOidString). ok=false means the string is neither — the
@@ -697,6 +707,12 @@ func RegOutVisible(typeName string, oid uint32, cat catalog.Catalog, visible fun
 // RegOutSession is RegOutVisible for the search_path and the database of a
 // session.
 func RegOutSession(ctx *Context, typeName string, oid uint32) string {
+	switch strings.ToLower(typeName) {
+	case "regoper": // looks for the operator on the search_path itself
+		return regoperOut(oid, ctx)
+	case "regoperator":
+		return regoperatorOut(oid, ctx)
+	}
 	return RegOutVisible(typeName, oid, ctx.Catalog, func(s string) bool { return RegObjectSchemaVisible(ctx, s) },
 		catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 }
@@ -764,6 +780,13 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 		return "-"
 	}
 	im, hasIM := cat.(*catalog.InMemory)
+	qualifySchema := qualify
+	qualify = func(schema string) bool {
+		if schema == "" { // the objects of public do not name it
+			schema = "public"
+		}
+		return qualifySchema(schema)
+	}
 	switch strings.ToLower(typeName) {
 	case "regclass":
 		if hasIM {
@@ -852,6 +875,14 @@ func regOutShared(typeName string, oid uint32, cat catalog.Catalog, qualify func
 		}
 	case "regtype":
 		return RegtypeName(cat, oid, qualify)
+	case "regconfig", "regdictionary":
+		db := uint32(catalog.DefaultDBOid)
+		if len(dbOid) > 0 {
+			db = dbOid[0]
+		}
+		if name, ok := textSearchName(im, typeName, oid, qualify, db); ok {
+			return name
+		}
 	case "regnamespace":
 		// regnamespaceout (regproc.c): quote_identifier(schema name), the
 		// OID itself for a dangling one. M0149-0001h1a13.
@@ -997,17 +1028,18 @@ func splitArraySuffix(name string) (base string, isArray bool) {
 // IsRegIdentifierTypeName is isRegIdentifierTypeName for other packages.
 func IsRegIdentifierTypeName(name string) bool { return isRegIdentifierTypeName(name) }
 
-// isRegIdentifierTypeName reports whether name is one of the six reg* types
-// with a name→OID seam (regproc/regprocedure/regclass/regtype/regrole/
-// regcollation). `oid` and `cid` are numeric-only and deliberately excluded.
+// isRegIdentifierTypeName reports whether name is one of the reg* types. `oid` and `cid` are numeric-only and deliberately excluded.
 // Shared by the COPY FROM coerce filter and the COPY TO renderer guard so the
 // two COPY directions agree on the family; the encode/align arms (codec.go)
 // keep their own WIDER list because they also cover oid/cid. M0119-0006 (68th
 // slice).
 func isRegIdentifierTypeName(name string) bool {
+	if len(name) < 7 || name[0]|0x20 != 'r' {
+		return false // most names, and this runs for every value
+	}
 	switch strings.ToLower(name) {
 	case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation",
-		"regnamespace", "regoper", "regoperator":
+		"regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
 		return true
 	}
 	return false
@@ -1063,6 +1095,7 @@ func init() {
 	// (the cast itself resolves them).
 	// Array spellings check their element type; float and dec are the SQL
 	// aliases gram.y rewrites. M0149-0001h1a85a.
+	analyzer.ResolveColumnDefinition = resolveColumnDefinition
 	analyzer.TypeNameExists = func(cat catalog.Catalog, schema, name string) bool {
 		for strings.HasSuffix(name, "[]") {
 			name = strings.TrimSuffix(name, "[]")

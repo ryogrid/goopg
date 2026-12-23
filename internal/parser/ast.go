@@ -748,6 +748,9 @@ type RangeVar struct {
 	// reference earlier FROM items, which is what makes a FROM
 	// permutation unsafe (planner/joinorder.go, M0125-0034)
 	GroupedJoinUnaliased bool // synthetic unaliased parenthesized JOIN; R104
+	// OfTarget marks the function of a `(f(...)).*` in the select list, which is
+	// no FROM item of the query: `*` and plain names do not see its columns.
+	OfTarget bool `dump:"omitempty"`
 
 	// TableSample carries a TABLESAMPLE clause written on this FROM item
 	// (M0134-0175). Upstream models this as a separate RangeTableSample node
@@ -760,9 +763,33 @@ type RangeVar struct {
 	groupedJoin bool `dump:"omitempty"`
 }
 
-// GroupedJoin says that Subquery stands for a JOIN in parentheses, with or
+// InParentheses says that Subquery stands for a JOIN in parentheses, with or
 // without an alias.
-func (r RangeVar) GroupedJoin() bool { return r.groupedJoin }
+func (r RangeVar) InParentheses() bool { return r.groupedJoin }
+
+// GroupedJoin returns the join that Subquery stands for if its parentheses have
+// no alias. Such a join is planned as an operand of the join that r is in, and
+// its tables are visible there.
+func (r RangeVar) GroupedJoin() (FromExpr, bool) {
+	if !r.GroupedJoinUnaliased || r.Subquery == nil || len(r.Subquery.FromExprs) != 1 {
+		return FromExpr{}, false
+	}
+	return r.Subquery.FromExprs[0], true
+}
+
+// MayBeLateral reports whether r can read the FROM items before it: a LATERAL
+// subquery, a function, or a join that has one.
+func (r RangeVar) MayBeLateral() bool {
+	if r.GroupedJoinUnaliased || r.groupedJoin {
+		return slices.ContainsFunc(r.Subquery.FromExprs, FromExpr.MayBeLateral)
+	}
+	return r.Lateral || r.TableFunc != nil
+}
+
+// MayBeLateral is RangeVar.MayBeLateral for all of f.
+func (f FromExpr) MayBeLateral() bool {
+	return f.Base.MayBeLateral() || slices.ContainsFunc(f.Joins, func(j JoinExpr) bool { return j.Right.MayBeLateral() })
+}
 
 // RangeTableSample is a TABLESAMPLE clause — gram.y:14001's RangeTableSample.
 // Method is the downcased sampling-method name as written ("system",
@@ -789,13 +816,37 @@ type TableFuncRef struct {
 	Args           []Expr
 	WithOrdinality bool            // WITH ORDINALITY appends a bigint ordinal column
 	RowsFuncs      []RowsFromEntry // non-nil when ROWS FROM(...) syntax was used
+	// ColDefs is the column definition list written behind the alias of the item.
+	ColDefs []ColumnDefinition `dump:"omitempty"`
+	ArgNames       []string        `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic       bool            `dump:"omitempty"` // the last argument is marked VARIADIC
 }
 
 // RowsFromEntry is one function call in a ROWS FROM(...) list.
 type RowsFromEntry struct {
-	Name string
-	Args []Expr
+	pos      int
+	Name     string
+	Args     []Expr
+	ArgNames []string           `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic bool               `dump:"omitempty"` // the last argument is marked VARIADIC
+	ColDefs  []ColumnDefinition `dump:"omitempty"`
 }
+
+func (r RowsFromEntry) Pos() int { return r.pos }
+
+// ColumnDefinition is one column of the list that says what a function
+// returning record returns: a TableFuncElement of gram.y.
+type ColumnDefinition struct {
+	pos       int
+	Name      string
+	Type      ColumnType
+	SetOf     bool
+	Collation *ObjectName `dump:"omitempty"`
+	collPos   int
+}
+
+func (d ColumnDefinition) Pos() int          { return d.pos }
+func (d ColumnDefinition) CollationPos() int { return d.collPos }
 
 func (r TableFuncRef) Pos() int { return r.pos }
 
@@ -828,9 +879,29 @@ type JoinExpr struct {
 	Right   RangeVar
 	On      Expr
 	Using   []string
+	// UsingAlias names the merged columns, JOIN ... USING (x) AS UsingAlias.
+	UsingAlias string    `dump:"omitempty"`
+	written    *JoinType `dump:"omitempty"` // see Reduce
 }
 
 func (j JoinExpr) Pos() int { return j.pos }
+
+// Reduce gives the join another type because conditions above it make the two
+// equal. The columns that USING merges stay those of WrittenType.
+func (j *JoinExpr) Reduce(to JoinType) {
+	if j.written == nil {
+		was := j.Type
+		j.written = &was
+	}
+	j.Type = to
+}
+
+func (j JoinExpr) WrittenType() JoinType {
+	if j.written != nil {
+		return *j.written
+	}
+	return j.Type
+}
 
 // FromExpr is one FROM item plus its trailing JOIN chain.
 type FromExpr struct {
@@ -3148,6 +3219,7 @@ type AlterDomainStmt struct {
 	NewConstraintName string // for Action == "renameconstraint": the new constraint name
 	CheckExpr         string   // for Action == "addconstraint": raw CHECK predicate text (e.g. "VALUE > 0"), mirrors DomainCheckClause.Expr
 	CheckInValues     []string // for Action == "addconstraint": VALUE IN (...) shortcut form, mirrors DomainCheckClause.InValues
+	NotValid          bool     // for Action == "addconstraint": existing rows are not checked
 	IfExists          bool     // for Action == "dropconstraint": IF EXISTS
 	DefaultExpr       Expr     // for Action == "setdefault": the new DEFAULT expression AST, mirrors CreateDomainStmt.Default
 }
@@ -4301,9 +4373,11 @@ func (s *CreateProcedureStmt) stmtNode() {}
 // Stage B (procedure follow-up) of M0015.
 type CallStmt struct {
 	pos      int
+	NamePos  int
 	Name     ObjectName
 	Args     []Expr   // expressions for IN arguments
 	ArgNames []string // parallel to Args; non-empty when caller used name=>val syntax
+	Variadic bool     `dump:"omitempty"` // the last argument is marked VARIADIC
 	// OUT/INOUT parameter result handling deferred
 }
 

@@ -153,6 +153,11 @@ var exprSwitchInventory = map[string]walkerRole{
 	"qualevalcost.go:isPlanTimeConst":                 nonRecursiveClassifier, // M0146-0228: a walkExprRefs Visit callback (Var/Param/FuncCall -> not constant); the recursion is the driver's
 	"considerparallel.go:InitPlanEvaluatedByLeader":   nonRecursiveClassifier, // M0146-0192: a walkPlanExprsDeep callback flagging param/outer reads; the recursion is the driver's
 
+	// P15-1b: type of an argument for function and operator resolution; what
+	// it does not know has exprType's type.
+	"arg_type.go:(argTyper).expr":  failClosedTypeResolver,
+	"arg_type.go:isUntypedLiteral": nonRecursiveClassifier,
+
 	// M0146-0005do: equivalence-class member test — a walkExprRefs Visit
 	// callback (scopeVeto); the switch only classifies a node as column /
 	// operator / constant, the recursion is the driver's.
@@ -176,20 +181,20 @@ var exprSwitchInventory = map[string]walkerRole{
 	// function. Same demoted shape as commits 1, 2, 5 and 6's producer half.
 	// RC-1a class 45 -> 44.
 	"joinlayout.go:walkColumnRefsByName": nonRecursiveClassifier, // moved from bushy.go at M0127-P6.3 (rename only); body split out of visitColumnRefsByName at M0145-0008e (scope callback)
-	// Added by M0145-0003. Both are built on the exprwalk drivers —
+	// Added by M0145-0003. Built on the exprwalk drivers —
 	// rebasePulledQual's dispatch lives inside the cloneExprRefs
 	// Rewrite closure (rebase *ColumnRef / convert or veto
 	// *OuterColumnRef; an unenumerated type aborts the clone, so it is
-	// fail-closed), exprListHasLocalAndLevel1Ref's inside the
-	// walkExprRefs Visit closure (collect *ColumnRef presence and
-	// Level-1 *OuterColumnRef presence; OnUnknown aborts the walk and
-	// the conjunct reads as not spanning-capable — a decline, never a
-	// wrong pull-up). The census attributes both closures' switches to
-	// their enclosing functions — the same demoted shape as
+	// fail-closed). The census attributes the closure's switch to
+	// its enclosing function — the same demoted shape as
 	// upper_narrow_gate.go:remapExprIndices and
 	// local_filters.go:conjunctIsLocalEligible.
-	"jointreepullup.go:rebasePulledQual":             nonRecursiveClassifier,
-	"jointreepullup.go:exprListHasLocalAndLevel1Ref": nonRecursiveClassifier,
+	"jointreepullup.go:rebasePulledQual": nonRecursiveClassifier,
+	// The switch of a cloneExprRefs or rewrite callback: which column references
+	// become outer references of the lateral body.
+	"createplannl.go:createNestLoopLateralPlan":  nonRecursiveClassifier,
+	"jointreepullup.go:pullUpDerivedExistsBody": nonRecursiveClassifier,
+	"jointreepullup.go:shiftScopeColumns":        nonRecursiveClassifier,
 	// M0145-0014. The traversal is `walkExprTree`, not hand-written; the two
 	// arms are a CLASSIFICATION of which sublink kinds
 	// `pull_up_sublinks_qual_recurse` converts (ANY and EXISTS, and nothing
@@ -289,6 +294,21 @@ var exprSwitchInventory = map[string]walkerRole{
 	// innerJoinPushTarget above. Fail-open is a DECLINE here: ok=false
 	// keeps the legacy copy-pass verdict and consults no delay proof.
 	"outerjoin_delay.go:qualSrcRelSet": nonRecursiveClassifier,
+	// Partition pruning (P17-4) looks at the node on top; what is not named matches
+	// no key. exprClass is the callback of a walkExprRefs driver.
+	"partprune.go:(pruneGen).matchClause":  nonRecursiveClassifier,
+	"partprune.go:(pruneGen).stripRelabel": nonRecursiveClassifier,
+	"partprune.go:negatedClause":           nonRecursiveClassifier,
+	"partprune.go:exprClass":               nonRecursiveClassifier,
+	"partprune.go:pruneArgType":            nonRecursiveClassifier,
+	// Proofs (P17-6): what is not named proves nothing. ordered has the callback of
+	// walkExprTree.
+	"predtest.go:(prover).classify":  nonRecursiveClassifier,
+	"predtest.go:(prover).ordered":   nonRecursiveClassifier,
+	"predtest.go:(prover).prepare":   boundedQualSpine,
+	"predtest.go:(prover).strictFor": boundedQualSpine,
+	"predtest.go:negated":            boundedQualSpine,
+	"predtest.go:notArg":             nonRecursiveClassifier,
 	// `mhj_input_rewrite.go` was renamed `scan_input_rewrite.go` by M0127-P6.2,
 	// which deleted its MultiHashJoin half: `cloneExprForShift` and
 	// `pushSingleSourceFiltersIntoMHJTables` went with the node (rows deleted,
@@ -361,7 +381,6 @@ var exprSwitchInventory = map[string]walkerRole{
 	// required for correctness.
 	// Partition exclusion: AND, OR, IN and comparisons of the key with a
 	// constant. Any other type excludes nothing.
-	"foreigntree.go:keyExcluded":                 nonRecursiveClassifier,
 	// The operand types of one node; the walk is resolveExpr's, and any other
 	// type leaves a parameter without a type.
 	"paramdeduce.go:deduceNode": nonRecursiveClassifier,
@@ -373,7 +392,6 @@ var exprSwitchInventory = map[string]walkerRole{
 	"selectivity.go:clauseSelectivityWithSource": walkerPending, // 4 of 32 arms
 	"selectivity.go:formatExprConstant":          nonRecursiveClassifier,
 	"selectivity.go:isConstExpr":                 nonRecursiveClassifier,
-	"sublinkjoinclause.go:postSearchUnnests":     nonRecursiveClassifier,
 	"subplan_lower.go:handleFor":                 nonRecursiveClassifier,
 	// R33 (K44): the sublink-graft classifiers — decide-and-return over
 	// the five/six sublink shapes, no descent (descent rides
@@ -382,21 +400,13 @@ var exprSwitchInventory = map[string]walkerRole{
 	"subquery_parallel.go:copySublinkWithPlan":  nonRecursiveClassifier,
 	"subquery_parallel.go:eligibleSublinkPlan":  nonRecursiveClassifier,
 	"subquery_parallel.go:isSublinkKind":        nonRecursiveClassifier,
-	"unnest.go:canUnnestExistsExpr":              walkerPending, // 5 of 32 arms
-	"unnest.go:cloneExprLeaf":                    walkerPending, // 14 of 32 arms
-	"unnest.go:cloneExprReplacingOuter":          walkerPending, // 11 of 32 arms
-	"unnest.go:countSublinksInExpr":              nonRecursiveClassifier,
+	"planwalk.go:countSublinksInExpr": nonRecursiveClassifier,
+	"appendrel_pushdown.go:appendRelConjunctMovable": nonRecursiveClassifier,
+	"appendrel_pushdown.go:replaceMemberColumns":     boundedQualSpine,
 	// deepVisitSublinkChildren descends through walkExprTreeDeep, which is a
 	// PLAN walker with no Expr switch of its own, so the census's mutual-
 	// recursion pass reports it non-recursive. It is a walker.
-	"unnest.go:deepVisitSublinkChildren":        walkerPending, // 5 of 32 arms
-	"unnest.go:findExistsExprInExpr":            walkerPending, // 5 of 32 arms
-	"unnest.go:findExprInExpr":                  walkerPending, // 3 of 32 arms
-	"unnest.go:findInExprInExpr":                walkerPending, // 5 of 32 arms
-	"unnest.go:liftResidualConjunctsWithOffset": walkerPending, // 5 of 32 arms
-	"unnest.go:planCloneSupported":              walkerPending, // 5 of 32 arms
-	"unnest.go:residualExprLiftable":            walkerPending, // 12 of 32 arms
-	"unnest.go:walkSubqueryPlansInExpr":         walkerPending, // 9 of 32 arms
+	"planwalk.go:deepVisitSublinkChildren": walkerPending, // 5 of 32 arms
 	// Added by M0146-0005ax. A per-node whitelist evaluated inside
 	// walkExprTree (which owns the recursion): any unlisted type makes the
 	// key decline to cross a computing Project, the conservative answer.

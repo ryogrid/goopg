@@ -234,36 +234,62 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
 
 ### Change
 
-- **Steps** in `internal/partition/prune.go`: `GenSteps(key, clauses, target)`, `Match(ctx, steps) Bitset`, both a direct port, with the three
+- **Steps** in `internal/partition/prune.go`: `StepList` makes them from comparisons and `Desc.Matching` evaluates them, with the three
   targets (planner, initial, exec) and the flags `contradictory`, `has_mutable_op`, `has_mutable_arg`, `has_exec_param`. The clauses are
-  `optimizer.Expr`, so the matcher of clauses is in `optimizer/partprune.go` and only the steps and `Match` are in the package.
-- **Constants.** The planner needs values of the key type. `partkey_datum_from_expr` corresponds to a hook `optimizer.EvalPartitionConst(expr, type)
-  (partition.Value, ok)`, set by the executor, which evaluates immutable expressions only. An error in it means "no pruning
+  `optimizer.Expr`, so the matcher of clauses is in `optimizer/partprune.go`.
+- **Not ported** are two defects of PostgreSQL 18.3 that lose rows of a default partition. `get_matching_range_bounds` without values leaves out
+  a gap at the end of the bounds, so `a IS NOT NULL AND (a > 7 OR a > 8)` has an empty intersection; and it takes a bound like `(5, MAXVALUE)` for
+  the end of all keys, so `a = 6 AND b < 7` finds nothing. goopg scans the default partition in both cases.
+- **Constants.** The planner needs values of the key type. `partkey_datum_from_expr` corresponds to a hook `optimizer.EvalPruneArg`,
+  set by the executor; the planner calls it for immutable expressions only. An error in it means "no pruning
   by this clause" here; the error is raised when the clause runs. PostgreSQL's constant folding would have raised it earlier anyway.
 - **Comparison across types.** `a < 2.5` for int `a` is `numeric` comparison of a cast column and matches no key in PostgreSQL either.
   int2/int4/int8, date/timestamp/timestamptz and name/text are in one opfamily: use the cross-type function of the family.
   date and timestamptz compare by the session time zone, which is stable, so only run-time pruning may use it (`has_mutable_op`).
 - **Where.** goopg expands the tree while planning FROM (`planScanRangeVar`, `optimizer/planner.go:5584`), before WHERE is known, and distributes
-  the restrictions later. Prune at one function, `pruneAppendRel(so *SetOp, quals []Expr)`, called
-  (a) in the join search when the leaf gets its restrictions, before it is sized (`buildInitialRels`, `optimizer/joinsearch.go:444`, and the
-  one-relation admission in `relfromjoinlist.go`), so that rows and costs are those of the live partitions, and
-  (b) in `planWithRtableSize` next to `pushAppendRelRestrictions` (`:216`) for statements the search declines. It is idempotent.
+  the restrictions later. Prune at one function, `pruneAppendRel`, called
+  (a) in the join search when the leaf gets its restrictions, before it is sized (`joinsearchseam.go`, for a single relation too),
+  so that rows and costs are those of the live partitions, and
+  (b) in `planOnce` next to `pushAppendRelRestrictions` (`prunePlan`) for relations the search does not see.
   It includes ON conditions of the nullable side, and constants derived from equivalence classes (`r.a = s.a AND s.a = 5`).
 - **Result.** Survivors rebuild the chain with `rebuildUnionAllChain`. One survivor becomes the bare member with the alias of the parent
-  (`Seq Scan on r1 r`), none becomes `dummyRelResult`. Children are numbered among the survivors (`r_1`, `r_2`), and the size of the range table,
+  (`Seq Scan on r1 r`), none becomes `dummyRelResult`. A bare table is another kind of leaf from the start of planning (index paths, parallel scans, foreign
+  joins), so the statement is planned a second time with the partitions found (`planPruned`) if a table is left with one.
+  A partitionwise join compares the bounds before pruning and joins the partitions that are left on both sides. A table left with one partition takes part too (`singlePartScheme`), so that the other table is limited to the partner. Children are numbered among the survivors (`r_1`, `r_2`), and the size of the range table,
   on which later aliases depend, counts only them, as PostgreSQL does not open pruned children. Planning must still lock and check privileges of the parent only.
 - **Multi-level.** `newPartScheme` returns nil for a sub-partitioned table. Replace by a tree of `partition.Desc`; pruning walks it, and the append stays flat.
   One `PartitionedRelPruneInfo` per level, as `make_partitionedrel_pruneinfo`.
-- **Run time.** `SetOp` gets `Prune *PartitionPruneInfo` (steps of both kinds, map from partition to member). `asyncAppendOp`, `setOp` and
-  the merge variant ask it for the valid members. `Subplans Removed: n` is printed for initial pruning, also by plain EXPLAIN of EXECUTE;
+- **Run time.** `SetOp` gets `Prune *PartitionPrune` (`optimizer/partprunerun.go`): the steps of both kinds, each with the levels of the
+  tree and a map from partition to member. It is attached to the finished plan, after the parameters of subplans are numbered, and reads the
+  clauses from the Filter above the Append and from its first member: quals, index keys, bitmap quals, conditions sent to a server.
+  So that the members have them, conditions with outer references and InitPlans now move into the members, as in PostgreSQL.
+  `setOp` and `asyncAppendOp` ask it for the valid members at each open: the initial steps again too, as a goopg plan is opened more than
+  once. An error in a value removes nothing; the scans, which evaluate the condition too, raise it or not.
+  `enable_partition_pruning` is also read then. `Subplans Removed: n` is printed for initial pruning, also by plain EXPLAIN of EXECUTE;
   if all are removed, the Append has no child in EXPLAIN (checked:
-  `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. The async variant computes `as_valid_asyncplans` (`classify_matching_subplans`), so that no request is sent to a removed member.
+  `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. No request is sent to a removed member.
 - **UPDATE, DELETE.** `optimizer/foreigntree.go:408-571` (`partitionExcluded`, `keyExcluded`) is an own small pruning for foreign targets only.
-  Delete it and call the common function in both the local loops and `planForeignMembers`; foreign members are pruned as before, also with bounds in the old form. This keeps the rule in one place until section 6.
+  It is replaced by the common function in both the local loops, where it runs at the start of the execution, and `planForeignMembers`; with bounds in the old form foreign members are no longer pruned either. This keeps the rule in one place until section 6.
 - `enable_partition_pruning` is declared (`utils/misc/defaults.go:1560`) but read nowhere. Add it to `PlannerSettings`, to the reader
   (`postmaster/dispatch.go:1701`) and to the key of the plan cache (`:1838`). A cached generic plan prunes at run time, never by a value of a parameter.
 
-- Pruning uses a level of the tree only if its bounds are in the new form and its `Desc` is not broken (section 3): `Desc.Prunable()`, asked by planning, run time, ordered appends and partitionwise joins. In the old form all partitions of the level are members, as today. The steps use the hash function of the table, which is then always PostgreSQL's.
+- Pruning uses a level of the tree only if its bounds are in the new form and its `Desc` is not broken (section 3): `Desc.Sound()`, asked by planning, run time, ordered appends and partitionwise joins. In the old form all partitions of the level are members, as today. The steps use the hash function of the table, which is then always PostgreSQL's.
+
+Cost of planning twice, in instructions per statement (thousands; user mode, whole server; pgbench with one client; `select b from r where a = :x`
+with a random value; 100 range partitions with a primary key; `s` is the same as a plain table):
+
+| statement | before P17-4 | with P17-4 and P17-5 |
+|---|---|---|
+| `r`, simple protocol (one partition is left, planned twice) | 73,100 | 5,300 |
+| `r`, `a = :x OR a = :y` (two are left, planned once) | 87,300 | 6,100 |
+| `r`, prepared (generic plan, pruned at run time, planned once) | 33,400 | 3,500 |
+| `r`, the same text again (cached plan) | 25,500 | 410 |
+| `s`, simple protocol | 760 | 780 |
+| `s`, prepared | 257 | 264 |
+
+The second planning sees one table and costs about as much as planning a query of a plain table (0.8 million with its execution); most of the
+rest is the first planning, which still opens every partition. It is done once for each plan, so a prepared statement or a cached one
+does not repeat it.
 
 Risk: a wrong step silently loses rows, and so does a right step over a misplaced row. The first is tested with `enable_partition_pruning` off and on, the second only with a data directory of the old binary, see section 11.
 
@@ -273,21 +299,31 @@ Risk: a wrong step silently loses rows, and so does a right step over a misplace
 In order: a constant false or NULL clause; then, by `constraint_exclusion`, nothing (`off`), only appendrel members (`partition`), or all
 (`on`, then with the partition constraint of a partition that is named directly); restrictions that refute each other (weak refutation);
 constraints refuted by the restrictions (strong).
-goopg has the first step only. `constraint_exclusion` is declared (`defaults.go:1480`) and not read; `predicate_implication.go` proves
-equality of clauses, `predicateImpliedBy` (`pathbitmapor.go:863`) some implications for partial indexes; nothing refutes.
 
-Change:
+Done (P17-6):
 
-- `optimizer/predtest.go`: port of `predicate_implied_by`, `predicate_refuted_by`, both recursions, `clause_is_strict_for` and the operator
-  tables `RC_implies_table`, `RC_refutes_table`, `RC_implic_table`, `RC_refute_table`. Operators are looked up as btree strategies; the test operator is
-  evaluated by the constant hook of section 4. Arrays longer than `MAX_SAOP_ARRAY_SIZE` (100) are not taken apart.
-- `optimizer/relexcluded.go`: `relExcludedByConstraints(rel, quals, settings)`. Constraints: validated and enforced CHECK, NOT NULL (as
-  `attnotnull` NullTests, only if not inherited or the table is partitioned), NO INHERIT only for `ONLY` or a childless scan. Expressions with
-  mutable functions are left out on both sides. Children are tested with the parent's clauses translated to their columns.
-- It is called at the two places of section 4, after pruning. An excluded base relation becomes `dummyRelResult`, an excluded child leaves the append.
-  Contradiction of two constants for one column (`a = 1 AND a = 2`) is found by the equivalence classes in PostgreSQL, whatever the setting
-  (`process_equivalence` gives a constant false clause): do this in goopg's class building, not here. It removes the entry "conditions that
-  contradict each other are sent" of the scan list.
+- `optimizer/predtest.go` is a port of `predicate_implied_by`, `predicate_refuted_by`, both recursions, `clause_is_strict_for` and the operator
+  tables. Operators are btree strategies; the comparison of two constants is evaluated by a hook of the executor. Arrays
+  longer than `MAX_SAOP_ARRAY_SIZE` (100) are not taken apart. `TestPredicateProofs` has the statements and answers of PostgreSQL's `test_predtest` module.
+- `optimizer/relexcluded.go` (`relExcluded`, `excludedMembers`). Constraints: validated and enforced CHECK, NOT NULL,
+  NO INHERIT only if the table is scanned without children. Expressions with functions that are not immutable are left out on both sides.
+- It is called where section 4 prunes: `pruneAppendRel` also removes the members that are excluded, now of inheritance trees too, and plans again
+  if one is left; a base relation becomes `dummyRelResult` in the join search and in a query of one table. A join
+  with a dummy input on the side that it needs is a dummy too.
+- Constants that contradict each other for one column (`a = 1 AND a = 2`) are found whatever the setting is, as by `process_equivalence`
+  (`contradictoryClasses`).
+- The proofs trust CHECK constraints, so two defects had to go: a check of a `char(n)` column saw the value cut to one character, and
+  an unnamed CHECK in `CREATE TABLE … PARTITION OF` was dropped. Rows that an older binary let in are not looked for.
+
+Differences that remain, none in the rows:
+
+- With `on`, the partition constraint of a partition that is named directly is tested by pruning its root, not by proofs.
+- The executor finds the tables of a local UPDATE or DELETE itself, so its plan is not replaced by a Result, and the scan finds no row (until section 6).
+- A relation on the inner side of a semijoin or antijoin is scanned with its contradicting conditions: the join search takes only scans there.
+- A member is not excluded below FOR UPDATE of an inheritance tree, where the condition is evaluated above the append, nor below a view of such a tree,
+  into which goopg moves no condition (partitioned tables too).
+- goopg does not derive `s = '2020-01-01'` for a timestamp from a date that it equals, so such a member is scanned. On the other hand it keeps
+  every `a = constant` where PostgreSQL keeps one of a class, and so sometimes excludes more.
 - `provePartialIndexPredicate` and `predicateImpliedBy` stay for now. Their replacement would let partial indexes win in more plans; that is
   a task of its own (P17-13) as it can change gated plans.
 

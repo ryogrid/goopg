@@ -1048,6 +1048,23 @@ func execErrDetailFields(err error) []libpq.ErrorField {
 		}
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalQuery, Value: ee.InternalQuery})
 	}
+	return append(fields, errorObjectFields(ee.ErrorObject)...)
+}
+
+// errorObjectFields are the fields s, t, c, d and n, as far as they are set.
+func errorObjectFields(o executor.ErrorObject) []libpq.ErrorField {
+	var fields []libpq.ErrorField
+	for _, f := range []libpq.ErrorField{
+		{Code: libpq.FieldSchema, Value: o.Schema},
+		{Code: libpq.FieldTable, Value: o.Table},
+		{Code: libpq.FieldColumn, Value: o.Column},
+		{Code: libpq.FieldDataType, Value: o.DataType},
+		{Code: libpq.FieldConstraint, Value: o.Constraint},
+	} {
+		if f.Value != "" {
+			fields = append(fields, f)
+		}
+	}
 	return fields
 }
 
@@ -1077,6 +1094,7 @@ func newExtendedQueryError(err error) *extendedQueryError {
 			Hint:     ee.Hint,
 			Position: pos,
 			Context:  ee.Context,
+			Object:   ee.ErrorObject,
 		}
 	}
 	return &extendedQueryError{Code: execErrCode(err), Message: execErrMsg(err)}

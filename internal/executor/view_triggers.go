@@ -3,6 +3,7 @@ package executor
 import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // insteadOfTriggers fires the INSTEAD OF triggers of view for one row
@@ -82,7 +83,7 @@ func (o *updateOp) updateViewRow(row, from Row) error {
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, view, row, newRow, from)
+		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, view, row, newRow, from, storage.ItemPointer{}, storage.ItemPointer{})
 	}
 	return o.appendUpdateRetRowWithFrom(row, newRow, from)
 }
@@ -112,7 +113,7 @@ func (o *deleteOp) deleteViewRow(row, from Row) error {
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, o.plan.Table, row, nil, from)
+		return o.merge.op.collectReturningRow(optimizer.MergeActionDelete, o.plan.Table, row, nil, from, storage.ItemPointer{}, storage.ItemPointer{})
 	}
 	return o.appendDeleteRetRowWithUsing(row, from)
 }

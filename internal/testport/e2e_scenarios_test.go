@@ -43,9 +43,9 @@ func TestE2E_PLpgSQLNested(t *testing.T) {
 
 	// Procedure calling function
 	runSQL(t, c, "CREATE PROCEDURE proc(IN x int, OUT result int) LANGUAGE plpgsql AS $$ BEGIN result := outer_func(x); END $$")
-	rows = runSQL(t, c, "CALL proc(3)")
+	rows = runSQL(t, c, "CALL proc(3, NULL)")
 	if rows[0][0] != "7" {
-		t.Fatalf("CALL proc(3) = %v, want 7", rows[0][0])
+		t.Fatalf("CALL proc(3, NULL) = %v, want 7", rows[0][0])
 	}
 
 	runSQL(t, c, "DROP PROCEDURE proc(int, int)")

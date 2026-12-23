@@ -289,7 +289,7 @@ func TestInetExpressionKeyGateAcceptsInet(t *testing.T) {
 	// createBTreeIndex resolves index expressions exactly like the build path:
 	// ResolveIndexPredicate populates the ColumnRef's Type, which
 	// ExprResultType then reports.
-	planExpr, err := optimizer.ResolveIndexPredicate(pe, tbl)
+	planExpr, err := optimizer.ResolveIndexPredicate(nil, pe, tbl)
 	if err != nil || planExpr == nil {
 		t.Fatalf("ResolveIndexPredicate: %v", err)
 	}

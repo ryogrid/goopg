@@ -69,7 +69,7 @@ func resolveWireType(cat catalog.Catalog, dbOid uint32, t catalog.Type) wireType
 		}
 	}
 	oid := typeOIDFor(elem)
-	typmod := executor.AttTypmodForOID(oid, t.Args)
+	typmod := catalog.AttTypmodForOID(oid, t.Args)
 	if !isArray {
 		return wireType{oid: oid, length: executor.TypeLengthForOID(oid), typmod: typmod}
 	}

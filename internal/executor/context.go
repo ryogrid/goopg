@@ -73,6 +73,10 @@ type Context struct {
 	// M0134-0131 (infinite_recurse.sql).
 	RoutineDepth int
 
+	// recordResult is set for the call of a function that returns record. The
+	// function takes it and puts its rows there.
+	recordResult *recordResult
+
 	// Mctx is the statement-level memory context (M0107-0001).
 	// Operators acquire child ExprContexts from it for per-row
 	// scratch; nil disables mctx-backed arena Datums (tests that
@@ -88,6 +92,11 @@ type Context struct {
 	// calling planner.Plan so that unqualified table names resolve via the
 	// session's search_path. Falls back to Catalog when nil. M0097-0022.
 	PlanCatalog catalog.Catalog
+	// callerPlanCatalog is PlanCatalog of the session while PlanCatalog has the
+	// search path of a function body (Routine.BodyPath).
+	callerPlanCatalog catalog.Catalog
+	aggRoutines       map[aggRoutineKey]*catalog.Routine
+
 	TxnMgr      *transam.Manager
 	Tx          transam.Transaction
 	Snap        transam.Snapshot
@@ -217,6 +226,8 @@ type Context struct {
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker
+	// domainColumns are the columns with such constraints.
+	domainColumns map[columnList][]domainColumn
 
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)

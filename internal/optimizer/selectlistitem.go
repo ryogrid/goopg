@@ -211,6 +211,9 @@ func findOutputColumn(e parser.Expr, clause string, out Schema) (Expr, error) {
 }
 
 func isStarTarget(t parser.ResTarget) bool {
+	if is, ok := t.Expr.(*parser.IndirectionStar); ok {
+		return !is.OfFunction()
+	}
 	_, ok := t.Expr.(*parser.StarExpr)
 	return ok
 }

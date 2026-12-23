@@ -1783,16 +1783,6 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		// array decoder.
 		return decodeArrayValuePGStyled(*t, data, st)
 	}
-	// A date-time range is stored as its text, but range_out renders the
-	// bounds through the subtype's output function under the session's
-	// DateStyle / TimeZone, like an array's elements (M0149-0046e).
-	if tname == "tstzrange" || tname == "tsrange" || tname == "daterange" {
-		d, n, err := decodePhysicalPGValueLowered(&catalog.Type{Name: "text"}, "text", data, sctx, st)
-		if err != nil || d.IsNull() {
-			return d, n, err
-		}
-		return NewStringDatum(restyleRangeText(tname, d.StringValue(), st)), n, nil
-	}
 	switch tname {
 	case "bool", "boolean":
 		if len(data) < 1 {
@@ -2298,6 +2288,17 @@ func decodePhysicalPGValueLowered(t *catalog.Type, tname string, data []byte, sc
 		payload, n, err := decodePhysicalPGVarlena(data)
 		if err != nil {
 			return Datum{}, 0, fmt.Errorf("decode %q as varlena: %w", t.Name, err)
+		}
+		switch tname {
+		case "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
+			// The digits of the OID. Columns of old versions can hold what was
+			// written in the statement; that stays text.
+			if oid, digits, oerr := parseRegDashOrOid(string(payload)); digits && oerr == nil {
+				return NewIntDatum(int64(oid)), n, nil
+			}
+			if oid, ok := builtinTextSearchObject(tname, string(payload)); ok && isTextSearchRegType(tname) {
+				return NewIntDatum(int64(oid)), n, nil
+			}
 		}
 		if sctx != nil {
 			moff, mlen := sctx.AllocBytes(payload)

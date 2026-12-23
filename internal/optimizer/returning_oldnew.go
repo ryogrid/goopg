@@ -15,6 +15,11 @@ import (
 // of the statement has that name, or the names that the options give them. The
 // third result is Insert.OldNewAt.
 func resolveReturning(targets []parser.ResTarget, options []parser.ReturningOption, ctx *resolveContext) ([]Expr, Schema, int, error) {
+	return resolveReturningOf(targets, options, ctx, ctx.bindings[0])
+}
+
+// resolveReturningOf is resolveReturning for any place of the target in ctx.
+func resolveReturningOf(targets []parser.ResTarget, options []parser.ReturningOption, ctx *resolveContext, target rangeBinding) ([]Expr, Schema, int, error) {
 	names, err := returningNames(options, ctx.bindings)
 	if err != nil {
 		return nil, nil, 0, err
@@ -39,14 +44,14 @@ func resolveReturning(targets []parser.ResTarget, options []parser.ReturningOpti
 			continue
 		}
 		wanted = true
-		b := bindings[0]
+		b := target
 		n := len(b.table.Columns)
-		ctx.bindings = append(ctx.bindings, rangeBinding{table: b.table, star: b.star, viewCols: b.viewCols, view: b.view, alias: name, offset: at + i*(n+1),
+		ctx.bindings = append(ctx.bindings, rangeBinding{table: b.table, base: b.base, star: b.star, viewCols: b.viewCols, view: b.view, alias: name, offset: at + i*(n+1),
 			sourceIdx: next + int16(i) + 1, qualifiedOnly: true, mergeRowKind: i + 1, ctidColIdx: n})
 	}
 	if wanted {
 		for i := int16(1); i <= 2; i++ {
-			ctx.schema = append(ctx.schema, tableSchemaWithSource(bindings[0].table, next+i)...)
+			ctx.schema = append(ctx.schema, tableSchemaWithSource(target.table, next+i)...)
 			ctx.schema = append(ctx.schema, SchemaColumn{Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: next + i})
 		}
 	}
@@ -55,7 +60,7 @@ func resolveReturning(targets []parser.ResTarget, options []parser.ReturningOpti
 		return exprs, out, 0, err
 	}
 	// A column can have the name too.
-	oldRead, newRead := oldNewColumns(exprs, len(bindings[0].table.Columns), at)
+	oldRead, newRead := oldNewColumns(exprs, len(target.table.Columns), at)
 	for i := range oldRead {
 		if oldRead[i] || newRead[i] {
 			return exprs, out, at, nil

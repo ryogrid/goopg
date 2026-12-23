@@ -115,11 +115,8 @@ func TestEncodeArrayRegStarMissSQLStates(t *testing.T) {
 }
 
 // TestRegArraySelectCopySiblingAgree is the sibling-agreement test (acceptance
-// criterion 3 + Hard-won Rule #2). SELECT and COPY TO both consume the SAME
-// decoded array text (the scan operator flattens the array at heap-decode time
-// through arrayOutputStyle's bound renderer), so decoding the stored blob with
-// the session style IS the agreement point — and each element must be
-// byte-identical to the scalar RegOut with the qualify rule COPY TO uses.
+// criterion 3 + Hard-won Rule #2): an array holds OIDs, and SELECT and COPY TO must
+// write each element as the scalar RegOut does.
 func TestRegArraySelectCopySiblingAgree(t *testing.T) {
 	ctx := regCopyCat(t)
 	mytable, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: "mytable"},
@@ -151,12 +148,10 @@ func TestRegArraySelectCopySiblingAgree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("heap decode (SELECT path): %v", err)
 	}
-	if got := d.StringValue(); got != want {
-		t.Errorf("array decode = %q, want %q (scalar RegOut per element)", got, want)
+	if got := OutputText(ctx, col.Type, d); got != want {
+		t.Errorf("array output = %q, want %q (scalar RegOut per element)", got, want)
 	}
 
-	// COPY TO consumes the decoded text verbatim (datumToCopyText's IsArray arm
-	// passes the KindString through), so it must print the same bytes.
 	text, err := EncodeCopyTextRow(nil, Row{d}, []catalog.Column{col}, "ISO", "MDY", "", "hex", ctx.Catalog, false)
 	if err != nil {
 		t.Fatalf("COPY TO: %v", err)

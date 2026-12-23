@@ -72,6 +72,7 @@ type extendedMessageError struct {
 	// Context is the CONTEXT (W) field: error-context lines, innermost
 	// first, one per line. M0095-0004i4a.
 	Context string
+	Object  executor.ErrorObject
 }
 
 type extendedQueryResult struct {
@@ -94,6 +95,7 @@ type extendedQueryError struct {
 	Hint     string // errhint text; "" = omit FieldHint
 	Position int    // 1-based byte offset; 0 = omit FieldPosition
 	Context  string // CONTEXT (W) field text; "" = omit. M0095-0004i4a.
+	Object   executor.ErrorObject
 }
 
 func newExtendedState() *extendedState {
@@ -132,6 +134,7 @@ func (s *Server) writeExtendedMessageError(w *libpq.FrameWriter, em *extendedMes
 	if em.Context != "" {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldWhere, Value: em.Context})
 	}
+	fields = append(fields, errorObjectFields(em.Object)...)
 	s.logStatementError(em.Code, em.Message, em.Detail, em.Hint, em.Context)
 	return w.WriteErrorResponse(fields)
 }
@@ -593,7 +596,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 				}
 				ctxText += pc
 			}
-			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Routine: "postmaster.handleExecuteFrame"}, nil
+			return &extendedMessageError{Code: qerr.Code, Message: qerr.Message, Detail: qerr.Detail, Hint: qerr.Hint, Position: qerr.Position, Context: ctxText, Object: qerr.Object, Routine: "postmaster.handleExecuteFrame"}, nil
 		}
 		if len(res.WarnFields) > 0 {
 			if err := w.WriteNoticeResponse(res.WarnFields); err != nil {

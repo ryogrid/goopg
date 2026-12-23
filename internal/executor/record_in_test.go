@@ -5,7 +5,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // TestRecordInNormalizesFields pins record_in for composite casts and
@@ -100,33 +99,24 @@ func TestRangeInAtAssignment(t *testing.T) {
 }
 
 // TestRangeOutputSessionStyle pins range_out for the date-time range types
-// (M0149-0046e): a stored tstzrange's bounds render in the session
-// TimeZone and DateStyle (timestamptz_out), tsrange / daterange bounds in
-// the DateStyle, infinite and absent bounds and `empty` are kept. goopg
-// returned the stored text, so after `SET timezone = '+2'`
-// subscription/t/002_types.pl read "2014-08-03 22:00:00+00" where PG reads
-// "2014-08-04 00:00:00+02". The decode-time style is live for a scan of
-// these columns (colsHaveArray).
+// (M0149-0046e): the bounds are in the session's TimeZone and DateStyle, infinite and
+// absent bounds and `empty` are kept.
 func TestRangeOutputSessionStyle(t *testing.T) {
-	st := array.DefaultOutputStyle()
-	st.Zone = "<+02>-02" // SET timezone = '+2' as the session resolves it
-	for _, tc := range []struct{ typ, in, want string }{
-		{"tstzrange", `["2014-08-03 22:00:00+00",infinity)`, `["2014-08-04 00:00:00+02",infinity)`},
-		{"tstzrange", `(,"2014-08-04 00:00:00+00"]`, `(,"2014-08-04 02:00:00+02"]`},
-		{"tstzrange", "empty", "empty"},
-		{"tsrange", `["2014-08-01 10:00:00","2014-08-02 00:00:00")`, `["2014-08-01 10:00:00","2014-08-02 00:00:00")`},
+	plus2 := OutputStyle{DateStyle: "ISO", DateOrder: "MDY", Zone: "<+02>-02"} // SET timezone = '+2' as the session resolves it
+	german := OutputStyle{DateStyle: "German", DateOrder: "DMY", Zone: "UTC"}
+	for _, tc := range []struct {
+		typ, in, want string
+		st            OutputStyle
+	}{
+		{"tstzrange", `["2014-08-03 22:00:00+00",infinity)`, `["2014-08-04 00:00:00+02",infinity)`, plus2},
+		{"tstzrange", `(,"2014-08-04 00:00:00+00"]`, `(,"2014-08-04 02:00:00+02"]`, plus2},
+		{"tstzrange", "empty", "empty", plus2},
+		{"tsrange", `["2014-08-01 10:00:00","2014-08-02 00:00:00")`, `["2014-08-01 10:00:00","2014-08-02 00:00:00")`, plus2},
+		{"daterange", "[2014-08-01,2014-08-06)", "[01.08.2014,06.08.2014)", german},
 	} {
-		if got := restyleRangeText(tc.typ, tc.in, st); got != tc.want {
-			t.Errorf("restyleRangeText(%s, %s) = %s, want %s", tc.typ, tc.in, got, tc.want)
+		if got := outputTextStyled(nil, catalog.Type{Name: tc.typ}, NewStringDatum(tc.in), &tc.st); got != tc.want {
+			t.Errorf("output of %s %s = %s, want %s", tc.typ, tc.in, got, tc.want)
 		}
-	}
-	german := array.DefaultOutputStyle()
-	german.Style, german.Order = "German", "DMY"
-	if got := restyleRangeText("daterange", "[2014-08-01,2014-08-06)", german); got != "[01.08.2014,06.08.2014)" {
-		t.Errorf("German daterange = %s", got)
-	}
-	if !colsHaveArray([]catalog.Column{{Name: "b", Type: catalog.Type{Name: "tstzrange"}}}) {
-		t.Error("colsHaveArray(tstzrange column) = false: the scan would not resolve the session style")
 	}
 }
 

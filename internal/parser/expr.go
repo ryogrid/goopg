@@ -3,6 +3,8 @@ package parser
 import (
 	"strconv"
 	"strings"
+
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Expr is implemented by every expression-tree node.
@@ -574,6 +576,13 @@ type IndirectionStar struct {
 func (e *IndirectionStar) Pos() int { return e.pos }
 func (*IndirectionStar) exprNode()  {}
 
+// OfFunction says that the fields are those of a function's result, which
+// RewriteIndirectionStarTargets reads from FROM.
+func (e *IndirectionStar) OfFunction() bool {
+	fc, ok := e.Source.(*FuncCall)
+	return ok && !(fc.Name.Schema == "" && strings.EqualFold(fc.Name.Name, "row"))
+}
+
 // FieldSelect is composite field selection `(expr).field` — gram.y c_expr
 // `'(' a_expr ')' opt_indirection` with one attr_name step, which
 // transformIndirection turns into a FieldSelect (ParseFuncOrColumn). Arg is
@@ -702,6 +711,37 @@ type FuncCall struct {
 	// argument; the actual spread-to-varargs semantics is deferred until a
 	// caller needs it.
 	Variadic []bool
+	// VariadicArray is the array of `VARIADIC ARRAY[...]`, whose elements Args
+	// holds: a function of the user gets the array itself.
+	VariadicArray Expr `dump:"omitempty"`
+	// ArgNames is parallel to Args if an argument was written `name => value`,
+	// with "" for the positional ones before it; else nil.
+	ArgNames []string `dump:"omitempty"`
+}
+
+// ExplicitArray reports whether the last argument was marked VARIADIC and is
+// still the whole array.
+func (e *FuncCall) ExplicitArray() bool {
+	return e.VariadicArray == nil && len(e.Variadic) > 0 && e.Variadic[len(e.Variadic)-1]
+}
+
+// ArgListSQL joins the deparsed arguments of a call; names is nil or as
+// FuncCall.ArgNames, variadic marks the last argument.
+func ArgListSQL(args, names []string, variadic bool) string {
+	var b strings.Builder
+	for i, a := range args {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		if variadic && i == len(args)-1 {
+			b.WriteString("VARIADIC ")
+		}
+		if i < len(names) && names[i] != "" {
+			b.WriteString(sqlkeywords.QuoteIdentifier(names[i]) + " => ")
+		}
+		b.WriteString(a)
+	}
+	return b.String()
 }
 
 func (e *FuncCall) Pos() int { return e.pos }

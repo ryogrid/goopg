@@ -684,6 +684,7 @@ func newDDLFixture(t *testing.T) (*Context, catalog.Catalog, func()) {
 	ctx.TxnMgr = mgrMVCC
 	ctx.Tx = tx
 	ctx.Snap = snap
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	cleanup := func() {
 		_ = mgrMVCC.Rollback(tx)
 		_ = pool.Close()

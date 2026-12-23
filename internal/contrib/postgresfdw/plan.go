@@ -10,6 +10,7 @@ import (
 	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/fdw"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/rexpr"
 )
 
@@ -580,7 +581,7 @@ func (p *relPrivate) paramExprs(params *Params) (exprs []optimizer.Expr, types [
 
 // paramType is the type whose output function writes a parameter.
 func (p *relPrivate) paramType(e optimizer.Expr, oid uint32) catalog.Type {
-	if oid >= rexpr.FirstGenbkiObjectID {
+	if oid >= parsefunc.FirstGenbkiObjectID {
 		return optimizer.ExprType(e)
 	}
 	if t := p.cat.Type(oid); t != nil && t.Elem != 0 && t.Len == -1 {
