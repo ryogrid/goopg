@@ -312,7 +312,7 @@ var joinSemanticsQueries = []struct {
 	{"3", false, "SELECT a.x, b.*, c.* FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=c.x"},
 	{"3", false, "SELECT r2.b FROM t2 r1 JOIN (t2 r2 JOIN t3 r3 ON true) ON true WHERE r2.b<3"},
 	{"3", false, "SELECT r1.a FROM t4 r1 WHERE EXISTS (SELECT 1 FROM t4 r2 RIGHT JOIN (t3 r3 JOIN t3 r4 ON r3.e=r4.e AND r3.a<r1.b) ON r2.a<r4.e)"},
-	{"3", true, "SELECT x, u.x FROM b JOIN c USING (x) AS u"},
+	{"3", false, "SELECT x, u.x FROM b JOIN c USING (x) AS u"},
 
 	// System columns of a missing row.
 	{"4", false, "SELECT a.x, b.tableoid::regclass FROM a LEFT JOIN b ON false"},

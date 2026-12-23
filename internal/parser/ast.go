@@ -836,7 +836,9 @@ type JoinExpr struct {
 	Right   RangeVar
 	On      Expr
 	Using   []string
-	written *JoinType `dump:"omitempty"` // see Reduce
+	// UsingAlias names the merged columns, JOIN ... USING (x) AS UsingAlias.
+	UsingAlias string    `dump:"omitempty"`
+	written    *JoinType `dump:"omitempty"` // see Reduce
 }
 
 func (j JoinExpr) Pos() int { return j.pos }

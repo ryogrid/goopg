@@ -120,6 +120,8 @@ type scopeRel struct {
 	// copy of these columns is canonical. M0097-0003.
 	usingHidden []string
 	joined      *joinedRels // of the first relation of a FROM item
+	usingAs     []scopeRel  // the aliases that joins from here on give to USING
+	function    bool        // a function in FROM
 	// lateral says that a LATERAL item sees this relation, but must not read it.
 	lateral lateralBar
 }
@@ -171,6 +173,8 @@ func outerScopeOf(cat catalog.Catalog) *scope {
 type OuterRelation struct {
 	Table *catalog.Table
 	Alias string
+	// QualifiedOnly: only `alias.column` finds its columns.
+	QualifiedOnly bool
 }
 
 // OuterScope is an opaque handle to a lexical-scope parent
@@ -186,7 +190,7 @@ type OuterScope struct{ inner *scope }
 func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope) *OuterScope {
 	rs := make([]scopeRel, len(rels))
 	for i, r := range rels {
-		rs[i] = scopeRel{table: r.Table, alias: r.Alias}
+		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly}
 	}
 	s := &scope{rels: rs, cat: cat}
 	if parent != nil {
@@ -216,7 +220,7 @@ func (o *OuterScope) Enter(s *parser.SelectStmt, cat catalog.Catalog) (*OuterSco
 		return nil, nil, err
 	}
 	c.rels = rels
-	out, err := outerRelations(rels, nil)
+	out, err := outerRelations(withUsingAliases(rels), nil)
 	return &OuterScope{inner: c}, out, err
 }
 
@@ -548,6 +552,9 @@ func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
 			}
 			at := slices.IndexFunc(from, func(rv parser.RangeVar) bool { return lockTargetName(rv) == name })
 			if at < 0 {
+				if slices.ContainsFunc(ctx.named(), func(r scopeRel) bool { return r.qualifiedOnly && r.alias == name }) {
+					return analyzeError(pos, "0A000", clause+" cannot be applied to a join")
+				}
 				return analyzeError(pos, "42P01", fmt.Sprintf("relation %q in %s clause not found in FROM clause", name, clause))
 			}
 			switch rv := from[at]; {
@@ -1426,7 +1433,7 @@ func analyzeStar(star *parser.StarExpr, ctx *scope) error {
 	}
 	matches := 0
 	for cur := ctx; cur != nil && matches == 0; cur = cur.parent {
-		for _, rel := range cur.rels {
+		for _, rel := range cur.named() {
 			if scopeRelMatches(rel, star.Table, star.Schema) {
 				if err := rel.lateralRefError(star.Pos()); err != nil {
 					return err
@@ -2451,7 +2458,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	if x.Table != "" || x.Schema != "" {
 		matches := make([]scopeRel, 0, 1)
 		var deferredBlockErr error
-		for _, rel := range ctx.rels {
+		for _, rel := range ctx.named() {
 			if rel.qualifiedOnly {
 				// Pseudo-tables (e.g. ON CONFLICT's
 				// `excluded`) reach name resolution
@@ -2602,7 +2609,7 @@ func systemColumnType(name string) (catalog.Type, bool) {
 // (colNameToVar). The planner's resolveWholeRowAt is the twin. M0146-0047c.
 func wholeRowTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool, error) {
 	// Whole-row variable: unqualified column name matches a binding alias → composite (text). M0097-0020.
-	for _, rel := range ctx.rels {
+	for _, rel := range ctx.named() {
 		if strings.EqualFold(x.Column, rel.refname()) {
 			if err := rel.lateralRefError(x.Pos()); err != nil {
 				return catalog.Type{}, false, err
@@ -2705,7 +2712,19 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 		ordColName = colAliases[len(colAliases)-1]
 		colAliases = colAliases[:len(colAliases)-1]
 	}
-	cols := tableFuncBaseColumns(tf, alias, colAliases)
+	var cols []catalog.Column
+	if len(tf.RowsFuncs) > 0 {
+		for _, f := range tf.RowsFuncs {
+			for _, c := range tableFuncColumns(cat, &parser.TableFuncRef{Name: f.Name, Args: f.Args}, f.Name, nil) {
+				if c.Ordinal = len(cols); c.Ordinal < len(colAliases) {
+					c.Name = colAliases[c.Ordinal]
+				}
+				cols = append(cols, c)
+			}
+		}
+	} else {
+		cols = tableFuncBaseColumns(tf, alias, colAliases)
+	}
 	// A user-defined function the dispatch does not know: its result columns
 	// as the planner's binding has them (M0146-0165).
 	if uc := userFuncColumns(cat, tf, alias, colAliases); uc != nil {
@@ -3425,15 +3444,25 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if err != nil {
 				return nil, err
 			}
+			if err := checkNameSpace(rels[first:], right); err != nil {
+				return nil, err
+			}
 			if rels, err = joinRels(j, rels, first, right); err != nil {
 				return nil, err
 			}
 			if ctx.checkOn && j.On != nil {
 				on := &scope{parent: ctx.withoutSiblings(false), cat: ctx.cat, rels: rels[first:], hidden: hideRels(rels[:first], false)}
-				if err := nameError(analyzeCondition(j.On, on, "JOIN/ON", "JOIN conditions")); err != nil {
+				err := nameError(analyzeCondition(j.On, on, "JOIN/ON", "JOIN conditions"))
+				if ae, ok := err.(*AnalyzeError); ok && ae.Code == "42703" && slices.ContainsFunc(on.rels, func(r scopeRel) bool { return r.function }) {
+					err = nil // the columns of a function are not always known here
+				}
+				if err != nil {
 					return nil, err
 				}
 			}
+		}
+		if err := checkNameSpace(rels[:first], rels[first:]); err != nil {
+			return nil, err
 		}
 	}
 	return rels, nil
@@ -3484,7 +3513,7 @@ func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 	}
 	out := make([]OuterRelation, len(rels))
 	for i, r := range rels {
-		out[i] = OuterRelation{Table: r.table, Alias: r.alias}
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly}
 	}
 	return out, nil
 }
@@ -3578,18 +3607,21 @@ func expandInnerStarColumns(star *parser.StarExpr, innerCtx *scope) []catalog.Co
 		return nil
 	}
 	qualified := star.Table != "" || star.Schema != ""
-	for qualified && innerCtx.parent != nil && !slices.ContainsFunc(innerCtx.rels, func(r scopeRel) bool { return scopeRelMatches(r, star.Table, star.Schema) }) {
-		innerCtx = innerCtx.parent
+	rels := innerCtx.rels
+	if qualified {
+		for rels = innerCtx.named(); innerCtx.parent != nil && !slices.ContainsFunc(rels, func(r scopeRel) bool { return scopeRelMatches(r, star.Table, star.Schema) }); rels = innerCtx.named() {
+			innerCtx = innerCtx.parent
+		}
 	}
 	var cols []catalog.Column
-	for i := 0; i < len(innerCtx.rels); i++ {
-		rel := innerCtx.rels[i]
+	for i := 0; i < len(rels); i++ {
+		rel := rels[i]
 		if qualified && !scopeRelMatches(rel, star.Table, star.Schema) {
 			continue
 		}
 		if rel.joined != nil && !qualified && !star.OldJoinOrder() {
 			for _, c := range rel.joined.cols {
-				col := innerCtx.rels[i+c.Rel].table.Columns[c.Col]
+				col := rels[i+c.Rel].table.Columns[c.Col]
 				cols = append(cols, catalog.Column{Name: col.Name, Type: col.Type})
 			}
 			i += rel.joined.n - 1

@@ -127,7 +127,7 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBa
 	if err != nil {
 		return nil, err
 	}
-	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias}}, nil
+	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil}}, nil
 }
 
 // checkFunctionItem checks the arguments of a function in FROM, which is always
@@ -181,6 +181,9 @@ func (s *scope) addFromList(items []parser.RangeVar) error {
 	for _, rv := range items {
 		rels, err := fromItemRels(rv, from, append(target[:len(target):len(target)], s.rels[1:]...), lateralOK)
 		if err != nil {
+			return err
+		}
+		if err := checkNameSpace(s.rels, rels); err != nil {
 			return err
 		}
 		s.rels = append(s.rels, rels...)

@@ -819,6 +819,7 @@ type rangeBinding struct {
 	usingHidden []string
 	merged      []mergedColumn  // of FULL JOIN USING
 	joined      *joinedBindings // of the first binding of a FROM item
+	usingAs     []usingAlias    // the aliases that joins from here on give to USING
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -5021,6 +5022,11 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		mergedCtx.cat = cat
 		// A-01(ii) cut 2: carry the statement scope (see leftCtx above).
 		mergedCtx.rtScope = scope
+		if j.UsingAlias != "" {
+			if err := addUsingAlias(j, usingCols, mergedCtx); err != nil {
+				return nil, nil, nil, err
+			}
+		}
 
 		pred, err := planJoinPredicate(j, leftCtx, rightCtx, mergedCtx, onParent, cat)
 		if err != nil {
@@ -10515,6 +10521,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				g = syntax
 			}
 		}
+		g = withoutUsingAlias(g, inputCtx)
 		// Positional GROUP BY that wasn't substituted → out-of-range position. M0097-0003.
 		if ic, ok := g.(*parser.IntegerConst); ok && g == written {
 			return nil, nil, nil, nil, &PlanError{Pos: g.Pos(), Code: "42P10",
@@ -10558,7 +10565,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		}
 		// Track if this GROUP BY column was an unqualified USING-join merged column.
 		// Used by resolveExprAfterAggregate to reject qualified SELECT refs. M0097-0155.
-		if cr, isColRef := g.(*parser.ColumnRef); isColRef && cr.Table == "" {
+		if cr, isColRef := g.(*parser.ColumnRef); isColRef && !namesTable(cr, inputCtx) {
 			colLower := strings.ToLower(cr.Column)
 			for _, b := range inputCtx.bindings {
 				for _, uh := range b.usingHidden {
@@ -11231,6 +11238,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		return &ColumnRef{pos: gc.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
+	e = withoutUsingAlias(e, agg.input)
 	key := parserExprKey(e)
 	if idx, ok := agg.groupByExpr[key]; ok {
 		// M0097-0155: if SELECT expression is table-qualified (e.g. t1.f1) and the
@@ -11239,7 +11247,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		// to also appear in GROUP BY. Skip this match; fall through to the ColumnRef
 		// case which will emit the proper "must appear in GROUP BY" error.
 		skipMatch := false
-		if cr, isColRef := e.(*parser.ColumnRef); isColRef && cr.Table != "" {
+		if cr, isColRef := e.(*parser.ColumnRef); isColRef && namesTable(cr, agg.input) {
 			skipMatch = agg.groupByMergedByName[strings.ToLower(cr.Column)]
 		} else if isColRef && isMergedColumn(cr, agg.input) {
 			// GROUP BY t1.f1 of a FULL JOIN does not group COALESCE(t1.f1, t2.f1).
@@ -11384,6 +11392,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			}
 			return out, nil
 		}
+		if !isCol && !readsOwnRow(resolved) {
+			return resolved, nil // a merged column or a row of an outer query
+		}
 		if !isCol {
 			// A bare relation name is a whole-row reference (a RowExpr of
 			// its columns), which no grouping column covers: PG's
@@ -11396,7 +11407,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		idx, ok := agg.groupByInputCol[col.Index]
 		// M0097-0155: reject USING-merge GROUP BY match for qualified SELECT refs.
 		// GROUP BY f1 (USING-merged) does NOT satisfy SELECT t1.f1 (qualified).
-		if ok && x.Table != "" && agg.groupByMergedByName[strings.ToLower(x.Column)] {
+		if ok && namesTable(x, agg.input) && agg.groupByMergedByName[strings.ToLower(x.Column)] {
 			ok = false
 		}
 		if !ok {
@@ -17187,6 +17198,10 @@ func expandOuterStar(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema
 			for _, c := range b.table.Columns {
 				names = append(names, c.Name)
 			}
+		} else if u, _ := usingAliasOf(cur, star.Table, star.Schema); u != nil {
+			for _, c := range u.table.Columns {
+				names = append(names, c.Name)
+			}
 		} else if r := pulledDerivedAliasMatches(cur, star.Table, star.Schema); r != nil {
 			names = r.names
 		} else {
@@ -17273,6 +17288,15 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 				outSchema = append(outSchema, pulledDerivedSchemaColumn(r.names[i], e))
 			}
 			return outExpr, outSchema, nil
+		}
+		if u, at := usingAliasOf(ctx, star.Table, star.Schema); u != nil && len(matches) == 0 {
+			var exprs []Expr
+			var cols Schema
+			for i, c := range u.table.Columns {
+				exprs = append(exprs, shiftMergedColumn(u.cols[i], at, 0))
+				cols = append(cols, SchemaColumn{Name: c.Name, Type: c.Type})
+			}
+			return exprs, cols, nil
 		}
 		if len(matches) == 0 {
 			return nil, nil, errorMissingRTEPlan(star.Pos(), star.Schema, star.Table, ctx)
@@ -20071,6 +20095,9 @@ func buildAnalyzerOuterScope(ctx *resolveContext) *analyzer.OuterScope {
 			continue
 		}
 		rels = append(rels, analyzer.OuterRelation{Table: b.table, Alias: b.alias})
+		for _, u := range b.usingAs {
+			rels = append(rels, analyzer.OuterRelation{Table: u.table, Alias: u.table.Name, QualifiedOnly: true})
+		}
 	}
 	// M0146-0028: a pulled-up derived table is still an outer relation by
 	// name for the sublinks below this scope.
@@ -20925,12 +20952,22 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			}
 			if refs := resolvePulledDerivedColumn(x, ctx, level); len(refs) == 1 {
 				return refs[0], true, nil
+			} else if len(refs) > 1 {
+				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
 			}
 			pe := &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %s.%s does not exist", r.alias, x.Column)}
 			if hint := suggestColumnHint(pulledDerivedTable(r).Columns, r.alias, x.Column); hint != "" {
 				pe.Hint = hint
 			}
 			return nil, false, pe
+		}
+		if u, at := usingAliasOf(ctx, x.Table, x.Schema); u != nil && len(matches) == 0 {
+			for i, c := range u.table.Columns {
+				if strings.EqualFold(c.Name, x.Column) {
+					return shiftMergedColumn(u.cols[i], at, level), true, nil
+				}
+			}
+			return nil, false, &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %s.%s does not exist", u.table.Name, x.Column)}
 		}
 		if len(matches) == 0 {
 			if deferredBlockErr != nil {
@@ -20959,6 +20996,9 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 		}
 		for i, c := range b.table.Columns {
 			if strings.EqualFold(c.Name, x.Column) {
+				if slices.ContainsFunc(b.table.Columns[i+1:], func(o catalog.Column) bool { return o.Name == c.Name }) {
+					return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
+				}
 				idx := b.offset + i
 				if level == 0 {
 					dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
@@ -21135,6 +21175,14 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 			}
 		}
 		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull, RowTypeOID: b.table.RowTypeOID}, true, nil
+	}
+	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
+		row := &RowExpr{pos: x.Pos()}
+		for i, c := range u.table.Columns {
+			row.Elems = append(row.Elems, shiftMergedColumn(u.cols[i], at, level))
+			row.Types = append(row.Types, c.Type)
+		}
+		return row, true, nil
 	}
 	// M0146-0028: whole-row reference to a pulled-up derived table.
 	if r := pulledDerivedAliasMatches(ctx, x.Column, ""); r != nil {
