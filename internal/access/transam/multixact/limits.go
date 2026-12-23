@@ -112,7 +112,7 @@ func (s *Store) FreezeMaxAge(maxAge int64) int64 {
 	if !s.limits.offsetKnown {
 		return 0
 	}
-	members := s.nextOffset - s.limits.oldestOffset
+	members := max(s.nextOffset, 1) - s.limits.oldestOffset // 0 before the first multi
 	if members <= safe {
 		return maxAge
 	}

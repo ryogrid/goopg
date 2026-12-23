@@ -111,6 +111,13 @@ func TestTruncate(t *testing.T) {
 // TestFreezeMaxAge pins MultiXactMemberFreezeThreshold.
 func TestFreezeMaxAge(t *testing.T) {
 	const max = 400_000_000
+	fresh, err := Open(t.TempDir(), Counters{Next: 1, Oldest: 1, OldestDB: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fresh.FreezeMaxAge(max); got != max {
+		t.Errorf("without a multi: age %d, want %d", got, max)
+	}
 	for _, tc := range []struct {
 		nextOffset uint32
 		want       int64
