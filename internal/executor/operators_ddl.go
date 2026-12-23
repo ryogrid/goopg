@@ -21615,7 +21615,7 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 		if col.Dropped {
 			continue
 		}
-		adbin := canonicalAttrdefText(col)
+		adbin := canonicalAttrdefText(ctx, tbl, col)
 		if adbin == "" {
 			continue
 		}
