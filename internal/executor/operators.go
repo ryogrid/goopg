@@ -1654,7 +1654,7 @@ func (o *sortOp) sortKeyValsTID(row Row, c sortCTID) ([]Datum, error) {
 // distinctOn/ordinality/window/projectSet/materialize, plus the
 // instrumentedOp wrapper). A Gather or Gather Merge records the marker and
 // carries it into the participant trees it builds at Open. It stops at the
-// first operator with any other shape (joins, scans, set-ops, ...): those
+// first operator with any other shape (joins, scans, ...): those
 // either consume slots row-wise (CTIDExpr reads NULL there already) or
 // rebuild them (the CTID is already lost), so a sort below one has no live
 // consumer and staying disabled is observably identical. Idempotent: setting wantCTIDs twice is
@@ -1669,6 +1669,9 @@ func markSortWantCTIDs(op Operator) {
 	for {
 		switch v := op.(type) {
 		case *sortOp:
+			v.wantCTIDs = true
+			op = v.child
+		case *incrementalSortOp:
 			v.wantCTIDs = true
 			op = v.child
 		case *projectOp:
@@ -1707,6 +1710,15 @@ func markSortWantCTIDs(op Operator) {
 			// A slab subtree under a legacy operator (the slab Sort's
 			// bridge): its own marker takes over.
 			markSlabSorts(v.tree, v.idx)
+			return
+		case *setOp:
+			// An Append can have sorts below it; its rows keep their TIDs.
+			markSortWantCTIDs(v.left)
+			op = v.right
+		case *asyncAppendOp:
+			for i := range v.members {
+				markSortWantCTIDs(v.members[i].op)
+			}
 			return
 		default:
 			return
