@@ -260,6 +260,20 @@ for the changes made before.
 - A view made with `SELECT t.*, ...` could have the name of an output column on the
   wrong column. `CREATE OR REPLACE VIEW` with the same query corrects it.
 
+## GENERATED ALWAYS columns take no values
+
+Older versions stored any value that an INSERT or UPDATE had for a column that is
+`GENERATED ALWAYS AS IDENTITY`. Now, as in PostgreSQL, this is an error (428C9),
+except with `INSERT INTO t (id, ...) OVERRIDING SYSTEM VALUE VALUES ...`, which older
+versions did not know. `COPY FROM` takes the values as before. The same error
+comes for `INSERT INTO t SELECT ...` without a list of columns when the query has a
+value for a generated column; older versions skipped that column and put the values
+into the wrong ones. Rows with such values can have duplicates:
+
+```sql
+SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1;
+```
+
 ## Directories that PostgreSQL uses too
 
 **Views and tables that are refused now.** For a directory made by PostgreSQL,

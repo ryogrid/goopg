@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -646,23 +647,32 @@ func rewriteViewInsertDefaults(s *parser.InsertStmt, v *catalog.Table, cat catal
 		}
 		column(c.Ordinal)
 	}
-	for _, r := range s.Rows {
+	for ri, r := range s.Rows {
+		copied := false
 		for i, e := range r {
 			_, marker := e.(*parser.DefaultMarker)
 			known := t != nil && i < len(at) && at[i] >= 0
-			if !marker {
-				if known {
-					if c := t.base.Columns[at[i]]; c.GeneratedAlways {
-						return true, &PlanError{Pos: e.Pos(), Code: "428C9",
-							Message: fmt.Sprintf("cannot insert a non-DEFAULT value into column \"%s\"", c.Name),
-							Detail:  fmt.Sprintf("Column \"%s\" is a generated column.", c.Name)}
-					}
+			if known && !marker {
+				own, err := insertsDefault(&t.base.Columns[at[i]], s.Overriding)
+				if err != nil {
+					return true, err
 				}
+				marker = own
+			}
+			if !marker {
 				continue
+			}
+			if !copied {
+				r, copied = slices.Clone(r), true
+				s.Rows[ri] = r
 			}
 			r[i] = &parser.NullConst{}
 			if known {
-				if r[i] = defaults[at[i]]; r[i] == nil {
+				def, err := viewDefault(defaults, t.base, at[i], s.Overriding)
+				if err != nil {
+					return true, err
+				}
+				if r[i] = def; def == nil {
 					r[i] = defaultMarkerReplacement(cat, t.base, at[i])
 				}
 			}

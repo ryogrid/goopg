@@ -1841,8 +1841,9 @@ func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 
 // insRest carries INSERT's optional column list together with its source.
 type insRest struct {
-	cols []string
-	src  *insSrc
+	cols       []string
+	src        *insSrc
+	overriding OverridingKind
 }
 
 // quantifiedAny builds `x op ANY|SOME (...)` the way legacy does
@@ -3113,6 +3114,8 @@ type mergeAction struct {
 	assigns []UpdateAssign
 	cols    []string
 	vals    []Expr
+
+	overriding OverridingKind
 }
 
 func applyMergeAction(c *MergeWhenClause, v any) {
@@ -3124,6 +3127,7 @@ func applyMergeAction(c *MergeWhenClause, v any) {
 	c.UpdateAssigns = a.assigns
 	c.InsertColumns = a.cols
 	c.InsertValues = a.vals
+	c.Overriding = a.overriding
 }
 
 // mergeNotMatchedBy resolves `WHEN NOT MATCHED BY <word>`. Legacy accepts only

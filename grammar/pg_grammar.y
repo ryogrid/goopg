@@ -204,7 +204,7 @@
 %type <b>	opt_unique_nnd
 %type <node>	opt_for_locking for_locking_clause for_locking_item for_locking_strength opt_lock_wait_policy
 %type <node>	opt_locked_rels locked_rel_list
-%type <exprs>	values_item_list
+%type <exprs>	values_item_list default_list
 %type <expr>	values_item
 %type <ival>	like_op
 %type <str>	attr_name
@@ -236,7 +236,8 @@
 %type <node>	table_element_list table_element col_type_name col_constraints col_constraint
 %type <strs>	str_pair_list
 %type <str>	str_pair
-%type <isrc>	insert_source
+%type <isrc>	insert_source insert_select
+%type <ival>	override_kind
 %type <oct>	opt_arbiter
 %type <ualist> update_set_list
 %type <ua>	update_assign
@@ -4032,6 +4033,7 @@ insert_core:
 				if src.src.def {
 					SetInsertDefaultValues(is)
 				}
+				is.Overriding = src.overriding
 				$$ = is
 			}
 	| with_clause INSERT INTO qualified_name opt_ins_alias insert_rest
@@ -4047,6 +4049,7 @@ insert_core:
 				if src.src.def {
 					SetInsertDefaultValues(is)
 				}
+				is.Overriding = src.overriding
 				is.With = $1
 				$$ = is
 			}
@@ -4101,6 +4104,15 @@ update_assign:
 	   the token stream for the '('. */
 	| '(' colid_list ')' '=' a_expr
 			{ $$ = *NewUpdateAssignAt($<p>1, "", "", $2, multiSetRHS(yylex, $5, $<p>5)) }
+	| '(' colid_list ')' '=' '(' default_list ')'
+			{ $$ = *NewUpdateAssignAt($<p>1, "", "", $2, NewRowExpr($<p>5, $6)) }
+
+/* A row that has DEFAULT, which only an assignment takes. */
+default_list:
+		DEFAULT                          { $$ = []Expr{NewDefaultMarker($<p>1)} }
+	| expr_list ',' DEFAULT              { $$ = append($1, NewDefaultMarker($<p>3)) }
+	| default_list ',' DEFAULT           { $$ = append($1, NewDefaultMarker($<p>3)) }
+	| default_list ',' a_expr            { $$ = append($1, $3) }
 
 opt_update_where:
 		/* empty */   { $$ = nil }
@@ -4123,12 +4135,25 @@ opt_ins_alias:
 insert_rest:
 		insert_source                       { $$ = &insRest{src: $1} }
 	| '(' colid_list ')' insert_source     { $$ = &insRest{cols: $2, src: $4} }
+	| OVERRIDING override_kind VALUE_P insert_select
+			{ $$ = &insRest{overriding: OverridingKind($2), src: $4} }
+	| '(' colid_list ')' OVERRIDING override_kind VALUE_P insert_select
+			{ $$ = &insRest{cols: $2, overriding: OverridingKind($5), src: $7} }
+
+override_kind:
+		USER                     { $$ = int(OverridingUserValue) }
+	| SYSTEM_P                   { $$ = int(OverridingSystemValue) }
 
 colid_list:
 		ColId                    { $$ = []string{$1} }
 	| colid_list ',' ColId       { $$ = append($1, $3) }
 
 insert_source:
+		insert_select            { $$ = $1 }
+	| DEFAULT VALUES
+			{ i := &insSrc{def: true}; $$ = i }
+
+insert_select:
 		SelectStmt
 			{
 				// Upstream parses INSERT's source as a full select_stmt; a
@@ -4144,8 +4169,6 @@ insert_source:
 				}
 				$$ = i
 			}
-	| DEFAULT VALUES
-			{ i := &insSrc{def: true}; $$ = i }
 
 /* update_stmt — P3.2 (gram.y :17400 subset): [WITH] UPDATE [ONLY] name
    [alias] SET assignments [FROM tables] WHERE expr|CURRENT OF cursor

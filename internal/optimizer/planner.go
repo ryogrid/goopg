@@ -371,8 +371,22 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// analyzer runs — the analyzer has no DefaultMarker handler and the
 		// substituted expression flows through cleanly. Mirrors upstream's
 		// rewriteValuesRTE pass.
+		// In a copy: a prepared statement is planned again, and then the
+		// defaults can be others.
+		copied := *s
+		copied.Rows = slices.Clone(s.Rows)
+		copied.Columns = slices.Clip(s.Columns)
+		s = &copied
 		if err := rewriteInsertDefaultMarkers(s, cat); err != nil {
 			return nil, err
+		}
+		if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok && s.OnConflict != nil {
+			oc := *s.OnConflict
+			var err error
+			if oc.UpdateSet, err = defaultAssignments(oc.UpdateSet, target, cat); err != nil {
+				return nil, err
+			}
+			s.OnConflict = &oc
 		}
 		if err := analyzer.Analyze(s, cat); err != nil {
 			return nil, toPlanError(err)
@@ -391,8 +405,14 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// SET assignments with the target column's catalog DefaultExpr (or
 		// NULL) before the analyzer runs — symmetric to rung 15's INSERT
 		// VALUES handling.
-		if err := rewriteUpdateDefaultMarkers(s, cat); err != nil {
-			return nil, err
+		if target, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}); ok {
+			set, err := defaultAssignments(s.Set, target, cat)
+			if err != nil {
+				return nil, err
+			}
+			copied := *s
+			copied.Set = set
+			s = &copied
 		}
 		if err := analyzer.Analyze(s, cat); err != nil {
 			return nil, toPlanError(err)
@@ -15476,7 +15496,14 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 		s.Rows = [][]parser.Expr{row}
 		s.DefaultValues = false
 	}
+	// Whether the column takes its default whatever the rows have.
+	override := make([]bool, len(colIndex))
+	refused := make([]error, len(colIndex))
+	for i, ord := range colIndex {
+		override[i], refused[i] = insertsDefault(&tbl.Columns[ord], s.Overriding)
+	}
 	for ri, r := range s.Rows {
+		copied := false
 		// When no explicit column list and the row is shorter than the
 		// column count, pad with DefaultMarkers so substitution handles
 		// them (PostgreSQL behaviour: trailing missing columns get DEFAULT).
@@ -15487,7 +15514,7 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 				padded[i] = &parser.DefaultMarker{}
 			}
 			s.Rows[ri] = padded
-			r = padded
+			r, copied = padded, true
 		}
 		// M0134-0005j: explicit column list extended above with omitted
 		// DEFAULT-bearing columns — pad each row (whose length still
@@ -15503,7 +15530,7 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 				padded[i] = &parser.DefaultMarker{}
 			}
 			s.Rows[ri] = padded
-			r = padded
+			r, copied = padded, true
 		}
 		if len(r) != len(colIndex) {
 			// planInsert raises the arity error; skip rewriting and let
@@ -15512,102 +15539,17 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 		}
 		for i, e := range r {
 			tgt := colIndex[i]
-			if _, ok := e.(*parser.DefaultMarker); !ok {
-				// M0134-0187: a GENERATED ALWAYS AS … STORED column may only
-				// ever be assigned DEFAULT — PostgreSQL's rewriteHandler.c
-				// (ExecComputeStoredGenerated / the values_rte "cannot insert
-				// a non-DEFAULT value" check) rejects any other value,
-				// including a literal that happens to match the computed
-				// result. colIndex now carries generated ordinals (see
-				// above), so a real expression can land here.
-				if tbl.Columns[tgt].GeneratedAlways {
-					return &PlanError{
-						Pos:     e.Pos(),
-						Code:    "428C9",
-						Message: fmt.Sprintf("cannot insert a non-DEFAULT value into column %q", tbl.Columns[tgt].Name),
-						Detail:  fmt.Sprintf("Column %q is a generated column.", tbl.Columns[tgt].Name),
-					}
+			if _, ok := e.(*parser.DefaultMarker); !ok && !override[i] {
+				if refused[i] != nil {
+					return refused[i]
 				}
 				continue
+			}
+			if !copied {
+				r, copied = slices.Clone(r), true
+				s.Rows[ri] = r
 			}
 			r[i] = defaultMarkerReplacement(cat, tbl, tgt)
-		}
-	}
-	return nil
-}
-
-// rewriteUpdateDefaultMarkers substitutes `*parser.DefaultMarker`
-// expressions on the RHS of UPDATE SET assignments with the target
-// column's catalog DefaultExpr (or *parser.NullConst when the column
-// has no DEFAULT). Mirrors rung 15's rewriteInsertDefaultMarkers — the
-// analyzer never observes the sentinel because the substitution runs
-// before analyzer.Analyze. M0103-0007 rung 16.
-func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) error {
-	if len(s.Set) == 0 {
-		return nil
-	}
-	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
-	if !ok {
-		// planUpdate will raise the missing-relation error; leave the
-		// marker in place so the error surfaces uniformly.
-		return nil
-	}
-	for i := range s.Set {
-		a := &s.Set[i]
-		if len(a.Columns) > 0 {
-			// Multi-column tuple form: RHS is a *parser.RowExpr whose Elems
-			// may contain DefaultMarker values.
-			row, ok := a.Expr.(*parser.RowExpr)
-			if !ok {
-				continue
-			}
-			for j, colName := range a.Columns {
-				if j >= len(row.Elems) {
-					break
-				}
-				if _, ok := row.Elems[j].(*parser.DefaultMarker); !ok {
-					if err := checkGeneratedAssignment(tbl, colName, row.Elems[j]); err != nil {
-						return err
-					}
-					continue
-				}
-				col, ok := cat.LookupColumn(tbl, colName)
-				if !ok {
-					return nil
-				}
-				row.Elems[j] = defaultMarkerReplacement(cat, tbl, col.Ordinal)
-			}
-			continue
-		}
-		if _, ok := a.Expr.(*parser.DefaultMarker); !ok {
-			if err := checkGeneratedAssignment(tbl, a.Column, a.Expr); err != nil {
-				return err
-			}
-			continue
-		}
-		col, ok := cat.LookupColumn(tbl, a.Column)
-		if !ok {
-			// planUpdate / analyzer will raise 42703 for unknown
-			// columns; leave the marker so the error path stays
-			// uniform.
-			return nil
-		}
-		a.Expr = defaultMarkerReplacement(cat, tbl, col.Ordinal)
-	}
-	return nil
-}
-
-// checkGeneratedAssignment is rewriteTargetListIU's check. A NULL passes: the
-// statement may have been here before, and that is what DEFAULT became.
-func checkGeneratedAssignment(tbl *catalog.Table, column string, e parser.Expr) error {
-	if _, null := e.(*parser.NullConst); null {
-		return nil
-	}
-	for i := range tbl.Columns {
-		if c := &tbl.Columns[i]; c.GeneratedAlways && c.GeneratedExpr != "" && !c.Dropped && strings.EqualFold(c.Name, column) {
-			return &PlanError{Pos: e.Pos(), Code: "428C9",
-				Message: fmt.Sprintf("column %q can only be updated to DEFAULT", c.Name),
-				Detail:  fmt.Sprintf("Column %q is a generated column.", c.Name)}
 		}
 	}
 	return nil
@@ -15656,16 +15598,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		return nil, err
 	}
 	// Map source-row column index -> target table column ordinal.
-	// For an INSERT … SELECT with no explicit column list, generated
-	// columns are excluded from the mapping — they are computed by the
-	// executor, and (unlike the VALUES form) a SELECT-sourced cell has no
-	// DEFAULT spelling to legitimately target one with. M0096-0008. For a
-	// VALUES-sourced INSERT, generated columns ARE included (M0134-0187):
-	// rewriteInsertDefaultMarkers built its own colIndex the same way and
-	// already rejected any row supplying a real value there, so by the time
-	// planInsert runs every generated-column cell is a harmless DEFAULT
-	// stand-in that computeStoredGenerated overwrites — the two colIndex
-	// derivations must stay in lockstep (see that function's doc comment).
+	// Generated columns are in it: a source with a value for one is an error,
+	// and for a VALUES row rewriteInsertDefaultMarkers, whose colIndex is made
+	// the same way, has put a DEFAULT stand-in there.
 	// For a view target, the source-row order is the VIEW's own column
 	// order (outerColMap), not base's physical order — root-0025 deferred
 	// item 1 (a view may subset/reorder/rename base's columns).
@@ -15678,10 +15613,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 		} else {
 			colIndex = make([]int, 0, len(tbl.Columns))
-			for i, col := range tbl.Columns {
-				if s.Select != nil && col.GeneratedAlways {
-					continue // SELECT form only: skip generated columns; executor fills them in
-				}
+			for i := range tbl.Columns {
 				colIndex = append(colIndex, i)
 			}
 		}
@@ -15761,23 +15693,39 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 		}
 		present := make(map[int]bool, len(mapped))
-		for _, ord := range mapped {
-			present[ord] = true
+		used := make([]int, 0, len(mapped)) // the source's columns that are not overridden
+		for i, ord := range mapped {
+			override, err := insertsDefault(&tbl.Columns[ord], s.Overriding)
+			if err != nil {
+				return nil, err
+			}
+			if !override {
+				present[ord] = true
+				used = append(used, i)
+			}
 		}
 		appended := defaultAppendableColumns(cat, tbl, present)
 		for ord := range tbl.Columns {
-			if !present[ord] && viewDefaults[ord] != nil && !slices.Contains(appended, ord) {
+			if present[ord] || slices.Contains(appended, ord) {
+				continue
+			}
+			if def, err := viewDefault(viewDefaults, tbl, ord, s.Overriding); err != nil {
+				return nil, err
+			} else if def != nil {
 				appended = append(appended, ord)
 			}
 		}
-		colIndex = mapped
-		if len(appended) > 0 {
+		colIndex = make([]int, len(used), len(used)+len(appended))
+		for i, from := range used {
+			colIndex[i] = mapped[from]
+		}
+		if len(appended) > 0 || len(used) < len(mapped) {
 			selOut := sel.Output()
-			targets := make([]Expr, len(mapped), len(mapped)+len(appended))
-			outSchema := make(Schema, len(mapped), len(mapped)+len(appended))
-			for i := 0; i < len(mapped); i++ {
-				c := selOut[i]
-				targets[i] = &ColumnRef{pos: s.Pos(), Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
+			targets := make([]Expr, len(used), len(used)+len(appended))
+			outSchema := make(Schema, len(used), len(used)+len(appended))
+			for i, from := range used {
+				c := selOut[from]
+				targets[i] = &ColumnRef{pos: s.Pos(), Index: from, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx}
 				outSchema[i] = c
 			}
 			ctx := &resolveContext{cat: cat, settings: ps}
@@ -15832,8 +15780,14 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			rows = append(rows, row)
 		}
 		for ord := range tbl.Columns {
-			def := viewDefaults[ord]
-			if def == nil || slices.Contains(colIndex, ord) {
+			if slices.Contains(colIndex, ord) {
+				continue
+			}
+			def, err := viewDefault(viewDefaults, tbl, ord, s.Overriding)
+			if err != nil {
+				return nil, err
+			}
+			if def == nil {
 				continue
 			}
 			colIndex = append(colIndex, ord)
@@ -15930,6 +15884,9 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 	resolveTbl, scopeTbl, scopeAlias := d.proxy, d.scope(), d.alias
 	if d.view != nil {
 		if err := d.view.checkAssigned(assignedColumns(oc.UpdateSet)); err != nil {
+			return nil, err
+		}
+		if err := d.checkAssignedBelow(oc.UpdateSet, cat); err != nil {
 			return nil, err
 		}
 	}
@@ -16450,9 +16407,9 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 		switch rhs := a.Expr.(type) {
 		case *parser.RowExpr:
 			// Row-constructor form: (c1,c2,c3) = (e1,e2,e3).
-			// After rewriteUpdateDefaultMarkers, DefaultMarkers have been replaced.
+			// defaultAssignments has replaced the DefaultMarkers.
 			if len(rhs.Elems) != len(a.Columns) {
-				return &PlanError{Pos: a.Pos(), Code: "42601", Message: fmt.Sprintf("number of columns (%d) does not match number of values (%d)", len(a.Columns), len(rhs.Elems))}
+				return &PlanError{Pos: a.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
 			}
 			for i, colName := range a.Columns {
 				col, ok := cat.LookupColumn(tbl, colName)
@@ -16564,6 +16521,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// triggers. From here on tbl is what is changed.
 	assigned := assignedColumns(s.Set)
 	d, err := planDMLTarget(tbl, s.Target, cat, viewCmdUpdate, ps, s.Pos(), assigned)
+	if err == nil {
+		err = d.checkAssignedBelow(s.Set, cat)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -17022,21 +16982,20 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		switch wc.Action {
 		case parser.MergeActionUpdate:
 			set := make([]Expr, n)
-			for _, a := range wc.UpdateAssigns {
-				col, colOK := cat.LookupColumn(scopeTbl, a.Column)
-				if !colOK {
-					return nil, &PlanError{Pos: a.Pos(), Code: "42703",
-						Message: fmt.Sprintf("column %q of relation %q does not exist", a.Column, view.Name)}
+			if err := d.checkAssignedBelow(wc.UpdateAssigns, cat); err != nil {
+				return nil, err
+			}
+			assigns, err := defaultAssignments(wc.UpdateAssigns, view, cat)
+			if err != nil {
+				return nil, err
+			}
+			for _, a := range assigns {
+				for _, name := range assignedColumns([]parser.UpdateAssign{a}) {
+					if _, ok := cat.LookupColumn(scopeTbl, name); !ok {
+						return nil, &PlanError{Pos: a.Pos(), Code: "42703",
+							Message: fmt.Sprintf("column %q of relation %q does not exist", name, view.Name)}
+					}
 				}
-				if err := checkGeneratedAssignment(tbl, tbl.Columns[col.Ordinal].Name, a.Expr); err != nil {
-					return nil, err
-				}
-				rhs := a.Expr
-				if _, ok := rhs.(*parser.DefaultMarker); ok {
-					own, _ := cat.LookupColumn(view, a.Column)
-					rhs = defaultMarkerReplacement(cat, view, own.Ordinal)
-				}
-				a.Expr = rhs
 				if err := applyUpdateAssign(a, scopeTbl, set, mergedCtx, cat, scope); err != nil {
 					return nil, err
 				}
@@ -17081,7 +17040,10 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			defaultCtx.rtScope = scope
 			resolveDefault := func(ord int) (Expr, bool, error) {
 				col := tbl.Columns[ord]
-				def := viewDefaults[ord]
+				def, err := viewDefault(viewDefaults, tbl, ord, wc.Overriding)
+				if err != nil {
+					return nil, false, err
+				}
 				if def == nil {
 					def = ColumnDefault(cat, tbl, ord)
 				}
@@ -17095,10 +17057,12 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 				ord := ordinals[i]
 				present[ord] = true
 				_, isDefault := ve.(*parser.DefaultMarker)
-				if !isDefault && tbl.Columns[ord].GeneratedAlways {
-					return nil, &PlanError{Pos: ve.Pos(), Code: "428C9",
-						Message: fmt.Sprintf("cannot insert a non-DEFAULT value into column %q", tbl.Columns[ord].Name),
-						Detail:  fmt.Sprintf("Column %q is a generated column.", tbl.Columns[ord].Name)}
+				if !isDefault {
+					override, err := insertsDefault(&tbl.Columns[ord], wc.Overriding)
+					if err != nil {
+						return nil, err
+					}
+					isDefault = override
 				}
 				if isDefault {
 					pe, ok, err := resolveDefault(ord)

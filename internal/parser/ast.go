@@ -284,6 +284,16 @@ func (s *CloseStmt) stmtNode() {}
 // MergeActionKind discriminates the action in a MERGE WHEN clause.
 type MergeActionKind int
 
+// OverridingKind is the OVERRIDING clause of an INSERT: which value an identity
+// column gets.
+type OverridingKind int
+
+const (
+	OverridingNotSet OverridingKind = iota
+	OverridingUserValue
+	OverridingSystemValue
+)
+
 const (
 	MergeActionUpdate MergeActionKind = iota + 1
 	MergeActionDelete
@@ -309,6 +319,7 @@ type MergeWhenClause struct {
 	// For INSERT: column list and value expressions.
 	InsertColumns []string
 	InsertValues  []Expr // nil → DEFAULT VALUES
+	Overriding    OverridingKind `dump:"omitempty"`
 }
 
 func (w *MergeWhenClause) Pos() int { return w.pos }
@@ -1121,6 +1132,7 @@ type InsertStmt struct {
 	// DefaultMarkers sized to the target's insertable columns. M0103-0007
 	// rung 17.
 	DefaultValues bool
+	Overriding    OverridingKind `dump:"omitempty"`
 	OnConflict    *OnConflictClause
 	Returning     []ResTarget
 }

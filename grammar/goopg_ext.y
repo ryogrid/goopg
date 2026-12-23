@@ -2522,6 +2522,8 @@ merge_action:
 	   a_expr includes DEFAULT as SetToDefault). M0146-0075. */
 	| INSERT merge_ins_cols VALUES_LA '(' values_item_list ')'
 			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, vals: $5} }
+	| INSERT merge_ins_cols OVERRIDING override_kind VALUE_P VALUES_LA '(' values_item_list ')'
+			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, overriding: OverridingKind($4), vals: $8} }
 	/* DEFAULT VALUES leaves InsertValues nil, which is how the executor tells
 	   the two apart. */
 	| INSERT merge_ins_cols DEFAULT VALUES
