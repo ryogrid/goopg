@@ -3640,13 +3640,18 @@ func redoHeapPageForBlock(mgr *storage.Manager, block XLogBlockRef, endLSN stora
 	}
 	page := make(storage.Page, storage.BlockSize)
 	if block.Block < nblocks {
-		if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
-			return nil, false, err
+		// A page to be initialised is not read, it can be torn (see
+		// restoreDecodedXLogBlockImage).
+		init := forceInit || block.WillInit
+		if !init {
+			if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
+				return nil, false, err
+			}
+			if !storage.IsNew(page) && storage.MustHeader(page).LSN() >= endLSN {
+				return nil, true, nil
+			}
 		}
-		if !storage.IsNew(page) && storage.MustHeader(page).LSN() >= endLSN {
-			return nil, true, nil
-		}
-		if forceInit || block.WillInit || storage.IsNew(page) {
+		if init || storage.IsNew(page) {
 			if err := storage.InitPage(page); err != nil {
 				return nil, false, err
 			}
@@ -3900,26 +3905,20 @@ func xlogBlockRefByID(xlog *XLogDecodedRecord, id byte) (XLogBlockRef, bool) {
 	return XLogBlockRef{}, false
 }
 
+// restoreDecodedXLogBlockImage writes a full-page image over whatever the block
+// holds, as XLogReadBufferForRedoExtended does (RBM_ZERO_AND_LOCK). The page on
+// disk must not be read: a crash in the middle of its write leaves it torn, so
+// its checksum fails and its LSN can already be the new one. Later records of
+// the page are replayed on top of the image.
 func restoreDecodedXLogBlockImage(mgr *storage.Manager, block XLogBlockRef, lsn storage.LSN) error {
 	if len(block.Image) != storage.BlockSize {
 		return fmt.Errorf("wal: xlog block image is %d bytes, want %d", len(block.Image), storage.BlockSize)
 	}
-	nblocks, err := mgr.NBlocks(block.Rel)
-	if err != nil {
-		return err
-	}
-	if block.Block < nblocks {
-		existing := make(storage.Page, storage.BlockSize)
-		if err := mgr.ReadBlock(block.Rel, block.Block, existing); err != nil {
-			return err
-		}
-		if !storage.IsNew(existing) && storage.MustHeader(existing).LSN() >= lsn {
-			return nil
-		}
-	}
 	page := make(storage.Page, storage.BlockSize)
 	copy(page, block.Image)
-	storage.MustHeader(page).SetLSN(lsn)
+	if !storage.IsNew(page) {
+		storage.MustHeader(page).SetLSN(lsn)
+	}
 	return writeBlockOrExtend(mgr, block.Rel, block.Block, page)
 }
 
@@ -4475,8 +4474,8 @@ func replayHeapVisible(mgr *storage.Manager, r Record) error {
 	}
 }
 
-// zeroUnverifiableVMPage is RBM_ZERO_ON_ERROR for a visibility-map page in
-// replayHeapVisible: a vm page that fails checksum verification is replaced by
+// zeroUnverifiableVMPage is RBM_ZERO_ON_ERROR for a visibility-map page: a vm
+// page that fails checksum verification is replaced by
 // an initialised (all-clear) one rather than failing recovery, as upstream's
 // redo reads the vm buffer (heap_xlog_visible). Clearing is the safe
 // direction: a cleared bit only costs a heap fetch. It covers a fork an older
@@ -4607,6 +4606,9 @@ func redoClearVMBitsForHeapBlock(mgr *storage.Manager, heapRel storage.RelFileNo
 	}
 	if vmBlk >= nblocks {
 		return nil
+	}
+	if err := zeroUnverifiableVMPage(mgr, vmRel, vmBlk); err != nil {
+		return err
 	}
 	page := make(storage.Page, storage.BlockSize)
 	if err := mgr.ReadBlock(vmRel, vmBlk, page); err != nil {
@@ -5595,22 +5597,10 @@ func replayDecodedXLogBtreeVacuum(mgr *storage.Manager, r Record, xlog *XLogDeco
 // replayInitedXLogBlock applies `apply` to a WILL_INIT block: the prior page
 // contents are irrelevant (apply rebuilds the page from scratch), so the block
 // need not exist yet — it is extended when the record is the first thing to
-// touch it. When it does exist and already carries an LSN at or past the
-// record's, the mutation is skipped as already applied.
+// touch it. A page that exists is not read, it can be torn (see
+// restoreDecodedXLogBlockImage).
 func replayInitedXLogBlock(mgr *storage.Manager, block XLogBlockRef, endLSN storage.LSN, apply func(storage.Page) error) error {
 	page := make(storage.Page, storage.BlockSize)
-	nblocks, err := mgr.NBlocks(block.Rel)
-	if err != nil {
-		return err
-	}
-	if block.Block < nblocks {
-		if err := mgr.ReadBlock(block.Rel, block.Block, page); err != nil {
-			return err
-		}
-		if !storage.IsNew(page) && storage.MustHeader(page).LSN() >= endLSN {
-			return nil // already applied
-		}
-	}
 	if err := apply(page); err != nil {
 		return err
 	}
