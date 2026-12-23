@@ -33,9 +33,7 @@ create_table_stmt:
 				ct.Inherits = tail.inherits
 				ct.PartitionBy = tail.partition
 				if tail.partOf.Name != "" {
-					ct.PartitionOf = NewPartitionOfClause(tail.partOf, tail.fromVals, tail.toVals, tail.inVals, tail.bDefault)
-					SetPartitionOfHashBound(ct.PartitionOf, tail.modulus, tail.remainder, tail.isHash)
-					applyPartOfElems(ct.PartitionOf, tail.partOfElems)
+					ct.setPartitionOf(yylex, tail)
 				}
 				scopePartitionByPos(ct)
 				ct.SelectSource = tail.asSelect
@@ -58,9 +56,7 @@ create_table_stmt:
 				ct.Inherits = tail.inherits
 				ct.PartitionBy = tail.partition
 				if tail.partOf.Name != "" {
-					ct.PartitionOf = NewPartitionOfClause(tail.partOf, tail.fromVals, tail.toVals, tail.inVals, tail.bDefault)
-					SetPartitionOfHashBound(ct.PartitionOf, tail.modulus, tail.remainder, tail.isHash)
-					applyPartOfElems(ct.PartitionOf, tail.partOfElems)
+					ct.setPartitionOf(yylex, tail)
 				}
 				scopePartitionByPos(ct)
 				ct.SelectSource = tail.asSelect
@@ -106,7 +102,7 @@ create_table_stmt:
 				ct.IfNotExists = $4
 				ot := objectNameFromQn($7)
 				ct.OfType = &ot
-				applyOfElements(ct, $8)
+				ct.applyTypedElements(yylex, $8)
 				$$ = ct
 			}
 
@@ -181,7 +177,17 @@ table_element:
 				cs.constraints = $3.(*colConstraints)
 				$$ = &tableElem{col: cs}
 			}
-	| PRIMARY KEY pk_cols opt_include opt_constr_attrs
+	/* LIKE source_table [INCLUDING|EXCLUDING option ...] — gram.y TableLikeClause.
+	   LIKE is reserved, so this cannot collide with a column definition. */
+	| LIKE qualified_name opt_like_options
+			{
+				n := objectNameFromQn($2)
+				$$ = &tableElem{like: &n, likeOpts: $3}
+			}
+	| table_constraint    { $$ = $1 }
+
+table_constraint:
+		PRIMARY KEY pk_cols opt_include opt_constr_attrs
 			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, pk: $3, pkIncl: $4, pkAttrs: a} }
 	| UNIQUE opt_unique_nnd uq_cols opt_include opt_constr_attrs
 			{ a, _ := $5.(*constrAttrs); $$ = &tableElem{keyPos: $<p>1, uq: [][]string{$3}, uqNND: $2, uqIncl: $4, uqAttrs: a} }
@@ -195,16 +201,6 @@ table_element:
 				a, _ := $7.(*constrAttrs)
 				$$ = &tableElem{keyPos: $<p>1, namedUq: namedTableConstraint($2, $5, false, $6, $4, a)}
 			}
-	/* LIKE source_table [INCLUDING|EXCLUDING option ...] — gram.y TableLikeClause.
-	   Legacy keeps only the table NAME (CreateTableStmt.LikeTables) and
-	   discards the option list, so the options are parsed and dropped here too.
-	   LIKE is reserved, so this cannot collide with a column definition. */
-	| LIKE qualified_name opt_like_options
-			{
-				n := objectNameFromQn($2)
-				$$ = &tableElem{like: &n, likeOpts: $3}
-			}
-
 	/* EXCLUDE constraints — gram.y ExclusionConstraintElem. Anonymous ones go
 	   to TableExclusions, named ones to NamedConstraints, both as a
 	   TableConstraintDef with IsExclusion set. */
@@ -241,8 +237,6 @@ table_element:
 	   (cols) and NO INHERIT still fall to legacy — see TODO.md P4.1. */
 	| check_body tbl_check_tail
 			{ t := $2.(*tblCheckTail); $$ = &tableElem{check: $1, checkNoInh: t.noInherit, checkNotEnf: t.notEnforced} }
-	/* Legacy accepts NOT VALID only BEHIND NO INHERIT on a CREATE TABLE check
-	   (and drops it); a bare `CHECK (...) NOT VALID` is a syntax error there. */
 	| FOREIGN KEY '(' colid_list ')' REFERENCES qualified_name opt_ref_cols opt_fk_match opt_fk_actions opt_constr_attrs
 			{
 				fk := &TableForeignKeyDef{
@@ -415,53 +409,9 @@ opt_ctas_with_data:
 	| WITH DATA_P        { $$ = false }
 	| WITH NO DATA_P     { $$ = true }
 
-partof_elem_list:
-		partof_elem                        { $$ = []*partOfElem{$1.(*partOfElem)} }
-	| partof_elem_list ',' partof_elem     { $$ = append($1.([]*partOfElem), $3.(*partOfElem)) }
-
-partof_elem:
-		CONSTRAINT ColId CHECKBODY
-			{
-				// Legacy stores the check as a LOWER-CASED token join here (unlike
-				// a column check's join, which keeps string quotes).
-				$$ = &partOfElem{hasCheck: true, checkName: $2, checkExpr: tokenJoinLower(yylex, $<p>3+1, $3)}
-			}
-	| CHECKBODY
-			{ $$ = &partOfElem{hasCheck: true, checkExpr: tokenJoinLower(yylex, $<p>1+1, $1)} }
-	| ColId opt_with_options partof_col_opts
-			{
-				el := $3.(*partOfElem)
-				el.col = $1
-				$$ = el
-			}
-
-opt_with_options:
-		/* empty */      { _ = 0 }
-	| WITH OPTIONS       { _ = 0 }
-
-partof_col_opts:
-		/* empty */                                  { $$ = &partOfElem{} }
-	| partof_col_opts NOT NULL_P                     { el := $1.(*partOfElem); el.notNull = true; $$ = el }
-	| partof_col_opts UNIQUE                         { el := $1.(*partOfElem); el.unique = true; $$ = el }
-	| partof_col_opts DEFAULT a_expr %prec Op        { el := $1.(*partOfElem); el.def, el.hasDef = $3, true; $$ = el }
-	| partof_col_opts GENERATED ALWAYS AS '(' a_expr ')' STORED
-			{
-				el := $1.(*partOfElem)
-				el.genExpr, el.hasGen = tokenJoinLower(yylex, $<p>6, $<p>7), true
-				$$ = el
-			}
-	/* Accepted and DROPPED by legacy on a partition's element list. */
-	| partof_col_opts GENERATED ALWAYS AS '(' a_expr ')' VIRTUAL          { $$ = $1 }
-	| partof_col_opts GENERATED ALWAYS AS '(' a_expr ')'                  { $$ = $1 }
-	| partof_col_opts GENERATED ALWAYS AS IDENTITY_P opt_identity_seq_opts { $$ = $1 }
-	| partof_col_opts COLLATE ColId                                       { $$ = $1 }
-	| partof_col_opts PRIMARY KEY                                         { $$ = $1 }
-	| partof_col_opts CHECKBODY                                           { $$ = $1 }
-
-/* A typed table's element list takes TABLE CONSTRAINTS as well as the
-   `col WITH OPTIONS ...` entries, and may be EMPTY — `CREATE TABLE e OF et ()`
-   is legal. Constraints reuse table_element so PRIMARY KEY / UNIQUE / CHECK
-   land in the same fields they would on an ordinary CREATE TABLE. */
+/* The element list of a typed table or a partition: gram.y
+   OptTypedTableElementList. An empty list is a syntax error in PostgreSQL;
+   legacy accepts `OF t ()`. */
 opt_of_elements:
 		/* empty */                    { $$ = []*tableElem(nil) }
 	| '(' ')'                          { $$ = []*tableElem{} }
@@ -472,19 +422,11 @@ of_element_list:
 	| of_element_list ',' of_element     { $$ = append($1, $3.(*tableElem)) }
 
 of_element:
-		of_col_opt        { cd := $1.(ColumnDef); $$ = &tableElem{ofCol: &cd} }
-	| table_element       { $$ = $1 }
-
-of_col_opt:
-		ColId WITH OPTIONS col_constraints
-			{
-				cc := $4.(*colConstraints)
-				cd := NewColumnDef($1, NewColumnType("", "", nil, false))
-				cd.NotNull = cc.notNull
-				cd.NotNullExplicit = cc.notNull
-				cd.DefaultExpr = cc.defExpr
-				$$ = *cd
-			}
+		ColId col_constraints
+			{ $$ = columnOptions(yylex, $1, $<p>1, $2.(*colConstraints)) }
+	| ColId WITH OPTIONS col_constraints
+			{ $$ = columnOptions(yylex, $1, $<p>1, $4.(*colConstraints)) }
+	| table_constraint    { $$ = $1 }
 
 /* Trailing clauses legacy accepts on CREATE TABLE. USING <am> and WITHOUT
    OIDS are parsed and DROPPED there (no AST field); TABLESPACE is kept. */
@@ -613,18 +555,14 @@ constr_name:
 		ColId              { $$ = $1 }
 	| ColId '.' ColId      { $$ = $3 }
 
-/* A table-level CHECK's trailer, FLAT: every spelling in one nonterminal so
-   `NO INHERIT . NOT` shifts once for both NOT VALID and NOT ENFORCED instead
-   of reducing an optional NO INHERIT first. Legacy accepts NOT VALID only
-   behind NO INHERIT on CREATE TABLE, and drops it. */
+/* The attributes of a table-level CHECK. NOT VALID says nothing for a new
+   table, which has no rows (transformCheckConstraints). */
 tbl_check_tail:
 		/* empty */                       { $$ = &tblCheckTail{} }
-	| NO INHERIT                          { $$ = &tblCheckTail{noInherit: true} }
-	| NO INHERIT NOT VALID                { $$ = &tblCheckTail{noInherit: true} }
-	| NO INHERIT NOT ENFORCED             { $$ = &tblCheckTail{noInherit: true, notEnforced: true} }
-	| NO INHERIT ENFORCED                 { $$ = &tblCheckTail{noInherit: true} }
-	| NOT ENFORCED                        { $$ = &tblCheckTail{notEnforced: true} }
-	| ENFORCED                            { $$ = &tblCheckTail{} }
+	| tbl_check_tail NO INHERIT           { t := $1.(*tblCheckTail); t.noInherit = true; $$ = t }
+	| tbl_check_tail NOT VALID            { $$ = $1 }
+	| tbl_check_tail NOT ENFORCED         { t := $1.(*tblCheckTail); t.enforce(yylex, false, $<p>2); $$ = t }
+	| tbl_check_tail ENFORCED             { t := $1.(*tblCheckTail); t.enforce(yylex, true, $<p>2); $$ = t }
 
 opt_TRUNCATE_kw:
 		/* empty */  { _ = 0 }
@@ -684,14 +622,14 @@ ct_tail_item:
 	   alternative: as an alternative it shifts PARTITION before the no-column
 	   CREATE's empty tail can reduce, and every plain `PARTITION OF p FOR
 	   VALUES ...` then dies on FOR. */
-	| PARTITION OF qualified_name '(' partof_elem_list ')' part_bound_spec2
+	| PARTITION OF qualified_name '(' of_element_list ')' part_bound_spec2
 			{
 				i := &ctTail{}
 				i.partOf = objectNameFromQn($3)
 				b := $7.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
 				i.modulus, i.remainder, i.isHash = b.modulus, b.remainder, b.isHash
-				i.partOfElems = $5.([]*partOfElem)
+				i.partOfElems = $5
 				$$ = i
 			}
 
@@ -1622,11 +1560,12 @@ at_constraint:
 				a.UsingIndexName = $5
 				$$ = applyATTail(a, mustATTail($6))
 			}
-	| UNIQUE uq_cols opt_include opt_cons_tablespace at_constr_tail
+	| UNIQUE opt_unique_nnd uq_cols opt_include opt_cons_tablespace at_constr_tail
 			{
 				a := NewATActionAt(AlterTableAddUnique, $<p>1)
-				a.Columns, a.IncludeColumns, a.IndexTablespace = $2, $3, $4
-				$$ = applyATTail(a, mustATTail($5))
+				a.NullsNotDistinct = $2
+				a.Columns, a.IncludeColumns, a.IndexTablespace = $3, $4, $5
+				$$ = applyATTail(a, mustATTail($6))
 			}
 	| UNIQUE USING INDEX ColId at_constr_tail
 			{
@@ -1658,7 +1597,7 @@ at_constraint:
 			{
 				a := NewATActionAt(AlterTableAddExclude, $<p>1)
 				d := newExclusionConstraint("", $2, $4.([]excludeElem), $6, nil, nil)
-				a.Columns, a.ExclusionOp, a.ExclusionMethod = d.Columns, d.ExclusionOp, d.Method
+				a.Columns, a.IncludeColumns, a.ExclusionOp, a.ExclusionMethod = d.Columns, d.IncludeColumns, d.ExclusionOp, d.Method
 				a.ExclusionWhere, _ = $7.(Expr)
 				$$ = applyATTail(a, mustATTail($8))
 			}
@@ -3862,7 +3801,7 @@ foreign_stmt:
 			{
 				ct := NewCreateTableStmt($<p>1, objectNameFromQn($5), nil, nil)
 				ct.IfNotExists = $4
-				ct.PartitionOf = partitionOfFromTail($6)
+				ct.setPartitionOf(yylex, $6)
 				ct.ForeignServer, ct.ForeignOptions = $8, $9
 				$$ = ct
 			}
@@ -3877,8 +3816,8 @@ foreign_stmt:
 ft_partition_of:
 		PARTITION OF qualified_name part_bound_spec2
 			{ $$ = partitionOfTail(objectNameFromQn($3), $4.(*partBound), nil) }
-	| PARTITION OF qualified_name '(' partof_elem_list ')' part_bound_spec2
-			{ $$ = partitionOfTail(objectNameFromQn($3), $7.(*partBound), $5.([]*partOfElem)) }
+	| PARTITION OF qualified_name '(' of_element_list ')' part_bound_spec2
+			{ $$ = partitionOfTail(objectNameFromQn($3), $7.(*partBound), $5) }
 
 opt_ft_inherit:
 		/* empty */                    { $$ = nil }

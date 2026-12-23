@@ -91,6 +91,7 @@ type upsertOp struct {
 	// M0149-0124.
 	arbiterProbe uniqueProbe
 	updateProbe  *uniqueProbe // the updated row's passed arbiter check
+	immediateTbl *catalog.Table // passed checkArbitersImmediate
 	writeTbl     *catalog.Table
 	// specIndexKeys caches the non-arbiter index keys computed during the
 	// speculative applyInsert for the current source row, keyed by index OID.
@@ -357,7 +358,11 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			o.arbiterTree = leafTree
 			// Track the leaf when its column order differs from the parent.
 			// insertOp uses remapRowForPartition; we must do the same.
-			if !partitionColOrderMatches(parentCols, leaf.Columns) {
+			virtual, err := virtualThrough(o.ctx, o.plan.Table, leaf.Columns)
+			if err != nil {
+				return nil, err
+			}
+			if len(virtual) > 0 || !partitionColOrderMatches(parentCols, leaf.Columns) {
 				partLeaf = leaf
 			}
 		}
@@ -394,7 +399,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			return nil, err
 		}
 		if partLeaf != nil {
-			inserted = remapRowForPartition(partLeaf.Columns, parentCols, insertedForLeaf)
+			if inserted, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, insertedForLeaf); err != nil {
+				return nil, err
+			}
 		}
 
 		// probeArbiterWaiting calls encodeArbiterKey with o.plan.Table (parent)
@@ -415,6 +422,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			conflictRow Row
 			conflicted  bool
 		)
+		if err := o.checkArbitersImmediate(writeTbl); err != nil {
+			return nil, err
+		}
 	probe:
 		arbiterKey, conflictPtr, conflictRow, conflicted, err = o.probeArbiterWaiting(rel, cols, inserted)
 		if err != nil {
@@ -510,7 +520,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			// UpdateSet expressions are planned against the parent schema).
 			evalConflictRow := conflictRow
 			if partLeaf != nil {
-				evalConflictRow = remapRowForPartition(partLeaf.Columns, parentCols, conflictRow)
+				if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+					return nil, err
+				}
 			}
 			// rowChanged: another transaction updated or deleted the conflicting
 			// row after it was read.
@@ -600,7 +612,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 							conflicted = true
 							evalConflictRow = conflictRow
 							if partLeaf != nil {
-								evalConflictRow = remapRowForPartition(partLeaf.Columns, parentCols, conflictRow)
+								if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+									return nil, err
+								}
 							}
 							continue
 						}
@@ -616,7 +630,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					// Update evalConflictRow for the re-probed conflict row.
 					evalConflictRow = conflictRow
 					if partLeaf != nil {
-						evalConflictRow = remapRowForPartition(partLeaf.Columns, parentCols, conflictRow)
+						if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+							return nil, err
+						}
 					}
 					continue
 				}
@@ -664,7 +680,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					return nil, err
 				}
 				if partLeaf != nil {
-					updated = remapRowForPartition(partLeaf.Columns, parentCols, updatedForLeaf)
+					if updated, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, updatedForLeaf); err != nil {
+						return nil, err
+					}
 				}
 				if err := checkPartitionConstraint(o.ctx, writeTbl, cols, updatedForLeaf, nil); err != nil {
 					// ExecCrossPartitionUpdate
@@ -751,7 +769,7 @@ func (o *upsertOp) routeAndOpenLeaf(inserted Row) (*catalog.Table, *nbtree.BTree
 	if tree, hit := o.leafTrees[leaf.OID]; hit {
 		return leaf, tree, nil
 	}
-	leafIdx := o.resolveLeafArbiter(leaf)
+	leafIdx := o.resolveLeafArbiter(leaf, o.plan.OnConflict.ArbiterIndex)
 	if leafIdx == nil {
 		// No matching arbiter on the leaf — leave tree nil so probe
 		// short-circuits as "no entries"; applyInsert falls through
@@ -790,7 +808,27 @@ func (o *upsertOp) arbiterIndexOn(tbl *catalog.Table) *catalog.Index {
 	if tbl == nil || o.plan.Table == nil || tbl.OID == o.plan.Table.OID {
 		return o.plan.OnConflict.ArbiterIndex
 	}
-	return o.resolveLeafArbiter(tbl)
+	return o.resolveLeafArbiter(tbl, o.plan.OnConflict.ArbiterIndex)
+}
+
+// checkArbitersImmediate is ExecCheckIndexConstraints' refusal of deferrable
+// constraints: of the arbiter, or of all if the statement names none.
+func (o *upsertOp) checkArbitersImmediate(tbl *catalog.Table) error {
+	if o.immediateTbl == tbl || o.ctx.Catalog == nil {
+		return nil
+	}
+	oc := o.plan.OnConflict
+	arbiters := []*catalog.Index{oc.ArbiterIndex, oc.ExclusionArbiter}
+	if oc.AllArbiters {
+		arbiters = o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	}
+	for _, idx := range arbiters {
+		if idx != nil && (idx.Unique || idx.Primary || idx.IsExclusion) && !idx.IsImmediate() {
+			return (&ExecError{Code: "55000", Message: "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"}).aboutConstraint(tbl, idx.Name)
+		}
+	}
+	o.immediateTbl = tbl
+	return nil
 }
 
 // upsertConflict is a conflict found while the row was being inserted: the row
@@ -827,16 +865,13 @@ func (o *upsertOp) insertArbiterEntry(entryKey []byte, ptr storage.ItemPointer) 
 // resolveLeafArbiter finds the leaf-partition index whose column list
 // (and primary/unique flag) matches the parent's planner-resolved
 // arbiter index.  M0100-0005t.
-func (o *upsertOp) resolveLeafArbiter(leaf *catalog.Table) *catalog.Index {
-	parentIdx := o.plan.OnConflict.ArbiterIndex
+func (o *upsertOp) resolveLeafArbiter(leaf *catalog.Table, parentIdx *catalog.Index) *catalog.Index {
 	if parentIdx == nil || o.ctx.Catalog == nil {
 		return nil
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(leaf, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if parentIdx.Primary && !idx.Primary {
-			continue
-		}
-		if !parentIdx.Primary && !idx.Unique {
+		if parentIdx.Primary && !idx.Primary || idx.IsExclusion != parentIdx.IsExclusion || idx.ExclusionOp != parentIdx.ExclusionOp ||
+			!idx.Primary && !idx.Unique && !idx.IsExclusion {
 			continue
 		}
 		if len(idx.Columns) != len(parentIdx.Columns) {
@@ -1138,8 +1173,30 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 		// DISTINCT.
 		except = 0
 	}
+	excl := o.plan.OnConflict.ExclusionArbiter
+	if excl != nil && o.plan.Table != nil && tbl.OID != o.plan.Table.OID {
+		excl = o.resolveLeafArbiter(tbl, excl)
+	}
+	skipsRow := func(err error) bool {
+		var ee *ExecError
+		return isUniqueViolation(err) && (bare || excl != nil && errors.As(err, &ee) && ee.Constraint == excl.Name)
+	}
+	if excl != nil {
+		// Before the other indexes: a conflict with the arbiter skips the row
+		// whatever else it violates.
+		ok, err := partialIndexAdmits(o.ctx, excl, tbl, cols, insertedLeaf)
+		if ok && err == nil {
+			err = checkUniqueIndex(o.ctx, tbl, excl, cols, insertedLeaf, rel, o.plan.Pos())
+		}
+		if skipsRow(err) {
+			return none, &upsertConflict{otherIndex: true}, nil
+		}
+		if err != nil {
+			return none, nil, err
+		}
+	}
 	if uerr := checkUniqueIndexesForInsertExcept(o.ctx, tbl, cols, insertedLeaf, o.plan.Pos(), except); uerr != nil {
-		if bare && isUniqueViolation(uerr) {
+		if skipsRow(uerr) {
 			return none, &upsertConflict{otherIndex: true}, nil
 		}
 		return none, nil, uerr
@@ -1200,7 +1257,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// Capture each index's key so the DO UPDATE retry can reuse it without
 	// re-evaluating a side-effectful expression index. M0100-0006b.
 	specKeys, err := o.maintainNonArbiterIndexesCapture(tbl, cols, insertedLeaf, ptr, o.arbiterIndexOIDOn(tbl))
-	if bare && isUniqueViolation(err) {
+	if skipsRow(err) {
 		return ptr, &upsertConflict{otherIndex: true}, nil
 	}
 	if err != nil {

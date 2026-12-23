@@ -75,10 +75,10 @@ func TestTableCheckNoInherit(t *testing.T) {
 		"CREATE TABLE t (a int, CONSTRAINT c CHECK (a > 0) NO INHERIT)",
 		"CREATE TABLE t (a int, CHECK (a > 0))",
 		"CREATE TABLE t (a int, CONSTRAINT c CHECK (a > 0))",
+		"CREATE TABLE t (a int, CHECK (a > 0) NOT VALID)",
 	} {
 		assertParity(t, q)
 	}
-	assertBothReject(t, "CREATE TABLE t (a int, CHECK (a > 0) NOT VALID)")
 }
 
 // TestCreateTableTrailers pins the trailing clauses: TABLESPACE (kept, on

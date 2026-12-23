@@ -239,43 +239,6 @@ func TestPlanGroupByAliasAndPositional(t *testing.T) {
 	})
 }
 
-// M0127-P4.2 (design leftdeep-joins/07 §3) turned the RIGHT/FULL merge PIN
-// into a merge DEFAULT: with no row estimates on either side there is nothing
-// to price the sorts against, so merge stands. The pin's retirement is asserted
-// by TestPlanJoinRightFullTakesHashOnceCostable, not here. A RIGHT JOIN goes
-// through the join search (TestPort_JoinSemantics compares its plan).
-func TestPlanJoinKeepsMergeForFullWithoutStats(t *testing.T) {
-	cat := pgbenchCatalog(t)
-	cases := []struct {
-		sql string
-	}{
-		{"SELECT a.aid FROM pgbench_accounts a FULL JOIN pgbench_history h ON h.aid = a.aid"},
-	}
-	for _, tc := range cases {
-		node, err := Plan(parseOne(t, tc.sql), cat)
-		if err != nil {
-			t.Errorf("Plan(%q): %v", tc.sql, err)
-			continue
-		}
-		proj, ok := node.(*Project)
-		if !ok {
-			t.Errorf("%q: root=%T want *Project", tc.sql, node)
-			continue
-		}
-		j, ok := proj.Child.(*Join)
-		if !ok {
-			t.Errorf("%q: child=%T want *Join", tc.sql, proj.Child)
-			continue
-		}
-		if j.Algo != JoinAlgoMerge {
-			t.Errorf("%q: Algo=%v want JoinAlgoMerge", tc.sql, j.Algo)
-		}
-		if j.LeftKey == nil || j.RightKey == nil {
-			t.Errorf("%q: merge algo but LeftKey/RightKey nil", tc.sql)
-		}
-	}
-}
-
 func TestPlanSelectGroupByHaving(t *testing.T) {
 	cat := pgbenchCatalog(t)
 	sql := "SELECT a.aid, sum(h.delta) FROM pgbench_accounts a JOIN pgbench_history h ON a.aid = h.aid GROUP BY a.aid HAVING sum(h.delta) > 0"

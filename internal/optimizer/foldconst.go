@@ -44,7 +44,7 @@ func (f *folder) fold(e Expr) Expr {
 			return l
 		}
 		r := f.fold(x.Right)
-		out := &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType}
+		out := &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash}
 		if folded := tryFoldBinaryOp(x.pos, x.Op, l, r); folded != nil {
 			n, ok := folded.(*NullConst)
 			if ok && (x.Op == parser.OpAnd || x.Op == parser.OpOr) {

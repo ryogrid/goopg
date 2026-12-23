@@ -154,7 +154,7 @@ func addParameterizedHashJoinPaths(s *searchCtx, joinrel, outer, inner *RelOptIn
 	if len(outer.CheapestParameterized) == 0 && len(inner.CheapestParameterized) == 0 {
 		return
 	}
-	keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses)
+	keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses, true)
 	if len(keys) == 0 {
 		return
 	}

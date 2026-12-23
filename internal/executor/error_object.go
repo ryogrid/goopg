@@ -1,7 +1,6 @@
 package executor
 
 import (
-
 	"github.com/goopg/goopg/internal/catalog"
 )
 

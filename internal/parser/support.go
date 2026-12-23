@@ -967,68 +967,11 @@ type tableElem struct {
 	asSelect   *SelectStmt
 	partition  *PartitionByClause
 	notNull    *tableNotNull
-	// ofCol is a typed table's `col WITH OPTIONS ...` entry: a ColumnDef with
-	// an EMPTY type, which is how legacy records it.
+	// ofCol is an entry `col [WITH OPTIONS] ...` of a typed table or a
+	// partition: a ColumnDef without a type.
 	ofCol      *ColumnDef
 	checkNoInh bool // table-level CHECK ... NO INHERIT
 	checkNotEnf bool // table-level CHECK ... NOT ENFORCED
-}
-
-// colConstraints accumulates a column's constraint suffix in CREATE TABLE.
-type colConstraints struct {
-	// deferrable / initiallyDeferred accumulate the ConstraintAttr items
-	// (gram.y ConstraintAttr), which upstream collects as SIBLING alternatives
-	// of the same col_constraint loop rather than as a trailer on each
-	// constraint — that is what keeps `NOT NULL` and `NOT DEFERRABLE`
-	// LALR(1)-separable. nullsNotDistinct is UNIQUE's opt_unique_null_treatment.
-	deferrable        bool
-	initiallyDeferred bool
-	nullsNotDistinct  bool
-	genExpr           string
-	genAlways         bool
-	genVirtual        bool
-	identity          bool
-	identityAlways    bool
-	identitySeq       *identityOpts
-	notNull    bool
-	primary    bool
-	unique     bool
-	defExpr    Expr
-	checkText  string
-	checkName  string
-	nnName     string
-	uqName     string
-	collation   string
-	compression string
-	nnNoInherit    bool
-	checkNoInherit bool
-	checkNotEnforced bool
-	// nnOccur records every literal column-level NOT NULL clause in written
-	// order, so resolveColumnNotNull can apply PG's conflict algorithm. A
-	// single notNull flag cannot: `CONSTRAINT foo NOT NULL CONSTRAINT bar NOT
-	// NULL` is a 42601 upstream and was silently collapsing to one.
-	nnOccur []colNotNullOccurrence
-	// fdwOptions is OPTIONS (...); sawQual notes that a ColQualList element was
-	// read, after which OPTIONS is a syntax error.
-	fdwOptions []FDWOptionChange
-	sawQual    bool
-	keyPos     int // of the first PRIMARY KEY, UNIQUE or REFERENCES
-	// lastCon / sawEnforced mirror parse_utilcmd.c transformConstraintAttrs'
-	// lastprimarycon and saw_enforced: an ENFORCED attribute binds to the
-	// constraint element it FOLLOWS, is legal only on CHECK and FOREIGN KEY,
-	// and may appear only once per element — the counter resets on each new
-	// element, so `CHECK (x) NOT ENFORCED UNIQUE NOT ENFORCED` fails as
-	// misplaced rather than as a duplicate.
-	lastCon     string
-	sawEnforced bool
-	storage        string
-	fk         *fkInfo
-	// fkNotValid / fkNotEnforced carry `REFERENCES ... NOT VALID` and
-	// `... NOT ENFORCED`. Legacy binds each attribute to the constraint it
-	// FOLLOWS, so lastWasFK says which of the check/fk pair the next one hits.
-	fkNotValid    bool
-	fkNotEnforced bool
-	lastWasFK     bool
 }
 
 // createTail accumulates trailing CREATE TABLE options (WITH/INHERITS/
@@ -1053,18 +996,6 @@ func (t *createTail) withMap() map[string]string {
 	return m
 }
 
-
-// colConstraint is one parsed column-constraint keyword group.
-type colConstraint struct {
-	kind string // "nn" | "pk" | "uq" | "def" | "check" | "fk" | ...
-	text string          // check: raw source span; collate/compression: the name
-	fk   *fkInfo         // fk: referenced table/cols + actions
-	expr Expr
-	seq  *identityOpts   // identity_*: the `(START WITH n ...)` option list
-	name string          // `CONSTRAINT name` prefix; legacy keeps it only for NOT NULL / UNIQUE / CHECK
-	notEnforced bool     // check: trailing NOT ENFORCED
-	fdwOptions []FDWOptionChange
-}
 
 // identityOpts carries an identity column's sequence options — legacy's
 // ColumnDef.Identity{Start,Increment,Min,Max,Cache,Cycle}. Start is a plain
@@ -1171,7 +1102,7 @@ func applyFkAction(a *fkActs, n *namedFkAct) *fkActs {
 // ctTail carries trailing CREATE TABLE options (v2 flat alternatives).
 type ctTail struct {
 	partOf    ObjectName
-	partOfElems []*partOfElem // PARTITION OF ... ( elements )
+	partOfElems []*tableElem // PARTITION OF ... ( elements )
 	onCommit  string // ON COMMIT DELETE ROWS | DROP | PRESERVE ROWS
 	fromVals  []Expr
 	toVals    []Expr
@@ -1218,42 +1149,6 @@ type constrAttrs struct {
 	// them on TableForeignKeyDef and on a column's FK flags.
 	notValid    bool
 	notEnforced bool
-}
-
-// noteEnforcedAttr applies parse_utilcmd.c transformConstraintAttrs' two
-// checks for a column-level [NOT] ENFORCED, IN UPSTREAM'S ORDER: misplaced
-// first, then duplicate. Both are 42601 with their own wording, so they go
-// through raiseErr rather than the yyLexer.Error rewriter. It returns false
-// when the attribute is rejected, so the caller leaves the flags alone.
-func noteEnforcedAttr(l yyLexer, cc *colConstraints, isNot bool, pos int) bool {
-	switch cc.lastCon {
-	case "check", "fk":
-	default:
-		msg := "misplaced ENFORCED clause"
-		if isNot {
-			msg = "misplaced NOT ENFORCED clause"
-		}
-		raiseErr(l, &SyntaxError{Pos: pos, Message: msg, Raw: true})
-		return false
-	}
-	if cc.sawEnforced {
-		raiseErr(l, &SyntaxError{
-			Pos:     pos,
-			Message: "multiple ENFORCED/NOT ENFORCED clauses not allowed",
-			Raw:     true,
-		})
-		return false
-	}
-	cc.sawEnforced = true
-	return true
-}
-
-// noteConstraintElem records a non-attribute constraint element as the one a
-// following ENFORCED attribute binds to, resetting the per-element duplicate
-// counter exactly as upstream's `default:` arm does.
-func noteConstraintElem(cc *colConstraints, kind string) {
-	cc.lastCon = kind
-	cc.sawEnforced = false
 }
 
 func mergeConstrAttr(acc *constrAttrs, kind string) *constrAttrs {
@@ -1968,10 +1863,19 @@ type parenTail struct {
 // node — never into the operand. A bare (unparenthesised) right branch of the
 // set operation gives up its trailing ORDER BY / LIMIT / OFFSET to the wrapper,
 // the same lift foldSetOps applies.
+//
+// Around a query without a tail of its own the parentheses mean nothing, as in
+// gram.y, and there is no wrapper that the planner would have to look through.
 func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
-	inner.Parenthesized = true
-	grp := NewSelectStmt(pos)
-	grp.SetOpOperand = inner
+	grp := inner
+	if inner.SetOp != nil || inner.SetOpOperand != nil || len(inner.OrderBy) > 0 || inner.Limit != nil || inner.Offset != nil ||
+		inner.WithTies || inner.With != nil || len(inner.Locking) > 0 {
+		inner.Parenthesized = true
+		grp = NewSelectStmt(pos)
+		grp.SetOpOperand = inner
+	} else {
+		inner.Parenthesized = false // t is outside
+	}
 	if t.op != nil {
 		grp.SetOp = NewSetOpClause(t.op.pos, t.op.typ, t.op.all, t.right)
 		if r := t.right; r != nil && !r.Parenthesized {
@@ -2094,107 +1998,6 @@ func unwrapAnyArray(l yyLexer, list []Expr, listPos int) ([]Expr, bool, []string
 		return ac.Elements, true, casts
 	}
 	return list, false, nil
-}
-
-// copyColConstraints moves the constraint carrier's per-column fields onto a
-// ColumnDef. It is the ONE place both CREATE TABLE and ALTER TABLE ADD COLUMN
-// go through for the fields added since 2026-08-27, so the two siblings cannot
-// drift again the way identity did.
-// applyNotNullOccurrences runs PG's column-level NOT NULL conflict algorithm
-// (parse_utilcmd.c transformColumnDefinition, via ddl.go's
-// resolveColumnNotNull — the SAME function, not a second copy) and records
-// its 42601 if the column's clauses conflict. It must run AFTER Primary /
-// IdentityColumn / the type name are set, because the NO INHERIT prohibition
-// depends on all three.
-func applyNotNullOccurrences(l yyLexer, cd *ColumnDef, occ []colNotNullOccurrence) {
-	if len(occ) == 0 {
-		return
-	}
-	if err := resolveColumnNotNull(cd, occ); err != nil {
-		if se, ok := err.(*SyntaxError); ok {
-			raiseErr(l, se)
-		}
-	}
-}
-
-func copyColConstraints(cd *ColumnDef, collation, compression, nnName, uqName, checkName string, nnNoInherit, checkNoInherit bool, checkNotEnforced bool, storage string) {
-	cd.Collation, cd.Compression = collation, compression
-	cd.NotNullConstraintName, cd.UniqueConstraintName, cd.CheckConstraintName = nnName, uqName, checkName
-	cd.NotNullNoInherit, cd.CheckNoInherit = nnNoInherit, checkNoInherit
-	cd.CheckNotEnforced, cd.Storage = checkNotEnforced, storage
-}
-
-// partOfElem is one entry of `CREATE TABLE c PARTITION OF p ( ... )`. Legacy
-// keeps these on the PartitionOfClause rather than as columns (ddl.go:3290-
-// 3410): a named CHECK, and per-column NOT NULL / UNIQUE / DEFAULT / GENERATED
-// overrides. The executor names an anonymous CHECK.
-type partOfElem struct {
-	col       string
-	notNull   bool
-	unique    bool
-	def       Expr
-	hasDef    bool
-	genExpr   string
-	hasGen    bool
-	checkName string
-	checkExpr string
-	hasCheck  bool
-}
-
-func applyPartOfElems(poc *PartitionOfClause, elems []*partOfElem) {
-	seen := map[string]bool{}
-	for _, e := range elems {
-		// Legacy flags the FIRST column that is listed twice (DuplicateColumn)
-		// and lets the executor reject it.
-		if !e.hasCheck && e.col != "" {
-			if seen[e.col] && poc.DuplicateColumn == "" {
-				poc.DuplicateColumn = e.col
-			}
-			seen[e.col] = true
-		}
-		switch {
-		case e.hasCheck:
-			poc.CheckConstraints = append(poc.CheckConstraints, PartitionCheckConstraint{Name: e.checkName, Expr: e.checkExpr})
-		default:
-			if e.notNull {
-				poc.NotNullColumns = append(poc.NotNullColumns, e.col)
-			}
-			if e.unique {
-				poc.UniqueColumns = append(poc.UniqueColumns, e.col)
-			}
-			if e.hasDef {
-				poc.ColDefaults = append(poc.ColDefaults, PartitionColDefault{ColName: e.col, Expr: e.def})
-			}
-			if e.hasGen {
-				poc.ColGeneratedExprs = append(poc.ColGeneratedExprs, PartitionColGenerated{ColName: e.col, Expr: e.genExpr})
-			}
-		}
-	}
-}
-
-// tokenJoinLower is the text of an expression in PARTITION OF: the tokens
-// between the two absolute positions, space-separated, keywords and unquoted
-// identifiers lower-cased — `upper ( a ) = 'X'`.
-func tokenJoinLower(l yyLexer, from, to int) string {
-	ls, ok := l.(*lexerState)
-	if !ok {
-		return ""
-	}
-	var parts []string
-	for _, tk := range ls.toks {
-		if tk.Pos < from || tk.Pos >= to {
-			continue
-		}
-		switch tk.Kind {
-		case TokenStringLit:
-			parts = append(parts, "'"+strings.ReplaceAll(tk.Value, "'", "''")+"'")
-		case TokenQuotedIdent:
-			parts = append(parts, sqlkeywords.QuoteIdentifier(tk.Value))
-		default:
-			parts = append(parts, strings.ToLower(tk.Value))
-		}
-	}
-	return strings.Join(parts, " ")
 }
 
 // parenExcludeElem reproduces legacy's reading of a PARENTHESISED exclusion
@@ -2444,8 +2247,7 @@ func insertTarget(q qname, alias string, cols []string) (RangeVar, []string) {
 // joinCheckTokens is legacy parseCheckExpr's capture: a PLAIN space join of the
 // tokens between the parens — no spacing rules at all (`( y ) . a > 0`,
 // `a in ( 1 , 2 )`) — with string literals re-quoted. Distinct from the
-// generated-column join (joinLegacyTokens) and from the partition-of check
-// join (tokenJoinLower).
+// generated-column join (joinLegacyTokens).
 func joinCheckTokens(l yyLexer, from, to int) string {
 	ls, ok := l.(*lexerState)
 	if !ok {
@@ -2469,7 +2271,19 @@ func joinCheckTokens(l yyLexer, from, to int) string {
 
 // tblCheckTail carries a table-level CHECK's trailer words.
 type tblCheckTail struct {
-	noInherit, notEnforced bool
+	noInherit, notEnforced, enforced bool
+}
+
+// enforce records [NOT] ENFORCED (gram.y ConstraintAttributeSpec).
+func (t *tblCheckTail) enforce(l yyLexer, on bool, pos int) {
+	if on {
+		t.enforced = true
+	} else {
+		t.notEnforced = true
+	}
+	if t.enforced && t.notEnforced {
+		raiseErr(l, &SyntaxError{Pos: pos, Raw: true, Message: "conflicting constraint properties"})
+	}
 }
 
 // checkOpt carries CREATE VIEW's WITH ... CHECK OPTION plus the byte position
@@ -4313,64 +4127,6 @@ func altTypeRenameAttr(old, new_ string) alterTypeOp {
 	o, n := old, new_
 	return func(a *AlterTypeStmt) { a.RenameAttrOld, a.RenameAttrNew = o, n }
 }
-
-// applyOfElements folds a typed table's element list onto the statement. A
-// typed table takes `col WITH OPTIONS ...` entries and TABLE CONSTRAINTS, and
-// nothing else — its columns come from the type — so this handles the
-// constraint kinds and leaves the column-definition ones to the ordinary
-// CREATE TABLE path. The field choices mirror that path exactly: a NAMED
-// primary key or unique goes to NamedConstraints, a named CHECK to
-// TableNamedChecks, and an anonymous CHECK to the parallel slices.
-func applyOfElements(ct *CreateTableStmt, v any) {
-	elems, _ := v.([]*tableElem)
-	for _, e := range elems {
-		if e == nil {
-			continue
-		}
-		// Independent ifs, not a switch: the CREATE TABLE element loop is a
-		// sequence too, and a NAMED primary key populates BOTH the named list
-		// and PrimaryKey.
-		if e.ofCol != nil {
-			ct.OfTypeColumnOptions = append(ct.OfTypeColumnOptions, *e.ofCol)
-		}
-		if e.pk != nil {
-			ct.PrimaryKey = e.pk
-		}
-		if e.namedPk != nil {
-			ct.NamedConstraints = append(ct.NamedConstraints, *e.namedPk)
-		}
-		if e.namedUq != nil {
-			ct.NamedConstraints = append(ct.NamedConstraints, *e.namedUq)
-		}
-		for _, u := range e.uq {
-			// The five unique lists are PARALLEL: every entry needs a slot in
-			// each of them.
-			def, initDef := false, false
-			if e.uqAttrs != nil {
-				def, initDef = e.uqAttrs.deferrable, e.uqAttrs.initiallyDeferred
-			}
-			ct.TableUniques = append(ct.TableUniques, u)
-			ct.TableUniqueIncludes = append(ct.TableUniqueIncludes, e.uqIncl)
-			ct.TableUniqueNullsNotDistinct = append(ct.TableUniqueNullsNotDistinct, e.uqNND)
-			ct.TableUniqueDeferrable = append(ct.TableUniqueDeferrable, def)
-			ct.TableUniqueInitiallyDeferred = append(ct.TableUniqueInitiallyDeferred, initDef)
-		}
-		if e.fkDef != nil {
-			ct.TableForeignKeys = append(ct.TableForeignKeys, *e.fkDef)
-		}
-		if e.check != "" {
-			if e.checkName != "" {
-				ct.TableNamedChecks = append(ct.TableNamedChecks,
-					PartitionCheckConstraint{Name: e.checkName, Expr: e.check, NoInherit: e.checkNoInh, NotEnforced: e.checkNotEnf})
-			} else {
-				ct.TableChecks = append(ct.TableChecks, e.check)
-				ct.TableCheckNoInherit = append(ct.TableCheckNoInherit, e.checkNoInh)
-				ct.TableCheckNotEnforced = append(ct.TableCheckNotEnforced, e.checkNotEnf)
-			}
-		}
-	}
-}
-
 
 // subscriptAfter marks a subscript whose base is a parenthesized expression
 // — the token just before its `[` is `)` — so `(a[1])[2]` stays two

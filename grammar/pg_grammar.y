@@ -164,7 +164,7 @@
 %type <exprs>	array_expr array_expr_list substr_list overlay_list position_list
 %type <exprs>	trim_list
 %type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
-%type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail paren_limit partof_elem partof_elem_list partof_col_opts of_col_opt opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
+%type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail paren_limit opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
 %type <i64>	signed_iconst
 %type <exprs>	opt_execute_params
 
@@ -234,7 +234,7 @@
 %type <ctt>	ft_partition_of
 %type <node>	import_qualification
 %type <node>	of_element
-%type <node>	table_element_list table_element col_type_name col_constraints col_constraint
+%type <node>	table_element_list table_element table_constraint col_type_name col_constraints col_constraint
 %type <strs>	str_pair_list
 %type <str>	str_pair
 %type <isrc>	insert_source insert_select
@@ -4314,123 +4314,12 @@ del_where:
 col_constraints:
 		/* empty */                    { $$ = &colConstraints{} }
 	| col_constraints col_constraint
-			{
-				cc := $1.(*colConstraints)
-				k := $2.(*colConstraint)
-				switch k.kind {
-				case "storage", "compression", "fdwoptions":
-				default:
-					cc.sawQual = true
-				}
-				switch k.kind {
-				case "pk", "uq", "uq_nnd", "fk":
-					if cc.keyPos == 0 {
-						cc.keyPos = $<p>2
-					}
-				}
-				/* Every non-attribute element becomes the one a following
-				   [NOT] ENFORCED binds to (parse_utilcmd.c's lastprimarycon).
-				   CHECK and FOREIGN KEY are the only two that accept it. */
-				switch k.kind {
-				case "attr_deferrable", "attr_not_deferrable", "attr_initially_deferred",
-					"attr_initially_immediate", "attr_enforced", "attr_not_enforced",
-					"attr_not_valid", "collate", "compression", "storage", "fdwoptions":
-				case "check", "check_noinh":
-					noteConstraintElem(cc, "check")
-				case "fk":
-					noteConstraintElem(cc, "fk")
-				default:
-					noteConstraintElem(cc, k.kind)
-				}
-				switch k.kind {
-				case "nn":
-					cc.notNull, cc.nnName = true, k.name
-					cc.nnOccur = append(cc.nnOccur, colNotNullOccurrence{name: k.name, pos: $<p>2})
-				case "nn_noinh":
-					cc.notNull, cc.nnNoInherit, cc.nnName = true, true, k.name
-					cc.nnOccur = append(cc.nnOccur, colNotNullOccurrence{name: k.name, noInherit: true, pos: $<p>2})
-				case "pk":
-					cc.primary = true // legacy drops a CONSTRAINT name here
-				case "uq":
-					cc.unique, cc.uqName = true, k.name
-				case "def":
-					// Legacy DROPS a named default outright
-					// (`CONSTRAINT df DEFAULT 1` leaves DefaultExpr nil).
-					if k.name == "" {
-						cc.defExpr = k.expr
-					}
-				case "check":
-					cc.checkText, cc.checkName = k.text, k.name
-				case "check_noinh":
-					cc.checkText, cc.checkName, cc.checkNoInherit = k.text, k.name, true
-				case "attr_not_enforced":
-					// The attribute binds to the constraint it FOLLOWS: after a
-					// REFERENCES it is the FK's, otherwise the CHECK's.
-					if noteEnforcedAttr(yylex, cc, true, $<p>2) {
-						if cc.lastWasFK {
-							cc.fkNotEnforced = true
-						} else {
-							cc.checkNotEnforced = true
-						}
-					}
-				case "attr_enforced":
-					if noteEnforcedAttr(yylex, cc, false, $<p>2) {
-						if cc.lastWasFK {
-							cc.fkNotEnforced = false
-						} else {
-							cc.checkNotEnforced = false
-						}
-					}
-				case "attr_not_valid":
-					cc.fkNotValid = true
-				case "null":
-					// nothing to record
-				case "storage":
-					cc.storage = k.text
-				case "collate":
-					cc.collation = k.text
-				case "compression":
-					cc.compression = k.text
-				case "fdwoptions":
-					if cc.sawQual || cc.fdwOptions != nil {
-						raiseErr(yylex, &SyntaxError{Pos: $<p>2, Raw: true, Message: "syntax error at or near \"OPTIONS\""})
-					}
-					cc.fdwOptions = k.fdwOptions
-				case "fk":
-					cc.fk, cc.lastWasFK = k.fk, true
-				case "uq_nnd":
-					// The CONSTRAINT name applies here exactly as it does to a
-					// plain UNIQUE; dropping it lost
-					// `CONSTRAINT u UNIQUE NULLS NOT DISTINCT`'s name.
-					cc.unique, cc.nullsNotDistinct, cc.uqName = true, true, k.name
-				case "attr_deferrable":
-					cc.deferrable = true
-				case "attr_not_deferrable":
-					cc.deferrable, cc.initiallyDeferred = false, false
-				case "attr_initially_deferred":
-					// INITIALLY DEFERRED implies DEFERRABLE (legacy
-					// parseConstraintDeferrable, internal/parser/ddl.go).
-					cc.deferrable, cc.initiallyDeferred = true, true
-				case "attr_initially_immediate":
-					cc.initiallyDeferred = false
-				case "gen":
-					cc.genAlways, cc.genExpr = true, k.text
-				case "gen_virtual":
-					cc.genAlways, cc.genExpr, cc.genVirtual = true, k.text, true
-				case "identity_always":
-					cc.identity, cc.identityAlways, cc.identitySeq = true, true, k.seq
-				case "identity_default":
-					cc.identity, cc.identityAlways, cc.identitySeq = true, false, k.seq
-				}
-				$$ = cc
-			}
+			{ cc := $1.(*colConstraints); cc.add(yylex, $2.(*colConstraint), $<p>2); $$ = cc }
 
 col_constraint:
 		NOT NULL_P        { $$ = &colConstraint{kind: "nn"} }
 	| NOT NULL_P NO INHERIT { $$ = &colConstraint{kind: "nn_noinh"} }
-	/* `CONSTRAINT name` prefix — gram.y ColConstraint. Legacy records the name
-	   only for NOT NULL, UNIQUE and CHECK; on PRIMARY KEY, DEFAULT and
-	   REFERENCES it is parsed and dropped, which the merge above mirrors. */
+	/* `CONSTRAINT name` prefix — gram.y ColConstraint. */
 	| CONSTRAINT ColId col_constraint
 			{
 				c := $3.(*colConstraint)
@@ -4478,17 +4367,13 @@ col_constraint:
 				}
 				$$ = &colConstraint{kind: k, text: joinLegacyTokens(yylex, $<p>4, $<p>6)}
 			}
-	/* GENERATED BY DEFAULT AS (expr): legacy records it exactly like ALWAYS. */
-	| GENERATED BY DEFAULT AS '(' a_expr ')' opt_gen_storage
-			{
-				k := "gen"
-				if $8 {
-					k = "gen_virtual"
-				}
-				$$ = &colConstraint{kind: k, text: joinLegacyTokens(yylex, $<p>5, $<p>7)}
-			}
 	| GENERATED ALWAYS AS IDENTITY_P opt_identity_seq_opts
 			{ $$ = &colConstraint{kind: "identity_always", seq: $5.(*identityOpts)} }
+	| GENERATED BY DEFAULT AS '(' a_expr ')' opt_gen_storage
+			{
+				raiseErr(yylex, &SyntaxError{Pos: $<p>2, Raw: true, Message: "for a generated column, GENERATED ALWAYS must be specified"})
+				$$ = &colConstraint{kind: "gen"}
+			}
 	| GENERATED BY DEFAULT AS IDENTITY_P opt_identity_seq_opts
 			{ $$ = &colConstraint{kind: "identity_default", seq: $6.(*identityOpts)} }
 	| DEFERRABLE          { $$ = &colConstraint{kind: "attr_deferrable"} }

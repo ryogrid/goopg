@@ -495,25 +495,7 @@ func (o *projectOp) Next() (TupleSlot, error) {
 		}
 	}
 	// propagate hasCTID so downstream operators can access the row's TID.
-	switch v := inSlot.(type) {
-	case *Slot:
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	case *MaterializedSlot:
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	case *PackedSlot:
-		// R-0 site 5 (04 §9.1), D-03 — the sibling of opnode.go's
-		// fillFromTupleSlot switch. The two must agree; they are the pair
-		// pattern_sibling_paths_must_agree names.
-		o.slot.hasCTID = v.hasCTID
-		o.slot.ctidBlock = v.ctidBlock
-		o.slot.ctidOff = v.ctidOff
-	default:
-		o.slot.hasCTID = false
-	}
+	o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(inSlot)
 	// M0092-0002: the returned slot ALIASES o.out, which is
 	// overwritten on the next Next() call. Audited consumers
 	// (filterOp, limitOp, simple/extended-query loops, sortOp,
@@ -525,6 +507,20 @@ func (o *projectOp) Next() (TupleSlot, error) {
 	o.slot.schema = o.schema
 	o.slot.row = o.out
 	return &o.slot, nil
+}
+
+// slotCTID is the position of the row in s, if s has one. D-03: it must agree
+// with opnode.go's fillFromTupleSlot.
+func slotCTID(s TupleSlot) (block uint32, off uint16, ok bool) {
+	switch v := s.(type) {
+	case *Slot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	case *MaterializedSlot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	case *PackedSlot:
+		return v.ctidBlock, v.ctidOff, v.hasCTID
+	}
+	return 0, 0, false
 }
 
 // filterOp drops rows where the predicate doesn't evaluate to TRUE.
@@ -652,6 +648,7 @@ func (o *resultOp) Next() (TupleSlot, error) {
 		}
 		o.slot.schema = o.schema
 		o.slot.row = o.out
+		o.slot.ctidBlock, o.slot.ctidOff, o.slot.hasCTID = slotCTID(childSlot)
 		return &o.slot, nil
 	}
 	if o.emitted {
@@ -1666,7 +1663,7 @@ func (o *sortOp) sortKeyValsTID(row Row, c sortCTID) ([]Datum, error) {
 // distinctOn/ordinality/window/projectSet/materialize, plus the
 // instrumentedOp wrapper). A Gather or Gather Merge records the marker and
 // carries it into the participant trees it builds at Open. It stops at the
-// first operator with any other shape (joins, scans, set-ops, ...): those
+// first operator with any other shape (joins, scans, ...): those
 // either consume slots row-wise (CTIDExpr reads NULL there already) or
 // rebuild them (the CTID is already lost), so a sort below one has no live
 // consumer and staying disabled is observably identical. Idempotent: setting wantCTIDs twice is
@@ -1682,6 +1679,11 @@ func markSortWantCTIDs(op Operator) {
 		switch v := op.(type) {
 		case *sortOp:
 			v.wantCTIDs = true
+			op = v.child
+		case *incrementalSortOp:
+			v.wantCTIDs = true
+			op = v.child
+		case *resultOp:
 			op = v.child
 		case *projectOp:
 			op = v.child
@@ -1719,6 +1721,15 @@ func markSortWantCTIDs(op Operator) {
 			// A slab subtree under a legacy operator (the slab Sort's
 			// bridge): its own marker takes over.
 			markSlabSorts(v.tree, v.idx)
+			return
+		case *setOp:
+			// An Append can have sorts below it; its rows keep their TIDs.
+			markSortWantCTIDs(v.left)
+			op = v.right
+		case *asyncAppendOp:
+			for i := range v.members {
+				markSortWantCTIDs(v.members[i].op)
+			}
 			return
 		default:
 			return

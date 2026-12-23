@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -33,6 +34,10 @@ type OperatorCall struct {
 	// Restrict is the built-in operator whose estimator oprrest names, of
 	// OpUnknown for none.
 	Restrict parser.OpCode
+	// Merges and Hashes say that it is mergejoinable and hashjoinable.
+	Merges, Hashes bool
+	// Equality has the operand types of the built-in "=" with the same function.
+	Equality [2]string
 	// Coerced marks the operands that got an implicit cast.
 	Coerced [2]bool
 }
@@ -88,6 +93,12 @@ func ResolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 	p := o.Proc
 	call := &OperatorCall{OID: o.OID, Schema: o.Schema, Name: o.Name, Quantifier: op.Quantifier,
 		Proc: p.OID, ProcSchema: p.Schema, ProcName: p.Name, Strict: p.Strict, Volatile: p.Volatile, Cost: p.Cost, Restrict: estimators[o.Restrict]}
+	if op.Quantifier == "" && len(args) == 2 {
+		call.Merges, call.Hashes = joinableOperator(cat, o.OID)
+		if left, right := builtinEquality(cat, p.OID); left != 0 {
+			call.Equality = [2]string{c.GoopgTypeName(left), c.GoopgTypeName(right)}
+		}
+	}
 	if o.Elem != 0 {
 		call.Elem = c.GoopgTypeName(o.Elem)
 	}
@@ -98,6 +109,75 @@ func ResolveOperator(cat catalog.Catalog, pos int, op parser.OperatorName, args 
 		}
 	}
 	return res, nil
+}
+
+// joinableOperator is op_mergejoinable with get_mergejoin_opfamilies, and
+// op_hashjoinable: a btree family has to have the operator as its "=".
+func joinableOperator(cat catalog.Catalog, oid uint32) (merges, hashes bool) {
+	im := catalog.BaseInMemory(cat)
+	if im == nil {
+		return false, false
+	}
+	op := im.LookupUserOperatorByOID(oid)
+	if op == nil {
+		return false, false
+	}
+	merges = op.CanMerge && slices.ContainsFunc(im.ListAmOpMembers(), func(m *catalog.AmOpMember) bool {
+		return m.OperOID == oid && m.Method == btreeAccessMethod && m.Strategy == 3
+	})
+	return merges, op.CanHash
+}
+
+// builtinEquality finds the built-in "=" of a function, which may be an alias made
+// with LANGUAGE internal, and returns its operand types.
+func builtinEquality(cat catalog.Catalog, proc uint32) (left, right uint32) {
+	oids := []uint32{proc}
+	if im := catalog.BaseInMemory(cat); im != nil && proc >= catalog.FirstUserOID {
+		r := im.Routines().LookupByOID(proc)
+		if r == nil || r.Language != "internal" {
+			return 0, 0
+		}
+		oids = catalog.BuiltinProcOIDsByName(r.Body)
+	}
+	for _, e := range catalog.BuiltinOperatorsByName("=") {
+		if slices.Contains(oids, e.Code) {
+			return e.LeftType, e.RightType
+		}
+	}
+	return 0, 0
+}
+
+// joinableEqualities makes a merge or hash clause of a user-defined operator
+// that is joinable and whose function is that of the built-in "=". goopg cannot
+// sort or hash with other support functions, and EXPLAIN prints a key as "=".
+func joinableEqualities(list []Expr, spans []leafSpan) []Expr {
+	for i, e := range list {
+		x, ok := e.(*FuncCall)
+		if !ok || !joinableCall(x) || x.Op.Equality[0] == "" || x.Operator != "=" {
+			continue
+		}
+		l, okL := relidsOfExpr(x.Args[0], spans)
+		r, okR := relidsOfExpr(x.Args[1], spans)
+		if okL && okR && l != 0 && r != 0 && !relsOverlap(l, r) {
+			// The function takes the operands as they are stored.
+			relabel := func(e Expr, typ string) Expr {
+				if from := exprType(e).Name; from != typ {
+					return &CastExpr{pos: e.Pos(), Operand: e, TargetType: typ, SourceType: from}
+				}
+				return e
+			}
+			list[i] = &BinaryOp{pos: x.pos, Op: parser.OpEq,
+				Left: relabel(x.Args[0], x.Op.Equality[0]), Right: relabel(x.Args[1], x.Op.Equality[1]),
+				NoMerge: !x.Op.Merges, NoHash: !x.Op.Hashes}
+		}
+	}
+	return list
+}
+
+// joinableCall is check_mergejoinable or check_hashjoinable for the call of a
+// user-defined operator.
+func joinableCall(x *FuncCall) bool {
+	return x.Op != nil && (x.Op.Merges || x.Op.Hashes) && x.Op.Volatile != 'v' && len(x.Args) == 2
 }
 
 // resolveNamedOperator is make_op for an operator without an OpCode.

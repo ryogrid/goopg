@@ -345,14 +345,8 @@ func (in joinInputs) publishedLayout(jt JoinType) outputLayout {
 // this is the single place they meet, so a jointype that reaches a plan through
 // one route and not another is impossible by construction.
 //
-// The refusals are producer bugs in createplan.go's sense, and each names the
-// wrong answer it prevents rather than the rule it enforces:
+// The refusal is a producer bug in createplan.go's sense:
 //
-//   - FULL is refused because goopg's executor has no FULL hash semantics and
-//     the arms below would silently emit a plan that drops the unmatched rows a
-//     full join exists to keep. `jointypeForDirection` (joinpaths.go) declines
-//     it at PATH GENERATION so nothing can arrive here; this is the second
-//     line. Deferral ledger: `C-03c FULL-join-search-decline`.
 //   - CROSS never reaches a path: `joinIsLegal` builds no SpecialJoinInfo for
 //     it and the search treats a clauseless pair as an inner join.
 //
@@ -370,6 +364,8 @@ func planJoinTypeFor(p *Path, kind string) JoinType {
 		return JoinTypeLeft
 	case parser.JoinRight:
 		return JoinTypeRight
+	case parser.JoinFull:
+		return JoinTypeFull
 	case parser.JoinSemi:
 		return JoinTypeSemi
 	case parser.JoinAnti:
@@ -651,7 +647,7 @@ func createHashJoinPlan(p *Path) (Node, outputLayout) {
 	// "SEMI/ANTI are nestloop-only", but M0142-0008a-3(iii) (joinpaths.go's
 	// `addPathsToJoinrel`, mergeDeclined comment) already lifted the hash
 	// arm's SEMI/ANTI decline — only MERGE stays nestloop-only for those
-	// jointypes. FULL is still declined outright.
+	// jointypes.
 	jt := planJoinTypeFor(p, "PathHashJoin")
 	j := &Join{
 		pos:  in.outer.Pos(),
@@ -801,10 +797,8 @@ func assertParallelAwareJoinIsRunnable(p *Path, j *Join) {
 //
 // Preconditions, each naming the wrong answer it prevents:
 //
-//   - a merge join with no merge clause has nothing to merge ON: the executor
-//     would fall through `initMergeKeys`' empty-list guard to a nil single pair
-//     and error at Open. PG refuses earlier (`sort_inner_and_outer` returns when
-//     `mergeclause_list` is NIL, joinpath.c:1372);
+//   - a merge join with no merge clause has nothing to merge ON, except for a
+//     FULL JOIN on a constant (generate_mergejoin_paths);
 //   - a parameterised merge path is undischargeable for the same reason the hash
 //     one is — `calc_non_nestloop_required_outer` (:1071) propagates rather than
 //     binds — and `tryMergeJoinPath` already refuses to build one;
@@ -818,7 +812,7 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 	if len(p.Children) != 2 {
 		panic(fmt.Sprintf("createPlan: PathMergeJoin with %d children, want exactly 2", len(p.Children)))
 	}
-	if len(p.HashKeys) == 0 {
+	if len(p.HashKeys) == 0 && p.Jointype != parser.JoinFull {
 		panic("createPlan: PathMergeJoin with no merge clauses; a merge join has no ordering to merge on")
 	}
 	if p.RequiredOuter != 0 {
@@ -860,14 +854,15 @@ func createMergeJoinPlan(p *Path) (Node, outputLayout) {
 		Left:      in.outer,
 		Right:     in.inner,
 		Predicate: in.joinPredicate("PathMergeJoin", pairs, p.Residual, p.ecClausesLast()),
-		LeftKey:   pairs[0].Left,
-		RightKey:  pairs[0].Right,
 		HashKeys:  pairs,
 		schema:    in.publishedSchema(jt),
 		// The path's mergeclauses — its other equalities are joinqual.
 		MergeKeyCount: len(pairs),
 		// M0148-0001c3a3 slice 4: their compare directions.
 		MergeKeyDesc: append([]bool(nil), p.MergeDesc...),
+	}
+	if len(pairs) > 0 { // none for a FULL JOIN on a constant
+		j.LeftKey, j.RightKey = pairs[0].Left, pairs[0].Right
 	}
 	assertPartialMergeJoinIsRunnable(p, j)
 	return j, in.publishedLayout(jt)

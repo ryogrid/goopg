@@ -49,15 +49,16 @@ Nested Loop
   ->  Aggregate
         ->  Seq Scan on p2a p2
               Filter: ((a < 100) AND (b = x.b))
-Hash Left Join
-  Hash Cond: (one.x = p1.b)
-  ->  Seq Scan on one
+Hash Right Join
+  Hash Cond: (p1.b = one.x)
+  ->  Append
+        ->  Seq Scan on p1b p1_1
+              Filter: ((a >= 120) AND (a <= 220))
+        ->  Seq Scan on p1c p1_2
+              Filter: ((a >= 120) AND (a <= 220))
   ->  Hash
-        ->  Append
-              ->  Seq Scan on p1b p1_1
-                    Filter: ((a >= 120) AND (a <= 220))
-              ->  Seq Scan on p1c p1_2
-                    Filter: ((a >= 120) AND (a <= 220))
+        ->  Limit
+              ->  Seq Scan on one
 Seq Scan on hp0 hp
   Filter: ((a = 1) AND (b = 'xxx'::text))
 Seq Scan on hp2 hp

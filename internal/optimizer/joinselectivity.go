@@ -173,7 +173,7 @@ func (s *searchCtx) examineJoinVar(key Expr, relids RelSet) joinVarStats {
 		// still learns one fact from the sub-select: its lone DISTINCT or
 		// GROUP BY output column is unique. vardata->rel is the subquery rel,
 		// so `tuples`/`rows` are the leaf's own.
-		if cr != nil && relids != 0 && relids&(relids-1) == 0 {
+		if relids = s.columnRelids(cr, relids); cr != nil && relids != 0 && relids&(relids-1) == 0 {
 			j := bits.TrailingZeros32(uint32(relids))
 			if j < len(s.relInfos) {
 				info := &s.relInfos[j]
@@ -491,6 +491,7 @@ func (s *searchCtx) resolveJoinVarColumn(key Expr, relids RelSet) (int, *ColumnR
 	if !ok {
 		return -1, nil, false
 	}
+	relids = s.columnRelids(cr, relids)
 	// Exactly one base relation, i.e. a power of two.
 	if relids == 0 || relids&(relids-1) != 0 {
 		return -1, cr, false
@@ -503,6 +504,19 @@ func (s *searchCtx) resolveJoinVarColumn(key Expr, relids RelSet) (int, *ColumnR
 		return -1, cr, false
 	}
 	return i, cr, true
+}
+
+// columnRelids is the relation of the column cr when the operand it is needs more
+// than that: above an outer join the join's other relations as well
+// (delayedquals.go).
+func (s *searchCtx) columnRelids(cr *ColumnRef, relids RelSet) RelSet {
+	if cr == nil || relLevel(relids) < 2 || len(s.itemSpans) == 0 {
+		return relids
+	}
+	if own, ok := relidsOfExpr(cr, s.itemSpans); ok {
+		return own
+	}
+	return relids
 }
 
 // getVariableNumDistinct is `get_variable_numdistinct` (selfuncs.c), including
@@ -699,6 +713,25 @@ func (s *searchCtx) joinClauseSelectivityExt(ri *restrictInfo) (float64, bool) {
 	return sel, isdefault
 }
 
+// restrictionSelectivity is clause_selectivity of a condition that reads the one
+// relation of reads, estimated on that relation.
+func (s *searchCtx) restrictionSelectivity(clause Expr, reads RelSet) (float64, bool) {
+	rel := s.findRel(reads)
+	if rel == nil || rel.baseLeaf == nil {
+		return 0, false
+	}
+	c, ok := cloneExprRefs(clause, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
+		if cr, isCol := n.(*ColumnRef); isCol {
+			cr.Index -= rel.baseOffset
+		}
+		return n
+	}})
+	if !ok {
+		return 0, false
+	}
+	return clauseSelectivity(c, rel.baseLeaf), true
+}
+
 // joinClauseSelectivityExtUncached is the body `joinClauseSelectivityExt`
 // memoises; every caller should go through the memo.
 func (s *searchCtx) joinClauseSelectivityExtUncached(ri *restrictInfo) (float64, bool) {
@@ -708,7 +741,12 @@ func (s *searchCtx) joinClauseSelectivityExtUncached(ri *restrictInfo) (float64,
 	// M0147-0053: an outer join's held preserved-side conjunct references one
 	// relation, so PG's clause_selectivity prices it as a restriction
 	// (restriction_selectivity), not as a join clause.
-	if ri.ojHeld {
+	if ri.delayed && relLevel(ri.reads) == 1 {
+		if sel, ok := s.restrictionSelectivity(ri.clause, ri.reads); ok {
+			return sel, false
+		}
+	}
+	if ri.ojHeld || ri.delayed && relLevel(ri.reads) == 1 {
 		return s.orConjunctSelectivity(ri.clause)
 	}
 	bo, ok := ri.clause.(*BinaryOp)
@@ -887,14 +925,41 @@ func (s *searchCtx) orArmRangeSelectivity(g *orArmRange) float64 {
 // two aliases of one table — Q7's `n1.n_name`/`n2.n_name` case exactly —
 // while the index the clause builder resolved at build time does not.
 //
-// Shapes with no restriction estimator here (multi-relation conjuncts,
-// unattributable columns, CTE/subquery sides with no recorded identity,
-// general-ANY lists) keep today's whole-OR default contribution
-// (`defaultUnhandledClauseSel`, a guess) rather than inventing a number.
-// Each such shape is an independent, falsifiable follow-up, and the guess
-// flag keeps the fallback clamp available while any of them is present
-// (the clamp itself fires only on an all-default estimate).
+// Other shapes go to the restriction path if they read one relation, and to
+// eqjoinsel if they compare two. What remains is `defaultUnhandledClauseSel`, a
+// guess.
 func (s *searchCtx) orConjunctSelectivity(c Expr) (float64, bool) {
+	sel, isdefault := s.orConstConjunctSelectivity(c)
+	if !isdefault || sel != defaultUnhandledClauseSel || len(s.itemSpans) == 0 {
+		return sel, isdefault
+	}
+	rels, ok := relidsOfExpr(c, s.itemSpans)
+	if !ok {
+		return sel, true
+	}
+	if relLevel(rels) == 1 {
+		if one, ok := s.restrictionSelectivity(c, rels); ok {
+			return one, true
+		}
+		return sel, true
+	}
+	bo, isBin := c.(*BinaryOp)
+	if !isBin || bo.Op != parser.OpEq && bo.Op != parser.OpNe {
+		return sel, true
+	}
+	l, okL := relidsOfExpr(bo.Left, s.itemSpans)
+	r, okR := relidsOfExpr(bo.Right, s.itemSpans)
+	if !okL || !okR || l == 0 || r == 0 {
+		return sel, true
+	}
+	eq, isdefault := eqJoinSelectivityExt(s.examineJoinVar(bo.Left, l), s.examineJoinVar(bo.Right, r))
+	if bo.Op == parser.OpNe {
+		eq = clampSelectivity(1 - eq)
+	}
+	return eq, isdefault
+}
+
+func (s *searchCtx) orConstConjunctSelectivity(c Expr) (float64, bool) {
 	if bc, ok := c.(*BooleanConst); ok {
 		if bc.Value {
 			return 1.0, false
@@ -923,6 +988,13 @@ func (s *searchCtx) orConjunctSelectivity(c Expr) (float64, bool) {
 // `eqSelectivityForColumn`, the same primitive the restriction path uses.
 func (s *searchCtx) orEqualitySelectivity(bo *BinaryOp) (float64, bool) {
 	col, val, ok := normalizeColumnConst(bo.Left, bo.Right)
+	if !ok && (constOperand(bo.Left) || constOperand(bo.Right)) {
+		// var_eq_const without statistics: one of DEFAULT_NUM_DISTINCT values.
+		if bo.Op == parser.OpNe {
+			return 1 - 1/defaultNumDistinct, true
+		}
+		return 1 / defaultNumDistinct, true
+	}
 	if !ok || col.Name == "" {
 		return defaultUnhandledClauseSel, true
 	}
@@ -1493,6 +1565,20 @@ type clauseScanSel struct {
 // (`histCmp` 43.7% over TPC-H before the cache). The memo is stored in the
 // clause's own orientation and rotated here: the question is symmetric, and
 // which member is the outer is decided by `outerRelids` at the return.
+// forJoin is initial_cost_mergejoin's correction: a join reads all of a side
+// whose unmatched rows it emits.
+func (m mergeScanSel) forJoin(jt parser.JoinType) mergeScanSel {
+	switch jt {
+	case parser.JoinFull:
+		return fullMergeScan
+	case parser.JoinLeft, parser.JoinAnti:
+		m.outerStart, m.outerEnd = 0, 1
+	case parser.JoinRight, parser.JoinRightAnti:
+		m.innerStart, m.innerEnd = 0, 1
+	}
+	return m
+}
+
 func (s *searchCtx) mergeJoinScanSel(clauses []*restrictInfo, outerRelids RelSet) mergeScanSel {
 	if len(clauses) == 0 {
 		return fullMergeScan

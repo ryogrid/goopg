@@ -624,13 +624,13 @@ func (o *ddlOp) execDropTablespace(s *parser.DropTablespaceStmt) error {
 			return &ExecError{Code: "55000", Pos: s.Pos(), Message: fmt.Sprintf("tablespace %q is not empty", s.Name)}
 		}
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			for _, tbl := range im.AllTables() {
-				if tbl.Tablespace == oid {
-					return &ExecError{Code: "55000", Pos: s.Pos(), Message: fmt.Sprintf("tablespace %q is not empty", s.Name)}
-				}
+			databases := []uint32{catalog.DefaultDBOid}
+			for _, name := range im.ListDatabases() {
+				databases = append(databases, catalog.NamespaceDBOid(im.DatabaseOid(name)))
 			}
-			for _, idx := range im.AllIndexes() {
-				if idx.Tablespace == oid {
+			for _, db := range databases {
+				if slices.ContainsFunc(im.AllTables(db), func(t *catalog.Table) bool { return t.Tablespace == oid }) ||
+					slices.ContainsFunc(im.AllIndexes(db), func(i *catalog.Index) bool { return i.Tablespace == oid }) {
 					return &ExecError{Code: "55000", Pos: s.Pos(), Message: fmt.Sprintf("tablespace %q is not empty", s.Name)}
 				}
 			}
@@ -3676,16 +3676,16 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			return err
 		}
 	}
-	for _, c := range s.Columns {
-		if c.RefTable.Name != "" {
-			if err := checkForeignReferenced(o.ctx, c.RefTable); err != nil {
-				return err
-			}
+	if !s.IfNotExists {
+		if err := checkTableDefinition(s); err != nil {
+			return err
 		}
 	}
-	for _, fk := range s.TableForeignKeys {
-		if err := checkForeignReferenced(o.ctx, fk.RefTable); err != nil {
-			return err
+	for _, c := range s.Constraints {
+		if c.ForeignKey != nil {
+			if err := checkForeignReferenced(o.ctx, c.ForeignKey.RefTable); err != nil {
+				return err
+			}
 		}
 	}
 	// Temporary tables may only be created in the temp schema (pg_temp),
@@ -3764,14 +3764,18 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			}
 		}
 		if s.IfNotExists {
-			o.ctx.Notices = append(o.ctx.Notices,
-				fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name))
+			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name), "", "")
 			return nil
 		}
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 	}
 afterExistsCheck:
 
+	if s.IfNotExists {
+		if err := checkTableDefinition(s); err != nil {
+			return err
+		}
+	}
 	if s.ForeignServer != "" {
 		if s.IfNotExists {
 			if err := checkForeignTableConstraints(s); err != nil {
@@ -3794,6 +3798,11 @@ afterExistsCheck:
 	if s.SelectSource != nil {
 		return o.execCreateTableAs(s)
 	}
+
+	// What LIKE adds must not stay on the statement, which may run again.
+	copied := *s
+	s = &copied
+	s.PrimaryKey, s.Constraints = slices.Clip(s.PrimaryKey), slices.Clip(s.Constraints)
 
 	// CREATE TABLE name OF type_name — a typed table whose columns are derived
 	// from a composite type. We synthesize a ColumnDef per composite field and
@@ -3876,6 +3885,7 @@ afterExistsCheck:
 	// in the child's body are appended.
 	var cols []catalog.Column
 	var inheritParents []*catalog.Table // collect for post-creation registration
+	defaultConflicts := map[string]bool{}
 	if len(s.Inherits) > 0 {
 		for _, parentName := range s.Inherits {
 			parent, ok := o.lookupTableWithSearch(parentName)
@@ -3899,7 +3909,7 @@ afterExistsCheck:
 			// student) should have those columns only once).  M0097-0046.
 			for _, pc := range parent.Columns {
 				found := false
-				for _, ec := range cols {
+				for i, ec := range cols {
 					if strings.EqualFold(ec.Name, pc.Name) {
 						found = true
 						// Detect storage parameter conflicts between multiple INHERITS parents.
@@ -3913,6 +3923,16 @@ afterExistsCheck:
 						}
 						// PostgreSQL emits the merging notice BEFORE reporting the conflict.
 						o.ctx.AddNotice(fmt.Sprintf("merging multiple inherited definitions of column %q", pc.Name))
+						if conflict := columnTypeConflict(o.ctx, ec, pc); conflict != nil {
+							conflict.Message = fmt.Sprintf(conflict.Message, "inherited ", pc.Name)
+							return conflict
+						}
+						if (ec.GeneratedExpr == "") != (pc.GeneratedExpr == "") || ec.GeneratedVirtual != pc.GeneratedVirtual {
+							return &ExecError{Code: "42804", Message: fmt.Sprintf("inherited column \"%s\" has a generation conflict", pc.Name)}
+						}
+						if mergeParentDefault(&cols[i], sharedSerialColumn(o.ctx, parent, pc)) {
+							defaultConflicts[cols[i].Name] = true
+						}
 						if pcStor != ecStor {
 							return &ExecError{
 								Code:    "42611",
@@ -3926,6 +3946,8 @@ afterExistsCheck:
 				}
 				if !found {
 					c := sharedSerialColumn(o.ctx, parent, pc)
+					// Only a partition inherits it (MergeAttributes).
+					c.IdentityColumn, c.IdentityAlways = false, false
 					// A NO INHERIT not-null constraint on the parent must NOT
 					// propagate to an INHERITS child (constraints.out's
 					// "NOT NULL NO INHERIT" block, right after the
@@ -4080,10 +4102,7 @@ afterExistsCheck:
 						}
 					}
 				}
-				if c.NotNull {
-					cols[i].NotNull = true
-				}
-				return true, nil
+				return true, o.mergeChildColumn(&cols[i], c)
 			}
 			return false, nil
 		}
@@ -4208,6 +4227,9 @@ afterExistsCheck:
 							for _, idx := range im2.IndexesOnTable(src, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 								if idx.Primary {
 									s.PrimaryKey = append(s.PrimaryKey, idx.Columns...)
+									s.Constraints = append(s.Constraints, parser.TableConstraint{Key: &parser.TableConstraintDef{
+										Columns: idx.Columns, IncludeColumns: idx.IncludeColumns, IsPrimary: true,
+										Deferrable: idx.Deferrable, InitiallyDeferred: idx.InitiallyDeferred}})
 									// Carry forward the source PK's deferrability, mirroring
 									// PG's generateClonedIndexStmt (parse_utilcmd.c:1804-1805):
 									// index->deferrable = conrec->condeferrable;
@@ -4330,6 +4352,9 @@ afterExistsCheck:
 	if s.PartitionBy != nil && len(s.Inherits) > 0 {
 		return &ExecError{Code: "42P16", Pos: s.Pos(), Message: "cannot create partitioned table as inheritance child"}
 	}
+	if err := checkParentDefaults(s, cols, defaultConflicts); err != nil {
+		return err
+	}
 	// PG18: NO INHERIT constraints cannot be added to partitioned tables. M0097-0023.
 	if s.PartitionBy != nil {
 		noInheritErr := func() *ExecError {
@@ -4345,20 +4370,11 @@ afterExistsCheck:
 				return noInheritErr()
 			}
 		}
-		// Check explicit column CHECK NO INHERIT. NOT NULL NO INHERIT on a
-		// partitioned table is handled separately below with PG's own
-		// wording/errcode ("not-null constraints on partitioned tables
-		// cannot be NO INHERIT", 0A000, parse_utilcmd.c:759/:1077) — it is
-		// NOT the generic "cannot add NO INHERIT constraint" (42P16) this
-		// CHECK-only block raises. M0134-0005k.
-		for _, c := range s.Columns {
-			if c.CheckNoInherit {
+		// NOT NULL NO INHERIT has a message of its own (checkTableDefinition).
+		for _, c := range s.Constraints {
+			if c.Check != nil && c.Check.NoInherit {
 				return noInheritErr()
 			}
-		}
-		// Check table-level CHECK ... NO INHERIT.
-		if s.TableHasNoInheritCheck {
-			return noInheritErr()
 		}
 	}
 	// WITH OIDS is no longer supported.
@@ -5391,22 +5407,16 @@ afterExistsCheck:
 	// EXPR_KIND_CHECK_CONSTRAINT). Validated before CreateTable, like the
 	// SERVER-name check above, so a bad CHECK never leaves a half-created
 	// relation behind. M0134-0005aa.
-	for _, c := range s.Columns {
-		if c.CheckExpr != "" {
-			if err := validateCheckExprSystemColumns(c.CheckExpr); err != nil {
+	for _, c := range s.Constraints {
+		if c.Check != nil {
+			if err := validateCheckExprColumns(c.Check.Expr, s.Name.Name, cols); err != nil {
 				return err
 			}
 		}
 	}
-	for _, chk := range s.TableChecks {
-		if err := validateCheckExprSystemColumns(chk); err != nil {
-			return err
-		}
-	}
-	for _, nc := range s.TableNamedChecks {
-		if err := validateCheckExprSystemColumns(nc.Expr); err != nil {
-			return err
-		}
+	keys, err := newTableKeys(s, cols)
+	if err != nil {
+		return err
 	}
 	if err := o.bindTableOperators(s, cols); err != nil {
 		return err
@@ -5544,81 +5554,8 @@ afterExistsCheck:
 				}
 			}
 		}
-	// Register FK constraints from inline REFERENCES clauses. M0096-0011.
-	for _, c := range s.Columns {
-		if c.RefTable.Name != "" {
-			// PG auto-names a single-column inline FK <table>_<col>_fkey and
-			// records it in pg_constraint (contype='f'); pg_dump's getConstraints
-			// reads that row and renders the ALTER TABLE ADD CONSTRAINT via
-			// pg_get_constraintdef. DU-002 slice 51.
-			fkName := tbl.Name + "_" + c.Name + "_fkey"
-			fk := catalog.ForeignKey{
-				Name:              fkName,
-				OID:               o.allocConstraintOID(fkName),
-				Columns:           []string{c.Name},
-				RefTable:          c.RefTable.Name,
-				RefOID:            referencedOID(o.ctx, c.RefTable),
-				RefColumns:        c.RefColumns,
-				OnDelete:          c.OnDelete,
-				OnUpdate:          c.OnUpdate,
-				OnDeleteSetCols:   append([]string(nil), c.OnDeleteSetCols...),
-				Deferrable:        c.FKDeferrable,
-				InitiallyDeferred: c.FKInitiallyDeferred,
-				MatchFull:         c.FKMatchFull,
-				NotValid:          c.FKNotValid,
-				NotEnforced:       c.FKNotEnforced,
-			}
-			// Check type compatibility between referencing and referenced column.
-			if err := checkFKColumnTypeCompatibility(o.ctx, tbl, fk, c.Type.Name, s.Pos()); err != nil {
-				return err
-			}
-			if err := checkReferencedIndex(o.ctx, fk); err != nil {
-				return err
-			}
-			if err := checkFkeyPermissions(o.ctx, fk); err != nil {
-				return err
-			}
-			tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
-		}
-	}
-	// Register table-level FOREIGN KEY constraints — the multi-column sibling of
-	// the inline REFERENCES loop above (`FOREIGN KEY (a, b) REFERENCES t (x, y)`).
-	// PG auto-names an unnamed table-level FK <table>_<firstcol>_fkey and records
-	// it in pg_constraint (contype='f'), where pg_dump's getConstraints renders it
-	// via pg_get_constraintdef (conkey/confkey ordinals are already multi-column
-	// aware). DU-002 slice 53.
-	for _, tfk := range s.TableForeignKeys {
-		fkName := tfk.Name
-		if fkName == "" {
-			firstCol := ""
-			if len(tfk.Columns) > 0 {
-				firstCol = tfk.Columns[0]
-			}
-			fkName = tbl.Name + "_" + firstCol + "_fkey"
-		}
-		fk := catalog.ForeignKey{
-			Name:              fkName,
-			OID:               o.allocConstraintOID(fkName),
-			Columns:           append([]string(nil), tfk.Columns...),
-			RefTable:          tfk.RefTable.Name,
-			RefOID:            referencedOID(o.ctx, tfk.RefTable),
-			RefColumns:        append([]string(nil), tfk.RefColumns...),
-			OnDelete:          tfk.OnDelete,
-			OnUpdate:          tfk.OnUpdate,
-			OnDeleteSetCols:   append([]string(nil), tfk.OnDeleteSetCols...),
-			Deferrable:        tfk.Deferrable,
-			InitiallyDeferred: tfk.InitiallyDeferred,
-			MatchFull:         tfk.MatchFull,
-			NotValid:          tfk.NotValid,
-			NotEnforced:       tfk.NotEnforced,
-		}
-		if err := checkReferencedIndex(o.ctx, fk); err != nil {
-			return err
-		}
-		if err := checkFkeyPermissions(o.ctx, fk); err != nil {
-			return err
-		}
-		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
+	if err := o.addTableForeignKeys(s, tbl); err != nil {
+		return err
 	}
 	// Register implicit sequences for SERIAL / BIGSERIAL / SMALLSERIAL columns
 	// and GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY columns.
@@ -5671,226 +5608,23 @@ afterExistsCheck:
 		}
 	}
 
-	// Named UNIQUE/PRIMARY KEY/EXCLUDE constraints with optional INCLUDE columns. M0097-0023.
-	// These override the generic PK/UNIQUE index name with the constraint name.
-	namedPKCreated := false
 	// notNullHeapDirty tracks whether any block below flips col.NotNull /
 	// calls tbl.AddNotNull AFTER the single early syncTableToCatalogHeap call
 	// above — pg_attribute is heap-backed (goopg_pg_class_virtual_pg_attribute_heap),
 	// so those in-memory mutations are invisible to \d+/pg_dump until a
 	// second sync runs. M0134-0005y.
 	notNullHeapDirty := false
-	for _, nc := range s.NamedConstraints {
-		idxName := parser.ObjectName{Schema: s.Name.Schema, Name: nc.Name}
-		if nc.IsExclusion {
-			if nc.ExclusionOp == "=" && strings.ToLower(nc.Method) == "btree" {
-				// btree equality exclusion == unique constraint: build a real btree
-				// so checkExclusionConstraintsForInsert can probe it at INSERT time.
-				if err := o.createBTreeIndex(s.Pos(), idxName, tbl, nc.Columns, nil, false, false, false, nil, nil); err != nil {
-					return err
-				}
-				if idx, ok2 := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-					idx.IsExclusion = true
-					idx.ExclusionOp = "="
-					idx.IncludeColumns = nc.IncludeColumns
-					idx.IsConstraint = true
-					// DEFERRABLE [INITIALLY DEFERRED] rides the backing index so the
-					// deparse appends the clause and pg_constraint emits
-					// condeferrable/condeferred. Dump-fidelity only. DU-002 slice 143.
-					idx.Deferrable = nc.Deferrable
-					idx.InitiallyDeferred = nc.InitiallyDeferred
-					// Partial EXCLUDE WHERE predicate rides the backing index so the
-					// deparse re-emits ` WHERE (pred)`. DU-002 slice 310.
-					applyExclusionPredicate(idx, nc.ExclusionWhere)
-				}
-			} else {
-				// Other exclusion operators: stub catalog entry; no enforcement in v0.
-				if err := o.createExclusionIndexStub(s.Pos(), idxName, tbl, nc); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		primary := nc.IsPrimary
-		if err := o.createBTreeIndex(s.Pos(), idxName, tbl, nc.Columns, nil, true, primary, nc.NullsNotDistinct, nil, nil); err != nil {
+	pkCols := primaryKeyColumns(keys)
+	for _, k := range keys {
+		if err := o.createKeyIndex(s, tbl, *k.Key); err != nil {
 			return err
 		}
-		if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			idx.IsConstraint = true
-			idx.IncludeColumns = nc.IncludeColumns
-			// NULLS NOT DISTINCT rides the backing index so pg_get_constraintdef /
-			// pg_dump re-emit `UNIQUE NULLS NOT DISTINCT (cols)`. DU-002 slice 138.
-			idx.NullsNotDistinct = nc.NullsNotDistinct
-			// DEFERRABLE [INITIALLY DEFERRED] likewise rides the backing index so
-			// the deparse appends the clause and pg_constraint emits
-			// condeferrable/condeferred. Dump-fidelity only. DU-002 slice 140.
-			idx.Deferrable = nc.Deferrable
-			idx.InitiallyDeferred = nc.InitiallyDeferred
-		}
-		if primary {
-			namedPKCreated = true
-			// PRIMARY KEY implies NOT NULL on all key columns (SQL standard).
-			for _, pkCol := range nc.Columns {
-				if col, ok := o.ctx.Catalog.LookupColumn(tbl, pkCol); ok {
-					col.NotNull = true
-					notNullHeapDirty = true
-				}
-			}
-		}
 	}
-
-	// Primary key index creation (M0096-0005).
-	//
-	// Two syntactic forms are supported:
-	//   a) Inline: `col type PRIMARY KEY`         → ColumnDef.Primary == true
-	//   b) Table-level: `PRIMARY KEY (col1, col2)` → s.PrimaryKey != nil
-	//
-	// Both need a B-tree index with unique=true, primary=true so that
-	// ON CONFLICT (col) can match the constraint via resolveArbiterIndex.
-	var pkCols []string
-	// DEFERRABLE [INITIALLY DEFERRED] for the anonymous table-level
-	// (`PRIMARY KEY (a) DEFERRABLE`) and inline-column (`a int PRIMARY KEY
-	// DEFERRABLE`) forms rides the backing tbl_pkey index so pg_get_constraintdef
-	// / pg_constraint re-emit the clause on dump. The named table-level form is
-	// handled by the NamedConstraints loop above. DU-002 slice 142.
-	var pkDeferrable, pkInitiallyDeferred bool
-	if len(s.PrimaryKey) > 0 {
-		pkCols = s.PrimaryKey
-		pkDeferrable = s.PrimaryKeyDeferrable
-		pkInitiallyDeferred = s.PrimaryKeyInitiallyDeferred
-	} else {
-		for _, c := range s.Columns {
-			if c.Primary {
-				pkCols = append(pkCols, c.Name)
-			}
-		}
-	}
-	// An inline-column PRIMARY KEY (`a int PRIMARY KEY DEFERRABLE`) also
-	// populates s.PrimaryKey (the parser appends the column name), so the
-	// table-level flags above stay false for that form; adopt the inline PK
-	// column's deferrable flags here. The inline-column and table-level PK forms
-	// are mutually exclusive, so this never double-counts. DU-002 slice 142.
-	if !pkDeferrable {
-		for _, c := range s.Columns {
-			if c.Primary && c.PrimaryDeferrable {
-				pkDeferrable = true
-				pkInitiallyDeferred = c.PrimaryInitiallyDeferred
-			}
-		}
-	}
-	if len(pkCols) > 0 && !namedPKCreated {
-		idxName := parser.ObjectName{Schema: s.Name.Schema, Name: tbl.Name + "_pkey"}
-		if err := o.createBTreeIndex(s.Pos(), idxName, tbl, pkCols, nil, true, true, false, nil, nil); err != nil {
-			// Propagate B-tree index errors (e.g. unsupported key type).
-			// This makes CREATE TABLE fail cleanly rather than silently creating
-			// a table without its primary key constraint.
-			return err
-		}
-		if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			idx.IsConstraint = true
-			idx.IncludeColumns = s.PrimaryKeyInclude
-			idx.Deferrable = pkDeferrable
-			idx.InitiallyDeferred = pkInitiallyDeferred
-		}
-		// PRIMARY KEY implies NOT NULL on all key columns (SQL standard).
-		for _, pkCol := range pkCols {
-			if col, ok := o.ctx.Catalog.LookupColumn(tbl, pkCol); ok {
-				col.NotNull = true
-				notNullHeapDirty = true
-			}
-		}
-	}
-	// Create btree indexes for inline column-level UNIQUE constraints.
-	// e.g. `CREATE TABLE t (a int UNIQUE, b text)` — M0097-0028.
-	for _, c := range s.Columns {
-		if c.Unique {
-			// Named inline column UNIQUE (`CONSTRAINT myname UNIQUE`) uses the
-			// user-given name for the backing index/constraint; the anonymous
-			// form auto-generates `tbl_col_key`. DU-002 slice 137.
-			idxBaseName := tbl.Name + "_" + c.Name + "_key"
-			if c.UniqueConstraintName != "" {
-				idxBaseName = c.UniqueConstraintName
-			}
-			idxName := parser.ObjectName{Schema: s.Name.Schema, Name: idxBaseName}
-			if err := o.createBTreeIndex(s.Pos(), idxName, tbl, []string{c.Name}, nil, true, false, c.UniqueNullsNotDistinct, nil, nil); err != nil {
-				return err
-			}
-			if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-				idx.IsConstraint = true
-				// NULLS NOT DISTINCT (PG 15+) — record so pg_get_constraintdef
-				// re-emits `UNIQUE NULLS NOT DISTINCT (col)`. DU-002 slice 136.
-				idx.NullsNotDistinct = c.UniqueNullsNotDistinct
-				// DEFERRABLE [INITIALLY DEFERRED] — record so pg_get_constraintdef /
-				// pg_constraint re-emit the clause on dump. DU-002 slice 141.
-				idx.Deferrable = c.UniqueDeferrable
-				idx.InitiallyDeferred = c.UniqueInitiallyDeferred
-			}
-		}
-	}
-	// Create btree indexes for table-level UNIQUE (col1, col2) [INCLUDE (…)] constraints.
-	// e.g. `UNIQUE (a, b)` — M0097-0028.
-	for i, cols := range s.TableUniques {
-		var inclCols []string
-		if i < len(s.TableUniqueIncludes) {
-			inclCols = s.TableUniqueIncludes[i]
-		}
-		idxName := parser.ObjectName{Schema: s.Name.Schema, Name: o.autoIndexNameWithIncludes(tbl, cols, inclCols, "key")}
-		tableUniqueNND := i < len(s.TableUniqueNullsNotDistinct) && s.TableUniqueNullsNotDistinct[i]
-		if err := o.createBTreeIndex(s.Pos(), idxName, tbl, cols, nil, true, false, tableUniqueNND, nil, nil); err != nil {
-			return err
-		}
-		if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			idx.IsConstraint = true
-			idx.IncludeColumns = inclCols
-			// NULLS NOT DISTINCT (PG 15+) — record so pg_get_constraintdef
-			// re-emits `UNIQUE NULLS NOT DISTINCT (…)`. DU-002 slice 135.
-			if i < len(s.TableUniqueNullsNotDistinct) {
-				idx.NullsNotDistinct = s.TableUniqueNullsNotDistinct[i]
-			}
-			// DEFERRABLE [INITIALLY DEFERRED] — record so pg_get_constraintdef /
-			// pg_constraint re-emit the clause on dump. DU-002 slice 139.
-			if i < len(s.TableUniqueDeferrable) {
-				idx.Deferrable = s.TableUniqueDeferrable[i]
-			}
-			if i < len(s.TableUniqueInitiallyDeferred) {
-				idx.InitiallyDeferred = s.TableUniqueInitiallyDeferred[i]
-			}
-		}
-	}
-	// Create indexes for anonymous EXCLUDE USING constraints. M0097-0023.
-	for _, ec := range s.TableExclusions {
-		name := ec.Name
-		if name == "" {
-			name = o.autoIndexNameWithIncludes(tbl, ec.Columns, ec.IncludeColumns, "excl")
-		}
-		ec.Name = name
-		idxName := parser.ObjectName{Schema: s.Name.Schema, Name: name}
-		if ec.ExclusionOp == "=" && strings.ToLower(ec.Method) == "btree" {
-			// Rule-#2 sibling of execAlterTableAddExclude's identical branch
-			// (M0134-0005af): CREATE TABLE never has pre-existing rows, so
-			// checkDup is a behavioural no-op here, but the constraint shape
-			// is identical to the ALTER path and must not silently diverge —
-			// e.g. via a future LIKE/inheritance-copy that does carry rows.
-			if err := o.createBTreeIndex(s.Pos(), idxName, tbl, ec.Columns, nil, false, false, false, nil, nil, &btreeIndexProps{CheckDup: true, IsExclusion: true, ExclusionOp: "="}); err != nil {
-				return err
-			}
-			if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-				idx.IsExclusion = true
-				idx.ExclusionOp = "="
-				idx.IncludeColumns = ec.IncludeColumns
-				idx.IsConstraint = true
-				// DEFERRABLE [INITIALLY DEFERRED] rides the backing index so the
-				// deparse appends the clause and pg_constraint emits
-				// condeferrable/condeferred. Dump-fidelity only. DU-002 slice 143.
-				idx.Deferrable = ec.Deferrable
-				idx.InitiallyDeferred = ec.InitiallyDeferred
-				// Partial EXCLUDE WHERE predicate rides the backing index. DU-002 slice 310.
-				applyExclusionPredicate(idx, ec.ExclusionWhere)
-			}
-		} else {
-			if err := o.createExclusionIndexStub(s.Pos(), idxName, tbl, ec); err != nil {
-				return err
-			}
+	// PRIMARY KEY implies NOT NULL on all key columns (SQL standard).
+	for _, pkCol := range pkCols {
+		if col, ok := o.ctx.Catalog.LookupColumn(tbl, pkCol); ok {
+			col.NotNull = true
+			notNullHeapDirty = true
 		}
 	}
 	// Create btree indexes for LIKE INCLUDING INDEXES unique (non-PK) indexes.
@@ -5928,65 +5662,8 @@ afterExistsCheck:
 			continue // skip indexes with unsupported expression types
 		}
 	}
-	// Register CHECK constraints from columns and table-level. M0097-0014.
-	// CheckConstraints and NamedChecks are kept parallel (index i ↔ index i)
-	// via Table.AddCheck so the enforcement path can recover the constraint
-	// name for violation messages. Inline/table-level checks are anonymous in
-	// the current parser, so they get empty names (invisible to pg_constraint).
-	// Column-level CHECKs are auto-named using PostgreSQL's convention
-	// {tablename}_{colname}_check (mirrors how PG assigns names in DDL) UNLESS
-	// the user gave an explicit `CONSTRAINT <name> CHECK (...)`, in which case
-	// the given name is preserved verbatim (transformCheckConstraints,
-	// parse_utilcmd.c; ChooseConstraintName only auto-names when conname is
-	// NULL). M0097-0023, M0134-0002 slice S02.
-	for _, c := range s.Columns {
-		if c.CheckExpr != "" {
-			name := c.CheckConstraintName
-			if name == "" {
-				// PostgreSQL's ChooseConstraintName names a CHECK by the
-				// distinct columns the *expression* references, not the
-				// syntactic column it is attached to: exactly one distinct
-				// column -> "<table>_<col>_check", otherwise "<table>_check"
-				// (postgres/src/backend/catalog/heap.c:2546-2582). M0134-0005z.
-				name = o.autoCheckName(tbl, c.CheckExpr)
-			}
-			// c.CheckNotEnforced carries a column-level `CHECK (...) NOT
-			// ENFORCED` (PG18) so the dumped constraintdef re-emits the
-			// suffix and pg_constraint reports conenforced=false. DU-002
-			// slice 430. c.CheckNoInherit (a column-level `CHECK (...) NO
-			// INHERIT`) must reach NamedChecks too — previously hardcoded
-			// false here, which was unobservable before M0134-0005z (plain
-			// INHERITS never copied CHECK constraints at all) but became a
-			// live bug the moment sub-bug A started propagating checks:
-			// without this, ATACC1's inline `CHECK (TEST > 0) NO INHERIT`
-			// would incorrectly propagate to ATACC2. M0134-0005z.
-			tbl.AddCheckFull(name, c.CheckExpr, o.allocConstraintOID(name), false, c.CheckNoInherit, c.CheckNotEnforced)
-		}
-	}
-	// Table-level CHECK constraints written without an explicit CONSTRAINT name
-	// (`CREATE TABLE t (..., CHECK (a < b))`) are anonymous in the parser, but
-	// PostgreSQL still assigns each one a catalog-visible auto-name at DDL time
-	// (AddRelationNewConstraints): a CHECK that references exactly one column
-	// becomes "<table>_<col>_check", any other case becomes "<table>_check".
-	// Giving them name+OID here makes them surface in pg_constraint (contype='c')
-	// and therefore in pg_dump — previously they were stored with an empty name
-	// and OID 0, so the dumped CREATE TABLE silently dropped them. DU-002 slice 127.
-	for i, chk := range s.TableChecks {
-		autoName := o.autoCheckName(tbl, chk)
-		// TableCheckNoInherit/TableCheckNotEnforced are parallel to
-		// TableChecks; an anonymous `CHECK (...) NO INHERIT`/`NOT ENFORCED`
-		// must keep its flags so the dumped constraintdef re-emits the
-		// suffixes. DU-002 slices 128, 430.
-		noInherit := i < len(s.TableCheckNoInherit) && s.TableCheckNoInherit[i]
-		notEnforced := i < len(s.TableCheckNotEnforced) && s.TableCheckNotEnforced[i]
-		tbl.AddCheckFull(autoName, chk, o.allocConstraintOID(autoName), false, noInherit, notEnforced)
-	}
-	// Named table-level CHECK constraints from CONSTRAINT name CHECK (expr). M0097-0023.
-	// A named `CONSTRAINT c CHECK (...) NO INHERIT`/`NOT ENFORCED` must keep
-	// its per-constraint flags so the dumped constraintdef re-emits the
-	// suffixes. DU-002 slices 129, 430.
-	for _, nc := range s.TableNamedChecks {
-		tbl.AddCheckFull(nc.Name, nc.Expr, o.allocConstraintOID(nc.Name), false, nc.NoInherit, nc.NotEnforced)
+	if err := o.addTableChecks(s, tbl, inheritParents); err != nil {
+		return err
 	}
 	// Copy statistics from LIKE INCLUDING STATISTICS (or INCLUDING ALL) sources. M0097-0023.
 	if len(likeStatisticsSources) > 0 {
@@ -6014,41 +5691,12 @@ afterExistsCheck:
 	// surface through pg_constraint (the LEFT JOIN column-mapping crash that
 	// previously masked this was fixed in M0097-0023-loop34). M0097-0023.
 	for _, nc := range likeCheckConstraints {
-		tbl.AddCheck(nc.Name, nc.Expr, o.allocConstraintOID(nc.Name))
-	}
-	// Inherit named CHECK constraints from `CREATE TABLE child (...) INHERITS
-	// (parent...)` parents (non-NoInherit only), mirroring the identical block
-	// in execCreatePartitionChild. IsLocal=false, InhCount=1 (AddCheckInherited).
-	// Multiple INHERITS parents carrying the same constraint name are merged
-	// into a single child constraint (PG's MergeAttributes union-by-name),
-	// deduplicated the same way appendLikeChecks dedups LIKE-sourced checks.
-	// PG oracle: postgres/src/backend/commands/tablecmds.c:MergeAttributes.
-	// M0134-0005z.
-	if imInh, isImInh := o.ctx.Catalog.(*catalog.InMemory); isImInh {
-		for _, parent := range inheritParents {
-			for _, pnc := range parent.NamedChecks {
-				if pnc.Name == "" || pnc.NoInherit {
-					continue
-				}
-				already := false
-				for _, existing := range tbl.NamedChecks {
-					if strings.EqualFold(existing.Name, pnc.Name) {
-						already = true
-						break
-					}
-				}
-				if already {
-					continue
-				}
-				// CREATE-time inheritance derives validity PURELY from
-				// enforcement (MergeCheckConstraint, tablecmds.c:3167-3222:
-				// `newcon->is_enforced = is_enforced; newcon->skip_validation
-				// = !is_enforced;`) — never from the parent's own
-				// convalidated. A fresh empty child is trivially valid, so
-				// NotValid mirrors NotEnforced, NOT the parent's NotValid.
-				// M0134-0005ar.
-				tbl.AddCheckInherited(pnc.Name, pnc.Expr, imInh.AllocOID(), pnc.NotEnforced, pnc.NotEnforced)
-			}
+		if old := namedCheck(tbl, nc.Name); old == nil {
+			tbl.AddCheck(nc.Name, nc.Expr, o.allocConstraintOID(nc.Name))
+		} else if sameCheckExpr(old.Expr, nc.Expr) {
+			old.IsLocal = true
+		} else {
+			return constraintExists(tbl, nc.Name)
 		}
 	}
 	// PG18: register named NOT NULL constraints for every NOT-NULL column.
@@ -6077,24 +5725,6 @@ afterExistsCheck:
 		pkColSet := make(map[string]bool, len(pkCols))
 		for _, c := range pkCols {
 			pkColSet[strings.ToLower(c)] = true
-		}
-		// §18.2/18.3 E4: not-null constraints on partitioned tables cannot be
-		// NO INHERIT (parse_utilcmd.c:759 column-level, :1077 table-level).
-		// Checked before any name/NO-INHERIT merge conflict, matching PG's
-		// per-occurrence check order. M0134-0005k.
-		if s.PartitionBy != nil {
-			for _, oc := range s.Columns {
-				if oc.NotNullNoInherit {
-					return &ExecError{Code: "0A000", Pos: s.Pos(),
-						Message: "not-null constraints on partitioned tables cannot be NO INHERIT"}
-				}
-			}
-			for _, ni := range s.TableNotNullNoInherit {
-				if ni {
-					return &ExecError{Code: "0A000", Pos: s.Pos(),
-						Message: "not-null constraints on partitioned tables cannot be NO INHERIT"}
-				}
-			}
 		}
 		// A table-level `[CONSTRAINT name] NOT NULL col [NO INHERIT]` marks
 		// its column NOT NULL even when the column carries no inline NOT
@@ -6145,7 +5775,7 @@ afterExistsCheck:
 					entries = append(entries, nnEntry{s.TableNotNullNames[i], s.TableNotNullNoInherit[i]})
 				}
 			}
-			name := strings.ToLower(tbl.Name) + "_" + colKey + "_not_null"
+			name := o.autoNotNullName(tbl, col.Name)
 			childAutoName := name
 			var noInherit bool
 			isLocal := true
@@ -6482,11 +6112,17 @@ func (o *ddlOp) autoCheckName(tbl *catalog.Table, expr string) string {
 			}
 		}
 		if len(distinct) == 1 {
-			base = tbl.Name + "_" + distinct[0] + "_check"
+			name := distinct[0]
+			for _, col := range tbl.Columns {
+				if strings.EqualFold(col.Name, name) {
+					name = col.Name
+				}
+			}
+			base = tbl.Name + "_" + name + "_check"
 		}
 	}
 	name := base
-	for i := 1; checkNameTaken(tbl, name); i++ {
+	for i := 1; constraintNameTaken(o.ctx, tbl, name); i++ {
 		name = base + strconv.Itoa(i)
 	}
 	return name
@@ -6604,8 +6240,8 @@ var checkConstraintForbiddenSystemColumns = map[string]bool{
 	"cmax": true,
 }
 
-// validateCheckExprSystemColumns rejects a CHECK expression that references
-// any system column other than tableoid, mirroring PG's
+// validateCheckExprColumns rejects a CHECK expression that references a column
+// that the table does not have, or any system column other than tableoid, mirroring PG's
 // scanNSItemForColumn EXPR_KIND_CHECK_CONSTRAINT gate (SQLSTATE 42703,
 // parse_relation.c:707-713). exprSQL is goopg's already-reconstructed
 // (token-joined) CHECK body text — the parser does not thread source
@@ -6614,19 +6250,23 @@ var checkConstraintForbiddenSystemColumns = map[string]bool{
 // rather than an invented cursor position (M0134-0005aa report.md).
 // A malformed expression is left for the existing planner-time error path
 // to report, not this gate.
-func validateCheckExprSystemColumns(exprSQL string) error {
+func validateCheckExprColumns(exprSQL, table string, cols []catalog.Column) error {
 	parsed, err := parser.ParseExpr(exprSQL)
 	if err != nil {
 		return nil
 	}
-	var cols []string
-	collectCheckExprColumns(parsed, &cols)
-	for _, c := range cols {
+	var used []string
+	collectCheckExprColumns(parsed, &used)
+	for _, c := range used {
 		if checkConstraintForbiddenSystemColumns[c] {
 			return &ExecError{
 				Code:    "42703",
 				Message: fmt.Sprintf("system column %q reference in check constraint is invalid", c),
 			}
+		}
+		if !strings.EqualFold(c, table) && !strings.EqualFold(c, "tableoid") &&
+			!slices.ContainsFunc(cols, func(col catalog.Column) bool { return strings.EqualFold(col.Name, c) }) {
+			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" does not exist", c)}
 		}
 	}
 	return nil
@@ -6788,7 +6428,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if s.WithNoData {
 		planCat = optimizer.WithSchemaOnly(planCat)
 	}
-	plan := func() (optimizer.Node, error) { return optimizer.Plan(s.SelectSource, planCat) }
+	plan := func() (optimizer.Node, error) { return planInStatement(o.ctx, s.SelectSource, planCat) }
 	var selectNode optimizer.Node
 	var err error
 	if s.WithNoData {
@@ -6957,10 +6597,12 @@ func ctasError(err error, code string, pos int) error {
 
 func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	poc := s.PartitionOf
-	// Detect duplicate column names in the PARTITION OF column override list.
-	if poc.DuplicateColumn != "" {
-		return &ExecError{Code: "42701", Pos: s.Pos(),
-			Message: fmt.Sprintf("column %q specified more than once", poc.DuplicateColumn)}
+	for i, def := range poc.ColumnOptions {
+		for _, old := range poc.ColumnOptions[:i] {
+			if old.Name == def.Name {
+				return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", def.Name)}
+			}
+		}
 	}
 	// Look up the parent partitioned table.
 	parent, ok := o.lookupTableWithSearch(poc.Parent)
@@ -7022,6 +6664,20 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	for i := range cols {
 		cols[i] = sharedSerialColumn(o.ctx, parent, cols[i])
 		cols[i].Inherited = true
+	}
+	if err := o.applyPartitionOptions(s, cols); err != nil {
+		return err
+	}
+	for _, c := range s.Constraints {
+		if c.Check != nil {
+			if err := validateCheckExprColumns(c.Check.Expr, s.Name.Name, cols); err != nil {
+				return err
+			}
+		}
+	}
+	keys, err := newTableKeys(s, cols)
+	if err != nil {
+		return err
 	}
 	// Validate sub-partition key (e.g. PARTITION BY RANGE (c)) against inherited cols.
 	if s.PartitionBy != nil {
@@ -7114,36 +6770,6 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		im.RegisterPartitionChild(parent.OID, tbl.OID)
 	}
 
-	// Propagate NOT NULL and DEFAULT overrides from the PARTITION OF column list
-	// BEFORE syncTableToCatalogHeap so that pg_attribute.attnotnull is correct.
-	for _, colName := range poc.NotNullColumns {
-		for i := range tbl.Columns {
-			if strings.EqualFold(tbl.Columns[i].Name, colName) {
-				tbl.Columns[i].NotNull = true
-				break
-			}
-		}
-	}
-	for _, cd := range poc.ColDefaults {
-		for i := range tbl.Columns {
-			if strings.EqualFold(tbl.Columns[i].Name, cd.ColName) {
-				tbl.Columns[i].DefaultExpr = typedDefault(tbl.Columns[i].Type, cd.Expr)
-				break
-			}
-		}
-	}
-	// Apply GENERATED ALWAYS AS expression overrides from the PARTITION OF column
-	// list (e.g. `d WITH OPTIONS GENERATED ALWAYS AS (a + b + 1000) STORED`).
-	// M0100-0010.
-	for _, cg := range poc.ColGeneratedExprs {
-		for i := range tbl.Columns {
-			if strings.EqualFold(tbl.Columns[i].Name, cg.ColName) {
-				tbl.Columns[i].GeneratedExpr = cg.Expr
-				tbl.Columns[i].GeneratedAlways = true
-				break
-			}
-		}
-	}
 	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
 		return err
 	}
@@ -7151,6 +6777,13 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
+	}
+	// Before the catalog rows, which have the constraints in them.
+	if err := o.addTableChecks(s, tbl, []*catalog.Table{parent}); err != nil {
+		return err
+	}
+	if err := o.addPartitionNotNulls(s, tbl, parent, primaryKeyColumns(keys)); err != nil {
+		return err
 	}
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
@@ -7172,114 +6805,6 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 			return err
 		}
 	}
-	// Create btree indexes for UNIQUE column constraints declared directly on
-	// this partition: `CREATE TABLE child PARTITION OF parent (b UNIQUE) FOR VALUES …`.
-	// M0097-0028.
-	for _, colName := range poc.UniqueColumns {
-		childIdxName := parser.ObjectName{Schema: s.Name.Schema, Name: tbl.Name + "_" + colName + "_key"}
-		if err := o.createBTreeIndex(s.Pos(), childIdxName, tbl, []string{colName}, nil, true, false, false, nil, nil); err != nil {
-			return err
-		}
-		// M0143-0003f: mark constraint-backed like every sibling UNIQUE path
-		// (inline column, table-level, named, PK auto-index) — the
-		// tableHasUniqueConstraintIndex resync trigger a few hundred lines
-		// below (M0143-0003c) picks this up automatically once set.
-		if childIdx, ok := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			childIdx.IsConstraint = true
-		}
-	}
-	// Inherit named CHECK constraints from parent (non-NoInherit only). M0097-0023.
-	im2, isIM2 := o.ctx.Catalog.(*catalog.InMemory)
-	for _, pnc := range parent.NamedChecks {
-		if pnc.Name == "" || pnc.OID == 0 || pnc.NoInherit {
-			continue
-		}
-		var oid uint32
-		if isIM2 {
-			oid = im2.AllocOID()
-		}
-		// Same CREATE-time rule as the execCreateTable INHERITS loop above
-		// (operators_ddl.go:~4030) — MergeCheckConstraint derives validity
-		// purely from enforcement, never from the parent's own convalidated.
-		// M0134-0005ar.
-		tbl.AddCheckInherited(pnc.Name, pnc.Expr, oid, pnc.NotEnforced, pnc.NotEnforced)
-	}
-	// Apply CHECK constraints declared explicitly in the PARTITION OF column list
-	// (e.g. CONSTRAINT check_b CHECK (b > 0)). If the same name was already
-	// inherited from the parent, emit NOTICE "merging" and keep the inherited
-	// version. Otherwise add as a locally-defined constraint. M0097-0023.
-	for _, pcc := range poc.CheckConstraints {
-		if pcc.Name == "" {
-			pcc.Name = o.autoCheckName(tbl, pcc.Expr)
-		}
-		// Check if already inherited from parent.
-		alreadyInherited := false
-		for _, existing := range tbl.NamedChecks {
-			if strings.EqualFold(existing.Name, pcc.Name) {
-				alreadyInherited = true
-				break
-			}
-		}
-		if alreadyInherited {
-			o.ctx.AddNotice(fmt.Sprintf("merging constraint %q with inherited definition", pcc.Name))
-			continue
-		}
-		var oid uint32
-		if isIM2 {
-			oid = im2.AllocOID()
-		}
-		tbl.AddCheck(pcc.Name, pcc.Expr, oid)
-	}
-	// Register named NOT NULL constraints for every NOT NULL column on the
-	// partition child, matching real PG's per-column pg_constraint contype='n'
-	// row (verified against live PG 18.3): a column that is NOT NULL purely
-	// because the parent enforces it (not re-declared in this partition's own
-	// column list) reuses the PARENT's constraint name with
-	// conislocal='f'/coninhcount=1 — pg_dump's ispartition-gated print_notnull
-	// always prints it inline (`CONSTRAINT <parent's name> NOT NULL`) despite
-	// conislocal='f', since partitions print every column regardless of
-	// locality. A column explicitly re-declared NOT NULL in the PARTITION OF
-	// column-constraint list (poc.NotNullColumns) instead gets its OWN
-	// <child>_<col>_not_null name with conislocal='t', and coninhcount is 1
-	// only if the parent ALSO enforces it there (0 if the parent column is
-	// nullable). M0110-0001 (DU-002 partition-child NOT NULL locality).
-	if isIM2 {
-		explicitNotNull := make(map[string]bool, len(poc.NotNullColumns))
-		for _, colName := range poc.NotNullColumns {
-			explicitNotNull[strings.ToLower(colName)] = true
-		}
-		for _, col := range tbl.Columns {
-			if !col.NotNull {
-				continue
-			}
-			colKey := strings.ToLower(col.Name)
-			var parentNC *catalog.NamedNotNullConstraint
-			for i := range parent.NotNullConstraints {
-				if strings.EqualFold(parent.NotNullConstraints[i].ColName, col.Name) {
-					parentNC = &parent.NotNullConstraints[i]
-					break
-				}
-			}
-			if explicitNotNull[colKey] {
-				inhCount := 0
-				if parentNC != nil {
-					inhCount = 1
-				}
-				constraintName := strings.ToLower(tbl.Name) + "_" + colKey + "_not_null"
-				tbl.AddNotNull(constraintName, col.Name, im2.AllocOID(), false, false, true, inhCount)
-				continue
-			}
-			if parentNC != nil {
-				// A freshly created (empty) partition always cooks
-				// convalidated=true regardless of the parent's own
-				// validation state — PG validates a not-null constraint
-				// against the table it's being added to, and an empty
-				// table has no rows to violate it (heap.c:2385
-				// AddRelationNewConstraints). M0134-0005p sub-slice B.
-				tbl.AddNotNull(parentNC.Name, col.Name, im2.AllocOID(), parentNC.NoInherit, false, false, 1)
-			}
-		}
-	}
 	// Register ON COMMIT {DELETE ROWS|DROP} for the commit-time pass. The
 	// partition-child parser arm captures the clause, and the child carries its
 	// own ON COMMIT action (PG registers each DefineRelation independently —
@@ -7290,17 +6815,6 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 			sess.RegisterOnCommitAction(tbl.OID, s.OnCommit)
 		}
 	}
-	// M0143-0003b/0003d: the CHECK-inheritance/PARTITION-OF-column-list blocks
-	// above (parent-inherited + explicit poc.CheckConstraints) mutate
-	// tbl.NamedChecks, and the named-NOT-NULL block just above mutates
-	// tbl.NotNullConstraints via AddNotNull — both AFTER the single
-	// syncTableToCatalogHeap call near the top of this function, the identical
-	// trap CREATE TABLE's own comment documents a few hundred lines up (there
-	// tracked by notNullHeapDirty; this function has no such per-mutation flag,
-	// so the length checks stand in for it). Re-sync only when the child
-	// actually carries a check or a named NOT NULL constraint, so the common
-	// plain-partition case pays nothing extra.
-	//
 	// M0143-0003c: the parent-PK/UNIQUE-index clone loop above also runs
 	// before this same early sync and can produce a constraint-backed UNIQUE
 	// index (IsConstraint forwarded from the parent's own index), so
@@ -7309,8 +6823,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// M0143-0003e: an EXCLUDE constraint cloned from the parent (IsExclusion
 	// forwarded the same way) is the identical story, so
 	// tableHasExclusionConstraintIndex joins the trigger too.
-	if (len(tbl.NamedChecks) > 0 || len(tbl.NotNullConstraints) > 0 ||
-		tableHasUniqueConstraintIndex(o.ctx, tbl, tableCatalogHeapDBOid(o.ctx)) ||
+	if (tableHasUniqueConstraintIndex(o.ctx, tbl, tableCatalogHeapDBOid(o.ctx)) ||
 		tableHasExclusionConstraintIndex(o.ctx, tbl, tableCatalogHeapDBOid(o.ctx))) &&
 		catalogHeapSyncAvailable(o.ctx) {
 		if err := o.ctx.MaterializeWriterXID(); err == nil {
@@ -7323,7 +6836,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 			return fmt.Errorf("DDL catalog sync: %w", syncErr)
 		}
 	}
-	return nil
+	return o.addPartitionKeys(s, tbl, keys)
 }
 
 // validatePartitionChild checks that the partition child definition is valid.
@@ -9449,7 +8962,10 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// For partial indexes, resolve the WHERE predicate so bulk build can filter rows.
 	var resolvedPred optimizer.Expr
 	if s.HasPredicate && s.Predicate != nil {
-		resolvedPred, _ = optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), s.Predicate, tbl)
+		var err error
+		if resolvedPred, err = o.indexPredicate(tbl, s.Predicate); err != nil {
+			return err
+		}
 	}
 	// Const-fold a partial-index predicate that references no table columns,
 	// mirroring PostgreSQL's eval_const_expressions over the index predicate in
@@ -10895,11 +10411,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// <table>_<firstcol>_fkey auto-name. DU-002 slice 51.
 			fkName := act.ConstraintName
 			if fkName == "" {
-				firstCol := ""
-				if len(act.Columns) > 0 {
-					firstCol = act.Columns[0]
-				}
-				fkName = tbl.Name + "_" + firstCol + "_fkey"
+				fkName = o.autoForeignKeyName(tbl, act.Columns)
 			}
 			fk := catalog.ForeignKey{
 				Name:            fkName,
@@ -11124,7 +10636,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if act.CheckExpr != "" {
 				// System-column gate — see the CREATE TABLE sibling above
 				// (execCreateTable). M0134-0005aa.
-				if err := validateCheckExprSystemColumns(act.CheckExpr); err != nil {
+				if err := validateCheckExprColumns(act.CheckExpr, tbl.Name, tbl.Columns); err != nil {
 					return err
 				}
 				checkExpr, err := bindCheckOperators(o.ctx, act.CheckExpr, tbl.Columns)
@@ -11161,6 +10673,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				conName := act.ConstraintName
 				if conName == "" {
 					conName = o.autoCheckName(tbl, act.CheckExpr)
+				} else if o.fkConstraintNameInUse(tbl, conName) {
+					return constraintExists(tbl, conName)
 				}
 				// Scan existing rows when the constraint is validating
 				// (not NOT VALID / not NOT ENFORCED). PG queues the constraint
@@ -13349,7 +12863,9 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 	}
 	name := act.ConstraintName
 	if name == "" {
-		name = tbl.Name + "_pkey"
+		name = o.autoIndexNameWithIncludes(tbl, nil, nil, "pkey")
+	} else if o.fkConstraintNameInUse(tbl, name) && !o.indexExists(tbl, name) {
+		return constraintExists(tbl, name)
 	}
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	// OptConsTableSpace: USING INDEX TABLESPACE name. M0095-0004i7.
@@ -13359,7 +12875,8 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 	}
 	// Stamped through btreeIndexProps so the CREATE INDEX WAL record carries
 	// it (a post-build assignment reverts to 0 across a restart).
-	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, true, false, nil, nil, &btreeIndexProps{Tablespace: consTSOID}); err != nil {
+	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, true, false, nil, nil, &btreeIndexProps{Tablespace: consTSOID,
+		IsConstraint: true, IncludeColumns: act.IncludeColumns, Deferrable: act.Deferrable, InitiallyDeferred: act.InitiallyDeferred}); err != nil {
 		return err
 	}
 	// M0134-0002 C3 slice 2: PG's ATRewriteTable verify scan
@@ -13981,6 +13498,8 @@ func (o *ddlOp) execAlterTableAddUnique(tbl *catalog.Table, act parser.AlterTabl
 	name := act.ConstraintName
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, act.Columns, act.IncludeColumns, "key")
+	} else if o.fkConstraintNameInUse(tbl, name) && !o.indexExists(tbl, name) {
+		return constraintExists(tbl, name)
 	}
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	// OptConsTableSpace: USING INDEX TABLESPACE name. M0095-0004i7.
@@ -13989,7 +13508,8 @@ func (o *ddlOp) execAlterTableAddUnique(tbl *catalog.Table, act parser.AlterTabl
 		return tsErr
 	}
 	// Stamped before the build for restart durability, as in ADD PRIMARY KEY.
-	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, false, act.NullsNotDistinct, nil, nil, &btreeIndexProps{Tablespace: consTSOID}); err != nil {
+	if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, true, false, act.NullsNotDistinct, nil, nil, &btreeIndexProps{Tablespace: consTSOID,
+		IsConstraint: true, IncludeColumns: act.IncludeColumns, Deferrable: act.Deferrable, InitiallyDeferred: act.InitiallyDeferred}); err != nil {
 		return err
 	}
 	if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
@@ -14021,6 +13541,8 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 	name := act.ConstraintName
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, act.Columns, act.IncludeColumns, "excl")
+	} else if o.fkConstraintNameInUse(tbl, name) && !o.indexExists(tbl, name) {
+		return constraintExists(tbl, name)
 	}
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	method := act.ExclusionMethod
@@ -14029,23 +13551,22 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 	}
 	if act.ExclusionOp == "=" && strings.ToLower(method) == "btree" {
 		// btree equality exclusion ≈ unique constraint: build a real
-		// btree so checkExclusionConstraintsForInsert can probe it.
+		// btree so checkExclusionConstraint can probe it.
 		// unique stays false (idx.Unique must not be set — this is not a
 		// unique constraint), but checkDup=true so the build validates
 		// pre-existing rows for conflicts exactly like PG's
 		// check_exclusion_or_unique_constraint does at build time
 		// (execIndexing.c:893-918, newIndex branch). M0134-0005af.
-		if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, false, false, false, nil, nil, &btreeIndexProps{CheckDup: true, IsExclusion: true, ExclusionOp: "="}); err != nil {
+		props, err := o.exclusionProps(tbl, act.ExclusionWhere)
+		if err != nil {
+			return err
+		}
+		props.IncludeColumns, props.Deferrable, props.InitiallyDeferred = act.IncludeColumns, act.Deferrable, act.InitiallyDeferred
+		if err := o.createBTreeIndex(act.Pos(), idxName, tbl, act.Columns, nil, false, false, false, nil, nil, props); err != nil {
 			return err
 		}
 		if idx, ok := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			idx.IsExclusion = true
-			idx.ExclusionOp = "="
-			idx.IncludeColumns = act.IncludeColumns
-			idx.IsConstraint = true
-			idx.Deferrable = act.Deferrable
-			idx.InitiallyDeferred = act.InitiallyDeferred
-			applyExclusionPredicate(idx, act.ExclusionWhere)
+			idx.Predicate = act.ExclusionWhere
 			// M0143-0003e: a durable pg_constraint row so IsExclusion (and
 			// ExclusionOp/Deferrable/InitiallyDeferred) survive a restart —
 			// see execAlterTableAddUnique's identical call.
@@ -15412,18 +14933,29 @@ func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog
 		})
 }
 
-// applyExclusionPredicate stores a partial-EXCLUDE `WHERE (pred)` on the backing
-// index so pg_get_constraintdef / pg_dump re-emit ` WHERE (pred)` (mirroring
-// pg_get_indexdef_worker, ruleutils.c:1564) and the restored constraint stays
-// partial. Dump-fidelity only — goopg does not yet filter exclusion enforcement
-// by the predicate (exclusion semantics are minimal in v0). DU-002 slice 310.
-func applyExclusionPredicate(idx *catalog.Index, pred parser.Expr) {
-	if idx == nil || pred == nil {
-		return
+// indexPredicate resolves the WHERE clause of an index or EXCLUDE constraint.
+func (o *ddlOp) indexPredicate(tbl *catalog.Table, where parser.Expr) (optimizer.Expr, error) {
+	if where == nil {
+		return nil, nil
 	}
-	idx.HasPredicate = true
-	idx.Predicate = pred
-	idx.PredicateString = defaultExprToSQL(pred)
+	pred, err := optimizer.ResolveExprOver(where, o.ctx.Catalog, "WHERE", []*catalog.Table{tbl}, []string{""})
+	if pe, ok := err.(*optimizer.PlanError); ok {
+		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+	}
+	return pred, err
+}
+
+// exclusionProps are the properties of the index of a btree EXCLUDE constraint.
+func (o *ddlOp) exclusionProps(tbl *catalog.Table, where parser.Expr) (*btreeIndexProps, error) {
+	pred, err := o.indexPredicate(tbl, where)
+	if err != nil {
+		return nil, err
+	}
+	props := &btreeIndexProps{CheckDup: true, IsExclusion: true, ExclusionOp: "=", IsConstraint: true}
+	if where != nil {
+		props.Predicate, props.HasPredicate, props.PredicateString = pred, true, defaultExprToSQL(where)
+	}
+	return props, nil
 }
 
 // createExclusionIndexStub registers an EXCLUDE USING constraint in the catalog
@@ -15476,7 +15008,9 @@ func (o *ddlOp) createExclusionIndexStub(pos int, idxName parser.ObjectName, tbl
 	idx.InitiallyDeferred = ec.InitiallyDeferred
 	// Partial EXCLUDE WHERE predicate rides the stub index so pg_get_constraintdef
 	// re-emits ` WHERE (pred)` on dump (no enforcement in v0). DU-002 slice 310.
-	applyExclusionPredicate(idx, ec.ExclusionWhere)
+	if ec.ExclusionWhere != nil {
+		idx.HasPredicate, idx.Predicate, idx.PredicateString = true, ec.ExclusionWhere, defaultExprToSQL(ec.ExclusionWhere)
+	}
 	if sess, ok2 := o.ctx.Session.(*BasicSession); ok2 {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: idxName, RelOID: idx.OID, IsIndex: true,
 			StorageScheduled: createdRelationStorage(o.ctx, o.ctx.Catalog.IndexRelFileNode(idx), false)})
@@ -17308,7 +16842,7 @@ func (o *ddlOp) autoIndexName(tbl *catalog.Table, columns []string, suffix strin
 func (o *ddlOp) autoIndexNameWithIncludes(tbl *catalog.Table, keyColumns, includeColumns []string, suffix string) string {
 	allCols := append(keyColumns, includeColumns...)
 	deduped := pgDeduplicateColNames(allCols)
-	base := tbl.Name + "_" + strings.Join(deduped, "_") + "_" + suffix
+	base := strings.Join(append(append([]string{tbl.Name}, deduped...), suffix), "_")
 	candidate := base
 	for i := 1; ; i++ {
 		if _, exists := o.ctx.Catalog.LookupIndex(catalog.ExplicitName(tbl.Schema, candidate), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); !exists {
@@ -20747,7 +20281,7 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	// (catalog.go's PGConstraintRowsForDBOid: `!idx.IsConstraint &&
 	// !idx.IsExclusion`). Before this, catalog.Index.IsExclusion was the ONLY
 	// signal and nothing reloaded it, so every EXCLUDE constraint silently
-	// stopped being ENFORCED (checkExclusionConstraintsForInsert gates on
+	// stopped being ENFORCED (checkExclusionConstraint gates on
 	// idx.IsExclusion) after a restart, not merely lost from pg_dump.
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, heapDBOid) {
 		if idx == nil || !idx.IsExclusion || idx.Name == "" || idx.OID == 0 {
@@ -22283,7 +21817,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		// evaluation errors (e.g. division by zero) — the query will never execute.
 		selectPlan, err = optimizer.PlanSchemaOnly(s.Query, o.planCatalog())
 	} else {
-		selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(s.Query, o.planCatalog()) })
+		selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return planInStatement(o.ctx, s.Query, o.planCatalog()) })
 	}
 	if err != nil {
 		return planErrorAsExec(err)
@@ -22434,7 +21968,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	var selectPlan optimizer.Node
 	if !s.WithNoData {
 		var err error
-		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(tbl.View, planCat) }); err != nil {
+		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return planInStatement(o.ctx, tbl.View, planCat) }); err != nil {
 			return planErrorAsExec(err)
 		}
 	}
@@ -26688,11 +26222,7 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 
 	var famOID uint32
 	if s.FamilyName != "" {
-		famSchema := s.FamilySchema
-		if famSchema == "" {
-			famSchema = "public"
-		}
-		fam, found := im.LookupUserOperatorFamily(famSchema, s.FamilyName, methodOID, dbOid)
+		fam, found := im.LookupOperatorFamily(s.FamilySchema, s.FamilyName, methodOID, dbOid)
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.FamilyName, s.Method)}
@@ -26764,14 +26294,14 @@ func (o *ddlOp) execAlterOpFamilyAdd(s *parser.AlterOpFamilyAddStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	fam, found := im.LookupUserOperatorFamily(schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
+	}
+	schema := s.Schema
+	if schema == "" || schema == "pg_catalog" {
+		schema = "public"
 	}
 	return o.registerOpClassMembers(im, s.Members, schema, fam.OID, 0, methodOID, s.Method, s.Pos(), true, fam.Name)
 }
@@ -26798,31 +26328,33 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	fam, found := im.LookupUserOperatorFamily(schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
 	}
 	for _, m := range s.Members {
-		leftOID := catalog.TypeNameToOID(m.LeftType)
-		rightOID := catalog.TypeNameToOID(m.RightType)
+		leftOID := operandTypeOID(o.ctx, m.LeftType)
+		rightOID := operandTypeOID(o.ctx, m.RightType)
 		if m.IsFunction {
-			if !im.RemoveAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+			if !im.RemoveAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+				if catalog.BuiltinAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+					return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "removing a built-in member of an operator family is not supported"}
+				}
 				return &ExecError{Code: "42704", Pos: s.Pos(),
-					Message: fmt.Sprintf("function %d(%s,%s) does not exist in operator family %q", m.Number, m.LeftType, m.RightType, fam.Name)}
+					Message: fmt.Sprintf("function %s does not exist in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), fam.Name)}
 			}
 			// B2.2 slice 5: stamp xmax on the member's pg_amproc heap row
 			// (kind 91 retired).
 			deleteAmMemberRow(o.ctx, pgAmprocRelOID, fam.OID, leftOID, rightOID, int16(m.Number))
 			continue
 		}
-		if !im.RemoveAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+		if !im.RemoveAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+			if catalog.BuiltinAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+				return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "removing a built-in member of an operator family is not supported"}
+			}
 			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("operator %d(%s,%s) does not exist in operator family %q", m.Number, m.LeftType, m.RightType, fam.Name)}
+				Message: fmt.Sprintf("operator %s does not exist in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), fam.Name)}
 		}
 		// B2.2 slice 5: stamp xmax on the member's pg_amop heap row (kind
 		// 89 retired).
@@ -26857,26 +26389,31 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 // rejected instead of silently re-registered. DU-002 (M0119-0004),
 // ALTER OPERATOR FAMILY ADD slice.
 func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.OpClassMember, schema string, famOID, classOID, methodOID uint32, methodName string, pos int, isAdd bool, familyDisplayName string) error {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	for _, m := range members {
 		opSchema := m.Schema
 		if opSchema == "" {
 			opSchema = schema
 		}
 		if m.IsFunction {
-			procOID, leftOID, rightOID, ok := resolveOpClassFunction(im, routineRegistry(o.ctx), opSchema, m)
+			procOID, leftOID, rightOID, ok := resolveOpClassFunction(o.ctx, methodOID, opSchema, m)
 			if !ok {
 				continue
 			}
 			if isAdd {
+				if catalog.BuiltinAmProcMember(famOID, leftOID, rightOID, uint32(m.Number)) {
+					return &ExecError{Code: "42710", Pos: pos,
+						Message: fmt.Sprintf("function %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
+				}
 				for _, existing := range im.ListAmProcMembers() {
-					if existing.FamilyOID == famOID && existing.ProcNum == uint32(m.Number) &&
+					if existing.FamilyOID == famOID && existing.DBOid == dbOid && existing.ProcNum == uint32(m.Number) &&
 						existing.LeftType == leftOID && existing.RightType == rightOID {
 						return &ExecError{Code: "42710", Pos: pos,
-							Message: fmt.Sprintf("function %d(%s,%s) already exists in operator family %q", m.Number, m.LeftType, m.RightType, familyDisplayName)}
+							Message: fmt.Sprintf("function %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
 					}
 				}
 			}
-			pm := im.RegisterAmProcMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), procOID, methodOID)
+			pm := im.RegisterAmProcMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), procOID, methodOID, dbOid)
 			// B2.2 slice 5: the member journals as a real pg_amproc heap row
 			// + its 2655 entry (kind 90 retired) — covers both a CREATE
 			// OPERATOR CLASS ... AS list FUNCTION entry and an ALTER
@@ -26890,32 +26427,27 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			return &ExecError{Code: "42601", Pos: pos,
 				Message: "operator argument types must be specified in ALTER OPERATOR FAMILY"}
 		}
-		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, classOID, o.ctx.CurrentDatabaseOid)
+		operOID, leftOID, rightOID, ok := resolveOpClassOperator(o.ctx, im, opSchema, m, classOID)
 		if !ok {
 			continue
 		}
 		if isAdd {
+			if catalog.BuiltinAmOpMember(famOID, leftOID, rightOID, uint32(m.Number)) {
+				return &ExecError{Code: "42710", Pos: pos,
+					Message: fmt.Sprintf("operator %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
+			}
 			for _, existing := range im.ListAmOpMembers() {
-				if existing.FamilyOID == famOID && existing.Strategy == uint32(m.Number) &&
+				if existing.FamilyOID == famOID && existing.DBOid == dbOid && existing.Strategy == uint32(m.Number) &&
 					existing.LeftType == leftOID && existing.RightType == rightOID {
 					return &ExecError{Code: "42710", Pos: pos,
-						Message: fmt.Sprintf("operator %d(%s,%s) already exists in operator family %q", m.Number, m.LeftType, m.RightType, familyDisplayName)}
+						Message: fmt.Sprintf("operator %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
 				}
 			}
 		}
 		var sortFamilyOID uint32
 		if m.SortFamilyName != "" {
-			sortFamSchema := m.SortFamilySchema
-			if sortFamSchema == "" {
-				// Mirrors execCreateOpClass's own FAMILY-clause default —
-				// goopg has no per-session search_path resolution for these
-				// compat registries, only an explicit-schema-or-public
-				// fallback (same simplification as the class's own FAMILY
-				// clause a few lines up in execCreateOpClass).
-				sortFamSchema = "public"
-			}
 			btreeOID := catalog.AccessMethodOIDByName("btree")
-			fam, found := im.LookupUserOperatorFamily(sortFamSchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			fam, found := im.LookupOperatorFamily(m.SortFamilySchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !found {
 				return &ExecError{Code: "42704", Pos: pos,
 					Message: fmt.Sprintf("operator family %q does not exist for access method \"btree\"", m.SortFamilyName)}
@@ -26933,7 +26465,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			}
 			sortFamilyOID = fam.OID
 		}
-		opm := im.RegisterAmOpMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID)
+		opm := im.RegisterAmOpMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID, dbOid)
 		// DU-002 restart-persistence follow-up (M0119-0004/M0110-0001,
 		// closing the loop #65/#66 ledger row's "still open" item (1)):
 		// covers both a CREATE OPERATOR CLASS ... AS list OPERATOR entry
@@ -26951,18 +26483,20 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 // the lefttype/righttype OIDs to record (the entry's own explicit operand
 // types when given, else the resolved operator's own oprleft/oprright —
 // mirroring assignOperTypes, opclasscmds.c). DU-002 (M0119-0004) slice 411.
-func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, classOID, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+func resolveOpClassOperator(ctx *Context, im *catalog.InMemory, schema string, m parser.OpClassMember, classOID uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+	dbOid := ctx.CurrentDatabaseOid
 	if m.LeftType != "" {
+		left, right := operandTypeOID(ctx, m.LeftType), operandTypeOID(ctx, m.RightType)
 		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
-			return op.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
+			return op.OID, left, right, true
 		}
 		// Not a user-defined operator — try the small hand-curated builtin
 		// set (goopg has no full builtin-operator catalog — see the
 		// ledger). M0119-0004 (DU-002) slice 413.
 		if bop, found := catalog.LookupBuiltinOperator(m.Name, m.LeftType, m.RightType); found {
-			return bop.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
+			return bop.OID, left, right, true
 		}
-		return builtinOpClassOperator(m.Name, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType))
+		return builtinOpClassOperator(m.Name, left, right)
 	}
 	// "Default to binary op on input datatype" (DefineOpClass).
 	for _, c := range im.ListUserOperatorClasses() {
@@ -26995,53 +26529,54 @@ func builtinOpClassOperator(name string, left, right uint32) (operOID, leftOID, 
 	return 0, 0, 0, false
 }
 
-// resolveOpClassFunction resolves a FUNCTION entry to its function OID plus
-// the lefttype/righttype OIDs to record (the entry's own explicit arg types
-// when given, else the resolved function's own first argument type —
-// mirroring assignProcTypes, opclasscmds.c). User routines are tried first,
-// then the hand-curated builtin set; an unqualified name searches every
-// schema (Routines.LookupByName's own behavior for name.Schema == "").
-// Ambiguous unqualified matches deterministically pick the lowest-OID
-// routine, mirroring resolveOpClassOperator/LookupUserOperatorByName. DU-002
-// (M0119-0004) slice 411.
-func resolveOpClassFunction(im *catalog.InMemory, rs *catalog.Routines, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
-	candidates := rs.LookupByName(parser.ObjectName{Schema: schema, Name: m.Name})
+// resolveOpClassFunction finds the function of a FUNCTION entry and the types it
+// is recorded for: those of the entry, else what assignProcTypes takes, which are
+// the arguments of a btree comparison function and otherwise the first argument.
+// User routines are tried first, then the hand-curated built-in set. An entry
+// without argument types takes the oldest function of that name.
+func resolveOpClassFunction(ctx *Context, methodOID uint32, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
+	candidates := routineRegistry(ctx).LookupByName(parser.ObjectName{Schema: schema, Name: m.Name}, ctx.CurrentDatabaseOid)
 	var chosen *catalog.Routine
-	if m.LeftType != "" {
-		for _, r := range candidates {
-			if len(r.ArgTypes) > 0 && strings.EqualFold(r.ArgTypes[0].Name, m.LeftType) {
-				chosen = r
-				break
-			}
+	for _, r := range candidates {
+		if m.ArgTypes != nil && !slices.EqualFunc(r.ArgTypes, m.ArgTypes, func(t catalog.Type, name string) bool {
+			return operandTypeOID(ctx, t.Name) == operandTypeOID(ctx, name)
+		}) {
+			continue
 		}
-	} else {
-		for _, r := range candidates {
-			if chosen == nil || r.OID < chosen.OID {
-				chosen = r
-			}
+		if chosen == nil || r.OID < chosen.OID {
+			chosen = r
 		}
 	}
+	var args []string
 	if chosen != nil {
-		leftT, rightT := m.LeftType, m.RightType
-		if leftT == "" && len(chosen.ArgTypes) > 0 {
-			leftT = chosen.ArgTypes[0].Name
+		procOID = chosen.OID
+		for _, t := range chosen.ArgTypes {
+			args = append(args, t.Name)
 		}
-		if rightT == "" && len(chosen.ArgTypes) > 0 {
-			rightT = chosen.ArgTypes[0].Name
-		}
-		return chosen.OID, catalog.TypeNameToOID(leftT), catalog.TypeNameToOID(rightT), true
+	} else if bp, found := catalog.LookupBuiltinProc(m.Name); found {
+		procOID, args = bp.OID, bp.ArgTypes
+	} else {
+		return 0, 0, 0, false
 	}
-	if bp, found := catalog.LookupBuiltinProc(m.Name); found {
-		leftT, rightT := m.LeftType, m.RightType
-		if leftT == "" && len(bp.ArgTypes) > 0 {
-			leftT = bp.ArgTypes[0]
-		}
-		if rightT == "" && len(bp.ArgTypes) > 0 {
-			rightT = bp.ArgTypes[0]
-		}
-		return bp.OID, catalog.TypeNameToOID(leftT), catalog.TypeNameToOID(rightT), true
+	left, right := m.LeftType, m.RightType
+	if left != "" && right == "" {
+		right = left // processTypesSpec
 	}
-	return 0, 0, 0, false
+	if left == "" && len(args) > 0 {
+		left, right = args[0], args[0]
+		if methodOID == catalog.AccessMethodOIDByName("btree") && m.Number == 1 && len(args) > 1 {
+			right = args[1]
+		}
+	}
+	return procOID, operandTypeOID(ctx, left), operandTypeOID(ctx, right), true
+}
+
+// opFamilyMember is a member of an operator family in a message.
+func opFamilyMember(ctx *Context, number int, left, right uint32) string {
+	typ := func(oid uint32) string {
+		return RegtypeName(ctx.Catalog, oid, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
+	}
+	return fmt.Sprintf("%d(%s,%s)", number, typ(left), typ(right))
 }
 
 // knownBuiltinAggFinalFuncs is the set of PostgreSQL built-in function names

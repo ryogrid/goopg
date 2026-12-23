@@ -13,10 +13,8 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT x.id FROM t1 x WHERE x.id NOT IN (SELECT y.id FROM t2 y)`,
 	},
 	"another order of the conditions, the columns or the relations' numbers; subqueries under an outer join keep their parentheses": {
-		`SELECT x.id, y.c FROM t1 x FULL JOIN t2 y ON x.id = y.a AND x.b = 'no'`,
 		`SELECT x.id, s.c, s.d FROM t1 x LEFT JOIN (SELECT y.a, y.c, z.d FROM t2 y JOIN t3 z ON z.id = y.id) s ON x.id = s.a`,
 		`SELECT x.id, s.c FROM t1 x LEFT JOIN (SELECT y.a, y.c FROM t2 y LEFT JOIN t3 z ON z.id = y.id) s ON x.id = s.a`,
-		`SELECT id, x.a, y.c FROM t1 x FULL JOIN t2 y USING (id)`,
 		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM t2 r LEFT JOIN t3 s ON r.a = s.id WHERE r.id = x.id AND s.a = 1)`,
 	},
 	"all columns of a subquery are fetched": {

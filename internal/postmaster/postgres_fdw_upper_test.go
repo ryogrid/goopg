@@ -29,7 +29,6 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`SELECT odd(a), count(*) FROM t1 GROUP BY odd(a) ORDER BY 1`,
 		`\plan SELECT a, generate_series(1, 2) FROM t1 GROUP BY a ORDER BY a, 2 LIMIT 3`,
 		`SELECT a, generate_series(1, 2) FROM t1 GROUP BY a ORDER BY a, 2 LIMIT 3`,
-		`\plan SELECT count(x.id), count(y.id) FROM t1 x FULL JOIN t2 y ON x.id = y.a`,
 		`SELECT count(x.id), count(y.id) FROM t1 x FULL JOIN t2 y ON x.id = y.a`,
 		`\plan SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2`,
 		`SELECT a, count(*) FROM t1 GROUP BY a ORDER BY a LIMIT 2`,

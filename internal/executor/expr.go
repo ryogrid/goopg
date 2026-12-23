@@ -1309,7 +1309,14 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 		}
 	}
 
-	return libm.Pow(a, b), nil
+	result := libm.Pow(a, b)
+	if math.IsInf(result, 0) {
+		return 0, errFloatOverflow
+	}
+	if result == 0 && a != 0 {
+		return 0, errFloatUnderflow
+	}
+	return result, nil
 }
 
 // evalBinary handles arithmetic, comparison, and boolean operators.
@@ -1885,31 +1892,11 @@ func parsePointText(s string) ([2]float64, bool) {
 	return [2]float64{x, y}, true
 }
 
-// parseBoxText parses a PostgreSQL box literal "(x1,y1),(x2,y2)" into upper-right, lower-left.
+// parseBoxText gives the upper right and the lower left corner of a box, in
+// whatever order it was written.
 func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
-	s = strings.TrimSpace(s)
-	// Find the comma between the two coordinate pairs.
-	depth := 0
-	split := -1
-	for i, c := range s {
-		if c == '(' {
-			depth++
-		} else if c == ')' {
-			depth--
-		} else if c == ',' && depth == 0 {
-			split = i
-			break
-		}
-	}
-	if split < 0 {
-		return
-	}
-	p1, ok1 := parsePointText(s[:split])
-	p2, ok2 := parsePointText(s[split+1:])
-	if !ok1 || !ok2 {
-		return
-	}
-	return p1, p2, true
+	hx, hy, lx, ly, ok := parseBoxLiteral(s)
+	return [2]float64{hx, hy}, [2]float64{lx, ly}, ok
 }
 
 // parseBoxLiteral reproduces box_in's parsing (via path_decode/pair_decode,
@@ -1924,9 +1911,7 @@ func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
 // NOT simply "swap the two points" when the box is degenerate/crossed.
 // M0134-0094: this is the single chokepoint a box(n) column's assignment
 // coercion, a `box '...'` typed literal, and pg_input_is_valid('...','box')
-// all share; distinct from parseBoxText above, which parses an
-// already-canonical "(x,y),(x,y)" string for the exclusion-constraint path
-// and does not validate or reorder.
+// all share.
 func parseBoxLiteral(s string) (hx, hy, lx, ly float64, ok bool) {
 	skipWS := func(t string) string {
 		return strings.TrimLeft(t, " \t\n\r\v\f")
@@ -5523,6 +5508,17 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 					return floatTextDatum(PGFloatOut(f, 64)), nil
 				}
 			}
+		case "float4", "real":
+			if !isFloat4Source { // dtof
+				out, err := evalCast(d, targetType, pos, ctx)
+				if ee, ok := err.(*ExecError); ok && ee.Code == "22003" {
+					if f, _ := datumToFloat64(d); math.Abs(f) < 1 {
+						return Datum{}, errFloatUnderflow
+					}
+					return Datum{}, errFloatOverflow
+				}
+				return out, err
+			}
 		case "int2", "smallint":
 			n, err := roundFn(d, pos)
 			if err != nil {
@@ -8471,11 +8467,9 @@ func buildConstraintDefString(idx *catalog.Index) string {
 		// Partial EXCLUDE WHERE predicate — pg_get_constraintdef renders the
 		// exclusion def via pg_get_indexdef_worker, which appends ` WHERE (%s)`
 		// (ruleutils.c:1564) after the operator/INCLUDE list and BEFORE the
-		// DEFERRABLE clauses that the shared tail adds. PredicateString already
-		// carries the fully-parenthesized predicate (defaultExprToSQL), matching
-		// PG's `WHERE (pred)`. DU-002 slice 310.
+		// DEFERRABLE clauses that the shared tail adds. DU-002 slice 310.
 		if idx.PredicateString != "" {
-			def += " WHERE " + idx.PredicateString
+			def += " WHERE (" + idx.PredicateString + ")"
 		}
 		// DEFERRABLE [INITIALLY DEFERRED] — ruleutils.c appends ` DEFERRABLE` for a
 		// deferrable EXCLUDE constraint (after the WHERE predicate, which goopg does

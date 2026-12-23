@@ -479,7 +479,7 @@ func copyRows(n Node, id int) *Project {
 	p.Targets = append(p.Targets, &BooleanConst{pos: p.pos, Value: true})
 	p.schema = append(p.schema, SchemaColumn{Name: name, Type: catalog.Type{Name: "bool"}, SourceTableIdx: -1, Resjunk: true})
 	for i, c := range in {
-		p.carryMark(i, SchemaColumn{Name: fmt.Sprintf("%s_%d", name, i+1), Type: c.Type})
+		carryMark(&p.Targets, &p.schema, p.pos, i, SchemaColumn{Name: fmt.Sprintf("%s_%d", name, i+1), Type: c.Type})
 	}
 	return p
 }

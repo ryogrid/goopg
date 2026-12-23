@@ -310,6 +310,22 @@ func planPruned(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSetting
 // pruneAppendRel leaves out the partitions of an append relation that preds,
 // over its output, exclude. Any other node stays as it is.
 func pruneAppendRel(n Node, preds []Expr, cat catalog.Catalog, ps PlannerSettings) Node {
+	// The nullable side of an outer join has its part of the ON clause already.
+	if f, ok := n.(*Filter); ok && f.LeafLocal {
+		if top, ok := f.Child.(*SetOp); ok && top.partitioned != nil {
+			for _, c := range splitAnd(f.Predicate) {
+				if appendRelConjunctPushable(c, top.Output()) {
+					preds = append(slices.Clip(preds), c)
+				}
+			}
+			if child := pruneAppendRel(top, preds, cat, ps); child != top {
+				cp := *f
+				cp.Child = child
+				return &cp
+			}
+		}
+		return n
+	}
 	top, ok := n.(*SetOp)
 	if !ok || top.partitioned == nil || len(preds) == 0 {
 		return n

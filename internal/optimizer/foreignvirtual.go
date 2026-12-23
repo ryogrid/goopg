@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -57,6 +58,107 @@ func VirtualColumnExpr(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, er
 	return e, nil
 }
 
+// assignedVirtual is VirtualColumnExpr with the coercion to the length or
+// precision of the column.
+func assignedVirtual(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, error) {
+	e, err := VirtualColumnExpr(cat, tbl, i)
+	if col := &tbl.Columns[i]; err == nil && len(col.Type.Args) > 0 {
+		target := strings.ToLower(col.Type.Name)
+		c := &CastExpr{Operand: e, TargetType: target, SourceType: target, Typmod: encodeTypmod(target, col.Type.Args), Assigned: col}
+		if col.Type.IsArray {
+			c.TargetType, c.SourceType = target+"[]", target+"[]"
+		}
+		e = c
+	}
+	return e, err
+}
+
+// readThrough is child, a foreign table, with the expressions that parent has for
+// its virtual columns: the scan of a foreign table computes them itself.
+func readThrough(parent, child *catalog.Table) *catalog.Table {
+	if child.ForeignServerName == "" || child == parent {
+		return child
+	}
+	out := child
+	for _, c := range parent.Columns {
+		at := memberColumn(child, c)
+		if at < 0 || !isVirtual(&c) || child.Columns[at].GeneratedExpr == c.GeneratedExpr {
+			continue
+		}
+		if out == child {
+			copied := *child
+			copied.Columns = slices.Clone(child.Columns)
+			out = &copied
+		}
+		out.Columns[at].GeneratedExpr = c.GeneratedExpr
+	}
+	return out
+}
+
+// virtualMember marks the projection of a child table that has virtual columns
+// of its parent.
+type virtualMember struct {
+	parent  *catalog.Table
+	alias   string
+	renamed bool // the item has column names of its own
+	at      []int
+}
+
+// dropUnusedVirtual makes NULL of the virtual columns of parents that the query
+// does not read: PostgreSQL computes them where they are read, and one that is
+// not read cannot fail.
+func dropUnusedVirtual(from Node, need func() *foreignNeed) {
+	seen := map[Node]bool{}
+	var walk func(Node)
+	walk = func(n Node) {
+		if n == nil || seen[n] {
+			return
+		}
+		seen[n] = true
+		if _, ok := n.(*CTEScan); ok {
+			return
+		}
+		if p, ok := n.(*Project); ok && p.virtual != nil {
+			v := p.virtual
+			as := &ForeignScan{Table: v.parent, Alias: v.alias, schema: p.schema, renamed: v.renamed}
+			as.setNeed(need())
+			read := as.need.columns(as, nil)
+			for _, i := range v.at {
+				if !read[i] {
+					p.Targets[i] = &NullConst{pos: p.pos, Type: p.schema[i].Type}
+				}
+			}
+			p.virtual = nil
+		}
+		kids, _ := planChildNodes(n)
+		for _, k := range kids {
+			walk(k)
+		}
+	}
+	walk(from)
+}
+
+// VirtualColumnsThrough returns the virtual columns of parent that child computes
+// in another way. A row of child that is read through parent has the values of
+// parent's expressions.
+func VirtualColumnsThrough(cat catalog.Catalog, parent *catalog.Table, child []catalog.Column) ([]VirtualColumn, error) {
+	var out []VirtualColumn
+	for i := range parent.Columns {
+		c := &parent.Columns[i]
+		if !isVirtual(c) || slices.ContainsFunc(child, func(o catalog.Column) bool {
+			return !o.Dropped && o.Name == c.Name && o.GeneratedVirtual && o.GeneratedExpr == c.GeneratedExpr
+		}) {
+			continue
+		}
+		e, err := assignedVirtual(cat, parent, i)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, VirtualColumn{i, e})
+	}
+	return out, nil
+}
+
 // virtualColumnsIn returns the virtual columns that are among used.
 func virtualColumnsIn(cat catalog.Catalog, tbl *catalog.Table, used []bool) ([]VirtualColumn, error) {
 	var out []VirtualColumn
@@ -64,7 +166,7 @@ func virtualColumnsIn(cat catalog.Catalog, tbl *catalog.Table, used []bool) ([]V
 		if i >= len(used) || !used[i] || !isVirtual(&tbl.Columns[i]) {
 			continue
 		}
-		e, err := VirtualColumnExpr(cat, tbl, i)
+		e, err := assignedVirtual(cat, tbl, i)
 		if err != nil {
 			return nil, err
 		}

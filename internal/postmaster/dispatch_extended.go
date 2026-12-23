@@ -205,7 +205,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 		if !undecided {
 			choice.noteShared(planCacheMode(sess))
-			node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
+			node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
 		}
 		if undecided {
 			foreignPlanCat = planCat
@@ -570,7 +570,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		})
 	}
 	planStmt := func(cat catalog.Catalog) (optimizer.Node, error) {
-		return optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess))
+		return optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
 	}
 	if foreignPlanCat != nil {
 		n, perr := planPrepared(foreignPlanCat, planStmt)

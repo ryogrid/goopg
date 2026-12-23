@@ -146,6 +146,12 @@ func EstimateRows(n Node) int64 {
 	case *Values:
 		return int64(x.RowCount())
 	case *Filter:
+		if _, isJoin := x.Child.(*Join); isJoin {
+			// The otherquals of a join of the search: its rows count them.
+			if r, ok := stampedUpperRows(&x.PlanCost); ok {
+				return r
+			}
+		}
 		child := EstimateRows(x.Child)
 		if child <= 0 {
 			return 0
@@ -1198,6 +1204,7 @@ type baseRelInfo struct {
 //
 // (M0077-0002 / Slice B.)
 func estimateBaseRelInfo(binding rangeBinding, scan Node, local Expr) baseRelInfo {
+	binding.table, binding.base = binding.relation(), nil
 	info := baseRelInfo{
 		bindingIdx:     -1,
 		sourceIdx:      binding.sourceIdx,

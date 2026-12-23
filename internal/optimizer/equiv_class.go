@@ -490,7 +490,7 @@ func inferAnchoredEqualities(conjuncts []Expr, rels []baseRelInfo) []Expr {
 // involve implicit casts that change semantics).
 func isColumnRefEquality(e Expr) (*ColumnRef, *ColumnRef, bool) {
 	bo, ok := e.(*BinaryOp)
-	if !ok || bo.Op != parser.OpEq {
+	if !ok || bo.Op != parser.OpEq || bo.NoMerge {
 		return nil, nil, false
 	}
 	l, lok := bo.Left.(*ColumnRef)
@@ -523,7 +523,7 @@ func isColumnRefEquality(e Expr) (*ColumnRef, *ColumnRef, bool) {
 // btree family.
 func ecEquality(e Expr) (Expr, Expr, bool) {
 	bo, ok := e.(*BinaryOp)
-	if !ok || bo.Op != parser.OpEq {
+	if !ok || bo.Op != parser.OpEq || bo.NoMerge {
 		return nil, nil, false
 	}
 	if _, ok := ecMemberIdent(bo.Left); !ok {

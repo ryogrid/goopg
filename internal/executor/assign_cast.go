@@ -91,6 +91,7 @@ func evalAssignment(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error)
 		cast.Typmod = col.Type.Args[0] // the input function needs the fields
 		return evalCastValue(ctx, &cast, v)
 	}
+	cast.Typmod = 0 // an assignment does not cut
 	v, err := evalCastValue(ctx, &cast, v)
 	if err != nil {
 		return NullDatum, err

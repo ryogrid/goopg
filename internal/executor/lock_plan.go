@@ -208,7 +208,7 @@ func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
 		if len(ctx.Params) > 0 && !generic(ctx) {
 			cat = optimizer.WithParamValues(cat, ParamValues(ctx, cat))
 		}
-		return optimizer.Plan(stmt, cat)
+		return planInStatement(ctx, stmt, cat)
 	})
 }
 
@@ -218,6 +218,17 @@ func generic(ctx *Context) bool {
 	}
 	mode, _ := ctx.GetSetting("plan_cache_mode")
 	return strings.EqualFold(mode, "force_generic_plan")
+}
+
+// planInStatement plans a query of ctx's statement, with which it ends.
+func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
+	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.DefaultPlannerSettings().WithContext(ctx.Ctx))
+	if err != nil {
+		if canceled := checkInterrupts(ctx); canceled != nil {
+			return nil, canceled
+		}
+	}
+	return node, err
 }
 
 // planLocked makes a plan and locks its relations.

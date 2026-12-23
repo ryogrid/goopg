@@ -70,6 +70,21 @@ func TestHashJoinFinalCostInputEvaluatesTwoUniqueOrientationsIndependently(t *te
 	}
 }
 
+// An outer key may be any expression, an inner one has to be the column.
+func TestHashJoinFinalCostInputExpressionKey(t *testing.T) {
+	plusOne := func(e Expr) Expr { return &BinaryOp{Op: parser.OpAdd, Left: e, Right: &IntegerConst{Value: 1}} }
+	s, joinrel, outer, inner, keys := r90UniqueFixture(t)
+	keys[0].leftKey = plusOne(keys[0].leftKey)
+	if got := s.hashJoinFinalCostInputFor(joinrel, outer, inner, parser.JoinInner, keys, keys); !got.innerUnique {
+		t.Errorf("outer expression: %+v, want a unique inner side", got)
+	}
+	s, joinrel, outer, inner, keys = r90UniqueFixture(t)
+	keys[0].rightKey = plusOne(keys[0].rightKey)
+	if got := s.hashJoinFinalCostInputFor(joinrel, outer, inner, parser.JoinInner, keys, keys); got.innerUnique {
+		t.Errorf("inner expression: %+v, want no unique inner side", got)
+	}
+}
+
 func TestHashJoinFinalCostInputDeclinesUnsoundEvidence(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -79,13 +94,6 @@ func TestHashJoinFinalCostInputDeclinesUnsoundEvidence(t *testing.T) {
 			name: "incomplete composite",
 			mut: func(_ *searchCtx, _, _, _ *RelOptInfo, keys []*restrictInfo) parser.JoinType {
 				keys[1] = nil
-				return parser.JoinInner
-			},
-		},
-		{
-			name: "expression key",
-			mut: func(_ *searchCtx, _, _, _ *RelOptInfo, keys []*restrictInfo) parser.JoinType {
-				keys[0].leftKey = &BinaryOp{Op: parser.OpAdd, Left: keys[0].leftKey, Right: &IntegerConst{Value: 1}}
 				return parser.JoinInner
 			},
 		},
