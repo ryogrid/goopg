@@ -1847,6 +1847,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		idx, ok := frame.lookup(s.Target)
 		if !ok {
+			if frame.trig != nil && (strings.HasPrefix(s.Target, "_old_") || strings.HasPrefix(s.Target, "_new_")) {
+				return Datum{}, flowNone, &ExecError{Code: "42703", Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", s.Target[1:4], s.Target[5:])}
+			}
 			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.Target)}
 		}
 		v, err := evalPLpgSQLAssigned(s.Value, frame.types[idx], frame, ctx)
@@ -3207,7 +3210,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 				idx, ok := frame.lookup(varKey)
 				if !ok {
 					return nil, &ExecError{Code: "42703", Pos: x.Pos(),
-						Message: fmt.Sprintf("column %q not found in trigger %s record", x.Column, which)}
+						Message: fmt.Sprintf("record \"%s\" has no field \"%s\"", which, x.Column)}
 				}
 				return &optimizer.ColumnRef{Index: idx, Name: varKey, Type: frame.types[idx]}, nil
 			}
@@ -3736,7 +3739,8 @@ func isIntervalTypeName(name string) bool {
 
 // injectTriggerVars adds OLD/NEW column values as mangled frame variables
 // "_old_<colname>" / "_new_<colname>" so lowerPLpgSQLExpr can resolve
-// OLD.col / NEW.col references. M0096-0012.
+// OLD.col / NEW.col references. The fields of a row that the event does not have
+// are NULL (plpgsql_exec_trigger). M0096-0012.
 func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) {
 	enums := ctx.enumColumns(trig.Cols)
 	applyEnumColumns(trig.OldRow, enums)
@@ -3744,19 +3748,18 @@ func injectTriggerVars(ctx *Context, frame *plpgsqlFrame, trig *plpgsqlTrigCtx) 
 	for i, col := range trig.Cols {
 		colKey := strings.ToLower(col.Name)
 		typ := normalizeCatalogType(col.Type)
-		if trig.OldRow != nil {
-			val := NullDatum
-			if i < len(trig.OldRow) {
-				val = trig.OldRow[i]
-			}
-			_ = frame.add("_old_"+colKey, typ, val)
+		if col.Dropped {
+			continue
 		}
-		if trig.NewRow != nil {
+		for _, rec := range []struct {
+			prefix string
+			row    Row
+		}{{"_old_", trig.OldRow}, {"_new_", trig.NewRow}} {
 			val := NullDatum
-			if i < len(trig.NewRow) {
-				val = trig.NewRow[i]
+			if i < len(rec.row) {
+				val = rec.row[i]
 			}
-			_ = frame.add("_new_"+colKey, typ, val)
+			_ = frame.add(rec.prefix+colKey, typ, val)
 		}
 	}
 	// Inject TG_* string variables.
@@ -4027,19 +4030,20 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx) string {
 		} else {
 			row = trig.NewRow
 		}
-		if row == nil {
-			continue
+		literal := func(i int) string {
+			if i < len(row) && !row[i].IsNull() {
+				return datumToSQLLiteral(row[i])
+			}
+			return nullLiteral(normalizeCatalogType(trig.Cols[i].Type))
 		}
 		// Replace "OLD.*" / "NEW.*" with "val1, val2, ..."
 		star := strings.ToUpper(which) + ".*"
 		if strings.Contains(strings.ToUpper(sql), star) {
-			vals := make([]string, len(trig.Cols))
-			for i := range trig.Cols {
-				val := NullDatum
-				if i < len(row) {
-					val = row[i]
+			var vals []string
+			for i, col := range trig.Cols {
+				if !col.Dropped {
+					vals = append(vals, literal(i))
 				}
-				vals[i] = datumToSQLLiteral(val)
 			}
 			replacement := strings.Join(vals, ", ")
 			sql = replaceRecordRef(sql, star, replacement)
@@ -4047,14 +4051,10 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx) string {
 		// Replace "OLD.colname" / "NEW.colname" with literal values.
 		for i, col := range trig.Cols {
 			ref := strings.ToUpper(which) + "." + strings.ToUpper(col.Name)
-			if !strings.Contains(strings.ToUpper(sql), ref) {
+			if col.Dropped || !strings.Contains(strings.ToUpper(sql), ref) {
 				continue
 			}
-			val := NullDatum
-			if i < len(row) {
-				val = row[i]
-			}
-			sql = replaceRecordRef(sql, ref, datumToSQLLiteral(val))
+			sql = replaceRecordRef(sql, ref, literal(i))
 		}
 	}
 	return sql
@@ -4065,30 +4065,80 @@ func substituteTriggerRefs(sql string, trig *plpgsqlTrigCtx) string {
 // identifier character, and, unless ref ends in '*', not followed by one.
 // A bare substring match replaced NEW.id inside NEW.id2 and left "2"
 // behind (018_wal_optimize's ins_trig). M0149-0006.
+//
+// Strings and quoted names are no references: a value that was put in for
+// another one can look like one.
 func replaceRecordRef(sql, ref, replacement string) string {
 	isIdent := func(b byte) bool {
 		return b == '_' || b == '$' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0x80
 	}
-	upperRef := strings.ToUpper(ref)
 	var out strings.Builder
-	i := 0
-	for {
-		j := strings.Index(strings.ToUpper(sql[i:]), upperRef)
-		if j < 0 {
-			out.WriteString(sql[i:])
-			return out.String()
+	for i := 0; i < len(sql); {
+		if end := quotedEnd(sql, i); end > i {
+			out.WriteString(sql[i:end])
+			i = end
+			continue
 		}
-		start, end := i+j, i+j+len(ref)
-		before := start > 0 && isIdent(sql[start-1])
-		after := !strings.HasSuffix(ref, "*") && end < len(sql) && isIdent(sql[end])
-		out.WriteString(sql[i:start])
-		if before || after {
-			out.WriteString(sql[start:end])
-		} else {
+		end := i + len(ref)
+		if end <= len(sql) && strings.EqualFold(sql[i:end], ref) && (i == 0 || !isIdent(sql[i-1])) &&
+			(strings.HasSuffix(ref, "*") || end == len(sql) || !isIdent(sql[end])) {
 			out.WriteString(replacement)
+			i = end
+			continue
 		}
-		i = end
+		out.WriteByte(sql[i])
+		i++
 	}
+	return out.String()
+}
+
+// quotedEnd is the end of the string or quoted name that begins at sql[i], or i.
+func quotedEnd(sql string, i int) int {
+	switch q := sql[i]; q {
+	case '\'', '"':
+		escapes := q == '\'' && i > 0 && (sql[i-1] == 'E' || sql[i-1] == 'e') && (i == 1 || !isIdentContByte(sql[i-2]))
+		for j := i + 1; j < len(sql); j++ {
+			if escapes && sql[j] == '\\' {
+				j++
+			} else if sql[j] == q {
+				if j+1 < len(sql) && sql[j+1] == q {
+					j++
+					continue
+				}
+				return j + 1
+			}
+		}
+		return len(sql)
+	case '$':
+		if i > 0 && isIdentContByte(sql[i-1]) {
+			return i
+		}
+		j := i + 1
+		for j < len(sql) && isIdentContByte(sql[j]) && sql[j] != '$' && !(j == i+1 && sql[j] >= '0' && sql[j] <= '9') {
+			j++
+		}
+		if j >= len(sql) || sql[j] != '$' {
+			return i
+		}
+		tag := sql[i : j+1]
+		if k := strings.Index(sql[j+1:], tag); k >= 0 {
+			return j + 1 + k + len(tag)
+		}
+		return len(sql)
+	}
+	return i
+}
+
+// nullLiteral is a NULL of type t, if the type has a plain name.
+func nullLiteral(t catalog.Type) string {
+	if t.Name == "" || t.Name == "char" || t.Name == "record" || t.Name == "unknown" ||
+		strings.ContainsFunc(t.Name, func(r rune) bool { return r != '_' && (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
+		return "NULL"
+	}
+	if t.IsArray {
+		return "NULL::" + t.Name + "[]"
+	}
+	return "NULL::" + t.Name
 }
 
 // datumToSQLLiteral formats a Datum as a SQL literal string suitable for

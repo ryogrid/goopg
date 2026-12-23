@@ -287,6 +287,7 @@ Also refuse them as column names (42701 `column name "xmin" conflicts with a sys
 
 **RETURNING WITH.** `grammar/pg_grammar.y:4088`: add `returning_with_clause`, `returning_options`, `returning_option_kind` (gram.y:12377). `resolveReturning` (`optimizer/returning_oldnew.go:30`) has the names `old` and `new` built in; pass them from the parse node. `transformReturningClause` (analyze.c:2645):
 42601 `OLD cannot be specified multiple times`; 42712 for a name that is in use; if renamed, `old.x` is a missing FROM entry (42P01). If a table is called `old`, the default name is not added. INSERT, UPDATE, DELETE, MERGE and ON CONFLICT share the rule.
+As built, RETURNING of MERGE also sees the columns of the source relation, which come first in `*`; without them the names of the WITH clause could not be checked against it.
 
 ## 12. Data-modifying WITH on demand
 

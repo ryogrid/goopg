@@ -15824,7 +15824,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				notReferenceable: true,
 			})
 		}
-		retExprs, retSchema, at, err := resolveReturning(s.Returning, retCtx)
+		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, retCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -16529,7 +16529,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), viewStar)
 		tbl = base
 	}
-	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning,
+	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning, options: s.ReturningOptions,
 		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, star: viewStar, viewQual: viewQual, checkQual: viewCheckQual, checkName: viewCheckName}
 	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignUpdate); err != nil {
 		return nil, err
@@ -16602,7 +16602,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName,
 		}
 		if len(s.Returning) > 0 {
-			retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+			retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -16668,7 +16668,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: s.Target.Only, Set: set, ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName}
 	if len(s.Returning) > 0 {
-		retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -16730,7 +16730,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), viewStar)
 		tbl = base
 	}
-	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning,
+	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning, options: s.ReturningOptions,
 		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, star: viewStar, viewQual: viewQual}
 	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignDelete); err != nil {
 		return nil, err
@@ -16793,7 +16793,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			UsingPred: andExpr(s.Pos(), viewQual, pred),
 		}
 		if len(s.Returning) > 0 {
-			retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+			retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -16851,7 +16851,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: s.Target.Only}
 	if len(s.Returning) > 0 {
-		retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -17066,21 +17066,34 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	}
 	m := &Merge{pos: s.Pos(), Target: tbl, Only: s.Target.Only, Source: sourceNode, On: onExpr, Clauses: clauses}
 
-	// RETURNING clause: resolve with target (offset 0), old (offset n), new (offset 2n).
+	// RETURNING clause: resolve with target (offset 0), old (offset n), new (offset 2n)
+	// and source (offset 3n), which comes first in `*`.
 	// old/new are qualifiedOnly so they don't pollute unqualified column resolution
 	// but can be referenced as `old.col`, `new.col`, or as whole-row composites.
 	// merge_action() is enabled via allowMergeAction. M0100-0007.
 	if len(s.Returning) > 0 {
+		names, err := returningNames(s.ReturningOptions, mergedCtx.bindings)
+		if err != nil {
+			return nil, err
+		}
 		nn := len(tbl.Columns)
-		retSchema := make(Schema, 0, 3*nn)
+		retSchema := make(Schema, 0, 3*nn+len(sourceSchema))
 		retSchema = append(retSchema, tableSchemaWithSource(tbl, 1)...)
 		retSchema = append(retSchema, tableSchemaWithSource(tbl, 2)...)
 		retSchema = append(retSchema, tableSchemaWithSource(tbl, 3)...)
-		retCtx := newResolveContext([]rangeBinding{
-			{table: tbl, alias: targetAlias, offset: 0, sourceIdx: 1},
-			{table: tbl, alias: "old", offset: nn, sourceIdx: 2, qualifiedOnly: true, mergeRowKind: 1},
-			{table: tbl, alias: "new", offset: 2 * nn, sourceIdx: 3, qualifiedOnly: true, mergeRowKind: 2},
-		}, retSchema, ps)
+		retSource := sourceBinding
+		retSource.offset, retSource.sourceIdx = 3*nn, 4
+		for _, c := range sourceSchema {
+			c.SourceTableIdx = 4
+			retSchema = append(retSchema, c)
+		}
+		bindings := []rangeBinding{retSource, targetBinding}
+		for i, name := range names {
+			if name != "" {
+				bindings = append(bindings, rangeBinding{table: tbl, alias: name, offset: (i + 1) * nn, sourceIdx: int16(i) + 2, qualifiedOnly: true, mergeRowKind: i + 1})
+			}
+		}
+		retCtx := newResolveContext(bindings, retSchema, ps)
 		retCtx.cat = cat
 		retCtx.allowMergeAction = true
 		exprs, schema, err := resolveTargets(s.Returning, retCtx)
@@ -20711,6 +20724,15 @@ func resolveColumnRef(x *parser.ColumnRef, ctx *resolveContext) (Expr, error) {
 			if !cur.lateralSibling {
 				level++
 			}
+		}
+	}
+	if x.Table != "" {
+		known := false
+		for cur := ctx; cur != nil; cur = cur.parent {
+			known = known || slices.ContainsFunc(cur.bindings, func(b rangeBinding) bool { return bindingMatchesRelation(b, x.Table, x.Schema) })
+		}
+		if !known {
+			return nil, errorMissingRTEPlan(x.Pos(), x.Schema, x.Table, ctx)
 		}
 	}
 	pe := &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %q does not exist", x.Column)}

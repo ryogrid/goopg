@@ -844,12 +844,48 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
 	}
-	for _, name := range []string{"old", "new"} {
-		if !slices.ContainsFunc(ctx.rels, func(r scopeRel) bool { return r.alias == name || r.alias == "" && r.table.Name == name }) {
+	if len(s.Returning) == 0 {
+		return nil
+	}
+	names, err := ReturningNames(s.ReturningOptions, func(name string) bool {
+		return slices.ContainsFunc(ctx.rels, func(r scopeRel) bool { return r.alias == name || r.alias == "" && r.table.Name == name })
+	})
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name != "" {
 			ctx.rels = append(ctx.rels, scopeRel{table: tbl, alias: name, qualifiedOnly: true, rowVersion: true})
 		}
 	}
 	return analyzeTargets(s.Returning, ctx)
+}
+
+// ReturningNames are the names of the old and of the new row in a RETURNING list
+// (transformReturningClause): those that the options give them, or "old" and
+// "new" unless a relation has that name. used says so of the relations of the
+// statement.
+func ReturningNames(options []parser.ReturningOption, used func(string) bool) (names [2]string, err error) {
+	given := [2]bool{}
+	for _, o := range options {
+		i, word := 0, "OLD"
+		if o.New {
+			i, word = 1, "NEW"
+		}
+		if given[i] {
+			return names, analyzeError(o.Pos(), "42601", word+" cannot be specified multiple times")
+		}
+		if used(o.Name) || o.Name == names[1-i] {
+			return names, analyzeError(o.Pos(), "42712", fmt.Sprintf("table name \"%s\" specified more than once", o.Name))
+		}
+		names[i], given[i] = o.Name, true
+	}
+	for i, name := range [2]string{"old", "new"} {
+		if !given[i] && !used(name) && names[1-i] != name {
+			names[i] = name
+		}
+	}
+	return names, nil
 }
 
 func analyzeWhere(where parser.Expr, ctx *scope) error {

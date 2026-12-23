@@ -324,6 +324,8 @@ type MergeStmt struct {
 	// Returning holds the RETURNING target list. M0097-0016.
 	// Parsed but not executed (v0 no-op).
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 	// With is a leading WITH clause (gram.y MergeStmt: opt_with_clause),
 	// whose CTEs the source, ON and WHEN clauses may reference. M0146-0085.
 	With *WithClause
@@ -1143,6 +1145,24 @@ type InsertStmt struct {
 	DefaultValues bool
 	OnConflict    *OnConflictClause
 	Returning     []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
+}
+
+// ReturningOption is another name for the row before the change (OLD) or after
+// it (NEW) in a RETURNING list.
+type ReturningOption struct {
+	pos  int
+	New  bool
+	Name string
+}
+
+func (o ReturningOption) Pos() int { return o.pos }
+
+// returningClause is a RETURNING clause for the grammar.
+type returningClause struct {
+	options []ReturningOption
+	targets []ResTarget
 }
 
 // OnConflictAction enumerates the action the conflict resolver runs
@@ -1239,6 +1259,8 @@ type UpdateStmt struct {
 	Where     Expr       // nil when absent
 	CurrentOf string     // cursor name for WHERE CURRENT OF cursor. M0097-0069.
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 }
 
 func (s *UpdateStmt) Pos() int  { return s.pos }
@@ -1258,6 +1280,8 @@ type DeleteStmt struct {
 	Where     Expr       // nil when absent
 	CurrentOf string     // cursor name for WHERE CURRENT OF cursor. M0097-0069.
 	Returning []ResTarget
+	// ReturningOptions are the entries of RETURNING WITH (…).
+	ReturningOptions []ReturningOption `dump:"omitempty"`
 }
 
 func (s *DeleteStmt) Pos() int  { return s.pos }
