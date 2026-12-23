@@ -2153,3 +2153,99 @@ DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNI
   - t1(4,,b1,2.00)
   - t1(6,1,b0,3.00)
   - t1(8,3,b2,4.00)
+ALTER SERVER s1 OPTIONS (DROP use_remote_estimate)
+# outer joins beside the target
+\plan DELETE FROM t1 USING t2 LEFT JOIN (t3 JOIN t2 o ON t3.id = o.w) ON t2.w = o.id WHERE t1.id = t2.id RETURNING t1.id, o.id, t3.d
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING (public.t2 r2 LEFT JOIN (public.t3 r3 INNER JOIN public.t2 r4 ON (((r3.id = r4.w)))) ON (((r2.w = r4.id)))) WHERE ((r1.id = r2.id)) RETURNING r1.id, r4.id, r3.d
+DELETE FROM t1 USING t2 LEFT JOIN (t3 JOIN t2 o ON t3.id = o.w) ON t2.w = o.id WHERE t1.id = t2.id RETURNING t1.id, o.id, t3.d
+  = 4|2|d1
+  = 8|4|d2
+  = 12|6|d3
+  = 10|NULL|NULL
+  = 2|NULL|NULL
+  = 6|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING (public.t2 r2 LEFT JOIN (public.t3 r3 INNER JOIN public.t2 r4 ON (((r3.id = r4.w)))) ON (((r2.w = r4.id)))) WHERE ((r1.id = r2.id)) RETURNING r1.id, r4.id, r3.d
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t2 LEFT JOIN (t3 JOIN t2 o ON t3.id = o.w) ON t2.w = o.id WHERE t1.id = t2.id RETURNING t1.id, o.id, t3.d
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(2,2,b2,1.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+  - t1(8,3,b2,4.00)
+\plan UPDATE t1 SET b = coalesce(t3.d, 'none') FROM t2 LEFT JOIN t3 ON t2.id = t3.id AND t3.a > 0 WHERE t1.id = t2.id AND t1.a > 0 RETURNING t1.id, t1.b
+  = Update on public.t1
+  =   Remote SQL: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b
+  =   ->  Foreign Scan
+  =         Relations: ((public.t1) INNER JOIN (public.t2)) LEFT JOIN (public.t3)
+  =         Remote SQL: SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a > 0)))) LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)) AND ((r3.a > 0)))) FOR UPDATE OF r1
+UPDATE t1 SET b = coalesce(t3.d, 'none') FROM t2 LEFT JOIN t3 ON t2.id = t3.id AND t3.a > 0 WHERE t1.id = t2.id AND t1.a > 0 RETURNING t1.id, t1.b
+  = 2|d2
+  = 6|none
+  = 8|none
+  = 12|none
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.a > 0)))) LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)) AND ((r3.a > 0)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,2)', $2 = 'd2']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,6)', $2 = 'none']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,8)', $2 = 'none']
+  s1: UPDATE public.t1 SET b = $2 WHERE ctid = $1 RETURNING id, b [$1 = '(0,12)', $2 = 'none']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes UPDATE t1 SET b = coalesce(t3.d, 'none') FROM t2 LEFT JOIN t3 ON t2.id = t3.id AND t3.a > 0 WHERE t1.id = t2.id AND t1.a > 0 RETURNING t1.id, t1.b
+  - t1(12,2,b0,6.00)
+  + t1(12,2,none,6.00)
+  - t1(2,2,b2,1.00)
+  + t1(2,2,d2,1.00)
+  - t1(6,1,b0,3.00)
+  + t1(6,1,none,3.00)
+  - t1(8,3,b2,4.00)
+  + t1(8,3,none,4.00)
+\plan UPDATE t1 SET b = 'f' FROM t2 FULL JOIN t3 USING (id) WHERE t1.id = id
+  ERROR 42702 column reference "id" is ambiguous
+UPDATE t1 SET b = 'f' FROM t2 FULL JOIN t3 USING (id) WHERE t1.id = id
+  ERROR 42702 column reference "id" is ambiguous
+\changes UPDATE t1 SET b = 'f' FROM t2 FULL JOIN t3 USING (id) WHERE t1.id = id
+\plan DELETE FROM t1 USING t3 RIGHT JOIN t2 ON t2.w = t3.id AND t3.a = 1 WHERE t1.id = t2.id AND coalesce(t3.a, 0) = 0 RETURNING t1.id, t3.d
+  = Delete on public.t1
+  =   Remote SQL: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id
+  =   ->  Foreign Scan
+  =         Filter: (COALESCE(t3.a, 0) = 0)
+  =         Relations: ((public.t1) INNER JOIN (public.t2)) LEFT JOIN (public.t3)
+  =         Remote SQL: SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) LEFT JOIN public.t3 r2 ON (((r3.w = r2.id)) AND ((r2.a = 1)))) FOR UPDATE OF r1
+DELETE FROM t1 USING t3 RIGHT JOIN t2 ON t2.w = t3.id AND t3.a = 1 WHERE t1.id = t2.id AND coalesce(t3.a, 0) = 0 RETURNING t1.id, t3.d
+  = 4|NULL
+  = 6|NULL
+  = 10|NULL
+  = 12|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE cN CURSOR FOR SELECT ... FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)))) LEFT JOIN public.t3 r2 ON (((r3.w = r2.id)) AND ((r2.a = 1)))) FOR UPDATE OF r1
+  s1: FETCH 100 FROM cN
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,4)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,6)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,10)']
+  s1: DELETE FROM public.t1 WHERE ctid = $1 RETURNING id [$1 = '(0,12)']
+  s1: DEALLOCATE prep
+  s1: CLOSE cN
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING t3 RIGHT JOIN t2 ON t2.w = t3.id AND t3.a = 1 WHERE t1.id = t2.id AND coalesce(t3.a, 0) = 0 RETURNING t1.id, t3.d
+  - t1(10,0,b1,5.00)
+  - t1(12,2,b0,6.00)
+  - t1(4,,b1,2.00)
+  - t1(6,1,b0,3.00)
+\plan DELETE FROM t1 USING (t2 LEFT JOIN t3 ON t2.id = t3.id) LEFT JOIN t3 z ON z.id = t2.w AND t3.d IS NULL WHERE t1.id = t2.id AND t1.a = t2.a RETURNING t1.id, t3.d, z.d
+  = Delete on public.t1
+  =   ->  Foreign Delete
+  =         Remote SQL: DELETE FROM public.t1 r1 USING ((public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)))) LEFT JOIN public.t3 r5 ON (((r3.d IS NULL)) AND ((r5.id = r2.w)))) WHERE ((r1.id = r2.id)) AND ((r1.a = r2.a)) RETURNING r1.id, r3.d, r5.d
+DELETE FROM t1 USING (t2 LEFT JOIN t3 ON t2.id = t3.id) LEFT JOIN t3 z ON z.id = t2.w AND t3.d IS NULL WHERE t1.id = t2.id AND t1.a = t2.a RETURNING t1.id, t3.d, z.d
+  = 12|NULL|NULL
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DELETE FROM public.t1 r1 USING ((public.t2 r2 LEFT JOIN public.t3 r3 ON (((r2.id = r3.id)))) LEFT JOIN public.t3 r5 ON (((r3.d IS NULL)) AND ((r5.id = r2.w)))) WHERE ((r1.id = r2.id)) AND ((r1.a = r2.a)) RETURNING r1.id, r3.d, r5.d
+  s1: COMMIT TRANSACTION
+\changes DELETE FROM t1 USING (t2 LEFT JOIN t3 ON t2.id = t3.id) LEFT JOIN t3 z ON z.id = t2.w AND t3.d IS NULL WHERE t1.id = t2.id AND t1.a = t2.a RETURNING t1.id, t3.d, z.d
+  - t1(12,2,b0,6.00)

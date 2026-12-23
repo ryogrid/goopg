@@ -170,3 +170,10 @@ ALTER SERVER s1 OPTIONS (ADD use_remote_estimate 'true')
 # a join in FROM and USING
 \dml UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
 \dml DELETE FROM t1 USING t2 LEFT JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id
+ALTER SERVER s1 OPTIONS (DROP use_remote_estimate)
+# outer joins beside the target
+\dml DELETE FROM t1 USING t2 LEFT JOIN (t3 JOIN t2 o ON t3.id = o.w) ON t2.w = o.id WHERE t1.id = t2.id RETURNING t1.id, o.id, t3.d
+\dml UPDATE t1 SET b = coalesce(t3.d, 'none') FROM t2 LEFT JOIN t3 ON t2.id = t3.id AND t3.a > 0 WHERE t1.id = t2.id AND t1.a > 0 RETURNING t1.id, t1.b
+\dml UPDATE t1 SET b = 'f' FROM t2 FULL JOIN t3 USING (id) WHERE t1.id = id
+\dml DELETE FROM t1 USING t3 RIGHT JOIN t2 ON t2.w = t3.id AND t3.a = 1 WHERE t1.id = t2.id AND coalesce(t3.a, 0) = 0 RETURNING t1.id, t3.d
+\dml DELETE FROM t1 USING (t2 LEFT JOIN t3 ON t2.id = t3.id) LEFT JOIN t3 z ON z.id = t2.w AND t3.d IS NULL WHERE t1.id = t2.id AND t1.a = t2.a RETURNING t1.id, t3.d, z.d
