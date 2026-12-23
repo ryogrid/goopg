@@ -3399,6 +3399,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		VM:             vm,
 	}
 	rt.RecoveredPrepared = recoveredPrepared
+	xlog.NewDecodingHistory(cat, pubsub, walWriter, slotsReg)
 	// M0149-0010b: FSM fork files carry pd_checksum on a checksummed cluster.
 	rt.FSM.SetChecksums(checksumsEnabled)
 

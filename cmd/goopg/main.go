@@ -1453,6 +1453,7 @@ func startStandbyReplayer(ctx context.Context, done chan struct{}, rt *initdb.Ru
 	// catalogs refreshes the standby's catalog (PG's relcache invalidation),
 	// so relations the primary creates become visible while it streams.
 	sr.SetSequenceReplayHook(rt.RefreshSequenceAfterReplay)
+	sr.SetDecodingHistory(rt.WAL.DecodingHistory())
 	// M0149-0032c: a replayed commit/abort's dropped-stats items drop the
 	// standby's stats entries (pgstat_execute_transactional_drops).
 	sr.SetStatsDropReplayHook(executor.ExecuteTransactionalStatsDrops)

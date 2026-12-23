@@ -114,6 +114,11 @@ func (s *Handler) SQLSlotChanges(pid int32, slotName string, peek, binary bool, 
 	snap := xlog.BuildCatalogSnapshot(im, executor.RegOutRendererVisible(im,
 		func(schema string) bool { return schema == "" || schema == "pg_catalog" || schema == "public" },
 		dbOidVar...), dbOidVar...)
+	history := s.cfg.WAL.DecodingHistory()
+	if err := history.Load(context.Background(), s.cfg.WALDirPath, s.cfg.WALSegmentSize, slot.RestartLSN); err != nil {
+		return nil, err
+	}
+	snap.UseHistory(history)
 	col := &sqlChangeCollector{}
 	var dec *xlog.Decoder
 	if textual {

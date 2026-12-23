@@ -541,6 +541,22 @@ and for entries without a grantor or with a number for a name,
 there REVOKE ALL and GRANT again; then repeat the grants to the role itself. The ACLs of
 functions and types are right.
 
+## 21. Former definitions for logical decoding
+
+**Defect.** A walsender decodes a change with the names, columns and publications of its time. goopg's catalog has only the present, so DDL kept what it replaced in memory. After a restart or a crash of the publisher that was gone: rows changed before an `ALTER TABLE ... RENAME` or `ALTER PUBLICATION ... DROP TABLE` and not yet sent came under the new name, or not at all. DDL over the extended protocol or in a function was never kept, and a standby had nothing.
+
+**PostgreSQL** reads its versioned catalogs with a historic snapshot, and keeps the old rows with the slot's `catalog_xmin`.
+
+**Change (P14-54).** At `wal_level = logical` each DDL statement logs the definitions that it replaced (`xlog.DecodingHistory`), as JSON in a logical message with the prefix `goopg.decoding_history` and database 0. The record is ordinary: PostgreSQL replays it as nothing, and its decoding skips it because no slot has database 0 (`logicalmsg_decode`). A slot keeps the WAL from its `restart_lsn` on, which is all that it can still decode, so the entries that it needs are always there.
+
+- In memory are the entries since the server started, while a logical slot exists. A decoder that begins earlier first reads the WAL between its `restart_lsn` and that point (`Load`), once.
+- A standby takes the entries while it replays. The primary logs them also without a slot of its own, because the standby may have one.
+- Entries of a rolled back or crashed transaction do no harm: the changes after them are not decoded.
+
+**Cost.** Two passes over the tables of the database for each DDL statement; with 3000 tables an `ALTER TABLE` takes 170 ms instead of 134 ms. Nothing below `wal_level = logical`.
+
+**Not covered.** A change that another transaction makes between a DDL and its commit is decoded with the new definition. A running standby does not see an `ALTER` of a table that it knows (`RefreshCatalogAfterReplay`), so it decodes the changes after the last DDL with the old names until it is restarted.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.

@@ -284,7 +284,12 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 		defer recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))()
 	}
 	defer forgetDomains(o.ctx)
-	return o.execute()
+	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	slot, err := o.execute()
+	if err == nil {
+		err = keepOldDefinitions()
+	}
+	return slot, err
 }
 
 func (o *ddlOp) execute() (TupleSlot, error) {

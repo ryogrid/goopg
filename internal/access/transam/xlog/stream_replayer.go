@@ -63,6 +63,7 @@ type StreamReplayer struct {
 	// onRelDropReplay: DropRelationFiles' buffer drop (M0149-0032c).
 	onRelDropReplay func(rel storage.RelFileNode)
 	onSeqReplay     func(rel storage.RelFileNode) // M0149-0077a
+	history         *DecodingHistory
 	catalogDBs      map[uint32]struct{}
 	// standbyLocks: hot-standby AccessExclusiveLock replay (M0149-0031a).
 	standbyLocks StandbyLockHooks
@@ -163,6 +164,9 @@ func (sr *StreamReplayer) SetTwoPhaseReplayHooks(prepare func(endLSN uint64, sta
 // invalidation PG's commit records carry (XACT_XINFO_HAS_INVALS): the hook
 // refreshes the running standby's catalog so relations the primary created
 // become visible without a restart. Must be called before Run. M0149-0010a.
+// SetDecodingHistory gives h the former definitions that the primary stored.
+func (sr *StreamReplayer) SetDecodingHistory(h *DecodingHistory) { sr.history = h }
+
 // SetSequenceReplayHook installs fn, called after an XLOG_SEQ_LOG record
 // rebuilt the page of sequence relation rel (seq_redo), so the server's
 // sequence state follows the replayed page. M0149-0077a.
@@ -437,6 +441,9 @@ func (sr *StreamReplayer) Run(ctx context.Context, iter *RecordIterator) error {
 		// because the mvcc.Manager has its own lock; holding both would
 		// risk a deadlock with concurrent snapshot takers.
 		sr.noteCatalogBlocks(rec)
+		if err := sr.history.Replayed(rec); err != nil {
+			return err
+		}
 		if sr.onSeqReplay != nil && rec.XLog != nil && rec.XLog.Header.Rmid == RmgrSeq &&
 			rec.XLog.Header.Info&XLRRmgrInfoMask == xlogSeqLog {
 			if b, ok := xlogBlockRefByID(rec.XLog, 0); ok {
