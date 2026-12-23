@@ -294,6 +294,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		} else {
 			schema, rel = segs[0], segs[1]
 		}
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
+		}
 		objName := parser.ObjectName{Schema: schema, Name: rel}
 		// An unqualified name walks the session's search_path
 		// (RangeVarGetRelid), not just the bare-name default. M0149-0001h1a30.
@@ -391,6 +394,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// resolved by bare name once its schema is known to exist — no worse
 		// than before, and PG-correct for every schema-less spelling. The
 		// residual is the missing per-schema type namespace, not this arm.
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
+		}
 		if schema != "" && !schemaExistsForReg(ctx, schema) {
 			return NullDatum, &ExecError{Code: "3F000", Pos: pos,
 				Message: fmt.Sprintf("schema %q does not exist", schema)}
@@ -454,6 +460,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		schema, fn, nameOK := splitRegQualifiedName(name)
 		if !nameOK {
 			return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
+		}
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
 		}
 		// Thread the connection's dbOid into the routine lookup — the 4e-series
 		// routine registry keys routines by (dbOid, schema, name), so an
@@ -568,6 +577,9 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		schema, coll, nameOK := splitRegQualifiedName(name)
 		if !nameOK {
 			return NullDatum, &ExecError{Code: "42602", Pos: pos, Message: "invalid name syntax"}
+		}
+		if err := checkSchemaUsage(ctx, schema, pos); err != nil {
+			return NullDatum, err
 		}
 		var oid uint32
 		if schema != "" {
@@ -1112,7 +1124,7 @@ func init() {
 		// without one (no session) the check is skipped. M0110-0001e2d.
 		if schema == "" {
 			if im, sp := sessionTypeScope(cat); im != nil && sp != nil {
-				if domainOffSearchPath(im, sp.GetSchemas(), sp.DBOid, name) {
+				if domainOffSearchPath(im, sp.TablePath(), sp.DBOid, name) {
 					return false
 				}
 			}
@@ -1125,8 +1137,9 @@ func init() {
 			return true
 		}
 		if schema == "" {
-			if _, ok := userTypeOIDForName(cat, name); ok {
-				return true
+			if oid, ok := userTypeOIDForName(cat, name); ok {
+				_, sp := sessionTypeScope(cat)
+				return sp == nil || !sp.Hides(userTypeSchema(cat, oid), name)
 			}
 			if _, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok {
 				return true // a table's row type

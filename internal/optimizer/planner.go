@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -181,7 +182,20 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st.settings = plannerSet
 	outermost := !st.permsTaken
 	var perms []RelPermission
+	var schemas []parser.ObjectName
 	if outermost && !st.schemaOnly { // before anything rewrites the statement
+		sp := searchPathOf(cat)
+		if sp == nil || !sp.Resolved {
+			schemas = parser.SchemaRefs(stmt)
+		}
+		if sp != nil && sp.Usage != nil {
+			defer func(was func(string) bool) { sp.Written = was }(sp.Written)
+			names := sync.OnceValue(func() map[string]bool { return parser.BareNames(stmt) })
+			sp.Written = func(name string) bool { return names()[name] }
+		}
+		if err := checkSchemaUsage(schemas, cat); err != nil {
+			return nil, 0, err
+		}
 		perms = statementPermissions(stmt, cat)
 	}
 	st.permsTaken = true
@@ -197,11 +211,37 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		node = placeTargets(node, cat, plannerSet.FirstRows)
 	}
 	if outermost {
-		if err := stampPermissions(node, perms); err != nil {
+		if err := stampPermissions(node, perms, schemas); err != nil {
 			return nil, 0, err
 		}
 	}
 	return node, size, nil
+}
+
+// ownInsert and ownUpdate copy what the rewriting of DEFAULT changes. The
+// statement itself stays as written: a prepared one is planned again, with the
+// defaults of then.
+func ownInsert(s *parser.InsertStmt) *parser.InsertStmt {
+	c := *s
+	c.Columns = slices.Clone(s.Columns)
+	c.Rows = slices.Clone(s.Rows)
+	for i, r := range c.Rows {
+		c.Rows[i] = slices.Clone(r)
+	}
+	return &c
+}
+
+func ownUpdate(s *parser.UpdateStmt) *parser.UpdateStmt {
+	c := *s
+	c.Set = slices.Clone(s.Set)
+	for i := range c.Set {
+		if row, ok := c.Set[i].Expr.(*parser.RowExpr); ok {
+			r := *row
+			r.Elems = slices.Clone(row.Elems)
+			c.Set[i].Expr = &r
+		}
+	}
+	return &c
 }
 
 func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
@@ -387,6 +427,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// analyzer runs — the analyzer has no DefaultMarker handler and the
 		// substituted expression flows through cleanly. Mirrors upstream's
 		// rewriteValuesRTE pass.
+		s = ownInsert(s)
 		if err := rewriteInsertDefaultMarkers(s, cat); err != nil {
 			return nil, err
 		}
@@ -407,6 +448,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		// SET assignments with the target column's catalog DefaultExpr (or
 		// NULL) before the analyzer runs — symmetric to rung 15's INSERT
 		// VALUES handling.
+		s = ownUpdate(s)
 		if err := rewriteUpdateDefaultMarkers(s, cat); err != nil {
 			return nil, err
 		}

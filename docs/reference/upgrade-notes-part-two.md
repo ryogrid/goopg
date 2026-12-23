@@ -305,6 +305,35 @@ depend on it`; `DROP OWNED BY` the role removes them.
 `CREATE OR REPLACE VIEW` is refused now, as in PostgreSQL, when it drops, renames or
 changes the type of a column. Scripts that relied on it need `DROP VIEW` first.
 
+## USAGE on schemas
+
+A role needs `USAGE` on a schema to use what is in it, as in PostgreSQL. This was
+not checked: a role with `SELECT` on a table could read it without `USAGE`.
+Statements of roles that are not superusers can fail now:
+
+- `permission denied for schema s` when the statement names the schema.
+- `relation "t" does not exist`, or the same for a function or a type, when the
+  schema is in `search_path`. A schema without `USAGE` is skipped there, so that a
+  table of the same name in a later schema is found instead.
+- `no schema has been selected to create in`, for `CREATE` without `USAGE`.
+
+Views, defaults and constraints do not need it for what they use, and functions
+with `SECURITY DEFINER` need it for their owner. Everybody has `USAGE` on
+`public`, `pg_catalog` and `information_schema` unless it was revoked.
+
+This lists the schemas that a role has privileges in, but cannot use:
+
+```sql
+SELECT DISTINCT n.nspname, r.rolname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pg_roles r
+WHERE c.oid >= 16384 AND c.relkind IN ('r', 'v', 'm', 'p', 'f', 'S')
+  AND CASE c.relkind WHEN 'S' THEN has_sequence_privilege(r.oid, c.oid, 'USAGE, SELECT, UPDATE')
+      ELSE has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE') END
+  AND NOT has_schema_privilege(r.oid, n.oid, 'USAGE');
+```
+
+`GRANT USAGE ON SCHEMA s TO role` gives it.
+
 ## Other statements that did not last
 
 - **Triggers** were not stored: after a restart they were gone. Create them again.

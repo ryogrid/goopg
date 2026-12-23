@@ -112,6 +112,9 @@ func textSearchIn(ctx *Context, typeName, text string, pos int) (Datum, error) {
 	}
 	name, schemas := names[len(names)-1], append([]string{"pg_catalog"}, searchPathSchemas(ctx)...)
 	if len(names) == 2 {
+		if err := checkSchemaUsage(ctx, names[0], pos); err != nil {
+			return NullDatum, err
+		}
 		schemas = names[:1]
 	}
 	for _, schema := range schemas {

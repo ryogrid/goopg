@@ -1,0 +1,278 @@
+-- USAGE on a schema: named in a statement, in the search path, in what was
+-- looked up when a view, a default or a function was created.
+create role u_o;
+create role u_a;
+create schema us;
+create schema us2;
+create table us.t (a int primary key, b text collate "C");
+insert into us.t values (1, 'x');
+create function us.f() returns int language sql as 'select 1';
+create function us.g(a us.t) returns int language sql as 'select 1';
+create function us.plus(int, int) returns int language sql as 'select $1 + $2';
+create operator us.<+> (function = us.plus, leftarg = int, rightarg = int);
+create aggregate us.agg(int) (sfunc = us.plus, stype = int, initcond = 0);
+create sequence us.s;
+create type us.ty as enum ('a', 'b');
+create domain us.d as int;
+create type us.c as (x int);
+create collation us.coll from "C";
+create view us.v as select * from us.t;
+create view v_out as select t.a, us.f() as f, 'b'::us.ty as e, 'us.t'::regclass::text = 'us.t' as r, 1 operator(us.<+>) 2 as o from us.t;
+create table d_out (a int default nextval('us.s'), e us.ty default 'b', c int default us.f());
+create function fdef() returns int language sql security definer as 'select a from us.t';
+create function finv() returns int language sql as 'select a from us.t';
+create function fatom() returns int language sql begin atomic select a from us.t; end;
+create function fpl() returns int language plpgsql as 'begin return (select a from us.t); end';
+create function fpld() returns int language plpgsql security definer as 'begin return (select a from us.t); end';
+grant select, insert, update, delete on us.t, us.v, v_out, d_out to u_a;
+grant usage on sequence us.s to u_a;
+grant create on schema public to u_a;
+grant usage on schema us to u_a;
+set role u_a;
+prepare p as select * from us.t;
+execute p;
+begin;
+declare c cursor for select * from us.t;
+fetch c;
+commit;
+reset role;
+revoke usage on schema us from u_a;
+set role u_a;
+execute p;
+deallocate p;
+-- by name
+select * from us.t;
+select * from us.nothing;
+select * from us.v;
+select nothing from us.t;
+select us.t.a from us.t;
+select us.f();
+select us.nothing();
+select us.agg(1);
+select 1 operator(us.<+>) 2;
+select 'a'::us.ty;
+select cast(1 as us.d);
+select null::us.ty[];
+select us.ty 'a';
+select nextval('us.s');
+select nextval('us.s'::regclass);
+select nextval(('us.' || 's')::text);
+select currval('us.s');
+select setval('us.s', 1);
+select 'us.t'::regclass;
+select 'us.nothing'::regclass;
+select '"us".t'::regclass;
+select 'us.f'::regproc;
+select 'us.f()'::regprocedure;
+select 'us.ty'::regtype;
+select 'us.<+>'::regoper;
+select 'us.<+>(int,int)'::regoperator;
+select 'us.coll'::regcollation;
+select to_regclass('us.t');
+select to_regclass('nothing.t');
+select to_regtype('us.ty');
+select has_table_privilege('us.t', 'select');
+select has_schema_privilege('us', 'usage');
+select pg_get_serial_sequence('us.t', 'a');
+insert into us.t values (2);
+update us.t set b = 'y';
+delete from us.t;
+merge into us.t using d_out on false when not matched then insert values (3);
+with w as (select * from us.t) select 1;
+select 1 where exists (select from us.t);
+select (select a from us.t);
+copy us.t to stdout;
+copy (select * from us.t) to stdout;
+explain select * from us.t;
+begin;
+declare c cursor for select * from us.t;
+rollback;
+create temp table x as select * from us.t;
+create view x as select * from us.t;
+create table x (a us.ty);
+create table x (a int references us.t);
+create table x (like us.t);
+create table x () inherits (us.t);
+create table us.x (a int);
+create table us.t (a int);
+create function x(us.ty) returns int language sql as 'select 1';
+create function x() returns us.ty language sql as 'select null';
+create index on us.t (a);
+alter table us.t add column z int;
+alter sequence us.s restart;
+alter type us.ty add value 'c';
+alter function us.f() stable;
+drop table us.t;
+drop table if exists us.t;
+drop table if exists nothing.t;
+drop view us.v;
+drop function us.f();
+drop type us.ty;
+drop sequence us.s;
+begin;
+lock table us.t;
+rollback;
+truncate us.t;
+analyze us.t;
+comment on table us.t is 'x';
+comment on function us.f() is 'x';
+grant select on us.t to public;
+grant select on all tables in schema us to public;
+grant execute on function us.f() to public;
+\set VERBOSITY sqlstate
+do 'begin perform * from us.t; end';
+\set VERBOSITY default
+-- looked up earlier
+select * from v_out;
+insert into d_out default values returning *;
+select fdef();
+\set VERBOSITY sqlstate
+select finv();
+\set VERBOSITY default
+select fatom();
+\set VERBOSITY sqlstate
+select fpl();
+\set VERBOSITY default
+select fpld();
+-- by search path
+set search_path = us, public;
+select current_schemas(false), current_schema();
+select * from t;
+select * from v;
+select f();
+select 1 <+> 2;
+select agg(1);
+select 'a'::ty;
+select 't'::regclass;
+select to_regclass('t');
+select 'ty'::regtype;
+select 'f'::regproc;
+create table made (a int);
+select relnamespace::regnamespace from pg_class where relname = 'made';
+drop table made;
+select pg_table_is_visible(c.oid) from pg_class c where relname = 't' and relnamespace = 'us'::regnamespace;
+-- the plan of one role is not that of the other
+reset role;
+create table us2.w (a int);
+create table w (a text);
+insert into us2.w values (1);
+insert into w values ('public');
+grant select on us2.w, w to u_a;
+set search_path = us2, public;
+select * from w;
+set role u_a;
+select * from w;
+reset role;
+select * from w;
+grant usage on schema us2 to u_a;
+set role u_a;
+select * from w;
+prepare p2 as select * from w;
+execute p2;
+reset role;
+revoke usage on schema us2 from u_a;
+set role u_a;
+execute p2;
+deallocate p2;
+-- create without usage
+reset role;
+reset search_path;
+grant create on schema us2 to u_a;
+set role u_a;
+create table us2.mine (a int);
+select * from us2.mine;
+create view us2.vmine as select 1 as a;
+create function us2.fmine() returns int language sql as 'select 1';
+drop table us2.mine;
+-- system schemas, temporary tables
+select 'pg_catalog.int4'::regtype, 'information_schema.tables'::regclass;
+create temp table tt (a int);
+select * from tt;
+-- public, too, can be closed
+reset role;
+revoke usage on schema public from public;
+set role u_a;
+select * from w;
+select * from public.w;
+select fdef();
+create table z (a int);
+reset role;
+grant usage on schema public to public;
+-- roles that may read all may look up all
+create role u_r;
+grant pg_read_all_data to u_r;
+set role u_r;
+select a from us.t;
+-- the owner of the schema
+reset role;
+alter schema us owner to u_o;
+set role u_o;
+select us.f();
+reset role;
+\c -
+set role u_a;
+select * from us.t;
+select * from v_out;
+reset role;
+-- constraints, defaults, rules and triggers use what the user may not name
+reset role;
+create role i_c; create schema p6; create table p6.pk(a int); create function p6.ok(int) returns bool language sql immutable as 'select $1 > 0';
+create domain p6.dm as int check (p6.ok(value)); create type p6.e as enum('a');create type p6.c as (x int, y p6.e);
+create table o1 (a int, r regclass default 'p6.pk'); create table o2 (a int, r regclass[] default array['p6.pk'::regclass]);create table o3 (a int, r p6.dm); create table o4 (a int, r text default 'p6.pk'::regclass::text);create table o5(a int, r p6.c default row(1,'a')); create table o6 (a int, check ('p6.pk'::regclass::oid > 0));
+create table o7 (a int, r regclass default 'p6.pk'::regclass);create table o8 (a int, r oid default 'p6.pk'::regclass::oid);
+grant all on all tables in schema public to i_c; set role i_c;
+insert into o1 values (1);
+insert into o2 values (1);
+insert into o3 values (1,1);
+insert into o4 values (1);
+insert into o5 values (1);
+insert into o6 values (1);
+insert into o7 values (1);
+insert into o8 values (1);
+insert into o1 values (1, 'p6.pk');
+insert into o1 select 1, 'p6.pk';
+insert into o1 values (1, default);
+update o1 set r = default;
+update o1 set r = 'p6.pk';
+reset role;
+-- a default that was written without the schema
+create role i_e; create schema p9; set search_path = p9, public;
+create function f9() returns int language sql as 'select 5'; create type e9 as enum('a','b'); 
+create table public.c1 (a int default f9(), e e9 default 'a', b int);
+grant all on public.c1 to i_e; reset search_path; set role i_e;
+insert into c1 values (default, default, 1); insert into c1 (b) values (2); insert into c1 (a, b) values (default, 3), (7, 4);
+insert into c1 (b) select 5; update c1 set a = default, e = default where b = 4;
+merge into c1 using (select 9 as x) s on c1.b = 100 when not matched then insert (b) values (9);
+prepare p as insert into c1 values (default, default, $1); execute p(6); execute p(7);
+select * from c1 order by b;
+insert into c1 values (f9());
+reset role;
+-- a prepared statement takes the default of the time it runs
+create table q9 (a int default 1, b int); prepare i9 as insert into q9 values (default, 1); prepare u9 as update q9 set a = default;
+execute i9; alter table q9 alter a set default 2; execute i9; select * from q9; execute u9; select * from q9;
+alter table q9 alter a set default 3; execute u9; select * from q9;
+-- a trigger runs with the rights of the user, also below a function that is
+-- parsed at CREATE
+create schema p7; create table p7.pk (a int); insert into p7.pk values (1);
+create role i_d; grant select on p7.pk to i_d;
+create function b4() returns trigger language plpgsql as 'begin perform * from p7.pk; return new; end';
+create table b5 (a int); create trigger t before insert on b5 for each row execute function b4();
+create function b6() returns int language sql begin atomic insert into b5 values (1); select 1; end;
+create function b7() returns int language plpgsql as 'begin return (select a from p7.pk); end';
+create function b8() returns int language sql begin atomic select b7(); end;
+create materialized view mv as select * from p7.pk; alter materialized view mv owner to i_d;
+grant all on b5 to i_d; set role i_d;
+\set VERBOSITY sqlstate
+insert into b5 values (1);
+select b6();
+select b7();
+select b8();
+\set VERBOSITY default
+refresh materialized view mv;
+select * from mv;
+reset role;
+\restart
+set role u_a;
+select * from us.t;
+select * from v_out;
+insert into d_out default values returning *;

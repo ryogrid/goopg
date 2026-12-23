@@ -1162,6 +1162,8 @@ type Context struct {
 	// holds the SET SESSION AUTHORIZATION target (which is also the session
 	// user in that case). See EffectiveUserName/SessionUserName below.
 	NonSuperuserRole string
+	// allSchemas lifts the check of USAGE on schemas; see withAllSchemas.
+	allSchemas bool
 
 	// SetRoleIsActive mirrors PostgreSQL's SetRoleIsActive flag
 	// (miscinit.c): true while a SET ROLE (as opposed to a plain SET SESSION

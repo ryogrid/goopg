@@ -13433,6 +13433,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args[i] = v
 		}
+		if err := checkSequenceArg(ctx, x, args); err != nil {
+			return NullDatum, err
+		}
 		return evalNextval(args, ctx)
 	case "currval":
 		args := make([]Datum, len(x.Args))
@@ -13443,6 +13446,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args[i] = v
 		}
+		if err := checkSequenceArg(ctx, x, args); err != nil {
+			return NullDatum, err
+		}
 		return evalCurrval(args, ctx)
 	case "setval":
 		args := make([]Datum, len(x.Args))
@@ -13452,6 +13458,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			args[i] = v
+		}
+		if err := checkSequenceArg(ctx, x, args); err != nil {
+			return NullDatum, err
 		}
 		return evalSetval(args, ctx)
 	case "lastval":
@@ -17941,7 +17950,10 @@ case "pg_char_to_encoding":
 		if err != nil || v.IsNull() {
 			return NullDatum, err
 		}
-		out, rerr := regIdentifierInput(NewStringDatum(v.StringValue()), strings.TrimPrefix(name, "to_"), ctx, x.Pos())
+		out, rerr := regIdentifierInput(NewStringDatum(v.StringValue()), strings.TrimPrefix(name, "to_"), ctx, 0)
+		if e, ok := rerr.(*ExecError); ok && e.Code == "42501" { // LookupExplicitNamespace
+			return NullDatum, rerr
+		}
 		if rerr != nil || out.Kind != KindInt {
 			return NullDatum, nil
 		}
@@ -20219,6 +20231,9 @@ func searchPathSchemas(ctx *Context) []string {
 		if slices.Contains(out, s) {
 			continue // recomputeNamespacePath
 		}
+		if ctx != nil && ctx.Catalog != nil && !schemaInPath(ctx, s) {
+			continue
+		}
 		switch s {
 		case "pg_catalog", "information_schema", "public":
 			out = append(out, s)
@@ -20392,6 +20407,14 @@ func castErrPos(x *optimizer.CastExpr) int {
 }
 
 func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	d, err := castValue(ctx, x, v)
+	if err != nil && namesSchemaInConstant(x, err) {
+		return castValue(ctx.withAllSchemas(), x, v)
+	}
+	return d, err
+}
+
+func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {
 		return Datum{}, err

@@ -377,7 +377,7 @@ func resolveColumnDefinition(cat catalog.Catalog, d parser.ColumnDefinition) (ca
 	ctx := &Context{Catalog: im}
 	schemas := []string{"public"}
 	if sp != nil {
-		ctx.CurrentDatabaseOid, schemas = sp.DBOid, sp.GetSchemas()
+		ctx.CurrentDatabaseOid, schemas = sp.DBOid, sp.TablePath()
 	}
 	shown := d.Type.Name
 	if d.Type.Schema != "" {

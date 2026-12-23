@@ -21,6 +21,11 @@ func checkPlanPermissions(ctx *Context, node optimizer.Node) error {
 		}
 		return nil
 	}
+	if ctx.NonSuperuserRole != "" {
+		if err := checkSchemaRefs(ctx, optimizer.PlanSchemas(node)); err != nil {
+			return err
+		}
+	}
 	for i := range perms {
 		if err := checkSystemViewTarget(&perms[i]); err != nil {
 			return err

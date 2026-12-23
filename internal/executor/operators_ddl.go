@@ -88,7 +88,7 @@ func (o *ddlOp) planCatalog() catalog.Catalog {
 // ctxPlanCatalog returns the search-path-aware catalog from a Context.
 // Used throughout the executor for all planner.Plan calls. M0097-0022.
 func ctxPlanCatalog(ctx *Context) catalog.Catalog {
-	return optimizer.WithFdwSession(ctxPlanCatalogBase(ctx), ctx)
+	return optimizer.WithFdwSession(withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)), ctx)
 }
 
 func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
@@ -4337,7 +4337,7 @@ afterExistsCheck:
 				GeneratedExpr:    c.GeneratedExpr,
 				GeneratedAlways:  c.GeneratedAlways,
 				GeneratedVirtual: c.GeneratedVirtual,
-				DefaultExpr:      c.DefaultExpr,
+				DefaultExpr:      typedDefault(catalog.Type{Name: typeName, IsArray: c.Type.IsArray}, c.DefaultExpr),
 				Compression:      c.Compression,
 				Collation:        c.Collation,
 				FDWOptions:       newOptions(c.FDWOptions),
@@ -7141,7 +7141,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	for _, cd := range poc.ColDefaults {
 		for i := range tbl.Columns {
 			if strings.EqualFold(tbl.Columns[i].Name, cd.ColName) {
-				tbl.Columns[i].DefaultExpr = cd.Expr
+				tbl.Columns[i].DefaultExpr = typedDefault(tbl.Columns[i].Type, cd.Expr)
 				break
 			}
 		}
@@ -12715,6 +12715,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				def, err := bindTreeOperators(o.ctx, act.DefaultExpr, exprScope{}, "a default expression")
 				if err != nil {
 					return err
+				}
+				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
+					def = typedDefault(tbl.Columns[n].Type, def)
 				}
 				act.DefaultExpr = def
 			}
@@ -22826,7 +22829,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	// comment) — the raw o.ctx.Catalog previously used here made REFRESH
 	// MATERIALIZED VIEW fail with a bogus error on any non-default database
 	// whose matview's FROM-table lives under that same non-default dbOid.
-	if err := analyzer.Analyze(tbl.View, o.planCatalog()); err != nil {
+	if err := analyzer.Analyze(tbl.View, storedPlanCatalog(o.ctx)); err != nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
 	}
 	// The query runs as the owner (RefreshMatViewByOid).
@@ -22838,7 +22841,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	var selectPlan optimizer.Node
 	if !s.WithNoData {
 		var err error
-		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(tbl.View, o.planCatalog()) }); err != nil {
+		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(tbl.View, storedPlanCatalog(o.ctx)) }); err != nil {
 			return planErrorAsExec(err)
 		}
 	}
@@ -29849,18 +29852,6 @@ func currentWritableSchema(ctx *Context) string {
 		return s
 	}
 	return "public"
-}
-
-// schemaInPath reports whether recomputeNamespacePath keeps the schema for the
-// current role: without USAGE it is not part of the search path.
-func schemaInPath(ctx *Context, schema string) bool {
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if ctx.NonSuperuserRole == "" || !ok || isTempSchemaName(schema) {
-		return true
-	}
-	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	oid := im.SchemaOID(schema, db)
-	return oid == 0 || aclAnyHeld(im, currentRoleOID(im, ctx), schemaACLObject(im, schema, oid, db), []privWant{{letter: 'U'}})
 }
 
 // buildFunctionArgsList returns a comma-separated arg type list for a Routine,
