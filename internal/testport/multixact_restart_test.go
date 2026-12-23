@@ -31,6 +31,11 @@ var multiRows = []struct {
 	{"update committed, KEY SHARE", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 1, 1},
 	{"update of an indexed column rolled back, KEY SHARE", []string{"begin; update m set c = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 0, 0},
 	{"update of an indexed column, KEY SHARE", []string{"begin; update m set b = 1, c = 1 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 1, 1},
+	{"second update of a HOT chain, KEY SHARE", []string{"update m set b = 1 where a = $r", "begin; update m set b = 2 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 2, 2},
+	{"second update of a HOT chain rolled back, KEY SHARE", []string{"update m set b = 1 where a = $r", "begin; update m set b = 2 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 1, 1},
+	{"KEY SHARE, update rolled back, another one", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "update m set b = 2 where a = $r", "2:commit"}, 2, 2},
+	{"KEY SHARE rolled back, update", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "2:rollback", "commit"}, 1, 1},
+	{"KEY SHARE, update, both committed", []string{"2:begin; select from m where a = $r for key share", "update m set b = 1 where a = $r", "2:commit"}, 1, 1},
 	{"delete rolled back", []string{"begin; select from m where a = $r for key share; savepoint s; delete from m where a = $r; rollback to s; commit"}, 0, 0},
 	// The dead index entry says that the row was deleted.
 	{"delete, seen by an index scan", []string{"begin; select from m where a = $r for key share; savepoint s; delete from m where a = $r; release s; commit"}, -1, -1},
