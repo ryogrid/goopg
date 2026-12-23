@@ -20,6 +20,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1274,6 +1275,51 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 	return cands
 }
 
+// CompositeColumns lists the fields of a composite type: CREATE TYPE ... AS (...),
+// or the row type of a table.
+func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
+	if cat == nil || typ.IsArray || typ.Name == "" {
+		return nil, false
+	}
+	name := strings.ToLower(typ.Name)
+	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {
+		cols := make([]Column, len(fs))
+		for i, f := range fs {
+			cols[i] = Column{Name: f.Name, Type: CompositeFieldType(f.ColType), Ordinal: i}
+		}
+		return cols, true
+	}
+	if tbl, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil && tbl.View == nil {
+		return tbl.Columns, true
+	}
+	return nil, false
+}
+
+// CompositeFieldType converts a CompositeField.ColType string (parser tokens
+// joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
+// catalog type: the base name, single-spaced, plus the array flag.
+func CompositeFieldType(colType string) Type {
+	s := strings.ToLower(strings.TrimSpace(colType))
+	isArray := false
+	if i := strings.IndexByte(s, '['); i >= 0 {
+		isArray = true
+		s = s[:i]
+	}
+	if i := strings.IndexByte(s, '('); i >= 0 {
+		s = s[:i]
+	}
+	// A schema-qualified field type ("public . tst_comp_basic_t", as the
+	// parser joins the tokens) names the type by its bare name for the
+	// lookups below — the sibling of the executor's
+	// compositeFieldBaseTypeName. Without it `((a).a).a` on a nested
+	// composite field was 42809 "… which is not a composite type"
+	// (subscription/t/002_types.pl, M0149-0046j).
+	if i := strings.LastIndexByte(s, '.'); i >= 0 {
+		s = s[i+1:]
+	}
+	return Type{Name: strings.Join(strings.Fields(s), " "), IsArray: isArray}
+}
+
 // RoutineResultColumns lists the columns a FROM-clause call of r produces —
 // get_expr_result_type / get_func_result_type (funcapi.c) as
 // transformRangeFunction (parse_clause.c) uses them: one column per output
@@ -1315,10 +1361,11 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 	if retTypeName == "" {
 		retTypeName = "text"
 	}
-	// If the return type is a composite (table) type, expand its columns.
-	if compTbl, ok := cat.LookupTable(parser.ObjectName{Name: retTypeName}); ok && len(compTbl.Columns) > 0 {
-		compositeCols := make([]Column, len(compTbl.Columns))
-		copy(compositeCols, compTbl.Columns)
+	// If the return type is a composite type, expand its columns. The executor
+	// cannot tell the row of a CREATE TYPE with one field from the field.
+	comp, ok := CompositeColumns(cat, r.ReturnType)
+	if ok && (len(comp) > 1 || len(comp) == 1 && len(cat.LookupCompositeTypeFields(strings.ToLower(retTypeName))) == 0) {
+		compositeCols := slices.Clone(comp)
 		for i := range compositeCols {
 			compositeCols[i].Ordinal = i
 			if i < len(colAliases) {

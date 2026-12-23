@@ -134,12 +134,14 @@ func newJoinSpec(natural bool, kind string) *joinSpec {
 type joinQual struct {
 	on    Expr
 	using []string
+	alias string
 }
 
 // buildJoin assembles one JoinExpr and validates the qualifier combination
 // like parseJoinClause (:1329-1360): NATURAL CROSS JOIN rejected.
 func buildJoin(l *lexerState, spec *joinSpec, right RangeVar, q joinQual) JoinExpr {
 	j := NewJoinExpr(spec.pos, spec.jt, spec.natural, right, q.on, q.using)
+	j.UsingAlias = q.alias
 	if spec.jt == JoinCross && spec.natural {
 		l.err = &SyntaxError{Message: "NATURAL CROSS JOIN is not supported", Raw: true, Pos: spec.pos}
 		return j

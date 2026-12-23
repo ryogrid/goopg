@@ -28,3 +28,19 @@ func TestSortByUsingDescFlag(t *testing.T) {
     }
     t.Logf("SortBy: Desc=%v UsingOp=%q", sb.Desc, sb.UsingOp)
 }
+
+func TestJoinUsingAlias(t *testing.T) {
+	stmts, err := Parse("SELECT u.x FROM a JOIN b USING (x) AS u JOIN c USING (y)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joins := stmts[0].(*SelectStmt).FromExprs[0].Joins
+	if len(joins) != 2 || joins[0].UsingAlias != "u" || joins[1].UsingAlias != "" {
+		t.Fatalf("joins %+v", joins)
+	}
+	for _, sql := range []string{"SELECT 1 FROM a JOIN b USING (x) u", "SELECT 1 FROM a JOIN b USING (x) AS u (y)", "SELECT 1 FROM a JOIN b ON true AS u"} {
+		if _, err := Parse(sql); err == nil {
+			t.Errorf("accepted: %s", sql)
+		}
+	}
+}

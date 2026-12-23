@@ -1,0 +1,25 @@
+-- Joins in parentheses on the right side of a join: their tables and conditions.
+create temp table a(id int, x int); insert into a values (1,10),(2,20),(4,40),(null,50);
+create temp table b(id int, y int); insert into b values (1,11),(3,31),(4,41),(4,null);
+create temp table c(id int, z int); insert into c values (1,12),(3,32),(5,52);
+create temp table d(k int, z int); insert into d values (1,100),(5,500);
+select b.*, c.* from a left join (b join c using (id)) on a.id=b.id order by 1;
+select a.ctid is null, b.tableoid::regclass from a right join (b left join c using (id)) on a.id=b.id order by b.id;
+select (select count(*) from b where b.id=a.id) from a left join (b join c using (id)) on b.id=a.id order by 1;
+select * from (a full join b using (id)) full join (c full join d using (z)) on c.id=a.id order by 1,2,3,4,5,6,7;
+select a.x, b.y, c.z from a left join (b left join c on b.id=c.id) on a.id=b.id and c.z is null order by 1,2;
+select a.x, b.y, c.z from a left join (b left join c on b.id=c.id) on a.id=b.id and b.y+c.z>20 order by 1,2;
+select a.x, b.y, c.z from a left join (b left join c on b.id=c.id) on a.id=c.id where a.id=1 order by 1,2;
+select a.x, b.y, c.z from a left join (b left join c on b.id=c.id) on a.id=c.id where a.id=4 order by 1,2;
+select a.x, b.y, c.z from a left join (b join c on b.id=c.id) on a.id=b.id order by 1,2;
+select a.x, b.y, c.z from a left join (b left join c on b.id=c.id and b.y>20) on a.id=b.id and a.x<40 order by 1,2;
+select a.x, b.y, c.z, d.z from a left join (b left join (c left join d on c.id=d.k and d.z>100) on b.id=c.id) on a.id=b.id order by 1,2;
+select a.x, b.y, c.z, d.z from a left join (b left join (c left join d on c.id=d.k) on b.id=c.id and d.k is null) on a.id=b.id and d.z is null order by 1,2;
+select a.x, b.y, c.z, d.z from (a left join b on a.id=b.id) right join (c left join d on c.id=d.k) on b.id=c.id order by 1,2,3;
+select a.x, b.y, c.z from a full join (b full join c on b.id=c.id) on a.id=c.id order by 1,2,3;
+select a.x, b.y, c.z from a join (b full join c on b.id=c.id) on a.id=b.id where c.z<50 order by 1,2,3;
+select a.x, b.y, c.z from a join (b join c on b.id<>c.id) on a.id=b.id, d where a.id<=c.id and d.k=c.id order by 1,2,3;
+select a.x, b.y, c.z from a, lateral (select a.id v) l join (b left join c on b.id=c.id) on b.y>l.v where a.id=c.id order by 1,2,3;
+select a.x, sum(c.z) from a left join (b join c on b.id=c.id) on a.id=b.id group by a.x having count(b.id)=0 order by 1;
+select a.x, b.y from a join (b join c on b.id=c.id) on a.id=b.id for update of b;
+select a.x from a left join (b join c on b.id=c.id) on a.id=b.id for update;

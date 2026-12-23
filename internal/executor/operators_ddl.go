@@ -7834,11 +7834,21 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if len(planSchema) > 0 {
 		// Use plan-derived schema: handles * expansion, multi-table FROM, etc.
 		cols = make([]catalog.Column, len(planSchema))
+		plain := slices.IndexFunc(s.Query.Targets, func(t parser.ResTarget) bool {
+			switch t.Expr.(type) {
+			case *parser.StarExpr, *parser.IndirectionStar:
+				return true // the targets behind it are not at their positions
+			}
+			return false
+		})
+		if plain < 0 {
+			plain = len(s.Query.Targets)
+		}
 		for i, sc := range planSchema {
 			name := ""
 			if i < len(s.Columns) {
 				name = s.Columns[i]
-			} else if i < len(s.Query.Targets) {
+			} else if i < plain {
 				tgt := s.Query.Targets[i]
 				if tgt.Alias != "" {
 					name = tgt.Alias

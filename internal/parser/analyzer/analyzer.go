@@ -78,6 +78,14 @@ type scope struct {
 	// nil for pre-M0016 callers — every existing test path goes
 	// straight through to lookupTable. See M0016-0001.
 	ctes map[string]*catalog.Table
+	// hidden are the entries of this level's range table that cannot be
+	// referenced from here. They are for error messages only.
+	hidden []hiddenRel
+	// siblings marks the scope that a join in parentheses gets from the items
+	// left of it: its rels are for LATERAL items only.
+	siblings bool
+	// checkOn makes buildSelectScopeIn check the join conditions.
+	checkOn bool
 }
 
 // scopeRelIsRelation reports a range entry that names a relation, the only one
@@ -112,6 +120,10 @@ type scopeRel struct {
 	// copy of these columns is canonical. M0097-0003.
 	usingHidden []string
 	joined      *joinedRels // of the first relation of a FROM item
+	usingAs     []scopeRel  // the aliases that joins from here on give to USING
+	function    bool        // a function in FROM
+	// lateral says that a LATERAL item sees this relation, but must not read it.
+	lateral lateralBar
 }
 
 // OuterScopeCarrier is implemented by the planner's per-statement catalog
@@ -161,6 +173,8 @@ func outerScopeOf(cat catalog.Catalog) *scope {
 type OuterRelation struct {
 	Table *catalog.Table
 	Alias string
+	// QualifiedOnly: only `alias.column` finds its columns.
+	QualifiedOnly bool
 }
 
 // OuterScope is an opaque handle to a lexical-scope parent
@@ -176,7 +190,7 @@ type OuterScope struct{ inner *scope }
 func NewOuterScope(cat catalog.Catalog, rels []OuterRelation, parent *OuterScope) *OuterScope {
 	rs := make([]scopeRel, len(rels))
 	for i, r := range rels {
-		rs[i] = scopeRel{table: r.Table, alias: r.Alias}
+		rs[i] = scopeRel{table: r.Table, alias: r.Alias, qualifiedOnly: r.QualifiedOnly}
 	}
 	s := &scope{rels: rs, cat: cat}
 	if parent != nil {
@@ -206,7 +220,7 @@ func (o *OuterScope) Enter(s *parser.SelectStmt, cat catalog.Catalog) (*OuterSco
 		return nil, nil, err
 	}
 	c.rels = rels
-	out, err := outerRelations(rels, nil)
+	out, err := outerRelations(withUsingAliases(rels), nil)
 	return &OuterScope{inner: c}, out, err
 }
 
@@ -372,7 +386,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		return nil
 	}
 
-	ctx := &scope{parent: parent, cat: cat}
+	ctx := &scope{parent: parent, cat: cat, checkOn: true}
 	// CTE definitions are visible to the SELECT body's FROM
 	// clause and to subsequent CTEs in the same WITH list. Build
 	// the CTE map first so resolveTable can find them when
@@ -403,9 +417,6 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 	}
 	if err := analyzeTargets(s.Targets, ctx); err != nil {
 		return err
-	}
-	if s.Where != nil && exprHasWindowFunc(s.Where) {
-		return analyzeError(s.Where.Pos(), "0A000", "window functions are not allowed in WHERE")
 	}
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
@@ -541,6 +552,9 @@ func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
 			}
 			at := slices.IndexFunc(from, func(rv parser.RangeVar) bool { return lockTargetName(rv) == name })
 			if at < 0 {
+				if slices.ContainsFunc(ctx.named(), func(r scopeRel) bool { return r.qualifiedOnly && r.alias == name }) {
+					return analyzeError(pos, "0A000", clause+" cannot be applied to a join")
+				}
 				return analyzeError(pos, "42P01", fmt.Sprintf("relation %q in %s clause not found in FROM clause", name, clause))
 			}
 			switch rv := from[at]; {
@@ -955,24 +969,10 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 	}
 	// Add FROM-clause tables to scope so WHERE / SET expressions can reference
 	// their columns (e.g. `UPDATE t SET i = b.j FROM other b WHERE ...`). M0097-0065.
-	// Use resolveTable (CTE-aware) so modifying CTEs in WITH are found.
-	for _, rv := range s.From {
-		if grouped, err := groupedJoinRels(rv, ctx); err != nil {
-			return err
-		} else if grouped != nil {
-			ctx.rels = append(ctx.rels, grouped...)
-			continue
-		}
-		fromTbl, err := resolveTable(ctx, rv)
-		if err != nil {
-			return err
-		}
-		alias := rv.Alias
-		if alias == "" {
-			alias = rv.Name
-		}
-		ctx.rels = append(ctx.rels, scopeRel{table: fromTbl, alias: alias})
+	if err := ctx.addFromList(s.From); err != nil {
+		return err
 	}
+
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
 	}
@@ -1022,24 +1022,11 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 	}
 	// Add USING-clause tables to scope so WHERE / RETURNING expressions
 	// can reference their columns. Mirrors analyzeUpdate's FROM handling.
-	// M0097-0076. Use resolveTable (CTE-aware) so modifying CTEs in WITH are found.
-	for _, rv := range s.Using {
-		if grouped, err := groupedJoinRels(rv, ctx); err != nil {
-			return err
-		} else if grouped != nil {
-			ctx.rels = append(ctx.rels, grouped...)
-			continue
-		}
-		useTbl, err := resolveTable(ctx, rv)
-		if err != nil {
-			return err
-		}
-		alias := rv.Alias
-		if alias == "" {
-			alias = rv.Name
-		}
-		ctx.rels = append(ctx.rels, scopeRel{table: useTbl, alias: alias})
+	// M0097-0076.
+	if err := ctx.addFromList(s.Using); err != nil {
+		return err
 	}
+
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
 	}
@@ -1052,15 +1039,28 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 }
 
 func analyzeWhere(where parser.Expr, ctx *scope) error {
-	if where == nil {
+	return analyzeCondition(where, ctx, "WHERE", "WHERE")
+}
+
+// analyzeCondition checks the condition of a clause. what names the clause in
+// the message about window functions.
+func analyzeCondition(e parser.Expr, ctx *scope, clause, what string) error {
+	if e == nil {
 		return nil
 	}
-	typ, err := analyzeExpr(where, ctx)
+	if exprHasWindowFunc(e) {
+		return analyzeError(e.Pos(), "42P20", "window functions are not allowed in "+what)
+	}
+	typ, err := analyzeExpr(e, ctx)
 	if err != nil {
 		return err
 	}
 	if !isBooleanLike(typ) {
-		return analyzeError(where.Pos(), "42804", "WHERE condition must be type boolean")
+		if c, ok := e.(*parser.IntegerConst); ok && c.Value == int64(int32(c.Value)) {
+			typ.Name = "int4"
+		}
+		return analyzeError(leftmostPos(e), "42804",
+			fmt.Sprintf("argument of %s must be type boolean, not type %s", clause, catalog.ArgTypeDisplayAlias(typ.Name)))
 	}
 	return nil
 }
@@ -1422,16 +1422,24 @@ func exprHasSRF(e parser.Expr, cat catalog.Catalog) bool {
 }
 
 func analyzeStar(star *parser.StarExpr, ctx *scope) error {
-	if ctx == nil || len(ctx.rels) == 0 {
+	if ctx == nil {
 		return analyzeError(star.Pos(), "42601", "SELECT * with no FROM clause")
 	}
 	if star.Table == "" && star.Schema == "" {
+		if len(ctx.rels) == 0 {
+			return analyzeError(star.Pos(), "42601", "SELECT * with no FROM clause")
+		}
 		return nil
 	}
 	matches := 0
-	for _, rel := range ctx.rels {
-		if scopeRelMatches(rel, star.Table, star.Schema) {
-			matches++
+	for cur := ctx; cur != nil && matches == 0; cur = cur.parent {
+		for _, rel := range cur.named() {
+			if scopeRelMatches(rel, star.Table, star.Schema) {
+				if err := rel.lateralRefError(star.Pos()); err != nil {
+					return err
+				}
+				matches++
+			}
 		}
 	}
 	if matches == 0 {
@@ -2393,8 +2401,8 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 	// (whole-row reference), innermost first. M0146-0047c.
 	if x.Table == "" && x.Schema == "" {
 		for cur := ctx; cur != nil; cur = cur.parent {
-			if ty, ok := wholeRowTypeAt(x, cur); ok {
-				return ty, nil
+			if ty, ok, err := wholeRowTypeAt(x, cur); ok || err != nil {
+				return ty, err
 			}
 		}
 	}
@@ -2402,6 +2410,9 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 		return catalog.Type{}, errorMissingRTE(x.Pos(), x.Schema, x.Table, ctx)
 	}
 	ae := analyzeError(x.Pos(), "42703", fmt.Sprintf("column %q does not exist", x.Column))
+	if ae.Detail, ae.Hint = hiddenColumn(x.Column, ctx); ae.Detail != "" {
+		return catalog.Type{}, ae
+	}
 	// Unqualified miss: PG's errorMissingColumn (parse_relation.c) still
 	// scans the local FROM-clause namespace for a near-miss and hints with
 	// the RTE-qualified name of the match, even though the original
@@ -2447,7 +2458,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 	if x.Table != "" || x.Schema != "" {
 		matches := make([]scopeRel, 0, 1)
 		var deferredBlockErr error
-		for _, rel := range ctx.rels {
+		for _, rel := range ctx.named() {
 			if rel.qualifiedOnly {
 				// Pseudo-tables (e.g. ON CONFLICT's
 				// `excluded`) reach name resolution
@@ -2489,6 +2500,9 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 			return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("table reference %q is ambiguous", x.Table))
 		}
 		matched := matches[0]
+		if err := matched.lateralRefError(x.Pos()); err != nil {
+			return catalog.Type{}, false, err
+		}
 		col, ok := lookupColumn(matched.table, x.Column)
 		if !ok {
 			// `<rel>.tableoid` and `<rel>.ctid`: only a relation has system
@@ -2549,6 +2563,9 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 		if found != nil {
 			return catalog.Type{}, false, analyzeError(x.Pos(), "42702", fmt.Sprintf("column reference %q is ambiguous", x.Column))
 		}
+		if err := rel.lateralRefError(x.Pos()); err != nil {
+			return catalog.Type{}, false, err
+		}
 		t := col.Type
 		found = &t
 	}
@@ -2590,60 +2607,44 @@ func systemColumnType(name string) (catalog.Type, bool) {
 // relation of one scope level — transformColumnRef's refnameNamespaceItem
 // fallback, tried only after the name failed as a column at every level
 // (colNameToVar). The planner's resolveWholeRowAt is the twin. M0146-0047c.
-func wholeRowTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool) {
+func wholeRowTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool, error) {
 	// Whole-row variable: unqualified column name matches a binding alias → composite (text). M0097-0020.
-	for _, rel := range ctx.rels {
-		name := rel.alias
-		if name == "" {
-			name = rel.table.Name
-		}
-		if strings.EqualFold(x.Column, name) {
-			return catalog.Type{Name: "text"}, true
+	for _, rel := range ctx.named() {
+		if strings.EqualFold(x.Column, rel.refname()) {
+			if err := rel.lateralRefError(x.Pos()); err != nil {
+				return catalog.Type{}, false, err
+			}
+			return catalog.Type{Name: "text"}, true, nil
 		}
 	}
-	return catalog.Type{}, false
+	return catalog.Type{}, false, nil
 }
 
-// errorMissingRTE mirrors postgres/src/backend/parser/parse_relation.c's
-// errorMissingRTE(). When a table-qualified reference fails to resolve,
-// PostgreSQL does NOT immediately conclude the relation is absent: it searches
-// the range table a SECOND time ignoring aliases (searchRangeTableForRel), and
-// if the refname names a FROM entry the user renamed with an alias, the real
-// mistake is "you wrote the table's own name where only its alias is visible"
-// (`SELECT foo.* FROM foo f`). Upstream calls that mistake common enough to
-// justify its own message plus a HINT naming the alias. Both branches carry
-// ERRCODE_UNDEFINED_TABLE (42P01) — the bald "missing FROM-clause entry" is
-// only for a refname that matches nothing at all.
-//
-// NOT ported: upstream's middle branch — a range-table entry that exists but is
-// not visible from this part of the query — which adds an errdetail and, for a
-// sub-select, a "you must mark this subquery with LATERAL" hint. goopg's scope
-// chain carries no present-but-invisible entries to key that off (see the
-// deferral ledger row for AI-20260806-011323-016).
+// errorMissingRTE is errorMissingRTE of parse_relation.c, for a name that no
+// visible relation has: 42P01 with the alias that hides the name, or with the
+// entry that cannot be referenced from there, or without either. The planner's
+// twin is errorMissingRTEPlan.
 func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 	for cur := ctx; cur != nil; cur = cur.parent {
 		for _, rel := range cur.rels {
-			// qualifiedOnly rels (the ON CONFLICT `excluded`
-			// pseudo-table) share the target's *catalog.Table; their
-			// alias is a keyword, never a rename the user chose, so
-			// hinting it would be actively misleading.
-			if rel.qualifiedOnly || rel.alias == "" || rel.table == nil {
+			// The alias of `excluded`, `old` and `new` is none that the user chose.
+			if rel.qualifiedOnly || !rel.isEntryFor(schema, table) || strings.EqualFold(rel.refname(), table) {
 				continue
 			}
-			if schema != "" && !rel.table.InSchema(schema) {
+			return analyzeErrorWithHint(pos, "42P01",
+				fmt.Sprintf("invalid reference to FROM-clause entry for table %q", table),
+				fmt.Sprintf("Perhaps you meant to reference the table alias %q.", rel.alias))
+		}
+		for _, h := range cur.hidden {
+			if !h.isEntryFor(schema, table) {
 				continue
 			}
-			// Upstream's guard `strcmp(eref->aliasname, relname) != 0`:
-			// an entry aliased to its own name was not renamed, so there
-			// is no alias to point at.
-			if strings.EqualFold(rel.alias, rel.table.Name) {
-				continue
+			err := analyzeError(pos, "42P01", fmt.Sprintf("invalid reference to FROM-clause entry for table %q", table))
+			err.Detail = fmt.Sprintf("There is an entry for table %q, but it cannot be referenced from this part of the query.", h.refname())
+			if h.ifLateral {
+				err.Hint = "To reference that table, you must mark this subquery with LATERAL."
 			}
-			if strings.EqualFold(table, rel.table.Name) {
-				return analyzeErrorWithHint(pos, "42P01",
-					fmt.Sprintf("invalid reference to FROM-clause entry for table %q", table),
-					fmt.Sprintf("Perhaps you meant to reference the table alias %q.", rel.alias))
-			}
+			return err
 		}
 	}
 	return analyzeError(pos, "42P01", fmt.Sprintf("missing FROM-clause entry for table %q", table))
@@ -2711,7 +2712,19 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 		ordColName = colAliases[len(colAliases)-1]
 		colAliases = colAliases[:len(colAliases)-1]
 	}
-	cols := tableFuncBaseColumns(tf, alias, colAliases)
+	var cols []catalog.Column
+	if len(tf.RowsFuncs) > 0 {
+		for _, f := range tf.RowsFuncs {
+			for _, c := range tableFuncColumns(cat, &parser.TableFuncRef{Name: f.Name, Args: f.Args}, f.Name, nil) {
+				if c.Ordinal = len(cols); c.Ordinal < len(colAliases) {
+					c.Name = colAliases[c.Ordinal]
+				}
+				cols = append(cols, c)
+			}
+		}
+	} else {
+		cols = tableFuncBaseColumns(tf, alias, colAliases)
+	}
 	// A user-defined function the dispatch does not know: its result columns
 	// as the planner's binding has them (M0146-0165).
 	if uc := userFuncColumns(cat, tf, alias, colAliases); uc != nil {
@@ -3020,9 +3033,8 @@ func tableFuncBaseColumns(tf *parser.TableFuncRef, alias string, colAliases []st
 		// unnest(arr1[, arr2, ...]) zips N arrays into N columns. Mirrors
 		// planFromUnnest; the analyzer has no expression-type resolution
 		// available yet at this point in scope-building (lookupTable runs
-		// before the FROM scope exists), so element types fall back to
-		// "text" rather than the array's real element type — sufficient
-		// for column-name resolution (42703), imprecise for typing.
+		// before the FROM scope exists), so the element type is
+		// unknown here, which the checks of operators let pass.
 		n := len(tf.Args)
 		if n == 0 {
 			n = 1
@@ -3036,7 +3048,7 @@ func tableFuncBaseColumns(tf *parser.TableFuncRef, alias string, colAliases []st
 			if i < len(colAliases) && colAliases[i] != "" {
 				name = colAliases[i]
 			}
-			cols[i] = catalog.Column{Name: name, Type: catalog.Type{Name: "text"}, Ordinal: i}
+			cols[i] = catalog.Column{Name: name, Type: catalog.Type{Name: "unknown"}, Ordinal: i}
 		}
 		return cols
 	case "regexp_matches":
@@ -3417,67 +3429,40 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 	}
 	rels := make([]scopeRel, 0, len(s.From))
 	for _, item := range s.FromExprs {
-		var tbl *catalog.Table
-		var err error
-		if item.Base.Subquery != nil {
-			// Derived-table base item: pass accumulated left-side rels as
-			// lateral outer scope so the inner SELECT can resolve correlated
-			// references to earlier FROM items AND to outer-query columns
-			// (via ctx.parent). This mirrors the JOIN lateral path below and
-			// fixes cases like:
-			//   FROM (VALUES(1)) AS x, (SELECT … OFFSET s-1) AS y
-			// where s is a column from an enclosing query. M0097-0065.
-			lateralCtx := &scope{parent: ctx, cat: ctx.cat, rels: append([]scopeRel(nil), rels...)}
-			tbl, err = synthesizeSubqueryTable(ctx.cat, item.Base, lateralCtx)
-		} else {
-			tbl, err = resolveTable(ctx, item.Base)
-		}
+		first := len(rels)
+		base, err := fromItemRels(item.Base, ctx, rels, lateralOK)
 		if err != nil {
 			return nil, err
 		}
-		tbl = applyRangeVarColumnAliases(item.Base, tbl)
-		first := len(rels)
-		if item.Base.GroupedJoinUnaliased {
-			groupedRels, err := buildSelectScopeIn(item.Base.Subquery, &scope{parent: ctx, cat: ctx.cat})
-			if err != nil {
-				return nil, err
-			}
-			rels = append(rels, groupedRels...)
-		} else {
-			rels = append(rels, scopeRel{table: tbl, alias: item.Base.Alias})
-		}
+		rels = append(rels, base...)
 		for _, j := range item.Joins {
-			if err := checkLateralJoinTypeRefs(j, rels); err != nil {
-				return nil, err
+			bar := lateralOK
+			if j.Type == parser.JoinRight || j.Type == parser.JoinFull {
+				bar = lateralJoinType
 			}
-			var rt *catalog.Table
-			if j.Right.Subquery != nil {
-				// LATERAL subquery in a JOIN: pass the accumulated left-side
-				// relations as the outer scope so the inner SELECT can
-				// resolve correlated references like t1.col where t1 is the
-				// left side of the JOIN. M0097-0064.
-				lateralRels := make([]scopeRel, 0)
-				if j.Right.Lateral {
-					lateralRels = append(lateralRels, rels...)
-				}
-				lateralCtx := &scope{parent: ctx, cat: ctx.cat, rels: lateralRels}
-				rt, err = synthesizeSubqueryTable(ctx.cat, j.Right, lateralCtx)
-			} else {
-				rt, err = resolveTable(ctx, j.Right)
-			}
+			right, err := fromItemRels(j.Right, ctx, rels, bar)
 			if err != nil {
 				return nil, err
 			}
-			right, err := groupedJoinRels(j.Right, ctx)
-			if err != nil {
+			if err := checkNameSpace(rels[first:], right); err != nil {
 				return nil, err
-			}
-			if len(right) == 0 {
-				right = []scopeRel{{table: applyRangeVarColumnAliases(j.Right, rt), alias: j.Right.Alias}}
 			}
 			if rels, err = joinRels(j, rels, first, right); err != nil {
 				return nil, err
 			}
+			if ctx.checkOn && j.On != nil {
+				on := &scope{parent: ctx.withoutSiblings(false), cat: ctx.cat, rels: rels[first:], hidden: hideRels(rels[:first], false)}
+				err := nameError(analyzeCondition(j.On, on, "JOIN/ON", "JOIN conditions"))
+				if ae, ok := err.(*AnalyzeError); ok && ae.Code == "42703" && slices.ContainsFunc(on.rels, func(r scopeRel) bool { return r.function }) {
+					err = nil // the columns of a function are not always known here
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		if err := checkNameSpace(rels[:first], rels[first:]); err != nil {
+			return nil, err
 		}
 	}
 	return rels, nil
@@ -3528,79 +3513,9 @@ func outerRelations(rels []scopeRel, err error) ([]OuterRelation, error) {
 	}
 	out := make([]OuterRelation, len(rels))
 	for i, r := range rels {
-		out[i] = OuterRelation{Table: r.table, Alias: r.alias}
+		out[i] = OuterRelation{Table: r.table, Alias: r.alias, QualifiedOnly: r.qualifiedOnly}
 	}
 	return out, nil
-}
-
-// checkLateralJoinTypeRefs rejects a reference from the right side of a RIGHT
-// or FULL join to the join's left side — upstream's check_lateral_ref_ok
-// (parse_relation.c). transformFromClauseItem (parse_clause.c) transforms
-// a JOIN's right input with the left namespace marked p_lateral_only, and
-// p_lateral_ok only when the join type is INNER or LEFT: SQL:2008 keeps the
-// left table in scope but makes reaching it from a RIGHT/FULL right side an
-// error rather than an invisible item.
-//
-// goopg checks the arguments of a table function on the right side — a
-// function in FROM is implicitly LATERAL. Without the check such a reference
-// reached the executor, where `int4_tbl a RIGHT JOIN LATERAL
-// generate_series(0, a.f1)` ran the series up to 2^31 and wedged the regress
-// suite's join case (AI-20261212-002211-001).
-//
-// A LATERAL sub-SELECT on the right side is not checked yet (deferral ledger,
-// 2026-12-12): its body can shadow the left names, so the check belongs in
-// sub-select column resolution.
-func checkLateralJoinTypeRefs(j parser.JoinExpr, left []scopeRel) error {
-	if j.Type != parser.JoinRight && j.Type != parser.JoinFull {
-		return nil
-	}
-	tf := j.Right.TableFunc
-	if tf == nil || len(left) == 0 {
-		return nil
-	}
-	args := append([]parser.Expr(nil), tf.Args...)
-	for _, rf := range tf.RowsFuncs {
-		args = append(args, rf.Args...)
-	}
-	var found *AnalyzeError
-	visit := func(cr *parser.ColumnRef) {
-		if found != nil {
-			return
-		}
-		for _, rel := range left {
-			if rel.table == nil {
-				continue
-			}
-			hit := false
-			if cr.Table != "" {
-				hit = scopeRelMatches(rel, cr.Table, cr.Schema)
-			} else {
-				for _, c := range rel.table.Columns {
-					if strings.EqualFold(c.Name, cr.Column) {
-						hit = true
-						break
-					}
-				}
-			}
-			if hit {
-				refname := rel.alias
-				if refname == "" {
-					refname = rel.table.Name
-				}
-				found = &AnalyzeError{Pos: cr.Pos(), Code: "42P10",
-					Message: fmt.Sprintf("invalid reference to FROM-clause entry for table %q", refname),
-					Detail:  "The combining JOIN type must be INNER or LEFT for a LATERAL reference."}
-				return
-			}
-		}
-	}
-	for _, a := range args {
-		visitColumnRefsOutsideSubqueries(reflect.ValueOf(a), visit, 0)
-		if found != nil {
-			return found
-		}
-	}
-	return nil
 }
 
 // visitColumnRefsOutsideSubqueries calls visit on every *parser.ColumnRef
@@ -3692,15 +3607,21 @@ func expandInnerStarColumns(star *parser.StarExpr, innerCtx *scope) []catalog.Co
 		return nil
 	}
 	qualified := star.Table != "" || star.Schema != ""
+	rels := innerCtx.rels
+	if qualified {
+		for rels = innerCtx.named(); innerCtx.parent != nil && !slices.ContainsFunc(rels, func(r scopeRel) bool { return scopeRelMatches(r, star.Table, star.Schema) }); rels = innerCtx.named() {
+			innerCtx = innerCtx.parent
+		}
+	}
 	var cols []catalog.Column
-	for i := 0; i < len(innerCtx.rels); i++ {
-		rel := innerCtx.rels[i]
+	for i := 0; i < len(rels); i++ {
+		rel := rels[i]
 		if qualified && !scopeRelMatches(rel, star.Table, star.Schema) {
 			continue
 		}
 		if rel.joined != nil && !qualified && !star.OldJoinOrder() {
 			for _, c := range rel.joined.cols {
-				col := innerCtx.rels[i+c.Rel].table.Columns[c.Col]
+				col := rels[i+c.Rel].table.Columns[c.Col]
 				cols = append(cols, catalog.Column{Name: col.Name, Type: col.Type})
 			}
 			i += rel.joined.n - 1
@@ -3721,6 +3642,9 @@ func synthesizeSubqueryTable(cat catalog.Catalog, rv parser.RangeVar, outerCtx *
 	// The inner SelectStmt has no Targets; build the column list from the
 	// explicit alias list (rv.Columns) or synthetic names. M0097-0003.
 	if len(src.ValuesRows) > 0 {
+		if err := checkRelationRefs(src.ValuesRows, outerCtx); err != nil {
+			return nil, err
+		}
 		nCols := len(src.ValuesRows[0])
 		cols := make([]catalog.Column, nCols)
 		for i := 0; i < nCols; i++ {
@@ -3776,6 +3700,12 @@ func synthesizeSubqueryTable(cat catalog.Catalog, rv parser.RangeVar, outerCtx *
 		// IndirectionStar sources fall through to the generic
 		// analyzeExpr path. M0103-0008 rung 7.
 		if is, ok := tgt.Expr.(*parser.IndirectionStar); ok {
+			if !is.OfFunction() {
+				if fields, ok := rowFields(is.Source, innerCtx, cat); ok {
+					cols = append(cols, fields...)
+					continue
+				}
+			}
 			if fc, ok2 := is.Source.(*parser.FuncCall); ok2 {
 				if comp := compositeFuncColumns(fc.Name.Name); comp != nil {
 					for _, c := range comp {
@@ -4878,3 +4808,52 @@ func isIntervalType(t catalog.Type) bool {
 // (typenameType); the executor registers its regtype resolver. nil skips the
 // check. M0149-0001h1a85.
 var TypeNameExists func(cat catalog.Catalog, schema, name string) bool
+
+// rowFields are the columns that `(e).*` stands for, as ExpandRowReference finds
+// them; false if the type of e is not known here.
+func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column, bool) {
+	anonymous := func(elems []parser.Expr) ([]catalog.Column, bool) {
+		cols := make([]catalog.Column, len(elems))
+		for i, el := range elems {
+			t, err := analyzeExpr(el, ctx)
+			if err != nil {
+				return nil, false
+			}
+			cols[i] = catalog.Column{Name: fmt.Sprintf("f%d", i+1), Type: t}
+		}
+		return cols, true
+	}
+	if star, ok := e.(*parser.StarExpr); ok {
+		return expandInnerStarColumns(star, ctx), true
+	}
+	if row, ok := e.(*parser.RowExpr); ok {
+		return anonymous(row.Elems)
+	}
+	if fc, ok := e.(*parser.FuncCall); ok {
+		return anonymous(fc.Args) // ROW(...), see OfFunction
+	}
+	if f, ok := e.(*parser.FieldSelect); ok {
+		of, known := rowFields(f.Arg, ctx, cat)
+		for _, c := range of {
+			if known && strings.EqualFold(c.Name, f.Field) {
+				return catalog.CompositeColumns(cat, c.Type)
+			}
+		}
+		return nil, false
+	}
+	if c, ok := e.(*parser.ColumnRef); ok {
+		for cur := ctx; cur != nil; cur = cur.parent {
+			if t, found, err := resolveColumnRefTypeAt(c, cur); err != nil {
+				return nil, false
+			} else if found {
+				return catalog.CompositeColumns(cat, t)
+			}
+		}
+		return expandInnerStarColumns(&parser.StarExpr{Schema: c.Table, Table: c.Column}, ctx), true
+	}
+	t, err := analyzeExpr(e, ctx)
+	if err != nil {
+		return nil, false
+	}
+	return catalog.CompositeColumns(cat, t)
+}

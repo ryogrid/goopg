@@ -27,6 +27,7 @@ package optimizer
 // wrong-answer bug if reused here (rule #2).
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -342,15 +343,16 @@ func collectOutputColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 	if !collectSublinkOuterNames(s.Where, dst) {
 		return false
 	}
-	for i := range s.FromExprs {
-		for j := range s.FromExprs[i].Joins {
-			jn := &s.FromExprs[i].Joins[j]
-			if jn.Natural {
-				return false
-			}
-			if !collectSublinkOuterNames(jn.On, dst) {
-				return false
-			}
+	return !slices.ContainsFunc(s.FromExprs, func(it parser.FromExpr) bool { return !collectJoinSublinkNames(it, dst) })
+}
+
+func collectJoinSublinkNames(it parser.FromExpr, dst map[string]bool) bool {
+	for _, jn := range it.Joins {
+		if inner, ok := jn.Right.GroupedJoin(); ok && !collectJoinSublinkNames(inner, dst) {
+			return false
+		}
+		if jn.Natural || !collectSublinkOuterNames(jn.On, dst) {
+			return false
 		}
 	}
 	return true
@@ -570,31 +572,41 @@ func collectStmtColumnNames(s *parser.SelectStmt, dst map[string]bool) bool {
 	}
 	// ON clauses: a column that appears ONLY in an ON clause is still read by
 	// the scan beneath it.
-	for i := range s.FromExprs {
-		if !collectRangeVarColumnNames(&s.FromExprs[i].Base) {
+	for _, it := range s.FromExprs {
+		if !collectJoinColumnNames(it, dst) {
 			return false
-		}
-		for j := range s.FromExprs[i].Joins {
-			jn := &s.FromExprs[i].Joins[j]
-			if !collectRangeVarColumnNames(&jn.Right) {
-				return false
-			}
-			// USING(c) and NATURAL both name columns on both sides; NATURAL
-			// does not even spell them out, so it declines.
-			if jn.Natural {
-				return false
-			}
-			for _, u := range jn.Using {
-				dst[u] = true
-				dst[neededUnqualKey(u)] = true
-			}
-			if !collectExprColumnNames(jn.On, dst) {
-				return false
-			}
 		}
 	}
 	for i := range s.From {
 		if !collectRangeVarColumnNames(&s.From[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func collectJoinColumnNames(it parser.FromExpr, dst map[string]bool) bool {
+	if !collectRangeVarColumnNames(&it.Base) {
+		return false
+	}
+	for _, jn := range it.Joins {
+		if inner, ok := jn.Right.GroupedJoin(); ok {
+			if !collectJoinColumnNames(inner, dst) {
+				return false
+			}
+		} else if !collectRangeVarColumnNames(&jn.Right) {
+			return false
+		}
+		// USING(c) and NATURAL both name columns on both sides; NATURAL
+		// does not even spell them out, so it declines.
+		if jn.Natural {
+			return false
+		}
+		for _, u := range jn.Using {
+			dst[u] = true
+			dst[neededUnqualKey(u)] = true
+		}
+		if !collectExprColumnNames(jn.On, dst) {
 			return false
 		}
 	}

@@ -381,7 +381,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.target = true
 		// PostgreSQL joins the append of a tree's members. A join of one member
 		// that also changes it would show its rows to the joins of the others.
-		scan.joinsHere = t.Root != nil || !targetJoinsSafe(from, ctx)
+		scan.joinsHere = t.Root != nil
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil

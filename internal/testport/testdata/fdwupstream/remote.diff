@@ -95,90 +95,73 @@
 # 	SELECT t1."C 1" FROM "S 1"."T 1" t1 left join ft1 t2 join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10;
 -                                                                       QUERY PLAN                                                                        
 ----------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                                                QUERY PLAN                                                                                                                
-+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++                                                                           QUERY PLAN                                                                           
++----------------------------------------------------------------------------------------------------------------------------------------------------------------
   Limit
 -   Output: t1."C 1"
--   ->  Merge Right Join
++   Output: t1."C 1", c2, c3, c4, c5, c6, c7, c8, t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8, t3.c1, t3.c2, t3.c3, t3.c4, t3.c5, t3.c6, t3.c7, t3.c8
+    ->  Merge Right Join
 -         Output: t1."C 1"
 -         Inner Unique: true
--         Merge Cond: (t3.c1 = t1."C 1")
--         ->  Foreign Scan
--               Output: t3.c1
--               Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
++         Output: t2.c1, t3.c1, t1."C 1"
+          Merge Cond: (t3.c1 = t1."C 1")
+          ->  Foreign Scan
+                Output: t3.c1
+                Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
 -               Remote SQL: SELECT r3."C 1" FROM ("S 1"."T 1" r2 INNER JOIN "S 1"."T 1" r3 ON (((r3."C 1" = r2."C 1")))) ORDER BY r2."C 1" ASC NULLS LAST
--         ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
--               Output: t1."C 1"
-+   Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, c1, c2, c3, c4, c5, c6, c7, c8, c1, c2, c3, c4, c5, c6, c7, c8
-+   ->  Hash Left Join
-+         Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, c1, c2, c3, c4, c5, c6, c7, c8, c1, c2, c3, c4, c5, c6, c7, c8
-+         Hash Cond: (t1."C 1" = c1)
-+         ->  Seq Scan on "S 1"."T 1" t1
-+               Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
-+         ->  Hash
-+               ->  Foreign Scan
-+                     Output: t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8, t3.c1, t3.c2, t3.c3, t3.c4, t3.c5, t3.c6, t3.c7, t3.c8
-+                     Relations: (public.ft1 t2) INNER JOIN (public.ft2 t3)
-+                     Remote SQL: SELECT r6."C 1", r6.c2, r6.c3, r6.c4, r6.c5, r6.c6, r6.c7, r6.c8, r7."C 1", r7.c2, r7.c3, r7.c4, r7.c5, r7.c6, r7.c7, r7.c8 FROM ("S 1"."T 1" r6 INNER JOIN "S 1"."T 1" r7 ON (((r7."C 1" = r6."C 1"))))
- (12 rows)
++               Remote SQL: SELECT r3."C 1" FROM ("S 1"."T 1" r2 INNER JOIN "S 1"."T 1" r3 ON (((r2."C 1" = r3."C 1")))) ORDER BY r3."C 1" ASC NULLS LAST
+          ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
+                Output: t1."C 1"
+-(12 rows)
++(11 rows)
 #### 316 join,output,unique,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF)
 # 	SELECT t1."C 1", t2.c1, t3.c1 FROM "S 1"."T 1" t1 left join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10;
--                                                                            QUERY PLAN                                                                            
--------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                                               QUERY PLAN                                                                                                                
-+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                             QUERY PLAN                                                                            
+ ------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Limit
 -   Output: t1."C 1", t2.c1, t3.c1
--   ->  Merge Right Join
++   Output: t1."C 1", c2, c3, c4, c5, c6, c7, c8, t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8, t3.c1, t3.c2, t3.c3, t3.c4, t3.c5, t3.c6, t3.c7, t3.c8
+    ->  Merge Right Join
 -         Output: t1."C 1", t2.c1, t3.c1
 -         Inner Unique: true
--         Merge Cond: (t3.c1 = t1."C 1")
--         ->  Foreign Scan
++         Output: t2.c1, t3.c1, t1."C 1"
+          Merge Cond: (t3.c1 = t1."C 1")
+          ->  Foreign Scan
 -               Output: t3.c1, t2.c1
--               Relations: (public.ft2 t3) LEFT JOIN (public.ft1 t2)
--               Remote SQL: SELECT r3."C 1", r2."C 1" FROM ("S 1"."T 1" r3 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r3."C 1")))) ORDER BY r3."C 1" ASC NULLS LAST
--         ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
--               Output: t1."C 1"
-+   Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, c1, c2, c3, c4, c5, c6, c7, c8, c1, c2, c3, c4, c5, c6, c7, c8
-+   ->  Hash Left Join
-+         Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, c1, c2, c3, c4, c5, c6, c7, c8, c1, c2, c3, c4, c5, c6, c7, c8
-+         Hash Cond: (t1."C 1" = c1)
-+         ->  Seq Scan on "S 1"."T 1" t1
-+               Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
-+         ->  Hash
-+               ->  Foreign Scan
-+                     Output: t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8, t3.c1, t3.c2, t3.c3, t3.c4, t3.c5, t3.c6, t3.c7, t3.c8
-+                     Relations: (public.ft1 t2) FULL JOIN (public.ft2 t3)
-+                     Remote SQL: SELECT r6."C 1", r6.c2, r6.c3, r6.c4, r6.c5, r6.c6, r6.c7, r6.c8, r7."C 1", r7.c2, r7.c3, r7.c4, r7.c5, r7.c6, r7.c7, r7.c8 FROM ("S 1"."T 1" r6 FULL JOIN "S 1"."T 1" r7 ON (((r6."C 1" = r7."C 1"))))
- (12 rows)
++               Output: t2.c1, t3.c1
+                Relations: (public.ft2 t3) LEFT JOIN (public.ft1 t2)
+                Remote SQL: SELECT r3."C 1", r2."C 1" FROM ("S 1"."T 1" r3 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r3."C 1")))) ORDER BY r3."C 1" ASC NULLS LAST
+          ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
+                Output: t1."C 1"
+-(12 rows)
++(11 rows)
 #### 320 join,output,unique,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF)
 # 	SELECT t1."C 1", t2.c1, t3.c1 FROM "S 1"."T 1" t1 full join ft1 t2 full join ft2 t3 on (t2.c1 = t3.c1) on (t3.c1 = t1."C 1") OFFSET 100 LIMIT 10;
 -                                                                            QUERY PLAN                                                                            
 -------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                                            QUERY PLAN                                                                                                             
-+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
++                                                                                        QUERY PLAN                                                                                         
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Limit
 -   Output: t1."C 1", t2.c1, t3.c1
-+   Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, c1, c2, c3, c4, c5, c6, c7, c8, c1, c2, c3, c4, c5, c6, c7, c8
++   Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8, t3.c1, t3.c2, t3.c3, t3.c4, t3.c5, t3.c6, t3.c7, t3.c8
     ->  Merge Full Join
 -         Output: t1."C 1", t2.c1, t3.c1
 -         Inner Unique: true
 -         Merge Cond: (t3.c1 = t1."C 1")
-+         Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, c1, c2, c3, c4, c5, c6, c7, c8, c1, c2, c3, c4, c5, c6, c7, c8
-+         Merge Cond: (t1."C 1" = c1)
++         Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8, t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8, t3.c1, t3.c2, t3.c3, t3.c4, t3.c5, t3.c6, t3.c7, t3.c8
++         Merge Cond: (t1."C 1" = t3.c1)
 +         ->  Seq Scan on "S 1"."T 1" t1
 +               Output: t1."C 1", t1.c2, t1.c3, t1.c4, t1.c5, t1.c6, t1.c7, t1.c8
           ->  Foreign Scan
--               Output: t2.c1, t3.c1
-+               Output: t2.c1, t2.c2, t2.c3, t2.c4, t2.c5, t2.c6, t2.c7, t2.c8, t3.c1, t3.c2, t3.c3, t3.c4, t3.c5, t3.c6, t3.c7, t3.c8
+                Output: t2.c1, t3.c1
                 Relations: (public.ft1 t2) FULL JOIN (public.ft2 t3)
 -               Remote SQL: SELECT r2."C 1", r3."C 1" FROM ("S 1"."T 1" r2 FULL JOIN "S 1"."T 1" r3 ON (((r2."C 1" = r3."C 1")))) ORDER BY r3."C 1" ASC NULLS LAST
 -         ->  Index Only Scan using t1_pkey on "S 1"."T 1" t1
 -               Output: t1."C 1"
 -(12 rows)
-+               Remote SQL: SELECT r6."C 1", r6.c2, r6.c3, r6.c4, r6.c5, r6.c6, r6.c7, r6.c8, r7."C 1", r7.c2, r7.c3, r7.c4, r7.c5, r7.c6, r7.c7, r7.c8 FROM ("S 1"."T 1" r6 FULL JOIN "S 1"."T 1" r7 ON (((r6."C 1" = r7."C 1"))))
++               Remote SQL: SELECT r2."C 1", r3."C 1" FROM ("S 1"."T 1" r2 FULL JOIN "S 1"."T 1" r3 ON (((r2."C 1" = r3."C 1"))))
 +(11 rows)
 #### 366 names
 # EXPLAIN (VERBOSE, COSTS OFF)
@@ -409,7 +392,7 @@
 -   Relations: ((public.ft4 t3) LEFT JOIN (public.ft2 t2)) LEFT JOIN (public.ft2 t1)
 -   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 3" r4 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r4.c1)))) LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) LIMIT 10::bigint OFFSET 10::bigint
 +   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t2) LEFT JOIN (public.ft2 t1))
-+   Remote SQL: SELECT r4.c3, r2.c2, r1."C 1" FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
++   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
  (4 rows)
 #### 557 sort,output,rtindex
 # EXPLAIN (VERBOSE, COSTS OFF)
@@ -547,8 +530,8 @@
     Output: t1.c1, t2.c2, t3.c3
 -   Relations: ((public.ft4 t3) LEFT JOIN (public.ft2 t2)) LEFT JOIN (public.ft2 t1)
 -   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 3" r4 LEFT JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r4.c1)))) LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) LIMIT 10::bigint OFFSET 10::bigint
-+   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t1) FULL JOIN (public.ft2 t2))
-+   Remote SQL: SELECT r4.c3, r1."C 1", r2.c2 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r1 FULL JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
++   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t2) LEFT JOIN (public.ft2 t1))
++   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
  (4 rows)
 #### 589 columns
 # EXPLAIN (VERBOSE, COSTS OFF)
@@ -560,20 +543,6 @@
     Relations: ((public.ft2 t2) LEFT JOIN (public.ft2 t1)) FULL JOIN (public.ft4 t3)
 -   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM (("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) FULL JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
 +   Remote SQL: SELECT r2.c2, r1."C 1", r4.c3 FROM (("S 1"."T 1" r2 LEFT JOIN "S 1"."T 1" r1 ON (((r1."C 1" = r2."C 1")))) FULL JOIN "S 1"."T 3" r4 ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
- (4 rows)
-#### 607 join
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 LEFT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10;
--                                                                                                    QUERY PLAN                                                                                                    
--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                                                   QUERY PLAN                                                                                                    
-+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-  Foreign Scan
-    Output: t1.c1, t2.c2, t3.c3
--   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t1) INNER JOIN (public.ft2 t2))
--   Remote SQL: SELECT r1."C 1", r2.c2, r4.c3 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
-+   Relations: (public.ft4 t3) LEFT JOIN ((public.ft2 t1) LEFT JOIN (public.ft2 t2))
-+   Remote SQL: SELECT r4.c3, r1."C 1", r2.c2 FROM ("S 1"."T 3" r4 LEFT JOIN ("S 1"."T 1" r1 LEFT JOIN "S 1"."T 1" r2 ON (((r1."C 1" = r2."C 1")))) ON (((r2."C 1" = r4.c1)))) LIMIT 10::bigint OFFSET 10::bigint
  (4 rows)
 #### 615 columns
 # EXPLAIN (VERBOSE, COSTS OFF)
@@ -2731,28 +2700,14 @@
 #   USING ft4 LEFT JOIN ft5 ON (ft4.c1 = ft5.c1)
 #   WHERE ft2.c1 > 1200 AND ft2.c1 % 10 = 0 AND ft2.c2 = ft4.c1
 #   RETURNING 100;                          -- can be pushed down
--                                                                                            QUERY PLAN                                                                                             
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                   QUERY PLAN                                                                    
-+-------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                             QUERY PLAN                                                                                             
+ ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Delete on public.ft2
 -   Output: 100
--   ->  Foreign Delete
--         Remote SQL: DELETE FROM "S 1"."T 1" r1 USING ("S 1"."T 3" r2 LEFT JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1)))) WHERE ((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)) AND (((r1."C 1" % 10) = 0))
--(4 rows)
 +   Output: ?column?
-+   Remote SQL: DELETE FROM "S 1"."T 1" WHERE ctid = $1
-+   ->  Nested Loop
-+         Output: ft2.c1, ft2.c2, ft2.ctid, ft4.c1, ft4.c2, ft5.c1, ft5.c2
-+         Join Filter: (ft2.c2 = ft4.c1)
-+         ->  Foreign Scan on public.ft2
-+               Output: ft2.c2, ft2.ctid
-+               Remote SQL: SELECT c2, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1200)) AND ((("C 1" % 10) = 0)) FOR UPDATE
-+         ->  Foreign Scan
-+               Output: ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3
-+               Relations: (public.ft4) LEFT JOIN (public.ft5)
-+               Remote SQL: SELECT r2.c1, r2.c2, r2.c3, r3.c1, r3.c2, r3.c3 FROM ("S 1"."T 3" r2 LEFT JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1))))
-+(13 rows)
+    ->  Foreign Delete
+          Remote SQL: DELETE FROM "S 1"."T 1" r1 USING ("S 1"."T 3" r2 LEFT JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1)))) WHERE ((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)) AND (((r1."C 1" % 10) = 0))
+ (4 rows)
 #### 1580 output
 # EXPLAIN (verbose, costs off)
 # UPDATE ft2 AS target SET (c2, c7) = (

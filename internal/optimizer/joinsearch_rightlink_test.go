@@ -201,15 +201,11 @@ func TestSeamRightLinkOnQualDestinations(t *testing.T) {
 	}
 }
 
-// TestSeamDeclinesAnOuterLinkUnderARightLinksNullableSide: the walk's
-// on-spine flag marks PRESERVED-side descent, and a RIGHT link's left input
-// is its nullable side. An outer link found there — `(a LEFT JOIN b) RIGHT
-// JOIN c`, which is `c LEFT JOIN (a LEFT JOIN b)`, or a second RIGHT — is
-// C-04c's nullable-side shape and declines, tree untouched. (`a RIGHT JOIN b
-// RIGHT JOIN c` reaches production with its first link already flipped by
-// S9.4; the fixture bypasses that pass, which is the point — the seam must
-// hold on its own.)
-func TestSeamDeclinesAnOuterLinkUnderARightLinksNullableSide(t *testing.T) {
+// TestSeamSearchesAnOuterLinkOnANullableSide: `(a LEFT JOIN b) RIGHT JOIN c` is
+// `c LEFT JOIN (a LEFT JOIN b)`. Each condition is applied once, at its own join:
+// the lower one, applied again above, would drop rows that the upper join keeps.
+// A WHERE condition on a stays above both.
+func TestSeamSearchesAnOuterLinkOnANullableSide(t *testing.T) {
 	names := []string{"a", "b", "c"}
 	for _, from := range []string{
 		"a LEFT JOIN b ON a.x = b.x RIGHT JOIN c ON b.x = c.x",
@@ -218,15 +214,20 @@ func TestSeamDeclinesAnOuterLinkUnderARightLinksNullableSide(t *testing.T) {
 		node, ctx := seamChainFromSQL(t, names, []int64{100_000, 50_000, 10}, from)
 		pred := seamLocal(names, 0)
 		out, residual, used := tryPGShapedJoinSearch(node, pred, ctx, nil)
-		if used {
-			t.Fatalf("%q: the seam searched an outer link on a RIGHT link's nullable side", from)
+		if !used {
+			t.Fatalf("%q: declined", from)
 		}
-		if out != node || residual != pred {
-			t.Fatalf("%q: the seam altered its inputs while declining", from)
+		if f, ok := out.(*Filter); !ok || f.Predicate != pred || residual != nil {
+			t.Errorf("%q: %T, residual %v, want a Filter with the WHERE condition above the joins", from, out, residual)
+		}
+		joins := rfjJoins(out)
+		if len(joins) != 2 {
+			t.Fatalf("%q: %d joins", from, len(joins))
+		}
+		for _, j := range joins {
+			if n := len(splitAnd(j.Predicate)); n != 1 || (j.Type != JoinTypeLeft && j.Type != JoinTypeRight) {
+				t.Errorf("%q: join of type %v with %d conditions, want an outer join with one", from, j.Type, n)
+			}
 		}
 	}
-	// And the preserved-side stack is admitted: RIGHT under LEFT is covered
-	// by TestSeamPlansARightLinkUnderALeftLinkInOneProblem; here, LEFT under
-	// RIGHT's preserved side cannot occur (the preserved side is one leaf),
-	// so the spine below a RIGHT link is always an inner chain.
 }

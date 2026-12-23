@@ -2,8 +2,10 @@ package analyzer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -40,7 +42,7 @@ func JoinColumns(j parser.JoinExpr, left, right []JoinColumn) (cols []JoinColumn
 		if err != nil {
 			return nil, nil, err
 		}
-		if j.Type == parser.JoinRight { // buildMergedJoinVar
+		if j.WrittenType() == parser.JoinRight { // buildMergedJoinVar
 			l = r
 		}
 		cols = append(cols, l)
@@ -136,5 +138,52 @@ func joinRels(j parser.JoinExpr, rels []scopeRel, first int, right []scopeRel) (
 	}
 	right[0].joined = nil
 	left[0].joined = &joinedRels{n: len(left) + len(right), cols: cols}
-	return append(rels, right...), nil
+	rels = append(rels, right...)
+	if j.UsingAlias != "" {
+		as := &catalog.Table{Name: j.UsingAlias}
+		for _, c := range cols[:len(using)] {
+			as.Columns = append(as.Columns, catalog.Column{Name: c.Name, Type: rels[first+c.Rel].table.Columns[c.Col].Type})
+		}
+		u := scopeRel{table: as, alias: j.UsingAlias, qualifiedOnly: true}
+		if err := checkNameSpace(rels[first:], []scopeRel{u}); err != nil {
+			return nil, err
+		}
+		rels[first].usingAs = append(slices.Clip(rels[first].usingAs), u)
+	}
+	return rels, nil
+}
+
+// named are the relations of s with the aliases of its joins, for a name that is
+// qualified or means the whole row.
+func (s *scope) named() []scopeRel {
+	return withUsingAliases(s.rels)
+}
+
+func withUsingAliases(rels []scopeRel) []scopeRel {
+	out := rels[:len(rels):len(rels)]
+	for _, r := range rels {
+		for _, u := range r.usingAs {
+			u.lateral = r.lateral
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// checkNameSpace is checkNameSpaceConflicts (parse_relation.c). Its error has no
+// position.
+func checkNameSpace(a, b []scopeRel) error {
+	named := withUsingAliases(b)
+	for _, x := range withUsingAliases(a) {
+		for _, y := range named {
+			if x.refname() == "" || x.refname() != y.refname() {
+				continue
+			}
+			if x.alias == "" && y.alias == "" && x.table.OID != 0 && y.table.OID != 0 && x.table.OID != y.table.OID {
+				continue // the same name in two schemas
+			}
+			return &AnalyzeError{Code: "42712", Message: fmt.Sprintf("table name %q specified more than once", x.refname())}
+		}
+	}
+	return nil
 }
