@@ -8,7 +8,6 @@ package autovacuum
 import (
 	"context"
 	"log/slog"
-	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -21,7 +20,6 @@ import (
 	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
-	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -197,10 +195,6 @@ func (l *Launcher) tick(ctx context.Context, log *slog.Logger) {
 	}
 }
 
-// lockIdentity is the launcher's in the lock table; sessions count theirs up from
-// 1.
-const lockIdentity = lmgr.BackendID(math.MaxUint32)
-
 // runVacuum executes one autovacuum pass for a table. Anti-wraparound passes
 // run aggressively and ignore VM skips; regular passes skip all-visible pages
 // and honor the relfrozenxid skip-guard.
@@ -233,7 +227,7 @@ func (l *Launcher) runVacuum(log *slog.Logger, tbl *catalog.Table,
 	vo := vacuum.VacuumOptions{
 		FSM: l.FSM, VM: l.VM, FreezeBelow: freezeBelow, Aggressive: aggressive,
 		Truncate: true, FailsafeAge: p.failsafeAge,
-		LockForTruncate: executor.TruncateLocker(rel.DBOid, tbl.OID, lockIdentity),
+		LockForTruncate: executor.TruncateLocker(rel.DBOid, tbl.OID, 0),
 	}
 	// Cost pacing: autovacuum_vacuum_cost_delay defaults to 2 ms upstream;
 	// limit -1 defers to vacuum_cost_limit (200).

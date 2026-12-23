@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/transam"
@@ -55,12 +56,19 @@ func RelationLockedExclusively(dbOid, relid uint32) bool {
 	return relationLockedByOther(dbOid, relid, 0)
 }
 
+// vacuumIdentity is a lock identity that no session gets: they count from 1. The
+// VACUUM gate keeps two of its users apart.
+const vacuumIdentity = lmgr.BackendID(math.MaxUint32)
+
 // TruncateLocker is VacuumOptions.LockForTruncate for the relation, with the lock
-// identity self. Nothing locks a system catalog that it reads, so their pages
-// stay.
+// identity self, or, if that is 0, as autovacuum has none, with vacuumIdentity.
+// Nothing locks a system catalog that it reads, so their pages stay.
 func TruncateLocker(dbOid, relid uint32, self lmgr.BackendID) func() (vacuum.TruncateLock, bool) {
-	if relid < firstNormalObjectOID || self == 0 {
+	if relid < firstNormalObjectOID {
 		return nil
+	}
+	if self == 0 {
+		self = vacuumIdentity
 	}
 	tag := lmgr.LockTag{DB: dbOid, Rel: relid}
 	return func() (vacuum.TruncateLock, bool) {
