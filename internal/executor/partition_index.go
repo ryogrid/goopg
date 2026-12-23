@@ -77,7 +77,10 @@ func (o *ddlOp) ensurePartitionIndex(pos int, part *catalog.Table, parentIdx *ca
 			return setIndexParent(o.ctx, idx, parentIdx.OID)
 		}
 	}
-	return o.clonePartitionIndex(pos, part, parentIdx)
+	if err := o.clonePartitionIndex(pos, part, parentIdx); err != nil || !isConstraintIndex(parentIdx) {
+		return err
+	}
+	return o.syncConstraintCatalogRow(part)
 }
 
 // withPartitionIndexes runs add, which adds a constraint to tbl, and gives each

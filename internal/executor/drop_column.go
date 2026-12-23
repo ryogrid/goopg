@@ -231,7 +231,7 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 		stampIndexRowsForIndexOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
 		stampConstraintRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
 	}
-	return nil
+	return dropRelationDepend(ctx, idx.OID)
 }
 
 // dropIndexConstraint is ALTER TABLE ... DROP CONSTRAINT for a constraint that

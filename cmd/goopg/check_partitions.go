@@ -230,9 +230,11 @@ func (c *partitionChecker) checkDatabase() error {
 // catalogStates says what goopg_partition_state found in the catalogs, and what
 // was done about it.
 var catalogStates = map[string][2]string{
-	"renamed":  {"the catalog has old names for columns that were renamed in its parent", "wrote the names of renamed columns"},
-	"index":    {"PostgreSQL would not find all of its rows through an index", "built its indexes anew"},
-	"children": {"PostgreSQL does not see the rows of its child tables", "noted for PostgreSQL that it has child tables"},
+	"renamed":    {"the catalog has old names for columns that were renamed in its parent", "wrote the names of renamed columns"},
+	"depend":     {"PostgreSQL would leave parts of it behind when it drops it", "noted for PostgreSQL what belongs to it"},
+	"primarykey": {"PostgreSQL does not know its primary key as a constraint", "noted its primary key as a constraint for PostgreSQL"},
+	"index":      {"PostgreSQL would not find all of its rows through an index", "built its indexes anew"},
+	"children":   {"PostgreSQL does not see the rows of its child tables", "noted for PostgreSQL that it has child tables"},
 }
 
 func (c *partitionChecker) reportStates(table string, states []string, done bool) {

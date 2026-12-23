@@ -8119,6 +8119,9 @@ func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior 
 			for _, dbOid := range tableCatalogDBOids(o.ctx) {
 				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
 			}
+			if err := dropRelationDepend(o.ctx, tbl.OID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -8204,6 +8207,9 @@ func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavi
 			xmax := o.ctx.Tx.XID
 			for _, dbOid := range tableCatalogDBOids(o.ctx) {
 				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
+			}
+			if err := dropRelationDepend(o.ctx, tbl.OID); err != nil {
+				return err
 			}
 		}
 	}
@@ -9038,6 +9044,9 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 					stampIndexRowsForIndexOID(o.ctx, dbOid, idxOID, xmax)
 				}
 			}
+			if err := dropRelationDepend(o.ctx, append(idxOIDs, relOID)...); err != nil {
+				return err
+			}
 		}
 	}
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
@@ -9838,6 +9847,9 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 					stampIndexRowsForIndexOID(o.ctx, dbOid, oid, xmax)
 				}
 			}
+			if err := dropRelationDepend(o.ctx, droppedOIDs...); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -9891,6 +9903,9 @@ func ApplyPendingIndexDrops(ctx *Context, sess *BasicSession) {
 					deleteCatalogRowsForOID(ctx, dbOid, oid, xmax)
 					stampIndexRowsForIndexOID(ctx, dbOid, oid, xmax)
 				}
+			}
+			if err := dropRelationDepend(ctx, droppedOIDs...); err != nil {
+				slog.Warn("the pg_depend rows of a dropped index stay", "err", err)
 			}
 		}
 	}
@@ -10541,6 +10556,11 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					if catalogHeapSyncAvailable(o.ctx) {
 						if syncErr := resyncIndexClassHeapRow(o.ctx, idx); syncErr != nil {
 							return syncErr
+						}
+						if isConstraintIndex(idx) || idx.IsExclusion { // it has the index's name
+							if err := o.syncConstraintCatalogRow(idx.Table); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -11845,6 +11865,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if catalogHeapSyncAvailable(o.ctx) {
 				if syncErr := resyncIndexClassHeapRow(o.ctx, renameIdx); syncErr != nil {
 					return syncErr
+				}
+				if err := o.syncConstraintCatalogRow(tbl); err != nil {
+					return err
 				}
 			}
 			return nil
@@ -13521,14 +13544,8 @@ func (o *ddlOp) adoptExistingIndexAsConstraint(tbl *catalog.Table, act parser.Al
 			return nil, &ExecError{Code: "XX000", Pos: pos, Message: syncErr.Error()}
 		}
 	}
-	// M0143-0003c: a non-PRIMARY adoption (ADD CONSTRAINT ... UNIQUE USING
-	// INDEX) needs a durable pg_constraint row so the new IsConstraint=true
-	// survives a restart — PRIMARY KEY adoption needs none (indisprimary
-	// already carries the signal via M0143-0003a).
-	if !primary {
-		if syncErr := o.syncConstraintCatalogRow(tbl); syncErr != nil {
-			return nil, &ExecError{Code: "XX000", Pos: pos, Message: syncErr.Error()}
-		}
+	if syncErr := o.syncConstraintCatalogRow(tbl); syncErr != nil {
+		return nil, &ExecError{Code: "XX000", Pos: pos, Message: syncErr.Error()}
 	}
 	return idx, nil
 }
@@ -20309,7 +20326,7 @@ func CatalogHeapSyncAvailable(ctx *Context) bool {
 }
 
 // tableHasUniqueConstraintIndex reports whether tbl carries at least one
-// UNIQUE (non-PRIMARY-KEY) constraint-backed index — the same predicate
+// UNIQUE or PRIMARY KEY constraint-backed index — the same predicate
 // syncTableToCatalogHeap's own write loop uses (M0143-0003c). Unlike
 // NamedChecks/NotNullConstraints, a table has no list field for this; the
 // constraint objects ARE the table's indexes, so the resync-dirty gates in
@@ -20317,7 +20334,7 @@ func CatalogHeapSyncAvailable(ctx *Context) bool {
 // instead of checking a length.
 func tableHasUniqueConstraintIndex(ctx *Context, tbl *catalog.Table, dbOid uint32) bool {
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, dbOid) {
-		if idx != nil && idx.Unique && !idx.Primary && idx.IsConstraint {
+		if idx != nil && idx.Unique && (idx.Primary || idx.IsConstraint) {
 			return true
 		}
 	}
@@ -20405,9 +20422,11 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	classRow := buildUserPGClassRow(ctx.Catalog, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	ctx.replacedClassFlags[tbl.OID].keep(classRow, tbl.ViewDef == "")
 	delete(ctx.replacedClassFlags, tbl.OID)
+	keptPrimaryKey := false
 	if row := ctx.replacedPrimaryKeys[tbl.OID]; row != nil {
 		delete(ctx.replacedPrimaryKeys, tbl.OID)
-		if err := rewritePrimaryKeyRow(ctx, tbl, row); err != nil {
+		var err error
+		if keptPrimaryKey, err = rewritePrimaryKeyRow(ctx, tbl, row); err != nil {
 			return err
 		}
 	}
@@ -20477,6 +20496,7 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	// table-persisting DDL path passes through — the caller stamps the old
 	// pg_attrdef rows via deleteCatalogRowsForOID before a re-sync (ALTER), so
 	// this is a fresh write. A real PG standby replays the heap inserts.
+	defaults := map[int16]uint32{}
 	for _, col := range tbl.Columns {
 		if col.Dropped {
 			continue
@@ -20485,9 +20505,11 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 		if adbin == "" {
 			continue
 		}
-		if err := writeAttrdefRow(ctx, tbl.OID, int16(col.Ordinal+1), adbin); err != nil {
+		oid, err := writeAttrdefRow(ctx, tbl.OID, int16(col.Ordinal+1), adbin)
+		if err != nil {
 			return fmt.Errorf("pg_attrdef col %q: %w", col.Name, err)
 		}
+		defaults[int16(col.Ordinal+1)] = oid
 	}
 
 	// root-0031: table inheritance persistence via real pg_inherits HEAP rows
@@ -20603,10 +20625,10 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	// so every UNIQUE constraint (but not a bare unique index) silently
 	// reverted to looking like a bare index after a restart, vanishing from
 	// pg_constraint/pg_dump and failing RENAME CONSTRAINT's
-	// `!Primary && Unique && IsConstraint` guard. PRIMARY KEY needs no new row
-	// here — indisprimary already survives via pg_index (M0143-0003a).
+	// `!Primary && Unique && IsConstraint` guard. goopg knows a PRIMARY KEY by
+	// indisprimary, but PostgreSQL finds the constraint only here.
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, heapDBOid) {
-		if idx == nil || !idx.Unique || idx.Primary || !idx.IsConstraint || idx.Name == "" || idx.OID == 0 {
+		if idx == nil || !idx.Unique || !idx.Primary && !idx.IsConstraint || idx.Primary && keptPrimaryKey || idx.Name == "" || idx.OID == 0 {
 			continue
 		}
 		if err := writeUniqueConstraintRow(ctx, tbl, idx); err != nil {
@@ -20662,6 +20684,9 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 		if err := writeViewRewriteRow(ctx, tbl, viewEvAction); err != nil {
 			return fmt.Errorf("pg_rewrite (view/matview): %w", err)
 		}
+	}
+	if err := syncTableDepend(ctx, tbl, defaults); err != nil {
+		return err
 	}
 
 	// Signal that this transaction wrote to nailed catalog relations (pg_class
@@ -21062,6 +21087,9 @@ func resyncTableClassHeapRowForIndexSet(ctx *Context, tbl *catalog.Table) error 
 	if err := insertPgClassRelnameNspIndexEntry(ctx, tbl.Name, namespaceOIDForSchema(ctx.Catalog, tbl.Schema, dbOid), tid); err != nil {
 		return fmt.Errorf("pg_class_relname_nsp_index resync for %q: %w", tbl.Name, err)
 	}
+	if err := syncTableDepend(ctx, tbl, nil); err != nil {
+		return err
+	}
 	if ctx.TxnMgr != nil {
 		ctx.TxnMgr.SetRelcacheInvalPending()
 	}
@@ -21297,7 +21325,10 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err := o.ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
-	return writeTriggerRow(o.ctx, tbl, &tbl.Triggers[len(was)])
+	if err := writeTriggerRow(o.ctx, tbl, &tbl.Triggers[len(was)]); err != nil {
+		return err
+	}
+	return syncTableDepend(o.ctx, tbl, nil)
 }
 
 // enableDisableTrigger applies ALTER TABLE … ENABLE [ALWAYS | REPLICA] /

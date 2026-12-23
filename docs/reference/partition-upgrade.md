@@ -52,7 +52,8 @@ goopg check-partitions -D <data-directory> --move --convert   # repairs
   tables have in the catalog after a rename in the parent. It notes in the catalog
   which tables have partitions or child tables; without that PostgreSQL finds none of
   their rows if it opens the directory. It builds the indexes of the system catalogs
-  anew in which PostgreSQL would not find all rows. For a hash table it
+  anew in which PostgreSQL would not find all rows, and stores for PostgreSQL the
+  primary keys and what belongs to each table. For a hash table it
   also changes the hash function, so about (n-1)/n of the rows of n partitions
   move. They need their room twice until the next VACUUM.
 

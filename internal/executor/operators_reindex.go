@@ -570,6 +570,9 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 			stampIndexRowsForIndexOID(o.ctx, dbOid, oldOID, xmax)
 			stampConstraintRowsForOID(o.ctx, dbOid, oldOID, xmax)
 		}
+		if err := dropRelationDepend(o.ctx, oldOID); err != nil {
+			return err
+		}
 	}
 	prevFile := idx.RelFileNodeOID
 	undoOID := im.ReassignIndexOID(idx, shadow.rel.RelOid)

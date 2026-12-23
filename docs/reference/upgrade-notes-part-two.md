@@ -375,6 +375,26 @@ PostgreSQL, before anything else is changed, the same can be done for one databa
 PGOPTIONS='-P' reindexdb --system -d <database>
 ```
 
+**Primary keys and dependencies in PostgreSQL.** Older versions did not store a primary key
+as a constraint, nor which columns, defaults, constraints, indexes and triggers belong to
+a table. On such a directory PostgreSQL uses the primary key's index, but knows no
+constraint of its name (`DROP CONSTRAINT`, `ON CONFLICT ON CONSTRAINT` and `GROUP BY` with
+only the key fail), and `DROP TABLE` or `DROP COLUMN` leaves the indexes and the rest
+behind, without an error. New tables are right. `goopg check-partitions
+-D <data-directory> --convert` corrects the others before PostgreSQL opens the directory
+(`noted its primary key as a constraint for PostgreSQL`, `noted for PostgreSQL what belongs
+to it`). Whether a primary key was `DEFERRABLE` is not known any more: it is not. These
+queries show in PostgreSQL what is left (no row should come back):
+
+```sql
+SELECT indrelid::regclass FROM pg_index WHERE indrelid >= 16384 AND indisprimary AND NOT EXISTS
+(SELECT FROM pg_constraint WHERE conindid = indexrelid);
+SELECT oid::regclass FROM pg_class c WHERE oid >= 16384 AND relkind IN ('r', 'p', 'f') AND NOT EXISTS (SELECT FROM pg_depend
+WHERE classid = 'pg_class'::regclass AND objid = c.oid AND refclassid = 'pg_namespace'::regclass);
+```
+
+Functions, types, sequences and views have no such rows yet: drop these in goopg.
+
 **Tables that PostgreSQL does not find.** This affects directories in which the older
 goopg rolled back an `ALTER TABLE`, a `CREATE INDEX` or the like, and that PostgreSQL
 opened afterwards. The older version marked the old catalog rows as deleted at once,
