@@ -8522,13 +8522,12 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		applyRelationDefaultACL(o.ctx, vt, catalog.DefaultACLObjTypeRelation)
 	}
 	if vt != nil && catalogHeapSyncAvailable(o.ctx) {
-		if syncErr := syncTableToCatalogHeap(o.ctx, vt); syncErr != nil {
-			return fmt.Errorf("DDL catalog sync: %w", syncErr)
-		}
 		// CREATE OR REPLACE VIEW assigns a fresh OID (catalog.CreateView), so
 		// the old view's now-orphaned pg_class/pg_attribute rows must be
 		// stamped deleted — otherwise loadUserTablesFromHeap would register
 		// both the old and new OID under the same name after a restart.
+		// Stamped before the new rows go in: the old rowtype still holds the
+		// view's type name, which the new rowtype takes (M0149-0001h1a36).
 		if oldViewOID != 0 && oldViewOID != vt.OID {
 			if xidErr := o.ctx.MaterializeWriterXID(); xidErr == nil {
 				xmax := o.ctx.Tx.XID
@@ -8536,6 +8535,9 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 					deleteCatalogRowsForOID(o.ctx, dbOid, oldViewOID, xmax)
 				}
 			}
+		}
+		if syncErr := syncTableToCatalogHeap(o.ctx, vt); syncErr != nil {
+			return fmt.Errorf("DDL catalog sync: %w", syncErr)
 		}
 	}
 	// Register view→PK-constraint dependencies so DROP CONSTRAINT RESTRICT
@@ -19982,6 +19984,48 @@ func sameRoutineType(a, b parser.ColumnType) bool {
 	return an == bn
 }
 
+// checkRoutineTypesOnSearchPath refuses a bare argument or result type (ret,
+// nil for a procedure) that is
+// a domain only outside search_path, as typenameType does for
+// interpret_function_parameter_list (42704 `type d does not exist` at the
+// type, functioncmds.c:266) and compute_return_type (42704 `type "d" does not
+// exist`, no position, functioncmds.c:130). M0110-0001e2d.
+func checkRoutineTypesOnSearchPath(ctx *Context, args []parser.FunctionArg, ret *parser.ColumnType) error {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	var path []string
+	offPath := func(t parser.ColumnType) bool {
+		if t.Schema != "" || t.Name == "" {
+			return false
+		}
+		if path == nil {
+			path = searchPathSchemas(ctx)
+		}
+		return domainOffSearchPath(im, path, ctx.CurrentDatabaseOid, t.Name)
+	}
+	display := func(t parser.ColumnType) string {
+		if t.IsArray {
+			return t.Name + "[]"
+		}
+		return t.Name
+	}
+	for _, a := range args {
+		if offPath(a.Type) {
+			pos := a.Type.Pos()
+			if pos == 0 {
+				pos = a.Pos()
+			}
+			return &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %s does not exist", display(a.Type))}
+		}
+	}
+	if ret != nil && offPath(*ret) {
+		return &ExecError{Code: "42704", Message: fmt.Sprintf("type %q does not exist", display(*ret))}
+	}
+	return nil
+}
+
 func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	// interpret_function_parameter_list / compute_return_type: USAGE on
 	// every argument type, then the result type (M0148-0001j3).
@@ -19991,6 +20035,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		}
 	}
 	if err := checkTypeUsage(o.ctx, s.ReturnType.Name); err != nil {
+		return err
+	}
+	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, &s.ReturnType); err != nil {
 		return err
 	}
 	rs := routineRegistry(o.ctx)
@@ -20824,6 +20871,11 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 // Routines() registry (M0015 Stage B). Mirror of execCreateFunction
 // but without RETURNS — procedures use OUT/INOUT params instead.
 func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
+	// interpret_function_parameter_list serves CREATE PROCEDURE too.
+	// M0110-0001e2d.
+	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, nil); err != nil {
+		return err
+	}
 	rs := routineRegistry(o.ctx)
 	if rs == nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "CREATE PROCEDURE requires routine registry"}
@@ -21563,29 +21615,41 @@ func deleteRelationRowtypeFromCatalogHeap(ctx *Context, dbOid, relOID uint32, xm
 	}
 	typeRel := storage.RelFileNode{DBOid: dbOid, RelOid: catalog.TypeRelationId, Fork: storage.MainFork}
 	var rowtypes []uint32
+	var names deletedRowtypeNames
 	// pgTypeColumnsPG18 physical offsets: oid 0, typrelid 84, typelem 92.
-	stampCatalogRows(ctx, typeRel, xmax, func(data []byte) bool {
+	// The names are taken from the committed (or own) version only: a
+	// version an aborted rewrite inserted is matched and stamped too.
+	stampCatalogRowsTuple(ctx, typeRel, xmax, func(ht storage.HeapTuple) bool {
+		data := ht.Data
 		if len(data) < 96 || binary.LittleEndian.Uint32(data[84:88]) != relOID {
 			return false
 		}
 		rowtypes = append(rowtypes, binary.LittleEndian.Uint32(data[0:4]))
+		if catalogTupleLive(ctx, ht.Header) {
+			names.rowName = pgTypeRowName(data)
+		}
 		return true
 	})
 	if len(rowtypes) == 0 {
 		return
 	}
-	stampCatalogRows(ctx, typeRel, xmax, func(data []byte) bool {
+	stampCatalogRowsTuple(ctx, typeRel, xmax, func(ht storage.HeapTuple) bool {
+		data := ht.Data
 		if len(data) < 96 {
 			return false
 		}
 		elem := binary.LittleEndian.Uint32(data[92:96])
 		for _, rt := range rowtypes {
 			if elem == rt {
+				if catalogTupleLive(ctx, ht.Header) {
+					names.arrayName = pgTypeRowName(data)
+				}
 				return true
 			}
 		}
 		return false
 	})
+	rememberDeletedRowtypeNames(dbOid, relOID, names)
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 		for _, rt := range rowtypes {
 			im.DeleteTypeHeapTID(rt)
@@ -21711,14 +21775,12 @@ func syncEnumTypeToCatalogHeap(ctx *Context, et *catalog.EnumType) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForEnum(et)); err != nil {
-		return
-	}
-	// Also write the auto-generated array type (`_name`) so a `mood[]` column's
+	// With the auto-generated array type (`_name`) so a `mood[]` column's
 	// atttypid joins to a real pg_type row — pg_dump's getTableAttrs passes the
 	// joined t.oid to format_type, and a missing row renders the column type
-	// blank. DU-002 slice 89.
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForEnumArray(et)); err != nil {
+	// blank. DU-002 slice 89. The array takes makeArrayTypeName's name
+	// (M0149-0001h1a36).
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForEnum(et), buildUserPGTypeRowForEnumArray(et), false, "", ""); err != nil {
 		return
 	}
 	// B2.1d: one pg_enum heap row per label (+ 3502/3503/3534 entries) —
@@ -21833,13 +21895,18 @@ func mirrorTypeCatalogFiles(ctx *Context) {
 // syncEnumTypeToCatalogHeap (pg_type) and syncTableToCatalogHeap (pg_class /
 // pg_attribute + index entries). DU-002 slice 242 (pg_type), slice 243 (relation).
 func syncCompositeTypeToCatalogHeap(ctx *Context, ct *catalog.CompositeType) {
+	syncCompositeTypeToCatalogHeapNamed(ctx, ct, "", "")
+}
+
+// syncCompositeTypeToCatalogHeapNamed is syncCompositeTypeToCatalogHeap for a
+// rewrite: prevBase/prevArray are the type's and its array's stored names
+// before the old rows were stamped, so the array keeps its name
+// (M0149-0001h1a36).
+func syncCompositeTypeToCatalogHeapNamed(ctx *Context, ct *catalog.CompositeType, prevBase, prevArray string) {
 	if ct == nil || !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForComposite(ct)); err != nil {
-		return
-	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForCompositeArray(ct)); err != nil {
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForComposite(ct), buildUserPGTypeRowForCompositeArray(ct), false, prevBase, prevArray); err != nil {
 		return
 	}
 
@@ -21899,14 +21966,12 @@ func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForDomain(d)); err != nil {
-		return
-	}
-	// Also write the auto-generated array type (`_name`) so a `d[]` column's
+	// With the auto-generated array type (`_name`) so a `d[]` column's
 	// atttypid joins to a real pg_type row and pg_dump's format_type renders it
 	// as `public.d[]` rather than the base type's built-in array. DU-002 slice 251
-	// (mirrors syncEnumTypeToCatalogHeap's array-row write).
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForDomainArray(d)); err != nil {
+	// (mirrors syncEnumTypeToCatalogHeap's array-row write). The array takes
+	// makeArrayTypeName's name (M0149-0001h1a36).
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), false, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(ctx)
@@ -21925,16 +21990,12 @@ func syncRangeTypeToCatalogHeap(ctx *Context, rt *catalog.RangeType) {
 	if !catalogHeapSyncAvailable(ctx) {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForRange(rt)); err != nil {
+	// The range and the multirange each with its array, named by
+	// makeArrayTypeName (M0149-0001h1a36).
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForRange(rt), buildUserPGTypeRowForRangeArray(rt), false, "", ""); err != nil {
 		return
 	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForRangeArray(rt)); err != nil {
-		return
-	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForMultirange(rt)); err != nil {
-		return
-	}
-	if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForMultirangeArray(rt)); err != nil {
+	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForMultirange(rt), buildUserPGTypeRowForMultirangeArray(rt), false, "", ""); err != nil {
 		return
 	}
 	// B2.1c: the pg_range row + 3542/2228 entries make the range ↔
@@ -22127,7 +22188,17 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	// typcache must find the pg_type row. M0149-0001h1a34.
 	if tbl.RowTypeOID != 0 {
 		dbArg := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-		if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForRelationArray(ctx.Catalog, tbl, dbArg)); err != nil {
+		// heap_create_with_catalog / RenameTypeInternal: an autogenerated
+		// array type holding the relation's name is renamed out of the way
+		// (moveArrayTypeName), and the rowtype's own array takes
+		// makeArrayTypeName's first free `_name[_N]` (M0149-0001h1a36).
+		ns := relationTypeNamespaceOID(ctx.Catalog, tbl, dbArg)
+		if err := moveRelationTypeNameConflict(ctx, tbl.Name, ns, tbl.RowTypeOID); err != nil {
+			return err
+		}
+		arrayRow := buildUserPGTypeRowForRelationArray(ctx.Catalog, tbl, dbArg)
+		arrayRow[1] = NewStringDatum(relationArrayTypeName(ctx, tbl, ns))
+		if err := writeTypeHeapRowWithIndexes(ctx, arrayRow); err != nil {
 			return fmt.Errorf("pg_type (rowtype array): %w", err)
 		}
 		if err := writeTypeHeapRowWithIndexes(ctx, buildUserPGTypeRowForRelation(ctx.Catalog, tbl, dbArg)); err != nil {
@@ -25512,6 +25583,70 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	return t, name, nil
 }
 
+// domainOffSearchPath reports a bare type name that names only domains in
+// schemas outside the search path. TypenameGetTypid (namespace.c) looks a bare
+// type name up in pg_catalog and then each schema on search_path, so such a
+// name is 42704 "type does not exist" wherever a type name is written. A
+// built-in type, or an enum, composite, range or table row type of that name,
+// still resolves (those registries do not follow search_path yet; see the
+// deferral ledger, M0110-0001e2d). M0110-0001e2d.
+func domainOffSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, name string) bool {
+	if im == nil {
+		return false
+	}
+	name = strings.ToLower(name)
+	if _, exists := im.LookupDomain(name, dbOid); !exists || isBuiltinTypeName(name) {
+		return false
+	}
+	if domainOnSearchPath(im, schemas, dbOid, name) != nil {
+		return false
+	}
+	if _, ok := im.LookupEnum(name); ok {
+		return false
+	}
+	if im.LookupCompositeType(name) != nil {
+		return false
+	}
+	if _, ok := im.LookupRangeType(name); ok {
+		return false
+	}
+	if _, ok := im.LookupRangeTypeByMultirangeName(name); ok {
+		return false
+	}
+	if _, ok := im.LookupTable(parser.ObjectName{Name: name}, dbOid); ok {
+		return false
+	}
+	return true
+}
+
+// domainOnSearchPath is the domain a bare name denotes along search_path
+// (pg_catalog first, then each schema in order), or nil. Each same-named
+// domain's own schema is compared, so a domain the per-schema registry key
+// does not reach (information_schema's) is found too. M0110-0001e2d.
+func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, name string) *catalog.Domain {
+	if dbOid == 0 {
+		dbOid = catalog.DefaultDBOid
+	}
+	name = strings.ToLower(name)
+	var cands []*catalog.Domain
+	for _, d := range im.AllDomains() {
+		if d.DBOid == dbOid && strings.EqualFold(d.Name, name) {
+			cands = append(cands, d)
+		}
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	for _, sch := range append([]string{"pg_catalog"}, schemas...) {
+		for _, d := range cands {
+			if strings.EqualFold(im.SchemaNameForOID(d.EffectiveTypeNamespace()), sch) {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
 // castDomainBase returns the base type name of the domain named name, or ""
 // when name is not a domain (or im is nil).
 func castDomainBase(im *catalog.InMemory, name string) string {
@@ -28671,6 +28806,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// round-trips through pg_dump instead of vanishing as a bare name-only
 		// stub. DU-002 (M0110-0001).
 		if s.IsRange {
+			if err := o.checkRangeTypeNames(s); err != nil {
+				return err
+			}
 			rt, err := cat.RegisterRangeType(s.Name, s.RangeSubtype, s.RangeMultirangeName, s.RangeOpclassName, s.RangeCollationName, o.ctx.CurrentDatabaseOid)
 			if err != nil {
 				// RegisterRangeType reports option-resolution failures (missing
@@ -29434,6 +29572,12 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if s.Schema != "" && o.ctx.Catalog.SchemaOID(s.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
 		return &ExecError{Code: "3F000", Message: fmt.Sprintf("schema %q does not exist", s.Schema)}
 	}
+	// DefineDomain → typenameType: a bare base type that is a domain only
+	// outside search_path does not exist (42704 at the type). M0110-0001e2d.
+	if elem, _ := depTypeRef(s.BaseType); !strings.Contains(s.BaseType, ".") &&
+		domainOffSearchPath(cat, searchPathSchemas(o.ctx), o.ctx.CurrentDatabaseOid, elem) {
+		return &ExecError{Code: "42704", Pos: s.TypePos(), Message: fmt.Sprintf("type %q does not exist", s.BaseType)}
+	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	// Resolve the domain's schema to a namespace OID first: the registry is
 	// keyed per schema (M0110-0001e2a), and pg_type typnamespace records it
@@ -29734,10 +29878,7 @@ func (o *ddlOp) resyncDomainHeapAfterAlter(cat *catalog.InMemory, name string, d
 	if !ok {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForDomain(d)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForDomainArray(d)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)
@@ -29767,8 +29908,9 @@ func (o *ddlOp) resyncCompositeCatalogRows(cat *catalog.InMemory, name string) {
 	if ct == nil || len(ct.Fields) == 0 {
 		return // a base or shell type has no catalog rows (M0150-0021)
 	}
+	prevBase, prevArray := pgTypeStoredName(o.ctx, ct.OID), pgTypeStoredName(o.ctx, ct.ArrayOID)
 	o.deleteCompositeCatalogRows(ct)
-	syncCompositeTypeToCatalogHeap(o.ctx, ct)
+	syncCompositeTypeToCatalogHeapNamed(o.ctx, ct, prevBase, prevArray)
 }
 
 // resyncRangeHeapAfterAlter journals a successful ALTER TYPE (range
@@ -29784,16 +29926,10 @@ func (o *ddlOp) resyncRangeHeapAfterAlter(cat *catalog.InMemory, name string) {
 	if !ok {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForRange(rt)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForRange(rt), buildUserPGTypeRowForRangeArray(rt), true, "", ""); err != nil {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForRangeArray(rt)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForMultirange(rt)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForMultirangeArray(rt)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForMultirange(rt), buildUserPGTypeRowForMultirangeArray(rt), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)
@@ -29811,10 +29947,7 @@ func (o *ddlOp) resyncEnumHeapAfterAlter(cat *catalog.InMemory, name string) {
 	if !ok {
 		return
 	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForEnum(et)); err != nil {
-		return
-	}
-	if err := updateTypeHeapRowWithIndexes(o.ctx, buildUserPGTypeRowForEnumArray(et)); err != nil {
+	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForEnum(et), buildUserPGTypeRowForEnumArray(et), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)

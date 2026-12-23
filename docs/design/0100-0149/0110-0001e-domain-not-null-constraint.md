@@ -216,3 +216,57 @@ does the same; it serves CREATE TABLE, ADD COLUMN and ALTER COLUMN TYPE.
   names by the single / public / lowest-OID rule.
 - The enum, composite and range registries still create unqualified types in
   public.
+
+## M0110-0001e2d — bare domain names in casts and routine signatures
+
+e2c covered column DDL. The other places where a user writes a type name
+still found a domain in any schema. PG resolves each of them with
+typenameType, which calls TypenameGetTypid (pg\_catalog, then search\_path).
+A domain that exists only outside the path is therefore 42704.
+
+One predicate serves every site: `domainOffSearchPath(im, schemas, dbOid,
+name)` in `executor/operators_ddl.go`. It is true when all of these hold:
+
+- the bare name is a registered domain;
+- the name is not a built-in type;
+- no same-named domain lives in pg\_catalog or in a schema on the path
+  (`domainOnSearchPath`);
+- no enum, composite, range, multirange or table row type has that name.
+
+`domainOnSearchPath` compares each candidate domain's own schema
+(`SchemaNameForOID(EffectiveTypeNamespace())`) with the path entries. A
+qualified `schema.name` registry lookup is not used, because the per-schema
+key does not reach information\_schema's domains.
+
+| site | PG source | goopg error |
+|---|---|---|
+| `::d`, `CAST(… AS d)`, `d[]` | transformTypeCast → typenameType | 42704 `type "d" does not exist` at the type (analyzer `TypeNameExists`) |
+| `CREATE DOMAIN d2 AS d` | DefineDomain → typenameType | 42704 `type "d" does not exist` at the base type |
+| `CREATE FUNCTION f(x d)`, `CREATE PROCEDURE p(x d)` | interpret\_function\_parameter\_list | 42704 `type d does not exist` (no quotes) at the type |
+| `RETURNS d` | compute\_return\_type | 42704 `type "d" does not exist`, no position |
+
+The analyzer has no session. `TypeNameExists` peels the catalog wrappers
+(`sessionTypeScope`) to find the outermost `SearchPathCatalog` that has
+`GetSchemas`, and takes the path and the database from it. When there is no
+such layer (a session-less plan), the check is skipped, as before.
+
+**Verification.** `TestDomainBareNameInCastsAndRoutines` covers each site off
+the path and on it, the qualified forms, and the session-less skip.
+`TestCreateFunctionCapturesBareArgTypeSchema` now creates its function with
+`public, offpath` on the path, because PG rejects the bare off-path domain
+argument. A probe against PG 18.3 matched on every statement except the
+domain CHECK on a cast (M0150-0114). For regress, the new build and a HEAD
+worktree gave the same mismatch counts on domain, namespace, create\_type,
+collate, dependency, create\_function\_sql, alter\_table, create\_table,
+polymorphism, create\_cast, typed\_table, rangetypes, enum, plpgsql and psql.
+
+**Not done (M0150-0116).**
+- A cast to a bare name that is on the path still binds through
+  `LookupDomain`'s single / public / lowest-OID rule (expr.go cast arms,
+  `domainCastWithTypmod`, `castDomainBase`). It does not take the first
+  schema on the path. The rejection above is path-correct; the binding is
+  not.
+- Enum, composite and range names, and their CREATE namespace, do not follow
+  search\_path yet.
+- The postmaster's `searchPathSchemas` turns an empty `search_path` into
+  `public`, so `SET search_path = ''` still finds public's domains.

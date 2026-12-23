@@ -263,9 +263,19 @@ func TestCreateFunctionCapturesBareArgTypeSchema(t *testing.T) {
 	if err := runDDL(t, ctx, `CREATE DOMAIN offpath.mydom AS int4`); err != nil {
 		t.Fatalf("CREATE DOMAIN offpath.mydom: %v", err)
 	}
+	// A bare domain name resolves along search_path (TypenameGetTypid), so
+	// the function is created (in public) with offpath on the path; the
+	// renders below then run with offpath off it. M0110-0001e2d.
+	ctx.GetSetting = func(name string) (string, bool) {
+		if name == "search_path" {
+			return "public, offpath", true
+		}
+		return "", false
+	}
 	if err := runDDL(t, ctx, `CREATE FUNCTION g_bare(myenum, mycomp, myrange, mydom, integer) RETURNS int4 LANGUAGE sql AS $$ SELECT 1 $$`); err != nil {
 		t.Fatalf("create function: %v", err)
 	}
+	ctx.GetSetting = nil
 
 	cands := ctx.Catalog.Routines().LookupByName(parser.ObjectName{Name: "g_bare"})
 	if len(cands) != 1 {

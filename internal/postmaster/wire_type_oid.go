@@ -32,6 +32,18 @@ func wireFieldDescription(cat catalog.Catalog, dbOid uint32, name string, t cata
 	}
 }
 
+// setWireTypeOverride applies SchemaColumn.WireTypeOID: the field reports a
+// type the planner represents by a base form. A domain's array type (printtup
+// replaces only a domain by its base, and a domain's array type is an array
+// type) and a relation's rowtype are both varlena with typmod -1.
+// M0149-0001h1a41.
+func setWireTypeOverride(f *libpq.FieldDescription, oid uint32) {
+	if oid == 0 {
+		return
+	}
+	f.TypeOID, f.TypeSize, f.TypeModifier = oid, -1, -1
+}
+
 // wireTypeOID is the type OID of wireFieldDescription.
 func wireTypeOID(cat catalog.Catalog, dbOid uint32, t catalog.Type) uint32 {
 	return resolveWireType(cat, dbOid, t).oid

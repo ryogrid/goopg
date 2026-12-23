@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // TestDomainNotNullConstraint pins M0110-0001e: PG 17+ records a domain's
@@ -260,5 +261,79 @@ func TestDomainBareNameFollowsSearchPath(t *testing.T) {
 	err = runDDL(t, ctx, `CREATE TABLE tq (x public.dd)`)
 	if ee, ok := err.(*ExecError); !ok || ee.Code != "42704" {
 		t.Fatalf("qualified name that is no domain there: got %v, want 42704", err)
+	}
+}
+
+// TestDomainBareNameInCastsAndRoutines: a bare type name in a cast, in CREATE
+// DOMAIN ... AS and in a function's argument or result type finds a domain
+// only along search_path (TypenameGetTypid); one only off the path is 42704,
+// as PG 18.3 reports `(-1)::d`, `CREATE DOMAIN d2 AS d`, `CREATE FUNCTION
+// f(x d)` and `RETURNS d`. M0110-0001e2d.
+func TestDomainBareNameInCastsAndRoutines(t *testing.T) {
+	ctx, cleanup := newFSMFixture(t)
+	defer cleanup()
+	searchPath := `"$user", public`
+	ctx.GetSetting = func(name string) (string, bool) {
+		if name == "search_path" {
+			return searchPath, true
+		}
+		return "", false
+	}
+	for _, sql := range []string{
+		`CREATE SCHEMA ca`,
+		`CREATE DOMAIN ca.cd AS int CHECK (VALUE > 0)`,
+		`CREATE DOMAIN pubd AS text`,
+	} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	want42704 := func(sql string, wantPos bool) {
+		t.Helper()
+		err := runDDL(t, ctx, sql)
+		ee, ok := err.(*ExecError)
+		if !ok || ee.Code != "42704" || (ee.Pos != 0) != wantPos {
+			t.Fatalf("%s: got %v, want 42704 (position %v)", sql, err, wantPos)
+		}
+	}
+	want42704(`CREATE DOMAIN cd2 AS cd`, true)
+	want42704(`CREATE FUNCTION fcd(x cd) RETURNS int LANGUAGE sql AS 'select 1'`, true)
+	want42704(`CREATE FUNCTION fcd() RETURNS cd LANGUAGE sql AS 'select 1'`, false)
+	want42704(`CREATE PROCEDURE pcd(x cd) LANGUAGE sql AS 'select 1'`, true)
+	for _, sql := range []string{
+		`CREATE DOMAIN cd3 AS ca.cd`,
+		`CREATE FUNCTION fq(x ca.cd) RETURNS ca.cd LANGUAGE sql AS 'select x'`,
+		`CREATE FUNCTION fp(x pubd) RETURNS pubd LANGUAGE sql AS 'select x'`,
+	} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+
+	// The analyzer's cast check reads the path from the session layer.
+	im := ctx.Catalog.(*catalog.InMemory)
+	session := catalog.WithSearchPath(im, func() []string { return searchPathSchemas(ctx) })
+	if analyzer.TypeNameExists(session, "", "cd") || analyzer.TypeNameExists(session, "", "cd[]") {
+		t.Fatalf("cast to a domain off search_path must not resolve")
+	}
+	for _, n := range [][2]string{{"ca", "cd"}, {"", "pubd"}, {"", "int4"}} {
+		if !analyzer.TypeNameExists(session, n[0], n[1]) {
+			t.Fatalf("cast to %v must resolve", n)
+		}
+	}
+	searchPath = "ca, public"
+	if !analyzer.TypeNameExists(session, "", "cd") {
+		t.Fatalf("cast to a domain on search_path must resolve")
+	}
+	if err := runDDL(t, ctx, `CREATE DOMAIN cd4 AS cd`); err != nil {
+		t.Fatalf("domain base on search_path: %v", err)
+	}
+	if err := runDDL(t, ctx, `CREATE FUNCTION fon(x cd) RETURNS cd LANGUAGE sql AS 'select x'`); err != nil {
+		t.Fatalf("routine types on search_path: %v", err)
+	}
+	// Without a session layer the check is skipped.
+	searchPath = `"$user", public`
+	if !analyzer.TypeNameExists(im, "", "cd") {
+		t.Fatalf("session-less check must not refuse a domain")
 	}
 }

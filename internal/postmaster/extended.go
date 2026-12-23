@@ -1040,6 +1040,8 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 	fields := make([]libpq.FieldDescription, len(schema))
 	for i, sc := range schema {
 		fields[i] = wireFieldDescription(s.cfg.Catalog, connDBOid, sc.Name, sc.Type)
+		fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
+		setWireTypeOverride(&fields[i], sc.WireTypeOID)
 	}
 	return fields, true
 }

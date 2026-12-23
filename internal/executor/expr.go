@@ -18344,6 +18344,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if len(x.Args) == 2 {
 			// Folded with a set-returning argument kept for its row count
 			// (foldPgTypeof); only the type name is read.
+			if ic, ok := x.Args[0].(*optimizer.IntegerConst); ok {
+				return NewIntDatum(ic.Value), nil // a relation rowtype's OID
+			}
 			if sc, ok := x.Args[0].(*optimizer.StringConst); ok {
 				var cat catalog.Catalog
 				if ctx != nil {
@@ -18372,6 +18375,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// evaluating. M0097-0035.
 			if sc, ok := x.Args[0].(*optimizer.StringConst); ok {
 				return NewIntDatum(int64(pgTypeofOIDForName(cat, sc.Value))), nil
+			}
+			// foldPgTypeof of a whole-row reference: the relation rowtype's
+			// OID. M0149-0001h1a36.
+			if ic, ok := x.Args[0].(*optimizer.IntegerConst); ok {
+				return NewIntDatum(ic.Value), nil
 			}
 			// Runtime path: evaluate arg and map Datum kind to PG type name.
 			// KindString must map to "text" here (NOT the string value).
@@ -21507,6 +21515,26 @@ const unknownPseudoTypeOID = 705
 // multirange types via a live catalog lookup (mirroring the `::regtype`
 // cast's own string->OID resolution). M0122-0005 pg_typeof()::oid follow-up.
 func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
+	// `element[]` is the element type's array type (typarray): a built-in
+	// element's from the array OID table, a user type's from its registry
+	// entry. M0149-0001h1a41.
+	if elem, ok := strings.CutSuffix(name, "[]"); ok && !strings.HasSuffix(elem, "[]") {
+		if eoid := pgTypeofOIDForName(cat, elem); eoid != catalog.OIDText || strings.EqualFold(elem, "text") {
+			if arr := catalog.ArrayOIDForBase(eoid); arr != 0 {
+				return arr
+			}
+			if en, ok := catalog.BuiltinFormatTypeName(eoid); ok {
+				if arr, ok := catalog.BuiltinTypeOIDByFormatName(en + "[]"); ok {
+					return arr
+				}
+			}
+			if cat != nil {
+				if arr := userTypeArrayOID(cat, eoid); arr != 0 {
+					return arr
+				}
+			}
+		}
+	}
 	if name == `"char"` {
 		return catalog.OIDChar
 	}
@@ -21515,6 +21543,14 @@ func pgTypeofOIDForName(cat catalog.Catalog, name string) uint32 {
 	}
 	if oid := catalog.TypeNameToOID(name); oid != catalog.OIDText || strings.EqualFold(name, "text") {
 		return oid
+	}
+	// `record` is what pg_typeof(ROW(…)) reports (RECORDOID); TypeNameToOID
+	// does not map it. Polymorphic pseudo-types are not resolved here: PG
+	// reports the actual argument type there (M0150-0119). M0149-0001h1a36.
+	if strings.EqualFold(name, "record") {
+		if oid, ok := catalog.BuiltinTypeOIDByFormatName("record"); ok {
+			return oid
+		}
 	}
 	// TypeNameToOID falls back to OIDText for any name it doesn't
 	// recognize (the check above already handled genuine "text"), most
@@ -21615,6 +21651,17 @@ func formatIntervalTypmod(typmod int64) string {
 // formatTypeOID implements PostgreSQL's format_type(oid, typemod) built-in.
 // Maps well-known system type OIDs to their SQL display names. Unknown OIDs
 // return "???". Used by psql \d+ meta-commands. M0097-0023.
+// timePrecisionTypeName renders a time / timestamp type with its
+// fractional-seconds precision, as timestamptypmodout / timetypmodout do:
+// `timestamp(2) without time zone`. A negative typmod means no precision.
+// M0149-0001h1a41.
+func timePrecisionTypeName(base, zone string, typmod int64) string {
+	if typmod < 0 {
+		return base + zone
+	}
+	return fmt.Sprintf("%s(%d)%s", base, typmod, zone)
+}
+
 func formatTypeOID(typeOID, typmod int64) string {
 	switch typeOID {
 	case 16:
@@ -21805,20 +21852,20 @@ func formatTypeOID(typeOID, typmod int64) string {
 	case 1022:
 		return "double precision[]"
 	case 1115:
-		// _timestamp: element typmod (timestamp(p)) is carried onto the array;
-		// formatTypeOID(1114) has no typmod decode, so this is the bare name.
-		return "timestamp without time zone[]"
+		// _timestamp: the element typmod (timestamp(p)) is carried onto the
+		// array.
+		return timePrecisionTypeName("timestamp", " without time zone", typmod) + "[]"
 	case 1182:
 		return "date[]"
 	case 1183:
-		// _time: bare name, mirroring scalar 1083 (no typmod decode). Slice 65.
-		return "time without time zone[]"
+		// _time: the element typmod, as scalar 1083. Slice 65.
+		return timePrecisionTypeName("time", " without time zone", typmod) + "[]"
 	case 1270:
-		// _timetz: bare name, mirroring scalar 1266 (no typmod decode). Slice 83.
-		return "time with time zone[]"
+		// _timetz: the element typmod, as scalar 1266. Slice 83.
+		return timePrecisionTypeName("time", " with time zone", typmod) + "[]"
 	case 1185:
-		// _timestamptz: bare name, mirroring scalar 1184. Slice 65.
-		return "timestamp with time zone[]"
+		// _timestamptz: the element typmod, as scalar 1184. Slice 65.
+		return timePrecisionTypeName("timestamp", " with time zone", typmod) + "[]"
 	case 1231:
 		// _numeric: format_type strips the array, formats the element with
 		// the carried typmod, then re-appends []. DU-002 slice 63.
@@ -21846,13 +21893,13 @@ func formatTypeOID(typeOID, typmod int64) string {
 	case 1082:
 		return "date"
 	case 1083:
-		return "time without time zone"
+		return timePrecisionTypeName("time", " without time zone", typmod)
 	case 1266:
-		return "time with time zone"
+		return timePrecisionTypeName("time", " with time zone", typmod)
 	case 1114:
-		return "timestamp without time zone"
+		return timePrecisionTypeName("timestamp", " without time zone", typmod)
 	case 1184:
-		return "timestamp with time zone"
+		return timePrecisionTypeName("timestamp", " with time zone", typmod)
 	case 1186:
 		// interval: atttypmod is the packed INTERVAL_TYPMOD. A bare interval
 		// (typmod -1) is just "interval"; otherwise append the range/precision
@@ -23232,4 +23279,23 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 		parts = append(parts, part)
 	}
 	return strings.ToUpper(tbl.PartitionMethod) + " (" + strings.Join(parts, ", ") + ")"
+}
+
+// userTypeArrayOID is a user type's typarray: the array type the registries
+// record beside the enum / domain / composite / range type of OID oid, 0 when
+// oid is no such type. M0149-0001h1a41.
+func userTypeArrayOID(cat catalog.Catalog, oid uint32) uint32 {
+	if et, ok := cat.LookupEnumByOID(oid); ok {
+		return et.ArrayOID
+	}
+	if d, ok := cat.LookupDomainByOID(oid); ok {
+		return d.ArrayOID
+	}
+	if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
+		return ct.ArrayOID
+	}
+	if rt, ok := cat.LookupRangeTypeByOID(oid); ok {
+		return rt.ArrayOID
+	}
+	return 0
 }

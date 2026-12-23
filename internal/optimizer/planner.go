@@ -304,6 +304,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if st.foreignLeaves && plannerSet.EnableAsyncAppend {
 		markAsyncAppends(node, cat)
 	}
+	// markTargetListOrigins: resorigtbl / resorigcol of a SELECT's output,
+	// for RowDescription (M0149-0001h1a40).
+	if sel, ok := stmt.(*parser.SelectStmt); ok {
+		stampTargetOrigins(sel, node, cat)
+	}
 	return node, int(scope.next - 1), nil
 }
 
@@ -1646,6 +1651,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			typesDiffer := setOpBranchTypesDiffer(acc, right)
 			acc, right = setOpUnifyBranches(seg.opPos, acc, right)
 			right = wrapSetOpBranchWithCasts(seg.opPos, acc.Output(), right)
+			// A deduplicating set operation compares its columns for
+			// equality (get_sort_group_operators). M0149-0001h1a41.
+			if !seg.opAll {
+				if err := checkSetOpEquality(acc.Output(), s); err != nil {
+					return nil, err
+				}
+			}
 			// C-18 (P4-09): the SETOP upper rel's path for this node —
 			// `createSetOpPaths` (windowsetoppaths.go) prices the two
 			// branches and the set work and rebuilds the node through
@@ -3103,6 +3115,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// sorting so ORDER BY is respected. M0097-0005. Gated on empty
 	// DistinctOn (defense-in-depth: both parsers leave Distinct=false for
 	// DISTINCT ON today, but the ast.go contract claims otherwise).
+	// transformDistinctClause: every DISTINCT key needs an equality
+	// operator (M0149-0001h1a41).
+	if s.Distinct && len(s.DistinctOn) == 0 {
+		if err := checkDistinctEquality(out.Output(), s); err != nil {
+			return nil, err
+		}
+	}
 	if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil && distinctKeysAllPinned(s) {
 		// M0146-0113: every distinct key is constant or WHERE-pinned, so
 		// PG's distinct_pathkeys is empty and the DISTINCT is a LIMIT 1
@@ -5572,6 +5591,13 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				Message: fmt.Sprintf("view %q has %d columns but its body produces %d", tbl.QualifiedName(), len(tbl.Columns), n),
 			}
 		}
+		// The view keeps its own rowtype: a whole-row reference to it is
+		// of type reltype, not record (M0149-0001h1a36).
+		if vb.table != nil && tbl.RowTypeOID != 0 {
+			vt := *vb.table
+			vt.RowTypeOID = tbl.RowTypeOID
+			vb.table = &vt
+		}
 		return node, vb, nil
 	}
 	if tbl.Virtual {
@@ -7122,6 +7148,16 @@ func nestedSRFArityOK(fc *FuncCall) bool {
 // executor does not read; buildSelectSrfProjectSet finds the call there.
 func foldPgTypeof(pos int, arg Expr) *FuncCall {
 	args := []Expr{&StringConst{Value: pgTypeofDisplayName(exprType(arg))}}
+	// A whole-row reference to a relation is of the relation's rowtype: the
+	// argument carries the type OID itself (M0149-0001h1a36).
+	if row, ok := arg.(*RowExpr); ok && row.RowTypeOID != 0 {
+		args[0] = &IntegerConst{pos: pos, Value: int64(row.RowTypeOID)}
+	}
+	// A column declared over a domain is of the domain type, not its base
+	// (the Var's vartype is the attribute's atttypid). M0149-0001h1a41.
+	if oid := declaredDomainTypeOID(arg); oid != 0 {
+		args[0] = &IntegerConst{pos: pos, Value: int64(oid)}
+	}
 	if findFirstNestedSRF(arg) != nil {
 		args = append(args, arg)
 	}
@@ -10733,6 +10769,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				}
 			}
 		}
+		if err := checkEqualityType(r, written.Pos()); err != nil {
+			return nil, nil, nil, nil, err
+		}
 		groupExprs = append(groupExprs, r)
 		outputSchema = append(outputSchema, SchemaColumn{Name: groupExprName(r), Type: exprType(r)})
 	}
@@ -11663,6 +11702,23 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			arg, err := resolveExprAfterAggregate(x.Args[0], agg)
 			if err != nil {
 				return nil, err
+			}
+			// A grouped whole-row reference keeps the relation's rowtype:
+			// only the type is read, so take it from the pre-aggregation
+			// resolution (M0149-0001h1a36).
+			// Likewise a grouped column declared over a domain keeps the
+			// domain type (M0149-0001h1a41).
+			_, isCol := x.Args[0].(*parser.ColumnRef)
+			_, isSub := x.Args[0].(*parser.ArraySubscriptExpr)
+			if (isCol || isSub) && agg.input != nil {
+				if pre, perr := resolveExpr(x.Args[0], agg.input); perr == nil {
+					if row, ok := pre.(*RowExpr); ok && row.RowTypeOID != 0 {
+						return foldPgTypeof(x.Pos(), pre), nil
+					}
+					if declaredDomainTypeOID(pre) != 0 {
+						return foldPgTypeof(x.Pos(), pre), nil
+					}
+				}
 			}
 			return foldPgTypeof(x.Pos(), arg), nil
 		}
@@ -17565,7 +17621,22 @@ func expandQualifiedStarToRowExpr(star *parser.StarExpr, ctx *resolveContext) (*
 	for i, sc := range colSchema {
 		types[i] = sc.Type
 	}
-	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types}, nil
+	// `rel.*` naming one relation is a whole-row Var of its rowtype, like a
+	// bare `rel` (M0149-0001h1a36).
+	var rowType uint32
+	if star.Table != "" || star.Schema != "" {
+		for _, b := range ctx.bindings {
+			if b.notReferenceable || b.pulledHidden || !bindingMatchesRelation(b, star.Table, star.Schema) {
+				continue
+			}
+			if rowType != 0 || b.table == nil {
+				rowType = 0
+				break
+			}
+			rowType = b.table.RowTypeOID
+		}
+	}
+	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType}, nil
 }
 
 func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schema, error) {
@@ -17740,6 +17811,17 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	}
 	if _, ok := t.Expr.(*parser.ExistsExpr); ok {
 		return "exists", exprType(e)
+	}
+	// FigureColnameInternal's CASE and COLLATE arms read the parsed
+	// expression, not what it folds to: `case when true then vc end` is
+	// `case` (a CASE without a strong ELSE name), `vc collate "C"` is its
+	// operand's name. M0149-0001h1a41.
+	switch t.Expr.(type) {
+	case *parser.CaseExpr, *parser.CollateExpr:
+		if name := parser.FigureIndexColname(t.Expr); name != "" {
+			return name, exprType(e)
+		}
+		return "?column?", exprType(e)
 	}
 	// A subscript has no field name, so FigureColname names it by the
 	// subscripted expression: `(array[1,2])[1]` is array, `(regexp_match(s,
@@ -18082,6 +18164,14 @@ func castTargetLabel(t string) string {
 // pgTypeofDisplayName maps a planner type name to the display name pg_typeof returns.
 // Mirrors PostgreSQL's format_type_be for common types. M0097-0035.
 func pgTypeofDisplayName(t catalog.Type) string {
+	// An array column keeps its element type in Name with IsArray set: its
+	// type is the element's array type, which format_type_be prints as
+	// `element[]`. M0149-0001h1a41.
+	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
+		elem := t
+		elem.IsArray = false
+		return pgTypeofDisplayName(elem) + "[]"
+	}
 	switch strings.ToLower(t.Name) {
 	case "int4", "int", "integer", "serial":
 		return "integer"
@@ -18709,7 +18799,13 @@ func exprType(e Expr) catalog.Type {
 		// known-typed builtins; everything else stays unknown.
 		// If ReturnType was populated at plan time (e.g. for user-defined
 		// functions), use it directly so psql receives the correct OID.
-		if x.ReturnType != "" {
+		// A subscript or slice is typed from its container instead: the
+		// ReturnType string carries neither the typmod nor the array flag,
+		// so `f[1]` of a varchar(3)[] lost the (3) and the slice `f[1:1]`
+		// typed as its element (SubscriptingRef: refrestype is the element
+		// for a fetch and the container for a slice, reftypmod the
+		// container's typmod). M0149-0001h1a41.
+		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
 		}
 		// A pg_catalog-qualified call names the same builtin (the executor
@@ -18969,9 +19065,26 @@ func exprType(e Expr) catalog.Type {
 			// numeric — resolved as func_select_candidate does: a numeric
 			// argument wins, then the widest integer.
 			return modResultType(x.Args)
-		case "gcd", "lcm", "abs", "div":
-			// These return integer; use int8 as generic integer type. M0097-0003.
-			return catalog.Type{Name: "int8"}
+		case "abs":
+			// pg_proc: abs(int2 / int4 / int8 / float4 / float8 / numeric)
+			// returns its argument's type. M0149-0001h1a41.
+			return absResultType(x.Args)
+		case "gcd", "lcm":
+			// gcd / lcm (int4, int8, numeric): func_select_candidate as for
+			// mod, with no int2 overload. M0149-0001h1a41.
+			if t := modResultType(x.Args); t.Name != "int2" {
+				return t
+			}
+			return catalog.Type{Name: "int4"}
+		case "div":
+			// div(numeric, numeric) is the only overload. M0149-0001h1a41.
+			return catalog.Type{Name: "numeric"}
+		case "current_user", "session_user", "user", "current_role", "current_schema",
+			"current_catalog", "current_database", "getpgusername":
+			// pg_proc prorettype name (19). M0149-0001h1a41.
+			if len(x.Args) == 0 {
+				return catalog.Type{Name: "name"}
+			}
 		case "char_length", "character_length", "length", "octet_length",
 			"bit_length", "array_length", "array_upper", "array_lower",
 			"cardinality", "strpos", "position":
@@ -19012,18 +19125,49 @@ func exprType(e Expr) catalog.Type {
 			return catalog.Type{Name: "text[]"}
 		case "array_construct":
 			// ARRAY[e1,...] constructor: return element type with [] suffix.
+			// Elements that are arrays themselves (ARRAY[[1,2],[3,4]],
+			// ARRAY[ARRAY[1]], ARRAY[int[] column]) build a multidimensional
+			// array of the SAME array type: PG arrays carry no dimension
+			// count in their type (transformArrayExpr's multidims case).
+			// M0149-0001h1a41.
 			if len(x.Args) > 0 {
 				et := exprType(x.Args[0])
+				if et.IsArray || strings.HasSuffix(et.Name, "[]") {
+					return et
+				}
 				if et.Name != "" {
-					return catalog.Type{Name: et.Name + "[]"}
+					// The element typmod survives when every element has it
+					// (transformArrayExpr: exprTypmod of an ArrayExpr is
+					// the elements' common typmod). M0149-0001h1a41.
+					et = typeWithCommonTypmod(et, x.Args)
+					return catalog.Type{Name: et.Name + "[]", Args: et.Args}
 				}
 			}
 			return catalog.Type{Name: "text[]"}
+		case "array_slice":
+			if len(x.Args) > 0 {
+				if t := exprType(x.Args[0]); t.Name != "" && t.Name != "unknown" {
+					return t
+				}
+			}
+			if x.ReturnType != "" {
+				return catalog.Type{Name: x.ReturnType}
+			}
 		case "array_subscript":
 			// Return element type: check array_construct args, subquery schema, or array type name.
 			if len(x.Args) > 0 {
 				if fc, ok := x.Args[0].(*FuncCall); ok && fc.Name == "array_construct" && len(fc.Args) > 0 {
-					return exprType(fc.Args[0])
+					// The element of a multidimensional constructor is the
+					// scalar, however many subscripts (refrestype).
+					et := exprType(fc.Args[0])
+					if et.IsArray {
+						et.IsArray = false
+						return et
+					}
+					if base, ok := strings.CutSuffix(et.Name, "[]"); ok {
+						return catalog.Type{Name: base}
+					}
+					return et
 				}
 				// Subquery base: infer element type from subquery output schema.
 				if sq, ok := x.Args[0].(*SubqueryExpr); ok && sq.Plan != nil {
@@ -19067,6 +19211,9 @@ func exprType(e Expr) catalog.Type {
 					return catalog.Type{Name: "unknown"}
 				}
 			}
+			if x.ReturnType != "" {
+				return catalog.Type{Name: x.ReturnType}
+			}
 			return catalog.Type{Name: "text"}
 		case "timezone":
 			// AT LOCAL / AT TIME ZONE: return type depends on the input (last arg).
@@ -19094,10 +19241,22 @@ func exprType(e Expr) catalog.Type {
 				}
 			}
 		case "nullif":
-			// NULLIF returns the type of its first argument (nullable),
-			// without its typmod (exprTypmod has no NullIfExpr arm).
+			// NULLIF returns its first argument as coerced to the `=`
+			// operator's left input (transformAExprNullIf), with that
+			// argument's typmod (exprTypmod's NullIfExpr arm). varchar has no
+			// `=` of its own, so texteq relabels it to text; cidr likewise
+			// uses inet's. M0149-0001h1a41.
 			if len(x.Args) > 0 {
-				return typeWithoutTypmod(exprType(x.Args[0]))
+				t := exprType(x.Args[0])
+				if !t.IsArray {
+					switch strings.ToLower(t.Name) {
+					case "varchar", "character varying":
+						return catalog.Type{Name: "text"}
+					case "cidr":
+						return catalog.Type{Name: "inet"}
+					}
+				}
+				return t
 			}
 		case "pg_size_bytes",
 			"pg_database_size", "pg_relation_size", "pg_total_relation_size",
@@ -21029,6 +21188,84 @@ func suggestColumnHintAllBindings(ctx *resolveContext, want string) string {
 // resolveContext level. Returns (nil, false, nil) on miss so
 // the caller walks up; (expr, true, nil) on hit; or an error
 // for in-scope ambiguity / missing-FROM diagnostics.
+// columnDomainTypeOID is the pg_type OID a table column is declared as when
+// that type is a domain: the domain itself, or the domain's array type for a
+// `d[]` column. 0 for any other column. PG's Var carries the attribute's
+// atttypid, which for such a column is the domain (or its array type); goopg
+// resolves the column's Type to the base and keeps the domain spelling in
+// DeclaredTypeName. M0149-0001h1a41.
+func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Column) (typ, elem uint32) {
+	if c.DeclaredTypeName == "" || tbl == nil {
+		return 0, 0
+	}
+	im := inMemoryCat(cat)
+	if im == nil {
+		return 0, 0
+	}
+	name := strings.TrimSpace(c.DeclaredTypeName)
+	isArray := c.Type.IsArray
+	if i := strings.IndexByte(name, '['); i >= 0 {
+		name, isArray = strings.TrimSpace(name[:i]), true
+	}
+	if i := strings.IndexByte(name, '('); i >= 0 {
+		name = strings.TrimSpace(name[:i])
+	}
+	name = strings.Trim(name, `"`)
+	var d *catalog.Domain
+	var ok bool
+	if tbl.DBOid != 0 {
+		d, ok = im.LookupDomain(name, tbl.DBOid)
+	} else {
+		d, ok = im.LookupDomain(name)
+	}
+	if !ok || d == nil {
+		return 0, 0
+	}
+	if isArray {
+		return d.ArrayOID, d.OID
+	}
+	return d.OID, 0
+}
+
+// declaredDomainTypeOID is the domain type pg_typeof reports for e: a
+// reference to a column declared over a domain, or one element or a slice
+// of a domain-array column (SubscriptingRef's refrestype is the element
+// type, its refcontainertype for a slice). 0 when e's type is not a domain.
+// M0149-0001h1a41.
+func declaredDomainTypeOID(e Expr) uint32 {
+	if typ, _ := refDomainOIDs(e); typ != 0 {
+		return typ
+	}
+	fc, ok := e.(*FuncCall)
+	if !ok || len(fc.Args) == 0 {
+		return 0
+	}
+	typ, elem := refDomainOIDs(fc.Args[0])
+	if elem == 0 {
+		return 0
+	}
+	if fc.Name == "array_subscript" {
+		return elem
+	}
+	if fc.Name == "array_slice" {
+		return typ
+	}
+	return 0
+}
+
+// refDomainOIDs reads DomainTypeOID / DomainElemOID off a column reference
+// (local or outer); zeros for any other expression. It inspects only the
+// node itself, not a tree. M0149-0001h1a41.
+func refDomainOIDs(e Expr) (typ, elem uint32) {
+	if c, ok := e.(*ColumnRef); ok {
+		return c.DomainTypeOID, c.DomainElemOID
+	}
+	if c, ok := e.(*OuterColumnRef); ok {
+		return c.DomainTypeOID, c.DomainElemOID
+	}
+	return 0, 0
+}
+
 func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Expr, bool, error) {
 	if len(ctx.bindings) == 0 {
 		// No table bindings — the only resolvable references are unqualified
@@ -21131,9 +21368,11 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			if strings.EqualFold(c.Name, x.Column) {
 				idx := b.offset + i
 				if level == 0 {
-					return &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}, true, nil
+					dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
+					return &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}, true, nil
 				}
-				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i)}, true, nil
+				dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
+				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}, true, nil
 			}
 		}
 		// `<rel>.tableoid` system-column resolution. M0100-0005y.
@@ -21192,10 +21431,11 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			if found != nil {
 				return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
 			}
+			dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
 			if level == 0 {
-				found = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
+				found = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}
 			} else {
-				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i)}
+				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}
 			}
 		}
 	}
@@ -21298,7 +21538,7 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 				notNull = i + 1
 			}
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}, true, nil
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull, RowTypeOID: b.table.RowTypeOID}, true, nil
 	}
 	// M0146-0028: whole-row reference to a pulled-up derived table.
 	if r := pulledDerivedAliasMatches(ctx, x.Column, ""); r != nil {
@@ -22240,6 +22480,37 @@ func findExprInTargets(re Expr, targets []Expr) int {
 // modResultType is mod()'s result type over its argument types (pg_proc
 // mod(int2,int2) int2 / mod(int4,int4) int4 / mod(int8,int8) int8 /
 // mod(numeric,numeric) numeric). M0146-0044.
+// absResultType is abs's overload resolution: the argument's own type for
+// int2 / int4 / int8 / float4 / float8 / numeric (an integer literal is int4
+// when it fits, a decimal literal numeric); anything else keeps the int8
+// the planner used before. M0149-0001h1a41.
+func absResultType(args []Expr) catalog.Type {
+	if len(args) != 1 {
+		return catalog.Type{Name: "int8"}
+	}
+	if ic, isInt := args[0].(*IntegerConst); isInt {
+		if ic.Value >= -2147483648 && ic.Value <= 2147483647 && !ic.Wide {
+			return catalog.Type{Name: "int4"}
+		}
+		return catalog.Type{Name: "int8"}
+	}
+	switch t := exprType(args[0]); strings.ToLower(t.Name) {
+	case "int2", "smallint":
+		return catalog.Type{Name: "int2"}
+	case "int4", "int", "integer":
+		return catalog.Type{Name: "int4"}
+	case "int8", "bigint":
+		return catalog.Type{Name: "int8"}
+	case "float4", "real":
+		return catalog.Type{Name: "float4"}
+	case "float8", "double precision":
+		return catalog.Type{Name: "float8"}
+	case "numeric", "decimal":
+		return catalog.Type{Name: "numeric"}
+	}
+	return catalog.Type{Name: "int8"}
+}
+
 func modResultType(args []Expr) catalog.Type {
 	rank := map[string]int{"int2": 1, "int4": 2, "int8": 3, "numeric": 4}
 	best := 0

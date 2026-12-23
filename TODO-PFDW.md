@@ -139,7 +139,7 @@ Design: documents 10 to 14, order and owners in [document 15](docs/design/postgr
 Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-11.
 
 - [x] P14-D Investigation, design documents 10 to 15, two independent agent reviews, revision
-- [ ] P14-0 Merge `after-embd-pfdw` into `emb-pfdw`
+- [x] P14-0 Merge `after-embd-pfdw` (d7179d855) into `emb-pfdw`
 
 ## Wave 1 — damaged data, wrong rows
 

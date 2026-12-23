@@ -49,6 +49,22 @@ type SchemaColumn struct {
 	// its output and whole-row dedup (distinctOp) excludes them from the
 	// dedup key. M0143-0009.
 	Resjunk bool
+	// OrigTable / OrigCol are the target's origin when it is a plain
+	// reference to a column of a table, view or other relation: PG's
+	// resorigtbl / resorigcol (markTargetListOrigins, parse_target.c), sent in
+	// RowDescription and read by libpq's PQftable / PQftablecol. 0 when the
+	// column has no such origin. Set on a top-level SELECT's output only.
+	// M0149-0001h1a40.
+	OrigTable uint32
+	OrigCol   int16
+	// WireTypeOID overrides the type RowDescription reports when Type is the
+	// planner's base representation of a more specific PG type (0 = none):
+	//   - a plain reference to a `d[]` column of a domain d is the domain's
+	//     array type (Type stays the base array);
+	//   - a whole-row reference to a relation is the relation's rowtype
+	//     (Type stays record).
+	// Set by stampTargetOrigins. M0149-0001h1a41.
+	WireTypeOID uint32
 }
 
 // Expr is implemented by every planner expression. The planner
@@ -564,6 +580,17 @@ type ColumnRef struct {
 	Name           string // resolved column name (for diagnostics)
 	Type           catalog.Type
 	SourceTableIdx int16
+	// DomainTypeOID is the pg_type OID of the column's declared domain (the
+	// domain's array type for a `d[]` column) when the reference names a
+	// table column declared over a domain; 0 otherwise. Type stays the base
+	// type, which is what every operator and function sees (PG coerces a
+	// domain to its base at an operator or function argument), so only
+	// callers that report the declared type read this: pg_typeof's fold.
+	// M0149-0001h1a41.
+	DomainTypeOID uint32
+	// DomainElemOID is the domain itself when DomainTypeOID is a domain's
+	// array type: the type of one element, `c[1]`. 0 otherwise.
+	DomainElemOID uint32
 }
 
 func (e *ColumnRef) Pos() int { return e.pos }
@@ -592,6 +619,9 @@ type OuterColumnRef struct {
 	// else or is not known to be one. A foreign-data wrapper takes the
 	// collation of the value from it.
 	Column *catalog.Column
+	// DomainTypeOID / DomainElemOID as on ColumnRef. M0149-0001h1a41.
+	DomainTypeOID uint32
+	DomainElemOID uint32
 }
 
 func (e *OuterColumnRef) Pos() int { return e.pos }
@@ -803,6 +833,11 @@ type RowExpr struct {
 	// a separate expression, so rewriters that remap the elements keep it
 	// valid by copying the field.
 	NotNullElem int
+	// RowTypeOID is the relation's composite rowtype (pg_class.reltype) when
+	// the row is a whole-row reference to a relation — PG's whole-row Var
+	// has vartype reltype, so pg_typeof(t) is the relation's type, not
+	// record. 0 for a row constructor. M0149-0001h1a36.
+	RowTypeOID uint32
 }
 
 func (e *RowExpr) Pos() int { return e.pos }

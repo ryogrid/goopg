@@ -12,7 +12,10 @@ import (
 // addTargetToSortList does: it has to be the "<" or ">" member of a btree
 // operator family. The sort itself knows only the built-in orders.
 func checkSortUsing(cat catalog.Catalog, sb parser.SortBy, e Expr) error {
-	if sb.UsingOp == "" || cat == nil || ResolveOperator == nil {
+	if sb.UsingOp == "" {
+		return checkOrderingType(e, sb.Expr.Pos())
+	}
+	if cat == nil || ResolveOperator == nil {
 		return nil
 	}
 	schema, name, qualified := strings.Cut(sb.UsingOp, ".")
