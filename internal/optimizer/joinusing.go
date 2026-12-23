@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // mergedColumn is the column that FULL JOIN USING or NATURAL makes of the two
@@ -96,4 +97,62 @@ func isMergedColumn(x *parser.ColumnRef, ctx *resolveContext) bool {
 		}
 	}
 	return false
+}
+
+// joinedBindings is what the joins of one FROM item make of its n bindings: the
+// columns of *. nil means all columns, binding by binding.
+type joinedBindings struct {
+	n    int
+	cols []analyzer.JoinColumn
+}
+
+func joinedColumnsOf(bindings []rangeBinding) []analyzer.JoinColumn {
+	if bindings[0].joined != nil {
+		return bindings[0].joined.cols
+	}
+	var cols []analyzer.JoinColumn
+	for i, b := range bindings {
+		add := func(k int) {
+			cols = append(cols, analyzer.JoinColumn{Rel: i, Col: k, Name: b.table.Columns[k].Name})
+		}
+		if b.star != nil {
+			for _, k := range b.star {
+				add(k)
+			}
+			continue
+		}
+		for k := range b.table.Columns {
+			add(k)
+		}
+	}
+	return cols
+}
+
+// joinBindings returns the columns of the join of left and right, and the names
+// that it merges.
+func joinBindings(j parser.JoinExpr, left, right []rangeBinding) (*joinedBindings, []string, error) {
+	if !j.Natural && len(j.Using) == 0 && left[0].joined == nil && right[0].joined == nil {
+		return nil, nil, nil
+	}
+	cols, using, err := analyzer.JoinColumns(j, joinedColumnsOf(left), analyzer.ShiftJoinColumns(joinedColumnsOf(right), len(left)))
+	if err != nil {
+		return nil, nil, toPlanError(err)
+	}
+	return &joinedBindings{n: len(left) + len(right), cols: cols}, using, nil
+}
+
+// oldJoinOrder puts the merged columns of all joins first (StarExpr.OldJoinOrder).
+func oldJoinOrder(bindings []rangeBinding, exprs []Expr, schema Schema) {
+	var front, rest []int
+	for i, c := range schema {
+		if slices.ContainsFunc(bindings, func(b rangeBinding) bool { return b.hidesColumn(c.Name) }) {
+			front = append(front, i)
+		} else {
+			rest = append(rest, i)
+		}
+	}
+	e, s := slices.Clone(exprs), slices.Clone(schema)
+	for at, i := range append(front, rest...) {
+		exprs[at], schema[at] = e[i], s[i]
+	}
 }

@@ -809,7 +809,8 @@ type rangeBinding struct {
 	// column is the canonical reference. Prevents "column is ambiguous" errors
 	// when both join sides have the same column name. M0097-0003.
 	usingHidden []string
-	merged      []mergedColumn // of FULL JOIN USING
+	merged      []mergedColumn  // of FULL JOIN USING
+	joined      *joinedBindings // of the first binding of a FROM item
 	// sourceIdx is a per-FROM-clause monotonic identifier
 	// (M0071-0009) propagated into SchemaColumn.SourceTableIdx
 	// for every column produced by this binding. Distinct values
@@ -5013,11 +5014,6 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// "column is ambiguous"). We do NOT set usingHidden on rightBinding itself
 		// because rightCtx (used by buildUsingPredicate) still needs to resolve
 		// those column names against the right table. M0097-0003.
-		usingCols := j.Using
-		if j.Natural {
-			usingCols = naturalJoinColumns(leftCtx, newResolveContext([]rangeBinding{rightBinding}, rightNode.Output(), ps))
-		}
-
 		// The parentheses of a join on the right side do not hide its tables.
 		rightBindings := []rangeBinding{rightBinding}
 		if grouped, err := groupedJoinBindings(j.Right, cat, rightBinding, len(rightNode.Output()), scope); err != nil {
@@ -5026,6 +5022,11 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			rightBindings = grouped
 			*nextSourceIdx += int16(len(grouped) - 1)
 		}
+		joined, usingCols, err := joinBindings(j, leftCtx.bindings, rightBindings)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		j.Using = usingCols
 		rightCtx := newResolveContext(rightBindings, appendSchema(leftCtx.schema, rightNode.Output()), ps)
 		rightCtx.cat = cat
 		// A-01(ii) cut 2: carry the statement scope (see leftCtx above).
@@ -5036,6 +5037,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		mergedBindings := make([]rangeBinding, 0, len(leftCtx.bindings)+len(rightBindings))
 		mergedBindings = append(mergedBindings, leftCtx.bindings...)
 		mergedBindings = append(mergedBindings, rightBindings...)
+		mergedBindings[len(leftCtx.bindings)].joined, mergedBindings[0].joined = nil, joined
 		if len(usingCols) > 0 {
 			// buildMergedJoinVar (parse_clause.c): the merged column is the
 			// right side's for a RIGHT JOIN, COALESCE of both for a FULL JOIN
@@ -9273,12 +9275,8 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx *resol
 		noteOnQualSublinks(join.Type, onPred)
 		return foldQualConstants(onPred)
 	}
-	if len(join.Using) > 0 {
+	if join.Natural || len(join.Using) > 0 {
 		return buildUsingPredicate(join.Pos(), join.Using, leftCtx, rightCtx)
-	}
-	if join.Natural {
-		cols := naturalJoinColumns(leftCtx, rightCtx)
-		return buildUsingPredicate(join.Pos(), cols, leftCtx, rightCtx)
 	}
 	return nil, &PlanError{Pos: join.Pos(), Code: "42601", Message: "JOIN requires ON or USING"}
 }
@@ -9302,31 +9300,6 @@ func buildUsingPredicate(pos int, cols []string, leftCtx, rightCtx *resolveConte
 		}
 	}
 	return pred, nil
-}
-
-func naturalJoinColumns(leftCtx, rightCtx *resolveContext) []string {
-	left := map[string]struct{}{}
-	for _, b := range leftCtx.bindings {
-		for _, c := range b.table.Columns {
-			left[strings.ToLower(c.Name)] = struct{}{}
-		}
-	}
-	seen := map[string]struct{}{}
-	out := make([]string, 0)
-	for _, b := range rightCtx.bindings {
-		for _, c := range b.table.Columns {
-			k := strings.ToLower(c.Name)
-			if _, ok := left[k]; !ok {
-				continue
-			}
-			if _, dup := seen[k]; dup {
-				continue
-			}
-			seen[k] = struct{}{}
-			out = append(out, c.Name)
-		}
-	}
-	return out
 }
 
 // splitEqualityForHash inspects a join predicate and reports
@@ -17313,86 +17286,41 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 			}
 		}
 	}
-	for k, b := range bset {
+	column := func(b *rangeBinding, i int) {
+		c := b.table.Columns[i]
+		if m := b.mergedAt(i, 0); m != nil && !qualified {
+			outExpr = append(outExpr, m)
+			outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: exprType(m)})
+			return
+		}
+		outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
+		outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
+	}
+	for k := 0; k < len(bset); k++ {
+		b := bset[k]
 		emitPulled(k)
+		if b.joined != nil && !qualified && !star.OldJoinOrder() {
+			for _, c := range b.joined.cols {
+				column(&bset[k+c.Rel], c.Col)
+			}
+			k += b.joined.n - 1
+			continue
+		}
 		if b.star != nil {
 			for _, i := range b.star {
-				c := b.table.Columns[i]
-				outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
-				outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
+				column(&b, i)
 			}
 			continue
 		}
-		for i, c := range b.table.Columns {
-			// For an unqualified `SELECT *` over a JOIN USING / NATURAL
-			// join, the right-side copy of each merged column is hidden:
-			// PostgreSQL emits the join column once (from the left side,
-			// for a RIGHT JOIN from the right one),
-			// so the output is `using-cols, left-rest, right-rest`. The
-			// binding of the other side carries usingHidden (set in
-			// planFromItem). Without this
-			// skip, `SELECT * FROM t1 JOIN t2 USING (id)` wrongly produced
-			// a duplicate `id` column (`id|t|id|t` vs PG's `id|t|t`).
-			// M0097-0036.
-			if !qualified && len(b.usingHidden) > 0 {
-				hidden := false
-				for _, uh := range b.usingHidden {
-					if strings.EqualFold(uh, c.Name) {
-						hidden = true
-						break
-					}
-				}
-				if hidden {
-					continue
-				}
+		for i := range b.table.Columns {
+			if qualified || !b.hidesColumn(b.table.Columns[i].Name) {
+				column(&b, i)
 			}
-			if m := b.mergedAt(i, 0); m != nil && !qualified {
-				outExpr = append(outExpr, m)
-				outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: exprType(m)})
-				continue
-			}
-			outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
-			outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
 		}
 	}
 	emitPulled(len(bset))
-	// M0097-0061: PostgreSQL places USING columns first in SELECT * output:
-	// "using-cols, left-rest, right-rest". Without explicit reordering the
-	// left table's natural column order is preserved, which is wrong when the
-	// USING column is not the first column of the left table.
-	//
-	// Example: t1(a,b,c) JOIN t2(a,b) USING (b) → must output "b | a | c | a"
-	// not "a | b | c | a". Collect USING names from any binding's
-	// usingHidden list, then move those columns to the front.
-	if !qualified {
-		usingSet := make(map[string]bool)
-		for _, b := range bset {
-			for _, uh := range b.usingHidden {
-				usingSet[strings.ToLower(uh)] = true
-			}
-		}
-		if len(usingSet) > 0 {
-			var frontIdx, restIdx []int
-			for i, sc := range outSchema {
-				if usingSet[strings.ToLower(sc.Name)] {
-					frontIdx = append(frontIdx, i)
-				} else {
-					restIdx = append(restIdx, i)
-				}
-			}
-			newExpr := make([]Expr, 0, len(outExpr))
-			newSchema := make(Schema, 0, len(outSchema))
-			for _, i := range frontIdx {
-				newExpr = append(newExpr, outExpr[i])
-				newSchema = append(newSchema, outSchema[i])
-			}
-			for _, i := range restIdx {
-				newExpr = append(newExpr, outExpr[i])
-				newSchema = append(newSchema, outSchema[i])
-			}
-			outExpr = newExpr
-			outSchema = newSchema
-		}
+	if star.OldJoinOrder() {
+		oldJoinOrder(bset, outExpr, outSchema)
 	}
 	return outExpr, outSchema, nil
 }

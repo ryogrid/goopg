@@ -111,6 +111,7 @@ type scopeRel struct {
 	// because they appear in a JOIN USING clause. The left table's
 	// copy of these columns is canonical. M0097-0003.
 	usingHidden []string
+	joined      *joinedRels // of the first relation of a FROM item
 }
 
 // OuterScopeCarrier is implemented by the planner's per-statement catalog
@@ -3467,42 +3468,19 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if err != nil {
 				return nil, err
 			}
-			if grouped, err := groupedJoinRels(j.Right, ctx); err != nil {
+			right, err := groupedJoinRels(j.Right, ctx)
+			if err != nil {
 				return nil, err
-			} else if grouped != nil {
-				merged := mergedColumns(j, rels[first:], grouped)
-				for _, g := range grouped {
-					g.usingHidden = append(append([]string(nil), g.usingHidden...), merged...)
-					rels = append(rels, g)
-				}
-				continue
 			}
-			rt = applyRangeVarColumnAliases(j.Right, rt)
-			right := scopeRel{table: rt, alias: j.Right.Alias}
-			right.usingHidden = mergedColumns(j, rels[first:], []scopeRel{right})
-			rels = append(rels, right)
+			if len(right) == 0 {
+				right = []scopeRel{{table: applyRangeVarColumnAliases(j.Right, rt), alias: j.Right.Alias}}
+			}
+			if rels, err = joinRels(j, rels, first, right); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return rels, nil
-}
-
-// mergedColumns names the columns that a join with USING or NATURAL merges.
-func mergedColumns(j parser.JoinExpr, left, right []scopeRel) []string {
-	if !j.Natural {
-		return j.Using
-	}
-	var names []string
-	for _, r := range right {
-		for _, c := range r.table.Columns {
-			for _, l := range left {
-				if _, ok := lookupColumn(l.table, c.Name); ok {
-					names = append(names, c.Name)
-					break
-				}
-			}
-		}
-	}
-	return names
 }
 
 // joinsMergeColumns reports a USING or NATURAL join inside a parenthesized
@@ -3715,8 +3693,17 @@ func expandInnerStarColumns(star *parser.StarExpr, innerCtx *scope) []catalog.Co
 	}
 	qualified := star.Table != "" || star.Schema != ""
 	var cols []catalog.Column
-	for _, rel := range innerCtx.rels {
+	for i := 0; i < len(innerCtx.rels); i++ {
+		rel := innerCtx.rels[i]
 		if qualified && !scopeRelMatches(rel, star.Table, star.Schema) {
+			continue
+		}
+		if rel.joined != nil && !qualified && !star.OldJoinOrder() {
+			for _, c := range rel.joined.cols {
+				col := innerCtx.rels[i+c.Rel].table.Columns[c.Col]
+				cols = append(cols, catalog.Column{Name: col.Name, Type: col.Type})
+			}
+			i += rel.joined.n - 1
 			continue
 		}
 		for _, col := range rel.table.Columns {
