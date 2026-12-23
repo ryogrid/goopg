@@ -96,7 +96,9 @@ func negateFloat(d Datum, pos int) (Datum, error) {
 	if (d.Kind == KindInt || d.Kind == KindNumeric) && d.Int == 0 && d.Flags == 0 {
 		return negativeZero, nil
 	}
-	return evalUnary(parser.OpUnaryNeg, d, pos)
+	r, err := evalUnary(parser.OpUnaryNeg, d, pos)
+	r.Flags |= d.Flags & flagFloatExp
+	return r, err
 }
 
 // floatOperand is f, the value of e read from its text, as the float8 operators
@@ -126,4 +128,12 @@ func checkFloatRange(op parser.OpCode, l, r, result float64) error {
 		return errFloatUnderflow
 	}
 	return nil
+}
+
+// floatAggDatum is a float8 that an aggregate or window function returns.
+func floatAggDatum(f float64) Datum {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return floatTextDatum(PGFloatOut(f, 64))
+	}
+	return floatTextDatum(strconv.FormatFloat(f, 'g', 15, 64))
 }

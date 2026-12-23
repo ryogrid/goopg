@@ -2816,6 +2816,9 @@ func pgFloatFromDatum(d Datum, bits int) (float64, error) {
 	}
 }
 
+// floatTextDatum is the Datum of a float8 or float4: a number, so that it is
+// compared, sorted and hashed as one. A string would compare as text: 3e-05 is
+// above 1, and 9 above 10. Only NaN and the infinities are strings.
 func floatTextDatum(text string) Datum {
 	if text == "-0" {
 		return negativeZero
@@ -2824,7 +2827,11 @@ func floatTextDatum(text string) Datum {
 		return Datum{Kind: KindNumeric, Int: v, Scale: scale}
 	}
 	if m, s, perr := parseNumeric(text); perr == nil {
-		return newNumeric(m, int(s))
+		d := newNumeric(m, int(s))
+		if strings.ContainsAny(text, "eE") {
+			d.Flags |= flagFloatExp
+		}
+		return d
 	}
 	return NewStringDatum(text)
 }

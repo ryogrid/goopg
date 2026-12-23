@@ -287,7 +287,7 @@ func appendRowKeyTrimmed(buf []byte, row Row, skip map[int]bool, trims []bool) [
 			buf = append(buf, d.BytesValue()...)
 		case KindNumeric:
 			if isBigNumeric(d) {
-				buf = append(buf, d.Format()...)
+				buf = append(buf, formatNumericBig(d.NumericBigValue(), d.Scale)...)
 			} else {
 				buf = appendFormatNumeric(buf, d.Int, d.Scale)
 			}

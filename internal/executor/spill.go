@@ -525,6 +525,9 @@ func encodeDatum(d Datum, buf []byte) []byte {
 		if mant.Sign() < 0 || d.Flags&flagNegativeZero != 0 {
 			signByte = 1
 		}
+		if d.Flags&flagFloatExp != 0 {
+			signByte |= 2
+		}
 		mag := new(big.Int).Abs(mant).Bytes()
 		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(mag)))
 		buf = append(buf, signByte)
@@ -635,14 +638,18 @@ func decodeDatum(data []byte) (Datum, int, error) {
 		signByte := data[pos]
 		pos++
 		mag := new(big.Int).SetBytes(data[pos : pos+mlen])
-		if signByte != 0 {
+		if signByte&1 != 0 {
 			mag.Neg(mag)
 		}
 		pos += mlen
-		if signByte != 0 && mlen == 0 {
+		if signByte&1 != 0 && mlen == 0 {
 			return negativeZero, pos, nil
 		}
-		return newNumeric(mag, int(s)), pos, nil
+		d := newNumeric(mag, int(s))
+		if signByte&2 != 0 {
+			d.Flags |= flagFloatExp
+		}
+		return d, pos, nil
 	case KindEnum:
 		if pos+12 > len(data) {
 			return Datum{}, 0, fmt.Errorf("truncated enum at %d", pos)
