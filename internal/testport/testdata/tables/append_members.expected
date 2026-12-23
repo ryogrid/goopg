@@ -312,6 +312,102 @@ select * from (select a from p union all select a from pt) s order by a limit 4;
  1
  1
 
+-- in a join: the order for a merge, an index for a condition, the statistics of each member
+explain (costs off) select * from o join p on p.a = o.k;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Merge Join
+   Merge Cond: (p.a = o.k)
+   ->  Merge Append
+         Sort Key: p.a
+         ->  Index Scan using p_a_idx on p p_1
+         ->  Index Scan using c1_a_idx on c1 p_2
+         ->  Index Scan using c2_a_idx on c2 p_3
+   ->  Sort
+         Sort Key: o.k
+         ->  Seq Scan on o
+
+select * from o join p on p.a = o.k order by k, c;
+ k | a | b | c  
+---+---+---+----
+ 5 | 5 | 5 | c5
+ 5 | 5 | 5 | d5
+ 5 | 5 | 5 | p5
+ 7 | 7 | 7 | c7
+ 7 | 7 | 7 | d7
+ 7 | 7 | 7 | p7
+
+explain (costs off) select * from p x join p y on x.a=y.a where x.a < 10 order by x.a;
+                         QUERY PLAN                          
+-------------------------------------------------------------
+ Sort
+   Sort Key: x.a
+   ->  Hash Join
+         Hash Cond: (y.a = x.a)
+         ->  Append
+               ->  Seq Scan on p y_1
+               ->  Seq Scan on c1 y_2
+               ->  Seq Scan on c2 y_3
+         ->  Hash
+               ->  Append
+                     ->  Index Scan using p_a_idx on p x_1
+                           Index Cond: (a < 10)
+                     ->  Index Scan using c1_a_idx on c1 x_2
+                           Index Cond: (a < 10)
+                     ->  Index Scan using c2_a_idx on c2 x_3
+                           Index Cond: (a < 10)
+
+create table prt1 (a int, b int, c varchar) partition by range(a);
+CREATE TABLE
+create table prt1_p1 partition of prt1 for values from (0) to (250);
+CREATE TABLE
+create table prt1_p3 partition of prt1 for values from (500) to (600);
+CREATE TABLE
+create table prt1_p2 partition of prt1 for values from (250) to (500);
+CREATE TABLE
+insert into prt1 select i, i % 25, to_char(i, 'FM0000') from generate_series(0, 599) i where i % 2 = 0;
+INSERT 0 300
+create index iprt1_p1_a on prt1_p1(a); create index iprt1_p2_a on prt1_p2(a); create index iprt1_p3_a on prt1_p3(a);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+create table prt2 (a int, b int, c varchar) partition by range(b);
+CREATE TABLE
+create table prt2_p1 partition of prt2 for values from (0) to (250);
+CREATE TABLE
+create table prt2_p2 partition of prt2 for values from (250) to (500);
+CREATE TABLE
+create table prt2_p3 partition of prt2 for values from (500) to (600);
+CREATE TABLE
+insert into prt2 select i % 25, i, to_char(i, 'FM0000') from generate_series(0, 599) i where i % 3 = 0;
+INSERT 0 200
+create index iprt2_p1_b on prt2_p1(b); create index iprt2_p2_b on prt2_p2(b); create index iprt2_p3_b on prt2_p3(b);
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+analyze prt1; analyze prt2;
+ANALYZE
+ANALYZE
+explain (costs off) select t1.a, t1.c, t2.b, t2.c from prt1 t1 right join prt2 t2 on t1.a = t2.b where t2.a = 0 order by t1.a, t2.b;
+                    QUERY PLAN                    
+--------------------------------------------------
+ Sort
+   Sort Key: t1.a, t2.b
+   ->  Hash Right Join
+         Hash Cond: (t1.a = t2.b)
+         ->  Append
+               ->  Seq Scan on prt1_p1 t1_1
+               ->  Seq Scan on prt1_p2 t1_2
+               ->  Seq Scan on prt1_p3 t1_3
+         ->  Hash
+               ->  Append
+                     ->  Seq Scan on prt2_p1 t2_1
+                           Filter: (a = 0)
+                     ->  Seq Scan on prt2_p2 t2_2
+                           Filter: (a = 0)
+                     ->  Seq Scan on prt2_p3 t2_3
+                           Filter: (a = 0)
+
 -- a sort below the append keeps the place of the row
 create table r(a int, b int) partition by range(a); create table r1 partition of r for values from (0) to (1000);
 CREATE TABLE

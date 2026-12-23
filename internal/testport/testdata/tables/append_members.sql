@@ -52,6 +52,24 @@ select * from o join (select a, c from p union all select x, c from c2) s on s.a
 select * from o join p on p.a = o.k order by k, c;
 select * from (select a, b from p union all select x, b from c2) s order by a, b limit 5;
 select * from (select a from p union all select a from pt) s order by a limit 4;
+-- in a join: the order for a merge, an index for a condition, the statistics of each member
+explain (costs off) select * from o join p on p.a = o.k;
+select * from o join p on p.a = o.k order by k, c;
+explain (costs off) select * from p x join p y on x.a=y.a where x.a < 10 order by x.a;
+create table prt1 (a int, b int, c varchar) partition by range(a);
+create table prt1_p1 partition of prt1 for values from (0) to (250);
+create table prt1_p3 partition of prt1 for values from (500) to (600);
+create table prt1_p2 partition of prt1 for values from (250) to (500);
+insert into prt1 select i, i % 25, to_char(i, 'FM0000') from generate_series(0, 599) i where i % 2 = 0;
+create index iprt1_p1_a on prt1_p1(a); create index iprt1_p2_a on prt1_p2(a); create index iprt1_p3_a on prt1_p3(a);
+create table prt2 (a int, b int, c varchar) partition by range(b);
+create table prt2_p1 partition of prt2 for values from (0) to (250);
+create table prt2_p2 partition of prt2 for values from (250) to (500);
+create table prt2_p3 partition of prt2 for values from (500) to (600);
+insert into prt2 select i % 25, i, to_char(i, 'FM0000') from generate_series(0, 599) i where i % 3 = 0;
+create index iprt2_p1_b on prt2_p1(b); create index iprt2_p2_b on prt2_p2(b); create index iprt2_p3_b on prt2_p3(b);
+analyze prt1; analyze prt2;
+explain (costs off) select t1.a, t1.c, t2.b, t2.c from prt1 t1 right join prt2 t2 on t1.a = t2.b where t2.a = 0 order by t1.a, t2.b;
 -- a sort below the append keeps the place of the row
 create table r(a int, b int) partition by range(a); create table r1 partition of r for values from (0) to (1000);
 create table r2 partition of r for values from (1000) to (2000); create table r3(b int, a int); alter table r attach partition r3 for values from (2000) to (3000);

@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -205,19 +206,29 @@ func (s *searchCtx) addLocalMemberPaths(parent, scan *RelOptInfo, base Node, m *
 	info.localFilter = memberLocalFilter(base)
 	info.hasLocalFilter = info.localFilter != nil
 	p := newPrebuiltPath(scan, base)
-	pages, tuples, qualOps := baseSeqScanCostInputs(info, base, scan.Rows, parent.Width)
+	_, _, qualOps := baseSeqScanCostInputs(info, base, scan.Rows, parent.Width)
+	pages, tuples := memberSeqScanSize(base, tbl)
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps)
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, base)
 	addPath(scan, p, "append-member.seqscan")
 	scan.memberKeys = map[string]Expr{}
-	for _, pk := range s.queryPathkeys {
+	useful := func(key Expr) {
 		// An index with an expression is not matched here.
-		e, ok := m.toMember(pk.Expr, parent.baseOffset)
+		e, ok := m.toMember(key, parent.baseOffset)
 		if c, isCol := e.(*ColumnRef); ok && isCol && c.Name != "" {
 			if _, dup := scan.memberKeys[c.Name]; !dup {
-				scan.memberKeys[c.Name] = pk.Expr
+				scan.memberKeys[c.Name] = key
 			}
 		}
+	}
+	if s.nrels > 1 {
+		merge := mergeableColumnExprsFor(parent.Relids, s.clausesAll())
+		for _, name := range slices.Sorted(maps.Keys(merge)) {
+			useful(merge[name])
+		}
+	}
+	for _, pk := range s.queryPathkeys {
+		useful(pk.Expr)
 	}
 	scan.memberNeeded = s.memberNeeded(parent, base, m, tbl)
 	s.addChildIndexPaths(scan, tbl)
@@ -278,21 +289,22 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 	c := newFdwRelContext(s.cat, scan, fs, quals)
 	c.Offset = scan.baseOffset
 	back := map[Expr]Expr{}
-	if s.nrels == 1 {
-		for _, pk := range s.queryPathkeys {
-			e, ok := m.toMember(pk.Expr, parent.baseOffset)
-			if !ok {
-				c.QueryPathkeys = nil
-				break
-			}
-			back[e] = pk.Expr
-			pk.Expr = e
-			c.QueryPathkeys = append(c.QueryPathkeys, pk)
+	for _, pk := range s.queryPathkeys {
+		e, ok := m.toMember(pk.Expr, parent.baseOffset)
+		if !ok {
+			c.QueryPathkeys = nil
+			break
 		}
+		back[e] = pk.Expr
+		pk.Expr = e
+		c.QueryPathkeys = append(c.QueryPathkeys, pk)
 	}
 	var from map[*restrictInfo]*restrictInfo
 	if s.nrels > 1 && s.clauses != nil {
 		c.search, from = s.joinClausesOf(parent, m)
+		for own, ri := range from {
+			back[own.leftKey], back[own.rightKey] = ri.leftKey, ri.rightKey
+		}
 	}
 	if err := c.setForeignSize(); err != nil {
 		return nil, err
@@ -305,7 +317,10 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 		for _, p := range scan.Pathlist {
 			keys := slices.Clone(p.Pathkeys)
 			for i := range keys {
-				keys[i].Expr = back[keys[i].Expr]
+				if keys[i].Expr = back[keys[i].Expr]; keys[i].Expr == nil {
+					keys = nil
+					break
+				}
 			}
 			p.Pathkeys = keys
 			if p.fdwParam != nil {

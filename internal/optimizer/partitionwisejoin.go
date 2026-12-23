@@ -413,17 +413,11 @@ func (s *searchCtx) addChildIndexPaths(rel *RelOptInfo, tbl *catalog.Table) {
 // with the pre-built UNION ALL of member seq scans, so a selective
 // restriction now reaches the partitions' indexes:
 // `Append -> Bitmap Heap Scan on pa_1 … Index Cond: (b = 'v12'::text)`.
-// Statements that keep appendrels whole (row locks, DML) are skipped, and so
-// is any problem with more than one relation (see the scope note below).
+// Statements that keep appendrels whole (row locks, DML) are skipped.
 func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 	if s == nil || cat == nil || s.cp.keepAppendRelsWhole {
 		return
 	}
-	// Scope (slice 1 of c3a10): a one-relation problem — the partitioned
-	// table is the whole FROM list. Inside a join the Append's columns reach
-	// EXPLAIN's key chase and parameterised quals through paths not yet
-	// taught about it (regress partition_join regressed there); ledgered.
-	// Foreign members have no path but these.
 	single := s.nrels == 1
 	if s.cat == nil {
 		// The child producers read s.cat; the base-rel producer pass hands
@@ -442,7 +436,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		}
 		members, numbers := childMembers(so)
 		foreign := slices.ContainsFunc(members, isForeignMember)
-		if len(members) < 2 || !single && !foreign || ps != nil && len(members) != len(ps.parts) {
+		if len(members) < 2 || ps != nil && len(members) != len(ps.parts) {
 			continue
 		}
 		// Without a restriction the child rels only matter for an ordering:
@@ -454,7 +448,8 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		// paths undercut the appendrel's seq scans on goopg's cost model
 		// where PG keeps them (regress aggregates' p_t1).
 		unrestricted := f == nil || f.Predicate == nil
-		if unrestricted && !foreign && (len(s.queryPathkeys) == 0 || ps != nil && membersCarryFilters(so)) {
+		ordered := len(s.queryPathkeys) > 0 || !single && len(mergeableColumnExprsFor(rel.Relids, s.clausesAll())) > 0
+		if unrestricted && !foreign && (!ordered || ps != nil && membersCarryFilters(so)) {
 			// Members whose scans already carry the WHERE quals (pushed
 			// down before the search) are a restricted appendrel without
 			// the parent Filter slices 1-5 key on; they stay whole.
@@ -523,7 +518,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 			}
 			s.addParamAppends(rel, so, restrictMembers(members, f, so.Output()), scans, cat, s.totalTablePages())
 		}
-		if !single || len(s.queryPathkeys) == 0 {
+		if !ordered {
 			setCheapest(rel)
 			continue
 		}
@@ -534,14 +529,18 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 			restriction = memberLocalFilter(ms[0])
 		}
 		if ps == nil {
-			for _, keys := range childOrderingPrefixes(childRels, s.queryPathkeys) {
+			for _, keys := range s.childOrderings(childRels) {
 				s.addMergeAppendRelChildPaths(rel, so, childRels, fills, keys)
 			}
 			for _, p := range rel.Pathlist {
 				p.pwNumbers = numbers
 			}
+		} else if single {
+			s.addOrderedAppendRelChildPath(rel, so, ps, childRels, fills, s.queryPathkeys, unrestricted && !foreign, constPinnedColumns(restriction))
 		} else {
-			s.addOrderedAppendRelChildPath(rel, so, ps, childRels, fills, unrestricted && !foreign, constPinnedColumns(restriction))
+			for _, keys := range s.childOrderings(childRels) {
+				s.addOrderedAppendRelChildPath(rel, so, ps, childRels, fills, keys, false, constPinnedColumns(restriction))
+			}
 		}
 		setCheapest(rel)
 	}
@@ -561,8 +560,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 // the Merge Append arm here: its plain Append is
 // addOrderedPartitionAppendPaths' (orderedpartitionappend.go). An unrestricted
 // ordered LIST table gets the plain Append here (slice 9).
-func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps *partScheme, childRels []*RelOptInfo, fills []map[int]Expr, unrestricted bool, pinned map[string]bool) {
-	qk := s.queryPathkeys
+func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps *partScheme, childRels []*RelOptInfo, fills []map[int]Expr, qk []PathKey, unrestricted bool, pinned map[string]bool) {
 	if len(qk) == 0 || len(ps.keyPos) == 0 {
 		return
 	}
@@ -620,7 +618,7 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 	backward := !qk[0].SortAsc
 	ordered, presorted := make([]*Path, len(childRels)), 0
 	limit := -1.0
-	if s.tupleFraction >= 1 {
+	if s.nrels == 1 && s.tupleFraction >= 1 {
 		limit = s.tupleFraction
 	}
 	for j, c := range childRels {
@@ -804,7 +802,7 @@ func (s *searchCtx) addMergeAppendRelChildPaths(rel *RelOptInfo, so *SetOp, chil
 // merge over the children's startup and total costs.
 func (s *searchCtx) mergeAppendRelChildPath(rel *RelOptInfo, so *SetOp, subs []*Path, fills []map[int]Expr, qk []PathKey) *Path {
 	limit := -1.0
-	if s.tupleFraction >= 1 {
+	if s.nrels == 1 && s.tupleFraction >= 1 {
 		limit = s.tupleFraction
 	}
 	children := make([]*Path, len(subs))
@@ -828,6 +826,26 @@ func (s *searchCtx) mergeAppendRelChildPath(rel *RelOptInfo, so *SetOp, subs []*
 	pa.pwParents = []*SetOp{so}
 	pa.pwFills = append([]map[int]Expr(nil), fills...)
 	return pa
+}
+
+// childOrderings is all_child_pathkeys. In a join these are the orders of the
+// members' paths, which only have keys that a merge join or the query can use.
+func (s *searchCtx) childOrderings(childRels []*RelOptInfo) [][]PathKey {
+	if s.nrels == 1 {
+		return childOrderingPrefixes(childRels, s.queryPathkeys)
+	}
+	var out [][]PathKey
+	for _, c := range childRels {
+		for _, p := range c.Pathlist {
+			if p == nil || p.RequiredOuter != 0 || len(p.Pathkeys) == 0 || slices.ContainsFunc(out, func(keys []PathKey) bool {
+				return len(keys) == len(p.Pathkeys) && pathkeysContainedIn(p.Pathkeys, keys)
+			}) {
+				continue
+			}
+			out = append(out, p.Pathkeys)
+		}
+	}
+	return out
 }
 
 // childOrderingPrefixes is all_child_pathkeys (add_paths_to_append_rel,

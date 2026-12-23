@@ -3525,10 +3525,8 @@
 #### 2502 join,output
 # explain (verbose, costs off)
 # 	select foo.f1, loct1.f1 from foo join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
--                                            QUERY PLAN                                            
----------------------------------------------------------------------------------------------------
-+                                 QUERY PLAN                                  
-+-----------------------------------------------------------------------------
+                                             QUERY PLAN                                            
+ --------------------------------------------------------------------------------------------------
   Limit
 -   Output: foo.f1, loct1.f1, foo.f2
 +   Output: foo.f1, foo.f2, loct1.f1, f2
@@ -3538,36 +3536,24 @@
           Sort Key: foo.f2
           ->  Merge Join
 -               Output: foo.f1, loct1.f1, foo.f2
--               Merge Cond: (foo.f1 = loct1.f1)
--               ->  Merge Append
--                     Sort Key: foo.f1
--                     ->  Index Scan using i_foo_f1 on public.foo foo_1
--                           Output: foo_1.f1, foo_1.f2
--                     ->  Foreign Scan on public.foo2 foo_2
++               Output: foo.f1, foo.f2, loct1.f1
+                Merge Cond: (foo.f1 = loct1.f1)
+                ->  Merge Append
+                      Sort Key: foo.f1
+                      ->  Index Scan using i_foo_f1 on public.foo foo_1
+                            Output: foo_1.f1, foo_1.f2
+                      ->  Foreign Scan on public.foo2 foo_2
 -                           Output: foo_2.f1, foo_2.f2
--                           Remote SQL: SELECT f1, f2 FROM public.loct1 ORDER BY f1 ASC NULLS LAST
-+               Output: loct1.f1, foo.f1, foo.f2
-+               Merge Cond: (loct1.f1 = foo.f1)
++                           Output: f1, f2
+                            Remote SQL: SELECT f1, f2 FROM public.loct1 ORDER BY f1 ASC NULLS LAST
                 ->  Index Only Scan using i_loct1_f1 on public.loct1
                       Output: loct1.f1
--(17 rows)
-+               ->  Sort
-+                     Output: foo.f1, foo.f2
-+                     Sort Key: foo.f1
-+                     ->  Append
-+                           ->  Seq Scan on public.foo foo_1
-+                                 Output: foo_1.f1, foo_1.f2
-+                           ->  Foreign Scan on public.foo2 foo_2
-+                                 Output: f1, f2
-+                                 Remote SQL: SELECT f1, f2 FROM public.loct1
-+(19 rows)
+ (17 rows)
 #### 2507 join,output
 # explain (verbose, costs off)
 # 	select foo.f1, loct1.f1 from foo left join loct1 on (foo.f1 = loct1.f1) order by foo.f2 offset 10 limit 10;
--                                            QUERY PLAN                                            
----------------------------------------------------------------------------------------------------
-+                                 QUERY PLAN                                  
-+-----------------------------------------------------------------------------
+                                             QUERY PLAN                                            
+ --------------------------------------------------------------------------------------------------
   Limit
 -   Output: foo.f1, loct1.f1, foo.f2
 +   Output: foo.f1, foo.f2, loct1.f1, f2
@@ -3575,32 +3561,21 @@
 -         Output: foo.f1, loct1.f1, foo.f2
 +         Output: foo.f1, foo.f2, loct1.f1, f2
           Sort Key: foo.f2
--         ->  Merge Left Join
+          ->  Merge Left Join
 -               Output: foo.f1, loct1.f1, foo.f2
--               Merge Cond: (foo.f1 = loct1.f1)
--               ->  Merge Append
--                     Sort Key: foo.f1
--                     ->  Index Scan using i_foo_f1 on public.foo foo_1
--                           Output: foo_1.f1, foo_1.f2
--                     ->  Foreign Scan on public.foo2 foo_2
++               Output: foo.f1, foo.f2, loct1.f1
+                Merge Cond: (foo.f1 = loct1.f1)
+                ->  Merge Append
+                      Sort Key: foo.f1
+                      ->  Index Scan using i_foo_f1 on public.foo foo_1
+                            Output: foo_1.f1, foo_1.f2
+                      ->  Foreign Scan on public.foo2 foo_2
 -                           Output: foo_2.f1, foo_2.f2
--                           Remote SQL: SELECT f1, f2 FROM public.loct1 ORDER BY f1 ASC NULLS LAST
-+         ->  Merge Right Join
-+               Output: loct1.f1, foo.f1, foo.f2
-+               Merge Cond: (loct1.f1 = foo.f1)
++                           Output: f1, f2
+                            Remote SQL: SELECT f1, f2 FROM public.loct1 ORDER BY f1 ASC NULLS LAST
                 ->  Index Only Scan using i_loct1_f1 on public.loct1
                       Output: loct1.f1
--(17 rows)
-+               ->  Sort
-+                     Output: foo.f1, foo.f2
-+                     Sort Key: foo.f1
-+                     ->  Append
-+                           ->  Seq Scan on public.foo foo_1
-+                                 Output: foo_1.f1, foo_1.f2
-+                           ->  Foreign Scan on public.foo2 foo_2
-+                                 Output: f1, f2
-+                                 Remote SQL: SELECT f1, f2 FROM public.loct1
-+(19 rows)
+ (17 rows)
 #### 2520 output,names
 # explain (verbose, costs off)
 # delete from foo where f1 < 5 returning *;

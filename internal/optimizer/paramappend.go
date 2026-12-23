@@ -382,7 +382,8 @@ func (s *searchCtx) filteredMemberPath(member *RelOptInfo, tbl *catalog.Table, c
 	}
 	p.Rows = clampRowEst(p.Rows)
 	info := baseRelInfo{table: tbl, baseRows: childRelTuples(member.baseLeaf, tbl), localFilter: memberLocalFilter(member.baseLeaf)}
-	pages, tuples, qualOps := baseSeqScanCostInputs(info, member.baseLeaf, member.Rows, member.Width)
+	_, _, qualOps := baseSeqScanCostInputs(info, member.baseLeaf, member.Rows, member.Width)
+	pages, tuples := memberSeqScanSize(member.baseLeaf, tbl)
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps+float64(len(p.IndexClauses)))
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, member.baseLeaf)
 	return p
