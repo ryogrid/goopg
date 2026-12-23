@@ -58,12 +58,12 @@ func TestParamSubPlanEqualityIsAHashKey(t *testing.T) {
 	}
 
 	// A SubPlan that still reads its outer row through OuterColumnRef (not
-	// lowered) stays a residual, as before.
+	// lowered) knows only the statement's row: no clause of a searched join.
 	raw := &SubqueryExpr{Plan: &Filter{Child: &SeqScan{}, Predicate: &BinaryOp{Op: parser.OpEq,
 		Left: &ColumnRef{Name: "ps_partkey", Index: 0}, Right: &OuterColumnRef{Name: "p_partkey", Index: 0, Level: 1}}}}
 	cross := &BinaryOp{Op: parser.OpEq, Left: supplycost, Right: &BinaryOp{Op: parser.OpAdd, Left: raw, Right: &ColumnRef{Name: "p_partkey", Index: 0}}}
-	if l2 := buildRestrictInfos([]Expr{cross}, 0, spans); len(l2.all) != 1 || l2.all[0].isEquijoin {
-		t.Errorf("unlowered sublink equality became an equijoin")
+	if l2 := buildRestrictInfos([]Expr{cross}, 0, spans); len(l2.all) != 0 {
+		t.Errorf("an unlowered sublink equality became a join clause")
 	}
 }
 

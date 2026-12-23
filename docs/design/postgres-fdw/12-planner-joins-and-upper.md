@@ -108,6 +108,10 @@ the outer references become `ExecParamRef`s **before the body is planned**, so t
 (pulled-up subqueries, `sublinkArgsNameBaseRelations`) go once Args are resolved through `ctx.pulledDerived` like any other column.
 What still looks for `OuterColumnRef` after planning, `unnestSubqueriesInPlan` and the EXISTS→ANY conversion, must come first (2.8).
 
+**Done in part**, so that no sublink reads another column (the rest of P16-4 stays as described): `lowerOuterJoinSublinks` gives the sublinks in ON conditions of outer joins their Args; where it cannot (a pulled-up subquery, `ARRAY(SELECT)`, a row compared with a sublink, a reference to a
+query further out) the search declines and the written tree is used. Any other condition whose sublink still reads the row (`sublinkReadsRow`) is no clause of a searched join and is evaluated above the tree. `planFromItem` took
+`r2.b = ANY (ARRAY(SELECT ... r1.b))` for a condition on `r2` alone and moved it into the scan. What P16-4 gains: such conditions at their join (inner joins, and statements the search declines now), and scans that evaluate them.
+
 Trial: counting the references at the delay tests corrected the WHERE cases. Declining the search when the ON of an outer join has such a sublink corrected the first
 query. Counting them *without* lowering makes things worse (11 and 14 `out of range` errors per run), so the two belong into one commit.
 

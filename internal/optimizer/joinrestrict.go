@@ -250,7 +250,8 @@ func relsSubset(sub, super RelSet) bool { return sub&^super == 0 }
 // A conjunct becomes a clause when it references two or more FROM items.
 // Single-rel and constant conjuncts are deliberately absent: they are already
 // inside the leaf nodes P5.1 wrapped, so admitting them here would let P5.6
-// charge their selectivity a second time.
+// charge their selectivity a second time. A clause whose sublink still reads the
+// statement's row (sublinkReadsRow) is evaluated above the tree.
 func buildRestrictInfos(conjuncts []Expr, inferredCount int, spans []leafSpan) *restrictInfoList {
 	return buildRestrictInfosExcluding(conjuncts, inferredCount, spans, 0)
 }
@@ -289,7 +290,7 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 
 	add := func(e Expr, inferred bool) {
 		relids, ok := relidsOfExpr(e, spans)
-		if !ok || relLevel(relids) < 2 {
+		if !ok || relLevel(relids) < 2 || sublinkReadsRow(e) {
 			return
 		}
 		ri := &restrictInfo{clause: e, relids: relids, inferred: inferred, ecID: noEquivClass}

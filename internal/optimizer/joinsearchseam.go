@@ -742,6 +742,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 			traceSeamDecline("outer-link-no-sjinfo", nrels, nprefix)
 			return node, pred, false
 		}
+		lowerOuterJoinSublinks(outerLinks, scans, spans, ctx)
 		if !outerOnQualsOK(outerLinks, spans) {
 			traceSeamDecline("outer-on-qual", nrels, nprefix)
 			return node, pred, false
@@ -772,7 +773,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 					// The search performs the link where its minimum hands meet,
 					// which may be below the join of its whole sides.
 					sj := outerLinkSJInfo(lk, ctx.joinInfoList)
-					if !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
+					if sublinkReadsRow(c) || !relsSubset(rs, sj.MinLefthand|sj.MinRighthand) {
 						traceSeamDecline("outer-on-qual-hand", nrels, nprefix)
 						return node, pred, false
 					}

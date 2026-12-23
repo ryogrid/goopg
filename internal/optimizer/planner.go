@@ -5112,10 +5112,9 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			var keep []Expr
 			var innerOnly []Expr
 			for _, c := range conjuncts {
-				switch classifyConjunctSide(c, leftWidth, totalWidth) {
-				case sideRight:
+				if classifyConjunctSide(c, leftWidth, totalWidth) == sideRight && !sublinkReadsRow(c) {
 					innerOnly = append(innerOnly, c)
-				default:
+				} else {
 					keep = append(keep, c)
 				}
 			}
