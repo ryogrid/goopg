@@ -802,6 +802,11 @@ type CastExpr struct {
 func (e *CastExpr) Pos() int { return e.pos }
 func (*CastExpr) exprNode()  {}
 
+// NewCastExpr is a cast that the executor makes itself.
+func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastExpr {
+	return &CastExpr{pos: pos, Operand: operand, TargetType: targetType, Explicit: explicit}
+}
+
 // NewCastExprFromParser builds the resolved CastExpr for a parser-level cast
 // whose operand has already been lowered by a caller OUTSIDE this package —
 // today PL/pgSQL expression lowering in executor/plpgsql_runtime.go, which
@@ -893,6 +898,19 @@ type FuncCall struct {
 	// ArgWidth is the resolved overload width for width-sensitive builtins
 	// such as to_hex; empty means default int4.
 	ArgWidth string
+	// RoutineOID is the function of the user that parse analysis chose; 0 for
+	// what the executor dispatches by name. ResultOID is its result type, and
+	// Types its types in this call if it is polymorphic.
+	RoutineOID uint32
+	ResultOID  uint32
+	Types      *RoutineTypes
+}
+
+// withArgs returns the same call of other arguments.
+func (x *FuncCall) withArgs(args []Expr) *FuncCall {
+	out := *x
+	out.Args = args
+	return &out
 }
 
 func (e *FuncCall) Pos() int { return e.pos }
@@ -3634,6 +3652,8 @@ func (n *Checkpoint) Output() Schema { return nil }
 type Call struct {
 	pos  int
 	Stmt *parser.CallStmt
+	// Func has a value for every parameter, in order.
+	Func *FuncCall
 }
 
 func (n *Call) Pos() int       { return n.pos }

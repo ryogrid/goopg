@@ -702,11 +702,11 @@ func comparesBpcharAsText(col catalog.Type, val Expr) bool {
 // partialIndexUsable reports whether idx may be scanned for a relation whose
 // restriction is conjuncts: always for a plain index, and for a partial index
 // only when a conjunct proves its predicate.
-func partialIndexUsable(tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) bool {
+func partialIndexUsable(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.Index, conjuncts []Expr) bool {
 	if !idx.HasPredicate {
 		return true
 	}
-	resolved, err := ResolveIndexPredicateOf(idx, tbl)
+	resolved, err := ResolveIndexPredicateOf(cat, idx, tbl)
 	if err != nil || resolved == nil {
 		return false
 	}
@@ -762,7 +762,7 @@ func (s *searchCtx) addOneRestrictionIndexPath(cat catalog.Catalog, rel *RelOptI
 	// predicate (PG's `predOK`, check_index_predicates in indxpath.c) — the
 	// bitmap producer's partialPredicateProvenBy. An unproven one would
 	// silently drop the rows it does not index (M0146-0060).
-	if !partialIndexUsable(tbl, idx, conjuncts) {
+	if !partialIndexUsable(cat, tbl, idx, conjuncts) {
 		return false
 	}
 	clauses := restrictionEqualityPrefix(cat, tbl, idx, conjuncts)

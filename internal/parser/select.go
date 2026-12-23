@@ -3344,6 +3344,9 @@ func (p *parser) tryTypedLiteral() (Expr, bool) {
 		// `interval '1 year 2 mons 3 days'`, bare `interval '05:00:00'`):
 		// decode the whole body up front and carry the pre-computed
 		// months/days/micros. unimplemented_feat #5(b).
+		if SQLStandardIntervalBody(next.Value) != next.Value {
+			return nil, false // depends on IntervalStyle: interval_in at run time
+		}
 		if mo, d, mu, ok := ParseIntervalBody(next.Value); ok {
 			p.advance() // INTERVAL
 			p.advance() // string literal

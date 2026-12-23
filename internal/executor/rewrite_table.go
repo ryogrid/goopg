@@ -427,10 +427,12 @@ func (o *ddlOp) moveIndex(idx *catalog.Index, tablespace uint32) error {
 // columnTypeChange is one ALTER COLUMN TYPE, resolved.
 type columnTypeChange struct {
 	column   string
+	oldType  catalog.Type
 	newType  catalog.Type
 	declared string
 	using    parser.Expr
 	pos      int
+	checks   []catalog.Column // the changed column, for the constraints of a domain
 }
 
 // convert returns the new value of the changed column for one old row.
@@ -445,7 +447,13 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 	}
 	// The coercion has no position in the statement by now: PG evaluates it in
 	// ATRewriteTable.
-	val, err := evalCast(src, c.newType.Name, 0, ctx)
+	target := c.newType.Name
+	if c.newType.IsArray {
+		target += "[]"
+	} else if using == nil && isTextTypeName(target) && src.Kind == KindString {
+		src = NewStringDatum(castText(ctx, c.oldType, src))
+	}
+	val, err := evalCast(src, target, 0, ctx)
 	if err != nil {
 		if using != nil {
 			return Datum{}, &ExecError{Code: "42804",
@@ -455,9 +463,14 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 		return Datum{}, noUsingCoercionError(c.column, c.newType.Name)
 	}
 	if prec, scale, ok := numericColumnTypmod(c.newType); ok && !c.newType.IsArray && isTypmodNumericColumn(catalog.Column{Type: c.newType}) {
-		return applyNumericTypmod(val, prec, scale)
+		if val, err = applyNumericTypmod(val, prec, scale); err != nil {
+			return Datum{}, err
+		}
 	}
-	return val, nil
+	if c.checks == nil {
+		c.checks = []catalog.Column{{Name: c.column, Type: c.newType, DeclaredTypeName: c.declared}}
+	}
+	return val, checkDomainConstraintsForRow(ctx, c.checks, Row{val})
 }
 
 // alterColumnType changes the column of one table: ATExecAlterColumnType and
@@ -475,6 +488,7 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 	}
 	oldCols := tbl.Columns
 	newCols := append([]catalog.Column(nil), oldCols...)
+	c.oldType = oldCols[col].Type
 	newCols[col].Type, newCols[col].DeclaredTypeName = c.newType, c.declared
 
 	setColumns := func() {
@@ -525,8 +539,8 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 				return err
 			}
 			if val.IsNull() && newCols[col].NotNull {
-				return &ExecError{Code: "23502",
-					Message: fmt.Sprintf("column %q of relation %q contains null values", newCols[col].Name, tbl.Name)}
+				return (&ExecError{Code: "23502",
+					Message: fmt.Sprintf("column %q of relation %q contains null values", newCols[col].Name, tbl.Name)}).aboutColumn(tbl, newCols[col].Name)
 			}
 			row[col] = val
 			rows++
@@ -748,7 +762,7 @@ func (o *ddlOp) mergeMatView(tbl *catalog.Table, plan optimizer.Node, uniqueCols
 		if wanted[k] > 0 && !rowHasNull(row) {
 			return &ExecError{Code: "21000",
 				Message: fmt.Sprintf("new data for materialized view %q contains duplicate rows without any null columns", tbl.Name),
-				Detail:  "Row: " + recordText(row)}
+				Detail:  "Row: " + OutputText(ctx, catalog.Type{Name: tbl.Name}, NewStringDatum(rowToCompositeText(ctx, tbl.Columns, row)))}
 		}
 		wanted[k]++
 		return writeHeapRow(ctx, work, tbl.Columns, row)

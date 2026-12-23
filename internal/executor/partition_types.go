@@ -77,6 +77,16 @@ func resolvePartitionKey(im *catalog.InMemory, parent *catalog.Table, oldHash bo
 	return key, nil
 }
 
+// partitionCatalog resolves the names in a partition key, which is kept as text:
+// the descriptor serves all sessions, so not by the path of one of them.
+func partitionCatalog(im *catalog.InMemory, parent *catalog.Table) catalog.Catalog {
+	path := []string{"public"}
+	if parent.Schema != "" && parent.Schema != "public" {
+		path = []string{parent.Schema, "public"}
+	}
+	return &catalog.SearchPathCatalog{Catalog: im, DBOid: parent.DBOid, GetSchemas: func() []string { return path }}
+}
+
 // partitionKeyColumns resolves what the columns of a key are, without the
 // functions of their types.
 func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partition.Key, error) {
@@ -99,7 +109,7 @@ func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partitio
 		col, domain := partition.KeyCol{AttNum: -1}, false
 		if i < len(parent.PartitionKeyExprs) && parent.PartitionKeyExprs[i] != nil {
 			col.Expr = parent.PartitionKeyExprs[i]
-			e, err := optimizer.ResolveExprOver(col.Expr, im, "", []*catalog.Table{parent}, []string{""})
+			e, err := optimizer.ResolveExprOver(col.Expr, partitionCatalog(im, parent), "", []*catalog.Table{parent}, []string{""})
 			if err != nil || e == nil {
 				return nil, partition.KeyError(parent)
 			}
@@ -147,7 +157,7 @@ func partitionExprType(im *catalog.InMemory, parent *catalog.Table, expr parser.
 			*t = catalog.Type{Name: "text"}
 		}
 	}
-	if te, err := optimizer.ResolveExprOver(expr, im, "", []*catalog.Table{&asText}, []string{""}); err == nil && te != nil {
+	if te, err := optimizer.ResolveExprOver(expr, partitionCatalog(im, parent), "", []*catalog.Table{&asText}, []string{""}); err == nil && te != nil {
 		if t, ok := optimizer.ExprResultType(te); ok {
 			return t
 		}
@@ -322,8 +332,7 @@ func partitionKeyEncoder(im *catalog.InMemory, col partition.KeyCol) func(ctx *C
 			if err != nil {
 				return nil, err
 			}
-			s, err := datumToCopyText(col.Type, c, "ISO", "YMD", "UTC", "hex", ctx.Catalog, true)
-			return []byte(s), err
+			return []byte(outputTextStyled(ctx, col.Type, c, &storedOutputStyle)), nil
 		}
 	case "time", "time without time zone":
 		return func(ctx *Context, d Datum) ([]byte, error) {
@@ -380,9 +389,19 @@ func partitionBoundValue(ctx *Context, key *partition.Key, i int, d Datum) (part
 // partitionValueText is the output of the type's output function, independent
 // of the settings of the session.
 func partitionValueText(ctx *Context, typ catalog.Type, d Datum) (string, error) {
-	text, err := datumToCopyText(typ, d, "ISO", "YMD", "UTC", "hex", ctx.Catalog, true)
-	return strings.Clone(text), err
+	d, err := inputOfText(ctx, typ, d)
+	if err != nil {
+		return "", err
+	}
+	return strings.Clone(outputTextStyled(ctx, typ, d, &storedOutputStyle)), nil
 }
+
+// storedOutputStyle is the style of values kept as text in the catalogs.
+var storedOutputStyle = func() OutputStyle {
+	st := CanonicalOutputStyle
+	st.QualifyNames = true
+	return st
+}()
 
 // partitionLiteral prints a value of the type as get_const_expr (ruleutils.c)
 // does without a type label.

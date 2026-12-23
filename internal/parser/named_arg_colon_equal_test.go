@@ -1,15 +1,14 @@
 package parser
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 )
 
 // TestParseNamedArgColonEqual covers the legacy `name := value` named-argument
 // spelling that `pg_amcheck` emits for the amcheck SQL surface (M0110-0003 S5).
-// goopg maps named arguments positionally (M0097-0003), so the assertion is that
-// the names are stripped and the remaining positional values land in fc.Args in
-// the order written — which matches the positional order the verify_heapam /
-// bt_index_check executors expect.
+// The values land in fc.Args in the order written and the names in fc.ArgNames.
 func TestParseNamedArgColonEqual(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -57,7 +56,7 @@ func TestParseNamedArgColonEqual(t *testing.T) {
 // TestParseNamedArgColonEqualFromSRF covers the FROM-clause SRF sibling path:
 // pg_amcheck's prepare_heap_command emits verify_heapam(...) with `:=` named
 // arguments inside a comma-join with pg_class (an implicit-LATERAL correlation).
-// Parsing must strip the names and keep the six positional args in order; the
+// Parsing must keep the six positional args in order; the
 // `c.oid` correlated reference parses as a ColumnRef (lateral *resolution* is a
 // separate planner concern, intentionally not exercised here).
 func TestParseNamedArgColonEqualFromSRF(t *testing.T) {
@@ -190,4 +189,65 @@ func targetFuncArgs(sel *SelectStmt) []Expr {
 		}
 	}
 	return nil
+}
+
+func TestParseArgNames(t *testing.T) {
+	names := func(sql string) ([]string, bool) {
+		stmts, err := Parse(sql)
+		if err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+		switch st := stmts[0].(type) {
+		case *CallStmt:
+			return st.ArgNames, st.Variadic
+		case *SelectStmt:
+			if len(st.From) > 0 {
+				tf := st.From[0].TableFunc
+				if tf.RowsFuncs != nil {
+					return tf.RowsFuncs[0].ArgNames, tf.RowsFuncs[0].Variadic
+				}
+				return tf.ArgNames, tf.Variadic
+			}
+			fc := st.Targets[0].Expr.(*FuncCall)
+			return fc.ArgNames, fc.ExplicitArray()
+		}
+		return nil, false
+	}
+	for _, call := range []string{"SELECT f(%s)", "SELECT * FROM f(%s)", "SELECT * FROM ROWS FROM (f(%s), g(1))", "CALL f(%s)"} {
+		for args, want := range map[string]string{
+			`1, 2`:                            "[] false",
+			`1, b => 2`:                       `["" "b"] false`,
+			`a := 1, "B c" => 2`:              `["a" "B c"] false`,
+			`1, VARIADIC v`:                   "[] true",
+			`1, VARIADIC c => ARRAY[1, 2]`:    `["" "c"] true`,
+			`1, VARIADIC c => '{1,2}'::int[]`: `["" "c"] true`,
+		} {
+			sql := fmt.Sprintf(call, args)
+			if n, v := names(sql); fmt.Sprintf("%q %v", n, v) != want {
+				t.Errorf("%s: %q %v, want %s", sql, n, v, want)
+			}
+		}
+		for args, want := range map[string]struct {
+			msg string
+			off int // of the caret in args
+		}{
+			`a => 1, 2`:              {"positional argument cannot follow named argument", 8},
+			`a => 1, b => 2, a := 3`: {`argument name "a" used more than once`, 16},
+			`VARIADIC v, 2`:          {`syntax error at or near ","`, 10},
+			`1 + 2 => 3`:             {`syntax error at or near "=>"`, 6},
+		} {
+			sql := fmt.Sprintf(call, args)
+			_, err := Parse(sql)
+			se, ok := err.(*SyntaxError)
+			if !ok || !strings.HasPrefix(se.Error(), want.msg) || se.Pos != strings.Index(call, "%s")+want.off {
+				t.Errorf("%s: %v (%+v)", sql, err, se)
+			}
+		}
+	}
+}
+
+func TestArgListSQL(t *testing.T) {
+	if got := ArgListSQL([]string{"1", "v"}, []string{"", "B c"}, true); got != `1, VARIADIC "B c" => v` {
+		t.Error(got)
+	}
 }

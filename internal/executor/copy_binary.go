@@ -251,7 +251,7 @@ func datumToCopyBinary(t catalog.Type, d Datum) ([]byte, error) {
 		b := make([]byte, 8)
 		binary.BigEndian.PutUint64(b, math.Float64bits(f))
 		return b, nil
-	case "oid", "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation", "cid":
+	case "oid", "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation", "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary", "cid":
 		// M0119-0006 (54th slice): before this arm an `oid` column fell through
 		// to the default's KindInt escape and shipped EIGHT big-endian bytes.
 		// Upstream oidsend (postgres/src/backend/utils/adt/oid.c:71) is
@@ -571,7 +571,7 @@ func copyBinaryToDatum(t catalog.Type, payload []byte) (Datum, error) {
 		}
 		f8 := math.Float64frombits(binary.BigEndian.Uint64(payload))
 		return floatTextDatum(PGFloatOut(f8, 64)), nil
-	case "oid", "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation", "cid":
+	case "oid", "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation", "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary", "cid":
 		// Decode twin of the "oid"/"regproc" encode arm. Upstream oidrecv
 		// (oid.c:60) is pq_getmsgint(buf, sizeof(Oid)) and every reg* recv and
 		// cidrecv IS oidrecv (regproc.c:198-202 etc.); the binary COPY parser's

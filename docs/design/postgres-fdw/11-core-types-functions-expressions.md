@@ -89,9 +89,13 @@ operators resolve only because `rexpr/operator.go:11` sets `optimizer.ResolveOpe
      `fail`. Tried in a build overlay: these 1700 lines compile and import only `catalog` and `parser`. `syscat.go:301` needs `columnTypmod`, so `executor.AttTypmodForOID` moves to `catalog`; `ColumnTypeIdentity` can stay, only `rexpr` calls it.
      The rest cannot simply move, since `operator.go` and `resolve.go` take `optimizer.Expr` and return `optimizer.PlanError`: an import cycle. The selection in them becomes functions over
      `parsefunc.Arg{Type uint32, UnknownLiteral bool}` with their own result and error types. Thin adapters in `optimizer` turn expressions into `Arg` and errors into `PlanError`; they replace the `ResolveOperator` hook.
-     The node-level half of `coerce.go`, `collate.go`, `consts.go` and `simplify.go` stay in `rexpr`.
-2. **Grammar**: `func_arg_expr` returns `parser.NamedArg{Name, Expr}`; accept `VARIADIC` with names. Errors 42601 "positional argument
-   cannot follow named argument" and "argument name \"%s\" used more than once" from `ParseFuncOrColumn`.
+     The node-level half of `coerce.go`, `collate.go`, `consts.go` and `simplify.go` stay in `rexpr`, whose `Catalog` embeds that of `parsefunc`.
+     The types of the arguments come from `optimizer/arg_type.go`, not from `exprType`: that one serves the wire and the executor, has no domains, says `text` for an untyped literal
+     and guesses the result of operators. Functions and operators use the strict `search_path` (`SearchPathCatalog.OperatorSchemas`).
+2. **Grammar**: `FuncCall`, `TableFuncRef`, `RowsFromEntry` and `CallStmt` get `ArgNames`, parallel to `Args` and nil without a name (`CallStmt` had it already).
+   A `NamedArg` node inside `Args` would have to be known to each of the ~120 places that walk or match arguments, among them all that take built-ins by name.
+   Accept `VARIADIC` with names, in FROM and in CALL. `VARIADIC ARRAY[...]` is still expanded for the built-ins, `VariadicArray` keeps the array for user functions. Errors 42601 "positional argument
+   cannot follow named argument" and "argument name \"%s\" used more than once" from `ParseFuncOrColumn`. Deparsers print the names.
 3. **`parsefunc.ResolveFunction(cat, name, args []Arg, argNames, variadic) (FuncResolution, error)`**: OID of the routine, declared types after
    polymorphic resolution, result type, `retset`, `nvargs`, order of the arguments, defaults to add. It returns `FUNCDETAIL_NOTFOUND`
    and `_MULTIPLE` with PostgreSQL's texts ("Could not choose a best candidate function. You might need to add explicit type casts.").
@@ -103,6 +107,18 @@ operators resolve only because `rexpr/operator.go:11` sets `optimizer.ResolveOpe
    PL/pgSQL replaces variables by text before parsing, so a bare value has lost its type: emit `'…'::type` there.
 6. **`BEGIN ATOMIC`**: PostgreSQL binds the names at CREATE (`prosqlbody`). goopg keeps the text (`; SELECT k2 ( ) ;`) and resolves it at each call, which works only because the lookup ignores `search_path`. Once
    it honours the path, `atom2()` calling `s2.k2()` fails for a caller without `s2`. So the routine stores the `search_path` of its CREATE, and an atomic body is resolved under that. Dependencies of the body (DROP of `k2` is refused) are not included.
+
+What the code does beyond or other than the list above:
+
+- goopg keeps defaults, constraints, views and index expressions as text and resolves them under the caller's path. So a name that is nowhere on the
+  path, and is no built-in's, is looked for in all schemas.
+- Expressions of indexes and of partial indexes are resolved without a catalog, because the type found there selects the on-disk format of the key and
+  existing indexes must stay readable. A user function in them is bound when it first runs (`optimizer.BindFuncCall`).
+- The body path is `Routine.BodyPath`, in the JSON metadata. A routine of an older version has none; its body runs under the caller's path, as before.
+- Functions in FROM whose arguments refer to an outer query of unknown type are chosen by the number of arguments. A cast written as a function in FROM is 0A000.
+- `EXECUTE` of a prepared statement plans the text again, so it sees overloads made since; PostgreSQL keeps the resolution of `PREPARE`.
+- IMMUTABLE user functions are not folded for remote conditions: `f(1) = c1` stays local.
+- A whole-row reference to a view in UPDATE or DELETE has the row type of the view.
 
 Built-ins keep their dispatch by name in this step. A user function that shares a name with a built-in must compete with it:
 the candidate list has both (`syscat.tsv` has all of pg_proc), a built-in winner goes the old way.
@@ -167,18 +183,26 @@ Only DML runs `checkDomainConstraintsForRow` (`operators_fk.go:2121`), for the o
 23514 "value for domain %s violates check constraint \"%s\"" with `errdatatype`/`errdomainconstraint`. Text input goes through `domain_in`.
 
 **Change.**
-- `catalog.DomainConstraints(oid)`: the flattened list; compiled once per plan by `executor.domainChecker` (expression over one
-  column `value` of the base type), kept in `Context` and invalidated by the catalog's generation. No statement per value.
-- `optimizer.CoerceToDomain{Arg, Domain, Implicit}`, made wherever a target type is a domain: cast, assignment, function argument and
-  result, defaults. Not folded while the domain has constraints (`eval_const_expressions`, `T_CoerceToDomain`).
-- `coerceDatumToType`, the common entry of text input, checks when the type is a domain. This covers array elements, record fields, COPY, `EXECUTE` parameters and PL/pgSQL variables.
-- `checkDomainInValues` goes with the node. `checkDomainConstraintsForRow` stays for INSERT, UPDATE and COPY until assignments are coerced at parse analysis (P15-5) and is removed there. An omitted column needs the check on NULL (`rewriteTargetListIU`).
-- `ExecError` gets `Schema, Table, Column, DataType, Constraint`, sent as fields s, t, c, d, n; also filled for 23502, 23503, 23505, 23514 of tables.
+- `executor.domainChecker` (`domain_check.go`): the flattened constraints, NOT NULL first, base domains before those over them. It is compiled once
+  per statement, kept in `Context` and dropped by the next DDL command. No statement per value.
+- No node of its own: a `CastExpr` whose target is a domain is `CoerceToDomain`. The type name decides it at execution, a built-in name costs no
+  lookup. The planner makes it for casts and for arguments (`coerceArgument`); it is never folded. An operand of a built-in operator is taken
+  as the base type (`overBaseType`).
+- `coerceDomains` is the one entry for values that already exist: results of SQL functions, everything PL/pgSQL stores (declaration, assignment to a
+  variable, an element or a field, INTO, RETURN, RETURN NEXT, RETURN QUERY), prepared parameters. It walks arrays and records whose type uses a
+  domain; `recordIn` and `arrayInElems` do so for text.
+- `checkDomainInValues` is gone. `checkDomainConstraintsForRow` stays for INSERT, UPDATE and COPY until assignments are coerced at parse analysis (P15-5) and is removed there. An omitted column needs the check on NULL (`rewriteTargetListIU`).
+- ALTER DOMAIN SET NOT NULL, ADD CHECK and VALIDATE CONSTRAINT read the columns of the domain; ALTER COLUMN TYPE checks the new values. The catalog has no
+  `convalidated` for domains, so pg_constraint shows a NOT VALID constraint as valid.
+- Not done: ADD COLUMN with values for the rows that exist (P14-20c), assignment to a field of a column (`SET c.p = …`), `value[1].field` in a CHECK
+  (the grammar has no field after a subscript; using such a domain is an error).
+- `ExecError` gets `Schema, Table, Column, DataType, Constraint`, sent as fields s, t, c, d, n; also filled for 23502, 23503, 23505, 23514 of tables. `aboutTable`, `aboutColumn`, `aboutConstraint`, `aboutDomain`
+  (`error_object.go`) are errtable() and its relatives. RAISE … USING and GET STACKED DIAGNOSTICS know the fields; a NOTICE does not carry them.
 
 **Risks.** Double checks (cost only) and a missed path (wrong data): keep the row check until a test covers each path. Domain columns
-keep `Type` = base type (rule of `after-embd-pfdw`); take the domain from `DomainTypeOID`. Existing clusters may hold values that violate a check; reading does not check, as in PostgreSQL.
+keep `Type` = base type (rule of `after-embd-pfdw`); take the domain from `DeclaredTypeName`. Existing clusters may hold values that violate a check; reading does not check, as in PostgreSQL.
 
-**Tests.** Regress `domain`; one row per path above, each with CHECK, NOT NULL and base domain.
+**Tests.** Regress `domain`; `testport/testdata/types/domains.sql`: the paths above with CHECK, NOT NULL and base domain.
 
 ## 5. Assignment and constants at parse analysis
 
@@ -299,18 +323,27 @@ are *stored in a Datum as output text*, made under the session's settings at dec
 untyped formatter and so writes OIDs for reg* types.
 
 **Change.**
-- `executor.OutputText(d Datum, t catalog.Type, s *OutputStyle) string` = `OidOutputFunctionCall`. `OutputStyle` holds DateStyle, order, zone, IntervalStyle, extra_float_digits, bytea_output,
-  lc_monetary and a reg* resolver with `search_path`, built once per statement.
+- `executor.OutputText(ctx, t catalog.Type, d Datum) string` = `OidOutputFunctionCall` (`output_text.go`). `RowOutput` is the same for the rows of a result or of COPY: it chooses the function of each column once, and per
+  row it reads only the settings these functions depend on, as `set_config` in a row changes the output of the next. `OutputStyle` holds DateStyle, order, zone, IntervalStyle, extra_float_digits, bytea_output,
+  lc_monetary. Names of reg* values are resolved under the session's `search_path`.
 - Used at **all** boundaries: wire, COPY, cast to text, `||`, `concat`, `format`, `array_to_string`, `string_agg`, record and array output, RAISE, error DETAIL. Types come from `exprType`, not from the Datum.
 - **Canonical inner text**: inside a Datum, arrays and records hold elements in a fixed form: ISO dates, postgres intervals, shortest floats,
-  hex bytea, OIDs for reg*. `OutputText` parses and writes again only if the element type is reg* or a setting deviates, so the usual case costs one test of a flag. Decode no longer
-  reads settings, which also makes cached rows independent of `SET`. The `array.OutputStyle` parameter of the decoder goes away.
+  hex bytea, OIDs for reg* (`output_nested.go`). `OutputText` parses and writes again only if there is a reg* in the type or a setting that the type depends on deviates, so the usual case
+  costs one test of a flag. Parts that are not canonical, such as text an older version stored, are left alone. Decode no longer reads settings, which also makes cached rows independent of `SET`.
+  Two exceptions: an **anonymous** record (`ROW(...)`, a record variable) has no type that names its fields, so it is written in the session's style at once and record_in reads it when it becomes a
+  value of a named type; and an `aclitem` is text in a Datum, so `array.OutputStyle` stays for one thing, the names of its roles.
+- A literal stored in an array column, assigned to a PL/pgSQL variable or read by COPY goes through array_in or record_in, as an index key is made of the canonical text.
+- Input under `IntervalStyle` sql_standard: one leading sign holds for all fields (`DecodeInterval`). Not yet for COPY FROM and an untyped literal next to an operator.
 - `EncodeInterval` (utils/adt/datetime.c) for sql_standard, postgres_verbose, iso_8601; `float8out_internal`/`float4out`: `extra_float_digits > 0` → shortest, else `%.*g` with 15 (6) + digits.
-- Input of reg* arrays gives OIDs; comparison `regclass = ANY` works on OIDs. An error position in a reg* literal points at the literal.
-- `regconfig`, `regdictionary`, `regcollation` input looks the name up: 42704 "text search configuration \"%s\" does not exist" (`regconfigin`).
+- A reg* value, scalar or element, is the OID (`regIdentifierInput`, `regCast`); a cast from an integer no longer makes the name. The error position of a literal is that of the literal, also
+  where INSERT or UPDATE assigns it (`coerceAssigned`: looked up when the input fails); what fails for a value of a row has no position.
+- `regconfig`, `regdictionary`, `regcollation` input looks the name up: 42704 "text search configuration \"%s\" does not exist" (`regconfigin`). The objects of initdb have the OIDs that
+  initdb of 18.3 gives them (`reg_textsearch.go`), although pg_ts_config does not show them before §12.
+- On disk, `regnamespace`, `regoper`, `regoperator`, `regconfig` and `regdictionary` stay variable-length text: the digits of the OID. Older versions stored what the statement said; a name of initdb is
+  read as its OID, any other name stays text until the row is written again.
 
-- **postgres_fdw, in the same commit**: `foreignexpr.go:111` accepts every constant because "reg* constants never resolve". As soon as they do (here or in §7), it needs the switch on
-  `consttype` of `foreign_expr_walker` (contrib/postgres_fdw/deparse.c:393–458): `is_shippable` of the object, NULL allowed. Without it, goopg would send names of objects that the remote does not have.
+- **postgres_fdw, in the same commit**: `constShippable` (`foreignexpr.go`) is the switch on `consttype` of `foreign_expr_walker` (contrib/postgres_fdw/deparse.c:393–458): `is_shippable` of the
+  object, NULL allowed. `rexpr` still refuses reg* literals, so the condition is evaluated locally; who folds the first one (§7) sets `rexpr.Const.Object` to the OID, without it the constant is not sent.
 
 `SET extra_float_digits = 3` and `intervalstyle = postgres` on the remote session (`set_transmission_modes`) stay in postgres_fdw as upstream.
 

@@ -9,6 +9,7 @@ package executor
 // queued in BasicSession.deferredFKChecks and run by execCommit.
 
 import (
+	"cmp"
 	"errors"
 	"context"
 	"fmt"
@@ -320,13 +321,13 @@ func assertParentExists(ctx *Context, fkOwnerTbl *catalog.Table, reportTbl *cata
 		if reportTbl != nil {
 			reportName = reportTbl.Name
 		}
-		return &ExecError{
+		return (&ExecError{
 			Code: "23503",
 			Message: fmt.Sprintf("insert or update on table %q violates foreign key constraint %q",
 				reportName, fkConstraintName(fkOwnerTbl, fk)),
 			Detail: fmt.Sprintf("Key (%s)=(%s) is not present in table %q.",
 				strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, fkOwnerTbl, fk.Columns, vals), parentTbl.Name),
-		}
+		}).aboutConstraint(cmp.Or(reportTbl, fkOwnerTbl), fkConstraintName(fkOwnerTbl, fk))
 	}
 	return nil
 }
@@ -654,13 +655,13 @@ func detachPartitionFKRefCheck(ctx *Context, parentTbl, childTbl *catalog.Table)
 			if suffix > 0 {
 				cname = fmt.Sprintf("%s_%d", cname, suffix)
 			}
-			return &ExecError{
+			return (&ExecError{
 				Code: "23503",
 				Message: fmt.Sprintf("removing partition %q violates foreign key constraint %q",
 					childTbl.Name, cname),
 				Detail: fmt.Sprintf("Key (%s)=(%s) is still referenced from table %q.",
 					strings.Join(fk.Columns, ", "), fkValsForDetail(ctx, fkTbl, fk.Columns, violating), fkTbl.Name),
-			}
+			}).aboutConstraint(fkTbl, cname)
 		}
 	}
 	return nil
@@ -1456,11 +1457,11 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 			if name != "" {
 				msg = fmt.Sprintf("new row for relation %q violates check constraint %q", tbl.Name, name)
 			}
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23514",
 				Message: msg,
 				Detail:  formatRowForDetail(ctx, tbl.Columns, row),
-			}
+			}).aboutConstraint(tbl, name)
 		}
 	}
 	return nil
@@ -1479,25 +1480,20 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
+	types, err := domainColumns(ctx, cols)
+	if err != nil {
+		return err
 	}
-	for i := range cols {
-		if cols[i].DeclaredTypeName == "" || cols[i].Dropped || i >= len(row) {
+	for _, dc := range types {
+		if dc.col >= len(row) {
 			continue
 		}
-		c, err := domainCheckerFor(ctx, im, cols[i].DeclaredTypeName)
-		if err != nil {
-			return err
-		}
-		if c == nil {
-			continue
-		}
-		if cols[i].Type.IsArray && im.IsArrayOfDomain(cols[i].Type, c.domain, ctx.CurrentDatabaseOid) {
-			err = c.checkElements(ctx, cols[i].Type, row[i])
-		} else {
-			err = c.check(ctx, row[i])
+		v := row[dc.col]
+		switch {
+		case dc.domain != nil:
+			err = dc.domain.check(ctx, v)
+		case !v.IsNull():
+			_, err = typedFieldInput(ctx, dc.typ, string(v.AppendValueText(nil)), 0)
 		}
 		if err != nil {
 			return err
@@ -1521,11 +1517,11 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row) error {
 	for i, col := range cols {
 		if col.NotNull && i < len(row) && row[i].IsNull() {
-			return &ExecError{
+			return (&ExecError{
 				Code:    "23502",
 				Message: fmt.Sprintf("null value in column %q of relation %q violates not-null constraint", col.Name, tbl.Name),
 				Detail:  formatRowForDetail(ctx, cols, row),
-			}
+			}).aboutColumn(tbl, col.Name)
 		}
 	}
 	if len(tbl.CheckConstraints) > 0 {

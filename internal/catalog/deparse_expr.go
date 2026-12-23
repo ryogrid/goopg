@@ -54,12 +54,7 @@ func StringSQL(v *parser.StringConst) string {
 
 // FunctionArgsSQL is the list of arguments, already text.
 func FunctionArgsSQL(v *parser.FuncCall, args []string) string {
-	for i := range args {
-		if i < len(v.Variadic) && v.Variadic[i] {
-			args[i] = "VARIADIC " + args[i]
-		}
-	}
-	return strings.Join(args, ", ")
+	return parser.ArgListSQL(args, v.ArgNames, v.ExplicitArray())
 }
 
 // CastSQL is operand::type for the operand's text.

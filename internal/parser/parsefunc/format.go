@@ -1,4 +1,4 @@
-package rexpr
+package parsefunc
 
 import (
 	"fmt"
@@ -25,42 +25,42 @@ func (c *Catalog) FormatType(oid uint32, typmod int32) string {
 	name := ""
 	with := typmod >= 0
 	switch t.OID {
-	case bitOID:
+	case BitOID:
 		if with {
 			name = "bit"
 		}
-	case bpcharOID:
+	case BpcharOID:
 		if with {
 			name = "character"
 		}
-	case boolOID:
+	case BoolOID:
 		name = "boolean"
-	case float4OID:
+	case Float4OID:
 		name = "real"
-	case float8OID:
+	case Float8OID:
 		name = "double precision"
-	case int2OID:
+	case Int2OID:
 		name = "smallint"
-	case int4OID:
+	case Int4OID:
 		name = "integer"
-	case int8OID:
+	case Int8OID:
 		name = "bigint"
-	case numericOID:
+	case NumericOID:
 		name = "numeric"
-	case intervalOID:
+	case IntervalOID:
 		name = "interval"
-	case varbitOID:
+	case VarbitOID:
 		name = "bit varying"
-	case varcharOID:
+	case VarcharOID:
 		name = "character varying"
-	case jsonOID:
+	case JSONOID:
 		name = "json"
-	case timeOID, timestampOID:
+	case TimeOID, TimestampOID:
 		name = strings.TrimSuffix(t.Name, "tz")
 		if !with {
 			name += " without time zone"
 		}
-	case timetzOID, timestamptzOID:
+	case TimetzOID, TimestamptzOID:
 		name = strings.TrimSuffix(t.Name, "tz")
 		if !with {
 			name += " with time zone"
@@ -85,22 +85,22 @@ func (c *Catalog) FormatType(oid uint32, typmod int32) string {
 // typmodOut is the type's typmodout function.
 func typmodOut(oid uint32, typmod int32) string {
 	switch oid {
-	case bpcharOID, varcharOID:
+	case BpcharOID, VarcharOID:
 		if typmod > 4 {
 			return fmt.Sprintf("(%d)", typmod-4)
 		}
 		return ""
-	case numericOID:
+	case NumericOID:
 		if typmod < 4 {
 			return ""
 		}
 		scale := (typmod - 4) & 0x7ff
 		return fmt.Sprintf("(%d,%d)", (typmod-4)>>16&0xffff, (scale^1024)-1024)
-	case timeOID, timestampOID:
+	case TimeOID, TimestampOID:
 		return fmt.Sprintf("(%d) without time zone", typmod)
-	case timetzOID, timestamptzOID:
+	case TimetzOID, TimestamptzOID:
 		return fmt.Sprintf("(%d) with time zone", typmod)
-	case intervalOID:
+	case IntervalOID:
 		fields := intervalFields[typmod>>16&0x7fff]
 		if p := typmod & 0xffff; p != 0xffff {
 			return fmt.Sprintf("%s(%d)", fields, p)
@@ -120,4 +120,35 @@ var intervalFields = map[int32]string{
 }
 
 // IsRowType is type_is_rowtype.
-func (c *Catalog) IsRowType(oid uint32) bool { return oid == recordOID || c.isComplex(oid) }
+func (c *Catalog) IsRowType(oid uint32) bool { return oid == RecordOID || c.IsComplex(oid) }
+
+// FormatTypeBE is format_type_be: the schema is shown for types outside
+// search_path.
+func (c *Catalog) FormatTypeBE(oid uint32) string {
+	s := c.FormatType(oid, -1)
+	if t := c.Type(oid); t != nil && t.Elem != 0 {
+		if e := c.Type(t.Elem); e != nil && t.Subscript == 'a' {
+			t = e
+		}
+		if t.Schema != "" && c.schemaPosition(t.Schema) >= 0 {
+			s = strings.TrimPrefix(s, quoteIdent(t.Schema)+".")
+		}
+	} else if t != nil && t.Schema != "" && c.schemaPosition(t.Schema) >= 0 {
+		s = strings.TrimPrefix(s, quoteIdent(t.Schema)+".")
+	}
+	return s
+}
+
+// GoopgTypeName is the name goopg's planner and executor use for a type.
+func (c *Catalog) GoopgTypeName(oid uint32) string {
+	t := c.Type(oid)
+	if t == nil {
+		Fail("type of an operand")
+	}
+	if t.Subscript == 'a' {
+		if e := c.Type(t.Elem); e != nil {
+			return e.Name + "[]"
+		}
+	}
+	return t.Name
+}

@@ -328,7 +328,7 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 		return p.parseWhile()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwFor:
 		return p.parseFor()
-	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwBegin:
+	case t.Kind == parser.TokenKeyword && (t.Keyword == parser.KwBegin || t.Keyword == parser.KwDeclare):
 		return p.parseNestedBlock()
 	case t.Kind == parser.TokenKeyword && t.Keyword == parser.KwPerform:
 		return p.parsePerform()
@@ -421,10 +421,20 @@ func (p *bodyParser) parseStmt() (Stmt, error) {
 	return nil, p.errAtCur("unsupported PL/pgSQL statement")
 }
 
-// parseNestedBlock parses a nested `BEGIN [stmts] [EXCEPTION ...] END ;`
+// parseNestedBlock parses a nested `[DECLARE decls] BEGIN [stmts] [EXCEPTION ...] END ;`
 // sub-block statement. Returns a *Block. M0097-0003.
 func (p *bodyParser) parseNestedBlock() (*Block, error) {
-	beginPos := p.advance().Pos // consume BEGIN
+	var decls []*Declaration
+	if p.acceptKeyword(parser.KwDeclare) {
+		var err error
+		if decls, err = p.parseDeclSection(); err != nil {
+			return nil, err
+		}
+	}
+	beginTok, err := p.expectKeyword(parser.KwBegin)
+	if err != nil {
+		return nil, err
+	}
 	stmts, excBlock, err := p.parseStmtListWithException(parser.KwEnd)
 	if err != nil {
 		return nil, err
@@ -433,7 +443,7 @@ func (p *bodyParser) parseNestedBlock() (*Block, error) {
 		return nil, p.errAtCur("expected END to close nested BEGIN block")
 	}
 	p.acceptSymbol(";")
-	block := &Block{pos: beginPos, Statements: stmts}
+	block := &Block{pos: beginTok.Pos, Declarations: decls, Statements: stmts}
 	if excBlock != nil {
 		// Wrap the preceding statements as the ExceptionBlock's protected body so
 		// their errors are caught by the handlers (see parseTopBlock). M0118-0009.

@@ -174,8 +174,11 @@ func viewColumnNames(tbl *catalog.Table) []string {
 // against a view that subsets/reorders/renames its base relation's columns
 // resolve directly onto base's physical row layout via the normal
 // name-based resolveContext machinery, with no separate rewrite pass.
-func viewProxyTable(base *catalog.Table, names []string, colMap []int) *catalog.Table {
+//
+// rowType is the view's row type, which a whole-row reference has.
+func viewProxyTable(base *catalog.Table, rowType uint32, names []string, colMap []int) *catalog.Table {
 	proxy := *base
+	proxy.RowTypeOID = rowType
 	proxy.Columns = append([]catalog.Column(nil), base.Columns...)
 	for i := range proxy.Columns {
 		proxy.Columns[i].Name = ""
@@ -248,7 +251,7 @@ func viewQualOnBase(tbl *catalog.Table, innerNames []string, innerColMap []int, 
 	}
 	resolveTbl := base
 	if innerNames != nil {
-		resolveTbl = viewProxyTable(base, innerNames, innerColMap)
+		resolveTbl = viewProxyTable(base, 0, innerNames, innerColMap)
 	}
 	ctx := singleBindingContext(resolveTbl, alias, ps)
 	ctx.cat = cat

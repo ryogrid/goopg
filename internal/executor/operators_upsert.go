@@ -288,7 +288,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
 		// insertOp.Next).
-		if err := coerceRowForConstraintChecks(parentCols, inserted, func(i int) bool { return !upsertMissing[i] }, o.ctx, o.plan.Pos()); err != nil {
+		if err := coerceAssigned(parentCols, inserted, func(i int) bool { return !upsertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
+			return assignedBy(o.plan, o.child, i)
+		}); err != nil {
 			return nil, err
 		}
 		if err := applyDefaultNumericTypmods(parentCols, inserted, upsertMissing, o.ctx, o.plan.Pos()); err != nil {
@@ -339,8 +341,8 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				return nil, ferr
 			}
 			if leaf == nil {
-				return nil, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}
+				return nil, (&ExecError{Code: "23514", Pos: o.plan.Pos(),
+					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}).aboutTable(o.plan.Table)
 			}
 			rel = o.ctx.Catalog.RelFileNode(leaf)
 			cols = leaf.Columns

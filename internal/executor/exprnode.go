@@ -80,6 +80,7 @@ const (
 	ExprCoalesce                // childA = first argument, childB = the rest (another ExprCoalesce, or the last argument)
 	ExprOuterColumnRef          // payload[0:4] = int32 level, [4:8] = int32 column index; orig kept for the error path
 	ExprExecParamRef            // payload[0:4] = int32 PARAM_EXEC slot; orig kept for the error path
+	ExprTextOutput              // output = the output function of childA's type; the value is its text
 )
 
 // noExpr is the sentinel "no expression child" index, analogous to noChild.
@@ -112,6 +113,7 @@ type ExprNode struct {
 	// caseInfo is the ExprCase node's arms (evalFastCase), nil for every
 	// other kind.
 	caseInfo *exprCaseInfo
+	output   *textOutput // of an ExprTextOutput
 }
 
 // exprTreeSlab is the flat slice of ExprNode for a single statement.
@@ -222,11 +224,9 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		return idx
 
 	case *optimizer.BinaryOp:
-		// `||` with a reg*-typed operand renders that operand through its
-		// output function (regArgText) on the interpreted twin; the compiled
-		// payload has no bit left to carry it, so it keeps the adapter.
-		// M0149-0001h1a33.
-		if t.Op == parser.OpConcat && (isRegTypedExpr(t.Left) || isRegTypedExpr(t.Right)) {
+		// The compiled payload has no room for the types of the operands.
+		// concatOperandNodes compiles the usual case.
+		if t.Op == parser.OpConcat && (concatModeOf(t.Left, t.Right) != concatText && concatNeedsTypes(ctx, t) || ctx == nil && concatOfUserType(t)) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -285,6 +285,9 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		*s = append(*s, ExprNode{Kind: ExprBinaryOp})
 		childA := s.buildExprCtx(t.Left, ctx)
 		childB := s.buildExprCtx(t.Right, ctx)
+		if t.Op == parser.OpConcat {
+			childA, childB = s.concatOperandNodes(ctx, t, childA, childB)
+		}
 		(*s)[idx].childA = childA
 		(*s)[idx].childB = childB
 		(*s)[idx].payload[0] = uint8(t.Op)
@@ -350,6 +353,18 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 			}
 		}
 		return idx
+
+	case *optimizer.CastExpr:
+		child, out := noExpr, castOutput(ctx, t)
+		if out != nil {
+			child = s.buildExprCtx(t.Operand, ctx)
+		}
+		if child == noExpr {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
+		return s.textOutputNode(child, out)
 
 	case *optimizer.CaseExpr:
 		// M0122-0012 slice 47: CASE compiles, so a CASE inside an aggregate
@@ -727,6 +742,13 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 			return Datum{}, err
 		}
 		return NewBoolDatum(operand.IsNull() != (n.payload[0] == 1)), nil
+
+	case ExprTextOutput:
+		v, err := evalFastExpr(exprs, n.childA, slot, ctx)
+		if err != nil || v.IsNull() || v.Kind == KindBytes && n.payload[0] == 1 {
+			return v, err
+		}
+		return NewStringDatum(n.output.text(ctx, v)), nil
 
 	case ExprCase:
 		return evalFastCase(exprs, n.caseInfo, slot, ctx)
@@ -1121,20 +1143,13 @@ func exprFoldable(e optimizer.Expr) bool {
 //     whether earlier rows were already returned. Left uncompiled, it raises
 //     per row exactly as before.
 //
-//  2. The value DEPENDS ON SESSION SETTINGS. This is a parallel-only
-//     wrong-answer hazard and it is not hypothetical: gatherOp Opens the
-//     leader's child with the session Context but each worker with a
-//     NewWorkerContext whose GetSetting is deliberately nil
-//     (parallel_worker_ctx.go). timeZoneFromCtx returns "" for such a
-//     Context, so a zone-less TIMESTAMPTZ literal reads as the session
-//     TimeZone in the leader and as the default zone in every worker — and
-//     folding would freeze those two DIFFERENT constants into two plans
-//     evaluating the same query.
+//  2. The value DEPENDS ON SESSION SETTINGS, which a statement can change
+//     while it runs (set_config), and of which a parallel worker knows only
+//     those in workerSettingNames.
 //
 // Rather than enumerate which types consult the session — a list that would
 // drift — the check is self-verifying: evaluate once with the caller's
-// Context and once with a settings-blind copy of it, which is precisely what
-// a worker sees. Fold only if both agree. Anything session-sensitive
+// Context and once with a settings-blind copy of it. Fold only if both agree. Anything session-sensitive
 // disagrees (or errors) and is declined.
 //
 // This mirrors the rule evalTypedStringLit already applies to its own cache:

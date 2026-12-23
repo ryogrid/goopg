@@ -2119,26 +2119,11 @@ fn_drop_extras:
 
 call_stmt:
 		CALL qualified_name
-			{ $$ = NewCallStmt($<p>1, objectNameFromQn($2), nil, nil) }
-	| CALL qualified_name '(' opt_call_named_args ')'
+			{ $$ = callStmt($<p>1, $<p>2, objectNameFromQn($2), &callArgs{}) }
+	| CALL qualified_name '(' opt_func_arg_list ')'
 			{
-				ca := $4.(*namedCallArgs)
-				$$ = NewCallStmt($<p>1, objectNameFromQn($2), ca.exprs, ca.names())
+				$$ = callStmt($<p>1, $<p>2, objectNameFromQn($2), $4.(*callArgs))
 			}
-
-opt_call_named_args:
-		/* empty */                { $$ = &namedCallArgs{exprs: []Expr{}} }
-	| call_named_arg_list          { $$ = $1 }
-
-call_named_arg_list:
-		call_named_arg                             { $$ = appendNamedCallArg(nil, $1.(callArg)) }
-	| call_named_arg_list ',' call_named_arg       { $$ = appendNamedCallArg($1.(*namedCallArgs), $3.(callArg)) }
-
-/* CALL's named form is `name => value` ONLY — legacy's `:=` handling lives in
-   the function-call path, not here (function.go parseCallStatement). */
-call_named_arg:
-		a_expr                              { $$ = callArg{expr: $1} }
-	| a_expr EQUALS_GREATER a_expr          { $$ = callArg{expr: $3, name: exprIdentName($1), named: true} }
 
 /* ============================================================================
    P5.3 — utility statements: transaction control (SAVEPOINT / RELEASE),
@@ -3550,9 +3535,9 @@ alter_domain_action:
 	| SET DEFAULT a_expr                      { e := $3; $$ = altDomDefault(e) }
 	| DROP DEFAULT                            { $$ = altDomAction("dropdefault") }
 	/* NOT VALID rides the domain constraint too (gram.y AlterDomainStmt's
-	   ConstraintAttributeSpec); legacy parses and drops it. */
-	| ADD_P check_body opt_constr_attrs               { $$ = altDomAddCheck(yylex, "", $<p>2) }
-	| ADD_P CONSTRAINT ColId check_body opt_constr_attrs { $$ = altDomAddCheck(yylex, $3, $<p>4) }
+	   ConstraintAttributeSpec). */
+	| ADD_P check_body opt_constr_attrs               { $$ = altDomAddCheck(yylex, "", $<p>2, $3) }
+	| ADD_P CONSTRAINT ColId check_body opt_constr_attrs { $$ = altDomAddCheck(yylex, $3, $<p>4, $5) }
 	/* The drop behaviour is parsed and DROPPED — AlterDomainStmt has no field
 	   for it, and ddl.go consumes the word the same way. */
 	| DROP CONSTRAINT opt_if_exists_drop ColId opt_drop_behavior { $$ = altDomDropConstraint($3, $4) }

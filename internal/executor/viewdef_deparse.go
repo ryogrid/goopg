@@ -438,6 +438,7 @@ func (d *viewDeparser) fromItem(rv parser.RangeVar, r *vdRTE) {
 			if i > 0 {
 				d.appendString(", ")
 			}
+			d.argName(rv.TableFunc.ArgNames, i)
 			d.funcArg(a)
 		}
 		d.appendString(")")
@@ -734,6 +735,12 @@ func (d *viewDeparser) funcArg(a parser.Expr) {
 	d.expr(a)
 }
 
+func (d *viewDeparser) argName(names []string, i int) {
+	if i < len(names) && names[i] != "" {
+		d.appendString(pgQuoteIdent(names[i]) + " => ")
+	}
+}
+
 // funcCall is get_func_expr / get_agg_expr for a plain or aggregate call.
 func (d *viewDeparser) funcCall(f *parser.FuncCall) {
 	if f.Operator != nil {
@@ -765,6 +772,7 @@ func (d *viewDeparser) funcCall(f *parser.FuncCall) {
 			if i > 0 {
 				d.appendString(", ")
 			}
+			d.argName(f.ArgNames, i)
 			d.funcArg(a)
 		}
 	}

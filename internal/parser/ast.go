@@ -801,12 +801,16 @@ type TableFuncRef struct {
 	Args           []Expr
 	WithOrdinality bool            // WITH ORDINALITY appends a bigint ordinal column
 	RowsFuncs      []RowsFromEntry // non-nil when ROWS FROM(...) syntax was used
+	ArgNames       []string        `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic       bool            `dump:"omitempty"` // the last argument is marked VARIADIC
 }
 
 // RowsFromEntry is one function call in a ROWS FROM(...) list.
 type RowsFromEntry struct {
-	Name string
-	Args []Expr
+	Name     string
+	Args     []Expr
+	ArgNames []string `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic bool     `dump:"omitempty"` // the last argument is marked VARIADIC
 }
 
 func (r TableFuncRef) Pos() int { return r.pos }
@@ -3133,6 +3137,7 @@ type AlterDomainStmt struct {
 	NewConstraintName string // for Action == "renameconstraint": the new constraint name
 	CheckExpr         string   // for Action == "addconstraint": raw CHECK predicate text (e.g. "VALUE > 0"), mirrors DomainCheckClause.Expr
 	CheckInValues     []string // for Action == "addconstraint": VALUE IN (...) shortcut form, mirrors DomainCheckClause.InValues
+	NotValid          bool     // for Action == "addconstraint": existing rows are not checked
 	IfExists          bool     // for Action == "dropconstraint": IF EXISTS
 	DefaultExpr       Expr     // for Action == "setdefault": the new DEFAULT expression AST, mirrors CreateDomainStmt.Default
 }
@@ -4268,9 +4273,11 @@ func (s *CreateProcedureStmt) stmtNode() {}
 // Stage B (procedure follow-up) of M0015.
 type CallStmt struct {
 	pos      int
+	NamePos  int
 	Name     ObjectName
 	Args     []Expr   // expressions for IN arguments
 	ArgNames []string // parallel to Args; non-empty when caller used name=>val syntax
+	Variadic bool     `dump:"omitempty"` // the last argument is marked VARIADIC
 	// OUT/INOUT parameter result handling deferred
 }
 

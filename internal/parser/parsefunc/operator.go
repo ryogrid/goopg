@@ -1,0 +1,255 @@
+package parsefunc
+
+import "github.com/goopg/goopg/internal/parser"
+
+// Arg is what the resolution knows of an argument.
+type Arg struct {
+	Type uint32
+	// UnknownLiteral is a literal without a type; a parameter whose type is
+	// open has UnknownOID too but no text to convert.
+	UnknownLiteral bool
+}
+
+// Error is an error of parse analysis, without its position.
+type Error struct{ Code, Message, Detail, Hint string }
+
+func (e *Error) Error() string { return e.Message }
+
+// recoverUnresolved turns a Fail below an entry point into an error.
+func recoverUnresolved(what string, err *error) {
+	if p := recover(); p != nil {
+		u, ok := p.(Unresolved)
+		if !ok {
+			panic(p)
+		}
+		*err = &Error{Code: "0A000", Message: "cannot resolve " + what + ": " + u.Reason}
+	}
+}
+
+// Operator is the operator make_op or make_scalar_array_op selects.
+type Operator struct {
+	*OperInfo
+	Proc *ProcInfo
+	// Builtin is set for an operator of pg_catalog; the rest is then unset.
+	// Next to an error it says that no user-defined operator is involved.
+	Builtin bool
+	RetType uint32
+	// Coerce is the type each operand has to be cast to, 0 for none.
+	Coerce [2]uint32
+	// Elem is the type the array's elements are passed as, for ANY and ALL.
+	Elem uint32
+	// Display is the operator as ruleutils.c prints it (generate_operator_name).
+	Display string
+	// BuiltinName is the symbol of the built-in operator with the same function.
+	BuiltinName string
+}
+
+// ResolveOperator is oper() and left_oper() with their errors, and the
+// coercions of make_op and make_scalar_array_op. The error is an *Error.
+func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Operator, err error) {
+	selected := false
+	defer func() {
+		if err != nil && res == nil {
+			res = &Operator{Builtin: !selected}
+		}
+	}()
+	defer recoverUnresolved("operator "+op.String(), &err)
+
+	types := make([]uint32, len(args))
+	for i, a := range args {
+		types[i] = a.Type
+	}
+	input := append([]uint32(nil), types...)
+	if op.Quantifier != "" {
+		if arr := types[1]; arr != UnknownOID {
+			if input[1] = c.GetBaseElementType(arr); input[1] == 0 {
+				return &Operator{}, &Error{Code: "42809", Message: "op ANY/ALL (array) requires array on right side"}
+			}
+		}
+	}
+	if op.Schema != "" && !c.cat.SchemaExists(op.Schema, c.db) {
+		return &Operator{}, &Error{Code: "3F000", Message: `schema "` + op.Schema + `" does not exist`}
+	}
+	oid, ambiguous := c.selectOperator(op, input)
+	if oid == 0 {
+		builtin := true
+		if ambiguous {
+			b, several := c.selectOperator(parser.OperatorName{Schema: "pg_catalog", Name: op.Name}, input)
+			builtin = b != 0 || several
+		}
+		return &Operator{Builtin: builtin}, c.operatorError(op, input, ambiguous)
+	}
+	selected = oid >= FirstGenbkiObjectID
+	o := c.Oper(oid)
+	if o == nil {
+		Fail("its operand types or function")
+	}
+	if oid < FirstGenbkiObjectID {
+		return &Operator{Builtin: true}, nil
+	}
+
+	p := c.Proc(o.Code)
+	declared := []uint32{o.Right}
+	if o.Kind == 'b' {
+		declared = []uint32{o.Left, o.Right}
+	}
+	res = &Operator{OperInfo: o, Proc: p, RetType: c.EnforceGenericTypeConsistency(input, declared, o.Result), Display: c.operatorDisplay(o, len(args))}
+	switch {
+	case p.RetSet && op.Quantifier != "":
+		return &Operator{}, &Error{Code: "42809", Message: "op ANY/ALL (array) requires operator not to return a set"}
+	case p.RetSet:
+		return &Operator{}, &Error{Code: "0A000", Message: "operators returning a set are not supported"}
+	case op.Quantifier != "" && res.RetType != BoolOID:
+		return &Operator{}, &Error{Code: "42809", Message: "op ANY/ALL (array) requires operator to yield boolean"}
+	}
+	if op.Quantifier != "" {
+		res.Elem = declared[1]
+		if IsPolymorphic(declared[1]) {
+			res.Elem, declared[1] = input[1], types[1]
+		} else {
+			t := c.Type(declared[1])
+			if t == nil || t.Array == 0 {
+				return &Operator{}, &Error{Code: "42704", Message: "could not find array type for data type " + c.FormatTypeBE(declared[1])}
+			}
+			declared[1] = t.Array
+		}
+	}
+	for i, d := range declared {
+		if types[i] != d && !IsPolymorphic(d) && (types[i] == UnknownOID || !c.IsBinaryCoercible(types[i], d)) {
+			res.Coerce[i] = d
+		}
+	}
+	if p.Schema == "" {
+		for _, b := range c.operByCode[p.OID] {
+			if b.Kind == o.Kind && len(p.ArgTypes) == len(args) {
+				res.BuiltinName = b.Name
+			}
+		}
+	}
+	return res, nil
+}
+
+// OperatorOf is ResolveOperator for a caller that wants only the operator and
+// recovers Unresolved: a prefix operator if left is 0.
+func (c *Catalog) OperatorOf(name string, left, right uint32) *OperInfo {
+	input := []uint32{left, right}
+	if left == 0 {
+		input = input[1:]
+	}
+	oid, _ := c.selectOperator(parser.OperatorName{Name: name}, input)
+	o := c.Oper(oid)
+	if o == nil || o.Code == 0 {
+		Fail("no operator " + name)
+	}
+	return o
+}
+
+// selectOperator returns the operator's OID, or 0 and whether several fit
+// equally well.
+func (c *Catalog) selectOperator(op parser.OperatorName, input []uint32) (oid uint32, ambiguous bool) {
+	kind := byte('b')
+	if len(input) == 1 {
+		kind = 'l'
+	}
+	in := c
+	if op.Schema != "" {
+		only := *c
+		only.path = []string{op.Schema}
+		if op.Schema != "pg_catalog" {
+			// Not found in the implicit pg_catalog either.
+			only.path = append(only.path, "pg_catalog")
+		}
+		in = &only
+	}
+	cands := in.operators(op.Name, kind)
+	if op.Schema != "" {
+		keep := cands[:0]
+		for _, cd := range cands {
+			if cd.pathpos == in.schemaPosition(op.Schema) {
+				keep = append(keep, cd)
+			}
+		}
+		cands = keep
+	}
+	if kind == 'l' {
+		if oid := exactOper(cands, 0, input[0]); oid != 0 {
+			return oid, false
+		}
+		for i := range cands {
+			cands[i].Args = cands[i].Args[1:]
+		}
+	} else {
+		l, r, unknown := input[0], input[1], false
+		if l == UnknownOID {
+			l, unknown = r, true
+		} else if r == UnknownOID {
+			r, unknown = l, true
+		}
+		if oid := exactOper(cands, l, r); oid != 0 {
+			return oid, false
+		}
+		if unknown {
+			if base := c.GetBaseType(l); base != l {
+				if oid := exactOper(cands, base, base); oid != 0 {
+					return oid, false
+				}
+			}
+		}
+	}
+	match := c.matchArgTypes(input, cands)
+	if len(match) > 1 {
+		if match = c.FuncSelectCandidate(input, match); match == nil {
+			return 0, true
+		}
+	}
+	if len(match) == 0 {
+		return 0, false
+	}
+	return match[0].OID, false
+}
+
+func (c *Catalog) operatorError(op parser.OperatorName, input []uint32, ambiguous bool) error {
+	name := op.Name
+	if op.Schema != "" {
+		name = op.Schema + "." + name
+	}
+	sig := name + " " + c.FormatTypeBE(input[len(input)-1])
+	if len(input) == 2 {
+		sig = c.FormatTypeBE(input[0]) + " " + sig
+	}
+	e := &Error{Code: "42883", Message: "operator does not exist: " + sig,
+		Hint: "No operator matches the given name and argument types. You might need to add explicit type casts."}
+	if len(input) == 1 {
+		e.Hint = "No operator matches the given name and argument type. You might need to add an explicit type cast."
+	}
+	if ambiguous {
+		e.Code, e.Message = "42725", "operator is not unique: "+sig
+		e.Hint = "Could not choose a best candidate operator. You might need to add explicit type casts."
+	}
+	return e
+}
+
+// operatorDisplay is generate_operator_name: qualified unless the bare name
+// finds the same operator.
+func (c *Catalog) operatorDisplay(o *OperInfo, nargs int) string {
+	input := []uint32{o.Left, o.Right}
+	if nargs == 1 {
+		input = input[1:]
+	}
+	if oid, _ := c.selectOperator(parser.OperatorName{Name: o.Name}, input); oid == o.OID {
+		return o.Name
+	}
+	return (&parser.OperatorName{Schema: o.Schema, Name: o.Name}).String()
+}
+
+// BinaryOpNames is pg_operator.oprname of the operators that have an OpCode.
+var BinaryOpNames = map[parser.OpCode]string{
+	parser.OpAdd: "+", parser.OpSub: "-", parser.OpMul: "*", parser.OpDiv: "/", parser.OpMod: "%", parser.OpPow: "^",
+	parser.OpConcat: "||", parser.OpEq: "=", parser.OpLt: "<", parser.OpGt: ">", parser.OpLe: "<=", parser.OpGe: ">=", parser.OpNe: "<>",
+	parser.OpLike: "~~", parser.OpNotLike: "!~~", parser.OpILike: "~~*", parser.OpNotILike: "!~~*",
+	parser.OpRegexMatch: "~", parser.OpRegexIMatch: "~*", parser.OpRegexNoMatch: "!~", parser.OpRegexINoMatch: "!~*",
+	parser.OpBitAnd: "&", parser.OpBitOr: "|", parser.OpBitXor: "#", parser.OpBitShiftLeft: "<<", parser.OpBitShiftRight: ">>",
+	parser.OpContainedBy: "<@", parser.OpContains: "@>", parser.OpOverlap: "&&",
+	parser.OpJSONGet: "->", parser.OpJSONGetText: "->>", parser.OpJSONPathGet: "#>", parser.OpJSONPathGetText: "#>>",
+	parser.OpOverLeft: "&<", parser.OpOverRight: "&>", parser.OpAdjacent: "-|-",
+}

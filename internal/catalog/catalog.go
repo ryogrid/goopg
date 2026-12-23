@@ -18201,7 +18201,7 @@ func (c *InMemory) allSchemasLocked(dbOid uint32) []struct {
 		out = append(out, struct {
 			name string
 			oid  uint32
-		}{tempNamespaceName(owner), oid})
+		}{TempNamespaceName(owner), oid})
 	}
 	return out
 }
@@ -18237,9 +18237,9 @@ func (c *InMemory) PGNamespaceRowsForDBOid(dbOid uint32) [][]string {
 // initdb installs it over the WAL writer's counters. M0149-0007.
 var PgStatWalRowFunc func() []string
 
-// tempNamespaceName renders the pg_temp_<id> namespace name for a temp-owner
+// TempNamespaceName renders the pg_temp_<id> namespace name for a temp-owner
 // token ("s<id>" → "pg_temp_<id>"). Mirrors PostgreSQL's pg_temp_N naming.
-func tempNamespaceName(owner string) string {
+func TempNamespaceName(owner string) string {
 	return "pg_temp_" + strings.TrimPrefix(owner, "s")
 }
 
@@ -26431,50 +26431,60 @@ func (c *InMemory) DropDomain(name string, ifExists bool, cascade bool, dbOid ..
 	return dropped, nil
 }
 
-// FindColumnUsingDomainTransitively scans every non-virtual table's columns
-// for the first one whose type IS domainName, or transitively CONTAINS it
-// through a composite field, a domain-of-domain base, or a range subtype.
-// Mirrors PG's get_rels_with_domain (typecmds.c:3316), which
-// validateDomainCheckConstraint (typecmds.c:3196) calls before running the
-// new CHECK against existing rows, and which delegates the transitive walk to
-// find_composite_type_dependencies (tablecmds.c:6936) — used by
-// execAlterDomain's "addconstraint" case to reject ALTER DOMAIN ADD
-// CONSTRAINT up front, matching PG's ERRCODE_FEATURE_NOT_SUPPORTED
-// "cannot alter type %q because column %q.%q uses it" (tablecmds.c:7039-7044).
-// Returns the FIRST dependent table+column found; PG's test suite only ever
-// exercises a single dependent column per case, and enumerating every one is
-// out of scope (M0134-0067 Bucket 3).
-func (c *InMemory) FindColumnUsingDomainTransitively(domainName string, dbOid uint32) (tableName, columnName string, found bool) {
+// DomainColumn is a column whose type is a domain.
+type DomainColumn struct {
+	Table  *Table
+	Column int // index in Table.Columns
+}
+
+// ColumnsOfDomain returns the columns with storage whose type is the domain or
+// a domain over it (get_rels_with_domain). A column whose type contains the
+// domain otherwise, in an array, composite or range type, is returned as
+// container: ALTER DOMAIN refuses to check that one.
+func (c *InMemory) ColumnsOfDomain(domainName string, dbOid uint32) (columns []DomainColumn, container *DomainColumn) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	// Translate the connection's raw dbOid the same way LookupTable/
-	// execCreateTable's callers do, so a 0 (test fixture default) or the
-	// bootstrap "postgres" dbOid both resolve to the namespace tables are
-	// actually registered under (DefaultDBOid). See NamespaceDBOid's doc
-	// comment.
 	dbOid = NamespaceDBOid(dbOid)
 	domainKeyLower := strings.ToLower(domainName)
+	_, target := c.domainEntryLocked(dbOid, domainKeyLower)
+	overTarget := func(typeName string) bool {
+		for range 64 {
+			_, d := c.domainEntryLocked(dbOid, strings.ToLower(typeName))
+			if d == nil || d.Base.IsArray {
+				return false
+			}
+			if d == target {
+				return true
+			}
+			typeName = d.Base.Name
+		}
+		return false
+	}
 	for _, tbl := range c.ns(dbOid).tables {
 		if tbl.Virtual {
 			continue
 		}
-		for _, col := range tbl.Columns {
+		for i, col := range tbl.Columns {
 			if col.Dropped {
 				continue
 			}
-			// DeclaredTypeName holds the original DDL type name (e.g.
-			// "posint") when addCol's CREATE TABLE handling already resolved
-			// col.Type.Name to the domain's base type — check both, since a
-			// direct domain column only survives in DeclaredTypeName while a
-			// column nested inside a composite/range/domain-of-domain still
-			// carries its declared name in Type.Name.
-			if c.typeUsesDomainLocked(col.Type.Name, domainKeyLower, dbOid, nil, 0) ||
-				c.typeUsesDomainLocked(col.DeclaredTypeName, domainKeyLower, dbOid, nil, 0) {
-				return tbl.Name, col.Name, true
+			if !col.Type.IsArray && col.DeclaredTypeName != "" && target != nil && overTarget(col.DeclaredTypeName) {
+				if tbl.ForeignServerName == "" && len(tbl.PartitionKey) == 0 {
+					columns = append(columns, DomainColumn{tbl, i})
+				}
+				continue
+			}
+			if container == nil && (c.typeUsesDomainLocked(col.Type.Name, domainKeyLower, dbOid, nil, 0) ||
+				c.typeUsesDomainLocked(col.DeclaredTypeName, domainKeyLower, dbOid, nil, 0)) {
+				container = &DomainColumn{tbl, i}
 			}
 		}
 	}
-	return "", "", false
+	sort.Slice(columns, func(i, j int) bool {
+		a, b := columns[i], columns[j]
+		return a.Table.OID < b.Table.OID || a.Table == b.Table && a.Column < b.Column
+	})
+	return columns, container
 }
 
 // typeUsesDomainLocked reports whether typeName equals domainKeyLower

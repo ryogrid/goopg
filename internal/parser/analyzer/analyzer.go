@@ -13,6 +13,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // AnalyzeError is a structured analyzer failure with SQLSTATE-style code.
@@ -2254,6 +2255,9 @@ func analyzeWindowFuncCall(x *parser.FuncCall, ctx *scope) (catalog.Type, error)
 		// not a v0 gap — mirrored here the same way the sum/count/avg/
 		// min/max arm above already does. M0134-0022b.
 		if !isAnalyzerAggregateName(name) {
+			if plainFunctionExists(ctx.cat, name) {
+				return catalog.Type{}, analyzeError(x.Pos(), "42809", fmt.Sprintf("OVER specified, but %s is not a window function nor an aggregate function", x.Name.String()))
+			}
 			return catalog.Type{}, analyzeError(x.Pos(), "0A000", fmt.Sprintf("window function %q is not supported in v0 analyzer", name))
 		}
 		if x.Distinct {
@@ -2684,7 +2688,7 @@ func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error
 		if alias == "" {
 			alias = rv.TableFunc.Name
 		}
-		cols := tableFuncColumns(cat, rv.TableFunc, alias, rv.Columns)
+		cols := tableFuncColumns(cat, rv.Schema, rv.TableFunc, alias, rv.Columns)
 		return &catalog.Table{Name: alias, Columns: cols}, nil
 	}
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
@@ -2706,7 +2710,7 @@ func lookupTable(cat catalog.Catalog, rv parser.RangeVar) (*catalog.Table, error
 // wrapOrdinality (internal/planner/planner.go). The trailing alias is
 // stripped before dispatch so per-function cases below see only the
 // base-column aliases, same as the planner's colAliases[:len-1] slices.
-func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
+func tableFuncColumns(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
 	ordColName := "ordinality"
 	if tf.WithOrdinality && len(colAliases) > 0 {
 		ordColName = colAliases[len(colAliases)-1]
@@ -2715,7 +2719,7 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 	var cols []catalog.Column
 	if len(tf.RowsFuncs) > 0 {
 		for _, f := range tf.RowsFuncs {
-			for _, c := range tableFuncColumns(cat, &parser.TableFuncRef{Name: f.Name, Args: f.Args}, f.Name, nil) {
+			for _, c := range tableFuncColumns(cat, "", &parser.TableFuncRef{Name: f.Name, Args: f.Args, ArgNames: f.ArgNames, Variadic: f.Variadic}, f.Name, nil) {
 				if c.Ordinal = len(cols); c.Ordinal < len(colAliases) {
 					c.Name = colAliases[c.Ordinal]
 				}
@@ -2727,7 +2731,7 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 	}
 	// A user-defined function the dispatch does not know: its result columns
 	// as the planner's binding has them (M0146-0165).
-	if uc := userFuncColumns(cat, tf, alias, colAliases); uc != nil {
+	if uc := userFuncColumns(cat, schema, tf, alias, colAliases); uc != nil {
 		cols = uc
 	}
 	if tf.WithOrdinality {
@@ -2736,37 +2740,37 @@ func tableFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string
 	return cols
 }
 
+// plainFunctionExists reports whether all functions of this name are neither
+// window nor aggregate functions.
+func plainFunctionExists(cat catalog.Catalog, name string) bool {
+	found := parsefunc.IsBuiltinFunction(name)
+	if cat == nil || cat.Routines() == nil {
+		return found
+	}
+	for _, r := range cat.Routines().LookupByName(parser.ObjectName{Name: name}) {
+		if r.IsWindow || r.Aggregate != nil {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+// RangeFunction finds the user's function that a call in FROM means, or nil.
+// Package optimizer sets it: the choice needs the types of the arguments.
+var RangeFunction func(cat catalog.Catalog, schema string, tf *parser.TableFuncRef) *catalog.Routine
+
 // userFuncColumns returns the result columns of a user-defined function called
-// in FROM, mirroring planTableFuncRangeVar's user-routine arm (by name and
-// number of arguments), or nil when tf names no user routine or one of the built-in
-// functions the planner plans before consulting the routine registry.
-func userFuncColumns(cat catalog.Catalog, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
-	if cat == nil || len(tf.RowsFuncs) > 0 || strings.EqualFold(tf.Name, "generate_series") {
+// in FROM, or nil when tf calls none.
+func userFuncColumns(cat catalog.Catalog, schema string, tf *parser.TableFuncRef, alias string, colAliases []string) []catalog.Column {
+	if cat == nil || len(tf.RowsFuncs) > 0 || RangeFunction == nil {
 		return nil
 	}
-	switch strings.ToLower(tf.Name) {
-	case "pg_input_error_info", "parse_ident", "pg_get_publication_tables",
-		"pg_available_wal_summaries", "pg_wal_summary_contents", "pg_get_wal_summarizer_state", "pg_get_catalog_foreign_keys", "pg_get_sequence_data",
-		"pg_sequence_parameters", "ts_token_type", "verify_heapam", "pg_partition_tree",
-		"pg_partition_ancestors", "pg_options_to_table", "unnest", "regexp_matches",
-		"regexp_split_to_table", "generate_subscripts":
+	r := RangeFunction(cat, schema, tf)
+	if r == nil {
 		return nil
 	}
-	if _, ok := catalog.LookupBuiltinSRFColumns(tf.Name); ok {
-		return nil
-	}
-	rs := cat.Routines()
-	if rs == nil {
-		return nil
-	}
-	name := parser.ObjectName{Name: tf.Name}
-	if r, _ := rs.SelectByArity(name, len(tf.Args)); r != nil {
-		return catalog.RoutineResultColumns(cat, r, alias, colAliases)
-	}
-	for _, r := range rs.LookupByName(name) {
-		return catalog.RoutineResultColumns(cat, r, alias, colAliases)
-	}
-	return nil
+	return catalog.RoutineResultColumns(cat, r, alias, colAliases)
 }
 
 // tableFuncBaseColumns dispatches on function name for tableFuncColumns,

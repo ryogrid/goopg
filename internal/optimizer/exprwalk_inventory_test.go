@@ -153,6 +153,11 @@ var exprSwitchInventory = map[string]walkerRole{
 	"qualevalcost.go:isPlanTimeConst":                 nonRecursiveClassifier, // M0146-0228: a walkExprRefs Visit callback (Var/Param/FuncCall -> not constant); the recursion is the driver's
 	"considerparallel.go:InitPlanEvaluatedByLeader":   nonRecursiveClassifier, // M0146-0192: a walkPlanExprsDeep callback flagging param/outer reads; the recursion is the driver's
 
+	// P15-1b: type of an argument for function and operator resolution; what
+	// it does not know has exprType's type.
+	"arg_type.go:(argTyper).expr":  failClosedTypeResolver,
+	"arg_type.go:isUntypedLiteral": nonRecursiveClassifier,
+
 	// M0146-0005do: equivalence-class member test — a walkExprRefs Visit
 	// callback (scopeVeto); the switch only classifies a node as column /
 	// operator / constant, the recursion is the driver's.

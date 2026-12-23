@@ -152,9 +152,9 @@ func TestPort_PLpgSQLProcedureWithOutParams(t *testing.T) {
 		END $$
 	`)
 
-	rows := runSQL(t, c, "CALL double_it(21)")
+	rows := runSQL(t, c, "CALL double_it(21, NULL)")
 	if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != "42" {
-		t.Fatalf("CALL double_it(21) = %v, want [[42]]", rows)
+		t.Fatalf("CALL double_it(21, NULL) = %v, want [[42]]", rows)
 	}
 
 	runSQL(t, c, "DROP PROCEDURE double_it(int, int)")
@@ -294,12 +294,12 @@ func TestPort_PLpgSQLViaPsql(t *testing.T) {
 		t.Fatalf("CREATE PROCEDURE (OUT) via psql exit=%d stderr=%q", res.ExitCode, res.Stderr)
 	}
 
-	res = runPSQL(t, c, "-Atqc", "CALL double_it(21)")
+	res = runPSQL(t, c, "-Atqc", "CALL double_it(21, NULL)")
 	if res.ExitCode != 0 {
 		t.Fatalf("CALL OUT via psql exit=%d stderr=%q", res.ExitCode, res.Stderr)
 	}
 	if strings.TrimSpace(res.Stdout) != "42" {
-		t.Fatalf("CALL double_it(21) via psql = %q, want 42", res.Stdout)
+		t.Fatalf("CALL double_it(21, NULL) via psql = %q, want 42", res.Stdout)
 	}
 }
 

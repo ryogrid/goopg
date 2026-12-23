@@ -1133,6 +1133,13 @@ func pgoDecodePhysicalValue(t catalog.Type, data []byte, regOut func(string, uin
 		hex.Encode(out[2:], payload)
 		return out, n, nil
 	}
+	// These are stored as the digits of the OID.
+	switch strings.ToLower(t.Name) {
+	case "regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":
+		if oid, err := strconv.ParseUint(string(payload), 10, 32); err == nil && regOut != nil {
+			return []byte(regOut(t.Name, uint32(oid))), n, nil
+		}
+	}
 	// A real PG publisher emits all N characters of a bpchar in the change
 	// message. Since M0143-0007b goopg's own heap image is padded too, so this
 	// call is a no-op on newly written rows — but rows written BEFORE that
