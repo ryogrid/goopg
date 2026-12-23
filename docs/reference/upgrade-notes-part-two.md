@@ -628,6 +628,18 @@ Do this before anything else is done with the directory in PostgreSQL: its VACUU
 removes the marked rows, and the table can then only come from a backup. `pg_dump` from
 goopg and a restore in PostgreSQL avoids the problem altogether.
 
+## Updates and rows that were lost under load
+
+Older versions had two defects that gave no error. The results cannot be corrected
+afterwards; compare with another source if the numbers matter:
+
+- An `UPDATE` or `DELETE` that waited for another transaction's `UPDATE` of the same row
+  could change nothing and report `UPDATE 0`, about once in 50000 updates of a row that
+  25 clients change all the time. Counters and balances can be too low or too high.
+- A query with a nested loop over a hash join over a filtered subquery could leave out
+  up to 63 rows of the filter, and `SELECT ... FOR UPDATE` of this form did not lock them.
+  Data copied with `INSERT ... SELECT` or `CREATE TABLE AS` can lack rows.
+
 ## DDL waits for open transactions
 
 `DROP TABLE`, `CREATE INDEX`, `TRUNCATE` and the like now take PostgreSQL's locks outside
