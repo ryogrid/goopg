@@ -74,12 +74,12 @@ func TestPort_TemplateObjectsRestart(t *testing.T) {
 		}
 	}
 
-	// A function over a type that is not copied, and then the same name again.
+	// A type is not copied, so the template is refused; then the same name again.
 	n.SafePSQL("tmpl", `CREATE TYPE en AS ENUM ('a'); CREATE FUNCTION fe(en) RETURNS int LANGUAGE sql AS 'SELECT 1';`)
-	if _, out, _ := n.PSQLExit("postgres", `CREATE DATABASE c2 TEMPLATE tmpl`); !strings.Contains(out, `user-defined type "en"`) {
-		t.Errorf("template with an enum function: %q", out)
+	if _, out, _ := n.PSQLExit("postgres", `CREATE DATABASE c2 TEMPLATE tmpl`); !strings.Contains(out, `copying the type "en" is not supported`) {
+		t.Errorf("template with an enum: %q", out)
 	}
-	n.SafePSQL("tmpl", `DROP FUNCTION fe(en); DROP EXTENSION plpgsql;`)
+	n.SafePSQL("tmpl", `DROP FUNCTION fe(en); DROP TYPE en; DROP EXTENSION plpgsql;`)
 	if got := n.SafePSQL("tmpl", `CREATE DATABASE c2 TEMPLATE tmpl;`); got != "" {
 		t.Error(got)
 	}
