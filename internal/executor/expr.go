@@ -4228,12 +4228,12 @@ func compareRowElem(a, b string) int {
 	if a == b {
 		return 0
 	}
-	// NULL is represented as empty string in row format; NULL < any non-NULL.
+	// Nothing between the commas is NULL, which record_cmp puts last.
 	if a == "" {
-		return -1
+		return 1
 	}
 	if b == "" {
-		return 1
+		return -1
 	}
 	// Try numeric comparison.
 	af, aerr := strconv.ParseFloat(a, 64)
@@ -4313,6 +4313,16 @@ func compareArrayStrings(a, b string) int {
 	for i := 0; i < n; i++ {
 		ea, eb := ae[i], be[i]
 		var c int
+		// array_cmp puts NULL last too.
+		if an, bn := strings.EqualFold(ea, "null"), strings.EqualFold(eb, "null"); an || bn {
+			switch {
+			case an && !bn:
+				return 1
+			case bn && !an:
+				return -1
+			}
+			continue
+		}
 		if len(ea) > 0 && ea[0] == '{' && len(eb) > 0 && eb[0] == '{' {
 			c = compareArrayStrings(ea, eb)
 		} else {

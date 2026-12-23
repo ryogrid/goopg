@@ -237,7 +237,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	stmtCtx := mmgr.Acquire(sessCtxForStmt, mmgr.KindStmt)
 	defer stmtCtx.Release()
 
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	own.ectx = ectx
 	// Stage 9 (D4.2): SubPlan handles keep sublink operator trees open
 	// across outer rows for rescan; tear them down when the dispatch
@@ -246,11 +246,8 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	defer ectx.CloseSubPlans()
 	ectx.Mctx = stmtCtx
 	ectx.Ctx = ctx
-	ectx.Pool = s.cfg.Pool
 	ectx.Catalog = s.sessionCatalog(sess)
 	// PlanCatalog will be set to a search-path-aware wrapper after sess is wired.
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
 	ectx.Tx = own.tx
 	// Wire the per-connection session into the executor so advisory locks
 	// and other session-scoped state are properly tracked.
@@ -300,21 +297,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		wireSubxacts(sess, connTx, ectx)
 		// Wire per-connection sequence session state (currval/lastval) so
 		// values persist across statements within the same connection. M0097-0042.
-		if connTx.SeqCurrVals != nil {
-			ectx.CurrSeqVals = connTx.SeqCurrVals
-		}
-		ectx.LastSeqVal = connTx.SeqLastVal
-		ectx.LastSeqSet = connTx.SeqLastSet
-		ectx.LastSeqName = connTx.SeqLastName
-		// Save sequence session state back to the connection after dispatch.
-		defer func() {
-			if ectx.CurrSeqVals != nil {
-				connTx.SeqCurrVals = ectx.CurrSeqVals
-			}
-			connTx.SeqLastVal = ectx.LastSeqVal
-			connTx.SeqLastSet = ectx.LastSeqSet
-			connTx.SeqLastName = ectx.LastSeqName
-		}()
+		defer wireSequences(ectx, connTx)()
 	}
 	ectx.Snap = snap
 	ectx.Checkpointer = s.cfg.Checkpointer
@@ -415,8 +398,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		own.advisoryOwner = ectx.Session
 	}
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.FSM = s.cfg.FSM
-	ectx.VM = s.cfg.VM
 	ectx.FreezeMinAge = sessionFreezeMinAge(sess)
 	ectx.PubSub = s.cfg.PubSub
 	ectx.LockMgr = s.cfg.LockMgr
@@ -474,7 +455,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		ectx.XactCallbacks = connTx.XactCallbacks
 		ectx.SessionModules = connTx.Modules
 	}
-	ectx.WAL = s.cfg.WAL
 	ectx.SyncRep = s.cfg.SyncRep
 	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
 	ectx.AsyncCommit = sessionAsyncCommit(sess)
@@ -2276,7 +2256,9 @@ func (s *Server) registerCompatNoopSchema(sql, database, actingRole, sessionUser
 		if owner, ok := im.RoleOID(role); ok && owner != catalog.BootstrapSuperuserOID {
 			im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(dbOid))
 		}
-		executor.ApplySchemaDefaultACL(im, schemaName, dbOid)
+		if err := executor.ApplySchemaDefaultACL(&executor.Context{Catalog: im, CurrentDatabaseOid: dbOid}, schemaName); err != nil {
+			return err
+		}
 	}
 	// B1.1: persist via a real pg_namespace heap row (frozen-xid variant —
 	// this branch handles CREATE SCHEMA forms the parser rejects and runs

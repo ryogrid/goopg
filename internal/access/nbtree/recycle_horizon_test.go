@@ -178,7 +178,7 @@ func TestUnlinkStampsSafeXidFromHorizon(t *testing.T) {
 		}
 		return storage.LSN(1234), nil
 	}
-	noop := func(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page) (storage.LSN, error) {
+	noop := func(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page, images ...storage.Page) (storage.LSN, error) {
 		return storage.LSN(1234), nil
 	}
 	logMarkHalfDead := func(rel storage.RelFileNode, req storage.BtreeMarkPageHalfDeadRequest) (storage.LSN, error) {

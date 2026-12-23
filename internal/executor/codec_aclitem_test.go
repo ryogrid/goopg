@@ -219,6 +219,7 @@ func TestAclItemArrayQuotedRole(t *testing.T) {
 	roleOIDFixture[`Weird,Role`] = 16400
 	defer delete(roleOIDFixture, `Weird,Role`)
 
+	// As aclitem written before array_out's quotes were added: still read.
 	in := `{"Weird,Role"=U/postgres,alice=U/postgres}`
 	blob, err := encodeAclItemArrayText(in, fixtureResolveOID)
 	if err != nil {
@@ -232,8 +233,8 @@ func TestAclItemArrayQuotedRole(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if got != in {
-		t.Errorf("quoted-role round-trip mismatch:\n in=%q\nout=%q", in, got)
+	if want := `{"\"Weird,Role\"=U/postgres",alice=U/postgres}`; got != want {
+		t.Errorf("quoted-role text:\nwant=%q\n got=%q", want, got)
 	}
 }
 

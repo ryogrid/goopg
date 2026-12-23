@@ -316,6 +316,37 @@ the partition needs the default too:
 ALTER TABLE p1 ALTER id SET DEFAULT nextval('p_id_seq');
 ```
 
+## Privileges and the options of views
+
+These statements lasted only until the restart, and what they protected was open
+after it. Repeat them where they were used:
+
+- `ALTER VIEW ... SET (security_barrier)`, `security_invoker` and `check_option`,
+  and `ALTER TABLE ... SET (...)`. Without `security_invoker` a view reads its
+  tables with the rights of its owner again.
+- `ALTER DEFAULT PRIVILEGES`. Objects created after the restart do not have the
+  privileges, or still have those that were to be revoked. `REVOKE ... FROM PUBLIC`
+  on functions and types never had an effect: revoke it from the existing ones too.
+- `GRANT ... ON PARAMETER`.
+
+`GRANT` on a database gave `PUBLIC` the right to connect and to create temporary
+tables back after it had been revoked, `GRANT` and `REVOKE` on a range type did
+nothing, and `CREATE OR REPLACE VIEW` removed all privileges on the view. Look at
+`\l`, `\dT+` and `\dp`:
+
+```sql
+SELECT relname, relowner::regrole, relacl, reloptions FROM pg_class
+WHERE oid >= 16384 AND relkind = 'v' ORDER BY 1;
+SELECT datname, datacl FROM pg_database;
+```
+
+`DROP ROLE` did not notice privileges on schemas, functions, types and databases.
+A later role with the same name has them. It is refused now with `some objects
+depend on it`; `DROP OWNED BY` the role removes them.
+
+`CREATE OR REPLACE VIEW` is refused now, as in PostgreSQL, when it drops, renames or
+changes the type of a column. Scripts that relied on it need `DROP VIEW` first.
+
 ## Other statements that did not last
 
 - **Triggers** were not stored: after a restart they were gone. Create them again.
@@ -420,6 +451,69 @@ In every database but `postgres`, older versions silently skipped some work:
   partition only.
 - `pg_get_constraintdef`, `pg_indexes_size` and `satisfies_hash_partition` gave NULL or
   an error.
+
+## Rows that an index-only scan should not return
+
+The older version did not clear the all-visible mark of a page when a row was changed
+by a statement with parameters (the extended query protocol, which most drivers use) or
+by a subscription. After a VACUUM, index-only scans could then return deleted rows
+and leave out new versions of rows. This version keeps the mark correct, but it does not
+repair marks that are already wrong, and neither does a plain `VACUUM`. Run this once
+in every database:
+
+```sql
+VACUUM (DISABLE_PAGE_SKIPPING);
+```
+
+## Logical replication
+
+**Publishers need `wal_level = logical`.** The older version also made logical
+replication slots with `wal_level = replica`. Now this fails, as in PostgreSQL, with
+SQLSTATE 55000: `logical decoding requires "wal_level" >= "logical"`. A server that has
+such a slot does not start below `logical`:
+
+```
+logical replication slot "s" exists, but "wal_level" < "logical"
+```
+
+Set `wal_level = logical` in `postgresql.conf` **before** the first start with this version.
+Existing slots then go on where they were. To go back to `replica`, first drop the slots
+while the server runs with `logical`: `SELECT pg_drop_replication_slot('s');`
+
+**Subscribers may lack changes.** Apply workers of the older version did not lock the rows
+that they changed. If two workers, or a worker and a session on the subscriber, changed
+the same rows at the same time, a change could be lost without an error. Compare each table
+while nothing writes to it and the subscriber has caught up. Run this on both sides,
+ordered by the primary key:
+
+```sql
+SELECT count(*), md5(string_agg(t::text, ',' ORDER BY id)) FROM t;
+```
+
+On the subscriber, run the `VACUUM` above first. If the results differ, copy the table
+again. For a publication that lists its tables:
+
+```sql
+ALTER PUBLICATION pub DROP TABLE t;          -- publisher
+ALTER SUBSCRIPTION s REFRESH PUBLICATION;    -- subscriber
+TRUNCATE t;                                  -- subscriber
+ALTER PUBLICATION pub ADD TABLE t;           -- publisher
+ALTER SUBSCRIPTION s REFRESH PUBLICATION;    -- subscriber: copies t
+```
+
+`TRUNCATE` also removes rows that only the subscriber has. If `t` was published with a
+column list or a `WHERE` clause, give it again with `ADD TABLE`. For a publication
+`FOR ALL TABLES`, drop the subscription, truncate its tables and create it again.
+
+**The workers have the settings of the subscription's owner.** `ALTER ROLE ... SET` for the
+owner and `ALTER DATABASE ... SET` now apply to the table copy and to the apply workers, as
+in PostgreSQL; for example a `lock_timeout` there now also ends a wait of a worker. Triggers
+that a worker fires run with an empty `search_path`. This version still looks in `public`
+then, PostgreSQL does not: write the schema of the tables that they use, or give the function
+its own `SET search_path`.
+
+**`wal_receiver_status_interval = 0`** now means what it does in PostgreSQL: a subscriber or
+standby reports only when the other side asks. Before, 0 was 10 seconds.
 
 ## Directories that PostgreSQL uses too
 

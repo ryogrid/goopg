@@ -179,7 +179,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-32 DROP TABLE and CREATE INDEX outside a transaction block do not wait for open writers; DETACH and DROP of a partition do not lock the parent, so others see them before COMMIT
 - [x] P14-33 A transaction begun by the server itself (VACUUM, ANALYZE, login check, apply worker) can take the proc array slot of an idle connection; the transaction that ends first then ends the other one: aborted work can count as committed, needed rows are pruned, COMMIT fails with `mvcc: unknown transaction`.
 - [ ] P14-35 `max_connections` has no effect; the only limit is the number of proc array slots
-- [ ] P14-36 Apply workers write without the visibility map set: a changed page may keep its all-visible bit, so index-only scans on the subscriber could return wrong rows (from reading, to be proved)
+- [x] P14-36 Apply workers write without the visibility map set: a changed page may keep its all-visible bit, so index-only scans on the subscriber could return wrong rows (from reading, to be proved)
 - [ ] P14-38 Lost at a restart: comments, default privileges, privileges on parameters, `ALTER VIEW SET (security_barrier)`, casts on composite types (all with P16-35), user-defined base types
 - [ ] P14-39 `CREATE DATABASE ... TEMPLATE postgres` gives a database without the tables of postgres and says nothing; DROP SCHEMA ignores aggregates and leaves sequences behind with CASCADE; its DETAIL lacks the schema names
 - [ ] P14-37 Heap `t_ctid` has the halves of the block number in the wrong order; stale HEAP_HOT_UPDATED; no decoding of non-HOT updates from a PostgreSQL primary; `wal_receiver_status_interval` ignored; per-role settings not applied to workers; `autovacuum_naptime = 1s` rejected
@@ -187,12 +187,18 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-41 A GRANT on a column by a superuser stores the superuser as grantor, not the table's owner; `ALTER ... OWNER TO` does not adapt attacl
 - [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
 - [ ] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
+- [ ] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
+- [ ] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
+- [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
+- [ ] P14-47 Names without a schema in views, defaults, checks, policies and other stored expressions are looked up in the search path of the session that runs them, not fixed at creation: a view can return the rows of another table with its owner's rights, and foreign functions can run with the caller's rights (with P14-42)
+- [ ] P14-48 Functions, aggregates, enum and composite types outside of the search path are found without a schema; `pg_temp.x` and `information_schema.tables` do not exist; a function RETURNS SETOF s.t fails when called; PREPARE and CREATE FUNCTION do not check that tables exist; ROWS FROM drops the schema of a function
+- [ ] P14-49 A column of a composite type (`CREATE TABLE x(c t)`) has atttypid text in pg_attribute, so \d shows text
 - [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
-- [ ] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
-- [ ] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
+- [x] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
+- [x] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
 - [ ] P14-28 Wrong data written, found by TestDMLRestartParity: INSTEAD OF triggers of views are ignored and the base table is written; GENERATED ALWAYS identity columns accept values (428C9), OVERRIDING is a syntax error; `UPDATE view SET c = DEFAULT` stores NULL, a domain's DEFAULT is ignored
 - [ ] P14-26 Durable pg_multixact: a committed row can disappear after a restart (UPDATE of another column in one session, FOR KEY SHARE by a second, ROLLBACK of the first, restart), since the members of a MultiXactId are only in memory (ledger M0131-S24). Then the KEY SHARE lock of foreign key checks — first part done: a row whose MultiXactId is unknown after a restart is repaired or shown at the first start. Open: the WAL and files of multixacts (3d1252282 on pfdw3-multi)
-- [ ] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
+- [x] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
 - [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
 - [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
 - [x] P15-20 Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, `to_json`, jsonb `?` and `-`, multiranges, ...); non-immutable casts accepted in generated columns; `IF CASE ... END THEN` in PL/pgSQL; `round`/`ceil`/`floor`/`trunc`/`sign` of an integer are double precision; `div`, `cbrt`; `regtype` and other reg types as arguments of `concat`, `concat_ws`, `format` print their number
@@ -268,10 +274,13 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-32 Rejected although valid: GROUP BY a set-returning function of columns, `(y).*` of a record from a subquery, `(array_agg(c))[1].p`, column definition lists (`json_to_recordset(...) AS z(q int)`), EXECUTE with a `row()` parameter, `SIMILAR TO column`, WITH TIES on a set operation, `FOR UPDATE OF a` inside an aliased join, columns that differ only in case
 - [ ] P16-33 Views: a view over a composite function fails when the type gains a column, DROP TYPE CASCADE leaves the view behind, pg_dump of a view that cannot be deparsed loses its column list
 - [ ] P16-34 `ALTER POLICY ... RENAME` and `ALTER TRIGGER ... RENAME` are syntax errors; `SET SCHEMA pg_toast` for types and functions not compared; unqualified collations, conversions and text search objects are created in public whatever search_path is
-- [ ] P16-35 Statements that are accepted and do nothing: ALTER MATERIALIZED VIEW RENAME/SET, ALTER OPERATOR OWNER/RENAME/SET SCHEMA, ALTER DOMAIN SET SCHEMA/VALIDATE, ALTER AGGREGATE SET SCHEMA, GRANT on tablespaces and languages, many COMMENT ON kinds
+- [ ] P16-35 Statements that are accepted and do nothing: ALTER MATERIALIZED VIEW RENAME/SET, ALTER OPERATOR OWNER/RENAME/SET SCHEMA, ALTER DOMAIN SET SCHEMA/VALIDATE, ALTER AGGREGATE SET SCHEMA, GRANT on tablespaces and languages, many COMMENT ON kinds CREATE RULE does nothing and says nothing.
 - [ ] P16-36 Wrongly accepted: ALTER SEQUENCE OWNED BY a table of another owner, DISABLE TRIGGER ALL by the owner, DROP COLUMN with a dependent view, foreign keys between temporary and permanent tables; ALTER DEFAULT PRIVILEGES IN SCHEMA does not reach an unqualified CREATE TABLE; CREATE and ALTER ROLE are not transactional
 - [ ] P16-37 Set-returning functions in window clauses and in GROUP BY only (0A000); TABLESAMPLE arguments with outer references; `EXISTS (... OFFSET 0)` becomes a semi join
 - [ ] P16-38 21000 is missing for `r3.a <> all (select (select max(r13.a) from t4 r14) from t4 r13)` when the outer input is empty (joins-fuzz on pfdw-w2; shortened form does not show it)
+- [ ] P16-39 `statement_timeout` and a cancel do not stop planning
+- [ ] P16-40 (fix written) The whole row of `left join lateral (select b.w) u on true` is NULL instead of `()`
+- [x] P16-41 `UPDATE ... FROM s1 JOIN s2 USING (x)` and DELETE USING do not find `s2.x`; `CREATE TABLE AS SELECT t FROM t` fails since P16-28
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
@@ -284,6 +293,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P15-22 A column-level `CONSTRAINT name` is lost for REFERENCES and PRIMARY KEY; CHECK, DEFAULT and CREATE AGGREGATE accept unknown functions; the position of a bad literal in a UNION branch points at the first branch
 - [ ] P15-23 `FOREACH` in PL/pgSQL; `array_replace`, `range_agg`, `to_jsonb`; `COPY ... WITH ;`
 - [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`; nondeterministic collations
+- [ ] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
+- [ ] P15-26 `INSERT INTO t(a[1])` is a syntax error; literals in a column DEFAULT and in BEGIN ATOMIC are read under the settings of the executing session
+- [ ] P17-21 `INSERT ... ON CONFLICT ON CONSTRAINT` with an exclusion constraint fails with "short read at block"
 - [ ] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables
 - [ ] P15-13 pg_stat_get_activity
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)

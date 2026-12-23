@@ -395,7 +395,7 @@ func (o *utilitySettingsOp) execAlterSystem(stmt *parser.AlterSystemStmt) error 
 		if stmt.ResetAll {
 			return &ExecError{Code: "42501", Message: "permission denied to perform ALTER SYSTEM RESET ALL"}
 		}
-		if !parameterACLGrants(o.ctx, name, role, 'A') {
+		if !parameterACLGrants(o.ctx.Catalog, name, role, "ALTER SYSTEM") {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied to set parameter %q", name)}
 		}
 	}
@@ -410,52 +410,20 @@ func (o *utilitySettingsOp) execAlterSystem(stmt *parser.AlterSystemStmt) error 
 	return nil
 }
 
-// parameterACLGrants reports whether the parameter's pg_parameter_acl entry
-// grants privilege (an aclitem letter, e.g. 'A' for ALTER SYSTEM) to role or
-// to PUBLIC. A parameter with no entry grants nothing to a non-superuser,
-// which is upstream's default (pg_parameter_aclmask with no row).
-func parameterACLGrants(ctx *Context, name, role string, privilege byte) bool {
-	return parameterACLGrantsIn(ctx.Catalog, name, role, privilege)
-}
-
 // ParameterSetAllowed is the PGC_SUSET half of set_config_option's privilege
-// check for a non-superuser session role: role is a superuser, or holds SET on
-// the parameter (pg_parameter_aclcheck ACL_SET). The postmaster installs it as
-// the session registry's privilege hook. M0146-0158.
+// check for a session role: a superuser, or SET on the parameter. The
+// postmaster installs it as the session registry's privilege hook. M0146-0158.
 func ParameterSetAllowed(cat catalog.Catalog, role, name string) bool {
-	if im, ok := cat.(*catalog.InMemory); ok {
-		if oid, found := im.RoleOID(role); found && im.IsSuperuser(oid) {
-			return true
-		}
-	}
-	return parameterACLGrantsIn(cat, name, role, 's')
+	return parameterACLGrants(cat, name, role, "SET")
 }
 
-func parameterACLGrantsIn(cat catalog.Catalog, name, role string, privilege byte) bool {
-	im, ok := cat.(*catalog.InMemory)
+func parameterACLGrants(cat catalog.Catalog, name, role, priv string) bool {
+	im, ok := underlyingInMemory(cat)
 	if !ok {
 		return false
 	}
-	oid := im.ParameterACLOID(name)
-	if oid == 0 {
-		return false
-	}
-	text := strings.Trim(im.ParameterACLText(oid), "{}")
-	for _, item := range strings.Split(text, ",") {
-		eq := strings.IndexByte(item, '=')
-		if eq < 0 {
-			continue
-		}
-		grantee := strings.Trim(item[:eq], `"`)
-		privs := item[eq+1:]
-		if slash := strings.IndexByte(privs, '/'); slash >= 0 {
-			privs = privs[:slash]
-		}
-		if (grantee == "" || strings.EqualFold(grantee, role)) && strings.IndexByte(privs, privilege) >= 0 {
-			return true
-		}
-	}
-	return false
+	oid, found := im.RoleOID(role)
+	return found && roleHasParameterPriv(im, name, oid, aclPrivBits[priv])
 }
 
 // flattenFunctionConfigOps prepares CREATE/ALTER FUNCTION SET / RESET

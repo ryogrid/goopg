@@ -1739,7 +1739,7 @@ func restoreReplayedPrepared(rt *initdb.Runtime, logger *slog.Logger, known []in
 		st, _ := xlog.ParseTwoPhaseState(p.State)
 		logger.Info("recovering prepared transaction", "xid", p.XID, "gid", p.GID, "subxacts", len(p.Subxacts))
 		out = append(out, initdb.RecoveredPrepared{
-			GID: p.GID, XID: p.XID, Tx: tx, Database: st.Database, Owner: st.Owner, PreparedAt: st.PreparedAt,
+			GID: p.GID, XID: p.XID, Tx: tx, Database: st.Database, Owner: st.Owner, PreparedAt: st.PreparedAt, Locks: st.Locks,
 		})
 	}
 	return out

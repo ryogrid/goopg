@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/activity"
+	"github.com/goopg/goopg/internal/utils/adt/aclitem"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
@@ -3684,46 +3686,10 @@ type inMemoryState struct {
 	// pre-existing default. M0119-0004-ACLHEAP (attacl grantor half).
 	attrACLGrantor map[attrACLKey]map[string]string
 
-	// parameterACLOIDs assigns a synthetic pg_parameter_acl.oid to each
-	// GUC-level `GRANT SET|ALTER SYSTEM ON PARAMETER <name> ...` target, keyed
-	// by the lower-cased dotted parameter name (mirroring
-	// convert_GUC_name_for_parameter_acl, guc.c). Unlike typacl/datacl,
-	// pg_parameter_acl has no backing real-world object to look an OID up
-	// against — PostgreSQL lazily creates the row on first GRANT
-	// (ParameterAclCreate) — so goopg mints one from the shared nextOID
-	// counter the same way. The OID is otherwise a plain key into the shared
-	// tableACLs store (privileges rendered via ParameterACLText).
-	// M0119-0004-ACLHEAP (parameter ACL half).
-	parameterACLOIDs map[string]uint32
-
-	// parameterACLNames is the reverse of parameterACLOIDs (oid → original
-	// lower-cased parname), so pg_parameter_acl's VirtualRows can project
-	// every GUC that has ever been granted, in a stable order.
-	// M0119-0004-ACLHEAP (parameter ACL half).
-	parameterACLNames map[uint32]string
-
-	// defaultACLOIDs assigns a synthetic pg_default_acl.oid to each
-	// `ALTER DEFAULT PRIVILEGES [FOR ROLE ...] [IN SCHEMA ...] ...` target
-	// triple (defaclrole, defaclnamespace-or-0, defaclobjtype), keyed by
-	// defaultACLKey — mirrors parameterACLOIDs' lazy-minting pattern (real
-	// PostgreSQL only rows a pg_default_acl tuple once a GRANT/REVOKE
-	// materializes one, and deletes it again once the ACL returns to its
-	// implicit default; SetDefaultACL, aclchk.c). defaultACLKeys is the
-	// reverse lookup, so pg_default_acl's VirtualRows can project every
-	// minted triple. M0110-0001 (DU-002 slice 438 follow-up).
-	defaultACLOIDs map[defaultACLKey]uint32
-	defaultACLKeys map[uint32]defaultACLKey
-
-	// defaultACLGlobal records, per minted OID, whether the entry is a
-	// global default (no IN SCHEMA — defaclnamespace = 0) or a
-	// schema-scoped one. A global entry's implicit baseline is the target
-	// role's full acldefault() rights for the object type (merged in via the
-	// shared tableACLs/relaclTextLockedFor owner-injection machinery, exactly
-	// like pg_class.relacl); a schema-scoped entry's baseline is empty (no
-	// implicit owner entry at all) — real PostgreSQL's SetDefaultACL seeds
-	// `old_acl` from acldefault(objtype, roleid) only when nspid is invalid
-	// (aclchk.c). M0110-0001 (DU-002 slice 438 follow-up).
-	defaultACLGlobal map[uint32]bool
+	// parameterACLs is pg_parameter_acl by parname, defaultACLs is
+	// pg_default_acl of every database. M0119-0004-ACLHEAP, M0110-0001, P14-38.
+	parameterACLs map[string]ParameterACL
+	defaultACLs   map[defaultACLKey]DefaultACL
 
 	// compatObjects tracks objects created via noop CompatNoopStmt (e.g. CREATE CONVERSION,
 	// CREATE OPERATOR). Key: objType (e.g. "conversion") → set of names. M0097-drop_if_exists.
@@ -5083,11 +5049,8 @@ func NewInMemory() *InMemory {
 		attrACLs:           make(map[attrACLKey]map[string]map[string]bool),
 		attrACLOrder:       make(map[attrACLKey][]string),
 		attrACLGrantor:     make(map[attrACLKey]map[string]string),
-		parameterACLOIDs:   make(map[string]uint32),
-		parameterACLNames:  make(map[uint32]string),
-		defaultACLOIDs:     make(map[defaultACLKey]uint32),
-		defaultACLKeys:     make(map[uint32]defaultACLKey),
-		defaultACLGlobal:   make(map[uint32]bool),
+		parameterACLs:      make(map[string]ParameterACL),
+		defaultACLs:        make(map[defaultACLKey]DefaultACL),
 		comments:           defaultInitdbComments(),
 		statisticsObjs:     make(map[string]*StatisticsObject),
 		extensions:         make(map[extensionKey]*Extension),
@@ -10746,11 +10709,8 @@ func (c *InMemory) registerSystemTables() {
 
 	// pg_parameter_acl — GUC-level ACLs (`GRANT SET|ALTER SYSTEM ON PARAMETER
 	// ...`). Registered so pg_dumpall's getParameterACLs query resolves
-	// instead of failing with "relation does not exist"; rows are projected
-	// from the parameterACLOIDs/parameterACLNames registry, populated lazily
-	// by execParameterACLChange on the first GRANT ON PARAMETER for a given
-	// GUC name (mirrors PostgreSQL's own lazy ParameterAclCreate — a GUC never
-	// appears here until it has been granted at least once).
+	// instead of failing with "relation does not exist"; the rows are those
+	// of SetParameterACL.
 	// M0119-0004-ACLHEAP (parameter ACL half).
 	pgParameterACL := &Table{
 		Schema: "pg_catalog",
@@ -10763,25 +10723,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     6243, // upstream's ParameterAclRelationId
 		Virtual: true,
 	}
-	pgParameterACL.VirtualRows = func() [][]string {
-		entries := c.ParameterACLEntries()
-		if len(entries) == 0 {
-			return nil
-		}
-		out := make([][]string, 0, len(entries))
-		for _, e := range entries {
-			paracl := VirtualNull
-			if aclText := c.ParameterACLText(e.OID); aclText != "" {
-				paracl = aclText
-			}
-			out = append(out, []string{
-				strconv.FormatUint(uint64(e.OID), 10),
-				e.Parname,
-				paracl,
-			})
-		}
-		return out
-	}
+	pgParameterACL.VirtualRows = c.parameterACLRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_parameter_acl"] = pgParameterACL
 
 	// pg_tables — HammerDB probes
@@ -13038,11 +12980,7 @@ func (c *InMemory) registerSystemTables() {
 	//   defaclacl, CASE WHEN defaclnamespace = 0 THEN acldefault(CASE WHEN
 	//   defaclobjtype = 'S' THEN 's'::"char" ELSE defaclobjtype END, defaclrole)
 	//   ELSE '{}' END AS acldefault FROM pg_default_acl
-	// Rows are projected from the defaultACLOIDs registry, populated by
-	// execAlterDefaultPrivileges on `ALTER DEFAULT PRIVILEGES ... GRANT/REVOKE
-	// ...` (mirrors pg_parameter_acl's lazy-materialization pattern above) —
-	// empty until the first such statement, exactly like real PostgreSQL never
-	// rowing a pg_default_acl tuple until SetDefaultACL first materializes one.
+	// The rows are those of SetDefaultACL.
 	// The acldefault CASE projection above is evaluated by the executor's
 	// existing evalAclDefault (expr.go) against this row's own
 	// defaclrole/defaclobjtype, not computed here. Schema matches PG's
@@ -13060,27 +12998,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 826,
 	}
-	pgDefaultACL.VirtualRows = func() [][]string {
-		entries := c.DefaultACLEntries()
-		if len(entries) == 0 {
-			return nil
-		}
-		out := make([][]string, 0, len(entries))
-		for _, e := range entries {
-			acl := VirtualNull
-			if aclText := c.DefaultACLText(e.OID, e.ObjType); aclText != "" {
-				acl = aclText
-			}
-			out = append(out, []string{
-				strconv.FormatUint(uint64(e.OID), 10),
-				strconv.FormatUint(uint64(e.RoleOID), 10),
-				strconv.FormatUint(uint64(e.SchemaOID), 10),
-				string(e.ObjType),
-				acl,
-			})
-		}
-		return out
-	}
+	pgDefaultACL.VirtualRows = func() [][]string { return c.defaultACLRows(DefaultDBOid) }
+	pgDefaultACL.VirtualRowsForDB = c.defaultACLRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_default_acl"] = pgDefaultACL
 
 	// pg_conversion — encoding-conversion catalog (OID 2607). After
@@ -14732,15 +14651,22 @@ func (c *InMemory) RenameIndexDuringRecovery(schema, oldName, newName string) {
 // parser SELECT for later expansion at planning time. cols
 // derive from the explicit alias list when present, otherwise
 // from the inner SELECT's target list (caller's
-// responsibility — passes already-typed []Column). orReplace
-// drops an existing same-name view first; CREATE VIEW (without
-// REPLACE) over an existing object is an error per upstream.
+// responsibility — passes already-typed []Column). With orReplace an
+// existing view keeps its identity and its columns, of which cols is an
+// extension; CREATE VIEW (without REPLACE) over an existing object is an
+// error per upstream.
 func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []string, query *parser.SelectStmt, orReplace bool, dbOid ...uint32) (*Table, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
+	if _, old, ok := c.lookupTableKeyLocked(ns, name); ok && orReplace {
+		k = old // a reloaded table is under "public.", a new one is not
+	}
 	c.noteTable(ns, k)
+	for i := range cols {
+		cols[i].Ordinal = i
+	}
 	if existing, ok := ns.tables[k]; ok {
 		if !orReplace {
 			return nil, fmt.Errorf("relation %q already exists", name.Name)
@@ -14748,10 +14674,19 @@ func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []s
 		if existing.View == nil {
 			return nil, fmt.Errorf("%q is not a view", k)
 		}
-		delete(ns.tables, k)
-	}
-	for i := range cols {
-		cols[i].Ordinal = i
+		// The same relation with another rule, so owner, privileges, triggers
+		// and what refers to its OID stay.
+		t := *existing
+		if n := len(t.Columns); n <= len(cols) {
+			cols = append(slices.Clone(t.Columns), cols[n:]...)
+		}
+		t.Columns, t.View, t.ViewColumnAliases = cols, query, slices.Clone(aliases)
+		t.ViewDef, t.RuleIsCanonical, t.UnreadableRule = "", false, ""
+		t.CheckOption = ""
+		t.SecurityBarrier, t.SecurityBarrierSet = false, false
+		t.SecurityInvoker, t.SecurityInvokerSet = false, false
+		ns.tables[k] = &t
+		return &t, nil
 	}
 	t := &Table{
 		Schema:            name.Schema,
@@ -14815,6 +14750,26 @@ func (c *InMemory) UpdateRelStats(table *Table, pages int, tuples int64) {
 	merged.RowCount = tuples
 	merged.Analyzed = true
 	table.Stats = &merged
+}
+
+// WithoutView runs f while the view does not exist for name lookups, so that
+// planning a replacement's body does not go through the old definition.
+func (c *InMemory) WithoutView(name parser.ObjectName, dbOid uint32, f func()) {
+	c.mu.Lock()
+	ns := c.ns(dbOid)
+	t, k, ok := c.lookupTableKeyLocked(ns, name)
+	if ok {
+		delete(ns.tables, k)
+	}
+	c.mu.Unlock()
+	f()
+	if ok {
+		c.mu.Lock()
+		if _, taken := ns.tables[k]; !taken {
+			ns.tables[k] = t
+		}
+		c.mu.Unlock()
+	}
 }
 
 // DropView removes a view from the catalog. Errors when the
@@ -14956,6 +14911,10 @@ func (c *InMemory) SchemaNameForOID(oid uint32) string {
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	return c.schemaNameForOIDLocked(oid)
+}
+
+func (c *InMemory) schemaNameForOIDLocked(oid uint32) string {
 	// The bootstrap OIDs are distinct (NewInMemory uses the real PG18
 	// values), so this reverse scan is unambiguous.
 	for name, o := range c.schemas {
@@ -19321,102 +19280,6 @@ var typeACLPrivOrder = []aclPrivLetter{
 // to the function EXECUTE default (ownerFunctionACLString). M0119-0004-ACLHEAP.
 const ownerTypeACLString = "U"
 
-// parameterACLPrivOrder lists the GUC-level (pg_parameter_acl) privileges in
-// PostgreSQL's canonical aclitemout bit order: SET('s') precedes ALTER
-// SYSTEM('A') (ACL_ALL_RIGHTS_STR, acl.h — "...csAm"). pg_dumpall's
-// dumpRoleGUCPrivs diffs a parameter's paracl against acldefault('p',
-// BOOTSTRAP_SUPERUSERID) client-side in buildACLCommands and re-emits `GRANT
-// … ON PARAMETER …`, so projecting the privilege set in this order matches
-// the aclitem[] text PG stores in pg_parameter_acl.paracl. M0119-0004-ACLHEAP
-// (parameter ACL half).
-var parameterACLPrivOrder = []aclPrivLetter{
-	{"SET", 's'},
-	{"ALTER SYSTEM", 'A'},
-}
-
-// ownerParameterACLString is the privilege-letter string for the owner's full
-// set of parameter privileges, i.e. "sA" (ACL_ALL_RIGHTS_PARAMETER_ACL =
-// SET|ALTER_SYSTEM). Unlike TYPE/FUNCTION, PUBLIC gets NO implicit default
-// (acldefault('p', …)'s world_default is ACL_NO_RIGHTS) — structurally
-// identical to the plain table-privilege pattern (ownerTableACLString), not
-// the owner+PUBLIC pattern. PostgreSQL treats every parameter ACL as owned by
-// the bootstrap superuser (ExecGrant_Parameter hardcodes ownerId =
-// BOOTSTRAP_SUPERUSERID), matching goopg's single "postgres" owner/grantor.
-// M0119-0004-ACLHEAP (parameter ACL half).
-const ownerParameterACLString = "sA"
-
-// ParameterACLOID returns the synthetic pg_parameter_acl.oid for the
-// lower-cased dotted GUC name parname, minting one from the shared nextOID
-// counter and registering it in parameterACLNames on first use (mirrors
-// PostgreSQL's lazy ParameterAclCreate). Repeated calls for the same
-// parname are idempotent. M0119-0004-ACLHEAP (parameter ACL half).
-func (c *InMemory) ParameterACLOID(parname string) uint32 {
-	parname = strings.ToLower(strings.TrimSpace(parname))
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if oid, ok := c.parameterACLOIDs[parname]; ok {
-		return oid
-	}
-	oid := c.allocOIDLocked()
-	c.parameterACLOIDs[parname] = oid
-	c.parameterACLNames[oid] = parname
-	return oid
-}
-
-// HasParameterACL reports whether parname already has a pg_parameter_acl
-// entry, without minting one. Mirrors ParameterAclLookup(parameter,
-// missing_ok=true): real PostgreSQL only runs
-// check_GUC_name_for_parameter_acl (name validation) inside
-// ParameterAclCreate, i.e. the first time a GRANT mints the entry — a
-// second GRANT, or any REVOKE, on an already-materialized parameter skips
-// the check. Callers use this to gate name validation the same way.
-func (c *InMemory) HasParameterACL(parname string) bool {
-	parname = strings.ToLower(strings.TrimSpace(parname))
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	_, ok := c.parameterACLOIDs[parname]
-	return ok
-}
-
-// ParameterACLText renders the materialized pg_parameter_acl.paracl text for
-// the GUC identified by paramOID, or "" (SQL NULL) when no privilege has been
-// granted away. Parameters share the OID-keyed ACL store with relations,
-// schemas, routines, types, and databases (goopg mints parameter-ACL OIDs
-// from the same nextOID counter, so there is no collision). M0119-0004-ACLHEAP
-// (parameter ACL half).
-func (c *InMemory) ParameterACLText(paramOID uint32) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(paramOID, parameterACLPrivOrder, ownerParameterACLString, aclNoWorldDefault)
-}
-
-// ParameterACLEntries returns every granted GUC's (oid, parname) pair, sorted
-// by parname, so pg_parameter_acl's VirtualRows can project a deterministic
-// row set mirroring pg_dumpall's `ORDER BY 1` (getParameterACLs/
-// dumpRoleGUCPrivs). Only parameters that have ever received a GRANT appear
-// here — PostgreSQL itself never rows a GUC in pg_parameter_acl until its
-// first GRANT (ParameterAclCreate is lazy). M0119-0004-ACLHEAP (parameter ACL
-// half).
-func (c *InMemory) ParameterACLEntries() []struct {
-	OID     uint32
-	Parname string
-} {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make([]struct {
-		OID     uint32
-		Parname string
-	}, 0, len(c.parameterACLNames))
-	for oid, name := range c.parameterACLNames {
-		out = append(out, struct {
-			OID     uint32
-			Parname string
-		}{OID: oid, Parname: name})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Parname < out[j].Parname })
-	return out
-}
-
 // foreignServerACLPrivOrder lists the foreign-server (pg_foreign_server)
 // privileges in PostgreSQL's canonical aclitemout order. A foreign server has
 // a single privilege, USAGE('U'). pg_dump's getForeignServers diffs a server's
@@ -19520,7 +19383,36 @@ const ownerDatabaseACLString = "CTc"
 func (c *InMemory) DatabaseACLText(dbOID uint32) string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.relaclTextLockedFor(dbOID, databaseACLPrivOrder, ownerDatabaseACLString, aclHasWorldDefault)
+	return c.relaclTextLockedFor(dbOID, databaseACLPrivOrder, ownerDatabaseACLString, aclHasWorldDefault, c.databaseOwnerNameLocked(dbOID))
+}
+
+func (c *InMemory) databaseOwnerNameLocked(dbOID uint32) string {
+	for name, oid := range c.databaseOIDsLocked() {
+		if oid == dbOID && c.databaseOwner[name] != 0 {
+			if role, ok := c.roleNameForOIDLocked(c.databaseOwner[name]); ok {
+				return role
+			}
+		}
+	}
+	return aclOwnerRole
+}
+
+// databaseOIDsLocked is ResolveDatabaseOid of all databases.
+func (c *InMemory) databaseOIDsLocked() map[string]uint32 {
+	oids := maps.Clone(c.databaseOid)
+	if oids == nil {
+		oids = map[string]uint32{}
+	}
+	oids["postgres"], oids["template1"], oids["template0"] = c.dbOid, Template1NamespaceDBOid, 4
+	return oids
+}
+
+// DatabaseOwnerName is the role that owns a database, by the OID its ACL is
+// kept under.
+func (c *InMemory) DatabaseOwnerName(dbOID uint32) string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.databaseOwnerNameLocked(dbOID)
 }
 
 // attrACLKey identifies one table column for column-level (pg_attribute.attacl)
@@ -19719,7 +19611,7 @@ func (c *InMemory) AttrACLText(relOID uint32, attNum int16) string {
 		}
 		items = append(items, aclQuoteName(grantee)+"="+letters+"/"+aclQuoteName(grantor))
 	}
-	return "{" + strings.Join(items, ",") + "}"
+	return aclitem.Array(items)
 }
 
 // relaclTextLockedFor is the object-type-agnostic core of relaclTextLocked: it
@@ -19883,7 +19775,7 @@ func (c *InMemory) relaclTextLockedFor(relOID uint32, privOrder []aclPrivLetter,
 		}
 		items = append(items, aclQuoteName(grantee)+"="+letters+"/"+aclQuoteName(grantor))
 	}
-	return "{" + strings.Join(items, ",") + "}"
+	return aclitem.Array(items)
 }
 
 // aclOwnerRole is the lower-cased name of the object owner in goopg's single
@@ -19908,35 +19800,8 @@ func renderACLLetters(privs map[string]bool, privOrder []aclPrivLetter) string {
 	return letters.String()
 }
 
-// aclQuoteName reproduces PostgreSQL's putid (src/backend/utils/adt/acl.c): a
-// role name used inside an aclitem is double-quoted when any byte is not
-// "safe", where is_safe_acl_char(c, false) admits only ASCII alphanumerics and
-// underscore (a high-bit/multibyte byte is unsafe on output). An internal
-// double quote is doubled. The empty string (the PUBLIC pseudo-grantee) and an
-// all-safe name are returned verbatim. DU-002 slice 336.
-func aclQuoteName(s string) string {
-	safe := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	var b strings.Builder
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		if s[i] == '"' {
-			b.WriteByte('"')
-		}
-		b.WriteByte(s[i])
-	}
-	b.WriteByte('"')
-	return b.String()
-}
+// aclQuoteName is putid (acl.c).
+func aclQuoteName(s string) string { return aclitem.Putid(s) }
 
 // RegisterCompatObject records a noop-created object (e.g. CREATE CONVERSION as noop).
 // Used so that DROP X (without IF EXISTS) can succeed when CREATE X was also a noop.

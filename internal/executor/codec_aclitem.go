@@ -111,34 +111,8 @@ func aclModeToPrivLetters(mode uint64) string { return aclitem.PrivLetters(mode)
 // aclitemout's PUBLIC rendering.
 func aclPutid(name string) string { return aclitem.Putid(name) }
 
-// splitTopLevelAclItems splits the comma-separated body of an aclitem array
-// (the text between the outer braces) into individual aclitem strings,
-// respecting double-quoted role names so a quoted name containing a comma is
-// not torn apart. Empty input yields a nil slice.
-func splitTopLevelAclItems(body string) []string {
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return nil
-	}
-	var out []string
-	var cur strings.Builder
-	inQuote := false
-	for i := 0; i < len(body); i++ {
-		c := body[i]
-		switch {
-		case c == '"':
-			inQuote = !inQuote
-			cur.WriteByte(c)
-		case c == ',' && !inQuote:
-			out = append(out, cur.String())
-			cur.Reset()
-		default:
-			cur.WriteByte(c)
-		}
-	}
-	out = append(out, cur.String())
-	return out
-}
+// splitTopLevelAclItems splits the body of an aclitem array.
+func splitTopLevelAclItems(body string) []string { return aclitem.SplitArray(body) }
 
 // aclUnputid reverses aclPutid for a single grantee/grantor token: a
 // double-quoted token is unwrapped with doubled '"' collapsed; a bare token is
@@ -288,20 +262,11 @@ func decodeAclItemArrayText(blob []byte, resolveName func(oid uint32) string) (s
 	if err != nil {
 		return "", err
 	}
-	var sb strings.Builder
-	sb.WriteByte('{')
-	for i, item := range items {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteString(aclPutid(item.Grantee))
-		sb.WriteByte('=')
-		sb.WriteString(item.Privileges)
-		sb.WriteByte('/')
-		sb.WriteString(aclPutid(item.Grantor))
+	texts := make([]string, len(items))
+	for i, it := range items {
+		texts[i] = aclitem.Text(it.Grantee, it.Privileges, it.Grantor)
 	}
-	sb.WriteByte('}')
-	return sb.String(), nil
+	return aclitem.Array(texts), nil
 }
 
 // DecodeACLItemArray decodes a PG-native _aclitem ArrayType blob into
@@ -309,6 +274,22 @@ func decodeAclItemArrayText(blob []byte, resolveName func(oid uint32) string) (s
 // aclitemout and permits restart reload code to restore the existing ACL
 // registry without importing catalog into this codec package.
 func DecodeACLItemArray(blob []byte, resolveName func(oid uint32) string) ([]ACLItemText, error) {
+	items, err := DecodeACLItems(blob)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ACLItemText, len(items))
+	for i, it := range items {
+		if it.Grantee != aclPublicRoleOID {
+			out[i].Grantee = resolveName(it.Grantee)
+		}
+		out[i].Grantor, out[i].Privileges = resolveName(it.Grantor), aclModeToPrivLetters(it.Mode)
+	}
+	return out, nil
+}
+
+// DecodeACLItems decodes a PG-native _aclitem ArrayType blob.
+func DecodeACLItems(blob []byte) ([]catalog.ACLItem, error) {
 	if len(blob) < arrayHeaderSize {
 		// Too short to carry a header; treat as empty (matches the ndim==0 case).
 		return nil, nil
@@ -326,20 +307,10 @@ func DecodeACLItemArray(blob []byte, resolveName func(oid uint32) string) ([]ACL
 		return nil, fmt.Errorf("aclitem: truncated array body (have %d bytes, need %d for %d items)",
 			len(data), n*aclItemSize, n)
 	}
-	items := make([]ACLItemText, 0, n)
-	for i := 0; i < n; i++ {
-		off := i * aclItemSize
-		granteeOID := binary.LittleEndian.Uint32(data[off : off+4])
-		grantorOID := binary.LittleEndian.Uint32(data[off+4 : off+8])
-		mode := binary.LittleEndian.Uint64(data[off+8 : off+16])
-		granteeName := ""
-		if granteeOID != aclPublicRoleOID {
-			granteeName = resolveName(granteeOID)
-		}
-		items = append(items, ACLItemText{
-			Grantee: granteeName, Grantor: resolveName(grantorOID),
-			Privileges: aclModeToPrivLetters(mode),
-		})
+	items := make([]catalog.ACLItem, n)
+	for i := range items {
+		it := data[i*aclItemSize:]
+		items[i] = catalog.ACLItem{Grantee: binary.LittleEndian.Uint32(it), Grantor: binary.LittleEndian.Uint32(it[4:]), Mode: binary.LittleEndian.Uint64(it[8:])}
 	}
 	return items, nil
 }

@@ -3,7 +3,6 @@ package executor
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -405,66 +404,89 @@ func dropFunctionTarget(rs *catalog.Routines, s *parser.DropFunctionStmt, dbOid 
 	return nil
 }
 
-// revokeAll is RemoveRoleFromObjectACL for the wrappers, servers, functions,
-// schemas and relations of the database: REVOKE ALL ... FROM roles CASCADE.
+// revokeAll takes away every privilege the roles have on an object of this
+// database or on a shared one (RemoveRoleFromObjectACL).
 func (d *foreignDDL) revokeAll(o *ddlOp, roles []uint32) error {
-	var targets []aclTarget
-	for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
-		targets = append(targets, fdwACLTarget(f))
-	}
-	for _, s := range d.im.ListForeignServers(d.dbOid) {
-		targets = append(targets, serverACLTarget(s))
-	}
-	for _, p := range catalog.PGInitdbInitPrivs {
-		if catalog.BuiltinProcHasInitACL(p.ObjOID) && d.im.ProcACLText(p.ObjOID) != "" {
-			targets = append(targets, builtinACLTarget(p.ObjOID))
-		}
-	}
 	names := make([]string, len(roles))
 	for i, r := range roles {
 		names[i] = d.im.RoleNameForOID(r)
 	}
-	for _, r := range routineRegistry(o.ctx).List() {
-		if r.DBOid == d.dbOid {
-			targets = append(targets, aclRoutineTarget(r))
-		}
+	var done *catalog.SharedDependency
+	deps, err := sharedDependencies(d.ctx, d.im)
+	if err != nil {
+		return err
 	}
-	schemas := d.im.UserSchemasInDB(d.dbOid)
-	maps.Copy(schemas, d.im.BootstrapSchemas())
-	for name, oid := range schemas {
-		targets = append(targets, aclTarget{obj: ACLObject{Kind: ACLSchema, OID: oid, Name: name}, kind: catalog.ACLKindSchema,
-			name: name, owner: d.im.SchemaOwnerOID(name, d.dbOid), allowed: "UC"})
-	}
-	for _, t := range d.im.UserRelations(d.dbOid) {
-		targets = append(targets, aclRelationTarget(d.im, t))
-	}
-	for _, t := range targets {
-		if t.table != nil {
-			if err := o.revokeFromColumns(d.im, t.table, names, aclColumnBits); err != nil {
-				return err
-			}
-		}
-		if t.aclText(d.im) == "" {
+	for _, dep := range deps {
+		if dep.Type != 'a' || dep.DB != 0 && dep.DB != d.dbOid || !slices.Contains(roles, dep.Role) ||
+			done != nil && done.Class == dep.Class && done.Obj == dep.Obj && done.Sub == dep.Sub {
 			continue
 		}
-		all, _ := aclModeFromPrivLetters(t.allowed)
-		items, err := t.items(d.im, all)
-		if err != nil {
+		if err := d.revokeFrom(o, dep, roles, names); err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(items, func(it aclItem) bool { return it.grantee != t.owner && slices.Contains(roles, it.grantee) }) {
-			continue
-		}
-		spec := aclGrantSpec{revoke: true, cascade: true, allPrivs: true, privs: all, grantees: roles,
-			objName: t.name, class: aclClassName(t.kind)}
-		if t.obj.Kind == ACLRelation {
-			if err := o.lockPgClassRowForACL(d.im, t.obj.OID); err != nil {
-				return err
-			}
-		}
-		if err := o.changeACL(d.im, t, all, spec); err != nil {
-			return err
-		}
+		done = &dep
 	}
 	return nil
+}
+
+func (d *foreignDDL) revokeFrom(o *ddlOp, dep catalog.SharedDependency, roles []uint32, names []string) error {
+	spec := aclGrantSpec{revoke: true, cascade: true, allPrivs: true, grantees: roles}
+	var t aclTarget
+	switch dep.Class {
+	case pgDefaultACLRelOID:
+		for _, row := range d.im.DefaultACLs(d.dbOid) {
+			if row.OID == dep.Obj {
+				spec.privs = defaultACLClasses[row.ObjType].all()
+				return setDefaultACL(d.ctx, d.im, row.RoleOID, row.SchemaOID, row.ObjType, spec)
+			}
+		}
+		return nil
+	case pgParameterACLRelOID:
+		for _, p := range d.im.ParameterACLs() {
+			if p.OID == dep.Obj {
+				spec.privs, spec.class = parameterACLClass.all(), "parameter"
+				return changeParameterACL(d.ctx, d.im, p.Name, spec)
+			}
+		}
+		return nil
+	case catalog.LargeObjectRelationId:
+		return o.execLargeObjectACLChange(&parser.LargeObjectACLChange{Revoke: true, Cascade: true, Privileges: []string{"ALL"},
+			Objects: []string{fmt.Sprint(dep.Obj)}, Grantees: names})
+	case describeClassDatabase:
+		t, _ = databaseACLTarget(d.im, strings.TrimPrefix(dep.Desc, "database "))
+	case describeClassRelation:
+		tbl, ok := d.im.LookupTableByOID(dep.Obj, d.dbOid)
+		if !ok {
+			return nil
+		}
+		if dep.Sub != 0 {
+			return o.revokeFromColumns(d.im, tbl, names, aclColumnBits)
+		}
+		t = aclRelationTarget(d.im, tbl)
+	case describeClassNamespace:
+		t = schemaACLTarget(d.im, d.im.SchemaNameForOID(dep.Obj), d.dbOid)
+	case pgProcRelOID:
+		if r := routineRegistry(d.ctx).LookupByOID(dep.Obj); r != nil {
+			t = aclRoutineTarget(r)
+		} else {
+			t = builtinACLTarget(dep.Obj)
+		}
+	case pgTypeRelOID:
+		oid, owner, _ := userTypeOwner(d.im, dep.Obj)
+		t = typeACLTarget("", oid, owner)
+	case pgFdwRelOID:
+		t = fdwACLTarget(d.im.LookupForeignDataWrapperByOID(dep.Obj))
+	case pgForeignServerRelOID:
+		t = serverACLTarget(d.im.LookupForeignServerByOID(dep.Obj))
+	default:
+		return fmt.Errorf("revokeFrom: class %d", dep.Class)
+	}
+	all, _ := aclModeFromPrivLetters(t.allowed)
+	spec.privs, spec.objName, spec.class = all, t.name, aclClassName(t.kind)
+	if t.obj.Kind == ACLRelation {
+		if err := o.lockPgClassRowForACL(d.im, t.obj.OID); err != nil {
+			return err
+		}
+	}
+	return o.changeACL(d.im, t, all, spec)
 }

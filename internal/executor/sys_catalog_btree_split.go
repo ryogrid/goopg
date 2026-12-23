@@ -142,6 +142,8 @@ func keyMetaForSysBtree(indexOID uint32) (btreeIndexKeyMeta, bool) {
 	// M0122-0015: pg_foreign_table_relid_index (3119) joined the runtime
 	// insert path with the foreign-table durability slice — a single oid key
 	// (ftrelid), empty placeholder → lazy-root, like the trio above.
+	case pgParameterACLParnameIndexOID: // parname text
+		return btreeIndexKeyMeta{nkeyatts: 1, variable: true}, true
 	case pgForeignTableRelidIdx:
 		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
 	// B3.3: pg_publication (6110 oid / 6111 pubname NameData {72,1}) +

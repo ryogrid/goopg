@@ -548,7 +548,7 @@ func existsPullupConjunct(c Expr) (*ExistsExpr, bool, bool) {
 // at, so a corpus run says which arm to build next instead of which arm looks
 // biggest. It is "" on success.
 func pullUpExistsBody(ex *ExistsExpr, negated bool, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	mode := parent.pullupModes[ex.Subquery]
+	mode := parent.pullupModes[pullupKeyOf(ex.Subquery)]
 	if mode == pullupKeep {
 		return nil, "exists-kept", false
 	}
@@ -897,19 +897,39 @@ func exprReadsLevel(e Expr, level int) bool {
 	return found || r.failed
 }
 
+// pullupKey identifies the body of a sublink. planExistsExpr hands out a new copy
+// of the statement at each planning, which has the FROM list of the original.
+type pullupKey struct {
+	exprs *parser.FromExpr
+	vars  *parser.RangeVar
+}
+
+func pullupKeyOf(s *parser.SelectStmt) (k pullupKey) {
+	if s != nil && len(s.FromExprs) > 0 {
+		k.exprs = &s.FromExprs[0]
+	} else if s != nil && len(s.From) > 0 {
+		k.vars = &s.From[0]
+	}
+	return k
+}
+
 // demotePullup makes the next pull-up treat the sublink of pb in the next
 // simpler way. false if there is none.
 func (ctx *resolveContext) demotePullup(pb *jtPulledBody) bool {
-	if pb == nil || pb.subquery == nil || ctx.pullupModes[pb.subquery] == pullupKeep {
+	if pb == nil {
+		return false
+	}
+	key := pullupKeyOf(pb.subquery)
+	if key == (pullupKey{}) || ctx.pullupModes[key] == pullupKeep {
 		return false
 	}
 	if ctx.pullupModes == nil {
-		ctx.pullupModes = map[*parser.SelectStmt]pullupMode{}
+		ctx.pullupModes = map[pullupKey]pullupMode{}
 	}
-	if pb.derived || ctx.pullupModes[pb.subquery] == pullupDerived {
-		ctx.pullupModes[pb.subquery] = pullupKeep
+	if pb.derived || ctx.pullupModes[key] == pullupDerived {
+		ctx.pullupModes[key] = pullupKeep
 	} else {
-		ctx.pullupModes[pb.subquery] = pullupDerived
+		ctx.pullupModes[key] = pullupDerived
 	}
 	return true
 }
@@ -1930,7 +1950,7 @@ func readsOwnLevel(operand Expr) bool {
 // must be a single non-star expression, because the synthesised equality
 // needs exactly one body column to bind to.
 func pullUpAnyBody(in *InExpr, parent *resolveContext, cat catalog.Catalog, ps PlannerSettings, depth int) (*jtPulledBody, string, bool) {
-	mode := parent.pullupModes[in.Subquery]
+	mode := parent.pullupModes[pullupKeyOf(in.Subquery)]
 	if mode == pullupKeep {
 		return nil, "any-kept", false
 	}

@@ -605,7 +605,9 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 	if tbl.Temp {
 		SetSequenceTemporary(seq, true, dbOid)
 	}
-	o.createSeqCatalogTable(name, seq, tbl.Temp, unlogged, tbl.Owner)
+	if err := o.createSeqCatalogTable(name, seq, tbl.Temp, unlogged, tbl.Owner); err != nil {
+		return err
+	}
 	// pg_attribute has int4 for a serial column: which column the sequence
 	// belongs to, and how, is stored with the sequence.
 	var identity byte

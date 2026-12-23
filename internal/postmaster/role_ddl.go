@@ -180,9 +180,7 @@ func (s *Server) runCatalogHeapTxn(dbOid uint32, fn func(*executor.Context) erro
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = dbOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
@@ -201,10 +199,8 @@ func (s *Server) runCatalogHeapTxn(dbOid uint32, fn func(*executor.Context) erro
 	if err != nil {
 		return fmt.Errorf("snapshot for catalog sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := fn(ectx); err != nil {
 		return err
 	}

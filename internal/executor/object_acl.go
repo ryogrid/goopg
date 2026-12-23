@@ -25,7 +25,8 @@ type aclTarget struct {
 	name    string // for messages
 	owner   uint32
 	allowed string         // the class's privilege letters (ACL_ALL_RIGHTS_*)
-	world   bool           // acldefault gives PUBLIC the same privileges
+	// worldPrivs is what acldefault gives PUBLIC.
+	worldPrivs string
 	table   *catalog.Table // a relation that is not a sequence
 }
 
@@ -110,10 +111,10 @@ func (t aclTarget) items(im *catalog.InMemory, all uint64) ([]aclItem, error) {
 		return aclParseItems(im, text)
 	}
 	var out []aclItem
-	if t.world {
-		out = append(out, aclItem{grantor: t.owner, mode: all})
+	if world, _ := aclModeFromPrivLetters(t.worldPrivs); world != 0 {
+		out = append(out, aclItem{Grantor: t.owner, Mode: world})
 	}
-	return append(out, aclItem{grantee: t.owner, grantor: t.owner, mode: all}), nil
+	return append(out, aclItem{Grantee: t.owner, Grantor: t.owner, Mode: all}), nil
 }
 
 func (t aclTarget) aclText(im *catalog.InMemory) string {
@@ -127,6 +128,10 @@ func (t aclTarget) aclText(im *catalog.InMemory) string {
 		return procACLText(im, t.obj.OID, owner)
 	case catalog.ACLKindForeignServer:
 		return im.ForeignServerACLText(t.obj.OID, owner)
+	case catalog.ACLKindType:
+		return im.TypeACLText(t.obj.OID, owner)
+	case catalog.ACLKindDatabase:
+		return im.DatabaseACLText(t.obj.OID)
 	case catalog.ACLKindForeignDataWrapper:
 		return im.ForeignDataWrapperACLText(t.obj.OID, owner)
 	}
@@ -145,6 +150,10 @@ func aclClassName(kind catalog.ACLObjectKind) string {
 		return "foreign server"
 	case catalog.ACLKindForeignDataWrapper:
 		return "foreign-data wrapper"
+	case catalog.ACLKindType:
+		return "type"
+	case catalog.ACLKindDatabase:
+		return "database"
 	}
 	return "table"
 }
@@ -159,7 +168,9 @@ func aclStatementPrivs(oc *parser.ObjectACLChange) (privs uint64, all bool, err 
 		letters = aclSequenceLetters
 	case "schema":
 		letters = "UC"
-	case "foreign server", "foreign-data wrapper":
+	case "database":
+		letters = "CTc"
+	case "foreign server", "foreign-data wrapper", "type", "domain":
 		letters = "U"
 	}
 	allowed, _ := aclModeFromPrivLetters(letters)
@@ -187,8 +198,8 @@ func (t aclTarget) store(ctx *Context, im *catalog.InMemory, items []aclItem) {
 	recordCatalogUndo(ctx, im.SnapshotACLEntry(t.obj.OID))
 	entries := make([]catalog.ACLEntry, len(items))
 	for i, it := range items {
-		entries[i] = catalog.ACLEntry{Grantee: im.RoleNameForOID(it.grantee),
-			Grantor: im.RoleNameForOID(it.grantor), Privileges: aclModeToPrivLetters(it.mode)}
+		entries[i] = catalog.ACLEntry{Grantee: im.RoleNameForOID(it.Grantee),
+			Grantor: im.RoleNameForOID(it.Grantor), Privileges: aclModeToPrivLetters(it.Mode)}
 	}
 	im.RestoreObjectACL(t.obj.OID, t.kind, im.RoleNameForOID(t.owner), entries)
 }
@@ -267,8 +278,7 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			if oid == 0 {
 				return nil, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", n.Name)}
 			}
-			out = append(out, aclTarget{obj: ACLObject{Kind: ACLSchema, OID: oid, Name: n.Name}, kind: catalog.ACLKindSchema,
-				name: n.Name, owner: im.SchemaOwnerOID(n.Name, dbOid), allowed: "UC"})
+			out = append(out, schemaACLTarget(im, n.Name, dbOid))
 		case "foreign server":
 			oid := im.ForeignServerOID(n.Name, dbOid)
 			srv := im.LookupForeignServerByOID(oid)
@@ -283,9 +293,54 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 				return nil, &ExecError{Code: "42704", Message: fmt.Sprintf("foreign-data wrapper \"%s\" does not exist", n.Name)}
 			}
 			out = append(out, fdwACLTarget(fdw))
+		case "database":
+			t, ok := databaseACLTarget(im, n.Name)
+			if !ok {
+				return nil, &ExecError{Code: "3D000", Message: fmt.Sprintf("database \"%s\" does not exist", n.Name)}
+			}
+			out = append(out, t)
+		case "type", "domain":
+			t, err := aclNamedType(ctx, im, n, oc.ObjClass == "domain")
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, t)
 		}
 	}
 	return out, nil
+}
+
+func schemaACLTarget(im *catalog.InMemory, name string, dbOid uint32) aclTarget {
+	return aclTarget{obj: ACLObject{Kind: ACLSchema, OID: im.SchemaOID(name, dbOid), Name: name}, kind: catalog.ACLKindSchema,
+		name: name, owner: aclOwnerOrBootstrap(im.SchemaOwnerOID(name, dbOid)), allowed: "UC"}
+}
+
+func typeACLTarget(name string, oid, owner uint32) aclTarget {
+	return aclTarget{obj: ACLObject{Kind: ACLType, OID: oid}, kind: catalog.ACLKindType, name: name, owner: aclOwnerOrBootstrap(owner), allowed: "U", worldPrivs: "U"}
+}
+
+// aclNamedType is a type for GRANT and REVOKE (ExecGrant_Type_check).
+func aclNamedType(ctx *Context, im *catalog.InMemory, n parser.ObjectName, domain bool) (aclTarget, error) {
+	invalid := func(kind, instead string) error {
+		return &ExecError{Code: "0LP01", Message: "cannot set privileges of " + kind + " types",
+			Hint: "Set the privileges of the " + instead + " type instead."}
+	}
+	oid, name, owner, ok := typeUsageTarget(ctx, im, n.Name)
+	base, isArray := depTypeRef(n.Name)
+	switch {
+	case ok && (isArray || base == "_"+name):
+		return aclTarget{}, invalid("array", "element")
+	case ok && base != name:
+		return aclTarget{}, invalid("multirange", "range")
+	case ok:
+		if _, isDomain := im.LookupDomainByOID(oid); domain && !isDomain {
+			return aclTarget{}, &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a domain", name)}
+		}
+		return typeACLTarget(name, oid, owner), nil
+	case castResolveTypeOID(im, n.Name) != 0:
+		return aclTarget{}, unsupported("GRANT and REVOKE are not supported for the built-in type %s", n.Name)
+	}
+	return aclTarget{}, undefinedObject("type \"%s\" does not exist", n.String())
 }
 
 func serverACLTarget(s *catalog.ForeignServer) aclTarget {
@@ -319,7 +374,7 @@ func aclRelationTarget(im *catalog.InMemory, tbl *catalog.Table) aclTarget {
 
 func aclRoutineTarget(r *catalog.Routine) aclTarget {
 	return aclTarget{obj: ACLObject{Kind: ACLFunction, OID: r.OID}, kind: catalog.ACLKindFunction,
-		name: r.Name, owner: r.OwnerOrDefault(), allowed: "X", world: true}
+		name: r.Name, owner: r.OwnerOrDefault(), allowed: "X", worldPrivs: "X"}
 }
 
 // aclBuiltinTarget is a built-in function whose ACL goopg keeps.

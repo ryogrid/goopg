@@ -57,6 +57,11 @@ func StoreTemplateObjects(ctx *Context, t *catalog.TemplateObjects) error {
 			return err
 		}
 	}
+	for _, d := range t.DefaultACLs {
+		if err := storeDefaultACL(ctx, im, d, false); err != nil {
+			return err
+		}
+	}
 	for m, ext := range t.Members {
 		if err := writeDependRow(ctx, m, catalog.ObjectAddress{Class: pgExtensionRelOID, OID: ext}, "e"); err != nil {
 			return err

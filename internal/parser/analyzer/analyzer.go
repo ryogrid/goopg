@@ -3288,28 +3288,10 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 	return rels, nil
 }
 
-// joinsMergeColumns reports a USING or NATURAL join inside a parenthesized
-// join. SELECT * leaves out the merged columns of its right sides, so their
-// values cannot be read from it.
-func joinsMergeColumns(rv parser.RangeVar) bool {
-	for _, item := range rv.Subquery.FromExprs {
-		if item.Base.GroupedJoinUnaliased && joinsMergeColumns(item.Base) {
-			return true
-		}
-		for _, j := range item.Joins {
-			if j.Natural || len(j.Using) > 0 || j.Right.GroupedJoinUnaliased && joinsMergeColumns(j.Right) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// groupedJoinRels lists the tables of a parenthesized join without alias, in
-// the order in which SELECT * returns their columns, or nil if rv is something
-// else or merges columns.
+// groupedJoinRels lists the tables of a parenthesized join without alias, or nil
+// if rv is something else.
 func groupedJoinRels(rv parser.RangeVar, ctx *scope) ([]scopeRel, error) {
-	if !rv.GroupedJoinUnaliased || joinsMergeColumns(rv) {
+	if !rv.GroupedJoinUnaliased {
 		return nil, nil
 	}
 	return buildSelectScopeIn(rv.Subquery, &scope{parent: ctx, cat: ctx.cat})

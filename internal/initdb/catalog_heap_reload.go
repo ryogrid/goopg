@@ -1793,7 +1793,6 @@ func reloadDatabaseACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 	if err != nil {
 		return err
 	}
-	privs := map[byte]string{'C': "CREATE", 'T': "TEMPORARY", 'c': "CONNECT"}
 	for _, raw := range rows {
 		r := raw.(aclRow)
 		if !r.set {
@@ -1806,31 +1805,11 @@ func reloadDatabaseACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 		if derr != nil {
 			return fmt.Errorf("pg_database datacl for oid %d: %w", r.oid, derr)
 		}
-		cat.DropTableACL(r.oid)
-		if len(entries) == 0 {
-			cat.MaterializeOwnerACL(r.oid, "postgres", []string{"CREATE", "TEMPORARY", "CONNECT"})
-			for _, privilege := range []string{"CREATE", "TEMPORARY", "CONNECT"} {
-				cat.RevokeTablePrivilege(r.oid, "postgres", privilege)
-			}
-			continue
+		acl := make([]catalog.ACLEntry, len(entries))
+		for i, e := range entries {
+			acl[i] = catalog.ACLEntry{Grantee: e.Grantee, Grantor: e.Grantor, Privileges: e.Privileges}
 		}
-		for _, entry := range entries {
-			grantee := entry.Grantee
-			if grantee == "" {
-				grantee = "PUBLIC"
-			}
-			for i := 0; i < len(entry.Privileges); i++ {
-				privilege, ok := privs[entry.Privileges[i]]
-				if !ok {
-					continue
-				}
-				withGrantOption := i+1 < len(entry.Privileges) && entry.Privileges[i+1] == '*'
-				if withGrantOption {
-					i++
-				}
-				cat.GrantTablePrivilegeAs(r.oid, grantee, privilege, withGrantOption, entry.Grantor)
-			}
-		}
+		cat.RestoreObjectACL(r.oid, catalog.ACLKindDatabase, cat.DatabaseOwnerName(r.oid), acl)
 	}
 	return nil
 }
@@ -4794,7 +4773,7 @@ func (r *Runtime) RefreshAllCatalogsAfterReplay() error {
 			return fmt.Errorf("database %q: %w", name, err)
 		}
 	}
-	return nil
+	return r.RefreshCatalogAfterReplay(0)
 }
 
 // RefreshCatalogAfterReplay is the running standby's relcache invalidation:
@@ -4815,7 +4794,10 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 	// A replayed pg_database change (shared, key 0) refreshes the database
 	// list: CREATE DATABASE / DROP DATABASE on the primary (M0149-0032f).
 	if dbOid == 0 {
-		return reloadDatabasesFromHeapMode(r.StorageMgr, cat, clog, true)
+		if err := reloadDatabasesFromHeapMode(r.StorageMgr, cat, clog, true); err != nil {
+			return err
+		}
+		return reloadParameterACLs(r.StorageMgr, cat, clog, true)
 	}
 	heapDB := storage.StorageDBOid(dbOid)
 	// Schemas first: a relation the primary created in a new schema

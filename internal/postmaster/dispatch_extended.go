@@ -238,7 +238,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		return nil, &extendedQueryError{Code: errcodes.SystemError, Message: err.Error()}
 	}
 
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	own.ectx = ectx
 	// Stage 9 (D4.2): tear down SubPlan rescan handles with the
 	// statement's Context (see dispatch.go for rationale).
@@ -261,11 +261,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	defer sendQueued()
-	ectx.Pool = s.cfg.Pool
 	ectx.Catalog = s.sessionCatalog(sess)
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
 	ectx.Tx = own.tx
 	// The connection's ProcArray slot. The simple path sets this from
 	// connTx.ProcNum (dispatch.go); the extended path must too, or
@@ -415,6 +412,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if connTx != nil {
 		s.wireSetRole(sess, connTx, ectx)
 		wireSubxacts(sess, connTx, ectx)
+		defer wireSequences(ectx, connTx)()
 		// pg_notify(channel, payload) buffers into the connection's transaction
 		// so it publishes to LISTENers at commit, exactly like the NOTIFY
 		// statement. Mirrors dispatch.go's identical wiring (the simple path
@@ -433,7 +431,9 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		own.advisoryOwner = ectx.Session
 	}
 	ectx.PubSub = s.cfg.PubSub
-	ectx.WAL = s.cfg.WAL
+	ectx.Activity = s.cfg.Activity // shows what the statement waits for
+	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
+	ectx.FreezeMinAge = sessionFreezeMinAge(sess)
 	ectx.SyncRep = s.cfg.SyncRep
 	ectx.SyncCommitMode = sessionSyncCommitMode(sess)
 	ectx.AsyncCommit = sessionAsyncCommit(sess)
