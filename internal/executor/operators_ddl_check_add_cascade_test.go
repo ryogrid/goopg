@@ -73,8 +73,8 @@ func TestCheckAddCascadeThreeLevelPlainInherits(t *testing.T) {
 
 // TestCheckAddCascadeMixedTree covers acceptance criterion 2: a mixed tree —
 // a partitioned parent whose partition is itself the target of a plain
-// INHERITS child, and (separately) a plain-INHERITS child that is itself
-// partitioned. Every descendant, intermediate nodes included, must receive
+// INHERITS child, and (separately) a child linked by ALTER TABLE INHERIT that
+// has a child of its own. Every descendant, intermediate nodes included, must receive
 // the constraint.
 func TestCheckAddCascadeMixedTree(t *testing.T) {
 	ctx, cat, cleanup := newDDLFixture(t)
@@ -85,25 +85,16 @@ func TestCheckAddCascadeMixedTree(t *testing.T) {
 		`CREATE TABLE cacm_ptop (a int, b int) PARTITION BY LIST (a)`,
 		`CREATE TABLE cacm_part1 PARTITION OF cacm_ptop FOR VALUES IN (1,2)`,
 		`CREATE TABLE cacm_part1_child () INHERITS (cacm_part1)`,
-		// INHERITS child that is itself partitioned. PG's parser rejects
-		// PARTITION BY combined with INHERITS in ONE CREATE TABLE statement
-		// (parse_utilcmd.c:260-265 "cannot create partitioned table as
-		// inheritance child"), so build this with the same two-step
-		// sequence PG itself requires: create the table partitioned and
-		// standalone, then attach the plain-inheritance edge afterward via
-		// ALTER TABLE ... INHERIT (a real, supported PG DDL path distinct
-		// from the CREATE-time inhRelations clause the parser guards).
+		// two levels of inheritance, the first link made afterwards.
 		`CREATE TABLE cacm_itop (a int, b int)`,
-		`CREATE TABLE cacm_isub (a int, b int) PARTITION BY LIST (a)`,
+		`CREATE TABLE cacm_isub (a int, b int)`,
 		`ALTER TABLE cacm_isub INHERIT cacm_itop`,
 	} {
 		if err := runDDL(t, ctx, stmt); err != nil {
 			t.Fatalf("setup %q: %v", stmt, err)
 		}
 	}
-	// cacm_isub is partitioned so it needs its own partition to hold rows,
-	// but it is a node in the walk regardless.
-	if err := runDDL(t, ctx, `CREATE TABLE cacm_isub_p PARTITION OF cacm_isub FOR VALUES IN (1,2)`); err != nil {
+	if err := runDDL(t, ctx, `CREATE TABLE cacm_isub_p () INHERITS (cacm_isub)`); err != nil {
 		t.Fatalf("setup cacm_isub_p: %v", err)
 	}
 

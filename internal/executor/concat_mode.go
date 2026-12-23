@@ -81,6 +81,113 @@ func concatModeOf(l, r optimizer.Expr) concatMode {
 	return concatText
 }
 
+// concatNeedsTypes reports a `||` with an operand whose text depends on its type,
+// which evalConcat does not know.
+func concatNeedsTypes(ctx *Context, x *optimizer.BinaryOp) bool {
+	needs := func(e optimizer.Expr) bool {
+		t, ok := optimizer.ExprResultType(e)
+		if !ok || t.IsArray {
+			return false
+		}
+		return castNeedsType(ctx, t)
+	}
+	switch concatModeOf(x.Left, x.Right) {
+	case concatText, concatGuess:
+		return needs(x.Left) || needs(x.Right)
+	case concatArrayAppend:
+		return needs(x.Right)
+	case concatArrayPrepend:
+		return needs(x.Left)
+	}
+	return false
+}
+
+// concatOperands replaces such operands: anytextcat and textanycat are
+// `$1::text || $2`, and an array holds the text of its elements.
+func concatOperands(ctx *Context, x *optimizer.BinaryOp, mode concatMode, left, right Datum) (Datum, Datum) {
+	switch mode {
+	case concatText:
+		lt, lok := optimizer.ExprResultType(x.Left)
+		rt, rok := optimizer.ExprResultType(x.Right)
+		if !lok || !rok {
+			break
+		}
+		ls, rs := isCharacterStringType(lt), isCharacterStringType(rt)
+		if rs && !ls && !left.IsNull() && left.Kind != KindBytes {
+			left = NewStringDatum(castText(ctx, lt, left))
+		}
+		if ls && !rs && !right.IsNull() && right.Kind != KindBytes {
+			right = NewStringDatum(castText(ctx, rt, right))
+		}
+	case concatArrayAppend:
+		right = concatElement(ctx, x.Left, x.Right, right)
+	case concatArrayPrepend:
+		left = concatElement(ctx, x.Right, x.Left, left)
+	case concatGuess:
+		text := func(e optimizer.Expr, d Datum) Datum {
+			t, ok := optimizer.ExprResultType(e)
+			if !ok || t.IsArray || d.IsNull() || d.Kind == KindBytes {
+				return d
+			}
+			if s, ok := typedCastText(ctx, t, d); ok {
+				return NewStringDatum(s)
+			}
+			return d
+		}
+		if left.Kind == KindString || right.Kind == KindString {
+			return text(x.Left, left), text(x.Right, right)
+		}
+	}
+	return left, right
+}
+
+// concatOfUserType tells whether an operand could be of a domain or a row type,
+// which cannot be looked up without a Context.
+func concatOfUserType(x *optimizer.BinaryOp) bool {
+	for _, e := range []optimizer.Expr{x.Left, x.Right} {
+		if t, ok := optimizer.ExprResultType(e); ok && !t.IsArray && outputFuncFor(nil, t).kind == outputByDatum {
+			return true
+		}
+	}
+	return false
+}
+
+// concatOperandNodes is concatOperands for compiled operands of a concatText.
+func (s *exprTreeSlab) concatOperandNodes(ctx *Context, x *optimizer.BinaryOp, left, right int32) (int32, int32) {
+	if concatModeOf(x.Left, x.Right) != concatText {
+		return left, right
+	}
+	lt, _ := optimizer.ExprResultType(x.Left)
+	rt, _ := optimizer.ExprResultType(x.Right)
+	asText := func(child int32, t catalog.Type) int32 {
+		if child == noExpr || !castNeedsType(ctx, t) {
+			return child
+		}
+		child = s.textOutputNode(child, newTextOutput(ctx, t))
+		(*s)[child].payload[0] = 1 // evalConcat has its own rule for bytea
+		return child
+	}
+	switch ls, rs := isCharacterStringType(lt), isCharacterStringType(rt); {
+	case rs && !ls:
+		left = asText(left, lt)
+	case ls && !rs:
+		right = asText(right, rt)
+	}
+	return left, right
+}
+
+// concatElement is a value as evalArrayConcat adds it to an array.
+func concatElement(ctx *Context, arr, e optimizer.Expr, d Datum) Datum {
+	if d.IsNull() {
+		return d
+	}
+	t := optimizer.ExprType(e)
+	if a := elemType(optimizer.ExprType(arr)); isFloatSourceType(a.Name) {
+		t = a // the element can be a literal of another number type
+	}
+	return NewStringDatum(fieldText(ctx, t, d))
+}
+
 func isJSONBType(t catalog.Type) bool {
 	return !t.IsArray && strings.EqualFold(t.Name, "jsonb")
 }

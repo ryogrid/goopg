@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // simplifier carries the state of eval_const_expressions_context.
@@ -54,8 +56,8 @@ func (s *simplifier) mutate(n Node) Node {
 		if !ok {
 			return x
 		}
-		if x.TypeOID == unknownOID {
-			fail("parameter of unknown type")
+		if x.TypeOID == parsefunc.UnknownOID {
+			parsefunc.Fail("parameter of unknown type")
 		}
 		if v.IsNull {
 			return nullConst(x.TypeOID, x.TypeMod, x.Collation)
@@ -95,7 +97,7 @@ func (s *simplifier) mutate(n Node) Node {
 		c := *x
 		c.Args = s.list(x.Args)
 		if allConst(c.Args) {
-			fail("constant ANY/ALL")
+			parsefunc.Fail("constant ANY/ALL")
 		}
 		return &c
 	case *BoolExpr:
@@ -141,14 +143,14 @@ func (s *simplifier) mutate(n Node) Node {
 			return &c
 		}
 		if c.MultiDims {
-			fail("constant multidimensional array")
+			parsefunc.Fail("constant multidimensional array")
 		}
 		return &Const{Base: c.Base, Value: arrayOut(c.Elems)}
 	case *SubscriptingRef:
 		c := *x
 		c.Upper, c.Lower, c.Expr = s.list(x.Upper), s.list(x.Lower), s.mutate(x.Expr)
 		if _, ok := c.Expr.(*Const); ok {
-			fail("subscript of a constant")
+			parsefunc.Fail("subscript of a constant")
 		}
 		return &c
 	case *Other:
@@ -185,16 +187,16 @@ func (s *simplifier) coerceConstArray(k *Const, result Base) *Const {
 	if k.IsNull {
 		return nullConst(result.TypeOID, result.TypeMod, result.Collation)
 	}
-	from, to := s.c.getElementType(k.TypeOID), s.c.getElementType(result.TypeOID)
+	from, to := s.c.GetElementType(k.TypeOID), s.c.GetElementType(result.TypeOID)
 	if from == 0 || to == 0 {
 		return nil
 	}
 	items := parseArray(from, k.Value)
 	for i, it := range items {
-		if it.(*Const).Collation = s.c.typCollation(from); it.(*Const).IsNull {
+		if it.(*Const).Collation = s.c.TypCollation(from); it.(*Const).IsNull {
 			continue
 		}
-		n := s.coerceToTargetType(it, to, -1, coerceExplicit, ExplicitCast)
+		n := s.coerceToTargetType(it, to, -1, parsefunc.CoerceExplicit, ExplicitCast)
 		if n == nil {
 			return nil
 		}
@@ -211,9 +213,9 @@ func (s *simplifier) coerceConstArray(k *Const, result Base) *Const {
 // immutableIO lists the types whose input and output functions are both
 // immutable and that input accepts.
 var immutableIO = map[uint32]bool{
-	boolOID: true, byteaOID: true, charOID: true, nameOID: true, int8OID: true, int2OID: true, int4OID: true, textOID: true,
-	oidOID: true, jsonOID: true, float4OID: true, float8OID: true, bpcharOID: true, varcharOID: true, bitOID: true,
-	varbitOID: true, numericOID: true, 829: true, 2950: true, jsonbOID: true,
+	parsefunc.BoolOID: true, parsefunc.ByteaOID: true, parsefunc.CharOID: true, parsefunc.NameOID: true, parsefunc.Int8OID: true, parsefunc.Int2OID: true, parsefunc.Int4OID: true, parsefunc.TextOID: true,
+	parsefunc.OIDOID: true, parsefunc.JSONOID: true, parsefunc.Float4OID: true, parsefunc.Float8OID: true, parsefunc.BpcharOID: true, parsefunc.VarcharOID: true, parsefunc.BitOID: true,
+	parsefunc.VarbitOID: true, parsefunc.NumericOID: true, 829: true, 2950: true, parsefunc.JSONBOID: true,
 }
 
 // foldable holds the immutable functions, casts and operators whose results in
@@ -246,9 +248,9 @@ var allFoldable bool // set while the file is made
 func (s *simplifier) evalFunction(key foldKey, fn uint32, result Base, inColl uint32, args []Node, sql func() string) *Const {
 	p := s.c.Proc(fn)
 	if p == nil {
-		fail("unknown function")
+		parsefunc.Fail("unknown function")
 	}
-	if p.RetSet || p.RetType == recordOID {
+	if p.RetSet || p.RetType == parsefunc.RecordOID {
 		return nil
 	}
 	if p.Strict {
@@ -263,17 +265,17 @@ func (s *simplifier) evalFunction(key foldKey, fn uint32, result Base, inColl ui
 	}
 	for _, a := range args {
 		if isNullConst(a) {
-			fail("constant call with NULL")
+			parsefunc.Fail("constant call with NULL")
 		}
 	}
-	if fn >= FirstGenbkiObjectID {
-		fail("constant call of a user function")
+	if fn >= parsefunc.FirstGenbkiObjectID {
+		parsefunc.Fail("constant call of a user function")
 	}
 	if !allFoldable && !foldable[key] {
-		fail("constant call of a function whose result is not verified")
+		parsefunc.Fail("constant call of a function whose result is not verified")
 	}
-	if inColl != 0 && inColl != DefaultCollationOID {
-		fail("constant expression with a collation")
+	if inColl != 0 && inColl != parsefunc.DefaultCollationOID {
+		parsefunc.Fail("constant expression with a collation")
 	}
 	return &Const{Base: result, Value: s.output(result.TypeOID, s.eval(sql(), result.TypeOID))}
 }
@@ -281,7 +283,7 @@ func (s *simplifier) evalFunction(key foldKey, fn uint32, result Base, inColl ui
 func (s *simplifier) opSQL(op uint32, args []Node) string {
 	o := s.c.Oper(op)
 	if o == nil || o.Schema != "" {
-		fail("constant expression with a user operator")
+		parsefunc.Fail("constant expression with a user operator")
 	}
 	if len(args) == 1 {
 		return "(" + o.Name + " " + s.constSQL(args[0].(*Const)) + ")"
@@ -329,7 +331,7 @@ func (s *simplifier) nativeCall(f *FuncExpr) *Const {
 	typmod := func() int {
 		n := int(f.TypeMod)
 		if len(f.Args) < 2 || arg(1) != intConst(f.TypeMod).Value {
-			fail("length coercion")
+			parsefunc.Fail("length coercion")
 		}
 		return n - 4
 	}
@@ -346,7 +348,7 @@ func (s *simplifier) nativeCall(f *FuncExpr) *Const {
 		if n > limit {
 			cut := string([]rune(v)[:limit])
 			if arg(2) != "t" && strings.Trim(v[len(cut):], " ") != "" {
-				fail("value too long")
+				parsefunc.Fail("value too long")
 			}
 			v = cut
 		} else if f.Func == 668 {
@@ -371,7 +373,7 @@ func (s *simplifier) nativeCall(f *FuncExpr) *Const {
 // likeEscape is do_like_escape: the pattern with backslash as its escape.
 func likeEscape(pattern, escape string) string {
 	if utf8.RuneCountInString(escape) > 1 {
-		fail("escape string")
+		parsefunc.Fail("escape string")
 	}
 	if escape == `\` {
 		return pattern
@@ -413,15 +415,15 @@ func (s *simplifier) callSQL(f *FuncExpr) string {
 	if callKind(f).kind != 'F' {
 		t := s.c.Type(f.TypeOID)
 		if t.Schema != "" || t.Subscript == 'a' {
-			fail("constant cast")
+			parsefunc.Fail("constant cast")
 		}
 		return "(" + arg(0) + "::" + s.c.FormatType(f.TypeOID, f.TypeMod) + ")"
 	}
 	if f.Variadic || p.Variadic != 0 {
-		fail("constant variadic call")
+		parsefunc.Fail("constant variadic call")
 	}
 	if p.Name == "extract" || p.Name == "date_part" {
-		return "extract(" + quoteIdent(f.Args[0].(*Const).Value) + " from " + arg(1) + ")" + map[bool]string{true: "::float8"}[p.Name == "date_part"]
+		return "extract(" + sqlkeywords.QuoteIdentifier(f.Args[0].(*Const).Value) + " from " + arg(1) + ")" + map[bool]string{true: "::float8"}[p.Name == "date_part"]
 	}
 	args := make([]string, len(f.Args))
 	for i := range f.Args {
@@ -480,7 +482,7 @@ func (s *simplifier) inline(f *FuncExpr) Node {
 		c.Func, c.Args, c.Format = fn, args, ExplicitCall
 		return &c
 	}
-	space := &Const{Base: Base{TypeOID: textOID, TypeMod: -1, Collation: DefaultCollationOID}, Value: " "}
+	space := &Const{Base: Base{TypeOID: parsefunc.TextOID, TypeMod: -1, Collation: parsefunc.DefaultCollationOID}, Value: " "}
 	switch f.Func {
 	case 879: // lpad(text, int4)
 		return call(873, f.Args[0], f.Args[1], space)
@@ -491,12 +493,12 @@ func (s *simplifier) inline(f *FuncExpr) Node {
 	case 1710: // trunc(numeric)
 		return call(1709, f.Args[0], intConst(0))
 	case 1741, 1481: // log(numeric), log10(numeric)
-		return call(1736, &Const{Base: Base{TypeOID: numericOID, TypeMod: -1}, Value: "10"}, f.Args[0])
+		return call(1736, &Const{Base: Base{TypeOID: parsefunc.NumericOID, TypeMod: -1}, Value: "10"}, f.Args[0])
 	case 1384: // date_part(text, date)
-		ts := &FuncExpr{Base: Base{TypeOID: timestampOID, TypeMod: -1}, Func: 2024, Args: f.Args[1:], Format: ExplicitCast}
+		ts := &FuncExpr{Base: Base{TypeOID: parsefunc.TimestampOID, TypeMod: -1}, Func: 2024, Args: f.Args[1:], Format: ExplicitCast}
 		return call(2021, f.Args[0], s.function(ts))
 	case 2074: // substring(text, text, text)
-		escaped := &FuncExpr{Base: Base{TypeOID: textOID, TypeMod: -1, Collation: f.Collation}, Func: 1986, InColl: f.InColl, Args: f.Args[1:]}
+		escaped := &FuncExpr{Base: Base{TypeOID: parsefunc.TextOID, TypeMod: -1, Collation: f.Collation}, Func: 1986, InColl: f.InColl, Args: f.Args[1:]}
 		return call(2073, f.Args[0], s.function(escaped))
 	case 1812: // bit_length(bit)
 		return call(1681, f.Args[0])
@@ -505,9 +507,9 @@ func (s *simplifier) inline(f *FuncExpr) Node {
 		if f.Func == 1810 {
 			octets = call(720, f.Args[0])
 		}
-		return &OpExpr{Base: Base{TypeOID: int4OID, TypeMod: -1}, Op: 514, Func: 141, Args: []Node{octets, intConst(8)}}
+		return &OpExpr{Base: Base{TypeOID: parsefunc.Int4OID, TypeMod: -1}, Op: 514, Func: 141, Args: []Node{octets, intConst(8)}}
 	}
-	fail("SQL function " + p.Name)
+	parsefunc.Fail("SQL function " + p.Name)
 	return nil
 }
 
@@ -522,7 +524,7 @@ func (s *simplifier) inlineOp(o *OpExpr) Node {
 	switch o.Func {
 	case 2003, 2004: // textanycat, anytextcat
 		i := 2004 - o.Func // the argument that is not text
-		n := s.coerceToTargetType(o.Args[i], textOID, -1, coerceExplicit, ExplicitCast)
+		n := s.coerceToTargetType(o.Args[i], parsefunc.TextOID, -1, parsefunc.CoerceExplicit, ExplicitCast)
 		if n == nil {
 			break
 		}
@@ -536,7 +538,7 @@ func (s *simplifier) inlineOp(o *OpExpr) Node {
 			return o
 		}
 	}
-	fail("SQL function " + p.Name)
+	parsefunc.Fail("SQL function " + p.Name)
 	return nil
 }
 
@@ -566,14 +568,14 @@ func (s *simplifier) negate(n Node) Node {
 	switch x := n.(type) {
 	case *Const:
 		if x.IsNull {
-			return nullConst(boolOID, -1, 0)
+			return nullConst(parsefunc.BoolOID, -1, 0)
 		}
 		return boolConst(x.Value != "t")
 	case *OpExpr:
 		if o := s.c.Oper(x.Op); o.Negator != 0 {
 			neg := s.c.Oper(o.Negator)
 			if neg == nil {
-				fail("negator of " + o.Name)
+				parsefunc.Fail("negator of " + o.Name)
 			}
 			c := *x
 			c.Op, c.Func = neg.OID, neg.Code
@@ -583,7 +585,7 @@ func (s *simplifier) negate(n Node) Node {
 		if o := s.c.Oper(x.Op); o.Negator != 0 {
 			neg := s.c.Oper(o.Negator)
 			if neg == nil {
-				fail("negator of " + o.Name)
+				parsefunc.Fail("negator of " + o.Name)
 			}
 			c := *x
 			c.Op, c.Func, c.UseOr = neg.OID, neg.Code, !x.UseOr
@@ -640,7 +642,7 @@ func (s *simplifier) andOr(x *BoolExpr) Node {
 		args = append(args, arg)
 	}
 	if haveNull {
-		args = append(args, nullConst(boolOID, -1, 0))
+		args = append(args, nullConst(parsefunc.BoolOID, -1, 0))
 	}
 	switch len(args) {
 	case 0:

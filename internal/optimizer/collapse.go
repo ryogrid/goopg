@@ -369,7 +369,7 @@ func deconstructJointreeScopedSJI(from []parser.FromExpr, lim collapseLimits, sc
 	nextDeferred := &d
 	var deferred joinlist
 	for i := range from {
-		sub, made, def := deconstructFromItemScoped(from[i], nextRel, lim, sc, i, lower, nextDeferred)
+		sub, made, def, _ := deconstructFromItemScoped(from[i], nextRel, lim, sc, i, lower, nextDeferred)
 		lower = append(lower, made...)
 		deferred = append(deferred, def...)
 		nextRel += emitCounts[i]
@@ -457,7 +457,9 @@ func antiCollapsedJoins(item parser.FromExpr) int {
 func jointreeItemEmittingRels(item parser.FromExpr) int {
 	n := 1
 	for _, j := range item.Joins {
-		if j.Type != parser.JoinSemi && j.Type != parser.JoinAnti {
+		if inner, ok := j.Right.GroupedJoin(); ok {
+			n += jointreeItemEmittingRels(inner)
+		} else if j.Type != parser.JoinSemi && j.Type != parser.JoinAnti {
 			n++
 		}
 	}
@@ -468,16 +470,12 @@ func jointreeItemEmittingRels(item parser.FromExpr) int {
 // upstream's `deconstruct_recurse` over that item's `JoinExpr` chain
 // (initsplan.c:1250-1441).
 //
-// goopg's parse shape makes the recursion an iteration: `parser.FromExpr` is a
-// base range variable plus a flat `Joins` slice, which is a strictly LEFT-DEEP
-// chain — `((base ⋈ j0) ⋈ j1) ⋈ …` — and the grammar admits no parenthesised
-// right-hand join tree, so `j.Right` is always a single range variable and the
-// right joinlist is always one leaf. Every combination decision still goes
-// through `combineJoinlists`, which is written for the general two-sided case,
-// so a future grammar that nests joins needs no change here beyond the
-// recursion.
+// goopg's parse shape makes the recursion over the left sides an iteration:
+// `parser.FromExpr` is a base range variable plus a flat `Joins` slice, a
+// LEFT-DEEP chain `((base ⋈ j0) ⋈ j1) ⋈ …`. Only a join in parentheses on the
+// right side (`RangeVar.GroupedJoin`) recurses.
 func deconstructFromItem(item parser.FromExpr, firstRel int, lim collapseLimits) joinlist {
-	jl, _, _ := deconstructFromItemScoped(item, firstRel, lim, nil, 0, nil, nil)
+	jl, _, _, _ := deconstructFromItemScoped(item, firstRel, lim, nil, 0, nil, nil)
 	return jl
 }
 
@@ -493,7 +491,10 @@ func deconstructFromItem(item parser.FromExpr, firstRel int, lim collapseLimits)
 // third return collects those leaf items for the caller to append at the
 // whole problem's tail. With `nextDeferred` nil the leading-collapse rule
 // (R41/K74) applies instead.
-func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseLimits, sc *sjiScope, itemIdx int, lower []*SpecialJoinInfo, nextDeferred *int) (joinlist, []*SpecialJoinInfo, joinlist) {
+//
+// The last return is upstream's `inner_join_rels`: the relations of the inner
+// joins in the item.
+func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseLimits, sc *sjiScope, itemIdx int, lower []*SpecialJoinInfo, nextDeferred *int) (joinlist, []*SpecialJoinInfo, joinlist, RelSet) {
 	left := joinlist{leafItem(firstRel)}
 	next := firstRel + 1
 	var made []*SpecialJoinInfo
@@ -504,6 +505,7 @@ func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseL
 	// The `left` joinlist alone cannot supply those bits: the deferred leaf
 	// items are appended at the problem tail, not folded into `left`.
 	leftScope := RelSet(1) << uint(firstRel)
+	var innerRels RelSet
 	// R41/K74 (legacy numbering): the leading SEMI/ANTI links contribute no
 	// leaf, no joinlist item and no SpecialJoinInfo — `left` already names
 	// the single leaf the plan tree publishes for the whole opaque node.
@@ -524,14 +526,27 @@ func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseL
 			*nextDeferred++
 			deferred = append(deferred, leafItem(idx))
 			rightBit := RelSet(1) << uint(idx)
-			sj := makeSpecialJoinInfoForSets(j.Type, leftScope, rightBit, j.On, sc, itemIdx, lower)
+			sj := makeSpecialJoinInfoForSets(j.Type, leftScope, rightBit, 0, j.On, sc, itemIdx, lower)
 			lower = append(lower, sj)
 			made = append(made, sj)
 			leftScope |= rightBit
 			continue
 		}
 		right := joinlist{leafItem(next)}
-		next++
+		if inner, ok := j.Right.GroupedJoin(); ok {
+			var madeRight []*SpecialJoinInfo
+			var deferredRight joinlist
+			var innerRight RelSet
+			right, madeRight, deferredRight, innerRight = deconstructFromItemScoped(inner, next, lim, sc, itemIdx, lower, nextDeferred)
+			lower = append(lower, madeRight...)
+			made = append(made, madeRight...)
+			deferred = append(deferred, deferredRight...)
+			innerRels |= innerRight
+			leftScope |= joinlistRelSet(deferredRight)
+			next += jointreeItemEmittingRels(inner)
+		} else {
+			next++
+		}
 		pinned := joinPinned(j.Type) || pinnedOverAPinnedSide(j.Type, left)
 		// The left joinlist as it stands BEFORE this link folds it in — the
 		// SpecialJoinInfo's syntactic LHS. Captured rather than recovered from
@@ -543,9 +558,10 @@ func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseL
 		leftScope |= joinlistRelSet(right)
 		// M0128-P1.1: build SpecialJoinInfo for every outer/semi/anti join.
 		if j.Type == parser.JoinInner || j.Type == parser.JoinCross {
+			innerRels = leftScope
 			continue
 		}
-		sj := makeSpecialJoinInfoScoped(j.Type, prevLeft, right, j.On, sc, itemIdx, lower)
+		sj := makeSpecialJoinInfoScoped(j.Type, prevLeft, right, innerRels, j.On, sc, itemIdx, lower)
 		// When pinned, combineJoinlists returns exactly one pinnedItem and the
 		// SpecialJoinInfo also lives ON it — `pinnedOuter`'s consumers read it
 		// there. When NOT pinned (C-04a's LEFT relax) the join flattens and
@@ -558,7 +574,7 @@ func deconstructFromItemScoped(item parser.FromExpr, firstRel int, lim collapseL
 		lower = append(lower, sj)
 		made = append(made, sj)
 	}
-	return left, made, deferred
+	return left, made, deferred, innerRels
 }
 
 // joinPinned reports whether a JOIN node must force its own order rather than

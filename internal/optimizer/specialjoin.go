@@ -49,7 +49,7 @@ type SpecialJoinInfo struct {
 
 	// SemiRhsProblemSpace marks SemiRhsExprs written in the join problem's
 	// column space (a pulled sublink body, jointreepullup.go) rather than in
-	// the RHS node's own output (the legacy unnest's atomic RHS).
+	// the RHS node's own output (an atomic RHS).
 	// createUniquePath maps them through the RHS rel's baseOffset.
 	SemiRhsProblemSpace bool
 	// SemiRhsDistinct records that the RHS is a pulled ANY_subquery whose
@@ -74,7 +74,7 @@ type SpecialJoinInfo struct {
 // left/right are the joinlists for the two sides, and joinQual is the ON/USING
 // clause (nil for NATURAL and comma joins — never called for those).
 func makeSpecialJoinInfo(jointype parser.JoinType, left, right joinlist, joinQual parser.Expr) *SpecialJoinInfo {
-	return makeSpecialJoinInfoScoped(jointype, left, right, joinQual, nil, 0, nil)
+	return makeSpecialJoinInfoScoped(jointype, left, right, 0, joinQual, nil, 0, nil)
 }
 
 // C-01 P3-01: name → relid resolution for SpecialJoinInfo population.
@@ -145,14 +145,12 @@ func reduceRightLink(left, right RelSet) (jointype parser.JoinType, preserved, n
 
 // demotedAntiSJInfo builds an inert placeholder *SpecialJoinInfo for a
 // reduce_outer_joins-demoted ANTI join, at the ONE call site (planFromItem,
-// planner.go) that constructs its plan-tree *Join node — the SAME
-// self-contained bit0/bit1 numbering `existsUnnestSJInfo` (unnest.go:4390-
-// 4397) uses for the EXISTS/IN unnesting producer's own SEMI/ANTI joins,
-// for the identical reason: neither producer has the search's real
-// per-call leaf numbering available at construction time.
+// planner.go) that constructs its plan-tree *Join node with
+// self-contained bit0/bit1 numbering: the search's real per-call leaf numbering
+// is not available at construction time.
 //
 // M0142-0008a-3i-plumbing-c18 (design doc §54) found this producer left
-// `.SJInfo` nil, unlike `existsUnnestSJInfo` — the ONE thing that made
+// `.SJInfo` nil, which made
 // `semiAntiLinksHaveSJInfos` decline every Q78-shaped ANTI join
 // (design doc §55, c19). `ctx.joinInfoList`'s deconstruction-time entries
 // (`makeSpecialJoinInfoScoped`) are NOT a usable fallback here: a leading
@@ -160,13 +158,12 @@ func reduceRightLink(left, right RelSet) (jointype parser.JoinType, preserved, n
 // `antiCollapsedJoins` (collapse.go, R41/K74) because it gets no
 // `rangeBinding`/leaf index there at all, so no relids in that space could
 // ever match `extractSearchLeaves`'s own — a fresh placeholder, renumbered
-// in place exactly as `existsUnnestSJInfo`'s is, is the only representation
+// in place, is the only representation
 // that lines up.
 //
 // `extractSearchLeaves` (joinsearchseam.go) overwrites SynLefthand/
 // SynRighthand/MinLefthand/MinRighthand with real leaf-index bits once it
-// walks this node (mirroring `existsUnnestSJInfo`'s placeholder exactly),
-// and `LhsStrict` is left at its zero value: SEMI/ANTI never reads it
+// walks this node, and `LhsStrict` is left at its zero value: SEMI/ANTI never reads it
 // (`LhsStrict` gates only `Jointype == parser.JoinLeft`, joinsearchlevel.go
 // :288), so there is nothing to compute here that any reader would consult.
 func demotedAntiSJInfo(jt JoinType) *SpecialJoinInfo {
@@ -184,15 +181,17 @@ func demotedAntiSJInfo(jt JoinType) *SpecialJoinInfo {
 	}
 }
 
-func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
-	return makeSpecialJoinInfoForSets(jointype, joinlistRelSet(left), joinlistRelSet(right), joinQual, sc, item, lower)
+func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, innerRels RelSet, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
+	return makeSpecialJoinInfoForSets(jointype, joinlistRelSet(left), joinlistRelSet(right), innerRels, joinQual, sc, item, lower)
 }
 
 // makeSpecialJoinInfoForSets is makeSpecialJoinInfoScoped with the syntactic
 // sides given as relsets directly — the deferred-SEMI/ANTI leaf's right
 // side is not a contiguous member of the item's sub-joinlist (it is appended
 // at the whole problem's tail), so its caller computes the set itself.
-func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR RelSet, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
+//
+// innerRels are the relations of the inner joins below (inner_join_rels).
+func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR, innerRels RelSet, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
 	sj := &SpecialJoinInfo{
 		SynLefthand:  synL,
 		SynRighthand: synR,
@@ -208,33 +207,10 @@ func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR RelSet, joi
 		return sj
 	}
 
-	// RIGHT: PG never builds one. `reduce_outer_joins` rewrites JOIN_RIGHT as
-	// JOIN_LEFT by swapping the JoinExpr's arms before deconstruction
-	// (prepjointree.c:3360-3376), `deconstruct_recurse` has no JOIN_RIGHT arm
-	// (initsplan.c:1403) and `make_outerjoininfo` asserts it never sees one
-	// (initsplan.c:1728). goopg's S9.4 flip can swap only the FIRST link of a
-	// chain — `parser.FromExpr` is a flat left-deep list and cannot spell a
-	// nested right arm — so a deeper RIGHT reaches here as itself, and C-04b
-	// performs the same reduction on the SJI's HANDS instead of on the tree:
-	// the link's syntactic left side is its nullable side, which is a LEFT
-	// join's SynRighthand. Everything downstream (`join_is_legal`'s LEFT-only
-	// association rule, `jointypeForDirection`, the executor's LEFT arms) then
-	// sees exactly the SJI PG would have built. The reduction is spelled once,
-	// in `reduceRightLink`, because the seam has to apply it to the plan-side
-	// link in the same way for `outerLinksHaveSJInfos` to match the two.
-	//
-	// min = syn, deliberately. The reduced RHS is the whole left prefix, which
-	// may contain inner joins, and PG's min_righthand includes
-	// inner_join_rels precisely so the outer join cannot commute with any of
-	// them (initsplan.c:1804-1805); the LEFT narrowing below assumes an
-	// inner-join-free RHS (see the note there) and does not apply. The LHS is
-	// a single leaf, so min = syn is exact for it. LhsStrict stays false
-	// (declines LHS-strict association = safe).
+	// RIGHT: reduce_outer_joins has exchanged the sides in PostgreSQL.
 	if jointype == parser.JoinRight {
-		sj.Jointype, sj.SynLefthand, sj.SynRighthand = reduceRightLink(sj.SynLefthand, sj.SynRighthand)
-		sj.MinLefthand = sj.SynLefthand
-		sj.MinRighthand = sj.SynRighthand
-		return sj
+		jointype, sj.SynLefthand, sj.SynRighthand = reduceRightLink(sj.SynLefthand, sj.SynRighthand)
+		sj.Jointype = jointype
 	}
 
 	// LEFT/SEMI/ANTI general path. Without a scope there is no resolver, so
@@ -245,12 +221,9 @@ func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR RelSet, joi
 	} else if clause, strict, ok := sjiClauseRelids(joinQual, sc, item); ok {
 		sj.LhsStrict = relsOverlap(strict, sj.SynLefthand)
 		minL := clause & sj.SynLefthand
-		// inner_join_rels (PG's third min_righthand input) is provably empty
-		// here: goopg's chain is strictly left-deep with a single fresh base
-		// leaf on the right (collapse.go deconstructFromItem), and a fresh
-		// leaf cannot participate in an inner join below. Subquery-internal
-		// joins live in that subquery's own deconstruction.
-		minR := clause & sj.SynRighthand
+		// An inner join in the RHS must be done first: it can remove rows
+		// (initsplan.c:1804).
+		minR := (clause | innerRels) & sj.SynRighthand
 		// Lower-outer-join ordering scan (initsplan.c:1823-1958), grow steps
 		// only: FULL barrier expansion and the LHS/RHS preserve-ordering
 		// adds. Identity-3 removal is skipped (shrink = unsafe direction to
@@ -371,17 +344,25 @@ func newSjiScope(from []parser.FromExpr, cat catalog.Catalog) *sjiScope {
 	emitNext, deferred := 0, emitTotal
 	for i := range from {
 		start := len(sc.leaves)
-		sc.addLeaf(from[i].Base, cat, emitNext)
-		emitNext++
-		for _, j := range from[i].Joins {
-			if j.Type == parser.JoinSemi || j.Type == parser.JoinAnti {
-				sc.addLeaf(j.Right, cat, deferred)
-				deferred++
-				continue
-			}
-			sc.addLeaf(j.Right, cat, emitNext)
+		var add func(item parser.FromExpr)
+		add = func(item parser.FromExpr) {
+			sc.addLeaf(item.Base, cat, emitNext)
 			emitNext++
+			for _, j := range item.Joins {
+				if inner, ok := j.Right.GroupedJoin(); ok {
+					add(inner)
+					continue
+				}
+				if j.Type == parser.JoinSemi || j.Type == parser.JoinAnti {
+					sc.addLeaf(j.Right, cat, deferred)
+					deferred++
+					continue
+				}
+				sc.addLeaf(j.Right, cat, emitNext)
+				emitNext++
+			}
 		}
+		add(from[i])
 		sc.items = append(sc.items, [2]int{start, len(sc.leaves)})
 	}
 	return sc
@@ -758,10 +739,10 @@ func sjiClauseRelids(qual parser.Expr, sc *sjiScope, item int) (clause, strict R
 			}
 		}
 		if match >= 0 {
-			if match >= maxSearchRels {
+			if sc.leaves[match].leafIdx >= maxSearchRels {
 				continue // same producer ceiling as the clause arm
 			}
-			strict |= 1 << match
+			strict |= 1 << sc.leaves[match].leafIdx
 		}
 		// match -1 (outer-scope name) or -2 (ambiguous duplicate
 		// alias/name keys across comma items): ignored — both are

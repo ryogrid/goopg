@@ -49,9 +49,6 @@ const fdwScanFile = "testdata/postgres_fdw_scan.txt"
 // fdwScanDiffers lists the steps whose output is not PostgreSQL's. The rows are
 // the same but where the reason says so.
 var fdwScanDiffers = differs(map[string][]string{
-	"the values differ on local tables too: IntervalStyle has no effect": {
-		`SELECT f4, f8, ba, d, tiz, ts, tsz, iv, da, tza, tr FROM types WHERE id = 1`,
-	},
 	"EXPLAIN writes the filter or the join differently for local tables too": {
 		`EXPLAIN SELECT * FROM ft1 WHERE c2 = 5 AND isodd(c1)`,
 		`\sql SELECT * FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + few.a)`,
@@ -84,7 +81,6 @@ var fdwScanDiffers = differs(map[string][]string{
 		`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1`,
 	},
 	"a generic plan is made, with estimates, for each execution": {`EXECUTE re(6)`},
-	"conditions that contradict each other are sent":             {`\sql SELECT * FROM ft1 WHERE c1 = 1 AND c1 = 2`},
 	"a scan that a false condition prevents is not started": {
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
 	},
@@ -109,7 +105,7 @@ var fdwScanDiffers = differs(map[string][]string{
 var fdwQualsDiffer = differs(map[string][]string{
 	"goopg does not accept the expression, on local tables either": {
 		`\where trim(t) = 'foo'`, `\where ia = ARRAY[1, 2]`, `\where ia = ARRAY[c1, 2]`,
-		`\where make_interval(days => c1) = iv`, `\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
+		`\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
 		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`,
 	},
 	"another error, or none, on local tables too": {

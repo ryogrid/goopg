@@ -202,7 +202,7 @@ PostgreSQL: 2BP01 `cannot drop function f(integer) because other objects depend 
 
 **PostgreSQL.** `recordDependencyOnExpr` (catalog/dependency.c) at creation; `performMultipleDeletions` at drop.
 
-**Change.** Do not write pg_depend rows now (that is M/L more and needs every creator). Compute the reverse edges at drop time from the catalog, through the existing engine:
+**Change.** goopg does not decide by pg_depend rows: only tables with their parts (columns, defaults, constraints, indexes, triggers) have them, for PostgreSQL on the same directory (`table_depend.go`); functions, types, sequences and rules have none. Compute the reverse edges at drop time from the catalog, through the existing engine:
 - `exprRefs(expr) []ObjectAddress` over the *resolved* expression: functions, operators, types, columns, collations (`find_expr_references_walker`). Matching by name as today (`funcExprContainsName`) is wrong with overloads and schemas.
 - `dependentsOf(addr) []*dropObject` walks the kinds of the list above. `dropObject` gets constructors per kind: `dropOperatorObject`, `dropAggregateObject`, `dropTriggerObject`, `dropConstraintObject`, `dropDefaultObject`, `dropViewObject` ...; those of `typeDepNode` move there and its engine goes away.
 - `execDropFunction`, DROP OPERATOR, AGGREGATE, CAST, DROP COLUMN and DROP TYPE use `performDeletions`. Rename `drop_foreign.go` to `dependency.go`; it is not specific to foreign objects.
@@ -285,7 +285,7 @@ Change: the append's children emit `tableoid` and `ctid` as resjunk columns (`ad
 **Recheck.** `recheckChildren` (`optimizer/epqplan.go:223`) and `canRecheckRows` (308) do not know set operations, function scans and materialized CTEs. There goopg returns a row that no longer matches. PostgreSQL gives these relations `ROW_MARK_COPY`: the whole row is carried
 and handed to the recheck plan (`EvalPlanQualFetchRowMark`). Change: `RecheckLeaves` gets the kind "copy", whose row comes from the current join row; Append over partitions uses the locked child.
 **As built.** Rows of a subquery, function, VALUES, WITH query or set operation are copied as junk columns, one for each field (`copyRows`), and not as one composite value: goopg has no whole-row datum that keeps the types of a subquery's columns.
-The inner side of a semi or anti join has no mark and is read again, as in PostgreSQL. An Append below LockRows is planned like any other, so restrictions go to the members and joins can be partitionwise. A Limit is above LockRows for every locking clause.
+The inner side of a semi or anti join has no mark and is read again. PostgreSQL marks it: with `EXISTS` the recheck takes the row that was found before, and does not look for another one that fits the new version; with `NOT EXISTS` it finds none, so the row stays also if one fits now. An Append below LockRows is planned like any other, so restrictions go to the members and joins can be partitionwise. A Limit is above LockRows for every locking clause.
 Not computed again, and so checked only with the scan's own condition: plans with an index scan by a row comparison, a lateral semi join over a copied relation, and system catalogs.
 One difference is left on purpose: PostgreSQL gives the relation of a pulled-up UNION ALL a mark for a copy, but no member of it finds that mark, so the recheck reads *all* members again and joins the first row that fits.
 goopg checks the row that the join had. The row counts can differ if the locked row's join column was changed concurrently.

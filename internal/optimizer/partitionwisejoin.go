@@ -40,13 +40,19 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 	if s == nil || !s.cp.enablePartitionwiseJoin || sjinfo != nil || s.builder == nil {
 		return nil
 	}
-	ps1, ps2 := relPartScheme(rel1), relPartScheme(rel2)
-	if ps1 == nil || ps2 == nil || !partitionBoundsEqual(ps1, ps2) {
-		return nil
-	}
 	i1, ok1 := s.baseRelIndex(rel1)
 	i2, ok2 := s.baseRelIndex(rel2)
 	if !ok1 || !ok2 {
+		return nil
+	}
+	ps1, ps2 := relPartScheme(rel1), relPartScheme(rel2)
+	switch {
+	case ps1 != nil && ps2 == nil:
+		ps2 = singlePartScheme(s.cat, s.relInfos[i2].table)
+	case ps1 == nil && ps2 != nil:
+		ps1 = singlePartScheme(s.cat, s.relInfos[i1].table)
+	}
+	if ps1 == nil || ps2 == nil || !partitionBoundsEqual(ps1, ps2) {
 		return nil
 	}
 	if !partkeyEquiJoined(ps1, ps2, s.relInfos[i1].sourceIdx, s.relInfos[i2].sourceIdx, clauses) {
@@ -54,16 +60,33 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 	}
 	so1, f1 := appendRelLeaf(rel1)
 	so2, f2 := appendRelLeaf(rel2)
-	m1 := unionAllMembers(so1)
-	m2 := unionAllMembers(so2)
-	if len(m1) != len(ps1.parts) || len(m2) != len(ps2.parts) {
+	var m1, m2 []Node
+	var parents []*SetOp
+	if so1 != nil {
+		m1, parents = unionAllMembers(so1), append(parents, so1)
+	}
+	if so2 != nil {
+		m2, parents = unionAllMembers(so2), append(parents, so2)
+	}
+	if so1 != nil && len(m1) != len(ps1.parts) || so2 != nil && len(m2) != len(ps2.parts) {
 		return nil
 	}
-	children := make([]*Path, 0, len(m1))
-	fills := make([]map[int]Expr, 0, len(m1))
-	for i := range m1 {
-		c1, fill1 := s.appendChildRel(rel1, m1[i], f1, so1.Output(), s.relInfos[i1], ps1, i)
-		c2, fill2 := s.appendChildRel(rel2, m2[i], f2, so2.Output(), s.relInfos[i2], ps2, i)
+	pairs := livePairs(ps1, ps2)
+	if len(pairs) == 0 {
+		return nil
+	}
+	children := make([]*Path, 0, len(pairs))
+	fills := make([]map[int]Expr, 0, len(pairs))
+	for _, at := range pairs {
+		// A table with one partition left is that partition.
+		c1, c2 := rel1, rel2
+		var fill1, fill2 map[int]Expr
+		if so1 != nil {
+			c1, fill1 = s.appendChildRel(rel1, m1[at[0]], f1, so1.Output(), s.relInfos[i1], ps1, at[0])
+		}
+		if so2 != nil {
+			c2, fill2 = s.appendChildRel(rel2, m2[at[1]], f2, so2.Output(), s.relInfos[i2], ps2, at[1])
+		}
 		if c1 == nil || c2 == nil {
 			return nil
 		}
@@ -104,7 +127,7 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 		children = append(children, best)
 	}
 	pa := newPartitionwiseAppendPath(joinrel, children, s.cp)
-	pa.pwParents = []*SetOp{so1, so2}
+	pa.pwParents = parents
 	pa.pwFills = fills
 	addPath(joinrel, pa, "partitionwise-join")
 	return nil

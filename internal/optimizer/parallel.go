@@ -93,7 +93,7 @@ func MaybeAddGather(root Node, s ParallelSettings) Node {
 	if out != root { // a new top has the statement's permissions too
 		if perms := findPermissions(root); perms != nil {
 			if h, ok := out.(permissionHolder); ok {
-				h.setRelPermissions(perms)
+				h.setRelPermissions(perms.relPermissions(), perms.schemaRefs())
 			}
 		}
 	}
@@ -540,8 +540,8 @@ func tableIsUnsafeForParallel(t *catalog.Table) bool {
 	}
 	if t.Temp {
 		// PG marks temp access parallel-restricted. goopg's shared address
-		// space might well make it safe — TempTableShadows is per-session
-		// state, not per-process — but "might well be safe" is not an
+		// space might well make it safe — temporary names are resolved by the
+		// session's catalog handle — but "might well be safe" is not an
 		// argument, and no analysis establishes one. Refused pending that.
 		return true
 	}

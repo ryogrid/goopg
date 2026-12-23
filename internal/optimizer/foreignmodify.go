@@ -241,6 +241,7 @@ type foreignChange struct {
 	target    *ForeignTarget
 	proxy     *catalog.Table // names the table's columns as the statement does
 	star      []int          // see rangeBinding
+	viewCols  []viewColumn
 	alias     string         // the name the statement uses, and
 	scanAlias string         // the scan's, which is not that of a view
 	explicit  bool           // the statement gave the alias
@@ -274,13 +275,8 @@ type foreignChangeInput struct {
 	options   []parser.ReturningOption
 	currentOf bool
 
-	chain     []*catalog.Table
-	proxy     *catalog.Table
-	star      []int // see rangeBinding
-	viewQual  Expr
-	checkQual Expr
-	checkName string
-	member    *foreignMember
+	dmlTarget
+	member *foreignMember
 }
 
 // planForeignChange plans the subplan of an UPDATE or DELETE. Its parts are put
@@ -291,8 +287,8 @@ func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Cata
 		return nil, nil, &PlanError{Code: "0A000", Message: "WHERE CURRENT OF is not supported for this table type"}
 	}
 	t.setViewChain(in.chain)
-	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
-		viewQual: in.viewQual, checkQual: in.checkQual, set: in.set, returning: in.returning, options: in.options}
+	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
+		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options}
 	if ch.alias == "" {
 		ch.alias = strings.ToLower(t.Table.Name)
 		if t.View != nil {
@@ -361,7 +357,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 	if ch.proxy != nil {
 		b.table = ch.proxy
 		b.alias = ch.alias
-		b.star = ch.star
+		b.star, b.viewCols = ch.star, ch.viewCols
 	}
 	b.view = t.View != nil
 	b.blockOriginalName = ch.explicit
@@ -383,21 +379,21 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		scan.target = true
 		// PostgreSQL joins the append of a tree's members. A join of one member
 		// that also changes it would show its rows to the joins of the others.
-		scan.joinsHere = t.Root != nil || !targetJoinsSafe(from, ctx)
+		scan.joinsHere = t.Root != nil
 		scan.RowMark = LockStrengthForUpdate
 		scan.PrivilegeCheckRole, scan.PrivilegeCheckRoleSet = t.PrivilegeCheckRole, t.PrivilegeCheckRoleSet
 		scan.SkipPrivilegeCheck = t.Root != nil || !reads && ch.viewQual == nil
-		if t.OldRow >= 0 {
+		if t.OldRow >= 0 || len(ch.viewCols) > 0 {
 			scan.need = &foreignNeed{all: true, wholeRow: true}
 			continue
 		}
 		s := *ch.stmt
 		s.Targets = s.Targets[:1]
 		need := statementNeed(&s, ctx)
+		scan.setNeed(need)
 		if ch.proxy != nil {
-			need.renameColumns(ch, t.Table.Columns)
+			need.renameColumns(ch, scan, t.Table.Columns)
 		}
-		scan.need = need
 	}
 	ch.bound = true
 	return nil
@@ -443,7 +439,8 @@ func (ch *foreignChange) readsTarget() bool {
 		if quals[ch.alias] {
 			return true
 		}
-		if quals[""] && (col == "ctid" || col == ch.alias || slices.ContainsFunc(table.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, col) })) {
+		if quals[""] && (col == "ctid" || col == ch.alias || slices.ContainsFunc(table.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, col) }) ||
+			slices.ContainsFunc(ch.viewCols, func(c viewColumn) bool { return strings.EqualFold(c.name, col) })) {
 			return true
 		}
 	}
@@ -452,13 +449,14 @@ func (ch *foreignChange) readsTarget() bool {
 
 // renameColumns makes the references to a view's columns also name those of its
 // table.
-func (n *foreignNeed) renameColumns(ch *foreignChange, table []catalog.Column) {
+func (n *foreignNeed) renameColumns(ch *foreignChange, scan *ForeignScan, table []catalog.Column) {
+	key := scan.needKey
 	rename := func(refs *foreignRefs) {
 		written := refs.n
 		add := map[string]bool{}
 		for i, c := range ch.proxy.Columns {
 			by := refs.cols[strings.ToLower(c.Name)]
-			if c.Name != "" && (by[ch.alias] || by[""] || refs.whole[ch.alias] || refs.cols[ch.alias][""]) {
+			if c.Name != "" && (by[ch.alias] || by[""] || key != "" && by[key] || refs.whole[ch.alias] || refs.cols[ch.alias][""]) {
 				add[table[i].Name] = true
 			}
 		}

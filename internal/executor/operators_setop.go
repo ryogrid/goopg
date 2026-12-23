@@ -21,6 +21,11 @@ type setOp struct {
 	left  Operator
 	right Operator
 
+	// pruning is shared by the links of an Append whose members are partitions,
+	// and tables has the partition on each side of this one, 0 for a link.
+	pruning *appendPruning
+	tables  [2]uint32
+
 	// streaming is true only for UNION ALL.
 	streaming bool
 	leftDone  bool
@@ -107,15 +112,23 @@ func (o *setOp) Open(ctx *Context) error {
 	// recursive member of WITH RECURSIVE that is opened every iteration).
 	o.rows = nil
 	o.idx = 0
-	o.leftDone = false
-	o.rightDone = false
-
-	if err := o.left.Open(ctx); err != nil {
-		return err
+	o.mergeInit, o.mergeErr = false, nil
+	if o.plan.Prune != nil && o.pruning != nil {
+		o.pruning.start(ctx)
 	}
-	if err := o.right.Open(ctx); err != nil {
-		o.left.Close()
-		return err
+	o.leftDone = o.pruning.excludes(o.tables[0])
+	o.rightDone = o.pruning.excludes(o.tables[1])
+
+	if !o.leftDone {
+		if err := o.left.Open(ctx); err != nil {
+			return err
+		}
+	}
+	if !o.rightDone {
+		if err := o.right.Open(ctx); err != nil {
+			o.left.Close()
+			return err
+		}
 	}
 	o.opened = true
 	o.ctx = ctx
@@ -181,7 +194,11 @@ func (o *setOp) Next() (TupleSlot, error) {
 func (o *setOp) nextMerge() (TupleSlot, error) {
 	if !o.mergeInit {
 		o.mergeInit = true
-		for side := 0; side < 2; side++ {
+		for side, done := range [2]bool{o.leftDone, o.rightDone} {
+			o.mergeLive[side] = false
+			if done {
+				continue
+			}
 			if err := o.mergeAdvance(side); err != nil {
 				return nil, err
 			}
@@ -449,7 +466,8 @@ func drainSetOpInput(op Operator, trims []bool, wantCounts bool) ([]Row, map[str
 		if slot == nil {
 			continue
 		}
-		owned := cloneRow(slot.Row())
+		// The caller closes op, which frees what a hash table holds.
+		owned := cloneRowOwned(slot.Row())
 		rows = append(rows, owned)
 		if !wantCounts {
 			continue

@@ -136,6 +136,9 @@ type MergeWholeRowRef struct {
 	// Columns are those of the row, and star, if set, the order they are shown in.
 	Columns []catalog.Column
 	star    []int
+	// Computed are fields that are not columns of the row: Ordinals has -1-i
+	// for the i-th.
+	Computed []Expr
 }
 
 // Ordinals lists the positions in the row of the composite's fields.
@@ -149,6 +152,17 @@ func (e *MergeWholeRowRef) Ordinals() []int {
 	}
 	return out
 }
+
+// ReturningExpr is an expression of a view's column in the old or new row of
+// RETURNING. It is NULL if there is no such row.
+type ReturningExpr struct {
+	pos   int
+	IsOld bool
+	Arg   Expr
+}
+
+func (e *ReturningExpr) Pos() int { return e.pos }
+func (*ReturningExpr) exprNode()  {}
 
 func (e *MergeWholeRowRef) Pos() int { return e.pos }
 func (*MergeWholeRowRef) exprNode()  {}
@@ -371,7 +385,7 @@ type ExistsExpr struct {
 	//
 	// `Plan` is produced eagerly, at expression-resolution time, by
 	// `planExistsExpr` -> `planSelectWithParent` — a full recursive planner
-	// run that happens BEFORE `unnestSubqueriesInPlan` and before either
+	// run that happens before the
 	// join search (planner.go:1499 vs :1539/:1540). That ordering is the
 	// route defect `m0142-0008a-3i-lateral-route-recon.md` names: by the
 	// time the unnest turns this sublink into a pinned Semi/Anti join, its
@@ -610,8 +624,7 @@ func (*ColumnRef) exprNode()  {}
 // the parent chain instead of locally.
 //
 // SourceTableIdx mirrors `ColumnRef.SourceTableIdx` for the
-// outer-scope binding, used by `unnestExistsExpr.resolveOuterIdx`
-// (M0071-0009) to disambiguate self-join outer references when
+// outer-scope binding, to disambiguate self-join outer references when
 // the Anti-join's residual `l3.l_suppkey <> l1.l_suppkey`
 // otherwise falls back to the original (potentially stale) Index.
 type OuterColumnRef struct {
@@ -632,17 +645,6 @@ type OuterColumnRef struct {
 
 func (e *OuterColumnRef) Pos() int { return e.pos }
 func (*OuterColumnRef) exprNode()  {}
-
-// unnestParam records one correlation pair extracted from an
-// unnestable subquery: the outer-scope column reference and
-// the subquery-side column it is equijoined with.
-type unnestParam struct {
-	OuterRef *OuterColumnRef
-	SubCol   *ColumnRef
-	// Aliases are further occurrences of the same correlation pair
-	// (dedupeUnnestParams): the clone replaces them like OuterRef.
-	Aliases []*OuterColumnRef
-}
 
 // ParamRef passes through a bind-parameter placeholder. The executor
 // supplies values at execute time.
@@ -802,6 +804,11 @@ type CastExpr struct {
 func (e *CastExpr) Pos() int { return e.pos }
 func (*CastExpr) exprNode()  {}
 
+// NewCastExpr is a cast that the executor makes itself.
+func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastExpr {
+	return &CastExpr{pos: pos, Operand: operand, TargetType: targetType, Explicit: explicit}
+}
+
 // NewCastExprFromParser builds the resolved CastExpr for a parser-level cast
 // whose operand has already been lowered by a caller OUTSIDE this package —
 // today PL/pgSQL expression lowering in executor/plpgsql_runtime.go, which
@@ -830,8 +837,8 @@ type RowExpr struct {
 	Types []catalog.Type
 	// NotNullElem marks a whole-row reference to a relation (M0146-0047):
 	// 1 + the index of an element that reads one of the relation's NOT NULL
-	// columns, 0 when there is none. A NULL there can only come from an
-	// outer join's null extension, where PG's whole-row Var is NULL itself
+	// columns, 0 when there is none, -1 for a row that is never NULL. A NULL there can
+	// only come from an outer join's null extension, where PG's whole-row Var is NULL itself
 	// rather than a composite of NULL fields — `count(b)` over a LEFT
 	// JOIN's unmatched rows counts none of them. A real row whose fields are
 	// all NULL keeps its non-NULL composite, so the witness is a NOT NULL
@@ -844,6 +851,8 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// RowTypeName names that type (rowTypeName).
+	RowTypeName string
 }
 
 func (e *RowExpr) Pos() int { return e.pos }
@@ -884,6 +893,8 @@ type FuncCall struct {
 	Operator string
 	// Op is set when Operator was made by CREATE OPERATOR.
 	Op *OperatorCall
+	// Math is the overload of a mathematical function (resolveMathCall).
+	Math *MathFunction
 	// SQLName is the function's SQL name when Name is the resolved variant
 	// of an overloaded builtin (bit_length(bit) → bitlength): the column
 	// label and EXPLAIN print it, as PG prints proname. M0149-0001h1a1.
@@ -891,6 +902,19 @@ type FuncCall struct {
 	// ArgWidth is the resolved overload width for width-sensitive builtins
 	// such as to_hex; empty means default int4.
 	ArgWidth string
+	// RoutineOID is the function of the user that parse analysis chose; 0 for
+	// what the executor dispatches by name. ResultOID is its result type, and
+	// Types its types in this call if it is polymorphic.
+	RoutineOID uint32
+	ResultOID  uint32
+	Types      *RoutineTypes
+}
+
+// withArgs returns the same call of other arguments.
+func (x *FuncCall) withArgs(args []Expr) *FuncCall {
+	out := *x
+	out.Args = args
+	return &out
 }
 
 func (e *FuncCall) Pos() int { return e.pos }
@@ -1692,7 +1716,7 @@ type Join struct {
 	NullAware bool
 	// FromOuterReduction marks a JoinTypeAnti produced by the LEFT->ANTI
 	// outer-join reduction (reduce_outer_joins.go's S9.3 rule, transplanted
-	// to the plan by demotedForPlan) rather than by the unnest rewrite.
+	// to the plan by reduceOuterJoins) rather than by the unnest rewrite.
 	// R40/K69.
 	//
 	// It exists because the NLI cost gate's SEMI/ANTI arm
@@ -1736,26 +1760,10 @@ type Join struct {
 	// RelOptInfo.Rows has baserestrictinfo selectivity already applied (§3.23).
 	OuterRows float64
 	InnerRows float64
-	// SJInfo is an inert SpecialJoinInfo attached by unnestExistsExpr for
-	// JoinTypeSemi/JoinTypeAnti joins built from EXISTS/NOT EXISTS
-	// unnesting. M0142-0008a-2: nil for every other join constructor, and
-	// UNREAD by every existing consumer — it exists so a future DP-search
-	// participant (M0142-0008a-3) has a ready-built value rather than
-	// reconstructing it, not to change today's plan shape. See
-	// docs/design/0100-0149/m0142-0008a-1-semi-anti-sji-design.md §4.1.
+	// SJInfo is the placeholder SpecialJoinInfo of a SEMI or ANTI join that the
+	// outer-join reduction made (demotedAntiSJInfo); nil for other joins.
 	SJInfo *SpecialJoinInfo
-	// FlattenedRHS marks a Semi/Anti join whose Right side is a flattened
-	// sublink body — real scan leaves and body quals spliced in place of the
-	// opaque planned subtree (M0142-0008a-3i-route-a step 2). It is set by
-	// the unnest only when the retained parser body passes
-	// `sublinkBodyIsSimple` AND `decomposeFlatBodyTree` decomposes the plan
-	// cleanly; `extractSearchLeaves` then emits one leaf per body relation
-	// instead of the single opaque RHS leaf. False everywhere else — an
-	// unmarked Semi/Anti keeps its whole RHS as one synthetic leaf, the
-	// pre-step-2 shape. The flag changes nothing outside the seam walk:
-	// whether or not the search runs, the join executes the same rows.
-	FlattenedRHS bool
-	schema       Schema
+	schema Schema
 }
 
 func (n *Join) Pos() int { return n.pos }
@@ -1772,8 +1780,7 @@ func (n *Join) WithSchemaForTest(schema Schema) *Join {
 // M0125-0008: Semi / Anti joins emit the OUTER (Left) row only, so
 // their layout is by definition Left's *current* output. Every
 // construction site already sets `schema` to a copy of
-// `Left.Output()` (unnest.go, three sites) and predp.go refreshes it
-// after join-order search — but `rewriteMultiWayChain` runs later and
+// `Left.Output()` — but `rewriteMultiWayChain` runs later and
 // re-sorts the subtree below the pinned semi/anti spine IN PLACE,
 // which leaves that copy a stale *permutation* of the real layout.
 // A pass that re-resolved an ancestor's keys by name did so
@@ -2363,6 +2370,10 @@ type Project struct {
 	moved, leaderOnly bool
 	// rowCopy: the junk columns are a copy of the row (copyRows).
 	rowCopy bool
+	// OwnNulls marks the select list of a derived table that shows NULLs of an
+	// outer join inside it, or of the query around it. To a whole-row reference
+	// (RowExpr.NotNullElem) these are values, not a missing row.
+	OwnNulls bool
 }
 
 func (n *Project) Pos() int       { return n.pos }
@@ -2729,7 +2740,14 @@ type GenerateSeries struct {
 
 // UserSrfScan executes a user-defined SETOF SQL/plpgsql function in the FROM
 // clause and emits each returned value as one output row. M0097-0153.
+//
+// RecordColumns are the columns of a function that returns record, from the
+// column definition list. Such a function need not return a set; json_to_record
+// and the like have a routine without a body.
 type UserSrfScan struct {
+	RecordColumns []catalog.Column
+	RTID          int32 // as in GenerateSeries
+
 	pos     int
 	Routine *catalog.Routine
 	Args    []Expr
@@ -3182,15 +3200,17 @@ type Insert struct {
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
 
-	// ViewCheckQual/ViewCheckName are set when this INSERT's original target
+	// ViewCheckNames are the views whose conditions ViewCheckQual joins with AND,
+	// the last operand being that of the last one.
+	// ViewCheckQual/ViewCheckNames are set when this INSERT's original target
 	// was a `WITH CHECK OPTION` view that was rewritten onto Table (its
 	// auto-updatable base relation, see viewAutoUpdatableChain). The executor
 	// evaluates ViewCheckQual against each finalized row and raises 44000
 	// ("new row violates check option for view") when it isn't true — mirrors
 	// execMain.c's WCO_VIEW_CHECK. nil when the target wasn't a CHECK OPTION
 	// view. M0119-0004 slice-365 follow-up.
-	ViewCheckQual Expr
-	ViewCheckName string
+	ViewCheckQual  Expr
+	ViewCheckNames []string
 
 	// Foreign is set if Table is a foreign table (foreignmodify.go).
 	Foreign *ForeignTarget
@@ -3458,10 +3478,10 @@ type Update struct {
 	FromSchema Schema // combined schema of all FROM tables
 	FromPred   Expr   // WHERE predicate over combined row (nil = no filter)
 
-	// ViewCheckQual/ViewCheckName — see Insert.ViewCheckQual. Evaluated
+	// ViewCheckQual/ViewCheckNames — see Insert.ViewCheckQual. Evaluated
 	// against the post-SET row before it is written back.
-	ViewCheckQual Expr
-	ViewCheckName string
+	ViewCheckQual  Expr
+	ViewCheckNames []string
 
 	// Foreign is as in Insert. Set and the From fields are empty then.
 	Foreign *ForeignTarget
@@ -3548,17 +3568,24 @@ type Merge struct {
 	Target          *catalog.Table
 	Only            bool // MERGE INTO ONLY
 	Source          Node // USING clause scan
+	// A target that a view names: what its row has to meet to be one, and the
+	// view's check of a new row. TargetRows is set if Target is a view with
+	// INSTEAD OF triggers.
+	TargetQual, ViewCheckQual Expr
+	ViewCheckNames            []string
+	TargetRows                Node
 	On              Expr // join condition (source cols at offset len(Target.Columns))
 	Clauses         []*MergeWhenClause
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
+	OldNewAt        int    // as Insert.OldNewAt
 }
 
 // UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,
 // as statements on the target. Their expressions read the rows of target and
 // source together, as those of UPDATE ... FROM.
 func (n *Merge) UpdateAction(c *MergeWhenClause) *Update {
-	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet}
+	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet, ViewCheckQual: n.ViewCheckQual, ViewCheckNames: n.ViewCheckNames}
 }
 
 func (n *Merge) DeleteAction() *Delete {
@@ -3647,6 +3674,8 @@ func (n *Checkpoint) Output() Schema { return nil }
 type Call struct {
 	pos  int
 	Stmt *parser.CallStmt
+	// Func has a value for every parameter, in order.
+	Func *FuncCall
 }
 
 func (n *Call) Pos() int       { return n.pos }
@@ -3811,6 +3840,15 @@ type SetOp struct {
 	// this appendrel to the RTID expand_partitioned_rtentry gives it, for a
 	// nested Merge Append that names it (M0148-0001c3a8c).
 	subpartRTIDs map[uint32]int32
+	// partitioned is what this chain scans if that is a partitioned table.
+	partitioned *partitionedRel
+	// Prune is set on the top link if members can be left out at run time.
+	Prune *PartitionPrune
+	// SubplansRemoved is, in the plan that EXPLAIN shows, the number of members
+	// that pruning has removed from the links up to here. removed are the sides
+	// of this one.
+	SubplansRemoved int
+	removed         [2]bool
 	// SubpartitionMerge marks the Merge Append of a sub-partitioned member
 	// under its parent's ordered Append. Its RTID names the intermediate
 	// partition (apprelids), but its Sort Key deparses through its first

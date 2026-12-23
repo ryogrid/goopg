@@ -75,8 +75,8 @@ func findLeafPartition(ctx *Context, parent *catalog.Table, row Row) (*catalog.T
 		// A partition that is being detached is gone for snapshots taken after
 		// the detach began (design 0118-0059).
 		if i < 0 || d.Parts[i].DetachPendingEpoch != 0 && ctx.Snap.PartitionDetachEpoch >= d.Parts[i].DetachPendingEpoch {
-			return nil, &ExecError{Code: "23514", noPartition: true, Message: fmt.Sprintf("no partition of relation \"%s\" found for row", parent.Name),
-				Detail: partitionKeyDetail(ctx, parent, d.Key, ds)}
+			return nil, (&ExecError{Code: "23514", noPartition: true, Message: fmt.Sprintf("no partition of relation \"%s\" found for row", parent.Name),
+				Detail: partitionKeyDetail(ctx, parent, d.Key, ds)}).aboutTable(parent)
 		}
 		child := d.Parts[i]
 		if child.PartitionMethod == "" {
@@ -159,7 +159,7 @@ func checkPartitionConstraint(ctx *Context, tbl *catalog.Table, cols []catalog.C
 		if routed && cur.OID == root.OID {
 			return nil // findLeafPartition has checked it
 		}
-		parent, ok := im.LookupTableByOID(cur.PartitionParentOID)
+		parent, ok := im.LookupTableByOID(cur.PartitionParentOID, ctxSeqDBOid(ctx))
 		if !ok {
 			return nil
 		}
@@ -188,12 +188,12 @@ func checkPartitionConstraint(ctx *Context, tbl *catalog.Table, cols []catalog.C
 			return partitionError(err)
 		}
 		if !in {
-			name := tbl.Name
+			at := tbl
 			if routed {
-				name = cur.Name
+				at = cur
 			}
-			return &ExecError{Code: "23514", Message: fmt.Sprintf("new row for relation \"%s\" violates partition constraint", name),
-				Detail: formatRowForDetail(ctx, cols, row)}
+			return (&ExecError{Code: "23514", Message: fmt.Sprintf("new row for relation \"%s\" violates partition constraint", at.Name),
+				Detail: formatRowForDetail(ctx, cols, row)}).aboutTable(at)
 		}
 		cur = parent
 	}

@@ -32,7 +32,7 @@ func TestPartSchemeMatching(t *testing.T) {
 		return &catalog.Table{Name: name, PartitionParentOID: p.OID, PartitionBounds: []catalog.PartitionBound{{ChildName: name, InValues: vals, InValueLiterals: lits}}}
 	}
 	scheme := func(p *catalog.Table, leaves []*catalog.Table) *partScheme {
-		return newPartScheme(testPartitionDesc(t, p, leaves), p, leaves)
+		return newPartScheme(testPartitionDesc(t, p, leaves), p, leaves, leaves)
 	}
 	p1, p2, p3 := parent(1, "RANGE", "a"), parent(2, "RANGE", "b"), parent(3, "RANGE", "a")
 	s1 := scheme(p1, []*catalog.Table{rng(p1, "p1_1", "0", "250"), rng(p1, "p1_2", "250", "500")})

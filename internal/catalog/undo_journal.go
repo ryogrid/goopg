@@ -3,6 +3,7 @@ package catalog
 import (
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -104,7 +105,7 @@ func (l *catalogLock) note(c undoCapture) {
 // WithUndo returns a handle on the same catalog whose changes are handed to
 // record as undo functions.
 func (c *InMemory) WithUndo(record func(undo func())) *InMemory {
-	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}}
+	v := &InMemory{inMemoryState: c.inMemoryState, touched: &objectTracker{seen: map[any]bool{}}, tempOwner: c.tempOwner}
 	v.mu = catalogLock{rw: &c.rw, captures: c.captureRegistries, record: record, version: &c.inMemoryState.version}
 	return v
 }
@@ -119,7 +120,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.toastRenames),
 		captureObjects(&s.enumTypes), captureObjects(&s.domains), captureObjects(&s.rangeTypes),
 		captureValues(&s.compositeTypeNames), captureValues(&s.compositeTypeFields), captureObjects(&s.compositeTypes),
-		captureValues(&s.constraintViewDeps), captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
+		captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
 		captureObjects(&s.userAggregates),
 		captureList(&s.userCollations), captureList(&s.userConversions), captureList(&s.userLanguages),
 		captureList(&s.userTSDicts), captureList(&s.userTSConfigs),
@@ -129,7 +130,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.eventTriggerHeapTIDs), captureValues(&s.publicationHeapTIDs),
 		captureValues(&s.tsDictHeapTIDs), captureValues(&s.tsConfigHeapTIDs),
 		captureValues(&s.roles), captureObjects(&s.roleAttrs),
-		captureValues(&s.parameterACLOIDs), captureValues(&s.parameterACLNames),
+		captureValues(&s.parameterACLs), captureValues(&s.defaultACLs),
 		captureValues(&s.compatObjects), captureObjects(&s.fdws), captureObjects(&s.accessMethods),
 		captureObjects(&s.eventTriggers), s.foreignRowUndo(captureObjects(&s.foreignServers)), s.foreignRowUndo(captureObjects(&s.userMappings)),
 		captureObjects(&s.casts), captureObjects(&s.transforms),
@@ -167,9 +168,6 @@ var undoJournalExempt = map[string]string{
 	"attrACLs":           "SnapshotColumnACL",
 	"attrACLOrder":       "SnapshotColumnACL",
 	"attrACLGrantor":     "SnapshotColumnACL",
-	"defaultACLOIDs":     "SnapshotACLEntry",
-	"defaultACLKeys":     "SnapshotACLEntry",
-	"defaultACLGlobal":   "SnapshotACLEntry",
 	"tableACLChangeXID":  "transaction-status marks",
 	"aclWriterXID":       "transaction-status marks",
 	"tablePendingDropXID": "transaction-status marks",
@@ -584,7 +582,29 @@ func holdsReferences(t reflect.Type) bool {
 // captureRoutines captures the routine registry for a Routines handle with
 // undo.
 func (s *routineStore) captureRoutines() []undoCapture {
-	return []undoCapture{captureObjects(&s.byKey), captureValues(&s.byName), captureValues(&s.heapTIDs)}
+	caps := []undoCapture{captureObjects(&s.byKey), captureValues(&s.byName), captureValues(&s.heapTIDs)}
+	return []undoCapture{func() func() {
+		var undos []func()
+		for _, c := range caps {
+			if u := c(); u != nil {
+				undos = append(undos, u)
+			}
+		}
+		if undos == nil {
+			return nil
+		}
+		return runAll(append(undos, s.reindex))
+	}}
+}
+
+// reindex makes byOID and names from byKey.
+func (s *routineStore) reindex() {
+	clear(s.byOID)
+	clear(s.names)
+	for _, r := range s.byKey {
+		s.byOID[r.OID] = r
+		s.names[strings.ToLower(r.Name)]++
+	}
 }
 
 // withUndo returns the same registry handle with its changes handed to

@@ -20,8 +20,7 @@ import "strings"
 // as a leaf-local Filter. The conjunct is MOVED, not copied — each row is
 // still evaluated once, in its member, as in PG — so a fully pushed Filter
 // is left with a TRUE predicate, which EXPLAIN and the executor treat as
-// absent (R48). A conjunct that reads an outer reference or holds a sublink
-// stays on the Append, as does every conjunct when a member does not have
+// absent (R48). A conjunct with a correlated sublink stays on the Append, as does every conjunct when a member does not have
 // the expected shape.
 
 // pushAppendRelRestrictions applies the push throughout the plan, sublink
@@ -186,7 +185,7 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 	perMember := make([][]Expr, len(members))
 	var kept []Expr
 	for _, c := range conjuncts {
-		if !appendRelConjunctPushable(c, out) {
+		if !appendRelConjunctMovable(c, out) {
 			kept = append(kept, c)
 			continue
 		}
@@ -196,7 +195,12 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 			e := c
 			for _, p := range m.path {
 				var tok bool
-				if e, tok = substituteProjectTargets(e, p.Targets); !tok {
+				if e, tok = replaceMemberColumns(e, func(c *ColumnRef) (Expr, bool) {
+					if c.Index < 0 || c.Index >= len(p.Targets) {
+						return nil, false
+					}
+					return cloneExprRefs(p.Targets[c.Index], scopeVeto, exprRewriter{})
+				}); !tok {
 					ok = false
 					break
 				}
@@ -228,6 +232,70 @@ func pushFilterIntoMembers(f *Filter, out Schema, members []appendRelMember) {
 	} else {
 		f.Predicate = combineAnd(kept)
 	}
+}
+
+// appendRelConjunctMovable is appendRelConjunctPushable for the finished plan: a
+// member can also evaluate references to outer levels and an InitPlan.
+func appendRelConjunctMovable(c Expr, out Schema) bool {
+	movable := true
+	known := walkExprRefs(c, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+		switch x := n.(type) {
+		case *ColumnRef:
+			movable = movable && x.Index >= 0 && x.Index < len(out) && (x.Name == "" || strings.EqualFold(out[x.Index].Name, x.Name))
+		case *SubqueryExpr:
+			movable = movable && x.IsNonCorrelated && !planHasEscapingOuterRef(x.Plan, 1)
+			return false
+		case *CTIDExpr, *TableOidExpr, *MergeActionExpr, *MergeWholeRowRef, *MultiAssignSubqElem:
+			movable = false
+		default:
+			movable = movable && len(ExprSubplans(n)) == 0
+		}
+		return movable
+	}})
+	return known && movable
+}
+
+// replaceMemberColumns copies e with other expressions for its columns. What has no
+// columns is not copied, so that an InitPlan stays one.
+func replaceMemberColumns(e Expr, with func(*ColumnRef) (Expr, bool)) (Expr, bool) {
+	columns, sublink := false, false
+	if !walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+		_, isColumn := n.(*ColumnRef)
+		columns = columns || isColumn
+		sublink = sublink || len(ExprSubplans(n)) > 0
+		return true
+	}}) {
+		return nil, false
+	}
+	if !columns {
+		return e, true
+	}
+	switch x := e.(type) {
+	case *ColumnRef:
+		return with(x)
+	case *BinaryOp:
+		l, ok1 := replaceMemberColumns(x.Left, with)
+		r, ok2 := replaceMemberColumns(x.Right, with)
+		cp := *x
+		cp.Left, cp.Right = l, r
+		return &cp, ok1 && ok2
+	case *UnaryOp:
+		o, ok := replaceMemberColumns(x.Operand, with)
+		cp := *x
+		cp.Operand = o
+		return &cp, ok
+	}
+	fits := true
+	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
+		if c, ok := n.(*ColumnRef); ok {
+			if r, ok := with(c); ok {
+				return r
+			}
+			fits = false
+		}
+		return n
+	}})
+	return out, ok && fits && !sublink
 }
 
 // appendRelConjunctPushable: only same-scope column references into the

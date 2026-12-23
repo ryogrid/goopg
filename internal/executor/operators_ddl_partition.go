@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -223,6 +224,11 @@ func validatePartitionKey(s *parser.CreateTableStmt, cols []catalog.Column, ctx 
 				}
 				if err := validatePartKeyExpr(pb.KeyExprs[i], pos, i+1, ctx); err != nil {
 					return err
+				}
+				_, err := optimizer.ResolveExprOver(pb.KeyExprs[i], ctxPlanCatalog(ctx), "", []*catalog.Table{{Name: s.Name.Name, Columns: cols}}, []string{""})
+				if xe, ok := planErrorAsExec(err).(*ExecError); ok {
+					xe.Pos = 0 // transformPartitionSpec has no source text
+					return xe
 				}
 			}
 			continue

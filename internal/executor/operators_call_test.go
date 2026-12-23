@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -91,21 +93,11 @@ func TestExecCallProcedure(t *testing.T) {
 
 // TestExecCallProcedureNotFound pins SQLSTATE 42883 for missing procedure.
 func TestExecCallProcedureNotFound(t *testing.T) {
-	cat := catalog.NewInMemory()
-	plan := planOne(t, "CALL nonexistent()", cat)
-	op, err := Build(plan)
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	ctx := NewContext()
-	ctx.Catalog = cat
-	err = op.Open(ctx)
-	if err == nil {
-		op.Close()
-		t.Fatal("expected error from Open, got nil")
-	}
-	ee, ok := err.(*ExecError)
-	if !ok || ee.Code != "42883" {
-		t.Fatalf("got err=%v, want ExecError SQLSTATE 42883", err)
+	ctx, _, cleanup := newDDLFixture(t)
+	defer cleanup()
+	_, err := runQueryErr(t, ctx, "CALL nonexistent()")
+	var pe *optimizer.PlanError
+	if !errors.As(err, &pe) || pe.Code != "42883" || pe.Message != "procedure nonexistent() does not exist" {
+		t.Fatalf("got err=%v, want 42883", err)
 	}
 }

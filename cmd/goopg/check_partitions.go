@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -53,7 +55,7 @@ func runCheckPartitions(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%d partitioned tables have problems\n", c.bad)
 		return 1
 	case c.old > 0:
-		fmt.Fprintf(stdout, "no misplaced rows; %d tables are in the old form, --convert lets them be pruned\n", c.old)
+		fmt.Fprintf(stdout, "no misplaced rows; %d tables are in an old form, which --convert changes\n", c.old)
 	default:
 		fmt.Fprintln(stdout, "no problems found")
 	}
@@ -225,24 +227,45 @@ func (c *partitionChecker) checkDatabase() error {
 	return c.checkInheritance()
 }
 
+// catalogStates says what goopg_partition_state found in the catalogs, and what
+// was done about it.
+var catalogStates = map[string][2]string{
+	"renamed":    {"the catalog has old names for columns that were renamed in its parent", "wrote the names of renamed columns"},
+	"depend":     {"PostgreSQL would leave parts of it behind when it drops it", "noted for PostgreSQL what belongs to it"},
+	"primarykey": {"PostgreSQL does not know its primary key as a constraint", "noted its primary key as a constraint for PostgreSQL"},
+	"index":      {"PostgreSQL would not find all of its rows through an index", "built its indexes anew"},
+	"children":   {"PostgreSQL does not see the rows of its child tables", "noted for PostgreSQL that it has child tables"},
+}
+
+func (c *partitionChecker) reportStates(table string, states []string, done bool) {
+	for _, state := range states {
+		if text, ok := catalogStates[state]; !ok {
+			continue
+		} else if done {
+			c.report(table, "%s", text[1])
+		} else {
+			c.report(table, "%s; --convert corrects it", text[0])
+		}
+	}
+}
+
 // checkInheritance writes the column names of tables in plain inheritance trees,
 // see repairRenamedColumns.
 func (c *partitionChecker) checkInheritance() error {
-	renamed, err := c.query("SELECT oid, oid::regclass FROM pg_catalog.pg_class WHERE relkind IN ('r', 'f') AND NOT relispartition" +
+	tables, err := c.query("SELECT oid, oid::regclass, goopg_partition_state(oid) FROM pg_catalog.pg_class WHERE relkind IN ('r', 'f') AND NOT relispartition" +
 		" AND goopg_partition_state(oid) <> '' ORDER BY 2")
 	if err != nil {
 		return err
 	}
-	for _, t := range renamed {
-		if !c.convert {
-			c.report(t[1], "the catalog has old names for columns that were renamed in its parent; --convert corrects it")
+	for _, t := range tables {
+		if c.convert {
+			if err := c.exec("SELECT goopg_partition_convert(" + t[0] + ")"); err != nil {
+				return err
+			}
+		} else {
 			c.old++
-			continue
 		}
-		if err := c.exec("SELECT goopg_partition_convert(" + t[0] + ")"); err != nil {
-			return err
-		}
-		c.report(t[1], "wrote the names of renamed columns")
+		c.reportStates(t[1], strings.Split(t[2], "\n"), c.convert)
 	}
 	return nil
 }
@@ -271,6 +294,7 @@ func (t *partitionTree) check() (bool, error) {
 	}
 	ok, hash, foreign := true, false, ""
 	var write []string // tables whose catalog rows are to be written
+	states := map[string][]string{}
 	for _, r := range rows {
 		m := partitionMember{r[0], r[1]}
 		switch r[2] {
@@ -283,6 +307,9 @@ func (t *partitionTree) check() (bool, error) {
 			t.leaves = append(t.leaves, m)
 		}
 		for _, line := range strings.Split(r[3], "\n") {
+			if _, is := catalogStates[line]; is {
+				states[m.name] = append(states[m.name], line)
+			}
 			if problem, is := strings.CutPrefix(line, "problem: "); is {
 				t.report(m.name, "%s", problem)
 				ok = false
@@ -295,6 +322,12 @@ func (t *partitionTree) check() (bool, error) {
 			}
 		}
 	}
+	converted := false
+	defer func() {
+		for _, name := range slices.Sorted(maps.Keys(states)) {
+			t.reportStates(name, states[name], converted)
+		}
+	}()
 	if !ok {
 		return false, nil
 	}
@@ -329,6 +362,7 @@ func (t *partitionTree) check() (bool, error) {
 			return false, err
 		}
 	}
+	converted = true
 	t.done += ", converted"
 	return true, nil
 }
@@ -355,7 +389,7 @@ func (t *partitionTree) strayRows() (bool, error) {
 			return false, err
 		}
 		list := cols[0][0]
-		if err := t.exec(fmt.Sprintf("WITH stray AS (DELETE FROM ONLY %s RETURNING %s) INSERT INTO %s (%s) SELECT %s FROM stray",
+		if err := t.exec(fmt.Sprintf("WITH stray AS (DELETE FROM ONLY %s RETURNING %s) INSERT INTO %s (%s) OVERRIDING SYSTEM VALUE SELECT %s FROM stray",
 			p.name, list, t.name, list, list)); err != nil {
 			return false, err
 		}

@@ -280,7 +280,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		for _, tgtIdx := range o.plan.ColumnIndex {
 			upsertMissing[tgtIdx] = false
 		}
-		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
+		if err := fillMissingDefaults(o.ctx, o.plan.Table, inserted, upsertMissing); err != nil {
 			return nil, err
 		}
 		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, parentCols, inserted, upsertMissing); err != nil {
@@ -289,7 +289,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
 		// insertOp.Next).
-		if err := coerceRowForConstraintChecks(parentCols, inserted, func(i int) bool { return !upsertMissing[i] }, o.ctx, o.plan.Pos()); err != nil {
+		if err := coerceAssigned(parentCols, inserted, func(i int) bool { return !upsertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
+			return assignedBy(o.plan, o.child, i)
+		}); err != nil {
 			return nil, err
 		}
 		if err := applyDefaultNumericTypmods(parentCols, inserted, upsertMissing, o.ctx, o.plan.Pos()); err != nil {
@@ -321,7 +323,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				if !o.route.opts.DoNothing {
 					return nil, refuseForeignTarget(o.ctx, optimizer.ForeignInsertRefused, leaf)
 				}
-				if err := o.route.insert(leaf, inserted, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0,
+				if err := o.route.insert(leaf, inserted, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0,
 					func(row Row, tid storage.ItemPointer, has bool) error {
 						o.retTID, o.hasRetTID = tid, has
 						return o.appendUpsertRetRow(nil, row)
@@ -340,8 +342,8 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				return nil, ferr
 			}
 			if leaf == nil {
-				return nil, &ExecError{Code: "23514", Pos: o.plan.Pos(),
-					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}
+				return nil, (&ExecError{Code: "23514", Pos: o.plan.Pos(),
+					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}).aboutTable(o.plan.Table)
 			}
 			rel = o.ctx.Catalog.RelFileNode(leaf)
 			cols = leaf.Columns

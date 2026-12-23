@@ -241,42 +241,28 @@ func anonymousRecordFieldOrdinal(field string) (int, bool) {
 // outParamRecordFields lists the fields of a user function call's record
 // result when the function has several output parameters: its OUT and INOUT
 // parameters in declaration order, as get_expr_result_type builds the
-// row type from proallargtypes / proargnames (funcapi.c). The candidate is
-// the overload whose input arity matches the call (M0146-0165).
+// row type from proallargtypes / proargnames (funcapi.c). M0146-0165.
 func outParamRecordFields(cat catalog.Catalog, arg Expr) ([]compositeField, bool) {
 	fc, ok := arg.(*FuncCall)
 	if !ok || cat == nil {
 		return nil, false
 	}
-	rs := cat.Routines()
-	if rs == nil {
+	r := fc.Routine(cat)
+	if r == nil {
 		return nil, false
 	}
-	name := parser.ObjectName{Name: fc.Name}
-	if dot := strings.LastIndexByte(fc.Name, '.'); dot > 0 {
-		name = parser.ObjectName{Schema: fc.Name[:dot], Name: fc.Name[dot+1:]}
-	}
-	for _, r := range rs.LookupByName(name) {
-		var fields []compositeField
-		for i, t := range r.ArgTypes {
-			mode := "i"
-			if i < len(r.ArgModes) && r.ArgModes[i] != "" {
-				mode = r.ArgModes[i]
-			}
-			if mode != "o" && mode != "b" {
-				continue
-			}
-			fname := ""
-			if i < len(r.ArgNames) {
-				fname = strings.ToLower(r.ArgNames[i])
-			}
-			fields = append(fields, compositeField{name: fname, typ: t})
+	var fields []compositeField
+	for i, t := range r.ArgTypes {
+		if i >= len(r.ArgModes) || r.ArgModes[i] != "o" && r.ArgModes[i] != "b" {
+			continue
 		}
-		if r.NumInputArgs() == len(fc.Args) && len(fields) > 1 {
-			return fields, true
+		fname := ""
+		if i < len(r.ArgNames) {
+			fname = strings.ToLower(r.ArgNames[i])
 		}
+		fields = append(fields, compositeField{name: fname, typ: t})
 	}
-	return nil, false
+	return fields, len(fields) > 1
 }
 
 type compositeField struct {
@@ -287,51 +273,14 @@ type compositeField struct {
 // compositeTypeFields lists typ's fields when it is a composite type: a
 // CREATE TYPE ... AS (...) type, or a table's row type.
 func compositeTypeFields(cat catalog.Catalog, typ catalog.Type) ([]compositeField, bool) {
-	if cat == nil || typ.IsArray || typ.Name == "" {
-		return nil, false
+	cols, ok := catalog.CompositeColumns(cat, typ)
+	out := make([]compositeField, len(cols))
+	for i, c := range cols {
+		out[i] = compositeField{name: strings.ToLower(c.Name), typ: c.Type}
 	}
-	name := strings.ToLower(typ.Name)
-	if fs := cat.LookupCompositeTypeFields(name); len(fs) > 0 {
-		out := make([]compositeField, len(fs))
-		for i, f := range fs {
-			out[i] = compositeField{name: strings.ToLower(f.Name), typ: compositeFieldType(f.ColType)}
-		}
-		return out, true
-	}
-	if tbl, ok := cat.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil && tbl.View == nil {
-		out := make([]compositeField, 0, len(tbl.Columns))
-		for _, c := range tbl.Columns {
-			out = append(out, compositeField{name: strings.ToLower(c.Name), typ: c.Type})
-		}
-		return out, true
-	}
-	return nil, false
+	return out, ok
 }
 
-// compositeFieldType converts a CompositeField.ColType string (parser tokens
-// joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
-// catalog type: the base name, single-spaced, plus the array flag.
-func compositeFieldType(colType string) catalog.Type {
-	s := strings.ToLower(strings.TrimSpace(colType))
-	isArray := false
-	if i := strings.IndexByte(s, '['); i >= 0 {
-		isArray = true
-		s = s[:i]
-	}
-	if i := strings.IndexByte(s, '('); i >= 0 {
-		s = s[:i]
-	}
-	// A schema-qualified field type ("public . tst_comp_basic_t", as the
-	// parser joins the tokens) names the type by its bare name for the
-	// lookups below — the sibling of the executor's
-	// compositeFieldBaseTypeName. Without it `((a).a).a` on a nested
-	// composite field was 42809 "… which is not a composite type"
-	// (subscription/t/002_types.pl, M0149-0046j).
-	if i := strings.LastIndexByte(s, '.'); i >= 0 {
-		s = s[i+1:]
-	}
-	return catalog.Type{Name: strings.Join(strings.Fields(s), " "), IsArray: isArray}
-}
 
 // typeNameWithArray spells t as a cast target name.
 func typeNameWithArray(t catalog.Type) string {

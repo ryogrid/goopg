@@ -283,9 +283,17 @@ func TestDDLAlterAggregateOwner(t *testing.T) {
 	}
 }
 
+// asTempSession gives ctx a session, as the server does: temporary relations
+// have a name space per session.
+func asTempSession(ctx *Context, id uint64) {
+	ctx.AdvisorySessionIdentity = viewTempSessionStub{id: id}
+	ctx.Catalog = ctx.Catalog.(*catalog.InMemory).ForSession(sessionTempOwner(ctx))
+}
+
 func TestDDLCreateTempTableShadowsPermanentTable(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
+	asTempSession(ctx, 42)
 
 	if err := runDDL(t, ctx, "CREATE TABLE shadow_t (v varchar(4))"); err != nil {
 		t.Fatal(err)
@@ -315,32 +323,28 @@ func TestDDLCreateTempTableShadowsPermanentTable(t *testing.T) {
 	}
 }
 
-// TestDDLFailedTempShadowCreateRestoresPermanentTable pins M0134-0018b: a
-// CREATE TEMP TABLE that shadows-and-drops a same-named permanent table but
-// then fails (self-shadowing CTAS — the SELECT can no longer resolve the
-// permanent source it just dropped) must not strand the permanent table.
-// Before the fix, execCreateTable dropped the permanent relation up front and
-// only restored it from the DROP TABLE path, which is unreachable once the
-// temp relation was never created — the permanent relation vanished from the
-// live catalog for the rest of the process. docs/design/m0134-0018-temp-shadow-drop-rollback.md.
-func TestDDLFailedTempShadowCreateRestoresPermanentTable(t *testing.T) {
+// A temporary table made from the permanent one of its name reads that one, and
+// neither CREATE nor a failing CREATE touches it (M0134-0018b).
+func TestDDLTempTableFromPermanentOfSameName(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
-
-	if err := runDDL(t, ctx, "CREATE TABLE zz (i int)"); err != nil {
+	asTempSession(ctx, 42)
+	for _, sql := range []string{"CREATE TABLE zz (i int)", "INSERT INTO zz (i) VALUES (1), (2)"} {
+		if err := runDDL(t, ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runDDL(t, ctx, "CREATE TEMP TABLE zz AS SELECT 1/0 AS i FROM public.zz"); err == nil {
+		t.Fatal("division by zero expected")
+	}
+	if rows := runQuery(t, ctx, "SELECT i FROM zz"); len(rows) != 2 {
+		t.Fatalf("after the failed CREATE zz has %d rows, want the 2 of the permanent table", len(rows))
+	}
+	if err := runDDL(t, ctx, "CREATE TEMP TABLE zz AS SELECT i FROM public.zz WHERE i = 1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := runDDL(t, ctx, "INSERT INTO zz (i) VALUES (1), (2)"); err != nil {
-		t.Fatal(err)
-	}
-
-	err := runDDL(t, ctx, "CREATE TEMP TABLE zz AS SELECT * FROM public.zz")
-	if err == nil {
-		t.Fatal("self-shadowing CTAS should error (source relation was shadow-dropped)")
-	}
-
-	if _, ok := ctx.Catalog.LookupTable(parser.ObjectName{Name: "zz"}); !ok {
-		t.Fatalf("permanent table zz was lost after the failing CREATE TEMP TABLE errored: %v", err)
+	if n, p := len(runQuery(t, ctx, "SELECT i FROM zz")), len(runQuery(t, ctx, "SELECT i FROM public.zz")); n != 1 || p != 2 {
+		t.Fatalf("zz has %d rows and public.zz %d, want 1 and 2", n, p)
 	}
 }
 
@@ -680,6 +684,7 @@ func newDDLFixture(t *testing.T) (*Context, catalog.Catalog, func()) {
 	ctx.TxnMgr = mgrMVCC
 	ctx.Tx = tx
 	ctx.Snap = snap
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
 	cleanup := func() {
 		_ = mgrMVCC.Rollback(tx)
 		_ = pool.Close()

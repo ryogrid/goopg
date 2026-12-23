@@ -93,7 +93,8 @@ func TestNewWorkerContextSharesAndSeparates(t *testing.T) {
 	leader.ParamSet = []bool{true, true}
 	leader.ParamDirty = []bool{false, false}
 	leader.OuterRows = []Row{{NewIntDatum(42)}}
-	leader.GetSetting = func(string) (string, bool) { return "", false }
+	datestyle := "German"
+	leader.GetSetting = func(name string) (string, bool) { return datestyle, name == "datestyle" }
 
 	arena := mmgr.Acquire(nil, mmgr.KindStmt)
 	defer arena.Release()
@@ -136,7 +137,15 @@ func TestNewWorkerContextSharesAndSeparates(t *testing.T) {
 
 	// Connection callbacks must be nil so a worker that reaches one panics at
 	// the call site instead of mutating session state off-goroutine.
-	if w.GetSetting != nil || w.SetSetting != nil || w.CancelBackend != nil ||
+	// The settings are a copy.
+	datestyle = "ISO"
+	if v, ok := w.GetSetting("DateStyle"); !ok || v != "German" {
+		t.Errorf("worker has datestyle %q, %v", v, ok)
+	}
+	if _, ok := w.GetSetting("wal_level"); ok {
+		t.Error("a setting outside of the copy must be unknown")
+	}
+	if w.SetSetting != nil || w.CancelBackend != nil ||
 		w.QueueNotify != nil || w.PgClassRows != nil {
 		t.Error("connection callbacks must be nil in a worker context")
 	}

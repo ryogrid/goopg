@@ -99,6 +99,9 @@ type ForeignScan struct {
 
 	// need is what the query reads from its FROM list; nil means every column.
 	need *foreignNeed
+	// needKey is the relationKey its columns have in need. The relation can get
+	// another number later, when its query is pulled up.
+	needKey string
 	// target marks the table that an UPDATE or DELETE changes. Its row mark is
 	// for the server and does not make it return whole rows.
 	target bool
@@ -210,13 +213,14 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		return func() {}
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
+	restoreUsage := ignoreSchemaUsage(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
 		st.viewOwner, st.viewOwnerSet = "", false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
-	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier }
+	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier; restoreUsage() }
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a

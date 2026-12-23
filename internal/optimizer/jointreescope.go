@@ -97,6 +97,14 @@ func (t *jtScopeTable) addLeaf(n Node, synthetic bool) {
 	t.leaves = append(t.leaves, jtScopeLeaf{node: n, synthetic: synthetic})
 }
 
+func (t *jtScopeTable) replaceLeaf(from, to Node) {
+	for i := range t.leaves {
+		if t.leaves[i].node == from {
+			t.leaves[i].node = to
+		}
+	}
+}
+
 // jtScopeAddJoin records one built join node and appends its right subtree's
 // leaf. Mirrors the walk's dispatch on `jn.Type`:
 //
@@ -110,25 +118,31 @@ func (t *jtScopeTable) addLeaf(n Node, synthetic bool) {
 //   - anything else (FULL): the whole accumulated chain folds into one
 //     opaque leaf — the walk treats the node as a leaf and everything
 //     inside it disappears from the flat problem.
-func (t *jtScopeTable) addJoin(jn *Join) {
+//
+// right is the table of a right side that is a join itself, else nil.
+func (t *jtScopeTable) addJoin(jn *Join, right *jtScopeTable) {
+	loLeft, loRight := 0, len(t.leaves)
 	switch jn.Type {
 	case JoinTypeInner, JoinTypeCross, JoinTypeLeft, JoinTypeRight:
-		t.addLeaf(jn.Right, false)
-		loRight := len(t.leaves) - 1
+		if right != nil {
+			t.appendTable(right)
+		} else {
+			t.addLeaf(jn.Right, false)
+		}
 		if jn.Type == JoinTypeCross && jn.Predicate != nil {
 			t.poisoned = true
 			return
 		}
 		if jn.Type == JoinTypeLeft || jn.Type == JoinTypeRight {
-			t.links = append(t.links, jtScopeLink{kind: jtLinkOuter, loLeft: 0, loRight: loRight, hiRight: len(t.leaves), jn: jn})
+			t.links = append(t.links, jtScopeLink{kind: jtLinkOuter, loLeft: loLeft, loRight: loRight, hiRight: len(t.leaves), jn: jn})
 			return
 		}
 		if jn.Predicate != nil {
-			t.links = append(t.links, jtScopeLink{kind: jtLinkInner, loLeft: 0, loRight: loRight, hiRight: len(t.leaves), jn: jn})
+			t.links = append(t.links, jtScopeLink{kind: jtLinkInner, loLeft: loLeft, loRight: loRight, hiRight: len(t.leaves), jn: jn})
 		}
 	case JoinTypeSemi, JoinTypeAnti:
 		t.addLeaf(jn.Right, true)
-		t.links = append(t.links, jtScopeLink{kind: jtLinkSemiAnti, loLeft: 0, loRight: len(t.leaves) - 1, hiRight: len(t.leaves), jn: jn})
+		t.links = append(t.links, jtScopeLink{kind: jtLinkSemiAnti, loLeft: loLeft, loRight: loRight, hiRight: len(t.leaves), jn: jn})
 	default:
 		// Fold: the whole node is one opaque leaf (the walk's
 		// "not an admitted join type" arm) — every leaf and link

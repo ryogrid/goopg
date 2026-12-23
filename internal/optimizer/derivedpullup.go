@@ -71,6 +71,9 @@ type pulledDerivedRel struct {
 	// inner are the pulled-up tables of body's own FROM list. Their names are
 	// not visible to the parent; their columns are its leaves' all the same.
 	inner []*pulledDerivedRel
+	// scope is what names in body refer to; left, for a LATERAL one, the items
+	// before it.
+	scope, left *resolveContext
 }
 
 // derivedPullupCandidate records one derived item chosen for pull-up while
@@ -735,7 +738,10 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 				bodyCtx.pulledDerived = append(bodyCtx.pulledDerived, relOf[child])
 			}
 		}
-		rel := &pulledDerivedRel{alias: c.alias, firstBinding: c.bindLo, body: c.body, inner: bodyCtx.pulledDerived}
+		rel := &pulledDerivedRel{alias: c.alias, firstBinding: c.bindLo, body: c.body, inner: bodyCtx.pulledDerived, scope: bodyCtx}
+		if c.lateral {
+			rel.left = bodyCtx.parent
+		}
 		seen := map[string]bool{}
 		for ti, t := range c.body.Targets {
 			e, err := resolveExpr(t.Expr, bodyCtx)
@@ -907,7 +913,9 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 		elems[i] = pulledDerivedRef(e, pos, level)
 		types[i] = exprType(e)
 	}
-	return &RowExpr{pos: pos, Elems: elems, Types: types}
+	// No outer join is above a pulled-up table, so its row is never NULL, though
+	// an outer join inside it can make every field NULL.
+	return &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1}
 }
 
 // pulledDerivedTable is the derived table as a catalog-shaped relation, for

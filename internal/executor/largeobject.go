@@ -159,7 +159,7 @@ func evalLoCreate(fn string, args []Datum, ctx *Context) (Datum, error) {
 	}
 	// LargeObjectCreate stamps get_user_default_acl's result into lomacl.
 	owner := currentRoleOID(im, ctx)
-	aclText, err := loDefaultACLText(im, owner)
+	aclText, err := loDefaultACLText(ctx, im, owner)
 	if err != nil {
 		return Datum{}, err
 	}

@@ -1095,8 +1095,8 @@ func loadNotNullConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMe
 // loadNotNullConstraintsFromHeap's shape, but the constraint object here IS
 // the index (linked via conindid), not a separate Table-owned list — so this
 // loader mutates catalog.Index in place rather than assigning a Table field.
-// PRIMARY KEY needs no such row (indisprimary already survives via pg_index,
-// M0143-0003a), so every row this loader sees is contype='u'.
+// For a PRIMARY KEY, which goopg knows by indisprimary, it restores whether the
+// key is deferrable.
 func loadUniqueConstraintsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
 	if cat == nil {
 		return nil
@@ -1123,6 +1123,7 @@ func loadUniqueConstraintsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, 
 func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32) error {
 	type uniqueRow struct {
 		conindid             uint32
+		primary              bool
 		deferrable, deferred bool
 	}
 	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2606, Fork: storage.MainFork}
@@ -1134,14 +1135,16 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 			if derr := executor.DecodeRowIntoMctxPGTuple(decoded, cols, ht.Data, ht.Bitmap, natts, nil); derr != nil {
 				return nil, false, derr
 			}
-			// Only contype='u' rows with a real conindid — the field this
+			// Only contype='u' and 'p' rows with a real conindid — the field this
 			// loader exists to restore. writeUniqueConstraintRow always sets
 			// it; a zero would mean a malformed/foreign row.
-			if decoded[3].StringValue() != "u" || decoded[10].Int == 0 {
+			contype := decoded[3].StringValue()
+			if contype != "u" && contype != "p" || decoded[10].Int == 0 {
 				return nil, false, errSkipBuiltinRow
 			}
 			return uniqueRow{
 				conindid:   uint32(decoded[10].Int),
+				primary:    contype == "p",
 				deferrable: decoded[4].BoolValue(),
 				deferred:   decoded[5].BoolValue(),
 			}, false, nil
@@ -1162,7 +1165,7 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 				continue // index dropped since the row was written
 			}
 		}
-		idx.IsConstraint = true
+		idx.IsConstraint = idx.IsConstraint || !ur.primary
 		idx.Deferrable = ur.deferrable
 		idx.InitiallyDeferred = ur.deferred
 	}
@@ -1790,7 +1793,6 @@ func reloadDatabaseACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 	if err != nil {
 		return err
 	}
-	privs := map[byte]string{'C': "CREATE", 'T': "TEMPORARY", 'c': "CONNECT"}
 	for _, raw := range rows {
 		r := raw.(aclRow)
 		if !r.set {
@@ -1803,31 +1805,11 @@ func reloadDatabaseACLsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clo
 		if derr != nil {
 			return fmt.Errorf("pg_database datacl for oid %d: %w", r.oid, derr)
 		}
-		cat.DropTableACL(r.oid)
-		if len(entries) == 0 {
-			cat.MaterializeOwnerACL(r.oid, "postgres", []string{"CREATE", "TEMPORARY", "CONNECT"})
-			for _, privilege := range []string{"CREATE", "TEMPORARY", "CONNECT"} {
-				cat.RevokeTablePrivilege(r.oid, "postgres", privilege)
-			}
-			continue
+		acl := make([]catalog.ACLEntry, len(entries))
+		for i, e := range entries {
+			acl[i] = catalog.ACLEntry{Grantee: e.Grantee, Grantor: e.Grantor, Privileges: e.Privileges}
 		}
-		for _, entry := range entries {
-			grantee := entry.Grantee
-			if grantee == "" {
-				grantee = "PUBLIC"
-			}
-			for i := 0; i < len(entry.Privileges); i++ {
-				privilege, ok := privs[entry.Privileges[i]]
-				if !ok {
-					continue
-				}
-				withGrantOption := i+1 < len(entry.Privileges) && entry.Privileges[i+1] == '*'
-				if withGrantOption {
-					i++
-				}
-				cat.GrantTablePrivilegeAs(r.oid, grantee, privilege, withGrantOption, entry.Grantor)
-			}
-		}
+		cat.RestoreObjectACL(r.oid, catalog.ACLKindDatabase, cat.DatabaseOwnerName(r.oid), acl)
 	}
 	return nil
 }
@@ -4791,7 +4773,7 @@ func (r *Runtime) RefreshAllCatalogsAfterReplay() error {
 			return fmt.Errorf("database %q: %w", name, err)
 		}
 	}
-	return nil
+	return r.RefreshCatalogAfterReplay(0)
 }
 
 // RefreshCatalogAfterReplay is the running standby's relcache invalidation:
@@ -4812,7 +4794,10 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 	// A replayed pg_database change (shared, key 0) refreshes the database
 	// list: CREATE DATABASE / DROP DATABASE on the primary (M0149-0032f).
 	if dbOid == 0 {
-		return reloadDatabasesFromHeapMode(r.StorageMgr, cat, clog, true)
+		if err := reloadDatabasesFromHeapMode(r.StorageMgr, cat, clog, true); err != nil {
+			return err
+		}
+		return reloadParameterACLs(r.StorageMgr, cat, clog, true)
 	}
 	heapDB := storage.StorageDBOid(dbOid)
 	// Schemas first: a relation the primary created in a new schema

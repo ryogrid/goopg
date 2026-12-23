@@ -191,7 +191,7 @@ func storedIndexKeys(tree string, tbl *catalog.Table) ([]IndexExprKey, error) {
 func indexExprKeyOf(e parser.Expr, tbl *catalog.Table) IndexExprKey {
 	k := IndexExprKey{Expr: &e, Text: defaultExprToSQL(e)}
 	if tbl != nil {
-		if pe, err := optimizer.ResolveIndexPredicate(e, tbl); err == nil && pe != nil {
+		if pe, err := optimizer.ResolveIndexPredicate(nil, e, tbl); err == nil && pe != nil {
 			if rt, ok := optimizer.ExprResultType(pe); ok {
 				k.TypeName = rt.Name
 			}

@@ -199,7 +199,7 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 		return err
 	}
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	if err := ctx.Catalog.DropIndex(parser.ObjectName{Schema: idx.Schema, Name: idx.Name}, dbOid); err != nil {
+	if err := ctx.Catalog.DropIndex(idx.ExplicitName(), dbOid); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
@@ -229,9 +229,9 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 	for _, dbOid := range tableCatalogDBOids(ctx) {
 		deleteCatalogRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
 		stampIndexRowsForIndexOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
-		stampConstraintRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
+		stampConstraintRowsForIndex(ctx, dbOid, idx.OID, ctx.Tx.XID)
 	}
-	return nil
+	return dropRelationDepend(ctx, idx.OID)
 }
 
 // dropIndexConstraint is ALTER TABLE ... DROP CONSTRAINT for a constraint that

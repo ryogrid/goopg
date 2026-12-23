@@ -25,6 +25,7 @@ type dmlMember struct {
 	// colMap has the table's column for each column of the target; it is nil if
 	// they are the same.
 	colMap    []int
+	inView    []optimizer.Expr // for a MERGE into a view: what makes a row one of its
 	partition bool
 
 	// setRefs are the columns that SET reads, for updateSetRefCols.
@@ -95,12 +96,6 @@ func (m *dmlMember) detoasted(ctx *Context, row Row) (Row, error) {
 	return DetoastRow(ctx, m.rel, m.cols, row)
 }
 
-// paramText is the text of a parameter that is not NULL.
-func (c *Context) paramText(p *optimizer.ParamRef) (string, bool) {
-	d, err := evalExpr(p, nil, c)
-	return d.Format(), err == nil && !d.IsNull()
-}
-
 // dmlTables returns target and its members, without the partitions for which
 // cond, which may be nil, is never true (expand_partitioned_rtentry). partition
 // says which are partitions.
@@ -113,8 +108,12 @@ func dmlTables(ctx *Context, target *catalog.Table, only bool, cond optimizer.Ex
 	db := catalog.NamespaceDBOid(target.DBOid)
 	if target.PartitionMethod != "" {
 		partition = map[uint32]bool{}
+		if !partitionPruningOn(ctx) {
+			cond = nil
+		}
+		left := optimizer.PruneTargets(im, ctx, target, cond)
 		for _, leaf := range collectDMLPartitionLeaves(im, target.OID, ctx.Snap.PartitionDetachEpoch, db) {
-			if !optimizer.PartitionExcluded(im, target, leaf, cond, ctx.paramText) {
+			if left(leaf) {
 				partition[leaf.OID] = true
 				tables = append(tables, leaf)
 			}
@@ -570,7 +569,7 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row) (Row, error) {
 			}
 		}
 	}
-	if err := coerceRowForConstraintChecks(cols, row, isSet, ctx, o.plan.Pos()); err != nil {
+	if err := coerceAssigned(cols, row, isSet, ctx, o.plan.Pos(), func(i int) optimizer.Expr { return set[i] }); err != nil {
 		return nil, err
 	}
 	if m.colMap != nil {
@@ -751,13 +750,13 @@ func (o *updateOp) updated(m *dmlMember, old, stored storage.ItemPointer, oldRow
 // in the target's column order; tbl has the new one.
 func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, oldRow, newRow, from Row) error {
 	if o.plan.ViewCheckQual != nil {
-		if err := checkViewCheckOption(o.ctx, o.check.of([]optimizer.Expr{o.plan.ViewCheckQual}, o.plan.Table, tbl)[0], o.plan.ViewCheckName, newRow); err != nil {
+		if err := checkViewCheckOption(o.ctx, o.check.of([]optimizer.Expr{o.plan.ViewCheckQual}, o.plan.Table, tbl)[0], o.plan.ViewCheckNames, newRow); err != nil {
 			return withFailingRow(o.ctx, err, o.plan.Table.Columns, newRow)
 		}
 	}
 	o.rowsAffected++
 	if o.merge != nil {
-		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, o.merge.src)
+		return o.merge.op.collectReturningRow(optimizer.MergeActionUpdate, tbl, oldRow, newRow, from, old, stored)
 	}
 	o.retFrom, o.retOldTID = tbl, old
 	o.retTID, o.hasRetTID = stored, true
@@ -777,6 +776,10 @@ func (o *updateOp) prepare() {
 func (o *updateOp) updateLocal() error {
 	ctx := o.ctx
 	defer ctx.ownCommand()()
+	if o.plan.Table.View != nil {
+		o.fks = nil
+		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.FromScans, o.plan.FromPred, o.updateViewRow)
+	}
 	if err := o.begin(ctx, o.plan); err != nil {
 		return err
 	}
@@ -883,7 +886,7 @@ func (o *deleteOp) deleteRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		return false, err
 	}
 	if o.merge != nil {
-		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, m.toTarget(full), nil, o.merge.src)
+		return true, o.merge.op.collectReturningRow(optimizer.MergeActionDelete, m.tbl, m.toTarget(full), nil, from, t.ptr, t.ptr)
 	}
 	o.retTID, o.hasRetTID, o.retFrom = t.ptr, true, m.tbl
 	return true, o.appendDeleteRetRowWithUsing(m.toTarget(full), from)
@@ -900,6 +903,9 @@ func (o *deleteOp) condition() optimizer.Expr {
 func (o *deleteOp) deleteLocal() error {
 	ctx := o.ctx
 	defer ctx.ownCommand()()
+	if o.plan.Table.View != nil {
+		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
+	}
 	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignDeleteRefused)
 	if err != nil {
 		return err

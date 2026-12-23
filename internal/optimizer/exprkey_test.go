@@ -191,6 +191,7 @@ var keyInsensitiveFields = map[string]string{
 	// error-position caret. Same exclusion as the unexported `pos` field: two
 	// aggregate calls differing only in offset must key equal.
 	"parser.FuncCall.WithinGroupPos": "source offset, error-position only (M0134-0001 P3b)",
+	"parser.FuncCall.VariadicArray":  "Args and Variadic hold its elements",
 }
 
 func TestExprTypeRegistryIsExhaustive(t *testing.T) {

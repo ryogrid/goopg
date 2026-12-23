@@ -1,0 +1,96 @@
+package optimizer
+
+import (
+	"errors"
+	"slices"
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
+)
+
+// MathFunction is an overload of a mathematical function: the name in pg_proc and
+// the types.
+type MathFunction struct {
+	Name   string
+	Args   []string
+	Result string
+}
+
+// mathFunctionNames are the functions that the executor runs by their overload.
+var mathFunctionNames = func() map[string]bool {
+	m := map[string]bool{}
+	for _, n := range strings.Fields(`abs ceil ceiling floor sign sqrt exp ln log log10 round trunc power pow
+		gcd lcm mod div scale min_scale trim_scale factorial cbrt degrees radians sin cos tan cot asin acos atan
+		sind cosd tand cotd asind acosd atand sinh cosh tanh asinh acosh atanh erf erfc gamma lgamma atan2 atan2d pi width_bucket`) {
+		m[n] = true
+	}
+	return m
+}()
+
+// IsMathFunctionName tells whether resolveMathCall chooses the overload of name.
+func IsMathFunctionName(name string) bool {
+	return mathFunctionNames[strings.TrimPrefix(strings.ToLower(name), "pg_catalog.")]
+}
+
+// resolveMathCall casts the arguments of a mathematical function to the types of
+// the overload that they select, which FuncCall.Math tells the executor. A call
+// with an argument whose type goopg does not know is left alone.
+func resolveMathCall(fc *FuncCall, called parser.ObjectName, cat catalog.Catalog) (err error) {
+	if !mathFunctionNames[called.Name] || called.Schema != "" && called.Schema != "pg_catalog" ||
+		fc.ReturnType != "" || fc.Op != nil || fc.Star || fc.Variadic {
+		return nil
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			if _, ok := p.(parsefunc.Unresolved); !ok {
+				panic(p)
+			}
+			err = nil
+		}
+	}()
+	c := parsefunc.NewCatalog(cat)
+	t := argTyper{c}
+	given := t.args(fc.Args)
+	fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: called.Schema, Name: called.Name}, given)
+	if err != nil {
+		var e *parsefunc.Error
+		if errors.As(err, &e) && e.Code != "42883" && e.Code != "42725" {
+			return nil
+		}
+		return analysisError(fc.Pos(), err)
+	}
+	numbers := []uint32{parsefunc.Int2OID, parsefunc.Int4OID, parsefunc.Int8OID, parsefunc.NumericOID, parsefunc.Float4OID, parsefunc.Float8OID}
+	if fn.ProcInfo == nil || fn.OID >= parsefunc.FirstGenbkiObjectID || slices.ContainsFunc(fn.Declared, func(o uint32) bool { return !slices.Contains(numbers, o) }) {
+		return nil // trunc(macaddr), width_bucket(anycompatible, anycompatiblearray)
+	}
+	fc.Args = slices.Clone(fc.Args)
+	o := &MathFunction{Name: called.Name, Args: make([]string, len(fc.Args)), Result: c.GoopgTypeName(fn.Result)}
+	for i, a := range fc.Args {
+		o.Args[i] = c.GoopgTypeName(fn.Declared[i])
+		fc.Args[i] = coerceArgument(c, a, given[i].Type, fn.Declared[i])
+		if t := paramTyper(cat); t != nil {
+			deduceNode(t, fc.Args[i])
+		}
+	}
+	fc.Math = o
+	return nil
+}
+
+// mathCastOps is what qualEvalOps counts for the casts of resolveMathCall.
+func mathCastOps(exprs []Expr) (ops float64) {
+	for _, e := range exprs {
+		walkExprRefs(e, scopeSignal, exprVisitor{Visit: func(x Expr) bool {
+			if fc, ok := x.(*FuncCall); ok && fc.Math != nil {
+				for _, a := range fc.Args {
+					if cast, ok := a.(*CastExpr); ok {
+						ops += numericFamilyCastOps(cast)
+					}
+				}
+			}
+			return true
+		}})
+	}
+	return ops
+}

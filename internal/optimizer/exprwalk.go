@@ -124,8 +124,14 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 	// it reads as a row-valued node and has been mistaken for a
 	// container: the composite it yields is materialised by the
 	// executor from ctx, not from child expressions.
+	case *ReturningExpr:
+		return []exprSlot{{kind: slotSameScope, expr: &x.Arg}}, true
 	case *MergeWholeRowRef:
-		return nil, true
+		var slots []exprSlot
+		for i := range x.Computed {
+			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Computed[i]})
+		}
+		return slots, true
 
 	// ---- single same-scope operand ---------------------------------
 	case *ExtractExpr:
@@ -632,6 +638,8 @@ func exprSelfKey(e Expr) (string, bool) {
 		return "ctid", true
 	case *MergeActionExpr:
 		return "mergeaction", true
+	case *ReturningExpr:
+		return fmt.Sprintf("returning:%t", x.IsOld), true
 	case *MergeWholeRowRef:
 		return fmt.Sprintf("mergerow:%t", x.IsOld), true
 
@@ -672,7 +680,7 @@ func exprSelfKey(e Expr) (string, bool) {
 		if x.Op != nil {
 			return fmt.Sprintf("op:%d/%s", x.Op.OID, x.Op.Quantifier), true
 		}
-		return fmt.Sprintf("fn:%s/%t/%t", strings.ToLower(x.Name), x.Star, x.Variadic), true
+		return fmt.Sprintf("fn:%s/%t/%t/%d", strings.ToLower(x.Name), x.Star, x.Variadic, x.RoutineOID), true
 	case *RowExpr:
 		return "row", true
 	case *CaseExpr:
@@ -758,8 +766,12 @@ func shallowCloneExpr(e Expr) (Expr, bool) {
 	case *MergeActionExpr:
 		c := *x
 		return &c, true
+	case *ReturningExpr:
+		c := *x
+		return &c, true
 	case *MergeWholeRowRef:
 		c := *x
+		c.Computed = append([]Expr(nil), x.Computed...)
 		return &c, true
 	case *ExtractExpr:
 		c := *x

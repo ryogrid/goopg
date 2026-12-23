@@ -179,7 +179,7 @@ func TestAnalyzeWindowFunctionUnsupportedRejected(t *testing.T) {
 	// case is now a genuine non-aggregate, non-window scalar function.
 	expectAnalyzeCode(t, cat,
 		"SELECT abs(aid) OVER () FROM pgbench_accounts",
-		"0A000")
+		"42809")
 }
 
 // TestAnalyzeSRFInLimitOffsetRejected pins M0134-0180 (tsrf.sql): PG rejects
@@ -381,7 +381,7 @@ func TestAnalyzeWindowFunctionPlacementRejected(t *testing.T) {
 	cat := analyzerCatalog(t)
 	expectAnalyzeCode(t, cat,
 		"SELECT aid FROM pgbench_accounts WHERE row_number() OVER () > 0",
-		"0A000")
+		"42P20")
 	expectAnalyzeCode(t, cat,
 		"SELECT aid FROM pgbench_accounts GROUP BY row_number() OVER ()",
 		"0A000")

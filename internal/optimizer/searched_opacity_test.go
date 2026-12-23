@@ -115,10 +115,10 @@ func TestScanHuntStopsAtSearchedSubtree(t *testing.T) {
 	other := ijSeqScan("b", "y")
 	f, _ := ijFilterOverInnerJoin(searched, other, JoinTypeInner, ijEq(0, "x", 7))
 
-	if hit, _, ok := findUniqueSeqScanByColumn(f.Child, "x", f); ok || hit != nil {
+	if hit, _, ok := findSeqScanOfColumn(f.Child, &ColumnRef{Index: 0, Name: "x"}, f); ok || hit != nil {
 		t.Fatal("scan hunt found the searched subtree's scan")
 	}
-	if hit, _, ok := findUniqueSeqScanByColumn(f.Child, "y", f); !ok || hit == nil {
+	if hit, _, ok := findSeqScanOfColumn(f.Child, &ColumnRef{Index: 1, Name: "y"}, f); !ok || hit == nil {
 		t.Fatal("scan hunt lost the unsearched side's scan — over-blocking")
 	}
 }

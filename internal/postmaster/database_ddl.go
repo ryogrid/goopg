@@ -817,8 +817,7 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 // (mirrors dbcommands.c createdb()'s get_db_info ERRCODE_UNDEFINED_DATABASE
 // check). Beyond that, three shapes are distinguished:
 //
-//   - templateName resolves to catalog.DefaultDBOid ("postgres",
-//     see the dual-mirror note below), or genuinely has zero user content:
+//   - the template has no user content:
 //     returns (0, nil, nil, nil, nil) — "nothing to copy", the caller
 //     proceeds exactly like a plain CREATE DATABASE (unchanged pre-existing
 //     behavior, relied on by TestTryHandleDatabaseDDLCreateEmptyTemplateSucceeds).
@@ -842,23 +841,8 @@ func (s *Server) resolveActingRoleOID(actingRole string) uint32 {
 //     radius bounded, without also having to invent index-file cloning or
 //     typed-table cloning in the same pass.
 //
-// The emptiness/kind checks are skipped entirely when templateName resolves
-// to catalog.DefaultDBOid: "template1" and "postgres" both alias that one
-// shared oid in goopg's current architecture (the pre-existing postgres/
-// DefaultDBOid dual-mirror, design 0122-0018-per-database-catalog-
-// namespace.md) — a legacy namespace that predates per-database storage
-// isolation and that every fixture and pre-4c code path still writes real
-// user tables into. There is no way to tell "template1's own content" apart
-// from "postgres's own content" at that shared oid, so any check there would
-// misfire on every server that has ever created a table (the overwhelmingly
-// common case) — skip it and keep the exact pre-existing behavior (silently
-// produce an empty new database) there, same as before this loop. Only a
-// template that resolves to its OWN distinct, CreateDatabase-allocated dbOid
-// (any other registered database, or template0's fixed, never-aliased oid 4)
-// gets the new checks, since only there are they reliable/meaningful
-// questions. A catalog that doesn't expose databaseTemplateRegistry (some
-// test/embedded paths) skips every check, matching every other soft-typed-
-// interface fallback in this file.
+// A catalog that doesn't expose databaseTemplateRegistry (some test/embedded
+// paths) skips every check.
 func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint32, tables []*catalog.Table, sequences []executor.SeqInfo, views []*catalog.Table, matViews []*catalog.Table, err error) {
 	tmpl, ok := s.cfg.Catalog.(databaseTemplateRegistry)
 	if !ok {
@@ -879,9 +863,6 @@ func (s *Server) resolveCreateDatabaseTemplate(templateName string) (srcOid uint
 			msg:  fmt.Sprintf("cannot use invalid database \"%s\" as template", templateName),
 			hint: "Use DROP DATABASE to drop invalid databases.",
 		}
-	}
-	if oid == catalog.DefaultDBOid {
-		return 0, nil, nil, nil, nil, nil
 	}
 	// Indexes on plain user tables are copied with their tables
 	// (copyTemplateTables, M0149-0029a). An index on anything else — a
@@ -1237,6 +1218,10 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for table %q: %w", srcTbl.Name, err)
 		}
+		if err := s.copyTemplateToast(oldRel, newRel); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("copying the TOAST data of table %q: %w", srcTbl.Name, err)
+		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("syncing catalog heap for table %q: %w", srcTbl.Name, err)
@@ -1282,16 +1267,7 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.Temp
 	t.NamedChecks = append([]catalog.NamedCheckConstraint(nil), src.NamedChecks...)
 	t.NotNullConstraints = append([]catalog.NamedNotNullConstraint(nil), src.NotNullConstraints...)
 	t.ForeignKeys = append([]catalog.ForeignKey(nil), src.ForeignKeys...)
-	t.Triggers = append([]catalog.Trigger(nil), src.Triggers...)
-	for i := range t.Triggers {
-		trig := &t.Triggers[i]
-		if objects != nil && trig.FuncOID >= catalog.FirstUserOID {
-			trig.FuncOID = objects.OIDs[catalog.ObjectAddress{Class: catalog.ProcedureRelationId, OID: trig.FuncOID}]
-		}
-		if trig.WhenExpr != nil {
-			trig.StoredWhen = "" // it may call functions of the template
-		}
-	}
+	t.Triggers = cloneTemplateTriggers(src, src.OID, objects)
 	t.InternalTriggers = append([]catalog.Trigger(nil), src.InternalTriggers...)
 	t.Policies = append([]catalog.PolicyInfo(nil), src.Policies...)
 	t.Rules = append([]catalog.RuleInfo(nil), src.Rules...)
@@ -1299,6 +1275,21 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.Temp
 	t.ToastReloptions = append([]string(nil), src.ToastReloptions...)
 	t.InheritsParentOIDs = append([]uint32(nil), src.InheritsParentOIDs...)
 	return &t
+}
+
+func cloneTemplateTriggers(src *catalog.Table, tableOID uint32, objects *catalog.TemplateObjects) []catalog.Trigger {
+	triggers := append([]catalog.Trigger(nil), src.Triggers...)
+	for i := range triggers {
+		trig := &triggers[i]
+		trig.TableOID = tableOID
+		if objects != nil && trig.FuncOID >= catalog.FirstUserOID {
+			trig.FuncOID = objects.OIDs[catalog.ObjectAddress{Class: catalog.ProcedureRelationId, OID: trig.FuncOID}]
+		}
+		if trig.WhenExpr != nil {
+			trig.StoredWhen = "" // it may call functions of the template
+		}
+	}
+	return triggers
 }
 
 // cloneTemplateIndex copies a template index onto newTbl in database newOid,
@@ -1392,7 +1383,7 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 // catalog.Table entries (source and clone): once created, a view's Query is
 // only ever replaced wholesale by a later CREATE OR REPLACE VIEW on that
 // same name/dbOid, never mutated in place.
-func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error {
+func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table, objects *catalog.TemplateObjects) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1421,6 +1412,8 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error 
 		newTbl.SecurityBarrierSet = srcView.SecurityBarrierSet
 		newTbl.SecurityInvoker = srcView.SecurityInvoker
 		newTbl.SecurityInvokerSet = srcView.SecurityInvokerSet
+		newTbl.Triggers = cloneTemplateTriggers(srcView, newTbl.OID, objects)
+		newTbl.Rules = append([]catalog.RuleInfo(nil), srcView.Rules...)
 		copyRelationOwner(im, srcView, newTbl)
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1479,6 +1472,10 @@ func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for materialized view %q: %w", srcMV.Name, err)
+		}
+		if err := s.copyTemplateToast(oldRel, newRel); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("copying the TOAST data of materialized view %q: %w", srcMV.Name, err)
 		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1871,6 +1868,9 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		if err := s.checkCopyDatabase(templateName, actingRole); err != nil {
 			return true, "", err
 		}
+		if err := s.checkTemplateObjects(templateName); err != nil {
+			return true, "", err
+		}
 		// M0122-0008: validate ENCODING option before creating the
 		// database. An invalid or client-only encoding name is rejected
 		// early (mirrors PG's createdb in dbcommands.c). The resolved
@@ -2052,9 +2052,8 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 		// SCHEMA writes them — before the relation copy, whose tables may
 		// live in those schemas. M0119-0006.
 		//
-		// srcOid 0 is a template without user objects, or postgres, whose
-		// other objects are not copied (resolveCreateDatabaseTemplate).
-		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && (srcOid != 0 || templateName == "postgres") {
+		// srcOid 0 is a template without user objects.
+		if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok && srcOid != 0 {
 			for _, schema := range im.CopyUserSchemas(srcOid, oid) {
 				if s.cfg.Pool == nil {
 					continue
@@ -2102,7 +2101,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			// M0122-0007 4e follow-up 42: plain views have no relation file
 			// either, so this runs independently of the table/sequence-copy
 			// branches above (a template can contain any combination).
-			if cerr := s.copyTemplateViews(oid, tmplViews); cerr != nil {
+			if cerr := s.copyTemplateViews(oid, tmplViews, tmplObjects); cerr != nil {
 				s.rollbackTemplateCopy(oid)
 				_ = cat.DropDatabase(name)
 				s.removeDatabasePhysicalDirectory(oid)

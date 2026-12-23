@@ -304,6 +304,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if s.cfg.IsStandby != nil {
 		ectx.IsStandby = s.cfg.IsStandby()
 	}
+	ectx.Catalog = s.sessionCatalog(sess)
 	// The free space map and visibility map, as dispatch wires them for
 	// every other statement (M0146-0216). Without the FSM, COPY's
 	// RelationGetBufferForTuple could neither record a page it left nor find
@@ -1031,6 +1032,23 @@ func execErrDetailFields(err error) []libpq.ErrorField {
 		}
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldInternalQuery, Value: ee.InternalQuery})
 	}
+	return append(fields, errorObjectFields(ee.ErrorObject)...)
+}
+
+// errorObjectFields are the fields s, t, c, d and n, as far as they are set.
+func errorObjectFields(o executor.ErrorObject) []libpq.ErrorField {
+	var fields []libpq.ErrorField
+	for _, f := range []libpq.ErrorField{
+		{Code: libpq.FieldSchema, Value: o.Schema},
+		{Code: libpq.FieldTable, Value: o.Table},
+		{Code: libpq.FieldColumn, Value: o.Column},
+		{Code: libpq.FieldDataType, Value: o.DataType},
+		{Code: libpq.FieldConstraint, Value: o.Constraint},
+	} {
+		if f.Value != "" {
+			fields = append(fields, f)
+		}
+	}
 	return fields
 }
 
@@ -1060,6 +1078,7 @@ func newExtendedQueryError(err error) *extendedQueryError {
 			Hint:     ee.Hint,
 			Position: pos,
 			Context:  ee.Context,
+			Object:   ee.ErrorObject,
 		}
 	}
 	return &extendedQueryError{Code: execErrCode(err), Message: execErrMsg(err)}

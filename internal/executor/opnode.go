@@ -332,6 +332,8 @@ type projectState struct {
 	needsCTID bool
 	// copyComputed is projectOp.copyComputed.
 	copyComputed bool
+	// ownNulls is optimizer.Project.OwnNulls.
+	ownNulls bool
 }
 
 // limitState is the per-node state for OpLimit.
@@ -929,6 +931,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
 			v = ownComputedValue(v)
 		}
+		if s.ownNulls && v.IsNullExtended() {
+			v = NullDatum
+		}
 		s.outCells[i] = v
 	}
 	dst.Cells = s.outCells
@@ -985,7 +990,7 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 			if err != nil {
 				return err
 			}
-			if !datumEquals(v, s.tieKeyVals[i]) {
+			if datumKey(v) != datumKey(s.tieKeyVals[i]) {
 				return EOF
 			}
 		}
@@ -1003,7 +1008,7 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 			if err != nil {
 				return err
 			}
-			s.tieKeyVals[i] = v
+			s.tieKeyVals[i] = ownComputedValue(v)
 		}
 	}
 	return nil

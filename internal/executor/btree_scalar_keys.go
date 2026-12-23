@@ -78,21 +78,13 @@ func isOidType(name string) bool {
 	}
 }
 
-// isRegType returns true for the six reg* types (regproc, regprocedure,
-// regclass, regtype, regrole, regcollation). Their DEFAULT btree opclass is
+// isRegType returns true for the reg* types. Their DEFAULT btree opclass is
 // oid_ops, so the KEY is the same 8-byte unsigned oidcmp form the oid arm
 // produces — but unlike oid they must resolve NAME→OID on encode
 // (regIdentifierInput, regproc.c:882 regclassin et al.) and render OID→name on
 // decode, which is why they get their own arm in encodeBTreeKeyForColumn /
 // arrayKeyElemRenderer rather than riding the numeric-only oid arm.
-func isRegType(name string) bool {
-	switch strings.ToLower(name) {
-	case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation":
-		return true
-	default:
-		return false
-	}
-}
+func isRegType(name string) bool { return isRegIdentifierTypeName(name) }
 
 // isBoolType returns true for the boolean type.
 func isBoolType(name string) bool {

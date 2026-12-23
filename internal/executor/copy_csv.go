@@ -123,13 +123,11 @@ func (f copyToFormat) appendHeader(dst []byte, cols []catalog.Column) []byte {
 	return append(dst, '\n')
 }
 
-// EncodeCopyCsvRow renders one row in CSV format per the supplied format
-// settings. NULL fields are written as the (unquoted) null string; all
-// other fields are quoted when they need it or when force-quote applies.
-// dateStyle/dateOrder select DATE column rendering, same as EncodeCopyTextRow.
-// byteaMode selects the `bytea_output` GUC's rendering, same as
-// EncodeCopyTextRow (M0134-0001 S12).
-func EncodeCopyCsvRow(dst []byte, row Row, cols []catalog.Column, f copyToFormat, dateStyle, dateOrder, timeZone, byteaMode string, cat catalog.Catalog, qualify bool, visible ...func(schema string) bool) ([]byte, error) {
+// appendCopyCsvRow is CopyOneRowTo for the format csv: NULL is the NULL string
+// without quotes, other values are quoted when they need it or FORCE_QUOTE
+// asks for it.
+func appendCopyCsvRow(dst []byte, row Row, cols []catalog.Column, f copyToFormat, out *RowOutput) ([]byte, error) {
+	out.NextRow()
 	for i, c := range cols {
 		if i > 0 {
 			dst = append(dst, f.delim)
@@ -139,15 +137,13 @@ func EncodeCopyCsvRow(dst []byte, row Row, cols []catalog.Column, f copyToFormat
 			dst = append(dst, f.nullStr...)
 			continue
 		}
-		s, err := datumToCopyText(c.Type, d, dateStyle, dateOrder, timeZone, byteaMode, cat, qualify, visible...)
-		if err != nil {
-			return nil, err
+		if d.Kind == KindToastPointer {
+			return nil, errToastPointerOutput
 		}
-		// Force-quote when the rendered text would otherwise be
-		// indistinguishable from NULL (matches f.nullStr unquoted) or,
-		// on a single-column row, from the COPY end-of-data marker `\.`
-		// (postgres/src/backend/commands/copyto.c CopyAttributeOutCSV).
-		fq := f.forceQuoteAll || f.forceQuote[c.Name] || s == f.nullStr || (len(cols) == 1 && s == "\\.")
+		s := out.text(i, d)
+		// Quotes tell the value from NULL and, in a row of one column, from the
+		// end marker (CopyAttributeOutCSV).
+		fq := f.forceQuoteAll || f.forceQuote[c.Name] || string(s) == f.nullStr || (len(cols) == 1 && string(s) == "\\.")
 		dst = appendCsvField(dst, s, fq, f.delim, f.quote, f.escape)
 	}
 	return append(dst, '\n'), nil
@@ -287,7 +283,7 @@ func parseCopyCsvFields(line []byte, f copyToFormat) ([]copyField, error) {
 // return. Embedded quote and escape characters are prefixed by the escape
 // character (which defaults to the quote character, yielding doubled
 // quotes). Mirrors PostgreSQL's CopyAttributeOutCSV. M0097-0024.
-func appendCsvField(dst []byte, s string, force bool, delim, quote, escape byte) []byte {
+func appendCsvField[T string | []byte](dst []byte, s T, force bool, delim, quote, escape byte) []byte {
 	needQuote := force
 	if !needQuote {
 		for i := 0; i < len(s); i++ {

@@ -22,7 +22,8 @@ var binaryRecvTypes = map[string]bool{
 	"int2": true, "smallint": true, "int4": true, "integer": true, "int8": true, "bigint": true,
 	"float4": true, "real": true, "float8": true, "double precision": true, "numeric": true, "decimal": true,
 	"oid": true, "regproc": true, "regprocedure": true, "regclass": true, "regtype": true, "regrole": true,
-	"regcollation": true, "cid": true, "xid": true, "xid8": true, "uuid": true, "bool": true, "boolean": true,
+	"regcollation": true, "regnamespace": true, "regoper": true, "regoperator": true, "regconfig": true, "regdictionary": true,
+	"cid": true, "xid": true, "xid8": true, "uuid": true, "bool": true, "boolean": true,
 	"timestamp": true, "timestamptz": true, "time": true, "timetz": true, "date": true, "interval": true,
 	"jsonb": true, "bytea": true,
 }

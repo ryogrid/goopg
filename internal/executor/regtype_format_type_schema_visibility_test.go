@@ -44,7 +44,7 @@ func TestRegtypeFormatTypeSchemaVisibility(t *testing.T) {
 				return "", false
 			}
 
-			castRows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype", et.OID))
+			castRows := runQuery(t, ctx, fmt.Sprintf("SELECT %d::regtype::text", et.OID))
 			if len(castRows) != 1 || castRows[0][0].StringValue() != tc.want {
 				t.Errorf("%d::regtype = %v, want %q", et.OID, castRows, tc.want)
 			}

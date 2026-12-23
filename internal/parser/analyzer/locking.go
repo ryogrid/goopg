@@ -83,11 +83,6 @@ func isAnalyzerAggregateName(name string) bool {
 // the clauses cover inside its subqueries and views is checked when those are
 // planned.
 func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
-	for _, lc := range s.Locking {
-		if s.WithTies && lc.WaitPolicy == parser.LockWaitSkipLocked {
-			return analyzeError(lc.Pos(), "0A000", "SKIP LOCKED and WITH TIES options cannot be used together")
-		}
-	}
 	if len(s.ValuesRows) > 0 {
 		return analyzeError(0, "0A000", s.Locking[0].Strength.String()+" cannot be applied to VALUES")
 	}
@@ -106,6 +101,9 @@ func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
 				return analyzeError(name.Pos(), "42601", lc.Strength.String()+" must specify unqualified relation names")
 			}
 			kind, ok := lockedKind(name.Name, s.FromExprs, ctx)
+			if !ok && slices.ContainsFunc(ctx.named(), func(r scopeRel) bool { return r.qualifiedOnly && r.alias == name.Name }) {
+				kind, ok = "a join", true // JOIN ... USING (...) AS name
+			}
 			if !ok {
 				return analyzeError(name.Pos(), "42P01",
 					fmt.Sprintf("relation %q in %s clause not found in FROM clause", name.Name, lc.Strength))
@@ -129,7 +127,7 @@ func checkLockedItems(s *parser.SelectStmt, only *string, strength parser.LockSt
 		if sub == nil {
 			continue
 		}
-		if !rv.GroupedJoin() {
+		if !rv.InParentheses() {
 			if only != nil && !strings.EqualFold(rv.Alias, *only) {
 				continue
 			}
@@ -141,7 +139,7 @@ func checkLockedItems(s *parser.SelectStmt, only *string, strength parser.LockSt
 			}
 		}
 		in := only
-		if !rv.GroupedJoin() {
+		if !rv.InParentheses() {
 			in = nil
 		}
 		if err := checkLockedItems(sub, in, strength, cat); err != nil {
@@ -167,7 +165,7 @@ func lockedKind(name string, from []parser.FromExpr, ctx *scope) (kind string, o
 		if visible != "" && strings.EqualFold(visible, name) {
 			ok = true
 			switch {
-			case rv.GroupedJoin():
+			case rv.InParentheses():
 				kind = "a join"
 			case rv.TableFunc != nil:
 				kind = "a function"
@@ -176,7 +174,7 @@ func lockedKind(name string, from []parser.FromExpr, ctx *scope) (kind string, o
 			}
 			return true
 		}
-		if rv.GroupedJoin() {
+		if rv.InParentheses() {
 			kind, ok = lockedKind(name, rv.Subquery.FromExprs, ctx)
 		}
 		return ok

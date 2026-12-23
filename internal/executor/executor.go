@@ -457,7 +457,11 @@ func buildNode(plan optimizer.Node, bound int, scope *instrumenter) (Operator, e
 			left.Close()
 			return nil, err
 		}
-		return maybeInstrument(p, newSetOp(p, left, right), scope), nil
+		op := newSetOp(p, left, right)
+		if p.Prune != nil {
+			op.setPruning(&appendPruning{info: p.Prune})
+		}
+		return maybeInstrument(p, op, scope), nil
 	case *optimizer.RecursiveUnion:
 		anchor, err := buildNode(p.Anchor, deformBoundFull, scope)
 		if err != nil {
@@ -1056,7 +1060,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		schemaIdx := int32(len(tree.schemas))
 		tree.schemas = append(tree.schemas, p.Output())
 		return tree.add(OpNode{Kind: OpProject, childA: childIdx, childB: noChild,
-			state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(p.Targets...)}}), nil
+			state: &projectState{schemaIdx: schemaIdx, targExprs: targExprs, needsCTID: exprTreeUsesCTID(p.Targets...), ownNulls: p.OwnNulls}}), nil
 
 	case *optimizer.Limit:
 		childIdx, err := tree.buildRec(p.Child, deformBoundBelow(p, bound))

@@ -19,6 +19,8 @@ var builtinSRFSpecs = map[string]builtinSRFSpec{
 	// pg_ls_dir(dirname text [, missing_ok bool, include_dot_dirs bool])
 	// RETURNS SETOF text — the 1- and 3-argument pg_proc entries.
 	"pg_ls_dir": {minArgs: 1, maxArgs: 3},
+	// generate_subscripts(anyarray, int4 [, bool]) RETURNS SETOF int4.
+	"generate_subscripts": {minArgs: 2, maxArgs: 3},
 	// pg_stat_file(filename text [, missing_ok bool]) RETURNS record.
 	"pg_stat_file": {minArgs: 1, maxArgs: 2},
 	// pg_logical_slot_{get,peek}_binary_changes(slot_name name, upto_lsn

@@ -16,8 +16,8 @@ package executor
 // section for the remaining single-scan-without-revalidation gap).
 
 import (
+	"bytes"
 	"context"
-	"encoding/binary"
 	"fmt"
 	"sort"
 	"strings"
@@ -189,10 +189,6 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		cat := ctxPlanCatalog(o.ctx)
 		idx, ok := cat.LookupIndex(name)
 		if !ok {
-			// Try unqualified.
-			idx, ok = cat.LookupIndex(parser.ObjectName{Name: name.Name})
-		}
-		if !ok {
 			return nil, &ExecError{
 				Code:    "42P01",
 				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
@@ -217,11 +213,9 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 		cat := ctxPlanCatalog(o.ctx)
 		tbl, ok := cat.LookupTable(name)
 		if !ok {
-			if tbl, ok = cat.LookupTable(parser.ObjectName{Name: name.Name}); !ok {
-				return nil, &ExecError{
-					Code:    "42P01",
-					Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
-				}
+			return nil, &ExecError{
+				Code:    "42P01",
+				Message: fmt.Sprintf("relation %q does not exist", o.stmt.Name),
 			}
 		}
 		if err := checkMaintainsTable(o.ctx, tbl); err != nil {
@@ -366,7 +360,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, tbl)
 	}
 	idxRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
@@ -388,7 +382,7 @@ func (o *reindexOp) rebuildIndex(idx *catalog.Index, pos int) error {
 	newRel.RelOid = o.ctx.Catalog.AllocOID()
 	scheduled := createdRewriteStorage(o.ctx, newRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
+	if err := dop.bulkBuildBTreeFull(idx, newRel, tbl, cols, resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr); err != nil {
 		if !scheduled {
 			_ = removeRelationStorage(o.ctx.Pool, o.ctx.FSM, o.ctx.VM, newRel, false)
 		}
@@ -553,6 +547,10 @@ func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
 // flight is not guaranteed to appear in the rebuilt index (M0122-0007,
 // design 0122-0007-reindex-physical-rebuild "Deferral").
 func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error {
+	// Nobody else sees a temporary table: CONCURRENTLY is ignored (ReindexIndex).
+	if idx != nil && idx.Table != nil && idx.Table.Temp {
+		return o.rebuildIndex(idx, pos)
+	}
 	if err := checkForeignDroppedColumn(idx.Table); err != nil {
 		return err
 	}
@@ -600,6 +598,7 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		return o.markRebuiltIndexValid(idx)
 	}
 	oldOID := idx.OID
+	var constraints []Row
 	if catalogHeapSyncAvailable(o.ctx) {
 		if err := o.ctx.MaterializeWriterXID(); err != nil {
 			return err
@@ -608,7 +607,12 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 		for _, dbOid := range tableCatalogDBOids(o.ctx) {
 			deleteCatalogRowsForOID(o.ctx, dbOid, oldOID, xmax)
 			stampIndexRowsForIndexOID(o.ctx, dbOid, oldOID, xmax)
-			stampConstraintRowsForOID(o.ctx, dbOid, oldOID, xmax)
+			if rows := stampConstraintRowsForIndex(o.ctx, dbOid, oldOID, xmax); constraints == nil {
+				constraints = rows
+			}
+		}
+		if err := dropRelationDepend(o.ctx, oldOID); err != nil {
+			return err
 		}
 	}
 	prevFile := idx.RelFileNodeOID
@@ -630,6 +634,9 @@ func (o *reindexOp) adoptShadow(idx *catalog.Index, idxRel storage.RelFileNode, 
 	}
 	if catalogHeapSyncAvailable(o.ctx) {
 		if err := syncIndexToCatalogHeap(o.ctx, idx); err != nil {
+			return err
+		}
+		if err := writeMovedConstraints(o.ctx, constraints, oldOID, idx.OID); err != nil {
 			return err
 		}
 	}
@@ -656,14 +663,51 @@ func stampIndexRowsForIndexOID(ctx *Context, dbOid, oid uint32, xmax storage.Tra
 	}
 }
 
-// stampConstraintRowsForOID deletes the pg_constraint heap row whose oid is
-// oid: goopg gives a UNIQUE / EXCLUDE constraint its index's OID, so a new
-// index OID means a new constraint row (written by the table resync).
-func stampConstraintRowsForOID(ctx *Context, dbOid, oid uint32, xmax storage.TransactionID) {
+// stampConstraintRowsForIndex deletes the pg_constraint heap rows of the
+// constraints that rely on an index and returns them.
+func stampConstraintRowsForIndex(ctx *Context, dbOid, index uint32, xmax storage.TransactionID) (rows []Row) {
 	rel := storage.RelFileNode{DBOid: dbOid, RelOid: pgConstraintRelOID, Fork: storage.MainFork}
+	cols := PGConstraintColumnsPG18()
 	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
-		return len(ht.Data) >= 4 && binary.LittleEndian.Uint32(ht.Data[:4]) == oid
+		if !catalogTupleLive(ctx, ht.Header) {
+			return false // of a transaction that was rolled back
+		}
+		row := make(Row, len(cols))
+		if err := DecodeRowIntoMctxPGTuple(row, cols, bytes.Clone(ht.Data), bytes.Clone(ht.Bitmap), int(ht.Header.Infomask2&storage.HeapNattsMask), nil); err != nil ||
+			uint32(row[10].Int) != index {
+			return false
+		}
+		rows = append(rows, row)
+		return true
 	})
+	return rows
+}
+
+// writeMovedConstraints writes the rows back for the index's new OID. goopg gives
+// a constraint the OID of its index.
+func writeMovedConstraints(ctx *Context, rows []Row, oldOID, newOID uint32) error {
+	cols := PGConstraintColumnsPG18()
+	for _, row := range rows {
+		row[10] = NewIntDatum(int64(newOID))
+		if uint32(row[0].Int) == oldOID {
+			row[0] = row[10]
+		}
+		for i, c := range cols {
+			elem, isArray := strings.CutSuffix(c.Type.Name, "[]")
+			if !isArray || row[i].IsNull() {
+				continue
+			}
+			blob, err := encodeArrayValuePGCtx(catalog.Type{Name: elem, IsArray: true}, NewStringDatum(row[i].StringValue()), nil, 0)
+			if err != nil {
+				return err
+			}
+			row[i] = NewBytesDatum(blob)
+		}
+		if _, err := writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), cols, row); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // discardShadow removes a shadow build that will not be adopted (a sibling's
@@ -699,6 +743,10 @@ func (o *reindexOp) discardShadow(shadow indexShadow) {
 // inserted *during* the build; goopg implements neither CONCURRENTLY form's
 // second phase (design 0122-0007-reindex-physical-rebuild "Deferral").
 func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int) error {
+	// Nobody else sees a temporary table: CONCURRENTLY is ignored (ReindexTable).
+	if tbl.Temp {
+		return o.rebuildTableIndexes(tbl, pos)
+	}
 	idxs := o.concurrentlyReindexableIndexes(tbl, true)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
@@ -793,14 +841,14 @@ func (o *reindexOp) buildIndexShadow(idx *catalog.Index, pos int) (indexShadow, 
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, tbl)
 	}
 	shadowRel := o.ctx.Catalog.IndexRelFileNode(idx)
 	shadowRel.RelOid = o.ctx.Catalog.AllocOID()
 	// RelationCreateStorage's pending delete: an abort removes the copy.
 	scheduled := createdRewriteStorage(o.ctx, shadowRel, false)
 	dop := &ddlOp{ctx: o.ctx}
-	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
+	buildErr := dop.bulkBuildBTreeFull(idx, shadowRel, tbl, cols, resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx), idx.Unique, idx.Unique, idx.NullsNotDistinct, idx.Name, pos, predExpr)
 	if buildErr != nil {
 		o.removeShadowFile(shadowRel)
 		return indexShadow{}, buildErr
@@ -989,7 +1037,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	name := idx.Name + "_ccnew"
 	for n := 1; ; n++ {
-		if _, taken := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: idx.Schema, Name: name}, dbOid); !taken {
+		if _, taken := o.ctx.Catalog.LookupIndex(catalog.ExplicitName(idx.Schema, name), dbOid); !taken {
 			break
 		}
 		name = fmt.Sprintf("%s_ccnew%d", idx.Name, n)
@@ -1005,7 +1053,7 @@ func (o *reindexOp) leaveFailedConcurrentCopy(idx *catalog.Index, pos int, build
 	}
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(idx, idx.Table)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), idx, idx.Table)
 	}
 	dop := &ddlOp{ctx: o.ctx}
 	copyName := parser.ObjectName{Schema: idx.Schema, Name: name}
@@ -1055,7 +1103,7 @@ func (o *reindexOp) reindexDatabase() error {
 		if tbl.Temp && tbl.TempOwner != "" && tbl.TempOwner != owner {
 			continue
 		}
-		rels = append(rels, named{parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl.OID})
+		rels = append(rels, named{tbl.ExplicitName(), tbl.OID})
 	}
 	sort.Slice(rels, func(i, j int) bool { return rels[i].oid < rels[j].oid })
 	for _, r := range rels {

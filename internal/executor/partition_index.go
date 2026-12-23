@@ -77,7 +77,10 @@ func (o *ddlOp) ensurePartitionIndex(pos int, part *catalog.Table, parentIdx *ca
 			return setIndexParent(o.ctx, idx, parentIdx.OID)
 		}
 	}
-	return o.clonePartitionIndex(pos, part, parentIdx)
+	if err := o.clonePartitionIndex(pos, part, parentIdx); err != nil || !isConstraintIndex(parentIdx) {
+		return err
+	}
+	return o.syncConstraintCatalogRow(part)
 }
 
 // withPartitionIndexes runs add, which adds a constraint to tbl, and gives each
@@ -126,7 +129,7 @@ func (o *ddlOp) clonePartitionIndex(pos int, part *catalog.Table, parentIdx *cat
 	if parentIdx.Primary && slices.ContainsFunc(o.ctx.Catalog.IndexesOnTable(part, dbOid), func(i *catalog.Index) bool { return i.Primary }) {
 		return &ExecError{Code: "42P16", Pos: pos, Message: fmt.Sprintf("multiple primary keys for table \"%s\" are not allowed", part.Name)}
 	}
-	name := parser.ObjectName{Schema: part.Schema}
+	name := parser.ObjectName{Schema: o.explicitSchema(part.Schema)}
 	if isConstraintIndex(parentIdx) {
 		base := partitionCloneIndexName(part.Name, parentIdx)
 		name.Name = base
@@ -164,7 +167,7 @@ func (o *ddlOp) clonePartitionIndex(pos int, part *catalog.Table, parentIdx *cat
 		PartitionParentOID: parentIdx.OID,
 	}
 	if parentIdx.HasPredicate {
-		pred, err := optimizer.ResolveIndexPredicateOf(parentIdx, part)
+		pred, err := optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(o.ctx), parentIdx, part)
 		if err != nil {
 			return err
 		}

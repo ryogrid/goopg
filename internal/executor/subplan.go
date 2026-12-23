@@ -3,7 +3,6 @@ package executor
 import (
 	"strings"
 
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -85,26 +84,17 @@ func subPlanExprVolatile(e optimizer.Expr, ctx *Context) bool {
 			return
 		}
 		switch x := sub.(type) {
+		case *optimizer.MergeActionExpr, *optimizer.MergeWholeRowRef, *optimizer.ReturningExpr:
+			vol = true // of the current row, which is no parameter
 		case *optimizer.FuncCall:
 			name := strings.ToLower(x.Name)
 			if catalog.FuncNameIsVolatile(name) {
 				vol = true
 				return
 			}
-			if ctx != nil && ctx.Catalog != nil {
-				if rs := routineRegistry(ctx); rs != nil {
-					for _, r := range rs.LookupByName(parser.ObjectName{Name: name}) {
-						// Any overload volatile (or unmarked — the
-						// registry default, which PG treats as
-						// VOLATILE) taints the name: overload
-						// resolution is type-driven and not worth
-						// replicating here.
-						if r.Volatile == "v" || r.Volatile == "" {
-							vol = true
-							break
-						}
-					}
-				}
+			// Unmarked is the registry's default, VOLATILE.
+			if r := boundRoutine(x, ctx); r != nil && (r.Volatile == "v" || r.Volatile == "") {
+				vol = true
 			}
 		case *optimizer.SubqueryExpr:
 			if x.Plan != nil && subPlanContainsVolatile(x.Plan, ctx) {

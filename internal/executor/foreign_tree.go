@@ -44,11 +44,15 @@ func (t *foreignTree) open(ctx *Context) error {
 	if t == nil {
 		return nil
 	}
+	left := func(*catalog.Table) bool { return true }
+	if partitionPruningOn(ctx) {
+		left = t.plan.Pruned(ctx.Catalog, ctx)
+	}
 	for i, op := range t.ops {
 		if op == nil {
 			continue
 		}
-		if t.plan.Excludes(ctx.Catalog, t.members[i].Table, ctx.paramText) {
+		if !left(t.members[i].Table) {
 			t.ops[i] = nil
 			continue
 		}

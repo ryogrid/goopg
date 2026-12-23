@@ -155,7 +155,7 @@ func appendCursorRow(cur *cursorEntry, slot executor.TupleSlot) {
 	if slot == nil {
 		return
 	}
-	row := slot.Row()
+	row := slot.Materialize().Row()
 	cloned := make(executor.Row, len(row))
 	copy(cloned, row)
 	cur.Rows = append(cur.Rows, cloned)

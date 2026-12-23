@@ -160,14 +160,17 @@ type asyncResult struct {
 
 // asyncAppendMember is a subplan; areq is nil for a synchronous one.
 type asyncAppendMember struct {
-	op   Operator
-	areq *AsyncRequest
+	op     Operator
+	areq   *AsyncRequest
+	table  uint32 // the partition it scans
+	pruned bool
 }
 
 // asyncAppendOp is an Append with asynchronous members. All others are setOps.
 type asyncAppendOp struct {
 	plan    *optimizer.SetOp
 	members []asyncAppendMember
+	pruning *appendPruning // nil: no pruning at run time
 	ctx     *Context
 
 	begun       bool
@@ -189,7 +192,7 @@ func buildAsyncAppend(p *optimizer.SetOp, scope *instrumenter) (Operator, error)
 			_ = a.Close()
 			return nil, err
 		}
-		m := asyncAppendMember{op: op}
+		m := asyncAppendMember{op: op, table: optimizer.MemberTable(n)}
 		areq := &AsyncRequest{requestor: a, index: i, op: op}
 		if scan := areq.findScan(); scan != nil {
 			m.areq, scan.areq = areq, areq
@@ -197,6 +200,9 @@ func buildAsyncAppend(p *optimizer.SetOp, scope *instrumenter) (Operator, error)
 		a.members = append(a.members, m)
 	}
 	a.needRequest = make([]bool, len(a.members))
+	if p.Prune != nil {
+		a.pruning = &appendPruning{info: p.Prune}
+	}
 	return maybeInstrument(p, a, scope), nil
 }
 
@@ -230,8 +236,13 @@ func (a *asyncAppendOp) Schema() optimizer.Schema { return a.plan.Output() }
 // part of a member's work here.
 func (a *asyncAppendOp) Open(ctx *Context) error {
 	a.ctx = ctx
-	for _, m := range a.members {
-		if m.areq != nil {
+	if a.pruning != nil {
+		a.pruning.start(ctx)
+	}
+	for i := range a.members {
+		m := &a.members[i]
+		m.pruned = a.pruning.excludes(m.table)
+		if m.areq != nil && !m.pruned {
 			if err := m.op.Open(ctx); err != nil {
 				return err
 			}
@@ -313,7 +324,7 @@ func (a *asyncAppendOp) Next() (TupleSlot, error) {
 // chooseNext is choose_next_subplan_locally.
 func (a *asyncAppendOp) chooseNext() {
 	for a.which++; a.which < len(a.members); a.which++ {
-		if a.members[a.which].areq == nil {
+		if a.members[a.which].areq == nil && !a.members[a.which].pruned {
 			return
 		}
 	}
@@ -323,12 +334,12 @@ func (a *asyncAppendOp) chooseNext() {
 // begin is ExecAppendAsyncBegin.
 func (a *asyncAppendOp) begin() error {
 	for _, m := range a.members {
-		if m.areq != nil {
+		if m.areq != nil && !m.pruned {
 			a.remain++
 		}
 	}
 	for _, m := range a.members {
-		if m.areq != nil {
+		if m.areq != nil && !m.pruned {
 			if err := m.areq.request(); err != nil {
 				return err
 			}
@@ -336,7 +347,7 @@ func (a *asyncAppendOp) begin() error {
 	}
 	a.syncOpen = true
 	for _, m := range a.members {
-		if m.areq == nil {
+		if m.areq == nil && !m.pruned {
 			if err := m.op.Open(a.ctx); err != nil {
 				return err
 			}

@@ -6156,11 +6156,11 @@ func (p *parser) parseDrop() (Stmt, error) {
 		var roles []string
 		for {
 			tok := p.cur()
-			if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
+			if tok.Kind != TokenIdent && tok.Kind != TokenKeyword && tok.Kind != TokenQuotedIdent {
 				return nil, p.errAtCur("expected role name")
 			}
 			p.advance()
-			roles = append(roles, strings.ToLower(tok.Value))
+			roles = append(roles, tok.Value)
 			if !p.acceptSymbol(",") {
 				break
 			}
@@ -8901,14 +8901,21 @@ func (p *parser) parseAlter() (Stmt, error) {
 				}
 				addStmt.CheckExpr = expr
 			}
-			// Optional NOT VALID trailer (ConstraintAttributeSpec). Parsed and
-			// discarded: goopg's DomainCheck has no convalidated flag, and
-			// (unlike real PG) never scans existing column data when a CHECK is
-			// added either way, NOT VALID or not — see deferral ledger.
 			if p.acceptKeyword(KwNot) {
+				addStmt.NotValid = true
 				p.acceptIdentKeyword("valid")
 			}
 			return addStmt, nil
+		}
+		if p.acceptIdentKeyword("validate") {
+			if _, err := p.expectKeyword(KwConstraint); err != nil {
+				return nil, err
+			}
+			conNameTok, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			return &AlterDomainStmt{pos: t.Pos, Name: name.Name, Action: "validateconstraint", ConstraintName: identText(conNameTok)}, nil
 		}
 		if p.acceptKeyword(KwSet) {
 			// ALTER DOMAIN name SET DEFAULT expr / SET NOT NULL — reuses

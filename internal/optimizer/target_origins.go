@@ -101,6 +101,8 @@ func targetOrigins(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string][]
 			}
 			out = append(out, sc.cols...)
 			continue
+		case *parser.IndirectionStar:
+			return nil
 		case *parser.ColumnRef:
 			var o colOrigin
 			if x.Table != "" {
@@ -297,7 +299,7 @@ func stampTargetOrigins(s *parser.SelectStmt, node Node, cat catalog.Catalog) {
 		if origins[k].domArray != 0 && schema[i].Type.IsArray {
 			schema[i].WireTypeOID = origins[k].domArray
 		}
-		if origins[k].rowType != 0 && strings.EqualFold(schema[i].Type.Name, "record") && !schema[i].Type.IsArray {
+		if origins[k].rowType != 0 && !schema[i].Type.IsArray {
 			schema[i].WireTypeOID = origins[k].rowType
 		}
 		k++
