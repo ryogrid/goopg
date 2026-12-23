@@ -103,7 +103,7 @@ func splitAllEqualitiesForHash(pred Expr, leftWidth int, cat catalog.Catalog) []
 // Nine sites assign `LeftKey`/`RightKey` (planner.go, pushdown.go,
 // bushy.go, unnest.go ×5, inner_join_qual_pushdown.go) and at least six
 // later passes REWRITE the key or predicate expressions in place —
-// `reresolveJoinByName`'s predRebind, bushy's subRemap, FoldConstants,
+// bushy's subRemap, FoldConstants,
 // `lowerSubPlanParams`, the qual-placement passes, and (until P2.2
 // retired it) `reselectDegenerateHashKeys`, which re-picked the pair
 // outright. A field filled early is a field those passes must all be taught to

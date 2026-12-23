@@ -15,8 +15,7 @@ package optimizer
 // every expression above and inside it addressing the pre-rewrite column
 // positions. The repair walks the finished tree, collects its scan leaves in
 // DFS order, derives "FROM-clause offset → actual plan offset", and rewrites
-// ColumnRef indices through it. `reconcileNLILayout` is the third member: a
-// final bottom-up pass that re-resolves join keys and node schemas by NAME.
+// ColumnRef indices through it.
 //
 // The PG-shaped search answers the same question in the opposite direction. Its
 // arms never leave a stale coordinate behind — each `createPlan` arm translates
@@ -44,22 +43,16 @@ package optimizer
 // enclosing tree is a bare `*Join` — which both passes walk straight into. The
 // numeric half of that is provably harmless (an identity layout yields an
 // identity map, because `collect`'s DFS order over a join is its output order).
-// The other half is not numeric at all: `applyJoinTreePosMap`'s `*Join` arm
-// calls `reresolveJoinByName`, and `reconcileNLILayout` is name resolution end
-// to end. Those rebind the searched joins' keys by (Name, SourceTableIdx)
-// against child schemas — over quals the `createPlan` arms had just bound by
-// coordinate, one node earlier, from the layout.
+// The other half was not numeric at all: the family also rebound join keys by
+// name, over quals the `createPlan` arms had just bound by coordinate. (Those
+// passes, and an assertion that name resolution agrees with the coordinates,
+// are gone: names of derived tables repeat, so the assertion ended sessions
+// over correct plans.)
 //
-// Two things follow, and they are the two halves of this file:
-//
-//  1. the searched subtree must be recognisable at its root whether or not a
-//     Project was needed, so the opacity is a property of the SEARCH rather
-//     than a side effect of a Project rule that could be revised for
-//     FROM-subquery reasons tomorrow; and
-//  2. "name resolution would have agreed anyway" must be CHECKED rather than
-//     assumed, because it is the only remaining evidence that the arms'
-//     coordinate arithmetic is right — see
-//     `assertSearchedTreeNeedsNoReconcile`.
+// So the searched subtree must be recognisable at its root whether or not a
+// Project was needed: the opacity is a property of the SEARCH rather than a
+// side effect of a Project rule that could be revised for FROM-subquery
+// reasons tomorrow.
 //
 // # Why the tag is a field and not a node
 //
@@ -326,89 +319,6 @@ func searchedTreePathkeys(n Node) []PathKey {
 // closure leaves a binding it has no entry for at its original index.
 func searchedTreeWidth(n Node) int { return len(n.Output()) }
 
-// assertSearchedTreeNeedsNoReconcile is P5.5-f-ii's no-op assertion: it runs
-// the real `reconcileNLILayout` over a searched subtree and panics if the pass
-// MOVED any ColumnRef.
-//
-// The point is that it is an INDEPENDENT check. `reconcileNLILayout` resolves
-// by (Name, SourceTableIdx) against the child schemas; the `createPlan` arms
-// bound the same references by coordinate arithmetic over `outputLayout`. Two
-// unrelated mechanisms arriving at the same index is evidence the arms'
-// arithmetic is right; a disagreement is a bug in one of them, and either way
-// it is worth knowing at the boundary rather than in a row count.
-//
-// # Why it runs below the boundary Project and not on it
-//
-// The caller applies this to the join tree the arms built, before the boundary
-// `Project` goes on top. That is a scoping choice, not a claim that the pass
-// would damage the Project: measured, it does not — the targets carry the Name
-// of the column they mean, so resolving them by name against the child returns
-// the index they already hold. It is scoped below because the Project's target
-// list is not a REFERENCE, it is the coordinate map itself, and an assertion
-// about references should not be asked about it. What the boundary node relies
-// on is the skip, and the skip is unconditional.
-//
-// # Where it abstains, which is the part to remember
-//
-// Name resolution is a check that agrees where it can see and says nothing
-// where it cannot. It is not a second implementation of 03 §10, and three
-// specific blind spots follow from that:
-//
-//   - an UNNAMED operand. `reresolveJoinByName` returns immediately on a
-//     `ColumnRef` with an empty Name, so a clause built from bare positional
-//     refs is invisible to the assertion. Production clauses come from the
-//     resolved WHERE predicate and carry names; the P5.5-e unit fixtures did
-//     not, which is why `searchedtree_test.go` supplies its own named clause
-//     helper rather than reusing `equiClauseOn` — reused, every assertion
-//     about this function would have passed for the wrong reason.
-//   - an AMBIGUOUS name — two columns with the same name and no distinguishing
-//     `SourceTableIdx`. Resolution returns -1 and the index is left alone, so a
-//     permutation among identically-named columns passes.
-//   - anything the pass does not touch at all: it rebinds join keys, join
-//     predicates and node schemas, not every expression in the tree.
-//
-// What it does catch is a swapped or off-by-one coordinate on a named join key
-// — which is the mistake the arms' layout arithmetic can plausibly make, and
-// the one that produces a plan that runs and joins on the wrong column. The
-// structural checks in `boundaryMap` (hole, out-of-range, duplicate) are not
-// replaceable by this and remain the primary guard.
-//
-// The assertion mutates: it lets the real pass run and then compares. That is
-// safe precisely because the claim is that it changes nothing; if it changed
-// something the tree was already wrong and the process is about to stop.
-func assertSearchedTreeNeedsNoReconcile(n Node) {
-	refs, before := snapshotColumnRefIndices(n)
-	reconcileNLILayoutBody(n)
-	for i, cr := range refs {
-		if cr.Index != before[i] {
-			panic(fmt.Sprintf("createPlan: searched subtree needed reconciliation — name resolution moves %q from column %d to %d; the createPlan arm that bound it and reconcileNLILayout disagree about the layout",
-				cr.Name, before[i], cr.Index))
-		}
-	}
-}
-
-// snapshotColumnRefIndices records every same-scope `*ColumnRef` reachable from
-// n together with the index it currently holds. The two slices are parallel and
-// the pointers are into the live tree, so a later re-read of `refs[i].Index`
-// observes whatever a pass in between did to it.
-//
-// It walks with `walkPlanExprs`, which is broader than the set
-// `reconcileNLILayout` rewrites (it descends into sublink operands, which the
-// reconcile pass leaves alone). Broader is the right direction for an
-// assertion: an extra reference the pass does not touch cannot move, so it
-// costs nothing and it catches a pass that reaches somewhere it should not.
-func snapshotColumnRefIndices(n Node) ([]*ColumnRef, []int) {
-	var refs []*ColumnRef
-	var idx []int
-	walkPlanExprs(n, func(e Expr) {
-		if cr, ok := e.(*ColumnRef); ok {
-			refs = append(refs, cr)
-			idx = append(idx, cr.Index)
-		}
-	})
-	return refs, idx
-}
-
 // searchedCheapestTotalInput rebuilds the searched subtree inside `child`
 // over its rel's CheapestTotal path — the `input_rel->cheapest_total_path`
 // upstream's upper stages price every input-consuming arm over
@@ -595,9 +505,7 @@ func searchedCandidateInput(n Node, p *Path) Node {
 func searchedBoundaryRebuild(p *Path, exemplar Schema) (r Node) {
 	defer func() {
 		// The lowering the committed subtree survived can still decline
-		// loudly for this path — boundaryMap's hole panic, or
-		// assertSearchedTreeNeedsNoReconcile disagreeing with a producer
-		// the search never committed to. The committed plan stands on its
+		// loudly for this path — boundaryMap's hole panic. The committed plan stands on its
 		// own, so an unreconstructable alternative input declines rather
 		// than turning a plannable query into a crash; the assert's
 		// signal is not lost because the same path stays priced and the

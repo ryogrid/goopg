@@ -2,8 +2,10 @@ package optimizer
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -53,7 +55,8 @@ func (e *PlanError) Error() string {
 // suppresses runtime evaluation errors (e.g. division by zero) from constant
 // folding. Used by CREATE MATERIALIZED VIEW WITH NO DATA where the query is
 // planned only for schema inference and will never be executed.
-func PlanSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (Node, error) {
+func PlanSchemaOnly(s *parser.SelectStmt, cat catalog.Catalog) (_ Node, err error) {
+	defer planPanicAsError(&err)
 	// P0-E8: one planState per top-level statement (planstate.go).
 	cat = withPlanState(cat)
 	if err := rewriteIndirectionStarTargets(s); err != nil {
@@ -115,6 +118,18 @@ func ResolveExprOver(e parser.Expr, cat catalog.Catalog, construct string, table
 	return r, err
 }
 
+// planPanicAsError makes a panic of the planner an error of the statement, as
+// elog(ERROR) is for PostgreSQL's planner, and logs where it came from.
+// Planning changes no data, so the session can go on.
+func planPanicAsError(err *error) {
+	r := recover()
+	if r == nil {
+		return
+	}
+	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))
+	*err = &PlanError{Code: "XX000", Message: fmt.Sprint(r)}
+}
+
 // Plan is the public planning entry: dispatch to the per-statement
 // planner, then run the PARAM_EXEC lowering pass (D4.1,
 // subplan_lower.go) exactly once over the finished tree — after every
@@ -147,7 +162,8 @@ func PlanWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerS
 // subquery or view RTE leaves no node in a plan whose Subquery Scan was
 // pulled up or stripped, yet PG still qualifies upper-node columns
 // (`useprefix = es->rtable_size > 1`) for it. M0148-0001e.
-func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (Node, int, error) {
+func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (_ Node, _ int, err error) {
+	defer planPanicAsError(&err)
 	// P0-E8: one planState per top-level statement (planstate.go); a
 	// re-entrant call (a view body, EXPLAIN's inner statement, COPY
 	// (query)) already carries its statement's and shares it.
@@ -168,8 +184,8 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// call from inside `planScanRangeVar` (planner.go:3440) and its result
 	// becomes a LEAF of the enclosing statement's join search. Deriving the
 	// flag here from the statement shape alone marked that body a top-level
-	// SELECT, the leaf came back carrying `Finalize -> Gather -> Partial`, and
-	// `assertSearchedTreeNeedsNoReconcile` stopped the process on TPC-H Q15b.
+	// SELECT, the leaf came back carrying `Finalize -> Gather -> Partial`
+	// (TPC-H Q15b).
 	// A nested scope must be closed BY DEFAULT, not closed by enumeration.
 	switch stmt.(type) {
 	case *parser.SelectStmt:
@@ -194,13 +210,6 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if err != nil {
 		return nil, 0, err
 	}
-	// Cost-model doc 13 Phase 2's final NLI-layout reconciliation
-	// (`reconcileNLILayout`) lost its only production call site here at
-	// M0127-P6.3: it was gated on `costDrivenJoinOrder`, which defaulted off
-	// and lost its env hook at P5.9, so production has run without it since
-	// 2026-08-06 and the two in-place reorders it repaired (the integer DP,
-	// the MHJ packer) are both deleted. The function STAYS (joinlayout.go) —
-	// 08 §3 retires it only once a searched plan is proven never to need it.
 	// M0125-0035 CTE-body arm: carry a restriction sitting on a
 	// single-reference CTE's output through the reference into the body
 	// (PG 12+ cte_inline + subquery qual pushdown). Runs from Plan()'s
@@ -5136,9 +5145,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// side — silently wrong data or an out-of-range panic. Mirrors
 		// `unnest.go`'s own Semi/Anti construction, which already stores
 		// a left-only `schema` at construction rather than deferring to
-		// `Output()`; `joinlayout.go`'s `reresolveJoinByName` documents a
-		// previously shipped regression from this identical bug class
-		// (Q21 NOT-EXISTS, silent 0 rows instead of ~411).
+		// `Output()`.
 		if joinType == JoinTypeSemi || joinType == JoinTypeAnti {
 			jn.schema = append(Schema(nil), leftCtx.schema...)
 			// R40/K69: every SEMI/ANTI reaching planFromItem comes from the
@@ -5194,7 +5201,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			// M0097-0060: Clone the ColumnRefs returned by
 			// splitEqualityForHash before assigning to LeftKey/RightKey.
 			// splitEqualityForHash returns the BinaryOp's inner Left/Right
-			// pointers directly.  reresolveJoinByName's predRebind later
+			// pointers directly.  A later pass that
 			// walks those same Predicate ColumnRef objects and may mutate
 			// their Index (when the name is ambiguous on the intended side
 			// it falls back to the opposite side).  Without cloning, that
@@ -6950,11 +6957,8 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		// SourceTableIdx values are the INNER scope's numbering (restarted
 		// at 1 per query level). An outer reference to `ss1.x` carries the
 		// OUTER binding's id, which can equal an inner id of a sibling
-		// leg's column of the same name; every by-(Name, SourceTableIdx)
-		// re-resolver (reconcileNLILayout, reresolveJoinByName) then binds
-		// it to the wrong leg — regress join.sql's variable-free join alias
-		// panicked in assertSearchedTreeNeedsNoReconcile ("moves x from
-		// column 1 to 3"). Publish the root's columns at 0, as the labelled
+		// leg's column of the same name, so a lookup by (Name,
+		// SourceTableIdx) finds the wrong leg. Publish the root's columns at 0, as the labelled
 		// form already does, so resolution falls back to names and abstains
 		// on a genuine ambiguity. A copy, because the planned root can be
 		// shared.

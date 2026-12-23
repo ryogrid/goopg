@@ -2742,8 +2742,7 @@ type outerChainLink struct {
 // semiAntiChainLink is the SEMI/ANTI analogue of outerChainLink, kept as its
 // own type rather than a `jointype`-discriminated arm of outerChainLink
 // (M0142-0008a-3i-plumbing, design doc §15 item 2): SEMI/ANTI never
-// null-extends in either direction (`reresolveJoinByName`'s own doc comment —
-// "emit Outer (=Left) only at runtime"), so `outerChainLink`'s
+// null-extends in either direction (they emit the outer row only), so `outerChainLink`'s
 // preserved/nullable fields, and every consumer built on that NULL-extension
 // contract (`outerOnQualsOK`, `deriveOuterLinkConstants`), do not apply and
 // must not be reused by encoding one side as "nullable" purely to satisfy

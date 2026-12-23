@@ -2572,11 +2572,6 @@ func unnestInExpr(in *InExpr, outer Node, cat catalog.Catalog) (Node, error) {
 	// innerKey.Index is the position of the inner plan's output column in the
 	// merged (outer ++ inner) schema. innerKey.Name MUST match the inner plan's
 	// actual output column name — NOT params[0].SubCol.Name (the equijoin column).
-	// reresolveJoinByName.predRebind re-binds keys by Name: if innerKey.Name is
-	// the equijoin column ("f1") but the inner plan projects a different column
-	// ("f2"), predRebind won't find "f1" on the right side and falls back to the
-	// left, silently setting innerKey.Index to the outer "f1" position (0), which
-	// corrupts the hash-join key and produces 0 matches.
 	innerOutName := ""
 	innerOutType := catalog.Type{}
 	innerPos := in.Pos()

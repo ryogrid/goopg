@@ -1774,7 +1774,7 @@ func (n *Join) WithSchemaForTest(schema Schema) *Join {
 // after join-order search — but `rewriteMultiWayChain` runs later and
 // re-sorts the subtree below the pinned semi/anti spine IN PLACE,
 // which leaves that copy a stale *permutation* of the real layout.
-// `reresolveJoinByName` then re-resolves an ancestor's keys by name
+// A pass that re-resolved an ancestor's keys by name did so
 // against the phantom layout, so the ancestor's key lands on the
 // wrong column and its conjunct silently stops filtering: an
 // `EXISTS … AND NOT EXISTS …` pair over one outer relation returned
@@ -2415,8 +2415,7 @@ type CTEScan struct {
 // no runtime semantics change. The schema is the binding's (alias-
 // renamed) output — same column positions as the child's, so every
 // single-child plan walk treats it as a transparent pass-through and
-// only scope-aware readers (reconcileNLILayoutBody, execParamOwner-
-// Children) stop at it, exactly as they already stop at a separately
+// only scope-aware readers (execParamOwnerChildren) stop at it, exactly as they already stop at a separately
 // planned scope. M0146-0005w.
 type SubqueryScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.

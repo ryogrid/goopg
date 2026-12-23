@@ -203,6 +203,10 @@ input drops the column. In the trial, treating the set as unknown for nested bod
 sublink. P18-4 of document 14 replaces names by resolved columns and removes the cause; until then use "unknown" for both.
 A panic in planning should be an XX000 error of the statement and not the end of the session, whatever its cause.
 
+**Done.** The assertion is deleted, and with it the whole by-name pass (`reconcileNLILayout`, `reresolve*ByName`), which had no other caller. The set of needed columns is not "unknown" for nested bodies but complete:
+`collectPulledColumnNames` follows the bodies pulled up into a body, and `collectSublinkBodyNames` the derived tables in the FROM list of a sublink ("unknown" would have cost index-only scans).
+`planPanicAsError` in `Plan` and `PlanSchemaOnly` makes a panic an XX000 error and logs the stack; it sits in the planner and not in the postmaster because PL/pgSQL, foreign keys and DDL plan from inside the executor.
+
 ### 2.10 The value map of a scalar sublink
 
     SELECT o.a, (SELECT o.b FROM l1 m WHERE m.a=o.a) FROM l1 o                          -- 1, 1, 1; PostgreSQL 1, 2, 3
