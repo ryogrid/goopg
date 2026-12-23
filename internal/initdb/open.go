@@ -1040,9 +1040,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// ALTERs update their heap row in place — old-version xmax stamp +
 	// forward ctid + new version, one xl_heap_update record. Replay routes
 	// to replayDecodedXLogHeapUpdate(hot=false).
-	logHeapUpdate := func(rel storage.RelFileNode, oldBlk storage.BlockNumber, oldSlot uint16, newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, tupleBytes []byte) (storage.LSN, error) {
+	logHeapUpdate := func(rel storage.RelFileNode, oldBlk storage.BlockNumber, oldSlot uint16, newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, tupleBytes []byte, initPage bool) (storage.LSN, error) {
 		payload, err := xlog.EncodeHeapUpdatePGVis(rel, oldBlk, oldSlot, newBlk, newSlot, xmax, tupleBytes,
-			visibleCleared(rel, oldBlk), visibleCleared(rel, newBlk))
+			visibleCleared(rel, oldBlk), visibleCleared(rel, newBlk), initPage)
 		if err != nil {
 			return 0, err
 		}

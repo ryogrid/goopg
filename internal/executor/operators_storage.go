@@ -7514,7 +7514,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			ctx.Pool.MarkDirty(oldSlotBuf)
 		} else {
 			derr = ctx.Pool.MarkDirtyLogicalChange(oldSlotBuf, func() (storage.LSN, error) {
-				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes)
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false)
 			})
 		}
 		if ctx.FSM != nil {
@@ -7610,6 +7610,15 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			}
 			return newTID, aerr
 		}
+		// The first tuple of a page makes the page when it is replayed
+		// (log_heap_update's XLOG_HEAP_INIT_PAGE); a standby has no such page
+		// yet, and PostgreSQL ends with a PANIC without this.
+		lines, err := storage.PageLinePointerCount(newBuf.Page())
+		if err != nil {
+			unlockBoth()
+			return newTID, err
+		}
+		initPage := newSlot == 1 && lines == 1
 		if err := storage.PageSetHeapTupleCtid(newBuf.Page(), newSlot, storage.ItemPointer{Block: newBlk, Offset: newSlot}); err != nil {
 			unlockBoth()
 			return newTID, err
@@ -7624,7 +7633,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			ctx.Pool.MarkDirty(newBuf)
 		} else {
 			derr = ctx.Pool.MarkDirtyLogicalChange(newBuf, func() (storage.LSN, error) {
-				lsn, lerr := logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes)
+				lsn, lerr := logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage)
 				recLSN = lsn
 				return lsn, lerr
 			})
