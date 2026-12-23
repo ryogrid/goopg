@@ -3152,6 +3152,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: pg_extension reload: %w", err)
 	}
+	comments := func(heapDBOid uint32) error { return reloadCommentsFromHeap(mgr, cat, clog, heapDBOid, false) }
+	if err := errors.Join(comments(0), forEachCatalogDB(cat, comments)); err != nil {
+		_ = pool.Close()
+		_ = walWriter.Close()
+		_ = mgr.Close()
+		return nil, fmt.Errorf("goopg: pg_description reload: %w", err)
+	}
 	// B2.2 slice 4: conversions reload from their heap, after the routines (the
 	// conproc name fallback) and after the schemas.
 	if err := forEachCatalogDB(cat, func(heapDBOid uint32) error { return reloadUserConversionsFromHeap(mgr, cat, clog, heapDBOid) }); err != nil {

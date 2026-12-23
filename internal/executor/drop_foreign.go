@@ -152,11 +152,9 @@ func (d *foreignDDL) dropMembership(class, oid uint32) {
 }
 
 // forget removes the comment and the ACL of a dropped object.
-func (d *foreignDDL) forget(class, oid uint32) {
-	if _, ok := d.im.GetComment(class, oid, 0, commentDBOid(d.ctx)); ok {
-		d.im.SetComment(class, oid, 0, "", commentDBOid(d.ctx))
-	}
+func (d *foreignDDL) forget(class, oid uint32) error {
 	d.im.ForgetACL(catalog.ObjectACLKey(d.dbOid, oid))
+	return setComment(d.ctx, class, oid, 0, "")
 }
 
 func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) *dropObject {
@@ -174,8 +172,7 @@ func (d *foreignDDL) dropWrapperObject(o *ddlOp, f *catalog.ForeignDataWrapper) 
 				return concurrentUpdate()
 			}
 			deleteForeignRowByOID(d.ctx, pgFdwRelOID, f.OID)
-			d.forget(pgFdwRelOID, f.OID)
-			return nil
+			return d.forget(pgFdwRelOID, f.OID)
 		}}
 }
 
@@ -197,8 +194,7 @@ func (d *foreignDDL) dropServerObject(o *ddlOp, srv *catalog.ForeignServer) *dro
 				return concurrentUpdate()
 			}
 			deleteForeignRowByOID(d.ctx, pgForeignServerRelOID, srv.OID)
-			d.forget(pgForeignServerRelOID, srv.OID)
-			return nil
+			return d.forget(pgForeignServerRelOID, srv.OID)
 		}}
 }
 

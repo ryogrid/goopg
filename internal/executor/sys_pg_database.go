@@ -101,7 +101,7 @@ func DeletePgDatabaseCatalogRow(ctx *Context, oid uint32) error {
 	stampCatalogRows(ctx, pgDatabaseRel(), ctx.Tx.XID, func(data []byte) bool {
 		return len(data) >= 4 && binary.LittleEndian.Uint32(data[0:4]) == oid
 	})
-	return nil
+	return setComment(ctx, pgDatabaseClassOID, oid, 0, "")
 }
 
 // RenamePgDatabaseCatalogRow gives the pg_database row of rowOid the name

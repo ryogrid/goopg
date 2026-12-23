@@ -14080,9 +14080,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// obj_description(oid, name): system_functions.sql keys classoid on
 			// (SELECT oid FROM pg_class WHERE relname = $2 AND relnamespace =
 			// PGNSP); an unknown catalog name matches nothing → NULL. psql's
-			// \dn+ / \dT+ / \dL+ and pg_dump pass e.g. 'pg_namespace'. The
-			// one-argument form keeps the pg_class lookup.
-			classoid := uint32(1259)
+			// \dn+ / \dT+ / \dL+ and pg_dump pass e.g. 'pg_namespace'.
+			classoid := uint32(0)
+			if len(x.Args) == 1 {
+				if desc, found := im.CommentOfOID(objOID, commentDBOid(ctx)); found {
+					return NewStringDatum(desc), nil
+				}
+				return NullDatum, nil
+			}
 			if len(x.Args) >= 2 {
 				catArg, err := evalExprSlot(x.Args[1], slot, ctx)
 				if err != nil {

@@ -3127,6 +3127,8 @@ type CommentOnStmt struct {
 	Args        []FunctionArg // routine argument signature (ObjKind=function); nil for all other kinds
 	CastSource  string        // cast source type (ObjKind=cast); resolved to castsource OID at exec time
 	CastTarget  string        // cast target type (ObjKind=cast); resolved to casttarget OID at exec time
+	ArgTypes    []string      `dump:"omitempty"` // operand types (ObjKind=operator), "none" for a missing one
+	UsingMethod string        `dump:"omitempty"` // access method of an operator class or family; language of a transform
 	Description string        // comment text; empty string = IS NULL (delete comment)
 }
 

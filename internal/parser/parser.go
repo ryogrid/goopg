@@ -1477,31 +1477,11 @@ identLedStatement:
 			return ns, nil
 		case "comment":
 			p.advance() // consume "comment" token
-			// COMMENT ON {TABLE|INDEX|COLUMN|CONSTRAINT} … IS 'text'|NULL
-			// For supported object types, return a CommentOnStmt so the executor
-			// stores the description in pg_description. Unsupported types are
-			// accepted as a silent no-op. M0097-0023.
 			if !p.acceptKeyword(KwOn) {
-				// bare COMMENT (no ON) — skip to semicolon
-				for p.cur().Kind != TokenEOF {
-					if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-						break
-					}
-					p.advance()
-				}
-				return &CompatNoopStmt{pos: t.Pos, Tag: "COMMENT"}, nil
+				return nil, p.errSyntaxAtCur()
 			}
-			if cs, ok, err := p.parseCommentOnTail(t.Pos); ok || err != nil {
-				return cs, err
-			}
-			// Unsupported object type — consume rest as no-op.
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
-			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "COMMENT"}, nil
+			cs, _, err := p.parseCommentOnTail(t.Pos)
+			return cs, err
 		case "security":
 			// SECURITY LABEL [FOR provider] ON <object> IS 'text'|NULL. goopg
 			// loads no security-label providers (no C extension mechanism to
@@ -2584,8 +2564,110 @@ func (p *parser) parseCommentOnTail(pos int) (Stmt, bool, error) {
 			return nil, true, err
 		}
 		cs.Args = args
+	case p.acceptIdentKeyword("aggregate"), p.acceptIdentKeyword("procedure"), p.acceptKeyword(KwProcedure), p.acceptIdentKeyword("routine"):
+		cs.ObjKind = strings.ToLower(p.peek(-1).Value)
+		name, err := p.parseObjectName()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = name
+		if cs.ObjKind == "aggregate" && p.cur().Kind == TokenSymbol && p.cur().Value == "(" && p.peek(1).Value == "*" {
+			p.advance()
+			p.advance()
+			if !p.acceptSymbol(")") {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			cs.Args = []FunctionArg{}
+		} else if cs.Args, err = p.parseFunctionArgList(); err != nil {
+			return nil, true, err
+		}
+	case p.acceptIdentKeyword("operator"):
+		if p.acceptIdentKeyword("class") || p.acceptIdentKeyword("family") {
+			cs.ObjKind = "operator " + strings.ToLower(p.peek(-1).Value)
+			name, err := p.parseObjectName()
+			if err != nil {
+				return nil, true, err
+			}
+			cs.ObjName = name
+			if !p.acceptKeyword(KwUsing) {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			method, err := p.parseIdent()
+			if err != nil {
+				return nil, true, err
+			}
+			cs.UsingMethod = identText(method)
+			break
+		}
+		cs.ObjKind = "operator"
+		name, args, err := p.parseOperatorWithArgs()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName, cs.ArgTypes = name, args
+	case p.acceptIdentKeyword("text"):
+		if !p.acceptIdentKeyword("search") {
+			return nil, true, p.errSyntaxAtCur()
+		}
+		kind := strings.ToLower(p.cur().Value)
+		switch kind {
+		case "configuration", "dictionary", "parser", "template":
+		default:
+			return nil, true, p.errSyntaxAtCur()
+		}
+		p.advance()
+		cs.ObjKind = "text search " + kind
+		name, err := p.parseObjectName()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = name
+	case p.acceptIdentKeyword("transform"):
+		cs.ObjKind = "transform"
+		if !p.acceptKeyword(KwFor) {
+			return nil, true, p.errSyntaxAtCur()
+		}
+		cs.CastSource = p.parseSimpleTypeName(KwLanguage)
+		if !p.acceptKeyword(KwLanguage) {
+			return nil, true, p.errSyntaxAtCur()
+		}
+		lang, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.UsingMethod = identText(lang)
+	case p.acceptIdentKeyword("conversion"):
+		cs.ObjKind = "conversion"
+		name, err := p.parseObjectName()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = name
 	default:
-		return nil, false, nil
+		switch kind := strings.ToLower(p.cur().Value); kind {
+		case "event":
+			p.advance()
+			if !p.acceptKeyword(KwTrigger) {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			cs.ObjKind = "event trigger"
+		case "procedural":
+			p.advance()
+			if !p.acceptKeyword(KwLanguage) {
+				return nil, true, p.errSyntaxAtCur()
+			}
+			cs.ObjKind = "language"
+		case "database", "language", "publication", "role", "subscription", "tablespace":
+			p.advance()
+			cs.ObjKind = kind
+		default:
+			return nil, true, p.errSyntaxAtCur()
+		}
+		name, err := p.parseIdent()
+		if err != nil {
+			return nil, true, err
+		}
+		cs.ObjName = ObjectName{pos: name.Pos, Name: identText(name)}
 	}
 	// IS 'text' | IS NULL
 	if !p.acceptKeyword(KwIs) {

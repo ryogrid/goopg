@@ -287,6 +287,9 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	slot, err := o.execute()
 	if err == nil {
+		err = o.deleteCommentsOfDropped()
+	}
+	if err == nil {
 		err = keepOldDefinitions()
 	}
 	return slot, err
@@ -656,6 +659,9 @@ func (o *ddlOp) execDropTablespace(s *parser.DropTablespaceStmt) error {
 	// emit RM_TBLSPC XLOG_TBLSPC_DROP for the directory removal. A restart's
 	// pg_tablespace heap reload skips the now-dead row, so the drop persists.
 	deleteTablespaceCatalogRow(o.ctx, oid)
+	if err := setComment(o.ctx, pgTablespaceClassOID, oid, 0, ""); err != nil {
+		return err
+	}
 	deleteShdependRowsForObject(o.ctx, pgTablespaceClassID, oid)
 	if o.ctx.WAL != nil {
 		rec, encErr := xlog.EncodeTblspcDropPG(oid, o.ctx.Tx.XID)
@@ -5677,7 +5683,9 @@ afterExistsCheck:
 					newStat.Owner = o.currentDDLOwnerOID()
 					// Copy any existing comment for this statistics object.
 					if desc, ok := im.GetComment(oidPgStatExt, srcStat.OID, 0, commentDBOid(o.ctx)); ok && desc != "" {
-						im.SetComment(oidPgStatExt, newStat.OID, 0, desc, commentDBOid(o.ctx))
+						if err := setComment(o.ctx, oidPgStatExt, newStat.OID, 0, desc); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -5936,7 +5944,9 @@ afterExistsCheck:
 					}
 					for _, dstIdx := range dstIndexes {
 						if likeIndexColsMatch(srcIdx.Columns, dstIdx.Columns) {
-							im.SetComment(oidPgClass, dstIdx.OID, 0, desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgClass, dstIdx.OID, 0, desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -5952,7 +5962,9 @@ afterExistsCheck:
 					}
 					for _, dstNC := range tbl.NamedChecks {
 						if strings.EqualFold(srcNC.Name, dstNC.Name) && dstNC.OID != 0 {
-							im.SetComment(oidPgConstraint, dstNC.OID, 0, desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgConstraint, dstNC.OID, 0, desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -5969,7 +5981,9 @@ afterExistsCheck:
 					}
 					for _, dstNN := range tbl.NotNullConstraints {
 						if strings.EqualFold(srcNN.ColName, dstNN.ColName) && dstNN.OID != 0 {
-							im.SetComment(oidPgConstraint, dstNN.OID, 0, desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgConstraint, dstNN.OID, 0, desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -5982,7 +5996,9 @@ afterExistsCheck:
 					}
 					for j, dstCol := range tbl.Columns {
 						if strings.EqualFold(srcCol.Name, dstCol.Name) {
-							im.SetComment(oidPgClass, tbl.OID, int32(j+1), desc, commentDBOid(o.ctx))
+							if err := setComment(o.ctx, oidPgClass, tbl.OID, int32(j+1), desc); err != nil {
+								return err
+							}
 							break
 						}
 					}
@@ -22573,6 +22589,15 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					famMethodOID := catalog.AccessMethodOIDByName(method)
 					dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 					if fam, found := im.LookupUserOperatorFamily(famSchema, name.Name, famMethodOID, dbOid); found {
+						// Its classes are auto-dependent on it.
+						for _, oc := range im.ListUserOperatorClasses() {
+							if oc.FamilyOID != fam.OID || catalog.NamespaceDBOid(oc.DBOid) != dbOid {
+								continue
+							}
+							im.RemoveOpClass(oc.Name)
+							im.DropUserOperatorClass(cmpOrPublic(im.SchemaNameForOID(oc.NamespaceOID)), oc.Name, famMethodOID, dbOid)
+							deleteOpclassFamilyRowByOID(o.ctx, pgOpclassRelOID, oc.OID)
+						}
 						im.DropUserOperatorFamily(famSchema, name.Name, famMethodOID, dbOid)
 						// B2.2 slice 5: stamp xmax on the family's
 						// pg_opfamily heap row (kind 92 retired).
@@ -24063,6 +24088,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 				return err
 			}
 			cs := im.RegisterCast(s.ArgTypes[0], s.ArgTypes[1], s.CastContext, s.CastMethod, funcOID)
+			cs.SourceOID, cs.TargetOID = operandTypeOID(o.ctx, s.ArgTypes[0]), operandTypeOID(o.ctx, s.ArgTypes[1])
 			// DU-002 restart-persistence follow-up: goopg's CREATE CAST is a
 			// catalog-only side effect with no per-cast file namespace, so
 			// record a WAL event the recovery driver
@@ -24073,9 +24099,10 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			// index entries (kind 38 retired); the startup reload
 			// reconstructs the registry from the heap.
 			if catalogHeapSyncAvailable(o.ctx) {
-				if writeCastCatalogRow(o.ctx, cs) == nil {
-					mirrorCastCatalogFiles(o.ctx)
+				if err := writeCastCatalogRow(o.ctx, cs); err != nil {
+					return fmt.Errorf("pg_cast: %w", err)
 				}
+				mirrorCastCatalogFiles(o.ctx)
 			}
 		}
 	case "schema":
@@ -25042,7 +25069,6 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 	const (
 		oidPgClass        = 1259 // pg_class: tables, indexes, views, sequences, matviews
 		oidPgType         = 1247 // pg_type: user types (enum) and domains
-		oidPgProc         = 1255 // pg_proc: functions and procedures
 		oidPgConstraint   = 2606 // pg_constraint
 		oidPgNamespace    = 2615 // pg_namespace: schemas
 		oidPgStatisticExt = 3381 // pg_statistic_ext
@@ -25066,20 +25092,19 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		return &ExecError{Code: "42P01", Pos: s.Pos(),
 			Message: fmt.Sprintf("relation %q does not exist", s.ObjName.String())}
 	}
-	switch s.ObjKind {
-	case "table", "view", "sequence", "materialized view", "foreign table":
-		// Views, sequences, materialized views, and foreign tables are all
-		// pg_class relations stored in the same table registry as ordinary
-		// tables (foreign tables are relkind='f', CREATE FOREIGN TABLE, DU-002
-		// slice 417/418), so they share the classoid (1259) and LookupTable
-		// path. pg_dump chooses the COMMENT ON keyword from relkind (relkind='m'
-		// → MATERIALIZED VIEW, relkind='f' → FOREIGN TABLE); the stored
-		// pg_description row is keyword-agnostic. DU-002 slices 145, 146, 435.
-		tbl, ok := o.lookupTableWithSearch(s.ObjName)
-		if !ok {
-			return undefinedRelation()
+	if class, oid, ok := o.builtinCommentTarget(s); ok {
+		if role := currentRoleOID(im, o.ctx); !im.IsSuperuser(role) {
+			return notOwner(s.ObjKind, s.ObjName.Name)
 		}
-		im.SetComment(oidPgClass, tbl.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, class, oid, 0, s.Description)
+	}
+	switch s.ObjKind {
+	case "table", "view", "sequence", "materialized view", "foreign table", "index":
+		oid, err := o.commentRelation(s)
+		if err != nil {
+			return err
+		}
+		return setComment(o.ctx, oidPgClass, oid, 0, s.Description)
 	case "type":
 		// User-defined types live in pg_type (classoid 1247). goopg's only
 		// user types are enums; resolve the enum OID. Without this a COMMENT ON
@@ -25090,7 +25115,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(oidPgType, et.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgType, et.OID, 0, s.Description)
 	case "domain":
 		// Domains live in pg_type (typtype='d', classoid 1247). pg_dump picks the
 		// DOMAIN keyword from typtype; the stored pg_description row is
@@ -25100,7 +25125,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(oidPgType, dom.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgType, dom.OID, 0, s.Description)
 	case "large object":
 		// get_object_address's OBJECT_LARGEOBJECT arm (42704 when missing),
 		// then check_object_ownership: owner (or a member of it) unless
@@ -25125,7 +25150,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if !loCompatPrivileges(o.ctx) && !im.IsSuperuser(role) && role != owner && !im.HasPrivsOfRole(role, owner) {
 			return &ExecError{Code: "42501", Message: fmt.Sprintf("must be owner of large object %d", loid)}
 		}
-		im.SetComment(largeObjectRelationOID, loid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, largeObjectRelationOID, loid, 0, s.Description)
 	case "schema":
 		// Schemas live in pg_namespace (classoid 2615). Without this, a COMMENT
 		// ON SCHEMA was silently swallowed and never reached pg_description, so
@@ -25135,7 +25160,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "3F000", Pos: s.Pos(),
 				Message: fmt.Sprintf("schema %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgNamespace, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgNamespace, oid, 0, s.Description)
 	case "access method":
 		// Access methods live in pg_am (classoid 2601). pg_dump's
 		// dumpAccessMethod keys the comment lookup on the AM's catalogId
@@ -25151,7 +25176,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("access method %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgAm, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgAm, oid, 0, s.Description)
 	case "server":
 		// Foreign servers live in pg_foreign_server (classoid 1417). pg_dump's
 		// dumpForeignServer keys the comment lookup on the server's catalogId
@@ -25162,7 +25187,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("server %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgForeignSrv, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgForeignSrv, oid, 0, s.Description)
 	case "foreign data wrapper":
 		// Foreign-data wrappers live in pg_foreign_data_wrapper (classoid 2328).
 		// pg_dump's dumpForeignDataWrapper keys the comment lookup on the FDW's
@@ -25174,7 +25199,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("foreign-data wrapper %q does not exist", s.ObjName.Name)}
 		}
-		im.SetComment(oidPgFdw, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgFdw, oid, 0, s.Description)
 	case "extension":
 		// Extensions live in pg_extension (classoid 3079). pg_dump's dumpExtension
 		// keys the comment lookup on the extension's catalogId
@@ -25190,7 +25215,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 				return err
 			}
 		}
-		im.SetComment(oidPgExtension, oid, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgExtension, oid, 0, s.Description)
 	case "collation":
 		// Collations live in pg_collation (classoid 3456). pg_dump's dumpCollation
 		// keys the comment lookup on the collation's catalogId
@@ -25202,10 +25227,14 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		// slice 390.
 		uc, ok := im.CollationAttrsByName(s.ObjName.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if !ok || uc.OID == 0 {
+			enc, err := evalGetDatabaseEncoding(o.ctx)
+			if err != nil {
+				return err
+			}
 			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("collation %q for encoding %q does not exist", s.ObjName.String(), "UTF8")}
+				Message: fmt.Sprintf("collation \"%s\" for encoding \"%s\" does not exist", s.ObjName.String(), enc.StringValue())}
 		}
-		im.SetComment(oidPgCollation, uc.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgCollation, uc.OID, 0, s.Description)
 	case "conversion":
 		// Conversions live in pg_conversion (classoid 2607, DU-002 slice 399).
 		// This case was entirely missing — the switch's implicit no-op
@@ -25218,7 +25247,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("conversion %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(pgConversionRelOID, uconv.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, pgConversionRelOID, uconv.OID, 0, s.Description)
 	case "cast":
 		// Casts live in pg_cast (classoid 2605). pg_dump's dumpCast keys the
 		// comment lookup on the cast's catalogId (tableoid=pg_cast=2605) and
@@ -25238,22 +25267,34 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("cast from type %s to type %s does not exist", fromCanon, toCanon)}
 		}
-		im.SetComment(oidPgCast, cst.OID, 0, s.Description, commentDBOid(o.ctx))
-	case "index":
-		idx, ok := o.lookupIndexWithSearch(s.ObjName)
-		if !ok {
-			return undefinedRelation()
-		}
-		im.SetComment(oidPgClass, idx.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgCast, cst.OID, 0, s.Description)
 	case "column":
 		tbl, ok := o.lookupTableWithSearch(s.ObjName)
 		if !ok {
+			ct := im.LookupCompositeType(s.ObjName.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if ct != nil && ct.RelOID != 0 && (s.ObjName.Schema == "" || s.ObjName.Schema == cmpOrPublic(im.SchemaNameForOID(ct.NamespaceOID))) {
+				for i, f := range ct.Fields {
+					if f.Name == s.SubName {
+						return setComment(o.ctx, oidPgClass, ct.RelOID, int32(i+1), s.Description)
+					}
+				}
+				return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", s.SubName, ct.Name)}
+			}
+		}
+		if !ok {
+			if idx, isIndex := im.LookupIndex(s.ObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); isIndex {
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot set comment on relation \"%s\"", idx.Name),
+					Detail: "This operation is not supported for indexes."}
+			}
 			return undefinedRelation()
+		}
+		if tbl.IsSequence {
+			return &ExecError{Code: "42809", Message: fmt.Sprintf("cannot set comment on relation \"%s\"", tbl.Name),
+				Detail: "This operation is not supported for sequences."}
 		}
 		for i, col := range tbl.Columns {
 			if strings.EqualFold(col.Name, s.SubName) {
-				im.SetComment(oidPgClass, tbl.OID, int32(i+1), s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgClass, tbl.OID, int32(i+1), s.Description)
 			}
 		}
 		return &ExecError{Code: "42703", Pos: s.Pos(),
@@ -25312,8 +25353,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if err := o.checkCommentObjectOwnerOID(tbl.OwnerOID(), "relation", tbl.Name); err != nil {
 			return err
 		}
-		im.SetComment(oidPgConstraint, constrOID, 0, s.Description, commentDBOid(o.ctx))
-		return nil
+		return setComment(o.ctx, oidPgConstraint, constrOID, 0, s.Description)
 	case "domain constraint":
 		// COMMENT ON CONSTRAINT <name> ON DOMAIN <domain> IS '...'. PG resolves
 		// the domain type FIRST (get_object_address's OBJECT_DOMCONSTRAINT case,
@@ -25346,8 +25386,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		if err := o.checkCommentObjectOwnerOID(dom.OwnerOrDefault(), "type", dom.Name); err != nil {
 			return err
 		}
-		im.SetComment(oidPgConstraint, constrOID, 0, s.Description, commentDBOid(o.ctx))
-		return nil
+		return setComment(o.ctx, oidPgConstraint, constrOID, 0, s.Description)
 	case "trigger":
 		// Triggers live in pg_trigger (classoid 2620). pg_dump's dumpTrigger keys
 		// the comment lookup on the trigger's catalogId.tableoid (pg_trigger =
@@ -25360,8 +25399,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		for _, trig := range tbl.Triggers {
 			if strings.EqualFold(trig.Name, s.SubName) && trig.OID != 0 {
-				im.SetComment(oidPgTrigger, trig.OID, 0, s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgTrigger, trig.OID, 0, s.Description)
 			}
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -25378,8 +25416,7 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		for _, pol := range tbl.Policies {
 			if strings.EqualFold(pol.Name, s.SubName) && pol.OID != 0 {
-				im.SetComment(oidPgPolicy, pol.OID, 0, s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgPolicy, pol.OID, 0, s.Description)
 			}
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -25397,40 +25434,20 @@ func (o *ddlOp) execCommentOn(s *parser.CommentOnStmt) error {
 		}
 		for _, r := range tbl.Rules {
 			if strings.EqualFold(r.Name, s.SubName) && r.OID != 0 {
-				im.SetComment(oidPgRewrite, r.OID, 0, s.Description, commentDBOid(o.ctx))
-				return nil
+				return setComment(o.ctx, oidPgRewrite, r.OID, 0, s.Description)
 			}
 		}
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("rule %q for relation %q does not exist", s.SubName, tbl.Name)}
 	case "statistics":
-		stat, ok := im.LookupStatistics(s.ObjName.Name)
+		stat, ok := im.LookupStatistics(s.ObjName.String())
 		if !ok {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("statistics object %q does not exist", s.ObjName.String())}
 		}
-		im.SetComment(oidPgStatisticExt, stat.OID, 0, s.Description, commentDBOid(o.ctx))
-	case "function":
-		// Functions live in pg_proc (classoid 1255). Resolve the routine by
-		// name + argument signature (mirrors DROP FUNCTION's resolution) so the
-		// correct overload is keyed. DU-002 slice 147.
-		rs := im.Routines()
-		if rs == nil {
-			return &ExecError{Code: "42883", Pos: s.Pos(),
-				Message: fmt.Sprintf("function %s does not exist", commentOnFuncSig(s))}
-		}
-		argTypes := make([]catalog.Type, len(s.Args))
-		for i, a := range s.Args {
-			argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-		}
-		r, ok := rs.LookupWithArgModes(s.ObjName, argTypes, funcArgModes(s.Args), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if !ok || r == nil {
-			return &ExecError{Code: "42883", Pos: s.Pos(),
-				Message: fmt.Sprintf("function %s does not exist", commentOnFuncSig(s))}
-		}
-		im.SetComment(oidPgProc, r.OID, 0, s.Description, commentDBOid(o.ctx))
+		return setComment(o.ctx, oidPgStatisticExt, stat.OID, 0, s.Description)
 	}
-	return nil
+	return o.commentOnNamed(s)
 }
 
 // commentOnFuncSig renders "name(type1, type2)" for a COMMENT ON FUNCTION

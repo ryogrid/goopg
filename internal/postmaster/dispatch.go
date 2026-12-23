@@ -2110,8 +2110,6 @@ func compatNoopCommandTag(sql string) (string, bool) {
 		return "ALTER DATABASE", true
 	case strings.HasPrefix(norm, "drop database "):
 		return "DROP DATABASE", true
-	case strings.HasPrefix(norm, "comment on "):
-		return "COMMENT", true
 	case strings.HasPrefix(norm, "security label "):
 		return "SECURITY LABEL", true
 	}

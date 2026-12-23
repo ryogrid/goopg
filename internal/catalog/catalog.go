@@ -4427,6 +4427,7 @@ var BuiltinTSDictOID = map[string]uint32{
 // snowball stemming) instead of erroring 42704 "does not exist". DU-002
 // follow-up (M0134-0068).
 var BuiltinTSConfigLanguages = map[string]bool{
+	"simple": true,
 	"arabic":     true,
 	"armenian":   true,
 	"basque":     true,
@@ -5372,6 +5373,44 @@ func (c *InMemory) SystemCatalogOID(name string) (uint32, bool) {
 	return 0, false
 }
 
+// ReplaceComments makes rows, read from pg_description of dbOid or, for 0, from
+// pg_shdescription, the comments of that database.
+func (c *InMemory) ReplaceComments(dbOid uint32, rows []CommentRow) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stored := make(map[commentKey]bool, len(rows))
+	builtin := false
+	for _, r := range rows {
+		stored[commentKey{DBOid: dbOid, ClassOID: r.ClassOID, ObjOID: r.ObjOID, ObjSubID: r.ObjSubID}] = true
+		builtin = builtin || r.ObjOID < FirstUserOID
+	}
+	var hidden []commentKey
+	for k, text := range c.comments {
+		switch {
+		case k.DBOid == commentEveryDB:
+			// A cluster of an old goopg has no row for its built-in objects.
+			if k.DBOid = dbOid; dbOid != 0 && builtin && text != "" && !stored[k] {
+				hidden = append(hidden, k)
+			}
+		case k.DBOid == dbOid && !stored[k] && (builtin || k.ObjOID >= FirstUserOID):
+			delete(c.comments, k)
+		}
+	}
+	for _, k := range hidden {
+		c.comments[k] = ""
+	}
+	for _, r := range rows {
+		k := commentKey{DBOid: dbOid, ClassOID: r.ClassOID, ObjOID: r.ObjOID, ObjSubID: r.ObjSubID}
+		seed := k
+		seed.DBOid = commentEveryDB
+		if text, ok := c.comments[seed]; ok && text == r.Description {
+			delete(c.comments, k)
+		} else {
+			c.comments[k] = r.Description
+		}
+	}
+}
+
 func (c *InMemory) GetComment(classoid, objoid uint32, objsubid int32, dbOid ...uint32) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -5385,6 +5424,39 @@ func (c *InMemory) GetComment(classoid, objoid uint32, objsubid int32, dbOid ...
 	k.DBOid = commentEveryDB
 	v, ok := c.comments[k]
 	return v, ok
+}
+
+// OwnComments are the comments of database dbOid that differ from initdb's; a
+// removed one has an empty text.
+func (c *InMemory) OwnComments(dbOid uint32) []CommentRow {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []CommentRow
+	for k, text := range c.comments {
+		if k.DBOid == NamespaceDBOid(dbOid) {
+			out = append(out, CommentRow{ObjOID: k.ObjOID, ClassOID: k.ClassOID, ObjSubID: k.ObjSubID, Description: text})
+		}
+	}
+	return out
+}
+
+// CommentOfOID is obj_description with the OID alone: the comment of an object
+// of any catalog but the shared ones.
+func (c *InMemory) CommentOfOID(oid uint32, dbOid uint32) (string, bool) {
+	c.mu.RLock()
+	classes := map[uint32]bool{}
+	for k := range c.comments {
+		if k.ObjOID == oid && k.DBOid != 0 {
+			classes[k.ClassOID] = true
+		}
+	}
+	c.mu.RUnlock()
+	for _, class := range slices.Sorted(maps.Keys(classes)) {
+		if text, ok := c.GetComment(class, oid, 0, dbOid); ok {
+			return text, true
+		}
+	}
+	return "", false
 }
 
 // AllComments returns the comments pg_description and pg_shdescription show
@@ -12135,11 +12207,12 @@ func (c *InMemory) registerSystemTables() {
 		out := make([][]string, 0, len(seedPgCastRows)+len(casts))
 		out = append(out, seedPgCastRows...)
 		for _, cs := range casts {
+			source, target := cs.TypeOIDs()
 			out = append(out, []string{
-				strconv.FormatUint(uint64(cs.OID), 10),                       // oid
-				strconv.FormatUint(uint64(TypeNameToOID(cs.SourceType)), 10), // castsource
-				strconv.FormatUint(uint64(TypeNameToOID(cs.TargetType)), 10), // casttarget
-				strconv.FormatUint(uint64(cs.FuncOID), 10),                   // castfunc (0 unless WITH FUNCTION)
+				strconv.FormatUint(uint64(cs.OID), 10),     // oid
+				strconv.FormatUint(uint64(source), 10),     // castsource
+				strconv.FormatUint(uint64(target), 10),     // casttarget
+				strconv.FormatUint(uint64(cs.FuncOID), 10), // castfunc (0 unless WITH FUNCTION)
 				cs.Context, // castcontext
 				cs.Method,  // castmethod
 			})
@@ -15416,14 +15489,15 @@ func (c *InMemory) DropTransformDuringRecovery(typeName, lang string) {
 // past it so subsequent allocations do not collide. Re-applying a record for
 // a cast that already exists just refreshes its fields. Mirrors
 // RegisterTransformDuringRecovery. DU-002 restart-persistence follow-up.
-func (c *InMemory) RegisterCastDuringRecovery(source, target, context, method string, oid, funcOID uint32) {
+func (c *InMemory) RegisterCastDuringRecovery(source, target, context, method string, oid, funcOID, sourceOID, targetOID uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.casts == nil {
 		c.casts = make(map[string]*Cast)
 	}
 	key := castKey(source, target)
-	c.casts[key] = &Cast{OID: oid, SourceType: source, TargetType: target, Context: context, Method: method, FuncOID: funcOID}
+	c.casts[key] = &Cast{OID: oid, SourceType: source, TargetType: target, Context: context, Method: method, FuncOID: funcOID,
+		SourceOID: sourceOID, TargetOID: targetOID}
 	if oid >= c.nextOID {
 		c.nextOID = oid + 1
 	}
@@ -19450,6 +19524,10 @@ func RoutineConfigArrayLiteral(cfg []string) string {
 // the definition through pg_dump (pg_cast virtual view → getCasts/dumpCast).
 // DU-002 slice 395.
 type Cast struct {
+	// SourceOID and TargetOID are castsource and casttarget; 0 where the cast
+	// was registered by name alone.
+	SourceOID, TargetOID uint32
+
 	OID        uint32 // pg_cast.oid (assigned from the catalog OID counter; > last builtin so pg_dump dumps it)
 	SourceType string // the parsed source type name; resolved to castsource OID via TypeNameToOID at render time
 	TargetType string // the parsed target type name; resolved to casttarget OID at render time
@@ -19478,6 +19556,18 @@ func castKey(source, target string) string {
 	return castKeyTypeName(source) + "\x00" + castKeyTypeName(target)
 }
 
+// TypeOIDs is castsource and casttarget.
+func (c *Cast) TypeOIDs() (source, target uint32) {
+	source, target = c.SourceOID, c.TargetOID
+	if source == 0 {
+		source = TypeNameToOID(c.SourceType)
+	}
+	if target == 0 {
+		target = TypeNameToOID(c.TargetType)
+	}
+	return source, target
+}
+
 // castKeyTypeName canonicalizes a single type name for castKey. TypeNameToOID
 // falls back to OIDText for any name it doesn't recognize as a builtin
 // synonym (its documented "safe fallback"), so naively keying on its result
@@ -19488,6 +19578,7 @@ func castKey(source, target string) string {
 // lowercased name verbatim to preserve per-type distinctness.
 func castKeyTypeName(name string) string {
 	lower := strings.ToLower(strings.TrimSpace(name))
+	lower = strings.TrimPrefix(strings.TrimPrefix(lower, "public."), "pg_catalog.")
 	oid := TypeNameToOID(lower)
 	if oid == OIDText && lower != "text" {
 		return lower

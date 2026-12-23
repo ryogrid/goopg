@@ -19,7 +19,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
-	"github.com/goopg/goopg/internal/extension"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/nodes"
@@ -3205,6 +3204,9 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 		if et, ok := cat.LookupEnumByOID(oid); ok && et != nil {
 			return et.Name
 		}
+		if ct, ok := cat.LookupCompositeTypeByOID(oid); ok {
+			return ct.Name
+		}
 		return ""
 	}
 	for _, raw := range rows {
@@ -3214,7 +3216,7 @@ func reloadUserCastsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *
 			continue // endpoint type gone (dropped) — dead cast
 		}
 		cat.CatalogRowDB(cr.oid, catalog.NamespaceDBOid(heapDBOid))
-		cat.RegisterCastDuringRecovery(src, tgt, cr.context, cr.method, cr.oid, cr.funcOID)
+		cat.RegisterCastDuringRecovery(src, tgt, cr.context, cr.method, cr.oid, cr.funcOID, cr.source, cr.target)
 	}
 	return nil
 }
@@ -4665,10 +4667,6 @@ func reloadUserExtensionsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 		} else if _, err := cat.CreateExtension(e); err != nil {
 			return err
 		}
-		// Comments are not stored; this is the one CREATE EXTENSION made.
-		if x, ok := extension.Find(e.Name); ok && e.OID >= catalog.FirstUserOID {
-			cat.SetComment(3079, e.OID, 0, x.Comment, catalog.NamespaceDBOid(heapDBOid))
-		}
 	}
 	return reloadExtensionMembersFromHeap(mgr, cat, clog, heapDBOid)
 }
@@ -4787,6 +4785,9 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 	// A replayed pg_database change (shared, key 0) refreshes the database
 	// list: CREATE DATABASE / DROP DATABASE on the primary (M0149-0032f).
 	if dbOid == 0 {
+		if err := reloadCommentsFromHeap(r.StorageMgr, cat, clog, 0, true); err != nil {
+			return err
+		}
 		if err := reloadDatabasesFromHeapMode(r.StorageMgr, cat, clog, true); err != nil {
 			return err
 		}
@@ -4835,6 +4836,9 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 	// from the replayed pages (M0149-0077a); known ones are left to the
 	// sequence replay hook.
 	if err := reloadSequencesFromHeapMode(r.StorageMgr, cat, clog, heapDB, true); err != nil {
+		return err
+	}
+	if err := reloadCommentsFromHeap(r.StorageMgr, cat, clog, heapDB, true); err != nil {
 		return err
 	}
 	// GRANT and REVOKE on the primary (M0146-0161).
