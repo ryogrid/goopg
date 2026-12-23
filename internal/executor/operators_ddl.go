@@ -5501,6 +5501,11 @@ afterExistsCheck:
 			parentOIDs = append(parentOIDs, parent.OID)
 		}
 		tbl.InheritsParentOIDs = parentOIDs
+		for _, parent := range inheritParents {
+			if err := markHasSubclass(o.ctx, parent); err != nil {
+				return err
+			}
+		}
 			// Write pg_depend rows so pg_dump's dependency-based topological
 			// sort outputs parent tables before children. DU-002 (M0119-0004).
 			for _, parentOID := range parentOIDs {

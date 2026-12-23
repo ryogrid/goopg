@@ -6001,6 +6001,14 @@ func (c *InMemory) InheritanceChildren(parentOID uint32, dbOid ...uint32) []*Tab
 	return ts
 }
 
+// HasInheritanceChildren is pg_class.relhassubclass of a table that is not
+// partitioned.
+func (c *InMemory) HasInheritanceChildren(oid uint32) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.inheritanceChildren[oid]) > 0
+}
+
 func (c *InMemory) inheritanceChildrenUntracked(parentOID uint32, dbOid ...uint32) []*Table {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

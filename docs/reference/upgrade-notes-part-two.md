@@ -346,6 +346,23 @@ taken from the wrong column. Whatever was computed or copied from them
 with the older version should be checked. Rows that it wrote into a table with
 dropped columns may be damaged; look at them with PostgreSQL.
 
+**Rows that PostgreSQL leaves out without an error.** Older versions did not note in the
+catalog that a table has partitions or child tables. PostgreSQL then does not look for
+them: a partitioned table is empty, and a table with `INHERITS` children has its own rows
+only. goopg shows all rows. New tables are right. For the others, before PostgreSQL opens
+the directory, stop the server, make a copy and run
+
+```
+goopg check-partitions -D <data-directory> --convert
+```
+
+It names each table it corrects (`noted for PostgreSQL that it has child tables`). To
+see in PostgreSQL whether any is left (no row should come back):
+
+```sql
+SELECT DISTINCT inhparent::regclass FROM pg_inherits JOIN pg_class ON oid = inhparent WHERE NOT relhassubclass;
+```
+
 **Tables that PostgreSQL does not find.** This affects directories in which the older
 goopg rolled back an `ALTER TABLE`, a `CREATE INDEX` or the like, and that PostgreSQL
 opened afterwards. The older version marked the old catalog rows as deleted at once,

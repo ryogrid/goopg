@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // changeableInheritance is ATPrepAddInherit; ATExecDropInherit has the check
@@ -139,6 +139,9 @@ func setInheritance(ctx *Context, im *catalog.InMemory, parent, child *catalog.T
 		if err := writeInheritsDependRow(ctx, child.OID, parent.OID); err != nil {
 			return err
 		}
+		if err := markHasSubclass(ctx, parent); err != nil {
+			return err
+		}
 	} else {
 		unmergeNotNullOnDetach(parent, child)
 		child.InheritsParentOIDs = slices.DeleteFunc(slices.Clone(parents), func(oid uint32) bool { return oid == parent.OID })
@@ -158,6 +161,14 @@ func setInheritance(ctx *Context, im *catalog.InMemory, parent, child *catalog.T
 		}
 	}
 	return resyncPartitionLinkCtx(ctx, child)
+}
+
+// markHasSubclass is SetRelationHasSubclass, called after a child was added.
+func markHasSubclass(ctx *Context, parent *catalog.Table) error {
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && len(im.InheritanceChildren(parent.OID, ctxSeqDBOid(ctx))) > 1 {
+		return nil
+	}
+	return resyncTableClassHeapRowForIndexSet(ctx, parent)
 }
 
 func deleteInheritsDependRow(ctx *Context, childOID, parentOID uint32) error {

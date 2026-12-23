@@ -538,6 +538,8 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	if catalog.RelkindHasStorage(relkind) {
 		relfilenode = int64(tbl.FileOID())
 	}
+	im, _ := underlyingInMemory(cat)
+	hasSubclass := tbl.PartitionMethod != "" || im != nil && im.HasInheritanceChildren(tbl.OID)
 	isPartition := tbl.PartitionParentOID != 0
 	if !isPartition {
 		// ATTACH PARTITION registers the link without setting
@@ -621,7 +623,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(pgClassRelchecks(cat, tbl)),         // relchecks
 		NewBoolDatum(tbl.RuleIsCanonical),               // relhasrules (M0123-S3: true iff a canonical pg_node_tree ev_action was written)
 		NewBoolDatum(len(tbl.Triggers)+len(tbl.InternalTriggers) > 0), // relhastriggers
-		NewBoolDatum(tbl.PartitionMethod != ""),          // relhassubclass (PG does not look for partitions without it)
+		NewBoolDatum(hasSubclass),                        // relhassubclass (PG does not look for children without it)
 		NewBoolDatum(tbl.RowSecurity),                   // relrowsecurity (DU-002 slice 322)
 		NewBoolDatum(tbl.ForceRowSecurity),              // relforcerowsecurity (DU-002 slice 322)
 		NewBoolDatum(!tbl.IsMatView || tbl.IsPopulated), // relispopulated (02e item A: faithful for matviews; true for all else)
@@ -767,7 +769,7 @@ func buildUserPGClassRowForIndex(cat catalog.Catalog, idx *catalog.Index, dbOid 
 		NewIntDatum(0),                        // relchecks
 		NewBoolDatum(false),                   // relhasrules
 		NewBoolDatum(false),                   // relhastriggers
-		NewBoolDatum(false),                   // relhassubclass
+		NewBoolDatum(catalog.IndexRelkind(idx) == "I"),          // relhassubclass
 		NewBoolDatum(false),                   // relrowsecurity
 		NewBoolDatum(false),                   // relforcerowsecurity
 		NewBoolDatum(true),                    // relispopulated
