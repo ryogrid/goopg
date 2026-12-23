@@ -742,7 +742,13 @@ type RangeVar struct {
 	// the sample descriptor hangs off the RangeVar instead. Nil when the
 	// item carries no TABLESAMPLE clause.
 	TableSample *RangeTableSample
+
+	groupedJoin bool `dump:"omitempty"`
 }
+
+// GroupedJoin says that Subquery stands for a JOIN in parentheses, with or
+// without an alias.
+func (r RangeVar) GroupedJoin() bool { return r.groupedJoin }
 
 // RangeTableSample is a TABLESAMPLE clause — gram.y:14001's RangeTableSample.
 // Method is the downcased sampling-method name as written ("system",
@@ -954,6 +960,40 @@ type LockingClause struct {
 	Strength   LockStrength
 	Targets    []string
 	WaitPolicy LockWaitPolicy
+	// names are the Targets as written, with schema and position.
+	names []RangeVar `dump:"omitempty"`
+}
+
+// LockedOperand is SetOpOperand with the locking clauses written behind its
+// parentheses (insertSelectOptions).
+func (s *SelectStmt) LockedOperand() *SelectStmt {
+	if len(s.Locking) == 0 {
+		return s.SetOpOperand
+	}
+	op := *s.SetOpOperand
+	op.Locking = append(op.Locking[:len(op.Locking):len(op.Locking)], s.Locking...)
+	return &op
+}
+
+// Target is the i-th name behind OF as it was written.
+func (c *LockingClause) Target(i int) RangeVar {
+	if i < len(c.names) {
+		return c.names[i]
+	}
+	return RangeVar{pos: c.pos, Name: c.Targets[i]}
+}
+
+// String is LCS_asString.
+func (s LockStrength) String() string {
+	switch s {
+	case LockStrengthForNoKeyUpdate:
+		return "FOR NO KEY UPDATE"
+	case LockStrengthForShare:
+		return "FOR SHARE"
+	case LockStrengthForKeyShare:
+		return "FOR KEY SHARE"
+	}
+	return "FOR UPDATE"
 }
 
 // Pos returns the position of the leading `FOR` keyword.

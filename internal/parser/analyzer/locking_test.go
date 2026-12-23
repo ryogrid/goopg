@@ -32,11 +32,12 @@ func TestAnalyzeForUpdateOfTableNameWithoutAlias(t *testing.T) {
 	}
 }
 
-// TestAnalyzeForUpdateRequiresFromClause — locking is meaningless
-// without a FROM, surfaces 0A000.
-func TestAnalyzeForUpdateRequiresFromClause(t *testing.T) {
-	cat := analyzerCatalog(t)
-	expectAnalyzeCode(t, cat, "SELECT 1 FOR UPDATE", "0A000")
+// TestAnalyzeForUpdateWithoutFrom: PostgreSQL accepts it, there is just nothing
+// to lock.
+func TestAnalyzeForUpdateWithoutFrom(t *testing.T) {
+	if err := Analyze(parseOne(t, "SELECT 1 FOR UPDATE"), analyzerCatalog(t)); err != nil {
+		t.Errorf("Analyze: %v", err)
+	}
 }
 
 // TestAnalyzeForUpdateRejectsGroupBy — aggregation produces

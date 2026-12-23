@@ -1416,13 +1416,16 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil {
 		saved := st.lock
-		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking}
+		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil}
 		if st.passGroup != nil {
 			st.lock.clauses = st.passGroup
 		}
 		st.passLock, st.passGroup = inheritedLock{}, nil
 		defer func() { st.lock = saved }()
-		s = withInheritedLock(s, st.lock.inherited, cat)
+		var err error
+		if s, err = withInheritedLock(s, st.lock.inherited, cat); err != nil {
+			return nil, err
+		}
 	}
 	// M0103-0008: indirection-star rewrite runs at Plan() entry
 	// before the analyzer; nested-SELECT planning paths (subqueries,
@@ -1842,7 +1845,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// A-01(ii) cut 2: shares the statement scope (see set-op branches above).
 		// B-12e: and the statement's settings (plannerSet) — a parenthesised
 		// operand plans under the session's GUCs, never the hard-wired defaults.
-		operand, err := planSelectWithSettings(s.SetOpOperand, cat, plannerSet, scope)
+		st := mustPlanState(cat)
+		st.passLock = st.lock.inherited
+		operand, err := planSelectWithSettings(s.LockedOperand(), cat, plannerSet, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -3327,18 +3332,13 @@ func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) N
 
 // withInheritedLock adds the locking clause of a query level further out to a
 // subquery or view that it covers (transformLockingClause, markQueryForLocking).
-// It names the local tables of s, since a ForeignScan reads the lock scope. The
-// rows of a statement that groups or combines rows are not locked, where
-// PostgreSQL reports an error for a subquery.
-func withInheritedLock(s *parser.SelectStmt, lock inheritedLock, cat catalog.Catalog) *parser.SelectStmt {
-	if lock.strength == 0 || lock.marked || s.SetOp != nil || s.SetOpOperand != nil || s.Distinct || len(s.DistinctOn) > 0 ||
-		len(s.GroupBy) > 0 || s.GroupingSets != nil || s.Having != nil || needsWindowStage(s) {
-		return s
+// It names the local tables of s, since a ForeignScan reads the lock scope.
+func withInheritedLock(s *parser.SelectStmt, lock inheritedLock, cat catalog.Catalog) (*parser.SelectStmt, error) {
+	if lock.strength == 0 || lock.marked {
+		return s, nil
 	}
-	for _, t := range s.Targets {
-		if exprHasAggregate(t.Expr) {
-			return s
-		}
+	if err := analyzer.CheckSelectLocking(s, lock.parsed, cat); err != nil {
+		return nil, toPlanError(err)
 	}
 	var names []string
 	add := func(rv parser.RangeVar) {
@@ -3358,11 +3358,11 @@ func withInheritedLock(s *parser.SelectStmt, lock inheritedLock, cat catalog.Cat
 	}
 	names = slices.DeleteFunc(names, func(n string) bool { return n == "" })
 	if len(names) == 0 {
-		return s
+		return s, nil
 	}
 	out := *s
 	out.Locking = append(slices.Clone(s.Locking), &parser.LockingClause{Strength: lock.parsed, Targets: names, WaitPolicy: lock.wait})
-	return &out
+	return &out, nil
 }
 
 // hasLocalTable reports a table of rv, or inside it, whose rows are here.
@@ -3394,7 +3394,7 @@ func hasLocalTable(rv parser.RangeVar, cat catalog.Catalog) bool {
 
 func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, error) {
 	if ctx == nil {
-		return nil, &PlanError{Pos: s.Pos(), Code: "0A000", Message: "FOR UPDATE/SHARE requires a FROM clause"}
+		return nil, nil // no FROM, nothing to lock
 	}
 	var out []LockedRel
 	// Assign sequential 1-based rowmarkIds, one per binding (range-table
@@ -3442,16 +3442,11 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			continue
 		}
 		for _, name := range lc.Targets {
-			b, ok := findBindingByName(ctx.bindings, name)
-			if !ok {
-				return nil, &PlanError{Pos: lc.Pos(), Code: "42P01",
-					Message: fmt.Sprintf("relation %q in FOR UPDATE/SHARE clause not found in FROM clause", name)}
+			// The analysis refused unknown names; the others are in a join in
+			// parentheses, which locks them itself.
+			if b, ok := findBindingByName(ctx.bindings, name); ok {
+				emit(b, strength, policy)
 			}
-			if b.cteRef {
-				return nil, &PlanError{Pos: lc.Pos(), Code: "0A000",
-					Message: fmt.Sprintf("%s cannot be applied to a WITH query", lockStrengthSQL(lc.Strength))}
-			}
-			emit(b, strength, policy)
 		}
 	}
 	return out, nil
@@ -3477,19 +3472,6 @@ func lockStrengthFromParser(s parser.LockStrength) LockStrength {
 		return LockStrengthForKeyShare
 	}
 	return LockStrengthForUpdate
-}
-
-// lockStrengthSQL is LCS_asString: the clause as written, for messages.
-func lockStrengthSQL(s parser.LockStrength) string {
-	switch s {
-	case parser.LockStrengthForNoKeyUpdate:
-		return "FOR NO KEY UPDATE"
-	case parser.LockStrengthForShare:
-		return "FOR SHARE"
-	case parser.LockStrengthForKeyShare:
-		return "FOR KEY SHARE"
-	}
-	return "FOR UPDATE"
 }
 
 func lockWaitPolicyFromParser(p parser.LockWaitPolicy) LockWaitPolicy {
@@ -4682,6 +4664,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	items = cloneFromJoins(items)
 	if len(cands) == 0 {
 		reduceOuterJoins(items, ownWhere, cat)
+		if err := checkNullableLocks(items, ownWhere, cat); err != nil {
+			return nil, nil, false, err
+		}
 		rctx.reducedFrom = items
 	} else {
 		var own []parser.FromExpr
@@ -6822,6 +6807,10 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 	} else {
 		st.passLock, st.passGroup = st.lock.passTo(rv.Alias), nil
 		st.passLock.marked = false
+		if rv.GroupedJoin() {
+			// An alias does not hide the tables of the join from OF.
+			rv.Subquery = withClausesOf(rv.Subquery, st.lock.clauses)
+		}
 	}
 	if lateralCtx != nil {
 		latCtxWithCat := *lateralCtx

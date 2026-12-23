@@ -203,7 +203,7 @@
 %type <strs>	opt_include
 %type <b>	opt_unique_nnd
 %type <node>	opt_for_locking for_locking_clause for_locking_item for_locking_strength opt_lock_wait_policy
-%type <strs>	opt_locked_rels
+%type <node>	opt_locked_rels locked_rel_list
 %type <exprs>	values_item_list
 %type <expr>	values_item
 %type <ival>	like_op
@@ -706,25 +706,30 @@ select_no_parens:
 /* What may follow a parenthesised left operand: legacy's
    trailingClauseFollowsParens (select.go:982) admits exactly UNION /
    INTERSECT / EXCEPT / ORDER / LIMIT / OFFSET, in that fixed order and with
-   plain a_expr limits — no FETCH, no FOR, no LIMIT ALL, no OFFSET-then-LIMIT.
-   Wider than that would ACCEPT statements the legacy parser rejects. */
+   plain a_expr limits — no FETCH, no LIMIT ALL, no OFFSET-then-LIMIT.
+   Wider than that would ACCEPT statements the legacy parser rejects. A locking
+   clause ends it, as in gram.y. */
 paren_tail:
 		setop_op SelectStmt
 			{
 				rt, _ := $2.(*SelectStmt)
 				$$ = &parenTail{op: $1.(*opSpec), right: rt}
 			}
-	| ORDER BY sort_by_list opt_paren_limit opt_paren_offset
+	| ORDER BY sort_by_list opt_paren_limit opt_paren_offset opt_for_locking
 			{
-				$$ = &parenTail{orderBy: $3, limit: $4, offset: $5}
+				$$ = &parenTail{orderBy: $3, limit: $4, offset: $5, locking: $6}
 			}
-	| LIMIT a_expr opt_paren_offset
+	| LIMIT a_expr opt_paren_offset opt_for_locking
 			{
-				$$ = &parenTail{limit: $2, offset: $3}
+				$$ = &parenTail{limit: $2, offset: $3, locking: $4}
 			}
-	| OFFSET a_expr
+	| OFFSET a_expr opt_for_locking
 			{
-				$$ = &parenTail{offset: $2}
+				$$ = &parenTail{offset: $2, locking: $3}
+			}
+	| for_locking_clause
+			{
+				$$ = &parenTail{locking: $1}
 			}
 
 opt_paren_limit:
@@ -871,7 +876,7 @@ for_locking_item:
 				/* $<p>1 — the FOR keyword, which propagates through
 				   for_locking_strength's first terminal. */
 				$$ = NewLockingClause($<p>1,
-					$1.(LockStrength), $2, $3.(LockWaitPolicy))
+					$1.(LockStrength), asRangeVars($2), $3.(LockWaitPolicy))
 			}
 
 for_locking_strength:
@@ -882,7 +887,12 @@ for_locking_strength:
 
 opt_locked_rels:
 		/* empty */           { $$ = nil }
-	| OF colid_list           { $$ = $2 }
+	| OF locked_rel_list      { $$ = $2 }
+
+/* qualified_name_list; a schema is refused by the analysis. */
+locked_rel_list:
+		qualified_name                        { $$ = []RangeVar{lockedRel($1)} }
+	| locked_rel_list ',' qualified_name      { $$ = append($1.([]RangeVar), lockedRel($3)) }
 
 opt_lock_wait_policy:
 		/* empty */           { $$ = LockWaitBlock }

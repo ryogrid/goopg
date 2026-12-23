@@ -7849,7 +7849,8 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			// Ignore feature-not-supported (0A000) and circular-view (42P10)
 			// errors — PostgreSQL allows circular/forward-referencing views;
 			// they only error when accessed, not when defined.
-			if pe.Code != "0A000" && pe.Code != "42P10" {
+			// A locking clause over rows that cannot be locked is refused here too.
+			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && len(s.Query.Locking) > 0 {
 				return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Pos: pe.Pos}
 			}
 		} else {
