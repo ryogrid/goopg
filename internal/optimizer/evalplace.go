@@ -756,60 +756,56 @@ func hasSortKey(keys []SortKey, e Expr) bool {
 	return false
 }
 
-// resolveKey resolves an expression of ORDER BY or DISTINCT ON over the input
-// of the select list.
-func resolveKey(e parser.Expr, s *parser.SelectStmt, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) (Expr, error) {
-	e = resolveOrderBySubstitution(e, s.Targets)
+// resolveKey resolves an item of namedItems below the select list.
+func resolveKey(e parser.Expr, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) (Expr, error) {
+	if c, ok := e.(*starColumn); ok {
+		return c.value, nil
+	}
 	switch {
 	case win != nil:
 		return resolveExprAfterWindow(e, win)
 	case agg != nil:
 		return resolveExprAfterAggregate(e, agg)
 	}
-	if n, ok := e.(*parser.IntegerConst); ok {
-		if r, ok := ordinalThroughStarTargets(int(n.Value), s.Targets, ctx); ok {
-			return r, nil
-		}
-	}
 	return resolveExpr(e, ctx)
 }
 
 // checkDistinctOn is the check of transformDistinctOnClause: the first ORDER BY
 // expressions are DISTINCT ON expressions, in any order, until all are named.
-func checkDistinctOn(s *parser.SelectStmt, written int, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) error {
-	mismatch := func(d parser.Expr) error {
-		return &PlanError{Pos: d.Pos(), Code: "42P10",
+// s is from namedItems, clause has the DISTINCT ON as written.
+func checkDistinctOn(s *parser.SelectStmt, clause []parser.Expr, written int, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) error {
+	mismatch := func(i int) error {
+		return &PlanError{Pos: exprLocationPos(clause[i]), Code: "42P10",
 			Message: "SELECT DISTINCT ON expressions must match initial ORDER BY expressions"}
 	}
 	on := make([]Expr, len(s.DistinctOn))
 	named := make([]bool, len(on))
 	for i, d := range s.DistinctOn {
 		var err error
-		if on[i], err = resolveKey(d, s, ctx, agg, win); err != nil {
+		if on[i], err = resolveKey(d, ctx, agg, win); err != nil {
 			return err
 		}
 	}
 	other := false
 	for _, sb := range s.OrderBy[:written] {
-		written := resolveOrderBySubstitution(sb.Expr, s.Targets)
-		e, err := resolveKey(sb.Expr, s, ctx, agg, win)
+		e, err := resolveKey(sb.Expr, ctx, agg, win)
 		if err != nil {
 			return err
 		}
 		found := false
 		for i, d := range s.DistinctOn {
-			if exprEqual(on[i], e) || parserExprsSame(resolveOrderBySubstitution(d, s.Targets), written) {
+			if exprEqual(on[i], e) || parserExprsSame(d, sb.Expr) {
 				if other {
-					return mismatch(d)
+					return mismatch(i)
 				}
 				found, named[i] = true, true
 			}
 		}
 		other = other || !found
 	}
-	for i, d := range s.DistinctOn {
+	for i := range s.DistinctOn {
 		if other && !named[i] {
-			return mismatch(d)
+			return mismatch(i)
 		}
 	}
 	return nil
@@ -818,9 +814,6 @@ func checkDistinctOn(s *parser.SelectStmt, written int, ctx *resolveContext, agg
 // targetNumber is the entry of the select list that is e, or -1. It compares
 // what is written, since two resolved sublinks are never equal.
 func targetNumber(e parser.Expr, list []parser.ResTarget) int {
-	if _, ok := e.(*parser.IntegerConst); ok {
-		return -1
-	}
 	for j, t := range list {
 		if t.Expr == e {
 			return j
@@ -915,13 +908,13 @@ func holdsSet(e Expr, cat catalog.Catalog) bool {
 // something that is only known after the expansion.
 func sortsBySet(s *parser.SelectStmt, set *ProjectSet, ctx *resolveContext, agg *aggregateSurface, cat catalog.Catalog) bool {
 	for _, sb := range s.OrderBy {
-		if j := targetNumber(resolveOrderBySubstitution(sb.Expr, s.Targets), s.Targets); j >= 0 && j < len(set.OtherExprs) {
+		if j := targetNumber(sb.Expr, s.Targets); j >= 0 && j < len(set.OtherExprs) {
 			if set.OtherExprs[j] == nil {
 				return true
 			}
 			continue
 		}
-		if e, err := resolveKey(sb.Expr, s, ctx, agg, nil); err != nil || holdsSet(e, cat) {
+		if e, err := resolveKey(sb.Expr, ctx, agg, nil); err != nil || holdsSet(e, cat) {
 			return true
 		}
 	}
@@ -929,22 +922,34 @@ func sortsBySet(s *parser.SelectStmt, set *ProjectSet, ctx *resolveContext, agg 
 }
 
 // distinctOnBelowSet puts DISTINCT ON between the Sort n and the set-returning
-// functions if none of these is a key: they expand the rows that are left. It
-// returns nil if the keys are not columns of n.
+// functions, which expand the rows that are left. A key that is no column of n is
+// computed for it. The caller knows that no key returns a set (sortsBySet).
 func distinctOnBelowSet(s *parser.SelectStmt, n Node, ctx *resolveContext, agg *aggregateSurface) Node {
 	if len(s.DistinctOn) == 0 {
 		return nil
 	}
+	in := n.Output()
+	targets, schema := columnRefsOf(in), in[:len(in):len(in)]
 	cols := make([]int, len(s.DistinctOn))
 	for i, d := range s.DistinctOn {
-		e, err := resolveKey(d, s, ctx, agg, nil)
-		cr, ok := e.(*ColumnRef)
-		if err != nil || !ok || cr.Index < 0 {
+		e, err := resolveKey(d, ctx, agg, nil)
+		if err != nil {
 			return nil
 		}
-		cols[i] = cr.Index
+		if cr, ok := e.(*ColumnRef); ok && cr.Index >= 0 {
+			cols[i] = cr.Index
+			continue
+		}
+		cols[i] = len(targets)
+		targets = append(targets, e)
+		schema = append(schema, SchemaColumn{Name: "?column?", Type: exprType(e), Resjunk: true})
 	}
-	return &DistinctOn{pos: s.Pos(), Child: n, KeyCols: cols, schema: n.Output()}
+	if len(targets) == len(in) {
+		return &DistinctOn{pos: s.Pos(), Child: n, KeyCols: cols, schema: in}
+	}
+	n = &Project{pos: s.Pos(), Child: n, Targets: targets, schema: schema}
+	n = &DistinctOn{pos: s.Pos(), Child: n, KeyCols: cols, schema: schema}
+	return &Project{pos: s.Pos(), Child: n, Targets: columnRefsOf(in), schema: in}
 }
 
 // columnFor is the column of the ProjectSet n that is the sort key e, which is
