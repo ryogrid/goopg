@@ -470,6 +470,33 @@ Open: WAL records (after a crash of the operating system the files can lack what
 heap pages have; a standby gets no multis), freezing and truncation, and with them the
 limits for the wraparound.
 
+## 19. Locks of the logical replication workers
+
+An apply worker, a parallel apply worker and a table copy each have a lock identity and
+a slot in `pg_stat_activity` (`executor.ApplyProc`; `internal/executor/applyworker_locks.go`).
+A change takes RowExclusiveLock on its table and, for a partitioned one, on the
+partitions from there to the leaf. TRUNCATE takes AccessExclusiveLock on all its
+relations, partitions included, before it empties the first. The snapshot is taken after
+the lock, and the table is looked up again after a wait. The locks go with the
+transaction; a relation that is not to be applied is released at once.
+
+A prepared transaction takes the identity over. Its state file has a record per
+relation lock, as PostgreSQL's, also for sessions; startup and promotion grant them
+again. The records of older files are none, those transactions have no locks after the
+restart, as before.
+
+Deadlocks: relation locks are in the lock manager, transactions in the wait-for graph of
+`operators_storage.go`, and each side found only its own cycles. A wait for a relation
+lock is now an edge of the graph too (`rel_lock_deadlock.go`). Cycles of relation locks
+only are left to the lock manager.
+
+Difference from PostgreSQL: the table synchronization worker there waits for the lock on
+its table without a limit. goopg copies the tables one after the other, in the
+statement that adds them or in a retry that holds the apply worker. The copy therefore
+does not wait. If the table is locked, it is tried again after
+`wal_retrieve_retry_interval`; the retry waits for the lock, visibly, before it stops the
+apply worker. `lock_timeout` does not apply to that wait.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.
