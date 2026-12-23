@@ -71,7 +71,8 @@ func pulledSemiRhsIsUnique(pb *jtPulledBody, rhs RelSet, spanning []Expr, spans 
 	if !ok || scan.Table == nil {
 		return false
 	}
-	for _, key := range uniqueKeyColumnSets(cat, scan.Table) {
+	// The leaf is a scan of the one table: an inheritance tree is an append.
+	for _, key := range provenUniqueKeys(cat, scan.Table, false) {
 		if columnsCover(rhsCols, key) {
 			return true
 		}

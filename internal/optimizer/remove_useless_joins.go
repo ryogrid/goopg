@@ -19,7 +19,7 @@ import (
 //     attr_needed of every inner attribute is within the join's relids),
 //     and
 //   - B is provably unique for the ON clause's equalities — they equate a
-//     set of B's columns covering a non-partial unique index to columns of
+//     set of B's columns covering a unique index (provesUnique) to columns of
 //     the other tables (rel_is_distinct_for → relation_has_unique_index_for).
 //
 // Then every preserved row matches at most one B row and keeps exactly one
@@ -169,7 +169,7 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 		return false
 	}
 	unique := false
-	for _, key := range uniqueKeyColumnSets(cat, tbl) {
+	for _, key := range provenUniqueKeys(cat, tbl, !b.Only && hasInheritanceChildren(cat, tbl)) {
 		if columnsCover(bCols, key) {
 			unique = true
 			break

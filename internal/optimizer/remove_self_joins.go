@@ -148,10 +148,8 @@ func selfJoinPlainTable(it *selfJoinItem, cat catalog.Catalog) bool {
 	if !ok || tbl == nil || tbl.View != nil || tbl.IsMatView || len(tbl.PartitionKey) > 0 || tbl.RowSecurity {
 		return false
 	}
-	if im := inMemoryCat(cat); im != nil {
-		if len(catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), currentTempOwner(cat))) > 0 {
-			return false
-		}
+	if hasInheritanceChildren(cat, tbl) {
+		return false
 	}
 	it.tbl = tbl
 	return true
@@ -328,16 +326,10 @@ func conjunctReadsOnly(c parser.Expr, qual string) bool {
 // selfJoinUniqueKeyCovered reports whether cols cover every column of an
 // immediate, non-partial unique index of tbl (relation_has_unique_index_for).
 func selfJoinUniqueKeyCovered(cat catalog.Catalog, tbl *catalog.Table, cols []string) bool {
-	for _, idx := range plannerIndexes(cat, tbl) {
-		if idx == nil || !idx.Unique || idx.HasPredicate || idx.Deferrable || len(idx.Columns) == 0 {
-			continue
-		}
+	// selfJoinPlainTable refused the parent of an inheritance tree.
+	for _, key := range provenUniqueKeys(cat, tbl, false) {
 		covered := true
-		for _, c := range idx.Columns {
-			if c == "" {
-				covered = false
-				break
-			}
+		for _, c := range key {
 			found := false
 			for _, have := range cols {
 				if strings.EqualFold(have, c) {
