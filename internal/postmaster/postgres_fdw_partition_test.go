@@ -22,9 +22,6 @@ var fdwPartitionDiffers = differs(map[string][]string{
 		"\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",
 		"\\copy tr FROM STDIN | 2\tcopy",
 	},
-	"a partitioned table below a view is used as the caller, for local partitions too": {
-		`INSERT INTO rw VALUES (1, 25)`, `UPDATE rw SET b = 26 WHERE a = 1 RETURNING *`,
-	},
 	"other tables are read once for each foreign member, and once for the local ones": {
 		`UPDATE bar SET f2 = f2 + 100 WHERE f1 IN (SELECT f1 FROM foo)`,
 		`UPDATE bar SET f2 = f2 + 100 FROM (SELECT f1 FROM foo UNION ALL SELECT f1 + 3 FROM foo) ss WHERE bar.f1 = ss.f1`,

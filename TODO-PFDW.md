@@ -172,6 +172,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
 - [x] P14-24a Replay writes a page image, and initialises a page, without reading the old page: a page torn by a crash kept the server from starting
 - [ ] P14-25 `TestPort_Subscription013Partition` fails now and then ("update/delete target row is missing in tab2_1", 2 of 29 runs on a477e3910, 0 of 28 on c47eb4acd): the conflicts are detected and logged, but not yet in the log when the publisher already shows the position as replayed. Find out whether the apply worker reports a position before it has applied it. The test prints both logs when it fails
+- [ ] P14-26 Durable pg_multixact: a committed row can disappear after a restart (UPDATE of another column in one session, FOR KEY SHARE by a second, ROLLBACK of the first, restart), since the members of a MultiXactId are only in memory (ledger M0131-S24). Then the KEY SHARE lock of foreign key checks
 - [ ] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
 - [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
 - [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
@@ -235,9 +236,11 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)
 - [ ] P16-14 Ordered inputs for DISTINCT and windows; pathkeys through views (§8)
 - [ ] P16-15 Memoize for any parameterised inner path; parameterised joins and subqueries (§8)
-- [~] P16-16 Permission checks before execution (§8); moved forward. Done: Bitmap Heap Scan. Open: views, CREATE TABLE AS, SELECT right of UPDATE/DELETE/INSERT/MERGE, EXPLAIN, column grants, inheritance
+- [x] P16-16 Permission checks before execution (§8), with column rights, views, MERGE, REFRESH, EXPLAIN
 - [ ] P16-22 Constants in ORDER BY / GROUP BY / DISTINCT ON (`ORDER BY 'x'`) are accepted; PostgreSQL: 42601. Needs PL/pgSQL variables as parameters, not as text (an integer variable is read as a position)
 - [ ] P16-23 PL/pgSQL `DECLARE c CURSOR FOR`; pg_dump of a view with `*` that cannot be deparsed writes unqualified names and loses the column list; `pg_views` is missing
+- [ ] P16-24 Ownership is not checked for DDL: any role can `ALTER TABLE ... OWNER TO` itself, add columns, create indexes, lock tables, replace views of other roles. Matrix of statement x object kind against PG 18.3
+- [ ] P16-25 Role statements: options are searched in the statement text, literals included (`PASSWORD 'a superuser b'` makes a superuser; with P16-24); `IN ROLE` is ignored; a CREATEROLE user gets no ADMIN OPTION on the roles it creates; CREATE/ALTER ROLE survive ROLLBACK
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
 - [ ] P16-17 `security_barrier` views as subqueries, leakproof test (§7)
 - [ ] P16-18 `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8)

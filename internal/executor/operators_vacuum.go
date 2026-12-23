@@ -613,6 +613,10 @@ func maintenancePermitted(ctx *Context, tbl *catalog.Table) bool {
 	if tbl.Owner != "" && strings.EqualFold(tbl.Owner, role) {
 		return true
 	}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		oid, ok := im.RoleOID(role)
+		return ok && aclAnyHeld(im, oid, relationACLObject(im, tbl, tbl.OID), []privWant{{letter: 'm'}})
+	}
 	return ctx.Catalog.HasTablePrivilege(tbl.OID, role, "MAINTAIN")
 }
 

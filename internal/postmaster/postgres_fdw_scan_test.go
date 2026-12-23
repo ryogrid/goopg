@@ -68,9 +68,6 @@ var fdwScanDiffers = differs(map[string][]string{
 		`SELECT v.a, w.b FROM vsmall v, vsmall w WHERE v.a = w.a ORDER BY 1`,
 		`SELECT v.a, i.b FROM vsmall v, vinv i WHERE v.a = i.a ORDER BY 1`,
 	},
-	"permissions are checked when a scan starts, not before all of them": {
-		`SELECT v.a FROM vsmall v, small s WHERE v.a = s.a`,
-	},
 	"an order by an expression that a view computes stays here": {
 		`SELECT * FROM vexpr WHERE k > 1 ORDER BY k`, `SELECT l.a, e.t FROM loc l JOIN vexpr e ON l.a = e.k ORDER BY 1`,
 	},

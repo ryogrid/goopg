@@ -318,41 +318,6 @@ const (
 	copyMaxBufferedBytes  = 65535
 )
 
-// checkCopyFromPrivileges is DoCopy's ExecCheckPermissions for COPY FROM:
-// INSERT on the table, or on every column that is copied.
-func checkCopyFromPrivileges(ctx *Context, plan *optimizer.Copy) error {
-	tbl := plan.Table
-	if ctx.NonSuperuserRole == "" || dmlPrivilegePermitted(ctx, tbl, "INSERT") {
-		return nil
-	}
-	if im, ok := underlyingInMemory(ctx.Catalog); ok {
-		role, want := currentRoleOID(im, ctx), []privWant{{letter: 'a'}}
-		obj := relationACLObject(im, tbl, tbl.OID)
-		if aclAnyHeld(im, role, obj, want) {
-			return nil
-		}
-		held := len(plan.ColumnIndex) > 0
-		for _, i := range plan.ColumnIndex {
-			held = held && aclAnyHeld(im, role, columnACLObject(im, obj, tbl.OID, int16(tbl.Columns[i].Ordinal+1)), want)
-		}
-		if held {
-			return nil
-		}
-	}
-	kind := "table"
-	switch {
-	case tbl.ForeignServerName != "":
-		kind = "foreign table"
-	case tbl.IsMatView:
-		kind = "materialized view"
-	case tbl.IsSequence:
-		kind = "sequence"
-	case tbl.View != nil:
-		kind = "view"
-	}
-	return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
-}
-
 // NewCopyFromExecutor binds a CopyFromExecutor to ctx and plan.
 // Returns an error when plan is wrong-shape, the endpoint is
 // file/PROGRAM, or the storage handles are missing.
@@ -362,9 +327,6 @@ func NewCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 	}
 	if plan.Table == nil {
 		return nil, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
-	}
-	if err := checkCopyFromPrivileges(ctx, plan); err != nil {
-		return nil, err
 	}
 	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
 		return nil, err
@@ -1260,9 +1222,6 @@ func RunCopyFromFile(ctx *Context, plan *optimizer.Copy) (int64, error) {
 	}
 	if plan.Table == nil {
 		return 0, &ExecError{Code: "0A000", Pos: plan.Pos(), Message: "COPY FROM requires a target table"}
-	}
-	if err := checkCopyFromPrivileges(ctx, plan); err != nil {
-		return 0, err
 	}
 	if err := checkCopyFromReadOnly(ctx, plan.Table); err != nil {
 		return 0, err

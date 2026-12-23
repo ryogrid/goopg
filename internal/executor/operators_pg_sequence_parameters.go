@@ -69,7 +69,7 @@ func (o *pgSequenceParametersOp) Open(ctx *Context) error {
 	if schema == "" {
 		schema = "public"
 	}
-	p, ok := catalog.SequenceParamsFunc(schema+"."+tbl.Name, tbl.DBOid)
+	p, ok := catalog.SequenceParamsFunc(schema+"."+tbl.Name, catalog.NamespaceDBOid(tbl.DBOid))
 	if !ok {
 		return nil
 	}
