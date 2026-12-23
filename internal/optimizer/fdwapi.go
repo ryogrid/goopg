@@ -218,21 +218,52 @@ func (c *FdwRelContext) SetBaserelSizeEstimates() {
 }
 
 // AddColumns marks the columns that exprs, in the relation's coordinates, read
-// (pull_varattnos).
+// (pull_varattnos), those that a sublink reads too.
 func AddColumns(exprs []Expr, columns []bool) {
+	mark := func(i int) {
+		if i >= 0 && i < len(columns) {
+			columns[i] = true
+		}
+	}
 	for _, e := range exprs {
-		if exprHasSublinkPlan(e) || !WalkExprHostScope(e, func(x Expr) {
-			if cr, ok := x.(*ColumnRef); ok && cr.Index >= 0 && cr.Index < len(columns) {
-				columns[cr.Index] = true
+		known := WalkExprHostScope(e, func(x Expr) {
+			if cr, ok := x.(*ColumnRef); ok {
+				mark(cr.Index)
 			}
-		}) {
-			// The outer references of a sublink are not looked for one by one.
+		})
+		if known && exprHasSublinkPlan(e) {
+			known = !sublinkReadsParams(e)
+			exprsHaveEscapingOuterRef(0, func(o *OuterColumnRef, depth int) bool {
+				if o.Level == depth {
+					mark(o.Index)
+				}
+				return false
+			}, e)
+		}
+		if !known {
 			for i := range columns {
 				columns[i] = true
 			}
 			return
 		}
 	}
+}
+
+// sublinkReadsParams reports a sublink in e whose references are lowered to
+// parameters already, which do not say what they stand for.
+func sublinkReadsParams(e Expr) (found bool) {
+	walkForeignExpr(e, func(sub Expr) {
+		slots, _ := exprChildSlots(sub)
+		for _, sl := range slots {
+			switch {
+			case sl.kind == slotInnerPlan && sl.plan != nil && *sl.plan != nil:
+				found = found || planReadsParams(*sl.plan)
+			case sl.kind == slotSubqRow && sl.row != nil && *sl.row != nil && (*sl.row).Plan != nil:
+				found = found || planReadsParams((*sl.row).Plan)
+			}
+		}
+	})
+	return found
 }
 
 // NeededWidth is the width of the needed columns (set_rel_width).

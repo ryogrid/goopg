@@ -823,7 +823,7 @@ type RowExpr struct {
 	Types []catalog.Type
 	// NotNullElem marks a whole-row reference to a relation (M0146-0047):
 	// 1 + the index of an element that reads one of the relation's NOT NULL
-	// columns, 0 when there is none. A NULL there can only come from an
+	// columns, 0 when there is none, -1 for a row that is never NULL. A NULL there can only come from an
 	// outer join's null extension, where PG's whole-row Var is NULL itself
 	// rather than a composite of NULL fields — `count(b)` over a LEFT
 	// JOIN's unmatched rows counts none of them. A real row whose fields are
@@ -837,6 +837,8 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// RowTypeName names that type (rowTypeName).
+	RowTypeName string
 }
 
 func (e *RowExpr) Pos() int { return e.pos }
@@ -1078,6 +1080,9 @@ func (n *IndexScan) WithSchemaForTest(schema Schema) *IndexScan {
 type IndexScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
+
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
 
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost
@@ -1438,6 +1443,9 @@ type TrailingSAOP struct {
 type IndexOnlyScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
+
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
 
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost
@@ -2346,6 +2354,8 @@ type Project struct {
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
+	// rowCopy: the junk columns are a copy of the row (copyRows).
+	rowCopy bool
 }
 
 func (n *Project) Pos() int       { return n.pos }
@@ -3250,6 +3260,12 @@ type LockedRel struct {
 	// executor to locate the junk ctid column in the child row.
 	// M0128-P6.1 resjunk-ctid rowmark.
 	RowMarkId int
+	// RTID is that of the relation, to find its scans with.
+	RTID int32
+	// Leaves are the tables whose rows the plan returns for the relation: its
+	// members if it stands for an Append. Then the row of the child has the OID
+	// of its table in the junk column TableoidName, if there are several.
+	Leaves []*catalog.Table
 	// CtidResno is the column index of the resjunk ctid attribute in the
 	// child plan's output row. Set at plan-build time when the ctid column
 	// is appended to the scan's schema; lockRowsOp reads the TID from the
@@ -3282,13 +3298,10 @@ type LockRows struct {
 	Child Node
 	Locks []LockedRel
 
-	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions when a
-	// SKIP LOCKED query's Limit was lifted ABOVE this LockRows. PG plans
+	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions of the
+	// Limit directly above (liftLimitAboveLockRows). PG plans
 	// `Limit → LockRows → Sort` so the row lock claims rows in the LIMIT's
-	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows,
-	// skipping rows held by other transactions. goopg's default plan puts the
-	// Limit below the LockRows, which would cut the scan before locking and
-	// turn a skipped row into a missing result. The executor evaluates these
+	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows. The executor evaluates these
 	// at Open to cap drainAndStamp at LIMIT+OFFSET locked rows. nil when no
 	// Limit was lifted (unbounded drain). M0118-0003.
 	LimitCount  Expr
@@ -3305,6 +3318,10 @@ type LockRows struct {
 	// rows (EvalPlanQual): each of its scans has a last column that identifies
 	// or copies its row, and the child's output has all of these.
 	Recheck bool
+
+	// members has the RTID of the inheritance parent for those of the scans of
+	// its members, for EXPLAIN.
+	members map[int32]int32
 }
 
 func (n *LockRows) Pos() int { return n.pos }
@@ -4135,6 +4152,9 @@ func (n *BitmapIndexScan) Output() Schema { return n.schema }
 type BitmapHeapScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
+
+	// LockParentOID is as in SeqScan.
+	LockParentOID uint32
 
 	// PlanCost carries the search's cost for this node (plancost.go).
 	PlanCost

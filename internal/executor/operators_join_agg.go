@@ -620,6 +620,16 @@ type lateralBindable interface {
 	BindLateralOuter(slot SlotView)
 }
 
+// asLateralBindable finds the operator that binds the row, which EXPLAIN ANALYZE
+// wraps in another.
+func asLateralBindable(op Operator) (lateralBindable, bool) {
+	if w, ok := op.(*instrumentedOp); ok {
+		op = w.inner
+	}
+	b, ok := op.(lateralBindable)
+	return b, ok
+}
+
 // openLazyHashJoin builds a hash table from the build side and sets
 // up lazy output. The build side is consumed in a single pass — the
 // rows land in the hash table as they arrive (M0127-P0.2; see
@@ -2306,11 +2316,11 @@ func (o *joinOp) Schema() optimizer.Schema { return o.schema }
 // lateral join, which binds to its own left sibling (the planner's
 // nodeReferencesOuter makes the same split). M0149-0062a.
 func (o *joinOp) BindLateralOuter(slot SlotView) {
-	if b, ok := o.left.(lateralBindable); ok {
+	if b, ok := asLateralBindable(o.left); ok {
 		b.BindLateralOuter(slot)
 	}
 	if !o.plan.Lateral {
-		if b, ok := o.right.(lateralBindable); ok {
+		if b, ok := asLateralBindable(o.right); ok {
 			b.BindLateralOuter(slot)
 		}
 	}

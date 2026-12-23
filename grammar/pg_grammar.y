@@ -164,7 +164,7 @@
 %type <exprs>	array_expr array_expr_list substr_list overlay_list position_list
 %type <exprs>	trim_list
 %type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
-%type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail partof_elem partof_elem_list partof_col_opts of_col_opt opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
+%type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail paren_limit partof_elem partof_elem_list partof_col_opts of_col_opt opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
 %type <i64>	signed_iconst
 %type <exprs>	opt_execute_params
 
@@ -254,7 +254,9 @@
 %type <rvars>	opt_upd_from opt_using_list
 %type <rvars>	upd_from_list
 %type <oc>	opt_on_conflict
-%type <targets>	opt_returning
+%type <returning>	opt_returning
+%type <retopts>	returning_with_clause returning_options
+%type <b>	returning_option_kind
 %type <strs>	colid_list
 %type <node>	insert_rest
 %type <ct>	cast_target cast_typename
@@ -706,21 +708,37 @@ select_no_parens:
 
 /* What may follow a parenthesised left operand: legacy's
    trailingClauseFollowsParens (select.go:982) admits exactly UNION /
-   INTERSECT / EXCEPT / ORDER and select_limit; no FOR. */
+   INTERSECT / EXCEPT / ORDER, select_limit and the locking clauses. */
 paren_tail:
 		setop_op SelectStmt
 			{
 				rt, _ := $2.(*SelectStmt)
 				$$ = &parenTail{op: $1.(*opSpec), right: rt}
 			}
-	| ORDER BY sort_by_list opt_select_limit
+	| ORDER BY sort_by_list
 			{
-				sl, _ := $4.(*selectLimit)
-				$$ = &parenTail{orderBy: $3, limit: sl}
+				$$ = &parenTail{orderBy: $3}
 			}
-	| select_limit
+	| ORDER BY sort_by_list paren_limit
 			{
-				$$ = &parenTail{limit: $1.(*selectLimit)}
+				t := $4.(*parenTail)
+				t.orderBy = $3
+				$$ = t
+			}
+	| paren_limit
+			{
+				$$ = $1
+			}
+
+paren_limit:
+		select_limit opt_for_locking
+			{
+				$$ = &parenTail{limit: $1.(*selectLimit), locking: $2}
+			}
+	| for_locking_clause opt_select_limit
+			{
+				sl, _ := $2.(*selectLimit)
+				$$ = &parenTail{limit: sl, locking: $1}
 			}
 
 select_bare:
@@ -853,7 +871,7 @@ for_locking_item:
 				/* $<p>1 — the FOR keyword, which propagates through
 				   for_locking_strength's first terminal. */
 				$$ = NewLockingClause($<p>1,
-					$1.(LockStrength), $2.([]qname), $3.(LockWaitPolicy))
+					$1.(LockStrength), asRangeVars($2), $3.(LockWaitPolicy))
 			}
 
 for_locking_strength:
@@ -863,13 +881,13 @@ for_locking_strength:
 	| FOR KEY SHARE           { $$ = LockStrengthForKeyShare }
 
 opt_locked_rels:
-		/* empty */           { $$ = []qname(nil) }
+		/* empty */           { $$ = nil }
 	| OF locked_rel_list      { $$ = $2 }
 
+/* qualified_name_list; a schema is refused by the analysis. */
 locked_rel_list:
-		qualified_name        { $$ = []qname{$1} }
-	| locked_rel_list ',' qualified_name
-			{ $$ = append($1.([]qname), $3) }
+		qualified_name                        { $$ = []RangeVar{lockedRel($1)} }
+	| locked_rel_list ',' qualified_name      { $$ = append($1.([]RangeVar), lockedRel($3)) }
 
 opt_lock_wait_policy:
 		/* empty */           { $$ = LockWaitBlock }
@@ -3979,10 +3997,7 @@ insert_stmt:
 			{
 				is := $1.(*InsertStmt)
 				is.OnConflict = $2
-				if len($3) > 0 {
-					NewInsertReturning(is, $3)
-				}
-				$$ = is
+				$$ = setReturning(is, $3)
 			}
 
 /* insert_rest folds the optional column list INTO the source alternative
@@ -4080,11 +4095,25 @@ opt_update_where:
 
 /* opt_returning — gram.y :17340 returning_clause. */
 opt_returning:
-		/* empty */               { $$ = nil }
+		/* empty */               { $$ = returningClause{} }
 	/* target_list, NOT opt_target_list: gram.y's returning_clause (:12377)
 	   requires at least one item, and so does legacy — sharing the optional
 	   form here would make the yacc parser accept a bare RETURNING. */
-	| RETURNING target_list   { $$ = $2 }
+	| RETURNING returning_with_clause target_list   { $$ = returningClause{options: $2, targets: $3} }
+
+returning_with_clause:
+		/* empty */                  { $$ = nil }
+	| WITH '(' returning_options ')' { $$ = $3 }
+
+returning_options:
+		returning_option_kind AS ColId
+			{ $$ = []ReturningOption{{pos: $<p>1, New: $1, Name: $3}} }
+	| returning_options ',' returning_option_kind AS ColId
+			{ $$ = append($1, ReturningOption{pos: $<p>3, New: $3, Name: $5}) }
+
+returning_option_kind:
+		OLD   { $$ = false }
+	| NEW     { $$ = true }
 
 /* gram.y insert_target: the alias needs AS, so it cannot be mistaken for a
    column list or a parenthesised source. */
@@ -4125,13 +4154,7 @@ insert_source:
    plain range-var list (joins in UPDATE FROM stay deferred). */
 update_stmt:
 		update_core opt_returning
-			{
-				u := $1.(*UpdateStmt)
-				if len($2) > 0 {
-					u.Returning = $2
-				}
-				$$ = u
-			}
+			{ $$ = setReturning($1, $2) }
 
 update_core:
 		UPDATE qualified_name opt_upd_alias SET update_set_list opt_upd_from upd_where
@@ -4207,13 +4230,7 @@ upd_where:
    UPDATE's SET). */
 delete_stmt:
 		delete_core opt_returning
-			{
-				d := $1.(*DeleteStmt)
-				if len($2) > 0 {
-					d.Returning = $2
-				}
-				$$ = d
-			}
+			{ $$ = setReturning($1, $2) }
 
 delete_core:
 		DELETE_P FROM qualified_name opt_upd_alias opt_using_list del_where

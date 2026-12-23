@@ -13,6 +13,7 @@ import (
 // to foreign partitions: the foreign side of ExecPrepareTupleRouting and
 // ExecInsert. A nil router is that of a table without foreign partitions.
 type foreignRouter struct {
+	locks  routedLeaves
 	ctx    *Context
 	parent *catalog.Table
 	opts   optimizer.ForeignInsertOptions // Returned is in parent's coordinates
@@ -306,7 +307,7 @@ func (r *foreignRouter) foreignLeafFor(row Row) (*catalog.Table, error) {
 	if err != nil || leaf == nil || leaf.ForeignServerName == "" {
 		return nil, err
 	}
-	return leaf, lockRoutingPathPartitions(r.ctx, r.parent, leaf)
+	return leaf, r.locks.lock(r.ctx, r.parent, leaf)
 }
 
 // foreignParts is what the operators for local tables keep for the foreign

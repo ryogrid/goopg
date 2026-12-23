@@ -406,6 +406,7 @@ func TestJointreePullupTakesSimplifiedBodies(t *testing.T) {
 		"group-by":         `select tag from jtp_o where exists (select j from jtp_i where j = k group by j)`,
 		"order-by":         `select tag from jtp_o where exists (select j from jtp_i where j = k order by j)`,
 		"limit":            `select tag from jtp_o where exists (select j from jtp_i where j = k limit 1)`,
+		"distinct-limit":   `select tag from jtp_o where exists (select distinct j + 1 from jtp_i where j = k order by 1 limit 2 - 1)`,
 		"derived":          `select tag from jtp_o where exists (select 1 from (select j from jtp_i) d where d.j = k)`,
 		"using-join":       `select tag from jtp_o where exists (select 1 from jtp_i a join jtp_i b using (j) where a.j = k)`,
 		"left-join":        `select tag from jtp_o where exists (select 1 from jtp_i a left join jtp_i b on a.j = b.v where a.j = k)`,

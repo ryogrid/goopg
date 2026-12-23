@@ -141,17 +141,3 @@ func (sc *sjiScope) leafColumns(rel int) (map[string][]sjiColumn, bool) {
 	}
 	return out, true
 }
-
-// groupedFromItems is from with the tables of a join in parentheses without an
-// alias in its place: they are relations of the same scope.
-func groupedFromItems(from []parser.RangeVar) []parser.RangeVar {
-	var out []parser.RangeVar
-	for _, rv := range from {
-		if _, ok := rv.GroupedJoin(); ok {
-			out = append(out, groupedFromItems(rv.Subquery.From)...)
-		} else {
-			out = append(out, rv)
-		}
-	}
-	return out
-}

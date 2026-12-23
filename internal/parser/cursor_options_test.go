@@ -25,15 +25,15 @@ func TestCursorWithHold(t *testing.T) {
 				pos = tok.Pos
 			}
 		}
-		if got := CursorWithHold(sql, pos); got != want {
-			t.Errorf("CursorWithHold(%q) = %v, want %v", sql, got, want)
+		if got := ReadCursorOptions(sql, pos).Hold; got != want {
+			t.Errorf("Hold of %q = %v, want %v", sql, got, want)
 		}
 	}
 	stmts, err := Parse("SELECT 1; DECLARE c CURSOR WITH HOLD FOR SELECT 1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !CursorWithHold("SELECT 1; DECLARE c CURSOR WITH HOLD FOR SELECT 1", stmts[1].Pos()) {
+	if !ReadCursorOptions("SELECT 1; DECLARE c CURSOR WITH HOLD FOR SELECT 1", stmts[1].Pos()).Hold {
 		t.Error("DeclareCursorStmt.Pos() is not the offset of DECLARE")
 	}
 }

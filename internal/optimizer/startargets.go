@@ -29,6 +29,9 @@ func expandStars(s *parser.SelectStmt, ctx *resolveContext) (*parser.SelectStmt,
 			expand = true
 		}
 	}
+	for _, o := range s.OrderBy {
+		expand = expand || star && returnsSet(o.Expr, ctx.cat) // see withSetKeys
+	}
 	if !star || !expand {
 		return s, nil
 	}

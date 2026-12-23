@@ -162,6 +162,19 @@ func TestPort_IsolationDMLJoinConflict(t *testing.T) {
 	runIsoSpecStrict(t, root, c, "internal/testport/specs/dml-join-conflict.spec")
 }
 
+// TestPort_IsolationLockedRows runs specs of goopg's own, whose expected output
+// PostgreSQL 18.3's isolationtester printed: what FOR UPDATE makes of rows that
+// were changed concurrently, by the kind of plan and for partitioned tables.
+func TestPort_IsolationLockedRows(t *testing.T) {
+	root := repoRoot(t)
+	c := newCluster(t, "iso_locked_rows")
+	mustInitStart(t, c)
+	defer func() { _ = c.Stop(cluster.ShutdownImmediate) }()
+	for _, spec := range []string{"locked_plan_nodes", "locked_partitions"} {
+		runIsoSpecStrict(t, root, c, "internal/testport/testdata/isolation/specs/"+spec+".spec")
+	}
+}
+
 // TestPort_IsolationReadWriteUnique2 exercises read-write-unique-2: two SSI
 // transactions both probe for i=42 then INSERT; one must see a 40001 SSI
 // failure (overlapping) or a 23505 unique violation (serialized).

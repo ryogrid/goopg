@@ -134,6 +134,48 @@ miss rows. So upgrade the primary too, run REINDEX there, and restart the standb
 when it has replayed that. Do not run queries on an upgraded standby of a primary
 that has not been upgraded.
 
+## Rows locked by several transactions
+
+A row that is locked by several transactions, or locked and then changed by one
+transaction and its savepoint, has a number that stands for all of them. The older
+version kept their list only in memory. After a restart nobody knew what the number
+meant, and such a row could be **hidden although it was never deleted**.
+
+The first start looks for these rows. For that it reads every table of every
+database once, but no indexes unless something is found. A table of 1 GB took 0.5 s
+from memory and 2 s from an SSD; a slow disk needs the time to read all tables. The server
+accepts connections only after that. If the start is interrupted, or the server
+crashes before its next checkpoint, the next start does all of it again. A standby
+does not do this; it gets the check when it is promoted and started again.
+
+- Rows that were only locked, and rows with a newer version, are repaired without a message.
+- Rows whose update was rolled back are visible again:
+
+```
+WARN rows of a rolled back update were hidden, because their MultiXactId was not saved, and are visible again; check the table's unique indexes table="public.p (base/5/16386)" rows=100 ctids="(0,201)-(0,226) (1,1)-(1,74)"
+```
+
+- A row without a newer version was either deleted, or its update was rolled back and
+  the new version is gone. If an index has given up its entry, the row was deleted and
+  stays so. Otherwise nothing tells the two cases apart, and the row is **visible
+  again, even if it had been deleted**:
+
+```
+WARN rows were hidden because their MultiXactId was not saved; it is not known whether they were deleted, and they are visible again; check them table="public.p (base/5/16386)" rows=100 ctids="(1,75)-(1,174)"
+```
+
+The message names each row once, by its place in the table; `(1,75)-(1,174)` are all rows
+from 75 to 174 on page 1. Keep it, because later starts do not repeat it. Look at the
+rows before you change the table, since an update moves them:
+
+```sql
+SELECT ctid, * FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';
+DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had been deleted
+```
+
+While a row was hidden, another with the same key could be inserted. So after either
+message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
+
 ## Keys lost by DROP COLUMN
 
 `DROP COLUMN` moved the columns behind the dropped one but not the column

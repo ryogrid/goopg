@@ -38,6 +38,7 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT x.id, w4.id FROM t1 x FULL JOIN w4 ON x.id = w4.a`,
 	},
 	"the columns of a row are fetched, not the row": {
+		`SELECT x.id, (SELECT row(x) IS NULL) FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5`,
 		`SELECT x, y.id FROM t1 x FULL JOIN t2 y ON x.id = y.a WHERE x.id < 3 OR x.id IS NULL`,
 		`SELECT x, y FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
 		`SELECT y IS NULL, y.* IS NULL, x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
@@ -45,6 +46,7 @@ var fdwJoinDiffers = differs(map[string][]string{
 	"a LockRows node and the local join are missing: one scan answers the query": {
 		`\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE`,
 		`\plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y`,
+		`SELECT x.id FROM t1 x WHERE x.id < 5 AND EXISTS (SELECT 1 FROM t2 y WHERE y.id = x.id) FOR UPDATE`,
 	},
 	"the tableoid of a table that no outer join misses is a constant here, not a column of the remote query": {
 		`SELECT x.id, y.ctid IS NULL, x.tableoid::regclass, y.tableoid::regclass FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 3`,
@@ -61,8 +63,21 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT l.a FROM loc l WHERE l.a = 9 OR NOT EXISTS (SELECT 1 FROM t1 x LEFT JOIN t2 y ON x.id <> y.a AND y.w > (SELECT min(a) FROM loc) WHERE l.a + x.id < 0)`,
 		`SELECT l.a, s.n FROM loc l CROSS JOIN LATERAL (SELECT x.id AS n FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = l.a OFFSET 0) s`,
 	},
-	"the columns are in another order": {
-		`\plan SELECT w1.c, z.d FROM w1 JOIN t3 z ON w1.id = z.id`, `SELECT w1.c, z.d FROM w1 JOIN t3 z ON w1.id = z.id`,
+	"an output that nobody reads is planned like the others": {
+		`SELECT x.id, (SELECT y.a FROM (SELECT y.c AS a) q) FROM t1 x JOIN t2 y ON x.id = y.id`,
+	},
+	"an aggregate of this level that a subquery holds is computed here": {
+		`SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id`,
+		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1`,
+	},
+	"PostgreSQL copies the rows of the inner side for a recheck, goopg reads them again": {
+		`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.id = l.a) FOR UPDATE`,
+	},
+	"the join is ordered by the other side of the equality": {
+		`SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a`,
+	},
+	"a LATERAL subquery that reads two tables of a join is not joined on the server": {
+		`SELECT x.id, z.d FROM t1 x JOIN t3 z ON x.id = z.id JOIN LATERAL (SELECT c, a FROM t2 WHERE t2.id = x.a) y ON y.a = z.a ORDER BY z.a`,
 	},
 })
 

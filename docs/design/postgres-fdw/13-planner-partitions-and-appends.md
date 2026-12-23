@@ -375,7 +375,7 @@ Smallest useful step if it is not done: section 2 plus pruning in the loops. The
   order nor pruning reaches the inner members.
 - **Parameterized paths** (`get_cheapest_parameterized_child_path`, :2048). `optimizer/paramappend.go` builds them only for UNION ALL members with index or bitmap scans. Extend to partition
   and inheritance members and to foreign paths with `RequiredOuter`; all members must have the same outer relations. Exec pruning then applies per outer row.
-- **Restrictions into members.** `pushAppendRelRestrictions` leaves clauses with outer references and sublinks on the Append and does not work below LockRows (line 3309). PostgreSQL
+- **Restrictions into members.** `pushAppendRelRestrictions` leaves clauses with outer references and sublinks on the Append. PostgreSQL
   gives each child its translated copy of every restriction (`apply_child_basequals`, inherit.c:842). A sublink that is copied to n members is one SubPlan or InitPlan printed n times.
 - **One-time filters**: `gatePseudoconstantQuals` puts one Result above the append; PostgreSQL has one in each member, since each child has the pseudoconstant clause.
   Apply it to the members' paths. This holds for UNION ALL subqueries with a qual pushed into them, too.
@@ -407,8 +407,8 @@ relations, so that joins of joins, and grouping above, find children. Change:
    (`generate_partitionwise_join_paths` calls `add_paths_to_append_rel`). No partial paths of children: goopg makes parallel plans by a Gather that is put on finished paths, so partitionwise
    joins stay serial there. Difference to PostgreSQL only with parallel workers; the difference tests run without.
 7. `EXISTS` over a partitioned table stays a `SubPlan` filter today. Its conversion to a semi or anti join belongs to the join area; with it, 2 applies.
-8. FOR UPDATE: `KeepAppendRelsWhole` turns all of this off below LockRows. PostgreSQL passes `tableoid` and `ctid` as junk columns (`preprocess_rowmarks`, `expand_single_inheritance_child`).
-   The side channel for the current tuple cannot tell members apart in a join, so this restriction stays until P14-7b gives the rows these columns; remove it then.
+8. FOR UPDATE: done with P14-7b. The rows have `tableoid` and `ctid` as junk columns (`preprocess_rowmarks`, `expand_single_inheritance_child`), so LockRows takes the
+   same plans as other queries. `KeepAppendRelsWhole` remains for UPDATE, DELETE and MERGE.
 
 `EnablePartitionwiseJoin` defaults to true (`plannersettings.go:299`), although PostgreSQL's default is off and `SHOW` says off. Statements of the
 server read the setting, so this matters only for planning without a session. Set it to false with P17-11.

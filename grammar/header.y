@@ -34,6 +34,8 @@ import (
 	stmts  []Stmt    // statement lists (root)
 	expr   Expr      // expression productions
 	targets []ResTarget
+	returning returningClause
+	retopts []ReturningOption
 	rt     ResTarget
 	rvar   RangeVar
 	rvars   []RangeVar

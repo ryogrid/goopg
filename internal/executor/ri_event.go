@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -46,6 +45,9 @@ type fkCheck struct {
 // owner. It is nil if there is nothing to check.
 func fkCheckOf(ctx *Context, owner, stored *catalog.Table, ptr storage.ItemPointer, oldRow, newRow Row, fks []catalog.ForeignKey) *fkEvent {
 	var ev *fkEvent
+	if more := parentForeignKeys(ctx, owner); len(more) > 0 {
+		fks = append(slices.Clip(fks), more...)
+	}
 	for _, fk := range fks {
 		// A constraint that is not enforced has no triggers.
 		if fk.NotEnforced || !triggerModeFires(ctx, fk.CheckTrigEnabled) {
@@ -71,6 +73,44 @@ func fkCheckOf(ctx *Context, owner, stored *catalog.Table, ptr storage.ItemPoint
 		ev.checks = append(ev.checks, fkCheck{fk: fk, vals: vals})
 	}
 	return ev
+}
+
+// parentForeignKeys are the foreign keys that a partition has from the tables
+// above it and that are not in its own list. In PostgreSQL each partition has a
+// copy of them; here only one that was attached.
+func parentForeignKeys(ctx *Context, tbl *catalog.Table) []catalog.ForeignKey {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	q := ctx.afterTrigQuery
+	if q != nil {
+		if fks, ok := q.parentFKs[tbl]; ok {
+			return fks
+		}
+	}
+	var out []catalog.ForeignKey
+	for up := partitionParentTable(im, tbl); up != nil; up = partitionParentTable(im, up) {
+		for _, fk := range up.ForeignKeys {
+			if !hasForeignKeyLike(tbl.ForeignKeys, fk) && !hasForeignKeyLike(out, fk) {
+				fk.Name = fkConstraintName(up, fk)
+				out = append(out, fk)
+			}
+		}
+	}
+	if q != nil {
+		if q.parentFKs == nil {
+			q.parentFKs = map[*catalog.Table][]catalog.ForeignKey{}
+		}
+		q.parentFKs[tbl] = out
+	}
+	return out
+}
+
+func hasForeignKeyLike(fks []catalog.ForeignKey, like catalog.ForeignKey) bool {
+	return slices.ContainsFunc(fks, func(fk catalog.ForeignKey) bool {
+		return fk.RefOID == like.RefOID && strings.EqualFold(fk.RefTable, like.RefTable) && slices.EqualFunc(fk.Columns, like.Columns, strings.EqualFold)
+	})
 }
 
 // withAction adds to ev, which may be nil, the actions for a row of tbl.
@@ -239,25 +279,37 @@ func fkReferences(ctx *Context, tbl *catalog.Table, row, now Row, direct bool) [
 		if up == nil || direct {
 			break
 		}
-		ordinal = 0
-		for i, c := range im.PartitionChildren(up.OID, catalog.NamespaceDBOid(up.DBOid)) {
-			if c != nil && c.OID == parent.OID {
-				ordinal = i + 1
-				break
-			}
-		}
+		ordinal, _ = partitionOrdinal(im, up, tbl, 0)
 		parent = up
 	}
 	return out
+}
+
+// partitionOrdinal is the number of part among all partitions below tbl, in the
+// order in which addFkRecurseReferenced makes copies of a constraint for them. n
+// is the number of the last one before.
+func partitionOrdinal(im *catalog.InMemory, tbl, part *catalog.Table, n int) (int, bool) {
+	for _, c := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
+		if c == nil {
+			continue
+		}
+		n++
+		if c.OID == part.OID {
+			return n, true
+		}
+		var found bool
+		if n, found = partitionOrdinal(im, c, part, n); found {
+			return n, true
+		}
+	}
+	return n, false
 }
 
 // isPartitionFKClone says that a partition has the foreign key from its parent,
 // whose scan for referencing rows includes the partition's.
 func isPartitionFKClone(im *catalog.InMemory, ref catalog.FKRef) bool {
 	up := partitionParentTable(im, ref.Child)
-	return up != nil && slices.ContainsFunc(up.ForeignKeys, func(fk catalog.ForeignKey) bool {
-		return fk.RefOID == ref.FK.RefOID && strings.EqualFold(fk.RefTable, ref.FK.RefTable) && slices.EqualFunc(fk.Columns, ref.FK.Columns, strings.EqualFold)
-	})
+	return up != nil && hasForeignKeyLike(up.ForeignKeys, ref.FK)
 }
 
 // fkReferenced says whether a foreign key refers to tbl, or to a table that it
@@ -291,18 +343,15 @@ func waitForReferencingInserts(ctx *Context, tbl *catalog.Table, row, now Row) e
 
 // act does the referential actions for the row.
 func (ev *fkEvent) act(ctx *Context) error {
-	var err error
-	for range 8 {
-		for _, ref := range fkReferences(ctx, ev.parent, ev.old, ev.new, ev.direct) {
-			if err = ref.act(ctx); err != nil {
-				break
-			}
-		}
-		if err != errAttachEnded {
-			break
+again:
+	for _, ref := range fkReferences(ctx, ev.parent, ev.old, ev.new, ev.direct) {
+		if err := ref.act(ctx); err == errAttachEnded {
+			goto again
+		} else if err != nil {
+			return err
 		}
 	}
-	return err
+	return nil
 }
 
 // errAttachEnded says that the foreign keys have to be read again.
@@ -412,6 +461,9 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 // again (ri_Check_Pk_Match).
 func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	im := ctx.Catalog.(*catalog.InMemory)
+	if err := lockForRICheck(ctx, r.child, foreignKeyPartitions(im, r.child, snapDetachEpoch(ctx))); err != nil {
+		return err
+	}
 	found, err := scanTableForMatch(ctx, r.child, r.fk.Columns, r.vals)
 	if err != nil || !found {
 		return err
@@ -421,12 +473,8 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	// fk-partitioned-1.
 	if axid, ok := im.PendingAttachXID(r.child.OID); ok && r.ordinal > 0 {
 		if xid := storage.TransactionID(axid); !ctx.isOwnXID(xid) && ctx.TxnMgr != nil && ctx.TxnMgr.IsXIDActive(xid) {
-			qctx := ctx.Ctx
-			if qctx == nil {
-				qctx = context.Background()
-			}
-			if werr := ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
-				return statementCanceled(werr)
+			if err := waitForXact(ctx, xid); err != nil {
+				return err
 			}
 			if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
 				ctx.Snap = snap.Clone()
