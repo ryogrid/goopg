@@ -20081,6 +20081,10 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 }
 
 func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
+	if rel, col, _, ok := catalog.UnreadableDefaultOf(e); ok {
+		return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf("the default of column \"%s\" of table %s cannot be read", col, rel),
+			Hint: "Give a value for the column, or set the default again with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT."}
+	}
 	switch x := e.(type) {
 	case *parser.FieldSelect:
 		return resolveFieldSelect(x, ctx)
