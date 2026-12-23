@@ -2805,28 +2805,14 @@
 #   USING ft4 LEFT JOIN ft5 ON (ft4.c1 = ft5.c1)
 #   WHERE ft2.c1 > 1200 AND ft2.c1 % 10 = 0 AND ft2.c2 = ft4.c1
 #   RETURNING 100;                          -- can be pushed down
--                                                                                            QUERY PLAN                                                                                             
-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                                                   QUERY PLAN                                                                    
-+-------------------------------------------------------------------------------------------------------------------------------------------------
+                                                                                             QUERY PLAN                                                                                             
+ ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Delete on public.ft2
 -   Output: 100
--   ->  Foreign Delete
--         Remote SQL: DELETE FROM "S 1"."T 1" r1 USING ("S 1"."T 3" r2 LEFT JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1)))) WHERE ((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)) AND (((r1."C 1" % 10) = 0))
--(4 rows)
 +   Output: ?column?
-+   Remote SQL: DELETE FROM "S 1"."T 1" WHERE ctid = $1
-+   ->  Nested Loop
-+         Output: ft2.c1, ft2.c2, ft2.ctid, ft4.c1, ft4.c2, ft5.c1, ft5.c2
-+         Join Filter: (ft2.c2 = ft4.c1)
-+         ->  Foreign Scan on public.ft2
-+               Output: ft2.c2, ft2.ctid
-+               Remote SQL: SELECT c2, ctid FROM "S 1"."T 1" WHERE (("C 1" > 1200)) AND ((("C 1" % 10) = 0)) FOR UPDATE
-+         ->  Foreign Scan
-+               Output: ft4.c1, ft4.c2, ft4.c3, ft5.c1, ft5.c2, ft5.c3
-+               Relations: (public.ft4) LEFT JOIN (public.ft5)
-+               Remote SQL: SELECT r2.c1, r2.c2, r2.c3, r3.c1, r3.c2, r3.c3 FROM ("S 1"."T 3" r2 LEFT JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1))))
-+(13 rows)
+    ->  Foreign Delete
+          Remote SQL: DELETE FROM "S 1"."T 1" r1 USING ("S 1"."T 3" r2 LEFT JOIN "S 1"."T 4" r3 ON (((r2.c1 = r3.c1)))) WHERE ((r1.c2 = r2.c1)) AND ((r1."C 1" > 1200)) AND (((r1."C 1" % 10) = 0))
+ (4 rows)
 #### 1580 output
 # EXPLAIN (verbose, costs off)
 # UPDATE ft2 AS target SET (c2, c7) = (
