@@ -92,6 +92,14 @@ type RelationFilter interface {
 	Allows(rel *RelationDef, kind ChangeKind) bool
 }
 
+// PositionedFilter is implemented by a RelationFilter that depends on the place
+// of a change in the WAL. SetPosition is called before the change that ends at
+// lsn, and returns whether the answers may differ from those for the one before:
+// the Relation messages are then sent again, as after an invalidation.
+type PositionedFilter interface {
+	SetPosition(lsn uint64) (changed bool)
+}
+
 // GenColsFilter is implemented by a RelationFilter that knows the
 // publications' publish_generated_columns: PublishesStoredGenerated
 // reports whether rel's publications publish its STORED generated columns
@@ -343,6 +351,9 @@ func (p *PgOutput) LogicalMessage(_ storage.TransactionID, lsn uint64, transacti
 func (p *PgOutput) Change(c Change) error {
 	p.changeXid = c.SubXID
 	defer func() { p.changeXid = 0 }()
+	if pf, ok := p.filter.(PositionedFilter); ok && pf.SetPosition(c.LSN) {
+		clear(p.emittedRel)
+	}
 	if c.Kind == ChangeTruncate {
 		return p.truncate(c)
 	}
