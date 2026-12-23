@@ -4433,6 +4433,13 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			ka = trimStringDatum(ka)
 		}
 		k := datumKey(ka)
+		if _, literal := call.Arg2.(*optimizer.StringConst); name == "string_agg" && call.Arg2 != nil && !literal {
+			d, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
+			if err != nil {
+				return err
+			}
+			k += "\x00" + datumKey(d)
+		}
 		if _, seen := st.distinct[k]; seen {
 			return nil
 		}
@@ -4698,10 +4705,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				}
 			}
 			st.boolResult = true // bytea mode flag
-			if len(call.OrderBy) > 0 {
+			if sortsAggInput(call) {
 				st.strElems = append(st.strElems, raw)
 				st.strDelims = append(st.strDelims, delimRaw)
-				keys, err := o.evalAggOrderByKeys(call.OrderBy, idx, slot)
+				keys, err := o.aggInputKeys(call, arg, idx, slot)
 				if err != nil {
 					return err
 				}
@@ -4732,10 +4739,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		sv := formatDatumDateStyle(arg, o.ctx)
 		// With the aggregate's own ORDER BY, concatenation must wait for the
 		// sort (M0125-0019) — see the strElems comment on aggRuntime.
-		if len(call.OrderBy) > 0 {
+		if sortsAggInput(call) {
 			st.strElems = append(st.strElems, sv)
 			st.strDelims = append(st.strDelims, delim)
-			keys, err := o.evalAggOrderByKeys(call.OrderBy, idx, slot)
+			keys, err := o.aggInputKeys(call, arg, idx, slot)
 			if err != nil {
 				return err
 			}
@@ -4793,8 +4800,8 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		// Evaluate ORDER BY expressions for later sorting in finishAgg.
 		// E-06: compiled per-key eval (error→NULL preserved verbatim;
 		// materialization inside the helper, as before).
-		if len(call.OrderBy) > 0 {
-			keys, err := o.evalAggOrderByKeys(call.OrderBy, idx, slot)
+		if sortsAggInput(call) {
+			keys, err := o.aggInputKeys(call, arg, idx, slot)
 			if err != nil {
 				return err
 			}
@@ -5070,6 +5077,35 @@ func (o *aggregateOp) evalAggOrderByKeys(orderBy []optimizer.SortKey, idx int, s
 		keys = append(keys, o.retain(kv))
 	}
 	return keys, nil
+}
+
+// aggInputSort is the order in which array_agg and string_agg take their input:
+// their ORDER BY, or the argument itself for DISTINCT, whose duplicates
+// PostgreSQL finds by sorting. It is empty if the input is sorted already.
+func aggInputSort(call *optimizer.AggregateCall) []optimizer.SortKey {
+	if len(call.OrderBy) == 0 && call.Distinct && !call.Presorted {
+		return []optimizer.SortKey{{Expr: call.Arg}}
+	}
+	return call.OrderBy
+}
+
+func sortsAggInput(call *optimizer.AggregateCall) bool {
+	return len(call.OrderBy) > 0 || call.Distinct && !call.Presorted
+}
+
+func (o *aggregateOp) aggInputKeys(call *optimizer.AggregateCall, arg Datum, idx int, slot TupleSlot) ([]Datum, error) {
+	if len(call.OrderBy) == 0 {
+		keys := []Datum{o.retain(arg)}
+		if strings.EqualFold(call.Name, "string_agg") && call.Arg2 != nil {
+			d, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, o.retain(d))
+		}
+		return keys, nil
+	}
+	return o.evalAggOrderByKeys(call.OrderBy, idx, slot)
 }
 
 // aggOrderBySortedIdx returns the permutation that puts the accumulated
@@ -5885,7 +5921,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		// two neighbours — so both travel through the permutation together
 		// and the first piece's delimiter is dropped.
 		if len(st.strElems) > 0 {
-			idx := aggOrderBySortedIdx(st.strElemKeys, call.OrderBy)
+			idx := aggOrderBySortedIdx(st.strElemKeys, aggInputSort(call))
 			var b strings.Builder
 			for i, orig := range idx {
 				if i > 0 && orig < len(st.strDelims) {
@@ -5913,7 +5949,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			// given, become the new outermost dimension.
 			elems := st.arrayElems
 			if len(st.arrayElemKeys) == len(elems) && len(st.arrayElemKeys) > 0 {
-				idx := aggOrderBySortedIdx(st.arrayElemKeys, call.OrderBy)
+				idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
 				sorted := make([]string, len(elems))
 				for i, origIdx := range idx {
 					sorted[i] = elems[origIdx]
@@ -5924,48 +5960,13 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		}
 		// Sort elements by ORDER BY keys if present.
 		if len(st.arrayElemKeys) == len(st.arrayElems) && len(st.arrayElemKeys) > 0 {
-			idx := aggOrderBySortedIdx(st.arrayElemKeys, call.OrderBy)
+			idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
 			sortedElems := make([]string, len(st.arrayElems))
 			sortedNulls := make([]bool, len(st.arrayElems))
 			for i, origIdx := range idx {
 				sortedElems[i] = st.arrayElems[origIdx]
 				if origIdx < len(st.arrayElemNull) {
 					sortedNulls[i] = st.arrayElemNull[origIdx]
-				}
-			}
-			return NewStringDatum(formatTextArrayWithNulls(sortedElems, sortedNulls))
-		}
-		// array_agg(DISTINCT x) without ORDER BY: sort elements for deterministic output.
-		// PostgreSQL returns distinct values in ascending order when no ORDER BY is given.
-		if call.Distinct && len(call.OrderBy) == 0 && len(st.arrayElems) > 0 {
-			sortedElems := make([]string, len(st.arrayElems))
-			sortedNulls := make([]bool, len(st.arrayElemNull))
-			copy(sortedElems, st.arrayElems)
-			copy(sortedNulls, st.arrayElemNull)
-			type elemWithNull struct {
-				s      string
-				isNull bool
-			}
-			pairs := make([]elemWithNull, len(sortedElems))
-			for i := range sortedElems {
-				pairs[i] = elemWithNull{sortedElems[i], i < len(sortedNulls) && sortedNulls[i]}
-			}
-			sort.SliceStable(pairs, func(a, b int) bool {
-				if pairs[a].isNull && pairs[b].isNull {
-					return false
-				}
-				if pairs[a].isNull {
-					return false // NULLs last
-				}
-				if pairs[b].isNull {
-					return true
-				}
-				return pairs[a].s < pairs[b].s
-			})
-			for i, p := range pairs {
-				sortedElems[i] = p.s
-				if i < len(sortedNulls) {
-					sortedNulls[i] = p.isNull
 				}
 			}
 			return NewStringDatum(formatTextArrayWithNulls(sortedElems, sortedNulls))

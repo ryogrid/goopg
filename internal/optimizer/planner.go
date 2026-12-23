@@ -11727,6 +11727,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 			return resolveNamedOperator(agg.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
+		rangeBoundCall(fc, agg.cat)
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -11960,6 +11961,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			return resolveNamedOperator(win.input.cat, x.Pos(), *x.Operator, args)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
+		rangeBoundCall(fc, win.input.cat)
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -18299,9 +18301,10 @@ func exprType(e Expr) catalog.Type {
 		switch x.Op {
 		case parser.OpPow:
 			// PG has no int^int operator: both operands implicitly cast to
-			// float8 and the resolution lands on dpow, always float8 —
-			// unlike +-*/%, never numeric/int regardless of operand types.
-			// postgres/src/backend/utils/adt/float.c:dpow. M0134-0019b.
+			// float8 and the resolution lands on dpow (float.c). M0134-0019b.
+			if NumericMath("power", []Expr{x.Left, x.Right}) {
+				return catalog.Type{Name: "numeric"}
+			}
 			return catalog.Type{Name: "float8"}
 		case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
 			lt := exprType(x.Left)
@@ -18986,7 +18989,10 @@ func exprType(e Expr) catalog.Type {
 				}
 			}
 			return catalog.Type{Name: "numeric"}
-		case "power", "exp", "ln", "log", "sqrt", "pi":
+		case "power", "pow", "exp", "ln", "log", "sqrt", "pi":
+			if NumericMath(x.Name, x.Args) {
+				return catalog.Type{Name: "numeric"}
+			}
 			return catalog.Type{Name: "float8"}
 		case "radius", "diameter":
 			// radius(circle)/diameter(circle) → float8 (circle_radius /
@@ -20651,6 +20657,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp, ReturnType: returnType}
 		bitStringFuncOverload(fc)
+		rangeBoundCall(fc, ctx.cat)
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
