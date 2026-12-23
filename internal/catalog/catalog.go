@@ -26076,7 +26076,7 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 				if seq == nil {
 					continue
 				}
-				adbin = fmt.Sprintf("nextval('%s'::regclass)", sequenceParamsName(seq))
+				adbin = "nextval(" + StringSQL(&parser.StringConst{Value: QualifiedNameSQL(cmp.Or(seq.Schema, "public"), seq.Name)}) + "::regclass)"
 				seqOID = seq.OID
 			case col.DefaultExpr != nil:
 				adbin = formatExprForAttrdef(col.DefaultExpr)
@@ -26098,47 +26098,6 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 	return rows
 }
 
-// binaryOpSymbol maps a parser.BinaryOp operator to the SQL operator text PG's
-// pg_get_expr emits between the operands. Returns "" for an operator the
-// renderer does not model (the caller then falls through). Shared by
-// formatExprForAttrdef's BinaryOp parenthesization (DU-002 slice 297).
-func binaryOpSymbol(op parser.OpCode) string {
-	switch op {
-	case parser.OpAdd:
-		return "+"
-	case parser.OpSub:
-		return "-"
-	case parser.OpMul:
-		return "*"
-	case parser.OpDiv:
-		return "/"
-	case parser.OpMod:
-		return "%"
-	case parser.OpConcat:
-		return "||"
-	case parser.OpEq:
-		return "="
-	case parser.OpLt:
-		return "<"
-	case parser.OpGt:
-		return ">"
-	case parser.OpLe:
-		return "<="
-	case parser.OpGe:
-		return ">="
-	case parser.OpNe:
-		return "<>"
-	case parser.OpAnd:
-		return "AND"
-	case parser.OpOr:
-		return "OR"
-	case parser.OpLike:
-		return "LIKE"
-	case parser.OpNotLike:
-		return "NOT LIKE"
-	}
-	return ""
-}
 
 // formatExprForAttrdef converts a parsed default expression to a display string
 // for pg_attrdef.adbin. Used by pg_get_expr to display column defaults in \d.
@@ -26173,7 +26132,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 	case *parser.NumericConst:
 		return v.Value
 	case *parser.StringConst:
-		return "'" + strings.ReplaceAll(v.Value, "'", "''") + "'"
+		return StringSQL(v)
 	case *parser.NullConst:
 		return "NULL"
 	case *parser.BooleanConst:
@@ -26182,6 +26141,9 @@ func formatExprForAttrdef(e parser.Expr) string {
 		}
 		return "false"
 	case *parser.FuncCall:
+		if _, _, text, ok := UnreadableDefaultOf(v); ok {
+			return text
+		}
 		// SQL niladic value functions written without parens (`DEFAULT
 		// CURRENT_TIMESTAMP`, `DEFAULT CURRENT_DATE`, `DEFAULT CURRENT_USER`,
 		// …) parse to a parenless *FuncCall (parser.IsNoParenFuncName). PG
@@ -26209,20 +26171,9 @@ func formatExprForAttrdef(e parser.Expr) string {
 		if v.Operator != nil {
 			return v.OperatorSQL(args)
 		}
-		name := v.Name.Name
-		if v.Name.Schema != "" {
-			name = v.Name.Schema + "." + name
-		}
-		return name + "(" + strings.Join(args, ", ") + ")"
+		return FunctionNameSQL(v.Name) + "(" + FunctionArgsSQL(v, args) + ")"
 	case *parser.CastExpr:
-		// `DEFAULT '{}'::jsonb`, `DEFAULT 0::numeric`. validateDefaultExpr accepts a
-		// CastExpr (recursing into its operand), so the parsed node reaches
-		// pg_attrdef.adbin and pg_dump re-emits it via pg_get_expr (goopg pass-through).
-		// Render `operand::type` mirroring executor.defaultExprToSQL (the proargdefaults
-		// twin); keep the two in sync. Typmods are dropped — same as the executor twin —
-		// because validateDefaultExpr never inspects them and PG's coercion re-applies
-		// the column typmod on restore. DU-002 slice 176.
-		return formatExprForAttrdef(v.Operand) + "::" + v.Type.Name
+		return CastSQL(v, formatExprForAttrdef(v.Operand))
 	case *parser.UnaryOp:
 		// `DEFAULT -1` parses to UnaryOp(OpUnaryNeg, IntegerConst) — the parser
 		// tags unary minus with OpUnaryNeg, NOT OpSub (OpSub is binary `a - b`).
@@ -26262,11 +26213,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 		// columns / function-arg defaults / partition keys) is NOT yet wrapped — that
 		// is a separate blast radius deferred to a follow-up slice; this slice fixes
 		// only the isolated pg_attrdef column-default path.
-		left := formatExprForAttrdef(v.Left)
-		right := formatExprForAttrdef(v.Right)
-		if op := binaryOpSymbol(v.Op); op != "" {
-			return "(" + left + " " + op + " " + right + ")"
-		}
+		return OperatorExprSQL(v, formatExprForAttrdef)
 	case *parser.TypedStringLit:
 		// e.g. `DEFAULT DATE '2020-01-01'`. Mirror the executor twin.
 		return v.Type + " '" + strings.ReplaceAll(v.Value, "'", "''") + "'"
@@ -26346,7 +26293,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 		// round-trips to the same node. Mirror executor.defaultExprToSQL (the
 		// proargdefaults twin) so the dump path and the runtime path render
 		// identically.
-		return "INTERVAL '" + strings.ReplaceAll(v.Value, "'", "''") + "' " + v.Unit
+		return IntervalSQL(v)
 	case *parser.IsNullExpr:
 		// `DEFAULT (1 IS NULL)` on a boolean column. validateDefaultExpr rejects
 		// only column refs / subqueries / aggregate-or-SRF calls and accepts every
@@ -26393,6 +26340,9 @@ func formatExprForAttrdef(e parser.Expr) string {
 			parts[i] = pgQuoteIdentForTSDict(p)
 		}
 		return "(" + formatExprForAttrdef(v.Operand) + " COLLATE " + strings.Join(parts, ".") + ")"
+	}
+	if s, ok := OtherExprSQL(e, formatExprForAttrdef); ok {
+		return s
 	}
 	return fmt.Sprintf("%v", e)
 }

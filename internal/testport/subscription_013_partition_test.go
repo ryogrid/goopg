@@ -1,9 +1,11 @@
 package testport
 
 import (
+	"os"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/goopg/goopg/internal/testutil/tapnode"
 )
@@ -605,13 +607,16 @@ ALTER TABLE ONLY tab1_2 ENABLE REPLICA TRIGGER sub2_tab1_2_log_op_trigger;
 	catchup("sub2")
 
 	logfile = nodeSubscriber1.LogFrom(logLocation)
+	sizeAtCheck := nodeSubscriber1.LogSize()
 	ok(regexp.MustCompile(`conflict detected on relation "public.tab2_1": conflict=update_missing.*\n.*DETAIL:.* Could not find the row to be updated.*\n.*Remote row \(pub_tab2, quux, 5\); replica identity \(a\)=\(5\)`).MatchString(logfile),
 		"update target row is missing in tab2_1")
 	ok(regexp.MustCompile(`conflict detected on relation "public.tab2_1": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted.*\n.*Replica identity \(a\)=\(1\)`).MatchString(logfile),
 		"delete target row is missing in tab2_1")
 	if t.Failed() { // seen twice with both conflicts in the log afterwards
 		st, _, _ := nodePublisher.PSQLExit("postgres", "SELECT application_name, pg_current_wal_lsn(), sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication")
-		t.Logf("log at the check: <<%s>>\nlog now: <<%s>>\n%s", logfile, nodeSubscriber1.LogFrom(logLocation), st)
+		raw, err := os.ReadFile(nodeSubscriber1.LogPath())
+		t.Logf("%s: offset %d, size at the check %d, size now %d, read %d bytes, err %v; log at the check: <<%s>>\nlog now: <<%s>>\n%s", time.Now().Format("15:04:05.000"),
+			logLocation, sizeAtCheck, nodeSubscriber1.LogSize(), len(raw), err, logfile, nodeSubscriber1.LogFrom(logLocation), st)
 	}
 
 	// TEST: update_origin_differs conflict with track_commit_timestamp on

@@ -5356,6 +5356,9 @@ afterExistsCheck:
 			if err := validateDefaultExpr(c.DefaultExpr, s.Pos(), o.ctx); err != nil {
 				return err
 			}
+			if err := checkDefaultStorable(c.DefaultExpr); err != nil {
+				return err
+			}
 		}
 	}
 	// Validate PARTITION BY clause (method, key columns, key expressions).
@@ -7325,53 +7328,6 @@ func validatePartitionChild(s *parser.CreateTableStmt, parent *catalog.Table) er
 	return nil
 }
 
-// defaultExprToSQL converts a default-argument expression to a SQL string
-// that can be re-evaluated at call time. Handles literal constants; for
-// complex expressions it falls back to a best-effort fmt.Sprintf form.
-// binaryOpSymbolForDefault maps a parser.BinaryOp operator to the SQL operator
-// text PG's pg_get_expr emits between the operands. Returns "" for an operator
-// the renderer does not model (the caller then falls through, leaving the
-// expression un-rendered as before). This is the executor-package twin of
-// catalog.binaryOpSymbol (DU-002 slice 297) — the two MUST stay in sync; they
-// are deliberately duplicated because catalog and executor cannot import each
-// other (DU-002 slice 298).
-func binaryOpSymbolForDefault(op parser.OpCode) string {
-	switch op {
-	case parser.OpAdd:
-		return "+"
-	case parser.OpSub:
-		return "-"
-	case parser.OpMul:
-		return "*"
-	case parser.OpDiv:
-		return "/"
-	case parser.OpMod:
-		return "%"
-	case parser.OpConcat:
-		return "||"
-	case parser.OpEq:
-		return "="
-	case parser.OpLt:
-		return "<"
-	case parser.OpGt:
-		return ">"
-	case parser.OpLe:
-		return "<="
-	case parser.OpGe:
-		return ">="
-	case parser.OpNe:
-		return "<>"
-	case parser.OpAnd:
-		return "AND"
-	case parser.OpOr:
-		return "OR"
-	case parser.OpLike:
-		return "LIKE"
-	case parser.OpNotLike:
-		return "NOT LIKE"
-	}
-	return ""
-}
 
 func defaultExprToSQL(e parser.Expr) string {
 	if e == nil {
@@ -7386,7 +7342,7 @@ func defaultExprToSQL(e parser.Expr) string {
 	case *parser.IntegerConst:
 		return fmt.Sprintf("%d", v.Value)
 	case *parser.StringConst:
-		return "'" + strings.ReplaceAll(v.Value, "'", "''") + "'"
+		return catalog.StringSQL(v)
 	case *parser.NumericConst:
 		return v.Value
 	case *parser.NullConst:
@@ -7409,6 +7365,9 @@ func defaultExprToSQL(e parser.Expr) string {
 		}
 		return col
 	case *parser.FuncCall:
+		if _, _, text, ok := catalog.UnreadableDefaultOf(v); ok {
+			return text
+		}
 		// SQL niladic value functions (CURRENT_TIMESTAMP, CURRENT_USER, …)
 		// parse to a parenless *FuncCall. Deparse them as the bare uppercase
 		// keyword the way PG's get_sql_value_function does — `current_timestamp()`
@@ -7424,13 +7383,9 @@ func defaultExprToSQL(e parser.Expr) string {
 		if v.Operator != nil {
 			return v.OperatorSQL(args)
 		}
-		name := v.Name.Name
-		if v.Name.Schema != "" {
-			name = v.Name.Schema + "." + name
-		}
-		return name + "(" + strings.Join(args, ", ") + ")"
+		return catalog.FunctionNameSQL(v.Name) + "(" + catalog.FunctionArgsSQL(v, args) + ")"
 	case *parser.CastExpr:
-		return defaultExprToSQL(v.Operand) + "::" + v.Type.Name
+		return catalog.CastSQL(v, defaultExprToSQL(v.Operand))
 	case *parser.UnaryOp:
 		switch v.Op {
 		case parser.OpUnaryNeg:
@@ -7467,11 +7422,7 @@ func defaultExprToSQL(e parser.Expr) string {
 		// `(1 + 2) * 3` deparsed as `1 + 2 * 3` evaluates to 7, not 9). This is the
 		// executor-twin of catalog.formatExprForAttrdef's parenthesization
 		// (DU-002 slice 297); keep the two in sync (DU-002 slice 298).
-		left := defaultExprToSQL(v.Left)
-		right := defaultExprToSQL(v.Right)
-		if sym := binaryOpSymbolForDefault(v.Op); sym != "" {
-			return "(" + left + " " + sym + " " + right + ")"
-		}
+		return catalog.OperatorExprSQL(v, defaultExprToSQL)
 	case *parser.TypedStringLit:
 		return v.Type + " '" + strings.ReplaceAll(v.Value, "'", "''") + "'"
 	case *parser.ArrayConstructorExpr:
@@ -7521,7 +7472,7 @@ func defaultExprToSQL(e parser.Expr) string {
 		// the dump path and the proargdefaults path render identically. goopg has no
 		// interval output function, so it re-emits the native `INTERVAL '<n>' <unit>`
 		// literal form (PG's pg_get_expr would print the equivalent `'<n> <unit>'::interval`).
-		return "INTERVAL '" + strings.ReplaceAll(v.Value, "'", "''") + "' " + v.Unit
+		return catalog.IntervalSQL(v)
 	case *parser.IsNullExpr:
 		// `DEFAULT (1 IS NULL)`. Mirror the catalog twin
 		// (catalog.formatExprForAttrdef, DU-002 slice 181); keep the two in sync so
@@ -7584,6 +7535,9 @@ func defaultExprToSQL(e parser.Expr) string {
 			}
 			return "(" + defaultExprToSQL(v.Operand) + op + strings.Join(items, ", ") + "))"
 		}
+	}
+	if s, ok := catalog.OtherExprSQL(e, defaultExprToSQL); ok {
+		return s
 	}
 	return fmt.Sprintf("%v", e)
 }
@@ -12627,6 +12581,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// subqueries, SRFs) runs here. DU-002 slice 269.
 			if act.DefaultExpr != nil {
 				if err := validateDefaultExpr(act.DefaultExpr, act.Pos(), o.ctx); err != nil {
+					return err
+				}
+				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err
 				}
 				def, err := bindTreeOperators(o.ctx, act.DefaultExpr, exprScope{}, "a default expression")
@@ -17812,6 +17769,23 @@ func sortedTruncateTableSet(tableSet map[uint32]*truncateTableEntry, nameOrder m
 	return entries
 }
 
+// checkTruncateRel is truncate_check_rel.
+func (o *ddlOp) checkTruncateRel(tbl *catalog.Table) error {
+	if tbl.IsSequence || tbl.IsMatView || tbl.View != nil || catalog.IsSystemView(tbl) {
+		return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a table", tbl.Name)}
+	}
+	if catalog.IsSystemCatalog(tbl) {
+		mods := ""
+		if o.ctx.GetSetting != nil {
+			mods, _ = o.ctx.GetSetting("allow_system_table_mods")
+		}
+		if mods != "on" && mods != "true" {
+			return &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied: \"%s\" is a system catalog", tbl.Name)}
+		}
+	}
+	return nil
+}
+
 // execTruncate truncates the named relations. tempTables marks an ON COMMIT
 // DELETE ROWS truncate: the FK-check failure then raises PG's temp-specific
 // message (heap_truncate_check_FKs tempTables branch, catalog/heap.c:3738)
@@ -17828,6 +17802,9 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
+		}
+		if err := o.checkTruncateRel(tbl); err != nil {
+			return err
 		}
 		only := len(s.Only) > i && s.Only[i]
 		if _, exists := tableSet[tbl.OID]; !exists {
@@ -25887,6 +25864,10 @@ func (o *ddlOp) execAttrACLChange(ac *parser.AttrACLChange) error {
 		touched := make(map[int16]bool)
 		for _, cp := range ac.Privileges {
 			privs := expandColumnPrivs(cp.Privilege)
+			if tbl.IsSequence && slices.ContainsFunc(privs, func(p string) bool { return p != "SELECT" }) {
+				o.ctx.AddWarningWithHint("0LP01", fmt.Sprintf("sequence \"%s\" only supports SELECT column privileges", tbl.Name), "")
+				privs = slices.DeleteFunc(slices.Clone(privs), func(p string) bool { return p != "SELECT" })
+			}
 			if len(privs) == 0 {
 				continue
 			}
@@ -29519,6 +29500,9 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		// acquireRelLockTxn becomes a no-op (display-only), preserving the
 		// historical behaviour for any exotic mode.
 		lmMode, _ := lmgr.ParseMode(s.Mode)
+		if err := checkLockTable(o.ctx, tbl, lmMode); err != nil {
+			return err
+		}
 		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, o.ctx.Catalog, visited); err != nil {
 			return err
 		}
@@ -29688,14 +29672,14 @@ func collectExprTableRefs(expr parser.Expr, out *[]parser.RangeVar) {
 // current search_path (it's implicit), qualify otherwise. M0097-0022.
 func dropCascadeObjectName(name parser.ObjectName, ctx *Context) string {
 	if name.Schema == "" {
-		return name.Name
+		return pgQuoteIdent(name.Name)
 	}
 	for _, sc := range lockTableSearchSchemas(ctx) {
 		if sc == name.Schema {
-			return name.Name
+			return pgQuoteIdent(name.Name)
 		}
 	}
-	return name.String()
+	return pgQuoteIdent(name.Schema) + "." + pgQuoteIdent(name.Name)
 }
 
 // resolveRelationBySearchPath is RangeVarGetRelid's namespace search for an

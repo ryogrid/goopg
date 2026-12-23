@@ -157,6 +157,9 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 	if err := validateDefaultExpr(col.DefaultExpr, 0, o.ctx); err != nil {
 		return nil, withoutPosition(err)
 	}
+	if err := checkDefaultStorable(col.DefaultExpr); err != nil {
+		return nil, err
+	}
 	if col.DefaultExpr, err = bindTreeOperators(o.ctx, col.DefaultExpr, exprScope{}, "a default expression"); err != nil {
 		return nil, err
 	}

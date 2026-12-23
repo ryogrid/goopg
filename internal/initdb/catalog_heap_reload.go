@@ -504,9 +504,12 @@ func loadColumnDefaultsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 				col.GeneratedExpr = executor.StoredExprText(tbl, ad.adbin)
 			} else if expr, perr := rebuildAttrdefExpr(ad.adbin); perr == nil {
 				col.DefaultExpr = expr
+			} else if expr := parseUnquotedDefault(cat, ad.adbin, heapDBOid); expr != nil {
+				col.DefaultExpr = expr
 			} else {
-				slog.Warn("default of a column cannot be read; new rows get NULL where it is not given",
+				slog.Warn("default of a column cannot be read; an INSERT that needs it fails until it is set again with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT",
 					"relation", tbl.QualifiedName(), "column", col.Name, "err", perr)
+				col.DefaultExpr = catalog.UnreadableDefault(tbl.QualifiedName(), col.Name, ad.adbin)
 			}
 			if strings.HasPrefix(ad.adbin, "{") || nodes.IsOutOfLine(ad.adbin) {
 				col.StoredExpr = ad.adbin
@@ -1259,6 +1262,26 @@ func loadExclusionConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.In
 // SQL text keeps going through parser.ParseExpr. A malformed value in either form
 // returns an error so the caller degrades that one column to a NULL default
 // rather than failing startup, matching the pre-canonical behavior.
+// parseUnquotedDefault reads the call of a function in a schema whose name needs
+// quotes, which older versions wrote without them. It returns nil if text is
+// something else.
+func parseUnquotedDefault(cat *catalog.InMemory, text string, dbOid uint32) parser.Expr {
+	open := strings.IndexByte(text, '(')
+	if open < 0 {
+		return nil
+	}
+	for schema := range cat.UserSchemasInDB(dbOid) {
+		name, ok := strings.CutPrefix(text[:open], schema+".")
+		if !ok {
+			continue
+		}
+		if expr, err := parser.ParseExpr(catalog.QualifiedNameSQL(schema, name) + text[open:]); err == nil {
+			return expr
+		}
+	}
+	return nil
+}
+
 func rebuildAttrdefExpr(adbin string) (parser.Expr, error) {
 	if len(adbin) > 0 && adbin[0] == '{' {
 		node, err := nodes.Read(adbin)
