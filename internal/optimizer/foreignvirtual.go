@@ -39,7 +39,20 @@ func VirtualColumnExpr(cat catalog.Catalog, tbl *catalog.Table, i int) (Expr, er
 		return nil, err
 	}
 	if t := ExprType(e); !strings.EqualFold(t.Name, col.Type.Name) || t.IsArray != col.Type.IsArray {
-		e = &CastExpr{Operand: e, TargetType: strings.ToLower(col.Type.Name), SourceType: t.Name}
+		// The length of char(n) is checked when the value is assigned: a cast to
+		// char without one is a cast to char(1).
+		target := strings.ToLower(col.Type.Name)
+		if catalog.TypeNameToOID(target) == catalog.OIDBpChar {
+			target = "bpchar"
+		}
+		if col.Type.IsArray {
+			target += "[]"
+		}
+		source := t.Name
+		if t.IsArray {
+			source += "[]"
+		}
+		e = &CastExpr{Operand: e, TargetType: target, SourceType: source}
 	}
 	return e, nil
 }

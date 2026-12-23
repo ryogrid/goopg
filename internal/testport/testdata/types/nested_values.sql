@@ -73,3 +73,12 @@ do $$ declare c ct := row('05/07/2020', '05/07/2020', 'k', null, null, null); r 
 alter table k alter da type text;
 select da from k where id = 1;
 copy k (id, tza, ra, ia, ba, fa) to '/dev/null' (format binary);
+-- parameters without a type, and with a polymorphic one
+create function outer_f(int) returns int as $$ begin return $1 + 1; end $$ language plpgsql;
+create function outer_g(int) returns int as $$ declare r int; begin r := outer_f($1); return r; end $$ language plpgsql;
+select outer_g(10);
+create table int4_t(f1 int);
+insert into int4_t values (0), (-123456), (-2147483647);
+create function cleast_accum(anycompatible, variadic anycompatiblearray) returns anycompatible language sql as 'select least($1, min($2[i])) from generate_subscripts($2, 1) g(i)';
+create aggregate cleast_agg(variadic items anycompatiblearray) (stype = anycompatible, sfunc = cleast_accum);
+select cleast_agg(4.5, f1) from int4_t;

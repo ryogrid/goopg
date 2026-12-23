@@ -53,3 +53,21 @@ func SeedRelationStorage(oid uint32) (filenode uint32, relkind string, shared bo
 	}
 	return 0, "", false, false
 }
+
+var seedViewNames = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
+	for _, r := range seedPgClassRows {
+		if len(r) > 17 && r[17] == "v" {
+			m[r[1]] = true
+		}
+	}
+	return m
+})
+
+// HasSystemColumns reports whether t has ctid, tableoid and the other system
+// columns: a relation with an OID that is no view. The pg_catalog views are
+// virtual tables without a View here, as are some real catalogs; the kind comes
+// from the seeded pg_class row, by name because not all have their pinned OID.
+func HasSystemColumns(t *Table) bool {
+	return t != nil && t.OID != 0 && t.View == nil && !(t.Virtual && seedViewNames()[t.Name])
+}

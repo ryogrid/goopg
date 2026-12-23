@@ -327,6 +327,11 @@ func (o *bitmapIndexScanOp) needsRecheck() bool {
 // key-less full scan (lo=hi=nil, nullKey=false) so buildBitmap can return an
 // empty TBM instead of scanning everything per NULL outer row.
 func (o *bitmapIndexScanOp) lookupBounds() (loBytes, hiBytes []byte, nullKey bool, err error) {
+	p := o.plan
+	if p.Key == nil && len(p.Keys) == 0 && p.LowKey == nil && p.HighKey == nil &&
+		p.LeadingNullTest == optimizer.IndexNullTestNone && p.Index.Columns[0] == "" {
+		return nil, nil, false, nil // a partial index read for its predicate; its key is an expression
+	}
 	col, found := o.ctx.Catalog.LookupColumn(o.plan.Table, o.plan.Index.Columns[0])
 	if !found {
 		return nil, nil, false, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "column not found for index key"}
@@ -684,6 +689,9 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 	}
 	o.ctx = ctx
 	o.tbl = o.plan.Table
+	if o.tbl != nil && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
+		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
+	}
 	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
 		return err
 	}

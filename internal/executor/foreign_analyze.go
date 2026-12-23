@@ -95,6 +95,10 @@ func treeHasForeignMember(ctx *Context, tbl *catalog.Table) bool {
 
 // analyzeRel is analyze_rel for a table that is locked.
 func analyzeRel(ctx *Context, tbl *catalog.Table, verbose bool) error {
+	if tbl.ForeignDroppedColumn {
+		ctx.AddWarningFields("01000", fmt.Sprintf("skipping \"%s\" --- it has a column that a PostgreSQL server dropped", tbl.Name), "", "", "")
+		return nil
+	}
 	if tbl.ForeignServerName != "" {
 		acquire, pages, err := foreignAcquireFunc(ctx, tbl)
 		if err != nil {

@@ -162,7 +162,7 @@ func parserFuncVolatile(fc *parser.FuncCall, cat catalog.Catalog) bool {
 		return userOperatorVolatile(fc, cat)
 	}
 	name := strings.ToLower(fc.Name.Name)
-	if pullupVolatileBuiltins[name] {
+	if catalog.FuncNameIsVolatile(name) {
 		return true
 	}
 	if cat == nil {

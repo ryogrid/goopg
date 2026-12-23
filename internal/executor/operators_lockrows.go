@@ -1984,6 +1984,7 @@ func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemP
 	if decErr != nil {
 		return true, nil
 	}
+	applyEnumColumns(row, o.ctx.enumColumns(o.filterCols))
 	pv, perr := evalExpr(o.filterPred, row, o.ctx)
 	if perr != nil {
 		return false, perr
@@ -2024,6 +2025,7 @@ func (o *lockRowsOp) refetchRow(rel storage.RelFileNode, ptr storage.ItemPointer
 	if err := DecodeRowIntoMctxPGTuple(row, cols, tup.Data, tup.Bitmap, natts, nil); err != nil {
 		return nil, err
 	}
+	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return cloneRowOwned(row), nil
 }
 

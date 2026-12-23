@@ -171,6 +171,7 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 				return tmOK, f, nil, nil
 			}
 			row, derr := DecodeHeapTupleRow(t.cols, tup, nil)
+			applyEnumColumns(row, ctx.enumColumns(t.cols))
 			return tmOK, f, row, derr
 		case tmBeingModified:
 			wait = []storage.TransactionID{f.xmax}

@@ -612,13 +612,13 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(0),                                  // reltuples (float4 here; stored 0 == 0.0)
 		NewIntDatum(0),                                  // relallvisible
 		NewIntDatum(0),                                  // relallfrozen
-		NewIntDatum(0),                                  // reltoastrelid
+		NewIntDatum(int64(tbl.PGToastRelOID)),           // reltoastrelid (0 for goopg's own)
 		NewBoolDatum(pgClassRelhasindex(cat, tbl)),      // relhasindex (M0130-S11.6 — see the note above)
 		NewBoolDatum(false),                             // relisshared
 		NewStringDatum(relpersistence),                  // relpersistence
 		NewStringDatum(relkind),                         // relkind
 		NewIntDatum(int64(len(tbl.Columns))),            // relnatts
-		NewIntDatum(0),                                  // relchecks
+		NewIntDatum(pgClassRelchecks(cat, tbl)),         // relchecks
 		NewBoolDatum(tbl.RuleIsCanonical),               // relhasrules (M0123-S3: true iff a canonical pg_node_tree ev_action was written)
 		NewBoolDatum(false),                             // relhastriggers
 		NewBoolDatum(tbl.PartitionMethod != ""),          // relhassubclass (PG does not look for partitions without it)
@@ -686,6 +686,17 @@ func pgClassRelhasindex(cat catalog.Catalog, tbl *catalog.Table) bool {
 	return true
 }
 
+// pgClassRelchecks is the number of tbl's CHECK constraints, or 0 if one of
+// them is stored as goopg's text: PostgreSQL would fail on every row then.
+func pgClassRelchecks(cat catalog.Catalog, tbl *catalog.Table) int64 {
+	for _, nc := range tbl.NamedChecks {
+		if storedCheck(cat, tbl, nc) == "" {
+			return 0
+		}
+	}
+	return int64(len(tbl.NamedChecks))
+}
+
 func indexPersistence(idx *catalog.Index) string {
 	if idx.Table != nil && idx.Table.Temp {
 		return "t"
@@ -719,6 +730,9 @@ func indexRelamOID(idx *catalog.Index) int64 {
 // buildUserPGClassRowForIndex constructs the 34-column PG18-canonical
 // pg_class row for a user-defined index.
 func buildUserPGClassRowForIndex(cat catalog.Catalog, idx *catalog.Index, dbOid ...uint32) Row {
+	// Without the INCLUDE columns, unlike pg_index.indnatts: goopg does not store
+	// them in the index, and PostgreSQL has to refuse such an index
+	// (RelationInitIndexAccessInfo) instead of returning them from it.
 	natts := int64(len(idx.Columns))
 	// reloptions: shared builder with catalog.go's live VirtualRows pg_class
 	// path (catalog.IndexReloptionsElements) so an index's storage parameters
@@ -910,11 +924,13 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	domainBaseOID := uint32(0)
 	domainArrayOID := uint32(0)
 	var colDomain *catalog.Domain // the column's domain (M0110-0001e1 typcollation)
+	overArray := false            // colDomain is over an array type
 	if cat != nil && col.DeclaredTypeName != "" {
 		var d *catalog.Domain
 		if inTableDB(func(db ...uint32) (ok bool) { d, ok = cat.LookupDomain(col.DeclaredTypeName, db...); return ok }) {
 			colDomain = d
-			if col.Type.IsArray {
+			im, _ := cat.(*catalog.InMemory)
+			if col.Type.IsArray && (im == nil || im.IsArrayOfDomain(col.Type, d, tbl.DBOid)) {
 				// A `d[]` column resolves to the domain's auto-generated array
 				// type OID; the array element layout still follows the base type
 				// (a domain stores values exactly as its base). DU-002 slice 251.
@@ -923,6 +939,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 			} else {
 				domainBaseOID = typOID
 				typOID = d.OID
+				overArray = col.Type.IsArray
 			}
 		}
 	}
@@ -964,7 +981,9 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// from the base OID before remapping typOID to the array (_typename) OID.
 	typmod := pgAttTypmod(typOID, col.Type.Args)
 	attndims := int64(0)
-	if col.Type.IsArray {
+	if overArray {
+		typOID = colDomain.OID
+	} else if col.Type.IsArray {
 		switch {
 		case enumArrayOID != 0:
 			// Enum array OIDs are dynamic, so ArrayOIDForBase can't case on them.
@@ -992,6 +1011,9 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	}
 	attrs := userTypeAttrsForOID(typOID)
 	switch {
+	case overArray:
+		_, attrs, _ = domainStorage(colDomain)
+		attrs.TypCollation = domainCollation(colDomain, attrs)
 	case enumOID != 0:
 		// Enum OIDs are dynamic, so userTypeAttrsForOID can't case on them.
 		// Mirror buildUserPGTypeRowForEnum's pg_type shape: a 4-byte,
@@ -1312,6 +1334,9 @@ func buildUserPGAttributeRowsForIndex(cat catalog.Catalog, idx *catalog.Index) (
 			// Expression key column (or a column that vanished from the
 			// parent): no heap column to copy from.
 			src = catalog.Column{Name: attname, Type: catalog.Type{Name: "text"}}
+			if key, _, ok := pgIndexExprKey(idx, i); ok {
+				src.Type = key.Type
+			}
 		}
 		row := buildUserPGAttributeRow(cat, idx.Table, src)
 		setPGAttributeCol(row, "attrelid", NewIntDatum(int64(idx.OID)))
@@ -1486,7 +1511,12 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		if i < len(idx.ColCollations) {
 			explicitCollation = idx.ColCollations[i]
 		}
-		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, colTypeName(colName), opclassMethodOID)
+		typeName := colTypeName(colName)
+		exprKey, _, isExpr := pgIndexExprKey(idx, i)
+		if isExpr {
+			typeName = exprKey.Type.Name
+		}
+		indclassOIDs[i] = cat.ResolveIndexColumnOpclassOID(explicitClass, typeName, opclassMethodOID)
 		// An explicit `COLLATE` on the index column wins; otherwise the entry
 		// is the KEY COLUMN'S OWN collation, not InvalidOid. Upstream's
 		// ComputeIndexAttrs (src/backend/catalog/index.c) fills collationIds[]
@@ -1500,6 +1530,9 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 		collOID := cat.ResolveIndexColumnCollationOID(explicitCollation)
 		if collOID == 0 {
 			collOID = IndexKeyColumnCollationOID(cat, idx.Table, colName)
+			if isExpr {
+				collOID = userTypeAttrsForOID(catalog.TypeNameToOID(typeName)).TypCollation
+			}
 		}
 		if collOID == 0 && idx.OutdatedRow {
 			// Another change of the row must not lose the mark by which the next
@@ -1535,6 +1568,9 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 	indpred := NullDatum
 	if idx.HasPredicate {
 		indpred = NewStringDatum(idx.PredicateString)
+		if tree, ok := storedIndexPredicate(cat, idx); ok {
+			indpred = NewStringDatum(tree)
+		}
 	}
 
 	// indexprs: deparsed expression text for expression key columns, mirroring
@@ -1546,6 +1582,9 @@ func buildUserPGIndexRow(cat catalog.Catalog, idx *catalog.Index) Row {
 	indexprs := NullDatum
 	if exprsText, ok := catalog.IndexExprsText(idx); ok {
 		indexprs = NewStringDatum(exprsText)
+		if tree, ok := storedIndexExprs(cat, idx); ok {
+			indexprs = NewStringDatum(tree)
+		}
 	}
 
 	return Row{
@@ -2541,7 +2580,11 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		baseOID = catalog.TypeNameToOID(d.Base.Name)
 	}
 	storageOID, attrs, typcategory := domainStorage(d)
-	typmod := pgAttTypmod(baseOID, d.Base.Args)
+	modOID := baseOID // the typmod of an array type is that of its elements
+	if elem, ok := catalog.BaseOIDForArray(baseOID); ok {
+		modOID = elem
+	}
+	typmod := pgAttTypmod(modOID, d.Base.Args)
 	domIn, domOut, domRecv, domSend := pgTypeIOProcsForOID(storageOID)
 	typdefaultbin := NullDatum
 	if bin := d.DefaultBin(); bin != "" {

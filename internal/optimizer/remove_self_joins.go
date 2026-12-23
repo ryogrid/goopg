@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -27,7 +28,8 @@ import (
 //
 //   - x is a comma-list item with no joins of its own, or the base of a FROM
 //     item whose first join is `INNER JOIN y ON …` (its ON clause moves to
-//     WHERE: an inner join at the bottom of the item filters the same rows);
+//     WHERE: an inner join at the bottom of the item filters the same rows;
+//     below a RIGHT or FULL join to the next inner join there);
 //     y is a comma-list item or an inner-joined item, never a nullable side.
 //   - Both are plain tables (no subquery, function, LATERAL, TABLESAMPLE,
 //     column aliases), with the same catalog table that is not a view,
@@ -174,6 +176,22 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 			}
 		}
 	}
+	// The ON clause goes to WHERE. Below a RIGHT or FULL join it must stay:
+	// it goes to the next inner join there.
+	keepAt := -1
+	if caseB {
+		joins := s.FromExprs[x.ci].Joins[1:]
+		if last := slices.IndexFunc(joins, func(j parser.JoinExpr) bool {
+			return j.Type == parser.JoinRight || j.Type == parser.JoinFull
+		}); last >= 0 {
+			keepAt = slices.IndexFunc(joins[:last], func(j parser.JoinExpr) bool {
+				return j.Type == parser.JoinInner && j.On != nil
+			})
+			if keepAt < 0 {
+				return nil, false
+			}
+		}
+	}
 	if len(cols) == 0 || !selfJoinUniqueKeyCovered(cat, x.tbl, cols) {
 		return nil, false
 	}
@@ -259,8 +277,29 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 	// (`(b IS NULL) AND (c IS NOT NULL)` for `x.c = y.c AND x.b IS NULL`).
 	// A repeated test appears once (the second link of a double removal
 	// derives `a IS NOT NULL` again).
-	before := append(splitParserConjuncts(s.Where, nil), splitParserConjuncts(movedOriginal(s, x, caseB), nil)...)
-	after := append(splitParserConjuncts(out.Where, nil), moved...)
+	before, after := splitParserConjuncts(s.Where, nil), splitParserConjuncts(out.Where, nil)
+	onBefore := splitParserConjuncts(movedOriginal(s, x, caseB), nil)
+	if keepAt >= 0 {
+		on, ok := mergeSelfJoinConjuncts(onBefore, moved, x.qual)
+		if !ok {
+			return nil, false
+		}
+		joins := out.FromExprs[x.ci].Joins
+		joins[keepAt].On = andParserConjuncts(append(on, joins[keepAt].On))
+	} else {
+		before, after = append(before, onBefore...), append(after, moved...)
+	}
+	where, ok := mergeSelfJoinConjuncts(before, after, x.qual)
+	if !ok {
+		return nil, false
+	}
+	out.Where = andParserConjuncts(where)
+	return out, true
+}
+
+// mergeSelfJoinConjuncts gives the conjuncts that the kept relation gets for
+// after, which are before with the relation removed renamed.
+func mergeSelfJoinConjuncts(before, after []parser.Expr, removed string) ([]parser.Expr, bool) {
 	if len(before) != len(after) {
 		return nil, false
 	}
@@ -270,7 +309,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 			derived = append(derived, &parser.IsNullExpr{Operand: b.Left, Negated: true})
 			continue
 		}
-		if conjunctReadsOnly(before[i], x.qual) {
+		if conjunctReadsOnly(before[i], removed) {
 			onlyX = append(onlyX, c)
 			continue
 		}
@@ -289,8 +328,7 @@ func rewriteSelfJoin(s *parser.SelectStmt, cat catalog.Catalog, items []selfJoin
 			where = append(where, c)
 		}
 	}
-	out.Where = andParserConjuncts(where)
-	return out, true
+	return where, true
 }
 
 // movedOriginal is the ON clause rewriteSelfJoin moves to WHERE, as written

@@ -50,6 +50,11 @@ type planState struct {
 	// rel's whole pathlist; an enclosing join search reads this record to
 	// offer a derived leaf the same surviving paths.
 	groupedRels map[*Aggregate]groupedRelRecord
+	// depth is the number of planWithRtableSize calls in progress: the body of
+	// a view is planned inside another statement.
+	depth int
+	// params numbers the PARAM_EXEC slots of the statement.
+	params paramAlloc
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
 	schemaOnly bool
 

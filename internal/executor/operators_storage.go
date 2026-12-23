@@ -2670,6 +2670,9 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					return cerr
 				}
 				row[i] = coerced
+				if types := ctx.enumColumns(cols); types != nil {
+					applyEnumColumns(row[i:i+1], types[i:i+1])
+				}
 				continue
 			}
 			if _, ok := compositeCastTarget(ctx, col.Type.Name); ok {
@@ -3466,6 +3469,9 @@ func collectDMLPartitionLeaves(im *catalog.InMemory, parentOID uint32, detachEpo
 // partitioned table (leaf's parent IS the named target) has no intermediates, so
 // this is a no-op there. M0118-0008 (design 0118-0079).
 func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
+	if err := checkForeignDroppedColumn(leaf); err != nil {
+		return err
+	}
 	im, ok := ctx.Catalog.(*catalog.InMemory)
 	if !ok || named == nil || leaf == nil || leaf.PartitionParentOID == 0 {
 		return nil
@@ -5254,6 +5260,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 		}
 		var visible []visibleTuple
 		scanRow := make(Row, len(cols))
+		enums := ctx.enumColumns(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
 			tuple, err := storage.PageGetHeapTuple(page, slot)
 			if err != nil {
@@ -5296,6 +5303,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 			}
 			rowCopy := make(Row, len(cols))
 			copy(rowCopy, scanRow)
+			applyEnumColumns(rowCopy, enums)
 			visible = append(visible, visibleTuple{
 				slot: slot,
 				row:  rowCopy,

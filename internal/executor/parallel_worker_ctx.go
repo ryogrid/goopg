@@ -279,6 +279,7 @@ func MergeWorkerContext(leader, worker *Context) {
 // sets Mctx and, per FETCH, Ctx.
 func NewPortalContext(stmt *Context) *Context {
 	p := *stmt
+	p.portal = true
 	p.tempFiles = newTempFileRegistry()
 	p.SubPlanHandles = nil
 	p.Notices = nil

@@ -30,7 +30,6 @@ package optimizer
 // AggState->current_set.
 
 import (
-	"reflect"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -201,70 +200,6 @@ func groupingCallMasksSlots(gc *parser.GroupingCall, sets [][]int, targets []par
 		masks[si] = mask
 	}
 	return masks, slots, nil
-}
-
-// collectGroupingCalls returns the distinct GROUPING(...) calls written
-// anywhere in the statement's target list, HAVING, or ORDER BY, in first-
-// mention order. They have to be found BEFORE the target list is resolved,
-// because each one takes an output column of the Aggregate node and
-// functionally-determined passthrough columns — discovered during that
-// resolution — are appended after them.
-//
-// The walk is reflective for the reason appendRefQualifiers is: a hand-written
-// switch over the ~40 parser expression types would silently miss a GROUPING
-// call nested in whichever shape it forgot, and a missed call is a plan error
-// at resolution time rather than a wrong answer.
-func collectGroupingCalls(s *parser.SelectStmt) []*parser.GroupingCall {
-	var out []*parser.GroupingCall
-	seen := map[string]bool{}
-	for _, t := range s.Targets {
-		appendGroupingCalls(&out, seen, reflect.ValueOf(t.Expr), 0)
-	}
-	if s.Having != nil {
-		appendGroupingCalls(&out, seen, reflect.ValueOf(s.Having), 0)
-	}
-	for _, ob := range s.OrderBy {
-		appendGroupingCalls(&out, seen, reflect.ValueOf(ob.Expr), 0)
-	}
-	return out
-}
-
-func appendGroupingCalls(out *[]*parser.GroupingCall, seen map[string]bool, v reflect.Value, depth int) {
-	if depth > maxStructuralKeyDepth || !v.IsValid() {
-		return
-	}
-	switch v.Kind() {
-	case reflect.Interface, reflect.Pointer:
-		if v.IsNil() {
-			return
-		}
-		if _, ok := v.Interface().(*parser.SelectStmt); ok {
-			// A sub-SELECT is its own query level: a GROUPING call inside it
-			// belongs to that level's grouping sets, not to this one.
-			return
-		}
-		if gc, ok := v.Interface().(*parser.GroupingCall); ok {
-			k := groupingCallKey(gc)
-			if !seen[k] {
-				seen[k] = true
-				*out = append(*out, gc)
-			}
-			return
-		}
-		appendGroupingCalls(out, seen, v.Elem(), depth+1)
-	case reflect.Struct:
-		t := v.Type()
-		for i := 0; i < t.NumField(); i++ {
-			if t.Field(i).PkgPath != "" {
-				continue
-			}
-			appendGroupingCalls(out, seen, v.Field(i), depth+1)
-		}
-	case reflect.Slice, reflect.Array:
-		for i := 0; i < v.Len(); i++ {
-			appendGroupingCalls(out, seen, v.Index(i), depth+1)
-		}
-	}
 }
 
 // groupingCallKey identifies a GROUPING(...) call by its argument list, so the

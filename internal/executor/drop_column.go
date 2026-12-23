@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -17,6 +18,10 @@ import (
 func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 	ctx := o.ctx
 	name := tbl.Columns[drop].Name
+	rules, err := storedRulesOver(ctx, tbl, drop)
+	if err != nil {
+		return err
+	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if indexUsesColumn(idx, name) {
 			if err := o.dropTableIndex(idx); err != nil {
@@ -57,7 +62,10 @@ func (o *ddlOp) removeColumn(tbl *catalog.Table, drop int) error {
 		sess.RecordSavepointUndo(func() { tbl.Columns = oldCols })
 	}
 	tbl.Columns = newCols
-	return o.renumberAttributes(tbl, drop)
+	if err := o.renumberAttributes(tbl, drop); err != nil {
+		return err
+	}
+	return rewriteStoredRules(ctx, rules)
 }
 
 // dropColumnDependents removes what has an automatic dependency on the column
@@ -97,23 +105,36 @@ func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 		return nil
 	}
 	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
-		uses := slices.ContainsFunc(st.Columns, is)
+		uses := slices.ContainsFunc(st.Columns, is) ||
+			slices.Contains(nodes.VarColumns(st.StoredExprs), int16(tableColumnIndex(tbl, column)+1))
 		for _, e := range st.Exprs {
 			uses = uses || sqlExprUsesColumn(e, column)
 		}
-		if !uses || !im.DropStatistics(st.Name, st.Schema) {
+		if !uses {
 			continue
 		}
-		recordCatalogUndo(ctx, func() { im.RestoreStatistics(st) })
-		if !catalogHeapSyncAvailable(ctx) {
-			continue
-		}
-		if err := ctx.MaterializeWriterXID(); err != nil {
+		if err := dropStatisticsObject(ctx, im, st); err != nil {
 			return err
 		}
-		stampStatisticExtRows(ctx, st.OID, ctx.Tx.XID)
-		stampStatisticExtDataRows(ctx, st.OID, ctx.Tx.XID)
 	}
+	return nil
+}
+
+// dropStatisticsObject is DROP STATISTICS of an object that goes with its
+// table or a column.
+func dropStatisticsObject(ctx *Context, im *catalog.InMemory, st *catalog.StatisticsObject) error {
+	if !im.DropStatistics(st.Name, st.Schema) {
+		return nil
+	}
+	recordCatalogUndo(ctx, func() { im.RestoreStatistics(st) })
+	if !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	stampStatisticExtRows(ctx, st.OID, ctx.Tx.XID)
+	stampStatisticExtDataRows(ctx, st.OID, ctx.Tx.XID)
 	return nil
 }
 

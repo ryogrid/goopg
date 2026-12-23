@@ -482,6 +482,9 @@ type ArraySubqueryExpr struct {
 	pos             int
 	Plan            Node
 	IsNonCorrelated bool
+	// ParParam/Args: see InExpr — PARAM_EXEC lowering (D4.1).
+	ParParam []int
+	Args     []Expr
 }
 
 // CollateExpr wraps an expression with an explicit collation name for
@@ -1681,16 +1684,6 @@ type Join struct {
 	// such a join (HasShareableHashJoin skips it). M0146-0002; design
 	// docs/design/0100-0149/m0146-0002-parallel-hash-partial-inner.md.
 	ParallelHash bool
-	// UsingLeftCols / UsingRightCols hold the ABSOLUTE column
-	// indices (relative to the merged schema) of the USING
-	// columns from the left and right sides respectively.
-	// Set only for FULL JOIN USING / FULL JOIN NATURAL. The
-	// executor uses them to coalesce unmatched right-row output:
-	// when the left side is NULL (right-only row), each
-	// UsingLeftCols[i] is set to the value at UsingRightCols[i].
-	// M0097-0060.
-	UsingLeftCols  []int
-	UsingRightCols []int
 	// Lateral marks the right child as referencing the left
 	// child's columns through a FROM-clause LATERAL SRF (M0103-0008).
 	// The executor must drive the right per-outer-row, binding the
@@ -2374,6 +2367,12 @@ type Project struct {
 	// indexed-then-outer-relabeled, so they should not be
 	// remapped by the outer FROM-bindings posMap).
 	IsolatedScope bool
+	// place is set on the projection of a select list until evalPlace has put
+	// it where PostgreSQL evaluates it.
+	place *evalPlace
+	// moved marks a projection that placeTargets made or moved, leaderOnly one
+	// of them that is not parallel safe.
+	moved, leaderOnly bool
 }
 
 func (n *Project) Pos() int       { return n.pos }
@@ -2596,6 +2595,21 @@ type SortKey struct {
 	Expr       Expr
 	Desc       bool
 	NullsFirst bool // true = NULLs sort before non-NULLs; false = after (PostgreSQL default: ASC→last, DESC→first)
+	// TargetRef is set in the Sort of a query level's ORDER BY: the number of
+	// the select-list entry that is the key, PostgreSQL's ressortgroupref, or
+	// -1 for a key that is none (evalplace.go).
+	TargetRef int
+	// Input is the input column that has the key's value already. Expr still
+	// says what the key is, for the comparison and for EXPLAIN.
+	Input *ColumnRef
+}
+
+// Source is the expression whose value is the key.
+func (k *SortKey) Source() Expr {
+	if k.Input != nil {
+		return k.Input
+	}
+	return k.Expr
 }
 
 type Sort struct {
@@ -2944,6 +2958,7 @@ type ProjectSet struct {
 	Wrappers     []SrfWrapper
 	ChildWidth   int // width of the child schema; base index of wrapped-SRF temp slots
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
+	place        *evalPlace // as Project.place, for OtherExprs
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }
@@ -4164,6 +4179,10 @@ type BitmapHeapScan struct {
 	// (M0146-0187). Zero means Cond is all residual.
 	ProbeRecheckN int
 	schema        Schema
+	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
+	// same name.
+	PrivilegeCheckRole    string
+	PrivilegeCheckRoleSet bool
 	// Parallel mirrors PostgreSQL's Plan.parallel_aware: true when this scan
 	// was chosen as the worker-read driving scan under a Gather/GatherMerge
 	// (PG sets it in create_bitmap_heap_path, pathnode.c:1115, gated on

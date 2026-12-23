@@ -522,7 +522,7 @@ func encodeDatum(d Datum, buf []byte) []byte {
 		buf = binary.LittleEndian.AppendUint16(buf, uint16(d.Scale))
 		mant := numericMant(d)
 		signByte := byte(0)
-		if mant.Sign() < 0 {
+		if mant.Sign() < 0 || d.Flags&flagNegativeZero != 0 {
 			signByte = 1
 		}
 		mag := new(big.Int).Abs(mant).Bytes()
@@ -639,6 +639,9 @@ func decodeDatum(data []byte) (Datum, int, error) {
 			mag.Neg(mag)
 		}
 		pos += mlen
+		if signByte != 0 && mlen == 0 {
+			return negativeZero, pos, nil
+		}
 		return newNumeric(mag, int(s)), pos, nil
 	case KindEnum:
 		if pos+12 > len(data) {

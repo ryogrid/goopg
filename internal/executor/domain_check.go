@@ -20,6 +20,7 @@ type domainChecker struct {
 	base    catalog.Type // the type below all domains, with its typmod
 	notNull bool
 	checks  []compiledDomainCheck
+	enum    []*catalog.EnumType // of value, nil if it is not an enum
 }
 
 type compiledDomainCheck struct {
@@ -71,6 +72,9 @@ func compileDomainChecker(ctx *Context, im *catalog.InMemory, name string) (*dom
 			c.checks = append(c.checks, compiledDomainCheck{ck.Name, e})
 		}
 	}
+	if et, ok := enumInputType(ctx, base.Name); ok && !base.IsArray {
+		c.enum = []*catalog.EnumType{et}
+	}
 	return c, nil
 }
 
@@ -97,8 +101,10 @@ func (c *domainChecker) check(ctx *Context, v Datum) error {
 			Message: fmt.Sprintf("domain %s does not allow null values", formatTypeWithTypmod(ctx, c.domain.OID, -1)),
 		}).aboutDomain(ctx, c.domain, "")
 	}
+	row := Row{v}
+	applyEnumColumns(row, c.enum)
 	for _, ck := range c.checks {
-		ok, err := evalExpr(ck.expr, Row{v}, ctx)
+		ok, err := evalExpr(ck.expr, row, ctx)
 		if err != nil {
 			return err
 		}
@@ -203,12 +209,6 @@ type domainColumn struct {
 	typ    catalog.Type
 }
 
-// columnList identifies a slice of columns.
-type columnList struct {
-	first *catalog.Column
-	n     int
-}
-
 // domainColumns finds them, once per statement and list of columns.
 func domainColumns(ctx *Context, cols []catalog.Column) ([]domainColumn, error) {
 	if len(cols) == 0 {
@@ -220,7 +220,7 @@ func domainColumns(ctx *Context, cols []catalog.Column) ([]domainColumn, error) 
 	}
 	var out []domainColumn
 	for i := range cols {
-		typ := columnDeclaredType(cols[i])
+		typ := columnDeclaredType(ctx, cols[i])
 		uses, err := usesDomain(ctx, typ)
 		if err != nil {
 			return nil, err
@@ -248,11 +248,17 @@ func domainColumns(ctx *Context, cols []catalog.Column) ([]domainColumn, error) 
 
 // columnDeclaredType is the type a column was declared with: Column.Type has
 // the type below a domain.
-func columnDeclaredType(c catalog.Column) catalog.Type {
+func columnDeclaredType(ctx *Context, c catalog.Column) catalog.Type {
 	if c.DeclaredTypeName == "" {
 		return c.Type
 	}
-	return catalog.Type{Name: strings.TrimSuffix(c.DeclaredTypeName, "[]"), IsArray: c.Type.IsArray}
+	t := catalog.Type{Name: strings.TrimSuffix(c.DeclaredTypeName, "[]"), IsArray: c.Type.IsArray}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok && t.IsArray {
+		if d, ok := im.LookupDomain(t.Name, ctx.CurrentDatabaseOid); ok {
+			t.IsArray = im.IsArrayOfDomain(c.Type, d, ctx.CurrentDatabaseOid)
+		}
+	}
+	return t
 }
 
 // forgetDomains drops what the statement compiled, after DDL on a type.

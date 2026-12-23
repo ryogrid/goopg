@@ -235,16 +235,20 @@ func exprChildSlots(e Expr) ([]exprSlot, bool) {
 		}
 		return slots, true
 
-	// ArraySubqueryExpr and MultiAssignSubqRow have NO same-scope slots
-	// at all (no Args — they were never lowered to PARAM_EXEC). They
-	// are the reason callers must branch on slot kind rather than on
-	// len(slots): both would read as leaves under a count test.
 	case *ArraySubqueryExpr:
-		if x.Plan == nil {
-			return nil, true
+		slots := make([]exprSlot, 0, 1+len(x.Args))
+		for i := range x.Args {
+			slots = append(slots, exprSlot{kind: slotSameScope, expr: &x.Args[i]})
 		}
-		return []exprSlot{{kind: slotInnerPlan, plan: &x.Plan}}, true
+		if x.Plan != nil {
+			slots = append(slots, exprSlot{kind: slotInnerPlan, plan: &x.Plan})
+		}
+		return slots, true
 
+	// MultiAssignSubqRow has NO same-scope slots at all (no Args — it is
+	// never lowered to PARAM_EXEC). It is the reason callers must branch on
+	// slot kind rather than on len(slots): it would read as a leaf under a
+	// count test.
 	case *MultiAssignSubqRow:
 		if x.Plan == nil {
 			return nil, true
@@ -786,6 +790,8 @@ func shallowCloneExpr(e Expr) (Expr, bool) {
 		return &c, true
 	case *ArraySubqueryExpr:
 		c := *x
+		c.Args = append([]Expr(nil), x.Args...)
+		c.ParParam = append([]int(nil), x.ParParam...)
 		return &c, true
 
 	// MultiAssignSubqRow is shared by construction (see slotSubqRow).

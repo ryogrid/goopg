@@ -874,42 +874,14 @@ type updWhere struct {
 // colSpec carries one CREATE TABLE column definition before conversion to
 // ColumnDef (grammar carrier pattern).
 type colSpec struct {
-	checkText string
-	fkInfo    *fkInfo
-	fkNotValid    bool
-	fkNotEnforced bool
-	refTable ObjectName
-	refCols  []string
-	onDel    FKAction
-	onUp     FKAction
-	name     string
-	namePos  int // ColumnDef.pos: the column NAME's offset (ddl.go parseColumnDef)
-	typePos  int // ColumnType.pos: the type name's offset
-	schema   string
-	typ      string
-	args     []int64
-	isArray  bool
-	nullsNotDistinct  bool
-	deferrable        bool
-	initiallyDeferred bool
-	genExpr           string
-	genAlways         bool
-	genVirtual        bool
-	identity          bool
-	identityAlways    bool
-	identitySeq       *identityOpts
-	notNull  bool
-	primary  bool
-	unique   bool
-	defExpr  Expr
-	checkName, nnName, uqName string
-	collation, compression    string
-	nnNoInherit, checkNoInherit bool
-	checkNotEnforced bool
-	storage          string
-	nnOccur          []colNotNullOccurrence
-	fdwOptions       []FDWOptionChange
-	keyPos           int
+	name        string
+	namePos     int // ColumnDef.pos: the column NAME's offset (ddl.go parseColumnDef)
+	typePos     int // ColumnType.pos: the type name's offset
+	schema      string
+	typ         string
+	args        []int64
+	isArray     bool
+	constraints *colConstraints
 }
 
 // tableElem is one element of a CREATE TABLE parens list: a column spec or a

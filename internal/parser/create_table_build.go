@@ -27,51 +27,10 @@ func createTableFromElems(yylex yyLexer, tbl ObjectName, elems []*tableElem) *Cr
 		case e.col != nil:
 			c := e.col
 			cd := NewColumnDefAt(c.namePos, c.typePos, c.name, NewColumnType(c.schema, c.typ, c.args, c.isArray))
-			cd.NotNull = c.notNull || c.primary
-			cd.NotNullExplicit = c.notNull
-			cd.Primary = c.primary
-			cd.Unique = c.unique
-			cd.UniqueNullsNotDistinct = c.nullsNotDistinct
-			cd.GeneratedAlways = c.genAlways
-			cd.GeneratedExpr = c.genExpr
-			cd.GeneratedVirtual = c.genVirtual
-			cd.IdentityColumn = c.identity
-			cd.IdentityAlways = c.identityAlways
-			applyIdentityOpts(cd, c.identitySeq)
-			copyColConstraints(cd, c.collation, c.compression, c.nnName, c.uqName, c.checkName, c.nnNoInherit, c.checkNoInherit, c.checkNotEnforced, c.storage)
-			cd.FDWOptions, cd.KeyConstraintPos = c.fdwOptions, c.keyPos
-			applyNotNullOccurrences(yylex, cd, c.nnOccur)
-			// The attrs attach to whichever constraint the column
-			// actually declared (legacy threads pointers to the
-			// specific flag pair).
-			if c.unique {
-				cd.UniqueDeferrable = c.deferrable
-				cd.UniqueInitiallyDeferred = c.initiallyDeferred
-			}
-			if c.primary {
-				cd.PrimaryDeferrable = c.deferrable
-				cd.PrimaryInitiallyDeferred = c.initiallyDeferred
-			}
-			if c.fkInfo != nil {
-				cd.FKDeferrable = c.deferrable
-				cd.FKInitiallyDeferred = c.initiallyDeferred
-			}
-			cd.DefaultExpr = c.defExpr
-			if c.checkText != "" {
-				cd.CheckExpr = c.checkText
-			}
-			if c.fkInfo != nil {
-				cd.RefTable = c.fkInfo.refTable
-				cd.RefColumns = c.fkInfo.refCols
-				cd.OnDelete = c.fkInfo.onDel
-				cd.OnUpdate = c.fkInfo.onUp
-				cd.OnDeleteSetCols = c.fkInfo.delSetCols
-				cd.FKMatchFull = c.fkInfo.matchFull
-				cd.FKNotValid, cd.FKNotEnforced = c.fkNotValid, c.fkNotEnforced
-			}
+			applyColConstraints(yylex, cd, c.constraints)
 			cols = append(cols, *cd)
 			bodyOrder = append(bodyOrder, c.name)
-			if c.primary {
+			if c.constraints.primary {
 				// Legacy records a column-level PRIMARY KEY in the
 				// statement's PrimaryKey list as well as on the
 				// ColumnDef; downstream DDL reads the list.
@@ -190,4 +149,42 @@ func createTableFromElems(yylex yyLexer, tbl ObjectName, elems []*tableElem) *Cr
 	ct.TableCheckNoInherit = checkNoInherit
 	ct.TableCheckNotEnforced = checkNotEnforced
 	return ct
+}
+
+// applyColConstraints puts the qualifiers of a column definition on cd, for
+// CREATE TABLE and ALTER TABLE ... ADD COLUMN.
+func applyColConstraints(yylex yyLexer, cd *ColumnDef, c *colConstraints) {
+	cd.NotNull = c.notNull || c.primary
+	cd.NotNullExplicit = c.notNull
+	cd.Primary = c.primary
+	cd.Unique = c.unique
+	cd.UniqueNullsNotDistinct = c.nullsNotDistinct
+	cd.GeneratedAlways = c.genAlways
+	cd.GeneratedExpr = c.genExpr
+	cd.GeneratedVirtual = c.genVirtual
+	cd.IdentityColumn = c.identity
+	cd.IdentityAlways = c.identityAlways
+	applyIdentityOpts(cd, c.identitySeq)
+	copyColConstraints(cd, c.collation, c.compression, c.nnName, c.uqName, c.checkName, c.nnNoInherit, c.checkNoInherit, c.checkNotEnforced, c.storage)
+	cd.FDWOptions, cd.KeyConstraintPos = c.fdwOptions, c.keyPos
+	applyNotNullOccurrences(yylex, cd, c.nnOccur)
+	// DEFERRABLE goes to the constraint the column declared.
+	if c.unique {
+		cd.UniqueDeferrable, cd.UniqueInitiallyDeferred = c.deferrable, c.initiallyDeferred
+	}
+	if c.primary {
+		cd.PrimaryDeferrable, cd.PrimaryInitiallyDeferred = c.deferrable, c.initiallyDeferred
+	}
+	cd.DefaultExpr = c.defExpr
+	cd.CheckExpr = c.checkText
+	if c.fk != nil {
+		cd.FKDeferrable, cd.FKInitiallyDeferred = c.deferrable, c.initiallyDeferred
+		cd.RefTable = c.fk.refTable
+		cd.RefColumns = c.fk.refCols
+		cd.OnDelete = c.fk.onDel
+		cd.OnUpdate = c.fk.onUp
+		cd.OnDeleteSetCols = c.fk.delSetCols
+		cd.FKMatchFull = c.fk.matchFull
+		cd.FKNotValid, cd.FKNotEnforced = c.fkNotValid, c.fkNotEnforced
+	}
 }

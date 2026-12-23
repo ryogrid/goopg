@@ -381,3 +381,22 @@ func TestEquivClassReductionNeedsEquatedSides(t *testing.T) {
 		t.Fatalf("{a,b} ⋈ {c} without a = b: %d clauses, want 2", n)
 	}
 }
+
+// a JOIN b LEFT JOIN c ON a.x = c.x AND a.y > 0: the second condition goes to
+// the join that adds c, even if b comes later.
+func TestPlaceHeldClauses(t *testing.T) {
+	spans, cols := riTestCols(3)
+	held := &restrictInfo{clause: &UnaryOp{Op: parser.OpNot, Operand: cols[0]}, relids: 0b111, ecID: noEquivClass, ojHeld: true}
+	l := &restrictInfoList{all: []*restrictInfo{held}}
+	sj := &SpecialJoinInfo{Jointype: parser.JoinLeft, SynLefthand: 0b011, SynRighthand: 0b100, MinLefthand: 0b001, MinRighthand: 0b100}
+	l.placeHeldClauses([]*SpecialJoinInfo{sj}, spans)
+	if held.relids != 0b101 {
+		t.Fatalf("relids %b", held.relids)
+	}
+	if got := l.buildJoinRelRestrictList(0b001, 0b100, sj); len(got) != 1 {
+		t.Errorf("%d clauses at the outer join", len(got))
+	}
+	if got := l.buildJoinRelRestrictList(0b101, 0b010, nil); len(got) != 0 {
+		t.Errorf("%d clauses at the join above", len(got))
+	}
+}

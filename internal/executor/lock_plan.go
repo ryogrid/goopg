@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 
@@ -31,6 +32,11 @@ func LockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 	held := map[uint32]bool(nil)
 	if rels == nil {
 		rels = optimizer.PlanRelations(node)
+	}
+	for _, r := range rels {
+		if err := checkForeignDroppedColumn(r.Table); err != nil {
+			return nil, err
+		}
 	}
 	first, before := node, childDefinitions(ctx, rels)
 	for {
@@ -74,6 +80,16 @@ func LockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 		}
 		before = nil
 	}
+}
+
+func checkForeignDroppedColumn(t *catalog.Table) error {
+	if t == nil || !t.ForeignDroppedColumn {
+		return nil
+	}
+	return &ExecError{Code: "0A000",
+		Message: fmt.Sprintf("table \"%s\" has a column that a PostgreSQL server dropped", t.Name),
+		Detail:  "The rows still contain the column, and goopg cannot read or write them.",
+		Hint:    "Create the table again in PostgreSQL, for example with CREATE TABLE AS."}
 }
 
 // relDefinitions is what a plan took from the definitions of its relations.

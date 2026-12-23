@@ -140,6 +140,11 @@ var exprSwitchInventory = map[string]walkerRole{
 	// M-NIGHTLY NULL-key guard (2026-09-24): decides whether a top-level AND
 	// conjunct strictly tests one column; descends only through AND, and an
 	// unenumerated type answers "not proven", which keeps the index guard.
+	// Placement of the select list around the Sort (P18-1): no recursion here.
+	"evalplace.go:(targetPlacer).placeSublinks": nonRecursiveClassifier, // a walkExprTree callback: which sublinks read a part of their rows
+	"evalplace.go:distinctBelowTargets":         nonRecursiveClassifier, // a key target: column, constant or neither
+	"evalplace.go:moveColumns":                  nonRecursiveClassifier, // the Rewrite callback of cloneExprRefs
+	"evalplace.go:plainTarget":                  nonRecursiveClassifier, // a target that costs nothing; an unknown kind is computed
 	"pseudoconstant_gate.go:SublinkIsInitPlan":        nonRecursiveClassifier, // M0145-0008o: sublink kind -> InitPlan or SubPlan, no recursion
 	"pseudoconstant_gate.go:isPseudoconstantConjunct": nonRecursiveClassifier, // M0145-0008o: a walkExprRefs Visit callback; the recursion is the driver's
 	"rangequery.go:isRangePseudoConstant":             nonRecursiveClassifier, // M0146-0184: a walkExprRefs Visit callback; the recursion is the driver's
@@ -365,28 +370,16 @@ var exprSwitchInventory = map[string]walkerRole{
 	// The operand types of one node; the walk is resolveExpr's, and any other
 	// type leaves a parameter without a type.
 	"paramdeduce.go:deduceNode": nonRecursiveClassifier,
+	"agglevel.go:(aggregateSurface).groupedColumns": nonRecursiveClassifier, // the walk is cloneExprRefs
+	"agglevel.go:outerRefOf":                    nonRecursiveClassifier,
 	"patternsel.go:patternConstString":          nonRecursiveClassifier,
 	"pushdown.go:walkColumnRefsImpl":             walkerPending, // 18 of 32 arms
 	"selectivity.go:clauseSelectivity":           walkerPending, // 4 of 32 arms
 	"selectivity.go:clauseSelectivityWithSource": walkerPending, // 4 of 32 arms
 	"selectivity.go:formatExprConstant":          nonRecursiveClassifier,
 	"selectivity.go:isConstExpr":                 nonRecursiveClassifier,
-	// M0146-0015c slice 2. The kept-subplan rebase/renumber walkers:
-	// their dispatch tracks sublink-scope DEPTH (linkDepth decides which
-	// OuterColumnRef levels escape the kept plan), a path property no
-	// slot-driven walker models — the same reason analyzeSublink and
-	// lowerTraverseExpr stay hand-written. All four bail on an
-	// unenumerated type (the enclosing pull-up declines, fail-closed).
-	"pulledsublink.go:(keptRebase).rebaseNode":    walkerPending, // 7 of 32 arms
-	"pulledsublink.go:descendSublinkParams":       walkerPending, // 4 of 32 arms
-	"pulledsublink.go:keptExistsToAnyQual":        nonRecursiveClassifier, // M0146-0015c s3: a lowerTraverseExpr Visit callback; descent is the driver's, and an unenumerated type keeps the EXISTS form (fail-open)
-	"pulledsublink.go:keptPlanRefsAdmissible":     walkerPending, // 6 of 32 arms
-	"pulledsublink.go:renumberDeep":               walkerPending, // 6 of 32 arms
-	"subplan_lower.go:analyzeSublink":            walkerPending, // 7 of 32 arms
-	"subplan_lower.go:excludedRefsWithin":        walkerPending, // 6 of 32 arms
+	"sublinkjoinclause.go:postSearchUnnests":     nonRecursiveClassifier,
 	"subplan_lower.go:handleFor":                 nonRecursiveClassifier,
-	"subplan_lower.go:rewriteSublinkPlan":        walkerPending, // 6 of 32 arms
-	"subplan_lower.go:selfContainedPlan":       walkerPending, // 7 of 32 arms — M0122-0012 slice 91, excludedRefsWithin's sibling
 	// R33 (K44): the sublink-graft classifiers — decide-and-return over
 	// the five/six sublink shapes, no descent (descent rides
 	// exprChildSlots via spliceField). Classifier role needs no
@@ -394,7 +387,6 @@ var exprSwitchInventory = map[string]walkerRole{
 	"subquery_parallel.go:copySublinkWithPlan":  nonRecursiveClassifier,
 	"subquery_parallel.go:eligibleSublinkPlan":  nonRecursiveClassifier,
 	"subquery_parallel.go:isSublinkKind":        nonRecursiveClassifier,
-	"subplan_lower_walk.go:lowerTraverseExpr":    walkerPending, // 24 of 32 arms
 	"unnest.go:canUnnestExistsExpr":              walkerPending, // 5 of 32 arms
 	"unnest.go:cloneExprLeaf":                    walkerPending, // 14 of 32 arms
 	"unnest.go:cloneExprReplacingOuter":          walkerPending, // 11 of 32 arms

@@ -432,6 +432,9 @@ type Column struct {
 	// INSERT time so logical replication preserves DEFAULT semantics across
 	// schema-extended subscribers (M0103-0007 rung 13).
 	DefaultExpr parser.Expr
+	// StoredExpr is the column's pg_attrdef.adbin if a PostgreSQL server wrote
+	// it. It is written back as long as it still means the expression above.
+	StoredExpr string
 	// MissingValue is the precomputed default value used by the heap
 	// decoder for rows that pre-date this column (storedNatts < ordinal+1).
 	// Populated by `ALTER TABLE ADD COLUMN <name> <type> DEFAULT <const>`
@@ -529,6 +532,7 @@ type Column struct {
 type NamedCheckConstraint struct {
 	Name      string // constraint name; empty for auto-named constraints
 	Expr      string // raw SQL expression (same as CheckConstraints entry)
+	StoredExpr string // conbin as a PostgreSQL server wrote it (Column.StoredExpr)
 	OID       uint32 // synthetic OID for pg_constraint virtual table
 	NoInherit bool   // PG18: CHECK NO INHERIT — not propagated to child tables
 	IsLocal   bool   // conislocal: true if locally defined (not purely inherited)
@@ -817,6 +821,15 @@ type Table struct {
 	// startup by loadViewsFromHeap (canonical ev_action ⇒ true). False for
 	// matviews and every system/information_schema virtual relation.
 	RuleIsCanonical bool
+
+	// ForeignDroppedColumn marks a table with a column that a PostgreSQL server
+	// dropped (pg_attribute.attisdropped). Its rows still have the column, and
+	// the others keep their numbers; goopg has no such columns and would read
+	// and write every row wrongly, so it does not touch the table.
+	ForeignDroppedColumn bool
+	// UnreadableRule is why goopg cannot read the rule of this view, which a
+	// PostgreSQL server made: a query of the view fails with it.
+	UnreadableRule string
 
 	// ForeignServerName marks this table as a foreign table (`CREATE FOREIGN
 	// TABLE ... SERVER <name>`), giving it relkind='f'. Empty for an ordinary
@@ -2570,6 +2583,9 @@ type Index struct {
 	// PredicateString is a pre-serialized SQL string for the WHERE predicate.
 	// Set by the executor at CREATE INDEX time. M0097-0023.
 	PredicateString string
+	// StoredExprs and StoredPredicate are pg_index.indexprs and indpred as a
+	// PostgreSQL server wrote them (Column.StoredExpr).
+	StoredExprs, StoredPredicate string
 	IncludeColumns  []string // non-key covering columns from INCLUDE (…)
 	// ColDescending / ColNullsFirst capture the per-key-column ASC/DESC + NULLS
 	// ordering, parallel to Columns. They mirror pg_index.indoption so
@@ -3937,6 +3953,8 @@ type StatisticsObject struct {
 	// to mirror ruleutils.c pg_get_statisticsobj_worker. pg_get_statisticsobjdef
 	// appends these after the simple columns. DU-002 slice 316.
 	Exprs []string
+	// StoredExprs is stxexprs as a PostgreSQL server wrote it (Column.StoredExpr).
+	StoredExprs string
 	// HasExpr reports the ON list contained an expression target. When it is set
 	// but Exprs is empty the expression could not be captured (e.g. a parse
 	// fallback), so the dump path declines to reconstruct the object. DU-002
@@ -26588,7 +26606,36 @@ func (c *InMemory) DomainBaseType(name string, dbOid ...uint32) (base Type, ok b
 		base, ok = d.Base, true
 		d, found = c.LookupDomain(d.Base.Name, dbOid...)
 	}
-	return base, ok
+	return base.SplitArray(), ok
+}
+
+// SplitArray is t with the array suffix of its name, which a domain's base type
+// has, in IsArray, where a column's type has it.
+func (t Type) SplitArray() Type {
+	if name, isArray := strings.CutSuffix(t.Name, "[]"); isArray && !t.IsArray {
+		t.Name, t.IsArray = name, true
+	}
+	return t
+}
+
+// IsArrayOfDomain reports whether a column of type t that was declared with
+// domain d is one of d[]. A column of a domain over an array type has IsArray
+// too; that of an array of such a domain keeps the suffix in the name.
+func (c *InMemory) IsArrayOfDomain(t Type, d *Domain, dbOid ...uint32) bool {
+	if !t.IsArray || strings.HasSuffix(t.Name, "[]") {
+		return t.IsArray
+	}
+	for range 64 {
+		if strings.HasSuffix(d.Base.Name, "[]") {
+			return false
+		}
+		base, ok := c.LookupDomain(d.Base.Name, dbOid...)
+		if !ok {
+			break
+		}
+		d = base
+	}
+	return true
 }
 
 // resolveColumnTypeLocked is the lock-free recursive helper for ResolveColumnType.

@@ -248,8 +248,12 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = true
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids && !s.semiAcrossOuterJoin(sj) &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel2.Relids && !readsNullableSide(sj, s.joinInfoList) &&
 			createUniquePath(rel2, rel2.CheapestTotal, sj, s.cp) != nil {
+			// Not if its clauses read the nullable side of an outer join: that
+			// join could come later, and would take them for ON conditions
+			// where PG has a filter (RINFO_IS_PUSHED_DOWN).
+			//
 			// M0142-0008c-2: for a semijoin, the RHS can be joined to
 			// anything else by unique-ifying it first, then treating the
 			// result as a plain inner join (joinrels.c:445-467). Only
@@ -261,7 +265,7 @@ func (s *searchCtx) joinIsLegal(rel1, rel2 *RelOptInfo) (sjinfo *SpecialJoinInfo
 			}
 			matchSJInfo = sj
 			matchReversed = false
-		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids && !s.semiAcrossOuterJoin(sj) &&
+		} else if sj.Jointype == parser.JoinSemi && sj.SynRighthand == rel1.Relids && !readsNullableSide(sj, s.joinInfoList) &&
 			createUniquePath(rel1, rel1.CheapestTotal, sj, s.cp) != nil {
 			// Reversed semijoin case (joinrels.c:469-489).
 			if matchSJInfo != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -900,9 +901,12 @@ func emitSubPlanSubtrees(rows *[]Row, detailIndent string, opts parser.ExplainOp
 				// owner's slot merely because the statement-wide IDs happen to
 				// share a number.
 				var prevParamSources map[int]*optimizer.ColumnRef
+				var prevParamNames map[int]string
 				var prevParamOwner, prevParamScope optimizer.Node
 				if reg != nil {
 					prevParamSources = reg.execParamSources
+					prevParamNames = reg.execParamNames
+					reg.execParamNames = forwardedParamNames(sp.expr, reg)
 					reg.execParamSources = subPlanExecParamSources(sp.expr)
 					prevParamOwner = reg.execParamOwner
 					reg.execParamOwner = sp.paramOwner
@@ -930,6 +934,7 @@ func emitSubPlanSubtrees(rows *[]Row, detailIndent string, opts parser.ExplainOp
 				render(sp.plan, len(detailIndent)/2+1)
 				if reg != nil {
 					reg.execParamSources = prevParamSources
+					reg.execParamNames = prevParamNames
 					reg.execParamOwner = prevParamOwner
 					reg.execParamScope = prevParamScope
 				}
@@ -2492,6 +2497,7 @@ func aggOutputKeyExpr(col *optimizer.ColumnRef, agg *optimizer.Aggregate, reg *s
 func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanReg, qualify bool) (full, bare []string) {
 	full = make([]string, 0, len(keys))
 	bare = make([]string, 0, len(keys))
+	child = optimizer.UnplacedInput(child)
 	for _, k := range keys {
 		// R65 Arm A: a key naming a child-aggregate output the
 		// child computed (e.g. Q11's `sum`) is PG's OUTER_VAR
@@ -3394,6 +3400,17 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
 	case *optimizer.Aggregate:
+		// The sublinks of the arguments and FILTERs, as for a Project's targets.
+		for i := range p.Aggs {
+			a := &p.Aggs[i]
+			exprs := append([]optimizer.Expr{a.Arg, a.Arg2, a.Filter}, a.ExtraArgs...)
+			for _, k := range a.OrderBy {
+				exprs = append(exprs, k.Expr)
+			}
+			for _, e := range exprs {
+				formatExprQual(e, reg, qualify)
+			}
+		}
 		// S5 (0134-0001 P2): PG's show_agg_keys prints a `Group Key:` line
 		// for ANY grouped aggregate, regardless of strategy — AGG_HASHED
 		// included (explain.c:2616-2636); show_hashagg_info emits no key
@@ -4706,9 +4723,9 @@ type subPlanReg struct {
 	// from the node below that computes them (lockRowsOutput).
 	passed []subPlanEntry
 
-	// initPlanQueued holds the initPlans already queued for printing
+	// planQueued holds the initPlans and SubPlans already queued for printing
 	// (M0146-0104): one plan, one `InitPlan N` section.
-	initPlanQueued map[optimizer.Node]bool
+	planQueued map[optimizer.Node]bool
 	// rel is the render's range-table name table (M0125-0039). It lives
 	// here rather than in its own parameter because subPlanReg is already
 	// the one piece of per-EXPLAIN state threaded through every walker and
@@ -4814,8 +4831,11 @@ type subPlanReg struct {
 	// restored by emitSubPlanSubtrees), not statement-global: PG resolves
 	// PARAM_EXEC against the supplying ancestor SubPlan, and nested bodies
 	// must not see their parent's slot sources. Only direct ColumnRef Args
-	// enter the map; forwarded params and every doubtful shape retain `$N`.
+	// enter the map.
 	execParamSources map[int]*optimizer.ColumnRef
+	// execParamNames are the slots of that sublink that forward a parameter of
+	// the body around it, which have their name from there.
+	execParamNames map[int]string
 	// execParamOwner, when set, is where execParamSources resolve instead of
 	// the ancestor (subPlanEntry.paramOwner); body-scoped like the map.
 	execParamOwner optimizer.Node
@@ -4824,51 +4844,76 @@ type subPlanReg struct {
 	execParamScope optimizer.Node
 }
 
-// subPlanExecParamSources extracts the PARAM_EXEC sources supplied by one
-// lowerable sublink owner. Validation is atomic for the owner: a malformed
-// length, negative/duplicate slot, nil Arg, forwarded ExecParamRef, or any
-// non-ColumnRef expression rejects the whole map. That keeps EXPLAIN
-// fail-closed and avoids walking expression trees merely to decide whether
-// source expansion is safe.
+// subPlanExecParamSources gives the columns that fill the PARAM_EXEC slots of a
+// sublink. A malformed length, a negative or duplicate slot or a nil Arg rejects
+// the whole map; the slot of any other Arg is left out and prints as `$N`.
 func subPlanExecParamSources(e optimizer.Expr) map[int]*optimizer.ColumnRef {
-	var parParam []int
-	var args []optimizer.Expr
-	switch x := e.(type) {
-	case *optimizer.SubqueryExpr:
-		parParam, args = x.ParParam, x.Args
-	case *optimizer.ExistsExpr:
-		parParam, args = x.ParParam, x.Args
-	case *optimizer.InExpr:
-		if _, isRow := x.Operand.(*optimizer.RowExpr); isRow {
-			return nil
-		}
-		parParam, args = x.ParParam, x.Args
-	default:
-		return nil
-	}
+	parParam, args := sublinkParams(e)
 	if len(parParam) == 0 || len(parParam) != len(args) {
 		return nil
 	}
 
-	out := make(map[int]*optimizer.ColumnRef, len(parParam))
+	var out map[int]*optimizer.ColumnRef
+	seen := make(map[int]bool, len(parParam))
 	for i, id := range parParam {
-		if id < 0 {
+		if id < 0 || seen[id] {
 			return nil
 		}
-		if _, duplicate := out[id]; duplicate {
+		seen[id] = true
+		source, isCol := args[i].(*optimizer.ColumnRef)
+		if isCol && source == nil {
 			return nil
 		}
-		source, ok := args[i].(*optimizer.ColumnRef)
 		if oc, outer := args[i].(*optimizer.OuterColumnRef); outer && oc != nil && oc.Level == 1 {
 			// A parameterised nested loop's inner carries an outer-side
 			// Arg as its NestLoop param (M0146-0012a): the column is named
 			// the same way, and resolves in the loop (paramOwner).
-			source, ok = &optimizer.ColumnRef{Index: oc.Index, Name: oc.Name, Type: oc.Type, SourceTableIdx: oc.SourceTableIdx}, true
+			source = &optimizer.ColumnRef{Index: oc.Index, Name: oc.Name, Type: oc.Type, SourceTableIdx: oc.SourceTableIdx}
 		}
-		if !ok || source == nil {
-			return nil
+		if source == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[int]*optimizer.ColumnRef, len(parParam))
 		}
 		out[id] = source
+	}
+	return out
+}
+
+func sublinkParams(e optimizer.Expr) ([]int, []optimizer.Expr) {
+	switch x := e.(type) {
+	case *optimizer.SubqueryExpr:
+		return x.ParParam, x.Args
+	case *optimizer.ExistsExpr:
+		return x.ParParam, x.Args
+	case *optimizer.InExpr:
+		return x.ParParam, x.Args
+	case *optimizer.ArraySubqueryExpr:
+		return x.ParParam, x.Args
+	}
+	return nil, nil
+}
+
+// forwardedParamNames names the slots a sublink fills from parameters of the
+// sublink around it: a column of a query level further out. reg is still that of
+// the plan that evaluates e.
+func forwardedParamNames(e optimizer.Expr, reg *subPlanReg) map[int]string {
+	var out map[int]string
+	_, restore := reg.atOuterLevel(&optimizer.OuterColumnRef{Level: 2})
+	defer restore()
+	parParam, args := sublinkParams(e)
+	for i, a := range args {
+		p, ok := a.(*optimizer.ExecParamRef)
+		if !ok || i >= len(parParam) {
+			continue
+		}
+		if name := formatExecParamRef(p, reg); !strings.HasPrefix(name, "$") {
+			if out == nil {
+				out = map[int]string{}
+			}
+			out[parParam[i]] = name
+		}
 	}
 	return out
 }
@@ -5036,6 +5081,9 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 	fallback := fmt.Sprintf("$%d", x.ID)
 	if reg == nil || reg.rel == nil {
 		return fallback
+	}
+	if name := reg.execParamNames[x.ID]; name != "" {
+		return name
 	}
 	source := reg.execParamSources[x.ID]
 	if source == nil {
@@ -5386,14 +5434,16 @@ func (r *subPlanReg) assignHashed(e optimizer.Expr, plan optimizer.Node, hashed 
 	// many expression copies reach it — the level top queues it from the
 	// node's own expressions (claimLevelInitPlans), and a rendered copy (a
 	// HAVING qual) must not queue it a second time.
-	if ok && optimizer.SublinkIsInitPlan(e) {
-		if r.initPlanQueued[plan] {
+	// So is a SubPlan that a second node's list refers to (printed_subplans in
+	// explain.c ExplainSubPlans).
+	if ok {
+		if r.planQueued[plan] {
 			return n
 		}
-		if r.initPlanQueued == nil {
-			r.initPlanQueued = map[optimizer.Node]bool{}
+		if r.planQueued == nil {
+			r.planQueued = map[optimizer.Node]bool{}
 		}
-		r.initPlanQueued[plan] = true
+		r.planQueued[plan] = true
 	}
 	var owner optimizer.Node
 	switch {
@@ -5636,7 +5686,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		var input optimizer.Node
 		switch n := reg.currentNode().(type) {
 		case *optimizer.Sort, *optimizer.IncrementalSort:
-			input = childNodeOf(n)
+			input = optimizer.UnplacedInput(childNodeOf(n))
 		case *optimizer.Aggregate:
 			input = n.Child
 		}
@@ -7349,6 +7399,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return txt
 	}
 	if txt, ok := lockedOutput(n, reg, qualify); ok {
+		return txt
+	}
+	if txt, ok := placedOutput(n, reg, qualify); ok {
 		return txt
 	}
 	// show_plan_tlist (explain.c): "The tlist of an Append isn't real
@@ -10412,4 +10465,52 @@ func constArrayLiteral(args []optimizer.Expr) (string, bool) {
 	}
 	lit := formatTextArray(elems)
 	return "'" + strings.ReplaceAll(lit, "'", "''") + "'::" + typ + "[]", true
+}
+
+// placedOutput is the Output of a node that passes on the rows of a projection
+// that the planner placed below it (optimizer placeTargets): the entries of
+// that target list, in parentheses if computed.
+func placedOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
+	below := func(n optimizer.Node) optimizer.Node {
+		if d, ok := n.(*optimizer.DistinctOn); ok {
+			return d.Child
+		}
+		return explainPassThroughChild(n)
+	}
+	child := below(n)
+	for child != nil && below(child) != nil {
+		child = below(child)
+	}
+	top, ok := child.(*optimizer.Project)
+	if !ok || !top.Placed() {
+		return nil, false
+	}
+	out := make([]string, len(top.Targets))
+	for i := range top.Targets {
+		e, over := optimizer.PlacedTarget(top, i)
+		if cr, ok := e.(*optimizer.ColumnRef); ok && over != nil {
+			if cols := over.Output(); cr.Index >= 0 && cr.Index < len(cols) && sortInputAggregate(over) == nil {
+				if out[i] = explainIdent(cr.Name); qualify && cols[cr.Index].SourceTableIdx != 0 {
+					out[i] = reg.names().columnIn(over, cols[cr.Index].SourceTableIdx, cols[cr.Index].Name, true)
+				}
+				continue
+			}
+		}
+		text, _ := sortKeyParts(over, []optimizer.SortKey{{Expr: e}}, reg, qualify)
+		out[i] = text[0]
+	}
+	// A key that the list does not have is in PostgreSQL's as well.
+	srt := top.Child
+	if d, ok := srt.(*optimizer.DistinctOn); ok {
+		srt = d.Child
+	}
+	if s, ok := srt.(*optimizer.Sort); ok {
+		for _, k := range s.Keys {
+			_, text := sortKeyParts(s.Child, []optimizer.SortKey{{Expr: k.Expr}}, reg, qualify)
+			if !slices.Contains(out, text[0]) {
+				out = append(out, text[0])
+			}
+		}
+	}
+	return out, true
 }

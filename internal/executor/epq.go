@@ -95,6 +95,7 @@ func fetchHeapRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Ro
 	if err != nil {
 		return nil, err
 	}
+	applyEnumColumns(row, ctx.enumColumns(tbl.Columns))
 	return cloneRowOwned(row), nil
 }
 
@@ -403,11 +404,7 @@ func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
 	case hasLeft && keepLeft:
 		return concatRows(left, nullRow(len(x.Right.Output()))), true, nil
 	case hasRight && keepRight:
-		merged := concatRows(nullRow(len(x.Left.Output())), right)
-		for i, l := range x.UsingLeftCols {
-			merged[l] = merged[x.UsingRightCols[i]]
-		}
-		return merged, true, nil
+		return concatRows(nullRow(len(x.Left.Output())), right), true, nil
 	}
 	return nil, false, nil
 }

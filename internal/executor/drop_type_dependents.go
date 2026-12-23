@@ -315,7 +315,7 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 					// (atttypid): with same-named domains in two schemas a
 					// name match would hit both. M0110-0001e2b.
 					if dom := columnDomain(im, dbOid, col); dom != nil && base.tOID != 0 {
-						if dom.OID != base.tOID || isArr != wantArray {
+						if dom.OID != base.tOID || im.IsArrayOfDomain(col.Type, dom, dbOid) != wantArray {
 							continue
 						}
 					} else if name != lname || isArr != wantArray {

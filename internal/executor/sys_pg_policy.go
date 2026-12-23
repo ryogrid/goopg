@@ -67,6 +67,9 @@ func writePolicyRow(ctx *Context, tbl *catalog.Table, pol *catalog.PolicyInfo) e
 // (toast_tuple_try_compression). A value that is still too large for a page is
 // refused on insert; PG would move it to the TOAST table.
 func nodeTreeDatum(s string) Datum {
+	if nodes.IsOutOfLine(s) {
+		return NewBytesDatum([]byte(s))
+	}
 	if len(s) > ToastThreshold {
 		if c := pglz.Compress([]byte(s)); c != nil {
 			if blob := pglz.BuildCompressedVarlena(c, len(s)); len(blob) < len(s) {

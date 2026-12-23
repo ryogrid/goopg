@@ -332,10 +332,8 @@ func TestPGShapedSeamHoldsAMultiRelationNullableSideQual(t *testing.T) {
 	}
 }
 
-// TestPGShapedSeamDeclinesAFullSpine: FULL null-extends BOTH of its inputs, and
-// its USING coalescing (`UsingLeftCols`/`UsingRightCols`, planner.go) names
-// merged-var positions that a re-associated input would have to be re-checked
-// against. It stays declined — the one join type `spineLinkSearchable` still
+// TestPGShapedSeamDeclinesAFullSpine: FULL null-extends BOTH of its inputs. It
+// stays declined — the one join type `spineLinkSearchable` still
 // refuses — and the fixture checks the tree came back untouched rather than
 // half-spliced.
 func TestPGShapedSeamDeclinesAFullSpine(t *testing.T) {

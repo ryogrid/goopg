@@ -27,6 +27,8 @@ import (
 // Open / Next call. It is constructed by the wire-protocol path at
 // statement start and torn down at statement end.
 type Context struct {
+	// portal marks the context of a cursor's plan (NewPortalContext).
+	portal bool
 	// Ctx, when non-nil, is the per-query cancellable context. Operators
 	// poll Ctx.Err() periodically to detect query cancellation
 	// (CancelRequest / psql Ctrl-C → SQLSTATE 57014).
@@ -211,7 +213,8 @@ type Context struct {
 
 	// generatedCols and columnDefaults hold compiled generation expressions, by
 	// the column list they are for, and DEFAULTs of the statement's targets.
-	generatedCols  map[*catalog.Column][]generatedCol
+	generatedCols  map[*catalog.Column]generatedCols
+	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker
@@ -416,6 +419,14 @@ type Context struct {
 	// refusal costs one derivation, not one per row. Populated lazily by
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
+
+	// replacedClassFlags has, between deleteCatalogRowsForOID and
+	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
+	// not keep in memory.
+	replacedClassFlags map[uint32]*pgClassFlags
+	// replacedPrimaryKeys has, over the same time, the pg_constraint row of the
+	// table's primary key, if PostgreSQL wrote one: goopg itself writes none.
+	replacedPrimaryKeys map[uint32]Row
 
 	// uniqueProbes are the passed unique checks of the row whose first datum
 	// is uniqueProbeRow, until its index entries are inserted
