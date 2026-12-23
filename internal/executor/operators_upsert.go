@@ -551,7 +551,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
 						globalSpecReg.DeregisterXIDWait(o.ctx.Tx.XID)
 						if werr != nil {
-							return nil, werr
+							return nil, statementCanceled(werr)
 						}
 					}
 					if isInFlightInsert && o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
@@ -1019,8 +1019,9 @@ func (o *upsertOp) probeArbiterWaiting(rel storage.RelFileNode, cols []catalog.C
 				deregisterWFG(o.ctx.Tx.XID)
 			}
 			if werr != nil {
-				// Context cancelled (e.g. IsolationRunner drain timeout).
-				return nil, storage.ItemPointer{}, nil, false, nil
+				// "No conflict" would store a second row with the key: applyInsert
+				// does not check the arbiter index again.
+				return nil, storage.ItemPointer{}, nil, false, statementCanceled(werr)
 			}
 		}
 		// M0100-0005x: under RR / SERIALIZABLE, if the in-flight conflict
