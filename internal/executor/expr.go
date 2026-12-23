@@ -541,6 +541,11 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			return NewStringDatum("DELETE"), nil
 		}
 		return Datum{}, nil
+	case *optimizer.ReturningExpr:
+		if row := ctx.MergeNewRow; !x.IsOld && row == nil || x.IsOld && ctx.MergeOldRow == nil {
+			return NullDatum, nil
+		}
+		return evalExprSlot(x.Arg, slot, ctx)
 	case *optimizer.MergeWholeRowRef:
 		// MERGE RETURNING old/new composite. nil row → true NULL. M0100-0007.
 		var row Row
@@ -555,7 +560,14 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		var types []catalog.Type
 		var vals Row
 		for _, i := range x.Ordinals() {
-			if i < len(row) && !x.Columns[i].Dropped {
+			if i < 0 {
+				e := x.Computed[-1-i]
+				v, err := evalExprSlot(e, slot, ctx)
+				if err != nil {
+					return Datum{}, err
+				}
+				types, vals = append(types, optimizer.ExprType(e)), append(vals, v)
+			} else if i < len(row) && !x.Columns[i].Dropped {
 				types, vals = append(types, x.Columns[i].Type), append(vals, row[i])
 			}
 		}
@@ -7007,14 +7019,14 @@ func relationAllForksSize(pool *storage.Pool, rel storage.RelFileNode) int64 {
 
 // relationFileNodeForOID resolves a regclass OID to its RelFileNode, for
 // either an ordinary table or an index — pg_relation_size accepts both.
-func relationFileNodeForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileNode, bool) {
+func relationFileNodeForOID(cat *catalog.InMemory, oid, dbOid uint32) (storage.RelFileNode, bool) {
 	if oid == 0 { // InvalidOid names no relation (try_relation_open)
 		return storage.RelFileNode{}, false
 	}
-	if tbl, ok := cat.LookupTableByOID(oid); ok {
+	if tbl, ok := cat.LookupTableByOID(oid, dbOid); ok {
 		return cat.RelFileNode(tbl), true
 	}
-	if idx, ok := cat.LookupIndexByOID(oid); ok {
+	if idx, ok := cat.LookupIndexByOID(oid, dbOid); ok {
 		return cat.IndexRelFileNode(idx), true
 	}
 	// A synthetic TOAST relation OID (parent OID + 100M) has no table/index
@@ -7185,7 +7197,7 @@ func evalPgRelationSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Dat
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationFileNodeForOID(cat, oid)
+	rel, ok := relationFileNodeForOID(cat, oid, ctxSeqDBOid(ctx))
 	if !ok {
 		return NullDatum, nil
 	}
@@ -7226,7 +7238,7 @@ func evalPgTableSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationFileNodeForOID(cat, oid)
+	rel, ok := relationFileNodeForOID(cat, oid, ctxSeqDBOid(ctx))
 	if !ok {
 		return NullDatum, nil
 	}
@@ -7255,7 +7267,7 @@ func evalPgIndexesSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 		return NullDatum, nil
 	}
 	var total int64
-	for _, idx := range cat.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, idx := range cat.AllIndexes(ctxSeqDBOid(ctx)) {
 		if idx.Table == nil || idx.Table.OID != oid {
 			continue
 		}
@@ -8412,7 +8424,12 @@ func ageClock(e optimizer.Expr, d Datum, zone *time.Location) time.Time {
 }
 
 // buildIndexDefString delegates to catalog.BuildIndexDef. M0097-0023.
-func buildIndexDefString(idx *catalog.Index) string {
+func buildIndexDefString(ctx *Context, idx *catalog.Index) string {
+	if isOwnTempSchema(ctx, idx.Schema) {
+		own := *idx
+		own.Schema = "pg_temp" // get_namespace_name_or_temp
+		idx = &own
+	}
 	return catalog.BuildIndexDef(idx)
 }
 
@@ -13437,6 +13454,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args[i] = v
 		}
+		if err := checkSequenceArg(ctx, x, args); err != nil {
+			return NullDatum, err
+		}
 		return evalNextval(args, ctx)
 	case "currval":
 		args := make([]Datum, len(x.Args))
@@ -13447,6 +13467,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			args[i] = v
 		}
+		if err := checkSequenceArg(ctx, x, args); err != nil {
+			return NullDatum, err
+		}
 		return evalCurrval(args, ctx)
 	case "setval":
 		args := make([]Datum, len(x.Args))
@@ -13456,6 +13479,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			args[i] = v
+		}
+		if err := checkSequenceArg(ctx, x, args); err != nil {
+			return NullDatum, err
 		}
 		return evalSetval(args, ctx)
 	case "lastval":
@@ -13524,7 +13550,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if colno != 0 {
 				return NewStringDatum(catalog.BuildIndexDefColumn(idx, colno)), nil
 			}
-			return NewStringDatum(buildIndexDefString(idx)), nil
+			return NewStringDatum(buildIndexDefString(ctx, idx)), nil
 		}
 		return NullDatum, nil
 
@@ -13581,7 +13607,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !ok {
 			return NullDatum, nil
 		}
-		idx, found := im.LookupIndexByOID(idxOID)
+		idx, found := im.LookupIndexByOID(idxOID, ctxSeqDBOid(ctx))
 		if !found {
 			return NullDatum, nil
 		}
@@ -13631,7 +13657,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !ok {
 			return NullDatum, nil
 		}
-		idx, found := im.LookupIndexByOID(idxOID)
+		idx, found := im.LookupIndexByOID(idxOID, ctxSeqDBOid(ctx))
 		if !found {
 			return NullDatum, nil
 		}
@@ -13666,7 +13692,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			if obj, ok := im.StatisticsByOID(targetOID); ok {
-				def := im.BuildStatisticsObjDef(obj)
+				def := im.BuildStatisticsObjDef(obj, ctxSeqDBOid(ctx))
 				if def == "" {
 					return NullDatum, nil
 				}
@@ -13809,7 +13835,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				pretty = prettyArg.BoolValue()
 			}
 		}
-		for _, idx := range ctx.Catalog.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		for _, idx := range ctx.Catalog.AllIndexes(ctxSeqDBOid(ctx)) {
 			if idx.OID != targetOID || (!idx.IsConstraint && !idx.IsExclusion) {
 				continue
 			}
@@ -17945,7 +17971,10 @@ case "pg_char_to_encoding":
 		if err != nil || v.IsNull() {
 			return NullDatum, err
 		}
-		out, rerr := regIdentifierInput(NewStringDatum(v.StringValue()), strings.TrimPrefix(name, "to_"), ctx, x.Pos())
+		out, rerr := regIdentifierInput(NewStringDatum(v.StringValue()), strings.TrimPrefix(name, "to_"), ctx, 0)
+		if e, ok := rerr.(*ExecError); ok && e.Code == "42501" { // LookupExplicitNamespace
+			return NullDatum, rerr
+		}
 		if rerr != nil || out.Kind != KindInt {
 			return NullDatum, nil
 		}
@@ -20223,6 +20252,9 @@ func searchPathSchemas(ctx *Context) []string {
 		if slices.Contains(out, s) {
 			continue // recomputeNamespacePath
 		}
+		if ctx != nil && ctx.Catalog != nil && !schemaInPath(ctx, s) {
+			continue
+		}
 		switch s {
 		case "pg_catalog", "information_schema", "public":
 			out = append(out, s)
@@ -20396,6 +20428,14 @@ func castErrPos(x *optimizer.CastExpr) int {
 }
 
 func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	d, err := castValue(ctx, x, v)
+	if err != nil && namesSchemaInConstant(x, err) {
+		return castValue(ctx.withAllSchemas(), x, v)
+	}
+	return d, err
+}
+
+func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	if x.Column != nil {
 		return assignTo(ctx, x.Column, v)
 	}

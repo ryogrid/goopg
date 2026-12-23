@@ -136,37 +136,39 @@ func compileGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column) (
 // fillMissingDefaults computes the DEFAULT of each column with missing[i] set
 // (slot_fill_defaults of the apply worker, rewriteTargetListIU elsewhere). A
 // column without a DEFAULT keeps its value.
-func fillMissingDefaults(ctx *Context, cols []catalog.Column, row Row, missing []bool) error {
-	filled := false
-	has := func(i int) bool {
-		return i < len(missing) && missing[i] && cols[i].DefaultExpr != nil
-	}
+func fillMissingDefaults(ctx *Context, tbl *catalog.Table, row Row, missing []bool) error {
+	cols, filled := tbl.Columns, make([]bool, len(row))
+	any := false
 	for i := range cols {
-		if !has(i) {
+		if i >= len(missing) || !missing[i] {
 			continue
 		}
-		e, ok := ctx.columnDefaults[cols[i].DefaultExpr]
+		def := optimizer.ColumnDefault(ctx.Catalog, tbl, i)
+		if def == nil {
+			continue
+		}
+		e, ok := ctx.columnDefaults[def]
 		if !ok {
 			var err error
-			if e, err = optimizer.ResolveColumnDefault(cols[i].DefaultExpr, ctxPlanCatalog(ctx)); err != nil {
+			if e, err = optimizer.ResolveColumnDefault(def, ctxPlanCatalog(ctx)); err != nil {
 				return err
 			}
 			if ctx.columnDefaults == nil {
 				ctx.columnDefaults = map[parser.Expr]optimizer.Expr{}
 			}
-			ctx.columnDefaults[cols[i].DefaultExpr] = e
+			ctx.columnDefaults[def] = e
 		}
 		v, err := evalExprSlot(e, nil, ctx)
 		if err != nil {
 			return err
 		}
 		row[i] = v.MaterializeArena()
-		filled = true
+		filled[i], any = true, true
 	}
-	if !filled {
+	if !any {
 		return nil
 	}
-	return coerceRowForConstraintChecks(cols, row, has, ctx, 0)
+	return coerceRowForConstraintChecks(cols, row, func(i int) bool { return filled[i] }, ctx, 0)
 }
 
 // generatedExprCache maps the TEXT of an expression to the parsed one.

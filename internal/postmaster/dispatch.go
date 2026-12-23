@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -246,6 +247,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	defer ectx.CloseSubPlans()
 	ectx.Mctx = stmtCtx
 	ectx.Ctx = ctx
+	ectx.Catalog = s.sessionCatalog(sess)
 	// PlanCatalog will be set to a search-path-aware wrapper after sess is wired.
 	ectx.Tx = own.tx
 	// Wire the per-connection session into the executor so advisory locks
@@ -287,9 +289,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		if bs, ok := ectx.Session.(*executor.BasicSession); ok {
 			bs.SetOnCommitActions(connTx.OnCommitActions)
 		}
-		// Share the per-connection TEMP TABLE shadow map so it persists
-		// across statements in the same connection. M0097-0003.
-		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
 		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
 		// Wire session-authorization role tracking so LEAKPROOF privilege checks
@@ -550,6 +549,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		reg.UpdateState(connTx.ProcNum, "active", q)
 	}
 
+	planPrepared := func(stmt parser.Stmt, declared []catalog.Type) (optimizer.Node, error) {
+		stmtCtx, _, cancel := statementContext(ctx, sess)
+		defer cancel()
+		cat := withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx)
+		return planForSchema(stmt, withParamTypes(cat, declared), sessionPlannerSettings(sess).WithContext(stmtCtx))
+	}
 	for i, stmt := range stmts {
 		if i == len(stmts)-1 {
 			w.HoldCommandComplete() // until the message's transaction has committed
@@ -665,7 +670,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := planForSchema(ps.Query, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), declaredParamTypes(declared)), sessionPlannerSettings(sess)); planErr == nil {
+					if plan, planErr := planPrepared(ps.Query, declaredParamTypes(declared)); interruptedPlanning(planErr) {
+						prepStmts.Delete(ps.Name)
+						return s.writePlanError(w, planErr)
+					} else if planErr == nil {
 						schema := plan.Output()
 						if len(schema) > 0 {
 							resultTypes := make([]string, len(schema))
@@ -712,9 +720,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					// fixed_result gate.
 					if len(prepDef.resultTypes) > 0 && ectx.Catalog != nil {
 						replan := func() (optimizer.Node, error) {
-							return planForSchema(prepDef.stmt, withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx), prepDef.declared), sessionPlannerSettings(sess))
+							return planPrepared(prepDef.stmt, prepDef.declared)
 						}
 						plan, planErr := replan()
+						if interruptedPlanning(planErr) {
+							return s.writePlanError(w, planErr)
+						}
 						if planErr == nil {
 							// RevalidateCachedQuery has the locks here.
 							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
@@ -959,16 +970,15 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		var precached optimizer.Node
 		var cacheKey string
 		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !isCurrentOfDML(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess))
+			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess)+s.tempFingerprint(sess))
 			if cached, rels, ok := s.pc.Get(cacheKey); ok {
 				precached, ectx.PlanRels = cached, rels
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
 				if perr != nil {
 					stmtCancel()
-					code, msg := planErrorFields(perr)
-					return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
+					return s.writePlanError(w, perr)
 				}
 				if planCacheIsCacheable(freshNode) {
 					s.pc.Put(cacheKey, freshNode, ectx.LockEpoch)
@@ -1037,10 +1047,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			if err := own.beginNext(ectx); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
-		}
-		// Write back the temp-table shadow map so it persists across statements. M0097-0003.
-		if connTx != nil && ectx.TempTableShadows != nil {
-			connTx.TempTableShadows = ectx.TempTableShadows
 		}
 		// Write back the session's ON COMMIT registrations so an autocommit
 		// CREATE TEMP TABLE ... ON COMMIT ... registration made in a
@@ -1601,7 +1607,7 @@ func ctxPlannerSettings(ctx *executor.Context) optimizer.PlannerSettings {
 	if ctx == nil || ctx.GetSetting == nil {
 		return optimizer.DefaultPlannerSettings()
 	}
-	ps := plannerSettingsFrom(ctx.GetSetting)
+	ps := plannerSettingsFrom(ctx.GetSetting).WithContext(ctx.Ctx)
 	if lit := ctx.PreparedLiterals; lit != nil {
 		ps.TimeZone, ps.DateStyle, ps.TimezoneAbbreviations = lit.TimeZone, lit.DateStyle, lit.TimezoneAbbreviations
 	}
@@ -1790,7 +1796,7 @@ func sessionPlannerFingerprint(sess *misc.SessionRegistry) string {
 		sessionScanToggleOff(sess, "enable_indexscan"),
 		sessionScanToggleOff(sess, "enable_bitmapscan"),
 		sessionScanToggleOff(sess, "enable_indexonlyscan")) +
-		"\x1f" + strings.Join(searchPathSchemas(sess), ",")
+		"\x1f" + strings.Join(usableSchemas(sess), ",")
 }
 
 // plannerCacheFingerprint formats every planner input the cache key must
@@ -1886,6 +1892,20 @@ func sessionPushFunctionConfig(sess *misc.SessionRegistry) func(config []string)
 	}
 }
 
+// interruptedPlanning reports planning that a cancel or statement_timeout ended.
+func interruptedPlanning(err error) bool {
+	if err == nil {
+		return false
+	}
+	code, _ := planErrorFields(err)
+	return code == "57014"
+}
+
+func (s *Server) writePlanError(w *libpq.FrameWriter, err error) error {
+	code, msg := planErrorFields(err)
+	return s.writeQueryError(w, code, msg, planErrorHintFields(err)...)
+}
+
 // planForSchema plans stmt for its result columns only. Nothing runs, so where
 // a foreign table is in the way it is planned without its wrapper, as parse
 // analysis upstream; schemaOnly then says that node must not be executed.
@@ -1903,14 +1923,50 @@ func planForSchemaOnly(stmt parser.Stmt, cat catalog.Catalog, settings optimizer
 	return node, true, err
 }
 
+// catalogOf is the handle on cat for the session id, whose temporary relations
+// it resolves (catalog.InMemory.ForSession).
+func catalogOf(cat catalog.Catalog, id interface{ UniqueID() uint64 }) catalog.Catalog {
+	im, ok := cat.(*catalog.InMemory)
+	if !ok || id == nil || id.UniqueID() == 0 {
+		return cat
+	}
+	return im.ForSession("s" + strconv.FormatUint(id.UniqueID(), 10))
+}
+
+func (s *Server) sessionCatalog(sess *misc.SessionRegistry) catalog.Catalog {
+	if sess == nil {
+		return s.cfg.Catalog
+	}
+	return catalogOf(s.cfg.Catalog, sess)
+}
+
+// tempFingerprint tells the cached plans of a session that has temporary
+// relations from those of others: the same name can mean another relation.
+func (s *Server) tempFingerprint(sess *misc.SessionRegistry) string {
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok || sess == nil {
+		return ""
+	}
+	owner := "s" + strconv.FormatUint(sess.UniqueID(), 10)
+	if im.TempNamespaceOID(owner) == 0 {
+		return ""
+	}
+	return "\x02" + owner
+}
+
+func (s *Server) extendedFingerprint(sess *misc.SessionRegistry, declared []catalog.Type) string {
+	return extendedPlanFingerprint(sess, declared) + s.tempFingerprint(sess)
+}
+
 func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid uint32) catalog.Catalog {
 	if sess == nil {
 		return base
 	}
-	wrapped := catalog.WithSearchPath(base, func() []string {
+	wrapped := catalog.WithSearchPath(catalogOf(base, sess), func() []string {
 		return searchPathSchemas(sess)
 	})
 	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
+	wrapped.Usage = schemaUsage(sess)
 	wrapped.DBOid = dbOid
 	// Carry the session's temp-relation ownership token so the planner drops
 	// other-session temp inheritance children during expansion. Must match
@@ -1989,6 +2045,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 		return optimizer.WithFdwSession(base, ctx)
 	}
 	getSetting := ctx.GetSetting // capture
+	if id, ok := ctx.AdvisorySessionIdentity.(interface{ UniqueID() uint64 }); ok {
+		base = catalogOf(base, id)
+	}
 	wrapped := catalog.WithSearchPath(base, func() []string {
 		sp, ok := getSetting("search_path")
 		if !ok || sp == "" {
@@ -2002,6 +2061,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.DBOid = ctx.CurrentDatabaseOid
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	wrapped.FdwSession = ctx
+	if role := ctx.NonSuperuserRole; role != "" {
+		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(ctx.Catalog, role, ctx.CurrentDatabaseOid, schema) }
+	}
 	// A resolved temporary relation marks the transaction block's session
 	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
 	wrapped.OnTempAccess = func() { executor.MarkSessionAccessedTempNamespace(ctx) }
@@ -2065,6 +2127,23 @@ func searchPathSchemas(sess *misc.SessionRegistry) []string {
 		return []string{"public"}
 	}
 	return parseSearchPathSchemas(eff)
+}
+
+// usableSchemas is searchPathSchemas without those that the user may not use.
+func usableSchemas(sess *misc.SessionRegistry) []string {
+	path := searchPathSchemas(sess)
+	usage := schemaUsage(sess)
+	if usage == nil {
+		return path
+	}
+	return slices.DeleteFunc(path, func(s string) bool { return !usage(s) })
+}
+
+func schemaUsage(sess *misc.SessionRegistry) func(string) bool {
+	if sess == nil || sess.SchemaUsage == nil {
+		return nil
+	}
+	return sess.SchemaUsage()
 }
 
 func compatNoopCommandTag(sql string) (string, bool) {

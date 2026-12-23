@@ -272,7 +272,7 @@ func evalSatisfiesHashPartition(x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	if !ok {
 		return NewBoolDatum(false), nil
 	}
-	tbl, ok := im.LookupTableByOID(uint32(args[0].Int))
+	tbl, ok := im.LookupTableByOID(uint32(args[0].Int), ctxSeqDBOid(ctx))
 	if !ok || tbl.OID == 0 {
 		return NullDatum, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not open relation with OID %d", args[0].Int)}
 	}

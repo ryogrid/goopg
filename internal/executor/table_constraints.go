@@ -383,7 +383,7 @@ func (o *ddlOp) applyPartitionOptions(s *parser.CreateTableStmt, cols []catalog.
 			if err := checkDefaultStorable(def.DefaultExpr); err != nil {
 				return err
 			}
-			col.DefaultExpr = def.DefaultExpr
+			col.DefaultExpr = typedDefault(col.Type, def.DefaultExpr)
 		}
 	}
 	return nil
@@ -437,9 +437,7 @@ func (o *ddlOp) mergeChildColumn(inh *catalog.Column, def catalog.Column) error 
 		inh.Storage = def.Storage
 	}
 	inh.NotNull = inh.NotNull || def.NotNull
-	inh.IdentityColumn, inh.IdentityAlways, inh.IdentityCycle = def.IdentityColumn, def.IdentityAlways, def.IdentityCycle
-	inh.IdentityStart, inh.IdentityIncrement, inh.IdentityCache = def.IdentityStart, def.IdentityIncrement, def.IdentityCache
-	inh.IdentityMin, inh.IdentityMax = def.IdentityMin, def.IdentityMax
+	inh.IdentityColumn, inh.IdentityAlways, inh.IdentityOptions = def.IdentityColumn, def.IdentityAlways, def.IdentityOptions
 	switch {
 	case def.GeneratedAlways:
 		inh.GeneratedExpr = def.GeneratedExpr

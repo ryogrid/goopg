@@ -29,6 +29,7 @@ import (
 	"sort"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -186,6 +187,10 @@ func pgBuildBtreeBulkLoadVariable(sortedTuples [][]byte, nkeyatts uint16) ([]byt
 		if end == pos {
 			return nil, fmt.Errorf("pgBuildBtreeBulkLoadVariable: tuple %d (size=%d) does not fit on a leaf (budget=%d)", pos, len(sortedTuples[pos]), budget)
 		}
+		// A heap TID in the high key may need more than the reservation.
+		if end-pos > 1 && used+len(executor.SysBtreePivot(sortedTuples[end-1], sortedTuples[end], nkeyatts))+4 > leafPayloadBytes {
+			end--
+		}
 		leafGroups = append(leafGroups, sortedTuples[pos:end])
 		pos = end
 	}
@@ -204,7 +209,7 @@ func pgBuildBtreeBulkLoadVariable(sortedTuples [][]byte, nkeyatts uint16) ([]byt
 		}
 		var highKey []byte
 		if !isRightmost {
-			highKey = pgBuildBtreeLeafHighKey(leafGroups[li+1][0], nkeyatts)
+			highKey = executor.SysBtreePivot(group[len(group)-1], leafGroups[li+1][0], nkeyatts)
 		}
 		page, err := pgBuildBtreeLeafPage(group, highKey, prevBlock, nextBlock)
 		if err != nil {
@@ -217,7 +222,7 @@ func pgBuildBtreeBulkLoadVariable(sortedTuples [][]byte, nkeyatts uint16) ([]byt
 	downlinks[0] = pgBuildBtreeMinusInfinityDownlink(1)
 	rootNeeded := len(downlinks[0]) + 4
 	for li := 1; li < nLeaves; li++ {
-		downlinks[li] = pgBuildBtreeInternalDownlink(leafGroups[li][0], uint32(li+1), nkeyatts)
+		downlinks[li] = leafDownlink(leafGroups, li, nkeyatts)
 		rootNeeded += len(downlinks[li]) + 4
 	}
 	if rootNeeded > leafPayloadBytes {

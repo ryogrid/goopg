@@ -859,7 +859,7 @@ func resolvePulledDerivedColumn(x *parser.ColumnRef, ctx *resolveContext, level 
 }
 
 func (r *pulledDerivedRel) named(table, schema string) bool {
-	return strings.EqualFold(table, r.alias) && (schema == "" || strings.EqualFold(schema, r.schema))
+	return strings.EqualFold(table, r.alias) && (schema == "" || schema == r.schema)
 }
 
 // pulledDerivedAliasMatches reports whether a qualifier names a pulled-up

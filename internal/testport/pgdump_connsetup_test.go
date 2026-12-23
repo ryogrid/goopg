@@ -2955,7 +2955,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// (ruleutils.c:1564) after the operator/INCLUDE list and BEFORE the
 	// DEFERRABLE tail, so pg_get_constraintdef emits
 	// `EXCLUDE USING btree (a WITH =) WHERE (b > 0)` and pg_dump re-emits it as
-	// `ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE (b > 0);`.
+	// `ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE ((b > 0));`.
 	// The gap was at parse time: parseExcludeConstraint never consumed a trailing
 	// WHERE, so the predicate was silently dropped and a partial exclusion
 	// degraded on restore into one applying to EVERY row (a semantic change, not
@@ -8613,7 +8613,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 			// aware. The composite PK on `bar` and the composite FK on `baz`
 			// round-trip byte-identically.
 			"ADD CONSTRAINT bar_pkey PRIMARY KEY (a, b)",
-			"ADD CONSTRAINT baz_x_fkey FOREIGN KEY (x, y) REFERENCES public.bar(a, b) ON DELETE CASCADE",
+			"ADD CONSTRAINT baz_x_y_fkey FOREIGN KEY (x, y) REFERENCES public.bar(a, b) ON DELETE CASCADE",
 			// **Slice 54:** a user-defined schema and a table inside it must
 			// round-trip. pg_dump emits `CREATE SCHEMA s;` for every dumpable
 			// non-public namespace and fully qualifies the contained objects.
@@ -10242,25 +10242,25 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// slice-51/53 checks only assert the ADD CONSTRAINT TEXT is present; none
 		// pinned its POSITION relative to the two base tables. Empirically verified
 		// vs goopg's own pg_dump output: CREATE TABLE bar @16740 and baz @16927 both
-		// precede `ADD CONSTRAINT baz_x_fkey` @39048 (post-data). (strings.Index
+		// precede `ADD CONSTRAINT baz_x_y_fkey` @39048 (post-data). (strings.Index
 		// returns the first occurrence; each marker is a unique header.)
-		fkOff := strings.Index(res.Stdout, "ADD CONSTRAINT baz_x_fkey")
+		fkOff := strings.Index(res.Stdout, "ADD CONSTRAINT baz_x_y_fkey")
 		barOff := strings.Index(res.Stdout, "CREATE TABLE public.bar (")
 		bazOff := strings.Index(res.Stdout, "CREATE TABLE public.baz (")
 		switch {
 		case fkOff < 0:
-			t.Errorf("pg_dump missing ADD CONSTRAINT baz_x_fkey for FK dependency-order check\n  full stdout=%q", res.Stdout)
+			t.Errorf("pg_dump missing ADD CONSTRAINT baz_x_y_fkey for FK dependency-order check\n  full stdout=%q", res.Stdout)
 		case barOff < 0:
 			t.Errorf("pg_dump missing CREATE TABLE public.bar for FK dependency-order check\n  full stdout=%q", res.Stdout)
 		case bazOff < 0:
 			t.Errorf("pg_dump missing CREATE TABLE public.baz for FK dependency-order check\n  full stdout=%q", res.Stdout)
 		default:
 			if fkOff < barOff {
-				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its REFERENCED table — unrestorable dump: baz_x_fkey at %d precedes CREATE TABLE public.bar at %d\n  full stdout=%q",
+				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its REFERENCED table — unrestorable dump: baz_x_y_fkey at %d precedes CREATE TABLE public.bar at %d\n  full stdout=%q",
 					fkOff, barOff, res.Stdout)
 			}
 			if fkOff < bazOff {
-				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its OWNING table — unrestorable dump: baz_x_fkey at %d precedes CREATE TABLE public.baz at %d\n  full stdout=%q",
+				t.Errorf("pg_dump emitted the FK ADD CONSTRAINT before its OWNING table — unrestorable dump: baz_x_y_fkey at %d precedes CREATE TABLE public.baz at %d\n  full stdout=%q",
 					fkOff, bazOff, res.Stdout)
 			}
 		}
@@ -10414,7 +10414,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// ` WHERE (b > 0)` after the operator list and before DEFERRABLE
 		// (ruleutils.c:1564). A regression dropping the clause would silently
 		// promote the partial exclusion to one applying to every row on restore.
-		if !strings.Contains(res.Stdout, "ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE (b > 0);") {
+		if !strings.Contains(res.Stdout, "ADD CONSTRAINT pex_excl EXCLUDE USING btree (a WITH =) WHERE ((b > 0));") {
 			t.Errorf("pg_dump dropped the WHERE predicate on a partial EXCLUDE; missing the pex_excl line\n  full stdout=%q", res.Stdout)
 		}
 		// **Slice 311 (asserted):** a FOREIGN KEY with `ON DELETE SET NULL`

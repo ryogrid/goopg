@@ -127,8 +127,15 @@ func matchUnsortedOuterMerge(joinrel, outer, inner *RelOptInfo, cp costParams, j
 	}
 	groups := mergeKeyGroups(keys, outer.Relids)
 	if len(groups) == 0 {
-		// `extra->mergeclause_list == NIL` (:1602). Under the INNER-only pin
-		// there is no FULL-join exception to make, so the whole arm declines.
+		if jt != parser.JoinFull || len(keys) > 0 {
+			return
+		}
+		// "okay to try for mergejoin": the clauses are constants or none.
+		for _, op := range outer.Pathlist {
+			if op != nil && !pathParamByRel(op, inner) {
+				tryMergeJoinPath(joinrel, op, innerCheapestTotal, outer.Relids, inner.Relids, cp, jt, innerUnique, nil, nil, nil, nil, nil, residual, mergeTuplesFor, scanSelFor, paramSrc)
+			}
+		}
 		return
 	}
 	for _, op := range outer.Pathlist {
@@ -163,6 +170,9 @@ func generateMergeJoinPaths(joinrel, inner *RelOptInfo, outerPath, innerCheapest
 		selected[i] = m.group
 		outerKeys[i] = m.outerKey
 		mergeClauses = append(mergeClauses, m.group.clauses...)
+	}
+	if useAllMergeClauses(jt) && len(matched) < len(groups) {
+		return
 	}
 	innerSortKeys := mergeInnerSortKeys(selected, outerKeys, outerRelids)
 	if len(innerSortKeys) == 0 {
@@ -265,6 +275,9 @@ func generateMergeJoinPaths(joinrel, inner *RelOptInfo, outerPath, innerCheapest
 				}
 			}
 			cheapestStartupInner = ip
+		}
+		if useAllMergeClauses(jt) {
+			break
 		}
 	}
 }

@@ -1,6 +1,10 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/executor/hashsize"
+import (
+	"context"
+
+	"github.com/goopg/goopg/internal/executor/hashsize"
+)
 
 // PlannerSettings is the per-statement planner context: the session-settable
 // values goopg's cost model reads, PG's PlannerGlobal analogue.
@@ -26,6 +30,8 @@ import "github.com/goopg/goopg/internal/executor/hashsize"
 //
 // design: docs/design/not_ralph/planner_refactor_take2/impl/P2-A-planner-context.md
 type PlannerSettings struct {
+	ctx context.Context // of the statement, see WithContext
+
 	// FirstRows is set for the query of DECLARE CURSOR, which may not be read
 	// to the end (CURSOR_OPT_FAST_PLAN with cursor_tuple_fraction below 1). Only
 	// placeTargets looks at it, the costs do not.
@@ -344,6 +350,7 @@ func DefaultPlannerSettings() PlannerSettings {
 // the boundary the postmaster fills.
 func (ps PlannerSettings) costParams() costParams {
 	return costParams{
+		ctx:                ps.ctx,
 		seqPageCost:        ps.SeqPageCost,
 		randomPageCost:     ps.RandomPageCost,
 		cpuTupleCost:       ps.CPUTupleCost,

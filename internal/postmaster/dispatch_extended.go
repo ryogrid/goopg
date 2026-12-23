@@ -49,7 +49,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// instead of bypassing it. Hoisted: Get and Put below must use the
 	// identical key.
 	declared := boundParamTypes(params)
-	cacheFP := extendedPlanFingerprint(sess, declared)
+	cacheFP := s.extendedFingerprint(sess, declared)
 	var node optimizer.Node
 	var rels []optimizer.PlanRelation // of a cached plan
 	lockEpoch := executor.ExclusiveLockEpoch()
@@ -190,7 +190,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if stmt != nil && !cursor {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
+		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
@@ -261,6 +261,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	defer sendQueued()
+	ectx.Catalog = s.sessionCatalog(sess)
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
 	ectx.Tx = own.tx
 	// The connection's ProcArray slot. The simple path sets this from
@@ -375,7 +376,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			ectx.SetCmdCounter(bs.CmdCounter())
 			ectx.SetComboCIDStore(bs.ComboCIDStore())
 		}
-		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
 		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
 		// Transaction-scoped lock identity: a LOCK TABLE (or a maintenance
@@ -538,7 +538,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 
 	if foreignPlanCat != nil {
 		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess))
+		node, perr = optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}
@@ -552,7 +552,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			stmt = stmts[0]
 		}
 		cat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess))
+		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess).WithContext(stmtCtx))
 		if err != nil {
 			return nil, err
 		}

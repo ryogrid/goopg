@@ -159,7 +159,7 @@ func checkPartitionConstraint(ctx *Context, tbl *catalog.Table, cols []catalog.C
 		if routed && cur.OID == root.OID {
 			return nil // findLeafPartition has checked it
 		}
-		parent, ok := im.LookupTableByOID(cur.PartitionParentOID)
+		parent, ok := im.LookupTableByOID(cur.PartitionParentOID, ctxSeqDBOid(ctx))
 		if !ok {
 			return nil
 		}

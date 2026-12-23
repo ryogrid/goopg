@@ -53,7 +53,7 @@ func mayUseUserOperator(cat catalog.Catalog, v any) bool {
 // watchOperators is the session's catalog with a record of the schemas of the
 // unqualified user-defined operators found through it, by position.
 func watchOperators(ctx *Context) (catalog.Catalog, map[int]string) {
-	base := ctxPlanCatalogBase(ctx)
+	base := withSchemaUsage(ctx, ctxPlanCatalogBase(ctx))
 	watch := catalog.WithSearchPath(base, nil)
 	if sp, ok := base.(*catalog.SearchPathCatalog); ok {
 		*watch = *sp
@@ -390,8 +390,8 @@ func displayOperators(ctx *Context, sql string) string {
 		return sql
 	}
 	var path []string
-	if sp, ok := ctxPlanCatalogBase(ctx).(*catalog.SearchPathCatalog); ok && sp.OperatorSchemas != nil {
-		path = sp.OperatorSchemas()
+	if sp, ok := withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)).(*catalog.SearchPathCatalog); ok && sp.OperatorSchemas != nil {
+		path = sp.OperatorPath()
 	}
 	im := catalog.BaseInMemory(ctx.Catalog)
 	if im == nil || len(path) == 0 {

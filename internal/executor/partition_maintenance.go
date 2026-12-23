@@ -23,13 +23,16 @@ func evalPartitionMaintenance(ctx *Context, name string, oid Datum) (Datum, erro
 	if !ok {
 		return NullDatum, partitionMaintenanceMissing(name)
 	}
+	if oid := uint32(oid.Int); oid < catalog.FirstUserOID && name != "goopg_partition_stray" {
+		return systemCatalogState(ctx, oid, name == "goopg_partition_convert")
+	}
 	tbl, ok := im.LookupTableByOID(uint32(oid.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if !ok {
 		return NullDatum, nil // a system catalog
 	}
 	switch name {
 	case "goopg_partition_state":
-		return partitionState(ctx, tbl)
+		return partitionState(ctx, im, tbl)
 	case "goopg_partition_stray":
 		return partitionStrayRows(ctx, im, tbl)
 	}
@@ -42,9 +45,10 @@ func partitionMaintenanceMissing(name string) error {
 
 // partitionState describes a table in lines: "old" if its bounds are in goopg's
 // old form, "renamed" if the catalogs have other column names than its parent,
+// the catalogGaps,
 // and "problem: ..." for what makes it unusable.
-func partitionState(ctx *Context, tbl *catalog.Table) (Datum, error) {
-	var lines []string
+func partitionState(ctx *Context, im *catalog.InMemory, tbl *catalog.Table) (Datum, error) {
+	lines := catalogGaps(ctx, im, tbl)
 	if renamedChildren[tbl.OID] {
 		lines = append(lines, "renamed")
 	}
@@ -112,7 +116,11 @@ func convertPartitions(ctx *Context, im *catalog.InMemory, tbl *catalog.Table) (
 			}
 		}
 	}
-	if renamedChildren[tbl.OID] {
+	if len(catalogGaps(ctx, im, tbl)) > 0 {
+		if err := fillCatalogGaps(ctx, im, tbl); err != nil {
+			return NullDatum, err
+		}
+	} else if renamedChildren[tbl.OID] {
 		if err := resyncPartitionLinkCtx(ctx, tbl); err != nil {
 			return NullDatum, err
 		}

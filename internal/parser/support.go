@@ -1001,6 +1001,9 @@ func (t *createTail) withMap() map[string]string {
 // int64 (0 = unset) and the rest are pointers, exactly as the AST has them.
 type identityOpts struct {
 	start                 int64
+	hasStart              bool
+	name                  ObjectName
+	logged                string
 	inc, min, max, cache *int64
 	cycle                 bool
 }
@@ -1010,7 +1013,8 @@ func applyIdentityOpts(cd *ColumnDef, o *identityOpts) {
 	if o == nil {
 		return
 	}
-	cd.IdentityStart = o.start
+	cd.IdentityStart, cd.IdentityHasStart = o.start, o.hasStart
+	cd.IdentitySequence, cd.IdentityLogged = o.name, o.logged
 	cd.IdentityIncrement, cd.IdentityMin, cd.IdentityMax, cd.IdentityCache = o.inc, o.min, o.max, o.cache
 	cd.IdentityCycle = o.cycle
 }
@@ -1889,8 +1893,9 @@ func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *Select
 
 // insRest carries INSERT's optional column list together with its source.
 type insRest struct {
-	cols []string
-	src  *insSrc
+	cols       []string
+	src        *insSrc
+	overriding OverridingKind
 }
 
 // quantifiedAny builds `x op ANY|SOME (...)` the way legacy does
@@ -3043,6 +3048,8 @@ type mergeAction struct {
 	assigns []UpdateAssign
 	cols    []string
 	vals    []Expr
+
+	overriding OverridingKind
 }
 
 func applyMergeAction(c *MergeWhenClause, v any) {
@@ -3054,6 +3061,7 @@ func applyMergeAction(c *MergeWhenClause, v any) {
 	c.UpdateAssigns = a.assigns
 	c.InsertColumns = a.cols
 	c.InsertValues = a.vals
+	c.Overriding = a.overriding
 }
 
 // mergeNotMatchedBy resolves `WHEN NOT MATCHED BY <word>`. Legacy accepts only
@@ -3773,6 +3781,29 @@ func altSeqInt(which string, n int64) altSeqOp {
 			s.Cache = &v
 		}
 	}
+}
+
+func addIdentityAction(column string, always bool, opts any) *AlterTableAction {
+	a := NewATAction(AlterTableAddIdentity)
+	a.ColumnName = column
+	a.Column.Name, a.Column.IdentityColumn, a.Column.IdentityAlways = column, true, always
+	o, _ := opts.(*identityOpts)
+	applyIdentityOpts(&a.Column, o)
+	return a
+}
+
+// identityChange collects the options of ALTER COLUMN ... SET GENERATED / SET
+// sequence_option / RESTART.
+func identityChange(opts any) *IdentityChange {
+	c := &IdentityChange{Sequence: &AlterSequenceStmt{}}
+	for _, o := range asAnySlice(opts) {
+		if g, ok := o.(string); ok {
+			c.Conflict = c.Conflict || c.Generated != ""
+			c.Generated = g
+		}
+	}
+	applyAlterSeqOpts(c.Sequence, opts)
+	return c
 }
 
 func altSeqRestart() altSeqOp { return func(s *AlterSequenceStmt) { s.Restart = true } }

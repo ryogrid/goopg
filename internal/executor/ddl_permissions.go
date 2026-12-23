@@ -33,6 +33,9 @@ func (o *ddlOp) checkDDLPermissions(stmt parser.Stmt) error {
 	d.role = currentRoleOID(im, o.ctx)
 	p := &ddlPermissions{o, d}
 	if !im.IsSuperuser(d.role) {
+		if err := checkSchemaRefs(o.ctx, parser.SchemaRefs(stmt)); err != nil {
+			return err
+		}
 		if err := p.check(stmt); err != nil {
 			return err
 		}
@@ -158,6 +161,9 @@ func (p *ddlPermissions) ownsSchema(schema string) bool {
 func (p *ddlPermissions) createIn(role uint32, schema string) error {
 	if schema == "" {
 		schema = currentWritableSchema(p.o.ctx)
+		if !schemaInPath(p.o.ctx, schema) {
+			return &ExecError{Code: "3F000", Message: "no schema has been selected to create in"}
+		}
 	}
 	if isTempSchemaName(schema) {
 		if databasePrivHeld(p.d.im, role, p.o.ctx.CurrentDatabase, []privWant{{letter: 'T'}}) {
@@ -683,6 +689,9 @@ func (p *ddlPermissions) createTable(s *parser.CreateTableStmt) error {
 		}
 	}
 	if err := p.createIn(p.d.role, schema); err != nil {
+		if e, ok := err.(*ExecError); ok && !isTempSchemaName(schema) {
+			e.Pos = s.Name.Pos()
+		}
 		return err
 	}
 	parents := s.Inherits

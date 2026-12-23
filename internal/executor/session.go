@@ -57,8 +57,7 @@ type DDLUndoEntry struct {
 	// a same-txn deferred-DROP's still-present map slot (M0134-0023;
 	// CancelPendingTableDropMatching). Non-nil only for a CREATE that recreated
 	// a name this same transaction had already DROPped. ROLLBACK restores it
-	// via InMemory.RegisterTable instead of leaving the slot empty, mirroring
-	// the TempTableShadows precedent (operators_ddl.go).
+	// via InMemory.RegisterTable instead of leaving the slot empty.
 	ShadowedTable *catalog.Table
 	// StorageScheduled marks a relation whose storage the transaction
 	// manager removes after the abort record (createdRelationStorage), so
@@ -716,7 +715,7 @@ func (s *BasicSession) TakeDeferredUniqueChecksMatching(all bool, names []string
 // (...)=(...)." text for the 23P01 raised at COMMIT (built at recheck time for
 // the &&/overlap case, where the conflicting box is only known then). 0119-0004.
 type DeferredExclusionCheck struct {
-	TableName   string
+	TableOID    uint32
 	IndexName   string // == the EXCLUDE constraint name (SET CONSTRAINTS match key)
 	ExclusionOp string // "=" (btree) or "&&" (gist overlap)
 	Key         []byte // encoded btree key for ExclusionOp == "="
@@ -729,7 +728,7 @@ type DeferredExclusionCheck struct {
 // re-probe per distinct candidate suffices. 0119-0004.
 func (s *BasicSession) AddDeferredExclusionCheck(check DeferredExclusionCheck) {
 	for _, existing := range s.deferredExclChecks {
-		if existing.IndexName == check.IndexName &&
+		if existing.TableOID == check.TableOID && existing.IndexName == check.IndexName &&
 			bytes.Equal(existing.Key, check.Key) && existing.BoxStr == check.BoxStr {
 			return
 		}

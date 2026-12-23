@@ -451,15 +451,17 @@ func (o *ddlOp) moveIndex(idx *catalog.Index, tablespace uint32) error {
 	return (&reindexOp{ctx: o.ctx}).setIndexRelfilenode(idx, oldRel, newRel, scheduled)
 }
 
-// columnTypeChange is one ALTER COLUMN TYPE, resolved.
+// columnTypeChange is one ALTER COLUMN TYPE, resolved, or with generated one
+// SET EXPRESSION, which leaves the type alone.
 type columnTypeChange struct {
-	column   string
-	oldType  catalog.Type
-	newType  catalog.Type
-	declared string
-	using    parser.Expr
-	pos      int
-	checks   []catalog.Column // the changed column, for the constraints of a domain
+	column    string
+	generated string
+	oldType   catalog.Type
+	newType   catalog.Type
+	declared  string
+	using     parser.Expr
+	pos       int
+	checks    []catalog.Column // the changed column, for the constraints of a domain
 }
 
 // convert returns the new value of the changed column for one old row.
@@ -516,7 +518,18 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 	oldCols := tbl.Columns
 	newCols := append([]catalog.Column(nil), oldCols...)
 	c.oldType = oldCols[col].Type
-	newCols[col].Type, newCols[col].DeclaredTypeName = c.newType, c.declared
+	var generate func(Row) (Datum, error)
+	add := &addedColumn{}
+	if c.generated != "" {
+		newCols[col].GeneratedExpr, newCols[col].StoredExpr, newCols[col].MissingValue = c.generated, "", nil
+		add.col = newCols[col]
+		var err error
+		if generate, err = o.addedColumnValue(tbl, add); err != nil {
+			return err
+		}
+	} else {
+		newCols[col].Type, newCols[col].DeclaredTypeName = c.newType, c.declared
+	}
 
 	setColumns := func() {
 		if sess, ok := ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
@@ -547,7 +560,7 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 		}
 		return scanForRewrite(ctx, w.oldRel, oldCols, func(row Row) error {
 			in := row
-			if using == nil {
+			if using == nil && generate == nil {
 				if row[col].Kind == KindToastPointer {
 					d, err := DetoastAttr(ctx, w.oldRel, oldCols[col], row[col])
 					if err != nil {
@@ -561,7 +574,14 @@ func (o *ddlOp) alterColumnType(tbl *catalog.Table, c *columnTypeChange) error {
 					return err
 				}
 			}
-			val, err := c.convert(ctx, col, using, in)
+			var val Datum
+			if generate != nil {
+				if val, err = generate(in); err == nil {
+					err = add.check(ctx, tbl, val)
+				}
+			} else {
+				val, err = c.convert(ctx, col, using, in)
+			}
 			if err != nil {
 				return err
 			}

@@ -210,7 +210,10 @@ func (o *transactionOp) execCommit() error {
 		ApplyPendingPartitionAttaches(o.ctx, sess)
 		// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT (the
 		// inheritance link change was invisible to other sessions until now).
-		ApplyPendingInheritanceChanges(o.ctx, sess)
+		if err := ApplyPendingInheritanceChanges(o.ctx, sess); err != nil {
+			o.abortCommit(tx)
+			return err
+		}
 		// M0118-0008 (alter-table-4 perm 3): apply DROP TABLE removals deferred to
 		// COMMIT (the table's catalog row + the dropper's AccessExclusiveLock were
 		// kept visible to other sessions until now).
@@ -369,8 +372,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 		// because it matched a same-transaction deferred DROP (M0134-0023):
 		// restore the table it displaced instead of leaving the slot empty —
 		// a bare DropTable here would lose the original already-committed
-		// table entirely. Mirrors the TempTableShadows restore precedent
-		// (restoreTempShadow / RegisterTable, operators_ddl.go).
+		// table entirely.
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			im.RegisterTable(entry.ShadowedTable, dbOid)
 		} else {
@@ -443,7 +445,7 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 		for _, e := range sess.TakePendingAlterIndexUndos() {
 			if e.Index.Name != e.OldName {
 				_ = im.RenameIndex(
-					parser.ObjectName{Schema: e.Index.Schema, Name: e.Index.Name},
+					e.Index.ExplicitName(),
 					parser.ObjectName{Schema: e.Index.Schema, Name: e.OldName},
 					e.DBOid)
 			}

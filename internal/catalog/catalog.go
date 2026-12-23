@@ -451,17 +451,9 @@ type Column struct {
 	// Only meaningful when IdentityColumn is true. pg_dump reads attidentity to
 	// emit `ADD GENERATED ALWAYS|BY DEFAULT AS IDENTITY`. M0110-0001 (DU-002 slice 120).
 	IdentityAlways bool
-	// IdentityStart is the START WITH value from the sequence options (0 = use default=1).
-	IdentityStart int64
-	// IdentityIncrement/Min/Max/Cache hold the remaining identity sequence options
-	// (nil = type/PG default); IdentityCycle records CYCLE. Threaded to the backing
-	// sequence so pg_dump's ADD GENERATED ... AS IDENTITY (...) round-trips the
-	// non-default INCREMENT BY / MINVALUE / MAXVALUE / CACHE / CYCLE. DU-002.
-	IdentityIncrement *int64
-	IdentityMin       *int64
-	IdentityMax       *int64
-	IdentityCache     *int64
-	IdentityCycle     bool
+	// IdentityOptions are the options for the sequence of an identity column
+	// that is being created. They are stored with the sequence.
+	IdentityOptions *parser.AlterSequenceStmt
 	// Dropped is true for columns removed via ALTER TABLE DROP COLUMN.
 	// The column's heap slot (Ordinal) is retained for tuple compatibility;
 	// dropped columns are invisible in SELECT *, RETURNING *, and column lookups.
@@ -3224,6 +3216,9 @@ type InMemory struct {
 	// touched holds objects a WithUndo handle's user changes in place, as
 	// they were before (Track, TrackRelations).
 	touched *objectTracker
+
+	// tempOwner is the session the handle belongs to (ForSession).
+	tempOwner string
 }
 
 // newInMemory returns the plain handle on st.
@@ -5361,7 +5356,7 @@ func (c *InMemory) StatisticsByOID(oid uint32) (*StatisticsObject, bool) {
 // the FROM relation is schema-qualified to match pg_dump's empty search_path.
 // Returns "" when the object carries an expression target (not reconstructable by
 // this simple-column path). DU-002 slice 314.
-func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject) string {
+func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject, dbOid ...uint32) string {
 	// Decline only when the ON list had an expression target that could not be
 	// captured (HasExpr set but no deparsed Exprs) — reconstructing it would drop
 	// the expression and silently corrupt the object on restore. DU-002 slice 316.
@@ -5431,7 +5426,7 @@ func (c *InMemory) BuildStatisticsObjDef(obj *StatisticsObject) string {
 	// generate_relation_name always qualifies).
 	sb.WriteString(" FROM ")
 	relSchema, relName := schema, ""
-	if tbl, ok := c.LookupTableByOID(obj.TableOID); ok {
+	if tbl, ok := c.LookupTableByOID(obj.TableOID, dbOid...); ok {
 		relName = tbl.Name
 		if tbl.Schema != "" {
 			relSchema = tbl.Schema
@@ -5986,6 +5981,14 @@ func (c *InMemory) InheritanceChildren(parentOID uint32, dbOid ...uint32) []*Tab
 	ts := c.inheritanceChildrenUntracked(parentOID, dbOid...)
 	c.touch(ts...)
 	return ts
+}
+
+// HasInheritanceChildren is pg_class.relhassubclass of a table that is not
+// partitioned.
+func (c *InMemory) HasInheritanceChildren(oid uint32) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.inheritanceChildren[oid]) > 0
 }
 
 func (c *InMemory) inheritanceChildrenUntracked(parentOID uint32, dbOid ...uint32) []*Table {
@@ -14135,7 +14138,12 @@ func key(name parser.ObjectName) string {
 // LookupTable yet missed its entry: after a restart, DROP VIEW of a view
 // created before it failed "view does not exist" while \dv still listed it
 // (M0148-0001c3b). Callers hold c.mu.
-func lookupTableKeyLocked(ns *tableNamespace, name parser.ObjectName) (*Table, string, bool) {
+func (c *InMemory) lookupTableKeyLocked(ns *tableNamespace, name parser.ObjectName) (*Table, string, bool) {
+	if k, only := c.tempName(name); k != "" {
+		if t, ok := ns.tables[k]; ok || only {
+			return t, k, ok
+		}
+	}
 	if t, ok := ns.tables[key(name)]; ok {
 		return t, key(name), true
 	}
@@ -14176,6 +14184,11 @@ func (c *InMemory) lookupTableUntracked(name parser.ObjectName, dbOid ...uint32)
 	defer c.mu.RUnlock()
 	resolved := resolveDBOid(dbOid)
 	ns := c.ns(resolved)
+	if k, only := c.tempName(name); k != "" {
+		if t, ok := ns.tables[k]; ok || only {
+			return t, ok
+		}
+	}
 	if t, ok := ns.tables[key(name)]; ok {
 		return t, true
 	}
@@ -14289,6 +14302,11 @@ func (c *InMemory) lookupIndexUntracked(name parser.ObjectName, dbOid ...uint32)
 // same logical index under two different literal keys.
 func (c *InMemory) lookupIndexLocked(name parser.ObjectName, dbOid uint32) (*Index, string, bool) {
 	ns := c.ns(dbOid)
+	if k, only := c.tempName(name); k != "" {
+		if idx, ok := ns.indexes[k]; ok || only {
+			return idx, k, ok
+		}
+	}
 	if idx, ok := ns.indexes[key(name)]; ok {
 		return idx, key(name), ok
 	}
@@ -14316,7 +14334,7 @@ func (c *InMemory) CreateTable(name parser.ObjectName, cols []Column, dbOid ...u
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.tables[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	for i := range cols {
 		cols[i].Ordinal = i
@@ -14351,7 +14369,7 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.tables[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	for i := range cols {
 		cols[i].Ordinal = i
@@ -14416,7 +14434,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.indexes[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	idx := &Index{
 		Schema:  name.Schema,
@@ -14468,12 +14486,15 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.ns(resolveDBOid(dbOid))
-	newK := key(new)
-	tbl, oldK, exists := lookupTableKeyLocked(ns, old)
+	tbl, oldK, exists := c.lookupTableKeyLocked(ns, old)
 	if !exists {
 		return fmt.Errorf("relation %q does not exist", key(old))
 	}
-	if _, exists2 := ns.tables[newK]; exists2 {
+	if tbl.Temp {
+		new.Schema = tbl.Schema // the caller has the name as it was written
+	}
+	newK := key(new)
+	if other, _, exists2 := c.lookupTableKeyLocked(ns, ExplicitName(new.Schema, new.Name)); exists2 && other != tbl {
 		// root-0031: report the BARE new relation name, not the schema-qualified
 		// catalog key. PG's RenameRelationInternal raises
 		// errmsg("relation \"%s\" already exists", newrelname) with the bare name
@@ -14510,7 +14531,7 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 	defer c.mu.Unlock()
 	resolved := resolveDBOid(dbOid)
 	ns := c.ns(resolved)
-	cur, oldK, exists := lookupTableKeyLocked(ns, parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name})
+	cur, oldK, exists := c.lookupTableKeyLocked(ns, tbl.ExplicitName())
 	if !exists || cur != tbl {
 		return fmt.Errorf("relation %q does not exist", key(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}))
 	}
@@ -14518,7 +14539,7 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 	if newK == oldK {
 		return nil
 	}
-	if _, _, taken := lookupTableKeyLocked(ns, parser.ObjectName{Schema: newSchema, Name: tbl.Name}); taken {
+	if _, _, taken := c.lookupTableKeyLocked(ns, ExplicitName(newSchema, tbl.Name)); taken {
 		return ErrRelationExistsInSchema
 	}
 	type move struct {
@@ -14528,7 +14549,7 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 	var moves []move
 	for k, idx := range ns.byTable[tbl.OID] {
 		nk := key(parser.ObjectName{Schema: newSchema, Name: idx.Name})
-		if other, _, taken := c.lookupIndexLocked(parser.ObjectName{Schema: newSchema, Name: idx.Name}, resolved); taken && other != idx {
+		if other, _, taken := c.lookupIndexLocked(ExplicitName(newSchema, idx.Name), resolved); taken && other != idx {
 			return ErrRelationExistsInSchema
 		}
 		moves = append(moves, move{idx, k, nk})
@@ -14596,8 +14617,8 @@ func (c *InMemory) RenameIndex(old, new parser.ObjectName, dbOid ...uint32) erro
 		return fmt.Errorf("relation %q does not exist", key(old))
 	}
 	newK := key(parser.ObjectName{Schema: idx.Schema, Name: new.Name})
-	if _, _, collides := c.lookupIndexLocked(parser.ObjectName{Schema: idx.Schema, Name: new.Name}, resolved); collides {
-		return fmt.Errorf("relation %q already exists", newK)
+	if _, _, collides := c.lookupIndexLocked(ExplicitName(idx.Schema, new.Name), resolved); collides {
+		return fmt.Errorf("relation %q already exists", new.Name)
 	}
 	if idx.Table != nil {
 		c.noteIndex(ns, oldK, idx.Table.OID)
@@ -14658,7 +14679,7 @@ func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []s
 	defer c.mu.Unlock()
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
-	if _, old, ok := lookupTableKeyLocked(ns, name); ok && orReplace {
+	if _, old, ok := c.lookupTableKeyLocked(ns, name); ok && orReplace {
 		k = old // a reloaded table is under "public.", a new one is not
 	}
 	c.noteTable(ns, k)
@@ -14667,7 +14688,7 @@ func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []s
 	}
 	if existing, ok := ns.tables[k]; ok {
 		if !orReplace {
-			return nil, fmt.Errorf("relation %q already exists", k)
+			return nil, fmt.Errorf("relation %q already exists", name.Name)
 		}
 		if existing.View == nil {
 			return nil, fmt.Errorf("%q is not a view", k)
@@ -14755,7 +14776,7 @@ func (c *InMemory) UpdateRelStats(table *Table, pages int, tuples int64) {
 func (c *InMemory) WithoutView(name parser.ObjectName, dbOid uint32, f func()) {
 	c.mu.Lock()
 	ns := c.ns(dbOid)
-	t, k, ok := lookupTableKeyLocked(ns, name)
+	t, k, ok := c.lookupTableKeyLocked(ns, name)
 	if ok {
 		delete(ns.tables, k)
 	}
@@ -14776,7 +14797,7 @@ func (c *InMemory) DropView(name parser.ObjectName, ifExists bool, dbOid ...uint
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.ns(resolveDBOid(dbOid))
-	t, k, ok := lookupTableKeyLocked(ns, name)
+	t, k, ok := c.lookupTableKeyLocked(ns, name)
 	if !ok {
 		if ifExists {
 			return nil
@@ -14818,6 +14839,9 @@ func (c *InMemory) SchemaOID(name string, dbOid ...uint32) uint32 {
 // dbOid, of every database (the default database first, then the others in
 // oid order, so the answer is deterministic). Must be called with c.mu held.
 func (c *InMemory) schemaOIDLocked(name string, dbOid []uint32) (uint32, bool) {
+	if oid, ok := c.tempSchemaOIDLocked(name); ok {
+		return oid, true
+	}
 	if len(dbOid) > 0 {
 		db := NamespaceDBOid(dbOid[0])
 		if oid, ok := c.bootstrapSchemaLocked(name, db); ok {
@@ -14915,6 +14939,11 @@ func (c *InMemory) schemaNameForOIDLocked(oid uint32) string {
 	for name, o := range c.schemas {
 		if o == oid {
 			return name
+		}
+	}
+	for owner, o := range c.tempNamespaces {
+		if o == oid {
+			return TempNamespaceName(owner)
 		}
 	}
 	dbs := make([]uint32, 0, len(c.namespaces))
@@ -22809,7 +22838,7 @@ func (c *InMemory) DropTable(name parser.ObjectName, dbOid ...uint32) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ns := c.ns(resolveDBOid(dbOid))
-	tbl, k, exists := lookupTableKeyLocked(ns, name)
+	tbl, k, exists := c.lookupTableKeyLocked(ns, name)
 	if !exists {
 		return fmt.Errorf("relation %q does not exist", key(name))
 	}
@@ -26558,6 +26587,16 @@ type SearchPathCatalog struct {
 	// OperatorSchemas is the search path of user-defined operators, nil for
 	// GetSchemas.
 	OperatorSchemas func() []string
+	// Usage reports whether the current user has USAGE on a schema; nil allows
+	// all. A schema without it is not searched. Resolved says that the names
+	// were looked up earlier, by another user, so that nobody sets Usage.
+	Usage    func(schema string) bool
+	Resolved bool
+	// Written reports whether the statement itself has the name without a schema.
+	// Others come from a default or a constraint, whose text does not say where
+	// they were found, so that a schema without USAGE does not hide them. nil
+	// stands for all names.
+	Written func(name string) bool
 	// OnUserOperator is told the schema of each user-defined operator that was
 	// found along the search path, with its position.
 	OnUserOperator func(pos int, schema string)
@@ -26646,6 +26685,70 @@ func (c *SearchPathCatalog) ForeignDataSession() any { return c.FdwSession }
 // unqualified name.
 func WithSearchPath(cat Catalog, getSchemas func() []string) *SearchPathCatalog {
 	return &SearchPathCatalog{Catalog: cat, GetSchemas: getSchemas}
+}
+
+// Usable reports whether schema may be searched.
+func (c *SearchPathCatalog) Usable(schema string) bool { return c.Usage == nil || c.Usage(schema) }
+
+// Hides reports whether an object outside of the search path that the statement
+// names without a schema must not be found, because the user may not use the
+// schema that holds it.
+func (c *SearchPathCatalog) Hides(schema, name string) bool {
+	return !c.Usable(schema) && (c.Written == nil || c.Written(name))
+}
+
+// TablePath and OperatorPath are the schemas that GetSchemas and
+// OperatorSchemas list and the user may use.
+func (c *SearchPathCatalog) TablePath() []string { return c.usable(c.GetSchemas) }
+
+func (c *SearchPathCatalog) OperatorPath() []string {
+	if c.OperatorSchemas != nil {
+		return c.usable(c.OperatorSchemas)
+	}
+	return c.usable(c.GetSchemas)
+}
+
+func (c *SearchPathCatalog) usable(list func() []string) []string {
+	if list == nil {
+		return nil
+	}
+	path := list()
+	if c.Usage == nil {
+		return path
+	}
+	out := make([]string, 0, len(path))
+	for _, s := range path {
+		if c.Usage(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// SchemaUsage returns the session's Usage.
+func (c *SearchPathCatalog) SchemaUsage() func(string) bool { return c.Usage }
+
+// IgnoreUsage lets lookups through c find everything until the returned
+// function is called.
+func (c *SearchPathCatalog) IgnoreUsage() func() {
+	was := c.Usage
+	if was == nil {
+		return func() {}
+	}
+	c.Usage = nil
+	return func() { c.Usage = was }
+}
+
+// LookupUserAggregateByName hides the aggregates of schemas that the user may
+// not use.
+func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
+	a, ok := c.Catalog.LookupUserAggregateByName(name)
+	if ok && c.Usage != nil {
+		if im, isMem := c.Catalog.(*InMemory); isMem && c.Hides(im.SchemaNameForOID(a.NamespaceOID), name) {
+			return nil, false
+		}
+	}
+	return a, ok
 }
 
 // CurrentTempOwner returns the querying session's temp-relation ownership token
@@ -26795,7 +26898,7 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 	}
 	found := ""
 	if ok {
-		if tbl.Temp {
+		if tbl.Temp && !slices.Contains(c.GetSchemas(), "pg_temp") {
 			return tbl, ok
 		}
 		found = tbl.Schema
@@ -26806,13 +26909,16 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 			found = "public"
 		}
 	}
-	for _, sc := range c.GetSchemas() {
-		if ok && sc == found {
+	for _, sc := range c.TablePath() {
+		if ok && (sc == found || tbl.Temp && sc == "pg_temp") {
 			return tbl, ok
 		}
 		if t, hit := c.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid...); hit {
 			return t, true
 		}
+	}
+	if ok && !c.Usable(found) {
+		return nil, false
 	}
 	return tbl, ok
 }
@@ -26823,7 +26929,19 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 // (index names aren't schema-search-path resolved the way unqualified table
 // names are; callers that need that already qualify the constraint name).
 func (c *SearchPathCatalog) LookupIndex(name parser.ObjectName, dbOid ...uint32) (*Index, bool) {
-	return c.Catalog.LookupIndex(name, c.effectiveDBOid(dbOid)...)
+	dbOid = c.effectiveDBOid(dbOid)
+	if name.Schema == "" && c.GetSchemas != nil {
+		schemas := c.TablePath()
+		if !slices.Contains(schemas, "pg_temp") {
+			schemas = append([]string{"pg_temp"}, schemas...)
+		}
+		for _, sc := range schemas {
+			if idx, ok := c.Catalog.LookupIndex(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid...); ok {
+				return idx, true
+			}
+		}
+	}
+	return c.Catalog.LookupIndex(name, dbOid...)
 }
 
 // IndexesOnTable overrides the embedded Catalog.IndexesOnTable to key the

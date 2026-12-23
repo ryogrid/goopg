@@ -66,14 +66,15 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 			} else if r.RowLock {
 				mode = lmgr.RowShareLock
 			}
-			if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(r.Table), mode); err != nil {
-				return nil, err
-			}
+			// A partition after its parents, as DROP TABLE locks them.
 			if r.Root != 0 && r.Table.PartitionParentOID != 0 && r.Table.PartitionParentOID != path {
 				path = r.Table.PartitionParentOID
 				if err := lockPartitionPath(ctx, r.Root, r.Table, mode); err != nil {
 					return nil, err
 				}
+			}
+			if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(r.Table), mode); err != nil {
+				return nil, err
 			}
 			if r.Modify != nil {
 				if err := lockTargetMembers(ctx, r.Modify); err != nil {
@@ -110,15 +111,19 @@ func lockPlan(ctx *Context, node optimizer.Node, rels []optimizer.PlanRelation, 
 	}
 }
 
-// lockPartitionPath locks the partitions between leaf and the partitioned table
-// root, and root.
+// lockPartitionPath locks the partitioned table root and the partitions between
+// it and leaf.
 func lockPartitionPath(ctx *Context, root uint32, leaf *catalog.Table, mode lmgr.Mode) error {
 	im, ok := underlyingInMemory(ctx.Catalog)
+	var path []*catalog.Table
 	for cur := leaf; ok && cur.OID != root && cur.PartitionParentOID != 0; {
 		if cur, ok = im.LookupTableByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(cur.DBOid)); ok {
-			if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(cur), mode); err != nil {
-				return err
-			}
+			path = append(path, cur)
+		}
+	}
+	for _, t := range slices.Backward(path) {
+		if err := ctx.acquireRelLockMaybeTransient(ctx.Catalog.RelFileNode(t), mode); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -145,6 +150,9 @@ type relDefinition struct {
 
 func (ctx *Context) relDefinition(t *catalog.Table) relDefinition {
 	d := relDefinition{rel: ctx.Catalog.RelFileNode(t), columns: slices.Clone(t.Columns)}
+	for i := range d.columns { // no matter to a plan, and NO INHERIT clears it
+		d.columns[i].Inherited = false
+	}
 	for _, idx := range ctx.Catalog.IndexesOnTable(t, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		d.indexes = append(d.indexes, ctx.Catalog.IndexRelFileNode(idx))
 	}
@@ -193,7 +201,18 @@ func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation)
 // one, and locks its relations. ctx must be the function call's own: a table
 // rewritten since the outer statement began needs a newer snapshot.
 func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
-	return planLocked(ctx, func() (optimizer.Node, error) { return optimizer.Plan(stmt, ctxPlanCatalog(ctx)) })
+	return planLocked(ctx, func() (optimizer.Node, error) { return planInStatement(ctx, stmt, ctxPlanCatalog(ctx)) })
+}
+
+// planInStatement plans a query of ctx's statement, with which it ends.
+func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
+	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.DefaultPlannerSettings().WithContext(ctx.Ctx))
+	if err != nil {
+		if canceled := checkInterrupts(ctx); canceled != nil {
+			return nil, canceled
+		}
+	}
+	return node, err
 }
 
 // planLocked makes a plan and locks its relations.

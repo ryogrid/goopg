@@ -53,14 +53,8 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 	}
 
 	// CLUSTER tablename — verify the table exists.
-	// Try schema-qualified first (e.g. "public.test1"), then bare name
-	// (e.g. "test1") for user tables created without an explicit schema.
 	if o.ctx != nil && o.ctx.Catalog != nil {
-		dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		tbl, ok := o.ctx.Catalog.LookupTable(*o.stmt.Target, dbOid)
-		if !ok && o.stmt.Target.Schema != "" {
-			tbl, ok = o.ctx.Catalog.LookupTable(parser.ObjectName{Name: o.stmt.Target.Name}, dbOid)
-		}
+		tbl, ok := lookupTableOnSearchPath(o.ctx, *o.stmt.Target, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if !ok {
 			return nil, &ExecError{
 				Code:    "42P01",

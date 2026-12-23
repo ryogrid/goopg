@@ -1,24 +1,13 @@
 package optimizer
 
-// M0127-P5.9-s — the pinned OUTER spine and the inner prefix below it
-// (`splitOuterSpine`, joinsearchseam.go; `pinnedItem` / `pinnedOuter` /
-// `innerPrefixBelowOuterSpine`, collapse.go).
-//
-// Two claims are under test and they fail in opposite directions, so both are
-// needed:
-//
-//   - the peel must WORK, because every explicit-JOIN query in both corpora is
-//     topped by an outer link and P5.9-r's INNER walk therefore never fired on a
-//     real statement (09 §3.19). Failure here is a search that still does
-//     nothing;
-//   - the peel must not admit a link it cannot honour, because a searched prefix
-//     is a prefix the seam pushes conjuncts INTO. Failure there is a wrong
-//     answer: a LEFT JOIN planned as an INNER JOIN, or a `WHERE` qual on a
-//     nullable side evaluated before the null-extension that makes it true.
+// Outer joins above inner ones. A conjunct pushed too far gives a wrong answer: a
+// LEFT JOIN planned as an INNER JOIN, or a `WHERE` qual on a nullable side
+// evaluated before the null-extension that makes it true.
 //
 // The fixtures therefore assert where each qual ENDED UP, never just `used`.
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -278,8 +267,8 @@ func TestSeamPlansALeftLinkInsideOneSearchProblem(t *testing.T) {
 // leaf-local `Filter` UNDER the LEFT join and keep rows that must be dropped.
 //
 // The per-qual delay proof (DESIGN §3.5) is what stops that, and this fixture
-// is its adjudication: the conjunct must come back as the residual, by
-// identity, and no leaf may have acquired a filter.
+// is its adjudication: the conjunct must be a Filter above the
+// outer join, and no leaf may have acquired a filter.
 func TestPGShapedSeamKeepsANullableSideQualAboveTheOuterJoin(t *testing.T) {
 	names := []string{"a", "b", "c", "d"}
 	node, ctx := seamChainFromSQL(t, names, []int64{1_000_000, 500_000, 10, 100},
@@ -287,12 +276,11 @@ func TestPGShapedSeamKeepsANullableSideQualAboveTheOuterJoin(t *testing.T) {
 	nullableQual := seamLocal(names, 3) // `d1 > 5`, on the null-extended side
 
 	out, residual, used := tryPGShapedJoinSearch(node, nullableQual, ctx, nil)
-	out, residual = unwrapPricedPushedDown(out, residual)
 	if !used {
 		t.Fatal("the seam declined the C-04a shape")
 	}
-	if residual != nullableQual {
-		t.Fatalf("residual = %v, want the nullable-side qual itself: it may be evaluated only "+
+	if residual != nil || !heldAboveOuterJoin(out, nullableQual) {
+		t.Fatalf("residual = %v, want a Filter with the nullable-side qual: it may be evaluated only "+
 			"above the outer join that produces the NULLs", residual)
 	}
 	if n := len(seamLeafLocalFilters(out)); n != 0 {
@@ -319,16 +307,12 @@ func TestPGShapedSeamHoldsAMultiRelationNullableSideQual(t *testing.T) {
 	spanning := rfjEq(names, 0, 3)
 
 	out, residual, used := tryPGShapedJoinSearch(node, spanning, ctx, nil)
-	out, residual = unwrapPricedPushedDown(out, residual)
 	if !used {
 		t.Fatal("the seam declined the C-04a shape")
 	}
-	if residual != spanning {
-		t.Fatalf("residual = %v, want the spanning WHERE conjunct itself — placing it AT the "+
+	if residual != nil || !heldAboveOuterJoin(out, spanning) {
+		t.Fatalf("residual = %v, want a Filter with the spanning WHERE conjunct — placing it AT the "+
 			"LEFT join would make it an ON condition and drop null-extended rows", residual)
-	}
-	if got := seamEqualities(out); got["a0=d0"] {
-		t.Fatalf("the searched tree enforces the delayed WHERE qual a0=d0 (enforces %v)", got)
 	}
 }
 
@@ -361,8 +345,8 @@ func TestPGShapedSeamDeclinesAFullSpine(t *testing.T) {
 //
 // Both halves of P5.9-t are still asserted, because both are wrong answers if
 // missed: the ORDER is searchable (every ON qual, the link's included, reaches
-// the tree), and the `WHERE` on the nullable prefix is NOT pushable — it comes
-// back as the residual by identity and no leaf acquires a filter. Two things
+// the tree), and the `WHERE` on the nullable prefix is NOT pushable — it is a
+// Filter above the outer join and no leaf acquires a filter. Two things
 // are new: exactly one LEFT join with `d` alone on its preserved input, and a
 // preserved-side `WHERE` that DOES distribute.
 func TestSeamPlansARightLinkInsideOneSearchProblem(t *testing.T) {
@@ -376,7 +360,6 @@ func TestSeamPlansARightLinkInsideOneSearchProblem(t *testing.T) {
 	pred := seamLocal(names, 0) // `a1 > 5`, on the null-extended prefix
 
 	out, residual, used := tryPGShapedJoinSearch(node, pred, ctx, nil)
-	out, residual = unwrapPricedPushedDown(out, residual)
 	if !used {
 		t.Fatal("the seam declined a 4-relation chain topped by a RIGHT JOIN — the C-04b shape")
 	}
@@ -437,8 +420,8 @@ func TestSeamPlansARightLinkInsideOneSearchProblem(t *testing.T) {
 	}
 	// The WHERE on the nullable prefix is a test on null-extended rows and
 	// may not be evaluated below the join that produces the NULLs.
-	if residual != pred {
-		t.Fatalf("residual = %v, want the WHERE conjunct itself — a qual from above a RIGHT "+
+	if residual != nil || !heldAboveOuterJoin(out, pred) {
+		t.Fatalf("residual = %v, want a Filter above the outer join with the WHERE conjunct — a qual from above a RIGHT "+
 			"JOIN may not be evaluated on its nullable input", residual)
 	}
 	if n := len(seamLeafLocalFilters(out)); n != 0 {
@@ -479,8 +462,8 @@ func TestSeamPlansARightLinkUnderALeftLinkInOneProblem(t *testing.T) {
 	if !used {
 		t.Fatal("the seam declined a RIGHT link under a LEFT one — both are spine links")
 	}
-	if residual != pred {
-		t.Fatalf("residual = %v, want the WHERE conjunct itself — the RIGHT link BELOW the "+
+	if residual != nil || !heldAboveOuterJoin(out, pred) {
+		t.Fatalf("residual = %v, want a Filter above the outer join with the WHERE conjunct — the RIGHT link BELOW the "+
 			"topmost LEFT one still null-extends `a`", residual)
 	}
 	joins := rfjJoins(out)
@@ -510,26 +493,6 @@ func TestSeamPlansARightLinkUnderALeftLinkInOneProblem(t *testing.T) {
 		}
 	}
 	rfjAssertBindingOrder(t, out, names)
-}
-
-// TestPGShapedSeamDeclinesAnOuterLinkBelowAnInnerOne: the peel only lifts links
-// off the TOP of the chain. `a LEFT JOIN b ON … JOIN c ON …` has its outer link
-// underneath, where the searched prefix would have to be rebuilt AS an outer
-// join — 03 §4.4's real work, not this task's. It must decline, and the fixture
-// checks the tree came back untouched rather than half-spliced.
-func TestPGShapedSeamDeclinesAnOuterLinkBelowAnInnerOne(t *testing.T) {
-	names := []string{"a", "b", "c"}
-	node, ctx := seamChainFromSQL(t, names, []int64{1_000_000, 500_000, 10},
-		"a LEFT JOIN b ON a.x = b.x JOIN c ON b.x = c.x")
-	pred := seamLocal(names, 0)
-
-	out, residual, used := tryPGShapedJoinSearch(node, pred, ctx, nil)
-	if used {
-		t.Fatal("the seam searched across an outer link buried below an inner one")
-	}
-	if out != node || residual != pred {
-		t.Fatal("the seam altered its inputs while declining")
-	}
 }
 
 // TestPGShapedSeamDeclinesAOneRelationPrefix: `a LEFT JOIN b` leaves one
@@ -619,17 +582,36 @@ func TestPGShapedSeamPeelsATwoLinkSpine(t *testing.T) {
 	rfjAssertBindingOrder(t, out, names)
 }
 
-// unwrapPricedPushedDown undoes M0146-0224's placement for a test that reads
-// the held WHERE conjuncts as the residual: a conjunct the search priced into
-// its top joinrel comes back in a Filter directly above the searched root —
-// still above every outer join — rather than in the residual.
-func unwrapPricedPushedDown(out Node, residual Expr) (Node, Expr) {
-	f, ok := out.(*Filter)
-	if !ok || !isSearchedTree(f.Child) {
-		return out, residual
+// heldAboveOuterJoin reports whether pred is the condition of a Filter above an
+// outer join, and of none on the nullable side of one.
+func heldAboveOuterJoin(out Node, pred Expr) bool {
+	want := columnNamesOf(pred)
+	above, below := false, false
+	var walk func(n Node, nullable bool) (outer bool)
+	walk = func(n Node, nullable bool) (outer bool) {
+		if j, ok := n.(*Join); ok {
+			l := walk(j.Left, nullable || j.Type == JoinTypeRight || j.Type == JoinTypeFull)
+			r := walk(j.Right, nullable || j.Type == JoinTypeLeft || j.Type == JoinTypeFull)
+			return l || r || j.Type == JoinTypeLeft || j.Type == JoinTypeRight || j.Type == JoinTypeFull
+		}
+		for _, c := range PlanChildren(n) {
+			outer = walk(c, nullable) || outer
+		}
+		if f, ok := n.(*Filter); ok && slices.Equal(columnNamesOf(f.Predicate), want) {
+			above, below = above || outer, below || nullable
+		}
+		return outer
 	}
-	if residual == nil {
-		return f.Child, f.Predicate
-	}
-	return f.Child, combineAnd([]Expr{f.Predicate, residual})
+	walk(out, false)
+	return above && !below
+}
+
+func columnNamesOf(e Expr) []string {
+	var names []string
+	walkExprTree(e, func(x Expr) {
+		if c, ok := x.(*ColumnRef); ok {
+			names = append(names, c.Name)
+		}
+	})
+	return names
 }

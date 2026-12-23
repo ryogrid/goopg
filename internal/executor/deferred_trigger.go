@@ -119,7 +119,7 @@ func fireDeferredTriggerEvents(ctx *Context, events []DeferredTriggerEvent) erro
 		return nil
 	}
 	for _, e := range events {
-		tbl, found := im.LookupTableByOID(e.TableOID)
+		tbl, found := im.LookupTableByOID(e.TableOID, ctxSeqDBOid(ctx))
 		if !found || tbl == nil {
 			continue
 		}
