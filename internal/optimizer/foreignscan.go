@@ -242,11 +242,11 @@ func (b *rangeBinding) storedColumn(i int) *catalog.Column {
 	return &b.table.Columns[i]
 }
 
-// foreignViewAsDerivedItem returns `it` as the subquery the rewriter makes of a
-// view reference, if the view only reads foreign tables and can be pulled up.
-// The statement's conditions then reach the remote query, and it fetches only
-// the columns that are used. Other views are planned on their own.
-func foreignViewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr, *catalog.Table, bool) {
+// viewAsDerivedItem returns `it` as the subquery the rewriter makes of a view
+// reference, if the view can be pulled up. The statement's conditions then reach
+// the scans, the partitions and the remote queries of its tables, and a foreign
+// scan fetches only the columns that are used.
+func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr, *catalog.Table, bool) {
 	rv := it.Base
 	if cat == nil || !pullupPlainRelation(parser.RangeVar{Name: rv.Name, Subquery: rv.Subquery, TableFunc: rv.TableFunc,
 		TableSample: rv.TableSample, Lateral: rv.Lateral, GroupedJoinUnaliased: rv.GroupedJoinUnaliased}) || len(it.Joins) > 0 {
@@ -261,19 +261,19 @@ func foreignViewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.F
 		len(rv.Columns) > len(view.Columns) {
 		return it, nil, false
 	}
-	foreign := func(b parser.RangeVar) bool {
+	known := func(b parser.RangeVar) bool {
 		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(b.Name)] != nil {
 			return false
 		}
 		t, ok := cat.LookupTable(parser.ObjectName{Schema: b.Schema, Name: b.Name})
-		return ok && t != nil && t.ForeignServerName != ""
+		return ok && t != nil && (!t.Virtual || t.View != nil) && t.UnreadableRule == ""
 	}
 	for _, f := range view.View.FromExprs {
-		if !foreign(f.Base) {
+		if !known(f.Base) {
 			return it, nil, false
 		}
 		for _, j := range f.Joins {
-			if !foreign(j.Right) {
+			if !known(j.Right) {
 				return it, nil, false
 			}
 		}

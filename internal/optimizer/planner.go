@@ -4576,6 +4576,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		if err != nil {
 			return nil, nil, false, err
 		}
+		if owner != nil && owner.view != nil && !(owner.view.SecurityInvokerSet && owner.view.SecurityInvoker) {
+			tagViewOwnerScans(itemNode, owner.view.Owner)
+		}
 		jtTab.appendTable(itemScope)
 		// M0146-0028: a pulled-up body's leaves are this scope's leaves but
 		// not nameable from it; record where each body's bindings land.
@@ -5367,9 +5370,8 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// Sort over an ordered view, aggregates.sql v_pagg_test). The view
 		// body used to be planned as a separate statement under a renaming
 		// Project. The derived-table path also applies the statement's own
-		// planner settings (M0148-0001i). Views are not pulled up into the
-		// parent's join search here (pull_up_subqueries) — the view-owner
-		// privilege tagging below works on the planned subtree.
+		// planner settings (M0148-0001i). Views that can be pulled up into the
+		// parent's join search do not get here (viewAsDerivedItem).
 		vrv := rv
 		vrv.Schema, vrv.Name = "", ""
 		vrv.Subquery = tbl.View

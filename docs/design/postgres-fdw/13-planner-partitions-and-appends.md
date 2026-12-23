@@ -320,8 +320,8 @@ Differences that remain, none in the rows:
 - With `on`, the partition constraint of a partition that is named directly is tested by pruning its root, not by proofs.
 - The executor finds the tables of a local UPDATE or DELETE itself, so its plan is not replaced by a Result, and the scan finds no row (until section 6).
 - A relation on the inner side of a semijoin or antijoin is scanned with its contradicting conditions: the join search takes only scans there.
-- A member is not excluded below FOR UPDATE of an inheritance tree, where the condition is evaluated above the append, nor below a view of such a tree,
-  into which goopg moves no condition (partitioned tables too).
+- A member is not excluded below FOR UPDATE of an inheritance tree, where the condition is evaluated above the append, nor below a view of such a tree
+  (partitioned tables too) that is not pulled up: goopg moves no condition into it. As built (P17-8), views that a subquery in their place would be pulled up for are (05 §3).
 - goopg does not derive `s = '2020-01-01'` for a timestamp from a date that it equals, so such a member is scanned. On the other hand it keeps
   every `a = constant` where PostgreSQL keeps one of a class, and so sometimes excludes more.
 - `provePartialIndexPredicate` and `predicateImpliedBy` stay for now. Their replacement would let partial indexes win in more plans; that is
