@@ -80,3 +80,50 @@ INSERT INTO p VALUES (1, 1), (11, 1), (21, 1), (31, 1)`)
 		t.Error("DROP INDEX reached the other database")
 	}
 }
+
+// TestPort_PartitionKeepsItsConstraintIndex: an index of the partitioned table
+// takes the primary key of a partition for it instead of a second index; for a
+// primary key, only a primary key will do. PostgreSQL gives the same.
+func TestPort_PartitionKeepsItsConstraintIndex(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	n := tapnode.NewGoopg(t, repoRoot(t), "partconstraint")
+	n.Start()
+	got := n.SafePSQL("postgres", `CREATE TABLE t (a int NOT NULL, b int) PARTITION BY RANGE (a); CREATE TABLE tp (a int PRIMARY KEY, b int, UNIQUE (b, a));
+ALTER TABLE t ATTACH PARTITION tp FOR VALUES FROM (1) TO (9);
+CREATE UNIQUE INDEX i1 ON t (a); CREATE UNIQUE INDEX i2 ON t (b, a); ALTER INDEX i1 ATTACH PARTITION tp_pkey; ALTER TABLE t ADD CONSTRAINT u UNIQUE (a);
+SELECT inhrelid::regclass, inhparent::regclass FROM pg_inherits WHERE inhparent IN ('i1'::regclass, 'i2'::regclass, 'u'::regclass) ORDER BY 2, 1`)
+	if want := "tp_pkey|i1\ntp_b_a_key|i2\ntp_a_key|u"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// TestPort_AddConstraintToPartitionedTable: the partitions get the index too.
+// They did not, so that no row was checked.
+func TestPort_AddConstraintToPartitionedTable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a server")
+	}
+	n := tapnode.NewGoopg(t, repoRoot(t), "partadd")
+	n.Start()
+	n.SafePSQL("postgres", `CREATE TABLE t (a int NOT NULL, b int) PARTITION BY RANGE (a); CREATE TABLE t1 PARTITION OF t FOR VALUES FROM (1) TO (10);
+CREATE TABLE t2 PARTITION OF t FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a); CREATE TABLE t21 PARTITION OF t2 FOR VALUES FROM (10) TO (20);
+ALTER TABLE t ADD CONSTRAINT u UNIQUE (a); ALTER TABLE t ADD PRIMARY KEY (a, b); INSERT INTO t VALUES (1, 1), (11, 1);
+CREATE TABLE o (a int) PARTITION BY RANGE (a); CREATE TABLE o1 PARTITION OF o FOR VALUES FROM (1) TO (10); ALTER TABLE ONLY o ADD UNIQUE (a)`)
+	for _, db := range []string{"new", "restarted"} {
+		if got := n.SafePSQL("postgres", "SELECT string_agg(indexrelid::regclass::text, ' ' ORDER BY indexrelid::regclass::text) FROM pg_index WHERE indrelid >= 16384 AND indisvalid"); got != "t1_a_key t1_pkey t21_a_key t21_pkey t2_a_key t2_pkey t_pkey u" {
+			t.Errorf("%s: valid indexes: %s", db, got)
+		}
+		for _, row := range []string{"(1, 2)", "(11, 2)"} {
+			if _, err := n.PSQL("postgres", "INSERT INTO t VALUES "+row); err == nil || !strings.Contains(err.Error(), "duplicate key value violates unique constraint") {
+				t.Errorf("%s: INSERT %s: %v", db, row, err)
+			}
+		}
+		n.Restart()
+	}
+	n.SafePSQL("postgres", "ALTER TABLE t DROP CONSTRAINT u; INSERT INTO t VALUES (1, 2)")
+	if _, err := n.PSQL("postgres", "CREATE TABLE q (b int NOT NULL) PARTITION BY RANGE (b); CREATE TABLE q1 (b int NOT NULL, k int PRIMARY KEY); ALTER TABLE q1 DROP COLUMN k; ALTER TABLE q1 ADD COLUMN c int; ALTER TABLE q ADD COLUMN c int NOT NULL; ALTER TABLE q1 ALTER c SET NOT NULL; ALTER TABLE q1 ADD PRIMARY KEY (c); ALTER TABLE q ATTACH PARTITION q1 FOR VALUES FROM (1) TO (5); ALTER TABLE q ADD PRIMARY KEY (b)"); err == nil || !strings.Contains(err.Error(), `multiple primary keys for table "q1" are not allowed`) {
+		t.Errorf("a partition with another primary key: %v", err)
+	}
+}

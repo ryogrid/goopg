@@ -65,8 +65,8 @@ func isConstraintIndex(idx *catalog.Index) bool { return idx.IsConstraint || idx
 // attachIndexMatches reports whether child can become the partition of parent
 // without being named (AttachPartitionEnsureIndexes).
 func attachIndexMatches(parent, child *catalog.Index) bool {
-	return child.PartitionParentOID == 0 && child.Primary == parent.Primary &&
-		(!isConstraintIndex(parent) || isConstraintIndex(child)) && sameIndexInfo(parent, child)
+	return child.PartitionParentOID == 0 && sameIndexInfo(parent, child) &&
+		(!isConstraintIndex(parent) || isConstraintIndex(child) && child.Primary == parent.Primary)
 }
 
 // ensurePartitionIndex gives the partition part an index that belongs to
@@ -80,10 +80,52 @@ func (o *ddlOp) ensurePartitionIndex(pos int, part *catalog.Table, parentIdx *ca
 	return o.clonePartitionIndex(pos, part, parentIdx)
 }
 
+// withPartitionIndexes runs add, which adds a constraint to tbl, and gives each
+// partition its part of the index. With ONLY the index stays invalid until
+// those of all partitions are attached (DefineIndex).
+func (o *ddlOp) withPartitionIndexes(tbl *catalog.Table, pos int, only bool, add func() error) error {
+	im, ok := underlyingInMemory(o.ctx.Catalog)
+	if !ok || tbl.PartitionMethod == "" {
+		return add()
+	}
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	had := map[uint32]bool{}
+	for _, idx := range im.IndexesOnTable(tbl, dbOid) {
+		had[idx.OID] = true
+	}
+	if err := add(); err != nil {
+		return err
+	}
+	parts := im.PartitionChildren(tbl.OID, dbOid)
+	for _, idx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(tbl, dbOid)) {
+		if had[idx.OID] || len(parts) == 0 {
+			continue
+		}
+		if only {
+			idx.Invalid = true
+			if catalogHeapSyncAvailable(o.ctx) {
+				if err := resyncIndexHeapRow(o.ctx, idx); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		for _, part := range parts {
+			if err := o.ensurePartitionIndex(pos, part, idx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // clonePartitionIndex is DefineIndex with generateClonedIndexStmt's statement:
 // a copy of parentIdx on part and, below it, on the partitions of part.
 func (o *ddlOp) clonePartitionIndex(pos int, part *catalog.Table, parentIdx *catalog.Index) error {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if parentIdx.Primary && slices.ContainsFunc(o.ctx.Catalog.IndexesOnTable(part, dbOid), func(i *catalog.Index) bool { return i.Primary }) {
+		return &ExecError{Code: "42P16", Pos: pos, Message: fmt.Sprintf("multiple primary keys for table \"%s\" are not allowed", part.Name)}
+	}
 	name := parser.ObjectName{Schema: part.Schema}
 	if isConstraintIndex(parentIdx) {
 		base := partitionCloneIndexName(part.Name, parentIdx)

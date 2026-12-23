@@ -117,8 +117,10 @@ numbers. Compare them for tables that lost a column.
 
 ## Partitions without an index
 
-An index of a partitioned table was forgotten at a restart. Partitions created
-after that have no index, so the primary key was not checked in them:
+An index of a partitioned table was forgotten at a restart, and partitions created
+after that have no index. `ALTER TABLE ... ADD PRIMARY KEY` or `ADD UNIQUE` on a
+partitioned table did not reach the partitions that existed. In both cases
+duplicates were accepted:
 
 ```
 WARN indexes of partitioned tables are invalid because an earlier version of the server did not create them on all partitions; look for duplicate keys and attach an index for each partition named indexes="public.ev_pkey (public.ev2)"

@@ -9702,7 +9702,7 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 // already a partition of another index; nil when there is none.
 func (o *ddlOp) matchingUnattachedIndex(childTbl *catalog.Table, parentIdx *catalog.Index) *catalog.Index {
 	for _, cand := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(childTbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-		if cand == nil || cand.OID == parentIdx.OID || cand.IsConstraint {
+		if cand == nil || cand.OID == parentIdx.OID {
 			continue
 		}
 		if attachIndexMatches(parentIdx, cand) {
@@ -10813,7 +10813,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					return err
 				}
 			}
-			if err := o.execAlterTableAddPrimaryKey(tbl, act, s.Only); err != nil {
+			if err := o.withPartitionIndexes(tbl, act.Pos(), s.Only, func() error { return o.execAlterTableAddPrimaryKey(tbl, act, s.Only) }); err != nil {
 				return err
 			}
 		case parser.AlterTableAddUnique:
@@ -10822,7 +10822,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					return err
 				}
 			}
-			if err := o.execAlterTableAddUnique(tbl, act); err != nil {
+			if err := o.withPartitionIndexes(tbl, act.Pos(), s.Only, func() error { return o.execAlterTableAddUnique(tbl, act) }); err != nil {
 				return err
 			}
 		case parser.AlterTableAddExclude:
