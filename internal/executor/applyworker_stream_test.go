@@ -752,3 +752,49 @@ func TestApplyWorkerParallelPrepareFailure(t *testing.T) {
 		t.Errorf("rows = %d, want 0", n)
 	}
 }
+
+// The publisher sends a relation's description once. If that was in a
+// transaction for a parallel worker, the leader needs it for the next one
+// (handle_streamed_transaction returns false for a RELATION message).
+func TestApplyWorkerParallelRelationReachesLeader(t *testing.T) {
+	_, pubCat, pubCleanup := newStorageFixture(t)
+	defer pubCleanup()
+	pubTbl, _ := pubCat.LookupTable(parser.ObjectName{Name: "items"})
+	rel := pubCat.RelFileNode(pubTbl)
+	insert := func(id int) xlog.Change {
+		return xlog.Change{Kind: xlog.ChangeInsert, Rel: rel, NewTuple: wrapAsHeapTuple(t, encodeBodyV0([]any{id, "x"}, []string{"int4", "text"}), 2)}
+	}
+	fw := &frameWriter{}
+	po := xlog.NewPgOutput(xlog.BuildCatalogSnapshot(pubCat.(*catalog.InMemory), nil), fw)
+	po.SetStreaming(true, true)
+	for _, s := range []func() error{
+		func() error { return po.StreamStart(600, true) },
+		func() error { return po.Change(insert(1)) },
+		func() error { return po.StreamStop() },
+		func() error { return po.StreamCommit(600, 0x200) },
+		func() error { return po.Begin(601, 0x300) },
+		func() error { return po.Change(insert(2)) },
+	} {
+		if err := s(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subCtx, subCat, subCleanup := newStorageFixture(t)
+	defer subCleanup()
+	w := NewApplyWorker(subCat, subCtx.Pool, subCtx.TxnMgr)
+	defer w.SafeRollback()
+	w.SetStreamingParallel(true)
+	inStream := false
+	for _, f := range fw.frames {
+		m, err := xlog.DecodeMessageInStream(f, inStream, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Kind == 'S' || m.Kind == 'E' {
+			inStream = m.Kind == 'S'
+		}
+		if _, err := w.ApplyMessage(m); err != nil {
+			t.Fatalf("%q: %v", m.Kind, err)
+		}
+	}
+}
