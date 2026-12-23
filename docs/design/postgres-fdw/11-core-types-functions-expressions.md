@@ -38,7 +38,7 @@ Everything here is core work without mention of foreign tables, except §13 (val
     INSERT INTO u VALUES (1, 'new') ON CONFLICT (k) DO NOTHING;   -- PostgreSQL: 55P03; goopg: INSERT 0 1
     -- after COMMIT or ROLLBACK of session 1 the primary key 1 is there twice
 
-75 of 75 runs, PostgreSQL 0 of 75: DO NOTHING and DO UPDATE; `lock_timeout`, `statement_timeout` and `pg_cancel_backend`; session 1 updating, deleting, changing the key or having
+(Fixed for ON CONFLICT with P15-0a.) 75 of 75 runs, PostgreSQL 0 of 75: DO NOTHING and DO UPDATE; `lock_timeout`, `statement_timeout` and `pg_cancel_backend`; session 1 updating, deleting, changing the key or having
 inserted it; commit or rollback; READ COMMITTED and REPEATABLE READ; partitioned table; second unique index. Without an interruption it does not occur (0 of 15).
 
 **Cause.** `probeArbiterWaiting` (`executor/operators_upsert.go:1021-1024`) answers a failed `WaitForXID` with "no conflict, no error". `applyInsert` leaves the arbiter index out of its
