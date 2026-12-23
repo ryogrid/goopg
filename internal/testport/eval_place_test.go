@@ -188,6 +188,11 @@ func TestPort_EvaluationPlace(t *testing.T) {
 		}
 	}
 
+	// A key that is not in the list passes through the nodes above the Sort.
+	if got := run("EXPLAIN (VERBOSE, COSTS OFF) SELECT vo(h) FROM d ORDER BY g, h LIMIT 2"); !strings.HasPrefix(got, "Limit   Output: (vo(h)), g, h ") {
+		t.Errorf("Output of the Limit: %s", got)
+	}
+
 	// The sort keeps values computed over rows that the scan uses again.
 	if got := run("INSERT INTO wide SELECT i, lpad(i::text, 6, '0') || repeat('x', 300) FROM generate_series(1, 2000) i"); got != "" {
 		t.Fatal(got)

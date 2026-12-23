@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -10381,6 +10382,19 @@ func placedOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bo
 		}
 		text, _ := sortKeyParts(over, []optimizer.SortKey{{Expr: e}}, reg, qualify)
 		out[i] = text[0]
+	}
+	// A key that the list does not have is in PostgreSQL's as well.
+	srt := top.Child
+	if d, ok := srt.(*optimizer.DistinctOn); ok {
+		srt = d.Child
+	}
+	if s, ok := srt.(*optimizer.Sort); ok {
+		for _, k := range s.Keys {
+			_, text := sortKeyParts(s.Child, []optimizer.SortKey{{Expr: k.Expr}}, reg, qualify)
+			if !slices.Contains(out, text[0]) {
+				out = append(out, text[0])
+			}
+		}
 	}
 	return out, true
 }
