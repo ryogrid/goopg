@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -4940,7 +4941,11 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 
 	// --- Pass 3: for each index row, resolve column names and register ---
 	emptied := map[*catalog.Table]bool{}
+	var misplaced []string
 	defer func() {
+		if len(misplaced) > 0 {
+			slog.Warn("indexes on serial columns may miss rows that an earlier version inserted after a restart; look for duplicate keys and run REINDEX", "indexes", strings.Join(misplaced, " "))
+		}
 		for tbl := range emptied {
 			for _, idx := range cat.IndexesOnTable(tbl, nsDBOid) {
 				idx.Invalid = true
@@ -5065,7 +5070,11 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				// buildUserPGIndexRow writes a nonzero indcollation for an
 				// expression key only for an explicit COLLATE.
 				collName = cat.ResolveIndexColumnCollationName(collOID)
-			} else if collOID != 0 && collOID != executor.IndexKeyColumnCollationOID(cat, tbl, col.Name) {
+			} else if own := executor.IndexKeyColumnCollationOID(cat, tbl, col.Name); collOID != 0 && own == 0 {
+				// Written by an earlier version for a serial column. It
+				// searched the index with a text comparison after a restart.
+				misplaced = append(misplaced, ir.name)
+			} else if collOID != own && collOID != 0 {
 				collName = cat.ResolveIndexColumnCollationName(collOID)
 			}
 			colCollations = append(colCollations, collName)
@@ -5124,6 +5133,7 @@ func loadUserIndexesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 		// (M0119-0004 index-reloptions follow-up, sibling of loadUserTablesFromHeap's
 		// catalog.ApplyTableReloptions call for tables/views).
 		if newIdx, ok := cat.LookupIndexByOID(ir.oid, nsDBOid); ok {
+			newIdx.OutdatedRow = slices.Contains(misplaced, ir.name)
 			// A REINDEX gave the index a file named other than its OID.
 			// M0095-0004n2b.
 			if ir.filenode != 0 && ir.filenode != ir.oid {

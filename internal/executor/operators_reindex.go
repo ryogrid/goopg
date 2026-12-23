@@ -392,10 +392,12 @@ func (o *reindexOp) setIndexRelfilenode(idx *catalog.Index, oldRel, newRel stora
 // full is ready and valid again, whatever a failed CREATE INDEX CONCURRENTLY
 // left it as (index_set_state_flags). M0148-0001c3a8a.
 func (o *reindexOp) markRebuiltIndexValid(idx *catalog.Index) error {
-	if !idx.Invalid && !idx.NotReady {
+	if !idx.Invalid && !idx.NotReady && !idx.OutdatedRow {
 		return nil
 	}
-	idx.Invalid, idx.NotReady = false, false
+	invalid, notReady, outdated := idx.Invalid, idx.NotReady, idx.OutdatedRow
+	recordCatalogUndo(o.ctx, func() { idx.Invalid, idx.NotReady, idx.OutdatedRow = invalid, notReady, outdated })
+	idx.Invalid, idx.NotReady, idx.OutdatedRow = false, false, false
 	if !catalogHeapSyncAvailable(o.ctx) {
 		return nil
 	}

@@ -2606,6 +2606,9 @@ type Index struct {
 	// NotReady is pg_index.indisready = false: a failed concurrent build
 	// never reached index_concurrently_build's ready flip.
 	NotReady bool
+	// OutdatedRow says that the start of the server found a pg_index row of an
+	// earlier version that REINDEX is to write anew.
+	OutdatedRow bool
 	// Fillfactor stores the index's `WITH (fillfactor=N)` storage parameter
 	// (btree/hash/gist accept it; range 10–100). Zero means unset — no
 	// reloptions are emitted, so a plain index dumps byte-identically. The

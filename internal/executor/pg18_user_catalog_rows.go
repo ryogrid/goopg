@@ -439,6 +439,12 @@ func IndexKeyColumnCollationOID(cat catalog.Catalog, tbl *catalog.Table, colName
 	if typOID == catalog.OIDBpChar && col.Type.Name == "char" && len(col.Type.Args) == 0 {
 		typOID = catalog.OIDChar
 	}
+	switch strings.ToLower(col.Type.Name) {
+	case "serial", "serial4", "bigserial", "serial8", "smallserial", "serial2":
+		// The live column keeps this spelling, which TypeNameToOID takes for
+		// text; read back as a collated int4 key, the index found nothing.
+		return 0
+	}
 	base := userTypeAttrsForOID(typOID).TypCollation
 	// A column of a domain takes the domain's typcollation (its COLLATE
 	// clause), as buildUserPGAttributeRow's attcollation does. M0110-0001e1.
