@@ -21,6 +21,8 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -41,12 +43,9 @@ const pgAttrdefRelOID = 2604 // pg_attrdef
 // decimals in nodeToString), so it stores byte-identically through NewStringDatum
 // and the reload's StringValue() decode — no codec change; the leading '{' is the
 // reload discriminator between the two forms.
-func canonicalAttrdefText(col catalog.Column) string {
+func canonicalAttrdefText(ctx *Context, tbl *catalog.Table, col catalog.Column) string {
 	if col.GeneratedExpr != "" {
-		// A generation expression reads other columns, which the canonical form
-		// below does not cover. The column keeps the text itself, so the text
-		// is what the reload needs. M0149-0100.
-		return col.GeneratedExpr
+		return storedGenerationText(ctx, tbl, col)
 	}
 	if col.DefaultExpr == nil {
 		return ""
@@ -61,6 +60,34 @@ func canonicalAttrdefText(col catalog.Column) string {
 		return nodes.Out(node)
 	}
 	return catalog.FormatExprForAttrdef(col.DefaultExpr)
+}
+
+// storedGenerationText is what adbin gets for a generated column: normally the
+// text itself. An expression that StoredGenerationExpr read from a node tree
+// becomes one again, since PostgreSQL may have to read the row later.
+func storedGenerationText(ctx *Context, tbl *catalog.Table, col catalog.Column) string {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return col.GeneratedExpr
+	}
+	e, err := parser.ParseExpr(col.GeneratedExpr)
+	if err != nil || catalog.FormatExprForAttrdef(e) != col.GeneratedExpr {
+		return col.GeneratedExpr
+	}
+	r, err := optimizer.ResolveExprOver(e, im, "", []*catalog.Table{tbl}, []string{""})
+	if err != nil {
+		return col.GeneratedExpr
+	}
+	typ := partitionExprType(im, tbl, e, r)
+	if typ.IsArray != col.Type.IsArray || catalog.TypeNameToOID(typ.Name) != catalog.TypeNameToOID(col.Type.Name) ||
+		nodes.ColumnTypmod(col.Type.Name, col.Type.Args) != -1 {
+		return col.GeneratedExpr // it needs a coercion
+	}
+	tree, ok := nodes.EncodeKeyExprs([]parser.Expr{e}, relationOfNodes(im, tbl), attributeNames(tbl))
+	if !ok {
+		return col.GeneratedExpr
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(tree, "("), ")")
 }
 
 // StoredGenerationExpr is the text of a generated column's adbin, which is a
