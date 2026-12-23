@@ -1253,13 +1253,9 @@ func bodyQualsAdmitSublinks(where Expr, onQuals []Expr, depth int, cat catalog.C
 // pre-lowered PARAM_EXEC slots whose Args are problem-space exprs
 // (pulledsublink.go). Admission is therefore per sublink, not per qual:
 //
-//   - a LOWERABLE sublink (scalar subquery, EXISTS, scalar-IN with a plan)
-//     must pass keptSubplanAdmissible — cloneable, no LATERAL inside, no
-//     volatile work inside, and every escaping ref landing on the body, a
-//     pulled ancestor, or the emitting scope;
-//   - an EXCLUDED eval-site kind (row-ctor IN, ARRAY subquery, multi-assign)
-//     cannot be re-based at all — it rides only while uncorrelated, exactly
-//     as before (the rebase's excluded check keeps refusing it otherwise).
+//   - a LOWERABLE sublink must pass keptSubplanAdmissible;
+//   - a multi-assignment cannot be re-based at all — it rides only while
+//     uncorrelated (the rebase's excluded check refuses it otherwise).
 func bodyQualsAdmitSublinkList(quals []Expr, depth int, cat catalog.Catalog) (string, bool) {
 	for _, q := range quals {
 		if !exprHasSublinkPlan(q) {
@@ -1274,7 +1270,7 @@ func bodyQualsAdmitSublinkList(quals []Expr, depth int, cat catalog.Catalog) (st
 				if handleFor(x) == nil {
 					return true // excluded kind — the rebase decides
 				}
-				if w, ok := keptSubplanAdmissible(x, depth, cat); !ok {
+				if w, ok := keptSubplanAdmissible(x, cat); !ok {
 					why = w
 					return false
 				}

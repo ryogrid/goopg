@@ -78,28 +78,17 @@ func findArraySubqueryIn(node Node) *ArraySubqueryExpr {
 }
 
 // countRefsInPlan counts OuterColumnRef / ExecParamRef nodes reachable
-// in a sublink's inner plan via the lowering traversal itself, so the
-// assertion sees exactly what the executor's modelled paths see.
+// in a sublink's inner plan, not in the plans of sublinks nested in it.
 func countRefsInPlan(t *testing.T, plan Node) (outer, execParam int) {
 	t.Helper()
-	ok := lowerTraverseNode(plan, func(e Expr) (Expr, bool, bool) {
+	walkPlanExprs(plan, func(e Expr) {
 		switch e.(type) {
 		case *OuterColumnRef:
 			outer++
-			return e, true, true
 		case *ExecParamRef:
 			execParam++
-			return e, true, true
-		case *SubqueryExpr, *ExistsExpr, *InExpr, *ArraySubqueryExpr, *MultiAssignSubqRow:
-			// Do not descend into nested sublink plans here; the
-			// per-sublink assertions handle each level explicitly.
-			return e, true, true
 		}
-		return e, false, true
 	})
-	if !ok {
-		t.Fatalf("lowering traversal bailed on the probe plan — fixture drifted outside the modelled node set")
-	}
 	return outer, execParam
 }
 
@@ -205,10 +194,9 @@ func TestLowerTwoLevelForwarding(t *testing.T) {
 	}
 }
 
-// TestLowerArraySubqueryUntouched: excluded eval sites keep the stack
-// path — their plans must still contain OuterColumnRef and gain no
-// params anywhere.
-func TestLowerArraySubqueryUntouched(t *testing.T) {
+// TestLowerArraySubquery: an ARRAY sublink gets its outer reference as Arg, like
+// the other kinds.
+func TestLowerArraySubquery(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	sql := "SELECT ARRAY(SELECT z FROM t2 WHERE t2.y = t1.x) FROM t1"
 	node, err := Plan(parseOne(t, sql), cat)
@@ -219,14 +207,9 @@ func TestLowerArraySubqueryUntouched(t *testing.T) {
 	if arr == nil {
 		t.Fatalf("ArraySubqueryExpr missing:\n%s", planString(node))
 	}
-	hasOuter := false
-	walkPlanExprs(arr.Plan, func(e Expr) {
-		if _, ok := e.(*OuterColumnRef); ok {
-			hasOuter = true
-		}
-	})
-	if !hasOuter {
-		t.Errorf("excluded ArraySubqueryExpr lost its OuterColumnRef — it must stay on the stack path")
+	outer, params := countRefsInPlan(t, arr.Plan)
+	if outer != 0 || params == 0 || len(arr.Args) != 1 || len(arr.ParParam) != 1 {
+		t.Errorf("%d outer references, %d parameters, ParParam %v, Args %v", outer, params, arr.ParParam, arr.Args)
 	}
 }
 

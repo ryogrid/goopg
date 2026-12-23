@@ -900,9 +900,12 @@ func emitSubPlanSubtrees(rows *[]Row, detailIndent string, opts parser.ExplainOp
 				// owner's slot merely because the statement-wide IDs happen to
 				// share a number.
 				var prevParamSources map[int]*optimizer.ColumnRef
+				var prevParamNames map[int]string
 				var prevParamOwner, prevParamScope optimizer.Node
 				if reg != nil {
 					prevParamSources = reg.execParamSources
+					prevParamNames = reg.execParamNames
+					reg.execParamNames = forwardedParamNames(sp.expr, reg)
 					reg.execParamSources = subPlanExecParamSources(sp.expr)
 					prevParamOwner = reg.execParamOwner
 					reg.execParamOwner = sp.paramOwner
@@ -930,6 +933,7 @@ func emitSubPlanSubtrees(rows *[]Row, detailIndent string, opts parser.ExplainOp
 				render(sp.plan, len(detailIndent)/2+1)
 				if reg != nil {
 					reg.execParamSources = prevParamSources
+					reg.execParamNames = prevParamNames
 					reg.execParamOwner = prevParamOwner
 					reg.execParamScope = prevParamScope
 				}
@@ -4814,8 +4818,11 @@ type subPlanReg struct {
 	// restored by emitSubPlanSubtrees), not statement-global: PG resolves
 	// PARAM_EXEC against the supplying ancestor SubPlan, and nested bodies
 	// must not see their parent's slot sources. Only direct ColumnRef Args
-	// enter the map; forwarded params and every doubtful shape retain `$N`.
+	// enter the map.
 	execParamSources map[int]*optimizer.ColumnRef
+	// execParamNames are the slots of that sublink that forward a parameter of
+	// the body around it, which have their name from there.
+	execParamNames map[int]string
 	// execParamOwner, when set, is where execParamSources resolve instead of
 	// the ancestor (subPlanEntry.paramOwner); body-scoped like the map.
 	execParamOwner optimizer.Node
@@ -4824,51 +4831,76 @@ type subPlanReg struct {
 	execParamScope optimizer.Node
 }
 
-// subPlanExecParamSources extracts the PARAM_EXEC sources supplied by one
-// lowerable sublink owner. Validation is atomic for the owner: a malformed
-// length, negative/duplicate slot, nil Arg, forwarded ExecParamRef, or any
-// non-ColumnRef expression rejects the whole map. That keeps EXPLAIN
-// fail-closed and avoids walking expression trees merely to decide whether
-// source expansion is safe.
+// subPlanExecParamSources gives the columns that fill the PARAM_EXEC slots of a
+// sublink. A malformed length, a negative or duplicate slot or a nil Arg rejects
+// the whole map; the slot of any other Arg is left out and prints as `$N`.
 func subPlanExecParamSources(e optimizer.Expr) map[int]*optimizer.ColumnRef {
-	var parParam []int
-	var args []optimizer.Expr
-	switch x := e.(type) {
-	case *optimizer.SubqueryExpr:
-		parParam, args = x.ParParam, x.Args
-	case *optimizer.ExistsExpr:
-		parParam, args = x.ParParam, x.Args
-	case *optimizer.InExpr:
-		if _, isRow := x.Operand.(*optimizer.RowExpr); isRow {
-			return nil
-		}
-		parParam, args = x.ParParam, x.Args
-	default:
-		return nil
-	}
+	parParam, args := sublinkParams(e)
 	if len(parParam) == 0 || len(parParam) != len(args) {
 		return nil
 	}
 
-	out := make(map[int]*optimizer.ColumnRef, len(parParam))
+	var out map[int]*optimizer.ColumnRef
+	seen := make(map[int]bool, len(parParam))
 	for i, id := range parParam {
-		if id < 0 {
+		if id < 0 || seen[id] {
 			return nil
 		}
-		if _, duplicate := out[id]; duplicate {
+		seen[id] = true
+		source, isCol := args[i].(*optimizer.ColumnRef)
+		if isCol && source == nil {
 			return nil
 		}
-		source, ok := args[i].(*optimizer.ColumnRef)
 		if oc, outer := args[i].(*optimizer.OuterColumnRef); outer && oc != nil && oc.Level == 1 {
 			// A parameterised nested loop's inner carries an outer-side
 			// Arg as its NestLoop param (M0146-0012a): the column is named
 			// the same way, and resolves in the loop (paramOwner).
-			source, ok = &optimizer.ColumnRef{Index: oc.Index, Name: oc.Name, Type: oc.Type, SourceTableIdx: oc.SourceTableIdx}, true
+			source = &optimizer.ColumnRef{Index: oc.Index, Name: oc.Name, Type: oc.Type, SourceTableIdx: oc.SourceTableIdx}
 		}
-		if !ok || source == nil {
-			return nil
+		if source == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[int]*optimizer.ColumnRef, len(parParam))
 		}
 		out[id] = source
+	}
+	return out
+}
+
+func sublinkParams(e optimizer.Expr) ([]int, []optimizer.Expr) {
+	switch x := e.(type) {
+	case *optimizer.SubqueryExpr:
+		return x.ParParam, x.Args
+	case *optimizer.ExistsExpr:
+		return x.ParParam, x.Args
+	case *optimizer.InExpr:
+		return x.ParParam, x.Args
+	case *optimizer.ArraySubqueryExpr:
+		return x.ParParam, x.Args
+	}
+	return nil, nil
+}
+
+// forwardedParamNames names the slots a sublink fills from parameters of the
+// sublink around it: a column of a query level further out. reg is still that of
+// the plan that evaluates e.
+func forwardedParamNames(e optimizer.Expr, reg *subPlanReg) map[int]string {
+	var out map[int]string
+	_, restore := reg.atOuterLevel(&optimizer.OuterColumnRef{Level: 2})
+	defer restore()
+	parParam, args := sublinkParams(e)
+	for i, a := range args {
+		p, ok := a.(*optimizer.ExecParamRef)
+		if !ok || i >= len(parParam) {
+			continue
+		}
+		if name := formatExecParamRef(p, reg); !strings.HasPrefix(name, "$") {
+			if out == nil {
+				out = map[int]string{}
+			}
+			out[parParam[i]] = name
+		}
 	}
 	return out
 }
@@ -5036,6 +5068,9 @@ func formatExecParamRef(x *optimizer.ExecParamRef, reg *subPlanReg) string {
 	fallback := fmt.Sprintf("$%d", x.ID)
 	if reg == nil || reg.rel == nil {
 		return fallback
+	}
+	if name := reg.execParamNames[x.ID]; name != "" {
+		return name
 	}
 	source := reg.execParamSources[x.ID]
 	if source == nil {

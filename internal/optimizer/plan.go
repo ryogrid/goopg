@@ -479,6 +479,9 @@ type ArraySubqueryExpr struct {
 	pos             int
 	Plan            Node
 	IsNonCorrelated bool
+	// ParParam/Args: see InExpr — PARAM_EXEC lowering (D4.1).
+	ParParam []int
+	Args     []Expr
 }
 
 // CollateExpr wraps an expression with an explicit collation name for

@@ -250,7 +250,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// OuterColumnRef — and BEFORE lowering, which is what would otherwise
 	// bind that correlation to a PARAM_EXEC slot.
 	node = rewriteExistsToAny(node)
-	node = lowerSubPlanParams(node)
+	node = lowerSubPlanParams(node, &mustPlanState(cat).params)
 	// B-01c APPLYING half, slice (b): narrow the upper sites whose stamped
 	// input target the key-preservation gate passes (upper_narrow_apply.go).
 	//
@@ -3716,7 +3716,9 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			lm := walk(v.Left)
 			rm := walk(v.Right)
 			if v.Lateral {
-				rebaseLateralRefs(v.Right, lm)
+				if right, ok := rebaseLateralRefs(v.Right, lm); ok {
+					v.Right = right
+				}
 			}
 			newLW := len(v.Left.Output())
 			if v.Type != JoinTypeSemi && v.Type != JoinTypeAnti {

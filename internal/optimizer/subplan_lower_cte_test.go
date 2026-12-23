@@ -5,7 +5,7 @@ import (
 )
 
 // M0122-0012 slice 91: the lowering walk treats a CTE scan as a leaf when the
-// CTE body is self-contained (selfContainedPlan), so a correlated sublink
+// CTE body is self-contained, so a correlated sublink
 // over a CTE scan — TPC-DS Q1/Q30/Q81's `ctr1.k = ctr2.k` filter — is lowered
 // to PARAM_EXEC slots and its result cache keys on the bound values instead
 // of the whole outer row. The body itself is never rewritten.
@@ -18,18 +18,11 @@ func findCTEScan(n Node) *CTEScan {
 	if c, ok := n.(*CTEScan); ok {
 		return c
 	}
-	for _, ch := range lowerNodeChildren(n) {
+	kids, _ := planChildNodes(n)
+	for _, ch := range kids {
 		if c := findCTEScan(ch); c != nil {
 			return c
 		}
-	}
-	switch x := n.(type) {
-	case *Filter:
-		return findCTEScan(x.Child)
-	case *Aggregate:
-		return findCTEScan(x.Child)
-	case *Project:
-		return findCTEScan(x.Child)
 	}
 	return nil
 }
@@ -97,28 +90,41 @@ func TestSublinkOverCorrelatedCTEStaysOnStack(t *testing.T) {
 	}
 }
 
-func TestSelfContainedPlan(t *testing.T) {
+// lowerSublink counts the frames that lateral joins inside the plan push: only a
+// reference past all of them becomes a parameter.
+func TestLowerSublinkFrames(t *testing.T) {
 	scan := func() Node { return &SeqScan{Table: nil} }
-	outer := func(level int) Expr { return &OuterColumnRef{Level: level, Index: 0, Name: "k"} }
+	outer := func(level int) Expr { return &OuterColumnRef{Level: level, Index: level, Name: "k"} }
 	filter := func(pred Expr, child Node) Node { return &Filter{Predicate: pred, Child: child} }
 	for name, c := range map[string]struct {
-		plan   Node
-		frames int
-		want   bool
+		plan Node
+		want int // parameters, -1: not lowered
 	}{
-		"no refs":                    {filter(&BinaryOp{Left: &ColumnRef{Index: 0}, Right: &IntegerConst{Value: 1}}, scan()), 0, true},
-		"outer ref past the body":    {filter(outer(1), scan()), 0, false},
-		"outer ref within frames":    {filter(outer(1), scan()), 1, true},
-		"lateral right, local param": {&Join{Lateral: true, Left: scan(), Right: filter(outer(1), scan())}, 0, true},
-		"lateral right, escaping":    {&Join{Lateral: true, Left: scan(), Right: filter(outer(2), scan())}, 0, false},
-		"plain join right ref":       {&Join{Left: scan(), Right: filter(outer(1), scan())}, 0, false},
-		"exec param":                 {filter(&ExecParamRef{ID: 0}, scan()), 0, false},
-		"nested sublink, local ref":  {filter(&SubqueryExpr{Plan: filter(outer(1), scan())}, scan()), 0, true},
-		"nested sublink, escaping":   {filter(&SubqueryExpr{Plan: filter(outer(2), scan())}, scan()), 0, false},
-		"unmodelled node":            {&WindowAgg{Child: scan()}, 0, false},
+		"no refs":                    {filter(&BinaryOp{Left: &ColumnRef{Index: 0}, Right: &IntegerConst{Value: 1}}, scan()), 0},
+		"outer ref":                  {filter(outer(1), scan()), 1},
+		"two levels":                 {filter(&BinaryOp{Left: outer(1), Right: outer(2)}, scan()), 2},
+		"lateral right, local param": {&Join{Lateral: true, Left: scan(), Right: filter(outer(1), scan())}, 0},
+		"lateral right, escaping":    {&Join{Lateral: true, Left: scan(), Right: filter(outer(2), scan())}, 1},
+		"plain join right ref":       {&Join{Left: scan(), Right: filter(outer(1), scan())}, 1},
+		"nested sublink, local ref":  {filter(&SubqueryExpr{Plan: filter(outer(1), scan())}, scan()), 0},
+		"nested sublink, escaping":   {filter(&SubqueryExpr{Plan: filter(outer(2), scan())}, scan()), 1},
+		"window":                     {&WindowAgg{Child: filter(outer(1), scan())}, 1},
+		"CTE":                        {&CTEScan{Child: filter(&SubqueryExpr{Plan: filter(outer(1), scan())}, scan())}, 0},
+		"CTE, escaping":              {&CTEScan{Child: filter(outer(1), scan())}, -1},
+		"CTE in a nested sublink":    {filter(&SubqueryExpr{Plan: &CTEScan{Child: filter(outer(1), scan())}}, scan()), -1},
 	} {
-		if got := selfContainedPlan(c.plan, c.frames); got != c.want {
-			t.Fatalf("%s: selfContainedPlan = %v, want %v", name, got, c.want)
+		sq := &SubqueryExpr{Plan: c.plan}
+		got := -1
+		if lowerSublink(handleFor(sq), &paramAlloc{}, hostRowArg(0)) {
+			got = len(sq.Args)
+			if planHasOuterRef(sq.Plan) {
+				t.Errorf("%s: the lowered plan still reads an outer row", name)
+			}
+		} else if sq.Plan != c.plan {
+			t.Errorf("%s: changed though not lowered", name)
+		}
+		if got != c.want {
+			t.Errorf("%s: %d parameters, want %d", name, got, c.want)
 		}
 	}
 }

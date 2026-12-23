@@ -111,7 +111,7 @@ func qualEvalOpsPriced(e Expr, priceSublinks bool) (startup, perTuple float64) {
 			}
 		case *ArraySubqueryExpr:
 			if priceSublinks {
-				s, p := subPlanCostOps(n.Plan, sublinkExpr, false)
+				s, p := subPlanCostOps(n.Plan, sublinkExpr, len(n.ParParam) > 0)
 				startup += s
 				perTuple += p
 			}
