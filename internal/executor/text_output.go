@@ -64,6 +64,9 @@ func castOutput(ctx *Context, x *optimizer.CastExpr) *textOutput {
 	if x.TargetType != "text" || x.Typmod != 0 || x.SourceType == "" || strings.HasSuffix(x.SourceType, "[]") {
 		return nil
 	}
+	if x.Operand != nil && optimizer.ExprType(x.Operand).IsArray { // SourceType is its element's
+		return nil
+	}
 	o := newTextOutput(ctx, catalog.Type{Name: x.SourceType})
 	switch o.f.kind {
 	case outputFloat, outputDate, outputTimestamp, outputTimestampTZ, outputTime, outputTimeTZ, outputInterval, outputBytea, outputMoney:

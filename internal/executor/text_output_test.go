@@ -71,6 +71,8 @@ func TestTextOutputFollowsSettings(t *testing.T) {
 				&optimizer.BinaryOp{Op: parser.OpConcat, Left: &optimizer.StringConst{Value: "x"}, Right: col, ResultType: "text"})
 		}
 	}
+	exprs = append(exprs, &optimizer.CastExpr{Operand: &optimizer.ColumnRef{Index: len(row), Type: catalog.Type{Name: "date", IsArray: true}}, TargetType: "text", SourceType: "date", Explicit: true})
+	row = append(row, NewStringDatum("{2020-07-04,NULL}"))
 	var slab exprTreeSlab
 	roots := make([]int32, len(exprs))
 	for i, e := range exprs {
@@ -98,7 +100,7 @@ func TestTextOutputFollowsSettings(t *testing.T) {
 		}
 		settings = map[string]string{"datestyle": "German", "extra_float_digits": "0", "intervalstyle": "iso_8601", "bytea_output": "escape", "timezone": "Asia/Tokyo"}
 	}
-	for _, s := range []string{"2020-07-03", "03.07.2020", "x03.07.2020", "03.07.2020 19:00:00 JST", "0.123456789012346x", "P1DT2H", "\\001\\002"} {
+	for _, s := range []string{"2020-07-03", "03.07.2020", "x03.07.2020", "03.07.2020 19:00:00 JST", "0.123456789012346x", "P1DT2H", "{2020-07-04,NULL}", "{04.07.2020,NULL}", "\\001\\002"} {
 		if !seen[s] {
 			t.Errorf("%q was never written", s)
 		}
