@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -50,36 +51,48 @@ func (l Liveness) didCommit(xid storage.TransactionID) bool {
 // at most one updater (plus any number of pure lockers).
 var ErrMultipleUpdaters = errors.New("multixact: new multixact has more than one updating member")
 
-// Store is the in-memory analog of PostgreSQL's MultiXact SLRU
-// (pg_multixact/offsets + pg_multixact/members): it hands out monotonically
-// increasing MultiXactIds and resolves each back to its immutable member set.
+// cacheSize bounds each of the store's two generations of multis in memory.
+const cacheSize = 4096
+
+// Store hands out MultiXactIds and gives the members of each. They are in
+// pg_multixact (slru.go) and, for speed, in memory; a store without files, for
+// tests, has them in memory only.
 //
-// MultiXactIds are immutable by construction — adding a member never mutates an
-// existing id, it creates a new one (Expand). This is load-bearing upstream: it
-// avoids a race against code waiting for one MultiXactId to finish
-// (MultiXactIdExpand header comment, multixact.c:471-474).
+// A MultiXactId never changes: one more member makes a new one (Expand). Else
+// whoever waits for one could miss the member (MultiXactIdExpand, multixact.c).
+// The same set gets the same id while it is in memory (mXactCacheGetBySet).
 //
-// Like upstream's per-backend cache (mXactCacheGetBySet), Store re-uses an
-// existing MultiXactId when an identical member *set* is requested again, which
-// keeps id consumption low when many tuples are locked by the same transactions.
-// Two faithful divergences from the SLRU: the dedup cache is global and
-// unbounded (upstream's is per-backend, LRU-capped at 256) — deterministic and
-// fine at spec/test scale; and ids are never truncated/vacuumed (the
-// MultiXactId wraparound machinery is a separate, deferred concern). Neither
-// affects member-set semantics.
-//
-// Store is safe for concurrent use: the hot path that will eventually wire it in
-// (stampLockInner) is concurrent.
+// Ids are not truncated yet.
 type Store struct {
-	// mu is an RWMutex because Members and Next are pure reads on a per-row
-	// path (every tuple whose xmax is a MultiXactId resolves its members),
-	// while creation is rare. review/260831 TA-8: they used to take the
-	// exclusive lock and serialise every backend's row-lock checks against
-	// each other.
-	mu    sync.RWMutex
-	next  MultiXactId
+	// mu is an RWMutex because Members is called for every row with a multi,
+	// while creation is rare (review/260831 TA-8).
+	mu         sync.RWMutex
+	next       MultiXactId
+	nextOffset uint32
+	files      *files
+	trimmed    bool
+	cur, old   generation
+}
+
+type generation struct {
 	byID  map[MultiXactId][]Member
 	bySet map[string]MultiXactId
+}
+
+func newGeneration() generation {
+	return generation{byID: make(map[MultiXactId][]Member), bySet: make(map[string]MultiXactId)}
+}
+
+// remember must be called with mu held.
+func (s *Store) remember(id MultiXactId, sorted []Member) {
+	if s.files != nil && len(s.cur.byID) >= cacheSize {
+		s.old, s.cur = s.cur, newGeneration()
+	}
+	s.cur.byID[id] = sorted
+	if len(sorted) == 0 {
+		return
+	}
+	s.cur.bySet[setKey(sorted)] = id
 }
 
 // NewStore returns an empty Store that hands out MultiXactIds starting at
@@ -95,9 +108,8 @@ func NewStoreAt(next MultiXactId) *Store {
 		next = FirstMultiXactId
 	}
 	return &Store{
-		next:  next,
-		byID:  make(map[MultiXactId][]Member),
-		bySet: make(map[string]MultiXactId),
+		next: next,
+		cur:  newGeneration(),
 	}
 }
 
@@ -109,21 +121,52 @@ func (s *Store) Next() MultiXactId {
 	return s.next
 }
 
-// Members returns a copy of the member set composing multi. ok is false when
-// multi is unknown to this store (InvalidMultiXactId, an id never handed out, or
-// — in a future truncating store — one already vacuumed away). The returned
-// slice is a copy: mutating it does not affect the store, and the stored set
-// stays immutable.
-func (s *Store) Members(multi MultiXactId) (members []Member, ok bool) {
+// Counters is what a checkpoint records (MultiXactGetCheckptMulti).
+func (s *Store) Counters() (next, nextOffset, oldest uint32) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	ms, found := s.byID[multi]
+	return uint32(s.next), s.nextOffset, uint32(FirstMultiXactId)
+}
+
+// Members returns a copy of the members of multi. ok is false if the store does
+// not know it: goopg did not write its multis to pg_multixact at first, so
+// directories exist with rows whose multi nobody knows any more.
+func (s *Store) Members(multi MultiXactId) (members []Member, ok bool) {
+	s.mu.RLock()
+	ms, found := s.cur.byID[multi]
 	if !found {
+		ms, found = s.old.byID[multi]
+	}
+	s.mu.RUnlock()
+	if !found {
+		ms = s.load(multi)
+	}
+	if len(ms) == 0 {
 		return nil, false
 	}
 	out := make([]Member, len(ms))
 	copy(out, ms)
 	return out, true
+}
+
+// load gets multi from the files, or nil. That there is none is remembered too,
+// or each row that has the multi would read the files.
+func (s *Store) load(multi MultiXactId) []Member {
+	if s.files == nil || multi == InvalidMultiXactId {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	members, err := s.files.lookup(multi)
+	if err != nil && !errors.Is(err, errUnknown) {
+		slog.Error("could not read pg_multixact", "multi", multi, "err", err)
+		return nil
+	}
+	members = sortedMembers(members)
+	if err == nil || int32(multi-s.next) < 0 {
+		s.remember(multi, members)
+	}
+	return members
 }
 
 // Create constructs a MultiXactId representing exactly two members. Mirrors
@@ -167,13 +210,27 @@ func (s *Store) CreateFromMembers(members []Member) (MultiXactId, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if existing, ok := s.bySet[key]; ok {
+	if existing, ok := s.cur.bySet[key]; ok {
 		return existing, nil
 	}
-	id := s.next
-	s.next++
-	s.byID[id] = sorted
-	s.bySet[key] = id
+	if existing, ok := s.old.bySet[key]; ok {
+		return existing, nil
+	}
+	id, end := s.next, max(s.nextOffset, 1)
+	if s.files != nil {
+		var err error
+		if !s.trimmed {
+			if err = s.files.trim(id); err != nil {
+				return InvalidMultiXactId, fmt.Errorf("could not write pg_multixact: %w", err)
+			}
+			s.trimmed = true
+		}
+		if end, err = s.files.record(id, end, sorted); err != nil {
+			return InvalidMultiXactId, fmt.Errorf("could not write MultiXactId %d to pg_multixact: %w", id, err)
+		}
+	}
+	s.next, s.nextOffset = nextMulti(id), end
+	s.remember(id, sorted)
 	return id, nil
 }
 

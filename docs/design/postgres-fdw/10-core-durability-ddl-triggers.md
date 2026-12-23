@@ -391,6 +391,25 @@ Found on the way: an index on a `serial` column was written with a collation in 
 **Risk.** Code that takes the table's OID for its file number: search `RelOid` in standby replay, logical decoding, statistics, autovacuum, `tableOfHeapRow`; a test runs regress with a table that was truncated once. Disk space doubles during a rewrite.
 **Tests.** For each statement: kill in the open transaction with and without a checkpoint, kill after the commit, ROLLBACK, ROLLBACK TO, two rewrites in one transaction, concurrent reader (waits, then right result for commit and rollback), older snapshot; each result by sequential and by index scan; no file left (`018_wal_optimize`); standby.
 
+## 18. MultiXactIds
+
+The members of a MultiXactId were in memory only. After a restart a row whose xmax
+was a multi with an updater was hidden for good, also if the update had been rolled
+back; the primary key accepted its key again, and VACUUM FULL threw it away. After a
+crash the ids were given out again, and old rows got the members of others.
+
+`multixact/slru.go` keeps pg_multixact/offsets and members in PostgreSQL's layout.
+It writes through: a multi is in the files before CreateFromMembers returns, so
+before a page can have it, and a killed server loses none. A checkpoint makes the
+files durable after it has written the heap pages. Members are written first and the
+end of the multi, which is the start of the next one, last: a multi whose end is set
+is complete, and the start goes on from pg_control's counters over the complete
+ones. Memory has up to 8192 multis.
+
+Open: WAL records (after a crash of the operating system the files can lack what
+heap pages have; a standby gets no multis), rows of older directories, freezing and
+truncation, and with them the limits for the wraparound.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upstream difference list (loopback and remote), "TODO" the entries in `TODO-PFDW.md`. Every task that touches planner or executor also runs tpch-spotcheck and the SF0.25 gate.

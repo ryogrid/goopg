@@ -37,12 +37,9 @@ type startupRecoveryDecision struct {
 	// prevState is the DBState pg_control carried on entry, kept for the
 	// log line and for the post-replay stamp's before/after reporting.
 	prevState uint32
-	// nextMulti is pg_control's checkPointCopy.nextMulti — the MultiXactId
-	// the previous run would have handed out next. 0 when there is no
-	// usable control file; multixact.NewStoreAt clamps anything below
-	// FirstMultiXactId, so 0 degrades to the pre-M0131-S20.4 behaviour of
-	// starting the allocator at FirstMultiXactId. M0131-S20.4.
-	nextMulti uint32
+	// nextMulti and nextMultiOffset are the checkpoint's; 0 when there is no
+	// usable control file.
+	nextMulti, nextMultiOffset uint32
 }
 
 // beginRecovery reads pg_control, decides whether this start is a crash
@@ -94,9 +91,10 @@ func beginRecovery(dataDir string, archiveRecovery bool) (startupRecoveryDecisio
 	}
 
 	d := startupRecoveryDecision{
-		redoLSN:   cd.CheckPointCopyRedo,
-		prevState: cd.State,
-		nextMulti: cd.CheckPointCopyNextMulti,
+		redoLSN:         cd.CheckPointCopyRedo,
+		prevState:       cd.State,
+		nextMulti:       cd.CheckPointCopyNextMulti,
+		nextMultiOffset: cd.CheckPointCopyNextMultiOffset,
 	}
 	onlineCheckpoint := cd.CheckPointCopyRedo < cd.CheckPoint
 	d.crashRecovery = cd.State != control.DBStateShutdowned || onlineCheckpoint
