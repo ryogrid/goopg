@@ -973,7 +973,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			}
 			row := slotRow(slot)
 			if len(row) > 0 {
-				out = row[0]
+				out = row[0].MaterializeArena()
 			}
 			// Several output parameters make the result a record of the final
 			// row's columns (M0146-0165).
@@ -1096,7 +1096,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 			if isLast && lastRow == nil {
 				// Copy row so it survives op.Close().
 				if raw := slotRow(slot); raw != nil {
-					lastRow = append(Row(nil), raw...)
+					lastRow = cloneRowOwned(raw)
 				}
 			}
 		}
@@ -1231,7 +1231,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				out = append(out, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
 				continue
 			}
-			coerced, err := coerceDatumToType(row[0], retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
+			coerced, err := coerceDatumToType(row[0].MaterializeArena(), retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 			if err != nil {
 				return nil, err
 			}
@@ -2288,7 +2288,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 			row := slot.Row()
 			if len(row) == 1 {
-				frame.returnNextRows = append(frame.returnNextRows, row[0])
+				frame.returnNextRows = append(frame.returnNextRows, row[0].MaterializeArena())
 			} else if len(row) > 1 {
 				frame.returnNextRows = append(frame.returnNextRows, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
 			}
@@ -2369,12 +2369,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		rowCount := 0
 		if slot != nil && perr == nil {
 			row := slot.Row()
-			intoRow = append(Row(nil), row...)
+			intoRow = cloneRowOwned(row)
 			if sc := slot.Schema(); len(sc) > 0 {
 				intoSchema = sc
 			}
 			if len(row) > 0 {
-				intoVal = row[0]
+				intoVal = intoRow[0]
 			}
 			rowCount = 1
 			// EXECUTE ... INTO STRICT requires exactly one row; pull a second to
@@ -2488,7 +2488,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if slot != nil && (nerr == nil || nerr == EOF) {
 			r0 := slotRow(slot)
 			if r0 != nil && nerr == nil {
-				firstRow = append(Row(nil), r0...)
+				firstRow = cloneRowOwned(r0)
 				if s := slot.Schema(); len(s) > 0 {
 					schema = s
 				}
@@ -2604,10 +2604,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			var fr forRow
 			if slot != nil && slot.Schema() != nil {
 				fr.schema = slot.Schema()
-				src := slotRow(slot)
-				cp := make(Row, len(src))
-				copy(cp, src)
-				fr.row = cp
+				fr.row = cloneRowOwned(slotRow(slot))
 			}
 			collected = append(collected, fr)
 		}
@@ -2940,7 +2937,7 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 	if len(row) == 0 {
 		return Datum{}, nil
 	}
-	return row[0], nil
+	return row[0].MaterializeArena(), nil
 }
 
 // evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A reg* value,
@@ -3032,7 +3029,7 @@ func evalScalarSubquery(sq *parser.SubqueryExpr, ctx *Context) (Datum, error) {
 	if len(row) == 0 {
 		return Datum{}, nil
 	}
-	result := row[0]
+	result := row[0].MaterializeArena()
 	// A scalar subquery may return at most one row.
 	if s2, e2 := op.Next(); e2 == nil && s2 != nil {
 		return Datum{}, &ExecError{Code: "21000", Pos: sq.Pos(), Message: "more than one row returned by a subquery used as an expression"}

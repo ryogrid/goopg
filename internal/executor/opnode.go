@@ -1003,7 +1003,7 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 			if err != nil {
 				return err
 			}
-			s.tieKeyVals[i] = v
+			s.tieKeyVals[i] = ownComputedValue(v)
 		}
 	}
 	return nil

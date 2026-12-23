@@ -449,7 +449,8 @@ func drainSetOpInput(op Operator, trims []bool, wantCounts bool) ([]Row, map[str
 		if slot == nil {
 			continue
 		}
-		owned := cloneRow(slot.Row())
+		// The caller closes op, which frees what a hash table holds.
+		owned := cloneRowOwned(slot.Row())
 		rows = append(rows, owned)
 		if !wantCounts {
 			continue
