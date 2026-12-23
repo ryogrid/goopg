@@ -137,7 +137,7 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 	if tbl.PartitionMethod != "" {
 		members = collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))
 	} else {
-		members = append([]*catalog.Table{tbl}, collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
+		members = append([]*catalog.Table{tbl}, im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
 		if len(members) == 1 {
 			return nil
 		}
@@ -385,14 +385,24 @@ func withPartitionTriggers(cat catalog.Catalog, tbl *catalog.Table) *catalog.Tab
 }
 
 // RetargetTableOid returns exprs with to as the tableoid of a row from
-// partition or child to of from.
+// partition or child to of from, the target of the statement. Other relations
+// of the statement keep theirs.
 func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 	out := make([]Expr, len(exprs))
 	for i, e := range exprs {
 		out[i] = e
+		reads := false
+		walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+			_, is := n.(*TableOidExpr)
+			reads = reads || is
+			return true
+		}})
+		if !reads {
+			continue
+		}
 		if c, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
-			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from {
-				return &TableOidExpr{pos: t.pos, TableOID: to}
+			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from && t.SourceTableIdx <= 1 {
+				return &TableOidExpr{pos: t.pos, TableOID: to, SourceTableIdx: t.SourceTableIdx}
 			}
 			return n
 		}}); ok {

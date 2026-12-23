@@ -397,7 +397,7 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 	for _, m := range members {
 		idx := fkColumnIndexes(m.cols, r.fk.Columns)
 		m.match = func(row Row) bool { return fkRowMatchesAt(idx, row, r.vals) }
-		err := scanMembers(ctx, m, nil, false, nil, func(ptr storage.ItemPointer, row, _ Row) (bool, error) {
+		err := scanMembers(ctx, m, nil, func(ptr storage.ItemPointer, row, _ Row) (bool, error) {
 			return change(m, ptr, row)
 		})
 		if err != nil {

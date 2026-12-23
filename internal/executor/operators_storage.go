@@ -4764,6 +4764,7 @@ func tryApplyHOTUpdateOut(
 // when HOT is ineligible or the page is full.
 type updateOp struct {
 	plan         *optimizer.Update
+	set, check   memberExprs     // SET and WITH CHECK OPTION
 	updCols      map[string]bool // updateColumns' cache
 	scan         *optimizer.SeqScan
 	pred         optimizer.Expr

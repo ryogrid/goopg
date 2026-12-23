@@ -1096,8 +1096,8 @@ func TestPlanDeleteUsing(t *testing.T) {
 		t.Fatal(err)
 	}
 	del := node.(*Delete)
-	if len(del.UsingTables) != 1 || del.UsingTables[0].Name != "pgbench_accounts" {
-		t.Fatalf("UsingTables=%+v", del.UsingTables)
+	if len(del.UsingScans) != 1 || del.UsingScans[0].(*SeqScan).Table.Name != "pgbench_accounts" {
+		t.Fatalf("UsingScans=%+v", del.UsingScans)
 	}
 	if del.UsingPred == nil {
 		t.Fatal("UsingPred should be populated when USING + WHERE are present")

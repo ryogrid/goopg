@@ -5822,6 +5822,26 @@ func AccessibleInheritanceChildren(children []*Table, sessionTempOwner string) [
 	return out
 }
 
+// AllInheritors returns the inheritance children of a table at all levels, level
+// by level and each once (find_all_inheritors, pg_inherits.c), without the
+// temporary tables of other sessions.
+func (c *InMemory) AllInheritors(parentOID, dbOid uint32, sessionTempOwner string) []*Table {
+	var out []*Table
+	seen := map[uint32]bool{parentOID: true}
+	queue := AccessibleInheritanceChildren(c.InheritanceChildren(parentOID, dbOid), sessionTempOwner)
+	for i := 0; i < len(queue); i++ {
+		child := queue[i]
+		if seen[child.OID] {
+			continue
+		}
+		seen[child.OID] = true
+		out = append(out, child)
+		next := AccessibleInheritanceChildren(c.InheritanceChildren(child.OID, NamespaceDBOid(child.DBOid)), sessionTempOwner)
+		queue = append(queue[:len(queue):len(queue)], next...)
+	}
+	return out
+}
+
 // tablesByChildOIDs resolves a child-OID list to *Table values in ONE pass over
 // the namespace, preserving the order of oids and dropping the ones that have
 // no table.

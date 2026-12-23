@@ -37,6 +37,7 @@ import (
 // ctid column: every one (`all`, a bare `ctid` was read) or those whose
 // reference name is in `quals`.
 type ctidNeed struct {
+	col   string // the system column
 	all   bool
 	quals map[string]bool
 }
@@ -61,7 +62,7 @@ func statementCtidNeed(s *parser.SelectStmt, pulled bool) *ctidNeed {
 	if !pulled && singleScanStatement(s) {
 		return nil
 	}
-	n := &ctidNeed{}
+	n := &ctidNeed{col: "ctid"}
 	collectCtidRefs(reflect.ValueOf(s), n, 0)
 	if !n.all && len(n.quals) == 0 {
 		return nil
@@ -69,7 +70,7 @@ func statementCtidNeed(s *parser.SelectStmt, pulled bool) *ctidNeed {
 	return n
 }
 
-// collectCtidRefs records every `ctid` reference reachable from v — the
+// collectCtidRefs records every reference to n.col reachable from v — the
 // statement's own clauses, its sublinks (a correlated `t.ctid` inside one
 // names this level's t) and its FROM subqueries. A subquery's own reference
 // over-states the need, which costs only a wrapped scan.
@@ -87,7 +88,7 @@ func collectCtidRefs(v reflect.Value, n *ctidNeed, depth int) {
 			return
 		}
 		if cr, ok := v.Interface().(*parser.ColumnRef); ok {
-			if strings.EqualFold(cr.Column, "ctid") {
+			if strings.EqualFold(cr.Column, n.col) {
 				if cr.Table == "" {
 					n.all = true
 				} else {
@@ -177,10 +178,10 @@ func wrapWithCtid(child Node, sourceIdx int16, pos int) Node {
 	return &Project{pos: pos, Child: child, Targets: targets, schema: out}
 }
 
-// bindingHasCtid reports a binding that names a relation, the only range
-// entry with a ctid.
-func bindingHasCtid(b rangeBinding) bool {
-	return b.table != nil && b.table.OID != 0 && b.table.View == nil && !b.cteRef
+// bindingIsRelation reports a binding that names a relation, the only range
+// entry with system columns. star is set for a view that is changed.
+func bindingIsRelation(b rangeBinding) bool {
+	return b.table != nil && b.table.OID != 0 && b.table.View == nil && !b.cteRef && b.star == nil
 }
 
 // resolveCtidForBinding is a `ctid` reference to binding b: its ctid column
@@ -201,10 +202,16 @@ func resolveCtidForBinding(b rangeBinding, level, pos int) Expr {
 // with this alias or name. Such a scan always returns it as a column, also when
 // it is the only relation: the wrapper has to know before it plans the scan.
 func (s *rtableScope) foreignCtidWants(alias, name string) bool {
+	return s.statementReads("ctid", alias, name)
+}
+
+// statementReads reports whether the statement reads the system column col of
+// the relation with this alias or name.
+func (s *rtableScope) statementReads(col, alias, name string) bool {
 	if s == nil || s.ctidStmt == nil {
 		return false
 	}
-	n := &ctidNeed{}
+	n := &ctidNeed{col: col}
 	collectCtidRefs(reflect.ValueOf(s.ctidStmt), n, 0)
 	if alias == "" {
 		alias = name

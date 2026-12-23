@@ -59,6 +59,13 @@ themselves. Section 6 replaces the scans. It is large, so the wrong results are 
 - **Volatile conditions.** `WHERE vf(a) = 5 AND a = 5` calls `vf` 3500 times, PostgreSQL once: cost order (`order_qual_clauses`) and pruning.
   Solved by sections 4 and 6.
 
+**As built (deviations).** The four loops are one now (`executor/dml_local.go`, see 10 §2), so the changes are there.
+- `optimizer.JoinQuals` divides the condition: conjuncts that read one relation are applied to its rows before the join, once for each row, then the equalities between
+  relations, then the rest. MERGE uses the same order for `ON`, without applying the source's own conditions first.
+- `tableoid` of the *target* in WHERE, SET, WITH CHECK OPTION and in the clauses of MERGE is that of the member too (`memberExprs`); it was the parent's. Inside a sublink it still is.
+- `ctid` of the joined relations had the same defect as their `tableoid`; both are columns of the item (`planJoinedItems`), also inside `FROM a JOIN b`.
+- The rule for system columns (`bindingIsRelation`, `scopeRelIsRelation`) holds for SELECT too: `tableoid` of a subquery, function, CTE, view or `excluded` is 42703, it was 0.
+
 ## 3. Typed partition bounds
 
 ### Cause
