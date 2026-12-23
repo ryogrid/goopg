@@ -74,7 +74,7 @@ type SpecialJoinInfo struct {
 // left/right are the joinlists for the two sides, and joinQual is the ON/USING
 // clause (nil for NATURAL and comma joins — never called for those).
 func makeSpecialJoinInfo(jointype parser.JoinType, left, right joinlist, joinQual parser.Expr) *SpecialJoinInfo {
-	return makeSpecialJoinInfoScoped(jointype, left, right, 0, joinQual, nil, 0, nil)
+	return makeSpecialJoinInfoScoped(jointype, left, right, 0, joinQual, nil, nil, 0, nil)
 }
 
 // C-01 P3-01: name → relid resolution for SpecialJoinInfo population.
@@ -181,8 +181,8 @@ func demotedAntiSJInfo(jt JoinType) *SpecialJoinInfo {
 	}
 }
 
-func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, innerRels RelSet, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
-	return makeSpecialJoinInfoForSets(jointype, joinlistRelSet(left), joinlistRelSet(right), innerRels, joinQual, sc, item, lower)
+func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, innerRels RelSet, joinQual parser.Expr, using *usingRelids, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
+	return makeSpecialJoinInfoForSets(jointype, joinlistRelSet(left), joinlistRelSet(right), innerRels, joinQual, using, sc, item, lower)
 }
 
 // makeSpecialJoinInfoForSets is makeSpecialJoinInfoScoped with the syntactic
@@ -191,7 +191,7 @@ func makeSpecialJoinInfoScoped(jointype parser.JoinType, left, right joinlist, i
 // at the whole problem's tail), so its caller computes the set itself.
 //
 // innerRels are the relations of the inner joins below (inner_join_rels).
-func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR, innerRels RelSet, joinQual parser.Expr, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
+func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR, innerRels RelSet, joinQual parser.Expr, using *usingRelids, sc *sjiScope, item int, lower []*SpecialJoinInfo) *SpecialJoinInfo {
 	sj := &SpecialJoinInfo{
 		SynLefthand:  synL,
 		SynRighthand: synR,
@@ -218,7 +218,7 @@ func makeSpecialJoinInfoForSets(jointype parser.JoinType, synL, synR, innerRels 
 	if sc == nil {
 		sj.MinLefthand = sj.SynLefthand
 		sj.MinRighthand = sj.SynRighthand
-	} else if clause, strict, ok := sjiClauseRelids(joinQual, sc, item); ok {
+	} else if clause, strict, ok := sjiClauseRelids(joinQual, using, sc, item); ok {
 		sj.LhsStrict = relsOverlap(strict, sj.SynLefthand)
 		minL := clause & sj.SynLefthand
 		// An inner join in the RHS must be done first: it can remove rows
@@ -387,6 +387,17 @@ func (sc *sjiScope) addLeaf(rv parser.RangeVar, cat catalog.Catalog, leafIdx int
 	}
 	if lf.table == nil {
 		lf.cols, lf.colsKnown = derivedLeafColumns(rv, cat)
+	}
+	if lf.table != nil && len(rv.Columns) > 0 {
+		// `t AS a (c1, c2)`: the remaining columns keep their names.
+		for i, c := range lf.table.Columns {
+			name := c.Name
+			if i < len(rv.Columns) {
+				name = rv.Columns[i]
+			}
+			lf.cols = append(lf.cols, strings.ToLower(name))
+		}
+		lf.colsKnown = true
 	}
 	if lf.table != nil {
 		key := lf.alias
@@ -558,7 +569,7 @@ func resolveSjiColumn(ref *parser.ColumnRef, sc *sjiScope, item int) (int, bool)
 // sjiLeafHasColumn reports whether the leaf exposes the column: through the
 // catalog for a table, through its certain output names otherwise.
 func sjiLeafHasColumn(sc *sjiScope, lf sjiLeaf, column string) bool {
-	if lf.table != nil {
+	if lf.table != nil && !lf.colsKnown {
 		_, ok := sc.cat.LookupColumn(lf.table, column)
 		return ok
 	}
@@ -716,7 +727,10 @@ func sjiQualRelids(e parser.Expr, sc *sjiScope, item int) (RelSet, bool) {
 // direction: LhsStrict false and the preserve-ordering arms firing are what
 // withhold reorderings, never what permit them. Unqualified refs owned by
 // exactly one scope table resolve through the catalog (unique ownership).
-func sjiClauseRelids(qual parser.Expr, sc *sjiScope, item int) (clause, strict RelSet, ok bool) {
+func sjiClauseRelids(qual parser.Expr, using *usingRelids, sc *sjiScope, item int) (clause, strict RelSet, ok bool) {
+	if using != nil {
+		return using.clause, using.strict, using.ok
+	}
 	clause, ok = sjiQualRelids(qual, sc, item)
 	if !ok {
 		return 0, 0, false
@@ -814,22 +828,4 @@ func (jl joinlist) collectSpecialJoinInfos(dst []*SpecialJoinInfo) []*SpecialJoi
 		}
 	}
 	return dst
-}
-
-// readsNullableSide reports whether the clauses of semi read the nullable side
-// of an outer join below it.
-func readsNullableSide(semi *SpecialJoinInfo, infos []*SpecialJoinInfo) bool {
-	for _, sj := range infos {
-		switch sj.Jointype {
-		case parser.JoinLeft:
-			if relsOverlap(sj.SynRighthand, semi.MinLefthand) {
-				return true
-			}
-		case parser.JoinFull:
-			if relsOverlap(sj.SynLefthand|sj.SynRighthand, semi.MinLefthand) {
-				return true
-			}
-		}
-	}
-	return false
 }

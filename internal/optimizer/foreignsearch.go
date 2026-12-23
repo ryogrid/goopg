@@ -140,7 +140,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 	}
 	for i := range s.relInfos {
 		rel := s.findRel(RelSet(1) << uint(i))
-		if rel == nil {
+		if rel == nil || rel.foreign != nil {
 			continue
 		}
 		scan, quals := foreignLeafOf(rel.baseLeaf)
@@ -164,7 +164,7 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog, queryPathkeys []PathKey
 // buildInitialRels gave every leaf.
 func (s *searchCtx) addForeignPaths(cat catalog.Catalog) error {
 	for i := range s.relInfos {
-		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil {
+		if rel := s.findRel(RelSet(1) << uint(i)); rel != nil && rel.foreign != nil && rel.foreign.Join == nil {
 			if err := rel.foreign.setForeignPathlist(); err != nil {
 				return noteFdwError(cat, err)
 			}

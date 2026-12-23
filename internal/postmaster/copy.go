@@ -239,8 +239,15 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		connDBName = connTx.DBName
 	}
 	planCat := sessionPlanCatalog(sess, s.cfg.Catalog, resolveConnDBOid(s.cfg.Catalog, connDBName))
+	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
+	streaming := false
+	defer func() {
+		if !streaming {
+			stmtCancel()
+		}
+	}()
 	lockEpoch := executor.ExclusiveLockEpoch()
-	node, err := optimizer.PlanWithSettings(stmts[0], planCat, sessionPlannerSettings(sess))
+	node, err := optimizer.PlanWithSettings(stmts[0], planCat, sessionPlannerSettings(sess).WithContext(stmtCtx))
 	// Such a COPY is planned below, once ectx exists.
 	needsSession := errors.Is(err, optimizer.ErrFdwSessionRequired)
 	if err != nil && !needsSession {
@@ -279,7 +286,6 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	} else {
 		sess.BeginImplicitTransaction(false)
 	}
-	streaming := false
 	stmtDone := func() {}
 	defer func() {
 		if !streaming {
@@ -294,7 +300,6 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	ectx := s.newExecContext()
 	defer ectx.CloseSubPlans()
 	own.ectx = ectx
-	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
 	ectx.Ctx = stmtCtx
 	stmtDone = func() {
 		stmtCancel()
@@ -416,7 +421,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		return nil, e.readyForQuery(w)
 	}
 	planNow := func() (optimizer.Node, error) {
-		return optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess))
+		return optimizer.PlanWithSettings(stmts[0], optimizer.WithFdwSession(planCat, ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
 	}
 	if needsSession {
 		node, err = planNow()

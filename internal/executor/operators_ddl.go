@@ -6783,7 +6783,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if s.WithNoData {
 		planCat = optimizer.WithSchemaOnly(planCat)
 	}
-	plan := func() (optimizer.Node, error) { return optimizer.Plan(s.SelectSource, planCat) }
+	plan := func() (optimizer.Node, error) { return planInStatement(o.ctx, s.SelectSource, planCat) }
 	var selectNode optimizer.Node
 	var err error
 	if s.WithNoData {
@@ -22405,7 +22405,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 		// evaluation errors (e.g. division by zero) — the query will never execute.
 		selectPlan, err = optimizer.PlanSchemaOnly(s.Query, o.planCatalog())
 	} else {
-		selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(s.Query, o.planCatalog()) })
+		selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return planInStatement(o.ctx, s.Query, o.planCatalog()) })
 	}
 	if err != nil {
 		return planErrorAsExec(err)
@@ -22556,7 +22556,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	var selectPlan optimizer.Node
 	if !s.WithNoData {
 		var err error
-		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return optimizer.Plan(tbl.View, planCat) }); err != nil {
+		if selectPlan, err = planLocked(o.ctx, func() (optimizer.Node, error) { return planInStatement(o.ctx, tbl.View, planCat) }); err != nil {
 			return planErrorAsExec(err)
 		}
 	}

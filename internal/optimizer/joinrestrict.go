@@ -25,6 +25,7 @@ package optimizer
 // search; only `=0` opts out. Validated in isolation by `joinrestrict_test.go`.
 
 import (
+	"slices"
 	"fmt"
 	"sort"
 
@@ -168,8 +169,16 @@ type restrictInfo struct {
 	// relation (M0146-0127, semiecderive.go).
 	onlyBesideRel RelSet
 
-	// pushedDown is RINFO_IS_PUSHED_DOWN for a WHERE conjunct delayed above
-	// the outer joins whose nullable sides it reads (M0146-0224): it is a
+	// delayed marks a condition written above an outer join whose nullable side
+	// it reads (delayedquals.go): relids has both sides of that join, reads
+	// only the relations whose columns the condition has. asFilter is the
+	// condition at an outer join, with pushedDown.
+	delayed  bool
+	reads    RelSet
+	asFilter *restrictInfo
+
+	// pushedDown is RINFO_IS_PUSHED_DOWN for a delayed condition at an outer
+	// join (M0146-0224): it is a
 	// restriction of the joinrel that completes them, applied AFTER the
 	// outer join's null-extension. It sizes that joinrel through pselec and
 	// is charged as qp_qual by every join method, but it is never a hash,
@@ -177,6 +186,31 @@ type restrictInfo struct {
 	// unique-inner or semi/anti factor tests (innerrel_is_unique,
 	// compute_semi_anti_join_factors skip it).
 	pushedDown bool
+}
+
+// connects are the relations that the clause relates to each other: the relations
+// in the required_relids, which have only the number of an outer join besides.
+func (ri *restrictInfo) connects() RelSet {
+	if ri.delayed {
+		return ri.reads
+	}
+	return ri.relids
+}
+
+// atOuterJoin replaces the delayed conditions by their asFilter.
+func atOuterJoin(clauses []*restrictInfo) []*restrictInfo {
+	for i, ri := range clauses {
+		if ri == nil || !ri.delayed {
+			continue
+		}
+		if ri.asFilter == nil {
+			f := *ri
+			f.pushedDown = true
+			ri.asFilter = &f
+		}
+		clauses[i] = ri.asFilter
+	}
+	return clauses
 }
 
 // joinQualsOnly drops the pushed-down restrictions from a joinrel's clause
@@ -458,7 +492,7 @@ func (l *restrictInfoList) hasRelevantJoinClauseRelids(a, b RelSet) bool {
 		return false
 	}
 	for _, ri := range l.all {
-		if relsOverlap(ri.relids, a) && relsOverlap(ri.relids, b) {
+		if rels := ri.connects(); relsOverlap(rels, a) && relsOverlap(rels, b) {
 			return true
 		}
 	}
@@ -478,7 +512,7 @@ func (l *restrictInfoList) hasNoJoinClauseAtAll(rel *RelOptInfo) bool {
 		return true
 	}
 	for _, ri := range l.all {
-		if relsOverlap(ri.relids, rel.Relids) {
+		if relsOverlap(ri.connects(), rel.Relids) {
 			return false
 		}
 	}
@@ -588,7 +622,7 @@ func (l *restrictInfoList) buildJoinRelRestrictList(outer, inner RelSet, sjinfo 
 		}
 		return dedupRestrictInfoPtrs(base)
 	}
-	return dedupRestrictInfoPtrs(l.clausesFor(outer, inner))
+	return atOuterJoin(slices.Clone(dedupRestrictInfoPtrs(l.clausesFor(outer, inner))))
 }
 
 // reduceEquivClassJoinClauses is `generate_join_implied_equalities_normal`
@@ -1041,7 +1075,7 @@ func (l *restrictInfoList) appendOJHeld(held []ojHeldQual, spans []leafSpan) {
 			continue
 		}
 		own, resolved := relidsOfExpr(h.clause, spans)
-		if !resolved || own == 0 || !relsSubset(own, scope) {
+		if !resolved || !relsSubset(own, scope) {
 			continue
 		}
 		l.all = append(l.all, &restrictInfo{clause: h.clause, relids: scope, ecID: noEquivClass, ojHeld: true})

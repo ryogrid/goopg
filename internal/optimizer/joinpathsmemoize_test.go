@@ -225,19 +225,6 @@ func TestGetMemoizePathGates(t *testing.T) {
 		}
 	})
 
-	t.Run("non-column cache key", func(t *testing.T) {
-		// `paraminfo_get_equal_hashops` (joinpath.c:438) refuses a key it
-		// cannot hash; goopg's cache keys on bare outer columns, so anything
-		// else is refused at the same place.
-		outer := newOuter(10000)
-		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)
-		ip := inner.CheapestParameterized[1]
-		ip.IndexClauses[0].key = &IntegerConst{}
-		if p := getMemoizePath(s, outer, outer.CheapestTotal, ip, cp); p != nil {
-			t.Fatal("a non-column cache key must be refused")
-		}
-	})
-
 	t.Run("eligible", func(t *testing.T) {
 		outer := newOuter(10000)
 		inner, _ := memoInnerRel(innerRelids, outerRelids, 1)

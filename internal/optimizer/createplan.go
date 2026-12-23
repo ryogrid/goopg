@@ -43,12 +43,44 @@ func createPlan(p *Path) Node {
 // root's.
 func createPlanNode(p *Path) (Node, outputLayout) {
 	n, lay := createPlanNodeUnpriced(p)
+	if quals := joinFilters(p); len(quals) > 0 {
+		stampPlanCost(n, p)
+		index := lay.bindingIndex()
+		for i, q := range quals {
+			quals[i] = translateToLayout("join filter", q, lay, index)
+		}
+		n = &Filter{pos: n.Pos(), Child: n, Predicate: combineAnd(quals)}
+	}
 	// take2 P0-02: stamp the winning path's cost onto the node it produced.
 	// This is the single funnel every search-produced node passes through, so
 	// a new path kind cannot forget to carry its cost forward — which is why
 	// the stamp lives here rather than in each arm.
 	stampPlanCost(n, p)
 	return n, lay
+}
+
+// joinFilters are the otherquals of a join: what is checked after rows have been
+// null-extended.
+func joinFilters(p *Path) []Expr {
+	if p == nil {
+		return nil
+	}
+	switch p.Kind {
+	case PathHashJoin, PathMergeJoin, PathNestLoop:
+	default:
+		return nil
+	}
+	var filters []*restrictInfo
+	for _, ri := range p.Residual {
+		if ri != nil && ri.pushedDown {
+			filters = append(filters, ri)
+		}
+	}
+	var out []Expr
+	for _, ri := range orderQualRestrictInfos(filters) {
+		out = append(out, ri.clause)
+	}
+	return out
 }
 
 func createPlanNodeUnpriced(p *Path) (Node, outputLayout) {

@@ -310,6 +310,7 @@ func pullUpSublinksIntoJointree(pred Expr, ctx *resolveContext, cat catalog.Cata
 	}
 	var pu *jtPullup
 	for _, c := range splitAnd(pred) {
+		checkInterrupts(ps.ctx)
 		// M0146-0028f: a conjunct of a pulled-up FROM subquery's WHERE binds
 		// its sublinks against the body's context, whose relations the
 		// statement's own lookup hides (pull_up_simple_subquery runs
@@ -1134,6 +1135,7 @@ func splicePulledLeaves(pu *jtPullup, nReal int, nprefix int, ctx *resolveContex
 	}
 	for i := range *onQuals {
 		(*onQuals)[i].belowNullable = shift((*onQuals)[i].belowNullable)
+		(*onQuals)[i].scope = shift((*onQuals)[i].scope)
 	}
 	return true
 }
@@ -1328,9 +1330,7 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		} else {
 			pu.outerQuals = append(pu.outerQuals, outerOnly...)
 		}
-		// An inner join in place of the semijoin could come before an outer join
-		// whose nullable side the clauses read; see joinIsLegal.
-		if !pb.lateral && !readsNullableSide(sj, ctx.joinInfoList) && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
+		if !pb.lateral && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
 			notePullupClassify("semijoin-reduced-to-inner")
 			pos += n
 			continue

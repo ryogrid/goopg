@@ -122,3 +122,38 @@ func TestPgRelationFilepathAndFilenode(t *testing.T) {
 		t.Errorf("pg_relation_filepath of a missing name: err = %v, want 42P01 relation does not exist", err)
 	}
 }
+
+// TestPgRelationSizeOutsideTheDefaultDatabase: the size functions looked for the
+// relation in the default database only, and gave NULL in another one. ANALYZE of
+// a foreign table asks its server for this.
+func TestPgRelationSizeOutsideTheDefaultDatabase(t *testing.T) {
+	dir := t.TempDir()
+	if err := initdb.Init(initdb.Options{DataDir: dir}); err != nil {
+		t.Fatalf("initdb.Init: %v", err)
+	}
+	s := startVMRestartServer(t, dir)
+	defer s.close(t)
+	admin := s.open(t, "postgres")
+	defer admin.Close()
+	if _, err := admin.Exec("CREATE DATABASE sizes"); err != nil {
+		t.Fatal(err)
+	}
+	db := s.open(t, "sizes")
+	defer db.Close()
+	for _, stmt := range []string{
+		"CREATE TABLE sz_t (a int PRIMARY KEY)",
+		"INSERT INTO sz_t SELECT generate_series(1, 100)",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	var heap, index, indexes, catalog int64
+	if err := db.QueryRow(`SELECT pg_relation_size('sz_t'::regclass), pg_relation_size('sz_t_pkey'::regclass),
+		pg_indexes_size('sz_t'::regclass), pg_relation_size('pg_class'::regclass)`).Scan(&heap, &index, &indexes, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	if heap != 8192 || index != 2*8192 || indexes < index || catalog <= 0 {
+		t.Errorf("sizes: table %d, index %d, indexes %d, pg_class %d", heap, index, indexes, catalog)
+	}
+}

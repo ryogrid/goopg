@@ -54,8 +54,9 @@ package optimizer
 //     not a formality.
 
 import (
+	"fmt"
 	"math"
-	"strconv"
+	"math/bits"
 
 	"github.com/goopg/goopg/internal/executor/hashsize"
 )
@@ -356,20 +357,16 @@ func memoizeCacheKeys(s *searchCtx, innerPath *Path, outerRelids RelSet) ([]Expr
 	}
 	keys := make([]Expr, 0, len(innerPath.IndexClauses))
 	for _, c := range innerPath.IndexClauses {
-		cr, ok := c.key.(*ColumnRef)
-		if !ok {
-			return nil, false
-		}
 		// The key must be supplied by the OUTER. `addNLIPaths` has already
 		// established that the inner's whole parameterisation is contained in
 		// the outer's relset, so this is a restatement — but it is the
 		// restatement that makes "the cache key is an outer column" a checked
 		// fact rather than an inherited assumption, and `memoizeKeyNDistinct`
 		// below reads statistics on the strength of it.
-		if _, _, resolved := s.resolveJoinVarColumn(cr, memoizeKeyRelids(c, outerRelids)); !resolved {
+		if s == nil || c.key == nil || memoizeKeyRelids(c, outerRelids) == 0 || exprCarriesSublink(c.key) {
 			return nil, false
 		}
-		keys = append(keys, cr)
+		keys = append(keys, c.key)
 	}
 	return keys, true
 }
@@ -430,30 +427,37 @@ func memoizeKeyRelids(c indexPathClause, outerRelids RelSet) RelSet {
 // key column fell back on a default, the whole estimate is a guess and
 // `costMemoizeRescan` replaces it with `calls`.
 func memoizeKeyNDistinct(s *searchCtx, innerPath *Path, outerRelids RelSet) (float64, bool) {
+	type owner struct {
+		rel int
+		src int16 // a relation inside a sub-problem
+	}
 	type relKeys struct {
 		tuples, rows float64
 		nds          []float64
 	}
 	anyDefault := false
 	numdistinct := 1.0
-	var order []int
-	byRel := map[int]*relKeys{}
+	var order []owner
+	byRel := map[owner]*relKeys{}
 	seen := map[string]bool{}
-	for _, c := range innerPath.IndexClauses {
-		relids := memoizeKeyRelids(c, outerRelids)
-		v := s.examineJoinVar(c.key, relids)
+	for _, c := range memoizeKeyColumns(s, innerPath, outerRelids) {
+		v := s.examineJoinVar(c.cr, c.relids)
 		colND, isDefault := getVariableNumDistinct(v)
 		if isDefault {
 			anyDefault = true
 		}
-		i, cr, ok := s.resolveJoinVarColumn(c.key, relids)
-		if !ok || cr == nil {
+		rel, _, ok := s.resolveJoinVarColumn(c.cr, c.relids)
+		if !ok && (v.tuples <= 0 || relLevel(c.relids) != 1) {
 			// No single base relation to group under: the key multiplies in
-			// alone, as before.
+			// alone.
 			numdistinct *= colND
 			continue
 		}
-		dup := strconv.Itoa(i) + "\x00" + cr.Name
+		i := owner{rel: rel, src: -1}
+		if !ok {
+			i = owner{rel: bits.TrailingZeros32(uint32(c.relids)), src: c.cr.SourceTableIdx}
+		}
+		dup := fmt.Sprint(i, c.cr.Name)
 		if seen[dup] {
 			continue
 		}
@@ -502,6 +506,28 @@ func memoizeKeyNDistinct(s *searchCtx, innerPath *Path, outerRelids RelSet) (flo
 	return numdistinct, anyDefault
 }
 
+// memoizeKeyColumn is a column in a cache key and its relation.
+type memoizeKeyColumn struct {
+	cr     *ColumnRef
+	relids RelSet
+}
+
+// memoizeKeyColumns are the columns of the cache keys: estimate_num_groups takes the
+// Vars of an expression that has no statistics (pull_var_clause).
+func memoizeKeyColumns(s *searchCtx, innerPath *Path, outerRelids RelSet) []memoizeKeyColumn {
+	var out []memoizeKeyColumn
+	for _, c := range innerPath.IndexClauses {
+		relids := memoizeKeyRelids(c, outerRelids)
+		walkExprRefs(c.key, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+			if cr, ok := n.(*ColumnRef); ok {
+				out = append(out, memoizeKeyColumn{cr, s.columnRelids(cr, relids)})
+			}
+			return true
+		}})
+	}
+	return out
+}
+
 // memoizeKeyWidths is PG's `get_expr_width` (costsize.c:6404) summed over
 // `mpath->param_exprs` (costsize.c:2574-2575) — M0139-0007c's port. Every key
 // `memoizeCacheKeys` admits is a bare `*ColumnRef` (the type assertion at its
@@ -517,6 +543,8 @@ func memoizeKeyWidths(s *searchCtx, innerPath *Path, outerRelids RelSet) float64
 	for _, c := range innerPath.IndexClauses {
 		cr, ok := c.key.(*ColumnRef)
 		if !ok {
+			// get_expr_width's last arm: the width of the type.
+			sum += float64(typeWidth(exprType(c.key)))
 			continue
 		}
 		if v := s.examineJoinVar(c.key, memoizeKeyRelids(c, outerRelids)); v.stats != nil && v.stats.AvgWidth > 0 {
