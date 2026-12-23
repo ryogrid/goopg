@@ -86,6 +86,8 @@ type plannedCTE struct {
 	// CTE — see inlinesEachReference. Computed when the entry is created,
 	// so a later sibling's body already inlines its references.
 	eachRef bool
+	// declLevel is the query level body's outer references are counted from.
+	declLevel int
 	// declSeq orders CTEs by WITH-list declaration (left to right, and an
 	// enclosing statement's list after any list declared inside a body it
 	// planned first). EXPLAIN reads it through CTEScan.DeclSeq to print the
@@ -312,12 +314,13 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 				cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
 			}
 			cur[strings.ToLower(cte.Name)] = &plannedCTE{
-				name:    cte.Name,
-				body:    body,
-				schema:  schema,
-				table:   &catalog.Table{Name: cte.Name, Columns: cols},
-				declSeq: nextCTEDeclSeq(),
-				declPos: cte.Pos(),
+				name:      cte.Name,
+				body:      body,
+				schema:    schema,
+				table:     &catalog.Table{Name: cte.Name, Columns: cols},
+				declSeq:   nextCTEDeclSeq(),
+				declLevel: queryLevel(st.parent),
+				declPos:   cte.Pos(),
 			}
 		}
 		return restore, nil, nil
@@ -353,13 +356,14 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 				cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
 			}
 			entry := &plannedCTE{
-				name:    cte.Name,
-				body:    body,
-				schema:  schema,
-				table:   &catalog.Table{Name: cte.Name, Columns: cols},
-				isDML:   true,
-				declSeq: nextCTEDeclSeq(),
-				declPos: cte.Pos(),
+				name:      cte.Name,
+				body:      body,
+				schema:    schema,
+				table:     &catalog.Table{Name: cte.Name, Columns: cols},
+				isDML:     true,
+				declSeq:   nextCTEDeclSeq(),
+				declLevel: queryLevel(st.parent),
+				declPos:   cte.Pos(),
 			}
 			cur[strings.ToLower(cte.Name)] = entry
 			dmlPlans = append(dmlPlans, dmlCTEPlan{name: cte.Name, plan: body, schema: schema})
@@ -416,12 +420,13 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 			cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
 		}
 		entry := &plannedCTE{
-			name:    cte.Name,
-			body:    body,
-			schema:  schema,
-			table:   &catalog.Table{Name: cte.Name, Columns: cols},
-			declSeq: nextCTEDeclSeq(),
-			declPos: cte.Pos(),
+			name:      cte.Name,
+			body:      body,
+			schema:    schema,
+			table:     &catalog.Table{Name: cte.Name, Columns: cols},
+			declSeq:   nextCTEDeclSeq(),
+			declLevel: queryLevel(st.parent),
+			declPos:   cte.Pos(),
 			// Plain non-recursive SELECT body: the only shape whose Child
 			// a single-reference qual may descend into. The WITH RECURSIVE
 			// branch above and the DML branch never set this, and neither
@@ -509,10 +514,11 @@ func planRecursiveCTE(cte *parser.CommonTableExpr, cat catalog.Catalog, ps Plann
 			cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
 		}
 		st.ctes[key] = &plannedCTE{
-			name:   cte.Name,
-			body:   body,
-			schema: schema,
-			table:  &catalog.Table{Name: cte.Name, Columns: cols},
+			declLevel: queryLevel(st.parent),
+			name:      cte.Name,
+			body:      body,
+			schema:    schema,
+			table:     &catalog.Table{Name: cte.Name, Columns: cols},
 		}
 		return body, nil
 	}
@@ -596,10 +602,11 @@ func planRecursiveCTE(cte *parser.CommonTableExpr, cat catalog.Catalog, ps Plann
 		wtCols[i] = catalog.Column{Name: c.Name, Type: c.Type}
 	}
 	st.ctes[key] = &plannedCTE{
-		name:   cte.Name,
-		body:   wts,
-		schema: anchorSchema,
-		table:  &catalog.Table{Name: cte.Name, Columns: wtCols},
+		declLevel: queryLevel(st.parent),
+		name:      cte.Name,
+		body:      wts,
+		schema:    anchorSchema,
+		table:     &catalog.Table{Name: cte.Name, Columns: wtCols},
 	}
 
 	// Validate the recursive member for structural constraints before planning.
@@ -831,4 +838,24 @@ func wrapDMLCTEPrefix(outerPlan Node, dmlPlans []dmlCTEPlan) Node {
 		plans[i] = d.plan
 	}
 	return &CTEDMLPrefix{Names: names, DMls: plans, Body: outerPlan}
+}
+
+// queryLevel counts the levels a query with the outer scope parent is nested in.
+func queryLevel(parent *resolveContext) int {
+	n := 0
+	for ; parent != nil; parent = parent.parent {
+		n++
+	}
+	return n
+}
+
+// bodyAtLevel is the CTE's plan for a reference at a query level further in
+// than the WITH: PostgreSQL finds it with ctelevelsup and runs it at its own
+// level, here the reference runs it, so its outer references count from there.
+func (ce *plannedCTE) bodyAtLevel(level int) Node {
+	body := ce.body
+	for ; level > ce.declLevel; level-- {
+		body = moveBelowParamLoop("CTE", body)
+	}
+	return body
 }

@@ -108,9 +108,11 @@ the outer references become `ExecParamRef`s **before the body is planned**, so t
 (pulled-up subqueries, `sublinkArgsNameBaseRelations`) go once Args are resolved through `ctx.pulledDerived` like any other column.
 What still looks for `OuterColumnRef` after planning, `unnestSubqueriesInPlan` and the EXISTS→ANY conversion, must come first (2.8).
 
-**Done in part**, so that no sublink reads another column (the rest of P16-4 stays as described): `lowerOuterJoinSublinks` gives the sublinks in ON conditions of outer joins their Args; where it cannot (a pulled-up subquery, `ARRAY(SELECT)`, a row compared with a sublink, a reference to a
-query further out) the search declines and the written tree is used. Any other condition whose sublink still reads the row (`sublinkReadsRow`) is no clause of a searched join and is evaluated above the tree. `planFromItem` took
-`r2.b = ANY (ARRAY(SELECT ... r1.b))` for a condition on `r2` alone and moved it into the scan. What P16-4 gains: such conditions at their join (inner joins, and statements the search declines now), and scans that evaluate them.
+**Done**, with one deviation: the body is still planned with `OuterColumnRef`s. Replacing them earlier needs the pull-up decision before the body is planned, which the legacy conversion (P16-8) does not allow. Instead one function, `lowerSublink`, makes the references of a finished
+sublink its Args, for every kind (scalar, EXISTS, IN also of rows, `ARRAY(SELECT)`) and every node in the body (set operations, windows, lateral joins); §2.0 has its own correction. `lowerClauseSublinks` calls it in the search for each condition of WHERE and of inner and outer ON clauses
+before the conditions are placed, also with pulled-up subqueries and references to a query further out. Such a condition is then evaluated at its join, or in the scan if it reads one relation. Two kinds wait: a WHERE condition that
+`unnestSubqueriesInPlan` still makes a join of, and one on a single relation that is placed already as it is. If a sublink cannot be lowered (it reads a correlated CTE of an outer query, or a row of UPDATE's SET list), WHERE is evaluated above the tree and an ON clause of an outer join makes the search decline.
+Found on the way: a correlated CTE read from a nested sublink took its outer columns from the wrong level (`plannedCTE.declLevel`).
 
 Trial: counting the references at the delay tests corrected the WHERE cases. Declining the search when the ON of an outer join has such a sublink corrected the first
 query. Counting them *without* lowering makes things worse (11 and 14 `out of range` errors per run), so the two belong into one commit.
@@ -149,6 +151,11 @@ A clause without columns is placed by `distribute_qual_to_rels` in this order; o
 3. in the top join domain (no outer join above it that could add rows): all relations of the domain, a gate at the top of the plan.
 4. otherwise, below the nullable side of an outer join: its syntactic level, a gate there. This is the query of row 4.
 
+**Rows 2 to 4 done (P16-5).** `pu.outerQuals` go through the delay test and are held above the outer join like a WHERE condition. `pulledSemiJoinInfo` adds the lower outer joins to `MinLefthand`. PostgreSQL may still make the right side unique, or
+reduce the semijoin to an inner join, and join it first; its condition is then a filter at the outer join (`RINFO_IS_PUSHED_DOWN`). The search has no filter at a join below the top, so it does neither when the condition reads a nullable side
+(`readsNullableSide`): right rows, sometimes a worse plan. An inner ON condition without columns below a nullable side makes the search decline, and the written tree keeps it at its join; it is a `Join Filter` there and not yet PostgreSQL's gate.
+`foreignClausePlaces` and `semiAcrossOuterJoin` are gone: held conditions get their relids for every statement (`placeHeldClauses`), and a condition on the nullable side is no longer checked a second time at the outer join (`nullableSideFilters` deleted).
+
 The last three rows of the table also explain wrong rows with `EXISTS` conditions that read only outer columns. Trial: declining the search in these cases corrects all repros. Declining
 is a possible first commit; it costs plans, so it is only a step.
 
@@ -159,7 +166,9 @@ runs before. The nonnullable relations of pulled conditions must be added there;
 
 `t3 r1 JOIN t3 r2 ON r1.a=r2.a FULL JOIN t4 r3 ON r1.e=r3.a`: 5 rows, not 7. `remove_self_joins.go:255-294` puts the derived `a IS NOT NULL` into WHERE, above the FULL
 join. PostgreSQL's `remove_self_join_rel` (analyzejoins.c) adds it to the kept relation. Change: put it into the ON condition of the join that is removed, or of the next link of the same
-inner group; if only an outer link remains, do not remove the join until §3 allows a condition at a base relation. Not tried.
+inner group; if only an outer link remains, do not remove the join until §3 allows a condition at a base relation.
+
+**Done**, for RIGHT joins too; a condition on the removed relation (`r1.e=2`) had the same defect. Below LEFT joins only, WHERE stays the place.
 
 ### 2.6 RIGHT JOIN first in a chain
 
@@ -244,7 +253,7 @@ Change:
 - `parser.JoinTree`: `FromItem` is a `RangeVar` or a `*JoinExpr{Left, Right FromItem, Type, On, Using, Natural, Alias, UsingAlias}`. `FromExprs` becomes `[]FromItem`. An
   accessor `chain()` gives Base and Joins for left-deep trees, so consumers can move one by one. About 100 places read `.Joins`; the main ones are `reduce_outer_joins.go`, `remove_self_joins.go`, `subquerypushqual_ast.go`, `derivedpullup.go`.
 - `planFromItem` (`planner.go:4935`) recurses for the right side with the same `resolveContext`. An unaliased join adds no level and no binding of its own. The bindings of both sides are
-  visible with their names; USING adds the merged names (`COALESCE` for FULL). An aliased join hides the names inside.
+  visible with their names; USING adds the merged names (`COALESCE` for FULL: done for the chain in `optimizer/joinusing.go`; before, the left column was overwritten). An aliased join hides the names inside.
 - `extractSearchLeaves` walks both sides. `outerChainLink` already has `preserved` and `nullable` as sets, so nested links need no new data.
 - `reduce_outer_joins`: port of `reduce_outer_joins_pass1/2` (prepjointree.c) over the tree. This gives FULL to LEFT to INNER at every depth.
 - `rewriteScanInputsWithSingleTablePredicates`: the search chooses index paths; delete the pass, or run it only where no search ran, by relation and not by name.
@@ -282,11 +291,17 @@ Cause: whether an aggregate belongs to an outer query is decided on the syntax: 
 PostgreSQL: `check_agglevels_and_constraints` and `check_agg_arguments` (parse_agg.c:307, :645): the level is the smallest of the Vars and aggregates in the arguments and FILTER, or 0
 without any; direct arguments are only checked. The outer level then computes the aggregate, and the subquery reads it like an outer column (`Aggref` in `SS_replace_correlation_vars`).
 
-Change: a pass `assignAggLevels` in the resolver, before a level is planned: for each aggregate resolve its columns and set `FuncCall.AggLevelsUp`. A level collects its aggregates from itself and from all subqueries below
-with a matching level; they get a slot of its `Aggregate`. In the subquery the call becomes an `OuterColumnRef` to that slot, and the subquery keeps its FROM, WHERE and row count. The syntactic tests are deleted.
-Errors with it, all 42803: nested calls "aggregate function calls cannot be nested"; "outer-level aggregate cannot contain a lower-level variable in its direct arguments"; and per clause of the
-*owning* level ("aggregate functions are not allowed in WHERE", ...). GROUPING follows the same rule. A sublink in FILTER (925) then works like any expression.
-Risk: views and the EXPLAIN names of such columns. Size M. Entries: 914, 925 (`agglevel`).
+Done (P16-9), in `optimizer/agglevel.go`:
+
+- `aggLevel` is `check_agg_arguments`. The columns are resolved by name: first in the FROM lists of the SELECTs between, taken from the syntax tree (`analyzer.OuterScope.Enter`), then in the contexts of the levels that are planned already.
+- `checkAggLevels` runs once for a statement, after the analyzer, and reports the errors, all 42803 (a nested CTE 0A000): nested calls; "outer-level aggregate cannot contain a lower-level variable in its direct arguments"; and per clause of the
+  *owning* level ("aggregate functions are not allowed in WHERE", ...). GROUPING follows the same rule ("grouping operations").
+- `ownAggCalls` collects the calls of a level from itself and from all subqueries below; they get a slot of its `Aggregate`. In the subquery `resolveOuterAgg` makes the call an `OuterColumnRef` to that slot, and the subquery keeps its FROM, WHERE and
+  row count. The syntactic tests are deleted.
+- A column of a grouped level that a sublink of its target list, HAVING or ORDER BY reads becomes the grouped column (`groupedOuterRef`), or "subquery uses ungrouped column "a.y" from outer query".
+
+Deviation: the level is not stored in `parser.FuncCall`. The syntax tree is shared by the sessions of a prepared statement and by views; the level is computed again where it is needed, which costs a walk of the target list.
+A sublink in FILTER (925) works like any expression, and EXPLAIN shows it below the aggregate. Entries 914 and 925 have the plan of PostgreSQL; the names in Output still differ.
 
 ## 6. UPDATE and DELETE
 
@@ -391,8 +406,8 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 | place | becomes |
 |---|---|
 | `keepWrittenSides`, gate in `reduce_outer_joins.go:219` | general (2.6), then removed by §3 |
-| `foreignClausePlaces`, gate `hasForeign` in `relfromjoinlist.go:694` | general: relids of an ON clause of an outer join (2.4). Lifted in the trial without a new difference |
-| `semiAcrossOuterJoin`, `joinsearchlevel.go:251, 264` | `MinLefthand` (2.4) |
+| `foreignClausePlaces` | done: `placeHeldClauses`, for every statement (2.4) |
+| `semiAcrossOuterJoin` | done: `MinLefthand` and `readsNullableSide` (2.4) |
 | `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7) |
 | `targetJoinsSafe` | removed (§6) |
 | `planForeignChange` beside `planUpdate` | one path (§6) |

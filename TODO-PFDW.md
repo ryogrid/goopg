@@ -176,9 +176,12 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions
 - [ ] P14-6 ACL maps keyed by database and OID; `...AllDBs` lookups removed (§6)
 - [ ] P14-8 Remaining lost objects: rules, comments, default and parameter ACLs, languages; sequence value after a clean stop; CREATE ROLE undone (§4, §8)
-- [~] P16-4 (sublinks in ON of outer joins) Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
-- [ ] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
-- [ ] P16-9 Aggregate levels (§5)
+- [x] P16-4 (sublinks in ON of outer joins) Sublinks get their arguments before quals are placed, and correlation is replaced in the body before the body is planned, as `SS_replace_correlation_vars` does (2.1)
+- [x] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
+- [x] P16-9 Aggregate levels (§5)
+- [x] P16-4a Found with it: merged column of FULL JOIN USING, aliases of CTE references, `LIKE ANY/ALL (SELECT …)`, one list of volatile builtins, no system columns on system views
+- [ ] P16-19 Small wrong results: `int = ANY (SELECT text)` false instead of 42883, negative LIMIT from an outer row ignored, `name`/`text LIKE char(n)`, DISTINCT ON with expressions, `whole_row IN (SELECT whole_row …)`; missing errors: FOR UPDATE on a nullable side, ambiguous ORDER BY names; wrong errors: `ARRAY(SELECT …) = ARRAY[…]`, `VALUES … ORDER BY column1+1`, DISTINCT ON of a sublink
+- [ ] P16-20 `pg_temp` functions survive a restart; `row_to_json` and `information_schema.tables` are missing; `pg_get_viewdef` prints raw text for some views
 - [x] P15-1a Move `rexpr` to `internal/rexpr`
 - [ ] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
 - [ ] P15-2 Static function resolution: a) names in the grammar, b) resolver, comparison run, c) switch, OID in the executor, `search_path` of atomic bodies

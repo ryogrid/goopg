@@ -382,34 +382,36 @@ func conjunctLocalEligibility(e Expr, admitOuterRefs bool) bool {
 				// `ps_suppkey NOT IN (SELECT s_suppkey …)` is a partsupp
 				// base restriction there. An uncorrelated sublink's only
 				// same-scope columns are its testexpr's, which
-				// localizeExprToLeaf rebases; a correlated one's inner plan
-				// addresses this scope's columns and would need
-				// remapOuterRefsInSubplan, so it keeps the historical
-				// decline (ledgered). A literal IN list (no Plan) is an
+				// localizeExprToLeaf rebases; a lowered one has its Args
+				// too. The inner plan of any other addresses this scope's
+				// columns, so it declines. A literal IN list (no Plan) is an
 				// ordinary same-scope expression.
-				if x.Plan != nil && !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
+				if x.Plan != nil && !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
 					eligible = false
 					return false
 				}
 				return true
 			case *SubqueryExpr:
 				// Same rule as *InExpr; an unplanned node has no proof.
-				if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
+				if !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
 					eligible = false
 					return false
 				}
 				return true
 			case *ExistsExpr:
-				if !sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam) {
+				if !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
 					eligible = false
 					return false
 				}
 				return true
-			case *ArraySubqueryExpr, *MultiAssignSubqRow, *MultiAssignSubqElem:
-				// They carry the same execution-time dependency and were
-				// admitted by accident before design 01 §3.1.3's rule was
-				// completed; no restriction PG distributes takes these forms
-				// in goopg's corpus, so they stay declined.
+			case *ArraySubqueryExpr:
+				if !sublinkReadsNoRow(x.Plan, x.Args, x.ParParam) {
+					eligible = false
+					return false
+				}
+				return true
+			case *MultiAssignSubqRow, *MultiAssignSubqElem:
+				// An UPDATE's SET list only.
 				eligible = false
 				return false
 			}
@@ -438,9 +440,12 @@ func conjunctLocalEligibility(e Expr, admitOuterRefs bool) bool {
 // ALL_SUBLINKs, and a sublink under NOT / OR / any other operator is not a
 // top-level conjunct: PG leaves all of those as SubPlans in a distributed
 // restriction, which is what the Visit arm admits.
+//
+// One with Args was lowered because neither of them takes it
+// (lowerClauseSublinks).
 func anySublinkPullupCandidate(e Expr) bool {
 	in, ok := e.(*InExpr)
-	return ok && in.Plan != nil && !in.Negated && !in.AllOp
+	return ok && in.Plan != nil && !in.Negated && !in.AllOp && len(in.Args) == 0
 }
 
 // sublinkIsUncorrelated reports whether a sublink is a planned SubPlan that
@@ -452,6 +457,13 @@ func anySublinkPullupCandidate(e Expr) bool {
 // OuterColumnRef escaping the plan (planHasOuterRef, binder-aware).
 func sublinkIsUncorrelated(plan Node, args []Expr, parParam []int) bool {
 	return plan != nil && len(args) == 0 && len(parParam) == 0 && !planHasOuterRef(plan)
+}
+
+// sublinkReadsNoRow reports whether a sublink's plan reads outer rows only
+// through its Args, if at all. The Args are expressions of this scope, which
+// place and move with the clause.
+func sublinkReadsNoRow(plan Node, args []Expr, parParam []int) bool {
+	return plan != nil && len(args) == len(parParam) && !planHasOuterRef(plan)
 }
 
 // localizeExprToLeaf rewrites every ColumnRef.Index in

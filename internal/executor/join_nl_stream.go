@@ -564,13 +564,7 @@ func (m *nlJoinStream) stepSweep() (Row, bool, error) {
 		m.rw = len(inner)
 	}
 	m.ensurePads()
-	merged := concatRows(m.nullLeft, inner)
-	// M0097-0060: FULL JOIN USING coalescing. For an unmatched inner tuple the
-	// outer side is all NULL, so each USING column value is copied from the
-	// right position to the left one, making `SELECT *` see
-	// COALESCE(left.col, right.col) = right.col.
-	m.o.coalesceUsingRow(merged)
-	return merged, true, nil
+	return concatRows(m.nullLeft, inner), true, nil
 }
 
 // drainInner reads the inner side to completion. Only the sweep needs this:

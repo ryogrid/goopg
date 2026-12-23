@@ -135,7 +135,8 @@ func TestPartSchemeStampedOnAppendrel(t *testing.T) {
 			found = so.partScheme
 			return
 		}
-		for _, c := range lowerNodeChildren(n) {
+		kids, _ := planChildNodes(n)
+		for _, c := range kids {
 			walk(c)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -64,20 +65,6 @@ type subPlanHandle struct {
 	forExists bool // apply the lockRowsOp maxDrain=1 EXISTS optimisation
 }
 
-// volatileBuiltins are the builtin function names whose result can
-// change between two calls WITHIN one statement — PG's provolatile 'v'.
-// STABLE builtins (now, current_timestamp, statement_timestamp,
-// transaction_timestamp, current_date/time) are deliberately absent:
-// they are fixed for the statement, so serving them from a
-// per-statement cache is exactly PG's contract for STABLE.
-var volatileBuiltins = map[string]bool{
-	"random": true, "setseed": true,
-	"nextval": true, "currval": true, "lastval": true, "setval": true,
-	"clock_timestamp": true, "timeofday": true,
-	"gen_random_uuid": true, "gen_random_bytes": true, "uuid_generate_v4": true,
-	"pg_sleep": true, "txid_current": true, "pg_notify": true,
-}
-
 // subPlanExprVolatile reports whether expression e (recursively,
 // including nested sublinks' inner plans) contains a call that must
 // re-execute per outer row.
@@ -100,7 +87,7 @@ func subPlanExprVolatile(e optimizer.Expr, ctx *Context) bool {
 		switch x := sub.(type) {
 		case *optimizer.FuncCall:
 			name := strings.ToLower(x.Name)
-			if volatileBuiltins[name] {
+			if catalog.FuncNameIsVolatile(name) {
 				vol = true
 				return
 			}

@@ -779,41 +779,16 @@ func TestBuildJoinRelRestrictListInnerJoin(t *testing.T) {
 	}
 }
 
-func TestBuildJoinRelRestrictListLeftJoinNullableFilters(t *testing.T) {
-	sj := mkSJ(parser.JoinLeft, 0b001, 0b010)
-	nullableClause := &restrictInfo{relids: 0b010} // B only — nullable RHS filter
-	joinClause := &restrictInfo{relids: 0b011}     // A and B — join clause
-	l := &restrictInfoList{all: []*restrictInfo{joinClause, nullableClause}}
-	got := l.buildJoinRelRestrictList(0b001, 0b010, sj)
-	if len(got) != 2 {
-		t.Fatalf("buildJoinRelRestrictList(LEFT) = %d clauses, want 2", len(got))
-	}
-	foundJoin, foundFilter := false, false
-	for _, ri := range got {
-		if ri == joinClause {
-			foundJoin = true
+// A clause on one side only was checked when that side was made; once more
+// at the outer join it would remove the rows that the join adds.
+func TestBuildJoinRelRestrictListOuterJoinOneSide(t *testing.T) {
+	joinClause := &restrictInfo{relids: 0b0101}
+	l := &restrictInfoList{all: []*restrictInfo{joinClause, {relids: 0b0011}, {relids: 0b1100}}}
+	for _, jt := range []parser.JoinType{parser.JoinLeft, parser.JoinFull} {
+		got := l.buildJoinRelRestrictList(0b0011, 0b1100, mkSJ(jt, 0b0011, 0b1100))
+		if len(got) != 1 || got[0] != joinClause {
+			t.Errorf("%v: %d clauses, want the join clause", jt, len(got))
 		}
-		if ri == nullableClause {
-			foundFilter = true
-		}
-	}
-	if !foundJoin {
-		t.Error("join clause missing from result")
-	}
-	if !foundFilter {
-		t.Error("nullable-side filter clause missing from result")
-	}
-}
-
-func TestBuildJoinRelRestrictListFullJoinBothSides(t *testing.T) {
-	sj := mkSJ(parser.JoinFull, 0b001, 0b010)
-	filterA := &restrictInfo{relids: 0b001} // A only — nullable LHS
-	filterB := &restrictInfo{relids: 0b010} // B only — nullable RHS
-	joinAB := &restrictInfo{relids: 0b011}  // A and B — join clause
-	l := &restrictInfoList{all: []*restrictInfo{joinAB, filterA, filterB}}
-	got := l.buildJoinRelRestrictList(0b001, 0b010, sj)
-	if len(got) != 3 {
-		t.Errorf("buildJoinRelRestrictList(FULL) = %d clauses, want 3", len(got))
 	}
 }
 
@@ -834,34 +809,6 @@ func TestBuildJoinRelRestrictListPreservedSideNotFilter(t *testing.T) {
 	got := l.buildJoinRelRestrictList(0b001, 0b010, sj)
 	if len(got) != 0 {
 		t.Errorf("buildJoinRelRestrictList preserved-side = %d clauses, want 0", len(got))
-	}
-}
-
-// ── isOuterJoinFilterClause ──
-
-func TestIsOuterJoinFilterClauseLeftJoin(t *testing.T) {
-	sj := mkSJ(parser.JoinLeft, 0b001, 0b010)
-	if !isOuterJoinFilterClause(0b010, sj) {
-		t.Error("clause on nullable RHS should be a filter clause for LEFT join")
-	}
-	if isOuterJoinFilterClause(0b001, sj) {
-		t.Error("clause on preserved LHS should NOT be a filter clause for LEFT join")
-	}
-	if isOuterJoinFilterClause(0b011, sj) {
-		t.Error("clause on both sides should NOT be a filter clause")
-	}
-}
-
-func TestIsOuterJoinFilterClauseFullJoin(t *testing.T) {
-	sj := mkSJ(parser.JoinFull, 0b001, 0b010)
-	if !isOuterJoinFilterClause(0b001, sj) {
-		t.Error("clause on nullable LHS should be a filter clause for FULL join")
-	}
-	if !isOuterJoinFilterClause(0b010, sj) {
-		t.Error("clause on nullable RHS should be a filter clause for FULL join")
-	}
-	if isOuterJoinFilterClause(0b011, sj) {
-		t.Error("clause on both sides should NOT be a filter clause for FULL join")
 	}
 }
 

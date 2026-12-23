@@ -623,19 +623,6 @@ type lateralBindable interface {
 	BindLateralOuter(slot SlotView)
 }
 
-// coalesceUsingRow applies FULL JOIN USING coalescing: for each USING
-// column pair, copy the right-side value into the left-side position
-// so star-expansion sees the correct non-NULL value for unmatched right
-// rows. Modifies merged in place. M0097-0060.
-func (o *joinOp) coalesceUsingRow(merged Row) {
-	for k, lIdx := range o.plan.UsingLeftCols {
-		rIdx := o.plan.UsingRightCols[k]
-		if lIdx < len(merged) && rIdx < len(merged) {
-			merged[lIdx] = merged[rIdx]
-		}
-	}
-}
-
 // openLazyHashJoin builds a hash table from the build side and sets
 // up lazy output. The build side is consumed in a single pass — the
 // rows land in the hash table as they arrive (M0127-P0.2; see

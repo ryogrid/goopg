@@ -182,7 +182,7 @@ func (w *indexReadSetWalk) joinSides(p *optimizer.Join, need []bool) (left, righ
 	default:
 		return nil, nil
 	}
-	if p.NullAware || len(p.UsingLeftCols) > 0 || len(p.UsingRightCols) > 0 {
+	if p.NullAware {
 		return nil, nil
 	}
 	leftW, rightW := deformSideWidth(p.Left), deformSideWidth(p.Right)

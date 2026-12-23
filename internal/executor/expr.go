@@ -10535,10 +10535,11 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 		rowCmp, all = x.AnyOp, x.AllOp
 	}
 
-	// Push outer row for correlated subquery resolution.
-	outerRow := slotToRow(slot)
-	ctx.OuterRows = append(ctx.OuterRows, outerRow)
-	defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+	pop, err := bindSublinkRow(x, x.ParParam, x.Args, slotToRow(slot), ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)
@@ -10716,6 +10717,18 @@ func bindSubPlanParams(exprPtr any, parParam []int, args []optimizer.Expr, row R
 		sb.WriteString(datumKey(v))
 	}
 	return sb.String(), nil
+}
+
+// bindSublinkRow gives a sublink's plan the row it is evaluated for: through the
+// slots of its parameters, or, when it was not lowered, on ctx.OuterRows until
+// the returned function runs.
+func bindSublinkRow(exprPtr any, parParam []int, args []optimizer.Expr, row Row, ctx *Context) (func(), error) {
+	if len(parParam) > 0 {
+		_, err := bindSubPlanParams(exprPtr, parParam, args, row, ctx)
+		return func() {}, err
+	}
+	ctx.OuterRows = append(ctx.OuterRows, row)
+	return func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }, nil
 }
 
 // inListConst is a literal value list's evaluated items, kept per statement
@@ -11607,8 +11620,11 @@ func evalArraySubquery(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (D
 
 // evalArraySubqueryOnce runs the ARRAY sublink's plan for one outer row.
 func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, row Row, ctx *Context) (Datum, error) {
-	ctx.OuterRows = append(ctx.OuterRows, row)
-	defer func() { ctx.OuterRows = ctx.OuterRows[:len(ctx.OuterRows)-1] }()
+	pop, err := bindSublinkRow(x, x.ParParam, x.Args, row, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	defer pop()
 	defer enterSublinkCTEWindow(ctx, !x.IsNonCorrelated)()
 
 	op, err := buildNode(x.Plan, deformBoundNone, ctx.explainScope)

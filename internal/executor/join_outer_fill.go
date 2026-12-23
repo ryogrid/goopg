@@ -224,16 +224,6 @@ func (o *joinOp) emitBuildFill(row Row) TupleSlot { //nolint:ireturn
 	o.lazyVirtualOut.sources[o.lazyProbeSrcIdx] = o.lazyProbeSlot
 	o.lazyProbeSrc = o.lazyProbeSlot
 	o.lazyBuildSlot.row = row
-	// M0097-0060: FULL JOIN USING coalescing. The USING column of a build-only
-	// row lives at the RIGHT position while `SELECT *` reads the LEFT one, so
-	// the value has to be copied across — but only when the build side IS the
-	// right side; with the build on the left the value is already where the
-	// star expansion looks.
-	if len(o.plan.UsingLeftCols) > 0 && !buildIsLeft {
-		ms := o.lazyVirtualOut.Materialize()
-		o.coalesceUsingRow(ms.row)
-		return ms
-	}
 	return o.lazyVirtualOut
 }
 

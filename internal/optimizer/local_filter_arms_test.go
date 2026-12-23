@@ -139,11 +139,11 @@ func TestConjunctEligible_DisqualifierUnderNewlyWalkedContainer(t *testing.T) {
 // slotInnerPlan slot only when Plan != nil, so scopeVeto alone would
 // admit the unplanned form, and the old code declined SubqueryExpr /
 // ExistsExpr unconditionally.
-func TestConjunctEligible_ArrayAndMultiAssignSubqueriesDeclined(t *testing.T) {
+func TestConjunctEligible_UnplannedAndMultiAssignSubqueriesDeclined(t *testing.T) {
 	plan := &SeqScan{Table: &catalog.Table{Name: "x"}}
 	row := &MultiAssignSubqRow{Plan: plan}
 	cases := map[string]Expr{
-		"ArraySubqueryExpr":         &ArraySubqueryExpr{Plan: plan},
+		"ArraySubqueryExpr/correlated": &ArraySubqueryExpr{Plan: correlatedPlan()},
 		"ArraySubqueryExpr/no plan": &ArraySubqueryExpr{},
 		"MultiAssignSubqRow":        row,
 		"MultiAssignSubqRow/no plan": &MultiAssignSubqRow{},
@@ -195,7 +195,7 @@ func TestConjunctEligible_PreservedArms(t *testing.T) {
 		"SubqueryExpr":          plannedSubq(),
 		"ExistsExpr":            &ExistsExpr{Plan: correlatedPlan()},
 		"InExpr with Plan":      &InExpr{Operand: col(), Plan: correlatedPlan()},
-		"InExpr lowered (Args)": &InExpr{Operand: col(), Plan: uncorrelatedPlan(), Args: []Expr{col()}, ParParam: []int{0}},
+		"InExpr lowered in part": &InExpr{Operand: col(), Plan: correlatedPlan(), Args: []Expr{col()}, ParParam: []int{0}},
 		"BinaryOp/nested subq":  &BinaryOp{Op: parser.OpGt, Left: col(), Right: plannedSubq()},
 		"FuncCall/nested outer": &FuncCall{Name: "abs", Args: []Expr{&OuterColumnRef{}}},
 	}
@@ -208,6 +208,8 @@ func TestConjunctEligible_PreservedArms(t *testing.T) {
 	}
 
 	admitted := map[string]Expr{
+		// Its Args are expressions of this scope, which move with the clause.
+		"InExpr lowered (Args)": &InExpr{Operand: col(), Plan: uncorrelatedPlan(), Args: []Expr{col()}, ParParam: []int{0}},
 		"a = 5":            &BinaryOp{Op: parser.OpEq, Left: col(), Right: &IntegerConst{Value: 5}},
 		"-a":               &UnaryOp{Operand: col()},
 		"abs(a)":           &FuncCall{Name: "abs", Args: []Expr{col()}},
@@ -415,7 +417,9 @@ func TestLeafLocalPairAgreesOnEveryExprKind(t *testing.T) {
 		"SubqueryExpr":        {&SubqueryExpr{Plan: correlatedPlan()}, false},
 		"SubqueryExpr/uncorr": {&BinaryOp{Op: parser.OpGt,
 			Left: col(), Right: &SubqueryExpr{Plan: plan}}, true},
-		"ArraySubqueryExpr":   {&ArraySubqueryExpr{Plan: plan}, false},
+		"ArraySubqueryExpr":   {&ArraySubqueryExpr{Plan: correlatedPlan()}, false},
+		"ArraySubqueryExpr/uncorr": {&BinaryOp{Op: parser.OpEq,
+			Left: col(), Right: &ArraySubqueryExpr{Plan: plan}}, true},
 		"MultiAssignSubqRow":  {row, false},
 		"MultiAssignSubqElem": {&MultiAssignSubqElem{Row: row}, false},
 	}

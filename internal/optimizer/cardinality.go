@@ -405,7 +405,7 @@ func seriesArgEstimable(e Expr) bool {
 		// estimate_expression_value folds immutable and stable calls only;
 		// a volatile or user-defined one keeps prorows.
 		if f.Star || f.Distinct || !catalog.IsBuiltinProcName(f.Name) ||
-			catalog.BuiltinProcIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
+			catalog.FuncNameIsVolatile(f.Name) || catalog.BuiltinProcReturnsSet(f.Name) {
 			return false
 		}
 		return seriesArgsEstimable(f.Args)

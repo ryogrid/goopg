@@ -891,12 +891,15 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 		// Under real grouping sets PG's pull-up wraps the RHS outputs in
 		// PlaceHolderVars (ctx.groupingSetsWrapAll), so neither proof sees a
 		// plain Var: the semijoin stays, and unique-ifying its RHS is paid.
-		if !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
+		sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, spans, ctx.joinInfoList)
+		// An inner join in place of the semijoin could come before an outer join
+		// whose nullable side the clauses read; see joinIsLegal.
+		if !readsNullableSide(sj, ctx.joinInfoList) && !ctx.groupingSetsWrapAll && pulledSemiRhsIsUnique(pb, sjRhs, spanning, spans, ctx.cat) {
 			notePullupClassify("semijoin-reduced-to-inner")
 			pos += n
 			continue
 		}
-		if sj := pulledSemiJoinInfo(pb.jointype, sjRhs, sjLeft, spanning, spans); sj != nil && !joinInfoListHas(ctx.joinInfoList, sj) {
+		if !joinInfoListHas(ctx.joinInfoList, sj) {
 			// M0145-0008ab: a derived ANY_subquery proven distinct on its
 			// output unique-ifies for free — see SpecialJoinInfo.SemiRhsDistinct.
 			sj.SemiRhsDistinct = pb.derived && pb.distinct && pb.subtreeLeaves == 1 && !ctx.groupingSetsWrapAll
@@ -913,14 +916,15 @@ func classifyPulledQuals(pu *jtPullup, nReal int, spans []leafSpan, ctx *resolve
 //
 //	syn_lefthand  = every emitting rel (the syntactic left scope)
 //	syn_righthand = the body's leaves
-//	min_lefthand  = clause relids ∩ left
+//	min_lefthand  = clause relids ∩ left, with the lower outer joins that
+//	                have to come first
 //	min_righthand = the whole body — its own leaves are inner-joined,
 //	                so PG's inner_join_rels union covers them all
 //	lhs_strict    = a spanning clause exists (same approximation
 //	                existsUnnestSJInfo makes for params)
 //	semi_rhs_exprs / can_btree / can_hash = from the AND'ed equality
 //	clauses, mirroring inUnnestSJInfo's population.
-func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, spanning []Expr, allSpans []leafSpan) *SpecialJoinInfo {
+func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, spanning []Expr, allSpans []leafSpan, lower []*SpecialJoinInfo) *SpecialJoinInfo {
 	sj := &SpecialJoinInfo{
 		Jointype:     jointype,
 		SynLefthand:  emittingBits,
@@ -931,6 +935,21 @@ func pulledSemiJoinInfo(jointype parser.JoinType, rhs, emittingBits RelSet, span
 	for _, q := range spanning {
 		if rs, ok := relidsOfExpr(q, allSpans); ok {
 			sj.MinLefthand |= rs & emittingBits
+		}
+	}
+	// A lower outer join whose nullable side the clauses read has to come first
+	// (make_outerjoininfo, "Lower OJ is in our LHS"); a FULL join always.
+	for _, other := range lower {
+		both := other.SynLefthand | other.SynRighthand
+		switch other.Jointype {
+		case parser.JoinLeft:
+			if relsOverlap(sj.MinLefthand, other.SynRighthand) {
+				sj.MinLefthand |= both & emittingBits
+			}
+		case parser.JoinFull:
+			if relsOverlap(emittingBits, both) {
+				sj.MinLefthand |= both & emittingBits
+			}
 		}
 	}
 	if jointype != parser.JoinSemi {
@@ -1253,13 +1272,9 @@ func bodyQualsAdmitSublinks(where Expr, onQuals []Expr, depth int, cat catalog.C
 // pre-lowered PARAM_EXEC slots whose Args are problem-space exprs
 // (pulledsublink.go). Admission is therefore per sublink, not per qual:
 //
-//   - a LOWERABLE sublink (scalar subquery, EXISTS, scalar-IN with a plan)
-//     must pass keptSubplanAdmissible — cloneable, no LATERAL inside, no
-//     volatile work inside, and every escaping ref landing on the body, a
-//     pulled ancestor, or the emitting scope;
-//   - an EXCLUDED eval-site kind (row-ctor IN, ARRAY subquery, multi-assign)
-//     cannot be re-based at all — it rides only while uncorrelated, exactly
-//     as before (the rebase's excluded check keeps refusing it otherwise).
+//   - a LOWERABLE sublink must pass keptSubplanAdmissible;
+//   - a multi-assignment cannot be re-based at all — it rides only while
+//     uncorrelated (the rebase's excluded check refuses it otherwise).
 func bodyQualsAdmitSublinkList(quals []Expr, depth int, cat catalog.Catalog) (string, bool) {
 	for _, q := range quals {
 		if !exprHasSublinkPlan(q) {
@@ -1274,7 +1289,7 @@ func bodyQualsAdmitSublinkList(quals []Expr, depth int, cat catalog.Catalog) (st
 				if handleFor(x) == nil {
 					return true // excluded kind — the rebase decides
 				}
-				if w, ok := keptSubplanAdmissible(x, depth, cat); !ok {
+				if w, ok := keptSubplanAdmissible(x, cat); !ok {
 					why = w
 					return false
 				}
@@ -1406,24 +1421,9 @@ func exprListHasLocalAndLevel1Ref(es []Expr) bool {
 	return false
 }
 
-// pullupVolatileBuiltins mirrors the executor's volatileBuiltins
-// (internal/executor/subplan.go:87-93) — the builtin names whose result
-// can change within one statement, PG's provolatile 'v'. User routines
-// resolve through the catalog below; names in neither place are plain
-// builtins and treated as non-volatile, matching subPlanExprVolatile's
-// resolution order (refusing to decline on every unknown builtin would
-// disable pull-up wholesale, the opposite of PG's explicit markings).
-var pullupVolatileBuiltins = map[string]bool{
-	"random": true, "setseed": true,
-	"nextval": true, "currval": true, "lastval": true, "setval": true,
-	"clock_timestamp": true, "timeofday": true,
-	"gen_random_uuid": true, "gen_random_bytes": true, "uuid_generate_v4": true,
-	"pg_sleep": true, "txid_current": true, "pg_notify": true,
-}
-
 // exprListHasVolatileBuiltin reports whether any expression in es calls
-// a volatile builtin (pullupVolatileBuiltins, or any name PG 18.3's
-// pg_proc.dat marks provolatile 'v' — catalog.BuiltinProcIsVolatile,
+// a volatile builtin (any name PG 18.3's
+// pg_proc.dat marks provolatile 'v' — catalog.FuncNameIsVolatile,
 // M0146-0007h) or a volatile registered routine — the planner-side
 // half of `contain_volatile_functions` for the pull-up gate. Registry
 // volatility uses the same fields subPlanExprVolatile reads
@@ -1438,7 +1438,7 @@ func exprListHasVolatileBuiltin(es []Expr, cat catalog.Catalog) bool {
 				return
 			}
 			name := strings.ToLower(f.Name)
-			if pullupVolatileBuiltins[name] || catalog.BuiltinProcIsVolatile(name) {
+			if catalog.FuncNameIsVolatile(name) {
 				volatile = true
 				return
 			}
