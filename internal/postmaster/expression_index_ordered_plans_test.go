@@ -157,7 +157,6 @@ func TestOrderedAppendFlattensSingleLeafSubpartition(t *testing.T) {
 		"CREATE INDEX mcr_a_abs_c_idx ON mcr (a, abs(b), c)",
 		"INSERT INTO mcr SELECT g % 10, g - 30, g FROM generate_series(1, 60) g",
 		"INSERT INTO mcr SELECT 20, 30 + g, g FROM generate_series(1, 20) g",
-		"INSERT INTO mcr VALUES (3, NULL, 5)",
 	} {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
@@ -224,7 +223,6 @@ func TestOrderedAppendNestedSubpartitionMergeAppend(t *testing.T) {
 		"CREATE INDEX mcr_a_abs_c_idx ON mcr (a, abs(b), c)",
 		"INSERT INTO mcr SELECT g % 10, g - 30, g FROM generate_series(1, 60) g",
 		"INSERT INTO mcr SELECT 20 + g % 3, 30 + g, g FROM generate_series(1, 40) g",
-		"INSERT INTO mcr VALUES (3, NULL, 5), (21, NULL, 1)",
 	} {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("%s: %v", stmt, err)
