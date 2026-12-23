@@ -1431,7 +1431,7 @@ func TestFillMissingDefaultsFillsSlots(t *testing.T) {
 	row := Row{NewIntDatum(1), NewStringDatum("hello"), NullDatum, NullDatum}
 	missing := []bool{false, false, true, true}
 
-	if err := fillMissingDefaults(&Context{Catalog: catalog.NewInMemory()}, cols, row, missing); err != nil {
+	if err := fillMissingDefaults(&Context{Catalog: catalog.NewInMemory()}, &catalog.Table{Columns: cols}, row, missing); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1461,7 +1461,7 @@ func TestFillMissingDefaultsIgnoresFalseMask(t *testing.T) {
 	row := Row{NewIntDatum(1), NewStringDatum("publisher-value")}
 	missing := []bool{false, false}
 
-	if err := fillMissingDefaults(&Context{Catalog: catalog.NewInMemory()}, cols, row, missing); err != nil {
+	if err := fillMissingDefaults(&Context{Catalog: catalog.NewInMemory()}, &catalog.Table{Columns: cols}, row, missing); err != nil {
 		t.Fatal(err)
 	}
 

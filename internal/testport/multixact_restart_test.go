@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/testutil/cluster"
 )
 
@@ -127,6 +128,10 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 			query("create table m (a int primary key, b int, c int)")
 			query("create index on m (c)")
 			query("create extension amcheck")
+			// So that the rows are not in the first block, whose number is the same in
+			// every byte order.
+			query("insert into m select -i, -1, -1 from generate_series(1, 1000) i")
+			file := query("select pg_relation_filepath('m')")
 			run(100)
 			check("before", 100)
 			if tc.checkpoint {
@@ -137,6 +142,7 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 			}
 			if tc.lost {
 				forgetMultis(t, c.DataDir())
+				oldCTIDs(t, c.DataDir(), strings.Trim(file, "[]"))
 			}
 			if err := c.Start(); err != nil {
 				t.Fatal(err)
@@ -179,6 +185,42 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 // notSeen is not looked for before the restart.
 const notSeen = "delete, not seen since"
 
+// oldCTIDs puts the block numbers in the t_ctids of a table in the form of a goopg
+// that knew no halves.
+func oldCTIDs(t *testing.T, dataDir, file string) {
+	t.Helper()
+	dropFeature(t, dataDir, "heap_ctid_halves")
+	name := filepath.Join(dataDir, file)
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for off := 0; off < len(b); off += storage.BlockSize {
+		page := storage.Page(b[off : off+storage.BlockSize])
+		n, err := storage.PageLinePointerCount(page)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for slot := uint16(1); int(slot) <= n; slot++ {
+			tup, err := storage.PageGetHeapTuple(page, slot)
+			if err != nil {
+				continue // not a tuple
+			}
+			ctid := tup.Header.CTID
+			ctid.Block = ctid.Block<<16 | ctid.Block>>16
+			if err := storage.PageSetHeapTupleCtid(page, slot, ctid); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if h := storage.MustHeader(page); h.Checksum() != 0 {
+			h.SetChecksum(storage.PageChecksum(page, storage.BlockNumber(off/storage.BlockSize)))
+		}
+	}
+	if err := os.WriteFile(name, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func forgetMultis(t *testing.T, dataDir string) {
 	t.Helper()
 	for _, dir := range []string{"offsets", "members"} {
@@ -186,12 +228,17 @@ func forgetMultis(t *testing.T, dataDir string) {
 			t.Fatal(err)
 		}
 	}
+	dropFeature(t, dataDir, "multixact-files")
+}
+
+func dropFeature(t *testing.T, dataDir, feature string) {
+	t.Helper()
 	name := filepath.Join(dataDir, "goopg_features")
 	b, err := os.ReadFile(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := strings.Replace(string(b), "multixact-files\n", "", 1)
+	old := strings.Replace(string(b), feature+"\n", "", 1)
 	if old == string(b) {
 		t.Fatal("the feature is missing")
 	}

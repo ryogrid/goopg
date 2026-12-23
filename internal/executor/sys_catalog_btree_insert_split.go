@@ -144,7 +144,7 @@ func appendSysBtreePage(ctx *Context, rel storage.RelFileNode, page []byte) (uin
 
 // descendSysBtreeWithPath is descendSysBtreeToLeaf that also returns the
 // internal pages visited, root first (_bt_search's BTStack).
-func descendSysBtreeWithPath(ctx *Context, rel storage.RelFileNode, rootBlk uint32, level uint32, newKey []byte, cmp tupleCmpFn) (uint32, []uint32, error) {
+func descendSysBtreeWithPath(ctx *Context, rel storage.RelFileNode, rootBlk uint32, level uint32, newTuple []byte, cmp tupleCmpFn) (uint32, []uint32, error) {
 	var path []uint32
 	cur := rootBlk
 	for lvl := int(level); lvl >= 1; lvl-- {
@@ -161,7 +161,7 @@ func descendSysBtreeWithPath(ctx *Context, rel storage.RelFileNode, rootBlk uint
 			if len(it) <= sysIndexTupleHoff {
 				continue
 			}
-			if cmp(newKey, it) < 0 {
+			if cmp(newTuple, it) <= 0 { // equal: the pivot is the last of its left page
 				break
 			}
 			next = decodeChildFromTID(it)
@@ -184,7 +184,7 @@ func insertSysBtreeMultiLevel(ctx *Context, indexOID uint32, rel storage.RelFile
 	if conv != nil {
 		cmp = wrapCstringCmp(cmp, conv, int(meta.nkeyatts))
 	}
-	leafBlk, path, err := descendSysBtreeWithPath(ctx, rel, rootBlk, level, indexTuple[sysIndexTupleHoff:], descendCmp)
+	leafBlk, path, err := descendSysBtreeWithPath(ctx, rel, rootBlk, level, indexTuple, descendCmp)
 	if err != nil {
 		return fmt.Errorf("descend: %w", err)
 	}
@@ -208,21 +208,24 @@ func splitSysBtreeLeafAndInsert(ctx *Context, rel storage.RelFileNode, leafBlk u
 	if err != nil {
 		return fmt.Errorf("split leaf blk %d: %w", leafBlk, err)
 	}
-	return insertSysBtreeDownlink(ctx, rel, path, leafBlk, rightBlk, sepTuple, nkeyatts, level)
+	return insertSysBtreeDownlink(ctx, rel, path, leafBlk, rightBlk, sepTuple, level)
 }
 
 // splitSysBtreePage writes img (already holding the new item) as the pair
-// (blk, new right block). It returns the right block and the separator: the
-// right page's low key in data-tuple form, to be posted to the parent.
+// (blk, new right block). It returns the right block and the separator, a pivot
+// to be posted to the parent.
 func splitSysBtreePage(ctx *Context, rel storage.RelFileNode, blk uint32, img sysBtreePageImage, nkeyatts uint16) (uint32, []byte, error) {
 	isLeaf := img.flags&btpLeafFlag != 0
-	k, err := sysBtreeFindSplitLoc(img, isLeaf)
+	k, err := sysBtreeFindSplitLoc(img, isLeaf, nkeyatts)
 	if err != nil {
 		return 0, nil, err
 	}
 	sep := img.items[k]
+	if isLeaf {
+		sep = SysBtreePivot(img.items[k-1], sep, nkeyatts)
+	}
 	left := sysBtreePageImage{
-		highKey: buildSysBtreeLeafHighKey(sep, nkeyatts),
+		highKey: sep,
 		items:   img.items[:k],
 		prev:    img.prev,
 		level:   img.level,
@@ -279,8 +282,8 @@ func splitSysBtreePage(ctx *Context, rel storage.RelFileNode, blk uint32, img sy
 // parent when it is full and growing a new root when the root splits.
 // path holds the internal pages from the root down to leftBlk's parent;
 // treeLevel is the metapage's btm_level.
-func insertSysBtreeDownlink(ctx *Context, rel storage.RelFileNode, path []uint32, leftBlk, rightBlk uint32, sep []byte, nkeyatts uint16, treeLevel uint32) error {
-	downlink := buildSysBtreeInternalDownlink(sep, rightBlk, nkeyatts)
+func insertSysBtreeDownlink(ctx *Context, rel storage.RelFileNode, path []uint32, leftBlk, rightBlk uint32, sep []byte, treeLevel uint32) error {
+	downlink := SysBtreeDownlink(sep, rightBlk)
 	if len(path) == 0 {
 		// leftBlk was the root (_bt_newroot).
 		root := sysBtreePageImage{
@@ -335,11 +338,11 @@ func insertSysBtreeDownlink(ctx *Context, rel storage.RelFileNode, path []uint32
 		return writeSysBtreePage(ctx, rel, parentBlk, page)
 	}
 	// The parent is full: split it and post its separator one level up.
-	newRight, upSep, err := splitSysBtreePage(ctx, rel, parentBlk, parent, nkeyatts)
+	newRight, upSep, err := splitSysBtreePage(ctx, rel, parentBlk, parent, 0)
 	if err != nil {
 		return fmt.Errorf("split internal blk %d: %w", parentBlk, err)
 	}
-	return insertSysBtreeDownlink(ctx, rel, path[:len(path)-1], parentBlk, newRight, upSep, nkeyatts, treeLevel)
+	return insertSysBtreeDownlink(ctx, rel, path[:len(path)-1], parentBlk, newRight, upSep, treeLevel)
 }
 
 // sysBtreeFindSplitLoc is _bt_findsplitloc's default strategy: the first
@@ -347,7 +350,7 @@ func insertSysBtreeDownlink(ctx *Context, rel storage.RelFileNode, path []uint32
 // the left page gains items[k] as its high key and keeps the old one only
 // on the right. On the rightmost page of a level the delta weighs the left
 // page's free space by the fillfactor (nbtsplitloc.c usemult).
-func sysBtreeFindSplitLoc(img sysBtreePageImage, isLeaf bool) (int, error) {
+func sysBtreeFindSplitLoc(img sysBtreePageImage, isLeaf bool, nkeyatts uint16) (int, error) {
 	n := len(img.items)
 	if n < 2 {
 		return 0, fmt.Errorf("cannot split a page with %d items", n)
@@ -378,7 +381,9 @@ func sysBtreeFindSplitLoc(img sysBtreePageImage, isLeaf bool) (int, error) {
 		leftUsed += sizes[k-1]
 		rightUsed := total - leftUsed + oldHigh
 		firstRight := sizes[k]
-		if !isLeaf {
+		if isLeaf {
+			firstRight = len(SysBtreePivot(img.items[k-1], img.items[k], nkeyatts)) + 4
+		} else {
 			// The right page's first item becomes a bare minus-infinity
 			// downlink; its key moves up to the parent.
 			rightUsed += sizeOfIndexTupleHdr + 4 - firstRight

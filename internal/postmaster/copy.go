@@ -291,7 +291,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if err != nil {
 		return nil, s.copyQueryError(w, e, errcodes.SystemError, err.Error())
 	}
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	defer ectx.CloseSubPlans()
 	own.ectx = ectx
 	stmtCtx, commitCtx, stmtCancel := statementContext(ctx, sess)
@@ -304,18 +304,13 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if s.cfg.IsStandby != nil {
 		ectx.IsStandby = s.cfg.IsStandby()
 	}
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
+	ectx.Catalog = s.sessionCatalog(sess)
 	// The free space map and visibility map, as dispatch wires them for
 	// every other statement (M0146-0216). Without the FSM, COPY's
 	// RelationGetBufferForTuple could neither record a page it left nor find
 	// one with room, so it filled the heap strictly forward where PG's COPY
 	// returns to earlier pages; without the VM, a COPY into an all-visible
 	// page left the page's visibility bit set.
-	ectx.FSM = s.cfg.FSM
-	ectx.VM = s.cfg.VM
 	ectx.Tx = own.tx
 	ectx.Session = executor.NewAutocommitUndoSession()
 	if !own.open {
@@ -358,18 +353,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		// PG (M0146-0054). The map is shared; the lastval scalars are saved
 		// back when the COPY ends (deferred below for the synchronous
 		// paths, copyInState.onDone for a CopyIn stream).
-		if connTx.SeqCurrVals == nil {
-			connTx.SeqCurrVals = map[string]int64{}
-		}
-		ectx.CurrSeqVals = connTx.SeqCurrVals
-		ectx.LastSeqVal = connTx.SeqLastVal
-		ectx.LastSeqSet = connTx.SeqLastSet
-		ectx.LastSeqName = connTx.SeqLastName
-		saveSeqState = func() {
-			connTx.SeqLastVal = ectx.LastSeqVal
-			connTx.SeqLastSet = ectx.LastSeqSet
-			connTx.SeqLastName = ectx.LastSeqName
-		}
+		saveSeqState = wireSequences(ectx, connTx)
 	}
 	// Deliver NOTICEs as they are raised (a COPY FROM's trigger RAISE
 	// NOTICE included), as dispatch wires every other statement's context;

@@ -235,7 +235,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 				views = viewsDependingOnView(d.im, name, d.dbOid)
 			}
 			for _, vn := range append(views, matViewsDependingOnRelation(d.im, name, d.dbOid)...) {
-				if v, ok := d.im.LookupTable(vn, d.dbOid); ok && v.Temp == tbl.Temp {
+				if v, ok := d.im.LookupTable(catalog.ExplicitName(vn.Schema, vn.Name), d.dbOid); ok && v.Temp == tbl.Temp {
 					out = append(out, d.dropTableObject(o, v))
 				}
 			}
@@ -249,7 +249,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 			case tbl.IsMatView:
 				return o.execDropOneMatView(name, false, parser.DropDefault, 0, map[string]bool{}, false)
 			case tbl.View != nil:
-				return o.execDropOneView(name, false, parser.DropDefault, 0, map[string]bool{})
+				return o.execDropOneView(tbl.ExplicitName(), false, parser.DropDefault, 0, map[string]bool{})
 			}
 			return o.dropTableByRef(name, tbl, false)
 		}}
@@ -380,9 +380,9 @@ func dropWrongRelkind(tbl *catalog.Table, want string) error {
 }
 
 // inheritedChildDesc describes a child that DROP TABLE ... CASCADE takes along.
-func inheritedChildDesc(child *catalog.Table) string {
+func inheritedChildDesc(ctx *Context, child *catalog.Table) string {
 	named := *child
-	named.Name = parser.ObjectName{Schema: child.Schema, Name: child.Name}.String()
+	named.Name = dropCascadeObjectName(parser.ObjectName{Schema: child.Schema, Name: child.Name}, ctx)
 	return relationDependencyDesc(&named)
 }
 

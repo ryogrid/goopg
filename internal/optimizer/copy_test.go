@@ -427,7 +427,7 @@ func TestPlanCopyViewRejected(t *testing.T) {
 		wantHint string
 	}{
 		{"COPY v_acc TO STDOUT", `cannot copy from view "v_acc"`, "Try the COPY (SELECT ...) TO variant."},
-		{"COPY v_acc FROM STDIN", `cannot copy to view "v_acc"`, "To enable inserting into the view, provide an INSTEAD OF INSERT trigger."},
+		{"COPY v_acc FROM STDIN", `cannot copy to view "v_acc"`, "To enable copying to a view, provide an INSTEAD OF INSERT trigger."},
 	}
 	for _, tc := range cases {
 		_, err := Plan(parseOne(t, tc.sql), cat)

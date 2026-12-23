@@ -3,7 +3,6 @@ package executor
 import (
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -56,16 +55,13 @@ func (o *ddlOp) columnFromDef(table string, c parser.ColumnDef) (catalog.Column,
 		DefaultExpr:       typedDefault(typ, c.DefaultExpr),
 		IdentityColumn:    c.IdentityColumn,
 		IdentityAlways:    c.IdentityAlways,
-		IdentityStart:     c.IdentityStart,
-		IdentityIncrement: c.IdentityIncrement,
-		IdentityMin:       c.IdentityMin,
-		IdentityMax:       c.IdentityMax,
-		IdentityCache:     c.IdentityCache,
-		IdentityCycle:     c.IdentityCycle,
 		Compression:       c.Compression,
 		Collation:         c.Collation,
 		FDWOptions:        newOptions(c.FDWOptions),
 		Storage:           c.Storage,
+	}
+	if c.IdentityColumn {
+		col.IdentityOptions = identityOptions(&c)
 	}
 	// GetAttributeStorage, GetAttributeCompression and transformColumnType.
 	if err := validateColumnStorage(o.ctx.Catalog, col); err != nil {
@@ -177,7 +173,7 @@ func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalo
 		add.notNullName = strings.ToLower(tbl.Name) + "_" + strings.ToLower(def.Name) + "_not_null"
 	}
 	if col.IdentityColumn || catalog.IsSerialTypeName(col.Type.Name) {
-		add.sequence = o.newColumnSequenceName(tbl, col.Name)
+		add.sequence = o.columnSequenceName(tbl, col.Name, col.IdentityOptions)
 	}
 	if err := o.resolveAddedDefault(add); err != nil {
 		return nil, err
@@ -233,7 +229,7 @@ type addedColumn struct {
 	col              catalog.Column
 	notNullName      string
 	notNullNoInherit bool
-	sequence         string         // of a serial or identity column
+	sequence         parser.ObjectName // of a serial or identity column
 	def              optimizer.Expr // the default, of the domain if the column has none
 	once             bool           // def has one value for all rows
 	value            Datum          // that value
@@ -243,7 +239,7 @@ type addedColumn struct {
 // default that is not volatile is evaluated once, whether or not there are
 // rows, as ATExecAddColumn does.
 func (o *ddlOp) resolveAddedDefault(add *addedColumn) error {
-	if add.sequence != "" || add.col.GeneratedExpr != "" {
+	if add.sequence.Name != "" || add.col.GeneratedExpr != "" {
 		return nil
 	}
 	e := add.col.DefaultExpr
@@ -339,9 +335,9 @@ func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, add *addedColumn, isRoot 
 	if _, err := ctx.Catalog.AddColumn(tbl, col, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
-	if isRoot && add.sequence != "" {
+	if isRoot && add.sequence.Name != "" {
 		// Its pg_depend row names the column, which must exist.
-		if err := o.createColumnSequence(parser.ObjectName{Schema: tbl.Schema, Name: add.sequence}, tbl, col); err != nil {
+		if err := o.createColumnSequence(add.sequence, tbl, col, col.IdentityOptions); err != nil {
 			return err
 		}
 	}
@@ -442,8 +438,8 @@ func (a *addedColumn) check(ctx *Context, tbl *catalog.Table, v Datum) error {
 func (o *ddlOp) addedColumnValue(tbl *catalog.Table, add *addedColumn) (func(Row) (Datum, error), error) {
 	ctx := o.ctx
 	switch {
-	case add.sequence != "":
-		name := []Datum{NewStringDatum(parser.ObjectName{Name: add.sequence}.String())}
+	case add.sequence.Name != "":
+		name := []Datum{NewStringDatum(add.sequence.String())}
 		return func(Row) (Datum, error) { return evalNextval(name, ctx) }, nil
 	case add.col.GeneratedExpr != "":
 		e, err := generatedExprAST(add.col.GeneratedExpr)
@@ -548,56 +544,68 @@ func (o *ddlOp) newColumnSequenceName(tbl *catalog.Table, column string) string 
 		if i > 0 {
 			name += strconv.Itoa(i)
 		}
-		if _, taken := o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: tbl.Schema, Name: name}, dbOid); !taken {
+		if _, taken := o.ctx.Catalog.LookupTable(catalog.ExplicitName(tbl.Schema, name), dbOid); !taken {
 			return name
 		}
 	}
 }
 
-// createColumnSequence makes the sequence name of a serial or identity column
+// columnSequenceName is the name of the sequence that a new serial or identity
+// column gets: that of SEQUENCE NAME, if given. It always has a schema.
+func (o *ddlOp) columnSequenceName(tbl *catalog.Table, column string, options *parser.AlterSequenceStmt) parser.ObjectName {
+	name := parser.ObjectName{Schema: tbl.Schema}
+	if options != nil && options.Name.Name != "" {
+		if name = options.Name; name.Schema == "" {
+			name.Schema = tbl.Schema
+		}
+	} else {
+		name.Name = o.newColumnSequenceName(tbl, column)
+	}
+	name.Schema = o.explicitSchema(name.Schema)
+	return name
+}
+
+// createColumnSequence makes the sequence of a serial or identity column
 // (generateSerialExtraStmts). A sequence relation of its own lets pg_dump find
 // it.
-func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table, c catalog.Column) error {
+func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table, c catalog.Column, options *parser.AlterSequenceStmt) error {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if options == nil {
+		options = &parser.AlterSequenceStmt{}
+	}
+	stmt := *options
+	stmt.DataType = columnSequenceType(c.Type.Name)
+	p, err := newSeqParams(&stmt)
+	if err != nil {
+		return err
+	}
+	// The sequence has the persistence of its table.
+	unlogged := tbl.Unlogged
+	if stmt.SetLogged != "" {
+		if tbl.Temp {
+			return &ExecError{Code: "42P16", Message: "cannot set logged status of a temporary sequence"}
+		}
+		unlogged = stmt.SetLogged == "unlogged"
+	}
+	if _, taken := o.ctx.Catalog.LookupTable(name, dbOid); taken {
+		return &ExecError{Code: "42P07", Message: fmt.Sprintf("relation \"%s\" already exists", name.Name)}
+	}
 	serial := ""
 	if catalog.IsSerialTypeName(c.Type.Name) {
 		serial = strings.ToLower(c.Type.Name)
 	}
-	dataType := "integer"
-	start, increment, lowest, highest := int64(1), int64(1), int64(1), int64(math.MaxInt32)
-	switch strings.ToLower(c.Type.Name) {
-	case "bigserial", "serial8", "int8", "bigint":
-		dataType, highest = "bigint", math.MaxInt64
-	case "smallserial", "serial2", "int2", "smallint":
-		dataType, highest = "smallint", math.MaxInt16
+	stored := name
+	if stored.Schema == "public" {
+		stored.Schema = ""
 	}
-	if c.IdentityStart != 0 {
-		start = c.IdentityStart
-	}
-	for _, option := range []struct {
-		to   *int64
-		from *int64
-	}{{&increment, c.IdentityIncrement}, {&lowest, c.IdentityMin}, {&highest, c.IdentityMax}} {
-		if option.from != nil {
-			*option.to = *option.from
-		}
-	}
-	if tbl.Temp {
-		name.Schema = ""
-	}
-	seq := foldSeqName(name.String())
+	seq := foldSeqName(stored.String())
 	saveSequences(o.ctx, false, dbOid, seq)
-	RegisterSequence(seq, start, increment, lowest, highest, c.IdentityCycle, dbOid)
-	if c.IdentityCache != nil {
-		SetSequenceCache(seq, *c.IdentityCache, dbOid)
-	}
-	SetSequenceDataType(seq, dataType, dbOid)
+	registerSequence(seq, p, dbOid)
 	SetSequenceOwner(seq, tbl.OID, c.Name, dbOid)
-	// The sequence has the persistence of its table.
 	if tbl.Temp {
 		SetSequenceTemporary(seq, true, dbOid)
 	}
-	if err := o.createSeqCatalogTable(name, seq, tbl.Temp, tbl.Unlogged); err != nil {
+	if err := o.createSeqCatalogTable(name, seq, tbl.Temp, unlogged, tbl.Owner); err != nil {
 		return err
 	}
 	// pg_attribute has int4 for a serial column: which column the sequence

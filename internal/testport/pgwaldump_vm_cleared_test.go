@@ -2,6 +2,7 @@ package testport
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -68,8 +69,10 @@ func TestPgWaldumpHeapRecordsCarryVMCleared(t *testing.T) {
 	walDir := filepath.Join(c.DataDir(), "pg_wal")
 	var nonZero []string
 	for _, s := range listWALSegments(t, walDir) {
-		if !segmentIsAllZero(t, filepath.Join(walDir, s)) {
+		if path := filepath.Join(walDir, s); !segmentIsAllZero(t, path) {
 			nonZero = append(nonZero, s)
+		} else if err := os.Remove(path); err != nil {
+			t.Fatal(err) // pg_waldump may take the segment size from it
 		}
 	}
 	if len(nonZero) == 0 {

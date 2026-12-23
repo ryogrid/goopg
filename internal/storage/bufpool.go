@@ -171,6 +171,11 @@ type Pool struct {
 	logSmgrCreate func(rel RelFileNode, xid TransactionID) error
 	// logChangeRecord emits a pre-encoded change record.
 	logChangeRecord func(payload []byte) (LSN, error)
+	// logHintFPI writes an XLOG_FPI_FOR_HINT record; hintsNeedWAL is
+	// XLogHintBitIsNeeded (SetWALLogHints).
+	logHintFPI   func(rel RelFileNode, blk BlockNumber, page Page) (LSN, error)
+	hintsNeedWAL atomic.Bool
+
 	// fullPageWrites gates FPI emission.
 	fullPageWrites atomic.Bool
 
@@ -670,6 +675,9 @@ type PoolConfig struct {
 	// a full-page-image WAL record.
 	LogPageImage func(rel RelFileNode, blk BlockNumber, page Page) (LSN, error)
 
+	// LogHintPageImage writes an XLOG_FPI_FOR_HINT record (MarkDirtyHint).
+	LogHintPageImage func(rel RelFileNode, blk BlockNumber, page Page) (LSN, error)
+
 	// FullPageWrites mirrors upstream's full_page_writes GUC.
 	FullPageWrites bool
 
@@ -712,6 +720,9 @@ type WALFlusher interface {
 	WalBytes() int64
 }
 
+// The Log*Func hooks that take images receive the full-page images the record
+// must carry, by block reference (Pool.LogChange); nil or missing: none.
+
 // LogBtreeSplitFunc emits one atomic WAL record covering a B-tree page split.
 // On a non-rightmost split sibBlk is the old right sibling whose btpo_prev is
 // relinked to rightBlk and sibPage its post-relink image, so the relink is
@@ -729,12 +740,12 @@ type WALFlusher interface {
 // "these items, cut here, with this one spliced in" instead of a page-sized
 // image. Both may be nil — the encoder then logs the image, as it also does
 // when the two cannot reproduce the page the primary wrote.
-type LogBtreeSplitFunc func(rel RelFileNode, leftBlk, rightBlk BlockNumber, prePage, leftPage, rightPage Page, newItem []byte, sibBlk BlockNumber, sibPage Page, childBlk BlockNumber) (LSN, error)
+type LogBtreeSplitFunc func(rel RelFileNode, leftBlk, rightBlk BlockNumber, prePage, leftPage, rightPage Page, newItem []byte, sibBlk BlockNumber, sibPage Page, childBlk BlockNumber, images ...Page) (LSN, error)
 
 // LogHeapInsertFunc emits one logical heap-insert redo record. initPage marks
 // the first tuple on a freshly-initialised page (XLOG_HEAP_INIT_PAGE) so a
 // heterogeneous PG standby PageInit's the page before applying (A9).
-type LogHeapInsertFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, tuple []byte, initPage bool) (LSN, error)
+type LogHeapInsertFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, tuple []byte, initPage bool, images ...Page) (LSN, error)
 
 // LogBtreeInsertFunc emits one logical B-tree non-split insert redo record.
 // `offnum` is the physical 1-based offset number the item was placed at, which
@@ -742,18 +753,19 @@ type LogHeapInsertFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, t
 // slice 3b-2c-ii-B2-b-ii). It is not a convenience: recovery cannot re-derive
 // the slot by key, because that needs the index's comparison semantics and
 // recovery holds a relfilenode with no catalog to resolve them from.
-type LogBtreeInsertFunc func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte) (LSN, error)
+type LogBtreeInsertFunc func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, images ...Page) (LSN, error)
 
 // LogBtreeInsertUpperFunc emits the record for a downlink inserted into an
 // internal page without a split: the parent insert at offnum plus clearing
 // childBlk's incomplete-split flag, in one record (XLOG_BTREE_INSERT_UPPER).
-type LogBtreeInsertUpperFunc func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, childBlk BlockNumber) (LSN, error)
+type LogBtreeInsertUpperFunc func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, childBlk BlockNumber, images ...Page) (LSN, error)
 
 // LogHeapDeleteFunc emits one logical heap-delete (xmax stamp) redo record.
-type LogHeapDeleteFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TransactionID, oldTuple []byte) (LSN, error)
+type LogHeapDeleteFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TransactionID, oldTuple []byte, images ...Page) (LSN, error)
 
-// LogHeapLockFunc emits one row-lock WAL record.
-type LogHeapLockFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TransactionID, lockStrength uint16) (LSN, error)
+// LogHeapLockFunc emits one row-lock WAL record. infomask and infomask2 are
+// the locked tuple's.
+type LogHeapLockFunc func(rel RelFileNode, blk BlockNumber, lineSlot uint16, xmax TransactionID, infomask, infomask2 uint16, images ...Page) (LSN, error)
 
 // LogHeapVacuumFunc emits one logical heap-vacuum (page prune) redo record.
 type LogHeapVacuumFunc func(rel RelFileNode, blk BlockNumber, deadSlots []uint16) (LSN, error)
@@ -769,7 +781,7 @@ type LogHeapVacuumFunc func(rel RelFileNode, blk BlockNumber, deadSlots []uint16
 // M0149-0033f: `updates` are the posting lists VACUUM shrank in place (PG's
 // xl_btree_update array, nupdated); a partly-dead posting list is rewritten
 // over its surviving TIDs, never deleted.
-type LogBtreeVacuumFunc func(rel RelFileNode, blk BlockNumber, prePage, page Page, deleted []uint16, updates []BtreePostingUpdate) (LSN, error)
+type LogBtreeVacuumFunc func(rel RelFileNode, blk BlockNumber, prePage, page Page, deleted []uint16, updates []BtreePostingUpdate, images ...Page) (LSN, error)
 
 // BtreePostingUpdate is one xl_btree_update paired with the page offset number
 // it applies to (nbtxlog.h). DeleteTIDs index the posting list's own TID array
@@ -810,6 +822,8 @@ type BtreeUnlinkPageRequest struct {
 	// InvalidBlockNumber when the metapage is untouched.
 	MetaBlk  BlockNumber
 	MetaPage Page
+	// Images are the full-page images to attach, by block reference.
+	Images []Page
 }
 
 // LogBtreeUnlinkPageFunc emits the phase-2 page-deletion redo record.
@@ -823,7 +837,7 @@ type LogBtreeUnlinkPageFunc func(rel RelFileNode, req BtreeUnlinkPageRequest) (L
 // upstream's backup block 1, the child whose incomplete-split flag redo clears.
 // Pass InvalidBlockNumber when the new root is a level-0 (leaf) root, which has
 // no children; the encoder rejects the inconsistent combinations.
-type LogBtreeNewRootFunc func(rel RelFileNode, rootBlk BlockNumber, rootPage Page, leftChildBlk BlockNumber, metaBlk BlockNumber, metaPage Page) (LSN, error)
+type LogBtreeNewRootFunc func(rel RelFileNode, rootBlk BlockNumber, rootPage Page, leftChildBlk BlockNumber, metaBlk BlockNumber, metaPage Page, images ...Page) (LSN, error)
 
 // BtreeMarkPageHalfDeadRequest is the PHASE 1 half of btree page deletion —
 // upstream's xl_btree_mark_page_halfdead (M0130-S11.5d-3b-2). Like its phase-2
@@ -841,6 +855,8 @@ type BtreeMarkPageHalfDeadRequest struct {
 	// InvalidBlockNumber when that is the leaf itself (goopg's only case so
 	// far — it deletes one page at a time).
 	TopParent BlockNumber
+	// Images are the full-page images to attach, by block reference.
+	Images []Page
 }
 
 // LogBtreeMarkPageHalfDeadFunc emits the phase-1 half-dead transition record.
@@ -854,12 +870,12 @@ type LogHeapFreezeFunc func(rel RelFileNode, blk BlockNumber, page Page, frozenS
 // LogHeapHotUpdateFunc emits one atomic HOT-update redo record. newSlot is the
 // line-pointer slot the new tuple version landed at (PG's xl_heap_update
 // new_offnum).
-type LogHeapHotUpdateFunc func(rel RelFileNode, blk BlockNumber, oldSlot, newSlot uint16, xmax TransactionID, tupleBytes, oldTuple []byte) (LSN, error)
+type LogHeapHotUpdateFunc func(rel RelFileNode, blk BlockNumber, oldSlot, newSlot uint16, xmax TransactionID, tupleBytes, oldTuple []byte, images ...Page) (LSN, error)
 
 // LogHeapUpdateFunc emits one atomic NON-HOT heap-update redo record (B0.2,
 // catalog ALTERs): old version at (oldBlk, oldSlot) gets xmax + forward ctid,
 // new version lands at (newBlk, newSlot); oldBlk may equal newBlk.
-type LogHeapUpdateFunc func(rel RelFileNode, oldBlk BlockNumber, oldSlot uint16, newBlk BlockNumber, newSlot uint16, xmax TransactionID, tupleBytes []byte, initPage bool) (LSN, error)
+type LogHeapUpdateFunc func(rel RelFileNode, oldBlk BlockNumber, oldSlot uint16, newBlk BlockNumber, newSlot uint16, xmax TransactionID, tupleBytes []byte, initPage bool, images ...Page) (LSN, error)
 
 // LogHeapPruneOptFunc emits one page-pruning redo record: the redirected, the
 // now-LP_DEAD and the now-unused line pointers (PruneResult's three lists).
@@ -889,6 +905,7 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 		slots:                    make([]Slot, cfg.Slots),
 		wal:                      cfg.WAL,
 		logFPI:                   cfg.LogPageImage,
+		logHintFPI:               cfg.LogHintPageImage,
 		logBtreeSplit:            cfg.LogBtreeSplit,
 		logHeapInsert:            cfg.LogHeapInsert,
 		logBtreeInsert:           cfg.LogBtreeInsert,
@@ -916,6 +933,7 @@ func NewPool(mgr *Manager, cfg PoolConfig) (*Pool, error) {
 		slotEvents:               make([]slotEventRing, cfg.Slots),
 	}
 	p.fullPageWrites.Store(cfg.FullPageWrites)
+	p.SetWALLogHints(false)
 	// Upstream defaults (pg_config_manual.h): DEFAULT_CHECKPOINT_FLUSH_AFTER=32,
 	// DEFAULT_BGWRITER_FLUSH_AFTER=64, DEFAULT_BACKEND_FLUSH_AFTER=0 (never
 	// enabled by default). initdb.Open overrides these from the live GUCs;
@@ -941,11 +959,11 @@ func (p *Pool) LogBtreeSplit() LogBtreeSplitFunc {
 	if p.logBtreeSplit == nil {
 		return nil
 	}
-	return func(rel RelFileNode, leftBlk, rightBlk BlockNumber, prePage, leftPage, rightPage Page, newItem []byte, sibBlk BlockNumber, sibPage Page, childBlk BlockNumber) (LSN, error) {
+	return func(rel RelFileNode, leftBlk, rightBlk BlockNumber, prePage, leftPage, rightPage Page, newItem []byte, sibBlk BlockNumber, sibPage Page, childBlk BlockNumber, images ...Page) (LSN, error) {
 		if p.relSkipsWAL(rel) {
 			return 0, nil
 		}
-		return p.logBtreeSplit(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk)
+		return p.logBtreeSplit(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk, images...)
 	}
 }
 
@@ -1066,11 +1084,11 @@ func (p *Pool) LogBtreeInsertUpper() LogBtreeInsertUpperFunc {
 	if p.logBtreeInsertUpper == nil {
 		return nil
 	}
-	return func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, childBlk BlockNumber) (LSN, error) {
+	return func(rel RelFileNode, blk BlockNumber, offnum uint16, item []byte, childBlk BlockNumber, images ...Page) (LSN, error) {
 		if p.relSkipsWAL(rel) {
 			return 0, nil
 		}
-		return p.logBtreeInsertUpper(rel, blk, offnum, item, childBlk)
+		return p.logBtreeInsertUpper(rel, blk, offnum, item, childBlk, images...)
 	}
 }
 
@@ -1135,11 +1153,11 @@ func (p *Pool) LogBtreeNewRoot() LogBtreeNewRootFunc {
 	if p.logBtreeNewRoot == nil {
 		return nil
 	}
-	return func(rel RelFileNode, rootBlk BlockNumber, rootPage Page, leftChildBlk BlockNumber, metaBlk BlockNumber, metaPage Page) (LSN, error) {
+	return func(rel RelFileNode, rootBlk BlockNumber, rootPage Page, leftChildBlk BlockNumber, metaBlk BlockNumber, metaPage Page, images ...Page) (LSN, error) {
 		if p.relSkipsWAL(rel) {
 			return 0, nil
 		}
-		return p.logBtreeNewRoot(rel, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage)
+		return p.logBtreeNewRoot(rel, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage, images...)
 	}
 }
 
@@ -2661,15 +2679,17 @@ func (p *Pool) Unpin(s *Slot) {
 	}
 }
 
-// MarkDirty flags the slot as having been mutated.
-// MarkDirtyHint sets the dirty bit WITHOUT the first-touch FPI or any
-// pd_lsn change (C3-S3: PG's MarkBufferDirtyHint analog for unlogged
-// hints — LP_DEAD index marks). The hint may reach disk via checkpoint/
-// eviction write-back; a crash simply loses it (advisory by contract,
-// design D2). Deliberately no maybeEmitFPI: an image would bump pd_lsn and
-// self-invalidate the D7 LSN re-verify, and hints are not WAL-logged in
-// PG either. Torn-write exposure is a 2-bit line-pointer flag within one
-// sector — the PG-without-checksums stance.
+// MarkDirtyHint marks s dirty for a hint (a heap hint bit, an LP_DEAD index
+// mark), which has no WAL record of its own: MarkBufferDirtyHint. A crash may
+// lose it.
+//
+// With data checksums (or wal_log_hints) a torn write of such a page would
+// fail its checksum with nothing in the WAL to repair it, so the first hint
+// after the checkpoint's redo pointer writes an XLOG_FPI_FOR_HINT and moves
+// pd_lsn. A page that is dirty already needs none: its first change logged an
+// image, or the running checkpoint still writes it under the old redo pointer.
+//
+// The caller holds the page's exclusive content lock.
 //
 // On a hot standby the page keeps the hint in memory only (SetHotStandby), as
 // MarkBufferDirtyHint does during recovery when hint bits need WAL.
@@ -2691,6 +2711,38 @@ func (p *Pool) MarkDirtyHint(s *Slot) {
 			}
 		}
 	}
+	if s.state.Load()&slotDirtyBit != 0 {
+		return
+	}
+	if p.hintsNeedWAL.Load() && p.logHintFPI != nil && p.fullPageWrites.Load() && !p.relSkipsWAL(s.tag.Rel) {
+		p.fpiPublishMu.RLock()
+		defer p.fpiPublishMu.RUnlock()
+		if p.needsImage(s) {
+			lsn, err := p.logHintFPI(s.tag.Rel, s.tag.Block, s.page)
+			if err != nil {
+				// The page stays clean, so the hint is not written.
+				p.logger.Warn("hint full-page-image WAL emit failed",
+					"rel", s.tag.Rel, "block", s.tag.Block, "err", err)
+				return
+			}
+			MustHeader(s.page).SetLSN(lsn)
+			s.nativeImageLSN.Store(uint64(lsn))
+		}
+	}
+	p.setDirty(s, evMarkDirty)
+}
+
+// SetWALLogHints is wal_log_hints: hints are logged as with data checksums
+// (XLogHintBitIsNeeded).
+func (p *Pool) SetWALLogHints(on bool) {
+	p.hintsNeedWAL.Store(on || p.mgr.cfg.ChecksumsEnabled)
+}
+
+// setDirty sets the dirty bit. For a logged change it is called before
+// fpiPublishMu is released: a checkpoint that publishes its redo pointer after
+// the record must find the page dirty, or neither the file nor the WAL to
+// replay would have the change (MarkBufferDirty comes before XLogInsert).
+func (p *Pool) setDirty(s *Slot, ev slotEventKind) {
 	for {
 		old := s.state.Load()
 		if old&slotDirtyBit != 0 {
@@ -2699,12 +2751,13 @@ func (p *Pool) MarkDirtyHint(s *Slot) {
 		newSt := old | slotDirtyBit
 		if s.state.CompareAndSwap(old, newSt) {
 			p.sharedDirtiedCount.Add(1)
-			p.traceSlotEvent(s.idx, evMarkDirty, s.tag, old, newSt)
+			p.traceSlotEvent(s.idx, ev, s.tag, old, newSt)
 			return
 		}
 	}
 }
 
+// MarkDirty flags the slot as having been mutated.
 func (p *Pool) MarkDirty(s *Slot) {
 	// M0131-S26 pd_lsn completeness guard (GOOPG_PDLSN_ASSERT=1, report-only):
 	// plain MarkDirty advances pd_lsn only as a side effect of the first-touch
@@ -2732,26 +2785,17 @@ func (p *Pool) MarkDirtyUnlogged(s *Slot, reason string) {
 }
 
 func (p *Pool) markDirtyCore(s *Slot, note string) {
-	p.maybeEmitFPI(s)
-	// Atomically set dirty bit.
-	for {
-		old := s.state.Load()
-		if old&slotDirtyBit != 0 {
-			return // already dirty
-		}
-		newSt := old | slotDirtyBit
-		if s.state.CompareAndSwap(old, newSt) {
-			p.sharedDirtiedCount.Add(1)
-			p.traceSlotEvent(s.idx, evMarkDirty, s.tag, old, newSt)
-			return
-		}
+	if p.logFPI == nil || !p.fullPageWrites.Load() || p.relSkipsWAL(s.tag.Rel) {
+		p.setDirty(s, evMarkDirty)
+		return
 	}
+	p.fpiPublishMu.RLock()
+	defer p.fpiPublishMu.RUnlock()
+	p.maybeEmitFPI(s)
+	p.setDirty(s, evMarkDirty)
 }
 
-// MarkDirtyHintBit marks s dirty for a hint-bit-only write. Unlike MarkDirty,
-// it does NOT call maybeEmitFPI: hint bits are re-derived from pg_xact on
-// crash recovery and are never WAL-logged. The page is flushed to disk at
-// checkpoint time, persisting the cached bits for future restarts.
+// MarkDirtyHintBit marks s dirty for a hint-bit-only write (MarkDirtyHint).
 func (p *Pool) MarkDirtyHintBit(s *Slot) {
 	// Unified with MarkDirtyHint (C3-S3 review: identical CAS twin, and
 	// heap hint bits share the same commit-durability dependency — the
@@ -2779,55 +2823,7 @@ func (p *Pool) MarkDirtyWithLSNLocked(s *Slot, lsn LSN) {
 }
 
 func (p *Pool) markDirtyWithLSNCommon(s *Slot) {
-	// Set dirty bit. The caller already stamped pd_lsn (> published redo),
-	// which is what suppresses redundant images this epoch under the
-	// pd_lsn<=redo test — no per-slot flag to maintain.
-	for {
-		old := s.state.Load()
-		if old&slotDirtyBit != 0 {
-			break
-		}
-		newSt := old | slotDirtyBit
-		if s.state.CompareAndSwap(old, newSt) {
-			p.sharedDirtiedCount.Add(1)
-			p.traceSlotEvent(s.idx, evMarkDirtyWithLSNLocked, s.tag, old, newSt)
-			break
-		}
-	}
-}
-
-// MarkDirtyCoveredByRecordLocked is for the SECONDARY page of a multi-page
-// change record: a page this backend mutated, whose mutation is described by a
-// WAL record that another page's MarkDirty* call emitted (M0131-S26). The
-// canonical case is the cross-page heap UPDATE — one xl_heap_update covers the
-// old page's xmax stamp and the new page's tuple insert, but only the new page
-// goes through MarkDirtyLogicalChange.
-//
-// Two invariants make the explicit stamp mandatory rather than cosmetic:
-//
-//   - WAL-before-data. flushSlots flushes WAL only up to max(pd_lsn) over the
-//     batch (see the flushTo computation). A secondary page left at a stale
-//     pd_lsn can therefore reach disk BEFORE the record that explains its
-//     mutation is durable — a crash then exposes a heap page whose xmax stamp
-//     has no WAL behind it.
-//   - Redo skip. PG's redo skips a record for a page whose pd_lsn is already at
-//     or past it (`if (lsn <= PageGetLSN(page)) return BLK_DONE`). A stale
-//     pd_lsn is the safe direction for an idempotent stamp, but it makes the
-//     page's LSN a lie about which records it contains, and any real PG
-//     replaying goopg's stream over this page (M0131-S27's lane) re-applies.
-//
-// Unlike MarkDirtyWithLSNLocked this does NOT advance nativeImageLSN: no image
-// of THIS page was written at lsn, so the FPI watermark must stay where
-// maybeEmitFPI left it, or the page's next first-touch image is suppressed.
-// pd_lsn is raised, never lowered — maybeEmitFPI may have just stamped a
-// larger FPI LSN. Caller holds s.contentMu (the "Locked" suffix).
-func (p *Pool) MarkDirtyCoveredByRecordLocked(s *Slot, lsn LSN) {
-	// First-touch image for THIS page, exactly as plain MarkDirty would.
-	p.maybeEmitFPI(s)
-	if h := MustHeader(s.page); h.LSN() < lsn {
-		h.SetLSN(lsn)
-	}
-	p.markDirtyWithLSNCommon(s)
+	p.setDirty(s, evMarkDirtyWithLSNLocked)
 }
 
 // MarkDirtyForceFPI emits a fresh full-page image, overriding any stale FPI.
@@ -2841,96 +2837,100 @@ func (p *Pool) MarkDirtyCoveredByRecordLocked(s *Slot, lsn LSN) {
 // entries of a CREATE EXTENSION (M0149-0029e).
 func (p *Pool) MarkDirtyForceFPI(s *Slot) {
 	if p.logFPI == nil || p.relSkipsWAL(s.tag.Rel) {
-		for {
-			old := s.state.Load()
-			if old&slotDirtyBit != 0 {
-				return
-			}
-			if s.state.CompareAndSwap(old, old|slotDirtyBit) {
-				p.sharedDirtiedCount.Add(1)
-				return
-			}
-		}
+		p.setDirty(s, evMarkDirty)
+		return
 	}
+	p.fpiPublishMu.RLock()
+	defer p.fpiPublishMu.RUnlock()
 	tag := s.tag
-
 	pageCopy := make(Page, BlockSize)
 	copy(pageCopy, s.page)
-	lsn, err := p.logFPI(tag.Rel, tag.Block, pageCopy)
-	if err != nil {
-		for {
-			old := s.state.Load()
-			if old&slotDirtyBit != 0 {
-				return
-			}
-			if s.state.CompareAndSwap(old, old|slotDirtyBit) {
-				p.sharedDirtiedCount.Add(1)
-				return
-			}
-		}
+	if lsn, err := p.logFPI(tag.Rel, tag.Block, pageCopy); err == nil {
+		MustHeader(s.page).SetLSN(lsn)
+		s.nativeImageLSN.Store(uint64(lsn))
 	}
-	MustHeader(s.page).SetLSN(lsn)
-	s.nativeImageLSN.Store(uint64(lsn))
-	for {
-		old := s.state.Load()
-		if old&slotDirtyBit != 0 {
-			break
-		}
-		if s.state.CompareAndSwap(old, old|slotDirtyBit) {
-			p.sharedDirtiedCount.Add(1)
-			break
-		}
-	}
+	p.setDirty(s, evMarkDirty)
 }
 
-// MarkDirtyChangeRecordImage is MarkDirtyChangeRecord for an emitter that
-// can carry the full-page write itself: when the page needs an image (its
-// first change since the checkpoint's redo pointer) the emitter receives a
-// copy of the page and attaches it to its own record, as XLogRecordAssemble
-// does for a registered buffer that needs a backup block; otherwise it
-// receives nil. The change record is therefore always written — never
-// replaced by a separate XLOG_FPI — so a standby still sees what the record
-// is (a prune's cleanup lock and conflict horizon). M0149-0031f.
-func (p *Pool) MarkDirtyChangeRecordImage(s *Slot, emitter func(image Page) (LSN, error)) error {
+// ChangeBlock is one page of a change record that registers several.
+type ChangeBlock struct {
+	Slot *Slot // nil: the record does not register this block
+	// WillInit: redo rebuilds the page from the record alone
+	// (REGBUF_WILL_INIT), so it never needs an image.
+	WillInit bool
+}
+
+// LogChange writes one WAL record for a change of several pages. blocks[i] is
+// the record's block reference i. As XLogRecordAssemble does, it decides for
+// each page alone whether this is its first change since the redo pointer; the
+// emitter receives those pages in images (nil for the others) and attaches
+// them to the record itself. A separate XLOG_FPI after the record does not do:
+// replay would apply the change to the torn page first.
+//
+// The pages already have the change, and the caller holds their exclusive
+// content locks. The emitter must not keep the images: they are the buffers.
+func (p *Pool) LogChange(emitter func(images []Page) (LSN, error), blocks ...ChangeBlock) error {
 	p.fpiPublishMu.RLock()
-	err := func() error {
-		if p.relSkipsWAL(s.tag.Rel) {
+	defer p.fpiPublishMu.RUnlock()
+	images := make([]Page, len(blocks))
+	for i, b := range blocks {
+		if b.Slot == nil {
+			continue
+		}
+		if p.relSkipsWAL(b.Slot.tag.Rel) {
+			for _, b := range blocks {
+				if b.Slot != nil {
+					p.setDirty(b.Slot, evMarkDirtyChangeRecord)
+				}
+			}
 			return nil
 		}
-		var image Page
-		withImage := p.needsImage(s) && p.fullPageWrites.Load()
-		if withImage {
-			image = make(Page, BlockSize)
-			copy(image, s.page)
+		if !b.WillInit && p.needsImage(b.Slot) && p.fullPageWrites.Load() {
+			images[i] = b.Slot.page
 		}
-		lsn, err := emitter(image)
-		if err != nil {
-			return err
-		}
-		MustHeader(s.page).SetLSN(lsn)
-		if withImage || p.needsImage(s) {
-			// The record carries the image (or, with full_page_writes off,
-			// stands in for it as the legacy path does).
-			s.nativeImageLSN.Store(uint64(lsn))
-		}
-		return nil
-	}()
-	p.fpiPublishMu.RUnlock()
+	}
+	lsn, err := emitter(images)
 	if err != nil {
 		return err
 	}
-	for {
-		old := s.state.Load()
-		if old&slotDirtyBit != 0 {
-			break
-		}
-		newSt := old | slotDirtyBit
-		if s.state.CompareAndSwap(old, newSt) {
-			p.sharedDirtiedCount.Add(1)
-			p.traceSlotEvent(s.idx, evMarkDirtyChangeRecord, s.tag, old, newSt)
-			break
+	for _, b := range blocks {
+		if b.Slot != nil {
+			p.stampChange(b.Slot, lsn, b.WillInit)
 		}
 	}
+	return nil
+}
+
+// stampChange gives a page the LSN of the record that holds its change, and
+// marks it dirty. The caller holds fpiPublishMu.
+func (p *Pool) stampChange(s *Slot, lsn LSN, willInit bool) {
+	MustHeader(s.page).SetLSN(lsn)
+	if willInit || p.needsImage(s) {
+		// The record holds the page. With full_page_writes off it counts
+		// too, as pd_lsn does in XLogRecordAssemble.
+		s.nativeImageLSN.Store(uint64(lsn))
+	}
+	p.setDirty(s, evMarkDirtyChangeRecord)
+}
+
+// MarkDirtyChangeRecordImage is LogChange for a record with one page: image is
+// that page when the record must carry it, else nil.
+func (p *Pool) MarkDirtyChangeRecordImage(s *Slot, emitter func(image Page) (LSN, error)) error {
+	p.fpiPublishMu.RLock()
+	defer p.fpiPublishMu.RUnlock()
+	if p.relSkipsWAL(s.tag.Rel) {
+		p.setDirty(s, evMarkDirtyChangeRecord)
+		return nil
+	}
+	var image Page
+	if p.needsImage(s) && p.fullPageWrites.Load() {
+		image = s.page
+	}
+	lsn, err := emitter(image)
+	if err != nil {
+		return err
+	}
+	p.stampChange(s, lsn, false)
 	return nil
 }
 
@@ -2944,43 +2944,17 @@ func (p *Pool) MarkDirtyChangeRecordImage(s *Slot, emitter func(image Page) (LSN
 // state) — and it is the page's image watermark. M-NIGHTLY
 // AI-20261211-003156-001.
 func (p *Pool) MarkDirtyWillInitRecord(s *Slot, emitter func() (LSN, error)) error {
-	p.fpiPublishMu.RLock()
-	err := func() error {
-		if p.relSkipsWAL(s.tag.Rel) {
-			return nil
-		}
-		lsn, err := emitter()
-		if err != nil {
-			return err
-		}
-		MustHeader(s.page).SetLSN(lsn)
-		s.nativeImageLSN.Store(uint64(lsn))
-		return nil
-	}()
-	p.fpiPublishMu.RUnlock()
-	if err != nil {
-		return err
-	}
-	for {
-		old := s.state.Load()
-		if old&slotDirtyBit != 0 {
-			break
-		}
-		newSt := old | slotDirtyBit
-		if s.state.CompareAndSwap(old, newSt) {
-			p.sharedDirtiedCount.Add(1)
-			p.traceSlotEvent(s.idx, evMarkDirtyChangeRecord, s.tag, old, newSt)
-			break
-		}
-	}
-	return nil
+	return p.LogChange(func([]Page) (LSN, error) { return emitter() }, ChangeBlock{Slot: s, WillInit: true})
 }
 
-// MarkDirtyChangeRecord is the change-record-aware variant of MarkDirty.
+// MarkDirtyChangeRecord is for a change whose record is itself a page image:
+// a page that needs an image gets the XLOG_FPI instead of the emitter's record.
+// A record that means anything more goes through MarkDirtyChangeRecordImage.
 func (p *Pool) MarkDirtyChangeRecord(s *Slot, emitter func() (LSN, error)) error {
 	// RLock spans the FPI decision AND the record append so a concurrent
 	// redo publication cannot land between them (PublishRedoBarrier).
 	p.fpiPublishMu.RLock()
+	defer p.fpiPublishMu.RUnlock()
 	err := func() error {
 		tag := s.tag
 		if p.relSkipsWAL(tag.Rel) {
@@ -3020,85 +2994,17 @@ func (p *Pool) MarkDirtyChangeRecord(s *Slot, emitter func() (LSN, error)) error
 		}
 		return nil
 	}()
-	p.fpiPublishMu.RUnlock()
 	if err != nil {
 		return err
 	}
-
-	for {
-		old := s.state.Load()
-		if old&slotDirtyBit != 0 {
-			break
-		}
-		newSt := old | slotDirtyBit
-		if s.state.CompareAndSwap(old, newSt) {
-			p.sharedDirtiedCount.Add(1)
-			p.traceSlotEvent(s.idx, evMarkDirtyChangeRecord, s.tag, old, newSt)
-			break
-		}
-	}
-	return nil
-}
-
-// MarkDirtyLogicalChange is the logical-decoding-aware variant of MarkDirtyChangeRecord.
-func (p *Pool) MarkDirtyLogicalChange(s *Slot, emitter func() (LSN, error)) error {
-	if emitter == nil {
-		return fmt.Errorf("MarkDirtyLogicalChange: emitter required")
-	}
-	// RLock spans decision + both appends (see MarkDirtyChangeRecord).
-	p.fpiPublishMu.RLock()
-	err := func() error {
-		tag := s.tag
-		if p.relSkipsWAL(tag.Rel) {
-			return nil // RelationNeedsWAL is false: no record (M0149-0003)
-		}
-		needFPI := p.needsImage(s)
-
-		lsn, err := emitter()
-		if err != nil {
-			return err
-		}
-		MustHeader(s.page).SetLSN(lsn)
-
-		if needFPI && p.logFPI != nil && p.fullPageWrites.Load() {
-			pageCopy := make(Page, BlockSize)
-			copy(pageCopy, s.page)
-			fpiLSN, fpiErr := p.logFPI(tag.Rel, tag.Block, pageCopy)
-			if fpiErr != nil {
-				return fpiErr
-			}
-			MustHeader(s.page).SetLSN(fpiLSN)
-			s.nativeImageLSN.Store(uint64(fpiLSN))
-		}
-		return nil
-	}()
-	p.fpiPublishMu.RUnlock()
-	if err != nil {
-		return err
-	}
-
-	for {
-		old := s.state.Load()
-		if old&slotDirtyBit != 0 {
-			break
-		}
-		if s.state.CompareAndSwap(old, old|slotDirtyBit) {
-			p.sharedDirtiedCount.Add(1)
-			break
-		}
-	}
+	p.setDirty(s, evMarkDirtyChangeRecord)
 	return nil
 }
 
 // maybeEmitFPI runs the FPI side-effect of MarkDirty for the first
-// mutation of a page since the published redo pointer.
+// mutation of a page since the published redo pointer. The caller holds
+// fpiPublishMu.
 func (p *Pool) maybeEmitFPI(s *Slot) {
-	if p.logFPI == nil || !p.fullPageWrites.Load() || p.relSkipsWAL(s.tag.Rel) {
-		return
-	}
-	// RLock spans decision + append (see MarkDirtyChangeRecord).
-	p.fpiPublishMu.RLock()
-	defer p.fpiPublishMu.RUnlock()
 	if !p.needsImage(s) {
 		return
 	}

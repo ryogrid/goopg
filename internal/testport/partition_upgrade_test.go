@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -166,7 +167,9 @@ UNION ALL SELECT count(*) FROM hh;`
 
 	out := checkPartitions(t, bin, dir, 1)
 	for _, want := range []string{oldOverlap[:strings.Index(oldOverlap, "\n")], "postgres: public.dt_d: 46 rows belong into other partitions\n",
-		"postgres: public.num_d: 5 rows belong into other partitions\n", "postgres: public.ic: the catalog has old names"} {
+		"postgres: public.num_d: 5 rows belong into other partitions\n", "postgres: public.ic: the catalog has old names",
+		"postgres: public.dt: PostgreSQL does not see the rows of its child tables; --convert corrects it\n",
+		"other: pg_depend: PostgreSQL would not find all of its rows through an index; --convert corrects it\n"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in\n%s", want, out)
 		}
@@ -176,12 +179,15 @@ UNION ALL SELECT count(*) FROM hh;`
 	}
 	out = checkPartitions(t, bin, dir, 1, "--move", "--convert")
 	for _, want := range []string{oldOverlap[:strings.Index(oldOverlap, "\n")], "postgres: public.dt: moved 46 rows out of public.dt_d, converted\n", "other: public.\"Od d\": converted\n",
-		"postgres: public.h: converted\n", "2 partitioned tables have problems"} {
+		"postgres: public.h: converted\n", "postgres: public.dt: noted for PostgreSQL that it has child tables\n",
+		"other: pg_depend: built its indexes anew\n", "2 partitioned tables have problems"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("no %q in\n%s", want, out)
 		}
 	}
-	if out = checkPartitions(t, bin, dir, 1); out != oldOverlap+"2 partitioned tables have problems\n" {
+	// What it could not convert lacks what PostgreSQL needs too.
+	out = regexp.MustCompile(`(?m)^postgres: public\.(ov|ln)(_\d)?: .*; --convert corrects it\n`).ReplaceAllString(checkPartitions(t, bin, dir, 1), "")
+	if out != oldOverlap+"2 partitioned tables have problems\n" {
 		t.Errorf("after the repair:\n%s", out)
 	}
 
@@ -216,7 +222,59 @@ UNION ALL SELECT count(*) FROM hh;`
 	if got := placement("hh"); got != hh {
 		t.Errorf("hh changed")
 	}
+	// PostgreSQL looks for partitions and children only where the catalog says
+	// that there are any. It cannot read en: goopg stores the labels of enums.
+	counts := func(n *tapnode.Node) string {
+		return n.SafePSQL("postgres", n.SafePSQL("postgres", `SELECT string_agg(format('SELECT %L, count(*) FROM %s', oid::regclass, oid::regclass), ' UNION ALL ' ORDER BY oid)
+FROM pg_class WHERE oid >= 16384 AND relname <> 'en' AND (relkind = 'p' OR oid IN (SELECT inhparent FROM pg_inherits)) AND relkind IN ('r', 'p')`))
+	}
+	want := counts(n)
 	n.Stop("fast")
+	back := tapnode.ColdStartPG(t, n, "back")
+	if got := counts(back); got != want || !strings.Contains(want, "ip|") {
+		t.Errorf("PostgreSQL's counts:\n%s\ngoopg's:\n%s", got, want)
+	}
+	if got := back.SafePSQL("postgres", "SELECT count(*) FROM pg_class c WHERE relkind IN ('I', 'p') AND NOT relhassubclass"); got != "0" {
+		t.Errorf("%s partitioned tables or indexes without relhassubclass", got)
+	}
+	for _, db := range []string{"postgres", "other"} {
+		if got := catalogIndexMisses(back, db); got != "" {
+			t.Errorf("%s: rows not found through their index: %s", db, got)
+		}
+	}
+}
+
+// TestPort_InheritanceForPostgres: PostgreSQL finds the children in a data
+// directory of goopg.
+func TestPort_InheritanceForPostgres(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts servers")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	n := tapnode.NewGoopg(t, repo, "inherit")
+	n.Start()
+	for _, db := range []string{"postgres", "other"} {
+		if db == "other" {
+			n.SafePSQL("postgres", "CREATE DATABASE other")
+		}
+		n.SafePSQL(db, `CREATE TABLE p (a int); CREATE TABLE c1 () INHERITS (p); CREATE TABLE c11 () INHERITS (c1); INSERT INTO c11 VALUES (1);
+CREATE TABLE q (a int); CREATE TABLE c2 (b int, a int); INSERT INTO c2 VALUES (0, 2); ALTER TABLE c2 INHERIT q; ALTER TABLE q ADD COLUMN c int DEFAULT 3;
+CREATE TABLE r (a int); CREATE TABLE c3 (a int); INSERT INTO c3 VALUES (4);
+CREATE TABLE s (a int); CREATE TABLE c4 () INHERITS (s); INSERT INTO c4 VALUES (5);`)
+		n.SafePSQL(db, `BEGIN; ALTER TABLE c3 INHERIT r; ALTER TABLE c4 NO INHERIT s; COMMIT`)
+	}
+	const show = `SELECT * FROM p; SELECT * FROM q; SELECT * FROM r; SELECT count(*) FROM s; SELECT inhrelid::regclass, inhparent::regclass, inhseqno FROM pg_inherits ORDER BY 1`
+	const want = "1\n2|3\n4\n0\nc1|p|1\nc11|c1|1\nc2|q|1\nc3|r|1"
+	n.Stop("fast")
+	back := tapnode.ColdStartPG(t, n, "back")
+	for _, db := range []string{"postgres", "other"} {
+		if got := back.SafePSQL(db, show); got != want {
+			t.Errorf("%s:\n%s", db, got)
+		}
+		// Its own ALTER TABLE accepts the rows of pg_inherits and pg_depend.
+		back.SafePSQL(db, "ALTER TABLE c3 NO INHERIT r; ALTER TABLE c4 INHERIT s; DROP TABLE p CASCADE")
+	}
 }
 
 // TestPort_CheckPartitionsStrayRows: rows in the heap of a partitioned table

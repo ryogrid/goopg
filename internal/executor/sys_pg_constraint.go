@@ -384,11 +384,15 @@ func buildPGConstraintRowForUnique(tbl *catalog.Table, idx *catalog.Index) (Row,
 			}
 		}
 	}
+	contype := "u"
+	if idx.Primary {
+		contype = "p"
+	}
 	return Row{
 		NewIntDatum(int64(idx.OID)),                    // 1  oid
 		NewStringDatum(idx.Name),                       // 2  conname
 		NewIntDatum(int64(catalog.PublicNamespaceOID)), // 3  connamespace
-		NewStringDatum("u"),                            // 4  contype
+		NewStringDatum(contype),                        // 4  contype
 		NewBoolDatum(idx.Deferrable),                   // 5  condeferrable
 		NewBoolDatum(idx.InitiallyDeferred),            // 6  condeferred
 		NewBoolDatum(true),                             // 7  conenforced
@@ -576,8 +580,9 @@ func stampPrimaryKeyConstraintRow(ctx *Context, dbOid, relOID uint32, xmax stora
 }
 
 // rewritePrimaryKeyRow writes back what stampPrimaryKeyConstraintRow returned,
-// with today's column numbers. The row of a key that is gone stays deleted.
-func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) error {
+// with today's column numbers. The row of a key that is gone stays deleted; it
+// returns false then.
+func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) (bool, error) {
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if idx.OID != uint32(row[10].Int) {
 			continue
@@ -588,13 +593,13 @@ func rewritePrimaryKeyRow(ctx *Context, tbl *catalog.Table, row Row) error {
 		}
 		conkey, err := int2ArrayDatum(keys)
 		if err != nil {
-			return err
+			return false, err
 		}
 		row[1], row[20] = NewStringDatum(idx.Name), conkey
 		_, err = writeHeapRowCanonical(ctx, pgConstraintTableRel(ctx), PGConstraintColumnsPG18(), row)
-		return err
+		return true, err
 	}
-	return nil
+	return false, nil
 }
 
 // writeNotNullConstraintRow journals one named NOT NULL constraint as a

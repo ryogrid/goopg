@@ -591,7 +591,6 @@ func insertIntoSingleLeafRoot(ctx *Context, indexOID uint32, rel storage.RelFile
 		ctx.Pool.Unpin(slot)
 		return fmt.Errorf("line pointer count sys btree %d: %w", indexOID, err)
 	}
-	newKey := indexTuple[sysIndexTupleHoff:]
 	insertSlot := uint16(count + 1)
 	for i := 1; i <= count; i++ {
 		raw, err := storage.PageGetItemRawAllowDeadNoCopy(page, uint16(i))
@@ -603,8 +602,7 @@ func insertIntoSingleLeafRoot(ctx *Context, indexOID uint32, rel storage.RelFile
 		if len(raw) <= sysIndexTupleHoff {
 			continue
 		}
-		existingKey := raw[sysIndexTupleHoff:]
-		if cmp(newKey, existingKey) < 0 {
+		if cmpSysBtreeLeaf(indexTuple, raw, cmp) < 0 {
 			insertSlot = uint16(i)
 			break
 		}

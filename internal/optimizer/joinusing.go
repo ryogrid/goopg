@@ -243,3 +243,44 @@ func oldJoinOrder(bindings []rangeBinding, exprs []Expr, schema Schema) {
 		exprs[at], schema[at] = e[i], s[i]
 	}
 }
+
+// joinedContext is the scope of the join j of left and right, whose columns
+// follow left's. j.Using becomes the names that the join merges.
+func joinedContext(j *parser.JoinExpr, left, right *resolveContext) (*resolveContext, error) {
+	n := len(left.bindings)
+	joined, using, err := joinBindings(*j, left.bindings, right.bindings)
+	if err != nil {
+		return nil, err
+	}
+	j.Using = using
+	bindings := slices.Concat(left.bindings, right.bindings)
+	bindings[n].joined, bindings[0].joined = nil, joined
+	if len(using) > 0 {
+		// buildMergedJoinVar (parse_clause.c): the merged column is the
+		// right side's for a RIGHT JOIN, COALESCE of both for a FULL JOIN
+		// and the left side's otherwise. The unqualified name does not mean the
+		// other side's; right itself, which the join's condition uses, has it.
+		hide := bindings[n:]
+		if j.WrittenType() == parser.JoinRight {
+			hide = bindings[:n]
+		}
+		for i := range hide {
+			hide[i].usingHidden = append(slices.Clip(hide[i].usingHidden), using...)
+		}
+		if j.WrittenType() == parser.JoinFull {
+			for _, col := range using {
+				if err := mergeFullColumn(j.Pos(), col, bindings, left, right); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	ctx := newResolveContext(bindings, right.schema, left.settings)
+	ctx.cat, ctx.rtScope = left.cat, left.rtScope
+	if j.UsingAlias != "" {
+		if err := addUsingAlias(*j, using, ctx); err != nil {
+			return nil, err
+		}
+	}
+	return ctx, nil
+}

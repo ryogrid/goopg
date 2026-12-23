@@ -299,6 +299,7 @@ func waitForXact(ctx *Context, xid storage.TransactionID) *ExecError {
 			wfgDebugActivity.CompareAndSwap(nil, ctx.Activity)
 		}
 		// The transactions are the nodes of the graph, not their parts.
+		defer ctx.noteLockWaiter(ctx.Tx.XID)()
 		if registerWFGAndCheckCycle(ctx.Tx.XID, ctx.TxnMgr.TopLevelXid(xid)) {
 			return errDeadlock()
 		}

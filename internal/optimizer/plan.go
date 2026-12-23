@@ -136,6 +136,9 @@ type MergeWholeRowRef struct {
 	// Columns are those of the row, and star, if set, the order they are shown in.
 	Columns []catalog.Column
 	star    []int
+	// Computed are fields that are not columns of the row: Ordinals has -1-i
+	// for the i-th.
+	Computed []Expr
 }
 
 // Ordinals lists the positions in the row of the composite's fields.
@@ -149,6 +152,17 @@ func (e *MergeWholeRowRef) Ordinals() []int {
 	}
 	return out
 }
+
+// ReturningExpr is an expression of a view's column in the old or new row of
+// RETURNING. It is NULL if there is no such row.
+type ReturningExpr struct {
+	pos   int
+	IsOld bool
+	Arg   Expr
+}
+
+func (e *ReturningExpr) Pos() int { return e.pos }
+func (*ReturningExpr) exprNode()  {}
 
 func (e *MergeWholeRowRef) Pos() int { return e.pos }
 func (*MergeWholeRowRef) exprNode()  {}
@@ -837,6 +851,8 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// RowTypeName names that type (rowTypeName).
+	RowTypeName string
 }
 
 func (e *RowExpr) Pos() int { return e.pos }
@@ -3180,15 +3196,17 @@ type Insert struct {
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
 
-	// ViewCheckQual/ViewCheckName are set when this INSERT's original target
+	// ViewCheckNames are the views whose conditions ViewCheckQual joins with AND,
+	// the last operand being that of the last one.
+	// ViewCheckQual/ViewCheckNames are set when this INSERT's original target
 	// was a `WITH CHECK OPTION` view that was rewritten onto Table (its
 	// auto-updatable base relation, see viewAutoUpdatableChain). The executor
 	// evaluates ViewCheckQual against each finalized row and raises 44000
 	// ("new row violates check option for view") when it isn't true — mirrors
 	// execMain.c's WCO_VIEW_CHECK. nil when the target wasn't a CHECK OPTION
 	// view. M0119-0004 slice-365 follow-up.
-	ViewCheckQual Expr
-	ViewCheckName string
+	ViewCheckQual  Expr
+	ViewCheckNames []string
 
 	// Foreign is set if Table is a foreign table (foreignmodify.go).
 	Foreign *ForeignTarget
@@ -3456,10 +3474,10 @@ type Update struct {
 	FromSchema Schema // combined schema of all FROM tables
 	FromPred   Expr   // WHERE predicate over combined row (nil = no filter)
 
-	// ViewCheckQual/ViewCheckName — see Insert.ViewCheckQual. Evaluated
+	// ViewCheckQual/ViewCheckNames — see Insert.ViewCheckQual. Evaluated
 	// against the post-SET row before it is written back.
-	ViewCheckQual Expr
-	ViewCheckName string
+	ViewCheckQual  Expr
+	ViewCheckNames []string
 
 	// Foreign is as in Insert. Set and the From fields are empty then.
 	Foreign *ForeignTarget
@@ -3546,6 +3564,12 @@ type Merge struct {
 	Target          *catalog.Table
 	Only            bool // MERGE INTO ONLY
 	Source          Node // USING clause scan
+	// A target that a view names: what its row has to meet to be one, and the
+	// view's check of a new row. TargetRows is set if Target is a view with
+	// INSTEAD OF triggers.
+	TargetQual, ViewCheckQual Expr
+	ViewCheckNames            []string
+	TargetRows                Node
 	On              Expr // join condition (source cols at offset len(Target.Columns))
 	Clauses         []*MergeWhenClause
 	Returning       []Expr // RETURNING expressions (nil if absent)
@@ -3557,7 +3581,7 @@ type Merge struct {
 // as statements on the target. Their expressions read the rows of target and
 // source together, as those of UPDATE ... FROM.
 func (n *Merge) UpdateAction(c *MergeWhenClause) *Update {
-	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet}
+	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet, ViewCheckQual: n.ViewCheckQual, ViewCheckNames: n.ViewCheckNames}
 }
 
 func (n *Merge) DeleteAction() *Delete {

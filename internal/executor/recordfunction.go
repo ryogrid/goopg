@@ -148,9 +148,16 @@ func isOneRecord(ctx *Context, cols []catalog.Column) bool {
 	if len(cols) != 1 || cols[0].Type.IsArray {
 		return false
 	}
-	name := cols[0].Type.Name
-	_, composite := compositeCastTarget(ctx, name)
-	return composite || strings.EqualFold(name, "record")
+	return isRowType(ctx, cols[0].Type)
+}
+
+// isRowType is type_is_rowtype.
+func isRowType(ctx *Context, t catalog.Type) bool {
+	if strings.EqualFold(t.Name, "record") {
+		return true
+	}
+	_, ok := catalog.CompositeColumns(ctxPlanCatalogBase(ctx), t)
+	return ok
 }
 
 // makesRecord reports that the columns of the last statement of r make up the

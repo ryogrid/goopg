@@ -560,9 +560,10 @@ func renamed(cols, aliases []string) []string {
 // owner, or the running user if it is a security_invoker view
 // (RelationBuildRuleLock), also when another view names it.
 func (c *permCollector) asOwnerOf(v *catalog.Table, read func()) {
-	role, set, depth := c.role, c.roleSet, c.depth
-	defer func() { c.role, c.roleSet, c.depth = role, set, depth; c.views-- }()
-	defer ignoreSchemaUsage(c.cat)()
+	role, set, depth, cat := c.role, c.roleSet, c.depth, c.cat
+	defer func() { c.role, c.roleSet, c.depth, c.cat = role, set, depth, cat; c.views-- }()
+	defer ignoreSchemaUsage(cat)()
+	c.cat = ViewCatalog(cat, v)
 	c.views++
 	c.depth += 100 // after the query's own
 	c.role, c.roleSet = v.Owner, true
@@ -611,7 +612,14 @@ func (c *permCollector) throughView(p *RelPermission) {
 	if v.View == nil || v.IsMatView {
 		return
 	}
-	if _, _, _, simple := viewAutoUpdatableChain(v, c.cat); !simple {
+	var cmds viewCmds
+	for cmd, does := range map[viewCmds]bool{viewCmdInsert: p.Insert, viewCmdUpdate: p.Update, viewCmdDelete: p.Delete} {
+		if does {
+			cmds |= cmd
+		}
+	}
+	lvl, _, why := viewLevelOf(v, ViewCatalog(c.cat, v), cmds)
+	if hasInsteadOf(v, cmds) || why != "" {
 		// INSTEAD OF triggers: all but INSERT read the view.
 		if p.Update || p.Delete {
 			c.viewBody(v)
@@ -633,12 +641,14 @@ func (c *permCollector) throughView(p *RelPermission) {
 			c.perms = c.perms[:n] // an INSERT does not evaluate the condition
 		}
 		b.perm.Select, b.perm.Insert, b.perm.Update, b.perm.Delete = p.Select, p.Insert, p.Update, p.Delete
-		if m, ok := viewColumnMap(v.View.Targets, rv, t, v); ok {
-			for _, i := range p.Inserted {
-				b.perm.Inserted = append(b.perm.Inserted, m[i])
+		for _, i := range p.Inserted {
+			if n := lvl.next[i]; n >= 0 {
+				b.perm.Inserted = append(b.perm.Inserted, n)
 			}
-			for _, i := range p.Updated {
-				b.perm.Updated = append(b.perm.Updated, m[i])
+		}
+		for _, i := range p.Updated {
+			if n := lvl.next[i]; n >= 0 {
+				b.perm.Updated = append(b.perm.Updated, n)
 			}
 		}
 		c.throughView(b.perm)

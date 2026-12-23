@@ -77,9 +77,6 @@ func sequenceRelation(cat catalog.Catalog, name string, dbOid uint32) *catalog.T
 		return nil
 	}
 	schema, bare := splitSeqName(name)
-	if !strings.Contains(name, ".") {
-		schema = ""
-	}
 	if tbl, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: bare}, dbOid); ok && tbl.IsSequence {
 		return tbl
 	}
@@ -112,7 +109,7 @@ func columnSequence(cat catalog.Catalog, tbl *catalog.Table, column string, dbOi
 			return ""
 		}
 		if parent, ok := im.PartitionParentOf(tbl.OID); ok {
-			if p, ok := im.LookupTableByOID(parent); ok {
+			if p, ok := im.LookupTableByOID(parent, dbOid); ok {
 				return columnSequence(cat, p, column, dbOid)
 			}
 		}
@@ -211,7 +208,7 @@ func sequenceDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
 				}
 				rel, ok := lookupTableOnSearchPath(ctx, parser.ObjectName{Schema: schema, Name: bare}, dbOid)
 				if !ok && schema == "" {
-					rel, ok = im.LookupTable(parser.ObjectName{Schema: tbl.Schema, Name: bare}, dbOid)
+					rel, ok = im.LookupTable(catalog.ExplicitName(tbl.Schema, bare), dbOid)
 				}
 				if ok && rel.OID == seq.OID {
 					found = append(found, sequenceDefault{tbl, tbl.Columns[i].Name, name, seq.Schema, schema != ""})
@@ -283,9 +280,6 @@ func serialBaseType(serial string) string {
 // sequenceReference is the text regclassin reads as this sequence.
 func sequenceReference(seq *catalog.Table) string {
 	schema := cmp.Or(seq.Schema, "public")
-	if seq.Temp {
-		schema = ""
-	}
 	return quoteQualifiedIdentifier(schema, seq.Name)
 }
 
@@ -365,7 +359,7 @@ func serialSequence(ctx *Context, table, column string) (Datum, error) {
 	}
 	seq := sequenceRelation(ctx.Catalog, names[0], ctxSeqDBOid(ctx))
 	if seq.Temp {
-		return NewStringDatum(quoteQualifiedIdentifier("pg_temp_"+strings.TrimPrefix(seq.TempOwner, "s"), seq.Name)), nil
+		return NewStringDatum(quoteQualifiedIdentifier("pg_temp", seq.Name)), nil // get_namespace_name_or_temp
 	}
 	return NewStringDatum(quoteQualifiedIdentifier(cmp.Or(seq.Schema, "public"), seq.Name)), nil
 }

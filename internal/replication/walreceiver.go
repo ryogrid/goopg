@@ -76,6 +76,9 @@ type WalReceiverConfig struct {
 	// back to 10s, matching upstream's default
 	// `wal_receiver_status_interval`.
 	StatusInterval time.Duration
+	// StatusIntervalFunc is asked again and again and comes before
+	// StatusInterval; 0 is only to answer the primary's requests.
+	StatusIntervalFunc func() time.Duration
 
 	// DialTimeout caps how long Connect blocks on the TCP dial +
 	// startup handshake. Zero falls back to 10s.
@@ -636,8 +639,8 @@ func (r *WalReceiver) startStreaming() error {
 // the primary every `StatusInterval`. Returns the first error it
 // can't recover from; nil when ctx is cancelled cleanly.
 func (r *WalReceiver) Run(ctx context.Context) error {
-	statusTicker := time.NewTicker(r.cfg.StatusInterval)
-	defer statusTicker.Stop()
+	status := newStatusClock(r.cfg.StatusIntervalFunc, r.cfg.StatusInterval)
+	defer status.ticker.Stop()
 	// WalReceiverMain sends hot standby feedback right after streaming
 	// starts (XLogWalRcvSendHSFeedback(true)), then with each reply.
 	if err := r.sendHSFeedback(); err != nil {
@@ -698,7 +701,10 @@ func (r *WalReceiver) Run(ctx context.Context) error {
 				_ = r.Close()
 				return err
 			}
-		case <-statusTicker.C:
+		case <-status.ticker.C:
+			if !status.due() {
+				continue
+			}
 			if err := r.sendStatus(); err != nil {
 				_ = r.Close()
 				return err
@@ -1000,7 +1006,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 		logger = slog.Default()
 	}
 	registry := cfg.Registry
-	conninfo, slotName, statusInterval := readWalReceiverGUCs(registry)
+	conninfo, slotName := readWalReceiverGUCs(registry)
 	addr, appName, user, sslmode := parsePrimaryConninfoFull(conninfo)
 	if addr == "" {
 		logger.Info("standby mode: primary_conninfo empty or missing host:port; walreceiver not started")
@@ -1008,7 +1014,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 		return
 	}
 	logger.Info("standby mode: starting walreceiver",
-		"primary", addr, "slot", slotName, "status_interval", statusInterval)
+		"primary", addr, "slot", slotName)
 	go func() {
 		defer close(done)
 		const baseBackoff = 500 * time.Millisecond
@@ -1022,7 +1028,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 			// connection uses their current values, and a reload that
 			// changes either restarts the walreceiver (StartupRereadConfig
 			// sets pendingWalRcvRestart). M0149-0077i.
-			conninfo, slotName, statusInterval = readWalReceiverGUCs(registry)
+			conninfo, slotName = readWalReceiverGUCs(registry)
 			addr, appName, user, sslmode = parsePrimaryConninfoFull(conninfo)
 			if appName == "" {
 				appName = fallbackApplicationName(registry)
@@ -1048,7 +1054,7 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 				SlotName:        slotName,
 				StartLSN:        startLSN,
 				WAL:             cfg.WAL,
-				StatusInterval:  statusInterval,
+				StatusIntervalFunc: statusIntervalOf(registrySetting(registry)),
 				DialTimeout:     10 * time.Second,
 				Receivers:       cfg.Receivers,
 				Activity:        cfg.Activity,
@@ -1131,12 +1137,23 @@ func StartWalReceiver(ctx context.Context, done chan struct{}, cfg WalReceiverLa
 	}()
 }
 
-// readWalReceiverGUCs reads primary_conninfo, primary_slot_name and
-// wal_receiver_status_interval (default 10s; 0 keeps the default ticker).
-func readWalReceiverGUCs(registry *misc.Registry) (conninfo, slotName string, statusInterval time.Duration) {
-	statusInterval = 10 * time.Second
+func registrySetting(registry *misc.Registry) func(name string) (string, bool) {
 	if registry == nil {
-		return "", "", statusInterval
+		return nil
+	}
+	return func(name string) (string, bool) {
+		v, ok := registry.Get(name)
+		if !ok {
+			return "", false
+		}
+		return v.Display(), true
+	}
+}
+
+// readWalReceiverGUCs reads primary_conninfo and primary_slot_name.
+func readWalReceiverGUCs(registry *misc.Registry) (conninfo, slotName string) {
+	if registry == nil {
+		return "", ""
 	}
 	if v, ok := registry.Get("primary_conninfo"); ok {
 		conninfo = v.Display()
@@ -1144,12 +1161,7 @@ func readWalReceiverGUCs(registry *misc.Registry) (conninfo, slotName string, st
 	if v, ok := registry.Get("primary_slot_name"); ok {
 		slotName = v.Display()
 	}
-	if v, ok := registry.Get("wal_receiver_status_interval"); ok {
-		if secs, err := strconv.Atoi(v.Display()); err == nil && secs > 0 {
-			statusInterval = time.Duration(secs) * time.Second
-		}
-	}
-	return conninfo, slotName, statusInterval
+	return conninfo, slotName
 }
 
 // walReceiverGUCPoll is how often a connected walreceiver checks whether a
@@ -1174,7 +1186,7 @@ func watchWalReceiverGUCs(ctx context.Context, cancel context.CancelFunc, regist
 				return
 			case <-t.C:
 			}
-			c, sl, _ := readWalReceiverGUCs(registry)
+			c, sl := readWalReceiverGUCs(registry)
 			if c != conninfo || sl != slotName {
 				logger.Info("walreceiver restarting: primary_conninfo or primary_slot_name changed",
 					"slot", sl)
