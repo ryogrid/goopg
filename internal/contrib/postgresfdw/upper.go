@@ -40,7 +40,7 @@ func foreignGroupingOK(c *optimizer.FdwRelContext) *relPrivate {
 		return nil
 	}
 	p := &relPrivate{scanSettings: in.scanSettings, ctx: in.ctx, cat: in.cat, userID: in.userID, conn: in.conn,
-		relStartup: -1, relTotal: -1, retrievedRows: -1, remoteSel: 1,
+		relStartup: -1, relTotal: -1, retrievedRows: -1,
 		relName: &relName{aggregate: in.relName}}
 	r := &RelInfo{Kind: UpperRel, Server: in.rel.Server, Outer: in.rel}
 	p.rel = r

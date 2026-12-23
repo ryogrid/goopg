@@ -120,8 +120,6 @@ func TestScopeExtractionMatchesWalk(t *testing.T) {
 		"SELECT * FROM a RIGHT JOIN b ON a.ax = b.bx",
 		"SELECT * FROM a JOIN b ON TRUE, c LEFT JOIN d ON c.cx = d.dx",
 		"SELECT * FROM a, b JOIN c ON b.bx = c.cx",
-		"SELECT * FROM a FULL JOIN b ON a.ax = b.bx",
-		"SELECT * FROM a JOIN b ON TRUE FULL JOIN c ON TRUE",
 		"SELECT * FROM a JOIN (SELECT * FROM b) s ON TRUE",
 		"SELECT * FROM a JOIN (b LEFT JOIN c ON b.bx = c.cx) ON TRUE",
 		// the !preserved decline: an outer link inside another's

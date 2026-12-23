@@ -2251,6 +2251,14 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	connTx.LoginUser = loginUser
 	connTx.SessionUser = loginUser
 	s.refreshSessionRole(connTx)
+	sess.SchemaUsage = func() func(string) bool {
+		role := connTx.NonSuperuserRole
+		if role == "" {
+			return nil
+		}
+		dbOid := resolveConnDBOid(s.cfg.Catalog, dbName)
+		return func(schema string) bool { return executor.SchemaUsable(s.cfg.Catalog, role, dbOid, schema) }
+	}
 	// PostgresMain reports STATE_IDLE before it reads the first command
 	// (pgstat_report_activity(STATE_IDLE, NULL)), so a walsender that has not
 	// run a replication command yet shows state idle. M0149-0078c.
@@ -2609,7 +2617,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 		case libpq.MsgParse:
 			usage := startStatementUsage(sess)
+			endMessage := extended.beginMessage(ctx, entry, sess)
 			em := s.handleParseFrame(extended, f.Payload, sess)
+			endMessage()
 			if em != nil {
 				// M0132-S5: PostgreSQL aborts an open block from its top-level
 				// error handler, so a Parse/Bind/Describe error inside a block
@@ -2641,7 +2651,9 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 			}
 			s.showUsage(usage, "BIND MESSAGE STATISTICS", sess, connTx)
 		case libpq.MsgDescribe:
+			endMessage := extended.beginMessage(ctx, entry, sess)
 			em, err := s.handleDescribeFrame(extended, f.Payload, w, sess, connTx)
+			endMessage()
 			if err != nil {
 				return
 			}

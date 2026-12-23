@@ -83,7 +83,7 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 		return nil
 	}
 	p := &relPrivate{scanSettings: outer.scanSettings, ctx: outer.ctx, cat: outer.cat, userID: outer.userID,
-		conn: outer.conn, relStartup: -1, relTotal: -1, retrievedRows: -1, remoteSel: 1}
+		conn: outer.conn, relStartup: -1, relTotal: -1, retrievedRows: -1}
 	p.useRemoteEstimate = outer.useRemoteEstimate || inner.useRemoteEstimate
 	p.fetchSize = max(outer.fetchSize, inner.fetchSize)
 	p.asyncCapable = outer.asyncCapable || inner.asyncCapable
@@ -208,7 +208,6 @@ func foreignJoinOK(c *optimizer.FdwRelContext) *relPrivate {
 	}
 	r.RelationIndex = c.RelationIndex()
 	p.relName = &relName{joined: true, jointype: jointype, outer: outer.relName, inner: inner.relName}
-	p.remoteSel = c.JoinRowsEstimate() * outer.remoteSel * inner.remoteSel
 	return p
 }
 
@@ -301,7 +300,7 @@ func (p *relPrivate) joinCosts(c *optimizer.FdwRelContext, ps *optimizer.Planner
 	p.relStartup = outer.relStartup + inner.relStartup
 	run := outer.relTotal - outer.relStartup + inner.relTotal - inner.relStartup
 	run += nrows * perTuple(p.rel.JoinClauses)
-	run += clampRowEst(nrows*p.remoteSel) * perTuple(p.rel.RemoteConds)
+	run += clampRowEst(nrows*c.Join.OnSel) * perTuple(p.rel.RemoteConds)
 	run += p.localOps * ps.CPUOperatorCost * p.retrievedRows
 	p.relTotal = p.relStartup + run
 }

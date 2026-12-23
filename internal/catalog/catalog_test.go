@@ -939,64 +939,6 @@ func TestPgBackendMemoryContextsPathArrayValues(t *testing.T) {
 	}
 }
 
-// TestViewConstraintDepTracking verifies the RegisterViewConstraintDep,
-// ViewsDependingOnConstraint, UnregisterViewConstraintDeps, and
-// DropPrimaryKeyConstraint methods used for functional_deps regress test
-// DROP CONSTRAINT RESTRICT enforcement. M0097-0036.
-func TestViewConstraintDepTracking(t *testing.T) {
-	c := NewInMemory()
-
-	const tableOID uint32 = 99001
-	const constraint = "articles_pkey"
-	const view1 = "fdv1"
-	const view2 = "fdv2"
-
-	// Initially no deps.
-	if deps := c.ViewsDependingOnConstraint(tableOID, constraint); len(deps) != 0 {
-		t.Fatalf("expected 0 deps, got %v", deps)
-	}
-
-	// Register two views.
-	c.RegisterViewConstraintDep(view1, tableOID, constraint)
-	c.RegisterViewConstraintDep(view2, tableOID, constraint)
-
-	deps := c.ViewsDependingOnConstraint(tableOID, constraint)
-	if len(deps) != 2 {
-		t.Fatalf("expected 2 deps, got %v", deps)
-	}
-	found1, found2 := false, false
-	for _, d := range deps {
-		if d == view1 {
-			found1 = true
-		}
-		if d == view2 {
-			found2 = true
-		}
-	}
-	if !found1 || !found2 {
-		t.Errorf("missing view in deps: %v", deps)
-	}
-
-	// Idempotent register.
-	c.RegisterViewConstraintDep(view1, tableOID, constraint)
-	if got := len(c.ViewsDependingOnConstraint(tableOID, constraint)); got != 2 {
-		t.Fatalf("idempotent register: expected 2 deps, got %d", got)
-	}
-
-	// Unregister view1.
-	c.UnregisterViewConstraintDeps(view1)
-	deps = c.ViewsDependingOnConstraint(tableOID, constraint)
-	if len(deps) != 1 || deps[0] != view2 {
-		t.Errorf("after unregister view1: expected [%s], got %v", view2, deps)
-	}
-
-	// Unregister view2 — map should be empty.
-	c.UnregisterViewConstraintDeps(view2)
-	if deps := c.ViewsDependingOnConstraint(tableOID, constraint); len(deps) != 0 {
-		t.Fatalf("after unregister all: expected 0 deps, got %v", deps)
-	}
-}
-
 // TestDropPrimaryKeyConstraint verifies that DropPrimaryKeyConstraint removes
 // the PK index from the catalog. M0097-0036.
 func TestDropPrimaryKeyConstraint(t *testing.T) {

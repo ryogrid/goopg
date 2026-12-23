@@ -3437,12 +3437,6 @@ type inMemoryState struct {
 	// synthesized for pg_dump / catalog parity. DU-002 (M0110-0001).
 	rangeTypes map[string]*RangeType
 
-	// constraintViewDeps maps "tableOID:constraintName" → []"dbOid:viewName"
-	// for views that rely on the constraint for GROUP BY functional
-	// dependency. Used to enforce DROP CONSTRAINT RESTRICT. M0097-0036 /
-	// functional_deps. Values are dbOid-qualified since M0122-0007 4e — see
-	// RegisterViewConstraintDep/UnregisterViewConstraintDeps.
-	constraintViewDeps map[string][]string
 
 	// opClassHashFuncs maps operator class name → hash extended routine name.
 	// Only FUNCTION 2 (hash extended) entries are registered; used by
@@ -5008,7 +5002,6 @@ func NewInMemory() *InMemory {
 		compositeTypeFields:    make(map[string][]CompositeField),
 		compositeTypes:         make(map[string]*CompositeType),
 		rangeTypes:             make(map[string]*RangeType),
-		constraintViewDeps:     make(map[string][]string),
 		opClassHashFuncs:       make(map[string]string),
 		opClassSchemas:         make(map[string]string),
 		userAggregates:         make(map[string]*UserAggregate),
@@ -5261,6 +5254,14 @@ func (c *InMemory) SetStatisticsSchema(name, newSchema string) bool {
 	obj.Schema = newSchema
 	c.statisticsObjs[obj.qualifiedKey()] = obj
 	return true
+}
+
+// StatisticsExists reports whether schema has a statistics object of the name.
+func (c *InMemory) StatisticsExists(schema, name string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	_, ok := c.statisticsObjs[cmp.Or(schema, "public")+"."+name]
+	return ok
 }
 
 // RenameStatisticsObjectDuringRecovery is the discard-result recovery
@@ -14301,7 +14302,7 @@ func (c *InMemory) lookupIndexLocked(name parser.ObjectName, dbOid uint32) (*Ind
 	} else {
 		// Schema-qualified lookup failed: fall back to bare name for indexes
 		// created without an explicit schema in the catalog key.
-		if idx, ok := ns.indexes[name.Name]; ok {
+		if idx, ok := ns.indexes[name.Name]; ok && (cmp.Or(idx.Schema, "public") == name.Schema || idx.Table != nil && idx.Table.Schema == name.Schema) {
 			return idx, name.Name, ok
 		}
 	}
@@ -14476,7 +14477,7 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 		new.Schema = tbl.Schema // the caller has the name as it was written
 	}
 	newK := key(new)
-	if other, _, exists2 := c.lookupTableKeyLocked(ns, ExplicitName(new.Schema, new.Name)); exists2 && other != tbl {
+	if c.relationNameTakenLocked(resolveDBOid(dbOid), new.Schema, new.Name) {
 		// root-0031: report the BARE new relation name, not the schema-qualified
 		// catalog key. PG's RenameRelationInternal raises
 		// errmsg("relation \"%s\" already exists", newrelname) with the bare name
@@ -14496,8 +14497,25 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 	return nil
 }
 
+// relationNameTakenLocked reports whether a table, view, sequence or index has
+// the name: they share pg_class.
+func (c *InMemory) relationNameTakenLocked(dbOid uint32, schema, name string) bool {
+	if _, _, taken := c.lookupTableKeyLocked(c.ns(dbOid), ExplicitName(schema, name)); taken {
+		return true
+	}
+	idx, _, ok := c.lookupIndexLocked(ExplicitName(schema, name), dbOid)
+	return ok && cmp.Or(idx.Schema, "public") == cmp.Or(schema, "public")
+}
+
 // ErrRelationExistsInSchema is SetTableSchema's collision error.
 var ErrRelationExistsInSchema = errors.New("relation already exists in schema")
+
+// RelationExistsInSchema is ErrRelationExistsInSchema with the name that is
+// taken, the table's or that of one of its indexes.
+type RelationExistsInSchema struct{ Name string }
+
+func (e *RelationExistsInSchema) Error() string { return ErrRelationExistsInSchema.Error() }
+func (e *RelationExistsInSchema) Unwrap() error { return ErrRelationExistsInSchema }
 
 // SetTableSchema moves table tbl and its indexes to schema newSchema
 // (ALTER TABLE ... SET SCHEMA, AlterTableNamespaceInternal: the relation
@@ -14518,11 +14536,11 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 		return fmt.Errorf("relation %q does not exist", key(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}))
 	}
 	newK := key(parser.ObjectName{Schema: newSchema, Name: tbl.Name})
-	if newK == oldK {
+	if cmp.Or(tbl.Schema, "public") == cmp.Or(newSchema, "public") {
 		return nil
 	}
-	if _, _, taken := c.lookupTableKeyLocked(ns, ExplicitName(newSchema, tbl.Name)); taken {
-		return ErrRelationExistsInSchema
+	if c.relationNameTakenLocked(resolved, newSchema, tbl.Name) {
+		return &RelationExistsInSchema{tbl.Name}
 	}
 	type move struct {
 		idx        *Index
@@ -14531,8 +14549,8 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 	var moves []move
 	for k, idx := range ns.byTable[tbl.OID] {
 		nk := key(parser.ObjectName{Schema: newSchema, Name: idx.Name})
-		if other, _, taken := c.lookupIndexLocked(ExplicitName(newSchema, idx.Name), resolved); taken && other != idx {
-			return ErrRelationExistsInSchema
+		if c.relationNameTakenLocked(resolved, newSchema, idx.Name) {
+			return &RelationExistsInSchema{idx.Name}
 		}
 		moves = append(moves, move{idx, k, nk})
 	}
@@ -14599,7 +14617,7 @@ func (c *InMemory) RenameIndex(old, new parser.ObjectName, dbOid ...uint32) erro
 		return fmt.Errorf("relation %q does not exist", key(old))
 	}
 	newK := key(parser.ObjectName{Schema: idx.Schema, Name: new.Name})
-	if _, _, collides := c.lookupIndexLocked(ExplicitName(idx.Schema, new.Name), resolved); collides {
+	if c.relationNameTakenLocked(resolved, idx.Schema, new.Name) {
 		return fmt.Errorf("relation %q already exists", new.Name)
 	}
 	if idx.Table != nil {
@@ -15681,7 +15699,6 @@ func (c *InMemory) RenameCollation(name, schema, newName string, dbOid ...uint32
 		}
 		if strings.EqualFold(uc.Name, name) {
 			target = uc
-			continue
 		}
 		if strings.EqualFold(uc.Name, newName) {
 			return fmt.Errorf("collation %q already exists: %w", newName, ErrRenameNameConflict)
@@ -23292,76 +23309,6 @@ func (c *InMemory) AllIndexes(dbOid ...uint32) []*Index {
 	return out
 }
 
-// RegisterViewConstraintDep records that a view relies on a PK constraint for
-// GROUP BY functional dependency. Called by CREATE VIEW. M0097-0036. dbOid
-// qualifies the stored viewName (M0122-0007 4e) so a same-named view in a
-// different database is never conflated by UnregisterViewConstraintDeps;
-// tableOID/constraintName need no such qualifier since nextOID is a single
-// cluster-wide counter and a view can only reference tables in its own
-// database.
-func (c *InMemory) RegisterViewConstraintDep(viewName string, tableOID uint32, constraintName string, dbOid ...uint32) {
-	key := fmt.Sprintf("%d:%s", tableOID, constraintName)
-	qualified := fmt.Sprintf("%d:%s", resolveDBOid(dbOid), viewName)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, existing := range c.constraintViewDeps[key] {
-		if existing == qualified {
-			return
-		}
-	}
-	c.constraintViewDeps[key] = append(c.constraintViewDeps[key], qualified)
-}
-
-// UnregisterViewConstraintDeps removes all constraint dependencies recorded for
-// the given view name. Called by DROP VIEW. M0097-0036. dbOid scopes the
-// removal (M0122-0007 4e) to the view being dropped's own database, matching
-// the qualifier RegisterViewConstraintDep stored — without it, DROP VIEW in
-// one database could erase a same-named view's dependency tracking in
-// another, silently defeating that other view's DROP CONSTRAINT RESTRICT
-// check.
-func (c *InMemory) UnregisterViewConstraintDeps(viewName string, dbOid ...uint32) {
-	qualified := fmt.Sprintf("%d:%s", resolveDBOid(dbOid), viewName)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key, names := range c.constraintViewDeps {
-		var kept []string
-		for _, n := range names {
-			if n != qualified {
-				kept = append(kept, n)
-			}
-		}
-		if len(kept) == 0 {
-			delete(c.constraintViewDeps, key)
-		} else {
-			c.constraintViewDeps[key] = kept
-		}
-	}
-}
-
-// ViewsDependingOnConstraint returns the names of views that depend on the
-// given PK constraint via GROUP BY functional dependency. M0097-0036. Stored
-// values are dbOid-qualified (M0122-0007 4e); the qualifier is stripped here
-// since callers only use the bare name for RESTRICT error messages, and
-// tableOID already pins the result to one database.
-func (c *InMemory) ViewsDependingOnConstraint(tableOID uint32, constraintName string) []string {
-	key := fmt.Sprintf("%d:%s", tableOID, constraintName)
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	src := c.constraintViewDeps[key]
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]string, len(src))
-	for i, qualified := range src {
-		if idx := strings.IndexByte(qualified, ':'); idx >= 0 {
-			out[i] = qualified[idx+1:]
-		} else {
-			out[i] = qualified
-		}
-	}
-	return out
-}
-
 // DropPrimaryKeyConstraint removes the named primary-key constraint (index)
 // from the table's index registries. Returns true if found and removed.
 // M0097-0036.
@@ -25749,15 +25696,13 @@ func (c *InMemory) RenameDomainConstraint(domainName, oldName, newName string, d
 	if idx == -1 && !isNotNull {
 		return fmt.Errorf("constraint %q for domain %s does not exist", oldName, d.Name)
 	}
-	if oldName != newName {
-		for _, ck := range d.Checks {
-			if ck.Name == newName {
-				return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
-			}
-		}
-		if d.NotNullOID != 0 && d.NotNullName == newName {
+	for _, ck := range d.Checks {
+		if ck.Name == newName {
 			return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
 		}
+	}
+	if d.NotNullOID != 0 && d.NotNullName == newName {
+		return fmt.Errorf("constraint %q for domain %s already exists", newName, d.Name)
 	}
 	if isNotNull {
 		d.NotNullName = newName
@@ -26544,6 +26489,16 @@ type SearchPathCatalog struct {
 	// OperatorSchemas is the search path of user-defined operators, nil for
 	// GetSchemas.
 	OperatorSchemas func() []string
+	// Usage reports whether the current user has USAGE on a schema; nil allows
+	// all. A schema without it is not searched. Resolved says that the names
+	// were looked up earlier, by another user, so that nobody sets Usage.
+	Usage    func(schema string) bool
+	Resolved bool
+	// Written reports whether the statement itself has the name without a schema.
+	// Others come from a default or a constraint, whose text does not say where
+	// they were found, so that a schema without USAGE does not hide them. nil
+	// stands for all names.
+	Written func(name string) bool
 	// OnUserOperator is told the schema of each user-defined operator that was
 	// found along the search path, with its position.
 	OnUserOperator func(pos int, schema string)
@@ -26632,6 +26587,70 @@ func (c *SearchPathCatalog) ForeignDataSession() any { return c.FdwSession }
 // unqualified name.
 func WithSearchPath(cat Catalog, getSchemas func() []string) *SearchPathCatalog {
 	return &SearchPathCatalog{Catalog: cat, GetSchemas: getSchemas}
+}
+
+// Usable reports whether schema may be searched.
+func (c *SearchPathCatalog) Usable(schema string) bool { return c.Usage == nil || c.Usage(schema) }
+
+// Hides reports whether an object outside of the search path that the statement
+// names without a schema must not be found, because the user may not use the
+// schema that holds it.
+func (c *SearchPathCatalog) Hides(schema, name string) bool {
+	return !c.Usable(schema) && (c.Written == nil || c.Written(name))
+}
+
+// TablePath and OperatorPath are the schemas that GetSchemas and
+// OperatorSchemas list and the user may use.
+func (c *SearchPathCatalog) TablePath() []string { return c.usable(c.GetSchemas) }
+
+func (c *SearchPathCatalog) OperatorPath() []string {
+	if c.OperatorSchemas != nil {
+		return c.usable(c.OperatorSchemas)
+	}
+	return c.usable(c.GetSchemas)
+}
+
+func (c *SearchPathCatalog) usable(list func() []string) []string {
+	if list == nil {
+		return nil
+	}
+	path := list()
+	if c.Usage == nil {
+		return path
+	}
+	out := make([]string, 0, len(path))
+	for _, s := range path {
+		if c.Usage(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// SchemaUsage returns the session's Usage.
+func (c *SearchPathCatalog) SchemaUsage() func(string) bool { return c.Usage }
+
+// IgnoreUsage lets lookups through c find everything until the returned
+// function is called.
+func (c *SearchPathCatalog) IgnoreUsage() func() {
+	was := c.Usage
+	if was == nil {
+		return func() {}
+	}
+	c.Usage = nil
+	return func() { c.Usage = was }
+}
+
+// LookupUserAggregateByName hides the aggregates of schemas that the user may
+// not use.
+func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
+	a, ok := c.Catalog.LookupUserAggregateByName(name)
+	if ok && c.Usage != nil {
+		if im, isMem := c.Catalog.(*InMemory); isMem && c.Hides(im.SchemaNameForOID(a.NamespaceOID), name) {
+			return nil, false
+		}
+	}
+	return a, ok
 }
 
 // CurrentTempOwner returns the querying session's temp-relation ownership token
@@ -26792,13 +26811,16 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 			found = "public"
 		}
 	}
-	for _, sc := range c.GetSchemas() {
+	for _, sc := range c.TablePath() {
 		if ok && (sc == found || tbl.Temp && sc == "pg_temp") {
 			return tbl, ok
 		}
 		if t, hit := c.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid...); hit {
 			return t, true
 		}
+	}
+	if ok && !c.Usable(found) {
+		return nil, false
 	}
 	return tbl, ok
 }
@@ -26811,7 +26833,7 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 func (c *SearchPathCatalog) LookupIndex(name parser.ObjectName, dbOid ...uint32) (*Index, bool) {
 	dbOid = c.effectiveDBOid(dbOid)
 	if name.Schema == "" && c.GetSchemas != nil {
-		schemas := c.GetSchemas()
+		schemas := c.TablePath()
 		if !slices.Contains(schemas, "pg_temp") {
 			schemas = append([]string{"pg_temp"}, schemas...)
 		}

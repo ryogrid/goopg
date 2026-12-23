@@ -258,9 +258,60 @@ func collectNonNullableWalk(e parser.Expr, topLevel bool, tableMap map[string]*c
 				}
 			}
 		}
+
+	// The quals of a sublink that pull_up_sublinks makes a semijoin of are strict
+	// for the left side too (reduce_outer_joins_pass2 goes down with them).
+	case *parser.ExistsExpr:
+		if topLevel && !x.Negated {
+			for _, name := range nonNullableByExists(x.Subquery, tableMap, cat) {
+				result[name] = true
+			}
+		}
+	case *parser.InExpr:
+		if topLevel && x.Subquery != nil && !x.Negated && !x.NotEqualAny && !x.AllOp &&
+			(x.AnyOp == parser.OpUnknown || isStrictCompareOp(x.AnyOp)) {
+			for _, ref := range strictOperandRefs(x.Operand, tableMap, cat) {
+				for _, name := range collectColumnRefTableNames(ref, tableMap, cat) {
+					result[name] = true
+				}
+			}
+		}
 	}
 
 	return result
+}
+
+// nonNullableByExists are the relations of the outer query that the WHERE clause
+// of an EXISTS body needs to be not NULL, if pull_up_sublinks can pull it up.
+func nonNullableByExists(s *parser.SelectStmt, tableMap map[string]*catalog.Table, cat catalog.Catalog) []string {
+	if s == nil || cat == nil || s.With != nil || s.SetOp != nil || s.SetOpOperand != nil || s.ValuesRows != nil ||
+		s.GroupingSets != nil || s.Having != nil || s.Limit != nil || s.Offset != nil || mayNeedAggregateStage(s, cat) {
+		return nil
+	}
+	own := map[string]bool{}
+	merged := maps.Clone(tableMap)
+	for _, rv := range groupedFromItems(s.From) {
+		names := rangeVarNames(rv)
+		for _, name := range names {
+			own[strings.ToLower(name)] = true
+		}
+		t, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
+		if len(names) != 1 || rv.Subquery != nil || rv.TableFunc != nil || len(rv.Columns) > 0 || !ok ||
+			rv.Schema == "" && lookupPlannedCTE(cat, rv.Name) != nil {
+			// A name without a qualifier can be a column of this item.
+			merged = nil
+		}
+		if merged != nil {
+			merged[names[0]] = t
+		}
+	}
+	var out []string
+	for name := range collectNonNullableTableNames(s.Where, merged, cat) {
+		if !own[strings.ToLower(name)] {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // strictOperandRefs returns the operand's column references that must be

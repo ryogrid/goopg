@@ -196,10 +196,6 @@ func (s *searchCtx) pushedDownSelectivity(clauses []*restrictInfo, joinrelids Re
 // was retired by M0146-0005k: PG has no such clamp.) SEMI and
 // ANTI never form the product: their bound (`rows ≤ outer`) is in the formula.
 //
-// FULL is sized although `jointypeForDirection` declines both of its
-// directions at path generation (C-03c): the rel is built before any path is
-// tried, and an honest size for a rel whose pathlist stays empty costs nothing.
-//
 // The width follows `joinPublishesInner`: the sum of the input widths, or the
 // LHS width alone for SEMI/ANTI. PG's `build_joinrel_tlist` instead sums only
 // the columns needed above the join, so a wide input whose columns are all

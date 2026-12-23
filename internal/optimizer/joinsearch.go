@@ -172,13 +172,6 @@ type searchCtx struct {
 	// and means "no join qual anywhere", which phase 1's clauseless branch
 	// handles; every predicate on it is nil-safe. Set by `joinSearch`.
 	clauses *restrictInfoList
-	// pushedDown / pushedDownRelids are the WHERE conjuncts delayed above
-	// the outer joins they read and the joinrel that completes those joins:
-	// the whole problem (M0146-0224, tryJoinSearch). Set on the root problem
-	// only; that joinrel's clause list carries them as pushed-down
-	// restrictions.
-	pushedDown       []*restrictInfo
-	pushedDownRelids RelSet
 
 	// builder is the sizing-and-costing collaborator `makeJoinRel` calls —
 	// P5.6's calcJoinrelSize and P5.4's add_paths_to_joinrel
@@ -533,6 +526,8 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// M0149-0001h1a80: a function scan is cost_functionscan, not a
 			// sub-plan.
 			p.Cost = c
+		} else if ri.subproblemAlts != nil {
+			p.Cost = costSubproblemLeaf(leaf)
 		} else if isSubplanLeaf(leaf) {
 			// M0144-0011b-1: a leaf that wraps a finished SUB-PLAN is not a
 			// relation and must not be priced as a scan of one — see
@@ -878,6 +873,13 @@ func costSubplanLeaf(cp costParams, leaf Node, rows float64) Cost {
 		Startup: sub.StartupCost,
 		Total:   sub.TotalCost + cp.cpuTupleCost*rows,
 	}
+}
+
+// costSubproblemLeaf is the cost of a searched sub-problem: make_rel_from_joinlist
+// hands its joinrel to the enclosing search as it is, with no scan above it.
+func costSubproblemLeaf(leaf Node) Cost {
+	sub := subplanLeafSubpathCost(leaf)
+	return Cost{Startup: sub.StartupCost, Total: sub.TotalCost}
 }
 
 // subplanLeafSubpathCost is the subpath cost cost_subqueryscan starts from

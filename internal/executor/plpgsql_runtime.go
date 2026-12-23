@@ -35,6 +35,7 @@ func wrapSQLFunctionContext(err error, funcName string, stmtNum int) error {
 	var ee *ExecError
 	if errors.As(err, &ee) {
 		newErr := *ee
+		newErr.Pos = 0 // in the text of the function
 		if newErr.Context != "" {
 			newErr.Context = ctx + "\n" + newErr.Context
 		} else {
@@ -844,6 +845,7 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 		path := r.BodyPath
 		sp.GetSchemas = func() []string { return path }
 		sp.OperatorSchemas = sp.GetSchemas
+		sp.Usage, sp.Resolved = nil, true
 		child.PlanCatalog = sp
 	} else if child.callerPlanCatalog != nil {
 		child.PlanCatalog, child.callerPlanCatalog = child.callerPlanCatalog, nil
@@ -1677,6 +1679,11 @@ func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plp
 			return Datum{}, flowNone, err
 		}
 		res, flow, err := executePLpgSQLStmt(stmt, r, frame, ctx)
+		var pe *optimizer.PlanError
+		if errors.As(err, &pe) {
+			// The position is one in the text of the inner statement.
+			err = &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+		}
 		if err != nil || flow != flowNone {
 			return res, flow, err
 		}
@@ -3918,6 +3925,7 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 		// by the child's TakeNotices loop below. M0097-0140.
 		child.Notices = nil
 	}
+	bindRoutineScope(child, r, nil)
 	frame := newPLpgSQLFrame()
 	frame.trig = trig
 	injectTriggerVars(ctx, frame, trig)

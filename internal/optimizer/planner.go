@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -134,6 +135,10 @@ func planPanicAsError(err *error) {
 	if r == nil {
 		return
 	}
+	if i, ok := r.(interrupted); ok {
+		*err = i.planError()
+		return
+	}
 	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))
 	*err = &PlanError{Code: "XX000", Message: fmt.Sprint(r)}
 }
@@ -181,7 +186,20 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st.settings = plannerSet
 	outermost := !st.permsTaken
 	var perms []RelPermission
+	var schemas []parser.ObjectName
 	if outermost && !st.schemaOnly { // before anything rewrites the statement
+		sp := searchPathOf(cat)
+		if sp == nil || !sp.Resolved {
+			schemas = parser.SchemaRefs(stmt)
+		}
+		if sp != nil && sp.Usage != nil {
+			defer func(was func(string) bool) { sp.Written = was }(sp.Written)
+			names := sync.OnceValue(func() map[string]bool { return parser.BareNames(stmt) })
+			sp.Written = func(name string) bool { return names()[name] }
+		}
+		if err := checkSchemaUsage(schemas, cat); err != nil {
+			return nil, 0, err
+		}
 		perms = statementPermissions(stmt, cat)
 	}
 	st.permsTaken = true
@@ -197,7 +215,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		node = placeTargets(node, cat, plannerSet.FirstRows)
 	}
 	if outermost {
-		if err := stampPermissions(node, perms); err != nil {
+		if err := stampPermissions(node, perms, schemas); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -259,6 +277,9 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// child rel its own translated copy (appendrel_pushdown.go).
 	node = prunePlan(node, cat)
 	pushAppendRelRestrictions(node)
+	if st.fdwErr != nil {
+		return nil, 0, st.fdwErr
+	}
 	if st.foreignLeaves {
 		// Before the passes that rewrite expressions, so that the wrappers'
 		// expressions take part in them.
@@ -859,6 +880,9 @@ type rangeBinding struct {
 	// returns and returnsOID are the composite type that a function in FROM returns.
 	returns    string
 	returnsOID uint32
+	// neverNull: no outer join of the statement can replace the row by NULLs. It is
+	// not set while the FROM clause itself is planned.
+	neverNull bool
 	// view marks a target that is a view: it has no system columns, though table
 	// is its base table.
 	view bool
@@ -1478,6 +1502,7 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+	checkInterrupts(plannerSet.ctx)
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil || st.lock.marks {
@@ -4692,6 +4717,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 	// Inert until P5.9 — nothing reads `joinlist` yet.
 	items = reduced
 	rctx.reducedFrom = items
+	markNeverNull(rctx.bindings, items)
 	if len(cands) > 0 {
 		// A pulled derived item stood in the written list as a join-free
 		// Base, so the statement's own items are what an inner-only test
@@ -6864,7 +6890,82 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 	// the triviality pass needs every derived scope's boundary to bound
 	// column-consumption per scope (setrefs.c trivial_subqueryscan).
 	scope.recordDerivedSubtree(inner)
+	if !rv.GroupedJoinUnaliased {
+		inner = ownNullsOf(inner)
+	}
 	return inner, b, nil
+}
+
+// ownNullsOf sets OwnNulls on the select list of the derived table n where it can
+// matter.
+func ownNullsOf(n Node) Node {
+	switch x := n.(type) {
+	case *Project:
+		if !slices.ContainsFunc(x.Targets, func(e Expr) bool {
+			_, outer := e.(*OuterColumnRef)
+			_, col := e.(*ColumnRef)
+			return outer || col && hasOuterJoin(x.Child)
+		}) {
+			return n
+		}
+		c := *x
+		c.OwnNulls = true
+		return &c
+	case *SubqueryScan:
+		x.Child = ownNullsOf(x.Child)
+	case *Sort:
+		x.Child = ownNullsOf(x.Child)
+	case *Limit:
+		x.Child = ownNullsOf(x.Child)
+	}
+	return n
+}
+
+func hasOuterJoin(n Node) bool {
+	if j, ok := n.(*Join); ok && (j.Type == JoinTypeLeft || j.Type == JoinTypeRight || j.Type == JoinTypeFull) {
+		return true
+	}
+	return n != nil && slices.ContainsFunc(PlanChildren(n), hasOuterJoin)
+}
+
+// markNeverNull tells the relations that no outer join of items can replace by
+// NULLs.
+func markNeverNull(bindings []rangeBinding, items []parser.FromExpr) {
+	nullable := map[string]bool{} // has the relations of items only
+	add := func(names []string, is bool) {
+		for _, n := range names {
+			n = strings.ToLower(n)
+			nullable[n] = nullable[n] || is
+		}
+	}
+	var walk func(item parser.FromExpr)
+	walk = func(item parser.FromExpr) {
+		left := rangeVarNames(item.Base)
+		add(left, false)
+		if inner, ok := item.Base.GroupedJoin(); ok {
+			walk(inner)
+		}
+		for _, j := range item.Joins {
+			right := rangeVarNames(j.Right)
+			add(right, j.Type != parser.JoinInner && j.Type != parser.JoinCross && j.Type != parser.JoinRight)
+			add(left, j.Type == parser.JoinRight || j.Type == parser.JoinFull)
+			if inner, ok := j.Right.GroupedJoin(); ok {
+				walk(inner)
+			}
+			left = append(slices.Clip(left), right...)
+		}
+	}
+	for _, item := range items {
+		walk(item)
+	}
+	for i := range bindings {
+		name := bindings[i].alias
+		if name == "" && bindings[i].table != nil {
+			name = bindings[i].table.Name
+		}
+		is, known := nullable[strings.ToLower(name)]
+		bindings[i].neverNull = known && !is
+	}
 }
 
 // projectWithSchema is p, or a copy of it, with the names and sources of
@@ -20950,12 +21051,16 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 				notNull = i + 1
 			}
 		}
+		if b.neverNull {
+			notNull = -1
+		}
 		row := &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}
 		row.RowTypeOID, row.RowTypeName = b.rowTypeOf()
 		return row, true, nil
 	}
 	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
-		row := &RowExpr{pos: x.Pos()}
+		// The alias of a join is a row of its columns, no relation's (flatten_join_alias_vars).
+		row := &RowExpr{pos: x.Pos(), NotNullElem: -1}
 		for i, c := range u.table.Columns {
 			row.Elems = append(row.Elems, shiftMergedColumn(u.cols[i], at, level))
 			row.Types = append(row.Types, c.Type)
