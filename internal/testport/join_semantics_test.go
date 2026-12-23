@@ -91,12 +91,28 @@ var joinSemanticsQueries = []struct {
 	{"2.2", false, "SELECT r1.a, (SELECT count(*) FROM t2 r2 WHERE 'a_1' LIKE 'a#_1' ESCAPE (CASE WHEN r1.a=1 THEN '#' ELSE '!' END)) FROM t1 r1"},
 
 	// NULL elements of ANY and ALL.
-	{"2.3", true, "SELECT 1 <> ALL (ARRAY[2,NULL]), 1 < ALL (ARRAY[2,NULL]), 3 < ANY (ARRAY[2,NULL]), 1 = ANY (ARRAY[2,NULL]), 2 <> ANY (ARRAY[2,NULL]), 1 = ALL (ARRAY[1,NULL])"},
+	{"2.3", false, "SELECT 1 <> ALL (ARRAY[2,NULL]), 1 < ALL (ARRAY[2,NULL]), 3 < ANY (ARRAY[2,NULL]), 1 = ANY (ARRAY[2,NULL]), 2 <> ANY (ARRAY[2,NULL]), 1 = ALL (ARRAY[1,NULL])"},
 	{"2.3", false, "SELECT 3 < ALL (ARRAY[2,NULL]), 1 < ANY (ARRAY[2,NULL]), 2 <> ALL (ARRAY[2,NULL]), 1 = ALL (ARRAY[2,NULL]), 1 <> ANY (ARRAY[2,NULL])"},
-	{"2.3", true, "SELECT 1 <> ALL (SELECT e+1 FROM t3), 0 < ALL (SELECT e FROM t3), 3 < ANY (SELECT e FROM t3), 9 = ANY (SELECT e FROM t3), 9 NOT IN (SELECT e FROM t3)"},
-	{"2.3", true, "SELECT NULL::int <> ALL (SELECT a FROM t0), NULL::int < ANY (SELECT a FROM t0), NULL::int < ALL (SELECT a FROM t1), NULL::int < ANY (SELECT a FROM t1), NULL::int < ALL ('{}'::int[]), 1 < ANY (NULL::int[])"},
-	{"2.3", true, "SELECT 1 FROM t1 r1 JOIN t2 r2 ON true WHERE NOT r2.d < ANY (SELECT r5.f FROM t4 r5)"},
-	{"2.3", true, "SELECT a FROM t1 r1 WHERE r1.b <> ALL (SELECT f FROM t4 r5 WHERE r5.a=r1.a OR r5.a IS NULL)"},
+	{"2.3", false, "SELECT 1 <> ALL (SELECT e+1 FROM t3), 0 < ALL (SELECT e FROM t3), 3 < ANY (SELECT e FROM t3), 9 = ANY (SELECT e FROM t3), 9 NOT IN (SELECT e FROM t3)"},
+	{"2.3", false, "SELECT NULL::int <> ALL (SELECT a FROM t0), NULL::int < ANY (SELECT a FROM t0), NULL::int < ALL (SELECT a FROM t1), NULL::int < ANY (SELECT a FROM t1), NULL::int < ALL ('{}'::int[]), 1 < ANY (NULL::int[])"},
+	{"2.3", false, "SELECT 1 FROM t1 r1 JOIN t2 r2 ON true WHERE NOT r2.d < ANY (SELECT r5.f FROM t4 r5)"},
+	{"2.3", false, "SELECT a FROM t1 r1 WHERE r1.b <> ALL (SELECT f FROM t4 r5 WHERE r5.a=r1.a OR r5.a IS NULL)"},
+	// Rows: each operator with its own comparison.
+	{"2.3", false, "SELECT (1,2) <> ALL (VALUES (1,2),(3,4)), (1,2) < ANY (VALUES (1,2),(3,4)), (1,2) = ALL (VALUES (1,2)), (1,2) = ANY (VALUES (1,2)), (1,5) NOT IN (VALUES (1,2))"},
+	{"2.3", false, "SELECT ('a'::text,'b'::text) ~ ANY (SELECT 'a'::text,'b'::text)"},
+	{"2.3", false, "SELECT (1,2) <> ALL (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (1,2) <> ANY (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (1,2) = ALL (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (1,2) < ALL (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (1,2) >= ANY (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (1,2) NOT IN (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (9,NULL::int) <> ALL (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (9,NULL::int) < ANY (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT (0,NULL::int) < ALL (SELECT a,b FROM t2)"},
+	{"2.3", false, "SELECT a, (a,b) > ALL (SELECT x.a, x.b FROM t2 x WHERE x.a=t2.a) FROM t2"},
+	{"2.3", false, "SELECT (1,2) <> ALL (SELECT a,b FROM t2 WHERE false), (1,2) < ANY (SELECT a,b FROM t2 WHERE false)"},
+	{"2.3", false, "SELECT NOT (1,2) = ALL (SELECT a,b FROM t2 WHERE false)"},
+	{"2.3", false, "SELECT a FROM t2 WHERE (a,b) <> ALL (SELECT x.a, x.b FROM t2 x WHERE x.b=2)"},
 
 	// Clauses at the wrong side of an outer join.
 	{"2.4", true, "SELECT * FROM t1 r1 LEFT JOIN t4 r2 ON (1=r1.b OR (1<>r1.c AND r2.a=1))"},

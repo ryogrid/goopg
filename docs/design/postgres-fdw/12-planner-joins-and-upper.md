@@ -123,7 +123,9 @@ Risk: callers that relied on not seeing a kind; read the callers that rewrite.
 
 Over (2, NULL), as an array or as a subquery: `1 <> ALL` and `1 < ALL` are true instead of NULL, so rows appear; `3 < ANY` is false instead of NULL, which matters below NOT. `= ANY` and NOT IN are right. `executor/expr.go:10541-10590`
 and `NotEqualAny` skip NULLs, as a documented simplification. PostgreSQL: `ExecScanSubPlan` (nodeSubplan.c) and
-`ExecEvalScalarArrayOp` (execExprInterp.c): remember `resnull`, end early only on a deciding value. Trial done, a few lines.
+`ExecEvalScalarArrayOp` (execExprInterp.c): remember `resnull`, end early only on a deciding value.
+
+**Done**, also for rows: `(a, b) op ANY|ALL (SELECT ...)` was evaluated as `= ANY` for every operator, so `(1,2) <> ALL` kept rows that it must remove. `compareRowValues` compares a pair of rows for this and for `(a, b) op (SELECT ...)`.
 
 ### 2.4 Clauses at the wrong side of an outer join
 

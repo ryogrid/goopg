@@ -10533,14 +10533,23 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return NullDatum, nil
 	}
+	// A comparison that gives NULL makes the result NULL unless another one
+	// decides it (ExecScanSubPlan in nodeSubplan.c, ExecEvalScalarArrayOp in
+	// execExprInterp.c).
+	sawNull := false
+	orNull := func(result bool) Datum {
+		if sawNull {
+			return NullDatum
+		}
+		return NewBoolDatum(result)
+	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
-	// fails the comparison. NULL elements are skipped (same simplification
-	// as the ANY branch below, not full three-valued NULL propagation).
-	// M0122-0004.
+	// fails the comparison. M0122-0004.
 	if x.AnyOp != 0 && x.AllOp {
 		for i, v := range values {
 			if v.IsNull() {
+				sawNull = true
 				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
@@ -10549,11 +10558,14 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
+			if res.IsNull() {
+				sawNull = true
+			}
 			if res.Kind == KindBool && !res.BoolValue() {
 				return NewBoolDatum(false), nil
 			}
 		}
-		return NewBoolDatum(true), nil
+		return orNull(true), nil
 	}
 	// op ANY semantics (ScalarArrayOpExpr): `left op ANY(array)` — OR of
 	// (left op elem) for each element. Used for non-equality operators like
@@ -10561,6 +10573,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 	if x.AnyOp != 0 {
 		for i, v := range values {
 			if v.IsNull() {
+				sawNull = true
 				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(x.AnyOp, operand, v,
@@ -10569,18 +10582,22 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
+			if res.IsNull() {
+				sawNull = true
+			}
 			if res.Kind == KindBool && res.BoolValue() {
 				return NewBoolDatum(true), nil
 			}
 		}
-		return NewBoolDatum(false), nil
+		return orNull(false), nil
 	}
 	// != ANY semantics: return true if operand != at least one element (OR
 	// of inequality comparisons). M0097-0067.
 	if x.NotEqualAny {
 		for i, v := range values {
 			if v.IsNull() {
-				continue // skip nulls in the list
+				sawNull = true
+				continue
 			}
 			o, vv := comparisonOperandsAsBpchar(parser.OpEq, operand, v,
 				opBP, itemBP[i], opLit, itemLit[i])
@@ -10588,13 +10605,15 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			if err != nil {
 				return Datum{}, err
 			}
-			if !(eq.Kind == KindBool && eq.BoolValue()) {
+			if eq.IsNull() {
+				sawNull = true
+			} else if !eq.BoolValue() {
 				// operand != v → found at least one mismatch → true
 				return NewBoolDatum(true), nil
 			}
 		}
 		// All elements equal operand (or list empty) → false
-		return NewBoolDatum(false), nil
+		return orNull(false), nil
 	}
 	// Stage 11 (S3/D4.3): plain-equality IN/NOT IN over an uncorrelated
 	// subquery probes a hashed value set instead of scanning linearly.
@@ -10619,7 +10638,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 	}
 	coerced := litList.coercedItems(operand.Kind, opBP, opLit)
-	sawNull := false
 	for i, v := range values {
 		if v.IsNull() {
 			sawNull = true
@@ -10665,6 +10683,17 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 		leftElems[i] = v
 	}
 	nCols := len(leftElems)
+
+	// The operator of one row's comparison, and whether all rows must pass
+	// (make_row_comparison_op in parse_expr.c, ExecScanSubPlan in
+	// nodeSubplan.c).
+	rowCmp, all := parser.OpEq, false
+	switch {
+	case x.NotEqualAny:
+		rowCmp = parser.OpNe
+	case x.AnyOp != 0:
+		rowCmp, all = x.AnyOp, x.AllOp
+	}
 
 	// Push outer row for correlated subquery resolution.
 	outerRow := slotToRow(slot)
@@ -10716,46 +10745,29 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 					nCols, len(rightRow)),
 			}
 		}
-		// Compare element-by-element with 3-valued logic:
-		// rowFalse=true → at least one element is definitely not equal.
-		// rowNull=true  → at least one element comparison is indeterminate (NULL).
-		rowFalse := false
-		rowNull := false
-		for i := 0; i < nCols; i++ {
-			left, right := leftElems[i], rightRow[i]
-			if left.IsNull() || right.IsNull() {
-				rowNull = true
-				continue
-			}
+		res, err := compareRowValues(rowCmp, leftElems, rightRow, func(i int) (Datum, Datum) {
 			var rbp int64
 			if i < len(innerBP) && innerBP[i] {
 				rbp = 1
 			}
-			left, right = comparisonOperandsAsBpchar(parser.OpEq, left, right,
+			return comparisonOperandsAsBpchar(parser.OpEq, leftElems[i], rightRow[i],
 				declaredBpcharTypmod(rowOp.Elems[i]), rbp,
 				isBareStringLit(rowOp.Elems[i]), false)
-			eq, err := compareEq(left, right)
-			if err != nil {
-				return Datum{}, err
-			}
-			if !(eq.Kind == KindBool && eq.BoolValue()) {
-				rowFalse = true
-				break
-			}
+		}, rowOp.Elems)
+		if err != nil {
+			return Datum{}, err
 		}
-		if !rowFalse && !rowNull {
-			// All elements matched.
-			return NewBoolDatum(!x.Negated), nil
-		}
-		if !rowFalse && rowNull {
-			// No definitive mismatch but some NULLs — result may be NULL.
+		if res.IsNull() {
 			sawNullRow = true
+		} else if res.BoolValue() != all {
+			// ANY: this row matches; ALL: this row does not.
+			return NewBoolDatum(!all != x.Negated), nil
 		}
 	}
 	if sawNullRow {
 		return NullDatum, nil
 	}
-	return NewBoolDatum(x.Negated), nil
+	return NewBoolDatum(all != x.Negated), nil
 }
 
 // evalRowFuncCallVsSubqueryExpr handles ROW(a,b,...) = (SELECT x,y,... FROM ...)

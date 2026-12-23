@@ -19811,7 +19811,8 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 	}
 	// Row constructor IN (VALUES ...): expand to OR(AND(a=v1,b=v1b), ...) at plan time.
 	// M0097-0020.
-	if rowExpr, ok := x.Operand.(*parser.RowExpr); ok && x.Subquery != nil && len(x.Subquery.ValuesRows) > 0 {
+	if rowExpr, ok := x.Operand.(*parser.RowExpr); ok && x.Subquery != nil && len(x.Subquery.ValuesRows) > 0 &&
+		x.AnyOp == 0 && !x.NotEqualAny {
 		return planRowExprIn(rowExpr, x.Subquery.ValuesRows, x.Negated, x.Pos(), ctx)
 	}
 	op, err := resolveExpr(x.Operand, ctx)
@@ -19823,6 +19824,16 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 	if x.Subquery != nil {
 		if ctx == nil || ctx.cat == nil {
 			return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "IN (subquery) not supported in this context"}
+		}
+		if row, ok := op.(*RowExpr); ok && len(row.Elems) > 1 {
+			// make_row_comparison_op (parse_expr.c).
+			switch x.AnyOp {
+			case 0, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+			default:
+				return nil, &PlanError{Pos: x.Pos(), Code: "0A000",
+					Message: "could not determine interpretation of row comparison operator " + opToName(x.AnyOp),
+					Hint:    "Row comparison operators must be associated with btree operator families."}
+			}
 		}
 		// A-01(ii) cut 2 (F4): shares the statement scope (see planSubqueryExpr).
 		// B-12f: and the statement's settings (ctx.settings) — same
