@@ -189,16 +189,17 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
 - [ ] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
 - [ ] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
-- [ ] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
+- [x] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
 - [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
 - [ ] P14-47 Names without a schema in views, defaults, checks, policies and other stored expressions are looked up in the search path of the session that runs them, not fixed at creation: a view can return the rows of another table with its owner's rights, and foreign functions can run with the caller's rights (with P14-42)
 - [ ] P14-48 Functions, aggregates, enum and composite types outside of the search path are found without a schema; `pg_temp.x` and `information_schema.tables` do not exist; a function RETURNS SETOF s.t fails when called; PREPARE and CREATE FUNCTION do not check that tables exist; ROWS FROM drops the schema of a function
 - [ ] P14-49 A column of a composite type (`CREATE TABLE x(c t)`) has atttypid text in pg_attribute, so \d shows text
 - [ ] P14-51 DROP FUNCTION ignores the operators that use the function (without CASCADE no error, with it they are left): every later use of an operator of that name fails with 0A000
 - [ ] P14-52 A sequence goes on 32 values later after a clean stop
-- [ ] P14-53 The walsender filters changes by the publications as they are when it decodes, not as they were at the change: after ALTER PUBLICATION, rows that the subscriber had not received yet are lost, or rows of other tables are sent
+- [x] P14-53 The walsender filters changes by the publications as they are when it decodes, not as they were at the change: after ALTER PUBLICATION, rows that the subscriber had not received yet are lost, or rows of other tables are sent
 - [ ] P14-59 DROP OWNED drops a function but leaves the operators that use it; CREATE FUNCTION does not check the operators in a SQL body
 - [ ] P14-60 A view with `pg_relation_size('s.t')` asks the reader for USAGE on s
+- [ ] P14-61 After `ALTER SCHEMA ... RENAME`, the CHECK and the default of the schema's domains are not used for columns until the next restart: violating values are stored
 - [ ] P14-54 The histories of relations and publications for logical decoding (relhistory.go) do not survive a restart of the publisher
 - [ ] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
 - [ ] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
@@ -237,7 +238,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P18-4 `levelNeeds` from resolved expressions; `foreignNeed` replaced (§6)
 - [x] P18-5a Computed outputs of a subquery that nobody reads are not computed (§4)
 - [ ] P18-5b The rest, before the subquery is planned (plain columns, index-only scans, UNION ALL members, several levels): unused outputs of subqueries and inlined CTEs (§4)
-- [ ] G-W2 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+- [x] G-W2 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists.
+  Result: all testport tests (784), units, postmaster, initdb; TPC-H spotcheck and TPC-DS SF0.25 (oracle's rows and checksums). TPC-H and TPC-DS results and plans as before the wave, instructions 629 → 626 G (22 queries; Q19 measured again alone) and 924.0 → 921.3 G. pgbench, instructions per transaction: −1 to +7 % (P16-47).
+  Fails as before the wave: `TestPort_Scripts010Clusterdb`; `TestTPCHScaleLoadAndQueryRun`, Q20 only (time limit of 20 minutes): its tables have no indexes, and the correlated SubPlan reads lineitem for each row, with the same plan before and after the wave. The replication tests ran before the last four fixes (`f41ee99df`, `9b175e790`, `b265a039b`, `71c3ad326`).
 
 ## Wave 3 — plans and lists
 
@@ -302,6 +305,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-48 The support functions of a user-defined operator family are used by no sort, merge or hash; `ORDER BY ... USING` such an operator is 0A000
 - [ ] P16-49 An index on an expression is never used for WHERE (`(id+1) = 77`), nor one on a user's function for ORDER BY
 - [ ] P16-50 PL/pgSQL: no CURSOR declaration, no `EXECUTE ... INTO a, b`, no `$q$` in RAISE; bit(n) variables do not check their length
+- [x] P16-52 Rows lost without an error: a nested loop, LockRows or hash join that notes ctids switched off the read-ahead of a filter below a hash join only after it had been opened (since `ffe1d020f`)
+- [ ] P16-51 `TestTPCHScaleLoadAndQueryRun` cannot finish Q20: give its tables the indexes of the TPC-H schema, or compare the plan and the time with PostgreSQL on the same tables
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
@@ -314,7 +319,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P15-22 A column-level `CONSTRAINT name` is lost for REFERENCES and PRIMARY KEY; CHECK, DEFAULT and CREATE AGGREGATE accept unknown functions; the position of a bad literal in a UNION branch points at the first branch
 - [ ] P15-23 `FOREACH` in PL/pgSQL; `array_replace`, `range_agg`, `to_jsonb`; `COPY ... WITH ;`
 - [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`; nondeterministic collations
-- [ ] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
+- [x] P15-25 `(1::numeric/1) * 3e-05::float8 <= 1` is false: numeric times float8 below 1e-4 compares wrongly
 - [ ] P15-26 `INSERT INTO t(a[1])` is a syntax error; literals in a column DEFAULT and in BEGIN ATOMIC are read under the settings of the executing session
 - [x] P17-21 `INSERT ... ON CONFLICT ON CONSTRAINT` with an exclusion constraint fails with "short read at block"
 - [x] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables

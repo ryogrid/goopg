@@ -3,7 +3,6 @@ package executor
 import (
 	"fmt"
 	"math/big"
-	"strconv"
 	"strings"
 
 	"github.com/goopg/goopg/internal/access/nbtree"
@@ -903,7 +902,7 @@ func decodeIndexKeyColumnStyled(key []byte, col catalog.Column, st array.OutputS
 			return NullDatum, 0, fmt.Errorf("btree: float8 key truncated, got %d bytes", len(key))
 		}
 		v, err := nbtree.DecodeFloat8(key[:8])
-		return NewStringDatum(strconv.FormatFloat(v, 'g', -1, 64)), 8, err
+		return floatTextDatum(PGFloatOut(v, 64)), 8, err
 	case isTimestampType(typeName) || isTimestamptzType(typeName):
 		// timestamp and timestamptz share the int64-micros key form. M0118-0001.
 		if len(key) < 8 {
@@ -1130,7 +1129,7 @@ func decodeBTreeKeyToDatumStyled(key []byte, col catalog.Column, st array.Output
 		if err != nil {
 			return NullDatum, err
 		}
-		return NewStringDatum(strconv.FormatFloat(v, 'g', -1, 64)), nil
+		return floatTextDatum(PGFloatOut(v, 64)), nil
 
 	case isNumericType(typeName):
 		// Sibling of the multi-column branch in decodeIndexKeyColumn — both

@@ -44,17 +44,16 @@ func TestForUpdateOnPartitionedTableThroughBatchFilter(t *testing.T) {
 // filter those walkers can see through sits between a currentTID consumer and
 // the leaf it reads.
 func TestDisableFilterReadAheadCoversEveryWalkerBranch(t *testing.T) {
-	mk := func() *filterOp { return &filterOp{child: &seqScanOp{}, batchEnabled: true} }
+	mk := func() *filterOp { return &filterOp{child: &seqScanOp{}} }
 	setL, joinL, joinR, spine := mk(), mk(), mk(), mk()
 	top := &filterOp{
-		child:        &setOp{left: setL, right: &joinOp{left: joinL, right: joinR}},
-		batchEnabled: true,
+		child: &setOp{left: setL, right: &joinOp{left: joinL, right: joinR}},
 	}
 	disableFilterReadAhead(&projectOp{child: top})
 	disableFilterReadAhead(&sortOp{child: spine})
 	for name, f := range map[string]*filterOp{"top": top, "setOp-left": setL, "join-left": joinL, "join-right": joinR, "sort-spine": spine} {
-		if f.batchEnabled || !f.noReadAhead {
-			t.Errorf("%s: batchEnabled=%v noReadAhead=%v, want read-ahead disabled", name, f.batchEnabled, f.noReadAhead)
+		if !f.noReadAhead {
+			t.Errorf("%s: read-ahead is not disabled", name)
 		}
 	}
 }

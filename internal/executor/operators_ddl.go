@@ -1679,11 +1679,24 @@ func (o *ddlOp) execDropSubscription(s *parser.DropSubscriptionStmt) error {
 		}
 	}
 	// replorigin_drop_by_name("pg_<subid>"). A failed DROP keeps the
-	// origin's progress. M0149-0081b.
-	if o.ctx.TxnMgr != nil {
-		o.ctx.TxnMgr.DropReplOrigin(ReplOriginID(dropOID))
+	// origin's progress, and so does one that is rolled back: from the
+	// publisher's position the worker would apply transactions again, as the
+	// publisher learns of a flush later. M0149-0081b.
+	sess, _ := o.ctx.Session.(*BasicSession)
+	undoable := sess != nil && sess.TracksDDLUndo()
+	if mgr := o.ctx.TxnMgr; mgr != nil {
+		id := ReplOriginID(dropOID)
+		remote, ok := mgr.ReplOriginProgress(id)
+		local := mgr.ReplOriginLocalLSN(id)
+		mgr.DropReplOrigin(id)
+		if ok && undoable {
+			sess.RecordSavepointUndo(func() { mgr.RedoAdvanceReplOrigin(id, remote, local) })
+		}
 	}
-	// pgstat_drop_subscription. A failed DROP keeps the statistics.
+	// pgstat_drop_subscription. A DROP that fails keeps the statistics.
+	if st, ok := SubscriptionStatsFor(dropOID); ok && undoable {
+		sess.RecordSavepointUndo(func() { restoreSubscriptionStats(dropOID, st) })
+	}
 	dropSubscriptionStats(dropOID)
 	if o.ctx.OnSubscriptionChange != nil {
 		o.ctx.OnSubscriptionChange()

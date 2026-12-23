@@ -941,6 +941,10 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 		o.recordBuildTime(ctx, buildStart)
 		return false, nil
 	}
+	if o.preserveCTIDRel != nil {
+		// The build drain reads currentTID after each inner row.
+		disableFilterReadAhead(o.right)
+	}
 	if err := o.right.Open(ctx); err != nil {
 		return false, err
 	}
@@ -951,8 +955,6 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 			if ferr != nil {
 				return false, ferr
 			}
-			// The build drain reads sl.currentTID after each inner row.
-			disableFilterReadAhead(o.right)
 			if sl != nil {
 			// The CTID exception: lazyHashCTID is a map[string] keyed in
 			// lockstep with lazyHash, so this build stays on the string map
@@ -5837,14 +5839,14 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			// float4 precision (6 significant digits). M0097-0115.
 			if isFloat4TypeName(call.InputType.Name) {
 				fsum := aggDatumToFloat64(numericSum)
-				return NewStringDatum(strconv.FormatFloat(float64(float32(fsum)), 'g', 6, 32))
+				return floatTextDatum(strconv.FormatFloat(float64(float32(fsum)), 'g', 6, 32))
 			}
 			// For float8 input, format with 15 significant digits (PostgreSQL's
 			// float8out format) to avoid spurious trailing-digit differences. M0097-0035.
 			switch strings.ToLower(call.InputType.Name) {
 			case "float8", "double precision", "double", "float":
 				fsum := aggDatumToFloat64(numericSum)
-				return NewStringDatum(strconv.FormatFloat(fsum, 'g', 15, 64))
+				return floatAggDatum(fsum)
 			}
 			return numericSum
 		}
@@ -5875,7 +5877,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			} else {
 				fsum = float64(sum)
 			}
-			return NewStringDatum(strconv.FormatFloat(fsum/float64(st.count), 'g', 15, 64))
+			return floatAggDatum(fsum/float64(st.count))
 		}
 		if numericSum.Kind == KindNumeric {
 			d, err := numericDiv(numericSum, numericFromInt(st.count), call.Pos())
@@ -5989,7 +5991,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, false, false)
 		}
 		varPop := st.floatM2 / float64(st.count)
-		return NewStringDatum(strconv.FormatFloat(varPop, 'g', 15, 64))
+		return floatAggDatum(varPop)
 	case "variance", "var_samp":
 		// In PostgreSQL, variance() = var_samp() (sample variance, divides by n-1).
 		if st.count < 2 {
@@ -6002,7 +6004,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, true, false)
 		}
 		varSamp := st.floatM2 / float64(st.count-1)
-		return NewStringDatum(strconv.FormatFloat(varSamp, 'g', 15, 64))
+		return floatAggDatum(varSamp)
 	case "stddev_pop":
 		if st.count == 0 {
 			return NullDatum
@@ -6017,7 +6019,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if varPop < 0 {
 			varPop = 0
 		}
-		return NewStringDatum(strconv.FormatFloat(math.Sqrt(varPop), 'g', 15, 64))
+		return floatAggDatum(math.Sqrt(varPop))
 	case "stddev_samp", "stddev":
 		if st.count < 2 {
 			return NullDatum
@@ -6032,7 +6034,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if varSamp < 0 {
 			varSamp = 0
 		}
-		return NewStringDatum(strconv.FormatFloat(math.Sqrt(varSamp), 'g', 15, 64))
+		return floatAggDatum(math.Sqrt(varSamp))
 	}
 
 	// Regression aggregates. M0097-0020.
@@ -6043,42 +6045,42 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if st.regrN < 1 {
 			return NullDatum
 		}
-		return NewStringDatum(strconv.FormatFloat(st.regrSumX/float64(st.regrN), 'g', 15, 64))
+		return floatAggDatum(st.regrSumX/float64(st.regrN))
 	case "regr_avgy":
 		if st.regrN < 1 {
 			return NullDatum
 		}
-		return NewStringDatum(strconv.FormatFloat(st.regrSumY/float64(st.regrN), 'g', 15, 64))
+		return floatAggDatum(st.regrSumY/float64(st.regrN))
 	case "regr_sxx":
 		if st.regrN < 1 {
 			return NullDatum
 		}
 		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		return NewStringDatum(strconv.FormatFloat(sxx, 'g', 15, 64))
+		return floatAggDatum(sxx)
 	case "regr_syy":
 		if st.regrN < 1 {
 			return NullDatum
 		}
 		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		return NewStringDatum(strconv.FormatFloat(syy, 'g', 15, 64))
+		return floatAggDatum(syy)
 	case "regr_sxy":
 		if st.regrN < 1 {
 			return NullDatum
 		}
 		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return NewStringDatum(strconv.FormatFloat(sxy, 'g', 15, 64))
+		return floatAggDatum(sxy)
 	case "covar_pop":
 		if st.regrN < 1 {
 			return NullDatum
 		}
 		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return NewStringDatum(strconv.FormatFloat(sxy/float64(st.regrN), 'g', 15, 64))
+		return floatAggDatum(sxy/float64(st.regrN))
 	case "covar_samp":
 		if st.regrN < 2 {
 			return NullDatum
 		}
 		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return NewStringDatum(strconv.FormatFloat(sxy/float64(st.regrN-1), 'g', 15, 64))
+		return floatAggDatum(sxy/float64(st.regrN-1))
 	case "regr_r2":
 		if st.regrN < 1 {
 			return NullDatum
@@ -6090,7 +6092,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return NullDatum
 		}
 		r2 := (sxy * sxy) / (sxx * syy)
-		return NewStringDatum(strconv.FormatFloat(r2, 'g', 15, 64))
+		return floatAggDatum(r2)
 	case "regr_slope":
 		if st.regrN < 1 {
 			return NullDatum
@@ -6100,7 +6102,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if sxx == 0 {
 			return NullDatum
 		}
-		return NewStringDatum(strconv.FormatFloat(sxy/sxx, 'g', 15, 64))
+		return floatAggDatum(sxy/sxx)
 	case "regr_intercept":
 		if st.regrN < 1 {
 			return NullDatum
@@ -6112,7 +6114,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		}
 		slope := sxy / sxx
 		intercept := (st.regrSumY - slope*st.regrSumX) / float64(st.regrN)
-		return NewStringDatum(strconv.FormatFloat(intercept, 'g', 15, 64))
+		return floatAggDatum(intercept)
 	case "corr":
 		if st.regrN < 1 {
 			return NullDatum
@@ -6123,7 +6125,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if sxx <= 0 || syy <= 0 {
 			return NullDatum
 		}
-		return NewStringDatum(strconv.FormatFloat(sxy/math.Sqrt(sxx*syy), 'g', 15, 64))
+		return floatAggDatum(sxy/math.Sqrt(sxx*syy))
 	}
 	return NullDatum
 }
@@ -6803,7 +6805,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		if math.IsNaN(pf) || pf < 0 || pf > 1 {
 			return NullDatum
 		}
-		return NewStringDatum(percentileContOneFloat(orderedVals, n, pf, float4Input))
+		return floatTextDatum(percentileContOneFloat(orderedVals, n, pf, float4Input))
 
 	case "percentile_disc":
 		// Use direct arg stored during applyAgg from the first row of the group.
@@ -6948,7 +6950,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		}
 		lessOrEqual++ // count the hypothetical row itself
 		result := float64(lessOrEqual) / float64(totalWithHypothetical)
-		return NewStringDatum(strconv.FormatFloat(result, 'g', 15, 64))
+		return floatAggDatum(result)
 
 	case "percent_rank":
 		// percent_rank(v) WITHIN GROUP (ORDER BY x): (rank-1) / (total-1).
@@ -6974,7 +6976,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			}
 		}
 		result := float64(rank-1) / float64(totalWithHypothetical-1)
-		return NewStringDatum(strconv.FormatFloat(result, 'g', 15, 64))
+		return floatAggDatum(result)
 
 	case "mode":
 		// mode() WITHIN GROUP (ORDER BY x): most frequent value (lowest if tie).
