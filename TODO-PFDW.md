@@ -190,6 +190,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
 - [ ] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
 - [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
+- [ ] P14-47 Names without a schema in views, defaults, checks, policies and other stored expressions are looked up in the search path of the session that runs them, not fixed at creation: a view can return the rows of another table with its owner's rights, and foreign functions can run with the caller's rights (with P14-42)
+- [ ] P14-48 Functions, aggregates, enum and composite types outside of the search path are found without a schema; `pg_temp.x` and `information_schema.tables` do not exist; a function RETURNS SETOF s.t fails when called; PREPARE and CREATE FUNCTION do not check that tables exist; ROWS FROM drops the schema of a function
 - [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [ ] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [ ] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
@@ -277,6 +279,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-38 21000 is missing for `r3.a <> all (select (select max(r13.a) from t4 r14) from t4 r13)` when the outer input is empty (joins-fuzz on pfdw-w2; shortened form does not show it)
 - [ ] P16-39 `statement_timeout` and a cancel do not stop planning
 - [ ] P16-40 The whole row of `left join lateral (select b.w) u on true` is NULL instead of `()`
+- [ ] P16-41 `UPDATE ... FROM s1 JOIN s2 USING (x)` and DELETE USING do not find `s2.x`; `CREATE TABLE AS SELECT t FROM t` fails since P16-28
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
