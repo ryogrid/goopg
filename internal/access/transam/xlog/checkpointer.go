@@ -11,6 +11,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/activity/stats"
 )
 
@@ -179,6 +180,10 @@ type CheckpointerConfig struct {
 	// that never had a multixact.
 	MultiXactFn func() multixact.Counters
 
+	// OldestXidFn reports the oldest datfrozenxid and its database. nil gives
+	// those of a new cluster.
+	OldestXidFn func() (xid storage.TransactionID, db uint32)
+
 	// PostCheckpointFn, when non-nil, is called at the end of each
 	// successful checkpoint (timed, volume-triggered, or on-demand).
 	// initdb.Open wires this to regenerate pg_internal.init files so PG
@@ -219,6 +224,11 @@ type CheckpointerConfig struct {
 	// WAL-logged). Errors are logged as warnings and do not fail the
 	// checkpoint, same treatment as TruncateCLOGFn.
 	TruncateSubtransFn func() error
+
+	// TruncateMultiXactFn, when non-nil, removes the multixacts that no table
+	// can have, at the end of a checkpoint (not of a restartpoint: a standby
+	// replays the record).
+	TruncateMultiXactFn func() error
 
 	// FlushCLOGFn, when non-nil, is called during the dirty-page flush phase
 	// of every checkpoint (timed, volume-triggered, or on-demand) — in the
@@ -1243,6 +1253,10 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 		NextXid:        nextXid,
 		NextOid:        nextOid,
 	}
+	if c.cfg.OldestXidFn != nil {
+		xid, db := c.cfg.OldestXidFn()
+		cpFields.OldestXid, cpFields.OldestXidDB = uint32(xid), db
+	}
 	if c.cfg.MultiXactFn != nil {
 		m := c.cfg.MultiXactFn()
 		cpFields.NextMulti, cpFields.NextMultiOffset = uint32(m.Next), m.NextOffset
@@ -1336,6 +1350,10 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 			cd.CheckPointCopyThisTLI = cpFields.ThisTLI
 			cd.CheckPointCopyPrevTLI = cpFields.PrevTLI
 			cd.CheckPointCopyFullPageWrites = cpFields.FullPageWrites
+			if c.cfg.OldestXidFn != nil {
+				cd.CheckPointCopyOldestXid = cpFields.OldestXid
+				cd.CheckPointCopyOldestXidDB = cpFields.OldestXidDB
+			}
 			cd.CheckPointCopyNextMulti = cpFields.NextMulti
 			cd.CheckPointCopyNextMultiOffset = cpFields.NextMultiOffset
 			cd.CheckPointCopyOldestMulti = cpFields.OldestMulti
@@ -1426,6 +1444,11 @@ func (c *Checkpointer) runCheckpointOpts(ctx context.Context, o checkpointOpts) 
 	if c.cfg.TruncateSubtransFn != nil {
 		if err := c.cfg.TruncateSubtransFn(); err != nil {
 			c.cfg.Logger.Warn("post-checkpoint subtrans truncation failed", "err", err)
+		}
+	}
+	if c.cfg.TruncateMultiXactFn != nil {
+		if err := c.cfg.TruncateMultiXactFn(); err != nil {
+			c.cfg.Logger.Warn("post-checkpoint multixact truncation failed", "err", err)
 		}
 	}
 	// LogCheckpointEnd (xlog.c), when log_checkpoints is on.

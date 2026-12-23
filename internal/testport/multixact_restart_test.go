@@ -320,6 +320,15 @@ func TestE2E_MultiXactReplication(t *testing.T) {
 			}
 			check(p, "primary", 100, 200, 300)
 			check(s, "standby", 100, 200, 300)
+			// Frozen, no row has a multi or an unfrozen id.
+			p.SafePSQL("postgres", "vacuum freeze m")
+			waitForCatchup(t, p, s)
+			check(p, "primary, frozen", 100, 200, 300)
+			check(s, "standby, frozen", 100, 200, 300)
+			ids := "select relfrozenxid, relminmxid from pg_class where relname = 'm'"
+			if a, b := p.SafePSQL("postgres", ids), s.SafePSQL("postgres", ids); a != b || strings.HasSuffix(a, "|1") {
+				t.Errorf("relfrozenxid and relminmxid are %s, on the standby %s", a, b)
+			}
 			p.Stop(tapnode.StopFast)
 			s.Promote()
 			check(s, "promoted", 100, 200, 300)

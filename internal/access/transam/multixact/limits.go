@@ -35,8 +35,9 @@ type limits struct {
 	set        bool
 	warn, stop MultiXactId
 	// offsetStop is not known if the files do not have the oldest multi.
-	offsetKnown bool
-	offsetStop  uint32
+	offsetKnown  bool
+	oldestOffset uint32
+	offsetStop   uint32
 }
 
 // checkLimits says whether a multi with n members can be made at offset. The
@@ -50,10 +51,10 @@ func (s *Store) checkLimits(offset uint32, n int) error {
 			return err
 		}
 	}
-	if !precedes(s.next, s.limits.stop) {
+	if !Precedes(s.next, s.limits.stop) {
 		return &WraparoundError{OldestDB: s.oldestDB}
 	}
-	if !precedes(s.next, s.limits.warn) && uint32(s.next)%1000000 == 0 {
+	if !Precedes(s.next, s.limits.warn) && uint32(s.next)%1000000 == 0 {
 		slog.Warn("the database must be vacuumed to avoid wraparound of MultiXactIds", "oid", s.oldestDB, "left", uint32(s.limits.stop-s.next))
 	}
 	if s.limits.offsetKnown && offsetWouldWrap(s.limits.offsetStop, offset, uint32(n)) {
@@ -84,13 +85,40 @@ func (s *Store) setLimits() error {
 			}
 		}
 	}
-	if l.offsetKnown = oldestOffset != 0; l.offsetKnown {
+	if l.offsetKnown, l.oldestOffset = oldestOffset != 0, oldestOffset; l.offsetKnown {
 		l.offsetStop = oldestOffset - oldestOffset%membersPerSegment - membersPerSegment
 	} else {
 		slog.Info("MultiXact member wraparound protections are disabled because the oldest checkpointed MultiXact does not exist on disk", "multi", s.oldest)
 	}
 	s.limits = l
 	return nil
+}
+
+// FreezeMaxAge is MultiXactMemberFreezeThreshold: the age from that on multis have
+// to be frozen, which is maxAge, or less if the members need much of their space.
+func (s *Store) FreezeMaxAge(maxAge int64) int64 {
+	const all = uint32(1<<32 - 1)
+	const safe, danger = all / 2, all - all/4
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.oldest == InvalidMultiXactId {
+		return maxAge
+	}
+	if !s.limits.set {
+		if err := s.setLimits(); err != nil {
+			return 0 // the worst
+		}
+	}
+	if !s.limits.offsetKnown {
+		return 0
+	}
+	members := s.nextOffset - s.limits.oldestOffset
+	if members <= safe {
+		return maxAge
+	}
+	multis := int64(uint32(s.next - s.oldest))
+	victims := int64(float64(multis) * float64(members-safe) / float64(danger-safe))
+	return min(max(multis-victims, 0), maxAge)
 }
 
 func (f *files) start(multi MultiXactId) (uint32, error) {

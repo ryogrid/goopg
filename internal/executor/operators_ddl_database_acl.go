@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"encoding/binary"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -32,7 +33,7 @@ func databaseACLTarget(im *catalog.InMemory, name string) (aclTarget, bool) {
 // single relfilenode under global/, not duplicated per connected database —
 // so unlike resyncTypeACLHeapRow there is no per-DB mirror step. Uses the
 // same delete-old(xmax stamp)+insert-new MVCC row-version pattern as
-// resyncTypeACLHeapRow — NOT persistDatFrozenXID's in-place overwrite, which
+// resyncTypeACLHeapRow — NOT datfrozenxid's in-place overwrite, which
 // intentionally violates MVCC to mirror PG's own non-transactional
 // vac_update_datfrozenxid; a GRANT is an ordinary transactional DDL
 // statement and must produce a fresh row version like any other UPDATE. A
@@ -85,7 +86,7 @@ func resyncDatabaseACLHeapRow(ctx *Context, im *catalog.InMemory, dbOid uint32) 
 
 // deleteDatabaseFromCatalogHeap stamps xmax on the live pg_database tuple
 // whose oid column matches dbOid, mirroring deleteTypeFromCatalogHeap. It
-// reuses pgDatabaseTupleOID (operators_vacuum_datfrozenxid.go) to read the
+// uses pgDatabaseTupleOID to read the
 // oid column (ordinal 0, offset 0) directly from raw physical tuple data.
 // M0119-0004-ACLHEAP (datacl half).
 func deleteDatabaseFromCatalogHeap(ctx *Context, dbOid uint32, xmax storage.TransactionID) {
@@ -158,3 +159,6 @@ func readDatabaseRowOnPage(ctx *Context, slot *storage.Slot, cols []catalog.Colu
 	}
 	return nil, false, nil
 }
+
+// pgDatabaseTupleOID is the oid column of a pg_database row.
+func pgDatabaseTupleOID(data []byte) uint32 { return binary.LittleEndian.Uint32(data) }

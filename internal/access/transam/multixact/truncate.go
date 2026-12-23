@@ -13,14 +13,14 @@ import (
 
 const membersPerSegment = membersPerPage * pagesPerSegment
 
-// precedes is MultiXactIdPrecedes.
-func precedes(a, b MultiXactId) bool { return int32(a-b) < 0 }
+// Precedes is MultiXactIdPrecedes.
+func Precedes(a, b MultiXactId) bool { return int32(a-b) < 0 }
 
 // offsetsPagePrecedes is MultiXactOffsetPagePrecedes.
 func offsetsPagePrecedes(page1, page2 uint32) bool {
 	m1 := MultiXactId(page1*offsetsPerPage) + FirstMultiXactId + 1
 	m2 := MultiXactId(page2*offsetsPerPage) + FirstMultiXactId + 1
-	return precedes(m1, m2) && precedes(m1, m2+offsetsPerPage-1)
+	return Precedes(m1, m2) && Precedes(m1, m2+offsetsPerPage-1)
 }
 
 func (s *slru) segments() (segs []uint32, err error) {
@@ -103,4 +103,72 @@ func (f *files) truncate(t truncation, latest uint32) error {
 		}
 	}
 	return nil
+}
+
+// Truncate is TruncateMultiXact and SetMultiXactIdLimit: no table has a multi
+// before oldest any more, and nothing that runs has read one from it. The oldest
+// one left can be in the database db. A checkpoint must not start meanwhile.
+func (s *Store) Truncate(oldest MultiXactId, db uint32) error {
+	s.mu.Lock()
+	from, next, nextOffset, logRecord := s.oldest, s.next, s.nextOffset, s.logRecord
+	if s.files == nil || from == InvalidMultiXactId || !Precedes(from, oldest) || Precedes(next, oldest) {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+	t, ok, err := s.files.truncationTo(from, oldest, next, nextOffset)
+	if err != nil {
+		return fmt.Errorf("could not read pg_multixact: %w", err)
+	}
+	t.oldestDB = db
+	if ok && logRecord != nil {
+		if err := logRecord(RecordTruncate, t.encode()); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.oldest, s.oldestDB, s.limits = oldest, db, limits{}
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return s.files.truncate(t, uint32(next)/offsetsPerPage)
+}
+
+// truncationTo finds the members of the multis from from to to. ok is false if
+// that cannot be done, or if there is nothing to remove.
+func (f *files) truncationTo(from, to, next MultiXactId, nextOffset uint32) (t truncation, ok bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t = truncation{start: from, end: to}
+	segs, err := f.offsets.segments()
+	if err != nil || len(segs) == 0 {
+		return t, false, err
+	}
+	first := segs[0] * pagesPerSegment
+	for _, seg := range segs[1:] {
+		if page := seg * pagesPerSegment; offsetsPagePrecedes(page, first) {
+			first = page
+		}
+	}
+	if earliest := max(MultiXactId(first*offsetsPerPage), FirstMultiXactId); Precedes(from, earliest) {
+		return t, false, nil
+	}
+	if t.startMember, err = f.offset(from); err != nil {
+		return t, false, err
+	}
+	if t.startMember == 0 {
+		slog.Info("oldest MultiXact not found, skipping truncation", "multi", from)
+		return t, false, nil
+	}
+	if t.endMember = nextOffset; to != next {
+		if t.endMember, err = f.offset(to); err != nil {
+			return t, false, err
+		}
+	}
+	if t.endMember == 0 {
+		slog.Info("cannot truncate up to MultiXact because it has invalid offset, skipping truncation", "multi", to)
+		return t, false, nil
+	}
+	return t, true, nil
 }

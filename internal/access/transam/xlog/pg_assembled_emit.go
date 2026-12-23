@@ -962,10 +962,7 @@ const pruneReasonVacuumCleanup = 2
 // infomask, frzflags), with offsets ascending inside each plan. That is
 // rebuilt here from the frozen tuples' own headers.
 //
-// goopg freezes by rewriting xmin to FrozenTransactionId and leaves the
-// other fields unchanged, so PG's redo leaves those headers as goopg wrote
-// them, except xmin, which plans do not carry. goopg's own replay rewrites
-// xmin through PageFreezeBySlots. M0149-0002.
+// M0149-0002.
 func EncodeHeapFreezePG(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page, frozenSlots []uint16, image ...storage.Page) ([]byte, error) {
 	if len(frozenSlots) == 0 {
 		return nil, fmt.Errorf("wal: heap-freeze with no frozen slots")
@@ -2071,6 +2068,19 @@ func EncodeXactInvalidationsPG(xid storage.TransactionID, dbOID uint32, relOIDs 
 	}
 	return framedAssemble(RmgrXact, xlogXactInvalidations, uint32(xid), main, nil)
 }
+
+// EncodeHeapInplacePG is the record of heap_inplace_update_and_unlock: the tuple
+// at off gets data as its columns. There are no invalidation messages, so redo
+// does not use the database and the tablespace.
+func EncodeHeapInplacePG(rel storage.RelFileNode, blk storage.BlockNumber, off uint16, data []byte, image ...storage.Page) ([]byte, error) {
+	main := make([]byte, sizeOfHeapInplace)
+	binary.LittleEndian.PutUint16(main, off)
+	return framedAssemble(RmgrHeap, xlogHeapInplace, 0, main, withFullPageImage([]BlockRef{{ID: 0, Rel: rel, Block: blk, Data: data}}, image))
+}
+
+// sizeOfHeapInplace is MinSizeOfHeapInplace: offnum, dbId, tsId,
+// relcacheInitFileInval and nmsgs.
+const sizeOfHeapInplace = 20
 
 // withFullPageImage attaches the full-page images a change record must carry:
 // XLogRecordAssemble's needs_backup case for REGBUF_STANDARD buffers. images
