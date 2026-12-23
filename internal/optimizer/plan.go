@@ -762,6 +762,9 @@ type BinaryOp struct {
 	// it stays ONE argument of the enclosing same-kind clause, so EXPLAIN
 	// prints `((a = 1) OR ((b = 3) OR (b = 7)))` (M0148-0001c3a2).
 	Nested bool
+	// NoMerge and NoHash are set for a user-defined "=" that is not
+	// mergejoinable or not hashjoinable (joinableEqualities).
+	NoMerge, NoHash bool
 }
 
 // LikeEscapePattern is the optimizer-side mirror of parser.LikeEscapePattern.

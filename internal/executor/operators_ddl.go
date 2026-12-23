@@ -26701,11 +26701,7 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 
 	var famOID uint32
 	if s.FamilyName != "" {
-		famSchema := s.FamilySchema
-		if famSchema == "" {
-			famSchema = "public"
-		}
-		fam, found := im.LookupUserOperatorFamily(famSchema, s.FamilyName, methodOID, dbOid)
+		fam, found := im.LookupOperatorFamily(s.FamilySchema, s.FamilyName, methodOID, dbOid)
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.FamilyName, s.Method)}
@@ -26777,14 +26773,14 @@ func (o *ddlOp) execAlterOpFamilyAdd(s *parser.AlterOpFamilyAddStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	fam, found := im.LookupUserOperatorFamily(schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
+	}
+	schema := s.Schema
+	if schema == "" || schema == "pg_catalog" {
+		schema = "public"
 	}
 	return o.registerOpClassMembers(im, s.Members, schema, fam.OID, 0, methodOID, s.Method, s.Pos(), true, fam.Name)
 }
@@ -26811,31 +26807,33 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	fam, found := im.LookupUserOperatorFamily(schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
 	}
 	for _, m := range s.Members {
-		leftOID := catalog.TypeNameToOID(m.LeftType)
-		rightOID := catalog.TypeNameToOID(m.RightType)
+		leftOID := operandTypeOID(o.ctx, m.LeftType)
+		rightOID := operandTypeOID(o.ctx, m.RightType)
 		if m.IsFunction {
-			if !im.RemoveAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+			if !im.RemoveAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+				if catalog.BuiltinAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+					return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "removing a built-in member of an operator family is not supported"}
+				}
 				return &ExecError{Code: "42704", Pos: s.Pos(),
-					Message: fmt.Sprintf("function %d(%s,%s) does not exist in operator family %q", m.Number, m.LeftType, m.RightType, fam.Name)}
+					Message: fmt.Sprintf("function %s does not exist in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), fam.Name)}
 			}
 			// B2.2 slice 5: stamp xmax on the member's pg_amproc heap row
 			// (kind 91 retired).
 			deleteAmMemberRow(o.ctx, pgAmprocRelOID, fam.OID, leftOID, rightOID, int16(m.Number))
 			continue
 		}
-		if !im.RemoveAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+		if !im.RemoveAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+			if catalog.BuiltinAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+				return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "removing a built-in member of an operator family is not supported"}
+			}
 			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("operator %d(%s,%s) does not exist in operator family %q", m.Number, m.LeftType, m.RightType, fam.Name)}
+				Message: fmt.Sprintf("operator %s does not exist in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), fam.Name)}
 		}
 		// B2.2 slice 5: stamp xmax on the member's pg_amop heap row (kind
 		// 89 retired).
@@ -26870,26 +26868,31 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 // rejected instead of silently re-registered. DU-002 (M0119-0004),
 // ALTER OPERATOR FAMILY ADD slice.
 func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.OpClassMember, schema string, famOID, classOID, methodOID uint32, methodName string, pos int, isAdd bool, familyDisplayName string) error {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	for _, m := range members {
 		opSchema := m.Schema
 		if opSchema == "" {
 			opSchema = schema
 		}
 		if m.IsFunction {
-			procOID, leftOID, rightOID, ok := resolveOpClassFunction(im, routineRegistry(o.ctx), opSchema, m)
+			procOID, leftOID, rightOID, ok := resolveOpClassFunction(o.ctx, methodOID, opSchema, m)
 			if !ok {
 				continue
 			}
 			if isAdd {
+				if catalog.BuiltinAmProcMember(famOID, leftOID, rightOID, uint32(m.Number)) {
+					return &ExecError{Code: "42710", Pos: pos,
+						Message: fmt.Sprintf("function %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
+				}
 				for _, existing := range im.ListAmProcMembers() {
-					if existing.FamilyOID == famOID && existing.ProcNum == uint32(m.Number) &&
+					if existing.FamilyOID == famOID && existing.DBOid == dbOid && existing.ProcNum == uint32(m.Number) &&
 						existing.LeftType == leftOID && existing.RightType == rightOID {
 						return &ExecError{Code: "42710", Pos: pos,
-							Message: fmt.Sprintf("function %d(%s,%s) already exists in operator family %q", m.Number, m.LeftType, m.RightType, familyDisplayName)}
+							Message: fmt.Sprintf("function %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
 					}
 				}
 			}
-			pm := im.RegisterAmProcMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), procOID, methodOID)
+			pm := im.RegisterAmProcMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), procOID, methodOID, dbOid)
 			// B2.2 slice 5: the member journals as a real pg_amproc heap row
 			// + its 2655 entry (kind 90 retired) — covers both a CREATE
 			// OPERATOR CLASS ... AS list FUNCTION entry and an ALTER
@@ -26903,32 +26906,27 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			return &ExecError{Code: "42601", Pos: pos,
 				Message: "operator argument types must be specified in ALTER OPERATOR FAMILY"}
 		}
-		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, classOID, o.ctx.CurrentDatabaseOid)
+		operOID, leftOID, rightOID, ok := resolveOpClassOperator(o.ctx, im, opSchema, m, classOID)
 		if !ok {
 			continue
 		}
 		if isAdd {
+			if catalog.BuiltinAmOpMember(famOID, leftOID, rightOID, uint32(m.Number)) {
+				return &ExecError{Code: "42710", Pos: pos,
+					Message: fmt.Sprintf("operator %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
+			}
 			for _, existing := range im.ListAmOpMembers() {
-				if existing.FamilyOID == famOID && existing.Strategy == uint32(m.Number) &&
+				if existing.FamilyOID == famOID && existing.DBOid == dbOid && existing.Strategy == uint32(m.Number) &&
 					existing.LeftType == leftOID && existing.RightType == rightOID {
 					return &ExecError{Code: "42710", Pos: pos,
-						Message: fmt.Sprintf("operator %d(%s,%s) already exists in operator family %q", m.Number, m.LeftType, m.RightType, familyDisplayName)}
+						Message: fmt.Sprintf("operator %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
 				}
 			}
 		}
 		var sortFamilyOID uint32
 		if m.SortFamilyName != "" {
-			sortFamSchema := m.SortFamilySchema
-			if sortFamSchema == "" {
-				// Mirrors execCreateOpClass's own FAMILY-clause default —
-				// goopg has no per-session search_path resolution for these
-				// compat registries, only an explicit-schema-or-public
-				// fallback (same simplification as the class's own FAMILY
-				// clause a few lines up in execCreateOpClass).
-				sortFamSchema = "public"
-			}
 			btreeOID := catalog.AccessMethodOIDByName("btree")
-			fam, found := im.LookupUserOperatorFamily(sortFamSchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			fam, found := im.LookupOperatorFamily(m.SortFamilySchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !found {
 				return &ExecError{Code: "42704", Pos: pos,
 					Message: fmt.Sprintf("operator family %q does not exist for access method \"btree\"", m.SortFamilyName)}
@@ -26946,7 +26944,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			}
 			sortFamilyOID = fam.OID
 		}
-		opm := im.RegisterAmOpMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID)
+		opm := im.RegisterAmOpMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID, dbOid)
 		// DU-002 restart-persistence follow-up (M0119-0004/M0110-0001,
 		// closing the loop #65/#66 ledger row's "still open" item (1)):
 		// covers both a CREATE OPERATOR CLASS ... AS list OPERATOR entry
@@ -26964,18 +26962,20 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 // the lefttype/righttype OIDs to record (the entry's own explicit operand
 // types when given, else the resolved operator's own oprleft/oprright —
 // mirroring assignOperTypes, opclasscmds.c). DU-002 (M0119-0004) slice 411.
-func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, classOID, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+func resolveOpClassOperator(ctx *Context, im *catalog.InMemory, schema string, m parser.OpClassMember, classOID uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+	dbOid := ctx.CurrentDatabaseOid
 	if m.LeftType != "" {
+		left, right := operandTypeOID(ctx, m.LeftType), operandTypeOID(ctx, m.RightType)
 		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
-			return op.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
+			return op.OID, left, right, true
 		}
 		// Not a user-defined operator — try the small hand-curated builtin
 		// set (goopg has no full builtin-operator catalog — see the
 		// ledger). M0119-0004 (DU-002) slice 413.
 		if bop, found := catalog.LookupBuiltinOperator(m.Name, m.LeftType, m.RightType); found {
-			return bop.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
+			return bop.OID, left, right, true
 		}
-		return builtinOpClassOperator(m.Name, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType))
+		return builtinOpClassOperator(m.Name, left, right)
 	}
 	// "Default to binary op on input datatype" (DefineOpClass).
 	for _, c := range im.ListUserOperatorClasses() {
@@ -27008,53 +27008,54 @@ func builtinOpClassOperator(name string, left, right uint32) (operOID, leftOID, 
 	return 0, 0, 0, false
 }
 
-// resolveOpClassFunction resolves a FUNCTION entry to its function OID plus
-// the lefttype/righttype OIDs to record (the entry's own explicit arg types
-// when given, else the resolved function's own first argument type —
-// mirroring assignProcTypes, opclasscmds.c). User routines are tried first,
-// then the hand-curated builtin set; an unqualified name searches every
-// schema (Routines.LookupByName's own behavior for name.Schema == "").
-// Ambiguous unqualified matches deterministically pick the lowest-OID
-// routine, mirroring resolveOpClassOperator/LookupUserOperatorByName. DU-002
-// (M0119-0004) slice 411.
-func resolveOpClassFunction(im *catalog.InMemory, rs *catalog.Routines, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
-	candidates := rs.LookupByName(parser.ObjectName{Schema: schema, Name: m.Name})
+// resolveOpClassFunction finds the function of a FUNCTION entry and the types it
+// is recorded for: those of the entry, else what assignProcTypes takes, which are
+// the arguments of a btree comparison function and otherwise the first argument.
+// User routines are tried first, then the hand-curated built-in set. An entry
+// without argument types takes the oldest function of that name.
+func resolveOpClassFunction(ctx *Context, methodOID uint32, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
+	candidates := routineRegistry(ctx).LookupByName(parser.ObjectName{Schema: schema, Name: m.Name}, ctx.CurrentDatabaseOid)
 	var chosen *catalog.Routine
-	if m.LeftType != "" {
-		for _, r := range candidates {
-			if len(r.ArgTypes) > 0 && strings.EqualFold(r.ArgTypes[0].Name, m.LeftType) {
-				chosen = r
-				break
-			}
+	for _, r := range candidates {
+		if m.ArgTypes != nil && !slices.EqualFunc(r.ArgTypes, m.ArgTypes, func(t catalog.Type, name string) bool {
+			return operandTypeOID(ctx, t.Name) == operandTypeOID(ctx, name)
+		}) {
+			continue
 		}
-	} else {
-		for _, r := range candidates {
-			if chosen == nil || r.OID < chosen.OID {
-				chosen = r
-			}
+		if chosen == nil || r.OID < chosen.OID {
+			chosen = r
 		}
 	}
+	var args []string
 	if chosen != nil {
-		leftT, rightT := m.LeftType, m.RightType
-		if leftT == "" && len(chosen.ArgTypes) > 0 {
-			leftT = chosen.ArgTypes[0].Name
+		procOID = chosen.OID
+		for _, t := range chosen.ArgTypes {
+			args = append(args, t.Name)
 		}
-		if rightT == "" && len(chosen.ArgTypes) > 0 {
-			rightT = chosen.ArgTypes[0].Name
-		}
-		return chosen.OID, catalog.TypeNameToOID(leftT), catalog.TypeNameToOID(rightT), true
+	} else if bp, found := catalog.LookupBuiltinProc(m.Name); found {
+		procOID, args = bp.OID, bp.ArgTypes
+	} else {
+		return 0, 0, 0, false
 	}
-	if bp, found := catalog.LookupBuiltinProc(m.Name); found {
-		leftT, rightT := m.LeftType, m.RightType
-		if leftT == "" && len(bp.ArgTypes) > 0 {
-			leftT = bp.ArgTypes[0]
-		}
-		if rightT == "" && len(bp.ArgTypes) > 0 {
-			rightT = bp.ArgTypes[0]
-		}
-		return bp.OID, catalog.TypeNameToOID(leftT), catalog.TypeNameToOID(rightT), true
+	left, right := m.LeftType, m.RightType
+	if left != "" && right == "" {
+		right = left // processTypesSpec
 	}
-	return 0, 0, 0, false
+	if left == "" && len(args) > 0 {
+		left, right = args[0], args[0]
+		if methodOID == catalog.AccessMethodOIDByName("btree") && m.Number == 1 && len(args) > 1 {
+			right = args[1]
+		}
+	}
+	return procOID, operandTypeOID(ctx, left), operandTypeOID(ctx, right), true
+}
+
+// opFamilyMember is a member of an operator family in a message.
+func opFamilyMember(ctx *Context, number int, left, right uint32) string {
+	typ := func(oid uint32) string {
+		return RegtypeName(ctx.Catalog, oid, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
+	}
+	return fmt.Sprintf("%d(%s,%s)", number, typ(left), typ(right))
 }
 
 // knownBuiltinAggFinalFuncs is the set of PostgreSQL built-in function names

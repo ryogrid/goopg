@@ -2546,6 +2546,7 @@ type OpClassMember struct {
 	Schema           string // operator/function name's schema qualifier, "" if unqualified
 	Name             string // operator symbol or function name
 	LeftType         string // explicit lefttype, "" if unspecified
+	ArgTypes         []string // argument types of a FUNCTION entry's function, nil without a list
 	RightType        string // explicit righttype, "" if unspecified (or the operator is unary)
 	SortFamilySchema string // OPERATOR ... FOR ORDER BY family's schema qualifier, "" if unqualified or absent
 	SortFamilyName   string // OPERATOR ... FOR ORDER BY family name, "" if this is a FOR SEARCH (or bare) OPERATOR entry

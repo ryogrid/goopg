@@ -48,7 +48,7 @@ func TestPushedDownRestrictionIsNeverAJoinKey(t *testing.T) {
 			ecID: noEquivClass, pushedDown: pushed}
 	}
 	join, pushed := eq(false), eq(true)
-	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), []*restrictInfo{join, pushed})
+	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), []*restrictInfo{join, pushed}, true)
 	if len(keys) != 1 || keys[0] != join || len(residual) != 1 || residual[0] != pushed {
 		t.Fatalf("keys=%d residual=%d: the pushed-down equality must stay in the residual", len(keys), len(residual))
 	}

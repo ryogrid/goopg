@@ -507,7 +507,11 @@ var joinSemanticsState = regexp.MustCompile(`(?m)ERROR:\s+(\w{5}):`)
 
 // joinSemanticsAnswer is the sorted rows, or the SQLSTATE.
 func joinSemanticsAnswer(n *tapnode.Node, sql string) string {
-	out, stderr, rc := n.PSQLExit("postgres", "\\set VERBOSITY verbose\n\\pset null ~\n"+sql)
+	return joinSemanticsAnswerIn(n, "postgres", sql)
+}
+
+func joinSemanticsAnswerIn(n *tapnode.Node, db, sql string) string {
+	out, stderr, rc := n.PSQLExit(db, "\\set VERBOSITY verbose\n\\pset null ~\n"+sql)
 	if rc != 0 {
 		if m := joinSemanticsState.FindStringSubmatch(stderr); m != nil {
 			return "ERROR " + m[1]
