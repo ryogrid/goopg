@@ -307,7 +307,7 @@ func wfgCallSite() string {
 // holder commits or aborts. The caller must have materialised its own writer
 // XID so the edge it registers is observable by the peer closing the cycle.
 // Design 0118-0114 (intra-grant-inplace perms 7-8).
-func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (deadlock bool, timeout *ExecError) {
+func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (deadlock bool, interrupted *ExecError) {
 	if ctx == nil || ctx.TxnMgr == nil || ctx.Ctx == nil {
 		return false, nil
 	}
@@ -327,11 +327,7 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 		defer deregisterWFG(ctx.Tx.XID)
 	}
 	if werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, blockingXID); werr != nil {
-		if ee := lockWaitTimeoutError(werr); ee != nil {
-			return false, ee
-		}
-		// Plain cancellation (connection close / statement timeout via ctx):
-		// fall through; the caller proceeds as if the holder finished.
+		return false, statementCanceled(werr)
 	}
 	return false, nil
 }
@@ -348,12 +344,10 @@ func waitPgClassInplaceXID(ctx *Context, blockingXID storage.TransactionID) (dea
 // deadlock is possible. Context cancellation (connection close, query
 // timeout) is propagated via commitCond.Broadcast inside WaitForXID.
 // M0098-0004, M0099-0004, M0100-0003.
-// The second result, timeout, is non-nil when the wait was aborted by the
-// session's lock_timeout or statement_timeout: the caller must surface it
-// (SQLSTATE 57014) instead of retrying. A plain client cancellation is still
-// swallowed (returns false, nil) so connection teardown falls through to the
-// snapshot refresh + caller retry as before. M0118-0009.
-func epqWait(ctx *Context, xmax storage.TransactionID) (deadlock bool, timeout *ExecError) {
+// The second result, interrupted, is non-nil when lock_timeout,
+// statement_timeout or a cancel ended the wait: the other transaction is still
+// open, so the caller must raise it and not go on. M0118-0009.
+func epqWait(ctx *Context, xmax storage.TransactionID) (deadlock bool, interrupted *ExecError) {
 	if ctx.TxnMgr == nil {
 		return false, nil
 	}
@@ -371,11 +365,7 @@ func epqWait(ctx *Context, xmax storage.TransactionID) (deadlock bool, timeout *
 	// (verified at lines 923-924, 1159-1160, 1333-1334, 1520-1521).
 	if ctx.Ctx != nil {
 		if werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, xmax); werr != nil {
-			if ee := lockWaitTimeoutError(werr); ee != nil {
-				return false, ee
-			}
-			// Plain cancellation: treat as a non-deadlock signal and fall
-			// through to the snapshot refresh + caller retry.
+			return false, statementCanceled(werr)
 		}
 	}
 	// Refresh the snapshot so the next epqRecheckVisible call sees any
@@ -10451,8 +10441,8 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 }
 
 // scanUniqueKey looks for the first row holding key: one that another open
-// transaction inserted (its xid is returned), or a live one.
-func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (inflightXmin storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer) {
+// transaction inserted or is deleting (its xid is returned), or a live one.
+func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer) {
 	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
@@ -10466,19 +10456,22 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 		// each member is checked in chain order.
 		stop := false
 		eachHeapChainMember(slot.Page(), ptr.Offset, func(tuple storage.HeapTuple, mslot uint16) bool {
-			xmin := tuple.Header.Xmin
 			// In-flight other-xact insert: must wait. A sub-XID of our own
 			// transaction tree must never enter this branch (the row is live and
 			// the caller raises 23505 instead), or the wait blocks forever on
 			// goopg's own subtransaction. M0134-0077.
-			if ctx.TxnMgr != nil && xmin != storage.InvalidTransactionID &&
-				!xidIsSelf(ctx, xmin) &&
-				ctx.TxnMgr.IsXIDActive(xmin) {
-				inflightXmin = xmin
+			if openForeignXID(ctx, tuple.Header.Xmin) {
+				holder = tuple.Header.Xmin
 				stop = true
 				return false
 			}
 			if tupleHoldsUniqueKey(ctx, tuple.Header) {
+				// Whether the key stays is decided by the open deleter.
+				if xmax := openForeignDeleter(ctx, tuple.Header); xmax != storage.InvalidTransactionID {
+					holder = xmax
+					stop = true
+					return false
+				}
 				liveConflict = true
 				conflictPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
 				stop = true
@@ -10490,28 +10483,27 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 		ctx.Pool.Unpin(slot)
 		return !stop, nil
 	})
-	return inflightXmin, liveConflict, conflictPtr
+	return holder, liveConflict, conflictPtr
 }
 
 // uniqueCheckWithWait probes a unique btree for a conflicting live tuple.
-// If the conflict row was inserted by another in-flight xact (xmin is active
-// and not ours), it waits for that xact to commit or abort then re-checks:
-//   - Committed + SERIALIZABLE/RR → 40001 serialization failure
-//   - Committed + RC              → 23505 unique violation
-//   - Aborted                     → no conflict, continue
+// If the conflict row was inserted or is being deleted by another in-flight
+// xact, it waits for that xact to commit or abort then re-checks:
+//   - the key stays: 23505, or 40001 when a SERIALIZABLE writer is a pivot
+//   - the key is gone: no conflict, continue
 //
 // Mirrors upstream heap_check_unique's WaitForLockersMultiple path that
 // produces the <waiting ...> interleaving seen in read-write-unique.spec.
 // detail renders the DETAIL only when a conflict is raised: the typed output
 // path is too costly for every insert into a unique index (M0146-0083).
 func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName string, detail func() string, pos int) error {
-	var inflightXmin storage.TransactionID
+	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
-	scanOnce := func() { inflightXmin, liveConflict, conflictPtr = scanUniqueKey(ctx, rel, tree, key) }
+	scanOnce := func() { holder, liveConflict, conflictPtr = scanUniqueKey(ctx, rel, tree, key) }
 
 	scanOnce()
-	if inflightXmin != storage.InvalidTransactionID {
+	if holder != storage.InvalidTransactionID {
 		// _bt_check_unique → XactLockTableWait: the wait joins the
 		// wait-for graph, and a cycle is PG's "deadlock detected" (40P01)
 		// instead of a wait that never ends. M0149-0063c.
@@ -10520,19 +10512,19 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		// is waited for too, as _bt_check_unique retries. Taking it for a
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
-		for inflightXmin != storage.InvalidTransactionID {
+		for holder != storage.InvalidTransactionID {
 			if ctx.Tx.XID != storage.InvalidTransactionID {
-				if registerWFGAndCheckCycle(ctx.Tx.XID, inflightXmin) {
+				if registerWFGAndCheckCycle(ctx.Tx.XID, holder) {
 					return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
 				}
 			}
 			// Block until the other transaction commits or rolls back.
-			werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, inflightXmin)
+			werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, holder)
 			if ctx.Tx.XID != storage.InvalidTransactionID {
 				deregisterWFG(ctx.Tx.XID)
 			}
 			if werr != nil {
-				return werr
+				return statementCanceled(werr)
 			}
 			scanOnce()
 		}
@@ -10573,14 +10565,6 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 						Detail:  "Reason code: Canceled on identification as a pivot, during write.",
 						Hint:    "The transaction might succeed if retried.",
 					}
-				}
-			} else if ctx.Tx.Isolation == transam.IsolationRepeatableRead {
-				return &ExecError{
-					Code:    "40001",
-					Pos:     pos,
-					Message: "could not serialize access due to read/write dependencies among transactions",
-					Detail:  "Reason code: Canceled on identification as a pivot, during write.",
-					Hint:    "The transaction might succeed if retried.",
 				}
 			}
 		} else {

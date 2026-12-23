@@ -537,7 +537,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					if isInFlightInsert {
 						waited, serr := globalSpecReg.WaitForSpecToken(qctx, inProgressXID, o.ctx.backendPID(), o.ctx.Tx.XID)
 						if serr != nil {
-							return nil, serr
+							return nil, statementCanceled(serr)
 						}
 						if waited {
 							// Re-run arbiter expression after spec token released.

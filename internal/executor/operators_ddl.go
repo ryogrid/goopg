@@ -10154,13 +10154,8 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 			// matching cancellation message — "canceling statement due to lock
 			// timeout" — exactly like a heavyweight lock wait, so the
 			// prepared-transactions-cic isolation spec sees the right error
-			// (M0118-0009). Any other cancellation is a plain client/connection
-			// teardown of the concurrent build.
-			if ee := lockWaitTimeoutError(err); ee != nil {
-				ee.Pos = s.Pos()
-				return ee
-			}
-			return &ExecError{Code: "57014", Pos: s.Pos(), Message: "CREATE INDEX CONCURRENTLY cancelled"}
+			// (M0118-0009).
+			return statementCanceled(err)
 		}
 	}
 	return nil
@@ -10351,7 +10346,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 	// M0100-0009.
 	if s.Concurrent && o.ctx.TxnMgr != nil && o.ctx.Ctx != nil {
 		if err := o.ctx.TxnMgr.WaitForOlderSlotsToCommit(o.ctx.Ctx, o.ctx.Tx.Handle); err != nil {
-			return &ExecError{Code: "57014", Pos: s.Pos(), Message: "DROP INDEX CONCURRENTLY cancelled"}
+			return statementCanceled(err)
 		}
 	}
 

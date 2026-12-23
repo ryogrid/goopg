@@ -2174,9 +2174,8 @@ func checkInterrupts(ctx *Context) error {
 
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises
 // only the two *timeout* causes — lock_timeout and statement_timeout — and
-// returns nil for a plain client cancellation. Lock-wait sites that retry on
-// connection teardown (epqWait, the row-lock chain walk) use it so only an
-// explicit timeout aborts the statement. M0118-0009.
+// returns nil for a plain client cancellation. A wait must not end on it alone:
+// after a cancel the lock is not held either. M0118-0009.
 func lockWaitTimeoutError(err error) *ExecError {
 	switch {
 	case errors.Is(err, lockwait.ErrLockTimeout):

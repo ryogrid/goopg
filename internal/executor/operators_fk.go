@@ -396,9 +396,7 @@ func fkDeleteAncestorPass(ctx *Context, im *catalog.InMemory, leafTbl *catalog.T
 					qctx = context.Background()
 				}
 				if werr := ctx.TxnMgr.WaitForXID(qctx, storage.TransactionID(axid)); werr != nil {
-					// Connection close / query timeout: stop waiting and let the
-					// caller fall through to a non-retry pass.
-					return false, nil
+					return false, statementCanceled(werr)
 				}
 				// Refresh the snapshot so the re-evaluation sees the attach's
 				// committed catalog state.
@@ -1675,10 +1673,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 		}
 		if ctx.TxnMgr != nil {
 			if werr := ctx.TxnMgr.WaitForXID(qctx, pending.xid); werr != nil {
-				// ctx cancelled (connection close, query timeout) — surface
-				// "not found" so the caller emits 23503; the outer dispatcher
-				// will translate the ctx-error wrapping.
-				return false, nil
+				return false, statementCanceled(werr)
 			}
 		}
 		// Refresh the snapshot so the next scan iteration sees the updater's
@@ -1827,9 +1822,7 @@ func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols 
 		}
 		if ctx.TxnMgr != nil {
 			if werr := ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
-				// ctx cancelled (connection close, query timeout) — surface
-				// no error; the outer dispatch translates ctx cancellation.
-				return nil
+				return statementCanceled(werr)
 			}
 		}
 		// RR / Serializable: if the inserter committed, the FK enforcement
