@@ -119,28 +119,13 @@ func TestDistinctOrderByServedByUniqueSort(t *testing.T) {
 	}
 }
 
-// TestDistinctOrderByExpressionKeepsOuterSort: an ORDER BY key that is not
-// an output column cannot lead the distinct clause, so the ORDER BY stays a
-// Sort above the DISTINCT. (PG rejects this statement with 42P10; goopg
-// accepts it — a separate divergence.)
-func TestDistinctOrderByExpressionKeepsOuterSort(t *testing.T) {
+// TestDistinctOrderByNeedsOutputColumn: transformDistinctClause.
+func TestDistinctOrderByNeedsOutputColumn(t *testing.T) {
 	cat := distinctSkipCatalog(t)
 	const q = "SELECT DISTINCT a, b FROM t ORDER BY a || 'x'"
-	n, err := Plan(parseOne(t, q), cat)
-	if err != nil {
-		t.Fatalf("plan %q: %v", q, err)
-	}
-	if !hasDistinct(n) && uniqueSortUnderRoot(n) == nil {
-		t.Fatalf("%q: no DISTINCT node in tree, pin vacuous", q)
-	}
-	srt, ok := n.(*Sort)
-	if !ok {
-		t.Fatalf("%q: root is %T, want the ORDER BY Sort above the DISTINCT", q, n)
-	}
-	switch srt.Child.(type) {
-	case *Distinct, *DistinctOn:
-	default:
-		t.Fatalf("%q: Sort child is %T, want the DISTINCT", q, srt.Child)
+	_, err := Plan(parseOne(t, q), cat)
+	if pe, ok := err.(*PlanError); !ok || pe.Code != "42P10" {
+		t.Fatalf("plan %q: %v, want 42P10", q, err)
 	}
 }
 

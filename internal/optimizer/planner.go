@@ -3108,6 +3108,28 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			return nil, err
 		}
 	}
+	// distinctOrder has the output column of each ORDER BY item.
+	var distinctOrder []int
+	if s.Distinct && len(s.DistinctOn) == 0 {
+		for i, sb := range items.OrderBy {
+			j := outputNumber(sb.Expr, nil, s.Targets, targets)
+			if j < 0 && selectSrfPending != nil {
+				j = names.indexOf(sb.Expr)
+			}
+			if j < 0 {
+				own, err := resolveKey(sb.Expr, targetCtx, agg, win)
+				if err != nil {
+					return nil, err
+				}
+				j = outputNumber(sb.Expr, own, s.Targets, entries)
+			}
+			if j < 0 || j >= len(visible) {
+				return nil, &PlanError{Pos: exprLocationPos(s.OrderBy[i].Expr), Code: "42P10",
+					Message: "for SELECT DISTINCT, ORDER BY expressions must appear in select list"}
+			}
+			distinctOrder = append(distinctOrder, j)
+		}
+	}
 	if s.Distinct && len(s.DistinctOn) == 0 && agg == nil && win == nil && selectSrfPending == nil && distinctKeysAllPinned(s) {
 		// M0146-0113: every distinct key is constant or WHERE-pinned, so
 		// PG's distinct_pathkeys is empty and the DISTINCT is a LIMIT 1
@@ -3119,28 +3141,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		var outerKeys []SortKey
 		if len(s.OrderBy) > 0 {
 			distinctOut := out.Output()
-			outerCtx := newResolveContext(nil, distinctOut, plannerSet)
-			outerCtx.cat = cat
-			// A-01(ii) cut 2: rebuilt contexts keep the statement scope.
-			outerCtx.rtScope = scope
 			outerKeys = make([]SortKey, 0, len(s.OrderBy))
-			for _, sb := range items.OrderBy {
-				var e Expr
-				idx := outputNumber(sb.Expr, nil, s.Targets, targets)
-				if own, err := resolveKey(sb.Expr, targetCtx, agg, win); idx < 0 && err == nil {
-					idx = outputNumber(sb.Expr, own, s.Targets, entries)
-				}
-				if idx >= 0 && idx < len(distinctOut) {
-					sc := distinctOut[idx]
-					e = &ColumnRef{pos: sb.Expr.Pos(), Index: idx, Name: sc.Name, Type: sc.Type}
-				} else if own, err := resolveExpr(sb.Expr, outerCtx); err == nil {
-					e = own
-				}
-				if e == nil {
-					// Key not resolvable in Distinct output — skip outer sort.
-					outerKeys = nil
-					break
-				}
+			for i, sb := range items.OrderBy {
+				sc := distinctOut[distinctOrder[i]]
+				e := &ColumnRef{pos: sb.Expr.Pos(), Index: distinctOrder[i], Name: sc.Name, Type: sc.Type}
 				if err := checkSortUsing(cat, sb, e); err != nil {
 					return nil, err
 				}
