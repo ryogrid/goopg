@@ -172,7 +172,7 @@ func copySegmentPrefix(from, to string, upto, segSize int64) error {
 		return fmt.Errorf("open %s: %w", from, err)
 	}
 	defer src.Close()
-	tmp := to + ".tmp"
+	tmp := tempSegmentPath(filepath.Dir(to))
 	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileperm.File())
 	if err != nil {
 		return fmt.Errorf("create %s: %w", tmp, err)
