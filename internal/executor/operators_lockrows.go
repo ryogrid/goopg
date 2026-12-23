@@ -2452,6 +2452,10 @@ func markHeapLockDirty(
 	rel storage.RelFileNode, blk storage.BlockNumber,
 	lineSlot uint16, xmax storage.TransactionID,
 ) error {
+	// No forward link of an update that rolled back (heap_lock_tuple).
+	if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+		return err
+	}
 	logLock := ctx.Pool.LogHeapLock()
 	if logLock == nil {
 		clearVMAllFrozenForLock(ctx, slot)

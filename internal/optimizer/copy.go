@@ -125,12 +125,17 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 				Hint:    "Try the COPY (SELECT ...) TO variant.",
 			}
 		}
-		return nil, &PlanError{
-			Pos:     s.Pos(),
-			Code:    "42809",
-			Message: fmt.Sprintf("cannot copy to view %q", tbl.Name),
-			Hint:    "To enable inserting into the view, provide an INSTEAD OF INSERT trigger.",
+		if !hasInsteadOf(tbl, viewCmdInsert) {
+			return nil, &PlanError{
+				Code:    "42809",
+				Message: fmt.Sprintf("cannot copy to view %q", tbl.Name),
+				Hint:    "To enable copying to a view, provide an INSTEAD OF INSERT trigger.",
+			}
 		}
+	}
+
+	if tbl.IsMatView && s.Direction != parser.CopyTo {
+		return nil, &PlanError{Code: "42809", Message: fmt.Sprintf("cannot copy to materialized view \"%s\"", tbl.Name)}
 	}
 
 	if tbl.ForeignServerName != "" {

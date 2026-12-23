@@ -131,6 +131,9 @@ type LogicalReceiverConfig struct {
 	// StatusInterval throttles standby-status updates. Zero
 	// falls back to 10s.
 	StatusInterval time.Duration
+	// StatusIntervalFunc is asked again and again and comes before
+	// StatusInterval; 0 is only to answer the publisher's requests.
+	StatusIntervalFunc func() time.Duration
 
 	// DialTimeout caps the TCP dial + startup handshake. Zero
 	// falls back to 10s.
@@ -934,8 +937,8 @@ func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 		return errLogicalReceiverClosed
 	}
 
-	statusTicker := time.NewTicker(r.cfg.StatusInterval)
-	defer statusTicker.Stop()
+	status := newStatusClock(r.cfg.StatusIntervalFunc, r.cfg.StatusInterval)
+	defer status.ticker.Stop()
 
 	frames := make(chan libpq.Frame, 4)
 	errCh := make(chan error, 1)
@@ -982,7 +985,10 @@ func (r *LogicalReceiver) streamLoop(ctx context.Context) error {
 			if err := r.handleFrame(f); err != nil {
 				return err
 			}
-		case <-statusTicker.C:
+		case <-status.ticker.C:
+			if !status.due() {
+				continue
+			}
 			if err := r.sendStatus(); err != nil {
 				return err
 			}
@@ -1080,7 +1086,7 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		// to converge. Send-error is swallowed: the next ticker tick
 		// retries, and the receiver's reconnect loop will surface
 		// hard link failures via the read side.
-		if advanced {
+		if advanced && r.reports() {
 			_ = r.sendStatus()
 		}
 	case libpq.ReplMsgKeepalive:
@@ -1104,7 +1110,7 @@ func (r *LogicalReceiver) handleCopyData(payload []byte) error {
 		// send_feedback(last_received, reply_requested, false): a
 		// requested reply is forced; otherwise one goes out only when
 		// the reported positions moved.
-		if ka.ReplyRequested || r.statusMoved() {
+		if ka.ReplyRequested || r.reports() && r.statusMoved() {
 			return r.sendStatus()
 		}
 	}
@@ -1157,6 +1163,11 @@ func (r *LogicalReceiver) feedbackPositions() (write, flush uint64) {
 func (r *LogicalReceiver) statusMoved() bool {
 	write, flush := r.feedbackPositions()
 	return write != r.lastSentWrite.Load() || flush != r.lastSentFlush.Load()
+}
+
+// reports is false with wal_receiver_status_interval = 0 (send_feedback).
+func (r *LogicalReceiver) reports() bool {
+	return r.cfg.StatusIntervalFunc == nil || r.cfg.StatusIntervalFunc() > 0
 }
 
 func (r *LogicalReceiver) sendStatus() error {

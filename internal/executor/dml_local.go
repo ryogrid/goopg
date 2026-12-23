@@ -25,6 +25,7 @@ type dmlMember struct {
 	// colMap has the table's column for each column of the target; it is nil if
 	// they are the same.
 	colMap    []int
+	inView    []optimizer.Expr // for a MERGE into a view: what makes a row one of its
 	partition bool
 
 	// setRefs are the columns that SET reads, for updateSetRefCols.
@@ -739,7 +740,7 @@ func (o *updateOp) updated(m *dmlMember, old, stored storage.ItemPointer, oldRow
 // in the target's column order; tbl has the new one.
 func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, oldRow, newRow, from Row) error {
 	if o.plan.ViewCheckQual != nil {
-		if err := checkViewCheckOption(o.ctx, o.check.of([]optimizer.Expr{o.plan.ViewCheckQual}, o.plan.Table, tbl)[0], o.plan.ViewCheckName, newRow); err != nil {
+		if err := checkViewCheckOption(o.ctx, o.check.of([]optimizer.Expr{o.plan.ViewCheckQual}, o.plan.Table, tbl)[0], o.plan.ViewCheckNames, newRow); err != nil {
 			return withFailingRow(o.ctx, err, o.plan.Table.Columns, newRow)
 		}
 	}
@@ -765,6 +766,10 @@ func (o *updateOp) prepare() {
 func (o *updateOp) updateLocal() error {
 	ctx := o.ctx
 	defer ctx.ownCommand()()
+	if o.plan.Table.View != nil {
+		o.fks = nil
+		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.FromScans, o.plan.FromPred, o.updateViewRow)
+	}
 	if err := o.begin(ctx, o.plan); err != nil {
 		return err
 	}
@@ -883,6 +888,9 @@ func (o *deleteOp) condition() optimizer.Expr {
 func (o *deleteOp) deleteLocal() error {
 	ctx := o.ctx
 	defer ctx.ownCommand()()
+	if o.plan.Table.View != nil {
+		return changeViewRows(ctx, o.plan.Table, o.plan.Child, o.plan.UsingScans, o.plan.UsingPred, o.deleteViewRow)
+	}
 	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignDeleteRefused)
 	if err != nil {
 		return err

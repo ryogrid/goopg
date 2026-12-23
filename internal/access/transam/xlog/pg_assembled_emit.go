@@ -209,6 +209,10 @@ const sizeOfXLogHeapDeleteData = 8
 // (heapam_xlog.h): main data carries the pre-delete tuple after xl_heap_delete.
 const xlhDeleteContainsOldTuple uint8 = 0x02
 
+// xlhDeleteContainsOldKey is XLH_DELETE_CONTAINS_OLD_KEY: only the replica
+// identity is in it. goopg always writes the whole tuple.
+const xlhDeleteContainsOldKey uint8 = 0x04
+
 // xlhDeleteIsSuper / xlhDeleteIsPartitionMove are PG's XLH_DELETE_IS_SUPER and
 // XLH_DELETE_IS_PARTITION_MOVE (heapam_xlog.h:105-106). goopg emits neither —
 // its upsert path locks before inserting rather than speculating, and it has no
@@ -434,7 +438,6 @@ func EncodeHeapUpdatePGVis(rel storage.RelFileNode, oldBlk storage.BlockNumber, 
 	}
 	// new_xmax [8:12] stays 0 (the new tuple is not deleted).
 	binary.LittleEndian.PutUint16(mainData[12:14], newSlot) // new_offnum
-
 	if oldBlk != newBlk {
 		old := BlockRef{ID: 1, Rel: rel, Block: oldBlk}
 		if len(images) > 1 && images[1] != nil {

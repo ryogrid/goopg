@@ -11,9 +11,9 @@ func TestParallelWorkerHook(t *testing.T) {
 	defer cleanup()
 	w := NewApplyWorker(cat, ctx.Pool, ctx.TxnMgr)
 	started, exited := 0, make(chan struct{}, 2)
-	w.SetParallelWorkerHook(func() func() {
+	w.SetParallelWorkerHook(func() (*ApplyProc, func()) {
 		started++
-		return func() { exited <- struct{}{} }
+		return nil, func() { exited <- struct{}{} }
 	})
 	if w.startParallelWorker(600) == nil || w.startParallelWorker(601) == nil {
 		t.Fatal("the parallel apply workers did not start")

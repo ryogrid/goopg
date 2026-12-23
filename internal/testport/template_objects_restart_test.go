@@ -24,6 +24,7 @@ func TestPort_TemplateObjectsRestart(t *testing.T) {
 		CREATE FOREIGN TABLE ft (x int OPTIONS (column_name 'a'), y text) SERVER s1 OPTIONS (table_name 'loc');
 		CREATE VIEW v AS SELECT a OPERATOR(ext.===) 1 AS eq FROM loc;
 		GRANT SELECT ON v, loc_id_seq TO reader;
+		ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO reader;
 		CREATE TABLE p (a int) PARTITION BY RANGE (a);
 		CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
 		INSERT INTO p VALUES (1);`)
@@ -37,13 +38,14 @@ func TestPort_TemplateObjectsRestart(t *testing.T) {
 		SELECT oprname, oprcode, oprcom::regoperator FROM pg_operator WHERE oid > 16384;
 		EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft;
 		SELECT relname, relacl FROM pg_class WHERE relname IN ('v', 'loc_id_seq') ORDER BY 1;
+		SELECT defaclrole::regrole, defaclobjtype, defaclacl FROM pg_default_acl;
 		SELECT count(*) FROM p;
 		CREATE TABLE l2 (LIKE loc INCLUDING ALL);
 		SELECT attname, attcollation, attstattarget, attoptions, atthasdef FROM pg_attribute WHERE attrelid = 'l2'::regclass AND attnum > 0 ORDER BY attnum;
 		DROP TABLE l2;`
 	want := n.SafePSQL("tmpl", state)
 	for _, line := range []string{"postgres_fdw|ext", "s1|ty|{postgres=U/postgres,reader=U/postgres}|{host=nowhere}|postgres_fdw|ext.postgres_fdw_handler",
-		"===|h_eq|ext.===(integer,integer)", "SELECT a, y FROM public.loc", "a|0|7|{n_distinct=5}|t", "b|950||", "s1|reader|{password=pa'ss}"} {
+		"===|h_eq|ext.===(integer,integer)", "SELECT a, y FROM public.loc", "a|0|7|{n_distinct=5}|t", "b|950||", "postgres|r|{postgres=arwdDxtm/postgres,reader=a/postgres}", "s1|reader|{password=pa'ss}"} {
 		if !strings.Contains(want, line) {
 			t.Errorf("no %q in\n%s", line, want)
 		}
@@ -74,12 +76,12 @@ func TestPort_TemplateObjectsRestart(t *testing.T) {
 		}
 	}
 
-	// A function over a type that is not copied, and then the same name again.
+	// A type is not copied, so the template is refused; then the same name again.
 	n.SafePSQL("tmpl", `CREATE TYPE en AS ENUM ('a'); CREATE FUNCTION fe(en) RETURNS int LANGUAGE sql AS 'SELECT 1';`)
-	if _, out, _ := n.PSQLExit("postgres", `CREATE DATABASE c2 TEMPLATE tmpl`); !strings.Contains(out, `user-defined type "en"`) {
-		t.Errorf("template with an enum function: %q", out)
+	if _, out, _ := n.PSQLExit("postgres", `CREATE DATABASE c2 TEMPLATE tmpl`); !strings.Contains(out, `copying the type "en" is not supported`) {
+		t.Errorf("template with an enum: %q", out)
 	}
-	n.SafePSQL("tmpl", `DROP FUNCTION fe(en); DROP EXTENSION plpgsql;`)
+	n.SafePSQL("tmpl", `DROP FUNCTION fe(en); DROP TYPE en; DROP EXTENSION plpgsql;`)
 	if got := n.SafePSQL("tmpl", `CREATE DATABASE c2 TEMPLATE tmpl;`); got != "" {
 		t.Error(got)
 	}

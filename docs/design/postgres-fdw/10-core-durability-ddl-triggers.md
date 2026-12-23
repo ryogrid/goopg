@@ -202,7 +202,7 @@ PostgreSQL: 2BP01 `cannot drop function f(integer) because other objects depend 
 
 **PostgreSQL.** `recordDependencyOnExpr` (catalog/dependency.c) at creation; `performMultipleDeletions` at drop.
 
-**Change.** Do not write pg_depend rows now (that is M/L more and needs every creator). Compute the reverse edges at drop time from the catalog, through the existing engine:
+**Change.** goopg does not decide by pg_depend rows: only tables with their parts (columns, defaults, constraints, indexes, triggers) have them, for PostgreSQL on the same directory (`table_depend.go`); functions, types, sequences and rules have none. Compute the reverse edges at drop time from the catalog, through the existing engine:
 - `exprRefs(expr) []ObjectAddress` over the *resolved* expression: functions, operators, types, columns, collations (`find_expr_references_walker`). Matching by name as today (`funcExprContainsName`) is wrong with overloads and schemas.
 - `dependentsOf(addr) []*dropObject` walks the kinds of the list above. `dropObject` gets constructors per kind: `dropOperatorObject`, `dropAggregateObject`, `dropTriggerObject`, `dropConstraintObject`, `dropDefaultObject`, `dropViewObject` ...; those of `typeDepNode` move there and its engine goes away.
 - `execDropFunction`, DROP OPERATOR, AGGREGATE, CAST, DROP COLUMN and DROP TYPE use `performDeletions`. Rename `drop_foreign.go` to `dependency.go`; it is not specific to foreign objects.
@@ -499,7 +499,34 @@ value is always allowed, and PostgreSQL's VACUUM on the directory freezes and tr
 as usual; but pg_multixact only grows, and after two thousand million multis VACUUM does
 not end the error. relfrozenxid has the same gap: goopg has it in memory only.
 
-## 19. Foreign key queries lock the rows they find
+## 19. Locks of the logical replication workers
+
+An apply worker, a parallel apply worker and a table copy each have a lock identity and
+a slot in `pg_stat_activity` (`executor.ApplyProc`; `internal/executor/applyworker_locks.go`).
+A change takes RowExclusiveLock on its table and, for a partitioned one, on the
+partitions from there to the leaf. TRUNCATE takes AccessExclusiveLock on all its
+relations, partitions included, before it empties the first. The snapshot is taken after
+the lock, and the table is looked up again after a wait. The locks go with the
+transaction; a relation that is not to be applied is released at once.
+
+A prepared transaction takes the identity over. Its state file has a record per
+relation lock, as PostgreSQL's, also for sessions; startup and promotion grant them
+again. The records of older files are none, those transactions have no locks after the
+restart, as before.
+
+Deadlocks: relation locks are in the lock manager, transactions in the wait-for graph of
+`operators_storage.go`, and each side found only its own cycles. A wait for a relation
+lock is now an edge of the graph too (`rel_lock_deadlock.go`). Cycles of relation locks
+only are left to the lock manager.
+
+Difference from PostgreSQL: the table synchronization worker there waits for the lock on
+its table without a limit. goopg copies the tables one after the other, in the
+statement that adds them or in a retry that holds the apply worker. The copy therefore
+does not wait. If the table is locked, it is tried again after
+`wal_retrieve_retry_interval`; the retry waits for the lock, visibly, before it stops the
+apply worker. `lock_timeout` does not apply to that wait.
+
+## 20. Foreign key queries lock the rows they find
 
 The queries of `ri_triggers.c` end with `FOR KEY SHARE`. goopg only looked at the
 referenced row, and waited if another transaction was deleting it at that moment. For the

@@ -399,13 +399,13 @@ func (p *foreignParts) returningOf(parent *catalog.Table, exprs []optimizer.Expr
 // stored returns what a router calls with a row that a server stored: it checks
 // the condition of a view, and calls ret for RETURNING. It is nil if neither is
 // needed.
-func (p *foreignParts) stored(leaf *catalog.Table, check optimizer.Expr, checkName string, returning bool, ret func(row Row, tid storage.ItemPointer, hasTID bool) error) func(Row, Datum) error {
+func (p *foreignParts) stored(leaf *catalog.Table, check optimizer.Expr, checkNames []string, returning bool, ret func(row Row, tid storage.ItemPointer, hasTID bool) error) func(Row, Datum) error {
 	if check == nil && !returning {
 		return nil
 	}
 	return func(row Row, tid Datum) error {
 		if check != nil {
-			if err := checkViewCheckOption(p.route.ctx, check, checkName, row); err != nil {
+			if err := checkViewCheckOption(p.route.ctx, check, checkNames, row); err != nil {
 				return withFailingRow(p.route.ctx, err, p.route.parent.Columns, row)
 			}
 		}

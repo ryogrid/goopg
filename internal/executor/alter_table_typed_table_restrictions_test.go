@@ -47,6 +47,7 @@ func TestAlterTableTypedTableRestrictions(t *testing.T) {
 	// (never-typed) table — the OfTypeOID==0 gate must not fire generally.
 	for _, s := range []string{
 		`CREATE TABLE tt183_plain (id int, name text)`,
+		`CREATE TABLE tt183_parent (num int)`,
 	} {
 		if err := runDDL(t, ctx, s); err != nil {
 			t.Fatalf("%s: %v", s, err)
@@ -61,7 +62,7 @@ func TestAlterTableTypedTableRestrictions(t *testing.T) {
 	if err := runDDL(t, ctx, `ALTER TABLE tt183_plain ALTER COLUMN name TYPE varchar`); err != nil {
 		t.Errorf("plain table ALTER COLUMN TYPE unexpectedly failed: %v", err)
 	}
-	if err := runDDL(t, ctx, `ALTER TABLE tt183_plain INHERIT tt183_stuff`); err != nil {
+	if err := runDDL(t, ctx, `ALTER TABLE tt183_plain INHERIT tt183_parent`); err != nil {
 		t.Errorf("plain table INHERIT unexpectedly failed: %v", err)
 	}
 	if err := runDDL(t, ctx, `ALTER TABLE tt183_plain DROP COLUMN comment`); err != nil {

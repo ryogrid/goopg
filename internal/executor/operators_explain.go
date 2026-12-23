@@ -6121,6 +6121,8 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return "ctid"
 	case *optimizer.MergeActionExpr:
 		return "merge_action()"
+	case *optimizer.ReturningExpr:
+		return formatExprQual(x.Arg, reg, qualify)
 	case *optimizer.MergeWholeRowRef:
 		if x.IsOld {
 			return "old"
@@ -9584,6 +9586,9 @@ func planChildren(n optimizer.Node) []optimizer.Node {
 	case *optimizer.Materialize:
 		return []optimizer.Node{p.Child}
 	case *optimizer.Merge:
+		if p.TargetRows != nil {
+			return []optimizer.Node{p.TargetRows, p.Source}
+		}
 		return []optimizer.Node{p.Source}
 
 	// take2 P0-01: four node types carried children that this walker never

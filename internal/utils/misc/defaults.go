@@ -442,7 +442,7 @@ func BuildDefaultRegistry() *Registry {
 	// because the config layer has no 8 kB block unit. Max is
 	// SLRU_MAX_ALLOWED_BUFFERS = 1 GiB / BLCKSZ.
 	r.MustRegister(NewVariable(Variable{
-		Name: "transaction_buffers", Type: TypeInt, BootVal: "0",
+		Name: "transaction_buffers", Type: TypeInt, Unit: UnitBlocks, BootVal: "0",
 		MinVal: 0, MaxVal: (1 << 30) / 8192,
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
@@ -453,7 +453,7 @@ func BuildDefaultRegistry() *Registry {
 	// it loads; goopg's subtransaction map is not an SLRU of this size.
 	// M0149-0016.
 	r.MustRegister(NewVariable(Variable{
-		Name: "subtransaction_buffers", Type: TypeInt, BootVal: "0",
+		Name: "subtransaction_buffers", Type: TypeInt, Unit: UnitBlocks, BootVal: "0",
 		MinVal: 0, MaxVal: (1 << 30) / 8192,
 		Context: ContextPostmaster,
 		Scope:   ScopeServer,
@@ -1388,7 +1388,7 @@ func BuildDefaultRegistry() *Registry {
 		Scope:   ScopeSession,
 	}))
 	r.MustRegister(NewVariable(Variable{
-		Name: "autovacuum_naptime", Type: TypeInt, BootVal: "60",
+		Name: "autovacuum_naptime", Type: TypeInt, Unit: UnitS, BootVal: "60",
 		MinVal: 1, MaxVal: 2147483,
 		Context: ContextSigHup,
 		Scope:   ScopeSession,

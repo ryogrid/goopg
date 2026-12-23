@@ -787,7 +787,7 @@ func TestHeapTupleHeaderOffsetsPGCompat(t *testing.T) {
 	if v := TransactionID(raw[8]) | TransactionID(raw[9])<<8 | TransactionID(raw[10])<<16 | TransactionID(raw[11])<<24; v != 30 {
 		t.Errorf("xvac at [8:12]=%d, want 30", v)
 	}
-	if v := BlockNumber(raw[12]) | BlockNumber(raw[13])<<8 | BlockNumber(raw[14])<<16 | BlockNumber(raw[15])<<24; v != 7 {
+	if v := BlockNumber(raw[12])<<16 | BlockNumber(raw[13])<<24 | BlockNumber(raw[14]) | BlockNumber(raw[15])<<8; v != 7 {
 		t.Errorf("ctid.blk at [12:16]=%d, want 7", v)
 	}
 	if v := uint16(raw[16]) | uint16(raw[17])<<8; v != 3 {
@@ -894,5 +894,34 @@ func TestMaxHeapTuplesPerPagePGParity(t *testing.T) {
 	}
 	if MaxHeapTuplesPerPage != 291 {
 		t.Errorf("MaxHeapTuplesPerPage=%d, want 291 (PG MaxHeapTuplesPerPage for BLCKSZ=8192)", MaxHeapTuplesPerPage)
+	}
+}
+
+// Only a HOT update leaves HEAP_HOT_UPDATED behind; every other xmax clears the
+// bit of one that rolled back (heap_delete, heap_update, heap_lock_tuple).
+func TestXmaxStampsClearHotUpdated(t *testing.T) {
+	for name, stamp := range map[string]func(Page) error{
+		"delete":     func(p Page) error { return PageSetHeapTupleXmax(p, 1, 9) },
+		"move":       func(p Page) error { return PageSetHeapTupleMovedPartition(p, 1, 9) },
+		"lock":       func(p Page) error { return PageSetHeapTupleLockOnly(p, 1, 9, HeapXmaxKeyShrLock) },
+		"multi lock": func(p Page) error { return PageSetHeapTupleXmaxMulti(p, 1, 9, HeapXmaxIsMulti|HeapXmaxLockOnly|HeapXmaxKeyShrLock, 0) },
+		"cleared":    func(p Page) error { return PageClearHeapTupleHotUpdated(p, 1) },
+	} {
+		p := make(Page, BlockSize)
+		if err := InitPage(p); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := PageAddHeapTuple(p, HeapTuple{Header: HeapTupleHeader{Xmin: 5}, Data: []byte{1}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := PageStampHotOldTuple(p, 1, 8, 0, 2); err != nil {
+			t.Fatal(err)
+		}
+		if err := stamp(p); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if tup, err := PageGetHeapTuple(p, 1); err != nil || tup.Header.IsHotUpdated() {
+			t.Errorf("%s: still HOT updated (%v)", name, err)
+		}
 	}
 }

@@ -517,8 +517,8 @@ func TestNonUpdatableViewDMLRejected(t *testing.T) {
 	if pe := planErr("DELETE FROM vagg WHERE id = 1"); pe.Code != "55000" {
 		t.Errorf("DELETE FROM aggregate view: code=%q, want 55000", pe.Code)
 	}
-	if pe := planErr("INSERT INTO vexpr VALUES (9, 9)"); pe.Code != "55000" {
-		t.Errorf("INSERT into expression-column view: code=%q, want 55000", pe.Code)
+	if pe := planErr("INSERT INTO vexpr VALUES (9, 9)"); pe.Code != "0A000" {
+		t.Errorf("INSERT into expression-column view: code=%q, want 0A000", pe.Code)
 	}
 
 	// Base table must be untouched by every rejected attempt.

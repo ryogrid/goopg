@@ -413,7 +413,7 @@ func (r *fkReference) setChildren(ctx *Context) error {
 		if r.action() == parser.FKActionCascade {
 			given[i] = r.now[k]
 		}
-		if def := r.child.Columns[i].DefaultExpr; r.action() == parser.FKActionSetDefault && def != nil {
+		if def := optimizer.ColumnDefault(ctx.Catalog, r.child, i); r.action() == parser.FKActionSetDefault && def != nil {
 			e, err := optimizer.ResolveColumnDefault(def, ctx.Catalog)
 			if err != nil {
 				return planErrorAsExec(err)
@@ -478,7 +478,14 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 			return err
 		}
 	}
-	found, err := lockMatchingRow(ctx, r.child, foreignKeyPartitions(im, r.child, snapDetachEpoch(ctx)), r.fk.Columns, r.vals)
+	partitions := foreignKeyPartitions(im, r.child, snapDetachEpoch(ctx))
+	if err := lockForRICheck(ctx, r.child, partitions); err != nil {
+		return err
+	}
+	if isPartitionFKClone(im, catalog.FKRef{Child: r.child, FK: r.fk}) {
+		return errAttachEnded // while this waited for the lock
+	}
+	found, err := lockMatchingRow(ctx, r.child, partitions, r.fk.Columns, r.vals)
 	if err != nil || !found {
 		return err
 	}

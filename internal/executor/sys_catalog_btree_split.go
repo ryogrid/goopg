@@ -22,8 +22,10 @@ package executor
 // — duplicated because `executor` cannot import `initdb` (cycle).
 
 import (
-	"errors"
+	"bytes"
+	"cmp"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 
@@ -140,6 +142,8 @@ func keyMetaForSysBtree(indexOID uint32) (btreeIndexKeyMeta, bool) {
 	// M0122-0015: pg_foreign_table_relid_index (3119) joined the runtime
 	// insert path with the foreign-table durability slice — a single oid key
 	// (ftrelid), empty placeholder → lazy-root, like the trio above.
+	case pgParameterACLParnameIndexOID: // parname text
+		return btreeIndexKeyMeta{nkeyatts: 1, variable: true}, true
 	case pgForeignTableRelidIdx:
 		return btreeIndexKeyMeta{tupleSize: 16, nkeyatts: 1}, true
 	// B3.3: pg_publication (6110 oid / 6111 pubname NameData {72,1}) +
@@ -374,33 +378,84 @@ func withoutPostingList(tuple []byte) []byte {
 	return out
 }
 
-// buildSysBtreeInternalDownlink mirrors initdb.pgBuildBtreeInternalDownlink.
-// dataTuple must be the right leaf's first data tuple verbatim.
-func buildSysBtreeInternalDownlink(dataTuple []byte, childBlock uint32, nkeyatts uint16) []byte {
-	dataTuple = withoutPostingList(dataTuple)
-	out := make([]byte, len(dataTuple))
-	copy(out, dataTuple)
+// btPivotHeapTIDAttr is BT_PIVOT_HEAP_TID_ATTR in t_tid's offset number: the
+// pivot's last six bytes are a heap TID.
+const btPivotHeapTIDAttr uint16 = 0x1000
+
+// SysBtreePivot is _bt_truncate for a split between two leaf tuples: the high
+// key of the left page, and with SysBtreeDownlink the separator in the parent.
+// It keeps all key attributes. Where they are the same on both sides it adds
+// the last heap TID of the left page: without it a search for the key counts
+// the pivot as smaller and never looks at the left page.
+func SysBtreePivot(lastleft, firstright []byte, nkeyatts uint16) []byte {
+	key := withoutPostingList(firstright)
+	size, natts := len(key), nkeyatts&btOffsetMask
+	withTID := bytes.Equal(withoutPostingList(lastleft)[sizeOfIndexTupleHdr:], key[sizeOfIndexTupleHdr:])
+	if withTID {
+		size += 8 // MAXALIGN(sizeof(ItemPointerData))
+		natts |= btPivotHeapTIDAttr
+	}
+	out := make([]byte, size)
+	copy(out, key)
+	if withTID {
+		_, last := sysBtreeItemTIDs(lastleft)
+		copy(out[size-6:], last[:])
+	}
 	le := binary.LittleEndian
-	le.PutUint16(out[0:2], uint16(childBlock>>16))
-	le.PutUint16(out[2:4], uint16(childBlock&0xFFFF))
-	le.PutUint16(out[4:6], nkeyatts&btOffsetMask)
-	tinfo := le.Uint16(out[6:8])
-	le.PutUint16(out[6:8], tinfo|indexAltTIDMask)
+	le.PutUint16(out[4:6], natts)
+	le.PutUint16(out[6:8], le.Uint16(out[6:8])&^sysIndexSizeMask|uint16(size)|indexAltTIDMask)
 	return out
 }
 
-// buildSysBtreeLeafHighKey mirrors initdb.pgBuildBtreeLeafHighKey.
-// Converts a data tuple into a PG18 V4 heapkeyspace pivot (high key) by
-// setting INDEX_ALT_TID_MASK in t_info and writing nkeyatts into ip_posid.
-func buildSysBtreeLeafHighKey(dataTuple []byte, nkeyatts uint16) []byte {
-	dataTuple = withoutPostingList(dataTuple)
-	out := make([]byte, len(dataTuple))
-	copy(out, dataTuple)
+// SysBtreeDownlink is pivot as the parent's link to childBlock.
+func SysBtreeDownlink(pivot []byte, childBlock uint32) []byte {
+	out := append([]byte(nil), pivot...)
 	le := binary.LittleEndian
-	le.PutUint16(out[4:6], nkeyatts&btOffsetMask)
-	tinfo := le.Uint16(out[6:8])
-	le.PutUint16(out[6:8], tinfo|indexAltTIDMask)
+	le.PutUint16(out[0:2], uint16(childBlock>>16))
+	le.PutUint16(out[2:4], uint16(childBlock&0xFFFF))
 	return out
+}
+
+// sysBtreeItemTIDs returns the first and the last heap TID of a leaf tuple,
+// which are the same but for a posting list, in their form on disk.
+func sysBtreeItemTIDs(item []byte) (first, last [6]byte) {
+	le := binary.LittleEndian
+	copy(first[:], item)
+	last = first
+	posid := le.Uint16(item[4:6])
+	if le.Uint16(item[6:8])&indexAltTIDMask == 0 || posid&btIsPosting == 0 {
+		return first, last
+	}
+	off := int(le.Uint16(item[0:2]))<<16 | int(le.Uint16(item[2:4]))
+	n := int(posid & btOffsetMask)
+	if n == 0 || off+6*n > len(item) {
+		return first, last
+	}
+	copy(first[:], item[off:])
+	copy(last[:], item[off+6*(n-1):])
+	return first, last
+}
+
+// cmpHeapTID is ItemPointerCompare.
+func cmpHeapTID(a, b [6]byte) int {
+	le := binary.LittleEndian
+	for i := 0; i < 6; i += 2 {
+		if c := cmp.Compare(le.Uint16(a[i:]), le.Uint16(b[i:])); c != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+// cmpSysBtreeLeaf compares a new leaf tuple with one on the page. The heap TID
+// decides between equal keys: the pivots rely on that order.
+func cmpSysBtreeLeaf(newTuple, item []byte, cmp keyCompareFn) int {
+	if c := cmp(newTuple[sysIndexTupleHoff:], item[sysIndexTupleHoff:]); c != 0 {
+		return c
+	}
+	tid, _ := sysBtreeItemTIDs(newTuple)
+	first, _ := sysBtreeItemTIDs(item)
+	return cmpHeapTID(tid, first)
 }
 
 // writeSysBtreeMetapageInPlace overwrites the metapage at the start of the
@@ -446,14 +501,13 @@ func writeSysBtreeMetapageInPlace(page []byte, rootBlk uint32, level uint32) err
 }
 
 // mergeSortedSlice splices `newKey` into the sorted slice `existing`,
-// comparing only the key bytes (offset sizeOfIndexTupleHdr..). Returns the
+// comparing the keys and then the heap TIDs. Returns the
 // merged slice and the 0-based insertion index. The slice contents (each
 // entry's tuple bytes) are taken as-is.
 func mergeSortedSlice(existing [][]byte, newTuple []byte, cmp keyCompareFn) ([][]byte, int) {
-	newKey := newTuple[sizeOfIndexTupleHdr:]
 	insertIdx := len(existing)
 	for i, e := range existing {
-		if cmp(newKey, e[sizeOfIndexTupleHdr:]) < 0 {
+		if cmpSysBtreeLeaf(newTuple, e, cmp) < 0 {
 			insertIdx = i
 			break
 		}
@@ -565,7 +619,7 @@ func splitLeafRootAndInsert(
 	metaSlot.Lock()
 
 	// Build the new page bytes.
-	highKey := buildSysBtreeLeafHighKey(rightEntries[0], meta.nkeyatts)
+	highKey := SysBtreePivot(leftEntries[mid-1], rightEntries[0], meta.nkeyatts)
 	leftPageBytes, err := buildSysBtreeLeafPage(leftEntries, highKey, pNoneBlock, uint32(rightBlk), false)
 	if err != nil {
 		releaseSplitSlots(ctx, metaSlot, rootSlot, rightSlot)
@@ -578,7 +632,7 @@ func splitLeafRootAndInsert(
 	}
 	downlinks := [][]byte{
 		buildSysBtreeMinusInfDownlink(uint32(sysBtreeRootBlock)),
-		buildSysBtreeInternalDownlink(rightEntries[0], uint32(rightBlk), meta.nkeyatts),
+		SysBtreeDownlink(highKey, uint32(rightBlk)),
 	}
 	rootPageBytes, err := buildSysBtreeInternalRootPage(downlinks)
 	if err != nil {

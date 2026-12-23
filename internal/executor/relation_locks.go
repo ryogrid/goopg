@@ -145,8 +145,17 @@ func lookupLockBackendPID(b lmgr.BackendID) string {
 	lockBackendPIDMu.RLock()
 	pid := lockBackendPID[b]
 	lockBackendPIDMu.RUnlock()
+	if pid == "" {
+		if v, ok := statementLockPIDs.Load(b); ok {
+			pid = fmt.Sprint(v)
+		}
+	}
 	return pid
 }
+
+// statementLockPIDs are the PIDs of statements outside a transaction block that
+// went to the lock table, by their BackendID.
+var statementLockPIDs sync.Map
 
 // tableLockMgrPgLockRows enumerates the executor's dedicated tableLockMgr as
 // pg_locks rows. Every granted holder and queued waiter on a RELATION-level tag
@@ -166,8 +175,7 @@ func tableLockMgrPgLockRows() [][]string {
 		}
 		pid := lookupLockBackendPID(h.Backend)
 		if pid == "" {
-			// Per-statement (autocommit-transient) lock with no stable PID
-			// mapping. Emit "0" like the display-only registry: pg_stat_activity
+			// Emit "0" like the display-only registry: pg_stat_activity
 			// has no pid-0 row, so the pg_locks view's join drops it.
 			pid = "0"
 		}

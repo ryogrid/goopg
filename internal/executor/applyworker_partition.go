@@ -18,17 +18,14 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
+	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
 // applyRouteLeaf is ExecFindPartition for the apply worker: the leaf of
 // partitioned tbl that row (in tbl's column layout) belongs to, and row in
 // the leaf's layout.
 func (w *ApplyWorker) applyRouteLeaf(ctx *Context, tbl *catalog.Table, row Row) (*catalog.Table, Row, error) {
-	im, ok := underlyingInMemory(w.cat)
-	if !ok {
-		return nil, nil, fmt.Errorf("applyworker: routing into partitioned %q needs an in-memory catalog", tbl.Name)
-	}
-	leaf, err := routeToPartition(tbl, row, im, ctx)
+	leaf, err := w.routeAndLock(ctx, tbl, row)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -36,6 +33,29 @@ func (w *ApplyWorker) applyRouteLeaf(ctx *Context, tbl *catalog.Table, row Row) 
 		return tbl, row, nil
 	}
 	return leaf, remapParentRowToChild(row, nil, tbl.Columns, leaf.Columns), nil
+}
+
+// routeAndLock is ExecFindPartition with the locks it takes: the partitions from
+// tbl to the leaf that row belongs to.
+func (w *ApplyWorker) routeAndLock(ctx *Context, tbl *catalog.Table, row Row) (*catalog.Table, error) {
+	im, ok := underlyingInMemory(w.cat)
+	if !ok {
+		return nil, fmt.Errorf("applyworker: routing into partitioned %q needs an in-memory catalog", tbl.Name)
+	}
+	for {
+		leaf, err := routeToPartition(tbl, row, im, ctx)
+		if err != nil || leaf == tbl || w.proc == nil || w.heldRels[leaf.OID] >= lmgr.RowExclusiveLock {
+			return leaf, err
+		}
+		if err := lockRoutingPathPartitions(ctx, tbl, leaf); err != nil {
+			return nil, err
+		}
+		if _, err := w.lockRel(leaf, lmgr.RowExclusiveLock); err != nil {
+			return nil, err
+		}
+		// What was committed during a wait counts, also for the route.
+		applyFreshSnapshot(ctx)
+	}
 }
 
 func (w *ApplyWorker) applyDeletePartitioned(ctx *Context, r *applyRel, keyRow Row) error {

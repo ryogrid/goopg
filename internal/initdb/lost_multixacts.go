@@ -44,12 +44,18 @@ func repairLostMultiXacts(dataDir string, pool *storage.Pool, vm *storage.Visibi
 		return err
 	}
 	for _, rel := range rels {
-		blocks, err := blocksWithLostMultis(filepath.Join(dataDir, pool.RelPath(rel)), known)
+		blocks, err := heapBlocksWith(filepath.Join(dataDir, pool.RelPath(rel)), func(p storage.Page, blk storage.BlockNumber) (bool, error) {
+			_, highest, err := storage.PageLostMultis(p, blk, known)
+			return highest != 0, err
+		})
 		if err != nil {
 			return err
 		}
 		if len(blocks) == 0 {
 			continue
+		}
+		if err := convertCTIDsOf(pool, rel, blocks, func(storage.HeapTupleHeader) bool { return true }); err != nil {
+			return err
 		}
 		tbl := tableOf(cat, rel)
 		lost := map[storage.BlockNumber][]storage.LostMulti{}
@@ -252,9 +258,10 @@ func mainForks(dataDir string) ([]storage.RelFileNode, error) {
 	return rels, nil
 }
 
-// blocksWithLostMultis reads the file and its further segments, not through the
-// buffer pool, which needs no change if there is nothing.
-func blocksWithLostMultis(path string, known func(storage.TransactionID) bool) (blocks []storage.BlockNumber, err error) {
+// heapBlocksWith lists the blocks of a heap that has picks. It reads the file and
+// its further segments, not through the buffer pool, which needs no change if
+// there is nothing.
+func heapBlocksWith(path string, has func(storage.Page, storage.BlockNumber) (bool, error)) (blocks []storage.BlockNumber, err error) {
 	buf := make([]byte, 64*storage.BlockSize)
 	for seg, blk := 0, storage.BlockNumber(0); ; seg++ {
 		name := path
@@ -278,9 +285,9 @@ func blocksWithLostMultis(path string, known func(storage.TransactionID) bool) (
 					return nil, nil // an index or a sequence
 				}
 				if lower != 0 {
-					if _, highest, err := storage.PageLostMultis(p, blk, known); err != nil {
-						slog.Warn("could not look for lost MultiXactIds", "file", name, "block", blk, "err", err)
-					} else if highest != 0 {
+					if found, err := has(p, blk); err != nil {
+						slog.Warn("could not look for rows of an older version", "file", name, "block", blk, "err", err)
+					} else if found {
 						blocks = append(blocks, blk)
 					}
 				}

@@ -4,7 +4,9 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/executor"
 )
 
 // defaultWalRetrieveRetryInterval is wal_retrieve_retry_interval's boot
@@ -62,6 +64,9 @@ func (s *Server) scheduleTableSyncRetry(subOID uint32, conninfo string, pubs []s
 		if sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID); ok {
 			conninfo = sub.Conninfo
 		}
+		if !s.waitForTableSyncLock(subOID, pending) {
+			return
+		}
 		release := s.applyLauncher.HoldWorker(subOID)
 		defer func() {
 			release()
@@ -72,6 +77,51 @@ func (s *Server) scheduleTableSyncRetry(subOID uint32, conninfo string, pubs []s
 		}
 	})
 	s.tableSyncRetry[subOID] = timer
+}
+
+// waitForTableSyncLock waits until one of the tables can be locked for its copy.
+// The apply worker goes on meanwhile; the copy itself stops it, so that waits for
+// no lock (errTableSyncBusy). It returns false when there is nothing left to do,
+// or a newer refresh has scheduled its own retry.
+func (s *Server) waitForTableSyncLock(subOID uint32, rels map[uint32]*refreshRel) bool {
+	for {
+		s.tableSyncRetryMu.Lock()
+		replaced := s.tableSyncRetry[subOID] != nil
+		s.tableSyncRetryMu.Unlock()
+		pending := s.pendingTableSyncRels(subOID, rels)
+		if replaced || len(pending) == 0 {
+			return false
+		}
+		for oid, rr := range pending {
+			if !s.probeTableSyncLock(subOID, oid, rr.dbOid) {
+				return true
+			}
+		}
+	}
+}
+
+// probeTableSyncLock waits a while for the lock on the table, as its table
+// synchronization worker, and reports whether it is still held by others.
+func (s *Server) probeTableSyncLock(subOID, relOID, dbOid uint32) (busy bool) {
+	sub, ok := s.cfg.PubSub.LookupSubscriptionByOID(subOID)
+	if !ok {
+		return false
+	}
+	proc, stat := s.applyLauncher.OpenTableSyncStat(*sub, relOID)
+	defer func() { _ = stat.Close() }()
+	if proc == nil {
+		return false
+	}
+	tx, err := s.cfg.TxnMgr.Begin(transam.IsolationReadCommitted)
+	if err != nil {
+		return false
+	}
+	ectx := s.newExecContext()
+	ectx.Tx, ectx.CurrentDatabaseOid = tx, dbOid
+	proc.Bind(ectx)
+	_, busy, _ = executor.LockTableSyncTarget(ectx, relOID, dbOid, time.Second)
+	_ = s.cfg.TxnMgr.Rollback(ectx.Tx)
+	return busy
 }
 
 // pendingTableSyncRels is the subset of rels whose pg_subscription_rel row

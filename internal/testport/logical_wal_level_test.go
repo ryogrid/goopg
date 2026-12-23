@@ -67,5 +67,16 @@ func TestLogicalDecodingWalLevel(t *testing.T) {
 				t.Errorf("%s: decoded %q, want %q", tc[0], got, want)
 			}
 		}
+		// RestoreSlotFromDisk: with the slot the server does not start below
+		// logical, or the slot would leave out what is written then.
+		if err := g.Stop(cluster.ShutdownFast); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.AppendPostgresqlConf("wal_level = replica"); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Start(); err == nil {
+			t.Error("started at wal_level replica with a logical slot")
+		}
 	}
 }
