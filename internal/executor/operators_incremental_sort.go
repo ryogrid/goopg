@@ -166,7 +166,7 @@ func (o *incrementalSortOp) sortKeyVals(view SlotView) ([]Datum, error) {
 	}
 	kv := make([]Datum, len(o.keys))
 	for i, k := range o.keys {
-		v, err := evalSortKeyValueSlot(k.Expr, view, o.ctx)
+		v, err := evalSortKeyValueSlot(k.Source(), view, o.ctx)
 		if err != nil {
 			return nil, err
 		}

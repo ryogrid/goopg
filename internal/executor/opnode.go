@@ -330,6 +330,8 @@ type projectState struct {
 	// *optimizer.CTIDExpr (`SELECT ctid ... ORDER BY ...`). Same contract
 	// as filterState.needsCTID. EX3-05 Cut A.
 	needsCTID bool
+	// copyComputed is projectOp.copyComputed.
+	copyComputed bool
 }
 
 // limitState is the per-node state for OpLimit.
@@ -920,6 +922,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		v, err := evalFastExpr(s.exprs, predIdx, &s.srcSlot, s.ctx)
 		if err != nil {
 			return err
+		}
+		if s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
+			v = ownComputedValue(v)
 		}
 		s.outCells[i] = v
 	}

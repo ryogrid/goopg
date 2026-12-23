@@ -84,22 +84,28 @@ return no rows, so the first n sorted rows may not be enough.
 
 ### Change
 
-New `optimizer/evalplace.go`, called where the level is complete (before `stampSemiProbePrices`, `planner.go:3221`), so that paths, costs
-and therefore plan shapes do not change:
+Done as follows. `optimizer/evalplace.go` (`placeTargets`) runs once, at the end of the outermost planning call and before `MaybeAddGather`, over
+the finished tree with its sublinks. Paths and costs are therefore those of before. (The first plan was to call it at each level before
+`stampSemiProbePrices`; rewrites that come after that match the old shape `Project(Limit(Sort))`.)
 
 - **Match by reference, not by equality.** ORDER BY resolution records the target number in `SortKey` (`TargetRef`, 0 = none), which is
   PostgreSQL's `ressortgroupref`. `exprEqual` is not enough: it does not match two sublinks.
+- **A key has two forms.** `SortKey.Expr` stays an expression over the input below the new Project, since costs, the parallel pass and EXPLAIN read
+  it; `SortKey.Input` is the column of the Project that the executor sorts by (`SortKey.Source`). The Project is marked (`Placed`), and EXPLAIN
+  looks through it.
 - **No Sort**: `Project(Limit(x))` becomes `Limit(Project(x))`.
 - **Sort**: a Project below the Sort holds the referenced and the non-postponed targets, and the columns still needed above. The
   keys become references to its columns. Postponed targets are computed by a Project between Sort and Limit.
 - The rule for postponing is `make_sort_input_target`'s, in one function with its three conditions. `tuple_fraction` is the level's, so a cursor
-  and a subquery below a LIMIT count. ProjectSet above the Sort clears the Sort's bound.
+  and a subquery below a LIMIT count. ProjectSet above the Sort clears the Sort's bound. The bound is the executor's (`operators_bound.go`,
+  as `ExecSetTupleBound`): goopg had no top-N sort.
 - Expensiveness uses `procost` as `cost_qual_eval_node` does. The existing `InputTarget` stamps become the input of this step.
 - **Only if a target is not a plain column, constant or parameter.** Other levels keep their tree.
 - Gather Merge over a partial Sort: the Project goes below the partial Sort if the expressions are parallel safe; otherwise PostgreSQL
   has another plan and the Project stays above the Gather Merge, with the key computed once.
 - WITH TIES, DISTINCT, DISTINCT ON and VALUES with ORDER BY/LIMIT (`planner.go:6491`) use the same function. DISTINCT ON evaluates postponed
-  volatile targets only for rows it returns. `liftLimitAboveLockRows` matches `Project(Limit)` and must learn the new shape. `pushForeignUpper`
+  volatile targets only for rows it returns. Its sort has the DISTINCT ON columns that ORDER BY lacks after those of ORDER BY
+  (`transformDistinctOnClause`), and ORDER BY must begin with DISTINCT ON columns (42P10). `liftLimitAboveLockRows` matches `Project(Limit)` and must learn the new shape. `pushForeignUpper`
   runs before and matches the old one; it stays where it is.
 - ProjectSet: `SELECT generate_series(1,2), f(id)` evaluates `f` once per output row in PostgreSQL (nodeProjectSet.c) and once per input row
   in goopg. The non-set columns move into ProjectSet's evaluation loop.
@@ -110,19 +116,31 @@ A prototype of about 150 lines (no Project between Sort and Limit, keys matched 
 corrected all sort-order cases but the sublink, the OFFSET cases without Sort and the missing errors. What stayed different is exactly
 what it left out: a volatile target below LIMIT with ORDER BY, the sublink key, DISTINCT ON, ProjectSet and §4.
 
-Cost: 400,000 rows, no parallel workers, elapsed ms, on a machine shared with other work, so differences below 10 % say nothing.
+The top-N sort of the trial was 30 to 60 % slower, because 400,000 instead of 100 expressions are computed, as in PostgreSQL.
 
-| Query | now | trial, full row kept | trial, unused columns dropped | PostgreSQL (assert build) |
-|---|---|---|---|---|
-| `SELECT id, x+1 e, y\|\|w ... ORDER BY e, id` | 452–487 | 400–508 | 377–445 | 140–145 |
-| `SELECT id, x+1 e ... ORDER BY x LIMIT 100` | 154–164 | 262–346 | 199–252 | 92 |
-| `SELECT id, x+1 e ... LIMIT 300000` | 116–123 | 120–124 | 124–136 | 23 |
+### Cost
 
-The full sort does not lose. The top-N sort gets 30 to 60 % slower, because 400,000 instead of 100 expressions are computed, as in
-PostgreSQL. That is the price of the right error behaviour. To reduce it: drop unused columns as above, and let `sortOp`
-evaluate the projection into its own key/row buffers when its child is this Project, which saves a slot hand-over per row. Do not
-skip the evaluation for "harmless" expressions: integer arithmetic can overflow. TPC-H Q3 and Q10 have a LIMIT over aggregates, which are plain
-columns at the Sort. TPC-DS has queries with arithmetic above an aggregate and LIMIT 100. Neither was measured; P18-1 must do it.
+400,000 rows, no parallel workers, millions of user instructions of one execution. PostgreSQL is an assert build.
+
+| Query | before | now | PostgreSQL |
+|---|---|---|---|
+| `SELECT id, x+1 e ... ORDER BY x LIMIT 100` | 4024 | 1285 | 832 |
+| `SELECT id, x+1 e ... ORDER BY e LIMIT 100` | 4457 | 1223 | 738 |
+| `SELECT id, x ... ORDER BY x LIMIT 100` | 4024 | 944 | 725 |
+| `SELECT id, x+1 e ... ORDER BY x LIMIT 20000` | 4104 | 2064 | 993 |
+| `SELECT id, x+1 e, y\|\|w ... ORDER BY e, id` | 7783 | 7129 | 2456 |
+| `SELECT id, x ... ORDER BY x` | 5488 | 5205 | 1855 |
+| `SELECT id, x+1 e ... LIMIT 300000` | 1728 | 1730 | 646 |
+| `SELECT DISTINCT x%1000 ...` | 1212 | 1212 | 662 |
+| `SELECT DISTINCT ON (y) y, x+1, w ... ORDER BY y, x` | 4828 | 4927 | 10299 |
+| `SELECT id, x+1, row_number() OVER (ORDER BY x)` | 7702 | 7647 | 2697 |
+| the same with `ORDER BY id LIMIT 100` | 9455 | 6652 | 2550 |
+| cursor over `SELECT id, x+1 ... ORDER BY x`, `FETCH 100` | 4028 | 4121 | 1399 |
+
+Three things pay for the evaluation of all rows: the bounded sort; the new Project takes the place of one that only narrows the row; and a sort in the
+server's operator tree lets the scan below lend its row instead of copying it (`borrowBelow`). What remains of the top-N with a computed
+column over the one without is the evaluation itself, about 850 instructions per row. The evaluation is not skipped for "harmless"
+expressions: integer arithmetic can overflow. A cursor and DISTINCT ON are 2 % dearer.
 
 ## 4. Unused outputs of subqueries
 

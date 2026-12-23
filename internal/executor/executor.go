@@ -1084,6 +1084,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		// opNodeOperator hop adds one function call per row but the child
 		// subtree runs on concrete switch dispatch.
 		childOp := &opNodeOperator{tree: tree, idx: childIdx, schema: p.Child.Output()}
+		markScanBorrowChain(childOp)
 		sortLegacy := newSortOp(p, childOp)
 		return tree.add(OpNode{Kind: OpSort, childA: noChild, childB: noChild, state: &sortOpState{op: sortLegacy, schema: p.Output()}}), nil
 

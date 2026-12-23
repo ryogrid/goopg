@@ -1455,7 +1455,7 @@ func (o *sortOp) sortKeyValsInto(kv []Datum, view SlotView) ([]Datum, error) {
 	}
 	for i := range o.keys {
 		k := &o.keys[i]
-		v, err := evalSortKeyValueSlot(k.Expr, view, o.ctx)
+		v, err := evalSortKeyValueSlot(k.Source(), view, o.ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1593,7 +1593,7 @@ func (o *sortOp) sortTailWithCTIDs() {
 // sortKeysUseCTID reports whether any sort key reads `ctid`.
 func sortKeysUseCTID(keys []optimizer.SortKey) bool {
 	for _, k := range keys {
-		if exprTreeUsesCTID(k.Expr) {
+		if exprTreeUsesCTID(k.Source()) {
 			return true
 		}
 	}
@@ -1788,14 +1788,14 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 // strict-weak-ordered for the rest of the sort.
 func (o *sortOp) lessRows(a, b Row) bool {
 	for _, k := range o.keys {
-		av, err := evalSortKeyValue(k.Expr, a, o.ctx)
+		av, err := evalSortKeyValue(k.Source(), a, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err
 			}
 			return false
 		}
-		bv, err := evalSortKeyValue(k.Expr, b, o.ctx)
+		bv, err := evalSortKeyValue(k.Source(), b, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err

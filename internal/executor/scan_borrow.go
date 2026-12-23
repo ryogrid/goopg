@@ -139,6 +139,8 @@ func markScanBorrowChain(op Operator) {
 		case *projectOp:
 			o.copyComputed = true
 			op = o.child
+		case *opNodeOperator:
+			op = o.tree.borrowBelow(o.idx)
 		case *joinOp:
 			if o.plan != nil && o.plan.Algo == optimizer.JoinAlgoNestedLoop {
 				// The streaming nested loops (join_nl_stream.go, and
@@ -201,6 +203,26 @@ func markScanBorrowChain(op Operator) {
 			return
 		}
 	}
+}
+
+// borrowBelow walks the slab's projections above idx's first operator as
+// markScanBorrowChain does, and returns that operator.
+func (tree *opTreeSlab) borrowBelow(idx int32) Operator {
+	for idx != noChild {
+		n := &tree.ops[idx]
+		switch s := n.state.(type) {
+		case *projectState:
+			s.copyComputed = true
+			idx = n.childA
+		case *seqScanOp:
+			return s
+		case *opAdapterState:
+			return s.op
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // joinBorrowBuildChild is the build-side child of a non-lateral hash join,

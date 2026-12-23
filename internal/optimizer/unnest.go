@@ -1393,7 +1393,8 @@ func clonePlanReplacingOuter(node Node, replace map[*OuterColumnRef]*ColumnRef) 
 		s.Child = child
 		s.Keys = make([]SortKey, len(n.Keys))
 		for i, k := range n.Keys {
-			s.Keys[i] = SortKey{Expr: cloneExprReplacingOuter(k.Expr, replace), Desc: k.Desc, NullsFirst: k.NullsFirst}
+			s.Keys[i] = k
+			s.Keys[i].Expr = cloneExprReplacingOuter(k.Expr, replace)
 		}
 		return &s, nil
 	case *Limit:
@@ -1832,7 +1833,7 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			out[i] = SortKey{Expr: ke, Desc: k.Desc, NullsFirst: k.NullsFirst}
+			out[i] = SortKey{Expr: ke, Desc: k.Desc, NullsFirst: k.NullsFirst, TargetRef: k.TargetRef}
 		}
 		return out, nil
 	}

@@ -442,7 +442,7 @@ func (o *gatherMergeOp) advance(src *gmSource) (bool, error) {
 		keyView = &o.keySlot
 	}
 	for i, k := range o.keys {
-		v, err := evalSortKeyValueSlot(k.Expr, keyView, o.ctx)
+		v, err := evalSortKeyValueSlot(k.Source(), keyView, o.ctx)
 		if err != nil {
 			return false, err
 		}

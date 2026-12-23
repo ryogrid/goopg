@@ -2353,6 +2353,12 @@ type Project struct {
 	// indexed-then-outer-relabeled, so they should not be
 	// remapped by the outer FROM-bindings posMap).
 	IsolatedScope bool
+	// place is set on the projection of a select list until evalPlace has put
+	// it where PostgreSQL evaluates it.
+	place *evalPlace
+	// moved marks a projection that placeTargets made or moved, leaderOnly one
+	// of them that is not parallel safe.
+	moved, leaderOnly bool
 }
 
 func (n *Project) Pos() int       { return n.pos }
@@ -2576,6 +2582,21 @@ type SortKey struct {
 	Expr       Expr
 	Desc       bool
 	NullsFirst bool // true = NULLs sort before non-NULLs; false = after (PostgreSQL default: ASC→last, DESC→first)
+	// TargetRef is set in the Sort of a query level's ORDER BY: the number of
+	// the select-list entry that is the key, PostgreSQL's ressortgroupref, or
+	// -1 for a key that is none (evalplace.go).
+	TargetRef int
+	// Input is the input column that has the key's value already. Expr still
+	// says what the key is, for the comparison and for EXPLAIN.
+	Input *ColumnRef
+}
+
+// Source is the expression whose value is the key.
+func (k *SortKey) Source() Expr {
+	if k.Input != nil {
+		return k.Input
+	}
+	return k.Expr
 }
 
 type Sort struct {
@@ -2924,6 +2945,7 @@ type ProjectSet struct {
 	Wrappers     []SrfWrapper
 	ChildWidth   int // width of the child schema; base index of wrapped-SRF temp slots
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
+	place        *evalPlace // as Project.place, for OtherExprs
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }
