@@ -200,6 +200,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-54 The histories of relations and publications for logical decoding (relhistory.go) do not survive a restart of the publisher
 - [ ] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
 - [ ] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
+- [ ] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
+- [ ] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
 - [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [x] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [x] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
@@ -209,7 +211,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
 - [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
 - [x] P15-20 Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, `to_json`, jsonb `?` and `-`, multiranges, ...); non-immutable casts accepted in generated columns; `IF CASE ... END THEN` in PL/pgSQL; `round`/`ceil`/`floor`/`trunc`/`sign` of an integer are double precision; `div`, `cbrt`; `regtype` and other reg types as arguments of `concat`, `concat_ws`, `format` print their number
-- [ ] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
+- [x] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
 - [x] P14-22a, P14-22b Catalogs that PostgreSQL can read: indexes on catalogs, pg_constraint and pg_depend rows of tables
 - [ ] P14-22 Data directories made by PostgreSQL: tables with dropped columns (`attisdropped`; refused with 0A000 now), INCLUDE indexes written without their columns, indexes that goopg cannot load and does not maintain but PostgreSQL trusts (22c, 22d are left)
 - [x] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions
@@ -291,6 +293,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P16-41 `UPDATE ... FROM s1 JOIN s2 USING (x)` and DELETE USING do not find `s2.x`; `CREATE TABLE AS SELECT t FROM t` fails since P16-28
 - [ ] P16-42 A column alias list that reuses names of other columns (`FROM s AS x(b, a)`) reads the wrong index: rows are missing
 - [ ] P16-43 `v = v` on a row with a NULL field gives NULL instead of true; `$1.a` in SQL functions and `table.function` are not supported
+- [ ] P16-44 CREATE ROLE in a query string of several statements and `FROM ONLY t x(b, a)` are syntax errors
+- [ ] P16-45 A user-defined `=` in a btree or hash operator family is not used for merge or hash joins; with P16-10 a FULL JOIN on one fails (0A000), it ran before
+- [ ] P16-46 Virtual generated columns are not expanded in the planner: filters on them are priced too low (generated_virtual: nested loop instead of hash join)
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
@@ -309,6 +314,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables
 - [ ] P15-13 pg_stat_get_activity
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
+- [ ] P17-22 Inherited statistics: ANALYZE of a partitioned table or a parent collects them for all trees (now only with foreign members), and the planner uses them; default selectivities now
 - [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
