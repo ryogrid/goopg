@@ -1267,16 +1267,7 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.Temp
 	t.NamedChecks = append([]catalog.NamedCheckConstraint(nil), src.NamedChecks...)
 	t.NotNullConstraints = append([]catalog.NamedNotNullConstraint(nil), src.NotNullConstraints...)
 	t.ForeignKeys = append([]catalog.ForeignKey(nil), src.ForeignKeys...)
-	t.Triggers = append([]catalog.Trigger(nil), src.Triggers...)
-	for i := range t.Triggers {
-		trig := &t.Triggers[i]
-		if objects != nil && trig.FuncOID >= catalog.FirstUserOID {
-			trig.FuncOID = objects.OIDs[catalog.ObjectAddress{Class: catalog.ProcedureRelationId, OID: trig.FuncOID}]
-		}
-		if trig.WhenExpr != nil {
-			trig.StoredWhen = "" // it may call functions of the template
-		}
-	}
+	t.Triggers = cloneTemplateTriggers(src, src.OID, objects)
 	t.InternalTriggers = append([]catalog.Trigger(nil), src.InternalTriggers...)
 	t.Policies = append([]catalog.PolicyInfo(nil), src.Policies...)
 	t.Rules = append([]catalog.RuleInfo(nil), src.Rules...)
@@ -1284,6 +1275,21 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.Temp
 	t.ToastReloptions = append([]string(nil), src.ToastReloptions...)
 	t.InheritsParentOIDs = append([]uint32(nil), src.InheritsParentOIDs...)
 	return &t
+}
+
+func cloneTemplateTriggers(src *catalog.Table, tableOID uint32, objects *catalog.TemplateObjects) []catalog.Trigger {
+	triggers := append([]catalog.Trigger(nil), src.Triggers...)
+	for i := range triggers {
+		trig := &triggers[i]
+		trig.TableOID = tableOID
+		if objects != nil && trig.FuncOID >= catalog.FirstUserOID {
+			trig.FuncOID = objects.OIDs[catalog.ObjectAddress{Class: catalog.ProcedureRelationId, OID: trig.FuncOID}]
+		}
+		if trig.WhenExpr != nil {
+			trig.StoredWhen = "" // it may call functions of the template
+		}
+	}
+	return triggers
 }
 
 // cloneTemplateIndex copies a template index onto newTbl in database newOid,
@@ -1377,7 +1383,7 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 // catalog.Table entries (source and clone): once created, a view's Query is
 // only ever replaced wholesale by a later CREATE OR REPLACE VIEW on that
 // same name/dbOid, never mutated in place.
-func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error {
+func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table, objects *catalog.TemplateObjects) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1406,6 +1412,8 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table) error 
 		newTbl.SecurityBarrierSet = srcView.SecurityBarrierSet
 		newTbl.SecurityInvoker = srcView.SecurityInvoker
 		newTbl.SecurityInvokerSet = srcView.SecurityInvokerSet
+		newTbl.Triggers = cloneTemplateTriggers(srcView, newTbl.OID, objects)
+		newTbl.Rules = append([]catalog.RuleInfo(nil), srcView.Rules...)
 		copyRelationOwner(im, srcView, newTbl)
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -2093,7 +2101,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			// M0122-0007 4e follow-up 42: plain views have no relation file
 			// either, so this runs independently of the table/sequence-copy
 			// branches above (a template can contain any combination).
-			if cerr := s.copyTemplateViews(oid, tmplViews); cerr != nil {
+			if cerr := s.copyTemplateViews(oid, tmplViews, tmplObjects); cerr != nil {
 				s.rollbackTemplateCopy(oid)
 				_ = cat.DropDatabase(name)
 				s.removeDatabasePhysicalDirectory(oid)

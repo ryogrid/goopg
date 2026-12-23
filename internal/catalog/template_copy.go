@@ -280,9 +280,48 @@ func (c *InMemory) copyACLLocked(old, oid uint32) {
 	copyEntry(c.relACLEmptied, old, oid, same)
 	copyEntry(c.relACLOwnerRevoked, old, oid, same)
 	copyEntry(c.aclOwnerDisplay, old, oid, func(s string) string { return s })
+	for from := range maps.Clone(c.attrACLs) {
+		if from.relOID != old {
+			continue
+		}
+		to := attrACLKey{relOID: oid, attNum: from.attNum}
+		byRole := make(map[string]map[string]bool, len(c.attrACLs[from]))
+		for role, privileges := range c.attrACLs[from] {
+			byRole[role] = maps.Clone(privileges)
+		}
+		c.attrACLs[to] = byRole
+		copyEntry(c.attrACLOrder, from, to, slices.Clone)
+		copyEntry(c.attrACLGrantor, from, to, maps.Clone)
+	}
 }
 
-func copyEntry[V any](m map[uint32]V, old, oid uint32, clone func(V) V) {
+// CopyComments gives database dst the comments of the template, the ones on its
+// relations and what belongs to them included; newOID finds the relations that
+// have a new OID.
+func (c *InMemory) CopyComments(t *TemplateObjects, dst uint32, newOID func(old ObjectAddress) uint32) {
+	db := NamespaceDBOid(dst)
+	src := make(map[commentKey]string)
+	c.mu.RLock()
+	for k, text := range c.comments {
+		if k.DBOid == t.src {
+			src[k] = text
+		}
+	}
+	c.mu.RUnlock()
+	for k, text := range src {
+		k.DBOid, k.ObjOID = db, t.oid(k.ClassOID, k.ObjOID)
+		if k.ClassOID == RelationRelationId {
+			if oid := newOID(ObjectAddress{k.ClassOID, k.ObjOID}); oid != 0 {
+				k.ObjOID = oid
+			}
+		}
+		c.mu.Lock()
+		c.comments[k] = text
+		c.mu.Unlock()
+	}
+}
+
+func copyEntry[K comparable, V any](m map[K]V, old, oid K, clone func(V) V) {
 	if v, ok := m[old]; ok {
 		m[oid] = clone(v)
 	}
