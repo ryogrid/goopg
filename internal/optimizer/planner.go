@@ -2637,12 +2637,23 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	var selectSrfPreSort bool        // true → sort BEFORE PS
 	// Also run SRF detection when agg != nil: an aggregate result row can be
 	// expanded by generate_series/unnest in the same SELECT list. M0097-0035.
+	hidden := 0 // the ORDER BY items at the end of the list
 	if ps == nil {
-		srfPS, srfErr := buildSelectSrfProjectSet(s, node, ctx, agg, win)
+		with, n := withSetKeys(s, items, written, cat)
+		srfPS, srfErr := buildSelectSrfProjectSet(with, node, ctx, agg, win)
 		if srfErr != nil {
 			return nil, srfErr
 		}
 		if srfPS != nil {
+			if with != s {
+				s, hidden, names.targets = with, n, with.Targets
+				if items, err = names.namedItems(s, written, ps); err != nil {
+					return nil, err
+				}
+				for i := len(srfPS.schema) - n; i < len(srfPS.schema); i++ {
+					srfPS.schema[i].Name, srfPS.schema[i].Resjunk = "?column?", true
+				}
+			}
 			selectSrfPending = srfPS
 			// PostgreSQL sorts before the expansion unless a set-returning
 			// function is a key itself (make_sort_input_target).
@@ -2888,7 +2899,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// expanded columns.
 		schema = ps.Output()
 		if selectSrfPending != nil {
-			schema = schema[:len(s.Targets)] // columnFor may have added others
+			schema = schema[:len(s.Targets)-hidden] // columnFor may have added others
 		}
 		targets = make([]Expr, len(schema))
 		for i, sc := range schema {
@@ -5460,7 +5471,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				ref.Alias, ref.Subquery = alias, ce.query
 				names := outputNames(ce.schema)
 				copy(names, rv.Columns)
-				ce.body = removeUnusedSublinkOutputs(ce.body, names, &ref, scope.ctidStmt, cat)
+				ce.body = removeUnusedOutputs(ce.body, names, &ref, scope.ctidStmt, cat)
 			}
 			scan := &CTEScan{
 				pos:       rv.Pos(),
@@ -6967,7 +6978,7 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type})
 	}
 	if scope != nil {
-		inner = removeUnusedSublinkOutputs(inner, outputNames(schema), &rv, scope.ctidStmt, cat)
+		inner = removeUnusedOutputs(inner, outputNames(schema), &rv, scope.ctidStmt, cat)
 	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx}
@@ -9568,6 +9579,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if err != nil {
 				return nil, nil, nil, err
 			}
+			if holdsSet(r, currentCtx.cat) {
+				return nil, nil, nil, setBelow(p.Pos(), "PARTITION BY")
+			}
 			partition = append(partition, r)
 		}
 		order := make([]SortKey, 0, len(g.calls[0].Over.OrderBy))
@@ -9575,6 +9589,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			r, err := resolveExprForWindowInput(ob.Expr, currentCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
+			}
+			if holdsSet(r, currentCtx.cat) {
+				return nil, nil, nil, setBelow(ob.Expr.Pos(), "a window's ORDER BY")
 			}
 			if err := checkSortUsing(currentCtx.cat, ob, r); err != nil {
 				return nil, nil, nil, err
@@ -10422,6 +10439,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		r, err := resolveExpr(g, inputCtx)
 		if err != nil {
 			return nil, nil, nil, nil, err
+		}
+		if targetNumber(g, s.Targets) < 0 && holdsSet(r, cat) {
+			return nil, nil, nil, nil, setBelow(g.Pos(), "GROUP BY")
 		}
 		idx := len(outputSchema)
 		key := parserExprKey(g)
@@ -19527,82 +19547,18 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	// A-01(ii) cut 2 (F4): shares the statement scope (see planSubqueryExpr).
 	// B-12f: and the statement's settings (parent.settings) — same
 	// hand-threading as planSubqueryExpr.
-	sub := withoutConstantTargets(x.Subquery)
+	sub, err := simplifyExists(x.Subquery, parent)
+	if err != nil {
+		return nil, err
+	}
 	inner, err := planSelectWithParent(sub, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}
-	inner = withoutComputedTargets(inner)
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
 	return &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
 		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner)}, nil
-}
-
-// withoutConstantTargets and withoutComputedTargets are the part of
-// simplify_EXISTS_query (subselect.c) that can be observed: the target list of
-// EXISTS is not evaluated, so `EXISTS (SELECT 1/0)` is true. The first replaces
-// constant expressions before they are folded, the second drops a projection
-// that computes something. Plain columns, `*` and `1` stay as they are.
-func withoutConstantTargets(s *parser.SelectStmt) *parser.SelectStmt {
-	if s == nil || s.SetOp != nil || s.Having != nil || len(s.GroupBy) > 0 {
-		return s
-	}
-	var constant func(e parser.Expr) (ok, computed bool)
-	constant = func(e parser.Expr) (bool, bool) {
-		switch x := e.(type) {
-		case *parser.IntegerConst, *parser.NumericConst, *parser.StringConst, *parser.BooleanConst, *parser.NullConst:
-			return true, false
-		case *parser.UnaryOp:
-			ok, _ := constant(x.Operand)
-			return ok, true
-		case *parser.CastExpr:
-			ok, _ := constant(x.Operand)
-			return ok, true
-		case *parser.BinaryOp:
-			l, _ := constant(x.Left)
-			r, _ := constant(x.Right)
-			return l && r, true
-		}
-		return false, false
-	}
-	var out *parser.SelectStmt
-	for i, t := range s.Targets {
-		if ok, computed := constant(t.Expr); !ok || !computed {
-			continue
-		}
-		if out == nil {
-			c := *s
-			c.Targets = append([]parser.ResTarget(nil), s.Targets...)
-			out = &c
-		}
-		out.Targets[i].Expr = parser.NewIntegerConst(t.Expr.Pos(), 1)
-	}
-	if out == nil {
-		return s
-	}
-	return out
-}
-
-func withoutComputedTargets(n Node) Node {
-	p, ok := n.(*Project)
-	if !ok || p.Child == nil {
-		return n
-	}
-	computed := false
-	for _, t := range p.Targets {
-		if findFirstNestedSRF(t) != nil {
-			return n
-		}
-		_, call := t.(*FuncCall)
-		if slots, known := exprChildSlots(t); call || !known || len(slots) > 0 {
-			computed = true
-		}
-	}
-	if !computed {
-		return n
-	}
-	return p.Child
 }
 
 // planHasOuterRef reports whether any expression anywhere in the
@@ -21910,6 +21866,9 @@ func spliceOrderSortBelowDistinct(in Node, orderSort *Sort) (Node, bool) {
 // the suggestion so the hint reads `Perhaps you meant to reference the column
 // "qualifier.X".`. Returns "" when no close match is found.
 func suggestColumnHint(cols []catalog.Column, qualifier, want string) string {
+	if len(want) < 2 {
+		return "" // more than half of it would be different (updateFuzzyAttrMatchState)
+	}
 	wl := strings.ToLower(want)
 	for _, c := range cols {
 		cl := strings.ToLower(c.Name)

@@ -16,7 +16,7 @@ const fdwPartitionFile = "testdata/postgres_fdw_partition.txt"
 var fdwPartitionDiffers = differs(map[string][]string{
 	"refused before the scan starts": {`UPDATE pt SET b = 'c' WHERE CURRENT OF c`, `UPDATE bar SET f2 = NULL WHERE CURRENT OF c`},
 	"a scan below an append reads all columns": {
-		`SELECT tableoid::regclass, count(*) FROM bt GROUP BY 1 ORDER BY 1`, `SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2`, `FETCH c`,
+		`SELECT tableoid::regclass, * FROM bar ORDER BY 1, 2`, `FETCH c`,
 	},
 	"notices and errors about partitions have no context, for local tables too": {
 		"\\copy tr FROM STDIN | 1\tcopy | 2\tcopy",

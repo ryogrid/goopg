@@ -433,6 +433,9 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		if exprHasWindowFunc(expr) {
 			return analyzeError(expr.Pos(), "0A000", "window functions are not allowed in GROUP BY")
 		}
+		if expr == g && namesStarColumn(expr, s.Targets, ctx) {
+			continue
+		}
 		if _, err := analyzeExpr(expr, ctx); err != nil {
 			return err
 		}
@@ -518,6 +521,12 @@ func namesStarColumn(e parser.Expr, targets []parser.ResTarget, ctx *scope) bool
 				}
 			}
 		}
+		if is, ok := t.Expr.(*parser.IndirectionStar); ok && !is.OfFunction() {
+			fields, known := rowFields(is.Source, ctx, ctx.cat)
+			if !known || slices.ContainsFunc(fields, func(f catalog.Column) bool { return f.Name == c.Column }) {
+				return true // or the planner reports it
+			}
+		}
 	}
 	return false
 }
@@ -595,7 +604,7 @@ func CheckSelectLocking(s *parser.SelectStmt, strength parser.LockStrength, cat 
 		return not("aggregate functions")
 	case has(exprHasWindowFunc) || slices.ContainsFunc(s.OrderBy, func(o parser.SortBy) bool { return exprHasWindowFunc(o.Expr) }):
 		return not("window functions")
-	case has(func(e parser.Expr) bool { return exprHasSRF(e, cat) }):
+	case has(func(e parser.Expr) bool { return exprHasSRF(e, cat) }) || slices.ContainsFunc(s.OrderBy, func(o parser.SortBy) bool { return exprHasSRF(o.Expr, cat) }):
 		return not("set-returning functions in the target list")
 	}
 	return nil
@@ -4343,6 +4352,9 @@ func suggestConflictColumnHint(cols []catalog.Column, tblName, want string) stri
 // suggestAnalyzerColumnHint returns a HINT when a column in cols is within
 // edit distance 1 of want. Mirrors suggestColumnHint in the planner.
 func suggestAnalyzerColumnHint(cols []catalog.Column, qualifier, want string) string {
+	if len(want) < 2 {
+		return "" // more than half of it would be different (updateFuzzyAttrMatchState)
+	}
 	wl := strings.ToLower(want)
 	for _, c := range cols {
 		cl := strings.ToLower(c.Name)
