@@ -830,6 +830,9 @@ type rangeBinding struct {
 	// star, if set, lists the columns of `*` and of the whole row, which are
 	// in another order than table's (planForeignMembers).
 	star []int
+	// returns and returnsOID are the composite type that a function in FROM returns.
+	returns    string
+	returnsOID uint32
 	// view marks the target of UPDATE or DELETE that is a view: it has no system
 	// columns, though table is its base table.
 	view bool
@@ -4882,55 +4885,13 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		for i := range rightBindings {
 			rightBindings[i].offset += len(leftCtx.schema)
 		}
-		// For JOIN USING / NATURAL JOIN, collect the shared column names so we
-		// can hide them from unqualified lookup in the MERGED context (preventing
-		// "column is ambiguous"). We do NOT set usingHidden on rightBindings itself
-		// because rightCtx (used by buildUsingPredicate) still needs to resolve
-		// those column names against the right table. M0097-0003.
-		joined, usingCols, err := joinBindings(j, leftCtx.bindings, rightBindings)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		j.Using = usingCols
 		rightCtx := newResolveContext(rightBindings, appendSchema(leftCtx.schema, rightNode.Output()), ps)
 		rightCtx.cat = cat
 		// A-01(ii) cut 2: carry the statement scope (see leftCtx above).
 		rightCtx.rtScope = scope
-		// Build a separate right binding for the merged context with usingHidden set.
-		// This hides the right-side copy of USING columns from unqualified lookup
-		// while rightCtx (above) retains full access for the join predicate.
-		mergedBindings := make([]rangeBinding, 0, len(leftCtx.bindings)+len(rightBindings))
-		mergedBindings = append(mergedBindings, leftCtx.bindings...)
-		mergedBindings = append(mergedBindings, rightBindings...)
-		mergedBindings[len(leftCtx.bindings)].joined, mergedBindings[0].joined = nil, joined
-		if len(usingCols) > 0 {
-			// buildMergedJoinVar (parse_clause.c): the merged column is the
-			// right side's for a RIGHT JOIN, COALESCE of both for a FULL JOIN
-			// and the left side's otherwise.
-			hide := mergedBindings[len(leftCtx.bindings):]
-			if j.WrittenType() == parser.JoinRight {
-				hide = mergedBindings[:len(leftCtx.bindings)]
-			}
-			for i := range hide {
-				hide[i].usingHidden = append(slices.Clip(hide[i].usingHidden), usingCols...)
-			}
-			if j.WrittenType() == parser.JoinFull {
-				for _, uc := range usingCols {
-					if err := mergeFullColumn(j.Pos(), uc, mergedBindings, leftCtx, rightCtx); err != nil {
-						return nil, nil, nil, err
-					}
-				}
-			}
-		}
-		mergedSchema := appendSchema(leftCtx.schema, rightNode.Output())
-		mergedCtx := newResolveContext(mergedBindings, mergedSchema, ps)
-		mergedCtx.cat = cat
-		// A-01(ii) cut 2: carry the statement scope (see leftCtx above).
-		mergedCtx.rtScope = scope
-		if j.UsingAlias != "" {
-			if err := addUsingAlias(j, usingCols, mergedCtx); err != nil {
-				return nil, nil, nil, err
-			}
+		mergedCtx, err := joinedContext(&j, leftCtx, rightCtx)
+		if err != nil {
+			return nil, nil, nil, err
 		}
 
 		pred, err := planJoinPredicate(j, leftCtx, rightCtx, mergedCtx, onParent, cat)
@@ -5007,7 +4968,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			Left:      leftNode,
 			Right:     rightNode,
 			Predicate: pred,
-			schema:    mergedSchema,
+			schema:    mergedCtx.schema,
 			Lateral:   lateral,
 		}
 		// R40 §4d / K69: Semi/Anti publish only the left (outer/probe)
@@ -5144,38 +5105,6 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	return leftNode, leftCtx.bindings, tab, nil
 }
 
-// groupedJoinBindings are the tables of an unaliased parenthesized join in
-// UPDATE's FROM or DELETE's USING. It is planned as
-// the subquery SELECT * that whole stands for, so each table's columns follow
-// those of the tables before it. nil if rv is something else, or merges columns
-// (USING).
-func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBinding, width int, scope *rtableScope) ([]rangeBinding, error) {
-	rels, err := groupedJoinRelations(rv, cat)
-	if err != nil || len(rels) == 0 {
-		return nil, err
-	}
-	out := make([]rangeBinding, len(rels))
-	at := 0
-	for i, r := range rels {
-		out[i] = rangeBinding{table: r.Table, alias: r.Alias, offset: whole.offset + at, sourceIdx: whole.sourceIdx + int16(i)}
-		at += len(r.Table.Columns)
-	}
-	for i := range out {
-		for _, name := range groupedJoinSystemColumns(out[i], scope) {
-			if name == "ctid" {
-				out[i].ctidColIdx = whole.offset + at - out[i].offset
-			} else {
-				out[i].tableOidColIdx = whole.offset + at - out[i].offset
-			}
-			at++
-		}
-	}
-	if at != width {
-		return nil, nil // not the columns that were planned
-	}
-	return out, nil
-}
-
 func groupedJoinRelations(rv parser.RangeVar, cat catalog.Catalog) ([]analyzer.OuterRelation, error) {
 	if !rv.GroupedJoinUnaliased {
 		return nil, nil
@@ -5207,28 +5136,6 @@ func groupedJoinSystemColumns(b rangeBinding, scope *rtableScope) []string {
 	return names
 }
 
-// withGroupedJoinSystemColumns adds the system columns that the statement reads
-// of tables inside the join to the subquery that stands for it.
-func withGroupedJoinSystemColumns(rv parser.RangeVar, cat catalog.Catalog, scope *rtableScope) (parser.RangeVar, error) {
-	rels, err := groupedJoinRelations(rv, cat)
-	if err != nil {
-		return rv, err
-	}
-	sub := *rv.Subquery
-	sub.Targets = slices.Clone(sub.Targets)
-	for _, r := range rels {
-		for _, col := range groupedJoinSystemColumns(rangeBinding{table: r.Table, alias: r.Alias}, scope) {
-			name := r.Alias
-			if name == "" {
-				name = r.Table.Name
-			}
-			sub.Targets = append(sub.Targets, parser.ResTarget{Expr: parser.NewColumnRef(rv.Pos(), []string{name, col})})
-			rv.Subquery = &sub
-		}
-	}
-	return rv, nil
-}
-
 func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// A-01(ii): consume one RTID for this RTE up front (F6 — every RTE
 	// counts, including VALUES / table-function / subquery / view
@@ -5241,7 +5148,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if rv.Subquery != nil {
 		if rv.GroupedJoinUnaliased {
 			var err error
-			if rv, err = withGroupedJoinSystemColumns(rv, cat, scope); err != nil {
+			if rv, err = withGroupedJoinColumns(rv, cat, scope); err != nil {
 				return nil, rangeBinding{}, err
 			}
 		}
@@ -16992,19 +16899,37 @@ func expandQualifiedStarToRowExpr(star *parser.StarExpr, ctx *resolveContext) (*
 	// `rel.*` naming one relation is a whole-row Var of its rowtype, like a
 	// bare `rel` (M0149-0001h1a36).
 	var rowType uint32
+	var rowName string
 	if star.Table != "" || star.Schema != "" {
 		for _, b := range ctx.bindings {
 			if b.notReferenceable || b.pulledHidden || !bindingMatchesRelation(b, star.Table, star.Schema) {
 				continue
 			}
 			if rowType != 0 || b.table == nil {
-				rowType = 0
+				rowType, rowName = 0, ""
 				break
 			}
-			rowType = b.table.RowTypeOID
+			rowType, rowName = b.rowTypeOf()
 		}
 	}
-	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType}, nil
+	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType, RowTypeName: rowName}, nil
+}
+
+// rowTypeOf is the type of a whole row of b, its name as in the type of a column:
+// a relation's row type or the composite type that a function returns. The row of
+// a derived table is a record (0), and the name is empty if it means another type.
+func (b *rangeBinding) rowTypeOf() (uint32, string) {
+	oid, name := b.table.RowTypeOID, strings.ToLower(b.table.Name)
+	if b.returns != "" {
+		oid, name = b.returnsOID, b.returns
+	}
+	if oid == 0 || catalog.TypeNameToOID(name) != catalog.OIDText || commonTypeCanonical(name) == "text" {
+		return oid, ""
+	}
+	if _, builtin := catalog.BuiltinTypeOIDByFormatName(name); builtin {
+		return oid, ""
+	}
+	return oid, name
 }
 
 // expandOuterStar expands `t.*` where t is a relation of an enclosing query, or
@@ -17963,6 +17888,9 @@ func exprType(e Expr) catalog.Type {
 	case *NullConst:
 		return catalog.Type{Name: "unknown"}
 	case *RowExpr:
+		if x.RowTypeName != "" {
+			return catalog.Type{Name: x.RowTypeName}
+		}
 		return catalog.Type{Name: "record"} // PG: ROW(...) is an anonymous record (M0146-0053)
 	case *MergeActionExpr:
 		return catalog.Type{Name: "text"}
@@ -20939,7 +20867,9 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 				notNull = i + 1
 			}
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull, RowTypeOID: b.table.RowTypeOID}, true, nil
+		row := &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}
+		row.RowTypeOID, row.RowTypeName = b.rowTypeOf()
+		return row, true, nil
 	}
 	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
 		row := &RowExpr{pos: x.Pos()}
@@ -21325,7 +21255,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName}
 	default:
 		return e
 	}
@@ -21583,7 +21513,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName}
 	default:
 		return e
 	}
