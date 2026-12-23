@@ -229,10 +229,9 @@ func newPeer(t *testing.T, peerName, baseDir string, kind ClusterKind, opts Opti
 		if err := c.Init(); err != nil {
 			return nil, fmt.Errorf("init: %w", err)
 		}
-		// goopg's WAL is always logical-eligible; the only conf the
-		// harness needs to inject is the sync rule on the publisher
-		// when SyncModeRemoteApply is in play.
-		for _, line := range extraConf {
+		// Logical slots need wal_level logical, as on the PG peer; extraConf
+		// has the sync rule on the publisher (SyncModeRemoteApply).
+		for _, line := range append([]string{"wal_level = logical"}, extraConf...) {
 			if err := c.AppendPostgresqlConf(line); err != nil {
 				return nil, fmt.Errorf("append conf %q: %w", line, err)
 			}

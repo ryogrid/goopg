@@ -2110,8 +2110,8 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			if needsXminHintBit {
 				o.pinned.Lock()
 				storage.SetXminHintBit(o.activePage, o.curSlot-1, true)
-				o.pinned.Unlock()
 				o.ctx.Pool.MarkDirtyHintBit(o.pinned)
+				o.pinned.Unlock()
 			}
 			// M0092-0007: stack-aliased slot reused across
 			// Next() calls; matches the M0092-0002 contract
@@ -3965,10 +3965,8 @@ func markHeapHotUpdateDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
-	// MarkDirtyLogicalChange — see markHeapInsertDirty for the
-	// rationale.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logHot(rel, blk, oldLineSlot, newLineSlot, xmax, tupleBytes, oldTuple)
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logHot(rel, blk, oldLineSlot, newLineSlot, xmax, tupleBytes, oldTuple, image)
 	})
 }
 
@@ -7482,8 +7480,8 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 		if logUpdate == nil {
 			ctx.Pool.MarkDirty(oldSlotBuf)
 		} else {
-			derr = ctx.Pool.MarkDirtyLogicalChange(oldSlotBuf, func() (storage.LSN, error) {
-				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false)
+			derr = ctx.Pool.MarkDirtyChangeRecordImage(oldSlotBuf, func(image storage.Page) (storage.LSN, error) {
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false, image)
 			})
 		}
 		if ctx.FSM != nil {
@@ -7597,26 +7595,15 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			return newTID, err
 		}
 		var derr error
-		var recLSN storage.LSN
 		if logUpdate == nil {
 			ctx.Pool.MarkDirty(newBuf)
-		} else {
-			derr = ctx.Pool.MarkDirtyLogicalChange(newBuf, func() (storage.LSN, error) {
-				lsn, lerr := logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage)
-				recLSN = lsn
-				return lsn, lerr
-			})
-		}
-		// The OLD page was mutated too (PageStampUpdatedOldTuple above) and is
-		// described by the SAME record — so it must carry that record's LSN,
-		// not just a dirty bit. A plain MarkDirty here left pd_lsn stale
-		// whenever the page had already been imaged this checkpoint epoch,
-		// which both breaks WAL-before-data for the xmax stamp and makes a
-		// replaying PG re-apply the record over the page (M0131-S26).
-		if recLSN != 0 {
-			ctx.Pool.MarkDirtyCoveredByRecordLocked(oldBuf, recLSN)
-		} else {
 			ctx.Pool.MarkDirty(oldBuf)
+		} else {
+			// One record describes both pages (log_heap_update: block 0 the
+			// new version's, block 1 the old one's).
+			derr = ctx.Pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage, images...)
+			}, storage.ChangeBlock{Slot: newBuf, WillInit: initPage}, storage.ChangeBlock{Slot: oldBuf})
 		}
 		if ctx.FSM != nil {
 			ctx.FSM.RecordFreeSpaceForPage(rel, newBlk, newBuf.Page())
@@ -7635,7 +7622,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 }
 
 // markHeapInsertDirty centralises the choice between
-// MarkDirtyChangeRecord (when a heap-insert WAL hook is wired)
+// the change record (when a heap-insert WAL hook is wired)
 // and the conservative fallback MarkDirty (when none is). The
 // caller must hold slot.Lock; the change-record path also reads
 // the page bytes inline, which is safe under exclusive content
@@ -7653,8 +7640,8 @@ func markHeapInsertDirty(
 	// this is the single choke point every fresh-insert path funnels through.
 	// Both the stored page AND tupleBytes are stamped: goopg's native
 	// RecordKindHeapInsert carries the whole tuple verbatim, so redo must
-	// reconstruct the same self-pointing t_ctid (and the FPI captured below by
-	// MarkDirtyLogicalChange must see it too). isChainTailCTID treats a
+	// reconstruct the same self-pointing t_ctid (and the page image attached
+	// below must have it too). isChainTailCTID treats a
 	// self-pointing t_ctid identically to the old sentinel. Caller holds slot.Lock.
 	self := storage.ItemPointer{Block: blk, Offset: lineSlot}
 	if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, self); err != nil {
@@ -7679,14 +7666,14 @@ func markHeapInsertDirty(
 	if cnt, cerr := storage.PageLinePointerCount(slot.Page()); cerr == nil && cnt == 1 {
 		initPage = true
 	}
-	// MarkDirtyLogicalChange (not MarkDirtyChangeRecord): the logical
-	// HeapInsert record MUST always be emitted so the M0008 logical
-	// decoder sees the per-row change. MarkDirtyChangeRecord would
-	// suppress the logical record on first-dirty-in-epoch in favour
-	// of a bare PageImage — fine for redo, fatal for logical
-	// replication. See docs/design/0103-0018-heap-fpi-and-logical-record-coexistence.md.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logHeap(rel, blk, lineSlot, tupleBytes, initPage)
+	if initPage {
+		// Redo builds the page from the record (REGBUF_WILL_INIT): no image.
+		return pool.MarkDirtyWillInitRecord(slot, func() (storage.LSN, error) {
+			return logHeap(rel, blk, lineSlot, tupleBytes, true)
+		})
+	}
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logHeap(rel, blk, lineSlot, tupleBytes, false, image)
 	})
 }
 
@@ -7694,8 +7681,8 @@ func markHeapInsertDirty(
 // stamp paths (UPDATE old image + DELETE). oldTuple carries the
 // pre-delete heap-tuple bytes for logical replication; pass nil
 // when not needed (DDL, UPSERT). When the pool has a LogHeapDelete
-// hook configured, subsequent dirties of the same page in an epoch
-// emit a logical record instead of a full FPI.
+// hook configured, it emits the change record, with the page's image
+// when one is due.
 func markHeapDeleteDirty(
 	pool *storage.Pool, slot *storage.Slot,
 	rel storage.RelFileNode, blk storage.BlockNumber,
@@ -7707,10 +7694,8 @@ func markHeapDeleteDirty(
 		pool.MarkDirty(slot)
 		return nil
 	}
-	// MarkDirtyLogicalChange — see markHeapInsertDirty for the
-	// rationale.
-	return pool.MarkDirtyLogicalChange(slot, func() (storage.LSN, error) {
-		return logDel(rel, blk, lineSlot, xmax, oldTuple)
+	return pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logDel(rel, blk, lineSlot, xmax, oldTuple, image)
 	})
 }
 

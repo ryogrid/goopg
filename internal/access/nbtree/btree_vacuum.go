@@ -180,8 +180,8 @@ func (bt *BTree) VacuumIndexPages(deadTIDs []storage.ItemPointer) (int, error) {
 				// full-page image when they do not (the page that just went
 				// empty — its BTDeleted|BTHalfDead stamp is no part of any
 				// vacuum redo).
-				if err := bt.pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-					return logVac(bt.rel, cur, prePage, slot.Page(), deletedOffs, updates)
+				if err := bt.pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+					return logVac(bt.rel, cur, prePage, slot.Page(), deletedOffs, updates, image)
 				}); err != nil {
 					bt.unpinW(slot)
 					return totalRemoved, err
@@ -763,22 +763,10 @@ func (bt *BTree) unlinkEmptyLeaf(leaf emptyLeafInfo) error {
 	// like" could drift from the standby that rebuilds the page from the
 	// record alone.
 	targetOp := readOpaque(pins.target.Page())
-	lsn1, err := halfDeadEmitter(bt.rel, storage.BtreeMarkPageHalfDeadRequest{
-		LeafBlk:   leaf.blk,
-		LeafPage:  pins.target.Page(),
-		ParentBlk: parentBlk,
-		POffset:   poffset,
-		TopParent: storage.InvalidBlockNumber,
-	})
-	if err != nil {
-		pins.release(bt)
-		return fmt.Errorf("btree: emit mark-halfdead record: %w", err)
-	}
 	if err := ReplayMarkHalfDeadLeaf(pins.target.Page(), targetOp.Prev, targetOp.Next, storage.InvalidBlockNumber); err != nil {
 		pins.release(bt)
 		return fmt.Errorf("btree: mark block %d half-dead: %w", leaf.blk, err)
 	}
-	bt.pool.MarkDirtyWithLSNLocked(pins.target, lsn1)
 	// Upstream's RETARGET-and-delete, via the very same
 	// ReplayParentRetargetByChild the record's redo runs (S11.5d-3a); it
 	// locates the item by CHILD BLOCK identity rather than by `poffset`, so
@@ -787,12 +775,22 @@ func (bt *BTree) unlinkEmptyLeaf(leaf emptyLeafInfo) error {
 		pins.release(bt)
 		return fmt.Errorf("btree: parent retarget on block %d for child %d: %w", parentBlk, leaf.blk, err)
 	}
-	// M0131-S26b: the leaf (block 0) is registered WILL_INIT — redo rebuilds it
-	// from the record — but the PARENT is a bare block reference carrying
-	// neither image nor data, so it still owes its first-touch FPI for the
-	// epoch. MarkDirtyCoveredByRecordLocked emits that image when needed and
-	// raises pd_lsn without advancing the native-image watermark.
-	bt.pool.MarkDirtyCoveredByRecordLocked(pins.parent, lsn1)
+	// Logged after both changes: an image must show the page as changed. Redo
+	// rebuilds the leaf from the record; the parent takes an image when due.
+	err = bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+		return halfDeadEmitter(bt.rel, storage.BtreeMarkPageHalfDeadRequest{
+			LeafBlk:   leaf.blk,
+			LeafPage:  pins.target.Page(),
+			ParentBlk: parentBlk,
+			POffset:   poffset,
+			TopParent: storage.InvalidBlockNumber,
+			Images:    images,
+		})
+	}, storage.ChangeBlock{Slot: pins.target, WillInit: true}, storage.ChangeBlock{Slot: pins.parent})
+	if err != nil {
+		pins.release(bt)
+		return fmt.Errorf("btree: emit mark-halfdead record: %w", err)
+	}
 
 	// ---- PHASE 2: xl_btree_unlink_page (M0130-S11.5d-3b-2) ----
 	//
@@ -816,37 +814,40 @@ func (bt *BTree) unlinkEmptyLeaf(leaf emptyLeafInfo) error {
 	// the pre-S11.5d-3c behaviour.
 	leftsib, rightsib := pgSibling(pins.leftBlk), pgSibling(pins.rightBlk)
 	safexid := bt.nextSafeXid()
-	targetAfter := make(storage.Page, storage.BlockSize)
-	copy(targetAfter, pins.target.Page())
-	if err := ReplayUnlinkTargetPage(targetAfter, leftsib, rightsib, targetOp.Level, safexid); err != nil {
+	if err := ReplayUnlinkTargetPage(pins.target.Page(), leftsib, rightsib, targetOp.Level, safexid); err != nil {
 		pins.release(bt)
 		return fmt.Errorf("btree: unlink target image for block %d: %w", leaf.blk, err)
 	}
-	lsn, err := emitter(bt.rel, storage.BtreeUnlinkPageRequest{
-		TargetBlk:  leaf.blk,
-		TargetPage: targetAfter,
-		SafeXid:    safexid,
-		LeafBlk:    leaf.blk,
-		MetaBlk:    storage.InvalidBlockNumber,
-	})
+	if pins.left != nil {
+		if err := ReplayUnlinkLeftSibling(pins.left.Page(), rightsib); err != nil {
+			pins.release(bt)
+			return fmt.Errorf("btree: unlink left sibling %d: %w", pins.leftBlk, err)
+		}
+	}
+	if pins.right != nil {
+		if err := ReplayUnlinkRightSibling(pins.right.Page(), leftsib); err != nil {
+			pins.release(bt)
+			return fmt.Errorf("btree: unlink right sibling %d: %w", pins.rightBlk, err)
+		}
+	}
+	// Redo rebuilds the target from the record; the siblings are bare block
+	// references and take an image when one is due.
+	err = bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+		return emitter(bt.rel, storage.BtreeUnlinkPageRequest{
+			TargetBlk:  leaf.blk,
+			TargetPage: pins.target.Page(),
+			SafeXid:    safexid,
+			LeafBlk:    leaf.blk,
+			MetaBlk:    storage.InvalidBlockNumber,
+			Images:     images,
+		})
+	}, storage.ChangeBlock{Slot: pins.target, WillInit: true},
+		storage.ChangeBlock{Slot: pins.left}, storage.ChangeBlock{Slot: pins.right})
 	if err != nil {
 		pins.release(bt)
 		return fmt.Errorf("btree: emit unlink record: %w", err)
 	}
 
-	// Apply each mutation on the page we already hold, with the unlink
-	// record's end LSN as pd_lsn. The TARGET (block 0, and the leaf as block
-	// 3) is registered WILL_INIT: redo rebuilds it wholesale from the record,
-	// so its pd_lsn may advance the native-image watermark — the record IS the
-	// image. The two SIBLINGS (blocks 1 and 2) are bare block references
-	// carrying neither image nor data; redo re-derives their single link
-	// rewrite from the page it finds, which presupposes an untorn page.
-	// M0131-S26b: they therefore keep the per-epoch first-touch FPI that
-	// MarkDirtyCoveredByRecordLocked emits — exactly upstream's ordinary
-	// buffer registration — instead of suppressing it via
-	// MarkDirtyWithLSNLocked. Either way the replayed values are byte-for-byte
-	// the values the record carries, which is what makes the stamp sound.
-	//
 	// Historical note (M-NIGHTLY AI-20260709-010336-082, 3rd pgbench
 	// reopen): this used to re-derive each live neighbour from the block's
 	// CURRENT on-disk link under the write pin, because a concurrent
@@ -860,24 +861,6 @@ func (bt *BTree) unlinkEmptyLeaf(leaf emptyLeafInfo) error {
 	// the race before we took them, acquireUnlinkPins saw the changed link
 	// and recomputed. Do NOT reintroduce a post-emit re-derivation here —
 	// it would make the record advisory again.
-	if pins.left != nil {
-		if err := ReplayUnlinkLeftSibling(pins.left.Page(), rightsib); err != nil {
-			pins.release(bt)
-			return fmt.Errorf("btree: unlink left sibling %d: %w", pins.leftBlk, err)
-		}
-		bt.pool.MarkDirtyCoveredByRecordLocked(pins.left, lsn)
-	}
-	if pins.right != nil {
-		if err := ReplayUnlinkRightSibling(pins.right.Page(), leftsib); err != nil {
-			pins.release(bt)
-			return fmt.Errorf("btree: unlink right sibling %d: %w", pins.rightBlk, err)
-		}
-		bt.pool.MarkDirtyCoveredByRecordLocked(pins.right, lsn)
-	}
-	// The image the record already carries, byte for byte — not a second,
-	// independently computed rewrite of the same page.
-	copy(pins.target.Page(), targetAfter)
-	bt.pool.MarkDirtyWithLSNLocked(pins.target, lsn)
 	pins.release(bt)
 
 	// M0055-0005 Phase D: page recycling. The unlinked leaf is
@@ -1603,17 +1586,13 @@ func (bt *BTree) resetToEmptyRoot() error {
 		WritePGMetaPage(metaSlot.Page(), m)
 		// No left child: this root is a level-0 (leaf) root, so upstream's
 		// backup block 1 does not exist and redo does not look for it.
-		lsn, err := emitter(bt.rel, rootBlk, rootSlot.Page(), storage.InvalidBlockNumber, MetaBlock, metaSlot.Page())
-		if err != nil {
-			bt.unpinW(metaSlot)
-			bt.unpinW(rootSlot)
-			return err
-		}
-		bt.pool.MarkDirtyWithLSNLocked(rootSlot, lsn)
-		bt.pool.MarkDirtyWithLSNLocked(metaSlot, lsn)
+		err = bt.pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
+			return emitter(bt.rel, rootBlk, rootSlot.Page(), storage.InvalidBlockNumber, MetaBlock, metaSlot.Page(), images...)
+		}, storage.ChangeBlock{Slot: rootSlot, WillInit: true}, storage.ChangeBlock{},
+			storage.ChangeBlock{Slot: metaSlot, WillInit: true})
 		bt.unpinW(metaSlot)
 		bt.unpinW(rootSlot)
-		return nil
+		return err
 	}
 	if err := bt.markDirtyWithPageRecord(rootSlot, rootBlk); err != nil {
 		bt.unpinW(rootSlot)

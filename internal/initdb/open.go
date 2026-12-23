@@ -772,15 +772,26 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return storage.LSN(end), nil
 	}
 
+	// XLOG_FPI_FOR_HINT: the image before the first hint-bit change after a
+	// checkpoint, with data checksums or wal_log_hints (Pool.MarkDirtyHint).
+	logHintFPI := func(rel storage.RelFileNode, blk storage.BlockNumber, page storage.Page) (storage.LSN, error) {
+		payload, err := xlog.EncodeHintImagePG(rel, blk, page)
+		if err != nil {
+			return 0, err
+		}
+		_, end, err := walWriter.Append(payload)
+		return storage.LSN(end), err
+	}
+
 	// Atomic B-tree split record (Landing 3a of M0002 — see
 	// docs/design/0002-0002-btree-concurrency.md). Same import-cycle
 	// dodge as logFPI.
-	logBtreeSplit := func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber) (storage.LSN, error) {
+	logBtreeSplit := func(rel storage.RelFileNode, leftBlk, rightBlk storage.BlockNumber, prePage, leftPage, rightPage storage.Page, newItem []byte, sibBlk storage.BlockNumber, sibPage storage.Page, childBlk storage.BlockNumber, images ...storage.Page) (storage.LSN, error) {
 		// A8: emit a PG RM_BTREE split record. Since M0130-S11.5b-2 the left
 		// half is described incrementally from prePage + newItem when that
 		// reproduces the page the primary wrote, and logged as a full-page
 		// image when it does not.
-		payload, err := xlog.EncodeBtreeSplitPG(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk)
+		payload, err := xlog.EncodeBtreeSplitPG(rel, leftBlk, rightBlk, prePage, leftPage, rightPage, newItem, sibBlk, sibPage, childBlk, images...)
 		if err != nil {
 			return 0, err
 		}
@@ -804,12 +815,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 
 	// Logical heap-insert change record (M0002 redo-records —
 	// see docs/design/0002-0003-redo-records.md).
-	logHeapInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, tuple []byte, initPage bool) (storage.LSN, error) {
+	logHeapInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, tuple []byte, initPage bool, images ...storage.Page) (storage.LSN, error) {
 		// A2: emit a PostgreSQL xl_heap_insert record (block ref + xl_heap_header
 		// + tuple, xl_xid = t_xmin) instead of the goopg-native body. Recovery
 		// routes it to replayDecodedXLogHeapInsert (the decoded path) since it
 		// carries a block ref. See docs/design/wal-pg-identical-stream/01.
-		payload, err := xlog.EncodeHeapInsertPGVis(rel, blk, lineSlot, tuple, initPage, visibleCleared(rel, blk))
+		payload, err := xlog.EncodeHeapInsertPGVis(rel, blk, lineSlot, tuple, initPage, visibleCleared(rel, blk), images...)
 		if err != nil {
 			return 0, err
 		}
@@ -821,7 +832,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	}
 
 	// Logical btree non-split insert change record.
-	logBtreeInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte) (storage.LSN, error) {
+	logBtreeInsert := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, images ...storage.Page) (storage.LSN, error) {
 		// A5: emit a PostgreSQL xl_btree_insert (INSERT_LEAF) record with the
 		// IndexTuple as block-0 data instead of the goopg-native body. Recovery
 		// routes it to replayDecodedXLogBtreeInsert.
@@ -831,7 +842,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		// placeholder 0 because goopg replay re-inserted by key. That closes
 		// A5's documented parity gap (a real-PG standby applies at offnum) and
 		// is what lets goopg's own replay stop needing the index's key format.
-		payload, err := xlog.EncodeBtreeInsertPG(rel, blk, offnum, item)
+		payload, err := xlog.EncodeBtreeInsertPG(rel, blk, offnum, item, images...)
 		if err != nil {
 			return 0, err
 		}
@@ -845,8 +856,8 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Internal-page insert that finishes a child split: PG's
 	// XLOG_BTREE_INSERT_UPPER (block 0 the parent, block 1 the child whose
 	// incomplete-split flag redo clears). M0122-0010.
-	logBtreeInsertUpper := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, childBlk storage.BlockNumber) (storage.LSN, error) {
-		payload, err := xlog.EncodeBtreeInsertUpperPG(rel, blk, offnum, item, childBlk)
+	logBtreeInsertUpper := func(rel storage.RelFileNode, blk storage.BlockNumber, offnum uint16, item []byte, childBlk storage.BlockNumber, images ...storage.Page) (storage.LSN, error) {
+		payload, err := xlog.EncodeBtreeInsertUpperPG(rel, blk, offnum, item, childBlk, images...)
 		if err != nil {
 			return 0, err
 		}
@@ -860,10 +871,10 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Logical heap-delete (xmax stamp) change record.
 	// oldTuple carries the pre-delete heap-tuple bytes for logical
 	// replication; nil when the caller doesn't need logical decoding.
-	logHeapDelete := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte) (storage.LSN, error) {
+	logHeapDelete := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
 		// A3: emit a PostgreSQL xl_heap_delete record (block ref + xmax/offnum
 		// main-data, old tuple for logical) instead of the goopg-native body.
-		payload, err := xlog.EncodeHeapDeletePGVis(rel, blk, lineSlot, xmax, oldTuple, visibleCleared(rel, blk))
+		payload, err := xlog.EncodeHeapDeletePGVis(rel, blk, lineSlot, xmax, oldTuple, visibleCleared(rel, blk), images...)
 		if err != nil {
 			return 0, err
 		}
@@ -889,11 +900,11 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// `btree.VacuumIndexPages` so per-page vacuum cost is
 	// proportional to surviving items rather than 8 KiB of
 	// page bytes.
-	logBtreeVacuum := func(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate) (storage.LSN, error) {
+	logBtreeVacuum := func(rel storage.RelFileNode, blk storage.BlockNumber, prePage, page storage.Page, deleted []uint16, updates []storage.BtreePostingUpdate, images ...storage.Page) (storage.LSN, error) {
 		// M0130-S11.5c: emit PG's xl_btree_vacuum — main data {ndeleted,
 		// nupdated} plus the deleted offset numbers as block-0 data, or a
 		// full-page image when the rewrite is not a plain deletion.
-		payload, err := xlog.EncodeBtreeVacuumPG(rel, blk, prePage, page, deleted, updates)
+		payload, err := xlog.EncodeBtreeVacuumPG(rel, blk, prePage, page, deleted, updates, images...)
 		if err != nil {
 			return 0, err
 		}
@@ -923,6 +934,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 			LeafPage:   req.LeafPage,
 			MetaBlk:    req.MetaBlk,
 			MetaPage:   req.MetaPage,
+			Images:     req.Images,
 		})
 		if err != nil {
 			return 0, err
@@ -933,13 +945,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		}
 		return storage.LSN(end), nil
 	}
-	logBtreeNewRoot := func(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page) (storage.LSN, error) {
+	logBtreeNewRoot := func(rel storage.RelFileNode, rootBlk storage.BlockNumber, rootPage storage.Page, leftChildBlk storage.BlockNumber, metaBlk storage.BlockNumber, metaPage storage.Page, images ...storage.Page) (storage.LSN, error) {
 		// A8 / M0130-S11.5a: emit a PG RM_BTREE new-root record — main data
 		// xl_btree_newroot{rootblk, level}, block 0 the new root's item area in
 		// _bt_restore_page form, block 1 the left child (incomplete-split clear),
 		// block 2 the metapage as xl_btree_metadata. Content-parity with
 		// upstream _bt_newroot; no longer full-page images.
-		payload, err := xlog.EncodeBtreeNewRootPG(rel, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage)
+		payload, err := xlog.EncodeBtreeNewRootPG(rel, rootBlk, rootPage, leftChildBlk, metaBlk, metaPage, images...)
 		if err != nil {
 			return 0, err
 		}
@@ -958,7 +970,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// blocks at all) — see EncodeBtreeMarkPageHalfDeadPG for why that record
 	// PANICs a standby rather than merely diverging.
 	logBtreeMarkPageHalfDead := func(rel storage.RelFileNode, req storage.BtreeMarkPageHalfDeadRequest) (storage.LSN, error) {
-		payload, err := xlog.EncodeBtreeMarkPageHalfDeadPG(rel, req.LeafBlk, req.LeafPage, req.ParentBlk, req.POffset, req.TopParent)
+		payload, err := xlog.EncodeBtreeMarkPageHalfDeadPG(rel, req.LeafBlk, req.LeafPage, req.ParentBlk, req.POffset, req.TopParent, req.Images...)
 		if err != nil {
 			return 0, err
 		}
@@ -987,8 +999,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 
 	// Row-lock (lock-only xmax + lock-strength) change record.
 	// M0021 tuple-level locking step 2 producer hook.
-	logHeapLock := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, lockStrength uint16) (storage.LSN, error) {
-		payload := xlog.EncodeHeapLock(rel, blk, lineSlot, xmax, lockStrength)
+	logHeapLock := func(rel storage.RelFileNode, blk storage.BlockNumber, lineSlot uint16, xmax storage.TransactionID, infomask, infomask2 uint16, images ...storage.Page) (storage.LSN, error) {
+		// The lock clears the page's all-frozen bit right after logging, as
+		// the changes above do with their bits.
+		payload, err := xlog.EncodeHeapLockPG(rel, blk, lineSlot, xmax, infomask, infomask2, vm.AllFrozen(rel, blk), images...)
+		if err != nil {
+			return 0, err
+		}
 		_, end, err := walWriter.Append(payload)
 		if err != nil {
 			return 0, err
@@ -1032,12 +1049,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// Atomic HOT-update change record (M0046-0001). Encodes the
 	// old-slot xmax stamp + new tuple bytes on the same page in one
 	// record so replay can reconstruct the HOT chain atomically.
-	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, tupleBytes, oldTuple []byte) (storage.LSN, error) {
+	logHeapHotUpdate := func(rel storage.RelFileNode, blk storage.BlockNumber, oldSlot, newSlot uint16, xmax storage.TransactionID, tupleBytes, oldTuple []byte, images ...storage.Page) (storage.LSN, error) {
 		// A4: emit a PostgreSQL xl_heap_update (HOT opcode) record instead of the
 		// goopg-native body. Recovery routes it to replayDecodedXLogHeapUpdate.
 		// oldTuple (REPLICA IDENTITY FULL at wal_level = logical) rides in main
 		// data for logical decoding.
-		payload, err := xlog.EncodeHeapHotUpdatePGOld(rel, blk, oldSlot, newSlot, xmax, tupleBytes, oldTuple, visibleCleared(rel, blk))
+		payload, err := xlog.EncodeHeapHotUpdatePGOld(rel, blk, oldSlot, newSlot, xmax, tupleBytes, oldTuple, visibleCleared(rel, blk), images...)
 		if err != nil {
 			return 0, err
 		}
@@ -1052,9 +1069,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// ALTERs update their heap row in place — old-version xmax stamp +
 	// forward ctid + new version, one xl_heap_update record. Replay routes
 	// to replayDecodedXLogHeapUpdate(hot=false).
-	logHeapUpdate := func(rel storage.RelFileNode, oldBlk storage.BlockNumber, oldSlot uint16, newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, tupleBytes []byte, initPage bool) (storage.LSN, error) {
+	logHeapUpdate := func(rel storage.RelFileNode, oldBlk storage.BlockNumber, oldSlot uint16, newBlk storage.BlockNumber, newSlot uint16, xmax storage.TransactionID, tupleBytes []byte, initPage bool, images ...storage.Page) (storage.LSN, error) {
 		payload, err := xlog.EncodeHeapUpdatePGVis(rel, oldBlk, oldSlot, newBlk, newSlot, xmax, tupleBytes,
-			visibleCleared(rel, oldBlk), visibleCleared(rel, newBlk), initPage)
+			visibleCleared(rel, oldBlk), visibleCleared(rel, newBlk), initPage, images...)
 		if err != nil {
 			return 0, err
 		}
@@ -1117,6 +1134,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 
 		// M0122-0010: XLOG_BTREE_INSERT_UPPER for no-split downlink inserts.
 		LogBtreeInsertUpper: logBtreeInsertUpper,
+		LogHintPageImage:    logHintFPI,
 
 		LogHeapDelete:  logHeapDelete,
 		LogHeapVacuum:  logHeapVacuum,
@@ -3397,7 +3415,7 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		} else if n > 0 {
 			slog.Info("discarded visibility-map forks after crash recovery", "forks", n)
 		}
-	} else if err := rt.VM.VMLoadForks(rt.DataDir); err != nil {
+	} else if err := rt.VM.VMLoadForks(rt.DataDir, checksumsEnabled); err != nil {
 		_ = pool.Close()
 		_ = walWriter.Close()
 		_ = mgr.Close()
@@ -3410,9 +3428,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// A set goes out as PG's XLOG_HEAP2_VISIBLE, which a PG standby replays.
 	// Plain clears are not logged here at all: the heap record that caused
 	// them carries XLH_*_ALL_VISIBLE_CLEARED (VisibilityMap.ClearBlockNoWAL).
+	// So does a row lock's frozen-only clear (XLH_LOCK_ALL_FROZEN_CLEARED).
 	// The native record remains for what PG logs elsewhere and goopg does not
-	// yet: a row lock's frozen-only clear (XLH_LOCK_ALL_FROZEN_CLEARED on a
-	// still-native lock record), a dropped relation's map, and the catalog
+	// yet: the same clear by a multixact lock, which has no record, a dropped relation's map, and the catalog
 	// resync clear that is logged as a full-page image.
 	rt.VM.SetWALHook(func(rel storage.RelFileNode, blk storage.BlockNumber, flags uint8) error {
 		var payload []byte

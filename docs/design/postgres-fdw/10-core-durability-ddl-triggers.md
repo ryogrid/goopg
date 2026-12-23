@@ -413,6 +413,44 @@ Found on the way: an index on a `serial` column was written with a collation in 
 **Risk.** Code that takes the table's OID for its file number: search `RelOid` in standby replay, logical decoding, statistics, autovacuum, `tableOfHeapRow`; a test runs regress with a table that was truncated once. Disk space doubles during a rewrite.
 **Tests.** For each statement: kill in the open transaction with and without a checkpoint, kill after the commit, ROLLBACK, ROLLBACK TO, two rewrites in one transaction, concurrent reader (waits, then right result for commit and rollback), older snapshot; each result by sequential and by index scan; no file left (`018_wal_optimize`); standby.
 
+## 17. Full-page images in the change records
+
+**Defect.** After a checkpoint, the first change of a page wrote its record and then the page's image as a separate `XLOG_FPI`. A crash during a page write leaves old and new halves. Replay applied the change to that page before it came to the image: with checksums the server did not start ("invalid page in block 0"); without them the change went onto garbage where the header was the old half, and the server did not start either ("will not overwrite used line pointer") or went on with it. PostgreSQL recovering the directory failed in the same way.
+
+**PostgreSQL.** `XLogRecordAssemble` decides per registered page: an image goes into the record itself when `pd_lsn <= RedoRecPtr` and the page is not `REGBUF_WILL_INIT`. Redo restores it without reading the page (`BLK_RESTORED`) and runs the change only on the other pages.
+
+**Change.** `Pool.LogChange` (several pages) and `MarkDirtyChangeRecordImage` (one page) make that decision for each block reference, call the encoder with the images, and stamp `pd_lsn`, the image watermark and the dirty bit. All of it runs under one read lock of `fpiPublishMu`; `PublishRedoBarrier` takes the write lock. The dirty bit was set after the unlock before: a checkpoint between the two could finish without the page and start replay after its record.
+`MarkDirtyLogicalChange` and `MarkDirtyCoveredByRecordLocked` are deleted.
+
+| Record | Blocks that take an image | Rebuilt by redo, no image |
+|---|---|---|
+| heap insert | the page | first tuple of a page (`INIT_PAGE`) |
+| heap delete, HOT update, lock | the page | – |
+| heap update (catalogs) | 0 new page, 1 old page, each alone | – |
+| prune, freeze, vacuum (were right) | the page | – |
+| btree insert leaf, vacuum, dedup rewrite | the page | – |
+| btree insert upper | 0 parent, 1 child | – |
+| btree split | 0 left, 2 old right sibling, 3 child | 1 right |
+| btree new root | 1 left child | 0 root, 2 metapage |
+| btree half-dead | 1 parent | 0 leaf |
+| btree unlink | 1 left, 2 right sibling | 0 target, 4 metapage |
+| sequence | – | the page |
+| hint bits, LP_DEAD marks | `XLOG_FPI_FOR_HINT` | – |
+
+- *Data beside an image* is left out, except the new tuple of insert and update when logical decoding reads it (`REGBUF_KEEP_DATA`): `wal_level = logical` and not a catalog. Without it `CONTAINS_NEW_TUPLE` is not set and the decoder skips the record. The old tuple is in the main data and always stays. goopg never writes the prefix/suffix form of `log_heap_update`. So decoding below `wal_level = logical` cannot work, and creating or reading a logical slot there is an error (55000), as in `CheckLogicalDecodingRequirements`; goopg let it pass.
+- *Split*: the main data describes the left page by offsets also when it has an image. A split that the record cannot describe has the image always.
+- *Row locks* had a goopg record without block references. It could take no image, and PostgreSQL stops at it with PANIC. They are `xl_heap_lock` now, with the all-frozen flag; the old record still replays.
+- *Hints* need an image only with checksums or `wal_log_hints`: a torn page differs then only in bits that do not matter, but its checksum fails. `MarkBufferDirtyHint`: first hint on a clean page. The hint is set and marked under the exclusive content lock.
+- *Redo*: an image of block 0 of an update no longer ends the redo of block 1; a lock clears the all-frozen bit also when its page has an image.
+- *Bare* `XLOG_FPI` remains where the image is the whole record: metapage and root flag changes, the catalog index writers, rewritten tables.
+- *Visibility map*: goopg logs clears in the heap records, which replay applies without looking at the page's LSN; a torn page counts as clear. PostgreSQL's recovery zeroes such a page in memory only and leaves the file, with stale bits; so the loader (`readVMFork`) now verifies the checksum too. A page without one, from an older goopg, is taken as it is. *FSM*: never logged; a wrong entry costs a visit to a full page. No images are compressed: `wal_compression` has no effect in goopg.
+
+**WAL of older versions.** There the image is the next record that names the page. When a change meets a page whose checksum fails, `restoreTornFromNextImage` takes that image first, with its own LSN; the change is then older than the page and is skipped. If the next record that names the page has no image of it, the error stays. That hides nothing: the image replaces the page in any case. A standby that streams old WAL does not do it; its restart does.
+
+**Not covered.** A row lock shared by several transactions (multixact) and the in-place change of `pg_database` have no change record, only the image on the first change; they are lost by a crash, as before.
+
+**Tests.** `testport/recovery_torn_page_test.go`: every page changed since the redo pointer is torn after a kill, with and without checksums; PostgreSQL 18.3 recovers such a directory. `change_record_image_test.go`: each record over torn pages, tuple kept or not, old WAL.
+
 ## 18. MultiXactIds
 
 The members of a MultiXactId were in memory only. After a restart a row whose xmax
