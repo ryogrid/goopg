@@ -39,31 +39,52 @@ type RelPermission struct {
 }
 
 // planPermissions is embedded in the nodes that can be the top of a plan.
-type planPermissions struct{ perms *[]RelPermission }
+type planPermissions struct {
+	perms   *[]RelPermission
+	schemas *[]parser.ObjectName
+}
 
-func (p *planPermissions) relPermissions() *[]RelPermission     { return p.perms }
-func (p *planPermissions) setRelPermissions(l *[]RelPermission) { p.perms = l }
+func (p *planPermissions) relPermissions() *[]RelPermission { return p.perms }
+func (p *planPermissions) schemaRefs() []parser.ObjectName {
+	if p.schemas == nil {
+		return nil
+	}
+	return *p.schemas
+}
+func (p *planPermissions) setRelPermissions(l *[]RelPermission, schemas []parser.ObjectName) {
+	p.perms, p.schemas = l, &schemas
+}
 
 type permissionHolder interface {
 	relPermissions() *[]RelPermission
-	setRelPermissions(*[]RelPermission)
+	schemaRefs() []parser.ObjectName
+	setRelPermissions(*[]RelPermission, []parser.ObjectName)
 }
 
 // PlanPermissions returns the permissions of the statement that n is the plan
 // of, and whether n has a list at all.
 func PlanPermissions(n Node) ([]RelPermission, bool) {
-	if p := findPermissions(n); p != nil {
-		return *p, true
+	if h := findPermissions(n); h != nil {
+		return *h.relPermissions(), true
 	}
 	return nil, false
 }
 
-func findPermissions(n Node) *[]RelPermission {
+// PlanSchemas returns the names that the statement looks up in a schema it
+// names, which needs USAGE on that.
+func PlanSchemas(n Node) []parser.ObjectName {
+	if h := findPermissions(n); h != nil {
+		return h.schemaRefs()
+	}
+	return nil
+}
+
+func findPermissions(n Node) permissionHolder {
 	if n == nil {
 		return nil
 	}
 	if h, ok := n.(permissionHolder); ok && h.relPermissions() != nil {
-		return h.relPermissions()
+		return h
 	}
 	for _, c := range PlanChildren(n) {
 		if p := findPermissions(c); p != nil {
@@ -75,9 +96,9 @@ func findPermissions(n Node) *[]RelPermission {
 
 // stampPermissions hangs perms on the top of a finished plan. A top that cannot
 // carry them must not run unchecked.
-func stampPermissions(n Node, perms []RelPermission) error {
+func stampPermissions(n Node, perms []RelPermission, schemas []parser.ObjectName) error {
 	if h, ok := n.(permissionHolder); ok {
-		h.setRelPermissions(&perms)
+		h.setRelPermissions(&perms, schemas)
 		return nil
 	}
 	if len(perms) > 0 {
@@ -108,6 +129,44 @@ func statementPermissions(stmt parser.Stmt, cat catalog.Catalog) []RelPermission
 	// The rewriter adds the relations of a view after those of the query.
 	slices.SortStableFunc(out, func(a, b RelPermission) int { return a.depth - b.depth })
 	return out
+}
+
+// checkSchemaUsage is the check of LookupExplicitNamespace for the names of a
+// statement. It comes before the planner says what the schema holds.
+func checkSchemaUsage(refs []parser.ObjectName, cat catalog.Catalog) error {
+	sp := searchPathOf(cat)
+	if sp == nil || sp.Usage == nil {
+		return nil
+	}
+	for _, n := range refs {
+		if !sp.Usage(n.Schema) {
+			return &PlanError{Code: "42501", Pos: n.Pos(), Message: "permission denied for schema " + n.Schema}
+		}
+	}
+	return nil
+}
+
+// ignoreSchemaUsage is for the body of a view: its names were looked up when
+// it was created.
+func ignoreSchemaUsage(cat catalog.Catalog) func() {
+	if sp := searchPathOf(cat); sp != nil {
+		return sp.IgnoreUsage()
+	}
+	return func() {}
+}
+
+func searchPathOf(cat catalog.Catalog) *catalog.SearchPathCatalog {
+	for cat != nil {
+		if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
+			return sp
+		}
+		u, ok := cat.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			return nil
+		}
+		cat = u.Unwrap()
+	}
+	return nil
 }
 
 type permCollector struct {
@@ -503,6 +562,7 @@ func renamed(cols, aliases []string) []string {
 func (c *permCollector) asOwnerOf(v *catalog.Table, read func()) {
 	role, set, depth, cat := c.role, c.roleSet, c.depth, c.cat
 	defer func() { c.role, c.roleSet, c.depth, c.cat = role, set, depth, cat; c.views-- }()
+	defer ignoreSchemaUsage(cat)()
 	c.cat = ViewCatalog(cat, v)
 	c.views++
 	c.depth += 100 // after the query's own

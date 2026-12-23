@@ -26568,6 +26568,16 @@ type SearchPathCatalog struct {
 	// OperatorSchemas is the search path of user-defined operators, nil for
 	// GetSchemas.
 	OperatorSchemas func() []string
+	// Usage reports whether the current user has USAGE on a schema; nil allows
+	// all. A schema without it is not searched. Resolved says that the names
+	// were looked up earlier, by another user, so that nobody sets Usage.
+	Usage    func(schema string) bool
+	Resolved bool
+	// Written reports whether the statement itself has the name without a schema.
+	// Others come from a default or a constraint, whose text does not say where
+	// they were found, so that a schema without USAGE does not hide them. nil
+	// stands for all names.
+	Written func(name string) bool
 	// OnUserOperator is told the schema of each user-defined operator that was
 	// found along the search path, with its position.
 	OnUserOperator func(pos int, schema string)
@@ -26656,6 +26666,70 @@ func (c *SearchPathCatalog) ForeignDataSession() any { return c.FdwSession }
 // unqualified name.
 func WithSearchPath(cat Catalog, getSchemas func() []string) *SearchPathCatalog {
 	return &SearchPathCatalog{Catalog: cat, GetSchemas: getSchemas}
+}
+
+// Usable reports whether schema may be searched.
+func (c *SearchPathCatalog) Usable(schema string) bool { return c.Usage == nil || c.Usage(schema) }
+
+// Hides reports whether an object outside of the search path that the statement
+// names without a schema must not be found, because the user may not use the
+// schema that holds it.
+func (c *SearchPathCatalog) Hides(schema, name string) bool {
+	return !c.Usable(schema) && (c.Written == nil || c.Written(name))
+}
+
+// TablePath and OperatorPath are the schemas that GetSchemas and
+// OperatorSchemas list and the user may use.
+func (c *SearchPathCatalog) TablePath() []string { return c.usable(c.GetSchemas) }
+
+func (c *SearchPathCatalog) OperatorPath() []string {
+	if c.OperatorSchemas != nil {
+		return c.usable(c.OperatorSchemas)
+	}
+	return c.usable(c.GetSchemas)
+}
+
+func (c *SearchPathCatalog) usable(list func() []string) []string {
+	if list == nil {
+		return nil
+	}
+	path := list()
+	if c.Usage == nil {
+		return path
+	}
+	out := make([]string, 0, len(path))
+	for _, s := range path {
+		if c.Usage(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// SchemaUsage returns the session's Usage.
+func (c *SearchPathCatalog) SchemaUsage() func(string) bool { return c.Usage }
+
+// IgnoreUsage lets lookups through c find everything until the returned
+// function is called.
+func (c *SearchPathCatalog) IgnoreUsage() func() {
+	was := c.Usage
+	if was == nil {
+		return func() {}
+	}
+	c.Usage = nil
+	return func() { c.Usage = was }
+}
+
+// LookupUserAggregateByName hides the aggregates of schemas that the user may
+// not use.
+func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggregate, bool) {
+	a, ok := c.Catalog.LookupUserAggregateByName(name)
+	if ok && c.Usage != nil {
+		if im, isMem := c.Catalog.(*InMemory); isMem && c.Hides(im.SchemaNameForOID(a.NamespaceOID), name) {
+			return nil, false
+		}
+	}
+	return a, ok
 }
 
 // CurrentTempOwner returns the querying session's temp-relation ownership token
@@ -26816,13 +26890,16 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 			found = "public"
 		}
 	}
-	for _, sc := range c.GetSchemas() {
+	for _, sc := range c.TablePath() {
 		if ok && (sc == found || tbl.Temp && sc == "pg_temp") {
 			return tbl, ok
 		}
 		if t, hit := c.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid...); hit {
 			return t, true
 		}
+	}
+	if ok && !c.Usable(found) {
+		return nil, false
 	}
 	return tbl, ok
 }
@@ -26835,7 +26912,7 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 func (c *SearchPathCatalog) LookupIndex(name parser.ObjectName, dbOid ...uint32) (*Index, bool) {
 	dbOid = c.effectiveDBOid(dbOid)
 	if name.Schema == "" && c.GetSchemas != nil {
-		schemas := c.GetSchemas()
+		schemas := c.TablePath()
 		if !slices.Contains(schemas, "pg_temp") {
 			schemas = append([]string{"pg_temp"}, schemas...)
 		}

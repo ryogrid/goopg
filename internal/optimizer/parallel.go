@@ -93,7 +93,7 @@ func MaybeAddGather(root Node, s ParallelSettings) Node {
 	if out != root { // a new top has the statement's permissions too
 		if perms := findPermissions(root); perms != nil {
 			if h, ok := out.(permissionHolder); ok {
-				h.setRelPermissions(perms)
+				h.setRelPermissions(perms.relPermissions(), perms.schemaRefs())
 			}
 		}
 	}

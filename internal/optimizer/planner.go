@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -181,7 +182,20 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st.settings = plannerSet
 	outermost := !st.permsTaken
 	var perms []RelPermission
+	var schemas []parser.ObjectName
 	if outermost && !st.schemaOnly { // before anything rewrites the statement
+		sp := searchPathOf(cat)
+		if sp == nil || !sp.Resolved {
+			schemas = parser.SchemaRefs(stmt)
+		}
+		if sp != nil && sp.Usage != nil {
+			defer func(was func(string) bool) { sp.Written = was }(sp.Written)
+			names := sync.OnceValue(func() map[string]bool { return parser.BareNames(stmt) })
+			sp.Written = func(name string) bool { return names()[name] }
+		}
+		if err := checkSchemaUsage(schemas, cat); err != nil {
+			return nil, 0, err
+		}
 		perms = statementPermissions(stmt, cat)
 	}
 	st.permsTaken = true
@@ -197,7 +211,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		node = placeTargets(node, cat, plannerSet.FirstRows)
 	}
 	if outermost {
-		if err := stampPermissions(node, perms); err != nil {
+		if err := stampPermissions(node, perms, schemas); err != nil {
 			return nil, 0, err
 		}
 	}
