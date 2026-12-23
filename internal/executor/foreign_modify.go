@@ -100,7 +100,7 @@ type foreignModify struct {
 	returning []optimizer.Expr
 	schema    optimizer.Schema
 	checkQual optimizer.Expr
-	checkName string
+	checkNames []string
 	child     Operator
 	direct    *foreignScanOp // is child, if the scan does the work
 
@@ -118,7 +118,7 @@ type foreignModify struct {
 
 func newForeignInsertOp(p *optimizer.Insert, child Operator) *foreignInsertOp {
 	return &foreignInsertOp{plan: p, foreignModify: foreignModify{target: p.Foreign, event: "insert", returning: p.Returning, schema: p.ReturningSchema,
-		checkQual: p.ViewCheckQual, checkName: p.ViewCheckName, child: child}}
+		checkQual: p.ViewCheckQual, checkNames: p.ViewCheckNames, child: child}}
 }
 
 // newForeignChangeOp builds the operator of an UPDATE or DELETE. build makes that
@@ -130,7 +130,7 @@ func newForeignChangeOp(n optimizer.Node, scope *instrumenter, build func(optimi
 	case *optimizer.Update:
 		plan = p.Child
 		o.foreignModify = foreignModify{target: p.Foreign, event: "update", returning: p.Returning, schema: p.ReturningSchema,
-			checkQual: p.ViewCheckQual, checkName: p.ViewCheckName}
+			checkQual: p.ViewCheckQual, checkNames: p.ViewCheckNames}
 	case *optimizer.Delete:
 		plan = p.Child
 		o.foreignModify = foreignModify{target: p.Foreign, event: "delete", returning: p.Returning, schema: p.ReturningSchema}
@@ -302,7 +302,7 @@ func (o *foreignModify) finished(oldRow, stored, extras Row) error {
 		return err
 	}
 	if o.checkQual != nil {
-		if err := checkViewCheckOption(o.ctx, o.checkQual, o.checkName, stored); err != nil {
+		if err := checkViewCheckOption(o.ctx, o.checkQual, o.checkNames, stored); err != nil {
 			cols, row := tbl.Columns, newRow
 			if root := o.target.Root; root != nil {
 				cols, row = root.Columns, make(Row, len(root.Columns))
@@ -399,7 +399,7 @@ func (o *foreignInsertOp) insertRows() error {
 		for from, to := range o.plan.ColumnIndex {
 			row[to] = src[from]
 		}
-		if err := fillMissingDefaults(o.ctx, cols, row, missing); err != nil {
+		if err := fillMissingDefaults(o.ctx, o.target.Table, row, missing); err != nil {
 			return err
 		}
 		if err := autoGenerateSerialValues(o.ctx, o.target.Table, cols, row, missing); err != nil {

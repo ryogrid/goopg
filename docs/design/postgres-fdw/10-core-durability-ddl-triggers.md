@@ -202,7 +202,7 @@ PostgreSQL: 2BP01 `cannot drop function f(integer) because other objects depend 
 
 **PostgreSQL.** `recordDependencyOnExpr` (catalog/dependency.c) at creation; `performMultipleDeletions` at drop.
 
-**Change.** Do not write pg_depend rows now (that is M/L more and needs every creator). Compute the reverse edges at drop time from the catalog, through the existing engine:
+**Change.** goopg does not decide by pg_depend rows: only tables with their parts (columns, defaults, constraints, indexes, triggers) have them, for PostgreSQL on the same directory (`table_depend.go`); functions, types, sequences and rules have none. Compute the reverse edges at drop time from the catalog, through the existing engine:
 - `exprRefs(expr) []ObjectAddress` over the *resolved* expression: functions, operators, types, columns, collations (`find_expr_references_walker`). Matching by name as today (`funcExprContainsName`) is wrong with overloads and schemas.
 - `dependentsOf(addr) []*dropObject` walks the kinds of the list above. `dropObject` gets constructors per kind: `dropOperatorObject`, `dropAggregateObject`, `dropTriggerObject`, `dropConstraintObject`, `dropDefaultObject`, `dropViewObject` ...; those of `typeDepNode` move there and its engine goes away.
 - `execDropFunction`, DROP OPERATOR, AGGREGATE, CAST, DROP COLUMN and DROP TYPE use `performDeletions`. Rename `drop_foreign.go` to `dependency.go`; it is not specific to foreign objects.

@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage"
 )
@@ -275,8 +276,10 @@ func copyMayBatch(ctx *Context, tbl *catalog.Table, cols []catalog.Column, missi
 		}
 	}
 	for i, m := range missing {
-		if m && i < len(cols) && cols[i].DefaultExpr != nil && defaultExprVolatile(ctx, cols[i].DefaultExpr) {
-			return false
+		if m && i < len(cols) {
+			if def := optimizer.ColumnDefault(ctx.Catalog, tbl, i); def != nil && defaultExprVolatile(ctx, def) {
+				return false
+			}
 		}
 	}
 	return true

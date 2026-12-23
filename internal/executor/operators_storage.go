@@ -2598,7 +2598,7 @@ func selectPrivilegeCheckRole(ctx *Context, roleSet bool, role string) string {
 
 // storedForeign takes a row that was routed to foreign table leaf.
 func (o *insertOp) storedForeign(leaf *catalog.Table) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
 		o.retTID, o.hasRetTID = tid, has
 		return o.appendInsertRetRow(row)
 	})
@@ -2935,7 +2935,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// runs, mirroring upstream ExecInitStoredGenerated/ExecComputeStoredGenerated
 		// ordering. The same helper rung 13 uses on the apply path applies
 		// here: missing[i]=true for every column NOT in plan.ColumnIndex.
-		if err := fillMissingDefaults(o.ctx, cols, row, insertMissing); err != nil {
+		if err := fillMissingDefaults(o.ctx, o.plan.Table, row, insertMissing); err != nil {
 			return nil, err
 		}
 
@@ -2969,6 +2969,19 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		}
 		if err := applyDefaultNumericTypmods(cols, row, insertMissing, o.ctx, o.plan.Pos()); err != nil {
 			return nil, err
+		}
+		if o.plan.Table.View != nil {
+			newRow, ok, err := insteadOfTriggers(o.ctx, o.plan.Table, "insert", nil, row, o.plan.ViewCheckQual, o.plan.ViewCheckNames)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				o.rowsAffected++
+				if err := o.appendInsertRetRow(newRow); err != nil {
+					return nil, err
+				}
+			}
+			continue
 		}
 
 		if o.route != nil {
@@ -3034,8 +3047,8 @@ func (o *insertOp) Next() (TupleSlot, error) {
 
 		// WITH CHECK OPTION of the view that the INSERT named.
 		if o.plan.ViewCheckQual != nil && !isPartitioned {
-			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
-				return nil, err
+			if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+				return nil, withFailingRow(o.ctx, err, cols, row)
 			}
 		}
 
@@ -3092,8 +3105,8 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			}
 			row = remapRowForPartition(partTable.Columns, cols, partRow)
 			if o.plan.ViewCheckQual != nil {
-				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
-					return nil, err
+				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckNames, row); err != nil {
+					return nil, withFailingRow(o.ctx, err, cols, row)
 				}
 			}
 			if uerr := checkUniqueIndexesForInsert(o.ctx, partTable, partTable.Columns, partRow, o.plan.Pos()); uerr != nil {
@@ -3584,32 +3597,40 @@ func extractScan(child optimizer.Node) (seq *optimizer.SeqScan, pred optimizer.E
 		// but also return the IndexScan so the caller can use
 		// the B-tree directly.
 		scan := &optimizer.SeqScan{Table: c.Table}
-		return scan, indexScanPredicate(c), c, nil
+		pred, err := indexScanCondition(c)
+		return scan, pred, c, err
 	case *optimizer.Filter:
 		switch inner := c.Child.(type) {
 		case *optimizer.SeqScan:
 			return inner, c.Predicate, nil, nil
 		case *optimizer.IndexScan:
 			scan := &optimizer.SeqScan{Table: inner.Table}
-			idxPred := indexScanPredicate(inner)
-			var combined optimizer.Expr
-			if idxPred == nil {
-				// No synthesised predicate (e.g. catalog-inconsistency
-				// fallback) — the Filter predicate alone is the full
-				// condition.
-				combined = c.Predicate
-			} else {
-				combined = &optimizer.BinaryOp{
-					Op:    parser.OpAnd,
-					Left:  c.Predicate,
-					Right: idxPred,
-				}
+			idxPred, err := indexScanCondition(inner)
+			if err != nil {
+				return nil, nil, nil, err
 			}
-			return scan, combined, inner, nil
+			if idxPred == nil {
+				return scan, c.Predicate, inner, nil
+			}
+			return scan, &optimizer.BinaryOp{
+				Op:    parser.OpAnd,
+				Left:  c.Predicate,
+				Right: idxPred,
+			}, inner, nil
 		}
 		return nil, nil, nil, &ExecError{Code: "XX000", Pos: c.Pos(), Message: "Update/Delete: Filter child is not SeqScan or IndexScan"}
 	}
 	return nil, nil, nil, &ExecError{Code: "XX000", Pos: child.Pos(), Message: "Update/Delete: unsupported child plan"}
+}
+
+// indexScanCondition is indexScanPredicate for a change, which must not go on
+// without the condition: it would change every row.
+func indexScanCondition(ix *optimizer.IndexScan) (optimizer.Expr, error) {
+	pred := indexScanPredicate(ix)
+	if pred == nil && (ix.Key != nil || len(ix.Keys) > 0 || len(ix.SAOPKeys) > 0 || ix.LowKey != nil || ix.HighKey != nil) {
+		return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("index \"%s\" does not match the columns of its scan", ix.Index.Name)}
+	}
+	return pred, nil
 }
 
 // indexScanColumnRef resolves the given index-column name against the
@@ -4590,6 +4611,9 @@ type updateOp struct {
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
+	if p.Table.View != nil {
+		return &updateOp{plan: p}, nil
+	}
 	scan, pred, idxScan, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
@@ -4693,7 +4717,7 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 
 // storedForeign takes a row that was moved to foreign table leaf.
 func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
-	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckName, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
+	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
 		o.retTID, o.hasRetTID = tid, has
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
@@ -5027,6 +5051,9 @@ type deleteOp struct {
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
+	if p.Table.View != nil {
+		return &deleteOp{plan: p}, nil
+	}
 	scan, pred, idxScan, err := extractScan(p.Child)
 	if err != nil {
 		return nil, err
@@ -5068,7 +5095,7 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 		// the generic heap scan against the virtual catalog.
 		return true, nil
 	}
-	tbl, found := im.LookupTableByOID(oid)
+	tbl, found := im.LookupTableByOID(oid, ctxSeqDBOid(o.ctx))
 	if !found || tbl == nil {
 		return true, nil // already gone → 0 rows affected
 	}
@@ -5119,7 +5146,7 @@ func (o *deleteOp) pgClassDeleteTargetOID() (uint32, bool) {
 		}
 	case "relname":
 		if name := d.StringValue(); name != "" {
-			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}); ok && tbl != nil {
+			if tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: name}, ctxSeqDBOid(o.ctx)); ok && tbl != nil {
 				return tbl.OID, true
 			}
 		}

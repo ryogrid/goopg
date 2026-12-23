@@ -360,6 +360,98 @@ changes the type of a column. Scripts that relied on it need `DROP VIEW` first.
 - A directory that the older version could not start after UPDATE, then DROP or
   TRUNCATE of the same table, and a crash, starts with this one.
 
+## Views: INSTEAD OF triggers, domain defaults, column names
+
+Older versions accepted `CREATE TRIGGER ... INSTEAD OF` on a view, never fired it and
+forgot it at the next restart, like other triggers. An INSERT, UPDATE or DELETE on such
+a view changed the table below it directly, or was refused for a view with a join or the
+like. `MERGE INTO` any view reported success and changed nothing.
+Create the triggers again: they fire now. Until then the views behave like views without
+a trigger. What the triggers should have done, such as log rows or counters, is missing
+for the changes made before.
+
+- A column of a domain with a DEFAULT got NULL when an INSERT left it out. It now
+  gets the default. Rows that have NULL there stay as they are.
+- `SET a[1] = x, a[2] = y` in one UPDATE kept only the last of the assignments.
+- A view made with `SELECT t.*, ...` could have the name of an output column on the
+  wrong column. `CREATE OR REPLACE VIEW` with the same query corrects it.
+
+## GENERATED ALWAYS columns take no values
+
+Older versions stored any value that an INSERT or UPDATE had for a column that is
+`GENERATED ALWAYS AS IDENTITY`. Now, as in PostgreSQL, this is an error (428C9),
+except with `INSERT INTO t (id, ...) OVERRIDING SYSTEM VALUE VALUES ...`, which older
+versions did not know. `COPY FROM` takes the values as before. The same error
+comes for `INSERT INTO t SELECT ...` without a list of columns when the query has a
+value for a generated column; older versions skipped that column and put the values
+into the wrong ones. Rows with such values can have duplicates:
+
+```sql
+SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1;
+```
+
+## ALTER COLUMN forms that did nothing
+
+These statements reported success in older versions and changed nothing:
+
+- `ALTER TABLE t ALTER COLUMN c ADD GENERATED ... AS IDENTITY`, `SET GENERATED ...`,
+  `SET` of a sequence option, `RESTART` and `DROP IDENTITY`
+- `ALTER TABLE t ALTER COLUMN c SET EXPRESSION AS (...)` and `DROP EXPRESSION`
+
+They work now. Any other words after the name of the column, which were accepted too, are
+a syntax error. A migration that used one of these statements has to be repeated.
+Generated columns still have the values and the expression from before it. To see what a
+column is:
+
+```sql
+SELECT attrelid::regclass, attname, attidentity, attgenerated, pg_get_expr(adbin, adrelid)
+FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+WHERE attrelid >= 16384 AND attnum > 0 AND (attidentity <> '' OR attgenerated <> '');
+```
+
+`pg_dump` writes identity columns with `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)`,
+which older versions refused as a syntax error, so such a dump could not be loaded into
+goopg.
+
+- An identity column with a negative increment had no values. It works now.
+- Wrong options of `CREATE SEQUENCE` and `ALTER SEQUENCE` have the SQLSTATE 22023 as in
+  PostgreSQL; it was 22003.
+
+## ALTER TABLE ... INHERIT and NO INHERIT
+
+Older versions kept what these statements change in memory only. After a restart a query
+of the parent **left out the rows** of a table added with `INHERIT`, and returned the rows
+of a table removed with `NO INHERIT` again. The new version finds the directory in that
+state and cannot know what was meant. Compare this list with what you expect, and repeat
+the statement where it differs:
+
+```sql
+SELECT inhparent::regclass AS parent, inhrelid::regclass AS child
+FROM pg_inherits JOIN pg_class ON oid = inhparent WHERE relkind = 'r' ORDER BY 1, 2;
+```
+
+`INHERIT` also added the columns that the child lacked. It is an error now, as in
+PostgreSQL, when a column is missing, has another type or lacks the parent's NOT NULL,
+and `NO INHERIT` is an error when the table is not a child.
+
+## Databases other than postgres
+
+In every database but `postgres`, older versions silently skipped some work:
+
+- **Constraint triggers that are `INITIALLY DEFERRED` were not run at COMMIT.** What such a
+  trigger should have refused is stored. To find them, in each database:
+
+  ```sql
+  SELECT tgrelid::regclass, tgname, tgfoid::regproc FROM pg_trigger
+  WHERE tgdeferrable AND NOT tgisinternal;
+  ```
+
+- Temporary tables with `ON COMMIT DELETE ROWS` or `ON COMMIT DROP` kept their rows.
+- Inherited columns could be dropped, renamed or given another type in one child or
+  partition only.
+- `pg_get_constraintdef`, `pg_indexes_size` and `satisfies_hash_partition` gave NULL or
+  an error.
+
 ## Rows that an index-only scan should not return
 
 The older version did not clear the all-visible mark of a page when a row was changed
@@ -433,6 +525,55 @@ taken from the wrong column. Whatever was computed or copied from them
 with the older version should be checked. Rows that it wrote into a table with
 dropped columns may be damaged; look at them with PostgreSQL.
 
+**Rows that PostgreSQL leaves out without an error.** Older versions did not note in the
+catalog that a table has partitions or child tables. PostgreSQL then does not look for
+them: a partitioned table is empty, and a table with `INHERITS` children has its own rows
+only. goopg shows all rows. New tables are right. For the others, before PostgreSQL opens
+the directory, stop the server, make a copy and run
+
+```
+goopg check-partitions -D <data-directory> --convert
+```
+
+It names each table it corrects (`noted for PostgreSQL that it has child tables`). To
+see in PostgreSQL whether any is left (no row should come back):
+
+```sql
+SELECT DISTINCT inhparent::regclass FROM pg_inherits JOIN pg_class ON oid = inhparent WHERE NOT relhassubclass;
+```
+
+**Catalog rows that PostgreSQL does not find.** In each data directory that an older
+version made, some indexes of the system catalogs do not lead to all rows: `pg_depend` in
+every database, and with some hundred tables also `pg_constraint`, `pg_class` and others.
+goopg reads the catalogs without these indexes. PostgreSQL uses them: it may, for example,
+leave an index on a column that it drops. `goopg check-partitions -D <data-directory>
+--convert` names the catalogs concerned (`built its indexes anew`) and repairs them. In
+PostgreSQL, before anything else is changed, the same can be done for one database with
+
+```
+PGOPTIONS='-P' reindexdb --system -d <database>
+```
+
+**Primary keys and dependencies in PostgreSQL.** Older versions did not store a primary key
+as a constraint, nor which columns, defaults, constraints, indexes and triggers belong to
+a table. On such a directory PostgreSQL uses the primary key's index, but knows no
+constraint of its name (`DROP CONSTRAINT`, `ON CONFLICT ON CONSTRAINT` and `GROUP BY` with
+only the key fail), and `DROP TABLE` or `DROP COLUMN` leaves the indexes and the rest
+behind, without an error. New tables are right. `goopg check-partitions
+-D <data-directory> --convert` corrects the others before PostgreSQL opens the directory
+(`noted its primary key as a constraint for PostgreSQL`, `noted for PostgreSQL what belongs
+to it`). Whether a primary key was `DEFERRABLE` is not known any more: it is not. These
+queries show in PostgreSQL what is left (no row should come back):
+
+```sql
+SELECT indrelid::regclass FROM pg_index WHERE indrelid >= 16384 AND indisprimary AND NOT EXISTS
+(SELECT FROM pg_constraint WHERE conindid = indexrelid);
+SELECT oid::regclass FROM pg_class c WHERE oid >= 16384 AND relkind IN ('r', 'p', 'f') AND NOT EXISTS (SELECT FROM pg_depend
+WHERE classid = 'pg_class'::regclass AND objid = c.oid AND refclassid = 'pg_namespace'::regclass);
+```
+
+Functions, types, sequences and views have no such rows yet: drop these in goopg.
+
 **Tables that PostgreSQL does not find.** This affects directories in which the older
 goopg rolled back an `ALTER TABLE`, a `CREATE INDEX` or the like, and that PostgreSQL
 opened afterwards. The older version marked the old catalog rows as deleted at once,
@@ -456,3 +597,23 @@ ALTER TABLE w1 DROP COLUMN tmp;
 Do this before anything else is done with the directory in PostgreSQL: its VACUUM
 removes the marked rows, and the table can then only come from a backup. `pg_dump` from
 goopg and a restore in PostgreSQL avoids the problem altogether.
+
+## DDL waits for open transactions
+
+`DROP TABLE`, `CREATE INDEX`, `TRUNCATE` and the like now take PostgreSQL's locks outside
+a transaction block too, and wait until the transactions that use the table have ended.
+Older versions did not wait, and rows of an open writer could be lost, or missing in the
+new index. A statement that seems to hang waits for another session; this shows the
+locks of the tables that somebody waits for:
+
+```sql
+SELECT l.pid, l.relation::regclass, l.mode, l.granted, a.state, a.query
+FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.relation IN (SELECT relation FROM pg_locks WHERE NOT granted)
+ORDER BY l.relation, l.granted DESC;
+```
+
+`SET lock_timeout = '5s'` limits the wait. `DETACH PARTITION` and `DROP TABLE` of a
+partition also lock the partitioned table, so other sessions see them after the commit
+only. An index that an older version built while rows were being written can lack some:
+`REINDEX` it if in doubt.

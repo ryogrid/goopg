@@ -49,7 +49,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// instead of bypassing it. Hoisted: Get and Put below must use the
 	// identical key.
 	declared := boundParamTypes(params)
-	cacheFP := extendedPlanFingerprint(sess, declared)
+	cacheFP := s.extendedFingerprint(sess, declared)
 	var node optimizer.Node
 	var rels []optimizer.PlanRelation // of a cached plan
 	lockEpoch := executor.ExclusiveLockEpoch()
@@ -261,6 +261,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		}
 	}
 	defer sendQueued()
+	ectx.Catalog = s.sessionCatalog(sess)
 	s.wireExtensionRows(ectx, dbName) // per-database pg_extension (M0110-0003 gap #7c)
 	ectx.Tx = own.tx
 	// The connection's ProcArray slot. The simple path sets this from
@@ -375,7 +376,6 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			ectx.SetCmdCounter(bs.CmdCounter())
 			ectx.SetComboCIDStore(bs.ComboCIDStore())
 		}
-		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
 		ectx.PendingCreatedEnums = connTx.PendingCreatedEnums
 		// Transaction-scoped lock identity: a LOCK TABLE (or a maintenance

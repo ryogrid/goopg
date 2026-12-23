@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -88,7 +87,7 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 		if m == nil {
 			return unsupported("DROP OWNED is not supported for object %d of catalog %d", dep.Obj, dep.Class)
 		}
-		if m.table != nil && strings.HasPrefix(m.table.Schema, "pg_temp") {
+		if m.table != nil && m.table.Temp && m.table.TempOwner != sessionTempOwner(o.ctx) {
 			continue
 		}
 		root := d.memberDropObject(o, m, s.Behavior)
@@ -116,7 +115,7 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 		if droppedOIDs[t.OID] || len(t.Policies) == 0 {
 			continue
 		}
-		live, ok := o.lookupTableWithSearch(parser.ObjectName{Schema: t.Schema, Name: t.Name})
+		live, ok := o.lookupTableWithSearch(t.ExplicitName())
 		if !ok {
 			continue
 		}

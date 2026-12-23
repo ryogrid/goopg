@@ -6,6 +6,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
@@ -70,6 +71,38 @@ func (s *Server) storeTemplateObjects(src, dst uint32, dstName string, t *catalo
 		ctx.CurrentDatabase = dstName
 		return executor.StoreTemplateObjects(ctx, t)
 	})
+}
+
+// checkTemplateObjects refuses a template whose objects would not all be
+// copied, before anything of the new database exists.
+func (s *Server) checkTemplateObjects(name string) error {
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	oid, ok := im.ResolveDatabaseOid(name)
+	if !ok {
+		return nil
+	}
+	return s.runCopiedCatalogHeapTxn(oid, func(ctx *executor.Context) error {
+		if err := executor.CheckTemplateObjects(ctx); err != nil {
+			err := templateNotCopied(err)
+			err.(*databaseDDLError).hint = "Copy the database with pg_dump."
+			return err
+		}
+		return nil
+	})
+}
+
+// copyTemplateToast copies the out-of-line values of the table whose file is
+// src to the copy of the table.
+func (s *Server) copyTemplateToast(src, dst storage.RelFileNode) error {
+	from, to := executor.ToastRelFor(src), executor.ToastRelFor(dst)
+	if src.RelOid == dst.RelOid && from.RelOid != to.RelOid {
+		executor.RegisterToastRelOverride(dst, from.RelOid)
+		to.RelOid = from.RelOid
+	}
+	return s.copyTemplateRelationFile(from, to)
 }
 
 func templateNotCopied(err error) error {

@@ -2,275 +2,693 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
-// viewAutoUpdatableChain inspects a view's defining query and walks it down
-// to the ultimate real base relation an INSERT/UPDATE/DELETE against the
-// view can be rewritten onto, mirroring PostgreSQL's "simply updatable view"
-// rule (rewriteHandler.c's view_is_auto_updatable / rewrite_targetlist):
-// exactly one base relation in FROM, no joins/aggregation/set-ops/limiting,
-// and a target list in which every entry is a bare column reference to that
-// relation (root-0025 deferred item 1: a subset, reordering, and/or renaming
-// of the base relation's columns is fine — PostgreSQL's rule only requires
-// each view column to be a plain Var over the base relation, not that every
-// base column appear exactly once in order).
-//
-// When the FROM relation is itself such a simple updatable view, the walk
-// recurses into it (view-of-view chaining) — PostgreSQL updates through an
-// arbitrarily deep chain of simple views the same way it updates through
-// one.
-//
-// chain holds every view level from outermost (tbl itself) to innermost, in
-// that order — the same top-to-bottom order PostgreSQL's CASCADED/LOCAL
-// CHECK OPTION propagation walks (see viewChainQuals). colMaps is parallel
-// to chain: colMaps[k][i] is the ordinal, within the ultimate base
-// relation, that chain[k]'s own i-th output column maps onto — composed
-// through every intervening chain level so callers never need to translate
-// column ordinals themselves.
-//
-// This is a deliberately narrow subset of PostgreSQL's real rule (which also
-// auto-updates views whose target list mixes plain columns with arbitrary
-// expressions, so long as INSERT/UPDATE doesn't target the expression
-// columns). goopg has no INSTEAD OF trigger/rule mechanism and requires
-// every target-list entry to be a plain column reference; anything outside
-// that stays read-only — see docs/design/root-0025-updatable-views.md.
-//
-// ok is false for anything requiring that broader machinery; callers should
-// reject the DML with 55000 ("cannot insert/update/delete into/from view").
-func viewAutoUpdatableChain(tbl *catalog.Table, cat catalog.Catalog) (chain []*catalog.Table, base *catalog.Table, colMaps [][]int, ok bool) {
+// viewCmds are the commands a statement does to a view: one, or for a MERGE
+// those of its actions.
+type viewCmds uint8
+
+const (
+	viewCmdInsert viewCmds = 1 << iota
+	viewCmdUpdate
+	viewCmdDelete
+	viewCmdMerge
+)
+
+// viewActions is in the order in which MERGE reports a missing trigger.
+var viewActions = []struct {
+	cmd             viewCmds
+	event           string
+	verb, ing, trig string
+}{
+	{viewCmdInsert, "insert", "insert into", "inserting into", "INSERT"},
+	{viewCmdUpdate, "update", "update", "updating", "UPDATE"},
+	{viewCmdDelete, "delete", "delete from", "deleting from", "DELETE"},
+}
+
+// hasInsteadOf is view_has_instead_trigger: v has a trigger for each command.
+func hasInsteadOf(v *catalog.Table, cmds viewCmds) bool {
+	for _, a := range viewActions {
+		if cmds&a.cmd != 0 && !HasRowTrigger(v, catalog.TriggerInsteadOf, a.event) {
+			return false
+		}
+	}
+	return true
+}
+
+// viewTarget is a view that is the target of a statement (rewriteTargetView).
+// The statement goes through levels, the first of which is the view itself, to
+// base: a table, or a view whose INSTEAD OF triggers do the work.
+type viewTarget struct {
+	levels []viewLevel
+	base   *catalog.Table
+	cmds   viewCmds
+	cat    catalog.Catalog
+}
+
+type viewLevel struct {
+	view *catalog.Table
+	from parser.RangeVar
+	// Of each column of view: its expression, its position in the relation it
+	// is a column of, or -1, and in base; and why it has none.
+	exprs    []parser.Expr
+	next, at []int
+	why      []string
+}
+
+// resolveViewTarget walks from v to what a statement on v changes. The error is
+// that of a view that cannot be changed. Callers handle a materialized view.
+func resolveViewTarget(v *catalog.Table, cat catalog.Catalog, cmds viewCmds, pos int) (*viewTarget, error) {
+	t := &viewTarget{cmds: cmds, cat: cat}
+	for depth := 0; ; depth++ {
+		if v.View == nil || v.IsMatView || hasInsteadOf(v, cmds) {
+			t.base = v
+			break
+		}
+		cat = ViewCatalog(cat, v)
+		lvl, below, why := viewLevelOf(v, cat, cmds)
+		if why == "" && depth > 1000 {
+			why = "Views that do not select from a single table or view are not automatically updatable."
+		}
+		if why != "" {
+			return nil, viewNotUpdatableError(pos, v, cmds, why)
+		}
+		if cmds&viewCmdMerge != 0 {
+			for _, a := range viewActions {
+				if cmds&a.cmd != 0 && hasInsteadOf(v, a.cmd) {
+					return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf("cannot merge into view \"%s\"", v.Name),
+						Detail: "MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.",
+						Hint:   "To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."}
+				}
+			}
+		}
+		t.levels = append(t.levels, lvl)
+		v = below
+	}
+	for k := len(t.levels) - 1; k >= 0; k-- {
+		lvl := &t.levels[k]
+		lvl.at = append([]int(nil), lvl.next...)
+		if k+1 < len(t.levels) {
+			for i, n := range lvl.next {
+				if n >= 0 {
+					lvl.at[i] = t.levels[k+1].at[n]
+				}
+			}
+		}
+	}
+	return t, nil
+}
+
+// viewLevelOf is view_query_is_auto_updatable, with the columns of the view and
+// the relation it selects from.
+func viewLevelOf(tbl *catalog.Table, cat catalog.Catalog, cmds viewCmds) (lvl viewLevel, from *catalog.Table, why string) {
 	v := tbl.View
-	if v == nil {
-		return nil, nil, nil, false
+	refuse := func(why string) (viewLevel, *catalog.Table, string) { return viewLevel{}, nil, why }
+	const notSingle = "Views that do not select from a single table or view are not automatically updatable."
+	switch {
+	case v.SetOp != nil || v.SetOpOperand != nil:
+		return refuse("Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.")
+	case v.Distinct || len(v.DistinctOn) > 0:
+		return refuse("Views containing DISTINCT are not automatically updatable.")
+	case len(v.GroupBy) > 0 || v.GroupingSets != nil:
+		return refuse("Views containing GROUP BY are not automatically updatable.")
+	case v.Having != nil:
+		return refuse("Views containing HAVING are not automatically updatable.")
+	case v.With != nil:
+		return refuse("Views containing WITH are not automatically updatable.")
+	case v.Limit != nil || v.Offset != nil:
+		return refuse("Views containing LIMIT or OFFSET are not automatically updatable.")
 	}
-	if v.Distinct || len(v.DistinctOn) > 0 || len(v.GroupBy) > 0 || v.Having != nil ||
-		v.Limit != nil || v.Offset != nil || v.SetOp != nil || len(v.Locking) > 0 ||
-		len(v.ValuesRows) > 0 || v.With != nil || v.SetOpOperand != nil {
-		return nil, nil, nil, false
+	for _, t := range v.Targets {
+		if exprHasAggregate(t.Expr) || exprHasUserAggregate(t.Expr, cat) {
+			return refuse("Views that return aggregate functions are not automatically updatable.")
+		}
 	}
-	if len(v.From) != 1 || hasJoinClauses(v.FromExprs) {
-		return nil, nil, nil, false
+	for _, t := range v.Targets {
+		if parserExprHasWindowFunc(t.Expr) {
+			return refuse("Views that return window functions are not automatically updatable.")
+		}
+	}
+	for _, t := range v.Targets {
+		if analyzer.ExprHasSRF(t.Expr, cat) {
+			return refuse("Views that return set-returning functions are not automatically updatable.")
+		}
+	}
+	if len(v.ValuesRows) > 0 || len(v.From) != 1 || hasJoinClauses(v.FromExprs) {
+		return refuse(notSingle)
 	}
 	rv := v.From[0]
 	if rv.Subquery != nil || rv.TableFunc != nil {
-		return nil, nil, nil, false
+		return refuse(notSingle)
 	}
-	// CreateView marks EVERY view — including a plain, chainable one — as
-	// catalog.Table.Virtual (it has no physical heap storage of its own), so
-	// only a virtual relation that is ALSO not a view (a system catalog like
-	// pg_class) is disqualified here; a plain view is instead routed into the
-	// recursive chain-walk below via its own b.View != nil check.
+	// CreateView marks every view Virtual; a virtual relation that is not a view
+	// is a system catalog that is computed.
 	b, found := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name})
-	if !found || (b.Virtual && b.View == nil) || b.IsMatView {
-		return nil, nil, nil, false
+	if !found || b.Virtual && b.View == nil || b.IsMatView || b.IsSequence {
+		return refuse(notSingle)
 	}
-	ownMap, mapOK := viewColumnMap(v.Targets, rv, b, tbl)
-	if !mapOK {
-		return nil, nil, nil, false
+	if rv.TableSample != nil {
+		return refuse("Views containing TABLESAMPLE are not automatically updatable.")
 	}
-	if b.View != nil {
-		innerChain, innerBase, innerColMaps, innerOK := viewAutoUpdatableChain(b, cat)
-		if !innerOK {
-			return nil, nil, nil, false
+	lvl = viewLevel{view: tbl, from: rv}
+	if !lvl.columns(b) {
+		return refuse(notSingle)
+	}
+	if cmds&(viewCmdInsert|viewCmdUpdate) != 0 {
+		updatable := false
+		for _, n := range lvl.next {
+			updatable = updatable || n >= 0
 		}
-		composed := make([]int, len(ownMap))
-		for i, bOrd := range ownMap {
-			composed[i] = innerColMaps[0][bOrd]
+		if !updatable {
+			return refuse("Views that have no updatable columns are not automatically updatable.")
 		}
-		return append([]*catalog.Table{tbl}, innerChain...), innerBase,
-			append([][]int{composed}, innerColMaps...), true
 	}
-	return []*catalog.Table{tbl}, b, [][]int{ownMap}, true
+	return lvl, b, ""
 }
 
-// viewColumnMap reports whether targets is a target list in which every
-// entry is a bare column reference to a column of b (either `SELECT *` or
-// an explicit list of plain column references — no expressions), and if so
-// returns the per-entry mapping from target-list ordinal to b's column
-// ordinal. view is the view's own catalog.Table; its frozen Columns (fixed
-// at CREATE VIEW time) drive the bare-* arm — see below. Unlike PostgreSQL's
-// full per-column attribute map, goopg requires EVERY entry to be a plain
-// column reference (mixed expression/plain-column views stay entirely
-// read-only) — but within that restriction, a subset of
-// b's columns, a reordering, and/or a rename (via column alias or an
-// explicit `CREATE VIEW v (a, b)` column list — both are already folded
-// into the view's own catalog.Table.Columns names by CreateView, so this
-// function only needs to match against the SOURCE column referenced, not
-// whatever the view calls it) are all fine — root-0025 deferred item 1.
-func viewColumnMap(targets []parser.ResTarget, rv parser.RangeVar, b *catalog.Table, view *catalog.Table) ([]int, bool) {
-	if len(targets) == 1 {
-		if star, isStar := targets[0].Expr.(*parser.StarExpr); isStar && star.Table == "" && star.Schema == "" && targets[0].Alias == "" {
-			// Bare `SELECT *`: a star maps POSITIONALLY by definition — the
-			// view's i-th frozen output column is the FROM relation's i-th
-			// column, whatever the view calls it (an explicit `CREATE VIEW v
-			// (a, b)` column list renames the output, never reorders or
-			// subsets the frozen expansion; and CREATE OR REPLACE VIEW may
-			// only APPEND columns at the end, never reorder or rename the
-			// existing prefix — so the frozen prefix's positional identity is
-			// stable). goopg stores the star UNEXPANDED
-			// (v.View.Targets = [StarExpr]), so the map is an identity over
-			// the view's FROZEN column count (view.Columns) — NOT over
-			// len(b.Columns), which CREATE OR REPLACE VIEW can have grown past
-			// the frozen count, leaving colMap longer than viewColumnNames(tbl)
-			// and indexing out of range in viewProxyTable (M0134-0002 slice 1,
-			// bug #17811).
-			m := make([]int, len(view.Columns))
-			for i := range m {
-				m[i] = i
+// columns finds out what the columns of the view are in b, the relation the view
+// selects from (view_col_is_auto_updatable). The names of the view's columns do
+// not matter here: they can be given apart from the query, or changed.
+func (lvl *viewLevel) columns(b *catalog.Table) bool {
+	targets, width := lvl.view.View.Targets, len(lvl.view.Columns)
+	stars := 0
+	for _, t := range targets {
+		if _, ok := t.Expr.(*parser.StarExpr); ok {
+			stars++
+		}
+	}
+	add := func(e parser.Expr, next int, why string) {
+		lvl.exprs, lvl.next, lvl.why = append(lvl.exprs, e), append(lvl.next, next), append(lvl.why, why)
+	}
+	for _, t := range targets {
+		switch e := t.Expr.(type) {
+		case *parser.StarExpr:
+			// The stored query keeps the star as written. It stands for the
+			// columns that b had then, which are the first ones it has now
+			// (M0134-0002 slice 1, bug #17811).
+			n := -1
+			if stars == 1 {
+				n = width - (len(targets) - 1)
 			}
-			return m, true
+			for i, c := range b.Columns {
+				if c.Dropped {
+					continue
+				}
+				if n == 0 {
+					break
+				}
+				n--
+				add(parser.NewColumnRef(e.Pos(), []string{c.Name}), i, "")
+			}
+		case *parser.ColumnRef:
+			next, why := -1, "View columns that are not columns of their base relation are not updatable."
+			if cr := e; cr.Table == "" || strings.EqualFold(cr.Table, lvl.from.Name) && lvl.from.Alias == "" || strings.EqualFold(cr.Table, lvl.from.Alias) {
+				for i, c := range b.Columns {
+					if !c.Dropped && strings.EqualFold(c.Name, cr.Column) {
+						next, why = i, ""
+						break
+					}
+				}
+				if next < 0 && isSystemColumn(cr.Column) {
+					why = "View columns that refer to system columns are not updatable."
+				} else if next < 0 && cr.Table == "" && strings.EqualFold(cr.Column, fromAlias(lvl.from)) {
+					why = "View columns that return whole-row references are not updatable."
+				}
+			}
+			add(e, next, why)
+		default:
+			add(e, -1, "View columns that are not columns of their base relation are not updatable.")
 		}
 	}
-	m := make([]int, len(targets))
-	for i, t := range targets {
-		cr, isCol := t.Expr.(*parser.ColumnRef)
-		if !isCol {
-			return nil, false
-		}
-		if cr.Table != "" && !strings.EqualFold(cr.Table, rv.Name) && !strings.EqualFold(cr.Table, rv.Alias) {
-			return nil, false
-		}
-		j := -1
-		for k := range b.Columns {
-			if strings.EqualFold(b.Columns[k].Name, cr.Column) {
-				j = k
-				break
+	return len(lvl.next) == width
+}
+
+// fromAlias is the name of a FROM item in its query.
+func fromAlias(rv parser.RangeVar) string {
+	if rv.Alias != "" {
+		return rv.Alias
+	}
+	return rv.Name
+}
+
+// checkAssigned verifies that the columns a statement assigns can be, and that
+// each of the lists, one for each action, assigns a column of base only once.
+func (t *viewTarget) checkAssigned(lists ...[]string) error {
+	ords := make([][]int, len(lists))
+	for k, lvl := range t.levels {
+		modified := make([]bool, len(lvl.view.Columns))
+		for l, names := range lists {
+			if k == 0 {
+				for _, name := range names {
+					for i, c := range lvl.view.Columns {
+						if strings.EqualFold(c.Name, name) {
+							ords[l] = append(ords[l], i)
+						}
+					}
+				}
+			}
+			for _, i := range ords[l] {
+				modified[i] = true
 			}
 		}
-		if j == -1 {
-			return nil, false
+		if t.cmds&viewCmdInsert != 0 {
+			for i := range lvl.view.Columns {
+				modified[i] = modified[i] || ColumnDefault(t.cat, lvl.view, i) != nil
+			}
 		}
-		m[i] = j
+		for i, m := range modified {
+			if m && lvl.next[i] < 0 {
+				verb := "merge into"
+				switch t.cmds {
+				case viewCmdInsert:
+					verb = "insert into"
+				case viewCmdUpdate:
+					verb = "update"
+				}
+				return &PlanError{Code: "0A000", Detail: lvl.why[i],
+					Message: fmt.Sprintf("cannot %s column \"%s\" of view \"%s\"", verb, lvl.view.Columns[i].Name, lvl.view.Name)}
+			}
+		}
+		for l := range ords {
+			seen := map[int]int{}
+			for j, i := range ords[l] {
+				n := lvl.next[i]
+				if by, ok := seen[n]; ok {
+					name := t.below(k).Columns[n].Name
+					if by == i {
+						name = lvl.view.Columns[i].Name
+					}
+					return &PlanError{Code: "42601", Message: fmt.Sprintf("multiple assignments to same column \"%s\"", name)}
+				}
+				seen[n] = i
+				ords[l][j] = n
+			}
+		}
 	}
-	return m, true
+	return nil
 }
 
-// viewColumnNames returns tbl's own output column names, in ordinal order —
-// the names a DML statement (or an outer chain level's WHERE clause) that
-// references tbl uses, regardless of whether they came from the defining
-// query's per-target aliases or an explicit `CREATE VIEW v (a, b, ...)`
-// column list (CreateView already folds either source into tbl.Columns).
-func viewColumnNames(tbl *catalog.Table) []string {
-	names := make([]string, len(tbl.Columns))
-	for i, c := range tbl.Columns {
-		names[i] = c.Name
+// below is the relation that level k selects from.
+func (t *viewTarget) below(k int) *catalog.Table {
+	if k+1 < len(t.levels) {
+		return t.levels[k+1].view
 	}
-	return names
+	return t.base
 }
 
-// viewProxyTable builds a synthetic table with the exact same physical
-// column count, order, and ordinals as base — so a row scanned from base is
-// still indexed identically — but with the column at base ordinal colMap[i]
-// renamed to names[i] for every i. A base column not covered by colMap (the
-// view selects a strict subset of base's columns) is left with an empty
-// Name, which can never match a real ColumnRef (the parser never produces
-// one with an empty column name), so it is unresolvable through the view —
-// matching PostgreSQL, which only exposes a view's own target-list columns.
+// viewColumn is a column of a view that has no name of its own in the view's
+// base table: an expression, or a column that the view shows twice.
+type viewColumn struct {
+	name string
+	view *catalog.Table
+	expr parser.Expr
+	from *rangeBinding // what expr reads
+}
+
+// binding is how the columns of level k are found in a row of base; k is
+// len(levels) for base itself. The names of prefer win if a column of base has
+// several.
 //
-// This lets a DML statement (or a chain level's own WHERE clause) written
-// against a view that subsets/reorders/renames its base relation's columns
-// resolve directly onto base's physical row layout via the normal
-// name-based resolveContext machinery, with no separate rewrite pass.
-//
-// rowType is the view's row type, which a whole-row reference has.
-func viewProxyTable(base *catalog.Table, rowType uint32, names []string, colMap []int) *catalog.Table {
-	proxy := *base
-	proxy.RowTypeOID = rowType
-	proxy.Columns = append([]catalog.Column(nil), base.Columns...)
+// The binding's table is base with the names that its columns have in the view,
+// so that a statement written with the view's names resolves to rows of base. A
+// column that the view does not show has no name.
+func (t *viewTarget) binding(k int, prefer []string) rangeBinding {
+	if k == len(t.levels) {
+		return rangeBinding{table: t.base, sourceIdx: 1, view: t.base.View != nil}
+	}
+	lvl := t.levels[k]
+	proxy := *t.base
+	proxy.RowTypeOID = lvl.view.RowTypeOID
+	proxy.Columns = append([]catalog.Column(nil), t.base.Columns...)
 	for i := range proxy.Columns {
 		proxy.Columns[i].Name = ""
 	}
-	for viewOrd, baseOrd := range colMap {
-		proxy.Columns[baseOrd].Name = names[viewOrd]
+	b := rangeBinding{table: &proxy, base: t.base, sourceIdx: 1, view: true, star: make([]int, len(lvl.at))}
+	name := func(i int) bool {
+		at := lvl.at[i]
+		if at < 0 || proxy.Columns[at].Name != "" {
+			return false
+		}
+		proxy.Columns[at].Name, b.star[i] = lvl.view.Columns[i].Name, at
+		return true
 	}
-	return &proxy
+	named := make([]bool, len(lvl.at))
+	for _, p := range prefer {
+		for i, c := range lvl.view.Columns {
+			if strings.EqualFold(c.Name, p) {
+				named[i] = named[i] || name(i)
+			}
+		}
+	}
+	var from *rangeBinding
+	for i, c := range lvl.view.Columns {
+		if named[i] || name(i) {
+			continue
+		}
+		if from == nil {
+			from = new(rangeBinding)
+			*from = t.binding(k+1, nil)
+			from.alias = fromAlias(lvl.from)
+		}
+		b.viewCols = append(b.viewCols, viewColumn{name: c.Name, view: lvl.view, expr: lvl.exprs[i], from: from})
+		b.star[i] = -len(b.viewCols)
+	}
+	return b
 }
 
-// viewChainQuals resolves every level of a view chain's own WHERE clause
-// (outermost tbl first, as returned by viewAutoUpdatableChain) against the
-// ultimate base relation and combines them per PostgreSQL's rules:
-//
-//   - all is the AND of every level's qual, unconditionally: a chained view
-//     only ever exposes the rows visible through every level's own SELECT,
-//     independent of CHECK OPTION — this is the row-visibility restriction
-//     UPDATE/DELETE must apply so they can't touch a row the view itself (at
-//     any level) would filter out.
-//   - checked is the AND of only the quals PostgreSQL's CASCADED/LOCAL CHECK
-//     OPTION propagation actually enforces (rewriteHandler.c ~3791-3843): a
-//     CASCADED check option (the default for an unqualified WITH CHECK
-//     OPTION) forces every inner level to be checked too, regardless of that
-//     inner level's own CheckOption setting; a LOCAL check option checks
-//     only levels that themselves specify CHECK OPTION. checked is nil when
-//     no level in the chain triggers a check.
-func viewChainQuals(pos int, chain []*catalog.Table, colMaps [][]int, base *catalog.Table, cat catalog.Catalog, ps PlannerSettings) (all, checked Expr, err error) {
-	forceCascade := false
-	for i, lvl := range chain {
-		var innerNames []string
-		var innerColMap []int
-		if i+1 < len(chain) {
-			innerNames = viewColumnNames(chain[i+1])
-			innerColMap = colMaps[i+1]
+// viewColumnAt resolves the column that star has i < 0 for, in a query level
+// below that of the binding.
+func (b *rangeBinding) viewColumnAt(i int, ctx *resolveContext, level int) (Expr, error) {
+	c := b.viewCols[-1-i]
+	from := *c.from
+	from.offset, from.sourceIdx, from.ctidColIdx = b.offset, b.sourceIdx, b.ctidColIdx
+	sub := newResolveContext([]rangeBinding{from}, nil, ctx.settings)
+	sub.cat, sub.rtScope = ViewCatalog(ctx.cat, c.view), rtableScopeFrom(ctx)
+	for ; level > 0; level-- {
+		sub = &resolveContext{parent: sub, cat: sub.cat, rtScope: sub.rtScope, settings: ctx.settings}
+	}
+	e, err := resolveExpr(c.expr, sub)
+	if err == nil && b.mergeRowKind > 0 {
+		e = &ReturningExpr{pos: e.Pos(), IsOld: b.mergeRowKind == 1, Arg: e}
+	}
+	return e, err
+}
+
+// columnName is the name of the i-th column in plans.
+func (b *rangeBinding) columnName(i int) string {
+	if b.base != nil {
+		return b.base.Columns[i].Name
+	}
+	return b.table.Columns[i].Name
+}
+
+// viewColumnNamed is viewColumnAt for a name; nil if there is none.
+func (b *rangeBinding) viewColumnNamed(name string, ctx *resolveContext, level int) (Expr, error) {
+	for i, c := range b.viewCols {
+		if strings.EqualFold(c.name, name) {
+			return b.viewColumnAt(-1-i, ctx, level)
 		}
-		q, qerr := viewQualOnBase(lvl, innerNames, innerColMap, base, cat, ps)
-		if qerr != nil {
-			return nil, nil, qerr
+	}
+	return nil, nil
+}
+
+// quals resolves the WHERE clauses of the levels:
+//
+//   - all is what a row of base has to meet to be seen through all of them.
+//   - checked is what WITH CHECK OPTION enforces for a new row (rewriteHandler.c,
+//     rewriteTargetView): CASCADED applies to all levels below, LOCAL to its own.
+//     It is nil if no level asks for a check. The lowest level comes first, and
+//     names has the view of each operand.
+func (t *viewTarget) quals(pos int, ps PlannerSettings) (all, checked Expr, names []string, err error) {
+	cascaded := false
+	cat := t.cat
+	for k, lvl := range t.levels {
+		cat = ViewCatalog(cat, lvl.view)
+		var q Expr
+		if lvl.view.View.Where != nil {
+			b := t.binding(k+1, nil)
+			b.alias = fromAlias(lvl.from)
+			ctx := newResolveContext([]rangeBinding{b}, tableSchemaWithSource(b.table, 1), ps)
+			ctx.cat = cat
+			if q, err = resolveExpr(lvl.view.View.Where, ctx); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 		all = andExpr(pos, all, q)
-		if lvl.CheckOption != "" || forceCascade {
-			checked = andExpr(pos, checked, q)
+		if q != nil && (lvl.view.CheckOption != "" || cascaded) {
+			checked, names = andExpr(pos, q, checked), append([]string{lvl.view.Name}, names...)
 		}
-		if lvl.CheckOption == "cascaded" || forceCascade {
-			forceCascade = true
-		}
+		cascaded = cascaded || lvl.view.CheckOption == "cascaded"
 	}
-	return all, checked, nil
+	return all, checked, names, nil
 }
 
-// viewQualOnBase resolves a view's own WHERE clause — written using the
-// column names of its immediate FROM relation, and the alias the view's
-// defining query itself bound (not whatever alias the outer DML statement
-// used) — against the ultimate base relation. When the immediate FROM
-// relation is itself a view further down the chain (innerNames/innerColMap
-// non-nil), a viewProxyTable translates that level's exposed column names
-// onto base's physical layout first; when the immediate FROM is base
-// itself, its names already are base's own names and no translation is
-// needed. Returns nil when the view has no WHERE clause.
-// EX3-03 cut 1: the view's stored WHERE can hide a scalar subquery over a
-// join, so it resolves under the enclosing DML statement's settings.
-func viewQualOnBase(tbl *catalog.Table, innerNames []string, innerColMap []int, base *catalog.Table, cat catalog.Catalog, ps PlannerSettings) (Expr, error) {
-	if tbl.View.Where == nil {
-		return nil, nil
+// defaults are the DEFAULTs that the views have for columns of base when a row
+// is inserted: that of the first level that has one.
+func (t *viewTarget) defaults() map[int]parser.Expr {
+	out := map[int]parser.Expr{}
+	for _, lvl := range t.levels {
+		for i := range lvl.view.Columns {
+			at := lvl.at[i]
+			if at < 0 || out[at] != nil {
+				continue
+			}
+			if d := ColumnDefault(t.cat, lvl.view, i); d != nil {
+				out[at] = d
+			}
+		}
 	}
-	rv := tbl.View.From[0]
-	alias := rv.Alias
-	if alias == "" {
-		alias = rv.Name
-	}
-	resolveTbl := base
-	if innerNames != nil {
-		resolveTbl = viewProxyTable(base, 0, innerNames, innerColMap)
-	}
-	ctx := singleBindingContext(resolveTbl, alias, ps)
-	ctx.cat = cat
-	return resolveExpr(tbl.View.Where, ctx)
+	return out
 }
 
-// viewResolveAlias picks the alias a DML statement's resolveContext binding
-// should use when substituting resolveTbl (viewProxyTable) in place of a
-// view target: the statement's own explicit alias when given, otherwise the
-// view's own name. resolveTbl's Name field is always the physical base
-// relation's name (ordinal-based lookups elsewhere — e.g. partition
-// routing — key off it), never the view's, so without this an unaliased
-// qualified reference to the view itself (`UPDATE v SET ... WHERE v.col =
-// ...`) would fail to resolve against the substituted binding.
-func viewResolveAlias(explicit, viewName string) string {
-	if explicit != "" {
-		return explicit
+func (t *viewTarget) chain() []*catalog.Table {
+	var out []*catalog.Table
+	for _, lvl := range t.levels {
+		out = append(out, lvl.view)
 	}
-	return viewName
+	return out
+}
+
+// dmlTarget is the target of a statement, after it has gone through views.
+type dmlTarget struct {
+	tbl *catalog.Table // what is changed
+	// If the statement names a view:
+	chain       []*catalog.Table // the views it goes through
+	view        *viewTarget
+	proxy       *catalog.Table // see viewTarget.binding
+	star        []int
+	cols        []viewColumn
+	qual, check Expr
+	checkNames  []string
+	// The name of the target in the statement.
+	alias string
+	only  bool // ONLY, for a view that in its definition
+}
+
+// planDMLTarget finds the table that a statement on tbl changes. lists are the
+// columns it assigns, one list for each action.
+func planDMLTarget(tbl *catalog.Table, rv parser.RangeVar, cat catalog.Catalog, cmds viewCmds, ps PlannerSettings, pos int, lists ...[]string) (dmlTarget, error) {
+	d := dmlTarget{tbl: tbl, alias: rv.Alias, only: rv.Only}
+	if tbl.IsMatView {
+		return d, &PlanError{Pos: pos, Code: "42809", Message: fmt.Sprintf("cannot change materialized view \"%s\"", tbl.Name)}
+	}
+	if tbl.View == nil {
+		return d, nil
+	}
+	if d.alias == "" {
+		// The table's name is that of base.
+		d.alias = tbl.Name
+	}
+	t, err := resolveViewTarget(tbl, cat, cmds, pos)
+	if err != nil {
+		return d, err
+	}
+	d.view, d.tbl = t, t.base
+	if len(t.levels) == 0 {
+		d.only = false
+		return d, nil
+	}
+	d.only = t.levels[len(t.levels)-1].from.Only
+	if err := t.checkAssigned(lists...); err != nil {
+		return d, err
+	}
+	d.chain = t.chain()
+	if d.qual, d.check, d.checkNames, err = t.quals(pos, ps); err != nil {
+		return d, err
+	}
+	var prefer []string
+	for _, l := range lists {
+		prefer = append(prefer, l...)
+	}
+	b := t.binding(0, prefer)
+	d.proxy, d.star, d.cols = b.table, b.star, b.viewCols
+	return d, nil
+}
+
+// scope is the table whose names the statement uses.
+func (d *dmlTarget) scope() *catalog.Table {
+	if d.proxy != nil {
+		return d.proxy
+	}
+	return d.tbl
+}
+
+// bind completes the binding of the target.
+func (d *dmlTarget) bind(b *rangeBinding) {
+	b.star, b.viewCols, b.view = d.star, d.cols, d.view != nil
+	if d.proxy != nil {
+		b.base = d.tbl
+	}
+}
+
+func (d *dmlTarget) binding() rangeBinding {
+	b := rangeBinding{table: d.scope(), alias: d.alias, sourceIdx: 1}
+	d.bind(&b)
+	return b
+}
+
+// rows plans the scan of a target that is a view with INSTEAD OF triggers. where
+// is a condition in the statement's names, for a target without other views.
+func (d *dmlTarget) rows(pos int, where parser.Expr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
+	name := d.tbl.ExplicitName()
+	alias := d.tbl.Name
+	if len(d.chain) == 0 {
+		alias = d.alias
+	}
+	s := parser.NewSelectStmt(pos)
+	rv := parser.NewRangeVar(pos, name.Schema, name.Name, alias)
+	s.From = []parser.RangeVar{rv}
+	s.FromExprs = []parser.FromExpr{{Base: rv}}
+	s.Targets = []parser.ResTarget{{Expr: parser.NewStarExpr(pos, "", "")}}
+	s.Where = where
+	return planSelectWithSettings(s, cat, ps, scope)
+}
+
+// condRows is rows for the rows that meet the statement's condition and those of
+// the views in between.
+func (d *dmlTarget) condRows(pos int, where parser.Expr, ctx *resolveContext, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
+	if len(d.chain) == 0 {
+		return d.rows(pos, where, cat, ps, scope)
+	}
+	node, err := d.rows(pos, nil, cat, ps, scope)
+	if err != nil {
+		return nil, err
+	}
+	pred := d.qual
+	if where != nil {
+		w, err := resolveExpr(where, ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := requireBoolean(w, "WHERE"); err != nil {
+			return nil, err
+		}
+		pred = andExpr(pos, pred, w)
+	}
+	if pred != nil {
+		node = &Filter{pos: pos, Child: node, Predicate: pred}
+	}
+	return node, nil
+}
+
+// firstColumns are the names of the first n columns of tbl, which an INSERT
+// without a column list assigns.
+func firstColumns(tbl *catalog.Table, n int) []string {
+	var out []string
+	for i := range tbl.Columns {
+		if len(out) == n {
+			break
+		}
+		if !tbl.Columns[i].Dropped {
+			out = append(out, tbl.Columns[i].Name)
+		}
+	}
+	return out
+}
+
+// assignedColumns are the columns of a SET list, one with subscripts only once.
+func assignedColumns(set []parser.UpdateAssign) []string {
+	var out []string
+	parts := map[string]bool{}
+	for _, a := range set {
+		switch {
+		case len(a.Columns) > 0:
+			out = append(out, a.Columns...)
+		case a.Subscript == nil:
+			out = append(out, a.Column)
+		case !parts[a.Column]:
+			parts[a.Column] = true
+			out = append(out, a.Column)
+		}
+	}
+	return out
+}
+
+// rewriteViewInsertDefaults replaces the DEFAULTs in the rows of an INSERT into
+// a view with that of the first level that has one, as if they were left out.
+// It leaves a view with INSTEAD OF triggers to the caller: it is like a table.
+func rewriteViewInsertDefaults(s *parser.InsertStmt, v *catalog.Table, cat catalog.Catalog) (done bool, err error) {
+	t, err := resolveViewTarget(v, cat, viewCmdInsert, s.Pos())
+	if err == nil && len(t.levels) == 0 {
+		return false, nil
+	}
+	var defaults map[int]parser.Expr
+	if err == nil {
+		defaults = t.defaults()
+	}
+	if s.DefaultValues {
+		s.Rows, s.DefaultValues = [][]parser.Expr{{}}, false
+	}
+	at := make([]int, 0, len(v.Columns))
+	column := func(i int) {
+		if t == nil {
+			at = append(at, -1)
+		} else {
+			at = append(at, t.levels[0].at[i])
+		}
+	}
+	if len(s.Columns) == 0 {
+		for i := range v.Columns {
+			column(i)
+		}
+	}
+	for _, name := range s.Columns {
+		c, ok := cat.LookupColumn(v, name)
+		if !ok {
+			t = nil // planInsert reports it
+			at = append(at, -1)
+			continue
+		}
+		column(c.Ordinal)
+	}
+	for ri, r := range s.Rows {
+		copied := false
+		for i, e := range r {
+			_, marker := e.(*parser.DefaultMarker)
+			known := t != nil && i < len(at) && at[i] >= 0
+			if known && !marker {
+				own, err := insertsDefault(&t.base.Columns[at[i]], s.Overriding)
+				if err != nil {
+					return true, err
+				}
+				marker = own
+			}
+			if !marker {
+				continue
+			}
+			if !copied {
+				r, copied = slices.Clone(r), true
+				s.Rows[ri] = r
+			}
+			r[i] = &parser.NullConst{}
+			if known {
+				def, err := viewDefault(defaults, t.base, at[i], s.Overriding)
+				if err != nil {
+					return true, err
+				}
+				if r[i] = def; def == nil {
+					r[i] = defaultMarkerReplacement(cat, t.base, at[i])
+				}
+			}
+		}
+	}
+	return true, nil
+}
+
+// withQual is node with one more condition, in the Filter that node may be.
+func withQual(node Node, qual Expr) Node {
+	if f, ok := node.(*Filter); ok {
+		c := *f
+		c.Predicate = andExpr(f.pos, qual, f.Predicate)
+		return &c
+	}
+	return &Filter{pos: node.Pos(), Child: node, Predicate: qual}
 }
 
 // andExpr combines two possibly-nil boolean Exprs with AND, returning
@@ -285,34 +703,17 @@ func andExpr(pos int, left, right Expr) Expr {
 	return &BinaryOp{pos: pos, Op: parser.OpAnd, Left: left, Right: right}
 }
 
-// viewCmd enumerates the three DML commands that can target a view, so
-// viewNotUpdatableError can render PostgreSQL's per-command wording.
-type viewCmd int
-
-const (
-	viewCmdInsert viewCmd = iota
-	viewCmdUpdate
-	viewCmdDelete
-)
-
-// viewNotUpdatableError mirrors PostgreSQL's error_view_not_updatable
-// (rewriteHandler.c): ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE (55000),
-// with a command-specific message/hint.
-func viewNotUpdatableError(pos int, viewName string, cmd viewCmd) *PlanError {
-	var verb, ing, trig string
-	switch cmd {
-	case viewCmdInsert:
-		verb, ing, trig = "insert into", "inserting into", "INSERT"
-	case viewCmdUpdate:
-		verb, ing, trig = "update", "updating", "UPDATE"
-	case viewCmdDelete:
-		verb, ing, trig = "delete from", "deleting from", "DELETE"
+// viewNotUpdatableError is error_view_not_updatable.
+func viewNotUpdatableError(pos int, v *catalog.Table, cmds viewCmds, detail string) *PlanError {
+	for _, a := range viewActions {
+		if cmds&a.cmd == 0 || hasInsteadOf(v, a.cmd) {
+			continue
+		}
+		hint := fmt.Sprintf("To enable %s the view, provide an INSTEAD OF %s trigger or an unconditional ON %s DO INSTEAD rule.", a.ing, a.trig, a.trig)
+		if cmds&viewCmdMerge != 0 {
+			hint = fmt.Sprintf("To enable %s the view using MERGE, provide an INSTEAD OF %s trigger.", a.ing, a.trig)
+		}
+		return &PlanError{Pos: pos, Code: "55000", Message: fmt.Sprintf("cannot %s view \"%s\"", a.verb, v.Name), Detail: detail, Hint: hint}
 	}
-	return &PlanError{
-		Pos:     pos,
-		Code:    "55000",
-		Message: fmt.Sprintf("cannot %s view %q", verb, viewName),
-		Hint: fmt.Sprintf("To enable %s the view, provide an INSTEAD OF %s trigger or an unconditional ON %s DO INSTEAD rule.",
-			ing, trig, trig),
-	}
+	return &PlanError{Pos: pos, Code: "XX000", Message: fmt.Sprintf("view \"%s\" is not updatable", v.Name)}
 }

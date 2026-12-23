@@ -123,7 +123,7 @@ func sequenceRelOIDForName(cat catalog.Catalog, name string, dbOid uint32) uint3
 	if i := lastDotIndex(name); i >= 0 {
 		schema, bare = name[:i], name[i+1:]
 	}
-	if tbl, ok := im.LookupTable(parser.ObjectName{Schema: schema, Name: bare}, dbOid); ok && tbl != nil && tbl.IsSequence {
+	if tbl, ok := im.LookupTable(catalog.ExplicitName(schema, bare), dbOid); ok && tbl != nil && tbl.IsSequence {
 		return tbl.OID
 	}
 	return 0
@@ -249,7 +249,7 @@ func dropSequenceRelation(ctx *Context, name parser.ObjectName, dbOid uint32) {
 		}
 		deleteSequenceOwnedByDependRow(ctx, tbl.OID, ctx.Tx.XID)
 	}
-	_ = ctx.Catalog.DropTable(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, dbOid)
+	_ = ctx.Catalog.DropTable(tbl.ExplicitName(), dbOid)
 }
 
 // SeedSequenceHeapTID is the startup reload hook (initdb): records the live

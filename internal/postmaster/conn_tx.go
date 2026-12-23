@@ -97,9 +97,6 @@ type connTxState struct {
 	// packet). Assigned once at connection start; used to scope per-database
 	// catalogs such as pg_extension. M0110-0003 (AC-002 gap #7c).
 	DBName string
-	// TempTableShadows maps table name → original permanent *catalog.Table.
-	// Populated when CREATE TEMP TABLE shadows a permanent table. M0097-0003.
-	TempTableShadows map[string]*catalog.Table
 	// OnCommitActions carries the session's ON COMMIT {DELETE ROWS|DROP}
 	// registrations across messages. Autocommit CREATE TEMP TABLE ... ON
 	// COMMIT ... runs in a message-scoped throwaway session (dispatch.go

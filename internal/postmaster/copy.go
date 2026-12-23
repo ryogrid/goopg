@@ -304,6 +304,7 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 	if s.cfg.IsStandby != nil {
 		ectx.IsStandby = s.cfg.IsStandby()
 	}
+	ectx.Catalog = s.sessionCatalog(sess)
 	// The free space map and visibility map, as dispatch wires them for
 	// every other statement (M0146-0216). Without the FSM, COPY's
 	// RelationGetBufferForTuple could neither record a page it left nor find

@@ -574,6 +574,9 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	if err != nil {
 		return err
 	}
+	if n := len(s.Rows[0]); len(s.Columns) == 0 && n < len(targetCols) {
+		targetCols = targetCols[:n]
+	}
 	for _, row := range s.Rows {
 		if len(row) != len(targetCols) {
 			return analyzeError(s.Pos(), "42601", fmt.Sprintf("INSERT row has %d values, target expects %d", len(row), len(targetCols)))
@@ -780,7 +783,9 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 	if err := ctx.addFromList(s.From); err != nil {
 		return err
 	}
-
+	if err := checkCurrentOf(s.CurrentOf, tbl); err != nil {
+		return err
+	}
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
 	}
@@ -834,7 +839,9 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 	if err := ctx.addFromList(s.Using); err != nil {
 		return err
 	}
-
+	if err := checkCurrentOf(s.CurrentOf, tbl); err != nil {
+		return err
+	}
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
 	}
@@ -853,6 +860,14 @@ func analyzeDelete(s *parser.DeleteStmt, cat catalog.Catalog) error {
 		}
 	}
 	return analyzeTargets(s.Returning, ctx)
+}
+
+// checkCurrentOf is rewriteTargetView's rule for WHERE CURRENT OF.
+func checkCurrentOf(cursor string, tbl *catalog.Table) error {
+	if cursor != "" && tbl.View != nil && !tbl.IsMatView {
+		return analyzeError(0, "0A000", "WHERE CURRENT OF on a view is not implemented")
+	}
+	return nil
 }
 
 // ReturningNames are the names of the old and of the new row in a RETURNING list

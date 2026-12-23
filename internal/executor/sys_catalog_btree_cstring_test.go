@@ -56,7 +56,7 @@ func TestWrapCstringCmpOrdersPGKeys(t *testing.T) {
 	piv := append([]byte(nil), b[:sysIndexTupleHoff+20]...) // name + NUL only
 	piv[4], piv[5] = 1, 0                                   // natts = 1
 	piv[7] |= 0x20                                          // INDEX_ALT_TID_MASK
-	if c := pc(b[sysIndexTupleHoff:], piv); c <= 0 {
+	if c := pc(b, piv); c <= 0 {
 		t.Errorf("full key vs its truncated pivot = %d, want > 0", c)
 	}
 }

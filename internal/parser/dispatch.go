@@ -872,16 +872,7 @@ func alterActionRouted(a []string) bool {
 		if at(i) == "column" {
 			i++
 		}
-		if at(i) == "" {
-			return false
-		}
-		i++ // the column name
-		switch at(i) {
-		case "type", "set", "drop", "reset", "add", "options":
-			return true
-		default:
-			return false
-		}
+		return at(i) != ""
 	case "rename":
 		return true // TO / [COLUMN] old TO new / CONSTRAINT old TO new
 	case "validate":

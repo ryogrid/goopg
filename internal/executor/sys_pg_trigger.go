@@ -228,6 +228,15 @@ func removeTriggers(ctx *Context, tbl *catalog.Table, gone func(*catalog.Trigger
 	}
 	recordCatalogUndo(ctx, func() { tbl.Triggers, tbl.InternalTriggers = was, wasInternal })
 	tbl.Triggers, tbl.InternalTriggers = triggers, internal
+	var dropped []dependObject
+	for _, t := range slices.Concat(was, wasInternal) {
+		if gone(&t) {
+			dropped = append(dropped, dependObject{class: pgTriggerRelOID, oid: t.OID})
+		}
+	}
+	if err := dropDependRows(ctx, dropped...); err != nil {
+		return err
+	}
 	return replaceTriggerRows(ctx, tbl)
 }
 

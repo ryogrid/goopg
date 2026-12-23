@@ -1760,11 +1760,14 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// Propagate OLD.<col>/NEW.<col> writes back to the trigger row so
 		// embedded SQL (substituteTriggerRefs in execPLpgSQLEmbeddedSQL)
 		// observes the mutation within the trigger body. M0100-0005aa.
+		// The row of the caller stays as it is: RETURNING and later triggers
+		// read it.
 		if frame.trig != nil {
 			if strings.HasPrefix(s.Target, "_old_") && frame.trig.OldRow != nil {
 				col := s.Target[len("_old_"):]
 				for i, c := range frame.trig.Cols {
 					if strings.ToLower(c.Name) == col && i < len(frame.trig.OldRow) {
+						frame.trig.OldRow = slices.Clone(frame.trig.OldRow)
 						frame.trig.OldRow[i] = v
 						break
 					}
@@ -1773,6 +1776,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				col := s.Target[len("_new_"):]
 				for i, c := range frame.trig.Cols {
 					if strings.ToLower(c.Name) == col && i < len(frame.trig.NewRow) {
+						frame.trig.NewRow = slices.Clone(frame.trig.NewRow)
 						frame.trig.NewRow[i] = v
 						break
 					}

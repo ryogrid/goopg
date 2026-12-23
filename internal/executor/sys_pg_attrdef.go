@@ -139,7 +139,7 @@ func PGAttrdefColumnsPG18() []catalog.Column {
 // (base/<dbOid>/2604 via tableCatalogHeapDBOid — same routing as the pg_class /
 // pg_attribute rows written alongside it). Heap-only. The row's own oid is a
 // fresh allocation (identity only; the reload keys on adrelid/adnum).
-func writeAttrdefRow(ctx *Context, adrelid uint32, adnum int16, adbin string) error {
+func writeAttrdefRow(ctx *Context, adrelid uint32, adnum int16, adbin string) (uint32, error) {
 	rel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: pgAttrdefRelOID, Fork: storage.MainFork}
 	oid := ctx.Catalog.AllocOID()
 	row := Row{
@@ -150,7 +150,7 @@ func writeAttrdefRow(ctx *Context, adrelid uint32, adnum int16, adbin string) er
 	}
 	tid, err := writeHeapRowCanonical(ctx, rel, PGAttrdefColumnsPG18(), row)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// AI-20260810-011258-003: index the row in pg_attrdef's two declared
 	// btrees. goopg's own reload seq-scans base/<dbOid>/2604 and needs
@@ -158,7 +158,7 @@ func writeAttrdefRow(ctx *Context, adrelid uint32, adnum int16, adbin string) er
 	// AttrDefaultIndexId (2656), so an unindexed row leaves a PG standby
 	// unable to build the relcache entry of any table with a DEFAULT.
 	if err := insertPgAttrdefAdrelidAdnumIndexEntry(ctx, adrelid, adnum, tid); err != nil {
-		return err
+		return 0, err
 	}
-	return insertPgAttrdefOidIndexEntry(ctx, oid, tid)
+	return oid, insertPgAttrdefOidIndexEntry(ctx, oid, tid)
 }

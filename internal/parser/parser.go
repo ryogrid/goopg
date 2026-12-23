@@ -2654,8 +2654,7 @@ func (p *parser) parseLockTable(pos int) (*LockTableStmt, error) {
 	// parse relation list: [ONLY] schema.table [*] [, ...]
 	var rels []LockTableRelation
 	for {
-		// skip optional ONLY keyword
-		p.acceptIdentKeyword("only")
+		only := p.acceptIdentKeyword("only")
 		// relation name: must be ident or keyword (for reserved-word table names)
 		tok := p.cur()
 		if tok.Kind != TokenIdent && tok.Kind != TokenKeyword {
@@ -2678,7 +2677,7 @@ func (p *parser) parseLockTable(pos int) (*LockTableStmt, error) {
 		if p.cur().Kind == TokenSymbol && p.cur().Value == "*" {
 			p.advance()
 		}
-		rels = append(rels, LockTableRelation{Schema: schema, Name: name})
+		rels = append(rels, LockTableRelation{Schema: schema, Name: name, Only: only})
 		if p.cur().Kind != TokenSymbol || p.cur().Value != "," {
 			break
 		}
