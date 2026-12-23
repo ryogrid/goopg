@@ -11447,7 +11447,7 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 		if info, ok := extractCorrSubqHashInfo(x.Plan); ok &&
 			subPlanResultCacheable(ctx, x, x.Plan, false) {
 			if ctx.CorrSubqHashMaps == nil {
-				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]Datum)
+				ctx.CorrSubqHashMaps = make(map[*optimizer.SubqueryExpr]map[string]corrSubqValue)
 			}
 			hm, built := ctx.CorrSubqHashMaps[x]
 			if built {
@@ -11502,7 +11502,10 @@ func subqueryImpl(x *optimizer.SubqueryExpr, ctx *Context) (Datum, error) {
 			if !found {
 				return NullDatum, nil
 			}
-			return result, nil
+			if result.dup {
+				return Datum{}, moreThanOneRow(x)
+			}
+			return result.val, nil
 		}
 	}
 
@@ -11549,13 +11552,20 @@ func planIsIndexScanBased(n optimizer.Node) bool {
 	return false
 }
 
+// corrSubqValue is the sublink's value for one key; dup: several inner rows
+// have it, which is an error only when an outer row asks for the key.
+type corrSubqValue struct {
+	val Datum
+	dup bool
+}
+
 // corrSubqHashInfo holds the components extracted from a hash-joinable
 // correlated scalar subquery plan: Project(Filter(SeqScan, col = OuterColumnRef)).
 type corrSubqHashInfo struct {
 	scan       *optimizer.SeqScan        // inner table to scan
 	scanColIdx int                     // index of the join key column in SeqScan output
 	outerRef   optimizer.Expr // outer join-key value: OuterColumnRef or (lowered) ExecParamRef
-	projExpr   optimizer.Expr            // project expression to evaluate for result
+	valueIdx   int                     // index of the result column in SeqScan output
 	// innerBP / outerBP mark bpchar-typed join keys: the map hashes the
 	// bcTruelen image and the probe trims identically, the same
 	// normalisation hash-join buildKeyTrim/probeKeyTrim applies —
@@ -11570,13 +11580,21 @@ type corrSubqHashInfo struct {
 // wrapper Aggregate(same) — and returns the components needed to build a hash
 // map for O(N) build + O(1) lookup per outer row.
 func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
-	var projectTarget optimizer.Expr
+	var target *optimizer.ColumnRef
 	switch x := n.(type) {
 	case *optimizer.Project:
 		if len(x.Targets) != 1 {
 			return corrSubqHashInfo{}, false
 		}
-		projectTarget = x.Targets[0]
+		// Only a column of the scan: the map has one value for each inner row,
+		// computed before any outer row asks for it. Another outer reference
+		// would keep the first outer row's value, and an error would come from
+		// rows that no outer row matches.
+		c, isCol := x.Targets[0].(*optimizer.ColumnRef)
+		if !isCol {
+			return corrSubqHashInfo{}, false
+		}
+		target = c
 		n = x.Child
 	default:
 		return corrSubqHashInfo{}, false
@@ -11624,7 +11642,7 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 		scan:       scan,
 		scanColIdx: innerCol.Index,
 		outerRef:   outerRef,
-		projExpr:   projectTarget,
+		valueIdx:   target.Index,
 		innerBP:    innerBP,
 		// PG's rule for the probe side mirrors comparisonOperandsAsBpchar:
 		// a bpchar outer value trims under bpchareq; a text outer value
@@ -11635,8 +11653,8 @@ func extractCorrSubqHashInfo(n optimizer.Node) (corrSubqHashInfo, bool) {
 }
 
 // buildCorrSubqHashMap scans the inner SeqScan once and builds
-// key → value map where key = datumKey(scan[joinColIdx]) and value = eval(projExpr).
-func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum, error) {
+// key → value map where key = datumKey(scan[scanColIdx]) and value = scan[valueIdx].
+func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]corrSubqValue, error) {
 	scanOp, err := buildNode(info.scan, deformBoundNone, ctx.explainScope)
 	if err != nil {
 		return nil, err
@@ -11646,7 +11664,7 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum
 		return nil, err
 	}
 	defer func() { _ = scanOp.Close() }()
-	result := make(map[string]Datum)
+	result := make(map[string]corrSubqValue)
 	for {
 		slot, nerr := scanOp.Next()
 		if nerr == EOF {
@@ -11656,18 +11674,20 @@ func buildCorrSubqHashMap(info corrSubqHashInfo, ctx *Context) (map[string]Datum
 			return nil, nerr
 		}
 		row := slotRow(slot)
-		if info.scanColIdx >= len(row) {
-			continue
+		if info.scanColIdx >= len(row) || info.valueIdx >= len(row) {
+			return nil, &ExecError{Code: "XX000", Message: "correlated subquery reads a column its scan does not have"}
 		}
 		keyDatum := row[info.scanColIdx]
 		if info.innerBP {
 			keyDatum = trimStringDatum(keyDatum)
 		}
-		valDatum, verr := evalExprSlot(info.projExpr, slot, ctx)
-		if verr != nil {
-			return nil, verr
+		key := datumKey(keyDatum)
+		if _, dup := result[key]; dup {
+			result[key] = corrSubqValue{val: NullDatum, dup: true}
+			continue
 		}
-		result[datumKey(keyDatum)] = valDatum
+		// The map outlives the scan's row memory.
+		result[key] = corrSubqValue{val: row[info.valueIdx].MaterializeArena()}
 	}
 	return result, nil
 }
@@ -11690,11 +11710,15 @@ func subqueryReadOne(op Operator, x *optimizer.SubqueryExpr) (Datum, error) {
 	// Drain to ensure the subquery returned at most one row.
 	if _, err := op.Next(); err != EOF {
 		if err == nil {
-			return Datum{}, &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
+			return Datum{}, moreThanOneRow(x)
 		}
 		return Datum{}, err
 	}
 	return val, nil
+}
+
+func moreThanOneRow(x *optimizer.SubqueryExpr) error {
+	return &ExecError{Code: "21000", Pos: x.Pos(), Message: "more than one row returned by a subquery used as an expression"}
 }
 
 // evalArraySubquery implements ARRAY(SELECT ...) — runs the inner plan and

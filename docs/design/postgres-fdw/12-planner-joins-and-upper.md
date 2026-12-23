@@ -201,7 +201,7 @@ A panic in planning should be an XX000 error of the statement and not the end of
 Cause: for `Project(Filter(SeqScan, col = outer value))` `subqueryImpl` (`executor/expr.go:11419`) scans the inner table once into a map from key to value (`extractCorrSubqHashInfo` :11572, `buildCorrSubqHashMap` :11639). The target is
 computed once per inner row, so a second outer reference keeps the value of the first outer row, and errors come from rows that no outer row asks for. A duplicate key overwrites the first. It concerns every size of table.
 PostgreSQL has no such map for a scalar sublink. Change: admit only a plain column of the scan as target, and keep a mark for a duplicate key, so that the lookup raises 21000 "more than one row returned by a subquery used as an expression".
-Trial of the first half: queries one and three and the two-level query of §2.0 are right. The mark was not tried; without it 21 of 27 missing 21000 errors in 3000 random queries remain.
+**Done** (`corrSubqValue`). A sublink with any other target runs once for each outer row, as in PostgreSQL. The generator still finds single queries with 21000 on one side only: the error then depends on which condition or join is evaluated first.
 
 ## 3. A join on the right side is planned as a subquery
 

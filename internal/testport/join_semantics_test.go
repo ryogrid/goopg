@@ -130,11 +130,15 @@ var joinSemanticsQueries = []struct {
 	{"2.9", true, "SELECT count(*) FROM t2 r1, LATERAL (SELECT 1 FROM (SELECT 1 AS p, 1 AS q, coalesce(r5.b, 5) AS k FROM t1 r5 WHERE 1 = ANY (SELECT 1 FROM t1 r6 JOIN t0 r7 ON r6.a=r7.a WHERE r6.a<r5.b)) r4) r2"},
 
 	// The value map of a scalar sublink.
-	{"2.10", true, "SELECT o.a, (SELECT o.b FROM l1 m WHERE m.a=o.a) FROM l1 o"},
-	{"2.10", true, "SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a) FROM l1 o"},
+	{"2.10", false, "SELECT o.a, (SELECT o.b FROM l1 m WHERE m.a=o.a) FROM l1 o"},
+	{"2.10", false, "SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a) FROM l1 o"},
 	{"2.10", false, "SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a) FROM l1 o WHERE o.a>1"},
-	{"2.10", true, "SELECT o.a, (SELECT 10/m.x FROM zz m WHERE m.x=o.a) FROM l1 o"},
+	{"2.10", false, "SELECT o.a, (SELECT 10/m.x FROM zz m WHERE m.x=o.a) FROM l1 o"},
 	{"2.10", false, "SELECT o.a, (SELECT m.y+o.b FROM dd m WHERE m.x=o.a AND m.y>10) FROM l1 o"},
+
+	{"2.10", false, "SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a+1) FROM l1 o"},
+	{"2.10", false, "SELECT o.a, (SELECT m.b FROM l1 m WHERE m.a=o.a) FROM l1 o"},
+	{"2.10", false, "SELECT o.a, (SELECT m.b FROM t1 m WHERE m.b=o.b) FROM t1 o WHERE o.b=2 OR o.b IS NULL"},
 
 	// Joins in parentheses on the right.
 	{"3", true, "SELECT b.x FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=b.x"},
