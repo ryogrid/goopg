@@ -418,9 +418,19 @@ end of the multi, which is the start of the next one, last: a multi whose end is
 is complete, and the start goes on from pg_control's counters over the complete
 ones. Memory has up to 8192 multis.
 
+**Older directories.** The first start looks at all tables once (`repairLostMultiXacts`)
+and replaces each multi that is not in the files. The new version that the row points
+to names the updater, and the commit log what became of it: the row stays replaced or
+is visible again. Without a new version the row was deleted, or its update was rolled
+back and pruned. A dead entry in a btree index, or none in the primary key, proves the
+delete, since older versions never took a row with an unknown multi for dead. The
+other rows cannot be decided; they are visible again. The server log names the table
+and the ctids (up to 100) of the rows that are visible again. `multixact-files` in
+`goopg_features` ends this after the next checkpoint. A standby does not do it.
+
 Open: WAL records (after a crash of the operating system the files can lack what
-heap pages have; a standby gets no multis), rows of older directories, freezing and
-truncation, and with them the limits for the wraparound.
+heap pages have; a standby gets no multis), freezing and truncation, and with them the
+limits for the wraparound.
 
 ## Tasks
 

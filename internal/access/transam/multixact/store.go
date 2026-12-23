@@ -121,6 +121,16 @@ func (s *Store) Next() MultiXactId {
 	return s.next
 }
 
+// AdvancePast makes sure that multi is not given out (MultiXactAdvanceNextMXact).
+func (s *Store) AdvancePast(multi MultiXactId) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if int32(multi-s.next) >= 0 {
+		s.next = nextMulti(multi)
+		s.trimmed = false
+	}
+}
+
 // Counters is what a checkpoint records (MultiXactGetCheckptMulti).
 func (s *Store) Counters() (next, nextOffset, oldest uint32) {
 	s.mu.RLock()
