@@ -17,6 +17,8 @@ package executor
 // replay). Column layout: postgres/src/include/catalog/pg_attrdef.h.
 
 import (
+	"strings"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
 	"github.com/goopg/goopg/internal/storage"
@@ -59,6 +61,18 @@ func canonicalAttrdefText(col catalog.Column) string {
 		return nodes.Out(node)
 	}
 	return catalog.FormatExprForAttrdef(col.DefaultExpr)
+}
+
+// StoredGenerationExpr is the text of a generated column's adbin, which is a
+// node tree if PostgreSQL wrote it. One that cannot be read is returned as it
+// is: writes to the table fail then instead of storing NULL.
+func StoredGenerationExpr(tbl *catalog.Table, adbin string) string {
+	if strings.HasPrefix(adbin, "{") {
+		if l, err := nodes.DecodeKeyExprs("("+adbin+")", attributeNames(tbl)); err == nil && len(l) == 1 {
+			return catalog.FormatExprForAttrdef(l[0])
+		}
+	}
+	return adbin
 }
 
 // PGAttrdefColumnsPG18 mirrors FormData_pg_attrdef (oid, adrelid, adnum, adbin).

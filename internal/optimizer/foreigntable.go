@@ -78,7 +78,7 @@ func mergeTargetError(cat catalog.Catalog, tbl *catalog.Table) error {
 	if im == nil {
 		return nil
 	}
-	children := collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
+	children := im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))
 	if len(tbl.PartitionKey) > 0 {
 		children = append(children, collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))...)
 	}

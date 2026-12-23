@@ -60,6 +60,9 @@ Commands:
   checkpoint Trigger a synchronous IMMEDIATE-speed checkpoint.
   promote    Promote a running standby to primary.
   status     Report whether a server is running and its high-level state.
+  check-partitions
+             Find, and with --move and --convert repair, what older versions
+             did wrong in partitioned tables. The server must be stopped.
   version    Print the goopg version and exit.
 
 Use "goopg <command> -h" for command-specific flags.
@@ -78,6 +81,7 @@ var subcommands = []subcommand{
 	{"reload", runReload},
 	{"checkpoint", runCheckpoint},
 	{"promote", runPromote},
+	{"check-partitions", runCheckPartitions},
 	{"status", runStatus},
 	{"version", runVersion},
 }
@@ -647,7 +651,8 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		xlog.SetArchiveRecoveryRequested(fileExists(filepath.Join(*dataDir, "standby.signal")) ||
 			fileExists(filepath.Join(*dataDir, "recovery.signal")))
 		rt, err = initdb.Open(initdb.OpenOptions{
-			DataDir: *dataDir,
+			DataDir:  *dataDir,
+			TimeZone: stringGUC(registry, "TimeZone", ""),
 			// A shutdown request (SIGTERM/SIGINT/SIGQUIT cancel ctx) stops
 			// crash replay at its next record.
 			Interrupted:           func() bool { return ctx.Err() != nil },

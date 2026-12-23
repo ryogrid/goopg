@@ -93,6 +93,10 @@ func outNode(sb *strings.Builder, n Node) {
 		outVar(sb, v)
 	case *Alias:
 		outAlias(sb, v)
+	case *PartitionBoundSpec:
+		outPartitionBoundSpec(sb, v)
+	case *PartitionRangeDatum:
+		outPartitionRangeDatum(sb, v)
 	default:
 		panic(fmt.Sprintf("pgnodes: outNode: unsupported node type %T", n))
 	}

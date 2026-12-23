@@ -18,7 +18,7 @@
 // from upstream, the update-xid selection, and an in-memory member store —
 // with NO wiring into the executor / storage hot paths. The risky hot-path
 // integration (xmax encoding via HEAP_XMAX_IS_MULTI, stampLockInner member
-// combination, isConcurrentlyUpdated multixact decode) lands in later loops on
+// combination, heapTupleUpdateStatus multixact decode) lands in later loops on
 // top of this verified primitive.
 //
 // All tables here are ports of:

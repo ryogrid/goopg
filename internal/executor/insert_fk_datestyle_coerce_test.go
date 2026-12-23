@@ -10,7 +10,7 @@ import (
 // insertOp.Next only coerced int2/int4/int8 columns before running FK/CHECK/
 // domain constraint checks, so a DATE/TIMESTAMP/NUMERIC column stayed a raw
 // KindString literal at constraint-check time. A FK violation on the
-// INSERT-side check (assertParentExists via checkFKInsert) rendered the
+// INSERT-side check (assertParentExists via fkEvent.run) rendered the
 // DETAIL line with the un-reformatted literal instead of honoring `SET
 // datestyle`, unlike the already-fixed DELETE/UPDATE-parent-side and
 // partition-detach checks (which operate on already-typed, storage-decoded

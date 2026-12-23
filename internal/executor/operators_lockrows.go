@@ -15,18 +15,12 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// rowWaitTimeoutError maps a WaitForXID error that must abort the statement —
-// the session's lock_timeout (lockwait.ErrLockTimeout) or statement_timeout
-// (context.DeadlineExceeded) — to its SQLSTATE-57014 ExecError, tagged with
-// the row's place. A plain client cancellation (context.Canceled)
-// returns nil: the long-standing row-lock behaviour is to give up on the row
-// silently when the connection goes away, so only the explicit timeouts
-// surface to the client. M0118-0009 (timeouts).
-func (o *lockRowsOp) rowWaitTimeoutError(werr error, what string, ptr storage.ItemPointer) *ExecError {
-	ee := lockWaitTimeoutError(werr)
-	if ee != nil { // XactLockTableWaitErrorCb
-		ee.Context = fmt.Sprintf("while locking "+what+" in relation \"%s\"", ptr.Block, ptr.Offset, o.lockRelName)
-	}
+// rowWaitError is the error of a row lock wait that lock_timeout,
+// statement_timeout or a cancel has ended, with the row's place
+// (XactLockTableWaitErrorCb).
+func (o *lockRowsOp) rowWaitError(werr error, what string, ptr storage.ItemPointer) *ExecError {
+	ee := statementCanceled(werr)
+	ee.Context = fmt.Sprintf("while locking "+what+" in relation \"%s\"", ptr.Block, ptr.Offset, o.lockRelName)
 	return ee
 }
 
@@ -1468,10 +1462,11 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 	slot.Lock()
 	// M0100-0005f + M0100-0005-lcku: handle real non-lock-only xmax from
 	// another transaction. Two cases:
-	// (a) Non-key update (HeapKeysUpdated not set) AND our lock is FOR KEY SHARE:
+	// (a) Non-key update (HeapKeysUpdated not set) AND our lock is FOR KEY SHARE,
+	//     the only strength that goes with it:
 	//     preserve M0100-0005f semantics — skip stamping without waiting.
 	//     FOR KEY SHARE does not conflict with non-key-column updates.
-	// (b) Key-column update (HeapKeysUpdated set) OR our lock is FOR UPDATE:
+	// (b) Key-column update (HeapKeysUpdated set) OR any other strength:
 	//     wait for the updater, then follow the CTID chain (RC) or raise 40001 (RR/SER).
 	tup, gerr := storage.PageGetHeapTuple(slot.Page(), ptr.Offset)
 	if gerr == nil &&
@@ -1480,9 +1475,9 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 		!o.isSelfXID(tup.Header.Xmax) {
 
 		keysUpdated := (tup.Header.Infomask2 & storage.HeapKeysUpdated) != 0
-		keyConflict := o.lockStrength == storage.HeapXmaxExclLock || keysUpdated
+		keyConflict := multixact.StatusesConflict(updaterMemberStatus(keysUpdated), o.lockMemberStatus())
 		if !keyConflict {
-			// Non-key update + FOR (KEY) SHARE: the two locks do not conflict
+			// Non-key update + FOR KEY SHARE: the two locks do not conflict
 			// (AccessShareLock vs ExclusiveLock). Rather than silently dropping
 			// our lock — M0100-0005f skipped here because the single-holder xmax
 			// had nowhere to record a second holder — combine our share locker
@@ -1626,11 +1621,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 			}
 			for _, hx := range multiHolders {
 				if werr := o.ctx.TxnMgr.WaitForXID(qctx, hx); werr != nil {
-					if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
-						return storage.ItemPointer{}, false, false, ee
-					}
-					// Plain client cancel — skip this row silently.
-					return storage.ItemPointer{}, false, false, nil
+					return storage.ItemPointer{}, false, false, o.rowWaitError(werr, "tuple (%d,%d)", ptr)
 				}
 			}
 			// Membership changed while we waited — re-evaluate from scratch.
@@ -1670,11 +1661,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 				qctx = context.Background()
 			}
 			if werr := o.ctx.TxnMgr.WaitForXID(qctx, xmax); werr != nil {
-				if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
-					return storage.ItemPointer{}, false, false, ee
-				}
-				// Plain client cancel — skip this row silently.
-				return storage.ItemPointer{}, false, false, nil
+				return storage.ItemPointer{}, false, false, o.rowWaitError(werr, "tuple (%d,%d)", ptr)
 			}
 		}
 
@@ -1711,7 +1698,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 		// DELETE of a never-updated row reaches here with next.Block ==
 		// InvalidBlockNumber — following it would Pin a non-existent block and
 		// surface ErrShortRead. isChainTailCTID is the same test used by
-		// epqFollowChainFull. The committed updater deleted the row, so signal
+		// rowTarget.settle. The committed updater deleted the row, so signal
 		// epqSkipped=true: the caller (drainAndStamp) drops the row rather than
 		// yielding the stale pre-delete version, matching PG's EvalPlanQual
 		// returning no tuple.
@@ -1819,11 +1806,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 				}
 				for _, hx := range conflicting {
 					if werr := o.ctx.TxnMgr.WaitForXID(qctx, hx); werr != nil {
-						if ee := o.rowWaitTimeoutError(werr, "tuple (%d,%d)", ptr); ee != nil {
-							return storage.ItemPointer{}, false, false, ee
-						}
-						// Plain client cancel — skip this row silently.
-						return storage.ItemPointer{}, false, false, nil
+						return storage.ItemPointer{}, false, false, o.rowWaitError(werr, "tuple (%d,%d)", ptr)
 					}
 				}
 				return o.stampLockInner(rel, ptr, depth+1)
@@ -1931,36 +1914,33 @@ func (o *lockRowsOp) stampAtPtr(rel storage.RelFileNode, ptr storage.ItemPointer
 	// updater with no co-locker, as in delete-abort-savept), in which case we
 	// fall through to the single-locker stamp unchanged. M0118-0009
 	// (docs/design/0118-0016).
-	if o.ctx.MultiXact != nil && tup.Header.Xmax != storage.InvalidTransactionID {
-		multiPtr, combined, merr := o.stampMultiLock(slot, ptr, tup.Header)
-		if merr != nil {
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return storage.ItemPointer{}, false, merr
-		}
-		if combined {
-			// stampMultiLock already marked the page dirty.
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return multiPtr, false, nil
+	err = o.stampOwnLock(slot, rel, ptr, tup.Header)
+	slot.Unlock()
+	o.ctx.Pool.Unpin(slot)
+	if err != nil {
+		return storage.ItemPointer{}, false, err
+	}
+	return ptr, false, nil
+}
+
+// stampOwnLock writes this transaction's row lock into the tuple, whose page
+// the caller holds locked, and keeps the locks of the transactions that are
+// still open. The caller has seen that none of them is in the way.
+func (o *lockRowsOp) stampOwnLock(slot *storage.Slot, rel storage.RelFileNode, ptr storage.ItemPointer, hdr storage.HeapTupleHeader) error {
+	if o.ctx.MultiXact != nil && hdr.Xmax != storage.InvalidTransactionID {
+		if _, combined, err := o.stampMultiLock(slot, ptr, hdr); err != nil || combined {
+			return err
 		}
 	}
 	wxid := o.writerXID()
 	if err := storage.PageSetHeapTupleLockOnly(slot.Page(), ptr.Offset, wxid, o.lockStrength); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, err
+		return err
 	}
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, err
+		return err
 	}
 	clearVMAllFrozenForLock(o.ctx, slot)
-	derr := markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
-	slot.Unlock()
-	o.ctx.Pool.Unpin(slot)
-	return ptr, false, derr
+	return markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
 }
 
 // anotherRealUpdaterArrived reports whether the tuple now carries a non-self
@@ -2664,12 +2644,7 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 					qctx = context.Background()
 				}
 				if werr := o.ctx.TxnMgr.WaitForXID(qctx, waitXID); werr != nil {
-					if ee := o.rowWaitTimeoutError(werr, "updated version (%d,%d) of tuple", cur); ee != nil {
-						return chainLockOK, storage.ItemPointer{}, ee
-					}
-					// Plain client cancel — give up on the chain walk silently;
-					// the caller keeps the originally-locked version.
-					return chainLockOK, storage.ItemPointer{}, nil
+					return chainLockOK, storage.ItemPointer{}, o.rowWaitError(werr, "updated version (%d,%d) of tuple", cur)
 				}
 				continue // re-read the same version (cur/px unchanged) — goto l4
 			}

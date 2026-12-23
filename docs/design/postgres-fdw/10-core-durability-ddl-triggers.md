@@ -61,7 +61,7 @@ only for others too. The test does not look at cmax, so it cannot tell "same com
 | updated by another | lock the newest version, recheck, retry | same | recheck the join; no longer matched → NOT MATCHED | start the row again (look for a conflict anew) |
 | moved to another partition | 40001 `tuple to be locked was already moved to another partition due to concurrent update` (heapam_handler.c:415) | same | same; 40001 `tuple to be merged was ...` (3399) when the lock succeeds | as "updated" |
 | deleted by another | skip | skip | go on with NOT MATCHED | start again |
-| updated or moved / deleted, REPEATABLE READ and up | 40001 `could not serialize access due to concurrent update` / `... concurrent delete` | same | same | same |
+| updated or moved / deleted, REPEATABLE READ and up | 40001 `could not serialize access due to concurrent update` / `... concurrent delete` | same | only for deleted; updated as above | same |
 
 goopg today: both 21000 are right for rows matched twice (`mod.hasDuplicate`, `operators_merge.go:550`; `writtenPtrs`, `operators_upsert.go:490,610`) and **must stay**; none of the 27000 is raised (tried: UPDATE, DELETE, MERGE, ON CONFLICT with a BEFORE
 trigger that updates the row); the moved row has 0A000 (`errMovedToAnotherPartition`, `operators_storage.go:970`, and 8582); a concurrent delete is reported as `concurrent update`. MERGE after a data-modifying WITH that changed the row multiplies it (5 rows for 2 keys).
@@ -82,6 +82,16 @@ column of the table. The function itself never decides to skip.
 
 **Self-referencing foreign key.** The check runs inside the row loop, before the row is visible to it. PostgreSQL's `RI_FKey_check_ins` is an AFTER ROW trigger and fires at the end of the statement.
 Queue the immediate checks with the after-row triggers (`after_trigger.go`) under the same ordering by trigger name; `VALUES (2,3),(3,2)` must pass as well. Deferred checks already work this way.
+
+**As built (deviations).**
+- The old loops are gone, not patched: `executor/dml_local.go` has one set of member tables, one `updateRow` and one `deleteRow` for plain, FROM/USING and index access;
+  MERGE and ON CONFLICT use the same `rowTarget.settle` (`tuple_update_status.go`), which locks, waits and follows `t_ctid`. `isSelfModifiedWrite`, `concurrentlyUpdated` and the `epq*` helpers have no caller left and were removed.
+- "Invisible" is SQLSTATE 55000 `attempted to update invisible tuple`, not XX000 (heapam.c, `ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE`).
+- MERGE in REPEATABLE READ follows a row that another transaction updated; `ExecMergeMatched` checks the isolation level only for a deleted row. The last line of the table is corrected.
+- Foreign keys are events of the after-row queue on both sides (`ri_event.go`), ordered by trigger name, also for COPY. ON UPDATE CASCADE / SET NULL / SET DEFAULT did not exist and were added; RESTRICT is 23001.
+- A foreign key remembers the OID of the table it refers to (`ForeignKey.RefOID`); lookups by name found the wrong table, or none, outside `public`.
+- HOT is decided from the columns that differ after BEFORE triggers and generated columns, not from the SET list; before, such an update left the index without an entry.
+- WITH CHECK OPTION and "no partition found" are checked where `ExecUpdate` does it, after the old row is settled, so that 21000 and 27000 come first.
 
 **Risks.** Rows that a trigger or a volatile function of the same transaction changed now raise 27000 where goopg silently went on; that is PostgreSQL's behaviour, but the
 regress expected files must be compared. pgbench smoke covers the hot path; the extra test is one comparison of an already loaded header.

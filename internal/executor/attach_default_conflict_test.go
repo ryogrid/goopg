@@ -8,7 +8,7 @@ import (
 // TestAttachPartitionRejectsDefaultConflict verifies that ALTER TABLE … ATTACH
 // PARTITION rejects the attach when the parent's existing DEFAULT partition
 // already holds rows that the new partition would claim — PostgreSQL's
-// ATExecAttachPartition → check_default_partition_contents (SQLSTATE 23P01).
+// ATExecAttachPartition → check_default_partition_contents (SQLSTATE 23514).
 //
 // Before this fix the default-conflict check ran only on the CREATE TABLE …
 // PARTITION OF path (validatePartitionChild); ALTER TABLE … ATTACH PARTITION
@@ -40,8 +40,8 @@ func TestAttachPartitionRejectsDefaultConflict(t *testing.T) {
 	if !ok {
 		t.Fatalf("err type = %T, want *ExecError: %v", err, err)
 	}
-	if ee.Code != "23P01" {
-		t.Fatalf("SQLSTATE = %q, want 23P01: %v", ee.Code, ee)
+	if ee.Code != "23514" {
+		t.Fatalf("SQLSTATE = %q, want 23514: %v", ee.Code, ee)
 	}
 	if !strings.Contains(ee.Message, `default partition "tp_def"`) {
 		t.Fatalf("message = %q, want it to name default partition tp_def", ee.Message)
@@ -108,8 +108,8 @@ func TestAttachPartitionNestedDefaultNamesLeaf(t *testing.T) {
 	if !ok {
 		t.Fatalf("err type = %T, want *ExecError: %v", err, err)
 	}
-	if ee.Code != "23P01" {
-		t.Fatalf("SQLSTATE = %q, want 23P01: %v", ee.Code, ee)
+	if ee.Code != "23514" {
+		t.Fatalf("SQLSTATE = %q, want 23514: %v", ee.Code, ee)
 	}
 	if !strings.Contains(ee.Message, `default partition "tpart_default_default"`) {
 		t.Fatalf("message = %q, want it to name the LEAF default tpart_default_default", ee.Message)

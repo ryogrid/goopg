@@ -110,6 +110,9 @@ func (*IntegerConst) exprNode()  {}
 type TableOidExpr struct {
 	pos      int
 	TableOID uint32
+	// SourceTableIdx is the relation, as in ColumnRef: 1 is the target of UPDATE
+	// and DELETE.
+	SourceTableIdx int16
 }
 
 func (e *TableOidExpr) Pos() int { return e.pos }
@@ -3399,7 +3402,7 @@ type OnConflictPlan struct {
 // existing value alone; non-nil entries are evaluated against the
 // child's rows.
 //
-// When FromTables is non-empty (UPDATE … FROM …, M0097-0065) the
+// When FromScans is non-empty (UPDATE … FROM …, M0097-0065) the
 // executor performs a nested-loop cross-product between the target
 // table scan and the FROM tables, applying the predicate to the
 // combined row. The FromSchema field holds the concatenated schema
@@ -3418,10 +3421,9 @@ type Update struct {
 	// UPDATE … FROM (M0097-0065): additional source tables.
 	// When non-empty the executor iterates all FROM tables as a nested
 	// loop cross-product against the target scan and applies FromPred
-	// (which may reference both target and FROM columns) to select
+	// as JoinQuals divides it (which may reference both target and FROM columns) to select
 	// matching rows. Set expressions are also evaluated against the
 	// combined (target ++ from...) row.
-	FromTables []*catalog.Table
 	FromScans  []Node // one per FROM table (may be SeqScan or subquery node)
 	FromSchema Schema // combined schema of all FROM tables
 	FromPred   Expr   // WHERE predicate over combined row (nil = no filter)
@@ -3456,12 +3458,11 @@ type Delete struct {
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
 	// DELETE … USING (M0097-0076): additional source tables.
-	// Same semantics as Update.FromTables: when non-empty the executor
+	// Same semantics as Update.FromScans: when non-empty the executor
 	// iterates all USING tables as a nested-loop cross-product against
 	// the target scan and applies UsingPred (which may reference both
 	// target and USING columns) to select matching victim rows.
 	// RETURNING may reference USING columns via the combined row.
-	UsingTables []*catalog.Table
 	UsingScans  []Node // one per USING table (may be SeqScan or subquery node)
 	UsingSchema Schema
 	UsingPred   Expr
@@ -3513,11 +3514,23 @@ type MergeWhenClause struct {
 type Merge struct {
 	pos             int
 	Target          *catalog.Table
+	Only            bool // MERGE INTO ONLY
 	Source          Node // USING clause scan
 	On              Expr // join condition (source cols at offset len(Target.Columns))
 	Clauses         []*MergeWhenClause
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
+}
+
+// UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,
+// as statements on the target. Their expressions read the rows of target and
+// source together, as those of UPDATE ... FROM.
+func (n *Merge) UpdateAction(c *MergeWhenClause) *Update {
+	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet}
+}
+
+func (n *Merge) DeleteAction() *Delete {
+	return &Delete{pos: n.pos, Table: n.Target, Only: n.Only}
 }
 
 func (n *Merge) Pos() int       { return n.pos }

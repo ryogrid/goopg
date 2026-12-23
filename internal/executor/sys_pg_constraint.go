@@ -639,7 +639,10 @@ func resolveFKCatalogKeys(ctx *Context, tbl *catalog.Table, fk catalog.ForeignKe
 	// another schema, while the view still displayed it: the exact bug this
 	// round exists to fix, reproduced one schema over.
 	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	refTbl := im.LookupTableByNameAnySchema(fk.RefTable, dbOid)
+	refTbl := im.ReferencedTable(&fk, dbOid)
+	if refTbl == nil {
+		refTbl = im.LookupTableByNameAnySchema(fk.RefTable, dbOid)
+	}
 	if refTbl == nil {
 		return 0, nil, nil, nil, false
 	}

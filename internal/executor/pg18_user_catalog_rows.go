@@ -569,7 +569,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 	// matching PG. Mirrors catalog.go's VirtualRows pg_class path (sibling).
 	relpartbound := ""
 	if isPartition && len(tbl.PartitionBounds) > 0 {
-		relpartbound = catalog.FormatPartitionBound(tbl.PartitionBounds[0])
+		relpartbound = tbl.PartitionBounds[0].Text()
 	}
 	replIdent := catalog.ReplIdentOrDefault(tbl.ReplicaIdentity) // 'd' default; FULL/NOTHING via ALTER, DU-002 slice 305
 	// reloptions: shared builder with catalog.go's live VirtualRows pg_class
@@ -621,7 +621,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(0),                                  // relchecks
 		NewBoolDatum(tbl.RuleIsCanonical),               // relhasrules (M0123-S3: true iff a canonical pg_node_tree ev_action was written)
 		NewBoolDatum(false),                             // relhastriggers
-		NewBoolDatum(false),                             // relhassubclass
+		NewBoolDatum(tbl.PartitionMethod != ""),          // relhassubclass (PG does not look for partitions without it)
 		NewBoolDatum(tbl.RowSecurity),                   // relrowsecurity (DU-002 slice 322)
 		NewBoolDatum(tbl.ForceRowSecurity),              // relforcerowsecurity (DU-002 slice 322)
 		NewBoolDatum(!tbl.IsMatView || tbl.IsPopulated), // relispopulated (02e item A: faithful for matviews; true for all else)

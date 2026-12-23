@@ -320,6 +320,15 @@ func (o *ddlOp) heapBlocks(tbl *catalog.Table) (storage.BlockNumber, error) {
 	return o.ctx.Pool.NBlocks(o.ctx.Catalog.RelFileNode(tbl))
 }
 
+// referencedOID is the OID of the table that a foreign key names, or 0 if there is
+// none.
+func referencedOID(ctx *Context, ref parser.ObjectName) uint32 {
+	if tbl, ok := lookupTableOnSearchPath(ctx, ref, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)); ok {
+		return tbl.OID
+	}
+	return 0
+}
+
 // checkForeignReferenced refuses a FOREIGN KEY that references a foreign table
 // or a partitioned table with a foreign partition (addFkConstraint).
 func checkForeignReferenced(ctx *Context, ref parser.ObjectName) error {

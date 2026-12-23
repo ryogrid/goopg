@@ -1,0 +1,527 @@
+-- What a command does with rows that it has changed itself, or that a trigger or a
+-- function called by it has changed.
+create schema p14; set search_path=p14;
+CREATE SCHEMA
+SET
+\echo == cte upd+upd (pk, HOT)
+== cte upd+upd (pk, HOT)
+create table t(a int primary key, b int); insert into t values(1,1);
+CREATE TABLE
+INSERT 0 1
+WITH u AS (UPDATE t SET b=b+1 RETURNING b) UPDATE t SET b=b+10 RETURNING b; select * from t;
+ b  
+----
+ 11
+(1 row)
+
+UPDATE 1
+ a | b  
+---+----
+ 1 | 11
+(1 row)
+
+\echo == cte upd+del
+== cte upd+del
+truncate t; insert into t values(1,1);
+TRUNCATE TABLE
+INSERT 0 1
+WITH u AS (UPDATE t SET b=b+1 RETURNING b) DELETE FROM t RETURNING b; select * from t;
+ b 
+---
+ 1
+(1 row)
+
+DELETE 1
+ a | b 
+---+---
+(0 rows)
+
+\echo == two upd ctes
+== two upd ctes
+truncate t; insert into t values(1,1);
+TRUNCATE TABLE
+INSERT 0 1
+WITH u AS (UPDATE t SET b=b+1 RETURNING b), v AS (UPDATE t SET b=b+100 RETURNING b) SELECT (SELECT count(*) FROM u),(SELECT count(*) FROM v); select * from t;
+ count | count 
+-------+-------
+     1 |     0
+(1 row)
+
+ a | b 
+---+---
+ 1 | 2
+(1 row)
+
+\echo == non-HOT, no index
+== non-HOT, no index
+create table n(a int, b int); create index n_b on n(b); insert into n values(1,1),(2,2);
+CREATE TABLE
+CREATE INDEX
+INSERT 0 2
+WITH u AS (UPDATE n SET b=b+1 RETURNING b) UPDATE n SET b=b+10 RETURNING b; select * from n order by 1;
+ b  
+----
+ 11
+ 12
+(2 rows)
+
+UPDATE 2
+ a | b  
+---+----
+ 1 | 11
+ 2 | 12
+(2 rows)
+
+WITH u AS (DELETE FROM n where a=1 RETURNING b) UPDATE n SET b=b+10 RETURNING a,b; select * from n order by 1;
+ a | b  
+---+----
+ 1 | 21
+ 2 | 22
+(2 rows)
+
+UPDATE 2
+ a | b  
+---+----
+ 1 | 21
+ 2 | 22
+(2 rows)
+
+\echo == by key
+== by key
+truncate t; insert into t values(1,1),(2,2);
+TRUNCATE TABLE
+INSERT 0 2
+WITH u AS (UPDATE t SET b=b+1 WHERE a=1 RETURNING b) UPDATE t SET b=b+10 WHERE a=1 RETURNING b; select * from t order by 1;
+ b  
+----
+ 11
+(1 row)
+
+UPDATE 1
+ a | b  
+---+----
+ 1 | 11
+ 2 |  2
+(2 rows)
+
+WITH u AS (UPDATE t SET b=b+1 WHERE a=1 RETURNING b) DELETE FROM t WHERE a=1 RETURNING b; select * from t order by 1;
+ b  
+----
+ 11
+(1 row)
+
+DELETE 1
+ a | b 
+---+---
+ 2 | 2
+(1 row)
+
+\echo == savepoint
+== savepoint
+begin; savepoint s; WITH u AS (UPDATE t SET b=b+1 RETURNING b) UPDATE t SET b=b+10 RETURNING b; release s; update t set b=b+1; select * from t order by 1; rollback to s; rollback;
+BEGIN
+SAVEPOINT
+ b  
+----
+ 12
+(1 row)
+
+UPDATE 1
+RELEASE
+UPDATE 1
+ a | b  
+---+----
+ 2 | 13
+(1 row)
+
+ERROR:  savepoint "s" does not exist
+ROLLBACK
+begin; update t set b=0; savepoint s; update t set b=5; rollback to s; update t set b=b+1; select * from t order by 1; commit;
+BEGIN
+UPDATE 1
+SAVEPOINT
+UPDATE 1
+ROLLBACK
+UPDATE 1
+ a | b 
+---+---
+ 2 | 1
+(1 row)
+
+COMMIT
+\echo == insert then delete in one tx
+== insert then delete in one tx
+create table c(a int); begin; insert into c values(1); select 1; WITH d AS (DELETE FROM c RETURNING a) SELECT (select count(*) from c), (select count(*) from d); select count(*) from c; commit;
+CREATE TABLE
+BEGIN
+INSERT 0 1
+ ?column? 
+----------
+        1
+(1 row)
+
+ count | count 
+-------+-------
+     1 |     1
+(1 row)
+
+ count 
+-------
+     0
+(1 row)
+
+COMMIT
+begin; insert into c values(1); savepoint s; WITH d AS (UPDATE c set a=a+1 RETURNING a) SELECT (select sum(a) from c), (select sum(a) from d); rollback to s; select * from c; commit; truncate c;
+BEGIN
+INSERT 0 1
+SAVEPOINT
+ sum | sum 
+-----+-----
+   1 |   2
+(1 row)
+
+ROLLBACK
+ a 
+---
+ 1
+(1 row)
+
+COMMIT
+TRUNCATE TABLE
+\echo == trigger updates row
+== trigger updates row
+create table g(a int primary key, b int);
+CREATE TABLE
+create function g1() returns trigger language plpgsql as $$ begin update g set b=b+100 where a=old.a; if tg_op='DELETE' then return old; end if; return new; end $$;
+CREATE FUNCTION
+create function g2() returns trigger language plpgsql as $$ begin update g set b=b+100 where a=old.a+1 and pg_trigger_depth()<2; if tg_op='DELETE' then return old; end if; return new; end $$;
+CREATE FUNCTION
+insert into g values(1,1),(2,2),(3,3);
+INSERT 0 3
+create trigger tr before update or delete on g for each row when (pg_trigger_depth()=0) execute function g1();
+CREATE TRIGGER
+update g set b=b+1; update g set b=b+1 where a=1; delete from g; delete from g where a=1;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+update g set b=b+1 from (values(1)) v(x) where v.x=g.a; delete from g using (values(1)) v(x) where v.x=g.a;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+merge into g using (values(1)) v(x) on v.x=g.a when matched then update set b=0;
+ERROR:  tuple to be updated or deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+merge into g using (values(1)) v(x) on v.x=g.a when matched then delete;
+ERROR:  tuple to be updated or deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+insert into g values(1,5) on conflict(a) do update set b=excluded.b;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+select * from g order by 1; drop trigger tr on g;
+ a | b 
+---+---
+ 1 | 1
+ 2 | 2
+ 3 | 3
+(3 rows)
+
+DROP TRIGGER
+\echo == trigger updates next row
+== trigger updates next row
+create trigger tr before update or delete on g for each row when (pg_trigger_depth()=0) execute function g2();
+CREATE TRIGGER
+update g set b=b+1; delete from g; update g set b=b+1 where a in (1,2); 
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+update g set b=b+1 from (values(1),(2)) v(x) where v.x=g.a; delete from g using (values(1),(2)) v(x) where v.x=g.a;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+merge into g using (values(1),(2)) v(x) on v.x=g.a when matched then update set b=0;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+insert into g values(1,5),(2,6) on conflict(a) do update set b=excluded.b;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+select * from g order by 1; drop trigger tr on g;
+ a | b 
+---+---
+ 1 | 1
+ 2 | 2
+ 3 | 3
+(3 rows)
+
+DROP TRIGGER
+\echo == trigger deletes row
+== trigger deletes row
+create function g3() returns trigger language plpgsql as $$ begin delete from g where a=old.a; return coalesce(new,old); end $$;
+CREATE FUNCTION
+create trigger tr before update or delete on g for each row when (pg_trigger_depth()=0) execute function g3();
+CREATE TRIGGER
+update g set b=b+1; delete from g; merge into g using (values(1)) v(x) on v.x=g.a when matched then delete;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be updated or deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+insert into g values(1,5) on conflict(a) do update set b=excluded.b;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+select * from g order by 1; drop trigger tr on g;
+ a | b 
+---+---
+ 1 | 1
+ 2 | 2
+ 3 | 3
+(3 rows)
+
+DROP TRIGGER
+\echo == volatile function in query
+== volatile function in query
+create function vf(k int) returns int language plpgsql volatile as $$ begin update g set b=b+1000 where a=k; return 1; end $$;
+CREATE FUNCTION
+update g set b=vf(a); delete from g where vf(a)=1; update g set b=vf(a) where a=1; delete from g where a=1 and vf(a)=1;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+ERROR:  tuple to be deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+update g set b=vf(a+1); update g set b = b+vf(3) where a<3; select * from g order by 1;
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+UPDATE 2
+ a |  b   
+---+------
+ 1 |    2
+ 2 |    3
+ 3 | 2003
+(3 rows)
+
+merge into g using (values(1)) v(x) on v.x=g.a when matched then update set b=vf(1);
+ERROR:  tuple to be updated or deleted was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+insert into g values(1,5) on conflict(a) do update set b=vf(1);
+ERROR:  tuple to be updated was already modified by an operation triggered by the current command
+HINT:  Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.
+select * from g order by 1;
+ a |  b   
+---+------
+ 1 |    2
+ 2 |    3
+ 3 | 2003
+(3 rows)
+
+\echo == merge twice
+== merge twice
+merge into g using (values(1),(1)) v(x) on v.x=g.a when matched then update set b=0;
+ERROR:  MERGE command cannot affect row a second time
+HINT:  Ensure that not more than one source row matches any one target row.
+merge into g using (values(1),(1)) v(x) on v.x=g.a when matched then delete;
+ERROR:  MERGE command cannot affect row a second time
+HINT:  Ensure that not more than one source row matches any one target row.
+merge into g using (values(1),(1)) v(x) on v.x=g.a when matched then do nothing;
+MERGE 0
+insert into g values(9,1),(9,2) on conflict(a) do update set b=excluded.b;
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+with u as (update g set b=b+1 returning a) merge into g using (values(1)) v(x) on v.x=g.a when matched then update set b=0;
+MERGE 1
+with u as (update g set b=b+1 returning a) merge into g using (values(1)) v(x) on v.x=g.a when matched then delete;
+MERGE 1
+with u as (delete from g returning a) merge into g using (values(1)) v(x) on v.x=g.a when matched then update set b=7 when not matched then insert values(1,8);
+MERGE 1
+with u as (update g set b=b+1 returning a) insert into g values(1,5) on conflict(a) do update set b=excluded.b+50;
+INSERT 0 1
+select * from g order by 1;
+ a | b  
+---+----
+ 1 | 55
+(1 row)
+
+\echo == self fk
+== self fk
+create table f(a int primary key, p int references f);
+CREATE TABLE
+insert into f values(1,1); insert into f values(2,3),(3,2); insert into f values(4,5); insert into f values(6,6),(7,99);
+INSERT 0 1
+INSERT 0 2
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(5) is not present in table "f".
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(99) is not present in table "f".
+update f set p=a; update f set a=a+10,p=p+10; update f set p=77 where a=11; select * from f order by 1;
+UPDATE 3
+UPDATE 3
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(77) is not present in table "f".
+ a  | p  
+----+----
+ 11 | 11
+ 12 | 12
+ 13 | 13
+(3 rows)
+
+insert into f select 30,31 union all select 31,30; delete from f where a in (30,31); delete from f where a=11; select * from f order by 1;
+INSERT 0 2
+DELETE 2
+DELETE 1
+ a  | p  
+----+----
+ 12 | 12
+ 13 | 13
+(2 rows)
+
+insert into f values(1,2) on conflict(a) do nothing; insert into f values(12,2) on conflict(a) do update set p=1234;
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(2) is not present in table "f".
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(1234) is not present in table "f".
+merge into f using (values(40,41)) v(x,y) on f.a=v.x when not matched then insert values(x,y);
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(41) is not present in table "f".
+merge into f using (values(12,41)) v(x,y) on f.a=v.x when matched then update set p=y;
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(41) is not present in table "f".
+update f set p=v.y from (values(12,41)) v(x,y) where f.a=v.x;
+ERROR:  insert or update on table "f" violates foreign key constraint "f_p_fkey"
+DETAIL:  Key (p)=(41) is not present in table "f".
+select * from f order by 1;
+ a  | p  
+----+----
+ 12 | 12
+ 13 | 13
+(2 rows)
+
+create table pa(a int primary key); create table ch(a int references pa); insert into pa values(1); insert into ch values(1);
+CREATE TABLE
+CREATE TABLE
+INSERT 0 1
+INSERT 0 1
+merge into pa using (values(1)) v(x) on v.x=pa.a when matched then delete; merge into pa using (values(1)) v(x) on v.x=pa.a when matched then update set a=5;
+ERROR:  update or delete on table "pa" violates foreign key constraint "ch_a_fkey" on table "ch"
+DETAIL:  Key (a)=(1) is still referenced from table "ch".
+ERROR:  update or delete on table "pa" violates foreign key constraint "ch_a_fkey" on table "ch"
+DETAIL:  Key (a)=(1) is still referenced from table "ch".
+update pa set a=6; insert into pa values(1) on conflict (a) do update set a=9; copy ch from stdin;
+ERROR:  update or delete on table "pa" violates foreign key constraint "ch_a_fkey" on table "ch"
+DETAIL:  Key (a)=(1) is still referenced from table "ch".
+ERROR:  update or delete on table "pa" violates foreign key constraint "ch_a_fkey" on table "ch"
+DETAIL:  Key (a)=(1) is still referenced from table "ch".
+ERROR:  insert or update on table "ch" violates foreign key constraint "ch_a_fkey"
+DETAIL:  Key (a)=(3) is not present in table "pa".
+select * from pa; select * from ch;
+ a 
+---
+ 1
+(1 row)
+
+ a 
+---
+ 1
+(1 row)
+
+\echo == trigger order with fk
+== trigger order with fk
+create function lg() returns trigger language plpgsql as $$ begin raise notice '% % %', tg_name, tg_op, new; return null; end $$;
+CREATE FUNCTION
+create trigger "A" after insert or update on ch for each row execute function lg(); create trigger z after insert or update on ch for each row execute function lg();
+CREATE TRIGGER
+CREATE TRIGGER
+insert into ch values(1),(2); insert into ch values(1); update ch set a=8;
+NOTICE:  A INSERT (1)
+NOTICE:  z INSERT (1)
+NOTICE:  A INSERT (2)
+ERROR:  insert or update on table "ch" violates foreign key constraint "ch_a_fkey"
+DETAIL:  Key (a)=(2) is not present in table "pa".
+NOTICE:  A INSERT (1)
+NOTICE:  z INSERT (1)
+INSERT 0 1
+NOTICE:  A UPDATE (8)
+ERROR:  insert or update on table "ch" violates foreign key constraint "ch_a_fkey"
+DETAIL:  Key (a)=(8) is not present in table "pa".
+\echo == from: several join rows
+== from: several join rows
+create table r(a int primary key,b int); insert into r values(1,0),(2,0); create table us(a int,b int); insert into us values(1,5),(1,6),(2,7);
+CREATE TABLE
+INSERT 0 2
+CREATE TABLE
+INSERT 0 3
+update r set b=us.b from us where us.a=r.a returning r.*, us.*; delete from r using us where us.a=r.a returning r.*,us.*;
+ a | b | a | b 
+---+---+---+---
+ 1 | 5 | 1 | 5
+ 2 | 7 | 2 | 7
+(2 rows)
+
+UPDATE 2
+ a | b | a | b 
+---+---+---+---
+ 1 | 5 | 1 | 5
+ 2 | 7 | 2 | 7
+(2 rows)
+
+DELETE 2
+\echo == partitions
+== partitions
+create table p(a int,b int) partition by list(a); create table p1 partition of p for values in(1); create table p2 partition of p for values in(2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into p values(1,1),(2,2);
+INSERT 0 2
+with u as (update p set a=3-a returning a,b) update p set b=b+10 returning a,b; select tableoid::regclass,* from p order by b;
+ a | b  
+---+----
+ 1 | 11
+ 2 | 12
+(2 rows)
+
+UPDATE 2
+ tableoid | a | b  
+----------+---+----
+ p1       | 1 | 11
+ p2       | 2 | 12
+(2 rows)
+
+with u as (update p set a=3-a returning a,b) delete from p returning a,b; select tableoid::regclass,* from p order by b;
+ a | b  
+---+----
+ 1 | 11
+ 2 | 12
+(2 rows)
+
+DELETE 2
+ tableoid | a | b 
+----------+---+---
+(0 rows)
+
+begin; update p set a=3-a; update p set a=3-a; select tableoid::regclass,* from p order by b; commit;
+BEGIN
+UPDATE 0
+UPDATE 0
+ tableoid | a | b 
+----------+---+---
+(0 rows)
+
+COMMIT
+update p set a=3-p.a from (values(1),(2)) v(x) where v.x=p.b; select tableoid::regclass,* from p order by b;
+UPDATE 0
+ tableoid | a | b 
+----------+---+---
+(0 rows)
+

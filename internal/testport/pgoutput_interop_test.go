@@ -1560,7 +1560,7 @@ func TestPort_PgoutputInteropPGToGoopgReplicaIdentityUsingIndex(t *testing.T) {
 // Before rung 13: subscriber rows had note=NULL (silent NULL-fill);
 // applications relying on DEFAULT for subscriber-side bookkeeping
 // columns would see all NULLs. After rung 13: the DefaultExpr captured
-// at CREATE TABLE time is evaluated through evalGenExpr and lands in
+// at CREATE TABLE time is evaluated through fillMissingDefaults and lands in
 // the heap.
 //
 // Negative pin: a separate column without a DEFAULT stays NULL — proves
@@ -1625,7 +1625,7 @@ func TestPort_PgoutputInteropPGToGoopgSubscriberExtraDefault(t *testing.T) {
 	psc.WaitForRow(t, "public.t", "id = 2 AND v = 'world' AND note = 'auto'", 1, 30*time.Second)
 
 	// Negative pin: bare has no DEFAULT, stays NULL. Catches a regression
-	// where applyDefaultsForMissing started overwriting every missing slot
+	// where fillMissingDefaults started overwriting every missing slot
 	// instead of only those whose column carries DefaultExpr.
 	psc.WaitForRow(t, "public.t", "bare IS NULL", 2, 5*time.Second)
 

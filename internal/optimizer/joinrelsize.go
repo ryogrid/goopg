@@ -852,7 +852,7 @@ func (s *searchCtx) fkParentRel(fk catalog.ForeignKey, pairs []joinKeyPair, remo
 				continue
 			}
 			tbl := s.relInfos[other].table
-			if tbl == nil || tbl.Name != fk.RefTable {
+			if tbl == nil || !fk.References(tbl) {
 				continue
 			}
 			return other, float64(s.relInfos[other].baseRows), true

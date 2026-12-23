@@ -386,7 +386,7 @@ func toastStore(ctx *Context, toastRel storage.RelFileNode, data []byte, compres
 		tuple.Header.SetNatts(len(toastCols))
 		tuple.Header.Infomask |= storage.HeapXmaxInvalid
 			// M0129-S8.3c: stamp the inserting command id (cmin).
-			tuple.Header.SetCmin(ctx.GetCurrentCommandId(true))
+			tuple.Header.SetCmin(ctx.outputCommandID())
 			if err := writeHeapTupleToRel(ctx, toastRel, tuple); err != nil {
 			return nil, err
 		}

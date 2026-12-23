@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/partition"
 )
 
 // Partition scheme of an appendrel (M0148-0001c3a9 slice 2).
@@ -32,6 +33,7 @@ import (
 // matches key expressions; ledgered).
 type partScheme struct {
 	parent *catalog.Table
+	desc   *partition.Desc
 	// parts are the partitions in PartitionDesc order, one per appendrel
 	// member in member order.
 	parts []*catalog.Table
@@ -49,8 +51,8 @@ type partScheme struct {
 
 // newPartScheme builds the scheme for parent expanded into leaves (already in
 // PartitionDesc order), or nil when the table is outside today's scope.
-func newPartScheme(parent *catalog.Table, leaves []*catalog.Table) *partScheme {
-	if parent == nil || len(parent.PartitionKey) == 0 || len(leaves) < 2 {
+func newPartScheme(desc *partition.Desc, parent *catalog.Table, leaves []*catalog.Table) *partScheme {
+	if parent == nil || !partitionsSound(desc) || len(parent.PartitionKey) == 0 || len(leaves) < 2 {
 		return nil
 	}
 	exprKey := false
@@ -61,9 +63,6 @@ func newPartScheme(parent *catalog.Table, leaves []*catalog.Table) *partScheme {
 	}
 	for _, l := range leaves {
 		if l.PartitionParentOID != parent.OID {
-			return nil
-		}
-		if _, ok := ownPartitionBound(l); !ok {
 			return nil
 		}
 	}
@@ -83,7 +82,7 @@ func newPartScheme(parent *catalog.Table, leaves []*catalog.Table) *partScheme {
 			return nil
 		}
 	}
-	return &partScheme{parent: parent, parts: leaves, keyPos: keyPos, exprKey: exprKey}
+	return &partScheme{parent: parent, desc: desc, parts: leaves, keyPos: keyPos, exprKey: exprKey}
 }
 
 // keyType is the i-th partition key column's type.
@@ -130,94 +129,8 @@ func partitionBoundsEqual(a, b *partScheme) bool {
 	if !samePartitionScheme(a, b) || len(a.parts) != len(b.parts) {
 		return false
 	}
-	kinds := make([]boundKind, len(a.keyPos))
-	for i := range kinds {
-		kinds[i] = partitionKeyBoundKind(a.parent, i)
-	}
-	for i := range a.parts {
-		ba, _ := ownPartitionBound(a.parts[i])
-		bb, _ := ownPartitionBound(b.parts[i])
-		if !boundsEqual(kinds, ba, bb) {
-			return false
-		}
-	}
-	return true
-}
-
-// boundsEqual compares two partitions' own bounds value by value.
-func boundsEqual(kinds []boundKind, a, b catalog.PartitionBound) bool {
-	if a.IsDefault || b.IsDefault {
-		return a.IsDefault && b.IsDefault
-	}
-	if a.IsHash || b.IsHash {
-		return a.IsHash && b.IsHash && a.Modulus == b.Modulus && a.Remainder == b.Remainder
-	}
-	if len(a.InValues) > 0 || len(b.InValues) > 0 {
-		return listBoundsEqual(kinds[0], a, b)
-	}
-	return rangeEdgeEqual(kinds, a.FromValues, b.FromValues, a.FromUnbounded, b.FromUnbounded, a.FromUnboundMax, b.FromUnboundMax) &&
-		rangeEdgeEqual(kinds, a.ToValues, b.ToValues, a.ToUnbounded, b.ToUnbounded, a.ToUnboundMax, b.ToUnboundMax)
-}
-
-func rangeEdgeEqual(kinds []boundKind, av, bv []string, au, bu, am, bm []bool) bool {
-	if len(av) != len(kinds) || len(bv) != len(kinds) {
-		return false
-	}
-	flag := func(f []bool, i int) bool { return i < len(f) && f[i] }
-	for i := range kinds {
-		ua, ub := flag(au, i), flag(bu, i)
-		if ua || ub {
-			if ua != ub || flag(am, i) != flag(bm, i) {
-				return false
-			}
-			continue
-		}
-		c, ok := compareBoundValue(kinds[i], av[i], bv[i])
-		if !ok || c != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-// listBoundsEqual: the same set of values, NULL included.
-func listBoundsEqual(k boundKind, a, b catalog.PartitionBound) bool {
-	collect := func(pb catalog.PartitionBound) (vals []string, hasNull bool) {
-		for i, raw := range pb.InValues {
-			if listValueIsNull(pb, i, raw) {
-				hasNull = true
-				continue
-			}
-			vals = append(vals, raw)
-		}
-		return
-	}
-	av, an := collect(a)
-	bv, bn := collect(b)
-	if an != bn {
-		return false
-	}
-	contains := func(set []string, v string) (bool, bool) {
-		for _, s := range set {
-			c, ok := compareBoundValue(k, s, v)
-			if !ok {
-				return false, false
-			}
-			if c == 0 {
-				return true, true
-			}
-		}
-		return false, true
-	}
-	for _, pair := range [][2][]string{{av, bv}, {bv, av}} {
-		for _, v := range pair[0] {
-			in, ok := contains(pair[1], v)
-			if !ok || !in {
-				return false
-			}
-		}
-	}
-	return true
+	same, err := partition.SameBounds(nil, a.desc, a.parts, b.desc, b.parts)
+	return same && err == nil
 }
 
 // partkeyEquiJoined is have_partkey_equi_join (joinrels.c): every partition

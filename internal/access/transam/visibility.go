@@ -124,7 +124,7 @@ func TupleVisible(h storage.HeapTupleHeader, snap Snapshot, currentXID storage.T
 	// IS_MULTI bit is set, h.Xmax is a MultiXactId (a row updated under a
 	// shared lock: an updater plus one or more lockers), not a transaction
 	// id — resolve the updater member so the self/snapshot checks below
-	// reason about the real xid. Mirrors executor.isConcurrentlyUpdated and
+	// reason about the real xid. Mirrors executor.heapTupleUpdateStatus and
 	// upstream HeapTupleSatisfiesMVCC's HEAP_XMAX_IS_MULTI handling.
 	effXmax := h.Xmax
 	if storage.IsHeapTupleXmaxMulti(h.Infomask) {

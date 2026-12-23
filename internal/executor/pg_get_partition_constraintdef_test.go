@@ -83,11 +83,8 @@ func TestPgGetPartitionConstraintdefUnknownOID(t *testing.T) {
 	}
 }
 
-// TestPgGetPartitionConstraintdefDefaultPartition pins the DEFAULT-partition
-// deferral: PG's real answer is a negation over every sibling partition's own
-// bound (get_qual_for_list, partbounds.c:4099-4225), which this slice does not
-// attempt. Returning NULL (rather than a wrong-but-plausible qual) is
-// deliberate per the design's return contract.
+// TestPgGetPartitionConstraintdefDefaultPartition: the constraint of a DEFAULT
+// partition negates the bounds of its siblings (get_qual_for_list).
 func TestPgGetPartitionConstraintdefDefaultPartition(t *testing.T) {
 	ctx, _, cleanup := newDDLFixture(t)
 	defer cleanup()
@@ -102,9 +99,9 @@ func TestPgGetPartitionConstraintdefDefaultPartition(t *testing.T) {
 		}
 	}
 
-	_, isNull := scalarText(t, ctx, "SELECT pg_get_partition_constraintdef('dp_def'::regclass)")
-	if !isNull {
-		t.Errorf("pg_get_partition_constraintdef on a DEFAULT partition: want NULL (deferred)")
+	got, _ := scalarText(t, ctx, "SELECT pg_get_partition_constraintdef('dp_def'::regclass)")
+	if want := "(NOT ((a IS NOT NULL) AND (a = 1)))"; got != want {
+		t.Errorf("pg_get_partition_constraintdef on a DEFAULT partition = %q, want %q", got, want)
 	}
 }
 
@@ -160,7 +157,7 @@ func TestPgGetPartitionConstraintdefHashSingleColumn(t *testing.T) {
 	if isNull {
 		t.Fatalf("got NULL, want a constraint def string")
 	}
-	want := fmt.Sprintf("satisfies_hash_partition(%d, 4, 0, a)", parentOID)
+	want := fmt.Sprintf("satisfies_hash_partition('%d'::oid, 4, 0, a)", parentOID)
 	if got != want {
 		t.Errorf("pg_get_partition_constraintdef = %q, want %q", got, want)
 	}

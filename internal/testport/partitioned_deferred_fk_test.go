@@ -31,7 +31,7 @@ func isFKErr(err error) bool {
 //
 // Root cause (tmp/ralph-handoffs/m0134-0005h-probe/report.md): the deferred
 // FK queue always records the partitioned ROOT's table name (FK definitions
-// live only on the root — checkFKInsertForConstraints,
+// live only on the root — fkEvent.run,
 // internal/executor/operators_fk.go), and the COMMIT-tier scan
 // (fullTableFKCheck, operators_fk.go) scanned ONLY that exact table object.
 // A partitioned root has zero physical blocks, so the scan found nothing and

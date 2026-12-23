@@ -40,6 +40,12 @@ func fireTriggers(ctx *Context, tbl *catalog.Table, timing, event string, oldRow
 // known: a column-specific `UPDATE OF` trigger is skipped unless updCols
 // names one of its columns (TriggerEnabled, trigger.c; M0146-0076).
 func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, oldRow, newRow Row, updCols map[string]bool) (Row, bool, error) {
+	return fireTriggersNamed(ctx, tbl, timing, event, oldRow, newRow, updCols, nil)
+}
+
+// fireTriggersNamed is fireTriggersCols for the triggers whose name pick admits;
+// nil admits all.
+func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, oldRow, newRow Row, updCols map[string]bool, pick func(string) bool) (Row, bool, error) {
 	rs := routineRegistry(ctx)
 	if rs == nil {
 		return newRow, true, nil
@@ -51,6 +57,9 @@ func fireTriggersCols(ctx *Context, tbl *catalog.Table, timing, event string, ol
 		trig := &tbl.Triggers[i]
 		if !trig.ForEachRow {
 			continue // row-level only; statement-level handled by fireStatementTriggers
+		}
+		if pick != nil && !pick(trig.Name) {
+			continue
 		}
 		if !triggerMatchesEvent(trig, timingLow, eventLow) || !triggerColumnsMatch(trig, eventLow, updCols) {
 			continue

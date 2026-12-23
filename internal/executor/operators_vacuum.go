@@ -89,7 +89,9 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 	// XID recorded by the ACL change until it commits/aborts. Design 0118-0098
 	// (intra-grant-inplace-db).
 	if len(vs.Targets) == 0 {
-		o.waitForDatabaseACLChange()
+		if err := o.waitForDatabaseACLChange(); err != nil {
+			return nil, err
+		}
 	}
 
 	// Freeze cutoffs (M0046-0005 + parity bundle 03-design F2/F3):
@@ -425,20 +427,23 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 // recorded by execCompatNoop when it processes the ACL change. WaitForXID
 // returns immediately when the recorded XID has already finished (or none was
 // recorded), so this is a no-op in the common case. Design 0118-0098.
-func (o *vacuumOp) waitForDatabaseACLChange() {
+func (o *vacuumOp) waitForDatabaseACLChange() error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok || o.ctx.TxnMgr == nil {
-		return
+		return nil
 	}
 	xid := im.DatabaseACLChangeXID()
 	if xid == storage.InvalidTransactionID || xid == o.ctx.Tx.XID {
-		return
+		return nil
 	}
 	qctx := o.ctx.Ctx
 	if qctx == nil {
 		qctx = context.Background()
 	}
-	_ = o.ctx.TxnMgr.WaitForXID(qctx, xid)
+	if werr := o.ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
+		return statementCanceled(werr)
+	}
+	return nil
 }
 
 // vacuumTarget is one relation to vacuum, tagged with whether the user named it

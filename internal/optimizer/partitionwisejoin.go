@@ -2,11 +2,11 @@ package optimizer
 
 import (
 	"math/bits"
-	"sort"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/partition"
 )
 
 // Partitionwise join (M0148-0001c3a9 slice 3).
@@ -581,7 +581,7 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 // rangePartitionsOrderedOn is partitions_are_ordered (partbounds.c) plus
 // build_partition_pathkeys' leading-key test for the shapes goopg recognises:
 // a RANGE table without a default partition, or a LIST table without
-// interleaved partitions (listPartitionsOrdered, slice 8), whose (first)
+// interleaved partitions, whose (first)
 // partition key column is col.
 func rangePartitionsOrderedOn(ps *partScheme, col *ColumnRef, pinned map[string]bool) bool {
 	if ps.exprKey {
@@ -604,23 +604,18 @@ func rangePartitionsOrderedOn(ps *partScheme, col *ColumnRef, pinned map[string]
 	if k < len(ps.keyPos) && !strings.EqualFold(col.Name, ps.parent.Columns[ps.keyPos[k]].Name) {
 		return false
 	}
+	// partitions_are_ordered: a default partition, or a LIST partition with a
+	// value between two of another one, has rows for several places. ps.parts
+	// is in the order of the bounds.
+	last := -1
 	for _, part := range ps.parts {
-		if b, ok := ownPartitionBound(part); !ok || b.IsDefault {
-			// partitions_are_ordered: a live default partition is
-			// interleaved with everything (RANGE and LIST alike).
+		i := ps.desc.Index(part.OID)
+		if i <= last || i == ps.desc.Bounds.DefaultIndex || ps.desc.Bounds.Interleaved[i] {
 			return false
 		}
+		last = i
 	}
-	switch {
-	case strings.EqualFold(ps.parent.PartitionMethod, "RANGE"):
-		// The plain Append emits ps.parts in order, so they must be in
-		// bound order — PartitionDesc order, which partitionDescOrder may
-		// have left undecided (rangePartsAscending, slice 10).
-		return rangePartsAscending(ps)
-	case strings.EqualFold(ps.parent.PartitionMethod, "LIST"):
-		return listPartitionsOrdered(ps)
-	}
-	return false
+	return ps.desc.Key.Strategy != partition.Hash
 }
 
 // stripPinnedPathkeys drops the leading pathkeys on constant-pinned columns
@@ -635,67 +630,6 @@ func stripPinnedPathkeys(keys []PathKey, pinned map[string]bool) []PathKey {
 		keys = keys[1:]
 	}
 	return keys
-}
-
-// rangePartsAscending reports whether a RANGE table's partitions, in
-// ps.parts order, have strictly ascending lower bounds (MINVALUE lowest,
-// MAXVALUE highest, compared column by column with the key types). An
-// uncomparable value declines.
-func rangePartsAscending(ps *partScheme) bool {
-	kinds := make([]boundKind, len(ps.keyPos))
-	for i := range kinds {
-		kinds[i] = partitionKeyBoundKind(ps.parent, i)
-	}
-	flag := func(f []bool, i int) bool { return i < len(f) && f[i] }
-	// cmp compares two lower bounds: -1, 0, +1; ok=false if undecidable.
-	cmp := func(a, b catalog.PartitionBound) (int, bool) {
-		if len(a.FromValues) != len(kinds) || len(b.FromValues) != len(kinds) {
-			return 0, false
-		}
-		for i := range kinds {
-			ra, rb := 0, 0 // -1 MINVALUE, +1 MAXVALUE, 0 a value
-			if flag(a.FromUnbounded, i) {
-				ra = -1
-				if flag(a.FromUnboundMax, i) {
-					ra = 1
-				}
-			}
-			if flag(b.FromUnbounded, i) {
-				rb = -1
-				if flag(b.FromUnboundMax, i) {
-					rb = 1
-				}
-			}
-			if ra != 0 || rb != 0 {
-				if ra != rb {
-					if ra < rb {
-						return -1, true
-					}
-					return 1, true
-				}
-				continue
-			}
-			c, ok := compareBoundValue(kinds[i], a.FromValues[i], b.FromValues[i])
-			if !ok {
-				return 0, false
-			}
-			if c != 0 {
-				return c, true
-			}
-		}
-		return 0, true
-	}
-	for j := 1; j < len(ps.parts); j++ {
-		a, ok1 := ownPartitionBound(ps.parts[j-1])
-		b, ok2 := ownPartitionBound(ps.parts[j])
-		if !ok1 || !ok2 {
-			return false
-		}
-		if c, ok := cmp(a, b); !ok || c >= 0 {
-			return false
-		}
-	}
-	return true
 }
 
 // constPinnedColumns is the set of (lower-cased) column names the restriction
@@ -722,67 +656,6 @@ func constPinnedColumns(restriction Expr) map[string]bool {
 		}
 	}
 	return out
-}
-
-// listPartitionsOrdered is create_list_bounds' interleaved_parts test
-// (partbounds.c) as partitions_are_ordered reads it: with every non-NULL
-// value of every partition sorted, the partitions' positions must never step
-// back (a partition whose values straddle another's is interleaved), and the
-// partition accepting NULL may hold nothing else (NULLs sort after every
-// value, so it must be the NULL-only last partition). Positions are
-// ps.parts' (PartitionDesc order) — the order the plain Append emits — so the
-// test verifies exactly the order it licenses. A value that cannot be
-// compared declines (M0148-0001c3a10 slice 8).
-func listPartitionsOrdered(ps *partScheme) bool {
-	type datum struct {
-		raw  string
-		part int
-	}
-	kind := partitionKeyBoundKind(ps.parent, 0)
-	var vals []datum
-	nullPart := -1
-	for j, part := range ps.parts {
-		b, ok := ownPartitionBound(part)
-		if !ok {
-			return false
-		}
-		for i, raw := range b.InValues {
-			if listValueIsNull(b, i, raw) {
-				nullPart = j
-				continue
-			}
-			vals = append(vals, datum{raw: raw, part: j})
-		}
-	}
-	if nullPart >= 0 {
-		if nullPart != len(ps.parts)-1 {
-			return false
-		}
-		for _, v := range vals {
-			if v.part == nullPart {
-				return false
-			}
-		}
-	}
-	var cmpErr bool
-	sort.SliceStable(vals, func(a, b int) bool {
-		c, ok := compareBoundValue(kind, vals[a].raw, vals[b].raw)
-		if !ok {
-			cmpErr = true
-		}
-		return c < 0
-	})
-	if cmpErr {
-		return false
-	}
-	last := -1
-	for _, v := range vals {
-		if v.part < last {
-			return false
-		}
-		last = v.part
-	}
-	return true
 }
 
 // addMergeAppendRelChildPaths is generate_orderedappend_paths' Merge Append

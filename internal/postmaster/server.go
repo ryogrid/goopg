@@ -809,7 +809,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// Start the apply-worker auto-launcher if logical replication
 	// is wired. M0103-0002. Lifetime is bound to runCtx so a STOP
 	// from the control plane drains every in-flight apply worker.
-	if s.applyLauncher != nil {
+	if s.applyLauncher != nil && s.maxLogicalReplicationWorkers() > 0 {
 		go s.applyLauncher.Run(runCtx)
 	}
 
@@ -1157,6 +1157,19 @@ func (s *Server) summarizeWALEnabled() bool {
 	}
 	v, ok := s.cfg.Registry.Get("summarize_wal")
 	return ok && v.Display() == "on"
+}
+
+// maxLogicalReplicationWorkers: with none, PostgreSQL starts no launcher
+// (ApplyLauncherRegister).
+func (s *Server) maxLogicalReplicationWorkers() int {
+	if s.cfg.Registry != nil {
+		if v, ok := s.cfg.Registry.Get("max_logical_replication_workers"); ok {
+			if n, err := strconv.Atoi(v.Value); err == nil {
+				return n
+			}
+		}
+	}
+	return 4
 }
 
 func (s *Server) stopControlPlane() {
@@ -2360,7 +2373,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// client that abandons a connection mid-transaction — e.g. pgbench dropping
 	// a connection after a client-level abort — leaves its XID in-progress
 	// forever, deadlocking every concurrent backend waiting on it via
-	// epqWait → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
+	// waitForRowHolder → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
 	defer s.rollbackOpenTxnOnTeardown(connTx, logger)
 	// A backend's portals go before its transaction is rolled back
 	// (AtAbort_Portals at proc exit): their plans close and their temp files

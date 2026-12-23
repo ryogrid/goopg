@@ -1,0 +1,311 @@
+-- Checks and actions of foreign keys.
+create schema fk1; set search_path=fk1;
+CREATE SCHEMA
+SET
+create table pa(a int primary key, b int unique, c int);
+CREATE TABLE
+create table ch(id int primary key, a bigint references pa on update cascade on delete cascade, b int references pa(b) on update set null);
+CREATE TABLE
+create table cd(id int, a int default 9 references pa on update set default);
+CREATE TABLE
+create table cn(id int, a int references pa);
+CREATE TABLE
+create table cr(id int, a int references pa on update restrict);
+CREATE TABLE
+insert into pa select i,i,i from generate_series(1,9) i;
+INSERT 0 9
+insert into ch values(1,1,1),(2,2,2); insert into cd values(1,3); insert into cn values(1,4); insert into cr values(1,5);
+INSERT 0 2
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+update pa set a=11,b=11 where a=1; select * from ch order by 1;
+UPDATE 1
+ id | a  | b 
+----+----+---
+  1 | 11 |  
+  2 |  2 | 2
+(2 rows)
+
+update pa set a=12 where a=2; select * from ch order by 1;
+UPDATE 1
+ id | a  | b 
+----+----+---
+  1 | 11 |  
+  2 | 12 | 2
+(2 rows)
+
+update pa set c=0; update pa set b=20 where a=12; select * from ch order by 1;
+UPDATE 9
+UPDATE 1
+ id | a  | b 
+----+----+---
+  1 | 11 |  
+  2 | 12 |  
+(2 rows)
+
+update pa set a=13 where a=3; select * from cd;
+UPDATE 1
+ id | a 
+----+---
+  1 | 9
+(1 row)
+
+update pa set a=14 where a=4;
+ERROR:  update or delete on table "pa" violates foreign key constraint "cn_a_fkey" on table "cn"
+DETAIL:  Key (a)=(4) is still referenced from table "cn".
+update pa set a=15 where a=5;
+ERROR:  update or delete on table "pa" violates RESTRICT setting of foreign key constraint "cr_a_fkey" on table "cr"
+DETAIL:  Key (a)=(5) is referenced from table "cr".
+update pa set a=a where a=4;
+UPDATE 1
+delete from pa where a=9; delete from pa where a=11; select * from ch order by 1;
+ERROR:  update or delete on table "pa" violates foreign key constraint "cd_a_fkey" on table "cd"
+DETAIL:  Key (a)=(9) is still referenced from table "cd".
+DELETE 1
+ id | a  | b 
+----+----+---
+  2 | 12 |  
+(1 row)
+
+insert into pa values(4,99,1) on conflict(a) do update set a=44;
+ERROR:  update or delete on table "pa" violates foreign key constraint "cn_a_fkey" on table "cn"
+DETAIL:  Key (a)=(4) is still referenced from table "cn".
+merge into pa using (values(4)) v(x) on pa.a=v.x when matched then update set a=45;
+ERROR:  update or delete on table "pa" violates foreign key constraint "cn_a_fkey" on table "cn"
+DETAIL:  Key (a)=(4) is still referenced from table "cn".
+merge into pa using (values(12)) v(x) on pa.a=v.x when matched then update set a=46; select * from ch order by 1;
+MERGE 1
+ id | a  | b 
+----+----+---
+  2 | 46 |  
+(1 row)
+
+update pa set a=47 from (values(4)) v(x) where pa.a=v.x;
+ERROR:  update or delete on table "pa" violates foreign key constraint "cn_a_fkey" on table "cn"
+DETAIL:  Key (a)=(4) is still referenced from table "cn".
+create function chg() returns trigger language plpgsql as $$ begin new.a=new.a+100; return new; end $$;
+CREATE FUNCTION
+create trigger t before update on pa for each row execute function chg();
+CREATE TRIGGER
+update pa set c=7 where a=46; select * from ch order by 1; update pa set c=7 where a=4;
+UPDATE 1
+ id |  a  | b 
+----+-----+---
+  2 | 146 |  
+(1 row)
+
+ERROR:  update or delete on table "pa" violates foreign key constraint "cn_a_fkey" on table "cn"
+DETAIL:  Key (a)=(4) is still referenced from table "cn".
+drop trigger t on pa;
+DROP TRIGGER
+\echo == self
+== self
+create table s(a int primary key, p int references s on update cascade on delete set null);
+CREATE TABLE
+insert into s values(1,null),(2,1),(3,2); update s set a=a*10; select * from s order by 1; update s set a=5 where a=10; select * from s order by 1;
+INSERT 0 3
+UPDATE 3
+ a  | p  
+----+----
+ 10 |   
+ 20 | 10
+ 30 | 20
+(3 rows)
+
+UPDATE 1
+ a  | p  
+----+----
+  5 |   
+ 20 |  5
+ 30 | 20
+(3 rows)
+
+delete from s where a=5; select * from s order by 1;
+DELETE 1
+ a  | p  
+----+----
+ 20 |   
+ 30 | 20
+(2 rows)
+
+\echo == deferred
+== deferred
+create table d(a int references pa deferrable initially deferred);
+CREATE TABLE
+insert into d values(7);
+INSERT 0 1
+begin; update pa set a=70 where a=7; select 1; update pa set a=7 where a=70; commit;
+BEGIN
+UPDATE 1
+ ?column? 
+----------
+        1
+(1 row)
+
+UPDATE 1
+COMMIT
+select a from pa where a in (7,70); drop table d;
+ a 
+---
+ 7
+(1 row)
+
+DROP TABLE
+\echo == partitions
+== partitions
+create table p(a int primary key, x int) partition by list(a); create table p1 partition of p for values in(1,11); create table p2 partition of p for values in(2,22);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table rp(a int references p on update cascade); create table rn(a int references p); 
+CREATE TABLE
+CREATE TABLE
+insert into p values(1),(2); insert into rp values(1); insert into rn values(2);
+INSERT 0 2
+INSERT 0 1
+INSERT 0 1
+update p set a=22 where a=1; select * from rp; select tableoid::regclass,* from p;
+UPDATE 1
+ a  
+----
+ 22
+(1 row)
+
+ tableoid | a  | x 
+----------+----+---
+ p2       |  2 |  
+ p2       | 22 |  
+(2 rows)
+
+update p set a=11 where a=2; update p set a=11 where a=22; select * from rp;
+ERROR:  update or delete on table "p" violates foreign key constraint "rn_a_fkey" on table "rn"
+DETAIL:  Key (a)=(2) is still referenced from table "rn".
+UPDATE 1
+ a  
+----
+ 11
+(1 row)
+
+delete from p where a=2; delete from p where a=11;
+ERROR:  update or delete on table "p2" violates foreign key constraint "rn_a_fkey_2" on table "rn"
+DETAIL:  Key (a)=(2) is still referenced from table "rn".
+ERROR:  update or delete on table "p1" violates foreign key constraint "rp_a_fkey_1" on table "rp"
+DETAIL:  Key (a)=(11) is still referenced from table "rp".
+create table rl(a int references p1); insert into rl values(11); 
+CREATE TABLE
+INSERT 0 1
+update p set a=22 where a=11; update p1 set a=1 where a=11;
+ERROR:  update or delete on table "p1" violates foreign key constraint "rl_a_fkey" on table "rl"
+DETAIL:  Key (a)=(11) is still referenced from table "rl".
+ERROR:  update or delete on table "p1" violates foreign key constraint "rl_a_fkey" on table "rl"
+DETAIL:  Key (a)=(11) is still referenced from table "rl".
+\echo == middle
+== middle
+create table m(a int, b int, primary key(a,b)) partition by list(a); create table m1 partition of m for values in(1,2) partition by list(b); create table m11 partition of m1 for values in(1); create table m12 partition of m1 for values in(2);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create table rm(a int,b int, constraint rm_fkey foreign key(a,b) references m1); insert into m values(1,1); update m set b=2; insert into rm values(1,1); update m set a=2; update m1 set b=2;
+CREATE TABLE
+INSERT 0 1
+ERROR:  cannot move tuple across partitions when a non-root ancestor of the source partition is directly referenced in a foreign key
+DETAIL:  A foreign key points to ancestor "m1" but not the root ancestor "m".
+HINT:  Consider defining the foreign key on table "m".
+INSERT 0 1
+ERROR:  update or delete on table "m11" violates foreign key constraint "rm_fkey_1" on table "rm"
+DETAIL:  Key (a, b)=(1, 1) is still referenced from table "rm".
+ERROR:  update or delete on table "m1" violates foreign key constraint "rm_fkey" on table "rm"
+DETAIL:  Key (a, b)=(1, 1) is still referenced from table "rm".
+\echo == names in two schemas
+== names in two schemas
+create schema fk2; create table fk2.pa(a int primary key); create table fk2.x(a int references fk2.pa); create table y(a int references fk2.pa);
+CREATE SCHEMA
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+insert into fk2.pa values(100); insert into fk2.x values(100); insert into y values(100); insert into y values(4); insert into fk2.x values(4);
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+ERROR:  insert or update on table "y" violates foreign key constraint "y_a_fkey"
+DETAIL:  Key (a)=(4) is not present in table "pa".
+ERROR:  insert or update on table "x" violates foreign key constraint "x_a_fkey"
+DETAIL:  Key (a)=(4) is not present in table "pa".
+delete from fk2.pa; select conname, confrelid::regclass, pg_get_constraintdef(oid) from pg_constraint where conname in('x_a_fkey','y_a_fkey') order by 1;
+ERROR:  update or delete on table "pa" violates foreign key constraint "x_a_fkey" on table "x"
+DETAIL:  Key (a)=(100) is still referenced from table "x".
+ conname  | confrelid |         pg_get_constraintdef         
+----------+-----------+--------------------------------------
+ x_a_fkey | fk2.pa    | FOREIGN KEY (a) REFERENCES fk2.pa(a)
+ y_a_fkey | fk2.pa    | FOREIGN KEY (a) REFERENCES fk2.pa(a)
+(2 rows)
+
+alter table fk2.pa rename to pb; insert into y values(5); select pg_get_constraintdef(oid) from pg_constraint where conname='y_a_fkey';
+ALTER TABLE
+ERROR:  insert or update on table "y" violates foreign key constraint "y_a_fkey"
+DETAIL:  Key (a)=(5) is not present in table "pb".
+         pg_get_constraintdef         
+--------------------------------------
+ FOREIGN KEY (a) REFERENCES fk2.pb(a)
+(1 row)
+
+truncate fk2.pb; truncate pa;
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "x" references "pb".
+HINT:  Truncate table "x" at the same time, or use TRUNCATE ... CASCADE.
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "ch" references "pa".
+HINT:  Truncate table "ch" at the same time, or use TRUNCATE ... CASCADE.
+\echo == cascades run triggers and keep indexes
+== cascades run triggers and keep indexes
+create table t1(a int primary key); create table t2(id int primary key, a int references t1 on delete cascade); create table t3(a int references t2 on delete set null);
+CREATE TABLE
+CREATE TABLE
+CREATE TABLE
+create index on t3(a); insert into t1 values(1),(2); insert into t2 values(1,1),(2,2); insert into t3 values(1),(2);
+CREATE INDEX
+INSERT 0 2
+INSERT 0 2
+INSERT 0 2
+create function say() returns trigger language plpgsql as $$ begin raise notice '% % % % %', tg_when, tg_op, tg_table_name, old, new; return coalesce(new,old); end $$;
+CREATE FUNCTION
+create trigger b before delete on t2 for each row execute function say(); create trigger a after delete on t2 for each row execute function say();
+CREATE TRIGGER
+CREATE TRIGGER
+create trigger b before update on t3 for each row execute function say();
+CREATE TRIGGER
+delete from t1 where a=1; select * from t2; select * from t3; insert into t2 values(1,2); insert into t3 values(1);
+NOTICE:  BEFORE DELETE t2 (1,1) <NULL>
+NOTICE:  BEFORE UPDATE t3 (1) ()
+NOTICE:  AFTER DELETE t2 (1,1) <NULL>
+DELETE 1
+ id | a 
+----+---
+  2 | 2
+(1 row)
+
+ a 
+---
+ 2
+  
+(2 rows)
+
+INSERT 0 1
+INSERT 0 1
+\echo == copy
+== copy
+copy t2 from stdin;
+ERROR:  insert or update on table "t2" violates foreign key constraint "t2_a_fkey"
+DETAIL:  Key (a)=(77) is not present in table "t1".
+copy t2 from stdin;
+COPY 1
+select * from t2 order by 1;
+ id | a 
+----+---
+  1 | 2
+  2 | 2
+  7 | 2
+(3 rows)
+

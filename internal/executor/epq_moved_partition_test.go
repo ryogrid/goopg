@@ -10,88 +10,20 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// TestEPQSlotMovedToAnotherPartitionDetectsSentinel verifies that
-// epqSlotMovedToAnotherPartition returns true exactly when the heap
-// tuple at (rel, blk, slot) was stamped via
-// storage.PageSetHeapTupleMovedPartition (the cross-partition UPDATE
-// path).  Without this guard, EPQ retries that walk to a deleted
-// tuple silently skip the row instead of raising the upstream
-// `tuple to be locked was already moved to another partition due to
-// concurrent update` error — which is exactly the divergence
-// captured against PostgreSQL's partition-key-update-1 spec.
-// M0100-0005n.
-func TestEPQSlotMovedToAnotherPartitionDetectsSentinel(t *testing.T) {
-	rel := storage.RelFileNode{DBOid: 1, RelOid: 999}
-	ctx := newPoolBackedContext(t, rel)
-
-	const blk storage.BlockNumber = 0
-
-	// Build a page in the buffer pool with one tuple, then stamp the
-	// moved-partition sentinel via the storage primitive.
-	pin, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-	if err != nil {
-		t.Fatalf("pin: %v", err)
-	}
-	pin.Lock()
-	tuple := storage.NewHeapTuple(storage.TransactionID(100), storage.InvalidTransactionID, []byte("v"))
-	slot, err := storage.PageAddHeapTuple(pin.Page(), tuple)
-	if err != nil {
-		t.Fatalf("PageAddHeapTuple: %v", err)
-	}
-	if err := storage.PageSetHeapTupleMovedPartition(pin.Page(), slot, storage.TransactionID(42)); err != nil {
-		t.Fatalf("PageSetHeapTupleMovedPartition: %v", err)
-	}
-	pin.Unlock()
-	ctx.Pool.Unpin(pin)
-
-	if !epqSlotMovedToAnotherPartition(ctx, rel, blk, slot) {
-		t.Fatal("epqSlotMovedToAnotherPartition = false, want true after sentinel stamp")
-	}
-}
-
-// TestEPQSlotMovedToAnotherPartitionRejectsPlainXmax — a tuple stamped
-// only with PageSetHeapTupleXmax (normal in-place / same-partition
-// UPDATE) must NOT trigger the moved-partition error path.
-func TestEPQSlotMovedToAnotherPartitionRejectsPlainXmax(t *testing.T) {
-	rel := storage.RelFileNode{DBOid: 1, RelOid: 998}
-	ctx := newPoolBackedContext(t, rel)
-
-	const blk storage.BlockNumber = 0
-	pin, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-	if err != nil {
-		t.Fatalf("pin: %v", err)
-	}
-	pin.Lock()
-	tuple := storage.NewHeapTuple(storage.TransactionID(100), storage.InvalidTransactionID, []byte("v"))
-	slot, err := storage.PageAddHeapTuple(pin.Page(), tuple)
-	if err != nil {
-		t.Fatalf("PageAddHeapTuple: %v", err)
-	}
-	if err := storage.PageSetHeapTupleXmax(pin.Page(), slot, storage.TransactionID(42)); err != nil {
-		t.Fatalf("PageSetHeapTupleXmax: %v", err)
-	}
-	pin.Unlock()
-	ctx.Pool.Unpin(pin)
-
-	if epqSlotMovedToAnotherPartition(ctx, rel, blk, slot) {
-		t.Fatal("epqSlotMovedToAnotherPartition = true on plain xmax stamp; sentinel must require explicit CTID write")
-	}
-}
-
 // TestErrMovedToAnotherPartitionShape pins the canonical SQLSTATE and
 // MESSAGE — IsolationRunner asserts byte-identical output against
 // upstream's partition-key-update-1 expected file (`ERROR:  tuple to
 // be locked was already moved to another partition due to concurrent
-// update`), so this string must not drift.  Code 0A000 mirrors
-// upstream's `errcode_for_partition` raise in heapam.c.
+// update`), so this string must not drift. The code is that of heapam_tuple_lock and
+// ExecUpdate: a client that retries serialization failures retries this too.
 func TestErrMovedToAnotherPartitionShape(t *testing.T) {
 	err := errMovedToAnotherPartition(0)
 	var ee *ExecError
 	if !errors.As(err, &ee) {
 		t.Fatalf("type = %T, want *ExecError", err)
 	}
-	if ee.Code != "0A000" {
-		t.Errorf("Code = %q, want %q", ee.Code, "0A000")
+	if ee.Code != "40001" {
+		t.Errorf("Code = %q, want %q", ee.Code, "40001")
 	}
 	want := "tuple to be locked was already moved to another partition due to concurrent update"
 	if ee.Message != want {
@@ -105,8 +37,7 @@ func TestErrMovedToAnotherPartitionShape(t *testing.T) {
 // Upstream heap_delete calls HeapTupleHeaderSetCmax (heapam.c:3065)
 // unconditionally and only then adds HeapTupleHeaderSetMovedPartitions
 // (heapam.c:3071) — the sentinel is an addition to the normal delete stamp, not
-// a replacement. goopg's three cross-partition stamp sites (MERGE's
-// mergeApplyUpdate plus the two plain-UPDATE sites in operators_storage.go)
+// a replacement. goopg's cross-partition stamp sites
 // previously wrote only the sentinel, so the tuple's stale t_cid — the cmin of
 // whichever command inserted it — was left standing in for cmax. When that
 // stale value happened to be >= the deleting transaction's current command id,
@@ -203,7 +134,7 @@ func TestStampMovedPartitionOldTupleWritesCmax(t *testing.T) {
 		}
 		// The sentinel CTID must survive the cmax write — EPQ's
 		// moved-partition detection depends on it.
-		if !epqSlotMovedToAnotherPartition(ctx, rel, blk, slot) {
+		if !storage.IsMovedToAnotherPartition(h.CTID) {
 			t.Error("moved-partition sentinel lost after the cmax stamp")
 		}
 		// The deleting transaction's next statement must NOT see the row.

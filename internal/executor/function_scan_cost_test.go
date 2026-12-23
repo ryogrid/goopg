@@ -1,6 +1,9 @@
 package executor
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 // TestFunctionScanCostsMatchPG pins M0149-0001h1a80 against PG 18.3's
 // cost_functionscan: the call's evaluation is startup cost, each returned
@@ -25,4 +28,14 @@ func TestFunctionScanCostsMatchPG(t *testing.T) {
 			t.Errorf("%s:\n got %q\nwant %q", sql, got, want)
 		}
 	}
+}
+
+func datumToString(d Datum) string {
+	if d.Kind == KindInt {
+		return fmt.Sprintf("%d", d.Int)
+	}
+	if d.Kind == KindString {
+		return d.StringValue()
+	}
+	return ""
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/partition"
 )
 
 // ModifyTree describes the target of an UPDATE or DELETE that has foreign tables
@@ -137,7 +138,7 @@ func modifyTreeOf(cat catalog.Catalog, tbl *catalog.Table, only bool) []*catalog
 	if tbl.PartitionMethod != "" {
 		members = collectAllPartitionLeaves(im, tbl, currentPartitionDetachEpoch(cat))
 	} else {
-		members = append([]*catalog.Table{tbl}, collectInheritanceDescendants(im, tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
+		members = append([]*catalog.Table{tbl}, im.AllInheritors(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid), currentTempOwner(cat))...)
 		if len(members) == 1 {
 			return nil
 		}
@@ -385,14 +386,24 @@ func withPartitionTriggers(cat catalog.Catalog, tbl *catalog.Table) *catalog.Tab
 }
 
 // RetargetTableOid returns exprs with to as the tableoid of a row from
-// partition or child to of from.
+// partition or child to of from, the target of the statement. Other relations
+// of the statement keep theirs.
 func RetargetTableOid(exprs []Expr, from, to uint32) []Expr {
 	out := make([]Expr, len(exprs))
 	for i, e := range exprs {
 		out[i] = e
+		reads := false
+		walkExprRefs(e, scopeIgnore, exprVisitor{Visit: func(n Expr) bool {
+			_, is := n.(*TableOidExpr)
+			reads = reads || is
+			return true
+		}})
+		if !reads {
+			continue
+		}
 		if c, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {
-			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from {
-				return &TableOidExpr{pos: t.pos, TableOID: to}
+			if t, ok := n.(*TableOidExpr); ok && t.TableOID == from && t.SourceTableIdx <= 1 {
+				return &TableOidExpr{pos: t.pos, TableOID: to, SourceTableIdx: t.SourceTableIdx}
 			}
 			return n
 		}}); ok {
@@ -445,10 +456,15 @@ func keyExcluded(im *catalog.InMemory, root, parent, child *catalog.Table, pred 
 		return false
 	}
 	key := slices.IndexFunc(root.Columns, func(c catalog.Column) bool { return !c.Dropped && strings.EqualFold(c.Name, parent.PartitionKey[0]) })
-	bound, ok := ownPartitionBound(child)
-	if key < 0 || !ok {
+	desc := describePartitions(im, parent)
+	if key < 0 || desc == nil {
 		return false
 	}
+	at := desc.Index(child.OID)
+	if at < 0 || desc.Spec(at) == nil {
+		return false
+	}
+	bound := desc.Spec(at)
 	integer := false
 	if t := root.Columns[key].Type; isIntegerType(t) {
 		integer = true
@@ -476,13 +492,12 @@ func keyExcluded(im *catalog.InMemory, root, parent, child *catalog.Table, pred 
 	}
 	// other reports that a row with this key is not in child.
 	other := func(v string) bool {
-		var at *catalog.Table
-		if parent.PartitionMethod == "LIST" {
-			at = im.FindPartitionForValue(parent.OID, v, db)
-		} else {
-			at = im.FindRangePartitionForDatums(parent.OID, []string{v}, db)
+		val, err := desc.Key.Cols[0].Input(nil, v)
+		if err != nil {
+			return false
 		}
-		return at == nil || at.OID != child.OID
+		in, err := desc.Accepts(nil, at, []partition.Value{val})
+		return !in && err == nil
 	}
 	// compared reports that no key of child is <op> v.
 	compared := func(op parser.OpCode, v string) bool {
@@ -490,7 +505,7 @@ func keyExcluded(im *catalog.InMemory, root, parent, child *catalog.Table, pred 
 			return other(v)
 		}
 		c, err := strconv.ParseInt(v, 10, 64)
-		if !integer || err != nil || bound.IsDefault {
+		if !integer || err != nil || bound.Default {
 			return false
 		}
 		holds := func(k int64) bool {
@@ -509,26 +524,19 @@ func keyExcluded(im *catalog.InMemory, root, parent, child *catalog.Table, pred 
 			return true
 		}
 		if parent.PartitionMethod == "LIST" {
-			for i, s := range bound.InValues {
-				if listValueIsNull(bound, i, s) {
-					continue // no comparison holds for NULL
-				}
-				if k, err := strconv.ParseInt(s, 10, 64); err != nil || holds(k) {
+			for _, k := range bound.Values {
+				// No comparison holds for NULL.
+				if k.Kind != partition.Null && holds(k.Int) {
 					return false
 				}
 			}
 			return true
 		}
-		if len(bound.FromValues) != 1 || len(bound.ToValues) != 1 {
-			return false
-		}
 		switch op {
 		case parser.OpLt, parser.OpLe:
-			lo, err := strconv.ParseInt(bound.FromValues[0], 10, 64)
-			return err == nil && !holds(lo)
+			return bound.Lower[0].Kind == partition.Finite && !holds(bound.Lower[0].Int)
 		case parser.OpGt, parser.OpGe:
-			hi, err := strconv.ParseInt(bound.ToValues[0], 10, 64)
-			return err == nil && !holds(hi-1)
+			return bound.Upper[0].Kind == partition.Finite && !holds(bound.Upper[0].Int-1)
 		}
 		return false
 	}
