@@ -1207,6 +1207,7 @@ type baseRelInfo struct {
 //
 // (M0077-0002 / Slice B.)
 func estimateBaseRelInfo(binding rangeBinding, scan Node, local Expr) baseRelInfo {
+	binding.table, binding.base = binding.relation(), nil
 	info := baseRelInfo{
 		bindingIdx:     -1,
 		sourceIdx:      binding.sourceIdx,

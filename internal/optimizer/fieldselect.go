@@ -46,7 +46,9 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 		if row, isRow := arg.(*RowExpr); isRow {
 			for i, el := range row.Elems {
 				name := fieldSelectElemName(el)
-				if pulled != nil {
+				if i < len(row.Aliases) {
+					name = row.Aliases[i]
+				} else if pulled != nil {
 					name = pulled.names[i]
 				}
 				if strings.EqualFold(name, field) {

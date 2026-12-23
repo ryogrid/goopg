@@ -1023,6 +1023,20 @@ func tableSchemaWithSource(t *catalog.Table, sourceIdx int16) Schema {
 	return out
 }
 
+// memberSchema is tableSchemaWithSource for a partition or child of parent,
+// which the FROM item rv names.
+func memberSchema(rv parser.RangeVar, parent, member *catalog.Table, sourceIdx int16) Schema {
+	out := tableSchemaWithSource(member, sourceIdx)
+	for i, alias := range rv.Columns {
+		for k := range out {
+			if out[k].Name == parent.Columns[i].Name {
+				out[k].Alias = alias
+			}
+		}
+	}
+	return out
+}
+
 // tooManyColumnAliases is ERRCODE_INVALID_COLUMN_REFERENCE with no error
 // position, as buildRelationAliases raises it (M0146-0028g).
 func tooManyColumnAliases(alias string, have, want int) error {
@@ -2216,7 +2230,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			}
 			if len(ctx.bindings) == 1 {
 				rewritten, alwaysFalse := reduceNotNullQuals(pred,
-					ctx.bindings[0].table, int(ctx.bindings[0].sourceIdx))
+					ctx.bindings[0].relation(), int(ctx.bindings[0].sourceIdx))
 				switch {
 				case alwaysFalse:
 					// The childless Result the chooser arm builds, for
@@ -3442,7 +3456,7 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 		}
 		seen[key] = len(out) + 1
 		out = append(out, LockedRel{
-			Table: b.table, Alias: b.alias,
+			Table: b.relation(), Alias: b.alias,
 			Strength: strength, WaitPolicy: policy,
 			ColOffset: b.offset,
 			RTID:      b.rtid,
@@ -5352,31 +5366,25 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx, rtid: rtid}
 	baseSchema := tableSchemaWithSource(tbl, sourceIdx)
 	// Apply column alias renaming from FROM tbl AS alias (col1, col2, ...).
-	// The parser stores the alias list in rv.Columns; here we rename both
-	// the resolve-context schema AND the rangeBinding's table columns so
-	// that expandStarTarget (which iterates b.table.Columns) also picks up
-	// the aliases. Without the table rename SELECT * would show original
-	// column names (e.g. "i | j | t" instead of "a | b | c"). M0097-0054.
+	// The parser stores the alias list in rv.Columns. The names of the query
+	// find the columns, but the plan of a table has the table's own names:
+	// indexes, statistics and constraints are matched by them, and an alias
+	// can be the name of another column.
 	if len(rv.Columns) > 0 {
-		renamed := make(Schema, len(baseSchema))
-		copy(renamed, baseSchema)
-		for i, colName := range rv.Columns {
-			if i < len(renamed) {
+		if tbl.View != nil && !tbl.IsMatView {
+			renamed := make(Schema, len(baseSchema))
+			copy(renamed, baseSchema)
+			for i, colName := range rv.Columns {
 				renamed[i].Name = colName
 			}
-		}
-		baseSchema = renamed
-		// Also rename the table's column list so expandStarTarget uses the aliases.
-		renamedTbl := *tbl
-		renamedCols := make([]catalog.Column, len(tbl.Columns))
-		copy(renamedCols, tbl.Columns)
-		for i, colName := range rv.Columns {
-			if i < len(renamedCols) {
-				renamedCols[i].Name = colName
+			baseSchema = renamed
+		} else {
+			b.base = tbl
+			for i, colName := range rv.Columns {
+				baseSchema[i].Alias = colName
 			}
 		}
-		renamedTbl.Columns = renamedCols
-		b.table = &renamedTbl
+		b.table = aliasedTable(rv, tbl)
 	}
 	ctx := newResolveContext([]rangeBinding{b}, baseSchema, ps)
 	// A-01(ii) cut 2: carry the statement scope so TABLE-sample and
@@ -5537,7 +5545,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				if alias == "" {
 					alias = strings.ToLower(tbl.Name)
 				}
-				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: tableSchemaWithSource(leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
+				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: memberSchema(rv, tbl, leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
 					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
 				scope.setMember(rtid, rtid)
 				b.singleLeafOID = leaf.OID
@@ -5619,7 +5627,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// has a different column order from the root partition table,
 					// buildInheritanceRemapProject wraps the scan in a Project
 					// that reorders to the root table's logical schema.
-					leafPhysSchema := tableSchemaWithSource(leaf, sourceIdx)
+					leafPhysSchema := memberSchema(rv, tbl, leaf, sourceIdx)
 					leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: memberAlias, schema: leafPhysSchema, LockParentOID: tbl.OID, TableSample: tsSpec, RTID: leafRTID,
 						EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
 					leafNode, err := memberLeaf(cat, leafScan, rv, scope)
@@ -5705,7 +5713,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// lock, skip the now-gone child instead of erroring. M0118-0008
 					// (alter-table-4 perm 3). InheritParentOID drives the post-lock
 					// type re-validation against the parent (alter-table-4 perm 4).
-					memberScan.schema, memberScan.SkipIfVanished, memberScan.InheritParentOID = tableSchemaWithSource(m, sourceIdx), true, tbl.OID
+					memberScan.schema, memberScan.SkipIfVanished, memberScan.InheritParentOID = memberSchema(rv, tbl, m, sourceIdx), true, tbl.OID
 				}
 				if single && (m == tbl || sameColumns(m.Columns, tbl.Columns)) {
 					// As for a partitioned table above: a search leaf like any table.
@@ -9209,7 +9217,7 @@ func resolveOrderBySubstitution(expr parser.Expr, targets []parser.ResTarget) pa
 // what counts as a hash key.
 func splitEqualityForHash(pred Expr, leftWidth int, cat catalog.Catalog) (Expr, Expr, bool) {
 	var l, r Expr
-	forEachEqualityForHash(pred, leftWidth, cat, func(le, re Expr) bool {
+	forEachEqualityForHash(pred, leftWidth, JoinAlgoHash, cat, func(le, re Expr) bool {
 		l, r = le, re
 		return false
 	})
@@ -10206,7 +10214,7 @@ func pruneUselessGroupByColumns(groupExprs []Expr, inputCtx *resolveContext, cat
 // unique key that is a proper subset of this relation's grouped columns, or
 // nil when the relation cannot drop anything.
 func uselessGroupByKeyForBinding(groupExprs []Expr, base *rangeBinding, cat catalog.Catalog) map[string]bool {
-	tbl := base.table
+	tbl := base.relation()
 	// Guard: an inheritance parent may produce duplicate rows from its child
 	// rels, which would not collapse under GROUP BY; partitioned tables are
 	// exempt because their children partition disjoint row sets (initsplan.c:502).
@@ -11098,10 +11106,14 @@ func (agg *aggregateSurface) columnName(col *ColumnRef) string {
 			if tbl == "" {
 				tbl = b.table.Name
 			}
-			if tbl != "" {
-				return tbl + "." + col.Name
+			name := col.Name
+			if at := col.Index - b.offset; b.base != nil && at >= 0 && at < len(b.table.Columns) {
+				name = b.table.Columns[at].Name
 			}
-			break
+			if tbl != "" {
+				return tbl + "." + name
+			}
+			return name
 		}
 	}
 	return col.Name
@@ -17226,7 +17238,7 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 			outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: exprType(m)})
 			return
 		}
-		outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
+		outExpr = append(outExpr, &ColumnRef{pos: star.Pos(), Index: b.offset + i, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx})
 		outSchema = append(outSchema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx})
 	}
 	for k := 0; k < len(bset); k++ {
@@ -17823,9 +17835,9 @@ func (ctx *resolveContext) explicitColumnCollationName(cr *ColumnRef) string {
 		if !identMatch && !rangeMatch {
 			continue
 		}
-		for j := range b.table.Columns {
-			if strings.EqualFold(b.table.Columns[j].Name, cr.Name) {
-				return b.table.Columns[j].Collation
+		for _, c := range b.relation().Columns {
+			if strings.EqualFold(c.Name, cr.Name) {
+				return c.Collation
 			}
 		}
 	}
@@ -21062,9 +21074,9 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		for i, c := range b.table.Columns {
 			idx := b.offset + i
 			if level == 0 {
-				elems[i] = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
+				elems[i] = &ColumnRef{pos: x.Pos(), Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
 			} else {
-				elems[i] = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
+				elems[i] = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx}
 			}
 			types[i] = c.Type
 			if notNull == 0 && c.NotNull {
@@ -21076,6 +21088,11 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		}
 		row := &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}
 		row.RowTypeOID, row.RowTypeName = b.rowTypeOf()
+		if b.base != nil {
+			for _, c := range b.table.Columns {
+				row.Aliases = append(row.Aliases, c.Name)
+			}
+		}
 		return row, true, nil
 	}
 	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
@@ -21329,6 +21346,7 @@ func tryPromoteIndexOnlyScan(proj *Project) Node {
 			iosSchema[i] = sc
 		}
 	}
+	iosSchema = withAliases(iosSchema, covered, oldSchema)
 	if filter != nil {
 		filter.Predicate = remapColumnRefsToSchema(filter.Predicate, oldSchema, coveredIdx)
 	}
@@ -21612,10 +21630,28 @@ func tryPromoteOrderedIndexOnlyScan(proj *Project, cat catalog.Catalog) Node {
 			LockParentOID: seqScan.LockParentOID,
 			Index:         idx,
 			Covered:       covered,
-			schema:        proj.schema,
+			schema:        withAliases(proj.schema, covered, seqScan.schema),
 		}
 	}
 	return proj
+}
+
+// withAliases is out, the schema of a scan of the columns covered, with the
+// aliases that they have in from.
+func withAliases(out Schema, covered []catalog.Column, from Schema) Schema {
+	cloned := false
+	for i, c := range covered {
+		for _, f := range from {
+			if f.Alias == "" || f.Name != c.Name || i >= len(out) || out[i].Alias == f.Alias {
+				continue
+			}
+			if !cloned {
+				out, cloned = slices.Clone(out), true
+			}
+			out[i].Alias = f.Alias
+		}
+	}
+	return out
 }
 
 // shiftColumnRefsBy walks an expression tree and adds `delta` to

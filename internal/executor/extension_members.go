@@ -50,7 +50,7 @@ func (d *foreignDDL) typeAddresses(oids ...uint32) (out []catalog.ObjectAddress)
 }
 
 func (d *foreignDDL) visibleName(schema, name string) string {
-	if RegObjectSchemaVisible(d.ctx, schema) {
+	if own, _ := d.im.TempVisibility(schema, name); own || RegObjectSchemaVisible(d.ctx, schema) {
 		return name
 	}
 	return sqlkeywords.QuoteIdentifier(schema) + "." + name

@@ -986,10 +986,8 @@ func (rs *Routines) RenameRoutine(r *Routine, newName string) error {
 	// Duplicate-name guard: PG rejects a rename that collides with an
 	// existing routine of the same signature in the same schema
 	// (IsThereFunctionInNamespace) instead of silently displacing it.
-	if conflictKey := routineKey(r.DBOid, r.Schema, newName, r.Signature()); conflictKey != oldKey {
-		if existing, ok := rs.byKey[conflictKey]; ok && existing != r {
-			return ErrRoutineNameConflict
-		}
+	if _, ok := rs.byKey[routineKey(r.DBOid, r.Schema, newName, r.Signature())]; ok {
+		return ErrRoutineNameConflict
 	}
 	oldNK := nameKey(r.DBOid, r.Schema, r.Name)
 	// Remove old key from byKey and byName.
