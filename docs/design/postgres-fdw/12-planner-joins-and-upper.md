@@ -256,12 +256,20 @@ Change:
   visible with their names; USING adds the merged names (`COALESCE` for FULL: done for the chain in `optimizer/joinusing.go`; before, the left column was overwritten). An aliased join hides the names inside.
 - `extractSearchLeaves` walks both sides. `outerChainLink` already has `preserved` and `nullable` as sets, so nested links need no new data.
 - `reduce_outer_joins`: port of `reduce_outer_joins_pass1/2` (prepjointree.c) over the tree. This gives FULL to LEFT to INNER at every depth.
-- `rewriteScanInputsWithSingleTablePredicates`: the search chooses index paths; delete the pass, or run it only where no search ran, by relation and not by name.
+- `rewriteScanInputsWithSingleTablePredicates`: the search chooses index paths; delete the pass, or run it only where no search ran, by relation and not by name. (Done: `findSeqScanOfColumn` follows the position of the column and stops at a nullable side.)
 - Errors by `errorMissingRTE` (parse_relation.c:3739): `invalid reference to FROM-clause entry for table "b"` with the DETAIL for a name hidden by an alias. Today it is "missing FROM-clause entry".
-- `JOIN ... USING (x) AS u` (`opt_alias_clause_for_join_using`) is a syntax error today and comes with the new node. So does 42702 for `(b JOIN c ON ...) y(a)` when a second column is called `a`.
+- `JOIN ... USING (x) AS u` (`opt_alias_clause_for_join_using`) names only the merged columns (`scopeRel.usingAs`, `rangeBinding.usingAs`). `y.a` is ambiguous (42702) when `y` has two columns `a`: `(b JOIN c ON ...) y(a)`, a subquery.
 
 **Done so far**: the output columns of a join. `analyzer.JoinColumns` lists them as `transformFromClauseItem` does, for the analyzer and the planner: `*` over several FROM items, the order of `NATURAL JOIN`, and the
 three errors of USING. A view is stored as text with its `*`, so a view from before would have changed the meaning of its column names: `parser.StoreViewQuery` marks new texts, and a text without the mark keeps the old order.
+
+**Then**: the parser keeps `FromExpr` and the synthetic `SELECT *`, unlike the `JoinTree` above: views store the text and about 100 readers of `.Joins` need no change. `RangeVar.GroupedJoin()` returns
+the join behind parentheses without an alias, and everything that works on the tree of joins recurses into it: `planFromItem` with the bindings of both sides in one context, the special joins (`innerRels` for the
+`inner_join_rels` part of `min_righthand`), the leaves of the search, `reduceOuterJoins` (now `reduce_outer_joins_pass2`, from the top down; RIGHT keeps its written sides), `checkLockedNullable` and the analyzer.
+A FULL join, at any depth, still keeps the whole item out of the search. An ANTI join is not made of a LEFT join whose right side is a join in parentheses, nor of a RIGHT join.
+
+The analyzer has what a `ParseNamespaceItem` has (`analyzer/lateral.go`): entries that exist and are hidden, and entries that a LATERAL item sees and must not read (42P10, to the left of RIGHT and FULL). It checks
+the names in ON; the types there are left to the planner. `(a JOIN b ...) j` is part of the query level like a join without alias.
 
 Size L, about 1500 lines changed; views store the parse tree, so their deparse and stored form must be checked. Doing less (a list of names for USING) corrects only the first query. The risk is
 in plans that change where FULL and RIGHT are now reduced: run the TPC plan captures.
@@ -314,7 +322,7 @@ Local `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not go through the jo
 - 3000 × 3000 rows, one equality: 1637 ms against 7 ms. It is quadratic. `WHERE EXISTS` with 3000 rows: 830 ms against 6 ms.
 - `UPDATE d1 ... FROM d2, LATERAL (... d2.b ...)` fails with 42P01, as does a joined `USING` in parentheses or with a merged column (`DELETE ... USING d2 z JOIN t1 USING (a) ... RETURNING z.*`).
 - EXPLAIN shows no join; conditions are evaluated for pairs that a join would not build, and errors in them are dropped (document 13 §2).
-- Foreign targets have a second planner path, `planForeignChange` (`foreignmodify.go:287`), and `targetJoinsSafe` (`foreigndirect.go:142`) stops pushdown below outer joins and pulled-up subqueries because of the
+- Foreign targets have a second planner path, `planForeignChange` (`foreignmodify.go:287`), and `targetJoinsSafe` (now deleted) stopped pushdown below outer joins and pulled-up subqueries because of the
   wrong rows of §2. That is the whole reason of `dmljoin`.
 
 PostgreSQL: `preprocess_targetlist` (preptlist.c) adds the row identity to the target list; the statement is planned as a query; `ModifyTable` changes what the subplan returns.
@@ -335,8 +343,8 @@ Change, as document 13 §6 describes it, with a division between the two documen
 
 Size: L, about 1200 lines for UPDATE and DELETE, 500 for MERGE. The factor in time and three failing statements justify it.
 
-**`targetJoinsSafe` can go earlier.** It needs only §2.1, 2.4, 2.6 and §3, not the new node: foreign targets already use the search. Delete it in P16-7 with the dmljoin test, whose `\changes` steps compare the
-remote tables. That removes "a subquery or a view in FROM", "an outer join in USING" (dmljoin) and 1567.
+**`targetJoinsSafe` is deleted** (P16-7): the server joins the target with subqueries, views and outer joins of FROM. What remains different is the number that a pulled-up subquery takes, and a condition of WHERE on the
+nullable side (`s.d IS NULL`), which stays above all joins and keeps such a statement from being sent whole.
 
 ## 7. Plans: conditions and constants
 
@@ -400,11 +408,39 @@ the columns that the outer query needs; P18-5. "Another scan order": which side 
 and a right on columns counted for nothing. PostgreSQL checks all `RTEPermissionInfo` in `InitPlan` → `ExecCheckPermissions` (execMain.c:582). Now `optimizer/permissions.go` lists the relations with the role, the bits and the columns, the top node of the plan carries the list, and `LockPlan`, which every execution
 passes, checks it (`executor/permissions.go`), in EXPLAIN too.
 - The list comes from a pass of its own over the statement as parsed, not from the planner's resolver: the planner rewrites the statement (views, sublinks, CTEs, dropped joins) before it resolves names, and resolves some of them several times. The pass resolves names only. One that it cannot resolve counts as a whole-row reference to every relation in sight, so a gap refuses and does not leak.
+- System catalogs: everybody may read the virtual ones, nothing more. Only a superuser writes a system catalog, whatever was granted (`pg_class_aclmask_ext`; `aclObject.superuserOnly`), and nobody truncates one. A system view, a virtual table here, is refused as a view that cannot be updated, except `UPDATE pg_settings`. `LOCK TABLE` needs the rights of `LockTableAclCheck`, below a view those of its owner. `TestPort_RelationPermissions` compares each relation of `pg_catalog` and `information_schema`, and each kind of user relation under each grant, with PostgreSQL 18.3. The first version let every role write the virtual catalogs.
 - The role of an entry is *empty* for "the user who runs the statement" (`checkAsUser` = 0) and is filled in at the check, since a plan in the cache is shared by all sessions (document 15 §7) and `PREPARE; SET ROLE; EXECUTE` must go by the new role. Relations inside a view carry the view's owner, whom a superuser too is checked as.
 - The checks in the scans stay for a plan that is opened without `LockPlan` (tests do), and are skipped otherwise (`Context.permsChecked`).
 - Rights on columns count now, so a column `GRANT` checks the grantor (`grantableColumnPrivs`). A right on a system column (`GRANT SELECT (tableoid)`) is not stored, and refused.
 - `MERGE` marks its names by the clause: an INSERT sees the source only. A CTE that nothing refers to asks for nothing.
 - Row security is not part of this: goopg stores policies and does not apply them.
+
+**Permissions of DDL (P16-24).** Statements that change objects had almost no permission checks. The first part covers
+roles and databases, which the grammar does not have: `postmaster/role_stmt.go` parses the option list of `CREATE` / `ALTER ROLE`
+from tokens (before, options were looked for in the text, so a password with ` superuser ` in it made a superuser) and holds
+the rules of `commands/user.c`; `postmaster/database_perm.go` those of `commands/dbcommands.c`. A role that a
+`CREATEROLE` user creates is granted to that user with the admin option by the bootstrap superuser, as `CreateRole` does; without
+that the user could not alter it. Roles that an older version created this way have no such grant: a superuser has to
+give it (`GRANT r TO creator WITH ADMIN OPTION, INHERIT FALSE, SET FALSE`). PL/pgSQL hands text that the parser refuses to
+`Context.CompatDDL`, and reports a syntax error for the rest; before, `EXECUTE` dropped it without a word.
+
+The second part covers all other objects. `executor/ddl_permissions.go` checks a statement before it looks at anything else, so that a
+missing right is reported before a missing column or a dependency: ownership (`check_object_ownership`), `CREATE` on the schema or
+database, the rules for a new owner, and for everybody that system catalogs stay as they are. An object that does not exist is left to
+the statement. `REINDEX`, `CLUSTER`, `VACUUM`, `ANALYZE` and `CHECKPOINT` check in their operators, a foreign key where it is made
+(`REFERENCES` on the referenced columns), GRANT on a type, database or parameter through `restrictOldGrant`. Internal work runs as
+the bootstrap superuser, or below this check, and is not affected.
+
+- Collations, conversions, text search objects, aggregates and extended statistics now record who creates them. Those from an older
+  version belong to the bootstrap superuser, as before.
+- Unqualified collations, conversions and text search objects still go to `public`, whatever `search_path` says; the check is on
+  `public` too.
+- Statements that goopg accepts without doing anything are not checked: `COMMENT ON` a database, role, tablespace, language, event
+  trigger, publication, subscription, operator, conversion or text search object, `ALTER MATERIALIZED VIEW ... RENAME` / `SET`,
+  `ALTER OPERATOR`, `GRANT ON TABLESPACE`. Whoever implements one adds its check.
+
+The answers in `testport/testdata/permissions/*.txt` come from PostgreSQL 18.3
+(`go test -run TestPort_DDLPermissions -args -permissions-oracle <dsn>` writes them).
 
 ## 9. Violations of the coupling rule
 
@@ -416,7 +452,7 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 | `foreignClausePlaces` | done: `placeHeldClauses`, for every statement (2.4) |
 | `semiAcrossOuterJoin` | done: `MinLefthand` and `readsNullableSide` (2.4) |
 | `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7) |
-| `targetJoinsSafe` | removed (§6) |
+| `targetJoinsSafe` | removed (§6, done) |
 | `planForeignChange` beside `planUpdate` | one path (§6) |
 | `FdwUpperRoutine` with finished nodes | `GetForeignUpperPaths` per stage (§8) |
 
@@ -468,6 +504,7 @@ PostgreSQL can be lost too: the oracle is an assertion build and aborted three t
 | P16-14 | Ordered inputs for DISTINCT and windows; pathkeys through views (§8) | – | M | `distinctpaths.go`, `planner.go`, `window_order.go` | scan "sort what is sorted", "an order by an expression that a view computes" |
 | P16-15 | Memoize for any parameterised inner path; parameterised joins and subqueries (§8) | P16-4 | M | `joinpathsmemoize.go`, `foreignparam.go`, `paramjoin.go` | 681, 1100, 4051, 4053 (the last two with P17-7); scan "no Memoize" |
 | P16-16 | done: permission checks before execution (§8) | – | M | `optimizer/permissions.go`, `executor/permissions.go` | scan "permissions are checked when a scan starts" |
+| P16-24 | done: permission checks of DDL (§8) | – | L | `executor/ddl_permissions.go`, `postmaster/role_stmt.go`, `postmaster/database_perm.go`, `executor/role_perm.go` | `TestPort_DDLPermissions` |
 | P16-17 | `security_barrier` views as subqueries, leakproof test (§7) | – | S | `derivedpullup.go`, `subquerypushqual_ast.go` | scan "a view with security_barrier"; regress `rowsecurity` |
 | P16-18 | `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8) | – | M | `foreignupper.go`, `contrib/postgresfdw/upper.go`, `rexpr/resolve.go` | 929, 934, 959 |
 

@@ -38,9 +38,7 @@ import "github.com/goopg/goopg/internal/parser"
 //     (`*IntegerConst`, `*NumericConst`, `*StringConst`,
 //     `*TypedStringLit`, `*ParamRef`).
 //   - Aggregate / WindowAgg subtrees are NOT crossed.
-//   - Column-name ambiguity (same name on more than one SeqScan in
-//     the subtree) declines the rewrite to keep the pass safe under
-//     self-joins.
+//   - The scan is the one that the column reads by its position.
 
 import "github.com/goopg/goopg/internal/catalog"
 
@@ -161,7 +159,7 @@ func absorbConjunctsIntoSubtree(pred Expr, parent *Filter, cat catalog.Catalog, 
 		// column), same gates as the single-table arm
 		// (matchSingleTableSAOPPredicate).
 		if col, keys, ok := matchSingleTableSAOPPredicate(c); ok {
-			target, ref, ok := findUniqueSeqScanByColumn(parent.Child, col.Name, parent)
+			target, ref, ok := findSeqScanOfColumn(parent.Child, col, parent)
 			if !ok || target == nil {
 				classifs = append(classifs, classified{conj: c})
 				continue
@@ -186,7 +184,7 @@ func absorbConjunctsIntoSubtree(pred Expr, parent *Filter, cat catalog.Catalog, 
 			classifs = append(classifs, classified{conj: c})
 			continue
 		}
-		target, ref, ok := findUniqueSeqScanByColumn(parent.Child, col.Name, parent)
+		target, ref, ok := findSeqScanOfColumn(parent.Child, col, parent)
 		if !ok || target == nil {
 			classifs = append(classifs, classified{conj: c})
 			continue
@@ -424,79 +422,47 @@ func flipRangeOpForRewrite(op parser.OpCode) parser.OpCode {
 	return op
 }
 
-// findUniqueSeqScanByColumn walks `n` and returns the unique
-// SeqScan whose Output() contains `colName`, plus a `scanParentRef`
-// that pins its parent slot for in-place replacement. Returns
-// (nil, _, false) when no match or an ambiguous match is found.
-//
-// Aggregate / WindowAgg subtrees are NOT crossed (query-phase
-// boundary); join subtrees ARE descended, since an outer Filter
-// wrapping a join tree is the case M0054-0006a-pre is meant to handle
-// (the SeqScan lives in `mh.Tables[i]`).
-func findUniqueSeqScanByColumn(n Node, colName string, topParent *Filter) (*SeqScan, scanParentRef, bool) {
-	var hit *SeqScan
-	var hitRef scanParentRef
-	collide := false
-
-	var walk func(node Node, ref scanParentRef)
-	walk = func(node Node, ref scanParentRef) {
-		if node == nil || collide {
-			return
-		}
-		// M0145-0005 slice 5: a searched subtree is opaque to the scan
-		// hunt, on the same contract the outer walk keeps. A SeqScan
-		// inside one was costed by the search itself; rewriting it to an
-		// IndexScan here would override that election with a conjunct
-		// the search deliberately held above — and for a conjunct held
-		// because it reaches a nullable side, planting it below the
-		// null-extension changes which rows survive, not just when the
-		// qual is evaluated.
-		if isSearchedTree(node) {
-			return
-		}
-		switch x := node.(type) {
-		case *ForeignScan:
-			// It cannot become an index scan, but it can make the name
-			// ambiguous.
-			for _, c := range x.Output() {
-				if c.Name == colName {
-					collide = true
-					return
-				}
-			}
+// findSeqScanOfColumn returns the SeqScan below n, the input of topParent, that
+// col reads. It follows the position of the column, as a name says nothing about
+// the relation, and stops at the nullable side of an outer join: there the
+// condition would no longer remove the null-extended rows.
+func findSeqScanOfColumn(n Node, col *ColumnRef, topParent *Filter) (*SeqScan, scanParentRef, bool) {
+	ref, at := scanParentRef{topParent: topParent}, col.Index
+	for n != nil && !isSearchedTree(n) && at >= 0 && at < len(n.Output()) && n.Output()[at].Name == col.Name {
+		below := scanParentRef{topParent: topParent, parentObj: n, field: "Child"}
+		switch x := n.(type) {
 		case *SeqScan:
-			for _, c := range x.Output() {
-				if c.Name == colName {
-					if hit != nil {
-						collide = true
-						return
-					}
-					hit = x
-					hitRef = ref
-					return
-				}
-			}
+			return x, ref, true
 		case *Filter:
-			walk(x.Child, scanParentRef{topParent: topParent, parentObj: x, field: "Child"})
-		case *Project:
-			walk(x.Child, scanParentRef{topParent: topParent, parentObj: x, field: "Child"})
+			n = x.Child
 		case *Sort:
-			walk(x.Child, scanParentRef{topParent: topParent, parentObj: x, field: "Child"})
+			n = x.Child
 		case *Limit:
-			walk(x.Child, scanParentRef{topParent: topParent, parentObj: x, field: "Child"})
+			return nil, scanParentRef{}, false // the condition is about the rows after it
+		case *Project:
+			c, ok := x.Targets[at].(*ColumnRef)
+			if !ok || c.Name != col.Name { // the caller looks for an index by the name
+				return nil, scanParentRef{}, false
+			}
+			n, at = x.Child, c.Index
 		case *Join:
-			walk(x.Left, scanParentRef{topParent: topParent, parentObj: x, field: "Left"})
-			walk(x.Right, scanParentRef{topParent: topParent, parentObj: x, field: "Right"})
-		case *Aggregate, *WindowAgg:
-			return
+			nullable := x.Type == JoinTypeFull
+			if left := len(x.Left.Output()); at < left {
+				n, below.field = x.Left, "Left"
+				nullable = nullable || x.Type == JoinTypeRight
+			} else {
+				n, at, below.field = x.Right, at-left, "Right"
+				nullable = nullable || x.Type != JoinTypeInner && x.Type != JoinTypeCross && x.Type != JoinTypeRight
+			}
+			if nullable {
+				return nil, scanParentRef{}, false
+			}
+		default:
+			return nil, scanParentRef{}, false
 		}
+		ref = below
 	}
-	// Initial ref: target lives directly under topParent.Child.
-	walk(n, scanParentRef{topParent: topParent})
-	if collide || hit == nil {
-		return nil, scanParentRef{}, false
-	}
-	return hit, hitRef, true
+	return nil, scanParentRef{}, false
 }
 
 // replaceNodeAtParentSlot writes `newNode` into the parent slot

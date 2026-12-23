@@ -28,7 +28,6 @@ var fdwModifyDiffers = differs(map[string][]string{
 		`UPDATE types SET ch = 'abcdef' WHERE id = 1`, `UPDATE types SET vc = 'abcdef' WHERE id = 1`,
 	},
 	"other words for the same error, on local tables too": {
-		`UPDATE t2 SET c = l.x FROM LATERAL (SELECT t2.a + 1 AS x) l`, `UPDATE t2 x SET c = 1 FROM t2 x WHERE x.a = 1`,
 		`UPDATE t2 SET c = 'x'`, `UPDATE t2 SET c = b`,
 	},
 	"the scans end in another order": {

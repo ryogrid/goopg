@@ -41,7 +41,34 @@ func dummyConstantFalseOuterJoinSides(n Node) Node {
 		}
 	}
 	setPlanChildrenInPlace(n, dummyConstantFalseOuterJoinSides)
+	switch x := n.(type) {
+	case *Filter:
+		if isDummyRelNode(x.Child) {
+			return x.Child
+		}
+	case *Join:
+		if dummyJoin(x) {
+			return dummyRelResult(x)
+		}
+	}
 	return n
+}
+
+// dummyJoin reports whether the join has no rows as an input has none
+// (is_dummy_rel in populate_joinrel_with_paths).
+func dummyJoin(j *Join) bool {
+	left, right := isDummyRelNode(j.Left), isDummyRelNode(j.Right)
+	switch j.Type {
+	case JoinTypeInner, JoinTypeCross, JoinTypeSemi:
+		return left || right
+	case JoinTypeLeft, JoinTypeAnti:
+		return left
+	case JoinTypeRight:
+		return right
+	case JoinTypeFull:
+		return left && right
+	}
+	return false
 }
 
 // constantFalseConjunct reports whether e has a top-level conjunct that is a

@@ -358,6 +358,42 @@ func fkConstraintName(childTbl *catalog.Table, fk catalog.ForeignKey) string {
 	return fmt.Sprintf("%s_%s_fkey", tbl, col)
 }
 
+// checkFkeyPermissions requires REFERENCES on the referenced table or on each
+// of its key columns.
+func checkFkeyPermissions(ctx *Context, fk catalog.ForeignKey) error {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || ctx.NonSuperuserRole == "" {
+		return nil
+	}
+	ref := im.ReferencedTable(&fk, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	if ref == nil {
+		return nil
+	}
+	role, want := currentRoleOID(im, ctx), []privWant{{letter: 'x'}}
+	obj := relationACLObject(im, ref, ref.OID)
+	if aclAnyHeld(im, role, obj, want) {
+		return nil
+	}
+	cols := fk.RefColumns
+	if len(cols) == 0 {
+		for _, idx := range im.IndexesOnTable(ref, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			if idx.Primary {
+				cols = idx.Columns
+			}
+		}
+	}
+	for _, name := range cols {
+		i := slices.IndexFunc(ref.Columns, func(c catalog.Column) bool { return strings.EqualFold(c.Name, name) })
+		if i < 0 || !aclAnyHeld(im, role, columnACLObject(im, obj, ref.OID, int16(ref.Columns[i].Ordinal+1)), want) {
+			return permissionDeniedFor("table", ref.Name)
+		}
+	}
+	if len(cols) > 0 {
+		return nil
+	}
+	return permissionDeniedFor("table", ref.Name)
+}
+
 // checkReferencedIndex refuses a foreign key whose referenced columns have no
 // other unique index than an invalid one (transformFkeyGetPrimaryKey,
 // transformFkeyCheckAttrs): a key could be there twice.
@@ -1269,6 +1305,19 @@ func datumEquals(a, b Datum) bool {
 	return a.Format() == b.Format()
 }
 
+// rowValueTypeName is the type to give a value of a column in SQL text made for
+// its row. A char(n) is bpchar there: char alone is char(1), which cuts it.
+func rowValueTypeName(t catalog.Type) string {
+	name := t.Name
+	if len(t.Args) > 0 && (name == "char" || name == "character") {
+		name = "bpchar"
+	}
+	if t.IsArray {
+		name += "[]"
+	}
+	return name
+}
+
 // checkConstraints evaluates all CHECK constraints on tbl for the given row.
 // Returns SQLSTATE 23514 (check_violation) if any constraint fails. M0097-0014.
 func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
@@ -1315,12 +1364,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 		colVals := make([]string, len(tbl.Columns))
 		params := make([]Datum, 0, len(tbl.Columns))
 		for i, col := range tbl.Columns {
-			// An array column carries its ELEMENT name in Type.Name plus
-			// IsArray, so the cast has to re-add the "[]".
-			typeName := col.Type.Name
-			if col.Type.IsArray {
-				typeName += "[]"
-			}
+			typeName := rowValueTypeName(col.Type)
 			if i < len(row) && !row[i].IsNull() {
 				params = append(params, row[i])
 				colVals[i] = fmt.Sprintf("$%d::%s", len(params), typeName)

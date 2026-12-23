@@ -381,7 +381,7 @@ func TestAnalyzeWindowFunctionPlacementRejected(t *testing.T) {
 	cat := analyzerCatalog(t)
 	expectAnalyzeCode(t, cat,
 		"SELECT aid FROM pgbench_accounts WHERE row_number() OVER () > 0",
-		"0A000")
+		"42P20")
 	expectAnalyzeCode(t, cat,
 		"SELECT aid FROM pgbench_accounts GROUP BY row_number() OVER ()",
 		"0A000")

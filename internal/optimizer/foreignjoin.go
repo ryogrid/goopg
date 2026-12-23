@@ -205,7 +205,7 @@ func (s *searchCtx) derivedEquality(ri *restrictInfo, outer RelSet) Expr {
 func (c *FdwRelContext) joinable() bool {
 	seen := map[int]bool{}
 	for _, b := range c.BaseContexts() {
-		if b.Scan.target && (b.Scan.joinsHere || !c.onlyInnerJoins()) {
+		if b.Scan.target && (b.Scan.joinsHere || !c.joinsOfTargetOK()) {
 			return false
 		}
 		if b.Scan.NeedCtid && !b.Scan.CtidColumn || b.Scan.SkipIfVanished || b.Scan.RTIndex <= 0 || seen[b.Scan.RTIndex] {

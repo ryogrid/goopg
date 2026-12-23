@@ -1704,7 +1704,7 @@ type Join struct {
 	NullAware bool
 	// FromOuterReduction marks a JoinTypeAnti produced by the LEFT->ANTI
 	// outer-join reduction (reduce_outer_joins.go's S9.3 rule, transplanted
-	// to the plan by demotedForPlan) rather than by the unnest rewrite.
+	// to the plan by reduceOuterJoins) rather than by the unnest rewrite.
 	// R40/K69.
 	//
 	// It exists because the NLI cost gate's SEMI/ANTI arm
@@ -3816,6 +3816,15 @@ type SetOp struct {
 	// this appendrel to the RTID expand_partitioned_rtentry gives it, for a
 	// nested Merge Append that names it (M0148-0001c3a8c).
 	subpartRTIDs map[uint32]int32
+	// partitioned is what this chain scans if that is a partitioned table.
+	partitioned *partitionedRel
+	// Prune is set on the top link if members can be left out at run time.
+	Prune *PartitionPrune
+	// SubplansRemoved is, in the plan that EXPLAIN shows, the number of members
+	// that pruning has removed from the links up to here. removed are the sides
+	// of this one.
+	SubplansRemoved int
+	removed         [2]bool
 	// SubpartitionMerge marks the Merge Append of a sub-partitioned member
 	// under its parent's ordered Append. Its RTID names the intermediate
 	// partition (apprelids), but its Sort Key deparses through its first

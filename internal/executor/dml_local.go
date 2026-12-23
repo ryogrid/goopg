@@ -97,13 +97,20 @@ func (m *dmlMember) detoasted(ctx *Context, row Row) (Row, error) {
 }
 
 // dmlMembers returns the local tables that a statement on target changes, and
-// locks them.
-func dmlMembers(ctx *Context, target *catalog.Table, only bool, tree *foreignTree, refused string) ([]*dmlMember, error) {
+// locks them. Partitions with no row for which cond is true are left out.
+func dmlMembers(ctx *Context, target *catalog.Table, only bool, cond optimizer.Expr, tree *foreignTree, refused string) ([]*dmlMember, error) {
 	tables := []*catalog.Table{target}
 	partition := map[uint32]bool{}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok && !only {
 		db := catalog.NamespaceDBOid(target.DBOid)
+		if !partitionPruningOn(ctx) {
+			cond = nil
+		}
+		left := optimizer.PruneTargets(im, ctx, target, cond)
 		for _, leaf := range collectDMLPartitionLeaves(im, target.OID, ctx.Snap.PartitionDetachEpoch, db) {
+			if !left(leaf) {
+				continue
+			}
 			partition[leaf.OID] = true
 			tables = append(tables, leaf)
 		}
@@ -709,7 +716,7 @@ func (o *updateOp) updateLocal() error {
 	if err := o.begin(ctx, o.plan); err != nil {
 		return err
 	}
-	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.tree, optimizer.ForeignUpdateRefused)
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignUpdateRefused)
 	if err != nil {
 		return err
 	}
@@ -829,7 +836,7 @@ func (o *deleteOp) condition() optimizer.Expr {
 func (o *deleteOp) deleteLocal() error {
 	ctx := o.ctx
 	defer ctx.ownCommand()()
-	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.tree, optimizer.ForeignDeleteRefused)
+	members, err := dmlMembers(ctx, o.plan.Table, o.plan.Only, o.condition(), o.tree, optimizer.ForeignDeleteRefused)
 	if err != nil {
 		return err
 	}

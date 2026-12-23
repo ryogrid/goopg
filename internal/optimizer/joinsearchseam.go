@@ -297,7 +297,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	// only thing that happened to prevent it (measured on TPC-DS Q78:
 	// len(bindings)=2, nprefix=3).
 	//
-	// The two numbers come from SEPARATE computations — `demotedForPlan`
+	// The two numbers come from SEPARATE computations — `reduceOuterJoins`
 	// decides the plan tree's join types while the in-place
 	// `reduceOuterJoins(s.FromExprs, …)` decides the joinlist's — so a future
 	// divergence about which links became SEMI/ANTI would desynchronise the
@@ -774,8 +774,10 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 				// M0147-0053: a preserved-side-only conjunct must not join
 				// `conjuncts` — `partitionConjunctsForJoinPlanningScoped`
 				// would push it into the preserved scan, dropping rows the
-				// join null-extends. It travels as a held outer-join qual.
-				if rs, ok := relidsOfExpr(c, spans); ok && rs != 0 && relsSubset(rs, lk.preserved) {
+				// join null-extends. It travels as a held outer-join qual, as
+				// does one that must not go into the nullable side.
+				if rs, ok := relidsOfExpr(c, spans); ok && rs != 0 && (relsSubset(rs, lk.preserved) ||
+					relsSubset(rs, lk.nullable) && heldNullable(c, rs, lk, outerLinks, spans)) {
 					// The search performs the link where its minimum hands meet,
 					// which may be below the join of its whole sides.
 					sj := outerLinkSJInfo(lk, ctx.joinInfoList)
@@ -938,6 +940,17 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	relInfos := make([]baseRelInfo, nleaves)
 	bindings := make([]rangeBinding, nleaves)
 	copy(bindings, ctx.bindings[:nReal])
+	for i, preds := range locals.byBinding {
+		at := rangeBinding{offset: spans[i].lo}
+		local := make([]Expr, len(preds))
+		for n, p := range preds {
+			local[n] = localizeExprToLeaf(p, at)
+		}
+		scans[i] = pruneAppendRel(scans[i], local, cat, ctx.settings)
+	}
+	for i := range nReal {
+		scans[i] = excludeLeaf(scans[i], locals.byBinding[i], rangeBinding{offset: spans[i].lo}, cat, ctx.settings.ConstraintExclusion)
+	}
 	for i, b := range ctx.bindings[:nReal] {
 		leaves[i] = scans[i]
 		var local Expr
@@ -1603,16 +1616,18 @@ func deriveOuterLinkConstants(links []outerChainLink, conjuncts []Expr, spans []
 				continue
 			}
 			var pres, null *ColumnRef
-			var rpres RelSet
+			var rpres, rnull RelSet
 			switch {
 			case relsSubset(ra, lk.preserved) && relsSubset(rb, lk.nullable):
-				pres, null, rpres = a, b, ra
+				pres, null, rpres, rnull = a, b, ra, rb
 			case relsSubset(rb, lk.preserved) && relsSubset(ra, lk.nullable):
-				pres, null, rpres = b, a, rb
+				pres, null, rpres, rnull = b, a, rb, ra
 			default:
 				continue
 			}
-			if relsOverlap(rpres, anyNullable) {
+			// Below an outer join in the nullable side the constant would only
+			// make its rows NULL.
+			if relsOverlap(rpres, anyNullable) || relsOverlap(rnull, lowerNullable(lk, links)) {
 				continue
 			}
 			konst, ok := constByIdent[identOf(pres)]
@@ -1662,6 +1677,8 @@ func deriveOuterLinkConstants(links []outerChainLink, conjuncts []Expr, spans []
 //     `partitionConjunctsForJoinPlanning` does with a single-relation conjunct.
 //     It only does so for a LOCAL-ELIGIBLE conjunct that attributes to one
 //     binding, so both halves are checked here rather than assumed.
+//   - NULLABLE SIDE ONLY, but not to be evaluated there (`heldNullable`). Like
+//     a preserved-side-only test it is held at the link.
 //
 // Anything else — a preserved-side-only test, a constant, a qual reaching a
 // relation outside the link, an attribution the seam cannot make — declines the
@@ -1687,10 +1704,7 @@ func outerOnQualsOK(links []outerChainLink, spans []leafSpan) bool {
 				if !searchConsumes(c, spans) {
 					return false
 				}
-			case relsSubset(rs, lk.nullable):
-				if !conjunctIsLocalEligible(c) || tableForCol(c, spans) < 0 {
-					return false
-				}
+			case relsSubset(rs, lk.nullable) && !heldNullable(c, rs, lk, links, spans):
 			default:
 				// Preserved-side-only: `t LEFT JOIN p ON t.x > 5` keeps every
 				// `t` row and null-extends the ones failing the test. PG keeps
@@ -1708,6 +1722,28 @@ func outerOnQualsOK(links []outerChainLink, spans []leafSpan) bool {
 		}
 	}
 	return true
+}
+
+// lowerNullable are the relations that outer joins on the nullable side of lk
+// make NULL.
+func lowerNullable(lk outerChainLink, links []outerChainLink) RelSet {
+	var rels RelSet
+	for _, m := range links {
+		if m.nullable != lk.nullable && relsSubset(m.preserved|m.nullable, lk.nullable) {
+			rels |= m.nullable
+		}
+	}
+	return rels
+}
+
+// heldNullable reports whether a conjunct of lk's condition that reads only its
+// nullable side must be evaluated at the link: it reads what an outer join in
+// that side makes NULL, or it is no clause that the search places.
+func heldNullable(c Expr, rs RelSet, lk outerChainLink, links []outerChainLink, spans []leafSpan) bool {
+	if relsOverlap(rs, lowerNullable(lk, links)) {
+		return true
+	}
+	return !(conjunctIsLocalEligible(c) && tableForCol(c, spans) >= 0) && !searchConsumes(c, spans)
 }
 
 // innerOnQualsBelowNullableOK proves, per conjunct, that every INNER link's
@@ -1871,20 +1907,10 @@ func extractSearchLeaves(node Node) (scans []Node, widths []int, onQuals []chain
 	// descending into a side some link null-extends: a LEFT link's right input,
 	// a RIGHT link's left input.
 	//
-	// An outer link met on a cleared path is still DECLINED, and after C-04c
-	// that is a measured decision rather than an inherited one. The shape
-	// `(a LEFT JOIN b) RIGHT JOIN c` — an outer link inside another's nullable
-	// side — was admitted during C-04c and returned WRONG ROWS:
-	// `buildJoinRelRestrictList` (joinrestrict.go) classifies the LOWER link's
-	// own `ON` clause as an outer-join FILTER clause for the upper link (its
-	// relids are a subset of the upper SJI's nullable hand), and re-applies it
-	// at the upper join — where it filters exactly the rows that join was
-	// supposed to null-extend. Upstream cannot reach that: a clause applied at
-	// a lower join is removed from the per-rel `joininfo` lists, while goopg
-	// re-scans one flat clause list per pair. Ledger row
-	// `c04c-nested-outer-refilters-lower-on-qual`; the pin is
-	// `TestSeamDeclinesAnOuterLinkUnderARightLinksNullableSide`
-	// (joinsearch_rightlink_test.go), which C-04c therefore leaves standing.
+	// A SEMI or ANTI link met on a cleared path is declined. An outer link is
+	// not: its own ON clause is applied where it is performed and nowhere above
+	// (buildJoinRelRestrictList), and heldNullable keeps the conditions of the
+	// link above from being evaluated below it.
 	//
 	// The walk's return value is the union of the NULLABLE sides of every
 	// admitted outer link at or below `n`, which is what an INNER link ABOVE
@@ -2092,9 +2118,6 @@ func extractSearchLeaves(node Node) (scans []Node, widths []int, onQuals []chain
 			realWidth += len(n.Output())
 			return 0, true
 		}
-		if (j.Type == JoinTypeLeft || j.Type == JoinTypeRight) && !preserved {
-			return 0, false
-		}
 		// The link's own coordinate origin: the leaves to its left have already
 		// been counted, and its qual was resolved against a schema that starts
 		// at its leftmost leaf, so this is the delta between the two spaces.
@@ -2220,7 +2243,19 @@ func extractScopeLeaves(tab *jtScopeTable, sjis []*SpecialJoinInfo) (scans []Nod
 	for i := range tab.links {
 		preserved[i] = true
 		for j := range tab.links {
-			if j != i && tab.links[j].loLeft <= tab.links[i].loLeft && tab.links[j].hiRight >= tab.links[i].hiRight && tab.links[j].jn != nil && tab.links[j].jn.Type == JoinTypeRight {
+			up := &tab.links[j]
+			if j == i || up.jn == nil {
+				continue
+			}
+			lo, hi := up.loLeft, up.loRight // the nullable side
+			switch up.jn.Type {
+			case JoinTypeRight:
+			case JoinTypeLeft:
+				lo, hi = up.loRight, up.hiRight
+			default:
+				continue
+			}
+			if lo <= tab.links[i].loLeft && hi >= tab.links[i].hiRight {
 				preserved[i] = false
 				break
 			}
@@ -2425,7 +2460,7 @@ func extractScopeLeaves(tab *jtScopeTable, sjis []*SpecialJoinInfo) (scans []Nod
 				sjinfo.SynRighthand, sjinfo.MinRighthand = rhs, minR
 			}
 		case jtLinkOuter:
-			if !preserved[li] || (lk.jn.Type != JoinTypeLeft && lk.jn.Type != JoinTypeRight) {
+			if lk.jn.Type != JoinTypeLeft && lk.jn.Type != JoinTypeRight {
 				return nil, nil, nil, nil, nil, false
 			}
 			base := emitBase[lk.loLeft]
@@ -2461,7 +2496,7 @@ func extractScopeLeaves(tab *jtScopeTable, sjis []*SpecialJoinInfo) (scans []Nod
 				}
 				pred = shifted
 			}
-			onQuals = append(onQuals, chainOnQual{pred: pred, belowNullable: below(members(lk.loLeft, lk.loRight))})
+			onQuals = append(onQuals, chainOnQual{pred: pred, belowNullable: below(members(lk.loLeft, lk.hiRight))})
 		default:
 			return nil, nil, nil, nil, nil, false
 		}

@@ -68,7 +68,7 @@ func TestAlterRoleAttributeOptionsNegateAndOverride(t *testing.T) {
 	if handled, err := s.tryHandleRoleDDL("CREATE ROLE dave LOGIN CREATEDB CONNECTION LIMIT 3", "postgres", nil); !handled || err != nil {
 		t.Fatalf("CREATE ROLE dave: handled=%v err=%v", handled, err)
 	}
-	handled, err := s.tryHandleRoleDDL("ALTER ROLE dave NOCREATEDB CREATEROLE CONNECTION LIMIT 10 VALID UNTIL NULL", "postgres", nil)
+	handled, err := s.tryHandleRoleDDL("ALTER ROLE dave NOCREATEDB CREATEROLE CONNECTION LIMIT 10 VALID UNTIL 'infinity'", "postgres", nil)
 	if !handled || err != nil {
 		t.Fatalf("ALTER ROLE dave: handled=%v err=%v", handled, err)
 	}
@@ -86,8 +86,8 @@ func TestAlterRoleAttributeOptionsNegateAndOverride(t *testing.T) {
 	if a.ConnLimit != 10 {
 		t.Errorf("dave: ConnLimit = %d, want 10 (overridden by ALTER)", a.ConnLimit)
 	}
-	if a.ValidUntil != "" {
-		t.Errorf("dave: ValidUntil = %q, want cleared by VALID UNTIL NULL", a.ValidUntil)
+	if a.ValidUntil != "infinity" {
+		t.Errorf("dave: ValidUntil = %q, want infinity", a.ValidUntil)
 	}
 	// LOGIN was never touched by the ALTER — must survive unchanged (PG
 	// semantics: unspecified attributes keep their prior value).

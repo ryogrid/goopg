@@ -187,6 +187,24 @@ func noteUserOperator(cat catalog.Catalog, pos int, schema string) {
 	}
 }
 
+// isConditionLeaf says that e has a type that is known for certain.
+func isConditionLeaf(e Expr) bool {
+	_, column := e.(*ColumnRef)
+	_, integer := e.(*IntegerConst)
+	_, numeric := e.(*NumericConst)
+	return column || integer || numeric
+}
+
+// coerceToBoolean is coerce_to_boolean (parse_coerce.c) for the condition of a
+// clause: a string literal becomes a boolean.
+func coerceToBoolean(e *Expr, construct string) error {
+	if s, ok := (*e).(*StringConst); ok && !s.BitString && (s.Type.Name == "" || s.Type.Name == UnknownTypeName) {
+		*e = &CastExpr{pos: s.Pos(), Operand: s, TargetType: "bool", SourceType: "unknown"}
+		return nil
+	}
+	return requireBoolean(*e, construct)
+}
+
 // requireBoolean is coerce_to_boolean for operators the analyzer cannot type:
 // those made by CREATE OPERATOR, and built-in ones with such a namesake.
 func requireBoolean(e Expr, construct string) error {
@@ -202,6 +220,7 @@ func requireBoolean(e Expr, construct string) error {
 		default:
 			return nil
 		}
+	} else if isConditionLeaf(e) {
 	} else if x, ok := e.(*UnaryOp); !ok || x.Op != parser.OpUnaryNeg && x.Op != parser.OpUnaryPos {
 		return nil
 	}

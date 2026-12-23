@@ -351,11 +351,10 @@ func RewriteIndirectionStarTargets(s *SelectStmt, onAggregate func(pos int) erro
 		if !ok {
 			continue
 		}
-		fc, ok := is.Source.(*FuncCall)
-		if !ok {
-			return &SyntaxError{Pos: is.Pos(),
-				Message: "(expr).* requires a function-call source"}
+		if !is.OfFunction() {
+			continue // the planner knows the fields
 		}
+		fc := is.Source.(*FuncCall)
 		hasAgg := false
 		for _, a := range fc.Args {
 			if exprContainsAggregateCall(a) {
@@ -379,7 +378,8 @@ func RewriteIndirectionStarTargets(s *SelectStmt, onAggregate func(pos int) erro
 		}
 		alias := fmt.Sprintf("__irs_%d", i)
 		rv := RangeVar{
-			Alias: alias,
+			Alias:    alias,
+			OfTarget: true,
 			TableFunc: &TableFuncRef{
 				Name: fc.Name.String(),
 				Args: fc.Args,

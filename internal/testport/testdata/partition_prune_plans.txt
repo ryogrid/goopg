@@ -1,0 +1,191 @@
+Append
+  ->  Hash Join
+        Hash Cond: (p1_1.a = p2_1.a)
+        ->  Seq Scan on p1b p1_1
+              Filter: (a < 250)
+        ->  Hash
+              ->  Seq Scan on p2b p2_1
+                    Filter: (a >= 100)
+  ->  Hash Join
+        Hash Cond: (p2_2.a = p1_2.a)
+        ->  Seq Scan on p2c p2_2
+              Filter: (a >= 100)
+        ->  Hash
+              ->  Seq Scan on p1c p1_2
+                    Filter: (a < 250)
+3750|3654375|3654375|2
+Hash Join
+  Hash Cond: (p1.a = p2.a)
+  ->  Seq Scan on p1b p1
+        Filter: (a < 200)
+  ->  Hash
+        ->  Seq Scan on p2b p2
+              Filter: (a >= 100)
+2500|2373750|2373750|1
+Hash Join
+  Hash Cond: (p2.a = p1.a)
+  ->  Seq Scan on p2a p2
+        Filter: (a < 300)
+  ->  Hash
+        ->  Seq Scan on p1a p1
+              Filter: (a < 50)
+1250|1040625|1040625|p1a|p2a
+Seq Scan on p1d p1
+  Filter: (a = 350)
+Seq Scan on p1b x
+  Filter: (a = 150)
+Append
+  ->  Seq Scan on p1b p1_1
+        Filter: (a = ANY ('{150,350,NULL}'::integer[]))
+  ->  Seq Scan on p1d p1_2
+        Filter: (a = ANY ('{150,350,NULL}'::integer[]))
+Result
+  One-Time Filter: false
+Result
+  One-Time Filter: false
+Nested Loop
+  ->  Seq Scan on p1a x
+        Filter: (a = 1)
+  ->  Aggregate
+        ->  Seq Scan on p2a p2
+              Filter: ((a < 100) AND (b = x.b))
+Hash Left Join
+  Hash Cond: (one.x = p1.b)
+  ->  Seq Scan on one
+  ->  Hash
+        ->  Append
+              ->  Seq Scan on p1b p1_1
+                    Filter: ((a >= 120) AND (a <= 220))
+              ->  Seq Scan on p1c p1_2
+                    Filter: ((a >= 120) AND (a <= 220))
+Seq Scan on hp0 hp
+  Filter: ((a = 1) AND (b = 'xxx'::text))
+Seq Scan on hp2 hp
+  Filter: ((a IS NULL) AND (b = 'xxx'::text))
+Append
+  ->  Seq Scan on hp0 hp_1
+        Filter: (a = 1)
+  ->  Seq Scan on hp1 hp_2
+        Filter: (a = 1)
+  ->  Seq Scan on hp2 hp_3
+        Filter: (a = 1)
+  ->  Seq Scan on hp3 hp_4
+        Filter: (a = 1)
+Append
+  ->  Seq Scan on p1a p1_1
+        Filter: (a = 350)
+  ->  Seq Scan on p1b p1_2
+        Filter: (a = 350)
+  ->  Seq Scan on p1c p1_3
+        Filter: (a = 350)
+  ->  Seq Scan on p1d p1_4
+        Filter: (a = 350)
+Append
+  ->  Seq Scan on s1a s_1
+        Filter: ((a = $1) AND (b = $2))
+  ->  Seq Scan on s1b s_2
+        Filter: ((a = $1) AND (b = $2))
+  ->  Seq Scan on s2 s_3
+        Filter: ((a = $1) AND (b = $2))
+  ->  Seq Scan on sd s_4
+        Filter: ((a = $1) AND (b = $2))
+5|0
+6|1
+Append
+  ->  Seq Scan on s1a s_1
+        Filter: ((a = $1) AND (b = $2))
+  ->  Seq Scan on s1b s_2
+        Filter: ((a = $1) AND (b = $2))
+  ->  Seq Scan on s2 s_3
+        Filter: ((a = $1) AND (b = $2))
+  ->  Seq Scan on sd s_4
+        Filter: ((a = $1) AND (b = $2))
+6|1
+Append
+  Subplans Removed: 3
+  ->  Seq Scan on p1a p1_1
+        Filter: ((a < $2) AND (a = $1))
+Append (actual rows=0.00 loops=1)
+  Subplans Removed: 3
+  ->  Seq Scan on p1a p1_1 (actual rows=0.00 loops=1)
+        Filter: ((a < $2) AND (a = $1))
+        Rows Removed by Filter: 500
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on s1a s_1
+        Filter: (a < (EXTRACT(day FROM $1))::integer)
+  ->  Seq Scan on s1b s_2
+        Filter: (a < (EXTRACT(day FROM $1))::integer)
+  ->  Seq Scan on sd s_3
+        Filter: (a < (EXTRACT(day FROM $1))::integer)
+Append (actual rows=1.00 loops=1)
+  InitPlan 1
+    ->  Aggregate (actual rows=1.00 loops=1)
+          ->  Seq Scan on k (actual rows=6.00 loops=1)
+  ->  Seq Scan on s1a s_1 (never executed)
+        Filter: (a = (InitPlan 1).col1)
+  ->  Seq Scan on s1b s_2 (never executed)
+        Filter: (a = (InitPlan 1).col1)
+  ->  Seq Scan on s2 s_3 (actual rows=1.00 loops=1)
+        Filter: (a = (InitPlan 1).col1)
+        Rows Removed by Filter: 99
+  ->  Seq Scan on sd s_4 (never executed)
+        Filter: (a = (InitPlan 1).col1)
+150|0
+Seq Scan on k (actual rows=6.00 loops=1)
+  SubPlan 1
+    ->  Aggregate (actual rows=1.00 loops=6)
+          ->  Append (actual rows=0.50 loops=6)
+                ->  Seq Scan on s1a s_1 (actual rows=0.50 loops=2)
+                      Filter: ((a = k.x) AND (b = k.y))
+                      Rows Removed by Filter: 40
+                ->  Seq Scan on s1b s_2 (actual rows=1.00 loops=1)
+                      Filter: ((a = k.x) AND (b = k.y))
+                      Rows Removed by Filter: 59
+                ->  Seq Scan on s2 s_3 (actual rows=1.00 loops=1)
+                      Filter: ((a = k.x) AND (b = k.y))
+                      Rows Removed by Filter: 99
+                ->  Seq Scan on sd s_4 (actual rows=0.00 loops=1)
+                      Filter: ((a = k.x) AND (b = k.y))
+                      Rows Removed by Filter: 100
+5|0|1
+5|1|0
+7|2|1
+150|0|1
+1000|3|0
+|1|0
+Nested Loop (actual rows=6.00 loops=1)
+  ->  Seq Scan on k (actual rows=6.00 loops=1)
+  ->  Aggregate (actual rows=1.00 loops=6)
+        ->  Append (actual rows=0.67 loops=6)
+              ->  Seq Scan on s1a s_1 (actual rows=0.33 loops=3)
+                    Filter: (a = k.x)
+                    Rows Removed by Filter: 40
+              ->  Seq Scan on s1b s_2 (actual rows=0.67 loops=3)
+                    Filter: (a = k.x)
+                    Rows Removed by Filter: 59
+              ->  Seq Scan on s2 s_3 (actual rows=1.00 loops=1)
+                    Filter: (a = k.x)
+                    Rows Removed by Filter: 99
+              ->  Seq Scan on sd s_4 (actual rows=0.00 loops=1)
+                    Filter: (a = k.x)
+                    Rows Removed by Filter: 100
+5|0|1
+5|1|1
+7|2|1
+150|0|1
+1000|3|0
+|1|0
+Limit
+  ->  Merge Append
+        Sort Key: g.b
+        ->  Index Only Scan using g1_b_idx on g1 g_1
+              Index Cond: ((b >= 1) AND (b <= 3))
+        ->  Index Only Scan using g2_b_idx on g2 g_2
+              Index Cond: ((b >= 1) AND (b <= 3))
+5|0|
+5|1|1
+7|2|1,1
+150|0|
+1000|3|1,1,1
+|1|1

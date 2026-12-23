@@ -1706,7 +1706,7 @@ join_no_qual:
 				$$.pos = $<p>1
 			}
 
-/* join_qual — ON a_expr | USING '(' cols ')'. */
+/* join_qual — ON a_expr | USING '(' cols ')' [AS alias]. */
 join_qual:
 		ON a_expr
 			{
@@ -1715,6 +1715,10 @@ join_qual:
 	| USING '(' col_alias_list ')'
 			{
 				$$ = &joinQual{using: $3}
+			}
+	| USING '(' col_alias_list ')' AS ColId
+			{
+				$$ = &joinQual{using: $3, alias: $6}
 			}
 
 col_alias_list:

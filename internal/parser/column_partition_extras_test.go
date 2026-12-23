@@ -20,7 +20,7 @@ func TestAttachPartitionBounds(t *testing.T) {
 // Legacy keeps the elements on the PartitionOfClause, not as columns: a NAMED
 // check becomes CheckConstraints with its expression stored as a TOKEN JOIN
 // (identifiers lower-cased — `upper ( a ) = 'X'`), an anonymous
-// check is accepted and dropped, and NOT NULL / UNIQUE / DEFAULT / GENERATED
+// check has no name there (the executor chooses one), and NOT NULL / UNIQUE / DEFAULT / GENERATED
 // become per-column overrides.
 func TestPartitionOfElementList(t *testing.T) {
 	for _, q := range []string{

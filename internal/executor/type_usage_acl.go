@@ -76,11 +76,8 @@ func typeUsagePermitted(ctx *Context, spelling string) (bool, string) {
 	if im.TypeACLText(oid) == "" {
 		return true, name // NULL typacl: acldefault grants PUBLIC USAGE
 	}
-	role := strings.ToLower(ctx.NonSuperuserRole)
-	if roid, ok := im.RoleOID(role); ok && roid == owner {
-		return true, name
-	}
-	return im.HasTablePrivilege(oid, role, "USAGE"), name
+	obj := aclObject{owner: aclOwnerOrBootstrap(owner), aclText: im.TypeACLText(oid, im.RoleNameForOID(aclOwnerOrBootstrap(owner))), letters: "U"}
+	return aclAnyHeld(im, currentRoleOID(im, ctx), obj, []privWant{{letter: 'U'}}), name
 }
 
 // checkTypeUsage is aclcheck_error_type for a failed USAGE check: 42501

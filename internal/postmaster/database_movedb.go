@@ -49,8 +49,8 @@ func (s *Server) alterDatabaseSetTablespace(name, spcName, liveDBName, actingRol
 	if !ok || im == nil || !im.HasDatabase(name) {
 		return &databaseDDLError{code: errcodes.UndefinedDatabase, msg: fmt.Sprintf("database %q does not exist", name)}
 	}
-	if owner := im.DatabaseOwner(name); owner != s.resolveActingRoleOID(actingRole) && !s.actingRoleIsSuperuser(actingRole) {
-		return &databaseDDLError{code: errcodes.InsufficientPrivilege, msg: fmt.Sprintf("must be owner of database %s", name)}
+	if err := s.checkDatabaseOwner(name, actingRole); err != nil {
+		return err
 	}
 	if name == liveDBName {
 		return &databaseDDLError{code: errcodes.ObjectInUse, msg: "cannot change the tablespace of the currently open database"}

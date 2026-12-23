@@ -108,6 +108,16 @@ func DeletePgDatabaseCatalogRow(ctx *Context, oid uint32) error {
 // heap_update does. Before, only the in-memory registry was renamed, and the
 // next start read the old name back from this row. M0149-0128.
 func RenamePgDatabaseCatalogRow(ctx *Context, rowOid uint32, newName string) error {
+	return rewritePgDatabaseRow(ctx, rowOid, func(row Row) { row[pgDatabaseDatnameOrdinal] = NewStringDatum(newName) })
+}
+
+// SetPgDatabaseOwnerCatalogRow gives the pg_database row of rowOid a new
+// datdba (AlterDatabaseOwner's CatalogTupleUpdate).
+func SetPgDatabaseOwnerCatalogRow(ctx *Context, rowOid, owner uint32) error {
+	return rewritePgDatabaseRow(ctx, rowOid, func(row Row) { row[pgDatabaseDatdbaOrdinal] = NewIntDatum(int64(owner)) })
+}
+
+func rewritePgDatabaseRow(ctx *Context, rowOid uint32, change func(Row)) error {
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
@@ -119,7 +129,7 @@ func RenamePgDatabaseCatalogRow(ctx *Context, rowOid uint32, newName string) err
 	if err := ctx.MaterializeWriterXID(); err != nil {
 		return err
 	}
-	row[pgDatabaseDatnameOrdinal] = NewStringDatum(newName)
+	change(row)
 	deleteDatabaseFromCatalogHeap(ctx, rowOid, ctx.Tx.XID)
 	tid, err := writeHeapRowCanonical(ctx, pgDatabaseRel(), cols, row)
 	if err != nil {
@@ -131,11 +141,14 @@ func RenamePgDatabaseCatalogRow(ctx *Context, rowOid uint32, newName string) err
 		return err
 	}
 	return insertCanonicalSysBtreeLeafInDB(ctx, 0, pgDatabaseDatnameIndexOID,
-		buildIndexTupleNameKey(blk, off, newName), cmpKeyName)
+		buildIndexTupleNameKey(blk, off, row[pgDatabaseDatnameOrdinal].StringValue()), cmpKeyName)
 }
 
-// pgDatabaseDatnameOrdinal is datname's position in PgDatabaseColumnsPG18.
-const pgDatabaseDatnameOrdinal = 1
+// Positions in PgDatabaseColumnsPG18.
+const (
+	pgDatabaseDatnameOrdinal = 1
+	pgDatabaseDatdbaOrdinal  = 2
+)
 
 // clonePgDatabaseRowForCreate copies the template database's decoded row and
 // overwrites only the identity columns for the new database: oid, datname,

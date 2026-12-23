@@ -576,6 +576,13 @@ type IndirectionStar struct {
 func (e *IndirectionStar) Pos() int { return e.pos }
 func (*IndirectionStar) exprNode()  {}
 
+// OfFunction says that the fields are those of a function's result, which
+// RewriteIndirectionStarTargets reads from FROM.
+func (e *IndirectionStar) OfFunction() bool {
+	fc, ok := e.Source.(*FuncCall)
+	return ok && !(fc.Name.Schema == "" && strings.EqualFold(fc.Name.Name, "row"))
+}
+
 // FieldSelect is composite field selection `(expr).field` — gram.y c_expr
 // `'(' a_expr ')' opt_indirection` with one attr_name step, which
 // transformIndirection turns into a FieldSelect (ParseFuncOrColumn). Arg is

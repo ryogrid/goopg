@@ -1139,8 +1139,10 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// Several output parameters or the columns of a composite result
 			// type make the result a record of the final row's columns
 			// (M0146-0165).
-			if routineOutParamCount(r) > 1 || len(row) > 1 && !strings.EqualFold(r.ReturnType.Name, "record") {
+			if routineOutParamCount(r) > 1 {
 				out = NewStringDatum(recordOf(ctx, schemaTypes(op.Schema()), row))
+			} else if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(row) > 1 {
+				out = NewStringDatum(rowToCompositeText(ctx, cols, row))
 			}
 			if _, nextErr2 := op.Next(); nextErr2 != EOF {
 				if nextErr2 != nil {
@@ -1368,8 +1370,8 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		// silently dropping every column past the first. M0134-0059.
 		nOut := routineOutParamCount(r)
 		var compositeCols []catalog.Column
-		if compTbl, ok := ctxPlanCatalog(child).LookupTable(parser.ObjectName{Name: strings.ToLower(r.ReturnType.Name)}); ok && len(compTbl.Columns) > 0 {
-			compositeCols = compTbl.Columns
+		if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(cols) > 0 {
+			compositeCols = cols
 		}
 		for {
 			slot, nextErr := op.Next()
@@ -2328,10 +2330,16 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		ctx.PLpgSQLCommitChain = nil
 		defer func() { ctx.PLpgSQLCommitChain = chain }()
 		stmts, perr := parser.Parse(dynSQL)
-		if perr != nil || len(stmts) == 0 {
-			if s.IntoVar == "" {
-				return Datum{}, flowNone, nil // best-effort; ignore parse failures for side-effect EXECUTE
+		if perr != nil {
+			if handled, err := runCompatDDL(ctx, dynSQL); handled {
+				if ee, ok := err.(*ExecError); ok && ee.Context == "" {
+					ee.Context = fmt.Sprintf("SQL statement %q", dynSQL)
+				}
+				return Datum{}, flowNone, err
 			}
+			return Datum{}, flowNone, &ExecError{Code: "42601", Message: parseErrorText(perr)}
+		}
+		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
 		}
 		switch stmts[0].(type) {
@@ -4006,6 +4014,24 @@ func plpgsqlFormatDynArg(d Datum) string {
 	}
 }
 
+// runCompatDDL hands sql, which the parser refused, to Context.CompatDDL.
+func runCompatDDL(ctx *Context, sql string) (bool, error) {
+	if ctx.CompatDDL == nil {
+		return false, nil
+	}
+	return ctx.CompatDDL(ctx, sql)
+}
+
+// parseErrorText is a parser error without the byte position in its text.
+func parseErrorText(err error) string {
+	msg := err.Error()
+	var se *parser.SyntaxError
+	if errors.As(err, &se) {
+		msg = strings.TrimSuffix(msg, fmt.Sprintf(" (byte %d)", se.Pos))
+	}
+	return msg
+}
+
 func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, error) {
 	// Substitute OLD.* → VALUES(v1, v2, ...) and OLD.col → literal.
 	frame.bindCatalog(ctx)
@@ -4016,6 +4042,9 @@ func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int,
 	sql = substitutePlpgsqlFrameVarsInSQL(sql, frame)
 	stmts, err := parser.Parse(sql)
 	if err != nil {
+		if handled, derr := runCompatDDL(ctx, sql); handled {
+			return 0, derr
+		}
 		return 0, &ExecError{Code: "42601", Message: fmt.Sprintf("PL/pgSQL embedded SQL parse error: %v", err)}
 	}
 	if len(stmts) == 0 {

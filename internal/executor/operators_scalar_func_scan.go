@@ -47,6 +47,9 @@ func (o *scalarFuncScanOp) Next() (TupleSlot, error) {
 	// non-SETOF routine, e.g. `FROM mki8(1,2)`), the datum is a composite
 	// text "(v1,v2,...)" — decompose it into individual column values, same
 	// as the SETOF sibling userSrfScanOp.Next(). M0134-0015c.
+	if len(sch) > 1 && val.Kind == KindNull {
+		return SlotFromRow(nil, make(Row, len(sch))), nil
+	}
 	if len(sch) > 1 && val.Kind == KindString {
 		row, err := functionResultRow(val.StringValue(), sch, o.ctx)
 		if err != nil {

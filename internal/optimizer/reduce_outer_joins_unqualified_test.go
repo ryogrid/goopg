@@ -63,7 +63,7 @@ func TestReduceOuterJoinsLeftToAntiUnqualified(t *testing.T) {
 	}}
 	where := &parser.IsNullExpr{Operand: unqualCol("wr_order_number")}
 
-	reduceOuterJoins(from, where, cat)
+	reduceAll(from, where, cat)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinAnti {
 		t.Errorf("unqualified LEFT JOIN + IS NULL on uniquely-owned nullable-side column: got %v, want JoinAnti", got)
@@ -97,7 +97,7 @@ func TestReduceOuterJoinsUnqualifiedAmbiguousNoDemotion(t *testing.T) {
 	}}
 	where := &parser.IsNullExpr{Operand: unqualCol("k")}
 
-	reduceOuterJoins(from, where, c)
+	reduceAll(from, where, c)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("ambiguous unqualified IS NULL must not demote: got %v, want JoinLeft", got)
@@ -123,7 +123,7 @@ func TestReduceOuterJoinsUnqualifiedUnknownColumnNoDemotion(t *testing.T) {
 	}}
 	where := &parser.IsNullExpr{Operand: unqualCol("no_such_column")}
 
-	reduceOuterJoins(from, where, cat)
+	reduceAll(from, where, cat)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinLeft {
 		t.Errorf("unresolvable unqualified IS NULL must not demote: got %v, want JoinLeft", got)
@@ -152,7 +152,7 @@ func TestReduceOuterJoinsQualifiedWithCatalog(t *testing.T) {
 		Operand: &parser.ColumnRef{Table: "web_returns", Column: "wr_order_number"},
 	}
 
-	reduceOuterJoins(from, where, cat)
+	reduceAll(from, where, cat)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinAnti {
 		t.Errorf("qualified LEFT JOIN + IS NULL with catalog: got %v, want JoinAnti", got)
@@ -184,7 +184,7 @@ func TestReduceOuterJoinsLeftToInnerUnqualified(t *testing.T) {
 		Right: &parser.IntegerConst{Value: 5},
 	}
 
-	reduceOuterJoins(from, where, cat)
+	reduceAll(from, where, cat)
 
 	if got := from[0].Joins[0].Type; got != parser.JoinInner {
 		t.Errorf("unqualified strict WHERE on nullable side: got %v, want JoinInner", got)

@@ -259,7 +259,14 @@ func (c *initPlanChargeWalk) level(top Node) {
 			// appendrel member keeps its own init_plans too): PG prints
 			// `w = (select 2)`'s InitPlan on that arm's scan, not on the
 			// Append (M0146-0105). A nested link of the same chain is not
-			// an arm.
+			// an arm, and the members of a table that has children are part of
+			// this level.
+			if isInheritanceAppendRel(x) || len(x.PartitionwiseParents) > 0 {
+				for _, m := range AppendMembers(x) {
+					walk(m)
+				}
+				return
+			}
 			for _, arm := range []Node{x.Left, x.Right} {
 				if _, link := arm.(*SetOp); link {
 					walk(arm)
@@ -297,11 +304,20 @@ func (c *initPlanChargeWalk) level(top Node) {
 // (walkPlanFiltered), so that node is where PG's final-rel path shows.
 func chargeTarget(top Node) Node {
 	for {
-		p, ok := top.(*Project)
-		if !ok || p.Child == nil {
+		switch x := top.(type) {
+		case *Project:
+			if x.Child == nil {
+				return top
+			}
+			top = x.Child
+		case *Filter:
+			if c, ok := x.Predicate.(*BooleanConst); !ok || !c.Value {
+				return top
+			}
+			top = x.Child
+		default:
 			return top
 		}
-		top = p.Child
 	}
 }
 

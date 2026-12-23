@@ -2475,6 +2475,9 @@ func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole s
 			}
 		}
 	}
+	if priv != "SELECT" && catalog.IsSystemCatalog(tbl) {
+		return false
+	}
 	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
 		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
 		// catalogs (pg_authid's password hashes, pg_largeobject's data,
