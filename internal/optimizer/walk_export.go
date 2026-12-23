@@ -9,6 +9,12 @@ package optimizer
 // callers that need that recurse explicitly on the sublink node.
 func WalkPlanExprs(n Node, fn func(Expr)) { walkPlanExprs(n, fn) }
 
+// PlanChildren returns the child nodes of n.
+func PlanChildren(n Node) []Node {
+	kids, _ := planChildNodes(n)
+	return kids
+}
+
 // WalkPlanExprsDeep is WalkPlanExprs that also descends into every
 // sublink's inner Plan, at any depth. The executor's worker launch uses it
 // to find every initplan a worker could reach (M0146-0192).

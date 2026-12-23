@@ -162,7 +162,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P17-2d `goopg check-partitions` with `--move` and `--convert` for RANGE and LIST; WARNING at the start; query and statement in the guide, release note (§3)
 - [x] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
 - [x] P18-2 Proof of uniqueness: immediate, family, inheritance (§5.1)
-- [ ] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
+- [x] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
 - [ ] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
 
 ## Wave 2 — foundations
@@ -233,7 +233,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)
 - [ ] P16-14 Ordered inputs for DISTINCT and windows; pathkeys through views (§8)
 - [ ] P16-15 Memoize for any parameterised inner path; parameterised joins and subqueries (§8)
-- [ ] P16-16 Permission checks before execution (§8)
+- [~] P16-16 Permission checks before execution (§8); moved forward. Done: Bitmap Heap Scan. Open: views, CREATE TABLE AS, SELECT right of UPDATE/DELETE/INSERT/MERGE, EXPLAIN, column grants, inheritance
+- [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
 - [ ] P16-17 `security_barrier` views as subqueries, leakproof test (§7)
 - [ ] P16-18 `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8)
 - [ ] P15-9 Functions by `oprcode`/`castfunc`; make_interval, OVERLAPS, jsonb_typeof, inet, array `=`, point; formatting.c input

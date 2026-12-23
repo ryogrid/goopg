@@ -18,6 +18,20 @@ package optimizer
 // each nesting level's own owner instead of collapsing them all to the
 // outermost view's.
 func tagViewOwnerScans(n Node, owner string) {
+	tagScanTree(n, owner)
+	// A sublink of the view's body reads its tables as the owner too.
+	walkPlanExprsDeep(n, 0, func(e Expr, _ int) {
+		for _, body := range ExprSubplans(e) {
+			tagScanTree(body, owner)
+		}
+	})
+}
+
+// tagScanTree tags the scans of one plan tree, without its sublinks.
+func tagScanTree(n Node, owner string) {
+	if n == nil {
+		return
+	}
 	switch p := n.(type) {
 	case *SeqScan:
 		if !p.PrivilegeCheckRoleSet {
@@ -31,45 +45,14 @@ func tagViewOwnerScans(n Node, owner string) {
 		if !p.PrivilegeCheckRoleSet {
 			p.PrivilegeCheckRole, p.PrivilegeCheckRoleSet = owner, true
 		}
+	case *BitmapHeapScan:
+		if !p.PrivilegeCheckRoleSet {
+			p.PrivilegeCheckRole, p.PrivilegeCheckRoleSet = owner, true
+		}
 	case *ForeignScan:
 		// newForeignLeaf set it, the wrapper having to know while planning.
-	case *Project:
-		tagViewOwnerScans(p.Child, owner)
-	case *Filter:
-		tagViewOwnerScans(p.Child, owner)
-	case *Sort:
-		tagViewOwnerScans(p.Child, owner)
-	case *Limit:
-		tagViewOwnerScans(p.Child, owner)
-	case *Distinct:
-		tagViewOwnerScans(p.Child, owner)
-	case *DistinctOn:
-		tagViewOwnerScans(p.Child, owner)
-	case *Aggregate:
-		tagViewOwnerScans(p.Child, owner)
-	case *WindowAgg:
-		tagViewOwnerScans(p.Child, owner)
-	case *ProjectSet:
-		tagViewOwnerScans(p.Child, owner)
-	case *CTEScan:
-		tagViewOwnerScans(p.Child, owner)
-	case *SubqueryScan:
-		// M0146-0005w: the derived table's inner scans need the same
-		// privilege tag the unwrapped subtree got.
-		tagViewOwnerScans(p.Child, owner)
-	case *Materialize:
-		// M0146-0010: transparent wrapper — tag the buffered child.
-		tagViewOwnerScans(p.Child, owner)
-	case *LockRows:
-		tagViewOwnerScans(p.Child, owner)
-	case *Join:
-		tagViewOwnerScans(p.Left, owner)
-		tagViewOwnerScans(p.Right, owner)
-	case *NestedLoopIndexJoin:
-		tagViewOwnerScans(p.Outer, owner)
-		tagViewOwnerScans(p.Inner, owner)
-	case *SetOp:
-		tagViewOwnerScans(p.Left, owner)
-		tagViewOwnerScans(p.Right, owner)
+	}
+	for _, c := range PlanChildren(n) {
+		tagScanTree(c, owner)
 	}
 }

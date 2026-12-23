@@ -68,7 +68,7 @@ func TestCursorPortalPullsOnFetch(t *testing.T) {
 	if got, err := fetch("FETCH BACKWARD 1 FROM c"); err != nil || len(got) != 1 || got[0] != 3 {
 		t.Fatalf("FETCH BACKWARD 1 = %v, %v; want [3]", got, err)
 	}
-	if _, err := conn.ExecContext(ctx, "DECLARE d CURSOR FOR SELECT 10 / (a - 105) FROM cur_portal_test ORDER BY a"); err != nil {
+	if _, err := conn.ExecContext(ctx, "DECLARE d CURSOR FOR SELECT 10 / (a - 105) FROM cur_portal_test"); err != nil {
 		t.Fatalf("DECLARE d raised the error of a row it never pulled: %v", err)
 	}
 	if got, err := fetch("FETCH 4 FROM d"); err != nil || len(got) != 4 {
@@ -76,6 +76,17 @@ func TestCursorPortalPullsOnFetch(t *testing.T) {
 	}
 	if _, err := fetch("FETCH 1 FROM d"); err == nil || !strings.Contains(err.Error(), "division by zero") {
 		t.Fatalf("FETCH of the fifth row: err = %v, want division by zero", err)
+	}
+	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	// Below a Sort all rows are computed for the first one, but not before the
+	// first FETCH (ExecSort).
+	if _, err := conn.ExecContext(ctx, "BEGIN; DECLARE d CURSOR FOR SELECT 10 / (a - 5) FROM cur_portal_test ORDER BY a"); err != nil {
+		t.Fatalf("DECLARE d sorted its rows: %v", err)
+	}
+	if _, err := fetch("FETCH 1 FROM d"); err == nil || !strings.Contains(err.Error(), "division by zero") {
+		t.Fatalf("FETCH of the first sorted row: err = %v, want division by zero", err)
 	}
 	if _, err := conn.ExecContext(ctx, "ROLLBACK"); err != nil {
 		t.Fatal(err)

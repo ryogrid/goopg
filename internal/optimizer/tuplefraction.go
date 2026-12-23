@@ -81,49 +81,6 @@ type limitEstimates struct {
 	offset int64
 }
 
-// preprocessLimit is `preprocess_limit` (planner.c:2577): fold the query's
-// LIMIT/OFFSET into the caller's tuple fraction.
-//
-// `lim` is the `*Limit` node above the join — goopg's already-resolved form of
-// upstream's `parse->limitCount` / `parse->limitOffset`. A nil node means no
-// LIMIT clause at all, which upstream expresses by not calling this function
-// (its first line asserts one of the two is present), so the fraction passes
-// through untouched.
-//
-// `tupleFraction` is what the CALLER already wanted, and it is not always 0:
-// upstream's `standard_planner` starts from `cursor_tuple_fraction` for a
-// declared cursor (planner.c:401), and a subquery inherits a fraction from the
-// query above it. goopg has no such caller yet — every call site passes 0 —
-// but the merge logic below is upstream's whole function precisely because the
-// caller-supplied case is what the arms are about, and reconstructing them
-// later from a simplified version is how the "use the smaller of the two"
-// asymmetries get lost.
-// limitBoundMovable reports whether a resolved LIMIT/OFFSET bound may be
-// planned above DISTINCT (R83): only position-independent bounds move.
-// Anything row- or scope-dependent (or of unexamined shape) keeps today's
-// order — the decline is fail-closed.
-//
-// M0137-0010 (02-open-problems.md C1): a *ParamRef (extended-protocol
-// bound parameter, e.g. `LIMIT $1`) is exactly as position-independent as
-// an *IntegerConst for this purpose — it is evaluated once per statement
-// execution and never varies per row or by outer scope, the same
-// property the IntegerConst-only guard was written to require. Leaving
-// it on the old order was never a correctness necessity, just an
-// unextended allowlist ("every corpus LIMIT is a plain integer literal");
-// R83's synthetic 150×'a'+50×'b' DISTINCT+LIMIT probe reproduces the
-// truncation bug for `LIMIT $1(=100)` exactly as it did for `LIMIT 100`
-// before this fix (TestDistinctLimitAppliesAboveDistinct_ParamRef).
-func limitBoundMovable(e Expr) bool {
-	if e == nil {
-		return true
-	}
-	if _, ok := e.(*IntegerConst); ok {
-		return true
-	}
-	_, ok := e.(*ParamRef)
-	return ok
-}
-
 // limitNeeded is PG's limit_needed (planner.c): a Limit node is planned only
 // when LIMIT is non-constant or a non-null constant, or OFFSET is non-constant
 // or a non-null constant other than 0 (M0146-0110). `OFFSET 0` with no LIMIT
@@ -158,6 +115,23 @@ func unwrapLimitConst(e Expr) Expr {
 	}
 }
 
+// preprocessLimit is `preprocess_limit` (planner.c:2577): fold the query's
+// LIMIT/OFFSET into the caller's tuple fraction.
+//
+// `lim` is the `*Limit` node above the join — goopg's already-resolved form of
+// upstream's `parse->limitCount` / `parse->limitOffset`. A nil node means no
+// LIMIT clause at all, which upstream expresses by not calling this function
+// (its first line asserts one of the two is present), so the fraction passes
+// through untouched.
+//
+// `tupleFraction` is what the CALLER already wanted, and it is not always 0:
+// upstream's `standard_planner` starts from `cursor_tuple_fraction` for a
+// declared cursor (planner.c:401), and a subquery inherits a fraction from the
+// query above it. goopg has no such caller yet — every call site passes 0 —
+// but the merge logic below is upstream's whole function precisely because the
+// caller-supplied case is what the arms are about, and reconstructing them
+// later from a simplified version is how the "use the smaller of the two"
+// asymmetries get lost.
 func preprocessLimit(lim *Limit, tupleFraction float64) (float64, limitEstimates) {
 	est := limitEstimates{}
 	if lim == nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2496,6 +2497,7 @@ func aggOutputKeyExpr(col *optimizer.ColumnRef, agg *optimizer.Aggregate, reg *s
 func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanReg, qualify bool) (full, bare []string) {
 	full = make([]string, 0, len(keys))
 	bare = make([]string, 0, len(keys))
+	child = optimizer.UnplacedInput(child)
 	for _, k := range keys {
 		// R65 Arm A: a key naming a child-aggregate output the
 		// child computed (e.g. Q11's `sum`) is PG's OUTER_VAR
@@ -5684,7 +5686,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		var input optimizer.Node
 		switch n := reg.currentNode().(type) {
 		case *optimizer.Sort, *optimizer.IncrementalSort:
-			input = childNodeOf(n)
+			input = optimizer.UnplacedInput(childNodeOf(n))
 		case *optimizer.Aggregate:
 			input = n.Child
 		}
@@ -7397,6 +7399,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return txt
 	}
 	if txt, ok := lockedOutput(n, reg, qualify); ok {
+		return txt
+	}
+	if txt, ok := placedOutput(n, reg, qualify); ok {
 		return txt
 	}
 	// show_plan_tlist (explain.c): "The tlist of an Append isn't real
@@ -10460,4 +10465,52 @@ func constArrayLiteral(args []optimizer.Expr) (string, bool) {
 	}
 	lit := formatTextArray(elems)
 	return "'" + strings.ReplaceAll(lit, "'", "''") + "'::" + typ + "[]", true
+}
+
+// placedOutput is the Output of a node that passes on the rows of a projection
+// that the planner placed below it (optimizer placeTargets): the entries of
+// that target list, in parentheses if computed.
+func placedOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bool) {
+	below := func(n optimizer.Node) optimizer.Node {
+		if d, ok := n.(*optimizer.DistinctOn); ok {
+			return d.Child
+		}
+		return explainPassThroughChild(n)
+	}
+	child := below(n)
+	for child != nil && below(child) != nil {
+		child = below(child)
+	}
+	top, ok := child.(*optimizer.Project)
+	if !ok || !top.Placed() {
+		return nil, false
+	}
+	out := make([]string, len(top.Targets))
+	for i := range top.Targets {
+		e, over := optimizer.PlacedTarget(top, i)
+		if cr, ok := e.(*optimizer.ColumnRef); ok && over != nil {
+			if cols := over.Output(); cr.Index >= 0 && cr.Index < len(cols) && sortInputAggregate(over) == nil {
+				if out[i] = explainIdent(cr.Name); qualify && cols[cr.Index].SourceTableIdx != 0 {
+					out[i] = reg.names().columnIn(over, cols[cr.Index].SourceTableIdx, cols[cr.Index].Name, true)
+				}
+				continue
+			}
+		}
+		text, _ := sortKeyParts(over, []optimizer.SortKey{{Expr: e}}, reg, qualify)
+		out[i] = text[0]
+	}
+	// A key that the list does not have is in PostgreSQL's as well.
+	srt := top.Child
+	if d, ok := srt.(*optimizer.DistinctOn); ok {
+		srt = d.Child
+	}
+	if s, ok := srt.(*optimizer.Sort); ok {
+		for _, k := range s.Keys {
+			_, text := sortKeyParts(s.Child, []optimizer.SortKey{{Expr: k.Expr}}, reg, qualify)
+			if !slices.Contains(out, text[0]) {
+				out = append(out, text[0])
+			}
+		}
+	}
+	return out, true
 }
