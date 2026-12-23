@@ -127,11 +127,21 @@ func (r *Runtime) ShutdownCheckpoint() {
 	if r == nil || r.Checkpointer == nil || r.immediateShutdown || r.shutdownCheckpointDone {
 		return
 	}
+	r.WriteSequenceCounters()
 	if err := r.Checkpointer.CheckpointShutdown(); err != nil {
 		slog.Default().Warn("final shutdown checkpoint failed", "err", err,
 			"note", "data files may not be fully durable on disk")
 	}
 	r.shutdownCheckpointDone = true
+}
+
+// WriteSequenceCounters stores the exact counters of the sequences for a clean
+// stop. A standby writes nothing: its pages are the primary's.
+func (r *Runtime) WriteSequenceCounters() {
+	if r == nil || r.Standby || r.immediateShutdown || r.WAL == nil || r.Pool == nil || r.Catalog == nil {
+		return
+	}
+	executor.WriteSequenceCounters(&executor.Context{Pool: r.Pool, Catalog: r.Catalog, WAL: r.WAL})
 }
 
 // SetImmediateShutdown marks the runtime so the next Close() skips its
@@ -4758,6 +4768,7 @@ func (r *Runtime) Close() error {
 		// whether the cluster needs recovery (M0110-0004 / RW-002). The
 		// earlier OnStop checkpoint deliberately stays DB_IN_PRODUCTION so
 		// a crash in the OnStop→Close window is still flagged as unclean.
+		r.WriteSequenceCounters()
 		if err := r.Checkpointer.CheckpointShutdown(); err != nil {
 			slog.Default().Warn(
 				"final shutdown checkpoint failed",

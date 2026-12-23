@@ -1338,6 +1338,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// restartpoint in Close, after its replay has stopped.
 		cfg.ShutdownCheckpoint = func() {
 			if !rt.Standby {
+				rt.WriteSequenceCounters() // before the last segment is rotated
 				// ShutdownXLOG: with archiving active the last segment is
 				// rotated first, so all the remaining records are archived;
 				// the shutdown checkpoint goes to the next segment

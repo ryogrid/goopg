@@ -153,8 +153,9 @@ the form the view writer uses for non-canonical trees; which rules goopg execute
 A generic guard: `TestCatalogRestartParity` creates one object of every kind, compares a fixed list of catalog queries before and after a restart, and fails on any difference. The kinds of the table and of the list above are its start.
 As built: it covers all kinds that have rows. Rules, comments, languages, default and parameter privileges are added to it by P14-8.
 
-**Also seen.** After a clean stop, sequences and identity columns skip up to 32 values. PostgreSQL logs 32 ahead (`SEQ_LOG_VALS`) but the page holds the true value, so only a crash skips. The reload must take
-`last_value` from the page; `sys_pg_sequence.go`. `nextval('"S 1"."Sq"')` does not parse quoted names: use the splitter of `to_regclass`.
+**Also seen.** After a clean stop, sequences and identity columns skipped up to 32 values. PostgreSQL logs 32 ahead (`SEQ_LOG_VALS`) but the page holds the true value, so only a crash skips. In goopg the page
+holds the logged value while the server runs, which saves a page write per `nextval`; a clean stop writes the true counters, logged, before the shutdown checkpoint (`executor.WriteSequenceCounters`, P14-52).
+`nextval('"S 1"."Sq"')` does not parse quoted names: use the splitter of `to_regclass`.
 
 ## 5. Names are case-sensitive
 
