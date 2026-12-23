@@ -475,6 +475,10 @@ moved on by redo; the files are not asked, since they can have multis that WAL l
 Only for a directory without `multixact-wal` in `goopg_features` the start looks into
 them.
 
+**Lockers of the old version.** An update keeps the KEY SHARE locks of others: the old
+version's xmax has them besides the updater, and the new version gets them, also if it is
+on another page (`lockNewVersion`).
+
 **Limits.** As in GetNewMultiXactId: error 54000 when the ids come within 3 million of
 half of the number space after the oldest one, or the members within a segment of the
 oldest one's.

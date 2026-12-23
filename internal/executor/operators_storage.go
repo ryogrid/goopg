@@ -500,6 +500,8 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 		// Without the link a waiting UPDATE takes the row for deleted.
 		ctx.Pool.MarkDirty(s)
 	}
+	old, gerr := storage.PageGetHeapTupleNoCopy(s.Page(), slot)
+	hdr := old.Header
 	s.Unlock()
 	ctx.Pool.Unpin(s)
 	if cerr != nil {
@@ -508,7 +510,50 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 		}
 		return cerr
 	}
-	return nil
+	if gerr != nil || !storage.IsHeapTupleXmaxMulti(hdr.Infomask) {
+		return nil
+	}
+	return lockNewVersion(ctx, rel, newPtr, hdr)
+}
+
+// lockNewVersion gives the version at ptr, made by an update that is not HOT, the
+// locks that others have on the old one, whose header is old. Else they would end
+// when the updater commits. Who locks the row from now on follows the link and
+// locks the new version itself.
+func lockNewVersion(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer, old storage.HeapTupleHeader) error {
+	lockers, err := survivingLockersForUpdate(ctx, old, false)
+	if err != nil || len(lockers) == 0 {
+		return err
+	}
+	s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+	if err != nil {
+		return err
+	}
+	defer ctx.Pool.Unpin(s)
+	s.Lock()
+	defer s.Unlock()
+	tup, err := storage.PageGetHeapTupleNoCopy(s.Page(), ptr.Offset)
+	if err != nil {
+		return err
+	}
+	now, err := survivingLockersForUpdate(ctx, tup.Header, false)
+	if err != nil {
+		return err
+	}
+	for _, m := range now {
+		if !slices.Contains(lockers, m) {
+			lockers = append(lockers, m)
+		}
+	}
+	multi, err := ctx.createMulti(lockers)
+	if err != nil {
+		return err
+	}
+	infomask, infomask2 := multixact.HintBits(lockers)
+	if err := storage.PageSetHeapTupleXmaxMulti(s.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
+		return err
+	}
+	return markHeapLockDirty(ctx, s, rel, ptr.Block, ptr.Offset, effectiveWriterXID(ctx))
 }
 
 // errMovedToAnotherPartition is the canonical PG error raised when EPQ
