@@ -5486,6 +5486,14 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// increments too), never an undercount. Overcounting declines
 			// inlining, which is the safe direction. M0125-0035.
 			ce.refs++
+			if scope != nil && ce.astRefs == 1 && ce.inlineEligible && ce.selectOwned && ce.materialized != "materialized" && !ce.volatile {
+				// Like a subquery in FROM: this is the only reference.
+				ref := rv
+				ref.Alias, ref.Subquery = alias, ce.query
+				names := outputNames(ce.schema)
+				copy(names, rv.Columns)
+				ce.body = removeUnusedSublinkOutputs(ce.body, names, &ref, scope.ctidStmt, cat)
+			}
 			scan := &CTEScan{
 				pos:       rv.Pos(),
 				Name:      ce.name,
@@ -6979,6 +6987,9 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		// (Go zero-value = unknown).
 		schema = append(schema, SchemaColumn{Name: name, Type: sc.Type})
 	}
+	if scope != nil {
+		inner = removeUnusedSublinkOutputs(inner, outputNames(schema), &rv, scope.ctidStmt, cat)
+	}
 	tbl := &catalog.Table{Name: rv.Alias, Columns: cols}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx}
 	// M0145-0004: mark the appendrel candidate — the admissibility
@@ -7046,6 +7057,14 @@ func projectWithSchema(p *Project, schema Schema) Node {
 		c.schema[i].Name, c.schema[i].SourceTableIdx = schema[i].Name, 0
 	}
 	return &c
+}
+
+func outputNames(s Schema) []string {
+	out := make([]string, len(s))
+	for i, c := range s {
+		out[i] = c.Name
+	}
+	return out
 }
 
 func sameNames(a, b Schema) bool {

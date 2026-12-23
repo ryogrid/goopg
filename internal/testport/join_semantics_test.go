@@ -28,6 +28,7 @@ insert into a values (1,1),(2,2),(3,3); insert into b values (1,1),(2,2); insert
 create table pt(id int) partition by list(id); create table pt1 partition of pt for values in (2);
 create table pt2(id int) partition by list(id); create table pt21 partition of pt2 for values in (2); create table pt22 partition of pt2 for values in (3);
 insert into pt values (2); insert into pt2 values (2),(3);
+create view usv as select x as q1, (select y from dd t where t.x = i8.x) as t_sub from dd i8;
 create sequence sq;
 analyze t0; analyze t1; analyze t2; analyze t3; analyze t4; analyze l1; analyze st; analyze sb; analyze dd; analyze zz; analyze f1; analyze f2; analyze f3; analyze a; analyze b; analyze c;`
 
@@ -194,6 +195,31 @@ var joinSemanticsQueries = []struct {
 	{"2.10", false, "SELECT o.a, (SELECT m.y FROM dd m WHERE m.x=o.a+1) FROM l1 o"},
 	{"2.10", false, "SELECT o.a, (SELECT m.b FROM l1 m WHERE m.a=o.a) FROM l1 o"},
 	{"2.10", false, "SELECT o.a, (SELECT m.b FROM t1 m WHERE m.b=o.b) FROM t1 o WHERE o.b=2 OR o.b IS NULL"},
+	// An output that nobody reads is not computed.
+	{"2.10", false, "SELECT q1 FROM (WITH t_cte AS (SELECT * FROM dd t) SELECT x AS q1, (SELECT y FROM t_cte WHERE t_cte.x = i8.x) AS t_sub FROM dd i8) ss"},
+	{"2.10", false, "SELECT q1 FROM (WITH t_cte AS (SELECT * FROM dd t) SELECT x AS q1, (SELECT y FROM t_cte WHERE t_cte.x = i8.x) AS t_sub FROM dd i8) ss WHERE t_sub IS NULL"},
+	{"2.10", false, "SELECT ss FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss"},
+	{"2.10", false, "SELECT ss.q1 FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss ORDER BY t_sub"},
+	{"2.10", false, "SELECT q1, (SELECT ss.t_sub) FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x AND y > 10) AS t_sub FROM dd i8 OFFSET 0) ss"},
+	{"2.10", false, "SELECT t.c1 FROM (SELECT x, (SELECT y FROM dd t WHERE t.x = i8.x) FROM dd i8 OFFSET 0) t(c1, c2)"},
+	{"2.10", false, "SELECT t.c2 FROM (SELECT x, (SELECT y FROM dd t WHERE t.x = i8.x AND y > 10) FROM dd i8 OFFSET 0) t(c1, c2)"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8) ss"},
+	{"2.10", false, "SELECT count(*) FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 LIMIT 5) ss"},
+	{"2.10", false, "SELECT count(ss) FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 LIMIT 5) ss"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss JOIN (SELECT 1 AS t_sub) z USING (t_sub)"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss NATURAL JOIN (SELECT 1 AS t_sub) z"},
+	{"2.10", false, "WITH s AS (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8) SELECT q1 FROM s"},
+	{"2.10", false, "WITH s AS (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) SELECT q1 FROM s"},
+	{"2.10", false, "WITH s AS (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) SELECT s.q1 FROM s, s s2"},
+	{"2.10", false, "WITH s AS MATERIALIZED (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) SELECT s.q1 FROM s"},
+	{"2.10", false, "SELECT q1 FROM usv"},
+	{"2.10", false, "SELECT q1, t_sub FROM usv"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT nextval('sq') FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 ORDER BY 2) ss"},
+	{"2.10", false, "BEGIN; UPDATE zz SET x = zz.x FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss WHERE q1 = zz.x RETURNING q1; ROLLBACK"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT y FROM dd t) AS t_sub FROM dd i8 OFFSET 0) ss"},
+	{"2.10", false, "SELECT q1 FROM (SELECT x AS q1, (SELECT y FROM dd t WHERE t.x = i8.x) AS t_sub FROM dd i8 OFFSET 0) ss, zz WHERE q1 = zz.x FOR UPDATE OF zz"},
 
 	// Joins in parentheses on the right.
 	{"3", true, "SELECT b.x FROM a LEFT JOIN (b JOIN c USING (x)) ON a.x=b.x"},
