@@ -314,6 +314,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables
 - [ ] P15-13 pg_stat_get_activity
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
+- [ ] P17-22 Inherited statistics: ANALYZE of a partitioned table or a parent collects them for all trees (now only with foreign members), and the planner uses them; default selectivities now
 - [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
