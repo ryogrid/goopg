@@ -2,7 +2,7 @@ package executor
 
 // operators_dml_subpartition_test.go — M0134-0005aq: all four DML
 // descendant-expansion sites (updateOp.Next, deleteOp.Next,
-// updateOp.updateWithFrom, deleteOp.deleteWithUsing) called the FLAT
+// updateOp.updateRow, deleteOp.deleteRow) called the FLAT
 // im.PartitionChildren(tbl.OID), so a two-level partition hierarchy (a
 // PARTITION OF that is itself PARTITION BY, holding leaf partitions of its
 // own) silently modified zero rows: the intermediate sub-partitioned node has

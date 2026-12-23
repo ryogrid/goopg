@@ -17516,7 +17516,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		}
 		clauses = append(clauses, pc)
 	}
-	m := &Merge{pos: s.Pos(), Target: tbl, Source: sourceNode, On: onExpr, Clauses: clauses}
+	m := &Merge{pos: s.Pos(), Target: tbl, Only: s.Target.Only, Source: sourceNode, On: onExpr, Clauses: clauses}
 
 	// RETURNING clause: resolve with target (offset 0), old (offset n), new (offset 2n).
 	// old/new are qualifiedOnly so they don't pollute unqualified column resolution

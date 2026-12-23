@@ -3511,11 +3511,23 @@ type MergeWhenClause struct {
 type Merge struct {
 	pos             int
 	Target          *catalog.Table
+	Only            bool // MERGE INTO ONLY
 	Source          Node // USING clause scan
 	On              Expr // join condition (source cols at offset len(Target.Columns))
 	Clauses         []*MergeWhenClause
 	Returning       []Expr // RETURNING expressions (nil if absent)
 	ReturningSchema Schema // output schema when Returning != nil
+}
+
+// UpdateAction and DeleteAction are the UPDATE of a WHEN clause, and the DELETE,
+// as statements on the target. Their expressions read the rows of target and
+// source together, as those of UPDATE ... FROM.
+func (n *Merge) UpdateAction(c *MergeWhenClause) *Update {
+	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet}
+}
+
+func (n *Merge) DeleteAction() *Delete {
+	return &Delete{pos: n.pos, Table: n.Target, Only: n.Only}
 }
 
 func (n *Merge) Pos() int       { return n.pos }

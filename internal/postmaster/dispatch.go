@@ -260,6 +260,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			// message starts at curcid=0 and self-inserted tuples are
 			// hidden from the next message's DML scans (cmin >= curcid).
 			ectx.SetCmdCounter(sess.CmdCounter())
+			ectx.SetComboCIDStore(sess.ComboCIDStore())
 		} else {
 			// Autocommit implicit batch (no explicit BEGIN): still give
 			// execCreateTable/execCreateIndex a *BasicSession to record

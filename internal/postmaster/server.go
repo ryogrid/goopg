@@ -2332,7 +2332,7 @@ func (s *Server) runPostStartupLoop(ctx context.Context, entry *cancelEntry, raw
 	// client that abandons a connection mid-transaction — e.g. pgbench dropping
 	// a connection after a client-level abort — leaves its XID in-progress
 	// forever, deadlocking every concurrent backend waiting on it via
-	// epqWait → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
+	// waitForRowHolder → WaitForXID (the pgbench TPC-B UPDATE-contention hang).
 	defer s.rollbackOpenTxnOnTeardown(connTx, logger)
 	// A backend's portals go before its transaction is rolled back
 	// (AtAbort_Portals at proc exit): their plans close and their temp files

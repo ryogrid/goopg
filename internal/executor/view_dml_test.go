@@ -173,7 +173,7 @@ func TestUpdateViewCheckOptionViolation(t *testing.T) {
 
 	// Setting val=1 would remove the row from the view's own qual —
 	// PostgreSQL rejects this exactly like the INSERT case.
-	err := runDDL(t, ctx, "UPDATE v5 SET val = 1 WHERE id = 1")
+	err := runRejected(t, ctx, "UPDATE v5 SET val = 1 WHERE id = 1")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -661,7 +661,7 @@ func TestUpdatableViewUpdateFromDeleteUsing(t *testing.T) {
 	must("CREATE VIEW vc1 AS SELECT id, val FROM tc1 WHERE val > 15 WITH CHECK OPTION")
 	must("CREATE TABLE tc2 (id int primary key, newval int)")
 	must("INSERT INTO tc2 VALUES (1, 1)")
-	err := runDDL(t, ctx, "UPDATE vc1 SET val = tc2.newval FROM tc2 WHERE vc1.id = tc2.id")
+	err := runRejected(t, ctx, "UPDATE vc1 SET val = tc2.newval FROM tc2 WHERE vc1.id = tc2.id")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE view FROM violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -702,13 +702,13 @@ func TestUpdatableViewUpdateFromDeleteUsing(t *testing.T) {
 // TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows closes
 // root-0025 deferred item 5. A plain (FROM-free) or FROM/USING UPDATE
 // against the parent of a partitioned or plain-inherited table also scans
-// the children (updateScanTables' partition/inheritance branch,
-// updateWithFrom's fromScanTargets) — those rows were previously invisible
+// the children (updateLocal' partition/inheritance branch,
+// updateRow's fromScanTargets) — those rows were previously invisible
 // to WITH CHECK OPTION entirely: the enforcement call was gated to
 // `scanTbl == tbl` / `fst.tbl == o.plan.Table`, so a CHECK OPTION view over
 // a partitioned or inherited base table let an UPDATE silently push a
-// child-routed row outside the view's own qual. Both `updateScanTables`
-// (operators_storage.go, the SeqScan per-row callback) and `updateWithFrom`
+// child-routed row outside the view's own qual. Both `updateLocal`
+// (operators_storage.go, the SeqScan per-row callback) and `updateRow`
 // now check against `parentNewRow` (already in the base table's column
 // ordinal space for every child shape — remapped via
 // buildInheritColMap/remapChildRowToParent for true inheritance children;
@@ -730,7 +730,7 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	must("INSERT INTO pcp1 VALUES (1, 20)") // routes to pcp1_lo
 	must("CREATE VIEW vpcp1 AS SELECT id, val FROM pcp1 WHERE val > 15 WITH CHECK OPTION")
 
-	err := runDDL(t, ctx, "UPDATE vpcp1 SET val = 1 WHERE id = 1")
+	err := runRejected(t, ctx, "UPDATE vpcp1 SET val = 1 WHERE id = 1")
 	ee, ok := err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE partition-routed row violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -754,11 +754,11 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	// No WHERE clause (relying solely on the view's own `val > 15` qual):
 	// `WHERE id = 1` would hit the PK-equality index path (updateViaIndex),
 	// which only scans the exact target table and never reaches
-	// updateScanTables' inheritance-child branch at all — a separate,
+	// updateLocal' inheritance-child branch at all — a separate,
 	// pre-existing limitation (index-based UPDATE doesn't fan out to
 	// inheritance children) outside item 5's scope. This test targets the
-	// SeqScan+Filter path (newUpdateOp/updateScanTables) that item 5 fixes.
-	err = runDDL(t, ctx, "UPDATE vpcp2 SET val = 1")
+	// SeqScan+Filter path (newUpdateOp/updateLocal) that item 5 fixes.
+	err = runRejected(t, ctx, "UPDATE vpcp2 SET val = 1")
 	ee, ok = err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE inheritance-child row violating CHECK OPTION: err=%v, want ExecError 44000", err)
@@ -781,7 +781,7 @@ func TestViewCheckOptionEnforcedOnPartitionAndInheritanceChildRows(t *testing.T)
 	must("CREATE TABLE pcp3_src (id int primary key, newval int)")
 	must("INSERT INTO pcp3_src VALUES (1, 1)")
 
-	err = runDDL(t, ctx, "UPDATE vpcp3 SET val = pcp3_src.newval FROM pcp3_src WHERE vpcp3.id = pcp3_src.id")
+	err = runRejected(t, ctx, "UPDATE vpcp3 SET val = pcp3_src.newval FROM pcp3_src WHERE vpcp3.id = pcp3_src.id")
 	ee, ok = err.(*ExecError)
 	if !ok || ee.Code != "44000" {
 		t.Fatalf("UPDATE...FROM partition-routed row violating CHECK OPTION: err=%v, want ExecError 44000", err)

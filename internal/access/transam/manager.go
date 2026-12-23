@@ -482,7 +482,7 @@ func (m *Manager) Begin(iso IsolationLevel, procNums ...int32) (Transaction, err
 //
 // CRITICAL: callers MUST refresh their Transaction.XID with the
 // returned value BEFORE any code that consults tx.XID as a real
-// XID — in particular before isConcurrentlyUpdated (M0090),
+// XID — in particular before heapTupleUpdateStatus (M0090),
 // NewHeapTuple xmin, PageSetHeapTupleXmax, PageSetHeapTupleLockOnly.
 // Use executor.Context.MaterializeWriterXID() which does this
 // atomically for the common executor call sites.

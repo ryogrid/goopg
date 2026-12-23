@@ -816,6 +816,7 @@ func loadForeignKeysFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 				// a parent renamed between restarts comes back correct, where
 				// the name-keyed in-memory store goes stale today.
 				RefTable:          refTbl.Name,
+				RefOID:            refTbl.OID,
 				RefColumns:        confkeyNames,
 				OnDelete:          catalog.FKActionFromChar(fr.delAct),
 				OnUpdate:          catalog.FKActionFromChar(fr.updAct),

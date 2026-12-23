@@ -9185,7 +9185,7 @@ func buildForeignKeyDefString(ctx *Context, im *catalog.InMemory, fk catalog.For
 		if t.Virtual || t.OID == 0 {
 			continue
 		}
-		if strings.EqualFold(t.Name, fk.RefTable) {
+		if fk.References(t) {
 			refTbl = t
 			break
 		}

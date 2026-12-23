@@ -5759,6 +5759,7 @@ afterExistsCheck:
 				OID:               o.allocConstraintOID(fkName),
 				Columns:           []string{c.Name},
 				RefTable:          c.RefTable.Name,
+				RefOID:            referencedOID(o.ctx, c.RefTable),
 				RefColumns:        c.RefColumns,
 				OnDelete:          c.OnDelete,
 				OnUpdate:          c.OnUpdate,
@@ -5796,6 +5797,7 @@ afterExistsCheck:
 			OID:               o.allocConstraintOID(fkName),
 			Columns:           append([]string(nil), tfk.Columns...),
 			RefTable:          tfk.RefTable.Name,
+			RefOID:            referencedOID(o.ctx, tfk.RefTable),
 			RefColumns:        append([]string(nil), tfk.RefColumns...),
 			OnDelete:          tfk.OnDelete,
 			OnUpdate:          tfk.OnUpdate,
@@ -11438,7 +11440,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 				return err
 			}
-			refTbl, ok := o.ctx.Catalog.LookupTable(act.RefTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			refTbl, ok := lookupTableOnSearchPath(o.ctx, act.RefTable, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !ok {
 				return &ExecError{Code: "42P01", Pos: act.Pos(), Message: fmt.Sprintf("relation %q does not exist", act.RefTable.String())}
 			}
@@ -11490,6 +11492,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				OID:             o.allocConstraintOID(fkName),
 				Columns:         append([]string(nil), act.Columns...),
 				RefTable:        act.RefTable.Name,
+				RefOID:          refTbl.OID,
 				RefColumns:      append([]string(nil), act.RefColumns...),
 				OnDelete:        act.OnDelete,
 				OnUpdate:        act.OnUpdate,
@@ -19234,25 +19237,11 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 					if _, inSet := tableSet[other.OID]; inSet {
 						continue // already in set
 					}
-					// Collect tbl and all its partition ancestors (full chain) so
-					// that FK constraints on a parent partitioned table are found.
-					tblNames := []string{strings.ToLower(tbl.Name)}
-					for oid := tbl.PartitionParentOID; oid != 0; {
-						anc, ok := im.LookupTableByOID(oid)
-						if !ok {
-							break
-						}
-						tblNames = append(tblNames, strings.ToLower(anc.Name))
-						oid = anc.PartitionParentOID
-					}
 					for _, fk := range other.ForeignKeys {
-						refName := strings.ToLower(fk.RefTable)
+						// It may also refer to a table that tbl is a partition of.
 						matched := false
-						for _, tn := range tblNames {
-							if refName == tn {
-								matched = true
-								break
-							}
+						for t := tbl; t != nil && !matched; t = partitionParentTable(im, t) {
+							matched = fk.References(t)
 						}
 						if !matched {
 							continue
@@ -22976,13 +22965,13 @@ func (o *ddlOp) enableDisableTrigger(tbl *catalog.Table, s *parser.AlterTableStm
 		}
 	}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for _, ref := range im.FindFKsReferencingTable(tbl.Name) {
+		for _, ref := range im.FindFKsReferencingTable(tbl) {
 			if ref.Child == nil || ref.FK.NotEnforced {
 				continue
 			}
 			for j := range ref.Child.ForeignKeys {
 				fk := &ref.Child.ForeignKeys[j]
-				if fk.Name == ref.FK.Name && strings.EqualFold(fk.RefTable, ref.FK.RefTable) {
+				if fk.OID == ref.FK.OID && fk.Name == ref.FK.Name {
 					fk.ActionTrigEnabled = mode
 				}
 			}

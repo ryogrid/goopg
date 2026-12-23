@@ -2118,6 +2118,9 @@ type ForeignKey struct {
 	OID        uint32
 	Columns    []string // columns in THIS table
 	RefTable   string   // referenced table name (unschemed)
+	// RefOID is the referenced table. Zero if it did not exist when the
+	// constraint was made; the name decides then.
+	RefOID     uint32
 	RefColumns []string // referenced columns (empty = use parent PK)
 	OnDelete   parser.FKAction
 	OnUpdate   parser.FKAction
@@ -8821,7 +8824,7 @@ func (c *InMemory) PGConstraintRowsForDBOid(dbOid uint32) [][]string {
 				if cand.Virtual || cand.OID == 0 {
 					continue
 				}
-				if strings.EqualFold(cand.Name, fk.RefTable) {
+				if fk.References(cand) {
 					refTbl = cand
 					break
 				}
@@ -24265,25 +24268,51 @@ type FKRef struct {
 	FK    ForeignKey
 }
 
-// FindFKsReferencingTable returns all FKRef entries where FK.RefTable
-// matches the given table name (case-insensitive). Used by the executor
+// References says whether the foreign key refers to t.
+func (fk *ForeignKey) References(t *Table) bool {
+	if fk.RefOID != 0 {
+		return fk.RefOID == t.OID
+	}
+	return strings.EqualFold(fk.RefTable, t.Name)
+}
+
+// ReferencedTable is the table that fk refers to, or nil.
+func (c *InMemory) ReferencedTable(fk *ForeignKey, dbOid uint32) *Table {
+	if fk.RefOID != 0 {
+		t, _ := c.LookupTableByOID(fk.RefOID, dbOid)
+		return t
+	}
+	t, _ := c.LookupTable(parser.ObjectName{Name: fk.RefTable}, dbOid)
+	return t
+}
+
+// FindFKsReferencingTable returns all FKRef entries where FK refers to parent.
+// Used by the executor
 // to find FK constraints that need enforcement when a parent row is
 // deleted or updated. M0096-0011.
-func (c *InMemory) FindFKsReferencingTable(tableName string) []FKRef {
+//
+// The order is that in which the constraints were made, as the triggers of
+// PostgreSQL fire.
+func (c *InMemory) FindFKsReferencingTable(parent *Table) []FKRef {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	name := strings.ToLower(tableName)
 	var out []FKRef
-	for _, t := range c.ns(DefaultDBOid).tables {
+	for _, t := range c.ns(NamespaceDBOid(parent.DBOid)).tables {
 		if t.Virtual {
 			continue
 		}
 		for _, fk := range t.ForeignKeys {
-			if strings.ToLower(fk.RefTable) == name {
+			if fk.References(parent) {
 				out = append(out, FKRef{Child: t, FK: fk})
 			}
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].FK.OID != out[j].FK.OID {
+			return out[i].FK.OID < out[j].FK.OID
+		}
+		return out[i].Child.OID < out[j].Child.OID
+	})
 	return out
 }
 

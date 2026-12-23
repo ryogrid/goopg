@@ -1696,7 +1696,7 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 		// DELETE of a never-updated row reaches here with next.Block ==
 		// InvalidBlockNumber — following it would Pin a non-existent block and
 		// surface ErrShortRead. isChainTailCTID is the same test used by
-		// epqFollowChainFull. The committed updater deleted the row, so signal
+		// rowTarget.settle. The committed updater deleted the row, so signal
 		// epqSkipped=true: the caller (drainAndStamp) drops the row rather than
 		// yielding the stale pre-delete version, matching PG's EvalPlanQual
 		// returning no tuple.
@@ -1910,36 +1910,33 @@ func (o *lockRowsOp) stampAtPtr(rel storage.RelFileNode, ptr storage.ItemPointer
 	// updater with no co-locker, as in delete-abort-savept), in which case we
 	// fall through to the single-locker stamp unchanged. M0118-0009
 	// (docs/design/0118-0016).
-	if o.ctx.MultiXact != nil && tup.Header.Xmax != storage.InvalidTransactionID {
-		multiPtr, combined, merr := o.stampMultiLock(slot, ptr, tup.Header)
-		if merr != nil {
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return storage.ItemPointer{}, false, merr
-		}
-		if combined {
-			// stampMultiLock already marked the page dirty.
-			slot.Unlock()
-			o.ctx.Pool.Unpin(slot)
-			return multiPtr, false, nil
+	err = o.stampOwnLock(slot, rel, ptr, tup.Header)
+	slot.Unlock()
+	o.ctx.Pool.Unpin(slot)
+	if err != nil {
+		return storage.ItemPointer{}, false, err
+	}
+	return ptr, false, nil
+}
+
+// stampOwnLock writes this transaction's row lock into the tuple, whose page
+// the caller holds locked, and keeps the locks of the transactions that are
+// still open. The caller has seen that none of them is in the way.
+func (o *lockRowsOp) stampOwnLock(slot *storage.Slot, rel storage.RelFileNode, ptr storage.ItemPointer, hdr storage.HeapTupleHeader) error {
+	if o.ctx.MultiXact != nil && hdr.Xmax != storage.InvalidTransactionID {
+		if _, combined, err := o.stampMultiLock(slot, ptr, hdr); err != nil || combined {
+			return err
 		}
 	}
 	wxid := o.writerXID()
 	if err := storage.PageSetHeapTupleLockOnly(slot.Page(), ptr.Offset, wxid, o.lockStrength); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, err
+		return err
 	}
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
-		slot.Unlock()
-		o.ctx.Pool.Unpin(slot)
-		return storage.ItemPointer{}, false, err
+		return err
 	}
 	clearVMAllFrozenForLock(o.ctx, slot)
-	derr := markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
-	slot.Unlock()
-	o.ctx.Pool.Unpin(slot)
-	return ptr, false, derr
+	return markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
 }
 
 // anotherRealUpdaterArrived reports whether the tuple now carries a non-self

@@ -321,10 +321,11 @@ func (s *Server) dispatchCopyViaExecutor(ctx context.Context, w *libpq.FrameWrit
 		sess := connTx.Session()
 		ectx.Session = sess
 		ectx.SetCmdCounter(sess.CmdCounter())
-		ectx.CommandCounterIncrement()
-		ectx.CmdID = ectx.GetCurrentCommandId(true)
+		ectx.SetComboCIDStore(sess.ComboCIDStore())
 		ectx.TxnLockBackendID = connTx.LockBackendID
 	}
+	ectx.CommandCounterIncrement()
+	ectx.CmdID = ectx.GetCurrentCommandId(true)
 	ectx.Snap = snap
 	// Session identity, exactly as dispatch wires every other statement: the
 	// pgstat relation counters (COPY's recordRelInsert staging/pending tiers)

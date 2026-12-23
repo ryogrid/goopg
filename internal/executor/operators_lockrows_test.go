@@ -608,7 +608,7 @@ func TestUpdateBlocksOnForeignTupleLock(t *testing.T) {
 
 	// The UPDATE must still be parked on session 1's XACT (the tuple tag
 	// only sequences waiters; "wait until the holder's txn ends" rides the
-	// persisted lock-only xmax via epqWait). Ending session 1's transaction
+	// persisted lock-only xmax via waitForRowHolder). Ending session 1's transaction
 	// is what unblocks it.
 	select {
 	case err := <-done:
@@ -798,7 +798,7 @@ func TestUpdateViaIndexScanBlocksOnForeignTupleLock(t *testing.T) {
 
 	// The UPDATE must still be parked on session 1's XACT (the tuple tag
 	// only sequences waiters; "wait until the holder's txn ends" rides the
-	// persisted lock-only xmax via epqWait). Ending session 1's transaction
+	// persisted lock-only xmax via waitForRowHolder). Ending session 1's transaction
 	// is what unblocks it.
 	select {
 	case err := <-done:
