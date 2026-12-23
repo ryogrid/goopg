@@ -107,7 +107,7 @@ func (o *reindexOp) Next() (TupleSlot, error) {
 	// both object types here so the synthetic TOAST name resolves before the
 	// real-relation lookups below (which would only see numeric pg_toast names).
 	// M0118-0008 (reindex-concurrently-toast, design 0118-0088).
-	if im, isMem := o.ctx.Catalog.(*catalog.InMemory); isMem && strings.EqualFold(name.Schema, "pg_toast") {
+	if im, isMem := o.ctx.Catalog.(*catalog.InMemory); isMem && name.Schema == "pg_toast" {
 		toastOID, _, ok := im.LookupToastRel(name.Schema, name.Name)
 		if !ok {
 			return nil, &ExecError{
@@ -610,6 +610,12 @@ func stampIndexRowsForIndexOID(ctx *Context, dbOid, oid uint32, xmax storage.Tra
 		row, err := catalog.DecodePGIndexPhysicalRow(data, nil)
 		return err == nil && row.IndexRelid == oid
 	})
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		for _, old := range im.SupersededIndexes(oid) {
+			deleteCatalogRowsForOID(ctx, dbOid, old, xmax)
+			stampIndexRowsForIndexOID(ctx, dbOid, old, xmax)
+		}
+	}
 }
 
 // stampConstraintRowsForOID deletes the pg_constraint heap row whose oid is

@@ -7,6 +7,8 @@
 package catalog
 
 import (
+	"cmp"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -361,12 +363,12 @@ type SeqParams struct {
 	Min       int64
 	Cache     int64
 	Cycle     bool
-	// OwnedBy is the lowercased "table.column" (optionally "schema.table.column")
-	// recorded by ALTER/CREATE SEQUENCE ... OWNED BY, or "" for a standalone
-	// sequence. The catalog uses it to synthesize the pg_depend AUTO ('a') row
-	// that pg_dump's getTables LEFT JOIN reads to emit `ALTER SEQUENCE ... OWNED
-	// BY`. M0110-0001 (DU-002 slice 118).
-	OwnedBy string
+	// OwnerTable and OwnerColumn are the column the sequence belongs to; the
+	// table is 0 for a standalone sequence. Implicit says that the column is
+	// serial or an identity column and takes its values from the sequence.
+	OwnerTable  uint32
+	OwnerColumn string
+	Implicit    bool
 }
 
 // SequenceParamsFunc is set by the executor at init. Given a sequence's
@@ -380,16 +382,9 @@ type SeqParams struct {
 // meant DefaultDBOid. M0110-0001 (DU-002 slice 115).
 var SequenceParamsFunc func(qualifiedName string, dbOid uint32) (SeqParams, bool)
 
-// FindSequenceOwnedByFunc is set by the executor at init, sibling to
-// SequenceParamsFunc above (same "avoids an import cycle" rationale: the
-// planner needs to resolve a SERIAL/IDENTITY column's *current* sequence
-// name — which may differ from the naming-convention name after an ALTER
-// SEQUENCE ... RENAME — without importing internal/executor). owner is
-// "table.column" (matches the format internal/executor/operators_sequence.go's
-// SetSequenceOwnedBy already uses). Returns the current sequence name and
-// whether one was found; nil until the executor registers it. M0134-0069
-// bucket 4.
-var FindSequenceOwnedByFunc func(owner string, dbOid uint32) (string, bool)
+// ColumnSequenceFunc is set by the executor at init. It returns the sequence a
+// serial or identity column takes its values from, or nil.
+var ColumnSequenceFunc func(c *InMemory, tbl *Table, column string, dbOid uint32) *Table
 
 // Type is the textual type tag plus an optional typmod argument list.
 // v0 keeps types as strings so the planner doesn't need a real type
@@ -443,6 +438,9 @@ type Column struct {
 	// executor import cycle. nil means trailing missing columns decode as
 	// NULL (the prior default). M0097-0077.
 	MissingValue any
+	// LoadedHasDef is atthasdef as the catalog had it at startup. A serial column
+	// is an integer column with a default and a sequence.
+	LoadedHasDef bool
 	// IdentityColumn is true for GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY columns.
 	// When true, INSERT without an explicit value calls nextval(tablename_colname_seq).
 	IdentityColumn bool
@@ -847,6 +845,10 @@ type Table struct {
 	// Triggers holds row- and statement-level triggers defined on this
 	// table via CREATE TRIGGER. M0096-0012.
 	Triggers []Trigger
+	// InternalTriggers are the pg_trigger rows of the foreign keys and
+	// deferrable unique constraints of a cluster that PostgreSQL made. goopg
+	// checks these from pg_constraint: they are kept and shown, never fired.
+	InternalTriggers []Trigger
 
 	// ── Partition support (M0096-0007) ────────────────────────────────────
 	//
@@ -1582,20 +1584,6 @@ func TableRelkind(t *Table) string {
 	return "r"
 }
 
-// IndexRelkind is the pg_class.relkind of an index: 'I' for a partitioned
-// index (one with partition children, which has no storage of its own), else
-// 'i' — the virtual pg_class builder's rule.
-func (c *InMemory) IndexRelkind(idx *Index) string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if len(c.indexPartitionChildren[idx.OID]) > 0 {
-		return "I"
-	}
-	// An index on a partitioned table is 'I' before any child attaches
-	// (package-level IndexRelkind). M0149-0001h1a28.
-	return IndexRelkind(idx)
-}
-
 // RelfilenodeForRelkind renders the pg_class.relfilenode cell for a relation of
 // the given kind: its own OID when the kind has storage, "0" otherwise. See
 // RelkindHasStorage. M0134-0164.
@@ -1733,7 +1721,7 @@ func (c *InMemory) RenameToastRel(oid uint32, newName string) {
 // dbOid (default DefaultDBOid) is the connection's database: the parent table
 // is looked up in that database's namespace (regclassin, M0095-0004n1).
 func (c *InMemory) LookupToastRel(schema, name string, dbOid ...uint32) (oid uint32, isIndex bool, ok bool) {
-	if !strings.EqualFold(schema, "pg_toast") {
+	if schema != "pg_toast" {
 		return 0, false, false
 	}
 	db := resolveDBOid(dbOid)
@@ -1966,6 +1954,7 @@ type Trigger struct {
 	// in pg_trigger.tgqual. goopg keeps the parsed expression for dump fidelity
 	// only — the condition is not evaluated at trigger-firing time. DU-002 slice 329.
 	WhenExpr   parser.Expr
+	WhenSQL    string // as written, "" when unknown
 	ForEachRow bool
 	FuncName   string // function/procedure name (unschemed)
 	FuncSchema string
@@ -1975,6 +1964,78 @@ type Trigger struct {
 	// 0 means 'O', the CREATE TRIGGER default. Read it through FireMode.
 	// M0146-0082.
 	Enabled byte
+	// FuncOID is tgfoid. 0 (never stored) means: look FuncName up.
+	FuncOID uint32
+	// ParentOID is tgparentid, the trigger of the partitioned table that this
+	// one is a copy of.
+	ParentOID uint32
+	// Internal, ConstrRelOID and ConstrIndOID are tgisinternal, tgconstrrelid
+	// and tgconstrindid.
+	Internal                   bool
+	ConstrRelOID, ConstrIndOID uint32
+	// StoredWhen is tgqual. WhenExpr is nil beside it when goopg cannot read it.
+	StoredWhen string
+}
+
+// The bits of pg_trigger.tgtype (pg_trigger.h). AFTER is neither BEFORE nor
+// INSTEAD.
+const (
+	triggerTypeRow     = 1 << 0
+	triggerTypeBefore  = 1 << 1
+	triggerTypeInstead = 1 << 6
+)
+
+var triggerEventBits = []struct {
+	event string
+	bit   int
+}{{"insert", 1 << 2}, {"delete", 1 << 3}, {"update", 1 << 4}, {"truncate", 1 << 5}}
+
+// TGType is pg_trigger.tgtype.
+func (t *Trigger) TGType() int {
+	typ := 0
+	if t.ForEachRow {
+		typ |= triggerTypeRow
+	}
+	switch t.Timing {
+	case TriggerBefore:
+		typ |= triggerTypeBefore
+	case TriggerInsteadOf:
+		typ |= triggerTypeInstead
+	}
+	for _, b := range triggerEventBits {
+		if slices.ContainsFunc(t.Events, func(e string) bool { return strings.EqualFold(e, b.event) }) {
+			typ |= b.bit
+		}
+	}
+	return typ
+}
+
+// SetTGType is the inverse of TGType.
+func (t *Trigger) SetTGType(typ int) {
+	t.ForEachRow = typ&triggerTypeRow != 0
+	switch {
+	case typ&triggerTypeBefore != 0:
+		t.Timing = TriggerBefore
+	case typ&triggerTypeInstead != 0:
+		t.Timing = TriggerInsteadOf
+	default:
+		t.Timing = TriggerAfter
+	}
+	t.Events = nil
+	for _, b := range triggerEventBits {
+		if typ&b.bit != 0 {
+			t.Events = append(t.Events, b.event)
+		}
+	}
+}
+
+// TGArgs is pg_trigger.tgargs: each argument followed by a zero byte.
+func (t *Trigger) TGArgs() []byte {
+	var out []byte
+	for _, a := range t.Args {
+		out = append(append(out, a...), 0)
+	}
+	return out
 }
 
 // FireMode returns the trigger's pg_trigger.tgenabled code.
@@ -3285,9 +3346,9 @@ type inMemoryState struct {
 	// referenced rows until the attaching transaction commits. fk-partitioned-1
 	// concurrent Class B (design 0118-0120).
 	pendingAttachXID map[uint32]uint32
-	// indexPartitionChildren maps parent index OID → slice of child index OIDs
-	// for partition index trees (ALTER INDEX parent ATTACH PARTITION child). M0097-0023.
-	indexPartitionChildren map[uint32][]uint32
+	// supersededIndexes: index OID → older indexes of the same name whose
+	// catalog rows are still there (SupersedeIndex).
+	supersededIndexes map[uint32][]uint32
 
 	// toastRenames maps a synthetic TOAST relation/index OID (parent OID +
 	// toastRelidOffset for the relation, + toastIndexOidOffset for its index) to
@@ -3981,13 +4042,13 @@ func (s *StatisticsObject) OwnerOrDefault() uint32 {
 	return s.Owner
 }
 
-// qualifiedKey returns the lowercase schema.name key used in statisticsObjs.
+// qualifiedKey returns the schema.name key used in statisticsObjs.
 func (s *StatisticsObject) qualifiedKey() string {
 	schema := s.Schema
 	if schema == "" {
 		schema = "public"
 	}
-	return strings.ToLower(schema + "." + s.Name)
+	return schema + "." + s.Name
 }
 
 // CommentRow is one row for pg_description.
@@ -4895,12 +4956,12 @@ func (c *InMemory) domainEntryLocked(dbOid uint32, name string) (string, *Domain
 		dbOid = DefaultDBOid // as RegisterDomainInNamespace / recovery key it
 	}
 	lname := strings.ToLower(name)
-	if i := strings.LastIndexByte(lname, '.'); i > 0 {
-		nsOID, ok := c.schemaOIDLocked(lname[:i], []uint32{dbOid})
+	if i := strings.LastIndexByte(name, '.'); i > 0 {
+		nsOID, ok := c.schemaOIDLocked(name[:i], []uint32{dbOid})
 		if !ok {
 			return "", nil
 		}
-		k := domainKey(dbOid, nsOID, lname[i+1:])
+		k := domainKey(dbOid, nsOID, strings.ToLower(name[i+1:]))
 		return k, c.domains[k]
 	}
 	var best *Domain
@@ -4974,7 +5035,6 @@ func NewInMemory() *InMemory {
 		roleSettings:           make(map[roleSettingKey][]string),
 		roleMembers:            make(map[roleMembershipKey]*RoleMembership),
 		partitionChildren:      make(map[uint32][]uint32),
-		indexPartitionChildren: make(map[uint32][]uint32),
 		toastRenames:           make(map[uint32]string),
 		catalogFileNodes:       make(map[uint32]map[uint32]uint32),
 		builtinProcOwners:      make(map[BuiltinProcKey]uint32),
@@ -5111,7 +5171,7 @@ func (c *InMemory) DropStatistics(name, schema string) bool {
 	if schema == "" {
 		schema = "public"
 	}
-	key := strings.ToLower(schema + "." + name)
+	key := schema + "." + name
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.statisticsObjs == nil {
@@ -5141,7 +5201,7 @@ func (c *InMemory) DropStatisticsDuringRecovery(name, schema string) {
 // LookupStatistics finds a statistics object by name. The name may be
 // schema-qualified; if not, the public schema is tried. M0097-0023.
 func (c *InMemory) LookupStatistics(name string) (*StatisticsObject, bool) {
-	key := strings.ToLower(name)
+	key := name
 	if !strings.Contains(key, ".") {
 		key = "public." + key
 	}
@@ -5159,7 +5219,7 @@ func (c *InMemory) LookupStatistics(name string) (*StatisticsObject, bool) {
 // resets it to the default (PG stores stxstattarget=NULL). Returns false if no
 // such object exists. DU-002 slice 317.
 func (c *InMemory) SetStatisticsTarget(name string, target *int) bool {
-	key := strings.ToLower(name)
+	key := name
 	if !strings.Contains(key, ".") {
 		key = "public." + key
 	}
@@ -5180,7 +5240,7 @@ func (c *InMemory) SetStatisticsTarget(name string, target *int) bool {
 // RENAME TO), re-keying the schema-qualified map entry. Returns false if no
 // such object exists. DU-002 slice 441.
 func (c *InMemory) RenameStatisticsObject(name, newName string) bool {
-	key := strings.ToLower(name)
+	key := name
 	if !strings.Contains(key, ".") {
 		key = "public." + key
 	}
@@ -5203,7 +5263,7 @@ func (c *InMemory) RenameStatisticsObject(name, newName string) bool {
 // STATISTICS ... OWNER TO). Returns false if no such object exists. DU-002
 // slice 441.
 func (c *InMemory) SetStatisticsOwner(name string, ownerOID uint32) bool {
-	key := strings.ToLower(name)
+	key := name
 	if !strings.Contains(key, ".") {
 		key = "public." + key
 	}
@@ -5224,7 +5284,7 @@ func (c *InMemory) SetStatisticsOwner(name string, ownerOID uint32) bool {
 // STATISTICS ... SET SCHEMA), re-keying the map entry. Returns false if no
 // such object exists. DU-002 slice 441.
 func (c *InMemory) SetStatisticsSchema(name, newSchema string) bool {
-	key := strings.ToLower(name)
+	key := name
 	if !strings.Contains(key, ".") {
 		key = "public." + key
 	}
@@ -5985,7 +6045,11 @@ func (c *InMemory) partitionChildrenUntracked(parentOID uint32, dbOid ...uint32)
 // M0096-0007.
 func (c *InMemory) RegisterPartitionChild(parentOID, childOID uint32) {
 	c.mu.Lock()
-	c.partitionChildren[parentOID] = append(c.partitionChildren[parentOID], childOID)
+	// CREATE DATABASE ... TEMPLATE keeps the OIDs, so that two databases may
+	// have the same pair.
+	if !slices.Contains(c.partitionChildren[parentOID], childOID) {
+		c.partitionChildren[parentOID] = append(c.partitionChildren[parentOID], childOID)
+	}
 	c.mu.Unlock()
 }
 
@@ -6369,16 +6433,25 @@ func (c *InMemory) setCatalogRelFileNodeLocked(db, relOID, fileNode uint32) {
 	m[relOID] = fileNode
 }
 
-// RegisterIndexPartitionChild registers childOID as a partition child of
-// parentOID in the index partition tree. M0097-0023.
-func (c *InMemory) RegisterIndexPartitionChild(parentOID, childOID uint32) {
+// SupersedeIndex records that the catalog still has the rows of an index that
+// an earlier version did not load and that was created again under its name.
+// They are deleted with those of the newer one.
+func (c *InMemory) SupersedeIndex(newer, older uint32) {
 	c.mu.Lock()
-	c.indexPartitionChildren[parentOID] = append(c.indexPartitionChildren[parentOID], childOID)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if c.supersededIndexes == nil {
+		c.supersededIndexes = map[uint32][]uint32{}
+	}
+	c.supersededIndexes[newer] = append(c.supersededIndexes[newer], older)
 }
 
-// IndexPartitionChildren returns the direct partition-child indexes of parentOID.
-// Returns nil if none are registered. M0097-0023.
+// SupersededIndexes returns what SupersedeIndex recorded for index oid.
+func (c *InMemory) SupersededIndexes(oid uint32) []uint32 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.supersededIndexes[oid]
+}
+
 // ReassignIndexOID gives idx the OID newOID, as REINDEX CONCURRENTLY's
 // index_concurrently_swap leaves the rebuilt copy (a new index, new OID)
 // under the old one's name (catalog/index.c). The stores keyed by the index
@@ -6410,17 +6483,6 @@ func (c *InMemory) reassignIndexOIDLocked(idx *Index, from, to uint32) {
 			c.comments[k] = v
 		}
 	}
-	if kids, ok := c.indexPartitionChildren[from]; ok {
-		delete(c.indexPartitionChildren, from)
-		c.indexPartitionChildren[to] = kids
-	}
-	for parent, kids := range c.indexPartitionChildren {
-		for i, k := range kids {
-			if k == from {
-				c.indexPartitionChildren[parent][i] = to
-			}
-		}
-	}
 	for _, n := range c.namespaces {
 		for _, other := range n.indexes {
 			if other.PartitionParentOID == from {
@@ -6430,19 +6492,22 @@ func (c *InMemory) reassignIndexOIDLocked(idx *Index, from, to uint32) {
 	}
 }
 
-func (c *InMemory) IndexPartitionChildren(parentOID uint32) []*Index {
-	c.mu.RLock()
-	children := c.indexPartitionChildren[parentOID]
-	c.mu.RUnlock()
-	if len(children) == 0 {
+// IndexPartitionChildren returns the indexes attached to the partitioned index
+// parentOID, by OID (find_inheritance_children).
+func (c *InMemory) IndexPartitionChildren(parentOID uint32, dbOid ...uint32) []*Index {
+	if parentOID == 0 {
 		return nil
 	}
-	out := make([]*Index, 0, len(children))
-	for _, oid := range children {
-		if idx, ok := c.LookupIndexByOID(oid); ok {
+	c.mu.RLock()
+	var out []*Index
+	for _, idx := range c.ns(resolveDBOid(dbOid)).indexes {
+		if idx.PartitionParentOID == parentOID {
 			out = append(out, idx)
 		}
 	}
+	c.mu.RUnlock()
+	slices.SortFunc(out, func(a, b *Index) int { return cmp.Compare(a.OID, b.OID) })
+	c.touchIndex(out...)
 	return out
 }
 
@@ -7938,7 +8003,7 @@ func (c *InMemory) tableByOID(oid uint32, dbOid uint32) (*Table, bool) {
 			if t.OID != oid {
 				continue
 			}
-			if strings.EqualFold(t.Schema, "pg_catalog") || strings.EqualFold(t.Schema, "information_schema") {
+			if t.Schema == "pg_catalog" || t.Schema == "information_schema" {
 				return t, true
 			}
 			break
@@ -8151,10 +8216,9 @@ func (c *InMemory) RemoveOpClass(name string) {
 func (c *InMemory) OpClassesInSchema(schemaName string) []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	schemaLC := strings.ToLower(schemaName)
 	var out []string
 	for name, schema := range c.opClassSchemas {
-		if strings.ToLower(schema) == schemaLC {
+		if schema == schemaName {
 			out = append(out, name)
 		}
 	}
@@ -9113,7 +9177,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// never probes pg_trigger for it and the trigger is silently dropped.
 		// Project 't' whenever the table owns at least one trigger. DU-002 slice 319.
 		relHasTriggers := "f"
-		if len(t.Triggers) > 0 {
+		if len(t.Triggers)+len(t.InternalTriggers) > 0 {
 			relHasTriggers = "t"
 		}
 		// relhasrules is true for a plain view whose pg_rewrite _RETURN rule
@@ -9296,6 +9360,10 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		}
 	}
 	// Emit index rows (relkind='i'/'I') so pg_class can be used to count indexes.
+	parentIndexes := map[uint32]bool{}
+	for _, idx := range c.ns(dbOid).indexes {
+		parentIndexes[idx.PartitionParentOID] = true
+	}
 	idxKeys := make([]string, 0, len(c.ns(dbOid).indexes))
 	for k := range c.ns(dbOid).indexes {
 		idxKeys = append(idxKeys, k)
@@ -9379,7 +9447,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// 'I' = partitioned index: any index on a partitioned table
 		// (index_create's relkind choice, RELKIND_PARTITIONED_INDEX), with or
 		// without attached children yet; 'i' otherwise. M0149-0001h1a26.
-		hasIdxChildren := len(c.indexPartitionChildren[idx.OID]) > 0
+		hasIdxChildren := parentIndexes[idx.OID]
 		idxIsPartition := "f"
 		if idx.PartitionParentOID != 0 {
 			idxIsPartition = "t"
@@ -9603,8 +9671,7 @@ const (
 // PG's pg_stat_sys_tables/pg_stat_user_tables split: schemaname IN
 // ('pg_catalog','information_schema') OR schemaname ~ '^pg_toast'.
 func isSystemStatSchema(schema string) bool {
-	s := strings.ToLower(schema)
-	return s == "pg_catalog" || s == "information_schema" || strings.HasPrefix(s, "pg_toast")
+	return schema == "pg_catalog" || schema == "information_schema" || strings.HasPrefix(schema, "pg_toast")
 }
 
 // PGStatTablesRowsForDBOid builds the pg_stat_all_tables / pg_stat_user_tables /
@@ -14138,7 +14205,7 @@ func lookupTableKeyLocked(ns *tableNamespace, name parser.ObjectName) (*Table, s
 		if tSchema == "" {
 			tSchema = "public"
 		}
-		if strings.EqualFold(tSchema, name.Schema) {
+		if tSchema == name.Schema {
 			return t, name.Name, true
 		}
 	}
@@ -14184,7 +14251,7 @@ func (c *InMemory) lookupTableUntracked(name parser.ObjectName, dbOid ...uint32)
 			if tSchema == "" {
 				tSchema = "public"
 			}
-			if strings.EqualFold(tSchema, name.Schema) {
+			if tSchema == name.Schema {
 				return t, true
 			}
 		}
@@ -14216,7 +14283,7 @@ func (c *InMemory) lookupTableUntracked(name parser.ObjectName, dbOid ...uint32)
 func (c *InMemory) lookupSystemCatalogTableLocked(name parser.ObjectName) (*Table, bool) {
 	ns := c.ns(DefaultDBOid)
 	if name.Schema != "" {
-		if !strings.EqualFold(name.Schema, "pg_catalog") && !strings.EqualFold(name.Schema, "information_schema") {
+		if name.Schema != "pg_catalog" && name.Schema != "information_schema" {
 			return nil, false
 		}
 		t, ok := ns.tables[key(name)]
@@ -14547,10 +14614,7 @@ func (c *InMemory) SetTableSchema(tbl *Table, newSchema string, dbOid ...uint32)
 func (c *InMemory) RegisterTable(tbl *Table, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k := strings.ToLower(tbl.Name)
-	if tbl.Schema != "" {
-		k = strings.ToLower(tbl.Schema) + "." + k
-	}
+	k := key(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name})
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	c.noteTable(ns, k)
 	ns.tables[k] = tbl
@@ -14755,7 +14819,7 @@ func (c *InMemory) DropView(name parser.ObjectName, ifExists bool, dbOid ...uint
 func (c *InMemory) SchemaExists(name string, dbOid ...uint32) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	_, ok := c.schemaOIDLocked(strings.ToLower(name), dbOid)
+	_, ok := c.schemaOIDLocked(name, dbOid)
 	return ok
 }
 
@@ -14764,49 +14828,49 @@ func (c *InMemory) SchemaExists(name string, dbOid ...uint32) bool {
 func (c *InMemory) SchemaOID(name string, dbOid ...uint32) uint32 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	oid, _ := c.schemaOIDLocked(strings.ToLower(name), dbOid)
+	oid, _ := c.schemaOIDLocked(name, dbOid)
 	return oid
 }
 
-// schemaOIDLocked resolves a lowercase schema name: the shared bootstrap
+// schemaOIDLocked resolves a schema name: the shared bootstrap
 // schemas first, then the user schemas of dbOid's database — or, with no
 // dbOid, of every database (the default database first, then the others in
 // oid order, so the answer is deterministic). Must be called with c.mu held.
-func (c *InMemory) schemaOIDLocked(lc string, dbOid []uint32) (uint32, bool) {
+func (c *InMemory) schemaOIDLocked(name string, dbOid []uint32) (uint32, bool) {
 	if len(dbOid) > 0 {
 		db := NamespaceDBOid(dbOid[0])
-		if oid, ok := c.bootstrapSchemaLocked(lc, db); ok {
+		if oid, ok := c.bootstrapSchemaLocked(name, db); ok {
 			return oid, true
 		}
-		oid, ok := c.ns(db).schemas[lc]
+		oid, ok := c.ns(db).schemas[name]
 		return oid, ok
 	}
-	if oid, ok := c.schemas[lc]; ok {
+	if oid, ok := c.schemas[name]; ok {
 		return oid, true
 	}
-	n, ok := c.schemaDatabaseLocked(lc)
+	n, ok := c.schemaDatabaseLocked(name)
 	if !ok {
 		return 0, false
 	}
-	return c.ns(n).schemas[lc], true
+	return c.ns(n).schemas[name], true
 }
 
-// bootstrapSchemaLocked resolves lc among the bootstrap schemas database db
+// bootstrapSchemaLocked resolves name among the bootstrap schemas database db
 // (a namespace oid) still has under that name — one dropped or renamed there
 // is not (M0110-0001a). Must be called with c.mu held.
-func (c *InMemory) bootstrapSchemaLocked(lc string, db uint32) (uint32, bool) {
-	oid, ok := c.schemas[lc]
-	if !ok || c.ns(db).hiddenBootstrap[lc] {
+func (c *InMemory) bootstrapSchemaLocked(name string, db uint32) (uint32, bool) {
+	oid, ok := c.schemas[name]
+	if !ok || c.ns(db).hiddenBootstrap[name] {
 		return 0, false
 	}
 	return oid, true
 }
 
 // schemaDatabaseLocked returns the namespace oid of the database holding the
-// user schema lc, searching the default database first and then the others
+// user schema name, searching the default database first and then the others
 // in oid order. Must be called with c.mu held.
-func (c *InMemory) schemaDatabaseLocked(lc string) (uint32, bool) {
-	if _, ok := c.ns(DefaultDBOid).schemas[lc]; ok {
+func (c *InMemory) schemaDatabaseLocked(name string) (uint32, bool) {
+	if _, ok := c.ns(DefaultDBOid).schemas[name]; ok {
 		return DefaultDBOid, true
 	}
 	dbs := make([]uint32, 0, len(c.namespaces))
@@ -14814,7 +14878,7 @@ func (c *InMemory) schemaDatabaseLocked(lc string) (uint32, bool) {
 		if db == DefaultDBOid {
 			continue
 		}
-		if _, ok := n.schemas[lc]; ok {
+		if _, ok := n.schemas[name]; ok {
 			dbs = append(dbs, db)
 		}
 	}
@@ -14829,7 +14893,7 @@ func (c *InMemory) schemaDatabaseLocked(lc string) (uint32, bool) {
 // catalog-internal resolvers (a pg_*.…namespace column, a recovery replay)
 // that have no database in hand. Must be called with c.mu held.
 func (c *InMemory) schemaOIDAnyLocked(name string) uint32 {
-	oid, _ := c.schemaOIDLocked(strings.ToLower(name), nil)
+	oid, _ := c.schemaOIDLocked(name, nil)
 	return oid
 }
 
@@ -14837,7 +14901,7 @@ func (c *InMemory) schemaOIDAnyLocked(name string) uint32 {
 // caller's database: scoped to dbOid when given, else every database.
 // Must be called with c.mu held.
 func (c *InMemory) schemaOIDInLocked(name string, dbOid []uint32) uint32 {
-	oid, _ := c.schemaOIDLocked(strings.ToLower(name), dbOid)
+	oid, _ := c.schemaOIDLocked(name, dbOid)
 	return oid
 }
 
@@ -14905,7 +14969,7 @@ type SchemaHeapTID struct {
 func (c *InMemory) SchemaHeapTID(name string, dbOid ...uint32) (SchemaHeapTID, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	tid, ok := c.ns(schemaDBOid(dbOid)).schemaHeapTIDs[strings.ToLower(name)]
+	tid, ok := c.ns(schemaDBOid(dbOid)).schemaHeapTIDs[name]
 	return tid, ok
 }
 
@@ -15120,14 +15184,14 @@ func (c *InMemory) DropTSConfigHeapTID(oid uint32) {
 func (c *InMemory) SetSchemaHeapTID(name string, tid SchemaHeapTID, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.getOrCreateNS(schemaDBOid(dbOid)).schemaHeapTIDs[strings.ToLower(name)] = tid
+	c.getOrCreateNS(schemaDBOid(dbOid)).schemaHeapTIDs[name] = tid
 }
 
 // DeleteSchemaHeapTID drops the TID entry (DROP SCHEMA).
 func (c *InMemory) DeleteSchemaHeapTID(name string, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.ns(schemaDBOid(dbOid)).schemaHeapTIDs, strings.ToLower(name))
+	delete(c.ns(schemaDBOid(dbOid)).schemaHeapTIDs, name)
 }
 
 // RenameSchemaHeapTID re-keys the TID entry (ALTER SCHEMA RENAME — the row
@@ -15136,8 +15200,8 @@ func (c *InMemory) RenameSchemaHeapTID(oldName, newName string, tid SchemaHeapTI
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	n := c.getOrCreateNS(schemaDBOid(dbOid))
-	delete(n.schemaHeapTIDs, strings.ToLower(oldName))
-	n.schemaHeapTIDs[strings.ToLower(newName)] = tid
+	delete(n.schemaHeapTIDs, oldName)
+	n.schemaHeapTIDs[newName] = tid
 }
 
 // RegisterSchema records a user-created schema in dbOid's database
@@ -15146,21 +15210,20 @@ func (c *InMemory) RenameSchemaHeapTID(oldName, newName string, tid SchemaHeapTI
 func (c *InMemory) RegisterSchema(name string, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	lc := strings.ToLower(name)
 	db := schemaDBOid(dbOid)
-	if _, ok := c.bootstrapSchemaLocked(lc, db); ok {
+	if _, ok := c.bootstrapSchemaLocked(name, db); ok {
 		return
 	}
 	// A bootstrap name dropped in this database (CREATE SCHEMA public after
 	// DROP SCHEMA public) is a new schema with a new OID, as in PostgreSQL.
 	n := c.getOrCreateNS(db)
-	if _, ok := n.schemas[lc]; !ok {
+	if _, ok := n.schemas[name]; !ok {
 		// allocOIDLocked (use, then advance): the old pre-increment left
 		// nextOID naming the schema's own OID, so the next object — e.g. the
 		// first table created in it — was minted the same OID, and the two
 		// shared one entry of every OID-keyed store (ACLs included).
 		// M0149-0001h1a8.
-		n.schemas[lc] = c.allocOIDLocked()
+		n.schemas[name] = c.allocOIDLocked()
 	}
 }
 
@@ -15208,20 +15271,20 @@ func (c *InMemory) UserSchemasInDB(dbOid uint32) map[string]uint32 {
 func (c *InMemory) UnregisterSchema(name string, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.unregisterSchemaLocked(strings.ToLower(name), schemaDBOid(dbOid))
+	c.unregisterSchemaLocked(name, schemaDBOid(dbOid))
 }
 
-func (c *InMemory) unregisterSchemaLocked(lc string, db uint32) {
+func (c *InMemory) unregisterSchemaLocked(name string, db uint32) {
 	n := c.ns(db)
-	if _, ok := n.schemas[lc]; ok {
-		delete(n.schemas, lc)
-		delete(n.schemaOwners, lc)
+	if _, ok := n.schemas[name]; ok {
+		delete(n.schemas, name)
+		delete(n.schemaOwners, name)
 		return
 	}
-	if _, ok := c.schemas[lc]; ok {
+	if _, ok := c.schemas[name]; ok {
 		n = c.getOrCreateNS(db)
-		n.hiddenBootstrap[lc] = true
-		delete(n.schemaOwners, lc)
+		n.hiddenBootstrap[name] = true
+		delete(n.schemaOwners, name)
 	}
 }
 
@@ -15231,17 +15294,16 @@ func (c *InMemory) unregisterSchemaLocked(lc string, db uint32) {
 func (c *InMemory) HideBootstrapSchemaDuringRecovery(name string, dbOid uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	lc := strings.ToLower(name)
-	if _, ok := c.schemas[lc]; !ok {
+	if _, ok := c.schemas[name]; !ok {
 		return
 	}
 	n := c.getOrCreateNS(NamespaceDBOid(dbOid))
-	n.hiddenBootstrap[lc] = true
-	delete(n.schemaOwners, lc)
+	n.hiddenBootstrap[name] = true
+	delete(n.schemaOwners, name)
 }
 
 // BootstrapSchemas returns the bootstrap schemas every database starts with
-// (lowercase name -> OID). The restart reload compares a database's
+// (name -> OID). The restart reload compares a database's
 // pg_namespace heap with it. M0110-0001a.
 func (c *InMemory) BootstrapSchemas() map[string]uint32 {
 	c.mu.RLock()
@@ -15262,15 +15324,14 @@ func (c *InMemory) BootstrapSchemas() map[string]uint32 {
 func (c *InMemory) SchemaOwnerOID(name string, dbOid ...uint32) uint32 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	lc := strings.ToLower(name)
-	if oid, ok := c.ns(c.schemaOwnerDBLocked(lc, dbOid)).schemaOwners[lc]; ok {
+	if oid, ok := c.ns(c.schemaOwnerDBLocked(name, dbOid)).schemaOwners[name]; ok {
 		return oid
 	}
-	if lc == "public" {
+	if name == "public" {
 		// pg_namespace.dat: the bootstrap public is owned by
 		// pg_database_owner; a public re-created after DROP SCHEMA public is
 		// an ordinary schema (M0110-0001a).
-		if oid, ok := c.schemaOIDLocked(lc, dbOid); !ok || oid == publicSchemaOID {
+		if oid, ok := c.schemaOIDLocked(name, dbOid); !ok || oid == publicSchemaOID {
 			return pgDatabaseOwnerRoleOID
 		}
 	}
@@ -15278,14 +15339,14 @@ func (c *InMemory) SchemaOwnerOID(name string, dbOid ...uint32) uint32 {
 }
 
 // schemaOwnerDBLocked is the namespace oid whose pg_namespace row carries
-// lc's owner: the caller's database, else the database holding the user
+// name's owner: the caller's database, else the database holding the user
 // schema, else DefaultDBOid. Must be called with c.mu held.
-func (c *InMemory) schemaOwnerDBLocked(lc string, dbOid []uint32) uint32 {
+func (c *InMemory) schemaOwnerDBLocked(name string, dbOid []uint32) uint32 {
 	if len(dbOid) > 0 {
 		return NamespaceDBOid(dbOid[0])
 	}
-	if _, ok := c.schemas[lc]; !ok {
-		if db, ok := c.schemaDatabaseLocked(lc); ok {
+	if _, ok := c.schemas[name]; !ok {
+		if db, ok := c.schemaDatabaseLocked(name); ok {
 			return db
 		}
 	}
@@ -15298,12 +15359,11 @@ func (c *InMemory) schemaOwnerDBLocked(lc string, dbOid []uint32) uint32 {
 func (c *InMemory) SetSchemaOwner(name string, ownerOID uint32, dbOid ...uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	lc := strings.ToLower(name)
-	if _, ok := c.schemaOIDLocked(lc, dbOid); !ok {
+	if _, ok := c.schemaOIDLocked(name, dbOid); !ok {
 		return false
 	}
-	c.getOrCreateNS(c.schemaOwnerDBLocked(lc, dbOid)).schemaOwners[lc] = ownerOID
-	if lc == "public" && ownerOID != pgDatabaseOwnerRoleOID {
+	c.getOrCreateNS(c.schemaOwnerDBLocked(name, dbOid)).schemaOwners[name] = ownerOID
+	if name == "public" && ownerOID != pgDatabaseOwnerRoleOID {
 		// The ACL store renders a non-pg_database_owner owner as the bootstrap
 		// superuser (PG's aclnewowner rewrites the items for any new owner).
 		delete(c.aclOwnerDisplay, publicSchemaOID)
@@ -15337,45 +15397,43 @@ func (c *InMemory) SetSchemaOwnerDuringRecovery(name string, ownerOID uint32, db
 func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	lcOld := strings.ToLower(old)
-	lcNew := strings.ToLower(new)
 	db := schemaDBOid(dbOid)
-	if _, exists := c.schemaOIDLocked(lcNew, []uint32{db}); exists {
-		if _, ok := c.schemaOIDLocked(lcOld, []uint32{db}); ok {
+	if _, exists := c.schemaOIDLocked(new, []uint32{db}); exists {
+		if _, ok := c.schemaOIDLocked(old, []uint32{db}); ok {
 			return nil, fmt.Errorf("schema %q already exists", new)
 		}
 	}
 	n := c.ns(db)
-	if oid, ok := n.schemas[lcOld]; ok {
-		delete(n.schemas, lcOld)
-		n.schemas[lcNew] = oid
-	} else if oid, ok := c.bootstrapSchemaLocked(lcOld, db); ok {
+	if oid, ok := n.schemas[old]; ok {
+		delete(n.schemas, old)
+		n.schemas[new] = oid
+	} else if oid, ok := c.bootstrapSchemaLocked(old, db); ok {
 		// A bootstrap schema (ALTER SCHEMA public RENAME) is renamed in this
 		// database only: the old name is hidden here and the new one carries
 		// the bootstrap OID as this database's own (M0110-0001a).
 		n = c.getOrCreateNS(db)
-		n.hiddenBootstrap[lcOld] = true
-		n.schemas[lcNew] = oid
-		if _, ok := n.schemaOwners[lcOld]; !ok {
+		n.hiddenBootstrap[old] = true
+		n.schemas[new] = oid
+		if _, ok := n.schemaOwners[old]; !ok {
 			// The bootstrap owner default is keyed by the old name
 			// (SchemaOwnerOID); the row keeps its owner under the new one.
 			owner := uint32(10)
-			if lcOld == "public" {
+			if old == "public" {
 				owner = pgDatabaseOwnerRoleOID
 			}
-			n.schemaOwners[lcNew] = owner
+			n.schemaOwners[new] = owner
 		}
 	} else {
 		return nil, fmt.Errorf("schema %q does not exist", old)
 	}
-	if owner, ok := n.schemaOwners[lcOld]; ok {
-		delete(n.schemaOwners, lcOld)
-		n.schemaOwners[lcNew] = owner
+	if owner, ok := n.schemaOwners[old]; ok {
+		delete(n.schemaOwners, old)
+		n.schemaOwners[new] = owner
 	}
 	// Only this database's relations live in the renamed schema.
 	var movedSequences []*Table
 	for k, tbl := range n.tables {
-		if !strings.EqualFold(tbl.Schema, old) {
+		if tbl.Schema != old {
 			continue
 		}
 		newK := key(parser.ObjectName{Schema: new, Name: tbl.Name})
@@ -15391,7 +15449,7 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		}
 	}
 	for k, idx := range n.indexes {
-		if !strings.EqualFold(idx.Schema, old) {
+		if idx.Schema != old {
 			continue
 		}
 		newK := key(parser.ObjectName{Schema: new, Name: idx.Name})
@@ -15404,7 +15462,7 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		}
 	}
 	for name, schema := range c.opClassSchemas {
-		if strings.EqualFold(schema, old) {
+		if schema == old {
 			c.opClassSchemas[name] = new
 		}
 	}
@@ -15413,7 +15471,7 @@ func (c *InMemory) RenameSchema(old, new string, dbOid ...uint32) ([]*Table, err
 		if objSchema == "" {
 			objSchema = "public"
 		}
-		if !strings.EqualFold(objSchema, old) {
+		if objSchema != old {
 			continue
 		}
 		obj.Schema = new
@@ -15445,18 +15503,17 @@ func (c *InMemory) RenameSchemaDuringRecovery(old, new string, dbOid ...uint32) 
 func (c *InMemory) RegisterSchemaDuringRecovery(name string, oid uint32, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	lc := strings.ToLower(name)
 	n := c.getOrCreateNS(schemaDBOid(dbOid))
-	if boot, ok := c.schemas[lc]; ok && boot == oid {
-		delete(n.hiddenBootstrap, lc)
+	if boot, ok := c.schemas[name]; ok && boot == oid {
+		delete(n.hiddenBootstrap, name)
 	} else {
 		// A re-created bootstrap name (DROP then CREATE SCHEMA public) is this
 		// database's own schema; the shared bootstrap entry stays untouched
 		// for the other databases (M0110-0001a).
 		if ok {
-			n.hiddenBootstrap[lc] = true
+			n.hiddenBootstrap[name] = true
 		}
-		n.schemas[lc] = oid
+		n.schemas[name] = oid
 	}
 	if oid >= c.nextOID {
 		c.nextOID = oid + 1
@@ -15468,7 +15525,7 @@ func (c *InMemory) RegisterSchemaDuringRecovery(name string, oid uint32, dbOid .
 func (c *InMemory) UnregisterSchemaDuringRecovery(name string, dbOid ...uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.unregisterSchemaLocked(strings.ToLower(name), schemaDBOid(dbOid))
+	c.unregisterSchemaLocked(name, schemaDBOid(dbOid))
 }
 
 // RegisterTransformDuringRecovery is the idempotent version of
@@ -17300,64 +17357,29 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	// Index user tables by lower(schema)+"."+lower(name) for owner resolution.
-	// Only non-virtual relations can own a sequence (validateSeqOwnedBy rejects
-	// virtual relations), so the index excludes them.
-	type tblRef struct {
-		oid     uint32
-		columns []Column
-	}
-	byName := make(map[string]tblRef, len(c.ns(dbOid).tables))
+	byOID := make(map[uint32]*Table, len(c.ns(dbOid).tables))
 	seqKeys := make([]string, 0)
 	for k, t := range c.ns(dbOid).tables {
 		if t.IsSequence {
 			seqKeys = append(seqKeys, k)
-			continue
+		} else {
+			byOID[t.OID] = t
 		}
-		if t.Virtual && t.View == nil && !t.IsMatView {
-			continue
-		}
-		sch := strings.ToLower(t.Schema)
-		if sch == "" {
-			sch = "public"
-		}
-		byName[sch+"."+strings.ToLower(t.Name)] = tblRef{oid: t.OID, columns: t.Columns}
 	}
 	sort.Strings(seqKeys)
 
 	rows := make([][]string, 0, len(seqKeys))
 	for _, k := range seqKeys {
 		t := c.ns(dbOid).tables[k]
-		seqSchema := strings.ToLower(t.Schema)
-		if seqSchema == "" {
-			seqSchema = "public"
-		}
-		p, ok := SequenceParamsFunc(seqSchema+"."+t.Name, dbOid)
-		if !ok || p.OwnedBy == "" {
+		p, ok := SequenceParamsFunc(sequenceParamsName(t), dbOid)
+		if !ok || byOID[p.OwnerTable] == nil {
 			continue
 		}
-		// Split "table.column" or "schema.table.column" (already lowercased).
-		ownedBy := strings.ToLower(p.OwnedBy)
-		lastDot := strings.LastIndex(ownedBy, ".")
-		if lastDot < 0 {
-			continue
-		}
-		colPart := ownedBy[lastDot+1:]
-		rest := ownedBy[:lastDot]
-		tblSchema := seqSchema // OWNED BY table must share the sequence's schema
-		tblName := rest
-		if firstDot := strings.Index(rest, "."); firstDot >= 0 {
-			tblSchema = rest[:firstDot]
-			tblName = rest[firstDot+1:]
-		}
-		ref, ok := byName[tblSchema+"."+tblName]
-		if !ok {
-			continue
-		}
+		ref := byOID[p.OwnerTable]
 		attnum := 0
 		isIdentity := false
-		for _, col := range ref.columns {
-			if strings.EqualFold(col.Name, colPart) {
+		for _, col := range ref.Columns {
+			if !col.Dropped && strings.EqualFold(col.Name, p.OwnerColumn) {
 				attnum = col.Ordinal + 1
 				isIdentity = col.IdentityColumn
 				break
@@ -17380,7 +17402,7 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 			strconv.Itoa(int(t.OID)),   // 1: objid      = sequence OID
 			"0",                        // 2: objsubid
 			"1259",                     // 3: refclassid = pg_class
-			strconv.Itoa(int(ref.oid)), // 4: refobjid   = owning table OID
+			strconv.Itoa(int(ref.OID)), // 4: refobjid   = owning table OID
 			strconv.Itoa(attnum),       // 5: refobjsubid = owning col attnum
 			deptype,                    // 6: deptype    = AUTO ('a') / INTERNAL ('i')
 		})
@@ -17797,64 +17819,33 @@ func (c *InMemory) PGTriggerRowsForDBOid(dbOid uint32) [][]string {
 	defer c.mu.RUnlock()
 	var out [][]string
 	for _, tbl := range c.ns(dbOid).tables {
-		if tbl == nil || tbl.Virtual || tbl.OID == 0 || len(tbl.Triggers) == 0 {
+		if tbl == nil || tbl.OID == 0 || len(tbl.Triggers)+len(tbl.InternalTriggers) == 0 {
 			continue
 		}
-		for _, trig := range tbl.Triggers {
+		for _, trig := range slices.Concat(tbl.Triggers, tbl.InternalTriggers) {
 			if trig.OID == 0 {
 				continue // predates OID tracking → invisible to pg_dump
 			}
-			// tgtype bitmask (pg_trigger.h): ROW=1, BEFORE=2, INSERT=4,
-			// DELETE=8, UPDATE=16, TRUNCATE=32, INSTEAD=64. AFTER is the
-			// absence of the BEFORE and INSTEAD bits.
-			var tgtype int
-			if trig.ForEachRow {
-				tgtype |= 1 << 0
-			}
-			switch trig.Timing {
-			case TriggerBefore:
-				tgtype |= 1 << 1
-			case TriggerInsteadOf:
-				tgtype |= 1 << 6
-			}
-			for _, ev := range trig.Events {
-				switch strings.ToLower(ev) {
-				case "insert":
-					tgtype |= 1 << 2
-				case "delete":
-					tgtype |= 1 << 3
-				case "update":
-					tgtype |= 1 << 4
-				case "truncate":
-					tgtype |= 1 << 5
-				}
-			}
-			// tgfoid: resolve the trigger function's OID from the routine
-			// registry. pg_dump's getTriggers does not read tgfoid (it calls
-			// pg_get_triggerdef), so 0 (unresolved) is harmless, but project
-			// the real OID for catalog faithfulness.
-			var tgfoid uint32
-			fnSchema := trig.FuncSchema
-			if fnSchema == "" {
-				fnSchema = "public"
-			}
-			if c.routines != nil {
-				for _, r := range c.routines.LookupByName(parser.ObjectName{Schema: trig.FuncSchema, Name: trig.FuncName}) {
-					tgfoid = r.OID
-					break
+			tgfoid := trig.FuncOID
+			if tgfoid == 0 && c.routines != nil {
+				if rs := c.routines.LookupByName(parser.ObjectName{Schema: trig.FuncSchema, Name: trig.FuncName}, dbOid); len(rs) > 0 {
+					tgfoid = rs[0].OID
 				}
 			}
 			row := make([]string, 19)
 			row[0] = fmt.Sprintf("%d", trig.OID)      // oid
 			row[1] = fmt.Sprintf("%d", trig.TableOID) // tgrelid
-			row[2] = "0"                              // tgparentid
+			row[2] = fmt.Sprintf("%d", trig.ParentOID)
 			row[3] = trig.Name                        // tgname
 			row[4] = fmt.Sprintf("%d", tgfoid)        // tgfoid
-			row[5] = fmt.Sprintf("%d", tgtype)        // tgtype
+			row[5] = fmt.Sprintf("%d", trig.TGType()) // tgtype
 			row[6] = string(trig.FireMode())          // tgenabled
 			row[7] = "f"                              // tgisinternal
-			row[8] = "0"                              // tgconstrrelid
-			row[9] = "0"                              // tgconstrindid
+			if trig.Internal {
+				row[7] = "t"
+			}
+			row[8] = fmt.Sprintf("%d", trig.ConstrRelOID)
+			row[9] = fmt.Sprintf("%d", trig.ConstrIndOID)
 			// tgconstraint / tgdeferrable / tginitdeferred — a CREATE CONSTRAINT
 			// TRIGGER carries a non-zero tgconstraint (the implicit pg_constraint
 			// OID) so pg_get_triggerdef emits `CREATE CONSTRAINT TRIGGER` plus the
@@ -17862,7 +17853,7 @@ func (c *InMemory) PGTriggerRowsForDBOid(dbOid uint32) [][]string {
 			tgconstraint := "0"
 			tgdeferrable := "f"
 			tginitdeferred := "f"
-			if trig.IsConstraint {
+			if trig.IsConstraint || trig.Internal {
 				tgconstraint = fmt.Sprintf("%d", trig.ConstraintOID)
 				if trig.Deferrable {
 					tgdeferrable = "t"
@@ -17879,8 +17870,8 @@ func (c *InMemory) PGTriggerRowsForDBOid(dbOid uint32) [][]string {
 			// the 1-based attnums of an `UPDATE OF col1, col2` column list, or
 			// empty for every non-column-specific trigger. DU-002 slice 326.
 			row[14] = triggerUpdateColAttrs(tbl, trig.UpdateColumns)
-			row[15] = "" // tgargs (bytea; def built from catalog.Trigger.Args)
-			row[16] = "" // tgqual (pg_node_tree; WHEN unsupported)
+			row[15] = "\\x" + hex.EncodeToString(trig.TGArgs())
+			row[16] = trig.StoredWhen // tgqual
 			// tgoldtable / tgnewtable — the REFERENCING transition-table names
 			// (`OLD TABLE AS …` / `NEW TABLE AS …`), empty when absent. DU-002
 			// slice 328.
@@ -21060,7 +21051,7 @@ func userOperatorKey(dbOid uint32, schema, name, leftType, rightType string) str
 	if schema == "" {
 		schema = "public"
 	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strings.ToLower(schema) + "." + name + "(" + strings.ToLower(leftType) + "," + strings.ToLower(rightType) + ")"
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + name + "(" + strings.ToLower(leftType) + "," + strings.ToLower(rightType) + ")"
 }
 
 // RegisterUserOperator records a user-defined operator, allocating a stable
@@ -21374,7 +21365,7 @@ func userOpFamilyKey(dbOid uint32, schema, name string, method uint32) string {
 	if schema == "" {
 		schema = "public"
 	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strings.ToLower(schema) + "." + strings.ToLower(name) + "/" + strconv.FormatUint(uint64(method), 10)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + strings.ToLower(name) + "/" + strconv.FormatUint(uint64(method), 10)
 }
 
 // RegisterUserOperatorFamily records a user-defined operator family,
@@ -21600,7 +21591,7 @@ func userOpClassKey(dbOid uint32, schema, name string, method uint32) string {
 	if schema == "" {
 		schema = "public"
 	}
-	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + strings.ToLower(schema) + "." + strings.ToLower(name) + "/" + strconv.FormatUint(uint64(method), 10)
+	return strconv.FormatUint(uint64(dbOid), 10) + "\x00" + schema + "." + strings.ToLower(name) + "/" + strconv.FormatUint(uint64(method), 10)
 }
 
 // RegisterUserOperatorClass records a user-defined operator class, allocating
@@ -22879,7 +22870,6 @@ func (c *InMemory) TableRuleKind(tableName string) string {
 func (c *InMemory) TablesInSchema(schemaName string, dbOid ...uint32) []parser.ObjectName {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	schemaLC := strings.ToLower(schemaName)
 	var out []parser.ObjectName
 	for k, t := range c.ns(resolveDBOid(dbOid)).tables {
 		if t.Virtual {
@@ -22896,11 +22886,11 @@ func (c *InMemory) TablesInSchema(schemaName string, dbOid ...uint32) []parser.O
 		if tSchema == "" {
 			tSchema = "public"
 		}
-		if strings.ToLower(tSchema) == schemaLC {
+		if tSchema == schemaName {
 			// Return ObjectName matching the actual catalog key. Tables stored
 			// under an unqualified key (no schema prefix) must be returned
 			// without schema so DropTable and detail lines use the same key.
-			if k == strings.ToLower(t.Name) {
+			if k == t.Name {
 				out = append(out, parser.ObjectName{Name: t.Name})
 			} else {
 				out = append(out, parser.ObjectName{Schema: t.Schema, Name: t.Name})
@@ -23176,6 +23166,9 @@ func BuildIndexDef(idx *Index) string {
 	sb.WriteString("INDEX ")
 	sb.WriteString(idx.Name)
 	sb.WriteString(" ON ")
+	if IndexRelkind(idx) == "I" {
+		sb.WriteString("ONLY ")
+	}
 	schema := idx.Schema
 	if schema == "" {
 		schema = "public"
@@ -23730,6 +23723,21 @@ func (c *InMemory) UserTableHandles(dbOid ...uint32) []*Table {
 		out = append(out, t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OID < out[j].OID })
+	return out
+}
+
+// TablesWithTriggers returns the live tables, views among them, that have a
+// row in pg_trigger, in OID order.
+func (c *InMemory) TablesWithTriggers(dbOid ...uint32) []*Table {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	var out []*Table
+	for _, t := range c.ns(resolveDBOid(dbOid)).tables {
+		if t != nil && len(t.Triggers)+len(t.InternalTriggers) > 0 {
+			out = append(out, t)
+		}
+	}
+	slices.SortFunc(out, func(a, b *Table) int { return cmp.Compare(a.OID, b.OID) })
 	return out
 }
 
@@ -26011,18 +26019,31 @@ type attrDefRow struct {
 	seqOID   uint32
 }
 
+// sequenceParamsName is the name SequenceParamsFunc knows a sequence by.
+func sequenceParamsName(seq *Table) string {
+	if seq.Schema == "" {
+		return "public." + seq.Name
+	}
+	return seq.Schema + "." + seq.Name
+}
+
 // attrDefRowsLocked builds the deterministic pg_attrdef row set shared by the
 // pg_attrdef virtual table and dependVirtualRows. The caller MUST hold c.mu (R).
 // Tables are walked in sorted-key order so the synthetic oids are stable across
 // calls — pg_dump matches the pg_attrdef.oid it scanned against the pg_depend
 // objid, so the two producers cannot disagree. DU-002 slice 121.
 func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
-	// Index sequence relations by their bare (lowercased) name so a SERIAL
-	// column's default can resolve the owned sequence's pg_class OID.
-	seqOIDByName := make(map[string]uint32)
+	owned := map[string]*Table{} // by "<table OID>.<column>"
 	for _, t := range c.ns(dbOid).tables {
-		if t.IsSequence {
-			seqOIDByName[strings.ToLower(t.Name)] = t.OID
+		if !t.IsSequence || SequenceParamsFunc == nil {
+			continue
+		}
+		p, ok := SequenceParamsFunc(sequenceParamsName(t), dbOid)
+		if !ok || p.OwnerTable == 0 {
+			continue
+		}
+		if k := fmt.Sprintf("%d.%s", p.OwnerTable, strings.ToLower(p.OwnerColumn)); p.Implicit || owned[k] == nil {
+			owned[k] = t
 		}
 	}
 	keys := make([]string, 0, len(c.ns(dbOid).tables))
@@ -26042,17 +26063,14 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 			var seqOID uint32
 			switch {
 			case IsSerialTypeName(col.Type.Name):
-				// SERIAL default = nextval('<schema>.<table>_<col>_seq'::regclass).
-				// pg_dump runs with search_path='' so the regclass is fully
-				// schema-qualified; goopg's pg_get_expr is a pass-through, so adbin
-				// must already carry that qualified form.
-				sch := strings.ToLower(tbl.Schema)
-				if sch == "" {
-					sch = "public"
+				// pg_dump runs with an empty search_path, and pg_get_expr passes
+				// adbin through, so the name is qualified here.
+				seq := owned[fmt.Sprintf("%d.%s", tbl.OID, strings.ToLower(col.Name))]
+				if seq == nil {
+					continue
 				}
-				seqName := strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_seq"
-				adbin = fmt.Sprintf("nextval('%s.%s'::regclass)", sch, seqName)
-				seqOID = seqOIDByName[seqName]
+				adbin = fmt.Sprintf("nextval('%s'::regclass)", sequenceParamsName(seq))
+				seqOID = seq.OID
 			case col.DefaultExpr != nil:
 				adbin = formatExprForAttrdef(col.DefaultExpr)
 			case col.GeneratedExpr != "":
@@ -26918,7 +26936,7 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 		if tbl.Temp {
 			return tbl, ok
 		}
-		found = strings.ToLower(tbl.Schema)
+		found = tbl.Schema
 		switch found {
 		case "pg_catalog", "information_schema":
 			return tbl, ok
@@ -26927,7 +26945,7 @@ func (c *SearchPathCatalog) lookupTable(name parser.ObjectName, dbOid ...uint32)
 		}
 	}
 	for _, sc := range c.GetSchemas() {
-		if ok && strings.EqualFold(sc, found) {
+		if ok && sc == found {
 			return tbl, ok
 		}
 		if t, hit := c.Catalog.LookupTable(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid...); hit {

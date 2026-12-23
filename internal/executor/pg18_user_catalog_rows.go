@@ -620,7 +620,7 @@ func buildUserPGClassRow(cat catalog.Catalog, tbl *catalog.Table, dbOid ...uint3
 		NewIntDatum(int64(len(tbl.Columns))),            // relnatts
 		NewIntDatum(pgClassRelchecks(cat, tbl)),         // relchecks
 		NewBoolDatum(tbl.RuleIsCanonical),               // relhasrules (M0123-S3: true iff a canonical pg_node_tree ev_action was written)
-		NewBoolDatum(false),                             // relhastriggers
+		NewBoolDatum(len(tbl.Triggers)+len(tbl.InternalTriggers) > 0), // relhastriggers
 		NewBoolDatum(tbl.PartitionMethod != ""),          // relhassubclass (PG does not look for partitions without it)
 		NewBoolDatum(tbl.RowSecurity),                   // relrowsecurity (DU-002 slice 322)
 		NewBoolDatum(tbl.ForceRowSecurity),              // relforcerowsecurity (DU-002 slice 322)

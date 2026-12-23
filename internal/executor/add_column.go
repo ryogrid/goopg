@@ -543,9 +543,6 @@ func (o *ddlOp) newColumnSequenceName(tbl *catalog.Table, column string) string 
 		if i > 0 {
 			name += strconv.Itoa(i)
 		}
-		if LookupSequence(name, dbOid) != nil {
-			continue
-		}
 		if _, taken := o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: tbl.Schema, Name: name}, dbOid); !taken {
 			return name
 		}
@@ -580,14 +577,17 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 			*option.to = *option.from
 		}
 	}
-	seq := name.Name
+	if tbl.Temp {
+		name.Schema = ""
+	}
+	seq := foldSeqName(name.String())
 	saveSequences(o.ctx, false, dbOid, seq)
 	RegisterSequence(seq, start, increment, lowest, highest, c.IdentityCycle, dbOid)
 	if c.IdentityCache != nil {
 		SetSequenceCache(seq, *c.IdentityCache, dbOid)
 	}
 	SetSequenceDataType(seq, dataType, dbOid)
-	SetSequenceOwnedBy(seq, strings.ToLower(tbl.Name)+"."+strings.ToLower(c.Name), dbOid)
+	SetSequenceOwner(seq, tbl.OID, c.Name, dbOid)
 	// The sequence has the persistence of its table.
 	if tbl.Temp {
 		SetSequenceTemporary(seq, true, dbOid)

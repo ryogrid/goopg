@@ -436,7 +436,7 @@ func memberTargetTypeSig(m *parser.SelectStmt, e parser.Expr, cat catalog.Catalo
 	case *parser.BooleanConst:
 		return "bool"
 	case *parser.CastExpr:
-		if x.Type.Schema != "" && !strings.EqualFold(x.Type.Schema, "pg_catalog") {
+		if x.Type.Schema != "" && x.Type.Schema != "pg_catalog" {
 			return ""
 		}
 		return normalizePushTypeName(x.Type.Name)
@@ -787,7 +787,7 @@ func foldParserConstCompare(op parser.OpCode, l, r parser.Expr) (val, isNull, fo
 // left as it is and so is not folded.
 func unwrapValuePreservingCast(e parser.Expr) parser.Expr {
 	c, ok := e.(*parser.CastExpr)
-	if !ok || len(c.Typmods) > 0 || c.Type.Schema != "" && !strings.EqualFold(c.Type.Schema, "pg_catalog") {
+	if !ok || len(c.Typmods) > 0 || c.Type.Schema != "" && c.Type.Schema != "pg_catalog" {
 		return e
 	}
 	switch strings.ToLower(c.Type.Name) {

@@ -32,7 +32,7 @@ var renumberedCatalogs = map[string]string{
 	"pg_statistic_ext.stxkeys":       "rows of the statistics objects",
 	"pg_statistic_ext.stxexprs":      "renumberStoredExprs, if it is a node tree",
 	"pg_statistic_ext_data":          "deleted, ANALYZE builds them",
-	"pg_trigger.tgattr":              "no rows yet, computed from the column names",
+	"pg_trigger.tgattr":              "written from the table, by column name",
 }
 
 // renumberAttributes follows a column out of tbl. PostgreSQL leaves the number
@@ -181,7 +181,7 @@ func (o *ddlOp) renumberOwnedSequences(tbl *catalog.Table, drop int) error {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	written := false
 	for i := drop; i < len(tbl.Columns); i++ {
-		for _, name := range sequencesOwnedByColumn(tbl, tbl.Columns[i].Name, dbOid) {
+		for _, name := range ownedSequences(o.ctx.Catalog, tbl.OID, tbl.Columns[i].Name, dbOid) {
 			seq := resolveSeqCatalogTable(o.ctx, name, dbOid)
 			if seq == nil {
 				continue

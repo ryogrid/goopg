@@ -384,6 +384,7 @@ type CreateTriggerStmt struct {
 	// (lowercased). goopg records it for dump fidelity (the condition is not yet
 	// evaluated at trigger-firing time). DU-002 slice 329.
 	WhenExpr     Expr
+	WhenSQL      string // as written, for what cannot be deparsed
 	FuncName     ObjectName
 	FuncArgs     []string // trigger function arguments (EXECUTE PROCEDURE name('arg1', 'arg2'))
 	// IfNotExists: PostgreSQL 14+ only, not supported yet.
@@ -734,6 +735,7 @@ type RangeVar struct {
 	// reference earlier FROM items, which is what makes a FROM
 	// permutation unsafe (planner/joinorder.go, M0125-0034)
 	GroupedJoinUnaliased bool // synthetic unaliased parenthesized JOIN; R104
+	aliasedJoin          bool `dump:"omitempty"` // see AliasedJoin
 
 	// TableSample carries a TABLESAMPLE clause written on this FROM item
 	// (M0134-0175). Upstream models this as a separate RangeTableSample node
@@ -743,6 +745,9 @@ type RangeVar struct {
 	// item carries no TABLESAMPLE clause.
 	TableSample *RangeTableSample
 }
+
+// AliasedJoin says that Subquery stands for a join in parentheses with an alias.
+func (r RangeVar) AliasedJoin() bool { return r.aliasedJoin }
 
 // RangeTableSample is a TABLESAMPLE clause — gram.y:14001's RangeTableSample.
 // Method is the downcased sampling-method name as written ("system",
@@ -957,11 +962,26 @@ type LockingClause struct {
 	pos        int
 	Strength   LockStrength
 	Targets    []string
+	targetPos  []lockTargetPos // of each target, if it was written
 	WaitPolicy LockWaitPolicy
 }
 
 // Pos returns the position of the leading `FOR` keyword.
 func (c *LockingClause) Pos() int { return c.pos }
+
+// Target returns the position of Targets[i], and whether it was written with a
+// schema.
+func (c *LockingClause) Target(i int) (pos int, qualified bool) {
+	if i >= len(c.targetPos) {
+		return c.pos, false
+	}
+	return c.targetPos[i].pos, c.targetPos[i].qualified
+}
+
+type lockTargetPos struct {
+	pos       int
+	qualified bool
+}
 
 type SelectStmt struct {
 	pos      int
@@ -3538,7 +3558,7 @@ const (
 	AlterTableAddNotNull
 	// AlterIndexAttachPartition — `ALTER INDEX parent ATTACH PARTITION child`.
 	// Registers child as a partition of parent in the index partition tree.
-	// ConstraintName holds the parent index name; ChildIndexName holds the child. M0097-0023.
+	// ConstraintName holds the parent index name; ChildIndex holds the child. M0097-0023.
 	AlterIndexAttachPartition
 	// AlterIndexSetReloptions — `ALTER INDEX name SET (param = value, …)`.
 	// Merges index-level storage parameters into the index's reloptions (e.g. GIN
@@ -3705,6 +3725,7 @@ type FDWOptionChange struct {
 type AlterTableAction struct {
 	pos            int
 	Kind           AlterTableActionKind
+	Behavior       DropBehavior // DROP COLUMN
 	ConstraintName string    // optional, ADD CONSTRAINT name PRIMARY KEY …
 	Columns        []string  // populated for AddPrimaryKey + AddForeignKey (local cols)
 	IncludeColumns []string  // non-key covering columns from INCLUDE (…) for PK/UNIQUE
@@ -3821,9 +3842,8 @@ type AlterTableAction struct {
 	// skips instead of raising 42701 (check_for_column_name_collision,
 	// postgres/src/backend/commands/tablecmds.c:7677-7684). M0134-0002 C2.
 	IfExists bool
-	// ChildIndexName is populated for AlterIndexAttachPartition and holds
-	// the name of the child index to attach. M0097-0023.
-	ChildIndexName string
+	// ChildIndex is the index that AlterIndexAttachPartition attaches.
+	ChildIndex ObjectName
 	// DetachPartitionChild is populated for AlterTableDetachPartition and
 	// holds the child table name. M0097-0028.
 	DetachPartitionChild ObjectName

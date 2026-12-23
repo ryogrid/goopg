@@ -1968,7 +1968,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					if o.pinned != nil {
 						o.pinned.RUnlock()
 					}
-					continue // skip undetoastable tuple
+					return nil, err
 				}
 				row = detoasted
 			}
@@ -2409,7 +2409,7 @@ func isPublicRevokedCatalog(tbl *catalog.Table) bool {
 		return true
 	}
 	return (tbl.OID == 0 || catalog.IsSystemRelation(tbl.OID)) &&
-		strings.EqualFold(tbl.Schema, "pg_catalog") &&
+		tbl.Schema == "pg_catalog" &&
 		(publicRevokedCatalogNames[strings.ToLower(tbl.Name)] || publicRevokedViewFunctions[strings.ToLower(tbl.Name)] != "")
 }
 
@@ -2901,7 +2901,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// (column in INSERT target list but value is NULL) must NOT trigger
 		// auto-generation — it falls through to the NOT NULL check below.
 		// Shared with the upsert (INSERT ... ON CONFLICT) sibling path (root-0020).
-		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, cols, row, insertMissing)
+		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, cols, row, insertMissing); err != nil {
+			return nil, err
+		}
 
 		// Type coercion: coerce explicitly-provided literal values to the
 		// column's declared type before FK/CHECK/domain/NOT-NULL constraint
@@ -4587,9 +4589,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	// resolve it here rather than let it fall through to AppendValueText's
 	// `?datum kind=N?` fallback.
 	if needsDetoast(newRow) {
-		if dr, derr := DetoastRow(o.ctx, o.ctx.Catalog.RelFileNode(o.plan.Table), o.plan.Table.Columns, newRow); derr == nil {
-			newRow = dr
+		dr, err := DetoastRow(o.ctx, o.ctx.Catalog.RelFileNode(o.plan.Table), o.plan.Table.Columns, newRow)
+		if err != nil {
+			return err
 		}
+		newRow = dr
 	}
 	evalRow := newRow
 	if len(fromPortion) > 0 {
@@ -5299,7 +5303,9 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 			}
 			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
 			if err := DecodeRowIntoMctxPGTuple(scanRow, cols, tuple.Data, tuple.Bitmap, storedNatts, nil); err != nil {
-				continue // skip undecodable tuples (e.g. schema mismatch)
+				s.RUnlock()
+				ctx.Pool.Unpin(s)
+				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: slot}, err)
 			}
 			rowCopy := make(Row, len(cols))
 			copy(rowCopy, scanRow)
@@ -5327,8 +5333,8 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 				// pass through with their existing TOAST pointer intact.
 				predRow := vt.row
 				if needsDetoast(predRow) {
-					if dr, derr := DetoastRow(ctx, rel, cols, predRow); derr == nil {
-						predRow = dr
+					if predRow, err = DetoastRow(ctx, rel, cols, predRow); err != nil {
+						return err
 					}
 				}
 				predSlot := &MaterializedSlot{
@@ -5890,15 +5896,15 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 // ON CONFLICT follow-up slice (design 0119-0004 §2.1); the plain INSERT/UPDATE
 // callers only consume the boolean. Mirrors the heap-scan pattern of
 // checkGistOverlapExclusion. Design 0119-0004.
-func checkNullsNotDistinctViaHeapScan(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode) (storage.ItemPointer, bool) {
+func checkNullsNotDistinctViaHeapScan(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode) (storage.ItemPointer, bool, error) {
 	keyCols, ok := resolveNNDKeyColsFromRow(tbl, idx, cols, row)
 	if !ok {
-		return storage.ItemPointer{}, false
+		return storage.ItemPointer{}, false, nil
 	}
 	// Immediate check: the candidate row is not yet inserted, so the FIRST live
 	// matching tuple is the duplicate (stopAt=1).
-	count, ptr := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 1)
-	return ptr, count >= 1
+	count, ptr, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 1)
+	return ptr, count >= 1, err
 }
 
 // nndKeyCol is one resolved index key column for a NULLS NOT DISTINCT heap scan:
@@ -5966,85 +5972,32 @@ func nndTableColumn(tbl *catalog.Table, name string) (int, *catalog.Column) {
 // ItemPointer. Shared by the immediate NND check (stopAt=1: any match is a dup)
 // and the deferred-at-COMMIT recheck (stopAt=2: the candidate row is itself one
 // match, so ≥2 is the violation). 0119-0004-deferred-unique-nnd.
-func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, keyCols []nndKeyCol, stopAt int) (int, storage.ItemPointer) {
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return 0, storage.ItemPointer{}
-	}
-	matches := 0
-	var first storage.ItemPointer
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if perr != nil {
-			continue
-		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
+func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, keyCols []nndKeyCol, stopAt int) (matches int, first storage.ItemPointer, err error) {
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	err = scanHeap(ctx, rel, tbl.Columns, holds, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
+		for _, kc := range keyCols {
+			if kc.tblOrd >= len(row) || row[kc.tblOrd].IsNull() != kc.candNull {
+				return false, nil
+			}
+			if kc.candNull {
 				continue
 			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
+			key, err := indexColumnFingerprint(row[kc.tblOrd], kc.col)
+			if err != nil {
+				return false, err
 			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			match := true
-			for _, kc := range keyCols {
-				if kc.tblOrd >= len(decRow) {
-					match = false
-					break
-				}
-				existVal := decRow[kc.tblOrd]
-				if kc.candNull {
-					if !existVal.IsNull() {
-						match = false
-						break
-					}
-					continue
-				}
-				if existVal.IsNull() {
-					match = false
-					break
-				}
-				existKey, eerr := indexColumnFingerprint(existVal, kc.col)
-				if eerr != nil || !bytes.Equal(existKey, kc.candKey) {
-					match = false
-					break
-				}
-			}
-			if match {
-				noteKeyHolder(ctx, tup.Header)
-				if matches == 0 {
-					first = storage.ItemPointer{Block: b, Offset: slotIdx}
-				}
-				matches++
-				if matches >= stopAt {
-					s.RUnlock()
-					ctx.Pool.Unpin(s)
-					return matches, first
-				}
+			if !bytes.Equal(key, kc.candKey) {
+				return false, nil
 			}
 		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return matches, first
+		noteKeyHolder(ctx, tuple.Header)
+		if matches == 0 {
+			first = ptr
+		}
+		matches++
+		return matches >= stopAt, nil
+	})
+	return matches, first, err
 }
 
 // checkUniqueIndexesForInsert enforces unique-constraint violations at INSERT
@@ -6228,8 +6181,8 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 		// rows is how many live rows hold the key; the repeated check runs
 		// after the row itself was written.
 		check := func(rows int) error {
-			if n, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); n < rows {
-				return nil
+			if n, _, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); err != nil || n < rows {
+				return err
 			}
 			return (&ExecError{
 				Code:    "23505",
@@ -6260,8 +6213,8 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 		return err
 	}
 	p.free = func() bool {
-		holder, live, _ := scanUniqueKey(ctx, rel, tree, key)
-		return holder == storage.InvalidTransactionID && !live
+		holder, live, _, err := scanUniqueKey(ctx, rel, tree, key)
+		return err == nil && holder == storage.InvalidTransactionID && !live
 	}
 	keepUniqueProbe(ctx, row, p)
 	return nil
@@ -6358,79 +6311,33 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 	if excColIdx < 0 {
 		return nil
 	}
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return nil
-	}
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if err != nil {
-			continue
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	return scanHeap(ctx, rel, tbl.Columns, holds, func(_ storage.ItemPointer, _ storage.HeapTuple, old Row) (bool, error) {
+		existBoxStr, ok := datumAsString(old[excColIdx])
+		if !ok {
+			return false, nil
 		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		exUR, exLL, ok := parseBoxText(existBoxStr)
+		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+			return false, nil
 		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
-			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			if excColIdx >= len(decRow) {
-				continue
-			}
-			existBoxStr, ok2 := datumAsString(decRow[excColIdx])
-			if !ok2 {
-				continue
-			}
-			exUR, exLL, ok3 := parseBoxText(existBoxStr)
-			if !ok3 {
-				continue
-			}
-			// Check overlap: !(a.ur < b.ll || b.ur < a.ll) on both axes.
-			if !(newUR[0] < exLL[0] || exUR[0] < newLL[0] || newUR[1] < exLL[1] || exUR[1] < newLL[1]) {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr)
-				return (&ExecError{
-					Code:    "23P01",
-					Pos:     pos,
-					Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
-					Detail:  detail,
-				}).aboutConstraint(tbl, idx.Name)
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return nil
+		return true, (&ExecError{
+			Code:    "23P01",
+			Pos:     pos,
+			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
+			Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
+				pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
+		}).aboutConstraint(tbl, idx.Name)
+	})
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.
 func exclusionCheckOnce(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
 	liveConflict := false
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+	err := tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT — a committed
@@ -6451,6 +6358,9 @@ func exclusionCheckOnce(ctx *Context, tbl *catalog.Table, rel storage.RelFileNod
 		ctx.Pool.Unpin(slot)
 		return !stop, nil
 	})
+	if err != nil {
+		return err
+	}
 	if liveConflict {
 		return (&ExecError{
 			Code:    "23P01",
@@ -6487,11 +6397,11 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 
 // scanUniqueKey looks for the first row holding key: one that another open
 // transaction inserted or is deleting (its xid is returned), or a live one.
-func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer) {
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer, err error) {
+	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT: after a
@@ -6528,7 +6438,7 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 		ctx.Pool.Unpin(slot)
 		return !stop, nil
 	})
-	return holder, liveConflict, conflictPtr
+	return holder, liveConflict, conflictPtr, err
 }
 
 // uniqueCheckWithWait probes a unique btree for a conflicting live tuple.
@@ -6545,9 +6455,14 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
-	scanOnce := func() { holder, liveConflict, conflictPtr = scanUniqueKey(ctx, rel, tree, key) }
+	scanOnce := func() (err error) {
+		holder, liveConflict, conflictPtr, err = scanUniqueKey(ctx, rel, tree, key)
+		return err
+	}
 
-	scanOnce()
+	if err := scanOnce(); err != nil {
+		return err
+	}
 	if holder != storage.InvalidTransactionID {
 		// _bt_check_unique → XactLockTableWait: the wait joins the
 		// wait-for graph, and a cycle is PG's "deadlock detected" (40P01)
@@ -6571,7 +6486,9 @@ func uniqueCheckWithWait(ctx *Context, tbl *catalog.Table, rel storage.RelFileNo
 			if werr != nil {
 				return statementCanceled(werr)
 			}
-			scanOnce()
+			if err := scanOnce(); err != nil {
+				return err
+			}
 		}
 		if liveConflict {
 			if ctx.Tx.Isolation == transam.IsolationSerializable {
@@ -7500,7 +7417,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			ctx.Pool.MarkDirty(oldSlotBuf)
 		} else {
 			derr = ctx.Pool.MarkDirtyLogicalChange(oldSlotBuf, func() (storage.LSN, error) {
-				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes)
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false)
 			})
 		}
 		if ctx.FSM != nil {
@@ -7596,6 +7513,15 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			}
 			return newTID, aerr
 		}
+		// The first tuple of a page makes the page when it is replayed
+		// (log_heap_update's XLOG_HEAP_INIT_PAGE); a standby has no such page
+		// yet, and PostgreSQL ends with a PANIC without this.
+		lines, err := storage.PageLinePointerCount(newBuf.Page())
+		if err != nil {
+			unlockBoth()
+			return newTID, err
+		}
+		initPage := newSlot == 1 && lines == 1
 		if err := storage.PageSetHeapTupleCtid(newBuf.Page(), newSlot, storage.ItemPointer{Block: newBlk, Offset: newSlot}); err != nil {
 			unlockBoth()
 			return newTID, err
@@ -7610,7 +7536,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			ctx.Pool.MarkDirty(newBuf)
 		} else {
 			derr = ctx.Pool.MarkDirtyLogicalChange(newBuf, func() (storage.LSN, error) {
-				lsn, lerr := logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes)
+				lsn, lerr := logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage)
 				recLSN = lsn
 				return lsn, lerr
 			})

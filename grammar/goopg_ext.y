@@ -1290,13 +1290,13 @@ alter_table_action:
 	| DROP opt_COLUMN ColId opt_drop_behavior
 			{
 				a := NewATActionAt(AlterTableDropColumn, $<p>3)
-				a.ColumnName = $3 // CASCADE / RESTRICT: parsed and dropped, as legacy
+				a.ColumnName, a.Behavior = $3, fnDropBehavior($4)
 				$$ = a
 			}
 	| DROP opt_COLUMN IF_P EXISTS ColId opt_drop_behavior
 			{
 				a := NewATActionAt(AlterTableDropColumn, $<p>5)
-				a.ColumnName = $5
+				a.ColumnName, a.Behavior = $5, fnDropBehavior($6)
 				a.IfExists = true
 				$$ = a
 			}
@@ -2748,13 +2748,13 @@ create_trigger_stmt:
 		CREATE TRIGGER ColId trig_timing trig_events ON qualified_name
 		opt_trig_referencing opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
-			{ $$ = buildTrigger($<p>1, $3, objectNameFromQn($7), false, $4, $5, nil, $8, $9, $10, objectNameFromQn($12), $14) }
+			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $3, objectNameFromQn($7), false, $4, $5, nil, $8, $9, $10, objectNameFromQn($12), $14)) }
 	/* CONSTRAINT triggers additionally take the [NOT] DEFERRABLE trailer, and
 	   ONLY they do: parseCreateTriggerTail reads it under `if isConstraint`. */
 	| CREATE CONSTRAINT TRIGGER ColId trig_timing trig_events ON qualified_name
 		opt_constr_defer opt_trig_referencing opt_trig_foreach opt_trig_when
 		EXECUTE trig_func '(' opt_trig_args ')'
-			{ $$ = buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, $6, $9, $10, $11, $12, objectNameFromQn($14), $16) }
+			{ $$ = yylex.(*lexerState).withTriggerWhen(buildTrigger($<p>1, $4, objectNameFromQn($8), true, $5, $6, $9, $10, $11, $12, objectNameFromQn($14), $16)) }
 
 trig_timing:
 		ColId              { $$ = trigTiming($1) }
@@ -2812,7 +2812,7 @@ opt_trig_foreach:
 
 opt_trig_when:
 		/* empty */             { $$ = (Expr)(nil) }
-	| WHEN '(' a_expr ')'       { $$ = $3 }
+	| WHEN '(' a_expr ')'       { yylex.(*lexerState).noteTriggerWhen($<p>2+1, $<p>4); $$ = $3 }
 
 /* EXECUTE [FUNCTION|PROCEDURE] name — the optional keyword is spelled into
    three alternatives so nothing reduces empty right after EXECUTE. */
@@ -3726,7 +3726,7 @@ alter_index_stmt:
 				parent := objectNameFromQn($3)
 				st := NewAlterIndexStmt($<p>1, parent, "")
 				a := NewATActionAt(AlterIndexAttachPartition, $<p>1)
-				a.ConstraintName, a.ChildIndexName = parent.Name, objectNameFromQn($6).Name
+				a.ConstraintName, a.ChildIndex = parent.Name, objectNameFromQn($6)
 				st.Actions = append(st.Actions, *a)
 				$$ = st
 			}

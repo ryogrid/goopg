@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -48,5 +47,5 @@ func schemaOfTable(tbl *catalog.Table) string {
 	if tbl.Schema == "" {
 		return "public"
 	}
-	return strings.ToLower(tbl.Schema)
+	return tbl.Schema
 }

@@ -395,7 +395,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 			return NullDatum, &ExecError{Code: "3F000", Pos: pos,
 				Message: fmt.Sprintf("schema %q does not exist", schema)}
 		}
-		builtinVisible := schema == "" || strings.EqualFold(schema, "pg_catalog")
+		builtinVisible := schema == "" || schema == "pg_catalog"
 		if oid := catalog.TypeNameToOID(typeName); builtinVisible &&
 			(oid != catalog.OIDText || strings.EqualFold(typeName, "text")) {
 			return NewIntDatum(int64(oid)), nil
@@ -417,10 +417,10 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// answer to their schema, or bare when it is on search_path.
 		// M0149-0001h1a85a.
 		if oid, ok := catalog.InformationSchemaTypeOID(typeName); ok &&
-			(strings.EqualFold(schema, "information_schema") || schema == "" && informationSchemaOnPath(ctx)) {
+			(schema == "information_schema" || schema == "" && informationSchemaOnPath(ctx)) {
 			return NewIntDatum(int64(oid)), nil
 		}
-		if !strings.EqualFold(schema, "pg_catalog") {
+		if schema != "pg_catalog" {
 			if oid, ok := userTypeOIDForName(ctx.Catalog, typeName); ok &&
 				userTypeOnPath(ctx, oid, schema) {
 				return NewIntDatum(int64(oid)), nil
@@ -481,7 +481,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// 'exp(double precision)' must not resolve to exp(numeric)
 		// (FunctionIsVisible's round trip relies on it). M0149-0001h1a32.
 		if strings.EqualFold(typeName, "regprocedure") &&
-			(schema == "" || strings.EqualFold(schema, "pg_catalog")) {
+			(schema == "" || schema == "pg_catalog") {
 			if args, ok := regprocedureArgTypes(raw, ctx); ok {
 				if oid, found := builtinProcByArgs(fn, args); found {
 					return NewIntDatum(int64(oid)), nil
@@ -494,7 +494,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// The full pg_proc.dat seed (M0149-0001h1a13): regprocedurein matches
 		// the exact signature (LookupFuncWithArgs over the parsed arg types);
 		// regprocin needs a unique name (42725 "more than one function named").
-		if schema == "" || strings.EqualFold(schema, "pg_catalog") {
+		if schema == "" || schema == "pg_catalog" {
 			if strings.EqualFold(typeName, "regprocedure") {
 				if args, ok := regprocedureArgTypes(raw, ctx); ok {
 					if oid, found := catalog.LookupProcForNode(strings.ToLower(fn), args); found {
@@ -577,7 +577,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 				}
 			}
 			// The seeded collations live in pg_catalog.
-			if oid == 0 && strings.EqualFold(schema, "pg_catalog") {
+			if oid == 0 && schema == "pg_catalog" {
 				oid, _ = catalog.BuiltinCollationOIDByName(coll)
 			}
 		} else if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
@@ -1176,7 +1176,7 @@ func informationSchemaOnPath(ctx *Context) bool {
 		return false
 	}
 	for _, sch := range searchPathSchemas(ctx) {
-		if strings.EqualFold(sch, "information_schema") {
+		if sch == "information_schema" {
 			return true
 		}
 	}

@@ -189,13 +189,13 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 	}
 	seen := make(map[storage.ItemPointer]struct{})
 	live := 0
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		if _, dup := seen[ptr]; dup {
 			return true, nil
 		}
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT — a committed
@@ -221,6 +221,9 @@ func recheckDeferredExclusionEq(ctx *Context, tbl *catalog.Table, idx *catalog.I
 		}
 		return true, nil
 	})
+	if err != nil {
+		return err
+	}
 	if live >= 2 {
 		return (&ExecError{
 			Code:    "23P01",
@@ -261,63 +264,26 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 		return nil
 	}
 	rel := ctx.Catalog.RelFileNode(tbl)
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return nil
-	}
 	overlapCount := 0
 	existBox := boxStr // default: equal-box conflict reports the candidate's box.
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if err != nil {
-			continue
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	err := scanHeap(ctx, rel, tbl.Columns, holds, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+		existBoxStr, ok := datumAsString(row[excColIdx])
+		if !ok {
+			return false, nil
 		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		exUR, exLL, ok := parseBoxText(existBoxStr)
+		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+			return false, nil
 		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		overlapCount++
+		if existBoxStr != boxStr {
+			existBox = existBoxStr
 		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
-			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			if excColIdx >= len(decRow) {
-				continue
-			}
-			existBoxStr, ok2 := datumAsString(decRow[excColIdx])
-			if !ok2 {
-				continue
-			}
-			exUR, exLL, ok3 := parseBoxText(existBoxStr)
-			if !ok3 {
-				continue
-			}
-			if !(newUR[0] < exLL[0] || exUR[0] < newLL[0] || newUR[1] < exLL[1] || exUR[1] < newLL[1]) {
-				overlapCount++
-				if existBoxStr != boxStr {
-					existBox = existBoxStr
-				}
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
+		return false, nil
+	})
+	if err != nil {
+		return err
 	}
 	if overlapCount >= 2 {
 		detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
@@ -330,4 +296,10 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 		}).aboutConstraint(tbl, idx.Name)
 	}
 	return nil
+}
+
+// boxesOverlap compares two boxes given by their upper right and lower left
+// corners.
+func boxesOverlap(aUR, aLL, bUR, bLL [2]float64) bool {
+	return !(aUR[0] < bLL[0] || bUR[0] < aLL[0] || aUR[1] < bLL[1] || bUR[1] < aLL[1])
 }

@@ -160,6 +160,19 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
+// checkArraySublinkOperator looks up the operator of ARRAY(SELECT ...), whose
+// type the analyzer does not know.
+func checkArraySublinkOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
+	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
+	if cat == nil || !isSublink(l) && !isSublink(r) {
+		return nil
+	}
+	if res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r}); err != nil && res != nil && res.Builtin {
+		return err
+	}
+	return nil
+}
+
 func noteUserOperator(cat catalog.Catalog, pos int, schema string) {
 	for cat != nil {
 		if x, ok := cat.(*catalog.SearchPathCatalog); ok && x.OnUserOperator != nil {

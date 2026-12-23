@@ -267,7 +267,7 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 			for _, dep := range functionsDependingOnRoutineOID(d.im, r.OID) {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
-			return out
+			return append(out, d.triggersOfFunction(r.OID)...)
 		},
 		drop: func() error {
 			rs := routineRegistry(d.ctx)
@@ -279,14 +279,14 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 }
 
 // dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
-// wrapper's handler or validator. The function itself is left to the caller.
+// wrapper's handler or validator, or that a trigger calls. The function itself is left to the caller.
 func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return nil
 	}
 	fn := d.dropFunctionObject(o, r)
-	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { return dep.class != pgFdwRelOID })
+	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool { return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID })
 	if len(wrappers) == 0 {
 		return nil
 	}

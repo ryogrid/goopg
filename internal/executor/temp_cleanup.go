@@ -49,7 +49,7 @@ func DropSessionTempRelations(ctx *Context) error {
 		var err error
 		switch {
 		case t.IsSequence:
-			seq := registeredSequenceName(name, dbOid).String()
+			seq := sequenceName(t)
 			saveSequences(ctx, false, dbOid, seq)
 			DropSequence(seq, dbOid)
 			o.dropOwnedSequenceRelation(seq)

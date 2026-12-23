@@ -529,7 +529,7 @@ func relationIsPublishable(rel *RelationDef) bool {
 		// (is_publishable_class, bug #15044). M0149-0045.
 		return false
 	}
-	switch strings.ToLower(rel.Schema) {
+	switch rel.Schema {
 	case "pg_catalog", "information_schema", "pg_toast":
 		return false
 	}

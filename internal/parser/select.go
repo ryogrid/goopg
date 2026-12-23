@@ -1473,7 +1473,7 @@ func (p *parser) parseRangeVar(allowUserSRF ...bool) (RangeVar, error) {
 			isKnownBuiltin = true
 		}
 		switch {
-		case obj.Schema == "" || strings.EqualFold(obj.Schema, "pg_catalog"):
+		case obj.Schema == "" || obj.Schema == "pg_catalog":
 			// Unqualified or pg_catalog-qualified.
 			if isKnownBuiltin {
 				srfFuncName = lower

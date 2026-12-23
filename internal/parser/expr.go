@@ -553,6 +553,8 @@ type StarExpr struct {
 	pos    int
 	Schema string
 	Table  string
+
+	oldJoinOrder bool `dump:"omitempty"` // see OldJoinOrder
 }
 
 func (e *StarExpr) Pos() int { return e.pos }

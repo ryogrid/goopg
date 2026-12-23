@@ -282,7 +282,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
 			return nil, err
 		}
-		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, parentCols, inserted, upsertMissing)
+		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, parentCols, inserted, upsertMissing); err != nil {
+			return nil, err
+		}
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
 		// insertOp.Next).
@@ -908,9 +910,9 @@ func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, 
 		// No NULL key column — the normal key probe above already covered it.
 		return storage.ItemPointer{}, nil, false, nil
 	}
-	ptr, ok := checkNullsNotDistinctViaHeapScan(o.ctx, tbl, idx, cols, inserted, rel)
-	if !ok {
-		return storage.ItemPointer{}, nil, false, nil
+	ptr, ok, err := checkNullsNotDistinctViaHeapScan(o.ctx, tbl, idx, cols, inserted, rel)
+	if err != nil || !ok {
+		return storage.ItemPointer{}, nil, false, err
 	}
 	// Decode the conflicting tuple so DO UPDATE can target it.
 	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})

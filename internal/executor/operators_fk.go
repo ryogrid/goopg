@@ -13,6 +13,7 @@ import (
 	"errors"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -204,65 +205,13 @@ func fullTableFKCheck(ctx *Context, childTbl *catalog.Table, fk catalog.ForeignK
 func fullTableFKCheckRel(ctx *Context, ownerTbl, leafTbl *catalog.Table, fk catalog.ForeignKey) error {
 	rel := ctx.Catalog.RelFileNode(leafTbl)
 	cols := leafTbl.Columns
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return err
-	}
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		// M0142-0003g: this is now the dominant cost of ADD CONSTRAINT
-		// FOREIGN KEY validation (O(child rows), each row an
-		// index-accelerated parent probe via assertParentExists) — check
-		// for cancellation per block so pg_terminate_backend/statement
-		// timeout can actually interrupt a large validation scan, which
-		// it previously could not (M0142-0003f/-0003h finding).
-		if ctx.Ctx != nil {
-			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return cerr
-			}
+	return scanHeap(ctx, rel, cols, ctx.tupleVisible, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+		vals, allNull := fkColValues(cols, fk.Columns, row)
+		if allNull {
+			return false, nil
 		}
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return err
-		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			return err
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tuple, err := storage.PageGetHeapTuple(page, slotIdx)
-			if err != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-				continue
-			}
-			row, err := DecodeHeapTupleRow(cols, tuple, nil)
-			if err != nil {
-				continue
-			}
-			vals, allNull := fkColValues(cols, fk.Columns, row)
-			if allNull {
-				continue
-			}
-			if err := assertParentExists(ctx, ownerTbl, leafTbl, fk, vals); err != nil {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				return err
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return nil
+		return false, assertParentExists(ctx, ownerTbl, leafTbl, fk, vals)
+	})
 }
 
 // cloneAndValidateAttachPartitionFKs clones every foreign key declared on a
@@ -407,6 +356,43 @@ func fkConstraintName(childTbl *catalog.Table, fk catalog.ForeignKey) string {
 		col = fk.Columns[0]
 	}
 	return fmt.Sprintf("%s_%s_fkey", tbl, col)
+}
+
+// checkReferencedIndex refuses a foreign key whose referenced columns have no
+// other unique index than an invalid one (transformFkeyGetPrimaryKey,
+// transformFkeyCheckAttrs): a key could be there twice.
+func checkReferencedIndex(ctx *Context, fk catalog.ForeignKey) error {
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	ref := im.ReferencedTable(&fk, dbOid)
+	if ref == nil {
+		return nil
+	}
+	invalid := false
+	for _, idx := range im.IndexesOnTable(ref, dbOid) {
+		match := idx.Primary
+		if len(fk.RefColumns) > 0 {
+			match = idx.Unique && !idx.HasPredicate && len(idx.Columns) == len(fk.RefColumns)
+			for _, c := range fk.RefColumns {
+				match = match && slices.Contains(idx.Columns, c)
+			}
+		}
+		if match && !idx.Invalid {
+			return nil
+		}
+		invalid = invalid || match
+	}
+	if !invalid {
+		return nil
+	}
+	if len(fk.RefColumns) == 0 {
+		return &ExecError{Code: "42704", Message: fmt.Sprintf("there is no primary key for referenced table \"%s\"", ref.Name)}
+	}
+	return &ExecError{Code: "42830",
+		Message: fmt.Sprintf("there is no unique constraint matching given keys for referenced table \"%s\"", ref.Name)}
 }
 
 // checkFKColumnTypeCompatibility verifies that the referencing column type is
@@ -675,135 +661,44 @@ func scanRefTableForDetachedPartitionMatch(ctx *Context, im *catalog.InMemory, f
 	}
 	rel := ctx.Catalog.RelFileNode(fkTbl)
 	cols := fkTbl.Columns
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return nil, nil
-	}
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if perr != nil {
-			return nil, perr
+	var found []Datum
+	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+		// MATCH SIMPLE: a row with a NULL refers to nothing.
+		vals, _ := fkColValues(cols, fk.Columns, row)
+		if slices.ContainsFunc(vals, Datum.IsNull) {
+			return false, nil
 		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		// A parent-shaped row with the key; one that lands in the detaching
+		// child is a violation.
+		parentRow := make(Row, len(parentTbl.Columns))
+		for i := range parentRow {
+			parentRow[i] = NullDatum
 		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			return nil, cerr
+		for i := range vals {
+			parentRow[parentIdx[i]] = vals[i]
 		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tuple, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-				continue
-			}
-			row, derr := DecodeHeapTupleRow(cols, tuple, nil)
-			if derr != nil {
-				continue
-			}
-			// Extract FK column values; MATCH SIMPLE skips rows with any NULL.
-			fkVals := make([]Datum, len(fk.Columns))
-			anyNull := false
-			for i, fc := range fk.Columns {
-				d := NullDatum
-				for j, col := range cols {
-					if strings.EqualFold(col.Name, fc) {
-						if j < len(row) {
-							d = row[j]
-						}
-						break
-					}
-				}
-				if d.IsNull() {
-					anyNull = true
-					break
-				}
-				fkVals[i] = d
-			}
-			if anyNull {
-				continue
-			}
-			// Build a parent-shaped row carrying the referenced key values and
-			// route it; a row that lands in the detaching child is a violation.
-			parentRow := make(Row, len(parentTbl.Columns))
-			for i := range parentRow {
-				parentRow[i] = NullDatum
-			}
-			for i := range fkVals {
-				parentRow[parentIdx[i]] = fkVals[i]
-			}
-			dest, rerr := routeToPartition(parentTbl, parentRow, im, ctx)
-			if rerr != nil {
-				continue
-			}
-			if dest != nil && dest.OID == childTbl.OID {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				return fkVals, nil
-			}
+		dest, err := routeToAnyPartition(parentTbl, parentRow, im, ctx)
+		if err != nil {
+			return false, err
 		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return nil, nil
+		if dest != nil && dest.OID == childTbl.OID {
+			found = vals
+		}
+		return found != nil, nil
+	})
+	return found, err
 }
 
 func scanRelForMatch(ctx *Context, tbl *catalog.Table, colNames []string, vals []Datum) (bool, error) {
 	rel := ctx.Catalog.RelFileNode(tbl)
 	cols := tbl.Columns
 	colIdx := fkColumnIndexes(cols, colNames)
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return false, nil // relation may not have blocks yet
-	}
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return false, err
-		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			return false, err
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tuple, err := storage.PageGetHeapTuple(page, slotIdx)
-			if err != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-				continue
-			}
-			row, err := DecodeHeapTupleRow(cols, tuple, nil)
-			if err != nil {
-				continue
-			}
-			if fkRowMatchesAt(colIdx, row, vals) {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				return true, nil
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return false, nil
+	found := false
+	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+		found = fkRowMatchesAt(colIdx, row, vals)
+		return found, nil
+	})
+	return found, err
 }
 
 // fkPendingRef carries identity of a matched-but-blocked FK parent row so
@@ -977,7 +872,7 @@ func scanIndexForFKMatch(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		}
 		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		s.RLock()
 		// The index entry references the chain ROOT line pointer. After a
@@ -1026,59 +921,21 @@ func scanRelForFKMatchSeq(ctx *Context, tbl *catalog.Table, colNames []string, v
 	rel := ctx.Catalog.RelFileNode(tbl)
 	cols := tbl.Columns
 	colIdx := fkColumnIndexes(cols, colNames)
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return false, nil, nil
-	}
+	found := false
 	var pending *fkPendingRef
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		if ctx.Ctx != nil {
-			if cerr := ctx.Ctx.Err(); cerr != nil {
-				return false, nil, cerr
-			}
+	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
+		if !fkRowMatchesAt(colIdx, row, vals) {
+			return false, nil
 		}
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return false, nil, err
+		clean, pend := fkPendingOutcome(ctx, tuple, rel, ptr.Block, ptr.Offset)
+		if pending == nil {
+			pending = pend
 		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			return false, nil, err
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tuple, err := storage.PageGetHeapTuple(page, slotIdx)
-			if err != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-				continue
-			}
-			row, err := DecodeHeapTupleRow(cols, tuple, nil)
-			if err != nil {
-				continue
-			}
-			if !fkRowMatchesAt(colIdx, row, vals) {
-				continue
-			}
-			if clean, pend := fkPendingOutcome(ctx, tuple, rel, blk, slotIdx); clean {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				return true, nil, nil
-			} else if pending == nil {
-				pending = pend
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
+		found = clean
+		return found, nil
+	})
+	if found || err != nil {
+		return found, nil, err
 	}
 	return false, pending, nil
 }
@@ -1222,7 +1079,7 @@ func scanTableForMatchFKWait(ctx *Context, tbl *catalog.Table, colNames []string
 // would touch (CASCADE / SET NULL) or guard against (NO ACTION / RESTRICT)
 // child rows that a concurrent INSERT made invisible to our snapshot, block
 // on the inserter, then surface 40001 in RR/Serializable.
-func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) (storage.TransactionID, bool) {
+func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) (holder storage.TransactionID, found bool, err error) {
 	tables := []*catalog.Table{childTbl}
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 		tables = append(tables, im.InheritanceChildren(childTbl.OID, catalog.NamespaceDBOid(childTbl.DBOid))...)
@@ -1232,58 +1089,21 @@ func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []s
 		rel := ctx.Catalog.RelFileNode(t)
 		cols := t.Columns
 		fkIdx := fkColumnIndexes(cols, fkCols)
-		nBlocks, err := ctx.Pool.NBlocks(rel)
-		if err != nil {
-			continue
+		inFlight := func(h *storage.HeapTupleHeader) bool {
+			return h.Xmin != storage.InvalidTransactionID && !ctx.isOwnXID(h.Xmin) && ctx.Snap.HasInProgress(h.Xmin) &&
+				ctx.TxnMgr != nil && ctx.TxnMgr.IsXIDActive(h.Xmin)
 		}
-		for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-			s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-			if err != nil {
-				continue
+		err := scanHeap(ctx, rel, cols, inFlight, func(_ storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
+			if found = fkRowMatchesAt(fkIdx, row, vals); found {
+				holder = tuple.Header.Xmin
 			}
-			s.RLock()
-			page := s.Page()
-			if storage.IsNew(page) {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				continue
-			}
-			count, err := storage.PageLinePointerCount(page)
-			if err != nil {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				continue
-			}
-			for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-				tuple, err := storage.PageGetHeapTuple(page, slotIdx)
-				if err != nil {
-					continue
-				}
-				xmin := tuple.Header.Xmin
-				if xmin == storage.InvalidTransactionID || ctx.isOwnXID(xmin) {
-					continue
-				}
-				if !ctx.Snap.HasInProgress(xmin) {
-					continue
-				}
-				if ctx.TxnMgr == nil || !ctx.TxnMgr.IsXIDActive(xmin) {
-					continue
-				}
-				row, derr := DecodeHeapTupleRow(cols, tuple, nil)
-				if derr != nil {
-					continue
-				}
-				if fkRowMatchesAt(fkIdx, row, vals) {
-					s.RUnlock()
-					ctx.Pool.Unpin(s)
-					return xmin, true
-				}
-			}
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
+			return found, nil
+		})
+		if found || err != nil {
+			return holder, found, err
 		}
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // fkChildWaitForInFlightInsert is the wait+retry wrapper around
@@ -1299,7 +1119,10 @@ func detectInFlightChildInsert(ctx *Context, childTbl *catalog.Table, fkCols []s
 // keep inserting referencing rows; in practice 1-2 iterations are enough.
 func fkChildWaitForInFlightInsert(ctx *Context, childTbl *catalog.Table, fkCols []string, vals []Datum) error {
 	for iter := 0; iter < 8; iter++ {
-		xid, found := detectInFlightChildInsert(ctx, childTbl, fkCols, vals)
+		xid, found, err := detectInFlightChildInsert(ctx, childTbl, fkCols, vals)
+		if err != nil {
+			return err
+		}
 		if !found {
 			return nil
 		}

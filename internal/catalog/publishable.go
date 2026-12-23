@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"sort"
-	"strings"
 )
 
 // FirstNormalObjectId is the first OID assigned to user objects
@@ -25,7 +24,7 @@ func IsPublishableTable(t *Table) bool {
 	if t.Temp || t.Unlogged {
 		return false
 	}
-	switch strings.ToLower(t.Schema) {
+	switch t.Schema {
 	case "pg_catalog", "information_schema", "pg_toast":
 		return false
 	}
@@ -82,7 +81,7 @@ func PublicationSchemaTablesMode(c *InMemory, schemas []string, dbOid uint32, vi
 	}
 	want := map[string]bool{}
 	for _, s := range schemas {
-		want[strings.ToLower(s)] = true
+		want[s] = true
 	}
 	seen := map[uint32]bool{}
 	var out []*Table
@@ -105,7 +104,7 @@ func PublicationSchemaTablesMode(c *InMemory, schemas []string, dbOid uint32, vi
 		}
 	}
 	for _, t := range c.AllTables(dbOid) {
-		if want[strings.ToLower(t.Schema)] {
+		if want[t.Schema] {
 			addLeaves(t, 0)
 		}
 	}

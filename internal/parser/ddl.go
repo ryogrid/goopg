@@ -7939,7 +7939,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 			stmt.Actions = append(stmt.Actions, AlterTableAction{
 				Kind:           AlterIndexAttachPartition,
 				ConstraintName: idxName.Name,
-				ChildIndexName: childName.Name,
+				ChildIndex:     childName,
 			})
 			return stmt, nil
 		}
@@ -9903,10 +9903,16 @@ func (p *parser) parseAlterTableAction() (AlterTableAction, error) {
 		colTok := p.cur()
 		if colTok.Kind == TokenIdent || colTok.Kind == TokenQuotedIdent {
 			p.advance()
-			_ = p.acceptKeyword(KwCascade) || p.acceptKeyword(KwRestrict)
+			behavior := DropDefault
+			if p.acceptKeyword(KwCascade) {
+				behavior = DropCascade
+			} else {
+				p.acceptKeyword(KwRestrict)
+			}
 			return AlterTableAction{
 				pos:        colTok.Pos,
 				Kind:       AlterTableDropColumn,
+				Behavior:   behavior,
 				ColumnName: identText(colTok),
 				IfExists:   ifExists,
 			}, nil

@@ -102,7 +102,7 @@ func uniqueCheckDeferToCommit(ctx *Context, idx *catalog.Index) bool {
 	}
 	cur := idx
 	for i := 0; i < maxPartitionParentWalk && cur.PartitionParentOID != 0; i++ {
-		parent, ok := im.LookupIndexByOID(cur.PartitionParentOID)
+		parent, ok := im.LookupIndexByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		if !ok {
 			break
 		}
@@ -285,7 +285,10 @@ func recheckDeferredNNDUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.
 			candKey:  nc.Key,
 		})
 	}
-	count, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 2)
+	count, _, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 2)
+	if err != nil {
+		return err
+	}
 	if count >= 2 {
 		return (&ExecError{
 			Code:    "23505",
@@ -335,7 +338,7 @@ func indexByNameOnTable(ctx *Context, tbl *catalog.Table, name string) *catalog.
 // and on a missing/unreadable hop or chain exhaustion it falls back to the last
 // tuple it did resolve (never panics, never loops forever); ok is false only
 // when even the starting pointer could not be fetched.
-func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer) (tailPtr storage.ItemPointer, tuple storage.HeapTuple, ok bool) {
+func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPointer) (tailPtr storage.ItemPointer, tuple storage.HeapTuple, ok bool, err error) {
 	curBlk, curSlot := ptr.Block, ptr.Offset
 	var lastTup storage.HeapTuple
 	var lastPtr storage.ItemPointer
@@ -343,14 +346,14 @@ func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr s
 	for i := 0; i < maxCTIDChainWalk; i++ {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: curBlk})
 		if perr != nil {
-			return lastPtr, lastTup, haveLast
+			return lastPtr, lastTup, haveLast, perr
 		}
 		slot.RLock()
 		tup, terr := storage.PageGetHeapTuple(slot.Page(), curSlot)
 		slot.RUnlock()
 		ctx.Pool.Unpin(slot)
 		if terr != nil {
-			return lastPtr, lastTup, haveLast
+			return lastPtr, lastTup, haveLast, nil
 		}
 		curPtr := storage.ItemPointer{Block: curBlk, Offset: curSlot}
 		lastTup, lastPtr, haveLast = tup, curPtr, true
@@ -358,10 +361,10 @@ func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr s
 			// Sentinel — no live successor reachable through this chain;
 			// judge the sentinel-bearing tuple itself (it is dead: xmax was
 			// stamped by the move).
-			return curPtr, tup, true
+			return curPtr, tup, true, nil
 		}
 		if isChainTailCTID(tup.Header.CTID, curBlk, curSlot) {
-			return curPtr, tup, true
+			return curPtr, tup, true, nil
 		}
 		if !tup.Header.IsHotUpdated() {
 			// A successor is stamped, but this link is NOT a HOT link (a
@@ -370,13 +373,13 @@ func resolveDeferredUniqueChainTail(ctx *Context, rel storage.RelFileNode, ptr s
 			// key-changing/non-HOT update clears it — PageStampUpdatedOldTuple
 			// / PageApplyHeapUpdateOldRedo). The successor already has its own
 			// separate index entry; stop here and judge THIS tuple.
-			return curPtr, tup, true
+			return curPtr, tup, true, nil
 		}
 		curBlk, curSlot = tup.Header.CTID.Block, tup.Header.CTID.Offset
 	}
 	// Chain walk exhausted (corruption backstop) — judge the last tuple
 	// resolved rather than looping forever.
-	return lastPtr, lastTup, haveLast
+	return lastPtr, lastTup, haveLast, nil
 }
 
 // recheckDeferredUniqueKey scans the index for key and counts the distinct live
@@ -404,10 +407,10 @@ func recheckDeferredUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 	// hazard, different call site.
 	seen := make(map[storage.ItemPointer]struct{})
 	live := 0
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		tailPtr, tuple, ok := resolveDeferredUniqueChainTail(ctx, rel, ptr)
-		if !ok {
-			return true, nil
+	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+		tailPtr, tuple, ok, err := resolveDeferredUniqueChainTail(ctx, rel, ptr)
+		if err != nil || !ok {
+			return err == nil, err
 		}
 		if _, dup := seen[tailPtr]; dup {
 			return true, nil
@@ -419,6 +422,9 @@ func recheckDeferredUniqueKey(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		}
 		return true, nil
 	})
+	if err != nil {
+		return err
+	}
 	if live >= 2 {
 		return (&ExecError{
 			Code:    "23505",
