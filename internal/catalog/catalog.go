@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"strconv"
@@ -19357,7 +19358,7 @@ func (c *InMemory) DatabaseACLText(dbOID uint32) string {
 }
 
 func (c *InMemory) databaseOwnerNameLocked(dbOID uint32) string {
-	for name, oid := range c.databaseOid {
+	for name, oid := range c.databaseOIDsLocked() {
 		if oid == dbOID && c.databaseOwner[name] != 0 {
 			if role, ok := c.roleNameForOIDLocked(c.databaseOwner[name]); ok {
 				return role
@@ -19365,6 +19366,16 @@ func (c *InMemory) databaseOwnerNameLocked(dbOID uint32) string {
 		}
 	}
 	return aclOwnerRole
+}
+
+// databaseOIDsLocked is ResolveDatabaseOid of all databases.
+func (c *InMemory) databaseOIDsLocked() map[string]uint32 {
+	oids := maps.Clone(c.databaseOid)
+	if oids == nil {
+		oids = map[string]uint32{}
+	}
+	oids["postgres"], oids["template1"], oids["template0"] = c.dbOid, Template1NamespaceDBOid, 4
+	return oids
 }
 
 // DatabaseOwnerName is the role that owns a database, by the OID its ACL is

@@ -184,7 +184,7 @@ func (c *InMemory) SharedDependencies(dbOid uint32) []SharedDependency {
 	for _, p := range c.parameterACLs {
 		acl(SharedDependency{Class: shdepClassPgParameterACL, Obj: p.OID, Desc: "parameter " + p.Name}, BootstrapSuperuserOID, items(p.Items))
 	}
-	for name, oid := range c.databaseOid {
+	for name, oid := range c.databaseOIDsLocked() {
 		owned(SharedDependency{Class: shdepClassPgDatabase, Obj: oid, Desc: "database " + name}, c.databaseOwner[name])
 	}
 	for name, ts := range c.tablespaces {

@@ -274,6 +274,37 @@ the partition needs the default too:
 ALTER TABLE p1 ALTER id SET DEFAULT nextval('p_id_seq');
 ```
 
+## Privileges and the options of views
+
+These statements lasted only until the restart, and what they protected was open
+after it. Repeat them where they were used:
+
+- `ALTER VIEW ... SET (security_barrier)`, `security_invoker` and `check_option`,
+  and `ALTER TABLE ... SET (...)`. Without `security_invoker` a view reads its
+  tables with the rights of its owner again.
+- `ALTER DEFAULT PRIVILEGES`. Objects created after the restart do not have the
+  privileges, or still have those that were to be revoked. `REVOKE ... FROM PUBLIC`
+  on functions and types never had an effect: revoke it from the existing ones too.
+- `GRANT ... ON PARAMETER`.
+
+`GRANT` on a database gave `PUBLIC` the right to connect and to create temporary
+tables back after it had been revoked, `GRANT` and `REVOKE` on a range type did
+nothing, and `CREATE OR REPLACE VIEW` removed all privileges on the view. Look at
+`\l`, `\dT+` and `\dp`:
+
+```sql
+SELECT relname, relowner::regrole, relacl, reloptions FROM pg_class
+WHERE oid >= 16384 AND relkind = 'v' ORDER BY 1;
+SELECT datname, datacl FROM pg_database;
+```
+
+`DROP ROLE` did not notice privileges on schemas, functions, types and databases.
+A later role with the same name has them. It is refused now with `some objects
+depend on it`; `DROP OWNED BY` the role removes them.
+
+`CREATE OR REPLACE VIEW` is refused now, as in PostgreSQL, when it drops, renames or
+changes the type of a column. Scripts that relied on it need `DROP VIEW` first.
+
 ## Other statements that did not last
 
 - **Triggers** were not stored: after a restart they were gone. Create them again.

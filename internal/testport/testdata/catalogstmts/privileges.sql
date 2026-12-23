@@ -199,11 +199,13 @@ grant usage on type p_missing to p_a;
 grant select on type p_dom to p_a;
 grant usage on database p_db to p_a;
 grant usage on type p_range to p_a;
+grant connect on database postgres to p_a;
 \restart
 select datacl from pg_database where datname = 'p_db';
 select typname, typacl from pg_type where typname in ('p_range', 'p_multirange', 'p_enum', 'p_dom') order by 1;
 drop role p_a;
 drop owned by p_a, p_b;
+select datacl from pg_database where datname = 'postgres';
 drop role p_a, p_b;
 select datacl from pg_database where datname = 'p_db';
 select typname, typacl from pg_type where typname in ('p_range', 'p_multirange', 'p_enum', 'p_dom') order by 1;
