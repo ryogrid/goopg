@@ -435,7 +435,7 @@ is visible again. Without a new version the row was deleted, or its update was r
 back and pruned. A dead entry in a btree index, or none in the primary key, proves the
 delete, since older versions never took a row with an unknown multi for dead. The
 other rows cannot be decided; they are visible again. The server log names the table
-and the ctids (up to 100) of the rows that are visible again. `multixact-files` in
+and the ctids of the rows that are visible again, before their pages change. `multixact-files` in
 `goopg_features` ends this after the next checkpoint. A standby does not do it.
 
 Open: WAL records (after a crash of the operating system the files can lack what

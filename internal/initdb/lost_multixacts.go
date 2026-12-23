@@ -23,9 +23,6 @@ import (
 // pg_multixact. goopg had them in memory only before.
 const multiXactFilesFeature = "multixact-files"
 
-// maxLostRowsLogged bounds the ctids in the log line of a table.
-const maxLostRowsLogged = 100
-
 // repairLostMultiXacts replaces the MultiXactIds that nobody knows any more. Rows
 // with one that had an updater are hidden. If the newer version is still there,
 // its xmin is the updater. If not, the row was deleted, or updated by a
@@ -75,7 +72,38 @@ func repairLostMultiXacts(dataDir string, pool *storage.Pool, vm *storage.Visibi
 				return fmt.Errorf("indexes of %s: %w", tbl.Name, err)
 			}
 		}
-		var restored, shown []string
+		var restored, shown []storage.ItemPointer
+		xmax := map[storage.ItemPointer]storage.TransactionID{}
+		for _, blk := range blocks {
+			for _, m := range lost[blk] {
+				at := storage.ItemPointer{Block: blk, Offset: m.Slot}
+				switch {
+				case m.LockOnly:
+				case deleted[at]:
+					xmax[at] = storage.FrozenTransactionID
+				case m.Updater == storage.InvalidTransactionID:
+					shown = append(shown, at)
+				case m.Updater < storage.FirstNormalTransactionID || storage.XidCommitted(m.Updater) || prepared(m.Updater):
+					xmax[at] = m.Updater
+				default:
+					restored = append(restored, at)
+				}
+			}
+		}
+		// The log comes first: after a crash the check does not find the rows of
+		// the pages that were written.
+		table := pool.RelPath(rel)
+		if tbl != nil {
+			table = fmt.Sprintf("%s.%s (%s)", tbl.Schema, tbl.Name, table)
+		}
+		if len(restored) > 0 {
+			slog.Warn("rows of a rolled back update were hidden, because their MultiXactId was not saved, and are visible again; check the table's unique indexes",
+				"table", table, "rows", len(restored), "ctids", ctidRanges(restored))
+		}
+		if len(shown) > 0 {
+			slog.Warn("rows were hidden because their MultiXactId was not saved; it is not known whether they were deleted, and they are visible again; check them",
+				"table", table, "rows", len(shown), "ctids", ctidRanges(shown))
+		}
 		for _, blk := range blocks {
 			if len(lost[blk]) == 0 {
 				continue
@@ -86,21 +114,7 @@ func repairLostMultiXacts(dataDir string, pool *storage.Pool, vm *storage.Visibi
 			}
 			slot.Lock()
 			for _, m := range lost[blk] {
-				xmax := storage.InvalidTransactionID
-				at := storage.ItemPointer{Block: blk, Offset: m.Slot}
-				ctid := fmt.Sprintf("(%d,%d)", blk, m.Slot)
-				switch {
-				case m.LockOnly:
-				case deleted[at]:
-					xmax = storage.FrozenTransactionID
-				case m.Updater == storage.InvalidTransactionID:
-					shown = append(shown, ctid)
-				case m.Updater < storage.FirstNormalTransactionID || storage.XidCommitted(m.Updater) || prepared(m.Updater):
-					xmax = m.Updater
-				default:
-					restored = append(restored, ctid)
-				}
-				if err = storage.PageReplaceLostMulti(slot.Page(), m.Slot, xmax); err != nil {
+				if err = storage.PageReplaceLostMulti(slot.Page(), m.Slot, xmax[storage.ItemPointer{Block: blk, Offset: m.Slot}]); err != nil {
 					break
 				}
 			}
@@ -112,27 +126,29 @@ func repairLostMultiXacts(dataDir string, pool *storage.Pool, vm *storage.Visibi
 				return fmt.Errorf("block %d of %s: %w", blk, pool.RelPath(rel), err)
 			}
 		}
-		table := pool.RelPath(rel)
-		if tbl != nil {
-			table = fmt.Sprintf("%s.%s (%s)", tbl.Schema, tbl.Name, table)
-		}
-		if len(restored) > 0 {
-			slog.Warn("rows of a rolled back update were hidden, because their MultiXactId was not saved, and are visible again; check the table's unique indexes",
-				"table", table, "rows", len(restored), "ctids", someOf(restored))
-		}
-		if len(shown) > 0 {
-			slog.Warn("rows were hidden because their MultiXactId was not saved; it is not known whether they were deleted, and they are visible again; check them",
-				"table", table, "rows", len(shown), "ctids", someOf(shown))
-		}
 	}
 	return nil
 }
 
-func someOf(ctids []string) string {
-	if len(ctids) > maxLostRowsLogged {
-		return strings.Join(ctids[:maxLostRowsLogged], " ") + " ..."
+// ctidRanges writes all rows, since they cannot be found again later. The rows
+// from one ctid to another on the same page are "(blk,from)-(blk,to)".
+func ctidRanges(rows []storage.ItemPointer) string {
+	var b strings.Builder
+	for i := 0; i < len(rows); {
+		j := i
+		for j+1 < len(rows) && rows[j+1] == (storage.ItemPointer{Block: rows[j].Block, Offset: rows[j].Offset + 1}) {
+			j++
+		}
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "(%d,%d)", rows[i].Block, rows[i].Offset)
+		if j > i {
+			fmt.Fprintf(&b, "-(%d,%d)", rows[j].Block, rows[j].Offset)
+		}
+		i = j + 1
 	}
-	return strings.Join(ctids, " ")
+	return b.String()
 }
 
 // xminAt is the xmin of the version that a non-HOT update made at next.
