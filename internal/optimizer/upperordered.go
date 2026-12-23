@@ -120,6 +120,10 @@ func createOrderedPaths(u *upperRels, input Node, keys []SortKey, pos int, cp co
 	// too — without re-deriving `searchedRelOf(input)`.
 	if sr := searchedRelOf(input); sr != nil {
 		ordered.SearchCandidates = sr.Pathlist
+		if sr.CheapestTotal != nil {
+			// No path of the search has fewer, nor has the one that was chosen.
+			seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+		}
 		ordered.SearchCandidateClasses = sr.usefulKeys
 		// M0141-S2b-2b: re-earn every OTHER candidate's ordering claim
 		// against this rel's own published schema, the same rule
@@ -249,6 +253,7 @@ func addOrderedPaths(ordered *RelOptInfo, input *Path, statsNode Node, sortPathk
 			cs := newPrebuiltPath(ordered, cNode)
 			cs.Rows = cand.Rows
 			cs.Cost = cand.Cost
+			cs.DisabledNodes, cs.disabledBelow = cand.DisabledNodes, true
 			cs.Pathkeys = ordered.SearchCandidateKeys[i]
 			addPath(ordered, cs, upperOrderedCandidateProducer)
 		}

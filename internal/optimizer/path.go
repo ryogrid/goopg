@@ -481,6 +481,9 @@ type Path struct {
 	// order, so adding a further enable_* later is a data change at the
 	// producer, not a code change to the comparison.
 	DisabledNodes int
+	// disabledBelow: DisabledNodes counts nodes of the finished plan in node,
+	// which are marked already.
+	disabledBelow bool
 
 	// RequiredOuter is the set of outer relations a parameterized path depends on
 	// (the minimal analogue of PG's ParamPathInfo, design ch. 03 §3.1). Empty for

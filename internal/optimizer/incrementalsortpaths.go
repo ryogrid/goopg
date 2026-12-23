@@ -92,6 +92,7 @@ func addIncrementalSortPaths(ordered *RelOptInfo, input *Path, sortPathkeys []Pa
 		cs := newPrebuiltPath(ordered, cNode)
 		cs.Rows = candidate.Rows
 		cs.Cost = candidate.Cost
+		cs.DisabledNodes, cs.disabledBelow = candidate.DisabledNodes, true
 		cs.Pathkeys = keys
 		addPath(ordered, incrementalSortPathOver(ordered, cs, input.node, sortPathkeys, nCommon, cp, limitTuples),
 			upperOrderedIncrementalSortProducer)
