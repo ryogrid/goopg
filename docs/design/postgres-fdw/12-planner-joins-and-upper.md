@@ -177,7 +177,7 @@ both. `joinrestrict.go:309` sets `isEquijoin` without looking at volatility, and
 - `unnestInExpr` (`unnest.go:2518`) keeps the body as one opaque input with one output column, though the correlated conditions left over read other
   columns of it: XX000, a panic, or silently `r3.a < r3.a`. Decline when the body is not flattened and conditions are left over.
 
-Trial of both: the 30 queries of the class are gone, no new class appeared.
+**Done** (`readsOwnLevel`, for the uncorrelated form too). `1 IN (SELECT ...)` is a SubPlan now, as in PostgreSQL.
 `unnest.go` (4425 lines) works on finished plans and exists because the pull-up declined shapes. Correlated derived bodies ("any-derived-body-correlated",
 :1647) are the last frequent one; PostgreSQL makes them LATERAL. Plan: 2.1 first, then the pull-up accepts these, then the legacy path is deleted for EXISTS and
 IN. That is worth its own task (P16-8), because the two paths decide differently about the same query.

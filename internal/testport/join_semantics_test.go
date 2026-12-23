@@ -134,16 +134,16 @@ var joinSemanticsQueries = []struct {
 	{"2.7", true, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x JOIN l1 y ON x.a = y.a + nextval('sq')*0; SELECT last_value FROM sq"},
 
 	// ANY sublinks.
-	{"2.8", true, "SELECT r1.a FROM t4 r1 WHERE 1 IN (SELECT coalesce(1, 1) FROM t2 r2 WHERE r2.d < r1.a)"},
-	{"2.8", true, "SELECT r2.a FROM t2 r2 WHERE 1 IN (SELECT 1 FROM t2 r4 JOIN t1 r5 ON r4.b=r5.b WHERE r4.d <= r2.d)"},
-	{"2.8", true, "SELECT count(*) FROM t2 r2 WHERE 1 IN (SELECT 1 FROM (SELECT r5.b AS q FROM t1 r5) r4 WHERE r2.b=coalesce(r4.q, 1))"},
+	{"2.8", false, "SELECT r1.a FROM t4 r1 WHERE 1 IN (SELECT coalesce(1, 1) FROM t2 r2 WHERE r2.d < r1.a)"},
+	{"2.8", false, "SELECT r2.a FROM t2 r2 WHERE 1 IN (SELECT 1 FROM t2 r4 JOIN t1 r5 ON r4.b=r5.b WHERE r4.d <= r2.d)"},
+	{"2.8", false, "SELECT count(*) FROM t2 r2 WHERE 1 IN (SELECT 1 FROM (SELECT r5.b AS q FROM t1 r5) r4 WHERE r2.b=coalesce(r4.q, 1))"},
 	{"2.8", false, "SELECT r1.a FROM t1 r1 WHERE r1.a IN (SELECT r2.a FROM t2 r2 LEFT JOIN t3 r3 ON r2.a=r3.a WHERE r3.e=r1.b)"},
 	{"2.8", false, "SELECT r1.a FROM t1 r1 WHERE r1.a NOT IN (SELECT r2.d FROM t2 r2 LEFT JOIN t3 r3 ON r2.a=r3.a WHERE r3.e=r1.b)"},
 
 	// Panics while planning.
 	{"2.9", true, "SELECT 1, k FROM (SELECT 3 AS p, 1 AS q, 1 AS k FROM (SELECT 1 AS p, r10.b AS k FROM t4 r9 JOIN t4 r10 ON r9.f<>r10.a) r8) r7 WHERE EXISTS (SELECT 1 FROM t1 r14 WHERE r14.a=r7.k)"},
-	{"2.9", true, "SELECT 1, count(*) FROM t0 r1 LEFT JOIN (SELECT 1 AS p, r3.a AS k FROM t3 r3 WHERE 1 IN (SELECT 1 FROM t4 r4 JOIN t2 r5 ON r4.b=r5.a WHERE r4.a<r3.a)) r2 ON r1.b<r2.p GROUP BY 1"},
-	{"2.9", true, "SELECT count(*) FROM t2 r1, LATERAL (SELECT 1 FROM (SELECT 1 AS p, 1 AS q, coalesce(r5.b, 5) AS k FROM t1 r5 WHERE 1 = ANY (SELECT 1 FROM t1 r6 JOIN t0 r7 ON r6.a=r7.a WHERE r6.a<r5.b)) r4) r2"},
+	{"2.9", false, "SELECT 1, count(*) FROM t0 r1 LEFT JOIN (SELECT 1 AS p, r3.a AS k FROM t3 r3 WHERE 1 IN (SELECT 1 FROM t4 r4 JOIN t2 r5 ON r4.b=r5.a WHERE r4.a<r3.a)) r2 ON r1.b<r2.p GROUP BY 1"},
+	{"2.9", false, "SELECT count(*) FROM t2 r1, LATERAL (SELECT 1 FROM (SELECT 1 AS p, 1 AS q, coalesce(r5.b, 5) AS k FROM t1 r5 WHERE 1 = ANY (SELECT 1 FROM t1 r6 JOIN t0 r7 ON r6.a=r7.a WHERE r6.a<r5.b)) r4) r2"},
 
 	// The value map of a scalar sublink.
 	{"2.10", false, "SELECT o.a, (SELECT o.b FROM l1 m WHERE m.a=o.a) FROM l1 o"},

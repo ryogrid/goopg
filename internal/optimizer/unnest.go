@@ -2364,6 +2364,9 @@ func canUnnestInExprDepth(in *InExpr, depth int) bool {
 	if in.Negated {
 		return false
 	}
+	if !readsOwnLevel(in.Operand) {
+		return false
+	}
 	// M0069-0005: non-correlated IN — the inner plan has zero
 	// OuterColumnRefs and the outer key is the IN's left operand
 	// (`x IN (SELECT y FROM ...)` becomes a SemiJoin on x = y).
@@ -2637,6 +2640,11 @@ func unnestInExpr(in *InExpr, outer Node) (Node, error) {
 				}
 			}
 		}
+	}
+
+	if !flattenedRHS && len(eup.Residuals) > 0 {
+		// The conditions read columns of the body that its output lacks.
+		return nil, nil
 	}
 
 	// Mark the root Project of the inner plan as IsolatedScope so the NLI
