@@ -3,10 +3,9 @@ package executor
 // B1.3b (docs/design/wal-pg-identical-stream/02c §3): sequence OWNED BY
 // journals as a real pg_depend row (deptype='a', the exact surface PG uses)
 // so the startup reload reconstructs ownership without the retired
-// RecordKindSequenceState. Narrow write+reload surface only — the pg_depend
-// VIEW stays virtual and every other dependency class stays registry-only
-// until B3 (the full pg_depend conversion). No index maintenance
-// (2673/2674 stay bootstrap-empty; ledgered with the B3 row).
+// RecordKindSequenceState. The rows of a table and its parts are in
+// table_depend.go. The pg_depend VIEW stays virtual, and every other
+// dependency class stays registry-only until B3 (the full pg_depend conversion).
 
 import (
 	"encoding/binary"

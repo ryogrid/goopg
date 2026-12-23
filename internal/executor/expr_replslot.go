@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/access/transam/control"
@@ -165,6 +166,10 @@ func evalPgCreateLogicalReplicationSlot(x *optimizer.FuncCall, slot SlotView, ct
 	if ctx.ReplSlots == nil {
 		return Datum{}, &ExecError{Code: "0A000", Pos: x.Pos(),
 			Message: "replication slots are not configured on this server"}
+	}
+	// CheckLogicalDecodingRequirements (logical.c).
+	if lvl, ok := ctx.GetSetting("wal_level"); ok && !strings.EqualFold(lvl, "logical") {
+		return Datum{}, &ExecError{Code: "55000", Message: `logical decoding requires "wal_level" >= "logical"`}
 	}
 	nameD, err := evalExprSlot(x.Args[0], slot, ctx)
 	if err != nil {

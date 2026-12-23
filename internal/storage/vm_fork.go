@@ -165,7 +165,14 @@ func WriteVMFork(path string, masks []uint8) error {
 
 // ReadVMFork reads a PG-compatible VM fork file and returns per-block bit
 // masks indexed by heap block number. Returns nil if the file does not exist.
-func ReadVMFork(path string) ([]uint8, error) {
+func ReadVMFork(path string) ([]uint8, error) { return readVMFork(path, false) }
+
+// readVMFork is ReadVMFork; with verify a page that fails its checksum counts
+// as all clear (vm_readbuf reads with RBM_ZERO_ON_ERROR). Such a page is one
+// PostgreSQL's recovery found torn: it zeroes the buffer, and leaves the file
+// alone, with bits that the recovery cleared. A page without a checksum was
+// written by an older goopg and is taken as it is.
+func readVMFork(path string, verify bool) ([]uint8, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -184,7 +191,11 @@ func ReadVMFork(path string) ([]uint8, error) {
 	masks := make([]uint8, 0, numPages*vmMaxHeapPagesPerPage)
 	for i := 0; i < numPages; i++ {
 		pageOff := i * BlockSize
-		masks = appendVMPage(masks, data[pageOff:pageOff+BlockSize])
+		page := data[pageOff : pageOff+BlockSize]
+		if sum := MustHeader(page).Checksum(); verify && sum != 0 && sum != PageChecksum(page, BlockNumber(i)) {
+			clear(page)
+		}
+		masks = appendVMPage(masks, page)
 	}
 	return masks, nil
 }
@@ -344,7 +355,8 @@ func DiscardVMForks(dataDir string) (int, error) {
 }
 
 // VMLoadForks scans dataDir for _vm fork files and loads them into the VM.
-func (v *VisibilityMap) VMLoadForks(dataDir string) error {
+// verify is set for a cluster with data checksums (readVMFork).
+func (v *VisibilityMap) VMLoadForks(dataDir string, verify bool) error {
 	if v == nil {
 		return nil
 	}
@@ -370,7 +382,7 @@ func (v *VisibilityMap) VMLoadForks(dataDir string) error {
 				continue
 			}
 			path := filepath.Join(dir, file.Name())
-			masks, err := ReadVMFork(path)
+			masks, err := readVMFork(path, verify)
 			if err != nil {
 				return fmt.Errorf("vm: load %q: %w", path, err)
 			}

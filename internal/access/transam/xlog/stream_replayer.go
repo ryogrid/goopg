@@ -297,9 +297,9 @@ func (sr *StreamReplayer) noteCatalogBlocks(rec Record) {
 		return
 	}
 	for _, b := range rec.XLog.Blocks {
-		// The shared pg_database (global/1262) refreshes the database
-		// list: key 0 (M0149-0032f).
-		if b.Rel.RelOid == 1262 && b.Rel.DBOid == 0 {
+		// Key 0 is for the shared pg_database (global/1262), which refreshes
+		// the database list (M0149-0032f), and pg_parameter_acl (6243).
+		if (b.Rel.RelOid == 1262 || b.Rel.RelOid == 6243) && b.Rel.DBOid == 0 {
 			if sr.catalogDBs == nil {
 				sr.catalogDBs = make(map[uint32]struct{})
 			}

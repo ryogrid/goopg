@@ -15,15 +15,10 @@ import (
 
 const aclPrivMask = uint64(1)<<aclGrantOptionShift - 1
 
-// aclItem is one AclItem: grantee 0 is PUBLIC, mode holds the privilege bits
-// and, shifted by aclGrantOptionShift, their grant options.
-type aclItem struct {
-	grantee, grantor uint32
-	mode             uint64
-}
+type aclItem = catalog.ACLItem
 
-func (it aclItem) privs() uint64    { return it.mode & aclPrivMask }
-func (it aclItem) goptions() uint64 { return it.mode >> aclGrantOptionShift }
+func aclPrivsOf(it aclItem) uint64    { return it.Mode & aclPrivMask }
+func aclGoptionsOf(it aclItem) uint64 { return it.Mode >> aclGrantOptionShift }
 
 // aclParseItems reads aclitem[] text. An entry that names a role which no
 // longer exists is dropped: a zero OID would turn it into PUBLIC.
@@ -35,13 +30,13 @@ func aclParseItems(im *catalog.InMemory, text string) ([]aclItem, error) {
 		if err != nil {
 			return nil, err
 		}
-		it := aclItem{mode: mode}
+		it := aclItem{Mode: mode}
 		var ok bool
-		if it.grantor, ok = im.RoleOID(grantor); !ok {
+		if it.Grantor, ok = im.RoleOID(grantor); !ok {
 			continue
 		}
 		if grantee != "" {
-			if it.grantee, ok = im.RoleOID(grantee); !ok {
+			if it.Grantee, ok = im.RoleOID(grantee); !ok {
 				continue
 			}
 		}
@@ -51,14 +46,7 @@ func aclParseItems(im *catalog.InMemory, text string) ([]aclItem, error) {
 }
 
 // aclFormatItems renders items as aclitem[] text.
-func aclFormatItems(im *catalog.InMemory, items []aclItem) string {
-	parts := make([]string, len(items))
-	for i, it := range items {
-		parts[i] = aclPutid(im.RoleNameForOID(it.grantee)) + "=" + aclModeToPrivLetters(it.mode) +
-			"/" + aclPutid(im.RoleNameForOID(it.grantor))
-	}
-	return "{" + strings.Join(parts, ",") + "}"
-}
+func aclFormatItems(im *catalog.InMemory, items []aclItem) string { return im.ACLItemsText(items) }
 
 // aclMaskOf is aclmask: what role holds of mask, directly, through PUBLIC, or
 // through a role whose privileges it has.
@@ -68,8 +56,8 @@ func aclMaskOf(im *catalog.InMemory, items []aclItem, role, owner uint32, mask u
 		result = mask &^ aclPrivMask
 	}
 	for _, it := range items {
-		if it.mode&mask&^result != 0 && (it.grantee == 0 || im.HasPrivsOfRole(role, it.grantee)) {
-			result |= it.mode & mask
+		if it.Mode&mask&^result != 0 && (it.Grantee == 0 || im.HasPrivsOfRole(role, it.Grantee)) {
+			result |= it.Mode & mask
 		}
 	}
 	return result
@@ -83,7 +71,7 @@ func aclSelectBestGrantor(im *catalog.InMemory, role uint32, privs uint64, items
 	}
 	candidates := []uint32{role, owner}
 	for _, it := range items {
-		candidates = append(candidates, it.grantee)
+		candidates = append(candidates, it.Grantee)
 	}
 	grantor = role
 	for i, c := range candidates {
@@ -95,8 +83,8 @@ func aclSelectBestGrantor(im *catalog.InMemory, role uint32, privs uint64, items
 			has = privs
 		}
 		for _, it := range items {
-			if it.grantee == c {
-				has |= it.goptions() & privs
+			if it.Grantee == c {
+				has |= aclGoptionsOf(it) & privs
 			}
 		}
 		if has == privs {
@@ -112,31 +100,31 @@ func aclSelectBestGrantor(im *catalog.InMemory, role uint32, privs uint64, items
 // aclUpdateItems is aclupdate: it adds mod's bits to, or removes them from, the
 // entry with mod's grantee and grantor. items is not modified.
 func aclUpdateItems(im *catalog.InMemory, items []aclItem, mod aclItem, add, cascade bool, owner uint32) ([]aclItem, error) {
-	if add && mod.goptions() != 0 {
+	if add && aclGoptionsOf(mod) != 0 {
 		if err := aclCheckCircularity(im, items, mod, owner); err != nil {
 			return nil, err
 		}
 	}
 	out := slices.Clone(items)
-	i := slices.IndexFunc(out, func(it aclItem) bool { return it.grantee == mod.grantee && it.grantor == mod.grantor })
+	i := slices.IndexFunc(out, func(it aclItem) bool { return it.Grantee == mod.Grantee && it.Grantor == mod.Grantor })
 	if i < 0 {
 		i = len(out)
-		out = append(out, aclItem{grantee: mod.grantee, grantor: mod.grantor})
+		out = append(out, aclItem{Grantee: mod.Grantee, Grantor: mod.Grantor})
 	}
 	old := out[i]
 	if add {
-		out[i].mode |= mod.mode
+		out[i].Mode |= mod.Mode
 	} else {
-		out[i].mode &^= mod.mode
+		out[i].Mode &^= mod.Mode
 	}
-	lost := old.goptions() &^ out[i].goptions()
-	if out[i].mode == 0 {
+	lost := aclGoptionsOf(old) &^ aclGoptionsOf(out[i])
+	if out[i].Mode == 0 {
 		out = slices.Delete(out, i, i+1)
 	}
 	if lost == 0 {
 		return out, nil
 	}
-	return aclRecursiveRevoke(im, out, mod.grantee, lost, cascade, owner)
+	return aclRecursiveRevoke(im, out, mod.Grantee, lost, cascade, owner)
 }
 
 // aclRecursiveRevoke is recursive_revoke: the privileges grantee passed on
@@ -148,7 +136,7 @@ func aclRecursiveRevoke(im *catalog.InMemory, items []aclItem, grantee uint32, p
 	}
 	privs &^= aclMaskOf(im, items, grantee, owner, privs<<aclGrantOptionShift) >> aclGrantOptionShift
 	for {
-		i := slices.IndexFunc(items, func(it aclItem) bool { return it.grantor == grantee && it.privs()&privs != 0 })
+		i := slices.IndexFunc(items, func(it aclItem) bool { return it.Grantor == grantee && aclPrivsOf(it)&privs != 0 })
 		if i < 0 {
 			return items, nil
 		}
@@ -157,8 +145,8 @@ func aclRecursiveRevoke(im *catalog.InMemory, items []aclItem, grantee uint32, p
 				Hint: "Use CASCADE to revoke them too."}
 		}
 		var err error
-		items, err = aclUpdateItems(im, items, aclItem{grantee: items[i].grantee, grantor: grantee,
-			mode: privs | privs<<aclGrantOptionShift}, false, true, owner)
+		items, err = aclUpdateItems(im, items, aclItem{Grantee: items[i].Grantee, Grantor: grantee,
+			Mode: privs | privs<<aclGrantOptionShift}, false, true, owner)
 		if err != nil {
 			return nil, err
 		}
@@ -168,11 +156,11 @@ func aclRecursiveRevoke(im *catalog.InMemory, items []aclItem, grantee uint32, p
 // aclCheckCircularity is check_circularity: mod's grantor must hold the grant
 // options without the help of mod's grantee.
 func aclCheckCircularity(im *catalog.InMemory, items []aclItem, mod aclItem, owner uint32) error {
-	if mod.grantor == owner {
+	if mod.Grantor == owner {
 		return nil
 	}
 	for {
-		i := slices.IndexFunc(items, func(it aclItem) bool { return it.grantee == mod.grantee && it.goptions() != 0 })
+		i := slices.IndexFunc(items, func(it aclItem) bool { return it.Grantee == mod.Grantee && aclGoptionsOf(it) != 0 })
 		if i < 0 {
 			break
 		}
@@ -181,8 +169,8 @@ func aclCheckCircularity(im *catalog.InMemory, items []aclItem, mod aclItem, own
 			return err
 		}
 	}
-	want := mod.goptions() << aclGrantOptionShift
-	if aclMaskOf(im, items, mod.grantor, owner, want) != want {
+	want := aclGoptionsOf(mod) << aclGrantOptionShift
+	if aclMaskOf(im, items, mod.Grantor, owner, want) != want {
 		return &ExecError{Code: "0LP01", Message: "grant options cannot be granted back to your own grantor"}
 	}
 	return nil
@@ -218,38 +206,6 @@ func aclRestrictGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner
 	return grantor, avail, nil
 }
 
-// restrictOldGrant is aclRestrictGrant for the kinds of object whose ACL is
-// still changed privilege by privilege. The empty text is acldefault, with
-// the letters public for PUBLIC. It returns the privileges to change, by name,
-// and the grantor's name.
-func restrictOldGrant(ctx *Context, im *catalog.InMemory, g aclGrantSpec, owner uint32, text, letters, public string, privs []string) ([]string, string, error) {
-	all, _ := aclModeFromPrivLetters(letters)
-	items := []aclItem{{grantee: owner, grantor: owner, mode: all}}
-	if text != "" {
-		var err error
-		if items, err = aclParseItems(im, text); err != nil {
-			return nil, "", err
-		}
-	} else if mode, _ := aclModeFromPrivLetters(public); mode != 0 {
-		items = append(items, aclItem{grantor: owner, mode: mode})
-	}
-	for _, p := range privs {
-		g.privs |= aclPrivBits[strings.ToUpper(p)]
-	}
-	g.allPrivs = g.privs == all && len(privs) > 1
-	grantor, avail, err := aclRestrictGrant(ctx, im, items, owner, all, g)
-	if err != nil {
-		return nil, "", err
-	}
-	var out []string
-	for _, p := range privs {
-		if aclPrivBits[strings.ToUpper(p)]&avail != 0 {
-			out = append(out, p)
-		}
-	}
-	return out, im.RoleNameForOID(grantor), nil
-}
-
 // aclApplyGrant is aclRestrictGrant and merge_acl_with_grant, in
 // ExecGrant_common's order.
 func aclApplyGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner uint32, all uint64, g aclGrantSpec) ([]aclItem, error) {
@@ -257,16 +213,21 @@ func aclApplyGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner ui
 	if err != nil {
 		return nil, err
 	}
+	return aclMergeGrant(im, items, owner, grantor, avail, g)
+}
+
+// aclMergeGrant is merge_acl_with_grant for the privileges avail.
+func aclMergeGrant(im *catalog.InMemory, items []aclItem, owner, grantor uint32, avail uint64, g aclGrantSpec) ([]aclItem, error) {
 	for _, grantee := range g.grantees {
 		if !g.revoke && g.grantOption && grantee == 0 {
 			return nil, &ExecError{Code: "0LP01", Message: catalog.GrantOptionToPublicMessage}
 		}
-		mod := aclItem{grantee: grantee, grantor: grantor}
+		mod := aclItem{Grantee: grantee, Grantor: grantor}
 		if !g.revoke || !g.grantOption {
-			mod.mode |= avail
+			mod.Mode |= avail
 		}
 		if g.revoke || g.grantOption {
-			mod.mode |= avail << aclGrantOptionShift
+			mod.Mode |= avail << aclGrantOptionShift
 		}
 		var err error
 		if items, err = aclUpdateItems(im, items, mod, !g.revoke, g.cascade, owner); err != nil {

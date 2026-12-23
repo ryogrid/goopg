@@ -101,6 +101,7 @@ func TestParseAlterDefaultPrivileges(t *testing.T) {
 				ObjType:        "table",
 				Privileges:     []string{"SELECT"},
 				Grantees:       []string{"alice"},
+				Cascade:        true,
 			},
 		},
 	}

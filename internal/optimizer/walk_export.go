@@ -356,8 +356,10 @@ func nodeOwnExprs(n Node) []Expr {
 			exprs = append(exprs, t.UsingPred)
 		}
 	case *Merge:
-		if t.On != nil {
-			exprs = append(exprs, t.On)
+		for _, e := range []Expr{t.On, t.TargetQual, t.ViewCheckQual} {
+			if e != nil {
+				exprs = append(exprs, e)
+			}
 		}
 		exprs = append(exprs, t.Returning...)
 		for _, c := range t.Clauses {

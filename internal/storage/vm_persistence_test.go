@@ -25,7 +25,7 @@ func TestVisibilityMapSaveLoadRoundTrip(t *testing.T) {
 	}
 
 	dst := NewVisibilityMap()
-	if err := dst.VMLoadForks(dir); err != nil {
+	if err := dst.VMLoadForks(dir, true); err != nil {
 		t.Fatalf("VMLoadForks: %v", err)
 	}
 
@@ -47,7 +47,7 @@ func TestVisibilityMapSaveLoadRoundTrip(t *testing.T) {
 // leaves the in-memory map empty. (M0130-S1.)
 func TestVisibilityMapLoadMissingFileIsNoOp(t *testing.T) {
 	vm := NewVisibilityMap()
-	if err := vm.VMLoadForks(t.TempDir()); err != nil {
+	if err := vm.VMLoadForks(t.TempDir(), true); err != nil {
 		t.Fatalf("VMLoadForks of empty dir should return nil, got %v", err)
 	}
 	rel := RelFileNode{DBOid: 16384, RelOid: 1, Fork: MainFork}
@@ -71,7 +71,7 @@ func TestVisibilityMapLoadRejectsCorruptFork(t *testing.T) {
 		t.Fatal(err)
 	}
 	vm := NewVisibilityMap()
-	if err := vm.VMLoadForks(dir); err == nil {
+	if err := vm.VMLoadForks(dir, true); err == nil {
 		t.Error("VMLoadForks must reject corrupt fork file")
 	}
 }
@@ -113,6 +113,44 @@ func TestVisibilityMapSaveDeterministicOrdering(t *testing.T) {
 		}
 		if string(a) != string(b) {
 			t.Errorf("VM fork %d/%d: two saves must be byte-identical", rel.DBOid, rel.RelOid)
+		}
+	}
+}
+
+// TestVisibilityMapLoadTornPage: with checksums a page that fails its checksum
+// counts as all clear, as PostgreSQL reads it; one without a checksum, from an
+// older goopg, is taken as it is.
+func TestVisibilityMapLoadTornPage(t *testing.T) {
+	rel := RelFileNode{DBOid: 5, RelOid: 99, Fork: MainFork}
+	for _, tc := range []struct {
+		name         string
+		verify, zero bool
+		want         bool
+	}{{"torn", true, false, false}, {"checksums off", false, false, true}, {"no checksum", true, true, true}} {
+		dir := t.TempDir()
+		src := NewVisibilityMap()
+		src.SetAllVisible(rel, 1)
+		if err := src.VMSaveForks(dir, nil); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "base", "5", "99_vm")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data[BlockSize-1] ^= 0xff
+		if tc.zero {
+			MustHeader(data[:BlockSize]).SetChecksum(0)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		vm := NewVisibilityMap()
+		if err := vm.VMLoadForks(dir, tc.verify); err != nil {
+			t.Fatal(err)
+		}
+		if got := vm.AllVisible(rel, 1); got != tc.want {
+			t.Errorf("%s: all-visible %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

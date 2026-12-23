@@ -386,6 +386,8 @@ type projectOp struct {
 	// with MaterializeArena. Such a target's string or bytes value is copied.
 	// P0-E12.
 	copyComputed bool
+	// ownNulls is optimizer.Project.OwnNulls.
+	ownNulls bool
 }
 
 // projectColRefs maps each projection target that is a bare ColumnRef to its
@@ -408,7 +410,7 @@ func projectColRefs(targets []optimizer.Expr) []int {
 }
 
 func newProjectOp(plan *optimizer.Project, child Operator) *projectOp {
-	return &projectOp{child: child, targets: plan.Targets, schema: plan.Output()}
+	return &projectOp{child: child, targets: plan.Targets, schema: plan.Output(), ownNulls: plan.OwnNulls}
 }
 
 func (o *projectOp) Open(ctx *Context) error {
@@ -484,6 +486,13 @@ func (o *projectOp) Next() (TupleSlot, error) {
 			v = ownComputedValue(v)
 		}
 		o.out[i] = v
+	}
+	if o.ownNulls {
+		for i := range o.out {
+			if o.out[i].IsNullExtended() {
+				o.out[i] = NullDatum
+			}
+		}
 	}
 	// propagate hasCTID so downstream operators can access the row's TID.
 	switch v := inSlot.(type) {
@@ -653,6 +662,9 @@ func (o *resultOp) Next() (TupleSlot, error) {
 		v, err := evalExpr(t, nil, o.ctx)
 		if err != nil {
 			return nil, err
+		}
+		if v.IsNullExtended() {
+			v = NullDatum // a value of this row, see Project.OwnNulls
 		}
 		o.out[i] = v
 	}

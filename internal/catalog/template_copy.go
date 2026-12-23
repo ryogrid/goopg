@@ -22,6 +22,8 @@ type TemplateObjects struct {
 	Servers    []*ForeignServer
 	Mappings   []*UserMapping
 	Extensions []Extension
+	// DefaultACLs are the rows of pg_default_acl, not registered yet.
+	DefaultACLs []DefaultACL
 	// Members maps the new address of a member to the new OID of its extension.
 	// Relations and types are missing until AddRelationMembers.
 	Members map[ObjectAddress]uint32
@@ -44,7 +46,7 @@ func (c *InMemory) HasTemplateObjects(dbOid uint32, name string) bool {
 	db := NamespaceDBOid(dbOid)
 	if slices.ContainsFunc(c.routines.List(), func(r *Routine) bool { return r.DBOid == db }) ||
 		len(c.ListUserOperators(db)) > 0 || len(c.ListForeignDataWrappers(db)) > 0 ||
-		len(c.ListForeignServers(db)) > 0 || len(c.UserSchemasInDB(db)) > 0 {
+		len(c.ListForeignServers(db)) > 0 || len(c.DefaultACLs(db)) > 0 || len(c.UserSchemasInDB(db)) > 0 {
 		return true
 	}
 	return !slices.EqualFunc(c.ListExtensions(name), c.ListExtensions("template0"), sameExtension)
@@ -115,6 +117,10 @@ func (c *InMemory) CopyTemplateObjects(src, dst uint32, srcName, dstName string)
 			return nil, fmt.Errorf("user mapping for \"%s\" already exists for server \"%s\"", c.MappingUserName(m.UserOID), m.SrvName)
 		}
 		t.Mappings = append(t.Mappings, created)
+	}
+	for _, d := range c.DefaultACLs(src) {
+		d.OID, d.DBOid = 0, dst
+		t.DefaultACLs = append(t.DefaultACLs, d)
 	}
 	return t, c.copyExtensions(t, dst, srcName, dstName)
 }
@@ -287,4 +293,5 @@ func (c *InMemory) dropDatabaseForeignLocked(db uint32) {
 	maps.DeleteFunc(c.fdws, func(_ string, f *ForeignDataWrapper) bool { return f.DBOid == db })
 	maps.DeleteFunc(c.foreignServers, func(_ string, s *ForeignServer) bool { return s.DBOid == db })
 	maps.DeleteFunc(c.userMappings, func(_ string, m *UserMapping) bool { return m.DBOid == db })
+	c.dropDefaultACLsLocked(db)
 }

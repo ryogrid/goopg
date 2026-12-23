@@ -82,6 +82,12 @@ func TestRedoReplacesTornPage(t *testing.T) {
 			if err := redoClearVMBitsForHeapBlock(mgr, rel(5504), 0, storage.VMAllVisible|storage.VMAllFrozen); err != nil {
 				t.Errorf("visibility map: %v", err)
 			}
+			vm.RelOid = 5505
+			torn(vm)
+			page, skip, err := redoVMPageForBlock(mgr, XLogBlockRef{Rel: vm}, lsn)
+			if err != nil || skip || storage.MustHeader(page).LSN() != 0 {
+				t.Errorf("visibility map, bits set: skip %v, %v", skip, err)
+			}
 		}
 	}
 }
