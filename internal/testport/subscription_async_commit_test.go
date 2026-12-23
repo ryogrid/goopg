@@ -90,3 +90,36 @@ func TestAsyncCommitOfTruncateCrash(t *testing.T) {
 		t.Error("the dropped table is back, without its file")
 	}
 }
+
+// A DROP SUBSCRIPTION that is rolled back leaves the origin's progress: without
+// it the worker starts where the publisher knows the last flush, applies the
+// transactions after it again, and fails on the key for ever.
+func TestSubscriptionDropRollbackKeepsProgress(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts servers")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	pub, sub := tapnode.NewGoopg(t, repo, "publisher"), tapnode.NewGoopg(t, repo, "subscriber")
+	pub.AppendConf("wal_level = logical")
+	sub.AppendConf("wal_writer_delay = 10000") // the publisher learns of a flush late
+	for _, n := range []*tapnode.Node{pub, sub} {
+		n.Start()
+		n.SafePSQL("postgres", "CREATE TABLE t (a int PRIMARY KEY)")
+	}
+	pub.SafePSQL("postgres", "CREATE PUBLICATION pub FOR TABLE t")
+	sub.SafePSQL("postgres", "CREATE SUBSCRIPTION sub CONNECTION '"+pub.ConnStr()+"' PUBLICATION pub")
+	waitForSubCatchup(t, pub, "sub")
+	wantPoll(t, sub, "SELECT string_agg(srsubstate::text, '') FROM pg_subscription_rel", "r", "table copy")
+	pub.SafePSQL("postgres", "INSERT INTO t VALUES (1)")
+	wantPoll(t, sub, "SELECT count(*) FROM t", "1", "applied")
+
+	sub.SafePSQL("postgres", "ALTER SUBSCRIPTION sub DISABLE")
+	sub.SafePSQL("postgres", "BEGIN; ALTER SUBSCRIPTION sub SET (slot_name = NONE); DROP SUBSCRIPTION sub; ROLLBACK")
+	sub.SafePSQL("postgres", "ALTER SUBSCRIPTION sub ENABLE")
+	pub.SafePSQL("postgres", "INSERT INTO t VALUES (2)")
+	wantPoll(t, sub, "SELECT count(*) FROM t", "2", "after the rolled-back DROP")
+	if got := sub.SafePSQL("postgres", "SELECT apply_error_count FROM pg_stat_subscription_stats"); got != "0" {
+		t.Errorf("apply errors: %s, want 0", got)
+	}
+}
