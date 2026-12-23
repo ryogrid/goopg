@@ -20,6 +20,10 @@ import (
 // regular-backend range for system background workers (WAL writer, etc.).
 const BackgroundWorkerSlots = 16
 
+// LogicalWorkerSlots is the number of slots for logical replication workers,
+// which come after those of the system background workers.
+const LogicalWorkerSlots = 256
+
 // Background worker slot indices (relative to bgBase).
 const (
 	WalWriterIdx    = 0
@@ -172,6 +176,9 @@ type ActivityRegistry struct {
 	nReg   int            // number of regular backend slots
 	bgBase int32          // first background-worker slot index
 
+	// logicalMu guards the choice of a free logical replication worker slot.
+	logicalMu sync.Mutex
+
 	// pid → procNum mapping; updated only at Register / Unregister (rare).
 	// Hot-path WaitEventStart callers that already hold procNum bypass this.
 	pidMu  sync.RWMutex
@@ -208,7 +215,7 @@ type ActivityRegistry struct {
 // regular backends plus BackgroundWorkerSlots for system background workers.
 // nRegular should equal mvcc.DefaultProcArraySize (1024).
 func NewActivityRegistry(nRegular int) *ActivityRegistry {
-	total := nRegular + BackgroundWorkerSlots
+	total := nRegular + BackgroundWorkerSlots + LogicalWorkerSlots
 	// Capture the mono↔wall epoch as tightly as possible. Any skew
 	// between the two reads (typically tens of nanoseconds) shifts
 	// every subsequent Snapshot timestamp by the same constant
@@ -247,6 +254,22 @@ func (r *ActivityRegistry) ReleaseBackground(idx int, pid string) {
 	delete(r.pidMap, pid)
 	r.pidMu.Unlock()
 }
+
+// RegisterLogicalWorker claims a free logical replication worker slot and
+// returns its procNum, or false when there is none. Unregister releases it.
+func (r *ActivityRegistry) RegisterLogicalWorker(b *Backend) (int32, bool) {
+	r.logicalMu.Lock()
+	defer r.logicalMu.Unlock()
+	for i := int(r.logicalBase()); i < len(r.slots); i++ {
+		if r.slots[i].cold.Load() == nil {
+			r.RegisterAt(int32(i), b)
+			return int32(i), true
+		}
+	}
+	return 0, false
+}
+
+func (r *ActivityRegistry) logicalBase() int32 { return r.bgBase + BackgroundWorkerSlots }
 
 // ——— Regular backend lifecycle ——————————————————————————————————————————
 
@@ -513,9 +536,12 @@ func (r *ActivityRegistry) Snapshot() []Backend {
 // self-excluding cousin CountOtherDBBackends (used by DROP DATABASE).
 // O(len(slots)); intended for connect-time use (once per TCP connection),
 // not the per-frame WaitEvent hot path. M0119-0006 (AC-002 residual #2).
+//
+// Logical replication workers are not counted: they are no connections for
+// datconnlimit, and a database with a subscription is not dropped anyway.
 func (r *ActivityRegistry) CountByDatName(name string) int32 {
 	var n int32
-	for i := range r.slots {
+	for i := range r.slots[:r.logicalBase()] {
 		if c := r.slots[i].cold.Load(); c != nil && c.DatName == name {
 			n++
 		}
@@ -935,6 +961,25 @@ func SetCurrentGoroutine(reg *ActivityRegistry, procNum int32) {
 	goroutineActivityMu.Lock()
 	goroutineActivityMap[id] = goroutineActivityEntry{reg: reg, procNum: procNum}
 	goroutineActivityMu.Unlock()
+}
+
+// SwapCurrentGoroutine is SetCurrentGoroutine for a while: restore puts back
+// what the goroutine had.
+func SwapCurrentGoroutine(reg *ActivityRegistry, procNum int32) (restore func()) {
+	id := goroutineID()
+	goroutineActivityMu.Lock()
+	defer goroutineActivityMu.Unlock()
+	old, had := goroutineActivityMap[id]
+	goroutineActivityMap[id] = goroutineActivityEntry{reg: reg, procNum: procNum}
+	return func() {
+		goroutineActivityMu.Lock()
+		defer goroutineActivityMu.Unlock()
+		if had {
+			goroutineActivityMap[id] = old
+		} else {
+			delete(goroutineActivityMap, id)
+		}
+	}
 }
 
 // ClearCurrentGoroutine removes the calling goroutine's entry.

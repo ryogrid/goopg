@@ -106,18 +106,39 @@ func (l *Launcher) Run(ctx context.Context) error {
 		"nap", l.NapInterval,
 		"workers", l.WorkerLimit)
 
-	ticker := time.NewTicker(l.NapInterval)
+	nap := l.napTime()
+	ticker := time.NewTicker(nap)
 	defer ticker.Stop()
+	// A reload can change autovacuum_naptime.
+	reread := time.NewTicker(min(nap, time.Second))
+	defer reread.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			log.Info("autovacuum launcher stopped")
 			return ctx.Err()
+		case <-reread.C:
+			if now := l.napTime(); now != nap {
+				nap = now
+				ticker.Reset(nap)
+			}
 		case <-ticker.C:
 			l.tick(ctx, log)
 		}
 	}
+}
+
+// napTime is autovacuum_naptime, or NapInterval without settings.
+func (l *Launcher) napTime() time.Duration {
+	if l.GUCs != nil {
+		if v, ok := l.GUCs.Get("autovacuum_naptime"); ok {
+			if n, err := strconv.Atoi(v.Display()); err == nil && n > 0 {
+				return time.Duration(n) * time.Second
+			}
+		}
+	}
+	return l.NapInterval
 }
 
 func (l *Launcher) tick(ctx context.Context, log *slog.Logger) {

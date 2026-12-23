@@ -33,6 +33,11 @@ func (w *ApplyWorker) spoolStreamChange(m *xlog.DecodedMessage) error {
 	if pa := w.paWorkers[w.streamXid]; pa != nil {
 		// A parallel apply worker applies the change now (pa_send_data).
 		w.paSend(pa, m)
+		if m.Kind == 'R' {
+			// The leader needs it too: after the commit the publisher
+			// regards it as sent for all transactions.
+			return w.applyRelation(m)
+		}
 		return nil
 	}
 	if m.Raw == nil {

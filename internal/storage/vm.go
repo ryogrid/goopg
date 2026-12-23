@@ -217,6 +217,16 @@ func (v *VisibilityMap) ClearBlockNoWAL(rel RelFileNode, blk BlockNumber) {
 // all: heap_lock_tuple clears VISIBILITYMAP_ALL_FROZEN alone (heapam.c).
 // M0146-0063b.
 func (v *VisibilityMap) ClearAllFrozen(rel RelFileNode, blk BlockNumber) {
+	v.clearAllFrozen(rel, blk, true)
+}
+
+// ClearAllFrozenNoWAL is ClearAllFrozen for a lock whose record says it
+// (XLH_LOCK_ALL_FROZEN_CLEARED).
+func (v *VisibilityMap) ClearAllFrozenNoWAL(rel RelFileNode, blk BlockNumber) {
+	v.clearAllFrozen(rel, blk, false)
+}
+
+func (v *VisibilityMap) clearAllFrozen(rel RelFileNode, blk BlockNumber, logIt bool) {
 	if v == nil {
 		return
 	}
@@ -227,7 +237,9 @@ func (v *VisibilityMap) ClearAllFrozen(rel RelFileNode, blk BlockNumber) {
 		return
 	}
 	v.clearBits(key, blk, VMAllFrozen)
-	v.logChange(rel, blk, VMWALClearFrozenOnly)
+	if logIt {
+		v.logChange(rel, blk, VMWALClearFrozenOnly)
+	}
 }
 
 // TruncateRel forgets the bits for blocks at or beyond nblocks, as

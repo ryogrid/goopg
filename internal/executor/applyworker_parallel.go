@@ -43,7 +43,9 @@ type paWorker struct {
 	done chan struct{}
 	// handle is the worker's open transaction handle (0 when none), and
 	// leaderNode its leader's wait-for-graph pseudo node.
-	handle     atomic.Uint64
+	handle atomic.Uint64
+	// cancel ends the worker's waits, when the leader stops it.
+	cancel     context.CancelFunc
 	leaderNode storage.TransactionID
 	// serialized marks partial serialization (pa_switch_to_partial_serialize):
 	// the worker's queue was full, so the leader spools the rest of the
@@ -84,8 +86,9 @@ func (w *ApplyWorker) SetStreamingParallel(on bool) { w.parallel = on }
 
 // SetParallelWorkerHook sets the function called when a parallel apply
 // worker starts; the function it returns is called when that worker exits.
-// It registers the worker in pg_stat_subscription. M0149-0081a.
-func (w *ApplyWorker) SetParallelWorkerHook(fn func() func()) { w.onParallelStart = fn }
+// It registers the worker in pg_stat_subscription (M0149-0081a), and returns the
+// owner of its locks.
+func (w *ApplyWorker) SetParallelWorkerHook(fn func() (*ApplyProc, func())) { w.onParallelStart = fn }
 
 // SetSettingFunc lets the worker read the subscriber's GUCs
 // (max_parallel_apply_workers_per_subscription,
@@ -126,6 +129,13 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 	child.logger = w.logger
 	child.prepared, child.twoPhase = w.prepared, w.twoPhase
 	child.paChild = true
+	child.setting = w.setting
+	parent := w.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	var cancel context.CancelFunc
+	child.ctx, cancel = context.WithCancel(parent)
 	for oid, r := range w.relations {
 		cp := *r
 		child.relations[oid] = &cp
@@ -137,13 +147,14 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 		out:        make(chan error, 1),
 		done:       make(chan struct{}),
 		leaderNode: w.leaderWFGNode(),
+		cancel:     cancel,
 	}
 	if w.paWorkers == nil {
 		w.paWorkers = map[storage.TransactionID]*paWorker{}
 	}
 	w.paWorkers[xid] = pa
 	if w.onParallelStart != nil {
-		pa.onExit = w.onParallelStart()
+		child.proc, pa.onExit = w.onParallelStart()
 	}
 	go pa.run()
 	return pa
@@ -154,17 +165,16 @@ func (w *ApplyWorker) startParallelWorker(xid storage.TransactionID) *paWorker {
 // at the stream commit or abort.
 func (pa *paWorker) run() {
 	defer close(pa.done)
+	defer pa.cancel()
 	if pa.onExit != nil {
 		defer pa.onExit() // before done: the leader then sees it gone
 	}
 	w := pa.w
+	defer w.proc.Attach()()
 	var failed error
 	applied := 0
 	finish := func(err error) {
-		if w.inXact {
-			_ = w.txnMgr.Rollback(w.currentTx)
-			w.inXact = false
-		}
+		pa.rollback()
 		pa.out <- err
 	}
 	for {
@@ -173,17 +183,17 @@ func (pa *paWorker) run() {
 		// transaction is open it joins the wait-for graph, and a cycle
 		// through the leader makes this worker the deadlock victim.
 		var myXID storage.TransactionID
+		forget := func() {}
 		if failed == nil && w.inXact {
 			pa.handle.Store(uint64(w.currentTx.Handle))
 			if myXID = w.txnMgr.XIDOfHandle(w.currentTx.Handle); myXID != 0 {
 				// The leader waiting on this very worker is the leader
 				// handing it its next message, not a deadlock.
+				forget = noteLockWaiter(myXID, w.lockID())
 				if registerWFGFeedingCheckCycle(myXID, pa.leaderNode) {
 					failed = errApplyDeadlock()
 					w.log().Error(pgServerLogText(failed.(*ExecError)))
-					_ = w.txnMgr.Rollback(w.currentTx)
-					w.inXact = false
-					pa.handle.Store(0)
+					pa.rollback()
 					myXID = 0
 				}
 			}
@@ -192,6 +202,7 @@ func (pa *paWorker) run() {
 		if myXID != 0 {
 			deregisterWFG(myXID)
 		}
+		forget()
 		if !ok {
 			break
 		}
@@ -272,6 +283,7 @@ func (pa *paWorker) run() {
 				// and keep the transaction open.
 				if err := pa.rollbackSubxact(m.SubXID); err != nil {
 					failed = err
+					pa.rollback()
 				}
 				continue
 			}
@@ -290,17 +302,25 @@ func (pa *paWorker) run() {
 				pa.handle.Store(uint64(w.currentTx.Handle))
 			}
 			if err := pa.apply(m); err != nil {
+				// The worker is as good as gone (PG: it exits). Others must not
+				// wait for its locks until the leader learns of it.
 				failed = err
+				pa.rollback()
 				continue
 			}
 			applied++
 		}
 	}
 	// The leader went away (ResetStreams): discard the transaction.
-	if w.inXact {
-		_ = w.txnMgr.Rollback(w.currentTx)
-		w.inXact = false
+	pa.rollback()
+}
+
+// rollback ends the worker's transaction, if one is open.
+func (pa *paWorker) rollback() {
+	if pa.w.inXact {
+		pa.w.rollbackTx()
 	}
+	pa.handle.Store(0)
 }
 
 // apply applies one change in the worker's transaction and logs it.
@@ -340,6 +360,8 @@ func (pa *paWorker) rollbackSubxact(sub storage.TransactionID) error {
 	keep := pa.applied[:cut]
 	pa.applied = nil
 	if w.inXact {
+		// The relation locks stay until the end, as PG keeps those from
+		// before the savepoint.
 		_ = w.txnMgr.Rollback(w.currentTx)
 		w.inXact = false
 		w.currentTx = transam.Transaction{}
@@ -349,6 +371,9 @@ func (pa *paWorker) rollbackSubxact(sub storage.TransactionID) error {
 		if err := pa.apply(m); err != nil {
 			return err
 		}
+	}
+	if !w.inXact {
+		w.releaseLocks()
 	}
 	return nil
 }
@@ -409,6 +434,7 @@ func (w *ApplyWorker) stopParallelWorkers() {
 	// Close every input first: a worker blocked on another worker's
 	// transaction is released only once that one rolls back.
 	for _, pa := range w.paWorkers {
+		pa.cancel()
 		close(pa.in)
 	}
 	for xid, pa := range w.paWorkers {

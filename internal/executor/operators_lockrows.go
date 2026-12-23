@@ -1687,8 +1687,7 @@ func (o *lockRowsOp) stampOwnLock(slot *storage.Slot, rel storage.RelFileNode, p
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
 		return err
 	}
-	clearVMAllFrozenForLock(o.ctx, slot)
-	return markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
+	return markHeapLockDirty(o.ctx, slot, rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // epqRecheckFilter reads the heap tuple at (rel, ptr), decodes it using
@@ -2444,8 +2443,7 @@ func (o *lockRowsOp) lockSuccessorVersion(slot *storage.Slot, rel storage.RelFil
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
 		return err
 	}
-	clearVMAllFrozenForLock(o.ctx, slot)
-	return markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
+	return markHeapLockDirty(o.ctx, slot, rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // clearVMAllFrozenForLock is heap_lock_tuple's visibility-map step: a row lock
@@ -2461,25 +2459,38 @@ func clearVMAllFrozenForLock(ctx *Context, slot *storage.Slot) {
 	ctx.VM.ClearAllFrozen(tag.Rel, tag.Block)
 }
 
-// markHeapLockDirty centralises the choice between
-// MarkDirtyChangeRecord (when LogHeapLock is wired) and the
-// conservative fallback MarkDirty (when none is). Mirrors
-// markHeapInsertDirty's shape — caller holds slot.Lock; the
-// change-record path reads page bytes inline, safe under
-// exclusive content latch.
+// markHeapLockDirty logs the row lock just stamped on lineSlot and clears the
+// page's all-frozen bit, which the record states as heap_lock_tuple's does. The
+// caller holds slot.Lock.
 func markHeapLockDirty(
-	pool *storage.Pool, slot *storage.Slot,
+	ctx *Context, slot *storage.Slot,
 	rel storage.RelFileNode, blk storage.BlockNumber,
-	lineSlot uint16, xmax storage.TransactionID, lockStrength uint16,
+	lineSlot uint16, xmax storage.TransactionID,
 ) error {
-	logLock := pool.LogHeapLock()
+	// No forward link of an update that rolled back (heap_lock_tuple).
+	if err := storage.PageSetHeapTupleCtid(slot.Page(), lineSlot, storage.ItemPointer{Block: blk, Offset: lineSlot}); err != nil {
+		return err
+	}
+	logLock := ctx.Pool.LogHeapLock()
 	if logLock == nil {
-		pool.MarkDirty(slot)
+		clearVMAllFrozenForLock(ctx, slot)
+		ctx.Pool.MarkDirty(slot)
 		return nil
 	}
-	return pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-		return logLock(rel, blk, lineSlot, xmax, lockStrength)
-	})
+	tup, err := storage.PageGetHeapTupleNoCopy(slot.Page(), lineSlot)
+	if err != nil {
+		return err
+	}
+	infomask, infomask2 := tup.Header.Infomask, tup.Header.Infomask2
+	if err := ctx.Pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logLock(rel, blk, lineSlot, xmax, infomask, infomask2, image)
+	}); err != nil {
+		return err
+	}
+	if ctx.VM != nil {
+		ctx.VM.ClearAllFrozenNoWAL(rel, blk)
+	}
+	return nil
 }
 
 func (o *lockRowsOp) Close() error {

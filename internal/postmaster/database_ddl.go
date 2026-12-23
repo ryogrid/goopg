@@ -1626,9 +1626,7 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 		// own nil-Pool fallback.
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = newOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		// pg_attribute isn't registered as a real heap-backed table in this
@@ -1651,10 +1649,8 @@ func (s *Server) runCopiedCatalogHeapTxn(newOid uint32, fn func(*executor.Contex
 	if err != nil {
 		return fmt.Errorf("snapshot for catalog-heap sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := fn(ectx); err != nil {
 		return err
 	}
@@ -1700,9 +1696,7 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = catalog.DefaultDBOid
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
@@ -1721,10 +1715,8 @@ func (s *Server) runPgDatabaseHeapTxn(fn func(*executor.Context) error) error {
 	if err != nil {
 		return fmt.Errorf("snapshot for pg_database sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := fn(ectx); err != nil {
 		return err
 	}
@@ -1746,9 +1738,7 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if s.cfg.Pool == nil || s.cfg.TxnMgr == nil {
 		return nil
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
+	ectx := s.newExecContext()
 	ectx.CurrentDatabaseOid = catalog.DefaultDBOid // resolve pg_attribute for the heap-sync guard
 	if !executor.CatalogHeapSyncAvailable(ectx) {
 		return nil
@@ -1767,10 +1757,8 @@ func (s *Server) syncDbRoleSettingHeap(setDatabase, setRole uint32, entries []st
 	if err != nil {
 		return fmt.Errorf("snapshot for pg_db_role_setting sync transaction: %w", err)
 	}
-	ectx.TxnMgr = s.cfg.TxnMgr
 	ectx.Tx = tx
 	ectx.Snap = snap
-	ectx.WAL = s.cfg.WAL
 	if err := executor.SyncDbRoleSettingRow(ectx, setDatabase, setRole, entries); err != nil {
 		return err
 	}
