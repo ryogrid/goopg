@@ -111,6 +111,9 @@ var fdwQualsDiffer = differs(map[string][]string{
 	"another error, or none, on local tables too": {
 		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
 	},
+	"the literal of a reg* type is read when the statement runs, not when it is planned": {
+		`\where f_regoper_ext('!~~*', c1)`,
+	},
 })
 
 func differs(byReason map[string][]string) map[string]string {
