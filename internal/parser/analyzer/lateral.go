@@ -127,7 +127,7 @@ func fromItemRels(rv parser.RangeVar, ctx *scope, left []scopeRel, bar lateralBa
 	if err != nil {
 		return nil, err
 	}
-	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil}}, nil
+	return []scopeRel{{table: applyRangeVarColumnAliases(rv, tbl), alias: rv.Alias, function: rv.TableFunc != nil, qualifiedOnly: rv.OfTarget}}, nil
 }
 
 // checkFunctionItem checks the arguments of a function in FROM, which is always

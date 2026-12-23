@@ -3700,6 +3700,12 @@ func synthesizeSubqueryTable(cat catalog.Catalog, rv parser.RangeVar, outerCtx *
 		// IndirectionStar sources fall through to the generic
 		// analyzeExpr path. M0103-0008 rung 7.
 		if is, ok := tgt.Expr.(*parser.IndirectionStar); ok {
+			if !is.OfFunction() {
+				if fields, ok := rowFields(is.Source, innerCtx, cat); ok {
+					cols = append(cols, fields...)
+					continue
+				}
+			}
 			if fc, ok2 := is.Source.(*parser.FuncCall); ok2 {
 				if comp := compositeFuncColumns(fc.Name.Name); comp != nil {
 					for _, c := range comp {
@@ -4802,3 +4808,52 @@ func isIntervalType(t catalog.Type) bool {
 // (typenameType); the executor registers its regtype resolver. nil skips the
 // check. M0149-0001h1a85.
 var TypeNameExists func(cat catalog.Catalog, schema, name string) bool
+
+// rowFields are the columns that `(e).*` stands for, as ExpandRowReference finds
+// them; false if the type of e is not known here.
+func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column, bool) {
+	anonymous := func(elems []parser.Expr) ([]catalog.Column, bool) {
+		cols := make([]catalog.Column, len(elems))
+		for i, el := range elems {
+			t, err := analyzeExpr(el, ctx)
+			if err != nil {
+				return nil, false
+			}
+			cols[i] = catalog.Column{Name: fmt.Sprintf("f%d", i+1), Type: t}
+		}
+		return cols, true
+	}
+	if star, ok := e.(*parser.StarExpr); ok {
+		return expandInnerStarColumns(star, ctx), true
+	}
+	if row, ok := e.(*parser.RowExpr); ok {
+		return anonymous(row.Elems)
+	}
+	if fc, ok := e.(*parser.FuncCall); ok {
+		return anonymous(fc.Args) // ROW(...), see OfFunction
+	}
+	if f, ok := e.(*parser.FieldSelect); ok {
+		of, known := rowFields(f.Arg, ctx, cat)
+		for _, c := range of {
+			if known && strings.EqualFold(c.Name, f.Field) {
+				return catalog.CompositeColumns(cat, c.Type)
+			}
+		}
+		return nil, false
+	}
+	if c, ok := e.(*parser.ColumnRef); ok {
+		for cur := ctx; cur != nil; cur = cur.parent {
+			if t, found, err := resolveColumnRefTypeAt(c, cur); err != nil {
+				return nil, false
+			} else if found {
+				return catalog.CompositeColumns(cat, t)
+			}
+		}
+		return expandInnerStarColumns(&parser.StarExpr{Schema: c.Table, Table: c.Column}, ctx), true
+	}
+	t, err := analyzeExpr(e, ctx)
+	if err != nil {
+		return nil, false
+	}
+	return catalog.CompositeColumns(cat, t)
+}

@@ -736,6 +736,9 @@ type RangeVar struct {
 	// permutation unsafe (planner/joinorder.go, M0125-0034)
 	GroupedJoinUnaliased bool // synthetic unaliased parenthesized JOIN; R104
 	aliasedJoin          bool `dump:"omitempty"` // see AliasedJoin
+	// OfTarget marks the function of a `(f(...)).*` in the select list, which is
+	// no FROM item of the query: `*` and plain names do not see its columns.
+	OfTarget bool `dump:"omitempty"`
 
 	// TableSample carries a TABLESAMPLE clause written on this FROM item
 	// (M0134-0175). Upstream models this as a separate RangeTableSample node

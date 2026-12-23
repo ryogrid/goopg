@@ -2427,6 +2427,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// (populate_joinrel_with_paths' JOIN_LEFT arm).
 	node = dummyConstantFalseOuterJoinSides(node)
 
+	if x, err := expandStars(s, ctx); err != nil {
+		return nil, err
+	} else {
+		s = x
+	}
+
 	// S6 (0134-0001 P2) min/max rewrite, forward half: port
 	// preprocess_minmax_aggregates (planagg.c:73) so a bare `min(<col>)`
 	// aggregate becomes `Result → InitPlan → Limit → IndexOnlyScan|SeqScan`,
@@ -2612,8 +2618,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	var selectSrfPreSort bool        // true → sort BEFORE PS
 	// Also run SRF detection when agg != nil: an aggregate result row can be
 	// expanded by generate_series/unnest in the same SELECT list. M0097-0035.
-	if ps == nil && !needsWindowStage(s) {
-		srfPS, srfErr := buildSelectSrfProjectSet(s, node, ctx, agg)
+	if ps == nil {
+		srfPS, srfErr := buildSelectSrfProjectSet(s, node, ctx, agg, win)
 		if srfErr != nil {
 			return nil, srfErr
 		}
@@ -2621,7 +2627,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			selectSrfPending = srfPS
 			// PostgreSQL sorts before the expansion unless a set-returning
 			// function is a key itself (make_sort_input_target).
-			selectSrfPreSort = written > 0 && !s.Distinct && !sortsBySet(items, srfPS, ctx, agg, cat)
+			selectSrfPreSort = written > 0 && !s.Distinct && !sortsBySet(items, srfPS, ctx, agg, win, cat)
 		}
 	}
 
@@ -2735,7 +2741,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// Then build post-sort keys on the PS output if needed.
 	distinctDone := false
 	if selectSrfPending != nil {
-		if d := distinctOnBelowSet(items, node, ctx, agg); d != nil && selectSrfPreSort {
+		if d := distinctOnBelowSet(items, node, ctx, agg, win); d != nil && selectSrfPreSort {
 			node, distinctDone = d, true
 		}
 		selectSrfPending.Child = node
@@ -2757,7 +2763,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				if j := names.indexOf(sb.Expr); j >= 0 && j < len(psSchema) {
 					e = &ColumnRef{pos: sb.Expr.Pos(), Index: j, Name: psSchema[j].Name, Type: psSchema[j].Type}
 				} else {
-					in, err := resolveKey(sb.Expr, targetCtx, agg, nil)
+					in, err := resolveKey(sb.Expr, targetCtx, agg, win)
 					if err != nil {
 						return nil, err
 					}
@@ -5361,6 +5367,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	}
 	if rv.TableFunc != nil {
 		node, b, err := planTableFuncRangeVar(rv, cat, sourceIdx, lateralCtx)
+		b.qualifiedOnly = rv.OfTarget
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
@@ -7272,7 +7279,8 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 // (each step advances all SRFs in lockstep; NULL-pads the shorter ones).
 // Non-SRF targets are evaluated once per child row and repeated for each step.
 // Returns nil, nil when no SRF is present in the target list. M0097-0045/0020.
-func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface) (*ProjectSet, error) {
+func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) (*ProjectSet, error) {
+	resolve := func(e parser.Expr) (Expr, error) { return resolveKey(e, ctx, agg, win) }
 	type srfEntry struct {
 		colIdx int
 		pos    int
@@ -7443,11 +7451,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		}
 		var resolved Expr
 		var rerr error
-		if agg != nil {
-			resolved, rerr = resolveExprAfterAggregate(t.Expr, agg)
-		} else {
-			resolved, rerr = resolveExpr(t.Expr, ctx)
-		}
+		resolved, rerr = resolve(t.Expr)
 		if rerr != nil {
 			continue // let the normal target-resolution path report the error
 		}
@@ -7535,7 +7539,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 						innerExpr = ce.Operand
 					}
 					if fc2, ok := innerExpr.(*parser.FuncCall); ok && len(fc2.Args) == 1 {
-						resolved, err2 := resolveExpr(fc2.Args[0], ctx)
+						resolved, err2 := resolve(fc2.Args[0])
 						if err2 == nil {
 							at := exprType(resolved).Name
 							base := at
@@ -7568,23 +7572,11 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			schema[i] = SchemaColumn{Name: name, Type: retType}
 			// otherExprs[i] stays nil — executor fills this from SRF
 		} else {
-			var expr Expr
-			var err error
-			if agg != nil {
-				// When combined with an aggregate, non-SRF targets reference
-				// aggregate output columns — use post-agg resolution. M0097-0035.
-				expr, err = resolveExprAfterAggregate(t.Expr, agg)
-			} else {
-				expr, err = resolveExpr(t.Expr, ctx)
-			}
+			expr, err := resolve(t.Expr)
 			if err != nil {
 				return nil, err
 			}
-			name := alias
-			if name == "" {
-				name = exprOutputName(t.Expr)
-			}
-			ty := exprType(expr)
+			name, ty := targetMeta(expr, t)
 			schema[i] = SchemaColumn{Name: name, Type: ty}
 			otherExprs[i] = expr
 		}
@@ -7595,7 +7587,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	for k, e := range srfs {
 		args := make([]Expr, len(e.args))
 		for j, a := range e.args {
-			r, err := resolveExpr(a, ctx)
+			r, err := resolve(a)
 			if err != nil {
 				return nil, err
 			}
@@ -7636,7 +7628,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// so the executor produces correctly-typed elements (e.g. int4 not text). M0097-0035.
 	unnestCols := make([]UnnestCol, len(unnests))
 	for k, u := range unnests {
-		arrResolved, err := resolveExpr(u.arrExpr, ctx)
+		arrResolved, err := resolve(u.arrExpr)
 		if err != nil {
 			return nil, err
 		}
@@ -7663,17 +7655,17 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// Resolve regexp_matches args against ctx. M0122-0002.
 	regexpMatchesCols := make([]RegexpMatchesCol, len(regexpMatchesEntries))
 	for k, e := range regexpMatchesEntries {
-		strResolved, err := resolveExpr(e.stringExpr, ctx)
+		strResolved, err := resolve(e.stringExpr)
 		if err != nil {
 			return nil, err
 		}
-		patResolved, err := resolveExpr(e.patternExpr, ctx)
+		patResolved, err := resolve(e.patternExpr)
 		if err != nil {
 			return nil, err
 		}
 		var flagsResolved Expr
 		if e.flagsExpr != nil {
-			flagsResolved, err = resolveExpr(e.flagsExpr, ctx)
+			flagsResolved, err = resolve(e.flagsExpr)
 			if err != nil {
 				return nil, err
 			}
@@ -7686,7 +7678,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	for k, u := range userSrfs {
 		resolvedArgs := make([]Expr, len(u.fc.Args))
 		for j, arg := range u.fc.Args {
-			ra, err := resolveExpr(arg, ctx)
+			ra, err := resolve(arg)
 			if err != nil {
 				return nil, err
 			}
@@ -8155,120 +8147,32 @@ func planRowsFrom(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, late
 	if tf.WithOrdinality && len(colAliases) > 0 {
 		colAliases = colAliases[:len(colAliases)-1]
 	}
-	// Plan each function independently. Track how many output columns each produces.
 	var funcNodes []Node
 	var schema Schema
 	var tableCols []catalog.Column
-	colOffset := 0
-	for i, entry := range tf.RowsFuncs {
-		// Build a fake RangeVar for this function entry.
-		entryRV := parser.RangeVar{}
-		entryRV = rv // copy alias/columns
-		entryRV.Columns = nil
-		entryRV.Alias = rv.Alias
-		// Assign a sub-block of column aliases to this function.
-		// We can't know in advance how many columns each function produces
-		// without type-resolution, so plan without aliases first, then rename.
-		fakeRef := &parser.TableFuncRef{}
-		*fakeRef = parser.TableFuncRef{} // zero value
-
-		// Plan the SRF using the user-SRF path.
-		var entryNode Node
-		var entryBinding rangeBinding
-		var err error
-		if cat != nil && cat.Routines() != nil {
-			cands := cat.Routines().LookupByName(parser.ObjectName{Name: entry.Name})
-			for _, r := range cands {
-				if r.ReturnsSet {
-					ctx := &resolveContext{}
-					if lateralCtx != nil {
-						ctx = lateralCtx
-					}
-					resolvedArgs := make([]Expr, len(entry.Args))
-					for j, a := range entry.Args {
-						re, err2 := resolveExpr(a, ctx)
-						if err2 != nil {
-							return nil, rangeBinding{}, err2
-						}
-						resolvedArgs[j] = re
-					}
-					alias := fmt.Sprintf("__rowsfunc_%d", i)
-					var outCols []catalog.Column
-					for k, mode := range r.ArgModes {
-						if mode == "o" || mode == "b" {
-							name := ""
-							if k < len(r.ArgNames) {
-								name = r.ArgNames[k]
-							}
-							if name == "" {
-								name = fmt.Sprintf("column%d", len(outCols)+1)
-							}
-							typ := catalog.Type{Name: "text"}
-							if k < len(r.ArgTypes) {
-								typ = r.ArgTypes[k]
-							}
-							outCols = append(outCols, catalog.Column{Name: name, Type: typ, Ordinal: len(outCols)})
-						}
-					}
-					var entrySchema Schema
-					var entryTableCols []catalog.Column
-					if len(outCols) > 0 {
-						for _, c := range outCols {
-							n := c.Name
-							if colOffset+len(entryTableCols) < len(colAliases) {
-								n = colAliases[colOffset+len(entryTableCols)]
-							}
-							entrySchema = append(entrySchema, SchemaColumn{Name: n, Type: c.Type, SourceTableIdx: sourceIdx})
-							entryTableCols = append(entryTableCols, catalog.Column{Name: n, Type: c.Type, Ordinal: len(tableCols) + len(entryTableCols)})
-						}
-					} else {
-						retType := catalog.Type{Name: "text"}
-						if r.ReturnType.Name != "" {
-							retType = r.ReturnType
-						}
-						n := strings.ToLower(entry.Name)
-						if colOffset+0 < len(colAliases) {
-							n = colAliases[colOffset]
-						}
-						entrySchema = Schema{SchemaColumn{Name: n, Type: retType, SourceTableIdx: sourceIdx}}
-						entryTableCols = []catalog.Column{{Name: n, Type: retType, Ordinal: len(tableCols)}}
-					}
-					entryNode = &UserSrfScan{pos: tf.Pos(), Routine: r, Args: resolvedArgs, schema: entrySchema}
-					entryBinding = rangeBinding{table: &catalog.Table{Name: alias, Columns: entryTableCols}, alias: alias, sourceIdx: sourceIdx}
-					break
-				}
-			}
+	for _, entry := range tf.RowsFuncs {
+		// Each function is one of its own in FROM. The alias of the item names
+		// the column of an only function, as in addRangeTableEntryForFunction.
+		item := rv
+		item.Columns = nil
+		if len(tf.RowsFuncs) > 1 || item.Alias == "" {
+			item.Alias = strings.ToLower(entry.Name)
 		}
-		if entryNode == nil {
-			// Fallback: treat as single-column text SRF.
-			ctx := &resolveContext{}
-			if lateralCtx != nil {
-				ctx = lateralCtx
-			}
-			resolvedArgs := make([]Expr, len(entry.Args))
-			for j, a := range entry.Args {
-				re, err2 := resolveExpr(a, ctx)
-				if err2 != nil {
-					return nil, rangeBinding{}, err2
-				}
-				resolvedArgs[j] = re
-			}
-			colName := strings.ToLower(entry.Name)
-			if colOffset < len(colAliases) {
-				colName = colAliases[colOffset]
-			}
-			entrySchema := Schema{SchemaColumn{Name: colName, Type: catalog.Type{Name: "text"}, SourceTableIdx: sourceIdx}}
-			entryNode = &UserSrfScan{pos: tf.Pos(), Routine: &catalog.Routine{Name: entry.Name, ReturnsSet: true, ReturnType: catalog.Type{Name: "text"}, ArgTypes: nil}, Args: resolvedArgs, schema: entrySchema}
-			entryBinding = rangeBinding{alias: entry.Name, sourceIdx: sourceIdx}
+		call := *tf
+		call.Name, call.Args, call.RowsFuncs, call.WithOrdinality = entry.Name, entry.Args, nil, false
+		item.TableFunc = &call
+		node, b, err := planTableFuncRangeVar(item, cat, sourceIdx, lateralCtx)
+		if err != nil {
+			return nil, rangeBinding{}, err
 		}
-		_ = err
-		_ = entryBinding
-		schema = append(schema, entryNode.Output()...)
-		for _, sc := range entryNode.Output() {
-			tableCols = append(tableCols, catalog.Column{Name: sc.Name, Type: sc.Type, Ordinal: len(tableCols)})
+		for _, c := range b.table.Columns {
+			if c.Ordinal = len(tableCols); c.Ordinal < len(colAliases) {
+				c.Name = colAliases[c.Ordinal]
+			}
+			tableCols = append(tableCols, c)
+			schema = append(schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: sourceIdx})
 		}
-		colOffset += len(entryNode.Output())
-		funcNodes = append(funcNodes, entryNode)
+		funcNodes = append(funcNodes, node)
 	}
 	alias := rv.Alias
 	if alias == "" {
@@ -11294,6 +11198,13 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 	}
 	switch x := e.(type) {
+	case *starItem:
+		out, missing := agg.groupedColumns(x.value, 0)
+		if missing != nil {
+			return nil, &PlanError{Pos: x.Pos(), Code: "42803",
+				Message: fmt.Sprintf("column %q must appear in the GROUP BY clause or be used in an aggregate function", agg.columnName(missing))}
+		}
+		return withPos(out, x.Pos()), nil
 	case *parser.IntegerConst:
 		return &IntegerConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.NumericConst:
@@ -17134,7 +17045,19 @@ func buildInsertColIdx(tbl *catalog.Table, names []string, cat catalog.Catalog) 
 func resolveTargets(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Schema, error) {
 	out := make([]Expr, 0, len(targets))
 	schema := make(Schema, 0, len(targets))
-	for _, t := range targets {
+	for n, t := range targets {
+		if is, ok := t.Expr.(*parser.IndirectionStar); ok && isStarTarget(t) {
+			items, err := fieldTargets(is, n, ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			fields, cols, err := resolveTargets(items, ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			out, schema = append(out, fields...), append(schema, cols...)
+			continue
+		}
 		if star, ok := t.Expr.(*parser.StarExpr); ok {
 			exprList, cols, err := expandStarTarget(star, ctx)
 			if err != nil {
@@ -20254,6 +20177,8 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 			Hint: "Give a value for the column, or set the default again with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT."}
 	}
 	switch x := e.(type) {
+	case *starItem:
+		return withPos(x.value, x.Pos()), nil
 	case *parser.FieldSelect:
 		return resolveFieldSelect(x, ctx)
 	case *parser.IntegerConst:

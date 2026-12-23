@@ -906,7 +906,7 @@ func holdsSet(e Expr, cat catalog.Catalog) bool {
 
 // sortsBySet reports whether ORDER BY has a set-returning function, or
 // something that is only known after the expansion.
-func sortsBySet(s *parser.SelectStmt, set *ProjectSet, ctx *resolveContext, agg *aggregateSurface, cat catalog.Catalog) bool {
+func sortsBySet(s *parser.SelectStmt, set *ProjectSet, ctx *resolveContext, agg *aggregateSurface, win *windowSurface, cat catalog.Catalog) bool {
 	for _, sb := range s.OrderBy {
 		if j := targetNumber(sb.Expr, s.Targets); j >= 0 && j < len(set.OtherExprs) {
 			if set.OtherExprs[j] == nil {
@@ -914,7 +914,7 @@ func sortsBySet(s *parser.SelectStmt, set *ProjectSet, ctx *resolveContext, agg 
 			}
 			continue
 		}
-		if e, err := resolveKey(sb.Expr, ctx, agg, nil); err != nil || holdsSet(e, cat) {
+		if e, err := resolveKey(sb.Expr, ctx, agg, win); err != nil || holdsSet(e, cat) {
 			return true
 		}
 	}
@@ -924,7 +924,7 @@ func sortsBySet(s *parser.SelectStmt, set *ProjectSet, ctx *resolveContext, agg 
 // distinctOnBelowSet puts DISTINCT ON between the Sort n and the set-returning
 // functions, which expand the rows that are left. A key that is no column of n is
 // computed for it. The caller knows that no key returns a set (sortsBySet).
-func distinctOnBelowSet(s *parser.SelectStmt, n Node, ctx *resolveContext, agg *aggregateSurface) Node {
+func distinctOnBelowSet(s *parser.SelectStmt, n Node, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) Node {
 	if len(s.DistinctOn) == 0 {
 		return nil
 	}
@@ -932,7 +932,7 @@ func distinctOnBelowSet(s *parser.SelectStmt, n Node, ctx *resolveContext, agg *
 	targets, schema := columnRefsOf(in), in[:len(in):len(in)]
 	cols := make([]int, len(s.DistinctOn))
 	for i, d := range s.DistinctOn {
-		e, err := resolveKey(d, ctx, agg, nil)
+		e, err := resolveKey(d, ctx, agg, win)
 		if err != nil {
 			return nil
 		}

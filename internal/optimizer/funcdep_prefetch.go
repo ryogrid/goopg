@@ -60,6 +60,10 @@ func prefetchFuncDepPassthroughs(s *parser.SelectStmt, agg *aggregateSurface) {
 			_, _, _ = resolveTargetsAfterAggregate([]parser.ResTarget{t}, agg)
 			continue
 		}
+		if item, ok := t.Expr.(*starItem); ok {
+			_, _ = resolveExprAfterAggregate(item, agg)
+			continue
+		}
 		walkParserColumnRefs(reflect.ValueOf(t.Expr), visit, isGroupKey, 0)
 	}
 	for _, o := range s.OrderBy {

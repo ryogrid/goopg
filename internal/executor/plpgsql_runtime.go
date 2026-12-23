@@ -979,6 +979,8 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 			// row's columns (M0146-0165).
 			if routineOutParamCount(r) > 1 {
 				out = NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)))
+			} else if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(row) > 1 {
+				out = NewStringDatum(rowToCompositeText(ctx, cols, row))
 			}
 			if _, nextErr2 := op.Next(); nextErr2 != EOF {
 				if nextErr2 != nil {
@@ -1203,8 +1205,8 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		// silently dropping every column past the first. M0134-0059.
 		nOut := routineOutParamCount(r)
 		var compositeCols []catalog.Column
-		if compTbl, ok := ctxPlanCatalog(child).LookupTable(parser.ObjectName{Name: strings.ToLower(r.ReturnType.Name)}); ok && len(compTbl.Columns) > 0 {
-			compositeCols = compTbl.Columns
+		if cols, ok := catalog.CompositeColumns(ctxPlanCatalog(child), r.ReturnType); ok && len(cols) > 0 {
+			compositeCols = cols
 		}
 		for {
 			slot, nextErr := op.Next()
@@ -2288,21 +2290,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if len(row) == 1 {
 				frame.returnNextRows = append(frame.returnNextRows, row[0])
 			} else if len(row) > 1 {
-				// Pack multi-column row as PostgreSQL composite text (v1,v2,...).
-				// Use datumForCompositeText for correct integer/bool/etc. formatting.
-				row = regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)
-				var buf strings.Builder
-				buf.WriteByte('(')
-				for i, d := range row {
-					if i > 0 {
-						buf.WriteByte(',')
-					}
-					if !d.IsNull() {
-						buf.WriteString(datumForCompositeText(d))
-					}
-				}
-				buf.WriteByte(')')
-				frame.returnNextRows = append(frame.returnNextRows, NewStringDatum(buf.String()))
+				frame.returnNextRows = append(frame.returnNextRows, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
 			}
 		}
 		op.Close()
