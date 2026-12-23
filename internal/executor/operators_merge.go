@@ -296,7 +296,9 @@ func (o *mergeOp) merge() error {
 			if err != nil {
 				return err
 			}
-			target = m.toTarget(target)
+			if target, err = m.toTarget(ctx, target); err != nil {
+				return err
+			}
 			ptr := storage.ItemPointer{Block: blk, Offset: slot}
 			found := false
 			for i, src := range source {
@@ -355,7 +357,10 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 		if err != nil {
 			return err
 		}
-		joined := mergedRow(m.toTarget(target), from)
+		if target, err = m.toTarget(ctx, target); err != nil {
+			return err
+		}
+		joined := mergedRow(target, from)
 		conds := o.conds.of(o.when, o.plan.Target, m.tbl)
 		mr.latest, mr.gone = nil, false
 		for i, c := range o.plan.Clauses {
@@ -396,7 +401,10 @@ func (o *mergeOp) mergeMatched(m *dmlMember, mr *mergeRow, ptr storage.ItemPoint
 		if target, err = m.detoasted(ctx, row); err != nil {
 			return err
 		}
-		if ok, err := o.holds(m.quals, mergedRow(m.toTarget(target), src)); err != nil {
+		if target, err = m.toTarget(ctx, target); err != nil {
+			return err
+		}
+		if ok, err := o.holds(m.quals, mergedRow(target, src)); err != nil {
 			return err
 		} else if !ok {
 			// They are two rows without a match now.
@@ -543,7 +551,10 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 		return err
 	}
 	// AFTER INSERT triggers, queued to the end of the query (M0146-0076).
-	parentRow := remapRowForPartition(insertTbl.Columns, tbl.Columns, row)
+	parentRow, err := rowOfParent(o.ctx, tbl, insertTbl.Columns, row)
+	if err != nil {
+		return err
+	}
 	if err := queueAfterRowEvent(o.ctx, insertTbl, "insert", nil, row, nil, fkCheckOf(o.ctx, tbl, insertTbl, ptr, nil, parentRow, tbl.ForeignKeys)); err != nil {
 		return err
 	}

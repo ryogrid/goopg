@@ -5280,6 +5280,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if len(rv.Columns) > 0 && len(rv.Columns) > len(tbl.Columns) {
 		return nil, rangeBinding{}, tooManyColumnAliases(rv.Alias, len(tbl.Columns), len(rv.Columns))
 	}
+	if st := planStateOf(cat); st != nil && st.change != nil && st.change.isTarget(&rv, tbl) {
+		tbl = st.change.target.Table
+	}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx, rtid: rtid}
 	baseSchema := tableSchemaWithSource(tbl, sourceIdx)
 	// Apply column alias renaming from FROM tbl AS alias (col1, col2, ...).
@@ -5457,7 +5460,13 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// goopg returns the bare leaf scan — a search leaf, unlike the
 			// tableoid Project the union wrapping adds — and resolves
 			// `tableoid` to the leaf through the binding.
-			if len(leaves) == 1 && columnsInSameOrder(leaves[0].Columns, tbl.Columns) && len(leaves[0].Columns) == len(tbl.Columns) {
+			for i, leaf := range leaves {
+				if t := readThrough(tbl, leaf); t != leaf {
+					leaves = slices.Clone(leaves)
+					leaves[i] = t
+				}
+			}
+			if len(leaves) == 1 && sameColumns(leaves[0].Columns, tbl.Columns) {
 				leaf := leaves[0]
 				alias := rv.Alias
 				if alias == "" {
@@ -5552,8 +5561,10 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if err != nil {
 						return nil, rangeBinding{}, err
 					}
-					if len(leaf.Columns) != len(tbl.Columns) || !columnsInSameOrder(leaf.Columns, tbl.Columns) {
-						leafNode = buildInheritanceRemapProject(rv.Pos(), leafNode, tbl, leaf, sourceIdx)
+					if !sameColumns(leaf.Columns, tbl.Columns) {
+						if leafNode, err = buildInheritanceRemapProject(cat, &rv, leafNode, tbl, leaf, sourceIdx); err != nil {
+							return nil, rangeBinding{}, err
+						}
 					}
 					wrapped := wrapWithTableoid(leafNode, leaf.OID, sourceIdx, rv.Pos())
 					if root == nil {
@@ -5610,6 +5621,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			single := len(members) == 1
 			var root Node
 			for _, m := range members {
+				m = readThrough(tbl, m)
 				// Use the child's own physical schema for the SeqScan so that
 				// physical column indices are correct for the child's row layout.
 				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID; a
@@ -5630,7 +5642,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// type re-validation against the parent (alter-table-4 perm 4).
 					memberScan.schema, memberScan.SkipIfVanished, memberScan.InheritParentOID = tableSchemaWithSource(m, sourceIdx), true, tbl.OID
 				}
-				if single && (m == tbl || len(m.Columns) == len(tbl.Columns) && columnsInSameOrder(m.Columns, tbl.Columns)) {
+				if single && (m == tbl || sameColumns(m.Columns, tbl.Columns)) {
 					// As for a partitioned table above: a search leaf like any table.
 					n, err := tableLeaf(cat, memberScan)
 					if err != nil {
@@ -5657,7 +5669,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// If the child has a different column order than the parent,
 					// wrap the scan in a remap Project that emits columns in parent
 					// schema order (matching the UNION ALL left side).
-					n = buildInheritanceRemapProject(rv.Pos(), n, tbl, m, sourceIdx)
+					if n, err = buildInheritanceRemapProject(cat, &rv, n, tbl, m, sourceIdx); err != nil {
+						return nil, rangeBinding{}, err
+					}
 				}
 				// Wrap with tableoid so each row carries the correct leaf OID.
 				n = wrapWithTableoid(n, m.OID, sourceIdx, rv.Pos())
@@ -6110,14 +6124,14 @@ func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, detach
 	return leaves
 }
 
-// columnsInSameOrder returns true when the column name sequence matches
-// exactly, used to skip the remap Project when layout is identical.
-func columnsInSameOrder(a, b []catalog.Column) bool {
+// sameColumns reports that rows of one are rows of the other: the names are the
+// same in the same order, and virtual columns are computed the same way.
+func sameColumns(a, b []catalog.Column) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].Name != b[i].Name {
+		if a[i].Name != b[i].Name || (isVirtual(&a[i]) || isVirtual(&b[i])) && a[i].GeneratedExpr != b[i].GeneratedExpr {
 			return false
 		}
 	}
@@ -6133,7 +6147,8 @@ func columnsInSameOrder(a, b []catalog.Column) bool {
 // permuted so that `a` always refers to the child's physical `a` column
 // regardless of its ordinal position.  Child-only columns (not in
 // parent) are dropped so the UNION ALL arms have identical width.
-func buildInheritanceRemapProject(pos int, childScan Node, parent, child *catalog.Table, sourceIdx int16) Node {
+func buildInheritanceRemapProject(cat catalog.Catalog, rv *parser.RangeVar, childScan Node, parent, child *catalog.Table, sourceIdx int16) (Node, error) {
+	pos := rv.Pos()
 	// Build a name→childIndex map for fast lookup.
 	childIdxByName := make(map[string]int, len(child.Columns))
 	for i, c := range child.Columns {
@@ -6165,13 +6180,39 @@ func buildInheritanceRemapProject(pos int, childScan Node, parent, child *catalo
 	if len(child.Columns) > len(parent.Columns) {
 		needsRemap = true
 	}
-	if !needsRemap {
+	virtual, err := VirtualColumnsThrough(cat, parent, child.Columns)
+	if err != nil {
+		return nil, err
+	}
+	exprs := map[int]Expr{}
+	if !needsRemap && len(virtual) == 0 {
 		// Column order matches parent — no remap needed; return scan as-is.
 		// Update the scan's schema to match parent-ordered schema (same
 		// content, different SchemaColumn.SourceTableIdx encoding is fine).
-		return childScan
+		return childScan, nil
 	}
-	return &Project{pos: pos, Child: childScan, Targets: targets, schema: outSchema}
+	for _, v := range virtual {
+		e, ok := CloneExprReplacingColumnRefs(v.Expr, func(c *ColumnRef) Expr { return targets[c.Index] })
+		if !ok {
+			return nil, &PlanError{Pos: pos, Code: "0A000", Message: fmt.Sprintf("cannot read generated column %q of the partition or child table %q through its parent", parent.Columns[v.Index].Name, child.Name)}
+		}
+		exprs[v.Index] = e
+	}
+	out := &Project{pos: pos, Child: childScan, Targets: targets, schema: outSchema}
+	if len(exprs) > 0 {
+		out.virtual = &virtualMember{parent: parent, alias: rv.Alias, renamed: len(rv.Columns) > 0}
+		if out.virtual.alias == "" {
+			out.virtual.alias = parent.Name
+		}
+		for i, e := range exprs {
+			targets[i] = e
+			out.virtual.at = append(out.virtual.at, i)
+		}
+		if st := planStateOf(cat); st != nil {
+			st.virtualMembers = true
+		}
+	}
+	return out, nil
 }
 
 // buildVirtualValues materialises a virtual table's current rows as

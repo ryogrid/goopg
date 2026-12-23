@@ -477,7 +477,9 @@ As built (P17-20): the parser gives CREATE TABLE and ADD COLUMN one list of cons
 
 A row that goes through the parent is checked against the foreign keys of the partition where it is stored and of the partitions above it (`partitionForeignKeys`). The error names the parent's constraint if both have the same one.
 
-Known differences: goopg stores virtual generated columns, so a row read through the parent has the value of the child's expression, PostgreSQL's that of the parent's expression; `attinhcount` of a column that a child defines too is 0.
+goopg stores virtual generated columns, with the value of the table that has the row. If a child computes one in another way than the table that the query names, the value is computed again when the row is read: by the projection of the member (`buildInheritanceRemapProject`), by `dmlMember.toTarget` and `rowOfParent` for DML, and for a foreign member by its scan, which gets the parent's expressions (`readThrough`). What the query does not read is not computed (`dropUnusedVirtual`).
+
+Known difference: `attinhcount` of a column that a child defines too is 0.
 
 ## Tasks
 

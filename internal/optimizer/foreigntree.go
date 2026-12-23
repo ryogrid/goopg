@@ -250,6 +250,8 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 			tree.List = append(tree.List, m)
 			continue
 		}
+		leaf = readThrough(root, leaf)
+		m.Table = leaf
 		t, err := newForeignTarget(cat, leaf, true, op)
 		if err != nil {
 			return nil, nil, err

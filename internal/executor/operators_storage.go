@@ -3104,7 +3104,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 			if err := checkRowConstraintsForWrite(o.ctx, partTable, partTable.Columns, partRow); err != nil {
 				return nil, err
 			}
-			row = remapRowForPartition(partTable.Columns, cols, partRow)
+			if row, err = rowOfParent(o.ctx, o.plan.Table, partTable.Columns, partRow); err != nil {
+				return nil, err
+			}
 			if o.plan.ViewCheckQual != nil {
 				if err := checkViewCheckOption(o.ctx, o.plan.ViewCheckQual, o.plan.ViewCheckName, row); err != nil {
 					return nil, err

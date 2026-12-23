@@ -20396,6 +20396,9 @@ func castErrPos(x *optimizer.CastExpr) int {
 }
 
 func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	if x.Column != nil {
+		return assignTo(ctx, x.Column, v)
+	}
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {
 		return Datum{}, err

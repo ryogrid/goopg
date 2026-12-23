@@ -612,7 +612,11 @@ func schemaHasColumn(s Schema, name string) bool {
 // annotateForeignLeaves tells the foreign scans of a FROM list what the query
 // reads. A subquery planned on its own has done so for its scans already.
 func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext, cat catalog.Catalog) {
-	if st := planStateOf(cat); st == nil || !st.foreignLeaves {
+	st := planStateOf(cat)
+	if st != nil && st.virtualMembers {
+		dropUnusedVirtual(from, func() *foreignNeed { return statementNeed(s, ctx) })
+	}
+	if st == nil || !st.foreignLeaves {
 		return
 	}
 	leaves := unannotatedForeign(from)

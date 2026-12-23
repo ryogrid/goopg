@@ -353,7 +353,11 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			o.arbiterTree = leafTree
 			// Track the leaf when its column order differs from the parent.
 			// insertOp uses remapRowForPartition; we must do the same.
-			if !partitionColOrderMatches(parentCols, leaf.Columns) {
+			virtual, err := virtualThrough(o.ctx, o.plan.Table, leaf.Columns)
+			if err != nil {
+				return nil, err
+			}
+			if len(virtual) > 0 || !partitionColOrderMatches(parentCols, leaf.Columns) {
 				partLeaf = leaf
 			}
 		}
@@ -390,7 +394,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			return nil, err
 		}
 		if partLeaf != nil {
-			inserted = remapRowForPartition(partLeaf.Columns, parentCols, insertedForLeaf)
+			if inserted, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, insertedForLeaf); err != nil {
+				return nil, err
+			}
 		}
 
 		// probeArbiterWaiting calls encodeArbiterKey with o.plan.Table (parent)
@@ -509,7 +515,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			// UpdateSet expressions are planned against the parent schema).
 			evalConflictRow := conflictRow
 			if partLeaf != nil {
-				evalConflictRow = remapRowForPartition(partLeaf.Columns, parentCols, conflictRow)
+				if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+					return nil, err
+				}
 			}
 			// rowChanged: another transaction updated or deleted the conflicting
 			// row after it was read.
@@ -599,7 +607,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 							conflicted = true
 							evalConflictRow = conflictRow
 							if partLeaf != nil {
-								evalConflictRow = remapRowForPartition(partLeaf.Columns, parentCols, conflictRow)
+								if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+									return nil, err
+								}
 							}
 							continue
 						}
@@ -615,7 +625,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					// Update evalConflictRow for the re-probed conflict row.
 					evalConflictRow = conflictRow
 					if partLeaf != nil {
-						evalConflictRow = remapRowForPartition(partLeaf.Columns, parentCols, conflictRow)
+						if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+							return nil, err
+						}
 					}
 					continue
 				}
@@ -663,7 +675,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					return nil, err
 				}
 				if partLeaf != nil {
-					updated = remapRowForPartition(partLeaf.Columns, parentCols, updatedForLeaf)
+					if updated, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, updatedForLeaf); err != nil {
+						return nil, err
+					}
 				}
 				if err := checkPartitionConstraint(o.ctx, writeTbl, cols, updatedForLeaf, nil); err != nil {
 					// ExecCrossPartitionUpdate

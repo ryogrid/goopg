@@ -785,6 +785,9 @@ type CastExpr struct {
 	// coercion, index-key alignment). EXPLAIN shows only explicit casts
 	// (ruleutils' COERCE_EXPLICIT_CAST) — M0146-0005cw.
 	Explicit bool
+	// Column is set on the coercion of an assigned value to the length or
+	// precision of this column's type: one that is too long is an error.
+	Column *catalog.Column
 }
 
 func (e *CastExpr) Pos() int { return e.pos }
@@ -2351,6 +2354,9 @@ type Project struct {
 	// place is set on the projection of a select list until evalPlace has put
 	// it where PostgreSQL evaluates it.
 	place *evalPlace
+	// virtual is set on the projection of a child table until dropUnusedVirtual
+	// has seen it.
+	virtual *virtualMember
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
