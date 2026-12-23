@@ -1,7 +1,6 @@
 package postmaster
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1889,7 +1888,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		ps.TimeZone,
 		ps.DateStyle,
 		ps.TimezoneAbbreviations,
-		cmp.Or(ps.IntervalStyle, "postgres"),
+		ps.IntervalStyle,
 		bit(disableSeqScan),
 		bit(disableIndexScan),
 		bit(disableBitmapScan),
