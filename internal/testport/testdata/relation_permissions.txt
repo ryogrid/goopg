@@ -1,0 +1,1254 @@
+pg_catalog.pg_aggregate plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_aggregate read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_aggregate write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_aggregate dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_aggregate sup|.......... ..............
+pg_catalog.pg_aios plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_aios read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_aios write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_aios dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_aios sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_am plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_am read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_am write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_am dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_am sup|.......... ..............
+pg_catalog.pg_amop plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amop read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amop write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amop dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amop sup|.......... ..............
+pg_catalog.pg_amproc plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amproc read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amproc write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amproc dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_amproc sup|.......... ..............
+pg_catalog.pg_attrdef plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_attrdef read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_attrdef write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_attrdef dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_attrdef sup|.......... ..............
+pg_catalog.pg_attribute plain|..nnnnnnnnNnnnn..nn.nnnxn
+pg_catalog.pg_attribute read|..nnnnnnnnNnnnn..nn.nnnxn
+pg_catalog.pg_attribute write|..nnnnnnnnNnnnn..nn.nnnxn
+pg_catalog.pg_attribute dbo|..nnnnnnnnNnnnn..nn.nnnxn
+pg_catalog.pg_attribute sup|.......... ............x.
+pg_catalog.pg_auth_members plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_auth_members read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_auth_members write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_auth_members dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_auth_members sup|.......... ..............
+pg_catalog.pg_authid plain|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_authid read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_authid write|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_authid dbo|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_authid sup|.......... ..............
+pg_catalog.pg_available_extension_versions plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_available_extension_versions read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_available_extension_versions write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_available_extension_versions dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_available_extension_versions sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_available_extensions plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_available_extensions read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_available_extensions write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_available_extensions dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_available_extensions sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_backend_memory_contexts plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_backend_memory_contexts read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_backend_memory_contexts write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_backend_memory_contexts dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_backend_memory_contexts sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_cast plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_cast read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_cast write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_cast dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_cast sup|.......... ..............
+pg_catalog.pg_class plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_class read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_class write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_class dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_class sup|.......... ..............
+pg_catalog.pg_collation plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_collation read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_collation write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_collation dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_collation sup|.......... ..............
+pg_catalog.pg_config plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_config read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_config write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_config dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_config sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_constraint plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_constraint read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_constraint write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_constraint dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_constraint sup|.......... ..............
+pg_catalog.pg_conversion plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_conversion read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_conversion write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_conversion dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_conversion sup|.......... ..............
+pg_catalog.pg_cursors plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_cursors read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_cursors write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_cursors dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_cursors sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_database plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_database read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_database write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_database dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_database sup|.......... ..............
+pg_catalog.pg_db_role_setting plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_db_role_setting read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_db_role_setting write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_db_role_setting dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_db_role_setting sup|.......... ..............
+pg_catalog.pg_default_acl plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_default_acl read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_default_acl write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_default_acl dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_default_acl sup|.......... ..............
+pg_catalog.pg_depend plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_depend read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_depend write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_depend dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_depend sup|.......... ..............
+pg_catalog.pg_description plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_description read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_description write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_description dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_description sup|.......... ..............
+pg_catalog.pg_enum plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_enum read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_enum write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_enum dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_enum sup|.......... ..............
+pg_catalog.pg_event_trigger plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_event_trigger read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_event_trigger write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_event_trigger dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_event_trigger sup|.......... ..............
+pg_catalog.pg_extension plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_extension read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_extension write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_extension dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_extension sup|.......... ..............
+pg_catalog.pg_file_settings plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_file_settings read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_file_settings write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_file_settings dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_file_settings sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_foreign_data_wrapper plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_data_wrapper read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_data_wrapper write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_data_wrapper dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_data_wrapper sup|.......... ..............
+pg_catalog.pg_foreign_server plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_server read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_server write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_server dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_server sup|.......... ..............
+pg_catalog.pg_foreign_table plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_table read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_table write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_table dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_foreign_table sup|.......... ..............
+pg_catalog.pg_group plain|..nnxnnnnnxnnnnx.nn.nnnnn
+pg_catalog.pg_group read|..nnxnnnnnxnnnnx.nn.nnnnn
+pg_catalog.pg_group write|....x.....x...xx.........
+pg_catalog.pg_group dbo|..nnxnnnnnxnnnnx.nn.nnnnn
+pg_catalog.pg_group sup|....x..... ...xx.........
+pg_catalog.pg_hba_file_rules plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_hba_file_rules read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_hba_file_rules write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_hba_file_rules dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_hba_file_rules sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_ident_file_mappings plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_ident_file_mappings read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_ident_file_mappings write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_ident_file_mappings dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_ident_file_mappings sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_index plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_index read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_index write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_index dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_index sup|.......... ..............
+pg_catalog.pg_indexes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_indexes read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_indexes write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_indexes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_indexes sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_inherits plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_inherits read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_inherits write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_inherits dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_inherits sup|.......... ..............
+pg_catalog.pg_init_privs plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_init_privs read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_init_privs write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_init_privs dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_init_privs sup|.......... ..............
+pg_catalog.pg_language plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_language read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_language write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_language dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_language sup|.......... ..............
+pg_catalog.pg_largeobject plain|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_largeobject read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_largeobject write|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_largeobject dbo|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_largeobject sup|.......... ..............
+pg_catalog.pg_largeobject_metadata plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_largeobject_metadata read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_largeobject_metadata write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_largeobject_metadata dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_largeobject_metadata sup|.......... ..............
+pg_catalog.pg_locks plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_locks read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_locks write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_locks dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_locks sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_matviews plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_matviews read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_matviews write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_matviews dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_matviews sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_namespace plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_namespace read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_namespace write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_namespace dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_namespace sup|.......... ..............
+pg_catalog.pg_opclass plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opclass read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opclass write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opclass dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opclass sup|.......... ..............
+pg_catalog.pg_operator plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_operator read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_operator write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_operator dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_operator sup|.......... ..............
+pg_catalog.pg_opfamily plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opfamily read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opfamily write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opfamily dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_opfamily sup|.......... ..............
+pg_catalog.pg_parameter_acl plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_parameter_acl read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_parameter_acl write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_parameter_acl dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_parameter_acl sup|.......... ..............
+pg_catalog.pg_partitioned_table plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_partitioned_table read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_partitioned_table write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_partitioned_table dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_partitioned_table sup|.......... ..............
+pg_catalog.pg_policies plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_policies read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_policies write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_policies dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_policies sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_policy plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_policy read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_policy write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_policy dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_policy sup|.......... ..............
+pg_catalog.pg_prepared_statements plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_prepared_statements read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_prepared_statements write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_prepared_statements dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_prepared_statements sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_prepared_xacts plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_prepared_xacts read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_prepared_xacts write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_prepared_xacts dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_prepared_xacts sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_proc plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_proc read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_proc write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_proc dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_proc sup|.......... ..............
+pg_catalog.pg_publication plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication sup|.......... ..............
+pg_catalog.pg_publication_namespace plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_namespace read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_namespace write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_namespace dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_namespace sup|.......... ..............
+pg_catalog.pg_publication_rel plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_rel read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_rel write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_rel dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_publication_rel sup|.......... ..............
+pg_catalog.pg_publication_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_publication_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_publication_tables write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_publication_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_publication_tables sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_range plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_range read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_range write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_range dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_range sup|.......... ..............
+pg_catalog.pg_replication_origin plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_replication_origin read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_replication_origin write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_replication_origin dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_replication_origin sup|.......... ..............
+pg_catalog.pg_replication_origin_status plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_replication_origin_status read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_replication_origin_status write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_replication_origin_status dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_replication_origin_status sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_replication_slots plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_replication_slots read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_replication_slots write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_replication_slots dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_replication_slots sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_rewrite plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_rewrite read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_rewrite write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_rewrite dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_rewrite sup|.......... ..............
+pg_catalog.pg_roles plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_roles read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_roles write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_roles dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_roles sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_rules plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_rules read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_rules write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_rules dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_rules sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_seclabel plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_seclabel read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_seclabel write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_seclabel dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_seclabel sup|.......... ..............
+pg_catalog.pg_seclabels plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_seclabels read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_seclabels write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_seclabels dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_seclabels sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_sequence plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_sequence read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_sequence write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_sequence dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_sequence sup|.......... ..............
+pg_catalog.pg_sequences plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_sequences read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_sequences write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_sequences dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_sequences sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_settings plain|....xx..xxxxxxnx....xxxxx
+pg_catalog.pg_settings read|....xx..xxxxxxnx....xxxxx
+pg_catalog.pg_settings write|....xx..xxxxxxxx....xxxxx
+pg_catalog.pg_settings dbo|....xx..xxxxxxnx....xxxxx
+pg_catalog.pg_settings sup|....xx..xx xxxxx....xxxxx
+pg_catalog.pg_shadow plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_shadow read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_shadow write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_shadow dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_shadow sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_shdepend plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdepend read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdepend write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdepend dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdepend sup|.......... ..............
+pg_catalog.pg_shdescription plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdescription read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdescription write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdescription dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shdescription sup|.......... ..............
+pg_catalog.pg_shmem_allocations plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_shmem_allocations read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_shmem_allocations write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_shmem_allocations dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_shmem_allocations sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_shmem_allocations_numa plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_shmem_allocations_numa read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_shmem_allocations_numa write|nnnnxxxxxxxxxxxn...nxxxxx
+pg_catalog.pg_shmem_allocations_numa dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+pg_catalog.pg_shmem_allocations_numa sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_shseclabel plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shseclabel read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shseclabel write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shseclabel dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_shseclabel sup|.......... ..............
+pg_catalog.pg_stat_activity plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_activity read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_activity write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_activity dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_activity sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_all_indexes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_all_indexes read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_all_indexes write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_all_indexes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_all_indexes sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_all_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_all_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_all_tables write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_all_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_all_tables sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_archiver plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_archiver read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_archiver write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_archiver dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_archiver sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_bgwriter plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_bgwriter read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_bgwriter write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_bgwriter dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_bgwriter sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_checkpointer plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_checkpointer read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_checkpointer write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_checkpointer dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_checkpointer sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_database plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_database read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_database write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_database dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_database sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_database_conflicts plain|..nnxnnnnnxnnnnx.nn.nnnnn
+pg_catalog.pg_stat_database_conflicts read|..nnxnnnnnxnnnnx.nn.nnnnn
+pg_catalog.pg_stat_database_conflicts write|....x.....x...xx.........
+pg_catalog.pg_stat_database_conflicts dbo|..nnxnnnnnxnnnnx.nn.nnnnn
+pg_catalog.pg_stat_database_conflicts sup|....x..... ...xx.........
+pg_catalog.pg_stat_gssapi plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_gssapi read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_gssapi write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_gssapi dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_gssapi sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_io plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_io read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_io write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_io dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_io sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_progress_analyze plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_analyze read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_analyze write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_progress_analyze dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_analyze sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_progress_basebackup plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_basebackup read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_basebackup write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_progress_basebackup dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_basebackup sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_progress_cluster plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_cluster read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_cluster write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_progress_cluster dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_cluster sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_progress_copy plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_copy read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_copy write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_progress_copy dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_copy sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_progress_create_index plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_create_index read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_create_index write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_progress_create_index dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_create_index sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_progress_vacuum plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_vacuum read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_vacuum write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_progress_vacuum dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_progress_vacuum sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_recovery_prefetch plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_recovery_prefetch read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_recovery_prefetch write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_recovery_prefetch dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_recovery_prefetch sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_replication plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_replication read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_replication write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_replication dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_replication sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_replication_slots plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_replication_slots read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_replication_slots write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_replication_slots dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_replication_slots sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_slru plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_slru read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_slru write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_slru dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_slru sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_ssl plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_ssl read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_ssl write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_ssl dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_ssl sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_subscription plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_subscription read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_subscription write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_subscription dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_subscription sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_subscription_stats plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_subscription_stats read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_subscription_stats write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_subscription_stats dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_subscription_stats sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_sys_indexes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_sys_indexes read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_sys_indexes write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_sys_indexes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_sys_indexes sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_sys_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_sys_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_sys_tables write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_sys_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_sys_tables sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_user_functions plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_functions read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_functions write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_user_functions dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_functions sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_user_indexes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_indexes read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_indexes write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_user_indexes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_indexes sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_user_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_tables write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_user_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_user_tables sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_wal plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_wal read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_wal write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_wal dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_wal sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_wal_receiver plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_wal_receiver read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_wal_receiver write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_wal_receiver dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_wal_receiver sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_xact_all_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_all_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_all_tables write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_xact_all_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_all_tables sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_xact_sys_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_sys_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_sys_tables write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_xact_sys_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_sys_tables sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_xact_user_functions plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_user_functions read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_user_functions write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_xact_user_functions dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_user_functions sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stat_xact_user_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_user_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_user_tables write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stat_xact_user_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stat_xact_user_tables sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_all_indexes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_indexes read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_indexes write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_all_indexes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_indexes sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_all_sequences plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_sequences read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_sequences write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_all_sequences dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_sequences sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_all_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_tables write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_all_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_all_tables sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_sys_indexes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_indexes read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_indexes write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_sys_indexes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_indexes sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_sys_sequences plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_sequences read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_sequences write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_sys_sequences dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_sequences sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_sys_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_tables write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_sys_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_sys_tables sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_user_indexes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_indexes read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_indexes write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_user_indexes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_indexes sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_user_sequences plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_sequences read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_sequences write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_user_sequences dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_sequences sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_statio_user_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_tables write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_statio_user_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_statio_user_tables sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_statistic plain|nnnnnnnnnnNnnnnnnnnnnnnxn
+pg_catalog.pg_statistic read|..nnnnnnnnNnnnn..nn.nnnxn
+pg_catalog.pg_statistic write|nnnnnnnnnnNnnnnnnnnnnnnxn
+pg_catalog.pg_statistic dbo|nnnnnnnnnnNnnnnnnnnnnnnxn
+pg_catalog.pg_statistic sup|.......... ............x.
+pg_catalog.pg_statistic_ext plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_statistic_ext read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_statistic_ext write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_statistic_ext dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_statistic_ext sup|.......... ..............
+pg_catalog.pg_statistic_ext_data plain|nnnnnnnnnnNnnnnnnnnnnnnxn
+pg_catalog.pg_statistic_ext_data read|..nnnnnnnnNnnnn..nn.nnnxn
+pg_catalog.pg_statistic_ext_data write|nnnnnnnnnnNnnnnnnnnnnnnxn
+pg_catalog.pg_statistic_ext_data dbo|nnnnnnnnnnNnnnnnnnnnnnnxn
+pg_catalog.pg_statistic_ext_data sup|.......... ............x.
+pg_catalog.pg_stats plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stats dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stats_ext plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats_ext read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats_ext write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stats_ext dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats_ext sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_stats_ext_exprs plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats_ext_exprs read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats_ext_exprs write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_stats_ext_exprs dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_stats_ext_exprs sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_subscription plain|n.nnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_subscription read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_subscription write|n.nnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_subscription dbo|n.nnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_subscription sup|.......... ..............
+pg_catalog.pg_subscription_rel plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_subscription_rel read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_subscription_rel write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_subscription_rel dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_subscription_rel sup|.......... ..............
+pg_catalog.pg_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_tables write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_tables sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_tablespace plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_tablespace read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_tablespace write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_tablespace dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_tablespace sup|.......... ..............
+pg_catalog.pg_timezone_abbrevs plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_timezone_abbrevs read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_timezone_abbrevs write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_timezone_abbrevs dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_timezone_abbrevs sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_timezone_names plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_timezone_names read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_timezone_names write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_timezone_names dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_timezone_names sup|....xxxxxx xxxxx....xxxxx
+pg_catalog.pg_transform plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_transform read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_transform write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_transform dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_transform sup|.......... ..............
+pg_catalog.pg_trigger plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_trigger read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_trigger write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_trigger dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_trigger sup|.......... ..............
+pg_catalog.pg_ts_config plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config sup|.......... ..............
+pg_catalog.pg_ts_config_map plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config_map read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config_map write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config_map dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_config_map sup|.......... ..............
+pg_catalog.pg_ts_dict plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_dict read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_dict write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_dict dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_dict sup|.......... ..............
+pg_catalog.pg_ts_parser plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_parser read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_parser write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_parser dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_parser sup|.......... ..............
+pg_catalog.pg_ts_template plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_template read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_template write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_template dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_ts_template sup|.......... ..............
+pg_catalog.pg_type plain|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_type read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_type write|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_type dbo|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_type sup|.......... ..............
+pg_catalog.pg_user plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_user read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_user write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_user dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_user sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_user_mapping plain|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_user_mapping read|..nnnnnnnnNnnnn..nn.nnnnn
+pg_catalog.pg_user_mapping write|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_user_mapping dbo|nnnnnnnnnnNnnnnnnnnnnnnnn
+pg_catalog.pg_user_mapping sup|.......... ..............
+pg_catalog.pg_user_mappings plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_user_mappings read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_user_mappings write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_user_mappings dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_user_mappings sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_views plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_views read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_views write|..xxxxxxxxxxxxxx....xxxxx
+pg_catalog.pg_views dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_views sup|..xxxxxxxx xxxxx....xxxxx
+pg_catalog.pg_wait_events plain|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_wait_events read|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_wait_events write|....xxxxxxxxxxxx....xxxxx
+pg_catalog.pg_wait_events dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+pg_catalog.pg_wait_events sup|....xxxxxx xxxxx....xxxxx
+information_schema._pg_foreign_data_wrappers plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_data_wrappers read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema._pg_foreign_data_wrappers write|nnnnxxxxxxxxxxxn...nxxxxx
+information_schema._pg_foreign_data_wrappers dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_data_wrappers sup|....xxxxxx xxxxx....xxxxx
+information_schema._pg_foreign_servers plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_servers read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema._pg_foreign_servers write|nnnnxxxxxxxxxxxn...nxxxxx
+information_schema._pg_foreign_servers dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_servers sup|....xxxxxx xxxxx....xxxxx
+information_schema._pg_foreign_table_columns plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_table_columns read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema._pg_foreign_table_columns write|nnnnxxxxxxxxxxxn...nxxxxx
+information_schema._pg_foreign_table_columns dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_table_columns sup|....xxxxxx xxxxx....xxxxx
+information_schema._pg_foreign_tables plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema._pg_foreign_tables write|nnnnxxxxxxxxxxxn...nxxxxx
+information_schema._pg_foreign_tables dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_foreign_tables sup|....xxxxxx xxxxx....xxxxx
+information_schema._pg_user_mappings plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_user_mappings read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema._pg_user_mappings write|nnnnxxxxxxxxxxxn...nxxxxx
+information_schema._pg_user_mappings dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema._pg_user_mappings sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.administrable_role_authorizations plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.administrable_role_authorizations read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.administrable_role_authorizations write|....xxxxxxxxxxxx....xxxxx
+information_schema.administrable_role_authorizations dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.administrable_role_authorizations sup|....xxxxxx xxxxx....xxxxx
+information_schema.applicable_roles plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.applicable_roles read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.applicable_roles write|....xxxxxxxxxxxx....xxxxx
+information_schema.applicable_roles dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.applicable_roles sup|....xxxxxx xxxxx....xxxxx
+information_schema.attributes plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.attributes read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.attributes write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.attributes dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.attributes sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.character_sets plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.character_sets read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.character_sets write|....xxxxxxxxxxxx....xxxxx
+information_schema.character_sets dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.character_sets sup|....xxxxxx xxxxx....xxxxx
+information_schema.check_constraint_routine_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.check_constraint_routine_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.check_constraint_routine_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.check_constraint_routine_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.check_constraint_routine_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.check_constraints plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.check_constraints read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.check_constraints write|....xxxxxxxxxxxx....xxxxx
+information_schema.check_constraints dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.check_constraints sup|....xxxxxx xxxxx....xxxxx
+information_schema.collation_character_set_applicability plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.collation_character_set_applicability read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.collation_character_set_applicability write|....xxxxxxxxxxxx....xxxxx
+information_schema.collation_character_set_applicability dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.collation_character_set_applicability sup|....xxxxxx xxxxx....xxxxx
+information_schema.collations plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.collations read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.collations write|....xxxxxxxxxxxx....xxxxx
+information_schema.collations dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.collations sup|....xxxxxx xxxxx....xxxxx
+information_schema.column_column_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_column_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_column_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.column_column_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_column_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.column_domain_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_domain_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_domain_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.column_domain_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_domain_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.column_options plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_options read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_options write|....xxxxxxxxxxxx....xxxxx
+information_schema.column_options dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_options sup|....xxxxxx xxxxx....xxxxx
+information_schema.column_privileges plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_privileges read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_privileges write|....xxxxxxxxxxxx....xxxxx
+information_schema.column_privileges dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_privileges sup|....xxxxxx xxxxx....xxxxx
+information_schema.column_udt_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_udt_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_udt_usage write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.column_udt_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.column_udt_usage sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.columns plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.columns read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.columns write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.columns dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.columns sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.constraint_column_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.constraint_column_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.constraint_column_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.constraint_column_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.constraint_column_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.constraint_table_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.constraint_table_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.constraint_table_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.constraint_table_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.constraint_table_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.data_type_privileges plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.data_type_privileges read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.data_type_privileges write|....xxxxxxxxxxxx....xxxxx
+information_schema.data_type_privileges dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.data_type_privileges sup|....xxxxxx xxxxx....xxxxx
+information_schema.domain_constraints plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domain_constraints read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domain_constraints write|....xxxxxxxxxxxx....xxxxx
+information_schema.domain_constraints dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domain_constraints sup|....xxxxxx xxxxx....xxxxx
+information_schema.domain_udt_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domain_udt_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domain_udt_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.domain_udt_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domain_udt_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.domains plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domains read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domains write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.domains dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.domains sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.element_types plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.element_types read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.element_types write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.element_types dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.element_types sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.enabled_roles plain|..nnxxxxnnxxnxnx.nn.nnnnn
+information_schema.enabled_roles read|..nnxxxxnnxxnxnx.nn.nnnnn
+information_schema.enabled_roles write|....xxxx..xx.xxx.........
+information_schema.enabled_roles dbo|..nnxxxxnnxxnxnx.nn.nnnnn
+information_schema.enabled_roles sup|....xxxx.. x.xxx.........
+information_schema.foreign_data_wrapper_options plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_data_wrapper_options read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_data_wrapper_options write|....xxxxxxxxxxxx....xxxxx
+information_schema.foreign_data_wrapper_options dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_data_wrapper_options sup|....xxxxxx xxxxx....xxxxx
+information_schema.foreign_data_wrappers plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_data_wrappers read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_data_wrappers write|....xxxxxxxxxxxx....xxxxx
+information_schema.foreign_data_wrappers dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_data_wrappers sup|....xxxxxx xxxxx....xxxxx
+information_schema.foreign_server_options plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_server_options read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_server_options write|....xxxxxxxxxxxx....xxxxx
+information_schema.foreign_server_options dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_server_options sup|....xxxxxx xxxxx....xxxxx
+information_schema.foreign_servers plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_servers read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_servers write|....xxxxxxxxxxxx....xxxxx
+information_schema.foreign_servers dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_servers sup|....xxxxxx xxxxx....xxxxx
+information_schema.foreign_table_options plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_table_options read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_table_options write|....xxxxxxxxxxxx....xxxxx
+information_schema.foreign_table_options dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_table_options sup|....xxxxxx xxxxx....xxxxx
+information_schema.foreign_tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_tables write|....xxxxxxxxxxxx....xxxxx
+information_schema.foreign_tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.foreign_tables sup|....xxxxxx xxxxx....xxxxx
+information_schema.information_schema_catalog_name plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.information_schema_catalog_name read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.information_schema_catalog_name write|....xxxxxxxxxxxx....xxxxx
+information_schema.information_schema_catalog_name dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.information_schema_catalog_name sup|....xxxxxx xxxxx....xxxxx
+information_schema.key_column_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.key_column_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.key_column_usage write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.key_column_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.key_column_usage sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.parameters plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.parameters read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.parameters write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.parameters dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.parameters sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.referential_constraints plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.referential_constraints read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.referential_constraints write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.referential_constraints dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.referential_constraints sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.role_column_grants plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_column_grants read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_column_grants write|....xxxxxxxxxxxx....xxxxx
+information_schema.role_column_grants dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_column_grants sup|....xxxxxx xxxxx....xxxxx
+information_schema.role_routine_grants plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_routine_grants read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_routine_grants write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.role_routine_grants dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_routine_grants sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.role_table_grants plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_table_grants read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_table_grants write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.role_table_grants dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_table_grants sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.role_udt_grants plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_udt_grants read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_udt_grants write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.role_udt_grants dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_udt_grants sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.role_usage_grants plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_usage_grants read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_usage_grants write|....xxxxxxxxxxxx....xxxxx
+information_schema.role_usage_grants dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.role_usage_grants sup|....xxxxxx xxxxx....xxxxx
+information_schema.routine_column_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_column_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_column_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.routine_column_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_column_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.routine_privileges plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_privileges read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_privileges write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.routine_privileges dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_privileges sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.routine_routine_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_routine_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_routine_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.routine_routine_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_routine_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.routine_sequence_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_sequence_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_sequence_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.routine_sequence_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_sequence_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.routine_table_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_table_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_table_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.routine_table_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routine_table_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.routines plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routines read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routines write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.routines dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.routines sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.schemata plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.schemata read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.schemata write|....xxxxxxxxxxxx....xxxxx
+information_schema.schemata dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.schemata sup|....xxxxxx xxxxx....xxxxx
+information_schema.sequences plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.sequences read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.sequences write|....xxxxxxxxxxxx....xxxxx
+information_schema.sequences dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.sequences sup|....xxxxxx xxxxx....xxxxx
+information_schema.sql_features plain|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_features read|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_features write|..........n..............
+information_schema.sql_features dbo|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_features sup|.......... ..............
+information_schema.sql_implementation_info plain|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_implementation_info read|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_implementation_info write|..........n..............
+information_schema.sql_implementation_info dbo|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_implementation_info sup|.......... ..............
+information_schema.sql_parts plain|nnnnnnnnnnnnnnnnnnnnnnnnn
+information_schema.sql_parts read|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_parts write|nnnnn.n...n....n...n.....
+information_schema.sql_parts dbo|nnnnnnnnnnnnnnnnnnnnnnnnn
+information_schema.sql_parts sup|.......... ..............
+information_schema.sql_sizing plain|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_sizing read|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_sizing write|..........n..............
+information_schema.sql_sizing dbo|..nnnnnnnnnnnnn..nn.nnnnn
+information_schema.sql_sizing sup|.......... ..............
+information_schema.table_constraints plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.table_constraints read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.table_constraints write|....xxxxxxxxxxxx....xxxxx
+information_schema.table_constraints dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.table_constraints sup|....xxxxxx xxxxx....xxxxx
+information_schema.table_privileges plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.table_privileges read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.table_privileges write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.table_privileges dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.table_privileges sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.tables plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.tables read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.tables write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.tables dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.tables sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.transforms plain|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema.transforms read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.transforms write|nnnnxxxxxxxxxxxn...nxxxxx
+information_schema.transforms dbo|nnnnxxxxxxxxxxnnnnnnxxxxx
+information_schema.transforms sup|....xxxxxx xxxxx....xxxxx
+information_schema.triggered_update_columns plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.triggered_update_columns read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.triggered_update_columns write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.triggered_update_columns dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.triggered_update_columns sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.triggers plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.triggers read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.triggers write|....xxxxxxxxxxxx....xxxxx
+information_schema.triggers dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.triggers sup|....xxxxxx xxxxx....xxxxx
+information_schema.udt_privileges plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.udt_privileges read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.udt_privileges write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.udt_privileges dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.udt_privileges sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.usage_privileges plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.usage_privileges read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.usage_privileges write|....xxxxxxxxxxxx....xxxxx
+information_schema.usage_privileges dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.usage_privileges sup|....xxxxxx xxxxx....xxxxx
+information_schema.user_defined_types plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_defined_types read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_defined_types write|....xxxxxxxxxxxx....xxxxx
+information_schema.user_defined_types dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_defined_types sup|....xxxxxx xxxxx....xxxxx
+information_schema.user_mapping_options plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_mapping_options read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_mapping_options write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.user_mapping_options dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_mapping_options sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.user_mappings plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_mappings read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_mappings write|..xxxxxxxxxxxxxx....xxxxx
+information_schema.user_mappings dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.user_mappings sup|..xxxxxxxx xxxxx....xxxxx
+information_schema.view_column_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_column_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_column_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.view_column_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_column_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.view_routine_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_routine_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_routine_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.view_routine_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_routine_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.view_table_usage plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_table_usage read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_table_usage write|....xxxxxxxxxxxx....xxxxx
+information_schema.view_table_usage dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.view_table_usage sup|....xxxxxx xxxxx....xxxxx
+information_schema.views plain|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.views read|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.views write|....xxxxxxxxxxxx....xxxxx
+information_schema.views dbo|..nnxxxxxxxxxxnx.nn.xxxxx
+information_schema.views sup|....xxxxxx xxxxx....xxxxx
+mx.tab plain|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.tab read|..nnnnnnnnnnnnn..nn.nnnnn
+mx.tab write|nnnnn.n...n....n...n.....
+mx.tab dbo|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.tab sup|.........................
+mx.tab own|.........................
+mx.tab mem|.........................
+mx.tab plain+SELECT|..nnnnnnnnnnnnn..nn.nnnnn
+mx.tab plain+INSERT|nnnnn.nnnnnnn..n..nnnnnnn
+mx.tab plain+UPDATE|nnnnnnn.nnn.nnnn...nnnnnn
+mx.tab plain+DELETE|nnnnnnnn..nn.nnn...n.....
+mx.tab plain+TRUNCATE|nnnnnnnnnn.nnnnn...nnnnnn
+mx.tab plain+MAINTAIN|nnnnnnnnnnnnnnnn...nnnnnn
+mx.tab plain+SELECT,INSERT|..nn..nnnnnnn.....n.nnnnn
+mx.tab plain+SELECT,UPDATE|....nn..nnn.nnn.....nnnnn
+mx.tab plain+SELECT,DELETE|..nnnnnn..nn.nn..........
+mx.tab plain+SELECT(a)|n.nnnnnnnnnnnnnnnnnnnnnnn
+mx.tab plain+INSERT(a)|nnnnn.nnnnnnn.nnnnnnnnnnn
+mx.tab plain+UPDATE(a)|nnnnnnn.nnn.nnnnnnnnnnnnn
+mx.tab plain+SELECT(a),UPDATE(a)|n...nn..nnn.nnnnnnnnnnnnn
+mx.tab plain+ALL|.........................
+mx.seq plain|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq read|..nnnnnnnnxxxxnxxxx.nnnxn
+mx.seq write|nnnnnxnxxxxxxxxnxxxnxxxxx
+mx.seq dbo|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq sup|..xxxxxxxxxxxxxxxxx.xxxxx
+mx.seq own|..xxnnxxnnxxxxnxxxx.nnnxn
+mx.seq mem|..xxnnxxnnxxxxnxxxx.nnnxn
+mx.seq plain+SELECT|..nnnnnnnnxxxxnxxxx.nnnxn
+mx.seq plain+INSERT|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+UPDATE|nnnnnnnxnnxxxxnnxxxnnnnxn
+mx.seq plain+DELETE|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+TRUNCATE|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+MAINTAIN|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+SELECT,INSERT|..nnnnnnnnxxxxnxxxx.nnnxn
+mx.seq plain+SELECT,UPDATE|..xxnnxxnnxxxxnxxxx.nnnxn
+mx.seq plain+SELECT,DELETE|..nnnnnnnnxxxxnxxxx.nnnxn
+mx.seq plain+SELECT(last_value)|n.nnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+INSERT(last_value)|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+UPDATE(last_value)|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+SELECT(last_value),UPDATE(last_value)|n.nnnnnnnnxxxxnnxxxnnnnxn
+mx.seq plain+ALL|..xxnnxxnnxxxxnxxxx.nnnxn
+mx.ftab plain|nnnnnnnnnnnxxxnnxxxnnnnnn
+mx.ftab read|..nnnnnnnnnxxxnxxxx.nnnnn
+mx.ftab write|nnnnn.n.x.nxxxxnxxxnxxxxx
+mx.ftab dbo|nnnnnnnnnnnxxxnnxxxnnnnnn
+mx.ftab sup|....x.x.x.xxxxxxxxx.xxxxx
+mx.ftab own|....x.x.x.xxxxxxxxx.xxxxx
+mx.ftab mem|....x.x.x.xxxxxxxxx.xxxxx
+mx.ftab plain+SELECT|..nnnnnnnnnxxxnxxxx.nnnnn
+mx.ftab plain+INSERT|nnnnn.nnnnnxxxxnxxxnnnnnn
+mx.ftab plain+UPDATE|nnnnnnn.nnnxxxnnxxxnnnnnn
+mx.ftab plain+DELETE|nnnnnnnnx.nxxxnnxxxnxxxxx
+mx.ftab plain+TRUNCATE|nnnnnnnnnnxxxxnnxxxnnnnnn
+mx.ftab plain+MAINTAIN|nnnnnnnnnnnxxxnnxxxnnnnnn
+mx.ftab plain+SELECT,INSERT|..nnx.nnnnnxxxxxxxx.nnnnn
+mx.ftab plain+SELECT,UPDATE|....nnx.nnnxxxnxxxx.nnnnn
+mx.ftab plain+SELECT,DELETE|..nnnnnnx.nxxxnxxxx.xxxxx
+mx.ftab plain+SELECT(a)|n.nnnnnnnnnxxxnnxxxnnnnnn
+mx.ftab plain+INSERT(a)|nnnnn.nnnnnxxxnnxxxnnnnnn
+mx.ftab plain+UPDATE(a)|nnnnnnn.nnnxxxnnxxxnnnnnn
+mx.ftab plain+SELECT(a),UPDATE(a)|n...nnx.nnnxxxnnxxxnnnnnn
+mx.ftab plain+ALL|....x.x.x.xxxxxxxxx.xxxxx
+mx.mv plain|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.mv read|..nnnnnnnnxxxxn.xxx.nnnxn
+mx.mv write|nnnnnxnxxxxxxxxnxxxnxxxxx
+mx.mv dbo|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.mv sup|..xxxxxxxxxxxxx.xxx.xxxxx
+mx.mv own|..xxxxxxxxxxxxx.xxx.xxxxx
+mx.mv mem|..xxxxxxxxxxxxx.xxx.xxxxx
+mx.mv plain+SELECT|..nnnnnnnnxxxxn.xxx.nnnxn
+mx.mv plain+INSERT|nnnnnxnnnnxxxxxnxxxnnnnxn
+mx.mv plain+UPDATE|nnnnnnnxnnxxxxnnxxxnnnnxn
+mx.mv plain+DELETE|nnnnnnnnxxxxxxnnxxxnxxxxx
+mx.mv plain+TRUNCATE|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.mv plain+MAINTAIN|nnnnnnnnnnxxxxnnxxxnnnnxn
+mx.mv plain+SELECT,INSERT|..nnxxnnnnxxxxx.xxx.nnnxn
+mx.mv plain+SELECT,UPDATE|..xxnnxxnnxxxxn.xxx.nnnxn
+mx.mv plain+SELECT,DELETE|..nnnnnnxxxxxxn.xxx.xxxxx
+mx.mv plain+SELECT(a)|n.nnnnnnnnxxxxnnxxxnnnnxn
+mx.mv plain+INSERT(a)|nnnnnxnnnnxxxxnnxxxnnnnxn
+mx.mv plain+UPDATE(a)|nnnnnnnxnnxxxxnnxxxnnnnxn
+mx.mv plain+SELECT(a),UPDATE(a)|n.xxnnxxnnxxxxnnxxxnnnnxn
+mx.mv plain+ALL|..xxxxxxxxxxxxx.xxx.xxxxx
+mx.vw plain|nnnnnnnnnnxnnnnnnnnnnnnnn
+mx.vw read|..nnnnnnnnxnnnnx.nn.nnnnn
+mx.vw write|nnnnn.n...x...xn...n.....
+mx.vw dbo|nnnnnnnnnnxnnnnnnnnnnnnnn
+mx.vw sup|..........x...xx.........
+mx.vw own|..........x...xx.........
+mx.vw mem|..........x...xx.........
+mx.vw plain+SELECT|..nnnnnnnnxnnnnx.nn.nnnnn
+mx.vw plain+INSERT|nnnnn.nnnnxnn.xn..nnnnnnn
+mx.vw plain+UPDATE|nnnnnnn.nnx.nnnn...nnnnnn
+mx.vw plain+DELETE|nnnnnnnn..xn.nnn...n.....
+mx.vw plain+TRUNCATE|nnnnnnnnnnxnnnnn...nnnnnn
+mx.vw plain+MAINTAIN|nnnnnnnnnnxnnnnn...nnnnnn
+mx.vw plain+SELECT,INSERT|..nn..nnnnxnn.xx..n.nnnnn
+mx.vw plain+SELECT,UPDATE|....nn..nnx.nnnx....nnnnn
+mx.vw plain+SELECT,DELETE|..nnnnnn..xn.nnx.........
+mx.vw plain+SELECT(a)|n.nnnnnnnnxnnnnnnnnnnnnnn
+mx.vw plain+INSERT(a)|nnnnn.nnnnxnn.nnnnnnnnnnn
+mx.vw plain+UPDATE(a)|nnnnnnn.nnx.nnnnnnnnnnnnn
+mx.vw plain+SELECT(a),UPDATE(a)|n...nn..nnx.nnnnnnnnnnnnn
+mx.vw plain+ALL|..........x...xx.........
+mx.part plain|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.part read|..nnnnnnnnnnnnnx.nn.nnnnn
+mx.part write|nnnnn.n...n....n...n.....
+mx.part dbo|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.part sup|...............x.........
+mx.part own|...............x.........
+mx.part mem|...............x.........
+mx.part plain+SELECT|..nnnnnnnnnnnnnx.nn.nnnnn
+mx.part plain+INSERT|nnnnn.nnnnnnn..n..nnnnnnn
+mx.part plain+UPDATE|nnnnnnn.nnn.nnnn...nnnnnn
+mx.part plain+DELETE|nnnnnnnn..nn.nnn...n.....
+mx.part plain+TRUNCATE|nnnnnnnnnn.nnnnn...nnnnnn
+mx.part plain+MAINTAIN|nnnnnnnnnnnnnnnn...nnnnnn
+mx.part plain+SELECT,INSERT|..nn..nnnnnnn..x..n.nnnnn
+mx.part plain+SELECT,UPDATE|....nn..nnn.nnnx....nnnnn
+mx.part plain+SELECT,DELETE|..nnnnnn..nn.nnx.........
+mx.part plain+SELECT(a)|n.nnnnnnnnnnnnnnnnnnnnnnn
+mx.part plain+INSERT(a)|nnnnn.nnnnnnn.nnnnnnnnnnn
+mx.part plain+UPDATE(a)|nnnnnnn.nnn.nnnnnnnnnnnnn
+mx.part plain+SELECT(a),UPDATE(a)|n...nn..nnn.nnnnnnnnnnnnn
+mx.part plain+ALL|...............x.........
+mx.part1 plain|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.part1 read|..nnnnnnnnnnnnn..nn.nnnnn
+mx.part1 write|nnnnn.n...n....n...n.....
+mx.part1 dbo|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.part1 sup|.........................
+mx.part1 own|.........................
+mx.part1 mem|.........................
+mx.part1 plain+SELECT|..nnnnnnnnnnnnn..nn.nnnnn
+mx.part1 plain+INSERT|nnnnn.nnnnnnn..n..nnnnnnn
+mx.part1 plain+UPDATE|nnnnnnn.nnn.nnnn...nnnnnn
+mx.part1 plain+DELETE|nnnnnnnn..nn.nnn...n.....
+mx.part1 plain+TRUNCATE|nnnnnnnnnn.nnnnn...nnnnnn
+mx.part1 plain+MAINTAIN|nnnnnnnnnnnnnnnn...nnnnnn
+mx.part1 plain+SELECT,INSERT|..nn..nnnnnnn.....n.nnnnn
+mx.part1 plain+SELECT,UPDATE|....nn..nnn.nnn.....nnnnn
+mx.part1 plain+SELECT,DELETE|..nnnnnn..nn.nn..........
+mx.part1 plain+SELECT(a)|n.nnnnnnnnnnnnnnnnnnnnnnn
+mx.part1 plain+INSERT(a)|nnnnn.nnnnnnn.nnnnnnnnnnn
+mx.part1 plain+UPDATE(a)|nnnnnnn.nnn.nnnnnnnnnnnnn
+mx.part1 plain+SELECT(a),UPDATE(a)|n...nn..nnn.nnnnnnnnnnnnn
+mx.part1 plain+ALL|.........................
+mx.par plain|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.par read|..nnnnnnnnnnnnn..nn.nnnnn
+mx.par write|nnnnn.n...n....n...n.....
+mx.par dbo|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.par sup|.........................
+mx.par own|.........................
+mx.par mem|.........................
+mx.par plain+SELECT|..nnnnnnnnnnnnn..nn.nnnnn
+mx.par plain+INSERT|nnnnn.nnnnnnn..n..nnnnnnn
+mx.par plain+UPDATE|nnnnnnn.nnn.nnnn...nnnnnn
+mx.par plain+DELETE|nnnnnnnn..nn.nnn...n.....
+mx.par plain+TRUNCATE|nnnnnnnnnn.nnnnn...nnnnnn
+mx.par plain+MAINTAIN|nnnnnnnnnnnnnnnn...nnnnnn
+mx.par plain+SELECT,INSERT|..nn..nnnnnnn.....n.nnnnn
+mx.par plain+SELECT,UPDATE|....nn..nnn.nnn.....nnnnn
+mx.par plain+SELECT,DELETE|..nnnnnn..nn.nn..........
+mx.par plain+SELECT(a)|n.nnnnnnnnnnnnnnnnnnnnnnn
+mx.par plain+INSERT(a)|nnnnn.nnnnnnn.nnnnnnnnnnn
+mx.par plain+UPDATE(a)|nnnnnnn.nnn.nnnnnnnnnnnnn
+mx.par plain+SELECT(a),UPDATE(a)|n...nn..nnn.nnnnnnnnnnnnn
+mx.par plain+ALL|.........................
+mx.chi plain|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.chi read|..nnnnnnnnnnnnn..nn.nnnnn
+mx.chi write|nnnnn.n...n....n...n.....
+mx.chi dbo|nnnnnnnnnnnnnnnnnnnnnnnnn
+mx.chi sup|.........................
+mx.chi own|.........................
+mx.chi mem|.........................
+mx.chi plain+SELECT|..nnnnnnnnnnnnn..nn.nnnnn
+mx.chi plain+INSERT|nnnnn.nnnnnnn..n..nnnnnnn
+mx.chi plain+UPDATE|nnnnnnn.nnn.nnnn...nnnnnn
+mx.chi plain+DELETE|nnnnnnnn..nn.nnn...n.....
+mx.chi plain+TRUNCATE|nnnnnnnnnn.nnnnn...nnnnnn
+mx.chi plain+MAINTAIN|nnnnnnnnnnnnnnnn...nnnnnn
+mx.chi plain+SELECT,INSERT|..nn..nnnnnnn.....n.nnnnn
+mx.chi plain+SELECT,UPDATE|....nn..nnn.nnn.....nnnnn
+mx.chi plain+SELECT,DELETE|..nnnnnn..nn.nn..........
+mx.chi plain+SELECT(a)|n.nnnnnnnnnnnnnnnnnnnnnnn
+mx.chi plain+INSERT(a)|nnnnn.nnnnnnn.nnnnnnnnnnn
+mx.chi plain+UPDATE(a)|nnnnnnn.nnn.nnnnnnnnnnnnn
+mx.chi plain+SELECT(a),UPDATE(a)|n...nn..nnn.nnnnnnnnnnnnn
+mx.chi plain+ALL|.........................
