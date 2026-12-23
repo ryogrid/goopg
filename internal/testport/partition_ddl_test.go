@@ -268,3 +268,28 @@ INSERT INTO p VALUES (7, 'x');
 INSERT INTO p VALUES (1, 'x y') RETURNING *;
 `)
 }
+
+// TestPort_SelectFromOnlyPartitioned: ONLY leaves out the partitions, and the
+// partitioned table itself has no rows.
+func TestPort_SelectFromOnlyPartitioned(t *testing.T) {
+	sameAsPG(t, `
+CREATE TABLE p (a int) PARTITION BY LIST (a);
+CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2) PARTITION BY LIST (a);
+CREATE TABLE p21 PARTITION OF p2 FOR VALUES IN (2);
+INSERT INTO p VALUES (1), (2);
+SELECT * FROM ONLY p;
+SELECT * FROM ONLY p2;
+SELECT * FROM ONLY p1;
+SELECT count(*), max(a) FROM ONLY p;
+SELECT * FROM ONLY p JOIN p q USING (a);
+SELECT a, p.tableoid::regclass FROM p LEFT JOIN ONLY p2 USING (a) ORDER BY a;
+CREATE VIEW v AS SELECT * FROM ONLY p;
+SELECT * FROM v;
+SELECT (SELECT count(*) FROM ONLY p), EXISTS (SELECT FROM ONLY p);
+INSERT INTO p1 SELECT * FROM ONLY p;
+UPDATE ONLY p SET a = a RETURNING *;
+DELETE FROM ONLY p RETURNING *;
+SELECT count(*) FROM p;
+`)
+}

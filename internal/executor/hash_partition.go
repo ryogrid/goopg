@@ -292,7 +292,8 @@ func evalSatisfiesHashPartition(x *optimizer.FuncCall, slot SlotView, ctx *Conte
 		if !ok {
 			t = optimizer.ExprType(e)
 		}
-		if strings.EqualFold(t.Name, "char") && len(t.Args) > 0 {
+		cast, _ := e.(*optimizer.CastExpr)
+		if strings.EqualFold(t.Name, "char") && (len(t.Args) > 0 || cast != nil && cast.Typmod != 0) {
 			t.Name = "bpchar" // "char" alone is the type of one byte
 		}
 		t.Args = nil

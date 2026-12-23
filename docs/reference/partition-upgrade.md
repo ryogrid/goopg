@@ -25,6 +25,10 @@ WARN the partitions of "orders", "events" were made by an older version and are 
 WARN partitioned table "log" has unusable partition bounds: partitions "log_1" and "log_2" overlap
 ```
 
+Convert a table with an enum key before `ALTER TYPE ... RENAME VALUE`: the old
+form has the names of the values, and rows for a partition with a renamed one are
+refused after the next start.
+
 A row that two overlapping partitions accept, or that an unreadable one may
 accept, is refused (SQLSTATE 55000).
 
