@@ -9,7 +9,8 @@ import (
 // evalLimitBounds is recompute_limits (nodeLimit.c): the row count, -1 for
 // none, and the offset. eval evaluates one of the two expressions; the zero
 // value of the expression type E stands for an absent one if eval says NULL.
-func evalLimitBounds[E any](limit, offset E, withTies bool, eval func(E) (Datum, error)) (count, skip int64, err error) {
+// ExecLimit calls it for the first row, so the caller keeps err for that.
+func evalLimitBounds[E any](limit, offset E, eval func(E) (Datum, error)) (count, skip int64, err error) {
 	v, err := eval(offset)
 	if err != nil {
 		return 0, 0, err
@@ -27,10 +28,6 @@ func evalLimitBounds[E any](limit, offset E, withTies bool, eval func(E) (Datum,
 		return 0, 0, err
 	}
 	if v.IsNull() {
-		if withTies {
-			return 0, 0, &ExecError{Code: "22004",
-				Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
-		}
 		return -1, skip, nil
 	}
 	if v.Kind != KindInt {

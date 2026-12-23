@@ -1240,7 +1240,7 @@ func (rs *Routines) LookupDropCandidates(name parser.ObjectName, args []parser.F
 		if !strings.EqualFold(r.Name, name.Name) {
 			continue
 		}
-		if name.Schema != "" && !strings.EqualFold(r.Schema, name.Schema) {
+		if name.Schema != "" && r.Schema != name.Schema {
 			continue
 		}
 		// Full arg count must match (including OUT params)

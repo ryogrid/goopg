@@ -174,8 +174,7 @@ func derivedRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols
 
 func groupedJoinRangeVar(l *lexerState, pos int, sub *SelectStmt, alias string, cols []string, lateral bool) RangeVar {
 	rv := derivedRangeVar(l, pos, sub, alias, cols, lateral)
-	rv.GroupedJoinUnaliased = alias == ""
-	rv.GroupedJoinAliased = alias != ""
+	rv.GroupedJoinUnaliased, rv.aliasedJoin = alias == "", alias != ""
 	return rv
 }
 
@@ -719,7 +718,7 @@ func rejectOneByteCharTypmod(l yyLexer, quoted bool, schema, name string, args [
 	if len(args) == 0 || (!quoted && schema == "") {
 		return
 	}
-	if schema != "" && !strings.EqualFold(schema, "pg_catalog") {
+	if schema != "" && schema != "pg_catalog" {
 		return
 	}
 	if elem, _ := trimArrayTail(name); elem != "char" {
@@ -4433,4 +4432,10 @@ func mergeReindexOpts(a, b *reindexOpts) *reindexOpts {
 		out.tablespace = b.tablespace
 	}
 	return &out
+}
+
+// isBareValues is the opposite of transformInsertStmt's isGeneralSelect.
+func isBareValues(s *SelectStmt) bool {
+	return s != nil && len(s.ValuesRows) > 0 && len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil &&
+		len(s.Locking) == 0 && s.With == nil && s.SetOp == nil && s.SetOpOperand == nil
 }

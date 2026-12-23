@@ -462,6 +462,7 @@ Total about 13–16k lines by hand, of these 6k text search, plus 43k generated.
 | P15-16 | Stage C: generated stemmers, stop words | P15-15 | M | new `tools/snowball2go`, `internal/tsearch/snowball` | word fixture for 29 languages | the same, for `english` |
 | P15-17 | Remaining built-ins, by family; text search D and E | P15-9, P15-15 | L each | — | regress per family | none |
 | P15-18 | Values of generated columns, columns of a domain over an array, enum values in DML | P15-3 | M | `executor/{operators_generated,enumcols,expr,domain_check}.go`, `catalog`, `optimizer/foreignvirtual.go` | generated columns × statement, 237 expressions and enum conditions against PostgreSQL | — (wrong data) |
+| P15-19 | Silent wrong results of the evaluator: bounds of ranges, DISTINCT in array_agg/string_agg, -0, ceil/floor/trunc of numeric, precision of numeric sqrt/exp/ln/log/power, enum literals of PL/pgSQL | P15-18 | M | `executor/{numeric_math,rounding,float_math,range_ops,operators_join_agg}.go`, `optimizer/{numeric_math,range_ops}.go` | values against PostgreSQL | — (wrong data) |
 
 Note: the upstream script makes `custom_search` as a copy of `pg_catalog.english`, and the visible values (`'00642':1`) are numbers, which `english` maps to `simple`. Stage B thus should suffice for the
 listed output; stage C is still needed, as the words of `english` would be wrong without it, so do not ship B alone: until C, `english` must fail for word tokens with 0A000, never answer unstemmed.

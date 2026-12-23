@@ -869,6 +869,9 @@ func DecodeTimestamp(b []byte) (int64, error) { return DecodeInt8(b) }
 // under unsigned comparison), flip all bits for negatives (so more-negative
 // values sort smaller). NaN sorts above +Inf, which is acceptable.
 func EncodeFloat8(key float64) []byte {
+	if key == 0 {
+		key = 0 // -0 equals 0
+	}
 	bits := math.Float64bits(key)
 	if bits>>63 != 0 {
 		bits = ^bits

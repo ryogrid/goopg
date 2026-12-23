@@ -609,6 +609,10 @@ ALTER TABLE ONLY tab1_2 ENABLE REPLICA TRIGGER sub2_tab1_2_log_op_trigger;
 		"update target row is missing in tab2_1")
 	ok(regexp.MustCompile(`conflict detected on relation "public.tab2_1": conflict=delete_missing.*\n.*DETAIL:.* Could not find the row to be deleted.*\n.*Replica identity \(a\)=\(1\)`).MatchString(logfile),
 		"delete target row is missing in tab2_1")
+	if t.Failed() { // seen twice with both conflicts in the log afterwards
+		st, _, _ := nodePublisher.PSQLExit("postgres", "SELECT application_name, pg_current_wal_lsn(), sent_lsn, write_lsn, flush_lsn, replay_lsn FROM pg_stat_replication")
+		t.Logf("log at the check: <<%s>>\nlog now: <<%s>>\n%s", logfile, nodeSubscriber1.LogFrom(logLocation), st)
+	}
 
 	// TEST: update_origin_differs conflict with track_commit_timestamp on
 	// Enable the track_commit_timestamp to detect the conflict when attempting

@@ -890,6 +890,7 @@ type limitOp struct {
 	inTiesPhase bool
 	childPlan   optimizer.Node
 	childOpen   bool // the child was opened: not with LIMIT 0
+	boundErr    error
 	ctx         *Context
 }
 
@@ -920,11 +921,11 @@ func (o *limitOp) Open(ctx *Context) error {
 	// (`SELECT (SELECT ... LIMIT o.n) FROM o`) is re-evaluated on every Open,
 	// and a NULL result means "no limit" / "no offset"
 	// (review/260831-2 EO1-2).
-	var err error
-	o.limitCount, o.offsetCount, err = evalLimitBounds(o.limitExpr, o.offsetExpr, o.withTies,
+	o.limitCount, o.offsetCount, o.boundErr = evalLimitBounds(o.limitExpr, o.offsetExpr,
 		func(e optimizer.Expr) (Datum, error) { return evalLimitExpr(e, ctx) })
-	if err != nil {
-		return err
+	if o.boundErr != nil {
+		o.childOpen = false
+		return nil
 	}
 	o.childOpen = o.limitCount != 0
 	if !o.childOpen {
@@ -944,6 +945,9 @@ func (o *limitOp) Close() error {
 }
 
 func (o *limitOp) Next() (TupleSlot, error) {
+	if o.boundErr != nil {
+		return nil, o.boundErr
+	}
 	if !o.childOpen {
 		return nil, EOF
 	}

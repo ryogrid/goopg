@@ -15,49 +15,6 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
-// orderBySubstitution rewrites an ORDER BY expression to the
-// underlying target-list expression when the user wrote a bare
-// alias (`ORDER BY revenue`) or a positional index (`ORDER BY 1`).
-// Returns expr unchanged when neither rewrite applies. Mirrors
-// the planner's resolveOrderBySubstitution so analyzer and
-// planner stay in lockstep on what counts as a valid ORDER BY
-// reference.
-func orderBySubstitution(expr parser.Expr, targets []parser.ResTarget) parser.Expr {
-	if ic, ok := expr.(*parser.IntegerConst); ok {
-		idx := int(ic.Value) - 1
-		if idx >= 0 && idx < len(targets) {
-			// Do not substitute when the target is a bare star expansion:
-			// `SELECT * FROM t … ORDER BY 1` in a set-op context has the
-			// ORDER BY owned by the whole set-op (not the left branch), and
-			// targets[0] is a StarExpr that hasn't been expanded yet.
-			// Substituting StarExpr here causes analyzeExpr to reject it;
-			// keep the integer constant so analysis treats it as a number
-			// rather than an unresolved star. M0097-0042.
-			if _, isStar := targets[idx].Expr.(*parser.StarExpr); !isStar {
-				return targets[idx].Expr
-			}
-		}
-		return expr
-	}
-	if cr, ok := expr.(*parser.ColumnRef); ok && cr.Schema == "" && cr.Table == "" {
-		for _, tgt := range targets {
-			if tgt.Alias != "" && strings.EqualFold(tgt.Alias, cr.Column) {
-				return tgt.Expr
-			}
-		}
-		// Also match against derived output column names (e.g.
-		// ORDER BY item_id matches SELECT ss_items.item_id).
-		for _, tgt := range targets {
-			if tgt.Alias == "" {
-				if derived := deriveAnalyzerTargetName(tgt.Expr); derived != "" && strings.EqualFold(derived, cr.Column) {
-					return tgt.Expr
-				}
-			}
-		}
-	}
-	return expr
-}
-
 // AnalyzeError is a structured analyzer failure with SQLSTATE-style code.
 type AnalyzeError struct {
 	Pos     int
@@ -154,6 +111,7 @@ type scopeRel struct {
 	// because they appear in a JOIN USING clause. The left table's
 	// copy of these columns is canonical. M0097-0003.
 	usingHidden []string
+	joined      *joinedRels // of the first relation of a FROM item
 }
 
 // OuterScopeCarrier is implemented by the planner's per-statement catalog
@@ -358,13 +316,13 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		// Check the right branch (directly) and the outer left side. M0097-0042.
 		if len(s.SetOp.Right.Locking) > 0 {
 			lc := s.SetOp.Right.Locking[0]
-			return analyzeError(lc.Pos(), "0A000",
-				lockingClauseName(lc.Strength)+" is not allowed with UNION/INTERSECT/EXCEPT")
+			return &AnalyzeError{Pos: -1, Code: "0A000",
+				Message: lockingClauseName(lc.Strength) + " is not allowed with UNION/INTERSECT/EXCEPT"}
 		}
 		if len(s.Locking) > 0 {
 			lc := s.Locking[0]
-			return analyzeError(lc.Pos(), "0A000",
-				lockingClauseName(lc.Strength)+" is not allowed with UNION/INTERSECT/EXCEPT")
+			return &AnalyzeError{Pos: -1, Code: "0A000",
+				Message: lockingClauseName(lc.Strength) + " is not allowed with UNION/INTERSECT/EXCEPT"}
 		}
 		// UNION / INTERSECT / EXCEPT (with optional ALL) are all
 		// supported. Analyze the right side first (innermost first),
@@ -396,6 +354,9 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		s.SetOp = nil
 		savedWith := s.With
 		s.With = nil // already processed above; don't re-register in the left-branch recursion
+		// The ORDER BY reads the result, not the left arm (wrapSetOpSortLimit).
+		savedOrder := s.OrderBy
+		s.OrderBy = nil
 		// The left arm loses root status when it is PARENTHESISED
 		// (`(WITH … ) UNION B`): the recursion below descends into
 		// s.SetOpOperand, which is its own query level — PG 18.3 rejects
@@ -404,6 +365,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		err := analyzeSelectStmt(s, cat, setOpParent, stmtRoot && s.SetOpOperand == nil)
 		s.SetOp = saved
 		s.With = savedWith
+		s.OrderBy = savedOrder
 		if err != nil {
 			return err
 		}
@@ -427,6 +389,13 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 			return err
 		}
 		ctx.rels = rels
+	} else if len(s.ValuesRows) > 0 && len(s.OrderBy) > 0 {
+		// transformValuesClause: the ORDER BY reads the VALUES item.
+		tbl, err := synthesizeSubqueryTable(cat, parser.RangeVar{Alias: "*VALUES*", Subquery: &parser.SelectStmt{ValuesRows: s.ValuesRows}}, ctx)
+		if err != nil {
+			return err
+		}
+		ctx.rels = []scopeRel{{table: tbl, alias: "*VALUES*"}}
 	}
 
 	if err := resolveNamedWindowRefs(s); err != nil {
@@ -448,7 +417,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		// l_shipdate) AS l_year ... GROUP BY l_year`. Run the
 		// substitution before type-checking so the alias doesn't
 		// trip the undefined-column check.
-		expr := orderBySubstitution(g, s.Targets)
+		expr := parser.SelectListItem(g, s.Targets)
 		if exprHasWindowFunc(expr) {
 			return analyzeError(expr.Pos(), "0A000", "window functions are not allowed in GROUP BY")
 		}
@@ -474,7 +443,10 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		// expression before type-checking so a bare alias like
 		// `ORDER BY revenue DESC` (Q3) doesn't trip the
 		// undefined-column check.
-		expr := orderBySubstitution(sb.Expr, s.Targets)
+		expr := parser.SelectListItem(sb.Expr, s.Targets)
+		if expr == sb.Expr && namesStarColumn(expr, s.Targets, ctx) {
+			continue
+		}
 		if _, err := analyzeExpr(expr, ctx); err != nil {
 			return err
 		}
@@ -493,8 +465,8 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		if err != nil {
 			return err
 		}
-		if !isIntegerLike(typ) {
-			return analyzeError(s.Limit.Pos(), "42804", "LIMIT must be an integer expression")
+		if !isIntegerLike(typ) && (typ.IsArray || !isNumericTypeName(typ.Name)) {
+			return analyzeError(s.Limit.Pos(), "42804", "argument of LIMIT must be type bigint, not type "+operandTypeDisplayName(s.Limit, typ))
 		}
 	}
 	if s.Offset != nil {
@@ -505,11 +477,14 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 		if err != nil {
 			return err
 		}
-		if !isIntegerLike(typ) {
-			return analyzeError(s.Offset.Pos(), "42804", "OFFSET must be an integer expression")
+		if !isIntegerLike(typ) && (typ.IsArray || !isNumericTypeName(typ.Name)) {
+			return analyzeError(s.Offset.Pos(), "42804", "argument of OFFSET must be type bigint, not type "+operandTypeDisplayName(s.Offset, typ))
 		}
 	}
 	if len(s.Locking) > 0 {
+		if len(s.ValuesRows) > 0 {
+			return &AnalyzeError{Pos: -1, Code: "0A000", Message: lockingClauseName(s.Locking[0].Strength) + " cannot be applied to VALUES"}
+		}
 		if err := analyzeLockingClauses(s, ctx); err != nil {
 			return err
 		}
@@ -517,83 +492,140 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 	return nil
 }
 
-// analyzeLockingClauses validates the parsed FOR UPDATE / FOR
-// SHARE tail (M0021-0001 step 2). Mirrors upstream's
-// transformLockingClause / preprocess_rowmarks rejection set:
-//
-//   - Locking is meaningless without a FROM clause — SQLSTATE
-//     0A000 ("FOR UPDATE/SHARE is not allowed in this context").
-//   - Locking conflicts with aggregation: GROUP BY and HAVING
-//     produce grouped rows that don't map back to individual
-//     storage tuples. Reject with 0A000.
-//   - Each `OF target_name` must resolve to a FROM-clause range
-//     variable (alias if present, otherwise table name).
-//     Mismatched names surface 42P01 (the canonical
-//     "table not found" diagnostic).
-//
-// Wait-policy modifiers (NOWAIT, SKIP LOCKED) are accepted by
-// the analyzer for AST stability across stages — the planner /
-// executor narrow the supported runtime subset later.
-func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
-	first := s.Locking[0]
-	// SKIP LOCKED and WITH TIES cannot be combined. M0097-0042.
-	if s.WithTies {
-		for _, lc := range s.Locking {
-			if lc.WaitPolicy == parser.LockWaitSkipLocked {
-				return analyzeError(lc.Pos(), "0A000",
-					"SKIP LOCKED and WITH TIES options cannot be used together")
+// namesStarColumn reports whether e is the bare name of a column of a `*`.
+func namesStarColumn(e parser.Expr, targets []parser.ResTarget, ctx *scope) bool {
+	c, ok := e.(*parser.ColumnRef)
+	if !ok || c.Table != "" || c.Schema != "" {
+		return false
+	}
+	for _, t := range targets {
+		if star, ok := t.Expr.(*parser.StarExpr); ok {
+			for _, col := range expandInnerStarColumns(star, ctx) {
+				if col.Name == c.Column {
+					return true
+				}
 			}
 		}
 	}
-	if len(s.From) == 0 {
-		return analyzeError(first.Pos(), "0A000",
-			"FOR UPDATE/SHARE is not allowed in this context")
-	}
-	if len(s.GroupBy) > 0 || s.GroupingSets != nil {
-		return analyzeError(first.Pos(), "0A000",
-			"FOR UPDATE is not allowed with GROUP BY clause")
-	}
-	if s.Having != nil {
-		return analyzeError(first.Pos(), "0A000",
-			"FOR UPDATE/SHARE is not allowed with HAVING clause")
-	}
-	for _, t := range s.Targets {
-		if targetHasBareAggregate(t.Expr) {
-			return analyzeError(first.Pos(), "0A000",
-				"FOR UPDATE is not allowed with aggregate functions")
+	return false
+}
+
+// analyzeLockingClauses is transformLockingClause (analyze.c).
+func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
+	for _, lc := range s.Locking {
+		// SKIP LOCKED and WITH TIES cannot be combined. M0097-0042.
+		if s.WithTies && lc.WaitPolicy == parser.LockWaitSkipLocked {
+			return &AnalyzeError{Pos: -1, Code: "0A000", Message: "SKIP LOCKED and WITH TIES options cannot be used together"}
 		}
 	}
 	for _, lc := range s.Locking {
-		for _, name := range lc.Targets {
-			if !lockingTargetMatches(name, ctx.rels) {
-				return analyzeError(lc.Pos(), "42P01",
-					fmt.Sprintf("relation %q in FOR UPDATE/SHARE clause not found in FROM clause", name))
+		clause := lockingClauseName(lc.Strength)
+		if err := CheckSelectLocking(s, lc.Strength, ctx.cat); err != nil {
+			return err
+		}
+		from := lockableItems(s, nil)
+		if len(lc.Targets) == 0 {
+			for _, rv := range from {
+				if rv.Subquery != nil {
+					if err := checkLockedSubquery(rv.Subquery, lc.Strength, ctx.cat); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		for i, name := range lc.Targets {
+			pos, qualified := lc.Target(i)
+			if qualified {
+				return analyzeError(pos, "42601", clause+" must specify unqualified relation names")
+			}
+			at := slices.IndexFunc(from, func(rv parser.RangeVar) bool { return lockTargetName(rv) == name })
+			if at < 0 {
+				return analyzeError(pos, "42P01", fmt.Sprintf("relation %q in %s clause not found in FROM clause", name, clause))
+			}
+			switch rv := from[at]; {
+			case rv.Subquery != nil && rv.AliasedJoin():
+				return analyzeError(pos, "0A000", clause+" cannot be applied to a join")
+			case rv.Subquery != nil:
+				if err := checkLockedSubquery(rv.Subquery, lc.Strength, ctx.cat); err != nil {
+					return err
+				}
+			case rv.TableFunc != nil:
+				return analyzeError(pos, "0A000", clause+" cannot be applied to a function")
 			}
 		}
 	}
 	return nil
 }
 
-// lockingTargetMatches reports whether name matches one of the
-// FROM-clause relations: by alias when set, otherwise by table
-// name. Case-insensitive — matches scopeRelMatches's identifier
-// comparison.
-func lockingTargetMatches(name string, rels []scopeRel) bool {
-	for _, rel := range rels {
-		if rel.qualifiedOnly {
-			continue
-		}
-		if rel.alias != "" {
-			if strings.EqualFold(name, rel.alias) {
-				return true
+// CheckSelectLocking is the function of analyze.c. Its errors have no position.
+func CheckSelectLocking(s *parser.SelectStmt, strength parser.LockStrength, cat catalog.Catalog) error {
+	clause := lockingClauseName(strength)
+	not := func(what string) error {
+		return &AnalyzeError{Pos: -1, Code: "0A000", Message: clause + " is not allowed with " + what}
+	}
+	has := func(f func(parser.Expr) bool) bool {
+		return slices.ContainsFunc(s.Targets, func(t parser.ResTarget) bool { return f(t.Expr) })
+	}
+	switch {
+	case s.SetOp != nil:
+		return not("UNION/INTERSECT/EXCEPT")
+	case s.Distinct || len(s.DistinctOn) > 0:
+		return not("DISTINCT clause")
+	case len(s.GroupBy) > 0 || s.GroupingSets != nil:
+		return not("GROUP BY clause")
+	case s.Having != nil:
+		return not("HAVING clause")
+	case has(targetHasBareAggregate):
+		return not("aggregate functions")
+	case has(exprHasWindowFunc) || slices.ContainsFunc(s.OrderBy, func(o parser.SortBy) bool { return exprHasWindowFunc(o.Expr) }):
+		return not("window functions")
+	case has(func(e parser.Expr) bool { return exprHasSRF(e, cat) }):
+		return not("set-returning functions in the target list")
+	}
+	return nil
+}
+
+// checkLockedSubquery applies the locking clause to a subquery and those in it.
+func checkLockedSubquery(s *parser.SelectStmt, strength parser.LockStrength, cat catalog.Catalog) error {
+	if s.SetOpOperand != nil && s.SetOp == nil {
+		return checkLockedSubquery(s.SetOpOperand, strength, cat)
+	}
+	if err := CheckSelectLocking(s, strength, cat); err != nil {
+		return err
+	}
+	for _, rv := range lockableItems(s, nil) {
+		if rv.Subquery != nil {
+			if err := checkLockedSubquery(rv.Subquery, strength, cat); err != nil {
+				return err
 			}
-			continue
-		}
-		if strings.EqualFold(name, rel.table.Name) {
-			return true
 		}
 	}
-	return false
+	return nil
+}
+
+// lockableItems adds the FROM items of s to list, with those of a join in
+// parentheses in its place.
+func lockableItems(s *parser.SelectStmt, list []parser.RangeVar) []parser.RangeVar {
+	for _, rv := range s.From {
+		if rv.GroupedJoinUnaliased {
+			list = lockableItems(rv.Subquery, list)
+		} else {
+			list = append(list, rv)
+		}
+	}
+	return list
+}
+
+// lockTargetName is the name that FOR UPDATE OF finds rv by, or "".
+func lockTargetName(rv parser.RangeVar) string {
+	switch {
+	case rv.Alias != "" && !(rv.Subquery != nil && strings.HasPrefix(rv.Alias, "__sq_")):
+		return rv.Alias
+	case rv.Subquery != nil:
+		return ""
+	}
+	return rv.Name
 }
 
 // targetHasBareAggregate reports whether expr contains a call to a
@@ -748,7 +780,7 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 // analyzeOnConflict validates an `ON CONFLICT …` clause against the
 // INSERT target's catalog metadata (M0017-0001 step 2). The shapes
 // the parser accepts but Stage A doesn't yet support — `ON
-// CONSTRAINT name` and `ON CONFLICT DO UPDATE` without a target —
+// CONstrengthAINT name` and `ON CONFLICT DO UPDATE` without a target —
 // are rejected here with deterministic SQLSTATE codes so callers
 // see the same diagnostic regardless of when feature gating moves
 // (Stage B, planner step, etc.).
@@ -1464,13 +1496,14 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		// CollateExpr is a pass-through; analyze operand for correlated refs. M0097-0127.
 		return analyzeExpr(x.Operand, ctx)
 	case *parser.ArraySubqueryExpr:
-		// Analyze inner SELECT for correlated refs; result is text[]. M0097-0127.
+		// Analyze inner SELECT for correlated refs. M0097-0127.
 		if ctx != nil && ctx.cat != nil {
 			if err := analyzeSelectWithParent(x.Inner, ctx.cat, ctx); err != nil {
 				return catalog.Type{}, err
 			}
 		}
-		return catalog.Type{Name: "text[]"}, nil
+		// The planner knows the element type.
+		return catalog.Type{Name: "unknown"}, nil
 	case *parser.SubqueryExpr:
 		// Recursively analyze the inner SELECT with the current
 		// scope as lexical parent so correlated column refs
@@ -1593,14 +1626,14 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		// the numeric promotion as `unknown + int` (→ int8, which then failed
 		// `d <= '…'::date + 30` as "date and int8"). Other targets keep the
 		// v0 `unknown` (ledgered: general cast typing).
-		if strings.EqualFold(x.Type.Name, "date") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
+		if strings.EqualFold(x.Type.Name, "date") && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			return catalog.Type{Name: "date"}, nil
 		}
 		// M0149-0001h1a37 sibling, M0149-0001h1a43: a cast to interval IS an
 		// interval, so `ts + '1 s'::interval` takes the timestamp ± interval
 		// arm instead of failing the numeric-operand check as
 		// `timestamp + unknown` (PG: timestamp_pl_interval).
-		if strings.EqualFold(x.Type.Name, "interval") && (x.Type.Schema == "" || strings.EqualFold(x.Type.Schema, "pg_catalog")) {
+		if strings.EqualFold(x.Type.Name, "interval") && (x.Type.Schema == "" || x.Type.Schema == "pg_catalog") {
 			return catalog.Type{Name: "interval"}, nil
 		}
 		return catalog.Type{Name: "unknown"}, nil
@@ -1934,7 +1967,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			// SQLValueFunction of the same type). Typed `unknown`, `now() -
 			// tscol` fell into the numeric-operand check (psql 001_basic's
 			// `now() - backend_start`). M0095-0004c3.
-			if len(x.Args) <= 1 && (x.Name.Schema == "" || strings.EqualFold(x.Name.Schema, "pg_catalog")) {
+			if len(x.Args) <= 1 && (x.Name.Schema == "" || x.Name.Schema == "pg_catalog") {
 				return catalog.Type{Name: "timestamptz"}, nil
 			}
 			return catalog.Type{Name: "unknown"}, nil
@@ -2426,7 +2459,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 				// pointing at the same `*catalog.Table`
 				// would make `t.col` ambiguous.
 				if rel.alias != "" && strings.EqualFold(x.Table, rel.alias) &&
-					(x.Schema == "" || strings.EqualFold(x.Schema, rel.table.Schema)) {
+					(x.Schema == "" || x.Schema == rel.table.Schema) {
 					matches = append(matches, rel)
 				}
 				continue
@@ -2597,7 +2630,7 @@ func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 			if rel.qualifiedOnly || rel.alias == "" || rel.table == nil {
 				continue
 			}
-			if schema != "" && !strings.EqualFold(schema, rel.table.Schema) {
+			if schema != "" && schema != rel.table.Schema {
 				continue
 			}
 			// Upstream's guard `strcmp(eref->aliasname, relname) != 0`:
@@ -2617,7 +2650,7 @@ func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 }
 
 func scopeRelMatches(rel scopeRel, table, schema string) bool {
-	if schema != "" && !strings.EqualFold(schema, rel.table.Schema) {
+	if schema != "" && schema != rel.table.Schema {
 		return false
 	}
 	if table == "" {
@@ -3435,42 +3468,19 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if err != nil {
 				return nil, err
 			}
-			if grouped, err := groupedJoinRels(j.Right, ctx); err != nil {
+			right, err := groupedJoinRels(j.Right, ctx)
+			if err != nil {
 				return nil, err
-			} else if grouped != nil {
-				merged := mergedColumns(j, rels[first:], grouped)
-				for _, g := range grouped {
-					g.usingHidden = append(append([]string(nil), g.usingHidden...), merged...)
-					rels = append(rels, g)
-				}
-				continue
 			}
-			rt = applyRangeVarColumnAliases(j.Right, rt)
-			right := scopeRel{table: rt, alias: j.Right.Alias}
-			right.usingHidden = mergedColumns(j, rels[first:], []scopeRel{right})
-			rels = append(rels, right)
+			if len(right) == 0 {
+				right = []scopeRel{{table: applyRangeVarColumnAliases(j.Right, rt), alias: j.Right.Alias}}
+			}
+			if rels, err = joinRels(j, rels, first, right); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return rels, nil
-}
-
-// mergedColumns names the columns that a join with USING or NATURAL merges.
-func mergedColumns(j parser.JoinExpr, left, right []scopeRel) []string {
-	if !j.Natural {
-		return j.Using
-	}
-	var names []string
-	for _, r := range right {
-		for _, c := range r.table.Columns {
-			for _, l := range left {
-				if _, ok := lookupColumn(l.table, c.Name); ok {
-					names = append(names, c.Name)
-					break
-				}
-			}
-		}
-	}
-	return names
 }
 
 // joinsMergeColumns reports a USING or NATURAL join inside a parenthesized
@@ -3683,8 +3693,17 @@ func expandInnerStarColumns(star *parser.StarExpr, innerCtx *scope) []catalog.Co
 	}
 	qualified := star.Table != "" || star.Schema != ""
 	var cols []catalog.Column
-	for _, rel := range innerCtx.rels {
+	for i := 0; i < len(innerCtx.rels); i++ {
+		rel := innerCtx.rels[i]
 		if qualified && !scopeRelMatches(rel, star.Table, star.Schema) {
+			continue
+		}
+		if rel.joined != nil && !qualified && !star.OldJoinOrder() {
+			for _, c := range rel.joined.cols {
+				col := innerCtx.rels[i+c.Rel].table.Columns[c.Col]
+				cols = append(cols, catalog.Column{Name: col.Name, Type: col.Type})
+			}
+			i += rel.joined.n - 1
 			continue
 		}
 		for _, col := range rel.table.Columns {
@@ -3720,19 +3739,6 @@ func synthesizeSubqueryTable(cat catalog.Catalog, rv parser.RangeVar, outerCtx *
 	// columns (e.g. t1.tenthous when t1 is the left side of a JOIN LATERAL).
 	// M0097-0064.
 	if err := analyzeSelectWithParent(rv.Subquery, cat, outerCtx); err != nil {
-		// LATERAL fallback: correlated reference to outer table fails analysis.
-		// When explicit column aliases are provided (rv.Columns), produce a
-		// synthetic table with those column names and unknown (text) types.
-		// This allows the outer query to proceed; column values are NULL at
-		// execution time (planSubqueryRangeVar also handles this case).
-		ae, isAnalyzeErr := err.(*AnalyzeError)
-		if isAnalyzeErr && (ae.Code == "42P01" || ae.Code == "42703") && len(rv.Columns) > 0 {
-			cols := make([]catalog.Column, len(rv.Columns))
-			for i, colName := range rv.Columns {
-				cols[i] = catalog.Column{Name: colName, Type: catalog.Type{Name: "text"}}
-			}
-			return &catalog.Table{Name: rv.Alias, Columns: cols}, nil
-		}
 		return nil, err
 	}
 	innerCtx := &scope{cat: cat, parent: outerCtx}
@@ -4686,7 +4692,7 @@ func castAssignmentError(e parser.Expr, colName string, colType catalog.Type) er
 	if !ok || colType.IsArray || strings.HasSuffix(ce.Type.Name, "[]") {
 		return nil
 	}
-	if ce.Type.Schema != "" && !strings.EqualFold(ce.Type.Schema, "pg_catalog") {
+	if ce.Type.Schema != "" && ce.Type.Schema != "pg_catalog" {
 		return nil
 	}
 	src, dst := strings.ToLower(ce.Type.Name), strings.ToLower(colType.Name)

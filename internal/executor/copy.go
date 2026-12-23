@@ -837,7 +837,9 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		// (autoGenerateSerialValues), so COPY t (a, b) left the column NULL
 		// and failed its NOT NULL. Serial and identity columns are NOT NULL,
 		// so this sits inside the needsConstraints gate. M0149-0044a.
-		autoGenerateSerialValues(c.ctx, c.plan.Table.Name, c.cols, row, c.missing)
+		if err := autoGenerateSerialValues(c.ctx, c.plan.Table, c.cols, row, c.missing); err != nil {
+			return err
+		}
 	}
 
 	if c.route != nil {

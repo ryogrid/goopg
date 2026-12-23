@@ -1966,12 +1966,12 @@ func (o *lockRowsOp) anotherRealUpdaterArrived(h storage.HeapTupleHeader) bool {
 
 // epqRecheckFilter reads the heap tuple at (rel, ptr), decodes it using
 // o.filterCols, and re-evaluates o.filterPred. Returns true (skip) when the
-// predicate fails or the tuple cannot be read. Returns false (keep) when the
+// predicate fails or there is no tuple any more. Returns false (keep) when the
 // predicate passes — side-effecting quals fire as a result.
 func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemPointer) (skip bool, err error) {
 	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 	if err != nil {
-		return true, nil
+		return false, err
 	}
 	slot.RLock()
 	tup, gerr := storage.PageGetHeapTuple(slot.Page(), ptr.Offset)
@@ -1982,7 +1982,7 @@ func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemP
 	}
 	row, decErr := DecodeHeapTupleRow(o.filterCols, tup, nil)
 	if decErr != nil {
-		return true, nil
+		return false, unreadableTuple(rel, ptr, decErr)
 	}
 	applyEnumColumns(row, o.ctx.enumColumns(o.filterCols))
 	pv, perr := evalExpr(o.filterPred, row, o.ctx)
@@ -1997,7 +1997,7 @@ func (o *lockRowsOp) epqRecheckFilter(rel storage.RelFileNode, ptr storage.ItemP
 
 // refetchRow reads and decodes the heap tuple at (rel, ptr) using the table
 // columns from o.plan.Locks. Returns nil when the relation is not in the lock
-// list or the tuple cannot be decoded.
+// list or there is no tuple any more.
 func (o *lockRowsOp) refetchRow(rel storage.RelFileNode, ptr storage.ItemPointer) (Row, error) {
 	var cols []catalog.Column
 	for i := range o.plan.Locks {
@@ -2023,7 +2023,7 @@ func (o *lockRowsOp) refetchRow(rel storage.RelFileNode, ptr storage.ItemPointer
 	row := make(Row, len(cols))
 	natts := int(tup.Header.Infomask2 & 0x07FF)
 	if err := DecodeRowIntoMctxPGTuple(row, cols, tup.Data, tup.Bitmap, natts, nil); err != nil {
-		return nil, err
+		return nil, unreadableTuple(rel, ptr, err)
 	}
 	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return cloneRowOwned(row), nil

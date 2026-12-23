@@ -143,7 +143,7 @@ func (o *ddlOp) findUserOperator(im *catalog.InMemory, schema, name, left, right
 	l, r := operandTypeOID(o.ctx, left), operandTypeOID(o.ctx, right)
 	for _, op := range im.ListUserOperators(db) {
 		if opl, opr := op.OperandOIDs(); op.Name == name && opl == l && opr == r &&
-			strings.EqualFold(userOperatorSchema(im, op), schema) {
+			userOperatorSchema(im, op) == schema {
 			return op
 		}
 	}

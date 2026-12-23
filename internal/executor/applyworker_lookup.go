@@ -195,8 +195,9 @@ func applyFindTupleByIndex(ctx *Context, rel storage.RelFileNode, tbl *catalog.T
 	err = tree.RangeScan(lo, hi, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
+		var bad error
 		s.RLock()
 		eachHeapChainMember(s.Page(), ptr.Offset, func(t storage.HeapTuple, mslot uint16) bool {
 			if !transam.TupleVisibleSubxact(t.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
@@ -206,14 +207,16 @@ func applyFindTupleByIndex(ctx *Context, rel storage.RelFileNode, tbl *catalog.T
 			if skip != nil && here == *skip {
 				return false
 			}
-			if err := DecodeHeapTupleRowInto(scanRow, cols, t, nil); err == nil && rowMatchesKeyCollated(scanRow, keyRow, colls) {
+			if err := DecodeHeapTupleRowInto(scanRow, cols, t, nil); err != nil {
+				bad = unreadableTuple(rel, here, err)
+			} else if rowMatchesKeyCollated(scanRow, keyRow, colls) {
 				found = &applyFoundTuple{ptr: here, row: append(Row(nil), scanRow...), xmin: uint32(t.Header.Xmin)}
 			}
 			return false
 		})
 		s.RUnlock()
 		ctx.Pool.Unpin(s)
-		return found == nil, nil
+		return found == nil, bad
 	})
 	if err != nil {
 		return nil, true, err
@@ -249,54 +252,14 @@ func applyIndexHasEntryFor(ctx *Context, idx *catalog.Index, tbl *catalog.Table,
 // applyFindTupleSeq is RelationFindReplTupleSeq: the first visible heap
 // row matching keyRow.
 func applyFindTupleSeq(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, keyRow Row, colls []*collate.Collator, skip *storage.ItemPointer) (*applyFoundTuple, error) {
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return nil, err
-	}
-	scanRow := make(Row, len(cols))
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return nil, err
+	var found *applyFoundTuple
+	err := scanHeap(ctx, rel, cols, ctx.tupleVisible, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
+		if (skip == nil || ptr != *skip) && rowMatchesKeyCollated(row, keyRow, colls) {
+			found = &applyFoundTuple{ptr: ptr, row: row, xmin: uint32(tuple.Header.Xmin)}
 		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			return nil, err
-		}
-		for slot := uint16(1); slot <= uint16(count); slot++ {
-			tup, err := storage.PageGetHeapTuple(page, slot)
-			if err != nil {
-				continue
-			}
-			if !transam.TupleVisibleSubxact(tup.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
-				continue
-			}
-			if err := DecodeHeapTupleRowInto(scanRow, cols, tup, nil); err != nil {
-				continue
-			}
-			if skip != nil && skip.Block == blk && skip.Offset == slot {
-				continue
-			}
-			if rowMatchesKeyCollated(scanRow, keyRow, colls) {
-				out := &applyFoundTuple{ptr: storage.ItemPointer{Block: blk, Offset: slot}, row: append(Row(nil), scanRow...), xmin: uint32(tup.Header.Xmin)}
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				return out, nil
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return nil, nil
+		return found != nil, nil
+	})
+	return found, err
 }
 
 // applyDeleteTuple stamps xmax on the located tuple (simple_table_tuple_delete).

@@ -106,6 +106,9 @@ func TestPort_StatementPermissions(t *testing.T) {
 		// Rights on columns.
 		{"SELECT id, k FROM colp WHERE k = 1 ORDER BY id", ""},
 		{"SELECT count(*) FROM colp", ""},
+		{"SELECT public.colp.id FROM public.colp", ""},
+		{"SELECT public.colp.id FROM colp", ""},
+		{"SELECT public.colp.s FROM colp", no + "table colp"},
 		{"SELECT s FROM colp", no + "table colp"},
 		{"SELECT id FROM colp WHERE s = 'a'", no + "table colp"},
 		{"SELECT id AS s FROM colp ORDER BY s", ""},

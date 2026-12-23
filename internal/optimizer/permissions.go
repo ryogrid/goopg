@@ -416,7 +416,7 @@ func (c *permCollector) rangeVar(rv parser.RangeVar, sc, level *permScope) []per
 			c.from(rv.Subquery.FromExprs, rv.Subquery.From, in, level)
 			return in.rels
 		}
-		if rv.GroupedJoinAliased {
+		if rv.AliasedJoin() {
 			in := &permScope{parent: sc}
 			c.from(rv.Subquery.FromExprs, rv.Subquery.From, in, level)
 			j := permRel{alias: rv.Alias, parts: in.rels}
@@ -749,7 +749,7 @@ func (r *permRel) answersTo(schema, name string) bool {
 	if r.alias != "" {
 		return schema == "" && strings.EqualFold(r.alias, name)
 	}
-	return strings.EqualFold(r.table, name) && (schema == "" || strings.EqualFold(r.schema, schema))
+	return strings.EqualFold(r.table, name) && (schema == "" || r.schema == "" || r.schema == schema)
 }
 
 // column marks column name as read and reports whether r has it.

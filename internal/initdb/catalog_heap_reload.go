@@ -313,7 +313,7 @@ func reloadUserSchemasFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMem
 				tid: catalog.SchemaHeapTID{Block: uint32(ns.tid.Block), Offset: ns.tid.Offset}}
 			continue
 		}
-		live[strings.ToLower(ns.name)] = true
+		live[ns.name] = true
 		cat.RegisterSchemaDuringRecovery(ns.name, ns.oid, nsDB)
 		if ns.owner != 0 {
 			cat.SetSchemaOwnerDuringRecovery(ns.name, ns.owner, nsDB)
@@ -400,7 +400,7 @@ func reloadBootstrapSchemaRows(cat *catalog.InMemory, bootRows map[uint32]bootst
 			cat.HideBootstrapSchemaDuringRecovery(name, nsDB)
 			continue
 		}
-		if !strings.EqualFold(row.name, name) {
+		if row.name != name {
 			cat.HideBootstrapSchemaDuringRecovery(name, nsDB)
 		}
 		cat.RegisterSchemaDuringRecovery(row.name, oid, nsDB)
@@ -593,7 +593,13 @@ func loadInheritanceFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 	for childOID, edges := range byChild {
 		childTbl, _, ok := tableOfHeapRow(cat, childOID, heapDBOid)
 		if !ok || childTbl == nil {
-			continue // child dropped since the rows were written
+			nsDBOid := catalog.NamespaceDBOid(heapDBOid)
+			if idx, ok := cat.LookupIndexByOID(childOID, nsDBOid); ok {
+				if _, ok := cat.LookupIndexByOID(edges[0].parent, nsDBOid); ok {
+					idx.PartitionParentOID = edges[0].parent
+				}
+			}
+			continue // else dropped since the rows were written
 		}
 		sort.Slice(edges, func(i, j int) bool { return edges[i].seqno < edges[j].seqno })
 		parents := make([]uint32, 0, len(edges))
@@ -1314,7 +1320,8 @@ func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog
 		}
 		return s, true, nil
 	}
-	stmts, perr := parser.Parse(evAction)
+	text, marked := parser.ReadViewQuery(evAction)
+	stmts, perr := parser.Parse(text)
 	if perr != nil {
 		return nil, false, perr
 	}
@@ -1324,6 +1331,9 @@ func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog
 	s, sok := stmts[0].(*parser.SelectStmt)
 	if !sok {
 		return nil, false, fmt.Errorf("not a query")
+	}
+	if !marked {
+		parser.KeepOldJoinOrder(s)
 	}
 	return s, false, nil
 }
@@ -1593,7 +1603,7 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 			continue
 		}
 		tbl.View = sel
-		tbl.ViewDef = r.evAction
+		tbl.ViewDef, _ = parser.ReadViewQuery(r.evAction)
 		// M0123-S3 sub-slice 2c: a canonical ev_action restores relhasrules=true so
 		// a re-emitted pg_class row (post-restart ALTER re-sync) stays consistent
 		// with the row the standby already replayed at CREATE VIEW time.
@@ -2072,10 +2082,10 @@ func reloadUserRoutinesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory
 // reloadUserRoutinesFromHeapForDBMode is reloadUserRoutinesFromHeapForDB; with
 // replay set it is a running standby's catalog refresh (M0149-0032a): only
 // rows whose xmin committed count, routines already registered are left as
-// they are, a registered user routine of this database whose row is gone
-// (a replayed DROP FUNCTION / DROP SCHEMA CASCADE) is unregistered, and a
-// PostgreSQL primary's pg_proc row — which carries no goopg Routine JSON in
-// proargdefaults — is decoded from its real columns (pgProcRowRoutine).
+// they are, and a registered user routine of this database whose row is gone
+// (a replayed DROP FUNCTION / DROP SCHEMA CASCADE) is unregistered. A row that
+// PostgreSQL wrote — which carries no goopg Routine JSON in proargdefaults — is
+// decoded from its real columns (pgProcRowRoutine).
 func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, replay bool) error {
 	rs := cat.Routines()
 	if rs == nil {
@@ -2103,16 +2113,22 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 			body := decoded[25].StringValue() // prosrc
 			r, derr := executor.DecodePGProcArgMeta(meta, body)
 			if derr != nil {
-				// A C function with defaults is in PG's layout here too
-				// (argDefaultsDatum).
-				isC := !decoded[26].IsNull() && uint32(decoded[4].Int) == 13
-				if !replay && !isC {
+				// A row that PostgreSQL wrote, or a C function's with defaults,
+				// which is in PG's layout here too (argDefaultsDatum).
+				if strings.HasPrefix(meta, `{"`) {
 					return nil, false, derr
 				}
 				var ok bool
 				if r, ok = pgProcRowRoutine(cat, decoded); !ok {
-					return nil, false, errSkipBuiltinRow
+					if replay {
+						return nil, false, errSkipBuiltinRow
+					}
+					return nil, false, fmt.Errorf("goopg cannot read function %q", decoded[1].StringValue())
 				}
+			}
+			// The JSON has the name the schema had when it was written.
+			if name := cat.SchemaNameForOID(uint32(decoded[2].Int)); name != "" {
+				r.Schema = name
 			}
 			r.Probin = decoded[26].StringValue()
 			// B2.2 slice 2: prokind='a' rows are aggregates — they belong to
@@ -2400,17 +2416,13 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if ownTbl, _, ok2 := tableOfHeapRow(cat, dep.refobjid, heapDBOid); ok2 && ownTbl != nil &&
 				int(dep.refsubid) >= 1 && int(dep.refsubid) <= len(ownTbl.Columns) {
 				col := &ownTbl.Columns[dep.refsubid-1]
-				ownName := ownTbl.Name
-				if ownTbl.Schema != "" && ownTbl.Schema != "public" {
-					ownName = ownTbl.Schema + "." + ownTbl.Name
-				}
-				p.OwnedBy = ownName + "." + col.Name
+				p.OwnerTable, p.OwnerColumn = ownTbl.OID, col.Name
 				if col.IdentityColumn {
 					p.IdentityKind = 1
 					if col.IdentityAlways {
 						p.IdentityKind = 2
 					}
-				} else {
+				} else if col.LoadedHasDef {
 					// Serial spelling derives from the base int type; the
 					// auto-increment INSERT path keys on Type.Name.
 					switch strings.ToLower(col.Type.Name) {
@@ -2443,6 +2455,13 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		}
 		executor.SeedSequenceHeapTID(name, dbOid, seqrelid,
 			catalog.SchemaHeapTID{Block: uint32(sr.tid.Block), Offset: sr.tid.Offset}, p)
+	}
+	if !onlyNew {
+		nsDBOid := catalog.NamespaceDBOid(heapDBOid)
+		if names := executor.AdoptColumnSequences(cat, nsDBOid); len(names) > 0 {
+			slog.Warn("an earlier version of the server did not store the definition of sequences outside the schema public; each goes on after the largest value of its column, with the default options",
+				"sequences", strings.Join(names, ", "))
+		}
 	}
 	return nil
 }
@@ -3912,6 +3931,92 @@ func reloadPoliciesFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 	return nil
 }
 
+// reloadTriggersFromHeap puts the pg_trigger rows on their tables, in place of
+// what is there: a running standby calls it again.
+func reloadTriggersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog, heapDBOid uint32, committedOnly bool) error {
+	cols := executor.PGTriggerColumnsPG18()
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 2620, Fork: storage.MainFork}
+	rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_trigger",
+		func(ht storage.HeapTuple, tid storage.ItemPointer) (any, bool, error) {
+			d := make(executor.Row, len(cols))
+			if derr := executor.DecodeRowIntoMctxPGTuple(d, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil); derr != nil {
+				slog.Warn("a trigger cannot be read and will not fire", "database", heapDBOid, "tid", tid, "err", derr)
+				return nil, false, derr
+			}
+			return d, committedOnly, nil
+		})
+	if err != nil {
+		return err
+	}
+	nsDBOid := catalog.NamespaceDBOid(heapDBOid)
+	triggers, internal := map[uint32][]catalog.Trigger{}, map[uint32][]catalog.Trigger{}
+	var withRows []*catalog.Table
+rows:
+	for _, raw := range rows {
+		d := raw.(executor.Row)
+		oid := func(i int) uint32 { return uint32(d[i].Int) }
+		tbl, ok := cat.LookupTableByOID(oid(1), nsDBOid)
+		if !ok || tbl == nil {
+			continue
+		}
+		withRows = append(withRows, tbl)
+		t := catalog.Trigger{OID: oid(0), TableOID: tbl.OID, ParentOID: oid(2), Name: d[3].StringValue(), FuncOID: oid(4),
+			Internal: d[7].BoolValue(), ConstrRelOID: oid(8), ConstrIndOID: oid(9), ConstraintOID: oid(10),
+			IsConstraint: oid(10) != 0 && !d[7].BoolValue(), Deferrable: d[11].BoolValue(), InitDeferred: d[12].BoolValue()}
+		t.SetTGType(int(d[5].Int))
+		if mode := d[6].StringValue(); mode != "" {
+			t.Enabled = mode[0]
+		}
+		for _, a := range int2VectorDatumAttnums(d[14]) {
+			if a < 1 || int(a) > len(tbl.Columns) {
+				slog.Warn("a trigger names a column that does not exist and will not fire", "trigger", t.Name, "table", tbl.Name, "column", a)
+				continue rows
+			}
+			t.UpdateColumns = append(t.UpdateColumns, tbl.Columns[a-1].Name)
+		}
+		if n := int(d[13].Int); n > 0 {
+			args := d[15].StringValue()
+			if d[15].Kind == executor.KindBytes {
+				args = string(d[15].BytesValue())
+			}
+			t.Args = strings.SplitN(args, "\x00", n+1)
+			t.Args = t.Args[:min(n, len(t.Args))]
+		}
+		if !d[17].IsNull() {
+			t.OldTransitionTable = d[17].StringValue()
+		}
+		if !d[18].IsNull() {
+			t.NewTransitionTable = d[18].StringValue()
+		}
+		if !d[16].IsNull() {
+			t.StoredWhen = d[16].StringValue()
+			names := make([]string, len(tbl.Columns))
+			for i, c := range tbl.Columns {
+				names[i] = c.Name
+			}
+			if t.WhenExpr, t.WhenSQL, err = nodes.DecodeTriggerQual(t.StoredWhen, names); err != nil {
+				t.WhenExpr = nil
+				slog.Warn("the WHEN condition of a trigger is not supported; firing it raises an error", "trigger", t.Name, "table", tbl.Name, "err", err)
+			}
+		}
+		if t.Internal && executor.IsConstraintTriggerFunction(t.FuncOID) {
+			internal[tbl.OID] = append(internal[tbl.OID], t)
+			continue
+		}
+		if r := cat.Routines().LookupByOID(t.FuncOID); r != nil {
+			t.FuncName, t.FuncSchema = r.Name, r.Schema
+		} else if t.FuncName = executor.BuiltinTriggerFunctionName(t.FuncOID); t.FuncName == "" {
+			t.FuncName = strconv.Itoa(int(t.FuncOID))
+			slog.Warn("the function of a trigger does not exist; firing the trigger raises an error", "trigger", t.Name, "table", tbl.Name, "function", t.FuncOID)
+		}
+		triggers[tbl.OID] = append(triggers[tbl.OID], t)
+	}
+	for _, tbl := range append(cat.TablesWithTriggers(nsDBOid), withRows...) {
+		tbl.Triggers, tbl.InternalTriggers = triggers[tbl.OID], internal[tbl.OID]
+	}
+	return nil
+}
+
 // reloadUserPublicationsFromHeap is B3.3's publication reload — the generic
 // heap-scan replacement for the pg_publication half of the retired
 // replayPubSubDDLRecords scanner (kinds 50-52; subscription kinds 53-55 stay
@@ -4712,6 +4817,9 @@ func (r *Runtime) RefreshCatalogAfterReplay(dbOid uint32) error {
 	}
 	// Routines the primary created or dropped (M0149-0032a).
 	if err := reloadUserRoutinesFromHeapForDBMode(r.StorageMgr, cat, clog, heapDB, true); err != nil {
+		return err
+	}
+	if err := reloadTriggersFromHeap(r.StorageMgr, cat, clog, heapDB, true); err != nil {
 		return err
 	}
 	// Publications the primary created or dropped, so the standby's

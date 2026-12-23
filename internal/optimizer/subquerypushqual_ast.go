@@ -517,7 +517,7 @@ func groupedBodyColumn(x *pushQualItem, cr *parser.ColumnRef) (parser.Expr, bool
 }
 
 func sameColumnRef(a, b *parser.ColumnRef) bool {
-	return a != nil && b != nil && strings.EqualFold(a.Schema, b.Schema) &&
+	return a != nil && b != nil && a.Schema == b.Schema &&
 		strings.EqualFold(a.Table, b.Table) && strings.EqualFold(a.Column, b.Column)
 }
 

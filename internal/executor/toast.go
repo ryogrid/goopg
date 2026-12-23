@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -96,7 +97,10 @@ func AdvanceToastOIDCounterPast(used uint32) {
 // if toastRel has no on-disk file yet (the owning table has never TOASTed
 // a value), so callers can skip the scan entirely without risking the
 // smgr "NBlocks recreates a removed file" pitfall.
-func MaxToastChunkIDInRel(pool *storage.Pool, toastRel storage.RelFileNode) (uint32, bool, error) {
+//
+// Only the chunk_id is read, so a chunk with damaged data counts too. If a
+// chunk_id cannot be read, the error is returned with the maximum of the others.
+func MaxToastChunkIDInRel(pool *storage.Pool, toastRel storage.RelFileNode) (max uint32, found bool, err error) {
 	if pool == nil || !pool.Exists(toastRel) {
 		return 0, false, nil
 	}
@@ -104,40 +108,56 @@ func MaxToastChunkIDInRel(pool *storage.Pool, toastRel storage.RelFileNode) (uin
 	if err != nil {
 		return 0, false, err
 	}
-	var max uint32
-	var found bool
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+	var errs []error
+	readPage := func(blk storage.BlockNumber) error {
 		slot, err := pool.Pin(storage.BufferTag{Rel: toastRel, Block: blk})
 		if err != nil {
-			return 0, false, err
+			return err
 		}
+		defer pool.Unpin(slot)
 		slot.RLock()
+		defer slot.RUnlock()
 		page := slot.Page()
 		if storage.IsNew(page) {
-			slot.RUnlock()
-			pool.Unpin(slot)
-			continue
+			return nil
 		}
-		count, _ := storage.PageLinePointerCount(page)
+		count, err := storage.PageLinePointerCount(page)
+		if err != nil {
+			return &ExecError{Code: "XX001", Message: fmt.Sprintf("invalid page in block %d of relation %d: %v", blk, toastRel.RelOid, err)}
+		}
 		for s := uint16(1); s <= uint16(count); s++ {
-			t, err := storage.PageGetHeapTuple(page, s)
+			id, err := toastChunkID(page, s)
+			if errors.Is(err, storage.ErrUnsupportedItem) {
+				continue // not a tuple: unused, dead or redirected
+			}
 			if err != nil {
+				errs = append(errs, unreadableTuple(toastRel, storage.ItemPointer{Block: blk, Offset: s}, err))
 				continue
 			}
-			row, err := DecodeHeapTupleRow(toastCols, t, nil)
-			if err != nil || len(row) < 1 || row[0].Kind != KindInt {
-				continue
-			}
-			id := uint32(row[0].Int)
 			if !found || id > max {
-				max = id
-				found = true
+				max, found = id, true
 			}
 		}
-		slot.RUnlock()
-		pool.Unpin(slot)
+		return nil
 	}
-	return max, found, nil
+	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+		if err := readPage(blk); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return max, found, errors.Join(errs...)
+}
+
+// toastChunkID reads the first column of a tuple of a TOAST table.
+func toastChunkID(page storage.Page, slot uint16) (uint32, error) {
+	t, err := storage.PageGetHeapTupleNoCopy(page, slot)
+	if err != nil {
+		return 0, err
+	}
+	if len(t.Data) < 4 || len(t.Bitmap) > 0 && t.Bitmap[0]&1 == 0 {
+		return 0, errors.New("it has no chunk_id")
+	}
+	return binary.LittleEndian.Uint32(t.Data), nil
 }
 
 // SeedToastOIDCounter scans the TOAST relations for every main-table
@@ -149,18 +169,21 @@ func MaxToastChunkIDInRel(pool *storage.Pool, toastRel storage.RelFileNode) (uin
 // pass one entry per user table (e.g. cat.RelFileNode(tbl) for each table
 // in cat.AllTables()); scanning a table that never TOASTed anything is
 // cheap (MaxToastChunkIDInRel short-circuits on Pool.Exists).
+//
+// An error does not end the scan: the counter must pass every chunk_id that
+// can be read, or a new value would take that of an old one.
 func SeedToastOIDCounter(pool *storage.Pool, mainRels []storage.RelFileNode) error {
+	var errs []error
 	for _, mainRel := range mainRels {
-		toastRel := ToastRelFor(mainRel)
-		max, found, err := MaxToastChunkIDInRel(pool, toastRel)
+		max, found, err := MaxToastChunkIDInRel(pool, ToastRelFor(mainRel))
 		if err != nil {
-			return fmt.Errorf("seed TOAST OID counter for rel %d: %w", mainRel.RelOid, err)
+			errs = append(errs, fmt.Errorf("seed TOAST OID counter for rel %d: %w", mainRel.RelOid, err))
 		}
 		if found {
 			AdvanceToastOIDCounterPast(max)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // toastRelOIDOffset is added to the main-heap RelOid to derive the TOAST
@@ -555,8 +578,10 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 				continue
 			}
 			row, err := DecodeHeapTupleRow(toastCols, t, nil)
-			if err != nil || len(row) < 3 {
-				continue
+			if err != nil {
+				slot.RUnlock()
+				ctx.Pool.Unpin(slot)
+				return nil, unreadableTuple(toastRel, storage.ItemPointer{Block: blk, Offset: s}, err)
 			}
 			if row[0].Kind != KindInt || uint32(row[0].Int) != oid {
 				continue
@@ -592,7 +617,10 @@ func DetoastValue(ctx *Context, toastRel storage.RelFileNode, pointer []byte) ([
 		ctx.Pool.Unpin(slot)
 	}
 	result := make([]byte, 0, totalLen)
-	for _, c := range chunks {
+	for seq, c := range chunks {
+		if c == nil {
+			return nil, &ExecError{Code: "XX001", Message: fmt.Sprintf("missing chunk number %d for toast value %d in pg_toast_%d", seq, oid, toastRel.RelOid-toastRelOIDOffset)}
+		}
 		result = append(result, c...)
 	}
 	if compressed {

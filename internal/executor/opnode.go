@@ -351,6 +351,7 @@ type limitState struct {
 	inTiesPhase    bool
 	childPlan      optimizer.Node
 	childOpen      bool // the child was opened: not with LIMIT 0
+	boundErr       error
 	ctx            *Context
 }
 
@@ -695,16 +696,16 @@ func opOpen(tree *opTreeSlab, idx int32, ctx *Context) error {
 		s.inTiesPhase = false
 		s.tieKeyVals = nil
 		s.ctx = ctx
-		var err error
-		s.limitCount, s.offsetCount, err = evalLimitBounds(s.limitExprIdx, s.offsetExprIdx, s.withTies,
+		s.limitCount, s.offsetCount, s.boundErr = evalLimitBounds(s.limitExprIdx, s.offsetExprIdx,
 			func(idx int32) (Datum, error) {
 				if idx == noExpr {
 					return NullDatum, nil
 				}
 				return evalFastExpr(tree.exprs, idx, nil, ctx)
 			})
-		if err != nil {
-			return err
+		if s.boundErr != nil {
+			s.childOpen = false
+			return nil
 		}
 		s.childOpen = s.limitCount != 0
 		if !s.childOpen {
@@ -948,6 +949,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 // WITH TIES support added M0097-0042.
 func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	s := n.state.(*limitState)
+	if s.boundErr != nil {
+		return s.boundErr
+	}
 	if !s.childOpen {
 		return EOF
 	}

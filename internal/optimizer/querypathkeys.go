@@ -84,6 +84,7 @@ package optimizer
 // So: derivation live and tested, gate complete, generation WIDENED.
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -488,24 +489,27 @@ func groupingSetsClauseItems(s *parser.SelectStmt) []presearchSortItem {
 
 // distinctClauseItems is `parse->distinctClause`.
 //
-// `DISTINCT ON (…)` is the written list, in order (`transformDistinctOnClause`
-// requires the ORDER BY prefix to match it, and goopg enforces that at
-// planner.go:2016-2038). Plain `DISTINCT` is `transformDistinctClause`: every
+// For `DISTINCT ON (…)` see distinctOnClause. Plain `DISTINCT` is `transformDistinctClause`: every
 // ORDER BY item first, in ORDER BY order and with ORDER BY's directions, then
 // the remaining target-list entries with default ordering — which is why
 // `SELECT DISTINCT a, b … ORDER BY b` distinguishes on (b, a).
 func distinctClauseItems(s *parser.SelectStmt) []presearchSortItem {
 	if len(s.DistinctOn) > 0 {
-		sorts := sortClauseItems(s)
-		items := make([]presearchSortItem, 0, len(s.DistinctOn))
-		for i, e := range s.DistinctOn {
-			it := defaultSortItem(e)
-			// The validated ORDER BY prefix supplies the direction, exactly as
-			// `transformDistinctOnClause` reuses the matching sortClause entry.
-			if i < len(sorts) {
-				it.desc, it.nullsFirst = sorts[i].desc, sorts[i].nullsFirst
+		// The matching items of the ORDER BY first, with their directions
+		// (transformDistinctOnClause).
+		var items []presearchSortItem
+		has := func(list []presearchSortItem, e parser.Expr) bool {
+			return slices.ContainsFunc(list, func(it presearchSortItem) bool { return parserSortExprEqual(it.expr, e, s) })
+		}
+		for _, it := range sortClauseItems(s) {
+			if slices.ContainsFunc(s.DistinctOn, func(e parser.Expr) bool { return parserSortExprEqual(it.expr, e, s) }) {
+				items = append(items, it)
 			}
-			items = append(items, it)
+		}
+		for _, e := range s.DistinctOn {
+			if !has(items, e) {
+				items = append(items, defaultSortItem(e))
+			}
 		}
 		return items
 	}
@@ -658,7 +662,7 @@ func parserSortExprEqual(a, b parser.Expr, s *parser.SelectStmt) bool {
 	}
 	return strings.EqualFold(ac.Column, bc.Column) &&
 		strings.EqualFold(ac.Table, bc.Table) &&
-		strings.EqualFold(ac.Schema, bc.Schema)
+		ac.Schema == bc.Schema
 }
 
 // hasUsefulPathkeys is `has_useful_pathkeys` (pathkeys.c:2319), complete: is

@@ -54,3 +54,61 @@ select x, y from v4 order by x;`
 		t.Errorf("goopg:\n%s\nPG 18.3:\n%s", g, pg)
 	}
 }
+
+// TestPort_ViewJoinColumnsRestart: the columns of a stored * over JOIN USING
+// stay in PostgreSQL's order through a restart, CREATE OR REPLACE and a rename,
+// and the mark that says so in the stored text is not shown.
+func TestPort_ViewJoinColumnsRestart(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping server test in short mode")
+	}
+	repo := repoRoot(t)
+	tapnode.Available(t, repo)
+	const from = " from a, b join c using (id)"
+	setup := `create table a (x int, aid int); insert into a values (1, 2);
+create table b (y int, id int); insert into b values (3, 4);
+create table c (z int, id int); insert into c values (5, 4);
+create view v as select *` + from + `;
+create view vv as select * from v;
+create materialized view m as select *` + from + `;
+create view r as select 0 zero;
+create or replace view r as select 0 zero, s.* from (select *` + from + `) s(p, q, r, s, t);
+create view n (c1, c2, c3, c4, c5) as select *` + from + `;
+alter view n rename column c2 to d2;
+alter view v rename column z to w;`
+	query := `select * from v; select x, aid, id, y, w from v; select * from vv; select x, aid, id, y, z from vv;
+select * from m; select x, aid, id, y, z from m; select p, q, r, s, t from r; select c1, d2, c3, c4, c5 from n;`
+	results := map[string]string{}
+	for _, kind := range pgAndGoopg {
+		t.Run(kind.name, func(t *testing.T) {
+			n := kind.new(t, repo, "n")
+			n.Start()
+			n.SafePSQL("postgres", setup)
+			before := n.SafePSQL("postgres", query)
+			for range 2 { // the second time from rows that a restart read
+				n.Restart()
+				if after := n.SafePSQL("postgres", query); before != after {
+					t.Errorf("before the restart:\n%s\nafter:\n%s", before, after)
+				}
+				n.SafePSQL("postgres", "alter view v rename column w to w2; alter view v rename column w2 to w")
+			}
+			results[kind.name] = before
+			for _, name := range []string{"v", "vv", "m", "r", "n"} {
+				for _, pretty := range []string{"true", "false"} {
+					if def := n.SafePSQL("postgres", "select pg_get_viewdef('"+name+"'::regclass, "+pretty+")"); strings.Contains(def, "/*") {
+						t.Errorf("pg_get_viewdef(%s): %s", name, def)
+					}
+				}
+			}
+			// PostgreSQL reads the rules of relations with relhasrules only.
+			if kind.name == "goopg" {
+				if got := n.SafePSQL("postgres", "select count(*) from pg_class where relname in ('v', 'vv', 'm', 'r', 'n') and relhasrules"); got != "0" {
+					t.Errorf("%s views with a rule for PostgreSQL to read, stored as text", got)
+				}
+			}
+		})
+	}
+	if pg, g := results["pg18"], results["goopg"]; pg != "" && g != "" && pg != g {
+		t.Errorf("goopg:\n%s\nPG 18.3:\n%s", g, pg)
+	}
+}

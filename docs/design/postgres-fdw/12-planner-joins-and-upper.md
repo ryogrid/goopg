@@ -260,6 +260,9 @@ Change:
 - Errors by `errorMissingRTE` (parse_relation.c:3739): `invalid reference to FROM-clause entry for table "b"` with the DETAIL for a name hidden by an alias. Today it is "missing FROM-clause entry".
 - `JOIN ... USING (x) AS u` (`opt_alias_clause_for_join_using`) is a syntax error today and comes with the new node. So does 42702 for `(b JOIN c ON ...) y(a)` when a second column is called `a`.
 
+**Done so far**: the output columns of a join. `analyzer.JoinColumns` lists them as `transformFromClauseItem` does, for the analyzer and the planner: `*` over several FROM items, the order of `NATURAL JOIN`, and the
+three errors of USING. A view is stored as text with its `*`, so a view from before would have changed the meaning of its column names: `parser.StoreViewQuery` marks new texts, and a text without the mark keeps the old order.
+
 Size L, about 1500 lines changed; views store the parse tree, so their deparse and stored form must be checked. Doing less (a list of names for USING) corrects only the first query. The risk is
 in plans that change where FULL and RIGHT are now reduced: run the TPC plan captures.
 
