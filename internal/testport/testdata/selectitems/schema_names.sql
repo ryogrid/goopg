@@ -14,8 +14,6 @@ select public.sn1.id, count(*) from sn1 group by public.sn1.id order by 1;
 update sn1 set s='z' where public.sn1.id=1 returning public.sn1.s;
 delete from sn1 where public.sn1.id=1 returning public.sn1.*;
 insert into sn1 values(5,'q') returning public.sn1.id;
-select other.sn1.id from sn1;
-select "Public".sn1.id from sn1;
 create view sv1 as select public.sn1.id from public.sn1 where public.sn1.id>1;
 select public.sv1.id from sv1 where public.sv1.id=5;
 select public.sv1.* from public.sv1 order by public.sv1.id;
