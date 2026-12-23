@@ -868,7 +868,7 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 	if len(types) == 0 {
 		if sp, ok := child.PlanCatalog.(*catalog.SearchPathCatalog); ok && sp.ParamTypes != nil {
 			cp := *sp
-			cp.ParamTypes = nil
+			cp.ParamTypes, cp.ParamValues = nil, nil
 			child.PlanCatalog = &cp
 		}
 		return
@@ -880,7 +880,7 @@ func bindRoutineScope(child *Context, r *catalog.Routine, types []catalog.Type) 
 	base := ctxPlanCatalog(child)
 	if sp, ok := base.(*catalog.SearchPathCatalog); ok {
 		cp := *sp
-		cp.ParamTypes = declared
+		cp.ParamTypes, cp.ParamValues = declared, nil
 		child.PlanCatalog = &cp
 		return
 	}

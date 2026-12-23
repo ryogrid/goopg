@@ -307,6 +307,14 @@ So planning anew costs up to 20 % for a key lookup and about 330 µs for a small
 4. `pg_prepared_statements.generic_plans/custom_plans` (constant "0", `postmaster/conn_tx.go:875`) show what `choose_custom_plan` would have decided, also for exempt statements: 5 custom, then generic.
 5. Parse and Describe need types, not a plan. For statements that are not exempt they use `planForSchemaOnly` and the cache of parameter types, extended by the result columns; else each statement would be planned twice.
 
+**State after P15-6b.** `postmaster/plan_choice.go` holds the choice (`planChoice`, one per prepared statement of a session) and the exempt class (`valuesDoNotMatter`, kept with the cached plan).
+The values travel with the planning catalog (`SearchPathCatalog.ParamValues`, as `ParamTypes` does), so `$n` is a constant for every consumer from the start; postgres_fdw and `rexpr` have no parameters of their own any more. Deviations:
+- UPDATE, DELETE and MERGE have no cost in goopg. If the values matter to such a statement it keeps custom plans; PostgreSQL may change to the generic one.
+- Parse still makes and caches a generic plan where it needs a row type (step 5 only for the parameter types): the plan is used again when the choice falls on the generic one.
+- EXPLAIN through the extended protocol always has the values, as in PostgreSQL. A statement of an SQL function is planned at each call, with the values unless `force_generic_plan` is set.
+- An UPDATE or DELETE with a constant false condition still scans its table: the `Result` exists for SELECT only.
+- `pg_prepared_statements` lists the statements of PREPARE, not those of the protocol.
+
 The class is found once per text and kept with the parameter types. Gate: `pgbench -M simple`, `extended` and `prepared` within 2 % (document 15 §6), and the join above, whose loss in `extended` is expected and reported, not hidden.
 
 **What a shared plan may hold.** Today a literal is converted when the statement runs. With §5 and folding its *value* is in the plan, and the key must contain everything that conversion reads:

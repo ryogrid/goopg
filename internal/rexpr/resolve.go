@@ -28,13 +28,6 @@ type Rel struct {
 	Tableoid bool
 }
 
-// ParamValue is the value a custom plan binds a parameter to, as input text of
-// the parameter's type.
-type ParamValue struct {
-	Text   string
-	IsNull bool
-}
-
 // Scope is what expressions are resolved against.
 type Scope struct {
 	Catalog *Catalog
@@ -44,9 +37,6 @@ type Scope struct {
 	// unresolved.
 	Settings func(name string) (string, bool)
 	Now      time.Time
-	// Bound supplies the values of a custom plan's parameters; nil, or a false
-	// second result, keeps the parameter ($1::type).
-	Bound func(id int) (ParamValue, bool)
 	// Outer supplies type, typmod and collation of a value set by an enclosing
 	// query level. Without it a collatable outer value stays unresolved.
 	Outer func(e optimizer.Expr) (Base, bool)

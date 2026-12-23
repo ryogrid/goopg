@@ -1194,7 +1194,8 @@ func outerParamKeyType(e Expr) (catalog.Type, bool) {
 // a key unknown at plan time takes PG's `var_eq_non_const` average, which is
 // what `eqsel` computes when the other operand is a Param.
 func indexKeyEqSelectivity(stats *catalog.ColumnStats, key Expr, rawRows float64, typeName string) float64 {
-	if _, isOuter := outerParamKeyType(key); isOuter {
+	_, isOuter := outerParamKeyType(key)
+	if _, isParam := key.(*ParamRef); isOuter || isParam {
 		return varEqNonConstSelectivity(stats, rawRows)
 	}
 	return eqSelectivityForColumn(stats, key, rawRows, typeName)

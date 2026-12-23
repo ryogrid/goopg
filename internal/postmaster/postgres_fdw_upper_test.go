@@ -54,7 +54,7 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`\plan SELECT DISTINCT a FROM t1 ORDER BY a LIMIT 2`,
 		`SELECT max(n) FROM bad`,
 		`EXECUTE p(1, 2)`,
-		`EXECUTE p(3, 1)`,
+		`\ext SELECT a, count(*) FROM t1 WHERE id > $1::int GROUP BY a HAVING count(*) >= $1::int ORDER BY a LIMIT $2::int | 1 | 2`,
 	},
 	"the columns that only ORDER BY needs are fetched differently": {
 		`\plan SELECT count(*) FROM (SELECT a FROM t1 ORDER BY id LIMIT 3) s`,

@@ -84,6 +84,14 @@ func (f *folder) simplify(e Expr) (out Expr) {
 	}()
 	t := f.typer()
 	e = f.inlineConcat(t, e, allConst)
+	// A number beyond int4 keeps its cast: that makes restrictionKeyUsable refuse it as
+	// the key of an int4 index, which cannot hold it.
+	ic, isInt := args0(args).(*IntegerConst)
+	if c, ok := e.(*CastExpr); ok && allConst && c.Typmod == 0 && c.Assigned == nil && !(isInt && !ic.Wide && IntegerConstIsInt8(ic)) {
+		if target := f.c.TypeOID(catalog.Type{Name: c.TargetType}); target != 0 && target == t.typeOf(c.Operand) {
+			return c.Operand // coerce_type has nothing to do
+		}
+	}
 	p, result := f.procOf(t, e, args)
 	if p == nil || result == 0 || result == parsefunc.RecordOID || parsefunc.IsPolymorphic(result) {
 		return nil
@@ -144,6 +152,13 @@ func (f *folder) inlineConcat(t argTyper, e Expr, allConst bool) Expr {
 		}
 	}
 	return &c
+}
+
+func args0(args []Expr) Expr {
+	if len(args) == 0 {
+		return nil
+	}
+	return args[0]
 }
 
 func isPlainCall(e Expr) bool {
@@ -360,6 +375,17 @@ func NewTypedConst(pos int, typ, text string, isNull bool) Expr {
 		return &TypedStringLit{pos: pos, Type: typ, Value: text}
 	}
 	return &CastExpr{pos: pos, Operand: &StringConst{pos: pos, Value: text, Type: unknownType()}, TargetType: typ, SourceType: UnknownTypeName}
+}
+
+// HasConstForm tells whether a value of type t can be a constant of a plan: reg* types
+// depend on the catalogs, money on lc_monetary, and a record has no literal.
+func HasConstForm(t catalog.Type) bool {
+	switch name := strings.ToLower(strings.TrimSuffix(t.Name, "[]")); name {
+	case "", UnknownTypeName, "record", "money":
+		return false
+	default:
+		return !strings.HasPrefix(name, "reg") && !strings.HasPrefix(name, "any")
+	}
 }
 
 // LiteralSetting is the value that a setting has for the literals of the statement cat

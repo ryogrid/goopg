@@ -26688,6 +26688,8 @@ type SearchPathCatalog struct {
 	// ParamDeclaredType). An entry without a name is an undeclared parameter;
 	// nil when the statement has no declared types.
 	ParamTypes []Type
+	// ParamValues is an optimizer.ParamValues while a custom plan is made, else nil.
+	ParamValues any
 	// SnapshotPartitionDetachEpoch is the querying statement's snapshot
 	// partition-detach epoch (mvcc.Snapshot.PartitionDetachEpoch). The planner
 	// reads it via CurrentPartitionDetachEpoch to drop partition children that

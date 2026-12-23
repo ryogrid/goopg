@@ -6,6 +6,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -87,8 +88,17 @@ func evalConst(cat catalog.Catalog, e optimizer.Expr, typ catalog.Type, user boo
 		}
 		return nil, &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Pos: pos}
 	}
+	return constOf(ctx, cat, e.Pos(), typ, v), nil
+}
+
+// constOf is the literal that reads back as v under any settings, or nil.
+func constOf(ctx *Context, cat catalog.Catalog, pos int, typ catalog.Type, v Datum) optimizer.Expr {
+	name := typ.Name
+	if typ.IsArray {
+		name += "[]"
+	}
 	if v.IsNull() {
-		return optimizer.NewTypedConst(e.Pos(), typ.Name, "", true), nil
+		return optimizer.NewTypedConst(pos, name, "", true)
 	}
 	iso := *ctx
 	iso.GetSetting = func(name string) (string, bool) {
@@ -100,20 +110,51 @@ func evalConst(cat catalog.Catalog, e optimizer.Expr, typ catalog.Type, user boo
 		}
 		return "", false
 	}
-	out = optimizer.NewTypedConst(e.Pos(), typ.Name, OutputText(&iso, typ, v), false)
+	out := optimizer.NewTypedConst(pos, name, OutputText(&iso, typ, v), false)
 	for _, c := range []*Context{ctx, {CmdID: storage.InvalidCommandId, Catalog: ctx.Catalog, PlanCatalog: cat, CurrentDatabaseOid: ctx.CurrentDatabaseOid}} {
 		again, err := evalExprSlot(out, nil, c)
 		if err != nil {
-			return nil, nil
+			return nil
 		}
 		if typ.Name == "float8" || typ.Name == "float4" || typ.Name == "numeric" {
 			// These have more than one kind of Datum; the text is exact.
-			if OutputText(c, typ, again) != OutputText(ctx, typ, v) {
-				return nil, nil
+			if OutputText(&iso, typ, again) != OutputText(&iso, typ, v) {
+				return nil
 			}
 		} else if !foldedValuesIdentical(v, again) {
-			return nil, nil
+			return nil
 		}
 	}
-	return out, nil
+	return out
+}
+
+// ParamValues returns the constants that a custom plan has in place of the parameters
+// of ctx.
+func ParamValues(ctx *Context, cat catalog.Catalog) optimizer.ParamValues {
+	params := ctx.Params
+	types := parsefunc.NewCatalog(cat)
+	return func(n, pos int) (out optimizer.Expr) {
+		typ := optimizer.DeclaredParamType(cat, n)
+		if oid := types.TypeOID(typ); oid != 0 {
+			typ = catalog.Type{Name: types.GoopgTypeName(oid)}
+		}
+		if n < 1 || n > len(params) || !optimizer.HasConstForm(typ) {
+			return nil
+		}
+		defer func() {
+			if recover() != nil {
+				out = nil
+			}
+		}()
+		return constOf(ctx, cat, pos, typ, params[n-1])
+	}
+}
+
+// PlanTotalCost is the total cost that EXPLAIN shows for a statement.
+func PlanTotalCost(n optimizer.Node) float64 {
+	if x, ok := n.(*optimizer.Explain); ok {
+		n = x.Child
+	}
+	_, _, total, _ := explainCostFields(n, optimizer.EstimateRows(n))
+	return total
 }

@@ -84,9 +84,6 @@ var fdwScanDiffers = differs(map[string][]string{
 	"a scan that a false condition prevents is not started": {
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
 	},
-	"a condition on a NULL parameter is not found to be false while planning": {
-		`EXECUTE p(NULL)`, `\ext SELECT * FROM small WHERE a = $1::int | NULL`,
-	},
 	"goopg runs a subquery again with other cursors, or not at all for a value it had": {
 		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o`,
 		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,

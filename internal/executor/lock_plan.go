@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -193,7 +194,22 @@ func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation)
 // one, and locks its relations. ctx must be the function call's own: a table
 // rewritten since the outer statement began needs a newer snapshot.
 func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
-	return planLocked(ctx, func() (optimizer.Node, error) { return optimizer.Plan(stmt, ctxPlanCatalog(ctx)) })
+	return planLocked(ctx, func() (optimizer.Node, error) {
+		cat := ctxPlanCatalog(ctx)
+		// Each call makes its plan, so it makes a custom one.
+		if len(ctx.Params) > 0 && !generic(ctx) {
+			cat = optimizer.WithParamValues(cat, ParamValues(ctx, cat))
+		}
+		return optimizer.Plan(stmt, cat)
+	})
+}
+
+func generic(ctx *Context) bool {
+	if ctx.GetSetting == nil {
+		return false
+	}
+	mode, _ := ctx.GetSetting("plan_cache_mode")
+	return strings.EqualFold(mode, "force_generic_plan")
 }
 
 // planLocked makes a plan and locks its relations.

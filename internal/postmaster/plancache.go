@@ -57,6 +57,8 @@ type cachedPlan struct {
 	node  optimizer.Node
 	rels  []optimizer.PlanRelation
 	epoch uint64
+	// forAll says that the plan serves all values of the parameters (valuesDoNotMatter).
+	forAll bool
 }
 
 type planCacheShard struct {
@@ -134,19 +136,28 @@ func (pc *planCache) admit(key string) bool {
 // or a table may have been altered since it was made: an entry can be stored
 // after the Invalidate of a statement whose change it does not have yet.
 func (pc *planCache) Get(key string) (optimizer.Node, []optimizer.PlanRelation, bool) {
+	e, ok := pc.lookup(key)
+	return e.node, e.rels, ok
+}
+
+func (pc *planCache) lookup(key string) (cachedPlan, bool) {
 	s := &pc.shards[shardIndex(key)]
 	s.mu.RLock()
 	e, ok := s.entries[key]
 	s.mu.RUnlock()
 	if !ok || e.epoch != executor.ExclusiveLockEpoch() {
-		return nil, nil, false
+		return cachedPlan{}, false
 	}
-	return e.node, e.rels, true
+	return e, true
 }
 
 // Put stores node, planned after the lock epoch was epoch, under key. If the
 // shard is full, the oldest entry is evicted.
 func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
+	pc.put(key, cachedPlan{node: node, epoch: epoch})
+}
+
+func (pc *planCache) put(key string, e cachedPlan) {
 	// Admission filter first: this is the whole point, so it must run BEFORE
 	// the shard write lock is taken. Skipping a Put is always safe — the key
 	// maps deterministically to the same plan, so a skipped store loses at
@@ -154,7 +165,7 @@ func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
 	if !pc.admit(key) {
 		return
 	}
-	e := cachedPlan{node, optimizer.PlanRelations(node), epoch}
+	e.rels = optimizer.PlanRelations(e.node)
 	s := &pc.shards[shardIndex(key)]
 	s.mu.Lock()
 	defer s.mu.Unlock()

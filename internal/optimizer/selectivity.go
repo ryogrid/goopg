@@ -463,6 +463,12 @@ func statNumericEqual(a, b, typeName string) (eq, ok bool) {
 		}
 		return ca == cb, true
 	case "numeric", "decimal", "int2", "int4", "int8", "smallint", "integer", "int", "bigint":
+		// Every MCV is compared for every clause and index, and a Rat is slow.
+		if ia, err := strconv.ParseInt(a, 10, 64); err == nil {
+			if ib, err := strconv.ParseInt(b, 10, 64); err == nil {
+				return ia == ib, true
+			}
+		}
 		ra, okA := new(big.Rat).SetString(strings.TrimSpace(a))
 		rb, okB := new(big.Rat).SetString(strings.TrimSpace(b))
 		if !okA || !okB {

@@ -1613,7 +1613,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// to the chain rather than to a branch. It feeds the SETOP rel below
 		// and the ORDERED rel `wrapSetOpSortLimit` builds at the end, which
 		// were the last two producers still being handed a literal 0.
-		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset)
+		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset, cat)
 		s.OrderBy = nil
 		s.Limit = nil
 		s.Offset = nil
@@ -1895,7 +1895,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		// C-17: a grouping node's own trailing sort/limit belongs to the
 		// parenthesised operand it wraps; its fraction is this statement's.
-		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset))
+		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset, cat))
 		if err != nil {
 			return nil, err
 		}
@@ -2048,7 +2048,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// call `tryJoinSearch` already stamped it, and this assignment is
 		// the same pure `searchTupleFraction` call, just earlier and
 		// unconditional.
-		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset)
+		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, cat)
 		ctx.rootCheapestTotal = needsAggregateStage(s, ctx, cat)
 	}
 
@@ -2833,15 +2833,17 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	deduplicates := (s.Distinct || len(s.DistinctOn) > 0) && !distinctDone
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
 		var lim, off Expr
+		limCtx := *ctx // the context after a grouping has no catalog
+		limCtx.cat = cat
 		if s.Limit != nil {
-			e, err := resolveLimitCount(s, ctx)
+			e, err := resolveLimitCount(s, &limCtx)
 			if err != nil {
 				return nil, err
 			}
 			lim = e
 		}
 		if s.Offset != nil {
-			e, err := resolveLimit(s.Offset, ctx, "OFFSET")
+			e, err := resolveLimit(s.Offset, &limCtx, "OFFSET")
 			if err != nil {
 				return nil, err
 			}
@@ -6526,7 +6528,7 @@ func resolveLimit(e parser.Expr, ctx *resolveContext, clause string) (Expr, erro
 	if c, ok := r.(*StringConst); ok {
 		return &CastExpr{pos: r.Pos(), Operand: c, TargetType: "int8", SourceType: UnknownTypeName}, nil
 	}
-	return r, nil
+	return foldValue(r, ctx.cat)
 }
 
 // planValuesSubquery plans a `(VALUES (r1), (r2), ...) AS alias (col1, col2)`
@@ -11183,7 +11185,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(agg.input.cat, x.Number)}, nil
+		return newParamRef(agg.input.cat, x.Pos(), x.Number), nil
 	case *parser.CaseExpr:
 		// Resolve each sub-expression through the aggregate surface so that
 		// GROUP BY expressions inside the CASE are correctly remapped to the
@@ -17273,6 +17275,8 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// `case` (a CASE without a strong ELSE name), `vc collate "C"` is its
 	// operand's name. M0149-0001h1a41.
 	switch t.Expr.(type) {
+	case *parser.ParamRef: // e is its value in a custom plan
+		return "?column?", exprType(e)
 	case *parser.CaseExpr, *parser.CollateExpr:
 		if name := parser.FigureIndexColname(t.Expr); name != "" {
 			return name, exprType(e)
@@ -20135,7 +20139,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(ctx.cat, x.Number)}, nil
+		return newParamRef(ctx.cat, x.Pos(), x.Number), nil
 	case *parser.CaseExpr:
 		return resolveCaseExpr(x, ctx)
 	case *parser.ColumnRef:

@@ -25,7 +25,7 @@ import (
 //
 // Bind parameters go through the input function of their type (bindDatums) into
 // executor.Context.Params.
-func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, choice *planChoice, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
 	// DROP DATABASE has real parser grammar (a generic no-op DDL absorption,
 	// DropCompatStmt) that would otherwise shadow tryHandleDatabaseDDL's real
 	// catalog-backed DROP entirely — see dispatchSimpleQueryViaExecutor's
@@ -58,13 +58,21 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// Whether this Execute's statement takes a snapshot (stmtRequiresSnapshot).
 	// A cache hit is always a planned query or DML. M0095-0004i12.
 	takesSnapshot := true
+	// Between a custom and the generic plan is decided when the values are read.
+	var generic cachedPlan
+	undecided := false
 	if s.pc != nil && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
-		if cached, r, ok := s.pc.Get(planCacheKey(query, connDBOid, cacheFP)); ok {
-			node, rels = cached, r
+		if e, ok := s.pc.lookup(planCacheKey(query, connDBOid, cacheFP)); ok {
+			if len(params) > 0 && !e.forAll {
+				generic, undecided = e, true
+			} else {
+				node, rels = e.node, e.rels
+				choice.noteShared(planCacheMode(sess))
+			}
 		}
 	}
 	if node == nil {
-		stmts, move, err := parseWithMove(query)
+		stmts, move, err := choice.parsed(query)
 		isMove = move
 		if err != nil {
 			// CREATE/DROP/ALTER DATABASE and CREATE/DROP/ALTER ROLE are not
@@ -190,13 +198,23 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	if stmt != nil && !cursor {
 		var perr error
 		planCat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
-		if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
+		forAll := false
+		if len(params) > 0 && !undecided {
+			forAll = valuesDoNotMatter(stmt, query, planCat)
+			undecided = !forAll
+		}
+		if !undecided {
+			choice.noteShared(planCacheMode(sess))
+			node, perr = optimizer.PlanWithSettings(stmt, planCat, sessionPlannerSettings(sess))
+		}
+		if undecided {
+			foreignPlanCat = planCat
+		} else if errors.Is(perr, optimizer.ErrFdwSessionRequired) {
 			node, foreignPlanCat = nil, planCat
 		} else if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		} else if s.pc != nil && planCacheIsCacheable(node) && !isCurrentOfDML(stmt) {
-			s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
+			s.pc.put(planCacheKey(query, connDBOid, cacheFP), cachedPlan{node: node, epoch: lockEpoch, forAll: forAll})
 		}
 	}
 
@@ -537,12 +555,30 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// throwaway session rather than XX000 "requires Session in Context".
 	}
 
+	planPrepared := func(cat catalog.Catalog, plan func(catalog.Catalog) (optimizer.Node, error)) (optimizer.Node, error) {
+		return plan(cat)
+	}
+	if undecided {
+		planPrepared = choice.prepared(ectx, sess, stmt, query, func(plan func() (optimizer.Node, error)) (optimizer.Node, error) {
+			if rels = generic.rels; generic.node != nil {
+				return generic.node, nil
+			}
+			n, err := plan()
+			if err == nil && s.pc != nil && planCacheIsCacheable(n) && !isCurrentOfDML(stmt) {
+				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), n, lockEpoch)
+			}
+			return n, err
+		})
+	}
+	planStmt := func(cat catalog.Catalog) (optimizer.Node, error) {
+		return optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess))
+	}
 	if foreignPlanCat != nil {
-		var perr error
-		node, perr = optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(foreignPlanCat, ectx), sessionPlannerSettings(sess))
+		n, perr := planPrepared(foreignPlanCat, planStmt)
 		if perr != nil {
 			return nil, newPlannerExtendedQueryError(perr)
 		}
+		node = addGather(n)
 	}
 	node, err = executor.LockPlan(ectx, node, rels, s.snapshotRefresher(ectx), func() (optimizer.Node, error) {
 		if stmt == nil { // the plan came from the cache
@@ -553,7 +589,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 			stmt = stmts[0]
 		}
 		cat := withParamTypes(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), connTx), declared)
-		n, err := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(cat, ectx), sessionPlannerSettings(sess))
+		n, err := planPrepared(cat, planStmt)
 		if err != nil {
 			return nil, err
 		}
