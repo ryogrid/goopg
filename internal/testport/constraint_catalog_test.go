@@ -40,6 +40,10 @@ FROM pg_constraint WHERE conrelid >= 16384 AND contype <> 'n' ORDER BY conrelid:
 		}
 		pg.SafePSQL(db, setup)
 		n.SafePSQL(db, setup)
+		for _, reindex := range []string{"REINDEX INDEX CONCURRENTLY a_u_key", "REINDEX TABLE CONCURRENTLY dd"} {
+			pg.SafePSQL(db, reindex)
+			n.SafePSQL(db, reindex)
+		}
 	}
 	want := pg.SafePSQL("postgres", show)
 	check := func(n *tapnode.Node, when string) {

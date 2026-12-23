@@ -120,7 +120,7 @@ func (c *InMemory) captureRegistries() []undoCapture {
 		captureValues(&s.toastRenames),
 		captureObjects(&s.enumTypes), captureObjects(&s.domains), captureObjects(&s.rangeTypes),
 		captureValues(&s.compositeTypeNames), captureValues(&s.compositeTypeFields), captureObjects(&s.compositeTypes),
-		captureValues(&s.constraintViewDeps), captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
+		captureValues(&s.opClassHashFuncs), captureValues(&s.opClassSchemas),
 		captureObjects(&s.userAggregates),
 		captureList(&s.userCollations), captureList(&s.userConversions), captureList(&s.userLanguages),
 		captureList(&s.userTSDicts), captureList(&s.userTSConfigs),
