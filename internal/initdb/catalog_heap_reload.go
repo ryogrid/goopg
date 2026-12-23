@@ -3947,6 +3947,7 @@ func reloadTriggersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 	nsDBOid := catalog.NamespaceDBOid(heapDBOid)
 	triggers, internal := map[uint32][]catalog.Trigger{}, map[uint32][]catalog.Trigger{}
 	var withRows []*catalog.Table
+rows:
 	for _, raw := range rows {
 		d := raw.(executor.Row)
 		oid := func(i int) uint32 { return uint32(d[i].Int) }
@@ -3964,7 +3965,8 @@ func reloadTriggersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 		}
 		for _, a := range int2VectorDatumAttnums(d[14]) {
 			if a < 1 || int(a) > len(tbl.Columns) {
-				return fmt.Errorf("trigger %q on table %q: no column %d", t.Name, tbl.Name, a)
+				slog.Warn("a trigger names a column that does not exist and will not fire", "trigger", t.Name, "table", tbl.Name, "column", a)
+				continue rows
 			}
 			t.UpdateColumns = append(t.UpdateColumns, tbl.Columns[a-1].Name)
 		}

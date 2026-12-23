@@ -93,6 +93,9 @@ CREATE TABLE q (z int, id int, u int UNIQUE DEFERRABLE INITIALLY DEFERRED); INSE
 CREATE TABLE c1 (id int, pid int REFERENCES p ON DELETE CASCADE); CREATE TABLE c2 (pid int CONSTRAINT c2fk REFERENCES p); CREATE TABLE c3 (pid int REFERENCES p);
 CREATE TRIGGER t1 BEFORE UPDATE OF u ON q FOR EACH ROW WHEN (new.u > 1 AND old.id = 1) EXECUTE FUNCTION tf('-x');
 CREATE TRIGGER t2 AFTER INSERT ON c1 FOR EACH STATEMENT EXECUTE FUNCTION tf(); ALTER TABLE q DISABLE TRIGGER t1; ALTER TABLE q ENABLE ALWAYS TRIGGER t1;`)
+	// A table that goopg refuses must not keep the server from starting.
+	pg.SafePSQL("postgres", "CREATE DATABASE other")
+	pg.SafePSQL("other", triggerFunction+`CREATE TABLE d (a int, b int); CREATE TRIGGER td BEFORE UPDATE OF b ON d FOR EACH ROW WHEN (new.b > 0) EXECUTE FUNCTION tf(); ALTER TABLE d DROP COLUMN a`)
 	const list = `SELECT oid, tgrelid, tgparentid, tgname, tgfoid, tgtype, tgenabled, tgisinternal, tgconstrrelid, tgconstrindid, tgconstraint, tgdeferrable, tginitdeferred, tgnargs, tgattr, tgargs, pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal ORDER BY oid;
 SELECT oid, tgrelid, tgparentid, tgname, tgfoid, tgtype, tgenabled, tgisinternal, tgconstrrelid, tgconstrindid, tgconstraint, tgdeferrable, tginitdeferred, tgnargs, tgattr, tgargs FROM pg_trigger WHERE tgisinternal ORDER BY oid`
 	before := pg.SafePSQL("postgres", list)
