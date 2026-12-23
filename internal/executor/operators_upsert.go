@@ -61,6 +61,7 @@ import (
 //     M0017-0003 inherits — non-arbiter indexes are populated via
 //     CREATE INDEX backfill.
 type upsertOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Insert
 	updCols      map[string]bool // updateColumns' cache
 	ctx          *Context
@@ -731,6 +732,9 @@ func (o *upsertOp) routeAndOpenLeaf(inserted Row) (*catalog.Table, *nbtree.BTree
 	leaf, leafErr := routeToPartition(o.plan.Table, inserted, im, o.ctx)
 	if leafErr != nil {
 		return nil, nil, leafErr
+	}
+	if err := o.leaves.lock(o.ctx, o.plan.Table, leaf); err != nil {
+		return nil, nil, err
 	}
 	if o.leafTrees == nil {
 		o.leafTrees = make(map[uint32]*nbtree.BTree)

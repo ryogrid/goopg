@@ -564,7 +564,7 @@ func harvestIndexKeyParams(node Node) []unnestParam {
 		// four unnest_indexkey tests pin that (DESIGN §19 prerequisite 2).
 		if bhs, ok := n.(*BitmapHeapScan); ok {
 			if bis, ok := bhs.Outer.(*BitmapIndexScan); ok {
-				n = &IndexScan{pos: bis.Pos(), Table: bis.Table, Alias: bis.Alias,
+				n = &IndexScan{pos: bis.Pos(), Table: bis.Table, Alias: bis.Alias, LockParentOID: bhs.LockParentOID,
 					Index: bis.Index, Key: bis.Key, Keys: bis.Keys,
 					LowKey: bis.LowKey, HighKey: bis.HighKey, LowOp: bis.LowOp, HighOp: bis.HighOp,
 					schema: bhs.Output()}

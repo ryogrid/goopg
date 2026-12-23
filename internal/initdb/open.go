@@ -2573,6 +2573,9 @@ func Open(opts OpenOptions) (*Runtime, error) {
 	// load them (a fork an older binary's shutdown wrote is neither).
 	var vmLogging, vmCapability atomic.Bool
 	vmCapability.Store(readGoopgFeatures(abs)[storage.VMWALLoggedFeature])
+	// multisRepaired: repairLostMultiXacts ran. The feature that says so is set
+	// after a checkpoint, for until then a crash can bring the old pages back.
+	var multisRepaired atomic.Bool
 	cp := xlog.NewCheckpointer(pool, walWriter, xlog.CheckpointerConfig{
 		DataDir:             abs,
 		SegmentSize:         walCfg.SegmentSize,
@@ -2673,6 +2676,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		PostCheckpointFn: func() error {
 			if abs == "" {
 				return nil
+			}
+			if multisRepaired.CompareAndSwap(true, false) {
+				if err := addGoopgFeature(abs, multiXactFilesFeature); err != nil {
+					multisRepaired.Store(true)
+					return err
+				}
 			}
 			return catalog.WithRelCacheInitLock(func() error {
 				return bootstrapRelcacheInitFiles(abs)
@@ -3506,6 +3515,16 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		_ = walWriter.Close()
 		_ = mgr.Close()
 		return nil, fmt.Errorf("goopg: fsm load: %w", err)
+	}
+
+	if !standby && !recovery && !readGoopgFeatures(abs)[multiXactFilesFeature] {
+		if err := repairLostMultiXacts(abs, pool, vm, cat, mxStore, txnMgr.IsPreparedXID); err != nil {
+			_ = pool.Close()
+			_ = walWriter.Close()
+			_ = mgr.Close()
+			return nil, fmt.Errorf("goopg: look for lost MultiXactIds: %w", err)
+		}
+		multisRepaired.Store(true)
 	}
 
 	// Background WAL writer loop (M0042-0003): timer-driven periodic flush

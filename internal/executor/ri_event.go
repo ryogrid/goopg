@@ -439,7 +439,7 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 	}
 	// As the queries of ri_triggers.c, which say ONLY unless the table is
 	// partitioned.
-	members, err := dmlMembers(ctx, r.child, r.child.PartitionMethod == "", nil, "")
+	members, err := dmlMembers(ctx, r.child, r.child.PartitionMethod == "", nil, nil, "")
 	if err != nil {
 		return err
 	}
@@ -461,6 +461,9 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 // again (ri_Check_Pk_Match).
 func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	im := ctx.Catalog.(*catalog.InMemory)
+	if err := lockForRICheck(ctx, r.child, foreignKeyPartitions(im, r.child, snapDetachEpoch(ctx))); err != nil {
+		return err
+	}
 	found, err := scanTableForMatch(ctx, r.child, r.fk.Columns, r.vals)
 	if err != nil || !found {
 		return err

@@ -21418,17 +21418,18 @@ func tryPromoteIndexOnlyScan(proj *Project) Node {
 	}
 
 	ios := &IndexOnlyScan{
-		pos:     idxScan.pos,
-		Table:   idxScan.Table,
-		Alias:   idxScan.Alias,
-		RTID:    idxScan.RTID,
-		Index:   idxScan.Index,
-		Key:     idxScan.Key,
-		Keys:    idxScan.Keys,
-		LowKey:  idxScan.LowKey,
-		HighKey: idxScan.HighKey,
-		LowOp:   idxScan.LowOp,
-		HighOp:  idxScan.HighOp,
+		pos:           idxScan.pos,
+		Table:         idxScan.Table,
+		Alias:         idxScan.Alias,
+		RTID:          idxScan.RTID,
+		LockParentOID: idxScan.LockParentOID,
+		Index:         idxScan.Index,
+		Key:           idxScan.Key,
+		Keys:          idxScan.Keys,
+		LowKey:        idxScan.LowKey,
+		HighKey:       idxScan.HighKey,
+		LowOp:         idxScan.LowOp,
+		HighOp:        idxScan.HighOp,
 		// M0148-0001c3a: the NullTest index qual moves with the bounds (its
 		// Filter is already gone).
 		LeadingNullTest:     idxScan.LeadingNullTest,
@@ -21688,13 +21689,14 @@ func tryPromoteOrderedIndexOnlyScan(proj *Project, cat catalog.Catalog) Node {
 		// executor RangeScans the whole index in ascending key order, so the
 		// Sort is unnecessary and is dropped along with the Project.
 		return &IndexOnlyScan{
-			pos:     seqScan.pos,
-			Table:   seqScan.Table,
-			Alias:   seqScan.Alias,
-			RTID:    seqScan.RTID,
-			Index:   idx,
-			Covered: covered,
-			schema:  proj.schema,
+			pos:           seqScan.pos,
+			Table:         seqScan.Table,
+			Alias:         seqScan.Alias,
+			RTID:          seqScan.RTID,
+			LockParentOID: seqScan.LockParentOID,
+			Index:         idx,
+			Covered:       covered,
+			schema:        proj.schema,
 		}
 	}
 	return proj

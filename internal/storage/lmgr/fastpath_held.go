@@ -18,7 +18,13 @@ type FastPathLocks struct {
 	mu      sync.Mutex
 	backend BackendID
 	held    []fastPathHolding
+	// last is the position of the latest hit, and index has all positions once
+	// there are many: a COPY asks for the lock of a partition for every row.
+	last  int
+	index map[LockTag]int
 }
+
+const fastPathIndexAt = 16
 
 type fastPathHolding struct {
 	tag   LockTag
@@ -63,22 +69,55 @@ func (fp *FastPathLocks) Acquire(b BackendID, t LockTag, m Mode) bool {
 		}
 		fp.backend = b
 	}
-	for i := range fp.held {
-		if fp.held[i].tag == t && fp.held[i].modes&bit(m) != 0 {
-			return true
-		}
+	at := fp.find(t)
+	if at >= 0 && fp.held[at].modes&bit(m) != 0 {
+		return true
 	}
 	if fp.lm.strongCounts[fastPathBucket(t)].Load() != 0 {
 		return false
 	}
-	for i := range fp.held {
-		if fp.held[i].tag == t {
-			fp.held[i].modes |= bit(m)
-			return true
+	if at >= 0 {
+		fp.held[at].modes |= bit(m)
+		return true
+	}
+	fp.last = len(fp.held)
+	fp.held = append(fp.held, fastPathHolding{t, bit(m)})
+	if fp.index != nil {
+		fp.index[t] = fp.last
+	}
+	return true
+}
+
+// find returns the position of t in held, or -1. The caller holds fp.mu.
+func (fp *FastPathLocks) find(t LockTag) int {
+	if fp.last < len(fp.held) && fp.held[fp.last].tag == t {
+		return fp.last
+	}
+	if len(fp.held) < fastPathIndexAt {
+		for i := range fp.held {
+			if fp.held[i].tag == t {
+				fp.last = i
+				return i
+			}
+		}
+		return -1
+	}
+	if fp.index == nil {
+		fp.index = make(map[LockTag]int, 2*len(fp.held))
+		for i := range fp.held {
+			fp.index[fp.held[i].tag] = i
 		}
 	}
-	fp.held = append(fp.held, fastPathHolding{t, bit(m)})
-	return true
+	if i, ok := fp.index[t]; ok {
+		fp.last = i
+		return i
+	}
+	return -1
+}
+
+// clear empties the slots. The caller holds fp.mu.
+func (fp *FastPathLocks) clear() {
+	fp.held, fp.last, fp.index = fp.held[:0], 0, nil
 }
 
 // Release drops every lock still in the slots. Those a strong locker moved
@@ -88,7 +127,7 @@ func (fp *FastPathLocks) Release() {
 		return
 	}
 	fp.mu.Lock()
-	fp.held = fp.held[:0]
+	fp.clear()
 	fp.mu.Unlock()
 }
 
@@ -104,16 +143,18 @@ func (lm *LockManager) beginStrongLocked(t LockTag, st *lockState, m Mode) (end 
 	count.Add(1)
 	for fp := range lm.fastPaths {
 		fp.mu.Lock()
-		for i := 0; i < len(fp.held); i++ {
-			if fp.held[i].tag != t {
-				continue
-			}
+		if i := fp.find(t); i >= 0 {
 			st.holders[fp.backend] |= fp.held[i].modes
 			st.granted |= fp.held[i].modes
 			last := len(fp.held) - 1
 			fp.held[i] = fp.held[last]
 			fp.held = fp.held[:last]
-			break
+			if fp.index != nil {
+				delete(fp.index, t)
+				if i < last {
+					fp.index[fp.held[i].tag] = i
+				}
+			}
 		}
 		fp.mu.Unlock()
 	}
@@ -176,5 +217,5 @@ func (fp *FastPathLocks) MoveToTable() {
 		st.holders[fp.backend] |= h.modes
 		st.granted |= h.modes
 	}
-	fp.held = fp.held[:0]
+	fp.clear()
 }

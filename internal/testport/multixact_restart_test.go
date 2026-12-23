@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,16 +17,24 @@ import (
 var multiRows = []struct {
 	name  string
 	steps []string
-	want  int
+	want  int // -1: no row
+	// lost is b if the multi is not in pg_multixact.
+	lost int
 }{
-	{"update rolled back, KEY SHARE", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 0},
-	{"KEY SHARE, update rolled back", []string{"begin; select from m where a = $r for key share", "2:begin; update m set b = 1 where a = $r", "2:rollback", "commit"}, 0},
-	{"one session, savepoint rolled back", []string{"begin; select from m where a = $r for key share; savepoint s; update m set b = 1 where a = $r; rollback to s; commit"}, 0},
-	{"one session, savepoint released", []string{"begin; select from m where a = $r for key share; savepoint s; update m set b = 1 where a = $r; release s; commit"}, 1},
-	{"two FOR SHARE", []string{"begin; select from m where a = $r for share", "2:begin; select from m where a = $r for share", "2:commit", "commit"}, 0},
-	{"update committed, KEY SHARE", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 1},
-	{"update of an indexed column rolled back, KEY SHARE", []string{"begin; update m set c = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 0},
-	{"no multi", []string{"update m set b = 1 where a = $r"}, 1},
+	{"update rolled back, KEY SHARE", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 0, 0},
+	{"KEY SHARE, update rolled back", []string{"begin; select from m where a = $r for key share", "2:begin; update m set b = 1 where a = $r", "2:rollback", "commit"}, 0, 0},
+	{"one session, savepoint rolled back", []string{"begin; select from m where a = $r for key share; savepoint s; update m set b = 1 where a = $r; rollback to s; commit"}, 0, 0},
+	{"one session, savepoint released", []string{"begin; select from m where a = $r for key share; savepoint s; update m set b = 1 where a = $r; release s; commit"}, 1, 1},
+	{"two FOR SHARE", []string{"begin; select from m where a = $r for share", "2:begin; select from m where a = $r for share", "2:commit", "commit"}, 0, 0},
+	{"update committed, KEY SHARE", []string{"begin; update m set b = 1 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 1, 1},
+	{"update of an indexed column rolled back, KEY SHARE", []string{"begin; update m set c = 1 where a = $r", "2:begin; select from m where a = $r for key share", "rollback", "2:commit"}, 0, 0},
+	{"update of an indexed column, KEY SHARE", []string{"begin; update m set b = 1, c = 1 where a = $r", "2:begin; select from m where a = $r for key share", "commit", "2:commit"}, 1, 1},
+	{"delete rolled back", []string{"begin; select from m where a = $r for key share; savepoint s; delete from m where a = $r; rollback to s; commit"}, 0, 0},
+	// The dead index entry says that the row was deleted.
+	{"delete, seen by an index scan", []string{"begin; select from m where a = $r for key share; savepoint s; delete from m where a = $r; release s; commit"}, -1, -1},
+	// Nothing says it here.
+	{notSeen, []string{"begin; select from m where a = $r for key share; savepoint s; delete from m where a = $r; release s; commit"}, -1, 0},
+	{"no multi", []string{"update m set b = 1 where a = $r"}, 1, 1},
 }
 
 // Rows whose xmax is a MultiXactId are the same after a restart, a crash and
@@ -35,9 +45,13 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 		name       string
 		mode       cluster.ShutdownMode
 		checkpoint bool
+		// lost makes the directory one of a goopg that had its multis in memory.
+		lost bool
 	}{
-		{"clean", cluster.ShutdownFast, false},
-		{"crash after a checkpoint", cluster.ShutdownImmediate, true},
+		{"clean", cluster.ShutdownFast, false, false},
+		{"crash after a checkpoint", cluster.ShutdownImmediate, true, false},
+		{"older directory, clean", cluster.ShutdownFast, false, true},
+		{"older directory, crash", cluster.ShutdownImmediate, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newCluster(t, "multixact_restart")
@@ -93,8 +107,17 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 			check := func(when string, from int) {
 				t.Helper()
 				for i, row := range multiRows {
+					if row.name == notSeen && when == "before" {
+						continue
+					}
+					if tc.lost && from == 100 && when != "before" {
+						row.want = row.lost
+					}
 					for _, how := range []string{"a", "a + 0"} {
 						want := fmt.Sprintf("[[%d]]", row.want)
+						if row.want < 0 {
+							want = "[]"
+						}
 						if got := query(fmt.Sprintf("select b::text from m where %s = %d", how, from+i)); got != want {
 							t.Errorf("%s, %s (where %s): b is %s, want %s", when, row.name, how, got, want)
 						}
@@ -109,8 +132,25 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 			if tc.checkpoint {
 				query("checkpoint")
 			}
-			if err := c.Restart(tc.mode); err != nil {
+			if err := c.Stop(tc.mode); err != nil {
 				t.Fatal(err)
+			}
+			if tc.lost {
+				forgetMultis(t, c.DataDir())
+			}
+			if err := c.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.lost {
+				log, err := os.ReadFile(c.LogPath())
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, want := range []string{"public.m (base/", "rows of a rolled back update were hidden", "it is not known whether they were deleted"} {
+					if !strings.Contains(string(log), want) {
+						t.Errorf("the log has no %q", want)
+					}
+				}
 			}
 			check("after the restart", 100)
 			run(200)
@@ -127,5 +167,29 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 			check("after vacuum full", 100)
 			check("after vacuum full", 200)
 		})
+	}
+}
+
+// notSeen is not looked for before the restart.
+const notSeen = "delete, not seen since"
+
+func forgetMultis(t *testing.T, dataDir string) {
+	t.Helper()
+	for _, dir := range []string{"offsets", "members"} {
+		if err := os.WriteFile(filepath.Join(dataDir, "pg_multixact", dir, "0000"), make([]byte, 8192), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := filepath.Join(dataDir, "goopg_features")
+	b, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Replace(string(b), "multixact-files\n", "", 1)
+	if old == string(b) {
+		t.Fatal("the feature is missing")
+	}
+	if err := os.WriteFile(name, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

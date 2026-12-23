@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/lib/pq"
-
 	"github.com/goopg/goopg/internal/testutil/cluster"
+	"github.com/lib/pq"
 )
 
 // rowLockSessions gives a table r with the rows 1 to 4 and n connections to it.
@@ -176,6 +178,118 @@ func TestPort_WeakerRowLockKeepsStronger(t *testing.T) {
 			}
 			if err := exec(conns[0], "rollback"); err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// Statements on a partitioned table lock the partitions, too: VACUUM may cut off
+// the end of one that nobody has locked, and TRUNCATE empties it.
+func TestPort_PartitionLocks(t *testing.T) {
+	conns := rowLockSessions(t, "partition_locks", 2)
+	ctx := context.Background()
+	exec := func(c *sql.Conn, q string) error {
+		_, err := c.ExecContext(ctx, q)
+		return err
+	}
+	for _, q := range []string{
+		"create table p (a int primary key, b int) partition by range (a)",
+		"create table p1 partition of p for values from (0) to (10) partition by range (a)",
+		"create table p1a partition of p1 for values from (0) to (10)",
+		"create table p2 partition of p for values from (10) to (20)",
+		"create table i (a int, b int)",
+		"create table i1 () inherits (i)",
+		"create table i2 () inherits (i1)",
+		"create table c (a int references p on update cascade on delete cascade)",
+		"insert into p values (1, 0), (2, 0)",
+		"create table k (a int primary key)",
+		"create table kc (a int references k on delete cascade) partition by range (a)",
+		"create table kc1 partition of kc for values from (0) to (10)",
+		"insert into k values (1)",
+	} {
+		if err := exec(conns[0], q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	csv := filepath.Join(t.TempDir(), "p.csv")
+	if err := os.WriteFile(csv, []byte("3,3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ statement, locked, free string }{
+		{"update p set b = 1 where a = 1", "p, p1, p1a", "p2"},
+		{"update p set b = r.b from r where r.a = p.a", "p, p1, p1a, p2", ""},
+		{"update p set b = r.b from r where r.a = p.a and p.a = 1", "p, p1, p1a", "p2"},
+		{"delete from p where a = 1", "p, p1, p1a, c", "p2"},
+		{"insert into p values (3, 0)", "p, p1, p1a", "p2"},
+		{"insert into p values (1, 0) on conflict (a) do update set b = 1", "p, p1, p1a", "p2"},
+		{"merge into p using r on r.a = p.a when matched then update set b = 1", "p, p1, p1a, p2", ""},
+		{"merge into p using r on r.a = p.a and p.a = 1 when matched then update set b = 1", "p, p1, p1a", "p2"},
+		{"copy p from '" + csv + "' csv", "p, p1, p1a", "p2"},
+		{"select from p where a = 1 for update", "p, p1, p1a", ""},
+		{"select from p where a = 1", "p, p1, p1a", ""},
+		{"prepare q (int) as update p set b = 1 where a = $1; execute q (1); deallocate q", "p, p1, p1a", "p2"},
+		{"insert into c values (2)", "c, p, p1a", "p2"},
+		{"delete from k", "k, kc, kc1", ""},
+		{"update i set b = 1", "i, i1, i2", ""},
+		{"update only i set b = 1", "i", "i1, i2"},
+	} {
+		t.Run(tc.statement, func(t *testing.T) {
+			if err := exec(conns[0], "begin; "+tc.statement); err != nil {
+				t.Fatal(err)
+			}
+			try := func(tables, want string) {
+				for _, tbl := range strings.Split(tables, ", ") {
+					if tbl == "" {
+						continue
+					}
+					err := exec(conns[1], "begin; lock table only "+tbl+" in access exclusive mode nowait; commit")
+					if sqlState(err) != want {
+						t.Errorf("the lock on %s: %v, want %q", tbl, err, want)
+					}
+					if err := exec(conns[1], "rollback"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			try(tc.locked, "55P03")
+			try(tc.free, "")
+			if err := exec(conns[0], "rollback"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	// A statement that waited for a partition sees what the other transaction
+	// did to it, also with rows in a new file.
+	for _, tc := range []struct{ other, statement, want string }{
+		{"truncate p1a; insert into p1a values (1, 100)", "update p set b = b + 1 where a = 1", "1/101"},
+		{"truncate p1a; insert into p1a values (1, 100)", "delete from p where a = 1", ""},
+		{"truncate p1a; insert into p1a values (1, 100)", "merge into p using r on r.a = p.a and p.a = 1 when matched then update set b = p.b + 1", "1/101"},
+		{"truncate p1a; insert into p1a values (1, 100)", "insert into p values (1, 1) on conflict (a) do update set b = p.b + 1", "1/101"},
+		{"truncate p1a", "insert into p values (2, 2)", "2/2"},
+	} {
+		t.Run(tc.other+"/"+tc.statement, func(t *testing.T) {
+			for _, q := range []string{"drop table c, p", "create table p (a int primary key, b int) partition by range (a)",
+				"create table p1a partition of p for values from (0) to (10)", "create table c (a int)", "insert into p values (1, 0)", "begin; " + tc.other} {
+				if err := exec(conns[0], q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- exec(conns[1], tc.statement) }()
+			select {
+			case err := <-done:
+				t.Fatalf("it did not wait: %v", err)
+			case <-time.After(300 * time.Millisecond):
+			}
+			if err := exec(conns[0], "commit"); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var got string
+			if err := conns[0].QueryRowContext(ctx, "select coalesce(string_agg(a || '/' || b, ' '), '') from p").Scan(&got); err != nil || got != tc.want {
+				t.Errorf("got %q, %v, want %q", got, err, tc.want)
 			}
 		})
 	}

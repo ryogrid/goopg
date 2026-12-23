@@ -48,10 +48,7 @@ func (t *foreignTree) open(ctx *Context) error {
 		if op == nil {
 			continue
 		}
-		if t.plan.Excludes(ctx.Catalog, t.members[i].Table, func(p *optimizer.ParamRef) (string, bool) {
-			d, err := evalExpr(p, nil, ctx)
-			return d.Format(), err == nil && !d.IsNull()
-		}) {
+		if t.plan.Excludes(ctx.Catalog, t.members[i].Table, ctx.paramText) {
 			t.ops[i] = nil
 			continue
 		}
