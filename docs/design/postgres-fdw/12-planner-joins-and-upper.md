@@ -77,6 +77,10 @@ Change: whatever is moved below a `Join{Lateral}` gets the levels of its existin
 expression count from their own depth; the trial ignored them (`scopeIgnore`), so test a sublink in an absorbed filter. EXPLAIN must name the columns by the same levels: with the trial it still printed `r1.a` for `r3.a` in one plan. The EXPLAIN of the fused bitmap join needs the same view of levels.
 After §2.1 correlation is a parameter with its own slot, and the shift finds nothing more to do; it must not wait for that.
 
+**Done.** `moveBelowParamLoop` (`optimizer/paramlevels.go`) numbers the whole inner side once, when the join is made: `outerParamKey` marks the loop's own parameters with level 0, which become 1, and every reference that leaves the
+inner side goes one level out, also from the plan of a sublink. All four builders of `Join{Lateral}` use it (`bindOuterRow` the same code for expressions). `planEscapesBy` no longer counts the fused join as a binder: a reference in its probe is the enclosing query's, and
+a sublink with no other one was an InitPlan. EXPLAIN keeps the levels as a chain (`outerScope`, `atOuterLevel` in `operators_explain.go`).
+
 Trial: the shift in `outerParamKey` and for `leafCond`, 15 lines, corrects all queries above under the default settings and with hash and merge joins off, except the one of two levels, which also has the defect of §2.10; with both corrected it is right too.
 3600 random queries with the large table: exactly two differ from the unpatched binary, both now equal to PostgreSQL. In 3000 more, with the correction of §2.10, one query became wrong that was right before: its WHERE
 condition is used as `Join Filter` (§2.1), and its reduced forms are wrong without the trial too.
@@ -374,7 +378,7 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 ## 10. Tests
 
 - `internal/testport/join_semantics_test.go` (P16-1): the queries of §1 to §5 on local tables, compared with a PostgreSQL 18.3 that the test starts. Every query runs under seven settings of `enable_*`.
-  An entry marked `known` still differs under one of them; the test fails when it no longer does, so the mark goes with the defect. The present list has 59 marks.
+  An entry marked `known` still differs under one of them; the test fails when it no longer does, so the mark goes with the defect. P16-1 began with 59 marks.
 - §2.0 and §2.10 with their tables, each query also under `enable_hashjoin` and `enable_mergejoin` off, and with `enable_bitmapscan` off.
 - The generator as a tool, `scripts/join-fuzz.py`, as described below. Not in a gate, since it needs a PostgreSQL. Each task of §2 and §3 runs seeds 1 to 6 with and without the large table before and after, and records the counts. The goal after P16-7 is zero of 20,000.
 - Every task that touches the planner: `scripts/tpch-spotcheck.sh`, the TPC-DS SF0.25 gate, TPC plan captures. Row counts alone do not show a plan change.

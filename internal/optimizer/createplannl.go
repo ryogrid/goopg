@@ -174,7 +174,9 @@ func createNestLoopPlan(p *Path) (Node, outputLayout) {
 // outerParamKey translates a probe-key expression onto the outer layout
 // (validating coordinates exactly as translateToLayout does — same
 // panics, same order) and then re-roots every same-scope ColumnRef as an
-// OuterColumnRef at level 1: PG's nestloop param. R25
+// OuterColumnRef of the loop being built: PG's nestloop param. Its level is
+// nestLoopParamLevel until moveBelowParamLoop has numbered the inner side, which
+// every caller must apply before it makes the join. R25
 // (plan-parity-fix-take2) decomposes `NestedLoopIndexJoin` into a
 // `Join{Lateral}` over a parameterized `IndexScan`, and the lateral
 // driver resolves outer references from its per-tuple pushed row
@@ -192,7 +194,7 @@ func outerParamKey(what string, e Expr, lay outputLayout, index map[int]int) Exp
 	out, ok := cloneExprRefs(t, scopeIgnore, exprRewriter{
 		Rewrite: func(n Expr) Expr {
 			if cr, isCol := n.(*ColumnRef); isCol {
-				return &OuterColumnRef{pos: cr.Pos(), Level: 1, Index: cr.Index,
+				return &OuterColumnRef{pos: cr.Pos(), Level: nestLoopParamLevel, Index: cr.Index,
 					Name: cr.Name, Type: cr.Type, SourceTableIdx: cr.SourceTableIdx}
 			}
 			return n
@@ -376,7 +378,7 @@ func createNestLoopIndexJoinPlan(p *Path, innerPath *Path) (Node, outputLayout) 
 		// it — returning every row for the first outer tuple's key.
 		Lateral:   true,
 		Left:      in.outer,
-		Right:     is,
+		Right:     moveBelowParamLoop("NLI", is),
 		Predicate: in.joinPredicate("PathNestLoop(NLI)", nil, p.Residual, p.ecClausesLast()),
 		schema:    in.publishedSchema(jtNLI),
 	}

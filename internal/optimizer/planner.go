@@ -20165,11 +20165,11 @@ func planEscapesBy(node Node, depth int, esc outerRefPred) bool {
 			planEscapesBy(n.Right, right, esc) ||
 			exprsHaveEscapingOuterRef(depth, esc, n.Predicate, n.LeftKey, n.RightKey)
 	case *NestedLoopIndexJoin:
-		// The fused NLI is a binder by construction: it binds its inner
-		// probe's keys from the outer row (R25 decomposes it into the
-		// `Join{Lateral}` arm above; until then both spellings must agree).
+		// The fused NLI hands the outer row to its probe as a slot, which
+		// the keys read as plain columns. It pushes no level, so an outer
+		// reference in the probe is the enclosing query's.
 		return planEscapesBy(n.Outer, depth, esc) ||
-			planEscapesBy(n.Inner, depth+1, esc) ||
+			planEscapesBy(n.Inner, depth, esc) ||
 			exprsHaveEscapingOuterRef(depth, esc, n.Predicate)
 	}
 	// Everything else is a pass-through for scoping purposes: its children
