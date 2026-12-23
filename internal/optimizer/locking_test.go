@@ -136,22 +136,22 @@ func TestPlanSkipLockedLiftsLimitAboveLockRows(t *testing.T) {
 	}
 }
 
-// TestPlanForUpdateLimitNoSkipKeepsLimitBelow — guardrail: a plain
-// FOR UPDATE ... LIMIT (no SKIP LOCKED) keeps the default plan shape
-// (LockRows at the top, Limit below it). The lift is scoped to SKIP LOCKED
-// so existing FOR UPDATE plans (incl. TPC-H) are byte-for-byte unchanged.
-func TestPlanForUpdateLimitNoSkipKeepsLimitBelow(t *testing.T) {
+// TestPlanForUpdateLimitAboveLockRows — grouping_planner puts Limit above
+// LockRows for every wait policy, so that a row whose recheck fails is replaced
+// by the next one.
+func TestPlanForUpdateLimitAboveLockRows(t *testing.T) {
 	cat := pgbenchCatalog(t)
 	stmt := parseOne(t, "SELECT aid FROM pgbench_accounts ORDER BY aid FOR UPDATE LIMIT 1")
 	node, err := Plan(stmt, cat)
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if _, ok := node.(*Limit); ok {
-		t.Fatalf("root node = *Limit; plain FOR UPDATE LIMIT should keep LockRows on top (no lift)")
+	lim, ok := node.(*Limit)
+	if !ok {
+		t.Fatalf("root node = %T, want *Limit", node)
 	}
-	if _, ok := node.(*LockRows); !ok {
-		t.Fatalf("root node = %T, want *LockRows", node)
+	if _, ok := lim.Child.(*LockRows); !ok {
+		t.Fatalf("below the Limit is %T, want *LockRows", lim.Child)
 	}
 }
 

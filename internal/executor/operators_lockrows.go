@@ -852,36 +852,15 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 				Message: fmt.Sprintf(`cannot lock rows in materialized view "%s"`, lk.Table.Name),
 			}
 		}
-		rel := ctx.Catalog.RelFileNode(lk.Table)
-		var err error
-		switch lk.WaitPolicy {
-		case optimizer.LockWaitBlock, optimizer.LockWaitSkipLocked:
-			// SKIP LOCKED affects only per-row locks: the relation-level
-			// RowShareLock is always acquired with the normal blocking
-			// policy. Mirrors upstream — the LockWaitPolicy governs
-			// heap_lock_tuple, not the relation lock. The actual row
-			// skipping happens per-tuple in stampLock / stampLockInner.
-			// M0118-0003.
-			err = ctx.acquireRelLock(rel, lmgr.RowShareLock)
-		case optimizer.LockWaitNoWait:
-			// NOWAIT: try once and bail with 55P03 if the
-			// relation lock isn't immediately grantable.
-			// Mirrors upstream's "could not obtain lock on
-			// row" diagnostic at the relation-coarse layer
-			// goopg has today.
-			err = ctx.tryAcquireRelLock(rel, lmgr.RowShareLock)
-		default:
-			return &ExecError{
-				Code:    "XX000",
-				Pos:     o.plan.Pos(),
-				Message: "unexpected wait policy",
-			}
-		}
-		if err != nil {
-			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
-				ee.Pos = o.plan.Pos()
-			}
+		if err := o.lockTable(lk, lk.Table); err != nil {
 			return err
+		}
+		for _, t := range lk.Leaves {
+			if t.OID != lk.Table.OID {
+				if err := o.lockTable(lk, t); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	// M0118-0009 (eval-plan-qual): if the first locked relation can land on the
@@ -890,10 +869,11 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	// join(s) to preserve that relation's heap ctid through the build so the
 	// emitted slot carries it (recovered via the ms.hasCTID fallback in
 	// drainAndStamp). Must run BEFORE o.child.Open builds the hash table.
+	if err := o.findMarks(); err != nil {
+		return err
+	}
 	if o.plan.Recheck {
-		if err := o.findMarks(); err != nil {
-			return err
-		}
+		// The marks are enough.
 	} else if len(o.plan.Locks) > 0 && o.plan.Locks[0].Table != nil {
 		targetRel := ctx.Catalog.RelFileNode(o.plan.Locks[0].Table)
 		if err := markJoinPreserveCTID(o.child, targetRel); err != nil {
@@ -955,6 +935,35 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 		return ee
 	}
 	return nil
+}
+
+// lockTable locks a relation, or a member of its Append, as the clause says.
+func (o *lockRowsOp) lockTable(lk *optimizer.LockedRel, tbl *catalog.Table) error {
+	rel := o.ctx.Catalog.RelFileNode(tbl)
+	var err error
+	switch lk.WaitPolicy {
+	case optimizer.LockWaitBlock, optimizer.LockWaitSkipLocked:
+		// SKIP LOCKED affects only per-row locks: the relation-level
+		// RowShareLock is always acquired with the normal blocking
+		// policy. Mirrors upstream — the LockWaitPolicy governs
+		// heap_lock_tuple, not the relation lock. The actual row
+		// skipping happens per-tuple in stampLock / stampLockInner.
+		// M0118-0003.
+		err = o.ctx.acquireRelLock(rel, lmgr.RowShareLock)
+	case optimizer.LockWaitNoWait:
+		// NOWAIT: try once and bail with 55P03 if the
+		// relation lock isn't immediately grantable.
+		// Mirrors upstream's "could not obtain lock on
+		// row" diagnostic at the relation-coarse layer
+		// goopg has today.
+		err = o.ctx.tryAcquireRelLock(rel, lmgr.RowShareLock)
+	default:
+		err = &ExecError{Code: "XX000", Message: "unexpected wait policy"}
+	}
+	if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
+		ee.Pos = o.plan.Pos()
+	}
+	return err
 }
 
 // findLockedScan finds the scan of the first locked relation, and the conditions
@@ -1286,17 +1295,17 @@ func (o *lockRowsOp) drainAndStamp() error {
 		// than reconstructing it from the plan shape. Falls through to the
 		// walker/side-channel paths when no LockedRel has a wired CtidResno.
 		for i := range o.plan.Locks {
-			lk := &o.plan.Locks[i]
-			if lk.Table != nil && lk.CtidResno >= 0 && lk.CtidResno < len(row) {
-				if ptr, ok := parseRowCTID(row[lk.CtidResno]); ok {
-					entry.rel = o.ctx.Catalog.RelFileNode(lk.Table)
+			if m := &o.marks[i]; m.at >= 0 {
+				ptr, ok := parseRowCTID(row[m.at])
+				if tbl := m.table(row); ok && tbl != nil {
+					entry.rel = o.ctx.Catalog.RelFileNode(tbl)
 					entry.ptr = ptr
 					entry.haveTID = true
 					break
 				}
 			}
 		}
-		if o.scan != nil {
+		if o.scan != nil && !entry.haveTID {
 			if rel, ptr, ok := o.scan.currentTID(); ok {
 				entry.rel = rel
 				entry.ptr = ptr
@@ -1349,6 +1358,28 @@ func (o *lockRowsOp) drainAndStamp() error {
 type lockMark struct {
 	name string
 	at   int
+	// oidAt is the column with the OID of the row's table, or -1 if all rows are
+	// from the first of tables.
+	oidAt  int
+	tables []*catalog.Table
+}
+
+// table is the table of the locked row in the child's row, or nil if that is one
+// of a foreign table, whose wrapper locks it.
+func (m *lockMark) table(row Row) *catalog.Table {
+	if m.oidAt < 0 {
+		return m.tables[0]
+	}
+	if row[m.oidAt].IsNull() {
+		return nil
+	}
+	oid := uint32(row[m.oidAt].Int)
+	for _, t := range m.tables {
+		if t.OID == oid {
+			return t
+		}
+	}
+	return nil
 }
 
 func (o *lockRowsOp) findMarks() error {
@@ -1357,10 +1388,10 @@ func (o *lockRowsOp) findMarks() error {
 	for i := range o.plan.Locks {
 		name := o.plan.Locks[i].CtidName()
 		at := slices.IndexFunc(schema, func(c optimizer.SchemaColumn) bool { return c.Resjunk && c.Name == name })
-		if at < 0 {
+		if at < 0 && o.plan.Recheck && len(o.plan.Locks[i].Leaves) > 0 {
 			return &ExecError{Code: "XX000", Message: fmt.Sprintf("could not find junk %s column", name)}
 		}
-		o.marks[i] = lockMark{name, at}
+		o.marks[i] = lockMark{name, at, optimizer.TableoidMark(schema, name), o.plan.Locks[i].Leaves}
 	}
 	return nil
 }
@@ -1372,15 +1403,24 @@ func (o *lockRowsOp) lockAndRecheck(entry *pendingLockedRow) (bool, error) {
 	var newest map[string]storage.ItemPointer
 	for i := range o.plan.Locks {
 		lk := &o.plan.Locks[i]
-		name, at := o.marks[i].name, o.marks[i].at
+		m := &o.marks[i]
+		name, at := m.name, m.at
+		if at < 0 {
+			continue
+		}
 		tid, ok := newest[name]
 		if !ok {
 			if tid, ok = parseRowCTID(entry.row[at]); !ok {
 				continue
 			}
 		}
+		tbl := m.table(entry.row)
+		if tbl == nil {
+			continue
+		}
 		o.useLock(lk)
-		rel := o.ctx.Catalog.RelFileNode(lk.Table)
+		o.lockRelName = tbl.Name
+		rel := o.ctx.Catalog.RelFileNode(tbl)
 		successor, followed, skipped, err := o.stampLock(rel, tid)
 		if err != nil || skipped {
 			return false, err
@@ -1702,6 +1742,9 @@ func (o *lockRowsOp) stampLockInner(rel storage.RelFileNode, ptr storage.ItemPoi
 		// epqSkipped=true: the caller (drainAndStamp) drops the row rather than
 		// yielding the stale pre-delete version, matching PG's EvalPlanQual
 		// returning no tuple.
+		if storage.IsMovedToAnotherPartition(next) {
+			return storage.ItemPointer{}, false, false, errMovedToAnotherPartition(0)
+		}
 		if isChainTailCTID(next, ptr.Block, ptr.Offset) {
 			// Chain-tail sentinel — deleted row, no live successor.
 			return storage.ItemPointer{}, false, true, nil // epqSkipped
@@ -2656,6 +2699,9 @@ func (o *lockRowsOp) propagateLockForward(rel storage.RelFileNode, start storage
 					(ctid.Block == cur.Block && ctid.Offset == cur.Offset)
 				slot.Unlock()
 				o.ctx.Pool.Unpin(slot)
+				if storage.IsMovedToAnotherPartition(ctid) {
+					return chainLockOK, storage.ItemPointer{}, errMovedToAnotherPartition(0)
+				}
 				if deleted {
 					return chainLockDeleted, storage.ItemPointer{}, nil
 				}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3625,12 +3626,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 	case len(ix.Keys) != 0:
 		var combined optimizer.Expr
 		for i, key := range ix.Keys {
-			if i >= len(ix.Index.Columns) {
+			// A skip scan's keys are those of the columns after the prefix.
+			at := ix.SkipPrefix + i
+			if at >= len(ix.Index.Columns) {
 				// Catalog inconsistency (more keys than indexed
 				// columns) — conservative: drop the predicate.
 				return nil
 			}
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[at])
 			if !ok {
 				return nil
 			}
@@ -3813,15 +3816,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 }
 
 func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
-	if updateChangesIndexKeys(plan, ctx) {
+	if updateSetsIndexColumn(plan, ctx, false) {
 		return false
 	}
 	// RelationGetIndexAttrBitmap's HOT-blocking set also holds the INCLUDE
 	// columns and the predicate's columns (M0148-0001c3): changing an
 	// INCLUDE column must refresh the stored value, and changing a
 	// predicate column can move the row into or out of a partial index.
-	// Neither is a KEY attribute, so updateChangesIndexKeys (the lock
-	// strength and HEAP_KEYS_UPDATED) leaves them out.
+	// Neither is a KEY attribute, so updateSetsIndexColumn leaves them out.
 	for _, idx := range ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(idx, plan.Table)...)
 		// …and the columns its key expressions read (M0148-0001c3a8b).
@@ -3837,12 +3839,21 @@ func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
 	return true
 }
 
-// updateChangesIndexKeys reports whether the UPDATE assigns an index key
-// column — goopg's INDEX_ATTR_BITMAP_KEY: the update is then a key update
-// (StatusUpdate, HEAP_KEYS_UPDATED) that conflicts with FOR KEY SHARE.
-func updateChangesIndexKeys(plan *optimizer.Update, ctx *Context) bool {
+// isKeyIndex says whether a foreign key can refer to the columns of idx. They
+// are INDEX_ATTR_BITMAP_KEY: an update that changes them conflicts with FOR KEY
+// SHARE (isKey in RelationGetIndexAttrBitmap).
+func isKeyIndex(idx *catalog.Index) bool {
+	return idx != nil && (idx.Unique || idx.Primary) && !idx.HasPredicate && !slices.Contains(idx.Columns, "")
+}
+
+// updateSetsIndexColumn reports whether the UPDATE assigns a key column of an
+// index, or with keys, of an index that a foreign key can refer to.
+func updateSetsIndexColumn(plan *optimizer.Update, ctx *Context, keys bool) bool {
 	indexes := ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	for _, idx := range indexes {
+		if keys && !isKeyIndex(idx) {
+			continue
+		}
 		for _, idxCol := range idx.Columns {
 			for i, set := range plan.Set {
 				if set == nil {

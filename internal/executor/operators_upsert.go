@@ -1465,13 +1465,10 @@ func (o *upsertOp) onConflictUpdateTouchesKeyColumn() bool {
 		return false
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if idx == nil || (!idx.Unique && !idx.Primary) {
+		if !isKeyIndex(idx) {
 			continue
 		}
 		for _, col := range idx.Columns {
-			if col == "" { // expression index column — no plain name to match
-				continue
-			}
 			if _, ok := setCols[col]; ok {
 				return true
 			}

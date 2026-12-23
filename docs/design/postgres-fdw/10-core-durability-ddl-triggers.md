@@ -274,6 +274,12 @@ Change: the append's children emit `tableoid` and `ctid` as resjunk columns (`ad
 
 **Recheck.** `recheckChildren` (`optimizer/epqplan.go:223`) and `canRecheckRows` (308) do not know set operations, function scans and materialized CTEs. There goopg returns a row that no longer matches. PostgreSQL gives these relations `ROW_MARK_COPY`: the whole row is carried
 and handed to the recheck plan (`EvalPlanQualFetchRowMark`). Change: `RecheckLeaves` gets the kind "copy", whose row comes from the current join row; Append over partitions uses the locked child.
+**As built.** Rows of a subquery, function, VALUES, WITH query or set operation are copied as junk columns, one for each field (`copyRows`), and not as one composite value: goopg has no whole-row datum that keeps the types of a subquery's columns.
+The inner side of a semi or anti join has no mark and is read again, as in PostgreSQL. An Append below LockRows is planned like any other, so restrictions go to the members and joins can be partitionwise. A Limit is above LockRows for every locking clause.
+Not computed again, and so checked only with the scan's own condition: plans with an index scan by a row comparison, a lateral semi join over a copied relation, and system catalogs.
+One difference is left on purpose: PostgreSQL gives the relation of a pulled-up UNION ALL a mark for a copy, but no member of it finds that mark, so the recheck reads *all* members again and joins the first row that fits.
+goopg checks the row that the join had. The row counts can differ if the locked row's join column was changed concurrently.
+
 **Risk.** Plan shape of FOR UPDATE queries through the new junk columns; compare the plan gates. **Tests.** `lockp`-style pairs of sessions per node kind as isolation specs; regress `select_distinct`, `privileges`, `updatable_views`.
 
 ## 11. OLD and NEW, system columns, RETURNING WITH

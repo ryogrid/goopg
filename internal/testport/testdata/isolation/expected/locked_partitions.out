@@ -1,0 +1,806 @@
+Parsed test spec with 2 sessions
+
+starting permutation: up pn c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pn: SELECT * FROM rm_p WHERE b = 1 ORDER BY a FOR UPDATE NOWAIT;
+ERROR:  could not obtain lock on row in relation "rm_p1"
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: up psk c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step psk: SELECT * FROM rm_p ORDER BY a FOR UPDATE SKIP LOCKED;
+ a|b|t        
+--+-+---------
+ 2|2|two      
+12|2|twelve   
+21|1|twentyone
+(3 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: up pskl c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pskl: SELECT * FROM rm_p ORDER BY a LIMIT 2 FOR UPDATE SKIP LOCKED;
+ a|b|t     
+--+-+------
+ 2|2|two   
+12|2|twelve
+(2 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: up pjn c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pjn: SELECT * FROM rm_p, rm_o WHERE a = x ORDER BY a FOR UPDATE OF rm_p NOWAIT;
+ERROR:  could not obtain lock on row in relation "rm_p1"
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: up pks c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pks: SELECT * FROM rm_p WHERE b < 50 ORDER BY a FOR KEY SHARE;
+ a|b|t        
+--+-+---------
+ 1|1|one      
+ 2|2|two      
+11|1|eleven   
+12|2|twelve   
+21|1|twentyone
+(5 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: ix nl up pks c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pks: SELECT * FROM rm_p WHERE b < 50 ORDER BY a FOR KEY SHARE;
+ a|b|t        
+--+-+---------
+ 1|1|one      
+ 2|2|two      
+11|1|eleven   
+12|2|twelve   
+21|1|twentyone
+(5 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: up psub c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step psub: SELECT * FROM (SELECT a, b FROM rm_p WHERE b = 1) s ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psub: <... completed>
+ a|b
+--+-
+21|1
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up psub c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step psub: SELECT * FROM (SELECT a, b FROM rm_p WHERE b = 1) s ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psub: <... completed>
+ a|b
+--+-
+21|1
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: up psubj c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step psubj: SELECT * FROM (SELECT p.a, p.b, y FROM rm_p p, rm_o WHERE p.a = x) s WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psubj: <... completed>
+a|b|y
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up psubj c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step psubj: SELECT * FROM (SELECT p.a, p.b, y FROM rm_p p, rm_o WHERE p.a = x) s WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psubj: <... completed>
+a|b|y
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pex c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pex: SELECT * FROM rm_p p WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = p.a AND y > p.b) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pex: <... completed>
+ a|  b|t      
+--+---+-------
+ 2|  2|two    
+11|101|eleven!
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pex c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pex: SELECT * FROM rm_p p WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = p.a AND y > p.b) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pex: <... completed>
+ a|  b|t      
+--+---+-------
+ 2|  2|two    
+11|101|eleven!
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pnex c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pnex: SELECT * FROM rm_p p WHERE NOT EXISTS (SELECT 1 FROM rm_o WHERE x = p.b) ORDER BY a FOR UPDATE;
+a|b|t
+-+-+-
+(0 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: ix nl up pnex c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pnex: SELECT * FROM rm_p p WHERE NOT EXISTS (SELECT 1 FROM rm_o WHERE x = p.b) ORDER BY a FOR UPDATE;
+a|b|t
+-+-+-
+(0 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: ut pnin c1 c2
+step ut: UPDATE rm_t SET b = b + 1 WHERE a = 1;
+step pnin: SELECT * FROM rm_t WHERE b NOT IN (SELECT x FROM rm_o WHERE x > 1) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pnin: <... completed>
+a|b|n
+-+-+-
+3|1| 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix nl ut pnin c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 1 WHERE a = 1;
+step pnin: SELECT * FROM rm_t WHERE b NOT IN (SELECT x FROM rm_o WHERE x > 1) ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pnin: <... completed>
+a|b|n
+-+-+-
+3|1| 
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: up psl c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step psl: SELECT a, b, (SELECT y FROM rm_o WHERE x = p.b) FROM rm_p p ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psl: <... completed>
+ a|  b| y
+--+---+--
+ 1|101|  
+ 2|  2|20
+11|101|  
+12|  2|20
+21|  1|10
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up psl c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step psl: SELECT a, b, (SELECT y FROM rm_o WHERE x = p.b) FROM rm_p p ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psl: <... completed>
+ a|  b| y
+--+---+--
+ 1|101|  
+ 2|  2|20
+11|101|  
+12|  2|20
+21|  1|10
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut plat c1 c2
+step ut: UPDATE rm_t SET b = b + 1 WHERE a = 1;
+step plat: SELECT * FROM rm_t, LATERAL (SELECT * FROM rm_p WHERE rm_p.b = rm_t.b) l ORDER BY 1, l.a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step plat: <... completed>
+a|b|n| a|b|t        
+-+-+-+--+-+---------
+2|2|2| 2|2|two      
+2|2|2|12|2|twelve   
+3|1| | 1|1|one      
+3|1| |11|1|eleven   
+3|1| |21|1|twentyone
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl ut plat c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 1 WHERE a = 1;
+step plat: SELECT * FROM rm_t, LATERAL (SELECT * FROM rm_p WHERE rm_p.b = rm_t.b) l ORDER BY 1, l.a FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step plat: <... completed>
+a|b|n| a|b|t        
+-+-+-+--+-+---------
+2|2|2| 2|2|two      
+2|2|2|12|2|twelve   
+3|1| | 1|1|one      
+3|1| |11|1|eleven   
+3|1| |21|1|twentyone
+(5 rows)
+
+step c2: COMMIT;
+
+starting permutation: ut platl c1 c2
+step ut: UPDATE rm_t SET b = b + 1 WHERE a = 1;
+step platl: SELECT * FROM rm_t, LATERAL (SELECT * FROM rm_p WHERE rm_p.b = rm_t.b ORDER BY a LIMIT 1) l ORDER BY 1 FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step platl: <... completed>
+a|b|n|a|b|t  
+-+-+-+-+-+---
+1|2|1|1|1|one
+2|2|2|2|2|two
+3|1| |1|1|one
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl ut platl c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ut: UPDATE rm_t SET b = b + 1 WHERE a = 1;
+step platl: SELECT * FROM rm_t, LATERAL (SELECT * FROM rm_p WHERE rm_p.b = rm_t.b ORDER BY a LIMIT 1) l ORDER BY 1 FOR UPDATE OF rm_t; <waiting ...>
+step c1: COMMIT;
+step platl: <... completed>
+a|b|n|a|b|t  
+-+-+-+-+-+---
+1|2|1|1|1|one
+2|2|2|2|2|two
+3|1| |1|1|one
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pcte c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pcte: WITH w AS (SELECT * FROM rm_p FOR UPDATE) SELECT * FROM w WHERE b = 1 ORDER BY a; <waiting ...>
+step c1: COMMIT;
+step pcte: <... completed>
+ a|b|t        
+--+-+---------
+21|1|twentyone
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pcte c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pcte: WITH w AS (SELECT * FROM rm_p FOR UPDATE) SELECT * FROM w WHERE b = 1 ORDER BY a; <waiting ...>
+step c1: COMMIT;
+step pcte: <... completed>
+ a|b|t        
+--+-+---------
+21|1|twentyone
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: up pctel c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pctel: WITH w AS MATERIALIZED (SELECT * FROM rm_o) SELECT * FROM rm_p, w WHERE b = x ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pctel: <... completed>
+ a|b|t        |x| y
+--+-+---------+-+--
+ 2|2|two      |2|20
+12|2|twelve   |2|20
+21|1|twentyone|1|10
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pctel c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pctel: WITH w AS MATERIALIZED (SELECT * FROM rm_o) SELECT * FROM rm_p, w WHERE b = x ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pctel: <... completed>
+ a|b|t        |x| y
+--+-+---------+-+--
+ 2|2|two      |2|20
+12|2|twelve   |2|20
+21|1|twentyone|1|10
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pagg c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pagg: SELECT * FROM rm_p, (SELECT max(x) AS m, count(*) FROM rm_o) q WHERE a <= m ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pagg: <... completed>
+ a|  b|t      | m|count
+--+---+-------+--+-----
+ 1|101|one!   |11|    3
+ 2|  2|two    |11|    3
+11|101|eleven!|11|    3
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pagg c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pagg: SELECT * FROM rm_p, (SELECT max(x) AS m, count(*) FROM rm_o) q WHERE a <= m ORDER BY a FOR UPDATE OF rm_p; <waiting ...>
+step c1: COMMIT;
+step pagg: <... completed>
+ a|  b|t      | m|count
+--+---+-------+--+-----
+ 1|101|one!   |11|    3
+ 2|  2|two    |11|    3
+11|101|eleven!|11|    3
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pself c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pself: SELECT p.a, p.b, q.b FROM rm_p p JOIN rm_p q ON p.b = q.b ORDER BY 1, q.a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pself: <... completed>
+ a|  b|  b
+--+---+---
+ 1|101|101
+ 1|101|101
+ 2|  2|  2
+ 2|  2|  2
+11|101|101
+11|101|101
+12|  2|  2
+12|  2|  2
+21|  1|  1
+(9 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pself c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pself: SELECT p.a, p.b, q.b FROM rm_p p JOIN rm_p q ON p.b = q.b ORDER BY 1, q.a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pself: <... completed>
+ a|  b|  b
+--+---+---
+ 1|101|101
+ 1|101|101
+ 2|  2|  2
+ 2|  2|  2
+11|101|101
+11|101|101
+12|  2|  2
+12|  2|  2
+21|  1|  1
+(9 rows)
+
+step c2: COMMIT;
+
+starting permutation: up p2 c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step p2: SELECT * FROM rm_p, rm_i WHERE rm_p.a = rm_i.a ORDER BY 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step p2: <... completed>
+ a|  b|t      | a|b
+--+---+-------+--+-
+ 1|101|one!   | 1|1
+ 2|  2|two    | 2|2
+11|101|eleven!|11|1
+12|  2|twelve |12|2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up p2 c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step p2: SELECT * FROM rm_p, rm_i WHERE rm_p.a = rm_i.a ORDER BY 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step p2: <... completed>
+ a|  b|t      | a|b
+--+---+-------+--+-
+ 1|101|one!   | 1|1
+ 2|  2|two    | 2|2
+11|101|eleven!|11|1
+12|  2|twelve |12|2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: ui p2 c1 c2
+step ui: UPDATE rm_i SET b = b + 100 WHERE a IN (1, 11);
+step p2: SELECT * FROM rm_p, rm_i WHERE rm_p.a = rm_i.a ORDER BY 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step p2: <... completed>
+ a|b|t     | a|  b
+--+-+------+--+---
+ 1|1|one   | 1|101
+ 2|2|two   | 2|  2
+11|1|eleven|11|101
+12|2|twelve|12|  2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl ui p2 c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ui: UPDATE rm_i SET b = b + 100 WHERE a IN (1, 11);
+step p2: SELECT * FROM rm_p, rm_i WHERE rm_p.a = rm_i.a ORDER BY 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step p2: <... completed>
+ a|b|t     | a|  b
+--+-+------+--+---
+ 1|1|one   | 1|101
+ 2|2|two   | 2|  2
+11|1|eleven|11|101
+12|2|twelve|12|  2
+(4 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pct c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pct: SELECT ctid IS NOT NULL, tableoid::regclass, a, b FROM rm_p WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pct: <... completed>
+?column?|tableoid| a|b
+--------+--------+--+-
+t       |rm_p3   |21|1
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pct c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pct: SELECT ctid IS NOT NULL, tableoid::regclass, a, b FROM rm_p WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pct: <... completed>
+?column?|tableoid| a|b
+--------+--------+--+-
+t       |rm_p3   |21|1
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: up pwr c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pwr: SELECT p FROM rm_p p WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pwr: <... completed>
+p               
+----------------
+(21,1,twentyone)
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pwr c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pwr: SELECT p FROM rm_p p WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pwr: <... completed>
+p               
+----------------
+(21,1,twentyone)
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: uo pfull c1 c2
+step uo: UPDATE rm_o SET y = y + 1000 WHERE x = 1;
+step pfull: SELECT * FROM rm_o LEFT JOIN rm_p ON a = x AND b < 50 ORDER BY x FOR UPDATE OF rm_o; <waiting ...>
+step c1: COMMIT;
+step pfull: <... completed>
+ x|   y| a|b|t     
+--+----+--+-+------
+ 1|1010| 1|1|one   
+ 2|  20| 2|2|two   
+11| 110|11|1|eleven
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl uo pfull c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step uo: UPDATE rm_o SET y = y + 1000 WHERE x = 1;
+step pfull: SELECT * FROM rm_o LEFT JOIN rm_p ON a = x AND b < 50 ORDER BY x FOR UPDATE OF rm_o; <waiting ...>
+step c1: COMMIT;
+step pfull: <... completed>
+ x|   y| a|b|t     
+--+----+--+-+------
+ 1|1010| 1|1|one   
+ 2|  20| 2|2|two   
+11| 110|11|1|eleven
+(3 rows)
+
+step c2: COMMIT;
+
+starting permutation: up pfull c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pfull: SELECT * FROM rm_o LEFT JOIN rm_p ON a = x AND b < 50 ORDER BY x FOR UPDATE OF rm_o;
+ x|  y| a|b|t     
+--+---+--+-+------
+ 1| 10| 1|1|one   
+ 2| 20| 2|2|two   
+11|110|11|1|eleven
+(3 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: ix nl up pfull c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pfull: SELECT * FROM rm_o LEFT JOIN rm_p ON a = x AND b < 50 ORDER BY x FOR UPDATE OF rm_o;
+ x|  y| a|b|t     
+--+---+--+-+------
+ 1| 10| 1|1|one   
+ 2| 20| 2|2|two   
+11|110|11|1|eleven
+(3 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;
+
+starting permutation: up pconst c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pconst: SELECT 1 FROM rm_p WHERE a = 11 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pconst: <... completed>
+?column?
+--------
+       1
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pconst c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pconst: SELECT 1 FROM rm_p WHERE a = 11 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pconst: <... completed>
+?column?
+--------
+       1
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: up pparent c1 c2
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pparent: SELECT * FROM rm_p1 WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pparent: <... completed>
+a|b|t
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl up pparent c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step up: UPDATE rm_p SET b = b + 100, t = t || '!' WHERE a IN (1, 11);
+step pparent: SELECT * FROM rm_p1 WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pparent: <... completed>
+a|b|t
+-+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ui only c1 c2
+step ui: UPDATE rm_i SET b = b + 100 WHERE a IN (1, 11);
+step only: SELECT * FROM ONLY rm_i WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step only: <... completed>
+a|b
+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: ix nl ui only c1 c2
+step ix: SET LOCAL enable_seqscan = off;
+step nl: SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;
+step ui: UPDATE rm_i SET b = b + 100 WHERE a IN (1, 11);
+step only: SELECT * FROM ONLY rm_i WHERE b = 1 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step only: <... completed>
+a|b
+-+-
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: mv psub c1 c2
+step mv: UPDATE rm_p SET a = 5 WHERE a = 11;
+step psub: SELECT * FROM (SELECT a, b FROM rm_p WHERE b = 1) s ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psub: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step c2: COMMIT;
+
+starting permutation: dp psub c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step psub: SELECT * FROM (SELECT a, b FROM rm_p WHERE b = 1) s ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psub: <... completed>
+ a|b
+--+-
+ 1|1
+21|1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mv psubj c1 c2
+step mv: UPDATE rm_p SET a = 5 WHERE a = 11;
+step psubj: SELECT * FROM (SELECT p.a, p.b, y FROM rm_p p, rm_o WHERE p.a = x) s WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psubj: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step c2: COMMIT;
+
+starting permutation: dp psubj c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step psubj: SELECT * FROM (SELECT p.a, p.b, y FROM rm_p p, rm_o WHERE p.a = x) s WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psubj: <... completed>
+a|b| y
+-+-+--
+1|1|10
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: mv pself c1 c2
+step mv: UPDATE rm_p SET a = 5 WHERE a = 11;
+step pself: SELECT p.a, p.b, q.b FROM rm_p p JOIN rm_p q ON p.b = q.b ORDER BY 1, q.a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pself: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step c2: COMMIT;
+
+starting permutation: dp pself c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step pself: SELECT p.a, p.b, q.b FROM rm_p p JOIN rm_p q ON p.b = q.b ORDER BY 1, q.a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pself: <... completed>
+ a|b|b
+--+-+-
+ 1|1|1
+ 1|1|1
+ 2|2|2
+ 2|2|2
+12|2|2
+12|2|2
+21|1|1
+21|1|1
+(8 rows)
+
+step c2: COMMIT;
+
+starting permutation: mv pct c1 c2
+step mv: UPDATE rm_p SET a = 5 WHERE a = 11;
+step pct: SELECT ctid IS NOT NULL, tableoid::regclass, a, b FROM rm_p WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pct: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step c2: COMMIT;
+
+starting permutation: dp pct c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step pct: SELECT ctid IS NOT NULL, tableoid::regclass, a, b FROM rm_p WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pct: <... completed>
+?column?|tableoid| a|b
+--------+--------+--+-
+t       |rm_p1   | 1|1
+t       |rm_p3   |21|1
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: mv pconst c1 c2
+step mv: UPDATE rm_p SET a = 5 WHERE a = 11;
+step pconst: SELECT 1 FROM rm_p WHERE a = 11 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pconst: <... completed>
+ERROR:  tuple to be locked was already moved to another partition due to concurrent update
+step c2: COMMIT;
+
+starting permutation: dp pconst c1 c2
+step dp: DELETE FROM rm_p WHERE a = 11;
+step pconst: SELECT 1 FROM rm_p WHERE a = 11 FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step pconst: <... completed>
+?column?
+--------
+(0 rows)
+
+step c2: COMMIT;
+
+starting permutation: uo psubj c1 c2
+step uo: UPDATE rm_o SET y = y + 1000 WHERE x = 1;
+step psubj: SELECT * FROM (SELECT p.a, p.b, y FROM rm_p p, rm_o WHERE p.a = x) s WHERE b = 1 ORDER BY a FOR UPDATE; <waiting ...>
+step c1: COMMIT;
+step psubj: <... completed>
+ a|b|   y
+--+-+----
+ 1|1|1010
+11|1| 110
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: uo pex c1 c2
+step uo: UPDATE rm_o SET y = y + 1000 WHERE x = 1;
+step pex: SELECT * FROM rm_p p WHERE EXISTS (SELECT 1 FROM rm_o WHERE x = p.a AND y > p.b) ORDER BY a FOR UPDATE;
+ a|b|t     
+--+-+------
+ 1|1|one   
+ 2|2|two   
+11|1|eleven
+(3 rows)
+
+step c1: COMMIT;
+step c2: COMMIT;

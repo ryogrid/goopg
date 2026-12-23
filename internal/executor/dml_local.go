@@ -44,11 +44,11 @@ type dmlMember struct {
 	attrs *indexAttrs
 }
 
-// indexAttrs are the columns that the indexes of a table use: those of keys, and
-// the others of INCLUDE, predicates and expressions.
+// indexAttrs are the columns that the indexes of a table use: those that a
+// foreign key can refer to, and the others.
 type indexAttrs struct{ key, other []int }
 
-// indexChanged is HeapDetermineColumnsInfo: whether the values of index keys, or
+// indexChanged is HeapDetermineColumnsInfo: whether the values of such keys, or
 // of any column that an index uses, differ. The columns of SET do not tell it if a
 // trigger or a generated column has changed another one.
 func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
@@ -56,9 +56,9 @@ func (m *dmlMember) indexChanged(ctx *Context, old, new Row) (key, any bool) {
 		m.attrs = &indexAttrs{}
 		for _, idx := range ctx.Catalog.IndexesOnTable(m.tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 			for i, col := range m.cols {
-				if slices.Contains(idx.Columns, col.Name) {
+				if slices.Contains(idx.Columns, col.Name) && isKeyIndex(idx) {
 					m.attrs.key = append(m.attrs.key, i)
-				} else if slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
+				} else if slices.Contains(idx.Columns, col.Name) || slices.Contains(idx.IncludeColumns, col.Name) || slices.Contains(indexPredicateColumns(idx, m.tbl), col.Name) ||
 					slices.Contains(indexExpressionColumns(idx, m.tbl), col.Name) {
 					m.attrs.other = append(m.attrs.other, i)
 				}
@@ -334,7 +334,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 		return false, err
 	}
 	t := &rowTarget{ctx: ctx, rel: m.rel, cols: m.cols, ptr: ptr, req: multixact.StatusNoKeyUpdate}
-	if o.keysChanged {
+	if o.keysChanged { // the lock for triggers: ExecUpdateLockMode
 		t.req = multixact.StatusUpdate
 	}
 	// recheck is EvalPlanQual for the version latest, which another transaction
@@ -430,8 +430,9 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 				}
 			}
 			hot := o.hot && m.tbl == o.plan.Table
-			if otherColumns {
+			if otherColumns || o.keysChanged {
 				key, any := m.indexChanged(ctx, row, newRow)
+				t.req = multixact.StatusNoKeyUpdate
 				if key {
 					t.req = multixact.StatusUpdate
 				}
@@ -695,7 +696,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 
 // prepare finds out what SET changes.
 func (o *updateOp) prepare() {
-	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateChangesIndexKeys(o.plan, o.ctx)
+	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateSetsIndexColumn(o.plan, o.ctx, true)
 	o.fks = o.childFKsToRecheck()
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		o.isPartition = partitionParentTable(im, o.plan.Table) != nil
