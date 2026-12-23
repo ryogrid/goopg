@@ -10608,7 +10608,7 @@ func uselessGroupByKeyForBinding(groupExprs []Expr, base *rangeBinding, cat cata
 	// Guard: an inheritance parent may produce duplicate rows from its child
 	// rels, which would not collapse under GROUP BY; partitioned tables are
 	// exempt because their children partition disjoint row sets (initsplan.c:502).
-	if base.tableOidColIdx > 0 && len(tbl.PartitionKey) == 0 {
+	if isInheritanceParentBinding(base) {
 		return nil
 	}
 	// Collect the GROUP BY items that are plain ColumnRefs of this relation,

@@ -171,7 +171,8 @@ a second `k = 1` was inserted in the open transaction; `ip` and its child `ic` b
    purpose and prints `Inner Unique: true` for a join to one. Invalid indexes are filtered by `plannerIndexes`. The clause must use an equality of the index's
    opfamily. PostgreSQL does not compare collations here ("XXX" in indxpath.c). Used by the Memoize, `remove_useless_joins.go`,
    `reduce_unique_semijoins.go`, `remove_self_joins.go` and `innerRelProvenUnique`. `uniqueKeyColumnSets` (`joinkeyproof.go:55`) and `keysCovering`
-   (`joinrelsize.go:639`) also serve row estimates, which may stay laxer: they get two functions, "key for estimates" and "proven unique".
+   (`joinrelsize.go:639`) also serve row estimates, which may stay laxer: they get two functions, "key for estimates" (`uniqueKeyColumnSets`)
+   and "proven unique" (`provesUnique`, `provenUniqueKeys` in `joinkeyproof.go`; the family is `sameBtreeFamily`).
    This step alone corrects the table above: `SingleRow` uses the predicate at once.
 2. The search computes the proof already (`extraInnerUnique`, `hashjoin_innerunique.go:410`), for costs only. Carry the flag `Path.InnerUnique` → `Join.InnerUnique`, `NestedLoopIndexJoin.InnerUnique`; each `try*JoinPath` already has the value.
    Joins built outside the search keep false. From here on `Memoize.SingleRow` is this flag, as `create_memoize_path` gets `extra->inner_unique`: a join that stops

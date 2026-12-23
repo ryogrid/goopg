@@ -52,6 +52,10 @@ import (
 // two-column `partsupp` PK. The substitution reproduces
 // `get_variable_numdistinct`'s `isunique ⇒ nd = ntuples` on the key as a whole
 // and is the one cost-model/14 §2 argued for.
+//
+// It is evidence for ESTIMATES only: a deferrable index counts, as it does for
+// PG's isunique. A rewrite or an executor that relies on uniqueness must ask
+// provenUniqueKeys.
 func uniqueKeyColumnSets(cat catalog.Catalog, tbl *catalog.Table) [][]string {
 	if cat == nil || tbl == nil {
 		return nil
@@ -68,6 +72,113 @@ func uniqueKeyColumnSets(cat catalog.Catalog, tbl *catalog.Table) [][]string {
 		out = append(out, cols)
 	}
 	return out
+}
+
+// provesUnique reports whether idx proves that a scan of its table returns no
+// two rows with equal keys: the index tests of relation_has_unique_index_for
+// (indxpath.c). A deferrable constraint may be violated until the end of the
+// transaction (indimmediate); without predicate implication a partial index
+// says nothing about the other rows; expression keys are not matched here.
+//
+// inhParent marks the parent of an inheritance tree read with its children.
+// Its indexes hold for its own rows only, so get_relation_info (plancat.c)
+// lists none. A partitioned table is not one: its unique indexes span all
+// partitions.
+//
+// The caller compares keys with an operator of the index's family
+// (sameBtreeFamily). An operator class other than the type's default may
+// define another equality; the pattern classes do not.
+func provesUnique(idx *catalog.Index, inhParent bool) bool {
+	if idx == nil || inhParent || !idx.Unique || !idx.IsImmediate() || idx.HasPredicate || len(idx.Columns) == 0 {
+		return false
+	}
+	for _, c := range idx.Columns {
+		if c == "" {
+			return false
+		}
+	}
+	for _, opc := range idx.ColOpClasses {
+		switch opc {
+		case "", "text_pattern_ops", "varchar_pattern_ops", "bpchar_pattern_ops":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// provenUniqueKeys lists the column sets whose equality leaves at most one row
+// of tbl. inhParent as in provesUnique.
+func provenUniqueKeys(cat catalog.Catalog, tbl *catalog.Table, inhParent bool) [][]string {
+	if cat == nil || tbl == nil || inhParent {
+		return nil
+	}
+	var out [][]string
+	for _, idx := range plannerIndexes(cat, tbl) {
+		if provesUnique(idx, false) {
+			out = append(out, idx.Columns)
+		}
+	}
+	return out
+}
+
+// isInheritanceParentBinding reports whether b reads the parent of an
+// inheritance tree together with its children. planFromTable gives only
+// appended relations a tableoid column.
+func isInheritanceParentBinding(b *rangeBinding) bool {
+	return b.table != nil && b.tableOidColIdx > 0 && len(b.table.PartitionKey) == 0
+}
+
+// hasInheritanceChildren is the same question before the FROM clause is
+// planned.
+func hasInheritanceChildren(cat catalog.Catalog, tbl *catalog.Table) bool {
+	im := inMemoryCat(cat)
+	return im != nil && len(tbl.PartitionKey) == 0 &&
+		len(catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), currentTempOwner(cat))) > 0
+}
+
+// sameBtreeFamily reports whether `a = b` is an operator of the default btree
+// family of both types, as mergeopfamilies says. int = numeric and int8 =
+// float8 are not: they compare after a conversion, under which distinct keys
+// can be equal.
+func sameBtreeFamily(a, b catalog.Type) bool {
+	if a.Name == "" || b.Name == "" || a.IsArray != b.IsArray {
+		return false
+	}
+	an, bn := strings.ToLower(a.Name), strings.ToLower(b.Name)
+	if an == bn {
+		return true
+	}
+	if a.IsArray {
+		return false
+	}
+	fa := btreeFamilyOf(an)
+	return fa != "" && fa == btreeFamilyOf(bn)
+}
+
+// btreeFamilyOf names the built-in families with members of several types, or
+// of one type under several names.
+func btreeFamilyOf(name string) string {
+	if isIntegerLikeType(name) {
+		return "integer_ops"
+	}
+	switch name {
+	case "float4", "real", "float8", "double precision":
+		return "float_ops"
+	case "text", "varchar", "character varying", "name":
+		return "text_ops"
+	case "bpchar", "character", "char":
+		return "bpchar_ops"
+	case "numeric", "decimal":
+		return "numeric_ops"
+	case "date", "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
+		return "datetime_ops"
+	case "bool", "boolean":
+		return "bool_ops"
+	case "inet", "cidr":
+		return "network_ops"
+	}
+	return ""
 }
 
 // baseColumnRef is one join-key operand resolved all the way down to the leaf

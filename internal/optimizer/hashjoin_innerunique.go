@@ -6,6 +6,7 @@ import (
 	"slices"
 	"unsafe"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -42,9 +43,9 @@ type hashJoinFinalCostInput struct {
 // hashJoinFinalCostInputFor returns the fail-closed Inner Unique evidence for
 // one hash orientation.  The inner-side columns of the hash clauses must
 // collectively cover one complete non-partial bare unique index of a sole,
-// complete base relation.  `provableKeys` already implements that coverage and
-// rejects partial indexes; retaining its `fromFK` distinction is essential:
-// an FK can establish selectivity but does not make this build side unique.
+// complete base relation.  `innerRelProvenUnique` implements that coverage; a
+// foreign key can establish selectivity but does not make this build side
+// unique.
 //
 // The factors are PG's compute_semi_anti_join_factors for an INNER join, over
 // the pair's whole restriction list (`clauses`), not just the hash keys.  For
@@ -106,10 +107,8 @@ func innerUniqueJoinType(jt parser.JoinType) bool {
 
 // innerRelProvenUnique is the fail-closed half of PG's innerrel_is_unique
 // that goopg can prove: the inner-side columns of `keys` collectively cover
-// one complete non-partial bare unique index of a sole, complete base
-// relation.  `provableKeys` already implements that coverage and rejects
-// partial indexes; retaining its `fromFK` distinction is essential: an FK can
-// establish selectivity but does not make the inner side unique.  A
+// one unique index (provesUnique) of a sole base relation. A foreign key
+// establishes selectivity, never uniqueness.  A
 // set-operation subquery leaf is proven by setOpLeafDistinctFor.  With
 // `skipNonKeys` a clause that is not an outer=inner equi-pair is ignored (a
 // nested loop's whole restriction list); otherwise it declines (a hash
@@ -162,7 +161,9 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 	if innerRel < 0 || innerRel >= len(s.relInfos) || inner.Relids != RelSet(1)<<uint(innerRel) {
 		return false
 	}
+	info := s.relInfos[innerRel]
 	pairs := make([]joinKeyPair, 0, len(keys))
+	equated := make(map[string]bool, len(keys))
 	for _, ri := range keys {
 		pair, ok := s.joinKeyPairOf(ri, outer.Relids, inner.Relids)
 		if !ok {
@@ -171,19 +172,44 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 			}
 			return false
 		}
+		in := 0
+		if pair.rel[1] == innerRel {
+			in = 1
+		}
+		if !sameBtreeFamily(s.joinKeyType(ri.leftKey, pair, 0), s.joinKeyType(ri.rightKey, pair, 1)) {
+			// Distinct index keys can be equal under another family's
+			// operator, so this clause proves nothing.
+			continue
+		}
+		equated[pair.col[in]] = true
 		pairs = append(pairs, pair)
 	}
 	if len(pairs) == 0 {
 		return false
 	}
-	for _, key := range s.provableKeys(s.cat, pairs, make([]bool, len(pairs)),
-		func(key provenKey) bool { return !key.fromFK && key.keyRel == innerRel }) {
-		if !key.fromFK {
+	for _, key := range provenUniqueKeys(s.cat, info.table, info.inhParent) {
+		if columnsSubset(key, equated) {
 			return true
 		}
 	}
 	return setOpLeafDistinctFor(inner.baseLeaf, innerRel, pairs) ||
 		groupedLeafDistinctFor(inner.baseLeaf, innerRel, pairs)
+}
+
+// joinKeyType is the type of the pair's operand on side k: the column
+// reference's own, or the table column's where the reference carries none.
+func (s *searchCtx) joinKeyType(key Expr, pair joinKeyPair, k int) catalog.Type {
+	if t := exprType(key); t.Name != "" {
+		return t
+	}
+	if tbl := s.relInfos[pair.rel[k]].table; tbl != nil {
+		for i := range tbl.Columns {
+			if tbl.Columns[i].Name == pair.col[k] {
+				return tbl.Columns[i].Type
+			}
+		}
+	}
+	return catalog.Type{}
 }
 
 // setOpLeafDistinctFor is the set-operation arm of PG's rel_is_distinct_for
