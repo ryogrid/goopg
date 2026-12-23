@@ -7011,9 +7011,18 @@ func relationAllForksSize(pool *storage.Pool, rel storage.RelFileNode) int64 {
 
 // relationFileNodeForOID resolves a regclass OID to its RelFileNode, for
 // either an ordinary table or an index — pg_relation_size accepts both.
-func relationFileNodeForOID(cat *catalog.InMemory, oid uint32) (storage.RelFileNode, bool) {
+// It searches the session's database dbOid, then the default one, where the
+// system relations are.
+func relationFileNodeForOID(cat *catalog.InMemory, oid, dbOid uint32) (storage.RelFileNode, bool) {
 	if oid == 0 { // InvalidOid names no relation (try_relation_open)
 		return storage.RelFileNode{}, false
+	}
+	db := catalog.NamespaceDBOid(dbOid)
+	if tbl, ok := cat.LookupTableByOID(oid, db); ok {
+		return cat.RelFileNode(tbl), true
+	}
+	if idx, ok := cat.LookupIndexByOID(oid, db); ok {
+		return cat.IndexRelFileNode(idx), true
 	}
 	if tbl, ok := cat.LookupTableByOID(oid); ok {
 		return cat.RelFileNode(tbl), true
@@ -7189,7 +7198,7 @@ func evalPgRelationSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Dat
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationFileNodeForOID(cat, oid)
+	rel, ok := relationFileNodeForOID(cat, oid, ctx.CurrentDatabaseOid)
 	if !ok {
 		return NullDatum, nil
 	}
@@ -7230,7 +7239,7 @@ func evalPgTableSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if !ok {
 		return NullDatum, nil
 	}
-	rel, ok := relationFileNodeForOID(cat, oid)
+	rel, ok := relationFileNodeForOID(cat, oid, ctx.CurrentDatabaseOid)
 	if !ok {
 		return NullDatum, nil
 	}
@@ -7259,7 +7268,7 @@ func evalPgIndexesSize(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 		return NullDatum, nil
 	}
 	var total int64
-	for _, idx := range cat.AllIndexes() {
+	for _, idx := range cat.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		if idx.Table == nil || idx.Table.OID != oid {
 			continue
 		}
