@@ -498,15 +498,18 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 //
 // The descent mirrors findScanLeaf/findScanLeafForRel (single-child spine,
 // both setOp branches, both join sides, the NLI outer) so every
-// filterOp either walker can pass through is covered. It clears batchEnabled
-// directly as well as setting the sticky flag, because consumers call it after
-// the child's Open (which already chose the path) but before its first Next.
+// filterOp either walker can pass through is covered. It has to be called
+// before the child's Open: a hash join reads its first probe row there, and a
+// filter that read ahead for it would lose the rest of the batch. A call after
+// it panics.
 func disableFilterReadAhead(op Operator) {
 	for op != nil {
 		switch v := op.(type) {
 		case *filterOp:
+			if v.opened && !v.noReadAhead {
+				panic("disableFilterReadAhead: the filter is open")
+			}
 			v.noReadAhead = true
-			v.batchEnabled = false
 			op = v.child
 		case *projectOp:
 			op = v.child
@@ -895,12 +898,12 @@ func (o *lockRowsOp) Open(ctx *Context) error {
 	if !o.plan.Recheck {
 		markSortWantCTIDs(o.child)
 	}
-	if err := o.child.Open(ctx); err != nil {
-		return err
-	}
 	// This operator reads the scan leaf's currentTID after every row it
 	// pulls; no filter below may read ahead of it.
 	disableFilterReadAhead(o.child)
+	if err := o.child.Open(ctx); err != nil {
+		return err
+	}
 	// The rest finds the row of one table and its conditions. If the whole plan
 	// is computed again, neither is needed: the marks tell the rows.
 	if !o.plan.Recheck {
