@@ -138,7 +138,7 @@ func (o *joinOp) openLateral(ctx *Context) error {
 		antiEmit:  o.plan.Type == optimizer.JoinTypeAnti,
 		keepRight: scansForeignTable(o.plan.Right),
 	}
-	if bindable, ok := o.right.(lateralBindable); ok {
+	if bindable, ok := asLateralBindable(o.right); ok {
 		m.bindable = bindable
 		m.outerSlot = SlotFromRow(o.left.Schema(), nil)
 		bindable.BindLateralOuter(m.outerSlot)

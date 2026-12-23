@@ -1442,7 +1442,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil {
 		saved := st.lock
-		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking}
+		st.lock = lockScope{inherited: st.passLock, clauses: s.Locking, filtered: s.Where != nil}
 		if st.passGroup != nil {
 			st.lock.clauses = st.passGroup
 		}
@@ -1875,7 +1875,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// A-01(ii) cut 2: shares the statement scope (see set-op branches above).
 		// B-12e: and the statement's settings (plannerSet) — a parenthesised
 		// operand plans under the session's GUCs, never the hard-wired defaults.
-		operand, err := planSelectWithSettings(s.SetOpOperand, cat, plannerSet, scope)
+		st := mustPlanState(cat)
+		st.passLock = st.lock.inherited
+		operand, err := planSelectWithSettings(s.LockedOperand(), cat, plannerSet, scope)
 		if err != nil {
 			return nil, err
 		}
@@ -2011,14 +2013,6 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// once came from the goroutine-unsafe package global `planParent`
 		// (now the per-statement planState.parent, P0-E8).
 		ctx.settings = plannerSet
-		// M0148-0001c3a9: a row-locking query keeps its appendrels whole.
-		// The finished plan's EPQ recheck reads a restriction above the
-		// appendrel's scan chain (planTakesRowMarksOrModifies keeps it on
-		// the Append), which a partitionwise child join would move into
-		// its member; ledgered.
-		if len(s.Locking) > 0 {
-			ctx.settings.KeepAppendRelsWhole = true
-		}
 		// A-01(ii) cut 2: the statement's rtableScope, stamped DIRECTLY
 		// like the fields above. Sublink planners without the pointer
 		// at hand read it back via rtableScopeFrom's parent walk.
@@ -3067,8 +3061,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if err := planForeignMarks(out, cat); err != nil {
 			return nil, err
 		}
-		recheck := canRecheckRows(out, locks)
-		numCtid, others, oldW := wireRowMarks(out, locks, recheck)
+		scope := rtableScopeFrom(ctx)
+		recheck := canRecheckRows(out, locks, scope)
+		numCtid, others, oldW := wireRowMarks(out, locks, recheck, scope)
 		if numCtid+others > 0 {
 			rebaseRowMarkPlan(out, oldW)
 			resolveRowMarkCtidResnos(out, locks)
@@ -3086,23 +3081,15 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				}
 			}
 		}
-		// SKIP LOCKED with a LIMIT must lock rows in the LIMIT's order and stop
-		// after the LIMIT count of *successfully-locked* rows (PG plans
-		// `Limit → LockRows → Sort`). goopg's default plan above produced
-		// `Project(Limit(Sort(...)))`, putting the Limit below the LockRows —
-		// which would cut the scan to N rows before locking, turning a skipped
-		// (contended) row into a missing result. When any lock clause uses
-		// SKIP LOCKED and the top Project directly wraps a (non-WITH-TIES)
-		// Limit, lift that Limit ABOVE the LockRows and hand its LIMIT/OFFSET
-		// expressions to the LockRows so the executor caps the drain at
-		// LIMIT+OFFSET locked rows. M0118-0003.
+		// PG plans `Limit → LockRows → Sort`; the plan above has the Limit below
+		// the top projection. M0118-0003.
 		if lifted := liftLimitAboveLockRows(out, locks, s.Locking[0].Pos(), numCtid); lifted != nil {
 			out = lifted
 			if lr, ok := out.(*Limit).Child.(*LockRows); ok {
-				lr.Recheck = recheck
+				lr.Recheck, lr.members = recheck, scope.members()
 			}
 		} else {
-			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck}
+			out = &LockRows{pos: s.Locking[0].Pos(), Child: out, Locks: locks, NumCtidCols: numCtid, Recheck: recheck, members: scope.members()}
 		}
 	}
 	// Collapse all-constant sub-expressions in the final plan tree.
@@ -3246,34 +3233,18 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 // preprocess_rowmarks. The analyzer (M0021-0001 step 2) has
 // already verified the OF target names resolve, so this
 // helper's lookup paths are second-line defence.
-// locksHaveSkipLocked reports whether any resolved locking clause uses the
-// SKIP LOCKED wait policy. SKIP LOCKED is the only policy whose contention
-// handling (silently dropping a contended row) changes the row count, so it is
-// the sole trigger for lifting the LIMIT above the LockRows. M0118-0003.
-func locksHaveSkipLocked(locks []LockedRel) bool {
-	for i := range locks {
-		if locks[i].WaitPolicy == LockWaitSkipLocked {
-			return true
-		}
-	}
-	return false
-}
-
 // liftLimitAboveLockRows restructures `Project(Limit(child))` into
-// `Limit(LockRows(Project(child)))` when the locking clause uses SKIP LOCKED,
-// so the row lock claims rows in the LIMIT's order and stops after LIMIT
-// (+OFFSET) successfully-locked rows (PG plans `Limit → LockRows → Sort`). The
+// `Limit(LockRows(Project(child)))`, so the row lock claims rows in the LIMIT's
+// order and stops after LIMIT (+OFFSET) rows (PG plans `Limit → LockRows →
+// Sort`): a row that is skipped, or that a concurrent update removed from the
+// result, does not count. The
 // LIMIT/OFFSET expressions are duplicated onto the LockRows (LimitCount /
 // OffsetCount) so the executor can cap its drain. Returns the new top node, or
 // nil when no lift applies (caller falls back to the default LockRows wrap):
-//   - no SKIP LOCKED clause,
 //   - the top node is not a Project directly wrapping a Limit, or
 //   - the Limit uses WITH TIES (its emission count is data-dependent and can
 //     exceed LIMIT, which the fixed drain cap cannot model).
 func liftLimitAboveLockRows(out Node, locks []LockedRel, pos int, numCtid int) Node {
-	if !locksHaveSkipLocked(locks) {
-		return nil
-	}
 	proj, ok := out.(*Project)
 	if !ok {
 		return nil
@@ -3365,14 +3336,13 @@ func hasLocalTable(rv parser.RangeVar, cat catalog.Catalog) bool {
 
 func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, error) {
 	if ctx == nil {
-		return nil, &PlanError{Pos: s.Pos(), Code: "0A000", Message: "FOR UPDATE/SHARE requires a FROM clause"}
+		return nil, nil // no FROM, nothing to lock
 	}
 	var out []LockedRel
 	// Assign sequential 1-based rowmarkIds, one per binding (range-table
 	// entry). Self-joins produce distinct bindings for the same physical OID
 	// and each gets its own id. PG's rowmarkId is per-range-table-entry too.
 	// M0128-P6.1 resjunk-ctid rowmark.
-	markID := 1
 	seen := map[string]int{} // "OID@offset" → rowmarkId (dedup: same binding across multiple clauses)
 	emit := func(b rangeBinding, strength LockStrength, policy LockWaitPolicy) {
 		if b.table.ForeignServerName != "" {
@@ -3384,17 +3354,25 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			return
 		}
 		key := fmt.Sprintf("%d@%d", b.table.OID, b.offset)
-		id, ok := seen[key]
-		if !ok {
-			id = markID
-			seen[key] = id
-			markID++
+		if id, ok := seen[key]; ok {
+			// applyLockingClause: the strongest lock, and NOWAIT before SKIP
+			// LOCKED before waiting.
+			lk := &out[id-1]
+			if lockRank(strength) > lockRank(lk.Strength) {
+				lk.Strength = strength
+			}
+			if policy == LockWaitNoWait || lk.WaitPolicy == LockWaitBlock {
+				lk.WaitPolicy = policy
+			}
+			return
 		}
+		seen[key] = len(out) + 1
 		out = append(out, LockedRel{
 			Table: b.table, Alias: b.alias,
 			Strength: strength, WaitPolicy: policy,
 			ColOffset: b.offset,
-			RowMarkId: id,
+			RTID:      b.rtid,
+			RowMarkId: len(out) + 1,
 			CtidResno: -1, // wired later by the plan builder
 		})
 	}
@@ -3413,16 +3391,11 @@ func resolveLockedRels(s *parser.SelectStmt, ctx *resolveContext) ([]LockedRel, 
 			continue
 		}
 		for _, name := range lc.Targets {
-			b, ok := findBindingByName(ctx.bindings, name)
-			if !ok {
-				return nil, &PlanError{Pos: lc.Pos(), Code: "42P01",
-					Message: fmt.Sprintf("relation %q in FOR UPDATE/SHARE clause not found in FROM clause", name)}
+			// The analysis refused unknown names; the others are in a join in
+			// parentheses, which locks them itself.
+			if b, ok := findBindingByName(ctx.bindings, name); ok {
+				emit(b, strength, policy)
 			}
-			if b.cteRef {
-				return nil, &PlanError{Pos: lc.Pos(), Code: "0A000",
-					Message: fmt.Sprintf("%s cannot be applied to a WITH query", lockStrengthSQL(lc.Strength))}
-			}
-			emit(b, strength, policy)
 		}
 	}
 	return out, nil
@@ -3448,19 +3421,6 @@ func lockStrengthFromParser(s parser.LockStrength) LockStrength {
 		return LockStrengthForKeyShare
 	}
 	return LockStrengthForUpdate
-}
-
-// lockStrengthSQL is LCS_asString: the clause as written, for messages.
-func lockStrengthSQL(s parser.LockStrength) string {
-	switch s {
-	case parser.LockStrengthForNoKeyUpdate:
-		return "FOR NO KEY UPDATE"
-	case parser.LockStrengthForShare:
-		return "FOR SHARE"
-	case parser.LockStrengthForKeyShare:
-		return "FOR KEY SHARE"
-	}
-	return "FOR UPDATE"
 }
 
 func lockWaitPolicyFromParser(p parser.LockWaitPolicy) LockWaitPolicy {
@@ -3502,57 +3462,27 @@ func findBindingByName(bindings []rangeBinding, name string) (rangeBinding, bool
 // (e.g. a CTE scan) keep -1 and the executor falls back to the
 // walker/side-channel path. M0128-P6.1 resjunk-ctid rowmark.
 func wireRowMarkCtidColumns(root Node, locks []LockedRel) (int, map[Node]int) {
-	numCtid, _, oldW := wireRowMarks(root, locks, false)
+	numCtid, _, oldW := wireRowMarks(root, locks, false, nil)
 	return numCtid, oldW
 }
 
 // wireRowMarks is wireRowMarkCtidColumns. If recheck is set, the other leaves
-// get a column for EvalPlanQual too (addRecheckMark); others is their number.
-func wireRowMarks(root Node, locks []LockedRel, recheck bool) (numCtid, others int, oldW map[Node]int) {
-	lockedOID := map[uint32]bool{}
-	for i := range locks {
-		if locks[i].Table != nil {
-			lockedOID[locks[i].Table.OID] = true
-		}
-	}
-	if len(lockedOID) == 0 && !recheck {
+// get columns for EvalPlanQual too (addRecheckMark); others is their number.
+func wireRowMarks(root Node, locks []LockedRel, recheck bool, scope *rtableScope) (numCtid, others int, oldW map[Node]int) {
+	if len(locks) == 0 && !recheck {
 		return 0, 0, nil
 	}
-	ctidType := catalog.Type{Name: "tid"}
-	// tagScan appends a ctid column to the leaf's schema when its table is
-	// rowmarked. The match is by (OID, effective alias): self-joins bind the
-	// same OID under distinct aliases and each range-table entry gets its own
-	// LockedRel/RowMarkId, so a scan must only claim the lock for ITS binding
-	// (M0143-0009 — this replaces the AI-007 self-join injection skip).
-	tagScan := func(tbl *catalog.Table, alias string, schema *Schema) {
-		if !lockedOID[tbl.OID] {
+	tagScan := func(leaf Node) {
+		lk := lockOf(leaf, locks, scope)
+		if lk == nil {
 			return
 		}
-		eff := alias
-		if eff == "" {
-			eff = tbl.Name
-		}
-		for i := range locks {
-			lk := &locks[i]
-			if lk.Table == nil || lk.Table.OID != tbl.OID || lk.CtidResno != -1 {
-				continue
-			}
-			leff := lk.Alias
-			if leff == "" {
-				leff = lk.Table.Name
-			}
-			if leff != eff {
-				continue
-			}
-			*schema = append(*schema, SchemaColumn{
-				Name:           fmt.Sprintf("ctid%d", lk.RowMarkId),
-				Type:           ctidType,
-				SourceTableIdx: -1,
-				Resjunk:        true,
-			})
+		tbl, _, schema := heapScanOf(leaf)
+		lk.Leaves = append(lk.Leaves, tbl)
+		*schema = append((*schema)[:len(*schema):len(*schema)], SchemaColumn{Name: lk.CtidName(), Type: catalog.Type{Name: "tid"}, SourceTableIdx: -1, Resjunk: true})
+		if lk.CtidResno == -1 {
 			lk.CtidResno = -2 // wired; real resno resolved post-rebase
 			numCtid++
-			return
 		}
 	}
 	oldW = map[Node]int{}
@@ -3561,22 +3491,28 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool) (numCtid, others i
 		if n == nil {
 			return
 		}
+		if recheck && copiedLeaf(n) {
+			oldW[n] = len(n.Output())
+			return
+		}
 		// Snapshot BEFORE descending: pass-through Output()s read their
 		// (still untouched) child schemas, so every entry records the
 		// pre-injection width.
 		oldW[n] = len(n.Output())
 		switch s := n.(type) {
-		case *SeqScan:
-			tagScan(s.Table, s.Alias, &s.schema)
-		case *IndexScan:
-			tagScan(s.Table, s.Alias, &s.schema)
-		case *BitmapHeapScan:
-			tagScan(s.Table, s.Alias, &s.schema)
+		case *SeqScan, *IndexScan, *BitmapHeapScan:
+			tagScan(n)
 		case *Project:
+			walk(s.Child)
+		case *Result:
+			walk(s.Child)
+		case *ProjectSet:
 			walk(s.Child)
 		case *Filter:
 			walk(s.Child)
 		case *Sort:
+			walk(s.Child)
+		case *IncrementalSort:
 			walk(s.Child)
 		case *Limit:
 			walk(s.Child)
@@ -3600,8 +3536,9 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool) (numCtid, others i
 			walk(s.Left)
 			walk(s.Right)
 		case *SetOp:
-			walk(s.Left)
-			walk(s.Right)
+			for _, m := range AppendMembers(s) {
+				walk(m)
+			}
 		case *NestedLoopIndexJoin:
 			walk(s.Outer)
 			walk(s.Inner)
@@ -3624,15 +3561,7 @@ func wireRowMarks(root Node, locks []LockedRel, recheck bool) (numCtid, others i
 	}
 	walk(root)
 	if recheck {
-		first := 1
-		for i := range locks {
-			first = max(first, locks[i].RowMarkId+1)
-		}
-		for _, leaf := range RecheckLeaves(root) {
-			if addRecheckMark(leaf, first+others) {
-				others++
-			}
-		}
+		others = markOtherLeaves(root, len(locks)+1, oldW, scope)
 	}
 	if numCtid+others == 0 {
 		return 0, 0, nil
@@ -3677,7 +3606,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			oldLen = len(n.Output()) // untouched subtree — identity width
 		}
 		switch n.(type) {
-		case *Aggregate, *WindowAgg, *OrdinalityWrap, *ProjectSet, *SetOp:
+		case *Aggregate, *WindowAgg, *OrdinalityWrap:
 			defer func(c bool) { carry = c }(carry)
 			carry = false
 		}
@@ -3725,14 +3654,18 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			// binds them by name against the outer node's output): rebase
 			// them against the outer map, not the inner's.
 			rebaseNLIProbeKeys(v.Inner, om, seen)
+			if b, ok := v.Inner.(*BitmapHeapScan); ok {
+				for _, q := range b.BitmapQual {
+					rebaseExprRefsSeen(q, merged, seen) // over the joined row
+				}
+			}
 			if v.Type == JoinTypeSemi || v.Type == JoinTypeAnti {
 				v.schema = v.Outer.Output()
 				return om
 			}
 			return merged
 		case *SetOp:
-			walk(v.Left)
-			walk(v.Right)
+			alignAppendMarks(v, walk)
 			return identityRemap(oldLen)
 		case *Project:
 			cm := walk(v.Child)
@@ -3760,6 +3693,12 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 				rebaseExprRefsSeen(v.Keys[i].Expr, cm, seen)
 			}
 			remapIntPositions(v.InputTarget, cm)
+			return cm
+		case *IncrementalSort:
+			cm := walk(v.Child)
+			for i := range v.Keys {
+				rebaseExprRefsSeen(v.Keys[i].Expr, cm, seen)
+			}
 			return cm
 		case *Limit:
 			cm := walk(v.Child)
@@ -3869,6 +3808,12 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 				cm = walk(v.Child)
 				for _, t := range v.Targets {
 					rebaseExprRefsSeen(t, cm, seen)
+				}
+				for i, c := range v.Child.Output() {
+					if carry && c.Resjunk {
+						v.Targets = append(v.Targets, markRef(v.pos, i, c))
+						v.schema = append(v.schema, c)
+					}
 				}
 			}
 			return identityRemap(oldLen)
@@ -4079,8 +4024,12 @@ func findTopProjectForOutput(n Node, width int) *Project {
 
 // carryMark adds the junk column at of the child to the output.
 func (p *Project) carryMark(at int, c SchemaColumn) {
-	p.Targets = append(p.Targets, &ColumnRef{pos: p.pos, Index: at, Name: c.Name, Type: c.Type, SourceTableIdx: -1})
+	p.Targets = append(p.Targets, markRef(p.pos, at, c))
 	p.schema = append(p.schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
+}
+
+func markRef(pos, at int, c SchemaColumn) Expr {
+	return &ColumnRef{pos: pos, Index: at, Name: c.Name, Type: c.Type, SourceTableIdx: -1}
 }
 
 // surfaceRowMarkCtid returns ctidName's position in n.Output(), threading the
@@ -4098,19 +4047,20 @@ func surfaceRowMarkCtid(n Node, ctidName string, ctidType catalog.Type) int {
 	if n == nil {
 		return -1
 	}
-	// Nodes whose pinned schema interleaves or synthesizes columns (or, for
-	// SetOp, combines rows from two branches only one of which could carry
-	// the mark): a leaf ctid cannot be threaded through them without
+	// Nodes whose pinned schema interleaves or synthesizes columns: a leaf ctid cannot be threaded through them without
 	// invalidating their own layout, and PG cannot lock rows across these
 	// boundaries anyway. Do not recurse — leave the subtree untouched.
 	switch n.(type) {
-	case *Aggregate, *WindowAgg, *OrdinalityWrap, *ProjectSet, *SetOp:
+	case *Aggregate, *WindowAgg, *OrdinalityWrap:
 		return -1
 	}
 	// Children first: a pinned schema rebuilt or extended below must already
-	// carry the column before this node's Output() can expose it.
-	for _, ch := range boundaryWalkChildren(n) {
-		surfaceRowMarkCtid(ch, ctidName, ctidType)
+	// carry the column before this node's Output() can expose it. The members of
+	// an Append have it already (alignAppendMarks).
+	if _, ok := n.(*SetOp); !ok {
+		for _, ch := range boundaryWalkChildren(n) {
+			surfaceRowMarkCtid(ch, ctidName, ctidType)
+		}
 	}
 	if p, ok := n.(*Project); ok {
 		for i, c := range p.schema {
@@ -4310,6 +4260,9 @@ func rebaseBitmapProbeKeys(n Node, outerMap []int, seen map[*ColumnRef]bool) {
 		for _, e := range b.Keys {
 			rebaseExprRefsSeen(e, outerMap, seen)
 		}
+		for _, e := range b.SAOPKeys {
+			rebaseExprRefsSeen(e, outerMap, seen)
+		}
 		rebaseExprRefsSeen(b.LowKey, outerMap, seen)
 		rebaseExprRefsSeen(b.HighKey, outerMap, seen)
 		for _, e := range b.Pred {
@@ -4391,6 +4344,46 @@ type rtableScope struct {
 	tableoidStmt parser.Stmt
 	// nullable is set for takeNullable.
 	nullable bool
+	// appendParent has the RTID of the inheritance parent for those of the
+	// members of its Append.
+	appendParent map[int32]int32
+}
+
+// allocMember is Alloc for a member of the Append that stands for parent.
+func (s *rtableScope) allocMember(parent int32) int32 {
+	id := s.Alloc()
+	s.setMember(id, parent)
+	return id
+}
+
+// setMember says that the scan with the RTID id is of a member of parent. A
+// member without an Append has the parent's own.
+func (s *rtableScope) setMember(id, parent int32) {
+	if s == nil {
+		return
+	}
+	if s.appendParent == nil {
+		s.appendParent = map[int32]int32{}
+	}
+	s.appendParent[id] = parent
+}
+
+// markedRel is the RTID of the relation whose rows the scan with this RTID
+// returns.
+func (s *rtableScope) markedRel(rtid int32) int32 {
+	if s != nil {
+		if parent := s.appendParent[rtid]; parent != 0 {
+			return parent
+		}
+	}
+	return rtid
+}
+
+func (s *rtableScope) members() map[int32]int32 {
+	if s == nil {
+		return nil
+	}
+	return s.appendParent
 }
 
 // recordAppendMemberOrigWhere notes member m's WHERE before a push.
@@ -5555,6 +5548,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				}
 				leafScan := &SeqScan{pos: rv.Pos(), Table: leaf, Alias: alias, schema: tableSchemaWithSource(leaf, sourceIdx), LockParentOID: tbl.OID, TableSample: tsSpec, RTID: rtid,
 					EstRelRows: stage1RelSizeRows(cat, leaf), SmallDim: smallDimensionTag(cat, leaf), UniqueKeys: uniqueKeyColumnSets(cat, leaf)}
+				scope.setMember(rtid, rtid)
 				b.singleLeafOID = leaf.OID
 				leafNode, err := tableLeaf(cat, leafScan)
 				if err != nil {
@@ -5624,7 +5618,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					}
 					leafRTID := rtid
 					if !firstLeaf {
-						leafRTID = scope.Alloc()
+						leafRTID = scope.allocMember(rtid)
+					} else {
+						scope.setMember(rtid, rtid)
 					}
 					firstLeaf = false
 					// The SeqScan must use the leaf's OWN physical schema so
@@ -5702,8 +5698,10 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID; a
 				// table that is left alone has no Append above it to take rtid.
 				memberRTID := rtid
-				if !single {
-					memberRTID = scope.Alloc()
+				if single {
+					scope.setMember(rtid, rtid)
+				} else {
+					memberRTID = scope.allocMember(rtid)
 				}
 				memberScan := &SeqScan{pos: rv.Pos(), Table: m, Alias: memberAlias, schema: ctx.schema, TableSample: tsSpec, RTID: memberRTID,
 					EstRelRows: stage1RelSizeRows(cat, m), SmallDim: smallDimensionTag(cat, m), UniqueKeys: uniqueKeyColumnSets(cat, m)}
@@ -6747,6 +6745,10 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 	} else {
 		st.passLock, st.passGroup = st.lock.passTo(rv.Alias), nil
 		st.passLock.marked = false
+		if rv.InParentheses() {
+			// An alias does not hide the tables of the join from OF.
+			rv.Subquery = withClausesOf(rv.Subquery, st.lock.clauses)
+		}
 	}
 	if lateralCtx != nil {
 		latCtxWithCat := *lateralCtx
@@ -15651,7 +15653,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				notReferenceable: true,
 			})
 		}
-		retExprs, retSchema, at, err := resolveReturning(s.Returning, retCtx)
+		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, retCtx)
 		if err != nil {
 			return nil, err
 		}
@@ -16356,7 +16358,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, tbl.RowTypeOID, viewColumnNames(tbl), viewStar)
 		tbl = base
 	}
-	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning,
+	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning, options: s.ReturningOptions,
 		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, star: viewStar, viewQual: viewQual, checkQual: viewCheckQual, checkName: viewCheckName}
 	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignUpdate); err != nil {
 		return nil, err
@@ -16429,7 +16431,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName,
 		}
 		if len(s.Returning) > 0 {
-			retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+			retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -16495,7 +16497,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: s.Target.Only, Set: set, ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName}
 	if len(s.Returning) > 0 {
-		retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -16557,7 +16559,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		resolveTbl = viewProxyTable(base, tbl.RowTypeOID, viewColumnNames(tbl), viewStar)
 		tbl = base
 	}
-	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning,
+	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning, options: s.ReturningOptions,
 		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, star: viewStar, viewQual: viewQual}
 	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignDelete); err != nil {
 		return nil, err
@@ -16620,7 +16622,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			UsingPred: andExpr(s.Pos(), viewQual, pred),
 		}
 		if len(s.Returning) > 0 {
-			retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+			retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -16678,7 +16680,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: s.Target.Only}
 	if len(s.Returning) > 0 {
-		retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
+		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -16891,7 +16893,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		retCtx.cat = cat
 		retCtx.rtScope = scope
 		retCtx.allowMergeAction = true
-		m.Returning, m.ReturningSchema, m.OldNewAt, err = resolveReturningOf(s.Returning, retCtx, targetBinding)
+		m.Returning, m.ReturningSchema, m.OldNewAt, err = resolveReturningOf(s.Returning, s.ReturningOptions, retCtx, targetBinding)
 		if err != nil {
 			return nil, err
 		}
@@ -20524,7 +20526,13 @@ func resolveColumnRef(x *parser.ColumnRef, ctx *resolveContext) (Expr, error) {
 		}
 	}
 	if x.Table != "" {
-		return nil, errorMissingRTEPlan(x.Pos(), x.Schema, x.Table, ctx)
+		known := false
+		for cur := ctx; cur != nil; cur = cur.parent {
+			known = known || slices.ContainsFunc(cur.bindings, func(b rangeBinding) bool { return bindingMatchesRelation(b, x.Table, x.Schema) })
+		}
+		if !known {
+			return nil, errorMissingRTEPlan(x.Pos(), x.Schema, x.Table, ctx)
+		}
 	}
 	pe := &PlanError{Pos: x.Pos(), Code: "42703", Message: fmt.Sprintf("column %q does not exist", x.Column)}
 	// Unqualified miss: PG's errorMissingColumn (parse_relation.c) still
@@ -21188,17 +21196,18 @@ func tryPromoteIndexOnlyScan(proj *Project) Node {
 	}
 
 	ios := &IndexOnlyScan{
-		pos:     idxScan.pos,
-		Table:   idxScan.Table,
-		Alias:   idxScan.Alias,
-		RTID:    idxScan.RTID,
-		Index:   idxScan.Index,
-		Key:     idxScan.Key,
-		Keys:    idxScan.Keys,
-		LowKey:  idxScan.LowKey,
-		HighKey: idxScan.HighKey,
-		LowOp:   idxScan.LowOp,
-		HighOp:  idxScan.HighOp,
+		pos:           idxScan.pos,
+		Table:         idxScan.Table,
+		Alias:         idxScan.Alias,
+		RTID:          idxScan.RTID,
+		LockParentOID: idxScan.LockParentOID,
+		Index:         idxScan.Index,
+		Key:           idxScan.Key,
+		Keys:          idxScan.Keys,
+		LowKey:        idxScan.LowKey,
+		HighKey:       idxScan.HighKey,
+		LowOp:         idxScan.LowOp,
+		HighOp:        idxScan.HighOp,
 		// M0148-0001c3a: the NullTest index qual moves with the bounds (its
 		// Filter is already gone).
 		LeadingNullTest:     idxScan.LeadingNullTest,
@@ -21458,13 +21467,14 @@ func tryPromoteOrderedIndexOnlyScan(proj *Project, cat catalog.Catalog) Node {
 		// executor RangeScans the whole index in ascending key order, so the
 		// Sort is unnecessary and is dropped along with the Project.
 		return &IndexOnlyScan{
-			pos:     seqScan.pos,
-			Table:   seqScan.Table,
-			Alias:   seqScan.Alias,
-			RTID:    seqScan.RTID,
-			Index:   idx,
-			Covered: covered,
-			schema:  proj.schema,
+			pos:           seqScan.pos,
+			Table:         seqScan.Table,
+			Alias:         seqScan.Alias,
+			RTID:          seqScan.RTID,
+			LockParentOID: seqScan.LockParentOID,
+			Index:         idx,
+			Covered:       covered,
+			schema:        proj.schema,
 		}
 	}
 	return proj

@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"fmt"
 	"slices"
 )
 
@@ -9,13 +10,49 @@ import (
 // what is needed above each node.
 
 // RelOutput is a column of the relation with the range table index RTID, or with
-// the column "*" its row.
+// the column "*" its row. The columns of an Append of members are those of their
+// parent. Rel is the scan of a relation that has no index here.
 type RelOutput struct {
 	RTID   int32
+	Rel    Node
 	Column string
 }
 
-type relOutputs map[Node][]RelOutput
+// relOutputs has the lists by node. members has the inheritance parents of the
+// scans (LockRows.members).
+type relOutputs struct {
+	lists   map[Node][]RelOutput
+	members map[int32]int32
+}
+
+// leafOutput is a column of a scan.
+func leafOutput(leaf Node, column string) RelOutput {
+	if p, ok := leaf.(*Project); ok && p.rowCopy {
+		leaf = p.Child
+	}
+	if id := leafRTID(leaf); id != 0 {
+		return RelOutput{RTID: id, Column: column}
+	}
+	return RelOutput{Rel: leaf, Column: column}
+}
+
+// appendParents are the relations whose members x returns, side by side.
+func appendParents(x *SetOp) []*SetOp {
+	if len(x.PartitionwiseParents) > 0 {
+		return x.PartitionwiseParents
+	}
+	return []*SetOp{x}
+}
+
+func visibleWidth(s Schema) int {
+	n := 0
+	for _, c := range s {
+		if !c.Resjunk {
+			n++
+		}
+	}
+	return n
+}
 
 // ColumnOrigin finds the column of a table that is output column i of n.
 func ColumnOrigin(n Node, i int) (RelOutput, bool) {
@@ -34,13 +71,27 @@ func ColumnOrigin(n Node, i int) (RelOutput, bool) {
 		return pairOrigin(x.Outer, x.Inner)(i)
 	case *ForeignScan:
 		if rel, col := x.RelColumn(i); rel != nil && col < len(rel.schema) {
-			return RelOutput{rel.RTID, rel.schema[col].Name}, true
+			return RelOutput{RTID: rel.RTID, Column: rel.schema[col].Name}, true
 		}
 		return RelOutput{}, false
+	case *SetOp:
+		if !isMemberAppend(x) || n.Output()[i].Resjunk {
+			break
+		}
+		for _, parent := range appendParents(x) {
+			w := visibleWidth(parent.Output())
+			if i < w {
+				return RelOutput{RTID: parent.RTID, Column: parent.Output()[i].Name}, true
+			}
+			i -= w
+		}
+		return RelOutput{}, false
+	case *Values:
+		return leafOutput(n, fmt.Sprintf("column%d", i+1)), true
 	}
 	kids, leaf, _ := recheckChildren(n)
 	if leaf {
-		return RelOutput{leafRTID(n), n.Output()[i].Name}, true
+		return leafOutput(n, n.Output()[i].Name), true
 	}
 	if len(kids) != 1 {
 		return RelOutput{}, false
@@ -65,37 +116,81 @@ func pairOrigin(left, right Node) originFunc {
 }
 
 // RowMarkOutputs are the junk columns of the plan in the order of
-// PlannerInfo.rowMarks.
-func RowMarkOutputs(root Node, locks []LockedRel) []RelOutput {
-	var locked, others []RelOutput
+// PlannerInfo.rowMarks, and then the tableoids of rows from an inheritance tree.
+func (n *LockRows) RowMarkOutputs() []RelOutput {
+	var locked, others, tableoids []RelOutput
 	add := func(isLocked bool, m RelOutput) {
 		if isLocked {
-			locked = append(locked, m)
+			locked = appendOutput(locked, m)
 		} else {
-			others = append(others, m)
+			others = appendOutput(others, m)
 		}
 	}
-	for _, leaf := range RecheckLeaves(root) {
+	appended := appendedRels(n.Child)
+	for _, leaf := range RecheckLeaves(n.Child) {
 		if fs, ok := leaf.(*ForeignScan); ok {
 			rels := fs.rowCopies
 			if fs.Rels == nil && fs.marked {
 				rels = []*ForeignScan{fs}
 			}
 			for _, r := range rels {
-				add(r.RowMark != 0, RelOutput{r.RTID, "*"})
+				id := r.RTID
+				if parent := n.members[id]; appended[parent] {
+					id = parent
+				}
+				add(r.RowMark != 0, RelOutput{RTID: id, Column: "*"})
 			}
+			continue
+		}
+		if p, ok := leaf.(*Project); ok && p.rowCopy {
+			add(false, leafOutput(leaf, "*"))
 			continue
 		}
 		mark := RowMarkColumn(leaf.Output())
 		if mark == "" {
 			continue
 		}
-		add(slices.ContainsFunc(locks, func(l LockedRel) bool { return l.CtidName() == mark }), RelOutput{leafRTID(leaf), "ctid"})
+		id := leafRTID(leaf)
+		if parent := n.members[id]; parent != 0 {
+			if appended[parent] {
+				id = parent
+			}
+			tableoids = appendOutput(tableoids, RelOutput{RTID: id, Column: "tableoid"})
+		}
+		add(slices.ContainsFunc(n.Locks, func(l LockedRel) bool { return l.CtidName() == mark }), RelOutput{RTID: id, Column: "ctid"})
 	}
 	byIndex := func(a, b RelOutput) int { return int(a.RTID - b.RTID) }
 	slices.SortStableFunc(locked, byIndex)
+	// The locking clauses name their relations in the order of the marks.
+	place := func(m RelOutput) int {
+		return slices.IndexFunc(n.Locks, func(l LockedRel) bool { return l.RTID == m.RTID })
+	}
+	if !slices.ContainsFunc(locked, func(m RelOutput) bool { return place(m) < 0 }) {
+		slices.SortStableFunc(locked, func(a, b RelOutput) int { return place(a) - place(b) })
+	}
 	slices.SortStableFunc(others, byIndex)
-	return append(locked, others...)
+	slices.SortStableFunc(tableoids, byIndex)
+	return slices.Concat(locked, others, tableoids)
+}
+
+// appendedRels are the relations whose members an Append in the plan returns.
+func appendedRels(n Node) map[int32]bool {
+	out := map[int32]bool{}
+	var walk func(Node)
+	walk = func(n Node) {
+		if x, ok := n.(*SetOp); ok && isMemberAppend(x) {
+			for _, p := range appendParents(x) {
+				out[p.RTID] = true
+			}
+		}
+		kids, _, _ := recheckChildren(n)
+		for _, k := range kids {
+			walk(k)
+		}
+	}
+	walk(n)
+	delete(out, 0)
+	return out
 }
 
 func leafRTID(leaf Node) int32 {
@@ -111,10 +206,10 @@ type TargetExpr struct {
 	Over Node
 }
 
-// NodeOutputs are the target lists of the nodes below root, which computes the
-// expressions top and passes marks on.
-func NodeOutputs(root Node, top []TargetExpr, marks []RelOutput) map[Node][]RelOutput {
-	r := relOutputs{}
+// NodeOutputs are the target lists of the nodes below root, a node of n's plan
+// that computes the expressions top and passes marks on.
+func (n *LockRows) NodeOutputs(root Node, top []TargetExpr, marks []RelOutput) map[Node][]RelOutput {
+	r := relOutputs{map[Node][]RelOutput{}, n.members}
 	leaves := RecheckLeaves(root)
 	var need []RelOutput
 	for _, e := range top {
@@ -144,11 +239,11 @@ func NodeOutputs(root Node, top []TargetExpr, marks []RelOutput) map[Node][]RelO
 		schema := leaf.Output()
 		for c := range implied {
 			if len(schema) > 0 && schema[0].SourceTableIdx == c.SourceTableIdx && schemaHasColumn(schema, c.Name) {
-				r[leaf] = appendOutput(r[leaf], RelOutput{leafRTID(leaf), c.Name})
+				r.lists[leaf] = appendOutput(r.lists[leaf], leafOutput(leaf, c.Name))
 			}
 		}
 	}
-	return r
+	return r.lists
 }
 
 func appendOutput(list []RelOutput, c RelOutput) []RelOutput {
@@ -176,19 +271,28 @@ func addOutputs(list []RelOutput, e Expr, origin originFunc) []RelOutput {
 	return list
 }
 
+func (r relOutputs) sort(keys []SortKey, child Node, need []RelOutput) []RelOutput {
+	for _, k := range keys {
+		need = addOutputs(need, k.Expr, originIn(child))
+	}
+	return r.walk(child, need)
+}
+
 // walk sets the lists of n and the nodes below, of what is needed above n.
 func (r relOutputs) walk(n Node, need []RelOutput) []RelOutput {
 	need = slices.Clip(need)
 	var out []RelOutput
 	switch x := n.(type) {
 	case *Filter:
-		out = r.walk(x.Child, addOutputs(need, x.Predicate, originIn(x.Child)))
-	case *Sort:
-		below := need
-		for _, k := range x.Keys {
-			below = addOutputs(below, k.Expr, originIn(x.Child))
+		// The condition of a scan reads the tuple.
+		if _, leaf, _ := recheckChildren(x.Child); !leaf {
+			need = addOutputs(need, x.Predicate, originIn(x.Child))
 		}
-		out = r.walk(x.Child, below)
+		out = r.walk(x.Child, need)
+	case *Sort:
+		out = r.sort(x.Keys, x.Child, need)
+	case *IncrementalSort:
+		out = r.sort(x.Keys, x.Child, need)
 	case *Join:
 		var quals []Expr
 		for _, e := range []Expr{x.Predicate, x.LeftKey, x.RightKey} {
@@ -208,6 +312,18 @@ func (r relOutputs) walk(n Node, need []RelOutput) []RelOutput {
 		out = r.join(x.Outer, x.Inner, quals, need)
 	case *ForeignScan:
 		out = x.targetOutputs()
+	case *SetOp:
+		if !isMemberAppend(x) {
+			break
+		}
+		for _, m := range AppendMembers(x) {
+			r.walk(m, r.memberNeed(x, m, need))
+		}
+		for _, c := range need {
+			if slices.ContainsFunc(appendParents(x), func(p *SetOp) bool { return p.RTID == c.RTID && c.RTID != 0 }) {
+				out = append(out, c)
+			}
+		}
 	default:
 		if kids, leaf, _ := recheckChildren(n); !leaf {
 			for _, k := range kids {
@@ -216,12 +332,53 @@ func (r relOutputs) walk(n Node, need []RelOutput) []RelOutput {
 			break
 		}
 		for _, c := range need {
-			if c.RTID == leafRTID(n) {
+			if c == leafOutput(n, c.Column) {
 				out = append(out, c)
 			}
 		}
+		if r.members[leafRTID(n)] != 0 {
+			// expand_inherited_rtentry adds it after all others.
+			if at := slices.IndexFunc(out, func(c RelOutput) bool { return c.Column == "tableoid" }); at >= 0 {
+				oid := out[at]
+				out = append(slices.Delete(out, at, at+1), oid)
+			}
+		}
+		if p, ok := n.(*Project); ok {
+			r.lists[p.Child] = out
+		}
 	}
-	r[n] = out
+	r.lists[n] = out
+	return out
+}
+
+// memberNeed has the columns of a member for those of the parents of x.
+func (r relOutputs) memberNeed(x *SetOp, member Node, need []RelOutput) []RelOutput {
+	var out []RelOutput
+	for _, c := range need {
+		at := 0
+		for _, p := range appendParents(x) {
+			schema := p.Output()
+			w := visibleWidth(schema)
+			if p.RTID != c.RTID {
+				at += w
+				continue
+			}
+			col := slices.IndexFunc(schema, func(s SchemaColumn) bool { return !s.Resjunk && s.Name == c.Column })
+			if col >= 0 {
+				if o, ok := ColumnOrigin(member, at+col); ok {
+					out = appendOutput(out, o)
+					break
+				}
+			}
+			// A column that is not in the tuple.
+			for _, leaf := range RecheckLeaves(member) {
+				if len(x.PartitionwiseParents) == 0 || r.members[leafRTID(leaf)] == p.RTID {
+					out = appendOutput(out, leafOutput(leaf, c.Column))
+				}
+			}
+			break
+		}
+	}
 	return out
 }
 
@@ -265,7 +422,7 @@ func (n *ForeignScan) targetOutputs() []RelOutput {
 				continue
 			}
 			if rel, col := n.RelColumn(i); rel != nil {
-				out = append(out, RelOutput{rel.RTID, rel.schema[col].Name})
+				out = append(out, RelOutput{RTID: rel.RTID, Column: rel.schema[col].Name})
 			}
 			continue
 		}
@@ -275,7 +432,7 @@ func (n *ForeignScan) targetOutputs() []RelOutput {
 		}
 		for _, b := range rels {
 			if b.RTIndex == -i {
-				out = append(out, RelOutput{b.RTID, "*"})
+				out = append(out, RelOutput{RTID: b.RTID, Column: "*"})
 			}
 		}
 	}
@@ -285,16 +442,16 @@ func (n *ForeignScan) targetOutputs() []RelOutput {
 // LocalJoinOutputs is NodeOutputs of the scan's local join, with that of its
 // first node.
 func (n *ForeignScan) LocalJoinOutputs() map[Node][]RelOutput {
-	r := relOutputs{}
+	r := relOutputs{lists: map[Node][]RelOutput{}}
 	top := n.targetOutputs()
 	r.walk(n.localJoin, top)
 	for at := n.localJoin; at != nil; {
-		r[at] = top
+		r.lists[at] = top
 		kids, leaf, _ := recheckChildren(at)
 		if _, ok := at.(*Join); ok || leaf || len(kids) != 1 {
 			break
 		}
 		at = kids[0]
 	}
-	return r
+	return r.lists
 }

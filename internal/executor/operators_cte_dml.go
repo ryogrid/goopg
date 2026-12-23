@@ -40,6 +40,11 @@ func routineCommandCounterIncrement(child *Context, r *catalog.Routine) {
 	// new command id as the child's es_output_cid.
 	child.CommandCounterIncrement()
 	child.CmdID = child.GetCurrentCommandId(true)
+	// The caller has a copy of the transaction from before another function of
+	// the same statement got the XID; its rows would look like those of others.
+	if child.Tx.XID == 0 && child.TxnMgr != nil {
+		child.Tx.XID = child.TxnMgr.AssignedXID(child.Tx)
+	}
 }
 
 // cteDMLPrefixOp drives the data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE)
