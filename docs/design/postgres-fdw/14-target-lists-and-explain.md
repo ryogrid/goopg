@@ -82,6 +82,11 @@ the Sort; a cursor over `sl(id) ... ORDER BY y` calls `sl` once for `FETCH 1`. g
 If a set-returning column is postponed, the Sort must not be bounded by the LIMIT (`have_postponed_srfs`: `limit_tuples = -1`): a row may
 return no rows, so the first n sorted rows may not be enough.
 
+A set-returning function that only ORDER BY has is an entry of the list, too (resjunk), and makes rows. `withSetKeys`
+(`optimizer/srforder.go`) adds it to the list of the ProjectSet. One in GROUP BY, or in PARTITION BY or ORDER BY of a window, is
+expanded below that stage by PostgreSQL; the ProjectSet of goopg is above both, so such a statement is refused (`0A000`) instead of
+returning too few rows. EXISTS computes no list at all: `simplifyExists` (`existsbody.go`) is `simplify_EXISTS_query`.
+
 ### Change
 
 Done as follows. `optimizer/evalplace.go` (`placeTargets`) runs once, at the end of the outermost planning call and before `MaybeAddGather`, over

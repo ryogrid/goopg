@@ -2611,16 +2611,30 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	var selectSrfPreSort bool        // true → sort BEFORE PS
 	// Also run SRF detection when agg != nil: an aggregate result row can be
 	// expanded by generate_series/unnest in the same SELECT list. M0097-0035.
-	if ps == nil && !needsWindowStage(s) {
-		srfPS, srfErr := buildSelectSrfProjectSet(s, node, ctx, agg)
+	hidden := 0 // the ORDER BY items at the end of the list
+	if ps == nil {
+		with, n, err := withSetKeys(s, items, written, cat, names)
+		if err != nil {
+			return nil, err
+		}
+		srfPS, srfErr := buildSelectSrfProjectSet(with, node, ctx, agg, win)
 		if srfErr != nil {
 			return nil, srfErr
 		}
 		if srfPS != nil {
+			if with != s {
+				s, hidden, names.targets = with, n, with.Targets
+				if items, err = names.namedItems(s, written, ps); err != nil {
+					return nil, err
+				}
+				for i := len(srfPS.schema) - n; i < len(srfPS.schema); i++ {
+					srfPS.schema[i].Name, srfPS.schema[i].Resjunk = "?column?", true
+				}
+			}
 			selectSrfPending = srfPS
 			// PostgreSQL sorts before the expansion unless a set-returning
 			// function is a key itself (make_sort_input_target).
-			selectSrfPreSort = written > 0 && !s.Distinct && !sortsBySet(items, srfPS, ctx, agg, cat)
+			selectSrfPreSort = written > 0 && !s.Distinct && !sortsBySet(items, srfPS, ctx, agg, win, cat)
 		}
 	}
 
@@ -2734,7 +2748,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// Then build post-sort keys on the PS output if needed.
 	distinctDone := false
 	if selectSrfPending != nil {
-		if d := distinctOnBelowSet(items, node, ctx, agg); d != nil && selectSrfPreSort {
+		if d := distinctOnBelowSet(items, node, ctx, agg, win); d != nil && selectSrfPreSort {
 			node, distinctDone = d, true
 		}
 		selectSrfPending.Child = node
@@ -2756,7 +2770,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				if j := names.indexOf(sb.Expr); j >= 0 && j < len(psSchema) {
 					e = &ColumnRef{pos: sb.Expr.Pos(), Index: j, Name: psSchema[j].Name, Type: psSchema[j].Type}
 				} else {
-					in, err := resolveKey(sb.Expr, targetCtx, agg, nil)
+					in, err := resolveKey(sb.Expr, targetCtx, agg, win)
 					if err != nil {
 						return nil, err
 					}
@@ -2862,7 +2876,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// expanded columns.
 		schema = ps.Output()
 		if selectSrfPending != nil {
-			schema = schema[:len(s.Targets)] // columnFor may have added others
+			schema = schema[:len(s.Targets)-hidden] // columnFor may have added others
 		}
 		targets = make([]Expr, len(schema))
 		for i, sc := range schema {
@@ -7293,7 +7307,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 // (each step advances all SRFs in lockstep; NULL-pads the shorter ones).
 // Non-SRF targets are evaluated once per child row and repeated for each step.
 // Returns nil, nil when no SRF is present in the target list. M0097-0045/0020.
-func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface) (*ProjectSet, error) {
+func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) (*ProjectSet, error) {
 	type srfEntry struct {
 		colIdx int
 		pos    int
@@ -7316,6 +7330,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		patternExpr parser.Expr
 		flagsExpr   parser.Expr // nil when not given
 	}
+	argument := func(e parser.Expr) (Expr, error) { return resolveKey(e, ctx, nil, win) }
 	var srfs []srfEntry
 	var unnests []unnestEntry
 	var regexpMatchesEntries []regexpMatchesEntry
@@ -7464,11 +7479,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		}
 		var resolved Expr
 		var rerr error
-		if agg != nil {
-			resolved, rerr = resolveExprAfterAggregate(t.Expr, agg)
-		} else {
-			resolved, rerr = resolveExpr(t.Expr, ctx)
-		}
+		resolved, rerr = resolveKey(t.Expr, ctx, agg, win)
 		if rerr != nil {
 			continue // let the normal target-resolution path report the error
 		}
@@ -7556,7 +7567,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 						innerExpr = ce.Operand
 					}
 					if fc2, ok := innerExpr.(*parser.FuncCall); ok && len(fc2.Args) == 1 {
-						resolved, err2 := resolveExpr(fc2.Args[0], ctx)
+						resolved, err2 := argument(fc2.Args[0])
 						if err2 == nil {
 							at := exprType(resolved).Name
 							base := at
@@ -7591,13 +7602,9 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		} else {
 			var expr Expr
 			var err error
-			if agg != nil {
-				// When combined with an aggregate, non-SRF targets reference
-				// aggregate output columns — use post-agg resolution. M0097-0035.
-				expr, err = resolveExprAfterAggregate(t.Expr, agg)
-			} else {
-				expr, err = resolveExpr(t.Expr, ctx)
-			}
+			// Over an aggregate or a window function, non-SRF targets
+			// reference its output columns. M0097-0035.
+			expr, err = resolveKey(t.Expr, ctx, agg, win)
 			if err != nil {
 				return nil, err
 			}
@@ -7616,7 +7623,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	for k, e := range srfs {
 		args := make([]Expr, len(e.args))
 		for j, a := range e.args {
-			r, err := resolveExpr(a, ctx)
+			r, err := argument(a)
 			if err != nil {
 				return nil, err
 			}
@@ -7657,7 +7664,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// so the executor produces correctly-typed elements (e.g. int4 not text). M0097-0035.
 	unnestCols := make([]UnnestCol, len(unnests))
 	for k, u := range unnests {
-		arrResolved, err := resolveExpr(u.arrExpr, ctx)
+		arrResolved, err := argument(u.arrExpr)
 		if err != nil {
 			return nil, err
 		}
@@ -7684,17 +7691,17 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// Resolve regexp_matches args against ctx. M0122-0002.
 	regexpMatchesCols := make([]RegexpMatchesCol, len(regexpMatchesEntries))
 	for k, e := range regexpMatchesEntries {
-		strResolved, err := resolveExpr(e.stringExpr, ctx)
+		strResolved, err := argument(e.stringExpr)
 		if err != nil {
 			return nil, err
 		}
-		patResolved, err := resolveExpr(e.patternExpr, ctx)
+		patResolved, err := argument(e.patternExpr)
 		if err != nil {
 			return nil, err
 		}
 		var flagsResolved Expr
 		if e.flagsExpr != nil {
-			flagsResolved, err = resolveExpr(e.flagsExpr, ctx)
+			flagsResolved, err = argument(e.flagsExpr)
 			if err != nil {
 				return nil, err
 			}
@@ -7707,7 +7714,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	for k, u := range userSrfs {
 		resolvedArgs := make([]Expr, len(u.fc.Args))
 		for j, arg := range u.fc.Args {
-			ra, err := resolveExpr(arg, ctx)
+			ra, err := argument(arg)
 			if err != nil {
 				return nil, err
 			}
@@ -9721,6 +9728,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if err != nil {
 				return nil, nil, nil, err
 			}
+			if holdsSet(r, currentCtx.cat) {
+				return nil, nil, nil, setBelow(p.Pos(), "PARTITION BY")
+			}
 			partition = append(partition, r)
 		}
 		order := make([]SortKey, 0, len(g.calls[0].Over.OrderBy))
@@ -9728,6 +9738,9 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			r, err := resolveExprForWindowInput(ob.Expr, currentCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
+			}
+			if holdsSet(r, currentCtx.cat) {
+				return nil, nil, nil, setBelow(ob.Expr.Pos(), "a window's ORDER BY")
 			}
 			if err := checkSortUsing(currentCtx.cat, ob, r); err != nil {
 				return nil, nil, nil, err
@@ -10574,6 +10587,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		r, err := resolveExpr(g, inputCtx)
 		if err != nil {
 			return nil, nil, nil, nil, err
+		}
+		if targetNumber(g, s.Targets) < 0 && holdsSet(r, cat) {
+			return nil, nil, nil, nil, setBelow(g.Pos(), "GROUP BY")
 		}
 		idx := len(outputSchema)
 		key := parserExprKey(g)

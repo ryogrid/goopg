@@ -580,7 +580,7 @@ func CheckSelectLocking(s *parser.SelectStmt, strength parser.LockStrength, cat 
 		return not("aggregate functions")
 	case has(exprHasWindowFunc) || slices.ContainsFunc(s.OrderBy, func(o parser.SortBy) bool { return exprHasWindowFunc(o.Expr) }):
 		return not("window functions")
-	case has(func(e parser.Expr) bool { return exprHasSRF(e, cat) }):
+	case has(func(e parser.Expr) bool { return exprHasSRF(e, cat) }) || slices.ContainsFunc(s.OrderBy, func(o parser.SortBy) bool { return exprHasSRF(o.Expr, cat) }):
 		return not("set-returning functions in the target list")
 	}
 	return nil
