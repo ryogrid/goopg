@@ -1138,6 +1138,10 @@ type sortOp struct {
 	peakBytes int64
 
 	sortErr error
+
+	// unsorted: the input is to be sorted at the first Next, as in ExecSort. Only
+	// in a cursor's plan, where Open and Next belong to different statements.
+	unsorted bool
 }
 
 // sortCTID is the compact per-row TID side-channel carried through the
@@ -1224,9 +1228,6 @@ func (o *sortOp) Open(ctx *Context) error {
 	// previous Open must not survive into this one.
 	o.peakBytes = 0
 	o.topN = false
-	// The key values of the last row that can still be returned, once
-	// more rows were read than the reader takes.
-	var threshold, probe []Datum
 	o.trackCTIDs = o.wantCTIDs || sortKeysUseCTID(o.keys)
 	// A `ctid` key reads the child's carried tid, so the child spine must
 	// keep it (a Gather below ships it only when marked) — M0146-0052.
@@ -1236,6 +1237,18 @@ func (o *sortOp) Open(ctx *Context) error {
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}
+	if o.unsorted = ctx != nil && ctx.portal; o.unsorted {
+		return nil
+	}
+	return o.sortInput()
+}
+
+// sortInput reads and sorts the child's rows.
+func (o *sortOp) sortInput() error {
+	ctx := o.ctx
+	// The key values of the last row that can still be returned, once
+	// more rows were read than the reader takes.
+	var threshold, probe []Datum
 	limit := o.chunkLimit()
 	var chunkBytes int64
 	pulled := 0
@@ -1938,6 +1951,12 @@ func (o *sortOp) Close() error {
 }
 
 func (o *sortOp) Next() (TupleSlot, error) {
+	if o.unsorted {
+		o.unsorted = false
+		if err := o.sortInput(); err != nil {
+			return nil, err
+		}
+	}
 	if len(o.spillFiles) == 0 {
 		// Fully in-memory path.
 		if o.idx >= len(o.rows) {
