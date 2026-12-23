@@ -1421,10 +1421,7 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 			}
 			member.Schema = funcName.Schema
 			member.Name = funcName.Name
-			// Skip the function's own argument-type list.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.skipBalancedParens()
-			}
+			member.ArgTypes = p.parseOpClassFuncArgs()
 			// FUNCTION 2 is the hash extended support function.
 			if supportNum == 2 {
 				stmt.HashFuncName = strings.ToLower(funcName.String())
@@ -1438,6 +1435,24 @@ func (p *parser) parseCreateOpClassTail(pos int) (Stmt, error) {
 		}
 	}
 	return stmt, nil
+}
+
+// parseOpClassFuncArgs reads the argument types of a support function, nil if
+// there is no list.
+func (p *parser) parseOpClassFuncArgs() []string {
+	if !p.acceptSymbol("(") {
+		return nil
+	}
+	args := []string{}
+	for !p.acceptSymbol(")") {
+		t, err := p.parseTypeNameAfterCast()
+		if err != nil {
+			return args
+		}
+		args = append(args, strings.ToLower(t.String()))
+		p.acceptSymbol(",")
+	}
+	return args
 }
 
 // parseAlterOpFamilyTail picks up after "ALTER OPERATOR FAMILY". Grammar
@@ -1552,10 +1567,7 @@ func (p *parser) parseAlterOpFamilyTail(pos int) (Stmt, error) {
 			}
 			member.Schema = funcName.Schema
 			member.Name = funcName.Name
-			// Skip the function's own argument-type list.
-			if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-				p.skipBalancedParens()
-			}
+			member.ArgTypes = p.parseOpClassFuncArgs()
 			stmt.Members = append(stmt.Members, member)
 		} else {
 			// STORAGE (rejected by AlterOpFamilyAdd itself) or any unexpected

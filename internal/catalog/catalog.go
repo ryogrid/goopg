@@ -6614,6 +6614,8 @@ func (c *InMemory) DropDatabase(name string) error {
 				delete(c.operatorHeapTIDs, op.OID)
 			}
 		}
+		c.amOpMembers = slices.DeleteFunc(c.amOpMembers, func(m *AmOpMember) bool { return m.DBOid == db })
+		c.amProcMembers = slices.DeleteFunc(c.amProcMembers, func(m *AmProcMember) bool { return m.DBOid == db })
 		c.dropDatabaseForeignLocked(db)
 	}
 	c.dropDatabaseExtensionsLocked(name, NamespaceDBOid(c.databaseOid[name]))
@@ -12608,12 +12610,15 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2753,
 	}
-	pgOpfamily.VirtualRows = func() [][]string {
+	pgOpfamily.VirtualRowsForDB = func(dbOid uint32) [][]string {
 		fams := c.ListUserOperatorFamilies()
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgOpfamilyRows)+len(fams))
 		out = append(out, seedPgOpfamilyRows...)
 		for _, f := range fams {
+			if NamespaceDBOid(f.DBOid) != NamespaceDBOid(dbOid) {
+				continue
+			}
 			out = append(out, []string{
 				strconv.FormatUint(uint64(f.OID), 10),    // oid
 				strconv.FormatUint(uint64(f.Method), 10), // opfmethod
@@ -12624,6 +12629,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
+	pgOpfamily.VirtualRows = func() [][]string { return pgOpfamily.VirtualRowsForDB(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_opfamily"] = pgOpfamily
 
 	// pg_ts_parser — text-search parser catalog (OID 3601). pg_dump's
@@ -13362,12 +13368,15 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2602,
 	}
-	pgAmop.VirtualRows = func() [][]string {
+	pgAmop.VirtualRowsForDB = func(dbOid uint32) [][]string {
 		members := c.ListAmOpMembers()
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgAmopRows)+len(members))
 		out = append(out, seedPgAmopRows...)
 		for _, m := range members {
+			if m.DBOid != NamespaceDBOid(dbOid) {
+				continue
+			}
 			// amoppurpose: AMOP_ORDER ('o') when the entry has a resolved
 			// sort family, else AMOP_SEARCH ('s') — mirrors opclasscmds.c's
 			// "oppurpose = OidIsValid(op->sortfamily) ? AMOP_ORDER :
@@ -13390,6 +13399,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
+	pgAmop.VirtualRows = func() [][]string { return pgAmop.VirtualRowsForDB(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_amop"] = pgAmop
 
 	// pg_amproc — access-method support-procedure catalog (OID 2603). Joined
@@ -13413,12 +13423,15 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2603,
 	}
-	pgAmproc.VirtualRows = func() [][]string {
+	pgAmproc.VirtualRowsForDB = func(dbOid uint32) [][]string {
 		members := c.ListAmProcMembers()
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgAmprocRows)+len(members))
 		out = append(out, seedPgAmprocRows...)
 		for _, m := range members {
+			if m.DBOid != NamespaceDBOid(dbOid) {
+				continue
+			}
 			out = append(out, []string{
 				strconv.FormatUint(uint64(m.OID), 10),
 				strconv.FormatUint(uint64(m.FamilyOID), 10),
@@ -13430,6 +13443,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
+	pgAmproc.VirtualRows = func() [][]string { return pgAmproc.VirtualRowsForDB(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_amproc"] = pgAmproc
 
 	// pg_seclabels — system view exposing security labels (a join over the
@@ -21488,6 +21502,55 @@ func (c *InMemory) LookupUserOperatorFamily(schema, name string, method uint32, 
 	return f, ok
 }
 
+// LookupOperatorFamily is get_opfamily_oid: without a schema the built-in
+// families of pg_catalog come first, then those of public.
+func (c *InMemory) LookupOperatorFamily(schema, name string, method uint32, dbOid ...uint32) (*UserOperatorFamily, bool) {
+	if schema == "" || schema == "pg_catalog" {
+		for _, r := range seedPgOpfamilyRows {
+			if r[2] == name && r[1] == strconv.FormatUint(uint64(method), 10) {
+				oid, _ := strconv.ParseUint(r[0], 10, 32)
+				return &UserOperatorFamily{OID: uint32(oid), Name: name, Method: method, NamespaceOID: PGCatalogNamespaceOID}, true
+			}
+		}
+	}
+	if schema == "" {
+		schema = "public"
+	}
+	return c.LookupUserOperatorFamily(schema, name, method, dbOid...)
+}
+
+// OperatorFamilyMethod is pg_opfamily.opfmethod, 0 for an unknown family.
+func (c *InMemory) OperatorFamilyMethod(family uint32) uint32 {
+	if f := c.LookupUserOperatorFamilyByOID(family); f != nil {
+		return f.Method
+	}
+	for _, r := range seedPgOpfamilyRows {
+		if r[0] == strconv.FormatUint(uint64(family), 10) {
+			method, _ := strconv.ParseUint(r[1], 10, 32)
+			return uint32(method)
+		}
+	}
+	return 0
+}
+
+// BuiltinAmOpMember and BuiltinAmProcMember look for an operator or a support
+// function that a built-in family has from initdb.
+func BuiltinAmOpMember(family, left, right, strategy uint32) bool {
+	return seedMember(seedPgAmopRows, family, left, right, strategy)
+}
+
+func BuiltinAmProcMember(family, left, right, number uint32) bool {
+	return seedMember(seedPgAmprocRows, family, left, right, number)
+}
+
+func seedMember(rows [][]string, key ...uint32) bool {
+	want := make([]string, len(key))
+	for i, k := range key {
+		want[i] = strconv.FormatUint(uint64(k), 10)
+	}
+	return slices.ContainsFunc(rows, func(r []string) bool { return slices.Equal(r[1:1+len(want)], want) })
+}
+
 // UserOperatorClass models a user-defined operator class (CREATE OPERATOR
 // CLASS name [DEFAULT] FOR TYPE type USING method [FAMILY family] AS ...)
 // enough to round-trip the class's own pg_opclass row through pg_dump's
@@ -21740,6 +21803,7 @@ type AmOpMember struct {
 	Method        uint32 // pg_amop.amopmethod
 	ClassOID      uint32 // owning opclass OID, for the pg_depend INTERNAL row
 	SortFamilyOID uint32 // pg_amop.amopsortfamily — FOR ORDER BY family, 0 (InvalidOid) for FOR SEARCH
+	DBOid         uint32 // the member's database: a built-in family has members in several
 }
 
 // AmProcMember models one pg_amproc row (a FUNCTION entry attributed to an
@@ -21754,6 +21818,7 @@ type AmProcMember struct {
 	ProcNum   uint32 // pg_amproc.amprocnum
 	ProcOID   uint32 // pg_amproc.amproc
 	ClassOID  uint32 // owning opclass OID, for the pg_depend INTERNAL row
+	DBOid     uint32 // see AmOpMember.DBOid
 	Method    uint32 // pg_amproc.amprocfamily's owning pg_am.oid — needed by
 	// amForcesSoftFunctionDependency to look up the AM's amadjustmembers
 	// required-support-proc policy without a family-OID indirection. Added
@@ -21765,13 +21830,13 @@ type AmProcMember struct {
 // re-create/replace form. sortFamilyOID is 0 (InvalidOid) for a plain FOR
 // SEARCH entry, or the resolved FOR ORDER BY family's OID (slice 414).
 // DU-002 (M0119-0004) slice 411.
-func (c *InMemory) RegisterAmOpMember(familyOID, classOID, leftType, rightType, strategy, operOID, method, sortFamilyOID uint32) *AmOpMember {
+func (c *InMemory) RegisterAmOpMember(familyOID, classOID, leftType, rightType, strategy, operOID, method, sortFamilyOID, dbOid uint32) *AmOpMember {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m := &AmOpMember{
 		OID: c.allocOIDLocked(), FamilyOID: familyOID, LeftType: leftType,
 		RightType: rightType, Strategy: strategy, OperOID: operOID,
-		Method: method, ClassOID: classOID, SortFamilyOID: sortFamilyOID,
+		Method: method, ClassOID: classOID, SortFamilyOID: sortFamilyOID, DBOid: dbOid,
 	}
 	c.amOpMembers = append(c.amOpMembers, m)
 	return m
@@ -21803,13 +21868,13 @@ func (c *InMemory) RegisterAmOpMemberDuringRecovery(m *AmOpMember) {
 
 // RegisterAmProcMember records one pg_amproc row, allocating a stable OID.
 // Mirrors RegisterAmOpMember. DU-002 (M0119-0004) slice 411.
-func (c *InMemory) RegisterAmProcMember(familyOID, classOID, leftType, rightType, procNum, procOID, method uint32) *AmProcMember {
+func (c *InMemory) RegisterAmProcMember(familyOID, classOID, leftType, rightType, procNum, procOID, method, dbOid uint32) *AmProcMember {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	m := &AmProcMember{
 		OID: c.allocOIDLocked(), FamilyOID: familyOID, LeftType: leftType,
 		RightType: rightType, ProcNum: procNum, ProcOID: procOID, ClassOID: classOID,
-		Method: method,
+		Method: method, DBOid: dbOid,
 	}
 	c.amProcMembers = append(c.amProcMembers, m)
 	return m
@@ -21869,11 +21934,11 @@ func (c *InMemory) ListAmProcMembers() []*AmProcMember {
 // also removes its pg_depend edges, since dependVirtualRows recomputes them
 // live from c.amOpMembers on every read. ALTER OPERATOR FAMILY ... DROP,
 // DU-002 (M0119-0004).
-func (c *InMemory) RemoveAmOpMember(familyOID, leftType, rightType, strategy uint32) bool {
+func (c *InMemory) RemoveAmOpMember(familyOID, leftType, rightType, strategy, dbOid uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, m := range c.amOpMembers {
-		if m.FamilyOID == familyOID && m.LeftType == leftType && m.RightType == rightType && m.Strategy == strategy {
+		if m.DBOid == dbOid && m.FamilyOID == familyOID && m.LeftType == leftType && m.RightType == rightType && m.Strategy == strategy {
 			c.amOpMembers = append(c.amOpMembers[:i], c.amOpMembers[i+1:]...)
 			return true
 		}
@@ -21885,11 +21950,11 @@ func (c *InMemory) RemoveAmOpMember(familyOID, leftType, rightType, strategy uin
 // leftType, rightType, procNum) — mirrors RemoveAmOpMember for
 // dropProcedures' AMPROCNUM lookup. ALTER OPERATOR FAMILY ... DROP, DU-002
 // (M0119-0004).
-func (c *InMemory) RemoveAmProcMember(familyOID, leftType, rightType, procNum uint32) bool {
+func (c *InMemory) RemoveAmProcMember(familyOID, leftType, rightType, procNum, dbOid uint32) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i, m := range c.amProcMembers {
-		if m.FamilyOID == familyOID && m.LeftType == leftType && m.RightType == rightType && m.ProcNum == procNum {
+		if m.DBOid == dbOid && m.FamilyOID == familyOID && m.LeftType == leftType && m.RightType == rightType && m.ProcNum == procNum {
 			c.amProcMembers = append(c.amProcMembers[:i], c.amProcMembers[i+1:]...)
 			return true
 		}

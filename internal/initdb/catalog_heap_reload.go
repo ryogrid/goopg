@@ -3690,7 +3690,7 @@ func reloadAmOpMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 	}
 	for _, raw := range rows {
 		m := raw.(catalog.AmOpMember)
-		m.ClassOID = classByMember[[2]uint32{2602, m.OID}]
+		m.ClassOID, m.DBOid = classByMember[[2]uint32{2602, m.OID}], catalog.NamespaceDBOid(heapDBOid)
 		cat.RegisterAmOpMemberDuringRecovery(&m)
 	}
 	return nil
@@ -3726,10 +3726,8 @@ func reloadAmProcMembersFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	// amForcesSoftFunctionDependency) re-derives from the owning family.
 	for _, raw := range rows {
 		m := raw.(catalog.AmProcMember)
-		m.ClassOID = classByMember[[2]uint32{2603, m.OID}]
-		if fam := cat.LookupUserOperatorFamilyByOID(m.FamilyOID); fam != nil {
-			m.Method = fam.Method
-		}
+		m.ClassOID, m.DBOid = classByMember[[2]uint32{2603, m.OID}], catalog.NamespaceDBOid(heapDBOid)
+		m.Method = cat.OperatorFamilyMethod(m.FamilyOID)
 		cat.RegisterAmProcMemberDuringRecovery(&m)
 	}
 	return nil

@@ -9217,7 +9217,7 @@ func resolveOrderBySubstitution(expr parser.Expr, targets []parser.ResTarget) pa
 // what counts as a hash key.
 func splitEqualityForHash(pred Expr, leftWidth int, cat catalog.Catalog) (Expr, Expr, bool) {
 	var l, r Expr
-	forEachEqualityForHash(pred, leftWidth, cat, func(le, re Expr) bool {
+	forEachEqualityForHash(pred, leftWidth, JoinAlgoHash, cat, func(le, re Expr) bool {
 		l, r = le, re
 		return false
 	})

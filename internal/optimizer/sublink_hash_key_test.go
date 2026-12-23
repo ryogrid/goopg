@@ -35,7 +35,7 @@ func TestParamSubPlanEqualityIsAHashKey(t *testing.T) {
 	if ri.leftRelids != relsetOf(1) || ri.rightRelids != relsetOf(0) {
 		t.Fatalf("operand relids %#x / %#x, want partsupp / part", ri.leftRelids, ri.rightRelids)
 	}
-	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), l.all)
+	keys, residual := splitJoinClauses(relsetOf(0), relsetOf(1), l.all, true)
 	if len(keys) != 1 || len(residual) != 0 {
 		t.Fatalf("split at part ⋈ partsupp: %d keys, %d residual; want the clause as the key", len(keys), len(residual))
 	}

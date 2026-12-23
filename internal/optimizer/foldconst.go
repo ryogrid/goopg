@@ -45,7 +45,7 @@ func FoldConstants(e Expr) Expr {
 		if folded := tryFoldBinaryOp(x.pos, x.Op, l, r); folded != nil {
 			return folded
 		}
-		return &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType}
+		return &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash}
 
 	// ── Cast expression ────────────────────────────────────────────────
 	case *CastExpr:
