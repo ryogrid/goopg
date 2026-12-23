@@ -123,7 +123,7 @@ func (m *Manager) dropsAtCommit(e PendingRelDelete) bool {
 // subxactTreeAborted reports whether xid, or any subtransaction between it
 // and its top-level transaction, was rolled back.
 func (m *Manager) subxactTreeAborted(xid storage.TransactionID) bool {
-	for i := 0; i < 64 && xid != storage.InvalidTransactionID; i++ {
+	for xid != storage.InvalidTransactionID {
 		if m.IsAborted(xid) {
 			return true
 		}
