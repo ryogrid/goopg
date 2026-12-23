@@ -44,8 +44,12 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 	// relation's columns.
 	if relName, ok := fieldSelectRelationName(x.Arg, ctx); ok {
 		if row, isRow := arg.(*RowExpr); isRow {
-			for _, el := range row.Elems {
-				if strings.EqualFold(fieldSelectElemName(el), field) {
+			for i, el := range row.Elems {
+				name := fieldSelectElemName(el)
+				if i < len(row.Aliases) {
+					name = row.Aliases[i]
+				}
+				if strings.EqualFold(name, field) {
 					return el, nil
 				}
 			}

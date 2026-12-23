@@ -332,7 +332,11 @@ func (s *scanState) columnContext(i, j int) string {
 		rel = scan.Table.Name
 	}
 	if i >= 0 {
-		col = scan.Output()[i].Name
+		if c := scan.Output()[i]; c.Alias != "" {
+			col = c.Alias
+		} else {
+			col = c.Name
+		}
 	}
 	return fmt.Sprintf("column \"%s\" of foreign table \"%s\"", col, rel)
 }
