@@ -76,7 +76,7 @@ func TestTargetListOrigins(t *testing.T) {
 // columns that printtup reports differently from their base:
 //   - a plain reference to a `d[]` column of a domain d is sent as the
 //     domain's array type (only a domain is replaced by its base), carried on
-//     SchemaColumn.DomainArrayOID through derived tables and joins;
+//     SchemaColumn.WireTypeOID through derived tables and joins;
 //   - one element of a varchar(3)[] keeps the (3), and a slice keeps the
 //     array type (SubscriptingRef's reftypmod / refrestype).
 //
@@ -116,10 +116,10 @@ func TestDomainArrayWireTypeAndSubscriptTypes(t *testing.T) {
 	} {
 		var got []uint32
 		for _, sc := range plan(tc.sql) {
-			got = append(got, sc.DomainArrayOID)
+			got = append(got, sc.WireTypeOID)
 		}
 		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
-			t.Errorf("%s: DomainArrayOID %v, want %v", tc.sql, got, tc.want)
+			t.Errorf("%s: WireTypeOID %v, want %v", tc.sql, got, tc.want)
 		}
 	}
 	out := plan("select f[1], f[1:1] from dt")
@@ -128,5 +128,54 @@ func TestDomainArrayWireTypeAndSubscriptTypes(t *testing.T) {
 	}
 	if ty := out[1].Type; ty.Name != "varchar" || !ty.IsArray || fmt.Sprint(ty.Args) != "[3]" {
 		t.Errorf("f[1:1]: type %+v, want varchar(3)[]", ty)
+	}
+}
+
+// TestWholeRowWireType pins the RowDescription type of a whole-row
+// reference: a FROM-clause table's (or view's) rowtype, not record, while a
+// subquery's or CTE's whole row stays record and a same-named column wins
+// over the relation (transformColumnRef). Each expectation is PG 18.3's
+// \gdesc. M0149-0001h1a41.
+func TestWholeRowWireType(t *testing.T) {
+	c := catalog.NewInMemory()
+	tbl, err := c.CreateTable(parser.ObjectName{Name: "wr"}, []catalog.Column{
+		{Name: "a", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
+		{Name: "b", Type: catalog.Type{Name: "text"}, Ordinal: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tbl.RowTypeOID == 0 {
+		t.Skip("catalog assigns no rowtype OID")
+	}
+	rt := tbl.RowTypeOID
+	for _, tc := range []struct {
+		sql  string
+		want []uint32
+	}{
+		{"select wr from wr", []uint32{rt}},
+		{"select x, x.a from wr x", []uint32{rt, 0}},
+		{"select x from wr x join wr y using (a)", []uint32{rt}},
+		{"select s from (select a from wr) s", []uint32{0}},
+		{"with q as (select a from wr) select q from q", []uint32{0}},
+		{"select a from wr a", []uint32{0}},
+	} {
+		stmts, err := parser.Parse(tc.sql)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.sql, err)
+		}
+		node, err := Plan(stmts[0], c)
+		if err != nil {
+			t.Fatalf("plan %q: %v", tc.sql, err)
+		}
+		var got []uint32
+		for _, sc := range node.Output() {
+			if !sc.Resjunk {
+				got = append(got, sc.WireTypeOID)
+			}
+		}
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+			t.Errorf("%s: WireTypeOID %v, want %v", tc.sql, got, tc.want)
+		}
 	}
 }

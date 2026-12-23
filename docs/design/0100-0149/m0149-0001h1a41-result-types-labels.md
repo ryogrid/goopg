@@ -1,6 +1,6 @@
 # Result types and labels that differ from PG 18.3 (M0149-0001h1a41)
 
-Status: in progress (2026-12-23), slices 1–7
+Status: in progress (2026-12-23), slices 1–8
 
 The task lists result types (RowDescription type OIDs, `pg_typeof`) and
 column labels where goopg differs from PG. Re-probed on 2026-12-23 against
@@ -175,6 +175,27 @@ rowsecurity, name, aggregates and strings are unchanged.
 - Found nearby: M0150-0129 (`json::text::int` does not raise) and
   M0150-0130 (a VALUES column of point is typed text).
 
+## Slice 8 (landed)
+
+- Whole-row references in RowDescription:
+  - `select t from t` was sent as record. PG sends the relation's rowtype,
+    because the whole-row Var's vartype is the relation's reltype; a
+    subquery's or CTE's whole row stays record.
+  - The planner keeps `record` as the column type. The SchemaColumn
+    override is generalized from DomainArrayOID to `WireTypeOID`, which
+    covers a domain array and a relation rowtype.
+  - `targetOrigins` sets `colOrigin.rowType` for a bare target name that is
+    no visible column but a FROM item's alias, the fallback in
+    transformColumnRef. `fromItemScope.rowType` is the table's or view's
+    RowTypeOID, and 0 for a subquery, CTE or function.
+  - `stampTargetOrigins` applies the override only while the output column
+    is still `record`. The postmaster helper is now `setWireTypeOverride`.
+- Verification:
+  - `\gdesc` matches PG for a table, an alias, a view, a join member, a
+    subquery and a CTE.
+  - `TestWholeRowWireType` (mutation-checked).
+  - Regress A/B over 14 cases: identical diffs.
+
 ## Still open on the task
 
 - Sort/group operator checks for composite types (record\_ops needs every
@@ -182,9 +203,9 @@ rowsecurity, name, aggregates and strings are unchanged.
   types without an operator class; the caret for `SELECT DISTINCT *`; the
   CYCLE clause's equality check (with.sql).
 
-- `select wt from wt` is `record`; PG gives the rowtype. The RowExpr now
-  carries RowTypeOID (M0149-0001h1a36), but the wire type does not use it
-  yet.
+- The wire type of a whole-row EXPRESSION (`coalesce(wr, wr)`,
+  `array[wr]`) is record / record[]; PG gives the rowtype / its array.
+  Only plain references carry the override.
 - Domain columns:
   - The wire type of a domain-array expression that is not a plain column
     reference (`c[1:1]`, `coalesce(c, c)`) is still the base array; PG

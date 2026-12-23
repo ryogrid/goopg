@@ -32,12 +32,20 @@ type colOrigin struct {
 	// replaces only a domain by its base, and a domain's array type is an
 	// array type. 0 otherwise. M0149-0001h1a41.
 	domArray uint32
+	// rowType is the relation's rowtype when the target is a whole-row
+	// reference to a FROM-clause relation (`SELECT t FROM t`), which PG
+	// types as that rowtype rather than record. 0 otherwise.
+	rowType uint32
 }
 
 // fromItemScope is the column list one FROM item exposes under its alias.
 type fromItemScope struct {
 	alias string
 	cols  []colOrigin
+	// rowType is the relation's rowtype when the item is a table or view
+	// (a whole-row reference to it has that type); 0 for a subquery, CTE
+	// or function, whose whole-row reference is record.
+	rowType uint32
 	// known is false when the item's columns could not be enumerated
 	// (a table function, an unknown relation); a star over it, or a
 	// reference resolving ambiguously into it, gives up.
@@ -99,6 +107,14 @@ func targetOrigins(s *parser.SelectStmt, cat catalog.Catalog, ctes map[string][]
 				o = columnRefOrigin(x, items)
 			} else {
 				o = columnRefOrigin(x, joined)
+				// A bare name that is no visible column but a FROM item's
+				// alias is a whole-row reference (transformColumnRef's
+				// fallback after colNameToVar).
+				if o.tbl == 0 && !columnNameVisible(x.Column, joined) {
+					if sc, ok := scopeByAlias(items, x.Column); ok {
+						o.rowType = sc.rowType
+					}
+				}
 			}
 			if name == "" {
 				name = x.Column
@@ -174,7 +190,23 @@ func fromItemOrigins(rv parser.RangeVar, cat catalog.Catalog, ctes map[string][]
 		}
 		cols = append(cols, o)
 	}
-	return fromItemScope{alias: alias, cols: renameOrigins(cols, rv.Columns), known: true}
+	return fromItemScope{alias: alias, cols: renameOrigins(cols, rv.Columns), known: true, rowType: tbl.RowTypeOID}
+}
+
+// columnNameVisible reports whether any visible column of scopes is named
+// name (or a scope's columns are unknown, so one may be).
+func columnNameVisible(name string, scopes []fromItemScope) bool {
+	for _, sc := range scopes {
+		if !sc.known {
+			return true
+		}
+		for _, c := range sc.cols {
+			if strings.EqualFold(c.name, name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // renameOrigins applies a column-alias list: the names change, the origins
@@ -263,7 +295,10 @@ func stampTargetOrigins(s *parser.SelectStmt, node Node, cat catalog.Catalog) {
 		// reports the domain's array type only while the column is still
 		// that array (a USING-merged column may have been coerced).
 		if origins[k].domArray != 0 && schema[i].Type.IsArray {
-			schema[i].DomainArrayOID = origins[k].domArray
+			schema[i].WireTypeOID = origins[k].domArray
+		}
+		if origins[k].rowType != 0 && strings.EqualFold(schema[i].Type.Name, "record") && !schema[i].Type.IsArray {
+			schema[i].WireTypeOID = origins[k].rowType
 		}
 		k++
 	}

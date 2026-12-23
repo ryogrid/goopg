@@ -1041,7 +1041,7 @@ func (s *Server) describeViaPlanner(query string, sess *misc.SessionRegistry, db
 	for i, sc := range schema {
 		fields[i] = wireFieldDescription(s.cfg.Catalog, connDBOid, sc.Name, sc.Type)
 		fields[i].TableOID, fields[i].ColumnAttNum = sc.OrigTable, uint16(sc.OrigCol) // resorigtbl / resorigcol (M0149-0001h1a40)
-		setDomainArrayWireType(&fields[i], sc.DomainArrayOID)
+		setWireTypeOverride(&fields[i], sc.WireTypeOID)
 	}
 	return fields, true
 }

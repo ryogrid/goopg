@@ -57,10 +57,14 @@ type SchemaColumn struct {
 	// M0149-0001h1a40.
 	OrigTable uint32
 	OrigCol   int16
-	// DomainArrayOID is the type a plain reference to a `d[]` column of a
-	// domain d is sent as in RowDescription: the domain's array type. Type
-	// stays the base array. Set with OrigTable. M0149-0001h1a41.
-	DomainArrayOID uint32
+	// WireTypeOID overrides the type RowDescription reports when Type is the
+	// planner's base representation of a more specific PG type (0 = none):
+	//   - a plain reference to a `d[]` column of a domain d is the domain's
+	//     array type (Type stays the base array);
+	//   - a whole-row reference to a relation is the relation's rowtype
+	//     (Type stays record).
+	// Set by stampTargetOrigins. M0149-0001h1a41.
+	WireTypeOID uint32
 }
 
 // Expr is implemented by every planner expression. The planner

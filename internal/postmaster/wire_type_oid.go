@@ -32,17 +32,16 @@ func wireFieldDescription(cat catalog.Catalog, dbOid uint32, name string, t cata
 	}
 }
 
-// setDomainArrayWireType makes a field that is a plain reference to a `d[]`
-// column of a domain d report the domain's array type, as printtup does:
-// only a domain is replaced by its base (getBaseTypeAndTypmod), and a
-// domain's array type is an array type whose column typmod is -1. The
-// planner keeps the base array as the column's type, so the override rides
-// on the schema column. M0149-0001h1a41.
-func setDomainArrayWireType(f *libpq.FieldDescription, domainArrayOID uint32) {
-	if domainArrayOID == 0 {
+// setWireTypeOverride applies SchemaColumn.WireTypeOID: the field reports a
+// type the planner represents by a base form. A domain's array type (printtup
+// replaces only a domain by its base, and a domain's array type is an array
+// type) and a relation's rowtype are both varlena with typmod -1.
+// M0149-0001h1a41.
+func setWireTypeOverride(f *libpq.FieldDescription, oid uint32) {
+	if oid == 0 {
 		return
 	}
-	f.TypeOID, f.TypeSize, f.TypeModifier = domainArrayOID, -1, -1
+	f.TypeOID, f.TypeSize, f.TypeModifier = oid, -1, -1
 }
 
 // wireTypeOID is the type OID of wireFieldDescription.
