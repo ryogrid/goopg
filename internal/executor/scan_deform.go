@@ -268,7 +268,7 @@ func deformSortKeyExprs(keys []optimizer.SortKey) []optimizer.Expr {
 	}
 	out := make([]optimizer.Expr, 0, len(keys))
 	for i := range keys {
-		out = append(out, keys[i].Expr)
+		out = append(out, keys[i].Source())
 	}
 	return out
 }

@@ -40,7 +40,7 @@ func mergeFullColumn(pos int, col string, bindings []rangeBinding, leftCtx, righ
 		for i, c := range b.table.Columns {
 			if strings.EqualFold(c.Name, col) {
 				kept := slices.DeleteFunc(slices.Clone(b.merged), func(m mergedColumn) bool { return m.col == i })
-				b.merged = append(kept, mergedColumn{col: i, expr: moveColumns(e, -b.offset, 0)})
+				b.merged = append(kept, mergedColumn{col: i, expr: shiftMergedColumn(e, -b.offset, 0)})
 				return nil
 			}
 		}
@@ -57,15 +57,15 @@ func (b *rangeBinding) hidesColumn(name string) bool {
 func (b *rangeBinding) mergedAt(i, level int) Expr {
 	for _, m := range b.merged {
 		if m.col == i {
-			return moveColumns(m.expr, b.offset, level)
+			return shiftMergedColumn(m.expr, b.offset, level)
 		}
 	}
 	return nil
 }
 
-// moveColumns shifts the columns of a merged column's expression and reads them
+// shiftMergedColumn shifts the columns of a merged column's expression and reads them
 // from a subquery level below.
-func moveColumns(e Expr, by, level int) Expr {
+func shiftMergedColumn(e Expr, by, level int) Expr {
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
 		if c, isCol := x.(*ColumnRef); isCol {
 			moved := *c
@@ -78,7 +78,7 @@ func moveColumns(e Expr, by, level int) Expr {
 		return x
 	}})
 	if !ok {
-		panic("moveColumns: a merged column is not cloneable") // COALESCE and casts of columns
+		panic("shiftMergedColumn: a merged column is not cloneable") // COALESCE and casts of columns
 	}
 	return out
 }

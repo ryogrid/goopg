@@ -37,3 +37,8 @@ select distinct on (x+1) x,y from t union all select 9,'z' order by 1;
 select (t).x in (select x from t) from t;
 select (t,1) in (select u,1 from t u) from t;
 select x from t where row(x,y,z) in (select u from t u);
+select distinct on (a) a, generate_series(1,2) g from (values (1),(1),(2)) t(a);
+select distinct on (a) a, generate_series(1,2) g from (values (1),(1),(2)) t(a) order by a, g;
+select distinct on (b) generate_series(1,2) g from (values (1,5),(1,4),(2,3)) t(a,b) order by b, g desc fetch first 2 rows with ties;
+select distinct on (g) generate_series(1,2) g from (values (1,5),(1,4),(2,3)) t(a,b) order by g, a desc, b;
+select distinct on (a+b) generate_series(1,2) g from (values (1,5),(2,4),(2,3)) t(a,b) order by a+b;

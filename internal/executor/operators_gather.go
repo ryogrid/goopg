@@ -78,6 +78,11 @@ type gatherOp struct {
 	// one worker. Injected so tests can drive the operator without a planner.
 	buildChild func(scope *instrumenter) (Operator, error)
 
+	// bound, when hasBound is set, is how many rows the reader takes at most:
+	// no participant has to return more (setTupleBound).
+	bound    int64
+	hasBound bool
+
 	// borrowLeader is set when Gather sits under a borrowing chain
 	// (markScanBorrowChain): the leader's own rows pass straight up, so its
 	// tree may borrow only then. Worker trees always may (markWorkerBorrow).
@@ -171,7 +176,11 @@ func (o *gatherOp) setInstrumentScope(s *instrumenter) { o.scope = s }
 // handoff, no mutex (M-NIGHTLY-instrumentscope-race-fix).
 func (o *gatherOp) buildChildForSlot(slot int, wctx *Context) (Operator, error) {
 	if o.scope == nil {
-		return o.buildChild(nil)
+		op, err := o.buildChild(nil)
+		if err == nil && o.hasBound {
+			setTupleBound(op, o.bound)
+		}
+		return op, err
 	}
 	fresh := &instrumenter{timing: o.scope.timing, table: make(nodeStatsTable)}
 	op, err := o.buildChild(fresh)
@@ -186,6 +195,9 @@ func (o *gatherOp) buildChildForSlot(slot int, wctx *Context) (Operator, error) 
 	}
 	if slot >= 0 && slot < len(o.workerTables) {
 		o.workerTables[slot] = fresh.table
+	}
+	if o.hasBound {
+		setTupleBound(op, o.bound)
 	}
 	return op, nil
 }

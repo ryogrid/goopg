@@ -174,6 +174,10 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	st := planStateOf(cat)
 	defer func(saved PlannerSettings) { st.settings = saved }(st.settings)
 	st.settings = plannerSet
+	if _, isExplain := stmt.(*parser.ExplainStmt); !isExplain {
+		st.depth++
+		defer func() { st.depth-- }()
+	}
 	// C-19g's remainder: the STATEMENT-shape half of `statementIsParallelSafe`
 	// (parallel.go). A bare SELECT is the one shape the post-pass has ever
 	// parallelised; every other top-level statement — DML, DDL, utility — is
@@ -320,6 +324,9 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// for RowDescription (M0149-0001h1a40).
 	if sel, ok := stmt.(*parser.SelectStmt); ok {
 		stampTargetOrigins(sel, node, cat)
+	}
+	if st.depth == 1 {
+		node = placeTargets(node, cat, plannerSet.FirstRows)
 	}
 	return node, int(scope.next - 1), nil
 }
@@ -493,6 +500,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		explainInner := s.Inner
 		if dc, ok := explainInner.(*parser.DeclareCursorStmt); ok {
 			explainInner = dc.Query
+			plannerSet.FirstRows = true
 		}
 		// take2 P2-02: EXPLAIN must plan its inner statement under the SAME
 		// settings as the statement itself, or `SET random_page_cost = …;
@@ -1886,6 +1894,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// M0146-0012: same one-scope bound for the scalar-sublink-body mark.
 	scalarSublinkBody := plannerSet.scalarSublinkBody
 	plannerSet.scalarSublinkBody = false
+	written := len(s.OrderBy)
+	s = orderByDistinctOn(s)
 
 	// M0145-0005 slice 4 (m0145-0005 design doc §"Slice 4"): the
 	// one-relation scope is a searched problem like any other —
@@ -2553,15 +2563,18 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
-	// SELECT-list SRF expansion (generate_series in SELECT target list). M0097-0045.
-	// Sort placement depends on whether ORDER BY references:
-	//   (a) PS output columns (SELECT list aliases / column names) → sort AFTER PS
-	//   (b) base-table columns not in SELECT list (e.g. tenthous)  → sort BEFORE PS
-	// Decision: try to resolve each ORDER BY key against the PS output schema first.
-	// If ALL keys resolve in PS output → sort after PS.
-	// If ANY key only resolves in child schema → sort before PS (pre-sort).
-	itemCtx := ctx
 	var win *windowSurface
+	if needsWindowStage(s) {
+		var err error
+		node, ctx, win, err = buildWindowStage(s, node, ctx, agg, upper, plannerSet, orderTupleFraction, ps)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// items is s with each ORDER BY and DISTINCT ON item replaced by what it
+	// names in the select list.
+	itemCtx := ctx // ctx changes with the ProjectSet
 	names := selectListNames{s.Targets, func(ts []parser.ResTarget) ([]Expr, Schema, error) {
 		switch {
 		case win != nil:
@@ -2571,6 +2584,18 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		return resolveTargets(ts, itemCtx)
 	}}
+	items, err := names.namedItems(s, written, ps)
+	if err != nil {
+		return nil, err
+	}
+
+	// SELECT-list SRF expansion (generate_series in SELECT target list). M0097-0045.
+	// Sort placement depends on whether ORDER BY references:
+	//   (a) PS output columns (SELECT list aliases / column names) → sort AFTER PS
+	//   (b) base-table columns not in SELECT list (e.g. tenthous)  → sort BEFORE PS
+	// Decision: try to resolve each ORDER BY key against the PS output schema first.
+	// If ALL keys resolve in PS output → sort after PS.
+	// If ANY key only resolves in child schema → sort before PS (pre-sort).
 	var selectSrfPending *ProjectSet // set when SRF is detected; applied after sort
 	var selectSrfPreSort bool        // true → sort BEFORE PS
 	// Also run SRF detection when agg != nil: an aggregate result row can be
@@ -2582,26 +2607,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		if srfPS != nil {
 			selectSrfPending = srfPS
-			// make_sort_input_target (planner.c): the set-returning functions
-			// run after the sort unless an item is one of their columns.
-			selectSrfPreSort = len(s.OrderBy) > 0 && !s.WithTies && (!s.Distinct || len(s.DistinctOn) > 0)
-			for _, item := range sortItems(s) {
-				at, err := names.targetIndex(item, "ORDER BY")
-				if err != nil {
-					return nil, err
-				}
-				if at >= 0 && srfPS.OtherExprs[at] == nil {
-					selectSrfPreSort = false
-				}
-			}
-		}
-	}
-
-	if needsWindowStage(s) {
-		var err error
-		node, ctx, win, err = buildWindowStage(s, node, ctx, agg, upper, plannerSet, orderTupleFraction, ps)
-		if err != nil {
-			return nil, err
+			// PostgreSQL sorts before the expansion unless a set-returning
+			// function is a key itself (make_sort_input_target).
+			selectSrfPreSort = written > 0 && !s.Distinct && !sortsBySet(items, srfPS, ctx, agg, cat)
 		}
 	}
 
@@ -2610,83 +2618,52 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	//   - Post-sort (default SRF): resolve against PS output schema.
 	// Build pre-sort keys now; post-sort keys are built after PS is wired in.
 	var keys []SortKey
+	// keyExprs has the expression of each key, keySort the node that sorts by
+	// them (stampSortTargets).
+	var keyExprs []parser.Expr
+	var keySort Node
+	// keysWritten counts the keys of the ORDER BY clause itself.
+	keysWritten := 0
+	if len(s.DistinctOn) > 0 {
+		if err := checkDistinctOn(items, s.DistinctOn, written, ctx, agg, win); err != nil {
+			return nil, err
+		}
+	}
+	unsorted, targetCtx := node, ctx
 	// B-01c Slice 1: the ORDER BY Sort node built below (normal/pre-sort arm
 	// and SRF post-sort arm), for the finalized above-aware re-stamp just
 	// before return. Construction-time stamping is keys-only (above unknown
 	// until the Limit/Project upper tree exists); the re-stamp overwrites it
 	// with keys ∪ above. Both stamps are assert-only — no plan mutation.
 	var orderSort *Sort
-	var distinctOn *distinctOnClause
-	if len(s.DistinctOn) > 0 {
-		distinctOn = &distinctOnClause{stmt: s}
-	}
-	if (len(s.OrderBy) > 0 || distinctOn != nil) && (selectSrfPending == nil || selectSrfPreSort) {
+	if len(s.OrderBy) > 0 && (selectSrfPending == nil || selectSrfPreSort) {
 		// Normal path OR SRF pre-sort path.
-		sortCtx := ctx
-		keys = make([]SortKey, 0, len(s.OrderBy))
-		resolveItem := func(written parser.Expr, clause string) (parser.Expr, Expr, error) {
-			// The substitution comes BEFORE the column resolver, so the
-			// post-aggregate path sees the same parser.Expr that built
-			// the aggregate stage's target (TPC-H Q3, Q5, Q9, Q10, Q21).
-			var expr parser.Expr
-			var e Expr
-			var err error
-			if ps != nil {
-				e, err = findOutputColumn(written, clause, ps.schema)
-			} else {
-				expr, e, err = names.find(written, clause)
-			}
-			if err != nil {
-				return written, nil, err
-			}
-			if expr == nil {
-				expr = written
-			}
-			if e == nil {
-				if win != nil {
-					e, err = resolveExprAfterWindow(expr, win)
-				} else if agg == nil {
-					e, err = resolveExpr(expr, sortCtx)
-				} else {
-					e, err = resolveExprAfterAggregate(expr, agg)
-				}
-				if err != nil {
-					return expr, nil, err
-				}
-			}
-			return expr, e, nil
-		}
-		for _, sb := range s.OrderBy {
-			expr, e, err := resolveItem(sb.Expr, "ORDER BY")
-			if err != nil {
-				return nil, err
-			}
-			if distinctOn != nil {
-				distinctOn.order = append(distinctOn.order, distinctOnItem{expr, e})
-			}
+		keys = make([]SortKey, 0, len(items.OrderBy))
+		for i, sb := range items.OrderBy {
+			// The names are resolved BEFORE the column resolver, so the
+			// post-aggregate path sees the same parser.Expr that built the
+			// aggregate stage's target (TPC-H Q3, Q5, Q9, Q10, Q21).
+			expr := sb.Expr
 			// M0146-0005ak: an item a WHERE constant pins sorts nothing
 			// (PG's redundant sort pathkey, groupkeyconst.go).
 			if orderItemPinnedByWhere(expr, s) {
 				continue
 			}
-			if err := checkSortUsing(sortCtx.cat, sb, e); err != nil {
-				return nil, err
-			}
-			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
-		}
-		if distinctOn != nil {
-			for _, d := range s.DistinctOn {
-				expr, e, err := resolveItem(d, "DISTINCT ON")
-				if err != nil {
-					return nil, err
-				}
-				distinctOn.keys = append(distinctOn.keys, distinctOnItem{expr, e})
-			}
-			rest, err := distinctOn.match()
+			e, err := resolveKey(expr, ctx, agg, win)
 			if err != nil {
 				return nil, err
 			}
-			keys = append(keys, rest...)
+			if err := checkSortUsing(ctx.cat, sb, e); err != nil {
+				return nil, err
+			}
+			if i >= written && hasSortKey(keys, e) {
+				continue
+			}
+			keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
+			keyExprs = append(keyExprs, expr)
+			if i < written {
+				keysWritten++
+			}
 		}
 		// M0141-S2a-fix1-sweep-a: derive the ORDERED rel's narrow cost-input
 		// keep-set (sort keys ∪ the statement's own final SELECT-list
@@ -2725,7 +2702,14 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if loopElected {
 			node = loopBuilt
 		} else {
-			node = createOrderedPaths(upper, node, keys, s.Pos(), plannerSet.costParams(), orderTupleFraction, orderLimitTuples, orderedNarrowKeep)
+			limitTuples := orderLimitTuples
+			if selectSrfPending != nil {
+				limitTuples = -1 // have_postponed_srfs: a row may expand to none
+			}
+			node = createOrderedPaths(upper, node, keys, s.Pos(), plannerSet.costParams(), orderTupleFraction, limitTuples, orderedNarrowKeep)
+		}
+		if node != unsorted {
+			keySort = node
 		}
 		if srt, ok := node.(*Sort); ok {
 			// B-01c Slice 1: keys-only construction stamp (above not yet
@@ -2737,12 +2721,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	// Wire the ProjectSet into the plan (after pre-sort if applicable).
 	// Then build post-sort keys on the PS output if needed.
+	distinctDone := false
 	if selectSrfPending != nil {
-		if selectSrfPreSort && distinctOn != nil {
-			node, distinctOn = distinctOn.below(node), nil
-		}
-		if len(selectSrfPending.Wrappers) > 0 {
-			node = firstColumns(node, selectSrfPending.ChildWidth)
+		if d := distinctOnBelowSet(items, node, ctx, agg); d != nil && selectSrfPreSort {
+			node, distinctDone = d, true
 		}
 		selectSrfPending.Child = node
 		node = selectSrfPending
@@ -2752,53 +2734,34 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		ctx.upper = upper
 		// A-01(ii) cut 2: rebuilt contexts keep the statement scope.
 		ctx.rtScope = scope
-		if (len(s.OrderBy) > 0 || distinctOn != nil) && !selectSrfPreSort {
-			// An item is a column of the ProjectSet: the one of the target it
-			// is equal to, or a resjunk column.
-			resolveItem := func(written parser.Expr, clause string) (Expr, error) {
-				at, err := names.targetIndex(written, clause)
-				if err != nil {
-					return nil, err
-				}
-				if at < 0 {
-					e, err := names.resolved(written, nil)
+		// Post-sort: an item is a column of the ProjectSet, the one of the
+		// target it is equal to or one added for it.
+		if len(s.OrderBy) > 0 && !selectSrfPreSort {
+			psSchema := selectSrfPending.schema
+			keys = make([]SortKey, 0, len(s.OrderBy))
+			unsorted = node
+			for i, sb := range items.OrderBy {
+				var e Expr
+				if j := names.indexOf(sb.Expr); j >= 0 && j < len(psSchema) {
+					e = &ColumnRef{pos: sb.Expr.Pos(), Index: j, Name: psSchema[j].Name, Type: psSchema[j].Type}
+				} else {
+					in, err := resolveKey(sb.Expr, targetCtx, agg, nil)
 					if err != nil {
 						return nil, err
 					}
-					at = len(ps.schema)
-					ps.schema = append(ps.schema, SchemaColumn{Name: "?column?", Type: exprType(e), Resjunk: true})
-					ps.OtherExprs = append(ps.OtherExprs, e)
-				}
-				sc := ps.schema[at]
-				return &ColumnRef{pos: written.Pos(), Index: at, Name: sc.Name, Type: sc.Type}, nil
-			}
-			keys = make([]SortKey, 0, len(s.OrderBy))
-			for _, sb := range s.OrderBy {
-				e, err := resolveItem(sb.Expr, "ORDER BY")
-				if err != nil {
-					return nil, err
+					e = selectSrfPending.columnFor(sb.Expr, in, s.Targets)
 				}
 				if err := checkSortUsing(ctx.cat, sb, e); err != nil {
 					return nil, err
 				}
-				if distinctOn != nil {
-					distinctOn.order = append(distinctOn.order, distinctOnItem{sb.Expr, e})
+				if i >= written && hasSortKey(keys, e) {
+					continue
 				}
 				keys = append(keys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
-			}
-			if distinctOn != nil {
-				for _, d := range s.DistinctOn {
-					e, err := resolveItem(d, "DISTINCT ON")
-					if err != nil {
-						return nil, err
-					}
-					distinctOn.keys = append(distinctOn.keys, distinctOnItem{d, e})
+				keyExprs = append(keyExprs, sb.Expr)
+				if i < written {
+					keysWritten++
 				}
-				rest, err := distinctOn.match()
-				if err != nil {
-					return nil, err
-				}
-				keys = append(keys, rest...)
 			}
 			// C-12: the SRF post-sort arm goes through the same ORDERED
 			// rel producer as the normal arm. PG hands this arm no LIMIT
@@ -2811,6 +2774,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// sits between them to narrow away — so this arm passes no
 			// keep (full-width, unchanged by the sweep).
 			node = createOrderedPaths(upper, node, keys, s.Pos(), plannerSet.costParams(), orderTupleFraction, -1, nil)
+			if node != unsorted {
+				keySort = node
+			}
 			if srt, ok := node.(*Sort); ok {
 				// B-01c Slice 1: SRF post-sort arm — same keys-only stamp as the normal arm.
 				orderSort = srt
@@ -2819,9 +2785,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 	var deferredLim, deferredOff Expr
+	deduplicates := (s.Distinct || len(s.DistinctOn) > 0) && !distinctDone
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
 		// WITH TIES without ORDER BY is an error (matches PostgreSQL).
-		if s.WithTies && len(s.OrderBy) == 0 {
+		if s.WithTies && written == 0 {
 			return nil, &PlanError{Pos: s.Pos(), Code: "42P20",
 				Message: "WITH TIES cannot be specified without ORDER BY clause"}
 		}
@@ -2850,22 +2817,17 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// Collect ORDER BY key expressions for WITH TIES comparison.
 		var tiesKeys []Expr
 		if s.WithTies {
-			for _, k := range keys {
-				tiesKeys = append(tiesKeys, k.Expr)
+			for i, k := range keys[:keysWritten] {
+				e := k.Expr
+				if selectSrfPreSort {
+					e = selectSrfPending.columnFor(keyExprs[i], e, s.Targets)
+				}
+				tiesKeys = append(tiesKeys, e)
 			}
 		}
-		if distinctOn != nil {
-			// LIMIT counts the rows DISTINCT ON leaves.
-			deferredLim, deferredOff = lim, off
-		} else if s.Distinct && !s.WithTies && selectSrfPending == nil && ps == nil && limitBoundMovable(lim) && limitBoundMovable(off) {
-			// R83: LIMIT applies above DISTINCT (PG) — a Limit below
-			// Unique truncates pre-distinct rows (wrong whenever
-			// duplicates exceed the limit). Defer the wrap past the
-			// DISTINCT stage below (applied after the M0097-0046 outer
-			// Sort, so LIMIT sits at the root as in PG). Anything
-			// scope-sensitive (WITH TIES keys, DISTINCT ON, SRF
-			// expansion, non-constant bounds) keeps today's order:
-			// the decline is fail-closed.
+		if deduplicates {
+			// R83: LIMIT counts the rows that DISTINCT returns; it is put
+			// above that stage below.
 			deferredLim, deferredOff = lim, off
 		} else if limitNeeded(lim, off) {
 			node = &Limit{pos: s.Pos(), Child: node, Limit: lim, Offset: off,
@@ -2887,11 +2849,13 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// The IndirectionStar in s.Targets is consumed by the ProjectSet;
 		// the wrapping Project becomes a no-op identity that surfaces the
 		// expanded columns.
-		for i, sc := range ps.schema {
-			if !sc.Resjunk {
-				schema = append(schema, sc)
-				targets = append(targets, &ColumnRef{pos: ps.pos, Index: i, Name: sc.Name, Type: sc.Type})
-			}
+		schema = ps.Output()
+		if selectSrfPending != nil {
+			schema = schema[:len(s.Targets)] // columnFor may have added others
+		}
+		targets = make([]Expr, len(schema))
+		for i, sc := range schema {
+			targets[i] = &ColumnRef{pos: ps.pos, Index: i, Name: sc.Name, Type: sc.Type}
 		}
 	} else if win != nil {
 		targets, schema, err = resolveTargetsAfterWindow(s.Targets, win)
@@ -2956,23 +2920,66 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 	}
 
+	entries := targets
+	if selectSrfPending != nil {
+		entries = selectSrfPending.OtherExprs
+	}
+	stampSortTargets(keySort, keys, func(i int) int {
+		if cr, ok := keys[i].Expr.(*ColumnRef); ok && selectSrfPending != nil && !selectSrfPreSort {
+			return cr.Index
+		}
+		return outputNumber(keyExprs[i], keys[i].Expr, s.Targets, entries)
+	})
+	// DISTINCT ON and the WITH TIES above it read columns of the select list. An
+	// expression that is not in the list is added for them.
+	visible := schema
 	var distinctCols []int
 	var distinctTies []Expr
-	if distinctOn != nil {
-		targets, schema = slices.Clip(targets), slices.Clip(schema)
-		for _, k := range distinctOn.keys {
-			distinctCols = append(distinctCols, distinctOn.column(k, s.Targets, &targets, &schema))
+	if len(s.DistinctOn) > 0 && !distinctDone {
+		column := func(written parser.Expr, e Expr) int {
+			list := entries
+			if selectSrfPending != nil {
+				if j := names.indexOf(written); j >= 0 {
+					return j
+				}
+				// The ProjectSet has it, or gets it as a column of its own.
+				e, list = selectSrfPending.columnFor(written, e, s.Targets), targets
+			}
+			if j := outputNumber(written, e, s.Targets, list); j >= 0 {
+				return j
+			}
+			targets = append(targets[:len(targets):len(targets)], e)
+			schema = append(schema[:len(schema):len(schema)], SchemaColumn{Name: "?column?", Type: exprType(e), Resjunk: true})
+			return len(targets) - 1
+		}
+		for _, d := range items.DistinctOn {
+			e, err := resolveKey(d, targetCtx, agg, win)
+			if err != nil {
+				return nil, err
+			}
+			distinctCols = append(distinctCols, column(d, e))
 		}
 		if s.WithTies {
-			for _, o := range distinctOn.order {
-				i := distinctOn.column(o, s.Targets, &targets, &schema)
-				distinctTies = append(distinctTies, &ColumnRef{pos: s.Pos(), Index: i, Name: schema[i].Name, Type: schema[i].Type})
+			for i, k := range keys[:keysWritten] {
+				e, err := resolveKey(keyExprs[i], targetCtx, agg, win)
+				if err != nil {
+					return nil, err
+				}
+				j := column(keyExprs[i], e)
+				distinctTies = append(distinctTies, &ColumnRef{pos: k.Expr.Pos(), Index: j, Name: schema[j].Name, Type: exprType(k.Expr)})
 			}
 		}
 	}
+
 	proj := &Project{pos: s.Pos(), Child: node, Targets: targets, schema: schema}
 	if proj, err = pushForeignUpper(proj, s, keys, cat); err != nil {
 		return nil, err
+	}
+	if change == nil {
+		proj.place = &evalPlace{limited: s.Limit != nil || orderTupleFraction > 0, refs: distinctCols, all: s.Distinct}
+		if selectSrfPending != nil {
+			selectSrfPending.place = proj.place
+		}
 	}
 
 	// Promote to IndexOnlyScan (M0046-0004) only when there are no locking
@@ -3083,13 +3090,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		return nil, foldErr
 	}
-	if distinctOn != nil {
+	// DISTINCT ON (expr [, ...]): implement ordered deduplication. The Sort is
+	// by these keys first (orderByDistinctOn). M0097-0005.
+	if distinctCols != nil {
 		out = &DistinctOn{pos: s.Pos(), Child: out, KeyCols: distinctCols, schema: out.Output()}
-		if limitNeeded(deferredLim, deferredOff) {
-			out = &Limit{pos: s.Pos(), Child: out, Limit: deferredLim, Offset: deferredOff, WithTies: s.WithTies, TiesKeys: distinctTies}
-			deferredLim, deferredOff = nil, nil
-		}
-		out = stripResjunk(out)
 	}
 	// SELECT DISTINCT: the DISTINCT upper rel's path now (C-16) — hashed
 	// vs unique-over-sorted candidates priced against each other
@@ -3120,52 +3124,24 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// A-01(ii) cut 2: rebuilt contexts keep the statement scope.
 			outerCtx.rtScope = scope
 			outerKeys = make([]SortKey, 0, len(s.OrderBy))
-			for _, sb := range s.OrderBy {
+			for _, sb := range items.OrderBy {
 				var e Expr
-				// `ORDER BY <n>` is a 1-based reference into the DISTINCT
-				// output.  Resolve it positionally BEFORE substitution so a
-				// star target list (`SELECT DISTINCT * … ORDER BY 2 DESC`),
-				// which resolveOrderBySubstitution deliberately leaves alone,
-				// still finds its column.  Mirrors the same IntegerConst arm
-				// on the normal ORDER BY path above.
-				if ic, ok := sb.Expr.(*parser.IntegerConst); ok {
-					if idx := int(ic.Value) - 1; idx >= 0 && idx < len(distinctOut) {
-						sc := distinctOut[idx]
-						e = &ColumnRef{pos: ic.Pos(), Index: idx, Name: sc.Name, Type: sc.Type}
-					}
+				idx := outputNumber(sb.Expr, nil, s.Targets, targets)
+				if own, err := resolveKey(sb.Expr, targetCtx, agg, win); idx < 0 && err == nil {
+					idx = outputNumber(sb.Expr, own, s.Targets, entries)
 				}
-				expr := resolveOrderBySubstitution(sb.Expr, s.Targets)
-				if e == nil {
-					if re, err := resolveExpr(expr, outerCtx); err == nil {
-						e = re
-					}
-				}
-				if e == nil {
-					// resolveOrderBySubstitution rewrites a bare ORDER BY name
-					// into the matching target's OWN expression, which is often
-					// table-qualified (`SELECT DISTINCT p.age … ORDER BY age`)
-					// or computed (`… p.age+1 … ORDER BY 1`).  outerCtx carries
-					// no range bindings and SchemaColumn has no table name, so
-					// neither form resolves against the Distinct output schema —
-					// which silently dropped the outer Sort and let distinctOp's
-					// internal ascending sort become the answer, losing DESC /
-					// `USING >` entirely.  PostgreSQL requires every SELECT
-					// DISTINCT sort key to appear in the select list
-					// (transformDistinctClause, parse_clause.c — otherwise
-					// 42P10), so resolve against the pre-projection context that
-					// built the targets and map the result back to its
-					// select-list position.  M0097-0046 / root-0036.
-					if idx := distinctSortKeyOutputIndex(expr, proj, ctx, agg, win); idx >= 0 && idx < len(distinctOut) {
-						sc := distinctOut[idx]
-						e = &ColumnRef{pos: sb.Expr.Pos(), Index: idx, Name: sc.Name, Type: sc.Type}
-					}
+				if idx >= 0 && idx < len(distinctOut) {
+					sc := distinctOut[idx]
+					e = &ColumnRef{pos: sb.Expr.Pos(), Index: idx, Name: sc.Name, Type: sc.Type}
+				} else if own, err := resolveExpr(sb.Expr, outerCtx); err == nil {
+					e = own
 				}
 				if e == nil {
 					// Key not resolvable in Distinct output — skip outer sort.
 					outerKeys = nil
 					break
 				}
-				if err := checkSortUsing(outerCtx.cat, sb, e); err != nil {
+				if err := checkSortUsing(cat, sb, e); err != nil {
 					return nil, err
 				}
 				outerKeys = append(outerKeys, SortKey{Expr: e, Desc: sb.Desc, NullsFirst: sortByNullsFirst(sb)})
@@ -3186,6 +3162,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				child = spliced
 			}
 			clauseKeys = distinctClauseKeys(outerKeys, child.Output())
+		}
+		for _, k := range outerKeys {
+			distinctTies = append(distinctTies, k.Expr)
 		}
 		spec := &Distinct{pos: s.Pos(), Child: child, schema: child.Output(), SortKeys: clauseKeys}
 		// The registry is this scope's function-local `upper` (C-11), as
@@ -3209,7 +3188,11 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	}
 	// R83: deferred LIMIT above DISTINCT (see the LIMIT stage above).
 	if limitNeeded(deferredLim, deferredOff) {
-		out = &Limit{pos: s.Pos(), Child: out, Limit: deferredLim, Offset: deferredOff}
+		out = &Limit{pos: s.Pos(), Child: out, Limit: deferredLim, Offset: deferredOff,
+			WithTies: s.WithTies, TiesKeys: distinctTies}
+	}
+	if len(visible) < len(schema) {
+		out = &Project{pos: s.Pos(), Child: out, Targets: columnRefsOf(visible), schema: visible}
 	}
 	// B-01c Slice 1: finalized above-aware re-stamp of the ORDER BY Sort
 	// (keys-only at construction, keys ∪ above now). Overwrite-only,
@@ -18832,7 +18815,7 @@ func exprType(e Expr) catalog.Type {
 				}
 			}
 			return catalog.Type{Name: "numeric"}
-		case "power", "exp", "ln", "log", "sqrt":
+		case "power", "exp", "ln", "log", "sqrt", "pi":
 			return catalog.Type{Name: "float8"}
 		case "radius", "diameter":
 			// radius(circle)/diameter(circle) → float8 (circle_radius /
@@ -20802,7 +20785,7 @@ func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Colu
 	if !ok || d == nil {
 		return 0, 0
 	}
-	if isArray {
+	if isArray && !(c.Type.IsArray && !im.IsArrayOfDomain(c.Type, d, tbl.DBOid)) {
 		return d.ArrayOID, d.OID
 	}
 	return d.OID, 0
@@ -21927,47 +21910,6 @@ func spliceOrderSortBelowDistinct(in Node, orderSort *Sort) (Node, bool) {
 			return in, false
 		}
 	}
-}
-
-// distinctSortKeyOutputIndex maps a SELECT DISTINCT sort key onto the
-// select-list position it occupies, or returns -1 when it occupies none.
-//
-// The Distinct node's output schema is the projection's, and a plan node's
-// SchemaColumn records only a name and a type — no originating table.  A sort
-// key that survived resolveOrderBySubstitution as a *qualified* or *computed*
-// expression therefore cannot be resolved against that schema directly.  It can
-// be resolved against the context the target list itself was resolved against
-// (pre-projection, aggregate surface, or window surface — whichever built the
-// targets), and the resulting planner Expr is then matched structurally against
-// proj.Targets, which are indexed in output-schema order.
-//
-// PostgreSQL guarantees such a match exists: transformDistinctClause
-// (postgres/src/backend/parser/parse_clause.c) rejects any SELECT DISTINCT
-// whose ORDER BY key is absent from the select list with 42P10, so a -1 here
-// means the expression did not resolve at all rather than "legal but unmatched".
-func distinctSortKeyOutputIndex(expr parser.Expr, proj *Project, ctx *resolveContext, agg *aggregateSurface, win *windowSurface) int {
-	if proj == nil {
-		return -1
-	}
-	var re Expr
-	var err error
-	switch {
-	case win != nil:
-		re, err = resolveExprAfterWindow(expr, win)
-	case agg != nil:
-		re, err = resolveExprAfterAggregate(expr, agg)
-	default:
-		re, err = resolveExpr(expr, ctx)
-	}
-	if err != nil || re == nil {
-		return -1
-	}
-	for i, t := range proj.Targets {
-		if exprEqual(t, re) {
-			return i
-		}
-	}
-	return -1
 }
 
 // suggestColumnHint returns a HINT string when there is a column in cols that

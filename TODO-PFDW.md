@@ -170,7 +170,10 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-7 Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10)
 - [ ] P14-10 OLD/NEW without a row; `RETURNING WITH` (§11)
 - [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
-- [ ] P15-18 Generated columns: one evaluator (INSERT and UPDATE store NULL or wrong values for functions and casts that `operators_generated.go` does not know); INSERT into a domain over an array stores NULL
+- [x] P14-24a Replay writes a page image, and initialises a page, without reading the old page: a page torn by a crash kept the server from starting
+- [ ] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
+- [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
+- [ ] P15-19 Found with it. Wrong results: `array_agg(DISTINCT x)` sorts by text, `lower`/`upper` of a range as text, precision of numeric `power`/`ln`/`exp`, `-0`, enums in `IN` and `CASE` of PL/pgSQL, elements of arrays over nested domains. Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, jsonb `?` and `-`, ...); non-immutable casts accepted in generated columns
 - [ ] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
 - [ ] P14-22 Data directories made by PostgreSQL: tables with dropped columns (`attisdropped`; refused with 0A000 now), INCLUDE indexes written without their columns, indexes that goopg cannot load and does not maintain but PostgreSQL trusts
 - [ ] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions

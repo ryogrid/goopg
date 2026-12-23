@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"fmt"
-	"reflect"
 	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -52,7 +51,7 @@ func (l selectListNames) find(e parser.Expr, clause string) (parser.Expr, Expr, 
 				syntax, found = t, c
 				return true, nil
 			}
-			if t != nil && syntax != nil && sameSyntax(reflect.ValueOf(t), reflect.ValueOf(syntax)) {
+			if t != nil && syntax != nil && parserExprsSame(t, syntax) {
 				return true, nil
 			}
 			a, err := l.resolved(syntax, found)
@@ -99,38 +98,70 @@ func (l selectListNames) find(e parser.Expr, clause string) (parser.Expr, Expr, 
 	return nil, nil, nil
 }
 
-// targetIndex returns the target that e is, by name, position or as an equal
-// expression, or -1. The select list has no `*`.
-func (l selectListNames) targetIndex(e parser.Expr, clause string) (int, error) {
-	x, _, err := l.find(e, clause)
-	if err != nil {
-		return -1, err
-	}
-	if x == nil {
-		x = e
-	}
-	for i, t := range l.targets {
-		if sameSyntax(reflect.ValueOf(t.Expr), reflect.ValueOf(x)) {
-			return i, nil
-		}
+// indexOf returns the target that an item of namedItems is equal to, or -1. The
+// select list has no `*`.
+func (l selectListNames) indexOf(x parser.Expr) int {
+	if i := targetNumber(x, l.targets); i >= 0 {
+		return i
 	}
 	if own, err := l.resolved(x, nil); err == nil {
 		for i, t := range l.targets {
 			if c, err := l.resolved(t.Expr, nil); err == nil && exprEqual(c, own) {
-				return i, nil
+				return i
 			}
 		}
 	}
-	return -1, nil
+	return -1
 }
 
-// sortItems are the ORDER BY and DISTINCT ON items of s.
-func sortItems(s *parser.SelectStmt) []parser.Expr {
-	items := slices.Clone(s.DistinctOn)
-	for _, sb := range s.OrderBy {
-		items = append(items, sb.Expr)
+// starColumn is an ORDER BY or DISTINCT ON item that names a column of a `*`.
+type starColumn struct {
+	parser.Expr // as written
+	value       Expr
+}
+
+// namedItems returns s with what each ORDER BY and DISTINCT ON item stands for in
+// place of its position or name. ps is the ProjectSet that made the select list
+// already, if any. Only the first written ORDER BY items are of the clause.
+func (l selectListNames) namedItems(s *parser.SelectStmt, written int, ps *ProjectSet) (*parser.SelectStmt, error) {
+	named := func(e parser.Expr, clause string) (parser.Expr, error) {
+		var syntax parser.Expr
+		var value Expr
+		var err error
+		if ps != nil {
+			value, err = findOutputColumn(e, clause, ps.schema)
+		} else {
+			syntax, value, err = l.find(e, clause)
+		}
+		switch {
+		case err != nil:
+			return nil, err
+		case syntax != nil:
+			return syntax, nil
+		case value == nil:
+			return e, nil
+		}
+		if _, name := e.(*parser.ColumnRef); name && ps == nil {
+			if own, err := l.resolved(e, nil); err == nil && exprEqual(own, value) {
+				return e, nil
+			}
+		}
+		return &starColumn{e, value}, nil
 	}
-	return items
+	c := *s
+	c.OrderBy, c.DistinctOn = slices.Clone(s.OrderBy), slices.Clone(s.DistinctOn)
+	var err error
+	order := func(from, to int, clause string) {
+		for i := from; i < to && err == nil; i++ {
+			c.OrderBy[i].Expr, err = named(s.OrderBy[i].Expr, clause)
+		}
+	}
+	order(0, written, "ORDER BY")
+	for i := 0; i < len(s.DistinctOn) && err == nil; i++ {
+		c.DistinctOn[i], err = named(s.DistinctOn[i], "DISTINCT ON")
+	}
+	order(written, len(s.OrderBy), "DISTINCT ON")
+	return &c, err
 }
 
 func (l selectListNames) resolved(syntax parser.Expr, e Expr) (Expr, error) {
@@ -183,8 +214,6 @@ func isStarTarget(t parser.ResTarget) bool {
 	_, ok := t.Expr.(*parser.StarExpr)
 	return ok
 }
-
-func hasStarTarget(ts []parser.ResTarget) bool { return slices.ContainsFunc(ts, isStarTarget) }
 
 func withPos(e Expr, pos int) Expr {
 	if c, ok := e.(*ColumnRef); ok {

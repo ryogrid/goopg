@@ -4513,6 +4513,13 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	// suspended between FETCHes.
 	ps := ctxPlannerSettings(ectx)
 	ps.MaxParallelWorkersPerGather = 0
+	ps.FirstRows = true
+	if ectx.GetSetting != nil {
+		if v, ok := ectx.GetSetting("cursor_tuple_fraction"); ok {
+			f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			ps.FirstRows = err != nil || f < 1 // standard_planner
+		}
+	}
 	planNow := func() (optimizer.Node, error) {
 		return optimizer.PlanWithSettings(selectStmt, ctxPlanCatalog(ectx, s.cfg.Catalog), ps)
 	}

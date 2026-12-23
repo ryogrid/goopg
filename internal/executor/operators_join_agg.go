@@ -6344,6 +6344,8 @@ func datumKey(d Datum) string {
 		return canonicalNumericKey(d.NumericMantissaValue(), int(d.Scale))
 	case KindString:
 		return "s:" + d.StringValue()
+	case KindEnum: // as the label, which a row that no scan read has
+		return "s:" + string(d.Buf)
 	case KindBytes:
 		return "x:" + string(d.BytesValue())
 	case KindTime:

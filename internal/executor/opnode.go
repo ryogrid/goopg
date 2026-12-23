@@ -330,6 +330,8 @@ type projectState struct {
 	// *optimizer.CTIDExpr (`SELECT ctid ... ORDER BY ...`). Same contract
 	// as filterState.needsCTID. EX3-05 Cut A.
 	needsCTID bool
+	// copyComputed is projectOp.copyComputed.
+	copyComputed bool
 }
 
 // limitState is the per-node state for OpLimit.
@@ -343,11 +345,13 @@ type limitState struct {
 	tieKeyVals     Row     // key values of last emitted row (set at limit boundary)
 	limitCount     int64   // -1 means unlimited (resolved at Open time)
 	offsetCount    int64
-	boundErr       error // of LIMIT and OFFSET, for the first row
 	emitted        int64
 	skipped        int64
 	withTies       bool
 	inTiesPhase    bool
+	childPlan      optimizer.Node
+	childOpen      bool // the child was opened: not with LIMIT 0
+	boundErr       error
 	ctx            *Context
 }
 
@@ -689,30 +693,26 @@ func opOpen(tree *opTreeSlab, idx int32, ctx *Context) error {
 		s.skipped = 0
 		s.limitCount = -1
 		s.offsetCount = 0
-		s.boundErr = nil
 		s.inTiesPhase = false
 		s.tieKeyVals = nil
 		s.ctx = ctx
-		if err := opOpen(tree, n.childA, ctx); err != nil {
-			return err
+		s.limitCount, s.offsetCount, s.boundErr = evalLimitBounds(s.limitExprIdx, s.offsetExprIdx,
+			func(idx int32) (Datum, error) {
+				if idx == noExpr {
+					return NullDatum, nil
+				}
+				return evalFastExpr(tree.exprs, idx, nil, ctx)
+			})
+		if s.boundErr != nil {
+			s.childOpen = false
+			return nil
 		}
-		if s.offsetExprIdx != noExpr {
-			v, err := evalFastExpr(tree.exprs, s.offsetExprIdx, nil, ctx)
-			if err != nil {
-				return err
-			}
-			if s.offsetCount, s.boundErr = offsetBound(v); s.boundErr != nil {
-				return nil
-			}
+		s.childOpen = s.limitCount != 0
+		if !s.childOpen {
+			return openSkippedScans(ctx, s.childPlan) // LIMIT_EMPTY
 		}
-		if s.limitExprIdx != noExpr {
-			v, err := evalFastExpr(tree.exprs, s.limitExprIdx, nil, ctx)
-			if err != nil {
-				return err
-			}
-			s.limitCount, s.boundErr = limitBound(v)
-		}
-		return nil
+		setSlabTupleBound(tree, n.childA, tuplesNeeded(s.limitCount, s.offsetCount, s.withTies))
+		return opOpen(tree, n.childA, ctx)
 
 	case OpUpdate:
 		s := n.state.(*updateOpState)
@@ -771,6 +771,11 @@ func opClose(tree *opTreeSlab, idx int32) error {
 		return opClose(tree, n.childA)
 
 	case OpLimit:
+		s := n.state.(*limitState)
+		if !s.childOpen {
+			return nil
+		}
+		s.childOpen = false
 		return opClose(tree, n.childA)
 
 	case OpUpdate:
@@ -921,6 +926,9 @@ func projectOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 		if err != nil {
 			return err
 		}
+		if s.copyComputed && s.exprs[predIdx].Kind != ExprColumnRef {
+			v = ownComputedValue(v)
+		}
 		s.outCells[i] = v
 	}
 	dst.Cells = s.outCells
@@ -943,6 +951,9 @@ func limitOpNext(tree *opTreeSlab, n *OpNode, dst *Slot) error {
 	s := n.state.(*limitState)
 	if s.boundErr != nil {
 		return s.boundErr
+	}
+	if !s.childOpen {
+		return EOF
 	}
 	for s.skipped < s.offsetCount {
 		if err := opNext(tree, n.childA, dst); err != nil {

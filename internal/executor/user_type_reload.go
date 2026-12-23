@@ -103,8 +103,8 @@ func domainStorage(d *catalog.Domain) (oid uint32, attrs userTypeAttrs, typcateg
 
 // DomainColumnType is the storage type of a column declared over domain d, the
 // type resolveDomainColumnType gives it at CREATE TABLE: the base type below
-// any further domains, with its typmod.
-func DomainColumnType(im *catalog.InMemory, d *catalog.Domain) catalog.Type {
+// any further domains, with its typmod. isArray is for a column of d[].
+func DomainColumnType(im *catalog.InMemory, d *catalog.Domain, isArray bool) catalog.Type {
 	for range 64 {
 		base, ok := im.LookupDomainByOID(d.BaseOID)
 		if !ok || d.BaseOID == 0 {
@@ -115,5 +115,5 @@ func DomainColumnType(im *catalog.InMemory, d *catalog.Domain) catalog.Type {
 	t := d.Base
 	t.Name = strings.ToLower(t.Name)
 	t.Args = append([]int64(nil), t.Args...)
-	return t
+	return domainColumnType(catalog.Type{IsArray: isArray}, t.SplitArray())
 }

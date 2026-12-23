@@ -882,19 +882,22 @@ type limitOp struct {
 	offsetExpr  optimizer.Expr
 	limitCount  int64 // -1 for no limit
 	offsetCount int64
-	boundErr    error // of LIMIT and OFFSET, for Next
 	emitted     int64
 	skipped     int64
 	withTies    bool
 	tieKeyExprs []optimizer.Expr
 	tieKeyVals  Row // key values of last emitted row (set when emitted==limitCount)
 	inTiesPhase bool
+	childPlan   optimizer.Node
+	childOpen   bool // the child was opened: not with LIMIT 0
+	boundErr    error
 	ctx         *Context
 }
 
 func newLimitOp(plan *optimizer.Limit, child Operator) *limitOp {
 	return &limitOp{
 		child:       child,
+		childPlan:   plan.Child,
 		limitExpr:   plan.Limit,
 		offsetExpr:  plan.Offset,
 		limitCount:  -1,
@@ -916,68 +919,37 @@ func (o *limitOp) Open(ctx *Context) error {
 	o.tieKeyVals = nil
 	// The bounds themselves are per-execution too: a correlated LIMIT/OFFSET
 	// (`SELECT (SELECT ... LIMIT o.n) FROM o`) is re-evaluated on every Open,
-	// and a NULL result means "no limit" / "no offset". Without this reset the
-	// NULL arms below simply left the PREVIOUS outer row's bound in place, so
-	// the unlimited execution kept the earlier row count
+	// and a NULL result means "no limit" / "no offset"
 	// (review/260831-2 EO1-2).
-	o.limitCount = -1
-	o.offsetCount = 0
-	o.boundErr = nil
-	if err := o.child.Open(ctx); err != nil {
-		return err
+	o.limitCount, o.offsetCount, o.boundErr = evalLimitBounds(o.limitExpr, o.offsetExpr,
+		func(e optimizer.Expr) (Datum, error) { return evalLimitExpr(e, ctx) })
+	if o.boundErr != nil {
+		o.childOpen = false
+		return nil
 	}
-	if o.offsetExpr != nil {
-		v, err := evalExpr(o.offsetExpr, nil, ctx)
-		if err != nil {
-			return err
-		}
-		if o.offsetCount, o.boundErr = offsetBound(v); o.boundErr != nil {
-			return nil
-		}
+	o.childOpen = o.limitCount != 0
+	if !o.childOpen {
+		return openSkippedScans(ctx, o.childPlan) // LIMIT_EMPTY
 	}
-	if o.limitExpr != nil {
-		v, err := evalExpr(o.limitExpr, nil, ctx)
-		if err != nil {
-			return err
-		}
-		o.limitCount, o.boundErr = limitBound(v)
-	}
-	return nil
-}
-
-// offsetBound and limitBound are recompute_limits (nodeLimit.c); NULL is no
-// offset and no limit (-1). The errors wait for the first row: a plan that is
-// opened and never read raises none.
-func offsetBound(v Datum) (int64, error) {
-	switch {
-	case v.IsNull():
-		return 0, nil
-	case v.Kind != KindInt:
-		return 0, &ExecError{Code: "42804", Message: "OFFSET must be integer"}
-	case v.Int < 0:
-		return 0, &ExecError{Code: "2201X", Message: "OFFSET must not be negative"}
-	}
-	return v.Int, nil
-}
-
-func limitBound(v Datum) (int64, error) {
-	switch {
-	case v.IsNull():
-		return -1, nil
-	case v.Kind != KindInt:
-		return -1, &ExecError{Code: "42804", Message: "LIMIT must be integer"}
-	case v.Int < 0:
-		return -1, &ExecError{Code: "2201W", Message: "LIMIT must not be negative"}
-	}
-	return v.Int, nil
+	setTupleBound(o.child, tuplesNeeded(o.limitCount, o.offsetCount, o.withTies))
+	return o.child.Open(ctx)
 }
 
 func (o *limitOp) Schema() optimizer.Schema { return o.child.Schema() }
-func (o *limitOp) Close() error           { return o.child.Close() }
+func (o *limitOp) Close() error {
+	if !o.childOpen {
+		return nil
+	}
+	o.childOpen = false
+	return o.child.Close()
+}
 
 func (o *limitOp) Next() (TupleSlot, error) {
 	if o.boundErr != nil {
 		return nil, o.boundErr
+	}
+	if !o.childOpen {
+		return nil, EOF
 	}
 	for o.skipped < o.offsetCount {
 		if _, err := o.child.Next(); err != nil {
@@ -1105,6 +1077,12 @@ type sortOp struct {
 	outRow     Row
 	rowChunk   rowChunk
 
+	// bound, when hasBound is set, is how many rows the reader takes at most
+	// (setTupleBound). topN says that this Open dropped rows because of it.
+	bound    int64
+	hasBound bool
+	topN     bool
+
 	// chunk size threshold for triggering a spill. Default 256 MiB.
 	chunkLimitBytes int64
 
@@ -1168,6 +1146,10 @@ type sortOp struct {
 	peakBytes int64
 
 	sortErr error
+
+	// unsorted: the input is to be sorted at the first Next, as in ExecSort. Only
+	// in a cursor's plan, where Open and Next belong to different statements.
+	unsorted bool
 }
 
 // sortCTID is the compact per-row TID side-channel carried through the
@@ -1253,6 +1235,7 @@ func (o *sortOp) Open(ctx *Context) error {
 	// Rescan contract (see peakBytes' doc comment): a stale max from a
 	// previous Open must not survive into this one.
 	o.peakBytes = 0
+	o.topN = false
 	o.trackCTIDs = o.wantCTIDs || sortKeysUseCTID(o.keys)
 	// A `ctid` key reads the child's carried tid, so the child spine must
 	// keep it (a Gather below ships it only when marked) — M0146-0052.
@@ -1262,6 +1245,18 @@ func (o *sortOp) Open(ctx *Context) error {
 	if err := o.child.Open(ctx); err != nil {
 		return err
 	}
+	if o.unsorted = ctx != nil && ctx.portal; o.unsorted {
+		return nil
+	}
+	return o.sortInput()
+}
+
+// sortInput reads and sorts the child's rows.
+func (o *sortOp) sortInput() error {
+	ctx := o.ctx
+	// The key values of the last row that can still be returned, once
+	// more rows were read than the reader takes.
+	var threshold, probe []Datum
 	limit := o.chunkLimit()
 	var chunkBytes int64
 	pulled := 0
@@ -1291,6 +1286,26 @@ func (o *sortOp) Open(ctx *Context) error {
 		if err != nil {
 			return err
 		}
+		// kv has the keys of a row that passed the threshold: they are not
+		// evaluated again, a volatile key would change.
+		var kv []Datum
+		if threshold != nil {
+			if probe, err = o.sortKeyValsInto(probe, slot); err != nil {
+				return err
+			}
+			// An equal row came later, so it sorts behind.
+			if !o.lessKeyVals(probe, threshold) {
+				if o.sortErr != nil {
+					return o.sortErr
+				}
+				pulled++
+				continue
+			}
+			for i := range probe {
+				probe[i] = ownComputedValue(probe[i])
+			}
+			kv, probe = probe, nil
+		}
 		// Materialize at retention boundary: sortOp holds rows
 		// across many Next() calls, so the slot's lifetime
 		// contract requires us to take ownership of an
@@ -1311,9 +1326,10 @@ func (o *sortOp) Open(ctx *Context) error {
 				row[j] = slot.Get(c).MaterializeArena()
 			}
 			o.liveSlot.schema, o.liveSlot.row = slot.Schema(), o.expandInto(row)
-			kv, kerr := o.sortKeyValsView(&o.liveSlot)
-			if kerr != nil {
-				return kerr
+			if kv == nil {
+				if kv, err = o.sortKeyValsView(&o.liveSlot); err != nil {
+					return err
+				}
 			}
 			o.rows = append(o.rows, row)
 			o.keyvals = append(o.keyvals, kv)
@@ -1321,6 +1337,11 @@ func (o *sortOp) Open(ctx *Context) error {
 			pulled++
 			if chunkBytes > o.peakBytes {
 				o.peakBytes = chunkBytes
+			}
+			if o.boundReached(chunkBytes >= limit) {
+				if threshold, chunkBytes, err = o.dropBeyondBound(); err != nil {
+					return err
+				}
 			}
 			if chunkBytes >= limit {
 				o.expandCompactRows()
@@ -1344,9 +1365,10 @@ func (o *sortOp) Open(ctx *Context) error {
 		// Keys are evaluated on the slot, not the bare Row: a `ctid` key
 		// reads the slot's carried tid and would read NULL from the Row,
 		// leaving every key NULL and the input order unchanged (M0146-0052).
-		kv, kerr := o.sortKeyValsView(ms)
-		if kerr != nil {
-			return kerr
+		if kv == nil {
+			if kv, err = o.sortKeyValsView(ms); err != nil {
+				return err
+			}
 		}
 		o.rows = append(o.rows, row)
 		o.keyvals = append(o.keyvals, kv)
@@ -1362,6 +1384,11 @@ func (o *sortOp) Open(ctx *Context) error {
 		// max just before each flushChunk) and the final in-memory tail.
 		if chunkBytes > o.peakBytes {
 			o.peakBytes = chunkBytes
+		}
+		if o.boundReached(chunkBytes >= limit) {
+			if threshold, chunkBytes, err = o.dropBeyondBound(); err != nil {
+				return err
+			}
 		}
 		if chunkBytes >= limit {
 			if err := o.flushChunk(); err != nil {
@@ -1398,6 +1425,9 @@ func (o *sortOp) publishSortStat() {
 		return
 	}
 	st := SortStat{Method: "quicksort", SpaceType: "Memory"}
+	if o.topN {
+		st.Method = "top-N heapsort"
+	}
 	if len(o.spillFiles) > 0 {
 		st.Method, st.SpaceType = "external merge", "Disk"
 		var total int64
@@ -1433,12 +1463,20 @@ func (o *sortOp) sortKeyVals(row Row) ([]Datum, error) {
 // sortKeyValsView is sortKeyVals over a slot, so a key that reads the
 // slot's carried tid (`ctid`) sees it.
 func (o *sortOp) sortKeyValsView(view SlotView) ([]Datum, error) {
+	return o.sortKeyValsInto(nil, view)
+}
+
+// sortKeyValsInto is sortKeyValsView into kv, if kv has room for the keys.
+func (o *sortOp) sortKeyValsInto(kv []Datum, view SlotView) ([]Datum, error) {
 	if len(o.keys) == 0 {
 		return nil, nil
 	}
-	kv := make([]Datum, len(o.keys))
-	for i, k := range o.keys {
-		v, err := evalSortKeyValueSlot(k.Expr, view, o.ctx)
+	if len(kv) != len(o.keys) {
+		kv = make([]Datum, len(o.keys))
+	}
+	for i := range o.keys {
+		k := &o.keys[i]
+		v, err := evalSortKeyValueSlot(k.Source(), view, o.ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -1576,7 +1614,7 @@ func (o *sortOp) sortTailWithCTIDs() {
 // sortKeysUseCTID reports whether any sort key reads `ctid`.
 func sortKeysUseCTID(keys []optimizer.SortKey) bool {
 	for _, k := range keys {
-		if exprTreeUsesCTID(k.Expr) {
+		if exprTreeUsesCTID(k.Source()) {
 			return true
 		}
 	}
@@ -1771,14 +1809,14 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 // strict-weak-ordered for the rest of the sort.
 func (o *sortOp) lessRows(a, b Row) bool {
 	for _, k := range o.keys {
-		av, err := evalSortKeyValue(k.Expr, a, o.ctx)
+		av, err := evalSortKeyValue(k.Source(), a, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err
 			}
 			return false
 		}
-		bv, err := evalSortKeyValue(k.Expr, b, o.ctx)
+		bv, err := evalSortKeyValue(k.Source(), b, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err
@@ -1921,6 +1959,12 @@ func (o *sortOp) Close() error {
 }
 
 func (o *sortOp) Next() (TupleSlot, error) {
+	if o.unsorted {
+		o.unsorted = false
+		if err := o.sortInput(); err != nil {
+			return nil, err
+		}
+	}
 	if len(o.spillFiles) == 0 {
 		// Fully in-memory path.
 		if o.idx >= len(o.rows) {
