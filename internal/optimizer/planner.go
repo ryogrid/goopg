@@ -858,6 +858,18 @@ type rangeBinding struct {
 	pulledHidden bool
 }
 
+// systemColumns is the number of system columns after those of the table.
+func (b rangeBinding) systemColumns() int {
+	n := 0
+	if b.ctidColIdx > 0 {
+		n++
+	}
+	if b.tableOidColIdx > 0 {
+		n++
+	}
+	return n
+}
+
 func tableSchema(t *catalog.Table) Schema {
 	// Legacy callers that don't track source identity get 0 in
 	// the SchemaColumn.SourceTableIdx slot, which downstream
@@ -4404,6 +4416,11 @@ type rtableScope struct {
 	ctidPulled bool
 	// ctidStmt is that statement, for foreignCtidWants.
 	ctidStmt parser.Stmt
+	// tableoid is what tableoidWants found in tableoidStmt.
+	tableoid     *ctidNeed
+	tableoidStmt parser.Stmt
+	// nullable is set for takeNullable.
+	nullable bool
 }
 
 // recordAppendMemberOrigWhere notes member m's WHERE before a push.
@@ -4954,6 +4971,15 @@ func exprContainsColumnRef(e Expr) bool {
 }
 
 func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, []rangeBinding, *jtScopeTable, error) {
+	nullableFrom := 0 // the relations before this link are on a nullable side
+	for i, j := range item.Joins {
+		if j.Type == parser.JoinRight || j.Type == parser.JoinFull {
+			nullableFrom = i + 1
+		}
+	}
+	if scope != nil {
+		scope.nullable = nullableFrom > 0
+	}
 	leftNode, leftBinding, err := planScanRangeVar(item.Base, cat, *nextSourceIdx, lateralCtx, ps, scope)
 	if err != nil {
 		return nil, nil, nil, err
@@ -4977,7 +5003,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	// A-01(ii) cut 2: carry the statement scope for the same reason —
 	// an ON-clause sublink must allocate from this statement (F4).
 	leftCtx.rtScope = scope
-	for _, j := range item.Joins {
+	for ji, j := range item.Joins {
 		// LATERAL on the right side of a JOIN can reference the
 		// left side, and through it the FROM items to the left of this
 		// one (lateralCtx). M0146-0032: they are two levels, not one —
@@ -5003,6 +5029,9 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			// left-row push adds at runtime (the Join flips Lateral on
 			// the resolved OuterColumnRef). M0146-0015h.
 			joinLateralCtx = &resolveContext{parent: planParentOf(cat)}
+		}
+		if scope != nil {
+			scope.nullable = ji+1 < nullableFrom || j.Type == parser.JoinLeft || j.Type == parser.JoinFull || j.Type == parser.JoinAnti
 		}
 		rightNode, rightBinding, err := planScanRangeVar(j.Right, cat, *nextSourceIdx, joinLateralCtx, ps, scope)
 		if err != nil {
@@ -5323,6 +5352,12 @@ func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBin
 			at++
 		}
 	}
+	for i := range out {
+		if groupedJoinWantsTableoid(out[i], scope) {
+			out[i].tableOidColIdx = whole.offset + at - out[i].offset
+			at++
+		}
+	}
 	if at != width {
 		return nil, nil // not the columns that were planned
 	}
@@ -5348,8 +5383,12 @@ func groupedJoinWantsCtid(b rangeBinding, scope *rtableScope) bool {
 	return bindingHasCtid(b) && scope.foreignCtidWants(b.alias, b.table.Name)
 }
 
-// withGroupedJoinCtids adds the ctid columns that the statement reads of tables
-// inside the join to the subquery that stands for it.
+func groupedJoinWantsTableoid(b rangeBinding, scope *rtableScope) bool {
+	return bindingHasCtid(b) && scope.tableoidWants(b.alias, b.table.Name)
+}
+
+// withGroupedJoinCtids adds the ctid and tableoid columns that the statement
+// reads of tables inside the join to the subquery that stands for it.
 func withGroupedJoinCtids(rv parser.RangeVar, cat catalog.Catalog, scope *rtableScope) (parser.RangeVar, error) {
 	rels, err := groupedJoinRelations(rv, cat)
 	if err != nil {
@@ -5357,17 +5396,21 @@ func withGroupedJoinCtids(rv parser.RangeVar, cat catalog.Catalog, scope *rtable
 	}
 	sub := *rv.Subquery
 	sub.Targets = slices.Clone(sub.Targets)
-	for _, r := range rels {
-		if !groupedJoinWantsCtid(rangeBinding{table: r.Table, alias: r.Alias}, scope) {
-			continue
+	add := func(col string, wants func(rangeBinding, *rtableScope) bool) {
+		for _, r := range rels {
+			if !wants(rangeBinding{table: r.Table, alias: r.Alias}, scope) {
+				continue
+			}
+			name := r.Alias
+			if name == "" {
+				name = r.Table.Name
+			}
+			sub.Targets = append(sub.Targets, parser.ResTarget{Expr: parser.NewColumnRef(rv.Pos(), []string{name, col})})
+			rv.Subquery = &sub
 		}
-		name := r.Alias
-		if name == "" {
-			name = r.Table.Name
-		}
-		sub.Targets = append(sub.Targets, parser.ResTarget{Expr: parser.NewColumnRef(rv.Pos(), []string{name, "ctid"})})
-		rv.Subquery = &sub
 	}
+	add("ctid", groupedJoinWantsCtid)
+	add("tableoid", groupedJoinWantsTableoid)
 	return rv, nil
 }
 
@@ -5379,6 +5422,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	// scope (utility contexts and paths cut 2 leaves unthreaded) yields
 	// 0 → today's rendering.
 	rtid := scope.Alloc()
+	nullable := scope.takeNullable()
 	if rv.Subquery != nil {
 		if rv.GroupedJoinUnaliased {
 			var err error
@@ -5614,7 +5658,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		return node, vb, nil
 	}
 	if tbl.Virtual {
-		return buildVirtualValues(rv.Pos(), tbl, ctx.schema), b, nil
+		node := buildVirtualValues(rv.Pos(), tbl, ctx.schema)
+		if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
+			node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
+		}
+		return node, b, nil
 	}
 	// Partition-aware scan (M0096-0007): when scanning a partitioned table,
 	// produce a union of SeqScans over all leaf partitions (recursing through
@@ -5651,6 +5699,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				if fs, ok := leafNode.(*ForeignScan); ok && scope.foreignCtidWants(alias, leaf.Name) {
 					fs.addCtidColumn(sourceIdx)
 					b.ctidColIdx = len(tbl.Columns)
+				}
+				if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
+					leafNode = addTableoidColumn(leafNode, &b, sourceIdx, rv.Pos())
 				}
 				ctx.schema = leafNode.Output()
 				return leafNode, b, nil
@@ -5839,14 +5890,21 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			fs.addCtidColumn(sourceIdx)
 			b.ctidColIdx = len(b.table.Columns)
 		}
+		if nullable && scope.tableoidWants(rv.Alias, tbl.Name) {
+			node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
+		}
 		return node, b, nil
 	}
+	var node Node = scan
 	if scope != nil && scope.ctid.wants(ref) && bindingHasCtid(b) {
 		// M0146-0238: the scan carries its ctid as a column (ctidcolumn.go).
 		b.ctidColIdx = len(b.table.Columns)
-		return wrapWithCtid(scan, sourceIdx, rv.Pos()), b, nil
+		node = wrapWithCtid(scan, sourceIdx, rv.Pos())
 	}
-	return scan, b, nil
+	if nullable && bindingHasCtid(b) && scope.tableoidWants(rv.Alias, tbl.Name) {
+		node = addTableoidColumn(node, &b, sourceIdx, rv.Pos())
+	}
+	return node, b, nil
 }
 
 // resolveTableSample lifts the parser's RangeTableSample into a
@@ -16948,7 +17006,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			fromTbl := fromBinding.table
 			// Build a schema with sourceIdx assigned.
 			fromSch := tableSchemaWithSource(fromTbl, si)
-			if fromBinding.ctidColIdx > 0 {
+			if fromBinding.systemColumns() > 0 {
 				fromSch = fromNode.Output()
 			}
 			alias := fromBinding.alias
@@ -16960,6 +17018,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 			b := rangeBinding{
 				table: fromTbl, alias: alias, offset: offset, sourceIdx: si, ctidColIdx: fromBinding.ctidColIdx,
+				tableOidColIdx: fromBinding.tableOidColIdx, singleLeafOID: fromBinding.singleLeafOID,
 			}
 			grouped, err2 := groupedJoinBindings(rv, cat, b, len(fromTbl.Columns), scope)
 			if err2 != nil {
@@ -16982,10 +17041,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 				fromTables = append(fromTables, nil)
 			}
 			fromScans = append(fromScans, fromNode)
-			offset += len(fromTbl.Columns)
-			if fromBinding.ctidColIdx > 0 {
-				offset++
-			}
+			offset += len(fromTbl.Columns) + fromBinding.systemColumns()
 		}
 		// EX3-03 cut 1: the UPDATE…FROM scope carries ps so SET/WHERE
 		// subqueries price in the statement's currency.
@@ -17199,7 +17255,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 			useTbl := usingBinding.table
 			useSch := tableSchemaWithSource(useTbl, si)
-			if usingBinding.ctidColIdx > 0 {
+			if usingBinding.systemColumns() > 0 {
 				useSch = usingNode.Output()
 			}
 			alias := usingBinding.alias
@@ -17211,6 +17267,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 			b := rangeBinding{
 				table: useTbl, alias: alias, offset: offset, sourceIdx: si, ctidColIdx: usingBinding.ctidColIdx,
+				tableOidColIdx: usingBinding.tableOidColIdx, singleLeafOID: usingBinding.singleLeafOID,
 			}
 			grouped, err2 := groupedJoinBindings(rv, cat, b, len(useTbl.Columns), scope)
 			if err2 != nil {
@@ -17230,10 +17287,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 				usingTables = append(usingTables, nil)
 			}
 			usingScans = append(usingScans, usingNode)
-			offset += len(useTbl.Columns)
-			if usingBinding.ctidColIdx > 0 {
-				offset++
-			}
+			offset += len(useTbl.Columns) + usingBinding.systemColumns()
 		}
 		ctx := newResolveContext(bindings, sch, ps)
 		ctx.cat = cat
@@ -17398,6 +17452,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	sourceOnly := newResolveContext([]rangeBinding{{
 		table: sourceBinding.table, alias: sourceBinding.alias,
 		offset: 0, sourceIdx: srcIdx, ctidColIdx: sourceBinding.ctidColIdx,
+		tableOidColIdx: sourceBinding.tableOidColIdx, singleLeafOID: sourceBinding.singleLeafOID,
 	}}, sourceSchema, ps)
 	sourceOnly.cat = cat
 	// A-01(ii) cut 2: keep the statement scope (see mergedCtx above).
@@ -21398,7 +21453,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			}
 		}
 		// `<rel>.tableoid` system-column resolution. M0100-0005y.
-		if strings.EqualFold(x.Column, "tableoid") {
+		if strings.EqualFold(x.Column, "tableoid") && bindingHasCtid(b) {
 			return resolveTableoidForBinding(b, level, x.Pos()), true, nil
 		}
 		// `<rel>.ctid` system-column resolution. M0097-0038; only a
@@ -21477,7 +21532,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 	if found == nil && strings.EqualFold(x.Column, "tableoid") {
 		var matchB *rangeBinding
 		for i := range ctx.bindings {
-			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden {
+			if ctx.bindings[i].qualifiedOnly || ctx.bindings[i].pulledHidden || !bindingHasCtid(ctx.bindings[i]) {
 				continue
 			}
 			if matchB != nil {

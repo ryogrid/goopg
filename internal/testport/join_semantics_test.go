@@ -25,6 +25,9 @@ create table f1(id int, v int); create table f2(id int, w int); create table f3(
 insert into f1 values (1,1),(2,2); insert into f2 values (2,2),(3,3); insert into f3 values (3,3),(4,4);
 create table a(x int, y int); create table b(x int, z int); create table c(x int, w int);
 insert into a values (1,1),(2,2),(3,3); insert into b values (1,1),(2,2); insert into c values (1,1),(2,2),(2,3);
+create table pt(id int) partition by list(id); create table pt1 partition of pt for values in (2);
+create table pt2(id int) partition by list(id); create table pt21 partition of pt2 for values in (2); create table pt22 partition of pt2 for values in (3);
+insert into pt values (2); insert into pt2 values (2),(3);
 create sequence sq;
 analyze t0; analyze t1; analyze t2; analyze t3; analyze t4; analyze l1; analyze st; analyze sb; analyze dd; analyze zz; analyze f1; analyze f2; analyze f3; analyze a; analyze b; analyze c;`
 
@@ -200,16 +203,35 @@ var joinSemanticsQueries = []struct {
 	{"3", true, "SELECT x, u.x FROM b JOIN c USING (x) AS u"},
 
 	// System columns of a missing row.
-	{"4", true, "SELECT a.x, b.tableoid::regclass FROM a LEFT JOIN b ON false"},
-	{"4", true, "SELECT a.x, b.tableoid::regclass, a.tableoid::regclass FROM a LEFT JOIN b ON a.x=b.x"},
-	{"4", true, "SELECT a.tableoid::regclass, c.tableoid::regclass, c.w FROM (SELECT * FROM a WHERE x>2) q RIGHT JOIN c ON q.x=c.x LEFT JOIN a ON a.x=c.w+1"},
-	{"4", true, "SELECT f1.tableoid::regclass, f2.tableoid::regclass FROM f1 FULL JOIN f2 ON f1.id=f2.id"},
-	{"4", true, "SELECT a.x FROM a LEFT JOIN b ON a.x=b.x WHERE b.tableoid IS NULL"},
-	{"4", true, "SELECT count(b.tableoid), count(*) FROM a LEFT JOIN b ON a.x=b.x"},
-	{"4", true, "SELECT b.tableoid::regclass, count(*) FROM a LEFT JOIN b ON a.x=b.x GROUP BY b.tableoid"},
-	{"4", true, "SELECT f1.id, f2.tableoid::regclass, f3.tableoid::regclass FROM f1 LEFT JOIN (f2 JOIN f3 ON f2.id=f3.id) ON f1.id=f2.id"},
-	{"4", true, "SELECT f1.id, (SELECT f2.tableoid::regclass) FROM f1 LEFT JOIN f2 ON f1.id=f2.id"},
+	{"4", false, "SELECT a.x, b.tableoid::regclass FROM a LEFT JOIN b ON false"},
+	{"4", false, "SELECT a.x, b.tableoid::regclass, a.tableoid::regclass FROM a LEFT JOIN b ON a.x=b.x"},
+	{"4", false, "SELECT a.tableoid::regclass, c.tableoid::regclass, c.w FROM (SELECT * FROM a WHERE x>2) q RIGHT JOIN c ON q.x=c.x LEFT JOIN a ON a.x=c.w+1"},
+	{"4", false, "SELECT f1.tableoid::regclass, f2.tableoid::regclass FROM f1 FULL JOIN f2 ON f1.id=f2.id"},
+	{"4", false, "SELECT a.x FROM a LEFT JOIN b ON a.x=b.x WHERE b.tableoid IS NULL"},
+	{"4", false, "SELECT count(b.tableoid), count(*) FROM a LEFT JOIN b ON a.x=b.x"},
+	{"4", false, "SELECT b.tableoid::regclass, count(*) FROM a LEFT JOIN b ON a.x=b.x GROUP BY b.tableoid"},
+	{"4", false, "SELECT f1.id, f2.tableoid::regclass, f3.tableoid::regclass FROM f1 LEFT JOIN (f2 JOIN f3 ON f2.id=f3.id) ON f1.id=f2.id"},
+	{"4", false, "SELECT f1.id, (SELECT f2.tableoid::regclass) FROM f1 LEFT JOIN f2 ON f1.id=f2.id"},
 	{"4", false, "SELECT f1.id, q.t::regclass FROM f1 LEFT JOIN (SELECT id, tableoid AS t FROM f2) q ON f1.id=q.id"},
+	{"4", false, "SELECT f1.id, f2.tableoid::regclass, f2.ctid FROM f1 LEFT JOIN f2 ON f1.id=f2.id"},
+	{"4", false, "SELECT f1.id, f2.tableoid::regclass FROM f1 LEFT JOIN f2 ON f1.id=f2.id WHERE f2.id IS NULL"},
+	{"4", false, "SELECT f1.tableoid::regclass, f2.tableoid::regclass FROM f1 RIGHT JOIN f2 USING (id)"},
+	{"4", false, "SELECT f1.id, f2.tableoid::regclass, f3.tableoid::regclass FROM f1 LEFT JOIN (f2 LEFT JOIN f3 ON f2.id=f3.id) ON f1.id=f2.id"},
+	{"4", false, "SELECT f1.id, x.tableoid::regclass FROM f1 LEFT JOIN f2 x ON f1.id=x.id AND x.tableoid='f2'::regclass"},
+	{"4", false, "SELECT f1.id FROM f1 WHERE EXISTS (SELECT 1 FROM f2 LEFT JOIN f3 ON f2.id=f3.id WHERE f2.id=f1.id AND f3.tableoid IS NULL)"},
+	{"4", false, "SELECT f2.tableoid::regclass, count(f1.tableoid) FROM f1 FULL JOIN f2 ON f1.id=f2.id GROUP BY f2.tableoid ORDER BY 2"},
+	{"4", false, "SELECT * FROM (SELECT f1.id, f2.tableoid AS t FROM f1 LEFT JOIN f2 ON f1.id=f2.id) q, f3 WHERE q.t IS NULL"},
+	{"4", false, "SELECT q.tableoid FROM (SELECT 1 AS a) q"},
+	{"4", false, "SELECT tableoid::regclass FROM f1, (SELECT 1 AS a) q"},
+	{"4", false, "SELECT c.relname, a.tableoid::regclass FROM pg_class c LEFT JOIN pg_attrdef a ON a.adrelid=c.oid WHERE c.relname='pg_proc'"},
+	{"4", false, "SELECT f1.id, f2.tableoid::regclass FROM f1 LEFT JOIN f2 ON f1.id=f2.id FOR UPDATE OF f1"},
+	{"4", false, "SELECT f1.id, pt.tableoid::regclass FROM f1 LEFT JOIN pt ON f1.id=pt.id"},
+	{"4", false, "SELECT f1.id, pt2.tableoid::regclass FROM f1 LEFT JOIN pt2 ON f1.id=pt2.id"},
+	{"4", false, "BEGIN; UPDATE f1 SET v=f1.v FROM f2 LEFT JOIN f3 ON f2.id=f3.id WHERE f1.id=f2.id RETURNING f1.id, f2.tableoid::regclass, f3.tableoid::regclass; ROLLBACK"},
+	// The tableoid of a partitioned table's rows is a column between those of
+	// the tables in FROM.
+	{"4", false, "BEGIN; UPDATE f1 SET v=f1.v FROM pt2, f3 WHERE f1.id=pt2.id RETURNING f1.id, pt2.id, f3.id, f3.k, pt2.tableoid::regclass; ROLLBACK"},
+	{"4", false, "BEGIN; DELETE FROM f1 USING pt2, f3 WHERE f1.id=pt2.id RETURNING f1.id, pt2.id, f3.id, f3.k, pt2.tableoid::regclass; ROLLBACK"},
 
 	// The level of an aggregate.
 	{"5", true, "SELECT (SELECT sum(a.x) FROM b) FROM a"},

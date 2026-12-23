@@ -256,6 +256,10 @@ Change: `rangeBinding.tableOidColIdx` exists for partitioned tables (`wrapWithTa
 the constant stays for all others, so that ordinary plans do not get wider. `optimizer/foreignsearch.go` gives the same slot to a foreign scan, which knows its table. Document 14 (P18-4) later decides from resolved columns which level needs it; this task does not wait for that.
 `b.xmin`, `cmin`, `xmax` in a join fail with 42703; the same slot mechanism as for `ctid` (`ctidColIdx`) serves them. Low priority, in the same task if cheap.
 
+**Done**, without `xmin`, `cmin`, `xmax` (a scan has no side channel for them as it has for `ctid`, so they are not cheap). `addTableoidColumn` wraps the scan of a nullable relation if the statement names its `tableoid`. A foreign scan has the column itself
+(`ForeignScan.TableoidColumn`), so that a remote join stays possible: postgres_fdw sends `CASE WHEN (r2.*)::text IS NOT NULL THEN oid END` as PostgreSQL does. The tables of a join in parentheses hand the column out of their subquery as they do `ctid`.
+A wrapped local scan has no index paths, like one with `ctid`. `UPDATE ... FROM` and `DELETE ... USING` did not count the column that a partitioned table has always had: the columns of the tables after it were shifted, and `tableoid` was the parent's.
+
 ## 5. The level of an aggregate
 
 | query (a has 3 rows) | goopg | PostgreSQL |

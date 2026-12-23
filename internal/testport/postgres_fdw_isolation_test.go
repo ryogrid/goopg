@@ -111,4 +111,25 @@ func TestPort_PostgresFdwLockGroupedJoin(t *testing.T) {
 			}
 		}
 	}
+
+	// A row that is checked again has the tableoid of its foreign rows, which
+	// their copies do not have.
+	for _, from := range []string{
+		"l LEFT JOIN ft ON l.i = ft.i LEFT JOIN fu ON ft.i = fu.i AND fu.v = 'x'",
+		"l LEFT JOIN (ft LEFT JOIN fu ON ft.i = fu.i AND fu.v = 'x') ON l.i = ft.i",
+	} {
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec("UPDATE l SET i = i"); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(500*time.Millisecond, func() { _ = tx.Commit() })
+		var got string
+		if err := db.QueryRow("SELECT concat_ws(' ', l.i, ft.v, coalesce(ft.tableoid::regclass::text, 'none'), coalesce(fu.tableoid::regclass::text, 'none')) FROM " +
+			from + " FOR UPDATE OF l").Scan(&got); err != nil || got != "1 t1 ft none" {
+			t.Errorf("%s: %q, %v", from, got, err)
+		}
+	}
 }
