@@ -10,12 +10,13 @@ import "testing"
 // one of them back.
 func TestReassignIndexOIDMovesOIDKeyedStores(t *testing.T) {
 	c := NewInMemory()
-	const oldOID, newOID, parentOID = uint32(16400), uint32(16500), uint32(16300)
+	const oldOID, newOID, childOID = uint32(16400), uint32(16500), uint32(16300)
 	idx := &Index{Schema: "public", Name: "t_x", OID: oldOID, Method: "btree"}
 	c.SetComment(RelationRelationId, oldOID, 0, "index comment")
 	c.SetComment(2606, oldOID, 0, "constraint comment")
 	c.SetComment(1255, oldOID, 0, "unrelated class keeps its key")
-	c.RegisterIndexPartitionChild(parentOID, oldOID)
+	child := &Index{Schema: "public", Name: "p1_x", OID: childOID, PartitionParentOID: oldOID}
+	c.ns(DefaultDBOid).indexes["public.p1_x"] = child
 
 	undo := c.ReassignIndexOID(idx, newOID)
 	if idx.OID != newOID {
@@ -33,8 +34,8 @@ func TestReassignIndexOIDMovesOIDKeyedStores(t *testing.T) {
 	if v, _ := c.GetComment(1255, oldOID, 0); v != "unrelated class keeps its key" {
 		t.Fatalf("a comment of another catalog moved with the index")
 	}
-	if kids := c.indexPartitionChildren[parentOID]; len(kids) != 1 || kids[0] != newOID {
-		t.Fatalf("partition link = %v, want [%d]", kids, newOID)
+	if child.PartitionParentOID != newOID {
+		t.Fatalf("partition link = %d, want %d", child.PartitionParentOID, newOID)
 	}
 
 	undo()
@@ -44,7 +45,7 @@ func TestReassignIndexOIDMovesOIDKeyedStores(t *testing.T) {
 	if v, _ := c.GetComment(RelationRelationId, oldOID, 0); v != "index comment" {
 		t.Fatalf("undo: index comment not restored")
 	}
-	if kids := c.indexPartitionChildren[parentOID]; len(kids) != 1 || kids[0] != oldOID {
-		t.Fatalf("undo: partition link = %v", kids)
+	if child.PartitionParentOID != oldOID {
+		t.Fatalf("undo: partition link = %d", child.PartitionParentOID)
 	}
 }

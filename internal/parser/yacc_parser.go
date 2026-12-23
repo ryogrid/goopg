@@ -19839,7 +19839,7 @@ yydefault:
 //line ../../tmp/goopg_grammar.y:7058
 		{
 			a := NewATActionAt(AlterTableDropColumn, yyDollar[3].p)
-			a.ColumnName = yyDollar[3].str // CASCADE / RESTRICT: parsed and dropped, as legacy
+			a.ColumnName, a.Behavior = yyDollar[3].str, fnDropBehavior(yyDollar[4].str)
 			yyVAL.node = a
 		}
 	case 2168:
@@ -19847,7 +19847,7 @@ yydefault:
 //line ../../tmp/goopg_grammar.y:7064
 		{
 			a := NewATActionAt(AlterTableDropColumn, yyDollar[5].p)
-			a.ColumnName = yyDollar[5].str
+			a.ColumnName, a.Behavior = yyDollar[5].str, fnDropBehavior(yyDollar[6].str)
 			a.IfExists = true
 			yyVAL.node = a
 		}
@@ -22570,13 +22570,13 @@ yydefault:
 		yyDollar = yyS[yypt-15 : yypt+1]
 //line ../../tmp/goopg_grammar.y:8533
 		{
-			yyVAL.stmt = buildTrigger(yyDollar[1].p, yyDollar[3].str, objectNameFromQn(yyDollar[7].qn), false, yyDollar[4].ival, yyDollar[5].nodes, nil, yyDollar[8].nodes, yyDollar[9].node, yyDollar[10].expr, objectNameFromQn(yyDollar[12].qn), yyDollar[14].strs)
+			yyVAL.stmt = yylex.(*lexerState).withTriggerWhen(buildTrigger(yyDollar[1].p, yyDollar[3].str, objectNameFromQn(yyDollar[7].qn), false, yyDollar[4].ival, yyDollar[5].nodes, nil, yyDollar[8].nodes, yyDollar[9].node, yyDollar[10].expr, objectNameFromQn(yyDollar[12].qn), yyDollar[14].strs))
 		}
 	case 2582:
 		yyDollar = yyS[yypt-17 : yypt+1]
 //line ../../tmp/goopg_grammar.y:8539
 		{
-			yyVAL.stmt = buildTrigger(yyDollar[1].p, yyDollar[4].str, objectNameFromQn(yyDollar[8].qn), true, yyDollar[5].ival, yyDollar[6].nodes, yyDollar[9].node, yyDollar[10].nodes, yyDollar[11].node, yyDollar[12].expr, objectNameFromQn(yyDollar[14].qn), yyDollar[16].strs)
+			yyVAL.stmt = yylex.(*lexerState).withTriggerWhen(buildTrigger(yyDollar[1].p, yyDollar[4].str, objectNameFromQn(yyDollar[8].qn), true, yyDollar[5].ival, yyDollar[6].nodes, yyDollar[9].node, yyDollar[10].nodes, yyDollar[11].node, yyDollar[12].expr, objectNameFromQn(yyDollar[14].qn), yyDollar[16].strs))
 		}
 	case 2583:
 		yyDollar = yyS[yypt-1 : yypt+1]
@@ -22738,6 +22738,7 @@ yydefault:
 		yyDollar = yyS[yypt-4 : yypt+1]
 //line ../../tmp/goopg_grammar.y:8597
 		{
+			yylex.(*lexerState).noteTriggerWhen(yyDollar[2].p+1, yyDollar[4].p)
 			yyVAL.expr = yyDollar[3].expr
 		}
 	case 2610:
@@ -24750,7 +24751,7 @@ yydefault:
 			parent := objectNameFromQn(yyDollar[3].qn)
 			st := NewAlterIndexStmt(yyDollar[1].p, parent, "")
 			a := NewATActionAt(AlterIndexAttachPartition, yyDollar[1].p)
-			a.ConstraintName, a.ChildIndexName = parent.Name, objectNameFromQn(yyDollar[6].qn).Name
+			a.ConstraintName, a.ChildIndex = parent.Name, objectNameFromQn(yyDollar[6].qn)
 			st.Actions = append(st.Actions, *a)
 			yyVAL.stmt = st
 		}

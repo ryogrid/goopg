@@ -357,6 +357,43 @@ func fkConstraintName(childTbl *catalog.Table, fk catalog.ForeignKey) string {
 	return fmt.Sprintf("%s_%s_fkey", tbl, col)
 }
 
+// checkReferencedIndex refuses a foreign key whose referenced columns have no
+// other unique index than an invalid one (transformFkeyGetPrimaryKey,
+// transformFkeyCheckAttrs): a key could be there twice.
+func checkReferencedIndex(ctx *Context, fk catalog.ForeignKey) error {
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	ref := im.ReferencedTable(&fk, dbOid)
+	if ref == nil {
+		return nil
+	}
+	invalid := false
+	for _, idx := range im.IndexesOnTable(ref, dbOid) {
+		match := idx.Primary
+		if len(fk.RefColumns) > 0 {
+			match = idx.Unique && !idx.HasPredicate && len(idx.Columns) == len(fk.RefColumns)
+			for _, c := range fk.RefColumns {
+				match = match && slices.Contains(idx.Columns, c)
+			}
+		}
+		if match && !idx.Invalid {
+			return nil
+		}
+		invalid = invalid || match
+	}
+	if !invalid {
+		return nil
+	}
+	if len(fk.RefColumns) == 0 {
+		return &ExecError{Code: "42704", Message: fmt.Sprintf("there is no primary key for referenced table \"%s\"", ref.Name)}
+	}
+	return &ExecError{Code: "42830",
+		Message: fmt.Sprintf("there is no unique constraint matching given keys for referenced table \"%s\"", ref.Name)}
+}
+
 // checkFKColumnTypeCompatibility verifies that the referencing column type is
 // compatible with the referenced column type.  For user-defined enum types the
 // types must be identical; for other types no check is performed (implicit

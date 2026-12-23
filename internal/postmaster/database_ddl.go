@@ -1204,7 +1204,7 @@ func (s *Server) removeDatabasePhysicalDirectory(oid uint32) {
 // whole new database registration/directory, but rollbackTemplateCopy keeps
 // the in-memory catalog's per-oid namespace map from carrying a half-copied
 // table set even for that brief window.
-func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table) error {
+func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table, objects *catalog.TemplateObjects) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1231,7 +1231,7 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// copied, as PG copies the template's catalogs verbatim: owner,
 		// NOT NULL and CHECK constraints, relfilenode, reloptions
 		// (M0149-0029a; before, only the name and columns were carried).
-		newTbl := cloneTemplateTable(srcTbl, newOid)
+		newTbl := cloneTemplateTable(srcTbl, newOid, objects)
 		if err := im.TryRegisterUserTable(newTbl, newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)
@@ -1278,7 +1278,7 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 // the template, and the planner statistics dropped (the new database has
 // its own pg_statistic, empty until ANALYZE — PG copies pg_statistic too,
 // ledgered).
-func cloneTemplateTable(src *catalog.Table, newOid uint32) *catalog.Table {
+func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.TemplateObjects) *catalog.Table {
 	t := *src
 	t.DBOid = newOid
 	t.Stats = nil
@@ -1288,6 +1288,16 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32) *catalog.Table {
 	t.NotNullConstraints = append([]catalog.NamedNotNullConstraint(nil), src.NotNullConstraints...)
 	t.ForeignKeys = append([]catalog.ForeignKey(nil), src.ForeignKeys...)
 	t.Triggers = append([]catalog.Trigger(nil), src.Triggers...)
+	for i := range t.Triggers {
+		trig := &t.Triggers[i]
+		if objects != nil && trig.FuncOID >= catalog.FirstUserOID {
+			trig.FuncOID = objects.OIDs[catalog.ObjectAddress{Class: catalog.ProcedureRelationId, OID: trig.FuncOID}]
+		}
+		if trig.WhenExpr != nil {
+			trig.StoredWhen = "" // it may call functions of the template
+		}
+	}
+	t.InternalTriggers = append([]catalog.Trigger(nil), src.InternalTriggers...)
 	t.Policies = append([]catalog.PolicyInfo(nil), src.Policies...)
 	t.Rules = append([]catalog.RuleInfo(nil), src.Rules...)
 	t.ForeignOptions = append([]string(nil), src.ForeignOptions...)
@@ -2077,7 +2087,7 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			// register fresh catalog.Table entries under the new dbOid BEFORE
 			// the WAL append below makes the CREATE durable — same physical-
 			// artifact-before-commit ordering as createDatabasePhysicalDirectory.
-			if cerr := s.copyTemplateTables(srcOid, oid, tmplTables); cerr != nil {
+			if cerr := s.copyTemplateTables(srcOid, oid, tmplTables, tmplObjects); cerr != nil {
 				s.rollbackTemplateCopy(oid)
 				_ = cat.DropDatabase(name)
 				s.removeDatabasePhysicalDirectory(oid)

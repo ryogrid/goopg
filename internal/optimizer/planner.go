@@ -7114,7 +7114,7 @@ func projectSetCompositeSchema(name string) Schema {
 // or nil when fc is not one or has an argument count pg_proc does not
 // accept. Its return type is the single column's type, or record.
 func builtinSRFRoutine(fc *parser.FuncCall) *catalog.Routine {
-	if fc.Name.Schema != "" && !strings.EqualFold(fc.Name.Schema, "pg_catalog") {
+	if fc.Name.Schema != "" && fc.Name.Schema != "pg_catalog" {
 		return nil
 	}
 	name := strings.ToLower(fc.Name.Name)
@@ -12922,7 +12922,7 @@ func parserExprKey(e parser.Expr) string {
 		k.WriteString(funcCallTailKey(x))
 		return k.String()
 	case *parser.StarExpr:
-		return "star:" + strings.ToLower(x.Schema) + "." + strings.ToLower(x.Table)
+		return "star:" + x.Schema + "." + strings.ToLower(x.Table)
 	case *parser.CastExpr:
 		// Typmods belong in the key: `x::numeric(10,2)` and `x::numeric(20,4)`
 		// are different expressions and ObjectName.String() does not render
@@ -15279,31 +15279,25 @@ func tryRangeIndexScan(where parser.Expr, tbl *catalog.Table, ctx *resolveContex
 // `INSERT INTO t VALUES (1, DEFAULT)` / `UPDATE t SET data = DEFAULT`) would
 // otherwise collapse to NULL and trip the NOT NULL constraint. Mirroring
 // PostgreSQL, where SERIAL's column default literally IS nextval(...), we emit
-// that call so the value path produces the next sequence value. The standard
-// "<table>_<column>_seq" name is the fallback; if the sequence has since been
-// renamed (ALTER SEQUENCE ... RENAME TO, e.g. sequence.sql's serialtest1_f2_seq
-// -> serialtest1_f2_foo), catalog.FindSequenceOwnedByFunc (wired by the
-// executor at init, mirroring catalog.SequenceParamsFunc's "avoids an import
-// cycle" pattern) resolves the CURRENT sequence name via its ownedBy record so
-// nextval(...) keeps advancing the renamed sequence instead of erroring or
-// reading a stale/nonexistent one. M0134-0069 bucket 4.
-func defaultMarkerReplacement(tbl *catalog.Table, ordinal int) parser.Expr {
+// that call so the value path produces the next sequence value.
+func defaultMarkerReplacement(cat catalog.Catalog, tbl *catalog.Table, ordinal int) parser.Expr {
 	if ordinal >= 0 && ordinal < len(tbl.Columns) {
 		col := tbl.Columns[ordinal]
 		if def := col.DefaultExpr; def != nil {
 			return def
 		}
 		if catalog.IsSerialTypeName(col.Type.Name) || col.IdentityColumn {
-			seqName := strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_seq"
-			if catalog.FindSequenceOwnedByFunc != nil {
-				owner := tbl.Name + "." + col.Name
-				if resolved, ok := catalog.FindSequenceOwnedByFunc(owner, tbl.DBOid); ok {
-					seqName = resolved
-				}
+			im := inMemoryCat(cat)
+			if im == nil || catalog.ColumnSequenceFunc == nil {
+				return &parser.NullConst{}
+			}
+			seq := catalog.ColumnSequenceFunc(im, tbl, col.Name, tbl.DBOid)
+			if seq == nil {
+				return &parser.NullConst{}
 			}
 			return &parser.FuncCall{
 				Name: parser.ObjectName{Name: "nextval"},
-				Args: []parser.Expr{&parser.StringConst{Value: seqName}},
+				Args: []parser.Expr{&parser.IntegerConst{Value: int64(seq.OID)}},
 			}
 		}
 	}
@@ -15487,7 +15481,7 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 				}
 				continue
 			}
-			r[i] = defaultMarkerReplacement(tbl, tgt)
+			r[i] = defaultMarkerReplacement(cat, tbl, tgt)
 		}
 	}
 	return nil
@@ -15532,7 +15526,7 @@ func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) erro
 				if !ok {
 					return nil
 				}
-				row.Elems[j] = defaultMarkerReplacement(tbl, col.Ordinal)
+				row.Elems[j] = defaultMarkerReplacement(cat, tbl, col.Ordinal)
 			}
 			continue
 		}
@@ -15549,7 +15543,7 @@ func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) erro
 			// uniform.
 			return nil
 		}
-		a.Expr = defaultMarkerReplacement(tbl, col.Ordinal)
+		a.Expr = defaultMarkerReplacement(cat, tbl, col.Ordinal)
 	}
 	return nil
 }
@@ -16331,7 +16325,7 @@ func parserExprStructEqual(a, b parser.Expr) bool {
 		if !ok {
 			return false
 		}
-		if !strings.EqualFold(av.Name.Schema, bv.Name.Schema) || !strings.EqualFold(av.Name.Name, bv.Name.Name) {
+		if av.Name.Schema != bv.Name.Schema || !strings.EqualFold(av.Name.Name, bv.Name.Name) {
 			return false
 		}
 		if av.Star != bv.Star || av.Distinct != bv.Distinct || (av.Operator == nil) != (bv.Operator == nil) || av.Operator != nil && *av.Operator != *bv.Operator {
@@ -20874,7 +20868,7 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 				// Pseudo-tables (e.g. ON CONFLICT's `excluded`) reach name
 				// resolution only via their alias.
 				if b.alias != "" && strings.EqualFold(x.Table, b.alias) &&
-					(x.Schema == "" || strings.EqualFold(x.Schema, b.table.Schema)) {
+					(x.Schema == "" || x.Schema == b.table.Schema) {
 					matches = append(matches, b)
 				}
 				continue
@@ -21174,7 +21168,7 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 			if b.qualifiedOnly || b.notReferenceable || b.pulledHidden || b.alias == "" || b.table == nil {
 				continue
 			}
-			if schema != "" && !strings.EqualFold(schema, b.table.Schema) {
+			if schema != "" && schema != b.table.Schema {
 				continue
 			}
 			if strings.EqualFold(b.alias, b.table.Name) {
@@ -21194,7 +21188,7 @@ func errorMissingRTEPlan(pos int, schema, table string, ctx *resolveContext) *Pl
 }
 
 func bindingMatchesRelation(b rangeBinding, table, schema string) bool {
-	if schema != "" && !strings.EqualFold(schema, b.table.Schema) {
+	if schema != "" && schema != b.table.Schema {
 		return false
 	}
 	if table == "" {

@@ -519,7 +519,9 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// A subscriber-only serial or identity column takes its sequence's
 	// next value, as slot_fill_defaults' nextval() default does in PG
 	// (goopg keeps that nextval out of DefaultExpr). M0149-0044a.
-	autoGenerateSerialValues(ctx, r.local.Name, r.local.Columns, row, missing)
+	if err := autoGenerateSerialValues(ctx, r.local, r.local.Columns, row, missing); err != nil {
+		return err
+	}
 
 	// apply_handle_tuple_routing: a partitioned local table takes the row
 	// into the leaf partition it routes to (ExecFindPartition), whose

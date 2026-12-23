@@ -212,6 +212,13 @@ func renumberStoredExprs(ctx *Context, tbl *catalog.Table, gone int) {
 	for i := range tbl.NamedChecks {
 		tbl.NamedChecks[i].StoredExpr = nodes.RenumberVars(tbl.NamedChecks[i].StoredExpr, gone)
 	}
+	if triggers := tbl.Triggers; len(triggers) > 0 {
+		recordCatalogUndo(ctx, func() { tbl.Triggers = triggers })
+		tbl.Triggers = slices.Clone(triggers)
+		for i := range tbl.Triggers {
+			tbl.Triggers[i].StoredWhen = nodes.RenumberVars(tbl.Triggers[i].StoredWhen, gone)
+		}
+	}
 	if im, ok := underlyingInMemory(ctx.Catalog); ok {
 		for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
 			if tree := st.StoredExprs; tree != "" {

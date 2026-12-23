@@ -28,6 +28,7 @@ import (
 	"github.com/goopg/goopg/internal/pl/plpgsql"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/utils/misc"
 )
 
 // pgEpoch is the PostgreSQL epoch: 2000-01-01 00:00:00 UTC.
@@ -150,8 +151,7 @@ func (o *ddlOp) checkCreationNamespace() error {
 // isTempSchemaName reports whether schema names the session's temporary
 // namespace (pg_temp, or its pg_temp_N spelling).
 func isTempSchemaName(schema string) bool {
-	lc := strings.ToLower(schema)
-	return lc == "pg_temp" || strings.HasPrefix(lc, "pg_temp_")
+	return schema == "pg_temp" || strings.HasPrefix(schema, "pg_temp_")
 }
 
 // noteTempNamespaceAccess marks the transaction block's session when this
@@ -221,7 +221,7 @@ func (o *ddlOp) noteTempNamespaceAccess() {
 // requireSchema raises get_namespace_oid's 3F000 when schema (non-empty, not
 // the session's pg_temp) does not exist in the connection's database.
 func (o *ddlOp) requireSchema(schema string, pos int) error {
-	if schema == "" || strings.EqualFold(schema, "pg_temp") || strings.HasPrefix(strings.ToLower(schema), "pg_temp_") {
+	if schema == "" || schema == "pg_temp" || strings.HasPrefix(schema, "pg_temp_") {
 		return nil
 	}
 	if o.ctx.Catalog.SchemaExists(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
@@ -2034,8 +2034,7 @@ func (o *ddlOp) resolvePublicationSchemas(items []string) ([]string, error) {
 			}
 			name = d.StringValue()
 		}
-		lc := strings.ToLower(name)
-		if lc == "pg_catalog" || lc == "information_schema" || lc == "pg_toast" || strings.HasPrefix(lc, "pg_temp") || strings.HasPrefix(lc, "pg_toast_temp") {
+		if name == "pg_catalog" || name == "information_schema" || name == "pg_toast" || strings.HasPrefix(name, "pg_temp") || strings.HasPrefix(name, "pg_toast_temp") {
 			return nil, &ExecError{Code: "22023",
 				Message: fmt.Sprintf("cannot add schema \"%s\" to publication", name),
 				Detail:  "This operation is not supported for system schemas."}
@@ -2043,8 +2042,8 @@ func (o *ddlOp) resolvePublicationSchemas(items []string) ([]string, error) {
 		if im == nil || !im.SchemaExists(name, dbOid) {
 			return nil, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", name)}
 		}
-		if !seen[lc] {
-			seen[lc] = true
+		if !seen[name] {
+			seen[name] = true
 			out = append(out, name)
 		}
 	}
@@ -2065,14 +2064,14 @@ func (o *ddlOp) alterPublicationSchemas(s *parser.AlterPublicationTablesStmt, pu
 	}
 	current := map[string]bool{}
 	for _, sch := range pub.Schemas {
-		current[strings.ToLower(sch)] = true
+		current[sch] = true
 	}
 	var next []string
 	switch s.Action {
 	case "add":
 		next = append(next, pub.Schemas...)
 		for _, sch := range listed {
-			if current[strings.ToLower(sch)] {
+			if current[sch] {
 				return &ExecError{Code: "42710", Message: fmt.Sprintf("schema \"%s\" is already member of publication \"%s\"", sch, s.Name)}
 			}
 			next = append(next, sch)
@@ -2080,13 +2079,13 @@ func (o *ddlOp) alterPublicationSchemas(s *parser.AlterPublicationTablesStmt, pu
 	case "drop":
 		drop := map[string]bool{}
 		for _, sch := range listed {
-			if !current[strings.ToLower(sch)] {
+			if !current[sch] {
 				return &ExecError{Code: "42704", Message: fmt.Sprintf("tables from schema \"%s\" are not part of the publication", sch)}
 			}
-			drop[strings.ToLower(sch)] = true
+			drop[sch] = true
 		}
 		for _, sch := range pub.Schemas {
-			if !drop[strings.ToLower(sch)] {
+			if !drop[sch] {
 				next = append(next, sch)
 			}
 		}
@@ -2099,16 +2098,16 @@ func (o *ddlOp) alterPublicationSchemas(s *parser.AlterPublicationTablesStmt, pu
 	}
 	nextSet := map[string]bool{}
 	for _, sch := range next {
-		nextSet[strings.ToLower(sch)] = true
+		nextSet[sch] = true
 	}
 	var added, removed []string
 	for _, sch := range next {
-		if !current[strings.ToLower(sch)] {
+		if !current[sch] {
 			added = append(added, sch)
 		}
 	}
 	for _, sch := range pub.Schemas {
-		if !nextSet[strings.ToLower(sch)] {
+		if !nextSet[sch] {
 			removed = append(removed, sch)
 		}
 	}
@@ -3150,7 +3149,7 @@ func resolveAccessMethodHandlerFunc(rs *catalog.Routines, funcName parser.Object
 		}
 		return r.OID, nil
 	}
-	if funcName.Schema == "" || strings.EqualFold(funcName.Schema, "pg_catalog") {
+	if funcName.Schema == "" || funcName.Schema == "pg_catalog" {
 		if h, ok := builtinAMHandlerFuncs[strings.ToLower(funcName.Name)]; ok {
 			if h.AMType != amType {
 				return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type %s", funcName.String(), expectedRet)}
@@ -3685,12 +3684,12 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	}
 	// Temporary tables may only be created in the temp schema (pg_temp),
 	// not in a permanent schema like public.
-	if s.Temporary && s.Name.Schema != "" && !strings.EqualFold(s.Name.Schema, "pg_temp") {
+	if s.Temporary && s.Name.Schema != "" && s.Name.Schema != "pg_temp" {
 		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "cannot create temporary relation in non-temporary schema"}
 	}
 	// Non-temporary, non-unlogged tables created in pg_temp are implicitly
 	// temporary (PG behavior). Unlogged tables may not be in the temp schema.
-	if !s.Temporary && strings.EqualFold(s.Name.Schema, "pg_temp") {
+	if !s.Temporary && s.Name.Schema == "pg_temp" {
 		if s.Unlogged {
 			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "only temporary relations may be created in temporary schemas"}
 		}
@@ -3712,7 +3711,7 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	// CREATE TABLE ctlt1 in ctl_schema context doesn't falsely collide with
 	// public.ctlt1 (which shares the bare "ctlt1" catalog key). M0097-0023.
 	if s.Name.Schema == "" && !s.Temporary {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			s.Name.Schema = ws
 		}
 	}
@@ -3941,7 +3940,7 @@ afterExistsCheck:
 					}
 				}
 				if !found {
-					c := pc
+					c := sharedSerialColumn(o.ctx, parent, pc)
 					// A NO INHERIT not-null constraint on the parent must NOT
 					// propagate to an INHERITS child (constraints.out's
 					// "NOT NULL NO INHERIT" block, right after the
@@ -5574,6 +5573,9 @@ afterExistsCheck:
 			if err := checkFKColumnTypeCompatibility(o.ctx, tbl, fk, c.Type.Name, s.Pos()); err != nil {
 				return err
 			}
+			if err := checkReferencedIndex(o.ctx, fk); err != nil {
+				return err
+			}
 			tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
 		}
 	}
@@ -5608,6 +5610,9 @@ afterExistsCheck:
 			NotValid:          tfk.NotValid,
 			NotEnforced:       tfk.NotEnforced,
 		}
+		if err := checkReferencedIndex(o.ctx, fk); err != nil {
+			return err
+		}
 		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
 	}
 	// Register implicit sequences for SERIAL / BIGSERIAL / SMALLSERIAL columns
@@ -5616,8 +5621,7 @@ afterExistsCheck:
 	// M0097-0009: creates the sequence so nextval() works for default generation.
 	for _, c := range cols {
 		if c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name) {
-			seq := strings.ToLower(s.Name.Name) + "_" + strings.ToLower(c.Name) + "_seq"
-			o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: seq}, tbl, c)
+			o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: o.newColumnSequenceName(tbl, c.Name)}, tbl, c)
 		}
 	}
 
@@ -6850,7 +6854,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	// A temp table lives in pg_temp, never in the search_path's schema.
 	// M0097-0022.
 	if s.Name.Schema == "" && !s.Temporary {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			tbl.Schema = ws
 		}
 	}
@@ -6982,6 +6986,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	cols := make([]catalog.Column, len(parent.Columns))
 	copy(cols, parent.Columns)
 	for i := range cols {
+		cols[i] = sharedSerialColumn(o.ctx, parent, cols[i])
 		cols[i].Inherited = true
 	}
 	// Validate sub-partition key (e.g. PARTITION BY RANGE (c)) against inherited cols.
@@ -7033,7 +7038,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	// resolved writable schema so TablesInSchema() can find it for DROP CASCADE.
 	// M0097-0022.
 	if s.Name.Schema == "" {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			tbl.Schema = ws
 		}
 	}
@@ -7120,43 +7125,14 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 			return err
 		}
 	}
-	// Inherit parent's primary key / unique indexes onto the partition
-	// child (M0100-0005t).  Without these, INSERTs that route to a leaf
-	// never populate any unique index (the parent's index has no entries
-	// because writes go to leaves; the leaf had no indexes pre-fix), so
-	// upsertOp's arbiter probe and insertOp's runtime unique-constraint
-	// check both miss live duplicates on partitioned tables.  We mirror
-	// upstream PG's behaviour of materialising a matching index on each
-	// child partition.  Naming uses the standard auto-generated form
-	// (`<child>_pkey` for PRIMARY, `<child>_<col>_key` for UNIQUE) so
-	// adjacency between catalog/btree state and pg_class is predictable.
+	// The partition gets a copy of each index of the parent (DefineRelation).
+	// An index that is wrong for the parent as a whole is still right here.
 	for _, parentIdx := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-		if s.ForeignServer != "" || parentIdx.Method != "btree" || (!parentIdx.Primary && !parentIdx.Unique) {
+		if s.ForeignServer != "" || parentIdx.Method != "btree" {
 			continue
 		}
-		childIdxName := parser.ObjectName{Schema: s.Name.Schema, Name: partitionCloneIndexName(tbl.Name, parentIdx)}
-		// M0134-0005f: forward the parent constraint index's Deferrable/
-		// InitiallyDeferred/IsConstraint so the clone honours SET CONSTRAINTS
-		// … DEFERRED and appears in pg_constraint — see btreeIndexProps'
-		// doc comment.
-		if err := o.createBTreeIndex(s.Pos(), childIdxName, tbl, parentIdx.Columns, nil, parentIdx.Unique, parentIdx.Primary, parentIdx.NullsNotDistinct, parentIdx.ColDescending, parentIdx.ColNullsFirst, &btreeIndexProps{
-			Deferrable:        parentIdx.Deferrable,
-			InitiallyDeferred: parentIdx.InitiallyDeferred,
-			IsConstraint:      parentIdx.IsConstraint,
-		}); err != nil {
+		if err := o.clonePartitionIndex(s.Pos(), tbl, parentIdx); err != nil {
 			return err
-		}
-		// M0134-0005g: wire the child index's PartitionParentOID (and the
-		// forward map) exactly as the CREATE INDEX cascade / ATTACH PARTITION
-		// index cascade already do (see :6846/:8610) so a deferred
-		// uniqueCheckDeferToCommit lookup can walk child->root to find the
-		// name the user typed in SET CONSTRAINTS (which is the PARENT
-		// constraint's name, not this auto-generated child name).
-		if childIdx, ok2 := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-			childIdx.PartitionParentOID = parentIdx.OID
-			if im, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-				im.RegisterIndexPartitionChild(parentIdx.OID, childIdx.OID)
-			}
 		}
 	}
 	// Create btree indexes for UNIQUE column constraints declared directly on
@@ -7173,58 +7149,6 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		// below (M0143-0003c) picks this up automatically once set.
 		if childIdx, ok := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
 			childIdx.IsConstraint = true
-		}
-	}
-	// Inherit regular (non-PK, non-unique) btree indexes from parent onto the
-	// partition child. PostgreSQL automatically creates matching indexes on each
-	// leaf partition when the parent has non-constraint indexes (e.g. partial
-	// indexes or expression indexes). We clone every non-PK/non-unique btree
-	// parent index and auto-generate a name using the partition name + column
-	// names + "_idx". Expression columns get "expr" as their name part so that
-	// two expression indexes on the same child get "_expr_idx" / "_expr_idx1".
-	for _, parentIdx := range o.ctx.Catalog.IndexesOnTable(parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if s.ForeignServer != "" || parentIdx.Method != "btree" || parentIdx.Primary || parentIdx.Unique {
-			continue
-		}
-		// Expression columns take FigureIndexColname's name, the parent
-		// index's attribute name (generateClonedIndexStmt's indexcolname).
-		nameCols := indexNameColumnsPtr(parentIdx.Columns, parentIdx.ColExprs)
-		childIdxName := parser.ObjectName{
-			Schema: s.Name.Schema,
-			Name:   o.autoIndexNameWithIncludes(tbl, nameCols, nil, "idx"),
-		}
-		// Reconstruct colExprs slice (parallel to parentIdx.Columns).
-		var colExprs []parser.Expr
-		if len(parentIdx.ColExprs) > 0 {
-			colExprs = make([]parser.Expr, len(parentIdx.ColExprs))
-			for i, ep := range parentIdx.ColExprs {
-				if ep != nil {
-					colExprs[i] = *ep
-				}
-			}
-		}
-		if err := o.createBTreeIndex(s.Pos(), childIdxName, tbl, parentIdx.Columns, colExprs, false, false, false, nil, nil); err != nil {
-			return err
-		}
-		// Copy predicate (WHERE clause) and ColExprStrings from parent index.
-		if idx, ok2 := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-			if parentIdx.HasPredicate {
-				idx.HasPredicate = parentIdx.HasPredicate
-				idx.Predicate = parentIdx.Predicate
-				idx.PredicateString = parentIdx.PredicateString
-			}
-			for i, s := range parentIdx.ColExprStrings {
-				if s != "" && i < len(idx.ColExprStrings) {
-					idx.ColExprStrings[i] = s
-				}
-			}
-			// The clone is a partition of the parent index (DefineIndex's
-			// IndexSetParentIndex: pg_inherits row, relispartition), as the
-			// unique-index clone loop above already records. M0149-0001h1a29.
-			idx.PartitionParentOID = parentIdx.OID
-			if im, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-				im.RegisterIndexPartitionChild(parentIdx.OID, idx.OID)
-			}
 		}
 	}
 	// Inherit named CHECK constraints from parent (non-NoInherit only). M0097-0023.
@@ -7642,6 +7566,24 @@ func defaultExprToSQL(e parser.Expr) string {
 			op = " IS NOT DISTINCT FROM "
 		}
 		return defaultExprToSQL(v.Left) + op + defaultExprToSQL(v.Right)
+	case *parser.StarExpr:
+		if v.Table != "" && v.Schema == "" {
+			return pgQuoteIdent(v.Table) + ".*"
+		}
+	case *parser.InExpr:
+		// PG prints `= ANY (ARRAY[...])`, which does not parse to the same tree
+		// here (Quantified).
+		if v.Subquery == nil && v.AnyOp == 0 && !v.Quantified && !v.NotEqualAny {
+			items := make([]string, len(v.List))
+			for i, x := range v.List {
+				items[i] = defaultExprToSQL(x)
+			}
+			op := " IN ("
+			if v.Negated {
+				op = " NOT IN ("
+			}
+			return "(" + defaultExprToSQL(v.Operand) + op + strings.Join(items, ", ") + "))"
+		}
 	}
 	return fmt.Sprintf("%v", e)
 }
@@ -7871,7 +7813,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		o.ctx.AddNotice(fmt.Sprintf("view %q will be a temporary view", s.Name.Name))
 	}
 	if s.Name.Schema == "" && !viewIsTemp {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			s.Name.Schema = ws
 		}
 	}
@@ -8366,7 +8308,7 @@ func matViewsDependingOnRelation(im *catalog.InMemory, target parser.ObjectName,
 		if t.View == nil {
 			continue
 		}
-		if strings.EqualFold(t.Name, target.Name) && strings.EqualFold(t.Schema, target.Schema) {
+		if strings.EqualFold(t.Name, target.Name) && t.Schema == target.Schema {
 			continue // skip the relation itself
 		}
 		if selectRefsViewName(t.View, targetName) {
@@ -8875,13 +8817,12 @@ func functionsDependingOnTable(cat catalog.Catalog, tableName parser.ObjectName)
 		return nil
 	}
 	tblLower := strings.ToLower(tableName.Name)
-	schemaLower := strings.ToLower(tableName.Schema)
 	var result []*catalog.Routine
 	for _, r := range rs.List() {
 		for _, td := range r.TableDeps {
 			if strings.ToLower(td.Name) == tblLower {
 				// Match if schema is unspecified on either side or schemas agree.
-				if schemaLower == "" || td.Schema == "" || strings.ToLower(td.Schema) == schemaLower {
+				if tableName.Schema == "" || td.Schema == "" || td.Schema == tableName.Schema {
 					result = append(result, r)
 					break
 				}
@@ -8898,12 +8839,11 @@ func functionsDependingOnSequence(cat catalog.Catalog, seqName string, seqSchema
 		return nil
 	}
 	seqLower := strings.ToLower(seqName)
-	schemaLower := strings.ToLower(seqSchema)
 	var result []*catalog.Routine
 	for _, r := range rs.List() {
 		for _, sd := range r.SequenceDeps {
 			if strings.ToLower(sd.Name) == seqLower {
-				if schemaLower == "" || sd.Schema == "" || strings.ToLower(sd.Schema) == schemaLower {
+				if seqSchema == "" || sd.Schema == "" || sd.Schema == seqSchema {
 					result = append(result, r)
 					break
 				}
@@ -8913,65 +8853,26 @@ func functionsDependingOnSequence(cat catalog.Catalog, seqName string, seqSchema
 	return result
 }
 
-// columnDefaultsDependingOnSequence returns "column of table" dependency
-// descriptions for every column whose DEFAULT depends on seqName (dropped
-// sequence's bare, lowercased name), covering both implicit
-// SERIAL/IDENTITY-owned sequences (resolved via
-// catalog.FindSequenceOwnedByFunc, which already tracks post-RENAME
-// identity — M0134-0069 bucket 4) and explicit nextval(...) DEFAULT
-// literals. Matches PG's dependency-recording rule (parse_utilcmd.c /
-// pg_depend): only a bare string literal or an explicit ::regclass cast
-// creates a dependency; ::text (or any other cast) does not.
-func columnDefaultsDependingOnSequence(im *catalog.InMemory, seqName parser.ObjectName, dbOid uint32) []struct{ Table, Column string } {
+// columnDefaultsDependingOnSequence returns the columns whose default takes
+// its values from the sequence.
+func columnDefaultsDependingOnSequence(ctx *Context, seq *catalog.Table) []struct{ Table, Column string } {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || seq == nil {
+		return nil
+	}
 	var deps []struct{ Table, Column string }
-	seqBare := strings.ToLower(strings.TrimSpace(seqName.Name))
+	dbOid := ctxSeqDBOid(ctx)
+	name := sequenceName(seq)
 	for _, tbl := range im.AllTables(dbOid) {
 		for i := range tbl.Columns {
 			col := &tbl.Columns[i]
-			if col.Dropped {
-				continue
-			}
-			// 1. Implicit SERIAL/IDENTITY-owned sequence.
-			colTypeLow := strings.ToLower(col.Type.Name)
-			isSerial := colTypeLow == "serial" || colTypeLow == "serial4" || colTypeLow == "bigserial" || colTypeLow == "serial8" || colTypeLow == "smallserial" || colTypeLow == "serial2"
-			if col.IdentityColumn || isSerial {
-				if curName, ok := catalog.FindSequenceOwnedByFunc(tbl.Name+"."+col.Name, dbOid); ok {
-					if strings.EqualFold(curName, seqBare) {
-						deps = append(deps, struct{ Table, Column string }{Table: tbl.Name, Column: col.Name})
-					}
-				}
-				continue
-			}
-			// 2. Explicit nextval(...) DEFAULT literal.
-			if col.DefaultExpr == nil {
-				continue
-			}
-			fc, ok := col.DefaultExpr.(*parser.FuncCall)
-			if !ok || !strings.EqualFold(fc.Name.Name, "nextval") || len(fc.Args) < 1 {
-				continue
-			}
-			arg := fc.Args[0]
-			if cast, ok2 := arg.(*parser.CastExpr); ok2 {
-				// Only ::regclass creates a dependency; ::text (or any other
-				// cast) is exempt — do NOT unwrap in that case.
-				if !strings.EqualFold(cast.Type.Name, "regclass") {
-					continue
-				}
-				arg = cast.Operand
-			}
-			sc, ok3 := arg.(*parser.StringConst)
-			if !ok3 {
-				continue
-			}
-			litName := sc.Value
-			bareName := litName
-			if idx := strings.LastIndex(litName, "."); idx >= 0 {
-				bareName = litName[idx+1:]
-			}
-			if strings.EqualFold(strings.TrimSpace(bareName), seqBare) {
-				deps = append(deps, struct{ Table, Column string }{Table: tbl.Name, Column: col.Name})
+			if !col.Dropped && (col.IdentityColumn || catalog.IsSerialTypeName(col.Type.Name)) && columnSequence(im, tbl, col.Name, dbOid) == name {
+				deps = append(deps, struct{ Table, Column string }{tbl.Name, col.Name})
 			}
 		}
+	}
+	for _, d := range sequenceDefaults(ctx, seq) {
+		deps = append(deps, struct{ Table, Column string }{d.table.Name, d.column})
 	}
 	return deps
 }
@@ -9167,10 +9068,10 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	// ALTER SEQUENCE ... OWNED BY table.col, or SERIAL column defaults).
 	// B1.3b: kind-66 retired — the pg_sequence/pg_class heap deletes below
 	// ARE the journal for every implicit sequence the table owned.
-	for _, seqName := range dropSequencesOwnedByTable(func(name string) {
-		saveSequences(o.ctx, false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), name)
-	}, tbl.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		o.dropOwnedSequenceRelation(seqName)
+	for _, seq := range ownedSequences(o.ctx.Catalog, tbl.OID, "", ctxSeqDBOid(o.ctx)) {
+		saveSequences(o.ctx, false, ctxSeqDBOid(o.ctx), seq)
+		DropSequence(seq, ctxSeqDBOid(o.ctx))
+		o.dropOwnedSequenceRelation(seq)
 	}
 	// If this table was shadowing a permanent one, restore it. M0097-0003.
 	restoreTempShadow(o.ctx, strings.ToLower(name.Name))
@@ -9231,6 +9132,9 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 				return err
 			}
 		}
+	}
+	if err := removeInternalTriggers(o.ctx, func(t *catalog.Trigger) bool { return t.ConstrRelOID == relOID }); err != nil {
+		return err
 	}
 	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && isDefaultPartition(tbl) {
 		if parent, ok := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(tbl.DBOid)); ok {
@@ -9711,6 +9615,8 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		ColCollations:    parentIdx.ColCollations,
 		Fillfactor:       s.Fillfactor,
 		DeduplicateItems: s.DeduplicateItems,
+		// pg_dump and DROP INDEX treat the tree as one object.
+		PartitionParentOID: parentIdx.OID,
 	}
 	invalidateParent := false
 	for _, childTbl := range im.PartitionChildren(parentTbl.OID, catalog.NamespaceDBOid(parentTbl.DBOid)) {
@@ -9722,8 +9628,9 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		// one — even an invalid one, which then invalidates the parent
 		// (`invalidate_parent`). M0148-0001c3a8a.
 		if existing := o.matchingUnattachedIndex(childTbl, parentIdx); existing != nil {
-			existing.PartitionParentOID = parentIdx.OID
-			im.RegisterIndexPartitionChild(parentIdx.OID, existing.OID)
+			if err := setIndexParent(o.ctx, existing, parentIdx.OID); err != nil {
+				return err
+			}
 			if existing.Invalid {
 				invalidateParent = true
 			}
@@ -9740,12 +9647,6 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 		if !ok2 {
 			continue
 		}
-		// Attach to the immediate parent index. pg_inherits then renders the
-		// child as inheriting from the parent index, so an external pg_dump
-		// recreates it implicitly via the parent CREATE INDEX (no standalone
-		// statement) and DROP/lock walks treat the tree as one object.
-		childIdx.PartitionParentOID = parentIdx.OID
-		im.RegisterIndexPartitionChild(parentIdx.OID, childIdx.OID)
 		// HasPredicate/PredicateString/IncludeColumns/ColOpClasses/
 		// ColCollations/Fillfactor/DeduplicateItems are already set by
 		// createBTreeIndex above (before its WAL emission, via
@@ -9801,7 +9702,7 @@ func (o *ddlOp) createPartitionChildIndexes(s *parser.CreateIndexStmt, parentTbl
 // already a partition of another index; nil when there is none.
 func (o *ddlOp) matchingUnattachedIndex(childTbl *catalog.Table, parentIdx *catalog.Index) *catalog.Index {
 	for _, cand := range indexesInOIDOrder(o.ctx.Catalog.IndexesOnTable(childTbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))) {
-		if cand == nil || cand.OID == parentIdx.OID || cand.PartitionParentOID != 0 || cand.IsConstraint {
+		if cand == nil || cand.OID == parentIdx.OID {
 			continue
 		}
 		if attachIndexMatches(parentIdx, cand) {
@@ -9885,12 +9786,21 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 
 	flagInval := false
 	droppedOIDs := make([]uint32, 0, len(s.Names))
-	for _, name := range s.Names {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	im, isIM := underlyingInMemory(o.ctx.Catalog)
+	withParent := map[uint32]bool{} // partitions of an index in the list
+	queued := map[string]bool{}     // their names
+	for queue := slices.Clone(s.Names); len(queue) > 0; {
+		name := queue[0]
+		queue = queue[1:]
 		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
 			continue
 		}
-		idx, ok := o.ctx.Catalog.LookupIndex(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		idx, ok := o.ctx.Catalog.LookupIndex(name, dbOid)
 		if !ok {
+			if queued[name.String()] {
+				continue // in the list, too
+			}
 			if s.IfExists {
 				// Use just the index name (not schema-qualified) to match PostgreSQL's notice format.
 				o.ctx.AddNotice(fmt.Sprintf("index %q does not exist, skipping", name.Name))
@@ -9904,6 +9814,17 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		// still depends on the index). The constraint name == index name for all
 		// three kinds (goopg invariant). Fires for plain and CONCURRENTLY drops
 		// alike (both reach this loop).
+		if idx.PartitionParentOID != 0 && !withParent[idx.OID] && isIM {
+			parent, ok := im.LookupIndexByOID(idx.PartitionParentOID, dbOid)
+			if ok && !slices.ContainsFunc(s.Names, func(n parser.ObjectName) bool {
+				other, ok := o.ctx.Catalog.LookupIndex(n, dbOid)
+				return ok && other.OID == parent.OID
+			}) {
+				return &ExecError{Code: "2BP01", Pos: s.Pos(),
+					Message: fmt.Sprintf("cannot drop index %s because index %s requires it", idx.Name, parent.Name),
+					Hint:    fmt.Sprintf("You can drop index %s instead.", parent.Name)}
+			}
+		}
 		if idx.IsConstraint || idx.IsExclusion {
 			return &ExecError{
 				Code:    "2BP01",
@@ -9936,6 +9857,15 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		dropOID := idx.OID
 		dropSchema := idx.Schema
 		dropName := idx.Name
+		if isIM {
+			for _, child := range im.IndexPartitionChildren(idx.OID, dbOid) {
+				if !withParent[child.OID] {
+					n := parser.ObjectName{Schema: child.Schema, Name: child.Name}
+					withParent[child.OID], queued[n.String()] = true, true
+					queue = append(queue, n)
+				}
+			}
+		}
 		// Explicit transaction: defer the real removal to COMMIT (see the
 		// transactional-DDL note above). M0118-0008.
 		if deferSess != nil {
@@ -10239,7 +10169,7 @@ func (o *ddlOp) lockDropIndexChildren(idx *catalog.Index) error {
 	visited := make(map[uint32]bool)
 	var rec func(parentOID uint32) error
 	rec = func(parentOID uint32) error {
-		for _, ci := range im.IndexPartitionChildren(parentOID) {
+		for _, ci := range im.IndexPartitionChildren(parentOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 			if ci == nil || visited[ci.OID] {
 				continue
 			}
@@ -10551,12 +10481,19 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		if err := o.requireSchema(s.SetSchema, 0); err != nil {
 			return err
 		}
-		oldSchema, oldBare := tbl.Schema, tbl.Name
+		var defaults []sequenceDefault
+		oldRegistered := sequenceName(tbl)
+		if tbl.IsSequence {
+			defaults = sequenceDefaults(o.ctx, tbl)
+		}
+		if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
+			return err
+		}
 		// Re-key the relation (and its indexes) under the new schema: a bare
 		// tbl.Schema assignment left the catalog map keyed by the old
 		// qualified name, so `newschema.t` did not resolve afterwards
 		// (AlterTableNamespaceInternal). M0149-0053b.
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !tbl.IsSequence {
+		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
 			if err := im.SetTableSchema(tbl, s.SetSchema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				if errors.Is(err, catalog.ErrRelationExistsInSchema) {
 					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", tbl.Name, s.SetSchema)}
@@ -10566,45 +10503,32 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		} else {
 			tbl.Schema = s.SetSchema
 		}
-		if tbl.IsSequence {
-			// Mirror the AlterTableRenameTable cascade below: the sequence
-			// registry key is schema-qualified, so a bare tbl.Schema update
-			// alone would leave nextval()/etc. resolving the OLD schema
-			// name. DU-002 slice 439 (ALTER SEQUENCE ... SET SCHEMA).
-			qualName := func(schema, name string) string {
-				if schema == "" {
-					return name
-				}
-				return schema + "." + name
+		if catalogHeapSyncAvailable(o.ctx) {
+			// The schema is in the rows of the indexes, constraints and the row
+			// type, too.
+			if err := rewriteTableCatalogRows(o.ctx, tbl); err != nil {
+				return err
 			}
-			oldFull := qualName(oldSchema, oldBare)
-			newFull := qualName(s.SetSchema, oldBare)
-			dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-			saveSequences(o.ctx, false, dbOid, oldFull, oldBare, newFull)
-			if RenameSequence(oldFull, newFull, dbOid) || RenameSequence(oldBare, newFull, dbOid) {
-				if o.ctx.WAL != nil {
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), dbOid) // B1.3: pg_sequence heap row
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldBare)), dbOid) // B1.3: pg_sequence heap row
-				}
-				WALLogSequenceState(o.ctx, newFull)
-				capturedNewFull := newFull
-				tbl.VirtualRows = func() [][]string {
-					lv, lc, called, ok2 := SequenceRowData(capturedNewFull, dbOid)
-					if !ok2 {
-						return nil
-					}
-					calledStr := "f"
-					if called {
-						calledStr = "t"
-					}
-					return [][]string{{
-						fmt.Sprintf("%d", lv),
-						fmt.Sprintf("%d", lc),
-						calledStr,
-					}}
+			for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, ctxSeqDBOid(o.ctx)) {
+				if err := resyncIndexClassHeapRow(o.ctx, idx); err != nil {
+					return err
 				}
 			}
 		}
+		if tbl.IsSequence {
+			return o.sequenceMoved(tbl, oldRegistered, defaults)
+		}
+		// AlterSeqNamespaces
+		for _, name := range ownedSequences(o.ctx.Catalog, tbl.OID, "", ctxSeqDBOid(o.ctx)) {
+			seq := sequenceRelation(o.ctx.Catalog, name, ctxSeqDBOid(o.ctx))
+			move := *s
+			move.Foreign = false // of a foreign table, too
+			move.Name = parser.ObjectName{Schema: seq.Schema, Name: seq.Name}
+			if err := o.execAlterTable(&move); err != nil {
+				return err
+			}
+		}
+
 		return nil
 	}
 	// Handle ENABLE/DISABLE TRIGGER — a semantic no-op in v0, but it takes a
@@ -10667,7 +10591,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 	tbl, ok := o.lookupTableWithSearch(s.Name)
 	if !ok {
 		// Not a heap table — check if it's an index.
-		if idx, isIdx := o.ctx.Catalog.LookupIndex(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); isIdx {
+		if idx, isIdx := o.lookupIndexWithSearch(s.Name); isIdx {
 			for _, act := range s.Actions {
 				if act.Kind == parser.AlterTableAlterColumnSet || act.Kind == parser.AlterTableAlterColumnReset {
 					verb := "SET"
@@ -10691,16 +10615,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				if act.Kind == parser.AlterIndexAttachPartition {
-					childName := parser.ObjectName{Name: act.ChildIndexName}
-					childIdx, ok2 := o.ctx.Catalog.LookupIndex(childName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					if ok2 {
-						childIdx.PartitionParentOID = idx.OID
-						if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-							im2.RegisterIndexPartitionChild(idx.OID, childIdx.OID)
-							if err := o.validatePartitionedIndex(im2, idx); err != nil {
-								return err
-							}
-						}
+					if err := o.attachPartitionIndex(idx, act.ChildIndex); err != nil {
+						return err
 					}
 				}
 				if act.Kind == parser.AlterIndexSetReloptions {
@@ -10780,25 +10696,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 			return nil
 		}
-		// Fallback: implicit sequences (from SERIAL columns) have no catalog entry.
-		// Handle RENAME TABLE on them via the sequence registry directly.
-		for _, act := range s.Actions {
-			if act.Kind == parser.AlterTableRenameTable {
-				oldName := s.Name.Name
-				newName := act.NewName
-				dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				saveSequences(o.ctx, false, dbOid, oldName, "public."+oldName, newName)
-				if RenameSequence(oldName, newName, dbOid) || RenameSequence("public."+oldName, newName, dbOid) {
-					// Restart persistence: retire the old name and log the
-					// renamed sequence's state under the new one.
-					if o.ctx.WAL != nil {
-						dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldName)), dbOid) // B1.3: pg_sequence heap row
-					}
-					WALLogSequenceState(o.ctx, newName)
-					return nil
-				}
-			}
-		}
 		// ALTER TABLE/INDEX pg_toast.<name> RENAME TO <new> — a synthetic TOAST
 		// relation or its unique btree index. These rows live only in the pg_class/
 		// pg_index virtual builders (not c.tables), so there is no real row to
@@ -10807,7 +10704,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// deterministic names so REINDEX … CONCURRENTLY can address them. Requires
 		// allow_system_table_mods in PostgreSQL; the spec sets it. M0118-0008
 		// TOAST-exposure slice 4 (design 0118-0087).
-		if im, okIM := o.ctx.Catalog.(*catalog.InMemory); okIM && strings.EqualFold(s.Name.Schema, "pg_toast") {
+		if im, okIM := o.ctx.Catalog.(*catalog.InMemory); okIM && s.Name.Schema == "pg_toast" {
 			for _, act := range s.Actions {
 				if act.Kind != parser.AlterTableRenameTable {
 					continue
@@ -10916,7 +10813,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					return err
 				}
 			}
-			if err := o.execAlterTableAddPrimaryKey(tbl, act, s.Only); err != nil {
+			if err := o.withPartitionIndexes(tbl, act.Pos(), s.Only, func() error { return o.execAlterTableAddPrimaryKey(tbl, act, s.Only) }); err != nil {
 				return err
 			}
 		case parser.AlterTableAddUnique:
@@ -10925,7 +10822,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					return err
 				}
 			}
-			if err := o.execAlterTableAddUnique(tbl, act); err != nil {
+			if err := o.withPartitionIndexes(tbl, act.Pos(), s.Only, func() error { return o.execAlterTableAddUnique(tbl, act) }); err != nil {
 				return err
 			}
 		case parser.AlterTableAddExclude:
@@ -11020,6 +10917,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				NotEnforced:     act.FKNotEnforced,
 
 				InitiallyDeferred: act.InitiallyDeferred,
+			}
+			if err := checkReferencedIndex(o.ctx, fk); err != nil {
+				return err
 			}
 			// 23503 existing-row scan: unless NOT VALID, ADD FOREIGN KEY validates
 			// existing rows before registering (validateForeignKeyConstraint,
@@ -11543,89 +11443,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if parentIdx.Method != "btree" || childTbl.ForeignServerName != "" {
 					continue
 				}
-				// AttachPartitionEnsureIndexes (tablecmds.c): a child index
-				// matching the parent's (CompareIndexInfo — columns,
-				// uniqueness, expressions, predicate) that is not yet a
-				// partition of another index is ATTACHED to it
-				// (IndexSetParentIndex); otherwise a clone is built. goopg used
-				// to skip a match without linking it, and to ignore non-unique
-				// parent indexes entirely. M0149-0001h1a29.
-				var matched *catalog.Index
-				for _, childIdx := range o.ctx.Catalog.IndexesOnTable(childTbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					// AttachPartitionEnsureIndexes skips an invalid index
-					// ("If this index is invalid, can't use it") and builds
-					// a clone instead. M0148-0001c3a8a.
-					if childIdx.PartitionParentOID != 0 || childIdx.Invalid || !attachIndexMatches(parentIdx, childIdx) {
-						continue
-					}
-					matched = childIdx
-					break
-				}
-				if matched != nil {
-					matched.PartitionParentOID = parentIdx.OID
-					if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-						im2.RegisterIndexPartitionChild(parentIdx.OID, matched.OID)
-					}
-					continue
-				}
-				if !parentIdx.Primary && !parentIdx.Unique {
-					nameCols := indexNameColumnsPtr(parentIdx.Columns, parentIdx.ColExprs)
-					cloneName := parser.ObjectName{Schema: childTbl.Schema, Name: o.autoIndexNameWithIncludes(childTbl, nameCols, nil, "idx")}
-					var colExprs []parser.Expr
-					if len(parentIdx.ColExprs) > 0 {
-						colExprs = make([]parser.Expr, len(parentIdx.ColExprs))
-						for i, ep := range parentIdx.ColExprs {
-							if ep != nil {
-								colExprs[i] = *ep
-							}
-						}
-					}
-					if err := o.createBTreeIndex(act.Pos(), cloneName, childTbl, parentIdx.Columns, colExprs, false, false, false, nil, nil); err != nil {
-						return err
-					}
-					if clone, ok2 := o.ctx.Catalog.LookupIndex(cloneName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-						if parentIdx.HasPredicate {
-							clone.HasPredicate = parentIdx.HasPredicate
-							clone.Predicate = parentIdx.Predicate
-							clone.PredicateString = parentIdx.PredicateString
-						}
-						clone.PartitionParentOID = parentIdx.OID
-						if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-							im2.RegisterIndexPartitionChild(parentIdx.OID, clone.OID)
-						}
-						// AttachPartitionEnsureIndexes builds the clone with
-						// DefineIndex, which recurses into a partitioned
-						// partition's own partitions (attaching a matching
-						// index there or building one). M0148-0001c3a8a.
-						if childTbl.PartitionMethod != "" {
-							var pred optimizer.Expr
-							if clone.HasPredicate {
-								pred, _ = optimizer.ResolveIndexPredicateOf(clone, childTbl)
-							}
-							sub := &parser.CreateIndexStmt{Columns: parentIdx.Columns, ColExprs: colExprs,
-								HasPredicate: parentIdx.HasPredicate, Predicate: parentIdx.Predicate}
-							if err := o.createPartitionChildIndexes(sub, childTbl, clone, pred); err != nil {
-								return err
-							}
-						}
-					}
-					continue
-				}
-				childIdxName := parser.ObjectName{Schema: childTbl.Schema, Name: partitionCloneIndexName(childTbl.Name, parentIdx)}
-				// M0134-0005f: same forwarding as the PARTITION OF clone loop
-				// above — see btreeIndexProps' doc comment.
-				_ = o.createBTreeIndex(act.Pos(), childIdxName, childTbl, parentIdx.Columns, nil, parentIdx.Unique, parentIdx.Primary, parentIdx.NullsNotDistinct, parentIdx.ColDescending, parentIdx.ColNullsFirst, &btreeIndexProps{
-					Deferrable:        parentIdx.Deferrable,
-					InitiallyDeferred: parentIdx.InitiallyDeferred,
-					IsConstraint:      parentIdx.IsConstraint,
-				})
-				// M0134-0005g: wire PartitionParentOID/forward map — same
-				// idiom as the PARTITION OF clone loop above.
-				if newChildIdx, ok2 := o.ctx.Catalog.LookupIndex(childIdxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 {
-					newChildIdx.PartitionParentOID = parentIdx.OID
-					if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
-						im2.RegisterIndexPartitionChild(parentIdx.OID, newChildIdx.OID)
-					}
+				if err := o.ensurePartitionIndex(act.Pos(), childTbl, parentIdx); err != nil {
+					return err
 				}
 			}
 		case parser.AlterTableDetachPartition:
@@ -11802,6 +11621,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				wasDefault := isDefaultPartition(childTbl)
 				childTbl.PartitionParentOID = 0
 				childTbl.PartitionBounds = nil
+				if err := o.detachPartitionIndexes(childTbl); err != nil {
+					return err
+				}
 				if wasDefault {
 					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 						return err
@@ -11859,6 +11681,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				wasDefault := isDefaultPartition(childTbl)
 				childTbl.PartitionParentOID = 0
 				childTbl.PartitionBounds = nil
+				if err := o.detachPartitionIndexes(childTbl); err != nil {
+					return err
+				}
 				if wasDefault {
 					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 						return err
@@ -11878,134 +11703,21 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				im.ClearPartitionDetachPending(childTbl.OID)
 			}
 
-		case parser.AlterIndexAttachPartition:
-			// ALTER INDEX parent ATTACH PARTITION child — register index partition hierarchy.
-			// Both parent and child must already exist as index catalog entries. M0097-0023.
-			parentName := parser.ObjectName{Name: act.ConstraintName}
-			parentIdx, ok := o.ctx.Catalog.LookupIndex(parentName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				break
-			}
-			childName := parser.ObjectName{Name: act.ChildIndexName}
-			childIdx, ok := o.ctx.Catalog.LookupIndex(childName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			if !ok {
-				break
-			}
-			childIdx.PartitionParentOID = parentIdx.OID
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-				im.RegisterIndexPartitionChild(parentIdx.OID, childIdx.OID)
-			}
 		case parser.AlterTableRenameTable:
 			newName := act.NewName
-			oldBare := tbl.Name // capture before RenameTable updates tbl.Name
+			var defaults []sequenceDefault
+			oldRegistered := sequenceName(tbl)
+			if tbl.IsSequence {
+				defaults = sequenceDefaults(o.ctx, tbl)
+			}
 			oldObjName := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
 			if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
 			}
 			if tbl.IsSequence {
-				// Build qualified names; fall back to bare name when schema is empty.
-				qualName := func(schema, name string) string {
-					if schema == "" {
-						return name
-					}
-					return schema + "." + name
-				}
-				oldFull := qualName(tbl.Schema, oldBare)
-				newFull := qualName(tbl.Schema, newName)
-				seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				saveSequences(o.ctx, false, seqDBOid, oldFull, oldBare, newFull)
-				if !RenameSequence(oldFull, newFull, seqDBOid) {
-					RenameSequence(oldBare, newFull, seqDBOid)
-				}
-				// Restart persistence: retire the old name and log the renamed
-				// sequence's state under the new one (both name forms — the
-				// registry may hold either the bare or qualified key).
-				if o.ctx.WAL != nil {
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), seqDBOid) // B1.3: pg_sequence heap row
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldBare)), seqDBOid) // B1.3: pg_sequence heap row
-				}
-				WALLogSequenceState(o.ctx, newFull)
-				// Regenerate the VirtualRows closure to reference the new registry key.
-				capturedNewFull := newFull
-				tbl.VirtualRows = func() [][]string {
-					lv, lc, called, ok2 := SequenceRowData(capturedNewFull, seqDBOid)
-					if !ok2 {
-						return nil
-					}
-					calledStr := "f"
-					if called {
-						calledStr = "t"
-					}
-					return [][]string{{
-						fmt.Sprintf("%d", lv),
-						fmt.Sprintf("%d", lc),
-						calledStr,
-					}}
-				}
-				// M0134-0069 B4: propagate the rename to every OTHER table's
-				// column DEFAULT that names this sequence via nextval(...).
-				// goopg's Column.DefaultExpr stores the sequence reference by
-				// name literal (unlike PG, whose pg_attrdef.adbin is OID-based
-				// via the dependency system — ruleutils.c resolves the OID to
-				// the current name at print time, so PG needs no textual
-				// fixup here). Without this, INSERT against a column whose
-				// DEFAULT still names the old sequence 42P01s after the
-				// rename. Skips the sequence's own row (a sequence has no
-				// nextval-DEFAULT columns of its own) and SET SCHEMA (a
-				// separate, already-known out-of-scope gap).
-				if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-					for _, other := range im.AllTables(seqDBOid) {
-						if other.OID == tbl.OID {
-							continue
-						}
-						touched := false
-						for i := range other.Columns {
-							col := &other.Columns[i]
-							if col.Dropped || col.DefaultExpr == nil {
-								continue
-							}
-							fc, ok3 := col.DefaultExpr.(*parser.FuncCall)
-							if !ok3 || !strings.EqualFold(fc.Name.Name, "nextval") || len(fc.Args) == 0 {
-								continue
-							}
-							arg := fc.Args[0]
-							if cast, ok4 := arg.(*parser.CastExpr); ok4 {
-								arg = cast.Operand
-							}
-							sc, ok5 := arg.(*parser.StringConst)
-							if !ok5 {
-								continue
-							}
-							litName := sc.Value
-							litSchema := ""
-							bareName := litName
-							if idx := strings.LastIndex(litName, "."); idx >= 0 {
-								litSchema = litName[:idx]
-								bareName = litName[idx+1:]
-							}
-							// Match against the old sequence's bare name,
-							// case-insensitively, whether or not the literal
-							// carried a schema prefix (a bare literal with no
-							// schema still refers to this sequence when
-							// resolved against the target table's own
-							// schema).
-							if !strings.EqualFold(strings.TrimSpace(bareName), oldBare) {
-								continue
-							}
-							if litSchema == "" {
-								sc.Value = newName
-							} else {
-								sc.Value = litSchema + "." + newName
-							}
-							touched = true
-						}
-						if touched {
-							if syncErr := syncTableToCatalogHeap(o.ctx, other); syncErr != nil {
-								return fmt.Errorf("DDL catalog sync (sequence rename default fixup): %w", syncErr)
-							}
-						}
-					}
+				if err := o.sequenceMoved(tbl, oldRegistered, defaults); err != nil {
+					return err
 				}
 			}
 			// 02e item B: persist the new relname to the pg_class heap. Without
@@ -15076,6 +14788,9 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 				// the old tbl.OID-keyed lookup was scoped to DefaultDBOid and
 				// silently no-opped for a table in any other database.
 				im.DropForeignKeyConstraint(tbl, act.ConstraintName)
+				if err := removeInternalTriggers(o.ctx, func(t *catalog.Trigger) bool { return t.ConstraintOID == fk.OID }); err != nil {
+					return err
+				}
 			}
 			// R126: drop the heap row too, or the FK comes BACK at the next
 			// restart — a resurrected constraint being strictly worse than a
@@ -16017,6 +15732,8 @@ type btreeIndexProps struct {
 	Deferrable        bool
 	InitiallyDeferred bool
 	IsConstraint      bool
+	// PartitionParentOID is the partitioned index this one is a partition of.
+	PartitionParentOID uint32
 	// Concurrent marks a CREATE INDEX CONCURRENTLY build. PG commits the
 	// catalog entry (indisready = indisvalid = false, empty storage) before
 	// it builds, so a build error leaves that INVALID index behind
@@ -16142,6 +15859,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 		idx.Deferrable = xp.Deferrable
 		idx.InitiallyDeferred = xp.InitiallyDeferred
 		idx.IsConstraint = xp.IsConstraint
+		idx.PartitionParentOID = xp.PartitionParentOID
 		if xp.IsExclusion {
 			// M0134-0005af: must be set BEFORE bulkBuildBTreeFull below so
 			// collectBTreeEntries' checkDup duplicate scan can see it and pick
@@ -18003,46 +17721,19 @@ func btreeKeyTypeRejectionError(typName string, pos int) *ExecError {
 	return &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("btree v0 only supports int4 / numeric keys, got %q", typName)}
 }
 
-// restartTruncatedSequences is TRUNCATE … RESTART IDENTITY's sequence half
-// (ExecuteTruncateGuts → ResetSequence over getOwnedSequences) for one
-// table: the serial / identity sequence of each column, a sequence its
-// DEFAULT nextval()s, and — PG's actual rule — every sequence OWNED BY one
-// of its columns (ALTER SEQUENCE … OWNED BY t.c, which the naming-convention
-// lookup missed). restore, when non-nil, records the old counter so a
-// ROLLBACK of the explicit transaction can undo the reset. Shared by the
-// TRUNCATE statement and the logical-replication apply of a Truncate
-// message with RESTART IDENTITY (apply_handle_truncate). M0149-0047.
+// restartTruncatedSequences resets the sequences that belong to columns of the
+// table (getOwnedSequences). restore, when non-nil, records the old counters
+// for ROLLBACK. TRUNCATE and the apply of a replicated Truncate share it.
 func restartTruncatedSequences(ctx *Context, tbl *catalog.Table, seqDBOid uint32, restore *BasicSession) {
-	seen := map[string]bool{}
-	reset := func(seqName string) {
-		if seqName == "" || seen[seqName] {
-			return
-		}
-		seen[seqName] = true
+	for _, name := range ownedSequences(ctx.Catalog, tbl.OID, "", seqDBOid) {
 		if restore != nil {
-			if oldCurr, oldCalled, ok := GetSequenceCurrentValue(seqName, seqDBOid); ok {
-				restore.RecordSeqRestore(SeqRestoreEntry{Name: seqName, OldCurr: oldCurr, OldCalled: oldCalled, DBOid: seqDBOid})
+			if curr, called, ok := GetSequenceCurrentValue(name, seqDBOid); ok {
+				restore.RecordSeqRestore(SeqRestoreEntry{Name: name, OldCurr: curr, OldCalled: called, DBOid: seqDBOid})
 			}
 		}
-		if ResetSequence(seqName, seqDBOid) {
-			// Restart persistence: the reset counter must survive a
-			// restart too. See RecordKindSequenceState.
-			WALLogSequenceState(ctx, seqName)
+		if ResetSequence(name, seqDBOid) {
+			WALLogSequenceState(ctx, name)
 		}
-	}
-	for _, col := range tbl.Columns {
-		if col.Dropped {
-			continue
-		}
-		colTypeLow := strings.ToLower(col.Type.Name)
-		isSerial := colTypeLow == "serial" || colTypeLow == "serial4" || colTypeLow == "bigserial" || colTypeLow == "serial8" || colTypeLow == "smallserial" || colTypeLow == "serial2"
-		if isSerial || col.IdentityColumn {
-			reset(strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_seq")
-		} else {
-			// Column uses an explicit nextval(seqname) default — reset the referenced sequence.
-			reset(extractNextvalSeqNameFromExpr(col.DefaultExpr))
-		}
-		reset(FindSequenceOwnedBy(strings.ToLower(tbl.Name)+"."+strings.ToLower(col.Name), seqDBOid))
 	}
 }
 
@@ -18499,34 +18190,6 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 		return err
 	}
 	return o.dropTableByRef(name, tbl, false)
-}
-
-// extractNextvalSeqNameFromExpr extracts the sequence name from a nextval() AST expression.
-// Returns "" if the expression is not a nextval() call.
-func extractNextvalSeqNameFromExpr(expr parser.Expr) string {
-	if expr == nil {
-		return ""
-	}
-	fc, ok := expr.(*parser.FuncCall)
-	if !ok || !strings.EqualFold(fc.Name.Name, "nextval") || len(fc.Args) == 0 {
-		return ""
-	}
-	// Handle nextval('seqname') and nextval('seqname'::regclass)
-	arg := fc.Args[0]
-	// Unwrap cast if present: nextval('seqname'::regclass)
-	if cast, ok2 := arg.(*parser.CastExpr); ok2 {
-		arg = cast.Operand
-	}
-	sc, ok := arg.(*parser.StringConst)
-	if !ok {
-		return ""
-	}
-	name := sc.Value
-	// Strip schema prefix.
-	if idx := strings.LastIndex(name, "."); idx >= 0 {
-		name = name[idx+1:]
-	}
-	return strings.ToLower(strings.TrimSpace(name))
 }
 
 // truncateTableAndPartitions truncates a single table's heap + indexes and
@@ -20560,6 +20223,7 @@ func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax sto
 	stampForeignTableRows(ctx, relOID, xmax)
 	// M0149-0122: and its row-level security policies.
 	stampPolicyRowsOfTable(ctx, dbOid, relOID, xmax)
+	stampTriggerRowsOfTable(ctx, dbOid, relOID, xmax)
 }
 
 // syncEnumTypeToCatalogHeap writes a single pg_type row for an enum type into
@@ -21254,6 +20918,9 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 				return fmt.Errorf("pg_policy %q: %w", tbl.Policies[i].Name, err)
 			}
 		}
+		if err := writeTriggerRows(ctx, tbl); err != nil {
+			return err
+		}
 	}
 
 	// B5 Slice C: a view / materialized view's defining SELECT now journals as a
@@ -21550,6 +21217,11 @@ func syncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
 	if err != nil {
 		return fmt.Errorf("pg_index: %w", err)
 	}
+	if idx.PartitionParentOID != 0 {
+		if err := writeInheritsRow(ctx, idx.OID, idx.PartitionParentOID, 1); err != nil {
+			return fmt.Errorf("pg_inherits for index: %w", err)
+		}
+	}
 	// AI-20260810-011258-003 blocker #8: index the pg_index row. PG's
 	// RelationGetIndexList discovers a relation's indexes ONLY through
 	// pg_index_indrelid_index (2678) and then resolves each row through the
@@ -21830,6 +21502,10 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err != nil {
 		return err
 	}
+	whenSQL := s.WhenSQL
+	if whenExpr != s.WhenExpr {
+		whenSQL = "" // with operators by name
+	}
 	trig := catalog.Trigger{
 		Name:               s.Name,
 		OID:                o.ctx.Catalog.AllocOID(),
@@ -21843,30 +21519,60 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		OldTransitionTable: s.OldTransitionTable,
 		NewTransitionTable: s.NewTransitionTable,
 		WhenExpr:           whenExpr,
+		WhenSQL:            whenSQL,
 		ForEachRow:         s.ForEachRow,
 		FuncName:           s.FuncName.Name,
 		FuncSchema:         s.FuncName.Schema,
 		Args:               append([]string(nil), s.FuncArgs...),
 	}
+	oid, fn, err := triggerFunction(o.ctx, s.FuncName)
+	if err != nil {
+		return err
+	}
+	trig.FuncOID = oid
+	if fn != nil {
+		if err := checkRoutineExecute(o.ctx, fn, s.FuncName.String()); err != nil {
+			return err
+		}
+		if !strings.EqualFold(fn.ReturnType.Name, "trigger") {
+			return &ExecError{Code: "42P17", Message: fmt.Sprintf("function %s must return type trigger", s.FuncName.String())}
+		}
+		trig.FuncName, trig.FuncSchema = fn.Name, fn.Schema
+	}
+	if slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("trigger \"%s\" for relation \"%s\" already exists", s.Name, tbl.Name)}
+	}
+	for i, c := range trig.UpdateColumns {
+		if columnNumber(tbl, c) < 0 {
+			return &ExecError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", c, tbl.Name)}
+		}
+		if slices.Contains(trig.UpdateColumns[:i], c) {
+			return &ExecError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", c)}
+		}
+	}
 	// A CONSTRAINT TRIGGER carries an implicit pg_constraint row (contype 't');
 	// allocate its OID so pg_trigger.tgconstraint is non-zero and
 	// pg_get_triggerdef recognises the trigger as a constraint trigger. DU-002
 	// slice 327.
-	if err := checkRoutineExecute(o.ctx, lookupTriggerRoutine(o.ctx, &trig), s.FuncName.String()); err != nil {
-		return err
-	}
 	if s.IsConstraint {
 		trig.ConstraintOID = o.ctx.Catalog.AllocOID()
 	}
-	// Remove any existing trigger with the same name on this table.
-	filtered := tbl.Triggers[:0]
-	for _, t := range tbl.Triggers {
-		if t.Name != s.Name {
-			filtered = append(filtered, t)
+	first := len(tbl.Triggers)+len(tbl.InternalTriggers) == 0
+	was := tbl.Triggers
+	recordCatalogUndo(o.ctx, func() { tbl.Triggers = was })
+	tbl.Triggers = append(slices.Clone(was), trig)
+	if !catalogHeapSyncAvailable(o.ctx) {
+		return nil
+	}
+	if first { // relhastriggers
+		if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
+			return err
 		}
 	}
-	tbl.Triggers = append(filtered, trig)
-	return nil
+	if err := o.ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	return writeTriggerRow(o.ctx, tbl, &tbl.Triggers[len(was)])
 }
 
 // enableDisableTrigger applies ALTER TABLE … ENABLE [ALWAYS | REPLICA] /
@@ -21882,12 +21588,15 @@ func (o *ddlOp) enableDisableTrigger(tbl *catalog.Table, s *parser.AlterTableStm
 		return nil
 	}
 	mode := s.TriggerFireMode[0]
+	was, wasInternal := tbl.Triggers, tbl.InternalTriggers
+	recordCatalogUndo(o.ctx, func() { tbl.Triggers, tbl.InternalTriggers = was, wasInternal })
+	tbl.Triggers, tbl.InternalTriggers = slices.Clone(was), slices.Clone(wasInternal)
 	switch s.TriggerTargetKind {
 	case "name":
 		for i := range tbl.Triggers {
 			if tbl.Triggers[i].Name == s.TriggerName {
 				tbl.Triggers[i].Enabled = mode
-				return nil
+				return replaceTriggerRows(o.ctx, tbl)
 			}
 		}
 		return &ExecError{Code: "42704",
@@ -21898,7 +21607,13 @@ func (o *ddlOp) enableDisableTrigger(tbl *catalog.Table, s *parser.AlterTableStm
 		}
 	}
 	if s.TriggerTargetKind != "all" {
-		return nil
+		return replaceTriggerRows(o.ctx, tbl)
+	}
+	for i := range tbl.InternalTriggers {
+		tbl.InternalTriggers[i].Enabled = mode
+	}
+	if err := replaceTriggerRows(o.ctx, tbl); err != nil {
+		return err
 	}
 	for i := range tbl.ForeignKeys {
 		if !tbl.ForeignKeys[i].NotEnforced {
@@ -21966,7 +21681,7 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	var roles []uint32
 	public := len(s.Roles) == 0
 	for _, r := range s.Roles {
-		if strings.EqualFold(r, "public") {
+		if r == "public" {
 			public = true
 			continue
 		}
@@ -22097,9 +21812,7 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 	// Check schema-qualified table name for non-existent schema first.
 	if sc := s.Table.Schema; sc != "" {
-		switch strings.ToLower(sc) {
-		case "public", "pg_catalog", "information_schema", "pg_toast":
-		default:
+		if !o.ctx.Catalog.SchemaExists(sc, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 			if s.IfExists {
 				o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", sc))
 				return nil
@@ -22115,17 +21828,7 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 		}
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.Name)}
 	}
-	filtered := tbl.Triggers[:0]
-	found := false
-	for _, t := range tbl.Triggers {
-		if t.Name == s.Name {
-			found = true
-			continue
-		}
-		filtered = append(filtered, t)
-	}
-	tbl.Triggers = filtered
-	if !found {
+	if !slices.ContainsFunc(tbl.Triggers, func(t catalog.Trigger) bool { return t.Name == s.Name }) {
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("trigger %q for relation %q does not exist, skipping", s.Name, s.Table.Name))
 			return nil
@@ -22133,7 +21836,7 @@ func (o *ddlOp) execDropTrigger(s *parser.DropTriggerStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("trigger %q for table %q does not exist", s.Name, s.Table.Name)}
 	}
-	return nil
+	return removeTriggers(o.ctx, tbl, func(t *catalog.Trigger) bool { return !t.Internal && t.Name == s.Name })
 }
 
 // execDropRule handles DROP RULE: the rule exists when its `name@table` key is
@@ -22144,7 +21847,7 @@ func (o *ddlOp) execDropRule(s *parser.DropRuleStmt) error {
 		// When the table is schema-qualified and the schema is not a built-in,
 		// PG emits "schema X does not exist" rather than a rule/relation error.
 		if sc := s.Table.Schema; sc != "" {
-			switch strings.ToLower(sc) {
+			switch sc {
 			case "public", "pg_catalog", "information_schema", "pg_toast":
 			default:
 				if s.IfExists {
@@ -22367,8 +22070,10 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 			Message: fmt.Sprintf("START value (%d) cannot be less than MINVALUE (%d)", start, minV)}
 	}
 	// Validate OWNED BY before registering. M0097-0068.
+	var owner seqOwner
 	if s.OwnedBy != "" {
-		if err := o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
+		var err error
+		if owner, err = o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
 			return err
 		}
 	}
@@ -22386,9 +22091,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 		dt = "bigint"
 	}
 	SetSequenceDataType(name, dt, seqDBOid)
-	if s.OwnedBy != "" {
-		SetSequenceOwnedBy(name, bareOwnedByTableColumn(s.OwnedBy), seqDBOid)
-	}
+	SetSequenceOwner(name, owner.table, owner.column, seqDBOid)
 	// Create a virtual catalog table for SELECT * FROM seq_name. This also
 	// surfaces the sequence in pg_class (relkind='S') / pg_depend / pg_sequence
 	// so pg_dump can discover and dump it. M0097-0024.
@@ -22476,9 +22179,8 @@ func CreateSequenceCatalogRelation(cat catalog.Catalog, seqObjName parser.Object
 	}
 	seqTbl.Virtual = true
 	seqTbl.IsSequence = true
-	seqName := name // capture for closure
 	seqTbl.VirtualRows = func() [][]string {
-		lv, lc, called, ok2 := SequenceRowData(seqName, dbOid)
+		lv, lc, called, ok2 := SequenceRowData(sequenceName(seqTbl), dbOid)
 		if !ok2 {
 			return nil
 		}
@@ -22494,43 +22196,23 @@ func CreateSequenceCatalogRelation(cat catalog.Catalog, seqObjName parser.Object
 	}
 }
 
-// bareOwnedByTableColumn strips any schema qualifier from a parsed OWNED BY
-// target ("table.column" or "schema.table.column"), returning the bare
-// "table.column" form. FindSequenceOwnedBy's callers (autoGenerateSerialValues's
-// rename fallback, pg_get_serial_sequence()) always look up with a bare,
-// unqualified table name, so an explicit schema-qualified OWNED BY must be
-// normalized before being persisted via SetSequenceOwnedBy or those lookups
-// silently miss. Mirrors validateSeqOwnedBy's own last-dot/first-dot split.
-func bareOwnedByTableColumn(ownedBy string) string {
-	lastDot := strings.LastIndex(ownedBy, ".")
-	if lastDot < 0 {
-		return ownedBy
-	}
-	tblPart := ownedBy[:lastDot]
-	colPart := ownedBy[lastDot+1:]
-	if schemaDot := strings.Index(tblPart, "."); schemaDot >= 0 {
-		tblPart = tblPart[schemaDot+1:]
-	}
-	return tblPart + "." + colPart
-}
-
 // validateSeqOwnedBy checks OWNED BY table.column before the sequence is
 // registered/updated. Returns an error matching PostgreSQL's messages. M0097-0068.
-func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) error {
+func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) (seqOwner, error) {
 	// The column is the LAST dotted component; everything before it is the
 	// (optionally schema-qualified) table. A first-dot split misreads
 	// "schema.table.column" as table="schema", col="table.column" and wrongly
 	// rejects a valid 3-part OWNED BY. Mirrors InMemory.dependVirtualRows.
 	lastDot := strings.LastIndex(ownedBy, ".")
 	if lastDot < 0 {
-		return &ExecError{Code: "42601", Pos: pos, Message: "invalid OWNED BY option",
+		return seqOwner{}, &ExecError{Code: "42601", Pos: pos, Message: "invalid OWNED BY option",
 			Hint: "Specify OWNED BY table.column or OWNED BY NONE."}
 	}
 	tblPart := ownedBy[:lastDot]
 	colPart := ownedBy[lastDot+1:]
 
 	// Look up the table in the catalog.
-	tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: tblPart}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	tbl, ok := o.lookupTableWithSearch(parser.ObjectName{Name: tblPart})
 	if !ok {
 		// May be schema-qualified: try schema.table
 		schemaDot := strings.Index(tblPart, ".")
@@ -22557,48 +22239,46 @@ func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) error {
 			}
 		}
 		if idxOk {
-			return &ExecError{Code: "42809", Pos: pos,
+			return seqOwner{}, &ExecError{Code: "42809", Pos: pos,
 				Message: fmt.Sprintf("sequence cannot be owned by relation %q", tblPart),
 				Detail:  "This operation is not supported for indexes."}
 		}
-		return &ExecError{Code: "42P01", Pos: pos,
+		return seqOwner{}, &ExecError{Code: "42P01", Pos: pos,
 			Message: fmt.Sprintf("sequence cannot be owned by relation %q", tblPart)}
 	}
 	// Check same schema first (mirrors PostgreSQL error priority). M0097-0068.
 	seqDot := strings.Index(seqName, ".")
 	seqSchema := "public"
 	if seqDot >= 0 {
-		seqSchema = strings.ToLower(seqName[:seqDot])
+		seqSchema = seqName[:seqDot]
 	}
-	tblSchema := strings.ToLower(tbl.Schema)
+	tblSchema := tbl.Schema
 	if tblSchema == "" {
 		tblSchema = "public"
 	}
 	if seqSchema != tblSchema {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return seqOwner{}, &ExecError{Code: "0A000", Pos: pos,
 			Message: "sequence must be in same schema as table it is linked to"}
 	}
 	if tbl.Virtual {
-		return &ExecError{Code: "42809", Pos: pos,
+		return seqOwner{}, &ExecError{Code: "42809", Pos: pos,
 			Message: fmt.Sprintf("sequence cannot be owned by relation %q", tblPart)}
 	}
 	// Check column exists.
-	found := false
 	for _, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, colPart) {
-			found = true
-			break
+		if !col.Dropped && strings.EqualFold(col.Name, colPart) {
+			return seqOwner{tbl.OID, col.Name}, nil
 		}
 	}
-	if !found {
-		return &ExecError{Code: "42703", Pos: pos,
-			Message: fmt.Sprintf("column %q of relation %q does not exist", colPart, tblPart)}
-	}
-	return nil
+	return seqOwner{}, &ExecError{Code: "42703", Pos: pos,
+		Message: fmt.Sprintf("column %q of relation %q does not exist", colPart, tblPart)}
 }
 
 // execAlterSequence handles ALTER SEQUENCE statements. M0097-0068.
 func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
+	if tbl, ok := o.lookupTableWithSearch(s.Name); ok && tbl.IsSequence {
+		s.Name = parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+	}
 	name := s.Name.String()
 	seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	seq := LookupSequence(name, seqDBOid)
@@ -22645,8 +22325,14 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		// (pg_class.relpersistence 'p'/'u') the same way ATExecSetRelPersistence
 		// does for tables. M0134-0069.
 		if s.SetLogged != "" {
+			unlogged := tbl.Unlogged
+			recordCatalogUndo(o.ctx, func() { tbl.Unlogged = unlogged })
 			tbl.Unlogged = s.SetLogged == "unlogged"
-			syncTableToCatalogHeap(o.ctx, tbl)
+			if catalogHeapSyncAvailable(o.ctx) {
+				if err := rewriteTableCatalogRows(o.ctx, tbl); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -22734,6 +22420,18 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 	// (init_params' need_seq_rewrite).
 	rewrites := s.Increment != nil || minV != nil || maxV != nil || s.StartWith != nil || s.RestartWith != nil ||
 		s.Cache != nil || s.Restart || s.Cycle || s.NoCycle || s.DataType != ""
+	var owner seqOwner
+	if s.OwnedBy != "" {
+		var err error
+		if owner, err = o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
+			return err
+		}
+	}
+	if s.OwnedBy != "" || s.ClearOwnedBy {
+		if err := o.releaseColumnSequence(seq, owner); err != nil {
+			return err
+		}
+	}
 	saveSequences(o.ctx, rewrites, seqDBOid, name)
 	if err := UpdateSequenceParams(name, s.Increment, minV, maxV, s.StartWith, s.RestartWith,
 		s.Cache, s.Restart, s.Cycle, s.NoCycle, seqDBOid); err != nil {
@@ -22742,10 +22440,8 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 	if s.DataType != "" {
 		SetSequenceDataType(name, s.DataType, seqDBOid)
 	}
-	if s.OwnedBy != "" {
-		SetSequenceOwnedBy(name, bareOwnedByTableColumn(s.OwnedBy), seqDBOid)
-	} else if s.ClearOwnedBy {
-		SetSequenceOwnedBy(name, "", seqDBOid)
+	if s.OwnedBy != "" || s.ClearOwnedBy {
+		SetSequenceOwner(name, owner.table, owner.column, seqDBOid)
 	}
 	// Restart persistence: WAL-log the post-ALTER definition + counter so the
 	// altered state survives restart. See RecordKindSequenceState.
@@ -22885,7 +22581,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	tbl.IsPopulated = !s.WithNoData
 	// Set schema from search_path if not explicitly specified (mirrors CREATE TABLE). M0097-0025.
 	if s.Name.Schema == "" {
-		if ws := currentWritableSchema(o.ctx); ws != "" && !strings.EqualFold(ws, "public") {
+		if ws := currentWritableSchema(o.ctx); ws != "" && ws != "public" {
 			tbl.Schema = ws
 		}
 	}
@@ -22952,7 +22648,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	// refreshErrName returns "schema.name" for error messages, using "public"
 	// as the default schema when tbl.Schema is empty.
 	refreshErrName := func() string {
-		if tbl.Schema == "" || strings.EqualFold(tbl.Schema, "public") {
+		if tbl.Schema == "" || tbl.Schema == "public" {
 			return "public." + tbl.Name
 		}
 		return tbl.Schema + "." + tbl.Name
@@ -23078,7 +22774,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			}
 			// Use schema registry when available. If registered → exists (even if empty).
 			schemaRegistered := o.ctx.Catalog.SchemaExists(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			tables := o.ctx.Catalog.TablesInSchema(schemaName)
+			tables := o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if s.IfExists && !schemaRegistered {
 				o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", schemaName))
 				continue
@@ -23096,8 +22792,18 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				rs := routineRegistry(o.ctx)
 				if rs != nil {
 					dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+					// Triggers of the schema's own tables go with the tables.
+					for _, name := range tables {
+						t, ok := o.ctx.Catalog.LookupTable(name, dropDBOid)
+						if !ok {
+							continue
+						}
+						if err := removeTriggers(o.ctx, t, func(*catalog.Trigger) bool { return true }); err != nil {
+							return err
+						}
+					}
 					for _, r := range rs.List() {
-						if r.DBOid == dropDBOid && strings.EqualFold(r.Schema, schemaName) {
+						if r.DBOid == dropDBOid && r.Schema == schemaName {
 							if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
 								return err
 							}
@@ -23109,6 +22815,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 							// rebuilt Drop(name, r.ArgTypes, ...) stub would hit (no ArgModes
 							// carried through that call) — see funcArgModes/LookupWithArgModes.
 							if rs.DropRoutine(r) == nil {
+								if err := o.walLogDropRoutine(r.OID); err != nil {
+									return err
+								}
 								funcStats.dropFunction(r.OID)
 								noteFunctionStatsDrop(o.ctx, r.OID)
 							}
@@ -23116,14 +22825,14 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					}
 					sort.Strings(droppedRoutines)
 					// Dropping a wrapper's function may have dropped some.
-					tables = o.ctx.Catalog.TablesInSchema(schemaName)
+					tables = o.ctx.Catalog.TablesInSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 				}
 				// Collect views in the schema.
 				var droppedViews []string
 				var droppedOpClasses []string
 				if im2, ok3 := o.ctx.Catalog.(*catalog.InMemory); ok3 {
 					for _, v := range im2.AllUserViews(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if strings.EqualFold(v.Schema, schemaName) {
+						if v.Schema == schemaName {
 							droppedViews = append(droppedViews, v.Name)
 						}
 					}
@@ -23179,7 +22888,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				if imp, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					inSchema := map[string]bool{}
 					for _, tbl := range tables {
-						inSchema[strings.ToLower(tbl.String())] = true
+						inSchema[tbl.String()] = true
 					}
 					var walk func(oid uint32)
 					walk = func(oid uint32) {
@@ -23189,7 +22898,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 							}
 							walk(c.OID)
 							n := parser.ObjectName{Schema: c.Schema, Name: c.Name}
-							if !inSchema[strings.ToLower(n.String())] {
+							if !inSchema[n.String()] {
 								partitions = append(partitions, n)
 							}
 						}
@@ -23640,7 +23349,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			if o.dropSchemaQualifiedNotice(name) {
 				continue
 			}
-			name = registeredSequenceName(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if tbl, ok := o.lookupTableWithSearch(name); ok && tbl.IsSequence {
+				name = parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+			}
 			// Wrong-relkind guard: a name that resolves to an existing
 			// catalog relation which isn't a sequence gets 42809, not the
 			// registry-miss 42704 below. Different message template than
@@ -23681,7 +23392,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// depends on this sequence. M0134-0069 bucket 3.
 			if s.Behavior != parser.DropCascade {
 				if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-					colDeps := columnDefaultsDependingOnSequence(im, name, seqDBOid)
+					colDeps := columnDefaultsDependingOnSequence(o.ctx, sequenceRelation(im, name.String(), seqDBOid))
 					if len(colDeps) > 0 {
 						details := make([]string, len(colDeps))
 						for i, dep := range colDeps {
@@ -23698,7 +23409,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				}
 			}
 			saveSequences(o.ctx, false, seqDBOid, name.String())
-			if !DropSequence(name.String(), seqDBOid) {
+			if !DropSequence(name.String(), seqDBOid) && sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid) == nil {
 				if s.IfExists {
 					o.ctx.AddNotice(fmt.Sprintf("sequence %q does not exist, skipping", name.String()))
 					continue
@@ -24261,7 +23972,7 @@ func resolveConversionFunc(rs *catalog.Routines, funcName parser.ObjectName) (*c
 		// resolveTransformFunc's identical fallback (DU-002 slice 404 follow-up).
 		// PG's real encoding-conversion functions (e.g. iso8859_1_to_utf8) are
 		// builtins with no user-routine registry entry.
-		if funcName.Schema == "" || strings.EqualFold(funcName.Schema, "pg_catalog") {
+		if funcName.Schema == "" || funcName.Schema == "pg_catalog" {
 			if b, ok := catalog.LookupBuiltinProc(funcName.Name); ok && builtinProcMatchesConversionSig(b) {
 				return &catalog.Routine{OID: b.OID, Name: b.Name, ReturnType: catalog.Type{Name: b.RetType}}, nil
 			}
@@ -24380,10 +24091,10 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	// a match (M0110-0001e2c).
 	var d *catalog.Domain
 	if schema != "" {
-		d, _ = im.LookupDomain(strings.ToLower(schema)+"."+name, ctx.CurrentDatabaseOid)
+		d, _ = im.LookupDomain(schema+"."+name, ctx.CurrentDatabaseOid)
 	} else if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
 		for _, sch := range append([]string{"pg_catalog"}, searchPathSchemas(ctx)...) {
-			if cand, ok := im.LookupDomain(strings.ToLower(sch)+"."+name, ctx.CurrentDatabaseOid); ok {
+			if cand, ok := im.LookupDomain(sch+"."+name, ctx.CurrentDatabaseOid); ok {
 				d = cand
 				break
 			}
@@ -24392,12 +24103,12 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", name)}
 		}
 	}
-	if schema != "" && d == nil && !strings.EqualFold(schema, "pg_catalog") {
+	if schema != "" && d == nil && schema != "pg_catalog" {
 		// A qualified name that is not a domain there must not fall through
 		// to the global by-name resolution below and bind another schema's
 		// domain (TypenameGetTypid → LookupExplicitNamespace). M0110-0001e2c.
 		if _, exists := im.LookupDomain(name, ctx.CurrentDatabaseOid); exists {
-			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", strings.ToLower(schema)+"."+name)}
+			return t, "", &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %q does not exist", schema+"."+name)}
 		}
 	}
 	if d != nil {
@@ -24492,7 +24203,7 @@ func domainOnSearchPath(im *catalog.InMemory, schemas []string, dbOid uint32, na
 	}
 	for _, sch := range append([]string{"pg_catalog"}, schemas...) {
 		for _, d := range cands {
-			if strings.EqualFold(im.SchemaNameForOID(d.EffectiveTypeNamespace()), sch) {
+			if im.SchemaNameForOID(d.EffectiveTypeNamespace()) == sch {
 				return d
 			}
 		}
@@ -24550,7 +24261,7 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if otherSchema == "" {
 		otherSchema = ownSchema
 	}
-	if ref.Schema == "" || strings.EqualFold(ref.Schema, "pg_catalog") {
+	if ref.Schema == "" || ref.Schema == "pg_catalog" {
 		if oid := builtinOperatorOID(ref.Name, operandTypeOID(o.ctx, otherLeft), operandTypeOID(o.ctx, otherRight)); oid != 0 {
 			return oid, false
 		}
@@ -24558,7 +24269,7 @@ func (o *ddlOp) resolveOperatorRef(ref parser.ObjectName, otherLeft, otherRight,
 	if existing := o.findUserOperator(im, otherSchema, ref.Name, otherLeft, otherRight); existing != nil {
 		return existing.OID, false
 	}
-	if strings.EqualFold(otherSchema, ownSchema) && ref.Name == ownName &&
+	if otherSchema == ownSchema && ref.Name == ownName &&
 		otherLeft == ownLeft && otherRight == ownRight {
 		return 0, true
 	}
@@ -25037,7 +24748,7 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 							routine = overloads[0]
 						}
 					}
-					if routine == nil && (s.CastFuncName.Schema == "" || strings.EqualFold(s.CastFuncName.Schema, "pg_catalog")) {
+					if routine == nil && (s.CastFuncName.Schema == "" || s.CastFuncName.Schema == "pg_catalog") {
 						// Not a user-created routine. Fall back to the hand-curated
 						// built-in pg_proc table (catalog.LookupBuiltinProc) before
 						// giving up — mirrors resolveTransformFunc's identical
@@ -25811,7 +25522,7 @@ func resolveTransformFunc(rs *catalog.Routines, fn parser.ObjectName, args []str
 		// CREATE TRANSFORM fixture references int4recv/prsd_lextype, which are
 		// real pg_proc.dat entries goopg's SQL-queryable pg_proc view now also
 		// exposes (internal/initdb/pg_proc_view.go), so the two paths agree.
-		if b, ok := catalog.LookupBuiltinProc(fn.Name); ok && (fn.Schema == "" || strings.EqualFold(fn.Schema, "pg_catalog")) {
+		if b, ok := catalog.LookupBuiltinProc(fn.Name); ok && (fn.Schema == "" || fn.Schema == "pg_catalog") {
 			return validateBuiltinTransformFunc(b, isFromSQL, transformType)
 		}
 		// Genuinely unresolvable (built-in with no curated entry, or missing) —
@@ -26865,9 +26576,32 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 		if im.SchemaExists(s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 			return &ExecError{Code: "42P06", Pos: s.Pos(), Message: fmt.Sprintf("schema %q already exists", s.NewName)}
 		}
+		defaults := map[uint32][]sequenceDefault{}
+		for _, info := range AllSequenceInfos(ctxSeqDBOid(o.ctx)) {
+			if info.Schema != s.Name {
+				continue
+			}
+			if seq := sequenceRelation(im, info.Schema+"."+info.Name, ctxSeqDBOid(o.ctx)); seq != nil {
+				defaults[seq.OID] = sequenceDefaults(o.ctx, seq)
+			}
+		}
 		moved, err := im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if err != nil {
 			return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
+		}
+		// The registry finds routines by the name of their schema; pg_proc has
+		// its OID, so no row changes.
+		rs, db := im.Routines(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+		for _, r := range rs.List() {
+			if r.Schema != s.Name || r.DBOid != db {
+				continue
+			}
+			if err := rs.SetSchema(r, s.NewName); err != nil {
+				return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+			}
+			if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
+				sess.RecordSavepointUndo(func() { _ = rs.SetSchema(r, s.Name) })
+			}
 		}
 		// B1.1: journal the rename as a non-HOT pg_namespace heap UPDATE
 		// (xl_heap_update; nspname is indexed → fresh entries in BOTH
@@ -26883,32 +26617,8 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 			if !tbl.IsSequence {
 				continue
 			}
-			oldFull := s.Name + "." + tbl.Name
-			newFull := s.NewName + "." + tbl.Name
-			seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-			saveSequences(o.ctx, false, seqDBOid, oldFull, tbl.Name, newFull)
-			if RenameSequence(oldFull, newFull, seqDBOid) || RenameSequence(tbl.Name, newFull, seqDBOid) {
-				if o.ctx.WAL != nil {
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), seqDBOid)  // B1.3: pg_sequence heap row
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(tbl.Name)), seqDBOid) // B1.3: pg_sequence heap row
-				}
-				WALLogSequenceState(o.ctx, newFull)
-				capturedNewFull := newFull
-				tbl.VirtualRows = func() [][]string {
-					lv, lc, called, ok2 := SequenceRowData(capturedNewFull, seqDBOid)
-					if !ok2 {
-						return nil
-					}
-					calledStr := "f"
-					if called {
-						calledStr = "t"
-					}
-					return [][]string{{
-						fmt.Sprintf("%d", lv),
-						fmt.Sprintf("%d", lc),
-						calledStr,
-					}}
-				}
+			if err := o.sequenceMoved(tbl, s.Name+"."+tbl.Name, defaults[tbl.OID]); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -29397,6 +29107,9 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
+	if err := dropTriggersOnColumn(o.ctx, tbl, dropIdx, act.Behavior == parser.DropCascade); err != nil {
+		return err
+	}
 	return o.removeColumn(tbl, dropIdx)
 }
 
@@ -29450,11 +29163,7 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
 	if tbl.IsSequence || tbl.View != nil {
 		return nil
 	}
-	for _, col := range tbl.Columns {
-		name := FindSequenceOwnedBy(strings.ToLower(tbl.Name)+"."+strings.ToLower(col.Name), dbOid)
-		if name == "" {
-			continue
-		}
+	for _, name := range ownedSequences(o.ctx.Catalog, tbl.OID, "", dbOid) {
 		if seq := resolveSeqCatalogTable(o.ctx, name, dbOid); seq != nil {
 			if err := o.changeTableOwner(seq, owner); err != nil {
 				return err
@@ -29625,6 +29334,9 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	}
 	for _, t := range targets {
 		if err := checkGeneratedFrom(t, act.ColumnName); err != nil {
+			return err
+		}
+		if err := checkTriggersOnColumn(o.ctx, t, act.ColumnName); err != nil {
 			return err
 		}
 	}
@@ -29922,7 +29634,7 @@ func dropCascadeObjectName(name parser.ObjectName, ctx *Context) string {
 		return name.Name
 	}
 	for _, sc := range lockTableSearchSchemas(ctx) {
-		if strings.EqualFold(sc, name.Schema) {
+		if sc == name.Schema {
 			return name.Name
 		}
 	}
@@ -29945,10 +29657,10 @@ func (o *ddlOp) resolveRelationBySearchPath(name parser.ObjectName) parser.Objec
 		return name
 	}
 	for _, sc := range lockTableSearchSchemas(o.ctx) {
-		if strings.EqualFold(sc, "pg_catalog") || strings.EqualFold(sc, "information_schema") {
+		if sc == "pg_catalog" || sc == "information_schema" {
 			continue
 		}
-		if strings.EqualFold(sc, "public") {
+		if sc == "public" {
 			if _, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Schema: "public", Name: name.Name}, dbOid); ok {
 				return name
 			}
@@ -29976,6 +29688,20 @@ func (o *ddlOp) lookupTableWithSearch(name parser.ObjectName) (*catalog.Table, b
 	return tbl, ok
 }
 
+// lookupIndexWithSearch is lookupTableWithSearch for an index.
+func (o *ddlOp) lookupIndexWithSearch(name parser.ObjectName) (*catalog.Index, bool) {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+	if name.Schema != "" {
+		return o.ctx.Catalog.LookupIndex(name, dbOid)
+	}
+	for _, sc := range lockTableSearchSchemas(o.ctx) {
+		if idx, ok := o.ctx.Catalog.LookupIndex(parser.ObjectName{Schema: sc, Name: name.Name}, dbOid); ok {
+			return idx, true
+		}
+	}
+	return nil, false
+}
+
 func lockTableSearchSchemas(ctx *Context) []string {
 	sp := `"$user", public`
 	if ctx.GetSetting != nil {
@@ -29984,12 +29710,10 @@ func lockTableSearchSchemas(ctx *Context) []string {
 		}
 	}
 	var result []string
-	for _, raw := range strings.Split(sp, ",") {
-		s := strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
-		if s == "" || s == "$user" {
-			continue
+	for _, s := range misc.SearchPath(sp) {
+		if s != "$user" {
+			result = append(result, s)
 		}
-		result = append(result, s)
 	}
 	if len(result) == 0 {
 		result = []string{"public"}
@@ -30008,14 +29732,8 @@ func currentWritableSchema(ctx *Context) string {
 	if !ok || searchPath == "" {
 		return "public"
 	}
-	for _, raw := range strings.Split(searchPath, ",") {
-		s := strings.TrimSpace(raw)
-		s = strings.Trim(s, `"'`)
-		if s == "" || s == "$user" {
-			continue
-		}
-		lc := strings.ToLower(s)
-		if lc == "pg_catalog" || lc == "information_schema" {
+	for _, s := range misc.SearchPath(searchPath) {
+		if s == "$user" || s == "pg_catalog" || s == "information_schema" {
 			continue
 		}
 		return s
@@ -30190,7 +29908,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 		for _, rv := range sel.From {
 			if rv.Name != "" {
 				tblName := strings.ToLower(rv.Name)
-				tblSchema := strings.ToLower(rv.Schema)
+				tblSchema := rv.Schema
 				if tblSchema == "" {
 					tblSchema = schema
 				}
@@ -30240,7 +29958,7 @@ func ExtractRoutineDeps(body string, argDefaults []string, schema string, r *cat
 					// Record INSERT INTO table as a table dependency.
 					if s.Target.Name != "" {
 						tblName := strings.ToLower(s.Target.Name)
-						tblSchema := strings.ToLower(s.Target.Schema)
+						tblSchema := s.Target.Schema
 						if tblSchema == "" {
 							tblSchema = schema
 						}
@@ -30344,33 +30062,6 @@ func ApplySchemaDefaultACL(im *catalog.InMemory, schemaName string, dbOid uint32
 	im.ApplyDefaultACL(oid, owner, 0, catalog.DefaultACLObjTypeNamespace)
 }
 
-// attachIndexMatches is CompareIndexInfo's test for ATTACH PARTITION: same
-// key columns (and expression texts), same uniqueness / primary-ness and the
-// same predicate. M0149-0001h1a29.
-func attachIndexMatches(parent, child *catalog.Index) bool {
-	if child.Method != parent.Method || child.Unique != parent.Unique || child.Primary != parent.Primary ||
-		len(child.Columns) != len(parent.Columns) || child.HasPredicate != parent.HasPredicate ||
-		child.PredicateString != parent.PredicateString {
-		return false
-	}
-	for k := range child.Columns {
-		if !strings.EqualFold(child.Columns[k], parent.Columns[k]) {
-			return false
-		}
-		var ce, pe string
-		if k < len(child.ColExprStrings) {
-			ce = child.ColExprStrings[k]
-		}
-		if k < len(parent.ColExprStrings) {
-			pe = parent.ColExprStrings[k]
-		}
-		if ce != pe {
-			return false
-		}
-	}
-	return true
-}
-
 // partitionCloneIndexName is the name DefineIndex gives the index it clones
 // onto a partition for a parent primary key / unique index:
 // ChooseIndexName → ChooseRelationName(child, ChooseIndexNameAddition(cols),
@@ -30447,7 +30138,7 @@ func (o *ddlOp) validatePartitionedIndex(im *catalog.InMemory, idx *catalog.Inde
 	for idx != nil && idx.Invalid && idx.Table != nil {
 		parts := im.PartitionChildren(idx.Table.OID, catalog.NamespaceDBOid(idx.Table.DBOid))
 		valid := 0
-		for _, child := range im.IndexPartitionChildren(idx.OID) {
+		for _, child := range im.IndexPartitionChildren(idx.OID, catalog.NamespaceDBOid(idx.Table.DBOid)) {
 			if child != nil && !child.Invalid {
 				valid++
 			}
@@ -30464,7 +30155,7 @@ func (o *ddlOp) validatePartitionedIndex(im *catalog.InMemory, idx *catalog.Inde
 		if idx.PartitionParentOID == 0 {
 			return nil
 		}
-		parent, ok := im.LookupIndexByOID(idx.PartitionParentOID)
+		parent, ok := im.LookupIndexByOID(idx.PartitionParentOID, catalog.NamespaceDBOid(idx.Table.DBOid))
 		if !ok {
 			return nil
 		}
@@ -30514,7 +30205,7 @@ func resolveDomainCollation(ctx *Context, pos int, n parser.ObjectName) (uint32,
 				oid = uc.OID
 			}
 		}
-		if oid == 0 && strings.EqualFold(n.Schema, "pg_catalog") {
+		if oid == 0 && n.Schema == "pg_catalog" {
 			oid, _ = catalog.BuiltinCollationOIDByName(n.Name)
 		}
 	} else if im != nil {

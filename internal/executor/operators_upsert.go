@@ -282,7 +282,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
 			return nil, err
 		}
-		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, parentCols, inserted, upsertMissing)
+		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, parentCols, inserted, upsertMissing); err != nil {
+			return nil, err
+		}
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
 		// insertOp.Next).

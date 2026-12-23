@@ -148,8 +148,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P17-1 UPDATE/DELETE: grandchildren, dropped errors, `tableoid` of FROM items, false ambiguity (§2)
 - [x] P14-20 Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16)
 - [x] P14-2 Renumber attributes in all catalogs at DROP COLUMN; damaged indexes marked at load (§3)
-- [ ] P14-3 Schema names exact (§5.1)
-- [ ] P14-4 pg_trigger rows and reload; rule for RI rows; indexes of partitioned tables reloaded, incomplete ones invalid; `TestCatalogRestartParity` (§4, §9)
+- [x] P14-3 Schema names exact (§5.1)
+- [x] P14-4 pg_trigger rows and reload; rule for RI rows; indexes of partitioned tables reloaded, incomplete ones invalid; `TestCatalogRestartParity` (§4, §9)
 - [x] P16-1 Tests of §10 with a list of known failures; the generator
 - [x] P16-2 Small wrong results, in this order: levels of outer references below a nested loop (2.0), the value map (2.10), NULL in ANY/ALL (2.3), `walkExprTree` (2.2), upper Vars and leftover conditions of ANY (2.8), volatile keys (2.7), OR clauses (2.4), gate of `keepWrittenSides` (2.6)
 - [x] P16-3 Panics (2.9); a panic in planning becomes an error

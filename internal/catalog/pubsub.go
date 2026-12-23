@@ -561,7 +561,7 @@ func PublicationRowFilter(pub *Publication, schema, name string) (string, bool) 
 		nsp = "public"
 	}
 	for _, sch := range pub.Schemas {
-		if strings.EqualFold(sch, nsp) {
+		if sch == nsp {
 			return "", false
 		}
 	}

@@ -354,7 +354,7 @@ func (o *ddlOp) aclTargetsInSchema(im *catalog.InMemory, class, schema string, d
 		if s == "" {
 			s = "public"
 		}
-		return strings.EqualFold(s, schema)
+		return s == schema
 	}
 	switch class {
 	case "table", "sequence":
@@ -403,7 +403,7 @@ func (o *ddlOp) aclRoutine(im *catalog.InMemory, class string, item parser.DropF
 		return nil, &ExecError{Code: "42725", Message: fmt.Sprintf("%s name \"%s\" is not unique", class, item.Name.String()),
 			Hint: fmt.Sprintf("Specify the argument list to select the %s unambiguously.", class)}
 	case err != nil || r == nil:
-		if item.Name.Schema == "" || strings.EqualFold(item.Name.Schema, "pg_catalog") {
+		if item.Name.Schema == "" || item.Name.Schema == "pg_catalog" {
 			if len(catalog.BuiltinProcOIDsByName(item.Name.Name)) > 0 {
 				return nil, nil
 			}

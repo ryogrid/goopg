@@ -144,7 +144,7 @@ func (s *seqState) save(counter bool) func() {
 	defer s.mu.Unlock()
 	old := seqState{
 		start: s.start, increment: s.increment, min: s.min, max: s.max, cache: s.cache, cycle: s.cycle,
-		ownedBy: s.ownedBy, schema: s.schema, seqName: s.seqName, dataType: s.dataType, temporary: s.temporary,
+		owner: s.owner, schema: s.schema, seqName: s.seqName, dataType: s.dataType, temporary: s.temporary,
 		colSpelling: s.colSpelling, identityKind: s.identityKind,
 	}
 	current, called := s.current.Load(), s.called.Load()
@@ -153,7 +153,7 @@ func (s *seqState) save(counter bool) func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.start, s.increment, s.min, s.max, s.cache, s.cycle = old.start, old.increment, old.min, old.max, old.cache, old.cycle
-		s.ownedBy, s.schema, s.seqName, s.dataType, s.temporary = old.ownedBy, old.schema, old.seqName, old.dataType, old.temporary
+		s.owner, s.schema, s.seqName, s.dataType, s.temporary = old.owner, old.schema, old.seqName, old.dataType, old.temporary
 		s.colSpelling, s.identityKind = old.colSpelling, old.identityKind
 		if counter {
 			s.current.Store(current)
