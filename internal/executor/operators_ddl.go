@@ -306,6 +306,21 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 	if err := o.checkDropsNoMember(o.plan.Stmt); err != nil {
 		return nil, err
 	}
+	locked, err := o.lockRelations(o.plan.Stmt)
+	if err != nil {
+		return nil, err
+	}
+	if locked && o.ctx.TxnMgr != nil {
+		// The rows committed while the statement waited count; and the
+		// relation may be another one now, or somebody else's.
+		if snap, err := o.ctx.TxnMgr.SnapshotFor(o.ctx.Tx); err == nil {
+			defer func(old transam.Snapshot) { o.ctx.Snap = old }(o.ctx.Snap)
+			o.ctx.Snap = snap
+		}
+		if err := o.checkDDLPermissions(o.plan.Stmt); err != nil {
+			return nil, err
+		}
+	}
 	switch s := o.plan.Stmt.(type) {
 	case *parser.CreateTableStmt:
 		return nil, o.execCreateTable(s)
@@ -9559,6 +9574,12 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// the build started (captured above). Once they finish, no snapshot that
 	// predates the new index remains. Two simultaneous concurrent builds do not
 	// deadlock here because each waits only on its own start-time snapshot.
+	if s.Concurrently {
+		// The writers that this waits for may want to write to the table.
+		for _, t := range relationTree(o.ctx, tbl) {
+			o.ctx.releaseStatementRelLock(o.ctx.Catalog.RelFileNode(t), lmgr.ShareLock)
+		}
+	}
 	if s.Concurrently && len(cicWaitSlots) > 0 && o.ctx.Ctx != nil {
 		if err := o.ctx.TxnMgr.WaitForSlotsToCommit(o.ctx.Ctx, cicWaitSlots); err != nil {
 			// A lock_timeout (or statement_timeout) that fired while parked
@@ -9825,25 +9846,15 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 				Hint:    fmt.Sprintf("You can drop constraint %s on table %s instead.", idx.Name, idx.Table.Name),
 			}
 		}
-		// DROP INDEX (non-CONCURRENTLY) takes an AccessExclusiveLock on the
-		// index relation itself, then descends the index's table tree, then locks
-		// the descendant child indexes — mirroring PostgreSQL's
-		// RangeVarCallbackForDropRelation, which locks the target index, then
-		// acquires the table-tree lock so a concurrent reader holding ACCESS SHARE
-		// on a leaf partition blocks the DROP before it reaches the child indexes.
-		// The lock is transaction-scoped: a no-op in
-		// autocommit (TxnLockBackendID==0) so ordinary DROP INDEX keeps its
-		// historical non-blocking behaviour, and held to COMMIT/ROLLBACK inside an
-		// explicit transaction. CONCURRENTLY is excluded — it holds only
-		// ShareUpdateExclusive and must not block readers (drop-index-concurrently-1).
-		// M0118-0008 (partition-drop-index-locking isolation spec).
-		if !s.Concurrent {
-			if err := o.lockDropIndexTree(idx); err != nil {
-				if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
-					ee.Pos = s.Pos()
-				}
-				return err
+		// The index, the tables below its table, then their indexes, as
+		// RangeVarCallbackForDropRelation does. CONCURRENTLY has waited for the
+		// older transactions; the lock keeps out those that planned with the
+		// index since (the second WaitForLockers of index_drop).
+		if err := o.lockDropIndexTree(idx); err != nil {
+			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
+				ee.Pos = s.Pos()
 			}
+			return err
 		}
 		rel := o.ctx.Catalog.IndexRelFileNode(idx)
 		dropOID := idx.OID
@@ -22152,12 +22163,8 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", name)}
 	}
 
-	// ALTER SEQUENCE takes a transaction-scoped AccessExclusiveLock on the
-	// sequence relation (mirrors PostgreSQL): it conflicts with the
-	// RowExclusiveLock nextval() holds (acquireSequenceLockTxn), so a concurrent
-	// nextval blocks until this transaction commits, and an ALTER blocks while
-	// another session holds an in-progress nextval lock. M0118-0008
-	// (sequence-ddl isolation spec).
+	// AlterSequence: ShareRowExclusiveLock, which waits for the
+	// RowExclusiveLock of nextval() and makes it wait.
 	if tbl, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
 		// Owner check: ALTER SEQUENCE requires ownership (sequence.c
 		// AlterSequence ~437, via RangeVarGetRelidExtended +
@@ -22173,7 +22180,7 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 			}
 			return err
 		}
-		if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
+		if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.ShareRowExclusiveLock); err != nil {
 			if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
 				ee.Pos = s.Pos()
 			}
@@ -29326,7 +29333,7 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 		if err := checkLockTable(o.ctx, tbl, lmMode); err != nil {
 			return err
 		}
-		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, o.ctx.Catalog, visited); err != nil {
+		if err := lockRelationTransitively(o.ctx, sess, dbOID, s.Mode, lmMode, s.NoWait, tbl, rel.Only, o.ctx.Catalog, visited); err != nil {
 			return err
 		}
 	}
@@ -29335,7 +29342,7 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 
 // lockRelationTransitively registers a lock on tbl and recursively locks:
 // (a) for views: all tables/views referenced by the view's body;
-// (b) for tables: all inheritance children.
+// (b) for tables: all inheritance children and partitions, unless only is set.
 // This mirrors PostgreSQL's behaviour for LOCK TABLE. M0097.
 //
 // It records each relation in the in-memory registry for pg_locks
@@ -29348,7 +29355,7 @@ func (o *ddlOp) execLockTable(s *parser.LockTableStmt) error {
 // (TxnLockBackendID == 0) the acquire is a no-op and only the display
 // registration happens, matching historical autocommit behaviour.
 // M0118-0003 (lock-nowait).
-func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode string, lmMode lmgr.Mode, nowait bool, tbl *catalog.Table, cat catalog.Catalog, visited map[uint32]bool) error {
+func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode string, lmMode lmgr.Mode, nowait bool, tbl *catalog.Table, only bool, cat catalog.Catalog, visited map[uint32]bool) error {
 	if visited[tbl.OID] {
 		return nil
 	}
@@ -29380,16 +29387,16 @@ func lockRelationTransitively(ctx *Context, sess Session, dbOID uint32, mode str
 			if !ok {
 				continue
 			}
-			if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, dep, cat, visited); err != nil {
+			if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, dep, false, cat, visited); err != nil {
 				return err
 			}
 		}
-	} else {
+	} else if !only {
 		// Lock inheritance children transitively (PostgreSQL also acquires
 		// locks on all children when a parent table is locked).
 		if im, ok := cat.(*catalog.InMemory); ok {
-			for _, child := range im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-				if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, child, cat, visited); err != nil {
+			for _, child := range collectInheritanceAndPartitionChildren(im, tbl) {
+				if err := lockRelationTransitively(ctx, sess, dbOID, mode, lmMode, nowait, child, false, cat, visited); err != nil {
 					return err
 				}
 			}

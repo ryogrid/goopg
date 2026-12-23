@@ -503,3 +503,23 @@ ALTER TABLE w1 DROP COLUMN tmp;
 Do this before anything else is done with the directory in PostgreSQL: its VACUUM
 removes the marked rows, and the table can then only come from a backup. `pg_dump` from
 goopg and a restore in PostgreSQL avoids the problem altogether.
+
+## DDL waits for open transactions
+
+`DROP TABLE`, `CREATE INDEX`, `TRUNCATE` and the like now take PostgreSQL's locks outside
+a transaction block too, and wait until the transactions that use the table have ended.
+Older versions did not wait, and rows of an open writer could be lost, or missing in the
+new index. A statement that seems to hang waits for another session; this shows the
+locks of the tables that somebody waits for:
+
+```sql
+SELECT l.pid, l.relation::regclass, l.mode, l.granted, a.state, a.query
+FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.relation IN (SELECT relation FROM pg_locks WHERE NOT granted)
+ORDER BY l.relation, l.granted DESC;
+```
+
+`SET lock_timeout = '5s'` limits the wait. `DETACH PARTITION` and `DROP TABLE` of a
+partition also lock the partitioned table, so other sessions see them after the commit
+only. An index that an older version built while rows were being written can lack some:
+`REINDEX` it if in doubt.

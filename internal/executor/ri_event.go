@@ -464,6 +464,9 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	if err := lockForRICheck(ctx, r.child, foreignKeyPartitions(im, r.child, snapDetachEpoch(ctx))); err != nil {
 		return err
 	}
+	if isPartitionFKClone(im, catalog.FKRef{Child: r.child, FK: r.fk}) {
+		return errAttachEnded // while this waited for the lock
+	}
 	found, err := scanTableForMatch(ctx, r.child, r.fk.Columns, r.vals)
 	if err != nil || !found {
 		return err

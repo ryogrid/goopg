@@ -1870,6 +1870,7 @@ func ReleaseTupleLocks(b lmgr.BackendID) {
 	}
 	tableLockMgr.ReleaseAll(b)
 	tupleLockXIDs.Delete(b)
+	statementLockPIDs.Delete(b)
 }
 
 // acquireRelLockTxn acquires a LOCK TABLE relation lock on the dedicated
@@ -2046,23 +2047,18 @@ func (c *Context) acquireWriteLockTxn(rel storage.RelFileNode) error {
 	return nil
 }
 
-// acquireDDLLockTxn takes a transaction-scoped heavyweight lock in the requested
-// mode on a relation a DDL statement is about to alter, so the lock is held
-// until COMMIT/ROLLBACK and conflicting concurrent DML/DDL blocks. CREATE
-// TRIGGER uses ShareRowExclusiveLock (conflicts with concurrent writes but not
-// reads or SELECT ... FOR UPDATE), mirroring PostgreSQL. Same confinement as the
-// scan/write siblings: a no-op outside an explicit transaction and for system
-// catalogs. M0118-0008.
+// acquireDDLLockTxn takes the lock of a DDL statement on a relation to the end
+// of the transaction, outside a transaction block too: goopg changes the
+// catalog in place, so a table dropped or indexed under an open writer loses
+// the writer's rows. System catalogs are not locked.
 func (c *Context) acquireDDLLockTxn(rel storage.RelFileNode, mode lmgr.Mode) error {
-	// PG takes (and logs) the lock in every transaction, autocommit too; the
-	// log does not depend on goopg's autocommit no-op below. M0149-0031a.
 	if mode == lmgr.AccessExclusiveLock {
 		c.logAccessExclusiveLock(rel)
 	}
-	if c.TxnLockBackendID == 0 || rel.RelOid < firstNormalObjectOID {
+	if rel.RelOid < firstNormalObjectOID {
 		return nil
 	}
-	return c.acquireRelLockTxn(rel, mode, false)
+	return c.acquireRelLockHeld(rel, mode)
 }
 
 // acquireSequenceLockTxn takes the heavyweight ROW EXCLUSIVE lock that nextval()
@@ -2151,6 +2147,9 @@ func (c *Context) acquireStatementRelLock(tag lmgr.LockTag, mode lmgr.Mode, hold
 	if c.Ctx != nil {
 		lockCtx = c.Ctx
 	}
+	if pid := c.backendPID(); pid != "" {
+		statementLockPIDs.Store(c.BackendID, pid)
+	}
 	err := tableLockMgr.AcquireWithTimeout(lockCtx, c.BackendID, tag, mode, c.deadlockTimeout())
 	if c.Activity != nil {
 		c.Activity.WaitEventEnd(c.ProcNum)
@@ -2192,6 +2191,14 @@ func (c *Context) acquireRelLockHeld(rel storage.RelFileNode, mode lmgr.Mode) er
 		return nil
 	}
 	return c.acquireStatementRelLock(c.relLockTag(rel), mode, c.FastLocks != nil)
+}
+
+// releaseStatementRelLock gives a lock of acquireRelLockHeld back before the
+// end of a statement that runs outside a transaction block.
+func (c *Context) releaseStatementRelLock(rel storage.RelFileNode, mode lmgr.Mode) {
+	if c.TxnLockBackendID == 0 && c.BackendID != 0 && c.FastLocks != nil {
+		tableLockMgr.Release(c.BackendID, c.relLockTag(rel), mode)
+	}
 }
 
 // relidOf is the OID of the relation whose file is rel. Everything that

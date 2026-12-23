@@ -2406,8 +2406,6 @@ opt_cluster_using:
 		/* empty */     { $$ = "" }
 	| USING ColId       { $$ = $2 }
 
-/* LockTableRelation has no ONLY flag, so `LOCK TABLE ONLY t` records the same
-   relation an unqualified one does — legacy parses and drops the keyword. */
 lock_stmt:
 		LOCK_P opt_TABLE_kw lock_rel_list opt_lock_mode opt_nowait
 			{ $$ = NewLockTableStmt($<p>1, $3, $4, $5) }
@@ -2421,7 +2419,7 @@ lock_rel_list:
 	| lock_rel_list ',' lock_rel        { $$ = append($1, $3) }
 
 lock_rel:
-		opt_ONLY_kw qualified_name      { n := objectNameFromQn($2); $$ = NewLockTableRelation(n.Schema, n.Name) }
+		opt_ONLY_kw qualified_name      { n := objectNameFromQn($2); $$ = NewLockTableRelation(n.Schema, n.Name, $1) }
 
 opt_lock_mode:
 		/* empty */                     { $$ = "AccessExclusiveLock" }

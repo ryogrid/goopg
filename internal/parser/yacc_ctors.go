@@ -722,8 +722,8 @@ func NewClusterStmt(pos int, verbose bool, target *ObjectName, indexName string)
 	return c
 }
 
-func NewLockTableRelation(schema, name string) LockTableRelation {
-	return LockTableRelation{Schema: schema, Name: name}
+func NewLockTableRelation(schema, name string, only bool) LockTableRelation {
+	return LockTableRelation{Schema: schema, Name: name, Only: only}
 }
 
 func NewLockTableStmt(pos int, rels []LockTableRelation, mode string, noWait bool) *LockTableStmt {

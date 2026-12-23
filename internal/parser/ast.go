@@ -3231,6 +3231,7 @@ func (s *AlterDomainStmt) stmtNode() {}
 type LockTableRelation struct {
 	Schema string
 	Name   string
+	Only   bool `dump:"omitempty"` // not the children
 }
 
 // LockTableStmt — `LOCK [TABLE] [ONLY] rel [, ...] [IN lock_mode MODE] [NOWAIT]`.
