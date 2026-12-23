@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/goopg/goopg/internal/common/fileperm"
 	"github.com/goopg/goopg/internal/storage"
@@ -96,7 +98,7 @@ func (s *slru) sync() error {
 		return f.Sync()
 	}
 	for path := range s.dirty {
-		if err := fsync(path); err != nil {
+		if err := fsync(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		delete(s.dirty, path)
@@ -110,9 +112,56 @@ func (s *slru) sync() error {
 	return nil
 }
 
-// files is pg_multixact.
+// files is pg_multixact. Redo and the Store use the same one, so that a
+// checkpoint makes durable what either has written.
 type files struct {
+	mu               sync.Mutex
 	offsets, members *slru
+
+	// The counters after the last record of redo.
+	next       MultiXactId
+	nextOffset uint32
+	oldest     MultiXactId
+	oldestDB   uint32
+
+	// WAL of older servers (see Redo): the offsets page that the last record
+	// zeroed, and the one that a new multi had to make instead.
+	zeroed, made int64
+}
+
+var open = struct {
+	sync.Mutex
+	m map[string]*files
+}{m: map[string]*files{}}
+
+// filesOf returns the pg_multixact of the data directory dir.
+func filesOf(dir string) (*files, error) {
+	dir = filepath.Clean(dir)
+	open.Lock()
+	defer open.Unlock()
+	if f := open.m[dir]; f != nil {
+		return f, nil
+	}
+	offsets, err := openSLRU(filepath.Join(dir, "pg_multixact", "offsets"))
+	if err != nil {
+		return nil, err
+	}
+	members, err := openSLRU(filepath.Join(dir, "pg_multixact", "members"))
+	if err != nil {
+		return nil, err
+	}
+	f := &files{offsets: offsets, members: members, zeroed: -1, made: -1}
+	open.m[dir] = f
+	return f, nil
+}
+
+func (f *files) sync() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.members.sync(); err != nil {
+		return err
+	}
+	return f.offsets.sync()
 }
 
 func nextMulti(multi MultiXactId) MultiXactId {
@@ -138,6 +187,8 @@ func (f *files) setOffset(multi MultiXactId, offset uint32) error {
 
 // trim clears the page after next (TrimMultiXact), for the same reason.
 func (f *files) trim(next MultiXactId) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	page, entry := uint32(next)/offsetsPerPage, int(uint32(next)%offsetsPerPage)
 	if entry == offsetsPerPage-1 {
 		return nil
@@ -180,6 +231,8 @@ func place(slot int) (flags, xid int) {
 // record is RecordNewMultiXact, with the members first: a multi whose end is
 // known is complete. It returns the offset after the last member.
 func (f *files) record(multi MultiXactId, offset uint32, members []Member) (end uint32, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	err = eachPage(offset, len(members), func(page uint32, group, first int, slots []int, buf []byte) error {
 		if err := f.members.read(page, group*groupSize, buf); err != nil {
 			return err
@@ -206,6 +259,8 @@ var errUnknown = errors.New("multixact: unknown MultiXactId")
 
 // lookup is GetMultiXactIdMembers.
 func (f *files) lookup(multi MultiXactId) ([]Member, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	offset, err := f.offset(multi)
 	if err != nil {
 		return nil, err
@@ -245,39 +300,52 @@ func (f *files) lookup(multi MultiXactId) ([]Member, error) {
 	return out, nil
 }
 
-// Open returns the store of the data directory dir. next and nextOffset are from
-// pg_control; multis made after that checkpoint are in the files and move them
-// on.
-func Open(dir string, next MultiXactId, nextOffset uint32) (*Store, error) {
-	offsets, err := openSLRU(filepath.Join(dir, "pg_multixact", "offsets"))
+// Open returns the store of the data directory dir. from is from pg_control; redo
+// moves it on (CatchUp).
+func Open(dir string, from Counters) (*Store, error) {
+	f, err := filesOf(dir)
 	if err != nil {
 		return nil, fmt.Errorf("multixact: %w", err)
 	}
-	members, err := openSLRU(filepath.Join(dir, "pg_multixact", "members"))
-	if err != nil {
-		return nil, fmt.Errorf("multixact: %w", err)
+	s := NewStoreAt(from.Next)
+	s.files = f
+	s.nextOffset, s.oldest, s.oldestDB = from.NextOffset, max(from.Oldest, FirstMultiXactId), max(from.OldestDB, 1)
+	return s, nil
+}
+
+// CatchUp takes over the counters from redo when recovery ends. With scan it also
+// looks into the files, for a directory of a goopg that wrote them but no WAL
+// records. Else what the files have after the last record is not used: a standby
+// does not have it.
+func (s *Store) CatchUp(scan bool) error {
+	if s.files == nil {
+		return nil
 	}
-	s := NewStoreAt(next)
-	s.files = &files{offsets: offsets, members: members}
-	s.nextOffset = nextOffset
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.files.mu.Lock()
+	defer s.files.mu.Unlock()
+	s.trimmed = false
+	if f := s.files; f.next != InvalidMultiXactId && int32(f.next-s.next) > 0 {
+		s.next, s.nextOffset = f.next, f.nextOffset
+	}
+	if f := s.files; f.oldest != InvalidMultiXactId && precedes(s.oldest, f.oldest) {
+		s.oldest, s.oldestDB = f.oldest, f.oldestDB
+	}
+	s.limits = limits{}
+	if !scan {
+		return nil
+	}
 	for {
 		end, err := s.files.offset(nextMulti(s.next))
 		if err != nil {
-			return nil, fmt.Errorf("multixact: %w", err)
+			return fmt.Errorf("multixact: %w", err)
 		}
 		if end == 0 {
-			break
+			return nil
 		}
-		s.next = nextMulti(s.next)
+		s.next, s.nextOffset = nextMulti(s.next), end
 	}
-	start, err := s.files.offset(s.next)
-	if err != nil {
-		return nil, fmt.Errorf("multixact: %w", err)
-	}
-	if start != 0 {
-		s.nextOffset = start
-	}
-	return s, nil
 }
 
 // Sync makes the multis durable that were made before it (CheckPointMultiXact).
@@ -285,10 +353,5 @@ func (s *Store) Sync() error {
 	if s.files == nil {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.files.members.sync(); err != nil {
-		return err
-	}
-	return s.files.offsets.sync()
+	return s.files.sync()
 }

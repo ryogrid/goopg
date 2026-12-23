@@ -769,6 +769,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		// XLogLogicalInfoActive for the heap emitters: at wal_level logical a
 		// catalog's prune / visible records carry isCatalogRel. M0149-0039a.
 		xlog.SetWALLevelLogical(stringGUC(registry, "wal_level", "replica") == "logical")
+		rt.Pool.SetWALLogHints(boolGUC(registry, "wal_log_hints", false))
 		if im, ok := rt.Catalog.(*catalog.InMemory); ok && im != nil {
 			// RelationIsUsedAsCatalogTable for user relations: a table with
 			// user_catalog_table, found by its heap's relfilenode. M0149-0039.

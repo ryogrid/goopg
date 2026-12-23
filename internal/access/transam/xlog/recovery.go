@@ -16,6 +16,7 @@ import (
 	"github.com/goopg/goopg/internal/access/nbtree"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/common/fileperm"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -2192,6 +2193,16 @@ func replayRecordsFrom(mgr *storage.Manager, records []Record, redoLSN uint64, i
 			}
 		}
 		applied, err := ApplyRecord(mgr, r)
+		var torn *storage.ChecksumError
+		if errors.As(err, &torn) && legacyEnd == 0 {
+			restored, rerr := restoreTornFromNextImage(mgr, r, records[startIdx+i+1:])
+			if rerr != nil {
+				return stats, fmt.Errorf("wal: replay record %d lsn[%d,%d]: %w", startIdx+i, r.StartLSN, r.EndLSN, rerr)
+			}
+			if restored {
+				applied, err = ApplyRecord(mgr, r)
+			}
+		}
 		if err != nil {
 			return stats, fmt.Errorf("wal: replay record %d lsn[%d,%d]: %w", startIdx+i, r.StartLSN, r.EndLSN, err)
 		}
@@ -2200,6 +2211,60 @@ func replayRecordsFrom(mgr *storage.Manager, records []Record, redoLSN uint64, i
 		}
 	}
 	return stats, nil
+}
+
+// restoreTornFromNextImage makes WAL of older goopg versions replay over torn
+// pages. Those wrote a page's first change after a checkpoint before the page's
+// full-page image, so replay of the change met the torn page. The image is then
+// the next record that names the page; it is restored early, with its own LSN,
+// and the change finds its page newer than itself. This hides no corruption
+// that replay would otherwise report: the image replaces the whole page in any
+// case. It reports whether it restored a page of r.
+func restoreTornFromNextImage(mgr *storage.Manager, r Record, rest []Record) (bool, error) {
+	if r.XLog == nil {
+		return false, nil
+	}
+	restored := false
+	page := make(storage.Page, storage.BlockSize)
+	for _, b := range r.XLog.Blocks {
+		if b.HasImage || b.WillInit {
+			continue
+		}
+		var torn *storage.ChecksumError
+		if err := mgr.ReadBlock(b.Rel, b.Block, page); !errors.As(err, &torn) {
+			continue
+		}
+		image, lsn := nextImageOf(b, rest)
+		if image == nil {
+			return false, nil
+		}
+		if err := restoreDecodedXLogBlockImage(mgr, *image, lsn); err != nil {
+			return false, err
+		}
+		restored = true
+	}
+	return restored, nil
+}
+
+// nextImageOf returns b's page as the next record that names it holds it, or
+// nil when that record has no image of it.
+func nextImageOf(b XLogBlockRef, rest []Record) (*XLogBlockRef, storage.LSN) {
+	for _, r := range rest {
+		if r.XLog == nil {
+			continue
+		}
+		for i := range r.XLog.Blocks {
+			c := &r.XLog.Blocks[i]
+			if c.Rel != b.Rel || c.Block != b.Block {
+				continue
+			}
+			if c.HasImage && c.ImageApply {
+				return c, storage.LSN(r.EndLSN)
+			}
+			return nil, 0
+		}
+	}
+	return nil, 0
 }
 
 // legacyLayoutWALEnd is the end of the WAL that existed when this cluster's
@@ -2863,6 +2928,12 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 		default:
 			return false, unsupportedDecodedXLogOpcode(r)
 		}
+	case RmgrMultiXact:
+		err := multixact.Redo(mgr.DataDir(), xlog.Header.Info&XLRRmgrInfoMask, xlog.MainData)
+		if errors.Is(err, multixact.ErrUnknownRecord) {
+			return false, unsupportedDecodedXLogOpcode(r)
+		}
+		return err == nil, err
 	case RmgrCLOG:
 		switch xlog.Header.Info & XLRRmgrInfoMask {
 		case xlogClogTruncate:
@@ -2921,18 +2992,7 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 			}
 			return true, nil
 		case xlogHeapUpdate:
-			// B0.2: goopg now emits non-HOT xl_heap_update for catalog ALTERs
-			// (EncodeHeapUpdatePG — block 0 new page + tuple, optional block 1
-			// old page). Tuple-carrying records replay logically (add new
-			// version + stamp old WITHOUT HOT bits); records with only FPIs
-			// (a real-PG update) restore the images.
-			if xlogHeapUpdateCarriesTuple(xlog) {
-				if err := replayDecodedXLogHeapUpdate(mgr, r, xlog, false); err != nil {
-					return false, err
-				}
-				return true, nil
-			}
-			if err := replayDecodedXLogHeapFPIBlocks(mgr, r, xlog); err != nil {
+			if err := replayDecodedXLogHeapUpdate(mgr, r, xlog, false); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -2947,10 +3007,8 @@ func replayDecodedXLogRecord(mgr *storage.Manager, r Record) (bool, error) {
 		case xlogHeapLock:
 			// M0131-S21a-2: every SELECT ... FOR UPDATE/SHARE, every foreign-key
 			// check, and the tuple lock an UPDATE takes before rewriting a row.
-			// goopg emits its own row locks as the native RecordKindHeapLock
-			// (payload[0] = 10, replayHeapLock), so this arm is reached only by a
-			// real-PG record — which, unlike goopg's, can carry a multixact xmax
-			// or an updater's key-share lock.
+			// Older goopg WAL holds the native RecordKindHeapLock instead
+			// (payload[0] = 10, replayHeapLock).
 			if err := replayDecodedXLogHeapLock(mgr, r, xlog); err != nil {
 				return false, err
 			}
@@ -4180,9 +4238,6 @@ func replayDecodedXLogHeapLock(mgr *storage.Manager, r Record, xlog *XLogDecoded
 	if !ok {
 		return fmt.Errorf("wal: xlog heap-lock missing block 0")
 	}
-	if block.HasImage && block.ImageApply {
-		return restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN))
-	}
 	xmax, offnum, infobits, flags, err := decodeXLogHeapLockMainData(xlog.MainData)
 	if err != nil {
 		return err
@@ -4199,6 +4254,9 @@ func replayDecodedXLogHeapLock(mgr *storage.Manager, r Record, xlog *XLogDecoded
 		if err := redoClearVMBitsForHeapBlock(mgr, block.Rel, block.Block, storage.VMAllFrozen); err != nil {
 			return fmt.Errorf("wal: xlog heap-lock vm: %w", err)
 		}
+	}
+	if block.HasImage && block.ImageApply {
+		return restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN))
 	}
 	page, skip, err := redoExistingHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN))
 	if err != nil {
@@ -4267,9 +4325,6 @@ func replayDecodedXLogHeap2LockUpdated(mgr *storage.Manager, r Record, xlog *XLo
 	if !ok {
 		return fmt.Errorf("wal: xlog heap2-lock-updated missing block 0")
 	}
-	if block.HasImage && block.ImageApply {
-		return restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN))
-	}
 	xmax, offnum, infobits, flags, err := decodeXLogHeapLockMainData(xlog.MainData)
 	if err != nil {
 		return err
@@ -4282,6 +4337,9 @@ func replayDecodedXLogHeap2LockUpdated(mgr *storage.Manager, r Record, xlog *XLo
 		if err := redoClearVMBitsForHeapBlock(mgr, block.Rel, block.Block, storage.VMAllFrozen); err != nil {
 			return fmt.Errorf("wal: xlog heap2-lock-updated vm: %w", err)
 		}
+	}
+	if block.HasImage && block.ImageApply {
+		return restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN))
 	}
 	page, skip, err := redoExistingHeapPageForBlock(mgr, block, storage.LSN(r.EndLSN))
 	if err != nil {
@@ -4513,6 +4571,9 @@ func zeroUnverifiableVMPage(mgr *storage.Manager, vmRel storage.RelFileNode, vmB
 //
 // Returns skip=true when the page is already at or past this record's LSN.
 func redoVMPageForBlock(mgr *storage.Manager, block XLogBlockRef, endLSN storage.LSN) (storage.Page, bool, error) {
+	if err := zeroUnverifiableVMPage(mgr, block.Rel, block.Block); err != nil {
+		return nil, false, err
+	}
 	nblocks, err := mgr.NBlocks(block.Rel)
 	if err != nil {
 		return nil, false, err
@@ -4654,13 +4715,6 @@ func decodeXLogHeapUpdateMainData(mainData []byte) (oldXmax uint32, oldOffnum ui
 // Mirrors the native replayHeapHotUpdate (PageAddHeapTuple + PageStampHotOldTuple),
 // so goopg↔goopg replay is identical; a full-page image is restored instead.
 // Idempotent via pd_lsn.
-// xlogHeapUpdateCarriesTuple reports whether block 0 carries the new tuple's
-// bytes (goopg's logical emit) rather than only full-page images (a real-PG
-// record). B0.2 dispatch helper.
-func xlogHeapUpdateCarriesTuple(xlog *XLogDecodedRecord) bool {
-	block, ok := xlogBlockRefByID(xlog, 0)
-	return ok && len(block.Data) > 0 && !(block.HasImage && block.ImageApply)
-}
 
 // decodeXLogHeapUpdateNewTuple rebuilds an xl_heap_update's new tuple from
 // block 0's data, splicing back the prefix/suffix bytes the record left out.
@@ -4753,7 +4807,7 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 	if !ok {
 		return fmt.Errorf("wal: xlog heap-update missing block 0")
 	}
-	oldXmax, oldOffnum, oldInfobits, flags, _, newOffnum, err := decodeXLogHeapUpdateMainData(xlog.MainData)
+	oldXmax, oldOffnum, oldInfobits, flags, newXmax, newOffnum, err := decodeXLogHeapUpdateMainData(xlog.MainData)
 	if err != nil {
 		return err
 	}
@@ -4781,9 +4835,6 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 			return fmt.Errorf("wal: xlog heap-update clear new vm: %w", err)
 		}
 	}
-	if block.HasImage && block.ImageApply {
-		return restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN))
-	}
 	// M0131-S21d: acquire block 0 the way every other heap redo routine does.
 	// Upstream draws no distinction here — heap_xlog_update takes
 	// XLogInitBufferForRedo + PageInit when XLOG_HEAP_INIT_PAGE is set and
@@ -4799,7 +4850,15 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 	init := xlog.Header.Info&xlogHeapInit != 0
 	var page storage.Page
 	skip := false
-	if samePage || newOffnum > 1 {
+	if block.HasImage && block.ImageApply {
+		// BLK_RESTORED ends the redo of this page only: the old version's
+		// page, if another, is handled below.
+		if err := restoreDecodedXLogBlockImage(mgr, block, storage.LSN(r.EndLSN)); err != nil {
+			return err
+		}
+		skip = true
+	}
+	if !skip && (samePage || newOffnum > 1) {
 		// Not a new page: if it is missing, the relation was dropped or
 		// truncated later.
 		if skip, err = redoInsertBlockNotFound(mgr, block, init, max(newOffnum, 2)); err != nil {
@@ -4847,6 +4906,7 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 		if err != nil {
 			return err
 		}
+		binary.LittleEndian.PutUint32(newTupleBytes[4:8], newXmax)
 		// M0131-S21c: place the new version AT new_offnum, exactly as
 		// heap_xlog_update's PageAddItemExtended(..., xlrec->new_offnum,
 		// PAI_OVERWRITE | PAI_IS_HEAP) does — the third member of the
@@ -4884,6 +4944,9 @@ func replayDecodedXLogHeapUpdate(mgr *storage.Manager, r Record, xlog *XLogDecod
 	// that may be extended into existence; the page holding the row's OLD
 	// version cannot legitimately be missing unless the relation is dropped or
 	// truncated later in the same stream.
+	if oldBlock.HasImage && oldBlock.ImageApply {
+		return restoreDecodedXLogBlockImage(mgr, oldBlock, storage.LSN(r.EndLSN))
+	}
 	oldPage, skipOld, err := redoExistingHeapPageForBlock(mgr, oldBlock, storage.LSN(r.EndLSN))
 	if err != nil {
 		return err

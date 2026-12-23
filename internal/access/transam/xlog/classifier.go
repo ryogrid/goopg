@@ -263,6 +263,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		// (HEAP_INSERT_NO_LOGICAL — a table rewrite) is not a change.
 		// M0149-0061l.
 		if xlogHeapInsertFlags(r.XLog.MainData)&xlhInsertContainsNewTuple == 0 {
+			d.noteTransaction(storage.TransactionID(h.XID), r.EndLSN)
 			return nil
 		}
 		xid := storage.TransactionID(h.XID)
@@ -279,11 +280,13 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 			NewTuple: tuple,
 		})
 	case xlogHeapDelete:
-		xmax, offnum, _, flags, err := decodeXLogHeapDeleteMainData(r.XLog.MainData)
+		_, offnum, _, flags, err := decodeXLogHeapDeleteMainData(r.XLog.MainData)
 		if err != nil {
 			return err
 		}
-		if storage.TransactionID(xmax) == storage.InvalidTransactionID {
+		// The xmax can be a MultiXactId; DecodeDelete takes the record's xid too.
+		xid := storage.TransactionID(r.XLog.Header.XID)
+		if xid == storage.InvalidTransactionID {
 			return nil
 		}
 		var oldTuple []byte
@@ -293,7 +296,7 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 				return err
 			}
 		}
-		d.ApplyChange(storage.TransactionID(xmax), Change{
+		d.ApplyChange(xid, Change{
 			Kind:     ChangeDelete,
 			LSN:      r.EndLSN,
 			Rel:      block.Rel,
@@ -305,6 +308,12 @@ func classifyDecodedXLog(d *Decoder, r Record) error {
 		_, oldOffnum, _, flags, _, newOffnum, err := decodeXLogHeapUpdateMainData(r.XLog.MainData)
 		if err != nil {
 			return err
+		}
+		// DecodeUpdate: a record without the new tuple (its page image took
+		// the tuple's place) was not logically logged.
+		if flags&xlhUpdateContainsNewTuple == 0 {
+			d.noteTransaction(storage.TransactionID(h.XID), r.EndLSN)
+			return nil
 		}
 		xid := storage.TransactionID(h.XID)
 		tuple, err := decodeXLogHeapInsertTuple(block, xid, newOffnum)

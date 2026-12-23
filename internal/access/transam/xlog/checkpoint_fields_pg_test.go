@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"path/filepath"
 	"testing"
+
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 )
 
 // M0131-S18.4 guards for the CheckPoint struct encoder.
@@ -174,7 +176,7 @@ func TestCheckpointerStampsLiveTimelineAndFPW(t *testing.T) {
 		NextXIDFn:           func() uint64 { return 42 },
 		TimelineIDFn:        w.TimelineID,
 		FullPageWritesFn:    func() bool { return false },
-		NextMultiXactFn:     func() (uint32, uint32, uint32) { return 9, 0, 1 },
+		MultiXactFn:         func() multixact.Counters { return multixact.Counters{Next: 9, Oldest: 5, OldestDB: 77} },
 	})
 	if err := cp.CheckpointShutdown(); err != nil {
 		t.Fatal(err)
@@ -209,5 +211,8 @@ func TestCheckpointerStampsLiveTimelineAndFPW(t *testing.T) {
 	}
 	if v := le.Uint32(main[checkPointOffsets.nextMulti:]); v != 9 {
 		t.Errorf("record nextMulti = %d, want 9 (the live allocator)", v)
+	}
+	if v, db := le.Uint32(main[checkPointOffsets.oldestMulti:]), le.Uint32(main[checkPointOffsets.oldestMultiDB:]); v != 5 || db != 77 {
+		t.Errorf("record oldestMulti = %d in database %d, want 5 in 77", v, db)
 	}
 }

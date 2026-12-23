@@ -139,12 +139,12 @@ func (ev *fkEvent) run(ctx *Context) error {
 	if len(ev.checks) == 0 {
 		return nil
 	}
-	defer ctx.beginRIQuery()()
 	alive, now, err := ev.storedRow(ctx)
 	if err != nil || !alive {
 		return err
 	}
-	for _, c := range ev.checks {
+	for i := range ev.checks {
+		c := &ev.checks[i]
 		if now != nil {
 			// The row has been changed since. If its key too, that change has an
 			// event of its own.
@@ -155,11 +155,11 @@ func (ev *fkEvent) run(ctx *Context) error {
 		// SET CONSTRAINTS decides when the event fires, not when it is queued.
 		if fkCheckDeferred(ctx, c.fk) {
 			if sess, ok := ctx.Session.(*BasicSession); ok {
-				sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: ev.owner.OID, FK: c.fk})
+				sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: ev.owner.OID, FK: c.fk, row: ev, rel: ctx.Catalog.RelFileNode(ev.stored), vals: c.vals})
 				continue
 			}
 		}
-		if err := assertParentExists(ctx, ev.owner, ev.stored, c.fk, c.vals); err != nil {
+		if err := lockReferencedRow(ctx, ev.owner, ev.stored, c.fk, c.vals); err != nil {
 			return err
 		}
 	}
@@ -205,25 +205,48 @@ func (ev *fkEvent) storedRow(ctx *Context) (alive bool, row Row, err error) {
 
 // beginRIQuery makes ctx see what the transaction has done so far, and in READ
 // COMMITTED what others have committed. The returned function takes it back.
-func (c *Context) beginRIQuery() func() {
-	snap, cid := c.Snap, c.CmdID
+//
+// In REPEATABLE READ a query sees what the transaction's snapshot does, unless it
+// has to detect new rows: then it sees all, and it is an error if it changes a
+// row that the snapshot does not see (ri_PerformCheck).
+func (c *Context) beginRIQuery(detectNewRows bool) func() {
+	snap, cid, cross := c.Snap, c.CmdID, c.riCrosscheck
 	if cid != storage.InvalidCommandId {
 		c.CommandCounterIncrement()
 		c.CmdID = c.GetCurrentCommandId(false)
 	}
-	if c.TxnMgr != nil && c.Tx.Isolation == transam.IsolationReadCommitted {
+	readCommitted := c.Tx.Isolation == transam.IsolationReadCommitted
+	if c.TxnMgr != nil && readCommitted {
 		if q := c.afterTrigQuery; q != nil && q.riSnap != nil {
 			c.Snap = *q.riSnap
-		} else if s, err := c.TxnMgr.SnapshotFor(c.Tx); err == nil {
-			c.Snap = s.Clone()
+		} else {
+			c.riSnapshot()
 		}
+	} else if c.TxnMgr != nil && detectNewRows {
+		if cross == nil {
+			c.riCrosscheck = &snap
+		}
+		c.riSnapshot()
 	}
 	return func() {
-		if q := c.afterTrigQuery; q != nil && q.firing {
-			latest := c.Snap
-			q.riSnap = &latest
+		if q := c.afterTrigQuery; q != nil && readCommitted {
+			// What was waited for has changed what there is to see.
+			if q.riSnap = nil; q.firing && !q.waited {
+				latest := c.Snap
+				q.riSnap = &latest
+			}
+			q.waited = false
 		}
-		c.Snap, c.CmdID = snap, cid
+		c.Snap, c.CmdID, c.riCrosscheck = snap, cid, cross
+	}
+}
+
+// riSnapshot gives the query that beginRIQuery has begun a new snapshot.
+func (c *Context) riSnapshot() {
+	if c.riCrosscheck != nil {
+		c.Snap = c.TxnMgr.FreshSnapshot()
+	} else if s, err := c.TxnMgr.SnapshotFor(c.Tx); err == nil {
+		c.Snap = s.Clone()
 	}
 }
 
@@ -324,23 +347,6 @@ func fkReferenced(ctx *Context, tbl *catalog.Table) bool {
 	return false
 }
 
-// waitForReferencingInserts waits for the transactions that have inserted a row
-// that refers to row, which is about to be deleted or changed to now. In PostgreSQL the row lock of
-// their own check is in the way of the delete.
-func waitForReferencingInserts(ctx *Context, tbl *catalog.Table, row, now Row) error {
-	snap := ctx.Snap
-	defer func() { ctx.Snap = snap }()
-	for _, ref := range fkReferences(ctx, tbl, row, now, false) {
-		if fkCheckDeferred(ctx, ref.fk) {
-			continue
-		}
-		if err := fkChildWaitForInFlightInsert(ctx, ref.child, ref.fk.Columns, ref.vals); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // act does the referential actions for the row.
 func (ev *fkEvent) act(ctx *Context) error {
 again:
@@ -365,7 +371,7 @@ func (r *fkReference) action() parser.FKAction {
 }
 
 func (r *fkReference) act(ctx *Context) error {
-	defer ctx.beginRIQuery()()
+	defer ctx.beginRIQuery(true)()
 	switch r.action() {
 	case parser.FKActionCascade:
 		if r.now != nil {
@@ -384,7 +390,7 @@ func (r *fkReference) act(ctx *Context) error {
 	}
 	if fkCheckDeferred(ctx, r.fk) {
 		if sess, ok := ctx.Session.(*BasicSession); ok {
-			sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: r.child.OID, FK: r.fk})
+			sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: r.child.OID, FK: r.fk, ref: r})
 			return nil
 		}
 	}
@@ -425,7 +431,7 @@ func (r *fkReference) setChildren(ctx *Context) error {
 		return err
 	}
 	// The default may be the key that is gone.
-	defer ctx.beginRIQuery()()
+	defer ctx.beginRIQuery(true)()
 	return r.assertUnreferenced(ctx, true)
 }
 
@@ -447,6 +453,12 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 		idx := fkColumnIndexes(m.cols, r.fk.Columns)
 		m.match = func(row Row) bool { return fkRowMatchesAt(idx, row, r.vals) }
 		err := scanMembers(ctx, m, nil, func(ptr storage.ItemPointer, row, _ Row) (bool, error) {
+			if seen, err := ctx.crosscheckSees(m.rel, ptr); err != nil || !seen {
+				if err == nil {
+					err = errConcurrentUpdate()
+				}
+				return false, err
+			}
 			return change(m, ptr, row)
 		})
 		if err != nil {
@@ -461,10 +473,12 @@ func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[str
 // again (ri_Check_Pk_Match).
 func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 	im := ctx.Catalog.(*catalog.InMemory)
-	if err := lockForRICheck(ctx, r.child, foreignKeyPartitions(im, r.child, snapDetachEpoch(ctx))); err != nil {
-		return err
+	if again {
+		if back, err := lockRowWithKey(ctx, r.parent, r.refCols, r.vals); err != nil || back {
+			return err
+		}
 	}
-	found, err := scanTableForMatch(ctx, r.child, r.fk.Columns, r.vals)
+	found, err := lockMatchingRow(ctx, r.child, foreignKeyPartitions(im, r.child, snapDetachEpoch(ctx)), r.fk.Columns, r.vals)
 	if err != nil || !found {
 		return err
 	}
@@ -476,15 +490,8 @@ func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
 			if err := waitForXact(ctx, xid); err != nil {
 				return err
 			}
-			if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
-				ctx.Snap = snap.Clone()
-			}
+			ctx.riSnapshot()
 			return errAttachEnded
-		}
-	}
-	if again {
-		if back, err := scanTableForMatch(ctx, r.parent, r.refCols, r.vals); err != nil || back {
-			return err
 		}
 	}
 	name := fkConstraintName(r.child, r.fk)

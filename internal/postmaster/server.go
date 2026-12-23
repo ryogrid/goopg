@@ -623,6 +623,7 @@ func New(cfg Config) *Server {
 	// replication.WriteQueryErrorFunc.
 	s.replHandler = replication.NewHandler(
 		replication.Config{
+			WalLevel: cfg.WalLevel,
 			// GetActiveWalLevelOnStandby: the primary's wal_level as the
 			// replayed XLOG_PARAMETER_CHANGE left it in pg_control.
 			// M0149-0039.

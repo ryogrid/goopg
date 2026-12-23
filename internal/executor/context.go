@@ -922,6 +922,10 @@ type Context struct {
 	// (after_trigger.go, M0146-0076); nil when no statement root opened one.
 	afterTrigQuery *afterTriggerQuery
 
+	// riCrosscheck is the transaction's snapshot while a foreign key query runs
+	// with a newer one (beginRIQuery).
+	riCrosscheck *transam.Snapshot
+
 	// CmdID is this context's command id RELATIVE to the enclosing statement's
 	// `estate->es_output_cid`: 0 while the statement's own plan (its CTEs and
 	// its body alike) runs, and one higher per nested VOLATILE routine body.

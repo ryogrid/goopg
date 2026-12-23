@@ -307,6 +307,9 @@ func waitForXact(ctx *Context, xid storage.TransactionID) *ExecError {
 	if werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, xid); werr != nil {
 		return statementCanceled(werr)
 	}
+	if ctx.afterTrigQuery != nil {
+		ctx.afterTrigQuery.waited = true
+	}
 	return nil
 }
 

@@ -1687,8 +1687,7 @@ func (o *lockRowsOp) stampOwnLock(slot *storage.Slot, rel storage.RelFileNode, p
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
 		return err
 	}
-	clearVMAllFrozenForLock(o.ctx, slot)
-	return markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
+	return markHeapLockDirty(o.ctx, slot, rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // epqRecheckFilter reads the heap tuple at (rel, ptr), decodes it using
@@ -2096,7 +2095,7 @@ func (o *lockRowsOp) stampMultiLock(slot *storage.Slot, ptr storage.ItemPointer,
 	}
 	survivors = append(survivors, multixact.Member{Xid: wxid, Status: o.lockMemberStatus()})
 
-	multi, err := o.ctx.MultiXact.CreateFromMembers(survivors)
+	multi, err := o.ctx.createMulti(survivors)
 	if err != nil {
 		return storage.ItemPointer{}, false, err
 	}
@@ -2104,16 +2103,7 @@ func (o *lockRowsOp) stampMultiLock(slot *storage.Slot, ptr storage.ItemPointer,
 	if err := storage.PageSetHeapTupleXmaxMulti(slot.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
 		return storage.ItemPointer{}, false, err
 	}
-	// MultiXact membership is process-shared in-memory state, not yet persisted
-	// through the heap-lock WAL record (which carries a single xid + strength, so
-	// logging one record for the strongest holder would mis-describe the multi on
-	// replay). Mark the page dirty without a logical lock record. Lock-only
-	// multixact state is transient — the holders' transactions do not survive a
-	// crash — so losing it on recovery is correct. WAL persistence of multixact
-	// members is deferred (see docs/design/0118-0002). M0118-0003.
-	clearVMAllFrozenForLock(o.ctx, slot)
-	o.ctx.Pool.MarkDirtyUnlogged(slot, "multixact lock stamp: transient in-memory membership, no WAL record (0118-0002)")
-	return ptr, true, nil
+	return ptr, true, markHeapLockDirty(o.ctx, slot, slot.Tag().Rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // stampMultiUpdaterLock is the updater-bearing MultiXact producer
@@ -2183,7 +2173,7 @@ func (o *lockRowsOp) stampMultiUpdaterLock(slot *storage.Slot, ptr storage.ItemP
 	}
 	survivors = append(survivors, multixact.Member{Xid: wxid, Status: o.lockMemberStatus()})
 
-	multi, err := o.ctx.MultiXact.CreateFromMembers(survivors)
+	multi, err := o.ctx.createMulti(survivors)
 	if err != nil {
 		return storage.ItemPointer{}, false, err
 	}
@@ -2191,13 +2181,7 @@ func (o *lockRowsOp) stampMultiUpdaterLock(slot *storage.Slot, ptr storage.ItemP
 	if err := storage.PageSetHeapTupleXmaxMulti(slot.Page(), ptr.Offset, storage.TransactionID(multi), infomask, infomask2); err != nil {
 		return storage.ItemPointer{}, false, err
 	}
-	// Same WAL-persistence caveat as stampMultiLock: membership is in-memory
-	// process-shared state, marked dirty without a logical heap-lock record (the
-	// record carries a single xid + strength and cannot describe a multi). WAL
-	// persistence of multixact members is deferred (docs/design/0118-0002).
-	clearVMAllFrozenForLock(o.ctx, slot)
-	o.ctx.Pool.MarkDirtyUnlogged(slot, "multixact lock stamp: transient in-memory membership, no WAL record (0118-0002)")
-	return ptr, true, nil
+	return ptr, true, markHeapLockDirty(o.ctx, slot, slot.Tag().Rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // updaterXID returns the transaction id of the *updater* recorded in a tuple's
@@ -2444,8 +2428,7 @@ func (o *lockRowsOp) lockSuccessorVersion(slot *storage.Slot, rel storage.RelFil
 	if err := storage.PageSetHeapTupleLockKeysUpdated(slot.Page(), ptr.Offset, o.lockKeysUpdated); err != nil {
 		return err
 	}
-	clearVMAllFrozenForLock(o.ctx, slot)
-	return markHeapLockDirty(o.ctx.Pool, slot, rel, ptr.Block, ptr.Offset, wxid, o.lockStrength)
+	return markHeapLockDirty(o.ctx, slot, rel, ptr.Block, ptr.Offset, wxid)
 }
 
 // clearVMAllFrozenForLock is heap_lock_tuple's visibility-map step: a row lock
@@ -2461,25 +2444,33 @@ func clearVMAllFrozenForLock(ctx *Context, slot *storage.Slot) {
 	ctx.VM.ClearAllFrozen(tag.Rel, tag.Block)
 }
 
-// markHeapLockDirty centralises the choice between
-// MarkDirtyChangeRecord (when LogHeapLock is wired) and the
-// conservative fallback MarkDirty (when none is). Mirrors
-// markHeapInsertDirty's shape — caller holds slot.Lock; the
-// change-record path reads page bytes inline, safe under
-// exclusive content latch.
+// markHeapLockDirty logs the row lock just stamped on lineSlot and clears the
+// page's all-frozen bit, which the record states as heap_lock_tuple's does. The
+// caller holds slot.Lock.
 func markHeapLockDirty(
-	pool *storage.Pool, slot *storage.Slot,
+	ctx *Context, slot *storage.Slot,
 	rel storage.RelFileNode, blk storage.BlockNumber,
-	lineSlot uint16, xmax storage.TransactionID, lockStrength uint16,
+	lineSlot uint16, xmax storage.TransactionID,
 ) error {
-	logLock := pool.LogHeapLock()
+	logLock := ctx.Pool.LogHeapLock()
 	if logLock == nil {
-		pool.MarkDirty(slot)
+		clearVMAllFrozenForLock(ctx, slot)
+		ctx.Pool.MarkDirty(slot)
 		return nil
 	}
-	return pool.MarkDirtyChangeRecord(slot, func() (storage.LSN, error) {
-		return logLock(rel, blk, lineSlot, xmax, lockStrength)
-	})
+	stamped, err := storage.PageTupleXmax(slot.Page(), lineSlot, xmax)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+		return logLock(rel, blk, lineSlot, stamped, image)
+	}); err != nil {
+		return err
+	}
+	if ctx.VM != nil {
+		ctx.VM.ClearAllFrozenNoWAL(rel, blk)
+	}
+	return nil
 }
 
 func (o *lockRowsOp) Close() error {

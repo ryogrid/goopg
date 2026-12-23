@@ -20,11 +20,11 @@ import (
 //	pool through *plain* MarkDirty.
 //
 // Every mutation in such a runtime is either logged (and must use one of the
-// stamping variants: MarkDirtyWithLSN*, MarkDirtyChangeRecord,
-// MarkDirtyLogicalChange, MarkDirtyForceFPI, MarkDirtyCoveredByRecordLocked) or
+// stamping variants: MarkDirtyWithLSN*, LogChange,
+// MarkDirtyChangeRecord*, MarkDirtyForceFPI) or
 // deliberately unlogged (MarkDirtyUnlogged, which names its reason), or a hint
 // (MarkDirtyHint*, exempt by contract — hint bits are recomputable and PG does
-// not log them either). Plain MarkDirty survives only as the hook-nil fallback
+// not log them either, but for the image of MarkBufferDirtyHint). Plain MarkDirty survives only as the hook-nil fallback
 // of helpers that pick a logging variant when their own logXxx hook is wired —
 // class A of the audit table — and those fallbacks are unreachable once the
 // runtime is fully wired. So a report here is exactly the set of call sites

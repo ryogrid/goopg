@@ -1129,6 +1129,11 @@ func (r *LogicalReceiver) noteReceived(lsn uint64) {
 // confirms up to the publisher's keepalive walEnd. goopg applies each
 // commit before reading the next frame, so the applied commit is also
 // its flushed position. No position goes backwards.
+//
+// inXact covers only Begin..Commit. Prepared and streamed transactions need
+// no such mark: until the message that ends them, the publisher sends nothing
+// at or past their end, and that message is applied before the next reply
+// (TestSubscriptionFeedbackHeldApply).
 func (r *LogicalReceiver) feedbackPositions() (write, flush uint64) {
 	apply := r.applyLSN.Load()
 	write = r.lastReceived.Load()

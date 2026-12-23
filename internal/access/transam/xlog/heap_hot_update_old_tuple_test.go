@@ -29,7 +29,7 @@ func TestClassifyPGHeapHotUpdateOldTuple(t *testing.T) {
 		if withOld {
 			old = mk("oldrow", false)
 		}
-		framed, err := EncodeHeapHotUpdatePGOld(rel, 3, 1, 2, 88, mk("newrow", true), old, false)
+		framed, err := EncodeHeapHotUpdatePGOld(rel, 3, 1, 2, xmaxOf(88), mk("newrow", true), old, false)
 		if err != nil {
 			t.Fatal(err)
 		}

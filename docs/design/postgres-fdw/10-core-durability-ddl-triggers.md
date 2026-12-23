@@ -413,6 +413,44 @@ Found on the way: an index on a `serial` column was written with a collation in 
 **Risk.** Code that takes the table's OID for its file number: search `RelOid` in standby replay, logical decoding, statistics, autovacuum, `tableOfHeapRow`; a test runs regress with a table that was truncated once. Disk space doubles during a rewrite.
 **Tests.** For each statement: kill in the open transaction with and without a checkpoint, kill after the commit, ROLLBACK, ROLLBACK TO, two rewrites in one transaction, concurrent reader (waits, then right result for commit and rollback), older snapshot; each result by sequential and by index scan; no file left (`018_wal_optimize`); standby.
 
+## 17. Full-page images in the change records
+
+**Defect.** After a checkpoint, the first change of a page wrote its record and then the page's image as a separate `XLOG_FPI`. A crash during a page write leaves old and new halves. Replay applied the change to that page before it came to the image: with checksums the server did not start ("invalid page in block 0"); without them the change went onto garbage where the header was the old half, and the server did not start either ("will not overwrite used line pointer") or went on with it. PostgreSQL recovering the directory failed in the same way.
+
+**PostgreSQL.** `XLogRecordAssemble` decides per registered page: an image goes into the record itself when `pd_lsn <= RedoRecPtr` and the page is not `REGBUF_WILL_INIT`. Redo restores it without reading the page (`BLK_RESTORED`) and runs the change only on the other pages.
+
+**Change.** `Pool.LogChange` (several pages) and `MarkDirtyChangeRecordImage` (one page) make that decision for each block reference, call the encoder with the images, and stamp `pd_lsn`, the image watermark and the dirty bit. All of it runs under one read lock of `fpiPublishMu`; `PublishRedoBarrier` takes the write lock. The dirty bit was set after the unlock before: a checkpoint between the two could finish without the page and start replay after its record.
+`MarkDirtyLogicalChange` and `MarkDirtyCoveredByRecordLocked` are deleted.
+
+| Record | Blocks that take an image | Rebuilt by redo, no image |
+|---|---|---|
+| heap insert | the page | first tuple of a page (`INIT_PAGE`) |
+| heap delete, HOT update, lock | the page | – |
+| heap update (catalogs) | 0 new page, 1 old page, each alone | – |
+| prune, freeze, vacuum (were right) | the page | – |
+| btree insert leaf, vacuum, dedup rewrite | the page | – |
+| btree insert upper | 0 parent, 1 child | – |
+| btree split | 0 left, 2 old right sibling, 3 child | 1 right |
+| btree new root | 1 left child | 0 root, 2 metapage |
+| btree half-dead | 1 parent | 0 leaf |
+| btree unlink | 1 left, 2 right sibling | 0 target, 4 metapage |
+| sequence | – | the page |
+| hint bits, LP_DEAD marks | `XLOG_FPI_FOR_HINT` | – |
+
+- *Data beside an image* is left out, except the new tuple of insert and update when logical decoding reads it (`REGBUF_KEEP_DATA`): `wal_level = logical` and not a catalog. Without it `CONTAINS_NEW_TUPLE` is not set and the decoder skips the record. The old tuple is in the main data and always stays. goopg never writes the prefix/suffix form of `log_heap_update`. So decoding below `wal_level = logical` cannot work, and creating or reading a logical slot there is an error (55000), as in `CheckLogicalDecodingRequirements`; goopg let it pass.
+- *Split*: the main data describes the left page by offsets also when it has an image. A split that the record cannot describe has the image always.
+- *Row locks* had a goopg record without block references. It could take no image, and PostgreSQL stops at it with PANIC. They are `xl_heap_lock` now, with the all-frozen flag; the old record still replays.
+- *Hints* need an image only with checksums or `wal_log_hints`: a torn page differs then only in bits that do not matter, but its checksum fails. `MarkBufferDirtyHint`: first hint on a clean page. The hint is set and marked under the exclusive content lock.
+- *Redo*: an image of block 0 of an update no longer ends the redo of block 1; a lock clears the all-frozen bit also when its page has an image.
+- *Bare* `XLOG_FPI` remains where the image is the whole record: metapage and root flag changes, the catalog index writers, rewritten tables.
+- *Visibility map*: goopg logs clears in the heap records, which replay applies without looking at the page's LSN; a torn page counts as clear. PostgreSQL's recovery zeroes such a page in memory only and leaves the file, with stale bits; so the loader (`readVMFork`) now verifies the checksum too. A page without one, from an older goopg, is taken as it is. *FSM*: never logged; a wrong entry costs a visit to a full page. No images are compressed: `wal_compression` has no effect in goopg.
+
+**WAL of older versions.** There the image is the next record that names the page. When a change meets a page whose checksum fails, `restoreTornFromNextImage` takes that image first, with its own LSN; the change is then older than the page and is skipped. If the next record that names the page has no image of it, the error stays. That hides nothing: the image replaces the page in any case. A standby that streams old WAL does not do it; its restart does.
+
+**Not covered.** A row lock shared by several transactions (multixact) and the in-place change of `pg_database` have no change record, only the image on the first change; they are lost by a crash, as before.
+
+**Tests.** `testport/recovery_torn_page_test.go`: every page changed since the redo pointer is torn after a kill, with and without checksums; PostgreSQL 18.3 recovers such a directory. `change_record_image_test.go`: each record over torn pages, tuple kept or not, old WAL.
+
 ## 18. MultiXactIds
 
 The members of a MultiXactId were in memory only. After a restart a row whose xmax
@@ -425,8 +463,25 @@ It writes through: a multi is in the files before CreateFromMembers returns, so
 before a page can have it, and a killed server loses none. A checkpoint makes the
 files durable after it has written the heap pages. Members are written first and the
 end of the multi, which is the start of the next one, last: a multi whose end is set
-is complete, and the start goes on from pg_control's counters over the complete
-ones. Memory has up to 8192 multis.
+is complete. Memory has up to 8192 multis.
+
+**WAL.** The records are PostgreSQL's (`multixact/wal.go`): ZERO_OFF_PAGE,
+ZERO_MEM_PAGE and CREATE_ID come before the change of any page that has the multi, and
+redo knows TRUNCATE_ID too. The records of delete, update and lock have the xmax and
+the flags that the page has after the change (`storage.TupleXmax`), with the
+transaction's own number in the header; the record of a HOT update also has the xmax of
+the new version, which are the lockers of the old one. The counters are pg_control's,
+moved on by redo; the files are not asked, since they can have multis that WAL lost.
+Only for a directory without `multixact-wal` in `goopg_features` the start looks into
+them.
+
+**Lockers of the old version.** An update keeps the KEY SHARE locks of others: the old
+version's xmax has them besides the updater, and the new version gets them, also if it is
+on another page (`lockNewVersion`).
+
+**Limits.** As in GetNewMultiXactId: error 54000 when the ids come within 3 million of
+half of the number space after the oldest one, or the members within a segment of the
+oldest one's.
 
 **Older directories.** The first start looks at all tables once (`repairLostMultiXacts`)
 and replaces each multi that is not in the files. The new version that the row points
@@ -435,12 +490,46 @@ is visible again. Without a new version the row was deleted, or its update was r
 back and pruned. A dead entry in a btree index, or none in the primary key, proves the
 delete, since older versions never took a row with an unknown multi for dead. The
 other rows cannot be decided; they are visible again. The server log names the table
-and the ctids of the rows that are visible again, before their pages change. `multixact-files` in
+and the ctids of the rows that are visible again, before their pages change. `multixact-wal` in
 `goopg_features` ends this after the next checkpoint. A standby does not do it.
 
-Open: WAL records (after a crash of the operating system the files can lack what
-heap pages have; a standby gets no multis), freezing and truncation, and with them the
-limits for the wraparound.
+Open: freezing and truncation. VACUUM leaves multis in the tables, relminmxid and
+datminmxid stay 1, and goopg never writes TRUNCATE_ID. This is right, since a smaller
+value is always allowed, and PostgreSQL's VACUUM on the directory freezes and truncates
+as usual; but pg_multixact only grows, and after two thousand million multis VACUUM does
+not end the error. relfrozenxid has the same gap: goopg has it in memory only.
+
+## 19. Foreign key queries lock the rows they find
+
+The queries of `ri_triggers.c` end with `FOR KEY SHARE`. goopg only looked at the
+referenced row, and waited if another transaction was deleting it at that moment. For the
+other order (the reference is there, not committed, and somebody deletes the parent) each
+DELETE and key UPDATE of a referenced table first read the whole referencing table for
+rows of open transactions. Between those two looks a reference could get lost, and in
+REPEATABLE READ a reference that was committed after the snapshot was not seen at all.
+
+`lockMatchingRow` (`operators_fk.go`) is now that query for one row: it finds the row by
+the unique index, or by a scan of the table, and locks it with `lockRowsOp.stampLock`. A
+row that was deleted meanwhile is not there; one that was updated has to match again; in
+REPEATABLE READ both are 40001. The check of a new reference, NO ACTION and RESTRICT use
+it, and the lock is all that a concurrent DELETE has to wait for. ADD CONSTRAINT and
+ATTACH PARTITION check without row locks as before (`assertParentExists`), like
+`RI_Initial_Check`.
+
+**Snapshots** (`beginRIQuery`, for `ri_PerformCheck`). In REPEATABLE READ the check of a
+new reference uses the transaction's snapshot, unless the referenced table is partitioned.
+The other queries see all that is committed; if they come to change a row that the
+transaction's snapshot does not see, that is 40001 (`riCrosscheck`). A trigger function
+that they fire has the transaction's snapshot.
+
+**Deferred.** The session keeps the events, one per row, not the names of the constraints:
+at COMMIT or SET CONSTRAINTS each is checked as it would have been at the end of its
+statement, and a deleted parent gives the message of a deleted parent. PostgreSQL refuses to
+rewrite or truncate a table with pending events. goopg does not yet, so if the file of the
+table is another one than when the event was queued, the whole table is checked.
+
+**Cost.** One row lock with its WAL record per new reference, as in PostgreSQL; none if the
+transaction has the lock already.
 
 ## Tasks
 
