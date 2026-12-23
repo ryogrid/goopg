@@ -44,6 +44,10 @@ INSERT INTO f VALUES (1,10,10),(1,10,10),(2,9,9),(2,9,9),(3,3e-5,3e-5),(3,3e-5,3
 		{"SELECT md5(1.5::numeric::text) || md5(sum(x)::text) FROM f WHERE g = 3", "6008647277c4454cecd97d33c069f0ca8f045615dfdd6ec27dcc6905909dd473"},
 		{"SELECT concat_ws(',', quote_literal(sum(x)), quote_literal(1.5), quote_literal(true)) FROM f WHERE g = 3", "'6e-05','1.5','true'"},
 		{"SELECT concat_ws(',', covar_pop(x, g) > 5, percentile_cont(0.5) WITHIN GROUP (ORDER BY x) > 5, percentile_cont(0.5) WITHIN GROUP (ORDER BY x) < 100) FROM f", "t,t,t"},
+		{"SELECT concat_ws(',', 1*3e-05::float8 IN (0.00003, 7), sum(x) IN (0.00006, 7), avg(y) < 1) FROM f WHERE g = 3", "t,t,t"},
+		{"SELECT concat_ws(',', stddev(x) > 9, var_pop(x) > 9, stddev_pop(y) > 9, regr_sxx(x, x) > 9, regr_slope(x, x*2) < 9, corr(x, x*2) < 9) FROM f WHERE g <> 6", "t,t,t,t,t,t"},
+		{"SELECT string_agg(concat_ws(':', p * 1e-5::float8 < 1, c < 9, c * 1e-5::float8 < 1), ',') FROM (SELECT percent_rank() OVER (ORDER BY x) p, cume_dist() OVER (ORDER BY x) c FROM f WHERE g < 2) s", "t:t:t,t:t:t"},
+		{"SELECT count(*) FROM generate_series(1, 2000) WHERE random() * 1e-5::float8 < 1 AND random(1e-7::numeric, 1e-6::numeric) < 1 AND random_normal(0, 1e-7) < 1", "2000"},
 	} {
 		var got string
 		if err := conn.QueryRow(q.sql).Scan(&got); err != nil {
