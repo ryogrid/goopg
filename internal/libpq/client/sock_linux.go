@@ -51,6 +51,9 @@ func peerClosed(conn net.Conn) bool {
 	}
 	var p pollFD
 	err := withFD(conn, func(fd uintptr) error {
+		// While the reader goroutine is inside recv, the kernel puts aside what
+		// arrives, the FIN too, and poll does not see it. TCP_INFO waits for that.
+		_, _ = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_INFO)
 		for {
 			p = pollFD{fd: int32(fd), events: pollRdHup}
 			var zero syscall.Timespec
