@@ -36,7 +36,7 @@ explain (costs off) select a from p1 where a in (150, 350, null);
 explain (costs off) select a from p1 where a = any (null::int[]);
 explain (costs off) select * from p1 where a > 1000;
 explain (costs off) select * from p1 x, lateral (select count(*) from p2 where p2.a < 100 and p2.b = x.b) s where x.a = 1;
-explain (costs off) select * from one left join p1 on one.x = p1.b and p1.a between 120 and 220;
+explain (costs off) select * from (select x from one limit 3) one left join p1 on one.x = p1.b and p1.a between 120 and 220;
 explain (costs off) select * from hp where a = 1 and b = 'xxx';
 explain (costs off) select * from hp where a is null and b = 'xxx';
 explain (costs off) select * from hp where a = 1;

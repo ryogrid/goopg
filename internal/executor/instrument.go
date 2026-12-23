@@ -124,6 +124,7 @@ type instrumentedOp struct {
 	stats *nodeStats
 	pool  *storage.Pool  // captured from ctx.Pool in Open; nil-safe (BUFFERS off / no ctx.Pool)
 	sctx  *mmgr.Context  // captured from ctx.Mctx in Open; nil-safe (MEMORY off / no ctx.Mctx)
+	read  bool           // Next was called in this loop (PG instr->running)
 }
 
 // underlying lets `setChildBorrow` (M0054-0005a-followup) reach
@@ -141,6 +142,7 @@ func (o *instrumentedOp) Schema() optimizer.Schema { return o.inner.Schema() }
 // cycle.
 func (o *instrumentedOp) Open(ctx *Context) error {
 	o.stats.loops++
+	o.read = false
 	o.seedCounters(ctx)
 	if !o.stats.timing {
 		return o.inner.Open(ctx)
@@ -282,6 +284,7 @@ func (o *instrumentedOp) accountBuffers() {
 // (on the first non-EOF row of this Open cycle) adds the loop's time so far
 // into the startup sum.
 func (o *instrumentedOp) Next() (TupleSlot, error) {
+	o.read = true
 	var start time.Time
 	if o.stats.timing {
 		start = time.Now()
@@ -328,6 +331,13 @@ func (o *instrumentedOp) Close() error {
 // flowing through Next() so the Materialize node's counters stay live.
 func (o *instrumentedOp) Rescan() error {
 	if r, ok := o.inner.(rescannable); ok {
+		// ExecReScan ends a loop only if the node ran in it (InstrEndLoop).
+		if o.read {
+			o.read = false
+			o.stats.loops++
+			o.stats.gotFirst = false
+			o.stats.loopNs = 0
+		}
 		return r.Rescan()
 	}
 	return fmt.Errorf("instrumentedOp: wrapped operator %T is not rescannable", o.inner)

@@ -802,6 +802,9 @@ type CastExpr struct {
 	// coercion, index-key alignment). EXPLAIN shows only explicit casts
 	// (ruleutils' COERCE_EXPLICIT_CAST) — M0146-0005cw.
 	Explicit bool
+	// Column is set on the coercion of an assigned value to the length or
+	// precision of this column's type: one that is too long is an error.
+	Column *catalog.Column
 }
 
 func (e *CastExpr) Pos() int { return e.pos }
@@ -2371,6 +2374,9 @@ type Project struct {
 	// place is set on the projection of a select list until evalPlace has put
 	// it where PostgreSQL evaluates it.
 	place *evalPlace
+	// virtual is set on the projection of a child table until dropUnusedVirtual
+	// has seen it.
+	virtual *virtualMember
 	// moved marks a projection that placeTargets made or moved, leaderOnly one
 	// of them that is not parallel safe.
 	moved, leaderOnly bool
@@ -3419,6 +3425,10 @@ type OnConflictPlan struct {
 	// shape (no-target — executor must check every unique index).
 	ArbiterIndex *catalog.Index
 
+	// ExclusionArbiter is the arbiter instead of ArbiterIndex if it is the index
+	// of an EXCLUDE constraint that has no keys to be probed with.
+	ExclusionArbiter *catalog.Index
+
 	// AllArbiters is ON CONFLICT DO NOTHING without a target: a conflict on any
 	// unique index skips the row, not only one on ArbiterIndex. M0149-0124.
 	AllArbiters bool
@@ -3814,6 +3824,12 @@ type SetOp struct {
 	appendRel         *appendRelLabel
 	appendMemberLeft  int
 	appendMemberRight int
+	// pulledUp says of each side that it is a member of the appendrel without a
+	// query level of its own.
+	pulledUp [2]bool
+	// ordered says that the rows of the members one after the other are in an
+	// order that the plan relies on, so that no member can run ahead.
+	ordered bool
 	// UnionDistinctInput marks a UNION ALL link of the chain a UNION
 	// (distinct) folds its branches into (M0141-S2b-4a/4b). PG plans that
 	// input inside generate_union_paths, never as an appendrel, so only the

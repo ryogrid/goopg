@@ -1180,7 +1180,7 @@ func loadUniqueConstraintsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMem
 // catalog.Index.IsExclusion had no reload path at all, so every EXCLUDE
 // constraint (btree-equality or GiST-stub) silently reverted to looking like
 // a bare/no-op index after a restart — losing not just pg_constraint/pg_dump
-// visibility but runtime ENFORCEMENT (checkExclusionConstraintsForInsert and
+// visibility but runtime ENFORCEMENT (checkExclusionConstraint and
 // deferred_exclusion.go both gate on idx.IsExclusion).
 func loadExclusionConstraintsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
 	if cat == nil {

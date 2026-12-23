@@ -48,6 +48,9 @@ type uniqueProbe struct {
 	check func() error
 	// free reports, without waiting, that nobody holds the key.
 	free func() bool
+	// own is set to the row's place in the heap for a check that searches the
+	// heap and so finds the row itself.
+	own *storage.ItemPointer
 }
 
 // uniqueStripeOf is the stripe of key in idx. Equal keys always have the same
@@ -222,10 +225,11 @@ func waitForKeyHolders(ctx *Context, pos int, check func() error) error {
 	}
 }
 
-// isUniqueViolation reports a 23505 error.
+// isUniqueViolation reports a duplicate key, or a conflict with an EXCLUDE
+// constraint.
 func isUniqueViolation(err error) bool {
 	var ee *ExecError
-	return errors.As(err, &ee) && ee.Code == "23505"
+	return errors.As(err, &ee) && (ee.Code == "23505" || ee.Code == "23P01")
 }
 
 // insertUniqueEntry is insertUnique for a btree entry.

@@ -320,8 +320,8 @@ Differences that remain, none in the rows:
 - With `on`, the partition constraint of a partition that is named directly is tested by pruning its root, not by proofs.
 - The executor finds the tables of a local UPDATE or DELETE itself, so its plan is not replaced by a Result, and the scan finds no row (until section 6).
 - A relation on the inner side of a semijoin or antijoin is scanned with its contradicting conditions: the join search takes only scans there.
-- A member is not excluded below FOR UPDATE of an inheritance tree, where the condition is evaluated above the append, nor below a view of such a tree,
-  into which goopg moves no condition (partitioned tables too).
+- A member is not excluded below FOR UPDATE of an inheritance tree, where the condition is evaluated above the append, nor below a view of such a tree
+  (partitioned tables too) that is not pulled up: goopg moves no condition into it. As built (P17-8), views that a subquery in their place would be pulled up for are (05 §3).
 - goopg does not derive `s = '2020-01-01'` for a timestamp from a date that it equals, so such a member is scanned. On the other hand it keeps
   every `a = constant` where PostgreSQL keeps one of a class, and so sometimes excludes more.
 - `provePartialIndexPredicate` and `predicateImpliedBy` stay for now. Their replacement would let partial indexes win in more plans; that is
@@ -375,16 +375,22 @@ Smallest useful step if it is not done: section 2 plus pruning in the loops. The
   order nor pruning reaches the inner members.
 - **Parameterized paths** (`get_cheapest_parameterized_child_path`, :2048). `optimizer/paramappend.go` builds them only for UNION ALL members with index or bitmap scans. Extend to partition
   and inheritance members and to foreign paths with `RequiredOuter`; all members must have the same outer relations. Exec pruning then applies per outer row.
+  As built (P17-7): `appendrelmember.go` makes a relation of every member, with the restrictions, columns and statistics of its table (`splitAppendMember`, `memberRel`), local or foreign; the sizes of all members are known before the first path is made.
+  `flattenAppendRels` runs before the search and pulls the members of an append below into the one above when they only choose columns (`SetOp.pulledUp`). An append whose order the plan relies on is not asynchronous (`SetOp.ordered`).
+  A member without an index for the parameter reads its table with the clause as a filter, as PostgreSQL's does.
 - **Restrictions into members.** `pushAppendRelRestrictions` leaves clauses with outer references and sublinks on the Append. PostgreSQL
   gives each child its translated copy of every restriction (`apply_child_basequals`, inherit.c:842). A sublink that is copied to n members is one SubPlan or InitPlan printed n times.
 - **One-time filters**: `gatePseudoconstantQuals` puts one Result above the append; PostgreSQL has one in each member, since each child has the pseudoconstant clause.
   Apply it to the members' paths. This holds for UNION ALL subqueries with a qual pushed into them, too.
+  As built (P17-8): `gateAppendMembers` moves it at the end of planning, for appends of inheritance children, partitions, partitionwise joins and pulled up UNION ALLs. The paths are all the same with it,
+  as PostgreSQL adds the Result in `create_gating_plan` too. Run-time pruning, row locks and EvalPlanQual look through the Result. `(A) UNION ALL (B)` is `A UNION ALL B` for the parser, as in gram.y; a compound in parentheses, or a member
+  with its own ORDER BY or LIMIT at the left, still makes the UNION ALL one that is not pulled up, with the Result above.
 - **Target list**: `apply_scanjoin_target_to_paths` (planner.c:7829) gives the target to every member of a *partitioned* relation; for inheritance and UNION ALL a
   Result remains above (line 4205). Doing this makes the foreign members fetch only what is needed ("a scan below an append reads all columns"). It depends on the area "target lists", which decides how scans compute their columns.
 - **Rescan** (async list). The plan has no Materialize, but `join_nl_stream.go:195` wraps such an inner side in a `materializeOp` unless `GOOPG_NL_BARE_REEXEC=1`.
   The reason in the comment is one query, the second statement of TPC-DS Q14 (11 s to over 300 s). PostgreSQL has no such cache: each node has a rescan (`ExecReScan`), and only a Material in the plan keeps rows.
-  So decide by a property of the operator: one that can rescan *itself* is rescanned, any other keeps the cache as a debt. A helper `selfRescan(op) (rescannable, bool)` looks through projection, filter and instrumentation, which forward to their child. `foreignScanOp` (`Open` of an open scan
-  is `ReScanForeignScan` already) and `asyncAppendOp` (`Open` is `ExecReScanAppend`, for its local members too) implement `Rescan`; `seqScanOp`, `setOp` and joins do not yet, so no plan of the benchmarks changes. Each further operator is a change of its own with the plan and time gates,
+  As built (P17-9), this is decided by a property of the operator: `rescansItself` looks through projection, filter and instrumentation, and finds an operator whose `Open`, when it is open already, is its rescan. The join opens such an inner side again; any other keeps the cache as a debt.
+  These are `foreignScanOp` (`ReScanForeignScan`) and `asyncAppendOp` (`ExecReScanAppend`, for its local members too); `seqScanOp`, `setOp` and joins are not yet, so no plan of the benchmarks changes. RIGHT and FULL joins keep the cache, since they know the rows of the inner side by their number. Each further operator is a change of its own with the plan and time gates,
   and with the last one the cache and `GOOPG_NL_BARE_REEXEC` go away. The join knows nothing of foreign tables. An ordinary (not asynchronous) append over foreign scans keeps the cache until `setOp` has it.
   Rows that two sessions change meanwhile cannot differ, the remote transaction is REPEATABLE READ.
 
@@ -465,6 +471,16 @@ Tests beside the difference lists:
 - `predtest`: the cases of `src/test/modules/test_predtest`, recorded. Regression cases `partition_prune`, `partition_join`, `partition_aggregate`, `inherit`, `constraints`: number of differing lines must fall.
 - DML: local tables, multi-level trees, EPQ (isolation specs `partition-key-update-*`, `eval-plan-qual`), triggers.
 
+## 12. Constraints of a new table
+
+As built (P17-20): the parser gives CREATE TABLE and ADD COLUMN one list of constraints in the order of the text, `CreateTableStmt.Constraints`; a partition's columns are `ColumnDef`s without a type. `executor/table_constraints.go` does what `transformIndexConstraints`, `MergeCheckConstraint` and `MergeChildAttribute` do with them, the same for a table and a partition. Before, `PARTITION OF` dropped NO INHERIT, NOT ENFORCED and the names of keys, refused table constraints other than CHECK, and an INHERITS child dropped its own default.
+
+A row that goes through the parent is checked against the foreign keys of the partition where it is stored and of the partitions above it (`partitionForeignKeys`). The error names the parent's constraint if both have the same one.
+
+goopg stores virtual generated columns, with the value of the table that has the row. If a child computes one in another way than the table that the query names, the value is computed again when the row is read: by the projection of the member (`buildInheritanceRemapProject`), by `dmlMember.toTarget` and `rowOfParent` for DML, and for a foreign member by its scan, which gets the parent's expressions (`readThrough`). What the query does not read is not computed (`dropUnusedVirtual`).
+
+Known difference: `attinhcount` of a column that a child defines too is 0.
+
 ## Tasks
 
 Sizes: S up to 300 lines, M up to 1000, L above, without tests. Each is one commit or a few. "Up" is the upstream list (loopback and remote), line numbers as there. A line that also has the reason `output`, `unique` or `columns`
@@ -488,6 +504,7 @@ disappears only when that area is done too; the reason named here is then remove
 | P17-11 | Partitioned join relations: outer, semi, anti, n-way, foreign children (§8) | P17-7 | L | `partitionwisejoin.go`, `joinsearchlevel.go`, `foreignjoin.go`, `createplanpartitionwise.go`, EXPLAIN names | regress `partition_join`; results equal with the setting off and on | up 3284, 3289, 3299 (`partitionwise`); async: "foreign partitions are not joined one by one" |
 | P17-12 | Partitionwise aggregation, full and partial (§9) | P17-11 | L | `groupingpaths.go`, `partialaggpaths.go`, `foreignupper.go`, executor of Finalize, `dispatch.go` | regress `partition_aggregate`; results equal with the setting off and on | up 3343, 3348, 3354, 3359, 3980, 3987 (`partitionwise`); TODO P9/P10: partitionwise |
 | P17-13 | Optional: `partition_bounds_merge`; `predtest` for partial indexes (§5, §8) | P17-6, P17-11 | L | `partition/merge.go`, `predicate_implication.go`, `pathbitmapor.go` | regress `partition_join` (advanced part); plan gates | none |
+| P17-20 | Constraints of a new table are kept as written and applied in PostgreSQL's order: `PARTITION OF` with NO INHERIT, keys, REFERENCES and EXCLUDE; foreign keys of a partition for rows through its parent; columns merged with those of INHERITS parents (§12) | – | M | `parser/column_constraints.go`, `create_table_build.go`, `executor/table_constraints.go`, `ri_event.go`, `operators_ddl.go` | `TestPort_TableScripts`, `TestConstraintsSurviveRestart` | – |
 
 The order is that of the waves in document 15 §5.
 Lines 3343 and 3354 also need PostgreSQL's choice between sorted and hashed grouping over ordered foreign paths; recheck them after P17-7.

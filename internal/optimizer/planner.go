@@ -349,6 +349,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// M0146-0093: an appendrel's members PG keeps as subquery RTEs get
 	// their "*SELECT* n" SubqueryScan, before the renumbering that reads
 	// the levels the wrappers mark and the strip that decides them.
+	flattenAppendRels(node)
 	wrapAppendRelMembers(node)
 	// M0146-0005df: renumber RTIDs into PG's flattened range-table order
 	// while the SubqueryScan wrappers still mark the levels PG keeps.
@@ -368,6 +369,7 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// M0146-0034: record which index scan carries the ORDER BY, for the
 	// parallel post-pass that runs on this plan without the statement.
 	markIndexOrderRelied(node, stmt)
+	node = gateAppendMembers(node)
 	if st.foreignLeaves && plannerSet.EnableAsyncAppend {
 		markAsyncAppends(node, cat)
 	}
@@ -1654,6 +1656,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				}
 			}
 		}
+		// flatten_simple_union_all, and pull_up_simple_union_all for a subquery.
+		flatUnion := !slices.ContainsFunc(segments, func(seg setOpSegment) bool {
+			return seg.cutAt == nil || seg.opType != parser.SetOpUnion || !seg.opAll
+		})
 		savedSetOps := make([]*parser.SetOpClause, len(segments)+1)
 		savedSetOps[0] = s.SetOp
 		s.SetOp = nil
@@ -1704,6 +1710,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// directly from this parameter — never parent/lateral — so each
 		// operand's join search prices under the session's GUCs.
 		left, err := planSelectWithSettings(s, cat, plannerSet, scope)
+		leftSafe := err == nil && flatUnion && isSafeAppendMember(s, left, scope)
 		// Restore everything (plan cache may reuse the AST).
 		s.SetOp = savedSetOps[0]
 		for i, seg := range segments {
@@ -1720,7 +1727,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			return nil, err
 		}
 		leftAppendMember := 0
-		if appendRel != nil && !isSafeAppendMember(s, left, scope) {
+		if appendRel != nil && !leftSafe {
 			leftAppendMember = 1
 		}
 		// planSegment plans segment i's operand alone.
@@ -1789,11 +1796,12 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			// carry, decided on the branches as planned (before any cast
 			// Project the unification below adds).
 			memberLeft, memberRight := 0, 0
+			rightSafe := flatUnion && isSafeAppendMember(seg.stmt, right, scope)
 			if appendRel != nil {
 				if i == 0 {
 					memberLeft = leftAppendMember
 				}
-				if !isSafeAppendMember(seg.stmt, right, scope) {
+				if !rightSafe {
 					memberRight = i + 2
 				}
 			}
@@ -1840,6 +1848,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			if seg.opAll {
 				out, err := createSetOpPaths(upper, &SetOp{pos: s.Pos(), Left: acc, Right: right, Op: seg.opType, All: true,
 					TlistTypesDiffer: typesDiffer, appendRel: appendRel,
+					pulledUp:         [2]bool{i == 0 && leftSafe, rightSafe},
 					appendMemberLeft: memberLeft, appendMemberRight: memberRight}, plannerSet, setOpTupleFraction)
 				if err == nil {
 					unionFolds[out] = unionFoldRec{leaves: leaves, all: true}
@@ -3755,7 +3764,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 			// move the columns to the right of this node.
 			for i, c := range v.Child.Output() {
 				if carry && c.Resjunk {
-					v.carryMark(i, c)
+					carryMark(&v.Targets, &v.schema, v.pos, i, c)
 				}
 			}
 			return identityRemap(oldLen)
@@ -3890,8 +3899,7 @@ func rebaseRowMarkPlan(root Node, oldW map[Node]int) {
 				}
 				for i, c := range v.Child.Output() {
 					if carry && c.Resjunk {
-						v.Targets = append(v.Targets, markRef(v.pos, i, c))
-						v.schema = append(v.schema, c)
+						carryMark(&v.Targets, &v.schema, v.pos, i, c)
 					}
 				}
 			}
@@ -4101,10 +4109,11 @@ func findTopProjectForOutput(n Node, width int) *Project {
 	return nil
 }
 
-// carryMark adds the junk column at of the child to the output.
-func (p *Project) carryMark(at int, c SchemaColumn) {
-	p.Targets = append(p.Targets, markRef(p.pos, at, c))
-	p.schema = append(p.schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
+// carryMark adds the junk column at of the child to the output of a Project or
+// Result.
+func carryMark(targets *[]Expr, schema *Schema, pos, at int, c SchemaColumn) {
+	*targets = append(*targets, markRef(pos, at, c))
+	*schema = append(*schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: -1, Resjunk: true})
 }
 
 func markRef(pos, at int, c SchemaColumn) Expr {
@@ -4141,24 +4150,25 @@ func surfaceRowMarkCtid(n Node, ctidName string, ctidType catalog.Type) int {
 			surfaceRowMarkCtid(ch, ctidName, ctidType)
 		}
 	}
-	if p, ok := n.(*Project); ok {
-		for i, c := range p.schema {
-			if c.Name == ctidName && c.Resjunk {
-				return i
-			}
+	carry := func(targets *[]Expr, schema *Schema, child Node) int {
+		mark := func(c SchemaColumn) bool { return c.Name == ctidName && c.Resjunk }
+		if i := slices.IndexFunc(*schema, mark); i >= 0 {
+			return i
 		}
-		cp := -1
-		for i, c := range p.Child.Output() {
-			if c.Name == ctidName && c.Resjunk {
-				cp = i
-				break
-			}
-		}
-		if cp < 0 {
+		at := slices.IndexFunc(child.Output(), mark)
+		if at < 0 {
 			return -1
 		}
-		p.carryMark(cp, SchemaColumn{Name: ctidName, Type: ctidType})
-		return len(p.schema) - 1
+		carryMark(targets, schema, n.Pos(), at, SchemaColumn{Name: ctidName, Type: ctidType})
+		return len(*schema) - 1
+	}
+	switch v := n.(type) {
+	case *Project:
+		return carry(&v.Targets, &v.schema, v.Child)
+	case *Result:
+		if v.Child != nil {
+			return carry(&v.Targets, &v.schema, v.Child)
+		}
 	}
 	// Rebuild the pinned schemas that concat or mirror child output so a
 	// freshly-threaded column appears in this node's Output().
@@ -4641,6 +4651,9 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		restoreOwner()
 		if err != nil {
 			return nil, nil, false, err
+		}
+		if owner != nil && owner.view != nil && !(owner.view.SecurityInvokerSet && owner.view.SecurityInvoker) {
+			tagViewOwnerScans(itemNode, owner.view.Owner)
 		}
 		jtTab.appendTable(itemScope)
 		// M0146-0028: a pulled-up body's leaves are this scope's leaves but
@@ -5347,6 +5360,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 	if len(rv.Columns) > 0 && len(rv.Columns) > len(tbl.Columns) {
 		return nil, rangeBinding{}, tooManyColumnAliases(rv.Alias, len(tbl.Columns), len(rv.Columns))
 	}
+	if st := planStateOf(cat); st != nil && st.change != nil && st.change.isTarget(&rv, tbl) {
+		tbl = st.change.target.Table
+	}
 	b := rangeBinding{table: tbl, alias: rv.Alias, offset: 0, sourceIdx: sourceIdx, rtid: rtid}
 	baseSchema := tableSchemaWithSource(tbl, sourceIdx)
 	// Apply column alias renaming from FROM tbl AS alias (col1, col2, ...).
@@ -5425,9 +5441,8 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// Sort over an ordered view, aggregates.sql v_pagg_test). The view
 		// body used to be planned as a separate statement under a renaming
 		// Project. The derived-table path also applies the statement's own
-		// planner settings (M0148-0001i). Views are not pulled up into the
-		// parent's join search here (pull_up_subqueries) — the view-owner
-		// privilege tagging below works on the planned subtree.
+		// planner settings (M0148-0001i). Views that can be pulled up into the
+		// parent's join search do not get here (viewAsDerivedItem).
 		vrv := rv
 		vrv.Schema, vrv.Name = "", ""
 		vrv.Subquery = tbl.View
@@ -5518,7 +5533,13 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			// goopg returns the bare leaf scan — a search leaf, unlike the
 			// tableoid Project the union wrapping adds — and resolves
 			// `tableoid` to the leaf through the binding.
-			if len(leaves) == 1 && columnsInSameOrder(leaves[0].Columns, tbl.Columns) && len(leaves[0].Columns) == len(tbl.Columns) {
+			for i, leaf := range leaves {
+				if t := readThrough(tbl, leaf); t != leaf {
+					leaves = slices.Clone(leaves)
+					leaves[i] = t
+				}
+			}
+			if len(leaves) == 1 && sameColumns(leaves[0].Columns, tbl.Columns) {
 				leaf := leaves[0]
 				alias := rv.Alias
 				if alias == "" {
@@ -5613,8 +5634,10 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if err != nil {
 						return nil, rangeBinding{}, err
 					}
-					if len(leaf.Columns) != len(tbl.Columns) || !columnsInSameOrder(leaf.Columns, tbl.Columns) {
-						leafNode = buildInheritanceRemapProject(rv.Pos(), leafNode, tbl, leaf, sourceIdx)
+					if !sameColumns(leaf.Columns, tbl.Columns) {
+						if leafNode, err = buildInheritanceRemapProject(cat, &rv, leafNode, tbl, leaf, sourceIdx); err != nil {
+							return nil, rangeBinding{}, err
+						}
 					}
 					wrapped := wrapWithTableoid(leafNode, leaf.OID, sourceIdx, rv.Pos())
 					if root == nil {
@@ -5671,6 +5694,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			single := len(members) == 1
 			var root Node
 			for _, m := range members {
+				m = readThrough(tbl, m)
 				// Use the child's own physical schema for the SeqScan so that
 				// physical column indices are correct for the child's row layout.
 				// A-01(ii) cut 1 (F7): each fan-out leaf consumes its own RTID; a
@@ -5691,7 +5715,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// type re-validation against the parent (alter-table-4 perm 4).
 					memberScan.schema, memberScan.SkipIfVanished, memberScan.InheritParentOID = memberSchema(rv, tbl, m, sourceIdx), true, tbl.OID
 				}
-				if single && (m == tbl || len(m.Columns) == len(tbl.Columns) && columnsInSameOrder(m.Columns, tbl.Columns)) {
+				if single && (m == tbl || sameColumns(m.Columns, tbl.Columns)) {
 					// As for a partitioned table above: a search leaf like any table.
 					n, err := tableLeaf(cat, memberScan)
 					if err != nil {
@@ -5718,7 +5742,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					// If the child has a different column order than the parent,
 					// wrap the scan in a remap Project that emits columns in parent
 					// schema order (matching the UNION ALL left side).
-					n = buildInheritanceRemapProject(rv.Pos(), n, tbl, m, sourceIdx)
+					if n, err = buildInheritanceRemapProject(cat, &rv, n, tbl, m, sourceIdx); err != nil {
+						return nil, rangeBinding{}, err
+					}
 				}
 				// Wrap with tableoid so each row carries the correct leaf OID.
 				n = wrapWithTableoid(n, m.OID, sourceIdx, rv.Pos())
@@ -6171,14 +6197,14 @@ func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, detach
 	return leaves
 }
 
-// columnsInSameOrder returns true when the column name sequence matches
-// exactly, used to skip the remap Project when layout is identical.
-func columnsInSameOrder(a, b []catalog.Column) bool {
+// sameColumns reports that rows of one are rows of the other: the names are the
+// same in the same order, and virtual columns are computed the same way.
+func sameColumns(a, b []catalog.Column) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
-		if a[i].Name != b[i].Name {
+		if a[i].Name != b[i].Name || (isVirtual(&a[i]) || isVirtual(&b[i])) && a[i].GeneratedExpr != b[i].GeneratedExpr {
 			return false
 		}
 	}
@@ -6194,7 +6220,8 @@ func columnsInSameOrder(a, b []catalog.Column) bool {
 // permuted so that `a` always refers to the child's physical `a` column
 // regardless of its ordinal position.  Child-only columns (not in
 // parent) are dropped so the UNION ALL arms have identical width.
-func buildInheritanceRemapProject(pos int, childScan Node, parent, child *catalog.Table, sourceIdx int16) Node {
+func buildInheritanceRemapProject(cat catalog.Catalog, rv *parser.RangeVar, childScan Node, parent, child *catalog.Table, sourceIdx int16) (Node, error) {
+	pos := rv.Pos()
 	// Build a name→childIndex map for fast lookup.
 	childIdxByName := make(map[string]int, len(child.Columns))
 	for i, c := range child.Columns {
@@ -6226,13 +6253,39 @@ func buildInheritanceRemapProject(pos int, childScan Node, parent, child *catalo
 	if len(child.Columns) > len(parent.Columns) {
 		needsRemap = true
 	}
-	if !needsRemap {
+	virtual, err := VirtualColumnsThrough(cat, parent, child.Columns)
+	if err != nil {
+		return nil, err
+	}
+	exprs := map[int]Expr{}
+	if !needsRemap && len(virtual) == 0 {
 		// Column order matches parent — no remap needed; return scan as-is.
 		// Update the scan's schema to match parent-ordered schema (same
 		// content, different SchemaColumn.SourceTableIdx encoding is fine).
-		return childScan
+		return childScan, nil
 	}
-	return &Project{pos: pos, Child: childScan, Targets: targets, schema: outSchema}
+	for _, v := range virtual {
+		e, ok := CloneExprReplacingColumnRefs(v.Expr, func(c *ColumnRef) Expr { return targets[c.Index] })
+		if !ok {
+			return nil, &PlanError{Pos: pos, Code: "0A000", Message: fmt.Sprintf("cannot read generated column %q of the partition or child table %q through its parent", parent.Columns[v.Index].Name, child.Name)}
+		}
+		exprs[v.Index] = e
+	}
+	out := &Project{pos: pos, Child: childScan, Targets: targets, schema: outSchema}
+	if len(exprs) > 0 {
+		out.virtual = &virtualMember{parent: parent, alias: rv.Alias, renamed: len(rv.Columns) > 0}
+		if out.virtual.alias == "" {
+			out.virtual.alias = parent.Name
+		}
+		for i, e := range exprs {
+			targets[i] = e
+			out.virtual.at = append(out.virtual.at, i)
+		}
+		if st := planStateOf(cat); st != nil {
+			st.virtualMembers = true
+		}
+	}
+	return out, nil
 }
 
 // buildVirtualValues materialises a virtual table's current rows as
@@ -15725,6 +15778,13 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 		if err != nil {
 			return nil, err
 		}
+		if idx.IsExclusion && out.Action == OnConflictActionUpdate {
+			return nil, &PlanError{Code: "42809", Message: "ON CONFLICT DO UPDATE not supported with exclusion constraints"}
+		}
+		if idx.IsExclusion && idx.ExclusionOp != "=" {
+			out.ExclusionArbiter = idx
+			return out, nil
+		}
 		out.ArbiterIndex = idx
 		out.ArbiterColumns = ords
 		// Build ArbiterExprs for expression-based arbiter columns
@@ -15922,27 +15982,9 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 	// target table. The analyzer already enforces these but the
 	// planner stays self-contained for paths that bypass it.
 	if target.Constraint != "" {
-		idx, ok := cat.LookupIndex(parser.ObjectName{Name: target.Constraint})
-		if !ok {
-			return nil, nil, &PlanError{Pos: target.Pos(), Code: "42704", Message: fmt.Sprintf("constraint %q for table %q does not exist", target.Constraint, tbl.Name)}
-		}
-		if idx.Table != tbl {
-			return nil, nil, &PlanError{Pos: target.Pos(), Code: "42704", Message: fmt.Sprintf("constraint %q does not belong to table %q", target.Constraint, tbl.Name)}
-		}
-		if !idx.Unique && !idx.IsExclusion {
-			return nil, nil, &PlanError{Pos: target.Pos(), Code: "42P10", Message: fmt.Sprintf("constraint %q is not a unique constraint", target.Constraint)}
-		}
-		// M0134-0005af: an exclusion constraint IS a legal arbiter (PG oracle
-		// execIndexing.c:592-596), sibling of the analyzer's identical check
-		// (analyzer.go analyzeOnConflict) — this defensive re-check must stay
-		// in lockstep. Deferrable exclusion/unique constraints are rejected
-		// regardless of kind, keyed on indimmediate — false for ANY
-		// DEFERRABLE constraint, not just INITIALLY DEFERRED ones
-		// (index.c:1049, 2080-2082). execIndexing.c:604-610. M0134-0161.
-		if !idx.IsImmediate() {
-			// Pos: 0 — see analyzer.go's identical check; PG raises this at
-			// execution time with no errposition.
-			return nil, nil, &PlanError{Pos: 0, Code: "55000", Message: "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"}
+		idx := catalog.ConstraintIndex(cat, tbl, target.Constraint)
+		if idx == nil {
+			return nil, nil, &PlanError{Code: "42704", Message: fmt.Sprintf("constraint %q for table %q does not exist", target.Constraint, tbl.Name)}
 		}
 		ords := make([]int, 0, len(idx.Columns))
 		for _, ic := range idx.Columns {
@@ -16078,21 +16120,8 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		if !match {
 			continue
 		}
-		// The index matched the inference specification. Only NOW may it be
-		// rejected for being non-immediate: PG's infer_arbiter_indexes
-		// deliberately does NOT filter on indimmediate ("Let executor
-		// complain about !indimmediate case directly, because the index
-		// may be used by an INSERT with a different ON CONFLICT clause",
-		// plancat.c:817), leaving ExecCheckIndexConstraints to raise
-		// (execIndexing.c:604-610). Ordering matters: skipping the index
-		// during matching instead would surface 42P10 "no unique or
-		// exclusion constraint matching the ON CONFLICT specification"
-		// where PG reports 55000. Sibling of the ON CONSTRAINT branch
-		// above — the two must stay in lockstep. M0134-0161.
-		if !idx.IsImmediate() {
-			// Pos: 0 — raised at execution time in PG, no errposition.
-			return nil, nil, &PlanError{Pos: 0, Code: "55000", Message: "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"}
-		}
+		// A deferrable index is matched like any other, the executor refuses it
+		// (infer_arbiter_indexes, ExecCheckIndexConstraints).
 		ords := make([]int, 0, len(idx.Columns))
 		for _, ic := range idx.Columns {
 			if ic == "" {

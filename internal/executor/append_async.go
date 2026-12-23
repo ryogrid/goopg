@@ -236,6 +236,15 @@ func (a *asyncAppendOp) Schema() optimizer.Schema { return a.plan.Output() }
 // part of a member's work here.
 func (a *asyncAppendOp) Open(ctx *Context) error {
 	a.ctx = ctx
+	if a.syncOpen {
+		for _, m := range a.members {
+			if m.areq == nil && !rescansItself(m.op) {
+				if err := m.op.Close(); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if a.pruning != nil {
 		a.pruning.start(ctx)
 	}

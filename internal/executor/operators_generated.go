@@ -6,6 +6,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -66,6 +67,43 @@ func computeStoredGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Col
 		row[g.idx] = vals[k]
 	}
 	return coerceRowForConstraintChecks(cols, row, func(i int) bool { return cols[i].GeneratedExpr != "" }, ctx, 0)
+}
+
+// virtualThrough is optimizer.VirtualColumnsThrough, once per statement.
+func virtualThrough(ctx *Context, parent *catalog.Table, cols []catalog.Column) ([]optimizer.VirtualColumn, error) {
+	if len(cols) == 0 || !slices.ContainsFunc(parent.Columns, func(c catalog.Column) bool { return c.GeneratedVirtual }) {
+		return nil, nil
+	}
+	key := [2]*catalog.Column{&parent.Columns[0], &cols[0]}
+	virtual, ok := ctx.parentVirtual[key]
+	if !ok {
+		var err error
+		if virtual, err = optimizer.VirtualColumnsThrough(ctxPlanCatalog(ctx), parent, cols); err != nil {
+			return nil, err
+		}
+		if ctx.parentVirtual == nil {
+			ctx.parentVirtual = map[[2]*catalog.Column][]optimizer.VirtualColumn{}
+		}
+		ctx.parentVirtual[key] = virtual
+	}
+	return virtual, nil
+}
+
+// rowOfParent is a row of a partition, which has cols, as a row of parent: in the
+// order of its columns, and with the values of its virtual columns.
+func rowOfParent(ctx *Context, parent *catalog.Table, cols []catalog.Column, row Row) (Row, error) {
+	out := remapRowForPartition(cols, parent.Columns, row)
+	virtual, err := virtualThrough(ctx, parent, cols)
+	if err != nil || len(virtual) == 0 {
+		return out, err
+	}
+	return withVirtual(ctx, parent, virtual, slices.Clone(out))
+}
+
+// withVirtual computes virtual columns of parent in row.
+func withVirtual(ctx *Context, parent *catalog.Table, virtual []optimizer.VirtualColumn, row Row) (Row, error) {
+	applyEnumColumns(row, ctx.enumColumns(parent.Columns))
+	return row, computeVirtual(ctx, virtual, row)
 }
 
 func compileGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column) (generatedCols, error) {

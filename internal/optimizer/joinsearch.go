@@ -508,20 +508,19 @@ func buildInitialRels(bindings []rangeBinding, scans []Node, relInfos []baseRelI
 			// M0146-0005az: a reference to a CTE that stays a CTE is
 			// cost_ctescan, not a sub-plan: its body is an initPlan.
 			p.Cost = c
-		} else if c, ok := appendRelSeqScanCost(cp, leaf, rel); ok && len(bindings) == 1 {
+		} else if c, ok := appendRelSeqScanCost(cp, leaf, rel); ok {
 			// M0148-0001c3a10 slice 9: a partitioned / inherited table's
 			// appendrel is cost_append over its members' seq scans, not the
 			// sub-plan floor below (which charged a cpu_tuple_cost per row at
 			// every UNION ALL link and every member's tableoid wrapper).
-			// Scope: an UNRESTRICTED appendrel that is the whole problem (one
-			// FROM item). Inside a join the honest Append cost exposes two
-			// missing PG mechanisms the floor happened to mask — plan-time
-			// pruning (k1) and expression partition-key tuple routing (P0-E31;
-			// regress partition_join 1879→1897 when applied everywhere) — and
-			// a restricted appendrel's members are priced below PG's while
-			// its child-rel paths are not (inherit's pm `order by a + 1`);
-			// ledgered.
+			// A restricted one has the paths of its members (addAppendRelChildPaths).
 			p.Cost = c
+		} else if ri.appendrel && len(bindings) == 1 {
+			// An Append, not a SubqueryScan over one. In a join it still has the
+			// price of the scan.
+			pc := upperInputPathCost(leaf)
+			p.Cost = Cost{Startup: pc.StartupCost, Total: pc.TotalCost}
+			p.DisabledNodes = prebuiltLeafDisabledNodes(cp, leaf)
 		} else if c, ok := costFunctionScanLeaf(cp, ri, leaf); ok {
 			// M0149-0001h1a80: a function scan is cost_functionscan, not a
 			// sub-plan.
@@ -694,6 +693,9 @@ func initialRelRows(leaf Node, info baseRelInfo) float64 {
 		// already-built join subtree: `filteredRows` was derived from a
 		// synthetic catalog.Table and means nothing, so read the subtree.
 		rows = EstimateRows(leaf)
+		if n, ok := restrictedAppendRows(leaf); ok {
+			rows = n
+		}
 		// A searched join tree (a join_collapse_limit sub-problem, or a
 		// subquery whose plan is the search's tree under row-preserving
 		// wrappers) carries the RelOptInfo the search sized. PG's enclosing
@@ -725,6 +727,20 @@ func initialRelRows(leaf Node, info baseRelInfo) float64 {
 		return 1
 	}
 	return float64(rows)
+}
+
+// restrictedAppendRows is set_append_rel_size: the condition on an appendrel is
+// estimated for each member, with the statistics of its table.
+func restrictedAppendRows(leaf Node) (int64, bool) {
+	so, f := appendRelLeafNode(leaf)
+	if so == nil || f == nil || f.Predicate == nil || so.Op != parser.SetOpUnion || !so.All {
+		return 0, false
+	}
+	var rows int64
+	for _, m := range restrictMembers(unionAllMembers(so), f, so.Output()) {
+		rows += max(EstimateRows(m), 1)
+	}
+	return rows, rows > 0
 }
 
 // leafBaseScan peels the `*Filter` wrappers off a search leaf and returns what

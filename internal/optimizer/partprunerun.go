@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -176,6 +177,8 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 			n = x.Child
 		case *Sort:
 			n = x.Child
+		case *Result: // EXPLAIN comes here again with its finished plan
+			n = x.Child
 		case *Filter:
 			add(x.Predicate, x.Child)
 			n = x.Child
@@ -200,6 +203,12 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 				for _, c := range x.ctx.Restrict {
 					// The others are not what lowering has made of them.
 					if ownLevelOnly(c) {
+						add(c, x.ctx.Scan)
+					}
+				}
+				// And the join clauses of a parameterized scan.
+				for _, c := range x.recheck {
+					if !slices.ContainsFunc(x.ctx.Restrict, func(r Expr) bool { return exprEqual(r, c) }) {
 						add(c, x.ctx.Scan)
 					}
 				}
@@ -275,6 +284,9 @@ func scannedColumn(n Node, i int) string {
 			n = x.Child
 			continue
 		case *Sort:
+			n = x.Child
+			continue
+		case *Result:
 			n = x.Child
 			continue
 		case *SetOp:
@@ -409,6 +421,8 @@ func memberTable(n Node) *catalog.Table {
 		case *Sort:
 			n = x.Child
 		case *IncrementalSort:
+			n = x.Child
+		case *Result:
 			n = x.Child
 		case *IndexScan:
 			return x.Table

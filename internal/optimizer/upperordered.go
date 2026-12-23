@@ -120,6 +120,10 @@ func createOrderedPaths(u *upperRels, input Node, keys []SortKey, pos int, cp co
 	// too — without re-deriving `searchedRelOf(input)`.
 	if sr := searchedRelOf(input); sr != nil {
 		ordered.SearchCandidates = sr.Pathlist
+		if sr.CheapestTotal != nil {
+			// No path of the search has fewer, nor has the one that was chosen.
+			seed.DisabledNodes, seed.disabledBelow = sr.CheapestTotal.DisabledNodes, true
+		}
 		ordered.SearchCandidateClasses = sr.usefulKeys
 		// M0141-S2b-2b: re-earn every OTHER candidate's ordering claim
 		// against this rel's own published schema, the same rule
@@ -144,6 +148,7 @@ func createOrderedPaths(u *upperRels, input Node, keys []SortKey, pos int, cp co
 
 	addOrderedPaths(ordered, seed, input, pathkeysForSortKeys(keys), cp, limitTuples)
 	addOrderedAppendPaths(ordered, input, pathkeysForSortKeys(keys), cp, limitTuples)
+	addOrderedMemberPaths(ordered, input, pathkeysForSortKeys(keys), cp, u.catalog(), tupleFraction, limitTuples)
 	addOrderedPartitionAppendPaths(ordered, input, pathkeysForSortKeys(keys), cp, u.catalog())
 	// M0140-0006b-2: the upper-rel Gather reader. No-op today (no producer
 	// files partial paths on the ORDERED rel), wired so a future one does
@@ -248,6 +253,7 @@ func addOrderedPaths(ordered *RelOptInfo, input *Path, statsNode Node, sortPathk
 			cs := newPrebuiltPath(ordered, cNode)
 			cs.Rows = cand.Rows
 			cs.Cost = cand.Cost
+			cs.DisabledNodes, cs.disabledBelow = cand.DisabledNodes, true
 			cs.Pathkeys = ordered.SearchCandidateKeys[i]
 			addPath(ordered, cs, upperOrderedCandidateProducer)
 		}

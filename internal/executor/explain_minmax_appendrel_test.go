@@ -224,7 +224,7 @@ func TestInheritanceParentRelSize(t *testing.T) {
 	}
 	// Members print with the parent's refname suffixed (M0148-0001k):
 	// `Seq Scan on ip1 ip1_1`, `Seq Scan on ip1c ip1_2`, as PG 18.3 does.
-	for _, want := range []string{"Seq Scan on ip1 ip1_1  (cost=0.00..0.01 rows=1 ", "Seq Scan on ip1c ip1_2  (cost=0.00..18.50 rows=1850 "} {
+	for _, want := range []string{"Seq Scan on ip1 ip1_1  (cost=0.00..0.01 rows=1 ", "Seq Scan on ip1c ip1_2  (cost=0.00..28.50 rows=1850 "} {
 		if !strings.Contains(plan, want) {
 			t.Errorf("member estimate %q missing:\n%s", want, plan)
 		}
