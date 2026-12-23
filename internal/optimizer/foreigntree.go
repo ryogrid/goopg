@@ -198,7 +198,7 @@ func constantsThroughColumns(conjuncts []Expr) []Expr {
 // has root's columns under the names the statement uses. in is for a statement
 // on root, and pred its condition, both in root's coordinates.
 func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignChangeInput, pred Expr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*ModifyTree, []Node, error) {
-	all := modifyTreeOf(cat, root, in.target.Only)
+	all := modifyTreeOf(cat, root, in.only)
 	if all == nil {
 		return nil, nil, nil
 	}
@@ -254,10 +254,11 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 		mem := in
 		mem.member = &foreignMember{alias: base, scanAlias: m.Alias}
 		mem.proxy, mem.star = memberProxy(scopeTbl, root, leaf, in.star)
-		if mem.viewQual, err = toMember(in.viewQual, root, leaf); err != nil {
+		mem.cols = memberViewColumns(in.cols, root, leaf)
+		if mem.qual, err = toMember(in.qual, root, leaf); err != nil {
 			return nil, nil, err
 		}
-		if mem.checkQual, err = toMember(in.checkQual, root, leaf); err != nil {
+		if mem.check, err = toMember(in.check, root, leaf); err != nil {
 			return nil, nil, err
 		}
 		child, ch, err := planForeignChange(t, mem, cat, ps, scope)
@@ -266,7 +267,7 @@ func planForeignMembers(op ForeignOp, root, scopeTbl *catalog.Table, in foreignC
 		}
 		if op == ForeignUpdate {
 			m.Node = &Update{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: t.OldNewAt,
-				ViewCheckQual: mem.checkQual, ViewCheckName: in.checkName, Foreign: t}
+				ViewCheckQual: mem.check, ViewCheckNames: in.checkNames, Foreign: t}
 		} else {
 			m.Node = &Delete{pos: in.pos, Table: t.Table, Child: child, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: t.OldNewAt, Foreign: t}
 		}
@@ -300,9 +301,27 @@ func memberProxy(scopeTbl, root, leaf *catalog.Table, rootStar []int) (*catalog.
 		}
 	}
 	for _, i := range rootStar {
-		star = append(star, memberColumn(leaf, root.Columns[i]))
+		if i >= 0 {
+			i = memberColumn(leaf, root.Columns[i])
+		}
+		star = append(star, i)
 	}
 	return &proxy, star
+}
+
+// memberViewColumns are the columns of a view on root for its member leaf.
+func memberViewColumns(cols []viewColumn, root, leaf *catalog.Table) []viewColumn {
+	out := slices.Clone(cols)
+	for i := range out {
+		from := *out[i].from
+		from.table, from.star = memberProxy(from.table, root, leaf, from.star)
+		if from.base != nil {
+			from.base = leaf
+		}
+		from.viewCols = memberViewColumns(from.viewCols, root, leaf)
+		out[i].from = &from
+	}
+	return out
 }
 
 // memberColumn finds a parent's column in a child, by name (make_inh_translation_list).

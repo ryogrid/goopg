@@ -358,7 +358,7 @@ func (r *fkReference) setChildren(ctx *Context) error {
 		if r.action() == parser.FKActionCascade {
 			given[i] = r.now[k]
 		}
-		if def := r.child.Columns[i].DefaultExpr; r.action() == parser.FKActionSetDefault && def != nil {
+		if def := optimizer.ColumnDefault(ctx.Catalog, r.child, i); r.action() == parser.FKActionSetDefault && def != nil {
 			e, err := optimizer.ResolveColumnDefault(def, ctx.Catalog)
 			if err != nil {
 				return planErrorAsExec(err)

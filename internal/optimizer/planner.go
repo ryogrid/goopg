@@ -803,11 +803,17 @@ type rangeBinding struct {
 	table  *catalog.Table
 	alias  string
 	offset int // first output-column index for this relation
+	// base, if set, is the table that table shows under other names. Plans use
+	// the names of base.
+	base *catalog.Table
 	// star, if set, lists the columns of `*` and of the whole row, which are
 	// in another order than table's (planForeignMembers).
 	star []int
-	// view marks the target of UPDATE or DELETE that is a view: it has no system
-	// columns, though table is its base table.
+	// viewCols are the columns that table does not have: star has -1-i for the
+	// i-th.
+	viewCols []viewColumn
+	// view marks a target that is a view: it has no system columns, though table
+	// is its base table.
 	view bool
 	// qualifiedOnly hides this binding from the unqualified
 	// column-resolution path AND restricts qualified matches to
@@ -962,6 +968,17 @@ func cteRefSchema(body Schema, sourceIdx int16) Schema {
 		out[i] = c
 	}
 	return out
+}
+
+// inMergeReturning reports whether merge_action() is allowed, also in a
+// subquery of the RETURNING list.
+func (ctx *resolveContext) inMergeReturning() bool {
+	for ; ctx != nil; ctx = ctx.parent {
+		if ctx.allowMergeAction {
+			return true
+		}
+	}
+	return false
 }
 
 func newResolveContext(bindings []rangeBinding, schema Schema, ps PlannerSettings) *resolveContext {
@@ -13122,6 +13139,12 @@ func planIsBareSeqScanTree(n Node) bool {
 // only the first. Declining here returns the caller to its non-index fallback,
 // which is the Seq Scan (or bitmap path) PG lands on.
 func planIndexScanFromWhere(where parser.Expr, ctx *resolveContext, cat catalog.Catalog, enforceInheritanceFanout bool) (Node, bool, error) {
+	if base := ctx.bindings[0].base; len(ctx.bindings) == 1 && base != nil {
+		// The target of a view: plans have the table's names.
+		c := *ctx
+		c.alias, c.schema = "", tableSchemaWithSource(base, ctx.bindings[0].sourceIdx)
+		ctx = &c
+	}
 	if where != nil && paramTyper(cat) != nil {
 		// The shapes below resolve only the values of the condition.
 		_, _ = resolveExpr(where, ctx)
@@ -13158,6 +13181,9 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 		return nil, false, nil
 	}
 	tbl := ctx.bindings[0].table
+	if base := ctx.bindings[0].base; base != nil {
+		tbl = base
+	}
 	// Partitioned parent tables store no rows themselves; all data is in
 	// partition children. Skip IndexScan and fall through to Filter+UNION ALL
 	// which correctly scans the children via planScanRangeVar. M0100-0005.
@@ -15301,7 +15327,7 @@ func tryRangeIndexScan(where parser.Expr, tbl *catalog.Table, ctx *resolveContex
 func defaultMarkerReplacement(cat catalog.Catalog, tbl *catalog.Table, ordinal int) parser.Expr {
 	if ordinal >= 0 && ordinal < len(tbl.Columns) {
 		col := tbl.Columns[ordinal]
-		if def := col.DefaultExpr; def != nil {
+		if def := ColumnDefault(cat, tbl, ordinal); def != nil {
 			return def
 		}
 		if catalog.IsSerialTypeName(col.Type.Name) || col.IdentityColumn {
@@ -15335,10 +15361,10 @@ func defaultMarkerReplacement(cat catalog.Catalog, tbl *catalog.Table, ordinal i
 // marker rewriter (rewriteInsertDefaultMarkers, M0134-0005j) and the
 // SELECT-shape Project-append path in planInsert (M0134-0005m) so the two
 // sibling paths cannot drift on eligibility.
-func defaultAppendableColumns(tbl *catalog.Table, present map[int]bool) []int {
+func defaultAppendableColumns(cat catalog.Catalog, tbl *catalog.Table, present map[int]bool) []int {
 	var out []int
 	for i, col := range tbl.Columns {
-		if present[i] || col.GeneratedAlways || col.DefaultExpr == nil {
+		if present[i] || col.GeneratedAlways || ColumnDefault(cat, tbl, i) == nil {
 			continue
 		}
 		out = append(out, i)
@@ -15369,6 +15395,11 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 	tbl, ok := cat.LookupTable(parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})
 	if !ok {
 		return nil
+	}
+	if tbl.View != nil && !tbl.IsMatView {
+		if done, err := rewriteViewInsertDefaults(s, tbl, cat); done || err != nil {
+			return err
+		}
 	}
 	// Per-cell target column ordinal: mirrors planInsert's colIndex
 	// derivation so DEFAULT substitution sees the same mapping the
@@ -15428,7 +15459,7 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 		for _, ord := range colIndex {
 			present[ord] = true
 		}
-		for _, i := range defaultAppendableColumns(tbl, present) {
+		for _, i := range defaultAppendableColumns(cat, tbl, present) {
 			s.Columns = append(s.Columns, tbl.Columns[i].Name)
 			colIndex = append(colIndex, i)
 		}
@@ -15598,47 +15629,31 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}),
 		}
 	}
-	// INSERT into a view: rewrite onto the view's auto-updatable base
-	// relation when the defining query is a simple single-table passthrough
-	// (viewAutoUpdatableChain); anything requiring INSTEAD OF trigger/rule
-	// machinery goopg doesn't have stays rejected with 55000, matching
-	// PostgreSQL's error_view_not_updatable. From here on `tbl` is always a
-	// real heap relation, so the rest of this function needs no other view
-	// awareness. M0119-0004 slice-365 follow-up (WITH CHECK OPTION).
-	var viewCheckQual Expr
-	var viewCheckName string
-	var resolveTbl *catalog.Table // non-nil only when tbl was a view; see viewProxyTable
-	var outerColMap []int         // view's own column ordinal -> base ordinal, only when resolveTbl != nil
-	var viewChain []*catalog.Table
-	viewName := tbl.Name
-	if tbl.View != nil {
-		chain, base, colMaps, autoOK := viewAutoUpdatableChain(tbl, cat)
-		if !autoOK {
-			return nil, viewNotUpdatableError(s.Pos(), tbl.Name, viewCmdInsert)
+	// INSERT into a view changes the table below it, or fires its INSTEAD OF
+	// triggers. From here on tbl is what is changed.
+	view := tbl
+	assigned := s.Columns
+	if len(assigned) == 0 && len(s.Rows) > 0 {
+		assigned = firstColumns(view, len(s.Rows[0]))
+	}
+	for i, name := range s.Columns {
+		if slices.Contains(s.Columns[:i], name) {
+			return nil, &PlanError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
 		}
-		viewChain = chain
-		_, checked, qerr := viewChainQuals(s.Pos(), chain, colMaps, base, cat, ps)
-		if qerr != nil {
-			return nil, qerr
-		}
-		if checked != nil {
-			viewCheckQual = checked
-			viewCheckName = tbl.Name
-		}
-		outerColMap = colMaps[0]
-		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), outerColMap)
-		tbl = base
+	}
+	d, err := planDMLTarget(tbl, s.Target, cat, viewCmdInsert, ps, s.Pos(), assigned)
+	if err != nil {
+		return nil, err
+	}
+	tbl = d.tbl
+	resolveTbl, viewCheckQual, viewCheckNames := d.proxy, d.check, d.checkNames
+	var viewDefaults map[int]parser.Expr
+	if resolveTbl != nil {
+		viewDefaults = d.view.defaults()
 	}
 	foreign, err := newForeignTarget(cat, tbl, true, ForeignInsert)
 	if err != nil {
 		return nil, err
-	}
-	if foreign != nil {
-		for i, name := range s.Columns {
-			if slices.Contains(s.Columns[:i], name) {
-				return nil, &PlanError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
-			}
-		}
 	}
 	// Map source-row column index -> target table column ordinal.
 	// For an INSERT … SELECT with no explicit column list, generated
@@ -15657,12 +15672,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	var colIndex []int
 	if len(s.Columns) == 0 {
 		if resolveTbl != nil {
-			colIndex = make([]int, 0, len(outerColMap))
-			for _, baseOrd := range outerColMap {
-				if s.Select != nil && tbl.Columns[baseOrd].GeneratedAlways {
-					continue
-				}
-				colIndex = append(colIndex, baseOrd)
+			colIndex = slices.Clone(d.star)
+			if s.Select == nil {
+				colIndex = colIndex[:len(assigned)]
 			}
 		} else {
 			colIndex = make([]int, 0, len(tbl.Columns))
@@ -15742,11 +15754,22 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// generic Insert.Next needs no change. PG oracle: rewriteTargetListIU
 		// (rewriteHandler.c ~:775) appends the same defaults as ordinary
 		// targetlist entries regardless of INSERT source shape (§20.3/§20.4).
+		if resolveTbl != nil && len(s.Columns) == 0 {
+			// Only now is it known which columns of the view get a value.
+			if err := d.view.checkAssigned(firstColumns(view, srcWidth)); err != nil {
+				return nil, err
+			}
+		}
 		present := make(map[int]bool, len(mapped))
 		for _, ord := range mapped {
 			present[ord] = true
 		}
-		appended := defaultAppendableColumns(tbl, present)
+		appended := defaultAppendableColumns(cat, tbl, present)
+		for ord := range tbl.Columns {
+			if !present[ord] && viewDefaults[ord] != nil && !slices.Contains(appended, ord) {
+				appended = append(appended, ord)
+			}
+		}
 		colIndex = mapped
 		if len(appended) > 0 {
 			selOut := sel.Output()
@@ -15763,7 +15786,11 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			ctx.rtScope = scope
 			for _, ord := range appended {
 				col := tbl.Columns[ord]
-				pe, perr := resolveExpr(col.DefaultExpr, ctx)
+				def := viewDefaults[ord]
+				if def == nil {
+					def = ColumnDefault(cat, tbl, ord)
+				}
+				pe, perr := resolveExpr(def, ctx)
 				if perr != nil {
 					return nil, perr
 				}
@@ -15804,31 +15831,43 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 			rows = append(rows, row)
 		}
+		for ord := range tbl.Columns {
+			def := viewDefaults[ord]
+			if def == nil || slices.Contains(colIndex, ord) {
+				continue
+			}
+			colIndex = append(colIndex, ord)
+			for i := range rows {
+				ctx := &resolveContext{cat: cat, settings: ps, rtScope: scope}
+				pe, err := resolveExpr(def, ctx)
+				if err != nil {
+					return nil, err
+				}
+				rows[i] = append(rows[i], pe)
+			}
+		}
 		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex)}
 	}
-	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName, Foreign: foreign}
-	insert.CheckRole, insert.CheckRoleSet = viewCheckRole(viewChain)
-	if s.OnConflict != nil {
-		oc, err := planOnConflict(s.OnConflict, tbl, resolveTbl, viewName, s.Target.Alias, cat, ps, scope)
+	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}
+	insert.CheckRole, insert.CheckRoleSet = viewCheckRole(d.chain)
+	if s.OnConflict != nil && tbl.View != nil {
+		// A view has no indexes, so there are no conflicts.
+		if s.OnConflict.Target != nil {
+			return nil, &PlanError{Code: "42P10", Message: "there is no unique or exclusion constraint matching the ON CONFLICT specification"}
+		}
+	} else if s.OnConflict != nil {
+		oc, err := planOnConflict(s.OnConflict, tbl, &d, s.Target.Alias, cat, ps, scope)
 		if err != nil {
 			return nil, err
 		}
 		insert.OnConflict = oc
 	}
 	if len(s.Returning) > 0 {
-		retTbl := tbl
-		if resolveTbl != nil {
-			retTbl = resolveTbl
-		}
-		retAlias := s.Target.Alias
-		if resolveTbl != nil {
-			retAlias = viewResolveAlias(s.Target.Alias, viewName)
-		}
 		// RETURNING can hold scalar subqueries, so it resolves under ps —
 		// expression resolution only otherwise; see the note in planSelect.
-		retCtx := singleBindingContext(retTbl, retAlias, ps)
-		retCtx.bindings[0].star = outerColMap
-		retCtx.bindings[0].view = outerColMap != nil
+		retTbl := d.scope()
+		retCtx := singleBindingContext(retTbl, d.alias, ps)
+		d.bind(&retCtx.bindings[0])
 		if foreign != nil {
 			addTargetCtid(retCtx)
 		}
@@ -15858,7 +15897,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 	if foreign != nil {
 		foreign.Alias = s.Target.Alias
-		foreign.setViewChain(viewChain)
+		foreign.setViewChain(d.chain)
 		foreign.setAllColumns()
 		foreign.OldNewAt = insert.OldNewAt
 		foreign.setReturned(insert.Returning, viewCheckQual)
@@ -15873,15 +15912,10 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 // the conflict target columns, plus expression resolution for the
 // DO UPDATE branch under a target+excluded scope. M0017-0002.
 //
-// resolveTbl is non-nil only when the INSERT target was a simple
-// auto-updatable view (see viewProxyTable in planInsert): the ON
-// CONFLICT target-column list, DO UPDATE SET/WHERE, and the
-// `excluded` pseudo-relation are all written in the view's own
-// (possibly renamed/reordered/subset) column vocabulary, so every
-// name-resolution scope below must bind against resolveTbl rather
-// than tbl (the real base relation) — root-0025 deferred item 1's
-// "Known residual".
-func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl *catalog.Table, viewName string, targetAlias string, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*OnConflictPlan, error) {
+// If the statement names a view, the ON CONFLICT target-column list,
+// DO UPDATE SET/WHERE, and the `excluded` pseudo-relation are all
+// written in the view's names, which d resolves to columns of tbl.
+func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarget, targetAlias string, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (*OnConflictPlan, error) {
 	out := &OnConflictPlan{}
 
 	switch oc.Action {
@@ -15893,11 +15927,11 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl 
 		return nil, &PlanError{Pos: oc.Pos(), Code: "XX000", Message: fmt.Sprintf("unexpected ON CONFLICT action %d", oc.Action)}
 	}
 
-	scopeTbl := tbl
-	scopeAlias := targetAlias
-	if resolveTbl != nil {
-		scopeTbl = resolveTbl
-		scopeAlias = viewResolveAlias(targetAlias, viewName)
+	resolveTbl, scopeTbl, scopeAlias := d.proxy, d.scope(), d.alias
+	if d.view != nil {
+		if err := d.view.checkAssigned(assignedColumns(oc.UpdateSet)); err != nil {
+			return nil, err
+		}
 	}
 
 	// Arbiter-index selection. With a target, resolve explicitly.
@@ -15927,6 +15961,7 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl 
 				// ON CONFLICT expression resolution only; see the note in planSelect.
 				// EX3-03 cut 1: under ps — arbiter exprs can hide subqueries.
 				exprCtx := singleBindingContext(scopeTbl, scopeAlias, ps)
+				d.bind(&exprCtx.bindings[0])
 				exprCtx.cat = cat
 				// A-01(ii) cut 2: keep the statement scope (arbiter index
 				// expressions cannot hang sublinks in practice, but the
@@ -16003,6 +16038,8 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl 
 		primaryBinding,
 		{table: scopeTbl, alias: "excluded", offset: n, qualifiedOnly: true, sourceIdx: 2},
 	}
+	d.bind(&bindings[0])
+	d.bind(&bindings[1])
 	mergedSchema := make(Schema, 0, 2*n)
 	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 1)...)
 	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 2)...)
@@ -16489,9 +16526,12 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 			return &PlanError{Pos: a.Pos(), Code: "42804",
 				Message: fmt.Sprintf("cannot subscript type %s because it does not support subscripting", col.Type.Name)}
 		}
-		cur, cerr := resolveExpr(parser.NewColumnRef(a.Pos(), []string{a.Column}), ctx)
-		if cerr != nil {
-			return cerr
+		cur := set[col.Ordinal] // of `SET a[1] = x, a[2] = y`
+		if cur == nil {
+			var cerr error
+			if cur, cerr = resolveExpr(parser.NewColumnRef(a.Pos(), []string{a.Column}), ctx); cerr != nil {
+				return cerr
+			}
 		}
 		sub, serr := resolveExpr(a.Subscript, ctx)
 		if serr != nil {
@@ -16520,57 +16560,28 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	if !ok {
 		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})}
 	}
-	// UPDATE against a view: rewrite onto the auto-updatable base relation,
-	// same restriction as planInsert. UPDATE … FROM a view is allowed for the
-	// same auto-updatable subset (root-0025 deferred item 3): resolveTbl's
-	// column-name proxy lets SET/WHERE/RETURNING resolve the view's own
-	// vocabulary, and the view's own qual (viewQual) is ANDed into FromPred
-	// so the cross-product path still restricts to rows the view itself
-	// exposes.
-	var viewQual Expr
-	var viewCheckQual Expr
-	var viewCheckName string
-	var viewStar []int // see rangeBinding.star
-	var resolveTbl *catalog.Table // non-nil only when tbl was a view; see viewProxyTable
-	var viewChain []*catalog.Table
-	viewName := tbl.Name
-	if tbl.View != nil {
-		chain, base, colMaps, autoOK := viewAutoUpdatableChain(tbl, cat)
-		if !autoOK {
-			return nil, viewNotUpdatableError(s.Pos(), tbl.Name, viewCmdUpdate)
-		}
-		viewChain = chain
-		all, checked, qerr := viewChainQuals(s.Pos(), chain, colMaps, base, cat, ps)
-		if qerr != nil {
-			return nil, qerr
-		}
-		viewQual = all
-		if checked != nil {
-			viewCheckQual = checked
-			viewCheckName = tbl.Name
-		}
-		viewStar = colMaps[0]
-		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), viewStar)
-		tbl = base
+	// UPDATE of a view changes the table below it, or fires its INSTEAD OF
+	// triggers. From here on tbl is what is changed.
+	assigned := assignedColumns(s.Set)
+	d, err := planDMLTarget(tbl, s.Target, cat, viewCmdUpdate, ps, s.Pos(), assigned)
+	if err != nil {
+		return nil, err
 	}
+	tbl = d.tbl
+	viewQual, viewCheckQual, viewCheckNames := d.qual, d.check, d.checkNames
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.From, where: s.Where, set: s.Set, returning: s.Returning,
-		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, star: viewStar, viewQual: viewQual, checkQual: viewCheckQual, checkName: viewCheckName}
-	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignUpdate); err != nil {
+		currentOf: s.CurrentOf != "", dmlTarget: d}
+	if foreign, err := newForeignTarget(cat, tbl, d.only, ForeignUpdate); err != nil {
 		return nil, err
 	} else if foreign != nil {
 		child, ch, err := planForeignChange(foreign, change, cat, ps, scope)
 		if err != nil {
 			return nil, err
 		}
-		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: s.Target.Only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
-			ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName, Foreign: foreign}, dmlPlans), nil
+		return wrapDMLCTEPrefix(&Update{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
+			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}, dmlPlans), nil
 	}
-	resolveScope := tbl
-	targetAlias := s.Target.Alias
-	if resolveTbl != nil {
-		resolveScope = resolveTbl
-		targetAlias = viewResolveAlias(s.Target.Alias, viewName)
-	}
+	resolveScope, targetAlias := d.scope(), d.alias
 	defer scope.setCtidStmt(s)()
 	// A-01(ii) cut 2 (F5): the target is the statement's first RTE (PG
 	// rtindex 1), so it allocates before the FROM list below. The stamp
@@ -16582,9 +16593,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// are appended as additional bindings so that SET and WHERE expressions can
 	// reference their columns.  M0097-0065.
 	if len(s.From) > 0 {
-		bindings := []rangeBinding{
-			{table: resolveScope, star: viewStar, view: viewStar != nil, alias: targetAlias, offset: 0, sourceIdx: 1},
-		}
+		bindings := []rangeBinding{d.binding()}
 		sch := tableSchemaWithSource(resolveScope, 1)
 		bindings, scans, joined, err := planJoinedItems(s.From, bindings, len(tbl.Columns), cat, ps, scope)
 		if err != nil {
@@ -16618,12 +16627,17 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// FromPred also carries the view's own qual (viewQual) when the
 		// target is a view, restricting the cross-product to rows the view
 		// itself would expose (root-0025 deferred item 3).
-		tgtScan := &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		if tbl.View != nil {
+			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
+				return nil, err
+			}
+		}
 		upd := &Update{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: s.Target.Only, Set: set,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, Set: set,
 			FromScans: scans, FromSchema: joined,
 			FromPred:      andExpr(s.Pos(), viewQual, pred),
-			ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName,
+			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames,
 		}
 		if len(s.Returning) > 0 {
 			retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
@@ -16641,12 +16655,16 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 
 	ctx := singleBindingContext(resolveScope, targetAlias, ps)
-	ctx.bindings[0].star, ctx.bindings[0].view = viewStar, viewStar != nil
+	d.bind(&ctx.bindings[0])
 	ctx.cat = cat
 	// A-01(ii) cut 2: SET / WHERE sublinks allocate from the statement scope.
 	ctx.rtScope = scope
 	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
-	if s.Where != nil {
+	if tbl.View != nil {
+		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
+			return nil, err
+		}
+	} else if s.Where != nil {
 		// M0021-0009 step 2d: try the index-driven probe first
 		// for `WHERE indexed_col = key` shapes. Mirrors planSelect's
 		// `if idxNode, ok, err := planIndexScanFromWhere(...)` arm.
@@ -16666,7 +16684,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			// view's own WHERE qual is enforced without giving up the
 			// index probe.
 			if viewQual != nil {
-				node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: viewQual}
+				node = withQual(node, viewQual)
 			}
 		} else {
 			pred, err := resolveExpr(s.Where, ctx)
@@ -16690,7 +16708,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			return nil, err
 		}
 	}
-	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: s.Target.Only, Set: set, ViewCheckQual: viewCheckQual, ViewCheckName: viewCheckName}
+	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
 		if err != nil {
@@ -16700,7 +16718,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		upd.Returning = retExprs
 		upd.ReturningSchema = retSchema
 	}
-	if modifyTreeOf(cat, tbl, s.Target.Only) != nil {
+	if modifyTreeOf(cat, tbl, d.only) != nil {
 		pred, err := conditionOn(s.Where, viewQual, ctx)
 		if err != nil {
 			return nil, err
@@ -16727,51 +16745,27 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	if !ok {
 		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})}
 	}
-	// DELETE against a view: rewrite onto the auto-updatable base relation,
-	// same restriction as planInsert/planUpdate. DELETE … USING a view is
-	// allowed for the same auto-updatable subset (root-0025 deferred item 3),
-	// mirroring UPDATE … FROM: viewQual is ANDed into UsingPred. CHECK
-	// OPTION does not apply to DELETE (PostgreSQL only enforces it on
-	// INSERT/UPDATE — the row is leaving the view's underlying storage, not
-	// being written into it).
-	var viewQual Expr
-	var viewStar []int // see rangeBinding.star
-	var resolveTbl *catalog.Table // non-nil only when tbl was a view; see viewProxyTable
-	var viewChain []*catalog.Table
-	viewName := tbl.Name
-	if tbl.View != nil {
-		chain, base, colMaps, autoOK := viewAutoUpdatableChain(tbl, cat)
-		if !autoOK {
-			return nil, viewNotUpdatableError(s.Pos(), tbl.Name, viewCmdDelete)
-		}
-		viewChain = chain
-		all, _, qerr := viewChainQuals(s.Pos(), chain, colMaps, base, cat, ps)
-		if qerr != nil {
-			return nil, qerr
-		}
-		viewQual = all
-		viewStar = colMaps[0]
-		resolveTbl = viewProxyTable(base, viewColumnNames(tbl), viewStar)
-		tbl = base
+	// DELETE from a view changes the table below it, or fires its INSTEAD OF
+	// triggers. WITH CHECK OPTION is for new rows.
+	d, err := planDMLTarget(tbl, s.Target, cat, viewCmdDelete, ps, s.Pos())
+	if err != nil {
+		return nil, err
 	}
+	tbl, d.check = d.tbl, nil
+	viewQual := d.qual
 	change := foreignChangeInput{pos: s.Pos(), target: s.Target, from: s.Using, where: s.Where, returning: s.Returning,
-		currentOf: s.CurrentOf != "", chain: viewChain, proxy: resolveTbl, star: viewStar, viewQual: viewQual}
-	if foreign, err := newForeignTarget(cat, tbl, s.Target.Only, ForeignDelete); err != nil {
+		currentOf: s.CurrentOf != "", dmlTarget: d}
+	if foreign, err := newForeignTarget(cat, tbl, d.only, ForeignDelete); err != nil {
 		return nil, err
 	} else if foreign != nil {
 		child, ch, err := planForeignChange(foreign, change, cat, ps, scope)
 		if err != nil {
 			return nil, err
 		}
-		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: s.Target.Only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
+		return wrapDMLCTEPrefix(&Delete{pos: s.Pos(), Table: tbl, Child: child, Only: d.only, Returning: ch.outExprs, ReturningSchema: ch.outSchema, OldNewAt: foreign.OldNewAt,
 			Foreign: foreign}, dmlPlans), nil
 	}
-	resolveScope := tbl
-	targetAlias := s.Target.Alias
-	if resolveTbl != nil {
-		resolveScope = resolveTbl
-		targetAlias = viewResolveAlias(s.Target.Alias, viewName)
-	}
+	resolveScope, targetAlias := d.scope(), d.alias
 	// A-01(ii) cut 2 (F5): the target allocates before the USING list
 	// (see planUpdate's targetRTID).
 	defer scope.setCtidStmt(s)()
@@ -16782,9 +16776,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// RETURNING can reference USING-table columns. Mirrors the
 	// UPDATE … FROM path in planUpdate.
 	if len(s.Using) > 0 {
-		bindings := []rangeBinding{
-			{table: resolveScope, star: viewStar, view: viewStar != nil, alias: targetAlias, offset: 0, sourceIdx: 1},
-		}
+		bindings := []rangeBinding{d.binding()}
 		sch := tableSchemaWithSource(resolveScope, 1)
 		bindings, scans, joined, err := planJoinedItems(s.Using, bindings, len(tbl.Columns), cat, ps, scope)
 		if err != nil {
@@ -16810,9 +16802,14 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		// cross-product and applies UsingPred against the combined row.
 		// UsingPred also carries the view's own qual (viewQual) when the
 		// target is a view (root-0025 deferred item 3).
-		tgtScan := &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		var tgtScan Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: tableSchemaWithSource(resolveScope, 1), RTID: targetRTID}
+		if tbl.View != nil {
+			if tgtScan, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
+				return nil, err
+			}
+		}
 		del := &Delete{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: s.Target.Only,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only,
 			UsingScans: scans, UsingSchema: joined,
 			UsingPred: andExpr(s.Pos(), viewQual, pred),
 		}
@@ -16832,7 +16829,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 
 	ctx := singleBindingContext(resolveScope, targetAlias, ps)
-	ctx.bindings[0].star, ctx.bindings[0].view = viewStar, viewStar != nil
+	d.bind(&ctx.bindings[0])
 	// When an explicit alias is set, using the original table name in WHERE
 	// must produce the PostgreSQL-specific error. M0097-0003.
 	if s.Target.Alias != "" {
@@ -16842,7 +16839,11 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// A-01(ii) cut 2: WHERE / RETURNING sublinks allocate from the statement scope.
 	ctx.rtScope = scope
 	var node Node = &SeqScan{pos: s.Pos(), Table: tbl, schema: ctx.schema, RTID: targetRTID}
-	if s.Where != nil {
+	if tbl.View != nil {
+		if node, err = d.condRows(s.Pos(), s.Where, ctx, cat, ps, scope); err != nil {
+			return nil, err
+		}
+	} else if s.Where != nil {
 		// M0021-0009 step 2d: index-driven probe for
 		// `WHERE indexed_col = key` shapes; falls through to
 		// Filter(SeqScan).
@@ -16858,7 +16859,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			// See planUpdate's identical comment: merge into a single
 			// Filter layer, extractScan only unwraps one.
 			if viewQual != nil {
-				node = &Filter{pos: s.Pos(), Child: node, Predicate: viewQual}
+				node = withQual(node, viewQual)
 			}
 		} else {
 			pred, err := resolveExpr(s.Where, ctx)
@@ -16873,7 +16874,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 	} else if viewQual != nil {
 		node = &Filter{pos: s.Pos(), Child: node, Predicate: viewQual}
 	}
-	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: s.Target.Only}
+	del := &Delete{pos: s.Pos(), Table: tbl, Child: node, Only: d.only}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, ctx)
 		if err != nil {
@@ -16883,7 +16884,7 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 		del.Returning = retExprs
 		del.ReturningSchema = retSchema
 	}
-	if modifyTreeOf(cat, tbl, s.Target.Only) != nil {
+	if modifyTreeOf(cat, tbl, d.only) != nil {
 		pred, err := conditionOn(s.Where, viewQual, ctx)
 		if err != nil {
 			return nil, err
@@ -16913,6 +16914,36 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		return nil, &PlanError{Pos: s.Target.Pos(), Code: "42P01",
 			Message: fmt.Sprintf("relation %q does not exist", parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name})}
 	}
+	// MERGE into a view changes the table below it, or fires its INSTEAD OF
+	// triggers. From here on tbl is what is changed.
+	view := tbl
+	cmds, lists := viewCmdMerge, [][]string(nil)
+	for _, wc := range s.Clauses {
+		switch wc.Action {
+		case parser.MergeActionInsert:
+			cmds |= viewCmdInsert
+			if len(wc.InsertColumns) > 0 {
+				lists = append(lists, wc.InsertColumns)
+			} else {
+				lists = append(lists, firstColumns(view, len(wc.InsertValues)))
+			}
+		case parser.MergeActionUpdate:
+			cmds |= viewCmdUpdate
+			lists = append(lists, assignedColumns(wc.UpdateAssigns))
+		case parser.MergeActionDelete:
+			cmds |= viewCmdDelete
+		}
+	}
+	d, err := planDMLTarget(tbl, s.Target, cat, cmds, ps, s.Pos(), lists...)
+	if err != nil {
+		return nil, err
+	}
+	tbl = d.tbl
+	scopeTbl := d.scope()
+	var viewDefaults map[int]parser.Expr
+	if d.proxy != nil {
+		viewDefaults = d.view.defaults()
+	}
 	if err := mergeTargetError(cat, tbl); err != nil {
 		return nil, err
 	}
@@ -16929,7 +16960,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	}
 
 	// Build a merged schema: target columns first, then source columns.
-	targetAlias := s.Target.Alias
+	targetAlias := d.alias
 	if targetAlias == "" {
 		targetAlias = tbl.Name
 	}
@@ -16939,11 +16970,12 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		sourceSchema = tableSchemaWithSource(sourceBinding.table, srcIdx)
 	}
 
-	targetBinding := rangeBinding{table: tbl, alias: targetAlias, offset: 0, sourceIdx: 1}
+	targetBinding := d.binding()
+	targetBinding.alias = targetAlias
 	sourceBinding.offset = n
 
 	mergedSchema := make(Schema, 0, n+len(sourceSchema))
-	mergedSchema = append(mergedSchema, tableSchemaWithSource(tbl, 1)...)
+	mergedSchema = append(mergedSchema, tableSchemaWithSource(scopeTbl, 1)...)
 	mergedSchema = append(mergedSchema, sourceSchema...)
 	mergedCtx := newResolveContext([]rangeBinding{targetBinding, sourceBinding}, mergedSchema, ps)
 	mergedCtx.cat = cat
@@ -16991,22 +17023,32 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		case parser.MergeActionUpdate:
 			set := make([]Expr, n)
 			for _, a := range wc.UpdateAssigns {
-				col, colOK := cat.LookupColumn(tbl, a.Column)
+				col, colOK := cat.LookupColumn(scopeTbl, a.Column)
 				if !colOK {
 					return nil, &PlanError{Pos: a.Pos(), Code: "42703",
-						Message: fmt.Sprintf("column %q of relation %q does not exist", a.Column, tbl.Name)}
+						Message: fmt.Sprintf("column %q of relation %q does not exist", a.Column, view.Name)}
 				}
-				expr, err := resolveExpr(a.Expr, mergedCtx)
-				if err != nil {
+				if err := checkGeneratedAssignment(tbl, tbl.Columns[col.Ordinal].Name, a.Expr); err != nil {
 					return nil, err
 				}
-				set[col.Ordinal] = expr
+				rhs := a.Expr
+				if _, ok := rhs.(*parser.DefaultMarker); ok {
+					own, _ := cat.LookupColumn(view, a.Column)
+					rhs = defaultMarkerReplacement(cat, view, own.Ordinal)
+				}
+				a.Expr = rhs
+				if err := applyUpdateAssign(a, scopeTbl, set, mergedCtx, cat, scope); err != nil {
+					return nil, err
+				}
 			}
 			pc.UpdateSet = set
 		case parser.MergeActionDelete:
 			// nothing extra
 		case parser.MergeActionInsert:
-			ordinals, err := buildInsertColIdx(tbl, wc.InsertColumns, cat)
+			ordinals, err := buildInsertColIdx(scopeTbl, wc.InsertColumns, cat)
+			if len(wc.InsertColumns) == 0 && d.proxy != nil {
+				ordinals = slices.Clone(d.star)
+			}
 			if err != nil {
 				return nil, &PlanError{Pos: wc.Pos(), Code: "42703", Message: err.Error()}
 			}
@@ -17039,10 +17081,14 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			defaultCtx.rtScope = scope
 			resolveDefault := func(ord int) (Expr, bool, error) {
 				col := tbl.Columns[ord]
-				if col.GeneratedAlways || col.DefaultExpr == nil {
+				def := viewDefaults[ord]
+				if def == nil {
+					def = ColumnDefault(cat, tbl, ord)
+				}
+				if col.GeneratedAlways || def == nil {
 					return nil, false, nil
 				}
-				pe, err := resolveExpr(col.DefaultExpr, defaultCtx)
+				pe, err := resolveExpr(def, defaultCtx)
 				return pe, err == nil, err
 			}
 			for i, ve := range wc.InsertValues {
@@ -17072,7 +17118,10 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 				exprs = append(exprs, expr)
 				colIdx = append(colIdx, ord)
 			}
-			for _, ord := range defaultAppendableColumns(tbl, present) {
+			for ord := range tbl.Columns {
+				if present[ord] {
+					continue
+				}
 				pe, ok, err := resolveDefault(ord)
 				if err != nil {
 					return nil, err
@@ -17088,23 +17137,41 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		}
 		clauses = append(clauses, pc)
 	}
-	m := &Merge{pos: s.Pos(), Target: tbl, Only: s.Target.Only, Source: sourceNode, On: onExpr, Clauses: clauses}
+	m := &Merge{pos: s.Pos(), Target: tbl, Only: d.only, Source: sourceNode, On: onExpr, Clauses: clauses,
+		TargetQual: d.qual, ViewCheckQual: d.check, ViewCheckNames: d.checkNames}
+	if tbl.View != nil {
+		if m.TargetRows, err = d.rows(s.Pos(), nil, cat, ps, scope); err != nil {
+			return nil, err
+		}
+	}
 
-	// RETURNING clause: resolve with target (offset 0), old (offset n), new (offset 2n).
-	// old/new are qualifiedOnly so they don't pollute unqualified column resolution
-	// but can be referenced as `old.col`, `new.col`, or as whole-row composites.
-	// merge_action() is enabled via allowMergeAction. M0100-0007.
+	// RETURNING: the target's row, old and new are at 0, n and 2n, the source's
+	// row follows. PostgreSQL lists the source first in `*`. old and new are
+	// reached by name only. merge_action() is enabled via allowMergeAction.
+	// M0100-0007.
 	if len(s.Returning) > 0 {
 		nn := len(tbl.Columns)
-		retSchema := make(Schema, 0, 3*nn)
-		retSchema = append(retSchema, tableSchemaWithSource(tbl, 1)...)
-		retSchema = append(retSchema, tableSchemaWithSource(tbl, 2)...)
-		retSchema = append(retSchema, tableSchemaWithSource(tbl, 3)...)
-		retCtx := newResolveContext([]rangeBinding{
-			{table: tbl, alias: targetAlias, offset: 0, sourceIdx: 1},
-			{table: tbl, alias: "old", offset: nn, sourceIdx: 2, qualifiedOnly: true, mergeRowKind: 1},
-			{table: tbl, alias: "new", offset: 2 * nn, sourceIdx: 3, qualifiedOnly: true, mergeRowKind: 2},
-		}, retSchema, ps)
+		retSchema := make(Schema, 0, 3*nn+len(sourceSchema))
+		for i := int16(1); i <= 3; i++ {
+			retSchema = append(retSchema, tableSchemaWithSource(scopeTbl, i)...)
+		}
+		for _, c := range sourceSchema {
+			c.SourceTableIdx = 4
+			retSchema = append(retSchema, c)
+		}
+		target := targetBinding
+		oldRow, newRow := target, target
+		oldRow.alias, oldRow.offset, oldRow.sourceIdx, oldRow.qualifiedOnly, oldRow.mergeRowKind = "old", nn, 2, true, 1
+		newRow.alias, newRow.offset, newRow.sourceIdx, newRow.qualifiedOnly, newRow.mergeRowKind = "new", 2*nn, 3, true, 2
+		source := sourceBinding
+		source.offset, source.sourceIdx = 3*nn, 4
+		bindings := []rangeBinding{source, target}
+		for _, b := range []rangeBinding{oldRow, newRow} {
+			if !relationNamed(bindings, b.alias) {
+				bindings = append(bindings, b)
+			}
+		}
+		retCtx := newResolveContext(bindings, retSchema, ps)
 		retCtx.cat = cat
 		retCtx.allowMergeAction = true
 		exprs, schema, err := resolveTargets(s.Returning, retCtx)
@@ -17309,7 +17376,16 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 		}
 		if b.star != nil {
 			for _, i := range b.star {
-				column(&b, i)
+				if i >= 0 {
+					column(&b, i)
+					continue
+				}
+				e, err := b.viewColumnAt(i, ctx, 0)
+				if err != nil {
+					return nil, nil, err
+				}
+				outExpr = append(outExpr, e)
+				outSchema = append(outSchema, SchemaColumn{Name: b.viewCols[-1-i].name, Type: exprType(e)})
 			}
 			continue
 		}
@@ -18109,6 +18185,8 @@ func exprType(e Expr) catalog.Type {
 		return catalog.Type{Name: "text"}
 	case *MergeWholeRowRef:
 		return catalog.Type{Name: "text"} // composite displayed as text
+	case *ReturningExpr:
+		return exprType(x.Arg)
 	case *IntervalLit:
 		return catalog.Type{Name: "interval"}
 	case *TypedStringLit:
@@ -19913,6 +19991,8 @@ func outerRefEscapes(inner Expr, depth int, esc outerRefPred) bool {
 	switch x := inner.(type) {
 	case *OuterColumnRef:
 		return esc(x, depth)
+	case *MergeActionExpr, *MergeWholeRowRef, *ReturningExpr:
+		return true // of the statement around
 	case *SubqueryExpr:
 		return x.Plan != nil && planEscapesBy(x.Plan, depth+1, esc)
 	case *ArraySubqueryExpr:
@@ -20371,7 +20451,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: op}, nil
 	case *parser.FuncCall:
 		// merge_action() is only valid in MERGE RETURNING context. M0100-0007.
-		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star && ctx.allowMergeAction {
+		if strings.EqualFold(x.Name.String(), "merge_action") && len(x.Args) == 0 && !x.Star && ctx.inMergeReturning() {
 			return &MergeActionExpr{pos: x.Pos()}, nil
 		}
 		if x.Over != nil {
@@ -20787,12 +20867,24 @@ func suggestColumnHintAllBindings(ctx *resolveContext, want string) string {
 // resolves the column's Type to the base and keeps the domain spelling in
 // DeclaredTypeName. M0149-0001h1a41.
 func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Column) (typ, elem uint32) {
-	if c.DeclaredTypeName == "" || tbl == nil {
+	d, array := columnDomain(cat, tbl, c)
+	switch {
+	case d == nil:
 		return 0, 0
+	case array:
+		return d.ArrayOID, d.OID
+	}
+	return d.OID, 0
+}
+
+// columnDomain is the domain that c is of, or, if array, an array of.
+func columnDomain(cat catalog.Catalog, tbl *catalog.Table, c catalog.Column) (d *catalog.Domain, array bool) {
+	if c.DeclaredTypeName == "" || tbl == nil {
+		return nil, false
 	}
 	im := inMemoryCat(cat)
 	if im == nil {
-		return 0, 0
+		return nil, false
 	}
 	name := strings.TrimSpace(c.DeclaredTypeName)
 	isArray := c.Type.IsArray
@@ -20803,7 +20895,6 @@ func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Colu
 		name = strings.TrimSpace(name[:i])
 	}
 	name = strings.Trim(name, `"`)
-	var d *catalog.Domain
 	var ok bool
 	if tbl.DBOid != 0 {
 		d, ok = im.LookupDomain(name, tbl.DBOid)
@@ -20811,12 +20902,9 @@ func columnDomainTypeOID(cat catalog.Catalog, tbl *catalog.Table, c catalog.Colu
 		d, ok = im.LookupDomain(name)
 	}
 	if !ok || d == nil {
-		return 0, 0
+		return nil, false
 	}
-	if isArray && !(c.Type.IsArray && !im.IsArrayOfDomain(c.Type, d, tbl.DBOid)) {
-		return d.ArrayOID, d.OID
-	}
-	return d.OID, 0
+	return d, isArray && !(c.Type.IsArray && !im.IsArrayOfDomain(c.Type, d, tbl.DBOid))
 }
 
 // declaredDomainTypeOID is the domain type pg_typeof reports for e: a
@@ -20961,11 +21049,14 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 				idx := b.offset + i
 				if level == 0 {
 					dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
-					return &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}, true, nil
+					return &ColumnRef{pos: x.Pos(), Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}, true, nil
 				}
 				dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
-				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}, true, nil
+				return &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}, true, nil
 			}
+		}
+		if e, err := b.viewColumnNamed(x.Column, ctx, level); e != nil || err != nil {
+			return e, e != nil, err
 		}
 		// `<rel>.tableoid` system-column resolution. M0100-0005y.
 		if strings.EqualFold(x.Column, "tableoid") && bindingIsRelation(b) {
@@ -21028,10 +21119,20 @@ func resolveColumnRefAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Ex
 			}
 			dom, elem := columnDomainTypeOID(ctx.cat, b.table, c)
 			if level == 0 {
-				found = &ColumnRef{pos: x.Pos(), Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}
+				found = &ColumnRef{pos: x.Pos(), Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx, DomainTypeOID: dom, DomainElemOID: elem}
 			} else {
-				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}
+				found = &OuterColumnRef{pos: x.Pos(), Level: level, Index: idx, Name: b.columnName(i), Type: c.Type, SourceTableIdx: b.sourceIdx, Column: b.storedColumn(i), DomainTypeOID: dom, DomainElemOID: elem}
 			}
+		}
+		e, err := b.viewColumnNamed(x.Column, ctx, level)
+		if err != nil {
+			return nil, false, err
+		}
+		if e != nil && found != nil {
+			return nil, false, &PlanError{Pos: x.Pos(), Code: "42702", Message: fmt.Sprintf("column reference %q is ambiguous", x.Column)}
+		}
+		if e != nil {
+			found = e
 		}
 	}
 	// M0146-0028: the outputs of pulled-up derived tables are unqualified
@@ -21112,11 +21213,36 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		// MERGE RETURNING old/new: return a MergeWholeRowRef so absent rows
 		// produce a true NULL composite rather than a non-null (,). M0100-0007.
 		if b.mergeRowKind > 0 {
-			return &MergeWholeRowRef{pos: x.Pos(), IsOld: b.mergeRowKind == 1, Columns: b.table.Columns, star: b.star}, true, nil
+			w := &MergeWholeRowRef{pos: x.Pos(), IsOld: b.mergeRowKind == 1, Columns: b.table.Columns, star: b.star}
+			for i := range b.viewCols {
+				e, err := b.viewColumnAt(-1-i, ctx, level)
+				if err != nil {
+					return nil, false, err
+				}
+				w.Computed = append(w.Computed, e)
+			}
+			return w, true, nil
 		}
 		if b.star != nil && level == 0 {
 			row, err := expandQualifiedStarToRowExpr(parser.NewStarExpr(x.Pos(), "", name), ctx)
 			return row, err == nil, err
+		}
+		if b.star != nil {
+			row := &RowExpr{pos: x.Pos(), RowTypeOID: b.table.RowTypeOID}
+			for _, i := range b.star {
+				var e Expr
+				if i < 0 {
+					var err error
+					if e, err = b.viewColumnAt(i, ctx, level); err != nil {
+						return nil, false, err
+					}
+				} else {
+					c := b.table.Columns[i]
+					e = &OuterColumnRef{pos: x.Pos(), Level: level, Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
+				}
+				row.Elems, row.Types = append(row.Elems, e), append(row.Types, exprType(e))
+			}
+			return row, true, nil
 		}
 		elems := make([]Expr, len(b.table.Columns))
 		types := make([]catalog.Type, len(b.table.Columns))

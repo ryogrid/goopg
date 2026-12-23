@@ -7777,11 +7777,16 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if len(planSchema) > 0 {
 		// Use plan-derived schema: handles * expansion, multi-table FROM, etc.
 		cols = make([]catalog.Column, len(planSchema))
+		// With a star, the targets do not correspond to the columns.
+		aligned := !slices.ContainsFunc(s.Query.Targets, func(t parser.ResTarget) bool {
+			_, star := t.Expr.(*parser.StarExpr)
+			return star
+		})
 		for i, sc := range planSchema {
 			name := ""
 			if i < len(s.Columns) {
 				name = s.Columns[i]
-			} else if i < len(s.Query.Targets) {
+			} else if aligned && i < len(s.Query.Targets) {
 				tgt := s.Query.Targets[i]
 				if tgt.Alias != "" {
 					name = tgt.Alias
@@ -7799,7 +7804,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			if typ.Name == "" {
 				typ = catalog.Type{Name: "unknown"}
 			}
-			cols[i] = catalog.Column{Name: name, Type: typ}
+			cols[i] = catalog.Column{Name: name, Type: typ, DeclaredTypeName: declaredTypeOfOrigin(o.ctx.Catalog, sc)}
 		}
 	} else {
 		// Fallback: use target list when planning fails (0A000 cases or cycles).
@@ -21404,7 +21409,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 		}
 		return err
 	}
-	if err := checkForeignTrigger(tbl, catalog.TriggerTiming(s.Timing), s.IsConstraint, s.OldTransitionTable != "" || s.NewTransitionTable != ""); err != nil {
+	if err := checkTriggerAllowed(tbl, s); err != nil {
 		return err
 	}
 	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, exprScope{construct: "WHEN",

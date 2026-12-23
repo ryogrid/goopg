@@ -513,7 +513,7 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 	// stay NullDatum (matches PG's behaviour when NOT NULL is absent;
 	// a NOT NULL column without DEFAULT will fail the heap write).
 	// M0103-0007 rung 13 — see docs/design/0103-0036.
-	if err := fillMissingDefaults(ctx, r.local.Columns, row, missing); err != nil {
+	if err := fillMissingDefaults(ctx, r.local, row, missing); err != nil {
 		return err
 	}
 	// A subscriber-only serial or identity column takes its sequence's

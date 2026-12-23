@@ -538,6 +538,11 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			return NewStringDatum("DELETE"), nil
 		}
 		return Datum{}, nil
+	case *optimizer.ReturningExpr:
+		if row := ctx.MergeNewRow; !x.IsOld && row == nil || x.IsOld && ctx.MergeOldRow == nil {
+			return NullDatum, nil
+		}
+		return evalExprSlot(x.Arg, slot, ctx)
 	case *optimizer.MergeWholeRowRef:
 		// MERGE RETURNING old/new composite. nil row → true NULL. M0100-0007.
 		var row Row
@@ -552,7 +557,14 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		var cols []catalog.Column
 		var vals Row
 		for _, i := range x.Ordinals() {
-			if i < len(row) && !x.Columns[i].Dropped {
+			if i < 0 {
+				e := x.Computed[-1-i]
+				v, err := evalExprSlot(e, slot, ctx)
+				if err != nil {
+					return Datum{}, err
+				}
+				cols, vals = append(cols, catalog.Column{Type: optimizer.ExprType(e)}), append(vals, v)
+			} else if i < len(row) && !x.Columns[i].Dropped {
 				cols, vals = append(cols, x.Columns[i]), append(vals, row[i])
 			}
 		}

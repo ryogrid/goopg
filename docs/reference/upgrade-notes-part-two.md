@@ -244,6 +244,22 @@ ALTER TABLE p1 ALTER id SET DEFAULT nextval('p_id_seq');
 - A directory that the older version could not start after UPDATE, then DROP or
   TRUNCATE of the same table, and a crash, starts with this one.
 
+## Views: INSTEAD OF triggers, domain defaults, column names
+
+Older versions accepted `CREATE TRIGGER ... INSTEAD OF` on a view, never fired it and
+forgot it at the next restart, like other triggers. An INSERT, UPDATE or DELETE on such
+a view changed the table below it directly, or was refused for a view with a join or the
+like. `MERGE INTO` any view reported success and changed nothing.
+Create the triggers again: they fire now. Until then the views behave like views without
+a trigger. What the triggers should have done, such as log rows or counters, is missing
+for the changes made before.
+
+- A column of a domain with a DEFAULT got NULL when an INSERT left it out. It now
+  gets the default. Rows that have NULL there stay as they are.
+- `SET a[1] = x, a[2] = y` in one UPDATE kept only the last of the assignments.
+- A view made with `SELECT t.*, ...` could have the name of an output column on the
+  wrong column. `CREATE OR REPLACE VIEW` with the same query corrects it.
+
 ## Directories that PostgreSQL uses too
 
 **Views and tables that are refused now.** For a directory made by PostgreSQL,

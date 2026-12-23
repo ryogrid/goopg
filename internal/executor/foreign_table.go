@@ -175,24 +175,6 @@ func truncateForeign(ctx *Context, entries []*truncateTableEntry, cascade, resta
 	return nil
 }
 
-// checkForeignTrigger holds CreateTriggerFiringOn's rules for foreign tables.
-func checkForeignTrigger(tbl *catalog.Table, timing catalog.TriggerTiming, isConstraint, transitionTables bool) error {
-	detail := ""
-	switch {
-	case tbl.ForeignServerName == "":
-		return nil
-	case timing == catalog.TriggerInsteadOf:
-		detail = "Foreign tables cannot have INSTEAD OF triggers."
-	case isConstraint:
-		detail = "Foreign tables cannot have constraint triggers."
-	case transitionTables:
-		detail = "Triggers on foreign tables cannot have transition tables."
-	default:
-		return nil
-	}
-	return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is a foreign table", tbl.Name), Detail: detail}
-}
-
 // foreignPartitionIndexError refuses a foreign partition of a partitioned
 // table that has a unique index (DefineRelation, AttachPartitionEnsureIndexes).
 func (o *ddlOp) foreignPartitionIndexError(parent *catalog.Table, attached string) error {
