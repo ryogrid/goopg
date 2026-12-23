@@ -2,16 +2,31 @@ package misc
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // SearchPath returns the schemas a search_path value names, exactly as written,
 // $user included. Like PG's check_search_path it takes a value that is no
 // identifier list for an empty one.
+// Every statement asks several times, nearly always for the same value, so
+// the last answer is kept. The result is shared: callers must not change it.
 func SearchPath(value string) []string {
+	if last := lastSearchPath.Load(); last != nil && last.value == value {
+		return last.items
+	}
 	items, _ := SplitIdentifierList(value)
+	lastSearchPath.Store(&parsedSearchPath{value, slices.Clip(items)})
 	return items
 }
+
+type parsedSearchPath struct {
+	value string
+	items []string
+}
+
+var lastSearchPath atomic.Pointer[parsedSearchPath]
 
 // SplitIdentifierList is varlena.c SplitIdentifierString with a ','
 // separator, the parser list GUCs such as log_destination use. Elements
