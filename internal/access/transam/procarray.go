@@ -1,6 +1,7 @@
 package transam
 
 import (
+	"sync"
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/storage"
@@ -35,7 +36,7 @@ const ConnSlotCount = DefaultProcArraySize - ReservedPreparedSlots
 //	offset 24: snapshotXmin (4 B)
 //	offset 28: isolation (4 B)
 //	offset 32: inTxn     (4 B) — 1 = active txn; 0 = idle
-//	offset 36: _pad     (28 B)
+//	offset 36: pinnedSnap, connHeld, snapMu, _pad
 type procSlot struct {
 	xid          atomic.Uint64 // write-XID; 0 = no active write-xact
 	xmin         atomic.Uint64 // lowest Xmin seen; ^uint64(0) = none
@@ -45,7 +46,8 @@ type procSlot struct {
 	inTxn        atomic.Uint32 // 1 = active txn; 0 = idle
 	pinnedSnap   atomic.Bool   // true once an RR/SSI snapshot is pinned for the txn
 	connHeld     atomic.Uint32 // 1 = a live CONNECTION owns this slot (spans txns)
-	_pad         [20]byte      // explicit pad to 64 B
+	snapMu       sync.Mutex    // one snapshot of the transaction at a time
+	_pad         [12]byte      // explicit pad to 64 B
 }
 
 // ProcArray is the shared array of per-backend transaction slots.
