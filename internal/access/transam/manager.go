@@ -421,11 +421,18 @@ func (m *Manager) Begin(iso IsolationLevel, procNums ...int32) (Transaction, err
 		// for detached prepared transactions (DetachToDedicatedSlot). M0118-0009.
 		sz := min(ConnSlotCount, len(m.procArray.slots))
 		for i := 1; i < sz; i++ {
-			if m.procArray.slots[i].inTxn.CompareAndSwap(0, 1) {
+			// The slot of a connection is not free between its transactions:
+			// both would begin and end in it, each ending the other's.
+			slot := &m.procArray.slots[i]
+			if !slot.connHeld.CompareAndSwap(slotFree, slotOfTxn) {
+				continue
+			}
+			if slot.inTxn.CompareAndSwap(0, 1) {
 				procNum = int32(i)
 				found = true
 				break
 			}
+			slot.connHeld.Store(slotFree)
 		}
 		if !found {
 			return Transaction{}, fmt.Errorf("mvcc: no free process slots for internal transaction")
@@ -677,7 +684,7 @@ func (m *Manager) AcquireConnSlot() (int32, error) {
 		// rotation in [0, sz-1) for every cursor value
 		// (review/260831-2 TA-4).
 		i := 1 + int32(uint32(start+off)%uint32(sz-1))
-		if m.procArray.slots[i].connHeld.CompareAndSwap(0, 1) {
+		if m.procArray.slots[i].connHeld.CompareAndSwap(slotFree, slotOfConn) {
 			return i, nil
 		}
 	}
@@ -691,7 +698,7 @@ func (m *Manager) ReleaseConnSlot(procNum int32) {
 	if procNum <= 0 || int(procNum) >= len(m.procArray.slots) {
 		return
 	}
-	m.procArray.slots[procNum].connHeld.Store(0)
+	m.procArray.slots[procNum].connHeld.Store(slotFree)
 }
 
 // Commit marks tx committed and removes it from the active set.
@@ -791,7 +798,7 @@ func (m *Manager) DetachToDedicatedSlot(tx Transaction) (Transaction, error) {
 	old.pinnedSnap.Store(false)
 	old.xmin.Store(^uint64(0))
 	old.snapshotXmin = ^uint32(0)
-	old.inTxn.Store(0)
+	old.release()
 	return Transaction{Handle: TxnHandle(newProc + 1), XID: storage.TransactionID(xid), Isolation: tx.Isolation}, nil
 }
 
@@ -963,7 +970,7 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 	s.firstSnap = nil
 	s.pinnedSnap.Store(false)
 	s.xmin.Store(^uint64(0))
-	s.inTxn.Store(0)
+	s.release()
 	if xid != storage.InvalidTransactionID {
 		m.xactEndFinished.Add(1)
 	}

@@ -44,7 +44,7 @@ type procSlot struct {
 	isolation    int32         // IsolationLevel stored as int32
 	inTxn        atomic.Uint32 // 1 = active txn; 0 = idle
 	pinnedSnap   atomic.Bool   // true once an RR/SSI snapshot is pinned for the txn
-	connHeld     atomic.Uint32 // 1 = a live CONNECTION owns this slot (spans txns)
+	connHeld     atomic.Uint32 // slotFree, slotOfConn or slotOfTxn
 	_pad         [20]byte      // explicit pad to 64 B
 }
 
@@ -60,3 +60,17 @@ func newProcArray(n int) ProcArray {
 
 // Ensure the compiler keeps storage import live (TransactionID used by callers).
 var _ storage.TransactionID
+
+// Who owns a slot, besides the transaction in it: a connection, for all its
+// transactions, or a transaction that Begin found a slot for, until its end.
+const (
+	slotFree = iota
+	slotOfConn
+	slotOfTxn
+)
+
+// release ends the transaction in the slot, whose other fields are cleared.
+func (s *procSlot) release() {
+	s.inTxn.Store(0)
+	s.connHeld.CompareAndSwap(slotOfTxn, slotFree)
+}
