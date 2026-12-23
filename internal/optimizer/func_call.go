@@ -256,6 +256,11 @@ func bindFunction(cat catalog.Catalog, c *parsefunc.Catalog, rc routineCall, nam
 	}
 	in := make([]Expr, len(args))
 	for i, p := range fn.Params {
+		if actual[i] == parsefunc.UnknownOID {
+			if err := checkConstant(cat, args[i], c.GoopgTypeName(fn.Declared[i])); err != nil {
+				return nil, err
+			}
+		}
 		in[p] = coerceArgument(c, args[i], actual[i], fn.Declared[i])
 		if t := paramTyper(cat); t != nil {
 			deduceNode(t, in[p])

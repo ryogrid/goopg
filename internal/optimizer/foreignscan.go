@@ -213,14 +213,16 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		return func() {}
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
+	inView := st.inView
 	restoreUsage := ignoreSchemaUsage(cat)
+	st.inView = true
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
 		st.viewOwner, st.viewOwnerSet = "", false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}
-	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier; restoreUsage() }
+	return func() { st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier; st.inView = inView; restoreUsage() }
 }
 
 // HasForeignCtid reports whether rows under root can carry the identity of a

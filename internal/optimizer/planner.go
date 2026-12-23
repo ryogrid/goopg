@@ -218,7 +218,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		node = placeTargets(node, cat, plannerSet.FirstRows)
 	}
 	if outermost {
-		if err := stampPermissions(node, perms, schemas); err != nil {
+		if err := stampPermissions(node, perms, append(schemas, st.schemas...)); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -16355,6 +16355,10 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 		}
 		expr = &FuncCall{pos: a.Pos(), Name: "array_assign_subscript", Args: []Expr{cur, sub, expr},
 			ReturnType: col.Type.Name + "[]"}
+		if t := values.columnType(col.Ordinal); values.c.IsArray(t) {
+			set[col.Ordinal], err = values.assignFrom(col.Ordinal, expr, t, true)
+			return err
+		}
 	}
 	set[col.Ordinal], err = values.assign(col.Ordinal, expr)
 	return err

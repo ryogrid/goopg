@@ -158,6 +158,24 @@ func checkSchemaUsage(refs []parser.ObjectName, cat catalog.Catalog) error {
 	return nil
 }
 
+// checkConstant is checkSchemaUsage for a literal without a type that becomes a value
+// of the type typ, unless it was one already when a view or a default was made.
+func checkConstant(cat catalog.Catalog, e Expr, typ string) error {
+	lit, ok := e.(*StringConst)
+	if !ok || !strings.HasPrefix(typ, "reg") {
+		return nil
+	}
+	sp := searchPathOf(cat)
+	if sp != nil && sp.Resolved {
+		return nil
+	}
+	refs := parser.ConstantSchemaRefs(typ, lit.Value, lit.pos)
+	if st := planStateOf(cat); st != nil && !st.inView {
+		st.schemas = append(st.schemas, refs...)
+	}
+	return checkSchemaUsage(refs, cat)
+}
+
 // ignoreSchemaUsage is for the body of a view: its names were looked up when
 // it was created.
 func ignoreSchemaUsage(cat catalog.Catalog) func() {

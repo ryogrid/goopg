@@ -2156,7 +2156,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if frame.record != nil && !r.ReturnsSet {
 			return NullDatum, flowReturn, frame.record.addValue(ctx, v, frame.recordTypes(s.Expr), "returned record type does not match expected record type")
 		}
-		v, err = plpgsqlAssignCoerce(v, r.ReturnType, s.Pos(), "RETURN", ctx)
+		v, err = assignCoerceBase(v, r.ReturnType, s.Pos(), "RETURN", ctx)
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
@@ -2310,6 +2310,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		chain := ctx.PLpgSQLCommitChain
 		ctx.PLpgSQLCommitChain = nil
 		defer func() { ctx.PLpgSQLCommitChain = chain }()
+		defer hideParams(ctx)()
 		stmts, perr := parser.Parse(dynSQL)
 		if perr != nil {
 			if handled, err := runCompatDDL(ctx, dynSQL); handled {
@@ -2328,6 +2329,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			*parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt,
 			*parser.PrepareTransactionStmt, *parser.CommitPreparedStmt, *parser.RollbackPreparedStmt:
 			return Datum{}, flowNone, &ExecError{Code: "0A000", Message: "EXECUTE of transaction commands is not implemented"}
+		}
+		if perr := refuseParams(stmts[0], dynSQL); perr != nil {
+			return Datum{}, flowNone, perr
 		}
 		plan, perr := planNested(ctx, stmts[0])
 		if perr != nil {
@@ -2414,6 +2418,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			// (`EXECUTE '… returning *' INTO x` then `x.f1`), as SELECT …
 			// INTO does; it used to receive only the first column
 			// (M0146-0080).
+			if intoRow, intoSchema, err = frame.assignQueryRow(ctx, []string{s.IntoVar}, intoRow, intoSchema); err != nil {
+				return Datum{}, flowNone, err
+			}
+			if len(intoRow) > 0 {
+				intoVal = intoRow[0]
+			}
 			if frame.isRecordVar(s.IntoVar) {
 				bindRecordRowComposite(s.IntoVar, intoRow, intoSchema, frame, ctx)
 			} else if idx, ok := frame.lookup(s.IntoVar); ok {
@@ -2508,6 +2518,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				Hint: "Make sure the query returns a single row, or use LIMIT 1."}
 		}
 		old := frame.valuesToRestore(ctx, s.Targets)
+		if firstRow, schema, err = frame.assignQueryRow(ctx, frame.triggerRowTargets(s.Targets), firstRow, schema); err != nil {
+			return Datum{}, flowNone, err
+		}
 		bindSelectIntoRow(s.Targets, firstRow, schema, frame, ctx)
 		if err := frame.checkVariables(ctx, s.Targets, old); err != nil {
 			return Datum{}, flowNone, err
@@ -2539,6 +2552,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			// the query that produces the next one. M0134-0172.
 			sql = substitutePlpgsqlFrameVarsInSQL(sql, frame, append([]string{s.Var}, frame.outParamNames...)...)
 		}
+		dynamic, restore := false, func() {}
 		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sql)), "EXECUTE ") {
 			exprText := strings.TrimSpace(sql[strings.IndexByte(sql, ' '):])
 			sqlExpr, parseErr := parser.ParseExpr(exprText)
@@ -2553,6 +2567,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				return Datum{}, flowNone, nil
 			}
 			sql = sqlDatum.StringValue()
+			dynamic = true
+			restore = hideParams(ctx)
+			defer func() { restore() }()
 		}
 		// Execute the query and collect rows.
 		stmts, err := parser.Parse(sql)
@@ -2561,6 +2578,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		}
 		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
+		}
+		if dynamic {
+			if err := refuseParams(stmts[0], sql); err != nil {
+				return Datum{}, flowNone, err
+			}
 		}
 		plan, err := planNested(ctx, stmts[0])
 		if err != nil {
@@ -2606,14 +2628,19 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			collected = append(collected, fr)
 		}
 		op.Close()
+		restore()
 		for _, fr := range collected {
 			// Bind row columns to the loop variable.
 			// - For record/row variables: assign to _<var>_<colname> sub-fields.
 			// - For scalar variables: if the loop var exists directly in frame
 			//   and the query returns exactly 1 column, assign to it directly.
 			if fr.row != nil && fr.schema != nil {
-				row := fr.row
-				schema := fr.schema
+				row, schema := fr.row, fr.schema
+				if _, ok := frame.lookup(varName); ok {
+					if row, schema, err = frame.assignQueryRow(ctx, []string{varName}, row, schema); err != nil {
+						return Datum{}, flowNone, err
+					}
+				}
 				// Record/composite loop variable: bind the whole row as a
 				// `(c0,c1,…)` composite Datum (plus `_<var>_<col>` sub-fields for
 				// field access) so `r::text` reassembles the composite framing —
@@ -2974,7 +3001,7 @@ func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, c
 	if v.Kind == KindString {
 		return assignNested(e, v, typ, frame, ctx)
 	}
-	toText := isTextTypeName(typ.Name)
+	toText := isTextTypeName(typ.Name) || strings.EqualFold(typ.Name, "name")
 	if v.IsNull() || typ.IsArray || !toText && v.Kind != KindTime {
 		return v, err
 	}
@@ -3553,7 +3580,22 @@ func normalizeCatalogType(t catalog.Type) catalog.Type {
 	return catalog.Type{Name: strings.ToLower(t.Name), Args: append([]int64(nil), t.Args...), IsArray: t.IsArray}
 }
 
-// plpgsqlAssignCoerce is a PL/pgSQL assignment's coercion: a variable's
+// plpgsqlAssignCoerce is assignCoerceBase and the length coercion.
+func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx *Context) (Datum, error) {
+	v, err := assignCoerceBase(v, typ, pos, subject, ctx)
+	if err != nil || len(typ.Args) == 0 || v.IsNull() {
+		return v, err
+	}
+	if v.Kind == KindString && !typ.IsArray && isTextTypeName(typ.Name) {
+		s, err := applyArrayElemTypmod(typ, v.StringValue())
+		return NewStringDatum(s), err
+	}
+	row := Row{v}
+	err = coerceRowForConstraintChecks([]catalog.Column{{Type: typ}}, row, func(int) bool { return true }, ctx, 0)
+	return row[0], err
+}
+
+// assignCoerceBase is a PL/pgSQL assignment's coercion: a variable's
 // DECLARE default, `:=`, and RETURN. PG's exec_cast_value (pl_exec.c) first
 // tries the assignment cast. When the types have no cast pathway it converts
 // through text, with the source type's output function and then the target
@@ -3563,7 +3605,7 @@ func normalizeCatalogType(t catalog.Type) catalog.Type {
 // to that text round trip here (M0146-0080). Function arguments and return
 // values still use coerceDatumToType, whose mismatch error decides overload
 // resolution.
-func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx *Context) (Datum, error) {
+func assignCoerceBase(v Datum, typ catalog.Type, pos int, subject string, ctx *Context) (Datum, error) {
 	if out, done, err := coerceDomains(ctx, v, typ, false, 0); done || err != nil {
 		return out, err
 	}

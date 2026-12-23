@@ -936,7 +936,7 @@ func (p *bodyParser) isPLVarNameToken(tok parser.Token) bool {
 }
 
 // parseDeclaration parses a single `varname type [ DEFAULT expr |
-// := expr ] ;`. CONSTANT and NOT NULL surface Stage-A-4b
+// := expr | = expr ] ;`. CONSTANT and NOT NULL surface Stage-A-4b
 // diagnostics so handwritten PL/pgSQL using them gets a specific
 // message.
 func (p *bodyParser) parseDeclaration() (*Declaration, error) {
@@ -966,7 +966,7 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 	if p.cur().Kind == parser.TokenKeyword && p.cur().Keyword == parser.KwDefault {
 		p.advance()
 		hasInit = true
-	} else if p.cur().Kind == parser.TokenOperator && p.cur().Value == ":=" {
+	} else if p.cur().Kind == parser.TokenOperator && (p.cur().Value == ":=" || p.cur().Value == "=") {
 		p.advance()
 		hasInit = true
 	}

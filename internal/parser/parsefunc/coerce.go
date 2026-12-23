@@ -222,7 +222,7 @@ type polyTypes struct {
 
 // resolvePolymorphic is the analysis check_generic_type_consistency and
 // enforce_generic_type_consistency share. strict adds the checks only the
-// latter makes. Pseudo-typed actual arguments, which only catalogs have, fail.
+// latter makes.
 // Its errors have a text only if strict.
 func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, strict bool) (polyTypes, *Error) {
 	var p polyTypes
@@ -231,6 +231,7 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 	cNonarray := false
 	var cRangeElem uint32
 	var common []uint32
+	family1 := 0
 	if strict {
 		nonarray, enum = rettype == AnyNonArrayOID, rettype == AnyEnumOID
 		cNonarray = rettype == AnyCompatibleNonArrayOID
@@ -294,14 +295,16 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 		case AnyCompatibleMultirangeOID:
 			wantCMulti = true
 		}
-		if a == UnknownOID {
+		if isPolymorphicFamily1(d) {
+			family1++
+		}
+		// Only columns of the statistics catalogs are of type anyarray. Another such
+		// type is that of a NULL which is the default of a parameter.
+		if a == UnknownOID || IsPolymorphic(a) && a != AnyArrayOID {
 			if isPolymorphicFamily1(d) {
 				p.unknown = true
 			}
 			continue
-		}
-		if IsPolymorphic(a) {
-			return none, bad("could not determine polymorphic type because input has type %s", a)
 		}
 		var err *Error
 		switch d {
@@ -343,6 +346,12 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 	}
 	if p.array != 0 {
 		e := c.GetElementType(p.array)
+		if p.array == AnyArrayOID {
+			if strict && (family1 != 1 || rettype != AnyArrayOID && isPolymorphicFamily1(rettype)) {
+				return none, bad(`cannot determine element type of "anyarray" argument`)
+			}
+			e = AnyElementOID
+		}
 		if e == 0 {
 			return none, bad("argument declared anyarray is not an array but type %s", p.array)
 		}

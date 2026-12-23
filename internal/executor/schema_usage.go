@@ -80,7 +80,7 @@ func checkSequenceArg(ctx *Context, call *optimizer.FuncCall, args []Datum) erro
 	if len(args) == 0 || args[0].Kind != KindString || ctx.NonSuperuserRole == "" {
 		return nil
 	}
-	if _, constant := call.Args[0].(*optimizer.StringConst); constant {
+	if s, constant := call.Args[0].(*optimizer.StringConst); constant && s.IsUntyped() {
 		return nil
 	}
 	schema, _, _ := splitRegQualifiedName(args[0].StringValue())

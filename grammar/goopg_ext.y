@@ -1963,9 +1963,8 @@ fn_arg_mode:
 
 opt_arg_default:
 		/* empty */        { $$ = nil }
-	/* gram.y also allows `= expr` here, but legacy REJECTS it
-	   ("expected ',' or ')' in function arg list"), so this grammar must too. */
 	| DEFAULT a_expr       { $$ = $2 }
+	| '=' a_expr           { $$ = $2 }
 
 fn_attrs:
 		/* empty */             { $$ = newFnAttrs() }

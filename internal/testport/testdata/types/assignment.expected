@@ -573,3 +573,51 @@ update elems set da[1] = '09/07/2020', ta[1]='10:11', iva[1]='1 day', ba[1]='\x0
 (1 row)
 
 UPDATE 1
+-- elements of arrays of a domain
+create domain posint9 as int check (value > 0);
+CREATE DOMAIN
+create domain da9 as posint9[];
+CREATE DOMAIN
+create table t_da (f1 da9[], g da9, h posint9[]);
+CREATE TABLE
+insert into t_da values (array[array[42]::da9], array[1], array[1]);
+INSERT 0 1
+update t_da set f1[2] = array[99];
+UPDATE 1
+update t_da set f1[2] = '{98}';
+UPDATE 1
+update t_da set f1[3] = array[1]::da9;
+UPDATE 1
+update t_da set g[2] = 5, h[2] = 6;
+UPDATE 1
+update t_da set g = array[7], h = array[8,9];
+UPDATE 1
+update t_da set f1 = array[array[5]];
+ERROR:  column "f1" is of type da9[] but expression is of type integer[]
+LINE 1: update t_da set f1 = array[array[5]];
+                             ^
+HINT:  You will need to rewrite or cast the expression.
+update t_da set f1[2] = array[-99];
+ERROR:  value for domain posint9 violates check constraint "posint9_check"
+update t_da set h[2] = -6;
+ERROR:  value for domain posint9 violates check constraint "posint9_check"
+update t_da set g[2] = -6;
+ERROR:  value for domain posint9 violates check constraint "posint9_check"
+update t_da set f1[1] = 5;
+ERROR:  subscripted assignment to "f1" requires type da9 but expression is of type integer
+LINE 1: update t_da set f1[1] = 5;
+                        ^
+HINT:  You will need to rewrite or cast the expression.
+update t_da set h[1] = array[5];
+ERROR:  subscripted assignment to "h" requires type posint9 but expression is of type integer[]
+LINE 1: update t_da set h[1] = array[5];
+                        ^
+HINT:  You will need to rewrite or cast the expression.
+select * from t_da;
+          f1           |  g  |   h   
+-----------------------+-----+-------
+ {"{42}","{98}","{1}"} | {7} | {8,9}
+(1 row)
+
+insert into t_da (h) values (array[1]::posint9[]);
+INSERT 0 1

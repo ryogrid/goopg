@@ -91,6 +91,12 @@ type planState struct {
 
 	// unshared says that the plan has the result of a function of a user.
 	unshared bool
+
+	// schemas are the names with a schema in constants that parse analysis has made
+	// values of a reg* type, in addition to parser.SchemaRefs.
+	schemas []parser.ObjectName
+	// inView is set inside the body of a view.
+	inView bool
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for

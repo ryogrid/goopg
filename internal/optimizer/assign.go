@@ -105,6 +105,9 @@ func (a *assigner) assignTo(col *catalog.Column, e Expr, from uint32, sure bool)
 	x := &CastExpr{Operand: e, TargetType: c.GoopgTypeName(target), SourceType: exprType(e).Name, Assigned: col}
 	if from == parsefunc.UnknownOID {
 		x.pos, x.SourceType = e.Pos(), UnknownTypeName
+		if err := checkConstant(a.cat, e, x.TargetType); err != nil {
+			return nil, err
+		}
 	}
 	if a.foldable(from, target, e) && EvalAssignedConst != nil {
 		if err := EvalAssignedConst(a.cat, x); err != nil {
@@ -154,14 +157,23 @@ func (a *assigner) foldable(from, target uint32, e Expr) bool {
 	return path != parsefunc.PathNone
 }
 
+func (a *assigner) columnType(ord int) uint32 {
+	col := a.tbl.Columns[ord]
+	if t, _ := columnDomainTypeOID(a.cat, a.tbl, col); t != 0 {
+		return t
+	}
+	return a.c.TypeOID(col.Type)
+}
+
 // assignElement is assign for one element of the array in column ord, which the
 // statement names at pos.
 func (a *assigner) assignElement(ord, pos int, e Expr) (Expr, error) {
 	col := a.tbl.Columns[ord]
-	if col.DeclaredTypeName != "" {
+	elem := a.c.GetBaseElementType(a.columnType(ord))
+	if elem == 0 {
 		return e, nil
 	}
-	col.Type.IsArray = false
+	col.DeclaredTypeName, col.Type = "", catalog.Type{Name: a.c.GoopgTypeName(elem), Args: col.Type.Args}
 	out, err := a.assignTo(&col, e, 0, true)
 	if pe, ok := err.(*PlanError); ok && pe.Code == "42804" {
 		pe.Pos = pos
