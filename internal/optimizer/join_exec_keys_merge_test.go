@@ -42,7 +42,7 @@ func mkMergeJoin(t *testing.T, secondKeyType string) *Join {
 		RightKey: col(2, "y", "int4"),
 		schema:   append(append(Schema{}, ss.Output()...), ws.Output()...),
 	}
-	fillOneJoinHashKeys(j)
+	fillOneJoinHashKeys(j, nil)
 	return j
 }
 

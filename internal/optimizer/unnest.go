@@ -313,7 +313,7 @@ func pushConjunctsBelowSemiAnti(f *Filter) {
 // unnest any SubqueryExpr found in Filter predicates. This is
 // the post-pass called after the initial plan tree is built
 // and predicates have been pushed into joins.
-func unnestSubqueriesInPlan(node Node) Node {
+func unnestSubqueriesInPlan(node Node, cat catalog.Catalog) Node {
 	if node == nil {
 		return nil
 	}
@@ -322,7 +322,7 @@ func unnestSubqueriesInPlan(node Node) Node {
 	}
 	switch n := node.(type) {
 	case *Filter:
-		n.Child = unnestSubqueriesInPlan(n.Child)
+		n.Child = unnestSubqueriesInPlan(n.Child, cat)
 		// Each loop below rewrites one sublink per iteration and relies
 		// on the rewrite removing (or substituting) that sublink from the
 		// predicate to make progress. The `remaining >= before` break is a
@@ -341,7 +341,7 @@ func unnestSubqueriesInPlan(node Node) Node {
 			if in == nil {
 				break
 			}
-			newOuter, err := unnestInExpr(in, node)
+			newOuter, err := unnestInExpr(in, node, cat)
 			if err != nil || newOuter == nil {
 				break
 			}
@@ -364,7 +364,7 @@ func unnestSubqueriesInPlan(node Node) Node {
 			if ex == nil {
 				break
 			}
-			newOuter, err := unnestExistsExpr(ex, node)
+			newOuter, err := unnestExistsExpr(ex, node, cat)
 			if err != nil || newOuter == nil {
 				break
 			}
@@ -382,7 +382,7 @@ func unnestSubqueriesInPlan(node Node) Node {
 		// even when those expressions cannot be pulled up to this level
 		// (e.g. Q20's lineitem scalar subquery inside the partsupp IN
 		// clause, where the outer IN itself has no equijoin correlation).
-		n.Predicate = walkSubqueryPlansInExpr(n.Predicate)
+		n.Predicate = walkSubqueryPlansInExpr(n.Predicate, cat)
 		// S6 (D6.2): once every sublink at this Filter has been
 		// processed, sink the remaining sublink-free conjuncts BELOW
 		// any semi/anti join chain the pull-ups installed. Doing it
@@ -391,16 +391,16 @@ func unnestSubqueriesInPlan(node Node) Node {
 		// EXISTS) must stay visible to the driver loops above.
 		pushConjunctsBelowSemiAnti(n)
 	case *Join:
-		n.Left = unnestKeepingWidth(n.Left)
-		n.Right = unnestKeepingWidth(n.Right)
+		n.Left = unnestKeepingWidth(n.Left, cat)
+		n.Right = unnestKeepingWidth(n.Right, cat)
 	case *Project:
-		n.Child = unnestSubqueriesInPlan(n.Child)
+		n.Child = unnestSubqueriesInPlan(n.Child, cat)
 	case *Aggregate:
-		n.Child = unnestSubqueriesInPlan(n.Child)
+		n.Child = unnestSubqueriesInPlan(n.Child, cat)
 	case *Sort:
-		n.Child = unnestSubqueriesInPlan(n.Child)
+		n.Child = unnestSubqueriesInPlan(n.Child, cat)
 	case *Limit:
-		n.Child = unnestSubqueriesInPlan(n.Child)
+		n.Child = unnestSubqueriesInPlan(n.Child, cat)
 	}
 	return node
 }
@@ -416,12 +416,12 @@ func unnestSubqueriesInPlan(node Node) Node {
 // original columns are projected back out. A rewrite that does not keep them
 // as a prefix returns unchanged — the join above would misread it either way,
 // and no rewrite reaches that shape today.
-func unnestKeepingWidth(child Node) Node {
+func unnestKeepingWidth(child Node, cat catalog.Catalog) Node {
 	if child == nil {
 		return nil
 	}
 	before := append(Schema(nil), child.Output()...)
-	out := unnestSubqueriesInPlan(child)
+	out := unnestSubqueriesInPlan(child, cat)
 	got := out.Output()
 	if len(got) <= len(before) {
 		return out
@@ -442,39 +442,39 @@ func unnestKeepingWidth(child Node) Node {
 // pull-up loops in unnestSubqueriesInPlan so that subqueries that
 // cannot be lifted to the current join level still have their own
 // inner plan trees optimised.
-func walkSubqueryPlansInExpr(e Expr) Expr {
+func walkSubqueryPlansInExpr(e Expr, cat catalog.Catalog) Expr {
 	if e == nil {
 		return nil
 	}
 	switch x := e.(type) {
 	case *SubqueryExpr:
-		x.Plan = unnestSubqueriesInPlan(x.Plan)
+		x.Plan = unnestSubqueriesInPlan(x.Plan, cat)
 	case *MultiAssignSubqRow:
-		x.Plan = unnestSubqueriesInPlan(x.Plan)
+		x.Plan = unnestSubqueriesInPlan(x.Plan, cat)
 	case *InExpr:
-		x.Plan = unnestSubqueriesInPlan(x.Plan)
+		x.Plan = unnestSubqueriesInPlan(x.Plan, cat)
 	case *ExistsExpr:
-		x.Plan = unnestSubqueriesInPlan(x.Plan)
+		x.Plan = unnestSubqueriesInPlan(x.Plan, cat)
 	case *BinaryOp:
-		x.Left = walkSubqueryPlansInExpr(x.Left)
-		x.Right = walkSubqueryPlansInExpr(x.Right)
+		x.Left = walkSubqueryPlansInExpr(x.Left, cat)
+		x.Right = walkSubqueryPlansInExpr(x.Right, cat)
 	case *UnaryOp:
-		x.Operand = walkSubqueryPlansInExpr(x.Operand)
+		x.Operand = walkSubqueryPlansInExpr(x.Operand, cat)
 	case *FuncCall:
 		for i := range x.Args {
-			x.Args[i] = walkSubqueryPlansInExpr(x.Args[i])
+			x.Args[i] = walkSubqueryPlansInExpr(x.Args[i], cat)
 		}
 	case *CaseExpr:
 		if x.Operand != nil {
-			x.Operand = walkSubqueryPlansInExpr(x.Operand)
+			x.Operand = walkSubqueryPlansInExpr(x.Operand, cat)
 		}
 		for i := range x.Whens {
-			x.Whens[i].When = walkSubqueryPlansInExpr(x.Whens[i].When)
-			x.Whens[i].Then = walkSubqueryPlansInExpr(x.Whens[i].Then)
+			x.Whens[i].When = walkSubqueryPlansInExpr(x.Whens[i].When, cat)
+			x.Whens[i].Then = walkSubqueryPlansInExpr(x.Whens[i].Then, cat)
 		}
-		x.Else = walkSubqueryPlansInExpr(x.Else)
+		x.Else = walkSubqueryPlansInExpr(x.Else, cat)
 	case *ExtractExpr:
-		x.Source = walkSubqueryPlansInExpr(x.Source)
+		x.Source = walkSubqueryPlansInExpr(x.Source, cat)
 	}
 	return e
 }
@@ -2329,8 +2329,8 @@ func correlatedInOperandSafeToUnnest(in *InExpr, params []unnestParam) bool {
 // M0062-0004: nested IN subqueries are accepted **iff** every
 // nested IN is itself unnestable. This unblocks Q20 (depth-2 IN
 // chain). The recursion cap prevents pathological nesting.
-func canUnnestInExpr(in *InExpr) bool {
-	return canUnnestInExprDepth(in, 0)
+func canUnnestInExpr(in *InExpr, cat catalog.Catalog) bool {
+	return canUnnestInExprDepth(in, 0, cat)
 }
 
 // canUnnestInExprDepth is the recursive worker for
@@ -2340,7 +2340,7 @@ func canUnnestInExpr(in *InExpr) bool {
 // quadratic walkPlanExprs scan per level.
 const maxNestedInUnnestDepth = 4
 
-func canUnnestInExprDepth(in *InExpr, depth int) bool {
+func canUnnestInExprDepth(in *InExpr, depth int, cat catalog.Catalog) bool {
 	if depth > maxNestedInUnnestDepth {
 		return false
 	}
@@ -2364,7 +2364,7 @@ func canUnnestInExprDepth(in *InExpr, depth int) bool {
 	if in.Negated {
 		return false
 	}
-	if !readsOwnLevel(in.Operand) {
+	if !readsOwnLevel(in.Operand) || exprListHasVolatileBuiltin([]Expr{in.Operand}, cat) {
 		return false
 	}
 	// M0069-0005: non-correlated IN — the inner plan has zero
@@ -2433,7 +2433,7 @@ func canUnnestInExprDepth(in *InExpr, depth int) bool {
 	allNestedUnnestable := true
 	walkPlanExprs(plan, func(e Expr) {
 		if in2, ok := e.(*InExpr); ok && in2.Plan != nil {
-			if !canUnnestInExprDepth(in2, depth+1) {
+			if !canUnnestInExprDepth(in2, depth+1, cat) {
 				allNestedUnnestable = false
 			}
 		}
@@ -2483,15 +2483,15 @@ func isUnnestableNonCorrelatedIn(in *InExpr) bool {
 //
 // The inner plan is cloned with OuterColumnRef → ColumnRef
 // replacement so it no longer depends on the outer scope.
-func unnestInExpr(in *InExpr, outer Node) (Node, error) {
-	if !canUnnestInExpr(in) {
+func unnestInExpr(in *InExpr, outer Node, cat catalog.Catalog) (Node, error) {
+	if !canUnnestInExpr(in, cat) {
 		return nil, nil
 	}
 	// M0069-0005: non-correlated IN takes a separate path that
 	// doesn't go through clonePlanReplacingOuter (no
 	// OuterColumnRefs to replace).
 	if in.IsNonCorrelated {
-		return unnestNonCorrelatedInExpr(in, outer)
+		return unnestNonCorrelatedInExpr(in, outer, cat)
 	}
 	eup := collectUnnestParamsAndResiduals(in.Plan)
 	if eup == nil || (len(eup.Params) == 0 && len(eup.Residuals) == 0) {
@@ -2521,7 +2521,7 @@ func unnestInExpr(in *InExpr, outer Node) (Node, error) {
 	// Recursively unnest any scalar subqueries still inside the
 	// inner plan (e.g. Q20's lineitem aggregate inside the
 	// partsupp IN subquery).
-	innerPlan = unnestSubqueriesInPlan(innerPlan)
+	innerPlan = unnestSubqueriesInPlan(innerPlan, cat)
 	// S4a belt: a surviving OuterColumnRef means the decomposition
 	// was incomplete — never build a join over an unbound reference.
 	if planHasOuterRefRemaining(innerPlan) {
@@ -2757,7 +2757,7 @@ func unnestInExpr(in *InExpr, outer Node) (Node, error) {
 // (Join construction + Filter rewrite) but skips the inner-plan
 // clone and the equijoin-pair extraction since there is nothing
 // outer-bound in the inner plan.
-func unnestNonCorrelatedInExpr(in *InExpr, outer Node) (Node, error) {
+func unnestNonCorrelatedInExpr(in *InExpr, outer Node, cat catalog.Catalog) (Node, error) {
 	if !isUnnestableNonCorrelatedIn(in) {
 		return nil, nil
 	}
@@ -2768,7 +2768,7 @@ func unnestNonCorrelatedInExpr(in *InExpr, outer Node) (Node, error) {
 	// Recursively unnest any subqueries still inside the inner
 	// plan so nested IN/EXISTS/scalar inside the partsupp filter
 	// (the lineitem aggregate in Q20) are pulled up first.
-	innerPlan = unnestSubqueriesInPlan(innerPlan)
+	innerPlan = unnestSubqueriesInPlan(innerPlan, cat)
 
 	// M0071-0002: mark the Project at the root of the inner
 	// subquery scope as IsolatedScope so the NLI rewriter
@@ -3462,7 +3462,7 @@ func dedupeUnnestParams(params []unnestParam) []unnestParam {
 // EXISTS subqueries with nested IN / EXISTS that themselves can
 // not be unnested are rejected — leaving them as SubPlans is safer
 // than introducing a join with a still-correlated inner plan.
-func canUnnestExistsExpr(ex *ExistsExpr) bool {
+func canUnnestExistsExpr(ex *ExistsExpr, cat catalog.Catalog) bool {
 	plan := ex.Plan
 	if plan == nil {
 		return false
@@ -3485,6 +3485,10 @@ func canUnnestExistsExpr(ex *ExistsExpr) bool {
 	// Only a fully-unaccounted correlation (eup == nil above) or an
 	// empty decomposition bails.
 	if len(eup.Params) == 0 && len(eup.Residuals) == 0 {
+		return false
+	}
+	// convert_EXISTS_sublink_to_join (subselect.c) refuses a volatile WHERE.
+	if exprListHasVolatileBuiltin(eup.Residuals, cat) {
 		return false
 	}
 	// D6.3a: SubPlan-vs-NL-semi for the zero-equijoin shape — resolved
@@ -3923,8 +3927,8 @@ func maxSourceTableIdxDeep(node Node) int16 {
 	return maxIdx
 }
 
-func unnestExistsExpr(ex *ExistsExpr, outer Node) (Node, error) {
-	if !canUnnestExistsExpr(ex) {
+func unnestExistsExpr(ex *ExistsExpr, outer Node, cat catalog.Catalog) (Node, error) {
+	if !canUnnestExistsExpr(ex, cat) {
 		return nil, nil
 	}
 	eup := collectUnnestParamsAndResiduals(ex.Plan)
@@ -4047,7 +4051,7 @@ func unnestExistsExpr(ex *ExistsExpr, outer Node) (Node, error) {
 	// than each correlation group, so only one key could ever match —
 	// mirrors simplify_EXISTS_query's "we can drop the LIMIT" step.
 	innerPlan = stripPositiveConstLimits(innerPlan)
-	innerPlan = unnestSubqueriesInPlan(innerPlan)
+	innerPlan = unnestSubqueriesInPlan(innerPlan, cat)
 	// M0063-0004: simplify trivial wrappers so M0054-0006 NLI can
 	// recognise the inner side as a *SeqScan in `pickInnerSide`.
 	// Project(Filter(true, x)) → Project(x) → x when the Project

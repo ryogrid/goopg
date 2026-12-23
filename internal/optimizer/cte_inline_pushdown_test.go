@@ -349,7 +349,7 @@ func TestDegenerateHashKeyCoveredByFullKeyList(t *testing.T) {
 
 	for _, pinned := range []bool{true, false} {
 		j := mk(pinned)
-		fillOneJoinHashKeys(j)
+		fillOneJoinHashKeys(j, nil)
 		ek := j.ExecHashKeyPlan()
 		if len(ek.Keys) != 2 {
 			t.Fatalf("pinned=%v: executor keys on %d pair(s), want both (y, cnt): %+v",

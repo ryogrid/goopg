@@ -86,7 +86,7 @@ func TestHashKeySideReadsSubPlanArgs(t *testing.T) {
 		&BinaryOp{Op: parser.OpEq, Left: &ColumnRef{Name: "p_partkey", Index: 0}, Right: &ColumnRef{Name: "ps_partkey", Index: 2}},
 		&BinaryOp{Op: parser.OpEq, Left: supplycost, Right: sub},
 	})
-	pairs := splitAllEqualitiesForHash(pred, leftWidth)
+	pairs := splitAllEqualitiesForHash(pred, leftWidth, nil)
 	if len(pairs) != 2 || pairs[1].Left != sub || pairs[1].Right != supplycost {
 		t.Fatalf("key pairs %+v, want the SubPlan pair oriented SubPlan (left) = ps_supplycost (right)", pairs)
 	}

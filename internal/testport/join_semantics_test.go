@@ -131,7 +131,11 @@ var joinSemanticsQueries = []struct {
 	{"2.6", false, "SELECT r1.*, r2.*, r3.* FROM t4 r1 RIGHT JOIN t1 r2 ON r1.a=r2.a JOIN t3 r3 ON r3.a=r1.b"},
 
 	// A volatile clause is evaluated once for each pair, never as a key.
-	{"2.7", true, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x JOIN l1 y ON x.a = y.a + nextval('sq')*0; SELECT last_value FROM sq"},
+	{"2.7", false, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x JOIN l1 y ON x.a = y.a + nextval('sq')*0; SELECT last_value FROM sq"},
+	{"2.7", false, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x LEFT JOIN l1 y ON x.a = y.a AND x.b = y.b + nextval('sq')*0; SELECT last_value FROM sq"},
+	{"2.7", false, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x FULL JOIN l1 y ON x.b = y.b + nextval('sq')*0 AND x.a = y.a; SELECT last_value FROM sq"},
+	{"2.7", false, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x WHERE x.a + nextval('sq')*0 IN (SELECT a FROM l1); SELECT last_value FROM sq"},
+	{"2.7", false, "SELECT setval('sq', 1); SELECT count(*) FROM l1 x WHERE EXISTS (SELECT 1 FROM l1 y WHERE y.a = x.a + nextval('sq')*0); SELECT last_value FROM sq"},
 
 	// ANY sublinks.
 	{"2.8", false, "SELECT r1.a FROM t4 r1 WHERE 1 IN (SELECT coalesce(1, 1) FROM t2 r2 WHERE r2.d < r1.a)"},

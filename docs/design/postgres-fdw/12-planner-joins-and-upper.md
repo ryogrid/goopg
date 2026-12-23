@@ -170,6 +170,9 @@ Change: remove the gate now; with §3 the exchange is a swap of `Left` and `Righ
 both. `joinrestrict.go:309` sets `isEquijoin` without looking at volatility, and its comment names the rule. PostgreSQL: `check_mergejoinable` and `check_hashjoinable`
 (initsplan.c) refuse clauses with volatile functions; the plan is a nested loop. Upstream line 1067 (`join`) is this.
 
+**Done** in all places that make keys: the clauses of the search (`dropVolatileKeys`), joins planned without it and the late list of keys (`forEachEqualityForHash`). The legacy conversions of sublinks
+refuse a volatile left side of IN and a volatile condition of EXISTS, as `convert_ANY_sublink_to_join` and `convert_EXISTS_sublink_to_join` do. Upstream 1067 has PostgreSQL's shape now; its entry stays for `output,names`.
+
 ### 2.8 ANY sublinks: two conversions, both too eager
 
 - `1 IN (SELECT ... WHERE <correlated>)`: XX000. `convert_ANY_sublink_to_join` (subselect.c:1333) requires that the test expression contains Vars of the upper query. Add the

@@ -119,7 +119,7 @@ func TestZeroEquijoinPrefersNLSemi(t *testing.T) {
 		Predicate: residual(),
 		Child:     &IndexScan{Table: innerTbl, Index: idx, Key: &IntegerConst{Value: 7}, schema: innerSchema},
 	})
-	if !canUnnestExistsExpr(&ExistsExpr{Plan: cheapBody}) {
+	if !canUnnestExistsExpr(&ExistsExpr{Plan: cheapBody}, nil) {
 		t.Fatal("index-probe-cheap zero-equijoin EXISTS should still take the NL semi")
 	}
 
@@ -127,7 +127,7 @@ func TestZeroEquijoinPrefersNLSemi(t *testing.T) {
 		Predicate: residual(),
 		Child:     &SeqScan{Table: innerTbl, schema: innerSchema},
 	})
-	if !canUnnestExistsExpr(&ExistsExpr{Plan: scanBody}) {
+	if !canUnnestExistsExpr(&ExistsExpr{Plan: scanBody}, nil) {
 		t.Fatal("seqscan-bodied zero-equijoin EXISTS should take the NL semi")
 	}
 }

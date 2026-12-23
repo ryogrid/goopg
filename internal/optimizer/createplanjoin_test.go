@@ -497,7 +497,7 @@ func TestCreateMergeJoinPlanKeyOrderSurvivesFillJoinHashKeys(t *testing.T) {
 	for i, kp := range j.HashKeys {
 		before[i] = [2]int{kp.Left.(*ColumnRef).Index, kp.Right.(*ColumnRef).Index}
 	}
-	fillOneJoinHashKeys(j)
+	fillOneJoinHashKeys(j, nil)
 	if len(j.HashKeys) != len(before) {
 		t.Fatalf("the rebuild changed the key count: %d -> %d", len(before), len(j.HashKeys))
 	}

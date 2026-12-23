@@ -262,7 +262,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	// correlated refs to PARAM_EXEC slots) is what makes staleness
 	// impossible rather than a maintenance obligation on every pass.
 	// See join_hash_keys.go.
-	fillJoinHashKeys(node)
+	fillJoinHashKeys(node, cat)
 	// M0127-P5.9-c: the search boundary's coordinate map, re-checked on the
 	// FINISHED tree. Every producer-side guard in createplanroot.go runs before
 	// the passes that turned out to be able to rewrite the map; this one runs
@@ -2184,7 +2184,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			} else if newChild != f.Child {
 				f.Child = newChild
 				f.Predicate = newPred
-				node = pushPredicatesIntoCrossJoins(node)
+				node = pushPredicatesIntoCrossJoins(node, cat)
 			} else {
 				// Comma-FROM produces a left-deep CROSS-join chain.
 				// Push WHERE-side equalities into the deepest Join
@@ -2192,7 +2192,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				// pick hash join instead of running a Cartesian
 				// product through Filter. See
 				// internal/planner/pushdown.go.
-				node = pushPredicatesIntoCrossJoins(node)
+				node = pushPredicatesIntoCrossJoins(node, cat)
 			}
 		} else if whereQual == nil {
 			// R40/K69: the WHERE clause existed (`s.Where != nil`) but
@@ -2312,7 +2312,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// (declined sublinks, scalar-family sublinks): unnestable ones are
 	// rewritten to semi/anti joins or GROUP BY aggregate + hash join
 	// AFTER the join search. See unnest.go.
-	node = unnestSubqueriesInPlan(node)
+	node = unnestSubqueriesInPlan(node, cat)
 
 	// The MultiHashJoin packing pass (`rewriteMultiWayChain`, guarded by
 	// `mhjPackingEnabled`) ran here until M0127-P6.2 deleted it (08 §4). PG has
@@ -5184,7 +5184,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		//     fill), not a semantic one.
 		// CROSS and non-equality predicates stay on nested-loop.
 		leftWidth := len(leftCtx.schema)
-		if lk, rk, ok := splitEqualityForHash(pred, leftWidth); ok {
+		if lk, rk, ok := splitEqualityForHash(pred, leftWidth, cat); ok {
 			// M0097-0060: Clone the ColumnRefs returned by
 			// splitEqualityForHash before assigning to LeftKey/RightKey.
 			// splitEqualityForHash returns the BinaryOp's inner Left/Right
@@ -9391,9 +9391,9 @@ func resolveOrderBySubstitution(expr parser.Expr, targets []parser.ResTarget) pa
 // behaviour byte-identical to its pre-P2.1 form, and sharing the core
 // means the single-pair and full-list views cannot drift apart about
 // what counts as a hash key.
-func splitEqualityForHash(pred Expr, leftWidth int) (Expr, Expr, bool) {
+func splitEqualityForHash(pred Expr, leftWidth int, cat catalog.Catalog) (Expr, Expr, bool) {
 	var l, r Expr
-	forEachEqualityForHash(pred, leftWidth, func(le, re Expr) bool {
+	forEachEqualityForHash(pred, leftWidth, cat, func(le, re Expr) bool {
 		l, r = le, re
 		return false
 	})

@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -386,6 +387,20 @@ func buildRestrictInfosExcluding(conjuncts []Expr, inferredCount int, spans []le
 		}
 	}
 	return l
+}
+
+// dropVolatileKeys makes an equality with a volatile function an ordinary
+// condition: check_mergejoinable and check_hashjoinable (initsplan.c). As a key
+// it would be computed once for each input row, not for each pair. Such a
+// clause is in no equivalence class (ecMemberIdent takes no function call).
+func (l *restrictInfoList) dropVolatileKeys(cat catalog.Catalog) {
+	for _, ri := range l.all {
+		if ri.isEquijoin && exprListHasVolatileBuiltin([]Expr{ri.clause}, cat) {
+			ri.isEquijoin, ri.subplanKey = false, false
+			ri.leftKey, ri.rightKey = nil, nil
+			ri.leftRelids, ri.rightRelids = 0, 0
+		}
+	}
 }
 
 // assignEquivClasses gives every EC-member clause a dense, deterministic class
