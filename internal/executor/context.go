@@ -215,6 +215,8 @@ type Context struct {
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker
+	// domainColumns are the columns with such constraints.
+	domainColumns map[columnList][]domainColumn
 
 	// SubPlanHandles keeps each sublink's inner operator tree built
 	// (and, where safe, open) across outer rows — the Stage-9 (D4.2)

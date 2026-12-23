@@ -4045,11 +4045,14 @@ func altDomDefault(e Expr) alterDomainOp {
 
 // altDomAddCheck reuses the domain-CHECK reader: the same `VALUE IN (...)`
 // special case and the same raw token join with VALUE upper-cased.
-func altDomAddCheck(l yyLexer, cname string, openParen int) alterDomainOp {
+func altDomAddCheck(l yyLexer, cname string, openParen int, attrs any) alterDomainOp {
 	expr, vals := domainCheckParts(l, openParen)
 	return func(name string) *AlterDomainStmt {
 		st := NewAlterDomainStmt(0, name, "addconstraint")
 		st.ConstraintName, st.CheckExpr, st.CheckInValues = cname, expr, vals
+		if a, ok := attrs.(*constrAttrs); ok && a != nil {
+			st.NotValid = a.notValid
+		}
 		return st
 	}
 }
@@ -4093,13 +4096,9 @@ func altDomOwner(owner string) alterDomainOp {
 // alterDomainAt re-stamps the statement with its real position: the action
 // rule builds the node before the position is known and pos is unexported.
 func alterDomainAt(pos int, st *AlterDomainStmt) Stmt {
-	out := NewAlterDomainStmt(pos, st.Name, st.Action)
-	out.NewName, out.NewOwner = st.NewName, st.NewOwner
-	out.ConstraintName, out.NewConstraintName = st.ConstraintName, st.NewConstraintName
-	out.CheckExpr, out.CheckInValues = st.CheckExpr, st.CheckInValues
-	out.IfExists, out.DefaultExpr = st.IfExists, st.DefaultExpr
-	out.Schema = st.Schema
-	return out
+	out := *st
+	out.pos = pos
+	return &out
 }
 
 // altTypeAttrCmds records the comma-separated attribute subcommand list and

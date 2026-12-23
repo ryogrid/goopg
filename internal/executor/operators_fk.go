@@ -1610,22 +1610,22 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
+	types, err := domainColumns(ctx, cols)
+	if err != nil {
+		return err
 	}
-	for i := range cols {
-		if cols[i].DeclaredTypeName == "" || cols[i].Dropped || i >= len(row) {
+	for _, dc := range types {
+		if dc.col >= len(row) {
 			continue
 		}
-		c, err := domainCheckerFor(ctx, im, cols[i].DeclaredTypeName)
+		v := row[dc.col]
+		switch {
+		case dc.domain != nil:
+			err = dc.domain.check(ctx, v)
+		case !v.IsNull():
+			_, err = typedFieldInput(ctx, dc.typ, string(v.AppendValueText(nil)), 0)
+		}
 		if err != nil {
-			return err
-		}
-		if c == nil {
-			continue
-		}
-		if err := c.check(ctx, row[i]); err != nil {
 			return err
 		}
 	}

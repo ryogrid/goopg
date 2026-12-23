@@ -178,18 +178,25 @@ Only DML runs `checkDomainConstraintsForRow` (`operators_fk.go:2121`), for the o
 23514 "value for domain %s violates check constraint \"%s\"" with `errdatatype`/`errdomainconstraint`. Text input goes through `domain_in`.
 
 **Change.**
-- `catalog.DomainConstraints(oid)`: the flattened list; compiled once per plan by `executor.domainChecker` (expression over one
-  column `value` of the base type), kept in `Context` and invalidated by the catalog's generation. No statement per value.
-- `optimizer.CoerceToDomain{Arg, Domain, Implicit}`, made wherever a target type is a domain: cast, assignment, function argument and
-  result, defaults. Not folded while the domain has constraints (`eval_const_expressions`, `T_CoerceToDomain`).
-- `coerceDatumToType`, the common entry of text input, checks when the type is a domain. This covers array elements, record fields, COPY, `EXECUTE` parameters and PL/pgSQL variables.
-- `checkDomainInValues` goes with the node. `checkDomainConstraintsForRow` stays for INSERT, UPDATE and COPY until assignments are coerced at parse analysis (P15-5) and is removed there. An omitted column needs the check on NULL (`rewriteTargetListIU`).
+- `executor.domainChecker` (`domain_check.go`): the flattened constraints, NOT NULL first, base domains before those over them. It is compiled once
+  per statement, kept in `Context` and dropped by the next DDL command. No statement per value.
+- No node of its own: a `CastExpr` whose target is a domain is `CoerceToDomain`. The type name decides it at execution, a built-in name costs no
+  lookup. The planner makes it for casts and for arguments (`coerceArgument`); it is never folded. An operand of a built-in operator is taken
+  as the base type (`overBaseType`).
+- `coerceDomains` is the one entry for values that already exist: results of SQL functions, everything PL/pgSQL stores (declaration, assignment to a
+  variable, an element or a field, INTO, RETURN, RETURN NEXT, RETURN QUERY), prepared parameters. It walks arrays and records whose type uses a
+  domain; `recordIn` and `arrayInElems` do so for text.
+- `checkDomainInValues` is gone. `checkDomainConstraintsForRow` stays for INSERT, UPDATE and COPY until assignments are coerced at parse analysis (P15-5) and is removed there. An omitted column needs the check on NULL (`rewriteTargetListIU`).
+- ALTER DOMAIN SET NOT NULL, ADD CHECK and VALIDATE CONSTRAINT read the columns of the domain; ALTER COLUMN TYPE checks the new values. The catalog has no
+  `convalidated` for domains, so pg_constraint shows a NOT VALID constraint as valid.
+- Not done: ADD COLUMN with values for the rows that exist (P14-20c), assignment to a field of a column (`SET c.p = …`), `value[1].field` in a CHECK
+  (the grammar has no field after a subscript; using such a domain is an error).
 - `ExecError` gets `Schema, Table, Column, DataType, Constraint`, sent as fields s, t, c, d, n; also filled for 23502, 23503, 23505, 23514 of tables.
 
 **Risks.** Double checks (cost only) and a missed path (wrong data): keep the row check until a test covers each path. Domain columns
-keep `Type` = base type (rule of `after-embd-pfdw`); take the domain from `DomainTypeOID`. Existing clusters may hold values that violate a check; reading does not check, as in PostgreSQL.
+keep `Type` = base type (rule of `after-embd-pfdw`); take the domain from `DeclaredTypeName`. Existing clusters may hold values that violate a check; reading does not check, as in PostgreSQL.
 
-**Tests.** Regress `domain`; one row per path above, each with CHECK, NOT NULL and base domain.
+**Tests.** Regress `domain`; `testport/testdata/types/domains.sql`: the paths above with CHECK, NOT NULL and base domain.
 
 ## 5. Assignment and constants at parse analysis
 

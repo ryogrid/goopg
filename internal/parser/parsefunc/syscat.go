@@ -423,6 +423,9 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 	if a, ok := typeAliases[strings.ToLower(name)]; ok {
 		name = a
 	}
+	if name == "char" && len(t.Args) > 0 {
+		name = "bpchar" // char(n); "char" alone is the type of one byte
+	}
 	oid := uint32(0)
 	if b := c.typeByName[strings.ToLower(name)]; b != nil && !strings.HasPrefix(name, "_") {
 		if isArray {

@@ -333,10 +333,16 @@ func parseDefaults(fn *parsefunc.Function, call bool) (map[int]parser.Expr, erro
 
 // coerceArgument is make_fn_arguments for one argument.
 func coerceArgument(c *parsefunc.Catalog, e Expr, from, to uint32) Expr {
-	if from == to || to == parsefunc.AnyOID || parsefunc.IsPolymorphic(to) || c.IsRowType(from) || c.IsRowType(to) || from != parsefunc.UnknownOID && c.IsBinaryCoercible(from, to) {
+	if from == to || to == parsefunc.AnyOID || to == parsefunc.RecordOID || parsefunc.IsPolymorphic(to) {
 		return e
 	}
 	name := c.GoopgTypeName(to)
+	if _, domain := c.IsDomain(to); domain {
+		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: name, SourceType: exprType(e).Name}
+	}
+	if c.IsRowType(from) && !c.IsRowType(to) || from != parsefunc.UnknownOID && c.IsBinaryCoercible(from, to) {
+		return e
+	}
 	if n, ok := e.(*NullConst); ok {
 		return &NullConst{pos: n.pos, Type: catalog.Type{Name: name}}
 	}

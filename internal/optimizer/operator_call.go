@@ -146,6 +146,20 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 	return operatorFuncCall(pos, r, args), true, nil
 }
 
+// overBaseType is an operand of a built-in operator: a domain's operators are
+// those of its base type (oper() through getBaseType).
+func overBaseType(cat catalog.Catalog, e Expr) Expr {
+	name := exprType(e).Name
+	if cat == nil || name == "" || name == "text" || name == "unknown" || name == "record" || catalog.TypeNameToOID(name) != catalog.OIDText {
+		return e
+	}
+	c := parsefunc.NewCatalog(cat)
+	if base, ok := c.IsDomain(argTyper{c}.named(exprType(e))); ok {
+		return &CastExpr{pos: e.Pos(), Operand: e, TargetType: c.GoopgTypeName(base), SourceType: name}
+	}
+	return e
+}
+
 func noteUserOperator(cat catalog.Catalog, pos int, schema string) {
 	for cat != nil {
 		if x, ok := cat.(*catalog.SearchPathCatalog); ok && x.OnUserOperator != nil {

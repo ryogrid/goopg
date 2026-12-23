@@ -179,7 +179,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 				return nil, &ExecError{Code: "42P13", Pos: o.plan.Stmt.Pos(),
 					Message: "not enough arguments for procedure"}
 			}
-			coerced, err := coerceDatumToType(o.args[i], declared, o.plan.Stmt.Pos(), fmt.Sprintf("argument %d", i+1))
+			coerced, err := coerceDatumToType(child, o.args[i], declared, o.plan.Stmt.Pos(), fmt.Sprintf("argument %d", i+1))
 			if err != nil {
 				return nil, err
 			}
@@ -195,7 +195,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 				return nil, &ExecError{Code: "42P13", Pos: o.plan.Stmt.Pos(),
 					Message: "not enough arguments for procedure"}
 			}
-			coerced, err := coerceDatumToType(o.args[i], declared, o.plan.Stmt.Pos(), fmt.Sprintf("argument %d", i+1))
+			coerced, err := coerceDatumToType(child, o.args[i], declared, o.plan.Stmt.Pos(), fmt.Sprintf("argument %d", i+1))
 			if err != nil {
 				return nil, err
 			}
@@ -209,20 +209,8 @@ func (o *callOp) Next() (TupleSlot, error) {
 	}
 
 	for _, d := range block.Declarations {
-		typ := catalogTypeFromColumnType(d.Type)
-		value := NullDatum
-		if d.Default != nil {
-			value, err = evalPLpgSQLExpr(d.Default, frame, child)
-			if err != nil {
-				return nil, err
-			}
-		}
-		value, err = plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), child)
-		if err != nil {
+		if err := frame.declare(d, child); err != nil {
 			return nil, err
-		}
-		if err := frame.add(d.Name, typ, value); err != nil {
-			return nil, &ExecError{Code: "42P13", Pos: d.Pos(), Message: err.Error()}
 		}
 	}
 

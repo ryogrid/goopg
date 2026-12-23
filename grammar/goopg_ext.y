@@ -3636,9 +3636,9 @@ alter_domain_action:
 	| SET DEFAULT a_expr                      { e := $3; $$ = altDomDefault(e) }
 	| DROP DEFAULT                            { $$ = altDomAction("dropdefault") }
 	/* NOT VALID rides the domain constraint too (gram.y AlterDomainStmt's
-	   ConstraintAttributeSpec); legacy parses and drops it. */
-	| ADD_P check_body opt_constr_attrs               { $$ = altDomAddCheck(yylex, "", $<p>2) }
-	| ADD_P CONSTRAINT ColId check_body opt_constr_attrs { $$ = altDomAddCheck(yylex, $3, $<p>4) }
+	   ConstraintAttributeSpec). */
+	| ADD_P check_body opt_constr_attrs               { $$ = altDomAddCheck(yylex, "", $<p>2, $3) }
+	| ADD_P CONSTRAINT ColId check_body opt_constr_attrs { $$ = altDomAddCheck(yylex, $3, $<p>4, $5) }
 	/* The drop behaviour is parsed and DROPPED — AlterDomainStmt has no field
 	   for it, and ddl.go consumes the word the same way. */
 	| DROP CONSTRAINT opt_if_exists_drop ColId opt_drop_behavior { $$ = altDomDropConstraint($3, $4) }

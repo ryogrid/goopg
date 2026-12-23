@@ -467,6 +467,7 @@ type columnTypeChange struct {
 	declared string
 	using    parser.Expr
 	pos      int
+	checks   []catalog.Column // the changed column, for the constraints of a domain
 }
 
 // convert returns the new value of the changed column for one old row.
@@ -491,9 +492,14 @@ func (c *columnTypeChange) convert(ctx *Context, col int, using optimizer.Expr, 
 		return Datum{}, noUsingCoercionError(c.column, c.newType.Name)
 	}
 	if prec, scale, ok := numericColumnTypmod(c.newType); ok && !c.newType.IsArray && isTypmodNumericColumn(catalog.Column{Type: c.newType}) {
-		return applyNumericTypmod(val, prec, scale)
+		if val, err = applyNumericTypmod(val, prec, scale); err != nil {
+			return Datum{}, err
+		}
 	}
-	return val, nil
+	if c.checks == nil {
+		c.checks = []catalog.Column{{Name: c.column, Type: c.newType, DeclaredTypeName: c.declared}}
+	}
+	return val, checkDomainConstraintsForRow(ctx, c.checks, Row{val})
 }
 
 // alterColumnType changes the column of one table: ATExecAlterColumnType and

@@ -209,6 +209,8 @@ type plpgsqlFrame struct {
 	// (and for function arguments) so that field access / assignment works
 	// inside the PL/pgSQL body. M0097-composite.
 	compositeVarFields map[string][]catalog.CompositeField
+	// blockSlots has the slots of the variables of nested blocks.
+	blockSlots map[blockVariable]int
 	// found is the PL/pgSQL special FOUND boolean for this frame. It is set
 	// by SQL-issuing statements (PERFORM, SELECT INTO, embedded DML, …) to
 	// whether the underlying query produced at least one row, and read via a
@@ -301,6 +303,100 @@ func (f *plpgsqlFrame) isRecordVar(name string) bool {
 	return len(f.compositeVarFields[key]) > 0
 }
 
+// declare evaluates a declaration of the outermost block and adds its variable.
+func (f *plpgsqlFrame) declare(d *plpgsql.Declaration, ctx *Context) error {
+	typ, value, err := f.initialValue(d, ctx)
+	if err != nil {
+		return err
+	}
+	if err := f.add(d.Name, typ, value); err != nil {
+		return &ExecError{Code: "42P13", Pos: d.Pos(), Message: err.Error()}
+	}
+	f.setFields(d.Name, typ, ctx)
+	return nil
+}
+
+func (f *plpgsqlFrame) initialValue(d *plpgsql.Declaration, ctx *Context) (catalog.Type, Datum, error) {
+	typ, value := catalogTypeFromColumnType(d.Type), NullDatum
+	if d.Default != nil {
+		var err error
+		if value, err = evalPLpgSQLAssigned(d.Default, typ, f, ctx); err != nil {
+			return typ, value, err
+		}
+	}
+	value, err := plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), ctx)
+	return typ, value, err
+}
+
+// setFields records the fields of a variable of a composite type.
+func (f *plpgsqlFrame) setFields(name string, typ catalog.Type, ctx *Context) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	delete(f.compositeVarFields, key)
+	if ctx != nil && ctx.Catalog != nil && !typ.IsArray {
+		if fields := ctx.Catalog.LookupCompositeTypeFields(typ.Name); len(fields) > 0 {
+			f.compositeVarFields[key] = fields
+		}
+	}
+}
+
+// blockVariable identifies a variable of a nested block.
+type blockVariable struct {
+	block *plpgsql.Block
+	n     int
+}
+
+// enterBlock declares the variables of a nested block, which hide those of the
+// same name outside until leave is called. Each has one slot in the frame,
+// initialized at every entry.
+func (f *plpgsqlFrame) enterBlock(b *plpgsql.Block, ctx *Context) (leave func(), err error) {
+	type hidden struct {
+		name   string
+		slot   int
+		exists bool
+		fields []catalog.CompositeField
+	}
+	var outer []hidden
+	leave = func() {
+		for i := len(outer) - 1; i >= 0; i-- {
+			h := outer[i]
+			delete(f.indexByName, h.name)
+			delete(f.compositeVarFields, h.name)
+			if h.exists {
+				f.indexByName[h.name] = h.slot
+			}
+			if h.fields != nil {
+				f.compositeVarFields[h.name] = h.fields
+			}
+		}
+	}
+	for i, d := range b.Declarations {
+		typ, value, err := f.initialValue(d, ctx)
+		if err != nil {
+			leave()
+			return nil, err
+		}
+		key := strings.ToLower(strings.TrimSpace(d.Name))
+		h := hidden{name: key, fields: f.compositeVarFields[key]}
+		h.slot, h.exists = f.indexByName[key]
+		outer = append(outer, h)
+		delete(f.indexByName, key)
+		if slot, ok := f.blockSlots[blockVariable{b, i}]; ok {
+			f.indexByName[key], f.types[slot], f.values[slot] = slot, typ, value
+		} else {
+			if err := f.add(key, typ, value); err != nil {
+				leave()
+				return nil, err
+			}
+			if f.blockSlots == nil {
+				f.blockSlots = map[blockVariable]int{}
+			}
+			f.blockSlots[blockVariable{b, i}] = f.indexByName[key]
+		}
+		f.setFields(key, typ, ctx)
+	}
+	return leave, nil
+}
+
 // bindRecordRowComposite binds a query result row to a record/composite PL/pgSQL
 // variable. It (1) registers the per-column `_<var>_<col>` sub-fields used for
 // field access (r.a), (2) binds the variable itself to a single `(c0,c1,…)`
@@ -349,15 +445,75 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 			// M0134-0146.
 			if strings.EqualFold(sc.Type.Name, "regclass") && d.Kind == KindInt && ctx != nil && ctx.Catalog != nil {
 				connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-				parts[i] = regclassOIDToName(ctx, connDBOid, uint32(d.Int))
+				parts[i] = recordOutField(regclassOIDToName(ctx, connDBOid, uint32(d.Int)))
 			} else {
-				parts[i] = d.Format()
+				parts[i] = recordFieldText(d)
 			}
 		}
 		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: sc.Type.Name}
 	}
 	frame.values[idx] = NewStringDatum("(" + strings.Join(parts, ",") + ")")
 	frame.compositeVarFields[name] = cf
+}
+
+// coerceOutColumns converts the row of a function with several output
+// parameters to their types, as far as domains are concerned.
+func coerceOutColumns(ctx *Context, r *catalog.Routine, row Row) (Row, error) {
+	if routineOutParamCount(r) < 2 {
+		return row, nil
+	}
+	n := 0
+	for i, t := range r.ArgTypes {
+		if i >= len(r.ArgModes) || !strings.ContainsAny(r.ArgModes[i], "obt") || r.ArgModes[i] == "" {
+			continue
+		}
+		if n < len(row) {
+			v, done, err := coerceDomains(ctx, row[n], t, false, 0)
+			if err != nil {
+				return nil, err
+			}
+			if done {
+				row = slices.Clone(row)
+				row[n] = v
+			}
+		}
+		n++
+	}
+	return row, nil
+}
+
+// valuesToRestore is a copy of the variables' values, nil if no type of the
+// named ones uses a domain.
+func (f *plpgsqlFrame) valuesToRestore(ctx *Context, names []string) []Datum {
+	for _, name := range names {
+		if idx, ok := f.lookup(name); ok {
+			if uses, err := usesDomain(ctx, f.types[idx]); uses || err != nil {
+				return slices.Clone(f.values)
+			}
+		}
+	}
+	return nil
+}
+
+// checkVariables applies the domains in the types of variables that a query has
+// just filled; old holds their previous values, which an error restores.
+func (f *plpgsqlFrame) checkVariables(ctx *Context, names []string, old []Datum) error {
+	if old == nil {
+		return nil
+	}
+	for _, name := range names {
+		idx, ok := f.lookup(name)
+		if !ok {
+			continue
+		}
+		v, _, err := coerceDomains(ctx, f.values[idx], f.types[idx], false, 0)
+		if err != nil {
+			copy(f.values, old)
+			return err
+		}
+		f.values[idx] = v
+	}
+	return nil
 }
 
 // bindSelectIntoRow binds a SELECT … INTO result row to its PL/pgSQL target
@@ -880,7 +1036,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceDatumToType(ctx, arg, declared, pos, fmt.Sprintf("argument %d", i+1))
 		if err != nil {
 			return Datum{}, err
 		}
@@ -976,18 +1132,23 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 		}
 		// Last statement: collect return value.
 		defer op.Close()
-		out := NullDatum
+		out, gotRow := NullDatum, false
 		if slot, nextErr := op.Next(); nextErr != EOF {
 			if nextErr != nil {
 				return Datum{}, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
 			}
-			row := slotRow(slot)
+			gotRow = true
+			row, cerr := coerceOutColumns(ctx, r, slotRow(slot))
+			if cerr != nil {
+				return Datum{}, wrapSQLFunctionContext(cerr, r.Name, stmtNum)
+			}
 			if len(row) > 0 {
 				out = row[0]
 			}
-			// Several output parameters make the result a record of the final
-			// row's columns (M0146-0165).
-			if routineOutParamCount(r) > 1 {
+			// Several output parameters or the columns of a composite result
+			// type make the result a record of the final row's columns
+			// (M0146-0165).
+			if routineOutParamCount(r) > 1 || len(row) > 1 && !strings.EqualFold(r.ReturnType.Name, "record") {
 				out = NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row)))
 			}
 			if _, nextErr2 := op.Next(); nextErr2 != EOF {
@@ -1002,7 +1163,10 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 				ctx.AddNotice(n)
 			}
 		}
-		coerced, err := coerceDatumToType(out, normalizeCatalogType(r.ReturnType), pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
+		if !gotRow {
+			return NullDatum, nil // the query's coercions had no row to act on
+		}
+		coerced, err := coerceDatumToType(ctx, out, normalizeCatalogType(r.ReturnType), pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 		if err != nil {
 			return Datum{}, wrapSQLFunctionContext(err, r.Name, stmtNum)
 		}
@@ -1057,7 +1221,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 		if i < len(r.ArgTypes) {
 			declared = normalizeCatalogType(r.ArgTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceDatumToType(ctx, arg, declared, pos, fmt.Sprintf("argument %d", i+1))
 		if err != nil {
 			return nil, err
 		}
@@ -1161,7 +1325,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceDatumToType(ctx, arg, declared, pos, fmt.Sprintf("argument %d", i+1))
 		if err != nil {
 			return nil, err
 		}
@@ -1224,12 +1388,18 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 			if nextErr != nil {
 				return nil, wrapSQLFunctionContext(nextErr, r.Name, stmtNum)
 			}
-			row := slotRow(slot)
+			row, cerr := coerceOutColumns(ctx, r, slotRow(slot))
+			if cerr != nil {
+				return nil, wrapSQLFunctionContext(cerr, r.Name, stmtNum)
+			}
 			if len(row) == 0 {
 				out = append(out, NullDatum)
 				continue
 			}
 			if compositeCols != nil && len(row) > 1 {
+				if err := checkDomainConstraintsForRow(ctx, compositeCols, row); err != nil {
+					return nil, wrapSQLFunctionContext(err, r.Name, stmtNum)
+				}
 				out = append(out, NewStringDatum(rowToCompositeText(ctx, compositeCols, row)))
 				continue
 			}
@@ -1239,7 +1409,7 @@ func evalSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, pos in
 				out = append(out, NewStringDatum(recordText(regFieldsAsNames(ctx, schemaTypeNames(op.Schema()), row))))
 				continue
 			}
-			coerced, err := coerceDatumToType(row[0], retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
+			coerced, err := coerceDatumToType(ctx, row[0], retType, pos, fmt.Sprintf("return value of function %s", r.QualifiedName()))
 			if err != nil {
 				return nil, err
 			}
@@ -1380,7 +1550,7 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceDatumToType(ctx, arg, declared, pos, fmt.Sprintf("argument %d", i+1))
 		if err != nil {
 			return nil, err
 		}
@@ -1395,20 +1565,8 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	// passed by caller). M0097-0028.
 	declarePLpgSQLOutParams(r, frame)
 	for _, d := range block.Declarations {
-		typ := catalogTypeFromColumnType(d.Type)
-		value := NullDatum
-		if d.Default != nil {
-			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
-			if err != nil {
-				return nil, err
-			}
-		}
-		value, err = plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), ctx)
-		if err != nil {
+		if err := frame.declare(d, child); err != nil {
 			return nil, err
-		}
-		if err := frame.add(d.Name, typ, value); err != nil {
-			return nil, &ExecError{Code: "42P13", Pos: d.Pos(), Message: err.Error()}
 		}
 	}
 	_, _, err = executePLpgSQLStmtList(block.Statements, r, frame, child)
@@ -1516,7 +1674,7 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		if i < len(inTypes) {
 			declared = normalizeCatalogType(inTypes[i])
 		}
-		coerced, err := coerceDatumToType(arg, declared, pos, fmt.Sprintf("argument %d", i+1))
+		coerced, err := coerceDatumToType(ctx, arg, declared, pos, fmt.Sprintf("argument %d", i+1))
 		if err != nil {
 			return Datum{}, err
 		}
@@ -1539,26 +1697,8 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 		declarePLpgSQLOutParams(r, frame)
 	}
 	for _, d := range block.Declarations {
-		typ := catalogTypeFromColumnType(d.Type)
-		value := NullDatum
-		if d.Default != nil {
-			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
-			if err != nil {
-				return Datum{}, err
-			}
-		}
-		value, err = plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), ctx)
-		if err != nil {
+		if err := frame.declare(d, child); err != nil {
 			return Datum{}, err
-		}
-		if err := frame.add(d.Name, typ, value); err != nil {
-			return Datum{}, &ExecError{Code: "42P13", Pos: d.Pos(), Message: err.Error()}
-		}
-		// If this declaration is a composite type, record its field schema.
-		if child != nil && child.Catalog != nil {
-			if fields := child.Catalog.LookupCompositeTypeFields(typ.Name); len(fields) > 0 {
-				frame.compositeVarFields[strings.ToLower(d.Name)] = fields
-			}
 		}
 	}
 	res, flow, err := executePLpgSQLStmtList(block.Statements, r, frame, child)
@@ -1652,8 +1792,8 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			varName, fieldSpec := parts[0], parts[1]
 			idx, ok := frame.lookup(varName)
 			if !ok {
-				// Unknown variable — silently skip (best-effort).
-				return Datum{}, flowNone, nil
+				return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(),
+					Message: fmt.Sprintf("\"%s.%s\" is not a known variable", varName, fieldSpec)}
 			}
 			v, err := evalPLpgSQLExpr(s.Value, frame, ctx)
 			if err != nil {
@@ -1668,11 +1808,22 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				}
 			}
 			if fieldIdx < 0 {
-				// Field not found in known composite type — silently skip.
-				return Datum{}, flowNone, nil
+				return Datum{}, flowNone, &ExecError{Code: "42703", Message: fmt.Sprintf("record %q has no field %q", varName, fieldSpec)}
 			}
-			current := frame.values[idx]
-			frame.values[idx] = updateCompositeField(current, fieldIdx, len(fields), v)
+			if typ := declaredFieldType(fields[fieldIdx]); typ.Name != "" && typ.Name != "unknown" {
+				if v, err = plpgsqlAssignCoerce(v, typ, 0, "field "+fieldSpec, ctx); err != nil {
+					return Datum{}, flowNone, err
+				}
+			}
+			whole, err := updateCompositeField(frame.values[idx], fieldIdx, len(fields), v)
+			if err != nil {
+				return Datum{}, flowNone, err
+			}
+			frame.values[idx] = whole
+			// The field's own binding of a variable filled from a query.
+			if sub, ok := frame.lookup("_" + varName + "_" + fieldSpec); ok {
+				frame.values[sub] = v
+			}
 			return Datum{}, flowNone, nil
 		}
 		idx, ok := frame.lookup(s.Target)
@@ -1757,7 +1908,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if newVal.IsNull() {
 			elems[sub-1] = "NULL"
 		}
-		frame.values[idx] = NewStringDatum("{" + strings.Join(elems, ",") + "}")
+		arrD, _, err = coerceDomains(ctx, NewStringDatum("{"+strings.Join(elems, ",")+"}"), frame.types[idx], false, 0)
+		if err != nil {
+			return Datum{}, flowNone, err
+		}
+		frame.values[idx] = arrD
 		return Datum{}, flowNone, nil
 
 	case *plpgsql.IfStmt:
@@ -2061,6 +2216,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
+		if v, _, err = coerceDomains(ctx, v, r.ReturnType, false, 0); err != nil {
+			return Datum{}, flowNone, err
+		}
 		frame.returnNextRows = append(frame.returnNextRows, v)
 		return Datum{}, flowNone, nil
 
@@ -2109,9 +2267,18 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			if slot == nil {
 				continue
 			}
-			row := slot.Row()
+			row, rerr := coerceOutColumns(ctx, r, slot.Row())
+			if rerr != nil {
+				op.Close()
+				return Datum{}, flowNone, rerr
+			}
 			if len(row) == 1 {
-				frame.returnNextRows = append(frame.returnNextRows, row[0])
+				v, _, rerr := coerceDomains(ctx, row[0], r.ReturnType, false, 0)
+				if rerr != nil {
+					op.Close()
+					return Datum{}, flowNone, rerr
+				}
+				frame.returnNextRows = append(frame.returnNextRows, v)
 			} else if len(row) > 1 {
 				// Pack multi-column row as PostgreSQL composite text (v1,v2,...).
 				// Use datumForCompositeText for correct integer/bool/etc. formatting.
@@ -2127,7 +2294,12 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					}
 				}
 				buf.WriteByte(')')
-				frame.returnNextRows = append(frame.returnNextRows, NewStringDatum(buf.String()))
+				v, _, rerr := coerceDomains(ctx, NewStringDatum(buf.String()), r.ReturnType, false, 0)
+				if rerr != nil {
+					op.Close()
+					return Datum{}, flowNone, rerr
+				}
+				frame.returnNextRows = append(frame.returnNextRows, v)
 			}
 		}
 		op.Close()
@@ -2267,6 +2439,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			}
 		}
 		if s.IntoVar != "" {
+			old := frame.valuesToRestore(ctx, []string{s.IntoVar})
 			// A record target takes the whole row with its fields
 			// (`EXECUTE '… returning *' INTO x` then `x.f1`), as SELECT …
 			// INTO does; it used to receive only the first column
@@ -2275,6 +2448,9 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 				bindRecordRowComposite(s.IntoVar, intoRow, intoSchema, frame, ctx)
 			} else if idx, ok := frame.lookup(s.IntoVar); ok {
 				frame.values[idx] = intoVal
+			}
+			if err := frame.checkVariables(ctx, []string{s.IntoVar}, old); err != nil {
+				return Datum{}, flowNone, err
 			}
 		}
 		return Datum{}, flowNone, nil
@@ -2361,7 +2537,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 			return Datum{}, flowNone, &ExecError{Code: "P0003", Message: "query returned more than one row",
 				Hint: "Make sure the query returns a single row, or use LIMIT 1."}
 		}
+		old := frame.valuesToRestore(ctx, s.Targets)
 		bindSelectIntoRow(s.Targets, firstRow, schema, frame, ctx)
+		if err := frame.checkVariables(ctx, s.Targets, old); err != nil {
+			return Datum{}, flowNone, err
+		}
 		// exec_stmt_execsql sets FOUND and eval_processed for an INTO
 		// statement too (M0146-0081).
 		frame.found = rowCount > 0
@@ -2532,25 +2712,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 	case *plpgsql.Block:
 		// Nested BEGIN...END sub-block. Execute declarations + statements.
 		// Declarations introduce new variables into the frame. M0097-0003.
-		for _, d := range s.Declarations {
-			typ := normalizeCatalogType(catalogTypeFromColumnType(d.Type))
-			val := NullDatum
-			if d.Default != nil {
-				// The same evaluation and assignment coercion as an
-				// outer DECLARE (M0146-0080). The lowered-only path
-				// ignored sublink defaults and every evaluation error.
-				v, err := evalPLpgSQLAssigned(d.Default, typ, frame, ctx)
-				if err != nil {
-					return Datum{}, flowNone, err
-				}
-				val = v
-			}
-			val, err := plpgsqlAssignCoerce(val, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), ctx)
-			if err != nil {
-				return Datum{}, flowNone, err
-			}
-			_ = frame.add(strings.ToLower(d.Name), typ, val)
+		leave, err := frame.enterBlock(s, ctx)
+		if err != nil {
+			return Datum{}, flowNone, err
 		}
+		defer leave()
 		return executePLpgSQLStmtList(s.Statements, r, frame, ctx)
 
 	case *plpgsql.GetDiagStmt:
@@ -3052,12 +3218,14 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if val.IsNull() {
 								return &optimizer.NullConst{}, nil
 							}
-							fieldVal := extractCompositeField(val.StringValue(), i)
-							if fieldVal == "" {
+							fieldVal, ok := extractCompositeField(val.StringValue(), i)
+							if !ok {
 								return &optimizer.NullConst{}, nil
 							}
-							if n, err2 := strconv.ParseInt(fieldVal, 10, 64); err2 == nil {
-								return &optimizer.IntegerConst{Value: n}, nil
+							if t := declaredFieldType(f).Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {
+								if n, err2 := strconv.ParseInt(fieldVal, 10, 64); err2 == nil {
+									return &optimizer.IntegerConst{Value: n}, nil
+								}
 							}
 							return &optimizer.StringConst{Value: fieldVal}, nil
 						}
@@ -3303,6 +3471,9 @@ func normalizeCatalogType(t catalog.Type) catalog.Type {
 // values still use coerceDatumToType, whose mismatch error decides overload
 // resolution.
 func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx *Context) (Datum, error) {
+	if out, done, err := coerceDomains(ctx, v, typ, false, 0); done || err != nil {
+		return out, err
+	}
 	// A string assigned to a modelled scalar type goes through that type's
 	// input function, as PG's unknown-literal and CoerceViaIO paths do.
 	// coerceDatumToType instead passes the string through for bool and
@@ -3330,7 +3501,7 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 			return evalCast(v, typ.Name, 0, ctx)
 		}
 	}
-	out, err := coerceDatumToType(v, typ, pos, subject)
+	out, err := coerceDatumToType(ctx, v, typ, pos, subject)
 	if err == nil {
 		return out, nil
 	}
@@ -3351,7 +3522,10 @@ func plpgsqlAssignCoerce(v Datum, typ catalog.Type, pos int, subject string, ctx
 	return evalCast(asText, target, 0, ctx)
 }
 
-func coerceDatumToType(v Datum, typ catalog.Type, pos int, subject string) (Datum, error) {
+func coerceDatumToType(ctx *Context, v Datum, typ catalog.Type, pos int, subject string) (Datum, error) {
+	if out, done, err := coerceDomains(ctx, v, typ, false, 0); done || err != nil {
+		return out, err
+	}
 	if v.IsNull() {
 		return NullDatum, nil
 	}
@@ -3663,16 +3837,9 @@ func executePLpgSQLTriggerBody(r *catalog.Routine, trig *plpgsqlTrigCtx, ctx *Co
 	injectTriggerVars(ctx, frame, trig)
 	// Process DECLARE section.
 	for _, d := range block.Declarations {
-		typ := catalogTypeFromColumnType(d.Type)
-		value := NullDatum
-		if d.Default != nil {
-			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, child)
-			if err != nil {
-				return nil, false, err
-			}
+		if err := frame.declare(d, child); err != nil {
+			return nil, false, err
 		}
-		value, _ = plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), child)
-		_ = frame.add(d.Name, typ, value)
 	}
 	_, flow, err := executePLpgSQLStmtList(block.Statements, r, frame, child)
 	// Propagate notices accumulated in the trigger child context back to
@@ -3934,6 +4101,8 @@ func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
 		return lit
 	}
 	switch {
+	case builtin == "char" && len(t.Args) > 0:
+		name = "bpchar"
 	case !isArray && (builtin == "char" || builtin == "bit"):
 		return lit // bare, these names mean length 1
 	case builtin != "":
@@ -3941,7 +4110,13 @@ func typedSQLLiteral(d Datum, t catalog.Type, cat catalog.Catalog) string {
 	case cat == nil || parsefunc.IsBuiltinType(name) || parsefunc.NewCatalog(cat).TypeOID(catalog.Type{Name: name}) == 0:
 		return lit // record, or not known
 	default:
-		name = pgQuoteIdent(name)
+		// Always quoted: the grammar takes few keywords as a type name.
+		quote := func(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `"` }
+		if schema, rel, ok := strings.Cut(name, "."); ok {
+			name = quote(schema) + "." + quote(rel)
+		} else {
+			name = quote(name)
+		}
 	}
 	if isArray {
 		name += "[]"
@@ -4572,44 +4747,35 @@ func rowToCompositeText(ctx *Context, cols []catalog.Column, row Row) string {
 // composite literal like "(1,2,3)". Returns "" for NULL / missing fields.
 // This implementation handles simple (non-quoted) scalar fields that arise
 // from bigint / integer composite types (avg_state etc.).
-func extractCompositeField(s string, idx int) string {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "(") || !strings.HasSuffix(s, ")") {
-		return ""
+func extractCompositeField(s string, idx int) (string, bool) {
+	vals, nulls, err := parseRecordText(strings.TrimSpace(s))
+	if err != nil || idx >= len(vals) || nulls[idx] {
+		return "", false
 	}
-	inner := s[1 : len(s)-1]
-	parts := strings.Split(inner, ",")
-	if idx >= len(parts) {
-		return ""
-	}
-	return strings.TrimSpace(parts[idx])
+	return vals[idx], true
 }
 
 // updateCompositeField returns a new composite literal Datum where the field
 // at fieldIdx (0-based) has been replaced by newVal.  If current is NULL the
 // other fields are initialised to empty (NULL).
-func updateCompositeField(current Datum, fieldIdx, nFields int, newVal Datum) Datum {
-	var parts []string
-	if current.IsNull() {
-		parts = make([]string, nFields)
-	} else {
-		s := strings.TrimSpace(current.StringValue())
-		if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-			inner := s[1 : len(s)-1]
-			parts = strings.Split(inner, ",")
-		} else {
-			parts = make([]string, nFields)
+func updateCompositeField(current Datum, fieldIdx, nFields int, newVal Datum) (Datum, error) {
+	parts := make([]string, nFields)
+	if !current.IsNull() {
+		vals, nulls, err := parseRecordText(current.StringValue())
+		if err != nil {
+			return Datum{}, err
+		}
+		for i := range min(nFields, len(vals)) {
+			if !nulls[i] {
+				parts[i] = recordOutField(vals[i])
+			}
 		}
 	}
-	for len(parts) < nFields {
-		parts = append(parts, "")
+	parts[fieldIdx] = ""
+	if !newVal.IsNull() {
+		parts[fieldIdx] = recordFieldText(newVal)
 	}
-	if newVal.IsNull() {
-		parts[fieldIdx] = ""
-	} else {
-		parts[fieldIdx] = newVal.Format()
-	}
-	return NewStringDatum("(" + strings.Join(parts, ",") + ")")
+	return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
 }
 
 // skipSQLSpace returns the index of the first non-whitespace byte of s at or

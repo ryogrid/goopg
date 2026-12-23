@@ -1,0 +1,282 @@
+-- Every way a value can take on a domain type, against NOT NULL and CHECK.
+\set SHOW_CONTEXT never
+create domain pos as int check (value > 0);
+CREATE DOMAIN
+create domain nn as text not null;
+CREATE DOMAIN
+create domain pos2 as pos check (value < 10);
+CREATE DOMAIN
+create domain vc as varchar(3);
+CREATE DOMAIN
+create domain posa as int[] check (value[1] > 0);
+CREATE DOMAIN
+create type comp as (p pos, t text);
+CREATE TYPE
+create domain dcomp as comp check ((value).t <> 'bad');
+CREATE DOMAIN
+-- casts
+select 1::pos, null::pos, '1'::pos, 5::pos2, 'abcd'::vc, 'abc '::vc, '{1,2}'::posa;
+ pos | pos | pos | pos2 | vc  | vc  | posa  
+-----+-----+-----+------+-----+-----+-------
+   1 |     |   1 |    5 | abc | abc | {1,2}
+(1 row)
+
+select 0::pos;
+ERROR:  value for domain pos violates check constraint "pos_check"
+select '0'::pos;
+ERROR:  value for domain pos violates check constraint "pos_check"
+select 0::pos2;
+ERROR:  value for domain pos2 violates check constraint "pos_check"
+select 10::pos2;
+ERROR:  value for domain pos2 violates check constraint "pos2_check"
+select null::nn;
+ERROR:  domain nn does not allow null values
+select '{0}'::posa;
+ERROR:  value for domain posa violates check constraint "posa_check"
+select '{1,-1}'::pos[];
+ERROR:  value for domain pos violates check constraint "pos_check"
+LINE 1: select '{1,-1}'::pos[];
+               ^
+select array[1, -1]::pos[];
+ERROR:  value for domain pos violates check constraint "pos_check"
+select '{NULL}'::nn[];
+ERROR:  domain nn does not allow null values
+LINE 1: select '{NULL}'::nn[];
+               ^
+select '(1,a)'::comp, row(1, 'a')::comp;
+ comp  |  row  
+-------+-------
+ (1,a) | (1,a)
+(1 row)
+
+select '(-1,a)'::comp;
+ERROR:  value for domain pos violates check constraint "pos_check"
+LINE 1: select '(-1,a)'::comp;
+               ^
+select row(-1, 'a')::comp;
+ERROR:  value for domain pos violates check constraint "pos_check"
+select '(1,bad)'::dcomp;
+ERROR:  value for domain dcomp violates check constraint "dcomp_check"
+-- the operators of the base type
+select 1::pos + 1, -(3::pos), 1::pos = '-1', 'ab'::vc || 'cd', '{1,2}'::posa || 3;
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+        2 |       -3 | f        | abcd     | {1,2,3}
+(1 row)
+
+select x + 1 from (select 5::pos as x) s;
+ ?column? 
+----------
+        6
+(1 row)
+
+-- arguments, defaults and results of SQL functions
+create function f(pos) returns int language sql as 'select $1';
+CREATE FUNCTION
+create function fn(nn) returns int language sql as 'select length($1)';
+CREATE FUNCTION
+create function fa(pos[]) returns int language sql as 'select 1';
+CREATE FUNCTION
+create function fd(a int, b pos default 7) returns int language sql as 'select $1 + $2';
+CREATE FUNCTION
+create function g(int) returns pos language sql as 'select $1';
+CREATE FUNCTION
+create function gn(text) returns nn language sql as 'select $1';
+CREATE FUNCTION
+create function gn2() returns nn language sql as 'select ''a'' where false';
+CREATE FUNCTION
+create function gs(int) returns setof pos language sql as 'select $1 union all select 1';
+CREATE FUNCTION
+select f(3), fd(1), fd(1, 2), g(3), gn('a');
+ f | fd | fd | g | gn 
+---+----+----+---+----
+ 3 |  8 |  3 | 3 | a
+(1 row)
+
+select f(-1);
+ERROR:  value for domain pos violates check constraint "pos_check"
+select f(null);
+ f 
+---
+  
+(1 row)
+
+select fn(null);
+ERROR:  domain nn does not allow null values
+select fa('{1,-1}');
+ERROR:  value for domain pos violates check constraint "pos_check"
+LINE 1: select fa('{1,-1}');
+                  ^
+select fd(1, -2);
+ERROR:  value for domain pos violates check constraint "pos_check"
+select g(-1);
+ERROR:  value for domain pos violates check constraint "pos_check"
+select gn(null);
+ERROR:  domain nn does not allow null values
+select gn2() is null;
+ ?column? 
+----------
+ t
+(1 row)
+
+select * from gs(3);
+ gs 
+----
+  3
+  1
+(2 rows)
+
+select * from gs(-3);
+ERROR:  value for domain pos violates check constraint "pos_check"
+-- PL/pgSQL
+do $$ declare v pos := -1; begin end $$;
+ERROR:  value for domain pos violates check constraint "pos_check"
+do $$ declare v nn := 'a'; begin v := null; end $$;
+ERROR:  domain nn does not allow null values
+do $$ declare v pos := 1; begin v := 5; raise notice '%', v; v := v - 5; end $$;
+NOTICE:  5
+ERROR:  value for domain pos violates check constraint "pos_check"
+do $$ declare v pos := 1; begin begin v := -1; exception when check_violation then raise notice 'kept %', v; end; end $$;
+NOTICE:  kept 1
+DO
+do $$ declare v pos := 1; begin select 3 into v; raise notice '%', v; select -3 into v; end $$;
+NOTICE:  3
+ERROR:  value for domain pos violates check constraint "pos_check"
+do $$ declare v pos := 1; begin execute 'select -3' into v; end $$;
+ERROR:  value for domain pos violates check constraint "pos_check"
+do $$ declare v pos[] := '{1,2}'; begin v[2] := 3; raise notice '%', v; v[1] := -1; end $$;
+NOTICE:  {1,3}
+ERROR:  value for domain pos violates check constraint "pos_check"
+do $$ declare c comp; begin c := row(1, 'a,b'); c.p := 5; raise notice '% %', c, c.t; c.p := -1; end $$;
+NOTICE:  (5,"a,b") a,b
+ERROR:  value for domain pos violates check constraint "pos_check"
+do $$ declare c comp; begin c.p := 5; raise notice '%', c; end $$;
+NOTICE:  (5,)
+DO
+do $$ declare v pos := 1; begin declare v text := 'inner'; begin raise notice '%', v; end; raise notice '%', v; end $$;
+NOTICE:  inner
+NOTICE:  1
+DO
+do $$ begin for i in 1..2 loop declare n int := 0; begin n := n + i; raise notice '%', n; end; end loop; end $$;
+NOTICE:  1
+NOTICE:  2
+DO
+create function p(x pos) returns pos language plpgsql as $$ begin return x - 5; end $$;
+CREATE FUNCTION
+create function pn(x int) returns setof pos language plpgsql as $$ begin return next x; return next 1; end $$;
+CREATE FUNCTION
+create function pq(x int) returns setof pos language plpgsql as $$ begin return query select x::pos; end $$;
+CREATE FUNCTION
+select p(7);
+ p 
+---
+ 2
+(1 row)
+
+select p(3);
+ERROR:  value for domain pos violates check constraint "pos_check"
+select p(-3);
+ERROR:  value for domain pos violates check constraint "pos_check"
+select * from pn(2);
+ pn 
+----
+  2
+  1
+(2 rows)
+
+select * from pn(-2);
+ERROR:  value for domain pos violates check constraint "pos_check"
+select * from pq(2);
+ pq 
+----
+  2
+(1 row)
+
+select * from pq(-2);
+ERROR:  value for domain pos violates check constraint "pos_check"
+-- columns
+create table t (id int, a pos, b nn default 'x', c pos[], d comp, e pos2 default 3);
+CREATE TABLE
+insert into t values (1, 1, 'a', '{1}', '(1,a)', 1);
+INSERT 0 1
+insert into t (id) values (2);
+INSERT 0 1
+insert into t (id, a) values (3, -1);
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into t (id, b) values (3, null);
+ERROR:  domain nn does not allow null values
+insert into t (id, c) values (3, array[1, -1]);
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into t (id, c) values (3, array[-1]);
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into t (id, d) values (3, row(-1, 'a'));
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into t (id, e) select 3, 10;
+ERROR:  value for domain pos2 violates check constraint "pos2_check"
+update t set a = -1 where id = 1;
+ERROR:  value for domain pos violates check constraint "pos_check"
+update t set b = null;
+ERROR:  domain nn does not allow null values
+update t set c[2] = -1 where id = 1;
+ERROR:  value for domain pos violates check constraint "pos_check"
+update t set c[2] = 4 where id = 1;
+UPDATE 1
+copy t (id, a) from stdin;
+ERROR:  value for domain pos violates check constraint "pos_check"
+prepare ins(int, pos) as insert into t (id, a) values ($1, $2);
+PREPARE
+execute ins(5, 5);
+INSERT 0 1
+execute ins(5, -5);
+ERROR:  value for domain pos violates check constraint "pos_check"
+select * from t order by id;
+ id | a | b |   c   |   d   | e 
+----+---+---+-------+-------+---
+  1 | 1 | a | {1,4} | (1,a) | 1
+  2 |   | x |       |       | 3
+  5 | 5 | x |       |       | 3
+(3 rows)
+
+-- ALTER TABLE and ALTER DOMAIN look at the rows that exist
+create table u (a text);
+CREATE TABLE
+insert into u values ('1'), ('-1');
+INSERT 0 2
+alter table u alter a type pos using a::int;
+ERROR:  value for domain pos violates check constraint "pos_check"
+delete from u where a = '-1';
+DELETE 1
+alter table u alter a type pos using a::int;
+ALTER TABLE
+insert into u values (-1);
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into u values (null);
+INSERT 0 1
+alter domain pos set not null;
+ERROR:  cannot alter type "pos" because column "t.c" uses it
+alter domain pos add constraint big check (value > 100);
+ERROR:  cannot alter type "pos" because column "t.c" uses it
+drop table t;
+DROP TABLE
+alter domain pos set not null;
+ERROR:  column "a" of table "u" contains null values
+alter domain pos add constraint big check (value > 100);
+ERROR:  column "a" of table "u" contains values that violate the new constraint
+delete from u where a is null;
+DELETE 1
+alter domain pos set not null;
+ALTER DOMAIN
+insert into u values (null);
+ERROR:  domain pos does not allow null values
+alter domain pos add constraint big check (value > 100) not valid;
+ALTER DOMAIN
+insert into u values (50);
+ERROR:  value for domain pos violates check constraint "big"
+alter domain pos validate constraint big;
+ERROR:  column "a" of table "u" contains values that violate the new constraint
+alter domain pos validate constraint none;
+ERROR:  constraint "none" of domain "pos" does not exist
+create table v (a pos[]);
+CREATE TABLE
+alter domain pos add check (value > -7);
+ERROR:  cannot alter type "pos" because column "v.a" uses it

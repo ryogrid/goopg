@@ -24418,13 +24418,13 @@ yydefault:
 		yyDollar = yyS[yypt-3 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9375
 		{
-			yyVAL.node = altDomAddCheck(yylex, "", yyDollar[2].p)
+			yyVAL.node = altDomAddCheck(yylex, "", yyDollar[2].p, yyDollar[3].node)
 		}
 	case 2864:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9376
 		{
-			yyVAL.node = altDomAddCheck(yylex, yyDollar[3].str, yyDollar[4].p)
+			yyVAL.node = altDomAddCheck(yylex, yyDollar[3].str, yyDollar[4].p, yyDollar[5].node)
 		}
 	case 2865:
 		yyDollar = yyS[yypt-5 : yypt+1]

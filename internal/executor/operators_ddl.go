@@ -248,6 +248,7 @@ func (o *ddlOp) Next() (TupleSlot, error) {
 	if !commitsMidway(o.plan.Stmt) {
 		defer recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))()
 	}
+	defer forgetDomains(o.ctx)
 	return o.execute()
 }
 
@@ -3242,23 +3243,8 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
 	frame := newPLpgSQLFrame()
 	for _, d := range block.Declarations {
-		typ := catalogTypeFromColumnType(d.Type)
-		value := NullDatum
-		if d.Default != nil {
-			value, err = evalPLpgSQLAssigned(d.Default, typ, frame, o.ctx)
-			if err != nil {
-				return err
-			}
-		}
-		// The DECLARE default's assignment coercion, as in routine bodies
-		// (plpgsqlAssignCoerce, M0146-0080): `b bool := 'true'` stores a
-		// bool, `v text := 7` stores '7'.
-		value, err = plpgsqlAssignCoerce(value, typ, d.Pos(), fmt.Sprintf("variable %q", d.Name), o.ctx)
-		if err != nil {
+		if err := frame.declare(d, o.ctx); err != nil {
 			return err
-		}
-		if addErr := frame.add(d.Name, typ, value); addErr != nil {
-			return &ExecError{Code: "42P13", Pos: s.Pos(), Message: addErr.Error()}
 		}
 	}
 	// Advance the command counter so the DO body sees the caller's writes,
@@ -29048,17 +29034,10 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 				return err
 			}
 		}
-		// PG's validateDomainCheckConstraint (typecmds.c:3196) calls
-		// get_rels_with_domain (typecmds.c:3215) to find every table
-		// column whose type transitively contains the domain, directly,
-		// via a composite field, a domain-of-domain, or a range subtype,
-		// and rejects before running the new CHECK against a single row.
-		// find_composite_type_dependencies (tablecmds.c:6936) raises this
-		// exact error/SQLSTATE (tablecmds.c:7039-7044,
-		// ERRCODE_FEATURE_NOT_SUPPORTED = 0A000) for a stored relation
-		// column. M0134-0067 Bucket 3.
-		if tableName, columnName, found := cat.FindColumnUsingDomainTransitively(name, dbOid); found {
-			return &ExecError{Code: "0A000", Pos: s.Pos(), Message: fmt.Sprintf("cannot alter type %q because column \"%s.%s\" uses it", s.Name, tableName, columnName)}
+		if !s.NotValid {
+			if err := o.validateDomainCheck(cat, name, expr, dbOid); err != nil {
+				return err
+			}
 		}
 		if err := cat.AddDomainConstraint(name, s.ConstraintName, expr, s.CheckInValues, dbOid); err != nil {
 			code := "42704" // ERRCODE_UNDEFINED_OBJECT — missing domain, matches real PG's typenameTypeId
@@ -29083,6 +29062,8 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			}
 		}
 		return nil
+	case "validateconstraint":
+		return o.validateDomainConstraint(cat, name, s, dbOid)
 	case "dropconstraint":
 		// Capture the constraint's OID before the registry drop (B2.1b).
 		var dropConOID uint32
@@ -29124,10 +29105,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
 		return nil
 	case "setnotnull":
-		// SET NOT NULL — unlike real PG's AlterDomainNotNull, this does not
-		// scan existing table columns of this domain type for already-present
-		// NULL values (validateDomainNotNullConstraint's cross-table walk);
-		// see SetDomainNotNull's doc comment. M0122-0005 domain follow-up.
+		if d, ok := cat.LookupDomain(name, dbOid); ok && !d.NotNull {
+			if err := o.validateDomainNotNull(cat, name, dbOid); err != nil {
+				return err
+			}
+		}
 		oldNN := o.domainNotNullOID(cat, name, dbOid)
 		if !cat.SetDomainNotNull(name, true, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}

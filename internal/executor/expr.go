@@ -627,564 +627,21 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		return evalUnary(x.Op, operand, x.Pos())
 	case *optimizer.CastExpr:
-		if dom, base := domainCastWithTypmod(ctx, x); dom != nil {
-			// The domain's typmod applies as a cast to the base type would
-			// apply it, then the domain's own checks run on the result.
-			result, err := evalExprSlot(base, slot, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-			if err := checkDomainInValues(result, dom, x.Pos()); err != nil {
-				return Datum{}, err
-			}
-			return result, nil
-		}
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
 			return Datum{}, err
 		}
-		if v.Kind == KindBool {
-			// bool_int4 is an explicit cast only, so evalCast, which assignments
-			// use too, does not know it.
-			if t := strings.ToLower(x.TargetType); t == "int4" || t == "integer" || t == "int" {
-				if v.BoolValue() {
-					return Datum{Kind: KindInt, Int: 1}, nil
-				}
-				return Datum{Kind: KindInt}, nil
-			}
-		}
-		// `CAST(x AS interval <qualifier>)` / `x::interval <qualifier>` with an
-		// interval typmod (a field qualifier and/or SECOND precision): the low
-		// field changes the bare-magnitude default unit during parsing, so it
-		// cannot be applied as a post-hoc truncation of an already-parsed value.
-		// unimplemented_feat #5(d-iv).
-		if x.Typmod != 0 && strings.EqualFold(x.TargetType, "interval") {
-			return applyIntervalCastTypmod(v, x.Typmod, x.Pos())
-		}
-		// `::regclass` is catalog-aware in both directions:
-		//   - `<oid>::regclass` renders as the relation name (PG's regclassout)
-		//   - `<text>::regclass` resolves the relation name to its numeric OID
-		// The latter is the exact pgbench probe shape:
-		//   `... WHERE oid = $1::pg_catalog.regclass`.
-		// `::regtype` resolves a type name to its OID (string→oid).
-		// `::regproc` resolves a function name to its OID (string→oid).
-		if strings.EqualFold(x.TargetType, "regproc") || strings.EqualFold(x.TargetType, "regprocedure") {
-			isProcedure := strings.EqualFold(x.TargetType, "regprocedure")
-			if v.Kind == KindString && ctx != nil && ctx.Catalog != nil {
-				// One input port for both forms (Hard-won Rule #2): the cast
-				// and the regproc()/regprocedure() call share regIdentifierInput.
-				_ = isProcedure
-				return regIdentifierInput(v, strings.ToLower(x.TargetType), ctx, x.Pos())
-			}
-			// An OID input (oid→regproc/regprocedure) renders via
-			// regprocout/regprocedureout: InvalidOid (0) becomes "-", matching
-			// PG's regproc.c. pg_dump's getForeignDataWrappers (and
-			// amhandler/opclass getters) cast `<col>::regproc` and compare the
-			// result to "-" to decide whether to emit a HANDLER/VALIDATOR
-			// clause; a bare "0" would spuriously emit one. DU-002 slice 375.
-			if v.Kind == KindInt {
-				oid := v.Int
-				if oid == 0 {
-					return NewStringDatum("-"), nil
-				}
-				// regprocedure additionally renders the INPUT argument-type
-				// list ("name(argtype1,argtype2)", format_procedure) so an
-				// overloaded name is disambiguated — pg_dump relies on this
-				// for pg_amproc/pg_cast/pg_transform function-OID columns.
-				// DU-002 (M0119-0004), combined follow-up to the deferred
-				// pg_amop/pg_amproc member store (backlog item regarding
-				// regoper/regoperator/regprocedure resolution).
-				if isProcedure {
-					var routines *catalog.Routines
-					if ctx != nil && ctx.Catalog != nil {
-						routines = routineRegistry(ctx)
-					}
-					// format_procedure (regproc.c:326) qualifies only the NAME —
-					// quote_qualified_identifier(schema,name)(arglist) when the
-					// routine's schema is off the effective search_path, else
-					// quote_identifier(name)(arglist). Rendered through the SAME
-					// regOutQualified rule RegOut's regprocedure arm uses, so the
-					// ::regprocedure cast and a regprocedure-typed column cannot
-					// drift apart (Hard-won Rule #2). Previously this prefixed the
-					// WHOLE signature (`schema + "." + sig`), which skipped the
-					// quote_identifier on a mixed-case/quoted routine name.
-					// M0119-0006 (71st slice, deferral row 1338).
-					if schema, name, argTypes, ok := catalog.RegprocedureNameParts(uint32(oid), routines); ok {
-						// format_procedure_extended's format_type_be per-arg
-						// qualification (deferral row 1342): an input arg type
-						// whose namespace is off the session's search_path renders
-						// schema-qualified. Same regprocedureArglist the column/
-						// COPY renderers use, so the cast cannot drift from them.
-						qualify := !RegObjectSchemaVisible(ctx, schema)
-						argVisible := func(s string) bool { return RegObjectSchemaVisible(ctx, s) }
-						return NewStringDatum(regOutQualified(schema, name, qualify) + "(" + regprocedureArglist(argTypes, argVisible) + ")"), nil
-					}
-					return v, nil
-				}
-				// A non-zero OID resolves to the function name (built-in via
-				// catalog.RegprocName's generated pg_proc.dat index, or a
-				// CREATE FUNCTION via the live routine registry) — previously
-				// this fell through to `return v, nil`, leaving the cast a
-				// no-op that rendered the raw OID instead of a name at
-				// output time. Falls back to the raw datum (still tagged
-				// regproc for downstream formatting) only if neither source
-				// resolves it.
-				if name, ok := catalog.RegprocName(uint32(oid)); ok {
-					return NewStringDatum(name), nil
-				}
-				if ctx != nil && ctx.Catalog != nil {
-					if r := routineRegistry(ctx).LookupByOID(uint32(oid)); r != nil {
-						// Schema-qualify exactly like the regprocedure/
-						// regoperator branches below: pg_dump's own connection
-						// always runs with search_path='', so
-						// ProcedureIsVisible never finds an unqualified
-						// user-defined function visible. Confirmed via a live
-						// PG 18.3 diff for pg_event_trigger.evtfoid::regproc
-						// (dumpEventTrigger emits `public.et_func()`, not
-						// `et_func()`, for a public-schema trigger function).
-						// DU-002 (M0119-0004).
-						if !RegObjectSchemaVisible(ctx, r.Schema) {
-							return NewStringDatum(r.Schema + "." + r.Name), nil
-						}
-						return NewStringDatum(r.Name), nil
-					}
-				}
-			}
-			return v, nil
-		}
-		if strings.EqualFold(x.TargetType, "regoper") || strings.EqualFold(x.TargetType, "regoperator") {
-			// regoperin / regoperatorin on text, regoperout /
-			// regoperatorout on an OID — the shared port the regoper() /
-			// to_regoper() forms and the output paths use. M0149-0001h1a14.
-			if ctx == nil || ctx.Catalog == nil {
-				return v, nil
-			}
-			isOperator := strings.EqualFold(x.TargetType, "regoperator")
-			switch v.Kind {
-			case KindString:
-				return regIdentifierInput(v, strings.ToLower(x.TargetType), ctx, x.Pos())
-			case KindInt:
-				if isOperator {
-					return NewStringDatum(regoperatorOut(uint32(v.Int), ctx)), nil
-				}
-				return NewStringDatum(regoperOut(uint32(v.Int), ctx)), nil
-			}
-			return v, nil
-		}
-		if strings.EqualFold(x.TargetType, "regtype") && ctx != nil && ctx.Catalog != nil {
-			switch v.Kind {
-			case KindString:
-				typName := strings.ToLower(strings.TrimSpace(v.StringValue()))
-				// Check for oidvector (space-separated OIDs like "25 1082").
-				// Parser strips [] from ::regtype[], so oidvectors hit this branch.
-				if strings.ContainsRune(typName, ' ') {
-					parts := strings.Fields(typName)
-					names := make([]string, len(parts))
-					for i, p := range parts {
-						oid, parseErr := strconv.ParseInt(p, 10, 64)
-						if parseErr != nil {
-							names[i] = p
-							continue
-						}
-						if name := oidToBuiltinTypeName(uint32(oid)); name != "" {
-							names[i] = name
-						} else {
-							names[i] = p
-						}
-					}
-					result := fmt.Sprintf("[0:%d]={%s}", len(names)-1, strings.Join(names, ","))
-					return NewStringDatum(result), nil
-				}
-				// Empty oidvector → empty array
-				if typName == "" {
-					return NewStringDatum("{}"), nil
-				}
-				// Try as an OID integer string (e.g. "16" → "boolean").
-				// InvalidOid (0) renders as "-", matching PG's regtypeout
-				// (src/backend/utils/adt/regproc.c) — e.g. pg_opclass.opckeytype
-				// is 0 when no STORAGE clause was given.
-				if oid, parseErr := strconv.ParseInt(typName, 10, 64); parseErr == nil {
-					if oid == 0 {
-						return NewStringDatum("-"), nil
-					}
-					if name := oidToBuiltinTypeName(uint32(oid)); name != "" {
-						return NewStringDatum(name), nil
-					}
-					if uname, ok := userTypeNameForOID(ctx.Catalog, uint32(oid), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
-						return NewStringDatum(uname), nil
-					}
-					return NewStringDatum(typName), nil
-				}
-				// Delegate the whole NAME path to regIdentifierInput — the
-				// shared regtypein port (reg_identifier.go), exactly as the
-				// regclass arm above delegates to the regclassin port. This arm
-				// used to resolve USER types to an OID here and then FALL
-				// THROUGH for a built-in name, returning the raw string: so
-				// `'int4'::regtype` printed `int4` where PG's regtypeout prints
-				// `integer` (format_type_be), and chaining `::oid` failed with a
-				// nonsense `invalid input syntax for type oid: "int4"` because
-				// the datum was never the OID that a reg* datum is defined to be
-				// (the model documented at the reg*→string cast guard below).
-				// An unknown name fell through the same way instead of raising
-				// regtypein's 42704 (regproc.c:1176 parseTypeString). Delegating
-				// also picks up the schema qualifier (3F000 for a schema that
-				// does not exist) the shared port already honors.
-				// review/260831-2 X-7.
-				return regIdentifierInput(v, "regtype", ctx, x.Pos())
-			case KindInt:
-				// OID integer → type name; InvalidOid (0) renders as "-" (see above).
-				if v.Int == 0 {
-					return NewStringDatum("-"), nil
-				}
-				if name := oidToBuiltinTypeName(uint32(v.Int)); name != "" {
-					return NewStringDatum(name), nil
-				}
-				// A user-defined enum/domain/composite/range/multirange
-				// type's pg_type OID is dynamically allocated; oidToBuiltinTypeName
-				// only knows PG's static OIDs, so resolve it here — previously
-				// this rendered the bare numeric OID (e.g. `atttypid::regtype`
-				// for a range-typed column showed "16422" instead of
-				// "myrange"), diverging from PG's regtypeout (regproc.c). The
-				// name is schema-qualified (with the type's ACTUAL schema) when
-				// that schema is not visible on the effective search_path — a
-				// per-schema predicate, unlike the fixed-"public" check the
-				// regproc/regoperator casts still use. DU-002 (M0110-0001)
-				// regtype/format_type unification follow-up; M0119-0006 slice B.
-				if uname, ok := userTypeNameForOID(ctx.Catalog, uint32(v.Int), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
-					return NewStringDatum(uname), nil
-				}
-				return NewStringDatum(fmt.Sprintf("%d", v.Int)), nil
-			}
-		}
-		if strings.EqualFold(x.TargetType, "regtype[]") && ctx != nil {
-			// oidvector (space-separated OID strings) → type name array like [0:1]={text,date}
-			// Single-element oidvectors may arrive as KindInt (TypedVirtualCell
-			// parses single-OID oidvector columns to IntegerConst for numeric sort).
-			var oidParts []string
-			switch v.Kind {
-			case KindString:
-				sv := v.StringValue()
-				// A brace-delimited array LITERAL (name→OID direction, e.g.
-				// '{int4}'::regtype[]) is not an oidvector — it must fall
-				// through to evalCastTyped/evalCast's "regtype[]" arm below,
-				// which resolves each element via regIdentifierInput. Only
-				// genuine oidvector text (space-separated OIDs, no braces)
-				// takes this OID→name branch. M0134-0005 S07.
-				if len(sv) == 0 || sv[0] != '{' {
-					oidParts = strings.Fields(sv)
-				}
-			case KindInt:
-				oidParts = []string{fmt.Sprintf("%d", v.Int)}
-			}
-			if oidParts != nil {
-				if len(oidParts) == 0 {
-					return NewStringDatum("{}"), nil
-				}
-				names := make([]string, len(oidParts))
-				for i, p := range oidParts {
-					oid, err := strconv.ParseInt(p, 10, 64)
-					if err != nil {
-						names[i] = p
-						continue
-					}
-					if name := oidToBuiltinTypeName(uint32(oid)); name != "" {
-						names[i] = name
-					} else {
-						names[i] = p
-					}
-				}
-				result := fmt.Sprintf("[0:%d]={%s}", len(names)-1, strings.Join(names, ","))
-				return NewStringDatum(result), nil
-			}
-		}
-		if (strings.EqualFold(x.TargetType, "regrole") || strings.EqualFold(x.TargetType, "regnamespace")) && v.Kind == KindString && ctx != nil && ctx.Catalog != nil {
-			// regrolein: resolve the (possibly quoted) role name to its OID
-			// (42704 on a miss, '-' is InvalidOid, digits are an OID) through
-			// the shared reg* input port. The cast used to return the text
-			// itself, so 'nosuch'::regrole succeeded and ::oid on the result
-			// failed. The OID datum renders as the role name on output
-			// (regroleout). M0149-0001h1a12.
-			return regIdentifierInput(v, strings.ToLower(x.TargetType), ctx, x.Pos())
-		}
-		if strings.EqualFold(x.TargetType, "regclass") && ctx != nil && ctx.Catalog != nil {
-			// Scope every lookup below to the connection's own database
-			// namespace — mirrors every other per-dbOid site (e.g.
-			// operators_fk.go, operators_sequence.go). Without this, both cast
-			// directions silently resolved against DefaultDBOid only,
-			// regardless of which database the connection was actually on: an
-			// `<oid>::regclass` for a table in a distinct CREATE DATABASE'd
-			// dbOid rendered the bare numeric OID instead of the relation
-			// name, and `'name'::regclass` couldn't find that table's OID at
-			// all. M0122-0007 4e follow-up 33.
-			connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-			switch v.Kind {
-			case KindInt:
-				// oid → regclass is a binary-coercible relabel (pg_cast
-				// 'b'): the value stays the OID, so it compares equal to
-				// 'name'::regclass (regIdentifierInput's OID datum) and
-				// renders as the relation name through regclassout on
-				// output. It used to become the name string here, so
-				// `relid::regclass = 't1'::regclass` was false
-				// (recovery/t/048, M0149-0033d).
-				_ = connDBOid
-				return NewIntDatum(v.Int), nil
-			case KindString:
-				// Delegate the whole NAME path to regIdentifierInput — the
-				// shared regclassin port (reg_identifier.go). This arm used to
-				// re-implement the parse+lookup inline and then FALL THROUGH on
-				// a miss, so `'nosuch'::regclass` silently returned the raw name
-				// string instead of regclassin's 42P01 (regproc.c:989
-				// RangeVarGetRelid(..., missing_ok=false)); the bogus regclass
-				// value only surfaced later as a nonsense
-				// `invalid input syntax for type oid` when psql's \sv cast it on
-				// to oid. Delegating also picks up parseDashOrOid
-				// (regproc.c:1865): `'-'::regclass` is InvalidOid and a
-				// pure-digit string is a numeric OID, neither of which is a name
-				// to resolve. Sibling of the heap-write/array/EXECUTE-parameter
-				// callers of the same primitive (Hard-won Rule #2). M0134-0168.
-				return regIdentifierInput(v, "regclass", ctx, x.Pos())
-			}
-		}
-		if strings.EqualFold(x.TargetType, "regdictionary") && ctx != nil && ctx.Catalog != nil {
-			// int → regdictionary resolves a pg_ts_dict OID to its bare name
-			// (no schema qualification, mirroring the regclass branch above).
-			// pg_dump's dumpTSConfig casts pg_ts_config_map.mapdict this way to
-			// re-emit ADD MAPPING's `WITH <dictname>` clause. DU-002 slice 446
-			// (M0119-0004).
-			if v.Kind == KindInt {
-				oid := uint32(v.Int)
-				for name, builtinOID := range catalog.BuiltinTSDictOID {
-					if builtinOID == oid {
-						return NewStringDatum(name), nil
-					}
-				}
-				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-					for _, ud := range im.ListUserTSDicts() {
-						if ud.OID == oid {
-							return NewStringDatum(ud.Name), nil
-						}
-					}
+		out, err := evalCastValue(ctx, x, v)
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok && err != nil {
+			// What the input function of an array or a row type finds is reported
+			// at the literal, a constraint of the target domain itself is not.
+			if ee, isExec := err.(*ExecError); isExec && ee.Pos == 0 && (ee.Code == "23514" || ee.Code == "23502") {
+				if c, _ := domainOfType(ctx, x.TargetType); c == nil {
+					ee.Pos = lit.Pos()
 				}
 			}
 		}
-		// A cast to an enum type, or to an array of one, runs enum_in. An array
-		// literal may come without [] in the target type. M0097-0063.
-		if !v.IsNull() {
-			elem, isArray := strings.CutSuffix(x.TargetType, "[]")
-			if et, ok := enumInputType(ctx, elem); ok {
-				label := v.StringValue()
-				if isArray || strings.HasPrefix(label, "{") {
-					out, err := arrayInElems(ctx, elem, label, x.Pos())
-					if err != nil {
-						return NullDatum, err
-					}
-					return NewStringDatum(out), nil
-				}
-				sort, err := enumIn(ctx, et, label, x.Pos())
-				if err != nil {
-					return NullDatum, err
-				}
-				// KindEnum, for correct ORDER BY semantics.
-				return NewEnumDatum(sort, label), nil
-			}
-		}
-		// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
-		// TargetType=="char" with Typmod==1 by the planner (mirroring bpchar's
-		// implicit length-1 default), which is indistinguishable at the string
-		// level from the quoted `"char"` identifier (pg_type OID 18, Typmod==0,
-		// a genuinely different fixed 1-byte internal type). Rename the former
-		// to "bpchar" for this call only so evalCast's OID-18-specific
-		// octal-escape/truncation branch fires solely for the true OID-18 form.
-		// M0122-0005.
-		castTargetType := x.TargetType
-		if castTargetType == "char" && x.Typmod > 0 {
-			castTargetType = "bpchar"
-		}
-		// integer::bit(n) / integer::bit varying(n): PG's bitfromint4/
-		// bitfromint8 (pg_cast int4→bit castfunc bit(int4,int4), varbit.c)
-		// convert the two's-complement register value into its binary-digit
-		// string, NOT a decimal rendering — evalCast has no int→bit arm at
-		// all today (falls through to a generic stringify, so `5::bit(32)`
-		// silently printed "5" instead of 32 zero/one digits). Handled here,
-		// ahead of evalCastTyped, because the bit width lives in x.Typmod,
-		// which evalCastTyped's (targetType, sourceType) signature has no
-		// slot for. Every hash*()::bit(32) probe in hash_func.sql routes
-		// through this path. M0134-0128.
-		if v.Kind == KindInt && (strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
-			srcWidth := 32
-			switch strings.ToLower(x.SourceType) {
-			case "int8", "bigint":
-				srcWidth = 64
-			case "int2", "smallint":
-				srcWidth = 16
-			}
-			n := int(x.Typmod)
-			if n <= 0 {
-				n = 1
-			}
-			return NewStringDatum(intToBitTypmodString(v.Int, srcWidth, n)), nil
-		}
-		// string::bit / string::bit varying: the pg_cast castfuncs bit() and
-		// varbit() (varbit.c) run the FULL bit_in input scan — the b/B and
-		// x/X prefix arms included (M0148-0001: this arm silently
-		// stringified, so `'B0101'::bit(4)` printed the raw text) — and THEN
-		// the typmod check at CAST time: bit() is the 22026 exact-match arm
-		// (varbit.c:207-213), varbit() the 22001 upper bound
-		// (varbit.c:508-514), against the SCANNED bit count (hex digits
-		// expand ×4). The same scan guards the assignment chokepoint
-		// (coerceTextLikeDatum's bit arms); this is its cast-time sibling
-		// (pattern_sibling_paths_must_agree).
-		// bit → bit(n) / bit varying(n) from a bit-typed source is the
-		// length coercion bit() / varbit() with isExplicit: an explicit cast
-		// zero-pads or truncates bit(n) and truncates bit varying(n), where
-		// an implicit one keeps the length checks below. M0149-0001h1a1.
-		if isB, isVB := isBitSourceType(x.SourceType); (isB || isVB) && x.Explicit && x.Typmod > 0 && v.Kind == KindString &&
-			(strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
-			return NewStringDatum(bitExplicitLength(v.StringValue(), int(x.Typmod), strings.EqualFold(castTargetType, "bit"))), nil
-		}
-		if v.Kind == KindString && (strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
-			digits, berr := scanBitInput(v.StringValue())
-			if berr != nil {
-				// bit_in's errposition is the literal's location when the
-				// input is a literal, else the cast's.
-				berr.Pos = x.Pos()
-				if sc, lit := x.Operand.(*optimizer.StringConst); lit {
-					berr.Pos = sc.Pos()
-				}
-				return Datum{}, berr
-			}
-			// An explicit cast from a string ('10'::bit(4), bit(4) '10',
-			// textcol::bit(4)) reads the value with typmod -1 (bit_in, or
-			// CoerceViaIO) and then applies the length coercion with
-			// isExplicit, as coerce_type does: pad or truncate bit(n),
-			// truncate bit varying(n). Assignment keeps the length errors
-			// below. M0149-0001h1a83.
-			if n := int(x.Typmod); n > 0 && x.Explicit {
-				return NewStringDatum(bitExplicitLength(digits, n, strings.EqualFold(castTargetType, "bit"))), nil
-			}
-			if n := int(x.Typmod); n > 0 {
-				if strings.EqualFold(castTargetType, "bit") {
-					if len(digits) != n {
-						return Datum{}, &ExecError{Code: "22026", Pos: x.Pos(),
-							Message: fmt.Sprintf("bit string length %d does not match type bit(%d)", len(digits), n)}
-					}
-				} else if len(digits) > n {
-					return Datum{}, &ExecError{Code: "22001", Pos: x.Pos(),
-						Message: fmt.Sprintf("bit string too long for type bit varying(%d)", n)}
-				}
-			}
-			return NewStringDatum(digits), nil
-		}
-		// money → a text type is the type's output function, cash_out
-		// ("$12.34"), not the scale-2 numeric goopg carries the value as.
-		// M0149-0001k5.
-		// bit → int4 / int8 (bittoint4 / bittoint8); no bit → int2 and no
-		// bit varying → integer cast. M0149-0001h1a1.
-		if d, ok, err := bitStringCast(v, x.SourceType, castTargetType, x.Pos()); ok {
-			return d, err
-		}
-		if isMoneyTypeName(x.SourceType) && !v.IsNull() {
-			switch strings.ToLower(castTargetType) {
-			case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
-				return evalCastTyped(NewStringDatum(MoneyTextConv(v, moneyConvFromCtx(ctx))), castTargetType, "text", x.Pos(), ctx)
-			}
-		}
-		// A failing literal is reported at the literal, as PG does when it
-		// coerces the constant at parse time.
-		castPos := x.Pos()
-		if lit, isLit := x.Operand.(*optimizer.StringConst); isLit {
-			castPos = lit.Pos()
-		}
-		result, err := evalCastTyped(v, castTargetType, x.SourceType, castPos, ctx)
-		if err != nil {
-			return Datum{}, err
-		}
-		// Domain CHECK constraint enforcement: VALUE IN (...). M0097-domain-check.
-		if ctx != nil && ctx.Catalog != nil {
-			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-				if dom, isDomain := im.LookupDomain(x.TargetType, ctx.CurrentDatabaseOid); isDomain {
-					if err := checkDomainInValues(result, dom, x.Pos()); err != nil {
-						return Datum{}, err
-					}
-				}
-			}
-		}
-		// Apply varchar(n)/bpchar(n)/char(n) typmod: truncate to the declared
-		// length. PostgreSQL's explicit (::) cast truncates silently rather
-		// than raising 22001 (that error is assignment/INSERT-coercion-only,
-		// already enforced separately by codec.go's coerceTextLikeDatum) —
-		// verified against real PG 18.3: `'abcdef'::varchar(3)` → 'abc', no
-		// error. castTargetType (not x.TargetType) is used so the
-		// bare-`char`-synthesized-to-"bpchar" rename above is truncated too,
-		// while the quoted OID-18 `"char"` form (Typmod==0, already handled
-		// above) is unaffected. M0122-0005.
-		//
-		// bpchar/char then RIGHT-PAD the truncated value to the declared
-		// length, exactly as upstream's `bpchar()` coercion does
-		// (postgres/src/backend/utils/adt/varchar.c) — varchar does not.
-		// This padding used to be skipped, and the comment here used to say
-		// goopg had "no distinct padded representation for bpchar" because
-		// storage trimmed it too. M0143-0007b's slice 1 flipped storage to
-		// blank-pad, which made that reasoning obsolete and left the cast as
-		// the ONLY bpchar producer still emitting a trimmed image. Two
-		// upstream regress cases caught the resulting asymmetry
-		// (AI-20260922-004850-016): `union`, where
-		// `SELECT CAST(f1 AS char(4)) FROM VARCHAR_TBL UNION SELECT f1 FROM
-		// CHAR_TBL` stopped de-duplicating because the cast produced 'a'
-		// while the stored column held 'a   ', so equal values compared
-		// unequal and every row was emitted twice; and the `char` case's own
-		// width assertions. A producer of a padded type must pad, or the
-		// value has two representations and every equality over it is
-		// unreliable.
-		if x.Typmod > 0 && result.Kind == KindString {
-			switch castTargetType {
-			case "varchar", "bpchar", "char", "character":
-				n := int(x.Typmod)
-				runes := []rune(result.StringValue())
-				if len(runes) > n {
-					result = NewStringDatum(string(runes[:n]))
-				}
-				if castTargetType != "varchar" {
-					result = NewStringDatum(catalog.PadBpchar(
-						catalog.Type{Name: "bpchar", Args: []int64{int64(n)}},
-						result.StringValue()))
-				}
-			}
-		}
-		// Apply the numeric(P,S) typmod as numeric()/apply_typmod does:
-		// round to S and raise 22003 when the result needs more than P-S
-		// integer digits or is infinite. Typmod is encoded as (P<<16)|S by
-		// the planner's encodeTypmod. M0149-0001l: this used to round only,
-		// with no precision check.
-		if x.Typmod > 0 {
-			switch strings.ToLower(x.TargetType) {
-			case "numeric", "decimal":
-				prec, scale := int(x.Typmod>>16), int(int16(x.Typmod&0xFFFF))
-				if prec > 0 {
-					r, terr := applyNumericTypmod(result, prec, scale)
-					if terr != nil {
-						return Datum{}, terr
-					}
-					result = r
-				} else if scale >= 0 && scale <= 38 {
-					result = roundNumericToScale(result, int16(scale))
-				}
-			}
-		}
-		// Apply typmod precision for time/timetz casts (e.g., ::timetz(4)).
-		// Upstream time_in/timetz_in round the fractional seconds half away from
-		// zero via AdjustTimeForTypmod (date.c:1710), so `'23:59:59.999999'::time(2)`
-		// is 24:00:00, not the truncated 23:59:59.99 the old ns-division here
-		// produced. M0119-0006 (62nd slice).
-		if prec, ok := x.FractionalPrecision(); ok {
-			switch strings.ToLower(x.TargetType) {
-			case "time", "timetz", "time without time zone", "time with time zone":
-				result = roundTimeDatumToPrecision(result, prec)
-			default:
-				result = roundTimestampDatumToPrecision(result, prec)
-			}
-		}
-		return result, nil
+		return out, err
 	case *optimizer.BinaryOp:
 		// Row-to-row comparisons: element-wise with proper NULL propagation.
 		// (a,b) OP (c,d): compare element by element; NULL in any element → NULL.
@@ -6219,6 +5676,9 @@ func formatDatumDateStyle(d Datum, ctx *Context) string {
 // deliberately not name-resolvable, discovered and reverted during
 // M0134-0005a). M0134-0005a.
 func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum, error) {
+	if out, done, err := coerceDomains(ctx, d, catalog.Type{Name: strings.TrimSpace(targetType)}, false, 0); done || err != nil {
+		return out, err
+	}
 	if targetType == "" || d.IsNull() {
 		return d, nil
 	}
@@ -21023,68 +20483,547 @@ func pgFormatTypeName(t string) string {
 	return t
 }
 
-// checkDomainInValues enforces a domain's CHECK (VALUE IN (...)) constraints on
-// a cast result. A domain may carry several; each must admit the value. Format()
-// (not StringValue(), which only extracts KindString's Buf payload) renders every
-// Kind's canonical text form. DU-002 slice 385, M0122-0005.
-func checkDomainInValues(result Datum, dom *catalog.Domain, pos int) error {
-	label := result.Format()
-	for _, ck := range dom.Checks {
-		if len(ck.InValues) == 0 {
-			continue
+// evalCastValue is the cast x of the value v of its operand.
+func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
+	c, err := domainOfType(ctx, x.TargetType)
+	if err != nil {
+		return Datum{}, err
+	}
+	if c != nil {
+		return c.coerce(ctx, v, x)
+	}
+	if v.Kind == KindBool {
+		// bool_int4 is an explicit cast only, so evalCast, which assignments
+		// use too, does not know it.
+		if t := strings.ToLower(x.TargetType); t == "int4" || t == "integer" || t == "int" {
+			if v.BoolValue() {
+				return Datum{Kind: KindInt, Int: 1}, nil
+			}
+			return Datum{Kind: KindInt}, nil
 		}
-		found := false
-		for _, allowed := range ck.InValues {
-			if strings.EqualFold(label, allowed) {
-				found = true
-				break
+	}
+	// `CAST(x AS interval <qualifier>)` / `x::interval <qualifier>` with an
+	// interval typmod (a field qualifier and/or SECOND precision): the low
+	// field changes the bare-magnitude default unit during parsing, so it
+	// cannot be applied as a post-hoc truncation of an already-parsed value.
+	// unimplemented_feat #5(d-iv).
+	if x.Typmod != 0 && strings.EqualFold(x.TargetType, "interval") {
+		return applyIntervalCastTypmod(v, x.Typmod, x.Pos())
+	}
+	// `::regclass` is catalog-aware in both directions:
+	//   - `<oid>::regclass` renders as the relation name (PG's regclassout)
+	//   - `<text>::regclass` resolves the relation name to its numeric OID
+	// The latter is the exact pgbench probe shape:
+	//   `... WHERE oid = $1::pg_catalog.regclass`.
+	// `::regtype` resolves a type name to its OID (string→oid).
+	// `::regproc` resolves a function name to its OID (string→oid).
+	if strings.EqualFold(x.TargetType, "regproc") || strings.EqualFold(x.TargetType, "regprocedure") {
+		isProcedure := strings.EqualFold(x.TargetType, "regprocedure")
+		if v.Kind == KindString && ctx != nil && ctx.Catalog != nil {
+			// One input port for both forms (Hard-won Rule #2): the cast
+			// and the regproc()/regprocedure() call share regIdentifierInput.
+			_ = isProcedure
+			return regIdentifierInput(v, strings.ToLower(x.TargetType), ctx, x.Pos())
+		}
+		// An OID input (oid→regproc/regprocedure) renders via
+		// regprocout/regprocedureout: InvalidOid (0) becomes "-", matching
+		// PG's regproc.c. pg_dump's getForeignDataWrappers (and
+		// amhandler/opclass getters) cast `<col>::regproc` and compare the
+		// result to "-" to decide whether to emit a HANDLER/VALIDATOR
+		// clause; a bare "0" would spuriously emit one. DU-002 slice 375.
+		if v.Kind == KindInt {
+			oid := v.Int
+			if oid == 0 {
+				return NewStringDatum("-"), nil
+			}
+			// regprocedure additionally renders the INPUT argument-type
+			// list ("name(argtype1,argtype2)", format_procedure) so an
+			// overloaded name is disambiguated — pg_dump relies on this
+			// for pg_amproc/pg_cast/pg_transform function-OID columns.
+			// DU-002 (M0119-0004), combined follow-up to the deferred
+			// pg_amop/pg_amproc member store (backlog item regarding
+			// regoper/regoperator/regprocedure resolution).
+			if isProcedure {
+				var routines *catalog.Routines
+				if ctx != nil && ctx.Catalog != nil {
+					routines = routineRegistry(ctx)
+				}
+				// format_procedure (regproc.c:326) qualifies only the NAME —
+				// quote_qualified_identifier(schema,name)(arglist) when the
+				// routine's schema is off the effective search_path, else
+				// quote_identifier(name)(arglist). Rendered through the SAME
+				// regOutQualified rule RegOut's regprocedure arm uses, so the
+				// ::regprocedure cast and a regprocedure-typed column cannot
+				// drift apart (Hard-won Rule #2). Previously this prefixed the
+				// WHOLE signature (`schema + "." + sig`), which skipped the
+				// quote_identifier on a mixed-case/quoted routine name.
+				// M0119-0006 (71st slice, deferral row 1338).
+				if schema, name, argTypes, ok := catalog.RegprocedureNameParts(uint32(oid), routines); ok {
+					// format_procedure_extended's format_type_be per-arg
+					// qualification (deferral row 1342): an input arg type
+					// whose namespace is off the session's search_path renders
+					// schema-qualified. Same regprocedureArglist the column/
+					// COPY renderers use, so the cast cannot drift from them.
+					qualify := !RegObjectSchemaVisible(ctx, schema)
+					argVisible := func(s string) bool { return RegObjectSchemaVisible(ctx, s) }
+					return NewStringDatum(regOutQualified(schema, name, qualify) + "(" + regprocedureArglist(argTypes, argVisible) + ")"), nil
+				}
+				return v, nil
+			}
+			// A non-zero OID resolves to the function name (built-in via
+			// catalog.RegprocName's generated pg_proc.dat index, or a
+			// CREATE FUNCTION via the live routine registry) — previously
+			// this fell through to `return v, nil`, leaving the cast a
+			// no-op that rendered the raw OID instead of a name at
+			// output time. Falls back to the raw datum (still tagged
+			// regproc for downstream formatting) only if neither source
+			// resolves it.
+			if name, ok := catalog.RegprocName(uint32(oid)); ok {
+				return NewStringDatum(name), nil
+			}
+			if ctx != nil && ctx.Catalog != nil {
+				if r := routineRegistry(ctx).LookupByOID(uint32(oid)); r != nil {
+					// Schema-qualify exactly like the regprocedure/
+					// regoperator branches below: pg_dump's own connection
+					// always runs with search_path='', so
+					// ProcedureIsVisible never finds an unqualified
+					// user-defined function visible. Confirmed via a live
+					// PG 18.3 diff for pg_event_trigger.evtfoid::regproc
+					// (dumpEventTrigger emits `public.et_func()`, not
+					// `et_func()`, for a public-schema trigger function).
+					// DU-002 (M0119-0004).
+					if !RegObjectSchemaVisible(ctx, r.Schema) {
+						return NewStringDatum(r.Schema + "." + r.Name), nil
+					}
+					return NewStringDatum(r.Name), nil
+				}
 			}
 		}
-		if !found {
-			return &ExecError{
-				Code:    "23514",
-				Pos:     pos,
-				Message: fmt.Sprintf("value for domain %s violates check constraint %q", strings.ToLower(dom.Name), ck.Name),
+		return v, nil
+	}
+	if strings.EqualFold(x.TargetType, "regoper") || strings.EqualFold(x.TargetType, "regoperator") {
+		// regoperin / regoperatorin on text, regoperout /
+		// regoperatorout on an OID — the shared port the regoper() /
+		// to_regoper() forms and the output paths use. M0149-0001h1a14.
+		if ctx == nil || ctx.Catalog == nil {
+			return v, nil
+		}
+		isOperator := strings.EqualFold(x.TargetType, "regoperator")
+		switch v.Kind {
+		case KindString:
+			return regIdentifierInput(v, strings.ToLower(x.TargetType), ctx, x.Pos())
+		case KindInt:
+			if isOperator {
+				return NewStringDatum(regoperatorOut(uint32(v.Int), ctx)), nil
+			}
+			return NewStringDatum(regoperOut(uint32(v.Int), ctx)), nil
+		}
+		return v, nil
+	}
+	if strings.EqualFold(x.TargetType, "regtype") && ctx != nil && ctx.Catalog != nil {
+		switch v.Kind {
+		case KindString:
+			typName := strings.ToLower(strings.TrimSpace(v.StringValue()))
+			// Check for oidvector (space-separated OIDs like "25 1082").
+			// Parser strips [] from ::regtype[], so oidvectors hit this branch.
+			if strings.ContainsRune(typName, ' ') {
+				parts := strings.Fields(typName)
+				names := make([]string, len(parts))
+				for i, p := range parts {
+					oid, parseErr := strconv.ParseInt(p, 10, 64)
+					if parseErr != nil {
+						names[i] = p
+						continue
+					}
+					if name := oidToBuiltinTypeName(uint32(oid)); name != "" {
+						names[i] = name
+					} else {
+						names[i] = p
+					}
+				}
+				result := fmt.Sprintf("[0:%d]={%s}", len(names)-1, strings.Join(names, ","))
+				return NewStringDatum(result), nil
+			}
+			// Empty oidvector → empty array
+			if typName == "" {
+				return NewStringDatum("{}"), nil
+			}
+			// Try as an OID integer string (e.g. "16" → "boolean").
+			// InvalidOid (0) renders as "-", matching PG's regtypeout
+			// (src/backend/utils/adt/regproc.c) — e.g. pg_opclass.opckeytype
+			// is 0 when no STORAGE clause was given.
+			if oid, parseErr := strconv.ParseInt(typName, 10, 64); parseErr == nil {
+				if oid == 0 {
+					return NewStringDatum("-"), nil
+				}
+				if name := oidToBuiltinTypeName(uint32(oid)); name != "" {
+					return NewStringDatum(name), nil
+				}
+				if uname, ok := userTypeNameForOID(ctx.Catalog, uint32(oid), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
+					return NewStringDatum(uname), nil
+				}
+				return NewStringDatum(typName), nil
+			}
+			// Delegate the whole NAME path to regIdentifierInput — the
+			// shared regtypein port (reg_identifier.go), exactly as the
+			// regclass arm above delegates to the regclassin port. This arm
+			// used to resolve USER types to an OID here and then FALL
+			// THROUGH for a built-in name, returning the raw string: so
+			// `'int4'::regtype` printed `int4` where PG's regtypeout prints
+			// `integer` (format_type_be), and chaining `::oid` failed with a
+			// nonsense `invalid input syntax for type oid: "int4"` because
+			// the datum was never the OID that a reg* datum is defined to be
+			// (the model documented at the reg*→string cast guard below).
+			// An unknown name fell through the same way instead of raising
+			// regtypein's 42704 (regproc.c:1176 parseTypeString). Delegating
+			// also picks up the schema qualifier (3F000 for a schema that
+			// does not exist) the shared port already honors.
+			// review/260831-2 X-7.
+			return regIdentifierInput(v, "regtype", ctx, x.Pos())
+		case KindInt:
+			// OID integer → type name; InvalidOid (0) renders as "-" (see above).
+			if v.Int == 0 {
+				return NewStringDatum("-"), nil
+			}
+			if name := oidToBuiltinTypeName(uint32(v.Int)); name != "" {
+				return NewStringDatum(name), nil
+			}
+			// A user-defined enum/domain/composite/range/multirange
+			// type's pg_type OID is dynamically allocated; oidToBuiltinTypeName
+			// only knows PG's static OIDs, so resolve it here — previously
+			// this rendered the bare numeric OID (e.g. `atttypid::regtype`
+			// for a range-typed column showed "16422" instead of
+			// "myrange"), diverging from PG's regtypeout (regproc.c). The
+			// name is schema-qualified (with the type's ACTUAL schema) when
+			// that schema is not visible on the effective search_path — a
+			// per-schema predicate, unlike the fixed-"public" check the
+			// regproc/regoperator casts still use. DU-002 (M0110-0001)
+			// regtype/format_type unification follow-up; M0119-0006 slice B.
+			if uname, ok := userTypeNameForOID(ctx.Catalog, uint32(v.Int), func(s string) bool { return !RegObjectSchemaVisible(ctx, s) }); ok {
+				return NewStringDatum(uname), nil
+			}
+			return NewStringDatum(fmt.Sprintf("%d", v.Int)), nil
+		}
+	}
+	if strings.EqualFold(x.TargetType, "regtype[]") && ctx != nil {
+		// oidvector (space-separated OID strings) → type name array like [0:1]={text,date}
+		// Single-element oidvectors may arrive as KindInt (TypedVirtualCell
+		// parses single-OID oidvector columns to IntegerConst for numeric sort).
+		var oidParts []string
+		switch v.Kind {
+		case KindString:
+			sv := v.StringValue()
+			// A brace-delimited array LITERAL (name→OID direction, e.g.
+			// '{int4}'::regtype[]) is not an oidvector — it must fall
+			// through to evalCastTyped/evalCast's "regtype[]" arm below,
+			// which resolves each element via regIdentifierInput. Only
+			// genuine oidvector text (space-separated OIDs, no braces)
+			// takes this OID→name branch. M0134-0005 S07.
+			if len(sv) == 0 || sv[0] != '{' {
+				oidParts = strings.Fields(sv)
+			}
+		case KindInt:
+			oidParts = []string{fmt.Sprintf("%d", v.Int)}
+		}
+		if oidParts != nil {
+			if len(oidParts) == 0 {
+				return NewStringDatum("{}"), nil
+			}
+			names := make([]string, len(oidParts))
+			for i, p := range oidParts {
+				oid, err := strconv.ParseInt(p, 10, 64)
+				if err != nil {
+					names[i] = p
+					continue
+				}
+				if name := oidToBuiltinTypeName(uint32(oid)); name != "" {
+					names[i] = name
+				} else {
+					names[i] = p
+				}
+			}
+			result := fmt.Sprintf("[0:%d]={%s}", len(names)-1, strings.Join(names, ","))
+			return NewStringDatum(result), nil
+		}
+	}
+	if (strings.EqualFold(x.TargetType, "regrole") || strings.EqualFold(x.TargetType, "regnamespace")) && v.Kind == KindString && ctx != nil && ctx.Catalog != nil {
+		// regrolein: resolve the (possibly quoted) role name to its OID
+		// (42704 on a miss, '-' is InvalidOid, digits are an OID) through
+		// the shared reg* input port. The cast used to return the text
+		// itself, so 'nosuch'::regrole succeeded and ::oid on the result
+		// failed. The OID datum renders as the role name on output
+		// (regroleout). M0149-0001h1a12.
+		return regIdentifierInput(v, strings.ToLower(x.TargetType), ctx, x.Pos())
+	}
+	if strings.EqualFold(x.TargetType, "regclass") && ctx != nil && ctx.Catalog != nil {
+		// Scope every lookup below to the connection's own database
+		// namespace — mirrors every other per-dbOid site (e.g.
+		// operators_fk.go, operators_sequence.go). Without this, both cast
+		// directions silently resolved against DefaultDBOid only,
+		// regardless of which database the connection was actually on: an
+		// `<oid>::regclass` for a table in a distinct CREATE DATABASE'd
+		// dbOid rendered the bare numeric OID instead of the relation
+		// name, and `'name'::regclass` couldn't find that table's OID at
+		// all. M0122-0007 4e follow-up 33.
+		connDBOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+		switch v.Kind {
+		case KindInt:
+			// oid → regclass is a binary-coercible relabel (pg_cast
+			// 'b'): the value stays the OID, so it compares equal to
+			// 'name'::regclass (regIdentifierInput's OID datum) and
+			// renders as the relation name through regclassout on
+			// output. It used to become the name string here, so
+			// `relid::regclass = 't1'::regclass` was false
+			// (recovery/t/048, M0149-0033d).
+			_ = connDBOid
+			return NewIntDatum(v.Int), nil
+		case KindString:
+			// Delegate the whole NAME path to regIdentifierInput — the
+			// shared regclassin port (reg_identifier.go). This arm used to
+			// re-implement the parse+lookup inline and then FALL THROUGH on
+			// a miss, so `'nosuch'::regclass` silently returned the raw name
+			// string instead of regclassin's 42P01 (regproc.c:989
+			// RangeVarGetRelid(..., missing_ok=false)); the bogus regclass
+			// value only surfaced later as a nonsense
+			// `invalid input syntax for type oid` when psql's \sv cast it on
+			// to oid. Delegating also picks up parseDashOrOid
+			// (regproc.c:1865): `'-'::regclass` is InvalidOid and a
+			// pure-digit string is a numeric OID, neither of which is a name
+			// to resolve. Sibling of the heap-write/array/EXECUTE-parameter
+			// callers of the same primitive (Hard-won Rule #2). M0134-0168.
+			return regIdentifierInput(v, "regclass", ctx, x.Pos())
+		}
+	}
+	if strings.EqualFold(x.TargetType, "regdictionary") && ctx != nil && ctx.Catalog != nil {
+		// int → regdictionary resolves a pg_ts_dict OID to its bare name
+		// (no schema qualification, mirroring the regclass branch above).
+		// pg_dump's dumpTSConfig casts pg_ts_config_map.mapdict this way to
+		// re-emit ADD MAPPING's `WITH <dictname>` clause. DU-002 slice 446
+		// (M0119-0004).
+		if v.Kind == KindInt {
+			oid := uint32(v.Int)
+			for name, builtinOID := range catalog.BuiltinTSDictOID {
+				if builtinOID == oid {
+					return NewStringDatum(name), nil
+				}
+			}
+			if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
+				for _, ud := range im.ListUserTSDicts() {
+					if ud.OID == oid {
+						return NewStringDatum(ud.Name), nil
+					}
+				}
 			}
 		}
 	}
-	return nil
-}
-
-// domainCastWithTypmod reports a cast to a domain whose base type has a typmod,
-// with the equivalent cast to that base type. Built-in target names return at
-// once, so ordinary casts pay no catalog lookup.
-func domainCastWithTypmod(ctx *Context, x *optimizer.CastExpr) (*catalog.Domain, *optimizer.CastExpr) {
-	if x.Typmod != 0 || ctx == nil || ctx.Catalog == nil || x.TargetType == "" ||
-		catalog.TypeNameToOID(x.TargetType) != catalog.OIDText || strings.EqualFold(x.TargetType, "text") {
-		return nil, nil
+	// A cast to an enum type, or to an array of one, runs enum_in. An array
+	// literal may come without [] in the target type. M0097-0063.
+	if !v.IsNull() {
+		elem, isArray := strings.CutSuffix(x.TargetType, "[]")
+		if et, ok := enumInputType(ctx, elem); ok {
+			label := v.StringValue()
+			if isArray || strings.HasPrefix(label, "{") {
+				out, err := arrayInElems(ctx, elem, label, x.Pos())
+				if err != nil {
+					return NullDatum, err
+				}
+				return NewStringDatum(out), nil
+			}
+			sort, err := enumIn(ctx, et, label, x.Pos())
+			if err != nil {
+				return NullDatum, err
+			}
+			// KindEnum, for correct ORDER BY semantics.
+			return NewEnumDatum(sort, label), nil
+		}
 	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil, nil
+	// Bare `char`/CHARACTER (no explicit length) is grammar-synthesized to
+	// TargetType=="char" with Typmod==1 by the planner (mirroring bpchar's
+	// implicit length-1 default), which is indistinguishable at the string
+	// level from the quoted `"char"` identifier (pg_type OID 18, Typmod==0,
+	// a genuinely different fixed 1-byte internal type). Rename the former
+	// to "bpchar" for this call only so evalCast's OID-18-specific
+	// octal-escape/truncation branch fires solely for the true OID-18 form.
+	// M0122-0005.
+	castTargetType := x.TargetType
+	if castTargetType == "char" && x.Typmod > 0 {
+		castTargetType = "bpchar"
 	}
-	dom, ok := im.LookupDomain(x.TargetType, ctx.CurrentDatabaseOid)
-	if !ok {
-		return nil, nil
+	// integer::bit(n) / integer::bit varying(n): PG's bitfromint4/
+	// bitfromint8 (pg_cast int4→bit castfunc bit(int4,int4), varbit.c)
+	// convert the two's-complement register value into its binary-digit
+	// string, NOT a decimal rendering — evalCast has no int→bit arm at
+	// all today (falls through to a generic stringify, so `5::bit(32)`
+	// silently printed "5" instead of 32 zero/one digits). Handled here,
+	// ahead of evalCastTyped, because the bit width lives in x.Typmod,
+	// which evalCastTyped's (targetType, sourceType) signature has no
+	// slot for. Every hash*()::bit(32) probe in hash_func.sql routes
+	// through this path. M0134-0128.
+	if v.Kind == KindInt && (strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
+		srcWidth := 32
+		switch strings.ToLower(x.SourceType) {
+		case "int8", "bigint":
+			srcWidth = 64
+		case "int2", "smallint":
+			srcWidth = 16
+		}
+		n := int(x.Typmod)
+		if n <= 0 {
+			n = 1
+		}
+		return NewStringDatum(intToBitTypmodString(v.Int, srcWidth, n)), nil
 	}
-	base, ok := im.DomainBaseType(x.TargetType, ctx.CurrentDatabaseOid)
-	if !ok || len(base.Args) == 0 {
-		return nil, nil
+	// string::bit / string::bit varying: the pg_cast castfuncs bit() and
+	// varbit() (varbit.c) run the FULL bit_in input scan — the b/B and
+	// x/X prefix arms included (M0148-0001: this arm silently
+	// stringified, so `'B0101'::bit(4)` printed the raw text) — and THEN
+	// the typmod check at CAST time: bit() is the 22026 exact-match arm
+	// (varbit.c:207-213), varbit() the 22001 upper bound
+	// (varbit.c:508-514), against the SCANNED bit count (hex digits
+	// expand ×4). The same scan guards the assignment chokepoint
+	// (coerceTextLikeDatum's bit arms); this is its cast-time sibling
+	// (pattern_sibling_paths_must_agree).
+	// bit → bit(n) / bit varying(n) from a bit-typed source is the
+	// length coercion bit() / varbit() with isExplicit: an explicit cast
+	// zero-pads or truncates bit(n) and truncates bit varying(n), where
+	// an implicit one keeps the length checks below. M0149-0001h1a1.
+	if isB, isVB := isBitSourceType(x.SourceType); (isB || isVB) && x.Explicit && x.Typmod > 0 && v.Kind == KindString &&
+		(strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
+		return NewStringDatum(bitExplicitLength(v.StringValue(), int(x.Typmod), strings.EqualFold(castTargetType, "bit"))), nil
 	}
-	// Input to the base type first, then the explicit length coercion, as PG
-	// coerces to a domain: an over-long bit string is truncated, not rejected.
-	input := *x
-	input.TargetType = base.Name
-	cast := *x
-	cast.Operand = &input
-	cast.TargetType = base.Name
-	cast.SourceType = base.Name
-	cast.Explicit = true
-	cast.Typmod = optimizer.EncodeCastTypmod(base.Name, base.Args)
-	if len(base.Args) == 1 && (strings.EqualFold(base.Name, "numeric") || strings.EqualFold(base.Name, "decimal")) {
-		cast.Typmod = base.Args[0] << 16 // numeric(p) has scale 0
+	if v.Kind == KindString && (strings.EqualFold(castTargetType, "bit") || strings.EqualFold(castTargetType, "varbit") || strings.EqualFold(castTargetType, "bit varying")) {
+		digits, berr := scanBitInput(v.StringValue())
+		if berr != nil {
+			// bit_in's errposition is the literal's location when the
+			// input is a literal, else the cast's.
+			berr.Pos = x.Pos()
+			if sc, lit := x.Operand.(*optimizer.StringConst); lit {
+				berr.Pos = sc.Pos()
+			}
+			return Datum{}, berr
+		}
+		// An explicit cast from a string ('10'::bit(4), bit(4) '10',
+		// textcol::bit(4)) reads the value with typmod -1 (bit_in, or
+		// CoerceViaIO) and then applies the length coercion with
+		// isExplicit, as coerce_type does: pad or truncate bit(n),
+		// truncate bit varying(n). Assignment keeps the length errors
+		// below. M0149-0001h1a83.
+		if n := int(x.Typmod); n > 0 && x.Explicit {
+			return NewStringDatum(bitExplicitLength(digits, n, strings.EqualFold(castTargetType, "bit"))), nil
+		}
+		if n := int(x.Typmod); n > 0 {
+			if strings.EqualFold(castTargetType, "bit") {
+				if len(digits) != n {
+					return Datum{}, &ExecError{Code: "22026", Pos: x.Pos(),
+						Message: fmt.Sprintf("bit string length %d does not match type bit(%d)", len(digits), n)}
+				}
+			} else if len(digits) > n {
+				return Datum{}, &ExecError{Code: "22001", Pos: x.Pos(),
+					Message: fmt.Sprintf("bit string too long for type bit varying(%d)", n)}
+			}
+		}
+		return NewStringDatum(digits), nil
 	}
-	return dom, &cast
+	// money → a text type is the type's output function, cash_out
+	// ("$12.34"), not the scale-2 numeric goopg carries the value as.
+	// M0149-0001k5.
+	// bit → int4 / int8 (bittoint4 / bittoint8); no bit → int2 and no
+	// bit varying → integer cast. M0149-0001h1a1.
+	if d, ok, err := bitStringCast(v, x.SourceType, castTargetType, x.Pos()); ok {
+		return d, err
+	}
+	if isMoneyTypeName(x.SourceType) && !v.IsNull() {
+		switch strings.ToLower(castTargetType) {
+		case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
+			return evalCastTyped(NewStringDatum(MoneyTextConv(v, moneyConvFromCtx(ctx))), castTargetType, "text", x.Pos(), ctx)
+		}
+	}
+	// A failing literal is reported at the literal, as PG does when it
+	// coerces the constant at parse time.
+	castPos := x.Pos()
+	if lit, isLit := x.Operand.(*optimizer.StringConst); isLit {
+		castPos = lit.Pos()
+	}
+	result, err := evalCastTyped(v, castTargetType, x.SourceType, castPos, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	// Apply varchar(n)/bpchar(n)/char(n) typmod: truncate to the declared
+	// length. PostgreSQL's explicit (::) cast truncates silently rather
+	// than raising 22001 (that error is assignment/INSERT-coercion-only,
+	// already enforced separately by codec.go's coerceTextLikeDatum) —
+	// verified against real PG 18.3: `'abcdef'::varchar(3)` → 'abc', no
+	// error. castTargetType (not x.TargetType) is used so the
+	// bare-`char`-synthesized-to-"bpchar" rename above is truncated too,
+	// while the quoted OID-18 `"char"` form (Typmod==0, already handled
+	// above) is unaffected. M0122-0005.
+	//
+	// bpchar/char then RIGHT-PAD the truncated value to the declared
+	// length, exactly as upstream's `bpchar()` coercion does
+	// (postgres/src/backend/utils/adt/varchar.c) — varchar does not.
+	// This padding used to be skipped, and the comment here used to say
+	// goopg had "no distinct padded representation for bpchar" because
+	// storage trimmed it too. M0143-0007b's slice 1 flipped storage to
+	// blank-pad, which made that reasoning obsolete and left the cast as
+	// the ONLY bpchar producer still emitting a trimmed image. Two
+	// upstream regress cases caught the resulting asymmetry
+	// (AI-20260922-004850-016): `union`, where
+	// `SELECT CAST(f1 AS char(4)) FROM VARCHAR_TBL UNION SELECT f1 FROM
+	// CHAR_TBL` stopped de-duplicating because the cast produced 'a'
+	// while the stored column held 'a   ', so equal values compared
+	// unequal and every row was emitted twice; and the `char` case's own
+	// width assertions. A producer of a padded type must pad, or the
+	// value has two representations and every equality over it is
+	// unreliable.
+	if x.Typmod > 0 && result.Kind == KindString {
+		switch castTargetType {
+		case "varchar", "bpchar", "char", "character":
+			n := int(x.Typmod)
+			runes := []rune(result.StringValue())
+			if len(runes) > n {
+				result = NewStringDatum(string(runes[:n]))
+			}
+			if castTargetType != "varchar" {
+				result = NewStringDatum(catalog.PadBpchar(
+					catalog.Type{Name: "bpchar", Args: []int64{int64(n)}},
+					result.StringValue()))
+			}
+		}
+	}
+	// Apply the numeric(P,S) typmod as numeric()/apply_typmod does:
+	// round to S and raise 22003 when the result needs more than P-S
+	// integer digits or is infinite. Typmod is encoded as (P<<16)|S by
+	// the planner's encodeTypmod. M0149-0001l: this used to round only,
+	// with no precision check.
+	if x.Typmod > 0 {
+		switch strings.ToLower(x.TargetType) {
+		case "numeric", "decimal":
+			prec, scale := int(x.Typmod>>16), int(int16(x.Typmod&0xFFFF))
+			if prec > 0 {
+				r, terr := applyNumericTypmod(result, prec, scale)
+				if terr != nil {
+					return Datum{}, terr
+				}
+				result = r
+			} else if scale >= 0 && scale <= 38 {
+				result = roundNumericToScale(result, int16(scale))
+			}
+		}
+	}
+	// Apply typmod precision for time/timetz casts (e.g., ::timetz(4)).
+	// Upstream time_in/timetz_in round the fractional seconds half away from
+	// zero via AdjustTimeForTypmod (date.c:1710), so `'23:59:59.999999'::time(2)`
+	// is 24:00:00, not the truncated 23:59:59.99 the old ns-division here
+	// produced. M0119-0006 (62nd slice).
+	if prec, ok := x.FractionalPrecision(); ok {
+		switch strings.ToLower(x.TargetType) {
+		case "time", "timetz", "time without time zone", "time with time zone":
+			result = roundTimeDatumToPrecision(result, prec)
+		default:
+			result = roundTimestampDatumToPrecision(result, prec)
+		}
+	}
+	return result, nil
 }
 
 // userTypeNameForOID resolves a dynamically-allocated pg_type OID (one goopg
