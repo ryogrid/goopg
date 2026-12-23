@@ -134,6 +134,10 @@ func planPanicAsError(err *error) {
 	if r == nil {
 		return
 	}
+	if i, ok := r.(interrupted); ok {
+		*err = i.planError()
+		return
+	}
 	slog.Error("panic in the planner", "panic", r, "stack", string(debug.Stack()))
 	*err = &PlanError{Code: "XX000", Message: fmt.Sprint(r)}
 }
@@ -1444,6 +1448,7 @@ func setOpBindsTighter(inner, outer parser.SetOpType) bool {
 // its GOOPG_JOINTREE_PIPELINE selection knob were deleted by M0145-0008's
 // legacy-deletion slices.
 func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSet PlannerSettings, scope *rtableScope) (Node, error) {
+	checkInterrupts(plannerSet.ctx)
 	cat = withPlanState(cat) // P0-E8: idempotent; a direct caller still gets one scope below
 	change := changeOf(cat, s)
 	if st := mustPlanState(cat); st.passLock.strength != 0 || st.passGroup != nil || len(s.Locking) > 0 || st.lock.inherited.strength != 0 || st.lock.clauses != nil {

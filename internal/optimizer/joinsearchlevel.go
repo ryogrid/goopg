@@ -573,6 +573,7 @@ func (s *searchCtx) makeRelsByClauselessJoins(old *RelOptInfo, others []*RelOptI
 // Each becomes real work when the pin relaxes; none of them can fire while it
 // holds.
 func (s *searchCtx) makeJoinRel(rel1, rel2 *RelOptInfo) (*RelOptInfo, error) {
+	checkInterrupts(s.cp.ctx)
 	if rel1 == nil || rel2 == nil {
 		return nil, fmt.Errorf("join search: nil input rel")
 	}

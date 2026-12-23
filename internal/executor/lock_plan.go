@@ -193,7 +193,18 @@ func (defs relDefinitions) keepPlan(ctx *Context, rels []optimizer.PlanRelation)
 // one, and locks its relations. ctx must be the function call's own: a table
 // rewritten since the outer statement began needs a newer snapshot.
 func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
-	return planLocked(ctx, func() (optimizer.Node, error) { return optimizer.Plan(stmt, ctxPlanCatalog(ctx)) })
+	return planLocked(ctx, func() (optimizer.Node, error) { return planInStatement(ctx, stmt, ctxPlanCatalog(ctx)) })
+}
+
+// planInStatement plans a query of ctx's statement, with which it ends.
+func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
+	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.DefaultPlannerSettings().WithContext(ctx.Ctx))
+	if err != nil {
+		if canceled := checkInterrupts(ctx); canceled != nil {
+			return nil, canceled
+		}
+	}
+	return node, err
 }
 
 // planLocked makes a plan and locks its relations.
