@@ -84,6 +84,8 @@ SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE
 \plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y
 SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y
 SELECT x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE OF x
+SELECT x.id FROM t1 x WHERE x.id < 5 AND EXISTS (SELECT 1 FROM t2 y WHERE y.id = x.id) FOR UPDATE
+SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.id = l.a) FOR UPDATE
 # parameters
 SELECT l.a, (SELECT y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = l.a) FROM loc l
 \ext SELECT x.id, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = $1::int | 4
@@ -113,3 +115,20 @@ RESET ROLE
 SELECT x.id, y.n FROM t1 x JOIN bad y ON x.id = y.id
 SELECT x.id, z.n FROM t1 x LEFT JOIN bad AS z(id, n) ON x.id = z.id
 SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id AND 1 / (x.id - y.id) > 0
+# columns by relation, not by name
+SELECT x.id, y.id FROM t1 x JOIN (SELECT * FROM t2 WHERE a < 3) y ON x.id = y.id
+SELECT x.id, s.id, u.a FROM t1 x JOIN (SELECT id FROM t2 WHERE a > 0) s ON x.id = s.id JOIN (SELECT id AS a FROM t3 WHERE d > 'd') u ON u.a = s.id
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE EXISTS (SELECT 1 FROM loc a WHERE b = 'l' || y.w)
+SELECT x.id, (SELECT max(b) FROM loc WHERE a = x.a) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT s.a, s.k FROM (SELECT x.id AS a, y.w AS k FROM t1 x JOIN t2 y ON x.id = y.a WHERE x.b <> y.c) s WHERE s.k > 1
+SELECT x.id, z.d FROM t1 x JOIN t3 z ON x.id = z.id JOIN LATERAL (SELECT c, a FROM t2 WHERE t2.id = x.a) y ON y.a = z.a ORDER BY z.a
+SELECT s.id FROM (SELECT q.id, q.a FROM (SELECT y.id, y.a FROM t2 y JOIN t3 z ON y.w = z.id WHERE y.c <> z.d OR z.a = y.a) q WHERE q.a > 0) s JOIN t1 x ON x.id = s.id
+SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a
+SELECT x.id, (SELECT count(*) FROM (SELECT 1 FROM loc GROUP BY GROUPING SETS ((x.a), ())) s) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT y.a FROM (SELECT y.c AS a) q) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT row(x) IS NULL) FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5
+SELECT x.id, (SELECT count(s.v) FROM loc JOIN LATERAL (SELECT loc.a + x.a AS v) s ON true) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT max(b) FROM loc ORDER BY max(b) || x.b) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id, (SELECT sum(l.a) OVER (PARTITION BY x.a) FROM loc l LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id
+SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1

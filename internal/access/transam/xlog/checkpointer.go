@@ -176,10 +176,7 @@ type CheckpointerConfig struct {
 
 	// NextMultiXactFn, when non-nil, reports the multixact allocator's
 	// next-to-assign MultiXactId, its next member offset, and the oldest
-	// MultiXactId still needed. goopg's store never truncates, so oldest
-	// stays FirstMultiXactId; the seam exists so pg_control stops
-	// claiming nextMulti = 1 on a cluster that has created multixacts
-	// (M0131-S18.4). nil keeps FirstMultiXactId/0/FirstMultiXactId.
+	// MultiXactId still needed. nil gives FirstMultiXactId/0/FirstMultiXactId.
 	NextMultiXactFn func() (next, nextOffset, oldest uint32)
 
 	// PostCheckpointFn, when non-nil, is called at the end of each
@@ -627,14 +624,6 @@ func (c *Checkpointer) SetArchiveCleanupCommandSource(fn func() string) {
 
 func (c *Checkpointer) SetRetainer(r Retainer) {
 	c.retainer = r
-}
-
-// SetNextMultiXactFn installs the multixact-counter hook (M0131-S18.4).
-// A setter rather than a CheckpointerConfig literal because the
-// process-shared multixact store is created in cmd/goopg after
-// initdb.Open has already built the checkpointer. Call before Run starts.
-func (c *Checkpointer) SetNextMultiXactFn(fn func() (next, nextOffset, oldest uint32)) {
-	c.cfg.NextMultiXactFn = fn
 }
 
 // SetCompletionTarget updates the spread fraction (0 disables

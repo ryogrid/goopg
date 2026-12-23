@@ -39,7 +39,7 @@ import "github.com/goopg/goopg/internal/parser"
 // inner holds the conjuncts the seam's closure already ran over (WHERE
 // equalities, no outer ON quals); tail holds what joined the list after it —
 // the semijoin quals among them. Equalities that would equate two members
-// outside the RHS, or two members inside it, are not returned (deferral
+// outside the RHS, two members inside it, or the RHSs of two semijoins, are not returned (deferral
 // ledger M0146-0127).
 func semiRHSImpliedEqualities(inner, tail []Expr, spans []leafSpan, joinInfo []*SpecialJoinInfo, nullable RelSet) ([]Expr, map[Expr]Expr) {
 	var rhsSets []RelSet
@@ -105,7 +105,9 @@ func semiRHSImpliedEqualities(inner, tail []Expr, spans []leafSpan, joinInfo []*
 	var derived []Expr
 	out := map[Expr]Expr{}
 	for _, d := range inferTransitiveEqualities(closureIn) {
-		if rhsSide, _, _, ok := split(d); ok {
+		// Between two semijoin RHSs neither column is left once its semijoin is
+		// done, and each is equal to a column of the preserved side.
+		if rhsSide, other, _, ok := split(d); ok && rhsOf(other) == 0 {
 			derived = append(derived, d)
 			out[d] = rhsSide
 		}

@@ -51,9 +51,16 @@ func (o *scalarFuncScanOp) Next() (TupleSlot, error) {
 		return SlotFromRow(nil, make(Row, len(sch))), nil
 	}
 	if len(sch) > 1 && val.Kind == KindString {
-		row, err := functionResultRow(val.StringValue(), sch, o.ctx)
+		row, err := functionResultRow(o.ctx, val.StringValue(), sch)
 		if err != nil {
 			return nil, err
+		}
+		return SlotFromRow(nil, row), nil
+	}
+	if len(sch) > 1 && val.IsNull() {
+		row := make(Row, len(sch))
+		for i := range row {
+			row[i] = NullDatum
 		}
 		return SlotFromRow(nil, row), nil
 	}

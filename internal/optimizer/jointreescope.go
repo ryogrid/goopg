@@ -97,6 +97,14 @@ func (t *jtScopeTable) addLeaf(n Node, synthetic bool) {
 	t.leaves = append(t.leaves, jtScopeLeaf{node: n, synthetic: synthetic})
 }
 
+func (t *jtScopeTable) replaceLeaf(from, to Node) {
+	for i := range t.leaves {
+		if t.leaves[i].node == from {
+			t.leaves[i].node = to
+		}
+	}
+}
+
 // jtScopeAddJoin records one built join node and appends its right subtree's
 // leaf. Mirrors the walk's dispatch on `jn.Type`:
 //

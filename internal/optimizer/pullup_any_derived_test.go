@@ -33,7 +33,7 @@ func TestPullUpAnyDerivedBody(t *testing.T) {
 		sql := tc.sql
 		t.Run(name, func(t *testing.T) {
 			cat := jtpCatalog(t)
-			delete(sublinkRouteCounts, spineRoutePosthoc)
+			delete(sublinkRouteCounts, spineRouteKept)
 			delete(sublinkRouteCounts, spineRouteJointree)
 			node := planOnPipeline(t, sql, cat)
 			if n := sublinkRouteCounts[spineRouteJointree]; n != 1 {
@@ -47,23 +47,6 @@ func TestPullUpAnyDerivedBody(t *testing.T) {
 				t.Fatalf("a distinct derived body kept its %v join; reduce_unique_semijoins should make it an inner join; tree: %s", j.Type, describePlanTree(node))
 			}
 		})
-	}
-}
-
-// TestPullUpAnyDerivedBodyDeclines pins the one PG case the arm refuses: a
-// correlated body, which PG pulls up as a LATERAL subquery RTE and goopg's
-// search cannot parameterise. It must keep the post-hoc route (and so its
-// values), not enter the search with an unbound outer reference.
-func TestPullUpAnyDerivedBodyDeclines(t *testing.T) {
-	cat := jtpCatalog(t)
-	delete(sublinkRouteCounts, spineRoutePosthoc)
-	delete(sublinkRouteCounts, spineRouteJointree)
-	sql := `select tag from jtp_o where k in (select max(j) from jtp_i where v = k group by v)`
-	if planOnPipeline(t, sql, cat) == nil {
-		t.Fatal("declined pull-up returned a nil plan")
-	}
-	if n := sublinkRouteCounts[spineRouteJointree]; n != 0 {
-		t.Errorf("pull-up engaged %d times on a correlated derived body", n)
 	}
 }
 

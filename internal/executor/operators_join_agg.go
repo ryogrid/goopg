@@ -503,12 +503,6 @@ func (o *joinOp) Open(ctx *Context) error {
 		case optimizer.JoinAlgoHash:
 			return o.openLazyHashJoin(ctx)
 		case optimizer.JoinAlgoNestedLoop:
-			if o.plan.Predicate == nil {
-				// A keyless semi/anti with no predicate would be an
-				// unconditional cross semi — the planner never builds
-				// it (unnestExistsExpr's belt); refuse loudly.
-				return fmt.Errorf("internal error: nested-loop semi/anti join without a predicate")
-			}
 			// M0127-P4.3: streams, like every other nested loop. The old
 			// drain of BOTH sides is gone; the keyless early-out is what the
 			// Materialize's lazy fill exists for (07 §4). No ctid capture —
@@ -622,6 +616,16 @@ func (o *joinOp) nextMerge() (TupleSlot, error) {
 // by a parent Join.Lateral. M0103-0008.
 type lateralBindable interface {
 	BindLateralOuter(slot SlotView)
+}
+
+// asLateralBindable finds the operator that binds the row, which EXPLAIN ANALYZE
+// wraps in another.
+func asLateralBindable(op Operator) (lateralBindable, bool) {
+	if w, ok := op.(*instrumentedOp); ok {
+		op = w.inner
+	}
+	b, ok := op.(lateralBindable)
+	return b, ok
 }
 
 // openLazyHashJoin builds a hash table from the build side and sets
@@ -2168,7 +2172,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 		// sufficient — the planner may have lifted residual
 		// non-equi conjuncts (e.g. Q21's
 		// `l3.l_suppkey <> l1.l_suppkey`) onto the join Predicate
-		// via unnestExistsExpr's M0062-0005 residual lift. Without
+		// (M0062-0005). Without
 		// re-evaluating the Predicate per match, Anti silently
 		// over-excludes (every l1 self-matches a late l3 hash
 		// entry where l3=l1, so the residual is essential to
@@ -2310,11 +2314,11 @@ func (o *joinOp) Schema() optimizer.Schema { return o.schema }
 // lateral join, which binds to its own left sibling (the planner's
 // nodeReferencesOuter makes the same split). M0149-0062a.
 func (o *joinOp) BindLateralOuter(slot SlotView) {
-	if b, ok := o.left.(lateralBindable); ok {
+	if b, ok := asLateralBindable(o.left); ok {
 		b.BindLateralOuter(slot)
 	}
 	if !o.plan.Lateral {
-		if b, ok := o.right.(lateralBindable); ok {
+		if b, ok := asLateralBindable(o.right); ok {
 			b.BindLateralOuter(slot)
 		}
 	}

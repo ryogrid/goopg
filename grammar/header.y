@@ -34,6 +34,8 @@ import (
 	stmts  []Stmt    // statement lists (root)
 	expr   Expr      // expression productions
 	targets []ResTarget
+	returning returningClause
+	retopts []ReturningOption
 	rt     ResTarget
 	rvar   RangeVar
 	rvars   []RangeVar
@@ -46,6 +48,8 @@ import (
 	exprs   []Expr
 	tfr     *TableFuncRef
 	rfes    []RowsFromEntry
+	cdef    ColumnDefinition
+	cdefs   []ColumnDefinition
 	vrows   [][]Expr
 	ctes    []*CommonTableExpr
 	withc   *WithClause

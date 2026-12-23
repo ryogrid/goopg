@@ -57,11 +57,8 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`EXECUTE p(3, 1)`,
 	},
 	"the columns that only ORDER BY needs are fetched differently": {
-		`SELECT x.id, exists(SELECT 1 FROM loc WHERE a = 100) FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY 1 LIMIT 2`,
 		`\plan SELECT count(*) FROM (SELECT a FROM t1 ORDER BY id LIMIT 3) s`,
 		`SELECT count(*) FROM (SELECT a FROM t1 ORDER BY id LIMIT 3) s`,
-		`\plan SELECT id FROM t1 ORDER BY id LIMIT (SELECT min(a) + 1 FROM loc)`,
-		`SELECT id FROM t1 ORDER BY id LIMIT (SELECT min(a) + 1 FROM loc)`,
 	},
 	"the scans start or end in another order": {
 		`SELECT x.a, count(*), sum(y.w) FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.a ORDER BY x.a`,

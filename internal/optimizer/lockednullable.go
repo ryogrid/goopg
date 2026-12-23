@@ -10,8 +10,12 @@ import (
 
 // checkLockedNullable is the check of make_outerjoininfo (initsplan.c): no
 // locked relation may be on the nullable side of an outer join that
-// reduceOuterJoins has left.
+// reduceOuterJoins has left. A WHERE clause outside of this subquery or view would
+// count, too; there the error is left out.
 func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) error {
+	if lock.inherited.filtered {
+		return nil
+	}
 	left := []parser.RangeVar{it.Base}
 	for _, j := range it.Joins {
 		var nullable []parser.RangeVar
@@ -24,7 +28,7 @@ func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBin
 		for _, rv := range nullable {
 			if m := rowMarkOf(rv, lock, bindings, cat); m.strength != 0 {
 				return &PlanError{Pos: -1, Code: "0A000",
-					Message: lockStrengthSQL(m.parsed) + " cannot be applied to the nullable side of an outer join"}
+					Message: m.parsed.String() + " cannot be applied to the nullable side of an outer join"}
 			}
 		}
 		if inner, ok := j.Right.GroupedJoin(); ok {
@@ -40,7 +44,11 @@ func checkLockedNullable(it parser.FromExpr, lock lockScope, bindings []rangeBin
 // rowMarkOf is the lock on a FROM item, or on one inside it for a join in
 // parentheses.
 func rowMarkOf(rv parser.RangeVar, lock lockScope, bindings []rangeBinding, cat catalog.Catalog) inheritedLock {
-	if rv.GroupedJoinUnaliased {
+	if rv.InParentheses() {
+		if !rv.GroupedJoinUnaliased {
+			// An alias does not hide the tables from OF.
+			lock = lockScope{inherited: lock.passTo(rv.Alias), clauses: lock.clauses}
+		}
 		for _, in := range rv.Subquery.From {
 			if m := rowMarkOf(in, lock, bindings, cat); m.strength != 0 {
 				return m
@@ -80,4 +88,15 @@ func locksRows(rv parser.RangeVar, cat catalog.Catalog) bool {
 		}
 		return false
 	}
+}
+
+// withClausesOf adds the locking clauses with names to s.
+func withClausesOf(s *parser.SelectStmt, clauses []*parser.LockingClause) *parser.SelectStmt {
+	out := *s
+	for _, lc := range clauses {
+		if len(lc.Targets) > 0 {
+			out.Locking = append(slices.Clone(out.Locking), lc)
+		}
+	}
+	return &out
 }

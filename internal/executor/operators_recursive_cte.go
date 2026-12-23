@@ -131,8 +131,7 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 				return nil, err
 			}
 			row := slotRow(slot)
-			r := make(Row, len(row))
-			copy(r, row)
+			r := cloneRowOwned(row)
 			if !o.plan.UnionAll {
 				key := rowKeyTrimmed(r, nil, o.colTrims)
 				if o.seen[key] {
@@ -196,8 +195,7 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 				}
 			}
 			row := slotRow(slot)
-			r := make(Row, len(row))
-			copy(r, row)
+			r := cloneRowOwned(row)
 			if !o.plan.UnionAll {
 				// UNION semantics: only keep rows not already seen.
 				key := rowKeyTrimmed(r, nil, o.colTrims)

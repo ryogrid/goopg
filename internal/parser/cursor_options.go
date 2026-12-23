@@ -2,13 +2,18 @@ package parser
 
 import "strings"
 
-// CursorWithHold reports whether the DECLARE CURSOR statement that starts at
-// byte pos of sql has WITH HOLD (gram.y opt_hold). The grammar accepts the
-// clause but does not keep it in DeclareCursorStmt, so it is read back from the
-// text: everything between CURSOR and FOR is opt_hold.
-func CursorWithHold(sql string, pos int) bool {
+// CursorOptions are the words of a DECLARE CURSOR statement around its name.
+type CursorOptions struct {
+	Hold, Scroll bool
+}
+
+// ReadCursorOptions reads the options of the DECLARE CURSOR statement that
+// starts at byte pos of sql (gram.y cursor_options, opt_hold). The grammar
+// accepts them but does not keep them in DeclareCursorStmt, so they are read
+// back from the text: everything between CURSOR and FOR is opt_hold.
+func ReadCursorOptions(sql string, pos int) (o CursorOptions) {
 	if pos < 0 || pos > len(sql) {
-		return false
+		return o
 	}
 	l := &lexer{src: sql, pos: pos}
 	word := func() string {
@@ -19,16 +24,20 @@ func CursorWithHold(sql string, pos int) bool {
 		return strings.ToLower(t.Value)
 	}
 	if word() != "declare" {
-		return false
+		return o
 	}
 	// The name, which may be quoted or spelled "cursor".
 	if _, err := l.next(); err != nil {
-		return false
+		return o
 	}
-	for w := word(); w != "cursor"; w = word() {
-		if w == "" {
-			return false
+	for w, before := word(), ""; w != "cursor"; w, before = word(), w {
+		switch w {
+		case "":
+			return CursorOptions{}
+		case "scroll":
+			o.Scroll = before != "no"
 		}
 	}
-	return word() == "with" && word() == "hold"
+	o.Hold = word() == "with" && word() == "hold"
+	return o
 }

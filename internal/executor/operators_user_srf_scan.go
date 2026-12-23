@@ -48,6 +48,11 @@ func (o *userSrfScanOp) Open(ctx *Context) error {
 		args[i] = d
 	}
 	o.rows, o.records, o.idx = nil, nil, 0
+	if o.plan.RecordColumns != nil {
+		var err error
+		o.records, err = callRecordFunction(ctx, r, args, o.plan.RecordColumns, o.plan.Pos())
+		return err
+	}
 	if r.Language == "c" {
 		var err error
 		o.records, err = evalCFunctionSetof(r, args, ctx)
@@ -87,7 +92,7 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 		return asSlot(sch, make(Row, len(sch))), nil
 	}
 	if len(sch) > 1 && d.Kind == KindString {
-		row, err := functionResultRow(d.StringValue(), sch, o.ctx)
+		row, err := functionResultRow(o.ctx, d.StringValue(), sch)
 		if err != nil {
 			return nil, err
 		}
@@ -96,24 +101,30 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 	return asSlot(sch, Row{d}), nil
 }
 
-// functionResultRow makes the columns of a function in FROM of its composite
-// result, which the function's evaluation returns as text.
-func functionResultRow(s string, sch optimizer.Schema, ctx *Context) (Row, error) {
-	row := decomposeCompositeText(s, len(sch))
+// functionResultRow is the columns of a function's record, as values of their
+// types: as text, amounts would sort 11 before 2.
+func functionResultRow(ctx *Context, text string, sch optimizer.Schema) (Row, error) {
+	row := decomposeCompositeText(text, len(sch))
 	for i := range row {
-		var err error
-		if row[i], err = CoerceParamToDeclaredType(row[i], typeSpelling(sch[i].Type), ctx); err != nil {
-			return nil, err
+		if t := sch[i].Type; t.Name != "" && t.Name != "record" && t.Name != "unknown" {
+			var err error
+			if row[i], err = CoerceParamToDeclaredType(row[i], typeSpelling(t), ctx); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return row, nil
 }
 
 func typeSpelling(t catalog.Type) string {
-	if t.IsArray && !strings.HasSuffix(t.Name, "[]") {
-		return t.Name + "[]"
+	name := t.Name
+	if name == "char" && len(t.Args) > 0 {
+		name = "bpchar" // char(n); "char" alone is the type of one byte
 	}
-	return t.Name
+	if t.IsArray && !strings.HasSuffix(name, "[]") {
+		name += "[]"
+	}
+	return name
 }
 
 // decomposeCompositeText splits a PostgreSQL composite literal "(v1,v2,...)"

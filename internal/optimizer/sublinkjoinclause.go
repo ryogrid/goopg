@@ -1,11 +1,6 @@
 package optimizer
 
-import (
-	"strings"
-
-	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
-)
+import "strings"
 
 // sublinkjoinclause.go: the correlated sublinks in the clauses of a join search.
 //
@@ -34,7 +29,7 @@ func lowerClauseSublinks(clauses []Expr, where bool, scans []Node, spans []leafS
 	}
 	var out []Expr
 	for i, c := range clauses {
-		if !sublinkReadsRow(c) || where && postSearchUnnests(c, ctx.cat) {
+		if !sublinkReadsRow(c) {
 			continue
 		}
 		cl, ok := cloneExprRefs(c, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr { return n }})
@@ -54,25 +49,6 @@ func lowerClauseSublinks(clauses []Expr, where bool, scans []Node, spans []leafS
 		return clauses
 	}
 	return out
-}
-
-// postSearchUnnests reports whether unnestSubqueriesInPlan makes a join of the
-// clause c.
-func postSearchUnnests(c Expr, cat catalog.Catalog) bool {
-	if !subqueryUnnestEnabled() {
-		return false
-	}
-	negated := false
-	if u, isNot := c.(*UnaryOp); isNot && u.Op == parser.OpNot {
-		c, negated = u.Operand, true
-	}
-	switch x := c.(type) {
-	case *InExpr:
-		return !negated && canUnnestInExpr(x, cat)
-	case *ExistsExpr:
-		return canUnnestExistsExpr(x, cat)
-	}
-	return false
 }
 
 // exprCarriesSublink reports whether e holds a sublink at this scope. Such a

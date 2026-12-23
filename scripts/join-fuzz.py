@@ -12,7 +12,7 @@ or $PSQL. Environment:
     K=4       shrink the first K queries of each class
     BIG=1     also use t5 (3000 rows), and keys that mix two query levels
     NO=a,b    leave out: outeragg sublink outeron subq group union full lateral
-              distinct
+              distinct row
     SET=a;b   settings for goopg, e.g. "set enable_hashjoin=off"
     LOG=file  write every query that differs
 
@@ -102,7 +102,9 @@ def newa():
 def pick(l): return R.choice(l)
 def col(sc):
     a,cs=pick(sc); return f'{a}.{pick(cs)}'
+def row(sc): return pick(sc)[0]
 def scal(sc,outer,d,simple=False):
+    if on('row') and R.random()<.05: return N(['length(',row(outer if outer and R.random()<.2 else sc),'::text)'],[col(sc),'1'])
     x=R.random()
     if x<.72 or simple:
         if outer and R.random()<.25: return N([col(outer)],['1'])
@@ -128,6 +130,9 @@ def scalsub(sc,outer,d):
         return N(['(select ',o,' from ',f,w,' order by 1 limit 1)'],['1',col(sc)])
     return N(['(select ',tgt,' from ',f,w,')'],['1'])
 def cond(sc,outer,d):
+    if on('row') and R.random()<.07:
+        a,b=row(sc),row(sc+outer)
+        return pick([N([a,' is ',pick(['','not ']),'null'],['true','false']),N([a,'::text ',pick(['=','is distinct from']),' ',b,'::text'],['true','false'])])
     x=R.random()
     if x<.38:
         a,b=scal(sc,outer,d),scal(sc,outer,d); return N([a,pick([' = ',' = ',' = ',' < ',' <> ',' <= ']),b],['true','false'])
@@ -210,7 +215,7 @@ def query():
     t=[]
     k=R.choice([1,2,3,4])
     for i in range(k):
-        x=scal(sc,[],1); t.append(N([', ' if i else '',x],[] if i==0 else ['']))
+        x=N([row(sc)],['1']) if on('row') and R.random()<.1 else scal(sc,[],1); t.append(N([', ' if i else '',x],[] if i==0 else ['']))
     if R.random()<.12 and on('distinct'): return N(['select ',N(['distinct '],['']),*t,' from ',f,w])
     return N(['select ',*t,' from ',f,w])
 

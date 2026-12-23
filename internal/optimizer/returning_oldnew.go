@@ -2,16 +2,28 @@ package optimizer
 
 import (
 	"reflect"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/analyzer"
 )
 
 // resolveReturning resolves the RETURNING list of an INSERT, UPDATE or DELETE
 // whose target is the first relation of ctx. It is transformReturningClause:
 // `old` and `new` name the row before and after the change, unless a relation
-// of the statement has that name. The third result is Insert.OldNewAt.
-func resolveReturning(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, Schema, int, error) {
+// of the statement has that name, or the names that the options give them. The
+// third result is Insert.OldNewAt.
+func resolveReturning(targets []parser.ResTarget, options []parser.ReturningOption, ctx *resolveContext) ([]Expr, Schema, int, error) {
+	return resolveReturningOf(targets, options, ctx, ctx.bindings[0])
+}
+
+// resolveReturningOf is resolveReturning for any place of the target in ctx.
+func resolveReturningOf(targets []parser.ResTarget, options []parser.ReturningOption, ctx *resolveContext, target rangeBinding) ([]Expr, Schema, int, error) {
+	names, err := returningNames(options, ctx.bindings)
+	if err != nil {
+		return nil, nil, 0, err
+	}
 	var refs foreignRefs
 	for _, t := range targets {
 		refs.collect(reflect.ValueOf(t.Expr), false)
@@ -27,19 +39,19 @@ func resolveReturning(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, 
 		next = max(next, b.sourceIdx)
 	}
 	wanted := false
-	for i, name := range []string{"old", "new"} {
-		if !refs.names(name) || relationNamed(bindings, name) {
+	for i, name := range names {
+		if name == "" || !refs.names(name) {
 			continue
 		}
 		wanted = true
-		b := bindings[0]
+		b := target
 		n := len(b.table.Columns)
 		ctx.bindings = append(ctx.bindings, rangeBinding{table: b.table, star: b.star, view: b.view, alias: name, offset: at + i*(n+1),
 			sourceIdx: next + int16(i) + 1, qualifiedOnly: true, mergeRowKind: i + 1, ctidColIdx: n})
 	}
 	if wanted {
 		for i := int16(1); i <= 2; i++ {
-			ctx.schema = append(ctx.schema, tableSchemaWithSource(bindings[0].table, next+i)...)
+			ctx.schema = append(ctx.schema, tableSchemaWithSource(target.table, next+i)...)
 			ctx.schema = append(ctx.schema, SchemaColumn{Name: "ctid", Type: catalog.Type{Name: "tid"}, SourceTableIdx: next + i})
 		}
 	}
@@ -48,7 +60,7 @@ func resolveReturning(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, 
 		return exprs, out, 0, err
 	}
 	// A column can have the name too.
-	oldRead, newRead := oldNewColumns(exprs, len(bindings[0].table.Columns), at)
+	oldRead, newRead := oldNewColumns(exprs, len(target.table.Columns), at)
 	for i := range oldRead {
 		if oldRead[i] || newRead[i] {
 			return exprs, out, at, nil
@@ -57,13 +69,13 @@ func resolveReturning(targets []parser.ResTarget, ctx *resolveContext) ([]Expr, 
 	return exprs, out, 0, nil
 }
 
-func relationNamed(bindings []rangeBinding, name string) bool {
-	for _, b := range bindings {
-		if b.alias == name || b.alias == "" && b.table.Name == name {
-			return true
-		}
-	}
-	return false
+func returningNames(options []parser.ReturningOption, bindings []rangeBinding) ([2]string, error) {
+	names, err := analyzer.ReturningNames(options, func(name string) bool {
+		return slices.ContainsFunc(bindings, func(b rangeBinding) bool {
+			return !b.notReferenceable && (b.alias == name || b.alias == "" && b.table.Name == name)
+		})
+	})
+	return names, toPlanError(err)
 }
 
 // names reports whether a reference is qualified with name, or is name itself.

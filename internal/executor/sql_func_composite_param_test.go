@@ -1,39 +1,10 @@
 package executor
 
 import (
+	"errors"
 	"strconv"
 	"testing"
 )
-
-// TestRewriteSQLNamedParamsQualified pins M0148-0001j4 item (3)'s named
-// parameter rewrite: PG's sql_fn_post_column_ref resolves a two-part name
-// whose FIRST part is a parameter as a field of that parameter, so `s.total`
-// becomes `($1).total` (`$1.total` is not valid syntax); a parameter name as
-// the SECOND part (`t.k`) is a column reference and stays.
-func TestRewriteSQLNamedParamsQualified(t *testing.T) {
-	for in, want := range map[string]string{
-		"select s.total":         "select ($1).total",
-		"select (s).total + s.n": "select ($1).total + ($1).n",
-		"select s.*":             "select ($1).*",
-		"select t.total + k from tab t where t.k = k": "select t.total + $2 from tab t where t.k = $2",
-		"select 's.total', s":                         "select 's.total', $1",
-		"select f(s) * 10":                            "select f($1) * 10",
-	} {
-		if got := rewriteSQLNamedParams(in, []string{"s", "k"}); got != want {
-			t.Errorf("rewrite(%q) = %q, want %q", in, got, want)
-		}
-	}
-	// `funcname.param` (regress rowtypes fcompos3: `fcompos1(fcompos3.v.*)`).
-	for in, want := range map[string]string{
-		"select fcompos1(fcompos3.v.*)": "select fcompos1(($1).*)",
-		"select FCompos3.v":             "select $1",
-		"select other.v, x.fcompos3.v":  "select other.v, x.fcompos3.v",
-	} {
-		if got := rewriteSQLNamedParamsFor(in, "fcompos3", []string{"v"}); got != want {
-			t.Errorf("rewriteFor(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
 
 // TestSQLFunctionCompositeParamFieldSelect pins the planner half: inside a
 // SQL function body $n carries the argument's declared type
@@ -77,6 +48,32 @@ func TestSQLFunctionCompositeParamFieldSelect(t *testing.T) {
 				continue
 			}
 			t.Errorf("%s = %v, want %d", q, rows[0][0], want)
+		}
+	}
+}
+
+// The names of parameters and of the function are compared exactly
+// (sql_fn_post_column_ref).
+func TestSQLFunctionParamNamesAreExact(t *testing.T) {
+	ctx, _, cleanup := newDDLFixture(t)
+	t.Cleanup(cleanup)
+	for _, q := range []string{
+		`CREATE FUNCTION fn1("P" int, p int) RETURNS int LANGUAGE sql AS 'SELECT 10 * "P" + P + 1000 * FN1."P"'`,
+		`CREATE FUNCTION fn2("P" int) RETURNS int LANGUAGE sql AS 'SELECT p'`,
+		`CREATE FUNCTION fn3(p int) RETURNS int LANGUAGE sql AS 'SELECT "Fn3".p'`,
+	} {
+		if err := runDDL(t, ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if rows, err := runQueryErr(t, ctx, "SELECT fn1(1, 2)"); err != nil || rows[0][0].Int != 1012 {
+		t.Errorf("fn1(1, 2): %v, %v; want 1012", rows, err)
+	}
+	for q, want := range map[string]string{"SELECT fn2(1)": "42703", "SELECT fn3(1)": "42P01"} {
+		_, err := runQueryErr(t, ctx, q)
+		var xe *ExecError
+		if !errors.As(err, &xe) || xe.Code != want {
+			t.Errorf("%s: %v, want SQLSTATE %s", q, err, want)
 		}
 	}
 }

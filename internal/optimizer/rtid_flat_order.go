@@ -203,6 +203,7 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 	next := int32(len(order) + 1)
 	parentsDone := map[*SetOp]bool{}
 	foreignDone := map[*ForeignScan]bool{}
+	var locked []*LockRows
 	forEachPlanNodeDeep(root, func(n Node) {
 		if fs, ok := n.(*ForeignScan); ok {
 			for _, r := range fs.Rels {
@@ -225,6 +226,9 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 					}
 				}
 			}
+		}
+		if lr, ok := n.(*LockRows); ok {
+			locked = append(locked, lr)
 		}
 		if so, ok := n.(*SetOp); ok {
 			for _, par := range so.PartitionwiseParents {
@@ -252,6 +256,19 @@ func renumberRTIDsFlatRtableOrder(root Node, pulledViews map[Node]bool) {
 		}
 		f.SetInt(int64(nw))
 	})
+	for _, lr := range locked {
+		members := map[int32]int32{}
+		for id, parent := range lr.members {
+			nw, ok := remap[id]
+			if !ok {
+				continue // pruned
+			}
+			if members[nw] = remap[parent]; members[nw] == 0 {
+				members[nw] = -parent // no Append is left of it
+			}
+		}
+		lr.members = members
+	}
 }
 
 // genuineSetOp reports whether op is a set operation PG plans through

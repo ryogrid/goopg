@@ -289,7 +289,7 @@ func TestJointreePullupRealLeafItems(t *testing.T) {
 		t.Fatalf("pulled span = %v, want cumulative after emitting span %v", spans[1], spans[0])
 	}
 	var searchQuals []Expr
-	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals) {
+	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}) {
 		t.Fatalf("classifyPulledQuals declined the pulled body")
 	}
 	// The correlation conjunct joins the conjunct pool directly — the
@@ -349,7 +349,7 @@ func TestJointreePullupRealLeafItemsAnti(t *testing.T) {
 	}
 	spans := buildLeafSpans(widths, semiAnti)
 	var searchQuals []Expr
-	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals) {
+	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}) {
 		t.Fatalf("classifyPulledQuals declined the pulled body")
 	}
 	if len(ctx.joinInfoList) != 1 || ctx.joinInfoList[0].Jointype != parser.JoinAnti {
@@ -360,59 +360,31 @@ func TestJointreePullupRealLeafItemsAnti(t *testing.T) {
 	}
 }
 
-// TestJointreePullupDeclineParity is the fail-closed pin: every body
-// shape the pull-up refuses must leave the knob-on plan the SAME plan
-// the legacy arm builds — same node-kind shape, same decorrelation
-// outcome, same semi/anti type. Since M0145-0005 slice 4 the check is
-// no longer reflect.DeepEqual: the jointree arm searches the
-// single-FROM-item outer itself (the isSimpleSingle bypass is lifted),
-// so the knob-on plan legitimately carries searchedTree provenance the
-// byte-compare reads as a difference. What must stay identical is the
-// semantics — the three assertions below.
-func TestJointreePullupDeclineParity(t *testing.T) {
+// TestJointreePullupDeclines: the bodies that PG does not pull up stay SubPlans.
+func TestJointreePullupDeclines(t *testing.T) {
 	cases := map[string]string{
-		// No correlation at all — contain_vars_of_level(whereClause,1)
-		// fails; upstream leaves an uncorrelated EXISTS a subplan.
-		"uncorrelated": `select tag from jtp_o where exists (select 1 from jtp_i)`,
-		// Correlation outside the WHERE only — here the body's own
-		// WHERE is absent; same upstream gate.
+		// contain_vars_of_level(whereClause, 1)
+		"uncorrelated":       `select tag from jtp_o where exists (select 1 from jtp_i)`,
 		"uncorrelated-where": `select tag from jtp_o where exists (select 1 from jtp_i where j = 3)`,
-		// GROUP BY body — sublinkBodyIsSimple (simplify_EXISTS_query
-		// equivalent) rejects.
-		"group-by": `select tag from jtp_o where exists (select j from jtp_i where j = k group by j)`,
-		// ORDER BY body — same gate.
-		"order-by": `select tag from jtp_o where exists (select j from jtp_i where j = k order by j)`,
-		// LIMIT body — same gate.
-		"limit": `select tag from jtp_o where exists (select j from jtp_i where j = k limit 1)`,
-		// Derived-table body — sublinkBodyFromIsFlat rejects non-bare
-		// FROM items.
-		"derived": `select tag from jtp_o where exists (select 1 from (select j from jtp_i) d where d.j = k)`,
-		// NOTE: "nested-exists" used to live here, on the rationale that
-		// "a nested sublink's Level-1 refs only bind while the body
-		// evaluates as one unit". M0145-0014 ported PG's
-		// `pull_up_sublinks_qual_recurse` recursion, so that shape is
-		// PULLED UP now and its parity is asserted by
-		// TestJointreePullupNestedExistsIsPulled instead of here.
-		// Volatile body WHERE — contain_volatile_functions: splicing
-		// changes the qual's evaluation count.
+		// contain_volatile_functions(whereClause)
 		"volatile": `select tag from jtp_o where exists (select 1 from jtp_i where j = k and random() < 0.5)`,
-		// Outer-local-only correlation under ANTI — the qual reads no
-		// body column, so nothing can become the link predicate.
-		"anti-outer-local": `select tag from jtp_o where not exists (select 1 from jtp_i where k = 5)`,
-		// Same shape under SEMI — outer-local-only, no spanning
-		// conjunct exists.
-		"semi-outer-local": `select tag from jtp_o where exists (select 1 from jtp_i where k = 5)`,
-		// USING join in the body — sublinkBodyFromIsFlat rejects it.
-		"using-join": `select tag from jtp_o where exists (select 1 from jtp_i a join jtp_i b using (j) where a.j = k)`,
+		// simplify_EXISTS_query
+		"offset":      `select tag from jtp_o where exists (select j from jtp_i where j = k offset 1)`,
+		"limit-zero":  `select tag from jtp_o where exists (select j from jtp_i where j = k limit 0)`,
+		"aggregate":   `select tag from jtp_o where exists (select max(j) from jtp_i where j = k)`,
+		"having":      `select tag from jtp_o where exists (select j from jtp_i where j = k group by j having count(*) > 1)`,
+		"set-op":      `select tag from jtp_o where exists (select j from jtp_i where j = k union select 1)`,
+		"for-update":  `select tag from jtp_o where exists (select j from jtp_i where j = k for update)`,
+		"or":          `select tag from jtp_o where exists (select 1 from jtp_i where j = k) or tag = 'x'`,
+		"from-reads":  `select tag from jtp_o where exists (select 1 from (select j from jtp_i where v = k) d where d.j = k)`,
+		"not-in":      `select tag from jtp_o where k not in (select j from jtp_i)`,
+		"all":         `select tag from jtp_o where k > all (select j from jtp_i)`,
+		"no-own-vars": `select tag from jtp_o where 1 in (select j from jtp_i where v = k)`,
 	}
 	for name, sql := range cases {
 		t.Run(name, func(t *testing.T) {
 			cat := jtpCatalog(t)
-			// Since the M0145-0008 legacy deletion there is no knob-off
-			// plan to compare with; the pin is the route itself — the
-			// pull-up declined, and the statement went to the post-hoc
-			// unnest instead.
-			delete(sublinkRouteCounts, spineRoutePosthoc)
+			delete(sublinkRouteCounts, spineRouteKept)
 			delete(sublinkRouteCounts, spineRouteJointree)
 			if planOnPipeline(t, sql, cat) == nil {
 				t.Fatal("declined pull-up returned a nil plan")
@@ -420,9 +392,41 @@ func TestJointreePullupDeclineParity(t *testing.T) {
 			if n := sublinkRouteCounts[spineRouteJointree]; n != 0 {
 				t.Errorf("pull-up engaged %d times on a shape it must decline", n)
 			}
-			if n := sublinkRouteCounts[spineRoutePosthoc]; n != 1 {
-				t.Errorf("post-hoc route fired %d times, want 1", n)
+			if n := sublinkRouteCounts[spineRouteKept]; n != 1 {
+				t.Errorf("%d statements kept their sublinks, want 1", n)
 			}
+		})
+	}
+}
+
+// TestJointreePullupTakesSimplifiedBodies: the bodies that simplify_EXISTS_query
+// and the pull-up of subqueries make flat, and those that PG joins as a subquery.
+func TestJointreePullupTakesSimplifiedBodies(t *testing.T) {
+	for name, sql := range map[string]string{
+		"group-by":         `select tag from jtp_o where exists (select j from jtp_i where j = k group by j)`,
+		"order-by":         `select tag from jtp_o where exists (select j from jtp_i where j = k order by j)`,
+		"limit":            `select tag from jtp_o where exists (select j from jtp_i where j = k limit 1)`,
+		"distinct-limit":   `select tag from jtp_o where exists (select distinct j + 1 from jtp_i where j = k order by 1 limit 2 - 1)`,
+		"derived":          `select tag from jtp_o where exists (select 1 from (select j from jtp_i) d where d.j = k)`,
+		"using-join":       `select tag from jtp_o where exists (select 1 from jtp_i a join jtp_i b using (j) where a.j = k)`,
+		"left-join":        `select tag from jtp_o where exists (select 1 from jtp_i a left join jtp_i b on a.j = b.v where a.j = k)`,
+		"anti-outer-local": `select tag from jtp_o where not exists (select 1 from jtp_i where k = 5)`,
+		"semi-outer-local": `select tag from jtp_o where exists (select 1 from jtp_i where k = 5)`,
+		"any-lateral":      `select tag from jtp_o where k in (select max(j) from jtp_i where v = k group by v)`,
+		"any-order-limit":  `select tag from jtp_o where k in (select j from jtp_i where v = k order by v limit 1)`,
+		"any-greater":      `select tag from jtp_o where k > any (select j from jtp_i)`,
+		"any-row":          `select tag from jtp_o where (k, k) in (select j, v from jtp_i)`,
+		"any-volatile":     `select tag from jtp_o where k in (select j from jtp_i where random() < 2)`,
+		"on-clause":        `select o.tag from jtp_o o join jtp_o p on o.k = p.k and o.k in (select j from jtp_i)`,
+		"lateral-from":     `select tag from jtp_o, lateral (select max(j) m from jtp_i where v = k) l where k in (select j from jtp_i where v = m)`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			node := planOnPipeline(t, sql, jtpCatalog(t))
+			walkPlanExprsDeep(node, 0, func(e Expr, _ int) {
+				if len(ExprSubplans(e)) > 0 {
+					t.Errorf("%T is still in the plan: %s", e, describePlanTree(node))
+				}
+			})
 		})
 	}
 }
@@ -522,7 +526,7 @@ func TestJointreePullupBodyLocalQual(t *testing.T) {
 	}
 	spans := buildLeafSpans(widths, semiAnti)
 	var searchQuals []Expr
-	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals) {
+	if !classifyPulledQuals(pu, 1, spans, ctx, &searchQuals, &[]ojHeldQual{}, map[int]RelSet{}) {
 		t.Fatalf("classifyPulledQuals refused a body with a single-rel body-local qual — the M0145-0003 root cause has regressed")
 	}
 	// Both conjuncts reach the pool: the spanning correlation (relids

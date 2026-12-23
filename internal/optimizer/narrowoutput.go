@@ -489,11 +489,10 @@ func joinSubtreeNarrowable(p *Path) bool {
 // affects. An unwalkable expression declines (true): an uninventoried reader
 // must keep its columns, the Slice-2 precedent (F3).
 //
-// Take2 P4-01 Slice 3: the correlated-statement decline. A WHERE/ON reference
-// to an outer level means post-hoc machinery above this problem's tree reads
-// body-local columns no statement-level collector can see — the unnest
-// rewrite's decorrelated group keys and probe keys (TPC-H Q2's ps_partkey).
-// Such a problem narrows by the Slice-2 arms only.
+// Take2 P4-01 Slice 3: the correlated-statement decline: a statement whose
+// WHERE/ON reads an outer level narrows by the Slice-2 arms only. The reader
+// it protects, the rewrite of finished subplans into joins, is gone
+// (P16-8); lifting the decline changes widths and is not done yet.
 func exprHasOuterRef(e Expr) bool {
 	if e == nil {
 		return false

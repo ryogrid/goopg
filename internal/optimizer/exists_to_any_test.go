@@ -79,7 +79,7 @@ func TestExistsToAnyConvertsOrEXISTS(t *testing.T) {
 	}
 	// The lifted equality must be GONE from the body; left behind it would
 	// be an unbound OuterColumnRef at build time.
-	if planHasOuterRefRemaining(in.Plan) {
+	if planHasOuterRef(in.Plan) {
 		t.Errorf("an OuterColumnRef survived in the body:\n%s", planString(node))
 	}
 }

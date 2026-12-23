@@ -527,11 +527,8 @@ func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.Exp
 	// Skip Filter wrappers and push their predicate down to be
 	// rendered as `Filter:` detail under the next scan node.
 	if f, ok := n.(*optimizer.Filter); ok {
-		// R48 Half 1: a trivially-true predicate is unnest scaffolding
-		// left deliberately so downstream code that recurses through
-		// Filter still finds the join (unnest.go
-		// pushConjunctsBelowSemiAnti) — PG has no such node, so it
-		// must not render. Pass through carrying the INCOMING
+		// R48 Half 1: a trivially-true predicate is what a rewrite left of
+		// a condition it took. PG has no such node, so it must not render. Pass through carrying the INCOMING
 		// attached filter unchanged, so a real outer filter above a
 		// true-wrapper still renders below. ONLY Value:true fires;
 		// nil predicates and Value:false take the normal path.
@@ -7521,6 +7518,9 @@ func explainOutputNames(n optimizer.Node, reg *subPlanReg) []string {
 		return txt
 	}
 	if txt, ok := lockedOutput(n, reg, qualify); ok {
+		if so, isSetOp := n.(*optimizer.SetOp); isSetOp && setOpRendersAsAppend(so) {
+			return nil
+		}
 		return txt
 	}
 	if txt, ok := placedOutput(n, reg, qualify); ok {
