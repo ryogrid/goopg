@@ -239,7 +239,7 @@ func (b *rangeBinding) storedColumn(i int) *catalog.Column {
 	if b.table == nil || b.table.OID == 0 || b.table.View != nil {
 		return nil
 	}
-	return &b.table.Columns[i]
+	return &b.relation().Columns[i]
 }
 
 // foreignViewAsDerivedItem returns `it` as the subquery the rewriter makes of a

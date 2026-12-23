@@ -463,7 +463,7 @@ func memberTargetTypeSig(m *parser.SelectStmt, e parser.Expr, cat catalog.Catalo
 			if !ok || tbl == nil {
 				return ""
 			}
-			for _, c := range tbl.Columns {
+			for _, c := range aliasedTable(rv, tbl).Columns {
 				if !strings.EqualFold(c.Name, x.Column) {
 					continue
 				}

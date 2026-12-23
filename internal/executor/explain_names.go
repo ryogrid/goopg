@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -68,6 +69,12 @@ type explainNames struct {
 	// qualify. Low-probability; the guard narrows it, it does not close
 	// it.)
 	cols map[int32]map[string]bool
+	// aliases are the names that the query gave columns of a relation; plans
+	// have the relation's own.
+	aliases map[int32]map[string]string
+	// gone are the aliases, by SourceTableIdx, of relations that a Result
+	// without a FROM item replaced: they have no node and no name.
+	gone map[int16]map[string]string
 	// bySrc translates a column reference's per-level SourceTableIdx
 	// (the storage type every SchemaColumn and ColumnRef carries,
 	// M0071-0009) to the RTID registered for it. The planner's
@@ -204,18 +211,46 @@ func (nm *explainNames) name(src int16) string {
 // kind that carries no relation) always renders bare — there is nothing
 // truthful to print.
 func (nm *explainNames) column(src int16, colName string, prefix bool) string {
-	if !prefix {
+	if nm == nil {
 		return explainIdent(colName)
 	}
 	rtid, ok := nm.bySrc[src]
-	if !ok {
-		return explainIdent(colName)
+	if !ok || !nm.cols[rtid][colName] {
+		if a := nm.gone[src][colName]; a != "" {
+			return explainIdent(a)
+		}
+	}
+	if !prefix {
+		return explainIdent(nm.shown(rtid, colName))
 	}
 	rel := nm.bySource[rtid]
-	if rel == "" || !nm.cols[rtid][colName] {
+	if !ok || rel == "" || !nm.cols[rtid][colName] {
 		return explainIdent(colName)
 	}
-	return explainIdent(rel) + "." + explainIdent(colName)
+	return explainIdent(rel) + "." + explainIdent(nm.shown(rtid, colName))
+}
+
+// shown is the name to print for a column of the relation rtid.
+func (nm *explainNames) shown(rtid int32, colName string) string {
+	if a := nm.aliases[rtid][colName]; a != "" {
+		return a
+	}
+	return colName
+}
+
+// indexColumnShown is the name to print for a key column of the index that the
+// current node scans.
+func indexColumnShown(reg *subPlanReg, idx *catalog.Index, i int) string {
+	name := idx.Columns[i]
+	if nm := reg.names(); nm != nil && nm.aliases != nil {
+		for n := reg.currentNode(); n != nil; n = nm.parent[nodePtr(n)] {
+			if rtid, ok := explainNodeRTID(n); ok {
+				name = nm.shown(rtid, name)
+				break
+			}
+		}
+	}
+	return explainIdent(name)
 }
 
 // explainIdent is quote_identifier. A name that is the text of an expression,
@@ -241,11 +276,20 @@ func explainIdent(name string) string {
 // it), and stops at a CTE body's root. It falls back to column when no
 // scope names the column.
 func (nm *explainNames) columnIn(at optimizer.Node, src int16, colName string, prefix bool) string {
-	if !prefix || nm == nil {
+	if nm == nil || !prefix && nm.aliases == nil && nm.gone == nil {
 		return explainIdent(colName)
 	}
-	if q := nm.columnInScope(at, src, colName); q != "" {
-		return q
+	if src == 0 && !prefix {
+		// a qual of an inheritance child, moved below the reordering of its
+		// columns, has no source
+		if rtid, ok := explainNodeRTID(at); ok {
+			return explainIdent(nm.shown(rtid, colName))
+		}
+	}
+	if rtid, ok := nm.scopeRelation(at, src, colName); ok && prefix {
+		return explainIdent(nm.bySource[rtid]) + "." + explainIdent(nm.shown(rtid, colName))
+	} else if ok {
+		return explainIdent(nm.shown(rtid, colName))
 	}
 	return nm.column(src, colName, prefix)
 }
@@ -256,13 +300,21 @@ func (nm *explainNames) columnIn(at optimizer.Node, src int16, colName string, p
 // meet the consumer's alias there (TPC-DS Q75's `curr_yr.d_year`); a caller
 // with a positional resolution tries that first (M0146-0042).
 func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName string) string {
+	if rtid, ok := nm.scopeRelation(at, src, colName); ok {
+		return explainIdent(nm.bySource[rtid]) + "." + explainIdent(nm.shown(rtid, colName))
+	}
+	return ""
+}
+
+// scopeRelation is the relation whose column columnInScope prints.
+func (nm *explainNames) scopeRelation(at optimizer.Node, src int16, colName string) (int32, bool) {
 	if nm == nil {
-		return ""
+		return 0, false
 	}
 	for n := at; n != nil; n = nm.parent[nodePtr(n)] {
 		if rtid, ok := nm.scopeSources(n)[src]; ok {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return explainIdent(rel) + "." + explainIdent(colName)
+				return rtid, true
 			}
 		}
 		// M0146-0042: then every other relation the scope binds to src. An
@@ -273,14 +325,14 @@ func (nm *explainNames) columnInScope(at optimizer.Node, src int16, colName stri
 		// relation that has the column is the one the reference names.
 		for _, rtid := range nm.scopeLists[nodePtr(n)][src] {
 			if rel := nm.bySource[rtid]; rel != "" && nm.cols[rtid][colName] {
-				return explainIdent(rel) + "." + explainIdent(colName)
+				return rtid, true
 			}
 		}
 		if p := nm.parent[nodePtr(n)]; p != nil && explainLevelBoundary(p) {
 			break
 		}
 	}
-	return ""
+	return 0, false
 }
 
 // transparentCTEFor returns the inlined CTE reference a column at `at` with
@@ -441,6 +493,20 @@ func (nm *explainNames) collect(n optimizer.Node) {
 				return
 			}
 			cteWalked[key] = true
+		}
+		if r, ok := node.(*optimizer.Result); ok && r.Child == nil {
+			for _, c := range r.Output() {
+				if c.Alias == "" {
+					continue
+				}
+				if nm.gone == nil {
+					nm.gone = map[int16]map[string]string{}
+				}
+				if nm.gone[c.SourceTableIdx] == nil {
+					nm.gone[c.SourceTableIdx] = map[string]string{}
+				}
+				nm.gone[c.SourceTableIdx][c.Name] = c.Alias
+			}
 		}
 		if v, ok := node.(*optimizer.Values); ok && v.RowCount() > 1 {
 			valuesNodes = append(valuesNodes, node)
@@ -620,8 +686,21 @@ func (nm *explainNames) register(rtid int32, base string, node optimizer.Node) {
 	}
 	nm.seen[rtid] = true
 	cols := map[string]bool{}
-	for _, c := range node.Output() {
+	ios, _ := node.(*optimizer.IndexOnlyScan)
+	for i, c := range node.Output() {
 		cols[c.Name] = true
+		if ios != nil && i < len(ios.Covered) {
+			c.Name = ios.Covered[i].Name // the output can have that of a target
+		}
+		if c.Alias != "" && c.Alias != c.Name {
+			if nm.aliases == nil {
+				nm.aliases = map[int32]map[string]string{}
+			}
+			if nm.aliases[rtid] == nil {
+				nm.aliases[rtid] = map[string]string{}
+			}
+			nm.aliases[rtid][c.Name] = c.Alias
+		}
 	}
 	nm.cols[rtid] = cols
 	if nm.nodes == nil {
@@ -1136,7 +1215,7 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			if rel == "" || !nm.cols[rtid][col] {
 				return ""
 			}
-			return explainIdent(rel) + "." + explainIdent(col)
+			return explainIdent(rel) + "." + explainIdent(nm.shown(rtid, col))
 		}
 	}
 	return ""
