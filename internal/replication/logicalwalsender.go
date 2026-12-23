@@ -279,12 +279,13 @@ func (s *Handler) runLogicalWalsender(ctx context.Context, r *libpq.FrameReader,
 			s.logDecodingStart(sl)
 		}
 	}
-	// Logical decoding's positions (M0149-0040b): a pgoutput message
-	// goes out at the LSN of the record being decoded — goopg decodes a
-	// transaction at its commit record, so its Begin, changes and Commit
-	// all carry that record's end (txn->end_lsn for the Commit) — and
-	// sentPtr follows the end of each record read, which keepalives
-	// report (WalSndKeepalive).
+	// Logical decoding's positions (M0149-0040b): only the message that ends
+	// a transaction carries the end of its commit or prepare record; Begin
+	// and the changes go out at their own positions (SetWriteLocationHook
+	// below). sentPtr, which keepalives report, reaches the end of a record
+	// only after that record's messages are written. A subscriber confirms
+	// what it has received, so either one running ahead would lose a
+	// transaction in a crash.
 	dec.SetRecordHooks(func(rec xlog.Record) { adapter.setWriteLocation(rec.EndLSN) },
 		func(rec xlog.Record) { adapter.advanceSent(rec.EndLSN) })
 
