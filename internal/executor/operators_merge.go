@@ -19,6 +19,7 @@ import (
 //
 // M0096-0010.
 type mergeOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Merge
 	updCols      map[string]bool // updateColumns' cache
 	ctx          *Context
@@ -519,7 +520,7 @@ func (o *mergeOp) mergeInsert(clause *optimizer.MergeWhenClause, src Row) error 
 			if partErr != nil {
 				return partErr
 			}
-			if err := lockRoutingPathPartitions(o.ctx, tbl, part); err != nil {
+			if err := o.leaves.lock(o.ctx, tbl, part); err != nil {
 				return err
 			}
 			insertTbl = part

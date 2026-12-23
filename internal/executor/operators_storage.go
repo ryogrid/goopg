@@ -2244,6 +2244,7 @@ func (o *seqScanOp) releasePinned() {
 // xmin = ctx.Tx.XID, and writes them through the buffer pool. Each
 // successful insert bumps RowsAffected.
 type insertOp struct {
+	leaves       routedLeaves
 	plan         *optimizer.Insert
 	ctx          *Context
 	child        Operator
@@ -3029,7 +3030,7 @@ func (o *insertOp) Next() (TupleSlot, error) {
 				// ACCESS EXCLUSIVE on the default blocks this routed INSERT — and vice
 				// versa — until one transaction commits, then the live catalog is
 				// re-checked. partition-concurrent-attach (design 0118-0079).
-				if lerr := lockRoutingPathPartitions(o.ctx, o.plan.Table, routedPart); lerr != nil {
+				if lerr := o.leaves.lock(o.ctx, o.plan.Table, routedPart); lerr != nil {
 					if ee, ok := lerr.(*ExecError); ok && ee.Pos == 0 {
 						ee.Pos = o.plan.Pos()
 					}
@@ -3529,6 +3530,27 @@ func lockRoutingPathPartitions(ctx *Context, named, leaf *catalog.Table) error {
 		}
 		cur, _ = im.LookupTableByOID(cur.PartitionParentOID, catalog.NamespaceDBOid(cur.DBOid))
 	}
+	return nil
+}
+
+// routedLeaves remembers the partitions a statement has locked for its rows.
+type routedLeaves struct {
+	last   *catalog.Table
+	locked map[*catalog.Table]bool
+}
+
+func (r *routedLeaves) lock(ctx *Context, named, leaf *catalog.Table) error {
+	if leaf == r.last || r.locked[leaf] {
+		r.last = leaf
+		return nil
+	}
+	if err := lockRoutingPathPartitions(ctx, named, leaf); err != nil {
+		return err
+	}
+	if r.locked == nil {
+		r.locked = map[*catalog.Table]bool{}
+	}
+	r.last, r.locked[leaf] = leaf, true
 	return nil
 }
 
