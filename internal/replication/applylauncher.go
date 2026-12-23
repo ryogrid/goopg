@@ -47,6 +47,9 @@ type ApplyLauncherConfig struct {
 
 	// Setting reads a subscriber GUC (nil: defaults). M0149-0063c.
 	Setting func(name string) (string, bool)
+	// SettingFor reads them for the worker of a subscription, with the settings
+	// of its owner and database, and comes before Setting.
+	SettingFor func(sub catalog.Subscription) func(name string) (string, bool)
 
 	// PersistSubscription writes a subscription's pg_subscription row (the
 	// apply worker's UpdateTwoPhaseState). nil: registry only. M0149-0068b.
@@ -481,7 +484,11 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 	// streaming = parallel: parallel apply workers, sized by the
 	// subscriber's GUCs. M0149-0063c.
 	apply.SetStreamingParallel(sub.StreamingMode() == "parallel")
-	apply.SetSettingFunc(cfg.Setting)
+	setting := cfg.Setting
+	if cfg.SettingFor != nil {
+		setting = cfg.SettingFor(sub)
+	}
+	apply.SetSettingFunc(setting)
 	apply.SetContext(ctx)
 
 	slotName := sub.SlotName
@@ -577,6 +584,8 @@ func DefaultLaunchApplyWorker(ctx context.Context, cfg ApplyLauncherConfig, sub 
 		TwoPhase:        twoPhaseStart,
 		StartLSN:        startLSN,
 		Apply:           apply,
+
+		StatusIntervalFunc: statusIntervalOf(setting),
 	})
 	defer apply.SafeRollback()
 	return rec.Run(ctx)

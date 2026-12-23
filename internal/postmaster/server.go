@@ -601,16 +601,7 @@ func New(cfg Config) *Server {
 			TxnMgr:  cfg.TxnMgr,
 			Slots:   cfg.Slots,
 			Logger:  cfg.Logger,
-			Setting: func(name string) (string, bool) {
-				if cfg.Registry == nil {
-					return "", false
-				}
-				v, ok := cfg.Registry.Get(name)
-				if !ok {
-					return "", false
-				}
-				return v.Display(), true
-			},
+			SettingFor:  s.workerSetting,
 			Subscribers: cfg.WalSubscribers,
 			NextPID:     func() uint32 { return s.nextPID.Add(1) },
 			OpenProc:    s.openApplyProc,

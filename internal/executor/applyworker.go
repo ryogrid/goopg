@@ -616,7 +616,9 @@ func (w *ApplyWorker) applyInsert(m *xlog.DecodedMessage) error {
 // triggers fire (TriggerEnabled). M0149-0040c.
 func (w *ApplyWorker) triggerContext(ctx *Context) *Context {
 	ctx.CurrentDatabaseOid = w.dbOid()
-	ctx.GetSetting = ApplySetting(w.setting)
+	if w.proc == nil || w.proc.Settings == nil {
+		ctx.GetSetting = ApplySetting(w.setting)
+	}
 	return ctx
 }
 

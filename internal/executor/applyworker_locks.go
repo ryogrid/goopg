@@ -42,6 +42,9 @@ type ApplyProc struct {
 	VM        *storage.VisibilityMap
 	FSM       *storage.FSM
 	MultiXact *multixact.Store
+	// Settings gives a Context the worker's session settings: those of the
+	// subscription's owner and database, as at a login.
+	Settings func(ctx *Context)
 }
 
 // Open makes the worker's locks show its pid in pg_locks.
@@ -72,6 +75,9 @@ func (p *ApplyProc) Bind(ctx *Context) {
 	ctx.TxnLockBackendID = p.LockID
 	ctx.Activity, ctx.ProcNum = p.Activity, p.ProcNum
 	ctx.VM, ctx.FSM, ctx.MultiXact, ctx.WAL = p.VM, p.FSM, p.MultiXact, p.WAL
+	if p.Settings != nil {
+		p.Settings(ctx)
+	}
 }
 
 // SetProc gives the worker its lock identity; nil takes it away. The worker has
@@ -81,8 +87,8 @@ func (w *ApplyWorker) SetProc(p *ApplyProc) { w.proc, w.heldRels = p, nil }
 // SetContext sets the context whose end stops the worker, also while it waits.
 func (w *ApplyWorker) SetContext(ctx context.Context) { w.ctx = ctx }
 
-// ApplySetting is the GetSetting of a logical replication worker's Context:
-// session_replication_role is replica, and of the server's settings those for
+// ApplySetting is the GetSetting of a logical replication worker's Context
+// without a session (ApplyProc.Settings): session_replication_role is replica, and of the server's settings those for
 // lock waits count.
 func ApplySetting(setting func(name string) (string, bool)) func(string) (string, bool) {
 	return func(name string) (string, bool) {

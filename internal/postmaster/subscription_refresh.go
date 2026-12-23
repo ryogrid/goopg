@@ -347,14 +347,8 @@ func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel, p
 		ectx.Tx = tx
 		ectx.Snap = snap
 		ectx.CurrentDatabaseOid = rr.dbOid
-		// As InitializeLogRepWorker: no foreign key checks, and only the
-		// triggers for replicas.
-		ectx.GetSetting = executor.ApplySetting(func(name string) (string, bool) {
-			if v, ok := s.cfg.Registry.Get(name); ok {
-				return v.Display(), true
-			}
-			return "", false
-		})
+		// session_replication_role = replica comes with p: no foreign key checks,
+		// and only the triggers for replicas.
 		p.Bind(ectx)
 		fail := func(err error) (*replication.WriterPair, error) {
 			_ = s.cfg.TxnMgr.Rollback(ectx.Tx)
