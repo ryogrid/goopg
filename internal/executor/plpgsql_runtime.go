@@ -566,6 +566,12 @@ func enterSecurityDefiner(r *catalog.Routine, ctx *Context) func() {
 	if !ok {
 		return func() {}
 	}
+	return enterRole(ctx, im, ownerOID, owner)
+}
+
+// enterRole makes a role the current user (SetUserIdAndSecContext) and returns
+// the restore.
+func enterRole(ctx *Context, im *catalog.InMemory, ownerOID uint32, owner string) func() {
 	savedUser, savedRole := ctx.SecurityDefinerUser, ctx.NonSuperuserRole
 	ctx.SecurityDefinerUser = owner
 	if im.IsSuperuser(ownerOID) {
@@ -3140,6 +3146,9 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			if err != nil {
 				return nil, err
 			}
+			if out.Operand != nil {
+				when = frame.enumLiteral(when, out.Operand)
+			}
 			then, err := lowerPLpgSQLExpr(w.Then, frame)
 			if err != nil {
 				return nil, err
@@ -3168,7 +3177,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			if err != nil {
 				return nil, err
 			}
-			list = append(list, v)
+			list = append(list, frame.enumLiteral(v, op))
 		}
 		return &optimizer.InExpr{Operand: op, Negated: x.Negated, List: list}, nil
 	case *parser.ExistsExpr:
@@ -3354,6 +3363,7 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if err != nil {
 			return nil, err
 		}
+		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
 		return &optimizer.IsDistinctFromExpr{Left: left, Right: right, Negated: x.Negated}, nil
 	case *parser.ArraySubscriptExpr:
 		// array[subscript] read in PL/pgSQL (e.g. x[1] on the RHS).

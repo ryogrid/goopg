@@ -92,7 +92,13 @@ const (
 	// makes NULL, while a real row whose fields happen to be NULL stays a
 	// composite of NULLs. P0-E28.
 	flagNullExtended uint8 = 1 << 2
+
+	// flagNegativeZero marks the numeric 0 that stands for the float -0, which
+	// equals 0 and differs in its text and its stored bytes.
+	flagNegativeZero uint8 = 1 << 3
 )
+
+var negativeZero = Datum{Kind: KindNumeric, Flags: flagNegativeZero}
 
 // nullExtendedDatum is the NULL an outer join pads a missing side with.
 var nullExtendedDatum = Datum{Kind: KindNull, Flags: flagNullExtended}
@@ -1099,6 +1105,9 @@ func (d Datum) Format() string {
 		if d.Flags&flagBigNumeric != 0 {
 			return formatNumericBig(d.NumericBigValue(), d.Scale)
 		}
+		if d.Flags&flagNegativeZero != 0 {
+			return "-0"
+		}
 		return formatNumeric(d.Int, d.Scale)
 	}
 	return fmt.Sprintf("?datum kind=%d?", d.Kind)
@@ -1184,6 +1193,9 @@ func appendFormatNumeric(buf []byte, mantissa int64, scale int16) []byte {
 func numericText(d Datum) string {
 	if d.Flags&flagBigNumeric != 0 {
 		return formatNumericBig(d.NumericBigValue(), d.Scale)
+	}
+	if d.Flags&flagNegativeZero != 0 {
+		return "-0"
 	}
 	return formatNumeric(d.Int, d.Scale)
 }

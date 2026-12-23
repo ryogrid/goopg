@@ -720,7 +720,7 @@ func rejectOneByteCharTypmod(l yyLexer, quoted bool, schema, name string, args [
 	if len(args) == 0 || (!quoted && schema == "") {
 		return
 	}
-	if schema != "" && !strings.EqualFold(schema, "pg_catalog") {
+	if schema != "" && schema != "pg_catalog" {
 		return
 	}
 	if elem, _ := trimArrayTail(name); elem != "char" {

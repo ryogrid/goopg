@@ -662,7 +662,7 @@ func parserSortExprEqual(a, b parser.Expr, s *parser.SelectStmt) bool {
 	}
 	return strings.EqualFold(ac.Column, bc.Column) &&
 		strings.EqualFold(ac.Table, bc.Table) &&
-		strings.EqualFold(ac.Schema, bc.Schema)
+		ac.Schema == bc.Schema
 }
 
 // hasUsefulPathkeys is `has_useful_pathkeys` (pathkeys.c:2319), complete: is

@@ -87,6 +87,7 @@ type queryScope struct {
 	effName string
 	byName  map[string]ColumnInfo
 	used    map[int32]bool
+	oldNew  bool // OLD is varno 1 and NEW is 2 (trigger_qual.go)
 }
 
 // ResolveViewQuery converts a goopg view definition into the canonical
@@ -395,7 +396,12 @@ func (s *queryScope) resolveColumnRef(c *parser.ColumnRef) (Node, uint32, error)
 	if c.Schema != "" {
 		return nil, 0, ErrUnsupported
 	}
-	if c.Table != "" && c.Table != s.effName {
+	varno := s.varno
+	switch {
+	case s.oldNew && c.Table == "old":
+	case s.oldNew && c.Table == "new":
+		varno = 2
+	case s.oldNew || c.Table != "" && c.Table != s.effName:
 		return nil, 0, ErrUnsupported
 	}
 	col, ok := s.byName[c.Column]
@@ -404,7 +410,7 @@ func (s *queryScope) resolveColumnRef(c *parser.ColumnRef) (Node, uint32, error)
 	}
 	s.used[col.Attno] = true
 	return &Var{
-		Varno:            s.varno,
+		Varno:            varno,
 		Varattno:         col.Attno,
 		Vartype:          col.TypeOID,
 		Vartypmod:        col.Typmod,
@@ -412,7 +418,7 @@ func (s *queryScope) resolveColumnRef(c *parser.ColumnRef) (Node, uint32, error)
 		Varnullingrels:   nil, // empty -> "(b)"
 		Varlevelsup:      0,
 		Varreturningtype: 0, // VAR_RETURNING_DEFAULT
-		Varnosyn:         s.varno,
+		Varnosyn:         varno,
 		Varattnosyn:      col.Attno,
 		Location:         -1,
 	}, col.TypeOID, nil

@@ -43,6 +43,26 @@ func rangeDeserialize(typeName string, text string, pos int, ctx *Context) (rang
 	return v, nil
 }
 
+// rangeBoundValue is range_lower or range_upper: NULL for an empty range and an
+// infinite bound.
+func rangeBoundValue(lower bool, rangeType string, v Datum, pos int, ctx *Context) (Datum, error) {
+	if v.IsNull() {
+		return NullDatum, nil
+	}
+	r, err := rangeDeserialize(rangeType, v.StringValue(), pos, ctx)
+	if err != nil {
+		return Datum{}, err
+	}
+	b := r.upper
+	if lower {
+		b = r.lower
+	}
+	if r.empty || b.infinite {
+		return NullDatum, nil
+	}
+	return b.val, nil
+}
+
 // rangeCmpBounds is range_cmp_bounds: bounds ordered by value, with an
 // exclusive lower bound after and an exclusive upper bound before the value.
 func rangeCmpBounds(b1, b2 rangeBound, pos int) (int, error) {
@@ -215,6 +235,13 @@ func rangeCmp(r1, r2 rangeValue, pos int) (int, error) {
 }
 
 func evalRangeOperator(name, rangeType string, x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	if name == "range_lower" || name == "range_upper" {
+		v, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil {
+			return Datum{}, err
+		}
+		return rangeBoundValue(name == "range_lower", rangeType, v, x.Pos(), ctx)
+	}
 	if len(x.Args) != 2 {
 		return NullDatum, nil
 	}

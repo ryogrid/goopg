@@ -584,13 +584,13 @@ func TestPlanUpdateSetDefaultColumnWithoutDefaultGivesNull(t *testing.T) {
 	}
 }
 
-// nextvalArg asserts e is a planner nextval(<seqName>) call and returns nothing
+// nextvalArg asserts e is a planner nextval(<sequence OID>) call and returns nothing
 // on success; otherwise it fails t. SERIAL / IDENTITY columns carry no catalog
 // DefaultExpr in goopg (the executor's auto-generation loop is authoritative for
 // OMITTED columns), so an explicit DEFAULT keyword must be rewritten to a
-// nextval('<table>_<column>_seq') call rather than NULL — else it collapses to
+// nextval() call on the column's sequence rather than NULL — else it collapses to
 // NULL and trips the SERIAL NOT NULL constraint.
-func nextvalArg(t *testing.T, e Expr, wantSeq string) {
+func nextvalArg(t *testing.T, e Expr, wantSeq int64) {
 	t.Helper()
 	fc, ok := e.(*FuncCall)
 	if !ok {
@@ -602,21 +602,36 @@ func nextvalArg(t *testing.T, e Expr, wantSeq string) {
 	if len(fc.Args) != 1 {
 		t.Fatalf("nextval args=%d want 1", len(fc.Args))
 	}
-	sc, ok := fc.Args[0].(*StringConst)
+	oid, ok := fc.Args[0].(*IntegerConst)
 	if !ok {
-		t.Fatalf("nextval arg=%T want *StringConst", fc.Args[0])
+		t.Fatalf("nextval arg=%T want *IntegerConst", fc.Args[0])
 	}
-	if sc.Value != wantSeq {
-		t.Errorf("nextval arg=%q want %q", sc.Value, wantSeq)
+	if oid.Value != wantSeq {
+		t.Errorf("nextval arg=%d want %d", oid.Value, wantSeq)
+	}
+}
+
+// stubColumnSequence gives column of table a sequence with the OID 4711. The
+// executor, which knows the sequences, is not part of this package.
+func stubColumnSequence(t *testing.T, table, column string) {
+	t.Helper()
+	old := catalog.ColumnSequenceFunc
+	t.Cleanup(func() { catalog.ColumnSequenceFunc = old })
+	catalog.ColumnSequenceFunc = func(_ *catalog.InMemory, tbl *catalog.Table, col string, _ uint32) *catalog.Table {
+		if tbl.Name != table || col != column {
+			return nil
+		}
+		return &catalog.Table{OID: 4711}
 	}
 }
 
 // TestPlanInsertValuesDefaultSerialSubstitutesNextval: a bare DEFAULT in a
 // positional VALUES row (no column list) targeting a SERIAL column must be
-// rewritten to nextval('<table>_<col>_seq'), mirroring PostgreSQL where SERIAL's
+// rewritten to nextval(<the column's sequence>), mirroring PostgreSQL where SERIAL's
 // column default literally IS that call. Regression for the tuplelock-update
 // setup `INSERT INTO pktab VALUES (1, DEFAULT)` (M0118-0003).
 func TestPlanInsertValuesDefaultSerialSubstitutesNextval(t *testing.T) {
+	stubColumnSequence(t, "pktab", "data")
 	c := catalog.NewInMemory()
 	if _, err := c.CreateTable(parser.ObjectName{Name: "pktab"}, []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}},
@@ -632,13 +647,14 @@ func TestPlanInsertValuesDefaultSerialSubstitutesNextval(t *testing.T) {
 	if len(values.Rows) != 1 || len(values.Rows[0]) != 2 {
 		t.Fatalf("values shape=%v", values.Rows)
 	}
-	nextvalArg(t, values.Rows[0][1], "pktab_data_seq")
+	nextvalArg(t, values.Rows[0][1], 4711)
 }
 
 // TestPlanUpdateSetDefaultSerialSubstitutesNextval: `UPDATE t SET data = DEFAULT`
 // on a SERIAL column must likewise resolve to nextval, not NULL. Regression for
 // the tuplelock-update chain step `UPDATE pktab SET data = DEFAULT` (M0118-0003).
 func TestPlanUpdateSetDefaultSerialSubstitutesNextval(t *testing.T) {
+	stubColumnSequence(t, "pktab", "data")
 	c := catalog.NewInMemory()
 	if _, err := c.CreateTable(parser.ObjectName{Name: "pktab"}, []catalog.Column{
 		{Name: "id", Type: catalog.Type{Name: "int4"}},
@@ -654,7 +670,7 @@ func TestPlanUpdateSetDefaultSerialSubstitutesNextval(t *testing.T) {
 	if len(upd.Set) != 2 {
 		t.Fatalf("Set len=%d want 2", len(upd.Set))
 	}
-	nextvalArg(t, upd.Set[1], "pktab_data_seq")
+	nextvalArg(t, upd.Set[1], 4711)
 }
 
 // TestPlanInsertDefaultValuesExpandsToColumnDefaults: rung 17 — the

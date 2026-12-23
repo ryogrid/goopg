@@ -34,7 +34,7 @@ func (r scopeRel) refname() string {
 // isEntryFor is the match of searchRangeTableForRel: by the relation or by the
 // alias.
 func (r scopeRel) isEntryFor(schema, table string) bool {
-	if schema != "" && !strings.EqualFold(schema, r.table.Schema) {
+	if schema != "" && !r.table.InSchema(schema) {
 		return false
 	}
 	return strings.EqualFold(table, r.table.Name) || schema == "" && strings.EqualFold(table, r.refname())

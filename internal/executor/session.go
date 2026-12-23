@@ -1270,15 +1270,15 @@ func (s *BasicSession) CancelPendingTableDropsToDepth(depth int) {
 // the identical name proceeds cleanly: the deferred drop is cancelled now (the
 // recreate reuses the catalog map slot in place of it) instead of surviving to
 // delete the freshly created replacement at the outer COMMIT. Matching is
-// case-insensitive on name and schema (an empty schema on either side means
+// exact on name and schema (an empty schema on either side means
 // "public", matching how CreateTable/DropTable key their bare-schema entries).
 // M0134-0023.
 func (s *BasicSession) CancelPendingTableDropMatching(name parser.ObjectName) *PendingTableDrop {
-	wantSchema := strings.ToLower(name.Schema)
+	wantSchema := name.Schema
 	if wantSchema == "" {
 		wantSchema = "public"
 	}
-	wantName := strings.ToLower(name.Name)
+	wantName := name.Name
 	for i, e := range s.pendingTableDrops {
 		var tSchema, tName string
 		if e.Table != nil {
@@ -1286,11 +1286,9 @@ func (s *BasicSession) CancelPendingTableDropMatching(name parser.ObjectName) *P
 		} else {
 			tSchema, tName = e.Name.Schema, e.Name.Name
 		}
-		tSchema = strings.ToLower(tSchema)
 		if tSchema == "" {
 			tSchema = "public"
 		}
-		tName = strings.ToLower(tName)
 		if tSchema == wantSchema && tName == wantName {
 			match := e
 			s.pendingTableDrops = append(s.pendingTableDrops[:i], s.pendingTableDrops[i+1:]...)
@@ -1351,7 +1349,7 @@ func (s *BasicSession) TakeDeferredRoutineDropMatching(schema, name, signature s
 		if wantSchema == "" {
 			wantSchema = "public"
 		}
-		if strings.EqualFold(rSchema, wantSchema) && strings.EqualFold(r.Name, name) && r.Signature() == signature {
+		if rSchema == wantSchema && strings.EqualFold(r.Name, name) && r.Signature() == signature {
 			s.deferRoutineDrops = append(s.deferRoutineDrops[:i], s.deferRoutineDrops[i+1:]...)
 			return r
 		}

@@ -2817,6 +2817,9 @@ func pgFloatFromDatum(d Datum, bits int) (float64, error) {
 }
 
 func floatTextDatum(text string) Datum {
+	if text == "-0" {
+		return negativeZero
+	}
 	if v, scale, ok := parseNumericFast(text); ok {
 		return Datum{Kind: KindNumeric, Int: v, Scale: scale}
 	}

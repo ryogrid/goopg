@@ -53,6 +53,8 @@ type planState struct {
 	// depth is the number of planWithRtableSize calls in progress: the body of
 	// a view is planned inside another statement.
 	depth int
+	// permsTaken says that statementPermissions ran for the statement.
+	permsTaken bool
 	// params numbers the PARAM_EXEC slots of the statement.
 	params paramAlloc
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).

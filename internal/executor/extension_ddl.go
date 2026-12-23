@@ -404,7 +404,7 @@ func (o *ddlOp) runSQL(sql string) error {
 }
 
 func (o *ddlOp) runStmt(stmt parser.Stmt) error {
-	plan, err := optimizer.Plan(stmt, ctxPlanCatalog(o.ctx))
+	plan, err := planNested(o.ctx, stmt)
 	if err != nil {
 		return err
 	}

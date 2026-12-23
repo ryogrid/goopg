@@ -152,7 +152,7 @@ func statisticsObjIsVisible(oid uint32, ctx *Context) Datum {
 		schema = "public"
 	}
 	for _, s := range searchPathSchemas(ctx) {
-		if strings.EqualFold(s, schema) {
+		if s == schema {
 			return NewBoolDatum(true)
 		}
 		if _, rival := im.LookupStatistics(s + "." + obj.Name); rival {
@@ -255,7 +255,7 @@ func userTypeOnPath(ctx *Context, oid uint32, schema string) bool {
 		return false
 	})
 	if schema != "" {
-		return strings.EqualFold(schema, typSchema)
+		return schema == typSchema
 	}
 	return RegObjectSchemaVisible(ctx, typSchema)
 }

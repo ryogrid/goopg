@@ -472,7 +472,7 @@ func certainTargetName(tg parser.ResTarget) (string, bool) {
 // an aliased relation is referenceable ONLY by its alias (EqualFold);
 // otherwise by its relation name; a written schema must match the leaf's.
 func sjiLeafMatchesQualifier(lf sjiLeaf, table, schema string) bool {
-	if schema != "" && !strings.EqualFold(schema, lf.schema) {
+	if schema != "" && schema != lf.schema {
 		return false
 	}
 	if lf.alias != "" {
