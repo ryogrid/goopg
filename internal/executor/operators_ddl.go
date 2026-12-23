@@ -7655,7 +7655,7 @@ func defaultExprToSQL(e parser.Expr) string {
 		if v.Name.Schema != "" {
 			name = v.Name.Schema + "." + name
 		}
-		return name + "(" + strings.Join(args, ", ") + ")"
+		return name + "(" + parser.ArgListSQL(args, v.ArgNames, v.ExplicitArray()) + ")"
 	case *parser.CastExpr:
 		return defaultExprToSQL(v.Operand) + "::" + v.Type.Name
 	case *parser.UnaryOp:

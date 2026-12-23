@@ -26170,7 +26170,7 @@ func formatExprForAttrdef(e parser.Expr) string {
 		if v.Name.Schema != "" {
 			name = v.Name.Schema + "." + name
 		}
-		return name + "(" + strings.Join(args, ", ") + ")"
+		return name + "(" + parser.ArgListSQL(args, v.ArgNames, v.ExplicitArray()) + ")"
 	case *parser.CastExpr:
 		// `DEFAULT '{}'::jsonb`, `DEFAULT 0::numeric`. validateDefaultExpr accepts a
 		// CastExpr (recursing into its operand), so the parsed node reaches

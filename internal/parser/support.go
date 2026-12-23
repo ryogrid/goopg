@@ -2,6 +2,7 @@ package parser
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"fmt"
 	"strings"
@@ -1451,16 +1452,104 @@ func newExclusionConstraint(name, method string, elems []excludeElem, incl []str
 type callArgs struct {
 	exprs    []Expr
 	variadic []bool
+	names    []string // nil without a named argument, else parallel to exprs
+	array    Expr     // see FuncCall.VariadicArray
 }
 
 // callArg is one parsed argument before it joins the list.
 type callArg struct {
 	expr     Expr
 	variadic bool
-	// name/named are used only by CALL's argument list, whose named form
-	// keeps the name (CallStmt.ArgNames) instead of dropping it.
-	name  string
-	named bool
+	name     string
+	named    bool
+	pos      int // of the name
+}
+
+// namedArg is param_name `=>` a_expr. The name comes as an expression, of which
+// only a bare column reference is one.
+func namedArg(l yyLexer, name Expr, arrowPos int, arrow string, value Expr) callArg {
+	cr, ok := name.(*ColumnRef)
+	if !ok || cr.Table != "" || cr.Schema != "" {
+		raiseErr(l, &SyntaxError{Pos: arrowPos, Message: arrow})
+		return callArg{expr: value}
+	}
+	return callArg{expr: value, name: cr.Column, named: true, pos: cr.Pos()}
+}
+
+func variadicArg(l yyLexer, pos int, a callArg) callArg {
+	if a.variadic {
+		raiseErr(l, &SyntaxError{Pos: pos, Message: "variadic"})
+	}
+	a.variadic = true
+	return a
+}
+
+// more is called at the comma before a further argument: the one marked
+// VARIADIC must be the last.
+func (c *callArgs) more(l yyLexer, commaPos int) *callArgs {
+	if c.explicitArray() {
+		raiseErr(l, &SyntaxError{Pos: commaPos, Message: ","})
+	}
+	return c
+}
+
+// addName notes the name of the argument about to be appended, with
+// ParseFuncOrColumn's checks.
+func (c *callArgs) addName(l yyLexer, a callArg) {
+	switch {
+	case !a.named && c.names != nil:
+		raiseErr(l, &SyntaxError{Pos: a.expr.Pos(), Message: "positional argument cannot follow named argument", Raw: true})
+	case a.named:
+		if c.names == nil {
+			c.names = make([]string, len(c.exprs))
+		} else if slices.Contains(c.names, a.name) {
+			raiseErr(l, &SyntaxError{Pos: a.pos, Message: fmt.Sprintf("argument name \"%s\" used more than once", a.name), Raw: true})
+		}
+	default:
+		return
+	}
+	c.names = append(c.names, a.name)
+}
+
+// appendTableArg is appendCallArg for calls in FROM and CALL, which keep a
+// VARIADIC array whole.
+func appendTableArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
+	if acc == nil {
+		acc = &callArgs{}
+	}
+	acc.addName(l, a)
+	acc.exprs = append(acc.exprs, a.expr)
+	acc.variadic = append(acc.variadic, a.variadic)
+	return acc
+}
+
+func tableFuncCall(pos int, name string, ca *callArgs, ord bool) *TableFuncRef {
+	ref := newTableFuncRef(pos, name, nil, ord, nil)
+	if ca != nil {
+		ref.Args, ref.ArgNames, ref.Variadic = ca.exprs, ca.names, ca.explicitArray()
+	}
+	return ref
+}
+
+func rowsFromCall(name string, ca *callArgs) RowsFromEntry {
+	if ca == nil {
+		return RowsFromEntry{Name: name}
+	}
+	return RowsFromEntry{Name: name, Args: ca.exprs, ArgNames: ca.names, Variadic: ca.explicitArray()}
+}
+
+func callStmt(pos int, name ObjectName, ca *callArgs) *CallStmt {
+	if ca == nil {
+		return NewCallStmt(pos, name, []Expr{}, nil)
+	}
+	st := NewCallStmt(pos, name, ca.exprs, ca.names)
+	st.Variadic = ca.explicitArray()
+	return st
+}
+
+// explicitArray reports whether the last argument was marked VARIADIC.
+func (c *callArgs) explicitArray() bool {
+	return len(c.variadic) > 0 && c.variadic[len(c.variadic)-1]
 }
 
 // appendCallArg adds one argument, reproducing legacy's VARIADIC array
@@ -1468,11 +1557,11 @@ type callArg struct {
 // variadic, rather than one array argument (internal/parser/select.go
 // parseFuncCallTail, :4815-4875). Callers that skip the expansion produce a
 // silently different Variadic slice.
-func appendCallArg(acc *callArgs, a callArg) *callArgs {
+func appendCallArg(l yyLexer, acc *callArgs, a callArg) *callArgs {
 	if acc == nil {
 		acc = &callArgs{}
 	}
-	if a.variadic {
+	if a.variadic && !a.named && acc.names == nil {
 		// `VARIADIC array[a,b]::int[]` — legacy strips the array suffix and
 		// pushes the ELEMENT type onto each expanded element as its own cast
 		// (select.go:4846-4860), so the cast has to be unwrapped before the
@@ -1486,6 +1575,7 @@ func appendCallArg(acc *callArgs, a callArg) *callArgs {
 			}
 		}
 		if arr, ok := expr.(*ArrayConstructorExpr); ok {
+			acc.array = a.expr
 			for _, el := range arr.Elements {
 				if elemCast != "" {
 					el = NewCastExpr(el.Pos(), el, ObjectName{Name: elemCast}, nil)
@@ -1496,9 +1586,7 @@ func appendCallArg(acc *callArgs, a callArg) *callArgs {
 			return acc
 		}
 	}
-	acc.exprs = append(acc.exprs, a.expr)
-	acc.variadic = append(acc.variadic, a.variadic)
-	return acc
+	return appendTableArg(l, acc, a)
 }
 
 // callFuncExpr builds a FuncCall from a callArgs carrier. NewFuncCall fills
@@ -1508,7 +1596,7 @@ func callFuncExpr(pos int, name ObjectName, ca *callArgs) *FuncCall {
 		return NewFuncCall(pos, name, nil, false)
 	}
 	fc := NewFuncCall(pos, name, ca.exprs, false)
-	fc.Variadic = ca.variadic
+	fc.Variadic, fc.ArgNames, fc.VariadicArray = ca.variadic, ca.names, ca.array
 	if name.Schema == "" {
 		switch strings.ToLower(name.Name) {
 		case "substring", "overlay", "position":
@@ -2815,32 +2903,6 @@ func dropProcNames(extras []DropFunctionItem) []ObjectName {
 		out = append(out, e.Name)
 	}
 	return out
-}
-
-// namedCallArgs accumulates CALL's argument list. Legacy fills ArgNames only
-// when at least one argument was written `name => value`; otherwise the field
-// stays nil even though every position has an (empty) name.
-type namedCallArgs struct {
-	exprs    []Expr
-	argNames []string
-	hasNamed bool
-}
-
-func (c *namedCallArgs) names() []string {
-	if c == nil || !c.hasNamed {
-		return nil
-	}
-	return c.argNames
-}
-
-func appendNamedCallArg(c *namedCallArgs, a callArg) *namedCallArgs {
-	if c == nil {
-		c = &namedCallArgs{exprs: []Expr{}, argNames: []string{}}
-	}
-	c.exprs = append(c.exprs, a.expr)
-	c.argNames = append(c.argNames, a.name)
-	c.hasNamed = c.hasNamed || a.named
-	return c
 }
 
 // joinBodyTokens renders every token from byte position `from` to the end of

@@ -109,6 +109,9 @@ func (o *callOp) Open(ctx *Context) error {
 			args[i] = d
 		}
 	}
+	if st.Variadic {
+		return &ExecError{Code: "0A000", Message: "VARIADIC is not supported in CALL"}
+	}
 	// Track named-arg names for reordering after routine resolution.
 	callerArgNames := st.ArgNames // nil if no named args
 

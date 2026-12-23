@@ -92,8 +92,10 @@ operators resolve only because `rexpr/operator.go:11` sets `optimizer.ResolveOpe
      The node-level half of `coerce.go`, `collate.go`, `consts.go` and `simplify.go` stay in `rexpr`, whose `Catalog` embeds that of `parsefunc`.
      The types of the arguments come from `optimizer/arg_type.go`, not from `exprType`: that one serves the wire and the executor, has no domains, says `text` for an untyped literal
      and guesses the result of operators. Functions and operators use the strict `search_path` (`SearchPathCatalog.OperatorSchemas`).
-2. **Grammar**: `func_arg_expr` returns `parser.NamedArg{Name, Expr}`; accept `VARIADIC` with names. Errors 42601 "positional argument
-   cannot follow named argument" and "argument name \"%s\" used more than once" from `ParseFuncOrColumn`.
+2. **Grammar**: `FuncCall`, `TableFuncRef`, `RowsFromEntry` and `CallStmt` get `ArgNames`, parallel to `Args` and nil without a name (`CallStmt` had it already).
+   A `NamedArg` node inside `Args` would have to be known to each of the ~120 places that walk or match arguments, among them all that take built-ins by name.
+   Accept `VARIADIC` with names, in FROM and in CALL. `VARIADIC ARRAY[...]` is still expanded for the built-ins, `VariadicArray` keeps the array for user functions. Errors 42601 "positional argument
+   cannot follow named argument" and "argument name \"%s\" used more than once" from `ParseFuncOrColumn`. Deparsers print the names.
 3. **`parsefunc.ResolveFunction(cat, name, args []Arg, argNames, variadic) (FuncResolution, error)`**: OID of the routine, declared types after
    polymorphic resolution, result type, `retset`, `nvargs`, order of the arguments, defaults to add. It returns `FUNCDETAIL_NOTFOUND`
    and `_MULTIPLE` with PostgreSQL's texts ("Could not choose a best candidate function. You might need to add explicit type casts.").

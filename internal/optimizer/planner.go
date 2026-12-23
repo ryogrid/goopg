@@ -16741,7 +16741,7 @@ func parserExprStructEqual(a, b parser.Expr) bool {
 		if av.Star != bv.Star || av.Distinct != bv.Distinct || (av.Operator == nil) != (bv.Operator == nil) || av.Operator != nil && *av.Operator != *bv.Operator {
 			return false
 		}
-		if len(av.Args) != len(bv.Args) {
+		if len(av.Args) != len(bv.Args) || !slices.Equal(av.ArgNames, bv.ArgNames) {
 			return false
 		}
 		for i := range av.Args {

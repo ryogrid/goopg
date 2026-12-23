@@ -2221,25 +2221,10 @@ fn_drop_extras:
 call_stmt:
 		CALL qualified_name
 			{ $$ = NewCallStmt($<p>1, objectNameFromQn($2), nil, nil) }
-	| CALL qualified_name '(' opt_call_named_args ')'
+	| CALL qualified_name '(' opt_func_arg_list ')'
 			{
-				ca := $4.(*namedCallArgs)
-				$$ = NewCallStmt($<p>1, objectNameFromQn($2), ca.exprs, ca.names())
+				$$ = callStmt($<p>1, objectNameFromQn($2), $4.(*callArgs))
 			}
-
-opt_call_named_args:
-		/* empty */                { $$ = &namedCallArgs{exprs: []Expr{}} }
-	| call_named_arg_list          { $$ = $1 }
-
-call_named_arg_list:
-		call_named_arg                             { $$ = appendNamedCallArg(nil, $1.(callArg)) }
-	| call_named_arg_list ',' call_named_arg       { $$ = appendNamedCallArg($1.(*namedCallArgs), $3.(callArg)) }
-
-/* CALL's named form is `name => value` ONLY — legacy's `:=` handling lives in
-   the function-call path, not here (function.go parseCallStatement). */
-call_named_arg:
-		a_expr                              { $$ = callArg{expr: $1} }
-	| a_expr EQUALS_GREATER a_expr          { $$ = callArg{expr: $3, name: exprIdentName($1), named: true} }
 
 /* ============================================================================
    P5.3 — utility statements: transaction control (SAVEPOINT / RELEASE),

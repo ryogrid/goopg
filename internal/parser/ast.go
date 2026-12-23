@@ -769,12 +769,16 @@ type TableFuncRef struct {
 	Args           []Expr
 	WithOrdinality bool            // WITH ORDINALITY appends a bigint ordinal column
 	RowsFuncs      []RowsFromEntry // non-nil when ROWS FROM(...) syntax was used
+	ArgNames       []string        `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic       bool            `dump:"omitempty"` // the last argument is marked VARIADIC
 }
 
 // RowsFromEntry is one function call in a ROWS FROM(...) list.
 type RowsFromEntry struct {
-	Name string
-	Args []Expr
+	Name     string
+	Args     []Expr
+	ArgNames []string `dump:"omitempty"` // as FuncCall.ArgNames
+	Variadic bool     `dump:"omitempty"` // the last argument is marked VARIADIC
 }
 
 func (r TableFuncRef) Pos() int { return r.pos }
@@ -4204,6 +4208,7 @@ type CallStmt struct {
 	Name     ObjectName
 	Args     []Expr   // expressions for IN arguments
 	ArgNames []string // parallel to Args; non-empty when caller used name=>val syntax
+	Variadic bool     `dump:"omitempty"` // the last argument is marked VARIADIC
 	// OUT/INOUT parameter result handling deferred
 }
 
