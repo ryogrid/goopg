@@ -218,9 +218,8 @@ func TestLowerArraySubquery(t *testing.T) {
 func TestLowerNonCorrelatedInvariant(t *testing.T) {
 	cat := threeTablesCatalog(t)
 	before := SubplanLowerMismatches()
-	// Two-column inner suppresses the non-correlated IN unnest
-	// (isUnnestableNonCorrelatedIn needs a single output column).
-	sql := "SELECT x FROM t1 WHERE x IN (SELECT y, z FROM t2 WHERE z > 0)"
+	// Under OR the IN is not pulled up.
+	sql := "SELECT x FROM t1 WHERE x = 5 OR x IN (SELECT y FROM t2 WHERE z > 0)"
 	node, err := Plan(parseOne(t, sql), cat)
 	if err != nil {
 		t.Fatal(err)

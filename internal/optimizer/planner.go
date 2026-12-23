@@ -11455,6 +11455,16 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		lv, rv = coerceTimestampOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
+	case *parser.RowExpr:
+		row := &RowExpr{pos: x.Pos()}
+		for _, elem := range x.Elems {
+			re, err := resolveExprAfterAggregate(elem, agg)
+			if err != nil {
+				return nil, err
+			}
+			row.Elems, row.Types = append(row.Elems, re), append(row.Types, exprType(re))
+		}
+		return row, nil
 	case *parser.ExtractExpr:
 		src, err := resolveExprAfterAggregate(x.Source, agg)
 		if err != nil {
@@ -12030,11 +12040,10 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 // the subquery body is planned in the HAVING-parent context, where this
 // level's grouped columns and aggregates are outer references. planInExpr
 // resolved the operand in that parent context as well, which names a level
-// that does not exist from here ("outer column ref ... out of range"). A
-// row operand over VALUES keeps planInExpr's expansion.
+// that does not exist from here ("outer column ref ... out of range").
 func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr, error) {
 	ctx := buildHavingParentCtx(agg)
-	if _, row := x.Operand.(*parser.RowExpr); row || ctx == nil || ctx.cat == nil {
+	if ctx == nil || ctx.cat == nil {
 		return planInExpr(x, ctx)
 	}
 	op, err := resolveExprAfterAggregate(x.Operand, agg)
@@ -12043,6 +12052,9 @@ func resolveInSubqueryAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (E
 	}
 	inner, err := planSelectWithParent(x.Subquery, ctx.cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil {
+		return nil, err
+	}
+	if op, err = checkAnySublink(x, op, inner); err != nil {
 		return nil, err
 	}
 	return &InExpr{pos: x.Pos(), Operand: op, Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp,
@@ -19467,21 +19479,14 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if ctx == nil || ctx.cat == nil {
 			return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "IN (subquery) not supported in this context"}
 		}
-		if row, ok := op.(*RowExpr); ok && len(row.Elems) > 1 {
-			// make_row_comparison_op (parse_expr.c).
-			switch x.AnyOp {
-			case 0, parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-			default:
-				return nil, &PlanError{Pos: x.Pos(), Code: "0A000",
-					Message: "could not determine interpretation of row comparison operator " + opToName(x.AnyOp),
-					Hint:    "Row comparison operators must be associated with btree operator families."}
-			}
-		}
 		// A-01(ii) cut 2 (F4): shares the statement scope (see planSubqueryExpr).
 		// B-12f: and the statement's settings (ctx.settings) — same
 		// hand-threading as planSubqueryExpr.
 		inner, err := planSelectWithParent(x.Subquery, ctx.cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 		if err != nil {
+			return nil, err
+		}
+		if out.Operand, err = checkAnySublink(x, op, inner); err != nil {
 			return nil, err
 		}
 		out.Plan = inner

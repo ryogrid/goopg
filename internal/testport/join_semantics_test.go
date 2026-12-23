@@ -355,6 +355,18 @@ var joinSemanticsQueries = []struct {
 	{"3", false, "WITH s AS MATERIALIZED (SELECT x,y FROM a) SELECT p FROM s u(p) JOIN a USING (y)"},
 	{"3", false, "WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT k+1 FROM s r(k) WHERE k<3) SELECT m FROM s t(m)"},
 
+	// A row or LIKE before ANY and ALL (SELECT ...).
+	{"4", false, "SELECT q.v FROM (VALUES ('abc'),('bcd'),(NULL)) q(v) WHERE q.v LIKE ANY (SELECT p FROM (VALUES ('a%'),(NULL)) s(p))"},
+	{"4", false, "SELECT q.v, q.v NOT LIKE SOME (SELECT p FROM (VALUES ('a%'),('b%')) s(p)), q.v ILIKE ALL (SELECT p FROM (VALUES ('A%'),('%c')) s(p)), q.v NOT ILIKE ALL (SELECT p FROM (VALUES ('B%')) s(p)) FROM (VALUES ('abc'),('bcd'),(NULL)) q(v)"},
+	{"4", false, "SELECT (1,2) LIKE ANY (SELECT 1,2)"},
+	{"4", false, "SELECT ('a','b') LIKE ANY (SELECT 'a','b')"},
+	{"4", false, "SELECT ('a','b') LIKE ANY (SELECT 'a')"},
+	{"4", false, "SELECT 'a' LIKE ANY (SELECT 'a','b')"},
+	{"4", false, "SELECT 1 IN (SELECT 1,2)"},
+	{"4", false, "SELECT ROW(1,2) IN (SELECT 1,2), ROW(1,2) = ANY (SELECT 1,3), ROW(1) IN (SELECT 1)"},
+	{"4", false, "SELECT (max(x),1) IN (SELECT 3,1), (max(x),1) IN (VALUES (3,1)), (max(x),2) FROM a"},
+	{"4", false, "SELECT x FROM a GROUP BY x HAVING (x,count(*)) IN (SELECT 2,1)"},
+
 	// The merged column of USING and NATURAL.
 	{"3", false, "SELECT a, t1.a, t2.a, t1.b, d FROM t1 FULL JOIN t2 USING (a)"},
 	{"3", false, "SELECT * FROM t1 FULL JOIN t2 USING (a)"},
