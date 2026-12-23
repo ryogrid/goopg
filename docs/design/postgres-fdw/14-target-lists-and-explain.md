@@ -153,7 +153,13 @@ expressions: integer arithmetic can overflow. A cursor and DISTINCT ON are 2 % d
 DISTINCT (not ON), set operations, or the column has a sortgroupref, returns a set or is volatile. goopg plans the subquery as written. Effects:
 finding 4, columns fetched for nothing, no index-only scan. Outputs with a sublink are done by name (`unusedsublink.go`, P16-2); this section replaces that.
 
-Change: before `planSelect` of a FROM subquery that stays a subquery, replace the unused outputs in a copy of its target list. This runs
+**Done so far (P18-5a):** `removeUnusedOutputs` (`unusedoutput.go`, before P18-5 for sublinks only) replaces computed outputs in the finished plan of the subquery, so they
+cannot fail and cost nothing: below Limit, Sort and DISTINCT ON too, not those that are a key of ORDER BY, GROUP BY or DISTINCT ON, volatile or
+set-returning. Plans do not change. **Open (P18-5b)** is what needs the replacement before planning: plain columns (narrower rows,
+index-only scans, no fetching from a foreign table), an output that only the replaced output of an outer subquery reads, aggregates and window functions nobody
+reads, members of UNION ALL (PostgreSQL pulls them up), and use judged by column, not by name.
+
+Change (P18-5b): before `planSelect` of a FROM subquery that stays a subquery, replace the unused outputs in a copy of its target list. This runs
 after qualifier pushdown, as in `set_subquery_pathlist`. Used are the outputs in the level's needs (§6), those in conditions that were **not**
 pushed down, and those in conditions that became a window's run condition (`run_cond_attrs`: `rn <= 3` leaves the parent's
 list, but the WindowAgg still needs `rn`). An output read only by a pushed-down condition is unused: the condition is now inside. Correlated references from LATERAL siblings and sublinks count as uses, and so does a whole-row
@@ -411,7 +417,7 @@ UPDATE/DELETE and RETURNING 44, whole row 20, source of INSERT 19, order or name
 | P18-2 | Proof of uniqueness: immediate, family, inheritance (§5.1) | — | S | `createplannl.go`, `joinkeyproof.go`, `remove_useless_joins.go`, `reduce_unique_semijoins.go`, `joinrelsize.go`, `hashjoin_innerunique.go` | the queries of §5, 2400 for `ou JOIN du`; TPC plans unchanged. Corrects results |
 | P18-3 | Inner Unique in nodes and EXPLAIN, then `Memoize.SingleRow` and early stop in the executor (§5) | P18-2 | M | `joinpaths*.go`, `createplan*.go`, `plan.go`, `operators_join_agg.go`, `join_nl_stream.go`, `operators_nljoin.go`, merge stream | join tests with each method; `unique` (14) |
 | P18-4 (done, see §6 for what is left to P18-6 and P18-8) | `foreignNeed` filled from resolved references (§6) | — | L | new `levelneeds.go`, `foreignsearch.go`, `foreignjoin.go`, `foreignmodify.go`, resolver | `columns`, `rowmark`; join "all columns of a subquery are fetched"; modify and dmljoin "a subquery in RETURNING ..."; "only the columns of a subquery's table ..." |
-| P18-5 | Unused outputs of subqueries and inlined CTEs (§4) | P18-4 | M | `planner.go`, `derivedpullup.go`, `with.go` | `eval_place_test.go`; plan captures reviewed |
+| P18-5 (a done, b open, see §4) | Unused outputs of subqueries and inlined CTEs (§4) | P18-4 | M | `planner.go`, `derivedpullup.go`, `with.go` | `eval_place_test.go`; plan captures reviewed |
 | P18-6 | `PlanTargets`, Hash Output, joins, sorts, scans (§7) | P18-1, P18-4 | L | new `targetlist.go`, `lockedoutput.go` (removed), `operators_explain.go`, `explain_foreign.go` | `output` of SELECT, `epq`; regress A/B |
 | P18-7a | Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9) | P18-6 | L | `operators_explain.go`, `explain_*.go` | `output` of INSERT (19); modify "EXPLAIN writes INSERT, Result ..."; partition "EXPLAIN has other properties ..." |
 | P18-7b | Lists of UPDATE and DELETE, row identity, RETURNING (§7) | P18-7a, P16-11 | M | `operators_explain.go`, `explain_foreign.go` | `output` of UPDATE/DELETE (44) |

@@ -230,7 +230,7 @@ Cause: for `Project(Filter(SeqScan, col = outer value))` `subqueryImpl` (`execut
 computed once per inner row, so a second outer reference keeps the value of the first outer row, and errors come from rows that no outer row asks for. A duplicate key overwrites the first. It concerns every size of table.
 PostgreSQL has no such map for a scalar sublink. Change: admit only a plain column of the scan as target, and keep a mark for a duplicate key, so that the lookup raises 21000 "more than one row returned by a subquery used as an expression".
 **Done** (`corrSubqValue`). A sublink with any other target runs once for each outer row, as in PostgreSQL. The generator still finds single queries with 21000 on one side only: the error then depends on which condition or join is evaluated first.
-With the error, a sublink in an output that nobody reads must not run (`with.sql`: `SELECT q1 FROM (... (SELECT q2 FROM t_cte WHERE ...) AS t_sub ...) ss`). `removeUnusedSublinkOutputs` is the part of `remove_unused_subquery_outputs` for it: a subquery, view or
+With the error, a sublink in an output that nobody reads must not run (`with.sql`: `SELECT q1 FROM (... (SELECT q2 FROM t_cte WHERE ...) AS t_sub ...) ss`). `removeUnusedOutputs` is the part of `remove_unused_subquery_outputs` for it: a subquery, view or
 once-referenced CTE in FROM gets NULL for an output with a sublink whose name is nowhere else in the statement. A star or a use inside another subquery that is itself unread counts as read; section 4 of document 14 replaces it.
 
 ## 3. A join on the right side is planned as a subquery
