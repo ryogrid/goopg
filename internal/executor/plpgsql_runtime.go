@@ -194,6 +194,8 @@ type plpgsqlFrame struct {
 	// cat tells the operators with user-defined overloads, which only the
 	// planner resolves.
 	cat         catalog.Catalog
+	// paramTypes are the declared types of $1, $2, ….
+	paramTypes []catalog.Type
 	indexByName    map[string]int
 	types          []catalog.Type
 	values         Row
@@ -1363,8 +1365,9 @@ func evalPLpgSQLFunctionSetof(r *catalog.Routine, args []Datum, ctx *Context, po
 	routineCommandCounterIncrement(child, r)
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
-	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
+	bindSQLRoutineParamTypes(child, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.paramTypes = inTypes
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
@@ -1685,8 +1688,9 @@ func executePLpgSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos i
 	// not the parent's accumulated notices. M0100-0005.
 	child.Notices = nil
 	child.Params = make([]Datum, len(args))
-	bindSQLRoutineParamTypes(child, nil) // the caller's $n types are not this body's
+	bindSQLRoutineParamTypes(child, inTypes)
 	frame := newPLpgSQLFrame()
+	frame.paramTypes = inTypes
 	for i, arg := range args {
 		declared := catalog.Type{Name: "unknown"}
 		if i < len(inTypes) {
@@ -2906,6 +2910,27 @@ func (e *plpgsqlExprNeedsSQLError) Unwrap() []error {
 	return []error{errPLpgSQLExprNeedsSQL, e.execErr}
 }
 
+// mixesFloat tells whether op calculates with a floating-point number and a
+// number of another type: 7.0::float8 / 2 is no integer division.
+func mixesFloat(op parser.OpCode, l, r optimizer.Expr) bool {
+	switch op {
+	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
+		lt, rt := canonicalNumberType(optimizer.ExprType(l).Name), canonicalNumberType(optimizer.ExprType(r).Name)
+		return lt != rt && (lt == "float8" || lt == "float4" || rt == "float8" || rt == "float4")
+	}
+	return false
+}
+
+func canonicalNumberType(name string) string {
+	switch name {
+	case "real":
+		return "float4"
+	case "double precision", "float":
+		return "float8"
+	}
+	return name
+}
+
 // wrapNeedsSQL is the constructor lowerPLpgSQLExpr's three sublink
 // rejection sites use in place of returning ee directly.
 func wrapNeedsSQL(ee *ExecError) error {
@@ -2952,7 +2977,19 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 	if len(row) == 0 {
 		return Datum{}, nil
 	}
-	return row[0], nil
+	d := row[0]
+	if out := plan.Output(); len(out) > 0 && d.Kind == KindString && !out[0].Type.IsArray {
+		// The interpreter's own floats are numeric Datums, which an assignment
+		// to an integer rounds; it takes text for a literal.
+		if t := canonicalNumberType(out[0].Type.Name); t == "float8" || t == "float4" {
+			if text := d.StringValue(); strings.Trim(text, "-.0123456789") == "" {
+				if m, scale, err := parseNumeric(text); err == nil && m.Sign() != 0 {
+					return newNumeric(m, int(scale)), nil
+				}
+			}
+		}
+	}
+	return d, nil
 }
 
 // evalPLpgSQLAssigned is evalPLpgSQLExpr for a variable of type typ. A reg* value,
@@ -3189,7 +3226,11 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 	case *parser.BooleanConst:
 		return &optimizer.BooleanConst{Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &optimizer.ParamRef{Number: x.Number}, nil
+		p := &optimizer.ParamRef{Number: x.Number}
+		if frame != nil && x.Number >= 1 && x.Number <= len(frame.paramTypes) {
+			p.Type = normalizeCatalogType(frame.paramTypes[x.Number-1])
+		}
+		return p, nil
 	case *parser.FieldSelect:
 		// `(v).field` over a composite variable or parameter is the same
 		// reference as `v.field` (PG's plpgsql resolves both through
@@ -3302,6 +3343,9 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 			return nil, err
 		}
 		left, right = frame.enumLiteral(left, right), frame.enumLiteral(right, left)
+		if mixesFloat(x.Op, left, right) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this operator needs casts that only the planner adds"})
+		}
 		return &optimizer.BinaryOp{Op: x.Op, Left: left, Right: right}, nil
 	case *parser.CastExpr:
 		// review/260831-2 ES-7: this used to return the operand unchanged, so
@@ -3319,6 +3363,9 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		}
 		if x.Over != nil {
 			return nil, &ExecError{Code: "0A000", Pos: x.Pos(), Message: "window function calls are not supported in PL/pgSQL expressions in v0"}
+		}
+		if optimizer.IsMathFunctionName(x.Name.String()) {
+			return nil, wrapNeedsSQL(&ExecError{Code: "0A000", Pos: x.Pos(), Message: "this function needs casts that only the planner adds"})
 		}
 		isRow := strings.EqualFold(x.Name.String(), "row")
 		args := make([]optimizer.Expr, 0, len(x.Args))
