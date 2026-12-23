@@ -8012,11 +8012,11 @@ func (o *ddlOp) execDropView(s *parser.DropViewStmt) error {
 				deps := collectAllViewTransitiveDeps(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 				if len(deps) == 1 {
 					d := deps[0]
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to %s %s", d.kind, d.name.String()))
+					o.ctx.AddNotice(fmt.Sprintf("drop cascades to %s %s", d.kind, dropCascadeObjectName(d.name, o.ctx)))
 				} else if len(deps) > 1 {
 					detail := make([]string, len(deps))
 					for i, d := range deps {
-						detail[i] = fmt.Sprintf("drop cascades to %s %s", d.kind, d.name.String())
+						detail[i] = fmt.Sprintf("drop cascades to %s %s", d.kind, dropCascadeObjectName(d.name, o.ctx))
 					}
 					o.ctx.AddNoticeWithDetail(
 						fmt.Sprintf("drop cascades to %d other objects", len(deps)),
@@ -8144,11 +8144,11 @@ func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavi
 					}
 				}
 				if len(newDeps) == 1 {
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to materialized view %s", newDeps[0].String()))
+					o.ctx.AddNotice(fmt.Sprintf("drop cascades to materialized view %s", dropCascadeObjectName(newDeps[0], o.ctx)))
 				} else if len(newDeps) > 1 {
 					details := make([]string, len(newDeps))
 					for i, d := range newDeps {
-						details[i] = fmt.Sprintf("drop cascades to materialized view %s", d.String())
+						details[i] = fmt.Sprintf("drop cascades to materialized view %s", dropCascadeObjectName(d, o.ctx))
 					}
 					o.ctx.AddNoticeWithDetail(
 						fmt.Sprintf("drop cascades to %d other objects", len(newDeps)),
@@ -8380,13 +8380,13 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 					}
 				}
 				if len(noticeChildren) == 1 {
-					o.ctx.AddNotice("drop cascades to " + inheritedChildDesc(noticeChildren[0]))
+					o.ctx.AddNotice("drop cascades to " + inheritedChildDesc(o.ctx, noticeChildren[0]))
 				} else if len(noticeChildren) > 1 {
 					// PostgreSQL emits summary NOTICE + DETAIL listing each child.
 					// Normalizer strips DETAIL prefix and moves all lines to error section.
 					detail := make([]string, len(noticeChildren))
 					for i, child := range noticeChildren {
-						detail[i] = "drop cascades to " + inheritedChildDesc(child)
+						detail[i] = "drop cascades to " + inheritedChildDesc(o.ctx, child)
 					}
 					o.ctx.AddNoticeWithDetail(
 						fmt.Sprintf("drop cascades to %d other objects", len(noticeChildren)),
@@ -8450,10 +8450,10 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 				directViews = filterTempMismatch(directViews)
 				directMVs = filterTempMismatch(directMVs)
 				for _, vn := range directViews {
-					depDescs = append(depDescs, fmt.Sprintf("view %s depends on table %s", vn.String(), name.String()))
+					depDescs = append(depDescs, fmt.Sprintf("view %s depends on table %s", dropCascadeObjectName(vn, o.ctx), dropCascadeObjectName(name, o.ctx)))
 				}
 				for _, mvn := range directMVs {
-					depDescs = append(depDescs, fmt.Sprintf("materialized view %s depends on table %s", mvn.String(), name.String()))
+					depDescs = append(depDescs, fmt.Sprintf("materialized view %s depends on table %s", dropCascadeObjectName(mvn, o.ctx), dropCascadeObjectName(name, o.ctx)))
 				}
 				// Transitively reachable deps (views/matviews that depend on the direct views/matviews).
 				seenTransitive := map[string]bool{}
@@ -8470,7 +8470,7 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 						k := td.name.String()
 						if !seenTransitive[k] {
 							seenTransitive[k] = true
-							depDescs = append(depDescs, fmt.Sprintf("%s %s depends on %s %s", td.kind, td.name.String(), td.parentKind, td.parentName.String()))
+							depDescs = append(depDescs, fmt.Sprintf("%s %s depends on %s %s", td.kind, dropCascadeObjectName(td.name, o.ctx), td.parentKind, dropCascadeObjectName(td.parentName, o.ctx)))
 						}
 					}
 				}
@@ -8478,7 +8478,7 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 					return &ExecError{
 						Code:    "2BP01",
 						Pos:     s.Pos(),
-						Message: fmt.Sprintf("cannot drop table %s because other objects depend on it", name.String()),
+						Message: fmt.Sprintf("cannot drop table %s because other objects depend on it", dropCascadeObjectName(name, o.ctx)),
 						Detail:  strings.Join(depDescs, "\n"),
 						Hint:    "Use DROP ... CASCADE to drop the dependent objects too.",
 					}
@@ -23347,12 +23347,12 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					if len(colDeps) > 0 {
 						details := make([]string, len(colDeps))
 						for i, dep := range colDeps {
-							details[i] = fmt.Sprintf("default value for column %s of table %s depends on sequence %s", dep.Column, dep.Table, name.String())
+							details[i] = fmt.Sprintf("default value for column %s of table %s depends on sequence %s", dep.Column, dep.Table, dropCascadeObjectName(name, o.ctx))
 						}
 						return &ExecError{
 							Code:    "2BP01",
 							Pos:     s.Pos(),
-							Message: fmt.Sprintf("cannot drop sequence %s because other objects depend on it", name.String()),
+							Message: fmt.Sprintf("cannot drop sequence %s because other objects depend on it", dropCascadeObjectName(name, o.ctx)),
 							Detail:  strings.Join(details, "\n"),
 							Hint:    "Use DROP ... CASCADE to drop the dependent objects too.",
 						}

@@ -131,6 +131,16 @@ func TestPort_TemporaryNamesPerSession(t *testing.T) {
 		{session: "A", sql: `SELECT * FROM ft`, want: "2"},
 		{session: "A", sql: `DROP TABLE t; SELECT count(*) FROM t`, want: "2"},
 		{session: "A", sql: `CREATE TEMP TABLE t (d int); SELECT count(*) FROM t`, want: "0"},
+		// CONCURRENTLY is ignored: the index keeps its OID.
+		{session: "A", sql: `CREATE TEMP TABLE rt (a int, b text); INSERT INTO rt VALUES (1, 'x'); CREATE INDEX rti ON rt (b); CREATE TABLE rto AS SELECT oid, relfilenode FROM pg_class WHERE relname = 'rti'`},
+		{session: "A", sql: `REINDEX INDEX CONCURRENTLY rti`},
+		{session: "A", sql: `REINDEX TABLE CONCURRENTLY rt`},
+		{session: "A", sql: `SELECT o.relfilenode <> c.relfilenode FROM rto o JOIN pg_class c USING (oid)`, want: "true"},
+		// Messages do not name a schema that is on the search path.
+		{session: "A", sql: `CREATE TABLE dp (a int); CREATE VIEW dv AS SELECT a FROM dp`},
+		{session: "A", sql: `DROP TABLE dp`, want: "ERROR: cannot drop table dp because other objects depend on it"},
+		{session: "A", sql: `CREATE TEMP TABLE ds (a serial)`},
+		{session: "A", sql: `DROP SEQUENCE ds_a_seq`, want: "ERROR: cannot drop sequence ds_a_seq because other objects depend on it"},
 		{session: "A", sql: `DISCARD TEMP; SELECT count(*) FROM t`, want: "2"},
 		{session: "B", sql: `SELECT * FROM t`, want: "5"},
 		{session: "A", sql: `CREATE TEMP TABLE t (d int)`},

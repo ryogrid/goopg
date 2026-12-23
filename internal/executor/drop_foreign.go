@@ -387,9 +387,9 @@ func dropWrongRelkind(tbl *catalog.Table, wantForeign bool) error {
 }
 
 // inheritedChildDesc describes a child that DROP TABLE ... CASCADE takes along.
-func inheritedChildDesc(child *catalog.Table) string {
+func inheritedChildDesc(ctx *Context, child *catalog.Table) string {
 	named := *child
-	named.Name = parser.ObjectName{Schema: child.Schema, Name: child.Name}.String()
+	named.Name = dropCascadeObjectName(parser.ObjectName{Schema: child.Schema, Name: child.Name}, ctx)
 	return relationDependencyDesc(&named)
 }
 

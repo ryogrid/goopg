@@ -5619,7 +5619,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			return nil, rangeBinding{}, &PlanError{
 				Pos:     rv.Pos(),
 				Code:    "42P10",
-				Message: fmt.Sprintf("view %q has %d columns but its body produces %d", tbl.QualifiedName(), len(tbl.Columns), n),
+				Message: fmt.Sprintf("view %q has %d columns but its body produces %d", tbl.Name, len(tbl.Columns), n),
 			}
 		}
 		// The view keeps its own rowtype: a whole-row reference to it is

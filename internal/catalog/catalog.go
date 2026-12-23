@@ -14389,7 +14389,7 @@ func (c *InMemory) CreateTable(name parser.ObjectName, cols []Column, dbOid ...u
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.tables[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	for i := range cols {
 		cols[i].Ordinal = i
@@ -14424,7 +14424,7 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.tables[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	for i := range cols {
 		cols[i].Ordinal = i
@@ -14489,7 +14489,7 @@ func (c *InMemory) CreateIndex(name parser.ObjectName, table *Table, cols []stri
 	ns := c.getOrCreateNS(resolveDBOid(dbOid))
 	k := key(name)
 	if _, exists := ns.indexes[k]; exists {
-		return nil, fmt.Errorf("relation %q already exists", k)
+		return nil, fmt.Errorf("relation %q already exists", name.Name)
 	}
 	idx := &Index{
 		Schema:  name.Schema,
@@ -14549,7 +14549,7 @@ func (c *InMemory) RenameTable(old, new parser.ObjectName, dbOid ...uint32) erro
 		new.Schema = tbl.Schema // the caller has the name as it was written
 	}
 	newK := key(new)
-	if _, exists2 := ns.tables[newK]; exists2 {
+	if other, _, exists2 := c.lookupTableKeyLocked(ns, ExplicitName(new.Schema, new.Name)); exists2 && other != tbl {
 		// root-0031: report the BARE new relation name, not the schema-qualified
 		// catalog key. PG's RenameRelationInternal raises
 		// errmsg("relation \"%s\" already exists", newrelname) with the bare name
@@ -14673,7 +14673,7 @@ func (c *InMemory) RenameIndex(old, new parser.ObjectName, dbOid ...uint32) erro
 	}
 	newK := key(parser.ObjectName{Schema: idx.Schema, Name: new.Name})
 	if _, _, collides := c.lookupIndexLocked(ExplicitName(idx.Schema, new.Name), resolved); collides {
-		return fmt.Errorf("relation %q already exists", newK)
+		return fmt.Errorf("relation %q already exists", new.Name)
 	}
 	if idx.Table != nil {
 		c.noteIndex(ns, oldK, idx.Table.OID)
@@ -14736,7 +14736,7 @@ func (c *InMemory) CreateView(name parser.ObjectName, cols []Column, aliases []s
 	c.noteTable(ns, k)
 	if existing, ok := ns.tables[k]; ok {
 		if !orReplace {
-			return nil, fmt.Errorf("relation %q already exists", k)
+			return nil, fmt.Errorf("relation %q already exists", name.Name)
 		}
 		if existing.View == nil {
 			return nil, fmt.Errorf("%q is not a view", k)

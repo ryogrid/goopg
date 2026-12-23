@@ -509,6 +509,10 @@ func (o *reindexOp) rotateToastIndexRelfilenode(tbl *catalog.Table) {
 // flight is not guaranteed to appear in the rebuilt index (M0122-0007,
 // design 0122-0007-reindex-physical-rebuild "Deferral").
 func (o *reindexOp) rebuildIndexConcurrently(idx *catalog.Index, pos int) error {
+	// Nobody else sees a temporary table: CONCURRENTLY is ignored (ReindexIndex).
+	if idx != nil && idx.Table != nil && idx.Table.Temp {
+		return o.rebuildIndex(idx, pos)
+	}
 	if err := checkForeignDroppedColumn(idx.Table); err != nil {
 		return err
 	}
@@ -655,6 +659,10 @@ func (o *reindexOp) discardShadow(shadow indexShadow) {
 // inserted *during* the build; goopg implements neither CONCURRENTLY form's
 // second phase (design 0122-0007-reindex-physical-rebuild "Deferral").
 func (o *reindexOp) rebuildTableIndexesConcurrently(tbl *catalog.Table, pos int) error {
+	// Nobody else sees a temporary table: CONCURRENTLY is ignored (ReindexTable).
+	if tbl.Temp {
+		return o.rebuildTableIndexes(tbl, pos)
+	}
 	idxs := o.concurrentlyReindexableIndexes(tbl, true)
 	tblRel := o.ctx.Catalog.RelFileNode(tbl)
 	if err := o.ctx.waitForRelationLockers(tblRel); err != nil {
