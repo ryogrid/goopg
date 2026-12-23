@@ -7228,7 +7228,11 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 			Message: fmt.Sprintf(`cannot CREATE TABLE .. PARTITION OF %q because it is being used by active queries in this session`, poc.Parent.Name)}
 	}
 	// Validate the partition.
-	if err := validatePartitionChild(s, parent, o.ctx); err != nil {
+	if err := validatePartitionChild(s, parent); err != nil {
+		return err
+	}
+	pb, err := o.addPartition(parent, nil, s.Name.Name, poc)
+	if err != nil {
 		return err
 	}
 	if s.ForeignServer != "" {
@@ -7355,37 +7359,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 		tbl.PartitionKeyCollations = s.PartitionBy.Collations
 	}
 
-	// Build partition bounds from the FOR VALUES clause.
-	if len(poc.InValues) > 0 && !poc.Default && !poc.IsHash {
-		// Validate IN values are type-compatible with the partition key column type.
-		// Integer literals cannot be directly used as boolean partition bounds (PG rejects
-		// "FOR VALUES IN (1)" for bool columns; string literal '1' is allowed).
-		if len(parent.PartitionKey) > 0 {
-			for _, col := range parent.Columns {
-				if strings.EqualFold(col.Name, parent.PartitionKey[0]) {
-					keyType := strings.ToLower(col.Type.Name)
-					if keyType == "bool" || keyType == "boolean" {
-						for _, e := range poc.InValues {
-							if _, isInt := e.(*parser.IntegerConst); isInt {
-								return &ExecError{
-									Code:    "42804",
-									Pos:     s.Pos(),
-									Message: fmt.Sprintf("specified value cannot be cast to type boolean for column %q", col.Name),
-								}
-							}
-						}
-					}
-					break
-				}
-			}
-		}
-	}
-	pb := BuildPartitionBound(poc, tbl.Name)
-	if pb.IsDefault || pb.IsHash || len(poc.InValues) > 0 || len(poc.FromValues) > 0 || len(poc.ToValues) > 0 {
-		tbl.PartitionBounds = []catalog.PartitionBound{pb}
-	}
-	// Also register bounds on the PARENT so validatePartitionChild can scan them.
-	parent.PartitionBounds = append(parent.PartitionBounds, pb)
+	tbl.PartitionBounds = []catalog.PartitionBound{pb}
 
 	// Register child with parent.
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
@@ -7430,6 +7404,11 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
 			return fmt.Errorf("DDL catalog sync: %w", syncErr)
+		}
+	}
+	if pb.IsDefault {
+		if err := updateDefaultPartition(o.ctx, parent); err != nil {
+			return err
 		}
 	}
 	// Inherit parent's primary key / unique indexes onto the partition
@@ -7680,14 +7659,13 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 // validatePartitionChild checks that the partition child definition is valid.
 // This runs BEFORE CreateTable, so errors prevent the table from being created
 // and avoid cascade "already exists" errors on retry.
-func validatePartitionChild(s *parser.CreateTableStmt, parent *catalog.Table, ctx *Context) error {
+func validatePartitionChild(s *parser.CreateTableStmt, parent *catalog.Table) error {
 	poc := s.PartitionOf
 	pos := s.Pos()
-	childName := s.Name.Name
 
 	// 1. Parent must be partitioned.
 	if len(parent.PartitionKey) == 0 && len(parent.PartitionKeyExprs) == 0 {
-		return &ExecError{Code: "42601", Pos: pos,
+		return &ExecError{Code: "42P17", Pos: pos,
 			Message: fmt.Sprintf("%q is not partitioned", poc.Parent.String())}
 	}
 
@@ -7711,189 +7689,7 @@ func validatePartitionChild(s *parser.CreateTableStmt, parent *catalog.Table, ct
 			Message: "partitioned tables cannot be unlogged"}
 	}
 
-	strategy := strings.ToLower(parent.PartitionMethod)
-
-	// 4. Validate bound type matches parent strategy.
-	if !poc.Default {
-		if poc.IsHash && strategy != "hash" {
-			return &ExecError{Code: "42P16", Pos: pos,
-				Message: fmt.Sprintf("invalid bound specification for a %s partition", strategy)}
-		}
-		if len(poc.InValues) > 0 && strategy != "list" {
-			return &ExecError{Code: "42P16", Pos: pos,
-				Message: fmt.Sprintf("invalid bound specification for a %s partition", strategy)}
-		}
-		if (len(poc.FromValues) > 0 || len(poc.ToValues) > 0) && strategy != "range" {
-			return &ExecError{Code: "42P16", Pos: pos,
-				Message: fmt.Sprintf("invalid bound specification for a %s partition", strategy)}
-		}
-	}
-
-	// 5. Hash-specific: no default partition.
-	if poc.Default && strategy == "hash" {
-		return &ExecError{Code: "42P16", Pos: pos,
-			Message: "a hash-partitioned table may not have a default partition"}
-	}
-
-	// 6. Validate bound expressions for column refs, aggregates, subqueries, SRFs.
-	var boundExprs []parser.Expr
-	boundExprs = append(boundExprs, poc.InValues...)
-	boundExprs = append(boundExprs, poc.FromValues...)
-	boundExprs = append(boundExprs, poc.ToValues...)
-	for _, e := range boundExprs {
-		if err := validatePartBoundExpr(e, pos, parent); err != nil {
-			return err
-		}
-	}
-
-	// 7. HASH-specific validation.
-	if poc.IsHash {
-		if poc.Modulus <= 0 {
-			return &ExecError{Code: "42P16", Pos: pos,
-				Message: "modulus for hash partition must be an integer value greater than zero"}
-		}
-		if poc.Remainder < 0 || poc.Remainder >= poc.Modulus {
-			return &ExecError{Code: "42P16", Pos: pos,
-				Message: "remainder for hash partition must be less than modulus"}
-		}
-		if err := validateHashBounds(childName, poc.Modulus, poc.Remainder, parent, pos, ctx); err != nil {
-			return err
-		}
-	}
-
-	// 8. RANGE-specific validation.
-	if len(poc.FromValues) > 0 || len(poc.ToValues) > 0 {
-		nKeyCols := len(parent.PartitionKey)
-		if len(parent.PartitionKeyExprs) > nKeyCols {
-			nKeyCols = len(parent.PartitionKeyExprs)
-		}
-		if nKeyCols == 0 {
-			nKeyCols = 1
-		}
-		if len(poc.FromValues) > 0 && len(poc.FromValues) != nKeyCols {
-			return &ExecError{Code: "42P16", Pos: pos,
-				Message: "FROM must specify exactly one value per partitioning column"}
-		}
-		if len(poc.ToValues) > 0 && len(poc.ToValues) != nKeyCols {
-			return &ExecError{Code: "42P16", Pos: pos,
-				Message: "TO must specify exactly one value per partitioning column"}
-		}
-		for _, e := range poc.FromValues {
-			if _, isNull := e.(*parser.NullConst); isNull {
-				return &ExecError{Code: "42P16", Pos: pos,
-					Message: "cannot specify NULL in range bound"}
-			}
-		}
-		for _, e := range poc.ToValues {
-			if _, isNull := e.(*parser.NullConst); isNull {
-				return &ExecError{Code: "42P16", Pos: pos,
-					Message: "cannot specify NULL in range bound"}
-			}
-		}
-		if err := validateRangeBoundOrder(childName, poc.FromValues, poc.ToValues, pos); err != nil {
-			return err
-		}
-		if err := validateRangeOverlap(childName, poc.FromValues, poc.ToValues, parent, pos, ctx); err != nil {
-			return err
-		}
-	}
-
-	// 9. LIST-specific overlap.
-	if len(poc.InValues) > 0 && strategy == "list" {
-		if err := validateListOverlap(childName, poc.InValues, parent, pos, ctx); err != nil {
-			return err
-		}
-	}
-
-	// 9b. Non-default partition with a DEFAULT sibling: check the default
-	// partition has no rows that would be claimed by the new partition.
-	if !poc.Default && strategy != "hash" {
-		if err := checkDefaultPartitionDataConflict(childName, parent, poc, pos, ctx); err != nil {
-			return err
-		}
-	}
-
-	// 10. DEFAULT partition conflict.
-	if poc.Default && strategy != "hash" {
-		if err := validateDefaultPartition(childName, parent, ctx, pos); err != nil {
-			return err
-		}
-	}
-
 	return nil
-}
-
-func validateDefaultPartition(childName string, parent *catalog.Table, ctx *Context, pos int) error {
-	// M0134-0013b (corrected): parent.PartitionBounds is the PARENT-side list
-	// of the parent's own CHILDREN's bounds (each entry's ChildName names the
-	// child that owns it, set at :4944; the sole writer is :5011). That list
-	// is correct in content, merely never pruned when a child is dropped or
-	// detached, so filter it by the set of still-live children rather than
-	// abandoning it — scanning a live child's OWN PartitionBounds instead (a
-	// first-attempt mistake) inspects the parent's GRANDchildren and matches
-	// the wrong tree level. Matches PG's check_new_partition_bound()
-	// (postgres/src/backend/partitioning/partbounds.c:2895-2923), which
-	// recomputes the partition descriptor from RelationGetPartitionDesc on
-	// every check rather than consulting a cache — a dropped child is simply
-	// absent from the rebuilt descriptor. NOTE: the sibling
-	// validateDefaultPartitionConflict (operators_ddl_partition.go:854) has
-	// this same wrong-tree-level bug and is NOT a reference implementation —
-	// it is dead code that has never been exercised.
-	var live map[string]bool
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		live = make(map[string]bool)
-		for _, c := range im.PartitionChildren(parent.OID, catalog.NamespaceDBOid(parent.DBOid)) {
-			live[c.Name] = true
-		}
-	}
-	for _, pb := range parent.PartitionBounds {
-		if !pb.IsDefault {
-			continue
-		}
-		if live != nil && !live[pb.ChildName] {
-			continue // stale entry: that child was dropped/detached
-		}
-		return &ExecError{Code: "42P16", Pos: pos,
-			Message: fmt.Sprintf("partition %q conflicts with existing default partition %q", childName, pb.ChildName)}
-	}
-	return nil
-}
-
-// exprToString converts a simple parser expression to a string for partition bounds.
-func exprToString(e parser.Expr) string {
-	switch v := e.(type) {
-	case *parser.IntegerConst:
-		return fmt.Sprintf("%d", v.Value)
-	case *parser.StringConst:
-		return v.Value
-	case *parser.NullConst:
-		return "null"
-	case *parser.BooleanConst:
-		// A boolean partition bound (`FOR VALUES IN (true)`, `FROM (false,
-		// 0)`): the routing form is the text the router builds for a bool
-		// key (partitionKeyDatumToListStr), and pg_get_expr prints it as PG
-		// does. It fell through to %v and stored "&{68 false}", so no row of
-		// a boolean-keyed table could be routed (M0148-0001c3a10 slice 10).
-		if v.Value {
-			return "true"
-		}
-		return "false"
-	case *parser.PartitionRangeBoundKeyword:
-		// Unbounded RANGE edge. The raw routing form keeps the uppercase keyword
-		// as a sentinel string; the parallel FromUnbounded/ToUnbounded flags carry
-		// the unambiguous signal so a real text value 'MINVALUE' is not mistaken
-		// for an unbounded edge. DU-002 slice 261.
-		return v.Keyword()
-	case *parser.ColumnRef:
-		// Legacy: some MINVALUE / MAXVALUE forms were once parsed as ColumnRef.
-		return strings.ToLower(v.Column)
-	case *parser.UnaryOp:
-		if v.Op == parser.OpUnaryNeg {
-			inner := exprToString(v.Operand)
-			return "-" + inner
-		}
-	}
-	return fmt.Sprintf("%v", e)
 }
 
 // defaultExprToSQL converts a default-argument expression to a SQL string
@@ -7968,10 +7764,17 @@ func defaultExprToSQL(e parser.Expr) string {
 		}
 		return "false"
 	case *parser.ColumnRef:
-		if v.Table != "" {
-			return v.Table + "." + v.Column
+		if v.Schema == domainValueSchema {
+			return v.Column
 		}
-		return v.Column
+		col := v.Column
+		if col != "*" {
+			col = pgQuoteIdent(col)
+		}
+		if v.Table != "" {
+			return pgQuoteIdent(v.Table) + "." + col
+		}
+		return col
 	case *parser.FuncCall:
 		// SQL niladic value functions (CURRENT_TIMESTAMP, CURRENT_USER, …)
 		// parse to a parenless *FuncCall. Deparse them as the bare uppercase
@@ -8249,6 +8052,10 @@ func renderDomainCheckPredicate(rawExpr string, pretty bool) string {
 	return "CHECK ((" + rawExpr + "))"
 }
 
+// domainValueSchema marks a ColumnRef that is the keyword VALUE, not a name to
+// be quoted.
+const domainValueSchema = "\x00value"
+
 // upcaseDomainValuePlaceholder walks a freshly-parsed domain CHECK expression and
 // rewrites every bare (unqualified) `value` ColumnRef to the uppercase keyword
 // `VALUE` in place, so defaultExprToSQL (which renders a ColumnRef verbatim)
@@ -8260,7 +8067,7 @@ func upcaseDomainValuePlaceholder(e parser.Expr) {
 	switch v := e.(type) {
 	case *parser.ColumnRef:
 		if v.Schema == "" && v.Table == "" && strings.EqualFold(v.Column, "value") {
-			v.Column = "VALUE"
+			v.Schema, v.Column = domainValueSchema, "VALUE"
 		}
 	case *parser.BinaryOp:
 		upcaseDomainValuePlaceholder(v.Left)
@@ -9713,6 +9520,11 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 					deleteCatalogRowsForOID(o.ctx, dbOid, idxOID, xmax)
 				}
 			}
+		}
+	}
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && isDefaultPartition(tbl) {
+		if parent, ok := im.LookupTableByOID(tbl.PartitionParentOID, catalog.NamespaceDBOid(tbl.DBOid)); ok {
+			return updateDefaultPartition(o.ctx, parent)
 		}
 	}
 	return nil
@@ -11821,6 +11633,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			} else if !d.owns(uint32(tableOwnerOID(o.ctx.Catalog, childTbl))) {
 				return insufficientPrivilege("", "must be owner of %s %s", kind, childTbl.Name)
 			}
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && im.IsPartitionChild(childTbl.OID) {
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("%q is already a partition", childTbl.Name)}
+			}
 			// M0134-0002 C9 residual (S4): reject a circular attach — the table
 			// being attached (attachrel) is the ALTER target (the prospective
 			// parent) itself, or the target is one of the child's OWN descendants.
@@ -11862,18 +11677,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if err := o.lockDefaultPartitionForAttach(tbl); err != nil {
 				return err
 			}
-			// Reject the attach if the parent's existing DEFAULT partition holds
-			// (committed/visible) rows that would now be claimed by the new
-			// partition — PostgreSQL's ATExecAttachPartition →
-			// check_default_partition_contents. goopg already enforces this on the
-			// CREATE TABLE … PARTITION OF path (validatePartitionChild); wire the
-			// same check into ALTER TABLE … ATTACH PARTITION (the path the
-			// partition-concurrent-attach spec exercises). Skipped for HASH (no
-			// default partitions) and for attaching the DEFAULT itself.
-			if !poc.Default && !poc.IsHash {
-				if err := checkDefaultPartitionDataConflict(childTbl.Name, tbl, poc, act.Pos(), o.ctx); err != nil {
-					return err
-				}
+			pb, err := o.addPartition(tbl, childTbl, childTbl.Name, poc)
+			if err != nil {
+				return err
 			}
 			// Absorb the child's NOT NULL constraints into the parent's,
 			// mirroring PG's CreateInheritance → MergeConstraintsIntoExisting
@@ -11904,12 +11710,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// TABLE parent CASCADE can find and drop it). M0100-0005.
 			if poc.Default {
 				childTbl.PartitionParentOID = tbl.OID
-				// Mark child as DEFAULT so checkDefaultPartitionDataConflict can find it.
-				childTbl.PartitionBounds = []catalog.PartitionBound{{IsDefault: true, ChildName: childTbl.Name}}
+				childTbl.PartitionBounds = []catalog.PartitionBound{pb}
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
 				}
 				if err := o.resyncPartitionLink(childTbl); err != nil {
+					return err
+				}
+				if err := updateDefaultPartition(o.ctx, tbl); err != nil {
 					return err
 				}
 				break
@@ -11957,39 +11765,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// ATTACH PARTITION only establishes the parent-child relationship and
 			// partition bounds. The child's PartitionKey/Method are properties of its
 			// OWN PARTITION BY clause and must NOT be overwritten by the parent's values.
-			// Build partition bounds. M0097-0015 adds HASH.
-			var pb catalog.PartitionBound
-			var boundsToSet []catalog.PartitionBound
-			if poc.IsHash {
-				pb.IsHash = true
-				pb.Modulus = poc.Modulus
-				pb.Remainder = poc.Remainder
-				boundsToSet = []catalog.PartitionBound{pb}
-			} else {
-				for _, e := range poc.InValues {
-					pb.InValues = append(pb.InValues, exprToString(e))
-					pb.InValueLiterals = append(pb.InValueLiterals, boundExprToSQLLiteral(e))
-				}
-				if len(poc.FromValues) > 0 {
-					pb.From = exprToString(poc.FromValues[0]) // backward compat
-					for _, v := range poc.FromValues {
-						pb.FromValues = append(pb.FromValues, exprToString(v))
-					}
-					pb.FromValueLiterals = rangeBoundLiterals(poc.FromValues)
-					pb.FromUnbounded, pb.FromUnboundMax = rangeBoundUnboundedFlags(poc.FromValues)
-				}
-				if len(poc.ToValues) > 0 {
-					pb.To = exprToString(poc.ToValues[0]) // backward compat
-					for _, v := range poc.ToValues {
-						pb.ToValues = append(pb.ToValues, exprToString(v))
-					}
-					pb.ToValueLiterals = rangeBoundLiterals(poc.ToValues)
-					pb.ToUnbounded, pb.ToUnboundMax = rangeBoundUnboundedFlags(poc.ToValues)
-				}
-				if len(pb.InValues) > 0 || pb.From != "" || pb.To != "" {
-					boundsToSet = []catalog.PartitionBound{pb}
-				}
-			}
+			boundsToSet := []catalog.PartitionBound{pb}
 			// M0118-0008: ATTACH PARTITION inside an explicit transaction defers the
 			// catalog registration (partition bounds + parent-child link) to COMMIT,
 			// so a concurrent session does not see the new partition and an INSERT
@@ -12033,9 +11809,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 			} else {
-				if boundsToSet != nil {
-					childTbl.PartitionBounds = boundsToSet
-				}
+				childTbl.PartitionBounds = boundsToSet
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
 					// M0134-0002 C9 residual (S2): mark the child's same-named
@@ -12320,8 +12094,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// rewritten pg_class / pg_inherits rows describe a standalone
 				// table (relispartition false, no relpartbound, no parent
 				// edge) and a restart does not re-attach it. M0149-0061k.
+				wasDefault := isDefaultPartition(childTbl)
 				childTbl.PartitionParentOID = 0
 				childTbl.PartitionBounds = nil
+				if wasDefault {
+					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
+						return err
+					}
+				}
 				if catalogHeapSyncAvailable(o.ctx) {
 					if err := o.ctx.MaterializeWriterXID(); err == nil {
 						xmax := o.ctx.Tx.XID
@@ -12371,8 +12151,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// rewritten pg_class / pg_inherits rows describe a standalone
 				// table (relispartition false, no relpartbound, no parent
 				// edge) and a restart does not re-attach it. M0149-0061k.
+				wasDefault := isDefaultPartition(childTbl)
 				childTbl.PartitionParentOID = 0
 				childTbl.PartitionBounds = nil
+				if wasDefault {
+					if err := updateDefaultPartition(o.ctx, tbl); err != nil {
+						return err
+					}
+				}
 				if catalogHeapSyncAvailable(o.ctx) {
 					if err := o.ctx.MaterializeWriterXID(); err == nil {
 						xmax := o.ctx.Tx.XID
@@ -12580,98 +12366,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				return &ExecError{Code: "42701", Pos: 0, Message: fmt.Sprintf("column name %q conflicts with a system column name", newColName)}
 			}
 
-			// M0134-0002 C9: an inherited column cannot be renamed unless the
-			// recursion is coming from its parent (attinhcount > expected_parents,
-			// renameatt_internal, tablecmds.c:3960-3964). goopg does not yet recurse
-			// RENAME COLUMN into children, so the plain guard is correct. The
-			// colStillInherited live-hierarchy check keeps the guard off stale
-			// Inherited flags (a parent-side DROP COLUMN leaves the child flag set;
-			// NO INHERIT clears it in the catalog but the flag lingers until then).
-			// PG emits no errposition here, so Pos is 0. 42P16.
-			if tbl.Columns[colIdx].Inherited && o.colStillInherited(tbl, oldColName) {
-				return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("cannot rename inherited column %q", oldColName)}
-			}
-
-			// Check inheritance children for name conflict.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				children := im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))
-				for _, child := range children {
-					for _, col := range child.Columns {
-						if strings.EqualFold(col.Name, newColName) {
-							return &ExecError{Code: "42701", Pos: act.Pos(), Message: fmt.Sprintf("column %q of relation %q already exists", newColName, child.Name)}
-						}
-					}
-				}
-			}
-			// root-0031: the target relation's OWN columns must be checked too.
-			// PG's renameatt_internal recurses into the children first (so a
-			// conflict there names the child, which is why this check comes
-			// second) and then calls check_for_column_name_collision on the
-			// relation itself (tablecmds.c). goopg only had the child half, so on
-			// a childless table — or on any table at all once a restart had
-			// dropped the inheritance edges — `ALTER TABLE t RENAME COLUMN a TO b`
-			// with an existing `b` silently produced a table with two columns
-			// named `b`.
-			for _, col := range tbl.Columns {
-				if col.Dropped {
-					continue
-				}
-				if strings.EqualFold(col.Name, newColName) {
-					return &ExecError{Code: "42701", Pos: act.Pos(), Message: fmt.Sprintf("column %q of relation %q already exists", newColName, tbl.Name)}
-				}
-			}
-			// Rename the column in the table's schema.
-			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, oldColName) {
-					tbl.Columns[i].Name = newColName
-					break
-				}
-			}
-			// Update any index column references that use the old name.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				for _, idx := range im.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					for i, col := range idx.Columns {
-						if strings.EqualFold(col, oldColName) {
-							idx.Columns[i] = newColName
-						}
-					}
-				}
-				// Update stored view/matview ASTs that reference this column —
-				// but only when tbl is itself a source TABLE: this propagates a
-				// table column rename into dependent views' inner SELECT lists
-				// (mirroring PG, where a view's compiled query addresses columns
-				// by attnum so a table rename needs no Var fixup, but goopg
-				// stores views as literal name-referencing ASTs). When tbl IS a
-				// view, RENAME COLUMN only changes the VIEW's own OUTPUT column
-				// name (what external queries call the view's i-th column) — the
-				// view's inner SELECT still reads the unchanged underlying table
-				// column, so rewriting it here would corrupt the view body
-				// (previously renamed_a would leak into the inner
-				// "SELECT a FROM src" query, which src does not have). DU-002
-				// slice 444.
-				if tbl.View == nil {
-					im.RenameColumnInViews(tbl.Name, oldColName, newColName)
-				}
-			}
-			// pg_attribute is a heap populated at CREATE TABLE (see SET
-			// STORAGE/SET COMPRESSION above); the in-memory Column.Name
-			// mutation above is invisible to pg_dump until the heap rows are
-			// deleted and rewritten from the current catalog.Table state,
-			// same delete-old-rows + syncTableToCatalogHeap pattern as every
-			// other column-mutating ALTER arm in this switch. Pre-existing
-			// gap for ordinary ALTER TABLE RENAME COLUMN too (not previously
-			// covered by any pg_dump test); closed here because DU-002 slice
-			// 444's new ALTER VIEW RENAME COLUMN reuses this exact action.
-			if catalogHeapSyncAvailable(o.ctx) {
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					xmax := o.ctx.Tx.XID
-					for _, dbOid := range tableCatalogDBOids(o.ctx) {
-						deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-					}
-				}
-				if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-					return fmt.Errorf("DDL catalog sync: %w", syncErr)
-				}
+			if err := o.renameColumnInTree(tbl, colIdx, newColName); err != nil {
+				return err
 			}
 		case parser.AlterTableRenameConstraint:
 			// ALTER TABLE name RENAME CONSTRAINT old TO new. Renames an existing
@@ -16621,7 +16317,8 @@ func (o *ddlOp) forEachLiveRowRel(targetTbl, leafTbl *catalog.Table, fn func(row
 				leafRow = make(Row, len(leafTbl.Columns))
 			}
 			if decErr := DecodeHeapTupleRowInto(leafRow, leafTbl.Columns, tuple, sctx); decErr != nil {
-				continue
+				o.ctx.Pool.Unpin(slot)
+				return decErr
 			}
 			passRow := leafRow
 			if !sameShape {
@@ -31860,83 +31557,6 @@ func pgDefBoolean(v string) (bool, bool) {
 		return false, true
 	}
 	return false, false
-}
-
-// BuildPartitionBound turns a FOR VALUES clause into the catalog's
-// PartitionBound (the part of CREATE TABLE … PARTITION OF that needs no
-// parent: DEFAULT, HASH modulus / remainder, LIST values and RANGE bounds,
-// each in its raw routing form and its SQL-literal form). Also the reload
-// path's decoder of a persisted relpartbound (ParsePartitionBoundText).
-// M0149-0061k.
-func BuildPartitionBound(poc *parser.PartitionOfClause, childName string) catalog.PartitionBound {
-	var pb catalog.PartitionBound
-	pb.ChildName = childName
-	switch {
-	case poc.Default:
-		pb.IsDefault = true
-	case poc.IsHash:
-		pb.IsHash = true
-		pb.Modulus = poc.Modulus
-		pb.Remainder = poc.Remainder
-	case len(poc.InValues) > 0:
-		for _, e := range poc.InValues {
-			pb.InValues = append(pb.InValues, exprToString(e))
-			pb.InValueLiterals = append(pb.InValueLiterals, boundExprToSQLLiteral(e))
-		}
-	case len(poc.FromValues) > 0 || len(poc.ToValues) > 0:
-		if len(poc.FromValues) > 0 {
-			pb.From = exprToString(poc.FromValues[0])
-			for _, v := range poc.FromValues {
-				pb.FromValues = append(pb.FromValues, exprToString(v))
-			}
-			pb.FromValueLiterals = rangeBoundLiterals(poc.FromValues)
-			pb.FromUnbounded, pb.FromUnboundMax = rangeBoundUnboundedFlags(poc.FromValues)
-		}
-		if len(poc.ToValues) > 0 {
-			pb.To = exprToString(poc.ToValues[0])
-			for _, v := range poc.ToValues {
-				pb.ToValues = append(pb.ToValues, exprToString(v))
-			}
-			pb.ToValueLiterals = rangeBoundLiterals(poc.ToValues)
-			pb.ToUnbounded, pb.ToUnboundMax = rangeBoundUnboundedFlags(poc.ToValues)
-		}
-	}
-	return pb
-}
-
-// ParsePartitionBoundText decodes a relpartbound written by
-// catalog.FormatPartitionBound ("FOR VALUES FROM (0) TO (10)", "DEFAULT", …)
-// back into a PartitionBound. M0149-0061k.
-func ParsePartitionBoundText(bound, childName string) (catalog.PartitionBound, error) {
-	stmts, err := parser.Parse("CREATE TABLE goopg_partbound PARTITION OF goopg_partparent " + bound)
-	if err != nil {
-		return catalog.PartitionBound{}, err
-	}
-	ct, ok := stmts[0].(*parser.CreateTableStmt)
-	if !ok || ct.PartitionOf == nil {
-		return catalog.PartitionBound{}, fmt.Errorf("relpartbound %q: not a partition bound", bound)
-	}
-	return BuildPartitionBound(ct.PartitionOf, childName), nil
-}
-
-// ParsePartitionKeyDef decodes a persisted PartitionKeyDef ("RANGE (a)")
-// onto tbl's partition-key fields. M0149-0061k.
-func ParsePartitionKeyDef(tbl *catalog.Table, def string) error {
-	stmts, err := parser.Parse("CREATE TABLE goopg_partkey (goopg_k int) PARTITION BY " + def)
-	if err != nil {
-		return err
-	}
-	ct, ok := stmts[0].(*parser.CreateTableStmt)
-	if !ok || ct.PartitionBy == nil {
-		return fmt.Errorf("partition key %q: no PARTITION BY", def)
-	}
-	pb := ct.PartitionBy
-	tbl.PartitionMethod = pb.Method
-	tbl.PartitionKey = pb.KeyCols
-	tbl.PartitionKeyOpClasses = pb.OpClasses
-	tbl.PartitionKeyExprs = pb.KeyExprs
-	tbl.PartitionKeyCollations = pb.Collations
-	return nil
 }
 
 // resyncPartitionLink re-journals childTbl's catalog rows after ATTACH

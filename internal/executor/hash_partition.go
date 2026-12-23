@@ -5,9 +5,11 @@ package executor
 
 import (
 	"encoding/binary"
+	"fmt"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -77,12 +79,13 @@ func pgHashInt8(val int64) uint32 {
 	}
 	var buf [4]byte
 	binary.LittleEndian.PutUint32(buf[:], lohalf)
-	return uint32(pgHashBytesExtended(buf[:], 0))
+	return uint32(hashBytesExtended(buf[:], 0))
 }
 
-// pgHashBytesExtended is hash_bytes_extended from hashfn.c.
-// Returns a 64-bit hash of the byte slice combined with seed.
-func pgHashBytesExtended(k []byte, seed uint64) uint64 {
+// oldHashBytesExtended places the rows of hash partitions whose bounds are in
+// goopg's old form. It was meant to be hash_bytes_extended, but adds the seed to
+// the wrong words and does not mix it in, see hashBytesExtended.
+func oldHashBytesExtended(k []byte, seed uint64) uint64 {
 	keylen := uint32(len(k))
 	var a, b, c uint32
 	a = 0x9e3779b9 + keylen + 3923095
@@ -140,9 +143,9 @@ func pgHashBytesExtended(k []byte, seed uint64) uint64 {
 	return (uint64(b) << 32) | uint64(c)
 }
 
-// pgHashUint32Extended is hash_bytes_uint32_extended from hashfn.c.
-// Returns a 64-bit hash of a single uint32 combined with seed.
-func pgHashUint32Extended(k uint32, seed uint64) uint64 {
+// oldHashUint32Extended is oldHashBytesExtended for four bytes, see
+// hashUint32Extended.
+func oldHashUint32Extended(k uint32, seed uint64) uint64 {
 	var a, b, c uint32
 	a = 0x9e3779b9 + 4 + 3923095
 	b = a
@@ -157,14 +160,6 @@ func pgHashUint32Extended(k uint32, seed uint64) uint64 {
 	return (uint64(b) << 32) | uint64(c)
 }
 
-// pgHashUint32 is hash_bytes_uint32 from hashfn.c — the non-extended,
-// 32-bit-result sibling of pgHashUint32Extended, i.e. its low 32 bits with
-// seed 0. Base primitive for the SQL-callable hashint2/hashint4/hashoid/
-// hashchar family (evalHashFunc, expr.go). M0134-0128.
-func pgHashUint32(k uint32) uint32 {
-	return uint32(pgHashUint32Extended(k, 0))
-}
-
 // hashPartitionFallbackWord is the word hashed for a partition key type with no
 // PG-compatible hash here. A time value keeps the word it had when KindTime held
 // Unix nanoseconds, so rows already stored in hash partitions are still found.
@@ -176,18 +171,8 @@ func hashPartitionFallbackWord(d Datum) uint32 {
 	return uint32(d.Int)
 }
 
-// computeHashPartitionRowHash folds the hash of every non-NULL HASH partition
-// key column into a single 64-bit row hash, mirroring PG's
-// satisfies_hash_partition()/compute_partition_hash_value() in
-// postgres/src/backend/partitioning/partbounds.c: each column's hash is
-// computed via its operator class's FUNCTION 2 hash proc (or the built-in
-// type-based hash when no custom opclass is declared), NULL columns are
-// skipped entirely (not zero-hashed), and the per-column hashes are folded
-// via hash_combine64. resolveKey(i) resolves the i-th partition key's value
-// datum (by reading the column or evaluating a partition key expression, or
-// evaluating a supplied SQL argument, depending on the caller). Shared by
-// the satisfies_hash_partition builtin (expr.go) and INSERT-time HASH
-// partition routing (operators_storage.go, routeToPartitionDepth) — M0134-0053.
+// computeHashPartitionRowHash is the hash function of partitioned tables in the
+// old form. It must not change, or their rows are looked for in other partitions.
 func computeHashPartitionRowHash(tbl *catalog.Table, im *catalog.InMemory, ctx *Context, pos int, resolveKey func(i int) (Datum, error)) (uint64, error) {
 	var rowHash uint64
 	numKeys := len(tbl.PartitionKey)
@@ -243,14 +228,153 @@ func computeHashPartitionRowHash(tbl *catalog.Table, im *catalog.InMemory, ctx *
 			}
 			switch {
 			case colType == "int4" || colType == "integer" || colType == "int" || valDatum.Kind == KindInt:
-				h = pgHashUint32Extended(uint32(valDatum.Int), hashPartitionSeed)
+				h = oldHashUint32Extended(uint32(valDatum.Int), hashPartitionSeed)
 			case colType == "text" || colType == "varchar" || colType == "bpchar" || valDatum.Kind == KindString:
-				h = pgHashBytesExtended([]byte(valDatum.StringValue()), hashPartitionSeed)
+				h = oldHashBytesExtended([]byte(valDatum.StringValue()), hashPartitionSeed)
 			default:
-				h = pgHashUint32Extended(hashPartitionFallbackWord(valDatum), hashPartitionSeed)
+				h = oldHashUint32Extended(hashPartitionFallbackWord(valDatum), hashPartitionSeed)
 			}
 		}
 		rowHash = pgHashCombine64(rowHash, h)
 	}
 	return rowHash, nil
+}
+
+// evalSatisfiesHashPartition is satisfies_hash_partition (partbounds.c). With
+// VARIADIC the values are the elements of the fourth argument.
+func evalSatisfiesHashPartition(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, error) {
+	fail := func(format string, args ...any) (Datum, error) {
+		return NullDatum, &ExecError{Code: "22023", Message: fmt.Sprintf(format, args...)}
+	}
+	if len(x.Args) < 3 {
+		return NullDatum, &ExecError{Code: "42883", Pos: x.Pos(), Message: "function satisfies_hash_partition does not exist"}
+	}
+	args := make([]Datum, len(x.Args))
+	for i, a := range x.Args {
+		var err error
+		if args[i], err = evalExprSlot(a, slot, ctx); err != nil {
+			return NullDatum, err
+		}
+	}
+	if args[0].IsNull() || args[1].IsNull() || args[2].IsNull() {
+		return NewBoolDatum(false), nil
+	}
+	modulus, remainder := args[1].Int, args[2].Int
+	switch {
+	case modulus <= 0:
+		return fail("modulus for hash partition must be an integer value greater than zero")
+	case remainder < 0:
+		return fail("remainder for hash partition must be an integer value greater than or equal to zero")
+	case remainder >= modulus:
+		return fail("remainder for hash partition must be less than modulus")
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return NewBoolDatum(false), nil
+	}
+	tbl, ok := im.LookupTableByOID(uint32(args[0].Int))
+	if !ok || tbl.OID == 0 {
+		return NullDatum, &ExecError{Code: "XX000", Message: fmt.Sprintf("could not open relation with OID %d", args[0].Int)}
+	}
+	if !strings.EqualFold(tbl.PartitionMethod, "hash") {
+		return fail("\"%s\" is not a hash partitioned table", tbl.Name)
+	}
+	d, err := describePartitions(ctx, tbl)
+	if err != nil {
+		return NullDatum, err
+	}
+	keys, natts := args[3:], len(d.Key.Cols)
+	typeOf := func(e optimizer.Expr) catalog.Type {
+		if _, isNull := e.(*optimizer.NullConst); isNull {
+			return catalog.Type{Name: "unknown"}
+		}
+		t, ok := optimizer.ExprResultType(e)
+		if !ok {
+			t = optimizer.ExprType(e)
+		}
+		if strings.EqualFold(t.Name, "char") && len(t.Args) > 0 {
+			t.Name = "bpchar" // "char" alone is the type of one byte
+		}
+		t.Args = nil
+		if s, isArray := strings.CutSuffix(t.Name, "[]"); isArray {
+			t.IsArray, t.Name = true, s
+		}
+		return t
+	}
+	// The parser has already spread VARIADIC ARRAY[...].
+	var elem catalog.Type
+	spread := false
+	if x.Variadic && len(keys) == 1 {
+		if elem = typeOf(x.Args[3]); elem.IsArray {
+			spread, elem.IsArray = true, false
+		}
+	}
+	if !x.Variadic && len(keys) != natts {
+		return fail("number of partitioning columns (%d) does not match number of partition keys provided (%d)", natts, len(keys))
+	}
+	for i := range natts {
+		kt, err := partitionKeyTypeOf(im, tbl, d.Key, i)
+		if err != nil {
+			return NullDatum, err
+		}
+		at := elem
+		if !spread {
+			if i >= len(keys) {
+				break
+			}
+			at = typeOf(x.Args[3+i])
+		}
+		if at.Name == "" {
+			continue
+		}
+		oid := columnTypeOID(im, tbl, at)
+		same := oid == kt.oid
+		if !x.Variadic {
+			// IsBinaryCoercible
+			same = same || kt.oid == catalog.OIDText && oid == catalog.OIDVarChar ||
+				kt.oid == catalog.OIDVarChar && oid == catalog.OIDText || kt.opcintype != 0 && kt.opcintype == oid
+		}
+		if !same {
+			name := "column %d of the partition key has type %s, but supplied value is of type %s"
+			if x.Variadic {
+				name = "column %d of the partition key has type \"%s\", but supplied value is of type \"%s\""
+			}
+			argName := "unknown"
+			if at.Name != "unknown" {
+				argName = formatTypeWithTypmod(ctx, oid, -1)
+			}
+			return fail(name, i+1, formatTypeWithTypmod(ctx, kt.oid, -1), argName)
+		}
+	}
+	if spread {
+		if keys[0].IsNull() {
+			return NewBoolDatum(false), nil
+		}
+		elems := parseTextArrayElems(keys[0].Format())
+		keys = make([]Datum, len(elems))
+		for i, e := range elems {
+			if !e.Quoted && strings.EqualFold(e.Text, "null") {
+				keys[i] = NullDatum
+			} else if keys[i], err = typedFieldInput(ctx, elem, e.Text, x.Pos()); err != nil {
+				return NullDatum, err
+			}
+		}
+	}
+	if len(keys) != natts {
+		return fail("number of partitioning columns (%d) does not match number of partition keys provided (%d)", natts, len(keys))
+	}
+	vals, err := partitionKeyValues(ctx, d.Key, keys)
+	if err != nil {
+		return NullDatum, err
+	}
+	h, err := d.Key.Hash(ctx, vals)
+	if err != nil {
+		return NullDatum, err
+	}
+	return NewBoolDatum(h%uint64(modulus) == uint64(remainder)), nil
+}
+
+// columnTypeOID is the atttypid of a column of type typ in tbl.
+func columnTypeOID(im *catalog.InMemory, tbl *catalog.Table, typ catalog.Type) uint32 {
+	return uint32(buildUserPGAttributeRow(im, tbl, catalog.Column{Name: "k", Type: typ, DeclaredTypeName: typ.Name})[2].Int)
 }

@@ -598,15 +598,11 @@ func loadInheritanceFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, c
 			}
 			// A partition edge (the parent is partitioned): restore the
 			// partition link instead of an inheritance one — the child's
-			// PartitionParentOID, the parent's partition registry and its
-			// copy of the child's bound, as CREATE TABLE … PARTITION OF /
+			// PartitionParentOID and the parent's partition registry, as CREATE TABLE … PARTITION OF /
 			// ATTACH PARTITION leave them. M0149-0061k.
 			if parentTbl != nil && parentTbl.PartitionMethod != "" {
 				childTbl.PartitionParentOID = e.parent
 				cat.RegisterPartitionChild(e.parent, childOID)
-				if len(childTbl.PartitionBounds) > 0 {
-					parentTbl.PartitionBounds = append(parentTbl.PartitionBounds, childTbl.PartitionBounds[0])
-				}
 				continue
 			}
 			parents = append(parents, e.parent)
@@ -4729,9 +4725,41 @@ func int2VectorDatumAttnums(d executor.Datum) []int16 {
 	return out
 }
 
+// oidVectorOf decodes an oidvector value (PG's ArrayType bytes, with or without
+// the varlena header).
+func oidVectorOf(d executor.Datum) []uint32 {
+	if d.IsNull() {
+		return nil
+	}
+	b := []byte(d.StringValue())
+	if d.Kind == executor.KindBytes {
+		b = d.BytesValue()
+	}
+	for _, hdr := range []int{20, 24} {
+		if len(b) < hdr || binary.LittleEndian.Uint32(b[hdr-20:]) != 1 || binary.LittleEndian.Uint32(b[hdr-12:]) != 26 {
+			continue
+		}
+		n := int(binary.LittleEndian.Uint32(b[hdr-8:]))
+		if len(b) < hdr+4*n {
+			return nil
+		}
+		out := make([]uint32, n)
+		for i := range out {
+			out[i] = binary.LittleEndian.Uint32(b[hdr+4*i:])
+		}
+		return out
+	}
+	var out []uint32
+	for _, f := range strings.Fields(string(b)) {
+		if v, err := strconv.ParseUint(f, 10, 32); err == nil {
+			out = append(out, uint32(v))
+		}
+	}
+	return out
+}
+
 // loadPartitionKeysFromHeap restores every partitioned table's key from its
-// pg_partitioned_table heap row (writePartitionedTableRow: partexprs holds
-// the PartitionKeyDef text), in each database. M0149-0061k.
+// pg_partitioned_table heap row, in each database. M0149-0061k.
 func loadPartitionKeysFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLog) error {
 	if cat == nil {
 		return nil
@@ -4748,7 +4776,7 @@ func loadPartitionKeysFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 	for _, heapDBOid := range dbs {
 		type keyRow struct {
 			rel uint32
-			def string
+			key executor.StoredPartitionKey
 		}
 		rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: 3350, Fork: storage.MainFork}
 		rows, err := scanCatalogHeapRows(mgr, rel, clog, "pg_partitioned_table",
@@ -4762,7 +4790,9 @@ func loadPartitionKeysFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 				if !decoded[7].IsNull() {
 					def = decoded[7].StringValue()
 				}
-				return keyRow{rel: uint32(decoded[0].Int), def: def}, false, nil
+				return keyRow{rel: uint32(decoded[0].Int), key: executor.StoredPartitionKey{
+					Strategy: decoded[1].StringValue(), Attnums: int2VectorDatumAttnums(decoded[4]),
+					Class: oidVectorOf(decoded[5]), Collation: oidVectorOf(decoded[6]), Exprs: def}}, false, nil
 			})
 		if err != nil {
 			return err
@@ -4770,12 +4800,10 @@ func loadPartitionKeysFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 		for _, r := range rows {
 			kr := r.(keyRow)
 			tbl, _, ok := tableOfHeapRow(cat, kr.rel, heapDBOid)
-			if !ok || tbl == nil || kr.def == "" {
+			if !ok || tbl == nil {
 				continue
 			}
-			if err := executor.ParsePartitionKeyDef(tbl, kr.def); err != nil {
-				return fmt.Errorf("partition key of %q (%q): %w", tbl.Name, kr.def, err)
-			}
+			executor.LoadPartitionKey(cat, tbl, kr.key)
 		}
 	}
 	return nil

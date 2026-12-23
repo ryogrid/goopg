@@ -1050,7 +1050,7 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := computeStoredGenerated(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
 		return err
 	}
-	if err := checkDefaultPartitionInsertConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {
+	if err := checkPartitionConstraint(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Table); err != nil {
 		return err
 	}
 	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow); err != nil {

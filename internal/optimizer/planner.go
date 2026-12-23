@@ -5732,7 +5732,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					if top.AppendRelName == "" {
 						top.AppendRelName = strings.ToLower(tbl.Name)
 					}
-					top.partScheme = newPartScheme(tbl, leaves)
+					top.partScheme = newPartScheme(describePartitions(cat, tbl), tbl, leaves)
 					top.subpartRTIDs = subpartRTIDs
 				}
 				if root != nil {
@@ -6242,7 +6242,7 @@ func collectAllPartitionLeaves(im *catalog.InMemory, root *catalog.Table, detach
 		// snapshots after the detach. Design 0118-0059 (M0118-0008).
 		kids := catalog.VisiblePartitionChildren(im.PartitionChildren(oid, catalog.NamespaceDBOid(root.DBOid)), detachEpoch) // M0150-0001: the root's database
 		if parent != nil {
-			kids = partitionDescOrder(parent, kids)
+			kids = partitionDescOrder(describePartitions(im, parent), kids)
 		}
 		for _, child := range kids {
 			if seen[child.OID] {
