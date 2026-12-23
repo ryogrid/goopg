@@ -22,6 +22,8 @@ type OutputStyle struct {
 	// QualifyNames writes the names of all objects outside of pg_catalog with their
 	// schema, as under an empty search_path.
 	QualifyNames bool
+	// RegAsOID writes reg* values as numbers.
+	RegAsOID bool
 }
 
 // CanonicalOutputStyle is the style of the text values have inside the server.
@@ -92,6 +94,9 @@ const (
 	outputMoney
 	outputReg
 	outputXid8
+	outputArray
+	outputRecord
+	outputRange
 )
 
 // outputFunc is the output function of a type.
@@ -100,6 +105,11 @@ type outputFunc struct {
 	bits  int // of a float
 	needs styleNeeds
 	typ   catalog.Type
+	// Of an array, record or range: the functions of the element, the fields or the
+	// bounds, and whether there are reg* values in it.
+	parts []outputFunc
+	delim byte
+	names bool
 }
 
 // outputFuncFor finds the output function of a type; that of a domain is its
@@ -107,6 +117,9 @@ type outputFunc struct {
 func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
 	f := outputFunc{typ: typ}
 	if typ.IsArray || strings.HasSuffix(typ.Name, "[]") {
+		if nested, ok := nestedOutputFunc(ctx, typ); ok {
+			return nested
+		}
 		return f
 	}
 	switch name := strings.ToLower(typ.Name); name {
@@ -139,8 +152,11 @@ func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
 		f.kind = outputXid8
 	default:
 		if isRegIdentifierTypeName(name) {
-			f.kind = outputReg
+			f.kind, f.names = outputReg, true
 			break
+		}
+		if nested, ok := nestedOutputFunc(ctx, typ); ok {
+			return nested
 		}
 		if catalog.TypeNameToOID(name) != catalog.OIDText {
 			break
@@ -208,6 +224,10 @@ func (f *outputFunc) append(dst []byte, d Datum, st *OutputStyle, ctx *Context) 
 		}
 	case outputByDatum:
 		return appendByDatum(dst, d, ctx)
+	case outputArray, outputRecord, outputRange:
+		if d.Kind == KindString {
+			return f.appendNested(dst, d.StringValue(), st, ctx)
+		}
 	}
 	switch d.Kind {
 	case KindTime, KindInterval:
@@ -218,6 +238,11 @@ func (f *outputFunc) append(dst []byte, d Datum, st *OutputStyle, ctx *Context) 
 
 func regOutStyled(ctx *Context, typeName string, oid uint32, st *OutputStyle) string {
 	switch {
+	case st.RegAsOID:
+		if oid == 0 {
+			return "-"
+		}
+		return strconv.FormatUint(uint64(oid), 10)
 	case ctx == nil:
 		return RegOut(typeName, oid, nil, st.QualifyNames)
 	case st.QualifyNames:
@@ -287,25 +312,12 @@ func castNeedsType(ctx *Context, typ catalog.Type) bool {
 	return f.kind != outputPlain && f.kind != outputByDatum && f.kind != outputBpchar
 }
 
-// fieldText is the text of a value within an array or a record.
-func fieldText(ctx *Context, typ catalog.Type, d Datum) string {
-	if d.Kind == KindString && !typ.IsArray {
-		switch strings.ToLower(typ.Name) {
-		case "date", "timestamp", "timestamptz": // a literal
-			if v, err := inputOfText(ctx, typ, d); err == nil {
-				d = v
-			}
-		}
-	}
-	return OutputText(ctx, typ, d)
-}
-
 // elemType is the element type of an array type.
 func elemType(t catalog.Type) catalog.Type {
 	return catalog.Type{Name: strings.TrimSuffix(t.Name, "[]"), Args: t.Args}
 }
 
-// recordOf is record_out: the text of a row whose fields have the given types.
+// recordOf is the text of an anonymous record whose fields have the given types.
 func recordOf(ctx *Context, types []catalog.Type, row Row) string {
 	parts := make([]string, len(row))
 	for i, d := range row {
@@ -316,9 +328,14 @@ func recordOf(ctx *Context, types []catalog.Type, row Row) string {
 		if i < len(types) {
 			t = types[i]
 		}
-		parts[i] = recordFieldQuote(fieldText(ctx, t, d))
+		parts[i] = recordFieldQuote(recordFieldText(ctx, t, d))
 	}
 	return "(" + strings.Join(parts, ",") + ")"
+}
+
+// recordFieldText is the text of a field of an anonymous record.
+func recordFieldText(ctx *Context, typ catalog.Type, d Datum) string {
+	return OutputText(ctx, typ, valueOfLiteral(ctx, typ, d))
 }
 
 func schemaTypes(sch optimizer.Schema) []catalog.Type {

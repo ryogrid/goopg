@@ -7582,16 +7582,8 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 						innerExpr = ce.Operand
 					}
 					if fc2, ok := innerExpr.(*parser.FuncCall); ok && len(fc2.Args) == 1 {
-						resolved, err2 := resolveExpr(fc2.Args[0], ctx)
-						if err2 == nil {
-							at := exprType(resolved).Name
-							base := at
-							for strings.HasSuffix(base, "[]") {
-								base = base[:len(base)-2]
-							}
-							if base != at && base != "" {
-								arrType = base
-							}
+						if resolved, err2 := resolveExpr(fc2.Args[0], ctx); err2 == nil {
+							arrType = unnestElemType(resolved).Name
 						}
 					}
 					retType = catalog.Type{Name: arrType}
@@ -7689,7 +7681,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		}
 		castType := u.castType
 		if castType == "" {
-			castType = unnestElementCastType(exprType(arrResolved).Name)
+			castType = unnestElementCastType(typeNameWithArray(exprType(arrResolved)))
 		}
 		// M0148-0001i3: a cast the SQL wrote over the unnest that changes the
 		// element type is an expression over the SRF, which PG evaluates in a
@@ -7759,7 +7751,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 			}
 			if strings.EqualFold(sl.srfNode.Name, "unnest") {
 				arr := sl.srfNode.Args[0]
-				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, CastType: unnestElementCastType(exprType(arr).Name), Wrapped: true})
+				unnestCols = append(unnestCols, UnnestCol{ColIdx: sl.slotIdx, ArrExpr: arr, CastType: unnestElementCastType(typeNameWithArray(exprType(arr))), Wrapped: true})
 				continue
 			}
 			sc := newGenerateSeriesCol(sl.slotIdx, sl.srfNode.Args)
@@ -7782,6 +7774,34 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		ChildWidth:        childWidth,
 		EvalRowWidth:      childWidth + wrapSlot,
 	}, nil
+}
+
+// arrayFuncType is the type of a function that returns an array like its argument.
+func arrayFuncType(x *FuncCall) catalog.Type {
+	for _, a := range x.Args {
+		if t := exprType(a); t.IsArray || strings.HasSuffix(t.Name, "[]") {
+			return t
+		}
+		if strings.HasSuffix(strings.ToLower(x.Name), "array_fill") {
+			if t := exprType(a); t.Name != "" && t.Name != UnknownTypeName {
+				return catalog.Type{Name: t.Name + "[]"}
+			}
+		}
+	}
+	return catalog.Type{Name: "text"}
+}
+
+// unnestElemType is the type of the elements of an array, whatever its dimensions.
+func unnestElemType(arr Expr) catalog.Type {
+	at := typeNameWithArray(exprType(arr))
+	base := at
+	for strings.HasSuffix(base, "[]") {
+		base = base[:len(base)-2]
+	}
+	if base == at || base == "" {
+		return catalog.Type{Name: "text"}
+	}
+	return catalog.Type{Name: base}
 }
 
 // unnestElementCastType is the element-level cast a target-list unnest applies
@@ -8334,22 +8354,11 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		if err != nil {
 			return nil, rangeBinding{}, err
 		}
-		elemTypeName := "text"
-		arrType := exprType(arrExpr)
-		{
-			base := arrType.Name
-			for strings.HasSuffix(base, "[]") {
-				base = base[:len(base)-2]
-			}
-			if base != arrType.Name && base != "" {
-				elemTypeName = base
-			}
-		}
 		colName := alias
 		if len(colAliases) > 0 {
 			colName = colAliases[0]
 		}
-		elemType := catalog.Type{Name: elemTypeName}
+		elemType := unnestElemType(arrExpr)
 		tbl := &catalog.Table{
 			Name: alias,
 			Columns: []catalog.Column{
@@ -8382,18 +8391,7 @@ func planFromUnnest(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, la
 		if i < len(colAliases) {
 			colName = colAliases[i]
 		}
-		elemTypeName := "text"
-		arrType := exprType(arrExpr)
-		{
-			base := arrType.Name
-			for strings.HasSuffix(base, "[]") {
-				base = base[:len(base)-2]
-			}
-			if base != arrType.Name && base != "" {
-				elemTypeName = base
-			}
-		}
-		elemType := catalog.Type{Name: elemTypeName}
+		elemType := unnestElemType(arrExpr)
 		tableCols = append(tableCols, catalog.Column{Name: colName, Type: elemType, Ordinal: i})
 		schema = append(schema, SchemaColumn{Name: colName, Type: elemType, SourceTableIdx: sourceIdx})
 	}
@@ -18388,6 +18386,8 @@ func exprType(e Expr) catalog.Type {
 	switch x := e.(type) {
 	case *ColumnRef:
 		return x.Type
+	case *ParamRef:
+		return x.Type
 	case *OuterColumnRef:
 		// A correlated reference has its column's type (M0146-0062): it
 		// fell to "unknown", so `(SELECT pg_typeof(v.x))` printed unknown
@@ -18872,6 +18872,9 @@ func exprType(e Expr) catalog.Type {
 		case "pg_walfile_name":
 			// pg_walfile_name(pg_lsn) -> text (pg_proc.dat oid 2851). M0149-0017.
 			return catalog.Type{Name: "text"}
+		case "array_cat", "array_append", "array_prepend", "array_remove", "array_replace", "array_larger",
+			"array_smaller", "trim_array", "array_sample", "array_shuffle", "array_reverse", "array_sort", "array_fill":
+			return arrayFuncType(x)
 		case "array_position":
 			// array_position(anycompatiblearray, anycompatible [, int4]) -> int4
 			// (pg_proc.dat oids 3277/3278). M0095-0004i3.
@@ -19209,14 +19212,7 @@ func exprType(e Expr) catalog.Type {
 			// unnest(array) returns the element type. M0097-0106.
 			// Strip ALL [] suffixes to handle 2D arrays (e.g. int[][] → int). M0097-0125.
 			if len(x.Args) == 1 {
-				at := exprType(x.Args[0]).Name
-				base := at
-				for strings.HasSuffix(base, "[]") {
-					base = base[:len(base)-2]
-				}
-				if base != at && base != "" {
-					return catalog.Type{Name: base}
-				}
+				return unnestElemType(x.Args[0])
 			}
 			return catalog.Type{Name: "text"}
 		}

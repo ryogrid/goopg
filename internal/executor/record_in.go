@@ -102,6 +102,9 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 		}
 		return NewStringDatum(text), nil
 	}
+	if isRegIdentifierTypeName(typ.Name) {
+		return regIdentifierInput(NewStringDatum(text), strings.ToLower(typ.Name), ctx, pos)
+	}
 	name := typ.Name
 	if strings.EqualFold(name, "char") && len(typ.Args) > 0 {
 		name = "bpchar" // char(n); "char" alone is the type of one byte

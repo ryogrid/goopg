@@ -433,7 +433,7 @@ func bindRecordRowComposite(varName string, row Row, schema optimizer.Schema, fr
 	cf := make([]catalog.CompositeField, len(schema))
 	for i, sc := range schema {
 		if i < len(row) && !row[i].IsNull() {
-			parts[i] = recordFieldQuote(fieldText(ctx, sc.Type, row[i]))
+			parts[i] = recordFieldQuote(recordFieldText(ctx, sc.Type, row[i]))
 		}
 		cf[i] = catalog.CompositeField{Name: sc.Name, ColType: sc.Type.Name}
 	}
@@ -2943,8 +2943,14 @@ func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
 // done here: to text, and between date and time types.
 func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
 	v, err := evalPLpgSQLExpr(e, frame, ctx)
+	if err != nil {
+		return v, err
+	}
+	if v.Kind == KindString {
+		return assignNested(e, v, typ, frame, ctx)
+	}
 	toText := isTextTypeName(typ.Name)
-	if err != nil || v.IsNull() || v.Kind == KindString || typ.IsArray || !toText && v.Kind != KindTime {
+	if v.IsNull() || typ.IsArray || !toText && v.Kind != KindTime {
 		return v, err
 	}
 	if pe, lerr := lowerPLpgSQLExpr(e, frame); lerr == nil {
@@ -2956,6 +2962,39 @@ func evalPLpgSQLAssigned(e parser.Expr, typ catalog.Type, frame *plpgsqlFrame, c
 			return evalCastTyped(v, typ.Name, from, 0, ctx)
 		}
 		return NewStringDatum(castText(ctx, optimizer.ExprType(pe), v)), nil
+	}
+	return v, nil
+}
+
+// assignNested converts the text of an array, record or range where the types of its
+// parts change: a literal or an anonymous record that becomes a value of typ has the
+// spelling of the session, and a record variable or a text gets it.
+func assignNested(e parser.Expr, v Datum, typ catalog.Type, frame *plpgsqlFrame, ctx *Context) (Datum, error) {
+	toRecord := strings.EqualFold(typ.Name, "record") && !typ.IsArray
+	toText := isTextTypeName(typ.Name) && !typ.IsArray
+	if toText && !looksNested(v.StringValue()) {
+		return v, nil
+	}
+	if !toRecord && !toText {
+		if f := outputFuncFor(ctx, typ); f.kind != outputArray && f.kind != outputRecord && f.kind != outputRange {
+			return v, nil
+		}
+	}
+	pe, err := lowerPLpgSQLExpr(e, frame)
+	if err != nil {
+		return v, nil
+	}
+	from := optimizer.ExprType(pe)
+	switch name := strings.ToLower(from.Name); {
+	case toText:
+		return NewStringDatum(castText(ctx, from, v)), nil
+	case toRecord:
+		return NewStringDatum(OutputText(ctx, from, v)), nil
+	case !from.IsArray && (name == "" || name == "unknown" || name == "record"):
+		return typedFieldInput(ctx, typ, v.StringValue(), 0)
+	}
+	if _, literal := pe.(*optimizer.StringConst); literal {
+		return typedFieldInput(ctx, typ, v.StringValue(), 0)
 	}
 	return v, nil
 }
@@ -3211,7 +3250,11 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 							if !ok {
 								return &optimizer.NullConst{}, nil
 							}
-							if t := declaredFieldType(f).Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {
+							typ := declaredFieldType(f)
+							if _, ok := elemInput(nil, typ.Name, fieldVal); ok && !typ.IsArray {
+								return optimizer.NewCastExpr(x.Pos(), &optimizer.StringConst{Value: fieldVal}, typ.Name, false), nil
+							}
+							if t := typ.Name; t != "text" && t != "varchar" && t != "bpchar" && t != "name" {
 								if n, err2 := strconv.ParseInt(fieldVal, 10, 64); err2 == nil {
 									return &optimizer.IntegerConst{Value: n}, nil
 								}
@@ -3382,7 +3425,9 @@ func lowerPLpgSQLExpr(e parser.Expr, frame *plpgsqlFrame) (optimizer.Expr, error
 		if cr, ok := x.Base.(*parser.ColumnRef); ok && strings.ToLower(cr.Column) == "tg_argv" {
 			sub = &optimizer.BinaryOp{Op: parser.OpAdd, Left: sub, Right: &optimizer.IntegerConst{Value: 1}}
 		}
-		return &optimizer.FuncCall{Name: "array_subscript", Args: []optimizer.Expr{arr, sub}}, nil
+		fc := &optimizer.FuncCall{Name: "array_subscript", Args: []optimizer.Expr{arr, sub}}
+		fc.ReturnType = optimizer.ExprType(fc).Name
+		return fc, nil
 	case *parser.RowExpr:
 		// ROW(...) constructor (e.g. `RETURN row(10,'aaa',NULL,30)`). Lower
 		// each field expression and reuse optimizer.RowExpr — the same node
@@ -4210,7 +4255,6 @@ func evalRaiseMsg(rawMsg string, frame *plpgsqlFrame, ctx *Context) (string, err
 	argVals := make([]string, 0, len(argExprs))
 	for _, ae := range argExprs {
 		ae = strings.TrimSpace(ae)
-		ae = substitutePlpgsqlArraySubscripts(ae, frame)
 		parsed, err := parser.ParseExpr(ae)
 		if err != nil {
 			argVals = append(argVals, "")
@@ -4317,7 +4361,7 @@ func execRaise(s *plpgsql.RaiseStmt, frame *plpgsqlFrame, ctx *Context) error {
 		msg, haveMsg = m, true
 	}
 	for _, o := range s.Options {
-		parsed, err := parser.ParseExpr(substitutePlpgsqlArraySubscripts(o.Expr, frame))
+		parsed, err := parser.ParseExpr(o.Expr)
 		if err != nil {
 			return err
 		}
@@ -4496,18 +4540,15 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 								i = k + 1
 								continue
 							}
-							elems := parseTextArray(val.StringValue())
+							elems := parseTextArrayElems(val.StringValue())
 							var elemIdx int
 							if strings.EqualFold(varName, "tg_argv") {
 								elemIdx = int(idx64) // tg_argv is 0-based
 							} else {
 								elemIdx = int(idx64) - 1 // regular PL/pgSQL arrays are 1-based
 							}
-							if elemIdx >= 0 && elemIdx < len(elems) {
-								escaped := strings.ReplaceAll(elems[elemIdx], "'", "''")
-								p1.WriteByte('\'')
-								p1.WriteString(escaped)
-								p1.WriteByte('\'')
+							if elemIdx >= 0 && elemIdx < len(elems) && (elems[elemIdx].Quoted || !strings.EqualFold(elems[elemIdx].Text, "NULL")) {
+								p1.WriteString(typedSQLLiteral(NewStringDatum(elems[elemIdx].Text), elemType(frame.types[fi]), frame.cat))
 							} else {
 								p1.WriteString("NULL")
 							}
@@ -4626,65 +4667,6 @@ func substitutePlpgsqlFrameVarsInSQL(sql string, frame *plpgsqlFrame, except ...
 	return out.String()
 }
 
-// substitutePlpgsqlArraySubscripts replaces `varname[N]` patterns in a SQL expression
-// string with the literal value of that array element from the plpgsql frame. M0097-0003.
-func substitutePlpgsqlArraySubscripts(expr string, frame *plpgsqlFrame) string {
-	// Simple replacement: find patterns matching `ident[number]`
-	result := expr
-	// Look for varname[N] patterns and replace with SQL string literals.
-	i := 0
-	var out strings.Builder
-	for i < len(result) {
-		// Check if we're at the start of an identifier.
-		if isIdentStartByte(result[i]) {
-			j := i
-			for j < len(result) && isIdentContByte(result[j]) {
-				j++
-			}
-			varName := result[i:j]
-			if j < len(result) && result[j] == '[' {
-				// Found varname[...] pattern.
-				k := j + 1
-				numStart := k
-				for k < len(result) && result[k] >= '0' && result[k] <= '9' {
-					k++
-				}
-				if k < len(result) && result[k] == ']' && k > numStart {
-					idxStr := result[numStart:k]
-					idx64, err := strconv.ParseInt(idxStr, 10, 64)
-					if err == nil {
-						// Look up the variable in the frame.
-						if fi, ok := frame.lookup(varName); ok {
-							val := frame.values[fi]
-							if !val.IsNull() {
-								// Parse the array value and get the Nth element (1-indexed).
-								elems := parseTextArray(val.StringValue())
-								idx := int(idx64) - 1 // convert 1-indexed to 0-indexed
-								if idx >= 0 && idx < len(elems) {
-									elem := elems[idx]
-									// Emit as a SQL string literal.
-									escaped := strings.ReplaceAll(elem, "'", "''")
-									out.WriteByte('\'')
-									out.WriteString(escaped)
-									out.WriteByte('\'')
-									i = k + 1 // skip past varname[N]
-									continue
-								}
-							}
-						}
-					}
-				}
-			}
-			out.WriteString(varName)
-			i = j
-		} else {
-			out.WriteByte(result[i])
-			i++
-		}
-	}
-	return out.String()
-}
-
 func plpgsqlExtractMsgText(msg string) string {
 	msg = strings.TrimSpace(msg)
 	if len(msg) == 0 {
@@ -4711,7 +4693,7 @@ func plpgsqlExtractMsgText(msg string) string {
 	return msg
 }
 
-// rowToCompositeText is the text of a row as record_out writes it.
+// rowToCompositeText is the text of a value of a composite type with these columns.
 func rowToCompositeText(ctx *Context, cols []catalog.Column, row Row) string {
 	parts := make([]string, min(len(row), len(cols)))
 	for i := range parts {

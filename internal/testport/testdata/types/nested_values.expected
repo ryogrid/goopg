@@ -1,0 +1,251 @@
+-- Arrays, records and ranges: one value whatever the settings, for storage, indexes, comparisons and PL/pgSQL.
+\set SHOW_CONTEXT never
+set timezone = 'UTC';
+SET
+create type ct as (ts timestamptz, d date, r regclass, i interval, b bytea, f float8);
+CREATE TYPE
+create type fr as range (subtype = float8);
+CREATE TYPE
+create table k (id int, tza timestamptz[], da date[], ra regclass[], ia interval[], ba bytea[], fa float8[], c ct, ca ct[], tr tstzrange, dr daterange[], fg fr);
+CREATE TABLE
+insert into k values (1, '{2020-07-03 04:05:06+00,NULL}', '{2020-07-03}', '{pg_class,pg_type}', '{1 mon -2 days}', '{"\\x01ff"}', '{0.1,1e20}',
+  row('2020-07-03 04:05:06+00', '2020-07-03', 'pg_class', '1 day', '\x02', '0.1'), array[row('2020-07-03 04:05:06+00', '2020-07-03', 'pg_class', '1 day', '\x02', '0.1')::ct],
+  '[2020-07-03 04:05:06+00,infinity)', '{"[2020-07-03,2020-07-05)"}', '[0.1,0.30000000000000004)');
+INSERT 0 1
+create index on k (tza);
+CREATE INDEX
+set datestyle = 'SQL, DMY'; set timezone = 'America/New_York'; set intervalstyle = sql_standard; set extra_float_digits = 0; set bytea_output = escape;
+SET
+SET
+SET
+SET
+SET
+-- storing values that were read or written under these settings
+insert into k select 2, tza, da, ra, ia, ba, fa, c, ca, tr, dr, fg from k where id = 1;
+INSERT 0 1
+insert into k select 3, tza::text::timestamptz[], da::text::date[], ra::text::regclass[], ia::text::interval[], ba::text::bytea[], fa, c::text::ct, ca::text::ct[], tr::text::tstzrange, dr::text::daterange[], fg::text::fr from k where id = 1;
+INSERT 0 1
+insert into k (id, c) values (4, row('03/07/2020 04:05:06', '03/07/2020', 'k', '1 day', '\x02', '0.1'));
+INSERT 0 1
+insert into k (id, tza, da, ra, tr) values (5, '{03/07/2020 04:05:06}', '{03/07/2020}', '{k}', '[03/07/2020 04:05:06,)');
+INSERT 0 1
+copy k from stdin;
+COPY 1
+select * from k order by id;
+ id |               tza                |      da      |         ra         |          ia          |       ba       |     fa      |                                    c                                    |                                         ca                                          |                  tr                  |             dr              |    fg     
+----+----------------------------------+--------------+--------------------+----------------------+----------------+-------------+-------------------------------------------------------------------------+-------------------------------------------------------------------------------------+--------------------------------------+-----------------------------+-----------
+  1 | {"03/07/2020 00:05:06 EDT",NULL} | {03/07/2020} | {pg_class,pg_type} | {"+0-1 -2 +0:00:00"} | {"\\001\\377"} | {0.1,1e+20} | ("03/07/2020 00:05:06 EDT",03/07/2020,pg_class,"1 0:00:00","\\002",0.1) | {"(\"03/07/2020 00:05:06 EDT\",03/07/2020,pg_class,\"1 0:00:00\",\"\\\\002\",0.1)"} | ["03/07/2020 00:05:06 EDT",infinity) | {"[03/07/2020,05/07/2020)"} | [0.1,0.3)
+  2 | {"03/07/2020 00:05:06 EDT",NULL} | {03/07/2020} | {pg_class,pg_type} | {"+0-1 -2 +0:00:00"} | {"\\001\\377"} | {0.1,1e+20} | ("03/07/2020 00:05:06 EDT",03/07/2020,pg_class,"1 0:00:00","\\002",0.1) | {"(\"03/07/2020 00:05:06 EDT\",03/07/2020,pg_class,\"1 0:00:00\",\"\\\\002\",0.1)"} | ["03/07/2020 00:05:06 EDT",infinity) | {"[03/07/2020,05/07/2020)"} | [0.1,0.3)
+  3 | {"03/07/2020 00:05:06 EDT",NULL} | {03/07/2020} | {pg_class,pg_type} | {"+0-1 -2 +0:00:00"} | {"\\001\\377"} | {0.1,1e+20} | ("03/07/2020 00:05:06 EDT",03/07/2020,pg_class,"1 0:00:00","\\002",0.1) | {"(\"03/07/2020 00:05:06 EDT\",03/07/2020,pg_class,\"1 0:00:00\",\"\\\\002\",0.1)"} | ["03/07/2020 00:05:06 EDT",infinity) | {"[03/07/2020,05/07/2020)"} | [0.1,0.3)
+  4 |                                  |              |                    |                      |                |             | ("03/07/2020 04:05:06 EDT",03/07/2020,k,"1 0:00:00","\\002",0.1)        |                                                                                     |                                      |                             | 
+  5 | {"03/07/2020 04:05:06 EDT"}      | {03/07/2020} | {k}                |                      |                |             |                                                                         |                                                                                     | ["03/07/2020 04:05:06 EDT",)         |                             | 
+  6 | {"03/07/2020 00:05:06 EDT",NULL} | {03/07/2020} | {pg_class,pg_type} | {"+0-1 -2 +0:00:00"} | {"\\001\\377"} | {0.1,1e+20} | ("03/07/2020 00:05:06 EDT",03/07/2020,pg_class,"1 0:00:00","\\002",0.1) | {"(\"03/07/2020 00:05:06 EDT\",03/07/2020,pg_class,\"1 0:00:00\",\"\\\\002\",0.1)"} | ["03/07/2020 00:05:06 EDT",infinity) | {"[03/07/2020,05/07/2020)"} | [0.1,0.3)
+(6 rows)
+
+select b.id, a.tza = b.tza, a.da = b.da, a.ra = b.ra, a.ia = b.ia, a.ba = b.ba, a.c = b.c, a.tr = b.tr, a.dr = b.dr from k a, k b where a.id = 1 order by b.id;
+ id | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? | ?column? 
+----+----------+----------+----------+----------+----------+----------+----------+----------
+  1 | t        | t        | t        | t        | t        | t        | t        | t
+  2 | t        | t        | t        | t        | t        | t        | t        | t
+  3 | t        | t        | t        | t        | t        | t        | t        | t
+  4 |          |          |          |          |          | f        |          | 
+  5 | f        | t        | f        |          |          |          | f        | 
+  6 | t        | t        | t        | t        | t        | t        | t        | t
+(6 rows)
+
+-- literals in comparisons
+select id from k where tza = '{03/07/2020 00:05:06 EDT,NULL}' order by id;
+ id 
+----
+  1
+  2
+  3
+  6
+(4 rows)
+
+select id from k where ra = '{pg_class,pg_type}'::regclass[] order by id;
+ id 
+----
+  1
+  2
+  3
+  6
+(4 rows)
+
+select id from k where 'pg_class'::regclass = any(ra) order by id;
+ id 
+----
+  1
+  2
+  3
+  6
+(4 rows)
+
+select id from k where tr @> '2020-07-04'::timestamptz order by id;
+ id 
+----
+  1
+  2
+  3
+  5
+  6
+(5 rows)
+
+select id from k where c = row('03/07/2020 00:05:06 EDT', '03/07/2020', 'pg_class', '1 day', '\x02', '0.1')::ct order by id;
+ id 
+----
+  1
+  2
+  3
+  6
+(4 rows)
+
+set enable_seqscan = off;
+SET
+select tza from k where tza = '{03/07/2020 00:05:06 EDT,NULL}';
+               tza                
+----------------------------------
+ {"03/07/2020 00:05:06 EDT",NULL}
+ {"03/07/2020 00:05:06 EDT",NULL}
+ {"03/07/2020 00:05:06 EDT",NULL}
+ {"03/07/2020 00:05:06 EDT",NULL}
+(4 rows)
+
+create table pn (d date[] primary key);
+CREATE TABLE
+insert into pn values ('{03/07/2020}'), ('{04/07/2020}'::date[]);
+INSERT 0 2
+insert into pn select '{05/07/2020}'::date[];
+INSERT 0 1
+select * from pn where d = '{03/07/2020}';
+      d       
+--------------
+ {03/07/2020}
+(1 row)
+
+select * from pn where d = '{03/07/2020}'::date[];
+      d       
+--------------
+ {03/07/2020}
+(1 row)
+
+select * from pn where d = '{04/07/2020}';
+      d       
+--------------
+ {04/07/2020}
+(1 row)
+
+delete from pn where d = '{03/07/2020}';
+DELETE 1
+reset enable_seqscan;
+RESET
+create table pk (d date[] primary key) partition by hash (d);
+CREATE TABLE
+create table pk0 partition of pk for values with (modulus 1, remainder 0);
+CREATE TABLE
+insert into pk values ('{03/07/2020}');
+INSERT 0 1
+select * from pk where d = '{03/07/2020}';
+      d       
+--------------
+ {03/07/2020}
+(1 row)
+
+-- the type of results
+select array_cat(da, da), array_append(da, da[1]), array_prepend(da[1], da), array_remove(da, null), array_fill(da[1], array[2]), da || da[1] from k where id = 1;
+        array_cat        |      array_append       |      array_prepend      | array_remove |       array_fill        |        ?column?         
+-------------------------+-------------------------+-------------------------+--------------+-------------------------+-------------------------
+ {03/07/2020,03/07/2020} | {03/07/2020,03/07/2020} | {03/07/2020,03/07/2020} | {03/07/2020} | {03/07/2020,03/07/2020} | {03/07/2020,03/07/2020}
+(1 row)
+
+select array(select unnest(tza) from k where id = 1), array[tza, tza], (array[tza, tza])[2][1], tza[1:1] from k where id = 1;
+              array               |                                array                                |          array          |             tza             
+----------------------------------+---------------------------------------------------------------------+-------------------------+-----------------------------
+ {"03/07/2020 00:05:06 EDT",NULL} | {{"03/07/2020 00:05:06 EDT",NULL},{"03/07/2020 00:05:06 EDT",NULL}} | 03/07/2020 00:05:06 EDT | {"03/07/2020 00:05:06 EDT"}
+(1 row)
+
+select max(tza), min(da) from k;
+             max             |     min      
+-----------------------------+--------------
+ {"03/07/2020 04:05:06 EDT"} | {03/07/2020}
+(1 row)
+
+select t.* from k, unnest(tza, ra, ia, fa, ba) with ordinality t where id = 1;
+         unnest          |  unnest  |      unnest      | unnest |  unnest  | ordinality 
+-------------------------+----------+------------------+--------+----------+------------
+ 03/07/2020 00:05:06 EDT | pg_class | +0-1 -2 +0:00:00 |    0.1 | \001\377 |          1
+                         | pg_type  |                  |  1e+20 |          |          2
+(2 rows)
+
+select * from unnest('{03/07/2020}'::date[]);
+   unnest   
+------------
+ 03/07/2020
+(1 row)
+
+prepare p (timestamptz[], ct, date[], regclass) as select $1, $2, $3, $4;
+PREPARE
+execute p ('{03/07/2020}', '(03/07/2020,,k,,,)', '{05/07/2020}', 'k');
+          ?column?           |             ?column?              |   ?column?   | ?column? 
+-----------------------------+-----------------------------------+--------------+----------
+ {"03/07/2020 00:00:00 EDT"} | ("03/07/2020 00:00:00 EDT",,k,,,) | {05/07/2020} | k
+(1 row)
+
+create function fd(date[]) returns date[] language sql as 'select $1';
+CREATE FUNCTION
+select fd('{05/07/2020}');
+      fd      
+--------------
+ {05/07/2020}
+(1 row)
+
+create function fc(ct) returns ct language sql as 'select $1';
+CREATE FUNCTION
+select fc(c), (fc(c)).ts from k where id = 1;
+                                   fc                                    |           ts            
+-------------------------------------------------------------------------+-------------------------
+ ("03/07/2020 00:05:06 EDT",03/07/2020,pg_class,"1 0:00:00","\\002",0.1) | 03/07/2020 00:05:06 EDT
+(1 row)
+
+update k set tza[2] = '09/07/2020' where id = 1 returning tza, c;
+                          tza                          |                                    c                                    
+-------------------------------------------------------+-------------------------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"} | ("03/07/2020 00:05:06 EDT",03/07/2020,pg_class,"1 0:00:00","\\002",0.1)
+(1 row)
+
+UPDATE 1
+-- PL/pgSQL
+do $$ declare b timestamptz[]; c1 ct; rr regclass[]; d daterange; begin
+ select tza from k where id = 1 into b; select ra from k where id = 1 into rr; c1 := (select c from k where id = 1);
+ raise notice '% % % %', b, c1, c1.ts, rr;
+ b[3] := '04/07/2020'; c1.ts := '05/07/2020'; c1.r := 'k'; raise notice '% %', b, c1;
+ d := '[03/07/2020,05/07/2020)'; raise notice '%', d;
+ rr := rr || 'k'::regclass; raise notice '% %', rr, rr[3];
+end $$;
+NOTICE:  {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"} ("03/07/2020 00:05:06 EDT",03/07/2020,pg_class,"1 0:00:00","\\002",0.1) 03/07/2020 00:05:06 EDT {pg_class,pg_type}
+NOTICE:  {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT","04/07/2020 00:00:00 EDT"} ("05/07/2020 00:00:00 EDT",03/07/2020,k,"1 0:00:00","\\002",0.1)
+NOTICE:  [03/07/2020,05/07/2020)
+NOTICE:  {pg_class,pg_type,k} k
+DO
+do $$ declare b date[] := '{05/07/2020}'; x text; d date; begin
+ d := b[1]; x := b[1]; raise notice '% % %', b[1], d, x; x := b; raise notice '% %', x, b[1] || 'x'; raise notice '% %', b || d, b[1:1];
+end $$;
+NOTICE:  05/07/2020 05/07/2020 05/07/2020
+NOTICE:  {05/07/2020} 05/07/2020x
+NOTICE:  {05/07/2020,05/07/2020} {05/07/2020}
+DO
+do $$ declare c ct := row('05/07/2020', '05/07/2020', 'k', null, null, null); r record; begin r := c; raise notice '% %', r, c; raise notice '% %', c.r, c.d + 1; end $$;
+NOTICE:  ("05/07/2020 00:00:00 EDT",05/07/2020,k,,,) ("05/07/2020 00:00:00 EDT",05/07/2020,k,,,)
+NOTICE:  k 06/07/2020
+DO
+-- changing the type of a column
+alter table k alter da type text;
+ALTER TABLE
+select da from k where id = 1;
+      da      
+--------------
+ {03/07/2020}
+(1 row)
+
+copy k (id, tza, ra, ia, ba, fa) to '/dev/null' (format binary);
+COPY 6

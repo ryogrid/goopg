@@ -61,9 +61,12 @@ func arraySendBinary(t catalog.Type, d Datum) ([]byte, error) {
 		}
 		// COPY's text input for the element type (array_in's element
 		// input), so every element arrives as the Datum its send expects.
-		ed, err := copyTextToDatum(elemType, []byte(e.Text), "")
-		if err != nil {
-			return nil, err
+		ed, ok := elemInput(nil, elemType.Name, e.Text)
+		if !ok {
+			var err error
+			if ed, err = copyTextToDatum(elemType, []byte(e.Text), ""); err != nil {
+				return nil, err
+			}
 		}
 		b, err := datumToCopyBinary(elemType, ed)
 		if err != nil {

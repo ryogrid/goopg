@@ -38,7 +38,6 @@ const (
 
 // NewForeignInput prepares the conversion for the columns of a table.
 func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
-	style := arrayOutputStyle(ctx)
 	// The text is in ISO style, whatever the session uses.
 	iso := *ctx
 	iso.GetSetting = func(name string) (string, bool) {
@@ -55,7 +54,7 @@ func NewForeignInput(ctx *Context, cols []catalog.Column) *ForeignInput {
 		}
 	}
 	enums, _ := resolveEnumColumns(ctx.Catalog, cols)
-	in := &ForeignInput{ctx: &iso, enums: enums, cols: cols, kinds: make([]foreignInputKind, len(cols)), style: style}
+	in := &ForeignInput{ctx: &iso, enums: enums, cols: cols, kinds: make([]foreignInputKind, len(cols)), style: arrayOutputStyle(ctx)}
 	for i, c := range cols {
 		if c.Type.IsArray || c.DeclaredTypeName != "" || len(c.Type.Args) > 0 {
 			continue
@@ -151,7 +150,7 @@ func (in *ForeignInput) store(i int, d Datum) (Datum, error) {
 		return NullDatum, err
 	}
 	// What a tuple stores and gives back is what the rest of the executor
-	// expects: padded, canonical, arrays in the style of the session.
+	// expects: padded, canonical.
 	data, err := EncodeRowPGCtx(cols, row, in.ctx, 0)
 	if err != nil {
 		return NullDatum, err
@@ -189,15 +188,13 @@ func ForeignOutput(ctx *Context, typ catalog.Type, d Datum) (string, error) {
 		return "", errors.New("NULL has no text")
 	}
 	if d.Kind == KindString && (typ.IsArray || foreignOutputNested(ctx, typ)) {
-		// The text was made under the session's settings; make it again.
-		cols := []catalog.Column{{Name: "v", Type: typ}}
-		if data, err := EncodeRowPGCtx(cols, Row{d}, ctx, 0); err == nil {
-			st := arrayOutputStyle(ctx)
-			st.Style, st.Order, st.ByteaMode = "ISO", "MDY", "hex"
-			out := Row{NullDatum}
-			if _, err := DecodeRowRangeIntoMctxPGTupleStyled(out, cols, data, nil, 1, nil, st, 0, 1, 0); err == nil {
-				d = out[0]
-			}
+		// It can be a parameter in the client's spelling.
+		name := typ.Name
+		if typ.IsArray {
+			name += "[]"
+		}
+		if v, err := evalCast(d, name, 0, ctx); err == nil {
+			d = v
 		}
 	}
 	d, err := inputOfText(ctx, typ, d) // a parameter the client sent

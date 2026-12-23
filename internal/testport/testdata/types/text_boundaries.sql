@@ -27,6 +27,7 @@ create function ms() returns table (a date, b float8) language plpgsql as $$ beg
 select mf(), mp(), ms(); select * from mf(), mp(), ms(); 
 set datestyle = 'SQL, DMY'; 
 select mf(), mp(), ms(); select * from mf(), mp(), ms(); 
+select * from k;
 select (x).a, (x).b, (x).c, (x).d, (y[1]).a from k;
 select '2020-01-02'::date || 'x', array['2020-01-02'::date] || '2020-03-04'::date, array['2020-01-02'::date]::text;
 select ('2020-01-02'::date)::varchar(5), ('2020-01-02'::date)::name, (1e20::float8)::varchar, 12.5::money::text;

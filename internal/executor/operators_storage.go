@@ -2690,6 +2690,15 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// is part of the stored value the RETURNING row shows.
 			// M0149-0001h1a46.
 			if row[i].Kind == KindString {
+				// A literal has the spelling of the session, the index key and
+				// the output function take the canonical one.
+				if hasInputValue(col.Type.Name) {
+					canonical, cerr := evalCast(row[i], col.Type.Name+"[]", pos, ctx)
+					if cerr != nil {
+						return cerr
+					}
+					row[i] = canonical
+				}
 				coerced, ok, cerr := coerceArrayTextTypmod(col.Type, row[i].StringValue())
 				if cerr != nil {
 					return cerr

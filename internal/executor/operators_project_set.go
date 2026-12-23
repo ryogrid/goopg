@@ -209,10 +209,12 @@ func (o *projectSetOp) openSelectSrfMode(ctx *Context) error {
 			if !arrD.IsNull() {
 				// Use expandArrayDatum for multi-dimensional array flattening (PG semantics).
 				elems := expandArrayDatum(arrD)
+				elem := elemType(optimizer.ExprType(uc.ArrExpr)).Name
 				for _, d := range elems {
+					d = coerceUnnestElem(ctx, d, elem)
 					if !d.IsNull() && uc.CastType != "" {
 						// Apply element-level cast when unnest(...)::type syntax used. M0097-0035.
-						if cd, cerr := evalCastTyped(d, uc.CastType, "", 0, ctx); cerr == nil {
+						if cd, cerr := evalCastTyped(d, uc.CastType, elem, 0, ctx); cerr == nil {
 							d = cd
 						}
 					}

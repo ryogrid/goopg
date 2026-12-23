@@ -80,8 +80,8 @@ func TestRegArrayCastResolvesElements(t *testing.T) {
 		if len(rows) != 1 {
 			t.Fatalf("rows=%d, want 1", len(rows))
 		}
-		if got := rows[0][0].StringValue(); got != "{0}" {
-			t.Fatalf("got %q, want %q", got, "{0}")
+		if got := rows[0][0].StringValue(); got != "{-}" {
+			t.Fatalf("got %q, want %q", got, "{-}")
 		}
 	})
 

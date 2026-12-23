@@ -36,6 +36,9 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if x.ReturnType == "" || strings.EqualFold(x.ReturnType, "text") {
 		return NewStringDatum(fields[idx]), nil
 	}
+	if d, ok := elemInput(ctx, x.ReturnType, fields[idx]); ok {
+		return d, nil
+	}
 	return evalCast(NewStringDatum(fields[idx]), x.ReturnType, x.Pos(), ctx)
 }
 

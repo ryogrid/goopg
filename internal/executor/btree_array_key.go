@@ -277,7 +277,7 @@ func arrayKeyElemRenderer(name string, st array.OutputStyle) func(Datum) (string
 		if _, _, _, _, ok := array.ElemTypeInfo(name); !ok {
 			return nil
 		}
-		return arrayKeyElemRendererPGImage(name, st)
+		return arrayKeyElemRendererPGImage(name)
 	// reg* family: the heap element image is a 4-byte OID, rendered through
 	// st.RegOut (executor.RegOut — OID 0 → "-", dangling → numeric, else the
 	// per-type name) exactly like DecodeElemStyled's reg* arm (pgarray.go:427-444).
@@ -290,7 +290,7 @@ func arrayKeyElemRenderer(name string, st array.OutputStyle) func(Datum) (string
 			if oid == 0 {
 				return "-", nil
 			}
-			if st.RegOut != nil {
+			if st.RegOut != nil && !st.RegAsOID {
 				return quoteArrayTextElem(st.RegOut(strings.ToLower(name), oid)), nil
 			}
 			return strconv.FormatUint(uint64(oid), 10), nil
@@ -334,11 +334,11 @@ func arrayKeyElemRenderer(name string, st array.OutputStyle) func(Datum) (string
 // decode to a KindTime at pgEpoch + offset (operators_indexonly.go), `time` to
 // a KindTime at the Unix epoch holding the time of day (decodeScalarBTreeKey),
 // and bytea to KindBytes.
-func arrayKeyElemRendererPGImage(name string, st array.OutputStyle) func(Datum) (string, error) {
+func arrayKeyElemRendererPGImage(name string) func(Datum) (string, error) {
 	switch {
 	case isDateType(name):
 		return func(d Datum) (string, error) {
-			return quoteArrayTextElem(array.FormatDateElem(pgDaysOfDatum(d), st)), nil
+			return quoteArrayTextElem(array.FormatDateElem(pgDaysOfDatum(d))), nil
 		}
 	case isTimeOfDayType(name):
 		return func(d Datum) (string, error) {
@@ -346,15 +346,15 @@ func arrayKeyElemRendererPGImage(name string, st array.OutputStyle) func(Datum) 
 		}
 	case isTimestampType(name):
 		return func(d Datum) (string, error) {
-			return quoteArrayTextElem(array.FormatTimestampElem(pgTimestampMicrosOfDatum(d), st)), nil
+			return quoteArrayTextElem(array.FormatTimestampElem(pgTimestampMicrosOfDatum(d))), nil
 		}
 	case isTimestamptzType(name):
 		return func(d Datum) (string, error) {
-			return quoteArrayTextElem(array.FormatTimestampTZElem(pgTimestampMicrosOfDatum(d), st)), nil
+			return quoteArrayTextElem(array.FormatTimestampTZElem(pgTimestampMicrosOfDatum(d))), nil
 		}
 	case isByteaType(name):
 		return func(d Datum) (string, error) {
-			return quoteArrayTextElem(byteaOutMode(d.BytesValue(), st.ByteaMode)), nil
+			return quoteArrayTextElem(array.ByteaOutHex(d.BytesValue())), nil
 		}
 	}
 	return nil

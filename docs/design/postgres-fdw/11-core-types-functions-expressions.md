@@ -323,8 +323,11 @@ untyped formatter and so writes OIDs for reg* types.
   lc_monetary. Names of reg* values are resolved under the session's `search_path`.
 - Used at **all** boundaries: wire, COPY, cast to text, `||`, `concat`, `format`, `array_to_string`, `string_agg`, record and array output, RAISE, error DETAIL. Types come from `exprType`, not from the Datum.
 - **Canonical inner text**: inside a Datum, arrays and records hold elements in a fixed form: ISO dates, postgres intervals, shortest floats,
-  hex bytea, OIDs for reg*. `OutputText` parses and writes again only if the element type is reg* or a setting deviates, so the usual case costs one test of a flag. Decode no longer
-  reads settings, which also makes cached rows independent of `SET`. The `array.OutputStyle` parameter of the decoder goes away.
+  hex bytea, OIDs for reg* (`output_nested.go`). `OutputText` parses and writes again only if there is a reg* in the type or a setting that the type depends on deviates, so the usual case
+  costs one test of a flag. Parts that are not canonical, such as text an older version stored, are left alone. Decode no longer reads settings, which also makes cached rows independent of `SET`.
+  Two exceptions: an **anonymous** record (`ROW(...)`, a record variable) has no type that names its fields, so it is written in the session's style at once and record_in reads it when it becomes a
+  value of a named type; and an `aclitem` is text in a Datum, so `array.OutputStyle` stays for one thing, the names of its roles.
+- A literal stored in an array column, assigned to a PL/pgSQL variable or read by COPY goes through array_in or record_in, as an index key is made of the canonical text.
 - Input under `IntervalStyle` sql_standard: one leading sign holds for all fields (`DecodeInterval`). Not yet for COPY FROM and an untyped literal next to an operator.
 - `EncodeInterval` (utils/adt/datetime.c) for sql_standard, postgres_verbose, iso_8601; `float8out_internal`/`float4out`: `extra_float_digits > 0` → shortest, else `%.*g` with 15 (6) + digits.
 - Input of reg* arrays gives OIDs; comparison `regclass = ANY` works on OIDs. An error position in a reg* literal points at the literal.

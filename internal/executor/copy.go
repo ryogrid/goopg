@@ -212,6 +212,7 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 // Text path: the wire layer splits CopyData payloads on '\n' and calls PushLine.
 // Binary path: the wire layer accumulates CopyData payloads and calls PushBinaryData.
 type CopyFromExecutor struct {
+	coerced []bool // the columns insertSourceRow coerces
 	ctx    *Context
 	plan   *optimizer.Copy
 	cols   []catalog.Column // table's full column list, in declared order
@@ -761,14 +762,18 @@ func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
 	// returns insertSourceRow's error as-is), so reg*in's own SQLSTATE reaches
 	// the wire rather than the 22P04 the decode path wraps.
 	// numeric(p,s) columns are admitted too, for the typmod (M0146-0087), and
-	// enum and range columns, for enum_in and range_in (P0-E25).
-	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool {
-		if isRegIdentifierTypeName(c.cols[i].Type.Name) || isTypmodNumericColumn(c.cols[i]) {
-			return true
+	// enum and range columns, for enum_in and range_in (P0-E25). Records and arrays
+	// get the canonical text of their parts.
+	if c.coerced == nil {
+		c.coerced = make([]bool, len(c.cols))
+		for i, col := range c.cols {
+			_, isEnum := enumInputType(c.ctx, col.Type.Name)
+			_, isRecord := compositeCastTarget(c.ctx, col.Type.Name)
+			c.coerced[i] = isRegIdentifierTypeName(col.Type.Name) || isTypmodNumericColumn(col) || isEnum || isRecord ||
+				rangeColumnType(c.ctx, col.Type.Name) || col.Type.IsArray && hasInputValue(col.Type.Name)
 		}
-		_, isEnum := enumInputType(c.ctx, c.cols[i].Type.Name)
-		return isEnum || rangeColumnType(c.ctx, c.cols[i].Type.Name)
-	}, c.ctx, c.plan.Pos()); err != nil {
+	}
+	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool { return c.coerced[i] }, c.ctx, c.plan.Pos()); err != nil {
 		return err
 	}
 

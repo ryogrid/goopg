@@ -550,14 +550,14 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if row == nil {
 			return Datum{}, nil
 		}
-		var cols []catalog.Column
+		var types []catalog.Type
 		var vals Row
 		for _, i := range x.Ordinals() {
 			if i < len(row) && !x.Columns[i].Dropped {
-				cols, vals = append(cols, x.Columns[i]), append(vals, row[i])
+				types, vals = append(types, x.Columns[i].Type), append(vals, row[i])
 			}
 		}
-		return NewStringDatum(rowToCompositeText(ctx, cols, vals)), nil
+		return NewStringDatum(recordOf(ctx, types, vals)), nil
 	case *optimizer.CTIDExpr:
 		// `ctid` system column: per-row TID injected by seqScanOp
 		// into MaterializedSlot.hasCTID. M0097-0038.
@@ -4017,20 +4017,9 @@ func hasISODatePrefix(s string) bool {
 // ledger rather than guessed at. Falling through leaves the pre-existing text
 // behaviour, which is already correct for ISO date/timestamp comparisons because
 // their spelling sorts the same way their values do.
-// arraySubscriptElemDatumCtx is arraySubscriptElemDatum plus the date element:
-// a DATE element is a date datum (date_in), so `d[1] + 1` reaches date_pli
-// instead of failing as text. It needs the session's date input settings: array_out spells a date element in the session
-// DateStyle (`31.01.2020` under German), which date_in reads back the same
-// way (M0149-0001h1a78b).
 func arraySubscriptElemDatumCtx(elemType, elem string, ctx *Context) (Datum, bool) {
-	if strings.EqualFold(elemType, "date") {
-		if d, ok := parseDateSpecialLiteral(elem, nowFromCtx(ctx), timeZoneFromCtx(ctx)); ok {
-			return d, true
-		}
-		if t, _, err := decodeDateTextSession(elem, dateInputFromCtx(ctx)); err == nil {
-			return NewDateDatum(t.UTC()), true
-		}
-		return NullDatum, false
+	if d, ok := elemInput(ctx, elemType, elem); ok {
+		return d, true
 	}
 	return arraySubscriptElemDatum(elemType, elem)
 }
@@ -5707,6 +5696,19 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 	if !isArray && d.Kind == KindString && ctx != nil && isRegIdentifierTypeName(t) {
 		return regIdentifierInput(d, t, ctx, 0)
 	}
+	if d.Kind == KindString {
+		if et, ok := enumInputType(ctx, t); ok {
+			if isArray {
+				out, err := arrayInElems(ctx, t, d.StringValue(), 0)
+				return NewStringDatum(out), err
+			}
+			sort, err := enumIn(ctx, et, d.StringValue(), 0)
+			if err != nil {
+				return NullDatum, err
+			}
+			return NewEnumDatum(sort, d.StringValue()), nil
+		}
+	}
 	if isArray {
 		t += "[]"
 	}
@@ -5748,10 +5750,9 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// cast's text is array_out's ('{5, NULL, 3}'::int[] is {5,NULL,3})
 		// and an array compared with a literal compares normalised arrays.
 		// Date-time element arrays keep their own arm above. M0149-0046k.
-		// reg* element arrays (name → OID resolution) and multidimensional
-		// literals (refused further down) keep their own arms.
+		// Multidimensional literals (refused further down) keep their own arm.
 		if sv := strings.TrimSpace(d.StringValue()); isArrTarget && d.Kind == KindString && strings.HasPrefix(sv, "{") &&
-			!isRegType(elemTarget) && !arrayLiteralHasNestedBrace(sv[1:len(sv)-1]) {
+			!arrayLiteralHasNestedBrace(sv[1:len(sv)-1]) {
 			if _, isDT := datetimeArrayElem(targetType); !isDT {
 				if _, isComp := compositeCastTarget(ctx, elemTarget); !isComp {
 					out, err := arrayInElems(ctx, elemTarget, d.StringValue(), pos)
@@ -12835,7 +12836,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				return NullDatum, err
 			}
 			if !v.IsNull() {
-				parts[i] = recordFieldQuote(fieldText(ctx, optimizer.ExprType(arg), v))
+				parts[i] = recordFieldQuote(recordFieldText(ctx, optimizer.ExprType(arg), v))
 			}
 		}
 		return NewStringDatum("(" + strings.Join(parts, ",") + ")"), nil
@@ -20477,6 +20478,20 @@ func pgFormatTypeName(t string) string {
 }
 
 // evalCastValue is the cast x of the value v of its operand.
+// castSourceType is the type a cast starts from. SourceType is only the name, which
+// for an array is its element's.
+func castSourceType(x *optimizer.CastExpr, v Datum) catalog.Type {
+	if v.Kind == KindString && x.Operand != nil && looksNested(v.StringValue()) {
+		return optimizer.ExprType(x.Operand)
+	}
+	return catalog.Type{Name: x.SourceType}
+}
+
+// looksNested reports whether s can be an array, a record or a range.
+func looksNested(s string) bool {
+	return s != "" && strings.IndexByte("{[(", s[0]) >= 0
+}
+
 func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {
@@ -20922,8 +20937,8 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 	if d, ok, err := bitStringCast(v, x.SourceType, castTargetType, x.Pos()); ok {
 		return d, err
 	}
-	if !v.IsNull() && isStringTargetType(castTargetType) && castNeedsType(ctx, catalog.Type{Name: x.SourceType}) {
-		v = NewStringDatum(castText(ctx, optimizer.ExprType(x.Operand), v))
+	if t := castSourceType(x, v); !v.IsNull() && isStringTargetType(castTargetType) && castNeedsType(ctx, t) {
+		v = NewStringDatum(castText(ctx, t, v))
 		result, err := evalCastTyped(v, castTargetType, "text", x.Pos(), ctx)
 		if err != nil || x.Typmod == 0 {
 			return result, err
@@ -21957,14 +21972,9 @@ func evalRowToRowComparison(op parser.OpCode, left, right []optimizer.Expr, slot
 // evalRowExpr evaluates a row constructor `(a, b, c)` and returns its
 // PostgreSQL composite text representation `(v1,v2,...,vN)`. NULL elements
 // appear as empty fields. Used for whole-row variable refs. M0097-0020.
-// recordFieldText renders one non-NULL field of a record's text form as
-// record_out does (rowtypes.c): the field's output text, double-quoted when it
-// is empty or holds a comma, parenthesis, double quote, backslash or
-// whitespace, with each quote and backslash doubled.
-func recordFieldText(d Datum) string {
-	return recordFieldQuote(string(d.AppendValueText(nil)))
-}
-
+// recordFieldQuote quotes a field of a record's text form as record_out does
+// (rowtypes.c): when it is empty or holds a comma, parenthesis, double quote,
+// backslash or whitespace, with each quote and backslash doubled.
 func recordFieldQuote(s string) string {
 	needsQuote := s == ""
 	for _, c := range s {
@@ -21994,7 +22004,7 @@ func recordText(fields []Datum) string {
 	parts := make([]string, len(fields))
 	for i, d := range fields {
 		if !d.IsNull() {
-			parts[i] = recordFieldText(d)
+			parts[i] = recordFieldQuote(string(d.AppendValueText(nil)))
 		}
 	}
 	return "(" + strings.Join(parts, ",") + ")"
@@ -22032,9 +22042,9 @@ func evalRowExpr(x *optimizer.RowExpr, slot SlotView, ctx *Context) (Datum, erro
 		}
 		allNull = false
 		if i < len(x.Types) {
-			parts[i] = recordFieldQuote(fieldText(ctx, x.Types[i], d))
+			parts[i] = recordFieldQuote(recordFieldText(ctx, x.Types[i], d))
 		} else {
-			parts[i] = recordFieldText(d)
+			parts[i] = recordFieldQuote(string(d.AppendValueText(nil)))
 		}
 	}
 	if allNullExtended {
