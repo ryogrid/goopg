@@ -229,7 +229,7 @@ func (o *ddlOp) dropTableIndex(idx *catalog.Index) error {
 	for _, dbOid := range tableCatalogDBOids(ctx) {
 		deleteCatalogRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
 		stampIndexRowsForIndexOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
-		stampConstraintRowsForOID(ctx, dbOid, idx.OID, ctx.Tx.XID)
+		stampConstraintRowsForIndex(ctx, dbOid, idx.OID, ctx.Tx.XID)
 	}
 	return dropRelationDepend(ctx, idx.OID)
 }
