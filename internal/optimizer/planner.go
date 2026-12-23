@@ -17409,7 +17409,12 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			Action:   MergeActionKind(wc.Action),
 		}
 		if wc.Condition != nil {
-			cond, err := resolveExpr(wc.Condition, mergedCtx)
+			// The condition of NOT MATCHED [BY TARGET] sees the source only.
+			condCtx := mergedCtx
+			if !wc.Matched && !wc.BySource {
+				condCtx = sourceOnly
+			}
+			cond, err := resolveExpr(wc.Condition, condCtx)
 			if err != nil {
 				return nil, err
 			}
@@ -20028,14 +20033,82 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	// A-01(ii) cut 2 (F4): shares the statement scope (see planSubqueryExpr).
 	// B-12f: and the statement's settings (parent.settings) — same
 	// hand-threading as planSubqueryExpr.
-	inner, err := planSelectWithParent(x.Subquery, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
+	sub := withoutConstantTargets(x.Subquery)
+	inner, err := planSelectWithParent(sub, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}
+	inner = withoutComputedTargets(inner)
 	// Subquery: retain the unplanned body alongside the plan built from it
 	// (M0142-0008a-3i-route-a step 1) — see ExistsExpr.Subquery.
 	return &ExistsExpr{pos: x.Pos(), Negated: x.Negated, Plan: inner,
-		Subquery: x.Subquery, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+		Subquery: sub, IsNonCorrelated: !planHasOuterRef(inner)}, nil
+}
+
+// withoutConstantTargets and withoutComputedTargets are the part of
+// simplify_EXISTS_query (subselect.c) that can be observed: the target list of
+// EXISTS is not evaluated, so `EXISTS (SELECT 1/0)` is true. The first replaces
+// constant expressions before they are folded, the second drops a projection
+// that computes something. Plain columns, `*` and `1` stay as they are.
+func withoutConstantTargets(s *parser.SelectStmt) *parser.SelectStmt {
+	if s == nil || s.SetOp != nil || s.Having != nil || len(s.GroupBy) > 0 {
+		return s
+	}
+	var constant func(e parser.Expr) (ok, computed bool)
+	constant = func(e parser.Expr) (bool, bool) {
+		switch x := e.(type) {
+		case *parser.IntegerConst, *parser.NumericConst, *parser.StringConst, *parser.BooleanConst, *parser.NullConst:
+			return true, false
+		case *parser.UnaryOp:
+			ok, _ := constant(x.Operand)
+			return ok, true
+		case *parser.CastExpr:
+			ok, _ := constant(x.Operand)
+			return ok, true
+		case *parser.BinaryOp:
+			l, _ := constant(x.Left)
+			r, _ := constant(x.Right)
+			return l && r, true
+		}
+		return false, false
+	}
+	var out *parser.SelectStmt
+	for i, t := range s.Targets {
+		if ok, computed := constant(t.Expr); !ok || !computed {
+			continue
+		}
+		if out == nil {
+			c := *s
+			c.Targets = append([]parser.ResTarget(nil), s.Targets...)
+			out = &c
+		}
+		out.Targets[i].Expr = parser.NewIntegerConst(t.Expr.Pos(), 1)
+	}
+	if out == nil {
+		return s
+	}
+	return out
+}
+
+func withoutComputedTargets(n Node) Node {
+	p, ok := n.(*Project)
+	if !ok || p.Child == nil {
+		return n
+	}
+	computed := false
+	for _, t := range p.Targets {
+		if findFirstNestedSRF(t) != nil {
+			return n
+		}
+		_, call := t.(*FuncCall)
+		if slots, known := exprChildSlots(t); call || !known || len(slots) > 0 {
+			computed = true
+		}
+	}
+	if !computed {
+		return n
+	}
+	return p.Child
 }
 
 // planHasOuterRef reports whether any expression anywhere in the

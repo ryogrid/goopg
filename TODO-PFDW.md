@@ -154,8 +154,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P16-2 Small wrong results, in this order: levels of outer references below a nested loop (2.0), the value map (2.10), NULL in ANY/ALL (2.3), `walkExprTree` (2.2), upper Vars and leftover conditions of ANY (2.8), volatile keys (2.7), OR clauses (2.4), gate of `keepWrittenSides` (2.6)
 - [ ] P16-3 Panics (2.9); a panic in planning becomes an error
 - [ ] P16-6 `tableoid` of a missing row (§4)
-- [ ] P15-3 Report swallowed errors; the guard; lazy COALESCE; EXISTS
-- [ ] P15-4a Domains in DML: checks of base domains, exact IN, errors in checks reported
+- [~] P15-3 (rest: UPDATE, DELETE, INSERT, partial indexes) Report swallowed errors; the guard; lazy COALESCE; EXISTS
+- [~] P15-4a (rest with P15-3) Domains in DML: checks of base domains, exact IN, errors in checks reported
 - [ ] P17-2a Refusal of partitions that cannot be read; package `partition`: typed key and bounds, `Describe`, `Route`, `CheckNewBound`; key by attribute number; bounds evaluated at CREATE, old text read and repaired; broken bounds (§3)
 - [ ] P17-2b Partition constraint for rows that name a partition, for ATTACH and for a new partition beside a default; `get_qual_from_partbound`; DETAIL (§3)
 - [ ] P17-2c PostgreSQL's form of bounds and keys: nodes, writer, reader, `pg_get_expr`, `pg_partitioned_table`. New hash tables keep the old form until P17-3, and hash tables of PostgreSQL stay refused for changes (§3)

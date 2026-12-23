@@ -36,6 +36,11 @@ func FoldConstants(e Expr) Expr {
 	// ── Binary operator ────────────────────────────────────────────────
 	case *BinaryOp:
 		l := FoldConstants(x.Left)
+		// simplify_and_arguments / simplify_or_arguments stop at the arm that
+		// decides the result, so `false AND 1/0 = 1` does not fail.
+		if b, ok := l.(*BooleanConst); ok && (x.Op == parser.OpAnd && !b.Value || x.Op == parser.OpOr && b.Value) {
+			return l
+		}
 		r := FoldConstants(x.Right)
 		if folded := tryFoldBinaryOp(x.pos, x.Op, l, r); folded != nil {
 			return folded
@@ -92,8 +97,17 @@ func FoldConstants(e Expr) Expr {
 
 	case *FuncCall:
 		foldedArgs := make([]Expr, len(x.Args))
+		coalesce := x.Op == nil && strings.EqualFold(x.Name, "coalesce")
 		for i, a := range x.Args {
 			foldedArgs[i] = FoldConstants(a)
+			if coalesce {
+				// The arguments after a non-null constant are never reached:
+				// folding them could raise an error that PostgreSQL does not.
+				if isNull, ok := constantNullness(foldedArgs[i]); ok && !isNull {
+					copy(foldedArgs[i+1:], x.Args[i+1:])
+					break
+				}
+			}
 		}
 		// ReturnType is a plan-time type stamp (user-defined functions, and the
 		// array_subscript element type resolveExpr computes) — a clone that drops

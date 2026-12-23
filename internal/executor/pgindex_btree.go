@@ -506,7 +506,9 @@ func (ctx *Context) arbiterKey(oc *optimizer.OnConflictPlan, tbl *catalog.Table,
 	// A row outside a partial arbiter's predicate is not in that index: it
 	// cannot conflict there (ExecCheckIndexConstraints skips the index) and
 	// files no entry — the nil key's existing meaning (M0148-0001c3).
-	if !indexPredicateAdmits(ctx, oc.ArbiterIndex, tbl, tbl.Columns, row) {
+	if ok, err := partialIndexAdmits(ctx, oc.ArbiterIndex, tbl, tbl.Columns, row); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, nil
 	}
 	idx := oc.ArbiterIndex

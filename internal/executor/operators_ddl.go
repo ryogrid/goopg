@@ -17535,7 +17535,11 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// For partial indexes, skip rows not matching the predicate.
 			if predExpr != nil {
 				pv, pErr := evalExpr(predExpr, row, o.ctx)
-				if pErr != nil || pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
+				if pErr != nil {
+					o.ctx.Pool.Unpin(slot)
+					return nil, pErr
+				}
+				if pv.IsNull() || pv.Kind != KindBool || !pv.BoolValue() {
 					continue
 				}
 			}
@@ -17866,10 +17870,11 @@ func encodeCompositeBTreeKeyWithExprs(ctx *Context, row Row, cols []*catalog.Col
 			}
 			v, evalErr := evalExpr(keyExprs[i], row, ctx)
 			if evalErr != nil {
-				// A key expression that cannot be evaluated over stored data is
-				// not a build failure here; the row is simply not indexed (the
-				// runtime maintain path makes the same call).
-				return nil, false, nil
+				ee, ok := evalErr.(*ExecError)
+				if !ok {
+					ee = &ExecError{Code: "XX000", Pos: pos, Message: evalErr.Error()}
+				}
+				return nil, false, ee
 			}
 			if v.IsNull() {
 				return nil, true, nil

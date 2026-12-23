@@ -12526,9 +12526,11 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// to the captured text below.
 		pretty := false
 		if len(x.Args) >= 2 {
-			if pv, perr := evalExprSlot(x.Args[1], slot, ctx); perr == nil && !pv.IsNull() {
-				pretty = pv.Kind != KindBool || pv.BoolValue()
+			pv, err := evalExprSlot(x.Args[1], slot, ctx)
+			if err != nil || pv.IsNull() {
+				return NullDatum, err
 			}
+			pretty = pv.Kind != KindBool || pv.BoolValue()
 		}
 		if txt, ok := deparseViewDef(view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
 			return NewStringDatum(displayOperators(ctx, txt)), nil
@@ -18384,7 +18386,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			// Runtime path: evaluate arg and map Datum kind to PG type name.
 			// KindString must map to "text" here (NOT the string value).
 			v, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || v.IsNull() {
+			if err != nil {
+				return NullDatum, err
+			}
+			if v.IsNull() {
 				return NewIntDatum(int64(pgTypeofOIDForName(cat, "unknown"))), nil
 			}
 			var typName string

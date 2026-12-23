@@ -284,7 +284,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		for _, tgtIdx := range o.plan.ColumnIndex {
 			upsertMissing[tgtIdx] = false
 		}
-		applyDefaultsForMissing(parentCols, inserted, upsertMissing, ctxSeqDBOid(o.ctx))
+		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
+			return nil, err
+		}
 		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, parentCols, inserted, upsertMissing)
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
@@ -379,6 +381,15 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			} else {
 				inserted = insertedForLeaf
 			}
+		}
+
+		// ExecInsert computes them after the BEFORE triggers and before the probe:
+		// EXCLUDED shows them. ON CONFLICT stored NULL.
+		if err := computeStoredGenerated(o.ctx, writeTbl, cols, insertedForLeaf); err != nil {
+			return nil, err
+		}
+		if partLeaf != nil {
+			inserted = remapRowForPartition(partLeaf.Columns, parentCols, insertedForLeaf)
 		}
 
 		// probeArbiterWaiting calls encodeArbiterKey with o.plan.Table (parent)
@@ -624,11 +635,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					continue
 				}
 				// updated is in parent column order (from evalUpdate).
-				// For heap writes, remap to leaf order when column order differs.
-				updatedForLeaf := updated
-				if partLeaf != nil {
-					updatedForLeaf = remapRowForPartition(parentCols, partLeaf.Columns, updated)
-				}
+				// For heap writes, it is remapped below when column order differs.
 				// DO UPDATE SET values take the column type and typmod, as a
 				// plain UPDATE's do (M0146-0087).
 				setNames := o.updateColumns()
@@ -636,6 +643,10 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					return i < len(parentCols) && setNames[strings.ToLower(parentCols[i].Name)]
 				}, o.ctx, o.plan.Pos()); cerr != nil {
 					return nil, cerr
+				}
+				updatedForLeaf := updated
+				if partLeaf != nil {
+					updatedForLeaf = remapRowForPartition(parentCols, partLeaf.Columns, updated)
 				}
 				// Fire BEFORE UPDATE trigger per-row before applying the update (M0100-0011).
 				if len(writeTbl.Triggers) > 0 {
@@ -652,6 +663,12 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					} else {
 						updated = updatedForLeaf
 					}
+				}
+				if err := computeStoredGenerated(o.ctx, writeTbl, cols, updatedForLeaf); err != nil {
+					return nil, err
+				}
+				if partLeaf != nil {
+					updated = remapRowForPartition(partLeaf.Columns, parentCols, updatedForLeaf)
 				}
 				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, conflictRow, updatedForLeaf, updated); err != nil {
 					if !errors.Is(err, errConflictRowChanged) {
@@ -1553,7 +1570,9 @@ func (o *upsertOp) maintainNonArbiterIndexesCapture(tbl *catalog.Table, cols []c
 		}
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
-		if !indexPredicateAdmits(o.ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(o.ctx, idx, tbl, cols, row); err != nil {
+			return nil, err
+		} else if !ok {
 			continue
 		}
 		key, err := insertIndexEntry(o.ctx, idx, tbl, cols, row, ptr)
@@ -1585,7 +1604,9 @@ func (o *upsertOp) maintainNonArbiterIndexesForUpdate(tbl *catalog.Table, cols [
 		}
 		// A partial index files only the rows its predicate admits
 		// (ExecInsertIndexTuples, M0148-0001c3).
-		if !indexPredicateAdmits(o.ctx, idx, tbl, cols, row) {
+		if ok, err := partialIndexAdmits(o.ctx, idx, tbl, cols, row); err != nil {
+			return err
+		} else if !ok {
 			continue
 		}
 		// The cache exists to avoid RE-EVALUATING a side-effectful expression

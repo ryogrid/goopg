@@ -383,9 +383,14 @@ func (o *generateSubscriptsOp) Next() (TupleSlot, error) {
 		reversed := false
 		if o.plan.Reversed != nil {
 			rv, rerr := evalExpr(o.plan.Reversed, nil, o.ctx)
-			if rerr == nil && rv.Kind == KindBool && rv.BoolValue() {
-				reversed = true
+			if rerr != nil {
+				return nil, rerr
 			}
+			if rv.IsNull() {
+				o.done = true
+				return nil, EOF
+			}
+			reversed = rv.Kind == KindBool && rv.BoolValue()
 		}
 		if reversed {
 			o.current = n
