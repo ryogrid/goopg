@@ -84,6 +84,8 @@ SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE
 \plan SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y
 SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR SHARE OF y
 SELECT x.id FROM t1 x LEFT JOIN t2 y ON x.id = y.id WHERE x.id < 5 FOR UPDATE OF x
+SELECT x.id FROM t1 x WHERE x.id < 5 AND EXISTS (SELECT 1 FROM t2 y WHERE y.id = x.id) FOR UPDATE
+SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.id = l.a) FOR UPDATE
 # parameters
 SELECT l.a, (SELECT y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = l.a) FROM loc l
 \ext SELECT x.id, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = $1::int | 4

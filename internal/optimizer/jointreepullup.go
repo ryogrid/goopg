@@ -531,7 +531,12 @@ func bindPulledBodyScope(sub *parser.SelectStmt, parent *resolveContext, cat cat
 	if parent.rtScope != nil {
 		parent.rtScope.ctidPulled = true // M0146-0238: spliced into a join
 	}
+	// The locking clauses outside do not reach a sublink's relations.
+	st := mustPlanState(cat)
+	lock := st.lock
+	st.lock = lockScope{}
 	node, bodyCtx, err := planFromClause(sub, cat, ps, parent.rtScope)
+	st.lock = lock
 	if err != nil || bodyCtx == nil {
 		return nil, nil, nil, nil, "from-clause-not-plannable", false
 	}
