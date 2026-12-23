@@ -93,7 +93,42 @@ type selectLimit struct {
 	count    Expr // LIMIT n / FETCH n
 	offset   Expr // OFFSET n
 	withTies bool        // FETCH ... WITH TIES
+	tiesPos  int         // of WITH
 	set      bool
+}
+
+// apply is the part of insertSelectOptions (gram.y) for LIMIT, after the sort
+// and the locking clauses of m.
+func (sl *selectLimit) apply(l *lexerState, m *SelectStmt) {
+	if sl == nil {
+		return
+	}
+	m.Limit, m.Offset, m.WithTies = sl.count, sl.offset, sl.withTies
+	if !sl.withTies || l.err != nil {
+		return
+	}
+	if len(m.OrderBy) == 0 {
+		l.err = &SyntaxError{Message: "WITH TIES cannot be specified without ORDER BY clause", Raw: true, Pos: sl.tiesPos}
+		return
+	}
+	for _, lock := range m.Locking {
+		if lock.WaitPolicy == LockWaitSkipLocked {
+			l.err = &SyntaxError{Message: "SKIP LOCKED and WITH TIES options cannot be used together", Raw: true, Pos: sl.tiesPos}
+			return
+		}
+	}
+}
+
+// liftLimit moves the LIMIT and OFFSET of from to the query to that it is the
+// last member of.
+func liftLimit(to, from *SelectStmt) {
+	if to.Limit == nil && from.Limit != nil {
+		to.Limit, to.WithTies = from.Limit, from.WithTies
+		from.Limit, from.WithTies = nil, false
+	}
+	if to.Offset == nil && from.Offset != nil {
+		to.Offset, from.Offset = from.Offset, nil
+	}
 }
 
 // gateSyntaxError records a mid-parse hard error (the LIMIT #,# shape,
@@ -515,14 +550,7 @@ func foldSetOps(base *SelectStmt, pairs []setopPair) *SelectStmt {
 				left.OrderBy = right.OrderBy
 				right.OrderBy = nil
 			}
-			if left.Limit == nil && right.Limit != nil {
-				left.Limit = right.Limit
-				right.Limit = nil
-			}
-			if left.Offset == nil && right.Offset != nil {
-				left.Offset = right.Offset
-				right.Offset = nil
-			}
+			liftLimit(left, right)
 		}
 	}
 	return base
@@ -1808,8 +1836,7 @@ type parenTail struct {
 	op      *opSpec
 	right   *SelectStmt
 	orderBy []SortBy
-	limit   Expr
-	offset  Expr
+	limit   *selectLimit
 }
 
 // parenGroup reproduces legacy parseParenthesisedSelectStmt's wrapper
@@ -1818,7 +1845,7 @@ type parenTail struct {
 // node — never into the operand. A bare (unparenthesised) right branch of the
 // set operation gives up its trailing ORDER BY / LIMIT / OFFSET to the wrapper,
 // the same lift foldSetOps applies.
-func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
+func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 	inner.Parenthesized = true
 	grp := NewSelectStmt(pos)
 	grp.SetOpOperand = inner
@@ -1828,16 +1855,12 @@ func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
 			if grp.OrderBy == nil && r.OrderBy != nil {
 				grp.OrderBy, r.OrderBy = r.OrderBy, nil
 			}
-			if grp.Limit == nil && r.Limit != nil {
-				grp.Limit, r.Limit = r.Limit, nil
-			}
-			if grp.Offset == nil && r.Offset != nil {
-				grp.Offset, r.Offset = r.Offset, nil
-			}
+			liftLimit(grp, r)
 		}
 		return grp
 	}
-	grp.OrderBy, grp.Limit, grp.Offset = t.orderBy, t.limit, t.offset
+	grp.OrderBy = t.orderBy
+	t.limit.apply(l, grp)
 	return grp
 }
 

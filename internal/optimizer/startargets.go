@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -101,6 +102,73 @@ func starTargets(t parser.ResTarget, n int, ctx *resolveContext) ([]parser.ResTa
 			Expr: parser.NewColumnRef(star.Pos(), names(schema[i].Name, e)[0]), Rel: n, Item: i, value: e}}
 	}
 	return out, nil
+}
+
+// expandRowStars expands `t.*` and `(expr).*` in the row constructor e, or in the
+// ones that IN compares, as transformExpressionList does.
+func expandRowStars(e parser.Expr, ctx *resolveContext) (parser.Expr, error) {
+	if in, ok := e.(*parser.InExpr); ok {
+		c := *in
+		c.List = make([]parser.Expr, len(in.List))
+		var err error
+		changed := false
+		expand := func(e parser.Expr) parser.Expr {
+			r := e
+			if err == nil && e != nil {
+				if r, err = expandRowStars(e, ctx); r != e {
+					changed = true
+				}
+			}
+			return r
+		}
+		if _, isRow := rowConstructorElems(in.Operand); !isRow {
+			return e, nil
+		}
+		c.Operand = expand(in.Operand)
+		for i, item := range in.List {
+			if _, isRow := rowConstructorElems(item); isRow {
+				item = expand(item)
+			}
+			c.List[i] = item
+		}
+		if err != nil || !changed {
+			return e, err
+		}
+		return &c, nil
+	}
+	elems, ok := rowConstructorElems(e)
+	isStar := func(e parser.Expr) bool {
+		switch e.(type) {
+		case *parser.StarExpr, *parser.IndirectionStar:
+			return true
+		}
+		return false
+	}
+	if !ok || !slices.ContainsFunc(elems, isStar) {
+		return e, nil
+	}
+	var out []parser.Expr
+	for i, el := range elems {
+		if !isStar(el) {
+			out = append(out, el)
+			continue
+		}
+		items, err := starTargets(parser.ResTarget{Expr: el}, i, ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range items {
+			out = append(out, t.Expr)
+		}
+	}
+	if call, ok := e.(*parser.FuncCall); ok {
+		c := *call
+		c.Args = out
+		return &c, nil
+	}
+	c := *e.(*parser.RowExpr)
+	c.Elems = out
+	return &c, nil
 }
 
 func sameColumn(a, b Expr) bool {

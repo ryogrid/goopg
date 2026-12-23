@@ -524,12 +524,6 @@ func namesStarColumn(e parser.Expr, targets []parser.ResTarget, ctx *scope) bool
 // analyzeLockingClauses is transformLockingClause (analyze.c).
 func analyzeLockingClauses(s *parser.SelectStmt, ctx *scope) error {
 	for _, lc := range s.Locking {
-		// SKIP LOCKED and WITH TIES cannot be combined. M0097-0042.
-		if s.WithTies && lc.WaitPolicy == parser.LockWaitSkipLocked {
-			return &AnalyzeError{Pos: -1, Code: "0A000", Message: "SKIP LOCKED and WITH TIES options cannot be used together"}
-		}
-	}
-	for _, lc := range s.Locking {
 		clause := lockingClauseName(lc.Strength)
 		if err := CheckSelectLocking(s, lc.Strength, ctx.cat); err != nil {
 			return err
@@ -4813,13 +4807,30 @@ var TypeNameExists func(cat catalog.Catalog, schema, name string) bool
 // them; false if the type of e is not known here.
 func rowFields(e parser.Expr, ctx *scope, cat catalog.Catalog) ([]catalog.Column, bool) {
 	anonymous := func(elems []parser.Expr) ([]catalog.Column, bool) {
-		cols := make([]catalog.Column, len(elems))
-		for i, el := range elems {
+		var cols []catalog.Column
+		add := func(t catalog.Type) {
+			cols = append(cols, catalog.Column{Name: fmt.Sprintf("f%d", len(cols)+1), Type: t})
+		}
+		for _, el := range elems {
+			of := el
+			if is, ok := el.(*parser.IndirectionStar); ok {
+				of = is.Source
+			}
+			if _, star := of.(*parser.StarExpr); star || of != el {
+				fields, known := rowFields(of, ctx, cat)
+				if !known {
+					return nil, false
+				}
+				for _, f := range fields {
+					add(f.Type)
+				}
+				continue
+			}
 			t, err := analyzeExpr(el, ctx)
 			if err != nil {
 				return nil, false
 			}
-			cols[i] = catalog.Column{Name: fmt.Sprintf("f%d", i+1), Type: t}
+			add(t)
 		}
 		return cols, true
 	}

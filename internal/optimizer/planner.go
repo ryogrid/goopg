@@ -1090,21 +1090,9 @@ func wrapSetOpSortLimit(s *parser.SelectStmt, node Node, cat catalog.Catalog, ps
 	}
 
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
-		// WITH TIES without ORDER BY is an error (matches PostgreSQL).
-		if s.WithTies && len(s.OrderBy) == 0 {
-			return nil, &PlanError{Pos: s.Pos(), Code: "42P20",
-				Message: "WITH TIES cannot be specified without ORDER BY clause"}
-		}
-		// NULL literal as the row count in FETCH FIRST ... WITH TIES is an error. M0097-0042.
-		if s.WithTies {
-			if _, isNull := s.Limit.(*parser.NullConst); isNull {
-				return nil, &PlanError{Pos: s.Pos(), Code: "2201W",
-					Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
-			}
-		}
 		var lim, off Expr
 		if s.Limit != nil {
-			e, err := resolveLimit(s.Limit, ctx, "LIMIT")
+			e, err := resolveLimitCount(s, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -1582,6 +1570,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		savedOrderBy := s.OrderBy
 		savedLimit := s.Limit
 		savedOffset := s.Offset
+		savedTies := s.WithTies
 		// C-17 (P4-08): the WHOLE chain's `root->tuple_fraction`, taken from
 		// the clauses just saved — they are about to be nil'd for the branch
 		// recursion, and this is the only point at which the set-op
@@ -1593,6 +1582,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s.OrderBy = nil
 		s.Limit = nil
 		s.Offset = nil
+		s.WithTies = false
 		// The WITH list also belongs to the whole chain and was preplanned
 		// above. Left attached, the leftmost branch would preplan it again
 		// into a scope of its own, so every branch counted its references
@@ -1622,6 +1612,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s.OrderBy = savedOrderBy
 		s.Limit = savedLimit
 		s.Offset = savedOffset
+		s.WithTies = savedTies
 		s.With = savedWith
 		if err != nil {
 			return nil, err
@@ -1837,6 +1828,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		s.OrderBy = savedOrderBy
 		s.Limit = savedLimit
 		s.Offset = savedOffset
+		s.WithTies = savedTies
 		// A trailing ORDER BY / LIMIT / OFFSET binds to the whole set
 		// operation and references the combined output columns by name
 		// or 1-based position (PostgreSQL §7.6). copyselect uses
@@ -2805,21 +2797,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	var deferredLim, deferredOff Expr
 	deduplicates := (s.Distinct || len(s.DistinctOn) > 0) && !distinctDone
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
-		// WITH TIES without ORDER BY is an error (matches PostgreSQL).
-		if s.WithTies && written == 0 {
-			return nil, &PlanError{Pos: s.Pos(), Code: "42P20",
-				Message: "WITH TIES cannot be specified without ORDER BY clause"}
-		}
-		// NULL literal as row count in FETCH FIRST ... WITH TIES is an error. M0097-0042.
-		if s.WithTies {
-			if _, isNull := s.Limit.(*parser.NullConst); isNull {
-				return nil, &PlanError{Pos: s.Pos(), Code: "2201W",
-					Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
-			}
-		}
 		var lim, off Expr
 		if s.Limit != nil {
-			e, err := resolveLimit(s.Limit, ctx, "LIMIT")
+			e, err := resolveLimitCount(s, ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -6510,8 +6490,8 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 	sortCtx.parent = innerCtx.parent
 	// A-01(ii) cut 2: keep the statement scope (see innerCtx above).
 	sortCtx.rtScope = scope
+	keys := make([]SortKey, 0, len(s.OrderBy))
 	if len(s.OrderBy) > 0 {
-		keys := make([]SortKey, 0, len(s.OrderBy))
 		for _, sb := range s.OrderBy {
 			e, err := findOutputColumn(sb.Expr, "ORDER BY", schema)
 			if err != nil {
@@ -6534,7 +6514,7 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 	if s.Limit != nil || s.Offset != nil {
 		var lim, off Expr
 		if s.Limit != nil {
-			e, err := resolveLimit(s.Limit, sortCtx, "LIMIT")
+			e, err := resolveLimitCount(s, sortCtx)
 			if err != nil {
 				return nil, err
 			}
@@ -6548,10 +6528,24 @@ func planStandaloneValuesSelect(s *parser.SelectStmt, cat catalog.Catalog, ps Pl
 			off = e
 		}
 		if limitNeeded(lim, off) {
-			node = &Limit{pos: s.Pos(), Child: node, Limit: lim, Offset: off}
+			l := &Limit{pos: s.Pos(), Child: node, Limit: lim, Offset: off, WithTies: s.WithTies}
+			if s.WithTies {
+				for _, k := range keys {
+					l.TiesKeys = append(l.TiesKeys, k.Expr)
+				}
+			}
+			node = l
 		}
 	}
 	return node, nil
+}
+
+// resolveLimitCount resolves the LIMIT or FETCH count of s.
+func resolveLimitCount(s *parser.SelectStmt, ctx *resolveContext) (Expr, error) {
+	if _, null := s.Limit.(*parser.NullConst); null && s.WithTies {
+		return nil, &PlanError{Pos: -1, Code: "2201W", Message: "row count cannot be null in FETCH FIRST ... WITH TIES clause"}
+	}
+	return resolveLimit(s.Limit, ctx, "LIMIT")
 }
 
 // resolveLimit is transformLimitClause (parse_clause.c): the value is a bigint,
@@ -11161,6 +11155,10 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		return &ColumnRef{pos: gc.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	}
 	e = withoutUsingAlias(e, agg.input)
+	e, err := expandRowStars(e, agg.input)
+	if err != nil {
+		return nil, err
+	}
 	key := parserExprKey(e)
 	if idx, ok := agg.groupByExpr[key]; ok {
 		// M0097-0155: if SELECT expression is table-qualified (e.g. t1.f1) and the
@@ -11623,6 +11621,10 @@ func resolveExprForWindowInput(e parser.Expr, inputCtx *resolveContext, agg *agg
 func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 	if !parserExprHasWindowFunc(e) {
 		return resolveExprForWindowInput(e, win.input, win.agg)
+	}
+	e, err := expandRowStars(e, win.input)
+	if err != nil {
+		return nil, err
 	}
 	switch x := e.(type) {
 	case *parser.BinaryOp:
@@ -16814,43 +16816,35 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 
 	defer scope.setCtidStmt(s)()
 
-	// Plan the USING source.
-	var srcIdx int16 = 2
-	// A-01(ii) cut 2 (F5): the USING source shares the statement scope.
-	// EX3-03 cut 1: the USING source can hold a join tree — price it under ps.
-	sourceNode, sourceBinding, err := planScanRangeVar(s.Source, cat, srcIdx, nil, ps, scope)
-	if err != nil {
-		return nil, err
-	}
-
-	// Build a merged schema: target columns first, then source columns.
 	targetAlias := s.Target.Alias
 	if targetAlias == "" {
 		targetAlias = tbl.Name
 	}
 	n := len(tbl.Columns)
-	sourceSchema := sourceNode.Output()
-	if sourceSchema == nil && sourceBinding.table != nil {
-		sourceSchema = tableSchemaWithSource(sourceBinding.table, srcIdx)
-	}
-
 	targetBinding := rangeBinding{table: tbl, alias: targetAlias, offset: 0, sourceIdx: 1}
-	sourceBinding.offset = n
-
+	// The rows of the target and the source together: the target's columns first.
+	bindings, sources, sourceSchema, err := planJoinedItems([]parser.RangeVar{s.Source}, []rangeBinding{targetBinding}, n, cat, ps, scope)
+	if err != nil {
+		return nil, err
+	}
+	sourceNode := sources[0]
 	mergedSchema := make(Schema, 0, n+len(sourceSchema))
 	mergedSchema = append(mergedSchema, tableSchemaWithSource(tbl, 1)...)
 	mergedSchema = append(mergedSchema, sourceSchema...)
-	mergedCtx := newResolveContext([]rangeBinding{targetBinding, sourceBinding}, mergedSchema, ps)
+	mergedCtx := newResolveContext(bindings, mergedSchema, ps)
 	mergedCtx.cat = cat
 	// A-01(ii) cut 2: ON / WHEN sublinks allocate from the statement scope.
 	mergedCtx.rtScope = scope
 
 	// Source-only context for NOT MATCHED INSERT VALUES.
-	only := sourceBinding
-	only.offset = 0
+	var only []rangeBinding
+	for _, b := range bindings[1:] {
+		b.offset -= n
+		only = append(only, b)
+	}
 	hidden := targetBinding
 	hidden.qualifiedOnly, hidden.notReferenceable = true, true
-	sourceOnly := newResolveContext([]rangeBinding{only, hidden}, sourceSchema, ps)
+	sourceOnly := newResolveContext(append(only, hidden), sourceSchema, ps)
 	sourceOnly.cat = cat
 	// A-01(ii) cut 2: keep the statement scope (see mergedCtx above).
 	sourceOnly.rtScope = scope
@@ -16985,29 +16979,16 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 	}
 	m := &Merge{pos: s.Pos(), Target: tbl, Only: s.Target.Only, Source: sourceNode, On: onExpr, Clauses: clauses}
 
-	// RETURNING clause: resolve with target (offset 0), old (offset n), new (offset 2n).
-	// old/new are qualifiedOnly so they don't pollute unqualified column resolution
-	// but can be referenced as `old.col`, `new.col`, or as whole-row composites.
-	// merge_action() is enabled via allowMergeAction. M0100-0007.
 	if len(s.Returning) > 0 {
-		nn := len(tbl.Columns)
-		retSchema := make(Schema, 0, 3*nn)
-		retSchema = append(retSchema, tableSchemaWithSource(tbl, 1)...)
-		retSchema = append(retSchema, tableSchemaWithSource(tbl, 2)...)
-		retSchema = append(retSchema, tableSchemaWithSource(tbl, 3)...)
-		retCtx := newResolveContext([]rangeBinding{
-			{table: tbl, alias: targetAlias, offset: 0, sourceIdx: 1},
-			{table: tbl, alias: "old", offset: nn, sourceIdx: 2, qualifiedOnly: true, mergeRowKind: 1},
-			{table: tbl, alias: "new", offset: 2 * nn, sourceIdx: 3, qualifiedOnly: true, mergeRowKind: 2},
-		}, retSchema, ps)
+		// transformMergeStmt: the source stands before the target for `*`.
+		retCtx := newResolveContext(append(slices.Clone(bindings[1:]), targetBinding), mergedSchema, ps)
 		retCtx.cat = cat
+		retCtx.rtScope = scope
 		retCtx.allowMergeAction = true
-		exprs, schema, err := resolveTargets(s.Returning, retCtx)
+		m.Returning, m.ReturningSchema, m.OldNewAt, err = resolveReturningOf(s.Returning, retCtx, targetBinding)
 		if err != nil {
 			return nil, err
 		}
-		m.Returning = exprs
-		m.ReturningSchema = schema
 	}
 	return wrapDMLCTEPrefix(m, dmlPlans), nil
 }
@@ -17313,6 +17294,9 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	}
 	if _, ok := t.Expr.(*parser.ExistsExpr); ok {
 		return "exists", exprType(e)
+	}
+	if _, ok := t.Expr.(*parser.RowExpr); ok {
+		return "row", exprType(e)
 	}
 	// FigureColnameInternal's CASE and COLLATE arms read the parsed
 	// expression, not what it folds to: `case when true then vc end` is
@@ -20172,6 +20156,10 @@ func resolveExpr(e parser.Expr, ctx *resolveContext) (Expr, error) {
 }
 
 func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
+	e, err := expandRowStars(e, ctx)
+	if err != nil {
+		return nil, err
+	}
 	if rel, col, _, ok := catalog.UnreadableDefaultOf(e); ok {
 		return nil, &PlanError{Code: "0A000", Message: fmt.Sprintf("the default of column \"%s\" of table %s cannot be read", col, rel),
 			Hint: "Give a value for the column, or set the default again with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT."}

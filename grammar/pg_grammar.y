@@ -163,7 +163,6 @@
 %type <str>	sort_using_op constr_name func_name_keyword opt_part_opclass
 %type <node>	part_elem part_elem_list opt_subpartition_by ctas_source into_clause paren_tail partof_elem partof_elem_list partof_col_opts of_col_opt opt_identity_seq_opts identity_seq_opt_list identity_seq_opt
 %type <i64>	signed_iconst
-%type <expr>	opt_paren_limit opt_paren_offset
 %type <exprs>	opt_execute_params
 
 %type <strs>	constr_name_list pub_name_list
@@ -700,40 +699,27 @@ select_no_parens:
 			}
 	| select_with_parens paren_tail
 			{
-				$$ = parenGroup($<p>1, $1.(*SelectStmt), $2.(*parenTail))
+				$$ = parenGroup(yylex.(*lexerState), $<p>1, $1.(*SelectStmt), $2.(*parenTail))
 			}
 
 /* What may follow a parenthesised left operand: legacy's
    trailingClauseFollowsParens (select.go:982) admits exactly UNION /
-   INTERSECT / EXCEPT / ORDER / LIMIT / OFFSET, in that fixed order and with
-   plain a_expr limits — no FETCH, no FOR, no LIMIT ALL, no OFFSET-then-LIMIT.
-   Wider than that would ACCEPT statements the legacy parser rejects. */
+   INTERSECT / EXCEPT / ORDER and select_limit; no FOR. */
 paren_tail:
 		setop_op SelectStmt
 			{
 				rt, _ := $2.(*SelectStmt)
 				$$ = &parenTail{op: $1.(*opSpec), right: rt}
 			}
-	| ORDER BY sort_by_list opt_paren_limit opt_paren_offset
+	| ORDER BY sort_by_list opt_select_limit
 			{
-				$$ = &parenTail{orderBy: $3, limit: $4, offset: $5}
+				sl, _ := $4.(*selectLimit)
+				$$ = &parenTail{orderBy: $3, limit: sl}
 			}
-	| LIMIT a_expr opt_paren_offset
+	| select_limit
 			{
-				$$ = &parenTail{limit: $2, offset: $3}
+				$$ = &parenTail{limit: $1.(*selectLimit)}
 			}
-	| OFFSET a_expr
-			{
-				$$ = &parenTail{offset: $2}
-			}
-
-opt_paren_limit:
-		/* empty */     { $$ = (Expr)(nil) }
-	| LIMIT a_expr      { $$ = $2 }
-
-opt_paren_offset:
-		/* empty */     { $$ = (Expr)(nil) }
-	| OFFSET a_expr     { $$ = $2 }
 
 select_bare:
 		/* TERMINAL-ESCAPE RULE: this alternative must exist so the
@@ -786,12 +772,8 @@ base_select:
 			{
 				m := $1.(*SelectStmt)
 				m.OrderBy = $2
-				if sl, ok := $3.(*selectLimit); ok && sl != nil {
-					m.Limit = sl.count
-					m.Offset = sl.offset
-					m.WithTies = sl.withTies
-				}
 				m.Locking, _ = $4.([]*LockingClause)
+				$3.(*selectLimit).apply(yylex.(*lexerState), m)
 				$$ = m
 			}
 	| simple_select opt_sort_clause for_locking_clause opt_select_limit
@@ -799,10 +781,8 @@ base_select:
 				m := $1.(*SelectStmt)
 				m.OrderBy = $2
 				m.Locking, _ = $3.([]*LockingClause)
-				if sl, ok := $4.(*selectLimit); ok && sl != nil {
-					m.Limit = sl.count
-					m.Offset = sl.offset
-					m.WithTies = sl.withTies
+				if sl, ok := $4.(*selectLimit); ok {
+					sl.apply(yylex.(*lexerState), m)
 				}
 				$$ = m
 			}
@@ -1428,7 +1408,7 @@ limit_clause:
 			{
 				/* Countless form: the row count defaults to one
 				   (gram.y makeIntConst(1, -1)). */
-				$$ = &selectLimit{count: NewIntegerConst($<p>3, 1), withTies: true, set: true}
+				$$ = &selectLimit{count: NewIntegerConst($<p>3, 1), withTies: true, tiesPos: $<p>4, set: true}
 			}
 	| FETCH first_or_next row_or_rows ONLY
 			{
@@ -1437,7 +1417,7 @@ limit_clause:
 			}
 	| FETCH first_or_next select_fetch_first_value row_or_rows WITH TIES
 			{
-				$$ = &selectLimit{count: $3, withTies: true, set: true}
+				$$ = &selectLimit{count: $3, withTies: true, tiesPos: $<p>5, set: true}
 			}
 
 offset_clause:
@@ -1463,6 +1443,10 @@ select_limit_value:
 		a_expr
 			{
 				$$ = $1
+			}
+	| ALL
+			{
+				$$ = NewNullConst($<p>1) /* no limit */
 			}
 
 select_offset_value:
