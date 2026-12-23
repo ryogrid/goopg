@@ -21,18 +21,7 @@ func evalAssignedConst(cat catalog.Catalog, x *optimizer.CastExpr) (err error) {
 			err = &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Pos: ee.Pos}
 		}
 	}()
-	ctx := &Context{CmdID: storage.InvalidCommandId, Catalog: cat, PlanCatalog: cat}
-	for c := cat; c != nil; {
-		if sp, ok := c.(*catalog.SearchPathCatalog); ok {
-			ctx.CurrentDatabaseOid, ctx.GetSetting = catalog.NamespaceDBOid(sp.DBOid), sp.Settings
-			break
-		}
-		u, ok := c.(interface{ Unwrap() catalog.Catalog })
-		if !ok {
-			break
-		}
-		c = u.Unwrap()
-	}
+	ctx := planningContext(cat)
 	im, _ := sessionTypeScope(cat)
 	v, err := evalExprSlot(x.Operand, nil, ctx)
 	if err != nil {
@@ -51,7 +40,43 @@ func evalAssignedConst(cat catalog.Catalog, x *optimizer.CastExpr) (err error) {
 		}
 	}
 	_, err = evalAssignment(ctx, &base, v)
+	if lit, ok := x.Operand.(*optimizer.StringConst); ok {
+		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 && (ee.Code == "23514" || ee.Code == "23502") {
+			ee.Pos = lit.Pos() // a constraint of an element, found by the input function
+		}
+	}
 	return err
+}
+
+// planningContext is a Context with the catalogs and the settings that a statement is
+// planned with, and nothing else.
+func planningContext(cat catalog.Catalog) *Context {
+	ctx := &Context{CmdID: storage.InvalidCommandId, Catalog: cat, PlanCatalog: cat}
+	for c := cat; c != nil; {
+		if sp, ok := c.(*catalog.SearchPathCatalog); ok {
+			ctx.CurrentDatabaseOid, ctx.GetSetting = catalog.NamespaceDBOid(sp.DBOid), sp.Settings
+		}
+		if im, ok := c.(*catalog.InMemory); ok {
+			ctx.Catalog = im // the functions ask for this type
+			break
+		}
+		u, ok := c.(interface{ Unwrap() catalog.Catalog })
+		if !ok {
+			break
+		}
+		c = u.Unwrap()
+	}
+	session := ctx.GetSetting
+	ctx.GetSetting = func(name string) (string, bool) {
+		if v := optimizer.LiteralSetting(cat, strings.ToLower(name)); v != "" {
+			return v, true
+		}
+		if session == nil {
+			return "", false
+		}
+		return session(name)
+	}
+	return ctx
 }
 
 // evalAssignment converts v to the type and the length of the column x.Assigned.

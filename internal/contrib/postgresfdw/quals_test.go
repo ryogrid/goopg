@@ -15,14 +15,6 @@ import (
 // locally. The result is the same, so an entry here is lost speed, not a bug.
 var declined = map[string]string{
 	"trim(t) = 'foo'":       "goopg's grammar",
-	"ia = ARRAY[1, 2]":      "goopg rejects the comparison",
-	"ia = ARRAY[c1, 2]":     "goopg rejects the comparison",
-	"c1 = '0x1F'":           "non-decimal integer literals",
-	"ia = '{{1,2},{3,4}}'":  "multidimensional array literals",
-	"iv = interval '1' day": "interval literals with fields",
-	"m = '12.34'":           "money literals",
-	"r && int4range(1, 5)":  "constant call not in foldable.tsv",
-	"pi() > f8":             "constant call not in foldable.tsv",
 	"f_ext(1) = c1":         "constant call of a user function",
 	"f_over_ext('a') = c1":  "constant call of a user function",
 }

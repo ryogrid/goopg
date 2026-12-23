@@ -2,13 +2,16 @@ package executor
 
 import (
 	"strconv"
+	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
 )
 
 func init() {
 	optimizer.EvalConstFunc = foldConstFuncCall
+	optimizer.EvalConst = evalConst
 }
 
 // foldConstFuncCall is the planner's function folding (optimizer.EvalConstFunc,
@@ -51,4 +54,66 @@ func foldConstFuncCall(fc *optimizer.FuncCall, resultType string) (text string, 
 		}
 	}
 	return "", false
+}
+
+// evalConst is optimizer.EvalConst. A value becomes a literal only if that literal
+// reads back as the same value, under other settings too.
+func evalConst(cat catalog.Catalog, e optimizer.Expr, typ catalog.Type, user bool) (out optimizer.Expr, err error) {
+	defer func() {
+		if recover() != nil {
+			out, err = nil, nil
+		}
+	}()
+	ctx := planningContext(cat)
+	if user {
+		sess, ok := optimizer.FdwSessionOf(cat).(*Context)
+		if !ok {
+			return nil, nil
+		}
+		cp := *sess
+		ctx = &cp
+	}
+	v, err := evalExprSlot(e, nil, ctx)
+	if err != nil {
+		ee, ok := err.(*ExecError)
+		if user || !ok || !strings.HasPrefix(ee.Code, "22") {
+			return nil, nil // it fails when it is reached
+		}
+		pos := ee.Pos
+		if c, ok := e.(*optimizer.CastExpr); ok {
+			if lit, ok := c.Operand.(*optimizer.StringConst); ok && lit.IsUntyped() {
+				pos = lit.Pos()
+			}
+		}
+		return nil, &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Pos: pos}
+	}
+	if v.IsNull() {
+		return optimizer.NewTypedConst(e.Pos(), typ.Name, "", true), nil
+	}
+	iso := *ctx
+	iso.GetSetting = func(name string) (string, bool) {
+		switch name {
+		case "datestyle":
+			return "ISO, MDY", true
+		case "timezone":
+			return timeZoneFromCtx(ctx), true
+		}
+		return "", false
+	}
+	out = optimizer.NewTypedConst(e.Pos(), typ.Name, OutputText(&iso, typ, v), false)
+	for _, c := range []*Context{ctx, {CmdID: storage.InvalidCommandId, Catalog: ctx.Catalog, PlanCatalog: cat, CurrentDatabaseOid: ctx.CurrentDatabaseOid}} {
+		again, err := evalExprSlot(out, nil, c)
+		if err != nil {
+			return nil, nil
+		}
+		if typ.Name == "float8" || typ.Name == "float4" || typ.Name == "numeric" {
+			// These have more than one kind of Datum; the text is exact.
+			if OutputText(c, typ, again) != OutputText(ctx, typ, v) {
+				return nil, nil
+			}
+		} else if !foldedValuesIdentical(v, again) {
+			return nil, nil
+		}
+	}
+	return out, nil
 }

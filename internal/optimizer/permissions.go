@@ -39,12 +39,20 @@ type RelPermission struct {
 }
 
 // planPermissions is embedded in the nodes that can be the top of a plan.
-type planPermissions struct{ perms *[]RelPermission }
+type planPermissions struct {
+	perms *[]RelPermission
+	// private says that the plan has values that hold for its session only.
+	private bool
+}
 
+func (p *planPermissions) setPrivate()                          { p.private = true }
+func (p *planPermissions) isPrivate() bool                      { return p.private }
 func (p *planPermissions) relPermissions() *[]RelPermission     { return p.perms }
 func (p *planPermissions) setRelPermissions(l *[]RelPermission) { p.perms = l }
 
 type permissionHolder interface {
+	setPrivate()
+	isPrivate() bool
 	relPermissions() *[]RelPermission
 	setRelPermissions(*[]RelPermission)
 }
@@ -71,6 +79,12 @@ func findPermissions(n Node) *[]RelPermission {
 		}
 	}
 	return nil
+}
+
+// PlanIsPrivate reports whether no other session may use the plan n.
+func PlanIsPrivate(n Node) bool {
+	h, ok := n.(permissionHolder)
+	return ok && h.isPrivate()
 }
 
 // stampPermissions hangs perms on the top of a finished plan. A top that cannot

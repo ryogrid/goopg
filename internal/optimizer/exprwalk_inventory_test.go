@@ -266,7 +266,10 @@ var exprSwitchInventory = map[string]walkerRole{
 	// exprwalk_exhaustive_test.go.
 	"exprwalk.go:exprSelfKey":                                   exprwalkPrimitive,
 	"exprwalk.go:shallowCloneExpr":                              exprwalkPrimitive,
-	"foldconst.go:FoldConstants":                                walkerPending, // 15 of 32 arms
+	"foldconst.go:(folder).fold":                                walkerPending, // 15 of 32 arms
+	"simplify.go:(folder).procOf":                               nonRecursiveClassifier,
+	"simplify.go:foldOperands":                                  nonRecursiveClassifier,
+	"simplify.go:isConstForm":                                   nonRecursiveClassifier, // looks through one cast
 	"foldconst.go:toLiteralValue":                               nonRecursiveClassifier,
 	"inner_join_qual_pushdown.go:innerJoinPushTarget":           nonRecursiveClassifier,
 	// M0125-0046 pinned `inner_join_qual_pushdown.go:mhjResidualConjunctTable`

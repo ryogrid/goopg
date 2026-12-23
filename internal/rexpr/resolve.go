@@ -181,7 +181,8 @@ func (r *resolver) constOf(typ uint32, text string) *Const {
 	if t == nil || t.TypType == 'd' {
 		parsefunc.Fail("constant type")
 	}
-	return &Const{Base: Base{TypeOID: typ, TypeMod: -1, Collation: t.Collation}, Value: r.input(typ, -1, text)}
+	value, object := r.value(typ, -1, text)
+	return &Const{Base: Base{TypeOID: typ, TypeMod: -1, Collation: t.Collation}, Value: value, Object: object}
 }
 
 // expr is transformExprRecurse.
@@ -440,8 +441,16 @@ func (r *resolver) outerCollation(e optimizer.Expr, typeDefault uint32) uint32 {
 }
 
 func (r *resolver) interval(x *optimizer.IntervalLit) Node {
-	if x.Qualified || x.HasPrec {
-		parsefunc.Fail("interval literal with fields or precision")
+	if x.HasPrec {
+		parsefunc.Fail("interval literal with a precision")
+	}
+	if x.Qualified {
+		typmod, ok := parsefunc.IntervalFieldsTypmod(x.Unit)
+		if !ok {
+			parsefunc.Fail("interval literal with fields")
+		}
+		text := r.eval("interval "+literalSQL(x.Value)+" "+x.Unit, parsefunc.IntervalOID)
+		return &Const{Base: Base{TypeOID: parsefunc.IntervalOID, TypeMod: typmod}, Value: r.checked(parsefunc.IntervalOID, text)}
 	}
 	text := ""
 	if x.PreComputed {

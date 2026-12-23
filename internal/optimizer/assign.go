@@ -47,6 +47,9 @@ func (a *assigner) assignFrom(ord int, e Expr, from uint32, sure bool) (Expr, er
 	if a.gaveUp && !slices.Contains(a.uncertain, ord) {
 		a.uncertain = append(a.uncertain, ord)
 	}
+	if err == nil {
+		out, err = foldValue(out, a.cat)
+	}
 	return out, err
 }
 

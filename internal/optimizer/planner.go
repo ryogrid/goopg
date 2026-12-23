@@ -101,7 +101,12 @@ func ResolveIndexPredicate(cat catalog.Catalog, predicate parser.Expr, tbl *cata
 	if cat != nil {
 		ctx.cat = withPlanState(cat)
 	}
-	return resolveExpr(predicate, ctx)
+	e, err := resolveExpr(predicate, ctx)
+	if err != nil {
+		return nil, err
+	}
+	// As in RelationGetIndexPredicate: the clauses of a query are simplified too.
+	return foldValue(e, ctx.cat)
 }
 
 // ResolveExprOver resolves an expression of a DDL statement over the given
@@ -201,6 +206,11 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 	if outermost {
 		if err := stampPermissions(node, perms); err != nil {
 			return nil, 0, err
+		}
+	}
+	if st.unshared {
+		if h, ok := node.(permissionHolder); ok {
+			h.setPrivate()
 		}
 	}
 	return node, size, nil
@@ -2113,7 +2123,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			}
 			// R44/K83 step A: see the sibling call in the single-relation
 			// arm above.
-			if pred, err = foldQualConstants(pred); err != nil {
+			if pred, err = foldQualConstants(pred, cat); err != nil {
 				return nil, err
 			}
 			// M0145-0005: the NOT NULL-driven reduction PG applies to
@@ -3120,7 +3130,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// Collapse all-constant sub-expressions in the final plan tree.
 	// A non-nil return means a constant evaluation error (e.g. division by zero)
 	// occurred in a potentially-reachable sub-expression. M0097-0047.
-	if foldErr := foldPlanConstants(out); foldErr != nil {
+	if foldErr := foldPlanConstants(out, cat); foldErr != nil {
 		// For 22xxx runtime errors (division by zero, etc.) return the partially-
 		// folded plan together with the error so callers that only need the schema
 		// (e.g. CREATE MATERIALIZED VIEW WITH NO DATA) can use out.Output().
@@ -4644,7 +4654,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 				if err != nil {
 					return nil, nil, false, nil
 				}
-				if q, err = foldQualConstants(q); err != nil {
+				if q, err = foldQualConstants(q, cat); err != nil {
 					return nil, nil, false, nil
 				}
 				rctx.pulledQuals = append(rctx.pulledQuals, q)
@@ -9127,7 +9137,7 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx, paren
 		// expression contexts) keeps its SubPlan in PG too, so ON is where a
 		// real gap could hide.
 		noteOnQualSublinks(join.Type, onPred)
-		return foldQualConstants(onPred)
+		return foldQualConstants(onPred, cat)
 	}
 	if join.Natural || len(join.Using) > 0 {
 		return buildUsingPredicate(join.Pos(), join.Using, leftCtx, rightCtx)
@@ -16516,6 +16526,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
+				return nil, err
+			}
 		}
 		set := make([]Expr, len(tbl.Columns))
 		values := newAssigner(cat, resolveScope)
@@ -16585,6 +16598,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 				return nil, err
 			}
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+				return nil, err
+			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
@@ -16717,6 +16733,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
+				return nil, err
+			}
 		}
 		// The target scan has NO filter; the executor does the nested-loop
 		// cross-product and applies UsingPred against the combined row.
@@ -16778,6 +16797,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 				return nil, err
 			}
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+				return nil, err
+			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}

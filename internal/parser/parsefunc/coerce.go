@@ -520,3 +520,15 @@ func (c *Catalog) enforceGenericTypeConsistency(actual, declared []uint32, retty
 	}
 	return concrete(rettype), err
 }
+
+// immutableIO lists the types whose input and output functions are both
+// immutable and that input accepts.
+var immutableIO = map[uint32]bool{
+	BoolOID: true, ByteaOID: true, CharOID: true, NameOID: true, Int8OID: true, Int2OID: true, Int4OID: true, TextOID: true,
+	OIDOID: true, JSONOID: true, Float4OID: true, Float8OID: true, BpcharOID: true, VarcharOID: true, BitOID: true,
+	VarbitOID: true, NumericOID: true, 829: true, 2950: true, JSONBOID: true,
+}
+
+// ImmutableIO reports whether a cast through the text of this type may be computed
+// while planning.
+func ImmutableIO(oid uint32) bool { return immutableIO[oid] }

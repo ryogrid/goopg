@@ -283,6 +283,12 @@ value. PostgreSQL does the second for five executions, then switches to a generi
 - The FDW receives simplified expressions. `boundParams` in `postgresfdw/plan.go` and folding in `rexpr` are deleted after comparison.
 - A qual that is constant FALSE or NULL becomes a `Result` with `One-Time Filter: false`, which exists for literals.
 
+**State after P15-6a.** `optimizer/simplify.go` and `foldconst.go` fold as above, without parameters; the value comes from the hook `EvalConst` and is accepted only if its literal reads back as the same value under other settings.
+A literal that its input function rejects is an error of the statement (class 22, with position), also under `WHERE false`. Not folded in the core: money, reg*, records, polymorphic results, domains, and the length coercion
+of a cast (`'abc'::varchar(2)` is computed for each row and EXPLAIN shows `'abc'`). An immutable user function is run while planning only in a session with foreign servers, and such a plan stays out of the shared cache
+(`PlanIsPrivate`); without foreign servers it is called at execution, so a NOTICE of it appears once per row and not once per plan. A plan made only for its row type (Parse, CREATE VIEW) reads its literals and folds nothing.
+`rexpr` still folds for postgres_fdw; its reg* constants have their OID in `Const.Object`, which decides whether they are sent.
+
 **Custom or generic** (document 15 §6). PostgreSQL makes a new plan source at each Parse, so an unnamed statement always gets a custom plan; a named one after `choose_custom_plan` (plancache.c:1158). goopg serves both from the shared cache by text.
 Server CPU per transaction in goopg, one client:
 
@@ -304,8 +310,8 @@ So planning anew costs up to 20 % for a key lookup and about 330 µs for a small
 The class is found once per text and kept with the parameter types. Gate: `pgbench -M simple`, `extended` and `prepared` within 2 % (document 15 §6), and the join above, whose loss in `extended` is expected and reported, not hidden.
 
 **What a shared plan may hold.** Today a literal is converted when the statement runs. With §5 and folding its *value* is in the plan, and the key must contain everything that conversion reads:
-- DateStyle, TimeZone and the abbreviations are in the key already (`dispatch.go:1852`). IntervalStyle came with P15-5, as `interval '-1 2:03:04'` is −93784 s under `sql_standard` and −79016 otherwise. `lc_monetary` for money is due with folding (P15-6a),
-  `default_text_search_config` with P15-15. `PreparedLiteralSettings` keeps the settings and the time of PREPARE.
+- DateStyle, TimeZone and the abbreviations are in the key already (`dispatch.go:1852`). IntervalStyle came with P15-5, as `interval '-1 2:03:04'` is −93784 s under `sql_standard` and −79016 otherwise. money is not folded, as it depends on `lc_monetary`;
+  `default_text_search_config` is due with P15-15. `PreparedLiteralSettings` keeps the settings and the time of PREPARE.
 - `'now'`, `'today'`, `'tomorrow'`, `'yesterday'` in date and time types stay unconverted in a shared plan and are read at execution, so every statement gets its own time. PREPARE and CREATE VIEW freeze them, as in PostgreSQL: there
   the planner has a clock (`PlannerSettings.LiteralClock`) and writes the time into the literal.
 - Stable functions are folded only for estimates, never into the plan.

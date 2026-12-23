@@ -88,6 +88,9 @@ type planState struct {
 	passGroup []*parser.LockingClause
 
 	prune pruneState
+
+	// unshared says that the plan has the result of a function of a user.
+	unshared bool
 }
 
 // inheritedLock is the strongest lock that the query levels further out ask for
