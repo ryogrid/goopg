@@ -41,7 +41,7 @@ func (s *Server) storeTemplateObjects(src, dst uint32, dstName string, t *catalo
 	if err := executor.CheckTemplateTypes(im, t, src); err != nil {
 		return templateNotCopied(err)
 	}
-	err := im.AddRelationMembers(t, dst, func(old catalog.ObjectAddress) uint32 {
+	newOID := func(old catalog.ObjectAddress) uint32 {
 		// Views and sequences get a new OID, and so do their row types.
 		var rel *catalog.Table
 		var isArray, ok bool
@@ -63,10 +63,11 @@ func (s *Server) storeTemplateObjects(src, dst uint32, dstName string, t *catalo
 			return n.RowTypeOID - 1
 		}
 		return n.RowTypeOID
-	})
-	if err != nil {
+	}
+	if err := im.AddRelationMembers(t, dst, newOID); err != nil {
 		return templateNotCopied(err)
 	}
+	im.CopyComments(t, dst, newOID)
 	return s.runCopiedCatalogHeapTxn(dst, func(ctx *executor.Context) error {
 		ctx.CurrentDatabase = dstName
 		return executor.StoreTemplateObjects(ctx, t)

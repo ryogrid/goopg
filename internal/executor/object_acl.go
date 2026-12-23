@@ -232,6 +232,9 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 			if !im.SchemaExists(n.Name, dbOid) {
 				return nil, &ExecError{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", n.Name)}
 			}
+			if err := checkSchemaUsage(ctx, n.Name, 0); err != nil {
+				return nil, err
+			}
 			out = append(out, o.aclTargetsInSchema(im, oc.ObjClass, n.Name, dbOid)...)
 		}
 		return out, nil

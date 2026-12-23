@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1794,7 +1795,7 @@ func sessionPlannerFingerprint(sess *misc.SessionRegistry) string {
 		sessionScanToggleOff(sess, "enable_indexscan"),
 		sessionScanToggleOff(sess, "enable_bitmapscan"),
 		sessionScanToggleOff(sess, "enable_indexonlyscan")) +
-		"\x1f" + strings.Join(searchPathSchemas(sess), ",")
+		"\x1f" + strings.Join(usableSchemas(sess), ",")
 }
 
 // plannerCacheFingerprint formats every planner input the cache key must
@@ -1962,6 +1963,7 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 		return searchPathSchemas(sess)
 	})
 	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
+	wrapped.Usage = schemaUsage(sess)
 	wrapped.DBOid = dbOid
 	// Carry the session's temp-relation ownership token so the planner drops
 	// other-session temp inheritance children during expansion. Must match
@@ -2056,6 +2058,9 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 	wrapped.DBOid = ctx.CurrentDatabaseOid
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	wrapped.FdwSession = ctx
+	if role := ctx.NonSuperuserRole; role != "" {
+		wrapped.Usage = func(schema string) bool { return executor.SchemaUsable(ctx.Catalog, role, ctx.CurrentDatabaseOid, schema) }
+	}
 	// A resolved temporary relation marks the transaction block's session
 	// (withTempAccessHook's executor-context twin). AI-20261209-094030-008.
 	wrapped.OnTempAccess = func() { executor.MarkSessionAccessedTempNamespace(ctx) }
@@ -2119,6 +2124,23 @@ func searchPathSchemas(sess *misc.SessionRegistry) []string {
 		return []string{"public"}
 	}
 	return parseSearchPathSchemas(eff)
+}
+
+// usableSchemas is searchPathSchemas without those that the user may not use.
+func usableSchemas(sess *misc.SessionRegistry) []string {
+	path := searchPathSchemas(sess)
+	usage := schemaUsage(sess)
+	if usage == nil {
+		return path
+	}
+	return slices.DeleteFunc(path, func(s string) bool { return !usage(s) })
+}
+
+func schemaUsage(sess *misc.SessionRegistry) func(string) bool {
+	if sess == nil || sess.SchemaUsage == nil {
+		return nil
+	}
+	return sess.SchemaUsage()
 }
 
 func compatNoopCommandTag(sql string) (string, bool) {

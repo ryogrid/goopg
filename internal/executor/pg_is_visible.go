@@ -247,17 +247,22 @@ func routineInputArgsMatch(r *catalog.Routine, want []uint32, ctx *Context) bool
 // spelling must name the type's own schema; a bare one needs that schema
 // on the session's search_path. M0149-0001h1a32.
 func userTypeOnPath(ctx *Context, oid uint32, schema string) bool {
-	typSchema := "public"
-	userTypeNameForOID(ctx.Catalog, oid, func(s string) bool {
-		if s != "" {
-			typSchema = s
-		}
-		return false
-	})
+	typSchema := userTypeSchema(ctx.Catalog, oid)
 	if schema != "" {
 		return schema == typSchema
 	}
 	return RegObjectSchemaVisible(ctx, typSchema)
+}
+
+func userTypeSchema(cat catalog.Catalog, oid uint32) string {
+	schema := "public"
+	userTypeNameForOID(cat, oid, func(s string) bool {
+		if s != "" {
+			schema = s
+		}
+		return false
+	})
+	return schema
 }
 
 // builtinProcByArgs is LookupFuncWithArgs over pg_catalog: the built-in

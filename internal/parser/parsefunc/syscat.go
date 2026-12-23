@@ -9,6 +9,7 @@
 package parsefunc
 
 import (
+	"cmp"
 	_ "embed"
 	"slices"
 	"strconv"
@@ -213,6 +214,7 @@ type Catalog struct {
 	// castsUnknown: a CREATE CAST names a type that cannot be identified, so
 	// no coercion decision is certain.
 	castsUnknown bool
+	session      *catalog.SearchPathCatalog // nil without a session
 }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.
@@ -225,11 +227,9 @@ func NewCatalog(cat catalog.Catalog) *Catalog {
 			c.loadUserCasts()
 			return c
 		case *catalog.SearchPathCatalog:
-			c.db = catalog.NamespaceDBOid(x.DBOid)
-			if x.OperatorSchemas != nil {
-				c.path = x.OperatorSchemas()
-			} else if x.GetSchemas != nil {
-				c.path = x.GetSchemas()
+			c.db, c.session = catalog.NamespaceDBOid(x.DBOid), x
+			if x.OperatorSchemas != nil || x.GetSchemas != nil {
+				c.path = x.OperatorPath()
 			}
 		}
 		u, ok := cur.(interface{ Unwrap() catalog.Catalog })
@@ -851,7 +851,7 @@ func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 	var out []*catalog.Routine
 	add := func(schema string) {
 		for _, r := range rs.LookupByName(parser.ObjectName{Schema: schema, Name: name}) {
-			if r.Name == name {
+			if r.Name == name && (schema != "" || c.session == nil || !c.session.Hides(cmp.Or(r.Schema, "public"), name)) {
 				out = append(out, r)
 			}
 		}

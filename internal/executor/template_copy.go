@@ -123,7 +123,6 @@ var notCopied = []struct {
 	{3381, "statistics object", false},
 	{6104, "publication", true},
 	{3466, "event trigger", true},
-	{826, "default privileges", false},
 	{2995, "large object", false},
 }
 

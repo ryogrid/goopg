@@ -44,6 +44,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -96,7 +97,7 @@ func nestJoinOK(jt parser.JoinType) bool {
 // placement test).
 //
 // Order is preserved from the input list, so the key set is deterministic.
-func splitJoinClauses(outer, inner RelSet, clauses []*restrictInfo) (keys, residual []*restrictInfo) {
+func splitJoinClauses(outer, inner RelSet, clauses []*restrictInfo, hash bool) (keys, residual []*restrictInfo) {
 	for _, ri := range clauses {
 		if ri == nil {
 			continue
@@ -104,13 +105,30 @@ func splitJoinClauses(outer, inner RelSet, clauses []*restrictInfo) (keys, resid
 		// M0146-0224: a pushed-down restriction is never a hash or merge
 		// clause (hash_inner_and_outer / select_mergejoin_clauses skip
 		// RINFO_IS_PUSHED_DOWN at an outer join).
-		if !ri.pushedDown && isKeyableFor(ri, outer, inner) {
+		if !ri.pushedDown && isKeyableFor(ri, outer, inner) && !unusableKey(ri.clause, hash) {
 			keys = append(keys, ri)
 			continue
 		}
 		residual = append(residual, ri)
 	}
 	return keys, residual
+}
+
+// unusableKey says that the operator of an equality is not hashjoinable (hash) or
+// not mergejoinable.
+func unusableKey(e Expr, hash bool) bool {
+	eq, ok := e.(*BinaryOp)
+	return ok && (hash && eq.NoHash || !hash && eq.NoMerge)
+}
+
+// fullJoinByLoop says that a FULL JOIN runs as a nested loop: a condition is an
+// operator that PostgreSQL would merge or hash by the support functions of its
+// operator family, which goopg cannot.
+func fullJoinByLoop(jt parser.JoinType, clauses []*restrictInfo) bool {
+	return jt == parser.JoinFull && slices.ContainsFunc(clauses, func(ri *restrictInfo) bool {
+		x, ok := ri.clause.(*FuncCall)
+		return ok && !ri.pushedDown && joinableCall(x)
+	})
 }
 
 // mergeableKeys splits the hash-capable keys into the mergeclauses and the
@@ -520,7 +538,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 		return nil
 	}
 	if !pathParamByRel(i, outer) {
-		keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses)
+		keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses, false)
 		// PG's order inside `add_paths_to_joinrel`: `sort_inner_and_outer`
 		// (:180) before `hash_inner_and_outer` (:212). It is followed here
 		// because `addPath` keeps the INCUMBENT on an exact cost tie, so the
@@ -585,7 +603,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 		// residual: it evaluates every clause, on every pair. Passing
 		// `clauses` whole rather than `append(keys, residual...)` also keeps
 		// the input order.
-		if nestJoinOK(jt) {
+		if nestJoinOK(jt) || fullJoinByLoop(jt, clauses) {
 			addNestLoopPath(joinrel, outer, inner, cp, jt, clauses, uniq, sjinfo, semi)
 		}
 	}
@@ -614,7 +632,7 @@ func addPathsForJointype(s *searchCtx, joinrel, outer, inner *RelOptInfo, clause
 	// decides such ties: TPC-DS Q8's nested loop (28512.75) and hash join
 	// (28305.93) are 0.7% apart and PG keeps the nested loop, filed first.
 	if !pathParamByRel(i, outer) {
-		keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses)
+		keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses, true)
 		if len(keys) > 0 {
 			final := s.hashJoinFinalCostInputFor(joinrel, outer, inner, jt, keys, clauses)
 			if uniqInnerUnique && semi.apply {
@@ -699,7 +717,7 @@ func addRightSemiAntiHashPath(s *searchCtx, joinrel, outer, inner *RelOptInfo, c
 	if o == nil || i == nil || pathParamByRel(o, inner) || pathParamByRel(i, outer) {
 		return
 	}
-	keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses)
+	keys, residual := splitJoinClauses(outer.Relids, inner.Relids, clauses, true)
 	if len(keys) == 0 {
 		return
 	}

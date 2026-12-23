@@ -1435,7 +1435,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 		if len(stmts) == 0 {
 			return unevaluable("parse", fmt.Errorf("no statement produced"))
 		}
-		plan, err := optimizer.Plan(stmts[0], ctxPlanCatalog(ctx))
+		plan, err := optimizer.Plan(stmts[0], storedPlanCatalog(ctx))
 		if err != nil {
 			return unevaluable("plan", err)
 		}

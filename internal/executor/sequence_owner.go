@@ -343,6 +343,9 @@ func serialSequence(ctx *Context, table, column string) (Datum, error) {
 		return NullDatum, &ExecError{Code: "42602", Message: "invalid name syntax"}
 	}
 	name := parser.ObjectName{Schema: schema, Name: bare}
+	if err := checkSchemaUsage(ctx, schema, 0); err != nil {
+		return NullDatum, err
+	}
 	tbl, ok := lookupTableOnSearchPath(ctx, name, ctxSeqDBOid(ctx))
 	if !ok {
 		return NullDatum, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", name.String())}

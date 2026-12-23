@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -88,7 +89,7 @@ func (o *ddlOp) planCatalog() catalog.Catalog {
 // ctxPlanCatalog returns the search-path-aware catalog from a Context.
 // Used throughout the executor for all planner.Plan calls. M0097-0022.
 func ctxPlanCatalog(ctx *Context) catalog.Catalog {
-	return optimizer.WithFdwSession(ctxPlanCatalogBase(ctx), ctx)
+	return optimizer.WithFdwSession(withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)), ctx)
 }
 
 func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
@@ -916,6 +917,10 @@ func (o *ddlOp) execAlterCollation(s *parser.AlterCollationStmt) error {
 		newSchema := s.NewSchema
 		if newSchema == "" {
 			newSchema = "public"
+		}
+		if newSchema != schema && im.FindCollation(s.Name.Name, newSchema, dbOid) != nil {
+			return &ExecError{Code: "42710", Pos: s.Pos(),
+				Message: fmt.Sprintf("collation %q for encoding %q already exists in schema %q", s.Name.Name, "UTF8", newSchema)}
 		}
 		if !im.SetCollationSchema(s.Name.Name, schema, newSchema, dbOid) {
 			return notFound()
@@ -4313,7 +4318,7 @@ afterExistsCheck:
 				GeneratedExpr:    c.GeneratedExpr,
 				GeneratedAlways:  c.GeneratedAlways,
 				GeneratedVirtual: c.GeneratedVirtual,
-				DefaultExpr:      c.DefaultExpr,
+				DefaultExpr:      typedDefault(catalog.Type{Name: typeName, IsArray: c.Type.IsArray}, c.DefaultExpr),
 				Compression:      c.Compression,
 				Collation:        c.Collation,
 				FDWOptions:       newOptions(c.FDWOptions),
@@ -7122,7 +7127,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	for _, cd := range poc.ColDefaults {
 		for i := range tbl.Columns {
 			if strings.EqualFold(tbl.Columns[i].Name, cd.ColName) {
-				tbl.Columns[i].DefaultExpr = cd.Expr
+				tbl.Columns[i].DefaultExpr = typedDefault(tbl.Columns[i].Type, cd.Expr)
 				break
 			}
 		}
@@ -8017,14 +8022,6 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			return fmt.Errorf("DDL catalog sync: %w", syncErr)
 		}
 	}
-	// Register view→PK-constraint dependencies so DROP CONSTRAINT RESTRICT
-	// can detect that this view relies on the constraint. M0097-0036.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		viewKey := s.Name.String()
-		for _, dep := range collectViewPKDeps(s.Query, o.ctx.Catalog, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			im.RegisterViewConstraintDep(viewKey, dep.tableOID, dep.constraintName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		}
-	}
 	return nil
 }
 
@@ -8216,10 +8213,6 @@ func (o *ddlOp) execDropOneView(name parser.ObjectName, ifExists bool, behavior 
 			return nil
 		}
 		return &ExecError{Code: "42P01", Pos: pos, Message: err.Error()}
-	}
-	// Clean up constraint dependencies registered by CREATE VIEW. M0097-0036.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		im.UnregisterViewConstraintDeps(name.String(), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	}
 	// Restart persistence (M0119-0004 follow-up): stamp xmax on the on-disk
 	// pg_class/pg_attribute rows this view's own CREATE VIEW wrote via
@@ -10490,8 +10483,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		// (AlterTableNamespaceInternal). M0149-0053b.
 		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
 			if err := im.SetTableSchema(tbl, s.SetSchema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-				if errors.Is(err, catalog.ErrRelationExistsInSchema) {
-					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", tbl.Name, s.SetSchema)}
+				var taken *catalog.RelationExistsInSchema
+				if errors.As(err, &taken) {
+					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", taken.Name, s.SetSchema)}
 				}
 				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
 			}
@@ -10660,12 +10654,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					// index. Previously fell through to the "silently accept in
 					// v0" default below — the command tag reported success but
 					// no catalog mutation ever happened (DU-002 slice 443).
-					oldSchema, oldName := idx.Schema, idx.Name
-					oldObjName := parser.ObjectName{Schema: oldSchema, Name: oldName}
-					newObjName := parser.ObjectName{Schema: oldSchema, Name: act.NewName}
+					oldObjName := idx.ExplicitName()
+					newObjName := parser.ObjectName{Schema: idx.Schema, Name: act.NewName}
 					im, isIM := o.ctx.Catalog.(*catalog.InMemory)
 					if !isIM {
 						return &ExecError{Code: "XX000", Pos: act.Pos(), Message: "catalog does not support index rename"}
+					}
+					if err := checkIndexConstraintRename(idx, newObjName.Name); err != nil {
+						return err
 					}
 					if err := im.RenameIndex(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 						return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
@@ -11986,11 +11982,14 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !okRC {
 				return &ExecError{Code: "XX000", Pos: act.Pos(), Message: "catalog does not support index rename"}
 			}
-			oldObjName := parser.ObjectName{Schema: renameIdx.Schema, Name: oldName}
+			oldObjName := renameIdx.ExplicitName()
 			newObjName := parser.ObjectName{Schema: renameIdx.Schema, Name: newName}
 			// RenameIndex renames index AND constraint in one call (constraint
 			// name == index name), wrapping any name collision as 42P07 exactly
 			// as ALTER INDEX RENAME does.
+			if err := checkIndexConstraintRename(renameIdx, newName); err != nil {
+				return err
+			}
 			if err := imRC.RenameIndex(oldObjName, newObjName, dbOidRC); err != nil {
 				return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
 			}
@@ -12499,6 +12498,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				def, err := bindTreeOperators(o.ctx, act.DefaultExpr, exprScope{}, "a default expression")
 				if err != nil {
 					return err
+				}
+				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
+					def = typedDefault(tbl.Columns[n].Type, def)
 				}
 				act.DefaultExpr = def
 			}
@@ -14840,9 +14842,15 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if isIM && act.Restrict {
-		deps := im.ViewsDependingOnConstraint(tbl.OID, act.ConstraintName)
-		if len(deps) > 0 {
-			viewName := deps[0]
+		if view := o.primaryKeyView(im, tbl, pkIdx); view != nil {
+			d, err := o.foreignDDL()
+			if err != nil {
+				return err
+			}
+			kind := "view"
+			if view.IsMatView {
+				kind = "materialized view"
+			}
 			return &ExecError{
 				Code: "2BP01",
 				Pos:  act.Pos(),
@@ -14850,8 +14858,8 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 					"cannot drop constraint %s on table %s because other objects depend on it",
 					act.ConstraintName, tbl.Name),
 				Detail: fmt.Sprintf(
-					"view %s depends on constraint %s on table %s",
-					viewName, act.ConstraintName, tbl.Name),
+					"%s %s depends on constraint %s on table %s",
+					kind, d.visibleName(cmp.Or(view.Schema, "public"), view.Name), pkIdx.Name, tbl.Name),
 				Hint: "Use DROP ... CASCADE to drop the dependent objects too.",
 			}
 		}
@@ -15402,120 +15410,6 @@ func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog
 			}
 			return false, assertParentExists(o.ctx, fkOwnerTbl, leafTbl, fk, vals)
 		})
-}
-
-// pkConstraintRef is a (tableOID, constraintName, tableName) triple recording
-// a view's dependency on a PK constraint for GROUP BY functional dependency.
-type pkConstraintRef struct {
-	tableOID       uint32
-	constraintName string
-	tableName      string
-}
-
-// collectViewPKDeps scans a view's SELECT body AST and returns all PK constraints
-// that the view relies on via GROUP BY functional dependency. Used by CREATE VIEW
-// to register dependencies for DROP CONSTRAINT RESTRICT enforcement. M0097-0036.
-func collectViewPKDeps(sel *parser.SelectStmt, cat catalog.Catalog, dbOid uint32) []pkConstraintRef {
-	seen := make(map[string]bool)
-	var out []pkConstraintRef
-	walkSelectPKDeps(sel, cat, &out, seen, dbOid)
-	return out
-}
-
-func walkSelectPKDeps(sel *parser.SelectStmt, cat catalog.Catalog, out *[]pkConstraintRef, seen map[string]bool, dbOid uint32) {
-	if sel == nil {
-		return
-	}
-	// UNION/INTERSECT/EXCEPT: this SelectStmt is the left branch; recurse into right.
-	if sel.SetOp != nil {
-		walkSelectPKDeps(sel.SetOp.Right, cat, out, seen, dbOid)
-	}
-	// A grouping node's left branch is its parenthesised operand. M0125-0020.
-	if sel.SetOpOperand != nil {
-		walkSelectPKDeps(sel.SetOpOperand, cat, out, seen, dbOid)
-	}
-	// Main SELECT body with GROUP BY.
-	if len(sel.GroupBy) > 0 {
-		addGroupByPKDeps(sel, cat, out, seen, dbOid)
-	}
-	// Recurse into WHERE subqueries.
-	if sel.Where != nil {
-		walkExprPKDeps(sel.Where, cat, out, seen, dbOid)
-	}
-}
-
-func walkExprPKDeps(e parser.Expr, cat catalog.Catalog, out *[]pkConstraintRef, seen map[string]bool, dbOid uint32) {
-	if e == nil {
-		return
-	}
-	switch v := e.(type) {
-	case *parser.InExpr:
-		if v.Subquery != nil {
-			walkSelectPKDeps(v.Subquery, cat, out, seen, dbOid)
-		}
-	case *parser.SubqueryExpr:
-		walkSelectPKDeps(v.Inner, cat, out, seen, dbOid)
-	case *parser.ExistsExpr:
-		walkSelectPKDeps(v.Subquery, cat, out, seen, dbOid)
-	}
-}
-
-func addGroupByPKDeps(sel *parser.SelectStmt, cat catalog.Catalog, out *[]pkConstraintRef, seen map[string]bool, dbOid uint32) {
-	// Build the set of column names present in GROUP BY (lower-cased).
-	groupBySet := make(map[string]bool)
-	for _, gb := range sel.GroupBy {
-		if cr, ok := gb.(*parser.ColumnRef); ok {
-			col := strings.ToLower(cr.Column)
-			groupBySet[col] = true
-			if cr.Table != "" {
-				groupBySet[strings.ToLower(cr.Table)+"."+col] = true
-			}
-		}
-	}
-	// For each table-valued FROM entry, check if its full PK is covered.
-	for _, rv := range sel.From {
-		if rv.Subquery != nil {
-			walkSelectPKDeps(rv.Subquery, cat, out, seen, dbOid)
-			continue
-		}
-		if rv.Name == "" {
-			continue
-		}
-		tbl, ok := cat.LookupTable(parser.ObjectName{Schema: rv.Schema, Name: rv.Name}, dbOid)
-		if !ok {
-			continue
-		}
-		alias := strings.ToLower(rv.Alias)
-		if alias == "" {
-			alias = strings.ToLower(rv.Name)
-		}
-		tblNameLower := strings.ToLower(rv.Name)
-		for _, idx := range cat.IndexesOnTable(tbl, dbOid) {
-			if !idx.Primary {
-				continue
-			}
-			allCovered := true
-			for _, col := range idx.Columns {
-				c := strings.ToLower(col)
-				if !groupBySet[c] && !groupBySet[alias+"."+c] && !groupBySet[tblNameLower+"."+c] {
-					allCovered = false
-					break
-				}
-			}
-			if !allCovered {
-				continue
-			}
-			key := fmt.Sprintf("%d:%s", tbl.OID, idx.Name)
-			if !seen[key] {
-				seen[key] = true
-				*out = append(*out, pkConstraintRef{
-					tableOID:       tbl.OID,
-					constraintName: idx.Name,
-					tableName:      tbl.Name,
-				})
-			}
-		}
-	}
 }
 
 // applyExclusionPredicate stores a partial-EXCLUDE `WHERE (pred)` on the backing
@@ -22540,7 +22434,7 @@ func (o *ddlOp) execRefreshMatView(s *parser.RefreshMatViewStmt) error {
 	// comment) — the raw o.ctx.Catalog previously used here made REFRESH
 	// MATERIALIZED VIEW fail with a bogus error on any non-default database
 	// whose matview's FROM-table lives under that same non-default dbOid.
-	planCat := optimizer.ViewCatalog(o.planCatalog(), tbl)
+	planCat := optimizer.ViewCatalog(storedPlanCatalog(o.ctx), tbl)
 	if err := analyzer.Analyze(tbl.View, planCat); err != nil {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: fmt.Sprintf("refresh plan error: %v", err)}
 	}
@@ -26293,6 +26187,9 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 	obj, _ := im.LookupStatistics(name)
 	switch s.Action {
 	case "rename":
+		if obj != nil && im.StatisticsExists(obj.Schema, s.NewName) {
+			return statisticsExist(s.NewName, obj.Schema)
+		}
 		if !im.RenameStatisticsObject(name, s.NewName) {
 			return notFound()
 		}
@@ -26317,6 +26214,9 @@ func (o *ddlOp) execAlterStatistics(s *parser.AlterStatisticsStmt) error {
 		}
 		return nil
 	case "setschema":
+		if obj != nil && cmp.Or(obj.Schema, "public") != s.NewSchema && im.StatisticsExists(s.NewSchema, obj.Name) {
+			return statisticsExist(obj.Name, s.NewSchema)
+		}
 		if !im.SetStatisticsSchema(name, s.NewSchema) {
 			return notFound()
 		}
@@ -26675,6 +26575,26 @@ func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
 	return nil
 }
 
+// checkIndexConstraintRename refuses a new name for the index of a constraint
+// that a constraint without an index has: RenameConstraintById. The other names
+// are taken in pg_class.
+func checkIndexConstraintRename(idx *catalog.Index, name string) error {
+	tbl := idx.Table
+	if tbl == nil || !(idx.Primary || idx.IsConstraint || idx.IsExclusion) {
+		return nil
+	}
+	if slices.ContainsFunc(tbl.NamedChecks, func(c catalog.NamedCheckConstraint) bool { return c.Name == name }) ||
+		slices.ContainsFunc(tbl.ForeignKeys, func(c catalog.ForeignKey) bool { return c.Name == name }) ||
+		slices.ContainsFunc(tbl.NotNullConstraints, func(c catalog.NamedNotNullConstraint) bool { return c.Name == name }) {
+		return &ExecError{Code: "42710", Message: fmt.Sprintf("constraint \"%s\" for relation \"%s\" already exists", name, tbl.Name)}
+	}
+	return nil
+}
+
+func statisticsExist(name, schema string) error {
+	return &ExecError{Code: "42710", Message: fmt.Sprintf("statistics object \"%s\" already exists in schema \"%s\"", name, cmp.Or(schema, "public"))}
+}
+
 // execAlterAggregateRename handles ALTER AGGREGATE name(args) RENAME TO newname. M0097-0035.
 func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
@@ -26683,6 +26603,15 @@ func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) err
 	}
 	oldName := s.OldName.Name
 	newName := s.NewName
+	if old, ok := im.LookupUserAggregateByName(oldName); ok {
+		if other, taken := im.LookupUserAggregateByName(newName); taken {
+			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
+				return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", desc, cmp.Or(im.SchemaNameForOID(other.NamespaceOID), "public"))}
+			}
+			// The registry holds one aggregate of a name.
+			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
+		}
+	}
 	if !im.RenameUserAggregate(oldName, newName) {
 		return &ExecError{Code: "42883", Pos: s.Pos(),
 			Message: fmt.Sprintf("aggregate %s does not exist", oldName)}
@@ -26772,11 +26701,7 @@ func (o *ddlOp) execCreateOpClass(s *parser.CreateOpClassStmt) error {
 
 	var famOID uint32
 	if s.FamilyName != "" {
-		famSchema := s.FamilySchema
-		if famSchema == "" {
-			famSchema = "public"
-		}
-		fam, found := im.LookupUserOperatorFamily(famSchema, s.FamilyName, methodOID, dbOid)
+		fam, found := im.LookupOperatorFamily(s.FamilySchema, s.FamilyName, methodOID, dbOid)
 		if !found {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.FamilyName, s.Method)}
@@ -26848,14 +26773,14 @@ func (o *ddlOp) execAlterOpFamilyAdd(s *parser.AlterOpFamilyAddStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	fam, found := im.LookupUserOperatorFamily(schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
+	}
+	schema := s.Schema
+	if schema == "" || schema == "pg_catalog" {
+		schema = "public"
 	}
 	return o.registerOpClassMembers(im, s.Members, schema, fam.OID, 0, methodOID, s.Method, s.Pos(), true, fam.Name)
 }
@@ -26882,31 +26807,33 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("access method %q does not exist", s.Method)}
 	}
-	schema := s.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	fam, found := im.LookupUserOperatorFamily(schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	fam, found := im.LookupOperatorFamily(s.Schema, s.Name, methodOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if !found {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
 			Message: fmt.Sprintf("operator family %q does not exist for access method %q", s.Name, s.Method)}
 	}
 	for _, m := range s.Members {
-		leftOID := catalog.TypeNameToOID(m.LeftType)
-		rightOID := catalog.TypeNameToOID(m.RightType)
+		leftOID := operandTypeOID(o.ctx, m.LeftType)
+		rightOID := operandTypeOID(o.ctx, m.RightType)
 		if m.IsFunction {
-			if !im.RemoveAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+			if !im.RemoveAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+				if catalog.BuiltinAmProcMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+					return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "removing a built-in member of an operator family is not supported"}
+				}
 				return &ExecError{Code: "42704", Pos: s.Pos(),
-					Message: fmt.Sprintf("function %d(%s,%s) does not exist in operator family %q", m.Number, m.LeftType, m.RightType, fam.Name)}
+					Message: fmt.Sprintf("function %s does not exist in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), fam.Name)}
 			}
 			// B2.2 slice 5: stamp xmax on the member's pg_amproc heap row
 			// (kind 91 retired).
 			deleteAmMemberRow(o.ctx, pgAmprocRelOID, fam.OID, leftOID, rightOID, int16(m.Number))
 			continue
 		}
-		if !im.RemoveAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+		if !im.RemoveAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+			if catalog.BuiltinAmOpMember(fam.OID, leftOID, rightOID, uint32(m.Number)) {
+				return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "removing a built-in member of an operator family is not supported"}
+			}
 			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("operator %d(%s,%s) does not exist in operator family %q", m.Number, m.LeftType, m.RightType, fam.Name)}
+				Message: fmt.Sprintf("operator %s does not exist in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), fam.Name)}
 		}
 		// B2.2 slice 5: stamp xmax on the member's pg_amop heap row (kind
 		// 89 retired).
@@ -26941,26 +26868,31 @@ func (o *ddlOp) execAlterOpFamilyDrop(s *parser.AlterOpFamilyDropStmt) error {
 // rejected instead of silently re-registered. DU-002 (M0119-0004),
 // ALTER OPERATOR FAMILY ADD slice.
 func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.OpClassMember, schema string, famOID, classOID, methodOID uint32, methodName string, pos int, isAdd bool, familyDisplayName string) error {
+	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	for _, m := range members {
 		opSchema := m.Schema
 		if opSchema == "" {
 			opSchema = schema
 		}
 		if m.IsFunction {
-			procOID, leftOID, rightOID, ok := resolveOpClassFunction(im, routineRegistry(o.ctx), opSchema, m)
+			procOID, leftOID, rightOID, ok := resolveOpClassFunction(o.ctx, methodOID, opSchema, m)
 			if !ok {
 				continue
 			}
 			if isAdd {
+				if catalog.BuiltinAmProcMember(famOID, leftOID, rightOID, uint32(m.Number)) {
+					return &ExecError{Code: "42710", Pos: pos,
+						Message: fmt.Sprintf("function %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
+				}
 				for _, existing := range im.ListAmProcMembers() {
-					if existing.FamilyOID == famOID && existing.ProcNum == uint32(m.Number) &&
+					if existing.FamilyOID == famOID && existing.DBOid == dbOid && existing.ProcNum == uint32(m.Number) &&
 						existing.LeftType == leftOID && existing.RightType == rightOID {
 						return &ExecError{Code: "42710", Pos: pos,
-							Message: fmt.Sprintf("function %d(%s,%s) already exists in operator family %q", m.Number, m.LeftType, m.RightType, familyDisplayName)}
+							Message: fmt.Sprintf("function %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
 					}
 				}
 			}
-			pm := im.RegisterAmProcMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), procOID, methodOID)
+			pm := im.RegisterAmProcMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), procOID, methodOID, dbOid)
 			// B2.2 slice 5: the member journals as a real pg_amproc heap row
 			// + its 2655 entry (kind 90 retired) — covers both a CREATE
 			// OPERATOR CLASS ... AS list FUNCTION entry and an ALTER
@@ -26974,32 +26906,27 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			return &ExecError{Code: "42601", Pos: pos,
 				Message: "operator argument types must be specified in ALTER OPERATOR FAMILY"}
 		}
-		operOID, leftOID, rightOID, ok := resolveOpClassOperator(im, opSchema, m, classOID, o.ctx.CurrentDatabaseOid)
+		operOID, leftOID, rightOID, ok := resolveOpClassOperator(o.ctx, im, opSchema, m, classOID)
 		if !ok {
 			continue
 		}
 		if isAdd {
+			if catalog.BuiltinAmOpMember(famOID, leftOID, rightOID, uint32(m.Number)) {
+				return &ExecError{Code: "42710", Pos: pos,
+					Message: fmt.Sprintf("operator %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
+			}
 			for _, existing := range im.ListAmOpMembers() {
-				if existing.FamilyOID == famOID && existing.Strategy == uint32(m.Number) &&
+				if existing.FamilyOID == famOID && existing.DBOid == dbOid && existing.Strategy == uint32(m.Number) &&
 					existing.LeftType == leftOID && existing.RightType == rightOID {
 					return &ExecError{Code: "42710", Pos: pos,
-						Message: fmt.Sprintf("operator %d(%s,%s) already exists in operator family %q", m.Number, m.LeftType, m.RightType, familyDisplayName)}
+						Message: fmt.Sprintf("operator %s already exists in operator family %q", opFamilyMember(o.ctx, m.Number, leftOID, rightOID), familyDisplayName)}
 				}
 			}
 		}
 		var sortFamilyOID uint32
 		if m.SortFamilyName != "" {
-			sortFamSchema := m.SortFamilySchema
-			if sortFamSchema == "" {
-				// Mirrors execCreateOpClass's own FAMILY-clause default —
-				// goopg has no per-session search_path resolution for these
-				// compat registries, only an explicit-schema-or-public
-				// fallback (same simplification as the class's own FAMILY
-				// clause a few lines up in execCreateOpClass).
-				sortFamSchema = "public"
-			}
 			btreeOID := catalog.AccessMethodOIDByName("btree")
-			fam, found := im.LookupUserOperatorFamily(sortFamSchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			fam, found := im.LookupOperatorFamily(m.SortFamilySchema, m.SortFamilyName, btreeOID, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !found {
 				return &ExecError{Code: "42704", Pos: pos,
 					Message: fmt.Sprintf("operator family %q does not exist for access method \"btree\"", m.SortFamilyName)}
@@ -27017,7 +26944,7 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 			}
 			sortFamilyOID = fam.OID
 		}
-		opm := im.RegisterAmOpMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID)
+		opm := im.RegisterAmOpMember(famOID, classOID, leftOID, rightOID, uint32(m.Number), operOID, methodOID, sortFamilyOID, dbOid)
 		// DU-002 restart-persistence follow-up (M0119-0004/M0110-0001,
 		// closing the loop #65/#66 ledger row's "still open" item (1)):
 		// covers both a CREATE OPERATOR CLASS ... AS list OPERATOR entry
@@ -27035,18 +26962,20 @@ func (o *ddlOp) registerOpClassMembers(im *catalog.InMemory, members []parser.Op
 // the lefttype/righttype OIDs to record (the entry's own explicit operand
 // types when given, else the resolved operator's own oprleft/oprright —
 // mirroring assignOperTypes, opclasscmds.c). DU-002 (M0119-0004) slice 411.
-func resolveOpClassOperator(im *catalog.InMemory, schema string, m parser.OpClassMember, classOID, dbOid uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+func resolveOpClassOperator(ctx *Context, im *catalog.InMemory, schema string, m parser.OpClassMember, classOID uint32) (operOID, leftOID, rightOID uint32, ok bool) {
+	dbOid := ctx.CurrentDatabaseOid
 	if m.LeftType != "" {
+		left, right := operandTypeOID(ctx, m.LeftType), operandTypeOID(ctx, m.RightType)
 		if op, found := im.LookupUserOperator(schema, m.Name, m.LeftType, m.RightType, dbOid); found {
-			return op.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
+			return op.OID, left, right, true
 		}
 		// Not a user-defined operator — try the small hand-curated builtin
 		// set (goopg has no full builtin-operator catalog — see the
 		// ledger). M0119-0004 (DU-002) slice 413.
 		if bop, found := catalog.LookupBuiltinOperator(m.Name, m.LeftType, m.RightType); found {
-			return bop.OID, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType), true
+			return bop.OID, left, right, true
 		}
-		return builtinOpClassOperator(m.Name, catalog.TypeNameToOID(m.LeftType), catalog.TypeNameToOID(m.RightType))
+		return builtinOpClassOperator(m.Name, left, right)
 	}
 	// "Default to binary op on input datatype" (DefineOpClass).
 	for _, c := range im.ListUserOperatorClasses() {
@@ -27079,53 +27008,54 @@ func builtinOpClassOperator(name string, left, right uint32) (operOID, leftOID, 
 	return 0, 0, 0, false
 }
 
-// resolveOpClassFunction resolves a FUNCTION entry to its function OID plus
-// the lefttype/righttype OIDs to record (the entry's own explicit arg types
-// when given, else the resolved function's own first argument type —
-// mirroring assignProcTypes, opclasscmds.c). User routines are tried first,
-// then the hand-curated builtin set; an unqualified name searches every
-// schema (Routines.LookupByName's own behavior for name.Schema == "").
-// Ambiguous unqualified matches deterministically pick the lowest-OID
-// routine, mirroring resolveOpClassOperator/LookupUserOperatorByName. DU-002
-// (M0119-0004) slice 411.
-func resolveOpClassFunction(im *catalog.InMemory, rs *catalog.Routines, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
-	candidates := rs.LookupByName(parser.ObjectName{Schema: schema, Name: m.Name})
+// resolveOpClassFunction finds the function of a FUNCTION entry and the types it
+// is recorded for: those of the entry, else what assignProcTypes takes, which are
+// the arguments of a btree comparison function and otherwise the first argument.
+// User routines are tried first, then the hand-curated built-in set. An entry
+// without argument types takes the oldest function of that name.
+func resolveOpClassFunction(ctx *Context, methodOID uint32, schema string, m parser.OpClassMember) (procOID, leftOID, rightOID uint32, ok bool) {
+	candidates := routineRegistry(ctx).LookupByName(parser.ObjectName{Schema: schema, Name: m.Name}, ctx.CurrentDatabaseOid)
 	var chosen *catalog.Routine
-	if m.LeftType != "" {
-		for _, r := range candidates {
-			if len(r.ArgTypes) > 0 && strings.EqualFold(r.ArgTypes[0].Name, m.LeftType) {
-				chosen = r
-				break
-			}
+	for _, r := range candidates {
+		if m.ArgTypes != nil && !slices.EqualFunc(r.ArgTypes, m.ArgTypes, func(t catalog.Type, name string) bool {
+			return operandTypeOID(ctx, t.Name) == operandTypeOID(ctx, name)
+		}) {
+			continue
 		}
-	} else {
-		for _, r := range candidates {
-			if chosen == nil || r.OID < chosen.OID {
-				chosen = r
-			}
+		if chosen == nil || r.OID < chosen.OID {
+			chosen = r
 		}
 	}
+	var args []string
 	if chosen != nil {
-		leftT, rightT := m.LeftType, m.RightType
-		if leftT == "" && len(chosen.ArgTypes) > 0 {
-			leftT = chosen.ArgTypes[0].Name
+		procOID = chosen.OID
+		for _, t := range chosen.ArgTypes {
+			args = append(args, t.Name)
 		}
-		if rightT == "" && len(chosen.ArgTypes) > 0 {
-			rightT = chosen.ArgTypes[0].Name
-		}
-		return chosen.OID, catalog.TypeNameToOID(leftT), catalog.TypeNameToOID(rightT), true
+	} else if bp, found := catalog.LookupBuiltinProc(m.Name); found {
+		procOID, args = bp.OID, bp.ArgTypes
+	} else {
+		return 0, 0, 0, false
 	}
-	if bp, found := catalog.LookupBuiltinProc(m.Name); found {
-		leftT, rightT := m.LeftType, m.RightType
-		if leftT == "" && len(bp.ArgTypes) > 0 {
-			leftT = bp.ArgTypes[0]
-		}
-		if rightT == "" && len(bp.ArgTypes) > 0 {
-			rightT = bp.ArgTypes[0]
-		}
-		return bp.OID, catalog.TypeNameToOID(leftT), catalog.TypeNameToOID(rightT), true
+	left, right := m.LeftType, m.RightType
+	if left != "" && right == "" {
+		right = left // processTypesSpec
 	}
-	return 0, 0, 0, false
+	if left == "" && len(args) > 0 {
+		left, right = args[0], args[0]
+		if methodOID == catalog.AccessMethodOIDByName("btree") && m.Number == 1 && len(args) > 1 {
+			right = args[1]
+		}
+	}
+	return procOID, operandTypeOID(ctx, left), operandTypeOID(ctx, right), true
+}
+
+// opFamilyMember is a member of an operator family in a message.
+func opFamilyMember(ctx *Context, number int, left, right uint32) string {
+	typ := func(oid uint32) string {
+		return RegtypeName(ctx.Catalog, oid, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
+	}
+	return fmt.Sprintf("%d(%s,%s)", number, typ(left), typ(right))
 }
 
 // knownBuiltinAggFinalFuncs is the set of PostgreSQL built-in function names
@@ -27615,6 +27545,9 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 	// (42710) for `ALTER TYPE <composite> RENAME TO ...`. M0122-0005
 	// (m0097-0017 follow-up).
 	if s.RenameTo != "" {
+		if err := checkRenamedTypeName(o.ctx, "", s.RenameTo); err != nil {
+			return err
+		}
 		if cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid) != nil {
 			if err := cat.RenameCompositeType(s.Name, s.RenameTo, o.ctx.CurrentDatabaseOid); err != nil {
 				return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
@@ -28112,6 +28045,9 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 	}
 	switch s.Action {
 	case "rename":
+		if err := checkRenamedTypeName(o.ctx, s.Schema, s.NewName); err != nil {
+			return err
+		}
 		if err := cat.RenameDomain(name, s.NewName, dbOid); err != nil {
 			return &ExecError{Code: "42710", Pos: s.Pos(), Message: err.Error()}
 		}
@@ -29549,18 +29485,6 @@ func currentWritableSchema(ctx *Context) string {
 		return s
 	}
 	return "public"
-}
-
-// schemaInPath reports whether recomputeNamespacePath keeps the schema for the
-// current role: without USAGE it is not part of the search path.
-func schemaInPath(ctx *Context, schema string) bool {
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if ctx.NonSuperuserRole == "" || !ok || isTempSchemaName(schema) {
-		return true
-	}
-	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	oid := im.SchemaOID(schema, db)
-	return oid == 0 || aclAnyHeld(im, currentRoleOID(im, ctx), schemaACLObject(im, schema, oid, db), []privWant{{letter: 'U'}})
 }
 
 // buildFunctionArgsList returns a comma-separated arg type list for a Routine,

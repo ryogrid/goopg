@@ -412,21 +412,13 @@ func TestExecCreateViewGroupByPKDepRegistersUnderDistinctDBOid(t *testing.T) {
 	if err := runDDL(t, ctx, "CREATE TABLE base (id int4 PRIMARY KEY, val text)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
-	if err := runDDL(t, ctx, "CREATE VIEW v AS SELECT id, count(*) FROM base GROUP BY id"); err != nil {
+	if err := runDDL(t, ctx, "CREATE VIEW v AS SELECT id, val, count(*) FROM base GROUP BY id"); err != nil {
 		t.Fatalf("CREATE VIEW ... GROUP BY id: %v", err)
 	}
 
-	tbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: "public", Name: "base"}, otherDBOid)
-	if !ok {
-		t.Fatalf("LookupTable(dbOid=%d) did not find base", otherDBOid)
-	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		t.Fatal("ctx.Catalog is not *catalog.InMemory")
-	}
-	deps := im.ViewsDependingOnConstraint(tbl.OID, "base_pkey")
-	if len(deps) != 1 || deps[0] != "v" {
-		t.Fatalf("ViewsDependingOnConstraint(base.OID, base_pkey)=%v, want [v]", deps)
+	err := runDDL(t, ctx, "ALTER TABLE base DROP CONSTRAINT base_pkey")
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "2BP01" {
+		t.Fatalf("DROP CONSTRAINT with a dependent view: %v, want 2BP01", err)
 	}
 }
 
@@ -448,20 +440,15 @@ func TestDropViewDoesNotEraseConstraintDepAcrossDistinctDBOid(t *testing.T) {
 	if err := runDDL(t, ctx, "CREATE TABLE base (id int4 PRIMARY KEY, val text)"); err != nil {
 		t.Fatalf("CREATE TABLE base (default dbOid): %v", err)
 	}
-	if err := runDDL(t, ctx, "CREATE VIEW v AS SELECT id, count(*) FROM base GROUP BY id"); err != nil {
+	if err := runDDL(t, ctx, "CREATE VIEW v AS SELECT id, val, count(*) FROM base GROUP BY id"); err != nil {
 		t.Fatalf("CREATE VIEW v (default dbOid): %v", err)
 	}
-	defaultTbl, ok := ctx.Catalog.LookupTable(parser.ObjectName{Schema: "public", Name: "base"})
-	if !ok {
-		t.Fatal("LookupTable(default dbOid) did not find base")
-	}
-
 	// Distinct database: same table/view names, its own independent dependency.
 	ctx.CurrentDatabaseOid = otherDBOid
 	if err := runDDL(t, ctx, "CREATE TABLE base (id int4 PRIMARY KEY, val text)"); err != nil {
 		t.Fatalf("CREATE TABLE base (distinct dbOid): %v", err)
 	}
-	if err := runDDL(t, ctx, "CREATE VIEW v AS SELECT id, count(*) FROM base GROUP BY id"); err != nil {
+	if err := runDDL(t, ctx, "CREATE VIEW v AS SELECT id, val, count(*) FROM base GROUP BY id"); err != nil {
 		t.Fatalf("CREATE VIEW v (distinct dbOid): %v", err)
 	}
 
@@ -471,13 +458,13 @@ func TestDropViewDoesNotEraseConstraintDepAcrossDistinctDBOid(t *testing.T) {
 		t.Fatalf("DROP VIEW v (distinct dbOid): %v", err)
 	}
 
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		t.Fatal("ctx.Catalog is not *catalog.InMemory")
+	if err := runDDL(t, ctx, "ALTER TABLE base DROP CONSTRAINT base_pkey"); err != nil {
+		t.Fatalf("DROP CONSTRAINT (distinct dbOid): %v", err)
 	}
-	deps := im.ViewsDependingOnConstraint(defaultTbl.OID, "base_pkey")
-	if len(deps) != 1 || deps[0] != "v" {
-		t.Fatalf("default dbOid's ViewsDependingOnConstraint(base.OID, base_pkey)=%v, want [v] (cross-database DROP VIEW erased it)", deps)
+	ctx.CurrentDatabaseOid = catalog.DefaultDBOid
+	err := runDDL(t, ctx, "ALTER TABLE base DROP CONSTRAINT base_pkey")
+	if ee, ok := err.(*ExecError); !ok || ee.Code != "2BP01" {
+		t.Fatalf("DROP CONSTRAINT with a dependent view: %v, want 2BP01", err)
 	}
 }
 

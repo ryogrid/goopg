@@ -354,15 +354,9 @@ func argTypeSchema(t parser.ColumnType, cat catalog.Catalog, dbOid uint32) strin
 
 // parsedBodyPath is Routine.BodyPath for a new routine.
 func parsedBodyPath(ctx *Context, parsed bool) []string {
-	sp, ok := ctxPlanCatalogBase(ctx).(*catalog.SearchPathCatalog)
+	sp, ok := withSchemaUsage(ctx, ctxPlanCatalogBase(ctx)).(*catalog.SearchPathCatalog)
 	if !parsed || !ok {
 		return nil
 	}
-	if sp.OperatorSchemas != nil {
-		return sp.OperatorSchemas()
-	}
-	if sp.GetSchemas != nil {
-		return sp.GetSchemas()
-	}
-	return nil
+	return sp.OperatorPath()
 }
