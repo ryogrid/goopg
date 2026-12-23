@@ -121,7 +121,7 @@ func (c *domainChecker) check(ctx *Context, v Datum) error {
 // domainOfType returns the checker of a type that is a domain. A built-in type
 // costs no catalog lookup.
 func domainOfType(ctx *Context, name string) (*domainChecker, error) {
-	if ctx == nil || ctx.Catalog == nil || name == "" ||
+	if ctx == nil || ctx.Catalog == nil || name == "" || name == "text" ||
 		catalog.TypeNameToOID(name) != catalog.OIDText || strings.EqualFold(name, "text") || strings.HasSuffix(name, "[]") {
 		return nil, nil
 	}

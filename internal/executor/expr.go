@@ -810,9 +810,11 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// gone by then) and reads them from the node payload instead — see
 		// exprnode.go's ExprBinaryOp arm. Both then apply the same helpers.
 		lbp, rbp := declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right)
+		var mode concatMode
 		if x.Op == parser.OpConcat {
 			// The compiled twin sends the types this is about here (exprnode.go).
-			left, right = concatOperands(ctx, x, left, right)
+			mode = concatModeOf(x.Left, x.Right)
+			left, right = concatOperands(ctx, x, mode, left, right)
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
@@ -822,7 +824,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 			// `||` resolved from the static operand types (M0146-0074);
 			// the compiled twin reads the same mode from payload[16]
 			// bits 8 and 16.
-			result, err = evalConcat(left, right, x.Pos(), ctx, concatModeOf(x.Left, x.Right))
+			result, err = evalConcat(left, right, x.Pos(), ctx, mode)
 		} else {
 			result, err = evalBinary(x.Op, left, right, x.Pos(), ctx)
 		}
@@ -20512,13 +20514,18 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 	if d, ok, err := bitStringCast(v, x.SourceType, castTargetType, x.Pos()); ok {
 		return d, err
 	}
-	if t := castSourceType(x, v); !v.IsNull() && isStringTargetType(castTargetType) && castNeedsType(ctx, t) {
-		v = NewStringDatum(castText(ctx, t, v))
-		result, err := evalCastTyped(v, castTargetType, "text", x.Pos(), ctx)
-		if err != nil || x.Typmod == 0 {
-			return result, err
+	if !v.IsNull() && isStringTargetType(castTargetType) {
+		if text, ok := typedCastText(ctx, castSourceType(x, v), v); ok {
+			v = NewStringDatum(text)
+			if castTargetType == "text" {
+				return v, nil
+			}
+			result, err := evalCastTyped(v, castTargetType, "text", x.Pos(), ctx)
+			if err != nil || x.Typmod == 0 {
+				return result, err
+			}
+			v = result
 		}
-		v = result
 	}
 	result, err := evalCastTyped(v, castTargetType, x.SourceType, castErrPos(x), ctx)
 	if err != nil {

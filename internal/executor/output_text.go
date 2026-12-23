@@ -123,7 +123,7 @@ func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
 		return f
 	}
 	switch name := strings.ToLower(typ.Name); name {
-	case "int4", "int8", "int2", "text", "varchar", "bool", "numeric", "integer", "bigint", "oid", "name":
+	case "int4", "int8", "int2", "text", "varchar", "bool", "numeric", "integer", "int", "bigint", "smallint", "oid", "name", "decimal", "boolean", "character varying":
 	case "float8", "double precision", "double", "float":
 		f.kind, f.bits, f.needs = outputFloat, 64, needFloatDigits
 	case "float4", "real":
@@ -309,7 +309,25 @@ func castText(ctx *Context, typ catalog.Type, d Datum) string {
 // castNeedsType reports a type whose cast to text cannot be done from the Datum alone.
 func castNeedsType(ctx *Context, typ catalog.Type) bool {
 	f := outputFuncFor(ctx, typ)
+	return f.needsType()
+}
+
+func (f *outputFunc) needsType() bool {
 	return f.kind != outputPlain && f.kind != outputByDatum && f.kind != outputBpchar
+}
+
+// typedCastText is castText if castNeedsType.
+func typedCastText(ctx *Context, typ catalog.Type, d Datum) (string, bool) {
+	f := outputFuncFor(ctx, typ)
+	switch {
+	case !f.needsType():
+		return "", false
+	case d.Kind == KindBool:
+		return strconv.FormatBool(d.BoolValue()), true
+	}
+	st := outputStyleFor(ctx, f.needs)
+	var buf [64]byte
+	return string(f.append(buf[:0], d, &st, ctx)), true
 }
 
 // elemType is the element type of an array type.

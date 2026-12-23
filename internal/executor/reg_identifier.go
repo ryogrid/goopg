@@ -1031,6 +1031,9 @@ func IsRegIdentifierTypeName(name string) bool { return isRegIdentifierTypeName(
 // keep their own WIDER list because they also cover oid/cid. M0119-0006 (68th
 // slice).
 func isRegIdentifierTypeName(name string) bool {
+	if len(name) < 7 || name[0]|0x20 != 'r' {
+		return false // most names, and this runs for every value
+	}
 	switch strings.ToLower(name) {
 	case "regproc", "regprocedure", "regclass", "regtype", "regrole", "regcollation",
 		"regnamespace", "regoper", "regoperator", "regconfig", "regdictionary":

@@ -101,8 +101,8 @@ func concatNeedsTypes(ctx *Context, x *optimizer.BinaryOp) bool {
 
 // concatOperands replaces such operands: anytextcat and textanycat are
 // `$1::text || $2`, and an array holds the text of its elements.
-func concatOperands(ctx *Context, x *optimizer.BinaryOp, left, right Datum) (Datum, Datum) {
-	switch concatModeOf(x.Left, x.Right) {
+func concatOperands(ctx *Context, x *optimizer.BinaryOp, mode concatMode, left, right Datum) (Datum, Datum) {
+	switch mode {
 	case concatText:
 		lt, lok := optimizer.ExprResultType(x.Left)
 		rt, rok := optimizer.ExprResultType(x.Right)
@@ -123,10 +123,13 @@ func concatOperands(ctx *Context, x *optimizer.BinaryOp, left, right Datum) (Dat
 	case concatGuess:
 		text := func(e optimizer.Expr, d Datum) Datum {
 			t, ok := optimizer.ExprResultType(e)
-			if !ok || t.IsArray || d.IsNull() || d.Kind == KindBytes || !castNeedsType(ctx, t) {
+			if !ok || t.IsArray || d.IsNull() || d.Kind == KindBytes {
 				return d
 			}
-			return NewStringDatum(castText(ctx, t, d))
+			if s, ok := typedCastText(ctx, t, d); ok {
+				return NewStringDatum(s)
+			}
+			return d
 		}
 		if left.Kind == KindString || right.Kind == KindString {
 			return text(x.Left, left), text(x.Right, right)

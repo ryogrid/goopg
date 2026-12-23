@@ -128,7 +128,7 @@ func checkNullOf(ctx *Context, typ catalog.Type) error {
 // enumInputType finds the enum type typeName stands for, in the session's
 // database first. A built-in name costs no catalog lookup.
 func enumInputType(ctx *Context, typeName string) (*catalog.EnumType, bool) {
-	if ctx == nil || typeName == "" {
+	if ctx == nil || typeName == "" || typeName == "text" {
 		return nil, false
 	}
 	if oid := catalog.TypeNameToOID(typeName); oid != catalog.OIDText || strings.EqualFold(typeName, "text") {
