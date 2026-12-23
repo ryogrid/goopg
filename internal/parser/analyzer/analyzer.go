@@ -2459,7 +2459,7 @@ func resolveColumnRefTypeAt(x *parser.ColumnRef, ctx *scope) (catalog.Type, bool
 				// pointing at the same `*catalog.Table`
 				// would make `t.col` ambiguous.
 				if rel.alias != "" && strings.EqualFold(x.Table, rel.alias) &&
-					(x.Schema == "" || x.Schema == rel.table.Schema) {
+					(x.Schema == "" || rel.table.InSchema(x.Schema)) {
 					matches = append(matches, rel)
 				}
 				continue
@@ -2630,7 +2630,7 @@ func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 			if rel.qualifiedOnly || rel.alias == "" || rel.table == nil {
 				continue
 			}
-			if schema != "" && schema != rel.table.Schema {
+			if schema != "" && !rel.table.InSchema(schema) {
 				continue
 			}
 			// Upstream's guard `strcmp(eref->aliasname, relname) != 0`:
@@ -2650,7 +2650,7 @@ func errorMissingRTE(pos int, schema, table string, ctx *scope) *AnalyzeError {
 }
 
 func scopeRelMatches(rel scopeRel, table, schema string) bool {
-	if schema != "" && schema != rel.table.Schema {
+	if schema != "" && !rel.table.InSchema(schema) {
 		return false
 	}
 	if table == "" {

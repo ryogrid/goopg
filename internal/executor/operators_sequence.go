@@ -1087,6 +1087,7 @@ func boolTextSeq(b bool) string {
 func init() {
 	catalog.SequenceParamsFunc = sequenceParamsForCatalog
 	catalog.ColumnSequenceFunc = func(c *catalog.InMemory, tbl *catalog.Table, column string, dbOid uint32) *catalog.Table {
+		dbOid = catalog.NamespaceDBOid(dbOid) // 0 in a table loaded at start
 		return sequenceRelation(c, columnSequence(c, tbl, column, dbOid), dbOid)
 	}
 }
