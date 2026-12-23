@@ -1236,8 +1236,8 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)
 		}
-		oldRel := storage.RelFileNode{TblOid: srcTbl.Tablespace, DBOid: srcOid, RelOid: tableFileOID(srcTbl), Fork: storage.MainFork}
-		newRel := storage.RelFileNode{TblOid: newTbl.Tablespace, DBOid: newOid, RelOid: tableFileOID(newTbl), Fork: storage.MainFork}
+		oldRel := storage.RelFileNode{TblOid: srcTbl.Tablespace, DBOid: srcOid, RelOid: srcTbl.FileOID(), Fork: storage.MainFork}
+		newRel := storage.RelFileNode{TblOid: newTbl.Tablespace, DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for table %q: %w", srcTbl.Name, err)
@@ -1271,15 +1271,6 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		}
 	}
 	return nil
-}
-
-// tableFileOID is the relation-file OID of a table: its relfilenode when a
-// rewrite gave it one, else its OID.
-func tableFileOID(t *catalog.Table) uint32 {
-	if t.RelFileNodeOID != 0 {
-		return t.RelFileNodeOID
-	}
-	return t.OID
 }
 
 // cloneTemplateTable copies a template table into database newOid: every
@@ -1478,8 +1469,8 @@ func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog
 		newTbl.View = srcMV.View
 		newTbl.ViewDef = srcMV.ViewDef
 		copyRelationOwner(im, srcMV, newTbl)
-		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.OID, Fork: storage.MainFork}
-		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.OID, Fork: storage.MainFork}
+		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.FileOID(), Fork: storage.MainFork}
+		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("copying relation file for materialized view %q: %w", srcMV.Name, err)

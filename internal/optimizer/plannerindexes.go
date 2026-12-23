@@ -11,11 +11,11 @@ import "github.com/goopg/goopg/internal/catalog"
 func plannerIndexes(cat catalog.Catalog, tbl *catalog.Table) []*catalog.Index {
 	all := cat.IndexesOnTable(tbl)
 	for i, idx := range all {
-		if idx != nil && idx.Invalid {
+		if idx != nil && (idx.Invalid || idx.Order.Wrong()) {
 			out := make([]*catalog.Index, 0, len(all)-1)
 			out = append(out, all[:i]...)
 			for _, rest := range all[i+1:] {
-				if rest == nil || !rest.Invalid {
+				if rest == nil || !rest.Invalid && !rest.Order.Wrong() {
 					out = append(out, rest)
 				}
 			}

@@ -129,10 +129,11 @@ func relationDefsEqual(a, b *RelationDef) bool {
 // goes out again.
 func (s *CatalogSnapshot) CurrentAt(r storage.RelFileNode, lsn uint64) (def *RelationDef, changed, ok bool) {
 	if s.live != nil && lsn != 0 && r.RelOid >= catalog.FirstNormalObjectId {
-		if h := relationDefAt(s.live, r.RelOid, lsn); h != nil {
+		relid := s.live.RelidByRelfilenumber(r)
+		if h := relationDefAt(s.live, relid, lsn); h != nil {
 			s.mu.Lock()
-			prev := s.rels[r.RelOid]
-			s.rels[r.RelOid] = h
+			prev := s.rels[relid]
+			s.rels[relid] = h
 			s.mu.Unlock()
 			return h, prev == nil || !relationDefsEqual(prev, h), true
 		}

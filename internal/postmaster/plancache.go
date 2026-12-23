@@ -26,6 +26,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/goopg/goopg/internal/executor"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -50,9 +51,17 @@ type planCache struct {
 	doorkeeper [planCacheDoorkeeperSize]atomic.Uint64
 }
 
+// cachedPlan is a plan with the relations it uses and the lock epoch it was
+// planned at (executor.LockPlan).
+type cachedPlan struct {
+	node  optimizer.Node
+	rels  []optimizer.PlanRelation
+	epoch uint64
+}
+
 type planCacheShard struct {
 	mu      sync.RWMutex
-	entries map[string]optimizer.Node
+	entries map[string]cachedPlan
 	// order tracks insertion order for simple FIFO eviction.
 	order []string
 }
@@ -60,7 +69,7 @@ type planCacheShard struct {
 func newPlanCache() *planCache {
 	pc := &planCache{}
 	for i := range pc.shards {
-		pc.shards[i].entries = make(map[string]optimizer.Node, planCacheMaxPerShard)
+		pc.shards[i].entries = make(map[string]cachedPlan, planCacheMaxPerShard)
 		pc.shards[i].order = make([]string, 0, planCacheMaxPerShard)
 	}
 	return pc
@@ -121,17 +130,23 @@ func (pc *planCache) admit(key string) bool {
 	return pc.doorkeeper[h&planCacheDoorkeeperMask].Swap(h) == h
 }
 
-// Get returns the cached plan for key, or (nil, false) if not present.
-func (pc *planCache) Get(key string) (optimizer.Node, bool) {
+// Get returns the cached plan for key, or (nil, nil, false) if there is none
+// or a table may have been altered since it was made: an entry can be stored
+// after the Invalidate of a statement whose change it does not have yet.
+func (pc *planCache) Get(key string) (optimizer.Node, []optimizer.PlanRelation, bool) {
 	s := &pc.shards[shardIndex(key)]
 	s.mu.RLock()
-	node, ok := s.entries[key]
+	e, ok := s.entries[key]
 	s.mu.RUnlock()
-	return node, ok
+	if !ok || e.epoch != executor.ExclusiveLockEpoch() {
+		return nil, nil, false
+	}
+	return e.node, e.rels, true
 }
 
-// Put stores node under key. If the shard is full, the oldest entry is evicted.
-func (pc *planCache) Put(key string, node optimizer.Node) {
+// Put stores node, planned after the lock epoch was epoch, under key. If the
+// shard is full, the oldest entry is evicted.
+func (pc *planCache) Put(key string, node optimizer.Node, epoch uint64) {
 	// Admission filter first: this is the whole point, so it must run BEFORE
 	// the shard write lock is taken. Skipping a Put is always safe — the key
 	// maps deterministically to the same plan, so a skipped store loses at
@@ -139,6 +154,7 @@ func (pc *planCache) Put(key string, node optimizer.Node) {
 	if !pc.admit(key) {
 		return
 	}
+	e := cachedPlan{node, optimizer.PlanRelations(node), epoch}
 	s := &pc.shards[shardIndex(key)]
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -151,7 +167,7 @@ func (pc *planCache) Put(key string, node optimizer.Node) {
 		}
 		s.order = append(s.order, key)
 	}
-	s.entries[key] = node
+	s.entries[key] = e
 }
 
 // Invalidate drops all cached entries. Called after DDL statements to

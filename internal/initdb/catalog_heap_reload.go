@@ -4573,7 +4573,7 @@ func (r *Runtime) RefreshSequenceAfterReplay(rel storage.RelFileNode) {
 	if !ok || cat == nil || r.StorageMgr == nil {
 		return
 	}
-	tbl, dbOid, ok := cat.LookupTableByOIDAllDBs(rel.RelOid)
+	tbl, dbOid, ok := cat.LookupTableByOIDAllDBs(cat.RelidByRelfilenumber(rel))
 	if !ok || tbl == nil || !tbl.IsSequence {
 		return
 	}
