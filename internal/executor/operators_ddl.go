@@ -4104,60 +4104,9 @@ afterExistsCheck:
 			return false, nil
 		}
 		addCol := func(c parser.ColumnDef) error {
-			// BuildDescForRelation: USAGE on every column type (M0148-0001j3).
-			if err := checkTypeUsage(o.ctx, c.Type.Name); err != nil {
+			col, err := o.columnFromDef(s.Name.Name, c)
+			if err != nil {
 				return err
-			}
-			resolvedType, declaredTypeName, rerr := resolveDomainColumnType(o.ctx, catalog.Type{Name: strings.ToLower(c.Type.Name), Args: c.Type.Args}, c.Type.Schema, c.Type.Pos())
-			if rerr != nil {
-				return rerr
-			}
-			typeName, columnArgs := resolvedType.Name, resolvedType.Args
-			serialTyp := strings.ToLower(c.Type.Name)
-			isSerialCol := serialTyp == "serial" || serialTyp == "serial4" ||
-				serialTyp == "bigserial" || serialTyp == "serial8" ||
-				serialTyp == "smallserial" || serialTyp == "serial2"
-			col := catalog.Column{
-				Name:              c.Name,
-				Type:              catalog.Type{Name: typeName, Args: append([]int64(nil), columnArgs...), IsArray: c.Type.IsArray},
-				DeclaredTypeName:  declaredTypeName,
-				NotNull:           c.NotNull || c.IdentityColumn || isSerialCol,
-				GeneratedExpr:     c.GeneratedExpr,
-				GeneratedAlways:   c.GeneratedAlways,
-				GeneratedVirtual:  c.GeneratedVirtual,
-				DefaultExpr:       c.DefaultExpr,
-				IdentityColumn:    c.IdentityColumn,
-				IdentityAlways:    c.IdentityAlways,
-				IdentityStart:     c.IdentityStart,
-				IdentityIncrement: c.IdentityIncrement,
-				IdentityMin:       c.IdentityMin,
-				IdentityMax:       c.IdentityMax,
-				IdentityCache:     c.IdentityCache,
-				IdentityCycle:     c.IdentityCycle,
-				Compression:       c.Compression,
-				Collation:         c.Collation,
-				FDWOptions:        newOptions(c.FDWOptions),
-				Storage:           c.Storage,
-			}
-			// A declared STORAGE mode must be compatible with the column type's
-			// intrinsic storage: a non-plain mode on a plain-storage type (e.g.
-			// int) is 0A000 — GetAttributeStorage (tablecmds.c:22082-22112).
-			// M0134-0002 C2 slice 9.
-			if verr := validateColumnStorage(o.ctx.Catalog, col); verr != nil {
-				return verr
-			}
-			// A declared COMPRESSION method must be "pglz"/"lz4" and the column
-			// type must be TOAST-aware — GetAttributeCompression
-			// (tablecmds.c:22043-22076). M0134-0105.
-			if verr := validateColumnCompression(o.ctx.Catalog, col); verr != nil {
-				return verr
-			}
-			// An inline `COLLATE` clause on a non-collatable column type (e.g.
-			// `a int COLLATE "C"`) is 42804 — transformColumnType
-			// (parse_utilcmd.c:4044-4067) rejects it before the collation name is
-			// even resolved. M0134-0101.
-			if verr := validateColumnCollation(c.Collation, c.Type.Name, typeName, c.Pos()); verr != nil {
-				return verr
 			}
 			merged, err := mergeExplicitColumnIntoInherited(col)
 			if err != nil {
@@ -5666,110 +5615,10 @@ afterExistsCheck:
 	// Uses `cols` (not s.Columns) so LIKE-copied identity columns are also covered.
 	// M0097-0009: creates the sequence so nextval() works for default generation.
 	for _, c := range cols {
-		colTypeLow := strings.ToLower(c.Type.Name)
-		var seqMin, seqMax int64
-		isSerial := false
-		switch colTypeLow {
-		case "serial", "serial4", "int4", "integer", "int":
-			seqMin, seqMax = 1, 2147483647
-			isSerial = colTypeLow == "serial" || colTypeLow == "serial4"
-		case "bigserial", "serial8", "int8", "bigint":
-			seqMin, seqMax = 1, 9223372036854775807
-			isSerial = colTypeLow == "bigserial" || colTypeLow == "serial8"
-		case "smallserial", "serial2", "int2", "smallint":
-			seqMin, seqMax = 1, 32767
-			isSerial = colTypeLow == "smallserial" || colTypeLow == "serial2"
-		default:
-			// Unknown type: use int4 range as a safe default for identity columns.
-			if c.IdentityColumn {
-				seqMin, seqMax = 1, 2147483647
-			}
+		if c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name) {
+			seq := strings.ToLower(s.Name.Name) + "_" + strings.ToLower(c.Name) + "_seq"
+			o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: seq}, tbl, c)
 		}
-		if !isSerial && !c.IdentityColumn {
-			continue // only register sequences for serial/identity types
-		}
-		seqName := strings.ToLower(s.Name.Name) + "_" + strings.ToLower(c.Name) + "_seq"
-		seqStart := int64(1)
-		if c.IdentityStart != 0 {
-			seqStart = c.IdentityStart
-		}
-		// Honour the remaining identity sequence options (INCREMENT BY / MINVALUE /
-		// MAXVALUE / CACHE / CYCLE) so pg_dump's ADD GENERATED ... AS IDENTITY (...)
-		// round-trips the non-default values, not just START WITH. nil → type/PG
-		// default (serial columns never set these). DU-002 (pg_dump 002–010).
-		seqIncrement := int64(1)
-		if c.IdentityIncrement != nil {
-			seqIncrement = *c.IdentityIncrement
-		}
-		if c.IdentityMin != nil {
-			seqMin = *c.IdentityMin
-		}
-		if c.IdentityMax != nil {
-			seqMax = *c.IdentityMax
-		}
-		saveSequences(o.ctx, false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), seqName)
-		RegisterSequence(seqName, seqStart, seqIncrement, seqMin, seqMax, c.IdentityCycle, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		if c.IdentityCache != nil {
-			SetSequenceCache(seqName, *c.IdentityCache, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		}
-		// Set the data type so information_schema.sequences shows the correct type
-		// AND pg_dump computes the right default min/max. The base-integer aliases
-		// (int2/smallint, int8/bigint) only reach here for IDENTITY columns (serial
-		// columns use the serialN spellings); without them a `bigint GENERATED AS
-		// IDENTITY` sequence got seqtypid=int4, so pg_dump's default_maxv was
-		// INT32_MAX and it emitted a spurious `MAXVALUE 9223372036854775807` instead
-		// of `NO MAXVALUE`. Mirrors the seqMin/seqMax switch above. DU-002 slice 120.
-		var seqDataType string
-		switch colTypeLow {
-		case "smallserial", "serial2", "int2", "smallint":
-			seqDataType = "smallint"
-		case "bigserial", "serial8", "int8", "bigint":
-			seqDataType = "bigint"
-		default:
-			seqDataType = "integer"
-		}
-		SetSequenceDataType(seqName, seqDataType, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		// Record implicit ownership so DROP TABLE cascades to this sequence.
-		SetSequenceOwnedBy(seqName, strings.ToLower(s.Name.Name)+"."+strings.ToLower(c.Name), catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		// A SERIAL or IDENTITY column's backing sequence must be discoverable by
-		// pg_dump (relkind='S' in pg_class + its pg_depend row), so give it a catalog
-		// IsSequence relation just like an explicit CREATE SEQUENCE. A serial
-		// sequence's OWNED-BY link is AUTO ('a'), so pg_dump dumps it as a standalone
-		// CREATE SEQUENCE + ALTER SEQUENCE OWNED BY + a column SET DEFAULT
-		// nextval(...) (vs an identity column's INTERNAL 'i' ADD GENERATED form).
-		// M0110-0001 (slice 120 identity, slice 121 serial).
-		if c.IdentityColumn || isSerial {
-			// M0146-0039: the implicit sequence takes the table's persistence
-			// (generateSerialExtraStmts: seqstmt->sequence->relpersistence =
-			// the table's), so a TEMP table's serial is a TEMP sequence.
-			if tbl.Temp {
-				SetSequenceTemporary(seqName, true, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-			}
-			// An UNLOGGED table's serial / identity sequence is unlogged too
-			// (generateSerialExtraStmts copies the relpersistence), so a crash
-			// restart resets it with the table (M0149-0003). The persistence
-			// goes into the one pg_class row createSeqCatalogTable writes
-			// (M0149-0077e).
-			o.createSeqCatalogTable(parser.ObjectName{Schema: s.Name.Schema, Name: seqName}, seqName, tbl.Temp, tbl.Unlogged)
-		}
-		// Restart persistence: mark which column this implicit sequence backs
-		// (the serial spelling / identity kind — replay restores the column's
-		// catalog markers, which pg_attribute cannot carry because it stores
-		// the PG-canonical base integer atttypid), then WAL-log the full
-		// sequence state. See RecordKindSequenceState (wal/recovery.go).
-		var identKind byte
-		if c.IdentityColumn {
-			identKind = 1
-			if c.IdentityAlways {
-				identKind = 2
-			}
-		}
-		spelling := ""
-		if isSerial {
-			spelling = colTypeLow
-		}
-		SetSequenceColumnMarker(seqName, spelling, identKind, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		WALLogSequenceState(o.ctx, seqName)
 	}
 
 	// If PARTITION BY, annotate the table with partition metadata
@@ -11050,12 +10899,17 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			return foreignTableConstraint(kind, act.Pos())
 		}
 	}
-	for _, act := range s.Actions {
+	actions := s.Actions
+	for i := 0; i < len(actions); i++ {
+		act := actions[i]
 		switch act.Kind {
 		case parser.AlterTableAddColumn:
-			if err := o.execAlterTableAddColumn(s, tbl, act); err != nil {
+			more, err := o.execAlterTableAddColumn(s, tbl, act)
+			if err != nil {
 				return err
 			}
+			// The constraints of the new columns come after all other actions.
+			actions = append(actions[:len(actions):len(actions)], more...)
 		case parser.AlterTableAddPrimaryKey:
 			if !s.Only {
 				if err := o.uniqueOnForeignPartition(tbl); err != nil {
@@ -11164,6 +11018,8 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				NotValid:        act.NotValid,
 				MatchFull:       act.MatchFull,
 				NotEnforced:     act.FKNotEnforced,
+
+				InitiallyDeferred: act.InitiallyDeferred,
 			}
 			// 23503 existing-row scan: unless NOT VALID, ADD FOREIGN KEY validates
 			// existing rows before registering (validateForeignKeyConstraint,
@@ -13781,353 +13637,6 @@ func (o *ddlOp) execAlterTableResetReloptions(tbl *catalog.Table, act parser.Alt
 	}
 }
 
-func (o *ddlOp) execAlterTableAddColumn(stmt *parser.AlterTableStmt, tbl *catalog.Table, act parser.AlterTableAction) error {
-	col := act.Column
-	if len(col.FDWOptions) > 0 && tbl.ForeignServerName == "" {
-		return notForeignTable(tbl.Name)
-	}
-	// M0134-0183: a typed table (`CREATE TABLE ... OF type`) may not gain a
-	// column outside its defining composite type. This is the FIRST check in
-	// ATPrepAddColumn (postgres/src/backend/commands/tablecmds.c:7200-7203),
-	// which runs in PG's separate prep pass before ATExecAddColumn's checks
-	// below — so it must precede the partition-child and system-column
-	// checks here too. 42809 ERRCODE_WRONG_OBJECT_TYPE, no errposition.
-	if tbl.OfTypeOID != 0 {
-		return &ExecError{Code: "42809", Pos: 0, Message: "cannot add column to typed table"}
-	}
-	// ATExecAddColumn: USAGE on the new column's type (M0148-0001j3).
-	if err := checkTypeUsage(o.ctx, col.Type.Name); err != nil {
-		return err
-	}
-	// M0134-0002 C9 residual (S1): PG refuses ADD COLUMN on a partition child
-	// with 42809 ERRCODE_WRONG_OBJECT_TYPE, no errdetail, no errhint, Pos 0.
-	// This is the FIRST check in ATExecAddColumn — before the system-column
-	// collision check and before the if-not-exists NOTICE — gated on
-	// `relispartition && !recursing` (postgres/src/backend/commands/
-	// tablecmds.c:7247-7250). IsPartitionChild consults the live
-	// partitionChildren map, so it covers BOTH CREATE TABLE … PARTITION OF and
-	// ALTER TABLE … ATTACH PARTITION — Table.PartitionParentOID is 0 for the
-	// latter (the regress part_2 is ATTACHed), so that field must not gate this.
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && im.IsPartitionChild(tbl.OID) {
-		return &ExecError{Code: "42809", Pos: 0, Message: "cannot add column to a partition"}
-	}
-	// M0134-0002 C8: PG rejects ADD COLUMN whose name collides with a system
-	// column (check_for_column_name_collision, postgres/src/backend/commands/
-	// tablecmds.c:7670-7674 — attnum <= 0 test). Exact, case-sensitive. Pos is
-	// left 0: the PG ereport carries no errposition, so psql renders no LINE 1.
-	if isSystemColumn(col.Name) {
-		return &ExecError{Code: "42701", Pos: 0,
-			Message: fmt.Sprintf("column name %q conflicts with a system column name", col.Name)}
-	}
-	// M0134-0002 C2: `ADD COLUMN IF NOT EXISTS` on an existing column emits
-	// PG's NOTICE and skips instead of raising 42701. Mirrors
-	// check_for_column_name_collision's if_not_exists branch
-	// (postgres/src/backend/commands/tablecmds.c:7677-7684): the system-column
-	// collision check above still errors first (attnum <= 0 test), exactly as
-	// PG does even with if_not_exists set.
-	if act.IfExists {
-		if _, exists := o.ctx.Catalog.LookupColumn(tbl, col.Name); exists {
-			o.ctx.AddNotice(fmt.Sprintf("column %q of relation %q already exists, skipping", col.Name, tbl.Name))
-			return nil
-		}
-	}
-	// M0134-0002 C9: `ADD COLUMN ... ONLY` on a parent that has children is
-	// refused — the addition would put the children out of step. Mirrors
-	// ATExecAddColumn's `children && !recurse` refusal
-	// (postgres/src/backend/commands/tablecmds.c:7596-7603); children covers
-	// both INHERITS children and PARTITION OF partitions (pg_inherits). PG emits
-	// no errposition here, so Pos is 0. 42P16.
-	if stmt.Only && o.hasInheritanceChildren(tbl) {
-		return &ExecError{Code: "42P16", Pos: 0, Message: "column must be added to child tables too"}
-	}
-	// M0134-0085: PostgreSQL has no "empty tables only" restriction for
-	// `ADD COLUMN ... NOT NULL` at all (postgres/src/backend/commands/
-	// tablecmds.c ATExecAddColumn, ~7217-7500) — that error string does not
-	// exist anywhere in the PG source. With a constant DEFAULT, ATExecAddColumn
-	// records attmissingval (the "fast default" backfill goopg already
-	// implements below via constDefaultDatum/MissingValue) and NOT NULL is
-	// satisfied for every pre-existing row without a rewrite or scan. Only
-	// when NO usable default exists does PG have to validate the constraint
-	// against existing data, and even then it raises a different, later
-	// error ("column %s of relation %s contains null values",
-	// tablecmds.c:6458) rather than refusing outright — so the guard here
-	// must gate on "no fast-default value", not on "table is non-empty".
-	colTypeForDefault := catalog.Type{Name: strings.ToLower(col.Type.Name), Args: append([]int64(nil), col.Type.Args...)}
-	addColMissingValue, hasAddColMissingValue := Datum{}, false
-	if col.DefaultExpr != nil {
-		if d, ok := constDefaultDatum(col.DefaultExpr, colTypeForDefault); ok && !d.IsNull() {
-			addColMissingValue, hasAddColMissingValue = d, true
-		}
-	}
-	if col.NotNull && !hasAddColMissingValue {
-		n, err := o.heapBlocks(tbl)
-		if err != nil {
-			return &ExecError{Code: "XX000", Pos: act.Pos(), Message: err.Error()}
-		}
-		if n > 0 {
-			return &ExecError{Code: "0A000", Pos: act.Pos(), Message: "ALTER TABLE ADD COLUMN ... NOT NULL is only supported on empty tables"}
-		}
-		// M0134-0005n D2: an explicit inline `CONSTRAINT name NOT NULL` name
-		// already used on this relation is 42710 ERRCODE_DUPLICATE_OBJECT
-		// (postgres/src/backend/catalog/heap.c:AddRelationNewConstraints,
-		// ~:2641-2652, the ConstraintNameIsUsed check inside CONSTR_NOTNULL).
-		// Raised BEFORE the column is added so a rejected statement leaves no
-		// phantom column. goopg's parser keeps the name inline on the
-		// ColumnDef rather than splitting it into a synthesized
-		// AT_AddConstraint subcommand the way PG's parse_utilcmd.c does.
-		if col.NotNullConstraintName != "" && o.fkConstraintNameInUse(tbl, col.NotNullConstraintName) {
-			// heap.c:2645-2652 (ConstraintNameIsUsed check) — bare ereport,
-			// no errposition. M0134-0005w Part A.
-			return &ExecError{Code: "42710", Pos: 0,
-				Message: fmt.Sprintf("constraint %q for relation %q already exists", col.NotNullConstraintName, tbl.Name)}
-		}
-	}
-	newColType, newColDeclared, rerr := resolveDomainColumnType(o.ctx, colTypeForDefault, col.Type.Schema, col.Type.Pos())
-	if rerr != nil {
-		return rerr
-	}
-	if col.DefaultExpr, rerr = bindTreeOperators(o.ctx, col.DefaultExpr, exprScope{}, "a default expression"); rerr != nil {
-		return rerr
-	}
-	if rerr = rejectGeneratedOperators(o.ctx, col.GeneratedExpr, append(slices.Clone(tbl.Columns), catalog.Column{Name: col.Name, Type: newColType})); rerr != nil {
-		return rerr
-	}
-	newCol := catalog.Column{
-		Name:             col.Name,
-		Type:             newColType,
-		DeclaredTypeName: newColDeclared,
-		NotNull:          col.NotNull,
-		DefaultExpr:      col.DefaultExpr,
-	}
-	if len(col.FDWOptions) > 0 {
-		if newCol.FDWOptions, rerr = o.alterForeignOptions(tbl, fdwOptionsCatalogAttribute, nil, col.FDWOptions); rerr != nil {
-			return rerr
-		}
-	}
-	// "Fast default" backfill (mirrors PostgreSQL's attmissingval): when the
-	// new column has a constant DEFAULT, evaluate it once at ALTER time and
-	// record the Datum on the column. The heap decoder uses it to fill the
-	// column for rows that pre-date this ALTER (storedNatts < new ordinal),
-	// so existing rows surface the default without a table rewrite. M0097-0077.
-	if hasAddColMissingValue {
-		newCol.MissingValue = addColMissingValue
-	}
-	notNullName := col.NotNullConstraintName
-	if notNullName == "" {
-		notNullName = strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_not_null"
-	}
-	if err := o.addColumnRecursive(tbl, newCol, act, stmt, notNullName, true); err != nil {
-		return err
-	}
-	// M0134-0005n D2: register the NamedNotNullConstraint row that ADD
-	// COLUMN ... NOT NULL previously never created (design doc §18.6/§21.5).
-	// PG registers a pg_constraint contype='n' row for both the named and
-	// the unnamed inline form (postgres/src/backend/catalog/
-	// heap.c:AddRelationNewConstraints, CONSTR_NOTNULL branch); the
-	// synthesised name matches the spelling every other goopg NOT-NULL path
-	// already produces.
-	if col.NotNull {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			tbl.AddNotNull(notNullName, col.Name, im.AllocOID(), col.NotNullNoInherit, false, true, 0)
-		}
-	}
-	// M0130-S3: sync the new column set to the pg_attribute heap so a
-	// PG standby (and a goopg restart) see the added column. Same
-	// delete-old-rows + re-sync pattern as every other ALTER TABLE path.
-	if catalogHeapSyncAvailable(o.ctx) {
-		if err := o.ctx.MaterializeWriterXID(); err == nil {
-			xmax := o.ctx.Tx.XID
-			for _, dbOid := range tableCatalogDBOids(o.ctx) {
-				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-			}
-		}
-		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-			return fmt.Errorf("DDL catalog sync: %w", syncErr)
-		}
-	}
-	// M0106-0011: ALTER TABLE ADD COLUMN mutates the relation's
-	// pg_attribute row set and bumps pg_class.relnatts. Flag the txn
-	// so the commit-time xact-marker hook unlinks + regenerates
-	// pg_internal.init; a stale init file would keep a PG18 standby
-	// reading the pre-ALTER attribute count.
-	if o.ctx.TxnMgr != nil {
-		o.ctx.TxnMgr.SetRelcacheInvalPending()
-	}
-	return nil
-}
-
-// addColumnRecursive applies a `catalog.AddColumn` to tbl and every
-// transitive inheritance / partition child. Mirrors PostgreSQL's
-// `ATAddColumn` recursion: a child that already has a same-named column
-// is silently skipped (PG attaches by name + type-compatibility merge);
-// goopg v0 just treats "already exists" as a no-op so subsequent SELECTs
-// project the inherited column rather than erroring. M0097-0077.
-func (o *ddlOp) addColumnRecursive(tbl *catalog.Table, col catalog.Column, act parser.AlterTableAction, stmt *parser.AlterTableStmt, notNullName string, isRoot bool) error {
-	o.recordAddColumnUndo(tbl)
-	if _, err := o.ctx.Catalog.AddColumn(tbl, col, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
-		if !strings.Contains(strings.ToLower(err.Error()), "already exists") {
-			return &ExecError{Code: "XX000", Pos: stmt.Pos(), Message: err.Error()}
-		}
-		// "Already exists" on the root (named) relation is a genuine user
-		// error — 42701 duplicate_column, matching PostgreSQL. On a recursed
-		// inheritance/partition child it's the column-merge case PG accepts
-		// silently: the child keeps its existing same-named column and the
-		// ADD becomes a no-op there. M0097-0077.
-		if isRoot {
-			return &ExecError{Code: "42701", Pos: act.Pos(), Message: err.Error()}
-		}
-	} else if !isRoot && col.NotNull && !act.Column.NotNullNoInherit {
-		// The child inherits the constraint with the column, name included.
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			tbl.AddNotNull(notNullName, col.Name, im.AllocOID(), false, false, false, 1)
-		}
-	}
-	if !isRoot && catalogHeapSyncAvailable(o.ctx) {
-		// A recursed child's pg_attribute / pg_class rows are re-synced
-		// like the root's (the caller syncs the root), so pg_attribute
-		// scans — and pg_dump — see the inherited column. M0149-0061g.
-		if err := o.ctx.MaterializeWriterXID(); err == nil {
-			xmax := o.ctx.Tx.XID
-			for _, dbOid := range tableCatalogDBOids(o.ctx) {
-				deleteCatalogRowsForOID(o.ctx, dbOid, tbl.OID, xmax)
-			}
-		}
-		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
-			return fmt.Errorf("DDL catalog sync: %w", syncErr)
-		}
-	}
-	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		// Partitions too (ATExecAddColumn recurses through
-		// find_inheritance_children, which lists both): the partitions
-		// of a partitioned table did not get the new column, and rows
-		// routed into them lost it. M0149-0061g.
-		children := append(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))...)
-		seen := map[uint32]bool{}
-		for _, child := range children {
-			if child == nil || seen[child.OID] {
-				continue
-			}
-			seen[child.OID] = true
-			childCol := col
-			childCol.Inherited = true
-			childCol.FDWOptions = nil
-			if err := o.addColumnRecursive(child, childCol, act, stmt, notNullName, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// constDefaultDatum evaluates a constant DEFAULT expression — the kinds
-// PostgreSQL records as `attmissingval`-eligible — against the column's
-// declared type. Returns (zero, false) for non-constant or unsupported
-// expressions; the caller then falls back to "decode missing trailing
-// columns as NULL". Handles bare literals plus unary `-` over numeric
-// literals (so `DEFAULT -1` survives). Cast wrappers (`CAST(x AS T)`)
-// are unwrapped — the target type comes from the column anyway. M0097-0077.
-func constDefaultDatum(e parser.Expr, t catalog.Type) (Datum, bool) {
-	switch v := e.(type) {
-	case *parser.NullConst:
-		return NullDatum, true
-	case *parser.BooleanConst:
-		if v.Value {
-			return Datum{Kind: KindBool, Int: 1}, true
-		}
-		return Datum{Kind: KindBool, Int: 0}, true
-	case *parser.IntegerConst:
-		return integerConstAsType(v.Value, t)
-	case *parser.NumericConst:
-		return numericConstAsType(v.Value, t)
-	case *parser.StringConst:
-		return stringConstAsType(v.Value, t)
-	case *parser.UnaryOp:
-		if v.Op != parser.OpUnaryNeg {
-			return Datum{}, false
-		}
-		switch inner := v.Operand.(type) {
-		case *parser.IntegerConst:
-			return integerConstAsType(-inner.Value, t)
-		case *parser.NumericConst:
-			s := inner.Value
-			if strings.HasPrefix(s, "-") {
-				s = s[1:]
-			} else {
-				s = "-" + s
-			}
-			return numericConstAsType(s, t)
-		}
-	}
-	return Datum{}, false
-}
-
-func integerConstAsType(v int64, t catalog.Type) (Datum, bool) {
-	switch strings.ToLower(t.Name) {
-	case "int2", "int4", "int8", "smallint", "integer", "int", "bigint", "oid":
-		return Datum{Kind: KindInt, Int: v}, true
-	case "bool", "boolean":
-		if v == 0 {
-			return Datum{Kind: KindBool, Int: 0}, true
-		}
-		return Datum{Kind: KindBool, Int: 1}, true
-	case "numeric", "decimal":
-		return Datum{Kind: KindNumeric, Int: v, Scale: 0}, true
-	case "float4", "float8", "real", "double precision", "double":
-		return Datum{Kind: KindNumeric, Int: v, Scale: 0}, true
-	case "text", "varchar", "bpchar", "char", "name":
-		s := strconv.FormatInt(v, 10)
-		return Datum{Kind: KindString, Buf: []byte(s)}, true
-	}
-	return Datum{}, false
-}
-
-func numericConstAsType(s string, t catalog.Type) (Datum, bool) {
-	switch strings.ToLower(t.Name) {
-	case "int2", "int4", "int8", "smallint", "integer", "int", "bigint", "oid":
-		// Reject if it has a decimal point — let it route through NUMERIC
-		// instead so we don't silently truncate.
-		if strings.ContainsAny(s, ".eE") {
-			return Datum{}, false
-		}
-		n, err := strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			return Datum{}, false
-		}
-		return Datum{Kind: KindInt, Int: n}, true
-	case "numeric", "decimal", "float4", "float8", "real", "double precision", "double":
-		// Parse mantissa+scale: split on the decimal point. Scientific
-		// notation (1e9) is not handled here — caller leaves MissingValue
-		// nil and decoder falls back to NULL (rare for DEFAULT).
-		if strings.ContainsAny(s, "eE") {
-			return Datum{}, false
-		}
-		neg := strings.HasPrefix(s, "-")
-		if neg {
-			s = s[1:]
-		}
-		dot := strings.IndexByte(s, '.')
-		var mantissaStr string
-		var scale int16
-		if dot < 0 {
-			mantissaStr = s
-		} else {
-			mantissaStr = s[:dot] + s[dot+1:]
-			scale = int16(len(s) - dot - 1)
-		}
-		n, err := strconv.ParseInt(mantissaStr, 10, 64)
-		if err != nil {
-			return Datum{}, false
-		}
-		if neg {
-			n = -n
-		}
-		return Datum{Kind: KindNumeric, Int: n, Scale: scale}, true
-	case "text", "varchar", "bpchar", "char", "name":
-		return Datum{Kind: KindString, Buf: []byte(s)}, true
-	}
-	return Datum{}, false
-}
-
 // execIndexSetStatistics validates ALTER INDEX name ALTER COLUMN N SET STATISTICS value.
 // Raises appropriate errors matching PostgreSQL behaviour:
 //   - column N is a non-expression key column → cannot alter statistics on non-expression column
@@ -14166,16 +13675,6 @@ func (o *ddlOp) execIndexSetStatistics(idxRelName string, idx *catalog.Index, ac
 		Message: fmt.Sprintf("cannot alter statistics on included column %q of index %q", inclColName, idxRelName)}
 }
 
-func stringConstAsType(s string, t catalog.Type) (Datum, bool) {
-	switch strings.ToLower(t.Name) {
-	case "text", "varchar", "bpchar", "char", "name":
-		return Datum{Kind: KindString, Buf: []byte(s)}, true
-	case "bytea":
-		return Datum{Kind: KindBytes, Buf: []byte(s)}, true
-	}
-	return Datum{}, false
-}
-
 func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.AlterTableAction, only bool) error {
 	if o.ctx.Pool == nil {
 		return &ExecError{Code: "XX000", Pos: act.Pos(), Message: "ALTER TABLE ADD PRIMARY KEY requires Pool in Context"}
@@ -14199,7 +13698,7 @@ func (o *ddlOp) execAlterTableAddPrimaryKey(tbl *catalog.Table, act parser.Alter
 		return ee
 	}
 	if o.ctx.Catalog.HasPrimaryKey(tbl) {
-		return &ExecError{Code: "42P16", Pos: act.Pos(), Message: fmt.Sprintf("multiple primary keys for table %q are not allowed", tbl.QualifiedName())}
+		return &ExecError{Code: "42P16", Message: fmt.Sprintf("multiple primary keys for table %q are not allowed", tbl.Name)}
 	}
 	// PRIMARY KEY USING INDEX name — adopt an existing unique index as the
 	// PK's backing index instead of building a new one.
@@ -16926,6 +16425,7 @@ func btreeBuildKeyDescription(idx *catalog.Index, cols []*catalog.Column, row Ro
 // tuplesortvariants.c:1686-1693) over the sorted entries.
 
 func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols []*catalog.Column, keyExprs []optimizer.Expr, unique, checkDup, nullsNotDistinct bool, indexName string, pos int, predExpr optimizer.Expr) ([]nbtree.BulkEntry, error) {
+	indexName = strings.TrimPrefix(indexName, tbl.Schema+".") // PG names the relation only
 	rel := o.ctx.Catalog.RelFileNode(tbl)
 	nBlocks, err := o.ctx.Pool.NBlocks(rel)
 	if err != nil {

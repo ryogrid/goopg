@@ -2,6 +2,7 @@ package executor
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 
@@ -319,7 +320,7 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 		}
 		for _, g := range poc.ColGeneratedExprs {
 			if err == nil {
-				err = rejectGeneratedOperators(o.ctx, g.Expr, cols)
+				err = checkGeneratedExpr(o.ctx, g.Expr, cols)
 			}
 		}
 	}
@@ -330,7 +331,7 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 		if cols[i].DefaultExpr, err = bindTreeOperators(o.ctx, cols[i].DefaultExpr, exprScope{}, "a default expression"); err != nil {
 			return err
 		}
-		if err = rejectGeneratedOperators(o.ctx, cols[i].GeneratedExpr, cols); err != nil {
+		if err = checkGeneratedExpr(o.ctx, cols[i].GeneratedExpr, cols); err != nil {
 			return err
 		}
 	}
@@ -344,7 +345,9 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 	return nil
 }
 
-func rejectGeneratedOperators(ctx *Context, sql string, cols []catalog.Column) error {
+// checkGeneratedExpr refuses what cookDefault does in a generation expression.
+// The parsed text gives no position in the statement.
+func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 	if sql == "" {
 		return nil
 	}
@@ -352,7 +355,51 @@ func rejectGeneratedOperators(ctx *Context, sql string, cols []catalog.Column) e
 	if err != nil {
 		return nil // reported where the expression is used
 	}
-	return rejectUserOperators(ctx, e, cols, "generated columns")
+	if err := rejectUserOperators(ctx, e, cols, "generated columns"); err != nil {
+		return err
+	}
+	var refused *ExecError
+	refuse := func(code, message, detail string) (parser.Expr, bool) {
+		if refused == nil {
+			refused = &ExecError{Code: code, Message: message, Detail: detail}
+		}
+		return nil, false
+	}
+	rewriteExprValue(reflect.ValueOf(&e), func(x parser.Expr) (parser.Expr, bool) {
+		switch x := x.(type) {
+		case *parser.ColumnRef:
+			for i := range cols {
+				if cols[i].Name == x.Column && !cols[i].Dropped && cols[i].GeneratedExpr != "" {
+					return refuse("42P17", fmt.Sprintf("cannot use generated column \"%s\" in column generation expression", x.Column),
+						"A generated column cannot reference another generated column.")
+				}
+			}
+			if isSystemColumn(x.Column) && x.Column != "tableoid" {
+				return refuse("42P10", fmt.Sprintf("cannot use system column \"%s\" in column generation expression", x.Column), "")
+			}
+		case *parser.FuncCall:
+			name := strings.ToLower(x.Name.Name)
+			if x.Over != nil {
+				return refuse("42P20", "window functions are not allowed in column generation expressions", "")
+			}
+			if isBuiltinSRF(name) {
+				return refuse("0A000", "set-returning functions are not allowed in column generation expressions", "")
+			}
+			if isKnownAggregate(name) || isUserDefinedAggregate(name, ctx) {
+				return refuse("42803", "aggregate functions are not allowed in column generation expressions", "")
+			}
+		case *parser.SubqueryExpr, *parser.ExistsExpr, *parser.ArraySubqueryExpr:
+			return refuse("0A000", "cannot use subquery in column generation expression", "")
+		}
+		return nil, false
+	}, 0)
+	if refused != nil {
+		return refused
+	}
+	if exprHasNonImmutableFunction(e, ctx.Catalog) {
+		return &ExecError{Code: "42P17", Message: "generation expression is not immutable"}
+	}
+	return nil
 }
 
 // displayOperators prints the qualified operators of a stored expression as
