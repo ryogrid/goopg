@@ -70,6 +70,10 @@ type Manager struct {
 
 	xidgen    XidGen
 	procArray ProcArray
+	// procMu is held to give a transaction its xid or to take it away, and
+	// procSeq is odd meanwhile (changeProcs, readProcs).
+	procMu  sync.Mutex
+	procSeq atomic.Uint64
 
 	// twoPhase is the prepared-transaction registry (twophase_registry.go).
 	twoPhase twoPhaseRegistry
@@ -193,6 +197,36 @@ type Manager struct {
 	// XIDs, and records individually-aborted subxact XIDs. Lazily
 	// initialised on first use. Protected by subxactMu.
 	subxactFields
+}
+
+// changeProcs runs change, which gives a slot its xid or takes it away. Whoever
+// reads the proc array sees all of the change or nothing (ProcArrayLock, and
+// XidGenLock for the xid counter).
+func (m *Manager) changeProcs(change func()) {
+	m.procMu.Lock()
+	m.procSeq.Add(1)
+	change()
+	m.procSeq.Add(1)
+	m.procMu.Unlock()
+}
+
+// readProcs runs read while no xid comes or goes, and again if one did.
+// Transactions then end in one order for all snapshots, and a horizon and a
+// snapshot that is published by read know of each other. Readers take no lock
+// unless they are disturbed too often.
+func (m *Manager) readProcs(read func()) {
+	for range 16 {
+		seq := m.procSeq.Load()
+		if seq&1 == 0 {
+			read()
+			if m.procSeq.Load() == seq {
+				return
+			}
+		}
+	}
+	m.procMu.Lock()
+	defer m.procMu.Unlock()
+	read()
 }
 
 // NewManager returns a fresh manager whose first assigned xid is 3,
@@ -334,7 +368,17 @@ func (m *Manager) ReplicationHorizons() (xmin, catalogXmin storage.TransactionID
 }
 
 // oldestDataXmin is OldestXmin without the logical-slot catalog_xmin floor.
-func (m *Manager) oldestDataXmin() storage.TransactionID {
+func (m *Manager) oldestDataXmin() (result storage.TransactionID) {
+	m.readProcs(func() { result = m.oldestProcXmin() })
+	if src := m.slotXminSource.Load(); src != nil {
+		if sx := (*src)(); sx != 0 && storage.TransactionID(sx) < result {
+			result = storage.TransactionID(sx)
+		}
+	}
+	return result
+}
+
+func (m *Manager) oldestProcXmin() storage.TransactionID {
 	result := storage.TransactionID(m.xidgen.Peek())
 	for i := range m.procArray.slots {
 		s := &m.procArray.slots[i]
@@ -348,11 +392,6 @@ func (m *Manager) oldestDataXmin() storage.TransactionID {
 			result = storage.TransactionID(xmin)
 		}
 	}
-	if src := m.slotXminSource.Load(); src != nil {
-		if sx := (*src)(); sx != 0 && storage.TransactionID(sx) < result {
-			result = storage.TransactionID(sx)
-		}
-	}
 	return result
 }
 
@@ -361,17 +400,19 @@ func (m *Manager) oldestDataXmin() storage.TransactionID {
 // the next xid when none runs. Snapshot xmins and replication slots do not
 // count. A logical slot's catalog_xmin starts and advances from it
 // (CreateInitDecodingContext, LogicalIncreaseXminForSlot). M0149-0036.
-func (m *Manager) OldestRunningXid() storage.TransactionID {
-	result := storage.TransactionID(m.xidgen.Peek())
-	for i := range m.procArray.slots {
-		s := &m.procArray.slots[i]
-		if s.inTxn.Load() == 0 {
-			continue
+func (m *Manager) OldestRunningXid() (result storage.TransactionID) {
+	m.readProcs(func() {
+		result = storage.TransactionID(m.xidgen.Peek())
+		for i := range m.procArray.slots {
+			s := &m.procArray.slots[i]
+			if s.inTxn.Load() == 0 {
+				continue
+			}
+			if xid := s.xid.Load(); xid != 0 && storage.TransactionID(xid) < result {
+				result = storage.TransactionID(xid)
+			}
 		}
-		if xid := s.xid.Load(); xid != 0 && storage.TransactionID(xid) < result {
-			result = storage.TransactionID(xid)
-		}
-	}
+	})
 	return result
 }
 
@@ -510,7 +551,13 @@ func (m *Manager) AssignXID(tx Transaction) (storage.TransactionID, error) {
 		return storage.TransactionID(existing), nil
 	}
 
-	newXID := m.xidgen.Allocate()
+	var newXID storage.TransactionID
+	m.changeProcs(func() {
+		newXID = m.xidgen.Allocate()
+		if newXID <= xidMaxSafe {
+			s.xid.Store(uint64(newXID))
+		}
+	})
 	if newXID == ^storage.TransactionID(0) {
 		return 0, ErrXIDWraparound
 	}
@@ -522,9 +569,9 @@ func (m *Manager) AssignXID(tx Transaction) (storage.TransactionID, error) {
 			^storage.TransactionID(0)-newXID)
 	}
 	if err := m.extendSubtrans(newXID); err != nil {
+		m.changeProcs(func() { s.xid.Store(0) })
 		return 0, err
 	}
-	s.xid.Store(uint64(newXID))
 
 	// M0104-0002: stamp the new top-level XID onto the SSI
 	// bookkeeping object so future slices that key conflict
@@ -609,19 +656,7 @@ func (m *Manager) SnapshotFor(tx Transaction) (Snapshot, error) {
 
 	switch tx.Isolation {
 	case IsolationReadCommitted:
-		snap := m.captureSnapshot()
-		// Update slot xmin to track the lowest seen Xmin for OldestXmin.
-		for {
-			cur := s.xmin.Load()
-			want := uint64(snap.Xmin)
-			if want >= cur {
-				break
-			}
-			if s.xmin.CompareAndSwap(cur, want) {
-				break
-			}
-		}
-		return snap, nil
+		return m.captureSnapshotFor(s), nil
 
 	case IsolationRepeatableRead, IsolationSerializable:
 		// SERIALIZABLE shares snapshot acquisition with RR pending the
@@ -635,9 +670,8 @@ func (m *Manager) SnapshotFor(tx Transaction) (Snapshot, error) {
 				// M0118-0001 (read-only-anomaly-3).
 				m.waitForSafeSnapshot(tx.Handle)
 			}
-			snap := m.captureSnapshot()
+			snap := m.captureSnapshotFor(s)
 			s.firstSnap = &snap
-			s.xmin.Store(uint64(snap.Xmin))
 			// Mark the slot as holding a snapshot pinned for the whole txn: DETACH
 			// PARTITION CONCURRENTLY must wait for such a session to finish (its
 			// snapshot keeps seeing the partition attached). RC sessions never set
@@ -968,8 +1002,10 @@ func (m *Manager) finish(tx Transaction, kind XactMarker, waitLocalFlush bool) e
 		abortedSubs = m.SubxidsOf(xid, false)
 	}
 
-	// Clear the slot.
-	s.xid.Store(0)
+	// Clear the slot (ProcArrayEndTransaction).
+	if xid != storage.InvalidTransactionID {
+		m.changeProcs(func() { s.xid.Store(0) })
+	}
 	s.firstSnap = nil
 	s.pinnedSnap.Store(false)
 	s.xmin.Store(^uint64(0))
@@ -1598,7 +1634,27 @@ func (m *Manager) TakeRelcacheInvalPending() bool {
 
 // captureSnapshot builds a consistent snapshot with a lock-free walk of
 // the proc-array slots.
-func (m *Manager) captureSnapshot() Snapshot {
+func (m *Manager) captureSnapshot() Snapshot { return m.captureSnapshotFor(nil) }
+
+// captureSnapshotFor also publishes the snapshot's xmin in the slot s, whose
+// xmin is the lowest of its transaction's snapshots. No horizon computed at the
+// same time misses it.
+func (m *Manager) captureSnapshotFor(s *procSlot) (snap Snapshot) {
+	m.readProcs(func() {
+		snap = m.scanProcs()
+		if s == nil {
+			return
+		}
+		for want := uint64(snap.Xmin); ; {
+			if cur := s.xmin.Load(); want >= cur || s.xmin.CompareAndSwap(cur, want) {
+				return
+			}
+		}
+	})
+	return snap
+}
+
+func (m *Manager) scanProcs() Snapshot {
 	xmax := m.xidgen.Peek()
 	inProgress := make([]storage.TransactionID, 0, 16)
 	xmin := xmax
@@ -1697,12 +1753,11 @@ func (m *Manager) PinSnapshotAtCommitFence(tx Transaction, insertLSN func() uint
 			finished := m.xactEndFinished.Load()
 			started := m.xactEndStarted.Load()
 			if started == finished {
-				snap := m.captureSnapshot()
+				snap := m.captureSnapshotFor(s)
 				lsn := insertLSN()
 				if m.xactEndStarted.Load() == started {
 					m.fencePending.Add(-1)
 					s.firstSnap = &snap
-					s.xmin.Store(uint64(snap.Xmin))
 					s.pinnedSnap.Store(true)
 					return lsn, nil
 				}
