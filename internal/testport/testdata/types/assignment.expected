@@ -524,3 +524,52 @@ insert into r(b) values (row(1,2)) returning *;
 (1 row)
 
 INSERT 0 1
+set timezone='America/New_York'; set datestyle='SQL, DMY';
+SET
+SET
+create table elems(id int, tza timestamptz[], da date[], ta time[], iva interval[], ba bytea[]);
+CREATE TABLE
+insert into elems values (1, '{"03/07/2020 00:05:06"}');
+INSERT 0 1
+update elems set tza[2] = '09/07/2020' where id=1 returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = '09/07/2020'::timestamptz returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = '09/07/2020'::timestamp returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = '09/07/2020'::date returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = now()-now()+'09/07/2020'::timestamptz returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set da[1] = '09/07/2020', ta[1]='10:11', iva[1]='1 day', ba[1]='\x01' returning da,ta,iva,ba;
+      da      |     ta     |    iva    |    ba     
+--------------+------------+-----------+-----------
+ {09/07/2020} | {10:11:00} | {"1 day"} | {"\\x01"}
+(1 row)
+
+UPDATE 1

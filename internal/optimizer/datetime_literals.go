@@ -179,6 +179,9 @@ func typeLiteral(side *Expr, other Expr, settings PlannerSettings, done map[*Typ
 
 // pinInterval writes out the signs of an interval that IntervalStyle supplies.
 func (s PlannerSettings) pinInterval(value string) string {
+	if s.IntervalStyle == "" {
+		return value
+	}
 	return parser.PinIntervalBody(value, strings.EqualFold(s.IntervalStyle, "sql_standard"))
 }
 

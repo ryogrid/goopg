@@ -292,7 +292,12 @@ func evalArrayAssignSubscript(x *optimizer.FuncCall, slot SlotView, ctx *Context
 	if val.IsNull() {
 		elems[i-1] = "NULL"
 	} else {
-		d, err := typedFieldInput(ctx, catalog.Type{Name: elemType}, string(val.AppendValueText(nil)), x.Pos())
+		d := val
+		if val.Kind == KindString {
+			d, err = typedFieldInput(ctx, catalog.Type{Name: elemType}, val.StringValue(), x.Pos())
+		} else if src := optimizer.ExprType(x.Args[2]).Name; !strings.EqualFold(src, elemType) {
+			d, err = evalCastTyped(val, elemType, src, x.Pos(), ctx)
+		}
 		if err != nil {
 			return NullDatum, err
 		}

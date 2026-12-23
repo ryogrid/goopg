@@ -139,7 +139,8 @@ type PlannerSettings struct {
 	// abbreviation set a literal's zone abbreviation is read from
 	// (M0149-0001h1a82). "" means Default.
 	TimezoneAbbreviations string
-	// IntervalStyle is the one that literals are read in.
+	// IntervalStyle is the one that literals are read in; empty leaves them to the
+	// execution.
 	IntervalStyle string
 	// LiteralClock is the time that now, today, tomorrow and yesterday mean in a
 	// literal. Zero leaves them to the execution.
@@ -305,7 +306,6 @@ func DefaultPlannerSettings() PlannerSettings {
 		TimeZone:  "UTC",      // TimeZone BootVal (internal/utils/misc/defaults.go)
 		DateStyle: "ISO, MDY", // DateStyle BootVal
 		TimezoneAbbreviations: "Default", // timezone_abbreviations BootVal
-		IntervalStyle:         "postgres",
 		EnableHashJoin:  true,
 		EnableMergeJoin: true,
 		EnableNestLoop:  true,

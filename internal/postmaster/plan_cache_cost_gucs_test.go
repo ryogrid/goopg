@@ -143,6 +143,11 @@ func TestSessionPlannerSettingsRoundTripsUnits(t *testing.T) {
 		t.Error("a top-level statement site must raise ParallelStatementOK")
 	}
 	got.ParallelStatementOK = false
+	// Without a session no sign of an interval is written out.
+	if got.IntervalStyle != "postgres" {
+		t.Errorf("IntervalStyle = %q", got.IntervalStyle)
+	}
+	got.IntervalStyle = ""
 	if got != want {
 		t.Errorf("a fresh session must reproduce the planner defaults exactly:\n got %+v\nwant %+v", got, want)
 	}
