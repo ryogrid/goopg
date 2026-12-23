@@ -684,6 +684,9 @@ func (o *bitmapHeapScanOp) openPrep(ctx *Context) error {
 	}
 	o.ctx = ctx
 	o.tbl = o.plan.Table
+	if o.tbl != nil && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.plan.PrivilegeCheckRoleSet, o.plan.PrivilegeCheckRole)) {
+		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
+	}
 	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
 		return err
 	}

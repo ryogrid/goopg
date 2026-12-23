@@ -153,8 +153,8 @@ func openSkippedScans(ctx *Context, n optimizer.Node) error {
 		scan = &optimizer.SeqScan{Table: x.Table, PrivilegeCheckRole: x.PrivilegeCheckRole, PrivilegeCheckRoleSet: x.PrivilegeCheckRoleSet}
 	case *optimizer.IndexOnlyScan:
 		scan = &optimizer.SeqScan{Table: x.Table, PrivilegeCheckRole: x.PrivilegeCheckRole, PrivilegeCheckRoleSet: x.PrivilegeCheckRoleSet}
-	case *optimizer.BitmapHeapScan: // opening it checks no privilege either
-		return ctx.acquireScanReadLockTxn(ctx.Catalog.RelFileNode(x.Table))
+	case *optimizer.BitmapHeapScan:
+		scan = &optimizer.SeqScan{Table: x.Table, PrivilegeCheckRole: x.PrivilegeCheckRole, PrivilegeCheckRoleSet: x.PrivilegeCheckRoleSet}
 	case *optimizer.ForeignScan:
 		return openForeignRels(ctx, x)
 	}

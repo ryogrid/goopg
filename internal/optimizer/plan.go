@@ -4154,6 +4154,10 @@ type BitmapHeapScan struct {
 	// (M0146-0187). Zero means Cond is all residual.
 	ProbeRecheckN int
 	schema        Schema
+	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
+	// same name.
+	PrivilegeCheckRole    string
+	PrivilegeCheckRoleSet bool
 	// Parallel mirrors PostgreSQL's Plan.parallel_aware: true when this scan
 	// was chosen as the worker-read driving scan under a Gather/GatherMerge
 	// (PG sets it in create_bitmap_heap_path, pathnode.c:1115, gated on
