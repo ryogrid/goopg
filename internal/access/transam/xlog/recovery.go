@@ -4020,8 +4020,7 @@ func buildTupleFromXLogHeapHeader(header, data []byte, xid storage.TransactionID
 	binary.LittleEndian.PutUint32(out[0:4], uint32(xid))                           // t_xmin
 	binary.LittleEndian.PutUint32(out[4:8], uint32(storage.InvalidTransactionID))  // t_xmax
 	binary.LittleEndian.PutUint32(out[8:12], uint32(storage.InvalidTransactionID)) // t_field3 (xvac / cmin)
-	binary.LittleEndian.PutUint32(out[12:16], uint32(blk))                         // t_ctid.block (self)
-	binary.LittleEndian.PutUint16(out[16:18], offnum)                              // t_ctid.offset (self)
+	storage.PutItemPointer(out[12:18], storage.ItemPointer{Block: blk, Offset: offnum})
 	copy(out[18:22], header[0:4])                                                  // t_infomask2 + t_infomask
 	out[22] = header[4]                                                            // t_hoff
 	copy(out[storage.SizeOfHeapTupleHeaderData:], data)

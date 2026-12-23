@@ -2,7 +2,6 @@ package executor
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -4225,6 +4224,9 @@ func stampUpdaterXmaxNonHOT(ctx *Context, page storage.Page, slot uint16, hdr st
 		if cerr := storage.PageSetHeapTupleXmaxMulti(page, slot, storage.TransactionID(multi), im, im2); cerr != nil {
 			return cerr
 		}
+		if cerr := storage.PageClearHeapTupleHotUpdated(page, slot); cerr != nil {
+			return cerr
+		}
 		// M0129-S8.3: stamp the deleting command id (cmax) on the old
 		// tuple. Mirrors PG's heap_delete / heap_update calling
 		// HeapTupleHeaderSetCmax after the xmax write, so the visibility
@@ -7656,8 +7658,7 @@ func markHeapInsertDirty(
 		return err
 	}
 	if len(tupleBytes) >= 18 {
-		binary.LittleEndian.PutUint32(tupleBytes[12:16], uint32(blk))
-		binary.LittleEndian.PutUint16(tupleBytes[16:18], lineSlot)
+		storage.PutItemPointer(tupleBytes[12:18], self)
 	}
 
 	if logHeap == nil {
