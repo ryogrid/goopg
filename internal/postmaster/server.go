@@ -2159,11 +2159,10 @@ func (s *Server) rollbackOpenTxnOnTeardown(connTx *connTxState, logger *slog.Log
 		connTx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 	}
 	if sess := connTx.Session(); sess != nil && s.cfg.Catalog != nil {
-		ectx := executor.NewContext()
+		ectx := s.newExecContext()
 		defer ectx.CloseSubPlans()
 		ectx.Ctx = context.Background() // the connection's is cancelled
-		ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
-		ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, connTx.Tx()
+		ectx.Tx = connTx.Tx()
 		if s.pc != nil {
 			ectx.OnCommitDDL = s.pc.Invalidate
 		}
@@ -2214,11 +2213,10 @@ func (s *Server) dropTempRelations(sess *misc.SessionRegistry, connTx *connTxSta
 	if err != nil {
 		return err
 	}
-	ectx := executor.NewContext()
+	ectx := s.newExecContext()
 	defer ectx.CloseSubPlans()
 	ectx.Ctx = context.Background() // the connection's is cancelled
-	ectx.Pool, ectx.Catalog, ectx.TxnMgr = s.cfg.Pool, s.cfg.Catalog, s.cfg.TxnMgr
-	ectx.WAL, ectx.VM, ectx.FSM, ectx.Tx = s.cfg.WAL, s.cfg.VM, s.cfg.FSM, tx
+	ectx.Tx = tx
 	ectx.CurrentDatabaseOid = dbOid
 	ectx.AdvisorySessionIdentity = sess
 	ectx.TempTableShadows = connTx.TempTableShadows

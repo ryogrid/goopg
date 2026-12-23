@@ -116,14 +116,7 @@ func (s *Server) persistSubscriptionRow(sub catalog.Subscription) {
 		_ = s.cfg.TxnMgr.Rollback(tx)
 		return
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
-	ectx.FSM = s.cfg.FSM
-	ectx.VM = s.cfg.VM
-	ectx.WAL = s.cfg.WAL
+	ectx := s.newExecContext()
 	ectx.Tx = tx
 	ectx.Snap = snap
 	ectx.CurrentDatabaseOid = sub.DBOid

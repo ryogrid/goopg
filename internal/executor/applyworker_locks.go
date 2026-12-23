@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
@@ -36,6 +37,11 @@ type ApplyProc struct {
 	ProcNum  int32
 	// WAL logs the AccessExclusiveLocks for the standbys.
 	WAL *xlog.Writer
+	// Without VM a change would leave its page marked all-visible: index-only
+	// scans then return deleted rows, and VACUUM skips the page.
+	VM        *storage.VisibilityMap
+	FSM       *storage.FSM
+	MultiXact *multixact.Store
 }
 
 // Open makes the worker's locks show its pid in pg_locks.
@@ -65,6 +71,7 @@ func (p *ApplyProc) Bind(ctx *Context) {
 	}
 	ctx.TxnLockBackendID = p.LockID
 	ctx.Activity, ctx.ProcNum = p.Activity, p.ProcNum
+	ctx.VM, ctx.FSM, ctx.MultiXact, ctx.WAL = p.VM, p.FSM, p.MultiXact, p.WAL
 }
 
 // SetProc gives the worker its lock identity; nil takes it away. The worker has

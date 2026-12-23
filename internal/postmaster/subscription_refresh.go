@@ -342,15 +342,8 @@ func (s *Server) refreshOpenWriter(subOID uint32, rels map[uint32]*refreshRel, p
 			_ = s.cfg.TxnMgr.Rollback(tx)
 			return nil, err
 		}
-		ectx := executor.NewContext()
+		ectx := s.newExecContext()
 		ectx.Ctx = ctx
-		ectx.Pool = s.cfg.Pool
-		ectx.Catalog = s.cfg.Catalog
-		ectx.TxnMgr = s.cfg.TxnMgr
-		ectx.MultiXact = s.cfg.MultiXact
-		ectx.FSM = s.cfg.FSM
-		ectx.VM = s.cfg.VM
-		ectx.WAL = s.cfg.WAL
 		ectx.Tx = tx
 		ectx.Snap = snap
 		ectx.CurrentDatabaseOid = rr.dbOid
@@ -532,14 +525,7 @@ func (s *Server) journalSubscriptionRel(sub catalog.Subscription, sr catalog.Sub
 		_ = s.cfg.TxnMgr.Rollback(tx)
 		return
 	}
-	ectx := executor.NewContext()
-	ectx.Pool = s.cfg.Pool
-	ectx.Catalog = s.cfg.Catalog
-	ectx.TxnMgr = s.cfg.TxnMgr
-	ectx.MultiXact = s.cfg.MultiXact
-	ectx.FSM = s.cfg.FSM
-	ectx.VM = s.cfg.VM
-	ectx.WAL = s.cfg.WAL
+	ectx := s.newExecContext()
 	ectx.Tx = tx
 	ectx.Snap = snap
 	ectx.CurrentDatabaseOid = sub.DBOid

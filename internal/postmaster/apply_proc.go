@@ -16,7 +16,8 @@ func (s *Server) newLockID() lmgr.BackendID { return lmgr.BackendID(s.nextBacken
 // openApplyProc is what InitProcess and pgstat_bestart do for a logical
 // replication worker.
 func (s *Server) openApplyProc(sub catalog.Subscription, typ xlog.SubscriberWorkerType, pid uint32) *executor.ApplyProc {
-	p := &executor.ApplyProc{LockID: s.newLockID(), NewLockID: s.newLockID, PID: pid, WAL: s.cfg.WAL}
+	p := &executor.ApplyProc{LockID: s.newLockID(), NewLockID: s.newLockID, PID: pid,
+		WAL: s.cfg.WAL, VM: s.cfg.VM, FSM: s.cfg.FSM, MultiXact: s.cfg.MultiXact}
 	if s.cfg.Activity == nil {
 		return p
 	}

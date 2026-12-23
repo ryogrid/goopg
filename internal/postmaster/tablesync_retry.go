@@ -116,8 +116,8 @@ func (s *Server) probeTableSyncLock(subOID, relOID, dbOid uint32) (busy bool) {
 	if err != nil {
 		return false
 	}
-	ectx := executor.NewContext()
-	ectx.Catalog, ectx.TxnMgr, ectx.Tx, ectx.CurrentDatabaseOid = s.cfg.Catalog, s.cfg.TxnMgr, tx, dbOid
+	ectx := s.newExecContext()
+	ectx.Tx, ectx.CurrentDatabaseOid = tx, dbOid
 	proc.Bind(ectx)
 	_, busy, _ = executor.LockTableSyncTarget(ectx, relOID, dbOid, time.Second)
 	_ = s.cfg.TxnMgr.Rollback(ectx.Tx)
