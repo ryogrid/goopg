@@ -54,7 +54,7 @@ func TestGoopgFeaturesMarker(t *testing.T) {
 	if err := addGoopgFeature(dir, "probe_feature"); err != nil {
 		t.Fatal(err)
 	}
-	if got := readGoopgFeatures(dir); !got["probe_feature"] || !got[storage.VMWALLoggedFeature] || len(got) != 13 {
-		t.Fatalf("after addGoopgFeature: features %v, want the twelve plus probe_feature", got)
+	if got := readGoopgFeatures(dir); !got["probe_feature"] || !got[storage.VMWALLoggedFeature] || len(got) != 14 {
+		t.Fatalf("after addGoopgFeature: features %v, want the thirteen plus probe_feature", got)
 	}
 }
