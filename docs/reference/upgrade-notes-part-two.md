@@ -274,6 +274,33 @@ into the wrong ones. Rows with such values can have duplicates:
 SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1;
 ```
 
+## ALTER COLUMN forms that did nothing
+
+These statements reported success in older versions and changed nothing:
+
+- `ALTER TABLE t ALTER COLUMN c ADD GENERATED ... AS IDENTITY`, `SET GENERATED ...`,
+  `SET` of a sequence option, `RESTART` and `DROP IDENTITY`
+- `ALTER TABLE t ALTER COLUMN c SET EXPRESSION AS (...)` and `DROP EXPRESSION`
+
+They work now. Any other words after the name of the column, which were accepted too, are
+a syntax error. A migration that used one of these statements has to be repeated.
+Generated columns still have the values and the expression from before it. To see what a
+column is:
+
+```sql
+SELECT attrelid::regclass, attname, attidentity, attgenerated, pg_get_expr(adbin, adrelid)
+FROM pg_attribute LEFT JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
+WHERE attrelid >= 16384 AND attnum > 0 AND (attidentity <> '' OR attgenerated <> '');
+```
+
+`pg_dump` writes identity columns with `ADD GENERATED ... AS IDENTITY (SEQUENCE NAME ...)`,
+which older versions refused as a syntax error, so such a dump could not be loaded into
+goopg.
+
+- An identity column with a negative increment had no values. It works now.
+- Wrong options of `CREATE SEQUENCE` and `ALTER SEQUENCE` have the SQLSTATE 22023 as in
+  PostgreSQL; it was 22003.
+
 ## Directories that PostgreSQL uses too
 
 **Views and tables that are refused now.** For a directory made by PostgreSQL,

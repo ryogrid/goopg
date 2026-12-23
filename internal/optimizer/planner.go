@@ -20859,12 +20859,8 @@ func columnDomain(cat catalog.Catalog, tbl *catalog.Table, c catalog.Column) (d 
 		name = strings.TrimSpace(name[:i])
 	}
 	name = strings.Trim(name, `"`)
-	var ok bool
-	if tbl.DBOid != 0 {
-		d, ok = im.LookupDomain(name, tbl.DBOid)
-	} else {
-		d, ok = im.LookupDomain(name)
-	}
+	// With the database: a lookup without one does not know qualified names.
+	d, ok := im.LookupDomain(name, tbl.DBOid)
 	if !ok || d == nil {
 		return nil, false
 	}

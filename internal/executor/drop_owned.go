@@ -57,7 +57,7 @@ func (o *ddlOp) execDropOwned(s *parser.DropOwnedStmt) error {
 		if t.View != nil || t.IsMatView || t.IsSequence || t.Owner == "" || !roleNames[strings.ToLower(t.Owner)] {
 			continue
 		}
-		if strings.HasPrefix(t.Schema, "pg_temp") || strings.HasPrefix(t.Schema, "pg_toast") {
+		if strings.HasPrefix(t.Schema, "pg_toast") {
 			continue
 		}
 		if live, ok := im.LookupTable(t.ExplicitName(), dbOid); ok {

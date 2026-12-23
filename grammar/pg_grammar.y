@@ -96,7 +96,7 @@
 %type <strs>	trigger_toggle trigger_target
 %type <str>	opt_trigger_mode
 %type <strs>	fn_body_list
-%type <nodes>	ext_opts alter_ext_opts alter_seq_opts
+%type <nodes>	ext_opts alter_ext_opts alter_seq_opts identity_changes
 %type <stmt>	copy_inner
 %type <strs>	opt_copy_cols
 %type <ival>	copy_dir
@@ -105,7 +105,7 @@
 %type <copt>	copy_opt
 %type <str>	copy_opt_name copy_opt_value copy_trail_flag copy_trail_str alter_idx_col
 %type <node>	alter_view_action
-%type <node>	alter_seq_opt alter_type_action alter_domain_action opt_enum_pos attr_cmd
+%type <node>	alter_seq_opt seq_change identity_change alter_type_action alter_domain_action opt_enum_pos attr_cmd
 %type <nodes>	attr_cmd_list
 %type <strs>	type_set_list type_set_elem
 %type <str>	type_set_arg
@@ -1187,7 +1187,10 @@ identity_seq_opt_list:
 			}
 
 identity_seq_opt:
-		START opt_with_kw signed_iconst   { n := $3; $$ = func(o *identityOpts) { o.start = n } }
+		START opt_with_kw signed_iconst   { n := $3; $$ = func(o *identityOpts) { o.start, o.hasStart = n, true } }
+	| SEQUENCE NAME_P qualified_name      { n := objectNameFromQn($3); $$ = func(o *identityOpts) { o.name = n } }
+	| LOGGED                              { $$ = func(o *identityOpts) { o.logged = "logged" } }
+	| UNLOGGED                            { $$ = func(o *identityOpts) { o.logged = "unlogged" } }
 	| INCREMENT opt_by_kw signed_iconst   { n := $3; $$ = func(o *identityOpts) { o.inc = &n } }
 	| MINVALUE signed_iconst              { n := $2; $$ = func(o *identityOpts) { o.min = &n } }
 	| MAXVALUE signed_iconst              { n := $2; $$ = func(o *identityOpts) { o.max = &n } }

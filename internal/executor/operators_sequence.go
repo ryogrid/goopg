@@ -629,8 +629,8 @@ func sequenceName(tbl *catalog.Table) string {
 // StringValue as before.
 func seqNameFromDatum(d Datum, ctx *Context) string {
 	if d.Kind == KindInt && ctx != nil && ctx.Catalog != nil {
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			if tbl, found := im.LookupTableByOID(uint32(d.Int)); found && tbl != nil {
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			if tbl, found := im.LookupTableByOID(uint32(d.Int), ctxSeqDBOid(ctx)); found && tbl != nil {
 				return sequenceName(tbl)
 			}
 		}
@@ -880,54 +880,6 @@ func evalLastval(ctx *Context) (Datum, error) {
 		}
 	}
 	return Datum{Kind: KindInt, Int: ctx.LastSeqVal}, nil
-}
-
-// UpdateSequenceParams applies ALTER SEQUENCE parameter changes to a sequence.
-// All pointer fields: nil means "leave unchanged". restart=true resets current
-// to start-increment (honoring newStart if also supplied). restartWith, if not
-// nil, overrides the restart target. M0097-0068.
-func UpdateSequenceParams(name string, increment, minVal, maxVal, startWith, restartWith, cache *int64,
-	restart, cycle, noCycle bool, dbOid ...uint32) error {
-	s := LookupSequence(name, resolveSeqDBOid(dbOid))
-	if s == nil {
-		return fmt.Errorf("sequence %q does not exist", name)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if increment != nil {
-		s.increment = *increment
-	}
-	if cache != nil {
-		c := *cache
-		if c < 1 {
-			c = 1
-		}
-		s.cache = c
-	}
-	if minVal != nil {
-		s.min = *minVal
-	}
-	if maxVal != nil {
-		s.max = *maxVal
-	}
-	if cycle {
-		s.cycle = true
-	} else if noCycle {
-		s.cycle = false
-	}
-	if startWith != nil {
-		s.start = *startWith
-	}
-	if restartWith != nil {
-		// RESTART WITH n: last_value = n, not called, so nextval returns n.
-		s.current.Store(*restartWith)
-		s.called.Store(false)
-	} else if restart {
-		// RESTART: last_value = start, not called.
-		s.current.Store(s.start)
-		s.called.Store(false)
-	}
-	return nil
 }
 
 // SeqInfo is a snapshot of a single sequence's state, used by pg_sequences.

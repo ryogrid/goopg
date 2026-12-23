@@ -4101,8 +4101,14 @@ afterExistsCheck:
 					c := sc
 					c.FDWOptions = nil
 					// Clear IdentityColumn unless INCLUDING IDENTITY or INCLUDING ALL was specified.
+					c.IdentityOptions = nil
 					if !includeIdentity {
 						c.IdentityColumn = false
+					} else if c.IdentityColumn {
+						dbOid := ctxSeqDBOid(o.ctx)
+						if seq := LookupSequence(columnSequence(o.ctx.Catalog, src, c.Name, dbOid), dbOid); seq != nil {
+							c.IdentityOptions = optionsOfSequence(seq)
+						}
 					}
 					// Clear GeneratedAlways/GeneratedExpr unless INCLUDING GENERATED or INCLUDING ALL.
 					if !includeGenerated {
@@ -5579,7 +5585,9 @@ afterExistsCheck:
 	// M0097-0009: creates the sequence so nextval() works for default generation.
 	for _, c := range cols {
 		if c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name) {
-			o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: o.newColumnSequenceName(tbl, c.Name)}, tbl, c)
+			if err := o.createColumnSequence(o.columnSequenceName(tbl, c.Name, c.IdentityOptions), tbl, c, c.IdentityOptions); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -10245,6 +10253,9 @@ func viewAllowedAlterAction(kind parser.AlterTableActionKind) bool {
 		parser.AlterTableRenameConstraint,
 		parser.AlterTableSetDefault,
 		parser.AlterTableDropDefault,
+		parser.AlterTableAddIdentity,
+		parser.AlterTableSetIdentity,
+		parser.AlterTableDropIdentity,
 		parser.AlterTableSetReloptions,
 		parser.AlterTableResetReloptions:
 		return true
@@ -10296,6 +10307,10 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 		return "ALTER COLUMN ... SET NOT NULL"
 	case parser.AlterTableDropNotNull:
 		return "ALTER COLUMN ... DROP NOT NULL"
+	case parser.AlterTableSetExpression:
+		return "ALTER COLUMN ... SET EXPRESSION"
+	case parser.AlterTableDropExpression:
+		return "ALTER COLUMN ... DROP EXPRESSION"
 	case parser.AlterIndexAttachPartition:
 		return "ATTACH PARTITION"
 	case parser.AlterIndexSetReloptions:
@@ -12956,6 +12971,26 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 		case parser.AlterTableDropColumn:
 			if err := o.execAlterDropColumn(tbl, act, s.Only); err != nil {
+				return err
+			}
+		case parser.AlterTableAddIdentity:
+			if err := o.addIdentity(tbl, act, s.Only); err != nil {
+				return err
+			}
+		case parser.AlterTableSetIdentity:
+			if err := o.setIdentity(tbl, act, s.Only); err != nil {
+				return err
+			}
+		case parser.AlterTableDropIdentity:
+			if err := o.dropIdentity(tbl, act, s.Only); err != nil {
+				return err
+			}
+		case parser.AlterTableSetExpression:
+			if err := o.setExpression(tbl, act, s.Only); err != nil {
+				return err
+			}
+		case parser.AlterTableDropExpression:
+			if err := o.dropExpression(tbl, act, s.Only); err != nil {
 				return err
 			}
 		case parser.AlterTableAddOf:
@@ -21936,70 +21971,11 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 			return &ExecError{Code: "42704", Pos: s.Pos(),
 				Message: fmt.Sprintf("type %q does not exist", s.DataType)}
 		}
-		return &ExecError{Code: "42804", Pos: s.Pos(),
-			Message: "sequence type must be smallint, integer, or bigint"}
+		return seqParamError("sequence type must be smallint, integer, or bigint")
 	}
-	typeMin, typeMax := seqTypeBounds(s.DataType)
-	increment := int64(1)
-	if s.Increment != nil {
-		increment = *s.Increment
-	}
-	if increment == 0 {
-		return &ExecError{Code: "22003", Pos: s.Pos(), Message: "INCREMENT must not be zero"}
-	}
-	if s.Cache != nil && *s.Cache <= 0 {
-		return &ExecError{Code: "22003", Pos: s.Pos(),
-			Message: fmt.Sprintf("CACHE (%d) must be greater than zero", *s.Cache)}
-	}
-	// PostgreSQL default min/max depend on sequence direction:
-	//   ascending  → minValue = 1,       maxValue = type_max
-	//   descending → minValue = type_min, maxValue = -1
-	// M0097-0042, M0097-0068.
-	var minV, maxV int64
-	if increment >= 0 {
-		minV, maxV = 1, typeMax
-	} else {
-		minV, maxV = typeMin, -1
-	}
-	// Explicit MINVALUE/MAXVALUE override the direction-based defaults.
-	if s.MinValue != nil {
-		minV = *s.MinValue
-	}
-	if s.MaxValue != nil {
-		maxV = *s.MaxValue
-	}
-	// Validate explicit bounds against type range.
-	canon := canonSeqType(s.DataType)
-	if minV < typeMin || minV > typeMax {
-		return &ExecError{Code: "22003", Pos: s.Pos(),
-			Message: fmt.Sprintf("MINVALUE (%d) is out of range for sequence data type %s", minV, canon)}
-	}
-	if maxV < typeMin || maxV > typeMax {
-		return &ExecError{Code: "22003", Pos: s.Pos(),
-			Message: fmt.Sprintf("MAXVALUE (%d) is out of range for sequence data type %s", maxV, canon)}
-	}
-	// Validate min < max.
-	if minV >= maxV {
-		return &ExecError{Code: "22003", Pos: s.Pos(),
-			Message: fmt.Sprintf("MINVALUE (%d) must be less than MAXVALUE (%d)", minV, maxV)}
-	}
-	// Default START = MINVALUE (ascending) or MAXVALUE (descending).
-	// Must be computed after final minV/maxV are determined. M0097-0042, M0097-0068.
-	start := minV
-	if increment < 0 {
-		start = maxV
-	}
-	if s.Start != nil {
-		start = *s.Start
-	}
-	// Validate START within [minV, maxV].
-	if start > maxV {
-		return &ExecError{Code: "22003", Pos: s.Pos(),
-			Message: fmt.Sprintf("START value (%d) cannot be greater than MAXVALUE (%d)", start, maxV)}
-	}
-	if start < minV {
-		return &ExecError{Code: "22003", Pos: s.Pos(),
-			Message: fmt.Sprintf("START value (%d) cannot be less than MINVALUE (%d)", start, minV)}
+	p, err := newSeqParams(createSequenceOptions(s))
+	if err != nil {
+		return err
 	}
 	// Validate OWNED BY before registering. M0097-0068.
 	var owner seqOwner
@@ -22009,20 +21985,11 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 			return err
 		}
 	}
-	cycle := s.Cycle
 	saveSequences(o.ctx, false, seqDBOid, name)
-	RegisterSequence(name, start, increment, minV, maxV, cycle, seqDBOid)
-	if s.Cache != nil {
-		SetSequenceCache(name, *s.Cache, seqDBOid)
-	}
+	registerSequence(name, p, seqDBOid)
 	if s.Temporary {
 		SetSequenceTemporary(name, true, seqDBOid)
 	}
-	dt := s.DataType
-	if dt == "" {
-		dt = "bigint"
-	}
-	SetSequenceDataType(name, dt, seqDBOid)
 	SetSequenceOwner(name, owner.table, owner.column, seqDBOid)
 	// Create a virtual catalog table for SELECT * FROM seq_name. This also
 	// surfaces the sequence in pg_class (relkind='S') / pg_depend / pg_sequence
@@ -22033,7 +22000,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	// a 'p' and a 'u' row for the same relation, and a PG standby resolved
 	// the name to the 'p' one and tried to read the unlogged sequence's
 	// missing main fork during recovery (M0149-0077e).
-	o.createSeqCatalogTable(seqObjName, name, s.Temporary, s.Unlogged)
+	o.createSeqCatalogTable(seqObjName, name, s.Temporary, s.Unlogged, o.ctx.ActingRole())
 	// Restart persistence: WAL-log the full sequence definition (no-op for
 	// TEMPORARY sequences — session-scoped). See RecordKindSequenceState.
 	WALLogSequenceState(o.ctx, name)
@@ -22048,7 +22015,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 // schema-qualified; SequenceRowData resolves both). Shared by the explicit
 // CREATE SEQUENCE path and the implicit IDENTITY-column registration so an
 // identity sequence is discoverable by pg_dump. M0110-0001 (DU-002 slice 120).
-func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool) {
+func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool, owner string) {
 	CreateSequenceCatalogRelation(o.ctx.Catalog, seqObjName, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	// B1.3b: the sequence's pg_class row is the reload's ONLY source of its
 	// name/schema (the retired kind-65 carried them before). Write it like
@@ -22072,8 +22039,8 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		// deny the creating role immediate, ungranted use of its own
 		// sequence — a pre-existing gap this brief's ACL enforcement
 		// exposed rather than one it introduced.
-		if role := o.ctx.ActingRole(); role != "" {
-			seqTbl.Owner = role
+		if owner != "" {
+			seqTbl.Owner = owner
 		}
 		// get_user_default_acl(OBJECT_SEQUENCE, ...) — ALTER DEFAULT
 		// PRIVILEGES ... ON SEQUENCES. M0149-0001h1a7.
@@ -22268,89 +22235,13 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		}
 	}
 
-	// Snapshot current state for sticky-default computation.
-	seq.mu.Lock()
-	curMin := seq.min
-	curMax := seq.max
-	curDataType := seq.dataType
-	seq.mu.Unlock()
-	if curDataType == "" {
-		curDataType = "bigint"
+	p := seq.params()
+	if err := p.apply(s, false); err != nil {
+		return err
 	}
-
-	var minV, maxV *int64
-	if s.DataType != "" {
-		// "Sticky default" semantics: bounds that equal the old type's extremes are
-		// updated to the new type's extremes; explicitly-set bounds are preserved.
-		// Mirrors PostgreSQL's ALTER SEQUENCE ... AS type behaviour. M0097-0068.
-		oldMin, oldMax := seqTypeBounds(curDataType)
-		newMin, newMax := seqTypeBounds(s.DataType)
-
-		if curMin == oldMin {
-			v := newMin
-			minV = &v
-		}
-		if curMax == oldMax {
-			v := newMax
-			maxV = &v
-		}
-	}
-	// Explicit MINVALUE / MAXVALUE override sticky defaults.
-	if s.MinValue != nil {
-		minV = s.MinValue
-	}
-	if s.MaxValue != nil {
-		maxV = s.MaxValue
-	}
-
-	// Validate new bounds against the target type range.
-	if s.DataType != "" {
-		newMin, newMax := seqTypeBounds(s.DataType)
-		canon := canonSeqType(s.DataType)
-		effectiveMin := curMin
-		if minV != nil {
-			effectiveMin = *minV
-		}
-		effectiveMax := curMax
-		if maxV != nil {
-			effectiveMax = *maxV
-		}
-		if effectiveMin < newMin || effectiveMin > newMax {
-			return &ExecError{Code: "22003", Pos: s.Pos(),
-				Message: fmt.Sprintf("MINVALUE (%d) is out of range for sequence data type %s", effectiveMin, canon)}
-		}
-		if effectiveMax < newMin || effectiveMax > newMax {
-			return &ExecError{Code: "22003", Pos: s.Pos(),
-				Message: fmt.Sprintf("MAXVALUE (%d) is out of range for sequence data type %s", effectiveMax, canon)}
-		}
-	}
-
-	// Validate RESTART WITH against the effective [min, max]. M0097-0068.
-	if s.RestartWith != nil {
-		// Determine effective min/max after any pending changes.
-		seq.mu.Lock()
-		effectiveMin2, effectiveMax2 := seq.min, seq.max
-		seq.mu.Unlock()
-		if minV != nil {
-			effectiveMin2 = *minV
-		}
-		if maxV != nil {
-			effectiveMax2 = *maxV
-		}
-		rv := *s.RestartWith
-		if rv < effectiveMin2 {
-			return &ExecError{Code: "22003", Pos: s.Pos(),
-				Message: fmt.Sprintf("RESTART value (%d) cannot be less than MINVALUE (%d)", rv, effectiveMin2)}
-		}
-		if rv > effectiveMax2 {
-			return &ExecError{Code: "22003", Pos: s.Pos(),
-				Message: fmt.Sprintf("RESTART value (%d) cannot be greater than MAXVALUE (%d)", rv, effectiveMax2)}
-		}
-	}
-
 	// Every option but OWNED BY gives the sequence new storage
 	// (init_params' need_seq_rewrite).
-	rewrites := s.Increment != nil || minV != nil || maxV != nil || s.StartWith != nil || s.RestartWith != nil ||
+	rewrites := s.Increment != nil || s.MinValue != nil || s.MaxValue != nil || s.NoMinValue || s.NoMaxValue || s.StartWith != nil || s.RestartWith != nil ||
 		s.Cache != nil || s.Restart || s.Cycle || s.NoCycle || s.DataType != ""
 	var owner seqOwner
 	if s.OwnedBy != "" {
@@ -22365,13 +22256,7 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		}
 	}
 	saveSequences(o.ctx, rewrites, seqDBOid, name)
-	if err := UpdateSequenceParams(name, s.Increment, minV, maxV, s.StartWith, s.RestartWith,
-		s.Cache, s.Restart, s.Cycle, s.NoCycle, seqDBOid); err != nil {
-		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
-	}
-	if s.DataType != "" {
-		SetSequenceDataType(name, s.DataType, seqDBOid)
-	}
+	seq.setParams(p, s.Restart || s.RestartWith != nil)
 	if s.OwnedBy != "" || s.ClearOwnedBy {
 		SetSequenceOwner(name, owner.table, owner.column, seqDBOid)
 	}
@@ -28989,7 +28874,9 @@ func (o *ddlOp) lockAlteredTable(s *parser.AlterTableStmt, tbl *catalog.Table) (
 	recurse, exclusive := false, false
 	for _, act := range s.Actions {
 		switch act.Kind {
-		case parser.AlterTableAddColumn, parser.AlterTableDropColumn, parser.AlterTableAlterColumnType:
+		case parser.AlterTableAddColumn, parser.AlterTableDropColumn, parser.AlterTableAlterColumnType,
+			parser.AlterTableSetExpression, parser.AlterTableDropExpression,
+			parser.AlterTableAddIdentity, parser.AlterTableSetIdentity, parser.AlterTableDropIdentity:
 			recurse, exclusive = true, true
 		case parser.AlterTableSetTablespace:
 			exclusive = true
