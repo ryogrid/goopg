@@ -300,7 +300,7 @@ type foreignNeed struct {
 	// table carries a copy of the row (ROW_MARK_COPY).
 	rowCopies bool
 	// implied are conditions that restrictions of the tables stand for
-	// (foreignConstantClasses).
+	// (constantClasses).
 	implied []Expr
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs

@@ -139,7 +139,7 @@ As built (`internal/optimizer/foreignjoin.go`, `internal/contrib/postgresfdw/joi
 In a statement with a locking clause a foreign join carries copies of its relations' rows and a local plan of the same join (06 §7). The latter is `GetExistingLocalJoinPath`: the first
 local path without parameters (`localJoinPath`, `epqplan.go`); without one the join is not pushed down. Locking is handled remotely (§6).
 
-`foreignConstantClasses` treats an equivalence class with a constant as `generate_base_implied_equalities_const` does, for statements with foreign tables: every member is compared with the
+`constantClasses` treats an equivalence class with a constant as `generate_base_implied_equalities_const` does: every member is compared with the
 constant and the join clause goes away. A column of an outer query is such a constant.
 
 ## 5. Upper relations

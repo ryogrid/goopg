@@ -743,12 +743,9 @@ type resolveContext struct {
 	// and skips compute_parallel_worker's size cutoffs (M0146-0132).
 	appendrelOtherMember bool
 
-	// scalarSublinkBody marks this resolveContext as a scalar sublink's
-	// body scope (M0146-0012, PlannerSettings.scalarSublinkBody): the seam
-	// admits correlated conjuncts as base-rel restrictions here even when
-	// the scope joins several relations. Set only inside
-	// planSelectWithSettings for a scope that arrived carrying the flag.
-	scalarSublinkBody bool
+	// existsSublinkBody marks this resolveContext as the scope of an EXISTS body
+	// (PlannerSettings.existsSublinkBody).
+	existsSublinkBody bool
 
 	// antiForcedNullCols: the "table\x00column" keys whose IS NULL conjunct
 	// forced a LEFT->ANTI conversion reduceOuterJoins (reduce_outer_joins.go)
@@ -1971,9 +1968,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
-	// M0146-0012: same one-scope bound for the scalar-sublink-body mark.
-	scalarSublinkBody := plannerSet.scalarSublinkBody
-	plannerSet.scalarSublinkBody = false
+	// The same one-scope bound for the mark of an EXISTS body.
+	existsSublinkBody := plannerSet.existsSublinkBody
+	plannerSet.existsSublinkBody = false
 	written := len(s.OrderBy)
 	s = orderByDistinctOn(s)
 
@@ -2042,8 +2039,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			ctx.appendrelMember = true
 			ctx.appendrelOtherMember = appendrelOtherMember
 		}
-		if scalarSublinkBody && ctx != nil {
-			ctx.scalarSublinkBody = true
+		if existsSublinkBody && ctx != nil {
+			ctx.existsSublinkBody = true
 		}
 	}
 	// Make the catalog reachable from every resolveExpr call in
@@ -13977,9 +13974,7 @@ func planMinMaxSubqueryViaSearch(s *parser.SelectStmt, ctx *resolveContext, cat 
 		OrderBy:   []parser.SortBy{{Expr: arg, Desc: isMax}},
 		Limit:     &parser.IntegerConst{Value: 1},
 	}
-	ps := ctx.settings
-	ps.scalarSublinkBody = true
-	n, err := planSelectWithParent(sub, cat, ctx, ps, rtableScopeFrom(ctx))
+	n, err := planSelectWithParent(sub, cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil || n == nil || len(n.Output()) != 1 {
 		return nil, false, false
 	}
@@ -19157,11 +19152,7 @@ func planSubqueryExpr(x *parser.SubqueryExpr, parent *resolveContext) (Expr, err
 	// channel — so the inner join search prices under the session's
 	// GUCs. Unstamped hosts carry the zero value, which
 	// planSelectWithParent folds back to the defaults.
-	// M0146-0012: the body is a scalar sublink's, so its correlated
-	// conjuncts may sink to the relation they restrict.
-	ps := parent.settings
-	ps.scalarSublinkBody = true
-	inner, err := planSelectWithParent(x.Inner, parent.cat, parent, ps, rtableScopeFrom(parent))
+	inner, err := planSelectWithParent(x.Inner, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}
@@ -19479,7 +19470,9 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	if err != nil {
 		return nil, err
 	}
-	inner, err := planSelectWithParent(sub, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
+	ps := parent.settings
+	ps.existsSublinkBody = true
+	inner, err := planSelectWithParent(sub, parent.cat, parent, ps, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}

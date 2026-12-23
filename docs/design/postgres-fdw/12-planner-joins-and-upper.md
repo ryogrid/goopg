@@ -370,7 +370,16 @@ nullable side (`s.d IS NULL`), which stays above all joins and keeps such a stat
 | `a=1 AND a=2` is executed | no check of contradicting constants | `generate_base_implied_equalities_const` makes `2=1`, which folds to false | P17-6 of document 13 |
 | `EXECUTE j(2)` keeps `$1\|4` | expressions over parameters of a custom plan are not folded | `eval_const_expressions` with `boundParams` | fold after parameters are substituted; with document 11 |
 
-Restriction: the general constant rule removes join clauses, so estimates and TPC plans change. PostgreSQL does the same, but keep it a commit of its own.
+**Done (P16-13)**, the first four rows.
+- Gate: a conjunct that reads only outer rows is a `One-Time Filter`. goopg opens a subplan again for each outer row, and the Result tests its condition at each Open.
+- HAVING: a conjunct with an uncorrelated EXISTS or scalar sublink moves to WHERE. The sublink is planned on its own to see that it reads nothing of the query (`standsAlone`), and a second time in its new place.
+- `constantClasses` is the rule for all statements, with expressions as members and with the columns of outer queries as constants. `semiConstantClasses` runs it again with the conditions of semijoins.
+  A semijoin whose condition is gone this way is not reduced to an inner join, because `innerrel_is_unique` has no clause to look at.
+- `deriveOuterLinkConstants` takes expressions and removes the ON condition also when no other is left. A condition of ON without relations is held at the join; one that is constant FALSE makes the nullable side empty (`dummyRelResult`).
+- In the body of an EXISTS the column of an outer query is no constant. `existsToAny` can hash a body with one outer reference only, and copies of the reference would leave a subquery that runs for each row (TPC-DS Q10 and Q35 when their
+  outer reference went below the join). PostgreSQL plans both forms and takes the cheaper one (`AlternativeSubPlan`).
+
+Left: the last two rows; a sublink that reads only outer rows is a SubPlan, in PostgreSQL an InitPlan of the subquery.
 
 A `security_barrier` view is flattened, but its own condition is still tested first: with a cheap leaking function goopg showed no hidden row, in WHERE, in ON or below a join.
 The difference is the missing `Subquery Scan` and the condition order by `security_level`. PostgreSQL does not flatten such a view (`is_simple_subquery`, prepjointree.c) and pushes only leakproof conditions (`qual_is_pushdown_safe`, allpaths.c). Do that:
@@ -466,7 +475,7 @@ The core has rules for "a foreign table is present" where PostgreSQL has none. A
 | `keepWrittenSides`, gate in `reduce_outer_joins.go:219` | general (2.6), then removed by §3 |
 | `foreignClausePlaces` | done: `placeHeldClauses`, for every statement (2.4) |
 | `semiAcrossOuterJoin` | done: `MinLefthand` and `readsNullableSide` (2.4) |
-| `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7) |
+| `foreignConstantClasses`, `joinsearchseam.go:695` | general (§7), done: `constantClasses` |
 | `targetJoinsSafe` | removed (§6, done) |
 | `planForeignChange` beside `planUpdate` | one path (§6) |
 | `FdwUpperRoutine` with finished nodes | `GetForeignUpperPaths` per stage (§8) |

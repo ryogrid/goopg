@@ -63,6 +63,27 @@ var joinSemanticsQueries = []struct {
 	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select a, (select sum(r2.a) from t4 r2 where r1.a < 2 and r2.f > 0) from t1 r1"},
 	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select b, count(*) from t4 group by b having exists (select 1 from t1 where a = 1)"},
 
+	// Equivalence classes with a constant.
+	{"7", false, "select r1.a, r2.d from t1 r1, t2 r2 where r1.a = r2.a and r1.a = 1"},
+	{"7", false, "select r1.a, r2.d from t1 r1 left join t2 r2 on r1.a = r2.a where r1.a = 5"},
+	{"7", false, "select r1.a, r2.d from t1 r1 left join t2 r2 on r1.a = r2.a + 1 where r1.a = 2"},
+	{"7", false, "select r1.a, r2.d from t1 r1 left join t2 r2 on r1.a + 1 = r2.a where r1.a + 1 = 2"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on false"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on r1.a = r2.a and false"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on 1 = (select 1)"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on 1 = (select 2)"},
+	{"7", false, "select r1.a from t1 r1 where r1.a = 1 and r1.a = 2"},
+	{"7", false, "select a, r2.d from t1 r1 full join t2 r2 using (a) where a = 1"},
+	{"7", false, "select r1.a, (select count(*) from t2 r3 left join t4 r4 on r3.d = r4.a where r3.d = r1.b) from t1 r1"},
+	{"7", false, "select r1.a from t1 r1 where r1.a = 2 or exists (select 1 from t2 r3 left join t0 r4 on r3.d = r4.a where r3.d = r1.b)"},
+	{"7", false, "select r1.a, r2.d from t1 r1, t2 r2 where r1.a = r2.a and r1.a = 1 and exists (select 1 from t4 r3 where r3.a = r2.a)"},
+	{"7", false, "select r1.a, r2.d from t1 r1, t2 r2 where r1.a = r2.a and exists (select 1 from t3 r3 where r3.a = r2.a and r3.a = 1)"},
+	{"7", false, "select r1.a from t1 r1 where r1.a = 2 and not exists (select 1 from t2 r2 where r2.a = r1.a and r2.d = 9)"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select * from st r1 join sb r2 on r1.id = r2.id where r1.id = 7"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select * from st r1 left join sb r2 on r1.id = r2.id + 100 where r1.id = 7"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select * from t1 r1 left join t2 r2 on false"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select r1.* from st r1 where r1.id = 7 and exists (select 1 from sb r2 where r2.id = r1.id)"},
+
 	// FULL joins, and conditions above outer joins, in the join search.
 	{"8", false, "select r1.a, r2.d from t1 r1 full join t2 r2 on r1.a < r2.a"},
 	{"8", false, "select r1.a, r2.a from t1 r1 full join t4 r2 on true"},
