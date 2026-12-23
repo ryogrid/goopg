@@ -15889,17 +15889,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if uqIdx != nil {
-		if isIM {
-			// P0-E5/M0143-0008: DropUniqueConstraint only unregisters uqIdx
-			// from the name-keyed index maps (like DROP INDEX) — it does not
-			// mutate the *catalog.Index itself — so the existing DROP-inside-
-			// savepoint restore mechanism (RestoreIndex) undoes it verbatim.
-			if sess, ok := o.ctx.Session.(*BasicSession); ok {
-				sess.RecordDDLDrop(DDLDropUndoEntry{Indexes: []*catalog.Index{uqIdx}, SavepointDepth: sess.SavepointDepth()})
-			}
-			im.DropUniqueConstraint(tbl, act.ConstraintName)
-		}
-		return nil
+		return o.dropIndexConstraint(tbl, uqIdx)
 	}
 
 	// 3.5. EXCLUDE constraints — also index-backed like UNIQUE/PRIMARY KEY, but
@@ -15915,15 +15905,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		}
 	}
 	if exclIdx != nil {
-		if isIM {
-			// P0-E5/M0143-0008: see the UNIQUE branch above — same
-			// map-removal-only shape, same RestoreIndex undo path.
-			if sess, ok := o.ctx.Session.(*BasicSession); ok {
-				sess.RecordDDLDrop(DDLDropUndoEntry{Indexes: []*catalog.Index{exclIdx}, SavepointDepth: sess.SavepointDepth()})
-			}
-			im.DropExclusionConstraint(tbl, act.ConstraintName)
-		}
-		return nil
+		return o.dropIndexConstraint(tbl, exclIdx)
 	}
 
 	// 3.7. NOT NULL constraints (contype='n', PG 18+) — matched by constraint
@@ -16065,15 +16047,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 			}
 		}
 	}
-	if isIM {
-		// P0-E5/M0143-0008: see the UNIQUE branch above — same
-		// map-removal-only shape, same RestoreIndex undo path.
-		if sess, ok := o.ctx.Session.(*BasicSession); ok {
-			sess.RecordDDLDrop(DDLDropUndoEntry{Indexes: []*catalog.Index{pkIdx}, SavepointDepth: sess.SavepointDepth()})
-		}
-		im.DropPrimaryKeyConstraint(tbl, act.ConstraintName)
-	}
-	return nil
+	return o.dropIndexConstraint(tbl, pkIdx)
 }
 
 // execAlterTableAlterConstraint handles `ALTER TABLE t ALTER CONSTRAINT name
