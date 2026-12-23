@@ -495,6 +495,11 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 	}
 	s.Lock()
 	cerr := storage.PageSetHeapTupleCtid(s.Page(), slot, newPtr)
+	if cerr == nil {
+		// The page may have been written since the version was marked deleted.
+		// Without the link a waiting UPDATE takes the row for deleted.
+		ctx.Pool.MarkDirty(s)
+	}
 	s.Unlock()
 	ctx.Pool.Unpin(s)
 	if cerr != nil {
