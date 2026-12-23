@@ -941,6 +941,10 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 		o.recordBuildTime(ctx, buildStart)
 		return false, nil
 	}
+	if o.preserveCTIDRel != nil {
+		// The build drain reads currentTID after each inner row.
+		disableFilterReadAhead(o.right)
+	}
 	if err := o.right.Open(ctx); err != nil {
 		return false, err
 	}
@@ -951,8 +955,6 @@ func (o *joinOp) buildLazyHashTable(ctx *Context) (bool, error) {
 			if ferr != nil {
 				return false, ferr
 			}
-			// The build drain reads sl.currentTID after each inner row.
-			disableFilterReadAhead(o.right)
 			if sl != nil {
 			// The CTID exception: lazyHashCTID is a map[string] keyed in
 			// lockstep with lazyHash, so this build stays on the string map
