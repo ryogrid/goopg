@@ -146,7 +146,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [~] P15-0 (a done) First. Interrupted lock waits: a) ON CONFLICT (one line), b) the other sites
 - [ ] P14-1 `heapTupleUpdateStatus` at every stamp, each caller with its column of the table; moved and deleted rows; lost updates and second match in UPDATE ... FROM; self-referencing foreign key (§2)
 - [ ] P17-1 UPDATE/DELETE: grandchildren, dropped errors, `tableoid` of FROM items, false ambiguity (§2)
-- [ ] P14-20 Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16)
+- [~] P14-20 (indexes after ALTER COLUMN TYPE done) Rewrites into a new file: a) helpers, TRUNCATE, ALTER TYPE with its indexes, REFRESH, index tablespace; b) DROP COLUMN page by page; c) ADD COLUMN with values for old rows; locks and replanning (§16)
 - [ ] P14-2 Renumber attributes in all catalogs at DROP COLUMN; damaged indexes marked at load (§3)
 - [ ] P14-3 Schema names exact (§5.1)
 - [ ] P14-4 pg_trigger rows and reload; rule for RI rows; indexes of partitioned tables reloaded, incomplete ones invalid; `TestCatalogRestartParity` (§4, §9)
