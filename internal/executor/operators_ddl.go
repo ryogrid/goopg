@@ -5640,7 +5640,9 @@ afterExistsCheck:
 	// M0097-0009: creates the sequence so nextval() works for default generation.
 	for _, c := range cols {
 		if c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name) {
-			o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: o.newColumnSequenceName(tbl, c.Name)}, tbl, c)
+			if err := o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: o.newColumnSequenceName(tbl, c.Name)}, tbl, c); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -5667,7 +5669,9 @@ afterExistsCheck:
 	// (OBJECT_TABLE for every relkind but sequences): ALTER DEFAULT
 	// PRIVILEGES [IN SCHEMA] ... ON TABLES for the owner. Before the heap
 	// sync, which writes relacl. M0149-0001h1a7.
-	applyRelationDefaultACL(o.ctx, tbl, catalog.DefaultACLObjTypeRelation)
+	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
+		return err
+	}
 	// Record for rollback before heap sync — if heap sync fails the catalog
 	// entry is already live and must be cleaned up on ROLLBACK.
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
@@ -6889,6 +6893,9 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 			sess.RegisterOnCommitAction(tbl.OID, s.OnCommit)
 		}
 	}
+	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
+		return err
+	}
 	if catalogHeapSyncAvailable(o.ctx) {
 		if syncErr := syncTableToCatalogHeap(o.ctx, tbl); syncErr != nil {
 			return fmt.Errorf("DDL catalog sync: %w", syncErr)
@@ -7129,6 +7136,9 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 				break
 			}
 		}
+	}
+	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
+		return err
 	}
 	// Record for rollback.
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
@@ -7803,24 +7813,24 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	// (circular-view stack overflow). The view is removed only for the
 	// duration of planning, then re-inserted when we call CreateView below.
 	var planSchema optimizer.Schema
-	// CreateView below always assigns a fresh OID, even on OR REPLACE — the
-	// old view's pg_class/pg_attribute heap rows (if any) would otherwise
-	// linger under the stale OID and resurrect a duplicate registration for
-	// the same name after a restart. Capture it here (before the temporary
-	// DropView) so the heap-sync block below can stamp its xmax.
-	var oldViewOID uint32
-	var oldViewOwner string
-	if s.OrReplace {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			if existing, ok2 := im.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok2 && existing.View != nil {
-				oldViewOID = existing.OID
-				oldViewOwner = existing.Owner
-			}
-			_ = im.DropView(s.Name, true, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) // remove old def so plan can't cycle back to it
+	planBody := func() {
+		if viewPlan, planErr := optimizer.Plan(s.Query, optimizer.WithSchemaOnly(o.planCatalog())); planErr == nil {
+			planSchema = viewPlan.Output()
 		}
 	}
-	if viewPlan, planErr := optimizer.Plan(s.Query, optimizer.WithSchemaOnly(o.planCatalog())); planErr == nil {
-		planSchema = viewPlan.Output()
+	var replaced *catalog.Table
+	if s.OrReplace {
+		if existing, ok := o.ctx.Catalog.LookupTable(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
+			if existing.View == nil {
+				return &ExecError{Code: "42809", Message: fmt.Sprintf("\"%s\" is not a view", existing.Name)}
+			}
+			replaced = existing
+		}
+	}
+	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && replaced != nil {
+		im.WithoutView(s.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), planBody)
+	} else {
+		planBody()
 	}
 	// Ignore plan errors during view creation (including circular-view 42P10).
 	// PostgreSQL allows circular view definitions; they fail only when accessed.
@@ -7886,6 +7896,11 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			}
 		}
 	}
+	if replaced != nil {
+		if err := checkViewColumns(o.ctx, replaced, cols); err != nil {
+			return err
+		}
+	}
 	// M0149-0001h1a81a: the view's date/time literals are read now, under
 	// this session's TimeZone and DateStyle, as PG's parse analysis does.
 	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
@@ -7911,9 +7926,7 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		// old view's owner (only ALTER VIEW ... OWNER TO changes it in real
 		// PostgreSQL, not a replacing CREATE OR REPLACE) rather than
 		// re-stamping the replacing role's identity.
-		if s.OrReplace && oldViewOID != 0 {
-			vt.Owner = oldViewOwner
-		} else {
+		if replaced == nil {
 			vt.Owner = o.ctx.ActingRole()
 		}
 		vt.ViewDef = s.RawDef
@@ -7957,22 +7970,18 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	// internal/initdb/view_ddl_recovery.go).
 	// A view takes the TABLES default ACL (heap_create_with_catalog's
 	// OBJECT_TABLE for relkind 'v'). M0149-0001h1a7.
-	if vt != nil {
-		applyRelationDefaultACL(o.ctx, vt, catalog.DefaultACLObjTypeRelation)
+	if vt != nil && replaced == nil {
+		if err := applyRelationDefaultACL(o.ctx, vt); err != nil {
+			return err
+		}
 	}
 	if vt != nil && catalogHeapSyncAvailable(o.ctx) {
-		// CREATE OR REPLACE VIEW assigns a fresh OID (catalog.CreateView), so
-		// the old view's now-orphaned pg_class/pg_attribute rows must be
-		// stamped deleted — otherwise loadUserTablesFromHeap would register
-		// both the old and new OID under the same name after a restart.
-		// Stamped before the new rows go in: the old rowtype still holds the
-		// view's type name, which the new rowtype takes (M0149-0001h1a36).
-		if oldViewOID != 0 && oldViewOID != vt.OID {
-			if xidErr := o.ctx.MaterializeWriterXID(); xidErr == nil {
-				xmax := o.ctx.Tx.XID
-				for _, dbOid := range tableCatalogDBOids(o.ctx) {
-					deleteCatalogRowsForOID(o.ctx, dbOid, oldViewOID, xmax)
-				}
+		if replaced != nil {
+			if err := o.ctx.MaterializeWriterXID(); err != nil {
+				return err
+			}
+			for _, dbOid := range tableCatalogDBOids(o.ctx) {
+				deleteCatalogRowsForOID(o.ctx, dbOid, vt.OID, o.ctx.Tx.XID)
 			}
 		}
 		if syncErr := syncTableToCatalogHeap(o.ctx, vt); syncErr != nil {
@@ -7985,6 +7994,34 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 		viewKey := s.Name.String()
 		for _, dep := range collectViewPKDeps(s.Query, o.ctx.Catalog, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 			im.RegisterViewConstraintDep(viewKey, dep.tableOID, dep.constraintName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		}
+	}
+	return nil
+}
+
+// checkViewColumns: a replaced view keeps its columns and may only get more.
+func checkViewColumns(ctx *Context, old *catalog.Table, cols []catalog.Column) error {
+	invalid := func(hint, format string, args ...any) error {
+		return &ExecError{Code: "42P16", Message: fmt.Sprintf(format, args...), Hint: hint}
+	}
+	if len(cols) < len(old.Columns) {
+		return invalid("", "cannot drop columns from view")
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	typeName := func(t catalog.Type) string {
+		oid := columnTypeOID(im, old, t)
+		return formatTypeWithTypmod(ctx, oid, int64(catalog.AttTypmodForOID(oid, t.Args)))
+	}
+	for i, was := range old.Columns {
+		if cols[i].Name != was.Name {
+			return invalid("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.",
+				"cannot change name of view column \"%s\" to \"%s\"", was.Name, cols[i].Name)
+		}
+		if from, to := typeName(was.Type), typeName(cols[i].Type); from != to && was.Type.Name != "unknown" && cols[i].Type.Name != "unknown" {
+			return invalid("", "cannot change data type of view column \"%s\" from %s to %s", was.Name, from, to)
 		}
 	}
 	return nil
@@ -12410,20 +12447,23 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 		case parser.AlterTableSetReloptions:
 			// SET (param = value, …) — merge table-level storage parameters into the
-			// relation's reloptions. pg_class.reloptions is rendered from the live
-			// catalog.Table fields (the virtual pg_class builder), so updating the
-			// fields is immediately visible to pg_dump / pg_class — no heap re-sync
-			// is needed (unlike the pg_attribute-backed column options above). Only
+			// relation's reloptions. Only
 			// the storage parameters goopg models take effect; unrecognized (but
 			// lowercase) names are accepted and ignored, matching the CREATE TABLE
 			// WITH path. M0118-0001.
 			if err := o.execAlterTableSetReloptions(tbl, act, s.Pos()); err != nil {
 				return err
 			}
+			if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
+				return err
+			}
 		case parser.AlterTableResetReloptions:
 			// RESET (param, …) — clear the named storage parameters back to their
 			// defaults. Acts on the same live catalog.Table fields as SET. M0118-0001.
 			o.execAlterTableResetReloptions(tbl, act)
+			if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
+				return err
+			}
 		case parser.AlterTableSetTablespace:
 			// SET TABLESPACE name: the pages are copied to a new file there.
 			oid, tsErr := resolveTablespaceClause(o.ctx, act.Pos(), act.TablespaceName)
@@ -13298,7 +13338,8 @@ func (o *ddlOp) execAlterTableSetReloptions(tbl *catalog.Table, act parser.Alter
 			co := strings.ToLower(strings.TrimSpace(v))
 			if co != "local" && co != "cascaded" {
 				return &ExecError{Code: "22023", Pos: pos,
-					Message: fmt.Sprintf("invalid value for enum option \"check_option\": %s", v)}
+					Message: fmt.Sprintf("invalid value for enum option \"check_option\": %s", v),
+					Detail:  "Valid values are \"local\" and \"cascaded\"."}
 			}
 			tbl.CheckOption = co
 		default:
@@ -18772,6 +18813,11 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		}
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
 	}
+	if replaced == nil {
+		if err := applyRoutineDefaultACL(o.ctx, created); err != nil {
+			return err
+		}
+	}
 	if werr := o.walLogCreateRoutine(created); werr != nil {
 		return werr
 	}
@@ -19564,6 +19610,11 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 				Detail:  fmt.Sprintf("%q is a function.", s.Name.Name)}
 		}
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
+	}
+	if replaced == nil {
+		if err := applyRoutineDefaultACL(o.ctx, created); err != nil {
+			return err
+		}
 	}
 	if werr := o.walLogCreateRoutine(created); werr != nil {
 		return werr
@@ -22033,6 +22084,11 @@ func isKnownSeqType(dt string) bool {
 // execCreateSequence registers a new sequence in the process-global registry.
 // M0097-0009.
 func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
+	if ws := currentWritableSchema(o.ctx); s.Name.Schema == "" && !s.Temporary && ws != "" && ws != "public" {
+		placed := *s
+		placed.Name.Schema = ws
+		s = &placed
+	}
 	name := s.Name.String()
 	seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	if LookupSequence(name, seqDBOid) != nil && s.IfNotExists {
@@ -22144,7 +22200,9 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	// a 'p' and a 'u' row for the same relation, and a PG standby resolved
 	// the name to the 'p' one and tried to read the unlogged sequence's
 	// missing main fork during recovery (M0149-0077e).
-	o.createSeqCatalogTable(s.Name, name, s.Temporary, s.Unlogged)
+	if err := o.createSeqCatalogTable(s.Name, name, s.Temporary, s.Unlogged); err != nil {
+		return err
+	}
 	// Restart persistence: WAL-log the full sequence definition (no-op for
 	// TEMPORARY sequences — session-scoped). See RecordKindSequenceState.
 	WALLogSequenceState(o.ctx, name)
@@ -22159,7 +22217,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 // schema-qualified; SequenceRowData resolves both). Shared by the explicit
 // CREATE SEQUENCE path and the implicit IDENTITY-column registration so an
 // identity sequence is discoverable by pg_dump. M0110-0001 (DU-002 slice 120).
-func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool) {
+func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string, temp, unlogged bool) error {
 	CreateSequenceCatalogRelation(o.ctx.Catalog, seqObjName, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	// B1.3b: the sequence's pg_class row is the reload's ONLY source of its
 	// name/schema (the retired kind-65 carried them before). Write it like
@@ -22188,9 +22246,12 @@ func (o *ddlOp) createSeqCatalogTable(seqObjName parser.ObjectName, name string,
 		}
 		// get_user_default_acl(OBJECT_SEQUENCE, ...) — ALTER DEFAULT
 		// PRIVILEGES ... ON SEQUENCES. M0149-0001h1a7.
-		applyRelationDefaultACL(o.ctx, seqTbl, catalog.DefaultACLObjTypeSequence)
-		syncTableToCatalogHeap(o.ctx, seqTbl)
+		if err := applyRelationDefaultACL(o.ctx, seqTbl); err != nil {
+			return err
+		}
+		return syncTableToCatalogHeap(o.ctx, seqTbl)
 	}
+	return nil
 }
 
 // CreateSequenceCatalogRelation is the ddlOp-independent core of
@@ -22638,6 +22699,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// → pg_get_viewdef) and aborts the whole dump if it returns empty. Mirrors
 	// the plain-view path (vt.ViewDef = s.RawDef). M0110-0001 (DU-002 slice 60).
 	tbl.ViewDef = s.RawDef
+	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
+		return err
+	}
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
@@ -23011,6 +23075,16 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					return fmt.Errorf("drop-schema catalog heap: %w", err)
 				}
 			}
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+				schemaOID := im.SchemaOID(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+				for _, d := range im.DefaultACLs(o.ctx.CurrentDatabaseOid) {
+					if d.SchemaOID == schemaOID {
+						if err := storeDefaultACL(o.ctx, im, d, true); err != nil {
+							return err
+						}
+					}
+				}
+			}
 			o.ctx.Catalog.UnregisterSchema(schemaName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		}
 		return nil
@@ -23052,17 +23126,12 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 					Message: fmt.Sprintf("cannot drop role %s because it is required by the database system", roleName)}
 			}
 			exists := o.ctx.Catalog.RoleExists(roleName)
-			// checkSharedDependencies (postgres/src/backend/catalog/
-			// pg_shdepend.c ~660-870) — refuse the drop while roleName
-			// still holds a table/database ACL grant or owns a table.
-			// Bounded port: see RoleDropDependencyDescriptions's doc
-			// comment (catalog.go) for exactly which dependency shapes are
-			// (and are not) covered. IF EXISTS does not bypass this check
-			// in real PG when the role does exist — only the "does not
-			// exist" branch below is IF-EXISTS-conditional.
+			// IF EXISTS does not bypass checkSharedDependencies.
 			if exists {
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					if deps := im.RoleDropDependencyDescriptions(roleName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); len(deps) > 0 {
+					if deps, err := roleDependencies(o.ctx, im, roleName); err != nil {
+						return err
+					} else if len(deps) > 0 {
 						return &ExecError{Code: "2BP01", Pos: s.Pos(),
 							Message: fmt.Sprintf("role %q cannot be dropped because some objects depend on it", roleName),
 							Detail:  strings.Join(deps, "\n"),
@@ -24917,7 +24986,9 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 			if owner != catalog.BootstrapSuperuserOID {
 				im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			}
-			ApplySchemaDefaultACL(im, schemaName, o.ctx.CurrentDatabaseOid)
+			if err := ApplySchemaDefaultACL(o.ctx, schemaName); err != nil {
+				return err
+			}
 			// B1.1 (doc 02c §1): persist the schema PG-style — a real
 			// pg_namespace heap INSERT + index entries (the WAL stream
 			// carries XLOG_HEAP_INSERT + 2× XLOG_BTREE_INSERT_LEAF, exactly
@@ -25643,11 +25714,6 @@ func validateBuiltinTransformFunc(b catalog.BuiltinProc, isFromSQL bool, transfo
 	return b.OID, nil
 }
 
-// typeACLAllPrivs is the expansion of GRANT ALL [PRIVILEGES] ON a TYPE/DOMAIN:
-// USAGE is the only grantable type privilege, so any ALL / USAGE / unrecognised
-// privilege keyword on a type collapses to USAGE (matching acldefault('T', …)).
-var typeACLAllPrivs = []string{"USAGE"}
-
 // userTypeKind selects which pg_type row builder re-syncs a user type's heap row.
 type userTypeKind int
 
@@ -25711,144 +25777,14 @@ func checkGrantedByCurrentUser(actingRole, grantedBy string) error {
 	return nil
 }
 
-// execTypeACLChange applies a GRANT/REVOKE … ON TYPE|DOMAIN … to the OID-keyed
-// ACL store and re-syncs the heap-backed pg_type.typacl. A type's only grantable
-// privilege is USAGE, and acldefault('T', owner) grants USAGE to BOTH the owner
-// and PUBLIC (structurally identical to the function EXECUTE default), so the
-// store update seeds both entries before applying the change to
-// USAGE. Unknown type names are a successful no-op. The grantor stamped on each
-// grant is the session's current effective role (o.ctx.NonSuperuserRole, empty
-// meaning the bootstrap superuser), mirroring aclApplyGrant's grantor
-// attribution for relacl/nspacl/proacl — typacl shares the same tableACLs/
-// tableACLGrantor store via relaclTextLockedFor, so no separate grantor map was
-// needed here. An explicit GRANTED BY clause naming a role other than the
-// acting one is rejected 0A000 (checkGrantedByCurrentUser), mirroring
-// execObjectACLChange. M0119-0004-ACLHEAP.
+// execTypeACLChange is GRANT and REVOKE ... ON TYPE and ON DOMAIN.
 func (o *ddlOp) execTypeACLChange(tc *parser.TypeACLChange) error {
-	if err := checkGrantOptionToPublic(tc.Revoke, tc.WithGrantOption, tc.Grantees); err != nil {
-		return err
+	class := "type"
+	if tc.IsDomain {
+		class = "domain"
 	}
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return nil
-	}
-	if err := aclCheckGrantedBy(o.ctx, im, tc.GrantedBy); err != nil {
-		return err
-	}
-	grantees, err := aclRoleNames(o.ctx, im, tc.Grantees)
-	if err != nil {
-		return err
-	}
-	for _, tn := range tc.TypeNames {
-		oid, kind := resolveUserTypeOID(im, tn.Name)
-		if oid == 0 {
-			// ExecGrant_Type: an array type's privileges are its element
-			// type's (0LP01 + HINT). M0148-0001j3.
-			if base := strings.ToLower(tn.Name); strings.HasPrefix(base, "_") {
-				if eoid, _ := resolveUserTypeOID(im, base[1:]); eoid != 0 {
-					return &ExecError{Code: "0LP01", Message: "cannot set privileges of array types",
-						Hint: "Set the privileges of the element type instead."}
-				}
-			}
-			continue
-		}
-		// ExecGrant_Type: ON DOMAIN names a domain (42809).
-		if tc.IsDomain && kind != typeKindDomain {
-			return &ExecError{Code: "42809", Message: fmt.Sprintf("%q is not a domain", tn.Name)}
-		}
-		_, typeName, owner, _ := typeUsageTarget(im, tn.Name)
-		allowed, grantor, err := restrictOldGrant(o.ctx, im, aclGrantSpec{revoke: tc.Revoke, class: "type", objName: typeName},
-			owner, im.TypeACLText(oid, im.RoleNameForOID(aclOwnerOrBootstrap(owner))), "U", "U", []string{"USAGE"})
-		if err != nil {
-			return err
-		}
-		if len(allowed) == 0 {
-			continue
-		}
-		if err := claimACLChange(o.ctx, im, oid); err != nil {
-			return err
-		}
-		recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
-		if tc.Revoke {
-			// A type's acldefault grants USAGE to owner + PUBLIC; PG materializes
-			// that array on the first GRANT/REVOKE. Seed both implicit entries
-			// while typacl is still NULL so an owner-side REVOKE leaves the
-			// surviving entry explicit.
-			if im.TypeACLText(oid) == "" {
-				im.MaterializeOwnerACL(oid, "postgres", typeACLAllPrivs)
-				im.GrantTablePrivilege(oid, "PUBLIC", "USAGE")
-			}
-			for _, role := range grantees {
-				im.RevokeTablePrivilege(oid, role, "USAGE")
-			}
-		} else {
-			// Seed the implicit PUBLIC USAGE that acldefault('T', …) carries so the
-			// materialized typacl matches PG's array; the owner entry is supplied
-			// by the renderer's owner branch (TypeACLText / relaclTextLockedFor).
-			// Only while typacl is still NULL: once a REVOKE … FROM PUBLIC has
-			// materialized the array, a later GRANT must not resurrect PUBLIC
-			// (M0148-0001j3).
-			if im.TypeACLText(oid) == "" {
-				im.GrantTablePrivilege(oid, "PUBLIC", "USAGE")
-			}
-			for _, role := range grantees {
-				im.GrantTablePrivilegeAs(oid, role, "USAGE", tc.WithGrantOption, grantor)
-			}
-		}
-		if err := o.resyncTypeACLHeapRow(im, oid, kind); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// resyncTypeACLHeapRow rewrites the heap-backed pg_type row for a user type so
-// its typacl column carries the projected ACL as a PG-native _aclitem ArrayType
-// (read by a PG18 standby / basebackup). It mirrors the delete-old + insert-new +
-// mirror-to-postgres-DB template syncEnumTypeToCatalogHeap and deleteTypeFromCatalogHeap
-// already use for CREATE/DROP TYPE. A no-op when the catalog heap relfiles are
-// absent (in-memory test fixture): goopg's own reads project typacl from the ACL
-// store via the seqscan hook, so the heap write is purely standby parity.
-// M0119-0004-ACLHEAP (design 0119-0004).
-func (o *ddlOp) resyncTypeACLHeapRow(im *catalog.InMemory, oid uint32, kind userTypeKind) error {
-	ctx := o.ctx
-	if !catalogHeapSyncAvailable(ctx) {
-		return nil
-	}
-	var row Row
-	switch kind {
-	case typeKindEnum:
-		et, ok := im.LookupEnumByOID(oid)
-		if !ok || et == nil {
-			return nil
-		}
-		row = buildUserPGTypeRowForEnum(et)
-	case typeKindDomain:
-		d, ok := im.LookupDomainByOID(oid)
-		if !ok || d == nil {
-			return nil
-		}
-		row = buildUserPGTypeRowForDomain(d)
-	case typeKindComposite:
-		ct, ok := im.LookupCompositeTypeByOID(oid)
-		if !ok || ct == nil {
-			return nil
-		}
-		row = buildUserPGTypeRowForComposite(ct)
-	default:
-		return nil
-	}
-	// Stamp the stale row's xmax with this txn's writer XID, append the rebuilt
-	// row, and mirror to the postgres DB (the session reads from DBOid=5).
-	if err := ctx.MaterializeWriterXID(); err != nil {
-		return err
-	}
-	deleteTypeFromCatalogHeap(ctx, tableCatalogHeapDBOid(ctx), oid, ctx.Tx.XID)
-	if err := writeTypeHeapRowWithIndexes(ctx, row); err != nil {
-		return err
-	}
-	mirrorTypeCatalogFiles(ctx)
-	return nil
+	return o.execObjectACLChange(&parser.ObjectACLChange{Revoke: tc.Revoke, Privileges: tc.Privileges, ObjClass: class, Objects: tc.TypeNames,
+		Grantees: tc.Grantees, WithGrantOption: tc.WithGrantOption, GrantOptionFor: tc.GrantOptionFor, Cascade: tc.Cascade, GrantedBy: tc.GrantedBy})
 }
 
 // attrACLAllPrivs is the expansion of GRANT ALL [PRIVILEGES] (cols) ON a TABLE:
@@ -27526,6 +27462,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 				nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			}
 			rt.NamespaceOID = nsOID
+			if err := applyTypeDefaultACL(o.ctx, rt.OID, rt.Owner, rt.NamespaceOID); err != nil {
+				return err
+			}
 			syncRangeTypeToCatalogHeap(o.ctx, rt)
 			// B2.1c: no bespoke WAL record — the pg_type + pg_range heap
 			// inserts (syncRangeTypeToCatalogHeap above) ARE the journal
@@ -27575,6 +27514,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			// Write pg_type heap rows (typtype='c' + its `_name` array) so the
 			// composite type is visible to pg_dump's getTypes and catalog
 			// queries. DU-002 slice 242.
+			if err := applyTypeDefaultACL(o.ctx, ct.OID, ct.Owner, ct.NamespaceOID); err != nil {
+				return err
+			}
 			syncCompositeTypeToCatalogHeap(o.ctx, ct)
 		} else {
 			// Bare shell form (`CREATE TYPE name;`, HasOptions==false): PG's
@@ -27659,6 +27601,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 	et.NamespaceOID = nsOID
 	// Write a pg_type heap row so `SELECT 1 FROM pg_type WHERE oid = enumtypid`
 	// returns a match for the new type. M0097-0022.
+	if err := applyTypeDefaultACL(o.ctx, et.OID, et.Owner, et.NamespaceOID); err != nil {
+		return err
+	}
 	syncEnumTypeToCatalogHeap(o.ctx, et)
 	// An enum created in this transaction may use the labels it adds. M0097-0022. TracksDDLUndo()
 	// so a message-scoped autocommit batch also tracks this (root-0024 residual,
@@ -28363,6 +28308,9 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	// Write a pg_type heap row (typtype='d') so pg_dump's getTypes discovers the
 	// domain and a column of the domain type round-trips as its declared type.
 	// DU-002 slice 90.
+	if err := applyTypeDefaultACL(o.ctx, d.OID, d.Owner, d.NamespaceOID); err != nil {
+		return err
+	}
 	syncDomainTypeToCatalogHeap(o.ctx, d)
 	// B2.1b (docs/design/wal-pg-identical-stream/02d §1): each CHECK journals
 	// as a real pg_constraint heap row — the WAL stream carries ordinary
@@ -30154,47 +30102,6 @@ func int64SlicesEqual(a, b []int64) bool {
 		}
 	}
 	return true
-}
-
-// applyRelationDefaultACL applies get_user_default_acl for a new relation
-// tbl (objType 'r' or 'S'): the owner is the creating role (the bootstrap
-// superuser, OID 10, when tbl.Owner is unset) and the namespace is tbl's.
-func applyRelationDefaultACL(ctx *Context, tbl *catalog.Table, objType byte) {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok || tbl == nil || tbl.OID == 0 {
-		return
-	}
-	owner := uint32(10)
-	if tbl.Owner != "" {
-		oid, ok := im.RoleOID(tbl.Owner)
-		if !ok {
-			return
-		}
-		owner = oid
-	}
-	schema := tbl.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	nsp := im.SchemaOID(schema, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
-	im.ApplyDefaultACL(tbl.OID, owner, nsp, objType)
-}
-
-// ApplySchemaDefaultACL is NamespaceCreate's get_user_default_acl(
-// OBJECT_SCHEMA, owner, InvalidOid): ALTER DEFAULT PRIVILEGES ... ON SCHEMAS
-// for the schema's owner (schemas take global entries only). Called right
-// after RegisterSchema by both CREATE SCHEMA paths. M0149-0001h1a8.
-func ApplySchemaDefaultACL(im *catalog.InMemory, schemaName string, dbOid uint32) {
-	db := catalog.NamespaceDBOid(dbOid)
-	oid := im.SchemaOID(schemaName, db)
-	if oid == 0 {
-		return
-	}
-	owner := im.SchemaOwnerOID(schemaName, db)
-	if owner == 0 {
-		owner = 10
-	}
-	im.ApplyDefaultACL(oid, owner, 0, catalog.DefaultACLObjTypeNamespace)
 }
 
 // partitionCloneIndexName is the name DefineIndex gives the index it clones

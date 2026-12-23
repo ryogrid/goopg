@@ -24,6 +24,7 @@ func TestPort_TemplateObjectsRestart(t *testing.T) {
 		CREATE FOREIGN TABLE ft (x int OPTIONS (column_name 'a'), y text) SERVER s1 OPTIONS (table_name 'loc');
 		CREATE VIEW v AS SELECT a OPERATOR(ext.===) 1 AS eq FROM loc;
 		GRANT SELECT ON v, loc_id_seq TO reader;
+		ALTER DEFAULT PRIVILEGES GRANT INSERT ON TABLES TO reader;
 		CREATE TABLE p (a int) PARTITION BY RANGE (a);
 		CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
 		INSERT INTO p VALUES (1);`)
@@ -37,13 +38,14 @@ func TestPort_TemplateObjectsRestart(t *testing.T) {
 		SELECT oprname, oprcode, oprcom::regoperator FROM pg_operator WHERE oid > 16384;
 		EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM ft;
 		SELECT relname, relacl FROM pg_class WHERE relname IN ('v', 'loc_id_seq') ORDER BY 1;
+		SELECT defaclrole::regrole, defaclobjtype, defaclacl FROM pg_default_acl;
 		SELECT count(*) FROM p;
 		CREATE TABLE l2 (LIKE loc INCLUDING ALL);
 		SELECT attname, attcollation, attstattarget, attoptions, atthasdef FROM pg_attribute WHERE attrelid = 'l2'::regclass AND attnum > 0 ORDER BY attnum;
 		DROP TABLE l2;`
 	want := n.SafePSQL("tmpl", state)
 	for _, line := range []string{"postgres_fdw|ext", "s1|ty|{postgres=U/postgres,reader=U/postgres}|{host=nowhere}|postgres_fdw|ext.postgres_fdw_handler",
-		"===|h_eq|ext.===(integer,integer)", "SELECT a, y FROM public.loc", "a|0|7|{n_distinct=5}|t", "b|950||", "s1|reader|{password=pa'ss}"} {
+		"===|h_eq|ext.===(integer,integer)", "SELECT a, y FROM public.loc", "a|0|7|{n_distinct=5}|t", "b|950||", "postgres|r|{postgres=arwdDxtm/postgres,reader=a/postgres}", "s1|reader|{password=pa'ss}"} {
 		if !strings.Contains(want, line) {
 			t.Errorf("no %q in\n%s", line, want)
 		}

@@ -2245,7 +2245,9 @@ func (s *Server) registerCompatNoopSchema(sql, database, actingRole, sessionUser
 		if owner, ok := im.RoleOID(role); ok && owner != catalog.BootstrapSuperuserOID {
 			im.SetSchemaOwner(schemaName, owner, catalog.NamespaceDBOid(dbOid))
 		}
-		executor.ApplySchemaDefaultACL(im, schemaName, dbOid)
+		if err := executor.ApplySchemaDefaultACL(&executor.Context{Catalog: im, CurrentDatabaseOid: dbOid}, schemaName); err != nil {
+			return err
+		}
 	}
 	// B1.1: persist via a real pg_namespace heap row (frozen-xid variant —
 	// this branch handles CREATE SCHEMA forms the parser rejects and runs
