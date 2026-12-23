@@ -3085,7 +3085,8 @@ func compositeFieldsFromCatalog(cat *catalog.InMemory, attrs []compositeAttr) []
 		typ, declared := columnTypeFromCatalog(cat, a.typOID, a.typmod)
 		spelled := typ.Name
 		if declared != "" {
-			spelled, typ.Args = declared, nil
+			_, isArray, _ := executor.UserTypeByOID(cat, a.typOID)
+			spelled, typ.Args, typ.IsArray = declared, nil, isArray
 		}
 		if len(typ.Args) > 0 {
 			args := make([]string, len(typ.Args))
@@ -3117,8 +3118,7 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		if !ok {
 			dom, _ = cat.LookupDomainByArrayOID(typOID)
 		}
-		t := executor.DomainColumnType(cat, dom)
-		t.IsArray = isArray
+		t := executor.DomainColumnType(cat, dom, isArray)
 		if dom != nil {
 			// `schema.name` when a same-named domain elsewhere would take
 			// the bare name (M0110-0001e2b).

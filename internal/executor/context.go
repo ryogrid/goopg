@@ -206,7 +206,8 @@ type Context struct {
 
 	// generatedCols and columnDefaults hold compiled generation expressions, by
 	// the column list they are for, and DEFAULTs of the statement's targets.
-	generatedCols  map[*catalog.Column][]generatedCol
+	generatedCols  map[*catalog.Column]generatedCols
+	enumCols       map[columnList][]*catalog.EnumType // see enumColumns
 	columnDefaults map[parser.Expr]optimizer.Expr
 	// domainCheckers holds the compiled constraints of each domain by its name.
 	domainCheckers map[string]*domainChecker

@@ -924,11 +924,13 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	domainBaseOID := uint32(0)
 	domainArrayOID := uint32(0)
 	var colDomain *catalog.Domain // the column's domain (M0110-0001e1 typcollation)
+	overArray := false            // colDomain is over an array type
 	if cat != nil && col.DeclaredTypeName != "" {
 		var d *catalog.Domain
 		if inTableDB(func(db ...uint32) (ok bool) { d, ok = cat.LookupDomain(col.DeclaredTypeName, db...); return ok }) {
 			colDomain = d
-			if col.Type.IsArray {
+			im, _ := cat.(*catalog.InMemory)
+			if col.Type.IsArray && (im == nil || im.IsArrayOfDomain(col.Type, d, tbl.DBOid)) {
 				// A `d[]` column resolves to the domain's auto-generated array
 				// type OID; the array element layout still follows the base type
 				// (a domain stores values exactly as its base). DU-002 slice 251.
@@ -937,6 +939,7 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 			} else {
 				domainBaseOID = typOID
 				typOID = d.OID
+				overArray = col.Type.IsArray
 			}
 		}
 	}
@@ -978,7 +981,9 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	// from the base OID before remapping typOID to the array (_typename) OID.
 	typmod := pgAttTypmod(typOID, col.Type.Args)
 	attndims := int64(0)
-	if col.Type.IsArray {
+	if overArray {
+		typOID = colDomain.OID
+	} else if col.Type.IsArray {
 		switch {
 		case enumArrayOID != 0:
 			// Enum array OIDs are dynamic, so ArrayOIDForBase can't case on them.
@@ -1006,6 +1011,9 @@ func buildUserPGAttributeRow(cat catalog.Catalog, tbl *catalog.Table, col catalo
 	}
 	attrs := userTypeAttrsForOID(typOID)
 	switch {
+	case overArray:
+		_, attrs, _ = domainStorage(colDomain)
+		attrs.TypCollation = domainCollation(colDomain, attrs)
 	case enumOID != 0:
 		// Enum OIDs are dynamic, so userTypeAttrsForOID can't case on them.
 		// Mirror buildUserPGTypeRowForEnum's pg_type shape: a 4-byte,
@@ -2621,7 +2629,11 @@ func buildUserPGTypeRowForDomain(d *catalog.Domain) Row {
 		baseOID = catalog.TypeNameToOID(d.Base.Name)
 	}
 	storageOID, attrs, typcategory := domainStorage(d)
-	typmod := pgAttTypmod(baseOID, d.Base.Args)
+	modOID := baseOID // the typmod of an array type is that of its elements
+	if elem, ok := catalog.BaseOIDForArray(baseOID); ok {
+		modOID = elem
+	}
+	typmod := pgAttTypmod(modOID, d.Base.Args)
 	domIn, domOut, domRecv, domSend := pgTypeIOProcsForOID(storageOID)
 	typdefaultbin := NullDatum
 	if bin := d.DefaultBin(); bin != "" {
