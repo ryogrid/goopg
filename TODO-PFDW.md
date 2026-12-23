@@ -238,6 +238,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [~] P16-16 Permission checks before execution (§8); moved forward. Done: Bitmap Heap Scan. Open: views, CREATE TABLE AS, SELECT right of UPDATE/DELETE/INSERT/MERGE, EXPLAIN, column grants, inheritance
 - [ ] P16-22 Constants in ORDER BY / GROUP BY / DISTINCT ON (`ORDER BY 'x'`) are accepted; PostgreSQL: 42601. Needs PL/pgSQL variables as parameters, not as text (an integer variable is read as a position)
 - [ ] P16-23 PL/pgSQL `DECLARE c CURSOR FOR`; pg_dump of a view with `*` that cannot be deparsed writes unqualified names and loses the column list; `pg_views` is missing
+- [ ] P16-24 Ownership is not checked for DDL: any role can `ALTER TABLE ... OWNER TO` itself, add columns, create indexes, lock tables, replace views of other roles. Matrix of statement x object kind against PG 18.3
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
 - [ ] P16-17 `security_barrier` views as subqueries, leakproof test (§7)
 - [ ] P16-18 `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8)
