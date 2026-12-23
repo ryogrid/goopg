@@ -1,6 +1,11 @@
 package optimizer
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"strings"
+
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // builtinRangeTypeNames are the six range types of pg_range.dat.
 var builtinRangeTypeNames = map[string]bool{
@@ -94,6 +99,34 @@ func rangeOpCall(pos int, op parser.OpCode, l, r Expr) (Expr, bool) {
 		typ = rt
 	}
 	return &FuncCall{pos: pos, Name: fn + RangeOpTypeSep + typ, Args: []Expr{l, r}, ReturnType: ret, Operator: op.String()}, true
+}
+
+var builtinRangeSubtypes = map[string]string{
+	"int4range": "int4", "int8range": "int8", "numrange": "numeric",
+	"daterange": "date", "tsrange": "timestamp", "tstzrange": "timestamptz",
+}
+
+// rangeBoundCall resolves lower(range) and upper(range) to range_lower and
+// range_upper, whose result has the subtype of the range.
+func rangeBoundCall(fc *FuncCall, cat catalog.Catalog) {
+	name := strings.ToLower(strings.TrimPrefix(fc.Name, "pg_catalog."))
+	if len(fc.Args) != 1 || name != "lower" && name != "upper" {
+		return
+	}
+	t := exprType(fc.Args[0])
+	if t.IsArray {
+		return
+	}
+	rng := commonTypeCanonical(t.Name)
+	subtype := builtinRangeSubtypes[rng]
+	if subtype == "" && cat != nil && catalog.TypeNameToOID(t.Name) == catalog.OIDText && !strings.EqualFold(t.Name, "text") {
+		if rt, ok := cat.LookupRangeType(t.Name); ok {
+			rng, subtype = t.Name, rt.SubtypeName
+		}
+	}
+	if subtype != "" {
+		fc.Name, fc.SQLName, fc.ReturnType = "range_"+name+RangeOpTypeSep+rng, name, subtype
+	}
 }
 
 // RangeOpTypeSep separates a range operator function's name from the range

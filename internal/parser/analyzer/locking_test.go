@@ -32,11 +32,14 @@ func TestAnalyzeForUpdateOfTableNameWithoutAlias(t *testing.T) {
 	}
 }
 
-// TestAnalyzeForUpdateRequiresFromClause — locking is meaningless
-// without a FROM, surfaces 0A000.
-func TestAnalyzeForUpdateRequiresFromClause(t *testing.T) {
+// TestAnalyzeForUpdateWithoutFromClause: there is nothing to lock, which
+// transformLockingClause accepts.
+func TestAnalyzeForUpdateWithoutFromClause(t *testing.T) {
 	cat := analyzerCatalog(t)
-	expectAnalyzeCode(t, cat, "SELECT 1 FOR UPDATE", "0A000")
+	if err := Analyze(parseOne(t, "SELECT 1 FOR UPDATE"), cat); err != nil {
+		t.Fatalf("Analyze: %v", err)
+	}
+	expectAnalyzeCode(t, cat, "SELECT 1 FOR UPDATE OF t", "42P01")
 }
 
 // TestAnalyzeForUpdateRejectsGroupBy — aggregation produces

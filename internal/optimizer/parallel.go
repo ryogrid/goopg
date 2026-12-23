@@ -622,8 +622,8 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// until after this walk has chosen a target.
 		if srt, isSort := cur.(*Sort); isSort && len(srt.Keys) > 0 &&
 			!s.DisableGatherMerge &&
-			drivingScan(srt.Child) != nil &&
-			partialSortRootPays(srt, computeParallelWorkers(srt.Child, s), s.LeaderParticipates) {
+			drivingScan(srt.Child) != nil && movedTargetsSafe(srt.Child) &&
+			partialSortRootPays(unplacedSort(srt), computeParallelWorkers(srt.Child, s), s.LeaderParticipates) {
 			return partialTarget{node: srt, mergeKeys: srt.Keys}, true
 		}
 		if terminatesPartial(cur) {
@@ -641,6 +641,11 @@ func findPartialSubtree(root Node, s ParallelSettings) (partialTarget, bool) {
 		// walk descends to the Sort itself instead, so P7 places a
 		// GatherMerge over it. Sorts OFF the spine — a join build side,
 		// replicated whole per worker — are unaffected, as before.
+		if p, ok := cur.(*Project); ok && !movedTargetsSafe(p) {
+			// The projection stays in the leader, above the Gather.
+			cur = p.Child
+			continue
+		}
 		if drivingScan(cur) != nil && !drivingScanCrossesSort(cur) {
 			return partialTarget{node: cur}, true
 		}

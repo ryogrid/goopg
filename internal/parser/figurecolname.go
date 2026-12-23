@@ -126,3 +126,50 @@ func systemTypeColname(t ObjectName) string {
 	}
 	return t.Name
 }
+
+// OutputName is the name of the output column t makes (FigureColname).
+func OutputName(t ResTarget) string {
+	if t.Alias != "" {
+		return t.Alias
+	}
+	if name := FigureIndexColname(t.Expr); name != "" {
+		return name
+	}
+	return "?column?"
+}
+
+// SelectListItem returns the select-list expression that an ORDER BY, GROUP BY
+// or DISTINCT ON item names by its position or its output name (the special
+// cases of findTargetlistEntrySQL92), or e itself. A column of a `*` cannot be
+// returned; e is unchanged then too.
+func SelectListItem(e Expr, targets []ResTarget) Expr {
+	switch x := e.(type) {
+	case *IntegerConst:
+		for i, t := range targets {
+			if isStar(t.Expr) {
+				break
+			}
+			if int64(i)+1 == int64(x.Value) {
+				return t.Expr
+			}
+		}
+	case *ColumnRef:
+		if x.Schema != "" || x.Table != "" {
+			break
+		}
+		for _, t := range targets {
+			if !isStar(t.Expr) && OutputName(t) == x.Column {
+				return t.Expr
+			}
+		}
+	}
+	return e
+}
+
+func isStar(e Expr) bool {
+	switch e.(type) {
+	case *StarExpr, *IndirectionStar:
+		return true
+	}
+	return false
+}

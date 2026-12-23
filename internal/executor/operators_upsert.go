@@ -548,10 +548,10 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					}
 					if o.ctx.TxnMgr != nil && hasInProgress {
 						globalSpecReg.RegisterXIDWait(o.ctx.backendPID(), o.ctx.Tx.XID, inProgressXID)
-						werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
+						err := waitForXact(o.ctx, inProgressXID)
 						globalSpecReg.DeregisterXIDWait(o.ctx.Tx.XID)
-						if werr != nil {
-							return nil, statementCanceled(werr)
+						if err != nil {
+							return nil, err
 						}
 					}
 					if isInFlightInsert && o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
@@ -906,9 +906,9 @@ func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, 
 		// No NULL key column — the normal key probe above already covered it.
 		return storage.ItemPointer{}, nil, false, nil
 	}
-	ptr, ok := checkNullsNotDistinctViaHeapScan(o.ctx, tbl, idx, cols, inserted, rel)
-	if !ok {
-		return storage.ItemPointer{}, nil, false, nil
+	ptr, ok, err := checkNullsNotDistinctViaHeapScan(o.ctx, tbl, idx, cols, inserted, rel)
+	if err != nil || !ok {
+		return storage.ItemPointer{}, nil, false, err
 	}
 	// Decode the conflicting tuple so DO UPDATE can target it.
 	slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
@@ -926,6 +926,7 @@ func (o *upsertOp) probeArbiterNND(rel storage.RelFileNode, tbl *catalog.Table, 
 	if derr != nil {
 		return storage.ItemPointer{}, nil, false, derr
 	}
+	applyEnumColumns(row, o.ctx.enumColumns(cols))
 	return ptr, row, true, nil
 }
 
@@ -945,27 +946,11 @@ func (o *upsertOp) probeArbiterWaiting(rel storage.RelFileNode, cols []catalog.C
 		if !hasInProgress {
 			ptr, row, found, err := o.probeArbiterByKey(rel, cols, arbKey); return arbKey, ptr, row, found, err
 		}
-		qctx := o.ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		if o.ctx.TxnMgr != nil {
-			// The wait joins the wait-for graph, so a cycle is a deadlock error
-			// rather than a hang.
-			if o.ctx.Tx.XID != storage.InvalidTransactionID {
-				if registerWFGAndCheckCycle(o.ctx.Tx.XID, inProgressXID) {
-					return nil, storage.ItemPointer{}, nil, false, &ExecError{Code: "40P01", Pos: o.plan.Pos(), Message: "deadlock detected"}
-				}
-			}
-			werr := o.ctx.TxnMgr.WaitForXID(qctx, inProgressXID)
-			if o.ctx.Tx.XID != storage.InvalidTransactionID {
-				deregisterWFG(o.ctx.Tx.XID)
-			}
-			if werr != nil {
-				// "No conflict" would store a second row with the key: applyInsert
-				// does not check the arbiter index again.
-				return nil, storage.ItemPointer{}, nil, false, statementCanceled(werr)
-			}
+		if err := waitForXact(o.ctx, inProgressXID); err != nil {
+			// "No conflict" would store a second row with the key: applyInsert
+			// does not check the arbiter index again.
+			err.Pos = o.plan.Pos()
+			return nil, storage.ItemPointer{}, nil, false, err
 		}
 		// M0100-0005x: under RR / SERIALIZABLE, if the in-flight conflict
 		// was an INSERT (Case 1 — xmin in-progress) and the inserter
@@ -1464,13 +1449,10 @@ func (o *upsertOp) onConflictUpdateTouchesKeyColumn() bool {
 		return false
 	}
 	for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		if idx == nil || (!idx.Unique && !idx.Primary) {
+		if !isKeyIndex(idx) {
 			continue
 		}
 		for _, col := range idx.Columns {
-			if col == "" { // expression index column — no plain name to match
-				continue
-			}
 			if _, ok := setCols[col]; ok {
 				return true
 			}
@@ -1735,6 +1717,7 @@ func (o *upsertOp) probeSpeculativeConflict(rel storage.RelFileNode, cols []cata
 				stop = true
 				return false
 			}
+			applyEnumColumns(row, o.ctx.enumColumns(cols))
 			foundPtr = storage.ItemPointer{Block: ptr.Block, Offset: mslot}
 			foundRow = row
 			found = true

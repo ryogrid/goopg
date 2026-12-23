@@ -27,7 +27,7 @@ import "strings"
 // pushAppendRelRestrictions applies the push throughout the plan, sublink
 // bodies included.
 func pushAppendRelRestrictions(root Node) {
-	if planTakesRowMarksOrModifies(root) {
+	if planReadsAppendQuals(root) {
 		return
 	}
 	seen := map[Node]bool{}
@@ -51,15 +51,36 @@ func pushAppendRelRestrictions(root Node) {
 	walk(root)
 }
 
+// planReadsAppendQuals reports whether the plan modifies rows, or locks them
+// without computing the plan again (LockRows.Recheck). Their EvalPlanQual
+// recheck re-tests the latest row version against the qual it finds ABOVE the
+// scan chain, so a qual moved into the members would make the recheck test
+// nothing and return a row the concurrent update took out of the result.
+func planReadsAppendQuals(root Node) bool {
+	return planHasNode(root, func(n Node) bool {
+		lr, ok := n.(*LockRows)
+		return ok && !lr.Recheck || planModifies(n)
+	})
+}
+
 // planTakesRowMarksOrModifies reports whether the plan locks or modifies
-// rows (FOR UPDATE/SHARE, UPDATE, DELETE, MERGE). Their EvalPlanQual recheck
-// (lockRowsOp.findFilterPred and the DML twins) re-tests the latest row
-// version against the qual it finds ABOVE the scan chain, so a qual moved
-// into the members would make the recheck test nothing and return a row the
-// concurrent update took out of the result (isolation eval-plan-qual,
-// readp2). Such plans keep the Append-level Filter until the recheck reads
-// member quals (deferral ledger 2026-11-03).
+// rows (FOR UPDATE/SHARE, UPDATE, DELETE, MERGE).
 func planTakesRowMarksOrModifies(root Node) bool {
+	return planHasNode(root, func(n Node) bool {
+		_, ok := n.(*LockRows)
+		return ok || planModifies(n)
+	})
+}
+
+func planModifies(n Node) bool {
+	switch n.(type) {
+	case *Update, *Delete, *Merge:
+		return true
+	}
+	return false
+}
+
+func planHasNode(root Node, is func(Node) bool) bool {
 	found := false
 	seen := map[Node]bool{}
 	var walk func(Node) Node
@@ -68,8 +89,7 @@ func planTakesRowMarksOrModifies(root Node) bool {
 			return n
 		}
 		seen[n] = true
-		switch n.(type) {
-		case *LockRows, *Update, *Delete, *Merge:
+		if is(n) {
 			found = true
 			return n
 		}

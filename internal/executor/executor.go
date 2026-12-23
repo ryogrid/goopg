@@ -913,6 +913,9 @@ func buildProjectNode(p *optimizer.Project, bound int, live []bool, scope *instr
 	markProjectScanReads(p, child, live)
 	pop := newProjectOp(p, child)
 	pop.live = live
+	if from, ok := asLateralBindable(child); ok && p.RowCopyWidth() >= 0 {
+		return maybeInstrument(p, rowCopyOp{pop, from}, scope), nil
+	}
 	return maybeInstrument(p, pop, scope), nil
 }
 
@@ -1027,6 +1030,13 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 			state: &filterState{predIdx: predIdx, needsCTID: exprTreeUsesCTID(p.Predicate)}}), nil
 
 	case *optimizer.Project:
+		if p.RowCopyWidth() >= 0 {
+			op, err := buildNode(p, bound, nil)
+			if err != nil {
+				return noChild, err
+			}
+			return tree.add(OpNode{Kind: OpAdapter, childA: noChild, childB: noChild, state: &opAdapterState{op: op}}), nil
+		}
 		childIdx, err := tree.buildRec(p.Child, deformBoundBelow(p, bound))
 		if err != nil {
 			return noChild, err
@@ -1071,6 +1081,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 				tieKeyExprIdxs: tieKeyExprIdxs,
 				limitCount:     -1,
 				withTies:       p.WithTies,
+				childPlan:      p.Child,
 			}}), nil
 
 	case *optimizer.Sort:
@@ -1083,6 +1094,7 @@ func (tree *opTreeSlab) buildRec(plan optimizer.Node, bound int) (int32, error) 
 		// opNodeOperator hop adds one function call per row but the child
 		// subtree runs on concrete switch dispatch.
 		childOp := &opNodeOperator{tree: tree, idx: childIdx, schema: p.Child.Output()}
+		markScanBorrowChain(childOp)
 		sortLegacy := newSortOp(p, childOp)
 		return tree.add(OpNode{Kind: OpSort, childA: noChild, childB: noChild, state: &sortOpState{op: sortLegacy, schema: p.Output()}}), nil
 

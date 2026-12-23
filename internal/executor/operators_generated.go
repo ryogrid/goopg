@@ -13,6 +13,13 @@ import (
 	"github.com/goopg/goopg/internal/parser"
 )
 
+// generatedCols are the generated columns of a column list; enums are the types
+// of its enum columns if there is one.
+type generatedCols struct {
+	cols  []generatedCol
+	enums []*catalog.EnumType
+}
+
 // generatedCol is a generation expression compiled for one column list.
 type generatedCol struct {
 	idx  int
@@ -30,20 +37,23 @@ func computeStoredGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Col
 	if ctx == nil {
 		ctx = &Context{}
 	}
-	gen, ok := ctx.generatedCols[&cols[0]]
+	compiled, ok := ctx.generatedCols[&cols[0]]
 	if !ok {
 		var err error
-		if gen, err = compileGenerated(ctx, tbl, cols); err != nil {
+		if compiled, err = compileGenerated(ctx, tbl, cols); err != nil {
 			return err
 		}
 		if ctx.generatedCols == nil {
-			ctx.generatedCols = map[*catalog.Column][]generatedCol{}
+			ctx.generatedCols = map[*catalog.Column]generatedCols{}
 		}
-		ctx.generatedCols[&cols[0]] = gen
+		ctx.generatedCols[&cols[0]] = compiled
 	}
+	gen := compiled.cols
 	if len(gen) == 0 {
 		return nil
 	}
+	// Labels, which a row that was not read by a scan has, compare as text.
+	applyEnumColumns(row, compiled.enums)
 	vals := make([]Datum, len(gen))
 	for k, g := range gen {
 		v, err := evalExpr(g.expr, row, ctx)
@@ -58,8 +68,8 @@ func computeStoredGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Col
 	return coerceRowForConstraintChecks(cols, row, func(i int) bool { return cols[i].GeneratedExpr != "" }, ctx, 0)
 }
 
-func compileGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column) ([]generatedCol, error) {
-	var out []generatedCol
+func compileGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column) (generatedCols, error) {
+	var out generatedCols
 	var cat catalog.Catalog
 	over := catalog.Table{}
 	if tbl != nil {
@@ -75,9 +85,12 @@ func compileGenerated(ctx *Context, tbl *catalog.Table, cols []catalog.Column) (
 		}
 		e, err := optimizer.VirtualColumnExpr(cat, &over, i)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		out = append(out, generatedCol{i, e})
+		out.cols = append(out.cols, generatedCol{i, e})
+	}
+	if len(out.cols) > 0 {
+		out.enums = ctx.enumColumns(cols)
 	}
 	return out, nil
 }

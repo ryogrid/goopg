@@ -162,7 +162,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P17-2d `goopg check-partitions` with `--move` and `--convert` for RANGE and LIST; WARNING at the start; query and statement in the guide, release note (§3)
 - [x] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
 - [x] P18-2 Proof of uniqueness: immediate, family, inheritance (§5.1)
-- [ ] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
+- [x] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
 - [ ] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
 
 ## Wave 2 — foundations
@@ -172,7 +172,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
 - [x] P14-24a Replay writes a page image, and initialises a page, without reading the old page: a page torn by a crash kept the server from starting
 - [ ] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
-- [ ] P15-18 Generated columns: one evaluator (INSERT and UPDATE store NULL or wrong values for functions and casts that `operators_generated.go` does not know); INSERT into a domain over an array stores NULL
+- [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
+- [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
+- [ ] P15-20 Missing functions and operators (`jsonb_set`, `jsonb_typeof`, `isempty`, `host`, `width_bucket`, `to_json`, jsonb `?` and `-`, multiranges, ...); non-immutable casts accepted in generated columns; `IF CASE ... END THEN` in PL/pgSQL; `round`/`ceil`/`floor`/`trunc`/`sign` of an integer are double precision; `div`, `cbrt`; `regtype` and other reg types as arguments of `concat`, `concat_ws`, `format` print their number
 - [ ] P14-23 `ALTER COLUMN` SET EXPRESSION, DROP EXPRESSION and the identity options do nothing but report success
 - [ ] P14-22 Data directories made by PostgreSQL: tables with dropped columns (`attisdropped`; refused with 0A000 now), INCLUDE indexes written without their columns, indexes that goopg cannot load and does not maintain but PostgreSQL trusts
 - [ ] P14-21 Temporary tables in a name space of their own: a temporary table hides the permanent one of the same name from other sessions
@@ -182,7 +184,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P16-5 Relids of pulled conditions, semijoins and constants (four cases); self-joins (2.4, 2.5); foreign-only versions deleted
 - [x] P16-9 Aggregate levels (§5)
 - [x] P16-4a Found with it: merged column of FULL JOIN USING, aliases of CTE references, `LIKE ANY/ALL (SELECT …)`, one list of volatile builtins, no system columns on system views
-- [ ] P16-19 Small wrong results: `int = ANY (SELECT text)` false instead of 42883, negative LIMIT from an outer row ignored, `name`/`text LIKE char(n)`, DISTINCT ON with expressions, `whole_row IN (SELECT whole_row …)`; missing errors: FOR UPDATE on a nullable side, ambiguous ORDER BY names; wrong errors: `ARRAY(SELECT …) = ARRAY[…]`, `VALUES … ORDER BY column1+1`, DISTINCT ON of a sublink
+- [x] P16-19 Small wrong results: `int = ANY (SELECT text)` false instead of 42883, negative LIMIT from an outer row ignored, `name`/`text LIKE char(n)`, DISTINCT ON with expressions, `whole_row IN (SELECT whole_row …)`; missing errors: FOR UPDATE on a nullable side, ambiguous ORDER BY names; wrong errors: `ARRAY(SELECT …) = ARRAY[…]`, `VALUES … ORDER BY column1+1`, DISTINCT ON of a sublink
 - [ ] P16-20 `pg_temp` functions survive a restart; `row_to_json` and `information_schema.tables` are missing; `pg_get_viewdef` prints raw text for some views
 - [x] P15-1a Move `rexpr` to `internal/rexpr`
 - [ ] P15-1b Split off `internal/parser/parsefunc`; selection over types; adapters instead of the `ResolveOperator` hook
@@ -232,7 +234,10 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)
 - [ ] P16-14 Ordered inputs for DISTINCT and windows; pathkeys through views (§8)
 - [ ] P16-15 Memoize for any parameterised inner path; parameterised joins and subqueries (§8)
-- [ ] P16-16 Permission checks before execution (§8)
+- [~] P16-16 Permission checks before execution (§8); moved forward. Done: Bitmap Heap Scan. Open: views, CREATE TABLE AS, SELECT right of UPDATE/DELETE/INSERT/MERGE, EXPLAIN, column grants, inheritance
+- [ ] P16-22 Constants in ORDER BY / GROUP BY / DISTINCT ON (`ORDER BY 'x'`) are accepted; PostgreSQL: 42601. Needs PL/pgSQL variables as parameters, not as text (an integer variable is read as a position)
+- [ ] P16-23 PL/pgSQL `DECLARE c CURSOR FOR`; pg_dump of a view with `*` that cannot be deparsed writes unqualified names and loses the column list; `pg_views` is missing
+- [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)
 - [ ] P16-17 `security_barrier` views as subqueries, leakproof test (§7)
 - [ ] P16-18 `GetForeignUpperPaths` per stage; hypothetical-set and VARIADIC aggregates (§8)
 - [ ] P15-9 Functions by `oprcode`/`castfunc`; make_interval, OVERLAPS, jsonb_typeof, inet, array `=`, point; formatting.c input

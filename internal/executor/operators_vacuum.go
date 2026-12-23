@@ -260,6 +260,10 @@ func (o *vacuumOp) Next() (TupleSlot, error) {
 		// left 0 → vacuumCore derives it). horizons.spec (M0118-0009).
 		relOpts := opts
 		relOpts.Aggressive = aggressiveFor(tbl)
+		if vt.heapRel == nil {
+			tag := o.ctx.relLockTag(rel)
+			relOpts.LockForTruncate = TruncateLocker(tag.DB, tag.Rel, o.ctx.BackendID)
+		}
 		if tbl.Temp {
 			relOpts.Horizon = o.ctx.TxnMgr.OldestXminForProc(int32(o.ctx.Tx.Handle) - 1)
 		}

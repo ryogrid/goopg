@@ -26,6 +26,11 @@ import "github.com/goopg/goopg/internal/executor/hashsize"
 //
 // design: docs/design/not_ralph/planner_refactor_take2/impl/P2-A-planner-context.md
 type PlannerSettings struct {
+	// FirstRows is set for the query of DECLARE CURSOR, which may not be read
+	// to the end (CURSOR_OPT_FAST_PLAN with cursor_tuple_fraction below 1). Only
+	// placeTargets looks at it, the costs do not.
+	FirstRows bool
+
 	SeqPageCost       float64
 	RandomPageCost    float64
 	CPUTupleCost      float64
@@ -175,8 +180,8 @@ type PlannerSettings struct {
 	// foreign scans asynchronously (asyncappend.go).
 	EnableAsyncAppend bool
 
-	// KeepAppendRelsWhole is set by the planner (never by a GUC) for a
-	// row-locking SELECT and for UPDATE / DELETE / MERGE: their EPQ recheck
+	// KeepAppendRelsWhole is set by the planner (never by a GUC) for
+	// UPDATE / DELETE / MERGE: their EPQ recheck
 	// reads a restriction kept above the appendrel's scan chain
 	// (planTakesRowMarksOrModifies), so no path may move it into a member —
 	// neither a partitionwise join nor a per-member child scan

@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"strconv"
 	"encoding/binary"
 	"strings"
@@ -601,6 +602,71 @@ func TestSeedToastOIDCounterAdvancesPastExisting(t *testing.T) {
 	}
 	if next := toastNextOID(); next <= wantMax {
 		t.Errorf("next assigned oid %d does not exceed existing max %d", next, wantMax)
+	}
+}
+
+// TestSeedToastOIDCounterDamagedChunks: a chunk whose data cannot be decoded
+// still counts, and one whose chunk_id cannot be read is an error that does not
+// keep the scan from the chunks and tables after it.
+func TestSeedToastOIDCounterDamagedChunks(t *testing.T) {
+	ctx, cleanup := newToastFixture(t)
+	defer cleanup()
+	var rels []storage.RelFileNode
+	for _, name := range []string{"dmg_a", "dmg_b"} {
+		if err := runDDL(t, ctx, "CREATE TABLE "+name+" (id int, v text)"); err != nil {
+			t.Fatal(err)
+		}
+		tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: name})
+		rel := ctx.Catalog.RelFileNode(tbl)
+		rels = append(rels, rel)
+		for i := int64(1); i <= 2; i++ {
+			if err := writeHeapRow(ctx, rel, tbl.Columns, Row{{Kind: KindInt, Int: i}, NewStringDatum(strings.Repeat("Z", ToastThreshold+1))}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	used := uint32(toastOIDCounter.Load())
+	// damage changes the last tuple of a TOAST table's first page.
+	damage := func(rel storage.RelFileNode, fn func(tuple []byte)) {
+		t.Helper()
+		slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: ToastRelFor(rel)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctx.Pool.Unpin(slot)
+		n, err := storage.PageLinePointerCount(slot.Page())
+		if err != nil {
+			t.Fatal(err)
+		}
+		item, err := storage.PageGetItemID(slot.Page(), uint16(n))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fn(slot.Page()[item.Offset : int(item.Offset)+int(item.Length)])
+	}
+	seed := func() (uint32, error) {
+		toastOIDCounter.Store(0)
+		err := SeedToastOIDCounter(ctx.Pool, rels)
+		return toastNextOID(), err
+	}
+
+	// The length of chunk_data goes beyond the tuple.
+	damage(rels[1], func(tuple []byte) { copy(tuple[int(tuple[22])+8:], []byte{0xfc, 0xff, 0xff, 0x3f}) })
+	if next, err := seed(); err != nil || next <= used {
+		t.Errorf("damaged data: next chunk_id %d, %v; want one above %d", next, err, used)
+	}
+	damage(rels[0], func(tuple []byte) { tuple[22] = 0 })
+	_, err := runSQLCtxErr(t, ctx, "SELECT v FROM dmg_a")
+	if err == nil || !strings.Contains(err.Error(), "missing chunk number") {
+		t.Errorf("value without its chunk: %v, want an error", err)
+	}
+	next, err := seed()
+	var e *ExecError
+	if !errors.As(err, &e) || e.Code != "XX001" {
+		t.Errorf("unreadable chunk: %v, want an error XX001", err)
+	}
+	if next <= used {
+		t.Errorf("unreadable chunk: next chunk_id %d, want one above %d", next, used)
 	}
 }
 

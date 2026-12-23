@@ -293,6 +293,11 @@ func RenderText(elemName string, payload []byte) (string, error) {
 // RenderTextStyled is RenderText with the session's DateStyle/TimeZone, which
 // upstream's array_out reaches through the element output functions it calls.
 func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, error) {
+	// A column of a domain over an array type used to hold the text itself. No
+	// array has that many dimensions (ndim is its first byte).
+	if len(payload) > 0 && (payload[0] == '{' || payload[0] == '[') {
+		return string(payload), nil
+	}
 	if len(payload) < 20 {
 		// Empty / 0-dim array (ndim==0) → "{}".
 		return "{}", nil

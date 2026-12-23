@@ -50,6 +50,9 @@ type planState struct {
 	// rel's whole pathlist; an enclosing join search reads this record to
 	// offer a derived leaf the same surviving paths.
 	groupedRels map[*Aggregate]groupedRelRecord
+	// depth is the number of planWithRtableSize calls in progress: the body of
+	// a view is planned inside another statement.
+	depth int
 	// params numbers the PARAM_EXEC slots of the statement.
 	params paramAlloc
 	// schemaOnly says the plan is made for its row type only (WithSchemaOnly).
@@ -89,6 +92,9 @@ type inheritedLock struct {
 	strength LockStrength
 	parsed   parser.LockStrength // the same in the clause
 	wait     parser.LockWaitPolicy
+	// filtered says that the level outside has a WHERE clause, which PostgreSQL
+	// may use to reduce the outer joins of this one.
+	filtered bool
 	// marked says that the level outside locks the local relations itself, as it
 	// does for a join in parentheses.
 	marked bool
@@ -100,6 +106,7 @@ type inheritedLock struct {
 type lockScope struct {
 	inherited inheritedLock
 	clauses   []*parser.LockingClause
+	filtered  bool // the level has a WHERE clause
 }
 
 // on is the strongest lock on the relation called name.
@@ -116,6 +123,7 @@ func (l lockScope) passTo(name string) inheritedLock {
 			best = inheritedLock{strength: s, parsed: lc.Strength, wait: lc.WaitPolicy}
 		}
 	}
+	best.filtered = l.filtered || l.inherited.filtered
 	return best
 }
 

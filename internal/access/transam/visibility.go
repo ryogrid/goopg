@@ -144,11 +144,8 @@ func TupleVisible(h storage.HeapTupleHeader, snap Snapshot, currentXID storage.T
 		}
 		members, ok := mxs.Members(multixact.MultiXactId(h.Xmax))
 		if !ok {
-			// Same silent-hiding caveat as the nil-store arm above, and it is
-			// live after a restart: M0131-S20.4 seeds the MultiXactId counter
-			// from pg_control but the member SETS are still process-local and
-			// transient, so every pre-restart multi xmax is unresolvable here.
-			// The durable pg_multixact SLRU that fixes it is M0131-S24.
+			// Only rows from a goopg that did not write pg_multixact yet have
+			// such a multi.
 			return false
 		}
 		upd, has := multixact.GetUpdateXid(members)

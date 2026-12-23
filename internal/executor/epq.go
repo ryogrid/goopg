@@ -16,22 +16,29 @@ import (
 
 type rowRecheck struct {
 	ctx *Context
-	// rows are the rows of the scans by the name of their junk column. A table
-	// that an outer join found no row of has none.
-	rows map[string]Row
+	// rows are the rows of the scans. A table that an outer join found no row of
+	// has none, nor has a member of an Append that the row is not from.
+	rows map[recheckRow]Row
 	// copies are those of the relations of a foreign join while its local plan
 	// is computed, by range table index.
 	copies map[int32]Row
 	// tids are the ctids of rows, and tid is that of the row computed last, or
 	// nil if that is not a row of one table.
-	tids map[string]storage.ItemPointer
+	tids map[recheckRow]storage.ItemPointer
 	tid  *storage.ItemPointer
+}
+
+// recheckRow is the name of a scan's junk column, and the OID of the scan's
+// table, as the members of an Append share the name.
+type recheckRow struct {
+	mark  string
+	table uint32
 }
 
 // newRowRecheck finds the rows that make up a row of the plan n. newest has the
 // locked rows that have another version now.
 func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]storage.ItemPointer) (*rowRecheck, error) {
-	r := &rowRecheck{ctx: ctx, rows: map[string]Row{}, tids: map[string]storage.ItemPointer{}}
+	r := &rowRecheck{ctx: ctx, rows: map[recheckRow]Row{}, tids: map[recheckRow]storage.ItemPointer{}}
 	marks := map[string]Datum{}
 	for i, c := range n.Output() {
 		if c.Resjunk && i < len(row) {
@@ -53,18 +60,33 @@ func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]st
 				if err != nil {
 					return nil, err
 				}
-				r.rows[c.Name] = copied
+				r.rows[recheckRow{mark: c.Name}] = copied
 			}
 			continue
 		}
-		name := optimizer.RowMarkColumn(leaf.Output())
+		if p, ok := leaf.(*optimizer.Project); ok {
+			// Its columns follow one that is null if there was no row.
+			schema, n := p.Output(), p.RowCopyWidth()
+			if marks[schema[n].Name].IsNull() {
+				continue
+			}
+			copied := make(Row, n)
+			for i := range copied {
+				copied[i] = marks[schema[n+1+i].Name]
+			}
+			r.rows[recheckRow{mark: schema[n].Name}] = copied
+			continue
+		}
+		name, tbl := optimizer.RowMarkColumn(leaf.Output()), optimizer.ScanTable(leaf)
+		if at := optimizer.TableoidMark(n.Output(), name); at >= 0 && (row[at].IsNull() || uint32(row[at].Int) != tbl.OID) {
+			continue
+		}
 		tid, ok := newest[name]
 		if !ok {
 			if tid, ok = parseRowCTID(marks[name]); !ok {
 				continue
 			}
 		}
-		tbl := optimizer.ScanTable(leaf)
 		stored, err := fetchHeapRow(ctx, tbl, tid)
 		if err != nil {
 			return nil, err
@@ -72,7 +94,8 @@ func newRowRecheck(ctx *Context, n optimizer.Node, row Row, newest map[string]st
 		if stored == nil {
 			return nil, &ExecError{Code: "XX000", Message: "failed to fetch tuple for EvalPlanQual recheck"}
 		}
-		r.rows[name], r.tids[name] = stored, tid
+		key := recheckRow{name, tbl.OID}
+		r.rows[key], r.tids[key] = stored, tid
 	}
 	return r, nil
 }
@@ -95,6 +118,7 @@ func fetchHeapRow(ctx *Context, tbl *catalog.Table, tid storage.ItemPointer) (Ro
 	if err != nil {
 		return nil, err
 	}
+	applyEnumColumns(row, ctx.enumColumns(tbl.Columns))
 	return cloneRowOwned(row), nil
 }
 
@@ -148,6 +172,11 @@ func foreignRowOf(ctx *Context, cols []catalog.Column, text string) (Row, error)
 func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 	switch x := n.(type) {
 	case *optimizer.Project:
+		if n := x.RowCopyWidth(); n >= 0 {
+			r.tid = nil
+			row, ok := r.rows[recheckRow{mark: x.Output()[n].Name}]
+			return concatRows(row, nullRow(len(x.Output())-n)), ok, nil
+		}
 		in, ok, err := r.row(x.Child)
 		if !ok || err != nil {
 			return nil, false, err
@@ -159,6 +188,35 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 			}
 		}
 		return out, true, nil
+	case *optimizer.Result:
+		in, ok, err := r.row(x.Child)
+		if ok && err == nil {
+			ok, err = r.holds(x.OneTimeFilter, nil)
+		}
+		if !ok || err != nil {
+			return nil, false, err
+		}
+		out := make(Row, len(x.Targets))
+		for i, t := range x.Targets {
+			if out[i], err = r.eval(t, in); err != nil {
+				return nil, false, err
+			}
+		}
+		return out, true, nil
+	case *optimizer.ProjectSet:
+		in, ok, err := r.row(x.Child)
+		if !ok || err != nil {
+			return nil, false, err
+		}
+		r.tid = nil
+		return r.firstOf(newProjectSetOp(x, &rowsOp{rows: []Row{in}, schema: x.Child.Output()}))
+	case *optimizer.SetOp:
+		for _, m := range optimizer.AppendMembers(x) {
+			if row, ok, err = r.row(m); ok || err != nil {
+				return row, ok, err
+			}
+		}
+		return nil, false, nil
 	case *optimizer.Filter:
 		in, ok, err := r.row(x.Child)
 		if !ok || err != nil {
@@ -167,6 +225,8 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		ok, err = r.holds(x.Predicate, in)
 		return in, ok, err
 	case *optimizer.Sort:
+		return r.row(x.Child)
+	case *optimizer.IncrementalSort:
 		return r.row(x.Child)
 	case *optimizer.Limit:
 		return r.row(x.Child) // the row was counted already
@@ -178,10 +238,20 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		return r.join(x)
 	case *optimizer.NestedLoopIndexJoin:
 		outer, ok, err := r.row(x.Outer)
-		if !ok || err != nil {
-			return nil, false, err
+		if !ok || err != nil || x.Type == optimizer.JoinTypeAnti {
+			return outer, ok && err == nil, err
 		}
-		inner, ok, err := r.indexScan(x.Inner.(*optimizer.IndexScan), outer)
+		if x.Type == optimizer.JoinTypeSemi {
+			_, ok, err = r.probe(x, outer)
+			return outer, ok, err
+		}
+		var inner Row
+		switch scan := x.Inner.(type) {
+		case *optimizer.IndexScan:
+			inner, ok, err = r.indexScan(scan, outer)
+		case *optimizer.BitmapHeapScan:
+			inner, ok, err = r.bitmapScan(scan, outer)
+		}
 		r.tid = nil
 		if err != nil {
 			return nil, false, err
@@ -197,19 +267,12 @@ func (r *rowRecheck) row(n optimizer.Node) (row Row, ok bool, err error) {
 		}
 		return concatRows(outer, nullRow(len(x.Inner.Output()))), true, nil
 	case *optimizer.SeqScan:
-		row, ok := r.leaf(x.Output())
+		row, ok := r.leaf(x.Table, x.Output())
 		return row, ok, nil
 	case *optimizer.IndexScan:
 		return r.indexScan(x, nil)
 	case *optimizer.BitmapHeapScan:
-		row, ok := r.leaf(x.Output())
-		if ok {
-			ok, err = r.holds(x.Cond, row)
-		}
-		for i := 0; i < len(x.BitmapQual) && ok && err == nil; i++ {
-			ok, err = r.holds(x.BitmapQual[i], row)
-		}
-		return row, ok, err
+		return r.bitmapScan(x, nil)
 	case *optimizer.ForeignScan:
 		return r.foreignScan(x)
 	}
@@ -234,25 +297,63 @@ func (r *rowRecheck) holds(e optimizer.Expr, row Row) (bool, error) {
 }
 
 // leaf is the row of a scan of a table. The junk column is not needed again.
-func (r *rowRecheck) leaf(schema optimizer.Schema) (Row, bool) {
-	name := optimizer.RowMarkColumn(schema)
-	row, ok := r.rows[name]
+func (r *rowRecheck) leaf(tbl *catalog.Table, schema optimizer.Schema) (Row, bool) {
+	key := recheckRow{mark: optimizer.RowMarkColumn(schema)}
+	if tbl != nil {
+		key.table = tbl.OID
+	}
+	row, ok := r.rows[key]
 	r.tid = nil
 	if !ok {
 		return nil, false
 	}
-	if tid, ok := r.tids[name]; ok {
+	if tid, ok := r.tids[key]; ok {
 		r.tid = &tid
 	}
 	return concatRows(row, nullRow(len(schema)-len(row))), true
 }
 
+// bitmapScan checks the conditions of a bitmap scan. Those of the index are over
+// the joined row if outer is one.
+func (r *rowRecheck) bitmapScan(x *optimizer.BitmapHeapScan, outer Row) (Row, bool, error) {
+	row, ok := r.leaf(x.Table, x.Output())
+	if !ok {
+		return nil, false, nil
+	}
+	ok, err := r.holds(x.Cond, row)
+	joined := row
+	if outer != nil {
+		joined = concatRows(outer, row)
+	}
+	for i := 0; i < len(x.BitmapQual) && ok && err == nil; i++ {
+		ok, err = r.holds(x.BitmapQual[i], joined)
+	}
+	return row, ok, err
+}
+
+// probe runs a join by index probes for one outer row.
+func (r *rowRecheck) probe(x *optimizer.NestedLoopIndexJoin, outer Row) (Row, bool, error) {
+	op, err := Build(x)
+	if err != nil {
+		return nil, false, err
+	}
+	join, ok := op.(*nestedLoopIndexJoinOp)
+	if !ok {
+		return nil, false, &ExecError{Code: "XX000", Message: fmt.Sprintf("unexpected operator %T of a nested loop", op)}
+	}
+	join.outer = &rowsOp{rows: []Row{outer}, schema: x.Outer.Output()}
+	return r.firstOf(join)
+}
+
 // indexScan checks the conditions of an index scan, whose keys can be columns of
 // the row outer.
 func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, error) {
-	row, ok := r.leaf(x.Output())
+	row, ok := r.leaf(x.Table, x.Output())
 	if !ok {
 		return nil, false, nil
+	}
+	if ok, err := r.nullTests(x, row); !ok || err != nil {
+		return nil, false, err
 	}
 	if ok, err := r.holds(x.Cond, row); !ok || err != nil {
 		return nil, false, err
@@ -298,6 +399,48 @@ func (r *rowRecheck) indexScan(x *optimizer.IndexScan, outer Row) (Row, bool, er
 	return row, ok, err
 }
 
+// nullTests checks the IS [NOT] NULL conditions of an index scan.
+func (r *rowRecheck) nullTests(x *optimizer.IndexScan, row Row) (bool, error) {
+	kinds := []optimizer.IndexNullTest{x.LeadingNullTest}
+	for _, t := range x.ExtraNullTests {
+		kinds = append(kinds, t.Kind)
+	}
+	for _, k := range kinds {
+		if k == optimizer.IndexNullTestNone {
+			continue
+		}
+		ref, ok := indexScanColumnRef(x, x.Index.Columns[len(x.RangePrefix)])
+		if !ok {
+			return false, &ExecError{Code: "XX000", Message: fmt.Sprintf("the condition of index \"%s\" cannot be checked again", x.Index.Name)}
+		}
+		d, err := r.eval(ref, row)
+		if err != nil || d.IsNull() != (k == optimizer.IndexNullTestIsNull) {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// firstOf is the first row of an operator.
+func (r *rowRecheck) firstOf(op Operator) (row Row, ok bool, err error) {
+	defer func() {
+		if cerr := op.Close(); err == nil {
+			err = cerr
+		}
+	}()
+	if err := op.Open(r.ctx); err != nil {
+		return nil, false, err
+	}
+	slot, err := op.Next()
+	if err == EOF {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return cloneRowOwned(slot.Materialize().Row()), true, nil
+}
+
 func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 	schema := x.Output()
 	if x.Rels != nil {
@@ -305,7 +448,7 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 		local, cols := x.LocalJoin()
 		in := &rowRecheck{ctx: r.ctx, rows: r.rows, copies: map[int32]Row{}}
 		for i, rel := range x.RowCopies() {
-			if row, ok := r.rows[schema[len(cols)+i].Name]; ok {
+			if row, ok := r.rows[recheckRow{mark: schema[len(cols)+i].Name}]; ok {
 				in.copies[rel.RTID] = row
 			}
 		}
@@ -322,7 +465,7 @@ func (r *rowRecheck) foreignScan(x *optimizer.ForeignScan) (Row, bool, error) {
 		}
 		return out, true, nil
 	}
-	row, ok := r.leaf(schema)
+	row, ok := r.leaf(nil, schema)
 	if !x.Marked() {
 		row, ok = r.copies[x.RTID]
 		row = append(Row(nil), row...)
@@ -377,8 +520,13 @@ func (r *rowRecheck) join(x *optimizer.Join) (Row, bool, error) {
 		return nil, false, nil
 	}
 	if x.Type == optimizer.JoinTypeAnti {
+		ok := true
+		if x.NullAware {
+			// PostgreSQL has a subplan in a condition for NOT IN.
+			ok, err = r.notIn(x, left)
+		}
 		r.tid = leftTid
-		return left, true, nil
+		return left, ok, err
 	}
 	if x.Lateral {
 		defer r.bind(left)()
@@ -420,9 +568,23 @@ func (r *rowRecheck) bind(row Row) func() {
 	}
 }
 
+// notIn says whether the condition of a join for NOT IN is false for all rows of
+// its right side, and not null.
+func (r *rowRecheck) notIn(x *optimizer.Join, left Row) (bool, error) {
+	found, err := r.anyRow(x.Right, func(inner Row) (bool, error) {
+		d, err := r.eval(x.Predicate, concatRows(left, inner))
+		return err == nil && (d.IsNull() || d.BoolValue()), err
+	})
+	return !found, err
+}
+
 // anyMatch runs the inner side of a semi join: its tables are read as the
 // statement sees them. PostgreSQL checks only the inner row that was found first.
-func (r *rowRecheck) anyMatch(inner optimizer.Node, cond optimizer.Expr, merge func(Row) Row) (found bool, err error) {
+func (r *rowRecheck) anyMatch(inner optimizer.Node, cond optimizer.Expr, merge func(Row) Row) (bool, error) {
+	return r.anyRow(inner, func(row Row) (bool, error) { return r.holds(cond, merge(row)) })
+}
+
+func (r *rowRecheck) anyRow(inner optimizer.Node, cond func(Row) (bool, error)) (found bool, err error) {
 	op, err := Build(inner)
 	if err != nil {
 		return false, err
@@ -443,8 +605,17 @@ func (r *rowRecheck) anyMatch(inner optimizer.Node, cond optimizer.Expr, merge f
 		if err != nil {
 			return false, err
 		}
-		if ok, err := r.holds(cond, merge(slot.Materialize().Row())); ok || err != nil {
+		if ok, err := cond(slot.Materialize().Row()); ok || err != nil {
 			return ok, err
 		}
 	}
 }
+
+// rowCopyOp is the projection that copies the rows of a function in FROM to junk
+// columns. The function can read the outer row of a lateral join.
+type rowCopyOp struct {
+	*projectOp
+	from lateralBindable
+}
+
+func (o rowCopyOp) BindLateralOuter(slot SlotView) { o.from.BindLateralOuter(slot) }

@@ -267,10 +267,19 @@ func SetInsertDefaultValues(is *InsertStmt) *InsertStmt {
 	return is
 }
 
-// NewInsertReturning attaches a RETURNING target list to an INSERT.
-func NewInsertReturning(is *InsertStmt, ret []ResTarget) *InsertStmt {
-	is.Returning = ret
-	return is
+// setReturning attaches a RETURNING clause to a statement that changes data.
+func setReturning(s Stmt, r returningClause) Stmt {
+	switch s := s.(type) {
+	case *InsertStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	case *UpdateStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	case *DeleteStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	case *MergeStmt:
+		s.Returning, s.ReturningOptions = r.targets, r.options
+	}
+	return s
 }
 
 // NewOnConflictTarget builds the conflict arbiter (columns form, constraint
@@ -483,8 +492,12 @@ func NewDropCompatStmt(pos int, objType string, ifExists bool, names []ObjectNam
 // NewLockingClause builds one `FOR { UPDATE | NO KEY UPDATE | SHARE |
 // KEY SHARE } [OF rel, ...] [NOWAIT | SKIP LOCKED]` clause (gram.y
 // for_locking_item). Mirrors parseLockingClause (select.go:576).
-func NewLockingClause(pos int, strength LockStrength, targets []string, wait LockWaitPolicy) *LockingClause {
-	return &LockingClause{pos: pos, Strength: strength, Targets: targets, WaitPolicy: wait}
+func NewLockingClause(pos int, strength LockStrength, names []RangeVar, wait LockWaitPolicy) *LockingClause {
+	lc := &LockingClause{pos: pos, Strength: strength, WaitPolicy: wait, names: names}
+	for _, n := range names {
+		lc.Targets = append(lc.Targets, n.Name)
+	}
+	return lc
 }
 
 // NewSetTransactionStmt builds `SET [LOCAL] TRANSACTION <modes>` (gram.y
@@ -766,8 +779,8 @@ func NewPrepareTransactionStmt(pos int, gid string) *PrepareTransactionStmt {
 // P5.4 MERGE
 // ---------------------------------------------------------------------------
 
-func NewMergeStmt(pos int, target, source RangeVar, on Expr, clauses []*MergeWhenClause, returning []ResTarget) *MergeStmt {
-	return &MergeStmt{pos: pos, Target: target, Source: source, On: on, Clauses: clauses, Returning: returning}
+func NewMergeStmt(pos int, target, source RangeVar, on Expr, clauses []*MergeWhenClause) *MergeStmt {
+	return &MergeStmt{pos: pos, Target: target, Source: source, On: on, Clauses: clauses}
 }
 
 func NewMergeWhenClause(pos int, matched, bySource, byTarget bool) *MergeWhenClause {

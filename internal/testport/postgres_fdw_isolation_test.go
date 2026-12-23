@@ -37,6 +37,7 @@ func TestPort_PostgresFdwEvalPlanQual(t *testing.T) {
 	for _, spec := range []string{
 		"postgres/contrib/postgres_fdw/specs/eval_plan_qual.spec",
 		"internal/testport/testdata/isolation/specs/postgres_fdw_recheck.spec",
+		"internal/testport/testdata/isolation/specs/postgres_fdw_locked_partitions.spec",
 	} {
 		t.Run(strings.TrimSuffix(filepath.Base(spec), ".spec"), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -72,7 +73,11 @@ func TestPort_PostgresFdwLockGroupedJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 	explain := func(options, lock string) string {
-		rows, err := db.Query("EXPLAIN (" + options + ") SELECT l.i, ft.v, fu.v FROM l LEFT JOIN (ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF " + lock)
+		join := " LEFT JOIN "
+		if lock != "l" {
+			join = " JOIN " // no lock on the nullable side
+		}
+		rows, err := db.Query("EXPLAIN (" + options + ") SELECT l.i, ft.v, fu.v FROM l" + join + "(ft JOIN fu ON ft.i = fu.i) ON l.i = ft.i FOR UPDATE OF " + lock)
 		if err != nil {
 			t.Fatal(err)
 		}

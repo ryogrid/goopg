@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"hash/maphash"
@@ -216,21 +215,9 @@ func waitForKeyHolders(ctx *Context, pos int, check func() error) error {
 		if err == nil || holder == storage.InvalidTransactionID {
 			return err
 		}
-		if ctx.Tx.XID != storage.InvalidTransactionID {
-			if registerWFGAndCheckCycle(ctx.Tx.XID, holder) {
-				return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
-			}
-		}
-		qctx := ctx.Ctx
-		if qctx == nil {
-			qctx = context.Background()
-		}
-		werr := ctx.TxnMgr.WaitForXID(qctx, holder)
-		if ctx.Tx.XID != storage.InvalidTransactionID {
-			deregisterWFG(ctx.Tx.XID)
-		}
-		if werr != nil {
-			return statementCanceled(werr)
+		if werr := waitForXact(ctx, holder); werr != nil {
+			werr.Pos = pos
+			return werr
 		}
 	}
 }

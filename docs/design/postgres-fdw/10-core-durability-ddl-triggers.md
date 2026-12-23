@@ -274,7 +274,23 @@ Change: the append's children emit `tableoid` and `ctid` as resjunk columns (`ad
 
 **Recheck.** `recheckChildren` (`optimizer/epqplan.go:223`) and `canRecheckRows` (308) do not know set operations, function scans and materialized CTEs. There goopg returns a row that no longer matches. PostgreSQL gives these relations `ROW_MARK_COPY`: the whole row is carried
 and handed to the recheck plan (`EvalPlanQualFetchRowMark`). Change: `RecheckLeaves` gets the kind "copy", whose row comes from the current join row; Append over partitions uses the locked child.
+**As built.** Rows of a subquery, function, VALUES, WITH query or set operation are copied as junk columns, one for each field (`copyRows`), and not as one composite value: goopg has no whole-row datum that keeps the types of a subquery's columns.
+The inner side of a semi or anti join has no mark and is read again, as in PostgreSQL. An Append below LockRows is planned like any other, so restrictions go to the members and joins can be partitionwise. A Limit is above LockRows for every locking clause.
+Not computed again, and so checked only with the scan's own condition: plans with an index scan by a row comparison, a lateral semi join over a copied relation, and system catalogs.
+One difference is left on purpose: PostgreSQL gives the relation of a pulled-up UNION ALL a mark for a copy, but no member of it finds that mark, so the recheck reads *all* members again and joins the first row that fits.
+goopg checks the row that the join had. The row counts can differ if the locked row's join column was changed concurrently.
+
 **Risk.** Plan shape of FOR UPDATE queries through the new junk columns; compare the plan gates. **Tests.** `lockp`-style pairs of sessions per node kind as isolation specs; regress `select_distinct`, `privileges`, `updatable_views`.
+
+How a row is locked (`stampLock`, `lockVersion`): the newest version is found and
+locked with no limit on the steps, and check and stamp are under one page lock. A
+row is returned locked or not at all; an unlocked one would let the caller write
+an old value back. All waits for a transaction (`waitForXact`: row locks, UPDATE
+and DELETE, unique keys, foreign keys) and for a tuple lock are in one wait-for
+graph, and closing a cycle is 40P01. PostgreSQL looks for a cycle only after
+`deadlock_timeout`, so the victim can be another session there. A tuple lock is
+given back when the statement goes on to another row. Waits for table locks and
+advisory locks are not in the graph: they find only cycles among themselves.
 
 ## 11. OLD and NEW, system columns, RETURNING WITH
 
@@ -287,6 +303,7 @@ Also refuse them as column names (42701 `column name "xmin" conflicts with a sys
 
 **RETURNING WITH.** `grammar/pg_grammar.y:4088`: add `returning_with_clause`, `returning_options`, `returning_option_kind` (gram.y:12377). `resolveReturning` (`optimizer/returning_oldnew.go:30`) has the names `old` and `new` built in; pass them from the parse node. `transformReturningClause` (analyze.c:2645):
 42601 `OLD cannot be specified multiple times`; 42712 for a name that is in use; if renamed, `old.x` is a missing FROM entry (42P01). If a table is called `old`, the default name is not added. INSERT, UPDATE, DELETE, MERGE and ON CONFLICT share the rule.
+As built, RETURNING of MERGE also sees the columns of the source relation, which come first in `*`; without them the names of the WITH clause could not be checked against it.
 
 ## 12. Data-modifying WITH on demand
 
@@ -411,6 +428,25 @@ Found on the way: an index on a `serial` column was written with a collation in 
 **Not covered.** A row lock shared by several transactions (multixact) and the in-place change of `pg_database` have no change record, only the image on the first change; they are lost by a crash, as before.
 
 **Tests.** `testport/recovery_torn_page_test.go`: every page changed since the redo pointer is torn after a kill, with and without checksums; PostgreSQL 18.3 recovers such a directory. `change_record_image_test.go`: each record over torn pages, tuple kept or not, old WAL.
+
+## 18. MultiXactIds
+
+The members of a MultiXactId were in memory only. After a restart a row whose xmax
+was a multi with an updater was hidden for good, also if the update had been rolled
+back; the primary key accepted its key again, and VACUUM FULL threw it away. After a
+crash the ids were given out again, and old rows got the members of others.
+
+`multixact/slru.go` keeps pg_multixact/offsets and members in PostgreSQL's layout.
+It writes through: a multi is in the files before CreateFromMembers returns, so
+before a page can have it, and a killed server loses none. A checkpoint makes the
+files durable after it has written the heap pages. Members are written first and the
+end of the multi, which is the start of the next one, last: a multi whose end is set
+is complete, and the start goes on from pg_control's counters over the complete
+ones. Memory has up to 8192 multis.
+
+Open: WAL records (after a crash of the operating system the files can lack what
+heap pages have; a standby gets no multis), rows of older directories, freezing and
+truncation, and with them the limits for the wraparound.
 
 ## Tasks
 

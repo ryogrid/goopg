@@ -1026,6 +1026,35 @@ func walkPlanExprs(node Node, visit func(Expr)) {
 		}
 	case *FromUnnest:
 		walkExprTree(n.ArrExpr, visit)
+		for _, a := range n.ArrExprs {
+			walkExprTree(a, visit)
+		}
+	case *UserSrfScan:
+		for _, a := range n.Args {
+			walkExprTree(a, visit)
+		}
+	case *ScalarFuncScan:
+		walkExprTree(n.Func, visit)
+	case *BuiltinSRFScan:
+		for _, a := range n.Args {
+			walkExprTree(a, visit)
+		}
+	case *RowsFrom:
+		for _, f := range n.Funcs {
+			walkPlanExprs(f, visit)
+		}
+	case *FromRegexpMatches:
+		walkExprTree(n.StringExpr, visit)
+		walkExprTree(n.PatternExpr, visit)
+		walkExprTree(n.FlagsExpr, visit)
+	case *FromRegexpSplitToTable:
+		walkExprTree(n.StringExpr, visit)
+		walkExprTree(n.PatternExpr, visit)
+		walkExprTree(n.FlagsExpr, visit)
+	case *PgSequenceParameters:
+		walkExprTree(n.Arg, visit)
+	case *TSTokenType:
+		walkExprTree(n.Arg, visit)
 	case *PgInputErrorInfo:
 		walkExprTree(n.Value, visit)
 		walkExprTree(n.Type, visit)
@@ -1358,7 +1387,8 @@ func clonePlanReplacingOuter(node Node, replace map[*OuterColumnRef]*ColumnRef) 
 		s.Child = child
 		s.Keys = make([]SortKey, len(n.Keys))
 		for i, k := range n.Keys {
-			s.Keys[i] = SortKey{Expr: cloneExprReplacingOuter(k.Expr, replace), Desc: k.Desc, NullsFirst: k.NullsFirst}
+			s.Keys[i] = k
+			s.Keys[i].Expr = cloneExprReplacingOuter(k.Expr, replace)
 		}
 		return &s, nil
 	case *Limit:
@@ -1797,7 +1827,7 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			out[i] = SortKey{Expr: ke, Desc: k.Desc, NullsFirst: k.NullsFirst}
+			out[i] = SortKey{Expr: ke, Desc: k.Desc, NullsFirst: k.NullsFirst, TargetRef: k.TargetRef}
 		}
 		return out, nil
 	}

@@ -147,6 +147,7 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 		if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
 			return 0, tmFailure{}, nil, statementCanceled(ctx.Ctx.Err())
 		}
+		ctx.releaseTupleLock(t.rel, t.ptr)
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: t.rel, Block: t.ptr.Block})
 		if err != nil {
 			return 0, tmFailure{}, nil, err
@@ -171,6 +172,7 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 				return tmOK, f, nil, nil
 			}
 			row, derr := DecodeHeapTupleRow(t.cols, tup, nil)
+			applyEnumColumns(row, ctx.enumColumns(t.cols))
 			return tmOK, f, row, derr
 		case tmBeingModified:
 			wait = []storage.TransactionID{f.xmax}
@@ -222,11 +224,8 @@ func (t *rowTarget) settle() (tmResult, tmFailure, Row, error) {
 			wfgNoteTarget(ctx.Tx.XID, t.rel, t.ptr.Block, t.ptr.Offset, tup.Header)
 		}
 		for _, xid := range wait {
-			if deadlock, werr := waitForRowHolder(ctx, xid); werr != nil {
-				return 0, f, nil, werr
-			} else if deadlock {
-				return 0, f, nil, &ExecError{Code: "40001",
-					Message: "could not serialize access due to concurrent update (deadlock)"}
+			if err := waitForXact(ctx, xid); err != nil {
+				return 0, f, nil, err
 			}
 		}
 	}
@@ -288,25 +287,31 @@ func (t *rowTarget) invisible(what string) error {
 	return &ExecError{Code: "55000", Message: "attempted to " + what + " invisible tuple"}
 }
 
-// waitForRowHolder waits for the end of a transaction. deadlock says that it
-// waits for this one.
-func waitForRowHolder(ctx *Context, xid storage.TransactionID) (deadlock bool, interrupted *ExecError) {
-	if ctx.TxnMgr == nil || ctx.Ctx == nil {
-		return false, nil
+// waitForXact waits for the end of a transaction (XactLockTableWait). The error
+// is that this one is waited for too, directly or not, or the end of the
+// statement.
+func waitForXact(ctx *Context, xid storage.TransactionID) *ExecError {
+	if ctx.TxnMgr == nil {
+		return nil
 	}
 	if ctx.Tx.XID != storage.InvalidTransactionID {
 		if wfgDebug && ctx.Activity != nil {
 			wfgDebugActivity.CompareAndSwap(nil, ctx.Activity)
 		}
-		if registerWFGAndCheckCycle(ctx.Tx.XID, xid) {
-			return true, nil
+		// The transactions are the nodes of the graph, not their parts.
+		if registerWFGAndCheckCycle(ctx.Tx.XID, ctx.TxnMgr.TopLevelXid(xid)) {
+			return errDeadlock()
 		}
 		defer deregisterWFG(ctx.Tx.XID)
 	}
 	if werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, xid); werr != nil {
-		return false, statementCanceled(werr)
+		return statementCanceled(werr)
 	}
-	return false, nil
+	return nil
+}
+
+func errDeadlock() *ExecError {
+	return &ExecError{Code: "40P01", Message: "deadlock detected", Hint: "See server log for query details."}
 }
 
 // stampCmax writes the command id of a change into the old version, whose header

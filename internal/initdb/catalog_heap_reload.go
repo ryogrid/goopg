@@ -1314,7 +1314,8 @@ func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog
 		}
 		return s, true, nil
 	}
-	stmts, perr := parser.Parse(evAction)
+	text, marked := parser.ReadViewQuery(evAction)
+	stmts, perr := parser.Parse(text)
 	if perr != nil {
 		return nil, false, perr
 	}
@@ -1324,6 +1325,9 @@ func rebuildViewFromEvAction(evAction string, relation func(oid uint32) *catalog
 	s, sok := stmts[0].(*parser.SelectStmt)
 	if !sok {
 		return nil, false, fmt.Errorf("not a query")
+	}
+	if !marked {
+		parser.KeepOldJoinOrder(s)
 	}
 	return s, false, nil
 }
@@ -1593,7 +1597,7 @@ func loadViewsFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemory, clog *t
 			continue
 		}
 		tbl.View = sel
-		tbl.ViewDef = r.evAction
+		tbl.ViewDef, _ = parser.ReadViewQuery(r.evAction)
 		// M0123-S3 sub-slice 2c: a canonical ev_action restores relhasrules=true so
 		// a re-emitted pg_class row (post-restart ALTER re-sync) stays consistent
 		// with the row the standby already replayed at CREATE VIEW time.
@@ -3085,7 +3089,8 @@ func compositeFieldsFromCatalog(cat *catalog.InMemory, attrs []compositeAttr) []
 		typ, declared := columnTypeFromCatalog(cat, a.typOID, a.typmod)
 		spelled := typ.Name
 		if declared != "" {
-			spelled, typ.Args = declared, nil
+			_, isArray, _ := executor.UserTypeByOID(cat, a.typOID)
+			spelled, typ.Args, typ.IsArray = declared, nil, isArray
 		}
 		if len(typ.Args) > 0 {
 			args := make([]string, len(typ.Args))
@@ -3117,8 +3122,7 @@ func columnTypeFromCatalog(cat *catalog.InMemory, typOID uint32, typmod int64) (
 		if !ok {
 			dom, _ = cat.LookupDomainByArrayOID(typOID)
 		}
-		t := executor.DomainColumnType(cat, dom)
-		t.IsArray = isArray
+		t := executor.DomainColumnType(cat, dom, isArray)
 		if dom != nil {
 			// `schema.name` when a same-named domain elsewhere would take
 			// the bare name (M0110-0001e2b).

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +28,7 @@ import (
 	"github.com/goopg/goopg/internal/storage"
 )
 
-// maxWFGHops is the maximum chain length walked during WFG cycle detection.
-// Limits the O(N) scan to a constant bound under adversarial workloads.
+// maxWFGHops bounds the dump of a cycle (dumpWFGCycle), not the search for one.
 const maxWFGHops = 64
 
 // Process-global wait-for graph for EPQ deadlock detection.
@@ -36,6 +36,9 @@ const maxWFGHops = 64
 var (
 	wfgMu        sync.Mutex
 	waitForGraph = make(map[storage.TransactionID]storage.TransactionID)
+	// tupleLockWaits has the transactions that wait for a tuple lock, with a
+	// function for those in the way, which change while it waits.
+	tupleLockWaits = make(map[storage.TransactionID]func() []storage.TransactionID)
 )
 
 // errTupleAlreadyModified builds PostgreSQL's TM_SelfModified error for a DML
@@ -105,7 +108,7 @@ var wfgDebugInfo = make(map[storage.TransactionID]wfgEdgeInfo)
 var wfgDebugActivity atomic.Pointer[activity.ActivityRegistry]
 
 // registerWFGAndCheckCycle adds the edge myXID→blockingXID and walks the
-// graph up to maxWFGHops looking for a cycle (deadlock). Returns true when
+// graph looking for a cycle (deadlock). Returns true when
 // a cycle is detected; the edge is removed before returning (caller must NOT
 // call deregisterWFG). Returns false when no cycle is found; the caller must
 // call deregisterWFG after the wait completes.
@@ -116,33 +119,64 @@ func registerWFGAndCheckCycle(myXID, blockingXID storage.TransactionID) bool {
 	if wfgDebug {
 		wfgDebugInfo[myXID] = wfgEdgeInfo{since: time.Now(), site: wfgCallSite(), target: wfgDebugTarget[myXID]}
 	}
-	cur := blockingXID
-	for i := 0; i < maxWFGHops; i++ {
-		if cur == myXID {
-			if wfgDebug {
-				dumpWFGCycle(myXID, blockingXID)
-				delete(wfgDebugInfo, myXID)
-			}
-			delete(waitForGraph, myXID)
+	if !wfgReaches(blockingXID, myXID) {
+		return false
+	}
+	if wfgDebug {
+		dumpWFGCycle(myXID, blockingXID)
+		delete(wfgDebugInfo, myXID)
+	}
+	delete(waitForGraph, myXID)
+	return true
+}
+
+// wfgReaches reports whether from is, or waits for, to. Called with wfgMu held.
+func wfgReaches(from, to storage.TransactionID) bool {
+	seen := map[storage.TransactionID]bool{}
+	todo := []storage.TransactionID{from}
+	for len(todo) > 0 {
+		cur := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if cur == to {
 			return true
 		}
-		next, ok := waitForGraph[cur]
-		if !ok {
+		if cur == storage.InvalidTransactionID || seen[cur] {
+			continue
+		}
+		seen[cur] = true
+		if next, ok := waitForGraph[cur]; ok {
+			todo = append(todo, next)
+		} else if resolve, ok := tupleLockWaits[cur]; ok {
+			todo = append(todo, resolve()...)
+		} else if resolve, ok := wfgPseudo[cur]; ok {
 			// A pseudo node (a logical-replication leader apply worker,
 			// whose "wait" is on whatever its current transaction or the
 			// parallel worker it is finishing waits for) resolves its edge
 			// on demand. M0149-0063c.
-			resolve, pok := wfgPseudo[cur]
-			if !pok {
-				return false
-			}
-			if next = resolve(); next == storage.InvalidTransactionID {
-				return false
-			}
+			todo = append(todo, resolve())
 		}
-		cur = next
 	}
 	return false
+}
+
+// registerTupleLockWait is registerWFGAndCheckCycle for the wait for a tuple
+// lock; blockers names those that have it or are to get it first.
+func registerTupleLockWait(myXID storage.TransactionID, blockers func() []storage.TransactionID) (deadlock bool) {
+	wfgMu.Lock()
+	defer wfgMu.Unlock()
+	for _, xid := range blockers() {
+		if wfgReaches(xid, myXID) {
+			return true
+		}
+	}
+	tupleLockWaits[myXID] = blockers
+	return false
+}
+
+func deregisterTupleLockWait(myXID storage.TransactionID) {
+	wfgMu.Lock()
+	delete(tupleLockWaits, myXID)
+	wfgMu.Unlock()
 }
 
 // registerWFGFeedingCheckCycle is registerWFGAndCheckCycle for a waiter that
@@ -251,8 +285,8 @@ func deregisterWFG(myXID storage.TransactionID) {
 	wfgMu.Unlock()
 }
 
-// wfgCallSite names the waitForRowHolder/waitPgClassInplaceXID caller that created the
-// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, waitForRowHolder).
+// wfgCallSite names the waitForXact/waitPgClassInplaceXID caller that created the
+// current edge (skip: wfgCallSite, registerWFGAndCheckCycle, waitForXact).
 func wfgCallSite() string {
 	if _, file, line, ok := runtime.Caller(3); ok {
 		return filepath.Base(file) + ":" + strconv.Itoa(line)
@@ -436,7 +470,7 @@ type epqChainResult struct {
 //     a tail here), or
 //   - points at (curBlk, curSlot) itself (the latest version self-CTID).
 //
-// Shared by rowTarget.settle (EPQ chain walk) and lockRowsOp.stampLockInner
+// Shared by rowTarget.settle (EPQ chain walk) and lockRowsOp.lockVersion
 // (FOR UPDATE/SHARE chain-follow after a committed updater) so both sibling
 // paths terminate identically; following a sentinel CTID would Pin a
 // non-existent block and surface storage.ErrShortRead.
@@ -1968,7 +2002,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					if o.pinned != nil {
 						o.pinned.RUnlock()
 					}
-					continue // skip undetoastable tuple
+					return nil, err
 				}
 				row = detoasted
 			}
@@ -2670,6 +2704,9 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 					return cerr
 				}
 				row[i] = coerced
+				if types := ctx.enumColumns(cols); types != nil {
+					applyEnumColumns(row[i:i+1], types[i:i+1])
+				}
 				continue
 			}
 			if _, ok := compositeCastTarget(ctx, col.Type.Name); ok {
@@ -3622,12 +3659,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 	case len(ix.Keys) != 0:
 		var combined optimizer.Expr
 		for i, key := range ix.Keys {
-			if i >= len(ix.Index.Columns) {
+			// A skip scan's keys are those of the columns after the prefix.
+			at := ix.SkipPrefix + i
+			if at >= len(ix.Index.Columns) {
 				// Catalog inconsistency (more keys than indexed
 				// columns) — conservative: drop the predicate.
 				return nil
 			}
-			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[i])
+			ref, ok := indexScanColumnRef(ix, ix.Index.Columns[at])
 			if !ok {
 				return nil
 			}
@@ -3810,15 +3849,14 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 }
 
 func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
-	if updateChangesIndexKeys(plan, ctx) {
+	if updateSetsIndexColumn(plan, ctx, false) {
 		return false
 	}
 	// RelationGetIndexAttrBitmap's HOT-blocking set also holds the INCLUDE
 	// columns and the predicate's columns (M0148-0001c3): changing an
 	// INCLUDE column must refresh the stored value, and changing a
 	// predicate column can move the row into or out of a partial index.
-	// Neither is a KEY attribute, so updateChangesIndexKeys (the lock
-	// strength and HEAP_KEYS_UPDATED) leaves them out.
+	// Neither is a KEY attribute, so updateSetsIndexColumn leaves them out.
 	for _, idx := range ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		attrs := append(append([]string(nil), idx.IncludeColumns...), indexPredicateColumns(idx, plan.Table)...)
 		// …and the columns its key expressions read (M0148-0001c3a8b).
@@ -3834,12 +3872,21 @@ func hotUpdateEligible(plan *optimizer.Update, ctx *Context) bool {
 	return true
 }
 
-// updateChangesIndexKeys reports whether the UPDATE assigns an index key
-// column — goopg's INDEX_ATTR_BITMAP_KEY: the update is then a key update
-// (StatusUpdate, HEAP_KEYS_UPDATED) that conflicts with FOR KEY SHARE.
-func updateChangesIndexKeys(plan *optimizer.Update, ctx *Context) bool {
+// isKeyIndex says whether a foreign key can refer to the columns of idx. They
+// are INDEX_ATTR_BITMAP_KEY: an update that changes them conflicts with FOR KEY
+// SHARE (isKey in RelationGetIndexAttrBitmap).
+func isKeyIndex(idx *catalog.Index) bool {
+	return idx != nil && (idx.Unique || idx.Primary) && !idx.HasPredicate && !slices.Contains(idx.Columns, "")
+}
+
+// updateSetsIndexColumn reports whether the UPDATE assigns a key column of an
+// index, or with keys, of an index that a foreign key can refer to.
+func updateSetsIndexColumn(plan *optimizer.Update, ctx *Context, keys bool) bool {
 	indexes := ctx.Catalog.IndexesOnTable(plan.Table, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	for _, idx := range indexes {
+		if keys && !isKeyIndex(idx) {
+			continue
+		}
 		for _, idxCol := range idx.Columns {
 			for i, set := range plan.Set {
 				if set == nil {
@@ -3956,7 +4003,7 @@ func multixactFirstActiveMember(mxs *multixact.Store, txnMgr *transam.Manager, o
 // MultiXactId — NOT a transaction id — so the real updater member is resolved
 // from the member store before it ever reaches waitForRowHolder / WaitForXID / the
 // wait-for graph / snap.HasInProgress / HasAbortedXID / IsXIDActive. This is the
-// write-path twin of stampLockInner's read-side multi resolution (commit
+// write-path twin of lockVersion's read-side multi resolution (commit
 // ab3881e8) and of heapTupleUpdateStatus's own resolution (which the caller has
 // already run, so an updater member is present). Falls back to the raw xmax only
 // when the multi is unresolvable (store nil / membership lost after a restart),
@@ -4599,9 +4646,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	// resolve it here rather than let it fall through to AppendValueText's
 	// `?datum kind=N?` fallback.
 	if needsDetoast(newRow) {
-		if dr, derr := DetoastRow(o.ctx, o.ctx.Catalog.RelFileNode(o.plan.Table), o.plan.Table.Columns, newRow); derr == nil {
-			newRow = dr
+		dr, err := DetoastRow(o.ctx, o.ctx.Catalog.RelFileNode(o.plan.Table), o.plan.Table.Columns, newRow)
+		if err != nil {
+			return err
 		}
+		newRow = dr
 	}
 	evalRow := newRow
 	if len(fromPortion) > 0 {
@@ -5272,6 +5321,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 		}
 		var visible []visibleTuple
 		scanRow := make(Row, len(cols))
+		enums := ctx.enumColumns(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
 			tuple, err := storage.PageGetHeapTuple(page, slot)
 			if err != nil {
@@ -5310,10 +5360,13 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 			}
 			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
 			if err := DecodeRowIntoMctxPGTuple(scanRow, cols, tuple.Data, tuple.Bitmap, storedNatts, nil); err != nil {
-				continue // skip undecodable tuples (e.g. schema mismatch)
+				s.RUnlock()
+				ctx.Pool.Unpin(s)
+				return unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: slot}, err)
 			}
 			rowCopy := make(Row, len(cols))
 			copy(rowCopy, scanRow)
+			applyEnumColumns(rowCopy, enums)
 			visible = append(visible, visibleTuple{
 				slot: slot,
 				row:  rowCopy,
@@ -5337,8 +5390,8 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 				// pass through with their existing TOAST pointer intact.
 				predRow := vt.row
 				if needsDetoast(predRow) {
-					if dr, derr := DetoastRow(ctx, rel, cols, predRow); derr == nil {
-						predRow = dr
+					if predRow, err = DetoastRow(ctx, rel, cols, predRow); err != nil {
+						return err
 					}
 				}
 				predSlot := &MaterializedSlot{
@@ -5385,7 +5438,7 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 // that lock across statements. The lockmgr tuple tag is statement-scoped
 // (ReleaseAll at each Query message's end), so a cross-statement holder has
 // already dropped it — cross-statement blocking instead rides this persisted
-// lock-only xmax, the same durable signal stampLockInner's wait branch reads.
+// lock-only xmax, the same durable signal lockVersion's wait branch reads.
 //
 // reqStatus is StatusUpdate for a DELETE or a key-column UPDATE (conflicts with
 // every lock strength incl. FOR KEY SHARE) and StatusNoKeyUpdate for a no-key
@@ -5483,7 +5536,7 @@ func selfRowLockMember(ctx *Context, h storage.HeapTupleHeader) bool {
 
 // waitForConflictingRowLock blocks the current write until no still-active
 // foreign transaction holds a conflicting row lock on (rel,blk,slot). It is the
-// write-path counterpart to the lock-only wait branch in stampLockInner: a row
+// write-path counterpart to the lock-only wait branch in lockVersion: a row
 // lock propagated forward by heap_lock_updated_tuple onto a live version must
 // stall a conflicting UPDATE / DELETE until the holder commits or aborts (the
 // heap_update / heap_delete MultiXactIdWait / XactLockTableWait step). A
@@ -5531,12 +5584,9 @@ func waitForConflictingRowLock(ctx *Context, rel storage.RelFileNode, blk storag
 			tupleTagged = true
 		}
 		for _, hx := range holders {
-			if dl, terr := waitForRowHolder(ctx, hx); terr != nil {
-				terr.Pos = pos
-				return terr
-			} else if dl {
-				return &ExecError{Code: "40001", Pos: pos,
-					Message: "could not serialize access due to concurrent update (deadlock)"}
+			if err := waitForXact(ctx, hx); err != nil {
+				err.Pos = pos
+				return err
 			}
 		}
 	}
@@ -5900,15 +5950,15 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 // ON CONFLICT follow-up slice (design 0119-0004 §2.1); the plain INSERT/UPDATE
 // callers only consume the boolean. Mirrors the heap-scan pattern of
 // checkGistOverlapExclusion. Design 0119-0004.
-func checkNullsNotDistinctViaHeapScan(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode) (storage.ItemPointer, bool) {
+func checkNullsNotDistinctViaHeapScan(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row, rel storage.RelFileNode) (storage.ItemPointer, bool, error) {
 	keyCols, ok := resolveNNDKeyColsFromRow(tbl, idx, cols, row)
 	if !ok {
-		return storage.ItemPointer{}, false
+		return storage.ItemPointer{}, false, nil
 	}
 	// Immediate check: the candidate row is not yet inserted, so the FIRST live
 	// matching tuple is the duplicate (stopAt=1).
-	count, ptr := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 1)
-	return ptr, count >= 1
+	count, ptr, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, 1)
+	return ptr, count >= 1, err
 }
 
 // nndKeyCol is one resolved index key column for a NULLS NOT DISTINCT heap scan:
@@ -5976,85 +6026,32 @@ func nndTableColumn(tbl *catalog.Table, name string) (int, *catalog.Column) {
 // ItemPointer. Shared by the immediate NND check (stopAt=1: any match is a dup)
 // and the deferred-at-COMMIT recheck (stopAt=2: the candidate row is itself one
 // match, so ≥2 is the violation). 0119-0004-deferred-unique-nnd.
-func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, keyCols []nndKeyCol, stopAt int) (int, storage.ItemPointer) {
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return 0, storage.ItemPointer{}
-	}
-	matches := 0
-	var first storage.ItemPointer
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if perr != nil {
-			continue
-		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
-		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
+func scanNNDLiveMatches(ctx *Context, tbl *catalog.Table, rel storage.RelFileNode, keyCols []nndKeyCol, stopAt int) (matches int, first storage.ItemPointer, err error) {
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	err = scanHeap(ctx, rel, tbl.Columns, holds, func(ptr storage.ItemPointer, tuple storage.HeapTuple, row Row) (bool, error) {
+		for _, kc := range keyCols {
+			if kc.tblOrd >= len(row) || row[kc.tblOrd].IsNull() != kc.candNull {
+				return false, nil
+			}
+			if kc.candNull {
 				continue
 			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
+			key, err := indexColumnFingerprint(row[kc.tblOrd], kc.col)
+			if err != nil {
+				return false, err
 			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			match := true
-			for _, kc := range keyCols {
-				if kc.tblOrd >= len(decRow) {
-					match = false
-					break
-				}
-				existVal := decRow[kc.tblOrd]
-				if kc.candNull {
-					if !existVal.IsNull() {
-						match = false
-						break
-					}
-					continue
-				}
-				if existVal.IsNull() {
-					match = false
-					break
-				}
-				existKey, eerr := indexColumnFingerprint(existVal, kc.col)
-				if eerr != nil || !bytes.Equal(existKey, kc.candKey) {
-					match = false
-					break
-				}
-			}
-			if match {
-				noteKeyHolder(ctx, tup.Header)
-				if matches == 0 {
-					first = storage.ItemPointer{Block: b, Offset: slotIdx}
-				}
-				matches++
-				if matches >= stopAt {
-					s.RUnlock()
-					ctx.Pool.Unpin(s)
-					return matches, first
-				}
+			if !bytes.Equal(key, kc.candKey) {
+				return false, nil
 			}
 		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return matches, first
+		noteKeyHolder(ctx, tuple.Header)
+		if matches == 0 {
+			first = ptr
+		}
+		matches++
+		return matches >= stopAt, nil
+	})
+	return matches, first, err
 }
 
 // checkUniqueIndexesForInsert enforces unique-constraint violations at INSERT
@@ -6238,8 +6235,8 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 		// rows is how many live rows hold the key; the repeated check runs
 		// after the row itself was written.
 		check := func(rows int) error {
-			if n, _ := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); n < rows {
-				return nil
+			if n, _, err := scanNNDLiveMatches(ctx, tbl, rel, keyCols, rows); err != nil || n < rows {
+				return err
 			}
 			return &ExecError{
 				Code:    "23505",
@@ -6270,8 +6267,8 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 		return err
 	}
 	p.free = func() bool {
-		holder, live, _ := scanUniqueKey(ctx, rel, tree, key)
-		return holder == storage.InvalidTransactionID && !live
+		holder, live, _, err := scanUniqueKey(ctx, rel, tree, key)
+		return err == nil && holder == storage.InvalidTransactionID && !live
 	}
 	keepUniqueProbe(ctx, row, p)
 	return nil
@@ -6368,79 +6365,33 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 	if excColIdx < 0 {
 		return nil
 	}
-	nBlocks, err := ctx.Pool.NBlocks(rel)
-	if err != nil {
-		return nil
-	}
-	decRow := make(Row, len(tbl.Columns))
-	for b := storage.BlockNumber(0); b < nBlocks; b++ {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: b})
-		if err != nil {
-			continue
+	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
+	return scanHeap(ctx, rel, tbl.Columns, holds, func(_ storage.ItemPointer, _ storage.HeapTuple, old Row) (bool, error) {
+		existBoxStr, ok := datumAsString(old[excColIdx])
+		if !ok {
+			return false, nil
 		}
-		s.RLock()
-		page := s.Page()
-		if storage.IsNew(page) {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		exUR, exLL, ok := parseBoxText(existBoxStr)
+		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+			return false, nil
 		}
-		count, cerr := storage.PageLinePointerCount(page)
-		if cerr != nil {
-			s.RUnlock()
-			ctx.Pool.Unpin(s)
-			continue
+		return true, &ExecError{
+			Code:    "23P01",
+			Pos:     pos,
+			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
+			Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
+				pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
 		}
-		for slotIdx := uint16(1); slotIdx <= uint16(count); slotIdx++ {
-			tup, terr := storage.PageGetHeapTuple(page, slotIdx)
-			if terr != nil {
-				continue
-			}
-			if !tupleHoldsUniqueKey(ctx, tup.Header) {
-				continue
-			}
-			storedNatts := int(tup.Header.Infomask2 & 0x07FF)
-			if decErr := DecodeRowIntoMctxPGTuple(decRow, tbl.Columns, tup.Data, tup.Bitmap, storedNatts, nil); decErr != nil {
-				continue
-			}
-			if excColIdx >= len(decRow) {
-				continue
-			}
-			existBoxStr, ok2 := datumAsString(decRow[excColIdx])
-			if !ok2 {
-				continue
-			}
-			exUR, exLL, ok3 := parseBoxText(existBoxStr)
-			if !ok3 {
-				continue
-			}
-			// Check overlap: !(a.ur < b.ll || b.ur < a.ll) on both axes.
-			if !(newUR[0] < exLL[0] || exUR[0] < newLL[0] || newUR[1] < exLL[1] || exUR[1] < newLL[1]) {
-				s.RUnlock()
-				ctx.Pool.Unpin(s)
-				detail := fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr)
-				return &ExecError{
-					Code:    "23P01",
-					Pos:     pos,
-					Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
-					Detail:  detail,
-				}
-			}
-		}
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-	}
-	return nil
+	})
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.
 func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte, idxName, detail string, pos int) error {
 	liveConflict := false
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+	err := tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT — a committed
@@ -6461,6 +6412,9 @@ func exclusionCheckOnce(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTre
 		ctx.Pool.Unpin(slot)
 		return !stop, nil
 	})
+	if err != nil {
+		return err
+	}
 	if liveConflict {
 		return &ExecError{
 			Code:    "23P01",
@@ -6497,11 +6451,11 @@ func buildExclusionConstraintDetail(ctx *Context, idx *catalog.Index, cols []cat
 
 // scanUniqueKey looks for the first row holding key: one that another open
 // transaction inserted or is deleting (its xid is returned), or a live one.
-func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer) {
-	_ = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
+func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, key []byte) (holder storage.TransactionID, liveConflict bool, conflictPtr storage.ItemPointer, err error) {
+	err = tree.RangeScan(key, key, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
 		slot, perr := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
 		if perr != nil {
-			return true, nil
+			return false, perr
 		}
 		slot.RLock()
 		// The index entry references the update-chain ROOT: after a
@@ -6538,7 +6492,7 @@ func scanUniqueKey(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTree, ke
 		ctx.Pool.Unpin(slot)
 		return !stop, nil
 	})
-	return holder, liveConflict, conflictPtr
+	return holder, liveConflict, conflictPtr, err
 }
 
 // uniqueCheckWithWait probes a unique btree for a conflicting live tuple.
@@ -6555,9 +6509,14 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 	var holder storage.TransactionID
 	var liveConflict bool
 	var conflictPtr storage.ItemPointer
-	scanOnce := func() { holder, liveConflict, conflictPtr = scanUniqueKey(ctx, rel, tree, key) }
+	scanOnce := func() (err error) {
+		holder, liveConflict, conflictPtr, err = scanUniqueKey(ctx, rel, tree, key)
+		return err
+	}
 
-	scanOnce()
+	if err := scanOnce(); err != nil {
+		return err
+	}
 	if holder != storage.InvalidTransactionID {
 		// _bt_check_unique → XactLockTableWait: the wait joins the
 		// wait-for graph, and a cycle is PG's "deadlock detected" (40P01)
@@ -6568,20 +6527,13 @@ func uniqueCheckWithWait(ctx *Context, rel storage.RelFileNode, tree *nbtree.BTr
 		// committed duplicate failed every one of several transactions that
 		// wrote the key at once, so none of them stored it. M0149-0124.
 		for holder != storage.InvalidTransactionID {
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				if registerWFGAndCheckCycle(ctx.Tx.XID, holder) {
-					return &ExecError{Code: "40P01", Pos: pos, Message: "deadlock detected"}
-				}
+			if err := waitForXact(ctx, holder); err != nil {
+				err.Pos = pos
+				return err
 			}
-			// Block until the other transaction commits or rolls back.
-			werr := ctx.TxnMgr.WaitForXID(ctx.Ctx, holder)
-			if ctx.Tx.XID != storage.InvalidTransactionID {
-				deregisterWFG(ctx.Tx.XID)
+			if err := scanOnce(); err != nil {
+				return err
 			}
-			if werr != nil {
-				return statementCanceled(werr)
-			}
-			scanOnce()
 		}
 		if liveConflict {
 			if ctx.Tx.Isolation == transam.IsolationSerializable {

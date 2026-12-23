@@ -4295,8 +4295,8 @@ afterExistsCheck:
 			}
 			typeName := strings.ToLower(c.Type.Name)
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				if resolved := im.ResolveColumnType(typeName); resolved != typeName {
-					typeName = resolved
+				if base, ok := im.DomainBaseType(typeName); ok {
+					typeName, c.Type.IsArray = base.Name, c.Type.IsArray || base.IsArray
 				}
 			}
 			// A declared STORAGE mode must be compatible with the column type's
@@ -4323,7 +4323,7 @@ afterExistsCheck:
 			}
 			cols = append(cols, catalog.Column{
 				Name:             c.Name,
-				Type:             catalog.Type{Name: typeName, Args: append([]int64(nil), c.Type.Args...)},
+				Type:             catalog.Type{Name: typeName, Args: append([]int64(nil), c.Type.Args...), IsArray: c.Type.IsArray},
 				NotNull:          c.NotNull,
 				GeneratedExpr:    c.GeneratedExpr,
 				GeneratedAlways:  c.GeneratedAlways,
@@ -7849,7 +7849,8 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 			// Ignore feature-not-supported (0A000) and circular-view (42P10)
 			// errors — PostgreSQL allows circular/forward-referencing views;
 			// they only error when accessed, not when defined.
-			if pe.Code != "0A000" && pe.Code != "42P10" {
+			// A locking clause over rows that cannot be locked is refused here too.
+			if pe.Code != "0A000" && pe.Code != "42P10" || pe.Code == "0A000" && len(s.Query.Locking) > 0 {
 				return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Pos: pe.Pos}
 			}
 		} else {
@@ -11789,6 +11790,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				// Phase 2: finalize the detach.
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints, mirroring PG's
@@ -11819,6 +11821,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			} else {
 				// Plain DETACH / DETACH FINALIZE: single-phase. FINALIZE also
 				// completes a partition left in the incomplete-detach state by a
@@ -11847,6 +11852,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 					return werr
 				}
+				fks := parentForeignKeys(o.ctx, childTbl)
 				im.UnregisterPartitionChild(tbl.OID, childTbl.OID)
 				clearAttachedColumnsInherited(tbl, childTbl)
 				// Un-absorb the child's NOT NULL constraints — twin of the
@@ -11876,6 +11882,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 					}
 				}
 				im.ClearPartitionDetachPending(childTbl.OID)
+				if err := o.keepForeignKeys(childTbl, fks); err != nil {
+					return err
+				}
 			}
 
 		case parser.AlterIndexAttachPartition:
@@ -13421,8 +13430,10 @@ func (o *ddlOp) execAlterTableAddOf(tbl *catalog.Table, act parser.AlterTableAct
 		// compositeFieldColumnType and resolve any domain to its base type.
 		ctt := compositeFieldColumnType(f.ColType)
 		typeName := strings.ToLower(ctt.Name)
-		if resolved := im.ResolveColumnType(typeName); resolved != typeName {
-			typeName = resolved
+		if base, ok := im.DomainBaseType(typeName); ok && !ctt.IsArray {
+			typeName, ctt.IsArray = strings.ToLower(base.Name), base.IsArray
+		} else if ok {
+			typeName = im.ResolveColumnType(typeName)
 		}
 		expected := catalog.Type{Name: typeName, Args: append([]int64(nil), ctt.Args...), IsArray: ctt.IsArray}
 		if expected.Name != col.Type.Name || expected.IsArray != col.Type.IsArray ||
@@ -15753,13 +15764,29 @@ func (o *ddlOp) validateFKConstraintExistingRows(fkOwnerTbl *catalog.Table, fk c
 		return err
 	}
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-		for _, child := range allDescendants(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
+		for _, child := range foreignKeyPartitions(im, fkOwnerTbl, snapDetachEpoch(o.ctx)) {
 			if err := o.validateFKConstraintExistingRowsRel(fkOwnerTbl, child, fk); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// keepForeignKeys gives a detached partition the foreign keys that it had from
+// its parents as its own.
+func (o *ddlOp) keepForeignKeys(tbl *catalog.Table, fks []catalog.ForeignKey) error {
+	if len(fks) == 0 {
+		return nil
+	}
+	before := tbl.ForeignKeys
+	recordCatalogUndo(o.ctx, func() { tbl.ForeignKeys = before })
+	tbl.ForeignKeys = slices.Clip(before)
+	for _, fk := range fks {
+		fk.OID = o.allocConstraintOID(fk.Name)
+		tbl.ForeignKeys = append(tbl.ForeignKeys, fk)
+	}
+	return o.syncConstraintCatalogRow(tbl)
 }
 
 // validateFKConstraintExistingRowsRel scans every live row of exactly
@@ -15770,56 +15797,19 @@ func (o *ddlOp) validateFKConstraintExistingRows(fkOwnerTbl *catalog.Table, fk c
 // correctly. fkOwnerTbl is passed through to assertParentExists purely for
 // constraint-name synthesis when fk.Name is unset.
 func (o *ddlOp) validateFKConstraintExistingRowsRel(fkOwnerTbl, leafTbl *catalog.Table, fk catalog.ForeignKey) error {
-	rel := o.ctx.Catalog.RelFileNode(leafTbl)
-	nBlocks, err := o.heapBlocks(leafTbl)
-	if err != nil {
-		return &ExecError{Code: "XX000", Message: err.Error()}
+	if leafTbl.ForeignServerName != "" {
+		return nil // it has no storage
 	}
-	sctx := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
-	defer sctx.Release()
-	var scanRow Row
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
-		if err != nil {
-			return &ExecError{Code: "XX000", Message: err.Error()}
-		}
-		page := slot.Page()
-		if storage.IsNew(page) {
-			o.ctx.Pool.Unpin(slot)
-			continue
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			o.ctx.Pool.Unpin(slot)
-			return &ExecError{Code: "XX000", Message: err.Error()}
-		}
-		for i := uint16(1); i <= uint16(count); i++ {
-			tuple, terr := storage.PageGetHeapTuple(page, i)
-			if terr != nil {
-				continue
-			}
-			// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
-			if !tupleHoldsUniqueKey(o.ctx, tuple.Header) {
-				continue
-			}
-			if scanRow == nil || len(scanRow) != len(leafTbl.Columns) {
-				scanRow = make(Row, len(leafTbl.Columns))
-			}
-			if decErr := DecodeHeapTupleRowInto(scanRow, leafTbl.Columns, tuple, sctx); decErr != nil {
-				continue
-			}
-			vals, allNull := fkColValues(leafTbl.Columns, fk.Columns, scanRow)
+	return scanHeap(o.ctx, o.ctx.Catalog.RelFileNode(leafTbl), leafTbl.Columns,
+		// Abort-aware liveness — see collectBTreeEntries. M0134-0005c.
+		func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(o.ctx, *h) },
+		func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
+			vals, allNull := fkColValues(leafTbl.Columns, fk.Columns, row)
 			if allNull {
-				continue
+				return false, nil
 			}
-			if perr := assertParentExists(o.ctx, fkOwnerTbl, leafTbl, fk, vals); perr != nil {
-				o.ctx.Pool.Unpin(slot)
-				return perr
-			}
-		}
-		o.ctx.Pool.Unpin(slot)
-	}
-	return nil
+			return false, assertParentExists(o.ctx, fkOwnerTbl, leafTbl, fk, vals)
+		})
 }
 
 // pkConstraintRef is a (tableOID, constraintName, tableName) triple recording
@@ -16493,7 +16483,8 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 			// the null bitmap is respected — rows with null non-key columns (e.g. box)
 			// were previously skipped with a "truncated" decode error.
 			if decErr := DecodeHeapTupleRowInto(scanRow, tbl.Columns, tuple, sctxDDL); decErr != nil {
-				continue
+				o.ctx.Pool.Unpin(slot)
+				return nil, unreadableTuple(rel, storage.ItemPointer{Block: blk, Offset: i}, decErr)
 			}
 			row := scanRow
 			// For enum columns, convert KindString labels to KindEnum (sort order)
@@ -19261,9 +19252,10 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 					}
 				}
 			}
-		case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
-			// OK if they have RETURNING — we don't check that here
 		default:
+			if returningStmt(last) {
+				break
+			}
 			return &ExecError{
 				Code:    "42P13",
 				Pos:     s.Pos(),
@@ -19275,6 +19267,22 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	}
 
 	return nil
+}
+
+// returningStmt reports a change with RETURNING, which can end an SQL function
+// (check_sql_stmt_retval).
+func returningStmt(stmt parser.Stmt) bool {
+	switch s := stmt.(type) {
+	case *parser.InsertStmt:
+		return len(s.Returning) > 0
+	case *parser.UpdateStmt:
+		return len(s.Returning) > 0
+	case *parser.DeleteStmt:
+		return len(s.Returning) > 0
+	case *parser.MergeStmt:
+		return len(s.Returning) > 0
+	}
+	return false
 }
 
 // checkSQLFuncReturnTypeBasic does lightweight return-type checking for
@@ -21015,6 +21023,9 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 	viewEvAction := tbl.ViewDef
 	if ctx.Pool != nil && tbl.ViewDef != "" && (tbl.IsMatView || tbl.View != nil) {
 		viewEvAction, tbl.RuleIsCanonical = canonicalViewEvAction(ctx, tbl, tbl.ViewDef)
+		if !tbl.RuleIsCanonical && tbl.View != nil {
+			viewEvAction = parser.StoreViewQuery(viewEvAction, tbl.View)
+		}
 	}
 	// The relation's rowtype and its array type (AddNewRelationType) go in
 	// before the pg_class row whose reltype points at them: a PG node's
@@ -24434,10 +24445,7 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 	if d != nil {
 		declared := im.DomainReference(d)
 		if base, isDomain := im.DomainBaseType(declared, d.DBOid); isDomain {
-			t.Name = strings.ToLower(base.Name)
-			if len(t.Args) == 0 {
-				t.Args = append([]int64(nil), base.Args...)
-			}
+			t = domainColumnType(t, base)
 		}
 		return t, declared, nil
 	}
@@ -24447,15 +24455,27 @@ func resolveDomainColumnType(ctx *Context, t catalog.Type, schema string, pos in
 			return t, "", nil
 		}
 	}
-	resolved := im.ResolveColumnType(name)
-	if resolved == name {
-		return t, "", nil
+	if base, isDomain := im.DomainBaseType(name, ctx.CurrentDatabaseOid); isDomain {
+		return domainColumnType(t, base), name, nil
 	}
-	t.Name = resolved
-	if base, isDomain := im.DomainBaseType(name, ctx.CurrentDatabaseOid); isDomain && len(t.Args) == 0 {
+	if resolved := im.ResolveColumnType(name); resolved != name {
+		t.Name = resolved
+		return t, name, nil
+	}
+	return t, "", nil
+}
+
+// domainColumnType is type t of a column that was declared with a domain over
+// base. The name keeps the suffix for an array of a domain over an array type.
+func domainColumnType(t, base catalog.Type) catalog.Type {
+	if t.IsArray && base.IsArray {
+		base.Name += "[]"
+	}
+	t.Name, t.IsArray = strings.ToLower(base.Name), t.IsArray || base.IsArray
+	if len(t.Args) == 0 {
 		t.Args = append([]int64(nil), base.Args...)
 	}
-	return t, name, nil
+	return t
 }
 
 // domainOffSearchPath reports a bare type name that names only domains in
@@ -29598,7 +29618,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 	if err := checkTypeUsage(o.ctx, act.NewType.Name); err != nil {
 		return err
 	}
-	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...)}
+	declaredCatalogType := catalog.Type{Name: strings.ToLower(act.NewType.Name), Args: append([]int64(nil), act.NewType.Args...), IsArray: act.NewType.IsArray}
 	newCatalogType, newDeclaredType, rerr := resolveDomainColumnType(o.ctx, declaredCatalogType, act.NewType.Schema, act.NewType.Pos())
 	if rerr != nil {
 		return rerr

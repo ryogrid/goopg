@@ -2349,6 +2349,14 @@ type Project struct {
 	// indexed-then-outer-relabeled, so they should not be
 	// remapped by the outer FROM-bindings posMap).
 	IsolatedScope bool
+	// place is set on the projection of a select list until evalPlace has put
+	// it where PostgreSQL evaluates it.
+	place *evalPlace
+	// moved marks a projection that placeTargets made or moved, leaderOnly one
+	// of them that is not parallel safe.
+	moved, leaderOnly bool
+	// rowCopy: the junk columns are a copy of the row (copyRows).
+	rowCopy bool
 }
 
 func (n *Project) Pos() int       { return n.pos }
@@ -2571,6 +2579,21 @@ type SortKey struct {
 	Expr       Expr
 	Desc       bool
 	NullsFirst bool // true = NULLs sort before non-NULLs; false = after (PostgreSQL default: ASC→last, DESC→first)
+	// TargetRef is set in the Sort of a query level's ORDER BY: the number of
+	// the select-list entry that is the key, PostgreSQL's ressortgroupref, or
+	// -1 for a key that is none (evalplace.go).
+	TargetRef int
+	// Input is the input column that has the key's value already. Expr still
+	// says what the key is, for the comparison and for EXPLAIN.
+	Input *ColumnRef
+}
+
+// Source is the expression whose value is the key.
+func (k *SortKey) Source() Expr {
+	if k.Input != nil {
+		return k.Input
+	}
+	return k.Expr
 }
 
 type Sort struct {
@@ -2919,6 +2942,7 @@ type ProjectSet struct {
 	Wrappers     []SrfWrapper
 	ChildWidth   int // width of the child schema; base index of wrapped-SRF temp slots
 	EvalRowWidth int // ChildWidth + number of wrapped SRFs (eval-row size)
+	place        *evalPlace // as Project.place, for OtherExprs
 }
 
 func (n *ProjectSet) Pos() int       { return n.pos }
@@ -3228,6 +3252,12 @@ type LockedRel struct {
 	// executor to locate the junk ctid column in the child row.
 	// M0128-P6.1 resjunk-ctid rowmark.
 	RowMarkId int
+	// RTID is that of the relation, to find its scans with.
+	RTID int32
+	// Leaves are the tables whose rows the plan returns for the relation: its
+	// members if it stands for an Append. Then the row of the child has the OID
+	// of its table in the junk column TableoidName, if there are several.
+	Leaves []*catalog.Table
 	// CtidResno is the column index of the resjunk ctid attribute in the
 	// child plan's output row. Set at plan-build time when the ctid column
 	// is appended to the scan's schema; lockRowsOp reads the TID from the
@@ -3260,13 +3290,10 @@ type LockRows struct {
 	Child Node
 	Locks []LockedRel
 
-	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions when a
-	// SKIP LOCKED query's Limit was lifted ABOVE this LockRows. PG plans
+	// LimitCount / OffsetCount carry the LIMIT / OFFSET expressions of the
+	// Limit directly above (liftLimitAboveLockRows). PG plans
 	// `Limit → LockRows → Sort` so the row lock claims rows in the LIMIT's
-	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows,
-	// skipping rows held by other transactions. goopg's default plan puts the
-	// Limit below the LockRows, which would cut the scan before locking and
-	// turn a skipped row into a missing result. The executor evaluates these
+	// order and stops after LIMIT (+OFFSET) *successfully-locked* rows. The executor evaluates these
 	// at Open to cap drainAndStamp at LIMIT+OFFSET locked rows. nil when no
 	// Limit was lifted (unbounded drain). M0118-0003.
 	LimitCount  Expr
@@ -3283,6 +3310,10 @@ type LockRows struct {
 	// rows (EvalPlanQual): each of its scans has a last column that identifies
 	// or copies its row, and the child's output has all of these.
 	Recheck bool
+
+	// members has the RTID of the inheritance parent for those of the scans of
+	// its members, for EXPLAIN.
+	members map[int32]int32
 }
 
 func (n *LockRows) Pos() int { return n.pos }
@@ -4137,6 +4168,10 @@ type BitmapHeapScan struct {
 	// (M0146-0187). Zero means Cond is all residual.
 	ProbeRecheckN int
 	schema        Schema
+	// PrivilegeCheckRole / PrivilegeCheckRoleSet — see SeqScan's field of the
+	// same name.
+	PrivilegeCheckRole    string
+	PrivilegeCheckRoleSet bool
 	// Parallel mirrors PostgreSQL's Plan.parallel_aware: true when this scan
 	// was chosen as the worker-read driving scan under a Gather/GatherMerge
 	// (PG sets it in create_bitmap_heap_path, pathnode.c:1115, gated on

@@ -26596,7 +26596,36 @@ func (c *InMemory) DomainBaseType(name string, dbOid ...uint32) (base Type, ok b
 		base, ok = d.Base, true
 		d, found = c.LookupDomain(d.Base.Name, dbOid...)
 	}
-	return base, ok
+	return base.SplitArray(), ok
+}
+
+// SplitArray is t with the array suffix of its name, which a domain's base type
+// has, in IsArray, where a column's type has it.
+func (t Type) SplitArray() Type {
+	if name, isArray := strings.CutSuffix(t.Name, "[]"); isArray && !t.IsArray {
+		t.Name, t.IsArray = name, true
+	}
+	return t
+}
+
+// IsArrayOfDomain reports whether a column of type t that was declared with
+// domain d is one of d[]. A column of a domain over an array type has IsArray
+// too; that of an array of such a domain keeps the suffix in the name.
+func (c *InMemory) IsArrayOfDomain(t Type, d *Domain, dbOid ...uint32) bool {
+	if !t.IsArray || strings.HasSuffix(t.Name, "[]") {
+		return t.IsArray
+	}
+	for range 64 {
+		if strings.HasSuffix(d.Base.Name, "[]") {
+			return false
+		}
+		base, ok := c.LookupDomain(d.Base.Name, dbOid...)
+		if !ok {
+			break
+		}
+		d = base
+	}
+	return true
 }
 
 // resolveColumnTypeLocked is the lock-free recursive helper for ResolveColumnType.
@@ -26712,7 +26741,14 @@ type SearchPathCatalog struct {
 	// ParamTyper is an optimizer.ParamTyper while the types of undeclared
 	// parameters are being found, else nil.
 	ParamTyper any
+	// ColumnParams is an analyzer.ColumnParams for a statement that can name its
+	// parameters, else nil.
+	ColumnParams any
 }
+
+// ColumnParameters returns ColumnParams; the analyzer finds it by walking the
+// catalog wrappers.
+func (c *SearchPathCatalog) ColumnParameters() any { return c.ColumnParams }
 
 // ParameterTyper returns ParamTyper; the planner finds it by walking the
 // catalog wrappers.

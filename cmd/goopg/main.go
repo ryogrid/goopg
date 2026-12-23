@@ -35,7 +35,6 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/initdb"
-	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/postmaster"
 	"github.com/goopg/goopg/internal/postmaster/autovacuum"
 	"github.com/goopg/goopg/internal/postmaster/syslogger"
@@ -765,25 +764,7 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 		cfg.Catalog = rt.Catalog
 		cfg.Pool = rt.Pool
 		cfg.TxnMgr = rt.TxnMgr
-		// Process-shared MultiXact member store (M0118-0003). One per server
-		// process; the dispatch path plumbs it into every executor.Context so
-		// concurrent row-lock holders combine into a MultiXactId.
-		//
-		// M0131-S20.4: the allocator is SEEDED from pg_control's
-		// checkPointCopy.nextMulti (Runtime.NextMultiXact, read by
-		// beginRecovery) instead of always restarting at
-		// FirstMultiXactId. The NewStoreAt seam has existed since
-		// M0118-0003 and had no caller, so every restart rewound the
-		// counter and began re-issuing MultiXactIds that the previous
-		// run had already stamped into tuple xmax fields — upstream
-		// keeps the counter monotonic across restarts precisely because
-		// those stamps outlive the process (MultiXactShmemInit /
-		// StartupMultiXact seed from the same checkpoint field).
-		// Membership itself is still in-memory and transient (the SLRU
-		// is M0131-S24), so a seeded id resolves to an unknown member
-		// set rather than a wrong one — which is the same answer a
-		// truncated-away multixact gives upstream.
-		cfg.MultiXact = multixact.NewStoreAt(multixact.MultiXactId(rt.NextMultiXact))
+		cfg.MultiXact = rt.MultiXact
 
 		// XLogLogicalInfoActive for the heap emitters: at wal_level logical a
 		// catalog's prune / visible records carry isCatalogRel. M0149-0039a.
@@ -819,33 +800,6 @@ func runStart(args []string, stdout, stderr io.Writer) int {
 			cfg.AutovacuumLauncher = l
 			logger.Info("autovacuum launcher enabled",
 				"event", "autovacuum_launcher_enabled", "naptime_s", napSec)
-		}
-		// M0131-S18.4: publish the allocator's next-to-assign MultiXactId
-		// into every checkpoint (record + pg_control). Before this the
-		// encoder wrote a literal 1, so a cluster that had combined row
-		// locks still reported nextMulti = 1 and a PG resuming from that
-		// checkpoint would re-hand-out MultiXactIds goopg already used.
-		// oldest stays FirstMultiXactId: the store never truncates.
-		if rt.Checkpointer != nil {
-			mx := cfg.MultiXact
-			rt.Checkpointer.SetNextMultiXactFn(func() (uint32, uint32, uint32) {
-				return uint32(mx.Next()), 0, uint32(multixact.FirstMultiXactId)
-			})
-		}
-		// Wire the storage-package vacuum/freeze/prune read paths to the
-		// process-shared member store so they can resolve an updater-bearing
-		// multixact xmax (a MultiXactId, not an xid) to its updater before
-		// treating it as a deleter. storage cannot import internal/multixact
-		// (cycle), hence this callback. Mirrors how mvcc.TupleVisible /
-		// executor.isConcurrentlyUpdated take the Store directly. (M0118-0003.)
-		mxStore := cfg.MultiXact
-		storage.ResolveMultiUpdater = func(xmax storage.TransactionID) (storage.TransactionID, bool, bool) {
-			members, ok := mxStore.Members(multixact.MultiXactId(xmax))
-			if !ok {
-				return storage.InvalidTransactionID, false, false
-			}
-			upd, hasUpdater := multixact.GetUpdateXid(members)
-			return upd, hasUpdater, true
 		}
 		cfg.FSM = rt.FSM
 		cfg.VM = rt.VM

@@ -233,7 +233,8 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		}
 		// Float-typed arithmetic must use evalExprSlot's float64 path; the
 		// fast path's exact arithmetic diverges from PostgreSQL float8 output.
-		if isFloatResultType(t.ResultType) {
+		// The containment operators of jsonb and ^ are found by their operands' types.
+		if isFloatResultType(t.ResultType) || isJSONBContains(t) || isNumericPower(t) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -388,7 +389,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if _, isRow := t.Operand.(*optimizer.RowExpr); isRow || t.Operand == nil {
+		if _, isRow := rowCtorElems(t.Operand); isRow || t.Operand == nil {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -419,6 +420,10 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 
 	case *optimizer.UnaryOp:
 		idx := int32(len(*s))
+		if isFloatNegation(t) {
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
+		}
 		*s = append(*s, ExprNode{Kind: ExprUnaryOp})
 		childA := s.buildExprCtx(t.Operand, ctx)
 		(*s)[idx].childA = childA

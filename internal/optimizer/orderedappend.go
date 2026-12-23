@@ -133,6 +133,11 @@ func orderedAppendInput(rel *RelOptInfo, child Node, keys []SortKey, cp costPara
 	for _, in := range inputs[1:] {
 		chain = &SetOp{pos: head.pos, Left: chain, Right: in, Op: parser.SetOpUnion, All: true, MergeKeys: mergeKeys}
 	}
+	if isMemberAppend(head) {
+		top := chain.(*SetOp)
+		top.RTID, top.AppendRelName = head.RTID, head.AppendRelName
+		top.PartitionwiseParents, top.SubpartitionMerge = head.PartitionwiseParents, head.SubpartitionMerge
+	}
 	merge := newPrebuiltPath(rel, chain)
 	merge.Rows = rows
 	merge.Cost = mergeAppendCost(cp, len(inputs), rows, startupSum, totalSum)

@@ -21,6 +21,8 @@ func foreignGroupingBelow(n optimizer.Node) *optimizer.ForeignScan {
 			return nil
 		case *optimizer.Sort:
 			n = x.Child
+		case *optimizer.IncrementalSort:
+			n = x.Child
 		case *optimizer.Limit:
 			n = x.Child
 		case *optimizer.Filter:
@@ -106,6 +108,12 @@ func lockedOutput(n optimizer.Node, reg *subPlanReg, qualify bool) ([]string, bo
 	if nm == nil {
 		return nil, false
 	}
+	// A Limit passes the rows of LockRows on.
+	if lim, ok := n.(*optimizer.Limit); ok {
+		if lr, ok := lim.Child.(*optimizer.LockRows); ok {
+			n = lr
+		}
+	}
 	for at := n; at != nil; at = nm.parent[nodePtr(at)] {
 		if lr, ok := at.(*optimizer.LockRows); ok {
 			if !lr.Recheck {
@@ -133,7 +141,7 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 		case *optimizer.Project:
 			if proj == nil {
 				proj = x
-			} else if !onlyColumns(x.Targets) {
+			} else if !x.Placed() && !onlyColumns(x.Targets) {
 				return nil, false
 			}
 			first = x.Child
@@ -142,7 +150,15 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 		case *optimizer.Sort:
 			if proj != nil {
 				for _, k := range x.Keys {
-					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: x.Child})
+					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: optimizer.UnplacedInput(x.Child)})
+				}
+			}
+			passing[x] = true
+			first = x.Child
+		case *optimizer.IncrementalSort:
+			if proj != nil {
+				for _, k := range x.Keys {
+					keys = append(keys, optimizer.TargetExpr{Expr: k.Expr, Over: optimizer.UnplacedInput(x.Child)})
 				}
 			}
 			passing[x] = true
@@ -175,11 +191,12 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 	var top []optimizer.TargetExpr
 	var text []string
 	schema := proj.Output()
-	for i, t := range proj.Targets {
+	for i := range proj.Targets {
 		if i < len(schema) && schema[i].Resjunk {
 			continue
 		}
-		e := optimizer.TargetExpr{Expr: t, Over: proj.Child}
+		var e optimizer.TargetExpr
+		e.Expr, e.Over = optimizer.PlacedTarget(proj, i)
 		top, text = append(top, e), append(text, originText(e, reg, qualify))
 	}
 	for _, k := range keys {
@@ -187,9 +204,9 @@ func lockRowsOutput(lr *optimizer.LockRows, n optimizer.Node, reg *subPlanReg, q
 			top, text = append(top, k), append(text, s)
 		}
 	}
-	marks := optimizer.RowMarkOutputs(lr.Child, lr.Locks)
+	marks := lr.RowMarkOutputs()
 	if n != first && !passing[n] {
-		out, ok := optimizer.NodeOutputs(first, top, marks)[n]
+		out, ok := lr.NodeOutputs(first, top, marks)[n]
 		return relOutputNames(out, reg.names()), ok
 	}
 	if n != first {
@@ -221,7 +238,24 @@ func relOutputNames(list []optimizer.RelOutput, nm *explainNames) []string {
 	out := make([]string, len(list))
 	for i, c := range list {
 		out[i] = c.Column
-		if rel := nm.bySource[c.RTID]; rel != "" {
+		rel := nm.bySource[c.RTID]
+		if c.Rel != nil {
+			rel = nm.nodeLabels[nodePtr(c.Rel)]
+			if rel == "" {
+				switch x := c.Rel.(type) {
+				case *optimizer.Values:
+					rel = "*VALUES*"
+				case *optimizer.SubqueryScan:
+					rel = x.Alias
+				default:
+					rel, _ = explainRelBaseName(x)
+				}
+			}
+			if rel != "" {
+				rel = pgQuoteIdent(rel)
+			}
+		}
+		if rel != "" {
 			out[i] = rel + "." + c.Column
 		}
 	}

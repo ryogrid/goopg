@@ -1120,7 +1120,7 @@ func TestForShareFormsLockOnlyMultiXact(t *testing.T) {
 }
 
 // TestForShareJoinsInProgressUpdaterFormsMultiXact pins the updater-bearing
-// MultiXact producer (M0118-0003): branch (a) of stampLockInner. A FOR KEY SHARE
+// MultiXact producer (M0118-0003): branch (a) of lockVersion. A FOR KEY SHARE
 // lock arriving on a row whose xmax is another transaction's in-progress no-key
 // UPDATE must combine BOTH holders into a single updater-bearing MultiXactId
 // (HEAP_XMAX_LOCK_ONLY clear, GetUpdateXid resolving to the updater) rather than
@@ -1829,8 +1829,11 @@ func TestLockRowsJoinCtidShift(t *testing.T) {
 		{"order_by_above_join",
 			"SELECT a.id, b.label FROM items a JOIN items2 b ON a.id=b.id ORDER BY a.id FOR UPDATE OF a",
 			"SELECT a.id, b.label FROM items a JOIN items2 b ON a.id=b.id ORDER BY a.id"},
+		{"distinct_subquery",
+			"SELECT * FROM items a JOIN (SELECT DISTINCT * FROM items2) b ON a.id=b.id FOR UPDATE OF a",
+			"SELECT * FROM items a JOIN (SELECT DISTINCT * FROM items2) b ON a.id=b.id"},
 		{"distinct_star",
-			"SELECT DISTINCT * FROM items a JOIN items2 b ON a.id=b.id FOR UPDATE OF a",
+			"SELECT DISTINCT * FROM (SELECT * FROM items a JOIN items2 b ON a.id=b.id FOR UPDATE OF a) s",
 			"SELECT DISTINCT * FROM items a JOIN items2 b ON a.id=b.id"},
 		{"self_join_bare",
 			"SELECT a.id FROM items a JOIN items b ON a.id=b.id FOR UPDATE",
