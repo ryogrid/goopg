@@ -4529,8 +4529,10 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		// the partial FROM-list context is threaded down so each
 		// item's SRF args see siblings to its left.
 		var lateralCtx *resolveContext
-		if len(bindings) > 0 {
+		lateral := fromItemMayBeLateral(item)
+		if len(bindings) > 0 && lateral {
 			lateralCtx = newResolveContext(bindings, root.Output(), ps)
+			lateralCtx.parent = planParentOf(cat)
 			// A-01(ii) cut 2: carry the statement scope so a sublink in
 			// a later FROM item resolves its RTIDs from this statement.
 			lateralCtx.rtScope = scope
@@ -4577,7 +4579,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			Left:    root,
 			Right:   itemNode,
 			schema:  appendSchema(root.Output(), itemNode.Output()),
-			Lateral: nodeReferencesOuter(itemNode),
+			Lateral: lateral && nodeReferencesOuter(itemNode),
 		}
 		bindings = append(bindings, shifted...)
 	}
@@ -4703,8 +4705,9 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 		// `pg_get_publication_tables(p.pubname)` resolves p.pubname
 		// against earlier FROM items. nil for the first item.
 		var lateralCtx *resolveContext
-		if len(bindings) > 0 {
+		if len(bindings) > 0 && mayBeLateral(rv) {
 			lateralCtx = newResolveContext(bindings, root.Output(), ps)
+			lateralCtx.parent = planParentOf(cat)
 			// A-01(ii) cut 2: carry the statement scope (see planFromClause).
 			lateralCtx.rtScope = scope
 		}
@@ -4725,7 +4728,7 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 			Left:    root,
 			Right:   n,
 			schema:  appendSchema(root.Output(), n.Output()),
-			Lateral: nodeReferencesOuter(n),
+			Lateral: lateralCtx != nil && nodeReferencesOuter(n),
 		}
 		bindings = append(bindings, b)
 	}
@@ -4740,6 +4743,31 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 	// `sub_members <= 1` merge (collapse.go, 03 §6).
 	rctx.joinlist = deconstructRangeVars(len(bindings))
 	return root, rctx, nil
+}
+
+// mayBeLateral reports whether rv can read the FROM items before it: a LATERAL
+// subquery, a function, or a join that has one. Only then does the join above it
+// push its left row, which costs the outer references in rv one level.
+func mayBeLateral(rv parser.RangeVar) bool {
+	if rv.GroupedJoinUnaliased || rv.AliasedJoin() {
+		return slices.ContainsFunc(rv.Subquery.FromExprs, fromItemMayBeLateral)
+	}
+	return rv.Lateral || rv.TableFunc != nil
+}
+
+func fromItemMayBeLateral(it parser.FromExpr) bool {
+	return mayBeLateral(it.Base) || slices.ContainsFunc(it.Joins, func(j parser.JoinExpr) bool { return mayBeLateral(j.Right) })
+}
+
+// withoutSiblings is the outer scope of the ON clauses in a FROM item that is
+// planned with the items before it in lateral. They do not see these items, but
+// an outer reference counts the rows that the joins above push.
+func withoutSiblings(lateral *resolveContext, cat catalog.Catalog) *resolveContext {
+	outer := planParentOf(cat)
+	if lateral == nil || lateral == outer {
+		return outer
+	}
+	return &resolveContext{parent: withoutSiblings(lateral.parent, cat)}
 }
 
 // nodeReferencesOuter reports whether the planned right-side FROM item
@@ -4937,6 +4965,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 	if scope != nil {
 		scope.nullable = nullableFrom > 0
 	}
+	onParent := withoutSiblings(lateralCtx, cat)
 	leftNode, leftBinding, err := planScanRangeVar(item.Base, cat, *nextSourceIdx, lateralCtx, ps, scope)
 	if err != nil {
 		return nil, nil, nil, err
@@ -4976,16 +5005,8 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			chained.parent = lateralCtx
 			joinLateralCtx = &chained
 		}
-		if j.Right.Subquery != nil && !j.Right.Lateral {
-			// Non-LATERAL: same-level siblings (leftCtx/joinLateralCtx)
-			// stay invisible inside the right subquery, but outer query
-			// levels do not — PG links the parent ParseState regardless
-			// of rte->lateral. A binding-free link to planParent does
-			// both jobs at once: sibling names still miss, and a
-			// correlated ref counts the extra level openLateral's
-			// left-row push adds at runtime (the Join flips Lateral on
-			// the resolved OuterColumnRef). M0146-0015h.
-			joinLateralCtx = &resolveContext{parent: planParentOf(cat)}
+		if !mayBeLateral(j.Right) {
+			joinLateralCtx = nil
 		}
 		if scope != nil {
 			scope.nullable = ji+1 < nullableFrom || j.Type == parser.JoinLeft || j.Type == parser.JoinFull || j.Type == parser.JoinAnti
@@ -5050,7 +5071,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 		// A-01(ii) cut 2: carry the statement scope (see leftCtx above).
 		mergedCtx.rtScope = scope
 
-		pred, err := planJoinPredicate(j, leftCtx, rightCtx, mergedCtx, cat)
+		pred, err := planJoinPredicate(j, leftCtx, rightCtx, mergedCtx, onParent, cat)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -5124,7 +5145,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			Right:     rightNode,
 			Predicate: pred,
 			schema:    mergedSchema,
-			Lateral:   nodeReferencesOuter(rightNode),
+			Lateral:   joinLateralCtx != nil && nodeReferencesOuter(rightNode),
 		}
 		// R40 §4d / K69: Semi/Anti publish only the left (outer/probe)
 		// side — `Join.Output()` (plan.go) already special-cases this at
@@ -9220,7 +9241,7 @@ func planVerifyHeapam(rv parser.RangeVar, sourceIdx int16, lateralCtx *resolveCo
 	return node, b, nil
 }
 
-func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx *resolveContext, cat catalog.Catalog) (Expr, error) {
+func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx, parent *resolveContext, cat catalog.Catalog) (Expr, error) {
 	if join.Type == parser.JoinCross {
 		return nil, nil
 	}
@@ -9243,7 +9264,7 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx *resol
 		// USING/NATURAL name lookups below and the next iteration's
 		// `leftCtx = mergedCtx` keep their local-only behaviour.
 		onCtx := *mergedCtx
-		onCtx.parent = planParentOf(cat)
+		onCtx.parent = parent
 		onPred, onErr := resolveExpr(join.On, &onCtx)
 		if onErr != nil {
 			return nil, onErr
