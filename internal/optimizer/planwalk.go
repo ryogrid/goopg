@@ -708,10 +708,16 @@ func remapSourceTableIdx(node Node, offset int16) (Node, error) {
 	case *CTEScan:
 		c := *n
 		c.schema = remapSchema(n.schema)
+		if c.SourceIdx != 0 {
+			c.SourceIdx += offset
+		}
 		return &c, nil
 	case *MaterializedCTEScan:
 		c := *n
 		c.schema = remapSchema(n.schema)
+		if c.SourceIdx != 0 {
+			c.SourceIdx += offset
+		}
 		return &c, nil
 	case *Gather:
 		g := *n
