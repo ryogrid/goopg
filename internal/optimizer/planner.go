@@ -491,7 +491,7 @@ func planStmtWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet Plan
 		*parser.DropCompatStmt,
 		*parser.CreateSequenceStmt, *parser.AlterSequenceStmt,
 		*parser.CreateMatViewStmt, *parser.RefreshMatViewStmt,
-		*parser.CompatNoopStmt,
+		*parser.CompatNoopStmt, *parser.RoleStmt,
 		*parser.CreateFdwStmt, *parser.AlterFdwStmt,
 		*parser.CreateForeignServerStmt, *parser.AlterForeignServerStmt,
 		*parser.CreateUserMappingStmt, *parser.AlterUserMappingStmt, *parser.DropUserMappingStmt,

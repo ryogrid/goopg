@@ -1208,6 +1208,7 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// NOT NULL and CHECK constraints, relfilenode, reloptions
 		// (M0149-0029a; before, only the name and columns were carried).
 		newTbl := cloneTemplateTable(srcTbl, newOid, objects)
+		im.CopyObjectACL(catalog.ObjectACLKey(srcOid, srcTbl.OID), catalog.ObjectACLKey(newOid, newTbl.OID))
 		if err := im.TryRegisterUserTable(newTbl, newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)

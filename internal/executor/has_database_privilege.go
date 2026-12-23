@@ -70,7 +70,6 @@ func evalHasDatabasePrivilege(args []Datum, ctx *Context, pos int) (Datum, error
 // ACLMASK_ANY: whether role holds any wanted privilege on the database.
 func databasePrivHeld(im *catalog.InMemory, role uint32, dbName string, want []privWant) bool {
 	dbOid, _ := im.ResolveDatabaseOid(dbName)
-	obj := aclObject{owner: im.DatabaseOwner(dbName), aclText: im.DatabaseACLText(dbOid),
-		letters: "CTc", defaultOwner: "CTc", defaultPublic: "Tc"}
+	obj := storedACLObject(im, catalog.ACLKey{OID: dbOid}, aclObject{owner: im.DatabaseOwner(dbName), defaultOwner: "CTc", defaultPublic: "Tc"})
 	return aclAnyHeld(im, role, obj, want)
 }

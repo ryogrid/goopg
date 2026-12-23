@@ -80,23 +80,7 @@ const aclRightsChars = "arwdDxtXUCTcsAm"
 // "rwU", "U*", "r*w") into an AclMode: each letter sets bit (1<<index), and a
 // trailing '*' additionally sets the grant-option bit (the same bit shifted up
 // by 32). Returns an error on an unrecognised privilege character.
-func aclModeFromPrivLetters(privs string) (uint64, error) {
-	var mode uint64
-	for i := 0; i < len(privs); i++ {
-		c := privs[i]
-		idx := strings.IndexByte(aclRightsChars, c)
-		if idx < 0 {
-			return 0, fmt.Errorf("aclitem: unknown privilege char %q in %q", string(c), privs)
-		}
-		bit := uint64(1) << uint(idx)
-		mode |= bit
-		if i+1 < len(privs) && privs[i+1] == '*' {
-			mode |= bit << aclGrantOptionShift
-			i++ // consume the '*'
-		}
-	}
-	return mode, nil
-}
+func aclModeFromPrivLetters(privs string) (uint64, error) { return aclitem.Mode(privs) }
 
 // aclModeToPrivLetters inverts aclModeFromPrivLetters: it renders an AclMode as
 // the aclitemout privilege string, emitting each set privilege letter in
@@ -315,20 +299,33 @@ func DecodeACLItems(blob []byte) ([]catalog.ACLItem, error) {
 	return items, nil
 }
 
-// aclDatum is an ACL text of the catalog's store as a heap column value: NULL
-// for "" (acldefault applies), else the _aclitem array. M0146-0161.
-func aclDatum(im *catalog.InMemory, text string) Datum {
-	if text == "" {
+// aclItemsDatum is an ACL as the aclitem[] value that a catalog row stores.
+func aclItemsDatum(items []aclItem) Datum {
+	if len(items) == 0 {
+		return NewBytesDatum(emptyACLBytes())
+	}
+	buf := make([]byte, arrayHeaderSize, arrayHeaderSize+len(items)*aclItemSize)
+	binary.LittleEndian.PutUint32(buf[0:4], uint32(cap(buf))<<2) // varlena header
+	binary.LittleEndian.PutUint32(buf[4:8], 1)                   // ndim
+	binary.LittleEndian.PutUint32(buf[12:16], aclItemElemTypeOID)
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(len(items))) // dims[0]
+	binary.LittleEndian.PutUint32(buf[20:24], 1)                  // lbound[0]
+	for _, it := range items {
+		buf = binary.LittleEndian.AppendUint32(buf, it.Grantee)
+		buf = binary.LittleEndian.AppendUint32(buf, it.Grantor)
+		buf = binary.LittleEndian.AppendUint64(buf, it.Mode)
+	}
+	return NewBytesDatum(buf)
+}
+
+// storedACLDatum is the ACL that the catalog has under k, NULL for the default
+// one.
+func storedACLDatum(im *catalog.InMemory, k catalog.ACLKey) Datum {
+	items, ok := im.ObjectACL(k)
+	if !ok {
 		return NullDatum
 	}
-	blob, err := encodeAclItemArrayText(text, func(role string) uint32 {
-		oid, _ := im.RoleOID(role)
-		return oid
-	})
-	if err != nil {
-		return NullDatum
-	}
-	return NewBytesDatum(blob)
+	return aclItemsDatum(items)
 }
 
 // ACLColumnIsNull reports whether an ACL column holds no ACL: NULL, or the

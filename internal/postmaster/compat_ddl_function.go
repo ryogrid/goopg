@@ -4,9 +4,18 @@ import (
 	"errors"
 
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
+
+// wireServerDDL gives a statement the DDL that needs the server: the roles'
+// credentials, databases.
+func (s *Server) wireServerDDL(ectx *executor.Context, sess *misc.SessionRegistry) {
+	ectx.OnRoleDropped = func(name string) { s.changeCredential(ectx, name, nil) }
+	ectx.RoleDDL = func(c *executor.Context, st *parser.RoleStmt) error { return s.roleDDL(c, st, sess) }
+	ectx.CompatDDL = func(c *executor.Context, sql string) (bool, error) { return s.compatDDLInFunction(c, sql, sess) }
+}
 
 // compatDDLInFunction is executor.Context.CompatDDL: the text-dispatched DDL
 // of the two wire protocols for a statement a function runs, under the role
@@ -32,13 +41,6 @@ func (s *Server) compatDDLInFunction(c *executor.Context, sql string, sess *misc
 		var de *databaseDDLError
 		if errors.As(err, &de) {
 			return true, &executor.ExecError{Code: string(de.code), Message: de.msg, Detail: de.detail, Hint: de.hint}
-		}
-		return true, err
-	}
-	if handled, err := s.tryHandleRoleDDL(sql, c.CurrentDatabase, resolve, acting, session); handled {
-		var re *roleError
-		if errors.As(err, &re) {
-			return true, &executor.ExecError{Code: string(roleErrorSQLState(err)), Message: re.msg, Detail: re.detail, Hint: re.hint}
 		}
 		return true, err
 	}

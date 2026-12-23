@@ -54,7 +54,7 @@ type ForeignScan struct {
 	LockParentOID         uint32
 	SkipIfVanished        bool
 	InheritParentOID      uint32
-	PrivilegeCheckRole    string
+	PrivilegeCheckRole    uint32
 	PrivilegeCheckRoleSet bool
 	// SkipPrivilegeCheck is for the target of an UPDATE or DELETE that reads
 	// none of its columns.
@@ -217,7 +217,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	restoreUsage := ignoreSchemaUsage(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
-		st.viewOwner, st.viewOwnerSet = "", false
+		st.viewOwner, st.viewOwnerSet = 0, false
 	} else {
 		st.viewOwner, st.viewOwnerSet = view.Owner, true
 	}

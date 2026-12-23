@@ -114,7 +114,7 @@ func templateNotCopied(err error) error {
 // the owner and the privileges of the original.
 func copyRelationOwner(im *catalog.InMemory, src, dst *catalog.Table) {
 	dst.Owner = src.Owner
-	im.CopyObjectACL(src.OID, dst.OID)
+	im.CopyObjectACL(catalog.ObjectACLKey(src.DBOid, src.OID), catalog.ObjectACLKey(dst.DBOid, dst.OID))
 }
 
 // otherBackendsStay is CountOtherDBBackends: sessions of the template other

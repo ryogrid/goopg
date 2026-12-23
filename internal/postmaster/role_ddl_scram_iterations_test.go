@@ -21,8 +21,8 @@ func TestCreateAlterRolePasswordHonorsScramIterationsGUC(t *testing.T) {
 
 	// No resolver (e.g. an internal/bootstrap caller) falls back to
 	// upstream's SCRAM_SHA_256_DEFAULT_ITERATIONS (4096).
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE alice LOGIN PASSWORD 'hunter2'", "postgres", nil); !handled || err != nil {
-		t.Fatalf("CREATE ROLE alice: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE alice LOGIN PASSWORD 'hunter2'", "postgres", nil); err != nil {
+		t.Fatalf("CREATE ROLE alice: %v", err)
 	}
 	aliceAttrs, ok := im.LookupRoleAttrs("alice")
 	if !ok {
@@ -43,8 +43,8 @@ func TestCreateAlterRolePasswordHonorsScramIterationsGUC(t *testing.T) {
 		v, ok := live[name]
 		return v, ok
 	})
-	if handled, err := s.tryHandleRoleDDL("CREATE ROLE bob LOGIN PASSWORD 'hunter2'", "postgres", resolver); !handled || err != nil {
-		t.Fatalf("CREATE ROLE bob: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("CREATE ROLE bob LOGIN PASSWORD 'hunter2'", "postgres", resolver); err != nil {
+		t.Fatalf("CREATE ROLE bob: %v", err)
 	}
 	bobAttrs, ok := im.LookupRoleAttrs("bob")
 	if !ok {
@@ -59,8 +59,8 @@ func TestCreateAlterRolePasswordHonorsScramIterationsGUC(t *testing.T) {
 	}
 
 	live["scram_iterations"] = "42"
-	if handled, err := s.tryHandleRoleDDL("ALTER ROLE alice PASSWORD 'newpass'", "postgres", resolver); !handled || err != nil {
-		t.Fatalf("ALTER ROLE alice PASSWORD: handled=%v err=%v", handled, err)
+	if err := s.runRoleDDL("ALTER ROLE alice PASSWORD 'newpass'", "postgres", resolver); err != nil {
+		t.Fatalf("ALTER ROLE alice PASSWORD: %v", err)
 	}
 	aliceAttrs, ok = im.LookupRoleAttrs("alice")
 	if !ok {

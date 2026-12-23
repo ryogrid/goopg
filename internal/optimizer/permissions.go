@@ -19,7 +19,7 @@ type RelPermission struct {
 	// Role is checked instead of the user who runs the statement if RoleSet
 	// (checkAsUser): the owner of the view that names the relation. A plan is
 	// shared by all sessions, so the running user is known only at execution.
-	Role    string
+	Role    uint32
 	RoleSet bool
 
 	Select, Insert, Update, Delete bool
@@ -29,8 +29,10 @@ type RelPermission struct {
 	// The columns read and written as indexes into Table.Columns. No column at
 	// all means that a right on any column is enough.
 	Selected, Inserted, Updated []int
-	// AllColumns is a whole-row reference, SystemColumn one to a system column.
-	AllColumns, SystemColumn bool
+	// AllColumns is a whole-row reference.
+	AllColumns bool
+	// SystemColumns are the names of those read.
+	SystemColumns []string
 
 	depth int
 	// ctes are the CTEs around the relation. One that nothing refers to is not
@@ -172,7 +174,7 @@ func searchPathOf(cat catalog.Catalog) *catalog.SearchPathCatalog {
 type permCollector struct {
 	cat     catalog.Catalog
 	perms   []*RelPermission
-	role    string
+	role    uint32
 	roleSet bool
 	views   int // depth of view expansion
 	depth   int
@@ -568,7 +570,7 @@ func (c *permCollector) asOwnerOf(v *catalog.Table, read func()) {
 	c.depth += 100 // after the query's own
 	c.role, c.roleSet = v.Owner, true
 	if v.SecurityInvokerSet && v.SecurityInvoker {
-		c.role, c.roleSet = "", false
+		c.role, c.roleSet = 0, false
 	}
 	if c.views <= int(maxViewPlanDepth) { // the planner reports the circle
 		read()
@@ -853,6 +855,12 @@ func (r *permRel) wholeRow() {
 	}
 }
 
+func (p *RelPermission) systemColumn(name string) {
+	if p.Select = true; !slices.Contains(p.SystemColumns, name) {
+		p.SystemColumns = append(p.SystemColumns, name)
+	}
+}
+
 func isSystemColumn(name string) bool {
 	switch strings.ToLower(name) {
 	case "ctid", "xmin", "cmin", "xmax", "cmax", "tableoid":
@@ -875,7 +883,7 @@ func (c *permCollector) columnRef(x *parser.ColumnRef, sc *permScope) {
 				switch {
 				case r.column(x.Column) || r.perm == nil:
 				case isSystemColumn(x.Column):
-					r.perm.Select, r.perm.SystemColumn = true, true
+					r.perm.systemColumn(x.Column)
 				default: // a function of the row, written as a column
 					r.wholeRow()
 				}
@@ -902,7 +910,8 @@ func (c *permCollector) columnRef(x *parser.ColumnRef, sc *permScope) {
 		found := false
 		for _, r := range s.rels {
 			if r.perm != nil {
-				r.perm.Select, r.perm.SystemColumn, found = true, true, true
+				r.perm.systemColumn(x.Column)
+				found = true
 			}
 		}
 		if found {

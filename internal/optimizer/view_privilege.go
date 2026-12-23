@@ -17,7 +17,7 @@ package optimizer
 // tagViewOwnerScans again; leaving already-tagged scans alone preserves
 // each nesting level's own owner instead of collapsing them all to the
 // outermost view's.
-func tagViewOwnerScans(n Node, owner string) {
+func tagViewOwnerScans(n Node, owner uint32) {
 	tagScanTree(n, owner)
 	// A sublink of the view's body reads its tables as the owner too.
 	walkPlanExprsDeep(n, 0, func(e Expr, _ int) {
@@ -28,7 +28,7 @@ func tagViewOwnerScans(n Node, owner string) {
 }
 
 // tagScanTree tags the scans of one plan tree, without its sublinks.
-func tagScanTree(n Node, owner string) {
+func tagScanTree(n Node, owner uint32) {
 	if n == nil {
 		return
 	}

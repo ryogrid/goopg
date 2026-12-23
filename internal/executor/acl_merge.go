@@ -184,6 +184,15 @@ type aclGrantSpec struct {
 	privs                        uint64
 	class                        string // "table", "function", ... for "permission denied for"
 	objName                      string
+	column                       string // of relation objName, for a column's ACL
+}
+
+// what names the object in warnings.
+func (g aclGrantSpec) what() string {
+	if g.column != "" {
+		return fmt.Sprintf("column \"%s\" of relation \"%s\"", g.column, g.objName)
+	}
+	return "\"" + g.objName + "\""
 }
 
 // aclRestrictGrant is select_best_grantor and restrict_and_check_grant: who
@@ -192,16 +201,20 @@ type aclGrantSpec struct {
 func aclRestrictGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner uint32, all uint64, g aclGrantSpec) (grantor uint32, avail uint64, err error) {
 	grantor, avail = aclSelectBestGrantor(im, currentRoleOID(im, ctx), g.privs, items, owner)
 	if avail == 0 && aclMaskOf(im, items, grantor, owner, all|all<<aclGrantOptionShift) == 0 {
-		return 0, 0, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for %s %s", g.class, g.objName)}
+		what := g.class + " " + g.objName
+		if g.column != "" {
+			what = g.what()
+		}
+		return 0, 0, &ExecError{Code: "42501", Message: "permission denied for " + what}
 	}
 	code, verb := "01007", "were granted"
 	if g.revoke {
 		code, verb = "01006", "could be revoked"
 	}
 	if avail == 0 {
-		ctx.AddWarningWithHint(code, fmt.Sprintf("no privileges %s for \"%s\"", verb, g.objName), "")
+		ctx.AddWarningWithHint(code, fmt.Sprintf("no privileges %s for %s", verb, g.what()), "")
 	} else if !g.allPrivs && avail != g.privs {
-		ctx.AddWarningWithHint(code, fmt.Sprintf("not all privileges %s for \"%s\"", verb, g.objName), "")
+		ctx.AddWarningWithHint(code, fmt.Sprintf("not all privileges %s for %s", verb, g.what()), "")
 	}
 	return grantor, avail, nil
 }
