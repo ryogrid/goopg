@@ -1876,31 +1876,11 @@ func parsePointText(s string) ([2]float64, bool) {
 	return [2]float64{x, y}, true
 }
 
-// parseBoxText parses a PostgreSQL box literal "(x1,y1),(x2,y2)" into upper-right, lower-left.
+// parseBoxText gives the upper right and the lower left corner of a box, in
+// whatever order it was written.
 func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
-	s = strings.TrimSpace(s)
-	// Find the comma between the two coordinate pairs.
-	depth := 0
-	split := -1
-	for i, c := range s {
-		if c == '(' {
-			depth++
-		} else if c == ')' {
-			depth--
-		} else if c == ',' && depth == 0 {
-			split = i
-			break
-		}
-	}
-	if split < 0 {
-		return
-	}
-	p1, ok1 := parsePointText(s[:split])
-	p2, ok2 := parsePointText(s[split+1:])
-	if !ok1 || !ok2 {
-		return
-	}
-	return p1, p2, true
+	hx, hy, lx, ly, ok := parseBoxLiteral(s)
+	return [2]float64{hx, hy}, [2]float64{lx, ly}, ok
 }
 
 // parseBoxLiteral reproduces box_in's parsing (via path_decode/pair_decode,
@@ -1915,9 +1895,7 @@ func parseBoxText(s string) (ur, ll [2]float64, ok bool) {
 // NOT simply "swap the two points" when the box is degenerate/crossed.
 // M0134-0094: this is the single chokepoint a box(n) column's assignment
 // coercion, a `box '...'` typed literal, and pg_input_is_valid('...','box')
-// all share; distinct from parseBoxText above, which parses an
-// already-canonical "(x,y),(x,y)" string for the exclusion-constraint path
-// and does not validate or reorder.
+// all share.
 func parseBoxLiteral(s string) (hx, hy, lx, ly float64, ok bool) {
 	skipWS := func(t string) string {
 		return strings.TrimLeft(t, " \t\n\r\v\f")

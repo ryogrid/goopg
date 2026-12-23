@@ -305,6 +305,8 @@ func TestUpsertConflictByConstraintName(t *testing.T) {
 		t.Fatal(err)
 	}
 	tbl, _ := upsertSeed(t, ctx)
+	idx, _ := ctx.Catalog.LookupIndex(parser.ObjectName{Name: "items_pkey"})
+	idx.IsConstraint = true // the fixture makes a plain index
 
 	rc := runUpsertSQL(t, ctx,
 		"INSERT INTO items (id, label) VALUES (2, 'beta-replaced') "+

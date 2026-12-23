@@ -2854,6 +2854,25 @@ func (i *Index) QualifiedName() string {
 // arbiter in both the ON CONSTRAINT and the inferred-by-column form.
 func (i *Index) IsImmediate() bool { return !i.Deferrable }
 
+// ConstraintIndex returns the index of the constraint name of tbl, or nil. The
+// name is one of the table's own: other tables can have the same.
+func ConstraintIndex(cat Catalog, tbl *Table, name string) *Index {
+	for _, idx := range cat.IndexesOnTable(tbl) {
+		if idx != nil && idx.Name == name && (idx.Primary || idx.IsConstraint || idx.IsExclusion) {
+			return idx
+		}
+	}
+	return nil
+}
+
+// HasPlainConstraint reports that tbl has a constraint name without an index of
+// its own.
+func (t *Table) HasPlainConstraint(name string) bool {
+	return slices.ContainsFunc(t.NamedChecks, func(c NamedCheckConstraint) bool { return c.Name == name }) ||
+		slices.ContainsFunc(t.ForeignKeys, func(c ForeignKey) bool { return c.Name == name }) ||
+		slices.ContainsFunc(t.NotNullConstraints, func(c NamedNotNullConstraint) bool { return c.Name == name })
+}
+
 // Catalog is the lookup interface the planner uses.
 type Catalog interface {
 	LookupTable(name parser.ObjectName, dbOid ...uint32) (*Table, bool)

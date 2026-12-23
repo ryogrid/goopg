@@ -2834,6 +2834,20 @@ func coerceRowForConstraintChecks(cols []catalog.Column, row Row, include func(i
 			// regcollationin), not the numeric parse encodeValuePG's oid arm would
 			// otherwise run on it. (67th slice: regrole/regcollation joined.)
 			coerced, cerr = regIdentifierInput(row[i], col.Type.Name, ctx, pos)
+		case "point", "lseg", "box", "line", "circle", "path", "polygon", "inet", "cidr", "macaddr", "macaddr8":
+			// RETURNING, triggers and constraints see what the output function
+			// prints, not the spelling of the input.
+			if row[i].Kind != KindString {
+				continue
+			}
+			var text string
+			text, cerr = coerceTextLikeDatum(col.Type, row[i])
+			coerced = NewStringDatum(text)
+		case "uuid", "jsonb":
+			if row[i].Kind != KindString {
+				continue
+			}
+			coerced, cerr = evalCast(row[i], strings.ToLower(col.Type.Name), pos, ctx)
 		default:
 			continue
 		}
@@ -5741,6 +5755,14 @@ func openIndexForInsert(ctx *Context, idx *catalog.Index, ptr storage.ItemPointe
 // its key. The key is nil when the row has no entry: a NULL key in an index
 // that does not store them.
 func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols []catalog.Column, row Row, ptr storage.ItemPointer) ([]byte, error) {
+	if idx.IsExclusion && idx.ExclusionOp == "&&" {
+		// There is no entry: the others find the row in the heap.
+		if p := takeUniqueProbe(ctx, row, idx); p != nil {
+			*p.own = ptr
+			return nil, insertUnique(p.stripe, p, func() error { return nil })
+		}
+		return nil, nil
+	}
 	tree, err := openIndexForInsert(ctx, idx, ptr)
 	if tree == nil || err != nil {
 		return nil, err
@@ -6355,26 +6377,42 @@ func checkGistOverlapExclusion(ctx *Context, tbl *catalog.Table, idx *catalog.In
 		return nil
 	}
 	holds := func(h *storage.HeapTupleHeader) bool { return tupleHoldsUniqueKey(ctx, *h) }
-	return scanHeap(ctx, rel, tbl.Columns, holds, func(_ storage.ItemPointer, _ storage.HeapTuple, old Row) (bool, error) {
-		existBoxStr, ok := datumAsString(old[excColIdx])
-		if !ok {
-			return false, nil
-		}
-		exUR, exLL, ok := parseBoxText(existBoxStr)
-		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
-			return false, nil
-		}
-		if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, old); err != nil || !in {
-			return false, err
-		}
-		return true, (&ExecError{
-			Code:    "23P01",
-			Pos:     pos,
-			Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
-			Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
-				pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
-		}).aboutConstraint(tbl, idx.Name)
-	})
+	var own storage.ItemPointer
+	once := func() error {
+		return scanHeap(ctx, rel, tbl.Columns, holds, func(ptr storage.ItemPointer, tup storage.HeapTuple, old Row) (bool, error) {
+			if own.Offset != 0 && ptr == own {
+				return false, nil
+			}
+			existBoxStr, ok := datumAsString(old[excColIdx])
+			if !ok {
+				return false, nil
+			}
+			exUR, exLL, ok := parseBoxText(existBoxStr)
+			if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
+				return false, nil
+			}
+			if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, old); err != nil || !in {
+				return false, err
+			}
+			noteKeyHolder(ctx, tup.Header)
+			return true, (&ExecError{
+				Code:    "23P01",
+				Pos:     pos,
+				Message: fmt.Sprintf("conflicting key value violates exclusion constraint %q", idx.Name),
+				Detail: fmt.Sprintf("Key (%s)=(%s) conflicts with existing key (%s)=(%s).",
+					pgQuoteIdent(excColName), newBoxStr, pgQuoteIdent(excColName), existBoxStr),
+			}).aboutConstraint(tbl, idx.Name)
+		})
+	}
+	// Boxes that overlap are not equal, so the whole index is one stripe.
+	p := beginUniqueProbe(ctx, idx, cols, nil)
+	p.check = func() error { return waitForKeyHolders(ctx, pos, once) }
+	if err := p.check(); err != nil {
+		return err
+	}
+	p.free, p.own = func() bool { return once() == nil }, &own
+	keepUniqueProbe(ctx, row, p)
+	return nil
 }
 
 // exclusionCheckOnce probes a btree exclusion index for a conflicting live tuple.

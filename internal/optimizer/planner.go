@@ -15724,6 +15724,13 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, resolveTbl 
 		if err != nil {
 			return nil, err
 		}
+		if idx.IsExclusion && out.Action == OnConflictActionUpdate {
+			return nil, &PlanError{Code: "42809", Message: "ON CONFLICT DO UPDATE not supported with exclusion constraints"}
+		}
+		if idx.IsExclusion && idx.ExclusionOp != "=" {
+			out.ExclusionArbiter = idx
+			return out, nil
+		}
 		out.ArbiterIndex = idx
 		out.ArbiterColumns = ords
 		// Build ArbiterExprs for expression-based arbiter columns
@@ -15918,27 +15925,9 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 	// target table. The analyzer already enforces these but the
 	// planner stays self-contained for paths that bypass it.
 	if target.Constraint != "" {
-		idx, ok := cat.LookupIndex(parser.ObjectName{Name: target.Constraint})
-		if !ok {
-			return nil, nil, &PlanError{Pos: target.Pos(), Code: "42704", Message: fmt.Sprintf("constraint %q for table %q does not exist", target.Constraint, tbl.Name)}
-		}
-		if idx.Table != tbl {
-			return nil, nil, &PlanError{Pos: target.Pos(), Code: "42704", Message: fmt.Sprintf("constraint %q does not belong to table %q", target.Constraint, tbl.Name)}
-		}
-		if !idx.Unique && !idx.IsExclusion {
-			return nil, nil, &PlanError{Pos: target.Pos(), Code: "42P10", Message: fmt.Sprintf("constraint %q is not a unique constraint", target.Constraint)}
-		}
-		// M0134-0005af: an exclusion constraint IS a legal arbiter (PG oracle
-		// execIndexing.c:592-596), sibling of the analyzer's identical check
-		// (analyzer.go analyzeOnConflict) — this defensive re-check must stay
-		// in lockstep. Deferrable exclusion/unique constraints are rejected
-		// regardless of kind, keyed on indimmediate — false for ANY
-		// DEFERRABLE constraint, not just INITIALLY DEFERRED ones
-		// (index.c:1049, 2080-2082). execIndexing.c:604-610. M0134-0161.
-		if !idx.IsImmediate() {
-			// Pos: 0 — see analyzer.go's identical check; PG raises this at
-			// execution time with no errposition.
-			return nil, nil, &PlanError{Pos: 0, Code: "55000", Message: "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"}
+		idx := catalog.ConstraintIndex(cat, tbl, target.Constraint)
+		if idx == nil {
+			return nil, nil, &PlanError{Code: "42704", Message: fmt.Sprintf("constraint %q for table %q does not exist", target.Constraint, tbl.Name)}
 		}
 		ords := make([]int, 0, len(idx.Columns))
 		for _, ic := range idx.Columns {
@@ -16074,21 +16063,8 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		if !match {
 			continue
 		}
-		// The index matched the inference specification. Only NOW may it be
-		// rejected for being non-immediate: PG's infer_arbiter_indexes
-		// deliberately does NOT filter on indimmediate ("Let executor
-		// complain about !indimmediate case directly, because the index
-		// may be used by an INSERT with a different ON CONFLICT clause",
-		// plancat.c:817), leaving ExecCheckIndexConstraints to raise
-		// (execIndexing.c:604-610). Ordering matters: skipping the index
-		// during matching instead would surface 42P10 "no unique or
-		// exclusion constraint matching the ON CONFLICT specification"
-		// where PG reports 55000. Sibling of the ON CONSTRAINT branch
-		// above — the two must stay in lockstep. M0134-0161.
-		if !idx.IsImmediate() {
-			// Pos: 0 — raised at execution time in PG, no errposition.
-			return nil, nil, &PlanError{Pos: 0, Code: "55000", Message: "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"}
-		}
+		// A deferrable index is matched like any other, the executor refuses it
+		// (infer_arbiter_indexes, ExecCheckIndexConstraints).
 		ords := make([]int, 0, len(idx.Columns))
 		for _, ic := range idx.Columns {
 			if ic == "" {

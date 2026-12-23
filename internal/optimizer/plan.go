@@ -3391,6 +3391,10 @@ type OnConflictPlan struct {
 	// shape (no-target — executor must check every unique index).
 	ArbiterIndex *catalog.Index
 
+	// ExclusionArbiter is the arbiter instead of ArbiterIndex if it is the index
+	// of an EXCLUDE constraint that has no keys to be probed with.
+	ExclusionArbiter *catalog.Index
+
 	// AllArbiters is ON CONFLICT DO NOTHING without a target: a conflict on any
 	// unique index skips the row, not only one on ArbiterIndex. M0149-0124.
 	AllArbiters bool

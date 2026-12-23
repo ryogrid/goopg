@@ -301,8 +301,9 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 	return nil
 }
 
-// boxesOverlap compares two boxes given by their upper right and lower left
-// corners.
+// boxesOverlap is box_ov for two boxes given by their upper right and lower left
+// corners, with the tolerance of geo_ops.h's FPle.
 func boxesOverlap(aUR, aLL, bUR, bLL [2]float64) bool {
-	return !(aUR[0] < bLL[0] || bUR[0] < aLL[0] || aUR[1] < bLL[1] || bUR[1] < aLL[1])
+	le := func(a, b float64) bool { return a <= b+1.0e-06 }
+	return le(aLL[0], bUR[0]) && le(bLL[0], aUR[0]) && le(aLL[1], bUR[1]) && le(bLL[1], aUR[1])
 }

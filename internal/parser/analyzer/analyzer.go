@@ -636,35 +636,18 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 	if oc.Target != nil {
 		switch {
 		case oc.Target.Constraint != "":
-			idx, ok := cat.LookupIndex(parser.ObjectName{Name: oc.Target.Constraint})
-			if !ok {
-				return analyzeError(oc.Target.Pos(), "42704",
+			idx := catalog.ConstraintIndex(cat, tbl, oc.Target.Constraint)
+			if idx == nil && tbl.HasPlainConstraint(oc.Target.Constraint) {
+				return analyzeError(0, "42809", "constraint in ON CONFLICT clause has no associated index")
+			}
+			if idx == nil {
+				return analyzeError(0, "42704",
 					fmt.Sprintf("constraint %q for table %q does not exist", oc.Target.Constraint, tbl.Name))
 			}
-			if idx.Table != tbl {
-				return analyzeError(oc.Target.Pos(), "42704",
-					fmt.Sprintf("constraint %q does not belong to table %q", oc.Target.Constraint, tbl.Name))
+			if idx.IsExclusion && oc.Action == parser.OnConflictUpdate {
+				return analyzeError(0, "42809", "ON CONFLICT DO UPDATE not supported with exclusion constraints")
 			}
-			if !idx.Unique && !idx.IsExclusion {
-				return analyzeError(oc.Target.Pos(), "42P10",
-					fmt.Sprintf("constraint %q is not a unique constraint", oc.Target.Constraint))
-			}
-			// M0134-0005af: an exclusion constraint IS a legal ON CONFLICT
-			// arbiter (PG oracle execIndexing.c:592-596,
-			// ExecCheckIndexConstraints: `!ii_Unique && !ii_ExclusionOps` is
-			// the only skip condition), but neither kind may be deferrable —
-			// keyed on indimmediate (execIndexing.c:604-610), which is false
-			// for ANY DEFERRABLE constraint, not just INITIALLY DEFERRED ones
-			// (index.c:1049, 2080-2082). M0134-0161 corrected this: the old
-			// InitiallyDeferred key let a plain `DEFERRABLE` constraint
-			// through as an arbiter, which PG 18.3 rejects (oracle-verified).
-			if !idx.IsImmediate() {
-				// Pos: 0 — PG raises this at execution time
-				// (ExecCheckIndexConstraints, execIndexing.c) with no
-				// errposition, so the transcript has no "LINE N:" annotation.
-				return analyzeError(0, "55000",
-					"ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters")
-			}
+			// The executor refuses a deferrable one.
 		default:
 			if len(oc.Target.Columns) == 0 {
 				return analyzeError(oc.Target.Pos(), "42601",

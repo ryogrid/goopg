@@ -48,6 +48,9 @@ type uniqueProbe struct {
 	check func() error
 	// free reports, without waiting, that nobody holds the key.
 	free func() bool
+	// own is set to the row's place in the heap for a check that searches the
+	// heap and so finds the row itself.
+	own *storage.ItemPointer
 }
 
 // uniqueStripeOf is the stripe of key in idx. Equal keys always have the same
