@@ -382,6 +382,16 @@ ALTER SUBSCRIPTION s REFRESH PUBLICATION;    -- subscriber: copies t
 column list or a `WHERE` clause, give it again with `ADD TABLE`. For a publication
 `FOR ALL TABLES`, drop the subscription, truncate its tables and create it again.
 
+**The workers have the settings of the subscription's owner.** `ALTER ROLE ... SET` for the
+owner and `ALTER DATABASE ... SET` now apply to the table copy and to the apply workers, as
+in PostgreSQL; for example a `lock_timeout` there now also ends a wait of a worker. Triggers
+that a worker fires run with an empty `search_path`. This version still looks in `public`
+then, PostgreSQL does not: write the schema of the tables that they use, or give the function
+its own `SET search_path`.
+
+**`wal_receiver_status_interval = 0`** now means what it does in PostgreSQL: a subscriber or
+standby reports only when the other side asks. Before, 0 was 10 seconds.
+
 ## Directories that PostgreSQL uses too
 
 **Views and tables that are refused now.** For a directory made by PostgreSQL,
