@@ -198,14 +198,13 @@ type aclGrantSpec struct {
 	objName                      string
 }
 
-// aclApplyGrant is select_best_grantor, restrict_and_check_grant and
-// merge_acl_with_grant in ExecGrant_common's order. all is the object class's
-// full privilege set.
-func aclApplyGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner uint32, all uint64, g aclGrantSpec) ([]aclItem, error) {
-	role := currentRoleOID(im, ctx)
-	grantor, avail := aclSelectBestGrantor(im, role, g.privs, items, owner)
+// aclRestrictGrant is select_best_grantor and restrict_and_check_grant: who
+// grants, and which of the privileges. all is the object class's full
+// privilege set.
+func aclRestrictGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner uint32, all uint64, g aclGrantSpec) (grantor uint32, avail uint64, err error) {
+	grantor, avail = aclSelectBestGrantor(im, currentRoleOID(im, ctx), g.privs, items, owner)
 	if avail == 0 && aclMaskOf(im, items, grantor, owner, all|all<<aclGrantOptionShift) == 0 {
-		return nil, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for %s %s", g.class, g.objName)}
+		return 0, 0, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for %s %s", g.class, g.objName)}
 	}
 	code, verb := "01007", "were granted"
 	if g.revoke {
@@ -215,6 +214,48 @@ func aclApplyGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner ui
 		ctx.AddWarningWithHint(code, fmt.Sprintf("no privileges %s for \"%s\"", verb, g.objName), "")
 	} else if !g.allPrivs && avail != g.privs {
 		ctx.AddWarningWithHint(code, fmt.Sprintf("not all privileges %s for \"%s\"", verb, g.objName), "")
+	}
+	return grantor, avail, nil
+}
+
+// restrictOldGrant is aclRestrictGrant for the kinds of object whose ACL is
+// still changed privilege by privilege. The empty text is acldefault, with
+// the letters public for PUBLIC. It returns the privileges to change, by name,
+// and the grantor's name.
+func restrictOldGrant(ctx *Context, im *catalog.InMemory, g aclGrantSpec, owner uint32, text, letters, public string, privs []string) ([]string, string, error) {
+	all, _ := aclModeFromPrivLetters(letters)
+	items := []aclItem{{grantee: owner, grantor: owner, mode: all}}
+	if text != "" {
+		var err error
+		if items, err = aclParseItems(im, text); err != nil {
+			return nil, "", err
+		}
+	} else if mode, _ := aclModeFromPrivLetters(public); mode != 0 {
+		items = append(items, aclItem{grantor: owner, mode: mode})
+	}
+	for _, p := range privs {
+		g.privs |= aclPrivBits[strings.ToUpper(p)]
+	}
+	g.allPrivs = g.privs == all && len(privs) > 1
+	grantor, avail, err := aclRestrictGrant(ctx, im, items, owner, all, g)
+	if err != nil {
+		return nil, "", err
+	}
+	var out []string
+	for _, p := range privs {
+		if aclPrivBits[strings.ToUpper(p)]&avail != 0 {
+			out = append(out, p)
+		}
+	}
+	return out, im.RoleNameForOID(grantor), nil
+}
+
+// aclApplyGrant is aclRestrictGrant and merge_acl_with_grant, in
+// ExecGrant_common's order.
+func aclApplyGrant(ctx *Context, im *catalog.InMemory, items []aclItem, owner uint32, all uint64, g aclGrantSpec) ([]aclItem, error) {
+	grantor, avail, err := aclRestrictGrant(ctx, im, items, owner, all, g)
+	if err != nil {
+		return nil, err
 	}
 	for _, grantee := range g.grantees {
 		if !g.revoke && g.grantOption && grantee == 0 {

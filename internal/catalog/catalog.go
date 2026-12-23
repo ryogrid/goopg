@@ -6691,6 +6691,13 @@ func (c *InMemory) DatabaseOwner(name string) uint32 {
 	return BootstrapSuperuserOID
 }
 
+// SetDatabaseOwner records a new datdba (ALTER DATABASE ... OWNER TO).
+func (c *InMemory) SetDatabaseOwner(name string, owner uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.databaseOwner[name] = owner
+}
+
 // DatabaseOid returns the real `pg_database.oid` allocated for name via
 // CreateDatabase/RegisterDatabaseDuringRecovery, or 0 if name was never
 // registered through either (the bootstrap postgres/template0/template1
@@ -18066,6 +18073,20 @@ func (c *InMemory) RenameTablespace(oldName, newName string) bool {
 	ts.name = newName
 	c.tablespaces[newKey] = ts
 	return true
+}
+
+// TablespaceOwner is the owner's OID.
+func (c *InMemory) TablespaceOwner(name string) uint32 {
+	c.mu.RLock()
+	owner := ""
+	if ts, ok := c.tablespaces[strings.ToLower(name)]; ok {
+		owner = ts.owner
+	}
+	c.mu.RUnlock()
+	if oid, ok := c.RoleOID(owner); ok {
+		return oid
+	}
+	return BootstrapSuperuserOID
 }
 
 // SetTablespaceOwner records a new owner role name for a tablespace. Reports

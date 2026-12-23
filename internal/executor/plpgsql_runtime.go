@@ -2342,10 +2342,16 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		ctx.PLpgSQLCommitChain = nil
 		defer func() { ctx.PLpgSQLCommitChain = chain }()
 		stmts, perr := parser.Parse(dynSQL)
-		if perr != nil || len(stmts) == 0 {
-			if s.IntoVar == "" {
-				return Datum{}, flowNone, nil // best-effort; ignore parse failures for side-effect EXECUTE
+		if perr != nil {
+			if handled, err := runCompatDDL(ctx, dynSQL); handled {
+				if ee, ok := err.(*ExecError); ok && ee.Context == "" {
+					ee.Context = fmt.Sprintf("SQL statement %q", dynSQL)
+				}
+				return Datum{}, flowNone, err
 			}
+			return Datum{}, flowNone, &ExecError{Code: "42601", Message: parseErrorText(perr)}
+		}
+		if len(stmts) == 0 {
 			return Datum{}, flowNone, nil
 		}
 		switch stmts[0].(type) {
@@ -3951,6 +3957,24 @@ func plpgsqlFormatDynArg(d Datum) string {
 	}
 }
 
+// runCompatDDL hands sql, which the parser refused, to Context.CompatDDL.
+func runCompatDDL(ctx *Context, sql string) (bool, error) {
+	if ctx.CompatDDL == nil {
+		return false, nil
+	}
+	return ctx.CompatDDL(ctx, sql)
+}
+
+// parseErrorText is a parser error without the byte position in its text.
+func parseErrorText(err error) string {
+	msg := err.Error()
+	var se *parser.SyntaxError
+	if errors.As(err, &se) {
+		msg = strings.TrimSuffix(msg, fmt.Sprintf(" (byte %d)", se.Pos))
+	}
+	return msg
+}
+
 func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int, error) {
 	// Substitute OLD.* → VALUES(v1, v2, ...) and OLD.col → literal.
 	if frame.trig != nil {
@@ -3960,6 +3984,9 @@ func execPLpgSQLEmbeddedSQL(sql string, frame *plpgsqlFrame, ctx *Context) (int,
 	sql = substitutePlpgsqlFrameVarsInSQL(sql, frame)
 	stmts, err := parser.Parse(sql)
 	if err != nil {
+		if handled, derr := runCompatDDL(ctx, sql); handled {
+			return 0, derr
+		}
 		return 0, &ExecError{Code: "42601", Message: fmt.Sprintf("PL/pgSQL embedded SQL parse error: %v", err)}
 	}
 	if len(stmts) == 0 {
