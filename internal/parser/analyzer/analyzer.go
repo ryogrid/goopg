@@ -2167,6 +2167,9 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 			return catalog.Type{}, err
 		}
 		if ok {
+			if p := columnParams(ctx.cat); p != nil {
+				p.Column(x)
+			}
 			return ty, nil
 		}
 	}
@@ -2175,9 +2178,15 @@ func resolveColumnRefType(x *parser.ColumnRef, ctx *scope) (catalog.Type, error)
 	if x.Table == "" && x.Schema == "" {
 		for cur := ctx; cur != nil; cur = cur.parent {
 			if ty, ok := wholeRowTypeAt(x, cur); ok {
+				if p := columnParams(ctx.cat); p != nil {
+					p.Column(x)
+				}
 				return ty, nil
 			}
 		}
+	}
+	if p := columnParams(ctx.cat); p != nil && p.Param(x) {
+		return catalog.Type{Name: "unknown"}, nil
 	}
 	if x.Table != "" {
 		return catalog.Type{}, errorMissingRTE(x.Pos(), x.Schema, x.Table, ctx)

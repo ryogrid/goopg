@@ -477,6 +477,16 @@ func (m *Manager) Begin(iso IsolationLevel, procNums ...int32) (Transaction, err
 	return Transaction{Handle: handle, XID: storage.InvalidTransactionID, Isolation: iso}, nil
 }
 
+// AssignedXID is the XID that tx has got since the caller copied it, or
+// InvalidTransactionID.
+func (m *Manager) AssignedXID(tx Transaction) storage.TransactionID {
+	procNum := int32(tx.Handle) - 1
+	if procNum < 0 || int(procNum) >= len(m.procArray.slots) || m.procArray.slots[procNum].inTxn.Load() == 0 {
+		return storage.InvalidTransactionID
+	}
+	return storage.TransactionID(m.procArray.slots[procNum].xid.Load())
+}
+
 // AssignXID lazily allocates a real XID for tx (M0093, PG-parity).
 // Idempotent: returns the existing XID on subsequent calls.
 //

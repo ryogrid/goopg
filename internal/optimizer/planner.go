@@ -4564,13 +4564,19 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 			shifted[i] = itemBindings[i]
 			shifted[i].offset += shift
 		}
+		lateral := false
+		if len(item.Joins) == 0 {
+			itemNode, lateral = lateralItem(item.Base, itemNode)
+		} else {
+			lateral = nodeReferencesOuter(itemNode)
+		}
 		root = &Join{
 			pos:     item.Pos(),
 			Type:    JoinTypeCross,
 			Left:    root,
 			Right:   itemNode,
 			schema:  appendSchema(root.Output(), itemNode.Output()),
-			Lateral: nodeReferencesOuter(itemNode),
+			Lateral: lateral,
 		}
 		bindings = append(bindings, shifted...)
 	}
@@ -4712,13 +4718,14 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 			continue
 		}
 		b.offset += len(root.Output())
+		n, lateral := lateralItem(rv, n)
 		root = &Join{
 			pos:     rv.Pos(),
 			Type:    JoinTypeCross,
 			Left:    root,
 			Right:   n,
 			schema:  appendSchema(root.Output(), n.Output()),
-			Lateral: nodeReferencesOuter(n),
+			Lateral: lateral,
 		}
 		bindings = append(bindings, b)
 	}
@@ -4733,6 +4740,28 @@ func planFromRangeVars(from []parser.RangeVar, cat catalog.Catalog, ps PlannerSe
 	// `sub_members <= 1` merge (collapse.go, 03 §6).
 	rctx.joinlist = deconstructRangeVars(len(bindings))
 	return root, rctx, nil
+}
+
+// lateralItem reports whether the plan n of a FROM item reads its siblings, and
+// returns n with the levels of its outer references as they are below the join.
+//
+// In a function of the FROM list a sibling is a ColumnRef and an OuterColumnRef
+// belongs to an enclosing query, which the join moves one level out. In a
+// subquery both are counted from inside; its plan can be a function scan, too.
+func lateralItem(rv parser.RangeVar, n Node) (Node, bool) {
+	if _, ok := n.(*CTEScan); ok {
+		return n, false
+	}
+	if rv.Subquery != nil {
+		return n, nodeReferencesOuter(n) || planHasOuterRef(n)
+	}
+	if !nodeReferencesOuter(n) {
+		return n, false
+	}
+	if rv.TableFunc != nil {
+		n = moveBelowParamLoop("function in FROM", n)
+	}
+	return n, true
 }
 
 // nodeReferencesOuter reports whether the planned right-side FROM item
@@ -5110,6 +5139,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			}
 			pred = combineAnd(keep)
 		}
+		rightNode, lateral := lateralItem(j.Right, rightNode)
 		jn := &Join{
 			pos:       j.Pos(),
 			Type:      joinType,
@@ -5117,7 +5147,7 @@ func planFromItem(item parser.FromExpr, cat catalog.Catalog, nextSourceIdx *int1
 			Right:     rightNode,
 			Predicate: pred,
 			schema:    mergedSchema,
-			Lateral:   nodeReferencesOuter(rightNode),
+			Lateral:   lateral,
 		}
 		// R40 §4d / K69: Semi/Anti publish only the left (outer/probe)
 		// side — `Join.Output()` (plan.go) already special-cases this at

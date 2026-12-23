@@ -48,7 +48,17 @@ func (o *scalarFuncScanOp) Next() (TupleSlot, error) {
 	// text "(v1,v2,...)" — decompose it into individual column values, same
 	// as the SETOF sibling userSrfScanOp.Next(). M0134-0015c.
 	if len(sch) > 1 && val.Kind == KindString {
-		row := decomposeCompositeText(val.StringValue(), len(sch))
+		row, err := functionResultRow(o.ctx, val.StringValue(), sch, o.plan.Pos())
+		if err != nil {
+			return nil, err
+		}
+		return SlotFromRow(nil, row), nil
+	}
+	if len(sch) > 1 && val.IsNull() {
+		row := make(Row, len(sch))
+		for i := range row {
+			row[i] = NullDatum
+		}
 		return SlotFromRow(nil, row), nil
 	}
 	return SlotFromRow(nil, Row{val}), nil

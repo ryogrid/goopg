@@ -83,10 +83,30 @@ func (o *userSrfScanOp) Next() (TupleSlot, error) {
 	// When the schema has multiple OUT-parameter columns, the datum is a
 	// composite text "(v1,v2,...)" — decompose it into individual column values.
 	if len(sch) > 1 && d.Kind == KindString {
-		row := decomposeCompositeText(d.StringValue(), len(sch))
+		row, err := functionResultRow(o.ctx, d.StringValue(), sch, o.plan.Pos())
+		if err != nil {
+			return nil, err
+		}
 		return asSlot(sch, row), nil
 	}
 	return asSlot(sch, Row{d}), nil
+}
+
+// functionResultRow is the columns of a function's record, as values of their
+// types: as text, amounts would sort 11 before 2.
+func functionResultRow(ctx *Context, text string, sch optimizer.Schema, pos int) (Row, error) {
+	row := decomposeCompositeText(text, len(sch))
+	for i, d := range row {
+		if d.IsNull() || sch[i].Type.Name == "" || sch[i].Type.Name == "record" || sch[i].Type.Name == "unknown" {
+			continue
+		}
+		v, err := typedFieldInput(ctx, sch[i].Type, d.StringValue(), pos)
+		if err != nil {
+			return nil, err
+		}
+		row[i] = v
+	}
+	return row, nil
 }
 
 // decomposeCompositeText splits a PostgreSQL composite literal "(v1,v2,...)"

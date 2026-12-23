@@ -19228,9 +19228,10 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 					}
 				}
 			}
-		case *parser.InsertStmt, *parser.UpdateStmt, *parser.DeleteStmt:
-			// OK if they have RETURNING — we don't check that here
 		default:
+			if returningStmt(last) {
+				break
+			}
 			return &ExecError{
 				Code:    "42P13",
 				Pos:     s.Pos(),
@@ -19242,6 +19243,22 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 	}
 
 	return nil
+}
+
+// returningStmt reports a change with RETURNING, which can end an SQL function
+// (check_sql_stmt_retval).
+func returningStmt(stmt parser.Stmt) bool {
+	switch s := stmt.(type) {
+	case *parser.InsertStmt:
+		return len(s.Returning) > 0
+	case *parser.UpdateStmt:
+		return len(s.Returning) > 0
+	case *parser.DeleteStmt:
+		return len(s.Returning) > 0
+	case *parser.MergeStmt:
+		return len(s.Returning) > 0
+	}
+	return false
 }
 
 // checkSQLFuncReturnTypeBasic does lightweight return-type checking for
