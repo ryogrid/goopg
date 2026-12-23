@@ -106,10 +106,21 @@ func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
 		return nil
 	}
 	for _, name := range pc.ParamNames {
+		text := ""
+		if !im.HasParameterACL(name) && pc.Revoke {
+			continue
+		} else if im.HasParameterACL(name) {
+			text = im.ParameterACLText(im.ParameterACLOID(name))
+		}
+		privs, grantor, err := restrictOldGrant(o.ctx, im, aclGrantSpec{revoke: pc.Revoke, class: "parameter", objName: name},
+			catalog.BootstrapSuperuserOID, text, "sA", "", privs)
+		if err != nil {
+			return err
+		}
+		if len(privs) == 0 {
+			continue
+		}
 		if pc.Revoke {
-			if !im.HasParameterACL(name) {
-				continue
-			}
 			oid := im.ParameterACLOID(name)
 			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
 			// Seed the owner's implicit acldefault('p', …) set while paracl is
@@ -135,7 +146,7 @@ func (o *ddlOp) execParameterACLChange(pc *parser.ParameterACLChange) error {
 			recordCatalogUndo(o.ctx, im.SnapshotACLEntry(oid))
 			for _, role := range grantees {
 				for _, p := range privs {
-					im.GrantTablePrivilegeAs(oid, role, p, pc.WithGrantOption, o.ctx.ActingRole())
+					im.GrantTablePrivilegeAs(oid, role, p, pc.WithGrantOption, grantor)
 				}
 			}
 		}

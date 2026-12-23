@@ -875,7 +875,7 @@ type LogHeapHotUpdateFunc func(rel RelFileNode, blk BlockNumber, oldSlot, newSlo
 // LogHeapUpdateFunc emits one atomic NON-HOT heap-update redo record (B0.2,
 // catalog ALTERs): old version at (oldBlk, oldSlot) gets xmax + forward ctid,
 // new version lands at (newBlk, newSlot); oldBlk may equal newBlk.
-type LogHeapUpdateFunc func(rel RelFileNode, oldBlk BlockNumber, oldSlot uint16, newBlk BlockNumber, newSlot uint16, xmax TransactionID, tupleBytes []byte, images ...Page) (LSN, error)
+type LogHeapUpdateFunc func(rel RelFileNode, oldBlk BlockNumber, oldSlot uint16, newBlk BlockNumber, newSlot uint16, xmax TransactionID, tupleBytes []byte, initPage bool, images ...Page) (LSN, error)
 
 // LogHeapPruneOptFunc emits one page-pruning redo record: the redirected, the
 // now-LP_DEAD and the now-unused line pointers (PruneResult's three lists).

@@ -15,7 +15,7 @@ func TestIsPublishableTable(t *testing.T) {
 	}{
 		{"user table", Table{Schema: "public", OID: 16400}, true},
 		{"pg_type", Table{Schema: "pg_catalog", Name: "pg_type", OID: 1247}, false},
-		{"catalog schema with a user OID", Table{Schema: "pg_catalog", OID: 16500}, false},
+		{"catalog schema with a user OID", Table{Schema: "pg_catalog", OID: 16500}, true},
 		{"information_schema", Table{Schema: "information_schema", OID: 13000}, false},
 		{"low OID outside catalogs", Table{Schema: "public", OID: 12000}, false},
 		{"temporary", Table{Schema: "pg_temp_3", OID: 16401, Temp: true}, false},

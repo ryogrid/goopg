@@ -143,12 +143,15 @@ column ACLs, sequences, partition bounds, extensions, text search, access method
 **Old clusters: partitioned indexes.** Partitions made after a restart have no index and may hold duplicates. Once P14-4 loads the parent's index it would look valid, and the planner's uniqueness proofs would trust it. So at load, compare for each partitioned index the partitions of
 the table with the index partitions (pg_inherits). If one is missing: `indisvalid = false` on the parent, which PostgreSQL also uses for this state (`validatePartitionedIndex`), and a WARNING naming index and partition. Uniqueness is then neither trusted nor a target of ON CONFLICT or a new foreign key.
 The guide: find duplicates with `SELECT k, count(*) FROM parent GROUP BY k HAVING count(*) > 1`, remove them, then `CREATE UNIQUE INDEX i ON part (k)` and `ALTER INDEX parent_idx ATTACH PARTITION i`, which makes the parent valid when the last one is attached. For a primary key:
-`ALTER TABLE part ADD PRIMARY KEY (k)` first. P14-4 has to test that these statements work on such a cluster.
+`ALTER TABLE part ADD PRIMARY KEY (k)` first, for a unique constraint `ADD CONSTRAINT ... UNIQUE (k)`.
+As built (P14-4): the old binary wrote no pg_inherits rows for indexes at all, so at load a partition's index with the same definition is linked first (`LinkPartitionedIndexes`, `executor/partition_index.go`) and only what is then missing makes the parent invalid, with one WARNING that names the
+partitions. An index created again under the name of one that was not loaded supersedes it; the older rows are deleted with the newer one. ON CONFLICT and a new foreign key refuse the invalid index (42P10, 42704, 42830). DROP INDEX takes the partitions' indexes along and refuses an attached child (2BP01).
 
 **Change.** Follow the existing pattern of `sys_pg_policy.go`: a file `executor/sys_pg_<name>.go` with column list, writer, stamping by OID, index entries, and a loader in `runCatalogReloads`
 (`initdb/catalog_heap_reload.go:2399`) that runs after tables and functions. Order: trigger → index of partitioned table → description → the rest. The action of a rule is stored as text in `ev_action` in
 the form the view writer uses for non-canonical trees; which rules goopg executes does not change here.
 A generic guard: `TestCatalogRestartParity` creates one object of every kind, compares a fixed list of catalog queries before and after a restart, and fails on any difference. The kinds of the table and of the list above are its start.
+As built: it covers all kinds that have rows. Rules, comments, languages, default and parameter privileges are added to it by P14-8.
 
 **Also seen.** After a clean stop, sequences and identity columns skip up to 32 values. PostgreSQL logs 32 ahead (`SEQ_LOG_VALS`) but the page holds the true value, so only a crash skips. The reload must take
 `last_value` from the page; `sys_pg_sequence.go`. `nextval('"S 1"."Sq"')` does not parse quoted names: use the splitter of `to_regclass`.
@@ -172,6 +175,8 @@ The pg_namespace heap has the true name.
 3. *Aliases, CTEs, windows, cursors, prepared statements* (S).
 4. *Types* (M): `domainKey` 4822, `enumKey` 4871, `compositeKey` 4879, `rangeKey` 4887 become (schema, name); today two schemas cannot have types of the same name either. Built-in type names need an alias table for the grammar only.
 5. *Functions, aggregates, operators, collations, publications, roles, tablespaces* (M): `routines.go:266,791,870`, aggregates 5549-5659 (also not separate per database), roles 18450-18752. Overlaps with document 11 §2; after P15-2.
+
+**As built (P14-3).** Schemas (kind 1) are exact. Sequences of serial and identity columns are found by the OID of table and column, not by name, which also covers their part of kind 5. Two types of the same name in two schemas are still one (kind 4).
 
 **Risk.** A place that relied on folding because a *caller* builds a name in upper case (virtual catalogs, `"char"` types, information_schema, internal SQL). Therefore after each kind: the whole regress runner against the pinned results, not picked cases,
 and `rg` for the removed helper. A vet-style test `TestNoCaseFoldingOfIdentifiers` lists the remaining allowed files and fails for new ones.
@@ -256,6 +261,11 @@ fires none. Partitions created or attached later have no trigger, and pg_trigger
 - UPDATE that moves a row: BEFORE UPDATE on the source, then BEFORE DELETE and BEFORE INSERT, AFTER DELETE and AFTER INSERT; no AFTER UPDATE row trigger (`ExecCrossPartitionUpdate`).
 - ROW triggers with transition tables on a partitioned table: 0A000 (trigger.c:261); on partitions and inheritance children 465, 469.
 - Statement triggers with REFERENCING are skipped silently in `fireStatementTriggersCols`. Raise 0A000 until they work; the full feature (tuplestores per statement and command) is M, P14-17.
+
+**As built (P14-4), rows and reload.** `catalog.Trigger` has `FuncOID`, `ParentOID`, `Internal`; the rows of RI and `unique_key_recheck` triggers are in `Table.InternalTriggers`, which nothing fires. The function is found by OID after ALTER FUNCTION ... RENAME; if it does not exist or goopg does not
+have it (`suppress_redundant_updates_trigger`, `tsvector_update_trigger`), firing raises an error instead of doing nothing. `tgqual` is PostgreSQL's node tree with OLD as range table entry 1 and NEW as 2. A condition without a node tree here (`old.* IS DISTINCT FROM new.*`, subscripts, ...) is stored
+as text in a tree that PostgreSQL can read and that raises an error with the text when it fires there; the text is the source text where goopg cannot deparse. ALTER TABLE renumbers `tgattr` and `tgqual`; DROP COLUMN (2BP01, or CASCADE) and ALTER COLUMN TYPE (0A000) look for triggers. A running standby
+reads pg_trigger again after DDL of the primary. Functions that PostgreSQL made are loaded at start too, not only by a standby; without that no trigger of such a cluster could fire. goopg writes no pg_depend rows for triggers.
 
 **Upgrade.** Clusters of 79d9d5008 have no pg_trigger rows and nothing to convert. But a cluster written between P14-4 and P14-5 has parent triggers without clones. P14-5 therefore creates missing clones at load: for each row trigger of a partitioned table that is not internal and each partition without a row with
 that `tgparentid`, in the first transaction after recovery (not on a standby, where they are added in memory only). A name that is taken on the partition gives a WARNING and no clone.
@@ -463,7 +473,7 @@ is visible again. Without a new version the row was deleted, or its update was r
 back and pruned. A dead entry in a btree index, or none in the primary key, proves the
 delete, since older versions never took a row with an unknown multi for dead. The
 other rows cannot be decided; they are visible again. The server log names the table
-and the ctids (up to 100) of the rows that are visible again. `multixact-files` in
+and the ctids of the rows that are visible again, before their pages change. `multixact-files` in
 `goopg_features` ends this after the next checkpoint. A standby does not do it.
 
 Open: WAL records (after a crash of the operating system the files can lack what

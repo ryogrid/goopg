@@ -1,0 +1,364 @@
+# Data directories of older goopg versions: tables, indexes, triggers
+
+This version opens a data directory of an older one without a conversion. But
+older versions made mistakes in `ALTER TABLE`, in partitioned indexes and in
+the catalog that are in the data directory now. Where the server can tell, it
+repairs them or writes a WARNING at start. The rest needs a look: read the
+WARN lines of the first start, then go through the sections below. Partition
+bounds are in [partition-upgrade.md](partition-upgrade.md).
+
+Keep a copy of the data directory. An older version must not open a directory
+that this one has written to.
+
+An index that a WARNING calls "not used" or "invalid" is left out of queries, so
+results are right; what is missing until the repair is speed and, for unique
+indexes, the check of new rows. Mistakes that the server cannot see can give wrong
+results until they are repaired, above all [empty indexes](#after-alter-column--type-reindex).
+
+## Overview
+
+This lists the indexes with their columns. Look for unique indexes and primary
+keys that are missing, name the wrong column, or are not valid:
+
+```sql
+SELECT i.indrelid::regclass AS "table", i.indexrelid::regclass AS "index",
+       i.indisvalid AS valid, pg_get_indexdef(i.indexrelid)
+FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid
+WHERE t.oid >= 16384 AND t.relkind IN ('r', 'p', 'm') ORDER BY 1, 2;
+```
+
+And these are the tables without a primary key:
+
+```sql
+SELECT c.oid::regclass AS "table" FROM pg_class c
+WHERE c.relkind IN ('r', 'p') AND c.oid >= 16384 AND NOT EXISTS
+  (SELECT FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p')
+ORDER BY 1;
+```
+
+Run both in every database. Before a unique index is built again, the
+duplicates have to go. For a key `id` of `orders`:
+
+```sql
+SELECT id, count(*) FROM orders GROUP BY id HAVING count(*) > 1;
+```
+
+`REINDEX` and `ADD PRIMARY KEY` stop at the first duplicate, so nothing is lost
+by trying: `could not create unique index "orders_pkey"`,
+`Key (id)=(77) is duplicated.`
+
+## After ALTER COLUMN ... TYPE: REINDEX
+
+`ALTER TABLE ... ALTER COLUMN ... TYPE` left **all** indexes of the table empty,
+also those on other columns. Queries through them found no old rows, and
+primary keys and unique constraints accepted duplicates.
+
+```
+WARN the indexes of a table are not used because a column type was changed without rebuilding them; repair them with REINDEX TABLE table=public.orders
+```
+
+The server notices this only if the new type needs another operator class, as
+`int` to `bigint` does; `varchar(10)` to `varchar(20)` or `text` leaves no trace.
+So run this for each table whose column types were ever changed or, if that
+is not known, for the whole database:
+
+```sql
+REINDEX TABLE orders;      -- one table
+REINDEX DATABASE mydb;     -- everything, while connected to mydb
+```
+
+## CHECK constraints
+
+Older versions let rows in that break a `CHECK` constraint, and wrote some
+constraints down wrongly:
+
+- `CHECK` constraints of partitions were not tested for rows written through
+  the partitioned table.
+- A `CHECK` in `CREATE TABLE ... PARTITION OF` was saved without the quotes of
+  its strings: `CHECK (k = 'a')` became `k = a`, a comparison with column `a`.
+  This version tests the constraint as it was saved, so it refuses correct rows,
+  or every row with `operator does not exist` or `column does not exist`.
+
+This shows the constraints. Look for strings without quotes:
+
+```sql
+SELECT conrelid::regclass AS "table", conname AS "check",
+       pg_get_expr(conbin, conrelid) AS "expression"
+FROM pg_constraint WHERE contype = 'c' ORDER BY 1, 2;
+```
+
+Replace the wrong ones. `ADD CONSTRAINT` also tests the rows that are there:
+
+```sql
+ALTER TABLE orders_2026 DROP CONSTRAINT state_ok;
+ALTER TABLE orders_2026 ADD CONSTRAINT state_ok CHECK (state <> 'x');
+```
+
+Then this counts the rows that break a constraint, table by table (run it with
+`psql`, in every database):
+
+```sql
+SET constraint_exclusion = off;
+SELECT format('SELECT %L AS "table", %L AS "check", count(*) AS "rows" FROM ONLY %s WHERE NOT (%s)',
+              conrelid::regclass, conname, conrelid::regclass, pg_get_expr(conbin, conrelid))
+FROM pg_constraint WHERE contype = 'c' AND conrelid <> 0
+\gexec
+```
+
+Two defects are still in this version. A `CHECK` on a `char(n)` column sees only
+the first character of the value, so `CHECK (k = 'a')` accepts `'axx'`; and an
+unnamed `CHECK` in `CREATE TABLE ... PARTITION OF` is dropped without a message.
+Give such constraints a name, or add them with `ALTER TABLE`.
+
+## Indexes on serial columns
+
+```
+WARN an earlier version of the server recorded a wrong collation for indexes on serial columns; run REINDEX INDEX on each. Until then the first use of such an index reads all of it indexes="public.inv_pkey shop.cust_pkey"
+```
+
+After a restart the older version compared the keys of these indexes as text, so
+that `10` came before `9`. This version reads the whole index at its first use. If
+the order is right it uses the index. If not, a second WARNING names
+it, and inserts and updates that need a new entry in it are refused. Run
+`REINDEX INDEX` for **every** index named, not only for those of the second
+WARNING: it corrects the catalog row, and the check at each start ends.
+
+```sql
+REINDEX INDEX inv_pkey;
+```
+
+**Standbys.** A standby cannot run REINDEX. It checks such an index once, at its
+first use. If the primary still runs the older version, it may put entries in the
+wrong place after that, and the standby does not notice; queries on it can then
+miss rows. So upgrade the primary too, run REINDEX there, and restart the standby
+when it has replayed that. Do not run queries on an upgraded standby of a primary
+that has not been upgraded.
+
+## Rows locked by several transactions
+
+A row that is locked by several transactions, or locked and then changed by one
+transaction and its savepoint, has a number that stands for all of them. The older
+version kept their list only in memory. After a restart nobody knew what the number
+meant, and such a row could be **hidden although it was never deleted**.
+
+The first start looks for these rows. For that it reads every table of every
+database once, but no indexes unless something is found. A table of 1 GB took 0.5 s
+from memory and 2 s from an SSD; a slow disk needs the time to read all tables. The server
+accepts connections only after that. If the start is interrupted, or the server
+crashes before its next checkpoint, the next start does all of it again. A standby
+does not do this; it gets the check when it is promoted and started again.
+
+- Rows that were only locked, and rows with a newer version, are repaired without a message.
+- Rows whose update was rolled back are visible again:
+
+```
+WARN rows of a rolled back update were hidden, because their MultiXactId was not saved, and are visible again; check the table's unique indexes table="public.p (base/5/16386)" rows=100 ctids="(0,201)-(0,226) (1,1)-(1,74)"
+```
+
+- A row without a newer version was either deleted, or its update was rolled back and
+  the new version is gone. If an index has given up its entry, the row was deleted and
+  stays so. Otherwise nothing tells the two cases apart, and the row is **visible
+  again, even if it had been deleted**:
+
+```
+WARN rows were hidden because their MultiXactId was not saved; it is not known whether they were deleted, and they are visible again; check them table="public.p (base/5/16386)" rows=100 ctids="(1,75)-(1,174)"
+```
+
+The message names each row once, by its place in the table; `(1,75)-(1,174)` are all rows
+from 75 to 174 on page 1. Keep it, because later starts do not repeat it. Look at the
+rows before you change the table, since an update moves them:
+
+```sql
+SELECT ctid, * FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';
+DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had been deleted
+```
+
+While a row was hidden, another with the same key could be inserted. So after either
+message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
+
+## Keys lost by DROP COLUMN
+
+`DROP COLUMN` moved the columns behind the dropped one but not the column
+numbers of the indexes. After a restart a primary key or an index was gone or on
+another column. REINDEX does not help here, as the definition is wrong.
+
+```
+WARN an index is not used because an earlier DROP COLUMN left it on the wrong columns; look for duplicate keys and create it again index=item_pkey table=public.item primary=true unique=true columns=""
+```
+
+The WARNING covers indexes whose numbers do not fit the table. If they fit another
+column by chance there is none; the overview above shows it. For each such table,
+look for duplicates in the columns that should be the key, remove them, drop the
+wrong index if the overview lists it, and create the right one:
+
+```sql
+SELECT sku, count(*) FROM item GROUP BY sku HAVING count(*) > 1;
+ALTER TABLE item ADD PRIMARY KEY (sku);
+ALTER TABLE part2 ADD UNIQUE (ref);
+```
+
+Column privileges (`\dp` in psql) and extended statistics (`\dX`) used the same
+numbers. Compare them for tables that lost a column.
+
+## Partitions without an index
+
+An index of a partitioned table was forgotten at a restart, and partitions created
+after that have no index. `ALTER TABLE ... ADD PRIMARY KEY` or `ADD UNIQUE` on a
+partitioned table did not reach the partitions that existed. In both cases
+duplicates were accepted:
+
+```
+WARN indexes of partitioned tables are invalid because an earlier version of the server did not create them on all partitions; look for duplicate keys and attach an index for each partition named indexes="public.ev_pkey (public.ev2)"
+```
+
+Until it is repaired, the named partitions **go on accepting duplicates**, and
+`ON CONFLICT` and foreign keys that refer to the table are refused. Look for
+duplicates and remove them. Then drop the constraint and add it again in one
+statement; that builds the index in all partitions:
+
+```sql
+SELECT id, count(*) FROM ev GROUP BY id HAVING count(*) > 1;
+
+ALTER TABLE ev DROP CONSTRAINT ev_pkey, ADD PRIMARY KEY (id);
+ALTER TABLE ev DROP CONSTRAINT ev_ref_key, ADD CONSTRAINT ev_ref_key UNIQUE (id, ref);
+```
+
+If duplicates are left, the statement fails with `could not create unique index
+"ev2_pkey"` and changes nothing.
+
+For a plain index, or to go partition by partition, give each named partition its
+index. The parent's becomes valid with the last one:
+
+```sql
+-- primary key, or ADD CONSTRAINT ... UNIQUE (...) for a unique constraint
+ALTER TABLE ev2 ADD PRIMARY KEY (id);
+ALTER INDEX ev_pkey ATTACH PARTITION ev2_pkey;
+
+-- a plain index ev_d of ev
+CREATE INDEX ev2_d ON ev2 (d);
+ALTER INDEX ev_d ATTACH PARTITION ev2_d;
+```
+
+Do this before the data goes anywhere else. `pg_dump` writes the constraint with
+`ALTER TABLE ONLY`: a restore, also in PostgreSQL, gives the same invalid constraint without
+an error message. A PostgreSQL that opens the directory itself shows such a
+table as empty until then, even after `check-partitions --convert`.
+
+This lists what is still to be done:
+
+```sql
+SELECT indrelid::regclass AS "table", indexrelid::regclass AS "index"
+FROM pg_index WHERE NOT indisvalid;
+```
+
+## Indexes with gin, gist, spgist and brin
+
+goopg keeps the definition of these indexes and does not use them for queries.
+After a restart the older version took them for btree indexes, and queries on the
+table could fail with `short read at block`. This is right without a repair.
+
+## Columns added with a computed default
+
+`ADD COLUMN` with a default that is not a constant, such as `random()`,
+`clock_timestamp()` or `nextval()`, and with `GENERATED` or `serial`, left NULL in the
+rows that existed. Constraints in the same statement were partly not recorded.
+The values cannot be found out later; compare and fill them:
+
+```sql
+SELECT count(*), count(token), count(at) FROM inv;
+UPDATE inv SET token = md5(random()::text) WHERE token IS NULL;
+UPDATE inv SET at = clock_timestamp() WHERE at IS NULL;
+```
+
+Check with `\d inv` that `NOT NULL`, `CHECK`, `GENERATED` and `IDENTITY` are there. Add
+missing constraints with `ALTER TABLE`, and drop and add a generated or identity
+column again.
+
+## Defaults that were not stored
+
+The older version could not store some defaults and said nothing: those with
+`IN`, `= ANY`, `ILIKE`, `SIMILAR TO`, `^`, `->`, `extract()`, an array element or an
+interval of several units, and functions in a schema whose name needs quotes.
+They worked until the restart; after it, new rows **got NULL**. The functions are
+found again. For the others the text is lost, and an INSERT that needs one now fails:
+
+```
+WARN default of a column cannot be read; an INSERT that needs it fails until it is set again with ALTER TABLE ... ALTER COLUMN ... SET DEFAULT relation=public.inv column=kind err="..."
+ERROR:  the default of column "kind" of table public.inv cannot be read
+```
+
+Set each default again and look for the rows without a value:
+
+```sql
+ALTER TABLE inv ALTER kind SET DEFAULT ('a' IN ('a', 'b'));
+SELECT count(*) FROM inv WHERE kind IS NULL;
+```
+
+A default with a cast lost its length: `'abcdef'::varchar(3)` in a `text` column
+became `'abcdef'`. `\d inv` shows the defaults; compare those with a cast.
+
+## Sequences of serial and identity columns
+
+Outside the schema `public` the definition of such a sequence was not stored. It
+is created again at start:
+
+```
+WARN an earlier version of the server did not store the definition of sequences outside the schema public; each goes on after the largest value of its column, with the default options sequences=shop.cust_id_seq
+```
+
+Values above the largest one that were used and deleted may come again. Options such
+as `INCREMENT` have to be set again with `ALTER SEQUENCE`.
+
+If rows are inserted directly into a partition whose parent has a serial column,
+the partition needs the default too:
+
+```sql
+ALTER TABLE p1 ALTER id SET DEFAULT nextval('p_id_seq');
+```
+
+## Other statements that did not last
+
+- **Triggers** were not stored: after a restart they were gone. Create them again.
+  A trigger whose function does not exist, or is one that goopg does not have
+  (`tsvector_update_trigger`, `suppress_redundant_updates_trigger`), now raises an
+  error when it fires; before, it did nothing.
+- `ALTER TABLE ... SET SCHEMA` was undone by a restart. Check where such tables are:
+  `SELECT schemaname, tablename FROM pg_tables WHERE tablename = 'mv1';`
+- Tables that showed every column twice after `ALTER SEQUENCE ... RENAME` are read
+  correctly again.
+- A directory that the older version could not start after UPDATE, then DROP or
+  TRUNCATE of the same table, and a crash, starts with this one.
+
+## Directories that PostgreSQL uses too
+
+**Views and tables that are refused now.** For a directory made by PostgreSQL,
+goopg may now answer with SQLSTATE 0A000 for a view whose query it cannot read, or
+for a table with dropped columns. The older version accepted them and
+**read them wrongly**: such a view returned no rows, and in such a table values were
+taken from the wrong column. Whatever was computed or copied from them
+with the older version should be checked. Rows that it wrote into a table with
+dropped columns may be damaged; look at them with PostgreSQL.
+
+**Tables that PostgreSQL does not find.** This affects directories in which the older
+goopg rolled back an `ALTER TABLE`, a `CREATE INDEX` or the like, and that PostgreSQL
+opened afterwards. The older version marked the old catalog rows as deleted at once,
+with a bit that PostgreSQL trusts. PostgreSQL then says
+`relation "w1" does not exist` while goopg finds the table. goopg itself is not affected.
+
+To see it, run this in both servers and compare; what only goopg lists is affected:
+
+```sql
+SELECT oid::regclass FROM pg_class WHERE oid >= 16384 AND relkind IN ('r', 'p', 'm', 'v') ORDER BY oid;
+```
+
+To repair it, stop PostgreSQL, open the directory with this version of goopg, and let it
+write the catalog rows of each such table again:
+
+```sql
+ALTER TABLE w1 ADD COLUMN tmp int;
+ALTER TABLE w1 DROP COLUMN tmp;
+```
+
+Do this before anything else is done with the directory in PostgreSQL: its VACUUM
+removes the marked rows, and the table can then only come from a backup. `pg_dump` from
+goopg and a restore in PostgreSQL avoids the problem altogether.

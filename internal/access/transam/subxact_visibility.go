@@ -326,14 +326,18 @@ func TupleVisibleSubxactPtr(h *storage.HeapTupleHeader, snap *Snapshot, currentX
 	// HeapTupleSatisfiesMVCC HEAPTUPLE_INSERT_IN_PROGRESS arm.
 	// Must agree with TupleVisible (pattern_sibling_paths_must_agree).
 	if isCurrentTxXID(h.Xmin, currentXID, r) {
-		if xmaxIsLockOnly {
-			return true
-		}
 		cmin := GetCmin(*h, combo)
 		if cmin >= curcid {
 			return false
 		}
-		if isCurrentTxXID(h.Xmax, currentXID, r) {
+		if xmaxIsLockOnly {
+			return true
+		}
+		xmax, known := updatingXID(h, mxs)
+		if !known {
+			return false
+		}
+		if isCurrentTxXID(xmax, currentXID, r) {
 			cmax := GetCmax(*h, combo)
 			if cmax >= curcid {
 				return true // deleted by later command — pre-image visible

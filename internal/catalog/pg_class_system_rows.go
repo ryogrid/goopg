@@ -64,6 +64,21 @@ var seedViewNames = sync.OnceValue(func() map[string]bool {
 	return m
 })
 
+// IsSystemCatalog is IsSystemClass for what is no view: a relation that only a
+// superuser may write, whatever has been granted.
+func IsSystemCatalog(t *Table) bool {
+	return t != nil && (t.Schema == "pg_catalog" || t.Schema == "pg_toast") && t.OID < FirstUserOID && !IsSystemView(t)
+}
+
+// IsSystemView reports whether t is a view that initdb makes. Most are virtual
+// tables here.
+func IsSystemView(t *Table) bool {
+	if t.Schema == "information_schema" && t.Virtual {
+		return true
+	}
+	return t.Schema == "pg_catalog" && (t.View != nil || t.Virtual && seedViewNames()[t.Name])
+}
+
 // HasSystemColumns reports whether t has ctid, tableoid and the other system
 // columns: a relation with an OID that is no view. The pg_catalog views are
 // virtual tables without a View here, as are some real catalogs; the kind comes

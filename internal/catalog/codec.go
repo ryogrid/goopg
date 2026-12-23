@@ -50,6 +50,7 @@ const (
 	pgAttributeOffNum        = 74
 	pgAttributeOffTypMod     = 76
 	pgAttributeOffNotNull    = 86
+	pgAttributeOffHasDef     = 87
 	pgAttributeOffHasMissing = 88
 	pgAttributeOffIdentity   = 89
 	pgAttributeOffGenerated  = 90
@@ -683,6 +684,7 @@ type PGAttributeRow struct {
 	AttTypMod int32
 	// AttHasMissing is atthasmissing, decoded by the PG-physical decoder only.
 	AttHasMissing bool
+	AttHasDef     bool // atthasdef, likewise
 	// MissingVal is the attmissingval array's bytes, "" for none; filled by
 	// loadUserTablesFromHeap's full decode. P0-E32.
 	MissingVal string
@@ -1057,6 +1059,7 @@ func DecodePGAttributePhysicalRow(data []byte) (PGAttributeRow, error) {
 	}
 	r = PGAttributeRow{
 		AttHasMissing: attHasMissing,
+		AttHasDef:     data[pgAttributeOffHasDef] != 0,
 
 		AttRelID:     binary.LittleEndian.Uint32(data[pgAttributeOffRelID : pgAttributeOffRelID+4]),
 		AttName:      attName,

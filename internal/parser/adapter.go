@@ -53,6 +53,8 @@ type lexerState struct {
 	// policySQL is the source text of a CREATE POLICY's USING and WITH CHECK
 	// expressions. M0149-0122.
 	policySQL [2]string
+	// whenSQL is the source text of a CREATE TRIGGER's WHEN condition.
+	whenSQL string
 	prevPos  int    // absolute Pos of the token before that (mid-rule pos capture)
 
 	// base_yylex one-token pushback (base_yylex.go)
@@ -130,6 +132,21 @@ func (l *lexerState) takePolicySQL() (using, check string) {
 	using, check = l.policySQL[0], l.policySQL[1]
 	l.policySQL = [2]string{}
 	return using, check
+}
+
+func (l *lexerState) noteTriggerWhen(start, end int) {
+	if start >= 0 && start <= end && end <= len(l.src) {
+		l.whenSQL = strings.TrimSpace(l.src[start:end])
+	}
+}
+
+// withTriggerWhen puts the text of noteTriggerWhen into the statement.
+func (l *lexerState) withTriggerWhen(s Stmt) Stmt {
+	if t, ok := s.(*CreateTriggerStmt); ok {
+		t.WhenSQL = l.whenSQL
+	}
+	l.whenSQL = ""
+	return s
 }
 
 // lexResult is one mapped terminal plus its semantic values and position.

@@ -7939,7 +7939,7 @@ func (p *parser) parseAlter() (Stmt, error) {
 			stmt.Actions = append(stmt.Actions, AlterTableAction{
 				Kind:           AlterIndexAttachPartition,
 				ConstraintName: idxName.Name,
-				ChildIndexName: childName.Name,
+				ChildIndex:     childName,
 			})
 			return stmt, nil
 		}
@@ -8139,6 +8139,21 @@ func (p *parser) parseAlter() (Stmt, error) {
 				schemaName := identText(schemaNameTok)
 				return &AlterTableStmt{pos: t.Pos, Name: mvName, SetSchema: schemaName, TagOverride: "ALTER MATERIALIZED VIEW"}, nil
 			}
+		}
+		if p.acceptIdentKeyword("owner") {
+			if _, err := p.expectKeyword(KwTo); err != nil {
+				return nil, err
+			}
+			owner := &AlterTableStmt{pos: t.Pos, Name: mvName, OwnerTo: "current_user", TagOverride: "ALTER MATERIALIZED VIEW"}
+			if p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role") {
+				return owner, nil
+			}
+			tok, err := p.parseIdent()
+			if err != nil {
+				return nil, err
+			}
+			owner.OwnerTo = identText(tok)
+			return owner, nil
 		}
 		// Other ALTER MATERIALIZED VIEW actions — consume until ';'.
 		for p.cur().Kind != TokenEOF {
@@ -9896,10 +9911,16 @@ func (p *parser) parseAlterTableAction() (AlterTableAction, error) {
 		colTok := p.cur()
 		if colTok.Kind == TokenIdent || colTok.Kind == TokenQuotedIdent {
 			p.advance()
-			_ = p.acceptKeyword(KwCascade) || p.acceptKeyword(KwRestrict)
+			behavior := DropDefault
+			if p.acceptKeyword(KwCascade) {
+				behavior = DropCascade
+			} else {
+				p.acceptKeyword(KwRestrict)
+			}
 			return AlterTableAction{
 				pos:        colTok.Pos,
 				Kind:       AlterTableDropColumn,
+				Behavior:   behavior,
 				ColumnName: identText(colTok),
 				IfExists:   ifExists,
 			}, nil

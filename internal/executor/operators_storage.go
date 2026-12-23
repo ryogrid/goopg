@@ -498,6 +498,11 @@ func stampOldCtid(ctx *Context, rel storage.RelFileNode, blk storage.BlockNumber
 	}
 	s.Lock()
 	cerr := storage.PageSetHeapTupleCtid(s.Page(), slot, newPtr)
+	if cerr == nil {
+		// The page may have been written since the version was marked deleted.
+		// Without the link a waiting UPDATE takes the row for deleted.
+		ctx.Pool.MarkDirty(s)
+	}
 	s.Unlock()
 	ctx.Pool.Unpin(s)
 	if cerr != nil {
@@ -1150,7 +1155,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 		}
 		o.releaseScanState()
 	}
-	if o.tbl != nil && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
+	if o.tbl != nil && !ctx.permsChecked && !dmlPrivilegePermittedAs(ctx, o.tbl, "SELECT", selectPrivilegeCheckRole(ctx, o.privilegeCheckRoleSet, o.privilegeCheckRole)) {
 		return &ExecError{Code: "42501", Pos: o.pos, Message: fmt.Sprintf("permission denied for table %s", o.tbl.Name)}
 	}
 	if err := refuseForeignHeap(ctx, o.tbl); err != nil {
@@ -2447,7 +2452,7 @@ func isPublicRevokedCatalog(tbl *catalog.Table) bool {
 		return true
 	}
 	return (tbl.OID == 0 || catalog.IsSystemRelation(tbl.OID)) &&
-		strings.EqualFold(tbl.Schema, "pg_catalog") &&
+		tbl.Schema == "pg_catalog" &&
 		(publicRevokedCatalogNames[strings.ToLower(tbl.Name)] || publicRevokedViewFunctions[strings.ToLower(tbl.Name)] != "")
 }
 
@@ -2512,6 +2517,9 @@ func dmlPrivilegePermittedAs(ctx *Context, tbl *catalog.Table, priv, checkRole s
 				return true
 			}
 		}
+	}
+	if priv != "SELECT" && catalog.IsSystemCatalog(tbl) {
+		return false
 	}
 	if priv == "SELECT" && isPublicRevokedCatalog(tbl) {
 		// initdb / system_views.sql REVOKE ALL ... FROM PUBLIC on these
@@ -2605,7 +2613,7 @@ func (o *insertOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Insert requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "INSERT") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "INSERT") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if err := refuseForeignTarget(ctx, optimizer.ForeignInsertRefused, o.plan.Table); err != nil {
@@ -2925,7 +2933,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// (column in INSERT target list but value is NULL) must NOT trigger
 		// auto-generation — it falls through to the NOT NULL check below.
 		// Shared with the upsert (INSERT ... ON CONFLICT) sibling path (root-0020).
-		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, cols, row, insertMissing)
+		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, cols, row, insertMissing); err != nil {
+			return nil, err
+		}
 
 		// Type coercion: coerce explicitly-provided literal values to the
 		// column's declared type before FK/CHECK/domain/NOT-NULL constraint
@@ -4712,7 +4722,7 @@ func (o *updateOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Update requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "UPDATE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if o.plan.Tree == nil {
@@ -5169,7 +5179,7 @@ func (o *deleteOp) Open(ctx *Context) error {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "Delete requires storage handles in Context"}
 	}
 	o.ctx = ctx
-	if !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
+	if !ctx.permsChecked && !dmlPrivilegePermitted(ctx, o.plan.Table, "DELETE") {
 		return &ExecError{Code: "42501", Pos: o.plan.Pos(), Message: fmt.Sprintf("permission denied for table %s", o.plan.Table.Name)}
 	}
 	if o.plan.Tree == nil {
@@ -5472,7 +5482,7 @@ func conflictingRowLockHolders(ctx *Context, h storage.HeapTupleHeader, reqStatu
 	if ctx.TxnMgr == nil {
 		return nil
 	}
-	if h.Xmax == storage.InvalidTransactionID || ctx.isOwnXID(h.Xmax) {
+	if h.Xmax == storage.InvalidTransactionID || !storage.IsHeapTupleXmaxMulti(h.Infomask) && ctx.isOwnXID(h.Xmax) {
 		return nil
 	}
 	// The updater in a multixact may have rolled back, and the others that it
@@ -7479,7 +7489,7 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			ctx.Pool.MarkDirty(oldSlotBuf)
 		} else {
 			derr = ctx.Pool.MarkDirtyChangeRecordImage(oldSlotBuf, func(image storage.Page) (storage.LSN, error) {
-				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, image)
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, oldTID.Block, newSlot, xmax, tupleBytes, false, image)
 			})
 		}
 		if ctx.FSM != nil {
@@ -7575,6 +7585,15 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			}
 			return newTID, aerr
 		}
+		// The first tuple of a page makes the page when it is replayed
+		// (log_heap_update's XLOG_HEAP_INIT_PAGE); a standby has no such page
+		// yet, and PostgreSQL ends with a PANIC without this.
+		lines, err := storage.PageLinePointerCount(newBuf.Page())
+		if err != nil {
+			unlockBoth()
+			return newTID, err
+		}
+		initPage := newSlot == 1 && lines == 1
 		if err := storage.PageSetHeapTupleCtid(newBuf.Page(), newSlot, storage.ItemPointer{Block: newBlk, Offset: newSlot}); err != nil {
 			unlockBoth()
 			return newTID, err
@@ -7591,8 +7610,8 @@ func updateCatalogTuple(ctx *Context, rel storage.RelFileNode, oldTID storage.It
 			// One record describes both pages (log_heap_update: block 0 the
 			// new version's, block 1 the old one's).
 			derr = ctx.Pool.LogChange(func(images []storage.Page) (storage.LSN, error) {
-				return logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, images...)
-			}, storage.ChangeBlock{Slot: newBuf}, storage.ChangeBlock{Slot: oldBuf})
+				return logUpdate(rel, oldTID.Block, oldTID.Offset, newBlk, newSlot, xmax, tupleBytes, initPage, images...)
+			}, storage.ChangeBlock{Slot: newBuf, WillInit: initPage}, storage.ChangeBlock{Slot: oldBuf})
 		}
 		if ctx.FSM != nil {
 			ctx.FSM.RecordFreeSpaceForPage(rel, newBlk, newBuf.Page())

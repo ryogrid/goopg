@@ -33,7 +33,7 @@ func (p *sqlFuncParams) Param(x *parser.ColumnRef) bool { return p.param(x) != n
 
 func (p *sqlFuncParams) number(pos int, name string) parser.Expr {
 	for i, n := range p.names {
-		if n != "" && strings.EqualFold(n, name) {
+		if n != "" && n == name {
 			return parser.NewParamRef(pos, i+1)
 		}
 	}
@@ -51,12 +51,12 @@ func (p *sqlFuncParams) param(x *parser.ColumnRef) parser.Expr {
 	}
 	switch {
 	case x.Schema != "":
-		if !strings.EqualFold(x.Schema, p.function) {
+		if x.Schema != p.function {
 			return nil
 		}
 		return field(p.number(x.Pos(), x.Table))
 	case x.Table != "":
-		if strings.EqualFold(x.Table, p.function) {
+		if x.Table == p.function {
 			if e := p.number(x.Pos(), x.Column); e != nil {
 				return e
 			}
@@ -114,7 +114,7 @@ func bindSQLFuncParams(child *Context, stmt parser.Stmt, function string, names 
 			if x.Table == "" || scan.relations[strings.ToLower(x.Table)] {
 				return nil, false
 			}
-			if x.Schema != "" && !strings.EqualFold(x.Schema, p.function) {
+			if x.Schema != "" && x.Schema != p.function {
 				return nil, false
 			}
 			to := p.number(x.Pos(), x.Table)

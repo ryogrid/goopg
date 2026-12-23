@@ -795,7 +795,7 @@ func (f *publicationFilter) CheckColumnLists(rel *xlog.RelationDef) error {
 		}
 		bySchema := false
 		for _, sch := range pub.Schemas {
-			if strings.EqualFold(sch, rel.Schema) || (rel.Schema == "" && strings.EqualFold(sch, "public")) {
+			if sch == rel.Schema || (rel.Schema == "" && sch == "public") {
 				bySchema = true
 			}
 		}
@@ -847,7 +847,7 @@ func publicationCovers(pub *catalog.Publication, rel *xlog.RelationDef, q string
 	}
 	for _, sch := range pub.Schemas {
 		for _, rs := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
-			if strings.EqualFold(sch, rs) || (rs == "" && strings.EqualFold(sch, "public")) {
+			if sch == rs || (rs == "" && sch == "public") {
 				return true
 			}
 		}
@@ -875,7 +875,7 @@ func (f *publicationFilter) PublishAsAncestor(rel *xlog.RelationDef) (uint32, bo
 		}
 		sch := ""
 		if i < len(rel.AncestorSchemas) {
-			sch = strings.ToLower(rel.AncestorSchemas[i])
+			sch = rel.AncestorSchemas[i]
 		}
 		if f.viaRootTables[name] || f.viaRootSchemas[sch] {
 			return rel.AncestorOIDs[i], true
@@ -894,7 +894,7 @@ func (f *publicationFilter) schemaFlags(rel *xlog.RelationDef) (allowFlags, bool
 	var out allowFlags
 	found := false
 	for _, sch := range append([]string{rel.Schema}, rel.AncestorSchemas...) {
-		if fl, ok := f.bySchema[strings.ToLower(sch)]; ok {
+		if fl, ok := f.bySchema[sch]; ok {
 			out = unionFlags(out, fl)
 			found = true
 		}
@@ -1100,14 +1100,14 @@ func buildPublicationFilterMissing(ps *catalog.PubSub, names []string, missing f
 				if out.viaRootSchemas == nil {
 					out.viaRootSchemas = map[string]bool{}
 				}
-				out.viaRootSchemas[strings.ToLower(sch)] = true
+				out.viaRootSchemas[sch] = true
 			}
 		}
 		for _, sch := range pub.Schemas {
 			if out.bySchema == nil {
 				out.bySchema = map[string]allowFlags{}
 			}
-			k := strings.ToLower(sch)
+			k := sch
 			out.bySchema[k] = unionFlags(out.bySchema[k], flags)
 		}
 		for _, qname := range pub.Tables {

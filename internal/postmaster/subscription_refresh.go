@@ -96,10 +96,10 @@ func (s *Server) RefreshSubscriptionOnPublisher(subName, conninfo string, dbOid 
 			return &executor.ExecError{Code: "42P01",
 				Message: fmt.Sprintf("table %s does not exist on the subscriber", qual)}
 		}
-		if seenName[strings.ToLower(tbl.Schema+"."+tbl.Name)] {
+		if seenName[tbl.Schema+"."+tbl.Name] {
 			continue // the fetch's DISTINCT can still yield one local rel twice
 		}
-		seenName[strings.ToLower(tbl.Schema+"."+tbl.Name)] = true
+		seenName[tbl.Schema+"."+tbl.Name] = true
 		rels[tbl.OID] = &refreshRel{tbl: tbl, qual: publisherRelName(pt.Schema, pt.Name), dbOid: dbOid}
 		if _, exists := s.cfg.PubSub.LookupSubscriptionRel(subOID, tbl.OID); !exists {
 			fetched = append(fetched, tbl.OID)

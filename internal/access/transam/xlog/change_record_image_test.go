@@ -109,10 +109,10 @@ func TestChangeRecordImageRestoresTornPages(t *testing.T) {
 			return EncodeHeapHotUpdatePGOld(rel, 1, 1, 2, 90, tup, nil, false, a)
 		}},
 		{"update on one page", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
-			return EncodeHeapUpdatePGVis(rel, 1, 1, 1, 2, 90, tup, false, false, a)
+			return EncodeHeapUpdatePGVis(rel, 1, 1, 1, 2, 90, tup, false, false, false, a)
 		}},
 		{"update to another page", map[storage.BlockNumber]storage.Page{2: a, 1: b}, func() ([]byte, error) {
-			return EncodeHeapUpdatePGVis(rel, 1, 1, 2, 1, 90, tup, false, false, a, b)
+			return EncodeHeapUpdatePGVis(rel, 1, 1, 2, 1, 90, tup, false, false, false, a, b)
 		}},
 		{"lock", map[storage.BlockNumber]storage.Page{1: a}, func() ([]byte, error) {
 			return EncodeHeapLockPG(rel, 1, 1, 90, storage.HeapXmaxLockOnly|storage.HeapXmaxExclLock, 0, false, a)
@@ -173,7 +173,7 @@ func TestCrossPageUpdateImageOfOnePage(t *testing.T) {
 	if err := storage.InitPage(img); err != nil {
 		t.Fatal(err)
 	}
-	applyPGRecord(t, mgr, mustFrame(EncodeHeapUpdatePGVis(rel, 0, 1, 1, 1, 90, imageTuple(t, 90, "new"), false, false, img)), 200)
+	applyPGRecord(t, mgr, mustFrame(EncodeHeapUpdatePGVis(rel, 0, 1, 1, 1, 90, imageTuple(t, 90, "new"), false, false, false, img)), 200)
 	page := make(storage.Page, storage.BlockSize)
 	if err := mgr.ReadBlock(rel, 0, page); err != nil {
 		t.Fatal(err)

@@ -35,14 +35,15 @@ func TestCrossPageCatalogUpdateStampsOldPageLSN(t *testing.T) {
 
 	var nextLSN storage.LSN = 1000
 	var updateLSN storage.LSN
+	var initPage bool
 	logFPI := func(_ storage.RelFileNode, _ storage.BlockNumber, _ storage.Page) (storage.LSN, error) {
 		nextLSN++
 		return nextLSN, nil
 	}
 	logUpdate := func(_ storage.RelFileNode, _ storage.BlockNumber, _ uint16,
-		_ storage.BlockNumber, _ uint16, _ storage.TransactionID, _ []byte, _ ...storage.Page) (storage.LSN, error) {
+		_ storage.BlockNumber, _ uint16, _ storage.TransactionID, _ []byte, init bool, _ ...storage.Page) (storage.LSN, error) {
 		nextLSN++
-		updateLSN = nextLSN
+		updateLSN, initPage = nextLSN, init
 		return nextLSN, nil
 	}
 	pool, err := storage.NewPool(mgr, storage.PoolConfig{
@@ -105,6 +106,9 @@ func TestCrossPageCatalogUpdateStampsOldPageLSN(t *testing.T) {
 	}
 	if updateLSN == 0 {
 		t.Fatal("no xl_heap_update record was emitted")
+	}
+	if !initPage {
+		t.Error("the record does not say that it starts a page, which a standby does not have")
 	}
 
 	oldSlot, err := pool.Pin(storage.BufferTag{Rel: rel, Block: oldTID.Block})

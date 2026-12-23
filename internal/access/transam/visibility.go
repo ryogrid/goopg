@@ -60,9 +60,6 @@ func TupleVisible(h storage.HeapTupleHeader, snap Snapshot, currentXID storage.T
 	// re-scans its own writes through TupleVisible). A subsequent
 	// statement's incremented curcid passes the check.
 	if h.Xmin == currentXID {
-		if xmaxIsLockOnly {
-			return true
-		}
 		// cmin check: a tuple inserted by a later command (cmin >= curcid)
 		// is not yet visible, mirroring PG's HeapTupleSatisfiesMVCC
 		// HEAPTUPLE_INSERT_IN_PROGRESS arm. A caller that bypasses the
@@ -73,10 +70,17 @@ func TupleVisible(h storage.HeapTupleHeader, snap Snapshot, currentXID storage.T
 		if cmin >= curcid {
 			return false
 		}
+		if xmaxIsLockOnly {
+			return true
+		}
+		xmax, known := updatingXID(&h, mxs)
+		if !known {
+			return false
+		}
 		// Self-deleted tuple: if deleted by a later command (cmax >= curcid),
 		// show the pre-image (still visible). If deleted by an earlier command,
 		// the tuple is gone.
-		if h.Xmax == currentXID {
+		if xmax == currentXID {
 			cmax := GetCmax(h, combo)
 			if cmax >= curcid {
 				return true // deleted by later command — pre-image visible
@@ -188,4 +192,22 @@ func TupleVisible(h storage.HeapTupleHeader, snap Snapshot, currentXID storage.T
 	// Deleted by a transaction visible as committed to the snapshot:
 	// invisible. Otherwise (future or still in-progress): visible.
 	return !snap.SeesCommittedXID(effXmax)
+}
+
+// updatingXID gives the xmax of h, which is not only locked, and for a
+// MultiXactId its updater (HeapTupleGetUpdateXid). known is false if the
+// members cannot be read.
+func updatingXID(h *storage.HeapTupleHeader, mxs *multixact.Store) (xid storage.TransactionID, known bool) {
+	if !storage.IsHeapTupleXmaxMulti(h.Infomask) {
+		return h.Xmax, true
+	}
+	if mxs == nil {
+		return storage.InvalidTransactionID, false
+	}
+	members, ok := mxs.Members(multixact.MultiXactId(h.Xmax))
+	if !ok {
+		return storage.InvalidTransactionID, false
+	}
+	xid, _ = multixact.GetUpdateXid(members)
+	return xid, true
 }

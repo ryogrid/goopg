@@ -152,6 +152,12 @@ func TestPort_MultiXactSurvivesRestart(t *testing.T) {
 					}
 				}
 			}
+			if tc.lost && tc.mode == cluster.ShutdownImmediate {
+				// Killed before a checkpoint, the server looks again.
+				if err := c.Restart(cluster.ShutdownImmediate); err != nil {
+					t.Fatal(err)
+				}
+			}
 			check("after the restart", 100)
 			run(200)
 			check("after new multis, old rows", 100)

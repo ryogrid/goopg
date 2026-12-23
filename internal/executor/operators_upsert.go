@@ -283,7 +283,9 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if err := fillMissingDefaults(o.ctx, parentCols, inserted, upsertMissing); err != nil {
 			return nil, err
 		}
-		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, parentCols, inserted, upsertMissing)
+		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, parentCols, inserted, upsertMissing); err != nil {
+			return nil, err
+		}
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
 		// insertOp.Next).
@@ -1057,7 +1059,7 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 			// For an updater-bearing multixact (IS_MULTI set, LOCK_ONLY clear)
 			// t_xmax is a MultiXactId — wait on its updater member, never on the
 			// raw MultiXactId.
-			if xmax != storage.InvalidTransactionID && !own(xmax) && !storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
+			if xmax != storage.InvalidTransactionID && !storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
 				effXmax := xmax
 				if storage.IsHeapTupleXmaxMulti(tuple.Header.Infomask) {
 					effXmax = multixactUpdaterXID(o.ctx.MultiXact, xmax)
@@ -1071,31 +1073,8 @@ func (o *upsertOp) findInProgressConflictKey(rel storage.RelFileNode, key []byte
 					return false
 				}
 			}
-			// Case 3: lock-only xmax (SELECT FOR UPDATE/SHARE) from a live
-			// transaction. Upstream _bt_check_unique blocks via
-			// ConditionalLockTuple until the lock holder releases, then
-			// re-probes. The row is still live (xmin settled, xmax is only a
-			// lock stamp) — we must wait because the lock holder may
-			// subsequently UPDATE or DELETE the conflicting row before
-			// committing, changing the arbiter outcome. For a lock-only
-			// multixact t_xmax is a MultiXactId of lock holders — wait on one
-			// live holder (the re-probe loop drains the rest), never on the
-			// MultiXactId itself.
-			if xmax != storage.InvalidTransactionID && !own(xmax) && storage.IsHeapTupleLockOnly(tuple.Header.Infomask) {
-				xminSettled := own(xmin) || o.ctx.Snap.SeesCommittedXID(xmin)
-				if xminSettled && o.ctx.TxnMgr != nil {
-					waitXID := xmax
-					if storage.IsHeapTupleXmaxMulti(tuple.Header.Infomask) {
-						waitXID = multixactFirstActiveMember(o.ctx.MultiXact, o.ctx.TxnMgr, own, xmax)
-					}
-					if waitXID != storage.InvalidTransactionID && o.ctx.TxnMgr.IsXIDActive(waitXID) {
-						foundXID = waitXID
-						case1 = false
-						stop = true
-						return false
-					}
-				}
-			}
+			// A row that is only locked is a conflict at once (HeapTupleSatisfiesDirty):
+			// DO NOTHING does not wait, and DO UPDATE locks the row afterwards.
 			return true // settled member — try the HOT successor
 		})
 		slot.RUnlock()

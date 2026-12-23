@@ -373,7 +373,7 @@ func rangeVarAnswersTo(rv parser.RangeVar, rel, schema string) bool {
 	if rv.TableFunc != nil && name == "" {
 		name = rv.TableFunc.Name
 	}
-	return strings.EqualFold(name, rel) && (schema == "" || rv.Schema == "" || strings.EqualFold(rv.Schema, schema))
+	return strings.EqualFold(name, rel) && (schema == "" || rv.Schema == "" || rv.Schema == schema)
 }
 
 // aggLevel is check_agg_arguments: the level of a call, counted from the walk.

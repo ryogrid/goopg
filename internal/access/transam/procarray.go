@@ -28,6 +28,11 @@ const ReservedPreparedSlots = 64
 // transaction region is [ConnSlotCount, DefaultProcArraySize). M0118-0009.
 const ConnSlotCount = DefaultProcArraySize - ReservedPreparedSlots
 
+// reservedInternalSlots of them are never given to a connection. A VACUUM or a
+// CREATE ROLE has a transaction of its own besides its connection's, and would
+// find no slot for it when connections hold all of them.
+const reservedInternalSlots = 32
+
 // procSlot holds per-backend transaction state. Layout is fixed at 64 bytes.
 //
 //	offset  0: xid       (8 B) — write-XID; 0 = no active write-xact

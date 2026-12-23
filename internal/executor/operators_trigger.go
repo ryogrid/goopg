@@ -7,6 +7,7 @@ package executor
 // M0096-0012.
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
@@ -80,7 +81,7 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
-			continue // trigger function not found — skip
+			return nil, false, missingTriggerFunction(trig)
 		}
 		trigCtx := &plpgsqlTrigCtx{
 			OldRow:  oldRow,
@@ -157,7 +158,7 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 		}
 		r := lookupTriggerRoutine(ctx, trig)
 		if r == nil {
-			continue
+			return missingTriggerFunction(trig)
 		}
 		trigCtx := &plpgsqlTrigCtx{
 			OldRow:  nil,
@@ -194,6 +195,9 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 // function inside WHEN differs (deferral ledger 2026-10-07).
 func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, oldRow, newRow Row) (bool, error) {
 	if trig.WhenExpr == nil {
+		if trig.StoredWhen != "" {
+			return false, &ExecError{Code: "0A000", Message: fmt.Sprintf("the WHEN condition of trigger \"%s\" is not supported", trig.Name)}
+		}
 		return true, nil
 	}
 	rowOf := func(name string) (Row, bool) {
@@ -340,6 +344,16 @@ func lookupTriggerRoutine(ctx *Context, trig *catalog.Trigger) *catalog.Routine 
 		name.Schema = trig.FuncSchema
 	}
 	candidates := rs.LookupByName(name)
+	if trig.FuncOID != 0 {
+		// By name first: that is a map access, and right but for a function
+		// that was renamed since.
+		for _, r := range candidates {
+			if r.OID == trig.FuncOID {
+				return r
+			}
+		}
+		return rs.LookupByOID(trig.FuncOID)
+	}
 	if len(candidates) == 0 {
 		return nil
 	}

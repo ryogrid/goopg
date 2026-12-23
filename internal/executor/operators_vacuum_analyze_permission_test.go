@@ -70,6 +70,7 @@ func TestVacuumPartitionChildDeniedEmitsWarningPerRelation(t *testing.T) {
 	im.RegisterRole("owner1")
 	im.RegisterRole("outsider")
 
+	allowCreateInPublic(t, ctx)
 	setupVacuumPermissionPartitions(t, ctx, cat, "owner1")
 
 	ctx.NonSuperuserRole = "outsider"
@@ -107,6 +108,7 @@ func TestVacuumPartitionChildMixedOwnershipSkipsOnlyDenied(t *testing.T) {
 	im.RegisterRole("owner1")
 	im.RegisterRole("other")
 
+	allowCreateInPublic(t, ctx)
 	parent, child1, child2 := setupVacuumPermissionPartitions(t, ctx, cat, "owner1")
 	// Reassign vchild2's ownership away from owner1 so owner1 no longer owns
 	// it — mirrors ALTER TABLE vchild2 OWNER TO other, done directly on the
@@ -154,6 +156,7 @@ func TestVacuumExplicitTargetGetsExactlyOneWarning(t *testing.T) {
 	im.RegisterRole("owner1")
 	im.RegisterRole("outsider")
 
+	allowCreateInPublic(t, ctx)
 	ctx.NonSuperuserRole = "owner1"
 	if err := runDDL(t, ctx, "CREATE TABLE plaintbl (a int)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)

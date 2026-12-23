@@ -145,7 +145,8 @@ func asRecorded(reply string) string {
 }
 
 // byServer sorts what the remote servers got by server, since the order between
-// connections is a matter of chance. So is how far one gets until another fails.
+// connections is a matter of chance. So is how far one gets until another fails,
+// and so is the order of the rows of an asynchronous Append that are inserted.
 func byServer(reply string) string {
 	var lines []string
 	for _, l := range strings.Split(reply, "\n") {
@@ -165,6 +166,13 @@ func byServer(reply string) string {
 		return ""
 	}
 	slices.SortStableFunc(lines, func(a, b string) int { return strings.Compare(key(a), key(b)) })
+	insert := func(s string) bool { return strings.Contains(s, ": INSERT INTO ") }
+	for i := 0; i < len(lines); i++ {
+		if n := slices.IndexFunc(lines[i:], func(s string) bool { return !insert(s) }); n > 0 {
+			slices.Sort(lines[i : i+n])
+			i += n
+		}
+	}
 	if strings.HasPrefix(reply, "ERROR") {
 		lines = slices.CompactFunc(lines, func(a, b string) bool { return a == b && strings.Contains(a, ": FETCH ") })
 	}

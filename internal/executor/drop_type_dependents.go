@@ -505,7 +505,7 @@ func (o *ddlOp) dropTypeDependents(typeName string, oid, arrayOID uint32, cascad
 			if im == nil || !tableStillRegistered(im, o.ctx.CurrentDatabaseOid, tbl) {
 				continue
 			}
-			act := parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: t.node.column}
+			act := parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: t.node.column, Behavior: parser.DropCascade}
 			if err := o.dropColumn(tbl, act, false, true); err != nil {
 				return err
 			}

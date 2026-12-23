@@ -294,3 +294,26 @@ func TestPort_PartitionLocks(t *testing.T) {
 		})
 	}
 }
+
+// A row that is only locked is a conflict at once: ON CONFLICT DO NOTHING does not
+// wait, and DO UPDATE waits only for locks that are in its way.
+func TestPort_OnConflictOfLockedRow(t *testing.T) {
+	conns := rowLockSessions(t, "on_conflict_locked", 2)
+	ctx := context.Background()
+	for _, tc := range []struct{ lock, insert, state string }{
+		{"for update", "do nothing", ""},
+		{"for key share", "do update set b = 1", ""},
+		{"for share", "do update set b = 1", "57014"},
+	} {
+		if _, err := conns[0].ExecContext(ctx, "begin; select from r where a = 1 "+tc.lock); err != nil {
+			t.Fatal(err)
+		}
+		_, err := conns[1].ExecContext(ctx, "set statement_timeout = '3s'; insert into r values (1, 0) on conflict (a) "+tc.insert)
+		if sqlState(err) != tc.state {
+			t.Errorf("%s of a row locked %s: %v, want %q", tc.insert, tc.lock, err, tc.state)
+		}
+		if _, err := conns[0].ExecContext(ctx, "commit"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

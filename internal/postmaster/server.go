@@ -1588,6 +1588,7 @@ func (s *Server) serveConn(ctx context.Context, raw net.Conn) {
 		procNum, slotErr = s.cfg.TxnMgr.AcquireConnSlot()
 		if slotErr != nil {
 			s.cfg.Logger.Warn("connection rejected: proc slots exhausted", "err", slotErr)
+			s.writeFatal(w, errcodes.TooManyConnections, "sorry, too many clients already")
 			return
 		}
 		defer s.cfg.TxnMgr.ReleaseConnSlot(procNum)

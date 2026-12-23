@@ -68,7 +68,7 @@ func checkForeignTarget(ctx *Context, t *optimizer.ForeignTarget, cmd string) er
 	if err := checkXactReadOnlyTarget(ctx, cmd, t.Table); err != nil {
 		return err
 	}
-	if t.Root != nil {
+	if t.Root != nil || ctx.permsChecked {
 		return lockForeignTarget(ctx, t.Table)
 	}
 	role := ctx.NonSuperuserRole
@@ -402,7 +402,9 @@ func (o *foreignInsertOp) insertRows() error {
 		if err := fillMissingDefaults(o.ctx, cols, row, missing); err != nil {
 			return err
 		}
-		autoGenerateSerialValues(o.ctx, o.target.Table.Name, cols, row, missing)
+		if err := autoGenerateSerialValues(o.ctx, o.target.Table, cols, row, missing); err != nil {
+			return err
+		}
 		if err := o.assign(row, o.target.UpdatedColumns); err != nil {
 			return err
 		}
