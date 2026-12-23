@@ -235,10 +235,11 @@ func waitForKeyHolders(ctx *Context, pos int, check func() error) error {
 	}
 }
 
-// isUniqueViolation reports a 23505 error.
+// isUniqueViolation reports a duplicate key, or a conflict with an EXCLUDE
+// constraint.
 func isUniqueViolation(err error) bool {
 	var ee *ExecError
-	return errors.As(err, &ee) && ee.Code == "23505"
+	return errors.As(err, &ee) && (ee.Code == "23505" || ee.Code == "23P01")
 }
 
 // insertUniqueEntry is insertUnique for a btree entry.

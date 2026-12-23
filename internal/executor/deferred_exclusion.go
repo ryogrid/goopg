@@ -27,7 +27,7 @@ import (
 // (BasicSession.deferredExclChecks) filled at INSERT time and drained at COMMIT.
 //
 //   - excludeCheckDeferred decides, per exclusion index, whether the INSERT-time
-//     enforcement site (checkExclusionConstraintsForInsert) should queue instead
+//     enforcement site (checkExclusionConstraint) should queue instead
 //     of raising immediately.
 //   - queueDeferredExclusionCheck captures the candidate's exclusion key (the
 //     encoded btree key for a `WITH =` constraint, or the box text for a
@@ -275,6 +275,9 @@ func recheckDeferredExclusionOverlap(ctx *Context, tbl *catalog.Table, idx *cata
 		exUR, exLL, ok := parseBoxText(existBoxStr)
 		if !ok || !boxesOverlap(newUR, newLL, exUR, exLL) {
 			return false, nil
+		}
+		if in, err := partialIndexAdmits(ctx, idx, tbl, tbl.Columns, row); err != nil || !in {
+			return false, err
 		}
 		overlapCount++
 		if existBoxStr != boxStr {
