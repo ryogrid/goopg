@@ -11,7 +11,8 @@ import "testing"
 //
 // The legacy shapes reproduced here (parseParenthesisedSelectStmt): `(S)`
 // alone is S stamped Parenthesized; anything written after the ')' — a set
-// operation, ORDER BY, LIMIT, OFFSET — hangs off a fresh WRAPPER node whose
+// operation, ORDER BY, LIMIT, OFFSET — belongs to S itself if it has no tail of
+// its own (gram.y drops the parentheses), and else to a fresh WRAPPER node whose
 // SetOpOperand is S, with ORDER BY / LIMIT / OFFSET lifted off a bare right
 // branch exactly as foldSetOps lifts them.
 func TestParenthesisedSetOpOperands(t *testing.T) {

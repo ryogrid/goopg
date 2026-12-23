@@ -1713,10 +1713,19 @@ type parenTail struct {
 // node — never into the operand. A bare (unparenthesised) right branch of the
 // set operation gives up its trailing ORDER BY / LIMIT / OFFSET to the wrapper,
 // the same lift foldSetOps applies.
+//
+// Around a query without a tail of its own the parentheses mean nothing, as in
+// gram.y, and there is no wrapper that the planner would have to look through.
 func parenGroup(pos int, inner *SelectStmt, t *parenTail) *SelectStmt {
-	inner.Parenthesized = true
-	grp := NewSelectStmt(pos)
-	grp.SetOpOperand = inner
+	grp := inner
+	if inner.SetOp != nil || inner.SetOpOperand != nil || len(inner.OrderBy) > 0 || inner.Limit != nil || inner.Offset != nil ||
+		inner.WithTies || inner.With != nil || len(inner.Locking) > 0 {
+		inner.Parenthesized = true
+		grp = NewSelectStmt(pos)
+		grp.SetOpOperand = inner
+	} else {
+		inner.Parenthesized = false // t is outside
+	}
 	if t.op != nil {
 		grp.SetOp = NewSetOpClause(t.op.pos, t.op.typ, t.op.all, t.right)
 		if r := t.right; r != nil && !r.Parenthesized {

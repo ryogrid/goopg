@@ -1065,7 +1065,8 @@ type SelectStmt struct {
 	// parenthesised set-op operand `( SetOpOperand )` and has no Targets /
 	// From / Where of its own. Its value IS the operand's value; its own
 	// SetOp / OrderBy / Limit / Offset slots carry whatever was written
-	// AFTER the closing ')'.
+	// AFTER the closing ')'. An operand without a SetOp, sort, limit, WITH or
+	// FOR of its own needs no such node: the parentheses mean nothing there.
 	//
 	// This is what makes goopg's set-op AST a TREE rather than a linked
 	// list. PostgreSQL needs no flag at all here: `select_with_parens` is a
