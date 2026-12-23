@@ -22823,6 +22823,16 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				rs := routineRegistry(o.ctx)
 				if rs != nil {
 					dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
+					// Triggers of the schema's own tables go with the tables.
+					for _, name := range tables {
+						t, ok := o.ctx.Catalog.LookupTable(name, dropDBOid)
+						if !ok {
+							continue
+						}
+						if err := removeTriggers(o.ctx, t, func(*catalog.Trigger) bool { return true }); err != nil {
+							return err
+						}
+					}
 					for _, r := range rs.List() {
 						if r.DBOid == dropDBOid && r.Schema == schemaName {
 							if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
