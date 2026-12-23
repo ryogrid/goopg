@@ -163,7 +163,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P17-3 PostgreSQL's partition hash for all types, used by tables in the new form; new hash tables get it; hash in `--convert` (§3)
 - [x] P18-2 Proof of uniqueness: immediate, family, inheritance (§5.1)
 - [x] P18-1 Evaluation place: `TargetRef`, Projects below Sort and Limit, ProjectSet (§3)
-- [ ] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
+- [x] G-W1 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists.
+  Result: all testport tests, units, postmaster, initdb; TPC-H spotcheck (Q12=2, Q13=35) and TPC-DS SF0.25 (99 of 99 with the oracle's rows and checksums); TPC-H and TPC-DS results and plans as before the wave, instructions 629.3 → 629.8 G and 924.0 → 923.1 G. pgbench, instructions per transaction: simple protocol +4 to +11 % before `d7f1c26ac`, `-S` +5.6 % after it (permission checks, `LockPlan`); extended and prepared between −5 and +10 %, one run each on a loaded host.
+  Fails as before the wave: `TestPort_Scripts010Clusterdb` (needs a database named like the user), `TestPort_PgWaldump001BasicServerTier`, `TestPgWaldumpHeapRecordsCarryVMCleared`; `TestE2E_FailoverPGtoGoopg` passes only with TMPDIR on a disk; `TestE2E_GoopgStandbyRestoresFromArchive` fails now and then (P14-30).
 
 ## Wave 2 — foundations
 
@@ -175,7 +177,8 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-27 Concurrent `SELECT ... FOR UPDATE` + `UPDATE` of one row (5 clients or more, no restart): committed updates are lost, FOR UPDATE returns no row, the row is no longer found through its primary key and the same key can be inserted again. Also before wave 1. First of all. Found on the way: VACUUM cuts off tail pages without a second look; statements through a partitioned parent take no lock on the partition, so VACUUM or TRUNCATE run beside them (a row was lost)
 - [ ] P14-31 `pg_constraint.conkey` is empty for CHECK constraints; their expressions are saved as written, not as PostgreSQL deparses them
 - [ ] P14-32 DROP TABLE and CREATE INDEX outside a transaction block do not wait for open writers; DETACH and DROP of a partition do not lock the parent, so others see them before COMMIT
-- [ ] P14-33 A transaction begun by the server itself (VACUUM, ANALYZE, login check, apply worker) can take the proc array slot of an idle connection; the transaction that ends first then ends the other one: aborted work can count as committed, needed rows are pruned, COMMIT fails with `mvcc: unknown transaction`. Fixed in db01fe37e on pfdw2-dml, being tested
+- [x] P14-33 A transaction begun by the server itself (VACUUM, ANALYZE, login check, apply worker) can take the proc array slot of an idle connection; the transaction that ends first then ends the other one: aborted work can count as committed, needed rows are pruned, COMMIT fails with `mvcc: unknown transaction`.
+- [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [ ] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [ ] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
 - [ ] P14-28 Wrong data written, found by TestDMLRestartParity: INSTEAD OF triggers of views are ignored and the base table is written; GENERATED ALWAYS identity columns accept values (428C9), OVERRIDING is a syntax error; `UPDATE view SET c = DEFAULT` stores NULL, a domain's DEFAULT is ignored
@@ -263,6 +266,11 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P15-9 Functions by `oprcode`/`castfunc`; make_interval, OVERLAPS, jsonb_typeof, inet, array `=`, point; formatting.c input
 - [ ] P15-10 `USING` and sorting by a user's operator class; qualified class in CREATE INDEX
 - [ ] P15-11 Error context stack: a) PL/pgSQL, SPI, SQL functions, b) lock waits, c) COPY, d) partition DETAIL, DROP ROLE, type names
+- [ ] P15-21 Composite fields lose their typmod; float4 arithmetic keeps text digits; `ALTER COLUMN TYPE x[]` ignores the brackets
+- [ ] P15-22 A column-level `CONSTRAINT name` is lost for REFERENCES and PRIMARY KEY; CHECK, DEFAULT and CREATE AGGREGATE accept unknown functions; the position of a bad literal in a UNION branch points at the first branch
+- [ ] P15-23 `FOREACH` in PL/pgSQL; `array_replace`, `range_agg`, `to_jsonb`; `COPY ... WITH ;`
+- [ ] P15-24 Seen by the P15-20 work: `f * '1e200'` gives Infinity instead of an overflow error; `pg_typeof` prints a number inside PL/pgSQL; `'101'::bit` is not cut to one bit; `char(n)[]` elements compare with their padding; a user's function named like a built-in is not considered for every argument type; width_bucket with an array; `@`, `|/`, `||/`; nondeterministic collations
+- [ ] P17-20 `PARTITION OF` rejects or drops constraint forms (NO INHERIT, UNIQUE, PRIMARY KEY, FOREIGN KEY, REFERENCES); conditions are not moved into views of partitioned tables
 - [ ] P15-13 pg_stat_get_activity
 - [ ] P17-8 Restrictions, one-time filters and target lists in the members (§7)
 - [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/libm"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -31,6 +32,15 @@ func evalFloatMath(name string, x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	if null {
 		return NullDatum, nil
 	}
+	r, err := floatMath(name, in)
+	if err != nil {
+		return NullDatum, err
+	}
+	return floatTextDatum(PGFloatOut(r, 64)), nil
+}
+
+// floatMath is dsqrt, dexp, dlog1, dlog10 and dpow.
+func floatMath(name string, in []float64) (float64, error) {
 	log := func(f float64) error {
 		switch {
 		case f == 0:
@@ -44,34 +54,34 @@ func evalFloatMath(name string, x *optimizer.FuncCall, slot SlotView, ctx *Conte
 	switch name {
 	case "sqrt":
 		if in[0] < 0 {
-			return NullDatum, &ExecError{Code: "2201F", Message: "cannot take square root of a negative number"}
+			return 0, &ExecError{Code: "2201F", Message: "cannot take square root of a negative number"}
 		}
 		r = math.Sqrt(in[0])
 	case "exp":
-		r = math.Exp(in[0])
+		r = libm.Exp(in[0])
 	case "ln":
 		if err := log(in[0]); err != nil {
-			return NullDatum, err
+			return 0, err
 		}
-		r = math.Log(in[0])
-	case "log":
+		r = libm.Log(in[0])
+	case "log", "log10":
 		for _, f := range in {
 			if err := log(f); err != nil {
-				return NullDatum, err
+				return 0, err
 			}
 		}
 		if len(in) == 1 {
-			r = math.Log10(in[0])
+			r = libm.Log10(in[0])
 			break
 		}
 		if in[0] == 1 {
-			return NullDatum, &ExecError{Code: "22012", Message: "division by zero"}
+			return 0, &ExecError{Code: "22012", Message: "division by zero"}
 		}
-		r = math.Log(in[1]) / math.Log(in[0])
+		r = libm.Log(in[1]) / libm.Log(in[0])
 	default:
 		var err *ExecError
 		if r, err = dpow(in[0], in[1], 0); err != nil {
-			return NullDatum, err
+			return 0, err
 		}
 	}
 	finite := true
@@ -79,12 +89,12 @@ func evalFloatMath(name string, x *optimizer.FuncCall, slot SlotView, ctx *Conte
 		finite = finite && !math.IsInf(f, 0)
 	}
 	if math.IsInf(r, 0) && finite {
-		return NullDatum, errFloatOverflow
+		return 0, errFloatOverflow
 	}
-	if r == 0 && finite && (name == "exp" || name == "power" && in[0] != 0) {
-		return NullDatum, errFloatUnderflow
+	if r == 0 && finite && (name == "exp" || (name == "power" || name == "pow") && in[0] != 0) {
+		return 0, errFloatUnderflow
 	}
-	return floatTextDatum(PGFloatOut(r, 64)), nil
+	return r, nil
 }
 
 // isFloatNegation tells whether x is float8um or float4um.

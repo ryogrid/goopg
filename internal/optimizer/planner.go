@@ -11485,6 +11485,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		rangeBoundCall(fc, agg.cat)
+		if err := resolveMathCall(fc, x.Name, agg.cat); err != nil {
+			return nil, err
+		}
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -11727,6 +11730,9 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
 		rangeBoundCall(fc, win.input.cat)
+		if err := resolveMathCall(fc, x.Name, win.input.cat); err != nil {
+			return nil, err
+		}
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
@@ -18289,6 +18295,9 @@ func exprType(e Expr) catalog.Type {
 		// typed as its element (SubscriptingRef: refrestype is the element
 		// for a fetch and the container for a slice, reftypmod the
 		// container's typmod). M0149-0001h1a41.
+		if x.Math != nil {
+			return catalog.Type{Name: x.Math.Result}
+		}
 		if x.ReturnType != "" && x.Name != "array_subscript" && x.Name != "array_slice" {
 			return catalog.Type{Name: x.ReturnType}
 		}
@@ -20440,6 +20449,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
 		rangeBoundCall(fc, ctx.cat)
+		if err := resolveMathCall(fc, x.Name, ctx.cat); err != nil {
+			return nil, err
+		}
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}

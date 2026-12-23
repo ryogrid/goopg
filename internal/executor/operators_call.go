@@ -150,8 +150,9 @@ func (o *callOp) Next() (TupleSlot, error) {
 		child.PLpgSQLCommitChain = nil
 	}
 	child.Params = make([]Datum, len(r.ArgTypes))
-	bindRoutineScope(child, r, nil) // the caller's $n types are not this body's
+	bindRoutineScope(child, r, r.ArgTypes)
 	frame := newPLpgSQLFrame()
+	frame.paramTypes = r.ArgTypes
 
 	// o.args is POSITION-aligned (resolve() scatters, reorders and pads it to
 	// one datum per declared parameter), so a parameter reads its own slot.

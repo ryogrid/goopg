@@ -38,6 +38,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/misc"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
+	"github.com/goopg/goopg/internal/libm"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 	"github.com/goopg/goopg/internal/storage"
@@ -1292,7 +1293,7 @@ func dpow(a, b float64, pos int) (float64, *ExecError) {
 		}
 	}
 
-	return math.Pow(a, b), nil
+	return libm.Pow(a, b), nil
 }
 
 // evalBinary handles arithmetic, comparison, and boolean operators.
@@ -11764,6 +11765,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			args = append(args, v)
 		}
 		return evalCashBuiltin(name, args, x.Pos())
+	}
+	if x.Math != nil {
+		return evalMathCall(x, slot, ctx)
 	}
 	switch name {
 	case optimizer.FieldSelectFuncName:

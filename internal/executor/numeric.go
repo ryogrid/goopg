@@ -838,10 +838,20 @@ func numericDivInt64Fast(a, b Datum) (Datum, bool) {
 // so the result takes the dividend's sign — at that scale, PG's
 // max(xdscale, ydscale). M0146-0044.
 func numericMod(a, b Datum, pos int) (Datum, error) {
-	bm := numericMant(b)
-	if bm.Sign() == 0 {
+	sa, sb := numericSpecialOf(a), numericSpecialOf(b)
+	if sa == numNaN || sb == numNaN {
+		return NewStringDatum("NaN"), nil
+	}
+	if sb == numFinite && numericMant(b).Sign() == 0 {
 		return Datum{}, &ExecError{Code: "22012", Message: "division by zero"} // numeric_div/numeric_mod: no errposition
 	}
+	if sa != numFinite {
+		return NewStringDatum("NaN"), nil
+	}
+	if sb != numFinite {
+		return a, nil
+	}
+	bm := numericMant(b)
 	am, bmAligned, scale := alignNumericBig(numericMant(a), a.Scale, bm, b.Scale)
 	r := new(big.Int).Rem(am, bmAligned)
 	return newNumeric(r, int(scale)), nil
