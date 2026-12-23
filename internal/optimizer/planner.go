@@ -15692,31 +15692,25 @@ func tryRangeIndexScan(where parser.Expr, tbl *catalog.Table, ctx *resolveContex
 // `INSERT INTO t VALUES (1, DEFAULT)` / `UPDATE t SET data = DEFAULT`) would
 // otherwise collapse to NULL and trip the NOT NULL constraint. Mirroring
 // PostgreSQL, where SERIAL's column default literally IS nextval(...), we emit
-// that call so the value path produces the next sequence value. The standard
-// "<table>_<column>_seq" name is the fallback; if the sequence has since been
-// renamed (ALTER SEQUENCE ... RENAME TO, e.g. sequence.sql's serialtest1_f2_seq
-// -> serialtest1_f2_foo), catalog.FindSequenceOwnedByFunc (wired by the
-// executor at init, mirroring catalog.SequenceParamsFunc's "avoids an import
-// cycle" pattern) resolves the CURRENT sequence name via its ownedBy record so
-// nextval(...) keeps advancing the renamed sequence instead of erroring or
-// reading a stale/nonexistent one. M0134-0069 bucket 4.
-func defaultMarkerReplacement(tbl *catalog.Table, ordinal int) parser.Expr {
+// that call so the value path produces the next sequence value.
+func defaultMarkerReplacement(cat catalog.Catalog, tbl *catalog.Table, ordinal int) parser.Expr {
 	if ordinal >= 0 && ordinal < len(tbl.Columns) {
 		col := tbl.Columns[ordinal]
 		if def := col.DefaultExpr; def != nil {
 			return def
 		}
 		if catalog.IsSerialTypeName(col.Type.Name) || col.IdentityColumn {
-			seqName := strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_seq"
-			if catalog.FindSequenceOwnedByFunc != nil {
-				owner := tbl.Name + "." + col.Name
-				if resolved, ok := catalog.FindSequenceOwnedByFunc(owner, tbl.DBOid); ok {
-					seqName = resolved
-				}
+			im := inMemoryCat(cat)
+			if im == nil || catalog.ColumnSequenceFunc == nil {
+				return &parser.NullConst{}
+			}
+			seq := catalog.ColumnSequenceFunc(im, tbl, col.Name, tbl.DBOid)
+			if seq == nil {
+				return &parser.NullConst{}
 			}
 			return &parser.FuncCall{
 				Name: parser.ObjectName{Name: "nextval"},
-				Args: []parser.Expr{&parser.StringConst{Value: seqName}},
+				Args: []parser.Expr{&parser.IntegerConst{Value: int64(seq.OID)}},
 			}
 		}
 	}
@@ -15900,7 +15894,7 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 				}
 				continue
 			}
-			r[i] = defaultMarkerReplacement(tbl, tgt)
+			r[i] = defaultMarkerReplacement(cat, tbl, tgt)
 		}
 	}
 	return nil
@@ -15945,7 +15939,7 @@ func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) erro
 				if !ok {
 					return nil
 				}
-				row.Elems[j] = defaultMarkerReplacement(tbl, col.Ordinal)
+				row.Elems[j] = defaultMarkerReplacement(cat, tbl, col.Ordinal)
 			}
 			continue
 		}
@@ -15962,7 +15956,7 @@ func rewriteUpdateDefaultMarkers(s *parser.UpdateStmt, cat catalog.Catalog) erro
 			// uniform.
 			return nil
 		}
-		a.Expr = defaultMarkerReplacement(tbl, col.Ordinal)
+		a.Expr = defaultMarkerReplacement(cat, tbl, col.Ordinal)
 	}
 	return nil
 }

@@ -3940,7 +3940,7 @@ afterExistsCheck:
 					}
 				}
 				if !found {
-					c := pc
+					c := sharedSerialColumn(o.ctx, parent, pc)
 					// A NO INHERIT not-null constraint on the parent must NOT
 					// propagate to an INHERITS child (constraints.out's
 					// "NOT NULL NO INHERIT" block, right after the
@@ -5615,8 +5615,7 @@ afterExistsCheck:
 	// M0097-0009: creates the sequence so nextval() works for default generation.
 	for _, c := range cols {
 		if c.IdentityColumn || catalog.IsSerialTypeName(c.Type.Name) {
-			seq := strings.ToLower(s.Name.Name) + "_" + strings.ToLower(c.Name) + "_seq"
-			o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: seq}, tbl, c)
+			o.createColumnSequence(parser.ObjectName{Schema: s.Name.Schema, Name: o.newColumnSequenceName(tbl, c.Name)}, tbl, c)
 		}
 	}
 
@@ -6981,6 +6980,7 @@ func (o *ddlOp) execCreatePartitionChild(s *parser.CreateTableStmt) error {
 	cols := make([]catalog.Column, len(parent.Columns))
 	copy(cols, parent.Columns)
 	for i := range cols {
+		cols[i] = sharedSerialColumn(o.ctx, parent, cols[i])
 		cols[i].Inherited = true
 	}
 	// Validate sub-partition key (e.g. PARTITION BY RANGE (c)) against inherited cols.
@@ -8910,65 +8910,26 @@ func functionsDependingOnSequence(cat catalog.Catalog, seqName string, seqSchema
 	return result
 }
 
-// columnDefaultsDependingOnSequence returns "column of table" dependency
-// descriptions for every column whose DEFAULT depends on seqName (dropped
-// sequence's bare, lowercased name), covering both implicit
-// SERIAL/IDENTITY-owned sequences (resolved via
-// catalog.FindSequenceOwnedByFunc, which already tracks post-RENAME
-// identity — M0134-0069 bucket 4) and explicit nextval(...) DEFAULT
-// literals. Matches PG's dependency-recording rule (parse_utilcmd.c /
-// pg_depend): only a bare string literal or an explicit ::regclass cast
-// creates a dependency; ::text (or any other cast) does not.
-func columnDefaultsDependingOnSequence(im *catalog.InMemory, seqName parser.ObjectName, dbOid uint32) []struct{ Table, Column string } {
+// columnDefaultsDependingOnSequence returns the columns whose default takes
+// its values from the sequence.
+func columnDefaultsDependingOnSequence(ctx *Context, seq *catalog.Table) []struct{ Table, Column string } {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok || seq == nil {
+		return nil
+	}
 	var deps []struct{ Table, Column string }
-	seqBare := strings.ToLower(strings.TrimSpace(seqName.Name))
+	dbOid := ctxSeqDBOid(ctx)
+	name := sequenceName(seq)
 	for _, tbl := range im.AllTables(dbOid) {
 		for i := range tbl.Columns {
 			col := &tbl.Columns[i]
-			if col.Dropped {
-				continue
-			}
-			// 1. Implicit SERIAL/IDENTITY-owned sequence.
-			colTypeLow := strings.ToLower(col.Type.Name)
-			isSerial := colTypeLow == "serial" || colTypeLow == "serial4" || colTypeLow == "bigserial" || colTypeLow == "serial8" || colTypeLow == "smallserial" || colTypeLow == "serial2"
-			if col.IdentityColumn || isSerial {
-				if curName, ok := catalog.FindSequenceOwnedByFunc(tbl.Name+"."+col.Name, dbOid); ok {
-					if strings.EqualFold(curName, seqBare) {
-						deps = append(deps, struct{ Table, Column string }{Table: tbl.Name, Column: col.Name})
-					}
-				}
-				continue
-			}
-			// 2. Explicit nextval(...) DEFAULT literal.
-			if col.DefaultExpr == nil {
-				continue
-			}
-			fc, ok := col.DefaultExpr.(*parser.FuncCall)
-			if !ok || !strings.EqualFold(fc.Name.Name, "nextval") || len(fc.Args) < 1 {
-				continue
-			}
-			arg := fc.Args[0]
-			if cast, ok2 := arg.(*parser.CastExpr); ok2 {
-				// Only ::regclass creates a dependency; ::text (or any other
-				// cast) is exempt — do NOT unwrap in that case.
-				if !strings.EqualFold(cast.Type.Name, "regclass") {
-					continue
-				}
-				arg = cast.Operand
-			}
-			sc, ok3 := arg.(*parser.StringConst)
-			if !ok3 {
-				continue
-			}
-			litName := sc.Value
-			bareName := litName
-			if idx := strings.LastIndex(litName, "."); idx >= 0 {
-				bareName = litName[idx+1:]
-			}
-			if strings.EqualFold(strings.TrimSpace(bareName), seqBare) {
-				deps = append(deps, struct{ Table, Column string }{Table: tbl.Name, Column: col.Name})
+			if !col.Dropped && (col.IdentityColumn || catalog.IsSerialTypeName(col.Type.Name)) && columnSequence(im, tbl, col.Name, dbOid) == name {
+				deps = append(deps, struct{ Table, Column string }{tbl.Name, col.Name})
 			}
 		}
+	}
+	for _, d := range sequenceDefaults(ctx, seq) {
+		deps = append(deps, struct{ Table, Column string }{d.table.Name, d.column})
 	}
 	return deps
 }
@@ -9164,10 +9125,10 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	// ALTER SEQUENCE ... OWNED BY table.col, or SERIAL column defaults).
 	// B1.3b: kind-66 retired — the pg_sequence/pg_class heap deletes below
 	// ARE the journal for every implicit sequence the table owned.
-	for _, seqName := range dropSequencesOwnedByTable(func(name string) {
-		saveSequences(o.ctx, false, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), name)
-	}, tbl.Name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-		o.dropOwnedSequenceRelation(seqName)
+	for _, seq := range ownedSequences(o.ctx.Catalog, tbl.OID, "", ctxSeqDBOid(o.ctx)) {
+		saveSequences(o.ctx, false, ctxSeqDBOid(o.ctx), seq)
+		DropSequence(seq, ctxSeqDBOid(o.ctx))
+		o.dropOwnedSequenceRelation(seq)
 	}
 	// If this table was shadowing a permanent one, restore it. M0097-0003.
 	restoreTempShadow(o.ctx, strings.ToLower(name.Name))
@@ -10548,12 +10509,19 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		if err := o.requireSchema(s.SetSchema, 0); err != nil {
 			return err
 		}
-		oldSchema, oldBare := tbl.Schema, tbl.Name
+		var defaults []sequenceDefault
+		oldRegistered := sequenceName(tbl)
+		if tbl.IsSequence {
+			defaults = sequenceDefaults(o.ctx, tbl)
+		}
+		if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
+			return err
+		}
 		// Re-key the relation (and its indexes) under the new schema: a bare
 		// tbl.Schema assignment left the catalog map keyed by the old
 		// qualified name, so `newschema.t` did not resolve afterwards
 		// (AlterTableNamespaceInternal). M0149-0053b.
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok && !tbl.IsSequence {
+		if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
 			if err := im.SetTableSchema(tbl, s.SetSchema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				if errors.Is(err, catalog.ErrRelationExistsInSchema) {
 					return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists in schema \"%s\"", tbl.Name, s.SetSchema)}
@@ -10563,45 +10531,32 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		} else {
 			tbl.Schema = s.SetSchema
 		}
-		if tbl.IsSequence {
-			// Mirror the AlterTableRenameTable cascade below: the sequence
-			// registry key is schema-qualified, so a bare tbl.Schema update
-			// alone would leave nextval()/etc. resolving the OLD schema
-			// name. DU-002 slice 439 (ALTER SEQUENCE ... SET SCHEMA).
-			qualName := func(schema, name string) string {
-				if schema == "" {
-					return name
-				}
-				return schema + "." + name
+		if catalogHeapSyncAvailable(o.ctx) {
+			// The schema is in the rows of the indexes, constraints and the row
+			// type, too.
+			if err := rewriteTableCatalogRows(o.ctx, tbl); err != nil {
+				return err
 			}
-			oldFull := qualName(oldSchema, oldBare)
-			newFull := qualName(s.SetSchema, oldBare)
-			dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-			saveSequences(o.ctx, false, dbOid, oldFull, oldBare, newFull)
-			if RenameSequence(oldFull, newFull, dbOid) || RenameSequence(oldBare, newFull, dbOid) {
-				if o.ctx.WAL != nil {
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), dbOid) // B1.3: pg_sequence heap row
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldBare)), dbOid) // B1.3: pg_sequence heap row
-				}
-				WALLogSequenceState(o.ctx, newFull)
-				capturedNewFull := newFull
-				tbl.VirtualRows = func() [][]string {
-					lv, lc, called, ok2 := SequenceRowData(capturedNewFull, dbOid)
-					if !ok2 {
-						return nil
-					}
-					calledStr := "f"
-					if called {
-						calledStr = "t"
-					}
-					return [][]string{{
-						fmt.Sprintf("%d", lv),
-						fmt.Sprintf("%d", lc),
-						calledStr,
-					}}
+			for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, ctxSeqDBOid(o.ctx)) {
+				if err := resyncIndexClassHeapRow(o.ctx, idx); err != nil {
+					return err
 				}
 			}
 		}
+		if tbl.IsSequence {
+			return o.sequenceMoved(tbl, oldRegistered, defaults)
+		}
+		// AlterSeqNamespaces
+		for _, name := range ownedSequences(o.ctx.Catalog, tbl.OID, "", ctxSeqDBOid(o.ctx)) {
+			seq := sequenceRelation(o.ctx.Catalog, name, ctxSeqDBOid(o.ctx))
+			move := *s
+			move.Foreign = false // of a foreign table, too
+			move.Name = parser.ObjectName{Schema: seq.Schema, Name: seq.Name}
+			if err := o.execAlterTable(&move); err != nil {
+				return err
+			}
+		}
+
 		return nil
 	}
 	// Handle ENABLE/DISABLE TRIGGER — a semantic no-op in v0, but it takes a
@@ -10776,25 +10731,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 		if s.IfExists {
 			o.ctx.AddNotice(fmt.Sprintf("relation \"%s\" does not exist, skipping", s.Name.Name))
 			return nil
-		}
-		// Fallback: implicit sequences (from SERIAL columns) have no catalog entry.
-		// Handle RENAME TABLE on them via the sequence registry directly.
-		for _, act := range s.Actions {
-			if act.Kind == parser.AlterTableRenameTable {
-				oldName := s.Name.Name
-				newName := act.NewName
-				dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				saveSequences(o.ctx, false, dbOid, oldName, "public."+oldName, newName)
-				if RenameSequence(oldName, newName, dbOid) || RenameSequence("public."+oldName, newName, dbOid) {
-					// Restart persistence: retire the old name and log the
-					// renamed sequence's state under the new one.
-					if o.ctx.WAL != nil {
-						dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldName)), dbOid) // B1.3: pg_sequence heap row
-					}
-					WALLogSequenceState(o.ctx, newName)
-					return nil
-				}
-			}
 		}
 		// ALTER TABLE/INDEX pg_toast.<name> RENAME TO <new> — a synthetic TOAST
 		// relation or its unique btree index. These rows live only in the pg_class/
@@ -11894,115 +11830,19 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			}
 		case parser.AlterTableRenameTable:
 			newName := act.NewName
-			oldBare := tbl.Name // capture before RenameTable updates tbl.Name
+			var defaults []sequenceDefault
+			oldRegistered := sequenceName(tbl)
+			if tbl.IsSequence {
+				defaults = sequenceDefaults(o.ctx, tbl)
+			}
 			oldObjName := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
 			newObjName := parser.ObjectName{Schema: tbl.Schema, Name: newName}
 			if err := o.ctx.Catalog.RenameTable(oldObjName, newObjName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 				return &ExecError{Code: "42P07", Pos: act.Pos(), Message: err.Error()}
 			}
 			if tbl.IsSequence {
-				// Build qualified names; fall back to bare name when schema is empty.
-				qualName := func(schema, name string) string {
-					if schema == "" {
-						return name
-					}
-					return schema + "." + name
-				}
-				oldFull := qualName(tbl.Schema, oldBare)
-				newFull := qualName(tbl.Schema, newName)
-				seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				saveSequences(o.ctx, false, seqDBOid, oldFull, oldBare, newFull)
-				if !RenameSequence(oldFull, newFull, seqDBOid) {
-					RenameSequence(oldBare, newFull, seqDBOid)
-				}
-				// Restart persistence: retire the old name and log the renamed
-				// sequence's state under the new one (both name forms — the
-				// registry may hold either the bare or qualified key).
-				if o.ctx.WAL != nil {
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), seqDBOid) // B1.3: pg_sequence heap row
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldBare)), seqDBOid) // B1.3: pg_sequence heap row
-				}
-				WALLogSequenceState(o.ctx, newFull)
-				// Regenerate the VirtualRows closure to reference the new registry key.
-				capturedNewFull := newFull
-				tbl.VirtualRows = func() [][]string {
-					lv, lc, called, ok2 := SequenceRowData(capturedNewFull, seqDBOid)
-					if !ok2 {
-						return nil
-					}
-					calledStr := "f"
-					if called {
-						calledStr = "t"
-					}
-					return [][]string{{
-						fmt.Sprintf("%d", lv),
-						fmt.Sprintf("%d", lc),
-						calledStr,
-					}}
-				}
-				// M0134-0069 B4: propagate the rename to every OTHER table's
-				// column DEFAULT that names this sequence via nextval(...).
-				// goopg's Column.DefaultExpr stores the sequence reference by
-				// name literal (unlike PG, whose pg_attrdef.adbin is OID-based
-				// via the dependency system — ruleutils.c resolves the OID to
-				// the current name at print time, so PG needs no textual
-				// fixup here). Without this, INSERT against a column whose
-				// DEFAULT still names the old sequence 42P01s after the
-				// rename. Skips the sequence's own row (a sequence has no
-				// nextval-DEFAULT columns of its own) and SET SCHEMA (a
-				// separate, already-known out-of-scope gap).
-				if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-					for _, other := range im.AllTables(seqDBOid) {
-						if other.OID == tbl.OID {
-							continue
-						}
-						touched := false
-						for i := range other.Columns {
-							col := &other.Columns[i]
-							if col.Dropped || col.DefaultExpr == nil {
-								continue
-							}
-							fc, ok3 := col.DefaultExpr.(*parser.FuncCall)
-							if !ok3 || !strings.EqualFold(fc.Name.Name, "nextval") || len(fc.Args) == 0 {
-								continue
-							}
-							arg := fc.Args[0]
-							if cast, ok4 := arg.(*parser.CastExpr); ok4 {
-								arg = cast.Operand
-							}
-							sc, ok5 := arg.(*parser.StringConst)
-							if !ok5 {
-								continue
-							}
-							litName := sc.Value
-							litSchema := ""
-							bareName := litName
-							if idx := strings.LastIndex(litName, "."); idx >= 0 {
-								litSchema = litName[:idx]
-								bareName = litName[idx+1:]
-							}
-							// Match against the old sequence's bare name,
-							// case-insensitively, whether or not the literal
-							// carried a schema prefix (a bare literal with no
-							// schema still refers to this sequence when
-							// resolved against the target table's own
-							// schema).
-							if !strings.EqualFold(strings.TrimSpace(bareName), oldBare) {
-								continue
-							}
-							if litSchema == "" {
-								sc.Value = newName
-							} else {
-								sc.Value = litSchema + "." + newName
-							}
-							touched = true
-						}
-						if touched {
-							if syncErr := syncTableToCatalogHeap(o.ctx, other); syncErr != nil {
-								return fmt.Errorf("DDL catalog sync (sequence rename default fixup): %w", syncErr)
-							}
-						}
-					}
+				if err := o.sequenceMoved(tbl, oldRegistered, defaults); err != nil {
+					return err
 				}
 			}
 			// 02e item B: persist the new relname to the pg_class heap. Without
@@ -18034,46 +17874,19 @@ func btreeKeyTypeRejectionError(typName string, pos int) *ExecError {
 	return &ExecError{Code: "0A000", Pos: pos, Message: fmt.Sprintf("btree v0 only supports int4 / numeric keys, got %q", typName)}
 }
 
-// restartTruncatedSequences is TRUNCATE … RESTART IDENTITY's sequence half
-// (ExecuteTruncateGuts → ResetSequence over getOwnedSequences) for one
-// table: the serial / identity sequence of each column, a sequence its
-// DEFAULT nextval()s, and — PG's actual rule — every sequence OWNED BY one
-// of its columns (ALTER SEQUENCE … OWNED BY t.c, which the naming-convention
-// lookup missed). restore, when non-nil, records the old counter so a
-// ROLLBACK of the explicit transaction can undo the reset. Shared by the
-// TRUNCATE statement and the logical-replication apply of a Truncate
-// message with RESTART IDENTITY (apply_handle_truncate). M0149-0047.
+// restartTruncatedSequences resets the sequences that belong to columns of the
+// table (getOwnedSequences). restore, when non-nil, records the old counters
+// for ROLLBACK. TRUNCATE and the apply of a replicated Truncate share it.
 func restartTruncatedSequences(ctx *Context, tbl *catalog.Table, seqDBOid uint32, restore *BasicSession) {
-	seen := map[string]bool{}
-	reset := func(seqName string) {
-		if seqName == "" || seen[seqName] {
-			return
-		}
-		seen[seqName] = true
+	for _, name := range ownedSequences(ctx.Catalog, tbl.OID, "", seqDBOid) {
 		if restore != nil {
-			if oldCurr, oldCalled, ok := GetSequenceCurrentValue(seqName, seqDBOid); ok {
-				restore.RecordSeqRestore(SeqRestoreEntry{Name: seqName, OldCurr: oldCurr, OldCalled: oldCalled, DBOid: seqDBOid})
+			if curr, called, ok := GetSequenceCurrentValue(name, seqDBOid); ok {
+				restore.RecordSeqRestore(SeqRestoreEntry{Name: name, OldCurr: curr, OldCalled: called, DBOid: seqDBOid})
 			}
 		}
-		if ResetSequence(seqName, seqDBOid) {
-			// Restart persistence: the reset counter must survive a
-			// restart too. See RecordKindSequenceState.
-			WALLogSequenceState(ctx, seqName)
+		if ResetSequence(name, seqDBOid) {
+			WALLogSequenceState(ctx, name)
 		}
-	}
-	for _, col := range tbl.Columns {
-		if col.Dropped {
-			continue
-		}
-		colTypeLow := strings.ToLower(col.Type.Name)
-		isSerial := colTypeLow == "serial" || colTypeLow == "serial4" || colTypeLow == "bigserial" || colTypeLow == "serial8" || colTypeLow == "smallserial" || colTypeLow == "serial2"
-		if isSerial || col.IdentityColumn {
-			reset(strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_seq")
-		} else {
-			// Column uses an explicit nextval(seqname) default — reset the referenced sequence.
-			reset(extractNextvalSeqNameFromExpr(col.DefaultExpr))
-		}
-		reset(FindSequenceOwnedBy(strings.ToLower(tbl.Name)+"."+strings.ToLower(col.Name), seqDBOid))
 	}
 }
 
@@ -18530,34 +18343,6 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 		return err
 	}
 	return o.dropTableByRef(name, tbl, false)
-}
-
-// extractNextvalSeqNameFromExpr extracts the sequence name from a nextval() AST expression.
-// Returns "" if the expression is not a nextval() call.
-func extractNextvalSeqNameFromExpr(expr parser.Expr) string {
-	if expr == nil {
-		return ""
-	}
-	fc, ok := expr.(*parser.FuncCall)
-	if !ok || !strings.EqualFold(fc.Name.Name, "nextval") || len(fc.Args) == 0 {
-		return ""
-	}
-	// Handle nextval('seqname') and nextval('seqname'::regclass)
-	arg := fc.Args[0]
-	// Unwrap cast if present: nextval('seqname'::regclass)
-	if cast, ok2 := arg.(*parser.CastExpr); ok2 {
-		arg = cast.Operand
-	}
-	sc, ok := arg.(*parser.StringConst)
-	if !ok {
-		return ""
-	}
-	name := sc.Value
-	// Strip schema prefix.
-	if idx := strings.LastIndex(name, "."); idx >= 0 {
-		name = name[idx+1:]
-	}
-	return strings.ToLower(strings.TrimSpace(name))
 }
 
 // truncateTableAndPartitions truncates a single table's heap + indexes and
@@ -22395,8 +22180,10 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 			Message: fmt.Sprintf("START value (%d) cannot be less than MINVALUE (%d)", start, minV)}
 	}
 	// Validate OWNED BY before registering. M0097-0068.
+	var owner seqOwner
 	if s.OwnedBy != "" {
-		if err := o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
+		var err error
+		if owner, err = o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
 			return err
 		}
 	}
@@ -22414,9 +22201,7 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 		dt = "bigint"
 	}
 	SetSequenceDataType(name, dt, seqDBOid)
-	if s.OwnedBy != "" {
-		SetSequenceOwnedBy(name, bareOwnedByTableColumn(s.OwnedBy), seqDBOid)
-	}
+	SetSequenceOwner(name, owner.table, owner.column, seqDBOid)
 	// Create a virtual catalog table for SELECT * FROM seq_name. This also
 	// surfaces the sequence in pg_class (relkind='S') / pg_depend / pg_sequence
 	// so pg_dump can discover and dump it. M0097-0024.
@@ -22504,9 +22289,8 @@ func CreateSequenceCatalogRelation(cat catalog.Catalog, seqObjName parser.Object
 	}
 	seqTbl.Virtual = true
 	seqTbl.IsSequence = true
-	seqName := name // capture for closure
 	seqTbl.VirtualRows = func() [][]string {
-		lv, lc, called, ok2 := SequenceRowData(seqName, dbOid)
+		lv, lc, called, ok2 := SequenceRowData(sequenceName(seqTbl), dbOid)
 		if !ok2 {
 			return nil
 		}
@@ -22522,43 +22306,23 @@ func CreateSequenceCatalogRelation(cat catalog.Catalog, seqObjName parser.Object
 	}
 }
 
-// bareOwnedByTableColumn strips any schema qualifier from a parsed OWNED BY
-// target ("table.column" or "schema.table.column"), returning the bare
-// "table.column" form. FindSequenceOwnedBy's callers (autoGenerateSerialValues's
-// rename fallback, pg_get_serial_sequence()) always look up with a bare,
-// unqualified table name, so an explicit schema-qualified OWNED BY must be
-// normalized before being persisted via SetSequenceOwnedBy or those lookups
-// silently miss. Mirrors validateSeqOwnedBy's own last-dot/first-dot split.
-func bareOwnedByTableColumn(ownedBy string) string {
-	lastDot := strings.LastIndex(ownedBy, ".")
-	if lastDot < 0 {
-		return ownedBy
-	}
-	tblPart := ownedBy[:lastDot]
-	colPart := ownedBy[lastDot+1:]
-	if schemaDot := strings.Index(tblPart, "."); schemaDot >= 0 {
-		tblPart = tblPart[schemaDot+1:]
-	}
-	return tblPart + "." + colPart
-}
-
 // validateSeqOwnedBy checks OWNED BY table.column before the sequence is
 // registered/updated. Returns an error matching PostgreSQL's messages. M0097-0068.
-func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) error {
+func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) (seqOwner, error) {
 	// The column is the LAST dotted component; everything before it is the
 	// (optionally schema-qualified) table. A first-dot split misreads
 	// "schema.table.column" as table="schema", col="table.column" and wrongly
 	// rejects a valid 3-part OWNED BY. Mirrors InMemory.dependVirtualRows.
 	lastDot := strings.LastIndex(ownedBy, ".")
 	if lastDot < 0 {
-		return &ExecError{Code: "42601", Pos: pos, Message: "invalid OWNED BY option",
+		return seqOwner{}, &ExecError{Code: "42601", Pos: pos, Message: "invalid OWNED BY option",
 			Hint: "Specify OWNED BY table.column or OWNED BY NONE."}
 	}
 	tblPart := ownedBy[:lastDot]
 	colPart := ownedBy[lastDot+1:]
 
 	// Look up the table in the catalog.
-	tbl, ok := o.ctx.Catalog.LookupTable(parser.ObjectName{Name: tblPart}, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	tbl, ok := o.lookupTableWithSearch(parser.ObjectName{Name: tblPart})
 	if !ok {
 		// May be schema-qualified: try schema.table
 		schemaDot := strings.Index(tblPart, ".")
@@ -22585,11 +22349,11 @@ func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) error {
 			}
 		}
 		if idxOk {
-			return &ExecError{Code: "42809", Pos: pos,
+			return seqOwner{}, &ExecError{Code: "42809", Pos: pos,
 				Message: fmt.Sprintf("sequence cannot be owned by relation %q", tblPart),
 				Detail:  "This operation is not supported for indexes."}
 		}
-		return &ExecError{Code: "42P01", Pos: pos,
+		return seqOwner{}, &ExecError{Code: "42P01", Pos: pos,
 			Message: fmt.Sprintf("sequence cannot be owned by relation %q", tblPart)}
 	}
 	// Check same schema first (mirrors PostgreSQL error priority). M0097-0068.
@@ -22603,30 +22367,28 @@ func (o *ddlOp) validateSeqOwnedBy(pos int, seqName, ownedBy string) error {
 		tblSchema = "public"
 	}
 	if seqSchema != tblSchema {
-		return &ExecError{Code: "0A000", Pos: pos,
+		return seqOwner{}, &ExecError{Code: "0A000", Pos: pos,
 			Message: "sequence must be in same schema as table it is linked to"}
 	}
 	if tbl.Virtual {
-		return &ExecError{Code: "42809", Pos: pos,
+		return seqOwner{}, &ExecError{Code: "42809", Pos: pos,
 			Message: fmt.Sprintf("sequence cannot be owned by relation %q", tblPart)}
 	}
 	// Check column exists.
-	found := false
 	for _, col := range tbl.Columns {
-		if strings.EqualFold(col.Name, colPart) {
-			found = true
-			break
+		if !col.Dropped && strings.EqualFold(col.Name, colPart) {
+			return seqOwner{tbl.OID, col.Name}, nil
 		}
 	}
-	if !found {
-		return &ExecError{Code: "42703", Pos: pos,
-			Message: fmt.Sprintf("column %q of relation %q does not exist", colPart, tblPart)}
-	}
-	return nil
+	return seqOwner{}, &ExecError{Code: "42703", Pos: pos,
+		Message: fmt.Sprintf("column %q of relation %q does not exist", colPart, tblPart)}
 }
 
 // execAlterSequence handles ALTER SEQUENCE statements. M0097-0068.
 func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
+	if tbl, ok := o.lookupTableWithSearch(s.Name); ok && tbl.IsSequence {
+		s.Name = parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+	}
 	name := s.Name.String()
 	seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	seq := LookupSequence(name, seqDBOid)
@@ -22673,8 +22435,14 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 		// (pg_class.relpersistence 'p'/'u') the same way ATExecSetRelPersistence
 		// does for tables. M0134-0069.
 		if s.SetLogged != "" {
+			unlogged := tbl.Unlogged
+			recordCatalogUndo(o.ctx, func() { tbl.Unlogged = unlogged })
 			tbl.Unlogged = s.SetLogged == "unlogged"
-			syncTableToCatalogHeap(o.ctx, tbl)
+			if catalogHeapSyncAvailable(o.ctx) {
+				if err := rewriteTableCatalogRows(o.ctx, tbl); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -22762,6 +22530,18 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 	// (init_params' need_seq_rewrite).
 	rewrites := s.Increment != nil || minV != nil || maxV != nil || s.StartWith != nil || s.RestartWith != nil ||
 		s.Cache != nil || s.Restart || s.Cycle || s.NoCycle || s.DataType != ""
+	var owner seqOwner
+	if s.OwnedBy != "" {
+		var err error
+		if owner, err = o.validateSeqOwnedBy(s.Pos(), name, s.OwnedBy); err != nil {
+			return err
+		}
+	}
+	if s.OwnedBy != "" || s.ClearOwnedBy {
+		if err := o.releaseColumnSequence(seq, owner); err != nil {
+			return err
+		}
+	}
 	saveSequences(o.ctx, rewrites, seqDBOid, name)
 	if err := UpdateSequenceParams(name, s.Increment, minV, maxV, s.StartWith, s.RestartWith,
 		s.Cache, s.Restart, s.Cycle, s.NoCycle, seqDBOid); err != nil {
@@ -22770,10 +22550,8 @@ func (o *ddlOp) execAlterSequence(s *parser.AlterSequenceStmt) error {
 	if s.DataType != "" {
 		SetSequenceDataType(name, s.DataType, seqDBOid)
 	}
-	if s.OwnedBy != "" {
-		SetSequenceOwnedBy(name, bareOwnedByTableColumn(s.OwnedBy), seqDBOid)
-	} else if s.ClearOwnedBy {
-		SetSequenceOwnedBy(name, "", seqDBOid)
+	if s.OwnedBy != "" || s.ClearOwnedBy {
+		SetSequenceOwner(name, owner.table, owner.column, seqDBOid)
 	}
 	// Restart persistence: WAL-log the post-ALTER definition + counter so the
 	// altered state survives restart. See RecordKindSequenceState.
@@ -23668,7 +23446,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			if o.dropSchemaQualifiedNotice(name) {
 				continue
 			}
-			name = registeredSequenceName(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if tbl, ok := o.lookupTableWithSearch(name); ok && tbl.IsSequence {
+				name = parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
+			}
 			// Wrong-relkind guard: a name that resolves to an existing
 			// catalog relation which isn't a sequence gets 42809, not the
 			// registry-miss 42704 below. Different message template than
@@ -23709,7 +23489,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			// depends on this sequence. M0134-0069 bucket 3.
 			if s.Behavior != parser.DropCascade {
 				if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
-					colDeps := columnDefaultsDependingOnSequence(im, name, seqDBOid)
+					colDeps := columnDefaultsDependingOnSequence(o.ctx, sequenceRelation(im, name.String(), seqDBOid))
 					if len(colDeps) > 0 {
 						details := make([]string, len(colDeps))
 						for i, dep := range colDeps {
@@ -23726,7 +23506,7 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 				}
 			}
 			saveSequences(o.ctx, false, seqDBOid, name.String())
-			if !DropSequence(name.String(), seqDBOid) {
+			if !DropSequence(name.String(), seqDBOid) && sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid) == nil {
 				if s.IfExists {
 					o.ctx.AddNotice(fmt.Sprintf("sequence %q does not exist, skipping", name.String()))
 					continue
@@ -26884,6 +26664,15 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 		if im.SchemaExists(s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
 			return &ExecError{Code: "42P06", Pos: s.Pos(), Message: fmt.Sprintf("schema %q already exists", s.NewName)}
 		}
+		defaults := map[uint32][]sequenceDefault{}
+		for _, info := range AllSequenceInfos(ctxSeqDBOid(o.ctx)) {
+			if info.Schema != s.Name {
+				continue
+			}
+			if seq := sequenceRelation(im, info.Schema+"."+info.Name, ctxSeqDBOid(o.ctx)); seq != nil {
+				defaults[seq.OID] = sequenceDefaults(o.ctx, seq)
+			}
+		}
 		moved, err := im.RenameSchema(s.Name, s.NewName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if err != nil {
 			return &ExecError{Code: "3F000", Pos: s.Pos(), Message: err.Error()}
@@ -26916,32 +26705,8 @@ func (o *ddlOp) execAlterSchema(s *parser.AlterSchemaStmt) error {
 			if !tbl.IsSequence {
 				continue
 			}
-			oldFull := s.Name + "." + tbl.Name
-			newFull := s.NewName + "." + tbl.Name
-			seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-			saveSequences(o.ctx, false, seqDBOid, oldFull, tbl.Name, newFull)
-			if RenameSequence(oldFull, newFull, seqDBOid) || RenameSequence(tbl.Name, newFull, seqDBOid) {
-				if o.ctx.WAL != nil {
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(oldFull)), seqDBOid)  // B1.3: pg_sequence heap row
-					dropSequenceCatalogHeapRow(o.ctx, strings.ToLower(strings.TrimSpace(tbl.Name)), seqDBOid) // B1.3: pg_sequence heap row
-				}
-				WALLogSequenceState(o.ctx, newFull)
-				capturedNewFull := newFull
-				tbl.VirtualRows = func() [][]string {
-					lv, lc, called, ok2 := SequenceRowData(capturedNewFull, seqDBOid)
-					if !ok2 {
-						return nil
-					}
-					calledStr := "f"
-					if called {
-						calledStr = "t"
-					}
-					return [][]string{{
-						fmt.Sprintf("%d", lv),
-						fmt.Sprintf("%d", lc),
-						calledStr,
-					}}
-				}
+			if err := o.sequenceMoved(tbl, s.Name+"."+tbl.Name, defaults[tbl.OID]); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -29483,11 +29248,7 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
 	if tbl.IsSequence || tbl.View != nil {
 		return nil
 	}
-	for _, col := range tbl.Columns {
-		name := FindSequenceOwnedBy(strings.ToLower(tbl.Name)+"."+strings.ToLower(col.Name), dbOid)
-		if name == "" {
-			continue
-		}
+	for _, name := range ownedSequences(o.ctx.Catalog, tbl.OID, "", dbOid) {
 		if seq := resolveSeqCatalogTable(o.ctx, name, dbOid); seq != nil {
 			if err := o.changeTableOwner(seq, owner); err != nil {
 				return err

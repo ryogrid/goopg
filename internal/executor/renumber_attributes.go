@@ -181,7 +181,7 @@ func (o *ddlOp) renumberOwnedSequences(tbl *catalog.Table, drop int) error {
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	written := false
 	for i := drop; i < len(tbl.Columns); i++ {
-		for _, name := range sequencesOwnedByColumn(tbl, tbl.Columns[i].Name, dbOid) {
+		for _, name := range ownedSequences(o.ctx.Catalog, tbl.OID, tbl.Columns[i].Name, dbOid) {
 			seq := resolveSeqCatalogTable(o.ctx, name, dbOid)
 			if seq == nil {
 				continue

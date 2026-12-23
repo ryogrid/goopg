@@ -4293,6 +4293,9 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 		sort.Slice(attrRows, func(i, j int) bool {
 			return attrRows[i].AttNum < attrRows[j].AttNum
 		})
+		// ALTER SEQUENCE ... RENAME of an earlier version wrote the rows of the
+		// tables using the sequence a second time.
+		attrRows = slices.CompactFunc(attrRows, func(a, b catalog.PGAttributeRow) bool { return a.AttNum == b.AttNum })
 
 		cols := make([]catalog.Column, len(attrRows))
 		for i, ar := range attrRows {
@@ -4302,6 +4305,7 @@ func loadUserTablesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMemory
 				Type:    colType,
 				NotNull: ar.AttNotNull,
 				Ordinal: i,
+				LoadedHasDef:   ar.AttHasDef,
 				// B1.3b: attidentity round-trips through the heap (the
 				// retired kind-65 IdentityKind marker's replacement).
 				IdentityColumn: ar.AttIdentity != 0,

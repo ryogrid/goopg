@@ -2884,7 +2884,9 @@ func (o *insertOp) Next() (TupleSlot, error) {
 		// (column in INSERT target list but value is NULL) must NOT trigger
 		// auto-generation — it falls through to the NOT NULL check below.
 		// Shared with the upsert (INSERT ... ON CONFLICT) sibling path (root-0020).
-		autoGenerateSerialValues(o.ctx, o.plan.Table.Name, cols, row, insertMissing)
+		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, cols, row, insertMissing); err != nil {
+			return nil, err
+		}
 
 		// Type coercion: coerce explicitly-provided literal values to the
 		// column's declared type before FK/CHECK/domain/NOT-NULL constraint

@@ -94,7 +94,7 @@ func (o *ddlOp) dropColumnDependents(tbl *catalog.Table, column string) error {
 		return is(nn.ColName)
 	})
 
-	for _, seq := range sequencesOwnedByColumn(tbl, column, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+	for _, seq := range ownedSequences(ctx.Catalog, tbl.OID, column, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 		saveSequences(ctx, false, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), seq)
 		DropSequence(seq, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		o.dropOwnedSequenceRelation(seq)

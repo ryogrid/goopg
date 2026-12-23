@@ -119,6 +119,7 @@ func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) erro
 	tbl.Columns = append([]catalog.Column(nil), tbl.Columns...)
 	tbl.Columns[at].Name = newName
 	renamePartitionKeyColumn(tbl, old, newName)
+	renameSequenceOwnerColumn(o.ctx, tbl, old, newName)
 	renameInConstraints(o.ctx, tbl, old, newName)
 	exprIndexes := renameInIndexes(o.ctx, tbl, old, newName)
 	statistics := renameInStatistics(o.ctx, tbl, old, newName)

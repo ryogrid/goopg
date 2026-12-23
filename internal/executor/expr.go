@@ -13933,25 +13933,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if err1 != nil || err2 != nil || tbl.IsNull() || col.IsNull() {
 				return NullDatum, cmp.Or(err1, err2)
 			}
-			tblArg := strings.ToLower(strings.TrimSpace(tbl.StringValue()))
-			colName := strings.ToLower(strings.TrimSpace(col.StringValue()))
-			// Ownership is recorded under the bare table name (see
-			// SetSequenceOwnedBy call sites in operators_ddl.go/
-			// operators_sequence.go), so strip any schema qualifier the
-			// caller passed before matching.
-			bareTbl := tblArg
-			if i := strings.LastIndex(tblArg, "."); i >= 0 {
-				bareTbl = tblArg[i+1:]
-			}
-			seqName := FindSequenceOwnedBy(bareTbl+"."+colName, ctxSeqDBOid(ctx))
-			if seqName == "" {
-				return NullDatum, nil
-			}
-			schema := "public"
-			if s := LookupSequence(seqName, ctxSeqDBOid(ctx)); s != nil && s.schema != "" {
-				schema = s.schema
-			}
-			return NewStringDatum(pgQuoteIdent(schema) + "." + pgQuoteIdent(seqName)), nil
+			return serialSequence(ctx, tbl.StringValue(), col.StringValue())
 		}
 		return NullDatum, nil
 	case "pg_get_indexdef":

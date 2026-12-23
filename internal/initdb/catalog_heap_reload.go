@@ -2404,17 +2404,13 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 			if ownTbl, _, ok2 := tableOfHeapRow(cat, dep.refobjid, heapDBOid); ok2 && ownTbl != nil &&
 				int(dep.refsubid) >= 1 && int(dep.refsubid) <= len(ownTbl.Columns) {
 				col := &ownTbl.Columns[dep.refsubid-1]
-				ownName := ownTbl.Name
-				if ownTbl.Schema != "" && ownTbl.Schema != "public" {
-					ownName = ownTbl.Schema + "." + ownTbl.Name
-				}
-				p.OwnedBy = ownName + "." + col.Name
+				p.OwnerTable, p.OwnerColumn = ownTbl.OID, col.Name
 				if col.IdentityColumn {
 					p.IdentityKind = 1
 					if col.IdentityAlways {
 						p.IdentityKind = 2
 					}
-				} else {
+				} else if col.LoadedHasDef {
 					// Serial spelling derives from the base int type; the
 					// auto-increment INSERT path keys on Type.Name.
 					switch strings.ToLower(col.Type.Name) {
@@ -2447,6 +2443,13 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 		}
 		executor.SeedSequenceHeapTID(name, dbOid, seqrelid,
 			catalog.SchemaHeapTID{Block: uint32(sr.tid.Block), Offset: sr.tid.Offset}, p)
+	}
+	if !onlyNew {
+		nsDBOid := catalog.NamespaceDBOid(heapDBOid)
+		if names := executor.AdoptColumnSequences(cat, nsDBOid); len(names) > 0 {
+			slog.Warn("an earlier version of the server did not store the definition of sequences outside the schema public; each goes on after the largest value of its column, with the default options",
+				"sequences", strings.Join(names, ", "))
+		}
 	}
 	return nil
 }

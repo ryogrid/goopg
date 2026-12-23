@@ -361,12 +361,12 @@ type SeqParams struct {
 	Min       int64
 	Cache     int64
 	Cycle     bool
-	// OwnedBy is the lowercased "table.column" (optionally "schema.table.column")
-	// recorded by ALTER/CREATE SEQUENCE ... OWNED BY, or "" for a standalone
-	// sequence. The catalog uses it to synthesize the pg_depend AUTO ('a') row
-	// that pg_dump's getTables LEFT JOIN reads to emit `ALTER SEQUENCE ... OWNED
-	// BY`. M0110-0001 (DU-002 slice 118).
-	OwnedBy string
+	// OwnerTable and OwnerColumn are the column the sequence belongs to; the
+	// table is 0 for a standalone sequence. Implicit says that the column is
+	// serial or an identity column and takes its values from the sequence.
+	OwnerTable  uint32
+	OwnerColumn string
+	Implicit    bool
 }
 
 // SequenceParamsFunc is set by the executor at init. Given a sequence's
@@ -380,16 +380,9 @@ type SeqParams struct {
 // meant DefaultDBOid. M0110-0001 (DU-002 slice 115).
 var SequenceParamsFunc func(qualifiedName string, dbOid uint32) (SeqParams, bool)
 
-// FindSequenceOwnedByFunc is set by the executor at init, sibling to
-// SequenceParamsFunc above (same "avoids an import cycle" rationale: the
-// planner needs to resolve a SERIAL/IDENTITY column's *current* sequence
-// name — which may differ from the naming-convention name after an ALTER
-// SEQUENCE ... RENAME — without importing internal/executor). owner is
-// "table.column" (matches the format internal/executor/operators_sequence.go's
-// SetSequenceOwnedBy already uses). Returns the current sequence name and
-// whether one was found; nil until the executor registers it. M0134-0069
-// bucket 4.
-var FindSequenceOwnedByFunc func(owner string, dbOid uint32) (string, bool)
+// ColumnSequenceFunc is set by the executor at init. It returns the sequence a
+// serial or identity column takes its values from, or nil.
+var ColumnSequenceFunc func(c *InMemory, tbl *Table, column string, dbOid uint32) *Table
 
 // Type is the textual type tag plus an optional typmod argument list.
 // v0 keeps types as strings so the planner doesn't need a real type
@@ -443,6 +436,9 @@ type Column struct {
 	// executor import cycle. nil means trailing missing columns decode as
 	// NULL (the prior default). M0097-0077.
 	MissingValue any
+	// LoadedHasDef is atthasdef as the catalog had it at startup. A serial column
+	// is an integer column with a default and a sequence.
+	LoadedHasDef bool
 	// IdentityColumn is true for GENERATED [ALWAYS|BY DEFAULT] AS IDENTITY columns.
 	// When true, INSERT without an explicit value calls nextval(tablename_colname_seq).
 	IdentityColumn bool
@@ -17288,64 +17284,29 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	// Index user tables by lower(schema)+"."+lower(name) for owner resolution.
-	// Only non-virtual relations can own a sequence (validateSeqOwnedBy rejects
-	// virtual relations), so the index excludes them.
-	type tblRef struct {
-		oid     uint32
-		columns []Column
-	}
-	byName := make(map[string]tblRef, len(c.ns(dbOid).tables))
+	byOID := make(map[uint32]*Table, len(c.ns(dbOid).tables))
 	seqKeys := make([]string, 0)
 	for k, t := range c.ns(dbOid).tables {
 		if t.IsSequence {
 			seqKeys = append(seqKeys, k)
-			continue
+		} else {
+			byOID[t.OID] = t
 		}
-		if t.Virtual && t.View == nil && !t.IsMatView {
-			continue
-		}
-		sch := t.Schema
-		if sch == "" {
-			sch = "public"
-		}
-		byName[sch+"."+strings.ToLower(t.Name)] = tblRef{oid: t.OID, columns: t.Columns}
 	}
 	sort.Strings(seqKeys)
 
 	rows := make([][]string, 0, len(seqKeys))
 	for _, k := range seqKeys {
 		t := c.ns(dbOid).tables[k]
-		seqSchema := t.Schema
-		if seqSchema == "" {
-			seqSchema = "public"
-		}
-		p, ok := SequenceParamsFunc(seqSchema+"."+t.Name, dbOid)
-		if !ok || p.OwnedBy == "" {
+		p, ok := SequenceParamsFunc(sequenceParamsName(t), dbOid)
+		if !ok || byOID[p.OwnerTable] == nil {
 			continue
 		}
-		// Split "table.column" or "schema.table.column" (already lowercased).
-		ownedBy := strings.ToLower(p.OwnedBy)
-		lastDot := strings.LastIndex(ownedBy, ".")
-		if lastDot < 0 {
-			continue
-		}
-		colPart := ownedBy[lastDot+1:]
-		rest := ownedBy[:lastDot]
-		tblSchema := seqSchema // OWNED BY table must share the sequence's schema
-		tblName := rest
-		if firstDot := strings.Index(rest, "."); firstDot >= 0 {
-			tblSchema = rest[:firstDot]
-			tblName = rest[firstDot+1:]
-		}
-		ref, ok := byName[tblSchema+"."+tblName]
-		if !ok {
-			continue
-		}
+		ref := byOID[p.OwnerTable]
 		attnum := 0
 		isIdentity := false
-		for _, col := range ref.columns {
-			if strings.EqualFold(col.Name, colPart) {
+		for _, col := range ref.Columns {
+			if !col.Dropped && strings.EqualFold(col.Name, p.OwnerColumn) {
 				attnum = col.Ordinal + 1
 				isIdentity = col.IdentityColumn
 				break
@@ -17368,7 +17329,7 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 			strconv.Itoa(int(t.OID)),   // 1: objid      = sequence OID
 			"0",                        // 2: objsubid
 			"1259",                     // 3: refclassid = pg_class
-			strconv.Itoa(int(ref.oid)), // 4: refobjid   = owning table OID
+			strconv.Itoa(int(ref.OID)), // 4: refobjid   = owning table OID
 			strconv.Itoa(attnum),       // 5: refobjsubid = owning col attnum
 			deptype,                    // 6: deptype    = AUTO ('a') / INTERNAL ('i')
 		})
@@ -25998,18 +25959,31 @@ type attrDefRow struct {
 	seqOID   uint32
 }
 
+// sequenceParamsName is the name SequenceParamsFunc knows a sequence by.
+func sequenceParamsName(seq *Table) string {
+	if seq.Schema == "" {
+		return "public." + seq.Name
+	}
+	return seq.Schema + "." + seq.Name
+}
+
 // attrDefRowsLocked builds the deterministic pg_attrdef row set shared by the
 // pg_attrdef virtual table and dependVirtualRows. The caller MUST hold c.mu (R).
 // Tables are walked in sorted-key order so the synthetic oids are stable across
 // calls — pg_dump matches the pg_attrdef.oid it scanned against the pg_depend
 // objid, so the two producers cannot disagree. DU-002 slice 121.
 func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
-	// Index sequence relations by their bare (lowercased) name so a SERIAL
-	// column's default can resolve the owned sequence's pg_class OID.
-	seqOIDByName := make(map[string]uint32)
+	owned := map[string]*Table{} // by "<table OID>.<column>"
 	for _, t := range c.ns(dbOid).tables {
-		if t.IsSequence {
-			seqOIDByName[strings.ToLower(t.Name)] = t.OID
+		if !t.IsSequence || SequenceParamsFunc == nil {
+			continue
+		}
+		p, ok := SequenceParamsFunc(sequenceParamsName(t), dbOid)
+		if !ok || p.OwnerTable == 0 {
+			continue
+		}
+		if k := fmt.Sprintf("%d.%s", p.OwnerTable, strings.ToLower(p.OwnerColumn)); p.Implicit || owned[k] == nil {
+			owned[k] = t
 		}
 	}
 	keys := make([]string, 0, len(c.ns(dbOid).tables))
@@ -26029,17 +26003,14 @@ func (c *InMemory) attrDefRowsLockedForDBOid(dbOid uint32) []attrDefRow {
 			var seqOID uint32
 			switch {
 			case IsSerialTypeName(col.Type.Name):
-				// SERIAL default = nextval('<schema>.<table>_<col>_seq'::regclass).
-				// pg_dump runs with search_path='' so the regclass is fully
-				// schema-qualified; goopg's pg_get_expr is a pass-through, so adbin
-				// must already carry that qualified form.
-				sch := tbl.Schema
-				if sch == "" {
-					sch = "public"
+				// pg_dump runs with an empty search_path, and pg_get_expr passes
+				// adbin through, so the name is qualified here.
+				seq := owned[fmt.Sprintf("%d.%s", tbl.OID, strings.ToLower(col.Name))]
+				if seq == nil {
+					continue
 				}
-				seqName := strings.ToLower(tbl.Name) + "_" + strings.ToLower(col.Name) + "_seq"
-				adbin = fmt.Sprintf("nextval('%s.%s'::regclass)", sch, seqName)
-				seqOID = seqOIDByName[seqName]
+				adbin = fmt.Sprintf("nextval('%s'::regclass)", sequenceParamsName(seq))
+				seqOID = seq.OID
 			case col.DefaultExpr != nil:
 				adbin = formatExprForAttrdef(col.DefaultExpr)
 			case col.GeneratedExpr != "":

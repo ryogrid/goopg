@@ -68,25 +68,12 @@ func TestPgGetSerialSequenceFollowsRename(t *testing.T) {
 	}
 }
 
-// TestPgGetSerialSequenceExplicitSchemaQualifiedOwnedBy pins
-// bareOwnedByTableColumn (operators_ddl.go): an explicit CREATE SEQUENCE
-// ... OWNED BY schema.table.column stores a schema-qualified string, but
-// FindSequenceOwnedBy's callers (autoGenerateSerialValues, this function)
-// always probe with the bare "table.column" form — without stripping the
-// schema qualifier first, the lookup silently misses and this returns NULL
-// instead of the owned sequence's name.
+// TestPgGetSerialSequenceExplicitSchemaQualifiedOwnedBy: OWNED BY with a schema
+// ties the sequence to the same column as OWNED BY without one.
 func TestPgGetSerialSequenceExplicitSchemaQualifiedOwnedBy(t *testing.T) {
 	ctx, _, cleanup := newStorageFixture(t)
 	defer cleanup()
 
-	// Table/sequence names deliberately distinct from every other fixture in
-	// this file: seqRegistry is a process-global sync.Map with no per-test
-	// reset, and FindSequenceOwnedBy matches on the bare "table.column" string
-	// with no schema/database scoping — a leftover "orders"/"id"-owned
-	// sequence from an earlier test in this same binary can otherwise be
-	// picked up by Range()'s unordered iteration instead of the one this test
-	// just created (observed while developing this test: collided with
-	// TestPgGetSerialSequenceFollowsRename's renamed sequence).
 	if err := runDDL(t, ctx, "CREATE TABLE sq_ownedby_create_tbl (id integer, note text)"); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
