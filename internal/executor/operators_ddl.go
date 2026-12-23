@@ -9371,7 +9371,15 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 				deleteCatalogRowsForOID(o.ctx, dbOid, relOID, xmax)
 				for _, idxOID := range idxOIDs {
 					deleteCatalogRowsForOID(o.ctx, dbOid, idxOID, xmax)
+					stampIndexRowsForIndexOID(o.ctx, dbOid, idxOID, xmax)
 				}
+			}
+		}
+	}
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
+		for _, st := range im.StatisticsObjectsForTable(relOID) {
+			if err := dropStatisticsObject(o.ctx, im, st); err != nil {
+				return err
 			}
 		}
 	}
@@ -9466,6 +9474,10 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if !ok {
 		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", s.Table.String())}
 	}
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
+	}
+
 	switch catalog.TableRelkind(tbl) {
 	case "f", "v", "S":
 		return wrongRelkind(tbl, "cannot create index on relation \"%s\"")
@@ -10130,6 +10142,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 			for _, dbOid := range tableCatalogDBOids(o.ctx) {
 				for _, oid := range droppedOIDs {
 					deleteCatalogRowsForOID(o.ctx, dbOid, oid, xmax)
+					stampIndexRowsForIndexOID(o.ctx, dbOid, oid, xmax)
 				}
 			}
 		}
@@ -10183,6 +10196,7 @@ func ApplyPendingIndexDrops(ctx *Context, sess *BasicSession) {
 			for _, dbOid := range tableCatalogDBOids(ctx) {
 				for _, oid := range droppedOIDs {
 					deleteCatalogRowsForOID(ctx, dbOid, oid, xmax)
+					stampIndexRowsForIndexOID(ctx, dbOid, oid, xmax)
 				}
 			}
 		}
@@ -10648,6 +10662,11 @@ func alterActionName(kind parser.AlterTableActionKind) string {
 }
 
 func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
+	if tbl, ok := o.lookupTableWithSearch(s.Name); ok {
+		if err := checkForeignDroppedColumn(tbl); err != nil {
+			return err
+		}
+	}
 	// RangeVarCallbackForAlterRelation: ALTER FOREIGN TABLE takes nothing else,
 	// while ALTER TABLE takes foreign tables too.
 	if s.Foreign {
@@ -13051,7 +13070,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			found := false
 			for i := range tbl.Columns {
 				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
-					tbl.Columns[i].DefaultExpr = act.DefaultExpr
+					tbl.Columns[i].DefaultExpr, tbl.Columns[i].StoredExpr = act.DefaultExpr, ""
 					found = true
 					break
 				}
@@ -13078,7 +13097,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			found := false
 			for i := range tbl.Columns {
 				if strings.EqualFold(tbl.Columns[i].Name, act.ColumnName) {
-					tbl.Columns[i].DefaultExpr = nil
+					tbl.Columns[i].DefaultExpr, tbl.Columns[i].StoredExpr = nil, ""
 					found = true
 					break
 				}
@@ -20864,10 +20883,9 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 	// its xmax. Stamped with the top-level xid, a ROLLBACK TO left the old
 	// row deleted by a committed transaction and the new one aborted, and
 	// the relation vanished after a restart. M0149-0006.
-	subXmax := false
 	if xmax == ctx.Tx.XID {
-		if w := effectiveWriterXID(ctx); w != storage.InvalidTransactionID && w != xmax {
-			xmax, subXmax = w, true
+		if w := effectiveWriterXID(ctx); w != storage.InvalidTransactionID {
+			xmax = w
 		}
 	}
 	nBlocks, err := ctx.Pool.NBlocks(rel)
@@ -20900,22 +20918,8 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 				if err := storage.PageSetHeapTupleXmax(page, lineNo, xmax); err != nil {
 					continue
 				}
-				// Also set the committed hint bit so runtime visibility
-				// (TupleVisibleSubxact) takes the fast HeapXmaxCommitted
-				// path instead of falling through to the snapshot-based
-				// SeesCommittedXIDWithSubxacts branch. Without this hint,
-				// a conservative snapshot may hold the old row visible
-				// even though the deleting transaction committed.
-				// DU-002: belt-and-suspenders — the xmax stamp alone
-				// suffices for the startup heap reload (scanCatalogHeapRows
-				// checks Xmax!=0), but runtime seq scans need this hint to
-				// reliably hide catalog rows that were re-synced.
-				// Not for a subtransaction's stamp: a ROLLBACK TO would leave
-				// the hint claiming a deletion that never happened, and a PG
-				// server trusts hint bits (HeapTupleSatisfiesMVCC).
-				if !subXmax {
-					storage.PageSetHeapTupleXmaxCommitted(page, lineNo)
-				}
+				// No HEAP_XMAX_COMMITTED yet: PostgreSQL trusts hint bits, and
+				// would not see the row of a DROP that was rolled back.
 				// M0146-0063b: a deleted row leaves the page not all-visible.
 				if ctx.VM != nil {
 					ctx.VM.ClearBlock(rel, blk)
@@ -20997,26 +21001,12 @@ func deleteRelationRowtypeFromCatalogHeap(ctx *Context, dbOid, relOID uint32, xm
 // the startup catalog loader's xmax==0 filter skips the rolled-back rows.
 func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax storage.TransactionID) {
 	deleteRelationRowtypeFromCatalogHeap(ctx, dbOid, relOID, xmax)
-	classRel := storage.RelFileNode{
-		DBOid:  dbOid,
-		RelOid: catalog.RelationRelationId,
-		Fork:   storage.MainFork,
+	if old := stampPgClassRow(ctx, dbOid, relOID, xmax); old != nil {
+		if ctx.replacedClassFlags == nil {
+			ctx.replacedClassFlags = map[uint32]*pgClassFlags{}
+		}
+		ctx.replacedClassFlags[relOID] = old
 	}
-	stampCatalogRows(ctx, classRel, xmax, func(data []byte) bool {
-		// Try the PG-physical decoder first — same class of bug as
-		// the pg_attribute sibling above (null-flag-sentinel collision).
-		row, err := catalog.DecodePGClassPhysicalRow(data)
-		if err != nil {
-			row, err = catalog.DecodePGClassRow(data)
-		}
-		if err == nil {
-			return row.OID == relOID
-		}
-		if len(data) >= 4 {
-			return binary.LittleEndian.Uint32(data[:4]) == relOID
-		}
-		return false
-	})
 	attrRel := storage.RelFileNode{
 		DBOid:  dbOid,
 		RelOid: catalog.AttributeRelationId,
@@ -21089,6 +21079,12 @@ func deleteCatalogRowsForOID(ctx *Context, dbOid uint32, relOID uint32, xmax sto
 	// M0143-0003c: stamp this relation's UNIQUE-constraint-backed index rows
 	// too (contype='u', conrelid=relOID), same reason.
 	stampUniqueConstraintRows(ctx, dbOid, relOID, xmax)
+	if row := stampPrimaryKeyConstraintRow(ctx, dbOid, relOID, xmax); row != nil {
+		if ctx.replacedPrimaryKeys == nil {
+			ctx.replacedPrimaryKeys = map[uint32]Row{}
+		}
+		ctx.replacedPrimaryKeys[relOID] = row
+	}
 	// M0143-0003e: stamp this relation's EXCLUDE-constraint-backed index rows
 	// too (contype='x', conrelid=relOID), same reason.
 	stampExclusionConstraintRows(ctx, dbOid, relOID, xmax)
@@ -21498,6 +21494,9 @@ func tableHasExclusionConstraintIndex(ctx *Context, tbl *catalog.Table, dbOid ui
 // blocked PG-standby parse-analyze at `relation public.bench_log does not
 // exist` (M0106-0010 batched-36 loop 7 → loop 8).
 func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
+	}
 	// M0122-0007 4e follow-up 39: a connection on a distinct-dbOid database
 	// writes its user-table rows into that database's OWN pg_class /
 	// pg_attribute heap (base/<dbOid>/1259|1249, PG's per-database catalog
@@ -21545,7 +21544,16 @@ func syncTableToCatalogHeap(ctx *Context, tbl *catalog.Table) error {
 		RelOid: catalog.RelationRelationId,
 		Fork:   storage.MainFork,
 	}
-	classTID, err := writeHeapRowCanonical(ctx, classRel, pgClassColumnsPG18(), buildUserPGClassRow(ctx.Catalog, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)))
+	classRow := buildUserPGClassRow(ctx.Catalog, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	ctx.replacedClassFlags[tbl.OID].keep(classRow, tbl.ViewDef == "")
+	delete(ctx.replacedClassFlags, tbl.OID)
+	if row := ctx.replacedPrimaryKeys[tbl.OID]; row != nil {
+		delete(ctx.replacedPrimaryKeys, tbl.OID)
+		if err := rewritePrimaryKeyRow(ctx, tbl, row); err != nil {
+			return err
+		}
+	}
+	classTID, err := writeHeapRowCanonical(ctx, classRel, pgClassColumnsPG18(), classRow)
 	if err != nil {
 		return fmt.Errorf("pg_class: %w", err)
 	}
@@ -22146,32 +22154,126 @@ func syncIndexToCatalogHeap(ctx *Context, idx *catalog.Index) error {
 	return nil
 }
 
-// resyncTableClassHeapRowForIndexSet rewrites the pg_class (and, as a
-// consequence of reusing the proven delete-old-rows + syncTableToCatalogHeap
-// arm, pg_attribute/pg_attrdef/pg_rewrite) heap rows of a BASE table whose
-// index set just changed, so `relhasindex` on disk matches what
-// pgClassRelhasindex now computes (M0130-S11.6).
+// resyncTableClassHeapRowForIndexSet replaces the pg_class row of a table whose
+// index set, file, ACL or the like has changed, and nothing else: the column,
+// default and constraint rows stay as they are (RelationSetNewRelfilenumber,
+// index_update_stats).
 //
-// Only the CREATE side is wired. DROP INDEX deliberately leaves the flag alone,
-// which is upstream's behaviour too — `index_drop` never clears relhasindex; a
-// stale true is harmless (RelationGetIndexList finds no pg_index rows and gives
-// up), and it cannot become unsafe here because the flag is only ever true when
-// EVERY index on the table is descriptor-bearing, so removing one leaves the
-// survivors describable.
+// Only the CREATE side is wired for the index set. DROP INDEX deliberately leaves
+// the flag alone, which is upstream's behaviour too: `index_drop` never clears
+// relhasindex; a stale true is harmless (RelationGetIndexList finds no pg_index
+// rows and gives up), and it cannot become unsafe here because the flag is only
+// ever true when EVERY index on the table is descriptor-bearing, so removing one
+// leaves the survivors describable.
 func resyncTableClassHeapRowForIndexSet(ctx *Context, tbl *catalog.Table) error {
 	if tbl == nil || !catalogHeapSyncAvailable(ctx) {
 		return nil
 	}
-	if err := ctx.MaterializeWriterXID(); err == nil {
-		xmax := ctx.Tx.XID
-		for _, dbOid := range tableCatalogDBOids(ctx) {
-			deleteCatalogRowsForOID(ctx, dbOid, tbl.OID, xmax)
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	var old *pgClassFlags
+	for _, dbOid := range tableCatalogDBOids(ctx) {
+		if f := stampPgClassRow(ctx, dbOid, tbl.OID, ctx.Tx.XID); f != nil {
+			old = f
 		}
 	}
-	if err := syncTableToCatalogHeap(ctx, tbl); err != nil {
-		return fmt.Errorf("pg_class relhasindex resync for %q: %w", tbl.Name, err)
+	heapDBOid := tableCatalogHeapDBOid(ctx)
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	row := buildUserPGClassRow(ctx.Catalog, tbl, dbOid)
+	old.keep(row, true)
+	rel := storage.RelFileNode{DBOid: heapDBOid, RelOid: catalog.RelationRelationId, Fork: storage.MainFork}
+	tid, err := writeHeapRowCanonical(ctx, rel, pgClassColumnsPG18(), row)
+	if err != nil {
+		return fmt.Errorf("pg_class resync for %q: %w", tbl.Name, err)
+	}
+	if err := insertPgClassOidIndexEntry(ctx, tbl.OID, tid); err != nil {
+		return fmt.Errorf("pg_class_oid_index resync for %q: %w", tbl.Name, err)
+	}
+	if err := insertPgClassRelnameNspIndexEntry(ctx, tbl.Name, namespaceOIDForSchema(ctx.Catalog, tbl.Schema, dbOid), tid); err != nil {
+		return fmt.Errorf("pg_class_relname_nsp_index resync for %q: %w", tbl.Name, err)
+	}
+	if ctx.TxnMgr != nil {
+		ctx.TxnMgr.SetRelcacheInvalPending()
+	}
+	if heapDBOid == catalog.DefaultDBOid {
+		if err := mirrorTouchedCatalogsToPostgresDB(ctx); err != nil {
+			return fmt.Errorf("mirror catalogs to postgres db: %w", err)
+		}
 	}
 	return nil
+}
+
+// rewriteTableCatalogRows writes all catalog rows of tbl anew from memory.
+func rewriteTableCatalogRows(ctx *Context, tbl *catalog.Table) error {
+	if tbl == nil || !catalogHeapSyncAvailable(ctx) {
+		return nil
+	}
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	for _, dbOid := range tableCatalogDBOids(ctx) {
+		deleteCatalogRowsForOID(ctx, dbOid, tbl.OID, ctx.Tx.XID)
+	}
+	return syncTableToCatalogHeap(ctx, tbl)
+}
+
+// pgClassFlags are the columns of a pg_class row that goopg does not keep in
+// memory. PostgreSQL looks for triggers (those of foreign keys, too), rules and
+// child tables only where they are set, and never minds one set without need.
+type pgClassFlags struct{ rules, triggers, subclass bool }
+
+const (
+	classRulesIdx    = 21 // relhasrules
+	classTriggersIdx = 22
+	classSubclassIdx = 23
+)
+
+// keep sets in row what was set in the row it replaces. rules is false where
+// the caller writes the rule anew.
+func (f *pgClassFlags) keep(row Row, rules bool) {
+	if f == nil {
+		return
+	}
+	set := func(i int, was bool) {
+		if was {
+			row[i] = NewBoolDatum(true)
+		}
+	}
+	set(classRulesIdx, f.rules && rules)
+	set(classTriggersIdx, f.triggers)
+	set(classSubclassIdx, f.subclass)
+}
+
+// stampPgClassRow ends relOID's pg_class row in database dbOid and returns the
+// flags it had, nil if there was no row.
+func stampPgClassRow(ctx *Context, dbOid, relOID uint32, xmax storage.TransactionID) *pgClassFlags {
+	var old *pgClassFlags
+	rel := storage.RelFileNode{DBOid: dbOid, RelOid: catalog.RelationRelationId, Fork: storage.MainFork}
+	stampCatalogRowsTuple(ctx, rel, xmax, func(ht storage.HeapTuple) bool {
+		// The PG-physical decoder first: the other one takes a zero byte for its
+		// null flag.
+		row, err := catalog.DecodePGClassPhysicalRow(ht.Data)
+		if err != nil {
+			row, err = catalog.DecodePGClassRow(ht.Data)
+		}
+		if err != nil {
+			return len(ht.Data) >= 4 && binary.LittleEndian.Uint32(ht.Data[:4]) == relOID
+		}
+		if row.OID != relOID {
+			return false
+		}
+		cols := pgClassColumnsPG18()
+		full := make(Row, len(cols))
+		if DecodeRowIntoMctxPGTuple(full, cols, ht.Data, ht.Bitmap, int(ht.Header.Infomask2&storage.HeapNattsMask), nil) == nil {
+			old = &pgClassFlags{rules: full[classRulesIdx].BoolValue(), triggers: full[classTriggersIdx].BoolValue(), subclass: full[classSubclassIdx].BoolValue()}
+		}
+		return true
+	})
+	return old
 }
 
 // writeHeapRowCanonical writes a heap row to a catalog relation in the PG
@@ -26635,6 +26737,9 @@ func columnByAttNum(tbl *catalog.Table, attNum int16) (catalog.Column, bool) {
 // postgres DB. A no-op when the catalog heap relfiles are absent (in-memory test
 // fixture). M0119-0004-ACLHEAP (attacl half).
 func (o *ddlOp) resyncAttrACLHeapRow(im *catalog.InMemory, tbl *catalog.Table, col catalog.Column, attNum int16) error {
+	if err := checkForeignDroppedColumn(tbl); err != nil {
+		return err
+	}
 	ctx := o.ctx
 	if !catalogHeapSyncAvailable(ctx) {
 		return nil
@@ -29850,7 +29955,8 @@ func (o *ddlOp) changeTableOwner(tbl *catalog.Table, owner string) error {
 		sess.RecordSavepointUndo(func() { tbl.Owner = old })
 	}
 	tbl.Owner = owner
-	if err := resyncTableClassHeapRowForIndexSet(o.ctx, tbl); err != nil {
+	// The owner is in the pg_type rows of the row type, too.
+	if err := rewriteTableCatalogRows(o.ctx, tbl); err != nil {
 		return err
 	}
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)

@@ -44,6 +44,9 @@ const pgAttrdefRelOID = 2604 // pg_attrdef
 // and the reload's StringValue() decode — no codec change; the leading '{' is the
 // reload discriminator between the two forms.
 func canonicalAttrdefText(ctx *Context, tbl *catalog.Table, col catalog.Column) string {
+	if storedAttrdefHolds(ctx.Catalog, tbl, col) {
+		return col.StoredExpr
+	}
 	if col.GeneratedExpr != "" {
 		return storedGenerationText(ctx, tbl, col)
 	}
@@ -63,7 +66,7 @@ func canonicalAttrdefText(ctx *Context, tbl *catalog.Table, col catalog.Column) 
 }
 
 // storedGenerationText is what adbin gets for a generated column: normally the
-// text itself. An expression that StoredGenerationExpr read from a node tree
+// text itself. An expression that StoredExprText read from a node tree
 // becomes one again, since PostgreSQL may have to read the row later.
 func storedGenerationText(ctx *Context, tbl *catalog.Table, col catalog.Column) string {
 	im, ok := underlyingInMemory(ctx.Catalog)
@@ -90,10 +93,10 @@ func storedGenerationText(ctx *Context, tbl *catalog.Table, col catalog.Column) 
 	return strings.TrimSuffix(strings.TrimPrefix(tree, "("), ")")
 }
 
-// StoredGenerationExpr is the text of a generated column's adbin, which is a
+// StoredExprText is the text of a generated column's adbin, which is a
 // node tree if PostgreSQL wrote it. One that cannot be read is returned as it
 // is: writes to the table fail then instead of storing NULL.
-func StoredGenerationExpr(tbl *catalog.Table, adbin string) string {
+func StoredExprText(tbl *catalog.Table, adbin string) string {
 	if strings.HasPrefix(adbin, "{") {
 		if l, err := nodes.DecodeKeyExprs("("+adbin+")", attributeNames(tbl)); err == nil && len(l) == 1 {
 			return catalog.FormatExprForAttrdef(l[0])
@@ -109,7 +112,7 @@ func PGAttrdefColumnsPG18() []catalog.Column {
 		{Name: "oid", Type: catalog.Type{Name: "oid"}, Ordinal: 0},
 		{Name: "adrelid", Type: catalog.Type{Name: "oid"}, Ordinal: 1},
 		{Name: "adnum", Type: catalog.Type{Name: "int2"}, Ordinal: 2},
-		{Name: "adbin", Type: catalog.Type{Name: "text"}, Ordinal: 3},
+		{Name: "adbin", Type: catalog.Type{Name: "pg_node_tree"}, Ordinal: 3},
 	}
 }
 

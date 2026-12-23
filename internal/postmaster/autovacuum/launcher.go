@@ -294,6 +294,9 @@ func rewriteInProgress(cat catalog.Catalog, tbl *catalog.Table, rel storage.RelF
 func (l *Launcher) runAnalyze(log *slog.Logger, tbl *catalog.Table,
 	key string, now time.Time) {
 
+	if tbl.ForeignDroppedColumn {
+		return // it cannot read the rows
+	}
 	rel := l.Cat.RelFileNode(tbl)
 	release, ok := vacuum.TryLockRelationForVacuum(rel)
 	if !ok {

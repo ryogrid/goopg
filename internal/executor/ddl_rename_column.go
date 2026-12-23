@@ -3,6 +3,7 @@ package executor
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -106,29 +107,22 @@ func columnNumber(t *catalog.Table, name string) int {
 
 func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) error {
 	old := tbl.Columns[at].Name
-	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 	im, isIM := underlyingInMemory(o.ctx.Catalog)
 	if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.TracksDDLUndo() {
 		cols, key, exprs := tbl.Columns, tbl.PartitionKey, tbl.PartitionKeyExprs
 		sess.RecordSavepointUndo(func() {
 			tbl.Columns, tbl.PartitionKey, tbl.PartitionKeyExprs = cols, key, exprs
 		})
-		if isIM {
-			for _, idx := range im.IndexesOnTable(tbl, dbOid) {
-				cols := idx.Columns
-				sess.RecordSavepointUndo(func() { idx.Columns = cols })
-			}
-		}
 	}
 
 	// Statements in progress read the old slices, so each change makes a copy.
 	tbl.Columns = append([]catalog.Column(nil), tbl.Columns...)
 	tbl.Columns[at].Name = newName
 	renamePartitionKeyColumn(tbl, old, newName)
+	renameInConstraints(o.ctx, tbl, old, newName)
+	exprIndexes := renameInIndexes(o.ctx, tbl, old, newName)
+	statistics := renameInStatistics(o.ctx, tbl, old, newName)
 	if isIM {
-		for _, idx := range im.IndexesOnTable(tbl, dbOid) {
-			idx.Columns = renameInList(idx.Columns, old, newName)
-		}
 		// Stored views refer to the columns of a table by name. RENAME COLUMN of
 		// a view changes only its own output column, not the query below it.
 		if tbl.View == nil {
@@ -147,7 +141,143 @@ func (o *ddlOp) renameOneColumn(tbl *catalog.Table, at int, newName string) erro
 	if err := syncTableToCatalogHeap(o.ctx, tbl); err != nil {
 		return fmt.Errorf("DDL catalog sync: %w", err)
 	}
+	for _, idx := range exprIndexes {
+		if err := rewriteIndexCatalogRows(o.ctx, idx); err != nil {
+			return err
+		}
+	}
+	for _, st := range statistics {
+		stampStatisticExtRows(o.ctx, st.OID, o.ctx.Tx.XID)
+		if err := syncStatisticExtRow(o.ctx, st); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// renameInConstraints follows the new name into the expressions of tbl's CHECKs
+// and generated columns, its NOT NULL constraints and the foreign keys from and
+// to it. goopg keeps them as text and by name, PostgreSQL by column number.
+func renameInConstraints(ctx *Context, tbl *catalog.Table, old, newName string) {
+	checks, named, notNull := tbl.CheckConstraints, tbl.NamedChecks, tbl.NotNullConstraints
+	recordCatalogUndo(ctx, func() {
+		tbl.CheckConstraints, tbl.NamedChecks, tbl.NotNullConstraints = checks, named, notNull
+	})
+	for i := range tbl.Columns { // a copy already
+		tbl.Columns[i].GeneratedExpr = renameInText(tbl.Columns[i].GeneratedExpr, old, newName)
+	}
+	tbl.CheckConstraints, tbl.NamedChecks = slices.Clone(checks), slices.Clone(named)
+	for i := range tbl.CheckConstraints {
+		tbl.CheckConstraints[i] = renameInText(tbl.CheckConstraints[i], old, newName)
+	}
+	for i := range tbl.NamedChecks {
+		tbl.NamedChecks[i].Expr = renameInText(tbl.NamedChecks[i].Expr, old, newName)
+	}
+	tbl.NotNullConstraints = slices.Clone(notNull)
+	for i := range tbl.NotNullConstraints {
+		if strings.EqualFold(tbl.NotNullConstraints[i].ColName, old) {
+			tbl.NotNullConstraints[i].ColName = newName
+		}
+	}
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return
+	}
+	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
+	for _, t := range im.UserTableHandles(dbOid) {
+		fks := t.ForeignKeys
+		renamed := slices.Clone(fks)
+		for i := range renamed {
+			fk := &renamed[i]
+			if t.OID == tbl.OID {
+				fk.Columns = renameInList(fk.Columns, old, newName)
+				fk.OnDeleteSetCols = renameInList(fk.OnDeleteSetCols, old, newName)
+			}
+			if fk.RefOID == tbl.OID || fk.RefOID == 0 && im.LookupTableByNameAnySchema(fk.RefTable, dbOid) == tbl {
+				fk.RefColumns = renameInList(fk.RefColumns, old, newName)
+			}
+		}
+		if len(fks) > 0 {
+			recordCatalogUndo(ctx, func() { t.ForeignKeys = fks })
+			t.ForeignKeys = renamed
+		}
+	}
+}
+
+// renameInIndexes returns the indexes whose pg_index rows hold the old name.
+func renameInIndexes(ctx *Context, tbl *catalog.Table, old, newName string) (withText []*catalog.Index) {
+	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		was := *idx
+		recordCatalogUndo(ctx, func() {
+			idx.Columns, idx.IncludeColumns = was.Columns, was.IncludeColumns
+			idx.ColExprs, idx.ColExprStrings = was.ColExprs, was.ColExprStrings
+			idx.Predicate, idx.PredicateString = was.Predicate, was.PredicateString
+		})
+		idx.Columns = renameInList(idx.Columns, old, newName)
+		idx.IncludeColumns = renameInList(idx.IncludeColumns, old, newName)
+		text := false
+		if idx.Predicate != nil && exprUsesColumn(idx.Predicate, old) {
+			idx.Predicate = renameColumnRefs(reflect.ValueOf(&idx.Predicate).Elem(), old, newName).Interface().(parser.Expr)
+			idx.PredicateString = defaultExprToSQL(idx.Predicate)
+			text = true
+		}
+		idx.ColExprs, idx.ColExprStrings = slices.Clone(idx.ColExprs), slices.Clone(idx.ColExprStrings)
+		for i, e := range idx.ColExprs {
+			if e == nil || !exprUsesColumn(*e, old) {
+				continue
+			}
+			renamed := renameColumnRefs(reflect.ValueOf(e).Elem(), old, newName).Interface().(parser.Expr)
+			idx.ColExprs[i] = &renamed
+			if i < len(idx.ColExprStrings) {
+				idx.ColExprStrings[i] = defaultExprToSQL(renamed)
+			}
+			text = true
+		}
+		if text {
+			withText = append(withText, idx)
+		}
+	}
+	return withText
+}
+
+// renameInStatistics returns the statistics objects whose rows hold the old name.
+func renameInStatistics(ctx *Context, tbl *catalog.Table, old, newName string) (withText []*catalog.StatisticsObject) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return nil
+	}
+	for _, st := range im.StatisticsObjectsForTable(tbl.OID) {
+		cols, exprs := st.Columns, st.Exprs
+		recordCatalogUndo(ctx, func() { st.Columns, st.Exprs = cols, exprs })
+		st.Columns = renameInList(cols, old, newName)
+		st.Exprs = slices.Clone(exprs)
+		text := false
+		for i, e := range exprs {
+			st.Exprs[i] = renameInText(e, old, newName)
+			text = text || st.Exprs[i] != e
+		}
+		if text {
+			withText = append(withText, st)
+		}
+	}
+	return withText
+}
+
+// renameInText leaves a text without the column, or one it cannot read, as it is.
+func renameInText(text, old, newName string) string {
+	if text == "" {
+		return text
+	}
+	e, err := parser.ParseExpr(text)
+	if err != nil || !exprUsesColumn(e, old) {
+		return text
+	}
+	renamed := renameColumnRefs(reflect.ValueOf(&e).Elem(), old, newName).Interface().(parser.Expr)
+	out := catalog.FormatExprForAttrdef(renamed)
+	if strings.HasPrefix(text, "(") && !strings.HasPrefix(out, "(") {
+		out = "(" + out + ")"
+	}
+	return out
 }
 
 func renamePartitionKeyColumn(tbl *catalog.Table, old, newName string) {
