@@ -914,6 +914,10 @@ type Context struct {
 	// within this transaction at different command ids. Initialized
 	// lazily on first access; cleared per transaction. M0129-S8.3.
 	comboCIDStore transam.ComboCIDStore
+	// comboCIDs is the store in use: the transaction's (SetComboCIDStore), or
+	// the own one above. A child context copies the pointer, so a function
+	// body and its caller agree on what a combo id means.
+	comboCIDs *transam.ComboCIDStore
 
 	// pendingDMLCTEs is the cteDMLPrefixOp currently driving this statement,
 	// or nil. It is how a MaterializedCTEScan demands the DML CTE it reads:
@@ -1418,12 +1422,30 @@ func (c *Context) ResetCommandCounter() {
 // within this transaction at different command ids. Mirrors PostgreSQL's
 // comboCids (combocid.c). M0129-S8.3.
 func (c *Context) comboStore() *transam.ComboCIDStore {
-	return &c.comboCIDStore
+	if c.comboCIDs == nil {
+		c.comboCIDs = &c.comboCIDStore
+	}
+	return c.comboCIDs
+}
+
+// SetComboCIDStore gives the context the store of the open transaction: the
+// combo ids on the pages outlive the statement that made them.
+func (c *Context) SetComboCIDStore(ext *transam.ComboCIDStore) { c.comboCIDs = ext }
+
+// outputCommandID is es_output_cid: the command id a statement writes into the
+// rows it changes. A function that the statement calls advances the counter,
+// but not this.
+func (c *Context) outputCommandID() storage.CommandId {
+	cid := c.GetCurrentCommandId(true)
+	if c.CmdID != storage.InvalidCommandId {
+		return c.CmdID
+	}
+	return cid
 }
 
 // ResetComboCIDStore clears the combo CID store for a new transaction.
 func (c *Context) ResetComboCIDStore() {
-	c.comboCIDStore.Reset()
+	c.comboStore().Reset()
 }
 
 // CommitTransaction commits tx through TxnMgr, choosing the synchronous or
@@ -2181,9 +2203,8 @@ func checkInterrupts(ctx *Context) error {
 
 // lockWaitTimeoutError is the subset of lockWaitCancelError that recognises
 // only the two *timeout* causes — lock_timeout and statement_timeout — and
-// returns nil for a plain client cancellation. Lock-wait sites that retry on
-// connection teardown (epqWait, the row-lock chain walk) use it so only an
-// explicit timeout aborts the statement. M0118-0009.
+// returns nil for a plain client cancellation. A wait must not end on it alone:
+// after a cancel the lock is not held either. M0118-0009.
 func lockWaitTimeoutError(err error) *ExecError {
 	switch {
 	case errors.Is(err, lockwait.ErrLockTimeout):
@@ -2263,7 +2284,12 @@ func NewContext() *Context {
 	// registry from birth. Allocating here rather than lazily is what makes
 	// it safe to share with parallel workers — a lazily-installed registry
 	// would be a write to a field those workers read concurrently.
-	return &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	c := &Context{Now: time.Now(), tempFiles: newTempFileRegistry(), CmdID: storage.InvalidCommandId}
+	c.comboCIDs = &c.comboCIDStore
+	// Child contexts are copies; the pointer makes the counter one for the
+	// statement and the functions it calls, as currentCommandId is.
+	c.cmdCounterExt = &c.cmdCounter
+	return c
 }
 
 // MaterializeWriterXID ensures the context's transaction has a real
@@ -2274,7 +2300,7 @@ func NewContext() *Context {
 //
 // CRITICAL invariant — call this BEFORE any of:
 //
-//   - isConcurrentlyUpdated (M0090 concurrent-xmax race check). Calling
+//   - heapTupleUpdateStatus (M0090 concurrent-xmax race check). Calling
 //     after the check would silently feed it XID=0, producing false
 //     negatives that let orphan visible tuples slip through.
 //   - storage.NewHeapTuple(ctx.Tx.XID, ...) — would stamp xmin = 0

@@ -909,7 +909,7 @@ func fkParentScan(resolved []resolvedPair, covered []bool, child Node, fk catalo
 		default:
 			continue
 		}
-		if other.table == nil || other.table.Name != fk.RefTable || other.rawRows < 1 {
+		if other.table == nil || !fk.References(other.table) || other.rawRows < 1 {
 			continue
 		}
 		return other, true

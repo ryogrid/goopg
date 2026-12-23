@@ -17,7 +17,7 @@ import (
 // DEFERRABLE INITIALLY DEFERRED constraints queue checks here instead of
 // enforcing immediately. M0096-0011.
 type DeferredFKCheck struct {
-	ChildTableName string
+	ChildOID uint32
 	FK             catalog.ForeignKey
 }
 
@@ -301,6 +301,7 @@ type BasicSession struct {
 	activeQueryTables   map[uint32]bool            // OIDs of tables currently in active DML (M0097-0023)
 	statsSnapshot       *funcStatSnapshot          // per-txn cumulative-stats snapshot (M0118-0009 stats_fetch_consistency)
 	autocommitUndoScope bool                       // see NewAutocommitUndoSession / TracksDDLUndo (root-0024 residual, M0110-0001)
+	comboCIDs           transam.ComboCIDStore      // combo command ids of the transaction
 	cmdCounter          CommandCounter             // per-transaction command counter (M0129-S8.3)
 	onCommitActions     []OnCommitAction           // ON COMMIT {DELETE ROWS|DROP} registrations (M0134-0072)
 	pendingAlterIndex   []AlterIndexUndoEntry      // ALTER TABLE ADD CONSTRAINT ... USING INDEX field mutations pending rollback (P0-E5/M0143-0008)
@@ -363,6 +364,7 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 	s.snap = snap.Clone()
 	s.inTx = true
 	s.cmdCounter.Reset() // M0129-S8.3: fresh command counter per transaction
+	s.comboCIDs.Reset()
 	// MyXactFlags is per transaction (StartTransaction clears it); the
 	// connection reuses its session across blocks.
 	s.accessedTempNamespace = false
@@ -372,6 +374,9 @@ func (s *BasicSession) BeginExplicitTransaction(tx transam.Transaction, snap tra
 // so dispatch can seed a fresh Context with the correct prior-command state.
 // M0129-S8.3.
 func (s *BasicSession) CmdCounter() *CommandCounter { return &s.cmdCounter }
+
+// ComboCIDStore returns the combo command ids of the session's transaction.
+func (s *BasicSession) ComboCIDStore() *transam.ComboCIDStore { return &s.comboCIDs }
 
 // RelocateTransaction updates the session's cached transaction handle after the
 // transaction has been moved to a dedicated proc slot (PREPARE TRANSACTION
@@ -483,6 +488,7 @@ func (s *BasicSession) EndExplicitTransaction() {
 	// transaction reads live values again. M0118-0009 (stats_fetch_consistency).
 	s.statsSnapshot = nil
 	s.cmdCounter.Reset() // M0129-S8.3: reset command counter at transaction boundary
+	s.comboCIDs.Reset()
 }
 
 // ensureStatsSnapshot returns the session's per-transaction cumulative-stats
@@ -503,11 +509,10 @@ func (s *BasicSession) ClearStatsSnapshot() { s.statsSnapshot = nil }
 // AddDeferredFKCheck queues a FK constraint to be checked at COMMIT time.
 // M0096-0011.
 func (s *BasicSession) AddDeferredFKCheck(check DeferredFKCheck) {
-	// Deduplicate: if an identical (ChildTableName, FK.Columns, FK.RefTable)
+	// Deduplicate: if an identical
 	// check is already queued, skip — one full-table scan at COMMIT suffices.
 	for _, existing := range s.deferredFKChecks {
-		if existing.ChildTableName == check.ChildTableName &&
-			existing.FK.RefTable == check.FK.RefTable {
+		if existing.ChildOID == check.ChildOID && existing.FK.OID == check.FK.OID && existing.FK.Name == check.FK.Name {
 			return
 		}
 	}

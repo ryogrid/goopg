@@ -371,8 +371,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		if bs := connTx.Session(); bs != nil {
 			ectx.Session = bs
 			ectx.SetCmdCounter(bs.CmdCounter())
-			ectx.CommandCounterIncrement()
-			ectx.CmdID = ectx.GetCurrentCommandId(true)
+			ectx.SetComboCIDStore(bs.ComboCIDStore())
 		}
 		ectx.TempTableShadows = connTx.TempTableShadows
 		ectx.PendingEnumValues = connTx.PendingEnumValues
@@ -392,6 +391,8 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 		// what fires. M0132-S10.
 		ectx.Session = executor.NewAutocommitUndoSession()
 	}
+	ectx.CommandCounterIncrement()
+	ectx.CmdID = ectx.GetCurrentCommandId(true)
 	// Seed the statement session's ON COMMIT {DELETE ROWS|DROP} registrations
 	// from the connection's persisted list (sibling of dispatch.go's seeding)
 	// so an autocommit CREATE TEMP TABLE ... ON COMMIT ... registration made

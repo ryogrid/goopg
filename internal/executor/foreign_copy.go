@@ -59,11 +59,18 @@ func (c *CopyFromExecutor) storeForeignRow(row Row) error {
 	}
 	for _, r := range stored {
 		c.rowsIn++
-		if c.hasRowAfter {
-			c.afterRows = append(c.afterRows, cloneRowOwned(r[:len(c.cols)]))
+		if err := c.queueForeign(r[:len(c.cols)]); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func (c *CopyFromExecutor) queueForeign(row Row) error {
+	saved := c.ctx.afterTrigQuery
+	c.ctx.afterTrigQuery = &c.after
+	defer func() { c.ctx.afterTrigQuery = saved }()
+	return queueAfterRowTriggers(c.ctx, c.plan.Table, "insert", nil, row, nil)
 }
 
 // flushForeign is CopyMultiInsertBufferFlush for a foreign table.
@@ -100,7 +107,7 @@ func (c *CopyFromExecutor) beginForeignRoute() {
 	}
 	if r := newForeignRouter(c.ctx, c.plan.Table, "insert", nil, 0, nil); r != nil {
 		r.context, r.hold, r.single = c.copyError, true, r.captures || !copyMayBatch(c.ctx, c.plan.Table, c.cols, c.missing)
-		c.route = &foreignCopyRoute{foreignRouter: r, after: &afterTriggerQuery{}}
+		c.route = &foreignCopyRoute{foreignRouter: r, after: &c.after}
 	}
 }
 

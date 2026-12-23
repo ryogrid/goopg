@@ -7,7 +7,7 @@ import (
 )
 
 // TestIsChainTailCTID guards the t_ctid chain-tail termination logic shared by
-// epqFollowChainFull and lockRowsOp.stampLockInner. The InvalidBlockNumber and
+// rowTarget.settle and lockRowsOp.stampLockInner. The InvalidBlockNumber and
 // zero-offset cases are the regression for the "short read at block" crash
 // (M0118-0004 tuplelock-upgrade-no-deadlock perm 5): a goopg DELETE leaves the
 // original {InvalidBlockNumber,0} CTID in place, and FOR UPDATE following a

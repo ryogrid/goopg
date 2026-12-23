@@ -1,0 +1,462 @@
+package executor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/goopg/goopg/internal/access/transam"
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
+)
+
+// ri_event.go has the foreign key part of the AFTER trigger queue. In PostgreSQL
+// the checks and actions of a foreign key are AFTER ROW triggers (ri_triggers.c):
+// they run at the end of the query, when they see all that it has done.
+
+// riTriggerName is the start of the names of those triggers. Triggers fire in
+// the order of their names, so some of the user's come before them.
+const riTriggerName = "RI_ConstraintTrigger_"
+
+// fkEvent is a row that was stored in a table with foreign keys, or a row of a
+// table that foreign keys refer to that was updated or deleted, or both.
+type fkEvent struct {
+	// owner has the foreign keys, and stored is the table that has the row: a
+	// partition of owner, or owner.
+	owner, stored *catalog.Table
+	ptr           storage.ItemPointer
+	checks        []fkCheck
+
+	parent   *catalog.Table
+	old, new Row  // of parent; no new for DELETE
+	direct   bool // without the foreign keys that refer to a parent of parent
+}
+
+type fkCheck struct {
+	fk   catalog.ForeignKey
+	vals []Datum
+}
+
+// fkCheckOf returns the event for a row that was stored: RI_FKey_check_ins, or
+// RI_FKey_check_upd if there is an oldRow. The rows are in the column order of
+// owner. It is nil if there is nothing to check.
+func fkCheckOf(ctx *Context, owner, stored *catalog.Table, ptr storage.ItemPointer, oldRow, newRow Row, fks []catalog.ForeignKey) *fkEvent {
+	var ev *fkEvent
+	for _, fk := range fks {
+		// A constraint that is not enforced has no triggers.
+		if fk.NotEnforced || !triggerModeFires(ctx, fk.CheckTrigEnabled) {
+			continue
+		}
+		vals, allNull := fkColValues(owner.Columns, fk.Columns, newRow)
+		if allNull {
+			continue
+		}
+		if oldRow != nil {
+			// RI_FKey_fk_upd_check_required.
+			old, _ := fkColValues(owner.Columns, fk.Columns, oldRow)
+			if slices.EqualFunc(old, vals, func(a, b Datum) bool { return a.IsNull() && b.IsNull() || datumEquals(a, b) }) {
+				continue
+			}
+		}
+		for i := range vals {
+			vals[i] = vals[i].MaterializeArena()
+		}
+		if ev == nil {
+			ev = &fkEvent{owner: owner, stored: stored, ptr: ptr}
+		}
+		ev.checks = append(ev.checks, fkCheck{fk: fk, vals: vals})
+	}
+	return ev
+}
+
+// withAction adds to ev, which may be nil, the actions for a row of tbl.
+//
+// It is also for the cross-partition UPDATE, whose old and new versions are in
+// different tables (ExecCrossPartitionUpdateForeignKey).
+func (ev *fkEvent) withAction(tbl *catalog.Table, old, new Row) *fkEvent {
+	if ev == nil {
+		ev = &fkEvent{}
+	}
+	ev.parent, ev.old = tbl, cloneRowOwned(old)
+	if new != nil {
+		ev.new = cloneRowOwned(new)
+	}
+	return ev
+}
+
+// run does the checks, or the action. It sees what the query did, and in READ
+// COMMITTED what others have committed.
+func (ev *fkEvent) run(ctx *Context) error {
+	if ev.parent != nil {
+		if err := ev.act(ctx); err != nil {
+			return err
+		}
+	}
+	if len(ev.checks) == 0 {
+		return nil
+	}
+	defer ctx.beginRIQuery()()
+	alive, now, err := ev.storedRow(ctx)
+	if err != nil || !alive {
+		return err
+	}
+	for _, c := range ev.checks {
+		if now != nil {
+			// The row has been changed since. If its key too, that change has an
+			// event of its own.
+			if vals, _ := fkColValues(ev.stored.Columns, c.fk.Columns, now); !slices.EqualFunc(vals, c.vals, datumEquals) {
+				continue
+			}
+		}
+		// SET CONSTRAINTS decides when the event fires, not when it is queued.
+		if fkCheckDeferred(ctx, c.fk) {
+			if sess, ok := ctx.Session.(*BasicSession); ok {
+				sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: ev.owner.OID, FK: c.fk})
+				continue
+			}
+		}
+		if err := assertParentExists(ctx, ev.owner, ev.stored, c.fk, c.vals); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// storedRow says whether the row is still there. row is its newest version, if
+// this transaction has made one since.
+func (ev *fkEvent) storedRow(ctx *Context) (alive bool, row Row, err error) {
+	rel := ctx.Catalog.RelFileNode(ev.stored)
+	for ptr, moved := ev.ptr, false; ; moved = true {
+		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: ptr.Block})
+		if err != nil {
+			return false, nil, err
+		}
+		s.RLock()
+		tup, gerr := storage.PageGetHeapTuple(s.Page(), ptr.Offset)
+		s.RUnlock()
+		ctx.Pool.Unpin(s)
+		if gerr != nil {
+			return false, nil, nil
+		}
+		h := &tup.Header
+		xmax := h.Xmax
+		if h.Infomask&storage.HeapXmaxInvalid != 0 || storage.IsHeapTupleLockOnly(h.Infomask) {
+			xmax = storage.InvalidTransactionID
+		} else if storage.IsHeapTupleXmaxMulti(h.Infomask) {
+			xmax = multixactUpdaterXID(ctx.MultiXact, xmax)
+		}
+		if !ctx.isOwnXID(xmax) || ctx.TxnMgr != nil && ctx.TxnMgr.HasAbortedXID(xmax) {
+			if !moved {
+				return true, nil, nil
+			}
+			row, err := DecodeHeapTupleRow(ev.stored.Columns, tup, nil)
+			return true, row, err
+		}
+		if storage.IsMovedToAnotherPartition(h.CTID) || isChainTailCTID(h.CTID, ptr.Block, ptr.Offset) {
+			return false, nil, nil
+		}
+		ptr = h.CTID
+	}
+}
+
+// beginRIQuery makes ctx see what the transaction has done so far, and in READ
+// COMMITTED what others have committed. The returned function takes it back.
+func (c *Context) beginRIQuery() func() {
+	snap, cid := c.Snap, c.CmdID
+	if cid != storage.InvalidCommandId {
+		c.CommandCounterIncrement()
+		c.CmdID = c.GetCurrentCommandId(false)
+	}
+	if c.TxnMgr != nil && c.Tx.Isolation == transam.IsolationReadCommitted {
+		if q := c.afterTrigQuery; q != nil && q.riSnap != nil {
+			c.Snap = *q.riSnap
+		} else if s, err := c.TxnMgr.SnapshotFor(c.Tx); err == nil {
+			c.Snap = s.Clone()
+		}
+	}
+	return func() {
+		if q := c.afterTrigQuery; q != nil && q.firing {
+			latest := c.Snap
+			q.riSnap = &latest
+		}
+		c.Snap, c.CmdID = snap, cid
+	}
+}
+
+// fkReference is a foreign key that refers to a row.
+type fkReference struct {
+	child *catalog.Table
+	fk    catalog.ForeignKey
+	vals  []Datum // the key of the row
+	now   []Datum // its key after an UPDATE
+
+	// parent is the table that the constraint names, and row the one that has the
+	// row: a partition of parent, or parent. ordinal is the number of the
+	// partition in parent, which is in the name of its copy of the constraint.
+	parent, row *catalog.Table
+	refCols     []string
+	ordinal     int
+}
+
+// fkReferences returns the enforced foreign keys that refer to a row of tbl, by
+// tbl itself or, unless direct, by a table that it is a partition of. now is the
+// row after an UPDATE; those whose key stays as it is are left out then
+// (RI_FKey_pk_upd_check_required).
+func fkReferences(ctx *Context, tbl *catalog.Table, row, now Row, direct bool) []fkReference {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	var out []fkReference
+	ordinal := 0
+	for parent := tbl; parent != nil; {
+		for _, ref := range im.FindFKsReferencingTable(parent) {
+			if ref.FK.NotEnforced || !triggerModeFires(ctx, ref.FK.ActionTrigEnabled) || isPartitionFKClone(im, ref) {
+				continue
+			}
+			refCols := ref.FK.RefColumns
+			if len(refCols) == 0 {
+				refCols = pkColumns(ctx, parent)
+			}
+			vals, allNull := fkColValues(tbl.Columns, refCols, row)
+			if allNull {
+				continue
+			}
+			var newVals []Datum
+			if now != nil {
+				newVals, _ = fkColValues(tbl.Columns, refCols, now)
+				if slices.EqualFunc(vals, newVals, func(a, b Datum) bool { return !b.IsNull() && datumEquals(a, b) }) {
+					continue
+				}
+			}
+			out = append(out, fkReference{child: ref.Child, fk: ref.FK, vals: vals, now: newVals, parent: parent, row: tbl, refCols: refCols, ordinal: ordinal})
+		}
+		up := partitionParentTable(im, parent)
+		if up == nil || direct {
+			break
+		}
+		ordinal = 0
+		for i, c := range im.PartitionChildren(up.OID, catalog.NamespaceDBOid(up.DBOid)) {
+			if c != nil && c.OID == parent.OID {
+				ordinal = i + 1
+				break
+			}
+		}
+		parent = up
+	}
+	return out
+}
+
+// isPartitionFKClone says that a partition has the foreign key from its parent,
+// whose scan for referencing rows includes the partition's.
+func isPartitionFKClone(im *catalog.InMemory, ref catalog.FKRef) bool {
+	up := partitionParentTable(im, ref.Child)
+	return up != nil && slices.ContainsFunc(up.ForeignKeys, func(fk catalog.ForeignKey) bool {
+		return fk.RefOID == ref.FK.RefOID && strings.EqualFold(fk.RefTable, ref.FK.RefTable) && slices.EqualFunc(fk.Columns, ref.FK.Columns, strings.EqualFold)
+	})
+}
+
+// fkReferenced says whether a foreign key refers to tbl, or to a table that it
+// is a partition of.
+func fkReferenced(ctx *Context, tbl *catalog.Table) bool {
+	im, ok := ctx.Catalog.(*catalog.InMemory)
+	for ; ok && tbl != nil; tbl = partitionParentTable(im, tbl) {
+		if len(im.FindFKsReferencingTable(tbl)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForReferencingInserts waits for the transactions that have inserted a row
+// that refers to row, which is about to be deleted or changed to now. In PostgreSQL the row lock of
+// their own check is in the way of the delete.
+func waitForReferencingInserts(ctx *Context, tbl *catalog.Table, row, now Row) error {
+	snap := ctx.Snap
+	defer func() { ctx.Snap = snap }()
+	for _, ref := range fkReferences(ctx, tbl, row, now, false) {
+		if fkCheckDeferred(ctx, ref.fk) {
+			continue
+		}
+		if err := fkChildWaitForInFlightInsert(ctx, ref.child, ref.fk.Columns, ref.vals); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// act does the referential actions for the row.
+func (ev *fkEvent) act(ctx *Context) error {
+	var err error
+	for range 8 {
+		for _, ref := range fkReferences(ctx, ev.parent, ev.old, ev.new, ev.direct) {
+			if err = ref.act(ctx); err != nil {
+				break
+			}
+		}
+		if err != errAttachEnded {
+			break
+		}
+	}
+	return err
+}
+
+// errAttachEnded says that the foreign keys have to be read again.
+var errAttachEnded = errors.New("a partition was attached")
+
+func (r *fkReference) action() parser.FKAction {
+	if r.now != nil {
+		return r.fk.OnUpdate
+	}
+	return r.fk.OnDelete
+}
+
+func (r *fkReference) act(ctx *Context) error {
+	defer ctx.beginRIQuery()()
+	switch r.action() {
+	case parser.FKActionCascade:
+		if r.now != nil {
+			return r.setChildren(ctx)
+		}
+		op := &deleteOp{ctx: ctx, plan: &optimizer.Delete{Table: r.child}}
+		err := r.changeChildren(ctx, "delete", nil, func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
+			return op.deleteRow(m, ptr, row, nil)
+		})
+		recordRelDelete(ctx, tableOIDFromCatalog(r.child), op.rowsAffected)
+		return err
+	case parser.FKActionSetNull, parser.FKActionSetDefault:
+		return r.setChildren(ctx)
+	case parser.FKActionRestrict:
+		return r.assertUnreferenced(ctx, false)
+	}
+	if fkCheckDeferred(ctx, r.fk) {
+		if sess, ok := ctx.Session.(*BasicSession); ok {
+			sess.AddDeferredFKCheck(DeferredFKCheck{ChildOID: r.child.OID, FK: r.fk})
+			return nil
+		}
+	}
+	return r.assertUnreferenced(ctx, true)
+}
+
+// setChildren is ri_set for SET NULL and SET DEFAULT, and RI_FKey_cascade_upd.
+func (r *fkReference) setChildren(ctx *Context) error {
+	set := make([]optimizer.Expr, len(r.child.Columns))
+	given := map[int]Datum{}
+	cols := r.fk.Columns
+	if len(r.fk.OnDeleteSetCols) > 0 && r.now == nil {
+		cols = r.fk.OnDeleteSetCols
+	}
+	for k, i := range fkColumnIndexes(r.child.Columns, cols) {
+		if i < 0 {
+			continue
+		}
+		set[i] = &optimizer.NullConst{}
+		if r.action() == parser.FKActionCascade {
+			given[i] = r.now[k]
+		}
+		if def := r.child.Columns[i].DefaultExpr; r.action() == parser.FKActionSetDefault && def != nil {
+			e, err := optimizer.ResolveColumnDefault(def, ctx.Catalog)
+			if err != nil {
+				return planErrorAsExec(err)
+			}
+			set[i] = e
+		}
+	}
+	op := &updateOp{ctx: ctx, plan: &optimizer.Update{Table: r.child, Set: set}, given: given}
+	op.prepare()
+	err := r.changeChildren(ctx, "update", op.updateColumns(), func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error) {
+		return op.updateRow(m, ptr, row, nil)
+	})
+	recordRelUpdate(ctx, tableOIDFromCatalog(r.child), op.rowsAffected)
+	if err != nil || r.action() != parser.FKActionSetDefault {
+		return err
+	}
+	// The default may be the key that is gone.
+	defer ctx.beginRIQuery()()
+	return r.assertUnreferenced(ctx, true)
+}
+
+// changeChildren calls change for the rows that refer to the old key.
+func (r *fkReference) changeChildren(ctx *Context, event string, updCols map[string]bool, change func(m *dmlMember, ptr storage.ItemPointer, row Row) (bool, error)) error {
+	if err := ctx.MaterializeWriterXID(); err != nil {
+		return err
+	}
+	if err := fireBeforeStatementTriggers(ctx, r.child, event, updCols); err != nil {
+		return err
+	}
+	// As the queries of ri_triggers.c, which say ONLY unless the table is
+	// partitioned.
+	members, err := dmlMembers(ctx, r.child, r.child.PartitionMethod == "", nil, "")
+	if err != nil {
+		return err
+	}
+	for _, m := range members {
+		idx := fkColumnIndexes(m.cols, r.fk.Columns)
+		m.match = func(row Row) bool { return fkRowMatchesAt(idx, row, r.vals) }
+		err := scanMembers(ctx, m, nil, func(ptr storage.ItemPointer, row, _ Row) (bool, error) {
+			return change(m, ptr, row)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return queueAfterStatementTriggers(ctx, r.child, event, updCols)
+}
+
+// assertUnreferenced is the error of RESTRICT and NO ACTION if a row refers to
+// the old key. again allows it if there is a row with that key
+// again (ri_Check_Pk_Match).
+func (r *fkReference) assertUnreferenced(ctx *Context, again bool) error {
+	im := ctx.Catalog.(*catalog.InMemory)
+	found, err := scanTableForMatch(ctx, r.child, r.fk.Columns, r.vals)
+	if err != nil || !found {
+		return err
+	}
+	// A transaction that attaches the child as a partition has copied the
+	// constraint to it. When it commits, the parent's is the one to report.
+	// fk-partitioned-1.
+	if axid, ok := im.PendingAttachXID(r.child.OID); ok && r.ordinal > 0 {
+		if xid := storage.TransactionID(axid); !ctx.isOwnXID(xid) && ctx.TxnMgr != nil && ctx.TxnMgr.IsXIDActive(xid) {
+			qctx := ctx.Ctx
+			if qctx == nil {
+				qctx = context.Background()
+			}
+			if werr := ctx.TxnMgr.WaitForXID(qctx, xid); werr != nil {
+				return statementCanceled(werr)
+			}
+			if snap, serr := ctx.TxnMgr.SnapshotFor(ctx.Tx); serr == nil {
+				ctx.Snap = snap.Clone()
+			}
+			return errAttachEnded
+		}
+	}
+	if again {
+		if back, err := scanTableForMatch(ctx, r.parent, r.refCols, r.vals); err != nil || back {
+			return err
+		}
+	}
+	name := fkConstraintName(r.child, r.fk)
+	if r.ordinal > 0 {
+		name = fmt.Sprintf("%s_%d", name, r.ordinal)
+	}
+	if !again {
+		return &ExecError{
+			Code: "23001",
+			Message: fmt.Sprintf("update or delete on table %q violates RESTRICT setting of foreign key constraint %q on table %q",
+				r.row.Name, name, r.child.Name),
+			Detail: fmt.Sprintf("Key (%s)=(%s) is referenced from table %q.",
+				strings.Join(r.refCols, ", "), fkValsForDetail(ctx, r.row, r.refCols, r.vals), r.child.Name),
+		}
+	}
+	return &ExecError{
+		Code: "23503",
+		Message: fmt.Sprintf("update or delete on table %q violates foreign key constraint %q on table %q",
+			r.row.Name, name, r.child.Name),
+		Detail: fmt.Sprintf("Key (%s)=(%s) is still referenced from table %q.",
+			strings.Join(r.refCols, ", "), fkValsForDetail(ctx, r.row, r.refCols, r.vals), r.child.Name),
+	}
+}

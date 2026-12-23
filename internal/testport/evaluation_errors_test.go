@@ -97,6 +97,25 @@ select * from bt order by 1;
 copy bt(id,b) from stdin;
 \.
 copy bt to stdout;
+create table g(a int, b int generated always as (100/a) stored);
+insert into g values (0);
+insert into g values (5);
+copy g from stdin;
+0
+\.
+copy g from stdin;
+4
+\.
+update g set a=0 where a=5;
+select * from g order by 1;
+create table g2(a int, b text generated always as (upper('x'||a)) stored, c numeric(6,2) generated always as (a*1.555) stored, d date, e int generated always as (extract(year from d)::int) stored, f varchar(3) generated always as (a::text) stored);
+insert into g2(a,d) values (7,'2024-02-03'), (12345,'2020-01-01');
+insert into g2(a,d) values (7,'2024-02-03');
+select * from g2;
+create table pi(a int, b int);
+create index pii on pi(a) where 1/b > 0;
+insert into pi values (1,0);
+insert into pi values (1,1);
 `)
 }
 

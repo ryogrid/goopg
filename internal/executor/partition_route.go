@@ -47,6 +47,11 @@ func partitionKeyValues(ctx *Context, key *partition.Key, ds []Datum) ([]partiti
 // findLeafPartition is ExecFindPartition: the leaf that takes a row in the
 // column order of parent.
 func findLeafPartition(ctx *Context, parent *catalog.Table, row Row) (*catalog.Table, error) {
+	if parent.PartitionParentOID != 0 {
+		if err := checkPartitionConstraint(ctx, parent, parent.Columns, row, nil); err != nil {
+			return nil, err
+		}
+	}
 	for {
 		d, err := describePartitions(ctx, parent)
 		if err != nil {
@@ -70,7 +75,7 @@ func findLeafPartition(ctx *Context, parent *catalog.Table, row Row) (*catalog.T
 		// A partition that is being detached is gone for snapshots taken after
 		// the detach began (design 0118-0059).
 		if i < 0 || d.Parts[i].DetachPendingEpoch != 0 && ctx.Snap.PartitionDetachEpoch >= d.Parts[i].DetachPendingEpoch {
-			return nil, &ExecError{Code: "23514", Message: fmt.Sprintf("no partition of relation \"%s\" found for row", parent.Name),
+			return nil, &ExecError{Code: "23514", noPartition: true, Message: fmt.Sprintf("no partition of relation \"%s\" found for row", parent.Name),
 				Detail: partitionKeyDetail(ctx, parent, d.Key, ds)}
 		}
 		child := d.Parts[i]
@@ -80,6 +85,12 @@ func findLeafPartition(ctx *Context, parent *catalog.Table, row Row) (*catalog.T
 		row = remapRowForPartition(parent.Columns, child.Columns, row)
 		parent = child
 	}
+}
+
+// isNoPartition reports whether err says that no partition takes the row.
+func isNoPartition(err error) bool {
+	e, ok := err.(*ExecError)
+	return ok && e.noPartition
 }
 
 // partitionKeyDetail is the DETAIL made of ExecBuildSlotPartitionKeyDescription,
@@ -135,19 +146,18 @@ func partitionKeyDetail(ctx *Context, parent *catalog.Table, key *partition.Key,
 
 // checkPartitionConstraint is ExecPartitionCheck: row, in the column order cols,
 // must belong into the partition tbl and into each of its ancestors that is a
-// partition. root, if not nil, is the table the statement named; the constraint
-// of its ancestors counts, but not that of the levels it routed through, except
-// for default partitions: another session can have attached a partition for the
-// row since it was routed (ExecFindPartition checks them for that reason).
+// partition. For a row that was routed from root, the table the statement named,
+// only the default partitions below root count: another session can have attached
+// a partition for the row since (ExecFindPartition checks them for that reason).
 func checkPartitionConstraint(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, root *catalog.Table) error {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil
 	}
-	routed := root != nil && root != tbl
+	routed := root != nil && root.OID != tbl.OID
 	for cur := tbl; cur.PartitionParentOID != 0; {
-		if cur == root {
-			routed = false
+		if routed && cur.OID == root.OID {
+			return nil // findLeafPartition has checked it
 		}
 		parent, ok := im.LookupTableByOID(cur.PartitionParentOID)
 		if !ok {

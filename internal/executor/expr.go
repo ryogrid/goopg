@@ -61,6 +61,7 @@ type ExecError struct {
 	ConditionName string // set for RAISE condition_name; used for exception matching. M0097-0003.
 	InternalQuery string // internalerrquery: the statement the server made itself, and
 	InternalPos   int    // the position of the error in it, 0-based; 0 = unset
+	noPartition   bool   // no partition takes a row (findLeafPartition)
 }
 
 func (e *ExecError) Error() string {
@@ -9024,7 +9025,7 @@ func buildForeignKeyDefString(ctx *Context, im *catalog.InMemory, fk catalog.For
 		if t.Virtual || t.OID == 0 {
 			continue
 		}
-		if strings.EqualFold(t.Name, fk.RefTable) {
+		if fk.References(t) {
 			refTbl = t
 			break
 		}

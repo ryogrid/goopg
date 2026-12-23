@@ -15,7 +15,7 @@ import (
 // evalCallees are the functions whose error is an error of the user's statement:
 // PostgreSQL reports it, so dropping it changes a result.
 var evalCallees = regexp.MustCompile(`^(evalExpr\w*|evalFastExpr\w*|aggEvalList\w*|evalSortKeyValue\w*|evalGroup\w+|evalAggOrderByKeys|` +
-	`evalFilterBatch|evalReturning|evalPredicateSlot|evalPartitionKeyExpr|evalGeneratedExpr|evalGenExpr|` +
+	`evalFilterBatch|evalReturning|evalPredicateSlot|evalPartitionKeyExpr|` +
 	`computeStoredGenerated|fillMissingDefaults|partialIndexAdmits|tiesRowMatches|mergeClauseCondMatches|epqRecheckFilter|` +
 	`coerceDatumToType|evalScalarSubquery|evalPLpgSQL\w+|evalCallDefault)$`)
 
@@ -27,14 +27,8 @@ var allowedSwallows = map[string]string{
 	"operators_storage.go:pgClassDeleteTargetOID":    "recognizes a shape; the filter itself reports it",
 	"pgindex_exprkey.go:expressionKeyDetail":         "text of an error that is being reported",
 	"plpgsql_runtime.go:routineArgsCompatible":       "asks whether an overload fits",
+	"operators_storage.go:extractGinSearchKeys":      "the filter reports it; the whole relation is locked",
 	"series_estimate.go:estimateSeriesRows":          "estimate",
-	"operators_storage.go:gistRowMatches":            "todo P15-3",
-	"operators_storage.go:extractGinSearchKeys":      "todo P15-3",
-	"operators_storage.go:next":                      "todo P15-3",
-	"operators_storage.go:updateWithFrom":            "todo P17-1",
-	"operators_storage.go:deleteWithUsing":           "todo P17-1",
-	"operators_generated.go:applyDefaultsForMissing": "todo P15-3",
-	"operators_generated.go:evalGenFuncCall":         "todo P15-3",
 }
 
 // TestEvaluationErrorsAreNotSwallowed fails when the error of an expression

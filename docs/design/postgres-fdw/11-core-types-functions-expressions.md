@@ -38,7 +38,7 @@ Everything here is core work without mention of foreign tables, except §13 (val
     INSERT INTO u VALUES (1, 'new') ON CONFLICT (k) DO NOTHING;   -- PostgreSQL: 55P03; goopg: INSERT 0 1
     -- after COMMIT or ROLLBACK of session 1 the primary key 1 is there twice
 
-75 of 75 runs, PostgreSQL 0 of 75: DO NOTHING and DO UPDATE; `lock_timeout`, `statement_timeout` and `pg_cancel_backend`; session 1 updating, deleting, changing the key or having
+(Fixed for ON CONFLICT with P15-0a.) 75 of 75 runs, PostgreSQL 0 of 75: DO NOTHING and DO UPDATE; `lock_timeout`, `statement_timeout` and `pg_cancel_backend`; session 1 updating, deleting, changing the key or having
 inserted it; commit or rollback; READ COMMITTED and REPEATABLE READ; partitioned table; second unique index. Without an interruption it does not occur (0 of 15).
 
 **Cause.** `probeArbiterWaiting` (`executor/operators_upsert.go:1021-1024`) answers a failed `WaitForXID` with "no conflict, no error". `applyInsert` leaves the arbiter index out of its
@@ -55,8 +55,15 @@ script then equal PostgreSQL, with its messages.
 | SELECT ... FOR UPDATE (`operators_lockrows.go:1670`) | returns the old row at once, without a lock on it | 57014 |
 | INSERT of the key (`operators_storage.go:10530`) | 23505 instead of 57014 | 57014 |
 
-Read as the same mistake, not run: `operators_storage.go:329`, `operators_lockrows.go` 1626, 1817, 2659. Every site returns `statementCanceled`. The comments say that the silent end serves connections that close and the drain of the isolation runner,
-so the isolation tests must run.
+(Fixed with P15-0b, together with the sites that were only read as the same mistake: the wait for a catalog row, both waits of `operators_lockrows.go`, the foreign key waits, the speculative
+token, `VACUUM`'s ACL wait and `CREATE`/`DROP INDEX CONCURRENTLY`.) Every site returns `statementCanceled`, whatever ended the wait. A closed connection gets the same error; there is nobody to read it.
+
+**Found while testing it, fixed with it** (all compared with PostgreSQL):
+
+- A plain INSERT of a key whose row an open transaction has deleted or updated answered 23505 at once; `_bt_check_unique` waits for that transaction and decides then.
+- In REPEATABLE READ and SERIALIZABLE the duplicate found after the wait was 40001; PostgreSQL reports 23505.
+- `SELECT ... FOR SHARE` did not wait for an uncommitted UPDATE that leaves the keys alone.
+- `WaitForXID` and the speculative token broadcast without the mutex, so a cancel between test and sleep was lost and the wait ended only with the next broadcast.
 
 ## 2. Static function resolution
 

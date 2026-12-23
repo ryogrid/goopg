@@ -880,7 +880,7 @@ func executeSQLRoutine(r *catalog.Routine, args []Datum, ctx *Context, pos int) 
 	// started (changing CmdID mid-plan would make the outer UPDATE see CTE
 	// writes it must not see).
 	defer func() {
-		if ctx != nil {
+		if ctx != nil && ctx.cmdCounterExt == nil {
 			ctx.cmdCounter = child.cmdCounter
 		}
 	}()
@@ -1051,7 +1051,7 @@ func executeSQLProcedureCore(r *catalog.Routine, args []Datum, ctx *Context, pos
 	// M0129-S8.3h: sync parent command counter after procedure body runs.
 	// Only cmdCounter is synced, NOT CmdID — see executeSQLRoutine.
 	defer func() {
-		if ctx != nil {
+		if ctx != nil && ctx.cmdCounterExt == nil {
 			ctx.cmdCounter = child.cmdCounter
 		}
 	}()
