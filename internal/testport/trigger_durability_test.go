@@ -145,3 +145,40 @@ c2|tf|O|`
 		t.Errorf("a condition that goopg stored as text: %v", err)
 	}
 }
+
+// TestPort_TriggersOnStandby: a running standby follows the triggers of its
+// primary, so that they fire as soon as it is promoted.
+func TestPort_TriggersOnStandby(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts servers")
+	}
+	repo := repoRoot(t)
+	primary := tapnode.NewGoopg(t, repo, "primary")
+	primary.Start()
+	standby := tapnode.InitFromBackupGoopg(t, repo, "standby", primary, primary.Backup("bkp"), true)
+	standby.Start()
+	catchup := func() {
+		t.Helper()
+		lsn := primary.SafePSQL("postgres", "SELECT pg_current_wal_lsn()")
+		if !primary.PollQueryUntil("postgres", "SELECT count(*) = 1 FROM pg_stat_replication WHERE state = 'streaming' AND '"+lsn+"'::pg_lsn <= replay_lsn", "t") {
+			t.Fatalf("the standby did not replay %s", lsn)
+		}
+	}
+	primary.SafePSQL("postgres", triggerFunction+`CREATE TABLE t (a int);
+CREATE TRIGGER t1 BEFORE INSERT ON t FOR EACH ROW WHEN (new.a > 1) EXECUTE FUNCTION tf(); CREATE TRIGGER t2 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf(); CREATE TRIGGER t3 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()`)
+	catchup()
+	const list = "SELECT string_agg(tgname || tgenabled, ' ' ORDER BY tgname) FROM pg_trigger"
+	if got := standby.SafePSQL("postgres", list); got != "t1O t2O t3O" {
+		t.Errorf("standby: %q", got)
+	}
+	primary.SafePSQL("postgres", "DROP TRIGGER t2 ON t; ALTER TABLE t DISABLE TRIGGER t3")
+	catchup()
+	if got := standby.SafePSQL("postgres", list); got != "t1O t3D" {
+		t.Errorf("standby after DROP and DISABLE: %q", got)
+	}
+	primary.Stop("fast")
+	standby.Promote()
+	if got := standby.SafePSQL("postgres", "INSERT INTO t VALUES (1), (2); SELECT string_agg(t, ' ') FROM log"); got != "t1" {
+		t.Errorf("fired after the promotion: %q", got)
+	}
+}
