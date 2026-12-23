@@ -50,6 +50,10 @@ func (n *Node) TryStart() error {
 			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 			err = n.p.WaitReady(ctx, 90*time.Second)
 			cancel()
+			if err != nil {
+				// The port was open for a moment before the startup failed.
+				_ = n.p.Kill()
+			}
 		}
 	}
 	if err == nil {
