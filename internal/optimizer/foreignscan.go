@@ -300,6 +300,9 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 		return it, nil, false
 	}
 	cat = ViewCatalog(cat, view)
+	if st := planStateOf(cat); st != nil {
+		st.prune.views = true
+	}
 	known := func(b parser.RangeVar) bool {
 		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[b.Name] != nil {
 			return false

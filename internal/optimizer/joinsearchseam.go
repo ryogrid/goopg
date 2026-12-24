@@ -982,6 +982,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		pruned = pruned || scans[i] != whole
 	}
 	if pruned {
+		planStateOf(cat).stopWhenPruned()
 		ctx.renumberMembers(scans)
 	}
 	for _, lk := range outerLinks {
