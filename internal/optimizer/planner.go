@@ -12322,6 +12322,9 @@ func firstAggregatePos(e parser.Expr) int {
 // the caret must point at the expression's start, e.g. "in an aggregate with
 // DISTINCT, ORDER BY expressions must appear in argument list" (parse_clause.c:
 // parser_errposition(pstate, exprLocation(tle->expr))). M0134-0001 P3b.
+// ExprLocation is exprLocationPos for other packages.
+func ExprLocation(e parser.Expr) int { return exprLocationPos(e) }
+
 func exprLocationPos(e parser.Expr) int {
 	switch x := e.(type) {
 	case *parser.BinaryOp:

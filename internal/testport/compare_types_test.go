@@ -24,3 +24,6 @@ func TestPort_CompareTimestamptz(t *testing.T) { runCompareScript(t, "compare_ti
 
 // TestPort_CompareFloat4: float4 with float8 and numeric.
 func TestPort_CompareFloat4(t *testing.T) { runCompareScript(t, "compare_float4") }
+
+// TestPort_ExecuteParams: the arguments of EXECUTE and their types.
+func TestPort_ExecuteParams(t *testing.T) { runCompareScript(t, "execute_params") }
