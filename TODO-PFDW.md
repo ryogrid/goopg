@@ -235,16 +235,16 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
 - [x] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
 - [x] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
-- [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
+- [x] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
 - [x] P14-47 Names without a schema in views, defaults, checks, policies and other stored expressions are looked up in the search path of the session that runs them, not fixed at creation: a view can return the rows of another table with its owner's rights, and foreign functions can run with the caller's rights (with P14-42)
 - [ ] P14-48 Functions, aggregates, enum and composite types outside of the search path are found without a schema; `pg_temp.x` and `information_schema.tables` do not exist; a function RETURNS SETOF s.t fails when called; PREPARE and CREATE FUNCTION do not check that tables exist; ROWS FROM drops the schema of a function
-- [ ] P14-49 A column of a composite type (`CREATE TABLE x(c t)`) has atttypid text in pg_attribute, so \d shows text
+- [x] P14-49 A column of a composite type (`CREATE TABLE x(c t)`) has atttypid text in pg_attribute, so \d shows text
 - [ ] P14-51 DROP FUNCTION ignores the operators that use the function (without CASCADE no error, with it they are left): every later use of an operator of that name fails with 0A000
 - [x] P14-52 A sequence goes on 32 values later after a clean stop
 - [x] P14-53 The walsender filters changes by the publications as they are when it decodes, not as they were at the change: after ALTER PUBLICATION, rows that the subscriber had not received yet are lost, or rows of other tables are sent
 - [ ] P14-59 DROP OWNED drops a function but leaves the operators that use it; CREATE FUNCTION does not check the operators in a SQL body
 - [ ] P14-60 A view with `pg_relation_size('s.t')` asks the reader for USAGE on s
-- [ ] P14-61 After `ALTER SCHEMA ... RENAME`, the CHECK and the default of the schema's domains are not used for columns until the next restart: violating values are stored
+- [x] P14-61 After `ALTER SCHEMA ... RENAME`, the CHECK and the default of the schema's domains are not used for columns until the next restart: violating values are stored
 - [ ] P14-63 The registry of user aggregates has one entry per name: CREATE AGGREGATE replaces an aggregate of this name in any schema and database without an error, also another user's; overloads replace each other
 - [x] P14-64 A function made in pg_temp stays after the session, and is in pg_catalog after a restart: another user's unqualified call runs it with their rights
 - [x] P14-65 An ordinary role could store superuser-only parameters for itself (`ALTER ROLE joe SET session_replication_role`), which were in effect after its next login
@@ -275,7 +275,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
 - [x] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
 - [x] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
-- [ ] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
+- [x] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
 - [x] P14-62 An UPDATE or DELETE that waited for a non-HOT update of the row could change nothing and report success (about 1 of 50000 with 25 clients on one row)
 - [x] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [x] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
