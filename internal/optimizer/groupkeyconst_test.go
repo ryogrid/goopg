@@ -85,6 +85,15 @@ func TestRedundantConstGroupKeyIsPruned(t *testing.T) {
 	if all == nil || len(all.GroupExprs) != 0 || !all.GroupedNoKeys {
 		t.Error("with every key pinned all keys are pruned and the aggregate stays grouped (GroupedNoKeys)")
 	}
+	// It is costed as PG's AGG_SORTED: it can start with its input.
+	if in := legacyDisplayCostOf(all.Child); all.StartupCost != in.StartupCost || all.TotalCost <= in.TotalCost {
+		t.Errorf("keyless grouped aggregate costs %v..%v over an input of %v..%v",
+			all.StartupCost, all.TotalCost, in.StartupCost, in.TotalCost)
+	}
+	group := findAggregateGK(planSQL(t, cat, "SELECT ax FROM a WHERE ax = 1 GROUP BY ax"))
+	if in := legacyDisplayCostOf(group.Child); group.TotalCost != in.TotalCost {
+		t.Errorf("Group costs %v over an input of %v", group.TotalCost, in.TotalCost)
+	}
 
 	or := findAggregateGK(planSQL(t, cat, "SELECT ax, ay, count(*) FROM a WHERE ax = 1 OR ay = 2 GROUP BY ax, ay"))
 	if or == nil || len(or.GroupExprs) != 2 {

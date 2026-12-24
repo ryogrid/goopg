@@ -110,6 +110,8 @@ type ForeignScan struct {
 	// member marks a member of an appendrel: the query names its columns
 	// through the parent, unless renamed says that an alias list intervenes.
 	member, renamed bool
+	// parentName is the name of that parent in the query.
+	parentName string
 	// barrier keeps the conditions of a query apart from those of the view the
 	// scan is in (security_barrier).
 	barrier bool
@@ -194,6 +196,9 @@ func memberLeaf(cat catalog.Catalog, scan *SeqScan, rv parser.RangeVar, scope *r
 	if fs, ok := n.(*ForeignScan); ok {
 		fs.NeedCtid = scope.foreignCtidWants(rv.Alias, rv.Name)
 		fs.member, fs.renamed = true, len(rv.Columns) > 0
+		if fs.parentName = strings.ToLower(rv.Alias); fs.parentName == "" {
+			fs.parentName = strings.ToLower(rv.Name)
+		}
 		if st := planStateOf(cat); st != nil && len(st.lock.clauses) > 0 {
 			name := rv.Alias
 			if name == "" {
@@ -214,7 +219,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
 	restoreScope := hideStatementScope(cat)
-	restoreUsage := ignoreSchemaUsage(cat)
+	restoreUsage, restoreWatch := ignoreSchemaUsage(cat), pauseWatch(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
 		st.viewOwner, st.viewOwnerSet = 0, false
@@ -225,6 +230,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier
 		restoreScope()
 		restoreUsage()
+		restoreWatch()
 	}
 }
 

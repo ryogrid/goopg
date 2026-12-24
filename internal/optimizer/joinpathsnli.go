@@ -221,6 +221,9 @@ func nestloopResidualClauses(clauses []*restrictInfo, innerPath *Path, innerReli
 // shared by the costing side and the building side, rather than two that could
 // drift into a clause charged twice or enforced never (rule #2).
 func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
+	if p != nil && p.Kind == PathAppendMember {
+		return probeEnforcedClauses(p.Children[0])
+	}
 	if p != nil && p.Kind == PathParamAppend {
 		// M0146-0049: a clause is enforced by the Append when EVERY member
 		// probe enforces it — each member's clauses keep the leaf's
@@ -327,6 +330,12 @@ func addNLIPaths(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costParams,
 	// emit them (Q13 dropped its 50,000 zero-order customers, 34→33 rows).
 	if !nestJoinOK(jt) {
 		noteNLIPathGate(jt, "jointype-right")
+		return
+	}
+	// A probe of the inner side finds a row once for every duplicate; upstream
+	// joins with the unique-ified cheapest path only (match_unsorted_outer).
+	if uniq == uniqueSideInner {
+		noteNLIPathGate(jt, "unique-inner")
 		return
 	}
 	// match_unsorted_outer (joinpath.c) builds nested loops over EVERY path
@@ -810,8 +819,12 @@ func nliMemoizeCandidate(s *searchCtx, outer *RelOptInfo, o, i *Path, cp costPar
 	if i != nil && i.Kind == PathHashJoin {
 		return nil
 	}
+	var leafQuals []*restrictInfo
+	if i != nil && i.Kind == PathPrebuilt {
+		leafQuals, residual = residual, nil
+	}
 	if innerUnique && (i == nil || i.RequiredOuter == 0 || len(residual) > 0) {
 		return nil
 	}
-	return getMemoizePath(s, outer, o, i, cp)
+	return getMemoizePath(s, outer, o, i, leafQuals, cp)
 }

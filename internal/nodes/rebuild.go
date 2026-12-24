@@ -21,6 +21,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/sqlkeywords"
 )
 
 // Rebuild converts a canonical scalar IR node back into a goopg default-
@@ -297,7 +298,12 @@ func rebuildFuncExprWith(f *FuncExpr, rec func(Node) (parser.Expr, error)) (pars
 		}
 		args = append(args, arg)
 	}
-	return &parser.FuncCall{Name: parser.ObjectName{Name: name}, Args: args}, nil
+	fn := parser.ObjectName{Name: name}
+	if !sqlkeywords.IsReservedForQuoting(name) { // CURRENT_USER is no function name
+		// A function of the same name may be first in search_path.
+		fn.Schema = "pg_catalog"
+	}
+	return &parser.FuncCall{Name: fn, Args: args}, nil
 }
 
 // rebuildRelabelType reconstructs a RELABELTYPE. The forward path emits two forms,

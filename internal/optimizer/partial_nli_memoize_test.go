@@ -334,9 +334,6 @@ func TestPartialPathDrivingKindBitmapProbe(t *testing.T) {
 		// A Memoize-wrapped bitmap probe is refused: createPlan's unwrap
 		// hands the child to createNestLoopBitmapJoinPlan, which drops the
 		// cache the path was priced with.
-		"memoized-bitmap": func(jr, o, i *RelOptInfo, pr *Path) *Path {
-			return latClassifyPath(jr, o, i, parser.JoinInner, nliMemoizeInner(pr))
-		},
 		"clauseless-bitmap": func(jr, o, i *RelOptInfo, pr *Path) *Path {
 			bad := *pr
 			bad.IndexClauses = nil

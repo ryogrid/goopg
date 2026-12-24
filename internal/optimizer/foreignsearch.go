@@ -568,13 +568,10 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		return out
 	}
-	alias := strings.ToLower(scan.Alias)
-	if alias == "" {
-		alias = strings.ToLower(scan.Table.Name)
-	}
-	key := scan.needKey
+	alias, key := scan.nameInQuery(), scan.needKey
+	anyName := scan.member && (scan.parentName == "" || key == "")
 	mine := func(qual string) bool {
-		return qual == "" || qual == alias || qual == key || scan.member
+		return qual == "" || qual == alias || qual == key || anyName
 	}
 	reads := func(r *foreignRefs, i int) bool {
 		for q := range r.cols[strings.ToLower(scan.schema[i].Name)] {
@@ -592,7 +589,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		// The name of a relation is a reference to its row.
 		for name := range r.cols {
-			if r.cols[name][""] && (name == alias || scan.member) && !schemaHasColumn(scan.schema, name) {
+			if r.cols[name][""] && (name == alias || anyName) && !schemaHasColumn(scan.schema, name) {
 				return true
 			}
 		}
@@ -628,6 +625,17 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 	}
 	return out
+}
+
+// nameInQuery is the name by which the query refers to the scan's columns.
+func (n *ForeignScan) nameInQuery() string {
+	switch {
+	case n.member && n.parentName != "":
+		return n.parentName
+	case n.Alias != "":
+		return strings.ToLower(n.Alias)
+	}
+	return strings.ToLower(n.Table.Name)
 }
 
 func schemaHasColumn(s Schema, name string) bool {

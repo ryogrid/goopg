@@ -6,7 +6,8 @@ Where it disagrees with an area document, this one is right.
 ## 1. Scope
 
 The entries P7, P9/P10, "Existing goopg defects ..." and both P13-1 entries of `TODO-PFDW.md`, and the defects that the investigation found in the same code. Most are defects of the core that show on local tables.
-Not part of it: P15-17 (remaining built-ins by family) and P17-13 (`partition_bounds_merge`). No entry of the task needs them; they stay in the documents as notes.
+Not part of it: P15-17 (remaining built-ins by family). No entry of the task needs it; it stays in the documents as a note. P17-13
+(`partition_bounds_merge`) came back with the goal of sharding: S-3b in [16](16-sharding.md) §8.
 
 ## 2. Owners of shared changes
 

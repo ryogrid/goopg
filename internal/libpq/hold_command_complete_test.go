@@ -60,3 +60,18 @@ func TestHoldCommandComplete(t *testing.T) {
 		}
 	}
 }
+
+// TestErrorResponseIsSentBeforeAbort: the client sees the error before the abort
+// has done its work.
+func TestErrorResponseIsSentBeforeAbort(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewFrameWriter(&buf)
+	seen := ""
+	w.OnErrorSent = func() { seen = frameTypes(t, buf.Bytes()) }
+	if err := w.WriteErrorResponse([]ErrorField{{Code: FieldMessage, Value: "m"}}); err != nil {
+		t.Fatal(err)
+	}
+	if seen != "E" {
+		t.Errorf("sent before the abort: %q", seen)
+	}
+}

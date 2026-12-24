@@ -51,6 +51,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1159,7 +1160,7 @@ func (s *Server) removeDatabasePhysicalDirectory(oid uint32) {
 // whole new database registration/directory, but rollbackTemplateCopy keeps
 // the in-memory catalog's per-oid namespace map from carrying a half-copied
 // table set even for that brief window.
-func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table, objects *catalog.TemplateObjects) error {
+func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Table, objects *catalog.TemplateObjects, numbers executor.StoredNumbers) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1187,6 +1188,10 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// NOT NULL and CHECK constraints, relfilenode, reloptions
 		// (M0149-0029a; before, only the name and columns were carried).
 		newTbl := cloneTemplateTable(srcTbl, newOid, objects)
+		if err := numbers.Table(newTbl); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("cloning table %q: %w", srcTbl.Name, err)
+		}
 		im.CopyObjectACL(catalog.ObjectACLKey(srcOid, srcTbl.OID), catalog.ObjectACLKey(newOid, newTbl.OID))
 		if err := im.TryRegisterUserTable(newTbl, newOid); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1212,6 +1217,10 @@ func (s *Server) copyTemplateTables(srcOid, newOid uint32, tables []*catalog.Tab
 		// dbcommands.c), indexes included. M0149-0029a.
 		for _, srcIdx := range indexesByTable[srcTbl.OID] {
 			newIdx := cloneTemplateIndex(srcIdx, newTbl, newOid)
+			if err := numbers.Index(newIdx); err != nil {
+				s.rollbackTemplateCopy(newOid)
+				return fmt.Errorf("cloning index %q: %w", srcIdx.Name, err)
+			}
 			if err := im.RegisterClonedIndex(newIdx, newOid); err != nil {
 				s.rollbackTemplateCopy(newOid)
 				return fmt.Errorf("cloning index %q: %w", srcIdx.Name, err)
@@ -1250,6 +1259,7 @@ func cloneTemplateTable(src *catalog.Table, newOid uint32, objects *catalog.Temp
 	t.Triggers = cloneTemplateTriggers(src, src.OID, objects)
 	t.InternalTriggers = append([]catalog.Trigger(nil), src.InternalTriggers...)
 	t.Policies = append([]catalog.PolicyInfo(nil), src.Policies...)
+	t.PartitionKeyExprs = append([]parser.Expr(nil), src.PartitionKeyExprs...)
 	t.Rules = append([]catalog.RuleInfo(nil), src.Rules...)
 	t.ForeignOptions = append([]string(nil), src.ForeignOptions...)
 	t.ToastReloptions = append([]string(nil), src.ToastReloptions...)
@@ -1326,19 +1336,16 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 		payload.DBOid = newOid
 		executor.RestoreSequenceFromWAL(payload)
 		executor.CreateSequenceCatalogRelation(im, seqObjName, name, newOid)
-		// As CREATE SEQUENCE stores it: the pg_class row, by which a restart
-		// finds the sequence, then its definition.
+		// The pg_class row, by which a restart finds the sequence. For its
+		// definition see storeTemplateSequences.
 		if err := s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
 			if seqTbl, ok := im.LookupTable(seqObjName, newOid); ok {
 				if srcTbl, ok := im.LookupTable(seqObjName, srcOid); ok {
 					seqTbl.Unlogged = srcTbl.Unlogged
 					copyRelationOwner(im, srcTbl, seqTbl)
 				}
-				if err := executor.SyncTableToCatalogHeap(ectx, seqTbl); err != nil {
-					return err
-				}
+				return executor.SyncTableToCatalogHeap(ectx, seqTbl)
 			}
-			executor.WALLogSequenceState(ectx, name)
 			return nil
 		}); err != nil {
 			s.rollbackTemplateCopy(newOid)
@@ -1346,6 +1353,21 @@ func (s *Server) copyTemplateSequences(srcOid, newOid uint32, sequences []execut
 		}
 	}
 	return nil
+}
+
+// storeTemplateSequences writes the definitions of the copied sequences, and
+// which column owns them: the tables must be there.
+func (s *Server) storeTemplateSequences(newOid uint32, sequences []executor.SeqInfo) error {
+	return s.runCopiedCatalogHeapTxn(newOid, func(ectx *executor.Context) error {
+		for _, si := range sequences {
+			name := si.Name
+			if si.Schema != "" && si.Schema != "public" {
+				name = si.Schema + "." + si.Name
+			}
+			executor.WALLogSequenceState(ectx, name)
+		}
+		return nil
+	})
 }
 
 // copyTemplateViews clones each of the template's plain (non-materialized)
@@ -1395,6 +1417,27 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table, object
 		newTbl.Triggers = cloneTemplateTriggers(srcView, newTbl.OID, objects)
 		newTbl.Rules = append([]catalog.RuleInfo(nil), srcView.Rules...)
 		copyRelationOwner(im, srcView, newTbl)
+	}
+	return nil
+}
+
+// storeTemplateViews writes the rows of the views, once all relations of the new
+// database have their OIDs.
+func (s *Server) storeTemplateViews(newOid uint32, views []*catalog.Table, numbers executor.StoredNumbers) error {
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	for _, srcView := range views {
+		newTbl, ok := im.LookupTable(srcView.ExplicitName(), newOid)
+		if !ok {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("the copy of view %q is lost", srcView.Name)
+		}
+		if err := numbers.Table(newTbl); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("cloning view %q: %w", srcView.Name, err)
+		}
 		if err := s.syncCopiedTableCatalogHeap(newOid, newTbl); err != nil {
 			s.rollbackTemplateCopy(newOid)
 			return fmt.Errorf("syncing catalog heap for view %q: %w", srcView.Name, err)
@@ -1402,6 +1445,37 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table, object
 	}
 	return nil
 }
+// templateNumbers are the OIDs of the objects of the database dst that are copies
+// of those of src, by the latter.
+func (s *Server) templateNumbers(src, dst uint32, objects *catalog.TemplateObjects) executor.StoredNumbers {
+	numbers := executor.StoredNumbers{}
+	if objects != nil {
+		for from, to := range objects.OIDs {
+			if from.Class == catalog.ProcedureRelationId {
+				numbers[from.OID] = to
+			}
+		}
+	}
+	if im, ok := s.cfg.Catalog.(*catalog.InMemory); ok {
+		for _, t := range im.UserRelations(dst) {
+			if from, ok := im.LookupTable(t.ExplicitName(), src); ok {
+				numbers[from.OID] = t.OID
+			}
+		}
+		if rs := im.Routines(); rs != nil {
+			for _, r := range rs.List() {
+				if r.DBOid == dst {
+					r.ArgDefaults = slices.Clone(r.ArgDefaults)
+					for i := range r.ArgDefaults {
+						r.ArgDefaults[i] = numbers.Text(r.ArgDefaults[i])
+					}
+				}
+			}
+		}
+	}
+	return numbers
+}
+
 // copyTemplateMatViews clones each of the template's materialized views into
 // newOid. A materialized view combines both siblings above: like
 // copyTemplateTables, it owns real heap storage (execCreateMatView's
@@ -1416,7 +1490,7 @@ func (s *Server) copyTemplateViews(newOid uint32, views []*catalog.Table, object
 // internal/initdb/matview_ddl_recovery.go's replay locates the reloaded
 // table via LookupTableByOIDAllDBs, which is dbOid-agnostic and needs no
 // changes for a copy living under a different dbOid than its source.
-func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog.Table) error {
+func (s *Server) copyTemplateMatViews(newOid uint32, matViews []*catalog.Table) error {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok {
 		// No concrete InMemory catalog to clone into (some test/embedded
@@ -1447,6 +1521,27 @@ func (s *Server) copyTemplateMatViews(srcOid, newOid uint32, matViews []*catalog
 		newTbl.View = srcMV.View
 		newTbl.ViewDef = srcMV.ViewDef
 		copyRelationOwner(im, srcMV, newTbl)
+	}
+	return nil
+}
+
+// storeTemplateMatViews copies their files and writes their rows, as
+// storeTemplateViews does.
+func (s *Server) storeTemplateMatViews(srcOid, newOid uint32, matViews []*catalog.Table, numbers executor.StoredNumbers) error {
+	im, ok := s.cfg.Catalog.(*catalog.InMemory)
+	if !ok {
+		return nil
+	}
+	for _, srcMV := range matViews {
+		newTbl, ok := im.LookupTable(srcMV.ExplicitName(), newOid)
+		if !ok {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("the copy of materialized view %q is lost", srcMV.Name)
+		}
+		if err := numbers.Table(newTbl); err != nil {
+			s.rollbackTemplateCopy(newOid)
+			return fmt.Errorf("cloning materialized view %q: %w", srcMV.Name, err)
+		}
 		oldRel := storage.RelFileNode{DBOid: srcOid, RelOid: srcMV.FileOID(), Fork: storage.MainFork}
 		newRel := storage.RelFileNode{DBOid: newOid, RelOid: newTbl.FileOID(), Fork: storage.MainFork}
 		if err := s.copyTemplateRelationFile(oldRel, newRel); err != nil {
@@ -2054,51 +2149,37 @@ func (s *Server) tryHandleDatabaseDDLWith(st *ddlCallState, sql string, liveDBNa
 			s.removeDatabasePhysicalDirectory(oid)
 			return true, "", cerr
 		}
-		if len(tmplTables) > 0 {
-			// M0122-0007 4e (last item): copy the template's relation files +
-			// register fresh catalog.Table entries under the new dbOid BEFORE
-			// the WAL append below makes the CREATE durable — same physical-
-			// artifact-before-commit ordering as createDatabasePhysicalDirectory.
-			if cerr := s.copyTemplateTables(srcOid, oid, tmplTables, tmplObjects); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		// The relations with an OID of their own come first: the expressions of
+		// the tables and views hold the OIDs of what they name.
+		cerr = s.copyTemplateSequences(srcOid, oid, tmplSequences)
+		if cerr == nil {
+			cerr = s.copyTemplateViews(oid, tmplViews, tmplObjects)
 		}
-		if len(tmplSequences) > 0 {
-			// M0122-0007 4e follow-up 41: sequences have no relation file, so
-			// this runs independently of the table-copy branch above (a
-			// template can contain either, both, or neither).
-			if cerr := s.copyTemplateSequences(srcOid, oid, tmplSequences); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		if cerr == nil {
+			cerr = s.copyTemplateMatViews(oid, tmplMatViews)
 		}
-		if len(tmplViews) > 0 {
-			// M0122-0007 4e follow-up 42: plain views have no relation file
-			// either, so this runs independently of the table/sequence-copy
-			// branches above (a template can contain any combination).
-			if cerr := s.copyTemplateViews(oid, tmplViews, tmplObjects); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		numbers := s.templateNumbers(srcOid, oid, tmplObjects)
+		// M0122-0007 4e (last item): copy the template's relation files +
+		// register fresh catalog.Table entries under the new dbOid BEFORE
+		// the WAL append below makes the CREATE durable — same physical-
+		// artifact-before-commit ordering as createDatabasePhysicalDirectory.
+		if cerr == nil {
+			cerr = s.copyTemplateTables(srcOid, oid, tmplTables, tmplObjects, numbers)
 		}
-		if len(tmplMatViews) > 0 {
-			// M0122-0007 4e follow-up 43: a materialized view needs its
-			// relation file physically copied like a plain table, so this
-			// runs independently of (but after) the table-copy branch above
-			// — same physical-artifact-before-commit ordering.
-			if cerr := s.copyTemplateMatViews(srcOid, oid, tmplMatViews); cerr != nil {
-				s.rollbackTemplateCopy(oid)
-				_ = cat.DropDatabase(name)
-				s.removeDatabasePhysicalDirectory(oid)
-				return true, "", cerr
-			}
+		if cerr == nil && len(tmplSequences) > 0 {
+			cerr = s.storeTemplateSequences(oid, tmplSequences)
+		}
+		if cerr == nil {
+			cerr = s.storeTemplateViews(oid, tmplViews, numbers)
+		}
+		if cerr == nil {
+			cerr = s.storeTemplateMatViews(srcOid, oid, tmplMatViews, numbers)
+		}
+		if cerr != nil {
+			s.rollbackTemplateCopy(oid)
+			_ = cat.DropDatabase(name)
+			s.removeDatabasePhysicalDirectory(oid)
+			return true, "", cerr
 		}
 		if cerr := s.storeTemplateObjects(srcOid, oid, name, tmplObjects); cerr != nil {
 			s.rollbackTemplateCopy(oid)

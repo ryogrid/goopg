@@ -466,10 +466,10 @@ func btIndexHeapAllIndexed(x *optimizer.FuncCall, slot SlotView, ctx *Context, i
 		}
 		cols[i] = col
 	}
-	keyExprs := resolveIndexKeyExprs(ctxPlanCatalog(ctx), tbl, idx)
+	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(ctx), tbl, idx)
 	var predExpr optimizer.Expr
 	if idx.HasPredicate {
-		predExpr, _ = optimizer.ResolveIndexPredicateOf(ctxPlanCatalog(ctx), idx, tbl)
+		predExpr, _ = optimizer.ResolveIndexPredicateOf(storedPlanCatalog(ctx), idx, tbl)
 	}
 
 	sctx := mmgr.Acquire(ctx.Mctx, mmgr.KindExpr)

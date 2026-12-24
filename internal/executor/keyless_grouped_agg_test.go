@@ -78,6 +78,26 @@ func TestKeylessGroupedAggregateParallel(t *testing.T) {
 	if !strings.Contains(joined, "Finalize GroupAggregate") || !strings.Contains(joined, "Partial GroupAggregate") || strings.Contains(joined, "Group Key") {
 		t.Fatalf("want PG's keyless Finalize/Partial GroupAggregate pair, got:\n%s", joined)
 	}
+	// PG 18.3: AGG_SORTED without columns starts with its input's first row, in
+	// both halves; so does the Group of a query without aggregates.
+	for _, q := range []struct {
+		sql  string
+		want []string
+	}{
+		{"SELECT avg(v) FROM cp WHERE k = 4 GROUP BY k", []string{"Finalize GroupAggregate  (cost=0.00..", "Partial GroupAggregate  (cost=0.00.."}},
+		{"SELECT count(*) FROM cp WHERE k = 4 GROUP BY k", []string{"Finalize GroupAggregate  (cost=0.00..", "Partial GroupAggregate  (cost=0.00.."}},
+		{"SELECT k FROM cp WHERE k = 4 GROUP BY k", []string{"Group  (cost=0.00..193.17 ", "Gather  (cost=0.00..193.17 "}},
+	} {
+		var plan strings.Builder
+		for _, r := range drainPlanRows(t, ctx, planWithSettings(t, ctx, "EXPLAIN "+q.sql, ps)) {
+			plan.WriteString(r[0].StringValue() + "\n")
+		}
+		for _, want := range q.want {
+			if !strings.Contains(plan.String(), want) {
+				t.Errorf("%s: no %q in\n%s", q.sql, want, plan.String())
+			}
+		}
+	}
 	if rows := drainPlanRows(t, ctx, planWithSettings(t, ctx, "SELECT avg(v) FROM cp WHERE k = 77 GROUP BY k", ps)); len(rows) != 0 {
 		t.Errorf("empty filter under the split: %d rows, want 0", len(rows))
 	}

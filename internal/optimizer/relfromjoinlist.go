@@ -226,6 +226,8 @@ type joinlistRel struct {
 	// that is the slice's gate. nil for a leaf item, which has no searched
 	// rel of its own.
 	rel *RelOptInfo
+	// partition makes the partitioning of rel for the enclosing problem.
+	partition func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
 	// lo, hi is the half-open range of FROM items this rel covers. Contiguity
 	// is an invariant, checked where it is established.
 	lo, hi int
@@ -652,6 +654,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		if it.rel != nil && it.rel.foreign != nil && it.rel.foreign.Join != nil {
 			s.findRel(RelSet(1) << uint(i)).foreign = it.rel.foreign
 		}
+		s.findRel(RelSet(1) << uint(i)).partItem = it.partition
 	}
 	hasForeign, err := s.sizeForeignRels(prob.cat)
 	if err != nil {
@@ -875,6 +878,8 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 				if qual == "" && id.table != nil {
 					qual = id.table.Name
 				}
+			} else if so, _ := appendRelLeafNode(scans[i]); so != nil && setOpExpandsTableHierarchy(so) {
+				qual = so.AppendRelName // childNeededColumns has the same name
 			}
 			if prob.outputColsKnown && prob.outputCols != nil {
 				// Either set can hold a name for the sake of another relation,
@@ -894,6 +899,10 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 	// M0146-0148: the sub-problem's ordered runner-up paths, rebuilt on
 	// demand by the enclosing problem (baseRelInfo.subproblemAlts).
 	alts := func() []Node { return subproblemAltTrees(p, node, base, width, fill) }
+	var partition func(s *searchCtx, rel *RelOptInfo, i int) *relPartition
+	if len(items) > 1 && p.Rel != nil && p.Rel.part != nil {
+		partition = p.Rel.part.asItem(s, p.Rel, func(m *Path) Node { return buildSubproblemAltTree(m, base, width, fill) })
+	}
 	return joinlistRel{
 		// The hole-filler licenses a PADDED boundary slot for exactly the
 		// coordinates a narrowed leaf legitimately dropped. Take2 P4-01
@@ -914,6 +923,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		// this boundary performs (file header; ledgered).
 		binding: rangeBinding{offset: base},
 		info:    baseRelInfo{bindingIdx: -1, sourceIdx: -1, subproblemAlts: alts, subproblemBaseRows: baseRows, subproblemBaseVars: baseVars},
+		partition: partition,
 		lo:      lo,
 		hi:      hi,
 		// R21 slice 1: the chosen path's parent rel — the search's own

@@ -263,6 +263,11 @@ func resolveBaseColumn(idx int, child Node) (baseColumnRef, bool) {
 		// Heap-fetching probe: output schema is the table's column order,
 		// same as *SeqScan.
 		return baseColumnOfTable(x, x.Table, x.UniqueKeys, idx)
+	case *BitmapHeapScan:
+		// The table's column order, too. Without this arm a grouping or join
+		// column fell back to the default distinct count as soon as its
+		// relation was read through a bitmap.
+		return baseColumnOfTable(x, x.Table, nil, idx)
 	// R63 (M1-display): unlike *IndexScan, the IOS leaf's output schema is
 	// the narrowed `Covered` projection (plan.go), not the table's column
 	// order, so `idx` must be remapped through `Covered[idx].Name` first —

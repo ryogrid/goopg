@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"slices"
@@ -296,11 +297,11 @@ func (o *ddlOp) commentOnNamed(s *parser.CommentOnStmt) error {
 		if ferr != nil {
 			return ferr
 		}
-		owner := uint32(catalog.BootstrapSuperuserOID) // of a built-in one
+		owner := cmp.Or(im.BuiltinProcOwners(d.dbOid)[f.oid], catalog.BootstrapSuperuserOID)
 		if f.r != nil {
-			owner = d.routineMember(f.r).owner
+			owner = f.r.OwnerOrDefault()
 		} else if f.agg != nil {
-			owner = d.aggregateMember(f.agg).owner
+			owner = f.agg.OwnerOrDefault()
 		}
 		class, oid, err = pgProcRelOID, f.oid, mustOwn(owner)
 	case "operator", "operator class", "operator family", "text search configuration", "text search dictionary":
