@@ -737,10 +737,10 @@ func runtimeKeyFits(col, val catalog.Type) bool {
 	if sameKeyType(val, col) {
 		return true
 	}
-	if col.IsArray || val.IsArray || catalog.TypeNameToOID(col.Name) == 0 || catalog.TypeNameToOID(val.Name) == 0 {
-		return false
+	builtIn := func(t catalog.Type) bool { // TypeNameToOID takes other types for text
+		return !t.IsArray && (catalog.TypeNameToOID(t.Name) != catalog.OIDText || strings.EqualFold(t.Name, "text"))
 	}
-	return indexKeyTypeFits(col, val)
+	return builtIn(col) && builtIn(val) && indexKeyTypeFits(col, val)
 }
 
 // sameKeyType compares types by pg_type OID where both names resolve, else by
