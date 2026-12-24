@@ -296,6 +296,13 @@ func (o *ddlOp) refuseTempRefs(im *catalog.InMemory, stmt parser.Stmt) error {
 	}
 	var found *parser.ObjectName
 	for i, ref := range refs {
+		if oid, stored := catalog.StoredOID(ref.Schema); stored {
+			// From an expression that LIKE copies.
+			if r := im.Routines().LookupByOID(oid); r != nil && o.isOwnTempSchema(r.Schema) && found == nil {
+				found = &parser.ObjectName{Schema: "pg_temp", Name: r.Name}
+			}
+			continue
+		}
 		if tbl, ok := o.lookupTableWithSearch(ref); ok {
 			if tbl.Temp && kind == "view" {
 				return nil // the view is a temporary one

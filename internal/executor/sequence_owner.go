@@ -209,8 +209,8 @@ func sequenceDefaults(ctx *Context, seq *catalog.Table) []sequenceDefault {
 			}
 			nextvalNames(tbl.Columns[i].DefaultExpr, func(name *parser.StringConst) {
 				schema, bare, ok := splitRegQualifiedName(name.Value)
-				if !ok {
-					return
+				if !ok || catalog.IsStoredName(schema) {
+					return // follows by itself
 				}
 				rel, ok := lookupTableOnSearchPath(ctx, parser.ObjectName{Schema: schema, Name: bare}, dbOid)
 				if !ok && schema == "" {

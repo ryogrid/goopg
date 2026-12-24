@@ -521,57 +521,64 @@ func (o *ddlOp) dropTypeDependents(typeName string, oid, arrayOID uint32, cascad
 		o.ctx.AddNoticeWithDetail(fmt.Sprintf("drop cascades to %d other objects", len(reported)), strings.Join(lines, "\n"))
 	}
 	im, _ := o.ctx.Catalog.(*catalog.InMemory)
-	rs := routineRegistry(o.ctx)
 	for _, t := range targets {
-		switch t.node.kind {
-		case "aggregate":
-			if im != nil && im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: im.SchemaNameForOID(t.node.agg.NamespaceOID), Name: t.node.agg.Name})) && t.node.agg.OID != 0 {
-				deleteAggregateCatalogRows(o.ctx, t.node.agg.OID)
-			}
-		case "table":
-			name := parser.ObjectName{Schema: t.node.table.Schema, Name: t.node.table.Name}
-			if err := o.dropTableByRef(name, t.node.table, false); err != nil {
-				return err
-			}
-		case "column":
-			// The column, not its table (ATExecDropColumn via
-			// doDeletion's RemoveAttributeById). A table dropped earlier
-			// in this walk takes its columns with it.
-			tbl := t.node.table
-			if im == nil || !tableStillRegistered(im, o.ctx.CurrentDatabaseOid, tbl) {
-				continue
-			}
-			act := parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: t.node.column, Behavior: parser.DropCascade}
-			if err := o.dropColumn(tbl, act, false, true); err != nil {
-				return err
-			}
-		case "attribute":
-			if im == nil {
-				continue
-			}
-			if err := o.dropCompositeAttribute(im, t.node.comp, t.node.column); err != nil {
-				return err
-			}
-		case "domain":
-			if im == nil {
-				continue
-			}
-			o.dropDomainObject(im, t.node.domain)
-		case "cast":
-			if im == nil {
-				continue
-			}
-			if err := dropCast(o.ctx, im, t.node.cast); err != nil {
-				return err
-			}
-		case "function":
-			if rs == nil {
-				continue
-			}
-			if err := rs.DropRoutine(t.node.routine); err == nil {
-				if werr := o.walLogDropRoutine(t.node.routine.OID); werr != nil {
-					return werr
-				}
+		if err := o.dropTypeDependent(im, t.node); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (o *ddlOp) dropTypeDependent(im *catalog.InMemory, n *typeDepNode) error {
+	rs := routineRegistry(o.ctx)
+	switch n.kind {
+	case "aggregate":
+		if im != nil && im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: im.SchemaNameForOID(n.agg.NamespaceOID), Name: n.agg.Name})) && n.agg.OID != 0 {
+			deleteAggregateCatalogRows(o.ctx, n.agg.OID)
+		}
+	case "table":
+		name := parser.ObjectName{Schema: n.table.Schema, Name: n.table.Name}
+		if err := o.dropTableByRef(name, n.table, false); err != nil {
+			return err
+		}
+	case "column":
+		// The column, not its table (ATExecDropColumn via
+		// doDeletion's RemoveAttributeById). A table dropped earlier
+		// in this walk takes its columns with it.
+		tbl := n.table
+		if im == nil || !tableStillRegistered(im, o.ctx.CurrentDatabaseOid, tbl) {
+			return nil
+		}
+		act := parser.AlterTableAction{Kind: parser.AlterTableDropColumn, ColumnName: n.column, Behavior: parser.DropCascade}
+		if err := o.dropColumn(tbl, act, false, true); err != nil {
+			return err
+		}
+	case "attribute":
+		if im == nil {
+			return nil
+		}
+		if err := o.dropCompositeAttribute(im, n.comp, n.column); err != nil {
+			return err
+		}
+	case "domain":
+		if im == nil {
+			return nil
+		}
+		o.dropDomainObject(im, n.domain)
+	case "cast":
+		if im == nil {
+			return nil
+		}
+		if err := dropCast(o.ctx, im, n.cast); err != nil {
+			return err
+		}
+	case "function":
+		if rs == nil {
+			return nil
+		}
+		if err := rs.DropRoutine(n.routine); err == nil {
+			if werr := o.walLogDropRoutine(n.routine.OID); werr != nil {
+				return werr
 			}
 		}
 	}

@@ -707,6 +707,13 @@ func (rs *Routines) LookupByName(name parser.ObjectName, dbOid ...uint32) []*Rou
 	db := rs.dbFor(dbOid)
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
+	if IsStoredName(name.Schema) {
+		oid, _ := StoredOID(name.Schema)
+		if r := rs.byOID[oid]; r != nil && r.DBOid == db {
+			return []*Routine{r}
+		}
+		return nil
+	}
 	if schema := rs.schemaOf(name); schema != "" {
 		keys := rs.byName[nameKey(db, schema, name.Name)]
 		out := make([]*Routine, 0, len(keys))

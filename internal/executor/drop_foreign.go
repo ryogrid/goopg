@@ -82,8 +82,8 @@ func planDrop(roots []*dropObject, gone map[uint32]bool, owner func(*dropObject)
 		visit(r, nil)
 	}
 	return slices.DeleteFunc(list, func(t dropTarget) bool {
-		ofTable := t.obj.sub != 0 || t.obj.class == pgConstraintRelOID
-		return ofTable && t.obj.table != nil && seen[address{depClassClass, t.obj.table.OID, 0}] != nil
+		ofTable := t.obj.table != nil && (t.obj.sub != 0 || t.obj.oid != t.obj.table.OID)
+		return ofTable && seen[address{depClassClass, t.obj.table.OID, 0}] != nil
 	}), failure
 }
 
@@ -92,7 +92,7 @@ func planDrop(roots []*dropObject, gone map[uint32]bool, owner func(*dropObject)
 func dropReport(list []dropTarget, roots []*dropObject, cascade bool) []string {
 	var lines []string
 	for _, t := range slices.Backward(list) {
-		if t.obj.auto || slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == t.obj.class && r.oid == t.obj.oid }) {
+		if t.obj.auto || slices.ContainsFunc(roots, func(r *dropObject) bool { return r.class == t.obj.class && r.oid == t.obj.oid && r.sub == t.obj.sub }) {
 			continue
 		}
 		if cascade {
@@ -267,6 +267,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 				out = append(out, &dropObject{class: depClassType, oid: tbl.RowTypeOID, desc: "type " + d.qualified(tbl.Schema, tbl.Name), auto: true,
 					deps: func() []*dropObject { return row }})
 			}
+			out = append(out, d.storedUses(o, tbl.OID)...)
 			for _, r := range functionsDependingOnTable(d.im, d.dbOid, name) {
 				out = append(out, d.dropFunctionObject(o, r))
 			}
@@ -291,16 +292,21 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 }
 
 func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObject {
-	args := routineDependencyDesc(r)
-	args = args[strings.IndexByte(args, '('):]
-	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.qualified(r.Schema, r.Name) + args,
+	return &dropObject{class: depClassProc, oid: r.OID, desc: "function " + d.visibleRoutine(r),
 		deps: func() (out []*dropObject) {
 			for _, f := range d.im.ListForeignDataWrappers(d.dbOid) {
 				if f.HandlerOID == r.OID || f.ValidatorOID == r.OID {
 					out = append(out, d.dropWrapperObject(o, f))
 				}
 			}
-			for _, dep := range functionsDependingOnRoutineOID(d.im, r.OID) {
+			deps := functionsDependingOnRoutineOID(d.im, r.OID)
+			for _, f := range d.im.Routines().List() {
+				if f.OID != r.OID && f.DBOid == d.dbOid && !slices.Contains(deps, f) &&
+					slices.ContainsFunc(f.ArgDefaults, func(e string) bool { return expressionNames(r.OID, e) }) {
+					deps = append(deps, f)
+				}
+			}
+			for _, dep := range deps {
 				out = append(out, d.dropFunctionObject(o, dep))
 			}
 			for _, op := range d.im.ListUserOperators(d.dbOid) {
@@ -322,6 +328,12 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 						drop: func() error { return dropCast(d.ctx, d.im, c) }})
 				}
 			}
+			for _, v := range d.im.UserRelations(d.dbOid) {
+				if v.View != nil && viewCalls(v, r.OID) {
+					out = append(out, d.dropTableObject(o, v))
+				}
+			}
+			out = append(out, d.storedUses(o, r.OID)...)
 			return append(out, d.triggersOfFunction(r.OID)...)
 		},
 		drop: func() error {
@@ -333,21 +345,27 @@ func (d *foreignDDL) dropFunctionObject(o *ddlOp, r *catalog.Routine) *dropObjec
 		}}
 }
 
-// dropRoutineWrappers is the part of DROP FUNCTION for a function that is a
-// wrapper's handler or validator, or that a trigger, a type or a cast uses. The function itself is left to the caller.
-func (o *ddlOp) dropRoutineWrappers(r *catalog.Routine, behavior parser.DropBehavior) error {
+// viewCalls reports whether the query of v calls the function oid.
+func viewCalls(v *catalog.Table, oid uint32) bool {
+	return slices.ContainsFunc(parser.NameRefs(v.View), func(r parser.NameRef) bool {
+		got, ok := catalog.StoredOID(r.Schema)
+		return ok && got == oid && (r.Kind == parser.FunctionRef || r.Kind == parser.TableFunctionRef)
+	})
+}
+
+// dropRoutineDependents is the part of DROP FUNCTION for what needs the
+// function: wrappers, triggers, views, stored expressions and other functions.
+// The function itself is left to the caller.
+func (o *ddlOp) dropRoutineDependents(r *catalog.Routine, behavior parser.DropBehavior) error {
 	d, err := o.foreignDDL()
 	if err != nil {
 		return nil
 	}
 	fn := d.dropFunctionObject(o, r)
-	wrappers := slices.DeleteFunc(fn.deps(), func(dep *dropObject) bool {
-		return dep.class != pgFdwRelOID && dep.class != pgTriggerRelOID && dep.class != depClassType && dep.class != pgCastClassOID
-	})
-	if len(wrappers) == 0 {
+	if len(fn.deps()) == 0 {
 		return nil
 	}
-	fn.deps, fn.drop = func() []*dropObject { return wrappers }, nil
+	fn.drop = nil
 	return o.performDeletions([]*dropObject{fn}, behavior)
 }
 

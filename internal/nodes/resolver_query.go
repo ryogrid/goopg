@@ -35,7 +35,10 @@ package nodes
 //
 // Design: docs/design/0123-0004-pgnodes-query-serializer.md.
 
-import "github.com/goopg/goopg/internal/parser"
+import (
+	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser"
+)
 
 // selectedColsBias is -FirstLowInvalidHeapAttributeNumber
 // (postgres/src/include/access/sysattr.h: FirstLowInvalidHeapAttributeNumber ==
@@ -116,8 +119,10 @@ func ResolveViewQuery(sel *parser.SelectStmt, r RelationResolver) (*Query, error
 		}
 	}
 	rv := sel.From[0]
-	if rv.Subquery != nil || rv.TableFunc != nil || rv.Only ||
-		rv.Alias != "" || len(rv.Columns) != 0 {
+	// goopg's own alias for a name that it stored by OID is no AS clause.
+	stored := catalog.IsStoredName(rv.Schema) && rv.Alias == rv.Name
+	if rv.Subquery != nil || rv.TableFunc != nil || rv.Only || !stored && rv.Alias != "" ||
+		len(rv.Columns) != 0 && !(stored && catalog.HasOwnColumns(rv.Schema)) {
 		return nil, ErrUnsupported
 	}
 	rel, ok := r.LookupRelation(rv.Schema, rv.Name)
@@ -125,6 +130,17 @@ func ResolveViewQuery(sel *parser.SelectStmt, r RelationResolver) (*Query, error
 		return nil, ErrUnsupported
 	}
 
+	if stored {
+		as := *rel
+		as.Relname = rv.Alias
+		as.Columns = append([]ColumnInfo(nil), rel.Columns...)
+		for i := range as.Columns {
+			if i < len(rv.Columns) {
+				as.Columns[i].Name = rv.Columns[i]
+			}
+		}
+		rel = &as
+	}
 	scope := newQueryScope(rel)
 
 	// Target list: each ResTarget becomes a TargetEntry. A bare `*` or any
@@ -151,9 +167,11 @@ func ResolveViewQuery(sel *parser.SelectStmt, r RelationResolver) (*Query, error
 		quals = n
 	}
 
-	colnames := make([]string, len(rel.Columns))
-	for i, c := range rel.Columns {
-		colnames[i] = c.Name
+	colnames := make([]string, 0, len(rel.Columns))
+	for _, c := range rel.Columns {
+		if !catalog.IsLaterColumn(c.Name) {
+			colnames = append(colnames, c.Name)
+		}
 	}
 
 	rte := &RangeTblEntry{

@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -7530,9 +7529,19 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if text, q, ok := bindViewDateTimeLiterals(o.ctx, s.RawDef, o.planCatalog()); ok {
 		s.RawDef, s.Query = text, q
 	}
+	if text, q, ok := bindViewNames(o.ctx, s.RawDef); ok {
+		s.RawDef, s.Query = text, q
+	}
 	vt, err := o.ctx.Catalog.CreateView(s.Name, cols, s.Columns, s.Query, s.OrReplace, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
+	}
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && replaced != nil {
+		for n := len(replaced.Columns); n < len(cols); n++ {
+			if err := followColumnInViews(o.ctx, im, vt.OID, columnChange{kind: 'a', columns: cols[:n]}); err != nil {
+				return err
+			}
+		}
 	}
 	// Preserve the raw view body so pg_get_viewdef can echo it for pg_dump.
 	if vt != nil {
@@ -7734,37 +7743,41 @@ func (o *ddlOp) dropRelations(kind string, names []parser.ObjectName, ifExists b
 // viewsReading are the views and materialized views that name the relation in
 // their query.
 func viewsReading(im *catalog.InMemory, tbl *catalog.Table, dbOid uint32) (out []*catalog.Table) {
-	schema, name := normViewDepSchema(tbl.Schema), strings.ToLower(tbl.Name)
 	for _, v := range im.UserRelations(dbOid) {
-		if v.View != nil && v != tbl && (v.Temp || !tbl.Temp) && queryReads(v.View, schema, name, normViewDepSchema(v.Schema)) {
+		if v.View != nil && v != tbl && viewReads(v, tbl) {
 			out = append(out, v)
 		}
 	}
 	return out
 }
 
-// queryReads reports whether a query below sel names the relation: with its
-// schema, or without one when that is public or the schema of the view.
-func queryReads(sel *parser.SelectStmt, schema, name, viewSchema string) bool {
-	ctes := map[string]bool{}
-	eachQuery(reflect.ValueOf(sel), func(q *parser.SelectStmt) bool {
-		if q.With != nil {
-			for _, c := range q.With.CTEs {
-				ctes[strings.ToLower(c.Name)] = true
-			}
+// viewReads reports whether the query of v names the relation t. The queries of
+// older versions have the name as it was written: one with a schema means the
+// relation of that schema, one without any relation in public or in the schema of
+// the view.
+func viewReads(v, t *catalog.Table) bool {
+	return slices.ContainsFunc(parser.NameRefs(v.View), func(r parser.NameRef) bool {
+		switch r.Kind {
+		case parser.RegclassRef:
+			schema, _, _ := splitRegQualifiedName(r.Name)
+			oid, _ := catalog.StoredOID(schema)
+			return oid == t.OID
+		case parser.RelationRef:
+		default:
+			return false
 		}
-		return false
-	})
-	return eachQuery(reflect.ValueOf(sel), func(q *parser.SelectStmt) bool {
-		return slices.ContainsFunc(fromItems(q), func(rv parser.RangeVar) bool {
-			switch {
-			case rv.Subquery != nil || !strings.EqualFold(rv.Name, name):
-				return false
-			case rv.Schema != "":
-				return normViewDepSchema(rv.Schema) == schema
-			}
-			return !ctes[name] && (schema == "public" || viewSchema == schema)
-		})
+		if catalog.IsStoredName(r.Schema) {
+			oid, _ := catalog.StoredOID(r.Schema)
+			return oid == t.OID
+		}
+		if r.Name != t.Name || v.Temp != t.Temp {
+			return false
+		}
+		schema := normViewDepSchema(t.Schema)
+		if r.Schema != "" {
+			return normViewDepSchema(r.Schema) == schema
+		}
+		return schema == "public" || normViewDepSchema(v.Schema) == schema
 	})
 }
 
@@ -8300,6 +8313,10 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, indexNameColumns(s.Columns, s.ColExprs), s.IncludeColumns, "idx")
 	}
+	for i, e := range s.ColExprs {
+		s.ColExprs[i], _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))
+	}
+	s.Predicate, _ = bindTreeNames(o.ctx, s.Predicate, "", tableScope("", tbl.Columns))
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	if _, exists := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
 		if s.IfNotExists {
@@ -10126,7 +10143,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := validateCheckExprColumns(act.CheckExpr, tbl.Name, tbl.Columns); err != nil {
 					return err
 				}
-				checkExpr, err := bindCheckOperators(o.ctx, act.CheckExpr, tbl.Columns)
+				checkExpr, err := bindCheck(o.ctx, act.CheckExpr, tbl.Columns)
 				if err != nil {
 					return err
 				}
@@ -11497,7 +11514,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err
 				}
-				def, err := bindTreeOperators(o.ctx, act.DefaultExpr, exprScope{}, "a default expression")
+				def, err := bindDefault(o.ctx, act.DefaultExpr)
 				if err != nil {
 					return err
 				}
@@ -12990,6 +13007,7 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 		return constraintExists(tbl, name)
 	}
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
+	act.ExclusionWhere, _ = bindTreeNames(o.ctx, act.ExclusionWhere, "", tableScope("", tbl.Columns))
 	method := act.ExclusionMethod
 	if method == "" {
 		method = "btree"
@@ -14241,7 +14259,7 @@ func (o *ddlOp) validateCheckConstraintRows(tbl *catalog.Table, conName, exprSQL
 		}
 		return &ExecError{Code: "42601", Pos: 0, Message: err.Error()}
 	}
-	planned, err := optimizer.ResolveExprOver(expr, o.planCatalog(), "CHECK", []*catalog.Table{tbl}, []string{""})
+	planned, err := optimizer.ResolveExprOver(expr, storedPlanCatalog(o.ctx), "CHECK", []*catalog.Table{tbl}, []string{""})
 	if err != nil {
 		// Convert *planner.PlanError so the wire layer renders a clean
 		// "ERROR:  <message>" line — returning the raw PlanError would let its
@@ -14361,7 +14379,7 @@ func (o *ddlOp) indexPredicate(tbl *catalog.Table, where parser.Expr) (optimizer
 	if where == nil {
 		return nil, nil
 	}
-	pred, err := optimizer.ResolveExprOver(where, o.ctx.Catalog, "WHERE", []*catalog.Table{tbl}, []string{""})
+	pred, err := optimizer.ResolveExprOver(where, storedPlanCatalog(o.ctx), "WHERE", []*catalog.Table{tbl}, []string{""})
 	if pe, ok := err.(*optimizer.PlanError); ok {
 		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
 	}
@@ -14540,7 +14558,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 				// Resolve exactly as the build path does (resolveIndexKeyExprs,
 				// encodeExprIndexKey): ResolveIndexPredicate populates the
 				// ColumnRef Type that ExprResultType then reports.
-				planExpr, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), colExprs[i], tbl)
+				planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl)
 				if err == nil && planExpr != nil {
 					if typ, ok := optimizer.ExprResultType(planExpr); ok {
 						if !isSupportedBTreeKeyType(typ.Name) {
@@ -14654,7 +14672,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			// expression's type (ComputeIndexAttrs uses exprType), so
 			// `((f1 || f2) text_ops)` normalises like a text column.
 			// M0148-0001c3a8.
-			if pe, rerr := optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
+			if pe, rerr := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
 				if rt, ok := optimizer.ExprResultType(pe); ok {
 					typeName = rt.Name
 				}
@@ -14692,7 +14710,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 	// M0119-0006: resolve expression key columns so the build indexes them too.
 	// Before this, `CREATE INDEX ON t(lower(c))` over pre-existing rows built an
 	// EMPTY index while INSERT-time maintenance did populate it.
-	keyExprs := resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx)
+	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx)
 	buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
 	if buildErr != nil && xp != nil && xp.Concurrent {
 		// The concurrent build failed after PG's phase 1 committed the
@@ -14886,6 +14904,13 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	// outlives the Reset boundary.
 	sctxDDL := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctxDDL.Release()
+	hasExpr := indexHasExprKey(idx)
+	describe := func(row Row, nullText string) string {
+		if hasExpr {
+			return expressionBuildKeyDescription(o.ctx, idx, row, nullText)
+		}
+		return btreeBuildKeyDescription(idx, cols, row, nullText != "")
+	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
 		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -15010,7 +15035,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 						// M0134-0002 C3 slice 2.
 						return nil, (&ExecError{Code: "23505", Pos: 0,
 							Message: fmt.Sprintf("could not create unique index %q", indexName),
-							Detail:  btreeBuildKeyDescription(idx, cols, row, true) + " is duplicated."}).aboutConstraint(tbl, indexName)
+							Detail:  describe(row, "null") + " is duplicated."}).aboutConstraint(tbl, indexName)
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
@@ -15036,7 +15061,10 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// allocation. M0134-0002 C3 slice 2; M0134-0005af widened the
 				// gate from `unique` to `checkDup` so an ALTER TABLE … ADD
 				// EXCLUDE build (non-unique, checkDup=true) also captures it.
-				entry.KeyDesc = btreeBuildKeyDescription(idx, cols, row, false)
+				// An expression is evaluated again only for the row at fault.
+				if !hasExpr {
+					entry.KeyDesc = describe(row, "")
+				}
 			}
 			entries = append(entries, entry)
 		}
@@ -15067,6 +15095,15 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		// tuplesortvariants.c:1686-1693). No errposition — Pos stays 0.
 		// M0134-0002 C3 slice 2.
 		if di := sortBuildEntriesFindDuplicate(o.ctx.pgIndexKeyDesc(idx), entries); di >= 0 {
+			if hasExpr {
+				for _, i := range []int{di - 1, di} {
+					row, err := fetchHeapRow(o.ctx, tbl, entries[i].Ptr)
+					if err != nil {
+						return nil, err
+					}
+					entries[i].KeyDesc = describe(row, "")
+				}
+			}
 			if idx.IsExclusion {
 				// PG's exclusion-constraint build-time DETAIL needs BOTH
 				// sides of the conflict (execIndexing.c:908-916:
@@ -17383,7 +17420,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i])
+			argDefaults[i] = bindExprNames(o.ctx, argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i]), exprScope{})
 		}
 	}
 	volatile := s.Volatile
@@ -18224,7 +18261,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = defaultExprToSQL(a.Default)
+			argDefaults[i] = bindExprNames(o.ctx, defaultExprToSQL(a.Default), exprScope{})
 		}
 	}
 	procSchema := s.Name.Schema
@@ -19892,8 +19929,8 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err := checkTriggerAllowed(tbl, s); err != nil {
 		return err
 	}
-	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, exprScope{construct: "WHEN",
-		tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}, "this trigger")
+	rows := exprScope{construct: "WHEN", tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}
+	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, rows, "this trigger")
 	if err != nil {
 		return err
 	}
@@ -19901,6 +19938,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if whenExpr != s.WhenExpr {
 		whenSQL = "" // with operators by name
 	}
+	whenExpr, whenSQL = bindTreeNames(o.ctx, whenExpr, whenSQL, rows)
 	trig := catalog.Trigger{
 		Name:               s.Name,
 		OID:                o.ctx.Catalog.AllocOID(),
@@ -20110,6 +20148,9 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	if err != nil {
 		return err
 	}
+	usingSQL, withCheckSQL := boundSource(s.Using, usingExpr, s.UsingSQL), boundSource(s.WithCheck, withCheck, s.WithCheckSQL)
+	usingExpr, usingSQL = bindTreeNames(o.ctx, usingExpr, usingSQL, policy)
+	withCheck, withCheckSQL = bindTreeNames(o.ctx, withCheck, withCheckSQL, policy)
 	pol := catalog.PolicyInfo{
 		Name:       s.Name,
 		OID:        o.ctx.Catalog.AllocOID(),
@@ -20119,8 +20160,8 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 		Using:      usingExpr,
 		WithCheck:  withCheck,
 
-		UsingSQL:     boundSource(s.Using, usingExpr, s.UsingSQL),
-		WithCheckSQL: boundSource(s.WithCheck, withCheck, s.WithCheckSQL),
+		UsingSQL:     usingSQL,
+		WithCheckSQL: withCheckSQL,
 	}
 	// A new slice: a rollback puts the old one back.
 	tbl.Policies = append(slices.Clone(tbl.Policies), pol)
@@ -20848,6 +20889,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// → pg_get_viewdef) and aborts the whole dump if it returns empty. Mirrors
 	// the plain-view path (vt.ViewDef = s.RawDef). M0110-0001 (DU-002 slice 60).
 	tbl.ViewDef = s.RawDef
+	if text, q, ok := bindViewNames(o.ctx, s.RawDef); ok {
+		tbl.ViewDef, tbl.View = text, q
+	}
 	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
 		return err
 	}
@@ -21428,6 +21472,11 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 			seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 			if seq := sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid); seq != nil {
 				if err := o.dropSequenceDependents(seq, s.Behavior); err != nil {
+					return err
+				}
+			}
+			if seq := sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid); seq != nil {
+				if err := o.dropStoredUses(seq, "sequence", s.Behavior); err != nil {
 					return err
 				}
 			}
@@ -24107,6 +24156,7 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 			if err := rejectUserOperators(o.ctx, e, tbl.Columns, "statistics expressions"); err != nil {
 				return err
 			}
+			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))
 		}
 		exprs = append(exprs, defaultExprToSQL(e))
 	}
@@ -25890,14 +25940,14 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
 		if len(c.InValues) == 0 {
-			expr, err := bindCheckOperators(o.ctx, c.Expr, domainValueColumn(baseType))
+			expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
 			if err != nil {
 				return err
 			}
 			checks[i].Expr = expr
 		}
 	}
-	def, err := bindTreeOperators(o.ctx, s.Default, exprScope{}, "a default expression")
+	def, err := bindDefault(o.ctx, s.Default)
 	if err != nil {
 		return err
 	}
@@ -26075,7 +26125,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			expr = domainInValuesCheckExpr(d.Base.Name, s.CheckInValues, cat)
 		} else {
 			var err error
-			if expr, err = bindCheckOperators(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
+			if expr, err = bindCheck(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
 				return err
 			}
 		}
@@ -26138,7 +26188,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		}
 		return nil
 	case "setdefault":
-		if !cat.SetDomainDefault(name, s.DefaultExpr, dbOid) {
+		def, err := bindDefault(o.ctx, s.DefaultExpr)
+		if err != nil {
+			return err
+		}
+		if !cat.SetDomainDefault(name, def, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
 		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
@@ -26854,10 +26908,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
-	if err := o.dropKeysToColumn(tbl, dropIdx, act.Behavior); err != nil {
-		return err
-	}
-	if err := dropTriggersOnColumn(o.ctx, tbl, dropIdx, act.Behavior == parser.DropCascade); err != nil {
+	if err := o.dropColumnUsers(tbl, dropIdx, act.Behavior); err != nil {
 		return err
 	}
 	return o.removeColumn(tbl, dropIdx)
@@ -27087,7 +27138,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		if err := checkGeneratedFrom(t, act.ColumnName); err != nil {
 			return err
 		}
-		if err := checkTriggersOnColumn(o.ctx, t, act.ColumnName); err != nil {
+		if err := checkColumnUsers(o.ctx, t, act.ColumnName); err != nil {
 			return err
 		}
 	}

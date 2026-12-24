@@ -14105,6 +14105,10 @@ func (c *InMemory) lookupTableUntracked(name parser.ObjectName, dbOid ...uint32)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	resolved := resolveDBOid(dbOid)
+	if IsStoredName(name.Schema) {
+		oid, _ := StoredOID(name.Schema)
+		return c.tableByOID(oid, resolved)
+	}
 	ns := c.ns(resolved)
 	if k, only := c.tempName(name); k != "" {
 		if t, ok := ns.tables[k]; ok || only {
@@ -22841,8 +22845,8 @@ func (c *InMemory) RenameColumnInViews(tableName, oldCol, newCol string) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for _, t := range c.ns(DefaultDBOid).tables {
-		if t.View == nil {
-			continue
+		if t.View == nil || strings.Contains(t.ViewDef, storedMark) {
+			continue // see followColumnInViews
 		}
 		renameColumnInSelect(t.View, tableName, oldCol, newCol)
 	}
@@ -25540,6 +25544,14 @@ type SearchPathCatalog struct {
 	// OnUserOperator is told the schema of each user-defined operator that was
 	// found along the search path, with its position.
 	OnUserOperator func(pos int, schema string)
+	// OnFunction is told the OID of each function that a call without a stored
+	// name was resolved to, with its position. inexact says that an argument has
+	// another type than the function declares, so that a function made later could
+	// match better.
+	OnFunction func(pos int, oid uint32, inexact bool)
+	// OnStar is told the targets that a `*` in a select list or a row, at pos,
+	// stands for; nil if they cannot be written.
+	OnStar func(pos int, targets []parser.ResTarget)
 	// TempOwnerToken is the querying session's temp-relation ownership token
 	// ("s<id>", see executor.sessionTempOwner / config.SessionRegistry.UniqueID).
 	// Empty for session-less contexts. The planner reads it via CurrentTempOwner

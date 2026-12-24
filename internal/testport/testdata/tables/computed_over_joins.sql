@@ -1,0 +1,30 @@
+-- A string computed from a column of a hash join can share the memory of the
+-- join, which an Append gives back after each of its children.
+create table cj1 (a int, c text) partition by hash (a);
+create table cj1_0 partition of cj1 for values with (modulus 3, remainder 0);
+create table cj1_1 partition of cj1 for values with (modulus 3, remainder 1);
+create table cj1_2 partition of cj1 for values with (modulus 3, remainder 2);
+create table cj2 (a int, c text) partition by hash (a);
+create table cj2_0 partition of cj2 for values with (modulus 3, remainder 0);
+create table cj2_1 partition of cj2 for values with (modulus 3, remainder 1);
+create table cj2_2 partition of cj2 for values with (modulus 3, remainder 2);
+insert into cj1 select i, 'left-' || i from generate_series(1, 600) i;
+insert into cj2 select i, 'right-' || i from generate_series(1, 600) i;
+analyze cj1;
+analyze cj2;
+create view cj as select t1.a, substr(t1.c, 2) c1, substr(t2.c, 2) c2 from cj1 t1 join cj2 t2 on t1.a = t2.a;
+create function cj_larger(text, text) returns text language sql immutable as 'select greatest($1, $2)';
+create aggregate cj_max(text) (sfunc = cj_larger, stype = text);
+set max_parallel_workers_per_gather = 0;
+set enable_partitionwise_join = on;
+select count(*), min(c1), max(c1), min(c2), max(c2) from (select distinct c1, c2 from cj) x;
+select count(*), min(c), max(c) from (select c1 c from cj union select c2 from cj) x;
+select count(*), min(c), max(c) from (select c2 c from cj except select 'ight-7') x;
+select mode() within group (order by c1), mode() within group (order by c2), cj_max(c1), cj_max(c2), any_value(length(c2)) > 5 from cj;
+with x as materialized (select * from cj) select count(*), min(c1), max(c2) from x;
+select count(*) from cj1 where substr(c, 2) = any (array(select c1 from cj)) or substr(c, 2) = any (array(select c2 from cj));
+select count(*), min(c1), max(c2) from (select c1, c2, generate_series(1, 2) from cj) x;
+drop view cj;
+drop aggregate cj_max(text);
+drop function cj_larger(text, text);
+drop table cj1, cj2;

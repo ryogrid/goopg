@@ -94,7 +94,7 @@ func compileDomainCheck(ctx *Context, base catalog.Type, text string) (optimizer
 		return nil, fmt.Errorf("not an expression: %s", text)
 	}
 	over := &catalog.Table{Name: "_chk", Columns: []catalog.Column{{Name: "value", Type: base}}}
-	return optimizer.ResolveExprOver(sel.Targets[0].Expr, ctxPlanCatalog(ctx), "", []*catalog.Table{over}, []string{""})
+	return optimizer.ResolveExprOver(sel.Targets[0].Expr, storedPlanCatalog(ctx), "", []*catalog.Table{over}, []string{""})
 }
 
 // check is ExecEvalConstraintNotNull and ExecEvalConstraintCheck. A NULL value

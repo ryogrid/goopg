@@ -225,26 +225,17 @@ func (o *ddlOp) setColumnDefault(tbl *catalog.Table, column string, def parser.E
 	return nil
 }
 
-// dropKeysToColumn is the part of DROP COLUMN for the foreign keys that refer to
-// the column.
-func (o *ddlOp) dropKeysToColumn(tbl *catalog.Table, at int, behavior parser.DropBehavior) error {
-	d, err := o.foreignDDL()
-	if err != nil {
-		return err
-	}
+// keysToColumn are the foreign keys that refer to a column.
+func (d *foreignDDL) keysToColumn(o *ddlOp, tbl *catalog.Table, at int) (out []*dropObject) {
 	column := tbl.Columns[at].Name
-	root := &dropObject{class: depClassClass, oid: tbl.OID, sub: at + 1, desc: "column " + pgQuoteIdent(column) + " of " + d.relationDesc(tbl),
-		deps: func() (out []*dropObject) {
-			for _, ref := range d.im.FindFKsReferencingTable(tbl) {
-				names := ref.FK.RefColumns
-				if on := foreignKeyIndex(d.ctx, &ref.FK, tbl); len(names) == 0 && on != nil {
-					names = on.Columns
-				}
-				if slices.ContainsFunc(names, func(c string) bool { return strings.EqualFold(c, column) }) {
-					out = append(out, d.dropForeignKeyObject(o, ref))
-				}
-			}
-			return out
-		}}
-	return o.performDeletions([]*dropObject{root}, behavior)
+	for _, ref := range d.im.FindFKsReferencingTable(tbl) {
+		names := ref.FK.RefColumns
+		if on := foreignKeyIndex(d.ctx, &ref.FK, tbl); len(names) == 0 && on != nil {
+			names = on.Columns
+		}
+		if slices.ContainsFunc(names, func(c string) bool { return strings.EqualFold(c, column) }) {
+			out = append(out, d.dropForeignKeyObject(o, ref))
+		}
+	}
+	return out
 }

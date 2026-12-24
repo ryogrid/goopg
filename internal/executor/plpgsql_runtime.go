@@ -2891,10 +2891,15 @@ func wrapNeedsSQL(ee *ExecError) error {
 // (bindPlpgsqlFrameVarsInExpr, M0146-0072); evalScalarSubquery's caller
 // does the same for sq.
 func evalExprViaSQL(e parser.Expr, ctx *Context) (Datum, error) {
+	return evalExprWithCatalog(e, ctx, ctxPlanCatalog(ctx))
+}
+
+// evalExprWithCatalog is evalExprViaSQL with the names in e looked up in cat.
+func evalExprWithCatalog(e parser.Expr, ctx *Context, cat catalog.Catalog) (Datum, error) {
 	stmt := &parser.SelectStmt{
 		Targets: []parser.ResTarget{{Expr: e}},
 	}
-	plan, err := planNested(ctx, stmt)
+	plan, err := planLocked(ctx, func() (optimizer.Node, error) { return optimizer.Plan(stmt, cat) })
 	if err != nil {
 		return Datum{}, err
 	}

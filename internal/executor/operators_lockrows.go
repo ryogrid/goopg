@@ -434,7 +434,10 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			if bs, ok := unwrapNLIInner(v.inner).(*bitmapHeapScanOp); ok {
 				return bs, nil
 			}
-			return nliInnerIndexScan(v.inner), nil
+			if is := nliInnerIndexScan(v.inner); is != nil {
+				return is, nil
+			}
+			return nil, nil // the cache of an index-only scan
 		// Known non-TID terminals — legitimate, no error.
 		// A LockRows above one of these gets only the relation-level lock
 		// and the slot side-channel (drainAndStamp fallback).
@@ -459,6 +462,7 @@ func findScanLeaf(op Operator) (currentTIDProvider, error) {
 			*tsTokenTypeOp,
 			*callOp,
 			*foreignScanOp,
+			*memoizeScanOp, // no scan stands on a cached row
 			*recursiveUnionOp:
 			return nil, nil
 		// Barrier / DML / utility operators — with the M0128-P6.1
@@ -548,6 +552,8 @@ func disableFilterReadAhead(op Operator) {
 			// The inner is an index probe (nliInner), not an operator tree —
 			// no filterOp can sit there.
 			op = v.outer
+		case *memoizeScanOp:
+			op = v.child
 		default:
 			return
 		}
@@ -729,6 +735,8 @@ func markJoinPreserveCTID(op Operator, targetRel storage.RelFileNode) error {
 	case *projectSetOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *materializeOp:
+		return markJoinPreserveCTID(v.child, targetRel)
+	case *memoizeScanOp:
 		return markJoinPreserveCTID(v.child, targetRel)
 	case *instrumentedOp:
 		return markJoinPreserveCTID(v.inner, targetRel)
