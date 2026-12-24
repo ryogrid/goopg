@@ -39,6 +39,7 @@ type relMember struct {
 // relation that is a join search of its own those of its tables.
 type placeTable struct {
 	table *catalog.Table
+	rows  int64 // rel->tuples, guessed if the table was never analyzed
 	below map[int16]subproblemBaseVar
 }
 
@@ -86,7 +87,7 @@ func (s *searchCtx) partitionOf(rel *RelOptInfo) *relPartition {
 		if m == nil || at < 0 {
 			return false
 		}
-		m.tables = map[int]placeTable{i: {table: ps.parts[j]}}
+		m.tables = map[int]placeTable{i: {table: ps.parts[j], rows: childScanRows(m.rel.baseLeaf, ps.parts[j])}}
 		m.foreign = foreignPartOf(m.rel)
 		if m.foreign != nil && len(m.foreign.rel.foreign.rowCopies()) > 0 {
 			return false // the row mark needs the whole row, see consider_partitionwise_join
@@ -138,7 +139,7 @@ func (p *relPartition) asItem(sub *searchCtx, whole *RelOptInfo, build func(*Pat
 					maps.Copy(below, t.below)
 					continue
 				}
-				tuples, all := float64(max(tableRows(t.table), 1)), sub.relInfos[j]
+				tuples, all := float64(t.rows), sub.relInfos[j]
 				v := subproblemBaseVar{table: t.table, tuples: tuples, rows: tuples}
 				if r := sub.findRel(RelSet(1) << uint(j)); r != nil && all.baseRows > 0 {
 					v.rows = clampRowEstF(r.Rows * tuples / float64(all.baseRows))
@@ -361,7 +362,7 @@ func (s *searchCtx) forMembers(tables map[int]placeTable, clauses []*restrictInf
 			continue
 		}
 		info.table, info.statsTable, info.appendrel = t.table, nil, false
-		info.baseRows = max(tableRows(t.table), 1)
+		info.baseRows = t.rows
 	}
 	own.builder, own.memberClauses = newJoinRelBuilder(&own, s.cat), clauses
 	copies := make([]*restrictInfo, len(clauses))

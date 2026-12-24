@@ -123,7 +123,7 @@ func groupingEmissionPathkeys(aggNode *Aggregate, cand *Path) []PathKey {
 		return nil
 	}
 	switch cand.Children[0].Kind {
-	case PathSort, PathGatherMerge, PathIncrementalSort, PathPrebuilt:
+	case PathSort, PathGatherMerge, PathIncrementalSort, PathPrebuilt, PathPartitionwiseAppend:
 	default:
 		traceGroupDecline("no-sort-or-gathermerge-child", cand)
 		return nil
