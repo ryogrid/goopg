@@ -122,6 +122,16 @@ func (c *derivedPullupCandidate) inView() bool {
 	return false
 }
 
+// catalog is cat for the relations that the body of c names (ViewCatalog).
+func (c *derivedPullupCandidate) catalog(cat catalog.Catalog) catalog.Catalog {
+	for ; c != nil; c = c.parent {
+		if c.view != nil {
+			cat = ViewCatalog(cat, c.view)
+		}
+	}
+	return cat
+}
+
 // derivedPullupDisabled is the per-call fallback switch: planFromClause
 // re-plans with it set when a pull-up attempt fails to resolve.
 type derivedPullupMode int
@@ -575,6 +585,10 @@ func expandDerivedPullups(s *parser.SelectStmt, mode derivedPullupMode, cat cata
 	// way, so a simple subquery or inlinable CTE inside it is flattened too.
 	var expand func(items []parser.FromExpr, parent *derivedPullupCandidate, depth int)
 	expand = func(items []parser.FromExpr, parent *derivedPullupCandidate, depth int) {
+		cat := cat
+		if parent != nil {
+			cat = parent.catalog(cat)
+		}
 		for _, it := range items {
 			src := it
 			var cteEntry *plannedCTE
@@ -727,7 +741,7 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			bodyBindings = append(bodyBindings, b)
 		}
 		bodyCtx := newResolveContext(bodyBindings, schema, ps)
-		bodyCtx.cat = cat
+		bodyCtx.cat = c.catalog(cat)
 		bodyCtx.rtScope = scope
 		// The body of a view was parsed alone.
 		if !c.inView() {
