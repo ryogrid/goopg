@@ -4659,14 +4659,18 @@ func isLiteralOneTimeFilterConst(e optimizer.Expr) bool {
 
 // wrapParen wraps s in parentheses unless it already is parenthesised.
 // qualText renders a plan qual as show_qual prints it: a bare column (a
-// boolean Var qual, `Filter: a`) carries no parentheses; any other
-// expression is wrapped (wrapParen). M0148-0001c3a5 (d).
+// boolean Var qual, `Filter: a`), a function call, a CASE and a cast carry no
+// parentheses; any other expression is wrapped (wrapParen). M0148-0001c3a5 (d).
 func qualText(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	switch e.(type) {
-	case *optimizer.ColumnRef, *optimizer.CaseExpr:
+	case *optimizer.ColumnRef, *optimizer.CaseExpr, *optimizer.CastExpr:
 		return formatExprQual(e, reg, qualify)
 	}
-	return wrapParen(formatExprQual(e, reg, qualify))
+	text := formatExprQual(e, reg, qualify)
+	if i := strings.IndexByte(text, '('); i > 0 && !strings.ContainsAny(text[:i], " :") && parenBalancedInside(text[i:]) {
+		return text // a function call
+	}
+	return wrapParen(text)
 }
 
 func wrapParen(s string) string {

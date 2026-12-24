@@ -552,6 +552,12 @@ func (s *searchCtx) addOrderedAppendRelChildPath(rel *RelOptInfo, so *SetOp, ps 
 		}
 	}
 	pa := newPartitionwiseAppendPath(rel, ordered, s.cp)
+	// cost_append: an ordered one starts with the sum of all startups, as a
+	// LIMIT may need rows of several children.
+	pa.Cost.Startup = 0
+	for _, c := range ordered {
+		pa.Cost.Startup += c.Cost.Startup
+	}
 	pa.pwParents = []*SetOp{so}
 	pa.pwFills = ofills
 	pa.Pathkeys = qk
