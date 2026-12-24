@@ -208,14 +208,14 @@ func TestDDLDropAggregateRemovesUserAggregate(t *testing.T) {
 		SFunc:    "int4_avg_accum",
 		SFuncOID: 1963,
 	})
-	if _, ok := cat.LookupUserAggregateByName("newavg"); !ok {
+	if len(cat.UserAggregatesNamed(parser.ObjectName{Name: "newavg"})) == 0 {
 		t.Fatal("aggregate not registered before DROP")
 	}
 
 	if err := runDDL(t, ctx, "DROP AGGREGATE newavg(int4)"); err != nil {
 		t.Fatalf("DROP AGGREGATE: %v", err)
 	}
-	if _, ok := cat.LookupUserAggregateByName("newavg"); ok {
+	if len(cat.UserAggregatesNamed(parser.ObjectName{Name: "newavg"})) != 0 {
 		t.Errorf("aggregate still registered after DROP AGGREGATE")
 	}
 
@@ -251,10 +251,11 @@ func TestDDLAlterAggregateOwner(t *testing.T) {
 		SFunc:    "int4_avg_accum",
 		SFuncOID: 1963,
 	})
-	agg, ok := cat.LookupUserAggregateByName("newavg")
-	if !ok {
+	aggs := cat.UserAggregatesNamed(parser.ObjectName{Name: "newavg"})
+	if len(aggs) != 1 {
 		t.Fatal("aggregate not registered before ALTER")
 	}
+	agg := aggs[0]
 	if got := agg.OwnerOrDefault(); got != 10 {
 		t.Fatalf("default owner = %d, want 10 (bootstrap superuser)", got)
 	}

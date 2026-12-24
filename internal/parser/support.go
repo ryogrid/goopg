@@ -3395,9 +3395,9 @@ func applyDomainConstraints(st *CreateDomainStmt, v any) {
 // seqOp is one CREATE SEQUENCE option, applied in written order.
 type seqOp func(*CreateSequenceStmt)
 
-func seqDataType(name string) seqOp {
+func seqDataType(name string, pos int) seqOp {
 	n := lowerIdent(name)
-	return func(s *CreateSequenceStmt) { s.DataType = n }
+	return func(s *CreateSequenceStmt) { s.DataType, s.typePos = n, pos }
 }
 
 func seqInt(which string, n int64) seqOp {

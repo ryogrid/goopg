@@ -585,9 +585,7 @@ func isKnownAggregate(name string) bool {
 // isUserDefinedAggregate checks catalog for a user-defined aggregate with this name.
 func isUserDefinedAggregate(name string, ctx *Context) bool {
 	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		if _, found := im.LookupUserAggregateByName(name); found {
-			return true
-		}
+		return len(im.UserAggregatesNamed(parser.ObjectName{Name: name}, ctx.CurrentDatabaseOid)) > 0
 	}
 	return false
 }

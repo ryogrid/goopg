@@ -45,6 +45,8 @@ type Block struct {
 	Statements   []Stmt
 	// VariableConflict is what #variable_conflict says, on the outermost block.
 	VariableConflict string
+	// Declared are the declarations of the whole body, for its outermost block.
+	Declared []*Declaration
 }
 
 func (b *Block) Pos() int         { return b.pos }
@@ -57,6 +59,7 @@ func (b *Block) plpgsqlStmtNode() {}
 // The parser refuses the assignments to a CONSTANT, as PostgreSQL's compiler does.
 type Declaration struct {
 	pos      int
+	typePos  int
 	Name     string
 	Type     parser.ColumnType
 	Default  parser.Expr // nil when no DEFAULT / := initializer
@@ -65,6 +68,9 @@ type Declaration struct {
 }
 
 func (d *Declaration) Pos() int { return d.pos }
+
+// TypePos is the position of the type in the body.
+func (d *Declaration) TypePos() int { return d.typePos }
 
 // AssignStmt is `target := value;`. Stage A 4b accepts simple
 // variable targets only; future slices extend this for record-

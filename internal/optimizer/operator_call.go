@@ -331,26 +331,66 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
-// checkArrayOperator refuses a literal compared with a record, and looks up the comparison
-// of an array, and any operator of
-// ARRAY(SELECT ...): the analyzer leaves them to the planner.
-func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
-	if err := checkRecordOperand(cat, x.Op, l, r); err != nil {
+// checkArrayOperator refuses a literal compared with a record, and looks up the
+// operator if an operand is an array: the analyzer leaves both to the planner.
+func checkArrayOperator(cat catalog.Catalog, pos int, op parser.OpCode, l, r Expr) error {
+	if err := checkRecordOperand(cat, op, l, r); err != nil {
 		return err
 	}
-	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
-	isArray := func(e Expr) bool { t := exprType(e); return t.IsArray || strings.HasSuffix(t.Name, "[]") }
-	check := isSublink(l) || isSublink(r)
-	switch x.Op {
-	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
-		check = check || isArray(l) || isArray(r)
+	check := hasArrayType(l) || hasArrayType(r)
+	switch op {
 	case parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
-		check = check || isArray(l) || isArray(r) || hasNoArithmetic(l) || hasNoArithmetic(r)
+		check = check || hasNoArithmetic(l) || hasNoArithmetic(r)
 	}
-	if cat == nil || !check {
+	if !check {
 		return nil
 	}
-	res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r})
+	return arrayOperatorError(cat, pos, parser.OperatorName{Name: op.String()}, l, r)
+}
+
+func hasArrayType(e Expr) bool {
+	_, sublink := e.(*ArraySubqueryExpr)
+	t := exprType(e)
+	return sublink || t.IsArray || strings.HasSuffix(t.Name, "[]")
+}
+
+// checkArrayList is checkArrayOperator for an array compared with the members of a
+// list or by ANY and ALL.
+func checkArrayList(cat catalog.Catalog, x *parser.InExpr, l Expr, list []Expr) error {
+	if !hasArrayType(l) {
+		return nil
+	}
+	op := parser.OperatorName{Name: "="}
+	switch {
+	case x.AnyOp != 0:
+		op.Name = x.AnyOp.String()
+	case x.Negated || x.NotEqualAny:
+		op.Name = "<>"
+	}
+	if x.Quantified {
+		op.Quantifier = "ANY"
+		if x.AllOp {
+			op.Quantifier = "ALL"
+		}
+		if x.SplicedArray {
+			list = []Expr{&FuncCall{pos: x.Pos(), Name: "array_construct", Args: list}}
+		}
+	}
+	for _, e := range list {
+		if err := arrayOperatorError(cat, x.Pos(), op, l, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// arrayOperatorError reports an operator that does not exist, unless a type is not
+// known for certain or an operator of a user may be meant.
+func arrayOperatorError(cat catalog.Catalog, pos int, op parser.OperatorName, l, r Expr) error {
+	if cat == nil {
+		return nil
+	}
+	res, err := ResolveOperator(cat, pos, op, []Expr{l, r})
 	if e, ok := err.(*PlanError); ok && e.Code != "0A000" && res != nil && res.Builtin {
 		return err
 	}

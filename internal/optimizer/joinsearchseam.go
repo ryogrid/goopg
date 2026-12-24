@@ -964,6 +964,7 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	relInfos := make([]baseRelInfo, nleaves)
 	bindings := make([]rangeBinding, nleaves)
 	copy(bindings, ctx.bindings[:nReal])
+	pruned := false
 	for i := range scans {
 		if i < nReal && len(locals.byBinding[i]) > 0 {
 			if locals.byBinding[i] = withoutSubqueryChecks(locals.byBinding[i], bindings[i]); len(locals.byBinding[i]) == 0 {
@@ -976,7 +977,12 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 		for n, p := range preds {
 			local[n] = localizeExprToLeaf(p, at)
 		}
-		scans[i] = pruneAppendRel(scans[i], local, cat, ctx.settings)
+		whole := scans[i]
+		scans[i] = pruneAppendRel(whole, local, cat, ctx.settings)
+		pruned = pruned || scans[i] != whole
+	}
+	if pruned {
+		ctx.renumberMembers(scans)
 	}
 	for _, lk := range outerLinks {
 		if lk.jointype != parser.JoinFull && constantFalseConjunct(lk.pred) {

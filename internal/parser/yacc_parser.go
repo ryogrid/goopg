@@ -23338,7 +23338,7 @@ yydefault:
 		yyDollar = yyS[yypt-2 : yypt+1]
 //line ../../tmp/goopg_grammar.y:8373
 		{
-			yyVAL.node = seqDataType(yyDollar[2].str)
+			yyVAL.node = seqDataType(yyDollar[2].str, yyDollar[2].p)
 		}
 	case 2589:
 		yyDollar = yyS[yypt-3 : yypt+1]
@@ -25200,19 +25200,19 @@ yydefault:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9196
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("add", yyDollar[3].str, rawTypeSpan(yylex, yyDollar[4].p), yyDollar[5].str, false)
+			yyVAL.node = NewAlterTypeAttrCmd("add", yyDollar[3].str, rawTypeSpan(yylex, yyDollar[4].p), yyDollar[4].p, yyDollar[5].str, false)
 		}
 	case 2890:
 		yyDollar = yyS[yypt-5 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9198
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("drop", yyDollar[4].str, "", "", yyDollar[3].b)
+			yyVAL.node = NewAlterTypeAttrCmd("drop", yyDollar[4].str, "", 0, "", yyDollar[3].b)
 		}
 	case 2891:
 		yyDollar = yyS[yypt-8 : yypt+1]
 //line ../../tmp/goopg_grammar.y:9200
 		{
-			yyVAL.node = NewAlterTypeAttrCmd("alter", yyDollar[3].str, rawTypeSpan(yylex, yyDollar[6].p), yyDollar[7].str, false)
+			yyVAL.node = NewAlterTypeAttrCmd("alter", yyDollar[3].str, rawTypeSpan(yylex, yyDollar[6].p), yyDollar[6].p, yyDollar[7].str, false)
 		}
 	case 2892:
 		yyDollar = yyS[yypt-1 : yypt+1]

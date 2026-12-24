@@ -3443,6 +3443,7 @@ func reloadUserAggregatesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 		if noteTempLeftover(cat, ar.r, heapDBOid, ar.tid) {
 			continue
 		}
+		ar.r.Aggregate.DBOid = heapDBOid
 		cat.RegisterUserAggregateDuringRecovery(ar.r.Aggregate, ar.r.Schema)
 		// Seed the routine funnel's TID cache so a post-restart ALTER
 		// AGGREGATE RENAME/OWNER updates the pg_proc row in place.

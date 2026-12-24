@@ -46,6 +46,7 @@ type TypeInfo struct {
 	Collation uint32
 	Subscript byte // 'a' array, 'r' raw array, 'o' other handler, '-' none
 	HasTypmod bool // typmodin
+	Shell     bool // not typisdefined
 }
 
 // ProcInfo is the part of a pg_proc row resolution reads.
@@ -338,7 +339,7 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 	}
 	if r, ok := c.mem.LookupCompositeTypeByOID(oid); ok {
 		if len(r.Fields) == 0 { // CREATE TYPE (input = ...)
-			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
+			return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'U', TypType: 'b', Array: r.ArrayOID, Typmod: -1, Subscript: '-', Shell: r.Base != nil && !r.Base.Defined}
 		}
 		return &TypeInfo{OID: oid, Name: r.Name, Schema: c.schemaName(r.NamespaceOID), Len: -1, Category: 'C', TypType: 'c', Array: r.ArrayOID, Typmod: -1, Subscript: '-'}
 	}

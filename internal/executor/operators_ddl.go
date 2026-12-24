@@ -517,10 +517,6 @@ func (o *ddlOp) execute() (TupleSlot, error) {
 		return nil, o.execRefreshMatView(s)
 	case *parser.CreateAggregateStmt:
 		return nil, o.execCreateAggregate(s)
-	case *parser.AlterAggregateRenameStmt:
-		return nil, o.execAlterAggregateRename(s)
-	case *parser.AlterAggregateOwnerStmt:
-		return nil, o.execAlterAggregateOwner(s)
 	case *parser.AlterOpClassStmt:
 		return nil, o.execAlterOpClass(s)
 	case *parser.AlterCollationStmt:
@@ -3355,6 +3351,9 @@ func (o *ddlOp) execDoBlock(s *parser.DoStmt) error {
 	if err != nil {
 		return plpgsqlParseError(err, s.Pos(), "invalid PL/pgSQL DO body")
 	}
+	if err := checkDeclaredTypes(o.ctx, block, s.Body); err != nil {
+		return err
+	}
 	r := &catalog.Routine{Name: "(anonymous)", Language: s.Language, Body: s.Body}
 	frame := newPLpgSQLFrame()
 	for _, d := range block.Declarations {
@@ -3739,6 +3738,8 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	s = &stmt
 	s.Name = o.creationName(s.Name)
 	temp := o.isOwnTempSchema(s.Name.Schema)
+	o.ctx.creating = s.Name
+	defer func() { o.ctx.creating = parser.ObjectName{} }()
 	if s.Temporary {
 		if err := o.checkTempSchema(s.Name, s.Name.Pos()); err != nil {
 			return err
@@ -3791,7 +3792,13 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name), "", "")
 			return nil
 		}
+		if err := checkColumnTypes(o.ctx, s); err != nil { // transformCreateStmt comes first
+			return err
+		}
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
+	}
+	if err := checkColumnTypes(o.ctx, s); err != nil {
+		return err
 	}
 	if s.IfNotExists {
 		if err := checkTableDefinition(s); err != nil {
@@ -3837,6 +3844,9 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	// than attislocal — so no inheritance plumbing is needed. DU-002 slice 374.
 	var ofTypeOID uint32
 	if s.OfType != nil {
+		if err := typenameType(o.ctx, parser.ColumnType{Schema: s.OfType.Schema, Name: s.OfType.Name}, s.OfType.Pos()); err != nil {
+			return err
+		}
 		// check_of_type: USAGE on the row type (M0148-0001j3).
 		if err := o.checkTypeFor(s.Temporary, s.OfType.Name); err != nil {
 			return err
@@ -5380,9 +5390,8 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			return &ExecError{Code: "42701", Pos: 0,
 				Message: fmt.Sprintf("column name %q conflicts with a system column name", c.Name)}
 		}
-		if strings.EqualFold(c.Type.Name, "unknown") {
-			return &ExecError{Code: "42P16", Pos: s.Pos(),
-				Message: fmt.Sprintf("column %q has pseudo-type unknown", c.Name)}
+		if err := checkAttributeType(o.ctx, c.Name, compositeFieldColumnType(c.Type.Name)); err != nil {
+			return err
 		}
 		if c.DefaultExpr != nil {
 			if err := validateDefaultExpr(c.DefaultExpr, s.Pos(), o.ctx); err != nil {
@@ -10531,74 +10540,9 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			newName := act.NewName
 			dbOidRC := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
 
-			// constraintNameInUse mirrors PG's ConstraintNameIsUsed(CONSTRAINT_RELATION,
-			// conrelid, newname): a collision with ANY constraint kind on the
-			// relation blocks a CHECK/FK rename (pg_constraint.c:1019-1026). The
-			// constraint being renamed still carries oldName at this point, so a
-			// self-rename (old == new) is caught exactly as PG catches it.
-			constraintNameInUse := func(name string) bool {
-				for _, nc := range tbl.NamedChecks {
-					if nc.Name == name {
-						return true
-					}
-				}
-				for _, fk := range tbl.ForeignKeys {
-					if fk.Name == name {
-						return true
-					}
-				}
-				for _, nn := range tbl.NotNullConstraints {
-					if nn.Name == name {
-						return true
-					}
-				}
-				for _, idx := range o.ctx.Catalog.IndexesOnTable(tbl, dbOidRC) {
-					if (idx.Unique && idx.IsConstraint) || idx.Primary || idx.IsExclusion {
-						if idx.Name == name {
-							return true
-						}
-					}
-				}
-				return false
-			}
-
-			// 1. CHECK constraints — checked before PK so an inherited check
-			// takes priority, mirroring the drop path.
-			for i, nc := range tbl.NamedChecks {
-				if nc.Name != oldName {
-					continue
-				}
-				// M0134-0002 C9: inherited-constraint guards, mirroring
-				// rename_constraint_internal (tablecmds.c:4112-4126). PG gates the
-				// whole block on `contype == CHECK || NOTNULL && !con->connoinherit`
-				// (tablecmds.c:4086-4089): a NO INHERIT constraint is exempt from
-				// both refusals. The ONLY-with-children refusal comes first (else
-				// branch, fired before the coninhcount test); then a constraint
-				// inherited from a parent outside the processed hierarchy is
-				// refused outright. Both 42P16; PG emits no errposition, so Pos 0.
-				if s.Only && o.hasInheritanceChildren(tbl) && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("inherited constraint %q must be renamed in child tables too", oldName)}
-				}
-				if nc.InhCount > 0 && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("cannot rename inherited constraint %q", oldName)}
-				}
-				if constraintNameInUse(newName) {
-					return &ExecError{Code: "42710", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for relation %q already exists", newName, tbl.Name)}
-				}
-				tbl.NamedChecks[i].Name = newName
-				// Cascade to partition children: rename the inherited copy in
-				// each child, mirroring the drop cascade at :9873-9883.
-				if imRC, okRC := o.ctx.Catalog.(*catalog.InMemory); okRC {
-					for _, childTbl := range imRC.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-						for j := range childTbl.NamedChecks {
-							if childTbl.NamedChecks[j].Name == oldName {
-								childTbl.NamedChecks[j].Name = newName
-								break
-							}
-						}
-					}
-				}
-				return nil
+			// 1. CHECK and NOT NULL constraints, which are inherited.
+			if namedCheck(tbl, oldName) != nil || namedNotNull(tbl, oldName) != nil {
+				return o.renameInheritedConstraint(tbl, oldName, newName, s.Only)
 			}
 
 			// 2. FOREIGN KEY constraints.
@@ -10606,7 +10550,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if fk.Name != oldName {
 					continue
 				}
-				if constraintNameInUse(newName) {
+				if constraintNameInUse(o.ctx.Catalog, tbl, newName) {
 					return &ExecError{Code: "42710", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for relation %q already exists", newName, tbl.Name)}
 				}
 				tbl.ForeignKeys[i].Name = newName
@@ -10616,43 +10560,6 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// registry stay in agreement rather than drifting.
 				if err := o.syncConstraintCatalogRow(tbl); err != nil {
 					return err
-				}
-				return nil
-			}
-
-			// 2.5. NOT NULL constraints (contype='n', PG 18+) — same direct
-			// Name mutation as CHECK/FK, NOT the RenameIndex path below: PG's
-			// conindid is NULL for a NOT NULL constraint, so
-			// rename_constraint_internal always takes the RenameConstraintById
-			// branch, never RenameRelationInternal (tablecmds.c:4126-4131). The
-			// inheritance guards mirror the CHECK arm above verbatim — PG gates
-			// both refusals on `(contype == CHECK || contype == NOTNULL) &&
-			// !connoinherit` (tablecmds.c:4085-4123).
-			for i, nc := range tbl.NotNullConstraints {
-				if nc.Name != oldName {
-					continue
-				}
-				if s.Only && o.hasInheritanceChildren(tbl) && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("inherited constraint %q must be renamed in child tables too", oldName)}
-				}
-				if nc.InhCount > 0 && !nc.NoInherit {
-					return &ExecError{Code: "42P16", Pos: 0, Message: fmt.Sprintf("cannot rename inherited constraint %q", oldName)}
-				}
-				if constraintNameInUse(newName) {
-					return &ExecError{Code: "42710", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for relation %q already exists", newName, tbl.Name)}
-				}
-				tbl.NotNullConstraints[i].Name = newName
-				// Cascade to partition children: rename the inherited copy in
-				// each child, mirroring the CHECK cascade above.
-				if imNN, okNN := o.ctx.Catalog.(*catalog.InMemory); okNN {
-					for _, childTbl := range imNN.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-						for j := range childTbl.NotNullConstraints {
-							if childTbl.NotNullConstraints[j].Name == oldName {
-								childTbl.NotNullConstraints[j].Name = newName
-								break
-							}
-						}
-					}
 				}
 				return nil
 			}
@@ -10685,7 +10592,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				}
 			}
 			if renameIdx == nil {
-				return &ExecError{Code: "42704", Pos: act.Pos(), Message: fmt.Sprintf("constraint %q for table %q does not exist", oldName, tbl.Name)}
+				return &ExecError{Code: "42704", Message: fmt.Sprintf("constraint %q for table %q does not exist", oldName, tbl.Name)}
 			}
 			imRC, okRC := o.ctx.Catalog.(*catalog.InMemory)
 			if !okRC {
@@ -16827,46 +16734,35 @@ func sameRoutineType(a, b parser.ColumnType) bool {
 	return an == bn
 }
 
-// checkRoutineTypesOnSearchPath refuses a bare argument or result type (ret,
-// nil for a procedure) that is
-// a domain only outside search_path, as typenameType does for
-// interpret_function_parameter_list (42704 `type d does not exist` at the
-// type, functioncmds.c:266) and compute_return_type (42704 `type "d" does not
-// exist`, no position, functioncmds.c:130). M0110-0001e2d.
-func checkRoutineTypesOnSearchPath(ctx *Context, args []parser.FunctionArg, ret *parser.ColumnType) error {
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
+// checkRoutineTypes refuses a type that does not exist, as an argument
+// (interpret_function_parameter_list, with a position) or as the result
+// (compute_return_type, without one). ret is nil for a procedure. CREATE FUNCTION
+// makes a missing result type of a C function (shellResultType).
+func checkRoutineTypes(ctx *Context, args []parser.FunctionArg, ret *parser.ColumnType, lang string) error {
+	for _, a := range args {
+		pos := a.Type.Pos()
+		if pos == 0 {
+			pos = a.Pos()
+		}
+		c := functionCatalog(ctx)
+		if strings.EqualFold(lang, "sql") && c.IsShellType(a.Type) {
+			return &ExecError{Code: "42P13", Message: "SQL function cannot accept shell type " + typeNameText(a.Type), Pos: pos}
+		}
+		if err := lookupTypeName(c, a.Type, pos); err != nil {
+			if e, ok := err.(*ExecError); ok && e.Code == "42704" {
+				e.Message = strings.ReplaceAll(e.Message, `"`, "")
+			}
+			return err
+		}
+	}
+	if ret == nil || ret.Name == "" || !ret.IsArray && (strings.EqualFold(lang, "c") || strings.EqualFold(lang, "internal")) {
 		return nil
 	}
-	var path []string
-	offPath := func(t parser.ColumnType) bool {
-		if t.Schema != "" || t.Name == "" {
-			return false
-		}
-		if path == nil {
-			path = searchPathSchemas(ctx)
-		}
-		return domainOffSearchPath(im, path, ctx.CurrentDatabaseOid, t.Name)
+	c := functionCatalog(ctx)
+	if strings.EqualFold(lang, "sql") && c.IsShellType(*ret) {
+		return &ExecError{Code: "42P13", Message: "SQL function cannot return shell type " + typeNameText(*ret)}
 	}
-	display := func(t parser.ColumnType) string {
-		if t.IsArray {
-			return t.Name + "[]"
-		}
-		return t.Name
-	}
-	for _, a := range args {
-		if offPath(a.Type) {
-			pos := a.Type.Pos()
-			if pos == 0 {
-				pos = a.Pos()
-			}
-			return &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("type %s does not exist", display(a.Type))}
-		}
-	}
-	if ret != nil && offPath(*ret) {
-		return &ExecError{Code: "42704", Message: fmt.Sprintf("type %q does not exist", display(*ret))}
-	}
-	return nil
+	return lookupTypeName(c, *ret, 0)
 }
 
 func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
@@ -16880,7 +16776,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), s.ReturnType.Name); err != nil {
 		return err
 	}
-	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, &s.ReturnType); err != nil {
+	if err := checkRoutineTypes(o.ctx, s.Args, &s.ReturnType, s.Language); err != nil {
 		return err
 	}
 	o.noticeShellArguments(s.Args)
@@ -17139,11 +17035,14 @@ func (o *ddlOp) checkPLpgSQLBody(lang, body string) error {
 	if lang != "plpgsql" || !checkFunctionBodies(o.ctx) {
 		return nil
 	}
-	_, err := parsePLpgSQLBody(body)
+	b, err := parsePLpgSQLBody(body)
 	if se, ok := err.(*plpgsql.SyntaxError); ok && se.Code != "" && !se.InExpr {
 		return plpgsqlParseError(se, 0, "")
 	}
-	return nil
+	if err != nil {
+		return nil
+	}
+	return checkDeclaredTypes(o.ctx, b, body)
 }
 
 // validateSQLFunctionBody validates the body of a SQL-language function at
@@ -17214,6 +17113,10 @@ func (o *ddlOp) validateSQLFunctionBody(s *parser.CreateFunctionStmt, nArgs int)
 		if err := validateParamRefs(stmt, nArgs, funcName); err != nil {
 			return err
 		}
+	}
+
+	if err := checkStatementCasts(o.ctx, stmts, body); err != nil {
+		return err
 	}
 
 	// Check for unsupported operator combinations (e.g. date > integer).
@@ -17559,6 +17462,8 @@ func alterFunctionKind(s *parser.AlterFunctionStmt) string {
 		return "procedure"
 	case s.IsRoutine:
 		return "routine"
+	case s.IsAggregate:
+		return "aggregate"
 	}
 	return "function"
 }
@@ -17578,7 +17483,7 @@ func (o *ddlOp) execAlterFunction(s *parser.AlterFunctionStmt) error {
 	}
 	switch {
 	case f.agg != nil:
-		return o.alterAggregateAsFunction(s, f.agg)
+		return o.alterAggregate(s, f.agg)
 	case f.builtin() && s.NewOwner != "":
 		// initdb's functions are not in the routine registry.
 		return o.alterBuiltinFunctionOwner(s, f.oid)
@@ -17728,7 +17633,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	}
 	// interpret_function_parameter_list serves CREATE PROCEDURE too.
 	// M0110-0001e2d.
-	if err := checkRoutineTypesOnSearchPath(o.ctx, s.Args, nil); err != nil {
+	if err := checkRoutineTypes(o.ctx, s.Args, nil, s.Language); err != nil {
 		return err
 	}
 	rs := routineRegistry(o.ctx)
@@ -19728,7 +19633,8 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 	if s.Qual != nil {
 		qual = defaultExprToSQL(s.Qual)
 	}
-	if actions, _ := parser.RuleActions(s.Action); s.Qual != nil && slices.ContainsFunc(actions, isNotify) {
+	actions, _ := parser.RuleActions(s.Action)
+	if s.Qual != nil && slices.ContainsFunc(actions, isNotify) {
 		return &ExecError{Code: "42P17", Message: "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions"}
 	}
 	switch kind {
@@ -19747,6 +19653,12 @@ func (o *ddlOp) execCreateRule(s *parser.CreateRuleStmt) error {
 	}
 	if s.Name == viewRuleName {
 		return &ExecError{Code: "42P17", Message: fmt.Sprintf("non-view rule for %q must not be named %q", tbl.Name, viewRuleName)}
+	}
+	if err := checkCastTypes(o.ctx, s.Qual); err != nil {
+		return err
+	}
+	if err := checkStatementCasts(o.ctx, actions, s.Action); err != nil {
+		return err
 	}
 	rule := catalog.RuleInfo{Name: s.Name, Event: s.Event, Instead: s.Instead, Qual: qual, Action: s.Action}
 	rules := slices.Clone(tbl.Rules) // a rollback puts the old ones back
@@ -19946,11 +19858,8 @@ func (o *ddlOp) execCreateSequence(s *parser.CreateSequenceStmt) error {
 	}
 	// Validate data type.
 	if !isKnownSeqType(s.DataType) {
-		// Distinguish "no such type" from "not a valid sequence type" based on
-		// whether the type name looks like a built-in integer alias.
-		if strings.ToLower(s.DataType) != "text" && !strings.HasPrefix(strings.ToLower(s.DataType), "int") {
-			return &ExecError{Code: "42704", Pos: s.Pos(),
-				Message: fmt.Sprintf("type %q does not exist", s.DataType)}
+		if err := typenameType(o.ctx, parser.ColumnType{Name: s.DataType}, s.TypePos()); err != nil {
+			return err
 		}
 		return seqParamError("sequence type must be smallint, integer, or bigint")
 	}
@@ -20338,7 +20247,7 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// genuinely existed (same shape as the ctxPlanCatalog gap M0122-0007
 	// slice 4d-ii-part-2b item 3 fixed for CREATE VIEW's FROM clause).
 	if err := analyzer.Analyze(s.Query, o.planCatalog()); err != nil {
-		return &ExecError{Code: "42P01", Pos: s.Pos(), Message: err.Error()}
+		return ctasError(err, "42P01", s.Pos())
 	}
 	var selectPlan optimizer.Node
 	var err error
@@ -22159,6 +22068,11 @@ func (o *ddlOp) execCompatNoop(s *parser.CompatNoopStmt) error {
 		// ArgTypes carries [source, target]; CastContext/CastMethod carry
 		// castcontext/castmethod. DU-002 slice 395.
 		if len(s.ArgTypes) == 2 {
+			for _, t := range s.ArgTypes {
+				if err := attributeTypeName(o.ctx, t, 0); err != nil {
+					return err
+				}
+			}
 			if err := o.refuseTempCast(im, s); err != nil {
 				return err
 			}
@@ -23832,66 +23746,6 @@ func statisticsExist(name, schema string) error {
 	return &ExecError{Code: "42710", Message: fmt.Sprintf("statistics object \"%s\" already exists in schema \"%s\"", name, cmp.Or(schema, "public"))}
 }
 
-// execAlterAggregateRename handles ALTER AGGREGATE name(args) RENAME TO newname. M0097-0035.
-func (o *ddlOp) execAlterAggregateRename(s *parser.AlterAggregateRenameStmt) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE RENAME requires InMemory catalog"}
-	}
-	oldName := catalog.AggregateLookupName(s.OldName)
-	newName := catalog.AggregateLookupName(parser.ObjectName{Schema: s.OldName.Schema, Name: s.NewName})
-	old, found := o.aggregateNamed(s.OldName)
-	if found {
-		if other, taken := im.LookupUserAggregateByName(newName); taken {
-			if desc := aggregateDependencyDesc(other); other == old || slices.Equal(old.ArgTypes, other.ArgTypes) {
-				return &ExecError{Code: "42723", Message: fmt.Sprintf("function %s already exists in schema \"%s\"", desc, cmp.Or(im.SchemaNameForOID(other.NamespaceOID), "public"))}
-			}
-			// The registry holds one aggregate of a name.
-			return &ExecError{Code: "0A000", Message: fmt.Sprintf("aggregates with the name \"%s\" and other argument types are not supported", newName)}
-		}
-	}
-	if !found || !im.RenameUserAggregate(oldName, s.NewName) {
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", s.OldName.Name)}
-	}
-	// B2.2 slice 2: the rename is a canonical pg_proc heap UPDATE of the
-	// aggregate's prokind='a' row (kind 47 retired).
-	if agg, ok := im.LookupUserAggregateByName(newName); ok {
-		updateAggregateProcRow(o.ctx, agg)
-	}
-	return nil
-}
-
-// execAlterAggregateOwner handles ALTER AGGREGATE name(args) OWNER TO
-// newowner. M0119-0004 (DU-002, loop #57 ledger follow-up). Mirrors
-// execAlterCollation's "owner" case; name-only match, no overload
-// resolution, matching every other aggregate DDL arm.
-func (o *ddlOp) execAlterAggregateOwner(s *parser.AlterAggregateOwnerStmt) error {
-	im, ok := o.ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return &ExecError{Code: "0A000", Pos: s.Pos(), Message: "ALTER AGGREGATE OWNER TO requires InMemory catalog"}
-	}
-	name := catalog.AggregateLookupName(s.Name)
-	ownerOID := o.currentDDLOwnerOID() // CURRENT_USER
-	if !strings.EqualFold(s.NewOwner, "current_user") {
-		oid, found := im.RoleOID(s.NewOwner)
-		if !found {
-			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", s.NewOwner)}
-		}
-		ownerOID = oid
-	}
-	if _, found := o.aggregateNamed(s.Name); !found || !im.SetUserAggregateOwner(name, ownerOID) {
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s does not exist", name)}
-	}
-	// B2.2 slice 2: the owner change is a canonical pg_proc heap UPDATE of
-	// the aggregate's prokind='a' row (kind 49 retired).
-	if agg, ok := im.LookupUserAggregateByName(name); ok {
-		updateAggregateProcRow(o.ctx, agg)
-	}
-	return nil
-}
-
 // execCreateOpClass registers the hash extended support function for an
 // operator class (M0097-0027) and, since DU-002 (M0119-0004), populates a
 // real pg_opclass row (method/family/intype/default/keytype) so the class
@@ -24313,6 +24167,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 			if err := o.checkRangeTypeNames(s); err != nil {
 				return err
 			}
+			if err := attributeTypeName(o.ctx, s.RangeSubtype, 0); err != nil {
+				return err
+			}
 			// Resolve the type's schema to a namespace OID so pg_type
 			// typnamespace is recorded faithfully (mirrors execCreateAggregate's
 			// schema-with-public-fallback resolution). M0119-0006 (deferral
@@ -24354,9 +24211,11 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 		// M0097-0064, M0097-composite.
 		if s.IsComposite {
 			for _, f := range s.CompositeFields {
-				if strings.EqualFold(f.ColType, "unknown") {
-					return &ExecError{Code: "42P16", Pos: s.Pos(),
-						Message: fmt.Sprintf("column %q has pseudo-type unknown", f.Name)}
+				if err := checkAttributeType(o.ctx, f.Name, compositeFieldColumnType(f.ColType)); err != nil {
+					return err
+				}
+				if err := attributeTypeName(o.ctx, f.ColType, 0); err != nil {
+					return err
 				}
 				// DefineCompositeType → BuildDescForRelation: USAGE on each
 				// attribute type (M0148-0001j3).
@@ -24463,6 +24322,9 @@ func (o *ddlOp) execCreateType(s *parser.CreateTypeStmt) error {
 // type, so pg_type.typreceive / typsend and binary I/O can see them. goopg
 // models a user base type as an empty composite registration.
 func (o *ddlOp) execAlterTypeSetOptions(cat *catalog.InMemory, s *parser.AlterTypeStmt) error {
+	if err := typenameType(o.ctx, parser.ColumnType{Schema: s.Schema, Name: s.Name}, 0); err != nil {
+		return err
+	}
 	ct := cat.LookupCompositeType(s.Name, o.ctx.CurrentDatabaseOid)
 	if ct == nil {
 		return &ExecError{Code: "42704", Pos: s.Pos(),
@@ -24507,12 +24369,14 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 			}
 		}
 		// ATExecAddColumn: USAGE on the attribute type (M0148-0001j3).
+		if err := attributeTypeName(o.ctx, s.AddAttrType, s.AttrCmds[0].TypePos()); err != nil {
+			return err
+		}
 		if err := o.checkTypeFor(ct.TempOwner != "", s.AddAttrType); err != nil {
 			return err
 		}
-		if strings.EqualFold(s.AddAttrType, "unknown") {
-			return &ExecError{Code: "42P16", Pos: s.Pos(),
-				Message: fmt.Sprintf("column %q has pseudo-type unknown", s.AddAttrName)}
+		if err := checkAttributeType(o.ctx, s.AddAttrName, compositeFieldColumnType(s.AddAttrType)); err != nil {
+			return err
 		}
 		newFields := make([]catalog.CompositeField, len(ct.Fields)+1)
 		copy(newFields, ct.Fields)
@@ -24619,12 +24483,14 @@ func (o *ddlOp) execAlterType(s *parser.AlterTypeStmt) error {
 				Message: fmt.Sprintf("column %q of relation %q does not exist", s.AlterAttrName, s.Name)}
 		}
 		// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
+		if err := attributeTypeName(o.ctx, s.AlterAttrType, s.AttrCmds[0].TypePos()); err != nil {
+			return err
+		}
 		if err := o.checkTypeFor(ct.TempOwner != "", s.AlterAttrType); err != nil {
 			return err
 		}
-		if strings.EqualFold(s.AlterAttrType, "unknown") {
-			return &ExecError{Code: "42P16", Pos: s.Pos(),
-				Message: fmt.Sprintf("column %q has pseudo-type unknown", s.AlterAttrName)}
+		if err := checkAttributeType(o.ctx, s.AlterAttrName, compositeFieldColumnType(s.AlterAttrType)); err != nil {
+			return err
 		}
 		newFields := make([]catalog.CompositeField, len(ct.Fields))
 		copy(newFields, ct.Fields)
@@ -24832,6 +24698,9 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 		// ALTER TYPE … ADD / ALTER ATTRIBUTE … TYPE: USAGE on the attribute
 		// type (ATExecAddColumn / ATPrepAlterColumnType; M0148-0001j3).
 		if cmd.Kind == "add" || cmd.Kind == "alter" {
+			if err := attributeTypeName(o.ctx, cmd.Type, cmd.TypePos()); err != nil {
+				return err
+			}
 			if err := o.checkTypeFor(ct.TempOwner != "", cmd.Type); err != nil {
 				return err
 			}
@@ -24844,9 +24713,8 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 						Message: fmt.Sprintf("column %q of relation %q already exists", cmd.Name, s.Name)}
 				}
 			}
-			if strings.EqualFold(cmd.Type, "unknown") {
-				return &ExecError{Code: "42P16", Pos: s.Pos(),
-					Message: fmt.Sprintf("column %q has pseudo-type unknown", cmd.Name)}
+			if err := checkAttributeType(o.ctx, cmd.Name, compositeFieldColumnType(cmd.Type)); err != nil {
+				return err
 			}
 			fields = append(fields, catalog.CompositeField{Name: cmd.Name, ColType: cmd.Type, Collation: cmd.Collation})
 		case "drop":
@@ -24879,9 +24747,8 @@ func (o *ddlOp) execAlterTypeAttrCmds(cat *catalog.InMemory, s *parser.AlterType
 				return &ExecError{Code: "42703", Pos: s.Pos(),
 					Message: fmt.Sprintf("column %q of relation %q does not exist", cmd.Name, s.Name)}
 			}
-			if strings.EqualFold(cmd.Type, "unknown") {
-				return &ExecError{Code: "42P16", Pos: s.Pos(),
-					Message: fmt.Sprintf("column %q has pseudo-type unknown", cmd.Name)}
+			if err := checkAttributeType(o.ctx, cmd.Name, compositeFieldColumnType(cmd.Type)); err != nil {
+				return err
 			}
 			// ALTER ATTRIBUTE … TYPE replaces the type, so the prior collation no
 			// longer applies: set it from an explicit COLLATE clause if present,
@@ -25048,11 +24915,11 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	if s.Schema != "" && o.ctx.Catalog.SchemaOID(s.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) == 0 {
 		return &ExecError{Code: "3F000", Message: fmt.Sprintf("schema %q does not exist", s.Schema)}
 	}
-	// DefineDomain → typenameType: a bare base type that is a domain only
-	// outside search_path does not exist (42704 at the type). M0110-0001e2d.
-	if elem, _ := depTypeRef(s.BaseType); !strings.Contains(s.BaseType, ".") &&
-		domainOffSearchPath(cat, searchPathSchemas(o.ctx), o.ctx.CurrentDatabaseOid, elem) {
-		return &ExecError{Code: "42704", Pos: s.TypePos(), Message: fmt.Sprintf("type %q does not exist", s.BaseType)}
+	if err := typenameType(o.ctx, parser.ColumnType{Name: s.BaseType}, s.TypePos()); err != nil {
+		return err
+	}
+	if pseudoTypeOf(o.ctx, parser.ColumnType{Name: s.BaseType}) != "" {
+		return &ExecError{Code: "42804", Pos: s.TypePos(), Message: fmt.Sprintf("\"%s\" is not a valid base type for a domain", s.BaseType)}
 	}
 	baseType := catalog.Type{Name: s.BaseType, Args: s.BaseTypeArgs}
 	// Resolve the domain's schema to a namespace OID first: the registry is
@@ -26199,6 +26066,9 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 
 	oldCatalogType := tbl.Columns[colIdx].Type
 	// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
+	if err := checkColumnType(o.ctx, act.NewType); err != nil {
+		return err
+	}
 	if err := o.checkTypeFor(tbl.Temp, act.NewType.Name); err != nil {
 		return err
 	}

@@ -242,7 +242,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// pg_depend must list the connecting database's own dependency
 			// rows, not always DefaultDBOid's — mirrors the pg_attrdef
 			// branch above. M0122-0007 4e follow-up 27.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgDependRows())
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, append(ctx.PgDependRows(), typeDependRows(ctx)...))
 		} else if tbl.Name == "pg_inherits" && ctx != nil && ctx.PgInheritsRows != nil {
 			// pg_inherits must list the connecting database's own
 			// inheritance/partition parent-child rows, not always

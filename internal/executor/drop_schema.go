@@ -7,7 +7,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
-	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
@@ -98,7 +97,7 @@ func (d *foreignDDL) schemaMembers(o *ddlOp, schema string, oid uint32, behavior
 	}
 	for _, a := range d.aggregates() {
 		if in(a.NamespaceOID) {
-			out = append(out, d.dropAggregateObject(a))
+			out = append(out, d.dropAggregateObject(o, a))
 		}
 	}
 	for _, t := range d.userTypes() {
@@ -223,7 +222,7 @@ func (d *foreignDDL) dropOperatorObject(o *ddlOp, op *catalog.UserOperator) *dro
 			}
 			for _, a := range d.aggregates() {
 				if a.SortOp == op.OID {
-					out = append(out, d.dropAggregateObject(a))
+					out = append(out, d.dropAggregateObject(o, a))
 				}
 			}
 			return append(out, d.storedUses(o, op.OID)...)
@@ -279,31 +278,27 @@ func (d *foreignDDL) accessMethod(oid uint32) string {
 	return " for access method " + name
 }
 
-// aggregates are those of the current database: the registry has them of all.
-func (d *foreignDDL) aggregates() []*catalog.UserAggregate {
-	all := d.im.ListUserAggregates()
-	if len(all) == 0 || !catalogHeapSyncAvailable(d.ctx) {
-		return all
-	}
-	here := map[uint32]bool{}
-	rel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(d.ctx), RelOid: catalog.AggregateRelationId, Fork: storage.MainFork}
-	if err := scanHeap(d.ctx, rel, []catalog.Column{{Name: "aggfnoid", Type: catalog.Type{Name: "oid"}}}, d.ctx.tupleVisible,
-		func(_ storage.ItemPointer, _ storage.HeapTuple, row Row) (bool, error) {
-			here[uint32(row[0].Int)] = true
-			return false, nil
-		}); err != nil {
-		return all
-	}
-	return slices.DeleteFunc(slices.Clone(all), func(a *catalog.UserAggregate) bool { return !here[a.OID] })
-}
+// aggregates are those of the current database.
+func (d *foreignDDL) aggregates() []*catalog.UserAggregate { return d.im.ListUserAggregates(d.dbOid) }
 
-func (d *foreignDDL) dropAggregateObject(a *catalog.UserAggregate) *dropObject {
+func (d *foreignDDL) dropAggregateObject(o *ddlOp, a *catalog.UserAggregate) *dropObject {
 	desc := d.aggregateSignature(a)
 	args := desc[strings.LastIndexByte(desc, '('):]
 	return &dropObject{class: depClassProc, oid: a.OID,
 		desc: "function " + d.qualified(cmpSchema(d.im.SchemaNameForOID(a.NamespaceOID)), a.Name) + args,
+		deps: func() (out []*dropObject) {
+			for _, f := range functionsDependingOnRoutineOID(d.im, a.OID) {
+				out = append(out, d.dropFunctionObject(o, f))
+			}
+			for _, v := range d.im.UserRelations(d.dbOid) {
+				if v.View != nil && viewCalls(v, a.OID) {
+					out = append(out, d.dropTableObject(o, v))
+				}
+			}
+			return out
+		},
 		drop: func() error {
-			if !d.im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: d.im.SchemaNameForOID(a.NamespaceOID), Name: a.Name})) {
+			if !d.im.DropUserAggregate(a.OID) {
 				return concurrentUpdate()
 			}
 			deleteAggregateCatalogRows(d.ctx, a.OID)
@@ -398,7 +393,7 @@ func (d *foreignDDL) typeDependent(o *ddlOp, n *typeDepNode) *dropObject {
 	case "function":
 		return d.dropFunctionObject(o, n.routine)
 	case "aggregate":
-		return d.dropAggregateObject(n.agg)
+		return d.dropAggregateObject(o, n.agg)
 	case "table":
 		return d.dropTableObject(o, n.table)
 	case "domain":

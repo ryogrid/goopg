@@ -68,6 +68,13 @@ func isSimpleSelect(s *parser.SelectStmt, sel Node, cat catalog.Catalog) bool {
 	return !ok || !slices.ContainsFunc(p.Targets, func(t Expr) bool { return targetIsVolatile(t, cat) })
 }
 
+// isSimpleSubquery is is_simple_subquery as far as the statement alone tells.
+func isSimpleSubquery(s *parser.SelectStmt) bool {
+	return s.With == nil && s.SetOp == nil && s.SetOpOperand == nil && len(s.OrderBy) == 0 && s.Limit == nil && s.Offset == nil && !s.WithTies &&
+		len(s.Locking) == 0 && len(s.GroupBy) == 0 && s.GroupingSets == nil && s.Having == nil && !s.Distinct && len(s.DistinctOn) == 0 &&
+		len(s.WindowClause) == 0 && !slices.ContainsFunc(s.Targets, func(t parser.ResTarget) bool { return t.Expr != nil && (exprHasAggregate(t.Expr) || parserExprHasWindowFunc(t.Expr)) })
+}
+
 // isNewRow says that the outputs used are the columns of tbl one by one, without
 // any coercion.
 func isNewRow(out Schema, tbl *catalog.Table, used, mapped []int) bool {

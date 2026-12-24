@@ -64,10 +64,11 @@ func Parse(src string) (*Block, error) {
 	}
 	p := &bodyParser{src: src, tokens: toks}
 	b, err := p.parseTopBlock()
-	if err == nil {
-		b.VariableConflict = conflict
+	if err != nil {
+		return nil, err
 	}
-	return b, err
+	b.VariableConflict, b.Declared = conflict, p.declared
+	return b, nil
 }
 
 // cutOptions blanks the options before the outermost block (comp_options), which are no
@@ -131,7 +132,8 @@ type bodyParser struct {
 	tokens []parser.Token
 	idx    int
 	// scopes are the variables of the blocks and loops around the current token.
-	scopes []map[string]*Declaration
+	scopes   []map[string]*Declaration
+	declared []*Declaration
 }
 
 // enter opens a scope with the variables of decls, until leave is called.
@@ -1144,10 +1146,12 @@ func (p *bodyParser) parseDeclaration() (*Declaration, error) {
 		p.advance()
 		d.Constant = true
 	}
+	d.typePos = p.cur().Pos
 	var err error
 	if d.Type, err = p.parseTypeRef(); err != nil {
 		return nil, err
 	}
+	p.declared = append(p.declared, d)
 	notNullPos := p.cur().Pos
 	if p.acceptKeyword(parser.KwNot) {
 		if _, err := p.expectKeyword(parser.KwNull); err != nil {
