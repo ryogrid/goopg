@@ -244,9 +244,9 @@ type exprScope struct {
 	column *catalog.Column
 }
 
-func tableScope(construct string, cols []catalog.Column) exprScope {
+func tableScope(construct, name string, cols []catalog.Column) exprScope {
 	// The OID, of no object, makes it a relation: with tableoid.
-	return exprScope{construct: construct, tables: []*catalog.Table{{OID: 1, Name: "t", Columns: cols}}, aliases: []string{""}}
+	return exprScope{construct: construct, tables: []*catalog.Table{{OID: 1, Name: name, Columns: cols}}, aliases: []string{""}}
 }
 
 // bindExprOperators qualifies the user-defined operators of an expression, and
@@ -266,6 +266,9 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Exp
 	}
 	if err != nil {
 		var pe *optimizer.PlanError
+		if errors.As(err, &pe) && len(scope.tables) > 0 && pe.Message == `type "`+scope.tables[0].Name+`" does not exist` {
+			return e, nil, nil // the row type of the table that is being made
+		}
 		if !mayUseUserOperator(ctxPlanCatalogBase(ctx), &e) && (!errors.As(err, &pe) || pe.Code[:2] != "42") {
 			return e, nil, nil // of the value, or goopg cannot plan it
 		}
@@ -278,17 +281,17 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Exp
 }
 
 // bindCheck binds the operators and the names of a condition kept as text.
-func bindCheck(ctx *Context, sql string, cols []catalog.Column) (string, error) {
+func bindCheck(ctx *Context, sql, name string, cols []catalog.Column) (string, error) {
 	if e, err := parser.ParseExpr(sql); err == nil {
 		if err := refuseKinds(ctx, e, "check constraints", nil); err != nil {
 			return "", withoutPosition(err)
 		}
 	}
-	text, err := bindTextOperators(ctx, sql, tableScope("CHECK", cols), "this constraint")
+	text, err := bindTextOperators(ctx, sql, tableScope("CHECK", name, cols), "this constraint")
 	if err != nil || text == "" {
 		return text, err
 	}
-	return bindExprNames(ctx, text, tableScope("CHECK", cols)), nil
+	return bindExprNames(ctx, text, tableScope("CHECK", name, cols)), nil
 }
 
 // bindDefault binds the operators, the names and the literals of the default e of col.
@@ -368,17 +371,17 @@ func boundSource(before, after parser.Expr, src string) string {
 
 // bindKeyOperators is bindTreeOperators for an expression that must be immutable,
 // whose value is stored or decides where a row goes.
-func bindKeyOperators(ctx *Context, e parser.Expr, cols []catalog.Column, what, mutable string) (parser.Expr, error) {
-	if err := checkOperatorsImmutable(ctx, e, cols, mutable); err != nil {
+func bindKeyOperators(ctx *Context, e parser.Expr, name string, cols []catalog.Column, what, mutable string) (parser.Expr, error) {
+	if err := checkOperatorsImmutable(ctx, e, name, cols, mutable); err != nil {
 		return nil, err
 	}
-	return bindTreeOperators(ctx, e, tableScope("", cols), what)
+	return bindTreeOperators(ctx, e, tableScope("", name, cols), what)
 }
 
 // checkOperatorsImmutable raises mutable for a user-defined operator whose
 // function is not immutable (contain_mutable_functions_after_planning).
-func checkOperatorsImmutable(ctx *Context, e parser.Expr, cols []catalog.Column, mutable string) error {
-	calls, err := userOperatorCalls(ctx, e, cols)
+func checkOperatorsImmutable(ctx *Context, e parser.Expr, name string, cols []catalog.Column, mutable string) error {
+	calls, err := userOperatorCalls(ctx, e, name, cols)
 	if err != nil || mutable == "" {
 		return err
 	}
@@ -396,12 +399,12 @@ func checkOperatorsImmutable(ctx *Context, e parser.Expr, cols []catalog.Column,
 	return nil
 }
 
-func userOperatorCalls(ctx *Context, e parser.Expr, cols []catalog.Column) (calls []*optimizer.OperatorCall, err error) {
+func userOperatorCalls(ctx *Context, e parser.Expr, name string, cols []catalog.Column) (calls []*optimizer.OperatorCall, err error) {
 	cat := ctxPlanCatalogBase(ctx)
 	if e == nil || !mayUseUserOperator(cat, &e) {
 		return nil, nil
 	}
-	scope := tableScope("", cols)
+	scope := tableScope("", name, cols)
 	resolved, err := optimizer.ResolveExprOver(e, withSchemaUsage(ctx, cat), "", scope.tables, scope.aliases)
 	if err != nil {
 		return nil, err
@@ -418,7 +421,7 @@ func userOperatorCalls(ctx *Context, e parser.Expr, cols []catalog.Column) (call
 func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Column) (err error) {
 	bind := func(sql *string) {
 		if err == nil {
-			*sql, err = bindCheck(o.ctx, *sql, cols)
+			*sql, err = bindCheck(o.ctx, *sql, s.Name.Name, cols)
 		}
 	}
 	for i := range s.Constraints {
@@ -433,7 +436,7 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 		if cols[i].DefaultExpr, err = bindDefault(o.ctx, cols[i].DefaultExpr, cols[i]); err != nil {
 			return planErrorAsExec(err)
 		}
-		if cols[i].GeneratedExpr, err = bindGenerated(o.ctx, cols[i], cols); err != nil {
+		if cols[i].GeneratedExpr, err = bindGenerated(o.ctx, cols[i], s.Name.Name, cols); err != nil {
 			return err
 		}
 	}
@@ -441,20 +444,20 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 }
 
 // bindPartitionKey binds the operators and names of the expressions in a key.
-func bindPartitionKey(ctx *Context, pb *parser.PartitionByClause, cols []catalog.Column) error {
+func bindPartitionKey(ctx *Context, pb *parser.PartitionByClause, name string, cols []catalog.Column) error {
 	for i, e := range pb.KeyExprs {
-		e, err := bindKeyOperators(ctx, e, cols, "a partition key", "functions in partition key expression must be marked IMMUTABLE")
+		e, err := bindKeyOperators(ctx, e, name, cols, "a partition key", "functions in partition key expression must be marked IMMUTABLE")
 		if err != nil {
 			return withoutPosition(err)
 		}
-		pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", cols))
+		pb.KeyExprs[i], _ = bindTreeNames(ctx, e, "", tableScope("", name, cols))
 	}
 	return nil
 }
 
 // bindGenerated checks the generation expression of col, one of cols, and binds
 // its operators and names.
-func bindGenerated(ctx *Context, col catalog.Column, cols []catalog.Column) (string, error) {
+func bindGenerated(ctx *Context, col catalog.Column, name string, cols []catalog.Column) (string, error) {
 	if col.GeneratedExpr == "" {
 		return "", nil
 	}
@@ -463,19 +466,19 @@ func bindGenerated(ctx *Context, col catalog.Column, cols []catalog.Column) (str
 	}
 	if e, err := generatedExprAST(col.GeneratedExpr); err == nil {
 		const mutable = "generation expression is not immutable"
-		calls, err := userOperatorCalls(ctx, e, cols)
+		calls, err := userOperatorCalls(ctx, e, name, cols)
 		if err == nil && col.GeneratedVirtual && len(calls) > 0 {
 			err = &ExecError{Code: "0A000", Message: "generation expression uses user-defined function",
 				Detail: "Virtual generated columns that make use of user-defined functions are not yet supported."}
 		}
 		if err == nil {
-			err = checkOperatorsImmutable(ctx, e, cols, mutable)
+			err = checkOperatorsImmutable(ctx, e, name, cols, mutable)
 		}
 		if err != nil {
 			return "", withoutPosition(err)
 		}
 	}
-	scope := tableScope("", cols)
+	scope := tableScope("", name, cols)
 	text, err := bindTextOperators(ctx, col.GeneratedExpr, scope, "a generation expression")
 	if err != nil {
 		return "", err

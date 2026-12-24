@@ -11904,7 +11904,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		rangeBoundCall(fc, agg.cat)
-		if err := resolveMathCall(fc, x.Name, agg.cat); err != nil {
+		if err := resolveMathCall(fc, x, agg.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonTypeArgs(fc); err != nil {
@@ -12187,7 +12187,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 		}
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star}
 		rangeBoundCall(fc, win.input.cat)
-		if err := resolveMathCall(fc, x.Name, win.input.cat); err != nil {
+		if err := resolveMathCall(fc, x, win.input.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonTypeArgs(fc); err != nil {
@@ -21320,7 +21320,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		fc := &FuncCall{pos: x.Pos(), Name: x.Name.String(), Args: args, Star: x.Star, Variadic: varExp}
 		bitStringFuncOverload(fc)
 		rangeBoundCall(fc, ctx.cat)
-		if err := resolveMathCall(fc, x.Name, ctx.cat); err != nil {
+		if err := resolveMathCall(fc, x, ctx.cat); err != nil {
 			return nil, err
 		}
 		if err := coerceCommonTypeArgs(fc); err != nil {

@@ -37,8 +37,9 @@ func IsMathFunctionName(name string) bool {
 // resolveMathCall casts the arguments of a mathematical function to the types of
 // the overload that they select, which FuncCall.Math tells the executor. A call
 // with an argument whose type goopg does not know is left alone.
-func resolveMathCall(fc *FuncCall, called parser.ObjectName, cat catalog.Catalog) (err error) {
-	if called.Schema != "" && called.Schema != "pg_catalog" || fc.ReturnType != "" || fc.Op != nil || fc.Star || fc.Variadic {
+func resolveMathCall(fc *FuncCall, x *parser.FuncCall, cat catalog.Catalog) (err error) {
+	called := x.Name
+	if called.Schema != "" && called.Schema != "pg_catalog" || fc.ReturnType != "" || fc.Op != nil || fc.Star || x.VariadicArray != nil || slices.Contains(x.Variadic, true) {
 		return nil
 	}
 	if !mathFunctionNames[called.Name] {

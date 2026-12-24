@@ -8143,7 +8143,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// transformRelOptions/index_reloptions. M0134-0170.
 	var err error
 	if s.HasPredicate {
-		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
+		if s.Predicate, err = bindKeyOperators(o.ctx, s.Predicate, tbl.Name, tbl.Columns, "an index predicate", "functions in index predicate must be marked IMMUTABLE"); err != nil {
 			return err
 		}
 		if merr := checkIndexPredicateMutability(s.Predicate, o.ctx.Catalog, s.Pos()); merr != nil {
@@ -8168,7 +8168,7 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	// "relation already exists" — the same ordering constraint M0134-0160
 	// established for the reloption check above. M0134-0170.
 	for i, e := range s.ColExprs {
-		if s.ColExprs[i], err = bindKeyOperators(o.ctx, e, tbl.Columns, "an index expression", "functions in index expression must be marked IMMUTABLE"); err != nil {
+		if s.ColExprs[i], err = bindKeyOperators(o.ctx, e, tbl.Name, tbl.Columns, "an index expression", "functions in index expression must be marked IMMUTABLE"); err != nil {
 			return err
 		}
 	}
@@ -8194,9 +8194,9 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 		name = o.autoIndexNameWithIncludes(tbl, indexNameColumns(s.Columns, s.ColExprs), s.IncludeColumns, "idx")
 	}
 	for i, e := range s.ColExprs {
-		s.ColExprs[i], _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))
+		s.ColExprs[i], _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Name, tbl.Columns))
 	}
-	s.Predicate, _ = bindTreeNames(o.ctx, s.Predicate, "", tableScope("", tbl.Columns))
+	s.Predicate, _ = bindTreeNames(o.ctx, s.Predicate, "", tableScope("", tbl.Name, tbl.Columns))
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	if _, exists := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
 		if s.IfNotExists {
@@ -9831,7 +9831,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := validateCheckExprColumns(act.CheckExpr, tbl.Name, tbl.Columns); err != nil {
 					return err
 				}
-				checkExpr, err := bindCheck(o.ctx, act.CheckExpr, tbl.Columns)
+				checkExpr, err := bindCheck(o.ctx, act.CheckExpr, tbl.Name, tbl.Columns)
 				if err != nil {
 					return err
 				}
@@ -12665,7 +12665,7 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 		return constraintExists(tbl, name)
 	}
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
-	act.ExclusionWhere, _ = bindTreeNames(o.ctx, act.ExclusionWhere, "", tableScope("", tbl.Columns))
+	act.ExclusionWhere, _ = bindTreeNames(o.ctx, act.ExclusionWhere, "", tableScope("", tbl.Name, tbl.Columns))
 	method := act.ExclusionMethod
 	if method == "" {
 		method = "btree"
@@ -19643,7 +19643,7 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	if public || len(roles) == 0 {
 		roles = []uint32{0}
 	}
-	policy := tableScope("POLICY", tbl.Columns)
+	policy := tableScope("POLICY", tbl.Name, tbl.Columns)
 	policy.aliases[0] = tbl.Name
 	usingExpr, err := bindTreeOperators(o.ctx, s.Using, policy, "this policy")
 	if err != nil {
@@ -23485,10 +23485,10 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 	for _, e := range s.Exprs {
 		if tbl, ok := o.lookupTableWithSearch(s.FromTable); ok {
 			var err error
-			if e, err = bindKeyOperators(o.ctx, e, tbl.Columns, "a statistics expression", ""); err != nil {
+			if e, err = bindKeyOperators(o.ctx, e, tbl.Name, tbl.Columns, "a statistics expression", ""); err != nil {
 				return err
 			}
-			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))
+			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Name, tbl.Columns))
 		}
 		exprs = append(exprs, defaultExprToSQL(e))
 	}
@@ -25072,7 +25072,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
 		if len(c.InValues) == 0 {
-			expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
+			expr, err := bindCheck(o.ctx, c.Expr, "", domainValueColumn(baseType))
 			if err != nil {
 				return err
 			}
@@ -25257,7 +25257,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			expr = domainInValuesCheckExpr(d.Base.Name, s.CheckInValues, cat)
 		} else {
 			var err error
-			if expr, err = bindCheck(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
+			if expr, err = bindCheck(o.ctx, expr, "", domainValueColumn(d.Base)); err != nil {
 				return err
 			}
 		}

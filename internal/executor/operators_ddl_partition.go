@@ -257,7 +257,7 @@ func validatePartitionKey(s *parser.CreateTableStmt, cols []catalog.Column, ctx 
 			return generatedPartitionKeyError(col.Name, colPos)
 		}
 	}
-	return checkPartitionKeyTypes(ctx, pb, cols, s.Pos())
+	return checkPartitionKeyTypes(ctx, pb, s.Name.Name, cols, s.Pos())
 }
 
 func generatedPartitionKeyError(col string, pos int) error {
@@ -267,12 +267,12 @@ func generatedPartitionKeyError(col string, pos int) error {
 
 // checkPartitionKeyTypes is the end of ComputePartitionAttrs (tablecmds.c): the
 // collation and the operator class of each key column.
-func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, cols []catalog.Column, pos int) error {
+func checkPartitionKeyTypes(ctx *Context, pb *parser.PartitionByClause, name string, cols []catalog.Column, pos int) error {
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
 		return nil
 	}
-	if err := bindPartitionKey(ctx, pb, cols); err != nil {
+	if err := bindPartitionKey(ctx, pb, name, cols); err != nil {
 		return err
 	}
 	tbl := &catalog.Table{Columns: cols, DBOid: ctx.CurrentDatabaseOid, PartitionMethod: strings.ToUpper(pb.Method),

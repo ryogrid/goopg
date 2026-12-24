@@ -46,3 +46,10 @@ create table ok(a int default 2.6, b text default 5, c varchar(3) default 'ab', 
   f int[] default '{1}', g numeric(4,1) default 1.25, h int check (h is null or h > 0));
 insert into ok default values;
 select a, b, c, d = current_date, e, f, g, h from ok;
+-- The table that is being made, by its name and as a type.
+create table own(a int check (own.a > 0), b int, check (own.a > own.b));
+create function positive(own) returns bool language plpgsql as $$ begin return $1.b >= 0; end $$;
+alter table own add check (positive(own.*));
+insert into own values (1, -1);
+insert into own values (1, 0);
+select satisfies_hash_partition('own'::regclass, 4, 0, variadic array[]::int[]);
