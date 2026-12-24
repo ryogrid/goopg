@@ -343,6 +343,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
+- [x] P14-91 A subscriber did not find rows by keys (or whole rows, REPLICA IDENTITY FULL) with numeric, float, date, time or bytea columns: UPDATE and DELETE were skipped with a log line, and a NULL in the old row matched any value
+- [x] P14-92 A publisher sent `timestamptz` without a zone; a subscriber in another time zone stored another instant
 - [x] P14-89 `DROP SCHEMA` without `CASCADE` dropped a schema that still had members
 - [x] P16-63 Tid Scan for `ctid = value` and `ctid = ANY(array)` in SELECT, UPDATE and DELETE; goopg reads the whole table (380 to 450 ms for 300,000 rows, PostgreSQL 0.3 ms), and postgres_fdw sends `WHERE ctid = $1` for each row that it changes
 - [ ] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11
