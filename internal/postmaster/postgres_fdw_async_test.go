@@ -25,9 +25,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 		`\plan INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 		`INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 	},
-	"a DISTINCT subquery is not known to be unique, for local tables too": {
-		`\plan SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
-	},
 	"which of two servers with two cursors each answers first": {
 		`SELECT count(*) FROM async_pt t1, (SELECT DISTINCT b FROM async_pt) t2 WHERE t1.b = t2.b`,
 	},

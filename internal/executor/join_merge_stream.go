@@ -785,6 +785,9 @@ func (m *mergeJoinStream) stepGroup() (Row, bool, error) {
 		if m.fillRight {
 			m.groupMatched[i] = true
 		}
+		if m.o.plan.InnerUnique {
+			m.groupIdx = m.groupCount // single_match
+		}
 		return joined, true, nil
 	}
 	// This outer row has seen the whole group.

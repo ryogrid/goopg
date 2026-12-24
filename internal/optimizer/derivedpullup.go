@@ -816,6 +816,9 @@ func resolvePulledDerived(cands []*derivedPullupCandidate, bindings []rangeBindi
 			// The same constant folding the parent's own WHERE gets
 			// (planSelect): a range bound written `1195 + 11` must reach
 			// the estimator as a constant.
+			if q, err = expandVirtualBody(q, c.body, bodyCtx.bindings, cat); err != nil {
+				return nil, nil, nil, false
+			}
 			if q, err = foldQualConstants(q, cat); err != nil {
 				return nil, nil, nil, false
 			}

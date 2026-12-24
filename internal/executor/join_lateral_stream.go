@@ -211,6 +211,7 @@ func (m *lateralJoinStream) next() (Row, error) {
 
 // stepOuter pulls the next outer tuple and re-opens the right subtree under it.
 func (m *lateralJoinStream) stepOuter() (Row, bool, error) {
+	m.closeRight() // still open after the match of an InnerUnique join
 	slot, err := m.o.left.Next()
 	if err == EOF {
 		m.phase = latPhaseDone
@@ -306,6 +307,11 @@ func (m *lateralJoinStream) stepInner() (Row, bool, error) {
 			return marked, true, nil
 		}
 		return cloneRow(m.outerRow), true, nil
+	}
+	if m.o.plan.InnerUnique {
+		// single_match: the right side is closed when the next outer row comes,
+		// because the row may lie in its buffers.
+		m.phase = latPhaseOuter
 	}
 	if m.o.nlEmitBorrowed {
 		// The consumer is done with this row before the next stepInner

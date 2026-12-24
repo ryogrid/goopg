@@ -334,15 +334,16 @@ func createNestLoopForeignPlan(p *Path, innerPath *Path) (Node, outputLayout) {
 	outerLay := in.lay[:len(in.outer.Output())]
 	bindForeignParams(in.inner, innerPath.Rel, outerLay, 1)
 	return &Join{
-		pos:       in.outer.Pos(),
-		Type:      jt,
-		Algo:      JoinAlgoNestedLoop,
-		Lateral:   true,
-		Left:      in.outer,
-		Right:     in.inner,
-		Predicate: in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
-		schema:    in.publishedSchema(jt),
-		SJInfo:    p.SJInfo,
+		pos:         in.outer.Pos(),
+		Type:        jt,
+		Algo:        JoinAlgoNestedLoop,
+		Lateral:     true,
+		Left:        in.outer,
+		Right:       in.inner,
+		Predicate:   in.joinPredicate(kind, nil, p.Residual, p.ecClausesLast()),
+		InnerUnique: p.InnerUnique,
+		schema:      in.publishedSchema(jt),
+		SJInfo:      p.SJInfo,
 	}, in.publishedLayout(jt)
 }
 

@@ -224,11 +224,9 @@ paths and a wrong\-result fix\). Parent: M0148\-0001c3a5.
    costed\). Then build an Append path over the cheapest child joins, and a
    Merge Append when the query wants an ordering.
 5. **Consumption.** Honour `enable_partitionwise_join` from
-   PlannerSettings. goopg's default is owner\-gated on, so the default plans
-   change wherever the path wins — run the census and the fire\-set gate.
-   - PG's default is off. goopg's on\-by\-default is an owner decision
-     \(GUC defaults\); TPC\-H / TPC\-DS have no partitioned tables, so the
-     corpora do not move.
+   PlannerSettings. The default is off, as in PG \(owner decision of
+   2026\-12\-24, P17\-25\). It was on before: the parameter was registered
+   together with the other `enable_*` ones when nothing read it.
 6. **Deeper joins.** A child join joined again with a third partitioned
    rel \(N\-way partitionwise join\), and outer joins with
    default / missing partitions \(`partition_bounds_merge`\).

@@ -392,6 +392,11 @@ nullable side (`s.d IS NULL`), which stays above all joins and keeps such a stat
 
 Left: the last two rows; a sublink that reads only outer rows is a SubPlan, in PostgreSQL an InitPlan of the subquery.
 
+**Virtual generated columns (P16-46, done).** goopg stores them for local tables, and a condition read the stored value: it was estimated by statistics that PostgreSQL does not have, and a constant column was not folded. `expandVirtual` (`virtualcolumns.go`) puts the expression into WHERE and ON conditions when they are resolved, as `expand_virtual_generated_columns` does.
+- Where an outer join can replace the row by NULLs, the column stays unless its expression is strict for a column it reads; PostgreSQL has a PlaceHolderVar there, and the stored column is one. A condition with the whole row keeps the column too, since a NULL row is known by its columns.
+- Targets, GROUP BY, ORDER BY and RETURNING still read the column, so EXPLAIN shows its name there.
+- An index on an expression serves no condition in goopg yet, neither `a * 2 = 20` nor the virtual column that stands for it.
+
 A `security_barrier` view is flattened, but its own condition is still tested first: with a cheap leaking function goopg showed no hidden row, in WHERE, in ON or below a join.
 The difference is the missing `Subquery Scan` and the condition order by `security_level`. PostgreSQL does not flatten such a view (`is_simple_subquery`, prepjointree.c) and pushes only leakproof conditions (`qual_is_pushdown_safe`, allpaths.c). Do that:
 the view flag exists (`planState.viewBarrier`), the pull-up in `derivedpullup.go` tests it, and `subquerypushqual_ast.go` needs `contain_leaked_vars`. The present order is luck of the cost sort and must not be relied on.

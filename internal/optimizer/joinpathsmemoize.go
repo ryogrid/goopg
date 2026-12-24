@@ -220,10 +220,7 @@ func costMemoizeRescan(cp costParams, inner Cost, tuples, calls, ndistinct float
 //  4. no cache key at all (:711): for goopg that is an inner with no
 //     `IndexClauses`, i.e. an unparameterised path, which `addNLIPaths` has
 //     already excluded.
-//  5. SEMI/ANTI without `inner_unique` (:726): vacuous while §4.4 admits only
-//     INNER joins into the search. Written as a real test anyway, against the
-//     joinrel's own type, so relaxing the pin does not silently admit the shape
-//     PG refuses here.
+//  5. SEMI/ANTI without `inner_unique` (:726): nliMemoizeCandidate.
 //  6. the `inner_unique` ppi-serial coverage test (:752): applied by the NLI
 //     arm's caller (nliMemoizeCandidate, M0146-0222), which holds the pair's
 //     extra->inner_unique (extraInnerUnique) and its residual join clauses.
@@ -258,16 +255,6 @@ func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path,
 	if outer.Rows < memoizeMinCallsForCache {
 		return nil
 	}
-	// Gate 5 CANNOT BE WRITTEN, and that is a finding rather than an omission.
-	// `RelOptInfo` carries a relset, a cardinality and pathlists — there is no
-	// join-type field on it, because 03 §4.4 pins every non-INNER construct
-	// outside the search and a searched joinrel has therefore never needed to
-	// say what kind of join produced it. This is the same shape P5.9-s recorded
-	// on the joinlist. A SEMI/ANTI test here would be a test against a constant.
-	// The ledger row names `RelOptInfo` as the resume point: the type must be
-	// recorded on the joinrel before this gate is expressible, and until then
-	// the gate is discharged by construction, not by code.
-	//
 	// Gates 4, 7 and 8: the cache keys are the probe's own bound expressions,
 	// and each must be a bare column of the outer.
 	keys, ok := memoizeCacheKeys(s, innerPath, outer.Relids)
@@ -323,6 +310,7 @@ func getMemoizePath(s *searchCtx, outer *RelOptInfo, outerPath, innerPath *Path,
 		Cost:          Cost{Startup: innerPath.Cost.Startup + cp.cpuTupleCost, Total: innerPath.Cost.Total + cp.cpuTupleCost},
 		Pathkeys:      innerPath.Pathkeys,
 		RequiredOuter: innerPath.RequiredOuter,
+		DisabledNodes: innerPath.DisabledNodes,
 		Children:      []*Path{innerPath},
 		MemoizeInfo:   &memoizePathInfo{estEntries: est, rescan: rescan},
 		// create_memoize_path (pathnode.c:1694): `subpath->parallel_safe`.

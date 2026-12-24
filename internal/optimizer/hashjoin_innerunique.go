@@ -41,7 +41,7 @@ type hashJoinFinalCostInput struct {
 }
 
 // hashJoinFinalCostInputFor returns the fail-closed Inner Unique evidence for
-// one hash orientation.  The inner-side columns of the hash clauses must
+// one hash orientation.  The inner-side columns of the join clauses must
 // collectively cover one complete non-partial bare unique index of a sole,
 // complete base relation.  `innerRelProvenUnique` implements that coverage; a
 // foreign key can establish selectivity but does not make this build side
@@ -77,7 +77,7 @@ func (s *searchCtx) hashJoinFinalCostInputFor(joinrel, outer, inner *RelOptInfo,
 	}
 	base := hashJoinFinalCostInput{hashClauseSel: clampSelectivity(approx)}
 	if !innerUniqueJoinType(jt) || joinrel == nil || outer == nil || outer.Rows <= 0 ||
-		!s.innerRelProvenUnique(outer, inner, keys, false) {
+		!s.innerRelProvenUnique(outer, inner, joinQualsOnly(clauses), true) {
 		return base
 	}
 	base.innerUnique = true
@@ -89,8 +89,8 @@ func (s *searchCtx) hashJoinFinalCostInputFor(joinrel, outer, inner *RelOptInfo,
 // asks innerrel_is_unique for jt: every join type its switch sends to the
 // default arm — INNER and the outer joins, LEFT / RIGHT / FULL — where the
 // proof runs over the join's own (not pushed-down) clauses. SEMI and ANTI
-// take the early-exit branch by join type instead, and goopg's RIGHT_SEMI /
-// RIGHT_ANTI orientations stay on the generic bucket walk (ledgered).
+// take the early-exit branch by join type instead; RIGHT_SEMI and RIGHT_ANTI
+// have their own arm (addRightSemiAntiHashPath).
 //
 // M0146-0183: the outer joins were missing, so TPC-DS Q5's `web_returns LEFT
 // JOIN web_sales` on (item_sk, order_number) — a Hash Right Join building the
@@ -184,8 +184,12 @@ func (s *searchCtx) innerRelProvenUniqueUncached(outer, inner *RelOptInfo, keys 
 		equated[pair.col[in]] = true
 		pairs = append(pairs, pair)
 	}
-	if len(pairs) == 0 {
-		return false
+	// `inner.key = constant` counts as well (relation_has_unique_index_for adds
+	// the restrictions of the relation).
+	for _, c := range extractFilterConjuncts(inner.baseLeaf) {
+		if cr, value, ok := isColumnRefConstEquality(c); ok && sameBtreeFamily(exprType(cr), exprType(value)) {
+			equated[cr.Name] = true
+		}
 	}
 	for _, key := range provenUniqueKeys(s.cat, info.table, info.inhParent) {
 		if columnsSubset(key, equated) {
@@ -335,9 +339,6 @@ func groupedLeafDistinctFor(leaf Node, innerRel int, pairs []joinKeyPair) bool {
 			equated[i] = true
 		}
 	}
-	if len(equated) == 0 {
-		return false
-	}
 	n := leaf
 	for depth := 0; depth < 32 && n != nil; depth++ {
 		switch x := n.(type) {
@@ -399,14 +400,39 @@ func groupedLeafDistinctFor(leaf Node, innerRel int, pairs []joinKeyPair) bool {
 				}
 			}
 			return true
+		case *ForeignScan:
+			return foreignGroupsEquated(x, equated)
 		default:
-			return false
-		}
-		if len(equated) == 0 {
 			return false
 		}
 	}
 	return false
+}
+
+// foreignGroupsEquated is the test of an Aggregate for a grouping that a foreign
+// server does.
+func foreignGroupsEquated(scan *ForeignScan, equated map[int]bool) bool {
+	u, agg := scan.Grouping()
+	if u == nil || agg.GroupingSets != nil {
+		return false
+	}
+	keys := make(map[int]bool)
+	for i, c := range u.Out {
+		if cr, ok := c.Expr.(*ColumnRef); ok && equated[i] {
+			keys[cr.Index] = true
+		}
+	}
+	for i := range u.GroupBy {
+		if !keys[i] {
+			return false
+		}
+	}
+	for i := range u.Pinned {
+		if !keys[len(u.GroupBy)+len(u.Aggs)+i] {
+			return false
+		}
+	}
+	return true
 }
 
 // prunedGroupKeysEquated reports whether every GROUP BY item the planner
