@@ -36,6 +36,13 @@ SELECT o.note, i.qty FROM o LEFT JOIN i ON o.id = i.id AND i.line = 1 WHERE o.id
 \plan SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200 FOR UPDATE OF o
 SELECT o.id, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1 FOR UPDATE OF o
 SELECT o, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 30 ORDER BY 1
+# partitions that a value of the execution leaves out are not asked
+SELECT id, note FROM o WHERE id = (SELECT max(line) + 149 FROM i3)
+SELECT id, note FROM o WHERE id IN ((SELECT max(line) + 149 FROM i3), 205) ORDER BY id
+SELECT x.* FROM (VALUES (5), (205)) v (n), LATERAL (SELECT * FROM o WHERE o.id = v.n OFFSET 0) x
+# a constant reaches the relation of EXISTS
+SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 7
+SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 8
 # off
 SET enable_partitionwise_join = off
 \plan SELECT o.note, i.qty FROM o JOIN i ON o.id = i.id WHERE o.cust = 3 AND i.line = 1 AND o.id < 200

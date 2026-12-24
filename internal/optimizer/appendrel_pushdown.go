@@ -284,6 +284,19 @@ func replaceMemberColumns(e Expr, with func(*ColumnRef) (Expr, bool)) (Expr, boo
 		cp := *x
 		cp.Operand = o
 		return &cp, ok
+	case *InExpr:
+		if x.Plan != nil {
+			break
+		}
+		cp := *x
+		o, fits := replaceMemberColumns(x.Operand, with)
+		cp.Operand, cp.List = o, make([]Expr, len(x.List))
+		for i, item := range x.List {
+			var ok bool
+			cp.List[i], ok = replaceMemberColumns(item, with)
+			fits = fits && ok
+		}
+		return &cp, fits
 	}
 	fits := true
 	out, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(n Expr) Expr {

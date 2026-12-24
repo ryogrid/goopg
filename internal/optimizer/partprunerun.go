@@ -206,9 +206,9 @@ func partitionPruneFor(top *SetOp, above Expr, cat catalog.Catalog) *PartitionPr
 						add(c, x.ctx.Scan)
 					}
 				}
-				// And the join clauses of a parameterized scan.
+				// Those are in recheck, with the join clauses of a parameterized scan.
 				for _, c := range x.recheck {
-					if !slices.ContainsFunc(x.ctx.Restrict, func(r Expr) bool { return exprEqual(r, c) }) {
+					if !slices.ContainsFunc(x.ctx.Restrict, func(r Expr) bool { return ownLevelOnly(r) && exprEqual(r, c) }) {
 						add(c, x.ctx.Scan)
 					}
 				}

@@ -111,9 +111,9 @@ func (c *FdwRelContext) plan(best *Path) (*ForeignScan, []Expr, error) {
 		AddColumns([]Expr{q}, n.Needed)
 		AddColumns([]Expr{q}, n.Above)
 	}
-	// partitionPruneFor reads those of a parameterized scan and those with an
-	// InitPlan, which lowering changes here.
-	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil || c.Scan.LockParentOID != 0 && slices.ContainsFunc(c.Restrict, exprHasSublinkPlan)) {
+	// partitionPruneFor reads those of a parameterized scan, and those with values
+	// from elsewhere, which lowering changes here.
+	if c.Join == nil && c.Upper == nil && (c.Scan.copiesRow() || best.fdwParam != nil || c.Scan.LockParentOID != 0 && slices.ContainsFunc(c.Restrict, func(e Expr) bool { return !ownLevelOnly(e) })) {
 		if n.recheck, err = c.recheckQuals(best, fp); err != nil {
 			return nil, nil, err
 		}

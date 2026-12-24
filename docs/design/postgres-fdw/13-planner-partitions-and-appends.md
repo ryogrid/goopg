@@ -268,6 +268,8 @@ functions once, `ExecFindMatchingSubPlans` those with PARAM_EXEC again whenever 
   `enable_partition_pruning` is also read then. `Subplans Removed: n` is printed for initial pruning, also by plain EXPLAIN of EXECUTE;
   if all are removed, the Append has no child in EXPLAIN (checked:
   `Append` / `Subplans Removed: 2`). Members that exec pruning skips print `(never executed)`. No request is sent to a removed member.
+  A foreign partition keeps the conditions with values of the execution as recheck conditions even if they are sent, so that its Append can prune by them.
+- **Constants of joins.** A constant on the key reaches the other relation by the equivalence class, also into the relation of IN, EXISTS and NOT EXISTS (`deriveOuterLinkConstants`).
 - **UPDATE, DELETE.** `optimizer/foreigntree.go:408-571` (`partitionExcluded`, `keyExcluded`) is an own small pruning for foreign targets only.
   It is replaced by the common function in both the local loops, where it runs at the start of the execution, and `planForeignMembers`; with bounds in the old form foreign members are no longer pruned either. This keeps the rule in one place until section 6.
 - `enable_partition_pruning` is declared (`utils/misc/defaults.go:1560`) but read nowhere. Add it to `PlannerSettings`, to the reader
