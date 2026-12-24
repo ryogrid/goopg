@@ -80,6 +80,10 @@ type cteDMLPrefixOp struct {
 	// returned — so Open() passes it down into each nested build to
 	// keep those nodes under EXPLAIN ANALYZE's instrumentation.
 	scope *instrumenter
+
+	// inserts sends the rows that wait for a server
+	// (es_insert_pending_result_relations).
+	inserts []func() error
 }
 
 func newCTEDMLPrefixOp(p *optimizer.CTEDMLPrefix) *cteDMLPrefixOp {
@@ -501,4 +505,31 @@ func (o *materializedCTEScanOp) Next() (TupleSlot, error) {
 	o.idx++
 	o.slot = MaterializedSlot{schema: o.plan.Output(), row: row}
 	return &o.slot, nil
+}
+
+// queueInserts notes that rows wait to be sent to a server, and says whether
+// execPendingInserts will call flush. Outside of a WITH query only the statement
+// that queued them has triggers, and it sends them itself.
+func queueInserts(ctx *Context, flush func() error) bool {
+	if ctx.pendingDMLCTEs == nil {
+		return false
+	}
+	ctx.pendingDMLCTEs.inserts = append(ctx.pendingDMLCTEs.inserts, flush)
+	return true
+}
+
+// execPendingInserts is ExecPendingInserts: a BEFORE trigger can look for the
+// rows that the statement inserted so far.
+func execPendingInserts(ctx *Context) error {
+	if ctx.pendingDMLCTEs == nil {
+		return nil
+	}
+	list := ctx.pendingDMLCTEs.inserts
+	ctx.pendingDMLCTEs.inserts = nil
+	for _, flush := range list {
+		if err := flush(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

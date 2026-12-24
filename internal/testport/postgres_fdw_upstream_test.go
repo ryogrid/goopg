@@ -584,7 +584,6 @@ var fdwUpstreamReasons = map[string]string{
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
 	"typeschema": "goopg's parse analysis knows a type by its name only and cannot print its schema",
 	"typecase":   "goopg folds the name of a type to lower case",
-	"cteorder":   "goopg runs a data-modifying WITH to its end before the main statement",
 	"activity":   "goopg has no pg_stat_get_activity() in FROM",
 
 	// Lines of plans that say the same in another way.
