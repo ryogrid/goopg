@@ -400,6 +400,15 @@ func PageAllFrozen(p Page) bool {
 // CountAllVisible returns the number of blocks with the ALL_VISIBLE bit set
 // for rel (pg_class.relallvisible). 0 for nil receiver.
 func (v *VisibilityMap) CountAllVisible(rel RelFileNode) int32 {
+	return v.count(rel, VMAllVisible)
+}
+
+// CountAllFrozen is the same for pg_class.relallfrozen.
+func (v *VisibilityMap) CountAllFrozen(rel RelFileNode) int32 {
+	return v.count(rel, VMAllFrozen)
+}
+
+func (v *VisibilityMap) count(rel RelFileNode, flag uint8) int32 {
 	if v == nil {
 		return 0
 	}
@@ -408,7 +417,7 @@ func (v *VisibilityMap) CountAllVisible(rel RelFileNode) int32 {
 	defer v.mu.RUnlock()
 	n := int32(0)
 	for _, mask := range v.pages[key] {
-		if mask&VMAllVisible != 0 {
+		if mask&flag != 0 {
 			n++
 		}
 	}

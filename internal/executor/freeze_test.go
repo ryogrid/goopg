@@ -150,7 +150,7 @@ func TestVacuumFreezeStats(t *testing.T) {
 	}
 }
 
-// TestAutoVacuumAntiWraparoundTrigger verifies that needsVacuum returns true
+// TestAutoVacuumAntiWraparoundTrigger verifies that VACUUM freezes
 // when relfrozenxid is too old relative to currentXID.
 func TestAutoVacuumAntiWraparoundTrigger(t *testing.T) {
 	ctx, cleanup := newFreezeFixture(t)

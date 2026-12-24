@@ -18040,8 +18040,8 @@ case "pg_char_to_encoding":
 	// between mutating and observing steps. Design 0118-0124 (M0118-0009 rung 2).
 	case "pg_stat_force_next_flush":
 		funcs := funcStats.flush(sessionStatsID(ctx))
-		rels := relStats.flush(sessionStatsID(ctx))
-		dbStats.noteFlush(ctx.CurrentDatabaseOid, rels, funcs)
+		relStats.flush(sessionStatsID(ctx))
+		dbStats.noteFlush(ctx.CurrentDatabaseOid, funcs)
 		return NewStringDatum(""), nil
 	// pg_stat_have_stats(kind text, dboid oid, objid int8) → boolean: whether
 	// the cumulative statistics system holds an entry (pgstatfuncs.c,
@@ -18173,7 +18173,7 @@ case "pg_char_to_encoding":
 		return evalPgStatResetSubscriptionStats(x, slot, ctx)
 	case "pg_stat_reset":
 		funcStats.resetAll()
-		relStats.resetAll()
+		relStats.resetDatabase(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		// pgstat_reset_counters resets the current database's entry, its
 		// conflict_* counters (pg_stat_database_conflicts) included.
 		// M0149-0039.
@@ -18205,7 +18205,10 @@ case "pg_char_to_encoding":
 		"pg_stat_get_dead_tuples",
 		"pg_stat_get_ins_since_vacuum",
 		"pg_stat_get_mod_since_analyze",
-		"pg_stat_get_vacuum_count":
+		"pg_stat_get_vacuum_count",
+		"pg_stat_get_autovacuum_count",
+		"pg_stat_get_analyze_count",
+		"pg_stat_get_autoanalyze_count":
 		oid, ok, err := statFuncOIDArg(x, slot, ctx)
 		if err != nil {
 			return Datum{}, err
@@ -18213,7 +18216,7 @@ case "pg_char_to_encoding":
 		if !ok {
 			return NullDatum, nil
 		}
-		c, _ := relStats.get(oid)
+		c, _ := relStats.get(relKey(ctx, oid))
 		var v int64
 		switch name {
 		case "pg_stat_get_numscans":
@@ -18232,18 +18235,8 @@ case "pg_char_to_encoding":
 			v = c.tuplesDeleted
 		case "pg_stat_get_live_tuples":
 			v = c.deltaLive
-			if v < 0 {
-				v = 0 // PG clamps live-tuple estimate to non-negative
-			}
 		case "pg_stat_get_dead_tuples":
-			// Read the flushed shared entry (PgStat_StatTabEntry.dead_tuples),
-			// fed by the transactional fold — an aborted xact's inserted+updated
-			// tuples land here as dead — NOT the non-transactional
-			// autovacuum-trigger store, which is launcher-facing only.
 			v = c.deltaDead
-			if v < 0 {
-				v = 0 // PG clamps dead-tuple estimate to non-negative at flush
-			}
 		case "pg_stat_get_ins_since_vacuum":
 			// Flushed attempted inserts since the last VACUUM (aborted inserts
 			// count — pgstat_relation_flush_cb adds tuples_inserted).
@@ -18254,6 +18247,12 @@ case "pg_char_to_encoding":
 			v = c.changedTuples
 		case "pg_stat_get_vacuum_count":
 			v = c.vacuumCount
+		case "pg_stat_get_autovacuum_count":
+			v = c.autovacuumCount
+		case "pg_stat_get_analyze_count":
+			v = c.analyzeCount
+		case "pg_stat_get_autoanalyze_count":
+			v = c.autoanalyzeCount
 		}
 		return NewIntDatum(v), nil
 	// pg_stat_get_xact_tuples_inserted(oid) → bigint: rows inserted into the
@@ -18272,7 +18271,7 @@ case "pg_char_to_encoding":
 		if !ok {
 			return NullDatum, nil
 		}
-		c, _ := relStats.peekStaging(sessionStatsID(ctx), oid)
+		c, _ := relStats.peekStaging(sessionStatsID(ctx), relKey(ctx, oid))
 		return NewIntDatum(c.tuplesInserted), nil
 
 	// hashint2/hashint4/hashint8/hashoid/hashchar/hashfloat4/hashfloat8/

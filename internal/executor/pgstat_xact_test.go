@@ -15,11 +15,11 @@ func TestExecuteTransactionalStatsDrops(t *testing.T) {
 	const sid, otherSid = 990101, 990102
 	const db, otherDB = 990110, 990111
 	const rel, fn, keep, otherRel = 990120, 990121, 990122, 990123
-	relStats.recordScan(sid, rel, 1)
-	relStats.recordScan(sid, keep, 1)
+	relStats.recordScan(sid, relStatKey{db, rel}, 1)
+	relStats.recordScan(sid, relStatKey{db, keep}, 1)
 	funcStats.record(sid, fn, 0, 0)
 	FlushSessionStats(sid, db)
-	relStats.recordScan(otherSid, otherRel, 1)
+	relStats.recordScan(otherSid, relStatKey{otherDB, otherRel}, 1)
 	FlushSessionStats(otherSid, otherDB)
 	have := func(kind string, d uint32, oid uint64) bool {
 		t.Helper()
@@ -66,13 +66,10 @@ func TestExecuteTransactionalStatsDrops(t *testing.T) {
 // (M0149-0032c).
 func TestNoteFlushDefaultDatabase(t *testing.T) {
 	const sid, oid = 990201, 990202
-	relStats.recordScan(sid, oid, 1)
+	relStats.recordScan(sid, relKey(&Context{}, oid), 1)
 	FlushSessionStats(sid, 0)
-	dbStats.mu.Lock()
-	got := dbStats.relDB[oid]
-	dbStats.mu.Unlock()
-	if got != 5 {
-		t.Fatalf("relation attributed to db %d, want 5 (postgres)", got)
+	if ok, err := haveStats("relation", 5, oid); !ok || err != nil {
+		t.Fatalf("pg_stat_have_stats in postgres: %v, %v", ok, err)
 	}
 	ExecuteTransactionalStatsDrops([]transam.XactStatsItem{{Kind: transam.PgStatKindRelation, DBOid: 5, ObjID: oid}})
 }
