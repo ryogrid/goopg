@@ -2,7 +2,6 @@ package executor
 
 import (
 	"fmt"
-	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -229,10 +228,6 @@ func (o *transactionOp) execCommit() error {
 	if o.ctx.EndLocalTransaction != nil {
 		o.ctx.EndLocalTransaction(true)
 	}
-	// Clear pending sequence undos — they're committed.
-	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
-		sess.TakePendingSeqRestores()
-	}
 	globalRelLockMgr.ReleaseSession(o.ctx.Session)
 	o.clearCtxTransaction()
 	return nil
@@ -358,8 +353,7 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 
 // ProcessRollbackUndos runs all in-memory undo actions stored in sess:
 //  1. DDL creates (CREATE TABLE / CREATE INDEX) — remove from catalog + relfile
-//  2. TRUNCATE page snapshots — restore heap and index pages to pre-truncate state
-//  3. RESTART IDENTITY sequence counter restores
+//  2. RecordSavepointUndo, newest first
 //
 // Exported so dispatch.go's TxRollback shortcut path can call it with the
 // production-server Context (which has Pool set).  Must be called BEFORE
@@ -369,79 +363,7 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	for _, entry := range sess.TakePendingDDLCreates() {
 		rollbackDDLCreate(ctx, entry)
 	}
-	for _, sr := range sess.TakePendingSeqRestores() {
-		SetSequenceCurrentValue(sr.Name, sr.OldCurr, sr.OldCalled, sr.DBOid)
-		writeSequenceCounter(ctx, sr.Name, true)
-	}
-	// Restore catalog entries for any DROP TABLEs that happened inside savepoints.
-	// On full ROLLBACK these are all being undone (the top-level transaction aborts).
-	// M0097-0023. drop.Table is nil for an index-only entry (P0-E5/M0143-0008:
-	// ALTER TABLE DROP CONSTRAINT on an index-backed PRIMARY KEY/UNIQUE/EXCLUDE
-	// constraint) — RegisterTable would nil-deref on tbl.Name, so it is guarded.
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-		for _, drop := range sess.TakePendingDDLDrops() {
-			if drop.Table != nil {
-				im.RegisterTable(drop.Table, dbOid)
-			}
-			for _, idx := range drop.Indexes {
-				im.RestoreIndex(idx, dbOid)
-			}
-		}
-	}
-	// Restore *catalog.Index fields mutated in place by ALTER TABLE ADD
-	// CONSTRAINT ... {PRIMARY KEY|UNIQUE} USING INDEX (P0-E5/M0143-0008).
-	// A rename is undone first so the index-name maps agree with the
-	// restored Name before anything else reads them.
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for _, e := range sess.TakePendingAlterIndexUndos() {
-			if e.Index.Name != e.OldName {
-				_ = im.RenameIndex(
-					e.Index.ExplicitName(),
-					parser.ObjectName{Schema: e.Index.Schema, Name: e.OldName},
-					e.DBOid)
-			}
-			e.Index.IsConstraint = e.IsConstraint
-			e.Index.Primary = e.Primary
-			e.Index.Deferrable = e.Deferrable
-			e.Index.InitiallyDeferred = e.InitiallyDeferred
-		}
-	}
-	// Restore NOT NULL state PRIMARY KEY synthesis mutated in place, on the
-	// ALTER's target table and any inheritance/partition child the cascade
-	// touched (P0-E5/M0143-0008).
-	// Restore relation statistics a pg_class UPDATE replaced, newest first so
-	// a relation updated twice ends at its pre-transaction Stats (M0146-0064).
-	relStats := sess.TakePendingRelStatsUndos()
-	for i := len(relStats) - 1; i >= 0; i-- {
-		relStats[i].Table.Stats = relStats[i].Stats
-	}
-	if len(relStats) > 0 && ctx.OnCommitDDL != nil {
-		ctx.OnCommitDDL() // plans cached under the rolled-back stats
-	}
-	for _, e := range sess.TakePendingNotNullUndos() {
-		for i, wasNotNull := range e.ColNotNull {
-			if i >= 0 && i < len(e.Table.Columns) {
-				e.Table.Columns[i].NotNull = wasNotNull
-			}
-		}
-		e.Table.NotNullConstraints = e.NotNullConstraints
-	}
-	// Restore CHECK/FOREIGN KEY/NOT NULL constraint state ALTER TABLE DROP
-	// CONSTRAINT mutated in place, on the dropped-from table and any
-	// inheritance/partition child the cascade touched (M0143-0008b). The last
-	// first: each has the state before its own change.
-	for _, e := range slices.Backward(sess.TakePendingDropConstraintUndos()) {
-		e.Table.CheckConstraints = e.CheckConstraints
-		e.Table.NamedChecks = e.NamedChecks
-		e.Table.ForeignKeys = e.ForeignKeys
-		e.Table.NotNullConstraints = e.NotNullConstraints
-		for i, wasNotNull := range e.ColNotNull {
-			if i >= 0 && i < len(e.Table.Columns) {
-				e.Table.Columns[i].NotNull = wasNotNull
-			}
-		}
-	}
+
 	// The catalog changes and whatever else is keyed by savepoint depth, all
 	// of them. M0149-0006.
 	if sess.RunSavepointUndosToDepth(0) && ctx.OnCommitDDL != nil {

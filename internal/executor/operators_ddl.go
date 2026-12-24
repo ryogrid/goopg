@@ -7970,16 +7970,6 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error
 	// (schema="") found via a schema-qualified lookup can be removed correctly.
 	// M0097-0023.
 	dropName := tbl.ExplicitName()
-	// Record the drop for ROLLBACK TO SAVEPOINT if we're inside a savepoint.
-	// Restoring the catalog entry is sufficient: the storage is only removed
-	// if the dropping subtransaction commits (dropRelationStorage). M0097-0023.
-	if bsess, ok := o.ctx.Session.(*BasicSession); ok && bsess.InExplicitTransaction() && bsess.SavepointDepth() > 0 {
-		bsess.RecordDDLDrop(DDLDropUndoEntry{
-			Table:          tbl,
-			Indexes:        idxs,
-			SavepointDepth: bsess.SavepointDepth(),
-		})
-	}
 	if err := o.ctx.Catalog.DropTable(dropName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
@@ -12088,12 +12078,10 @@ func (o *ddlOp) finishPrimaryKeyConstraint(tbl *catalog.Table, act parser.AlterT
 	// cascadeNotNullToChildren can reach below — BEFORE any NOT NULL
 	// synthesis, so ROLLBACK can restore them verbatim. Cheap when there is
 	// no cascade (the common case: the closure is empty).
-	if sess, ok := o.ctx.Session.(*BasicSession); ok {
-		sess.RecordNotNullUndo(snapshotNotNullState(tbl))
-		if im, isIM := o.ctx.Catalog.(*catalog.InMemory); isIM {
-			for _, child := range collectNotNullCascadeClosure(im, tbl) {
-				sess.RecordNotNullUndo(snapshotNotNullState(child))
-			}
+	undoConstraints(o.ctx, tbl)
+	if im, isIM := o.ctx.Catalog.(*catalog.InMemory); isIM {
+		for _, child := range collectNotNullCascadeClosure(im, tbl) {
+			undoConstraints(o.ctx, child)
 		}
 	}
 	if idx != nil {
@@ -12163,39 +12151,21 @@ func (o *ddlOp) finishPrimaryKeyConstraint(tbl *catalog.Table, act parser.AlterT
 	return nil
 }
 
-// snapshotNotNullState captures tbl's pre-mutation per-column NOT NULL
-// flags and NotNullConstraints list into a NotNullUndoEntry
-// (P0-E5/M0143-0008).
-func snapshotNotNullState(tbl *catalog.Table) NotNullUndoEntry {
-	colNotNull := make(map[int]bool, len(tbl.Columns))
+// undoConstraints puts the constraints of tbl back on ROLLBACK. They are
+// changed in place, those of other tables too.
+func undoConstraints(ctx *Context, tbl *catalog.Table) {
+	notNull := make([]bool, len(tbl.Columns))
 	for i := range tbl.Columns {
-		colNotNull[i] = tbl.Columns[i].NotNull
+		notNull[i] = tbl.Columns[i].NotNull
 	}
-	return NotNullUndoEntry{
-		Table:              tbl,
-		ColNotNull:         colNotNull,
-		NotNullConstraints: append([]catalog.NamedNotNullConstraint(nil), tbl.NotNullConstraints...),
-	}
-}
-
-// snapshotDropConstraintState captures tbl's pre-mutation CHECK/FOREIGN
-// KEY/NOT NULL constraint state wholesale into a DropConstraintUndoEntry,
-// for `ALTER TABLE ... DROP CONSTRAINT`'s CHECK, FOREIGN KEY, and NOT NULL
-// branches (M0143-0008b) — the DROP-direction sibling of
-// snapshotNotNullState.
-func snapshotDropConstraintState(tbl *catalog.Table) DropConstraintUndoEntry {
-	colNotNull := make(map[int]bool, len(tbl.Columns))
-	for i := range tbl.Columns {
-		colNotNull[i] = tbl.Columns[i].NotNull
-	}
-	return DropConstraintUndoEntry{
-		Table:              tbl,
-		CheckConstraints:   append([]string(nil), tbl.CheckConstraints...),
-		NamedChecks:        append([]catalog.NamedCheckConstraint(nil), tbl.NamedChecks...),
-		ForeignKeys:        append([]catalog.ForeignKey(nil), tbl.ForeignKeys...),
-		NotNullConstraints: append([]catalog.NamedNotNullConstraint(nil), tbl.NotNullConstraints...),
-		ColNotNull:         colNotNull,
-	}
+	checks, named := slices.Clone(tbl.CheckConstraints), slices.Clone(tbl.NamedChecks)
+	fks, notNulls := slices.Clone(tbl.ForeignKeys), slices.Clone(tbl.NotNullConstraints)
+	recordCatalogUndo(ctx, func() {
+		tbl.CheckConstraints, tbl.NamedChecks, tbl.ForeignKeys, tbl.NotNullConstraints = checks, named, fks, notNulls
+		for i := range min(len(notNull), len(tbl.Columns)) {
+			tbl.Columns[i].NotNull = notNull[i]
+		}
+	})
 }
 
 // collectNotNullCascadeClosure enumerates every inheritance/partition
@@ -12275,19 +12245,14 @@ func (o *ddlOp) adoptExistingIndexAsConstraint(tbl *catalog.Table, act parser.Al
 	// P0-E5/M0143-0008: snapshot idx's pre-mutation fields (including its
 	// current name, in case this call renames it below) BEFORE any
 	// mutation, so ROLLBACK can restore them — this function mutates idx in
-	// place rather than registering/unregistering it, so the DDLUndoEntry
-	// create/drop pattern does not apply.
-	if sess, ok := o.ctx.Session.(*BasicSession); ok {
-		sess.RecordAlterIndexUndo(AlterIndexUndoEntry{
-			Index:             idx,
-			DBOid:             dbOid,
-			OldName:           idx.Name,
-			IsConstraint:      idx.IsConstraint,
-			Primary:           idx.Primary,
-			Deferrable:        idx.Deferrable,
-			InitiallyDeferred: idx.InitiallyDeferred,
-		})
-	}
+	// place.
+	before := *idx
+	recordCatalogUndo(o.ctx, func() {
+		if im, ok := underlyingInMemory(o.ctx.Catalog); ok && idx.Name != before.Name {
+			_ = im.RenameIndex(idx.ExplicitName(), before.ExplicitName(), dbOid)
+		}
+		idx.IsConstraint, idx.Primary, idx.Deferrable, idx.InitiallyDeferred = before.IsConstraint, before.Primary, before.Deferrable, before.InitiallyDeferred
+	})
 	// Constraint name defaults to the index's own name; an explicit name
 	// that differs renames the index (and emits PG's NOTICE).
 	// tablecmds.c:9739-9755.
@@ -13262,12 +13227,10 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		// the coninhcount/conislocal bookkeeping cascadeCheckDropToChildren
 		// applies below), so ROLLBACK can restore the whole constraint set
 		// verbatim.
-		if sess, ok := o.ctx.Session.(*BasicSession); ok {
-			sess.RecordDropConstraintUndo(snapshotDropConstraintState(tbl))
-			if isIM {
-				for _, child := range collectNotNullCascadeClosure(im, tbl) {
-					sess.RecordDropConstraintUndo(snapshotDropConstraintState(child))
-				}
+		undoConstraints(o.ctx, tbl)
+		if isIM {
+			for _, child := range collectNotNullCascadeClosure(im, tbl) {
+				undoConstraints(o.ctx, child)
 			}
 		}
 		// Drop from this table (keep CheckConstraints and NamedChecks in sync).
@@ -13303,9 +13266,7 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 			if isIM {
 				// M0143-0008b: FKs aren't inherited, so no cascade closure
 				// to snapshot — just tbl.ForeignKeys itself.
-				if sess, ok := o.ctx.Session.(*BasicSession); ok {
-					sess.RecordDropConstraintUndo(snapshotDropConstraintState(tbl))
-				}
+				undoConstraints(o.ctx, tbl)
 				// M0143-0002: pass tbl directly (see catalog.go doc comment) —
 				// the old tbl.OID-keyed lookup was scoped to DefaultDBOid and
 				// silently no-opped for a table in any other database.
@@ -13432,12 +13393,10 @@ func (o *ddlOp) execAlterTableDropConstraint(tbl *catalog.Table, act parser.Alte
 		// inheritance/partition-child closure BEFORE clearNotNullConstraint
 		// (and cascadeNotNullDropToChildren's own bookkeeping below), so
 		// ROLLBACK can restore the whole constraint set verbatim.
-		if sess, ok := o.ctx.Session.(*BasicSession); ok {
-			sess.RecordDropConstraintUndo(snapshotDropConstraintState(tbl))
-			if isIM {
-				for _, child := range collectNotNullCascadeClosure(im, tbl) {
-					sess.RecordDropConstraintUndo(snapshotDropConstraintState(child))
-				}
+		undoConstraints(o.ctx, tbl)
+		if isIM {
+			for _, child := range collectNotNullCascadeClosure(im, tbl) {
+				undoConstraints(o.ctx, child)
 			}
 		}
 		if err := o.clearNotNullConstraint(tbl, colName); err != nil {
@@ -16170,14 +16129,11 @@ func btreeKeyTypeRejectionError(typName string, pos int) *ExecError {
 }
 
 // restartTruncatedSequences resets the sequences that belong to columns of the
-// table (getOwnedSequences). restore, when non-nil, records the old counters
-// for ROLLBACK. TRUNCATE and the apply of a replicated Truncate share it.
-func restartTruncatedSequences(ctx *Context, tbl *catalog.Table, seqDBOid uint32, restore *BasicSession) {
+// table (getOwnedSequences), until ROLLBACK if undo is set. TRUNCATE and the apply of a replicated Truncate share it.
+func restartTruncatedSequences(ctx *Context, tbl *catalog.Table, seqDBOid uint32, undo bool) {
 	for _, name := range ownedSequences(ctx.Catalog, tbl.OID, "", seqDBOid) {
-		if restore != nil {
-			if curr, called, ok := GetSequenceCurrentValue(name, seqDBOid); ok {
-				restore.RecordSeqRestore(SeqRestoreEntry{Name: name, OldCurr: curr, OldCalled: called, DBOid: seqDBOid})
-			}
+		if undo {
+			saveSequences(ctx, true, seqDBOid, name)
 		}
 		if ResetSequence(name, seqDBOid) {
 			WALLogSequenceState(ctx, name)
@@ -16426,12 +16382,8 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 	}
 
 	if s.RestartIdentity {
-		var restore *BasicSession
-		if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.InExplicitTransaction() {
-			restore = sess
-		}
 		for _, tbl := range rels {
-			restartTruncatedSequences(o.ctx, tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), restore)
+			restartTruncatedSequences(o.ctx, tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), true)
 		}
 	}
 	if err := logHeapTruncate(o.ctx, logged, cascade, s.RestartIdentity); err != nil {

@@ -957,7 +957,7 @@ func (w *ApplyWorker) applyTruncate(m *xlog.DecodedMessage) error {
 	// resets the tables' owned sequences. M0149-0047.
 	if m.TruncateOption&truncateOptRestartSeqs != 0 {
 		for _, t := range named {
-			restartTruncatedSequences(ctx, t, w.dbOid(), nil)
+			restartTruncatedSequences(ctx, t, w.dbOid(), false)
 		}
 	}
 	return nil
