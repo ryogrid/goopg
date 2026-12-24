@@ -397,7 +397,7 @@ func strictFunction(x *parser.FuncCall, cat catalog.Catalog) bool {
 		}
 	}
 	var builtin []uint32
-	if x.Name.Schema == "" || strings.EqualFold(x.Name.Schema, "pg_catalog") {
+	if x.Name.Schema == "" || x.Name.Schema == "pg_catalog" {
 		builtin = catalog.BuiltinProcOIDsByName(strings.ToLower(x.Name.Name))
 	}
 	return len(user)+len(builtin) > 0 &&
