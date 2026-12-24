@@ -939,30 +939,37 @@ func PageGetHeapTupleNoCopy(p Page, slot uint16) (HeapTuple, error) {
 // about 18 % of TPC-DS Q10's samples, a seq scan per outer row. On error *t
 // is left untouched.
 func PageGetHeapTupleNoCopyInto(p Page, slot uint16, t *HeapTuple) error {
+	_, err := PageHeapTupleAt(p, slot, t)
+	return err
+}
+
+// PageHeapTupleAt is PageGetHeapTupleNoCopyInto that also returns where the tuple
+// starts on the page.
+func PageHeapTupleAt(p Page, slot uint16, t *HeapTuple) (int, error) {
 	if slot == 0 {
-		return ErrInvalidSlot
+		return 0, ErrInvalidSlot
 	}
 	count, err := PageLinePointerCount(p)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	idx := int(slot) - 1
 	if idx < 0 || idx >= count {
-		return ErrInvalidSlot
+		return 0, ErrInvalidSlot
 	}
 	item, err := readItemID(p, idx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if item.Flags != ItemIDNormal {
-		return fmt.Errorf("%w: slot=%d flags=%d", ErrUnsupportedItem, slot, item.Flags)
+		return 0, fmt.Errorf("%w: slot=%d flags=%d", ErrUnsupportedItem, slot, item.Flags)
 	}
 	off := int(item.Offset)
 	ln := int(item.Length)
 	if off < 0 || ln < 0 || off+ln > len(p) {
-		return fmt.Errorf("%w: slot=%d off=%d len=%d", ErrCorruptTuple, slot, off, ln)
+		return 0, fmt.Errorf("%w: slot=%d off=%d len=%d", ErrCorruptTuple, slot, off, ln)
 	}
-	return parseHeapTupleAliasInto(p[off:off+ln], t)
+	return off, parseHeapTupleAliasInto(p[off:off+ln], t)
 }
 
 // PageAddItemRaw appends an arbitrary blob as a new item on the page,

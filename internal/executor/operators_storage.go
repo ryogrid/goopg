@@ -841,9 +841,19 @@ type seqScanOp struct {
 	// in this struct stays per-worker — the pin, the decode buffer, the
 	// emitted slot, the per-page arena and the ring.
 	// P4 of docs/design/parallel-query/ (chapter 04).
-	pscan   *parallelScanState
-	slotMax int
-	pinned  *storage.Slot
+	pscan  *parallelScanState
+	pinned *storage.Slot
+	// vis has the visible tuples of the page (preparePage), and visAt is the next one.
+	// visXIDs has their xmin and xmax if gistSSIIdxOID is set.
+	vis     []visibleTuple
+	visAt   int
+	visXIDs [][2]storage.TransactionID
+	// snap and cmdID are the snapshot of the scan. All its rows are seen with it,
+	// whatever the statement does between two of them.
+	snap  transam.Snapshot
+	cmdID storage.CommandId
+	// pageTuple is the tuple that preparePage looks at.
+	pageTuple storage.HeapTuple
 	// pinTag / pinTracked: the pinned page as registered with the standby
 	// pin registry (noteStandbyPin), so replay can find the backend whose
 	// pin delays it. M0149-0031c.
@@ -1487,7 +1497,8 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	o.pscan.setBoundary(n)
 	o.curBlock = 0
 	o.curSlot = 0
-	o.slotMax = 0
+	o.vis, o.visAt = o.vis[:0], 0
+	o.snap, o.cmdID = ctx.Snap, ctx.CmdID
 	// TABLESAMPLE (M0134-0175). Built here rather than in newSeqScanOp because
 	// the arguments are expressions that need a live Context to evaluate, and
 	// upstream likewise defers them to BeginSampleScan (nodeSamplescan.c:225)
@@ -1579,7 +1590,7 @@ func (o *seqScanOp) rewind() error {
 	o.pscan.setBoundary(n)
 	o.curBlock = 0
 	o.curSlot = 0
-	o.slotMax = 0
+	o.snap, o.cmdID = o.ctx.Snap, o.ctx.CmdID
 	o.sctx.Reset()
 	if o.pscan == nil && o.ctx.Pool != nil && int(n) > o.ctx.Pool.Capacity()/4 {
 		o.ring = storage.NewScanRing(o.ctx.Pool, o.rel)
@@ -1669,19 +1680,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				if err != nil {
 					return nil, err
 				}
-				// Pin only — the page RLock is now scoped per tuple
-				// decode (see inner loop). Holding the RLock across
-				// full-page iteration would block concurrent writers
-				// for the duration of any blocking parent (e.g.
-				// SELECT FOR KEY SHARE whose WHERE clause calls
-				// pg_advisory_lock()), creating cross-session
-				// deadlocks. M0100-0005 lock-committed-update fix:
-				// release the RLock immediately after each tuple is
-				// materialised so writers on the same page can
-				// proceed while the parent operator processes the
-				// yielded slot. Page eviction is still prevented by
-				// the pin alone.
-				//
 				// heap_prepare_pagescan's heap_page_prune_opt: prune the
 				// page on the way in when it is short of space and holds
 				// prunable tuples (M0145-0008t). Ring-buffer pages are
@@ -1691,149 +1689,25 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				o.activePage = slot.Page()
 				o.notePin(storage.BufferTag{Rel: rel, Block: o.curBlock})
 			}
-			page := o.activePage
-			if storage.IsNew(page) {
-				o.releasePinned()
-				o.advanceBlock()
-				continue
-			}
-			// Brief RLock around the line-pointer count read; the
-			// count is captured into o.slotMax so the per-tuple loop
-			// can iterate without holding the RLock between yields.
-			if o.pinned != nil {
-				o.pinned.RLock()
-			}
-			count, err := storage.PageLinePointerCount(page)
-			if o.pinned != nil {
-				o.pinned.RUnlock()
-			}
-			if err != nil {
+			if err := o.preparePage(); err != nil {
 				o.releasePinned()
 				return nil, err
 			}
-			o.slotMax = count
-			o.curSlot = 1
 		}
-		for int(o.curSlot) <= o.slotMax {
-			// TABLESAMPLE offset filter (bernoulli_nextsampletuple). Placed
-			// before the page RLock so a rejected offset costs a hash and
-			// nothing else.
-			if o.sampler != nil && !o.sampler.sampleTuple(uint32(o.curBlock), o.curSlot) {
-				o.curSlot++
+		for o.visAt < len(o.vis) {
+			v := &o.vis[o.visAt]
+			o.visAt++
+			o.curSlot = v.slot + 1
+			// TABLESAMPLE offset filter (bernoulli_nextsampletuple).
+			if o.sampler != nil && !o.sampler.sampleTuple(uint32(o.curBlock), v.slot) {
 				continue
 			}
-			page := o.activePage
-			// Brief RLock around tuple decode + arena copy. After
-			// release, parent operators (filterOp / lockRowsOp /
-			// projectOp) can run user-defined predicates that block
-			// on advisory or row-level locks without pinning the
-			// page in shared mode — a critical correctness property
-			// for SELECT … FOR KEY SHARE on a row whose UPDATE is
-			// in flight on the same page.
-			if o.pinned != nil {
-				o.pinned.RLock()
-			}
-			// Zero-copy read (M0122-0012), as PG reads a tuple in place under
-			// its buffer pin: the tuple's Data/Bitmap alias the page bytes.
-			// Safe because every use of them below happens before this tuple's
-			// RUnlock: decode, detoast and cloneRowOwnedPrefix all run under
-			// the RLock, and only tuple.Header (a value copy) is read after it.
-			// No decode arm produces a Datum aliasing the tuple bytes (varlenas
-			// land in the per-page arena or owned memory;
-			// TestDecodedRowDoesNotAliasSourceBuffer). A ring-buffer page is a
-			// private copy that stays valid until the scan leaves the page.
-			// The copy into a scratch buffer this replaced was ~6 % of a
-			// TPC-H Q1 scan. The tuple header and slices are filled in
-			// place rather than returned by value (M0122-0012 C48), as
-			// heapgettup_pagemode fills the scan's HeapTupleData.
-			var tuple storage.HeapTuple
-			err := storage.PageGetHeapTupleNoCopyInto(page, o.curSlot, &tuple)
-			o.curSlot++
-			if err != nil {
-				if o.pinned != nil {
-					o.pinned.RUnlock()
-				}
-				// Corrupt or unsupported tuples are silently
-				// skipped — scanning should not fail on
-				// partial page writes or WAL-replay debris.
-				continue
-			}
-			// The header and the snapshot go by pointer, as
-			// HeapTupleSatisfiesVisibility takes them (M0122-0012 C49).
-			if !transam.TupleVisibleSubxactPtr(&tuple.Header, &o.ctx.Snap, o.ctx.Tx.XID, o.ctx.TxnMgr, o.ctx.CmdID, o.ctx.comboStore(), o.ctx.MultiXact) {
-				// M0118-0002 (design 0118-0137): in GiST spatial-SSI mode the
-				// invisible-tuple conflict-out is gated by the spatial predicate —
-				// only a concurrent insert that MATCHES this scan's region forms the
-				// reader→inserter rw-edge (a relation-wide conflict-out would
-				// re-introduce the false positives the grid-cell locking removes).
-				// The decode reads tuple.Data, which views the page bytes, so it must
-				// happen before the RUnlock.
-				if o.gistSSIIdxOID != 0 {
-					gistMatch := o.gistTupleMatches(tuple)
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
-					if gistMatch {
-						if err := ssiRecordInvisibleTupleRead(o.ctx, rel, tuple.Header.Xmin); err != nil {
-							return nil, err
-						}
-					}
-					continue
-				}
-				// M0118-0002 (design 0118-0140): in GIN key-grain-SSI mode the
-				// reader→inserter rw-edge is formed write-side (the INSERT
-				// conflicts-in on the search-key page), so the relation-wide
-				// invisible-tuple conflict-out is suppressed — it would re-introduce
-				// the false positives the per-key locking removes.
-				if o.ginSSIIdxOID != 0 {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
-					continue
-				}
-				if o.pinned != nil {
-					o.pinned.RUnlock()
-				}
-				// M0118-0001: SSI phantom conflict-out. The tuple is physically
-				// present but invisible to us because a concurrent transaction
-				// inserted it; register the reader→inserter rw-edge so an
-				// INSERT-before-READ ordering still forms the dangerous structure
-				// (heapam.c HeapCheckForSerializableConflictOut, !visible path).
-				if err := ssiRecordInvisibleTupleRead(o.ctx, rel, tuple.Header.Xmin); err != nil {
-					return nil, err
-				}
-				continue
-			}
-			// M0115-0004: lazily cache HeapXminCommitted in the on-page infomask
-			// after visibility is confirmed. Only cache when xmin was confirmed
-			// via the snapshot — NOT when visibility is due to the self-visible
-			// path (xmin == our own XID or sub-xact ancestor), because that
-			// tuple may still be rolled back via ROLLBACK TO SAVEPOINT.
-			needsXminHintBit := o.pinned != nil &&
-				tuple.Header.Infomask&storage.HeapXminCommitted == 0 &&
-				tuple.Header.Infomask&storage.HeapXminInvalid == 0 &&
-				!transam.IsSelfXID(tuple.Header.Xmin, o.ctx.Tx.XID, o.ctx.TxnMgr)
-			// M0104-0007: SSI read-path hook. Tuple is visible to this
-			// reader — install a tuple-grain SIREAD predicate lock and an
-			// rw-conflict edge to the producing writer (xmin). Helper
-			// short-circuits to a single inline check for RC/RR readers.
-			// curSlot was already advanced past the just-fetched slot.
-			// M0118-0001: a non-nil error means this read closed a dangerous
-			// structure to an already-committed writer and the reader must
-			// abort mid-statement (40001). Release the per-tuple page RLock
-			// before returning; Close()/the pin handles buffer release.
-			// M0118-0002 (design 0118-0137): in GiST spatial-SSI mode the heap
-			// per-tuple SIREAD is replaced by a grid-cell SIREAD on the index,
-			// taken below once the row is decoded (taking the heap lock here too
-			// would coarsen to a heap-page lock and re-introduce false positives).
-			if o.gistSSIIdxOID == 0 && o.ginSSIIdxOID == 0 {
-				if err := ssiRecordTupleRead(o.ctx, rel, o.curBlock, o.curSlot-1, tuple.Header.Xmin, tuple.Header.Xmax); err != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
-					return nil, err
-				}
-			}
+			// The tuple is read in place under the pin, without the content lock, as
+			// in heapgettup_pagemode: its body does not change while the page is
+			// pinned. A ring page is a private copy until the scan leaves it.
+			// No decode arm gives a Datum that aliases the bytes of the page
+			// (TestDecodedRowDoesNotAliasSourceBuffer).
+			data, bitmap := v.body(o.activePage)
 			// M0054-0005a: decode into the reusable o.scanRow
 			// buffer. M0073-0004: route varchar / char / text /
 			// bytea payload through the per-page arena so per-
@@ -1850,11 +1724,11 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// columns or were stored before ALTER TABLE ADD COLUMN expanded
 			// the schema. HeapNattsMask = 0x07FF; storedNatts==0 means natts
 			// was not explicitly set (legacy goopg rows without PG format).
-			storedNatts := int(tuple.Header.Infomask2 & 0x07FF)
+			storedNatts := int(v.natts)
 			// HEAP_HASEXTERNAL: only a tuple carrying it can decode to a
 			// TOAST pointer, so the per-row prefix walks below run only then
 			// (M0122-0012 C51; PG guards toast work with HeapTupleHasExternal).
-			hasExternal := tuple.Header.Infomask&storage.HeapHasExternal != 0
+			hasExternal := v.external
 			// EX1-01: the narrowed survivor width. Unset (0) or full
 			// width takes the exact pre-EX1-01 path below; otherwise
 			// only [0, deformBound) is deformed and the tail keeps its
@@ -1882,13 +1756,10 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				// values — so it must not escape this block.
 				// The lead conjunct first, on its own columns
 				// (scanQualLead): a FALSE lead is the qual's verdict.
-				if o.lead.idx != noExpr && o.leadRejects(tuple.Data, tuple.Bitmap, storedNatts) {
+				if o.lead.idx != noExpr && o.leadRejects(data, bitmap, storedNatts) {
 					o.statReturned++
 					if o.filterRemoved != nil {
 						*o.filterRemoved++
-					}
-					if o.pinned != nil {
-						o.pinned.RUnlock()
 					}
 					continue
 				}
@@ -1896,11 +1767,8 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				if o.pfInfo != nil {
 					info = o.pfInfo
 				}
-				off, derr := o.decodeScanRowRangeInfo(info, tuple.Data, tuple.Bitmap, storedNatts, 0, o.prefilter.MaxCols, 0)
+				off, derr := o.decodeScanRowRangeInfo(info, data, bitmap, storedNatts, 0, o.prefilter.MaxCols, 0)
 				if derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
 					return nil, scanDecodeError(derr)
 				}
 				// A toasted value in the prefix would be judged un-detoasted,
@@ -1928,9 +1796,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 							if o.filterRemoved != nil {
 								*o.filterRemoved++
 							}
-							if o.pinned != nil {
-								o.pinned.RUnlock()
-							}
 							continue
 						}
 					}
@@ -1947,10 +1812,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				if o.pfInfo != nil {
 					from, off = 0, 0
 				}
-				if _, derr := o.decodeScanRowRange(tuple.Data, tuple.Bitmap, storedNatts, from, survivorBound, off); derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
+				if _, derr := o.decodeScanRowRange(data, bitmap, storedNatts, from, survivorBound, off); derr != nil {
 					return nil, scanDecodeError(derr)
 				}
 				// EX1-01: stamp the undeformed tail when the debug flag is
@@ -1969,21 +1831,15 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				if o.probeDeferInfo != nil {
 					first = o.probeDeferInfo
 				}
-				off, derr := o.decodeScanRowRangeInfo(first, tuple.Data, tuple.Bitmap, storedNatts, 0, from, 0)
+				off, derr := o.decodeScanRowRangeInfo(first, data, bitmap, storedNatts, 0, from, 0)
 				if derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
 					return nil, scanDecodeError(derr)
 				}
 				if scanNeedsDetoast(hasExternal, o.scanRow, from) {
 					if o.probeDeferInfo != nil {
 						from, off = 0, 0
 					}
-					if _, derr := o.decodeScanRowRangeInfo(o.colInfo, tuple.Data, tuple.Bitmap, storedNatts, from, survivorBound, off); derr != nil {
-						if o.pinned != nil {
-							o.pinned.RUnlock()
-						}
+					if _, derr := o.decodeScanRowRangeInfo(o.colInfo, data, bitmap, storedNatts, from, survivorBound, off); derr != nil {
 						return nil, scanDecodeError(derr)
 					}
 				} else {
@@ -1991,7 +1847,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 						o.scanRow[i] = NullDatum
 					}
 					o.deferPending = true
-					o.deferData, o.deferBitmap, o.deferNatts, o.deferBound, o.deferOff = tuple.Data, tuple.Bitmap, storedNatts, survivorBound, off
+					o.deferData, o.deferBitmap, o.deferNatts, o.deferBound, o.deferOff = data, bitmap, storedNatts, survivorBound, off
 					o.deferRows++
 					if o.deferRows >= probeDeferDisarmRows && 2*o.deferFinished >= o.deferRows {
 						o.probeDeferFrom = 0 // later rows decode eagerly
@@ -1999,17 +1855,11 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				}
 				poisonDeformTail(o.scanRow, survivorBound)
 			} else if survivorBound < len(o.cols) {
-				if _, derr := o.decodeScanRowRange(tuple.Data, tuple.Bitmap, storedNatts, 0, survivorBound, 0); derr != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
+				if _, derr := o.decodeScanRowRange(data, bitmap, storedNatts, 0, survivorBound, 0); derr != nil {
 					return nil, scanDecodeError(derr)
 				}
 				poisonDeformTail(o.scanRow, survivorBound)
-			} else if err := o.decodeScanRow(tuple.Data, tuple.Bitmap, storedNatts); err != nil {
-				if o.pinned != nil {
-					o.pinned.RUnlock()
-				}
+			} else if err := o.decodeScanRow(data, bitmap, storedNatts); err != nil {
 				return nil, scanDecodeError(err)
 			}
 			row := o.scanRow
@@ -2030,9 +1880,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 		if scanNeedsDetoast(hasExternal, row, survivorBound) {
 			detoasted, err := DetoastRowBound(o.ctx, rel, o.cols, row, survivorBound)
 				if err != nil {
-					if o.pinned != nil {
-						o.pinned.RUnlock()
-					}
 					return nil, err
 				}
 				row = detoasted
@@ -2041,8 +1888,7 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// tuple matching the spatial predicate takes a grid-cell SIREAD on the
 			// GiST index (the phantom mechanism) plus the reader→writer conflict-out
 			// (the write-before-read edge). Done after decode so the point value is
-			// available; the page RLock is still held, so release it before any
-			// 40001 mid-statement abort, exactly like the heap hook above.
+			// available.
 			if o.gistSSIIdxOID != 0 && o.gistSSIColIdx < len(row) {
 				if o.gistRowMatches(row) {
 					if row[o.gistSSIColIdx].Kind == KindString {
@@ -2050,20 +1896,12 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 							ssiRecordGistGridRead(o.ctx, o.rel.DBOid, o.gistSSIIdxOID, pt[0], pt[1])
 						}
 					}
-					if serr := ssiConflictOutTupleRead(o.ctx, tuple.Header.Xmin, tuple.Header.Xmax); serr != nil {
-						if o.pinned != nil {
-							o.pinned.RUnlock()
-						}
+					if serr := ssiConflictOutTupleRead(o.ctx, o.visXIDs[o.visAt-1][0], o.visXIDs[o.visAt-1][1]); serr != nil {
 						return nil, serr
 					}
 				}
 			}
-			// M0100-0005 lock-committed-update fix: materialize the
-			// row (deep-copy arena-backed Datums into owned bytes)
-			// BEFORE releasing the page RLock. The yielded slot
-			// must be safe to read after the page becomes writable
-			// to other sessions; a concurrent UPDATE could otherwise
-			// tear the bytes the parent is decoding.
+			// The row is a copy: the parent can keep it after the scan left the page.
 			//
 			// M0145-0008f: only the deformed survivor window is detached;
 			// the undeformed tail is stale and never read (EX1-03a).
@@ -2096,14 +1934,11 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 					}
 				}
 			}
-			if o.pinned != nil {
-				o.pinned.RUnlock()
-			}
 			// M0119-0004-ACLHEAP: render the heap-backed pg_type.typacl blob
 			// (KindBytes _aclitem ArrayType, written by a USAGE GRANT/REVOKE)
 			// to canonical aclitemout text, resolving grantee/grantor OIDs back
 			// to role names via the catalog. row was deep-copied by
-			// cloneRowOwned above, so this post-RUnlock mutation is safe. Dormant
+			// cloneRowOwned above, so this mutation is safe. Dormant
 			// for an unpopulated (NULL) typacl and every non-pg_type scan (-1).
 			if o.typeACLColIdx >= 0 && o.typeACLColIdx < len(row) {
 				if d := row[o.typeACLColIdx]; d.Kind == KindBytes {
@@ -2133,16 +1968,6 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 						row[o.dbACLColIdx] = NewStringDatum(txt)
 					}
 				}
-			}
-			// M0115-0004: write HeapXminCommitted to the on-page infomask.
-			// Acquire WLock briefly; o.pinned pin prevents eviction between
-			// RUnlock and Lock. The write is not WAL-logged (re-derived on
-			// recovery from pg_xact).
-			if needsXminHintBit {
-				o.pinned.Lock()
-				storage.SetXminHintBit(o.activePage, o.curSlot-1, true)
-				o.ctx.Pool.MarkDirtyHintBit(o.pinned)
-				o.pinned.Unlock()
 			}
 			// M0092-0007: stack-aliased slot reused across
 			// Next() calls; matches the M0092-0002 contract
@@ -2177,9 +2002,8 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 			// Reached when the qual could not be judged EARLY (an
 			// early-ineligible expression kind, a live post-decode rewrite, a
 			// toasted prefix) or when the early attempt errored. Rejecting
-			// here and continuing the per-tuple loop is safe: the page RLock
-			// was already released above and the loop re-takes it per tuple,
-			// and the per-page arena is reset only at the block boundary.
+			// here and continuing the per-tuple loop is safe: the per-page arena
+			// is reset only at the block boundary.
 			//
 			// statReturned is incremented ABOVE this on purpose: pg_stat's
 			// tuples_returned mirrors seq_tup_read, which counts tuples READ,
@@ -2256,17 +2080,12 @@ func (o *seqScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool
 }
 
 func (o *seqScanOp) releasePinned() {
+	o.vis, o.visAt = o.vis[:0], 0
 	if o.ring != nil {
 		o.dropPin()
 		o.ring.ReleasePage()
 		o.pinned, o.activePage = nil, nil
 	} else if o.pinned != nil {
-		// M0100-0005: page RLock is now scoped per tuple inside
-		// Next() (acquired before PageGetHeapTuple, released
-		// before yielding the slot). When releasePinned runs we
-		// hold only the pin — drop it. A double-RUnlock here surfaces as
-		// `sync: RUnlock of unlocked RWMutex` for any consumer that closes
-		// the scan before its end (M0100-0005y).
 		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
