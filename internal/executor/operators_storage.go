@@ -5819,8 +5819,11 @@ func insertIndexEntry(ctx *Context, idx *catalog.Index, tbl *catalog.Table, cols
 		// (idx.Columns[i] == ""); evaluate the stored ColExprs. Only the blob
 		// format needs this: a tuple-format index evaluates its expressions in
 		// indexEntryKey. M0100-0005, M0130-S11.4 slice 3b-2c-ii-B2-c-vii.
-		if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
-			return nil, indexRowError(err, idx, ptr, 0)
+		var known bool
+		if key, known = takeExprKey(ctx, row, idx); !known {
+			if key, err = encodeExprIndexKey(ctx, idx, tbl, row); err != nil {
+				return nil, indexRowError(err, idx, ptr, 0)
+			}
 		}
 	}
 	p := takeUniqueProbe(ctx, row, idx)
@@ -6254,7 +6257,8 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 			}
 			newlyAdmitted = !was
 		}
-		if !forceAll && oldRow != nil && !newlyAdmitted && !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog) {
+		if !forceAll && oldRow != nil && !newlyAdmitted &&
+			(indexHasExprKey(idx) && indexColumnsEqual(idx, cols, oldRow, newRow) || !indexKeyColumnsChanged(idx, cols, oldRow, newRow, ctx.Catalog)) {
 			// Key columns unchanged — cannot collide with itself. Skip the probe.
 			continue
 		}
@@ -6296,6 +6300,9 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 	if err != nil {
 		return nil // it fails again, and with the row, when the entry is made
+	}
+	if indexHasExprKey(idx) && ctx.pgIndexKeyDesc(idx) == nil {
+		keepExprKey(ctx, row, idx, key)
 	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.

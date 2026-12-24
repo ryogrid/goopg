@@ -152,6 +152,33 @@ func takeUniqueProbe(ctx *Context, row Row, idx *catalog.Index) *uniqueProbe {
 // its slice does not inherit them.
 func dropUniqueProbes(ctx *Context) {
 	ctx.uniqueProbes, ctx.uniqueProbeRow = ctx.uniqueProbes[:0], nil
+	ctx.exprKeys = ctx.exprKeys[:0]
+}
+
+// exprKey is the key that a unique check computed for the row at row. The entry
+// is made of the same: FormIndexDatum runs once for both, and an expression can
+// be volatile, wait for a lock or print a message.
+type exprKey struct {
+	idxOID uint32
+	row    *Datum
+	key    []byte
+}
+
+func keepExprKey(ctx *Context, row Row, idx *catalog.Index, key []byte) {
+	if len(row) > 0 {
+		ctx.exprKeys = append(ctx.exprKeys, exprKey{idx.OID, &row[0], key})
+	}
+}
+
+// takeExprKey returns and forgets the key of row in idx.
+func takeExprKey(ctx *Context, row Row, idx *catalog.Index) ([]byte, bool) {
+	for i, k := range ctx.exprKeys {
+		if k.idxOID == idx.OID && len(row) > 0 && k.row == &row[0] {
+			ctx.exprKeys = append(ctx.exprKeys[:i], ctx.exprKeys[i+1:]...)
+			return k.key, true
+		}
+	}
+	return nil, false
 }
 
 // insertUnique runs insert, which files an entry in a unique index, in one step
