@@ -2658,7 +2658,7 @@ seq_opts:
    consumes the word and records nothing, so CYCLE followed by NO CYCLE keeps
    Cycle=true, which is what the option loop does. */
 seq_opt:
-		AS ColId                     { $$ = seqDataType($2) }
+		AS ColId                     { $$ = seqDataType($2, $<p>2) }
 	| INCREMENT opt_BY_kw signed_iconst { $$ = seqInt("increment", $3) }
 	| MINVALUE signed_iconst         { $$ = seqInt("minvalue", $2) }
 	| MAXVALUE signed_iconst         { $$ = seqInt("maxvalue", $2) }
@@ -3481,11 +3481,11 @@ attr_cmd_list:
 
 attr_cmd:
 		ADD_P ATTRIBUTE attr_name fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("add", $3, rawTypeSpan(yylex, $<p>4), $5, false) }
+			{ $$ = NewAlterTypeAttrCmd("add", $3, rawTypeSpan(yylex, $<p>4), $<p>4, $5, false) }
 	| DROP ATTRIBUTE opt_if_exists_drop attr_name opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", "", $3) }
+			{ $$ = NewAlterTypeAttrCmd("drop", $4, "", 0, "", $3) }
 	| ALTER ATTRIBUTE attr_name opt_set_data TYPE_P fn_type opt_field_collate opt_drop_behavior
-			{ $$ = NewAlterTypeAttrCmd("alter", $3, rawTypeSpan(yylex, $<p>6), $7, false) }
+			{ $$ = NewAlterTypeAttrCmd("alter", $3, rawTypeSpan(yylex, $<p>6), $<p>6, $7, false) }
 
 /* Legacy reads an attribute name with parseIdent, which takes any TokenIdent —
    and goopg's lexer emits ONLY as one, so `ADD ATTRIBUTE only int` is legal

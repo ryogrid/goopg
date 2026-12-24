@@ -39,6 +39,12 @@ func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string
 			return "", false
 		}
 		if objSubID != 0 {
+			if ct, found := im.LookupCompositeTypeByRelOID(objID); found {
+				if int(objSubID) > len(ct.Fields) {
+					return "", false
+				}
+				return fmt.Sprintf("column %s of %s", ct.Fields[objSubID-1].Name, rel), true
+			}
 			t, found := im.LookupTableByOID(objID, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 			if !found {
 				return "", false
@@ -84,7 +90,10 @@ func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string
 		return "database " + name, true
 	case pgProcRelOID:
 		schema, name, args, ok := catalog.RegprocedureNameParts(objID, routineRegistry(ctx))
-		if !ok { // an aggregate
+		if _, isAgg := im.LookupUserAggregateByOID(objID); isAgg {
+			return "function " + RegOutSession(ctx, "regprocedure", objID), true
+		}
+		if !ok {
 			break
 		}
 		visible := func(schema string) bool { return RegObjectSchemaVisible(ctx, schema) }
@@ -92,6 +101,13 @@ func describeObject(ctx *Context, classID, objID uint32, objSubID int32) (string
 	case pgTypeRelOID:
 		name := RegtypeName(ctx.Catalog, objID, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
 		return "type " + name, name != strconv.FormatUint(uint64(objID), 10)
+	case pgCastRelOID:
+		for _, c := range im.ListCasts(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			if c.OID == objID && c.SourceOID != 0 && c.TargetOID != 0 {
+				return "cast from " + RegOutSession(ctx, "regtype", c.SourceOID) + " to " + RegOutSession(ctx, "regtype", c.TargetOID), true
+			}
+		}
+		return "", false
 	case pgExtensionRelOID:
 		e, ok := im.ExtensionByOID(objID, ctx.CurrentDatabase)
 		return "extension " + e.Name, ok
@@ -121,6 +137,9 @@ func describeRelation(ctx *Context, im *catalog.InMemory, oid uint32) (string, b
 			kind = "foreign table"
 		}
 		return kind + " " + regclassOIDToName(ctx, dbOid, oid), true
+	}
+	if ct, ok := im.LookupCompositeTypeByRelOID(oid); ok {
+		return "composite type " + RegOutSession(ctx, "regtype", ct.OID), true
 	}
 	if _, ok := im.LookupIndexByOID(oid, dbOid); ok {
 		return "index " + regclassOIDToName(ctx, dbOid, oid), true

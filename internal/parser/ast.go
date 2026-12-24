@@ -2112,6 +2112,7 @@ const (
 //	[NO CYCLE | CYCLE] [OWNED BY column]`. M0097-0009.
 type CreateSequenceStmt struct {
 	pos         int
+	typePos     int
 	Name        ObjectName
 	IfNotExists bool
 	Temporary   bool
@@ -2125,6 +2126,9 @@ type CreateSequenceStmt struct {
 	OwnedBy     string // "table.column" or empty
 	Unlogged    bool   // CREATE UNLOGGED SEQUENCE — M0134-0069
 }
+
+// TypePos is the position of DataType.
+func (s *CreateSequenceStmt) TypePos() int { return s.typePos }
 
 func (s *CreateSequenceStmt) Pos() int  { return s.pos }
 func (s *CreateSequenceStmt) stmtNode() {}
@@ -4632,12 +4636,16 @@ type AlterTypeStmt struct {
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.
 // DU-002 slice 260 (multi-subcommand ALTER TYPE).
 type AlterTypeAttrCmd struct {
+	typePos   int
 	Kind      string // "add" | "drop" | "alter"
 	Name      string // target attribute name (lowercased)
 	Type      string // ADD/ALTER: the (space-joined) new type string
 	Collation string // ADD/ALTER: optional COLLATE name (empty when none)
 	IfExists  bool   // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
 }
+
+// TypePos is the position of the type.
+func (c AlterTypeAttrCmd) TypePos() int { return c.typePos }
 
 func (s *AlterTypeStmt) Pos() int  { return s.pos }
 func (s *AlterTypeStmt) stmtNode() {}
