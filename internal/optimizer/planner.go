@@ -9747,34 +9747,40 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 	// single stack of paths.
 	var windowChain []*WindowAgg
 
+	// The input columns come first in the output of each window, so everything is
+	// resolved in inputCtx: only that has the names of the relations.
 	for gi, g := range groups {
 		partition := make([]Expr, 0, len(g.calls[0].Over.PartitionBy))
 		for _, p := range g.calls[0].Over.PartitionBy {
-			r, err := resolveExprForWindowInput(p, currentCtx, agg)
+			r, err := resolveExprForWindowInput(p, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			if holdsSet(r, currentCtx.cat) {
+			if holdsSet(r, inputCtx.cat) {
 				return nil, nil, nil, setBelow(p.Pos(), "PARTITION BY")
 			}
 			partition = append(partition, r)
 		}
 		order := make([]SortKey, 0, len(g.calls[0].Over.OrderBy))
 		for _, ob := range g.calls[0].Over.OrderBy {
-			r, err := resolveExprForWindowInput(ob.Expr, currentCtx, agg)
+			r, err := resolveExprForWindowInput(ob.Expr, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			if holdsSet(r, currentCtx.cat) {
+			if holdsSet(r, inputCtx.cat) {
 				return nil, nil, nil, setBelow(ob.Expr.Pos(), "a window's ORDER BY")
 			}
-			if err := checkSortUsing(currentCtx.cat, ob, r); err != nil {
+			if err := checkSortUsing(inputCtx.cat, ob, r); err != nil {
 				return nil, nil, nil, err
 			}
 			order = append(order, SortKey{Expr: r, Desc: ob.Desc, NullsFirst: sortByNullsFirst(ob)})
 		}
 
 		outputSchema := append(Schema(nil), currentCtx.schema...)
+		if below := currentChild.Output(); len(below) > len(outputSchema) {
+			// The rows also have the columns of a subquery that became a semi join.
+			outputSchema = append(Schema(nil), below...)
+		}
 		funcs := make([]WindowFunc, 0, len(g.calls))
 		byKey := make(map[string]windowBinding, len(g.calls))
 		for _, fc := range g.calls {
@@ -9782,7 +9788,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			if _, exists := byKey[k]; exists {
 				continue
 			}
-			wf, err := buildWindowFunc(fc, currentCtx, agg)
+			wf, err := buildWindowFunc(fc, inputCtx, agg)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -9792,7 +9798,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			byKey[k] = windowBinding{index: idx, typ: wf.Type}
 		}
 
-		frame, err := resolveWindowFrame(g.calls[0].Over.Frame, currentCtx, agg)
+		frame, err := resolveWindowFrame(g.calls[0].Over.Frame, inputCtx, agg)
 		if err != nil {
 			return nil, nil, nil, err
 		}
