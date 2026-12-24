@@ -2284,12 +2284,12 @@ func parseLineLiteral(s string) (a, b, c float64, errOut *ExecError) {
 	orig := s
 	syntaxErr := func() (float64, float64, float64, *ExecError) {
 		return 0, 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type line: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type line: \"%s\"", orig)}
 	}
 	fillMsg := func(e *ExecError) *ExecError {
 		if e != nil && e.Message == "" {
 			return &ExecError{Code: e.Code,
-				Message: fmt.Sprintf("invalid input syntax for type line: %q", orig)}
+				Message: fmt.Sprintf("invalid input syntax for type line: \"%s\"", orig)}
 		}
 		return e
 	}
@@ -2426,7 +2426,7 @@ func parseLsegLiteral(s string) (x1, y1, x2, y2 float64, errOut *ExecError) {
 	if derr != nil {
 		msg := derr.Message
 		if msg == "" {
-			msg = fmt.Sprintf("invalid input syntax for type lseg: %q", orig)
+			msg = fmt.Sprintf("invalid input syntax for type lseg: \"%s\"", orig)
 		}
 		return 0, 0, 0, 0, &ExecError{Code: derr.Code, Message: msg}
 	}
@@ -2459,7 +2459,7 @@ func parsePathLiteral(s string) (points [][2]float64, closed bool, errOut *ExecE
 	orig := s
 	syntaxErr := func() ([][2]float64, bool, *ExecError) {
 		return nil, false, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type path: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type path: \"%s\"", orig)}
 	}
 
 	// pair_count returns -1 (npts<=0, i.e. invalid) unless the total comma
@@ -2579,13 +2579,13 @@ func parsePointLiteral(s string) (x, y float64, errOut *ExecError) {
 	if derr != nil {
 		if derr.Message == "" {
 			return 0, 0, &ExecError{Code: "22P02",
-				Message: fmt.Sprintf("invalid input syntax for type point: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type point: \"%s\"", s)}
 		}
 		return 0, 0, derr
 	}
 	if rest != "" {
 		return 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type point: %q", s)}
+			Message: fmt.Sprintf("invalid input syntax for type point: \"%s\"", s)}
 	}
 	return x, y, nil
 }
@@ -2620,7 +2620,7 @@ func parsePolygonLiteral(s string) (points [][2]float64, errOut *ExecError) {
 	orig := s
 	syntaxErr := func() ([][2]float64, *ExecError) {
 		return nil, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type polygon: %q", orig)}
+			Message: fmt.Sprintf("invalid input syntax for type polygon: \"%s\"", orig)}
 	}
 
 	// pair_count: even (including zero) comma count is rejected up front.
@@ -2802,7 +2802,7 @@ func parseMacaddrLiteral(str string) (a, b, c, d, e, f int, errOut *ExecError) {
 		return vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], nil
 	}
 	return 0, 0, 0, 0, 0, 0, &ExecError{Code: "22P02",
-		Message: fmt.Sprintf("invalid input syntax for type macaddr: %q", str)}
+		Message: fmt.Sprintf("invalid input syntax for type macaddr: \"%s\"", str)}
 }
 
 // macaddrCanonicalText formats a MAC address exactly as macaddr_out does —
@@ -2832,7 +2832,7 @@ func macaddrTruncOctets(a, b, c, _, _, _ int) (int, int, int, int, int, int) {
 func parseMacaddr8Literal(str string) (a, b, c, d, e, f, g, h int, errOut *ExecError) {
 	fail := func() (int, int, int, int, int, int, int, int, *ExecError) {
 		return 0, 0, 0, 0, 0, 0, 0, 0, &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type macaddr8: %q", str)}
+			Message: fmt.Sprintf("invalid input syntax for type macaddr8: \"%s\"", str)}
 	}
 	n := len(str)
 	p := 0
@@ -4592,7 +4592,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 			return NewBoolDatum(b), nil
 		}
 		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-			Message: fmt.Sprintf("invalid input syntax for type boolean: %q", x.Value)}
+			Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", x.Value)}
 
 	case "int2", "smallint":
 		n, err := parseIntegerInput(x.Value, "smallint", 16)
@@ -4676,7 +4676,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		n, err := parseXid(v)
 		if err != nil {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type xid: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type xid: \"%s\"", x.Value)}
 		}
 		return Datum{Kind: KindInt, Int: int64(n)}, nil
 
@@ -4690,7 +4690,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		n, err := parseXid8(v)
 		if err != nil {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type xid8: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type xid8: \"%s\"", x.Value)}
 		}
 		return Datum{Kind: KindInt, Int: int64(n)}, nil
 
@@ -4726,7 +4726,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 				ee.Pos = x.Pos()
 				return Datum{}, ee
 			}
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time: %q", x.Value)}
+			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time: \"%s\"", x.Value)}
 		}
 		return NewTimeOfDayDatum(ts), nil
 	case "timetz":
@@ -4736,7 +4736,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 				ee.Pos = x.Pos()
 				return Datum{}, ee
 			}
-			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time with time zone: %q", x.Value)}
+			return Datum{}, &ExecError{Code: "22007", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type time with time zone: \"%s\"", x.Value)}
 		}
 		return NewTimeTZDatum(ts, offsetSecs), nil
 	case "timestamp", "timestamptz":
@@ -4805,7 +4805,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		norm, ok := parsePgSnapshot(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(norm), nil
 	case "box":
@@ -4815,7 +4815,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		hx, hy, lx, ly, ok := parseBoxLiteral(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type box: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type box: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(boxCanonicalText(hx, hy, lx, ly)), nil
 	case "circle":
@@ -4825,7 +4825,7 @@ func evalTypedStringLit(x *optimizer.TypedStringLit, ctx *Context) (Datum, error
 		cx, cy, r, ok := parseCircleLiteral(x.Value)
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type circle: %q", x.Value)}
+				Message: fmt.Sprintf("invalid input syntax for type circle: \"%s\"", x.Value)}
 		}
 		return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
 	case "line":
@@ -5750,7 +5750,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewBoolDatum(b), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type boolean: %q", d.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type boolean: \"%s\"", d.StringValue())}
 		case KindInt:
 			return NewBoolDatum(d.Int != 0), nil
 		default:
@@ -6103,7 +6103,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			}
 			if err != nil {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type %s: %q", typeName, d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typeName, d.StringValue())}
 			}
 			return Datum{Kind: KindInt, Int: int64(n)}, nil
 		default:
@@ -6379,7 +6379,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			block, offset, ok := parseTidInput(d.StringValue())
 			if !ok {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type tid: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type tid: \"%s\"", d.StringValue())}
 			}
 			return NewStringDatum(fmt.Sprintf("(%d,%d)", block, offset)), nil
 		}
@@ -6394,7 +6394,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			norm, ok := parsePgSnapshot(d.StringValue())
 			if !ok {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", d.StringValue())}
 			}
 			return NewStringDatum(norm), nil
 		}
@@ -6417,7 +6417,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			mantissa, scale, err := parseNumeric(s)
 			if err != nil {
 				return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", d.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", d.StringValue())}
 			}
 			// numeric_in's value, so '4.2e9' prints as 4200000000.
 			return newNumeric(mantissa, int(scale)), nil
@@ -6435,7 +6435,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type %s: %q", strings.ToLower(targetType), s)}
+				Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", strings.ToLower(targetType), s)}
 		}
 		return d, nil
 	case "point":
@@ -6549,7 +6549,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(macaddrCanonicalText(ra, rb, rc, rd, re, rf)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type macaddr: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type macaddr: \"%s\"", s)}
 		}
 		return d, nil
 	case "macaddr8":
@@ -6570,7 +6570,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return NewStringDatum(macaddr8CanonicalText(a, b, c, dd, e, f, g, h)), nil
 			}
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
-				Message: fmt.Sprintf("invalid input syntax for type macaddr8: %q", s)}
+				Message: fmt.Sprintf("invalid input syntax for type macaddr8: \"%s\"", s)}
 		}
 		return d, nil
 	case "jsonpath":
@@ -8776,7 +8776,7 @@ func evalMakeTimestamp(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datu
 		name := args[6].StringValue()
 		if name != "" && name[0] >= '0' && name[0] <= '9' {
 			return Datum{}, &ExecError{Code: "22023",
-				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: %q", name),
+				Message: fmt.Sprintf("invalid input syntax for type numeric time zone: \"%s\"", name),
 				Hint:    `Numeric time zones must have "-" or "+" as first character.`}
 		}
 		west, derr := datetime.DecodeTimezone(name)
@@ -14711,11 +14711,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					Hint:    "No function matches the given name and argument types. You might need to add explicit type casts.",
 					Pos:     x.Pos()}
 			}
-			// bpchar: PG's bpcharoctetlen returns the raw datum size, and PG
-			// stores bpchar blank-padded — octet_length('ab'::char(10)) is 10,
-			// not 2 — and so does the datum since M0143-0007b. Contrast
-			// `length` above, which STRIPS: bpcharlen and bpcharoctetlen are
-			// deliberately different. M0119-0006 (65th slice).
+			// A char(n) value has its blanks already (bpcharoctetlen), and bpchar
+			// has no length to pad to.
 			return Datum{Kind: KindInt, Int: int64(len(s.StringValue()))}, nil
 		}
 	case "bit_length":
@@ -15727,7 +15724,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			d, ok := evalRounding(name, x.Args[0], v, scale)
 			if !ok {
-				return NullDatum, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: %q", v.Format())}
+				return NullDatum, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", v.Format())}
 			}
 			return d, nil
 		}
@@ -17492,7 +17489,7 @@ case "pg_char_to_encoding":
 		xmin, xmax, _, ok := parsePgSnapshotParts(argD.StringValue())
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", argD.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", argD.StringValue())}
 		}
 		if name == "txid_snapshot_xmin" || name == "pg_snapshot_xmin" {
 			return Datum{Kind: KindInt, Int: int64(xmin)}, nil
@@ -17516,7 +17513,7 @@ case "pg_char_to_encoding":
 		xmin, xmax, xips, ok := parsePgSnapshotParts(snapD.StringValue())
 		if !ok {
 			return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(),
-				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: %q", snapD.StringValue())}
+				Message: fmt.Sprintf("invalid input syntax for type pg_snapshot: \"%s\"", snapD.StringValue())}
 		}
 		value := uint64(valD.Int)
 		var visible bool
@@ -17698,7 +17695,7 @@ case "pg_char_to_encoding":
 		if v.Kind == KindString {
 			p, perr := strconv.ParseInt(strings.TrimSpace(v.StringValue()), 10, 64)
 			if perr != nil {
-				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type integer: %q", v.StringValue())}
+				return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type integer: \"%s\"", v.StringValue())}
 			}
 			n = p
 		}
@@ -18306,7 +18303,7 @@ func evalCurrtid2(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	block, offset, ok := parseTidInput(tidStr)
 	if !ok {
 		return NullDatum, &ExecError{Code: "22P02", Pos: x.Pos(),
-			Message: fmt.Sprintf("invalid input syntax for type tid: %q", tidStr)}
+			Message: fmt.Sprintf("invalid input syntax for type tid: \"%s\"", tidStr)}
 	}
 
 	// Sequence: in-memory only; treat TID as always valid. M0097-0038.
@@ -19050,7 +19047,7 @@ func evalFloat8Timestamptz(x *optimizer.FuncCall, slot SlotView, ctx *Context) (
 	}
 	seconds, ok := datumToFloat64(src)
 	if !ok {
-		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: %q", src.Format())}
+		return Datum{}, &ExecError{Code: "22P02", Pos: x.Pos(), Message: fmt.Sprintf("invalid input syntax for type double precision: \"%s\"", src.Format())}
 	}
 	if math.IsNaN(seconds) {
 		return Datum{}, &ExecError{Code: "22008", Message: "timestamp cannot be NaN"}

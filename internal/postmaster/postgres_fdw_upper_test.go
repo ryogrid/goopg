@@ -9,18 +9,9 @@ var fdwUpperDiffers = differs(map[string][]string{
 		`SELECT a, count(*) FROM t1 GROUP BY a HAVING NOT exists(SELECT 1 FROM loc WHERE a > 100) AND count(*) > 1 ORDER BY a`,
 		`SELECT l.a, y.id, z.id FROM loc l LEFT JOIN t2 y ON l.a = y.id + 100 LEFT JOIN t3 z ON coalesce(y.id, 3) = z.id WHERE l.a = 1`,
 	},
-	"a repeated grouping key is fetched once": {
-		`\plan SELECT a, a, count(*) FROM t1 GROUP BY 1, 2 ORDER BY 1`,
-		`SELECT a, a, count(*) FROM t1 GROUP BY 1, 2 ORDER BY 1`,
-	},
 	"EXPLAIN writes the keys, the join or the place of a subplan differently for local tables too": {
 		`\plan SELECT b COLLATE "C", count(*) FROM t1 WHERE id < 4 GROUP BY 1 ORDER BY 1`,
-		`\plan SELECT a, sum(count(*)) OVER (ORDER BY a) FROM t1 GROUP BY a ORDER BY a`,
-		`\plan SELECT DISTINCT count(*) FROM t1 GROUP BY a ORDER BY 1`,
-		`\plan SELECT DISTINCT sum(id) / 1000 AS s FROM t1 GROUP BY a ORDER BY 1`,
-		`\plan SELECT DISTINCT sum(id) + 1, a FROM t1 GROUP BY a HAVING count(*) > 0 ORDER BY 2 DESC, 1`,
 		`\plan SELECT DISTINCT a + 1, (SELECT 5) + count(*) FROM t1 GROUP BY a ORDER BY 1 LIMIT 3`,
-		`\plan SELECT DISTINCT a, a - a, random() < 2 FROM t1 GROUP BY a ORDER BY a`,
 	},
 	"another plan of about the same cost": {
 		`\plan SELECT odd(a), count(*) FROM t1 GROUP BY odd(a) ORDER BY 1`,

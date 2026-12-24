@@ -275,8 +275,8 @@ func sublinkReadsParams(e Expr) (found bool) {
 // rowHeaderWidth is MAXALIGN(SizeofHeapTupleHeader).
 const rowHeaderWidth = 24
 
-// identityWidth is the width of the columns that only identify rows, besides a
-// ctid that is a needed column.
+// identityWidth is the width of the rows that are read as one value and of the
+// columns that only identify rows, besides a ctid that is a needed column.
 func (c *FdwRelContext) identityWidth() int {
 	switch {
 	case c.Upper != nil:
@@ -288,7 +288,7 @@ func (c *FdwRelContext) identityWidth() int {
 	copied, member := c.Scan.copiesRow(), c.Scan.member || c.Scan.tree != nil
 	if copied && member && c.Scan.tree == nil {
 		width = varlenaDefaultWidth // converted to the parent's row type
-	} else if copied {
+	} else if _, named := c.Scan.need.rowValue(c.Scan); copied || named {
 		width = rowHeaderWidth + tableDataWidth(c.Scan.Table)
 	}
 	if member && (copied || c.Scan.tree != nil) {

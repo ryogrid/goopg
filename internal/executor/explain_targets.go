@@ -54,6 +54,41 @@ func (reg *subPlanReg) hashOutput(input optimizer.Node, qualify bool) ([]string,
 	return reg.listText(reg.targets[n], theHash, qualify), true
 }
 
+// keyEntryText is a sort key, a column of the input: get_variable for OUTER_VAR.
+func (reg *subPlanReg) keyEntryText(key optimizer.Expr, input optimizer.Node, qualify bool) (string, bool) {
+	switch key.(type) {
+	case *optimizer.ColumnRef, *optimizer.TableOidExpr, *optimizer.RowExpr:
+	default:
+		return "", false
+	}
+	if reg.names() == nil {
+		return "", false
+	}
+	e, ok := optimizer.EntryOfExpr(key, input)
+	if !ok {
+		return "", false
+	}
+	return reg.entryText(e, theHash, qualify), true
+}
+
+// computedKeyText is a key that goopg's Sort computes and PostgreSQL's input.
+func (reg *subPlanReg) computedKeyText(key optimizer.Expr, input optimizer.Node, qualify bool) (string, bool) {
+	if reg.names() == nil || reg.rowMerge || isConstExpr(key) {
+		return "", false
+	}
+	known := true
+	optimizer.WalkExprTree(key, func(x optimizer.Expr) {
+		if c, ok := x.(*optimizer.ColumnRef); ok {
+			_, found := optimizer.EntryOf(input, c.Index)
+			known = known && found
+		}
+	})
+	if !known {
+		return "", false
+	}
+	return forceParen(reg.exprText(key, input, theHash, qualify)), true
+}
+
 func emitHashOutput(rows *[]Row, input optimizer.Node, indent int, opts parser.ExplainOptions, reg *subPlanReg) {
 	if !opts.Verbose {
 		return
@@ -381,10 +416,17 @@ func (reg *subPlanReg) exprText(x optimizer.Expr, over, at optimizer.Node, quali
 // aggregateText is get_agg_expr.
 func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func(optimizer.Expr, optimizer.Node) string) string {
 	var args []string
-	for _, a := range append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...) {
+	given := []optimizer.Expr{call.Arg, call.Arg2}
+	if call.WithinGroup && call.UserAgg == nil {
+		given = given[:1] // Arg2 is the first of ExtraArgs
+	}
+	for _, a := range append(given, call.ExtraArgs...) {
 		if a != nil {
 			args = append(args, expr(a, over))
 		}
+	}
+	if n := len(args); call.ExplicitArray && n > 0 {
+		args[n-1] = "VARIADIC " + args[n-1]
 	}
 	order := func(keys []optimizer.SortKey) string {
 		list := make([]string, len(keys))
@@ -416,4 +458,22 @@ func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func
 		text += " FILTER (WHERE " + expr(call.Filter, over) + ")"
 	}
 	return text
+}
+
+// computedInJoin is the text of a column of the rows that a join compares, if a
+// subquery below computes it.
+func (reg *subPlanReg) computedInJoin(join optimizer.Node, i int) (string, bool) {
+	j, ok := join.(*optimizer.Join)
+	if !ok || j.Left == nil || j.Right == nil || i < 0 {
+		return "", false
+	}
+	side := j.Left
+	if n := len(j.Left.Output()); i >= n {
+		side, i = j.Right, i-n
+	}
+	e, ok := optimizer.EntryOf(side, i)
+	if !ok || e.Expr == nil {
+		return "", false
+	}
+	return reg.entryText(e, theHash, true), true
 }

@@ -92,7 +92,9 @@ type ForeignTarget struct {
 	// OldNewAt is as in Insert.
 	OldNewAt int
 	// returnedOrder has the FROM list's columns that RETURNING reads.
+	// -n is returnedRows[n-1], the columns of a row that it names.
 	returnedOrder []int
+	returnedRows  [][]int
 
 	// tree is set for the description of a target with members, which stands for
 	// them while the statement is planned.
@@ -446,7 +448,7 @@ func (ch *foreignChange) bind(from Node, ctx *resolveContext) error {
 		need := statementNeed(&s, ctx)
 		scan.setNeed(need)
 		need.refs.add(cmp.Or(scan.needKey, scan.nameInQuery()), "ctid")
-		need.rowCopies = t.OldRowCopied
+		need.rowCopies, need.change = t.OldRowCopied, ch
 		scan.setNeed(need)
 		if ch.proxy != nil {
 			need.renameColumns(ch, scan, t.Table.Columns)
@@ -463,6 +465,7 @@ func (ch *foreignChange) needOfOthers(ctx *resolveContext) *foreignNeed {
 	n := len(statementNeed(&s, ctx).refs.seq)
 	s.Targets = slices.Concat(s.Targets, ch.stmt.Targets[len(ch.stmt.Targets)-len(ch.returning):])
 	need := statementNeed(&s, ctx)
+	need.change = ch
 	if len(ch.returning) > 0 {
 		need.returned = n + 1
 	}

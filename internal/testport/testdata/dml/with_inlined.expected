@@ -1,0 +1,244 @@
+\set VERBOSITY terse
+set client_min_messages = warning;
+SET
+create table t (a int primary key, b int, c text);
+CREATE TABLE
+create table s (a int, b int);
+CREATE TABLE
+insert into t select i, i % 7, 't' || i from generate_series(1, 2000) i;
+INSERT 0 2000
+insert into s select i, i % 5 from generate_series(1, 300) i;
+INSERT 0 300
+analyze t; analyze s;
+ANALYZE
+ANALYZE
+-- a query of a WITH list that is read once becomes a part of the statement
+explain (costs off) with c as (select a, b from s where b > 2) update t set c = 'u' from c where t.a = c.a;
+                QUERY PLAN                
+------------------------------------------
+ Update on t
+   ->  Merge Join
+         Merge Cond: (t.a = s.a)
+         ->  Index Scan using t_pkey on t
+         ->  Sort
+               Sort Key: s.a
+               ->  Seq Scan on s
+                     Filter: (b > 2)
+(8 rows)
+
+explain (costs off) with c as (select a, b from s where b > 2) delete from t using c where t.a = c.a;
+                QUERY PLAN                
+------------------------------------------
+ Delete on t
+   ->  Merge Join
+         Merge Cond: (t.a = s.a)
+         ->  Index Scan using t_pkey on t
+         ->  Sort
+               Sort Key: s.a
+               ->  Seq Scan on s
+                     Filter: (b > 2)
+(8 rows)
+
+explain (costs off) with c as (select a, b from s where b > 2) insert into t select a + 5000, b, 'i' from c where a < 10;
+               QUERY PLAN               
+----------------------------------------
+ Insert on t
+   ->  Seq Scan on s
+         Filter: ((b > 2) AND (a < 10))
+(3 rows)
+
+explain (costs off) with c as (select a from s where b > 2) update t set c = 'v' where a in (select a from c);
+                QUERY PLAN                
+------------------------------------------
+ Update on t
+   ->  Merge Semi Join
+         Merge Cond: (t.a = s.a)
+         ->  Index Scan using t_pkey on t
+         ->  Sort
+               Sort Key: s.a
+               ->  Seq Scan on s
+                     Filter: (b > 2)
+(8 rows)
+
+-- not if it is read twice, volatile or MATERIALIZED
+explain (costs off) with c as (select a, b from s where b > 2) update t set c = 'u' from c, c d where t.a = c.a and d.a = c.a;
+                   QUERY PLAN                   
+------------------------------------------------
+ Update on t
+   CTE c
+     ->  Seq Scan on s
+           Filter: (b > 2)
+   ->  Merge Join
+         Merge Cond: (t.a = d.a)
+         ->  Merge Join
+               Merge Cond: (t.a = c.a)
+               ->  Index Scan using t_pkey on t
+               ->  Sort
+                     Sort Key: c.a
+                     ->  CTE Scan on c
+         ->  Sort
+               Sort Key: d.a
+               ->  CTE Scan on c d
+(15 rows)
+
+explain (costs off) with c as (select a, random() from s where b > 2) delete from t using c where t.a = c.a;
+                QUERY PLAN                
+------------------------------------------
+ Delete on t
+   CTE c
+     ->  Seq Scan on s
+           Filter: (b > 2)
+   ->  Merge Join
+         Merge Cond: (t.a = c.a)
+         ->  Index Scan using t_pkey on t
+         ->  Sort
+               Sort Key: c.a
+               ->  CTE Scan on c
+(10 rows)
+
+explain (costs off) with c as materialized (select a, b from s where b > 2) delete from t using c where t.a = c.a;
+                QUERY PLAN                
+------------------------------------------
+ Delete on t
+   CTE c
+     ->  Seq Scan on s
+           Filter: (b > 2)
+   ->  Merge Join
+         Merge Cond: (t.a = c.a)
+         ->  Index Scan using t_pkey on t
+         ->  Sort
+               Sort Key: c.a
+               ->  CTE Scan on c
+(10 rows)
+
+explain (costs off) with c as not materialized (select a, b from s where b > 2) update t set c = 'u' from c, c d where t.a = c.a and d.a = c.a;
+                   QUERY PLAN                   
+------------------------------------------------
+ Update on t
+   ->  Merge Join
+         Merge Cond: (t.a = s_1.a)
+         ->  Merge Join
+               Merge Cond: (t.a = s.a)
+               ->  Index Scan using t_pkey on t
+               ->  Sort
+                     Sort Key: s.a
+                     ->  Seq Scan on s
+                           Filter: (b > 2)
+         ->  Sort
+               Sort Key: s_1.a
+               ->  Seq Scan on s s_1
+                     Filter: (b > 2)
+(14 rows)
+
+-- the target can have its name
+explain (costs off) with t as (select a from s where b > 2) update t set c = 'x' from t s where t.a = s.a;
+                QUERY PLAN                
+------------------------------------------
+ Update on t
+   ->  Merge Join
+         Merge Cond: (t.a = s.a)
+         ->  Index Scan using t_pkey on t
+         ->  Sort
+               Sort Key: s.a
+               ->  Seq Scan on s
+                     Filter: (b > 2)
+(8 rows)
+
+-- the rows are those from before the statement
+with c as (select a, b from t where a < 6) update t set a = c.a + 10000, b = c.b + 1 from c where t.a = c.a returning t.*, c.*;
+   a   | b | c  | a | b 
+-------+---+----+---+---
+ 10001 | 2 | t1 | 1 | 1
+ 10002 | 3 | t2 | 2 | 2
+ 10003 | 4 | t3 | 3 | 3
+ 10004 | 5 | t4 | 4 | 4
+ 10005 | 6 | t5 | 5 | 5
+(5 rows)
+
+UPDATE 5
+with c as (select a, b from t where a > 10000) delete from t using c where t.b = c.b and t.a > 10000 returning t.a, c.a;
+   a   |   a   
+-------+-------
+ 10001 | 10001
+ 10002 | 10002
+ 10003 | 10003
+ 10004 | 10004
+ 10005 | 10005
+(5 rows)
+
+DELETE 5
+with c as (select max(a) m from t) insert into t select m + 1, 0, 'n' from c returning *;
+  a   | b | c 
+------+---+---
+ 2001 | 0 | n
+(1 row)
+
+INSERT 0 1
+with c as (select a from t where a between 10 and 13) insert into t select a + 20000, a, c.a::text from c returning *;
+   a   | b  | c  
+-------+----+----
+ 20010 | 10 | 10
+ 20011 | 11 | 11
+ 20012 | 12 | 12
+ 20013 | 13 | 13
+(4 rows)
+
+INSERT 0 4
+with c as (select a + 1 as a, b from t where a > 20000), d as (update t set c = 'both' from c where t.a = c.a returning t.a, c.b) select * from d order by 1;
+   a   | b  
+-------+----
+ 20011 | 10
+ 20012 | 11
+ 20013 | 12
+(3 rows)
+
+with c as (select a, b from s where a < 4) merge into t using c on t.a = c.a when matched then update set b = -1 when not matched then insert values (c.a, c.b, 'm') returning merge_action(), t.*;
+ merge_action | a | b | c 
+--------------+---+---+---
+ INSERT       | 1 | 1 | m
+ INSERT       | 2 | 2 | m
+ INSERT       | 3 | 3 | m
+(3 rows)
+
+MERGE 3
+select count(*), sum(a), sum(b) from t;
+ count |   sum   | sum  
+-------+---------+------
+  2003 | 2083038 | 6037
+(1 row)
+
+-- computed columns, each read by one part of the statement only
+with c as (select a, a * 2 as x, a * 3 as y, a * 4 as z from s where a between 20 and 22 offset 0) update t set b = c.x from c where t.a = c.a and c.y > 0 returning t.*, c.z;
+ a  | b  |  c  | z  
+----+----+-----+----
+ 20 | 40 | t20 | 80
+ 21 | 42 | t21 | 84
+ 22 | 44 | t22 | 88
+(3 rows)
+
+UPDATE 3
+with c as (select a, a * 2 as x, a * 3 as y, a * 4 as z from s where a between 20 and 22) delete from t using c where t.a = c.a and c.y > 0 returning t.a, c.z;
+ a  | z  
+----+----
+ 20 | 80
+ 21 | 84
+ 22 | 88
+(3 rows)
+
+DELETE 3
+with c as (select a, a * 2 as x, a * 3 as y from s where a between 20 and 22 offset 0) insert into t select a, x, 'c' from c returning *;
+ a  | b  | c 
+----+----+---
+ 20 | 40 | c
+ 21 | 42 | c
+ 22 | 44 | c
+(3 rows)
+
+INSERT 0 3
+with c as (select a, a * 2 as x, a * 3 as y, 'z' || a as z from s where a = 22 offset 0) merge into t using c on t.a = c.a when matched and c.y > 65 then update set b = c.x returning t.*, c.z;
+ a  | b  | c |  z  
+----+----+---+-----
+ 22 | 44 | c | z22
+(1 row)
+
+MERGE 1

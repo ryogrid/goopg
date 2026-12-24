@@ -570,9 +570,11 @@ func filterSelectivity(f *Filter) float64 {
 func estimateSetOp(s *SetOp) int64 {
 	l := EstimateRows(s.Left)
 	r := EstimateRows(s.Right)
-	if l <= 0 || r <= 0 {
+	if l <= 0 && r <= 0 {
 		return 0
 	}
+	// An empty table counts as one row (clamp_row_est).
+	l, r = max(l, 1), max(r, 1)
 	// M0146-0005o: INTERSECT / EXCEPT follow generate_nonunion_paths
 	// (prepunion.c): each arm contributes its group count — its own rows
 	// when the arm is itself grouped, distinct or a set operation

@@ -228,7 +228,7 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 		}
 	case *ExtractExpr:
 		types := []uint32{parsefunc.TextOID, t.typeOf(x.Source)}
-		if cd, p := t.c.FuncCandidate("pg_catalog", "extract", types); cd != nil && cd.Args[1] == types[1] {
+		if cd, p := t.c.FuncCandidate("pg_catalog", "extract", types, false); cd != nil && cd.Args[1] == types[1] {
 			return procForFold(p), parsefunc.NumericOID
 		}
 	case *IsDistinctFromExpr:
@@ -300,7 +300,7 @@ func (f *folder) procOf(t argTyper, e Expr, args []Expr) (*foldProc, uint32) {
 		if len(args) == 1 && !t.c.ExactFunction("pg_catalog", name, types) && t.c.CastInDisguise(name, parsefunc.Arg{Type: types[0]}) != nil {
 			return nil, 0
 		}
-		cd, p := t.c.FuncCandidate("pg_catalog", name, types)
+		cd, p := t.c.FuncCandidate("pg_catalog", name, types, false)
 		if cd == nil || p.Variadic != 0 {
 			return nil, 0
 		}

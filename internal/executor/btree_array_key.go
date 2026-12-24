@@ -98,7 +98,7 @@ func encodeArrayBTreeKey(ctx *Context, v Datum, col *catalog.Column, pos int) ([
 	s := strings.TrimSpace(v.StringValue())
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
 		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("malformed array literal: %q", v.StringValue())}
+			Message: fmt.Sprintf("malformed array literal: \"%s\"", v.StringValue())}
 	}
 	if arrayLiteralHasNestedBrace(s[1 : len(s)-1]) {
 		return nil, &ExecError{Code: "0A000", Pos: pos,

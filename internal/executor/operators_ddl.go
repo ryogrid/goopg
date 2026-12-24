@@ -15058,12 +15058,12 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 					typ = "integer"
 				}
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type %s: %q", typ, v.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typ, v.StringValue())}
 			}
 		case isNumericType(col.Type.Name):
 			if v = tryParseStringAs(KindNumeric, v.StringValue()); v.Kind != KindNumeric {
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input syntax for type numeric: %q", v.StringValue())}
+					Message: fmt.Sprintf("invalid input syntax for type numeric: \"%s\"", v.StringValue())}
 			}
 		case isTimestampType(col.Type.Name) || isTimestamptzType(col.Type.Name) || isDateType(col.Type.Name):
 			// Leave unparseable strings as-is; the kind checks below produce
@@ -15193,7 +15193,7 @@ func encodeBTreeKeyForColumn(ctx *Context, v Datum, col *catalog.Column, pos int
 					}
 				}
 				return nil, &ExecError{Code: "22P02", Pos: pos,
-					Message: fmt.Sprintf("invalid input value for enum %s: %q", col.Type.Name, label)}
+					Message: fmt.Sprintf("invalid input value for enum %s: \"%s\"", col.Type.Name, label)}
 			}
 		}
 	}
@@ -15239,7 +15239,7 @@ func encodeInetBTreeKey(v Datum, col *catalog.Column, pos int) ([]byte, *ExecErr
 	family, addr, bits, err := parseInetKeyText(v.StringValue(), isCidrType(col.Type.Name))
 	if err != nil {
 		return nil, &ExecError{Code: "22P02", Pos: pos,
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typName, v.StringValue())}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typName, v.StringValue())}
 	}
 	width := len(addr)
 	key := make([]byte, 1+width+1+width)
@@ -15397,7 +15397,7 @@ func normalizeInetCidrText(s string, isCidr bool) (string, *ExecError) {
 	family, addr, bits, err := parseInetKeyText(s, isCidr)
 	if err != nil {
 		return "", &ExecError{Code: "22P02",
-			Message: fmt.Sprintf("invalid input syntax for type %s: %q", typName, s)}
+			Message: fmt.Sprintf("invalid input syntax for type %s: \"%s\"", typName, s)}
 	}
 	if isCidr {
 		masked := maskInetAddr(addr, bits)
@@ -15416,7 +15416,7 @@ func normalizeInetCidrText(s string, isCidr bool) (string, *ExecError) {
 func inetToCidr(s string) (Datum, error) {
 	family, addr, bits, err := parseInetKeyText(s, false)
 	if err != nil {
-		return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type inet: %q", s)}
+		return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type inet: \"%s\"", s)}
 	}
 	return NewStringDatum(formatInetAddr(family, maskInetAddr(addr, bits), bits, true)), nil
 }

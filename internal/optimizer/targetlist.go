@@ -41,6 +41,9 @@ const (
 	listExact = 1 << iota
 	listSmall
 	listLabel
+	// listMerged: the Materialize below is one that a merge join puts above its
+	// inner input, and asks its input for nothing (create_mergejoin_plan).
+	listMerged
 )
 
 type targetWalker struct {
@@ -49,6 +52,9 @@ type targetWalker struct {
 	level *targetLevel
 	// members has the inheritance parents of the scans under LockRows.
 	members map[int32]int32
+	roots   map[int32]bool // foreignRoots
+	// joinedMembers: below the Append of a partitionwise join.
+	joinedMembers bool
 	// late are the columns that expand_inherited_rtentry adds after all others, and
 	// tree is the target of the UPDATE or DELETE.
 	late map[RelOutput]bool
@@ -176,7 +182,14 @@ func (w *targetWalker) root(n Node, exists bool) {
 		if _, ok := changedRowOf(n); !ok {
 			return
 		}
-	case *Merge, *CTEDMLPrefix, *WorkTableScan:
+	case *Merge, *WorkTableScan:
+		return
+	}
+	if d, ok := n.(*CTEDMLPrefix); ok {
+		for _, q := range d.DMls {
+			w.root(q, false)
+		}
+		w.root(d.Body, false)
 		return
 	}
 	outer := w.level
@@ -241,9 +254,12 @@ func dropsExistsTargets(n Node) bool {
 		case *Filter:
 			n = x.Child
 		case *Limit:
+			if x.Offset != nil {
+				return false
+			}
 			n = x.Child
 		case *Values:
-			return len(x.Rows) == 1
+			return x.VirtualSource != nil || len(x.Rows) == 1
 		case *Aggregate, *WindowAgg, *SetOp, *ProjectSet, *RecursiveUnion, *LockRows:
 			return false
 		default:
@@ -273,7 +289,7 @@ func unlockedMarks(n Node) []OutputEntry {
 			}
 			for _, rel := range x.BaseRels() {
 				if !rel.target {
-					out = append(out, OutputEntry{Column: leafOutput(rel, "*")})
+					out = append(out, markEntry(leafOutput(rel, "*")))
 				}
 			}
 			return out
@@ -426,6 +442,9 @@ func projector(n Node) Node {
 	}
 }
 
+// EntryOfExpr is EntryOf for an expression over the rows of n.
+func EntryOfExpr(e Expr, n Node) (OutputEntry, bool) { return exprEntry(e, n, PrintedNode(n)) }
+
 // exprEntry is e over the rows of over, computed by home.
 func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
 	if c, ok := e.(*CastExpr); ok && c.Assigned != nil {
@@ -477,7 +496,7 @@ func sameRow(n Node) Node {
 
 // wholeRow is the entry for a reference to the row of a relation.
 func wholeRow(r *RowExpr, column func(int) OutputEntry) (OutputEntry, bool) {
-	if r.Constructor || len(r.Elems) == 0 {
+	if r.Constructor || r.Pulled || len(r.Elems) == 0 {
 		return OutputEntry{}, false
 	}
 	c, ok := r.Elems[0].(*ColumnRef)
@@ -487,6 +506,18 @@ func wholeRow(r *RowExpr, column func(int) OutputEntry) (OutputEntry, bool) {
 	e := column(c.Index)
 	if e.Column.Column == "" {
 		return OutputEntry{}, false
+	}
+	// The row of a subquery that was joined in place is an expression over the
+	// relations in it.
+	for i, el := range r.Elems {
+		c, ok := el.(*ColumnRef)
+		if !ok {
+			continue
+		}
+		o := column(c.Index).Column
+		if o.Column != "" && (o.RTID != e.Column.RTID || o.Rel != e.Column.Rel || r.RowTypeOID == 0 && i < len(r.FieldNames) && o.Column != r.FieldNames[i]) {
+			return OutputEntry{}, false
+		}
 	}
 	e.Column.Column = "*"
 	return e, true
@@ -579,6 +610,9 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 			return EntryOf(x.Child, i)
 		}
 		if i < len(x.Targets) {
+			if _, ok := x.Targets[i].(*ColumnRef); ok && x.Child == nil {
+				break // a column of the relation that it stands for
+			}
 			return exprEntry(x.Targets[i], x.Child, x)
 		}
 	case *Filter:
@@ -649,8 +683,28 @@ func EntryOf(n Node, i int) (OutputEntry, bool) {
 		if !isMemberAppend(x) {
 			return EntryOf(x.Left, i)
 		}
+		if GroupsMembers(x) {
+			// The Append of the partial results of a partition's partitions prints
+			// the names of the first one, that of the query's table its own.
+			e, ok := EntryOf(x.Left, i)
+			if p := appendParents(x); ok && !x.SubpartitionMerge && len(p) == 1 && p[0].RTID != 0 && e.Column.Column != "" {
+				e.Column = RelOutput{RTID: p[0].RTID, Column: e.Column.Column}
+			}
+			return e, ok
+		}
 		if n.Output()[i].Resjunk {
 			return none, false
+		}
+		if c := n.Output()[i]; len(x.PartitionwiseParents) > 1 && c.SourceTableIdx != 0 {
+			// The layout of a partitionwise join need not have the order of
+			// the parents.
+			for _, parent := range x.PartitionwiseParents {
+				if parent.RTID != 0 && slices.ContainsFunc(parent.Output(), func(p SchemaColumn) bool {
+					return p.SourceTableIdx == c.SourceTableIdx && p.Name == c.Name
+				}) {
+					return OutputEntry{Column: RelOutput{RTID: parent.RTID, Column: c.Name}}, true
+				}
+			}
 		}
 		for _, parent := range appendParents(x) {
 			w := visibleWidth(parent.Output())
@@ -913,7 +967,12 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	case *Limit:
 		out = w.walk(x.Child, need, extra, flags, target)
 	case *Materialize:
-		out = w.walk(x.Child, need, extra, flags|listSmall, target)
+		if flags&listMerged != 0 {
+			flags &^= listMerged
+		} else {
+			flags |= listSmall
+		}
+		out = w.walk(x.Child, need, extra, flags, target)
 	case *Memoize:
 		out = w.walk(x.Child, need, extra, flags|listSmall, target)
 	case *Gather:
@@ -921,14 +980,14 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	case *GatherMerge:
 		out = w.gather(n, x.Child, w.sortKeys(need, x.Keys, x.Child), extra, target)
 	case *LockRows:
-		w.members = x.members
+		w.members, w.roots = x.members, foreignRoots(x.Child, x.members)
 		if keys, below, ok := levelSort(PrintedNode(x.Child)); ok {
 			need = w.sortKeys(need, keys, *below) // ORDER BY is in the list before the marks
 		}
 		marks, identity := x.RowMarkOutputs()
 		w.addedLate(identity)
 		for _, m := range slices.Concat(marks, identity) {
-			need = addEntries(need, OutputEntry{Column: m})
+			need = addEntries(need, markEntry(m))
 		}
 		out = w.walk(x.Child, need, extra, listExact, target)
 	case *Distinct:
@@ -995,6 +1054,33 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 	return out
 }
 
+// markEntry is the junk column c. The row of a UNION ALL that is pulled up is an
+// expression, which each member computes.
+func markEntry(c RelOutput) OutputEntry {
+	if c.Column == "*" && c.Rel != nil {
+		if u := PrintedNode(c.Rel); simpleUnionAll(u) {
+			row := &RowExpr{pos: u.Pos(), Constructor: true}
+			for i, col := range u.Output() {
+				if !col.Resjunk {
+					row.Elems = append(row.Elems, &ColumnRef{pos: u.Pos(), Index: i, Name: col.Name, Type: col.Type, SourceTableIdx: col.SourceTableIdx})
+					row.Types = append(row.Types, col.Type)
+				}
+			}
+			return OutputEntry{Expr: row, Over: u, Home: u}
+		}
+	}
+	return OutputEntry{Column: c}
+}
+
+// attr is the key of e in targetLevel.attrs: a row that a UNION ALL returns is a
+// column too.
+func (e OutputEntry) attr() RelOutput {
+	if u, ok := e.Home.(*SetOp); ok && e.Expr != nil {
+		return RelOutput{Rel: u, Column: "*"}
+	}
+	return e.Column
+}
+
 // sortKeys adds the keys to the list of a node that sorts the rows of child.
 func (w *targetWalker) sortKeys(list []OutputEntry, keys []SortKey, child Node) []OutputEntry {
 	for i := range keys {
@@ -1041,7 +1127,7 @@ func (w *targetWalker) ordered(list []OutputEntry, joined *ForeignScan, keep fun
 		}
 	}
 	at := func(e OutputEntry) int {
-		if i, ok := w.level.attrs[e.Column]; ok {
+		if i, ok := w.level.attrs[e.attr()]; ok {
 			return i
 		}
 		return len(w.level.attrs)
@@ -1075,14 +1161,7 @@ func (w *targetWalker) leaf(n Node, need []OutputEntry, flags int, target bool) 
 	}
 	if w.members[leafRTID(n)] != 0 {
 		// expand_inherited_rtentry adds these after all others.
-		late := []string{"tableoid"}
-		fs, ok := n.(*ForeignScan)
-		if ok {
-			late = []string{"*", "tableoid"}
-		}
-		if ok && fs.tree != nil || w.tree != nil && RowMarkColumn(n.Output()) == w.tree.Ctid {
-			late = []string{"tableoid", "ctid", "*"}
-		}
+		late := lateMarks(n, w.roots[w.members[leafRTID(n)]], w.tree)
 		slices.SortStableFunc(out, func(a, b OutputEntry) int {
 			return slices.Index(late, a.Column.Column) - slices.Index(late, b.Column.Column)
 		})
@@ -1109,7 +1188,15 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 			}
 		}
 		if x.localJoin != nil {
-			w.walk(x.localJoin, w.inputsOf(out, x), nil, listExact, true)
+			// It returns all that is fetched: also what the conditions above the
+			// join read (build_tlist_to_deparse).
+			fetched := slices.Clone(out)
+			for i, c := range x.Output() {
+				if i < len(x.Needed) && x.Needed[i] && !c.Resjunk && !systemColumn(c.Name) {
+					fetched = addEntries(fetched, w.source(x, i))
+				}
+			}
+			w.walk(x.localJoin, w.inputsOf(fetched, x), nil, listExact, true)
 		}
 		return out
 	}
@@ -1130,7 +1217,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 	for _, at := range up.TargetAt {
 		switch {
 		case at >= 0:
-			out = addEntries(out, w.source(x, at))
+			out = append(out, w.source(x, at)) // a column can be selected twice
 		case len(here) > 0:
 			out, here = append(out, here[0]), here[1:]
 		}
@@ -1141,7 +1228,7 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 // physical is the row of the table that is scanned, if use_physical_tlist takes
 // that for the list.
 func (w *targetWalker) physical(n Node, list []OutputEntry, flags int) ([]OutputEntry, bool) {
-	if flags&(listExact|listSmall) != 0 {
+	if flags&(listExact|listSmall) != 0 || w.joinedMembers {
 		return nil, false
 	}
 	dropped := false
@@ -1399,6 +1486,9 @@ func (w *targetWalker) join(n, left, right Node, need, extra []OutputEntry, targ
 				rightFlags = listSmall
 			}
 		}
+		if _, ok := PrintedNode(right).(*Materialize); ok && j.Algo == JoinAlgoMerge {
+			rightFlags = listMerged
+		}
 		switch j.Type {
 		case JoinTypeRight, JoinTypeRightSemi, JoinTypeRightAnti:
 			first, second = right, left
@@ -1554,7 +1644,7 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	var list []OutputEntry
 	var plain func(OutputEntry)
 	plain = func(e OutputEntry) {
-		if e.Home == nil {
+		if e.Home == nil || e.attr() != e.Column {
 			list = addEntries(list, e)
 			return
 		}
@@ -1610,11 +1700,25 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	}
 	out := map[RelOutput]int{}
 	for _, e := range list {
-		if _, ok := out[e.Column]; !ok && !w.late[e.Column] {
-			out[e.Column] = len(out)
+		if _, ok := out[e.attr()]; !ok && !w.late[e.Column] {
+			out[e.attr()] = len(out)
 		}
 	}
 	return out
+}
+
+// GroupsMembers reports an Append of the groups of the members, not of their rows.
+func GroupsMembers(x *SetOp) bool {
+	left := x
+	for {
+		l, ok := left.Left.(*SetOp)
+		if !ok || !isMemberAppend(x) {
+			break
+		}
+		left = l
+	}
+	_, ok := projector(left.Left).(*Aggregate)
+	return ok && isMemberAppend(x)
 }
 
 func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []OutputEntry {
@@ -1623,10 +1727,13 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		w.root(x.Right, false)
 		return w.all(x)
 	}
-	member := isMemberAppend(x)
+	member, columns := isMemberAppend(x), w.all(x)
 	mine := func(e OutputEntry) bool {
 		if e.Home == Node(x) {
 			return e.Expr != nil
+		}
+		if GroupsMembers(x) {
+			return hasEntry(columns, e)
 		}
 		if !member {
 			return returns(x, e)
@@ -1644,7 +1751,8 @@ func (w *targetWalker) setOp(x *SetOp, need []OutputEntry, target bool) []Output
 		out = w.ordered(need, nil, mine)
 	}
 	out = w.sortKeys(out, x.MergeKeys, x)
-	columns := w.all(x)
+	defer func(old bool) { w.joinedMembers = old }(w.joinedMembers)
+	w.joinedMembers = w.joinedMembers || len(x.PartitionwiseParents) > 1
 	for _, m := range AppendMembers(x) {
 		var list []OutputEntry
 		for _, e := range out {
