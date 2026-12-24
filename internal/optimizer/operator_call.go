@@ -314,7 +314,7 @@ func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) erro
 }
 
 func noteUserOperator(cat catalog.Catalog, pos int, oid uint32) {
-	for cat != nil {
+	for cat != nil && oid >= catalog.FirstUserOID {
 		if x, ok := cat.(*catalog.SearchPathCatalog); ok && x.OnUserOperator != nil {
 			x.OnUserOperator(pos, oid)
 			return
