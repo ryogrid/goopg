@@ -7,6 +7,7 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/partition"
 )
 
 // Partitioned relations of a join search, with enable_partitionwise_join: the
@@ -22,6 +23,15 @@ type relPartition struct {
 	// members are the relations of the partitions, in the order of ps.all. nil:
 	// pruned, or no row can come from it.
 	members []*relMember
+	// bounds are those of the members. merged: they are not the bounds of the
+	// tables (partbounds_merged), so that members of two relations at one place
+	// need not belong together.
+	bounds *partition.BoundInfo
+	merged bool
+	// pairs are the places of the members that make each one, for the first
+	// two relations that were joined.
+	pairs   [][2]int
+	of      [2]*RelOptInfo
 	parents []*SetOp // the appendrels below, whose names EXPLAIN gives away
 }
 
@@ -188,6 +198,9 @@ func (b *partitionBuilder) level(parent *catalog.Table, lo, hi int) *relPartitio
 		return nil
 	}
 	p := &relPartition{ps: ps, members: make([]*relMember, len(ps.all)), nullable: make([][]Expr, len(ps.keyPos))}
+	if desc.Sound() && slices.EqualFunc(desc.Parts, ps.all, func(a, b *catalog.Table) bool { return a.OID == b.OID }) {
+		p.bounds = desc.Bounds
+	}
 	if b.so != nil {
 		p.parents = []*SetOp{b.appendOf(parent)}
 	}
@@ -428,8 +441,9 @@ func (s *searchCtx) partitionKeyExprs(rel *RelOptInfo, i int, root *catalog.Tabl
 	return keys
 }
 
-// joinPartition is build_joinrel_partition_info: a join of two relations with
-// the same bounds, on their partition keys, is partitioned like them.
+// joinPartition is build_joinrel_partition_info and compute_partition_bounds: a
+// join of two relations on their partition keys is partitioned if a partition of
+// one side joins with at most one of the other.
 func (s *searchCtx) joinPartition(rel1, rel2 *RelOptInfo, clauses []*restrictInfo, sj *SpecialJoinInfo) *relPartition {
 	if !s.cp.enablePartitionwiseJoin || sj != nil && sj.NullAware {
 		return nil
@@ -439,8 +453,13 @@ func (s *searchCtx) joinPartition(rel1, rel2 *RelOptInfo, clauses []*restrictInf
 		return nil
 	}
 	n := len(p1.keys)
-	p := &relPartition{ps: p1.ps, members: make([]*relMember, len(p1.members)),
+	p := &relPartition{ps: p1.ps, bounds: p1.bounds, of: [2]*RelOptInfo{rel1, rel2},
 		keys: make([][]Expr, n), nullable: make([][]Expr, n), parents: append(slices.Clone(p1.parents), p2.parents...)}
+	if !p1.merged && !p2.merged && partitionBoundsEqual(p1.ps, p2.ps) {
+		p.members = make([]*relMember, len(p1.members))
+	} else if p.merge(p1, p2, sj); p.bounds == nil {
+		return nil
+	}
 	for k := range n {
 		// set_joinrel_partition_key_exprs
 		switch sizingJointype(sj) {
@@ -469,11 +488,90 @@ func (s *searchCtx) joinPartition(rel1, rel2 *RelOptInfo, clauses []*restrictInf
 	return p
 }
 
-// joinedOnPartitions reports that a row of partition i of one relation joins only
-// with rows of partition i of the other: the same scheme, equal bounds, and
-// have_partkey_equi_join.
+// merge gives p the bounds that p1 and p2 make together, or none.
+func (p *relPartition) merge(p1, p2 *relPartition, sj *SpecialJoinInfo) {
+	p.bounds = nil
+	if p1.bounds == nil || p2.bounds == nil {
+		return
+	}
+	side := func(q *relPartition) partition.Side {
+		return partition.Side{Bounds: q.bounds, Parts: len(q.members), Empty: func(i int) bool { return q.members[i] == nil }}
+	}
+	outer, inner, join := side(p1), side(p2), partition.Inner
+	switch sizingJointype(sj) {
+	case parser.JoinLeft, parser.JoinAnti:
+		join = partition.Left
+	case parser.JoinRight:
+		outer, inner, join = inner, outer, partition.Left
+	case parser.JoinFull:
+		join = partition.Full
+	}
+	bounds, pairs, err := p1.ps.desc.Key.Merge(nil, outer, inner, join)
+	if err != nil || bounds == nil {
+		return // an error of a comparison comes when rows are compared
+	}
+	if sizingJointype(sj) == parser.JoinRight {
+		for i, pair := range pairs {
+			pairs[i] = [2]int{pair[1], pair[0]}
+		}
+	}
+	p.bounds, p.pairs, p.merged, p.members = bounds, pairs, true, make([]*relMember, len(pairs))
+}
+
+// pairOf are the members of p1 and p2, the partitionings of rel1 and rel2, that
+// make the member of p at one place. ok is false if there are none for a member
+// that p has (get_matching_part_pairs).
+func (p *relPartition) pairOf(at int, rel1, rel2 *RelOptInfo, p1, p2 *relPartition) (m1, m2 *relMember, ok bool) {
+	if !p.merged {
+		if len(p1.members) != len(p.members) || len(p2.members) != len(p.members) {
+			return nil, nil, false
+		}
+		return p1.members[at], p2.members[at], true
+	}
+	if p.of == [2]*RelOptInfo{rel1, rel2} {
+		if i := p.pairs[at][0]; i >= 0 {
+			m1 = p1.members[i]
+		}
+		if i := p.pairs[at][1]; i >= 0 {
+			m2 = p2.members[i]
+		}
+		return m1, m2, true
+	}
+	if p.members[at] == nil {
+		return nil, nil, true
+	}
+	m1, m2 = p1.memberOf(p.members[at].tables), p2.memberOf(p.members[at].tables)
+	return m1, m2, m1 != nil && m2 != nil
+}
+
+// memberOf is the member that is made of some of tables.
+func (p *relPartition) memberOf(tables map[int]placeTable) *relMember {
+	for _, m := range p.members {
+		if m == nil {
+			continue
+		}
+		same := true
+		for i, t := range m.tables {
+			same = same && t.same(tables[i])
+		}
+		if same {
+			return m
+		}
+	}
+	return nil
+}
+
+func (t placeTable) same(o placeTable) bool {
+	if t.below == nil || o.below == nil {
+		return t.table != nil && o.table != nil && t.table.OID == o.table.OID
+	}
+	return maps.EqualFunc(t.below, o.below, func(a, b subproblemBaseVar) bool { return a.table.OID == b.table.OID })
+}
+
+// joinedOnPartitions reports that a row of a partition of one relation joins only
+// with rows that have the same key: the same scheme, and have_partkey_equi_join.
 func (s *searchCtx) joinedOnPartitions(p1, p2 *relPartition, clauses []*restrictInfo, sj *SpecialJoinInfo) bool {
-	if p1 == nil || p2 == nil || !partitionBoundsEqual(p1.ps, p2.ps) {
+	if p1 == nil || p2 == nil || !samePartitionScheme(p1.ps, p2.ps) {
 		return false
 	}
 	outer := false
@@ -577,7 +675,11 @@ func (s *searchCtx) tryPartitionwiseJoin(joinrel, rel1, rel2 *RelOptInfo, clause
 		return nil
 	}
 	for at := range p.members {
-		m1, m2 := p1.members[at], p2.members[at]
+		m1, m2, ok := p.pairOf(at, rel1, rel2, p1, p2)
+		if !ok {
+			joinrel.part = nil
+			return nil
+		}
 		skip := false
 		switch sizingJointype(sj) {
 		case parser.JoinLeft, parser.JoinAnti:

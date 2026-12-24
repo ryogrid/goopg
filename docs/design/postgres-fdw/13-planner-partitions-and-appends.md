@@ -408,7 +408,8 @@ relations, so that joins of joins, and grouping above, find children. Change:
 4. For every child pair `makeJoinRel`'s steps run in PostgreSQL's order: local paths, then `addForeignJoinPaths` (`foreignjoin.go:113`), which works from the two
    `foreign` contexts of its inputs. The child relations have them after 3, so the wrapper is asked per pair and nothing in the wrapper changes. `foreign_join_ok` sees child
    relations; the names in `Relations: (public.ftprt1_p1 t1_1) INNER JOIN …` come from the child's alias.
-5. Different but compatible bounds: `partition_bounds_merge` (partbounds.c:1118), as a later task. Until then such joins stay whole, which is a slower plan and not a wrong one.
+5. Different but compatible bounds (P17-13): `Key.Merge` (`partition/merge.go`) is `partition_bounds_merge` (partbounds.c:1118) for lists and ranges. It gives the bounds of the join and the pairs of
+   partitions, or nothing if one partition would have two partners. A join keeps them in its `relPartition`, so that joins above it merge again.
 6. Paths: cheapest total, cheapest startup and ordered paths of the children through the same function that builds appends for base relations
    (`generate_partitionwise_join_paths` calls `add_paths_to_append_rel`). No partial paths of children: goopg makes parallel plans by a Gather that is put on finished paths, so partitionwise
    joins stay serial there. Difference to PostgreSQL only with parallel workers; the difference tests run without.
@@ -422,7 +423,7 @@ Append in the order of the partitions is for base relations only (`IS_SIMPLE_REL
 is read is not joined by partitions, which includes every query with a row mark on foreign partitions.
 
 Open: a subquery below an outer join is not pulled up, so its partitions are not seen; a single partition that is left with its columns in another order is an opaque leaf, whose
-conditions are not sent; different bounds (5); the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
+conditions are not sent; the numbers of partitions in the range table (`rN`) differ from PostgreSQL's.
 
 `enable_partitionwise_join` and `enable_partitionwise_aggregate` are off by default, as in PostgreSQL (P17-25, owner decision of 2026-12-24). They were on until then,
 while `pg_settings` said off. Planning without a session has them off too.
