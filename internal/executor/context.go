@@ -441,6 +441,10 @@ type Context struct {
 	// (*Context).pgIndexKeyDesc; nil until the first index btree is opened.
 	pgKeyDescCache map[uint32]*nbtree.PGIndexKeyDesc
 
+	// keyEncoders are the key images of the types that the statement compares
+	// (key_image.go).
+	keyEncoders *keyEncoderCache
+
 	// replacedClassFlags has, between deleteCatalogRowsForOID and
 	// syncTableToCatalogHeap, what the ended pg_class rows said that goopg does
 	// not keep in memory.
