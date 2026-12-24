@@ -3381,6 +3381,9 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		if p.TableSample != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sampling: " + formatTableSample(p.TableSample, reg, qualify))})
 		}
+		if p.CurrentOf != "" {
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: CURRENT OF " + explainIdent(p.CurrentOf))})
+		}
 		if attachedFilter != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
@@ -9700,6 +9703,9 @@ func planChildren(n optimizer.Node) []optimizer.Node {
 func seqScanLabel(p *optimizer.SeqScan) string {
 	if p.TableSample != nil {
 		return "Sample Scan"
+	}
+	if p.CurrentOf != "" {
+		return "Tid Scan"
 	}
 	return "Seq Scan"
 }

@@ -46,6 +46,9 @@ type indexOnlyScanOp struct {
 	ctx  *Context
 	rows []Row
 	idx  int
+	// tids are the places of rows, kept for a cursor if keepTIDs is set.
+	tids     []storage.ItemPointer
+	keepTIDs bool
 	// pidx is the shared leaf-block claim set when this scan is a Gather
 	// worker's driving scan; nil for a serial scan, and a nil receiver
 	// claims every block (parallel_scan.go). M0134-0189.
@@ -235,7 +238,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 		// Defensive: openPrep must have run.
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: "indexOnlyScanOp.Rescan called before Open"}
 	}
-	o.rows = o.rows[:0]
+	o.rows, o.tids = o.rows[:0], o.tids[:0]
 	o.idx = 0
 	o.touchedBlocks = nil
 	o.outerSlot = outerSlot
@@ -438,7 +441,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 				return true, nil
 			}
 			if allVisible {
-				o.rows = append(o.rows, row)
+				o.addRow(row, ptr)
 				return true, nil
 			}
 		}
@@ -449,7 +452,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 				return false, &ExecError{Code: "XX000", Pos: o.plan.Pos(),
 					Message: fmt.Sprintf("IOS decode: %v", err)}
 			}
-			o.rows = append(o.rows, row)
+			o.addRow(row, ptr)
 			return true, nil
 		}
 
@@ -544,7 +547,7 @@ func (o *indexOnlyScanOp) Rescan(outerSlot SlotView, outerWidth int) error {
 				return true, nil
 			}
 		}
-		o.rows = append(o.rows, row)
+		o.addRow(row, storage.ItemPointer{Block: ptr.Block, Offset: actualSlot})
 		return true, nil
 	}
 
@@ -682,6 +685,25 @@ func (o *indexOnlyScanOp) pruneTouchedTempPages(ctx *Context, heapRel storage.Re
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 	}
+}
+
+func (o *indexOnlyScanOp) addRow(row Row, tid storage.ItemPointer) {
+	o.rows = append(o.rows, row)
+	if o.keepTIDs {
+		o.tids = append(o.tids, tid)
+	}
+}
+
+// currentTID is the place of the row that Next returned last, if keepTIDs is set.
+func (o *indexOnlyScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool) {
+	at := o.idx - 1
+	if o.plan.Backward {
+		at = o.idx + 1
+	}
+	if at < 0 || at >= len(o.tids) {
+		return storage.RelFileNode{}, storage.ItemPointer{}, false
+	}
+	return o.heapRel, o.tids[at], true
 }
 
 func (o *indexOnlyScanOp) Next() (TupleSlot, error) {
