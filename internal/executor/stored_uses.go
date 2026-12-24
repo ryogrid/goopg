@@ -215,7 +215,9 @@ func (d *foreignDDL) dropPolicyObject(tbl *catalog.Table, p catalog.PolicyInfo) 
 func policyUsesColumn(ctx *Context, tbl *catalog.Table, p catalog.PolicyInfo, at int) bool {
 	hidden := *tbl
 	hidden.Columns = slices.Clone(tbl.Columns)
-	hidden.Columns[at].Name = catalog.LaterColumn(at+1, 0)
+	if at >= 0 {
+		hidden.Columns[at].Name = catalog.LaterColumn(at+1, 0)
+	}
 	for _, e := range []parser.Expr{p.Using, p.WithCheck} {
 		if e == nil {
 			continue
@@ -227,6 +229,15 @@ func policyUsesColumn(ctx *Context, tbl *catalog.Table, p catalog.PolicyInfo, at
 		}
 	}
 	return false
+}
+
+// policySubqueryUsesColumn: the same for a policy of the table on, with a
+// subquery over tbl.
+func policySubqueryUsesColumn(ctx *Context, on *catalog.Table, p catalog.PolicyInfo, tbl *catalog.Table, at int) bool {
+	if !changePolicyAliases(&p, tbl.OID, columnChange{kind: 'h', at: at, columns: tbl.Columns}) {
+		return false
+	}
+	return policyUsesColumn(ctx, on, p, -1)
 }
 
 func dropColumnDefault(ctx *Context, tbl *catalog.Table, column string) error {

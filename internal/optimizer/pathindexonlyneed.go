@@ -101,7 +101,7 @@ func neededColumnNamedFor(needed map[string]bool, qual, col string) bool {
 //   - the statement: its own references (the collectors do not descend into
 //     FROM subqueries; sublinks are included and see these relations), and
 //     the columns of its own FROM relations;
-//   - each pulled-up derived body: the names collected from the body alone,
+//   - each pulled-up derived body, at every depth: the names collected from the body alone,
 //     and the columns of the body's own FROM relations — a non-LATERAL
 //     derived table does not see its parent's FROM list.
 //
@@ -131,10 +131,8 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	if len(sets) == 0 {
 		return
 	}
-	pulledNames := map[string][]string{}
 	pulledBodies := map[string]*parser.SelectStmt{}
 	for _, r := range ctx.pulledDerived {
-		pulledNames[strings.ToLower(r.alias)] = r.names
 		pulledBodies[strings.ToLower(r.alias)] = r.body
 	}
 	lookup := func(rv parser.RangeVar) *catalog.Table {
@@ -189,8 +187,12 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 	}
 	// expandScope expands, in every set, each relation of `from` that the
 	// scope's own references name bare while no relation of the scope has a
-	// column of that name.
-	expandScope := func(stmt *parser.SelectStmt) {
+	// column of that name. pulled are the pulled-up tables of `from`.
+	expandScope := func(stmt *parser.SelectStmt, pulled []*pulledDerivedRel) {
+		pulledNames := map[string][]string{}
+		for _, r := range pulled {
+			pulledNames[strings.ToLower(r.alias)] = r.names
+		}
 		written := make(map[string]bool, 16)
 		written[neededMarkersKey] = true
 		if !collectStmtColumnNames(stmt, written) {
@@ -237,12 +239,17 @@ func expandWholeRowColumnNames(ctx *resolveContext, s *parser.SelectStmt, cat ca
 			keep(rv, 0)
 		}
 	}
-	expandScope(s)
-	for _, r := range ctx.pulledDerived {
-		if r.body != nil {
-			expandScope(r.body)
+	expandScope(s, ctx.pulledDerived)
+	var expandBodies func([]*pulledDerivedRel)
+	expandBodies = func(pulled []*pulledDerivedRel) {
+		for _, r := range pulled {
+			if r.body != nil {
+				expandScope(r.body, r.inner)
+			}
+			expandBodies(r.inner)
 		}
 	}
+	expandBodies(ctx.pulledDerived)
 	for _, set := range sets {
 		addTableColumnNames(set, ctx.bindings)
 	}
@@ -530,7 +537,27 @@ func collectSublinkBodyNames(s *parser.SelectStmt, dst map[string]bool) bool {
 		if len(rv.Columns) > 0 && rv.Subquery == nil && rv.TableFunc == nil {
 			dst[neededAliasPrefix+strings.Join(append([]string{rv.Schema, rv.Name, qual}, rv.Columns...), "\x00")] = true
 		}
-		if rv.Subquery != nil || !dst[neededUnqualKey(qual)] {
+		if rv.Subquery == nil && rv.TableFunc == nil && rv.Name != "" {
+			dst[neededViewPrefix+rv.Schema+"\x00"+rv.Name] = true
+		}
+		if !dst[neededUnqualKey(qual)] {
+			continue
+		}
+		if rv.Subquery != nil {
+			// The row of a subquery is read by the names of its outputs.
+			names, ok := targetOutputNames(rv.Subquery)
+			if !ok || len(rv.Subquery.ValuesRows) > 0 {
+				return false
+			}
+			for n := range names {
+				dst[n], dst[neededUnqualKey(n)] = true, true
+			}
+			for _, t := range rv.Subquery.Targets {
+				dst[t.Alias], dst[neededUnqualKey(t.Alias)] = true, true
+			}
+			for _, n := range rv.Columns {
+				dst[n], dst[neededUnqualKey(n)] = true, true
+			}
 			continue
 		}
 		if s.With != nil {
@@ -550,9 +577,47 @@ const neededRowPrefix = "\x00r\x00"
 // names there.
 const neededAliasPrefix = "\x00a\x00"
 
+// neededViewPrefix marks a relation of a sublink's body. If it is a view, the
+// columns that its query reads are needed too, for a view is pulled up like a
+// subquery.
+const neededViewPrefix = "\x00v\x00"
+
+// addSublinkViews adds to set the names in the views marked in it.
+func addSublinkViews(set map[string]bool, cat catalog.Catalog) bool {
+	seen := map[string]bool{}
+	for {
+		var views []*parser.SelectStmt
+		for k := range set {
+			name, ok := strings.CutPrefix(k, neededViewPrefix)
+			if !ok || seen[k] {
+				continue
+			}
+			seen[k] = true
+			schema, rel, _ := strings.Cut(name, "\x00")
+			if _, cte := plannedCTEsOf(cat)[strings.ToLower(rel)]; cte && schema == "" {
+				continue
+			}
+			if t, ok := cat.LookupTable(parser.ObjectName{Schema: schema, Name: rel}); ok && t != nil && t.View != nil && !t.IsMatView {
+				views = append(views, t.View)
+			}
+		}
+		if len(views) == 0 {
+			return true
+		}
+		for _, v := range views {
+			if !collectDerivedBodyNames(v, set) {
+				return false
+			}
+		}
+	}
+}
+
 // addSublinkRows adds to set the columns of the relations marked in it. It
 // reports false when it does not know them.
 func addSublinkRows(set map[string]bool, cat catalog.Catalog) bool {
+	if !addSublinkViews(set, cat) {
+		return false
+	}
 	var rows []string
 	var aliased []rangeBinding
 	for k := range set {

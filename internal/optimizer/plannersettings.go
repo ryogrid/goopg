@@ -268,18 +268,14 @@ type PlannerSettings struct {
 	// The fold reads it; planSelectImpl clears it in every member scope.
 	appendrelLabel bool
 
-	// scalarSublinkBody marks the settings handed to a scalar sublink's
-	// body (planSubqueryExpr), M0146-0012: PG makes a correlated outer
-	// reference a PARAM_EXEC Param with no relids, so `col = outer.x`
-	// in the body is a base restriction of col's relation
-	// (distribute_qual_to_rels) and match_clause_to_indexcol binds it as
-	// an index key (is_pseudo_constant_for_index, indxpath.c). A
-	// multi-relation scope otherwise keeps correlated conjuncts above the
-	// search, because the post-planning EXISTS→ANY pass reads the
-	// correlation off the body's top quals; a scalar body has no such
-	// consumer. Read once by planSelectWithSettings and cleared, so the
-	// body's own nested scopes plan as before.
-	scalarSublinkBody bool
+	// existsSublinkBody marks the settings handed to the body of an EXISTS
+	// (planExistsExpr). PG makes a reference to an outer query a Param without
+	// relids, so `col = outer.x` is a base restriction of col's relation
+	// (distribute_qual_to_rels). In a body with several relations it stays above
+	// the search, because the later EXISTS-to-ANY pass (exists_to_any.go) reads
+	// the correlation off the body's top quals. Read once by
+	// planSelectWithSettings and cleared.
+	existsSublinkBody bool
 }
 
 // DefaultPlannerSettings returns the settings a statement plans under when no

@@ -30,6 +30,7 @@ create table pt2(id int) partition by list(id); create table pt21 partition of p
 insert into pt values (2); insert into pt2 values (2),(3);
 create view usv as select x as q1, (select y from dd t where t.x = i8.x) as t_sub from dd i8;
 create sequence sq;
+create view vb as select d as w from t2; create view vd as select w from vb; create view vr(n) as select length(vb::text) from vb; create view vs as select a, b, c from t1;
 analyze t0; analyze t1; analyze t2; analyze t3; analyze t4; analyze l1; analyze st; analyze sb; analyze dd; analyze zz; analyze f1; analyze f2; analyze f3; analyze a; analyze b; analyze c;`
 
 // joinSemanticsQueries: section of docs/design/postgres-fdw/12, statement, and
@@ -48,6 +49,41 @@ var joinSemanticsQueries = []struct {
 	{"2.8", false, "select r1.f, count(*) from t4 r1 where not exists (select 1 from t1 r5 where (exists (select 1 from t3 r6 where r6.e = r1.f) and r1.f <= r5.c)) group by 1"},
 	{"2.8", false, "select r8.a, r8.e from t0 full join t3 r8 on t0.a = r8.e where r8.a in (select (select 1 from t1 r17 where r17.b = r16.a limit 1) from t4 r16)"},
 	{"2.8", false, "select r2.a from t3 r2 where exists (select 1 from t3 r3 where r3.a+1 = r2.a and r3.e = r2.e) and exists (select 1 from t2 r4 where r4.b = r2.e)"},
+
+	// Conditions on the outer row, HAVING without aggregates.
+	{"7", false, "select a, (select sum(r2.a) from t4 r2 where r1.a < 2 and r2.f > 0) from t1 r1"},
+	{"7", false, "select r1.a, s.a from t1 r1, lateral (select r2.a from t4 r2 where r1.a < 3 and r2.f > 0 order by 1 limit 1) s"},
+	{"7", false, "select a from t1 r1 where r1.a in (select r2.a from t4 r2 where r1.a < 3 and r2.f > 0 offset 0)"},
+	{"7", false, "select a, array(select r2.a from t4 r2 join t3 r3 on r3.a = r2.a where r1.a < 3 order by 1) from t1 r1"},
+	{"7", false, "select a, (select count(*) from t4 r2 where r1.a < 2) from t1 r1"},
+	{"7", false, "select b, count(*) from t4 group by b having exists (select 1 from t1 where a = 1)"},
+	{"7", false, "select b, count(*) from t4 group by b having exists (select 1 from t1 where a = 100)"},
+	{"7", false, "select b, count(*) from t4 group by b having b > (select min(a) from t1) and count(*) > 1"},
+	{"7", false, "select b, count(*) from t4 group by b having exists (select 1 from t1 where t1.a = t4.b)"},
+	{"7", false, "with c as (select 3 as x) select b, count(*) from t4 group by b having b < (select x from c)"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select a, (select sum(r2.a) from t4 r2 where r1.a < 2 and r2.f > 0) from t1 r1"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select b, count(*) from t4 group by b having exists (select 1 from t1 where a = 1)"},
+
+	// Equivalence classes with a constant.
+	{"7", false, "select r1.a, r2.d from t1 r1, t2 r2 where r1.a = r2.a and r1.a = 1"},
+	{"7", false, "select r1.a, r2.d from t1 r1 left join t2 r2 on r1.a = r2.a where r1.a = 5"},
+	{"7", false, "select r1.a, r2.d from t1 r1 left join t2 r2 on r1.a = r2.a + 1 where r1.a = 2"},
+	{"7", false, "select r1.a, r2.d from t1 r1 left join t2 r2 on r1.a + 1 = r2.a where r1.a + 1 = 2"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on false"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on r1.a = r2.a and false"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on 1 = (select 1)"},
+	{"7", false, "select r1.a, r2.a from t1 r1 left join t2 r2 on 1 = (select 2)"},
+	{"7", false, "select r1.a from t1 r1 where r1.a = 1 and r1.a = 2"},
+	{"7", false, "select a, r2.d from t1 r1 full join t2 r2 using (a) where a = 1"},
+	{"7", false, "select r1.a, (select count(*) from t2 r3 left join t4 r4 on r3.d = r4.a where r3.d = r1.b) from t1 r1"},
+	{"7", false, "select r1.a from t1 r1 where r1.a = 2 or exists (select 1 from t2 r3 left join t0 r4 on r3.d = r4.a where r3.d = r1.b)"},
+	{"7", false, "select r1.a, r2.d from t1 r1, t2 r2 where r1.a = r2.a and r1.a = 1 and exists (select 1 from t4 r3 where r3.a = r2.a)"},
+	{"7", false, "select r1.a, r2.d from t1 r1, t2 r2 where r1.a = r2.a and exists (select 1 from t3 r3 where r3.a = r2.a and r3.a = 1)"},
+	{"7", false, "select r1.a from t1 r1 where r1.a = 2 and not exists (select 1 from t2 r2 where r2.a = r1.a and r2.d = 9)"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select * from st r1 join sb r2 on r1.id = r2.id where r1.id = 7"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select * from st r1 left join sb r2 on r1.id = r2.id + 100 where r1.id = 7"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select * from t1 r1 left join t2 r2 on false"},
+	{"7", false, "RESET ALL; EXPLAIN (COSTS OFF) select r1.* from st r1 where r1.id = 7 and exists (select 1 from sb r2 where r2.id = r1.id)"},
 
 	// FULL joins, and conditions above outer joins, in the join search.
 	{"8", false, "select r1.a, r2.d from t1 r1 full join t2 r2 on r1.a < r2.a"},
@@ -430,6 +466,24 @@ var joinSemanticsQueries = []struct {
 	{"3", false, "SELECT a, t1.a FROM t1 NATURAL LEFT JOIN t3"},
 	{"3", false, "SELECT a, t1.a FROM t1 NATURAL RIGHT JOIN t3"},
 
+	// A nested loop over a hash join over a filter that reads ahead lost rows.
+	{"2.9", false, "select count(*) from t3 r2 right join (t3 r4 join (select q from (select coalesce(b,7) as q from t2 offset 0) v where q <> 1) r5 on r4.e = r5.q) on true"},
+	// Columns that a view, or an alias list on a UNION ALL, gives other names.
+	{"2.9", false, "select 1 from t0 r1 where r1.a in (select w from vd)"},
+	{"2.9", false, "select x from zz where x in (select n from vr)"},
+	{"2.9", false, "select x from zz where exists (select 1 from vr where n > x)"},
+	{"2.9", false, "select r8.a from t4 r8 full join (select a,b from t1 union all select a, e from t3) r9(y,c) on r8.f = r9.c, zz where r8.a = zz.x"},
+	{"2.9", false, "select x from zz where exists (select 1 from t4 r8 left join (select a,b from t1 union all select a, e from t3) r9(b,a) on r8.f = r9.a where r8.a = x)"},
+	// Conditions of a pulled-up subquery above its joins, and the row of a subquery
+	// in a sublink.
+	{"2.9", false, "select 0, 1, count(*) from (select 1 as p, r2.d as q from t2 r2 where exists (select 1 from t3 r3(c) full join t0 r4 on r3.c = r4.a where r2.b is distinct from r3.c and r3.e = r2.b)) r1 group by 1,2"},
+	{"2.9", false, "select count(*) from (select 1 from vb r2 where exists (select 1 from t3 r3(c) full join t0 r4 on r3.c = r4.b where r2.w is distinct from r3.c and r3.e = r2.w)) r1"},
+	{"2.9", false, "select 1 from t4 r1 join t4 r2 on true join t0 r3 on true where not exists (select 1 from (select 1 as p, 1 as k from (select 1 as p from t4 r11(c,x)) r10) r9 where r9.k = any (select length(r12::text) from (select 1 as p, coalesce(r13.c, 5) as k from t1 r13) r12) and r9.k < r2.a)"},
+	{"2.9", false, "select r1.a from t0 r1 where exists (select 1 from vs r3 join t4 r4(p,z,c) on r3.c = r4.z)"},
+	// The whole row of a relation two derived tables down.
+	{"2.9", false, "select r5.k from t1 r1, (select r6.q as k from (select length(r7::text) as q from t1 r7 where r7.a=1) r6) r5"},
+	{"2.9", false, "select r1.a from t1 r1 where exists (select 1 from (select r6.q as k from (select 0 as p, length(r7::text) as q from t1 r7 where r7.b = 1 and false) r6) r5 join t3 r8 on r5.k < r8.a)"},
+	{"2.9", false, "select r1.a, k from t1 r1 left join lateral (select r6.q as k from (select r7::text as q from t4 r7 where r7.a=r1.a) r6) r5 on true"},
 	{"5", false, "SELECT (SELECT sum(a.x) FROM b) FROM a"},
 	{"5", false, "SELECT (SELECT sum(a.x) FROM b WHERE false) FROM a"},
 	{"5", false, "SELECT (SELECT (SELECT count(a.x))) FROM a"},

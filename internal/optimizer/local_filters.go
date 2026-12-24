@@ -68,18 +68,19 @@ func partitionConjunctsForJoinPlanning(
 	conjuncts []Expr,
 	spans []leafSpan,
 ) (joinConjuncts []Expr, locals relationLocalFilters) {
-	return partitionConjunctsForJoinPlanningScoped(conjuncts, spans, false, len(spans))
+	return partitionConjunctsForJoinPlanningScoped(conjuncts, spans, false, 0)
 }
 
 // partitionConjunctsForJoinPlanningScoped is partitionConjunctsForJoinPlanning
-// with the scope's kind: scalarBody (M0146-0012) admits correlated conjuncts
-// as base-rel restrictions in a multi-relation scalar sublink body too, as PG
-// distributes a qual over a PARAM_EXEC Param to the one relation it reads.
+// with the scope's kind: outerRefs admits correlated conjuncts as base-rel
+// restrictions in a scope with several relations too, as PG distributes a qual
+// over a PARAM_EXEC Param to the one relation it reads. The body of an EXISTS
+// does not admit them.
 func partitionConjunctsForJoinPlanningScoped(
 	conjuncts []Expr,
 	spans []leafSpan,
-	scalarBody bool,
-	pulledFrom int,
+	outerRefs bool,
+	belowJoin RelSet,
 ) (joinConjuncts []Expr, locals relationLocalFilters) {
 	locals = relationLocalFilters{byBinding: make(map[int][]Expr)}
 	for _, c := range conjuncts {
@@ -94,16 +95,17 @@ func partitionConjunctsForJoinPlanningScoped(
 		// distribute_qual_to_rels, initsplan.c), which is what lets
 		// match_clause_to_indexcol bind it as the SubPlan's index key;
 		// held above the search, a correlated SubPlan scanned its whole
-		// relation per outer row (the regress `subselect` >1 h hang). A
-		// multi-relation scope keeps the decline: the post-planning
-		// EXISTS→ANY and unnest passes read the correlation off the body's
-		// top qual holder, and a qual sunk to a leaf under the body's join
-		// is invisible to them (TPC-DS Q35 lost its hashed ANY to a
-		// per-row SubPlan) — ledgered.
+		// relation per outer row (the regress `subselect` >1 h hang). The
+		// body of an EXISTS with several relations keeps the decline: the
+		// EXISTS→ANY pass reads the correlation off the body's top qual
+		// holder, and a qual sunk to a leaf under the body's join is invisible
+		// to it (TPC-DS Q10 and Q35 lost their hashed ANY to a per-row
+		// SubPlan).
 		//
-		// From pulledFrom on, the leaves are those of pulled up sublinks. Their
-		// columns end at the semi join, so there is no other place for the clause.
-		if !conjunctLocalEligibility(c, len(spans) == 1 || scalarBody || tableForCol(c, spans) >= pulledFrom) {
+		// belowJoin are the leaves of pulled up sublinks, whose columns end at
+		// the semi join, and the nullable sides of outer joins, whose rows a
+		// clause above the join would drop. There is no other place for them.
+		if !conjunctLocalEligibility(c, len(spans) == 1 || outerRefs || relsOverlap(leafBit(tableForCol(c, spans)), belowJoin)) {
 			if b := correlatedScalarSublinkLeaf(c, spans); b >= 0 {
 				locals.byBinding[b] = append(locals.byBinding[b], c)
 				continue
@@ -125,6 +127,14 @@ func partitionConjunctsForJoinPlanningScoped(
 		locals.byBinding[b] = equivalenceClausesLast(cs, places)
 	}
 	return joinConjuncts, locals
+}
+
+// leafBit is the set of one leaf, empty for an index below 0.
+func leafBit(i int) RelSet {
+	if i < 0 {
+		return 0
+	}
+	return leafRangeRelSet(i, i+1)
 }
 
 // ecPlace is where generate_base_implied_equalities puts one equality:

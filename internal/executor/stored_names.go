@@ -407,6 +407,9 @@ type columnChange struct {
 // columns; one that the query does not know has a name that it cannot use.
 func followColumnInViews(ctx *Context, im *catalog.InMemory, oid uint32, change columnChange) error {
 	for _, v := range im.UserRelations(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		if err := followColumnInPolicies(ctx, im, v, oid, change); err != nil {
+			return err
+		}
 		if v.View == nil {
 			continue
 		}
@@ -418,15 +421,16 @@ func followColumnInViews(ctx *Context, im *catalog.InMemory, oid uint32, change 
 		if query == nil {
 			return &ExecError{Code: "XX000", Message: "cannot read the query of view " + v.Name}
 		}
-		// Like PostgreSQL's, a query tree has the column by its number: a new
-		// name or a column at the end changes nothing in it.
-		_, canonical := canonicalViewEvAction(ctx, v, v.ViewDef)
+		// A query tree has the column by its number: a new name or a column at the
+		// end changes nothing in it, and DROP COLUMN has the numbers changed
+		// (rewriteStoredRules).
+		tree := viewStoredAsTree(ctx, v.OID)
 		if err := ctx.acquireDDLLockTxn(im.RelFileNode(v), lmgr.AccessExclusiveLock); err != nil {
 			return err
 		}
 		catalog.Track(im, v)
 		v.ViewDef, v.View = def, query
-		if canonical && change.kind != 'd' {
+		if tree {
 			continue
 		}
 		if err := rewriteTableCatalogRows(ctx, v); err != nil {
@@ -434,6 +438,49 @@ func followColumnInViews(ctx *Context, im *catalog.InMemory, oid uint32, change 
 		}
 	}
 	return nil
+}
+
+// followColumnInPolicies does the same for the subqueries in tbl's policies.
+func followColumnInPolicies(ctx *Context, im *catalog.InMemory, tbl *catalog.Table, oid uint32, change columnChange) error {
+	var policies []catalog.PolicyInfo
+	for i, p := range tbl.Policies {
+		if !changePolicyAliases(&p, oid, change) {
+			continue
+		}
+		if policies == nil {
+			policies = slices.Clone(tbl.Policies)
+		}
+		policies[i] = p
+	}
+	if policies == nil {
+		return nil
+	}
+	if err := ctx.acquireDDLLockTxn(im.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
+		return err
+	}
+	catalog.Track(im, tbl)
+	tbl.Policies = policies
+	return rewriteTableCatalogRows(ctx, tbl)
+}
+
+func changePolicyAliases(p *catalog.PolicyInfo, oid uint32, change columnChange) (changed bool) {
+	for _, q := range []struct {
+		e   *parser.Expr
+		sql *string
+	}{{&p.Using, &p.UsingSQL}, {&p.WithCheck, &p.WithCheckSQL}} {
+		if *q.e == nil {
+			continue
+		}
+		was := cmp.Or(*q.sql, defaultExprToSQL(*q.e))
+		def := changeColumnAliases(was, oid, change)
+		if def == was {
+			continue
+		}
+		if e, err := parser.ParseExpr(def); err == nil {
+			*q.e, *q.sql, changed = e, def, true
+		}
+	}
+	return changed
 }
 
 func changeColumnAliases(def string, oid uint32, change columnChange) string {

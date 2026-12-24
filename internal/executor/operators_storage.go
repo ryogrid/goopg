@@ -6187,6 +6187,17 @@ func checkUniqueIndexesForUpdate(ctx *Context, tbl *catalog.Table, cols []catalo
 	return nil
 }
 
+// uniqueProbeKey is indexRowProbeKey for every index: the entries of an index
+// over an expression without a known type, such as a call of a user's function,
+// have a key of their own (insertIndexEntry).
+func uniqueProbeKey(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols []catalog.Column, row Row) ([]byte, error) {
+	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	if key == nil && err == nil && ctx.pgIndexKeyDesc(idx) == nil {
+		return encodeExprIndexKey(ctx, idx, tbl, row)
+	}
+	return key, err
+}
+
 // checkUniqueIndex checks row's key in the unique index idx, or queues the
 // check of a deferrable constraint. The passed check is kept for the insert of
 // the entry (unique_insert.go).
@@ -6201,9 +6212,9 @@ func checkUniqueIndex(ctx *Context, tbl *catalog.Table, idx *catalog.Index, cols
 	if err != nil {
 		return nil
 	}
-	key, err := ctx.indexRowProbeKey(idx, cols, row)
+	key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 	if err != nil {
-		return nil
+		return nil // it fails again, and with the row, when the entry is made
 	}
 	if key == nil {
 		// A row with a NULL key column has no probe key: NULLs do not collide.
@@ -6281,7 +6292,7 @@ func checkExclusionConstraint(ctx *Context, tbl *catalog.Table, idx *catalog.Ind
 		if err != nil {
 			return nil
 		}
-		key, err := ctx.indexRowProbeKey(idx, cols, row)
+		key, err := uniqueProbeKey(ctx, tbl, idx, cols, row)
 		if err != nil || key == nil {
 			return nil
 		}

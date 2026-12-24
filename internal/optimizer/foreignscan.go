@@ -281,6 +281,7 @@ func viewAsDerivedItem(it parser.FromExpr, cat catalog.Catalog) (parser.FromExpr
 		len(rv.Columns) > len(view.Columns) || planStateOf(cat).schemaOnlyPlan() && circularView(view, cat) {
 		return it, nil, false
 	}
+	cat = ViewCatalog(cat, view)
 	known := func(b parser.RangeVar) bool {
 		if !pullupPlainRelation(b) || b.Schema == "" && plannedCTEsOf(cat)[strings.ToLower(b.Name)] != nil {
 			return false

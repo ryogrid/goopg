@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/nodes"
@@ -118,13 +119,14 @@ func replaceTriggerRows(ctx *Context, tbl *catalog.Table) error {
 // "" when unknown.
 func encodeTriggerWhen(ctx *Context, tbl *catalog.Table, e parser.Expr, sql string) (string, error) {
 	text := triggerWhenSQL(e, sql)
+	plain := func(sql string) string { return strings.ReplaceAll(sql, "pg_catalog.", "") } // older texts lack it
 	if rel, ok := relationInfoForTable(ctx.Catalog, tbl); ok {
 		names := make([]string, len(tbl.Columns))
 		for i, c := range tbl.Columns {
 			names[i] = c.Name
 		}
 		if tree, ok := nodes.EncodeTriggerQual(e, rel); ok {
-			if back, _, err := nodes.DecodeTriggerQual(tree, names); err == nil && defaultExprToSQL(back) == text {
+			if back, _, err := nodes.DecodeTriggerQual(tree, names); err == nil && plain(defaultExprToSQL(back)) == plain(text) {
 				return tree, nil
 			}
 		}
@@ -292,10 +294,14 @@ func checkColumnUsers(ctx *Context, tbl *catalog.Table, column string) error {
 				Detail: fmt.Sprintf("rule %s on %s depends on column \"%s\"", viewRuleName, relationDependencyDesc(shownTable(ctx, v)), column)}
 		}
 	}
-	for _, p := range tbl.Policies {
-		if policyUsesColumn(ctx, tbl, p, at) {
-			return &ExecError{Code: "0A000", Message: "cannot alter type of a column used in a policy definition",
-				Detail: fmt.Sprintf("policy %s on %s depends on column \"%s\"", p.Name, relationDependencyDesc(shownTable(ctx, tbl)), column)}
+	if im, ok := underlyingInMemory(ctx.Catalog); ok {
+		for _, t := range im.UserRelations(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+			for _, p := range t.Policies {
+				if t.OID == tbl.OID && policyUsesColumn(ctx, tbl, p, at) || policySubqueryUsesColumn(ctx, t, p, tbl, at) {
+					return &ExecError{Code: "0A000", Message: "cannot alter type of a column used in a policy definition",
+						Detail: fmt.Sprintf("policy %s on %s depends on column \"%s\"", p.Name, relationDependencyDesc(shownTable(ctx, t)), column)}
+				}
+			}
 		}
 	}
 	for i := range tbl.Triggers {

@@ -3,16 +3,16 @@
 
     scripts/join-fuzz.py [--setup] GOOPG_PORT PG_PORT
 
---setup creates the tables t0 to t5 in both servers (drops tables of these
-names). Both listen on 127.0.0.1 and accept user postgres; psql comes from PATH
-or $PSQL. Environment:
+--setup creates the tables t0 to t5 and the views v1 to v9 in both servers. It drops
+tables of these names, with their views. Both servers listen on 127.0.0.1 and accept
+user postgres; psql comes from PATH or $PSQL. Environment:
 
     SEED=1    start of the random numbers
     T=50      seconds to run; N=1000 runs a fixed number of queries instead
     K=4       shrink the first K queries of each class
     BIG=1     also use t5 (3000 rows), and keys that mix two query levels
     NO=a,b    leave out: outeragg sublink outeron subq group union full lateral
-              distinct row
+              distinct row view alias
     SET=a;b   settings for goopg, e.g. "set enable_hashjoin=off"
     LOG=file  write every query that differs
 
@@ -93,6 +93,15 @@ class N:
     def __str__(s): return ''.join(map(str,s.parts))
 R=random.Random()
 TABS={'t1':'abc','t2':'abd','t3':'ae','t4':'abf','t0':'ab'}
+VIEWS={'v1':('abc','select * from t1'),
+ 'v2':('pqk',"select a as p, coalesce(b, 7) as q, 1 as k from t2"),
+ 'v3':('ab','select b, a from t1 where c is not null'),
+ 'v4':('xyz','select r1.a, r2.d, r1.b from t1 r1 left join t2 r2 on r1.a = r2.a'),
+ 'v5':('gn','select b, count(*) from t4 group by b'),
+ 'v6':('pq','select p + 1, q from v2 where q <> 1'),
+ 'v7':('wk','select length(x::text), x.a from t4 x'),
+ 'v8':('ab','select a, b from t0 union all select a, e from t3'),
+ 'v9':('abf','select v.a, x.b, 3 from v3 v join t4 x on v.a = x.a')}
 ctr=0; big=0
 BIG = os.environ.get('BIG') == '1'
 OPTS = set(os.environ.get('NO', '').split(','))
@@ -166,7 +175,13 @@ def frm(outer,d,n,lat=None):
             return subq(outer if (lat is not None and R.random()<.4) else [],d+1,a)
         global big
         if BIG and big<1 and R.random()<.4: big+=1; return N(['t5 ',a]),[(a,'abc')]
-        t=pick(list(TABS)); return N([t,' ',a]),[(a,TABS[t])]
+        if on('view') and R.random()<.2:
+            t=pick(list(VIEWS)); cs=VIEWS[t][0]
+        else: t=pick(list(TABS)); cs=TABS[t]
+        if on('alias') and R.random()<.12:  # new names, also those of other columns of the table
+            new=R.sample('abcdxyz',R.randrange(1,len(cs)+1)); rest=cs[len(new):]
+            if not set(new)&set(rest): return N([t,' ',a,'(',','.join(new),')']),[(a,''.join(new)+rest)]
+        return N([t,' ',a]),[(a,cs)]
     k=R.randrange(1,n)
     l,ls=frm(outer,d,k); 
     r,rs=frm(outer,d,n-k)
@@ -279,7 +294,7 @@ insert into t1 values (1,1,1),(2,2,null),(3,null,2),(4,1,3),(5,null,null);
 insert into t2 values (1,1,1),(1,2,2),(2,null,3),(null,1,1),(null,null,2),(3,3,0);
 insert into t3 values (1,1),(2,null),(3,2),(6,3);
 insert into t4 values (1,null,1),(2,2,2),(2,2,2),(null,3,null),(4,1,0);
-analyze t0; analyze t1; analyze t2; analyze t3; analyze t4'''
+analyze t0; analyze t1; analyze t2; analyze t3; analyze t4''' + ''.join(f'; create view {v}({",".join(c)}) as {q}' for v, (c, q) in VIEWS.items())
 
 KINDS = ['other rows', 'XX000', 'lost connections', 'other errors', 'missing errors', 'timeouts']
 

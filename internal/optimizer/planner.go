@@ -762,12 +762,9 @@ type resolveContext struct {
 	// and skips compute_parallel_worker's size cutoffs (M0146-0132).
 	appendrelOtherMember bool
 
-	// scalarSublinkBody marks this resolveContext as a scalar sublink's
-	// body scope (M0146-0012, PlannerSettings.scalarSublinkBody): the seam
-	// admits correlated conjuncts as base-rel restrictions here even when
-	// the scope joins several relations. Set only inside
-	// planSelectWithSettings for a scope that arrived carrying the flag.
-	scalarSublinkBody bool
+	// existsSublinkBody marks this resolveContext as the scope of an EXISTS body
+	// (PlannerSettings.existsSublinkBody).
+	existsSublinkBody bool
 
 	// antiForcedNullCols: the "table\x00column" keys whose IS NULL conjunct
 	// forced a LEFT->ANTI conversion reduceOuterJoins (reduce_outer_joins.go)
@@ -1556,7 +1553,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	prepareGroupingSets(s)
 	// M0146-0024: subquery_planner moves aggregate-free HAVING conjuncts
 	// into WHERE (a copy of s; the parse tree is not mutated).
-	s = moveHavingToWhere(s, cat)
+	s = moveHavingToWhere(s, cat, plannerSet)
 
 	// C-11: this scope's upper-rel registry. One per invocation — a
 	// subquery, a CTE body and a view body each plan through their own
@@ -2011,9 +2008,9 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		!mayNeedAggregateStage(s, cat) && !needsWindowStage(s)
 	plannerSet.appendrelMember = false
 	plannerSet.appendrelLabel = false
-	// M0146-0012: same one-scope bound for the scalar-sublink-body mark.
-	scalarSublinkBody := plannerSet.scalarSublinkBody
-	plannerSet.scalarSublinkBody = false
+	// The same one-scope bound for the mark of an EXISTS body.
+	existsSublinkBody := plannerSet.existsSublinkBody
+	plannerSet.existsSublinkBody = false
 	written := len(s.OrderBy)
 	s = orderByDistinctOn(s)
 
@@ -2082,8 +2079,8 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			ctx.appendrelMember = true
 			ctx.appendrelOtherMember = appendrelOtherMember
 		}
-		if scalarSublinkBody && ctx != nil {
-			ctx.scalarSublinkBody = true
+		if existsSublinkBody && ctx != nil {
+			ctx.existsSublinkBody = true
 		}
 	}
 	// Make the catalog reachable from every resolveExpr call in
@@ -4650,7 +4647,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 		if owner != nil && owner.view != nil {
 			restoreOwner = setViewOwner(cat, owner.view)
 		}
-		itemNode, itemBindings, itemScope, err := planFromItem(item, cat, &nextSourceIdx, lateralCtx, ps, scope)
+		itemNode, itemBindings, itemScope, err := planFromItem(item, owner.catalog(cat), &nextSourceIdx, lateralCtx, ps, scope)
 		restoreOwner()
 		if err != nil {
 			return nil, nil, false, err
@@ -6915,6 +6912,14 @@ func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int
 		// M0146-0093: the member wrappers name their columns through the
 		// appendrel's binding.
 		recordAppendRelBinding(inner, sourceIdx, schema)
+		if out := inner.Output(); !sameNames(out, schema) {
+			base := *tbl
+			base.Columns = slices.Clone(cols)
+			for i := range out {
+				base.Columns[i].Name = out[i].Name
+			}
+			b.base = &base
+		}
 	}
 	// P0-E27: a subquery with ORDER BY / LIMIT / OFFSET exposes no partial
 	// paths; its top node walls off every parallel split above it.
@@ -14062,9 +14067,7 @@ func planMinMaxSubqueryViaSearch(s *parser.SelectStmt, ctx *resolveContext, cat 
 		OrderBy:   []parser.SortBy{{Expr: arg, Desc: isMax}},
 		Limit:     &parser.IntegerConst{Value: 1},
 	}
-	ps := ctx.settings
-	ps.scalarSublinkBody = true
-	n, err := planSelectWithParent(sub, cat, ctx, ps, rtableScopeFrom(ctx))
+	n, err := planSelectWithParent(sub, cat, ctx, ctx.settings, rtableScopeFrom(ctx))
 	if err != nil || n == nil || len(n.Output()) != 1 {
 		return nil, false, false
 	}
@@ -15808,8 +15811,8 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 				// so expression ColumnRefs resolve against the insert row.
 				// ON CONFLICT expression resolution only; see the note in planSelect.
 				// EX3-03 cut 1: under ps — arbiter exprs can hide subqueries.
-				exprCtx := singleBindingContext(scopeTbl, scopeAlias, ps)
-				d.bind(&exprCtx.bindings[0])
+				// The index's expressions name the columns of the table, not of a view.
+				exprCtx := singleBindingContext(tbl, "", ps)
 				exprCtx.cat = cat
 				// A-01(ii) cut 2: keep the statement scope (arbiter index
 				// expressions cannot hang sublinks in practice, but the
@@ -15826,19 +15829,14 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 					// the index's own key expression, as
 					// ExecCheckIndexConstraints does through FormIndexDatum.
 					// M0148-0001c3a8.
-					var src parser.Expr
-					if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
-						src = *idx.ColExprs[i]
-					} else if i < len(oc.Target.Exprs) && oc.Target.Exprs[i] != nil {
-						src = oc.Target.Exprs[i]
+					if i >= len(idx.ColExprs) || idx.ColExprs[i] == nil {
+						return nil, &PlanError{Code: "XX000", Message: fmt.Sprintf("index %q is missing expression metadata for ON CONFLICT", idx.Name)}
 					}
-					if src != nil {
-						resolved, rerr := resolveExpr(src, exprCtx)
-						if rerr != nil {
-							return nil, rerr
-						}
-						out.ArbiterExprs[i] = resolved
+					resolved, rerr := resolveExpr(*idx.ColExprs[i], exprCtx)
+					if rerr != nil {
+						return nil, rerr
 					}
+					out.ArbiterExprs[i] = resolved
 				}
 			}
 		}
@@ -16017,12 +16015,19 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 	// within one inference clause (e.g. `ON CONFLICT (a, a)`), not about
 	// accepting an index that doesn't exactly match the named columns.
 	plainWanted := make(map[string]struct{}, len(target.Columns))
-	var exprWanted []parser.Expr
+	var exprWanted []Expr
 	for i, c := range target.Columns {
 		if c == "" {
-			var e parser.Expr
-			if i < len(target.Exprs) {
-				e = target.Exprs[i]
+			if i >= len(target.Exprs) || target.Exprs[i] == nil {
+				return nil, nil, &PlanError{Pos: target.Pos(), Code: "XX000", Message: "ON CONFLICT target without an expression"}
+			}
+			scope := tbl
+			if resolveTbl != nil {
+				scope = resolveTbl
+			}
+			e, err := arbiterExpr(target.Exprs[i], scope, cat)
+			if err != nil {
+				return nil, nil, err
 			}
 			exprWanted = append(exprWanted, e)
 		} else if resolveTbl != nil {
@@ -16063,15 +16068,18 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		// plancat.c:928-933) — so no len()-count check here, only
 		// membership in both directions.
 		indexedAttrs := make(map[string]struct{}, len(idx.Columns))
-		var idxExprs []parser.Expr
+		var idxExprs []Expr
 		for i, ic := range idx.Columns {
 			if ic == "" {
 				// idx.ColExprs is parallel to idx.Columns (same index i,
 				// not a compacted expr-only list) — see catalog.go's
 				// Index.ColExprs doc comment.
-				var e parser.Expr
-				if i < len(idx.ColExprs) && idx.ColExprs[i] != nil {
-					e = *idx.ColExprs[i]
+				var e Expr
+				if len(exprWanted) > 0 && i < len(idx.ColExprs) && idx.ColExprs[i] != nil && *idx.ColExprs[i] != nil {
+					var err error
+					if e, err = arbiterExpr(*idx.ColExprs[i], tbl, cat); err != nil {
+						return nil, nil, err
+					}
 				}
 				idxExprs = append(idxExprs, e)
 			} else {
@@ -16095,7 +16103,7 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		for _, ie := range idxExprs {
 			found := false
 			for _, we := range exprWanted {
-				if parserExprStructEqual(ie, we) {
+				if exprEqual(ie, we) {
 					found = true
 					break
 				}
@@ -16113,7 +16121,7 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 		for _, we := range exprWanted {
 			found := false
 			for _, ie := range idxExprs {
-				if parserExprStructEqual(ie, we) {
+				if exprEqual(ie, we) {
 					found = true
 					break
 				}
@@ -16153,86 +16161,20 @@ func resolveArbiterIndex(target *parser.OnConflictTarget, tbl *catalog.Table, re
 	return nil, nil, &PlanError{Pos: 0, Code: "42P10", Message: "there is no unique or exclusion constraint matching the ON CONFLICT specification"}
 }
 
-// parserExprStructEqual is a position-insensitive structural equality
-// comparator for parser.Expr, scoped to the node kinds that
-// insert_conflict.sql's expression-index fixtures actually exercise:
-// *parser.FuncCall, *parser.ColumnRef, *parser.IntegerConst (the
-// `coalesce(a, 0)` literal argument), and *parser.CollateExpr (unwrapped,
-// see below — not a real comparison target).
-// M0134-0034: resolveArbiterIndex's column-list branch needs to compare
-// unresolved parser.Expr ASTs (index definitions and ON CONFLICT targets
-// are both parsed but never planned), which is a different type from the
-// already-resolved optimizer.Expr that exprEqual/exprIdentityKey
-// (planner.go above) compare — those cannot be reused here.
-//
-// FAIL-SAFE DIRECTION: an undecidable or unsupported node kind on either
-// side compares NOT equal, never silently matches — same convention as
-// exprEqual's comment (planner.go, "FAIL-CLOSED DIRECTION"). A false
-// negative here is at worst a spurious 42P10 (diagnosable); a false
-// positive would silently pick the wrong arbiter index.
-func parserExprStructEqual(a, b parser.Expr) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	// Unwrap a trailing COLLATE clause on either side before comparing.
-	// PG's index-expression equal() match (plancat.c:892-925) never sees
-	// collation as part of the expression tree at all — indcollation is
-	// separate per-column index metadata, checked independently by
-	// infer_collation_opclass_match (only when the ON CONFLICT element
-	// itself carries an explicit COLLATE/opclass, elem->infercollid /
-	// elem->inferopclass). goopg's general expression parser instead
-	// folds a trailing COLLATE into the expr tree as *parser.CollateExpr
-	// (both for the index column definition, e.g. `lower(fruit) collate
-	// "C"`, and — via the same general parseExpr path — the ON CONFLICT
-	// target), so unwrap it here rather than reject the match outright.
-	if ce, ok := a.(*parser.CollateExpr); ok {
-		return parserExprStructEqual(ce.Operand, b)
-	}
-	if ce, ok := b.(*parser.CollateExpr); ok {
-		return parserExprStructEqual(a, ce.Operand)
-	}
-	switch av := a.(type) {
-	case *parser.FuncCall:
-		bv, ok := b.(*parser.FuncCall)
+// arbiterExpr resolves an expression of an index or of a conflict target.
+// infer_arbiter_indexes compares transformed expressions. The collation of an
+// index column is no part of its expression.
+func arbiterExpr(e parser.Expr, tbl *catalog.Table, cat catalog.Catalog) (Expr, error) {
+	for {
+		ce, ok := e.(*parser.CollateExpr)
 		if !ok {
-			return false
+			break
 		}
-		if av.Name.Schema != bv.Name.Schema || !strings.EqualFold(av.Name.Name, bv.Name.Name) {
-			return false
-		}
-		if av.Star != bv.Star || av.Distinct != bv.Distinct || (av.Operator == nil) != (bv.Operator == nil) || av.Operator != nil && *av.Operator != *bv.Operator {
-			return false
-		}
-		if len(av.Args) != len(bv.Args) || !slices.Equal(av.ArgNames, bv.ArgNames) {
-			return false
-		}
-		for i := range av.Args {
-			if !parserExprStructEqual(av.Args[i], bv.Args[i]) {
-				return false
-			}
-		}
-		return true
-	case *parser.ColumnRef:
-		bv, ok := b.(*parser.ColumnRef)
-		if !ok {
-			return false
-		}
-		return strings.EqualFold(av.Column, bv.Column)
-	case *parser.IntegerConst:
-		// insert_conflict.sql exercises a literal-arg expression index
-		// (`create unique index insertconflicti1 on
-		// insertconflict(coalesce(a, 0))`, matched by `on conflict
-		// (coalesce(a, 0))`), so a bare integer literal argument must
-		// compare structurally too.
-		bv, ok := b.(*parser.IntegerConst)
-		if !ok {
-			return false
-		}
-		return av.Value == bv.Value
-	default:
-		// Unsupported node kind — fail safe, never claim equality.
-		return false
+		e = ce.Operand
 	}
+	rc := singleBindingContext(tbl, "", DefaultPlannerSettings())
+	rc.cat = cat
+	return resolveExpr(e, rc)
 }
 
 func insertValuesSchema(tbl *catalog.Table, colIndex []int) Schema {
@@ -19218,11 +19160,7 @@ func planSubqueryExpr(x *parser.SubqueryExpr, parent *resolveContext) (Expr, err
 	// channel — so the inner join search prices under the session's
 	// GUCs. Unstamped hosts carry the zero value, which
 	// planSelectWithParent folds back to the defaults.
-	// M0146-0012: the body is a scalar sublink's, so its correlated
-	// conjuncts may sink to the relation they restrict.
-	ps := parent.settings
-	ps.scalarSublinkBody = true
-	inner, err := planSelectWithParent(x.Inner, parent.cat, parent, ps, rtableScopeFrom(parent))
+	inner, err := planSelectWithParent(x.Inner, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}
@@ -19540,7 +19478,9 @@ func planExistsExpr(x *parser.ExistsExpr, parent *resolveContext) (Expr, error) 
 	if err != nil {
 		return nil, err
 	}
-	inner, err := planSelectWithParent(sub, parent.cat, parent, parent.settings, rtableScopeFrom(parent))
+	ps := parent.settings
+	ps.existsSublinkBody = true
+	inner, err := planSelectWithParent(sub, parent.cat, parent, ps, rtableScopeFrom(parent))
 	if err != nil {
 		return nil, err
 	}

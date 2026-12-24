@@ -559,6 +559,12 @@ old one if it does not resolve to the same columns.
 columns have at CREATE (`"\x01<oid>*"` if the query had none), and RENAME, ADD and DROP COLUMN change that
 list in all views (`followColumnInViews`), so the names in the query stay valid. A column added later has a
 name there that no query can use.
+The same happens to relations in the subqueries of policies (`followColumnInPolicies`). A view that is
+stored as a query tree has column numbers and needs nothing.
+
+**Comparison.** Two expressions can be the same with and without the mark. ON CONFLICT resolves its target and
+compares it with the expressions of the index, as `infer_arbiter_indexes` does; a call is identified by the
+OID of its function. Partition keys and trigger conditions are compared without `pg_catalog.`.
 
 **Dependencies.** `storedUses` and `viewReads` find the users of an object by the marks. DROP uses them, and
 so does ALTER COLUMN TYPE, which refuses a column that a view or policy names.
