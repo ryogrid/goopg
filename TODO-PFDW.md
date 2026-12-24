@@ -340,6 +340,7 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
+- [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [x] P15-32 `CREATE TABLE AS`, `SELECT INTO` and `CREATE MATERIALIZED VIEW` stored `text[]`, `int2[]` and `oid[]` results as empty arrays; `ARRAY[1, 2.5]` was `integer[]` instead of `numeric[]`
 - [x] P16-70 `SELECT ... FOR UPDATE` over a parallel hash join or below a Gather returned rows without a lock on them; a query with row marks is serial now, as in PostgreSQL
 - [x] P16-71 `SELECT ... FOR UPDATE` gave wrong rows when a join condition in FROM had a correlated subquery
