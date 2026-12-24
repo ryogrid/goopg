@@ -5960,19 +5960,19 @@
 +              Output: o_1.oid, i_1.oid, i_1.line
                Relations: (public.orders_1 o_1) INNER JOIN (public.items_1 i_1)
 -              Remote SQL: SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r4.oid = $1::integer))))
-+              Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.oid = $1::integer))))
++              Remote SQL: SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r2.oid = $1::integer)) AND ((r1.oid = $1::integer))))
          ->  Async Foreign Scan
 -              Output: o_2.oid, i_2.line
 +              Output: o_2.oid, i_2.oid, i_2.line
                Relations: (public.orders_2 o_2) INNER JOIN (public.items_2 i_2)
 -              Remote SQL: SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r8.oid = $1::integer)) AND ((r5.oid = $1::integer))))
-+              Remote SQL: SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)) AND ((r4.oid = $1::integer))))
++              Remote SQL: SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r6.oid = $1::integer)) AND ((r4.oid = $1::integer))))
          ->  Async Foreign Scan
 -              Output: o_3.oid, i_3.line
 +              Output: o_3.oid, i_3.oid, i_3.line
                Relations: (public.orders_3 o_3) INNER JOIN (public.items_3 i_3)
 -              Remote SQL: SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r9.oid = $1::integer)) AND ((r6.oid = $1::integer))))
-+              Remote SQL: SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)) AND ((r5.oid = $1::integer))))
++              Remote SQL: SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r5.oid = $1::integer))))
 #### 403 partitionwise
 # EXECUTE two(42);
  42|1
@@ -5984,21 +5984,21 @@
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < bind: "42"
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT r4.oid, r7.line FROM (public.orders r4 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r4.oid = $1::integer))))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.oid = $1::integer))))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT r1.oid, r2.line FROM (public.orders r1 INNER JOIN public.items r2 ON (((r2.oid = $1::integer)) AND ((r1.oid = $1::integer))))
  s2 < CLOSE c2
  s2 < COMMIT TRANSACTION
  s2 < FETCH 100 FROM c2
  s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s2 < bind: "42"
 -s2 < prepare: DECLARE c2 CURSOR FOR SELECT r5.oid, r8.line FROM (public.orders r5 INNER JOIN public.items r8 ON (((r8.oid = $1::integer)) AND ((r5.oid = $1::integer))))
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r4.oid = r6.oid)) AND ((r4.oid = $1::integer))))
++s2 < prepare: DECLARE c2 CURSOR FOR SELECT r4.oid, r6.line FROM (public.orders r4 INNER JOIN public.items r6 ON (((r6.oid = $1::integer)) AND ((r4.oid = $1::integer))))
  s3 < CLOSE c3
  s3 < COMMIT TRANSACTION
  s3 < FETCH 100 FROM c3
  s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s3 < bind: "42"
 -s3 < prepare: DECLARE c3 CURSOR FOR SELECT r6.oid, r9.line FROM (public.orders r6 INNER JOIN public.items r9 ON (((r9.oid = $1::integer)) AND ((r6.oid = $1::integer))))
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r5.oid = r7.oid)) AND ((r5.oid = $1::integer))))
++s3 < prepare: DECLARE c3 CURSOR FOR SELECT r5.oid, r7.line FROM (public.orders r5 INNER JOIN public.items r7 ON (((r7.oid = $1::integer)) AND ((r5.oid = $1::integer))))
 #### 408 prune
 # EXPLAIN (VERBOSE, COSTS OFF) EXECUTE upd(42, 7);
  Update on public.orders
@@ -6043,31 +6043,20 @@
 # SELECT cust FROM orders WHERE oid = (SELECT max(id) FROM ref1);
  20
  s1 < CLOSE c1
--s1 < CLOSE c2
-+s1 < CLOSE c4
+ s1 < CLOSE c2
  s1 < COMMIT TRANSACTION
  s1 < FETCH 100 FROM c1
--s1 < FETCH 100 FROM c2
-+s1 < FETCH 100 FROM c4
+ s1 < FETCH 100 FROM c2
  s1 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
  s1 < bind: 
  s1 < bind: "20"
 -s1 < prepare: DECLARE c1 CURSOR FOR SELECT id FROM public.ref WHERE ((id IS NOT NULL)) ORDER BY id DESC NULLS FIRST
--s1 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+s1 < prepare: DECLARE c1 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+s1 < prepare: DECLARE c4 CURSOR FOR SELECT max(id) FROM public.ref
-+s2 < CLOSE c2
- s2 < COMMIT TRANSACTION
-+s2 < FETCH 100 FROM c2
- s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s2 < bind: "20"
-+s2 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
-+s3 < CLOSE c3
- s3 < COMMIT TRANSACTION
-+s3 < FETCH 100 FROM c3
- s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
-+s3 < bind: "20"
-+s3 < prepare: DECLARE c3 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
++s1 < prepare: DECLARE c1 CURSOR FOR SELECT max(id) FROM public.ref
+ s1 < prepare: DECLARE c2 CURSOR FOR SELECT cust FROM public.orders WHERE ((oid = $1::integer))
+-s2 < COMMIT TRANSACTION
+-s2 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+-s3 < COMMIT TRANSACTION
+-s3 < START TRANSACTION ISOLATION LEVEL REPEATABLE READ
 #### 415 output
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT g, o.cust FROM generate_series(1, 3) g LEFT JOIN orders o ON o.oid = g ORDER BY 1;
  Sort

@@ -751,6 +751,10 @@ type RangeVar struct {
 	// item carries no TABLESAMPLE clause.
 	TableSample *RangeTableSample
 
+	// ViewBody is the query of the view that Name is, with conditions of this
+	// query in it. The planner sets it.
+	ViewBody *SelectStmt `dump:"omitempty"`
+
 	groupedJoin bool `dump:"omitempty"`
 }
 

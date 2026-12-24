@@ -915,6 +915,7 @@ type rangeBinding struct {
 	// column is the canonical reference. Prevents "column is ambiguous" errors
 	// when both join sides have the same column name. M0097-0003.
 	usingHidden []string
+	checked     []subqueryCheck
 	merged      []mergedColumn  // of FULL JOIN USING
 	joined      *joinedBindings // of the first binding of a FROM item
 	usingAs     []usingAlias    // the aliases that joins from here on give to USING
@@ -2069,10 +2070,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if change == nil {
 			s = removeUselessSelfJoins(s, cat)
 		}
-		s = pushWhereQualsIntoGroupedItems(s, cat)
 		// M0146-0094: set_append_rel_size's push of the appendrel's
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
+		s = pushWhereQualsIntoSubqueries(s, cat, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
 			return nil, err
@@ -5482,6 +5483,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		vrv := rv
 		vrv.Schema, vrv.Name = "", ""
 		vrv.Subquery = tbl.View
+		if rv.ViewBody != nil {
+			vrv.Subquery, vrv.ViewBody = rv.ViewBody, nil
+		}
 		vrv.TableFunc = nil
 		vrv.TableSample = nil
 		vrv.Only = false
@@ -6756,6 +6760,14 @@ func parserLimitNeeded(lim, off parser.Expr) bool {
 }
 
 func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
+	node, b, err := planSubqueryItem(rv, cat, sourceIdx, lateralCtx, ps, scope)
+	if err == nil {
+		b.checked = checksOf(rv, b, node, cat, ps)
+	}
+	return node, b, err
+}
+
+func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// M0146-0015i: PG limits sibling FROM-item visibility to explicitly
 	// LATERAL items (and implicitly-lateral table functions); a non-LATERAL
 	// derived table or VALUES reached past earlier comma items gets a
