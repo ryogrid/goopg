@@ -56,7 +56,7 @@ var modules = []*Module{
 	{Name: "pgoutput", Version: misc.PGVersion},
 	{Name: "libpqwalreceiver", Version: misc.PGVersion},
 	{Name: "amcheck", Version: misc.PGVersion},
-	{Name: "hstore", Version: misc.PGVersion},
+	{Name: "hstore", Version: misc.PGVersion, Symbols: []string{"hstore_in", "hstore_out", "hstore_recv", "hstore_send"}},
 	{
 		Name: "pg_prewarm", Version: misc.PGVersion,
 		// Without autoprewarm's worker its functions have no implementation.
