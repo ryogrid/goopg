@@ -222,7 +222,7 @@ func generic(ctx *Context) bool {
 
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
-	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.DefaultPlannerSettings().WithContext(ctx.Ctx))
+	node, err := optimizer.PlanWithSettings(stmt, cat, optimizer.NestedPlannerSettings(cat).WithContext(ctx.Ctx))
 	if err != nil {
 		if canceled := checkInterrupts(ctx); canceled != nil {
 			return nil, canceled
