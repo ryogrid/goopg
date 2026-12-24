@@ -64,6 +64,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 
 	// Validate the input against the type.
 	var message, sqlCode string
+	detail := NullDatum
 
 	switch t {
 	case "aclitem":
@@ -275,6 +276,16 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 			im = c
 		}
 		message, sqlCode = validateTypedLen(v, t, im, o.ctx.CurrentDatabaseOid)
+		if fields, ok := compositeCastTarget(o.ctx, t); ok {
+			_, err := recordIn(o.ctx, t, valDatum.StringValue(), fields, 0)
+			if ee, ok := err.(*ExecError); ok {
+				if message, sqlCode = ee.Message, ee.Code; ee.Detail != "" {
+					detail = NewStringDatum(ee.Detail)
+				}
+			} else if err != nil {
+				return nil, err
+			}
+		}
 		// Check if it's a registered enum type. M0097-0071.
 		if message == "" {
 			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
@@ -312,7 +323,7 @@ func (o *pgInputErrorInfoOp) Next() (TupleSlot, error) {
 	// Return 1 row with the error info.
 	row := Row{
 		NewStringDatum(message),
-		NullDatum, // detail
+		detail,
 		NullDatum, // hint
 		NewStringDatum(sqlCode),
 	}

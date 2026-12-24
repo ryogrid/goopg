@@ -1,0 +1,623 @@
+-- Assignment to a column: INSERT, UPDATE, ON CONFLICT and MERGE coerce the value to
+-- the type of the column while the statement is analysed.
+create domain pos as int check (value > 0);
+CREATE DOMAIN
+create domain nn as text not null;
+CREATE DOMAIN
+create domain vc3 as varchar(3) check (value <> 'bad');
+CREATE DOMAIN
+create table t(a int, b text, c varchar(3), ch char(4), n numeric(5,2), d date, ts timestamp(0), i8 int8, bo bool, iv interval day, ia int[], f float8);
+CREATE TABLE
+create table dt(id int, p pos, n nn default 'x', v vc3, pa pos[]);
+CREATE TABLE
+insert into t(a) values (99999999999);
+ERROR:  integer out of range
+insert into t(a) select 1 where false;
+INSERT 0 0
+insert into t(a,a) values (1,2);
+ERROR:  column "a" specified more than once
+LINE 1: insert into t(a,a) values (1,2);
+                        ^
+insert into t(nosuch) values (1);
+ERROR:  column "nosuch" of relation "t" does not exist
+LINE 1: insert into t(nosuch) values (1);
+                      ^
+insert into t(a) values ('x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: insert into t(a) values ('x');
+                                 ^
+insert into t(a) values (b);
+ERROR:  column "b" does not exist
+LINE 1: insert into t(a) values (b);
+                                 ^
+DETAIL:  There is a column named "b" in table "t", but it cannot be referenced from this part of the query.
+insert into t(a) values (true);
+ERROR:  column "a" is of type integer but expression is of type boolean
+LINE 1: insert into t(a) values (true);
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(a) values (now());
+ERROR:  column "a" is of type integer but expression is of type timestamp with time zone
+LINE 1: insert into t(a) values (now());
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(a) values (1.7), ('3'), (-2.5);
+INSERT 0 3
+insert into t(b) values (1), (1.5), (true), (date '2020-01-01'), (null);
+INSERT 0 5
+insert into t(c) values ('abcdef');
+ERROR:  value too long for type character varying(3)
+insert into t(c) values ('ab     ');
+INSERT 0 1
+insert into t(c) values ('abcdef'::text);
+ERROR:  value too long for type character varying(3)
+insert into t(ch) values ('abcdef');
+ERROR:  value too long for type character(4)
+insert into t(ch) values ('ab');
+INSERT 0 1
+insert into t(n) values (12345.678);
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 5, scale 2 must round to an absolute value less than 10^3.
+insert into t(n) values ('1.239'), (1.239), (1.239::float8), (7);
+INSERT 0 4
+insert into t(d) values ('2020-13-01');
+ERROR:  date/time field value out of range: "2020-13-01"
+LINE 1: insert into t(d) values ('2020-13-01');
+                                 ^
+HINT:  Perhaps you need a different "DateStyle" setting.
+insert into t(d) values (timestamp '2020-01-02 03:04:05'), ('2020-01-03');
+INSERT 0 2
+insert into t(d) values (5);
+ERROR:  column "d" is of type date but expression is of type integer
+LINE 1: insert into t(d) values (5);
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(ts) values ('2020-01-01 00:00:00.6'), (now()::timestamptz);
+INSERT 0 2
+insert into t(iv) values ('1'), ('1 day 5 hours'), (interval '2 days 3 hours');
+INSERT 0 3
+insert into t(ia) values ('{1,2}'), (array[1.5,2]), (array['3','4']);
+ERROR:  column "ia" is of type integer[] but expression is of type text[]
+LINE 1: ...ert into t(ia) values ('{1,2}'), (array[1.5,2]), (array['3',...
+                                                             ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(ia) values (array['3','4']::text[]);
+ERROR:  column "ia" is of type integer[] but expression is of type text[]
+LINE 1: insert into t(ia) values (array['3','4']::text[]);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(ia) values (3);
+ERROR:  column "ia" is of type integer[] but expression is of type integer
+LINE 1: insert into t(ia) values (3);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(i8) values (1), ('9999999999999999999');
+ERROR:  value "9999999999999999999" is out of range for type bigint
+LINE 1: insert into t(i8) values (1), ('9999999999999999999');
+                                       ^
+insert into t(bo) values (1);
+ERROR:  column "bo" is of type boolean but expression is of type integer
+LINE 1: insert into t(bo) values (1);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(bo) values ('yes'), (1=1);
+INSERT 0 2
+insert into t(f) values (1), ('1.5'), (2.5);
+INSERT 0 3
+select a,b,c,ch,n,d,ts is not null,i8,bo,iv,ia,f from t;
+ a  |     b      |  c  |  ch  |  n   |     d      | ?column? | i8 | bo |   iv   | ia |  f  
+----+------------+-----+------+------+------------+----------+----+----+--------+----+-----
+  2 |            |     |      |      |            | f        |    |    |        |    |    
+  3 |            |     |      |      |            | f        |    |    |        |    |    
+ -3 |            |     |      |      |            | f        |    |    |        |    |    
+    | 1          |     |      |      |            | f        |    |    |        |    |    
+    | 1.5        |     |      |      |            | f        |    |    |        |    |    
+    | true       |     |      |      |            | f        |    |    |        |    |    
+    | 2020-01-01 |     |      |      |            | f        |    |    |        |    |    
+    |            |     |      |      |            | f        |    |    |        |    |    
+    |            | ab  |      |      |            | f        |    |    |        |    |    
+    |            |     | ab   |      |            | f        |    |    |        |    |    
+    |            |     |      | 1.24 |            | f        |    |    |        |    |    
+    |            |     |      | 1.24 |            | f        |    |    |        |    |    
+    |            |     |      | 1.24 |            | f        |    |    |        |    |    
+    |            |     |      | 7.00 |            | f        |    |    |        |    |    
+    |            |     |      |      | 2020-01-02 | f        |    |    |        |    |    
+    |            |     |      |      | 2020-01-03 | f        |    |    |        |    |    
+    |            |     |      |      |            | t        |    |    |        |    |    
+    |            |     |      |      |            | t        |    |    |        |    |    
+    |            |     |      |      |            | f        |    |    | 1 day  |    |    
+    |            |     |      |      |            | f        |    |    | 1 day  |    |    
+    |            |     |      |      |            | f        |    |    | 2 days |    |    
+    |            |     |      |      |            | f        |    | t  |        |    |    
+    |            |     |      |      |            | f        |    | t  |        |    |    
+    |            |     |      |      |            | f        |    |    |        |    |   1
+    |            |     |      |      |            | f        |    |    |        |    | 1.5
+    |            |     |      |      |            | f        |    |    |        |    | 2.5
+(26 rows)
+
+update t set a = 'x' where false;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: update t set a = 'x' where false;
+                         ^
+update t set a = b;
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: update t set a = b;
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+update t set c = 'abcdef' where false;
+ERROR:  value too long for type character varying(3)
+update t set a = 99999999999 where false;
+ERROR:  integer out of range
+update t set (a, b) = (select b, a from t limit 1);
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: update t set (a, b) = (select b, a from t limit 1);
+                                      ^
+HINT:  You will need to rewrite or cast the expression.
+update t set (a, b) = (select 5, a from t limit 1) where a = 3;
+UPDATE 1
+update t set ia[1] = 'x';
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: update t set ia[1] = 'x';
+                             ^
+update t set ia[1] = b;
+ERROR:  subscripted assignment to "ia" requires type integer but expression is of type text
+LINE 1: update t set ia[1] = b;
+                     ^
+HINT:  You will need to rewrite or cast the expression.
+update t set ia[1] = 7 where ia is not null returning ia;
+ ia 
+----
+(0 rows)
+
+UPDATE 0
+insert into t(a) select b from t;
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: insert into t(a) select b from t;
+                                ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(a) select 'x';
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: insert into t(a) select 'x';
+                                ^
+insert into t(a) select '77' returning a;
+ a  
+----
+ 77
+(1 row)
+
+INSERT 0 1
+insert into t(a) select distinct '78' returning a;
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: insert into t(a) select distinct '78' returning a;
+                                         ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(a) select '79' order by 1 limit 1 returning a;
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: insert into t(a) select '79' order by 1 limit 1 returning a;
+                                ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(a,b) select '80', 5 union all select '81', 6 returning a,b;
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: insert into t(a,b) select '80', 5 union all select '81', 6 r...
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(n) select 1.239 returning n;
+  n   
+------
+ 1.24
+(1 row)
+
+INSERT 0 1
+insert into t(n) select x from (values (1.555),(2)) v(x) order by 1 limit 1 returning n;
+  n   
+------
+ 1.56
+(1 row)
+
+INSERT 0 1
+insert into dt(id,p) values (1,-1);
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into dt(id,p) values (1,5) returning *;
+ id | p | n | v | pa 
+----+---+---+---+----
+  1 | 5 | x |   | 
+(1 row)
+
+INSERT 0 1
+insert into dt(id,n) values (1,null);
+ERROR:  domain nn does not allow null values
+insert into dt(id,n) values (1,default) returning *;
+ id | p | n | v | pa 
+----+---+---+---+----
+  1 |   | x |   | 
+(1 row)
+
+INSERT 0 1
+insert into dt(id,v) values (1,'bad');
+ERROR:  value for domain vc3 violates check constraint "vc3_check"
+insert into dt(id,v) values (1,'abcd');
+ERROR:  value too long for type character varying(3)
+insert into dt(id,pa) values (1,'{1,-2}');
+ERROR:  value for domain pos violates check constraint "pos_check"
+LINE 1: insert into dt(id,pa) values (1,'{1,-2}');
+                                        ^
+insert into dt(id,pa) values (1,array[1,-2]);
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into dt(id,pa) values (1,array[1,2]) returning *;
+ id | p | n | v |  pa   
+----+---+---+---+-------
+  1 |   | x |   | {1,2}
+(1 row)
+
+INSERT 0 1
+insert into dt(id,p) select -1;
+ERROR:  INSERT has more target columns than expressions
+LINE 1: insert into dt(id,p) select -1;
+                          ^
+insert into dt(id,p) select -1, -2;
+ERROR:  value for domain pos violates check constraint "pos_check"
+update dt set p = -1 where false;
+UPDATE 0
+update dt set p = -1;
+ERROR:  value for domain pos violates check constraint "pos_check"
+update dt set p = 'x' where false;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: update dt set p = 'x' where false;
+                          ^
+update dt set n = null;
+ERROR:  domain nn does not allow null values
+update dt set id = 2;
+UPDATE 3
+insert into dt(id,p) values (1,'0');
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into dt(id,p) values (1,'x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: insert into dt(id,p) values (1,'x');
+                                       ^
+prepare p1 as insert into dt(id,p) values ($1,$2);
+PREPARE
+execute p1(1,-1);
+ERROR:  value for domain pos violates check constraint "pos_check"
+execute p1(1,1);
+INSERT 0 1
+prepare p2 as insert into t(a,c) values ($1,$2) returning a, c;
+PREPARE
+execute p2(1,'abcd');
+ERROR:  value too long for type character varying(3)
+execute p2('5','abc');
+ a |  c  
+---+-----
+ 5 | abc
+(1 row)
+
+INSERT 0 1
+insert into t(a) values ((select 'x'));
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: insert into t(a) values ((select 'x'));
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(a) values ((select '1'));
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: insert into t(a) values ((select '1'));
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t(b) values ((select 1));
+INSERT 0 1
+create table nd(x int, y nn);
+CREATE TABLE
+insert into nd(x) values (1);
+ERROR:  domain nn does not allow null values
+insert into nd values (1);
+ERROR:  domain nn does not allow null values
+insert into nd select 1;
+ERROR:  domain nn does not allow null values
+merge into dt using (values (2,-3)) s(i,q) on id = i when matched then update set p = q;
+ERROR:  value for domain pos violates check constraint "pos_check"
+merge into dt using (values (9,-3)) s(i,q) on id = i when not matched then insert (id,p) values (i,q);
+ERROR:  value for domain pos violates check constraint "pos_check"
+merge into dt using (values (2,'z')) s(i,q) on id = i when matched then update set p = q;
+ERROR:  column "p" is of type pos but expression is of type text
+LINE 1: ...2,'z')) s(i,q) on id = i when matched then update set p = q;
+                                                                     ^
+HINT:  You will need to rewrite or cast the expression.
+create unique index on dt(id) where id > 100;
+CREATE INDEX
+create table u(id int primary key, p pos);
+CREATE TABLE
+insert into u values (1,1) on conflict (id) do update set p = -1;
+INSERT 0 1
+insert into u values (1,1) on conflict (id) do update set p = -1;
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into u values (1,1) on conflict (id) do update set p = excluded.p + 1 returning *;
+ id | p 
+----+---
+  1 | 2
+(1 row)
+
+INSERT 0 1
+insert into u values (1,1) on conflict (id) do update set p = 'x';
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: ... into u values (1,1) on conflict (id) do update set p = 'x';
+                                                                   ^
+create function tr() returns trigger language plpgsql as $$ begin new.p := -5; return new; end $$;
+CREATE FUNCTION
+create trigger tr before insert or update on u for each row execute function tr();
+CREATE TRIGGER
+create view vw as select id as vid, p as vp from u;
+CREATE VIEW
+insert into vw(vid) values ('x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: insert into vw(vid) values ('x');
+                                    ^
+insert into vw(vp) values (now());
+ERROR:  column "vp" is of type pos but expression is of type timestamp with time zone
+LINE 1: insert into vw(vp) values (now());
+                                   ^
+HINT:  You will need to rewrite or cast the expression.
+update vw set vp = 'q';
+ERROR:  invalid input syntax for type integer: "q"
+LINE 1: update vw set vp = 'q';
+                           ^
+create table g(a int, s pos generated always as (a - 5) stored);
+CREATE TABLE
+insert into g values (1);
+ERROR:  value for domain pos violates check constraint "pos_check"
+insert into g values (7) returning *;
+ a | s 
+---+---
+ 7 | 2
+(1 row)
+
+INSERT 0 1
+update g set a = 3;
+ERROR:  value for domain pos violates check constraint "pos_check"
+select * from t, t;
+ERROR:  table name "t" specified more than once
+select * from t x, t x;
+ERROR:  table name "x" specified more than once
+select t.a from t x;
+ERROR:  invalid reference to FROM-clause entry for table "t"
+LINE 1: select t.a from t x;
+               ^
+HINT:  Perhaps you meant to reference the table alias "x".
+select x.a from t join (select u.id from u where x.a = 1) z on true;
+ERROR:  missing FROM-clause entry for table "x"
+LINE 1: select x.a from t join (select u.id from u where x.a = 1) z ...
+                                                         ^
+select * from t x join t y on zz.a = 1;
+ERROR:  missing FROM-clause entry for table "zz"
+LINE 1: select * from t x join t y on zz.a = 1;
+                                      ^
+select * from u, (select u.id) q;
+ERROR:  invalid reference to FROM-clause entry for table "u"
+LINE 1: select * from u, (select u.id) q;
+                                 ^
+DETAIL:  There is an entry for table "u", but it cannot be referenced from this part of the query.
+HINT:  To reference that table, you must mark this subquery with LATERAL.
+\set SHOW_CONTEXT never
+insert into u values (5,5);
+ERROR:  value for domain pos violates check constraint "pos_check"
+update u set id = 7;
+ERROR:  value for domain pos violates check constraint "pos_check"
+create function tr2() returns trigger language plpgsql as $$ begin select 7 into new.p; if new.id = 9 then select -7 into new.p; end if; return new; end $$;
+CREATE FUNCTION
+drop trigger tr on u;
+DROP TRIGGER
+create trigger tr2 before insert or update on u for each row execute function tr2();
+CREATE TRIGGER
+insert into u values (8,5) returning *;
+ id | p 
+----+---
+  8 | 7
+(1 row)
+
+INSERT 0 1
+insert into u values (9,5);
+ERROR:  value for domain pos violates check constraint "pos_check"
+\set SHOW_CONTEXT errors
+create table m(m money, b bool, d date, t time, x text);
+CREATE TABLE
+insert into m(m) values (1::float8);
+ERROR:  column "m" is of type money but expression is of type double precision
+LINE 1: insert into m(m) values (1::float8);
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into m(m) values (1::int8), (2.5::numeric);
+INSERT 0 2
+insert into m(b) values (1::int4);
+ERROR:  column "b" is of type boolean but expression is of type integer
+LINE 1: insert into m(b) values (1::int4);
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into m(d) values (1::float8);
+ERROR:  column "d" is of type date but expression is of type double precision
+LINE 1: insert into m(d) values (1::float8);
+                                 ^
+HINT:  You will need to rewrite or cast the expression.
+insert into m(t) values (date '2020-01-01');
+ERROR:  column "t" is of type time without time zone but expression is of type date
+LINE 1: insert into m(t) values (date '2020-01-01');
+                                      ^
+HINT:  You will need to rewrite or cast the expression.
+insert into m(t) values (timestamp '2020-01-01 03:04:05');
+INSERT 0 1
+insert into m(x) values (1::int4);
+INSERT 0 1
+select * from m;
+   m   | b | d |    t     | x 
+-------+---+---+----------+---
+ $1.00 |   |   |          | 
+ $2.50 |   |   |          | 
+       |   |   | 03:04:05 | 
+       |   |   |          | 1
+(4 rows)
+
+insert into dt(id,p) values (1);
+ERROR:  INSERT has more target columns than expressions
+LINE 1: insert into dt(id,p) values (1);
+                          ^
+insert into dt(id,p) values (1,2,3);
+ERROR:  INSERT has more expressions than target columns
+LINE 1: insert into dt(id,p) values (1,2,3);
+                                         ^
+insert into t select 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13;
+ERROR:  INSERT has more expressions than target columns
+LINE 1: ...ert into t select 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13;
+                                                                    ^
+set timezone = 'UTC';
+SET
+create table m2(ts timestamp, tz timestamptz, i int, c char(2)[], v varchar(3));
+CREATE TABLE
+insert into m2 values (date '2020-01-01', date '2020-01-02');
+INSERT 0 1
+insert into m2(i) values ('1'::text);
+ERROR:  column "i" is of type integer but expression is of type text
+LINE 1: insert into m2(i) values ('1'::text);
+                                  ^
+HINT:  You will need to rewrite or cast the expression.
+insert into m2(c, v) values ('{a,b }', 'abc  ');
+INSERT 0 1
+insert into m2(c) values ('{abc}');
+ERROR:  value too long for type character(2)
+insert into m2(v) values ('abc '::text || '  ');
+INSERT 0 1
+insert into m2(v) select 'abcd' where false;
+ERROR:  value too long for type character varying(3)
+select *, length(v) from m2;
+         ts          |           tz           | i |      c      |  v  | length 
+---------------------+------------------------+---+-------------+-----+--------
+ 2020-01-01 00:00:00 | 2020-01-02 00:00:00+00 |   |             |     |       
+                     |                        |   | {"a ","b "} | abc |      3
+                     |                        |   |             | abc |      3
+(3 rows)
+
+create table r(a int, b text, m macaddr);
+CREATE TABLE
+insert into r(m) values ('0800:2b01:0203');
+ERROR:  invalid input syntax for type macaddr: "0800:2b01:0203"
+LINE 1: insert into r(m) values ('0800:2b01:0203');
+                                 ^
+update r set a = v.* from (values (100,20)) v(i,j);
+ERROR:  column "a" is of type integer but expression is of type record
+LINE 1: update r set a = v.* from (values (100,20)) v(i,j);
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+update r set a = row(1,2);
+ERROR:  column "a" is of type integer but expression is of type record
+LINE 1: update r set a = row(1,2);
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+update r set a = r;
+ERROR:  column "a" is of type integer but expression is of type r
+LINE 1: update r set a = r;
+                         ^
+HINT:  You will need to rewrite or cast the expression.
+insert into r(a) select v from (values (100,20)) v(i,j);
+ERROR:  column "a" is of type integer but expression is of type record
+LINE 1: insert into r(a) select v from (values (100,20)) v(i,j);
+                                ^
+HINT:  You will need to rewrite or cast the expression.
+insert into r(b) values (row(1,2)) returning *;
+ a |   b   | m 
+---+-------+---
+   | (1,2) | 
+(1 row)
+
+INSERT 0 1
+set timezone='America/New_York'; set datestyle='SQL, DMY';
+SET
+SET
+create table elems(id int, tza timestamptz[], da date[], ta time[], iva interval[], ba bytea[]);
+CREATE TABLE
+insert into elems values (1, '{"03/07/2020 00:05:06"}');
+INSERT 0 1
+update elems set tza[2] = '09/07/2020' where id=1 returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = '09/07/2020'::timestamptz returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = '09/07/2020'::timestamp returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = '09/07/2020'::date returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set tza[2] = now()-now()+'09/07/2020'::timestamptz returning tza;
+                          tza                          
+-------------------------------------------------------
+ {"03/07/2020 00:05:06 EDT","09/07/2020 00:00:00 EDT"}
+(1 row)
+
+UPDATE 1
+update elems set da[1] = '09/07/2020', ta[1]='10:11', iva[1]='1 day', ba[1]='\x01' returning da,ta,iva,ba;
+      da      |     ta     |    iva    |    ba     
+--------------+------------+-----------+-----------
+ {09/07/2020} | {10:11:00} | {"1 day"} | {"\\x01"}
+(1 row)
+
+UPDATE 1
+-- elements of arrays of a domain
+create domain posint9 as int check (value > 0);
+CREATE DOMAIN
+create domain da9 as posint9[];
+CREATE DOMAIN
+create table t_da (f1 da9[], g da9, h posint9[]);
+CREATE TABLE
+insert into t_da values (array[array[42]::da9], array[1], array[1]);
+INSERT 0 1
+update t_da set f1[2] = array[99];
+UPDATE 1
+update t_da set f1[2] = '{98}';
+UPDATE 1
+update t_da set f1[3] = array[1]::da9;
+UPDATE 1
+update t_da set g[2] = 5, h[2] = 6;
+UPDATE 1
+update t_da set g = array[7], h = array[8,9];
+UPDATE 1
+update t_da set f1 = array[array[5]];
+ERROR:  column "f1" is of type da9[] but expression is of type integer[]
+LINE 1: update t_da set f1 = array[array[5]];
+                             ^
+HINT:  You will need to rewrite or cast the expression.
+update t_da set f1[2] = array[-99];
+ERROR:  value for domain posint9 violates check constraint "posint9_check"
+update t_da set h[2] = -6;
+ERROR:  value for domain posint9 violates check constraint "posint9_check"
+update t_da set g[2] = -6;
+ERROR:  value for domain posint9 violates check constraint "posint9_check"
+update t_da set f1[1] = 5;
+ERROR:  subscripted assignment to "f1" requires type da9 but expression is of type integer
+LINE 1: update t_da set f1[1] = 5;
+                        ^
+HINT:  You will need to rewrite or cast the expression.
+update t_da set h[1] = array[5];
+ERROR:  subscripted assignment to "h" requires type posint9 but expression is of type integer[]
+LINE 1: update t_da set h[1] = array[5];
+                        ^
+HINT:  You will need to rewrite or cast the expression.
+select * from t_da;
+          f1           |  g  |   h   
+-----------------------+-----+-------
+ {"{42}","{98}","{1}"} | {7} | {8,9}
+(1 row)
+
+insert into t_da (h) values (array[1]::posint9[]);
+INSERT 0 1

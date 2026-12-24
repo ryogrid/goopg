@@ -3489,11 +3489,14 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return rt.VM.CountAllVisible(storage.RelFileNode{DBOid: dbOid, RelOid: relOid})
 	}
 
-	// M0134-0183: real relation sizes for the planner. Existence is checked
-	// with the stat-only Exists first — NBlocks reaches the file through
+	// M0134-0183: real relation sizes for the planner. Existence of a file that
+	// is not open is checked with the stat-only Exists first — NBlocks reaches the file through
 	// relFile, which opens with O_CREATE and would recreate a removed fork
 	// as empty (the pg_amcheck missing-fork scenario).
-	catalog.RelNBlocksFunc = func(rel storage.RelFileNode) (int64, bool) {
+	relBlocks := func(rel storage.RelFileNode) (int64, bool) {
+		if n, ok := pool.CachedNBlocks(rel); ok {
+			return int64(n), true
+		}
 		if !pool.Exists(rel) {
 			return 0, false
 		}
@@ -3504,13 +3507,12 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return int64(n), true
 	}
 
+	catalog.RelNBlocksFunc = relBlocks
+
 	// M0148-0001c2: _bt_getrootheight for the planner's btree descent cost —
 	// btm_fastlevel from the metapage (block 0), 0 for a rootless tree.
 	catalog.IndexTreeHeightFunc = func(rel storage.RelFileNode) (int, bool) {
-		if !pool.Exists(rel) {
-			return 0, false
-		}
-		if n, err := pool.NBlocks(rel); err != nil || n == 0 {
+		if n, ok := relBlocks(rel); !ok || n == 0 {
 			return 0, false
 		}
 		slot, err := pool.Pin(storage.BufferTag{Rel: rel, Block: 0})

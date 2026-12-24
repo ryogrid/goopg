@@ -214,10 +214,6 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		return out
 	}
 	switch x := n.(type) {
-	case *Insert, *Update, *Delete:
-		// cost of the rows only (create_modifytable_path); it returns no rows
-		// without RETURNING, see ModifiesWithoutRows.
-		out.StartupCost, out.TotalCost = childStartup, childTotal
 	case *Project:
 		// M0149-0001h1a78a: a Project returning a SELECT-list ProjectSet's
 		// columns unchanged is the ProjectSet's own target list to PG — no
@@ -325,6 +321,11 @@ func DeriveLegacyDisplayCost(n Node, rows int64) PlanCost {
 		}
 		out.StartupCost = childStartup
 		out.TotalCost = childTotal + perRow
+	case *Insert, *Update, *Delete, *Merge:
+		// create_modifytable_path: the costs of the subplan; the changes
+		// themselves are not charged.
+		out.StartupCost = childStartup
+		out.TotalCost = childTotal
 	case *Limit:
 		// create_limit_path (M0146-0005bm): the input's costs and rows put
 		// through adjust_limit_rows_costs; a Limit charges no CPU of its own.
@@ -433,15 +434,20 @@ func legacyDisplayChildren(n Node) []Node {
 		return []Node{p.Anchor, p.Recursive}
 	case *SetOp:
 		return []Node{p.Left, p.Right}
-	case *SubqueryScan:
-		// M0146-0005w: the subplan must be priced beneath the label.
-		return []Node{p.Child}
 	case *Insert:
 		return []Node{p.Source}
 	case *Update:
 		return append([]Node{p.Child}, p.FromScans...)
 	case *Delete:
 		return append([]Node{p.Child}, p.UsingScans...)
+	case *Merge:
+		if p.TargetRows == nil {
+			return []Node{p.Source}
+		}
+		return []Node{p.Source, p.TargetRows}
+	case *SubqueryScan:
+		// M0146-0005w: the subplan must be priced beneath the label.
+		return []Node{p.Child}
 	case *CTEScan:
 		// A reference PG would inline is an ordinary subquery there, priced
 		// by cost_subqueryscan over its body (costsize.c:1491-1493). A kept
@@ -456,7 +462,7 @@ func legacyDisplayChildren(n Node) []Node {
 	return nil
 }
 
-// ModifiesWithoutRows says that n is an INSERT, UPDATE or DELETE without
+// ModifiesWithoutRows says that n is an INSERT, UPDATE, DELETE or MERGE without
 // RETURNING, which PostgreSQL expects to return no rows.
 func ModifiesWithoutRows(n Node) bool {
 	switch p := n.(type) {
@@ -465,6 +471,8 @@ func ModifiesWithoutRows(n Node) bool {
 	case *Update:
 		return p.Returning == nil
 	case *Delete:
+		return p.Returning == nil
+	case *Merge:
 		return p.Returning == nil
 	}
 	return false

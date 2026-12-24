@@ -50,6 +50,7 @@ func (reg *subPlanReg) hashOutput(input optimizer.Node, qualify bool) ([]string,
 	if _, ok := reg.targetList(n, qualify); !ok {
 		return nil, false
 	}
+	reg.names().parent[nodePtr(theHash)] = reg.names().parent[nodePtr(n)]
 	return reg.listText(reg.targets[n], theHash, qualify), true
 }
 
@@ -70,9 +71,13 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 		text := reg.columnText(e.Column, qualify)
 		if rel, ok := strings.CutSuffix(text, ".*"); ok && e.Column.Row == "" {
 			for up := at; up != nil; up = reg.names().parent[nodePtr(up)] {
-				if lr, ok := up.(*optimizer.LockRows); ok {
+				lr, ok := up.(*optimizer.LockRows)
+				if t := treeOf(up); t != nil && (up != at || !t.Changes(e.Column)) {
+					lr, ok = t.Locked(planChildren(up)[0]), true
+				}
+				if ok {
 					leaves := optimizer.RecheckLeaves(at)
-					return lr.RowText(e.Column, rel, len(leaves) == 1 && leaves[0] == at)
+					return lr.RowText(e.Column, rel, at != theHash && len(leaves) == 1 && leaves[0] == at)
 				}
 			}
 		}
@@ -107,6 +112,9 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 		return formatKeyExprQual(e.Expr, reg, qualify)
 	}
 	if e.Home == at && !e.Remote || at == nil {
+		if c, ok := e.Expr.(*optimizer.FuncCall); ok && c.Cast != nil && !c.Cast.Explicit {
+			e.Expr = c.Args[0] // deparse_expression without showimplicit
+		}
 		return reg.computedText(e, at, qualify)
 	}
 	queued := len(reg.pending)
@@ -182,6 +190,19 @@ func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
 		}
 	}
 	return quoteLiteral(v) + label, true
+}
+
+// assignTo gives a constant the type of a column with its length or precision.
+func assignTo(ctx *Context, col *catalog.Column, d Datum) (Datum, error) {
+	row := Row{d}
+	if err := coerceRowForConstraintChecks([]catalog.Column{*col}, row, func(int) bool { return true }, ctx, 0); err != nil {
+		return Datum{}, err
+	}
+	if d = row[0]; d.Kind == KindString && !col.Type.IsArray {
+		s, err := coerceTextLikeDatum(col.Type, d)
+		return NewStringDatum(s), err
+	}
+	return d, nil
 }
 
 // regclassText prints the sequence that is the argument of a call.

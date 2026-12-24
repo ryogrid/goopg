@@ -37,10 +37,8 @@ func TestFoldConstantsEvaluatesImmutableBuiltins(t *testing.T) {
 	for name, keep := range map[string]*optimizer.FuncCall{
 		"max(1)":         call("max", i(1)),
 		"random()":       call("random"),
-		"abs(NULL)":      call("abs", &optimizer.NullConst{}),
 		"pg_typeof(1)":   call("pg_typeof", i(1)),
 		"now()":          call("now"),
-		"pg_catalog.abs": call("pg_catalog.abs", i(-1)),
 	} {
 		if _, still := optimizer.FoldConstants(keep).(*optimizer.FuncCall); !still {
 			t.Errorf("%s was folded; it must stay a call", name)

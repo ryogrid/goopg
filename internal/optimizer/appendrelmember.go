@@ -214,7 +214,7 @@ func (s *searchCtx) addLocalMemberPaths(parent, scan *RelOptInfo, base Node, m *
 	info.localFilter = memberLocalFilter(base)
 	info.hasLocalFilter = info.localFilter != nil
 	p := newPrebuiltPath(scan, base)
-	_, _, qualOps := baseSeqScanCostInputs(info, base, scan.Rows, parent.Width)
+	_, qualOps := conjunctsEvalOps(splitConjuncts(info.localFilter, nil))
 	pages, tuples := memberSeqScanSize(base, tbl, s.hasInheritors(tbl))
 	p.Cost = costSeqscan(s.cp, pages, tuples, qualOps)
 	p.DisabledNodes = prebuiltLeafDisabledNodes(s.cp, base)

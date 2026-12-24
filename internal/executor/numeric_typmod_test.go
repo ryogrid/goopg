@@ -39,7 +39,7 @@ func TestNumericColumnTypmodAppliedOnWrite(t *testing.T) {
 		{"UPDATE nt SET n = 10000 WHERE id = 1", "A field with precision 6, scale 2 must round to an absolute value less than 10^4."},
 	} {
 		_, err := runSQLCtxErr(t, ctx, c.sql)
-		ee, ok := err.(*ExecError)
+		ee, ok := planErrorAsExec(err).(*ExecError)
 		if !ok || ee.Code != "22003" || ee.Message != "numeric field overflow" || ee.Detail != c.detail {
 			t.Errorf("%s: err = %v, want 22003 numeric field overflow / %s", c.sql, err, c.detail)
 		}

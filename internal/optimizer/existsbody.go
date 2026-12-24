@@ -37,11 +37,11 @@ func simplifyExists(s *parser.SelectStmt, parent *resolveContext) (*parser.Selec
 	if s.Limit != nil {
 		ctx := newResolveContext(nil, nil, parent.settings)
 		ctx.cat, ctx.parent = cat, parent
-		e, err := resolveLimit(s.Limit, ctx, "LIMIT")
+		e, err := resolveLimit(s.Limit, ctx, cat, "LIMIT")
 		if err != nil {
 			return s, nil // planning the body reports it
 		}
-		if e, err = foldQualConstants(e); err != nil {
+		if e, err = foldQualConstants(e, cat); err != nil {
 			return s, nil
 		}
 		if _, null := e.(*NullConst); !null {

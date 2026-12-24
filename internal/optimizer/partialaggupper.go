@@ -411,6 +411,10 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 		traceUpperGate("agg-upper", "refused", "gate=nil-arg")
 		return nil
 	}
+	if !aggregateExprsParallelSafe(aggNode, u.catalog()) {
+		traceUpperGate("agg-upper", "refused", "gate=target")
+		return nil
+	}
 	// A nested planning scope (a subquery leaf, TPC-DS Q90's `am` / `pm`)
 	// may still split an aggregate whose input the search already put under
 	// a Gather: Aggregate(Gather(X)) becomes Finalize(Gather(Partial(X))),

@@ -51,6 +51,7 @@ var costGUCValues = map[string]string{
 	"geqo_generations": "50", "geqo_selection_bias": "1.8",
 	"geqo_seed": "0.5",
 	"timezone": "Asia/Tokyo", "datestyle": "SQL, DMY",
+	"intervalstyle": "sql_standard",
 	"enable_material": "off", "enable_sort": "off", "enable_incremental_sort": "off",
 	"enable_parallel_hash": "off", "enable_gathermerge": "off",
 	"enable_group_by_reordering": "off", "enable_partitionwise_join": "on",
@@ -147,6 +148,11 @@ func TestSessionPlannerSettingsRoundTripsUnits(t *testing.T) {
 		t.Error("a top-level statement site must raise ParallelStatementOK")
 	}
 	got.ParallelStatementOK = false
+	// Without a session no sign of an interval is written out.
+	if got.IntervalStyle != "postgres" {
+		t.Errorf("IntervalStyle = %q", got.IntervalStyle)
+	}
+	got.IntervalStyle = ""
 	if got != want {
 		t.Errorf("a fresh session must reproduce the planner defaults exactly:\n got %+v\nwant %+v", got, want)
 	}

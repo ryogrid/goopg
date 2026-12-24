@@ -163,6 +163,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	// operator / constant, the recursion is the driver's.
 	"equiv_class.go:ecMemberIdent": nonRecursiveClassifier,
 
+	"paramvalue.go:isConstOfType": nonRecursiveClassifier,
 	"pathindexrestrict.go:qualsRejectNull": nonRecursiveClassifier,
 	// M0148-0001c3a4 (i): sorts top-level conjuncts into array / bound quals.
 	"pathindexrestrict.go:saopColumnQuals": nonRecursiveClassifier,
@@ -266,7 +267,11 @@ var exprSwitchInventory = map[string]walkerRole{
 	// exprwalk_exhaustive_test.go.
 	"exprwalk.go:exprSelfKey":                                   exprwalkPrimitive,
 	"exprwalk.go:shallowCloneExpr":                              exprwalkPrimitive,
-	"foldconst.go:FoldConstants":                                walkerPending, // 15 of 32 arms
+	"foldconst.go:(folder).fold":                                walkerPending, // 15 of 32 arms
+	"simplify.go:(folder).procOf":                               nonRecursiveClassifier,
+	"inline_function.go:(folder).nodeProc":                      nonRecursiveClassifier,
+	"simplify.go:foldOperands":                                  nonRecursiveClassifier,
+	"simplify.go:isConstForm":                                   nonRecursiveClassifier, // looks through one cast
 	"foldconst.go:toLiteralValue":                               nonRecursiveClassifier,
 	"inner_join_qual_pushdown.go:innerJoinPushTarget":           nonRecursiveClassifier,
 	// M0125-0046 pinned `inner_join_qual_pushdown.go:mhjResidualConjunctTable`
@@ -384,6 +389,9 @@ var exprSwitchInventory = map[string]walkerRole{
 	// The operand types of one node; the walk is resolveExpr's, and any other
 	// type leaves a parameter without a type.
 	"paramdeduce.go:deduceNode": nonRecursiveClassifier,
+	"usercast.go:ApplyUserCasts": nonRecursiveClassifier,
+	"usercast.go:castFields":     nonRecursiveClassifier,
+	"usercast.go:castNode":       nonRecursiveClassifier,
 	"agglevel.go:(aggregateSurface).groupedColumns": nonRecursiveClassifier, // the walk is cloneExprRefs
 	"agglevel.go:(aggregateSurface).rowIsDependent": nonRecursiveClassifier, // the walk is walkExprRefs
 	"agglevel.go:outerRefOf":                    nonRecursiveClassifier,

@@ -1,0 +1,290 @@
+-- The constants of custom plans in EXPLAIN.
+CREATE TYPE mood AS ENUM ('sad','ok');
+CREATE TYPE
+CREATE TABLE ty (i2 int2, i4 int, i8 int8, n numeric, f4 float4, f float8, t text, vc varchar(10), c char(4), d date, tm time, ts timestamp, tz timestamptz, bo bool, u uuid, ia int[], nm name, iv interval, m mood, o oid, j jsonb, ta text[], b bytea);
+CREATE TABLE
+SET plan_cache_mode = force_custom_plan;
+SET
+SET timezone = UTC;
+SET
+PREPARE a1(int2) AS SELECT 1 FROM ty WHERE i2 = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a1(1);
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on ty
+   Filter: (i2 = '1'::smallint)
+(2 rows)
+
+PREPARE a2(int) AS SELECT 1 FROM ty WHERE i4 = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a2(-1);
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on ty
+   Filter: (i4 = '-1'::integer)
+(2 rows)
+
+PREPARE a3(int8) AS SELECT 1 FROM ty WHERE i8 = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a3(1);
+          QUERY PLAN          
+------------------------------
+ Seq Scan on ty
+   Filter: (i8 = '1'::bigint)
+(2 rows)
+
+PREPARE a4(numeric) AS SELECT 1 FROM ty WHERE n = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a4(1);
+          QUERY PLAN          
+------------------------------
+ Seq Scan on ty
+   Filter: (n = '1'::numeric)
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE a4(1.50);
+      QUERY PLAN      
+----------------------
+ Seq Scan on ty
+   Filter: (n = 1.50)
+(2 rows)
+
+PREPARE a5(float4) AS SELECT 1 FROM ty WHERE f4 = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a5(1.5);
+          QUERY PLAN          
+------------------------------
+ Seq Scan on ty
+   Filter: (f4 = '1.5'::real)
+(2 rows)
+
+PREPARE a6(float8) AS SELECT 1 FROM ty WHERE f = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a6(1.5);
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on ty
+   Filter: (f = '1.5'::double precision)
+(2 rows)
+
+PREPARE a7(text) AS SELECT 1 FROM ty WHERE t = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a7('x''y');
+          QUERY PLAN          
+------------------------------
+ Seq Scan on ty
+   Filter: (t = 'x''y'::text)
+(2 rows)
+
+PREPARE a8(varchar) AS SELECT 1 FROM ty WHERE vc = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a8('x');
+             QUERY PLAN             
+------------------------------------
+ Seq Scan on ty
+   Filter: ((vc)::text = 'x'::text)
+(2 rows)
+
+PREPARE a9(bpchar) AS SELECT 1 FROM ty WHERE c = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE a9('x');
+         QUERY PLAN          
+-----------------------------
+ Seq Scan on ty
+   Filter: (c = 'x'::bpchar)
+(2 rows)
+
+PREPARE b1(date) AS SELECT 1 FROM ty WHERE d = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b1('2020-01-02');
+             QUERY PLAN             
+------------------------------------
+ Seq Scan on ty
+   Filter: (d = '2020-01-02'::date)
+(2 rows)
+
+PREPARE b2(time) AS SELECT 1 FROM ty WHERE tm = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b2('10:20');
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Seq Scan on ty
+   Filter: (tm = '10:20:00'::time without time zone)
+(2 rows)
+
+PREPARE b3(timestamp) AS SELECT 1 FROM ty WHERE ts = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b3('2020-01-02');
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Seq Scan on ty
+   Filter: (ts = '2020-01-02 00:00:00'::timestamp without time zone)
+(2 rows)
+
+PREPARE b4(timestamptz) AS SELECT 1 FROM ty WHERE tz = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b4('2020-01-02');
+                             QUERY PLAN                              
+---------------------------------------------------------------------
+ Seq Scan on ty
+   Filter: (tz = '2020-01-02 00:00:00+00'::timestamp with time zone)
+(2 rows)
+
+PREPARE b5(bool) AS SELECT 1 FROM ty WHERE bo = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b5(true);
+   QUERY PLAN   
+----------------
+ Seq Scan on ty
+   Filter: bo
+(2 rows)
+
+PREPARE b6(uuid) AS SELECT 1 FROM ty WHERE u = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b6('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Seq Scan on ty
+   Filter: (u = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid)
+(2 rows)
+
+PREPARE b7(int[]) AS SELECT 1 FROM ty WHERE ia = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b7('{1,2}');
+             QUERY PLAN              
+-------------------------------------
+ Seq Scan on ty
+   Filter: (ia = '{1,2}'::integer[])
+(2 rows)
+
+PREPARE b8(name) AS SELECT 1 FROM ty WHERE nm = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b8('x');
+         QUERY PLAN         
+----------------------------
+ Seq Scan on ty
+   Filter: (nm = 'x'::name)
+(2 rows)
+
+PREPARE b9(interval) AS SELECT 1 FROM ty WHERE iv = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE b9('1 day');
+             QUERY PLAN             
+------------------------------------
+ Seq Scan on ty
+   Filter: (iv = '1 day'::interval)
+(2 rows)
+
+PREPARE c1(mood) AS SELECT 1 FROM ty WHERE m = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c1('ok');
+         QUERY PLAN         
+----------------------------
+ Seq Scan on ty
+   Filter: (m = 'ok'::mood)
+(2 rows)
+
+PREPARE c2(oid) AS SELECT 1 FROM ty WHERE o = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c2(5);
+        QUERY PLAN        
+--------------------------
+ Seq Scan on ty
+   Filter: (o = '5'::oid)
+(2 rows)
+
+PREPARE c3(jsonb) AS SELECT 1 FROM ty WHERE j = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c3('{"a": 1}');
+            QUERY PLAN             
+-----------------------------------
+ Seq Scan on ty
+   Filter: (j = '{"a": 1}'::jsonb)
+(2 rows)
+
+PREPARE c4(int[]) AS SELECT 1 FROM ty WHERE i4 = ANY ($1);
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c4('{1,2}');
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on ty
+   Filter: (i4 = ANY ('{1,2}'::integer[]))
+(2 rows)
+
+PREPARE c5(int8) AS SELECT 1 FROM ty WHERE i4 = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c5(5);
+          QUERY PLAN          
+------------------------------
+ Seq Scan on ty
+   Filter: (i4 = '5'::bigint)
+(2 rows)
+
+PREPARE c6(text) AS SELECT 1 FROM ty WHERE t LIKE $1 AND c = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c6('a%');
+                         QUERY PLAN                         
+------------------------------------------------------------
+ Seq Scan on ty
+   Filter: ((t ~~ 'a%'::text) AND ((c)::text = 'a%'::text))
+(2 rows)
+
+PREPARE c7(int, int) AS SELECT 1 FROM ty WHERE i4 = $1 + $2 AND $1 = 1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c7(1, 2);
+     QUERY PLAN     
+--------------------
+ Seq Scan on ty
+   Filter: (i4 = 3)
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE c7(2, 2);
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+PREPARE c8(int) AS SELECT 1 FROM ty WHERE $1 IS NULL OR i4 = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c8(NULL);
+   QUERY PLAN   
+----------------
+ Seq Scan on ty
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE c8(3);
+     QUERY PLAN     
+--------------------
+ Seq Scan on ty
+   Filter: (i4 = 3)
+(2 rows)
+
+PREPARE c9(text[]) AS SELECT 1 FROM ty WHERE ta && $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE c9('{a,b}');
+            QUERY PLAN             
+-----------------------------------
+ Seq Scan on ty
+   Filter: (ta && '{a,b}'::text[])
+(2 rows)
+
+PREPARE d1(int) AS SELECT * FROM ty LIMIT $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE d1(3);
+      QUERY PLAN      
+----------------------
+ Limit
+   ->  Seq Scan on ty
+(2 rows)
+
+PREPARE d2(bytea) AS SELECT 1 FROM ty WHERE b = $1;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE d2('\x0102');
+           QUERY PLAN            
+---------------------------------
+ Seq Scan on ty
+   Filter: (b = '\x0102'::bytea)
+(2 rows)
+

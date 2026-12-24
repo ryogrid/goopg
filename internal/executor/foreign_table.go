@@ -28,7 +28,7 @@ func requireForeignRoutine(ctx *Context, tbl *catalog.Table) error {
 func planErrorAsExec(err error) error {
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
-		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context, Pos: pe.Pos}
 	}
 	return err
 }
@@ -221,6 +221,16 @@ func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) er
 	return checkMergedColumns(cat, parent, child)
 }
 
+// attributeDiffers returns a function that compares a number in the
+// pg_attribute rows of two columns.
+func attributeDiffers(cat catalog.Catalog, a *catalog.Table, ac catalog.Column, b *catalog.Table, bc catalog.Column) func(attr string) bool {
+	x, y := buildUserPGAttributeRow(cat, a, ac), buildUserPGAttributeRow(cat, b, bc)
+	return func(attr string) bool {
+		at := slices.IndexFunc(pgAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == attr })
+		return x[at].Int != y[at].Int
+	}
+}
+
 // checkMergedColumns holds MergeAttributesIntoExisting's checks of the columns
 // of a table that becomes a child or a partition of parent.
 func checkMergedColumns(cat catalog.Catalog, parent, child *catalog.Table) error {
@@ -232,11 +242,7 @@ func checkMergedColumns(cat catalog.Catalog, parent, child *catalog.Table) error
 		if i < 0 {
 			return &ExecError{Code: "42804", Message: fmt.Sprintf("child table is missing column \"%s\"", p.Name)}
 		}
-		want, got := buildUserPGAttributeRow(cat, parent, p), buildUserPGAttributeRow(cat, child, child.Columns[i])
-		differs := func(attr string) bool {
-			at := slices.IndexFunc(pgAttributeColumnsPG18(), func(c catalog.Column) bool { return c.Name == attr })
-			return want[at].Int != got[at].Int
-		}
+		differs := attributeDiffers(cat, parent, p, child, child.Columns[i])
 		if differs("atttypid") || differs("atttypmod") {
 			return &ExecError{Code: "42804", Message: fmt.Sprintf("child table \"%s\" has different type for column \"%s\"", child.Name, p.Name)}
 		}

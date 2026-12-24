@@ -326,7 +326,7 @@ The number of hash batches is an executor decision in goopg. Use the planner's `
 The executor only formats: `explainOutputNames` becomes a lookup plus `formatExprQual`, for the text, ANALYZE and JSON walkers
 alike. An entry that is not a column goes into parentheses at every node but its `Home`. The helpers `foreignGroupingOutput`, `lockedOutput`, `explainScanProjectionOutput`,
 `explainAppendMemberOutput`, `explainAggProjectionOutput` and `explainDeparseThroughChildren` are still there for plans whose
-lists the walk does not know (UPDATE, DELETE, MERGE, ProjectSet); they go away with P18-7b and P18-10.
+lists the walk does not know (UPDATE and DELETE of trees with foreign members, MERGE, ProjectSet); they go away with P18-10.
 
 Lists the walk must build from the node instead of the schema:
 
@@ -336,8 +336,7 @@ Lists the walk must build from the node instead of the schema:
   above the Append of a UNION ALL (P18-10), and InitPlans, which hang at the ModifyTable in PostgreSQL and at the input here.
 - A kept subquery: what nothing above reads is `NULL::type` in its lists (`unusedColumns`, remove_unused_subquery_outputs).
 - UPDATE/DELETE: assigned expressions, then row identity (`(x + 1), ctid`); wholerow for foreign rows with triggers.
-- `UPDATE ... FROM`, `DELETE ... USING` on local tables print two scans without a join. The executor runs its own nested loop there, so
-  printing a join would be false. P16-11 replaces it by a planned join; the UPDATE/DELETE lists are therefore written after it (P18-7b), once, for the final node.
+- `UPDATE ... FROM`, `DELETE ... USING` and trees have a planned join below them (P16-11). Their lists come from the same walk; the marks of the other relations stand where `preprocess_targetlist` adds them. Not done: a column that RETURNING reads and SET casts implicitly is listed twice.
 - Aggregates with FILTER, ORDER BY, WITHIN GROUP, grouping sets and window calls are printed in full (`synthAggCall`, `:1029`, prints the bare name).
 - Result of a locked plan and the "epq" local join: the join below a pushed-down scan takes the lists of `RecheckPlan` by the same walk.
 
@@ -439,7 +438,7 @@ UPDATE/DELETE and RETURNING 44, whole row 20, source of INSERT 19, order or name
 | P18-5 (a done, b open, see §4) | Unused outputs of subqueries and inlined CTEs (§4) | P18-4 | M | `planner.go`, `derivedpullup.go`, `with.go` | `eval_place_test.go`; plan captures reviewed |
 | P18-6 (done) | `PlanTargets`, Hash Output, joins, sorts, scans (§7) | P18-1, P18-4 | L | new `targetlist.go`, `lockedoutput.go` (removed), `operators_explain.go`, `explain_foreign.go` | `output` of SELECT, `epq`; regress A/B |
 | P18-7a (lists done; the writer for JSON is open) | Lists of SELECT with VALUES, aggregates, windows, and of INSERT; one writer for text and JSON (§7, §9) | P18-6 | L | `operators_explain.go`, `explain_*.go` | `output` of INSERT (19); modify "EXPLAIN writes INSERT, Result ..."; partition "EXPLAIN has other properties ..." |
-| P18-7b (done for one table; a tree with foreign members keeps the lists of `lockedoutput.go`; with FROM or partitions of local tables after P16-11) | Lists of UPDATE and DELETE, row identity, RETURNING (§7) | P18-7a, P16-11 | M | `operators_explain.go`, `explain_foreign.go` | `output` of UPDATE/DELETE (44) |
+| P18-7b (done, with FROM and partitions too; a tree with foreign members keeps the lists of `lockedoutput.go`) | Lists of UPDATE and DELETE, row identity, RETURNING (§7) | P18-7a, P16-11 | M | `operators_explain.go`, `explain_foreign.go` | `output` of UPDATE/DELETE (44) |
 | P18-8 | Reltarget and order handed to the wrapper; repeated group key (§6) | P18-4 | M | `foreignjoin.go`, `foreignupper.go`, `contrib/postgresfdw` | "the columns are in another order" (join, upper), "a repeated grouping key ...", "the columns that only ORDER BY needs ..." |
 | P18-9 | Whole row fetched as a row (§6) | P18-8, P15-12 | M | `contrib/postgresfdw`, `foreignjoin.go`, `executor` foreign scan | `wholerow`; "the columns of a row are fetched, not the row" (join, modify, dmljoin) |
 | P18-10 | Range-table numbers when allocated (§8) | P16-7 | M | `foreignrtable.go`, `rtid_flat_order.go`, `planstate.go` | `rtindex`; "a view's table has another number" (modify, dmljoin) |

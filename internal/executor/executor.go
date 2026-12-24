@@ -5,6 +5,7 @@ import (
 
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // Build walks a plan tree and produces an Operator tree ready to
@@ -1318,6 +1319,7 @@ func (o *stmtCTEScopeOp) Next() (TupleSlot, error) {
 	defer o.enter()()
 	slot, err := o.Operator.Next()
 	o.trig.noteErr(o.ctx, err)
+	storage.AssertNoLatch("a row is returned")
 	return slot, err
 }
 

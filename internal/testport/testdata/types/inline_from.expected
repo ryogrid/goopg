@@ -1,0 +1,513 @@
+-- set-returning SQL functions in FROM are replaced by their queries
+create table t (id int primary key, a int, b text);
+CREATE TABLE
+insert into t select g, g % 10, 'x' || g from generate_series(1, 200) g; analyze t;
+INSERT 0 200
+ANALYZE
+create function ft(int) returns setof t language sql stable as 'select * from t where id = $1';
+CREATE FUNCTION
+create function fi(n int) returns setof int language sql stable as 'select id from t where a = n order by id desc limit 3';
+CREATE FUNCTION
+create function fs(n int) returns setof int language sql stable as 'select id from t where a = n';
+CREATE FUNCTION
+create function fo(n int, out x int, out y text) returns setof record language sql stable as 'select id, b from t where id < n';
+CREATE FUNCTION
+create function fr() returns table (p int, q text) language sql stable as 'select t.id, t.b from t join t t2 on t.id = t2.a';
+CREATE FUNCTION
+create function fv(int) returns setof int language sql as 'select id from t where id = $1';
+CREATE FUNCTION
+create function fstrict(int) returns setof int language sql stable strict as 'select id from t where id = $1';
+CREATE FUNCTION
+create function fsec(int) returns setof int language sql stable security definer as 'select id from t where id = $1';
+CREATE FUNCTION
+create function fset(int) returns setof int language sql stable set work_mem = '2MB' as 'select id from t where id = $1';
+CREATE FUNCTION
+create function fvoid(int) returns setof void language sql stable as 'select id from t where id = $1';
+CREATE FUNCTION
+create function f1(int) returns int language sql stable as 'select id from t where id = $1';
+CREATE FUNCTION
+create function frow() returns setof t language sql stable as 'select t from t where id = 3';
+CREATE FUNCTION
+create function fcast(int) returns setof bigint language sql stable as 'select id from t where id = $1';
+CREATE FUNCTION
+create function ftwo() returns setof int language sql stable as 'select 1; select 2';
+CREATE FUNCTION
+create function funion() returns setof int language sql stable as 'select 1 union all select id from t where id = 2';
+CREATE FUNCTION
+create function fval() returns setof int language sql stable as 'values (1), (2)';
+CREATE FUNCTION
+create function fagg(n int) returns table (a int, c bigint) language sql stable as 'select a, count(*) from t where a > n group by a';
+CREATE FUNCTION
+create function ftext(text) returns setof text language sql stable as 'select b from t where b = $1';
+CREATE FUNCTION
+create function fnest(int) returns setof t language sql stable as 'select * from ft($1)';
+CREATE FUNCTION
+create function fany(anyelement) returns setof anyelement language sql stable as 'select $1';
+CREATE FUNCTION
+explain (costs off) select * from ft(5);
+     QUERY PLAN     
+--------------------
+ Seq Scan on t
+   Filter: (id = 5)
+(2 rows)
+
+explain (costs off) select b from ft(5) where a = 5;
+            QUERY PLAN            
+----------------------------------
+ Seq Scan on t
+   Filter: ((id = 5) AND (a = 5))
+(2 rows)
+
+explain (costs off) select * from fi(4);
+                 QUERY PLAN                  
+---------------------------------------------
+ Limit
+   ->  Index Scan Backward using t_pkey on t
+         Filter: (a = 4)
+(3 rows)
+
+explain (costs off) select * from fs(4) x where x < 50;
+            QUERY PLAN             
+-----------------------------------
+ Seq Scan on t
+   Filter: ((id < 50) AND (a = 4))
+(2 rows)
+
+explain (costs off) select * from fr() where p = 3;
+        QUERY PLAN        
+--------------------------
+ Nested Loop
+   ->  Seq Scan on t
+         Filter: (id = 3)
+   ->  Seq Scan on t t2
+         Filter: (a = 3)
+(5 rows)
+
+explain (costs off) select * from fv(4);
+     QUERY PLAN      
+---------------------
+ Function Scan on fv
+(1 row)
+
+explain (costs off) select * from fstrict(4);
+        QUERY PLAN        
+--------------------------
+ Function Scan on fstrict
+(1 row)
+
+explain (costs off) select * from fsec(4);
+      QUERY PLAN       
+-----------------------
+ Function Scan on fsec
+(1 row)
+
+explain (costs off) select * from fset(4);
+      QUERY PLAN       
+-----------------------
+ Function Scan on fset
+(1 row)
+
+explain (costs off) select * from fvoid(4);
+       QUERY PLAN       
+------------------------
+ Function Scan on fvoid
+(1 row)
+
+explain (costs off) select * from f1(4);
+     QUERY PLAN      
+---------------------
+ Function Scan on f1
+(1 row)
+
+explain (costs off) select * from frow();
+      QUERY PLAN       
+-----------------------
+ Function Scan on frow
+(1 row)
+
+explain (costs off) select * from ftwo();
+      QUERY PLAN       
+-----------------------
+ Function Scan on ftwo
+(1 row)
+
+explain (costs off) select * from ft((random() * 10)::int);
+     QUERY PLAN      
+---------------------
+ Function Scan on ft
+(1 row)
+
+explain (costs off) select * from ftext('x4');
+         QUERY PLAN         
+----------------------------
+ Seq Scan on t
+   Filter: (b = 'x4'::text)
+(2 rows)
+
+explain (costs off) select * from fnest(4);
+     QUERY PLAN     
+--------------------
+ Seq Scan on t
+   Filter: (id = 4)
+(2 rows)
+
+select * from ft(5); select b from ft(5) where a = 5; select * from fi(4); select x from fs(4) x where x < 50 order by 1; select * from fs(4) g(z) where z < 30 order by z;
+ id | a | b  
+----+---+----
+  5 | 5 | x5
+(1 row)
+
+ b  
+----
+ x5
+(1 row)
+
+ fi  
+-----
+ 194
+ 184
+ 174
+(3 rows)
+
+ x  
+----
+  4
+ 14
+ 24
+ 34
+ 44
+(5 rows)
+
+ z  
+----
+  4
+ 14
+ 24
+(3 rows)
+
+select fi from fi(4); select * from fo(4) o join t on t.id = o.x order by 1; select * from fr() where p = 3 limit 2; select fr.p, q from fr() order by 1 limit 2;
+ fi  
+-----
+ 194
+ 184
+ 174
+(3 rows)
+
+ x | y  | id | a | b  
+---+----+----+---+----
+ 1 | x1 |  1 | 1 | x1
+ 2 | x2 |  2 | 2 | x2
+ 3 | x3 |  3 | 3 | x3
+(3 rows)
+
+ p | q  
+---+----
+ 3 | x3
+ 3 | x3
+(2 rows)
+
+ p | q  
+---+----
+ 1 | x1
+ 1 | x1
+(2 rows)
+
+select * from fr() as r(k) where k = 4 limit 1;
+ k | q  
+---+----
+ 4 | x4
+(1 row)
+
+select * from fr() as r(k, l, m);
+ERROR:  table "r" has 2 columns available but 3 columns specified
+select f from ft(5) f; select pg_typeof(f) from ft(5) f; select (f).b from ft(5) f; select ft from ft(5); select count(f) from ft(5) f;
+    f     
+----------
+ (5,5,x5)
+(1 row)
+
+ pg_typeof 
+-----------
+ t
+(1 row)
+
+ b  
+----
+ x5
+(1 row)
+
+    ft    
+----------
+ (5,5,x5)
+(1 row)
+
+ count 
+-------
+     1
+(1 row)
+
+select * from frow(); select * from ftwo(); select * from fcast(3); select * from funion() order by 1; select * from fval(); select * from fagg(7) order by 1;
+ id | a | b  
+----+---+----
+  3 | 3 | x3
+(1 row)
+
+ ftwo 
+------
+    2
+(1 row)
+
+ fcast 
+-------
+     3
+(1 row)
+
+ funion 
+--------
+      1
+      2
+(2 rows)
+
+ fval 
+------
+    1
+    2
+(2 rows)
+
+ a | c  
+---+----
+ 8 | 20
+ 9 | 20
+(2 rows)
+
+select * from ftext('x4'); select * from ftext(null); select * from fnest(4); select * from fany(3); select * from fany('a'::text);
+ ftext 
+-------
+ x4
+(1 row)
+
+ ftext 
+-------
+(0 rows)
+
+ id | a | b  
+----+---+----
+  4 | 4 | x4
+(1 row)
+
+ fany 
+------
+    3
+(1 row)
+
+ fany 
+------
+ a
+(1 row)
+
+select fs.fs, (select b from ft(fs.fs)) from fs(4) order by 1 limit 2;
+ fs |  b  
+----+-----
+  4 | x4
+ 14 | x14
+(2 rows)
+
+select t.id, f.* from t, ft(t.a) f where t.id = 13;
+ id | id | a | b  
+----+----+---+----
+ 13 |  3 | 3 | x3
+(1 row)
+
+select t.id, f.b from t left join lateral ft(t.a) f on true where t.id in (10, 13) order by 1;
+ id | b  
+----+----
+ 10 | 
+ 13 | x3
+(2 rows)
+
+with t as (select 1 as id, 2 as a, 'w'::text as b) select * from t, ft(5) f;
+ id | a | b | id | a | b  
+----+---+---+----+---+----
+  1 | 2 | w |  5 | 5 | x5
+(1 row)
+
+with recursive r(n) as (select 1 union all select n + 1 from r, ft(1) where n < 3) select * from r;
+ n 
+---
+ 1
+ 2
+ 3
+(3 rows)
+
+prepare p(int) as select * from ft($1); execute p(3); execute p(4); execute p(5); execute p(6); execute p(7); execute p(8); execute p(9); explain (costs off) execute p(9);
+PREPARE
+ id | a | b  
+----+---+----
+  3 | 3 | x3
+(1 row)
+
+ id | a | b  
+----+---+----
+  4 | 4 | x4
+(1 row)
+
+ id | a | b  
+----+---+----
+  5 | 5 | x5
+(1 row)
+
+ id | a | b  
+----+---+----
+  6 | 6 | x6
+(1 row)
+
+ id | a | b  
+----+---+----
+  7 | 7 | x7
+(1 row)
+
+ id | a | b  
+----+---+----
+  8 | 8 | x8
+(1 row)
+
+ id | a | b  
+----+---+----
+  9 | 9 | x9
+(1 row)
+
+     QUERY PLAN      
+---------------------
+ Seq Scan on t
+   Filter: (id = $1)
+(2 rows)
+
+select * from ft($1) \bind 7 \g
+ id | a | b  
+----+---+----
+  7 | 7 | x7
+(1 row)
+
+create view v as select * from ft(5); select * from v;
+CREATE VIEW
+ id | a | b  
+----+---+----
+  5 | 5 | x5
+(1 row)
+
+create table c as select * from ftext('x4'); \d c
+SELECT 1
+                Table "public.c"
+ Column | Type | Collation | Nullable | Default 
+--------+------+-----------+----------+---------
+ ftext  | text |           |          | 
+
+update t set a = -1 from ft(5) f where f.id = t.id returning t.*;
+ id | a  | b  
+----+----+----
+  5 | -1 | x5
+(1 row)
+
+UPDATE 1
+select id from t where id in (select fs from fs(4)) and id < 30 order by id;
+ id 
+----
+  4
+ 14
+ 24
+(3 rows)
+
+select id from t where exists (select 1 from ft(7) f where f.id = t.id);
+ id 
+----
+  7
+(1 row)
+
+select * from t where id = 5 for update; select t.id from t, ft(5) f where t.id = f.id for update;
+ id | a  | b  
+----+----+----
+  5 | -1 | x5
+(1 row)
+
+ id 
+----
+  5
+(1 row)
+
+create function rself(int) returns setof int language sql stable as 'select 1';
+CREATE FUNCTION
+create or replace function rself(int) returns setof int language sql stable as 'select id from t where id = $1 union all select r from rself($1 - 1) r where $1 > 190';
+CREATE FUNCTION
+select count(*) from rself(4);
+ count 
+-------
+     1
+(1 row)
+
+create or replace function ft(int) returns setof t language sql stable as 'select * from t where id = $1 + 100';
+CREATE FUNCTION
+execute p(3); select * from fnest(4);
+ id  | a |  b   
+-----+---+------
+ 103 | 3 | x103
+(1 row)
+
+ id  | a |  b   
+-----+---+------
+ 104 | 4 | x104
+(1 row)
+
+set check_function_bodies = off;
+SET
+create function bad() returns setof int language sql stable as 'select nosuch from t';
+CREATE FUNCTION
+select * from bad();
+ERROR:  column "nosuch" does not exist
+LINE 1: select nosuch from t
+               ^
+QUERY:  select nosuch from t
+CONTEXT:  SQL function "bad" during inlining
+create role srf_a; create table priv (id int); insert into priv values (1); create function fpriv() returns setof int language sql stable as 'select id from priv';
+CREATE ROLE
+CREATE TABLE
+INSERT 0 1
+CREATE FUNCTION
+create function fsd() returns setof int language sql stable security definer as 'select * from fpriv()';
+CREATE FUNCTION
+select * from fpriv(); select * from fpriv(); set role srf_a;
+ fpriv 
+-------
+     1
+(1 row)
+
+ fpriv 
+-------
+     1
+(1 row)
+
+SET
+select * from fpriv(); select * from fsd(); explain (costs off) select * from fpriv(); reset role;
+ERROR:  permission denied for table priv
+ fsd 
+-----
+   1
+(1 row)
+
+ERROR:  permission denied for table priv
+RESET
+grant select on priv to srf_a; revoke execute on function fpriv() from public; set role srf_a;
+GRANT
+REVOKE
+SET
+select * from fpriv(); reset role; select * from fpriv();
+ERROR:  permission denied for function fpriv
+RESET
+ fpriv 
+-------
+     1
+(1 row)
+
+drop table priv; drop function fpriv(), fsd(); drop role srf_a;
+DROP TABLE
+DROP FUNCTION
+DROP ROLE

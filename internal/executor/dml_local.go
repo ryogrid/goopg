@@ -142,7 +142,7 @@ func dmlTables(ctx *Context, target *catalog.Table, only bool, cond optimizer.Ex
 
 // lockTargetMembers locks what the Update, Delete or Merge n changes besides its
 // target, which is locked.
-func lockTargetMembers(ctx *Context, n optimizer.Node) error {
+func lockTargetMembers(ctx *Context, n optimizer.Node, pruned map[uint32]bool) error {
 	var target *catalog.Table
 	var only bool
 	var cond optimizer.Expr
@@ -161,7 +161,7 @@ func lockTargetMembers(ctx *Context, n optimizer.Node) error {
 		target, only, cond = x.Target, x.Only, mergeTargetCondition(x)
 	}
 	if t := treeOf(n); t != nil {
-		for _, tbl := range localMembers(t) {
+		for _, tbl := range localMembers(t, pruned) {
 			if err := lockTargetMember(ctx, target, tbl); err != nil {
 				return err
 			}
@@ -547,7 +547,7 @@ func (o *updateOp) updateRow(m *dmlMember, ptr storage.ItemPointer, row, from Ro
 				return true, o.moveRow(m, dst, t.ptr, row, dstRow, from)
 			}
 		} else {
-			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow); err != nil {
+			if err := checkRowConstraintsForWrite(ctx, m.tbl, m.cols, newRow, o.unchecked); err != nil {
 				return false, err
 			}
 			hot := o.hot && m.tbl == o.plan.Table
@@ -766,7 +766,7 @@ func (o *updateOp) moveRow(m *dmlMember, dst *catalog.Table, from storage.ItemPo
 	if err := checkRoutedRow(ctx, o.plan.Table, dst, row); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row); err != nil {
+	if err := checkRowConstraintsForWrite(ctx, dst, dst.Columns, row, o.unchecked); err != nil {
 		return err
 	}
 	if err := checkUniqueIndexesForUpdate(ctx, dst, dst.Columns, nil, row, true, o.plan.Pos()); err != nil {
@@ -861,6 +861,7 @@ func (o *updateOp) changed(tbl *catalog.Table, old, stored storage.ItemPointer, 
 // prepare finds out what SET changes.
 func (o *updateOp) prepare() {
 	o.hot, o.keysChanged = hotUpdateEligible(o.plan, o.ctx), updateSetsIndexColumn(o.plan, o.ctx, true)
+	o.unchecked = uncheckedColumns(o.plan.Table.Columns, o.plan.Uncertain, nil)
 	o.fks = o.childFKsToRecheck()
 	if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 		o.isPartition = partitionParentTable(im, o.plan.Table) != nil

@@ -10871,7 +10871,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "free_chunks", Type: Type{Name: "int8"}, Ordinal: 7},
 			{Name: "used_bytes", Type: Type{Name: "int8"}, Ordinal: 8},
 			{Name: "type", Type: Type{Name: "text"}, Ordinal: 9},
-			{Name: "path", Type: Type{Name: "text"}, Ordinal: 10},
+			{Name: "path", Type: Type{Name: "int4", IsArray: true}, Ordinal: 10},
 		},
 		OID: 12142,
 	}
@@ -11701,7 +11701,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "oid", Type: Type{Name: "oid"}, Ordinal: 0},
 			{Name: "adrelid", Type: Type{Name: "oid"}, Ordinal: 1},
 			{Name: "adnum", Type: Type{Name: "int2"}, Ordinal: 2},
-			{Name: "adbin", Type: Type{Name: "text"}, Ordinal: 3},
+			{Name: "adbin", Type: Type{Name: "pg_node_tree"}, Ordinal: 3},
 		},
 		OID: 2604,
 	}
@@ -11746,7 +11746,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "conpfeqop", Type: Type{Name: "oid[]"}, Ordinal: 21},
 			{Name: "conppeqop", Type: Type{Name: "oid[]"}, Ordinal: 22},
 			{Name: "confdelsetcols", Type: Type{Name: "int2[]"}, Ordinal: 23},
-			{Name: "conbin", Type: Type{Name: "text"}, Ordinal: 24},
+			{Name: "conbin", Type: Type{Name: "pg_node_tree"}, Ordinal: 24},
 			// conenforced: PG18 column; true = constraint is enforced (default),
 			// false = NOT ENFORCED. goopg v0 always enforces. M0097-0026.
 			{Name: "conenforced", Type: Type{Name: "bool"}, Ordinal: 25},
@@ -11801,8 +11801,8 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "indcollation", Type: Type{Name: "oid[]"}, Ordinal: 16},
 			{Name: "indclass", Type: Type{Name: "oid[]"}, Ordinal: 17},
 			{Name: "indoption", Type: Type{Name: "int2[]"}, Ordinal: 18},
-			{Name: "indexprs", Type: Type{Name: "text"}, Ordinal: 19},
-			{Name: "indpred", Type: Type{Name: "text"}, Ordinal: 20},
+			{Name: "indexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 19},
+			{Name: "indpred", Type: Type{Name: "pg_node_tree"}, Ordinal: 20},
 			{Name: "indcoloptions", Type: Type{Name: "int2[]"}, Ordinal: 21},
 		},
 		OID: 2610,
@@ -11825,7 +11825,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "stxowner", Type: Type{Name: "oid"}, Ordinal: 4},
 			{Name: "stxstattarget", Type: Type{Name: "int4"}, Ordinal: 5},
 			{Name: "stxkeys", Type: Type{Name: "int2[]"}, Ordinal: 6},
-			{Name: "stxexprs", Type: Type{Name: "text"}, Ordinal: 7},
+			{Name: "stxexprs", Type: Type{Name: "pg_node_tree"}, Ordinal: 7},
 			// PG's stxkind is "char"[] (pg_statistic_ext.h), as the
 			// executor's PGStatisticExtColumnsPG18 and pg_attribute already
 			// say. Typed `text` here, the planner rejected psql's
@@ -19693,6 +19693,13 @@ func (c *InMemory) DropCast(source, target string, dbOid ...uint32) bool {
 	return false
 }
 
+// HasCasts reports whether there is a user cast in any database.
+func (c *InMemory) HasCasts() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.casts) > 0
+}
+
 // ListCasts returns the user casts of a database sorted by OID.
 func (c *InMemory) ListCasts(dbOid ...uint32) []*Cast {
 	c.mu.RLock()
@@ -25574,6 +25581,9 @@ type SearchPathCatalog struct {
 	// ParamDeclaredType). An entry without a name is an undeclared parameter;
 	// nil when the statement has no declared types.
 	ParamTypes []Type
+	// ParamValueOf gives the value of $n for a custom plan (boundParams of the
+	// planner), nil for a parameter that stays in the plan.
+	ParamValueOf func(n int) *ParamValue
 	// SnapshotPartitionDetachEpoch is the querying statement's snapshot
 	// partition-detach epoch (mvcc.Snapshot.PartitionDetachEpoch). The planner
 	// reads it via CurrentPartitionDetachEpoch to drop partition children that
@@ -25620,6 +25630,8 @@ type SearchPathCatalog struct {
 	// (relation.c relation_open sets XACT_FLAGS_ACCESSEDTEMPNAMESPACE), so it
 	// cannot be prepared. AI-20261209-094030-008.
 	OnTempAccess func()
+	// Settings reads a setting of the session; nil when the caller has none.
+	Settings func(name string) (string, bool)
 	// FdwSession is the session foreign-data wrappers plan for, an
 	// optimizer.FdwSession; nil when the caller has none.
 	FdwSession any
@@ -25719,6 +25731,13 @@ func (c *SearchPathCatalog) LookupUserAggregateByName(name string) (*UserAggrega
 	return a, ok
 }
 
+// ParamValue is a value of the parameter's declared type in the text that its input
+// function reads the same in every session.
+type ParamValue struct {
+	Text string
+	Null bool
+}
+
 // CurrentTempOwner returns the querying session's temp-relation ownership token
 // so inheritance-expansion sites can apply AccessibleInheritanceChildren. The
 // planner discovers it via a tempOwnerCarrier interface walk over the catalog
@@ -25737,6 +25756,14 @@ func (c *SearchPathCatalog) ParamDeclaredType(n int) (Type, bool) {
 	}
 	t := c.ParamTypes[n-1]
 	return t, t.Name != ""
+}
+
+// ParamValue is the value that a custom plan has for parameter $n.
+func (c *SearchPathCatalog) ParamValue(n int) *ParamValue {
+	if c.ParamValueOf == nil {
+		return nil
+	}
+	return c.ParamValueOf(n)
 }
 
 // SeqScanDisabled reports the querying session's `enable_seqscan = off` GUC so

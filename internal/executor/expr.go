@@ -504,6 +504,8 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		return evalSubquery(x, slot, ctx)
 	case *optimizer.ArraySubqueryExpr:
 		return evalArraySubquery(x, slot, ctx)
+	case *optimizer.SortUsing:
+		return evalExprSlot(x.Operand, slot, ctx)
 	case *optimizer.CollateExpr:
 		// Pass-through: evaluate operand and ignore collation at runtime. M0097-0127.
 		return evalExprSlot(x.Operand, slot, ctx)
@@ -622,7 +624,13 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isFloatNegation(x) {
 			return negateFloat(operand, x.Pos())
 		}
-		return evalUnary(x.Op, operand, x.Pos())
+		result, err := evalUnary(x.Op, operand, x.Pos())
+		if err == nil && (result.Kind == KindInt && (result.Int == 1<<31 || result.Int == 1<<15)) {
+			err = fastIntOverflow(&ExprNode{payload: [40]byte{1: negationOverflow(x)}}, &result)
+		}
+		return result, err
+	case *optimizer.CaseTestExpr:
+		return ctx.caseTest, nil
 	case *optimizer.CastExpr:
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
@@ -646,13 +654,10 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// ROW(a,b) spellings are FuncCall{Name:"row"} and compare the same
 		// way. Before M0146-0080 they were compared as composite text, so
 		// ROW(1,NULL) = ROW(1,NULL) was TRUE.
-		if lElems, ok := rowCtorElems(x.Left); ok {
-			if rElems, ok := rowCtorElems(x.Right); ok && isRowCompareOp(x.Op) {
+		if lElems, ok := rowConstructor(x.Left); ok {
+			if rElems, ok := rowConstructor(x.Right); ok && isRowCompareOp(x.Op) {
 				return evalRowToRowComparison(x.Op, lElems, rElems, slot, ctx)
 			}
-		}
-		if isRecordComparison(x) {
-			return evalRecordComparison(x, slot, ctx)
 		}
 		// (a, b) OP (SELECT x, y …): PG's ROWCOMPARE_SUBLINK. P0-E16.
 		if sq, ok := x.Right.(*optimizer.SubqueryExpr); ok && sq.RowCompare {
@@ -693,6 +698,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		right, err := evalExprSlot(x.Right, slot, ctx)
 		if err != nil {
 			return Datum{}, err
+		}
+		if v, ok, err := recordComparison(ctx, x, left, right); ok {
+			return v, err
 		}
 		// When the declared result type is float8/float4, perform the arithmetic in
 		// float64 to match PostgreSQL's float8 semantics (approximate, not exact).
@@ -875,6 +883,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if err != nil {
 			return Datum{}, err
 		}
+		if v, ok := recordNullTest(ctx, x.Operand, operand, x.Negated); ok {
+			return NewBoolDatum(v), nil
+		}
 		isNull := operand.IsNull()
 		if x.Negated {
 			return NewBoolDatum(!isNull), nil // IS NOT NULL
@@ -919,6 +930,9 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv,
 			declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
 			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
+		if eq, ok, err := recordComparison(ctx, &optimizer.BinaryOp{Op: parser.OpEq, Left: x.Left, Right: x.Right}, lv, rv); ok {
+			return NewBoolDatum(eq.Kind == KindBool && eq.BoolValue() == x.Negated), err
+		}
 		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
 		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
 	}
@@ -4208,85 +4222,30 @@ func compareRowElem(a, b string) int {
 // compareRowStrings compares two PostgreSQL composite-type (row) strings.
 // Elements are compared in order; numeric elements use numeric comparison.
 // Returns 0 if not recognizable as row format, falling back to lexicographic.
-// splitArrayElements splits a PostgreSQL array literal "{e1,e2,...}" into elements.
-// Handles nested arrays like "{{1,2},{3,4}}" and quoted elements.
-func splitArrayElements(s string) []string {
-	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
-		return nil
-	}
-	inner := s[1 : len(s)-1]
-	if inner == "" {
-		return []string{}
-	}
-	var elems []string
-	depth := 0
-	inQuote := false
-	start := 0
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if inQuote {
-			if c == '"' {
-				if i+1 < len(inner) && inner[i+1] == '"' {
-					i++
-				} else {
-					inQuote = false
-				}
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inQuote = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-		case ',':
-			if depth == 0 {
-				elems = append(elems, inner[start:i])
-				start = i + 1
-			}
-		}
-	}
-	elems = append(elems, inner[start:])
-	return elems
-}
-
-// compareArrayStrings compares two PostgreSQL array literals element-wise.
-// Nested arrays are compared recursively; scalar elements use numeric comparison.
+// compareArrayStrings is array_cmp for the texts of two arrays: the elements first,
+// numeric ones by value, then the dimensions and the lower bounds.
 func compareArrayStrings(a, b string) int {
-	ae := splitArrayElements(a)
-	be := splitArrayElements(b)
-	if ae == nil || be == nil {
+	av, aerr := array.Parse(a, ',')
+	bv, berr := array.Parse(b, ',')
+	if aerr != nil || berr != nil {
 		return strings.Compare(a, b)
 	}
-	n := len(ae)
-	if len(be) < n {
-		n = len(be)
-	}
-	for i := 0; i < n; i++ {
-		ea, eb := ae[i], be[i]
-		var c int
-		// array_cmp puts NULL last too.
-		if an, bn := strings.EqualFold(ea, "null"), strings.EqualFold(eb, "null"); an || bn {
-			switch {
-			case an && !bn:
-				return 1
-			case bn && !an:
-				return -1
-			}
+	for i := 0; i < min(len(av.Elems), len(bv.Elems)); i++ {
+		ea, eb := av.Elems[i], bv.Elems[i]
+		switch {
+		case ea.Null && eb.Null:
 			continue
+		case ea.Null: // NULL is last
+			return 1
+		case eb.Null:
+			return -1
 		}
-		if len(ea) > 0 && ea[0] == '{' && len(eb) > 0 && eb[0] == '{' {
-			c = compareArrayStrings(ea, eb)
-		} else {
-			c = compareRowElem(ea, eb)
-		}
-		if c != 0 {
+		if c := compareRowElem(ea.Text, eb.Text); c != 0 {
 			return c
 		}
 	}
-	return len(ae) - len(be)
+	return cmp.Or(cmp.Compare(len(av.Elems), len(bv.Elems)), cmp.Compare(len(av.Dims), len(bv.Dims)),
+		slices.Compare(av.Dims, bv.Dims), slices.Compare(av.Lower, bv.Lower))
 }
 
 func compareRowStrings(a, b string) int {
@@ -4452,7 +4411,7 @@ func compareDatum(a, b Datum, pos int) (int, error) {
 		}
 		// Array literal comparison: "{e1,e2,...}" uses element-wise numeric
 		// comparison so min/max over integer arrays work correctly. M0097-0117.
-		if len(as) > 0 && as[0] == '{' && len(bs) > 0 && bs[0] == '{' {
+		if startsLikeArray(as) && startsLikeArray(bs) {
 			return compareArrayStrings(as, bs), nil
 		}
 		return strings.Compare(as, bs), nil
@@ -5375,6 +5334,16 @@ func byteaToIntN(b []byte, width int, typeName string) (int64, error) {
 }
 
 func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context) (Datum, error) {
+	if d.Kind == KindString && strings.EqualFold(targetType, "macaddr") {
+		switch sourceType {
+		case optimizer.UnknownTypeName, "text", "varchar", "bpchar":
+			// macaddr_in; only a macaddr8 may have eight bytes.
+			if _, _, _, _, _, _, err := parseMacaddrLiteral(d.StringValue()); err != nil {
+				err.Pos = pos
+				return Datum{}, err
+			}
+		}
+	}
 	if d.Kind == KindTime && d.TimeSub == TimeSubTimeTZ {
 		switch strings.ToLower(targetType) {
 		case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
@@ -5734,36 +5703,18 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		}
 		return NewStringDatum(out), nil
 	}
-	if d.Kind == KindString && ctx != nil {
+	if d.Kind == KindString {
 		elemTarget, isArrTarget := strings.CutSuffix(strings.TrimSpace(targetType), "[]")
-		// An array of ranges: range_in per element (M0149-0046d).
-		if isArrTarget && rangeColumnType(ctx, elemTarget) {
+		if isArrTarget {
 			out, err := arrayInElems(ctx, elemTarget, d.StringValue(), pos)
 			if err != nil {
 				return Datum{}, err
 			}
 			return NewStringDatum(out), nil
 		}
-		// Any other array of a scalar type: array_in per element, so the
-		// cast's text is array_out's ('{5, NULL, 3}'::int[] is {5,NULL,3})
-		// and an array compared with a literal compares normalised arrays.
-		// Date-time element arrays keep their own arm above. M0149-0046k.
-		// Multidimensional literals (refused further down) keep their own arm.
-		if sv := strings.TrimSpace(d.StringValue()); isArrTarget && d.Kind == KindString && strings.HasPrefix(sv, "{") &&
-			!arrayLiteralHasNestedBrace(sv[1:len(sv)-1]) {
-			if _, isDT := datetimeArrayElem(targetType); !isDT {
-				if _, isComp := compositeCastTarget(ctx, elemTarget); !isComp {
-					out, err := arrayInElems(ctx, elemTarget, d.StringValue(), pos)
-					if err != nil {
-						return Datum{}, err
-					}
-					return NewStringDatum(out), nil
-				}
-			}
-		}
 		if fields, ok := compositeCastTarget(ctx, elemTarget); ok {
 			sv := d.StringValue()
-			if isArrTarget || strings.HasPrefix(strings.TrimSpace(sv), "{") {
+			if strings.HasPrefix(strings.TrimSpace(sv), "{") {
 				out, err := arrayInElems(ctx, elemTarget, sv, pos)
 				if err != nil {
 					return Datum{}, err
@@ -5775,15 +5726,6 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return Datum{}, err
 			}
 			return NewStringDatum(out), nil
-		}
-	}
-	if d.Kind == KindString && strings.HasSuffix(targetType, "]") {
-		if elem, ok := datetimeArrayElem(targetType); ok {
-			text, err := normalizeDatetimeArray(d.StringValue(), elem, pos, ctx)
-			if err != nil {
-				return Datum{}, err
-			}
-			return NewStringDatum(text), nil
 		}
 	}
 	switch strings.ToLower(targetType) {
@@ -5960,60 +5902,6 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		default:
 			return d, nil
 		}
-	case "name[]":
-		// name[] cast: truncate each array element to NAMEDATALEN-1 = 63 bytes.
-		// The parser preserves "[]" in TargetType for ::name[] casts; this case
-		// handles the array form so element truncation is applied. M0097-name-fix.
-		s := d.StringValue()
-		if len(s) > 0 && s[0] == '{' && s[len(s)-1] == '}' {
-			elems := parseTextArray(s)
-			for i, e := range elems {
-				if len(e) > 63 {
-					elems[i] = e[:63]
-				}
-			}
-			return NewStringDatum(formatTextArray(elems)), nil
-		}
-		return d, nil
-	case "regclass[]", "regproc[]", "regprocedure[]", "regtype[]", "regrole[]",
-		"regcollation[]", "regnamespace[]", "regdictionary[]":
-		// reg*[] cast: resolve each array-literal element to its OID via the
-		// SAME regIdentifierInput the scalar reg* casts (case "regclass" below
-		// delegates name→OID resolution to evalExprSlot's CastExpr arm, which
-		// calls the equivalent catalog lookups) and the heap encode path
-		// (codec_array.go's encodeArrayElem) already use — parseRegDashOrOid
-		// ("-"/numeric) first, then the per-type catalog lookup, propagating a
-		// miss as the type's own undefined-object SQLSTATE rather than
-		// swallowing it. Before this arm the switch had no case for any
-		// reg*-array type, so control fell through to the unknown-type
-		// pass-through at the end of this function and the literal stayed raw,
-		// unresolved text — every downstream `conrelid = ANY('{tbl}'::regclass[])`
-		// silently evaluated false instead of erroring or matching (M0134-0005
-		// S07; S06 diagnosis). Mirrors the "name[]" arm's shape immediately
-		// above (parseTextArray → per-element transform → formatTextArray).
-		// regnamespace/regdictionary have no name-resolution seam yet
-		// (reg_identifier.go's file-level comment) — they still pass through
-		// unresolved here, matching the scalar family's existing documented
-		// limitation, not a regression introduced by this arm.
-		s := d.StringValue()
-		if len(s) == 0 || s[0] != '{' || s[len(s)-1] != '}' {
-			return d, nil
-		}
-		elemType := strings.TrimSuffix(strings.ToLower(targetType), "[]")
-		elems := parseTextArray(s)
-		resolved := make([]string, len(elems))
-		for i, e := range elems {
-			rd, err := regIdentifierInput(NewStringDatum(e), elemType, ctx, pos)
-			if err != nil {
-				return Datum{}, err
-			}
-			if rd.Kind == KindInt {
-				resolved[i] = strconv.FormatInt(rd.Int, 10)
-			} else {
-				resolved[i] = rd.StringValue()
-			}
-		}
-		return NewStringDatum(formatTextArray(resolved)), nil
 	case "bytea":
 		// byteain (postgres/src/backend/utils/adt/varlena.c). An unknown-type
 		// literal and an explicitly-typed text value both reach this arm as
@@ -6525,6 +6413,19 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
 				Message: fmt.Sprintf("cannot cast type %v to numeric", d.Kind)}
 		}
+	case "box", "circle": // siblings of the typed literals
+		if s, ok := datumAsString(d); ok {
+			if strings.EqualFold(targetType, "box") {
+				if hx, hy, lx, ly, ok := parseBoxLiteral(s); ok {
+					return NewStringDatum(boxCanonicalText(hx, hy, lx, ly)), nil
+				}
+			} else if cx, cy, r, ok := parseCircleLiteral(s); ok {
+				return NewStringDatum(circleCanonicalText(cx, cy, r)), nil
+			}
+			return Datum{}, &ExecError{Code: "22P02", Pos: pos,
+				Message: fmt.Sprintf("invalid input syntax for type %s: %q", strings.ToLower(targetType), s)}
+		}
+		return d, nil
 	case "point":
 		// `'...'::point` had NO case here at all — fell through to the
 		// bottom default arm and returned the input datum UNCHANGED (same
@@ -6675,6 +6576,29 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 				return Datum{}, err
 			}
 			return NewStringDatum(rewritten), nil
+		}
+		return d, nil
+	case "int2vector", "oidvector":
+		if d.Kind == KindString {
+			out, err := vectorIn(targetType, d.StringValue(), pos)
+			if err != nil {
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
+		}
+		return d, nil
+	case "inet", "cidr", "line":
+		if s, ok := datumAsString(d); ok {
+			out, err := coerceTextLikeDatum(catalog.Type{Name: targetType}, NewStringDatum(s))
+			if err != nil {
+				if ee, ok := err.(*ExecError); ok {
+					located := *ee
+					located.Pos = pos
+					err = &located
+				}
+				return Datum{}, err
+			}
+			return NewStringDatum(out), nil
 		}
 		return d, nil
 	case "xml":
@@ -9822,9 +9746,6 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		}
 		return evalRowConstructorInExpr(x, rowOp, slot, ctx)
 	}
-	if d, ok, err := evalRecordInList(x, slot, ctx); ok {
-		return d, err
-	}
 	// Use evalExprSlot so CTIDExpr can access hasCTID from the slot. M0097-0062.
 	operand, err := evalExprSlot(x.Operand, slot, ctx)
 	if err != nil {
@@ -9869,6 +9790,9 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 			return NullDatum
 		}
 		return NewBoolDatum(result)
+	}
+	if res, ok, err := recordInList(ctx, x, operand, values); ok || err != nil {
+		return res, err
 	}
 	// op ALL semantics (ScalarArrayOpExpr, useOr=false): `left op ALL(...)` —
 	// AND of (left op elem) for each element; false as soon as one element
@@ -10055,6 +9979,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 		}
 	}
 
+	records := recordPairs(ctx, rowOp.Elems, x.Plan)
 	sawNullRow := false
 	for {
 		innerSlot, err := op.Next()
@@ -10081,7 +10006,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 			return comparisonOperandsAsBpchar(parser.OpEq, leftElems[i], rightRow[i],
 				declaredBpcharTypmod(rowOp.Elems[i]), rbp,
 				isUnknownOperand(rowOp.Elems[i]), false)
-		}, rowOp.Elems)
+		}, rowOp.Elems, records)
 		if err != nil {
 			return Datum{}, err
 		}
@@ -10566,11 +10491,8 @@ func collectInValues(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 		v := rawOut[0]
 		if v.Kind == KindString {
 			s := v.StringValue()
-			if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
+			if len(s) >= 2 && startsLikeArray(s) && s[len(s)-1] == '}' {
 				elems := parseTextArrayElems(s)
-				if arr, ok := parseMDArrayText(s, ','); ok {
-					elems = arr.elems // of all dimensions
-				}
 				out := make([]Datum, len(elems))
 				for i, el := range elems {
 					if !el.Quoted && strings.EqualFold(el.Text, "NULL") {
@@ -11166,7 +11088,7 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, slot SlotView, ctx *C
 			if err != nil {
 				return Datum{}, err
 			}
-			if len(elems) > 0 && !sameArrayShape(shape, dims) {
+			if len(elems) > 0 && !slices.Equal(shape, dims) {
 				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate arrays of different dimensionality"}
 			} else if len(shape) == 0 {
 				return Datum{}, &ExecError{Code: "2202E", Message: "cannot accumulate empty arrays"}
@@ -11181,22 +11103,39 @@ func evalArraySubqueryOnce(x *optimizer.ArraySubqueryExpr, slot SlotView, ctx *C
 		}
 	}
 	if ofArrays {
-		return NewStringDatum("{" + strings.Join(elems, ",") + "}"), nil
+		if len(elems) == 0 {
+			return NewStringDatum("{}"), nil
+		}
+		return NewStringDatum(joinSubArrays(elems, dims)), nil
 	}
 	return NewStringDatum(formatTextArrayWithNulls(elems, nulls)), nil
 }
 
-// subArrayElement is an array that array_agg or ARRAY(SELECT) accumulates.
+// subArrayElement is an array that array_agg or ARRAY(SELECT) accumulates, without its
+// bounds, and its lengths and lower bounds.
 func subArrayElement(d Datum, ctx *Context) (string, []int, error) {
 	if d.IsNull() {
 		return "", nil, &ExecError{Code: "22004", Message: "cannot accumulate null arrays"}
 	}
 	text := formatDatumDateStyle(d, ctx)
-	shape, ok := arrayTextShape(text)
-	if !ok {
-		return "", nil, &ExecError{Code: "0A000", Message: "array_agg over arrays with non-default lower bounds is not supported"}
+	v, perr := array.Parse(text, ',')
+	if perr != nil {
+		return "", nil, arrayInputError(perr, 0)
 	}
-	return text, shape, nil
+	if len(v.Dims) >= array.MaxDim {
+		return "", nil, &ExecError{Code: "54000", Message: fmt.Sprintf("number of array dimensions (%d) exceeds the maximum allowed (%d)", len(v.Dims)+1, array.MaxDim)}
+	}
+	if i := strings.IndexByte(text, '{'); i > 0 {
+		text = text[i:]
+	}
+	return text, append(slices.Clip(v.Dims), v.Lower...), nil
+}
+
+// joinSubArrays makes an array of those that subArrayElement returned with this shape.
+func joinSubArrays(elems []string, shape []int) string {
+	n := len(shape) / 2
+	bounds := array.Value{Dims: append([]int{len(elems)}, shape[:n]...), Lower: append([]int{1}, shape[n:]...)}.Bounds()
+	return bounds + "{" + strings.Join(elems, ",") + "}"
 }
 
 // evalMultiAssignSubqRow executes the subquery for a multi-column SET
@@ -12579,8 +12518,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NewBoolDatum(a.BoolValue() || b.BoolValue()), nil
 		}
 
-	case "array_assign_subscript":
-		return evalArrayAssignSubscript(x, slot, ctx)
+	case "array_assign_subscript", "array_assign_slice":
+		return evalArrayAssign(x, slot, ctx)
+	case "field_store":
+		return evalFieldStore(x, slot, ctx)
 	case "array_subscript":
 		// Array element access: arr[idx] (1-based). Used for SQL a[N] syntax. M0097-0003.
 		// Returns the element as its natural type (int for integer arrays, else text).
@@ -12610,7 +12551,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			n := subs[0]
 			sv := arr.StringValue()
 			if len(subs) > 1 || arrayTextIsMultiDim(sv) {
-				md, ok := parseMDArrayText(sv, ',')
+				md, ok := parseMDArrayText(sv, array.ElemDelim(x.ReturnType))
 				if !ok {
 					return NullDatum, nil
 				}
@@ -12625,6 +12566,16 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return NewIntDatum(iv), nil
 				}
 				return NewStringDatum(pe.Text), nil
+			}
+			if strings.EqualFold(x.ReturnType, "point") && len(sv) > 0 && sv[0] != '{' { // of a box or an lseg
+				first, second, ok := strings.Cut(strings.Trim(sv, "[]"), "),(")
+				switch {
+				case ok && n == 0:
+					return NewStringDatum(first + ")"), nil
+				case ok && n == 1:
+					return NewStringDatum("(" + second), nil
+				}
+				return NullDatum, nil
 			}
 			if len(sv) >= 2 && sv[0] == '(' {
 				// Geometric point "(x,y)": PostgreSQL subscripts a point
@@ -12670,7 +12621,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				return NewStringDatum(string(runes[n])), nil
 			}
-			pelems := parseTextArrayElems(sv)
+			pelems := parseTextArrayElemsDelim(sv, array.ElemDelim(x.ReturnType))
 			if n < 1 || int(n) > len(pelems) {
 				return NullDatum, nil
 			}
@@ -12701,251 +12652,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
-	case "array_slice":
-		// Array slice access: arr[lower:upper] (1-based, inclusive, both
-		// bounds optional — the planner stamps an omitted bound as a
-		// NullConst literal). PG's array_ref (arrayfuncs.c) clamps an
-		// out-of-range bound to the array's actual bound rather than
-		// erroring, and lower > upper yields an empty array — never NULL
-		// or an error. M0134-0079.
-		if len(x.Args) == 3 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() {
-				return NullDatum, nil
-			}
-			sv := arr.StringValue()
-			elems := splitArrayElements(sv)
-			if elems == nil {
-				// Not array-literal text (e.g. a fixed-length pseudo-array
-				// type) — slicing isn't defined for it; fall back to NULL
-				// rather than mis-splitting arbitrary text.
-				return NullDatum, nil
-			}
-			bound := func(argExpr optimizer.Expr, deflt int) (int, error) {
-				if _, isNull := argExpr.(*optimizer.NullConst); isNull {
-					return deflt, nil
-				}
-				d, err := evalExprSlot(argExpr, slot, ctx)
-				if err != nil {
-					return 0, err
-				}
-				if d.IsNull() {
-					return deflt, nil
-				}
-				return int(d.Int), nil
-			}
-			lower, err := bound(x.Args[1], 1)
-			if err != nil {
-				return NullDatum, err
-			}
-			upper, err := bound(x.Args[2], len(elems))
-			if err != nil {
-				return NullDatum, err
-			}
-			if lower < 1 {
-				lower = 1
-			}
-			if upper > len(elems) {
-				upper = len(elems)
-			}
-			if lower > upper {
-				return NewStringDatum("{}"), nil
-			}
-			var sb strings.Builder
-			sb.WriteByte('{')
-			for i := lower; i <= upper; i++ {
-				if i > lower {
-					sb.WriteByte(',')
-				}
-				sb.WriteString(elems[i-1])
-			}
-			sb.WriteByte('}')
-			return NewStringDatum(sb.String()), nil
-		}
-		return NullDatum, nil
-
-	case "array_upper":
-		// array_upper(anyarray, int) → int: upper bound of specified dimension (1-based).
-		// For 1-D arrays, returns the number of elements (lower is always 1).
-		// Returns NULL for empty arrays, NULL inputs, or dim != 1.
-		if len(x.Args) == 2 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() || dimDatum.IsNull() {
-				return NullDatum, nil
-			}
-			dim := dimDatum.Int
-			if dimDatum.Kind == KindString {
-				dim, _ = strconv.ParseInt(dimDatum.StringValue(), 10, 64)
-			}
-			if dim != 1 {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			if len(elems) == 0 {
-				return NullDatum, nil
-			}
-			return NewIntDatum(int64(len(elems))), nil
-		}
-		return NullDatum, nil
-
-	case "array_lower":
-		// array_lower(anyarray, int) → int: lower bound of specified dimension.
-		// For standard PostgreSQL arrays the lower bound is always 1.
-		// Returns NULL for empty arrays, NULL inputs, or dim != 1.
-		if len(x.Args) == 2 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() || dimDatum.IsNull() {
-				return NullDatum, nil
-			}
-			dim := dimDatum.Int
-			if dimDatum.Kind == KindString {
-				dim, _ = strconv.ParseInt(dimDatum.StringValue(), 10, 64)
-			}
-			if dim != 1 {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			if len(elems) == 0 {
-				return NullDatum, nil
-			}
-			return NewIntDatum(1), nil
-		}
-		return NullDatum, nil
-
-	case "array_length":
-		// array_length(anyarray, int) → int: number of elements in the specified dimension.
-		// Equivalent to array_upper - array_lower + 1 = upper (since lower=1).
-		// Returns NULL for empty arrays, NULL inputs, or dim != 1.
-		if len(x.Args) == 2 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimDatum, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() || dimDatum.IsNull() {
-				return NullDatum, nil
-			}
-			dim := dimDatum.Int
-			if dimDatum.Kind == KindString {
-				dim, _ = strconv.ParseInt(dimDatum.StringValue(), 10, 64)
-			}
-			if dim != 1 {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			if len(elems) == 0 {
-				return NullDatum, nil
-			}
-			return NewIntDatum(int64(len(elems))), nil
-		}
-		return NullDatum, nil
-
-	case "cardinality":
-		// cardinality(anyarray) → int: total number of elements across all
-		// dimensions (postgres/src/backend/utils/adt/array_userfuncs.c
-		// array_cardinality → ArrayGetNItems). Unlike array_length, takes no
-		// dimension argument and returns 0 (not NULL) for an empty array;
-		// NULL input still yields NULL. goopg arrays are 1-D only, so this is
-		// just the element count.
-		if len(x.Args) == 1 {
-			arr, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if arr.IsNull() {
-				return NullDatum, nil
-			}
-			elems := parseTextArray(arr.StringValue())
-			return NewIntDatum(int64(len(elems))), nil
-		}
-		return NullDatum, nil
-
-	case "array_fill":
-		// array_fill(val, dims_array[, lb_array]) → fills an array with val repeated N times.
-		// array_fill(1.0, ARRAY[4]) = {1.0,1.0,1.0,1.0}. Only 1-D supported. M0097-0113.
-		if len(x.Args) >= 2 {
-			val, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			dimsD, err := evalExprSlot(x.Args[1], slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			if val.IsNull() || dimsD.IsNull() {
-				return NullDatum, nil
-			}
-			// dimsD is an array like {4} — parse it and get the first dimension.
-			dimElems := parseTextArray(dimsD.StringValue())
-			n := int64(0)
-			if len(dimElems) > 0 {
-				n, _ = strconv.ParseInt(dimElems[0], 10, 64)
-			}
-			valStr := quoteArrayTextElem(fieldText(ctx, optimizer.ExprType(x.Args[0]), val))
-			elems := make([]string, n)
-			for i := range elems {
-				elems[i] = valStr
-			}
-			return NewStringDatum("{" + strings.Join(elems, ",") + "}"), nil
-		}
-		return NullDatum, nil
+	case "array_slice", "array_upper", "array_lower", "array_length", "cardinality", "array_dims", "array_ndims", "array_fill":
+		return evalArrayShapeFunction(x, slot, ctx)
 
 	case "array_construct":
 		// array_construct(e1, e2, ...) → text representation of array {v1,v2,...}
 		// Used to evaluate ARRAY[e1, e2, ...] constructors. M0097-0042.
-		var sb strings.Builder
-		elem := elemType(optimizer.ExprType(x))
-		sb.WriteByte('{')
-		for i, arg := range x.Args {
-			if i > 0 {
-				sb.WriteByte(array.ElemDelim(elem.Name))
-			}
-			v, err := evalExprSlot(arg, slot, ctx)
-			if err != nil {
-				return NullDatum, err
-			}
-			switch {
-			case v.IsNull():
-				sb.WriteString("NULL")
-			case arrayConstructElemIsArray(arg, v):
-				// A sub-array (ARRAY[ARRAY[…], …]) is spliced as its own
-				// `{…}` text, never quoted.
-				sb.WriteString(v.Format())
-			default:
-				if name, ok := datetimeElemName(elem.Name); ok {
-					// An untyped element and one of another date or time type take
-					// the type of the array.
-					if src := optimizer.ExprType(arg).Name; !strings.EqualFold(src, name) {
-						if v, err = evalCastTyped(v, name, src, arg.Pos(), ctx); err != nil {
-							return NullDatum, err
-						}
-					}
-				}
-				sb.WriteString(quoteArrayTextElem(fieldText(ctx, elem, v)))
-			}
-		}
-		sb.WriteByte('}')
-		return NewStringDatum(sb.String()), nil
+		return evalArrayConstruct(x, slot, ctx)
 
 	case "row":
 		// ROW(e1, e2, ...) → composite record literal displayed as (v1,v2,...).
@@ -12995,6 +12708,18 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 	// These PostgreSQL 16+ functions validate whether a string is valid input
 	// for a given type. Stub returns true (best-effort) — returning an error
 	// would cause boolean.sql to hang waiting for a SRF response.
+	case "record_eq", "record_ne", "record_lt", "record_le", "record_gt", "record_ge", "btrecordcmp", "record_image_eq", "record_image_ne",
+		"record_larger", "record_smaller", "hash_record", "hash_record_extended":
+		return evalRecordFunction(x, slot, ctx)
+	case "bitcmp", "bpcharcmp", "btarraycmp", "btboolcmp", "btcharcmp", "btfloat48cmp", "btfloat4cmp", "btfloat84cmp", "btfloat8cmp",
+		"btint24cmp", "btint28cmp", "btint2cmp", "btint42cmp", "btint48cmp", "btint4cmp", "btint82cmp", "btint84cmp", "btint8cmp",
+		"btnamecmp", "btoidcmp", "bttextcmp", "bttext_pattern_cmp", "byteacmp", "cash_cmp", "date_cmp", "enum_cmp", "interval_cmp",
+		"macaddr8_cmp", "macaddr_cmp", "network_cmp", "numeric_cmp", "pg_lsn_cmp", "time_cmp", "timestamp_cmp", "timestamptz_cmp",
+		"timetz_cmp", "uuid_cmp", "varbitcmp":
+		if len(x.Args) == 2 {
+			return evalBtreeCompare(x, slot, ctx)
+		}
+		return NullDatum, nil
 	case "pg_input_is_valid":
 		// M0097-0018: enhanced to validate xid/xid8 inputs.
 		if len(x.Args) == 2 {
@@ -13148,6 +12873,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				// varchar(N) / character varying(N) / char(N) / bpchar(N). M0097-0003.
 				if valid, ok := pgInputIsValidTypedLen(v, t); ok {
 					return NewBoolDatum(valid), nil
+				}
+				if fields, ok := compositeCastTarget(ctx, t); ok {
+					_, err := recordIn(ctx, t, val.StringValue(), fields, 0)
+					return NewBoolDatum(err == nil), nil
 				}
 				// Check if it's a registered enum type. M0097-0071.
 				if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
@@ -14313,6 +14042,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 
 	case "point":
+		if len(x.Args) == 1 {
+			return evalGeoFunc(x, slot, ctx, name)
+		}
 		// point(x, y) → text "(x,y)" — minimal geometric point. M0097-0023.
 		if len(x.Args) == 2 {
 			av, aerr := evalExprSlot(x.Args[0], slot, ctx)
@@ -14331,7 +14063,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		return NullDatum, nil
 
+	case "path", "polygon", "circle":
+		return evalGeoFunc(x, slot, ctx, name)
+
 	case "box":
+		if len(x.Args) == 1 {
+			return evalGeoFunc(x, slot, ctx, name)
+		}
 		// box(point, point) → text "(max_x,max_y),(min_x,min_y)". M0097-0023.
 		if len(x.Args) == 2 {
 			av, aerr := evalExprSlot(x.Args[0], slot, ctx)
@@ -14402,6 +14140,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return NullDatum, nil
 
 	case "lseg":
+		if len(x.Args) == 1 {
+			return evalGeoFunc(x, slot, ctx, name)
+		}
 		// lseg(point, point) → lseg "[(x1,y1),(x2,y2)]" — lseg_construct /
 		// statlseg_construct in geo_ops.c: unlike line_construct_pp, this
 		// stores the two points directly with no distinct-points check.
@@ -15410,7 +15151,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				// Must be an array (string starting with '{').
 				sv := arrVal.StringValue()
-				if len(sv) == 0 || sv[0] != '{' {
+				if !startsLikeArray(sv) {
 					return Datum{}, &ExecError{Code: "42809",
 						Message: "VARIADIC argument must be an array",
 						Pos:     x.Pos()}
@@ -15850,7 +15591,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					return NullDatum, nil
 				}
 				sv := v.StringValue()
-				if len(sv) == 0 || sv[0] != '{' {
+				if !startsLikeArray(sv) {
 					return Datum{}, &ExecError{Code: "42809",
 						Message: "VARIADIC argument must be an array", Pos: x.Pos()}
 				}
@@ -16526,62 +16267,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		return evalArrayPosition(x, slot, ctx)
 	case "array_positions":
 		return evalArrayPositions(x, slot, ctx)
-	case "array_remove":
-		// array_remove(anyarray, anyelement) → anyarray — removes every element
-		// equal to the second argument from a 1-D array. pg_dump's getTables strips
-		// the view check_option markers from reloptions with a nested
-		// array_remove(array_remove(c.reloptions,'check_option=local'),
-		// 'check_option=cascaded'). M0110-0001 / DU-002 slice 5.
-		//
-		// PG's array_remove is NotStrict on the element (a NULL element removes the
-		// array's NULL entries) but returns NULL for a NULL array. Element matching
-		// uses the type's default btree equality; goopg's text-array representation
-		// compares the formatted element text.
-		if len(x.Args) == 2 {
-			arrD, e1 := evalExprSlot(x.Args[0], slot, ctx)
-			elemD, e2 := evalExprSlot(x.Args[1], slot, ctx)
-			if e1 != nil || e2 != nil {
-				return NullDatum, cmp.Or(e1, e2)
-			}
-			if arrD.IsNull() {
-				return NullDatum, nil
-			}
-			target := ""
-			if !elemD.IsNull() {
-				target = fieldText(ctx, optimizer.ExprType(x.Args[1]), elemD)
-			}
-			out, nulls := []string{}, []bool{}
-			for _, e := range parseTextArrayElems(arrD.StringValue()) {
-				null := !e.Quoted && strings.EqualFold(strings.TrimSpace(e.Text), "NULL")
-				if null == elemD.IsNull() && (null || e.Text == target) {
-					continue
-				}
-				out, nulls = append(out, e.Text), append(nulls, null)
-			}
-			return NewStringDatum(formatTextArrayWithNulls(out, nulls)), nil
-		}
-
-	case "array_dims":
-		// array_dims(anyarray) → text — returns '[1:N]' for a 1-D array of N elements.
-		if len(x.Args) == 1 {
-			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || arrD.IsNull() {
-				return NullDatum, err
-			}
-			elems := parseTextArray(arrD.StringValue())
-			return NewStringDatum(fmt.Sprintf("[1:%d]", len(elems))), nil
-		}
-
-	case "array_ndims":
-		// array_ndims(anyarray) → int — returns 1 for a 1-D array.
-		if len(x.Args) == 1 {
-			arrD, err := evalExprSlot(x.Args[0], slot, ctx)
-			if err != nil || arrD.IsNull() {
-				return NullDatum, err
-			}
-			_ = parseTextArray(arrD.StringValue())
-			return NewIntDatum(1), nil
-		}
+	case "array_remove", "array_replace":
+		return evalArrayReplace(x, slot, ctx)
 
 	case "string_to_array":
 		// string_to_array(string, delimiter [, null_string]) → text[]:
@@ -20214,23 +19901,23 @@ func parseTextArrayElems(s string) []textArrayElem {
 	return parseTextArrayElemsDelim(s, ',')
 }
 
-// parseTextArrayDelim is parseTextArray for an element type whose typdelim
-// is delim (';' for box). An unquoted element ends at delim; after a quoted
-// element either delim or ',' is accepted, because goopg's own array
-// constructor joins quoted elements with ','. M0149-0001k3.
-func parseTextArrayDelim(s string, delim byte) []string {
-	elems := parseTextArrayElemsDelim(s, delim)
-	if elems == nil {
-		return nil
-	}
-	out := make([]string, len(elems))
-	for i, e := range elems {
-		out[i] = e.Text
-	}
-	return out
-}
-
+// parseTextArrayElemsDelim is parseTextArrayElems for an element type whose typdelim is
+// delim (';' for box). After a quoted element ',' is accepted too, because some of goopg's
+// own functions join with it. M0149-0001k3.
 func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
+	if arrayTextIsMultiDim(s) {
+		// The elements of all dimensions, one after the other.
+		if v, err := array.Parse(s, delim); err == nil {
+			elems := make([]textArrayElem, len(v.Elems))
+			for i, e := range v.Elems {
+				elems[i] = textArrayElem{Text: e.Text, Quoted: !e.Null}
+				if e.Null {
+					elems[i].Text = "NULL"
+				}
+			}
+			return elems
+		}
+	}
 	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
 		return []textArrayElem{{Text: s}}
 	}
@@ -20503,6 +20190,39 @@ func castSourceType(x *optimizer.CastExpr, v Datum) catalog.Type {
 	return catalog.Type{Name: x.SourceType}
 }
 
+// castSourceVector is int2[] or oid[] if x casts an int2vector or an oidvector, else "".
+func castSourceVector(x *optimizer.CastExpr, v Datum) string {
+	if s := v.StringValue(); s != "" && s[0] == '{' {
+		return ""
+	}
+	from := strings.ToLower(x.SourceType)
+	if !strings.HasSuffix(from, "vector") && x.Operand != nil {
+		from = strings.ToLower(optimizer.ExprType(x.Operand).Name)
+	}
+	switch from {
+	case "int2vector":
+		return "int2[]"
+	case "oidvector":
+		return "oid[]"
+	case "int2", "int2[]", "oid", "oid[]":
+		// Such vectors as pg_index.indkey are declared as arrays.
+		if s := v.StringValue(); s != "" && strings.Trim(s, "0123456789 ") == "" {
+			return strings.TrimSuffix(from, "[]") + "[]"
+		}
+	}
+	return ""
+}
+
+// vectorArrayText is the array with the elements of an int2vector or oidvector; they
+// count from 0.
+func vectorArrayText(s string) string {
+	f := strings.Fields(s)
+	if len(f) == 0 {
+		return "{}"
+	}
+	return fmt.Sprintf("[0:%d]={%s}", len(f)-1, strings.Join(f, ","))
+}
+
 // looksNested reports whether s can be an array, a record or a range.
 func looksNested(s string) bool {
 	return s != "" && strings.IndexByte("{[(", s[0]) >= 0
@@ -20534,8 +20254,11 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 }
 
 func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
-	if x.Column != nil {
-		return assignTo(ctx, x.Column, v)
+	if x.Elem != nil {
+		return evalArrayCoerce(ctx, x, v)
+	}
+	if x.Assigned != nil {
+		return evalAssignment(ctx, x, v)
 	}
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {
@@ -20543,6 +20266,22 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	}
 	if c != nil {
 		return c.coerce(ctx, v, x)
+	}
+	if v.Kind == KindString && isMultirangeTypeName(ctx, x.TargetType) {
+		if _, isRange := lookupRangeTypeForIO(castSourceType(x, v).Name, ctx); isRange { // multirange_constructor1
+			if v.StringValue() == "empty" {
+				return NewStringDatum("{}"), nil
+			}
+			return NewStringDatum("{" + v.StringValue() + "}"), nil
+		}
+	}
+	if v.Kind == KindString && isGeoTypeName(x.TargetType) {
+		if out, ok, err := geoConvert(v.StringValue(), castSourceType(x, v).Name, x.TargetType); ok {
+			return out, err
+		}
+	}
+	if v.Kind == KindString && strings.EqualFold(x.TargetType, "cidr") && strings.EqualFold(castSourceType(x, v).Name, "inet") {
+		return inetToCidr(v.StringValue())
 	}
 	if v.Kind == KindBool {
 		// bool_int4 is an explicit cast only, so evalCast, which assignments
@@ -20562,11 +20301,26 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	if x.Typmod != 0 && strings.EqualFold(x.TargetType, "interval") {
 		return applyIntervalCastTypmod(ctx, v, x.Typmod, x.Pos())
 	}
+	if strings.HasSuffix(x.TargetType, "[]") && v.Kind == KindString {
+		if from := strings.ToLower(castSourceVector(x, v)); from != "" {
+			v = NewStringDatum(vectorArrayText(v.StringValue()))
+			c := *x
+			c.SourceType, c.Operand = from, nil
+			x = &c
+		}
+	}
 	if to, isArray := strings.CutSuffix(x.TargetType, "[]"); isArray && v.Kind == KindString && !isRegIdentifierTypeName(to) && !isStringTargetType(to) {
 		// The text of the elements of a reg* array is that of oid but for 0.
 		if from := castSourceType(x, v); isRegIdentifierTypeName(from.Name) {
 			if dims, elems, ok := strings.Cut(v.StringValue(), "{"); ok {
 				v = NewStringDatum(dims + "{" + strings.ReplaceAll(elems, "-", "0"))
+			}
+		}
+	}
+	if to, isArray := strings.CutSuffix(x.TargetType, "[]"); isArray && v.Kind == KindString {
+		if from := castSourceType(x, v); from.IsArray || strings.HasSuffix(from.Name, "[]") {
+			if from = elemType(from); convertsElements(from.Name, to) {
+				return castArrayElems(ctx, v.StringValue(), from, to)
 			}
 		}
 	}
@@ -21653,18 +21407,25 @@ func enumUnsafeError(label, typeName string, pos int) error {
 }
 
 // rowCtorElems returns the elements of a row constructor operand: a RowExpr
-// `(a, b)` or a ROW(a, b) call (planned as FuncCall{Name:"row"}). The row of a
-// relation is one value and no constructor.
+// `(a, b)` or a ROW(a, b) call (planned as FuncCall{Name:"row"}).
 func rowCtorElems(e optimizer.Expr) ([]optimizer.Expr, bool) {
 	switch r := e.(type) {
 	case *optimizer.RowExpr:
-		return r.Elems, !r.Whole
+		return r.Elems, true
 	case *optimizer.FuncCall:
 		if !r.Star && strings.EqualFold(r.Name, "row") {
 			return r.Args, true
 		}
 	}
 	return nil, false
+}
+
+// rowConstructor is rowCtorElems without the rows that are one value (RowExpr.Constructor).
+func rowConstructor(e optimizer.Expr) ([]optimizer.Expr, bool) {
+	if r, ok := e.(*optimizer.RowExpr); ok && !r.Constructor {
+		return nil, false
+	}
+	return rowCtorElems(e)
 }
 
 // isRowCompareOp reports whether op is one of the six comparison operators
@@ -21810,106 +21571,6 @@ func evalRowFields(x *optimizer.RowExpr, slot SlotView, ctx *Context) (fields []
 		null = null && fields[i].IsNullExtended()
 	}
 	return fields, null, nil
-}
-
-// recordOperand returns e as a row whose fields can be compared one by one.
-func recordOperand(e optimizer.Expr) (*optimizer.RowExpr, bool) {
-	if r, ok := e.(*optimizer.RowExpr); ok {
-		return r, true
-	}
-	if elems, ok := rowCtorElems(e); ok {
-		return &optimizer.RowExpr{Elems: elems, NotNullElem: -1}, true
-	}
-	return nil, false
-}
-
-// isRecordComparison reports a comparison of two rows with record_eq and
-// record_cmp: at least one of them is a relation's row.
-func isRecordComparison(x *optimizer.BinaryOp) bool {
-	if !isRowCompareOp(x.Op) {
-		return false
-	}
-	_, l := recordOperand(x.Left)
-	_, r := recordOperand(x.Right)
-	return l && r
-}
-
-// evalRecordComparison is record_eq and record_cmp (rowtypes.c): two NULL fields
-// are equal, and a NULL sorts after every value.
-func evalRecordComparison(x *optimizer.BinaryOp, slot SlotView, ctx *Context) (Datum, error) {
-	l, _ := recordOperand(x.Left)
-	r, _ := recordOperand(x.Right)
-	lf, lnull, err := evalRowFields(l, slot, ctx)
-	if err != nil {
-		return Datum{}, err
-	}
-	rf, rnull, err := evalRowFields(r, slot, ctx)
-	if err != nil || lnull || rnull {
-		return NullDatum, err
-	}
-	cmp := 0
-	for i := 0; i < min(len(lf), len(rf)) && cmp == 0; i++ {
-		if ln, rn := lf[i].IsNull(), rf[i].IsNull(); ln || rn {
-			switch {
-			case !rn:
-				cmp = 1
-			case !ln:
-				cmp = -1
-			}
-			continue
-		}
-		if cmp, err = compareRowPair(l.Elems[i], r.Elems[i], lf[i], rf[i]); err != nil {
-			return Datum{}, err
-		}
-	}
-	if cmp == 0 && len(lf) != len(rf) {
-		return Datum{}, &ExecError{Code: "42804", Message: "cannot compare record types with different numbers of columns"}
-	}
-	var res bool
-	switch x.Op {
-	case parser.OpEq:
-		res = cmp == 0
-	case parser.OpNe:
-		res = cmp != 0
-	case parser.OpLt:
-		res = cmp < 0
-	case parser.OpLe:
-		res = cmp <= 0
-	case parser.OpGt:
-		res = cmp > 0
-	case parser.OpGe:
-		res = cmp >= 0
-	}
-	return NewBoolDatum(res), nil
-}
-
-// evalRecordInList is `row IN (row, ...)`, an OR of comparisons
-// (transformAExprIn). ok is false for anything else.
-func evalRecordInList(x *optimizer.InExpr, slot SlotView, ctx *Context) (d Datum, ok bool, err error) {
-	if _, rec := recordOperand(x.Operand); !rec || x.Plan != nil || x.AnyOp != 0 || len(x.List) == 0 {
-		return Datum{}, false, nil
-	}
-	for _, e := range x.List {
-		if _, rec := recordOperand(e); !rec {
-			return Datum{}, false, nil
-		}
-	}
-	null := false
-	for _, e := range x.List {
-		d, err := evalExprSlot(&optimizer.BinaryOp{Op: parser.OpEq, Left: x.Operand, Right: e}, slot, ctx)
-		if err != nil {
-			return Datum{}, true, err
-		}
-		if d.IsNull() {
-			null = true
-		} else if d.BoolValue() {
-			return NewBoolDatum(!x.Negated), true, nil
-		}
-	}
-	if null {
-		return NullDatum, true, nil
-	}
-	return NewBoolDatum(x.Negated), true, nil
 }
 
 // compareRowPair compares two values that are not NULL. Elementwise bpchar
@@ -22635,17 +22296,17 @@ func evalConcat(left, right Datum, pos int, ctx *Context, mode concatMode) (Datu
 		// array || element: append element to array.
 		inner := ls[1 : len(ls)-1]
 		if inner == "" {
-			return NewStringDatum("{" + rs + "}"), nil
+			return NewStringDatum("{" + quoteArrayTextElem(rs) + "}"), nil
 		}
-		return NewStringDatum("{" + inner + "," + rs + "}"), nil
+		return NewStringDatum("{" + inner + "," + quoteArrayTextElem(rs) + "}"), nil
 	}
 	if rsIsArr && !lsIsArr {
 		// element || array: prepend element.
 		inner := rs[1 : len(rs)-1]
 		if inner == "" {
-			return NewStringDatum("{" + ls + "}"), nil
+			return NewStringDatum("{" + quoteArrayTextElem(ls) + "}"), nil
 		}
-		return NewStringDatum("{" + ls + "," + inner + "}"), nil
+		return NewStringDatum("{" + quoteArrayTextElem(ls) + "," + inner + "}"), nil
 	}
 	return NewStringDatum(ls + rs), nil
 }

@@ -90,7 +90,7 @@ func frameVarLiteral(cr *parser.ColumnRef, frame *plpgsqlFrame) (parser.Expr, bo
 		}
 		return typedDatumLiteral(cr.Pos(), frame.values[fi], frame.types[fi]), true
 	}
-	trigRow := frame.trig != nil && (strings.EqualFold(cr.Table, "old") || strings.EqualFold(cr.Table, "new"))
+	trigRow := frame.trig != nil && (cr.Table == "old" || cr.Table == "new")
 	if !trigRow && !frame.isRecordVar(cr.Table) {
 		return nil, false
 	}

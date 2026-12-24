@@ -55,7 +55,7 @@ func runDDL(t *testing.T, ctx *Context, sql string) error {
 	}
 	plan, err := optimizer.Plan(stmts[0], ctx.Catalog)
 	if err != nil {
-		t.Fatalf("Plan(%q): %v", sql, err)
+		return planErrorAsExec(err)
 	}
 	op, err := Build(plan)
 	if err != nil {

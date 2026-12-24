@@ -157,17 +157,15 @@ func createGroupingPaths(u *upperRels, aggNode *Aggregate, having Expr, cat cata
 		return nil, errCouldNotImplementGroupBy()
 	}
 	var whole Node
-	appended, err := addPartitionwiseGroupingPaths(grouped, aggNode, having, cat, cp, ps, tupleFraction)
+	partitionwise, err := addPartitionwiseGroupingPaths(grouped, aggNode, having, cat, cp, ps, tupleFraction)
 	if err != nil {
 		return nil, err
 	}
-	if appended {
-		if p := getCheapestFractionalPath(grouped, tupleFraction); p.Kind == PathAgg {
-			best = p
-		} else {
-			// aggNode still gets the best plan without: an ORDER BY may bring it back.
-			whole, _ = createPlanNode(p)
-		}
+	if partitionwise != nil && partitionwise.Kind == PathAgg {
+		best = partitionwise
+	} else if partitionwise != nil {
+		// aggNode still gets the best plan without: an ORDER BY may bring it back.
+		whole, _ = createPlanNode(partitionwise)
 	}
 	node, _ := createPlanNode(best)
 	built, ok := node.(*Aggregate)

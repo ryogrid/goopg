@@ -69,7 +69,9 @@ func resolveMathCall(fc *FuncCall, called parser.ObjectName, cat catalog.Catalog
 	o := &MathFunction{Name: called.Name, Args: make([]string, len(fc.Args)), Result: c.GoopgTypeName(fn.Result)}
 	for i, a := range fc.Args {
 		o.Args[i] = c.GoopgTypeName(fn.Declared[i])
-		fc.Args[i] = coerceArgument(c, a, given[i].Type, fn.Declared[i])
+		if fc.Args[i], err = coerceArgument(cat, c, a, given[i].Type, fn.Declared[i]); err != nil {
+			return err
+		}
 		if t := paramTyper(cat); t != nil {
 			deduceNode(t, fc.Args[i])
 		}

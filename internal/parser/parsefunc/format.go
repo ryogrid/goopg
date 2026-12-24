@@ -169,10 +169,20 @@ func (c *Catalog) GoopgTypeName(oid uint32) string {
 	if t == nil {
 		Fail("type of an operand")
 	}
-	if t.Subscript == 'a' {
+	if t.Subscript == 'a' && oid != Int2VectorOID && oid != OIDVectorOID {
 		if e := c.Type(t.Elem); e != nil {
 			return e.Name + "[]"
 		}
 	}
 	return t.Name
+}
+
+// IntervalFieldsTypmod is the type modifier of `interval 'x' day to second` and the like.
+func IntervalFieldsTypmod(fields string) (int32, bool) {
+	for mask, name := range intervalFields {
+		if name != "" && strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(fields)) {
+			return mask<<16 | 0xffff, true
+		}
+	}
+	return -1, false
 }

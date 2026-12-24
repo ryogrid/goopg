@@ -141,7 +141,6 @@ func newRelPrivate(c *optimizer.FdwRelContext) (*relPrivate, error) {
 		Rels:       []rexpr.Rel{p.scopeRel(c, 0)},
 		Settings:   ctx.FdwSetting,
 		Now:        ctx.Now,
-		Bound:      boundParams(ctx, c.Env.Cat),
 		ParamTypes: map[int]uint32{},
 	}
 	return p, nil
@@ -157,29 +156,6 @@ var lockStrengths = map[optimizer.LockStrength]LockStrength{
 	optimizer.LockStrengthForShare:       LockForShare,
 	optimizer.LockStrengthForNoKeyUpdate: LockForNoKeyUpdate,
 	optimizer.LockStrengthForUpdate:      LockForUpdate,
-}
-
-// boundParams supplies the values of $n: a statement with a foreign scan is
-// planned for each execution, so its plan is a custom plan.
-func boundParams(ctx *executor.Context, cat catalog.Catalog) func(int) (rexpr.ParamValue, bool) {
-	if mode, _ := ctx.FdwSetting("plan_cache_mode"); mode == "force_generic_plan" || len(ctx.Params) == 0 {
-		return nil
-	}
-	params := ctx.Params
-	return func(id int) (rexpr.ParamValue, bool) {
-		if id < 1 || id > len(params) {
-			return rexpr.ParamValue{}, false
-		}
-		d := params[id-1]
-		if d.IsNull() {
-			// Folding would leave a condition without columns, which upstream
-			// checks before the scan and goopg after it. The remote server
-			// can use it as it is.
-			return rexpr.ParamValue{}, false
-		}
-		text, err := executor.ForeignOutput(ctx, optimizer.DeclaredParamType(cat, id), d)
-		return rexpr.ParamValue{Text: text}, err == nil
-	}
 }
 
 // GetForeignRelSize is postgresGetForeignRelSize.
@@ -434,27 +410,35 @@ func (p *relPrivate) remoteSortKeys(c *optimizer.FdwRelContext, keys []optimizer
 	}
 	var out []SortKey
 	for _, k := range keys {
-		n, reason := scope.Resolve(k.Expr)
+		n, reason := scope.Resolve(optimizer.SortOperand(k.Expr))
 		if _, isConst := n.(*rexpr.Const); isConst && reason == "" {
 			continue // what a member of UNION ALL has for the column
 		}
 		if reason != "" || !p.hasVar(n) || containVolatileFunctions(p.cat, n) {
 			return nil, false
 		}
-		lt, _, gt, ok := p.cat.SortOperators(n.Type())
-		if !ok || !IsForeignSortKey(p.cat, p.rel, n, btreeFamily) {
+		op, family, ok := p.sortOperator(k, n)
+		if !ok || !IsForeignSortKey(p.cat, p.rel, n, family) {
 			return nil, false
 		}
 		if p.isConstant(n) || slices.ContainsFunc(out, func(o SortKey) bool { return rexpr.Equal(o.Expr, n) }) {
 			continue
 		}
-		key := SortKey{Expr: n, SortOp: lt, NullsFirst: k.NullsFirst}
-		if !k.SortAsc {
-			key.SortOp = gt
-		}
-		out = append(out, key)
+		out = append(out, SortKey{Expr: n, SortOp: op, NullsFirst: k.NullsFirst})
 	}
 	return out, true
+}
+
+// sortOperator returns the operator of a pathkey and its operator family.
+func (p *relPrivate) sortOperator(k optimizer.PathKey, n rexpr.Node) (op, family uint32, ok bool) {
+	if u, ok := k.Expr.(*optimizer.SortUsing); ok {
+		return u.Op, u.Family, true
+	}
+	lt, _, gt, ok := p.cat.SortOperators(n.Type())
+	if !k.SortAsc {
+		lt = gt
+	}
+	return lt, btreeFamily, ok
 }
 
 // btreeFamily stands for the operator family of a default sort order. Only
