@@ -11660,6 +11660,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err != nil {
 			return nil, err
 		}
+		if err := checkArrayOperator(agg.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
+			return nil, err
+		}
 		lv, rv = coerceComparisonOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	case *parser.RowExpr:
@@ -11755,7 +11758,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArrayOperator(agg.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(agg.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -12372,6 +12375,9 @@ func resolveInListAfterAggregate(x *parser.InExpr, agg *aggregateSurface) (Expr,
 		out.List[i] = r
 	}
 	if err := checkAnyAllArrayOperand(x, out.List); err != nil {
+		return nil, err
+	}
+	if err := checkArrayList(agg.cat, x, op, out.List); err != nil {
 		return nil, err
 	}
 	return coerceInList(out), nil
@@ -20159,6 +20165,11 @@ func planInExpr(x *parser.InExpr, ctx *resolveContext) (Expr, error) {
 		if err := checkAnyAllArrayOperand(x, out.List); err != nil {
 			return nil, err
 		}
+		if ctx != nil {
+			if err := checkArrayList(ctx.cat, x, op, out.List); err != nil {
+				return nil, err
+			}
+		}
 		return coerceInList(out), nil
 	}
 	return out, nil
@@ -21108,7 +21119,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArrayOperator(ctx.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(ctx.cat, x.Pos(), x.Op, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -21402,6 +21413,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		rv, err := resolveExpr(x.Right, ctx)
 		if err != nil {
+			return nil, err
+		}
+		if err := checkArrayOperator(ctx.cat, x.Pos(), parser.OpEq, lv, rv); err != nil {
 			return nil, err
 		}
 		lv, rv = coerceComparisonOperands(lv, rv)
