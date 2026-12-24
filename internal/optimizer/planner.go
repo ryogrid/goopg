@@ -156,9 +156,16 @@ func planPanicAsError(err *error) {
 // param-slot space for the whole statement (nested planSelect calls
 // must not each run it, or slot IDs would collide across levels).
 func Plan(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
+	return PlanWithSettings(stmt, cat, NestedPlannerSettings(cat))
+}
+
+// NestedPlannerSettings are the settings for a statement without a session's
+// planner settings, such as one in a function: the defaults, but literals are
+// read as the session of cat does.
+func NestedPlannerSettings(cat catalog.Catalog) PlannerSettings {
 	settings := DefaultPlannerSettings()
 	settings.readLiteralSettings(cat)
-	return PlanWithSettings(stmt, cat, settings)
+	return settings
 }
 
 // PlanWithSettings is Plan with an explicit per-statement planner context.
