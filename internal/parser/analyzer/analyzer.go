@@ -530,6 +530,16 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 	// INSERT … SELECT: analyze the SELECT sub-statement and skip VALUES checks.
 	// Pass cteCtx as parent so the SELECT sees modifying CTE names.
 	if s.Select != nil {
+		// checkInsertTargets comes first.
+		if _, err := resolveInsertTargetColumns(tbl, cat, s); err != nil {
+			return err
+		}
+		for i, name := range s.Columns {
+			whole := i >= len(s.ColumnPaths) || len(s.ColumnPaths[i]) == 0
+			if at := slices.Index(s.Columns, name); whole && at < i && i < len(s.ColumnPos) && (at >= len(s.ColumnPaths) || len(s.ColumnPaths[at]) == 0) {
+				return analyzeError(s.ColumnPos[i], "42701", fmt.Sprintf("column %q specified more than once", name))
+			}
+		}
 		return analyzeSelectWithParent(s.Select, cat, cteCtx)
 	}
 	if len(s.Rows) == 0 {
