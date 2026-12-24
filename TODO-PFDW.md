@@ -350,6 +350,8 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-51 (done) A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
 - [x] P15-57 (done) The branches of UNION, INTERSECT and EXCEPT were compared without a conversion to their common type: `text UNION char(n)` kept duplicates, `date UNION integer` was no error; the same for WITH RECURSIVE
 - [x] P15-58 (done) An EXISTS inside IN or = ANY took the table of the outer query if both have the same name: rows were missing
+- [x] P15-59 (done) A merge LEFT or ANTI join returned the rows with a NULL in a key at the end: wrong ORDER BY, groups returned twice
+- [x] P18-13 (done) A foreign join below a local join lost its ORDER BY, and a column that only a derived equality reads was fetched as NULL (found by random statements)
 - [x] P15-43 `int[] = array[1,2]` fails with "operator does not exist: integer = int8[]"
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
