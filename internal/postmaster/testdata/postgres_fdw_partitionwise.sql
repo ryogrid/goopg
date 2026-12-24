@@ -54,6 +54,21 @@ SELECT * FROM o WHERE id IN (103, 104)
 SELECT * FROM o WHERE id BETWEEN 105 AND 108 ORDER BY id
 # a condition goes into a subquery that is joined
 SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x USING (id) WHERE id = 7
+# a parameter leaves one partition to change
+PREPARE u(int) AS UPDATE o SET cust = cust + 1 WHERE id = $1 RETURNING id, cust
+PREPARE d(int) AS DELETE FROM i WHERE id = $1 AND line = 2 RETURNING *
+PREPARE uj(int) AS UPDATE o SET cust = i.line FROM i WHERE o.id = $1 AND i.id = o.id AND i.line = 1 RETURNING o.id, o.cust
+EXECUTE u(8)
+EXECUTE u(208)
+EXECUTE u(1000)
+EXECUTE d(109)
+EXECUTE uj(13)
+# PostgreSQL 18.3 crashes in a generic plan if the first partition is left out
+SET plan_cache_mode = force_generic_plan
+EXPLAIN (COSTS OFF) EXECUTE u(8)
+EXPLAIN (COSTS OFF) EXECUTE d(9)
+EXPLAIN (COSTS OFF) EXECUTE uj(12)
+RESET plan_cache_mode
 # a constant reaches the relation of EXISTS
 SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 7
 SELECT o.id FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 8

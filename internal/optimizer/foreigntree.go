@@ -47,6 +47,9 @@ type ModifyTree struct {
 	root   *catalog.Table
 	op     ForeignOp
 	oldRow bool // foreign members return copies of their rows
+	// Pruned says that List lacks members which initial pruning took out of the
+	// Append below. Only EXPLAIN has such a tree.
+	Pruned bool
 }
 
 func modifyTreeAt(n Node) *ModifyTree {

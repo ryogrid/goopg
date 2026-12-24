@@ -363,7 +363,22 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 	}
 	r := newPlanRewriter(func(e Expr, _ int) (Expr, bool) { return e, false })
 	r.flat = true
+	gone := map[Node]bool{}
 	r.node1 = func(n Node) Node {
+		switch x := n.(type) {
+		case *Update:
+			if t := r.withoutMembers(x.Tree, gone); t != x.Tree {
+				cp := *x
+				cp.Tree = t
+				return &cp
+			}
+		case *Delete:
+			if t := r.withoutMembers(x.Tree, gone); t != x.Tree {
+				cp := *x
+				cp.Tree = t
+				return &cp
+			}
+		}
 		so, ok := n.(*SetOp)
 		if !ok || so.Prune == nil {
 			return n
@@ -372,7 +387,7 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 		if left == nil {
 			return n
 		}
-		out, _ := removeMembers(so, left)
+		out, _ := removeMembers(so, left, gone)
 		return out
 	}
 	out = r.node(root, 0)
@@ -384,14 +399,39 @@ func PruneInitially(root Node, env partition.Env) (out Node, moved func(any) any
 	}
 }
 
+// withoutMembers leaves out the targets whose scans are gone, but not all of them
+// (ExecInitModifyTable).
+func (r *planRewriter) withoutMembers(t *ModifyTree, gone map[Node]bool) *ModifyTree {
+	if t == nil || len(gone) == 0 {
+		return t
+	}
+	left := slices.DeleteFunc(slices.Clone(t.List), func(m ModifyMember) bool {
+		at := m.Scan
+		if x, ok := r.seen[levelKey{at, 0}]; ok {
+			at = x.(Node)
+		}
+		return gone[at]
+	})
+	if len(left) == 0 {
+		left = t.List[:1]
+	}
+	if len(left) == len(t.List) {
+		return t
+	}
+	cp := *t
+	cp.List, cp.Pruned = left, true
+	return &cp
+}
+
 // removeMembers takes the scans of other partitions than those of left out of the
-// Append so, and returns whether something of it is left.
-func removeMembers(so *SetOp, left partitionSet) (*SetOp, bool) {
+// Append so, and returns whether something of it is left. gone gets the nodes
+// below those it takes out.
+func removeMembers(so *SetOp, left partitionSet, gone map[Node]bool) (*SetOp, bool) {
 	cp := *so
 	some := false
 	for i, side := range []*Node{&cp.Left, &cp.Right} {
 		if l, ok := (*side).(*SetOp); ok {
-			sub, any := removeMembers(l, left)
+			sub, any := removeMembers(l, left, gone)
 			*side = sub
 			if (len(l.MergeKeys) > 0) == (len(so.MergeKeys) > 0) {
 				cp.SubplansRemoved += sub.SubplansRemoved // a link of the same Append
@@ -405,6 +445,7 @@ func removeMembers(so *SetOp, left partitionSet) (*SetOp, bool) {
 		if tbl := memberTable(*side); tbl != nil && !left.has(tbl) {
 			cp.SubplansRemoved++
 			cp.removed[i] = true
+			forEachPlanNodeDeep(*side, func(n Node) { gone[n] = true })
 			continue
 		}
 		some = true

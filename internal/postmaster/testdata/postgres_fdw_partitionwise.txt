@@ -253,6 +253,50 @@ SELECT o.note, x.c FROM o JOIN (SELECT id, count(*) AS c FROM i GROUP BY id) x U
   s1: SELECT id FROM r.i1 WHERE ((id = 7))
   s1: SELECT id, note FROM r.o1 WHERE ((id = 7))
   = o7|2
+# a parameter leaves one partition to change
+PREPARE u(int) AS UPDATE o SET cust = cust + 1 WHERE id = $1 RETURNING id, cust
+PREPARE d(int) AS DELETE FROM i WHERE id = $1 AND line = 2 RETURNING *
+PREPARE uj(int) AS UPDATE o SET cust = i.line FROM i WHERE o.id = $1 AND i.id = o.id AND i.line = 1 RETURNING o.id, o.cust
+EXECUTE u(8)
+  = 8|2
+  s1: UPDATE r.o1 SET cust = (cust + 1) WHERE ((id = 8)) RETURNING id, cust
+EXECUTE u(208)
+  = 208|6
+EXECUTE u(1000)
+EXECUTE d(109)
+  s2: DELETE FROM r.i2 WHERE ((id = 109)) AND ((line = 2)) RETURNING id, line, qty
+EXECUTE uj(13)
+  s1: SELECT id, cust, note FROM r.o1 WHERE ((id = 13)) FOR UPDATE
+  s1: SELECT id, line, qty FROM r.i1 WHERE ((id = 13)) AND ((line = 1))
+  = 13|1
+  s1: UPDATE r.o1 SET cust = $2 WHERE ctid = $1 RETURNING id, cust [$1 = '(0,13)', $2 = '1']
+  s1: DEALLOCATE pgsql_fdw_prep_4
+# PostgreSQL 18.3 crashes in a generic plan if the first partition is left out
+SET plan_cache_mode = force_generic_plan
+EXPLAIN (COSTS OFF) EXECUTE u(8)
+  = Update on o
+  =   Foreign Update on o1 o_1
+  =   ->  Append
+  =         Subplans Removed: 2
+  =         ->  Foreign Update on o1 o_1
+EXPLAIN (COSTS OFF) EXECUTE d(9)
+  = Delete on i
+  =   Foreign Delete on i1 i_1
+  =   ->  Append
+  =         Subplans Removed: 2
+  =         ->  Foreign Delete on i1 i_1
+EXPLAIN (COSTS OFF) EXECUTE uj(12)
+  = Update on o
+  =   Foreign Update on o1 o_1
+  =   ->  Nested Loop
+  =         ->  Append
+  =               Subplans Removed: 2
+  =               ->  Foreign Scan on o1 o_1
+  =         ->  Materialize
+  =               ->  Append
+  =                     Subplans Removed: 2
+  =                     ->  Foreign Scan on i1 i_1
+RESET plan_cache_mode
 # a constant reaches the relation of EXISTS
 SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.id = o.id) AND o.id = 7
   s1: SELECT r#1.id FROM r.o1 r#1 WHERE ((r#1.id = 7)) AND EXISTS (SELECT NULL FROM r.i1 r#2 WHERE ((r#2.id = 7)))
