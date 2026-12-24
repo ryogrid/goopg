@@ -609,7 +609,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				// Infer result column types and undeclared parameter types by planning/walking.
 				if ectx.Catalog != nil {
-					if plan, planErr := planPrepared(ps.Query, declaredParamTypes(declared)); interruptedPlanning(planErr) {
+					if plan, planErr := planPrepared(ps.Query, declaredParamTypes(declared)); interruptedPlanning(planErr) || optimizer.IsLiteralError(planErr) {
 						prepStmts.Delete(ps.Name)
 						return s.writePlanError(w, planErr)
 					} else if planErr == nil {

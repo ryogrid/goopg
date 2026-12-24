@@ -80,7 +80,7 @@ func removeOneUselessLeftJoin(s *parser.SelectStmt, cat catalog.Catalog) (*parse
 		for k, j := range it.Joins {
 			flatIdx := pos
 			pos++
-			if !leftJoinIsRemovable(s, ci, k, j, tableMap, cat) {
+			if !leftJoinIsRemovable(s, ci, k, j, tableMap, cat) || hasInvalidLiteral(j.On, tableMap, cat) {
 				continue
 			}
 			out := *s
