@@ -4692,8 +4692,7 @@
                      Output: i_3.qty, i_3.ctid, i_3.oid, i_3.*, i_3.tableoid
                      Remote SQL: SELECT oid, line, sku, qty, price, ctid FROM public.items
          ->  Hash
--              Output: o.oid, o.ctid, ((o.*)::orders), o.tableoid
-+              Output: o.oid, o.ctid, o.*, o.tableoid
+               Output: o.oid, o.ctid, ((o.*)::orders), o.tableoid
                ->  Append
                      ->  Foreign Scan on public.orders_1 o_1
                            Output: o_1.oid, o_1.ctid, o_1.*, o_1.tableoid

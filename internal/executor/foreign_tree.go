@@ -73,13 +73,17 @@ func (t *changeTree) open(ctx *Context) error {
 
 // locals are the local members. What the scans read is locked with the plan.
 func (t *changeTree) locals(ctx *Context, target *catalog.Table) ([]*dmlMember, error) {
-	return dmlMembersOf(ctx, target, localMembers(t.plan), nil)
+	var pruned map[uint32]bool
+	if len(t.plan.List) > 1 {
+		pruned = prunedPartitions(ctx, t.from)
+	}
+	return dmlMembersOf(ctx, target, localMembers(t.plan, pruned), nil)
 }
 
-func localMembers(t *optimizer.ModifyTree) []*catalog.Table {
+func localMembers(t *optimizer.ModifyTree, pruned map[uint32]bool) []*catalog.Table {
 	var out []*catalog.Table
 	for _, m := range t.List {
-		if m.Foreign == nil {
+		if m.Foreign == nil && !pruned[m.Table.OID] {
 			out = append(out, m.Table)
 		}
 	}

@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"slices"
+
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -173,6 +175,17 @@ func deformScanVisit(e optimizer.Expr, visit func(idx int)) bool {
 		}
 		for _, it := range x.List {
 			if !deformScanVisit(it, visit) {
+				return false
+			}
+		}
+		return true
+	case *optimizer.CaseExpr:
+		parts := []optimizer.Expr{x.Operand, x.Else}
+		for _, w := range x.Whens {
+			parts = append(parts, w.When, w.Then)
+		}
+		for _, p := range parts {
+			if p != nil && !deformScanVisit(p, visit) {
 				return false
 			}
 		}
@@ -393,6 +406,12 @@ func deformProjectBelow(p *optimizer.Project, incoming int, live []bool) int {
 			}
 		}
 	}
+	if w := rowMarksFrom(p.Child); w >= 0 {
+		targets = slices.DeleteFunc(slices.Clone(targets), func(e optimizer.Expr) bool {
+			c, ok := e.(*optimizer.ColumnRef)
+			return ok && c.Index >= w
+		})
+	}
 	if isIdentityProject(p) {
 		// Identity targets are genuine consumers in child-output
 		// space (a root SELECT a,b reads columns 0..1 of the leaf
@@ -414,6 +433,23 @@ func deformProjectBelow(p *optimizer.Project, incoming int, live []bool) int {
 	// lineitem column order makes TPC-H Q17's probe projection
 	// reordered, so all 16 columns were deformed and cloned per row.
 	return deformFoldRefs(deformBoundNone, targets...)
+}
+
+// rowMarksFrom is where the junk columns with the identity of the row begin in the
+// output of a scan, or -1. They are not in the tuple, so they need no deforming.
+func rowMarksFrom(n optimizer.Node) int {
+	for {
+		f, ok := n.(*optimizer.Filter)
+		if !ok {
+			break
+		}
+		n = f.Child
+	}
+	switch n.(type) {
+	case *optimizer.SeqScan, *optimizer.IndexScan, *optimizer.BitmapHeapScan:
+		return slices.IndexFunc(n.Output(), func(c optimizer.SchemaColumn) bool { return c.Resjunk })
+	}
+	return -1
 }
 
 // projectLiveSet marks the targets of p that its consumers read, or returns
