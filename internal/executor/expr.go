@@ -8408,28 +8408,18 @@ func ageClock(e optimizer.Expr, d Datum, zone *time.Location) time.Time {
 	return t
 }
 
-// buildIndexDefString delegates to catalog.BuildIndexDef. M0097-0023.
-func buildIndexDefString(ctx *Context, idx *catalog.Index) string {
-	if isOwnTempSchema(ctx, idx.Schema) {
-		own := *idx
-		own.Schema = "pg_temp" // get_namespace_name_or_temp
-		idx = &own
-	}
-	return catalog.BuildIndexDef(idx)
-}
-
 // buildConstraintDefString builds the pg_get_constraintdef text for a
 // UNIQUE, PRIMARY KEY, or EXCLUDE constraint backed by idx. M0097-0023.
-func buildConstraintDefString(idx *catalog.Index) string {
+func buildConstraintDefString(ctx *Context, idx *catalog.Index, pretty bool) string {
 	if idx.IsExclusion {
 		// EXCLUDE USING method (col WITH op) [INCLUDE (cols)]
 		var pairs []string
-		for _, col := range idx.Columns {
+		for i := range idx.Columns {
 			op := idx.ExclusionOp
 			if op == "" {
 				op = "="
 			}
-			pairs = append(pairs, pgQuoteIdent(col)+" WITH "+op)
+			pairs = append(pairs, indexColumnText(ctx, idx, i+1, pretty)+" WITH "+op)
 		}
 		def := "EXCLUDE USING " + idx.Method + " (" + strings.Join(pairs, ", ") + ")"
 		if len(idx.IncludeColumns) > 0 {
@@ -8440,7 +8430,7 @@ func buildConstraintDefString(idx *catalog.Index) string {
 		// (ruleutils.c:1564) after the operator/INCLUDE list and BEFORE the
 		// DEFERRABLE clauses that the shared tail adds. DU-002 slice 310.
 		if idx.PredicateString != "" {
-			def += " WHERE (" + idx.PredicateString + ")"
+			def += " WHERE (" + predicateText(ctx, idx.Table, idx.PredicateString, pretty) + ")"
 		}
 		// DEFERRABLE [INITIALLY DEFERRED] — ruleutils.c appends ` DEFERRABLE` for a
 		// deferrable EXCLUDE constraint (after the WHERE predicate, which goopg does
@@ -8608,12 +8598,13 @@ func fkActionClause(a parser.FKAction) string {
 // or REFERENCING transition-table clauses, so neither is emitted.
 // DU-002 slice 319.
 func buildTriggerDefString(tbl *catalog.Table, trig catalog.Trigger) string {
-	return triggerDef(tbl, trig, nil, nil)
+	return triggerDef(tbl, trig, nil, nil, "")
 }
 
 // triggerDef is buildTriggerDefString with a table or a function without its
-// schema if the schema is on the search path given for it.
-func triggerDef(tbl *catalog.Table, trig catalog.Trigger, tablePath, functionPath []string) string {
+// schema if the schema is on the search path given for it. when is the text of
+// the WHEN condition, "" for the plain one.
+func triggerDef(tbl *catalog.Table, trig catalog.Trigger, tablePath, functionPath []string, when string) string {
 	var b strings.Builder
 	// A CONSTRAINT TRIGGER deparses as `CREATE CONSTRAINT TRIGGER` (ruleutils.c
 	// pg_get_triggerdef_worker, gated on a valid tgconstraint). DU-002 slice 327.
@@ -8730,7 +8721,10 @@ func triggerDef(tbl *catalog.Table, trig catalog.Trigger, tablePath, functionPat
 	// pair → `WHEN ((new.b <> old.b))`. DU-002 slice 329.
 	if trig.WhenExpr != nil {
 		b.WriteString("WHEN (")
-		b.WriteString(triggerWhenSQL(trig.WhenExpr, trig.WhenSQL))
+		if when == "" {
+			when = triggerWhenSQL(trig.WhenExpr, trig.WhenSQL)
+		}
+		b.WriteString(when)
 		b.WriteString(") ")
 	}
 	fnSchema := trig.FuncSchema
@@ -8772,7 +8766,11 @@ func buildRuleDefString(ctx *Context, tbl *catalog.Table, r catalog.RuleInfo, pr
 	var b strings.Builder
 	fmt.Fprintf(&b, "CREATE RULE %s AS\n    ON %s TO %s", pgQuoteIdent(r.Name), r.Event, name)
 	if r.Qual != "" {
-		b.WriteString("\n   WHERE " + r.Qual)
+		qual, _, ok := tableExprPrinter(ctx, tbl, pretty, "old", "new").printSQL(r.Qual)
+		if !ok {
+			qual = r.Qual
+		}
+		b.WriteString("\n   WHERE " + qual)
 	}
 	b.WriteString(" DO ")
 	if r.Instead {
@@ -12014,7 +12012,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 			pretty = pv.Kind != KindBool || pv.BoolValue()
 		}
-		if txt, ok := deparseViewDef(view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
+		if txt, ok := deparseViewDef(ctx, view, im, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid), relationVisibleFunc(ctx, im), pretty); ok {
 			return NewStringDatum(displayOperators(ctx, txt)), nil
 		}
 		def := view.ViewDef
@@ -13548,12 +13546,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// pg_get_indexdef(indexrelid) → text — reconstructs CREATE INDEX DDL.
 		// M0097-0023. The 3-arg form pg_get_indexdef(indexrelid, colno,
 		// pretty) is pg_get_indexdef_ext (ruleutils.c:1198-1217): colno == 0
-		// behaves exactly like the 1-arg form; colno != 0 selects just the
+		// stands for the whole index; colno != 0 selects just the
 		// Nth index attribute's bare column name/expression with none of the
-		// CREATE INDEX decoration (catalog.BuildIndexDefColumn). `pretty`
-		// (3rd arg) only affects real PG's line-wrapping of long expression
-		// text (PRETTYFLAG_INDENT) — goopg has no multi-line expression
-		// deparse, so it is parsed but has no observable effect. M0134-0002
+		// CREATE INDEX decoration (catalog.BuildIndexDefColumn). M0134-0002
 		// C19.
 		if len(x.Args) < 1 {
 			return NullDatum, nil
@@ -13584,14 +13579,22 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 			}
 		}
+		pretty := false
+		if len(x.Args) >= 3 {
+			d, err := evalExprSlot(x.Args[2], slot, ctx)
+			if err != nil || d.IsNull() {
+				return NullDatum, err
+			}
+			pretty = d.BoolValue()
+		}
 		for _, idx := range ctx.Catalog.AllIndexes(catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
 			if idx.OID != targetOID {
 				continue
 			}
 			if colno != 0 {
-				return NewStringDatum(displayOperators(ctx, catalog.BuildIndexDefColumn(idx, colno))), nil
+				return NewStringDatum(displayOperators(ctx, indexColumnText(ctx, idx, colno, pretty))), nil
 			}
-			return NewStringDatum(displayOperators(ctx, buildIndexDefString(ctx, idx))), nil
+			return NewStringDatum(displayOperators(ctx, buildIndexDefString(ctx, idx, pretty))), nil
 		}
 		return NullDatum, nil
 
@@ -13733,11 +13736,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			if obj, ok := im.StatisticsByOID(targetOID); ok {
-				def := im.BuildStatisticsObjDef(obj, ctxSeqDBOid(ctx))
+				tbl, found := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
+				def := im.BuildStatisticsObjDef(statisticsTexts(ctx, obj, tbl), ctxSeqDBOid(ctx))
 				if def == "" {
 					return NullDatum, nil
 				}
-				if tbl, ok := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx)); ok {
+				if found {
 					if at := strings.LastIndex(def, " FROM "); at >= 0 {
 						def = def[:at] + " FROM " + displayRelation(ctx, im, tbl)
 					}
@@ -13767,7 +13771,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		}
 		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
 			if obj, ok := im.StatisticsByOID(targetOID); ok {
-				def := im.BuildStatisticsObjDefColumns(obj)
+				tbl, _ := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
+				def := im.BuildStatisticsObjDefColumns(statisticsTexts(ctx, obj, tbl))
 				if def == "" {
 					return NullDatum, nil
 				}
@@ -13775,6 +13780,29 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			}
 		}
 		return NullDatum, nil
+
+	case "pg_get_statisticsobjdef_expressions":
+		if len(x.Args) < 1 {
+			return NullDatum, nil
+		}
+		arg, err := evalExprSlot(x.Args[0], slot, ctx)
+		if err != nil || arg.IsNull() {
+			return NullDatum, err
+		}
+		im := catalog.BaseInMemory(ctx.Catalog)
+		if im == nil {
+			return NullDatum, nil
+		}
+		obj, ok := im.StatisticsByOID(uint32(arg.Int))
+		if !ok || len(obj.Exprs) == 0 {
+			return NullDatum, nil
+		}
+		tbl, _ := im.LookupTableByOID(obj.TableOID, ctxSeqDBOid(ctx))
+		texts := make([]string, len(obj.Exprs))
+		for i, sql := range obj.Exprs {
+			texts[i] = displayOperators(ctx, predicateText(ctx, tbl, sql, false))
+		}
+		return NewStringDatum(formatTextArray(texts)), nil
 
 	case "pg_get_ruledef", "pg_get_ruledef_ext":
 		if len(x.Args) < 1 {
@@ -13854,7 +13882,8 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 						trig.FuncName, trig.FuncSchema = r.Name, r.Schema
 					}
 					path := searchPathSchemas(ctx)
-					return NewStringDatum(displayOperators(ctx, triggerDef(tbl, trig, path[:len(path)*pretty], path))), nil
+					when, _, _ := tableExprPrinter(ctx, tbl, pretty == 1, "old", "new").print(trig.WhenExpr)
+					return NewStringDatum(displayOperators(ctx, triggerDef(tbl, trig, path[:len(path)*pretty], path, when))), nil
 				}
 			}
 		}
@@ -13897,7 +13926,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if idx.OID != targetOID || (!idx.IsConstraint && !idx.IsExclusion) {
 				continue
 			}
-			return NewStringDatum(displayOperators(ctx, buildConstraintDefString(idx))), nil
+			return NewStringDatum(displayOperators(ctx, buildConstraintDefString(ctx, idx, pretty))), nil
 		}
 		// CHECK constraints are not index-backed; they live in the owning
 		// table's NamedChecks. pg_dump's getTableConstraints query selects
@@ -13912,7 +13941,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if nc.OID == 0 || nc.OID != targetOID {
 						continue
 					}
-					def := displayOperators(ctx, renderCheckPredicate(nc.Expr, pretty))
+					def := displayOperators(ctx, checkText(ctx, tbl, nc.Expr, pretty))
 					if nc.NoInherit {
 						def += " NO INHERIT"
 					}
@@ -13978,10 +14007,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 					if ck.OID == 0 || ck.OID != targetOID {
 						continue
 					}
-					if len(ck.InValues) > 0 {
-						return NewStringDatum("CHECK ((" + ck.Expr + "))"), nil
-					}
-					return NewStringDatum(displayOperators(ctx, renderDomainCheckPredicate(ck.Expr, pretty))), nil
+					return NewStringDatum(displayOperators(ctx, domainCheckText(ctx, d.Base, ck.Expr, pretty))), nil
 				}
 			}
 		}
@@ -14095,7 +14121,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if !found || tbl.PartitionMethod == "" {
 			return NullDatum, nil
 		}
-		return NewStringDatum(displayOperators(ctx, PartitionKeyDef(tbl))), nil
+		return NewStringDatum(displayOperators(ctx, partitionKeyDef(tbl, tableExprPrinter(ctx, tbl, false)))), nil
 
 	case "pg_get_expr":
 		// pg_get_expr(tree pg_node_tree, relation oid [, pretty bool]) → text
@@ -14125,15 +14151,30 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 						return NewStringDatum(s), nil
 					}
 				}
+				pretty := false
 				if len(x.Args) == 3 {
-					pretty, err := evalExprSlot(x.Args[2], slot, ctx)
-					if err != nil || pretty.IsNull() {
+					d, err := evalExprSlot(x.Args[2], slot, ctx)
+					if err != nil || d.IsNull() {
 						return NullDatum, err
 					}
-					// The pretty form has no parentheses around the whole.
-					if pretty.BoolValue() && text[0] == '(' && matchingParen(text, 0) == len(text)-1 {
-						text = text[1 : len(text)-1]
+					pretty = d.BoolValue()
+				}
+				if len(x.Args) >= 2 {
+					rel, err := evalExprSlot(x.Args[1], slot, ctx)
+					if err != nil {
+						return Datum{}, err
 					}
+					var tbl *catalog.Table
+					if im := catalog.BaseInMemory(ctx.Catalog); im != nil && !rel.IsNull() {
+						tbl, _ = im.LookupTableByOID(uint32(rel.Int), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+					}
+					if shown, ok := tableExprPrinter(ctx, tbl, pretty).printList(text); ok {
+						return NewStringDatum(displayOperators(ctx, shown)), nil
+					}
+				}
+				// The pretty form has no parentheses around the whole.
+				if pretty && text[0] == '(' && matchingParen(text, 0) == len(text)-1 {
+					text = text[1 : len(text)-1]
 				}
 				return NewStringDatum(displayOperators(ctx, text)), nil
 			}
@@ -22744,7 +22785,10 @@ func splitTextToArray(input string, sep Datum, nullStr *string) ([]string, []boo
 // of partitioned tbl ("RANGE (a)", "LIST ((a + 1) text_ops)", …). It is also
 // the form goopg persists the partition key in (pg_partitioned_table
 // partexprs), re-read by ParsePartitionKeyDef at startup. M0149-0061k.
-func PartitionKeyDef(tbl *catalog.Table) string {
+func PartitionKeyDef(tbl *catalog.Table) string { return partitionKeyDef(tbl, nil) }
+
+// partitionKeyDef is PartitionKeyDef with expressions printed by p.
+func partitionKeyDef(tbl *catalog.Table, p *exprPrinter) string {
 	numKeys := len(tbl.PartitionKey)
 	if n := len(tbl.PartitionKeyExprs); n > numKeys {
 		numKeys = n
@@ -22776,7 +22820,14 @@ func PartitionKeyDef(tbl *catalog.Table) string {
 			// of real pg_dump 18.3's `RANGE ((((a + b) * c)))` (verified
 			// byte-identical). The opclass/collation suffixes below are appended
 			// AFTER the wrap, matching PG's append order (DU-002 slice 300).
-			if f, isFunc := keyExpr.(*parser.FuncCall); !isFunc || f.Operator != nil {
+			f, isFunc := keyExpr.(*parser.FuncCall)
+			isFunc = isFunc && f.Operator == nil
+			if p != nil {
+				if text, function, ok := p.print(keyExpr); ok {
+					part, isFunc = text, function
+				}
+			}
+			if !isFunc {
 				part = "(" + part + ")"
 			}
 		} else {

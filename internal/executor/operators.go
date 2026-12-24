@@ -235,7 +235,7 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// pg_attrdef must list the connecting database's own tables'
 			// column defaults, not always DefaultDBOid's — mirrors the
 			// pg_index branch above. M0122-0007 4e follow-up 27.
-			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgAttrdefRows())
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, shownAttrdefRows(ctx, ctx.PgAttrdefRows()))
 		} else if tbl.Name == "pg_depend" && ctx != nil && ctx.PgDependRows != nil {
 			// pg_depend must list the connecting database's own dependency
 			// rows, not always DefaultDBOid's — mirrors the pg_attrdef

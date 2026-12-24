@@ -22092,7 +22092,18 @@ func IndexExprsText(idx *Index) (string, bool) {
 	return strings.Join(parts, ", "), true
 }
 
-func BuildIndexDef(idx *Index) string {
+func BuildIndexDef(idx *Index) string { return IndexDef(idx, nil) }
+
+// IndexTexts are parts of an index definition that the caller has printed.
+type IndexTexts struct {
+	Relation string
+	// Keys has the text of the key columns that are expressions, "" for others.
+	Keys      []string
+	Predicate string
+}
+
+// IndexDef is BuildIndexDef with the texts given; nil stands for the defaults.
+func IndexDef(idx *Index, texts *IndexTexts) string {
 	var sb strings.Builder
 	sb.WriteString("CREATE ")
 	if idx.Unique {
@@ -22104,14 +22115,18 @@ func BuildIndexDef(idx *Index) string {
 	if IndexRelkind(idx) == "I" {
 		sb.WriteString("ONLY ")
 	}
-	schema := idx.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	sb.WriteString(sqlkeywords.QuoteIdentifier(schema))
-	sb.WriteByte('.')
-	if idx.Table != nil {
-		sb.WriteString(sqlkeywords.QuoteIdentifier(idx.Table.Name))
+	if texts != nil {
+		sb.WriteString(texts.Relation)
+	} else {
+		schema := idx.Schema
+		if schema == "" {
+			schema = "public"
+		}
+		sb.WriteString(sqlkeywords.QuoteIdentifier(schema))
+		sb.WriteByte('.')
+		if idx.Table != nil {
+			sb.WriteString(sqlkeywords.QuoteIdentifier(idx.Table.Name))
+		}
 	}
 	method := idx.Method
 	if method == "" {
@@ -22135,7 +22150,9 @@ func BuildIndexDef(idx *Index) string {
 		if i > 0 {
 			sb.WriteString(", ")
 		}
-		if col == "" {
+		if col == "" && texts != nil && texts.Keys[i] != "" {
+			sb.WriteString(texts.Keys[i])
+		} else if col == "" {
 			// Expression column: use pre-serialized string if available.
 			exprStr := ""
 			if i < len(idx.ColExprStrings) {
@@ -22237,9 +22254,13 @@ func BuildIndexDef(idx *Index) string {
 		}
 		sb.WriteString(")")
 	}
-	if idx.PredicateString != "" {
+	predicate := idx.PredicateString
+	if texts != nil {
+		predicate = texts.Predicate
+	}
+	if predicate != "" {
 		sb.WriteString(" WHERE ")
-		sb.WriteString(idx.PredicateString)
+		sb.WriteString(predicate)
 	}
 	return sb.String()
 }
