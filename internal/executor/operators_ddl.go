@@ -7530,6 +7530,11 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	}
 	// M0149-0001h1a81a: the view's date/time literals are read now, under
 	// this session's TimeZone and DateStyle, as PG's parse analysis does.
+	if text, q, ok, err := bindViewFunctions(o.ctx, s.RawDef); err != nil {
+		return err
+	} else if ok {
+		s.RawDef, s.Query = text, q
+	}
 	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
 		return err
 	} else if ok {
@@ -21911,6 +21916,11 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	}
 	if err := checkAttributeNamesTypes(cols, false); err != nil {
 		return err
+	}
+	if text, q, ok, err := bindViewFunctions(o.ctx, s.RawDef); err != nil {
+		return err
+	} else if ok {
+		s.RawDef, s.Query = text, q
 	}
 	if text, q, ok, err := bindViewOperators(o.ctx, s.RawDef); err != nil {
 		return err

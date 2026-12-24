@@ -55,8 +55,8 @@ func resolveFieldSelect(x *parser.FieldSelect, ctx *resolveContext) (Expr, error
 					return el, nil
 				}
 			}
-			return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703",
-				Message: fmt.Sprintf("column %q not found in data type %s", field, relName)}
+			return nil, &PlanError{Pos: fieldSelectErrPos(x), Code: "42703", // unknown_attribute
+				Message: fmt.Sprintf("column %s.%s does not exist", relName, field)}
 		}
 	}
 
@@ -112,6 +112,11 @@ func fieldSelectOnArg(x *parser.FieldSelect, arg Expr, ctx *resolveContext) (Exp
 	}
 
 	typ := exprType(arg)
+	if p, isParam := arg.(*ParamRef); isParam && strings.EqualFold(typ.Name, UnknownTypeName) && paramTyper(ctx.cat) == nil {
+		if _, declared := paramDeclaredType(ctx.cat, p.Number); !declared {
+			return nil, &PlanError{Pos: p.pos, Code: "42P02", Message: fmt.Sprintf("there is no parameter $%d", p.Number)}
+		}
+	}
 	if p, isParam := arg.(*ParamRef); isParam && (typ.Name == "" || strings.EqualFold(typ.Name, "unknown")) {
 		// Inside a SQL function body $n carries the argument's declared type
 		// (sql_fn_parser_setup), so `($1).f` / `(s).f` selects from the
@@ -204,9 +209,6 @@ func fieldSelectRelationName(arg parser.Expr, ctx *resolveContext) (string, *pul
 			}
 			if !strings.EqualFold(alias, name) {
 				continue
-			}
-			if b.table != nil && b.table.Name != "" {
-				return strings.ToLower(b.table.Name), nil, true
 			}
 			return strings.ToLower(name), nil, true
 		}

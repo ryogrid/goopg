@@ -37,7 +37,7 @@ func paramRel(relids RelSet, rows float64, by RelSet) *RelOptInfo {
 	rel := newRelOptInfo(relids, rows, 32)
 	addPath(rel, &Path{
 		Kind: PathIndexScan, Rel: rel, Rows: rows,
-		Cost: Cost{Startup: 0, Total: 5}, RequiredOuter: by,
+		Cost: Cost{Startup: 0, Total: 5}, RequiredOuter: by, IndexClauses: []indexPathClause{{}},
 	}, "test")
 	setCheapest(rel)
 	return rel

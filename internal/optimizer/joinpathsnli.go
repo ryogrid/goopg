@@ -240,8 +240,8 @@ func probeEnforcedClauses(p *Path) map[*restrictInfo]bool {
 		}
 		return out
 	}
-	if p != nil && p.Kind == PathHashJoin && p.RequiredOuter != 0 {
-		// M0146-0049d3: a parameterised hash join enforces what its
+	if p != nil && (p.Kind == PathHashJoin || p.Kind == PathMergeJoin || p.Kind == PathSort) && p.RequiredOuter != 0 {
+		// M0146-0049d3: a parameterised hash or merge join enforces what its
 		// parameterised probes enforce.
 		out := map[*restrictInfo]bool{}
 		for _, c := range p.Children {

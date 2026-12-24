@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"reflect"
 	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -76,7 +77,7 @@ func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBin
 	tables := make([]rangeBinding, len(rels))
 	at := 0
 	for i, r := range rels {
-		tables[i] = rangeBinding{table: r.Table, alias: r.Alias, offset: whole.offset + at, sourceIdx: whole.sourceIdx + int16(i)}
+		tables[i] = rangeBinding{table: r.Table, alias: r.Alias, offset: whole.offset + at, sourceIdx: whole.sourceIdx + int16(i), scalar: r.Scalar}
 		at += len(r.Table.Columns)
 	}
 	for i := range tables {
@@ -91,6 +92,23 @@ func groupedJoinBindings(rv parser.RangeVar, cat catalog.Catalog, whole rangeBin
 	}
 	if at != width {
 		return nil, &PlanError{Pos: rv.Pos(), Code: "XX000", Message: "unexpected number of columns of a join"}
+	}
+	// The plan of the join knows the types of computed columns better than the
+	// analyzer.
+	for i := range tables {
+		t := tables[i].table
+		for k := range t.Columns {
+			planned := whole.table.Columns[tables[i].offset-whole.offset+k].Type
+			if reflect.DeepEqual(t.Columns[k].Type, planned) {
+				continue
+			}
+			if tables[i].table == t {
+				cp := *t
+				cp.Columns = slices.Clone(t.Columns)
+				tables[i].table = &cp
+			}
+			tables[i].table.Columns[k].Type = planned
+		}
 	}
 	var contextOf func(f parser.FromExpr) (*resolveContext, error)
 	operand := func(rv parser.RangeVar) (*resolveContext, error) {
