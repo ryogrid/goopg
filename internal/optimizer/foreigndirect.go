@@ -58,6 +58,9 @@ func (t *ForeignTarget) directJoin(p *Project, scan *ForeignScan) *ForeignDirect
 		return nil
 	}
 	target := scan.Rels[at]
+	if target.RTIndex != t.RTIndex {
+		return nil // the statement would change the table joined to itself
+	}
 	d := &ForeignDirect{Scan: scan}
 	for _, e := range p.Targets[:len(t.SetColumns)] {
 		moved, ok := cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
