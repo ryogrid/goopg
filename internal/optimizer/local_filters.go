@@ -342,13 +342,26 @@ func isEquivalenceClause(c Expr) bool {
 	return (lcol && (rc || rcol)) || (rcol && lc)
 }
 
-// isECConstant is em_is_const: a constant, or the Param of an InitPlan.
-func isECConstant(e Expr) bool { return isPlainConstantBound(e) || isInitPlanValue(e) }
+// isECConstant is em_is_const: a constant, a parameter or the Param of an InitPlan.
+func isECConstant(e Expr) bool {
+	return isPlainConstantBound(e) || isInitPlanValue(e) || isParamOrTypedLiteral(e)
+}
 
 // isInitPlanValue reports a scalar subquery that reads no outer row.
 func isInitPlanValue(e Expr) bool {
 	x, ok := e.(*SubqueryExpr)
 	return ok && !x.RowCompare && sublinkIsUncorrelated(x.Plan, x.Args, x.ParParam)
+}
+
+// sameInitPlan reports whether a and b are the output of one InitPlan: copies of
+// the expression share the plan.
+func sameInitPlan(a, b Expr) bool {
+	if !isInitPlanValue(a) || !isInitPlanValue(b) {
+		return false
+	}
+	x, _ := a.(*SubqueryExpr)
+	y, _ := b.(*SubqueryExpr)
+	return x.Plan == y.Plan
 }
 
 // conjunctIsLocalEligible reports whether the expression

@@ -57,7 +57,7 @@ func TestPort_PartitionPruning(t *testing.T) {
 func checkPruning(t *testing.T, n *tapnode.Node, cases []string) {
 	const mark = "-- next"
 	var sql strings.Builder
-	sql.WriteString("SET timezone = 'America/New_York'; SET enable_indexscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 0;\n")
+	sql.WriteString("SET timezone = 'America/New_York'; SET enable_indexscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 0; SET plan_cache_mode = force_generic_plan;\n")
 	const rows = "SELECT count(*), md5(string_agg(r, ',' ORDER BY r COLLATE \"C\")) FROM "
 	for i, c := range cases {
 		f := strings.Split(c, "\t")

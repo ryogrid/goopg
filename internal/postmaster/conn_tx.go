@@ -21,6 +21,7 @@ package postmaster
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -760,6 +761,7 @@ type preparedStatementDef struct {
 	// literals is the TimeZone and DateStyle in force at PREPARE, under which
 	// EXECUTE plans the statement's date/time literals.
 	literals *executor.PreparedLiteralSettings
+	plans    *planSource
 }
 
 // SetLiteralSettings records the settings the statement's literals are read
@@ -793,7 +795,7 @@ func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, p
 	if _, exists := ps.stmts[name]; exists {
 		return false
 	}
-	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes)}
+	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes), plans: &planSource{}}
 	return true
 }
 
@@ -802,6 +804,22 @@ func (ps *preparedStatements) SetParamTypes(name string, types []string) {
 	ps.mu.Lock()
 	if def, ok := ps.stmts[name]; ok {
 		def.paramTypes = types
+		ps.stmts[name] = def
+	}
+	ps.mu.Unlock()
+}
+
+// SetDeducedTypes stores the parameter types that the statement gives.
+func (ps *preparedStatements) SetDeducedTypes(name string, types []catalog.Type) {
+	spelled := make([]string, len(types))
+	for i, t := range types {
+		if spelled[i] = t.Name; t.IsArray {
+			spelled[i] += "[]"
+		}
+	}
+	ps.mu.Lock()
+	if def, ok := ps.stmts[name]; ok {
+		def.declared, def.paramTypes = types, spelled
 		ps.stmts[name] = def
 	}
 	ps.mu.Unlock()
@@ -880,8 +898,8 @@ func (ps *preparedStatements) ListRows() [][]string {
 			paramTypesArr,  // 3: parameter_types
 			resultTypesArr, // 4: result_types
 			"true",         // 5: from_sql
-			"0",            // 6: generic_plans
-			"0",            // 7: custom_plans
+			strconv.FormatInt(def.plans.genericPlans, 10), // 6: generic_plans
+			strconv.FormatInt(def.plans.customPlans, 10),  // 7: custom_plans
 		})
 	}
 	// Sort by name for deterministic output matching pg_prepared_statements ORDER BY name.

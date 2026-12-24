@@ -163,6 +163,7 @@ var exprSwitchInventory = map[string]walkerRole{
 	// operator / constant, the recursion is the driver's.
 	"equiv_class.go:ecMemberIdent": nonRecursiveClassifier,
 
+	"paramvalue.go:isConstOfType": nonRecursiveClassifier,
 	"pathindexrestrict.go:qualsRejectNull": nonRecursiveClassifier,
 	// M0148-0001c3a4 (i): sorts top-level conjuncts into array / bound quals.
 	"pathindexrestrict.go:saopColumnQuals": nonRecursiveClassifier,

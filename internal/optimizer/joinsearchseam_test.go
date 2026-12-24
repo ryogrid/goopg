@@ -441,7 +441,7 @@ func TestSearchTupleFractionReadsTheParseTree(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.sql, func(t *testing.T) {
 			lim, off := parseLimit(tc.sql)
-			if got := searchTupleFraction(lim, off); got != tc.want {
+			if got := searchTupleFraction(lim, off, nil); got != tc.want {
 				t.Fatalf("searchTupleFraction = %v, want %v", got, tc.want)
 			}
 		})

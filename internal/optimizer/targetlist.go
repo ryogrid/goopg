@@ -51,6 +51,10 @@ type targetWalker struct {
 	members map[int32]int32
 	// joinedMembers: below the Append of a partitionwise join.
 	joinedMembers bool
+	// late are the columns that expand_inherited_rtentry adds after all others, and
+	// tree is the target of the UPDATE or DELETE.
+	late map[RelOutput]bool
+	tree *ModifyTree
 	// used is what the level above reads of a subquery.
 	used map[*SubqueryScan][]OutputEntry
 	// unused are the columns that the next subquery returns as NULL.
@@ -438,6 +442,11 @@ func exprEntry(e Expr, over, home Node) (OutputEntry, bool) {
 	if o, ok := e.(*TableOidExpr); ok && over != nil && o.SourceTableIdx != 0 {
 		if leaf := scanOfSource(over, o.SourceTableIdx); leaf != nil {
 			return OutputEntry{Column: leafOutput(leaf, "tableoid")}, true
+		}
+	}
+	if _, ok := e.(*CTIDExpr); ok && over != nil {
+		if leaf := PrintedNode(over); isTargetLeaf(leaf) { // withCtidColumn
+			return OutputEntry{Column: leafOutput(leaf, "ctid")}, true
 		}
 	}
 	if r, ok := e.(*RowExpr); ok && over != nil {
@@ -928,6 +937,7 @@ func (w *targetWalker) walk(n Node, need, extra []OutputEntry, flags int, target
 			need = w.sortKeys(need, keys, *below) // ORDER BY is in the list before the marks
 		}
 		marks, identity := x.RowMarkOutputs()
+		w.addedLate(identity)
 		for _, m := range slices.Concat(marks, identity) {
 			need = addEntries(need, OutputEntry{Column: m})
 		}
@@ -1023,6 +1033,14 @@ func (w *targetWalker) sortKeys(list []OutputEntry, keys []SortKey, child Node) 
 	return list
 }
 
+// addedLate notes columns that are in the target list of a relation after all others.
+func (w *targetWalker) addedLate(columns []RelOutput) {
+	w.late = map[RelOutput]bool{}
+	for _, c := range columns {
+		w.late[c] = true
+	}
+}
+
 // ordered are the entries of list that keep wants, in the order of the
 // relation's columns. Those of a foreign join are its relations' one after the
 // other.
@@ -1071,6 +1089,9 @@ func (w *targetWalker) leaf(n Node, need []OutputEntry, flags int, target bool) 
 		late := []string{"tableoid"}
 		if _, ok := n.(*ForeignScan); ok {
 			late = []string{"*", "tableoid"}
+		}
+		if w.tree != nil && RowMarkColumn(n.Output()) == w.tree.Ctid {
+			late = []string{"tableoid", "ctid"}
 		}
 		slices.SortStableFunc(out, func(a, b OutputEntry) int {
 			return slices.Index(late, a.Column.Column) - slices.Index(late, b.Column.Column)
@@ -1551,8 +1572,10 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 			plain(r)
 		}
 	}
-	for _, e := range w.all(w.level.root) {
-		plain(e)
+	if row, ok := changedRowOf(w.level.root); !ok || row.rows == nil { // or need has all of them
+		for _, e := range w.all(w.level.root) {
+			plain(e)
+		}
 	}
 	for _, e := range slices.Concat(need, extra) {
 		plain(e)
@@ -1597,7 +1620,7 @@ func (w *targetWalker) attrs(top Node, need, extra []OutputEntry) map[RelOutput]
 	}
 	out := map[RelOutput]int{}
 	for _, e := range list {
-		if _, ok := out[e.Column]; !ok {
+		if _, ok := out[e.Column]; !ok && !w.late[e.Column] {
 			out[e.Column] = len(out)
 		}
 	}

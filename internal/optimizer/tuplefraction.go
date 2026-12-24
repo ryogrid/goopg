@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -294,9 +295,9 @@ func limitNumberType(name string) bool {
 
 // limitParseConst is limitConstant for a clause that is not resolved yet: nil
 // for an absent one, and a *ParamRef, which limitConstant declines, for one
-// that is not constant. Only numbers and their operators and casts are
-// resolved, which needs neither a catalog nor a subplan.
-func limitParseConst(p parser.Expr) Expr {
+// that is not constant. Only numbers and their operators and casts, and the
+// parameters of a custom plan, are resolved, which needs no subplan.
+func limitParseConst(p parser.Expr, cat catalog.Catalog) Expr {
 	if p == nil {
 		return nil
 	}
@@ -305,6 +306,8 @@ func limitParseConst(p parser.Expr) Expr {
 		switch x := e.(type) {
 		case *parser.IntegerConst, *parser.NullConst, *parser.NumericConst, *parser.StringConst:
 			return true
+		case *parser.ParamRef:
+			return paramValue(cat, x.Number) != nil
 		case *parser.CastExpr:
 			return simple(x.Operand) && limitNumberType(x.Type.Name)
 		case *parser.UnaryOp:
@@ -315,7 +318,7 @@ func limitParseConst(p parser.Expr) Expr {
 		return false
 	}
 	if simple(p) {
-		if e, err := resolveLimit(p, &resolveContext{}, "LIMIT"); err == nil {
+		if e, err := resolveLimit(p, &resolveContext{}, cat, "LIMIT"); err == nil {
 			return e
 		}
 	}
@@ -360,12 +363,12 @@ func limitTuplesFromEstimates(count, offset int64, withTies bool) float64 {
 // below (same `limitClauseEstimate` states: 0 absent, positive estimate, -1
 // present-but-not-constant); on a resolution error it returns -1 and the later
 // build raises the error itself.
-func limitTuplesForOrderedSort(s *parser.SelectStmt) float64 {
+func limitTuplesForOrderedSort(s *parser.SelectStmt, cat catalog.Catalog) float64 {
 	if s == nil || s.WithTies || len(s.DistinctOn) > 0 {
 		return -1
 	}
-	count := limitClauseEstimate(limitParseConst(s.Limit), true)
-	offset := limitClauseEstimate(limitParseConst(s.Offset), false)
+	count := limitClauseEstimate(limitParseConst(s.Limit, cat), true)
+	offset := limitClauseEstimate(limitParseConst(s.Offset, cat), false)
 	return limitTuplesFromEstimates(count, offset, false)
 }
 

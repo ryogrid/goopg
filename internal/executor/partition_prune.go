@@ -47,6 +47,15 @@ func partitionPruningOn(ctx *Context) bool {
 	return !ok || !strings.EqualFold(v, "off")
 }
 
+// prunedPartitions are the partitions that the plan n does not read with the values
+// ctx has. They need no lock.
+func prunedPartitions(ctx *Context, n optimizer.Node) map[uint32]bool {
+	if n == nil || !partitionPruningOn(ctx) {
+		return nil
+	}
+	return optimizer.PrunedPartitions(n, ctx)
+}
+
 // recoverPrune turns a panic of the evaluator into an error: the clause is then
 // not used, and fails or not where the plan evaluates it.
 func recoverPrune(err *error) {

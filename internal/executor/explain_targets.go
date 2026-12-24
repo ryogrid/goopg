@@ -50,6 +50,7 @@ func (reg *subPlanReg) hashOutput(input optimizer.Node, qualify bool) ([]string,
 	if _, ok := reg.targetList(n, qualify); !ok {
 		return nil, false
 	}
+	reg.names().parent[nodePtr(theHash)] = reg.names().parent[nodePtr(n)]
 	return reg.listText(reg.targets[n], theHash, qualify), true
 }
 
@@ -105,9 +106,13 @@ func (reg *subPlanReg) entryText(e optimizer.OutputEntry, at optimizer.Node, qua
 		text := reg.columnText(e.Column, qualify)
 		if rel, ok := strings.CutSuffix(text, ".*"); ok && e.Column.Row == "" {
 			for up := at; up != nil; up = reg.names().parent[nodePtr(up)] {
-				if lr, ok := up.(*optimizer.LockRows); ok {
+				lr, ok := up.(*optimizer.LockRows)
+				if t := treeOf(up); t != nil && (up != at || !t.Changes(e.Column)) {
+					lr, ok = t.Locked(planChildren(up)[0]), true
+				}
+				if ok {
 					leaves := optimizer.RecheckLeaves(at)
-					return lr.RowText(e.Column, rel, len(leaves) == 1 && leaves[0] == at)
+					return lr.RowText(e.Column, rel, at != theHash && len(leaves) == 1 && leaves[0] == at)
 				}
 			}
 		}
