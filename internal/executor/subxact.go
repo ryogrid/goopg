@@ -2,7 +2,6 @@ package executor
 
 import (
 	"github.com/goopg/goopg/internal/access/transam"
-	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -96,20 +95,5 @@ func abortSubxacts(ctx *Context, sess *BasicSession, depth int) {
 func undoSubxactCatalog(ctx *Context, sess *BasicSession, depth int) {
 	if sess.RunSavepointUndosToDepth(depth) && ctx.OnCommitDDL != nil {
 		ctx.OnCommitDDL() // plans cached under the rolled-back catalog
-	}
-	// Restore catalog entries for DROP TABLEs performed inside the rolled-back
-	// savepoint. Their storage was only scheduled for removal under the
-	// now-aborted sub-XID, so it is kept (dropRelationStorage). M0097-0023.
-	im, inMemory := ctx.Catalog.(*catalog.InMemory)
-	if inMemory {
-		dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-		for _, drop := range sess.RollbackDDLDropsToDepth(depth) {
-			if drop.Table != nil { // nil for an index-only entry, as in ProcessRollbackUndos
-				im.RegisterTable(drop.Table, dbOid)
-			}
-			for _, idx := range drop.Indexes {
-				im.RestoreIndex(idx, dbOid)
-			}
-		}
 	}
 }
