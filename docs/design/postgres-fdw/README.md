@@ -49,6 +49,7 @@ beforehand. The framework itself is core functionality, as upstream.
 | [13-planner-partitions-and-appends.md](13-planner-partitions-and-appends.md) | Part two: routing, pruning, constraint exclusion, partitionwise plans (P17) |
 | [14-target-lists-and-explain.md](14-target-lists-and-explain.md) | Part two: evaluation order, target lists, Inner Unique, EXPLAIN (P18) |
 | [15-roadmap-part-two.md](15-roadmap-part-two.md) | Order, owners, coupling and data of old clusters for P14 to P18 |
+| [16-sharding.md](16-sharding.md) | Tables divided over several servers: what the original plans and sends, its limits, the acceptance test (S) |
 | [appendix/](appendix/) | Survey of goopg at 63f27f2eb with `file:line` references (inputs to this design) |
 
 Line numbers of goopg files are as of commit 63f27f2eb and will drift; function
