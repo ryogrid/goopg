@@ -175,7 +175,7 @@ func (s *searchCtx) queryKeysOf(rels RelSet) []PathKey {
 		}
 		class := noEquivClass
 		for _, ri := range s.clauses.all {
-			if ri != nil && ri.isEquijoin && (exprEqual(ri.leftKey, k.Expr) || exprEqual(ri.rightKey, k.Expr)) {
+			if s.inEquivClass(ri) && (exprEqual(ri.leftKey, k.Expr) || exprEqual(ri.rightKey, k.Expr)) {
 				if class = ri.ecID; class != noEquivClass {
 					break
 				}
@@ -183,7 +183,7 @@ func (s *searchCtx) queryKeysOf(rels RelSet) []PathKey {
 		}
 		var member Expr
 		for _, ri := range s.clauses.all {
-			if ri == nil || !ri.isEquijoin || class == noEquivClass || ri.ecID != class {
+			if class == noEquivClass || !s.inEquivClass(ri) || ri.ecID != class {
 				continue
 			}
 			if relsSubset(ri.leftRelids, rels) {
@@ -200,6 +200,21 @@ func (s *searchCtx) queryKeysOf(rels RelSet) []PathKey {
 		out[i].Expr = member
 	}
 	return out
+}
+
+// inEquivClass reports whether ri says that its sides are equal in the result.
+// The condition of an outer join does not: PostgreSQL makes no equivalence class
+// of it (distribute_qual_to_rels).
+func (s *searchCtx) inEquivClass(ri *restrictInfo) bool {
+	if ri == nil || !ri.isEquijoin || ri.ojHeld {
+		return false
+	}
+	for _, sj := range s.joinInfoList {
+		if sj.Jointype != parser.JoinSemi && relsOverlap(ri.relids, sj.SynLefthand) && relsOverlap(ri.relids, sj.SynRighthand) {
+			return false
+		}
+	}
+	return true
 }
 
 // addForeignPaths runs GetForeignPaths; the paths replace the one that
