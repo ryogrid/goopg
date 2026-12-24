@@ -22,7 +22,6 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/parser"
 )
 
 // PGClassColumnsPG18 exports pgClassColumnsPG18 for initdb's
@@ -2934,7 +2933,7 @@ func ResolveAggFuncOIDAndRetType(cat catalog.Catalog, name string) (uint32, stri
 		return 0, ""
 	}
 	if rs := cat.Routines(); rs != nil {
-		if candidates := rs.LookupByName(parser.ObjectName{Name: name}); len(candidates) > 0 {
+		if candidates := rs.LookupByName(parseRoutineName(name)); len(candidates) > 0 {
 			return candidates[0].OID, candidates[0].ReturnType.Name
 		}
 	}

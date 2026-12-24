@@ -2126,8 +2126,9 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 					return nil, false, fmt.Errorf("goopg cannot read function %q", decoded[1].StringValue())
 				}
 			}
-			// The JSON has the name the schema had when it was written.
-			if name := cat.SchemaNameForOID(uint32(decoded[2].Int)); name != "" {
+			// The JSON has the name the schema had when it was written, which
+			// for a row of noteTempLeftover is a wrong one.
+			if name := cat.SchemaNameForOID(uint32(decoded[2].Int)); name != "" && !catalog.IsTempSchemaName(r.Schema) {
 				r.Schema = name
 			}
 			r.Probin = decoded[26].StringValue()
@@ -2146,6 +2147,9 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 	dbOid := catalog.NamespaceDBOid(heapDBOid)
 	for _, raw := range rows {
 		pr := raw.(procRow)
+		if noteTempLeftover(cat, pr.r, heapDBOid, pr.tid) {
+			continue
+		}
 		seen[pr.r.OID] = true
 		if replay && rs.LookupByOID(pr.r.OID) != nil {
 			continue
@@ -2162,6 +2166,24 @@ func reloadUserRoutinesFromHeapForDBMode(mgr *storage.Manager, cat *catalog.InMe
 		}
 	}
 	return nil
+}
+
+// noteTempLeftover reports a routine that an older version made in pg_temp and
+// wrote to pg_proc. It is not loaded; the server drops it when it starts.
+func noteTempLeftover(cat *catalog.InMemory, r *catalog.Routine, heapDBOid uint32, tid storage.ItemPointer) bool {
+	if !catalog.IsTempSchemaName(r.Schema) {
+		return false
+	}
+	kind := "function"
+	if r.KindChar == "a" {
+		kind = "aggregate"
+	} else if r.IsProcedure {
+		kind = "procedure"
+	}
+	cat.NoteTempLeftover(catalog.TempLeftover{Class: 1255, OID: r.OID, Kind: kind, Name: r.Name + r.Signature(),
+		Owner: r.OwnerOrDefault(), DBOid: catalog.NamespaceDBOid(heapDBOid)})
+	cat.Routines().SetHeapTID(r.OID, catalog.SchemaHeapTID{Block: uint32(tid.Block), Offset: tid.Offset})
+	return true
 }
 
 // parseOIDVector reads an oidvector datum either as its text form ("23 25")
@@ -3289,6 +3311,9 @@ func reloadUserAggregatesFromHeapForDB(mgr *storage.Manager, cat *catalog.InMemo
 	}
 	for _, raw := range rows {
 		ar := raw.(aggRow)
+		if noteTempLeftover(cat, ar.r, heapDBOid, ar.tid) {
+			continue
+		}
 		cat.RegisterUserAggregateDuringRecovery(ar.r.Aggregate, ar.r.Schema)
 		// Seed the routine funnel's TID cache so a post-restart ALTER
 		// AGGREGATE RENAME/OWNER updates the pg_proc row in place.
@@ -3350,6 +3375,12 @@ func reloadUserOperatorsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, cl
 	for _, raw := range rows {
 		or := raw.(opRow)
 		schema := cat.SchemaNameForOID(or.op.NamespaceOID)
+		if schema == "" && or.op.NamespaceOID >= catalog.FirstUserOID {
+			cat.NoteTempLeftover(catalog.TempLeftover{Class: 2617, OID: or.op.OID, Kind: "operator", Name: or.op.Name + "(" +
+				cmp.Or(or.op.LeftType, "NONE") + "," + cmp.Or(or.op.RightType, "NONE") + ")", Owner: or.op.OwnerOrDefault(), DBOid: catalog.NamespaceDBOid(heapDBOid)})
+			cat.SetOperatorHeapTID(or.op.OID, catalog.SchemaHeapTID{Block: uint32(or.tid.Block), Offset: or.tid.Offset})
+			continue
+		}
 		if schema == "" {
 			schema = "public"
 		}

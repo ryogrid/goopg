@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -179,6 +180,16 @@ func typeDependentObjects(ctx *Context, typeName string, oid, arrayOID uint32) [
 		}
 	}
 	sort.Slice(domains, func(i, j int) bool { return domains[i].OID < domains[j].OID })
+	if owner := im.TypeTempOwner(oid); owner != "" {
+		// Only temporary objects of the session can use a temporary type. The
+		// names below may mean a permanent type of the same name.
+		schema := catalog.TempSchemaName(owner)
+		routines = slices.DeleteFunc(routines, func(r *catalog.Routine) bool { return r.Schema != schema })
+		aggs = slices.DeleteFunc(aggs, func(a *catalog.UserAggregate) bool { return im.SchemaNameForOID(a.NamespaceOID) != schema })
+		tables = slices.DeleteFunc(tables, func(t *catalog.Table) bool { return t.TempOwner != owner })
+		comps = slices.DeleteFunc(comps, func(c *catalog.CompositeType) bool { return c.TempOwner != owner })
+		domains = slices.DeleteFunc(domains, func(d *catalog.Domain) bool { return d.TempOwner != owner })
+	}
 
 	// matches reports whether a reference (static type t / OID tOID) names
 	// the type-like node base (its array type when wantArray).
@@ -489,7 +500,7 @@ func (o *ddlOp) dropTypeDependents(typeName string, oid, arrayOID uint32, cascad
 	for _, t := range targets {
 		switch t.node.kind {
 		case "aggregate":
-			if im != nil && im.DropUserAggregate(t.node.agg.Name) && t.node.agg.OID != 0 {
+			if im != nil && im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: im.SchemaNameForOID(t.node.agg.NamespaceOID), Name: t.node.agg.Name})) && t.node.agg.OID != 0 {
 				deleteAggregateCatalogRows(o.ctx, t.node.agg.OID)
 			}
 		case "table":
