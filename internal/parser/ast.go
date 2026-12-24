@@ -2112,6 +2112,7 @@ const (
 //	[NO CYCLE | CYCLE] [OWNED BY column]`. M0097-0009.
 type CreateSequenceStmt struct {
 	pos         int
+	typePos     int
 	Name        ObjectName
 	IfNotExists bool
 	Temporary   bool
@@ -2125,6 +2126,9 @@ type CreateSequenceStmt struct {
 	OwnedBy     string // "table.column" or empty
 	Unlogged    bool   // CREATE UNLOGGED SEQUENCE — M0134-0069
 }
+
+// TypePos is the position of DataType.
+func (s *CreateSequenceStmt) TypePos() int { return s.typePos }
 
 func (s *CreateSequenceStmt) Pos() int  { return s.pos }
 func (s *CreateSequenceStmt) stmtNode() {}
@@ -2502,6 +2506,7 @@ type DropCompatStmt struct {
 // and empty for (*) and BASETYPE = ANY.
 type CreateAggregateStmt struct {
 	pos             int
+	Replace         bool `dump:"omitempty"`
 	Name            ObjectName
 	Args            []FunctionArg
 	OrderedSet      bool        // ORDER BY among the arguments
@@ -2537,30 +2542,6 @@ type AggregateMoving struct {
 
 func (s *CreateAggregateStmt) Pos() int  { return s.pos }
 func (s *CreateAggregateStmt) stmtNode() {}
-
-// AlterAggregateRenameStmt renames a user-defined aggregate. M0097-0035.
-// ALTER AGGREGATE name(argtype_list) RENAME TO newname
-type AlterAggregateRenameStmt struct {
-	pos     int
-	OldName ObjectName
-	NewName string
-}
-
-func (s *AlterAggregateRenameStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateRenameStmt) stmtNode() {}
-
-// AlterAggregateOwnerStmt changes a user-defined aggregate's owner. M0119-0004
-// (DU-002, loop #57 ledger follow-up).
-// ALTER AGGREGATE name(argtype_list) OWNER TO { new_owner | CURRENT_ROLE |
-// CURRENT_USER | SESSION_USER }
-type AlterAggregateOwnerStmt struct {
-	pos      int
-	Name     ObjectName
-	NewOwner string // "current_user" sentinel resolves to the invoking role, mirrors AlterCollationStmt
-}
-
-func (s *AlterAggregateOwnerStmt) Pos() int  { return s.pos }
-func (s *AlterAggregateOwnerStmt) stmtNode() {}
 
 // CreateOpClassStmt models CREATE OPERATOR CLASS name [DEFAULT] FOR TYPE
 // type USING method [FAMILY family_name] AS entry [, entry ...]. Originally
@@ -4431,6 +4412,7 @@ type AlterFunctionStmt struct {
 	Args        []FunctionArg // nil means no arg list given (applies to all overloads)
 	IsProcedure bool
 	IsRoutine   bool   // ALTER ROUTINE: applies to both functions and procedures (M0097-0022)
+	IsAggregate bool   `dump:"omitempty"` // ALTER AGGREGATE
 	RenameTo    string // RENAME TO new_name (M0097-0022)
 	NewOwner    string // OWNER TO new_owner; "current_user" sentinel for CURRENT_USER/SESSION_USER/CURRENT_ROLE (M0097-0150)
 	NewSchema   string // SET SCHEMA new_schema (M0097-0150)
@@ -4654,12 +4636,16 @@ type AlterTypeStmt struct {
 // AlterTypeAttrCmd is one attribute subcommand of an ALTER TYPE statement.
 // DU-002 slice 260 (multi-subcommand ALTER TYPE).
 type AlterTypeAttrCmd struct {
+	typePos   int
 	Kind      string // "add" | "drop" | "alter"
 	Name      string // target attribute name (lowercased)
 	Type      string // ADD/ALTER: the (space-joined) new type string
 	Collation string // ADD/ALTER: optional COLLATE name (empty when none)
 	IfExists  bool   // DROP: IF EXISTS → a missing attribute is a NOTICE, not an error
 }
+
+// TypePos is the position of the type.
+func (c AlterTypeAttrCmd) TypePos() int { return c.typePos }
 
 func (s *AlterTypeStmt) Pos() int  { return s.pos }
 func (s *AlterTypeStmt) stmtNode() {}

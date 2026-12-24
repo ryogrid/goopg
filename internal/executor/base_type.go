@@ -182,13 +182,13 @@ func (o *ddlOp) baseTypeFromOptions(im *catalog.InMemory, shell *catalog.Composi
 	}
 	if p := opt["alignment"]; p != nil {
 		switch strings.ToLower(p.Value) {
-		case "double", "float8":
+		case "double", "double precision", "float8":
 			b.Align = 'd'
-		case "int4":
+		case "int4", "integer", "int":
 			b.Align = 'i'
-		case "int2":
+		case "int2", "smallint":
 			b.Align = 's'
-		case "char", "bpchar":
+		case "char", "character", "bpchar":
 			b.Align = 'c'
 		default:
 			return nil, &ExecError{Code: "22023", Message: fmt.Sprintf("alignment \"%s\" not recognized", p.Value)}

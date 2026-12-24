@@ -205,8 +205,8 @@ func displayNames(ctx *Context, sql string) string {
 			}
 			continue
 		case q.Call:
-			if r := im.Routines().LookupByOID(oid); r != nil {
-				sql = sql[:q.Start] + displayRoutine(ctx, r) + sql[q.End:]
+			if name := displayFunction(ctx, im, oid); name != "" {
+				sql = sql[:q.Start] + name + sql[q.End:]
 			}
 			continue
 		}
@@ -245,6 +245,17 @@ func displayRelation(ctx *Context, im *catalog.InMemory, t *catalog.Table) strin
 	return qualifiedText(schema, t.Name)
 }
 
+// displayFunction names a function or an aggregate of a user; "" if it is gone.
+func displayFunction(ctx *Context, im *catalog.InMemory, oid uint32) string {
+	if r := im.Routines().LookupByOID(oid); r != nil {
+		return displayRoutine(ctx, r)
+	}
+	if a, ok := im.LookupUserAggregateByOID(oid); ok {
+		return displayRoutine(ctx, &catalog.Routine{Schema: im.SchemaNameForOID(a.NamespaceOIDOrDefault()), Name: a.Name})
+	}
+	return ""
+}
+
 func displayRoutine(ctx *Context, r *catalog.Routine) string {
 	schema := r.Schema
 	if schema == "" {
@@ -265,8 +276,9 @@ func functionsVisibleBefore(ctx *Context, name string) (schemas []string) {
 	if rs == nil {
 		return nil
 	}
+	db := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
 	for _, s := range searchPathSchemas(ctx) {
-		if len(rs.LookupByName(parser.ObjectName{Schema: s, Name: name}, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))) > 0 {
+		if n := (parser.ObjectName{Schema: s, Name: name}); len(rs.LookupByName(n, db)) > 0 || len(ctx.Catalog.UserAggregatesNamed(n, db)) > 0 {
 			schemas = append(schemas, s)
 		}
 	}
@@ -338,8 +350,8 @@ func displayCalls(ctx *Context, text string) string {
 	return storedCall.ReplaceAllStringFunc(text, func(s string) string {
 		schema, _, _ := strings.Cut(s, ".")
 		if oid, ok := catalog.StoredOID(schema); ok && im != nil {
-			if r := im.Routines().LookupByOID(oid); r != nil {
-				return displayRoutine(ctx, r)
+			if name := displayFunction(ctx, im, oid); name != "" {
+				return name
 			}
 		}
 		return s

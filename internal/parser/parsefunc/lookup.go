@@ -283,11 +283,15 @@ func (c *Catalog) functions(f FuncName) []Candidate {
 		add(p)
 	}
 	if c.mem != nil {
-		if a, ok := c.mem.LookupUserAggregateByName(catalog.AggregateLookupName(parser.ObjectName{Schema: f.Schema, Name: f.Name})); ok && a != nil {
+		aggName := parser.ObjectName{Name: f.Name}
+		if catalog.IsStoredName(f.Schema) {
+			aggName.Schema = f.Schema
+		}
+		for _, a := range c.mem.UserAggregatesNamed(aggName, c.db) {
 			s := c.schemaName(a.NamespaceOID)
-			if f.Schema != "" && s == f.Schema || f.Schema == "" && c.schemaPosition(s) >= 0 {
+			if aggName.Schema != "" || f.Schema != "" && s == f.Schema || f.Schema == "" && c.schemaPosition(s) >= 0 {
 				p := c.userAggregate(a)
-				if p == nil || len(a.ArgTypes) == 0 && f.NArgs > 0 { // f(*) and f("any") are the same there
+				if p == nil {
 					Fail("a user aggregate of this name cannot be identified")
 				}
 				add(p)

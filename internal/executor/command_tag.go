@@ -76,8 +76,6 @@ func DDLCommandTag(stmt parser.Stmt) string {
 		return "ALTER TEXT SEARCH DICTIONARY"
 	case *parser.CreateAggregateStmt:
 		return "CREATE AGGREGATE"
-	case *parser.AlterAggregateRenameStmt, *parser.AlterAggregateOwnerStmt:
-		return "ALTER AGGREGATE"
 	case *parser.CreateTablespaceStmt:
 		return "CREATE TABLESPACE"
 	case *parser.DropTablespaceStmt:
@@ -169,6 +167,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 		return "CREATE PROCEDURE", true
 	case *parser.AlterFunctionStmt:
 		switch {
+		case v.IsAggregate:
+			return "ALTER AGGREGATE", true
 		case v.IsRoutine:
 			return "ALTER ROUTINE", true
 		case v.IsProcedure:

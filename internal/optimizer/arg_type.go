@@ -218,35 +218,6 @@ func (a argTyper) call(x *FuncCall) uint32 {
 	return a.c.EnforceGenericTypeConsistency(types, cd.Args[:len(types)], p.RetType)
 }
 
-// userAggregateType is the result type of a call of a user's aggregate.
-func userAggregateType(cat catalog.Catalog, name parser.ObjectName, variadic bool, args ...Expr) (t catalog.Type, ok bool) {
-	defer func() {
-		if p := recover(); p != nil {
-			if _, unresolved := p.(parsefunc.Unresolved); !unresolved {
-				panic(p)
-			}
-			t, ok = catalog.Type{}, false
-		}
-	}()
-	for len(args) > 0 && args[len(args)-1] == nil {
-		args = args[:len(args)-1]
-	}
-	a := argTyper{parsefunc.NewCatalog(cat)}
-	given := a.args(args)
-	fn, err := a.c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name, Variadic: variadic}, given)
-	if err != nil || fn.ProcInfo == nil || fn.Kind != 'a' {
-		return catalog.Type{}, false
-	}
-	types := make([]uint32, len(given))
-	for i, g := range given {
-		types[i] = g.Type
-	}
-	if a.c.Enforce(fn, types) != nil {
-		return catalog.Type{}, false
-	}
-	return catalog.Type{Name: a.c.GoopgTypeName(fn.Result)}, true
-}
-
 // collectVariadic makes one array of the last arguments of a call of ua, as
 // ParseFuncOrColumn does, unless they are given as an array or the parameter is
 // VARIADIC "any".

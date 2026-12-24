@@ -217,3 +217,54 @@ update fa set t = 'z' from fb b where fa.id = b.id and b.id = 3 returning fa, b;
 (1 row)
 
 UPDATE 1
+-- queries in WITH come before the target
+explain (verbose, costs off) with w as (select max(id) m from fc limit 1) delete from fa using fb where fa.id = fb.id and fb.x = 10;
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
+ Delete on public.fa
+   ->  Foreign Delete
+         Remote SQL: DELETE FROM public.a r1 USING public.b r2 WHERE ((r1.id = r2.id)) AND ((r2.x = 10))
+(3 rows)
+
+with w as (select max(id) m from fc limit 1) delete from fa using fb where fa.id = fb.id and fb.x = 10 returning *;
+ id | n | t | id | x | y 
+----+---+---+----+---+---
+(0 rows)
+
+DELETE 0
+with w as (insert into fc values (77, 77) returning id) update fa set n = 70 from fb where fa.id = fb.id and fb.x = 12 returning fa.*, fb.*;
+ id | n  |  t  | id | x  | y  
+----+----+-----+----+----+----
+  6 | 70 | y60 |  6 | 12 | y6
+(1 row)
+
+UPDATE 1
+with w as (update fc set z = 1 from fb where fc.id = fb.id and fb.x < 5 returning fc.id), v as (delete from fa using fb where fa.id = fb.id and fb.x = 14 returning fa.*) select * from w, v order by 1;
+ id | id | n |  t  
+----+----+---+-----
+  1 |  7 | 2 | y70
+  2 |  7 | 2 | y70
+(2 rows)
+
+select * from a order by id;
+ id | n  |  t   
+----+----+------
+  1 |  1 | q
+  2 |  2 | q
+  3 |  6 | z
+  6 | 70 | y60
+  8 |  3 | y80
+  9 |  4 | y90
+ 10 |  0 | y100
+ 11 |  1 | t11
+ 12 |  2 | t12
+ 13 |  3 | t13
+ 14 |  4 | t14
+ 15 |  0 | t15
+ 16 |  1 | t16
+ 17 |  2 | t17
+ 18 |  3 | t18
+ 19 |  4 | t19
+ 20 |  0 | t20
+(17 rows)
+

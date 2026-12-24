@@ -37,3 +37,9 @@ explain (verbose, costs off) delete from fa using fb b where fa.n = b.id and b.x
 delete from fa using fb b where fa.n = b.id and b.x === fa.id returning fa.id, b;
 explain (verbose, costs off) update fa set t = 'z' from fb b where fa.id = b.id and b.id = 3 returning fa, b;
 update fa set t = 'z' from fb b where fa.id = b.id and b.id = 3 returning fa, b;
+-- queries in WITH come before the target
+explain (verbose, costs off) with w as (select max(id) m from fc limit 1) delete from fa using fb where fa.id = fb.id and fb.x = 10;
+with w as (select max(id) m from fc limit 1) delete from fa using fb where fa.id = fb.id and fb.x = 10 returning *;
+with w as (insert into fc values (77, 77) returning id) update fa set n = 70 from fb where fa.id = fb.id and fb.x = 12 returning fa.*, fb.*;
+with w as (update fc set z = 1 from fb where fc.id = fb.id and fb.x < 5 returning fc.id), v as (delete from fa using fb where fa.id = fb.id and fb.x = 14 returning fa.*) select * from w, v order by 1;
+select * from a order by id;

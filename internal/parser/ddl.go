@@ -231,7 +231,7 @@ func (p *parser) parseCreate() (Stmt, error) {
 	// CREATE AGGREGATE name (sfunc=F, basetype=T, stype=S [, ...]) — validate basetype.
 	// M0097-regress.
 	case p.acceptIdentKeyword("aggregate"):
-		return p.parseCreateAggregateTail(t.Pos)
+		return p.parseCreateAggregateTail(t.Pos, orReplace)
 	// CREATE OPERATOR CLASS name FOR TYPE t USING hash AS … — register hash func. M0097-0027.
 	case p.acceptIdentKeyword("operator"):
 		if p.acceptIdentKeyword("class") {
@@ -1082,8 +1082,8 @@ elements:
 // parseCreateAggregateTail picks up after "CREATE AGGREGATE".  It parses just
 // enough of the aggregate definition to determine whether "basetype" is present.
 // Returns a CreateAggregateStmt that the executor validates. M0097-regress.
-func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
-	stmt := &CreateAggregateStmt{pos: pos}
+func (p *parser) parseCreateAggregateTail(pos int, replace bool) (Stmt, error) {
+	stmt := &CreateAggregateStmt{pos: pos, Replace: replace}
 	// Name.
 	name, err := p.parseObjectName()
 	if err != nil {
@@ -1118,6 +1118,45 @@ func (p *parser) parseCreateAggregateTail(pos int) (Stmt, error) {
 		if err := p.parseAggregateOptions(stmt); err != nil {
 			return nil, err
 		}
+	}
+	return stmt, nil
+}
+
+// parseAlterAggregate reads what follows ALTER AGGREGATE.
+func (p *parser) parseAlterAggregate(pos int) (Stmt, error) {
+	name, err := p.parseObjectName()
+	if err != nil {
+		return nil, err
+	}
+	stmt := &AlterFunctionStmt{pos: pos, Name: name, IsAggregate: true}
+	if stmt.Args, _, _, err = p.parseAggregateArgs(); err != nil {
+		return nil, err
+	}
+	switch {
+	case p.acceptIdentKeyword("rename") && p.acceptKeyword(KwTo):
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.RenameTo = identText(tok)
+	case p.acceptIdentKeyword("owner") && p.acceptKeyword(KwTo):
+		if p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role") {
+			stmt.NewOwner = "current_user"
+			break
+		}
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.NewOwner = identText(tok)
+	case p.acceptKeyword(KwSet) && p.acceptIdentKeyword("schema"):
+		tok, err := p.parseIdent()
+		if err != nil {
+			return nil, err
+		}
+		stmt.NewSchema = identText(tok)
+	default:
+		return nil, p.errSyntaxAtCur()
 	}
 	return stmt, nil
 }
@@ -7585,70 +7624,8 @@ func (p *parser) parseAlter() (Stmt, error) {
 	if p.acceptIdentKeyword("type") {
 		return p.parseAlterType(t.Pos)
 	}
-	// ALTER AGGREGATE name(argtype_list) RENAME TO newname. M0097-0035.
 	if p.acceptIdentKeyword("aggregate") {
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		// Skip the argument type list (parenthesised, may contain ORDER BY).
-		if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-			depth := 1
-			p.advance()
-			for depth > 0 && p.cur().Kind != TokenEOF {
-				switch {
-				case p.cur().Kind == TokenSymbol && p.cur().Value == "(":
-					depth++
-				case p.cur().Kind == TokenSymbol && p.cur().Value == ")":
-					depth--
-					if depth == 0 {
-						continue
-					}
-				}
-				p.advance()
-			}
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ")" {
-				p.advance()
-			}
-		}
-		// Check for RENAME TO newname.
-		if p.acceptIdentKeyword("rename") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			newNameTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			return &AlterAggregateRenameStmt{pos: t.Pos, OldName: name, NewName: newNameTok.Value}, nil
-		}
-		// Check for OWNER TO new_owner. M0119-0004 (DU-002, loop #57 follow-up).
-		if p.acceptIdentKeyword("owner") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			stmt := &AlterAggregateOwnerStmt{pos: t.Pos, Name: name}
-			// CURRENT_USER / SESSION_USER / CURRENT_ROLE resolve to the bootstrap
-			// superuser sentinel, mirroring ALTER COLLATION … OWNER TO.
-			if p.acceptIdentKeyword("current_user") ||
-				p.acceptIdentKeyword("session_user") ||
-				p.acceptIdentKeyword("current_role") {
-				stmt.NewOwner = "current_user"
-			} else if tok, err := p.parseIdent(); err == nil {
-				stmt.NewOwner = identText(tok)
-			} else {
-				stmt.NewOwner = "current_user"
-			}
-			return stmt, nil
-		}
-		// Other ALTER AGGREGATE forms: consume as no-op.
-		for p.cur().Kind != TokenEOF {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER AGGREGATE"}, nil
+		return p.parseAlterAggregate(t.Pos)
 	}
 	// ALTER COLLATION [IF EXISTS] name RENAME TO newname | OWNER TO role |
 	// REFRESH VERSION. M0119-0004 (DU-002, loop #50 ledger follow-up).

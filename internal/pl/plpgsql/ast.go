@@ -43,6 +43,8 @@ type Block struct {
 	pos          int
 	Declarations []*Declaration
 	Statements   []Stmt
+	// Declared are the declarations of the whole body, for its outermost block.
+	Declared []*Declaration
 }
 
 func (b *Block) Pos() int         { return b.pos }
@@ -59,12 +61,16 @@ func (b *Block) plpgsqlStmtNode() {}
 // than reshape the struct.
 type Declaration struct {
 	pos     int
+	typePos int
 	Name    string
 	Type    parser.ColumnType
 	Default parser.Expr // nil when no DEFAULT / := initializer
 }
 
 func (d *Declaration) Pos() int { return d.pos }
+
+// TypePos is the position of the type in the body.
+func (d *Declaration) TypePos() int { return d.typePos }
 
 // AssignStmt is `target := value;`. Stage A 4b accepts simple
 // variable targets only; future slices extend this for record-
