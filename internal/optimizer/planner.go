@@ -7529,7 +7529,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// shared.
 		inner = projectWithSchema(p, schema)
 		if !appendrelSubquery {
-			markForeignLeavesOf(p, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
+			markForeignLeavesOf(p, rv.Subquery, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
 		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}

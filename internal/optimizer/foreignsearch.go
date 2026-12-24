@@ -400,6 +400,8 @@ type foreignNeed struct {
 	implied []Expr
 	// withoutList is the need of the same query without its select list.
 	withoutList func() *foreignNeed
+	// from is the FROM list of the query, to tell it from another one.
+	from *parser.RangeVar
 	// refs are the references outside WHERE and ON.
 	refs foreignRefs
 	// returned is one more than the number of references before those of the
@@ -864,7 +866,7 @@ func foreignLeavesOf(from Node) []*ForeignScan {
 }
 
 func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
-	need := &foreignNeed{}
+	need := &foreignNeed{from: firstInFrom(s)}
 	need.addStatement(s, &needCollector{ctx: ctx})
 	var bodies func([]*pulledDerivedRel)
 	bodies = func(pulled []*pulledDerivedRel) {

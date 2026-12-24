@@ -196,14 +196,24 @@ type subqueryOutputs struct {
 	exprs     []Expr
 }
 
-// markForeignLeavesOf notes for the foreign scans below p, the select list of a
-// simple subquery, how the query around it names their columns.
-func markForeignLeavesOf(p *Project, sourceIdx int16, name string, schema Schema) {
-	if sourceIdx == 0 || len(schema) != len(p.Targets) {
+// firstInFrom is the first item of the FROM list, which copies of s share.
+func firstInFrom(s *parser.SelectStmt) *parser.RangeVar {
+	if len(s.From) == 0 {
+		return nil
+	}
+	return &s.From[0]
+}
+
+// markForeignLeavesOf notes for the foreign scans of the simple subquery s, whose
+// select list is p, how the query around it names their columns. The scans of
+// subqueries below s have their own level: a column of theirs can have the name
+// and the number of one of s.
+func markForeignLeavesOf(p *Project, s *parser.SelectStmt, sourceIdx int16, name string, schema Schema) {
+	if from := firstInFrom(s); sourceIdx == 0 || len(schema) != len(p.Targets) || from == nil {
 		return
 	}
 	for _, l := range foreignLeavesOf(p.Child) {
-		if l.need != nil && l.Operation == ForeignSelect {
+		if l.need != nil && l.need.from == firstInFrom(s) && l.Operation == ForeignSelect {
 			l.outputs = &subqueryOutputs{sourceIdx: sourceIdx, name: name, names: outputNames(schema), exprs: p.Targets}
 		}
 	}
