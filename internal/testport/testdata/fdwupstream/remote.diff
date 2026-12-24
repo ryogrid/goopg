@@ -209,27 +209,6 @@
 -   Remote SQL: SELECT r1.ctid, CASE WHEN (r1.*)::text IS NOT NULL THEN ROW(r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8) END, CASE WHEN (r2.*)::text IS NOT NULL THEN ROW(r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8) END, r1."C 1", r1.c3 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint
 +   Remote SQL: SELECT r1.ctid, r1."C 1", r1.c2, r1.c3, r1.c4, r1.c5, r1.c6, r1.c7, r1.c8, r2."C 1", r2.c2, r2.c3, r2.c4, r2.c5, r2.c6, r2.c7, r2.c8 FROM ("S 1"."T 1" r1 INNER JOIN "S 1"."T 1" r2 ON (((r2."C 1" = r1."C 1")))) ORDER BY r1.c3 ASC NULLS LAST, r1."C 1" ASC NULLS LAST LIMIT 10::bigint OFFSET 100::bigint
  (4 rows)
-#### 657 join,output
-# EXPLAIN (VERBOSE, COSTS OFF)
-# SELECT t1.c1, t2.c1 FROM ft5 t1 JOIN ft6 t2 ON (t1.c1 = t2.c1) ORDER BY t1.c1, t2.c1 OFFSET 100 LIMIT 10;
-                                       QUERY PLAN                                       
- ---------------------------------------------------------------------------------------
-  Limit
-    Output: t1.c1, t2.c1
-    ->  Merge Join
-          Output: t1.c1, t2.c1
-          Merge Cond: (t2.c1 = t1.c1)
-          ->  Foreign Scan on public.ft6 t2
-                Output: t2.c1, t2.c2, t2.c3
-                Remote SQL: SELECT c1 FROM "S 1"."T 4" ORDER BY c1 ASC NULLS LAST
-          ->  Materialize
--               Output: t1.c1, t1.c2, t1.c3
-+               Output: t1.c1
-                ->  Foreign Scan on public.ft5 t1
--                     Output: t1.c1, t1.c2, t1.c3
-+                     Output: t1.c1
-                      Remote SQL: SELECT c1 FROM "S 1"."T 4" ORDER BY c1 ASC NULLS LAST
- (13 rows)
 #### 673 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t2.c1 FROM ft1 t1 JOIN ft2 t2 ON (t1.c1 = t2.c1) WHERE t1.c8 = t2.c8 ORDER BY t1.c3, t1.c1 OFFSET 100 LIMIT 10;
@@ -863,7 +842,7 @@
     ->  Nested Loop
 -         Output: ref_0.c2, ref_0."C 1", ref_1.c3, (ref_0.c2)
 +         Output: ref_0.c2, (ref_0."C 1"), (ref_0.c2), ref_1.c3, ref_0."C 1"
-+         Filter: (ref_3.c3 = '00001'::text)
++         Filter: (ref_1.c3 = '00001'::text)
           ->  Index Scan using t1_pkey on "S 1"."T 1" ref_0
                 Output: ref_0."C 1", ref_0.c2, ref_0.c3, ref_0.c4, ref_0.c5, ref_0.c6, ref_0.c7, ref_0.c8
 -               Index Cond: (ref_0."C 1" < 10)
