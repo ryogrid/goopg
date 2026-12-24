@@ -247,7 +247,9 @@ Checked on PostgreSQL 18.3 for SECURITY DEFINER, SET, `ROWS FROM`, the composite
 - The body is resolved with the parameters as `ParamRef` of the *actual* argument types, then coerced to the result type (`check_sql_fn_retval`), substituted and simplified again. Output columns keep the name and the lack of a length that the call has.
 - **Resolved bodies are not cached.** A string body depends on the caller's `search_path`, on the actual types of polymorphic parameters and on the settings that read literals. Only the raw parse tree is kept. `BEGIN ATOMIC` bodies are resolved under the `search_path` stored at CREATE
   (§2, step 6), never the caller's.
-- `inline_set_returning_function` comes before pull-up; its result is a subquery (P15-7b).
+- `inline_set_returning_function` (`inline_srf.go`) comes before pull-up. FROM is still a parse tree there, so the arguments are put into the tree of the body, with a cast where the type differs, and the body becomes a subquery with the names and types of the function's columns. PostgreSQL inlines more:
+  a function stays a Function Scan here if an argument reads a column (LATERAL), if the arguments have names or VARIADIC, if it is polymorphic, `BEGIN ATOMIC` or in a view (whose owner would have to read the tables of the body), if the result needs a cast, if the body has locking clauses or names a WITH query of the
+  statement, and if the statement uses the row of a function as a value. The rows are the same, the plan is slower.
 - Errors in the body get CONTEXT `SQL function "%s" during inlining` and the inner query and position (`sql_inline_error_callback`). An error of the body's own constants (`x + 1/0`) has no CONTEXT.
 - `CREATE OR REPLACE`, `ALTER` and `DROP FUNCTION` clear the plans of all sessions.
 - An unused argument that is a literal of a domain or of an array of one is not read during analysis here, so such a call is not inlined: its error would be lost.

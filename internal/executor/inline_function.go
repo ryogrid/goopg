@@ -13,6 +13,46 @@ import (
 func init() {
 	optimizer.InlineBody = inlineBody
 	optimizer.InlineError = inlineError
+	optimizer.InlineQuery = inlineQuery
+}
+
+// inlineQuery is optimizer.InlineQuery.
+func inlineQuery(cat catalog.Catalog, r *catalog.Routine) *optimizer.InlinedQuery {
+	read := func() *parser.SelectStmt {
+		stmts, err := parser.Parse(r.Body)
+		if err != nil || len(stmts) != 1 {
+			return nil
+		}
+		sel, _ := stmts[0].(*parser.SelectStmt)
+		return sel
+	}
+	sel := read()
+	if sel == nil {
+		return nil
+	}
+	sess, ok := optimizer.FdwSessionOf(cat).(*Context)
+	if !ok || sess == nil || checkRoutineExecute(sess, r, r.Name) != nil {
+		return &optimizer.InlinedQuery{Query: sel}
+	}
+	types, names := routineInputParams(r)
+	child := *sess
+	if child.PlanCatalog == nil {
+		child.PlanCatalog = optimizer.SessionCatalog(cat)
+	}
+	bindRoutineScope(&child, r, types)
+	bound, _ := bindSQLFuncParams(&child, sel, r.Name, names).(*parser.SelectStmt)
+	subst := func(args []parser.Expr) *parser.SelectStmt {
+		stmt := bindSQLFuncParams(&child, read(), r.Name, names)
+		out, _ := rewriteExprValue(reflect.ValueOf(stmt), func(e parser.Expr) (parser.Expr, bool) {
+			if p, ok := e.(*parser.ParamRef); ok && p.Number >= 1 && p.Number <= len(args) {
+				return args[p.Number-1], true
+			}
+			return nil, false
+		}, 0)
+		sel, _ := out.Interface().(*parser.SelectStmt)
+		return sel
+	}
+	return &optimizer.InlinedQuery{Query: bound, Cat: ctxPlanCatalog(&child), Params: types, Subst: subst}
 }
 
 // inlineBody is optimizer.InlineBody.

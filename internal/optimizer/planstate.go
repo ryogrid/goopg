@@ -97,6 +97,8 @@ type planState struct {
 	// schemas are the names with a schema in constants that parse analysis has made
 	// values of a reg* type, in addition to parser.SchemaRefs.
 	schemas []parser.ObjectName
+	// perms are the relations of inlined functions.
+	perms []RelPermission
 	// inView is set inside the body of a view.
 	inView bool
 

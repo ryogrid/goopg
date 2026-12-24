@@ -28,6 +28,7 @@ type inlining struct {
 	// resolving says that a body is being resolved: its own calls wait until the
 	// checks on it are done.
 	resolving bool
+	queries   int // how many set-returning functions are inlined
 }
 
 // inlineResolved inlines a call as soon as it is resolved, so that everything that

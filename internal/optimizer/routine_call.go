@@ -72,6 +72,13 @@ func planUserTableFunc(rv parser.RangeVar, cat catalog.Catalog, bound *boundCall
 		aliases = aliases[:len(aliases)-1]
 	}
 	cols := userRoutineColumnSchema(cat, r, alias, aliases)
+	if len(aliases) > len(cols) {
+		have, want := len(cols), len(rv.Columns)
+		if tf.WithOrdinality {
+			have++
+		}
+		return nil, rangeBinding{}, tooManyColumnAliases(alias, have, want)
+	}
 	var schema Schema
 	for _, c := range cols {
 		schema = append(schema, SchemaColumn{Name: c.Name, Type: c.Type, SourceTableIdx: sourceIdx})

@@ -246,7 +246,7 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		node = placeTargets(node, cat, plannerSet.FirstRows)
 	}
 	if outermost {
-		if err := stampPermissions(node, perms, append(schemas, st.schemas...)); err != nil {
+		if err := stampPermissions(node, append(perms, st.perms...), append(schemas, st.schemas...)); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -2024,6 +2024,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			Code:    "42601",
 			Message: "syntax error at or near \"from\"",
 		}
+	}
+
+	if s, err = inlineSetReturning(s, cat); err != nil {
+		return nil, err
 	}
 
 	isSimpleSingle := len(s.From) == 1 && (len(s.FromExprs) == 0 || (len(s.FromExprs) == 1 && len(s.FromExprs[0].Joins) == 0))
