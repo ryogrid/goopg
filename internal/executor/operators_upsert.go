@@ -523,6 +523,17 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				if err := o.checkSecondTime(rel, conflictPtr); err != nil {
 					return nil, err
 				}
+				if needsDetoast(conflictRow) {
+					if conflictRow, err = DetoastRow(o.ctx, rel, cols, conflictRow); err != nil {
+						return nil, err
+					}
+					evalConflictRow = conflictRow
+					if partLeaf != nil {
+						if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
+							return nil, err
+						}
+					}
+				}
 				updated, skip, err := o.evalUpdate(evalConflictRow, inserted, conflictPtr)
 				if err != nil {
 					return nil, err
@@ -1359,6 +1370,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// keysUpdated tracks whether the ON CONFLICT DO UPDATE SET list assigns a key
 	// column (StatusUpdate vs StatusNoKeyUpdate).
 	var upErr error
+	var oldImage []byte
 	if oldHdrTup, herr := storage.PageGetHeapTuple(pinned.Page(), oldPtr.Offset); herr == nil {
 		// heap_lock_tuple's TM_Updated / TM_Deleted: stamping the old version a
 		// second time would leave two live versions of the row. M0149-0124.
@@ -1374,7 +1386,9 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 			}
 			return errConflictRowChanged
 		}
-		upErr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), oldPtr.Offset, oldHdrTup.Header, o.onConflictUpdateTouchesKeyColumn())
+		if oldImage, upErr = loggedOldTuple(o.ctx, rel, cols, oldHdrTup); upErr == nil {
+			upErr = stampUpdaterXmaxNonHOT(o.ctx, pinned.Page(), oldPtr.Offset, oldHdrTup.Header, o.onConflictUpdateTouchesKeyColumn())
+		}
 	} else {
 		upErr = storage.PageSetHeapTupleXmax(pinned.Page(), oldPtr.Offset, effectiveWriterXID(o.ctx))
 	}
@@ -1393,7 +1407,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 		// (tuplelock-partition).
 		_ = storage.PageSetHeapTupleKeysUpdated(pinned.Page(), oldPtr.Offset)
 	}
-	derr := markHeapDeleteDirtyAndClearVM(o.ctx, pinned, rel, oldPtr.Block, oldPtr.Offset, effectiveWriterXID(o.ctx), nil)
+	derr := markHeapDeleteDirtyAndClearVM(o.ctx, pinned, rel, oldPtr.Block, oldPtr.Offset, effectiveWriterXID(o.ctx), oldImage)
 	pinned.Unlock()
 	o.ctx.Pool.Unpin(pinned)
 	if derr != nil {

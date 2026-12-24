@@ -447,11 +447,11 @@ func (p *PgOutput) Change(c Change) error {
 		}
 		p.emittedRel[rel.OID] = struct{}{}
 	}
-	ext := p.newTupleExternal(c)
+	ext := p.newTupleExternal(rel, c, outcome == rowFilterAsInsert)
 	switch outcome {
 	case rowFilterAsInsert:
-		// c is still the UPDATE, so an unchanged value goes out as
-		// unchanged here too, as in PG.
+		// c is still the UPDATE, so an unchanged value that is not in the old
+		// tuple goes out as unchanged here too, as in PG.
 		return p.writeInsert(rel, c.NewTuple, ext)
 	case rowFilterAsDelete:
 		return p.writeDelete(rel, c.OldTuple)

@@ -68,6 +68,16 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
 		}
+		if needsDetoast(oldRow) || needsDetoast(newRow) {
+			rel := ctx.Catalog.RelFileNode(tbl)
+			var err error
+			if oldRow, err = DetoastRow(ctx, rel, tbl.Columns, oldRow); err != nil {
+				return nil, false, err
+			}
+			if newRow, err = DetoastRow(ctx, rel, tbl.Columns, newRow); err != nil {
+				return nil, false, err
+			}
+		}
 		if pass, err := triggerWhenPasses(ctx, tbl, trig, oldRow, newRow); err != nil {
 			return nil, false, err
 		} else if !pass {

@@ -19,6 +19,7 @@ import (
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 	"github.com/goopg/goopg/internal/utils/mmgr"
+	"github.com/goopg/goopg/internal/access/transam/xlog"
 	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
@@ -4296,23 +4297,80 @@ func stampMovedPartitionOldTuple(ctx *Context, page storage.Page, slot uint16) e
 // acquires and releases it internally.
 // hotUpdateLogsOldTuple reports whether a HOT update of rel must log its
 // old tuple: RelationIsLogicallyLogged at wal_level = logical with REPLICA
-// IDENTITY FULL (heap_update → ExtractReplicaIdentity, heapam.c).
-func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode) bool {
+// IDENTITY FULL, or with an out-of-line value that can belong to the identity
+// (heap_update → ExtractReplicaIdentity, heapam.c).
+func hotUpdateLogsOldTuple(ctx *Context, rel storage.RelFileNode, old *storage.HeapTuple) bool {
+	tbl := logicallyLoggedTable(ctx, rel)
+	return tbl != nil && (catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f' || old.Header.Infomask&storage.HeapHasExternal != 0)
+}
+
+// logicallyLoggedTable returns the table of rel if its changes are decoded
+// (RelationIsLogicallyLogged).
+func logicallyLoggedTable(ctx *Context, rel storage.RelFileNode) *catalog.Table {
 	if ctx.GetSetting == nil || rel.RelOid < catalog.FirstNormalObjectId {
-		return false
+		return nil
 	}
 	if lvl, ok := ctx.GetSetting("wal_level"); !ok || !strings.EqualFold(lvl, "logical") {
-		return false
+		return nil
 	}
 	im, ok := underlyingInMemory(ctx.Catalog)
 	if !ok {
-		return false
+		return nil
 	}
 	tbl, found := im.LookupTableByOID(ctx.relidOf(rel), catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 	if !found || tbl == nil || tbl.Temp || tbl.Unlogged {
-		return false
+		return nil
 	}
-	return catalog.ReplIdentOrDefault(tbl.ReplicaIdentity)[0] == 'f'
+	return tbl
+}
+
+// loggedOldTuple is the tuple that a change logs for its old row, with the
+// out-of-line values of the replica identity in it (ExtractReplicaIdentity): the
+// decoder cannot read the TOAST table.
+func loggedOldTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Column, tup storage.HeapTuple) ([]byte, error) {
+	if tup.Header.Infomask&storage.HeapHasExternal == 0 {
+		return tup.MarshalBinary()
+	}
+	tbl := logicallyLoggedTable(ctx, rel)
+	im, _ := underlyingInMemory(ctx.Catalog)
+	if tbl == nil || im == nil {
+		return tup.MarshalBinary()
+	}
+	row, err := DecodeHeapTupleRow(cols, tup, nil)
+	if err != nil {
+		return nil, err
+	}
+	ident := xlog.IdentityColumns(im, tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+	flattened := false
+	for i, c := range cols {
+		if row[i].Kind != KindToastPointer || ident != nil && !ident[c.Name] {
+			continue
+		}
+		one, err := DetoastRow(ctx, rel, cols[i:i+1], Row{row[i]})
+		if err != nil {
+			return nil, err
+		}
+		row[i], flattened = one[0], true
+	}
+	if !flattened {
+		return tup.MarshalBinary()
+	}
+	body, err := EncodeRowPGCtx(cols, row, ctx, 0)
+	if err != nil {
+		return nil, err
+	}
+	flat := storage.NewHeapTuple(tup.Header.Xmin, tup.Header.Xmax, body)
+	if bitmap := NullBitmapPG(row); bitmap != nil {
+		flat = storage.NewHeapTupleWithNulls(tup.Header.Xmin, tup.Header.Xmax, bitmap, body)
+	}
+	flat.Header.SetNatts(len(cols))
+	if pgRowHasVarWidth(cols, row) {
+		flat.Header.Infomask |= storage.HeapHasVarWidth
+	}
+	if pgRowHasExternal(cols, row) {
+		flat.Header.Infomask |= storage.HeapHasExternal
+	}
+	return flat.MarshalBinary()
 }
 
 func tryApplyHOTUpdate(
@@ -4353,21 +4411,13 @@ func tryApplyHOTUpdateOut(
 	// raw value in place and fails with "tuple too large for line pointer"
 	// instead of externalizing it — surfaced by fixing the SET-eval
 	// detoast bug above (M0134-0129, indirect_toast.sql).
-	var toastErr error
-	newRow, toastErr = ToastLargeColumnsIfNeeded(ctx, rel, cols, newRow)
-	if toastErr != nil {
-		return false, &ExecError{Code: "XX000", Message: toastErr.Error()}
-	}
+	//
 	// Always encode in PG-native physical format (M0111-0002): one on-disk
 	// heap-tuple format for HOT and non-HOT updates alike. goopg reads it back
 	// by selecting the decoder from the tuple header (natts/bitmap).
-	body, encErr := EncodeRowPGCtx(cols, newRow, ctx, 0)
+	newRow, body, encErr := toastAndEncodeRow(ctx, rel, cols, newRow)
 	if encErr != nil {
-		var ee *ExecError
-		if errors.As(encErr, &ee) {
-			return false, ee
-		}
-		return false, &ExecError{Code: "XX000", Message: encErr.Error()}
+		return false, encErr
 	}
 	bitmap := NullBitmapPG(newRow)
 	// xmin = effective writer XID (sub-XID inside an open savepoint) so a HOT new
@@ -4480,8 +4530,13 @@ func tryApplyHOTUpdateOut(
 	// before the stamp below rewrites its xmax. A HOT update changes no key
 	// column, so DEFAULT / USING INDEX identities need none.
 	var oldImage []byte
-	if hotUpdateLogsOldTuple(ctx, rel) {
-		oldImage, _ = oldTuple.MarshalBinary()
+	if hotUpdateLogsOldTuple(ctx, rel, &oldTuple) {
+		var err error
+		if oldImage, err = loggedOldTuple(ctx, rel, cols, oldTuple); err != nil {
+			s.Unlock()
+			ctx.Pool.Unpin(s)
+			return false, err
+		}
 	}
 	stampErr := func() error {
 		// Carry the old tuple's non-conflicting lockers forward onto the new
@@ -6938,25 +6993,14 @@ func prepareHeapTuple(ctx *Context, rel storage.RelFileNode, cols []catalog.Colu
 	}
 
 	// TOAST oversized column values before encoding (M0046-0006).
-	var toastErr error
-	row, toastErr = ToastLargeColumnsIfNeeded(ctx, rel, cols, row)
-	if toastErr != nil {
-		return none, &ExecError{Code: "XX000", Message: toastErr.Error()}
-	}
-
+	//
 	// Always encode in PG-native physical format (M0111-0002): a single
 	// on-disk heap-tuple format, byte-valid for a PG standby's
 	// heap_deform_tuple. goopg reads it back by selecting the decoder from the
 	// tuple header (natts/bitmap) in DecodeRowIntoMctxPGTuple.
-	body, encErr := EncodeRowPGCtx(cols, row, ctx, 0)
+	row, body, encErr := toastAndEncodeRow(ctx, rel, cols, row)
 	if encErr != nil {
-		// Preserve ExecError (e.g. 22P02 invalid input, 22003 out of range)
-		// so the SQLSTATE and message reach the client unchanged.
-		var ee *ExecError
-		if errors.As(encErr, &ee) {
-			return none, ee
-		}
-		return none, &ExecError{Code: "XX000", Message: encErr.Error()}
+		return none, encErr
 	}
 	bitmap := NullBitmapPG(row)
 	// xmin = the effective writer XID: inside an open savepoint this is the
