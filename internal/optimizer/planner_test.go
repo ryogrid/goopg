@@ -1540,3 +1540,26 @@ func TestPromoteIntTypeSerialFamily(t *testing.T) {
 		}
 	}
 }
+
+// TestLocalChangeIsNoForeignPlan: a plan with a foreign table is not kept for the
+// next execution. That of an UPDATE or DELETE of a local table is.
+func TestLocalChangeIsNoForeignPlan(t *testing.T) {
+	c := catalog.NewInMemory()
+	if _, err := c.CreateTable(parser.ObjectName{Name: "t"}, []catalog.Column{{Name: "id", Type: catalog.Type{Name: "int4"}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sql := range []string{"UPDATE t SET id = 2 WHERE id = 1", "DELETE FROM t WHERE id = 1"} {
+		node, err := Plan(parseOne(t, sql), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tree := modifyTreeAt(node)
+		if tree == nil || HasForeignScan(node) {
+			t.Errorf("%s: tree %v, foreign %v", sql, tree != nil, HasForeignScan(node))
+			continue
+		}
+		if tree.foreign = true; !HasForeignScan(node) {
+			t.Errorf("%s: with a foreign member it is no foreign plan", sql)
+		}
+	}
+}

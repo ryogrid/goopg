@@ -340,6 +340,10 @@ A sublink in FILTER (925) works like any expression, and EXPLAIN shows it below 
 
 ## 6. UPDATE and DELETE
 
+**Done** for UPDATE and DELETE (P16-11, P16-64): every target that a scan identifies has a `ModifyTree` (06 §6), a tree of one member for a plain table, and `changeTree.change` takes `ctid` and `tableoid`
+from the plan's rows. There is no separate node `ModifyTable`: the nodes `Update` and `Delete` keep their names and carry the tree. A query with FOR UPDATE semantics is planned, and the LockRows is taken away from its top.
+Only system catalogs and views with triggers still have the old loops. MERGE is P16-12. What follows is the state before, and the plan.
+
 Local `UPDATE ... FROM`, `DELETE ... USING` and `MERGE` do not go through the join search. `planUpdate` (`planner.go:16787`) gives the executor a list of scans and one predicate;
 `updateWithFrom` (`executor/operators_storage.go:8199`) and `deleteWithUsing` (:8829) test every combination. Without FROM, sublinks in WHERE stay SubPlans. Consequences:
 
