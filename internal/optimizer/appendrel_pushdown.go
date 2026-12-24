@@ -39,6 +39,8 @@ func pushAppendRelRestrictions(root Node) {
 		if f, ok := n.(*Filter); ok {
 			if top, ok := f.Child.(*SetOp); ok && isInheritanceAppendRel(top) {
 				pushFilterIntoAppendRelMembers(f, top)
+			} else {
+				pushFilterToOnlyMember(f)
 			}
 		}
 		for _, sp := range NodeSubplans(n) {
@@ -50,7 +52,7 @@ func pushAppendRelRestrictions(root Node) {
 	walk(root)
 }
 
-// planReadsAppendQuals reports whether the plan modifies rows, or locks them
+// planReadsAppendQuals reports whether the plan modifies rows, or locks them,
 // without computing the plan again (LockRows.Recheck). Their EvalPlanQual
 // recheck re-tests the latest row version against the qual it finds ABOVE the
 // scan chain, so a qual moved into the members would make the recheck test
@@ -58,8 +60,20 @@ func pushAppendRelRestrictions(root Node) {
 func planReadsAppendQuals(root Node) bool {
 	return planHasNode(root, func(n Node) bool {
 		lr, ok := n.(*LockRows)
-		return ok && !lr.Recheck || planModifies(n)
+		return ok && !lr.Recheck || planModifies(n) && !readsOwnQuals(n)
 	})
+}
+
+// readsOwnQuals says that the rows of n are not tested against quals above its
+// scans: a wrapper changes them, or the plan is computed again.
+func readsOwnQuals(n Node) bool {
+	switch x := n.(type) {
+	case *Update:
+		return x.Foreign != nil || x.Tree != nil && x.Tree.recheckable()
+	case *Delete:
+		return x.Foreign != nil || x.Tree != nil && x.Tree.recheckable()
+	}
+	return false
 }
 
 // planTakesRowMarksOrModifies reports whether the plan locks or modifies
@@ -100,6 +114,30 @@ func planHasNode(root Node, is func(Node) bool) bool {
 	}
 	walk(root)
 	return found
+}
+
+// pushFilterToOnlyMember moves f to the foreign table that its child returns the
+// rows of, with the columns in another order: the one partition that pruning has
+// left.
+func pushFilterToOnlyMember(f *Filter) {
+	m, ok := appendRelMemberOf(f.Child)
+	if !ok || f.Predicate == nil {
+		return
+	}
+	if fs, foreign := m.scan.(*ForeignScan); !foreign || fs.Planned {
+		return
+	}
+	for _, p := range m.path {
+		for _, t := range p.Targets {
+			_, column := t.(*ColumnRef)
+			_, null := t.(*NullConst)
+			_, tableoid := t.(*TableOidExpr)
+			if _, constant := t.(*IntegerConst); !column && !null && !tableoid && !constant {
+				return
+			}
+		}
+	}
+	pushFilterIntoMembers(f, f.Child.Output(), []appendRelMember{m})
 }
 
 // isInheritanceAppendRel reports whether s is the top of an inheritance or

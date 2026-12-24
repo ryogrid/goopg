@@ -4633,7 +4633,7 @@ type updateOp struct {
 func (o *updateOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newUpdateOp(p *optimizer.Update) (*updateOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &updateOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -4737,10 +4737,11 @@ func (o *updateOp) appendUpdateRetRowWithFrom(oldRow, newRow, fromPortion Row) e
 	return nil
 }
 
-// storedForeign takes a row that was moved to foreign table leaf.
-func (o *updateOp) storedForeign(leaf *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
+// storedForeign takes a row that was moved from one table to foreign table leaf.
+func (o *updateOp) storedForeign(leaf, from *catalog.Table, oldRow, fromPortion Row) func(Row, Datum) error {
 	return o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0, func(row Row, tid storage.ItemPointer, has bool) error {
-		o.retTID, o.hasRetTID = tid, has
+		o.retTID, o.hasRetTID, o.retOldFrom = tid, has, from
+		defer func() { o.retOldFrom = nil }()
 		return o.appendUpdateRetRowWithFrom(oldRow, row, fromPortion)
 	})
 }
@@ -5033,7 +5034,7 @@ func (o *updateOp) next() (TupleSlot, error) {
 	if err := o.updateLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}
@@ -5073,7 +5074,7 @@ type deleteOp struct {
 func (o *deleteOp) RowsAffected() int64 { return o.rowsAffected }
 
 func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
-	if p.Table.View != nil {
+	if p.Table.View != nil || p.Tree != nil {
 		return &deleteOp{plan: p}, nil
 	}
 	scan, pred, idxScan, err := extractScan(p.Child)
@@ -5300,7 +5301,7 @@ func (o *deleteOp) next() (TupleSlot, error) {
 	if err := o.deleteLocal(); err != nil {
 		return nil, err
 	}
-	n, err := o.end(&o.retRows)
+	n, err := o.end()
 	if err != nil {
 		return nil, err
 	}

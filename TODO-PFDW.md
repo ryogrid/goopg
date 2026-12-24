@@ -157,7 +157,7 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
 - [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
 - [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
-- [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
+- [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
 - [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
@@ -343,8 +343,9 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P16-63 Tid Scan for `ctid = value` and `ctid = ANY(array)` in SELECT, UPDATE and DELETE; goopg reads the whole table (380 to 450 ms for 300,000 rows, PostgreSQL 0.3 ms), and postgres_fdw sends `WHERE ctid = $1` for each row that it changes
 - [ ] P16-64 UPDATE and DELETE read the whole table although EXPLAIN shows an Index Scan (all but UPDATE with one equality key); part of P16-11
 - [x] P16-65 A bitmap scan gave the ctid of the old version after a HOT update: `SELECT ... FOR UPDATE` left the row out, and postgres_fdw's UPDATE on a goopg shard failed with 40001
+- [ ] P16-66 `UPDATE`/`DELETE ... WHERE CURRENT OF` on a partitioned or inherited table changes the rows of all members that have the ctid of the cursor's row
 - [ ] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
-- [ ] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
+- [x] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
 - [ ] P14-16 Types, functions, roles and the other names exact, types by schema (§5.4, 5.5)
 - [ ] P14-17 Transition tables for statement triggers (§9)
 - [ ] P14-9 Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8)

@@ -504,11 +504,11 @@ func isColumnRefEquality(e Expr) (*ColumnRef, *ColumnRef, bool) {
 		return nil, nil, false
 	}
 	// Type-aware: only merge classes when both sides have
-	// the same SQL type. Cross-type equality (e.g.
+	// the same SQL type, however it is spelled. Cross-type equality (e.g.
 	// int4 = int8 via implicit cast) stays as a literal
 	// predicate; the join graph still picks it up via the
 	// existing edge-building path.
-	if l.Type.Name != r.Type.Name {
+	if commonTypeCanonical(l.Type.Name) != commonTypeCanonical(r.Type.Name) {
 		return nil, nil, false
 	}
 	return l, r, true
@@ -541,7 +541,7 @@ func ecEquality(e Expr) (Expr, Expr, bool) {
 	if lt == "" || rt == "" {
 		return nil, nil, false
 	}
-	if lt != rt {
+	if commonTypeCanonical(lt) != commonTypeCanonical(rt) {
 		// process_equivalence takes members of different types when the
 		// operator belongs to one btree family: int2/int4/int8 share
 		// integer_ops. goopg types an integer literal int8, so Q59's

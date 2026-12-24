@@ -72,9 +72,6 @@ var fdwAsyncDiffers = differs(map[string][]string{
 	"a FOR loop reads all rows before the first turn": {
 		`DO $$ DECLARE r record; n int := 0; BEGIN FOR r IN SELECT * FROM async_pt LOOP n := n + 1; IF n > 150 THEN EXIT; END IF; END LOOP; RAISE NOTICE '%', n; END $$`,
 	},
-	"the foreign members of a target are read one after the other": {
-		`\plan UPDATE async_pt SET c = 'x' WHERE leq(b, 505)`,
-	},
 })
 
 // startFdwAsync connects to goopg, or to the oracle if one is given, with the
