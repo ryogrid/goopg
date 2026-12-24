@@ -4076,7 +4076,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, cursorName
 	if planErr != nil {
 		var pe *optimizer.PlanError
 		if errors.As(planErr, &pe) {
-			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 		}
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}

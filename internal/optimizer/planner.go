@@ -40,6 +40,7 @@ type PlanError struct {
 	Message string
 	Hint    string // optional hint message (emitted as 'H' field in wire protocol)
 	Detail  string // optional detail message (emitted as 'D' field in wire protocol)
+	Context string // of an input function that ran while planning
 }
 
 func (e *PlanError) Error() string {

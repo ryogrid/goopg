@@ -18,7 +18,10 @@ func evalAssignedConst(cat catalog.Catalog, x *optimizer.CastExpr) (err error) {
 			err = nil
 		}
 		if ee, ok := err.(*ExecError); ok {
-			err = &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Pos: ee.Pos}
+			if lit, isLit := x.Operand.(*optimizer.StringConst); isLit && ee.Pos == 0 {
+				ee.Pos = lit.Pos()
+			}
+			err = &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Context: ee.Context, Pos: ee.Pos}
 		}
 	}()
 	ctx := planningContext(cat)

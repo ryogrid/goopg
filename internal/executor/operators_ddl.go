@@ -14849,7 +14849,7 @@ func (o *ddlOp) indexPredicate(tbl *catalog.Table, where parser.Expr) (optimizer
 	}
 	pred, err := optimizer.ResolveExprOver(where, storedPlanCatalog(o.ctx), "WHERE", []*catalog.Table{tbl}, []string{""})
 	if pe, ok := err.(*optimizer.PlanError); ok {
-		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context, Pos: pe.Pos}
 	}
 	return pred, err
 }

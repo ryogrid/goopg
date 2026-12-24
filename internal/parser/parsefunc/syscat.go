@@ -463,7 +463,7 @@ func (c *Catalog) inherits(sub, super uint32) bool {
 var typeAliases = map[string]string{
 	"boolean": "bool", "integer": "int4", "int": "int4", "smallint": "int2", "bigint": "int8",
 	"serial": "int4", "serial4": "int4", "smallserial": "int2", "serial2": "int2", "bigserial": "int8", "serial8": "int8",
-	"real": "float4", "double precision": "float8", "decimal": "numeric", "dec": "numeric",
+	"real": "float4", "double precision": "float8", "float": "float8", "decimal": "numeric", "dec": "numeric",
 	"character varying": "varchar", "character": "bpchar", "bit varying": "varbit", `"char"`: "char",
 	"timestamp without time zone": "timestamp", "timestamp with time zone": "timestamptz",
 	"time without time zone": "time", "time with time zone": "timetz",

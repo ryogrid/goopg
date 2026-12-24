@@ -2,6 +2,7 @@ package optimizer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -131,19 +132,24 @@ func unhashableRecords(l, r Expr) bool {
 	if !lok && !rok {
 		return strings.EqualFold(exprType(l).Name, "record") || strings.EqualFold(exprType(r).Name, "record")
 	}
-	if !lok || !rok || len(le) != len(re) {
+	if !lok || !rok {
 		return true
 	}
-	for i := range le {
-		lt, rt := exprType(le[i]), exprType(re[i])
-		if lt.Name != rt.Name || lt.IsArray || rt.IsArray {
-			return true
-		}
-		switch strings.ToLower(lt.Name) {
+	safe := func(e Expr) bool {
+		t := exprType(e)
+		switch commonTypeCanonical(t.Name) {
 		case "int2", "int4", "int8", "oid", "bool", "text", "varchar", "name", "date", "timestamp", "timestamptz", "uuid", "bytea":
-		default:
+			return !t.IsArray
+		}
+		return false
+	}
+	for i := range min(len(le), len(re)) {
+		if commonTypeCanonical(exprType(le[i]).Name) != commonTypeCanonical(exprType(re[i]).Name) {
 			return true
 		}
 	}
-	return false
+	// Records of different lengths have different hashes, so that a hash join does not
+	// come to compare them, which is an error.
+	unsafe := func(e Expr) bool { return !safe(e) }
+	return slices.ContainsFunc(le, unsafe) || slices.ContainsFunc(re, unsafe)
 }

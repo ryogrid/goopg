@@ -1719,7 +1719,7 @@ func executePLpgSQLStmtList(stmts []plpgsql.Stmt, r *catalog.Routine, frame *plp
 		var pe *optimizer.PlanError
 		if errors.As(err, &pe) {
 			// The position is one in the text of the inner statement.
-			err = &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+			err = &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 		}
 		if err != nil || flow != flowNone {
 			return res, flow, err

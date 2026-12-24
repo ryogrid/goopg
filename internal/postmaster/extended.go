@@ -318,6 +318,7 @@ func (s *Server) analyzeAtParse(ctx context.Context, query string, sess *misc.Se
 			Detail:   qe.Detail,
 			Hint:     qe.Hint,
 			Position: qe.Position,
+			Context:  qe.Context,
 			Routine:  "postmaster.handleParseFrame",
 		}
 	}

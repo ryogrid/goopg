@@ -1509,7 +1509,7 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 			}
 			var pe *optimizer.PlanError // folded while planning
 			if errors.As(cause, &pe) && strings.HasPrefix(pe.Code, "22") {
-				return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+				return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 			}
 			name := ""
 			if ci < len(tbl.NamedChecks) {

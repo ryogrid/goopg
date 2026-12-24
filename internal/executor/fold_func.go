@@ -86,7 +86,7 @@ func evalConst(cat catalog.Catalog, e optimizer.Expr, typ catalog.Type, user boo
 				pos = lit.Pos()
 			}
 		}
-		return nil, &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Pos: pos}
+		return nil, &optimizer.PlanError{Code: ee.Code, Message: ee.Message, Detail: ee.Detail, Hint: ee.Hint, Context: ee.Context, Pos: pos}
 	}
 	return constOf(ctx, cat, e.Pos(), typ, v), nil
 }

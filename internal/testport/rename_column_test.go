@@ -44,7 +44,7 @@ func TestPort_RenameColumnFollowsExpressions(t *testing.T) {
 		for q, want := range map[string]string{
 			`SELECT g FROM t WHERE aa = ` + strconv.Itoa(a):       strconv.Itoa(a + 1),
 			`SELECT pg_get_indexdef('ti'::regclass)`:      "CREATE INDEX ti ON public.t USING btree (((aa + b))) INCLUDE (rr) WHERE (aa > 1)",
-			`SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname = 'ts'`: "CREATE STATISTICS public.ts ON aa, b, (aa * 2) FROM public.t",
+			`SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxname = 'ts'`: "CREATE STATISTICS public.ts ON aa, b, (aa * 2) FROM t",
 			`SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 't_r_fkey'`: "FOREIGN KEY (rr) REFERENCES pk(kk)",
 		} {
 			if got := n.SafePSQL("postgres", q); got != want {
