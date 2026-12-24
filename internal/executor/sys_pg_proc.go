@@ -542,7 +542,7 @@ func deleteRoutineCatalogHeapRow(ctx *Context, oid uint32) error {
 		return err
 	}
 	xmax := effectiveWriterXID(ctx)
-	if err := storage.PageSetHeapTupleXmax(slot.Page(), tid.Offset, xmax); err != nil {
+	if err := setTupleDeleted(ctx, slot.Page(), tid.Offset, ht.Header, xmax); err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		return err

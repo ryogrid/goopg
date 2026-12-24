@@ -88,7 +88,6 @@ var fdwScanDiffers = differs(map[string][]string{
 	"a cursor's plan is closed at its end": {
 		`FETCH ALL FROM a`, `CLOSE a`, `COMMIT`,
 	},
-	"a foreign table has no other system columns": {`SELECT xmin IS NULL, a FROM small WHERE a = 1`},
 })
 
 var fdwQualsDiffer = differs(map[string][]string{

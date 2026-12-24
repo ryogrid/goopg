@@ -68,6 +68,16 @@ func fireTriggersNamed(ctx *Context, tbl *catalog.Table, timing, event string, o
 		if !triggerModeFires(ctx, trig.Enabled) {
 			continue
 		}
+		if needsDetoast(oldRow) || needsDetoast(newRow) {
+			rel := ctx.Catalog.RelFileNode(tbl)
+			var err error
+			if oldRow, err = DetoastRow(ctx, rel, tbl.Columns, oldRow); err != nil {
+				return nil, false, err
+			}
+			if newRow, err = DetoastRow(ctx, rel, tbl.Columns, newRow); err != nil {
+				return nil, false, err
+			}
+		}
 		if pass, err := triggerWhenPasses(ctx, tbl, trig, oldRow, newRow); err != nil {
 			return nil, false, err
 		} else if !pass {
@@ -181,6 +191,27 @@ func fireStatementTriggersCols(ctx *Context, tbl *catalog.Table, timing, event s
 	return nil
 }
 
+// checkTriggerWhenSystemColumns refuses the system columns that WHEN cannot read:
+// those of NEW before the row is stored (CreateTriggerFiringOn), and here also
+// those of the tuple header, which the rows of a trigger do not carry.
+func checkTriggerWhenSystemColumns(s *parser.CreateTriggerStmt) error {
+	var refused error
+	rewriteParserExpr(s.WhenExpr, func(x parser.Expr) (parser.Expr, bool) {
+		ref, ok := x.(*parser.ColumnRef)
+		if !ok || refused != nil || !isSystemColumn(ref.Column) {
+			return nil, false
+		}
+		switch {
+		case ref.Table == "new" && s.Timing == parser.TriggerBefore:
+			refused = &ExecError{Code: "0A000", Pos: ref.Pos(), Message: "BEFORE trigger's WHEN condition cannot reference NEW system columns"}
+		case ref.Column != "tableoid":
+			refused = &ExecError{Code: "0A000", Pos: ref.Pos(), Message: fmt.Sprintf("system column \"%s\" in the WHEN condition of a trigger is not supported", ref.Column)}
+		}
+		return nil, false
+	})
+	return refused
+}
+
 // triggerWhenPasses evaluates trig's WHEN condition against the event's
 // OLD and NEW rows (TriggerEnabled, trigger.c; M0146-0077). A trigger
 // without one always passes; a NULL result does not pass. OLD.col / NEW.col
@@ -248,11 +279,11 @@ func triggerWhenPasses(ctx *Context, tbl *catalog.Table, trig *catalog.Trigger, 
 			// PG also exposes ctid / xmin / … of OLD (and of NEW in an
 			// AFTER trigger), which goopg's rows do not carry; such a
 			// reference is left unbound and fails to plan (ledgered).
-			if strings.EqualFold(r.Column, "tableoid") {
+			if r.Column == "tableoid" {
 				return typedDatumLiteral(r.Pos(), NewIntDatum(int64(tbl.OID)), catalog.Type{Name: "oid"}), true
 			}
 			for i, col := range tbl.Columns {
-				if !col.Dropped && strings.EqualFold(col.Name, r.Column) {
+				if !col.Dropped && col.Name == r.Column {
 					d := NullDatum
 					if i < len(row) {
 						d = row[i]

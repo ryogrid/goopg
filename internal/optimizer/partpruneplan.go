@@ -182,6 +182,8 @@ type pruneState struct {
 	// nested is set while a statement is planned: the plans made for its views
 	// are part of its own.
 	nested bool
+	// pulled is set while the body of a sublink is planned for a join.
+	pulled bool
 	// rels are the partitioned tables that are expanded to several scans.
 	rels []*partitionedRel
 	// keep is what the planner found in a first pass.
@@ -201,6 +203,9 @@ type prunedScan struct {
 	table uint32
 	pos   int
 	alias string
+	// pulled is set below a sublink that is made a join. The sublink is planned
+	// as a query of its own too, where less can be pruned.
+	pulled bool
 }
 
 // partitionedRel is a FROM item that is a partitioned table or has inheritance
@@ -221,8 +226,8 @@ func (r *partitionedRel) allOf(leaves []*catalog.Table) []*catalog.Table {
 	return r.all
 }
 
-func pruneKey(tbl *catalog.Table, rv *parser.RangeVar) prunedScan {
-	return prunedScan{tbl.OID, rv.Pos(), rv.Alias}
+func (p *pruneState) key(tbl *catalog.Table, rv *parser.RangeVar) prunedScan {
+	return prunedScan{tbl.OID, rv.Pos(), rv.Alias, p.pulled}
 }
 
 // expanded returns the leaves of tbl to scan for rv.
@@ -230,7 +235,7 @@ func (st *planState) expanded(tbl *catalog.Table, rv *parser.RangeVar, leaves []
 	if st == nil {
 		return leaves, nil
 	}
-	rel := &partitionedRel{root: tbl, scan: pruneKey(tbl, rv), all: leaves}
+	rel := &partitionedRel{root: tbl, scan: st.prune.key(tbl, rv), all: leaves}
 	if keep := st.prune.keep[rel.scan]; keep != nil {
 		var left []*catalog.Table
 		for _, l := range leaves {

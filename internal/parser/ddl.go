@@ -1921,9 +1921,7 @@ func (p *parser) parseCreateStatisticsTail(pos int) (Stmt, error) {
 			if expr, err := p.parseExpr(); err == nil {
 				stmt.Exprs = append(stmt.Exprs, expr)
 			} else {
-				// Tolerant fallback: the expression did not parse. Leave Exprs
-				// empty (the dump path then declines to reconstruct) and skip to
-				// the next comma at paren-depth 0 or to FROM.
+				// Skip to the next comma at paren-depth 0 or to FROM.
 				p.idx = exprStart
 				depth := 0
 				for {
@@ -1944,6 +1942,10 @@ func (p *parser) parseCreateStatisticsTail(pos int) (Stmt, error) {
 						}
 					}
 					p.advance()
+				}
+				// The grammar knows more, such as operators by name.
+				if expr, err := ParseExpr(p.src[p.tokens[exprStart].Pos:p.cur().Pos]); err == nil {
+					stmt.Exprs = append(stmt.Exprs, expr)
 				}
 			}
 		}
@@ -3463,7 +3465,7 @@ func (p *parser) parseCreateTableTail(pos int, unlogged bool) (Stmt, error) {
 			// unconditional so the conflict check still runs. M0134-0005k.
 			alreadyRealCol := false
 			for _, existing := range stmt.Columns {
-				if existing.Type.Name != "" && strings.EqualFold(existing.Name, col.Name) {
+				if existing.Type.Name != "" && existing.Name == col.Name {
 					alreadyRealCol = true
 					break
 				}
@@ -8037,226 +8039,6 @@ func (p *parser) parseAlter() (Stmt, error) {
 		return stmt, nil
 	}
 
-	// ALTER MATERIALIZED VIEW name SET SCHEMA newschema (M0097-0025).
-	if p.acceptIdentKeyword("materialized") {
-		// VIEW is a KwCatUnreserved keyword — accept either way.
-		_ = p.acceptKeyword(KwView) || p.acceptIdentKeyword("view")
-		// Parse the matview name.
-		mvName, _ := p.parseObjectName()
-		// Check for SET SCHEMA action (SET is KwSet, SCHEMA is an identifier).
-		if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet {
-			p.advance() // SET
-			if p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "schema") {
-				p.advance() // SCHEMA
-				schemaNameTok := p.cur()
-				p.advance()
-				schemaName := identText(schemaNameTok)
-				return &AlterTableStmt{pos: t.Pos, Name: mvName, SetSchema: schemaName, TagOverride: "ALTER MATERIALIZED VIEW"}, nil
-			}
-		}
-		if p.acceptIdentKeyword("owner") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			owner := &AlterTableStmt{pos: t.Pos, Name: mvName, OwnerTo: "current_user", TagOverride: "ALTER MATERIALIZED VIEW"}
-			if p.acceptIdentKeyword("current_user") || p.acceptIdentKeyword("session_user") || p.acceptIdentKeyword("current_role") {
-				return owner, nil
-			}
-			tok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			owner.OwnerTo = identText(tok)
-			return owner, nil
-		}
-		// Other ALTER MATERIALIZED VIEW actions — consume until ';'.
-		for p.cur().Kind != TokenEOF {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER MATERIALIZED VIEW"}, nil
-	}
-	// ALTER VIEW name RENAME TO / OWNER TO / SET SCHEMA — same treatment as
-	// ALTER SEQUENCE (DU-002 slice 439): a view is just a relation
-	// (pg_class.relkind='v'), and real PostgreSQL backs all three with the
-	// same generic commands (RenameRelation/AlterTableOwner/
-	// AlterTableNamespace, postgres/src/backend/commands/tablecmds.c), so
-	// they reuse the generic relation executor (execAlterTable) exactly like
-	// the materialized-view SET SCHEMA case above. Previously ALTER VIEW had
-	// no dedicated case at all here, so it fell into the blanket
-	// "schema/view/collation/..." compat-stub loop below, which silently
-	// consumed and discarded RENAME/OWNER/SET SCHEMA — a functional no-op,
-	// not merely a mistagging bug. DU-002 slice 440.
-	if p.acceptKeyword(KwView) {
-		ifExists := false
-		if p.acceptKeyword(KwIf) {
-			if _, err := p.expectKeyword(KwExists); err != nil {
-				return nil, err
-			}
-			ifExists = true
-		}
-		name, err := p.parseObjectName()
-		if err != nil {
-			return nil, err
-		}
-		if p.acceptIdentKeyword("rename") {
-			if p.acceptKeyword(KwTo) {
-				newNameTok, err := p.parseIdent()
-				if err != nil {
-					return nil, err
-				}
-				renameStmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-				renameStmt.Actions = append(renameStmt.Actions, AlterTableAction{
-					pos:     newNameTok.Pos,
-					Kind:    AlterTableRenameTable,
-					NewName: identText(newNameTok),
-				})
-				return renameStmt, nil
-			}
-			// RENAME [COLUMN] old_name TO new_name — COLUMN is optional in PG's
-			// grammar (ATT_VIEW like ATT_TABLE). Previously the `&&
-			// p.acceptKeyword(KwTo)` short-circuit above already consumed the
-			// "rename" token and then fell through to the catch-all no-op loop
-			// below on any non-RENAME-TO form, so this was a silent no-op
-			// exactly like the pre-slice-440 RENAME TO/OWNER TO/SET SCHEMA gap.
-			// DU-002 slice 444 (closes the slice-440 ledger row's resume point).
-			_ = p.acceptKeyword(KwColumn)
-			oldNameTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			newNameTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			renameColStmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-			renameColStmt.Actions = append(renameColStmt.Actions, AlterTableAction{
-				pos:           oldNameTok.Pos,
-				Kind:          AlterTableRenameColumn,
-				OldColumnName: identText(oldNameTok),
-				NewName:       identText(newNameTok),
-			})
-			return renameColStmt, nil
-		}
-		if p.acceptIdentKeyword("owner") {
-			if _, err := p.expectKeyword(KwTo); err != nil {
-				return nil, err
-			}
-			ownerStmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-			// CURRENT_USER / SESSION_USER / CURRENT_ROLE resolve to the
-			// bootstrap superuser in goopg (mirrors ALTER SEQUENCE/TABLE OWNER TO).
-			if p.acceptIdentKeyword("current_user") ||
-				p.acceptIdentKeyword("session_user") ||
-				p.acceptIdentKeyword("current_role") {
-				ownerStmt.OwnerTo = ""
-			} else if tok, err := p.parseIdent(); err == nil {
-				ownerStmt.OwnerTo = identText(tok)
-			}
-			if ownerStmt.OwnerTo == "" {
-				ownerStmt.OwnerTo = "current_user"
-			}
-			return ownerStmt, nil
-		}
-		if (p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet || p.cur().Kind == TokenIdent && strings.EqualFold(p.cur().Value, "set")) &&
-			p.peek(1).Kind == TokenIdent && strings.EqualFold(p.peek(1).Value, "schema") {
-			p.advance() // SET
-			p.advance() // SCHEMA
-			schemaTok := p.cur()
-			p.advance()
-			return &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, SetSchema: identText(schemaTok), TagOverride: "ALTER VIEW"}, nil
-		}
-		// SET (view_option = value, ...) / RESET (view_option, ...) — view-level
-		// storage-parameter reloptions (e.g. `security_barrier`,
-		// `check_option`). Reuses the same AlterTableSetReloptions/
-		// AlterTableResetReloptions actions ALTER TABLE's own SET/RESET form
-		// produces (both are relations, execAlterTable's dispatch is generic
-		// over tbl.Reloptions). Checked after SET SCHEMA (which matches on the
-		// "schema" identifier, not "(") so the two forms never collide. DU-002
-		// slice 444.
-		if cur := p.cur(); isAlterReloptVerb(cur) && p.peek(1).Kind == TokenSymbol && p.peek(1).Value == "(" {
-			reset := cur.Kind == TokenKeyword && cur.Keyword == KwReset ||
-				cur.Kind == TokenIdent && strings.EqualFold(cur.Value, "reset")
-			p.advance() // SET or RESET
-			opts, err := p.parseWithOptions()
-			if err != nil {
-				return nil, err
-			}
-			kind := AlterTableSetReloptions
-			if reset {
-				kind = AlterTableResetReloptions
-			}
-			stmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-			stmt.Actions = append(stmt.Actions, AlterTableAction{pos: t.Pos, Kind: kind, With: opts})
-			return stmt, nil
-		}
-		// ALTER [COLUMN] col SET DEFAULT expr / DROP DEFAULT — PG's
-		// updatable-view column-default form (backs an INSERT/UPDATE through
-		// the view when the target column is omitted). Reuses the identical
-		// AlterTableSetDefault/AlterTableDropDefault actions ALTER TABLE's own
-		// ALTER COLUMN form produces; execAlterTable's dispatch mutates
-		// tbl.Columns[i].DefaultExpr generically regardless of relkind. DU-002
-		// slice 444.
-		if p.acceptKeyword(KwAlter) {
-			_ = p.acceptKeyword(KwColumn)
-			colTok, err := p.parseIdent()
-			if err != nil {
-				return nil, err
-			}
-			colName := identText(colTok)
-			if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwSet {
-				p.advance() // SET
-				if _, err := p.expectKeyword(KwDefault); err != nil {
-					return nil, err
-				}
-				expr, err := p.parseExpr()
-				if err != nil {
-					return nil, err
-				}
-				stmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-				stmt.Actions = append(stmt.Actions, AlterTableAction{
-					pos:         colTok.Pos,
-					Kind:        AlterTableSetDefault,
-					ColumnName:  colName,
-					DefaultExpr: expr,
-				})
-				return stmt, nil
-			}
-			if p.acceptKeyword(KwDrop) {
-				if _, err := p.expectKeyword(KwDefault); err != nil {
-					return nil, err
-				}
-				stmt := &AlterTableStmt{pos: t.Pos, Name: name, IfExists: ifExists, TagOverride: "ALTER VIEW"}
-				stmt.Actions = append(stmt.Actions, AlterTableAction{
-					pos:        colTok.Pos,
-					Kind:       AlterTableDropDefault,
-					ColumnName: colName,
-				})
-				return stmt, nil
-			}
-			// Unrecognized ALTER COLUMN form on a view — consume as a no-op.
-			for p.cur().Kind != TokenEOF {
-				if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-					break
-				}
-				p.advance()
-			}
-			return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER VIEW"}, nil
-		}
-		// Other ALTER VIEW forms not yet modeled — consume as a no-op like the
-		// pre-existing compat stub did for everything (see deferral ledger).
-		for p.cur().Kind != TokenEOF {
-			if p.cur().Kind == TokenSymbol && p.cur().Value == ";" {
-				break
-			}
-			p.advance()
-		}
-		return &CompatNoopStmt{pos: t.Pos, Tag: "ALTER VIEW"}, nil
-	}
 	// ALTER OPERATOR name (left_type, right_type) SET (option = value, ...) —
 	// PG's post-creation attribute-edit form (AlterOperator, operatorcmds.c).
 	// Checked before the generic operator compat-stub loop below (which would
@@ -10424,7 +10206,7 @@ func (p *parser) parseCreateType(pos int) (Stmt, error) {
 				if p.cur().Kind != TokenIdent {
 					break
 				}
-				fname := strings.ToLower(p.advance().Value)
+				fname := p.advance().Value
 				// Collect type tokens until a TOP-LEVEL ',' (next field) or ')'
 				// (end of field list). Track paren depth so a typmod like
 				// numeric(10,2) or varchar(8) — whose inner ',' / ')' would

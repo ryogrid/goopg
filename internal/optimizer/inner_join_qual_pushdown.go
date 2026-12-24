@@ -419,7 +419,7 @@ func pushConjunctIntoNLI(x *NestedLoopIndexJoin, c Expr, st *pushTrace) (Node, b
 				return true
 			}
 			if r.Index < 0 || r.Index >= len(joinOut) ||
-				(r.Name != "" && !strings.EqualFold(joinOut[r.Index].Name, r.Name)) {
+				(r.Name != "" && joinOut[r.Index].Name != r.Name) {
 				bad = true
 				return false
 			}
@@ -856,7 +856,7 @@ func innerJoinPushTarget(c Expr, j *Join, leftWidth int) (joinSide, bool) {
 					s, out, local = sideRight, rightOut, idx-leftWidth
 				}
 				// Positional name validation (property 1).
-				if x.Name != "" && !strings.EqualFold(out[local].Name, x.Name) {
+				if x.Name != "" && out[local].Name != x.Name {
 					bad = true
 					return false
 				}
@@ -943,7 +943,7 @@ func deriveConstAcrossJoinEquality(j *Join, c Expr, side joinSide, leftWidth int
 		if local < 0 || local >= len(out) {
 			return false
 		}
-		return cr.Name == "" || strings.EqualFold(out[local].Name, cr.Name)
+		return cr.Name == "" || out[local].Name == cr.Name
 	}
 	for _, jc := range splitAnd(j.Predicate) {
 		peq, ok := jc.(*BinaryOp)

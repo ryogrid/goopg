@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -74,7 +73,7 @@ func (o *ddlOp) addIdentity(tbl *catalog.Table, act parser.AlterTableAction, onl
 			Message: fmt.Sprintf("column \"%s\" of relation \"%s\" must be declared NOT NULL before identity can be added", c.Name, tbl.Name)}
 	}
 	for _, nn := range tbl.NotNullConstraints {
-		if nn.NotValid && strings.EqualFold(nn.ColName, c.Name) {
+		if nn.NotValid && nn.ColName == c.Name {
 			return &ExecError{Code: "55000",
 				Message: fmt.Sprintf("incompatible NOT VALID constraint \"%s\" on relation \"%s\"", nn.Name, tbl.Name),
 				Hint:    "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."}
@@ -197,7 +196,7 @@ func (o *ddlOp) dropSequence(rel *catalog.Table, dbOid uint32) error {
 	saveSequences(o.ctx, false, dbOid, name)
 	DropSequence(name, dbOid)
 	if o.ctx.WAL != nil {
-		dropSequenceCatalogHeapRow(o.ctx, foldSeqName(name), dbOid)
+		dropSequenceCatalogHeapRow(o.ctx, localSeqName(name), dbOid)
 	}
 	dropSequenceRelation(o.ctx, rel.ExplicitName(), dbOid)
 	return nil
@@ -238,10 +237,13 @@ func (o *ddlOp) setExpression(tbl *catalog.Table, act parser.AlterTableAction, o
 					Message: "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables " + what}
 			}
 		}
-		if err := checkGeneratedExpr(o.ctx, act.Column.GeneratedExpr, t.Columns); err != nil {
+		changed := *c
+		changed.GeneratedExpr = act.Column.GeneratedExpr
+		generated, err := bindGenerated(o.ctx, changed, t.Columns)
+		if err != nil {
 			return err
 		}
-		if err := o.alterColumnType(t, &columnTypeChange{column: c.Name, generated: bindExprNames(o.ctx, act.Column.GeneratedExpr, tableScope("", t.Columns))}); err != nil {
+		if err := o.alterColumnType(t, &columnTypeChange{column: c.Name, generated: generated}); err != nil {
 			return withoutPosition(err)
 		}
 	}

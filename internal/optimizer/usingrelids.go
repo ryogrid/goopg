@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -59,7 +58,7 @@ func sharedColumns(j parser.JoinExpr, left, right map[string][]sjiColumn) []stri
 	var out []string
 	if !j.Natural {
 		for _, c := range j.Using {
-			out = append(out, strings.ToLower(c))
+			out = append(out, c)
 		}
 		return out
 	}
@@ -132,7 +131,7 @@ func (sc *sjiScope) leafColumns(rel int) (map[string][]sjiColumn, bool) {
 	names := lf.cols
 	if !lf.colsKnown {
 		for _, c := range lf.table.Columns {
-			names = append(names, strings.ToLower(c.Name))
+			names = append(names, c.Name)
 		}
 	}
 	out := map[string][]sjiColumn{}

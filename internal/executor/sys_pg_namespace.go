@@ -181,7 +181,7 @@ func deleteSchemaCatalogHeapRow(ctx *Context, im *catalog.InMemory, name string)
 		return err
 	}
 	xmax := effectiveWriterXID(ctx)
-	if err := storage.PageSetHeapTupleXmax(slot.Page(), tid.Offset, xmax); err != nil {
+	if err := setTupleDeleted(ctx, slot.Page(), tid.Offset, ht.Header, xmax); err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		return err

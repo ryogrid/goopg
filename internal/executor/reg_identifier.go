@@ -283,7 +283,7 @@ func regIdentifierInput(v Datum, typeName string, ctx *Context, pos int) (Datum,
 		// database, since PG has no cross-database references. The message quotes
 		// the WHOLE dotted name, unlike the miss message below.
 		if len(segs) == 3 {
-			if !strings.EqualFold(segs[0], ctx.CurrentDatabase) {
+			if segs[0] != ctx.CurrentDatabase {
 				return NullDatum, &ExecError{Code: "0A000", Pos: pos,
 					Message: fmt.Sprintf("cross-database references are not implemented: %q", strings.Join(segs, "."))}
 			}

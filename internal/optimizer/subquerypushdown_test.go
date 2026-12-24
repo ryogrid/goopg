@@ -116,7 +116,7 @@ func TestSubqueryPushQualDeclines(t *testing.T) {
 			"select u.a, t1.b from t1, (select a, count(a) c from t1 group by a) u " +
 				"where t1.a = u.a and u.c > random()"},
 		{"non-aggregate child (set op)",
-			"select u.a, t1.b from t1, (select a from t1 union select a from t1) u " +
+			"select u.a, t1.b from t1, (select a from t1 except select a from t1) u " +
 				"where t1.a = u.a and u.a > 0"},
 		{"non-passthrough targetlist",
 			"select u.a, t1.b from t1, (select a, a + 1 s, count(a) c from t1 group by a) u " +

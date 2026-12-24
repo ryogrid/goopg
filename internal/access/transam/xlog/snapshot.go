@@ -192,6 +192,11 @@ func relationDefFor(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) *Rel
 	return def
 }
 
+// IdentityColumns names the columns of t's replica identity; nil means all.
+func IdentityColumns(c *catalog.InMemory, t *catalog.Table, dbOid ...uint32) map[string]bool {
+	return identityColumns(c, t, catalog.ReplIdentOrDefault(t.ReplicaIdentity)[0], dbOid...)
+}
+
 // identityColumns is the column set logicalrep_write_attrs flags as replica
 // identity (RelationGetIdentityKeyBitmap): every column under FULL (nil
 // means all), the primary key's columns under DEFAULT, the

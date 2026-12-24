@@ -223,7 +223,7 @@ func dropSequenceCatalogHeapRow(ctx *Context, name string, dbOid uint32) {
 		return
 	}
 	xmax := effectiveWriterXID(ctx)
-	if err := storage.PageSetHeapTupleXmax(slot.Page(), e.tid.Offset, xmax); err != nil {
+	if err := setTupleDeleted(ctx, slot.Page(), e.tid.Offset, ht.Header, xmax); err != nil {
 		slot.Unlock()
 		ctx.Pool.Unpin(slot)
 		return

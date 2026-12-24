@@ -233,11 +233,6 @@ Results are the same as far as is known; most differences are about speed.
 - **`WITH` that changes data** runs to its end before the main statement starts.
 - **Text search** functions such as `to_tsvector` do not exist in goopg, and rows cannot be sorted by
   a user-defined operator class.
-- **`TRUNCATE`** of local and foreign tables in one statement truncates the foreign ones first.
-- **`ANALYZE`** of several tables runs in one transaction, and a column list does not
-  limit the work for a foreign table.
-- **User-defined operators** cannot be used in generated columns, index expressions and
-  predicates, statistics expressions and partition keys.
 - **Connections.** GSSAPI and OAuth logins are refused. Certificates with SHA-1
   signatures are rejected.
 

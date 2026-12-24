@@ -52,10 +52,10 @@ func DropSessionTempRelations(ctx *Context) error {
 			o.dropOwnedSequenceRelation(seq)
 		case t.View != nil && !t.IsMatView:
 			rowtypes[strings.ToLower(t.Name)] = t.OID
-			err = o.execDropOneView(name, true, parser.DropCascade, 0, map[string]bool{})
+			err = o.dropView(t)
 		default:
 			rowtypes[strings.ToLower(t.Name)] = t.OID
-			err = o.dropTableByRef(name, t, false)
+			err = o.dropTableByRef(name, t)
 		}
 		if err != nil {
 			errs = append(errs, err)
@@ -114,39 +114,15 @@ func dropRowtypeRoutines(ctx *Context, im *catalog.InMemory, rowtypes map[string
 			delete(rowtypes, name)
 		}
 	}
-	sess, _ := ctx.Session.(*BasicSession)
 	for name, relOID := range rowtypes {
 		for _, r := range rs.RoutinesReferencingTypes([]string{name}, dbOid) {
 			switch {
 			case r.OID < relOID:
-			case sess != nil && sess.InExplicitTransaction():
-				sess.AddDeferredRoutineDrop(DeferredRoutineDrop{Routine: r, SavepointDepth: sess.SavepointDepth()})
 			default:
 				removeRoutine(ctx, r)
 			}
 		}
 	}
-}
-
-// applyPendingTempDrop drops at once the temporary table of this name that the
-// transaction has dropped already: its removal waits for the commit, which
-// would find the table created now under the name.
-func (o *ddlOp) applyPendingTempDrop(name parser.ObjectName) error {
-	sess, ok := o.ctx.Session.(*BasicSession)
-	if !ok {
-		return nil
-	}
-	tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	if !ok || !tbl.Temp {
-		return nil
-	}
-	for i, d := range sess.pendingTableDrops {
-		if d.Table == tbl {
-			sess.pendingTableDrops = append(sess.pendingTableDrops[:i:i], sess.pendingTableDrops[i+1:]...)
-			return o.dropTableByRefImmediate(d.Name, tbl)
-		}
-	}
-	return nil
 }
 
 // tempSchema is the session's temporary schema, which exists afterwards

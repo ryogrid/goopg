@@ -3,7 +3,6 @@ package optimizer
 import (
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -238,7 +237,7 @@ func (s *searchCtx) paramAppendPathFor(rel *RelOptInfo, so *SetOp, members []Nod
 			}
 			pos := -1
 			for j, sc := range leafOut {
-				if strings.EqualFold(sc.Name, lc.Name) {
+				if sc.Name == lc.Name {
 					if pos >= 0 {
 						pos = -2 // ambiguous output name
 						break
@@ -361,7 +360,7 @@ func (s *searchCtx) filteredMemberPath(member *RelOptInfo, tbl *catalog.Table, c
 		if !relsSubset(c.outerRels, req) {
 			continue
 		}
-		at := slices.IndexFunc(scan.Output(), func(sc SchemaColumn) bool { return strings.EqualFold(sc.Name, c.innerCol) })
+		at := slices.IndexFunc(scan.Output(), func(sc SchemaColumn) bool { return sc.Name == c.innerCol })
 		if at < 0 {
 			return nil
 		}
@@ -371,7 +370,7 @@ func (s *searchCtx) filteredMemberPath(member *RelOptInfo, tbl *catalog.Table, c
 		first := c.ri.leftRelids == member.Relids
 		if c.ri.ecID != noEquivClass {
 			first = slices.ContainsFunc(plannerIndexes(s.cat, tbl), func(idx *catalog.Index) bool {
-				return slices.ContainsFunc(idx.Columns, func(col string) bool { return strings.EqualFold(col, c.innerCol) })
+				return slices.ContainsFunc(idx.Columns, func(col string) bool { return col == c.innerCol })
 			})
 		}
 		p.IndexClauses = append(p.IndexClauses, indexPathClause{ri: c.ri, indexCol: at, key: c.outerKey, memberFirst: first})

@@ -94,7 +94,7 @@ func frameVarLiteral(cr *parser.ColumnRef, frame *plpgsqlFrame) (parser.Expr, bo
 	if !trigRow && !frame.isRecordVar(cr.Table) {
 		return nil, false
 	}
-	fi, ok := frame.lookup("_" + strings.ToLower(cr.Table) + "_" + strings.ToLower(cr.Column))
+	fi, ok := frame.lookup("_" + cr.Table + "_" + cr.Column)
 	if !ok {
 		return nil, false
 	}

@@ -1,7 +1,6 @@
 package postmaster
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/optimizer"
@@ -17,7 +16,7 @@ func inferOperatorParams(cat catalog.Catalog, call *parser.FuncCall, colType map
 	for i, a := range call.Args {
 		switch x := a.(type) {
 		case *parser.ColumnRef:
-			t := colType[strings.ToLower(x.Column)]
+			t := colType[x.Column]
 			if t == "" {
 				return
 			}

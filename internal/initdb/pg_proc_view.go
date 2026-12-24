@@ -354,7 +354,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 	// FUNCTION in one database used to show in every database's pg_proc
 	// (M0122-0015d). The values operator asks VirtualRowsForDB with the
 	// connection's database; the static VirtualRows is the default one's.
-	rowsFor := func(dbOid uint32) [][]string {
+	rowsFor := func(cat *catalog.InMemory, dbOid uint32) [][]string {
 		db := catalog.NamespaceDBOid(dbOid)
 		// Every built-in pg_proc row a PG 18.3 initdb holds
 		// (pg_proc_view_rows_generated.go, M0149-0001h1a18) — the view used to
@@ -585,8 +585,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 		}
 		return rows
 	}
-	tbl.VirtualRows = func() [][]string { return rowsFor(catalog.DefaultDBOid) }
-	tbl.VirtualRowsForDB = rowsFor
+	tbl.SetRowsFor(cat, rowsFor)
 	return cat.RegisterVirtualTable(tbl)
 }
 

@@ -3304,8 +3304,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(filt, reg, qualify))})
 		}
 	case *optimizer.TidScan:
-		cond := qualifyForeignColumns(p.TidQual(), p, reg)
-		*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		if p.CurrentOf != "" {
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: CURRENT OF " + explainIdent(p.CurrentOf))})
+		} else {
+			cond := qualifyForeignColumns(p.TidQual(), p, reg)
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		}
 		if attachedFilter != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
@@ -4504,7 +4508,7 @@ func indexKeyColumnType(tbl *catalog.Table, idx *catalog.Index, pos int) *catalo
 		return nil
 	}
 	for i := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[i].Name, idx.Columns[pos]) {
+		if tbl.Columns[i].Name == idx.Columns[pos] {
 			return &tbl.Columns[i].Type
 		}
 	}
@@ -5985,12 +5989,16 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			}
 			return "ARRAY[" + strings.Join(parts, ", ") + "]"
 		}
-		if len(x.Args) == 0 {
-			switch x.Name { // SQLValueFunction
-			case "current_user", "session_user", "current_role", "current_catalog",
-				"current_date", "current_time", "current_timestamp", "localtime", "localtimestamp":
+		switch x.Name { // SQLValueFunction
+		case "current_user", "session_user", "current_role", "current_catalog", "user":
+			if len(x.Args) == 0 {
 				return strings.ToUpper(x.Name)
 			}
+		case "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp":
+			if len(x.Args) == 0 {
+				return strings.ToUpper(x.Name)
+			}
+			return strings.ToUpper(x.Name) + "(" + formatExprQual(x.Args[0], reg, qualify) + ")"
 		}
 		if len(x.Args) > 0 && reg != nil && reg.constant != nil {
 			switch x.Name {
@@ -6015,6 +6023,15 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				base += "[" + formatExprQual(a, reg, qualify) + "]"
 			}
 			return base
+		}
+		if name, ok := optimizer.HeaderColumn(x); ok {
+			// Qualified as the ctid or tableoid is.
+			for _, a := range x.Args {
+				if ref, ok := a.(*optimizer.ColumnRef); ok {
+					return strings.TrimSuffix(formatExprQual(ref, reg, qualify), ref.Name) + name
+				}
+			}
+			return name
 		}
 		if x.SQLName != "" {
 			// An overload resolved to its variant (bit_length(bit) →
@@ -8871,7 +8888,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 			return parallelPrefix + seqScanLabel(p) + " on " + scanTargetRef(schemaQualify(explainRelName(p.Table, true)), dname)
 		}
 		tname := schemaQualify(explainRelName(p.Table, true))
-		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+		if p.Alias != "" && p.Alias != p.Table.Name {
 			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), tname, explainIdent(p.Alias))
 		}
 		return parallelPrefix + seqScanLabel(p) + " on " + tname
@@ -8880,7 +8897,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		if dname == "" {
 			dname = p.Alias
 		}
-		if tname := schemaQualify(explainRelName(p.Table, true)); dname == "" || dname == strings.ToLower(p.Table.Name) {
+		if tname := schemaQualify(explainRelName(p.Table, true)); dname == "" || dname == p.Table.Name {
 			return "Tid Scan on " + tname
 		} else {
 			return "Tid Scan on " + tname + " " + explainIdent(dname)
@@ -8899,7 +8916,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		// P0-04: print the FROM-clause alias like the SeqScan arm does, so
 		// a self-join's second scan renders `on customer c2` as PG's
 		// select_rtable_names does, not a bare second `on customer`.
-		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+		if p.Alias != "" && p.Alias != p.Table.Name {
 			return fmt.Sprintf("%sIndex Scan%s using %s on %s %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)))
@@ -8926,7 +8943,7 @@ func describePlanVerbose(n optimizer.Node, verbose bool, nm *explainNames) strin
 		// does, so a self-join's IOS probe renders `on customer c2`
 		// as PG's select_rtable_names does, not a bare second
 		// `on customer`.
-		if p.Alias != "" && p.Table != nil && p.Alias != strings.ToLower(p.Table.Name) {
+		if p.Alias != "" && p.Table != nil && p.Alias != p.Table.Name {
 			return fmt.Sprintf("%sIndex Only Scan%s using %s on %s %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), schemaQualify(explainRelName(p.Table, true)))
@@ -9175,7 +9192,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		if dname := nm.disambiguatedName(n); dname != "" {
 			return parallelPrefix + seqScanLabel(p) + " on " + scanTargetRef(explainRelName(p.Table, verbose), dname)
 		}
-		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+		if p.Alias != "" && p.Alias != p.Table.Name {
 			return fmt.Sprintf("%s%s on %s %s", parallelPrefix, seqScanLabel(p), explainRelName(p.Table, verbose), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%s%s on %s", parallelPrefix, seqScanLabel(p), explainRelName(p.Table, verbose))
@@ -9189,7 +9206,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), scanTargetRef(explainRelName(p.Table, verbose), dname))
 		}
 		// P0-04: same alias branch as the verbose arm above.
-		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+		if p.Alias != "" && p.Alias != p.Table.Name {
 			return fmt.Sprintf("%sIndex Scan%s using %s on %s %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), explainRelName(p.Table, verbose), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%sIndex Scan%s using %s on %s", parallelPrefix, indexScanDirection(p.Backward), explainIndexName(p.Index), explainRelName(p.Table, verbose))
@@ -9217,7 +9234,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), scanTargetRef(indexOnlyRelName(p, func(q string) string { return explainRelName(p.Table, verbose) }), dname))
 		}
 		// A-01(i): same alias branch as the verbose arm above.
-		if p.Alias != "" && p.Table != nil && p.Alias != strings.ToLower(p.Table.Name) {
+		if p.Alias != "" && p.Table != nil && p.Alias != p.Table.Name {
 			return fmt.Sprintf("%sIndex Only Scan%s using %s on %s %s", parallelPrefix, dir, explainIndexName(p.Index), explainRelName(p.Table, verbose), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("%sIndex Only Scan%s using %s on %s", parallelPrefix, dir, explainIndexName(p.Index), explainRelName(p.Table, verbose))
@@ -9248,7 +9265,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// gives it no `CTE <name>` section of its own.
 		if isRecursiveSelfRef(p) {
 			if p.Alias != "" && p.Alias != p.Name {
-				return fmt.Sprintf("WorkTable Scan on %s %s", p.Name, p.Alias)
+				return fmt.Sprintf("WorkTable Scan on %s %s", explainIdent(p.Name), explainIdent(p.Alias))
 			}
 			return fmt.Sprintf("WorkTable Scan on %s", p.Name)
 		}
@@ -9275,7 +9292,7 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		// like `WITH a AS (SELECT 1) SELECT * FROM a x` shows
 		// `CTE Scan on a x`.
 		if p.Alias != "" && p.Alias != p.Name {
-			return fmt.Sprintf("CTE Scan on %s %s", p.Name, p.Alias)
+			return fmt.Sprintf("CTE Scan on %s %s", explainIdent(p.Name), explainIdent(p.Alias))
 		}
 		return fmt.Sprintf("CTE Scan on %s", p.Name)
 	case *optimizer.SubqueryScan:
@@ -9320,15 +9337,15 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 			return label + scanTargetRef(explainRelName(p.Table, verbose), dname)
 		}
 		// P0-04: alias branch, same rule as the SeqScan arm.
-		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
-			return label + explainRelName(p.Table, verbose) + " " + p.Alias
+		if p.Alias != "" && p.Alias != p.Table.Name {
+			return label + explainRelName(p.Table, verbose) + " " + explainIdent(p.Alias)
 		}
 		return label + explainRelName(p.Table, verbose)
 	case *optimizer.TidScan:
 		if dname := nm.disambiguatedName(n); dname != "" {
 			return "Tid Scan on " + scanTargetRef(explainRelName(p.Table, verbose), dname)
 		}
-		if p.Alias != "" && p.Alias != strings.ToLower(p.Table.Name) {
+		if p.Alias != "" && p.Alias != p.Table.Name {
 			return "Tid Scan on " + explainRelName(p.Table, verbose) + " " + explainIdent(p.Alias)
 		}
 		return "Tid Scan on " + explainRelName(p.Table, verbose)
@@ -9976,7 +9993,7 @@ func constSampleFloat(e optimizer.Expr) (float64, bool) {
 // `store_sales store_sales_1`, not a bare `store_sales_1` (M0146-0005t).
 func scanTargetRef(rel, ref string) string {
 	ref = explainIdent(ref)
-	if rel == "" || strings.EqualFold(rel, ref) {
+	if rel == "" || rel == ref {
 		return ref
 	}
 	if strings.HasSuffix(rel, "."+ref) {

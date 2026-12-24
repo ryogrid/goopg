@@ -360,7 +360,7 @@ func (o *utilitySettingsOp) gucShortDescriptions() map[string]string {
 		return out
 	}
 	const shortDescCol = 4 // pg_settings column ordinal
-	for _, r := range tbl.VirtualRows() {
+	for _, r := range virtualRowsOf(o.ctx, tbl) {
 		if len(r) > shortDescCol {
 			out[strings.ToLower(r[0])] = r[shortDescCol]
 		}

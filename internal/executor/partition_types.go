@@ -117,7 +117,7 @@ func partitionKeyColumns(im *catalog.InMemory, parent *catalog.Table) (*partitio
 			col.Name = strings.TrimSpace(defaultExprToSQL(col.Expr))
 		} else {
 			col.AttNum = slices.IndexFunc(parent.Columns, func(c catalog.Column) bool {
-				return !c.Dropped && strings.EqualFold(c.Name, parent.PartitionKey[i])
+				return !c.Dropped && c.Name == parent.PartitionKey[i]
 			})
 			if col.AttNum < 0 {
 				return nil, partition.KeyError(parent)

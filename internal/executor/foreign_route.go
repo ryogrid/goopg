@@ -261,7 +261,7 @@ func (r *foreignRouter) foreignLeafFor(row Row) (*catalog.Table, error) {
 // foreignParts is what the operators for local tables keep for the foreign
 // members of their target. It is empty if there are none.
 type foreignParts struct {
-	tree  *foreignTree
+	tree  *changeTree
 	route *foreignRouter
 
 	// retFrom is the member that the next row for RETURNING is from, for
