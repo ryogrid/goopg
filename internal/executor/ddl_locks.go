@@ -163,6 +163,12 @@ func (l *ddlLocks) drop(t *catalog.Table, cascade bool) {
 			for _, d := range append(sequenceDefaults(l.o.ctx, t), serialDefaults(l.o.ctx, t)...) {
 				l.add(d.table, lmgr.AccessExclusiveLock)
 			}
+			uses := &foreignDDL{ctx: l.o.ctx, im: l.im, dbOid: l.dbOid}
+			for _, use := range uses.storedUses(l.o, t.OID) {
+				if use.table != nil {
+					l.add(use.table, lmgr.AccessExclusiveLock)
+				}
+			}
 		}
 		for _, v := range viewsReading(l.im, t, l.dbOid) {
 			visit(v)

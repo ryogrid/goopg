@@ -401,6 +401,7 @@ func (d *foreignDDL) dropSequenceObject(o *ddlOp, seq *catalog.Table) *dropObjec
 			for _, def := range append(sequenceDefaults(d.ctx, seq), serialDefaults(d.ctx, seq)...) {
 				out = append(out, d.dropDefaultObject(o, def.table, def.column))
 			}
+			out = append(out, d.storedUses(o, seq.OID)...)
 			for _, r := range functionsDependingOnSequence(d.im, d.dbOid, seq.Name, seq.Schema) {
 				if r.DBOid == d.dbOid {
 					out = append(out, d.dropFunctionObject(o, r))
