@@ -206,10 +206,14 @@ func pushWhereQualsIntoSubqueries(s *parser.SelectStmt, cat catalog.Catalog, sco
 	out.FromExprs = cloneFromJoins(s.FromExprs)
 	for i, f := range from {
 		for k, j := range f.Joins {
-			// What has moved cannot make an outer join an inner one any more. An
-			// ANTI join needs its IS NULL, which has not moved.
-			if to := &out.FromExprs[i].Joins[k]; j.Type != to.Type && j.Type != parser.JoinAnti {
-				to.Reduce(j.Type)
+			// What has moved cannot make an outer join an inner one any more. The
+			// IS NULL that makes a LEFT join an ANTI join has not moved.
+			t := j.Type
+			if t == parser.JoinAnti {
+				t = parser.JoinLeft // it can have been a FULL join
+			}
+			if to := &out.FromExprs[i].Joins[k]; t != to.Type {
+				to.Reduce(t)
 			}
 		}
 	}

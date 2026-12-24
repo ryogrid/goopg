@@ -307,6 +307,13 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 		pk.Expr = e
 		c.QueryPathkeys = append(c.QueryPathkeys, pk)
 	}
+	for _, at := range joinedColumns(s.conjuncts, parent.baseOffset, len(m.targets)) {
+		if e, ok := m.column(at); ok {
+			for _, own := range referencedColumns(e, c.Offset, len(c.Needed)) {
+				c.Needed[own] = true
+			}
+		}
+	}
 	if err := c.setForeignSize(); err != nil {
 		return nil, err
 	}

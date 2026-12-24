@@ -67,7 +67,7 @@ func TestCopyFromFiresTriggers(t *testing.T) {
 	}
 	check("csv", 2, fe)
 
-	// Binary: the trailer ends the statement (no Finish on this path).
+	// Binary.
 	fe = newBinaryCopyExecutor(t, ctx, "COPY ct FROM STDIN WITH (FORMAT BINARY)")
 	stream := binaryCopyStream(t, fe.listedColumns(), []Row{
 		{NewStringDatum("x"), NewStringDatum("y")},
@@ -77,6 +77,9 @@ func TestCopyFromFiresTriggers(t *testing.T) {
 	done, err := fe.PushBinaryData(stream)
 	if err != nil || !done {
 		t.Fatalf("PushBinaryData: done=%v err=%v", done, err)
+	}
+	if err := fe.Finish(); err != nil {
+		t.Fatal(err)
 	}
 	check("binary", 2, fe)
 

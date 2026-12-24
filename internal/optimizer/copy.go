@@ -200,6 +200,9 @@ func planCopy(s *parser.CopyStmt, cat catalog.Catalog, ps PlannerSettings, scope
 	if err := validateCopyOptions(s); err != nil {
 		return nil, err
 	}
+	if err := checkForcedColumns(s, tbl, cat, colIndex); err != nil {
+		return nil, err
+	}
 
 	where, volatile, err := copyWhere(s.Where, tbl, cat)
 	if err != nil {
@@ -392,7 +395,7 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 		logVerbositySpecified                                  bool
 		rejectLimitSpecified                                   bool
 		haveDefault                                            bool
-		defaultVal, delimVal, quoteVal, nullVal                string
+		defaultVal, delimVal, quoteVal, nullVal, escapeVal     string
 	)
 
 	conflict := func(o parser.CopyOption) error {
@@ -487,6 +490,7 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 				return conflict(o)
 			}
 			haveEscape = true
+			escapeVal = o.Value
 		case "force_quote":
 			if haveForceQuote {
 				return conflict(o)
@@ -577,6 +581,17 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 	if haveDefault && strings.ContainsAny(defaultVal, "\r\n") {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY default representation cannot use newline or carriage return"}
 	}
+	if !binary {
+		given := func(have bool, value *string) *string {
+			if have {
+				return value
+			}
+			return nil
+		}
+		if err := checkCopyCharacters(csvMode, given(haveDelim, &delimVal), given(haveNull, &nullVal), given(haveQuote, &quoteVal), given(haveEscape, &escapeVal)); err != nil {
+			return err
+		}
+	}
 	if binary && haveHeader {
 		return &PlanError{Pos: s.Pos(), Code: "0A000", Message: "cannot specify HEADER in BINARY mode"}
 	}
@@ -603,6 +618,27 @@ func validateCopyOptions(s *parser.CopyStmt) error {
 	}
 	if haveForceNull && !isFrom {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY FORCE_NULL cannot be used with COPY TO"}
+	}
+	if !binary {
+		delim, null, quote := "\t", `\N`, ""
+		if csvMode {
+			delim, null, quote = ",", "", `"`
+		}
+		if haveDelim {
+			delim = delimVal
+		}
+		if haveNull {
+			null = nullVal
+		}
+		if haveQuote {
+			quote = quoteVal
+		}
+		if strings.Contains(null, delim) {
+			return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY delimiter character must not appear in the NULL specification"}
+		}
+		if csvMode && strings.Contains(null, quote) {
+			return &PlanError{Pos: s.Pos(), Code: "22023", Message: "CSV quote character must not appear in the NULL specification"}
+		}
 	}
 	if freezeVal && !isFrom {
 		return &PlanError{Pos: s.Pos(), Code: "22023", Message: "COPY FREEZE cannot be used with COPY TO"}
@@ -657,6 +693,65 @@ func CopyFreeze(options []parser.CopyOption) bool {
 	return slices.ContainsFunc(options, func(o parser.CopyOption) bool {
 		return strings.EqualFold(o.Name, "freeze") && (o.Bool || copyOptionBoolValue(o.Value))
 	})
+}
+
+// checkForcedColumns is the check of the lists of FORCE_QUOTE, FORCE_NOT_NULL and
+// FORCE_NULL in BeginCopyTo and BeginCopyFrom.
+func checkForcedColumns(s *parser.CopyStmt, tbl *catalog.Table, cat catalog.Catalog, columns []int) error {
+	for _, option := range []string{"force_quote", "force_not_null", "force_null"} {
+		for _, o := range s.Options {
+			if !strings.EqualFold(o.Name, option) {
+				continue
+			}
+			for _, name := range o.Cols {
+				col, ok := cat.LookupColumn(tbl, name)
+				if !ok {
+					return &PlanError{Code: "42703", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", name, tbl.Name)}
+				}
+				if !slices.Contains(columns, col.Ordinal) {
+					return &PlanError{Code: "42P10", Message: fmt.Sprintf("%s column \"%s\" not referenced by COPY", strings.ToUpper(option), name)}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// checkCopyCharacters has the checks of ProcessCopyOptions for the delimiter, the
+// quote and the escape character, which are not nil if given.
+func checkCopyCharacters(csv bool, delim, null, quote, escape *string) error {
+	d := "\t"
+	if csv {
+		d = ","
+	}
+	if delim != nil {
+		d = *delim
+	}
+	switch {
+	case len(d) != 1:
+		return &PlanError{Code: "0A000", Message: "COPY delimiter must be a single one-byte character"}
+	case strings.ContainsAny(d, "\r\n"):
+		return &PlanError{Code: "22023", Message: "COPY delimiter cannot be newline or carriage return"}
+	case null != nil && strings.ContainsAny(*null, "\r\n"):
+		return &PlanError{Code: "22023", Message: "COPY null representation cannot use newline or carriage return"}
+	case !csv && strings.Contains("\\.abcdefghijklmnopqrstuvwxyz0123456789", d):
+		return &PlanError{Code: "22023", Message: fmt.Sprintf("COPY delimiter cannot be \"%s\"", d)}
+	case !csv:
+		return nil
+	}
+	q := `"`
+	if quote != nil {
+		q = *quote
+	}
+	switch {
+	case len(q) != 1:
+		return &PlanError{Code: "0A000", Message: "COPY quote must be a single one-byte character"}
+	case d == q:
+		return &PlanError{Code: "22023", Message: "COPY delimiter and quote must be different"}
+	case escape != nil && len(*escape) != 1:
+		return &PlanError{Code: "0A000", Message: "COPY escape must be a single one-byte character"}
+	}
+	return nil
 }
 
 // copyOptionBoolValue interprets a COPY flag option's textual value as a

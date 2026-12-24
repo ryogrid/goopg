@@ -153,6 +153,31 @@ func noteFdwError(cat catalog.Catalog, err error) error {
 	return err
 }
 
+// joinedColumns are those of the n columns from offset that conditions on several
+// relations read. One of an equivalence class is not in the statement: with
+// a.x = a.y and a.x = b.z it can be a.y = b.z
+// (generate_base_implied_equalities_no_const).
+func joinedColumns(conds []Expr, offset, n int) []int {
+	var out []int
+	for _, e := range conds {
+		if len(referencedColumns(e, 0, offset)) > 0 || len(referencedColumns(e, offset+n, math.MaxInt)) > 0 {
+			out = append(out, referencedColumns(e, offset, n)...)
+		}
+	}
+	return out
+}
+
+// referencedColumns are the columns of e among the n from offset.
+func referencedColumns(e Expr, offset, n int) []int {
+	var out []int
+	walkForeignExpr(e, func(x Expr) {
+		if cr, ok := x.(*ColumnRef); ok && cr.Index >= offset && cr.Index-offset < n {
+			out = append(out, cr.Index-offset)
+		}
+	})
+	return out
+}
+
 // sizeForeignRels runs GetForeignRelSize for the foreign relations of the
 // problem, before anything reads the size of a relation.
 func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
@@ -172,6 +197,9 @@ func (s *searchCtx) sizeForeignRels(cat catalog.Catalog) (bool, error) {
 		found = true
 		c := newFdwRelContext(cat, rel, scan, quals)
 		c.search, c.Offset = s, rel.baseOffset
+		for _, at := range joinedColumns(s.conjuncts, c.Offset, len(c.Needed)) {
+			c.Needed[at] = true
+		}
 		if err := c.setForeignSize(); err != nil {
 			return false, noteFdwError(cat, err)
 		}
@@ -838,11 +866,16 @@ func foreignLeavesOf(from Node) []*ForeignScan {
 func statementNeed(s *parser.SelectStmt, ctx *resolveContext) *foreignNeed {
 	need := &foreignNeed{}
 	need.addStatement(s, &needCollector{ctx: ctx})
-	for _, r := range ctx.pulledDerived {
-		body := *r.body
-		body.Targets = nil
-		need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
+	var bodies func([]*pulledDerivedRel)
+	bodies = func(pulled []*pulledDerivedRel) {
+		for _, r := range pulled {
+			body := *r.body
+			body.Targets = nil
+			need.addStatement(&body, &needCollector{ctx: r.scope, left: r.left})
+			bodies(r.inner)
+		}
 	}
+	bodies(ctx.pulledDerived)
 	need.resolvePulled(ctx.pulledDerived, ctx.bindings)
 	if len(s.Targets) > 0 {
 		need.withoutList = func() *foreignNeed {
