@@ -3233,7 +3233,7 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 	rels := make([]scopeRel, 0, len(s.From))
 	for _, item := range s.FromExprs {
 		first := len(rels)
-		base, err := fromItemRels(item.Base, ctx, rels, lateralOK)
+		base, err := fromItemRels(item.Base, ctx, rels, 0, lateralOK)
 		if err != nil {
 			return nil, err
 		}
@@ -3243,7 +3243,7 @@ func buildSelectScopeIn(s *parser.SelectStmt, ctx *scope) ([]scopeRel, error) {
 			if j.Type == parser.JoinRight || j.Type == parser.JoinFull {
 				bar = lateralJoinType
 			}
-			right, err := fromItemRels(j.Right, ctx, rels, bar)
+			right, err := fromItemRels(j.Right, ctx, rels, first, bar)
 			if err != nil {
 				return nil, err
 			}
