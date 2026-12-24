@@ -50,3 +50,36 @@ SELECT count(*) FROM (SELECT k FROM large WHERE k < 0 ORDER BY k OFFSET 0) x JOI
 SELECT last_value FROM seen;
 SELECT count(*) FROM (SELECT k FROM large WHERE k < 0 ORDER BY k OFFSET 0) x FULL JOIN (SELECT k, nextval('seen') FROM large ORDER BY k OFFSET 0) l USING (k);
 SELECT last_value FROM seen;
+-- rows with a NULL in any key keep their place in the outer order
+CREATE TABLE n1 (a int, b int, c text); CREATE TABLE n2 (a int, b int, c text);
+INSERT INTO n1 VALUES (1, 1, 'x'), (2, NULL, 'y'), (3, 3, NULL), (4, 4, 'z'), (NULL, 5, 'v'), (4, NULL, 'w'), (6, 6, 'u');
+INSERT INTO n2 VALUES (1, 1, 'x'), (2, NULL, 'y'), (3, 3, 'q'), (4, 4, 'z'), (5, NULL, 'p'), (NULL, 6, 'u');
+ANALYZE n1, n2;
+RESET enable_seqscan; RESET enable_sort;
+SELECT n1.*, n2.* FROM n1 LEFT JOIN n2 ON n1.a = n2.a AND n1.b = n2.b ORDER BY n1.a, n1.b;
+SELECT n1.a, n1.b, n2.c FROM n1 LEFT JOIN n2 ON n1.a = n2.a AND n1.c = n2.c ORDER BY n1.a, n1.c;
+SELECT n1.a, n2.a FROM n1 FULL JOIN n2 ON n1.a = n2.a AND n1.b = n2.b ORDER BY 1, 2;
+SELECT n1.a, n1.b FROM n1 LEFT JOIN n2 ON n1.a = n2.a AND n1.b = n2.b JOIN n2 y ON y.a = n1.a ORDER BY 1, 2;
+SELECT n1.a, n1.b FROM n1 NATURAL LEFT JOIN n2 JOIN n2 y ON y.a = n1.a ORDER BY 1, 2;
+SELECT n1.a, n2.a FROM n1 LEFT JOIN n2 ON n1.a = n2.a ORDER BY n1.a DESC NULLS LAST;
+SELECT n1.a, n2.a FROM n1 LEFT JOIN n2 ON n1.a = n2.a ORDER BY n1.a NULLS FIRST;
+SELECT n1.a FROM n1 WHERE NOT EXISTS (SELECT FROM n2 WHERE n2.a = n1.a AND n2.b = n1.b) ORDER BY n1.a, n1.b;
+SET work_mem = '64kB';
+CREATE TABLE w1 AS SELECT nullif(g % 50, 7) a, nullif(g % 6, 1) b, repeat('x', 40) || g % 50 c FROM generate_series(1, 6000) g; ANALYZE w1;
+SELECT count(*), count(x.a), count(y.b), sum(x.b) FROM w1 x LEFT JOIN (SELECT DISTINCT a, b, c FROM w1) y ON x.a = y.a AND x.b = y.b AND x.c = y.c;
+RESET work_mem;
+-- the order of an enum is not that of its labels
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE e1 (m mood); INSERT INTO e1 VALUES ('happy'), ('sad'), ('ok'), (NULL); CREATE TABLE e2 AS SELECT * FROM e1; ANALYZE e1, e2;
+SELECT e1.m, e2.m FROM e1 LEFT JOIN e2 USING (m) ORDER BY e1.m;
+SELECT count(*) FROM e1 JOIN e2 USING (m);
+-- two outer columns equal to one inner column: under an outer join both are sort keys
+CREATE TABLE k1 (id int, v int); INSERT INTO k1 VALUES (1, 1), (2, NULL), (3, 2), (4, 2), (5, 3), (6, NULL), (7, 3), (8, 0), (2, 2), (3, 3);
+ANALYZE k1;
+SET enable_hashjoin = off; SET enable_nestloop = off;
+EXPLAIN (COSTS OFF) SELECT x.id FROM k1 x LEFT JOIN k1 y ON x.v = y.id AND y.id = x.id;
+SELECT x.id, x.v, y.id FROM k1 x LEFT JOIN k1 y ON x.v = y.id AND y.id = x.id ORDER BY 1, 2, 3;
+EXPLAIN (COSTS OFF) SELECT x.id FROM k1 x LEFT JOIN k1 y ON x.v = y.id AND y.id = x.id ORDER BY x.id;
+EXPLAIN (COSTS OFF) SELECT x.id FROM k1 y FULL JOIN k1 x ON x.v = y.id AND y.id = x.id;
+SELECT x.id, x.v, y.id FROM k1 y FULL JOIN k1 x ON x.v = y.id AND y.id = x.id ORDER BY 1, 2, 3;
+SELECT x.id, z.id, y.id FROM k1 x JOIN k1 z ON x.v = z.v LEFT JOIN k1 y ON x.id = y.id AND z.id = y.id ORDER BY 1, 2, 3;

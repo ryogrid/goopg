@@ -48,11 +48,10 @@ package optimizer
 // pathkeys would charge for a two-column sort where one column does the work,
 // and would then fail to match a one-column ordered input.
 //
-// goopg's `restrictInfo.ecID` is the same fact, so the dedupe carries over
-// directly. Clauses with `noEquivClass` fall back to comparing the outer-side
-// key EXPRESSION, which is the same statement one level down: two clauses that
-// induce the same sort key are one pathkey whether the search knows they are one
-// equivalence class or merely sees the same expression. PG never needs that
+// `equivalentWithin` of the outer rel is the same fact. Other clauses are compared
+// by the outer-side key EXPRESSION, which is the same statement one level down: two
+// clauses that induce the same sort key are one pathkey whether the search knows they
+// are one equivalence class or merely sees the same expression. PG never needs that
 // fallback because a canonical pathkey is per-EC by construction; goopg's
 // pathkeys are syntactic (pathkeys.go, design ch. 04 §2.1) and so can collide
 // without the classifier having said so.
@@ -84,13 +83,13 @@ type mergeKeyGroup struct {
 // `select_mergejoin_clauses` records that per clause in `outer_is_left`
 // (joinpath.c:2258); here it is recomputed per pair for the same reason
 // `isKeyableFor` is — the same clause faces the other way at a different pair.
-func mergeKeyGroups(keys []*restrictInfo, outer RelSet) []mergeKeyGroup {
+//
+// u holds the equivalence classes the outer rel enforces. The class id of the
+// clause does not say that: in `a LEFT JOIN b ON a.x = b.x AND a.y = b.x` both
+// clauses have one class, but a.x and a.y differ in rows of a, so a is sorted by
+// both (PG has an equivalence class for each side of such a clause).
+func mergeKeyGroups(keys []*restrictInfo, outer RelSet, u *pathkeyUsefulness) []mergeKeyGroup {
 	var groups []mergeKeyGroup
-	// Index of the group already emitted for an equivalence class. Only
-	// populated for real classes; `noEquivClass` clauses fall through to the
-	// expression comparison below.
-	byEC := map[int]int{}
-
 	for _, ri := range keys {
 		if ri == nil || ri.leftKey == nil || ri.rightKey == nil {
 			// A key clause with no recorded operand split cannot be a merge
@@ -106,22 +105,17 @@ func mergeKeyGroups(keys []*restrictInfo, outer RelSet) []mergeKeyGroup {
 			outerExpr, innerExpr = innerExpr, outerExpr
 		}
 
-		if ri.ecID != noEquivClass {
-			if g, ok := byEC[ri.ecID]; ok {
-				groups[g].clauses = append(groups[g].clauses, ri)
-				continue
-			}
-		}
 		// PG's `pathkey_is_redundant` check in `make_inner_pathkeys_for_merge`
 		// (pathkeys.c:1918), reached here through expression identity.
-		if g := indexOfOuterKey(groups, outerExpr); g >= 0 {
+		g := indexOfOuterKey(groups, outerExpr)
+		if g < 0 {
+			g = indexOfEquivalentOuterKey(groups, outerExpr, u)
+		}
+		if g >= 0 {
 			groups[g].clauses = append(groups[g].clauses, ri)
 			continue
 		}
 
-		if ri.ecID != noEquivClass {
-			byEC[ri.ecID] = len(groups)
-		}
 		groups = append(groups, mergeKeyGroup{
 			// `make_canonical_pathkey(..., COMPARE_LT, false)`
 			// (pathkeys.c:1819): ascending, nulls last. A merge join needs only
@@ -255,7 +249,7 @@ func sortInnerAndOuter(s *searchCtx, joinrel, outer, inner *RelOptInfo, cp costP
 		partialOK = i != nil && i.ParallelSafe
 		partialInner = i
 	}
-	groups := mergeKeyGroups(keys, outer.Relids)
+	groups := mergeKeyGroups(keys, outer.Relids, relUsefulKeys(outer))
 	if len(groups) == 0 {
 		// PG's `if (extra->mergeclause_list == NIL) return` (:1372). A pair
 		// with no mergeable equality has no merge path, which is why the

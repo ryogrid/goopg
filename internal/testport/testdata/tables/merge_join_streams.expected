@@ -282,3 +282,259 @@ SELECT last_value FROM seen;
       40010
 (1 row)
 
+-- rows with a NULL in any key keep their place in the outer order
+CREATE TABLE n1 (a int, b int, c text); CREATE TABLE n2 (a int, b int, c text);
+CREATE TABLE
+CREATE TABLE
+INSERT INTO n1 VALUES (1, 1, 'x'), (2, NULL, 'y'), (3, 3, NULL), (4, 4, 'z'), (NULL, 5, 'v'), (4, NULL, 'w'), (6, 6, 'u');
+INSERT 0 7
+INSERT INTO n2 VALUES (1, 1, 'x'), (2, NULL, 'y'), (3, 3, 'q'), (4, 4, 'z'), (5, NULL, 'p'), (NULL, 6, 'u');
+INSERT 0 6
+ANALYZE n1, n2;
+ANALYZE
+RESET enable_seqscan; RESET enable_sort;
+RESET
+RESET
+SELECT n1.*, n2.* FROM n1 LEFT JOIN n2 ON n1.a = n2.a AND n1.b = n2.b ORDER BY n1.a, n1.b;
+ a | b | c | a | b | c 
+---+---+---+---+---+---
+ 1 | 1 | x | 1 | 1 | x
+ 2 |   | y |   |   | 
+ 3 | 3 |   | 3 | 3 | q
+ 4 | 4 | z | 4 | 4 | z
+ 4 |   | w |   |   | 
+ 6 | 6 | u |   |   | 
+   | 5 | v |   |   | 
+(7 rows)
+
+SELECT n1.a, n1.b, n2.c FROM n1 LEFT JOIN n2 ON n1.a = n2.a AND n1.c = n2.c ORDER BY n1.a, n1.c;
+ a | b | c 
+---+---+---
+ 1 | 1 | x
+ 2 |   | y
+ 3 | 3 | 
+ 4 |   | 
+ 4 | 4 | z
+ 6 | 6 | 
+   | 5 | 
+(7 rows)
+
+SELECT n1.a, n2.a FROM n1 FULL JOIN n2 ON n1.a = n2.a AND n1.b = n2.b ORDER BY 1, 2;
+ a | a 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 | 4
+ 4 |  
+ 6 |  
+   | 2
+   | 5
+   |  
+   |  
+(10 rows)
+
+SELECT n1.a, n1.b FROM n1 LEFT JOIN n2 ON n1.a = n2.a AND n1.b = n2.b JOIN n2 y ON y.a = n1.a ORDER BY 1, 2;
+ a | b 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 | 4
+ 4 |  
+(5 rows)
+
+SELECT n1.a, n1.b FROM n1 NATURAL LEFT JOIN n2 JOIN n2 y ON y.a = n1.a ORDER BY 1, 2;
+ a | b 
+---+---
+ 1 | 1
+ 2 |  
+ 3 | 3
+ 4 | 4
+ 4 |  
+(5 rows)
+
+SELECT n1.a, n2.a FROM n1 LEFT JOIN n2 ON n1.a = n2.a ORDER BY n1.a DESC NULLS LAST;
+ a | a 
+---+---
+ 6 |  
+ 4 | 4
+ 4 | 4
+ 3 | 3
+ 2 | 2
+ 1 | 1
+   |  
+(7 rows)
+
+SELECT n1.a, n2.a FROM n1 LEFT JOIN n2 ON n1.a = n2.a ORDER BY n1.a NULLS FIRST;
+ a | a 
+---+---
+   |  
+ 1 | 1
+ 2 | 2
+ 3 | 3
+ 4 | 4
+ 4 | 4
+ 6 |  
+(7 rows)
+
+SELECT n1.a FROM n1 WHERE NOT EXISTS (SELECT FROM n2 WHERE n2.a = n1.a AND n2.b = n1.b) ORDER BY n1.a, n1.b;
+ a 
+---
+ 2
+ 4
+ 6
+  
+(4 rows)
+
+SET work_mem = '64kB';
+SET
+CREATE TABLE w1 AS SELECT nullif(g % 50, 7) a, nullif(g % 6, 1) b, repeat('x', 40) || g % 50 c FROM generate_series(1, 6000) g; ANALYZE w1;
+SELECT 6000
+ANALYZE
+SELECT count(*), count(x.a), count(y.b), sum(x.b) FROM w1 x LEFT JOIN (SELECT DISTINCT a, b, c FROM w1) y ON x.a = y.a AND x.b = y.b AND x.c = y.c;
+ count | count | count |  sum  
+-------+-------+-------+-------
+  6000 |  5880 |  4920 | 14000
+(1 row)
+
+RESET work_mem;
+RESET
+-- the order of an enum is not that of its labels
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TYPE
+CREATE TABLE e1 (m mood); INSERT INTO e1 VALUES ('happy'), ('sad'), ('ok'), (NULL); CREATE TABLE e2 AS SELECT * FROM e1; ANALYZE e1, e2;
+CREATE TABLE
+INSERT 0 4
+SELECT 4
+ANALYZE
+SELECT e1.m, e2.m FROM e1 LEFT JOIN e2 USING (m) ORDER BY e1.m;
+   m   |   m   
+-------+-------
+ sad   | sad
+ ok    | ok
+ happy | happy
+       | 
+(4 rows)
+
+SELECT count(*) FROM e1 JOIN e2 USING (m);
+ count 
+-------
+     3
+(1 row)
+
+-- two outer columns equal to one inner column: under an outer join both are sort keys
+CREATE TABLE k1 (id int, v int); INSERT INTO k1 VALUES (1, 1), (2, NULL), (3, 2), (4, 2), (5, 3), (6, NULL), (7, 3), (8, 0), (2, 2), (3, 3);
+CREATE TABLE
+INSERT 0 10
+ANALYZE k1;
+ANALYZE
+SET enable_hashjoin = off; SET enable_nestloop = off;
+SET
+SET
+EXPLAIN (COSTS OFF) SELECT x.id FROM k1 x LEFT JOIN k1 y ON x.v = y.id AND y.id = x.id;
+                   QUERY PLAN                   
+------------------------------------------------
+ Merge Left Join
+   Merge Cond: ((x.v = y.id) AND (x.id = y.id))
+   ->  Sort
+         Sort Key: x.v, x.id
+         ->  Seq Scan on k1 x
+   ->  Sort
+         Sort Key: y.id
+         ->  Seq Scan on k1 y
+(8 rows)
+
+SELECT x.id, x.v, y.id FROM k1 x LEFT JOIN k1 y ON x.v = y.id AND y.id = x.id ORDER BY 1, 2, 3;
+ id | v | id 
+----+---+----
+  1 | 1 |  1
+  2 | 2 |  2
+  2 | 2 |  2
+  2 |   |   
+  3 | 2 |   
+  3 | 3 |  3
+  3 | 3 |  3
+  4 | 2 |   
+  5 | 3 |   
+  6 |   |   
+  7 | 3 |   
+  8 | 0 |   
+(12 rows)
+
+EXPLAIN (COSTS OFF) SELECT x.id FROM k1 x LEFT JOIN k1 y ON x.v = y.id AND y.id = x.id ORDER BY x.id;
+                   QUERY PLAN                   
+------------------------------------------------
+ Merge Left Join
+   Merge Cond: ((x.id = y.id) AND (x.v = y.id))
+   ->  Sort
+         Sort Key: x.id, x.v
+         ->  Seq Scan on k1 x
+   ->  Sort
+         Sort Key: y.id
+         ->  Seq Scan on k1 y
+(8 rows)
+
+EXPLAIN (COSTS OFF) SELECT x.id FROM k1 y FULL JOIN k1 x ON x.v = y.id AND y.id = x.id;
+                   QUERY PLAN                   
+------------------------------------------------
+ Merge Full Join
+   Merge Cond: ((y.id = x.v) AND (y.id = x.id))
+   ->  Sort
+         Sort Key: y.id
+         ->  Seq Scan on k1 y
+   ->  Sort
+         Sort Key: x.v, x.id
+         ->  Seq Scan on k1 x
+(8 rows)
+
+SELECT x.id, x.v, y.id FROM k1 y FULL JOIN k1 x ON x.v = y.id AND y.id = x.id ORDER BY 1, 2, 3;
+ id | v | id 
+----+---+----
+  1 | 1 |  1
+  2 | 2 |  2
+  2 | 2 |  2
+  2 |   |   
+  3 | 2 |   
+  3 | 3 |  3
+  3 | 3 |  3
+  4 | 2 |   
+  5 | 3 |   
+  6 |   |   
+  7 | 3 |   
+  8 | 0 |   
+    |   |  4
+    |   |  5
+    |   |  6
+    |   |  7
+    |   |  8
+(17 rows)
+
+SELECT x.id, z.id, y.id FROM k1 x JOIN k1 z ON x.v = z.v LEFT JOIN k1 y ON x.id = y.id AND z.id = y.id ORDER BY 1, 2, 3;
+ id | id | id 
+----+----+----
+  1 |  1 |  1
+  2 |  2 |  2
+  2 |  2 |  2
+  2 |  3 |   
+  2 |  4 |   
+  3 |  2 |   
+  3 |  3 |  3
+  3 |  3 |  3
+  3 |  3 |  3
+  3 |  3 |  3
+  3 |  4 |   
+  3 |  5 |   
+  3 |  7 |   
+  4 |  2 |   
+  4 |  3 |   
+  4 |  4 |  4
+  5 |  3 |   
+  5 |  5 |  5
+  5 |  7 |   
+  7 |  3 |   
+  7 |  5 |   
+  7 |  7 |  7
+  8 |  8 |  8
+(23 rows)
+
