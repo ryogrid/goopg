@@ -44,7 +44,9 @@ func newFdwEnv(cat catalog.Catalog) *FdwEnv {
 // setNeeded finds the columns that something besides quals reads.
 func (c *FdwRelContext) setNeeded(quals []Expr) {
 	c.Needed, c.read = c.Scan.need.columns(c.Scan, quals), nil
-	if c.Scan.copiesRow() {
+	if _, named := c.Scan.need.rowValue(c.Scan); named {
+		c.read = c.Scan.need.withoutRow(c.Scan).columnsBut(c.Scan, quals, nil)
+	} else if c.Scan.copiesRow() {
 		c.read = c.Scan.need.columnsBut(c.Scan, quals, nil)
 	}
 }
