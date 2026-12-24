@@ -370,12 +370,15 @@ func combineUserAggState(ua *catalog.UserAggregate, dst, src *aggRuntime, ctx *C
 	if ua.CombineFunc == "" {
 		return fmt.Errorf("combine: aggregate %s has no combine function", ua.Name)
 	}
+	in, err := userAggInitState(ua, ctx)
+	if err != nil {
+		return err
+	}
 	if !dst.userStateSet {
-		dst.userState = userAggInitState(ua)
+		dst.userState = in
 		dst.userStateSet = true
 		dst.userNoTrans = dst.userState.IsNull()
 	}
-	in := userAggInitState(ua)
 	if src.userStateSet {
 		in = src.userState.MaterializeArena()
 	}
@@ -395,12 +398,10 @@ func combineUserAggState(ua *catalog.UserAggregate, dst, src *aggRuntime, ctx *C
 		}
 	}
 	out, err := executeAggFunc(ua, aggCombine, []Datum{dst.userState, in}, ctx)
-	if sfuncRaised(err) {
+	if err != nil {
 		return err
 	}
-	if err == nil {
-		dst.userState = out
-	}
+	dst.userState = out
 	dst.userNoTrans = false
 	return nil
 }

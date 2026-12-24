@@ -274,9 +274,9 @@ type polyTypes struct {
 
 // resolvePolymorphic is the analysis check_generic_type_consistency and
 // enforce_generic_type_consistency share. strict adds the checks only the
-// latter makes.
-// Its errors have a text only if strict.
-func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, strict bool) (polyTypes, *Error) {
+// latter makes. Its errors have a text only if strict. allowPoly is allow_poly: the
+// actual types may be polymorphic, for the functions of an aggregate.
+func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, strict, allowPoly bool) (polyTypes, *Error) {
 	var p polyTypes
 	var none polyTypes
 	nonarray, enum := false, false
@@ -350,9 +350,12 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 		if isPolymorphicFamily1(d) {
 			family1++
 		}
+		if allowPoly && a == d {
+			continue // no new information
+		}
 		// Only columns of the statistics catalogs are of type anyarray. Another such
 		// type is that of a NULL which is the default of a parameter.
-		if a == UnknownOID || IsPolymorphic(a) && a != AnyArrayOID {
+		if a == UnknownOID || !allowPoly && IsPolymorphic(a) && a != AnyArrayOID {
 			if isPolymorphicFamily1(d) {
 				p.unknown = true
 			}
@@ -432,6 +435,10 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 			return none, err
 		}
 	}
+	if allowPoly && p.anyFamily1 && p.elem == 0 {
+		p.elem, p.array, p.rng, p.multi = AnyElementOID, AnyArrayOID, AnyRangeOID, AnyMultirangeOID
+		nonarray, enum = false, false
+	}
 	if strict && p.anyFamily1 && p.elem == 0 {
 		return none, bad("could not determine polymorphic type because input has type %s", UnknownOID)
 	}
@@ -471,6 +478,10 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 	}
 	noRange := undetermined(wantCRange, p.cRange, "anycompatiblerange")
 	noMulti := undetermined(wantCMulti, p.cMulti, "anycompatiblemultirange")
+	if len(common) == 0 && allowPoly {
+		p.cElem, p.cArray, p.cRange, p.cMulti = AnyCompatibleOID, AnyCompatibleArrayOID, AnyCompatibleRangeOID, AnyCompatibleMultirangeOID
+		return p, nil
+	}
 	if len(common) == 0 {
 		p.cElem, p.cArray = TextOID, TextArrayOID
 		return p, cmp.Or(noRange, noMulti)
@@ -506,27 +517,27 @@ func (c *Catalog) resolvePolymorphic(actual, declared []uint32, rettype uint32, 
 }
 
 func (c *Catalog) checkGenericTypeConsistency(actual, declared []uint32) bool {
-	_, err := c.resolvePolymorphic(actual, declared, 0, false)
+	_, err := c.resolvePolymorphic(actual, declared, 0, false, false)
 	return err == nil
 }
 
 // EnforceGenericTypeConsistency replaces polymorphic entries of declared by the
 // types to coerce to and returns the actual result type.
 func (c *Catalog) EnforceGenericTypeConsistency(actual, declared []uint32, rettype uint32) uint32 {
-	ret, err := c.enforceGenericTypeConsistency(actual, declared, rettype)
+	ret, err := c.enforceGenericTypeConsistency(actual, declared, rettype, false)
 	if err != nil {
 		Fail(err.Message)
 	}
 	return ret
 }
 
-func (c *Catalog) enforceGenericTypeConsistency(actual, declared []uint32, rettype uint32) (ret uint32, err *Error) {
-	p, err := c.resolvePolymorphic(actual, declared, rettype, true)
+func (c *Catalog) enforceGenericTypeConsistency(actual, declared []uint32, rettype uint32, allowPoly bool) (ret uint32, err *Error) {
+	p, err := c.resolvePolymorphic(actual, declared, rettype, true, allowPoly)
 	if err != nil {
 		return 0, err
 	}
 	if !p.anyFamily1 && !p.anyFamily2 {
-		if IsPolymorphic(rettype) {
+		if IsPolymorphic(rettype) && !allowPoly {
 			Fail("polymorphic result without polymorphic arguments")
 		}
 		return rettype, nil

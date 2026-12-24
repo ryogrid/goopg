@@ -14489,14 +14489,14 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 						// `SETOF record`. pg_dump uses this verbatim, so emitting
 						// the TABLE form keeps the dump identical to upstream.
 						if r.ReturnsTable {
-							return NewStringDatum(buildTableResult(r)), nil
+							return NewStringDatum(buildTableResult(ctx, r)), nil
 						}
 						// Set-returning functions carry a SETOF prefix on their
 						// result type, matching PG's pg_get_function_result
 						// (ruleutils.c). pg_dump uses this verbatim for the
 						// RETURNS clause, so dropping SETOF would silently
 						// downgrade an SRF to a scalar function on dump.
-						ret := canonicalTypeName(r.ReturnType.Name, r.ReturnTypeOID)
+						ret := routineTypeText(ctx, r.ReturnType.Name, r.ReturnTypeOID)
 						if r.ReturnsSet {
 							ret = "SETOF " + ret
 						}
@@ -17343,6 +17343,9 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 				}
 				if !modArg.IsNull() {
 					typmod = modArg.Int
+					if name, ok := typeNamesWithTypmodMinusOne[typeOID]; ok && typmod < 0 {
+						return NewStringDatum(name), nil
+					}
 				}
 			}
 			return NewStringDatum(formatTypeWithTypmod(ctx, uint32(typeOID), typmod)), nil
@@ -20819,6 +20822,12 @@ func formatIntervalTypmod(typmod int64) string {
 	return fieldstr
 }
 
+// typeNamesWithTypmodMinusOne are the types that format_type(oid, -1) names
+// otherwise than format_type(oid, NULL), as "character" means character(1).
+var typeNamesWithTypmodMinusOne = map[int64]string{
+	1042: "bpchar", 1014: "bpchar[]", 1560: `"bit"`, 1561: `"bit"[]`,
+}
+
 // formatTypeWithTypmod is format_type_with_typemod: the name of any type, with
 // its schema when that is not visible.
 func formatTypeWithTypmod(ctx *Context, typeOID uint32, typmod int64) string {
@@ -21666,11 +21675,7 @@ func routineOrAggregateArgs(cat catalog.Catalog, oid uint32) *catalog.Routine {
 		if agg.OID != oid {
 			continue
 		}
-		argTypes := make([]catalog.Type, len(agg.ArgTypes))
-		for i, t := range agg.ArgTypes {
-			argTypes[i] = catalog.Type{Name: t}
-		}
-		return &catalog.Routine{ArgTypes: argTypes}
+		return RoutineForAggregate(cat, agg, "")
 	}
 	return nil
 }
@@ -21721,7 +21726,11 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 		if r.ArgTypeOIDs != nil && i < len(r.ArgTypeOIDs) {
 			oid = r.ArgTypeOIDs[i]
 		}
-		part.WriteString(canonicalTypeName(argType.Name, oid))
+		part.WriteString(routineTypeText(ctx, argType.Name, oid))
+		if a := r.Aggregate; a != nil && a.Kind != "" && a.NumDirectArgs == len(r.ArgTypes) && i == len(r.ArgTypes)-1 {
+			// The one VARIADIC argument is direct and aggregated.
+			part.WriteString(" ORDER BY " + part.String())
+		}
 		// DEFAULT clause. PG's print_function_arguments appends ` DEFAULT <expr>`
 		// only when print_defaults is set AND the argument is an input arg
 		// (IN/INOUT/VARIADIC) — output args never carry a default. goopg stores the
@@ -21732,6 +21741,10 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 		}
 		parts = append(parts, part.String())
 	}
+	if a := r.Aggregate; a != nil && a.Kind != "" && a.NumDirectArgs < len(parts) {
+		direct, rest := strings.Join(parts[:a.NumDirectArgs], ", "), strings.Join(parts[a.NumDirectArgs:], ", ")
+		return strings.TrimPrefix(direct+" ORDER BY "+rest, " ")
+	}
 	return strings.Join(parts, ", ")
 }
 
@@ -21740,7 +21753,7 @@ func buildFunctionArguments(ctx *Context, r *catalog.Routine, printDefaults bool
 // PROARGMODE_TABLE branch). The table columns are stored as the routine's
 // trailing OUT args (mode "o"); pg_dump consumes this string verbatim for the
 // RETURNS clause.
-func buildTableResult(r *catalog.Routine) string {
+func buildTableResult(ctx *Context, r *catalog.Routine) string {
 	var cols []string
 	for i := range r.ArgTypes {
 		if i >= len(r.ArgModes) || r.ArgModes[i] != "o" {
@@ -21758,7 +21771,7 @@ func buildTableResult(r *catalog.Routine) string {
 		if r.ArgTypeOIDs != nil && i < len(r.ArgTypeOIDs) {
 			oid = r.ArgTypeOIDs[i]
 		}
-		part += canonicalTypeName(r.ArgTypes[i].Name, oid)
+		part += routineTypeText(ctx, r.ArgTypes[i].Name, oid)
 		cols = append(cols, part)
 	}
 	if len(cols) == 0 {
@@ -21839,7 +21852,7 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 		if r.ArgTypeOIDs != nil && i < len(r.ArgTypeOIDs) {
 			oid = r.ArgTypeOIDs[i]
 		}
-		sb.WriteString(canonicalTypeName(argType.Name, oid))
+		sb.WriteString(routineTypeText(ctx, argType.Name, oid))
 		// DEFAULT clause: pg_get_functiondef calls print_function_arguments with
 		// print_defaults=true, so input args carry their ` DEFAULT <expr>` (sibling
 		// of buildFunctionArguments; output args never have a default).
@@ -21855,12 +21868,12 @@ func buildFunctionDef(ctx *Context, r *catalog.Routine) string {
 		sb.WriteString(" RETURNS ")
 		if r.ReturnsTable {
 			// RETURNS TABLE(col type, ...) — rendered from the trailing OUT args.
-			sb.WriteString(buildTableResult(r))
+			sb.WriteString(buildTableResult(ctx, r))
 		} else {
 			if r.ReturnsSet {
 				sb.WriteString("SETOF ")
 			}
-			sb.WriteString(canonicalTypeName(r.ReturnType.Name, r.ReturnTypeOID))
+			sb.WriteString(routineTypeText(ctx, r.ReturnType.Name, r.ReturnTypeOID))
 		}
 		sb.WriteByte('\n')
 	}
@@ -22012,6 +22025,19 @@ func pgTypeofNameFromPlanType(name string) string {
 	default:
 		return name
 	}
+}
+
+// routineTypeText is format_type_be of a type of a routine.
+func routineTypeText(ctx *Context, name string, oid uint32) string {
+	if oid == 0 && ctx != nil {
+		oid = RoutineTypeOID(ctx.Catalog, name)
+	}
+	if oid != 0 && ctx != nil {
+		if t := formatTypeWithTypmod(ctx, oid, -1); t != "???" {
+			return t
+		}
+	}
+	return canonicalTypeName(name, oid)
 }
 
 func canonicalTypeName(name string, oid uint32) string {

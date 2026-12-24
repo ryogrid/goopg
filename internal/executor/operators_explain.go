@@ -6645,7 +6645,7 @@ func typedLiteralTypeName(t string) string {
 func builtinTypeLabel(t string) string {
 	c := parsefunc.NewCatalog(nil)
 	if oid := c.TypeOID(catalog.Type{Name: strings.ToLower(t)}); oid != 0 {
-		return c.FormatTypeBE(oid)
+		return c.FormatTypeWithTypemod(oid)
 	}
 	if elem, ok := strings.CutSuffix(t, "[]"); ok {
 		return pgQuoteIdent(elem) + "[]"
@@ -7276,7 +7276,7 @@ func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 			return formatExprQual(e, reg, qualify)
 		}
 		if lit, ok := e.(*optimizer.IntegerConst); ok {
-			return "'" + strconv.FormatInt(lit.Value, 10) + "'::" + c.FormatTypeBE(to)
+			return "'" + strconv.FormatInt(lit.Value, 10) + "'::" + c.FormatTypeWithTypemod(to)
 		}
 		if to == parsefunc.OIDOID && reg != nil && reg.regOID != nil {
 			if cast, ok := e.(*optimizer.CastExpr); ok {
@@ -7287,7 +7287,7 @@ func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 				}
 			}
 		}
-		return "(" + formatExprQual(e, reg, qualify) + ")::" + c.FormatTypeBE(to)
+		return "(" + formatExprQual(e, reg, qualify) + ")::" + c.FormatTypeWithTypemod(to)
 	}
 	return operand(x.Left, lt, li), operand(x.Right, rt, ri), true
 }

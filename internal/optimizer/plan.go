@@ -1948,8 +1948,11 @@ type AggregateCall struct {
 	// ExtraArgs holds the 3rd and subsequent arguments for user-defined
 	// multi-arg aggregates (e.g. aggfns(a, b, c) where Arg=a, Arg2=b, ExtraArgs=[c]).
 	ExtraArgs []Expr
-	Star      bool
-	Distinct  bool
+	// ExplicitArray says that the last argument of a variadic aggregate is the
+	// array itself.
+	ExplicitArray bool
+	Star          bool
+	Distinct      bool
 	Type      catalog.Type
 	// InputType is the type of the primary argument expression, used for
 	// precision-sensitive aggregates (e.g. float4 sum/variance use float32 semantics).

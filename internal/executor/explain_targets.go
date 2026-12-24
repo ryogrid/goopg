@@ -160,6 +160,9 @@ func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
 	oid := columnTypeOID(im, &catalog.Table{}, t)
 	typmod := int64(catalog.AttTypmodForOID(oid, t.Args))
 	label := "::" + formatTypeWithTypmod(ctx, oid, typmod)
+	if typmod < 0 {
+		label = "::" + functionCatalog(ctx).FormatTypeWithTypemod(oid)
+	}
 	d, err := evalExpr(e, nil, ctx)
 	if err == nil && !d.IsNull() {
 		d, err = assignTo(ctx, &catalog.Column{Type: t}, d)

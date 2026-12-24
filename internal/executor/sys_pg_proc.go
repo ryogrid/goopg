@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -132,6 +133,9 @@ func PGProcTypeOID(cat catalog.Catalog, spelling string, routineDB uint32) uint3
 	base, isArray := depTypeRef(spelling)
 	if builtin != catalog.OIDText || base == "text" || base == "" {
 		return builtin
+	}
+	if oid := RoutineTypeOID(cat, spelling); oid != 0 && oid < catalog.FirstUserOID { // TypeNameToOID does not know all, as bit[]
+		return oid
 	}
 	if oid := userTypeOID(cat, base, isArray, routineDB); oid != 0 {
 		return oid
@@ -357,7 +361,7 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 		NewIntDatum(pgProcLangOID(r.Language)),                             // 5  prolang
 		NewIntDatum(cost),                                                  // 6  procost
 		NewIntDatum(rows),                                                  // 7  prorows
-		NewIntDatum(0),                                                     // 8  provariadic
+		NewIntDatum(int64(RoutineVariadicOID(cat, r))),                     // 8  provariadic
 		NewIntDatum(0),                                                     // 9  prosupport
 		NewStringDatum(kind),                                               // 10 prokind
 		NewBoolDatum(r.SecurityDefiner),                                    // 11 prosecdef
@@ -381,6 +385,28 @@ func buildPGProcRow(cat catalog.Catalog, r *catalog.Routine, dbOid ...uint32) Ro
 		proconfig,                                                          // 29 proconfig
 		procACLDatum(cat, r),                                           // 30 proacl (NULL ⇒ owner + PUBLIC EXECUTE default)
 	}
+}
+
+// RoutineVariadicOID is pg_proc.provariadic.
+func RoutineVariadicOID(cat catalog.Catalog, r *catalog.Routine) uint32 {
+	for i, m := range r.ArgModes {
+		if m != "v" || i >= len(r.ArgTypeOIDs) {
+			continue
+		}
+		switch t := r.ArgTypeOIDs[i]; t {
+		case parsefunc.AnyArrayOID:
+			return parsefunc.AnyElementOID
+		case parsefunc.AnyCompatibleArrayOID:
+			return parsefunc.AnyCompatibleOID
+		case parsefunc.AnyOID:
+			return parsefunc.AnyOID
+		default:
+			if at := parsefunc.NewCatalog(cat).Type(t); at != nil {
+				return at.Elem
+			}
+		}
+	}
+	return 0
 }
 
 // procACLDatum is pg_proc.proacl for a user routine. M0146-0161.
