@@ -312,6 +312,7 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 		c.search, from = s.joinClausesOf(parent, m)
 		for own, ri := range from {
 			back[own.leftKey], back[own.rightKey] = ri.leftKey, ri.rightKey
+			c.readsIn([]Expr{own.clause})
 		}
 	}
 	if err := c.setForeignSize(); err != nil {

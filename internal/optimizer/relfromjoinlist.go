@@ -656,7 +656,7 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 		s.findRel(RelSet(1) << uint(i)).partItem = it.partition
 	}
-	hasForeign, err := s.sizeForeignRels(prob.cat)
+	hasForeign, err := s.sizeForeignRels(prob.cat, prob.conjuncts)
 	if err != nil {
 		return joinlistRel{}, err
 	}
