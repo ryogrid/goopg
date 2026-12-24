@@ -1103,7 +1103,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	if i := strings.IndexByte(name, '.'); i >= 0 {
 		schema, name = name[:i], name[i+1:]
 	}
-	cd, p := r.c.FuncCandidate(schema, name, types, x.Variadic)
+	cd, p := r.c.FuncCandidate(schema, name, types, x.ExplicitArray)
 	if cd == nil || p.Kind != 'a' {
 		parsefunc.Fail("aggregate " + name)
 	}
@@ -1134,7 +1134,7 @@ func (r *resolver) aggregate(x optimizer.AggregateCall) Node {
 	}
 	a := &Aggref{Func: p.OID, Kind: info.Kind, Star: x.Star}
 	a.TypeOID, a.TypeMod = r.functionArguments(args, cd.Args[:len(args)], p.RetType), -1
-	if a.Variadic = x.Variadic; !a.Variadic {
+	if a.Variadic = x.ExplicitArray; !a.Variadic {
 		args, a.Variadic = r.collectVariadic(args, cd, p)
 	}
 

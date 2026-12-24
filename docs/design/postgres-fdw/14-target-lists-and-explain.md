@@ -394,7 +394,7 @@ All reproduced on local tables; each is a rule in the formatter or name table (`
 | `Filter: (tableoid = 'pg_class')` | `(fa.tableoid = '1259'::oid)` | fold the constant when planning |
 | `Result` for a system catalog | `Seq Scan on pg_catalog.pg_enum` | label virtual catalog scans; the filter belongs to the scan |
 | `Join Filter: (a.id = b.id)` beside two constants | nothing | drop clauses implied by a constant equivalence class |
-| CTE DML node on top | `CTE t` section with the ModifyTable below | print as an init plan. Order of execution: area "ddl" |
+| CTE DML node on top (done with P14-15) | `CTE t` section with the ModifyTable below | print as an init plan. Order of execution: area "ddl" |
 | INSERT ... SELECT with LIMIT without its node | `Subquery Scan on "*SELECT*"` | keep the scan, unless trivial (`trivial_subqueryscan`) |
 
 JSON: the same lists, plus `Inner Unique`, `Alias`, `Schema`, `Disabled` for all nodes. Text and JSON must use one property writer; now they are two walkers.

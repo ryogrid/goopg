@@ -524,7 +524,7 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				"",       // protrftypes: NULL (goopg supports no transforms)
 				parallel, // proparallel: 'u' unsafe (default), 's' safe, 'r' restricted
 				"-",      // prosupport: regproc InvalidOid renders '-' (no support function)
-				"0",      // provariadic: real variadic-element-type resolution not tracked (M0134-0147 ledger)
+				fmt.Sprint(executor.RoutineVariadicOID(cat, r)), // provariadic
 				fmt.Sprintf("%d", nargDefaults), // pronargdefaults
 				pgAllArgTypesLiteral(argOIDs, r.ArgModes), // proallargtypes
 				pgArgModesLiteral(r.ArgModes),             // proargmodes
@@ -540,22 +540,17 @@ func registerPgProcView(cat *catalog.InMemory) error {
 		// VirtualRows entry — pg_aggregate is heap-backed (161 BKI rows written at
 		// initdb), unlike pg_proc which is entirely virtual. DU-002 slice 405.
 		for _, agg := range cat.ListUserAggregates() {
-			argOIDs := make([]string, len(agg.ArgTypes))
-			for i, t := range agg.ArgTypes {
-				argOIDs[i] = typeNameToOIDStr(t)
-			}
-			// prorettype: PG's DefineAggregate uses the finalfunc's return type
-			// when one is given, else the state type (transtype).
-			rettype := agg.SType
-			if _, ft := executor.ResolveAggFuncOIDAndRetType(cat, agg.FinalFunc); ft != "" {
-				rettype = ft
+			r := executor.RoutineForAggregate(cat, agg, "")
+			argOIDs := make([]string, len(r.ArgTypeOIDs))
+			for i, t := range r.ArgTypeOIDs {
+				argOIDs[i] = fmt.Sprint(t)
 			}
 			rows = append(rows, []string{
 				fmt.Sprintf("%d", agg.OID),
 				agg.Name,
 				fmt.Sprintf("%d", agg.NamespaceOIDOrDefault()), // pronamespace: schema OID (DU-002 slice 405 resume point (a))
 				"12",   // prolang: internal
-				typeNameToOIDStr(rettype),
+				fmt.Sprint(r.ReturnTypeOID),
 				strings.Join(argOIDs, " "),
 				fmt.Sprintf("%d", len(agg.ArgTypes)),    // pronargs
 				"",                                      // proacl: NULL (default privileges)
@@ -574,11 +569,11 @@ func registerPgProcView(cat *catalog.InMemory) error {
 				"",                                      // protrftypes: NULL
 				"u",                                     // proparallel: PG CREATE AGGREGATE default (unsafe)
 				"-",                                     // prosupport
-				"0", // provariadic: aggregate variadic-element-type resolution not tracked
+				fmt.Sprint(executor.RoutineVariadicOID(cat, r)), // provariadic
 				"0", // pronargdefaults: aggregate argument defaults not tracked
-				"",  // proallargtypes: NULL (no non-IN modes)
-				"",  // proargmodes: NULL (all-IN)
-				"",  // proargnames: NULL (unnamed)
+				pgAllArgTypesLiteral(argOIDs, r.ArgModes), // proallargtypes
+				pgArgModesLiteral(r.ArgModes), // proargmodes
+				pgArgNamesLiteral(r.ArgNames), // proargnames
 				"",  // proargdefaults: NULL (pronargdefaults=0)
 				"",  // prosqlbody: NULL (prokind='a' rows never carry an SQL body)
 			})

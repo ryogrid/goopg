@@ -814,9 +814,9 @@ DO $$ BEGIN END $$	DoStmt{Language="plpgsql",Body=" BEGIN END "}
 DO $$ BEGIN END $$ LANGUAGE plpgsql	DoStmt{Language="plpgsql",Body=" BEGIN END "}
 DO LANGUAGE plpgsql $$ BEGIN END $$	DoStmt{Language="plpgsql",Body=" BEGIN END "}
 DROP ACCESS METHOD am	DropCompatStmt{ObjType="access method",IfExists=false,Names=[ObjectName{Schema="",Name="am"}],Behavior=0,ArgTypes=∅,UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}
-DROP AGGREGATE IF EXISTS a(int, text) CASCADE	DropCompatStmt{ObjType="aggregate",IfExists=true,Names=[ObjectName{Schema="",Name="a"}],Behavior=1,ArgTypes=["int","text"],UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}
-DROP AGGREGATE a(*)	DropCompatStmt{ObjType="aggregate",IfExists=false,Names=[ObjectName{Schema="",Name="a"}],Behavior=0,ArgTypes=["*"],UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}
-DROP AGGREGATE a(int)	DropCompatStmt{ObjType="aggregate",IfExists=false,Names=[ObjectName{Schema="",Name="a"}],Behavior=0,ArgTypes=["int"],UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}
+DROP AGGREGATE IF EXISTS a(int, text) CASCADE	DropProcedureStmt{IfExists=true,Name=ObjectName{Schema="",Name="a"},Extras=[],Args=[FunctionArg{Name="",Mode=0,ModeExplicit=false,Type=ColumnType{Schema="",Name="int",Args=∅,IsArray=false},Default=∅},FunctionArg{Name="",Mode=0,ModeExplicit=false,Type=ColumnType{Schema="",Name="text",Args=∅,IsArray=false},Default=∅}],Behavior=1,ObjKind="aggregate"}
+DROP AGGREGATE a(*)	DropProcedureStmt{IfExists=false,Name=ObjectName{Schema="",Name="a"},Extras=[],Args=[],Behavior=0,ObjKind="aggregate"}
+DROP AGGREGATE a(int)	DropProcedureStmt{IfExists=false,Name=ObjectName{Schema="",Name="a"},Extras=[],Args=[FunctionArg{Name="",Mode=0,ModeExplicit=false,Type=ColumnType{Schema="",Name="int",Args=∅,IsArray=false},Default=∅}],Behavior=0,ObjKind="aggregate"}
 DROP CAST (int AS text)	DropCompatStmt{ObjType="cast",IfExists=false,Names=∅,Behavior=0,ArgTypes=∅,UsingMethod="",CastTypes=["int","text"],TransformType="",TransformLang=""}
 DROP CAST IF EXISTS (text AS int) CASCADE	DropCompatStmt{ObjType="cast",IfExists=true,Names=∅,Behavior=1,ArgTypes=∅,UsingMethod="",CastTypes=["text","int"],TransformType="",TransformLang=""}
 DROP COLLATION c	DropCompatStmt{ObjType="collation",IfExists=false,Names=[ObjectName{Schema="",Name="c"}],Behavior=0,ArgTypes=∅,UsingMethod="",CastTypes=∅,TransformType="",TransformLang=""}

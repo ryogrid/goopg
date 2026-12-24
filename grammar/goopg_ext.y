@@ -119,14 +119,15 @@ part_bound_spec2:
 				$$ = &partBound{from: partBoundValues(yylex, $5), to: partBoundValues(yylex, $9)}
 			}
 	/* MODULUS / REMAINDER are not kwlist keywords in this build, so they arrive
-	   as plain IDENTs; the action validates the spelling. */
-	| FOR VALUES WITH '(' IDENT ICONST ',' IDENT ICONST ')'
+	   as plain IDENTs; the action validates the spelling. begin_pos is reduced
+	   before a lookahead is read and so gives the token before '('. */
+	| FOR VALUES WITH '(' begin_pos IDENT ICONST ',' IDENT ICONST ')'
 			{
-				m, r := int64($6), int64($9)
-				if !eqFold($5, "modulus") || !eqFold($8, "remainder") {
+				m, r := int64($7), int64($10)
+				if !eqFold($6, "modulus") || !eqFold($9, "remainder") {
 					lerr(yylex, "expected MODULUS m, REMAINDER r", yylex.(*lexerState).lastConsumedPos())
 				}
-				$$ = &partBound{modulus: m, remainder: r, isHash: true}
+				$$ = &partBound{modulus: m, remainder: r, isHash: true, hashPos: $5}
 			}
 	| DEFAULT
 			{
@@ -613,7 +614,7 @@ ct_tail_item:
 				i.partOf = par
 				b := $4.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash = b.modulus, b.remainder, b.isHash
+				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
 				$$ = i
 			}
 	/* `PARTITION OF p ( elements ) bound` — gram.y's OptTypedTableElementList
@@ -628,7 +629,7 @@ ct_tail_item:
 				i.partOf = objectNameFromQn($3)
 				b := $7.(*partBound)
 				i.fromVals, i.toVals, i.inVals, i.bDefault = b.from, b.to, b.inVals, b.isDefault
-				i.modulus, i.remainder, i.isHash = b.modulus, b.remainder, b.isHash
+				i.modulus, i.remainder, i.isHash, i.hashPos = b.modulus, b.remainder, b.isHash, b.hashPos
 				i.partOfElems = $5
 				$$ = i
 			}
@@ -1535,7 +1536,7 @@ alter_table_action:
 			{
 				b := $4.(*partBound)
 				a := NewATAttachPartition($<p>3, objectNameFromQn($3), b.from, b.to, b.inVals, b.isDefault)
-				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash)
+				SetPartitionOfHashBound(a.AttachPartitionOf, b.modulus, b.remainder, b.isHash, b.hashPos)
 				$$ = a
 			}
 	| DETACH PARTITION qualified_name opt_detach_tail
@@ -2971,11 +2972,9 @@ alter_fn_owner:
 drop_misc_stmt:
 		DROP drop_compat_kind opt_if_exists_drop drop_name_list opt_drop_behavior
 			{ $$ = NewDropCompatStmt($<p>1, $2, $3, $4, dropBehavior($5)) }
-	/* AGGREGATE and OPERATOR carry a signature; the names list is single. */
-	/* An aggregate keeps only its FIRST argument type (the AST comment on
-	   DropCompatStmt.ArgTypes says so, and parseDropAggregate reads one). */
-	| DROP AGGREGATE opt_if_exists_drop qualified_name '(' aggr_arg_types ')' opt_drop_behavior
-			{ $$ = dropWithArgs($<p>1, "aggregate", $3, $4, $6, dropBehavior($8)) }
+	| DROP AGGREGATE opt_if_exists_drop aggr_drop_list opt_drop_behavior
+			{ $$ = NewDropProcedureStmt($<p>1, $3, $4[0].Name, $4[1:], $4[0].Args, dropBehavior($5), "aggregate") }
+	/* OPERATOR carries a signature; the names list is single. */
 	| DROP OPERATOR opt_if_exists_drop any_operator_name oper_argtypes opt_drop_behavior
 			{ $$ = dropWithArgs($<p>1, "operator", $3, $4, $5, dropBehavior($6)) }
 	| DROP OPERATOR opclass_or_family opt_if_exists_drop qualified_name USING ColId opt_drop_behavior
@@ -3060,22 +3059,24 @@ drop_arg_types:
 		drop_arg_type                        { $$ = []string{$1} }
 	| drop_arg_types ',' drop_arg_type       { $$ = append($1, $3) }
 
-/* aggr_args, of which only the types are kept. */
-aggr_arg_types:
-		aggr_arg_type                        { $$ = []string{$1} }
-	| aggr_arg_types ',' aggr_arg_type       { $$ = append($1, $3) }
+/* aggregate_with_argtypes_list */
+aggr_drop_list:
+		qualified_name aggr_args
+			{ $$ = []DropFunctionItem{{Name: objectNameFromQn($1), Args: $2}} }
+	| aggr_drop_list ',' qualified_name aggr_args
+			{ $$ = append($1, DropFunctionItem{Name: objectNameFromQn($3), Args: $4}) }
 
-aggr_arg_type:
-		drop_arg_type                        { $$ = $1 }
-	| fn_param_name fn_type                  { $$ = typeNameOf($2) }
-	| VARIADIC fn_type                       { $$ = typeNameOf($2) }
-	| VARIADIC fn_param_name fn_type         { $$ = typeNameOf($3) }
+/* The list is empty for the star, not nil. */
+aggr_args:
+		'(' '*' ')'                                          { $$ = []FunctionArg{} }
+	| '(' func_arg_list_p ')'                                { $$ = $2 }
+	| '(' ORDER BY func_arg_list_p ')'                       { $$ = $4 }
+	| '(' func_arg_list_p ORDER BY func_arg_list_p ')'       { $$ = orderedSetArgs(yylex, $2, $5) }
 
 /* DROP OPERATOR's signature is NOT drop_arg_types: gram.y gives it its own
    oper_argtypes (gram.y:9095) whose ONE-argument alternative is an ereport,
    not a reduction — `drop operator === (int4)` is "missing argument", not a
-   lookup of a unary operator. Sharing drop_arg_types with DROP AGGREGATE (for
-   which a single type IS legal) swallowed that error and reported
+   lookup of a unary operator. Sharing drop_arg_types swallowed that error and reported
    `operator "===" does not exist` from the catalog instead. The errposition is
    the TYPE's offset, matching parser_errposition(@3) upstream. */
 oper_argtypes:
@@ -3097,8 +3098,6 @@ drop_arg_type:
 	/* NONE is stored as the WORD, not as an empty slot: legacy reads it with
 	   the same identifier path every other argument type takes. */
 	| NONE           { $$ = "none" }
-	/* `DROP AGGREGATE a(*)` — the any-signature spelling. */
-	| '*'            { $$ = "*" }
 
 /* ============================================================================
    P5.9 — DROP DATABASE, CREATE EXTENSION, ALTER SCHEMA, CREATE POLICY.
@@ -3168,8 +3167,8 @@ ext_member:
 					$$ = NewDropProcedureStmt($<p>1, false, objectNameFromQn($2), nil, $3, DropDefault, $1)
 				}
 			}
-	| AGGREGATE qualified_name '(' aggr_arg_types ')'
-			{ $$ = dropWithArgs($<p>1, "aggregate", false, $2, $4, DropDefault) }
+	| AGGREGATE qualified_name aggr_args
+			{ $$ = NewDropProcedureStmt($<p>1, false, objectNameFromQn($2), nil, $3, DropDefault, "aggregate") }
 	| OPERATOR any_operator_name oper_argtypes
 			{ $$ = dropWithArgs($<p>1, "operator", false, $2, $3, DropDefault) }
 	| OPERATOR opclass_or_family qualified_name USING ColId

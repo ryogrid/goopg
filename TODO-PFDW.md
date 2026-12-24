@@ -347,8 +347,10 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P15-38 A bpchar parameter with trailing blanks found nothing
 - [x] P15-39 Aggregates of float4 and float8 compute with decimals and round to 15 digits
 - [x] P15-40 A cast or assignment of float4 or float8 to numeric kept 17 digits (PostgreSQL 15 and 6); float8 2.5 assigned to an integer gave 3 instead of 2
-- [ ] P15-42 PL/pgSQL has no FOREACH and no EXECUTE ... INTO with several targets
+- [ ] P15-42 PL/pgSQL has no FOREACH and no EXECUTE ... INTO with several targets; `DO` fails for a variable declared `r text := ''`
 - [x] P15-43 `int[] = array[1,2]` failed with "operator does not exist: integer = int8[]"
+- [ ] P16-77 A condition `a = '{1,2}'` on an `int[]` column with an index does not use the index; PREPARE of a comparison without an operator fails at EXECUTE only
+- [ ] P15-51 A literal that is not valid for the type of the other side of a comparison raises no error and is compared as text: `DELETE FROM t WHERE id <> 'x'` deletes every row
 - [x] P16-75 An index on an enum, inet or interval column gave only a part of the rows of a value that fills more than one page; `UPDATE` by it changed only these
 - [ ] P15-44 A btree index on a jsonb column is refused; `min` and `max` accept ranges, which PostgreSQL does not have; values of an anonymous record type are compared by their texts
 - [x] P16-76 `=`, GROUP BY, DISTINCT, joins and sorts compared the texts of arrays, jsonb, ranges and rows
@@ -377,7 +379,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P16-69 Page-at-a-time sequential scans as in PostgreSQL (heap_prepare_pagescan): one shared latch per page, the visible rows are collected under it, then only the pin is kept; for small and large tables, serial and parallel; a check in test builds for a latch that is held twice or while a row is returned
 - [x] P16-67 Cursors: FETCH ABSOLUTE, RELATIVE and LAST run as FORWARD n (wrong rows); no INSENSITIVE, ASENSITIVE, BINARY; NO SCROLL is ignored; pg_cursors is empty; FOR UPDATE returns a row that the transaction changed after DECLARE
 - [x] P16-66 `UPDATE`/`DELETE ... WHERE CURRENT OF` on a partitioned or inherited table changes the rows of all members that have the ctid of the cursor's row
-- [ ] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
+- [x] P14-15 Data-modifying WITH row by row, EXPLAIN as CTE (§12)
 - [x] P17-10 `ModifyTable` for trees and foreign members; `ModifyTree` and the remaining loops removed (§6)
 - [ ] P14-16 Types, functions, roles and the other names exact, types by schema (§5.4, 5.5)
 - [ ] P14-17 Transition tables for statement triggers (§9)

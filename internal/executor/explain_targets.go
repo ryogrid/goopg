@@ -195,6 +195,9 @@ func constText(ctx *Context, e optimizer.Expr, t catalog.Type) (string, bool) {
 	oid := columnTypeOID(im, &catalog.Table{}, t)
 	typmod := int64(catalog.AttTypmodForOID(oid, t.Args))
 	label := "::" + formatTypeWithTypmod(ctx, oid, typmod)
+	if typmod < 0 {
+		label = "::" + functionCatalog(ctx).FormatTypeWithTypemod(oid)
+	}
 	d, err := evalExpr(e, nil, ctx)
 	if err == nil && !d.IsNull() {
 		d, err = assignTo(ctx, &catalog.Column{Type: t}, d)
@@ -418,7 +421,7 @@ func aggregateText(call *optimizer.AggregateCall, over optimizer.Node, expr func
 			args = append(args, expr(a, over))
 		}
 	}
-	if n := len(args); call.Variadic && n > 0 {
+	if n := len(args); call.ExplicitArray && n > 0 {
 		args[n-1] = "VARIADIC " + args[n-1]
 	}
 	order := func(keys []optimizer.SortKey) string {

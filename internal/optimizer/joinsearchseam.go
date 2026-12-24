@@ -2917,6 +2917,11 @@ func seamLeafBinding(scan Node, offset int, pullCtx *resolveContext, k int) (ran
 		if b.alias == "" {
 			b.alias = x.Alias
 		}
+	case *MaterializedCTEScan:
+		b.table = nil
+		if b.alias == "" {
+			b.alias = x.Alias
+		}
 	default:
 		// A table with its partitions or children, or what pruning has left of
 		// them: the binding of the body has the table. Derived leaves are done

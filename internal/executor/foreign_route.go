@@ -28,6 +28,7 @@ type foreignRouter struct {
 	leaves    map[uint32]*foreignLeaf
 	all       []*foreignLeaf
 	queue     []*foreignLeaf // with rows not yet sent
+	queued    bool           // execPendingInserts knows it
 	processed int64
 }
 
@@ -149,6 +150,9 @@ func (r *foreignRouter) insert(tbl *catalog.Table, row Row, stored func(Row, Dat
 		if err := r.sendAll(l); err != nil {
 			return err
 		}
+	}
+	if !r.queued && !r.hold {
+		r.queued = queueInserts(r.ctx, func() error { r.queued = false; return r.flush() })
 	}
 	if !slices.Contains(r.queue, l) {
 		r.queue = append(r.queue, l)

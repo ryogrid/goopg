@@ -98,12 +98,12 @@ func (o *ddlOp) renameType(im *catalog.InMemory, r typeRenamer, rename func() er
 		for i := range args {
 			args[i] = r.spelling(args[i])
 		}
-		stype := r.spelling(a.SType)
-		if stype == a.SType && slices.Equal(args, a.ArgTypes) {
+		stype, mstype, result := r.spelling(a.SType), r.spelling(a.MSType), r.spelling(a.ResultType)
+		if stype == a.SType && mstype == a.MSType && result == a.ResultType && slices.Equal(args, a.ArgTypes) {
 			continue
 		}
 		catalog.Track(im, a)
-		a.SType, a.ArgTypes = stype, args
+		a.SType, a.MSType, a.ResultType, a.ArgTypes = stype, mstype, result, args
 		updateAggregateProcRow(o.ctx, a)
 	}
 	if rs := routineRegistry(o.ctx); rs != nil {

@@ -758,7 +758,7 @@ func typmodsFor(name string, given []int64, _ int) []int64 {
 	// The array form `char[]` and the CHARACTER spelling are character(1) too:
 	// colTypeOf stamps both after splitting the array tail off, and a cast
 	// must agree (M0149-0001h1a37).
-	if elem, _ := trimArrayTail(name); (elem == "char" || elem == "character") && len(given) == 0 {
+	if elem, _ := trimArrayTail(name); hasLengthOne(elem) && len(given) == 0 {
 		return []int64{1}
 	}
 	return given
@@ -1110,6 +1110,7 @@ type ctTail struct {
 	modulus   int64
 	remainder int64
 	isHash    bool
+	hashPos   int
 
 	withKv    []string
 	inherits  []ObjectName
@@ -1669,6 +1670,7 @@ type partBound struct {
 	// them as a third mutually exclusive shape alongside IN and FROM/TO.
 	modulus, remainder int64
 	isHash             bool
+	hashPos            int // of WITH
 }
 
 // truncTargets carries TRUNCATE's relation list, whose entries each have their
@@ -2187,7 +2189,7 @@ func mergeCtTail(dst, src *ctTail) *ctTail {
 	if src.partOf.Name != "" {
 		dst.partOf = src.partOf
 		dst.fromVals, dst.toVals, dst.inVals, dst.bDefault = src.fromVals, src.toVals, src.inVals, src.bDefault
-		dst.modulus, dst.remainder, dst.isHash = src.modulus, src.remainder, src.isHash
+		dst.modulus, dst.remainder, dst.isHash, dst.hashPos = src.modulus, src.remainder, src.isHash, src.hashPos
 		dst.partOfElems = src.partOfElems
 	}
 	if src.onCommit != "" {
@@ -2724,8 +2726,7 @@ func colTypeOf(l yyLexer, tw *typeWithArgs, pos int) ColumnType {
 	}
 	rejectOneByteCharTypmod(l, tw.quoted, tw.ct.schema, name, args, pos)
 	elem, isArray := trimArrayTail(name)
-	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 &&
-		(strings.EqualFold(elem, "char") || strings.EqualFold(elem, "character")) {
+	if !tw.quoted && tw.ct.schema == "" && len(args) == 0 && hasLengthOne(elem) {
 		// gram.y CharacterWithoutLength -> bpchar with typmod 1. ddl.go:5195
 		// stamps it AFTER the array tail is split off, so `character[]` gets
 		// it too — the copy in typmodsFor only ever saw the scalar cast form
@@ -2829,8 +2830,7 @@ func implicitCharLen(l yyLexer, pos int, ct castType) []int64 {
 			}
 		}
 	}
-	if len(ct.args) == 0 && ct.schema == "" &&
-		(strings.EqualFold(ct.name, "char") || strings.EqualFold(ct.name, "character")) {
+	if len(ct.args) == 0 && ct.schema == "" && hasLengthOne(ct.name) {
 		return []int64{1}
 	}
 	return ct.args
@@ -3665,6 +3665,14 @@ func dropWithArgs(pos int, kind string, ifExists bool, q qname, args []string, b
 	st := NewDropCompatStmt(pos, kind, ifExists, []ObjectName{objectNameFromQn(q)}, behavior)
 	SetDropCompatExtras(st, args, "", nil, "", "")
 	return st
+}
+
+func orderedSetArgs(l yyLexer, direct, ordered []FunctionArg) []FunctionArg {
+	args, err := joinOrderedSetArgs(direct, ordered)
+	if err != nil {
+		raiseErr(l, err)
+	}
+	return args
 }
 
 // buildView assembles CREATE [OR REPLACE] [TEMP] VIEW. The two grammar

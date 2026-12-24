@@ -5613,7 +5613,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 			}
 			if ce.isDML {
 				// DML CTE: rows are materialized at runtime in
-				// ctx.MaterializedCTEs; use MaterializedCTEScan.
+				// the CTE's operator; use MaterializedCTEScan.
 				scan := &MaterializedCTEScan{
 					pos:       rv.Pos(),
 					Name:      ce.name,
@@ -5621,6 +5621,7 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 					schema:    schema,
 					RTID:      rtid,
 					SourceIdx: sourceIdx,
+					rows:      returnedRows(ce.body),
 				}
 				return scan, b, nil
 			}
@@ -10013,7 +10014,7 @@ func buildWindowStage(s *parser.SelectStmt, child Node, inputCtx *resolveContext
 			}
 			idx := len(outputSchema)
 			funcs = append(funcs, wf)
-			outputSchema = append(outputSchema, SchemaColumn{Name: strings.ToLower(fc.Name.Name), Type: wf.Type})
+			outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: wf.Type})
 			byKey[k] = windowBinding{index: idx, typ: wf.Type}
 		}
 
@@ -11043,7 +11044,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		aggByKey[k] = aggregateBinding{index: idx, typ: pa.Type}
 		aggByKeyQual[qk] = aggregateBinding{index: idx, typ: pa.Type}
 		plannedAggs = append(plannedAggs, pa)
-		outputSchema = append(outputSchema, SchemaColumn{Name: strings.ToLower(fc.Name.Name), Type: pa.Type})
+		outputSchema = append(outputSchema, SchemaColumn{Name: fc.Name.Name, Type: pa.Type})
 	}
 
 	// Assign shared state slots for user-defined aggregates that share sfunc/stype/args/distinct/filter.
@@ -11055,7 +11056,9 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 		// DISTINCT / ORDER BY clauses are equal — `my_avg(x ORDER BY x DESC)`
 		// and `my_sum(x)` each run their own transition calls.
 		type stateKey struct {
-			sfunc, stype, argKey, initcond string
+			sfunc                          uint32
+			stype, argKey, initcond        string
+			noInitcond bool
 			distinct                       bool
 			filterKey                      string
 			orderKey                       string
@@ -11088,13 +11091,16 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 				filterK = planExprContentKey(pa.Filter)
 			}
 			sk := stateKey{
-				sfunc:     strings.ToLower(pa.UserAgg.SFunc),
+				sfunc:     pa.UserAgg.SFuncOID,
 				stype:     strings.ToLower(pa.UserAgg.SType),
 				argKey:    argK,
 				distinct:  pa.Distinct,
 				filterKey: filterK,
 				orderKey:  orderK,
-				initcond:  pa.UserAgg.InitCond, // aggregates with different INITCONDs must not share state
+				noInitcond: pa.UserAgg.InitCond == nil,
+			}
+			if pa.UserAgg.InitCond != nil {
+				sk.initcond = *pa.UserAgg.InitCond // aggregates with different INITCONDs must not share state
 			}
 			if slot, exists := slotByKey[sk]; exists {
 				pa.SharedStateSlot = slot
@@ -12976,7 +12982,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		default:
 			if cat != nil {
 				if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
-					switch strings.ToLower(ua.FinalFunc) {
+					switch ua.BuiltinFinalFunc() {
 					case "rank_final", "dense_rank_final", "percent_rank_final", "cume_dist_final":
 						isHypotheticalSet = true
 					}
@@ -13177,7 +13183,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 			if ua, ok := cat.LookupUserAggregateByName(catalog.AggregateLookupName(fc.Name)); ok {
 				// Determine return type: for ordered-set aggregates with known finalfuncs,
 				// use the same type as the corresponding built-in.
-				switch strings.ToLower(ua.FinalFunc) {
+				switch ua.BuiltinFinalFunc() {
 				case "rank_final", "dense_rank_final":
 					outType = catalog.Type{Name: "int8"}
 				case "percent_rank_final", "cume_dist_final":
@@ -13273,7 +13279,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 					Arg:                argExpr,
 					Arg2:               argExpr2,
 					ExtraArgs:          extraArgs,
-					Variadic:           collected,
+					ExplicitArray:      collected || fc.ExplicitArray(),
 					Distinct:           fc.Distinct,
 					Type:               outType,
 					Filter:             filterExpr,

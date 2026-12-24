@@ -365,7 +365,7 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 				declPos:   cte.Pos(),
 			}
 			cur[cte.Name] = entry
-			dmlPlans = append(dmlPlans, dmlCTEPlan{name: cte.Name, plan: body, schema: schema})
+			dmlPlans = append(dmlPlans, dmlCTEPlan{name: cte.Name, plan: body, schema: schema, declSeq: entry.declSeq})
 			continue
 		}
 
@@ -793,9 +793,10 @@ func (w *recRefWalker) walkFromExpr(fexpr parser.FromExpr, inSub, inExceptRight 
 
 // dmlCTEPlan holds a single data-modifying CTE plan and its output schema.
 type dmlCTEPlan struct {
-	name   string
-	plan   Node
-	schema Schema
+	name    string
+	plan    Node
+	schema  Schema
+	declSeq int
 }
 
 // planDMLCTEBody plans an INSERT/UPDATE/DELETE/MERGE statement that
@@ -831,6 +832,22 @@ func planDMLCTEBody(stmt parser.Stmt, cat catalog.Catalog, ps PlannerSettings, s
 	}
 }
 
+// returnedRows is the estimate of the rows that RETURNING gives
+// (create_modifytable_path).
+func returnedRows(n Node) int64 {
+	switch x := n.(type) {
+	case *Insert:
+		return EstimateRows(x.Source)
+	case *Update:
+		return EstimateRows(x.Child)
+	case *Delete:
+		return EstimateRows(x.Child)
+	case *Merge:
+		return EstimateRows(x.Source)
+	}
+	return 0
+}
+
 // wrapDMLCTEPrefix wraps outerPlan in a CTEDMLPrefix node when there
 // are data-modifying CTEs. If dmlPlans is empty the outer plan is
 // returned unchanged.
@@ -840,11 +857,13 @@ func wrapDMLCTEPrefix(outerPlan Node, dmlPlans []dmlCTEPlan) Node {
 	}
 	names := make([]string, len(dmlPlans))
 	plans := make([]Node, len(dmlPlans))
+	seqs := make([]int, len(dmlPlans))
 	for i, d := range dmlPlans {
 		names[i] = d.name
 		plans[i] = d.plan
+		seqs[i] = d.declSeq
 	}
-	return &CTEDMLPrefix{Names: names, DMls: plans, Body: outerPlan}
+	return &CTEDMLPrefix{Names: names, DMls: plans, declSeqs: seqs, Body: outerPlan}
 }
 
 // queryLevel counts the levels a query with the outer scope parent is nested in.

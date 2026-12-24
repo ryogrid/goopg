@@ -2600,7 +2600,7 @@ func (p *parser) parseAnyTail(left Expr, pos int) (Expr, error) {
 // schema-qualified name counts as quoted: only the bare keyword is bpchar
 // (M0149-0001h1a37).
 func synthesizeBareCharTypmod(quoted bool, name string, typmods []int64) []int64 {
-	if !quoted && len(typmods) == 0 && strings.EqualFold(name, "char") {
+	if !quoted && len(typmods) == 0 && hasLengthOne(name) {
 		return []int64{1}
 	}
 	return typmods

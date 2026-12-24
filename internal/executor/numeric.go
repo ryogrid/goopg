@@ -365,14 +365,29 @@ func parseNumeric(text string) (*big.Int, int16, error) {
 	if s == "" {
 		return nil, 0, fmt.Errorf("empty numeric literal")
 	}
-	// Strip numeric separator underscores (PostgreSQL 16+ syntax). M0097-0003.
-	if strings.Contains(s, "_") {
-		s = strings.ReplaceAll(s, "_", "")
-	}
 	neg := false
 	if s[0] == '+' || s[0] == '-' {
 		neg = s[0] == '-'
 		s = s[1:]
+	}
+	if len(s) > 2 && s[0] == '0' {
+		switch s[1] | 0x20 {
+		case 'b':
+			return parseNondecimalNumeric(text, s[2:], 2, neg)
+		case 'o':
+			return parseNondecimalNumeric(text, s[2:], 8, neg)
+		case 'x':
+			return parseNondecimalNumeric(text, s[2:], 16, neg)
+		}
+	}
+	if strings.Contains(s, "_") {
+		// Between two digits (set_var_from_str).
+		for i := range s {
+			if s[i] == '_' && (i == 0 || i+1 == len(s) || !isDigit(s[i-1]) || !isDigit(s[i+1])) {
+				return nil, 0, fmt.Errorf("invalid numeric literal %q", text)
+			}
+		}
+		s = strings.ReplaceAll(s, "_", "")
 	}
 	mantissaStr := s
 	exp := 0
@@ -414,6 +429,21 @@ func parseNumeric(text string) (*big.Int, int16, error) {
 		return nil, 0, fmt.Errorf("numeric scale %d exceeds %d", scale, numericMaxDisplayScale)
 	}
 	return mantissa, int16(scale), nil
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// parseNondecimalNumeric is set_var_from_non_decimal_integer_str; an
+// underscore comes before a digit.
+func parseNondecimalNumeric(text, digits string, base int, neg bool) (*big.Int, int16, error) {
+	v, ok := new(big.Int).SetString(strings.ReplaceAll(digits, "_", ""), base)
+	if !ok || digits[0] == '+' || digits[0] == '-' || strings.HasSuffix(digits, "_") || strings.Contains(digits, "__") {
+		return nil, 0, fmt.Errorf("invalid numeric literal %q", text)
+	}
+	if neg {
+		v.Neg(v)
+	}
+	return v, 0, nil
 }
 
 func init() {

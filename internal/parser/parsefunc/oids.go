@@ -40,6 +40,7 @@ const (
 	AnyRangeOID                = 3831
 	AnyMultirangeOID           = 4537
 	AnyCompatibleMultirangeOID = 4538
+	InternalOID                = 2281
 	AnyCompatibleOID           = 5077
 	AnyCompatibleArrayOID      = 5078
 	AnyCompatibleNonArrayOID   = 5079

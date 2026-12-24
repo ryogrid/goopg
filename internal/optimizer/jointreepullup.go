@@ -855,7 +855,7 @@ func opaqueLeaves(leaves []Node) []bool {
 	out := make([]bool, len(leaves))
 	for i, l := range leaves {
 		switch x := l.(type) {
-		case *SeqScan, *ForeignScan, *CTEScan:
+		case *SeqScan, *ForeignScan, *CTEScan, *MaterializedCTEScan:
 		case *SetOp:
 			out[i] = !setOpExpandsTableHierarchy(x)
 		default:
@@ -1046,7 +1046,8 @@ func flattenPulledBodyTree(node Node, wantLeaves int) ([]Node, []Expr, string, b
 		// (M0145-0013). M0145-0011 scope (c) measured it behind a default-off
 		// knob; M0145-0008ac promoted it once the parameterised inner it
 		// needs through a join existed (M0146-0049d).
-		if _, isCTE := l.(*CTEScan); isCTE {
+		_, isCTE := l.(*CTEScan)
+		if _, dml := l.(*MaterializedCTEScan); isCTE || dml {
 			continue
 		}
 		// Any other item is one leaf as it is (jtPulledBody.opaque), unless it

@@ -64,7 +64,7 @@ func transformPartitionBound(ctx *Context, parent *catalog.Table, key *partition
 		if poc.Remainder < 0 || poc.Remainder >= poc.Modulus {
 			return nil, invalid("remainder for hash partition must be less than modulus")
 		}
-		b.Modulus, b.Remainder = poc.Modulus, poc.Remainder
+		b.Modulus, b.Remainder, b.Pos = poc.Modulus, poc.Remainder, poc.Pos()
 		return b, nil
 	case partition.List:
 		for _, e := range poc.InValues {

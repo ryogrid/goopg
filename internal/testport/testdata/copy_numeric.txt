@@ -1,0 +1,25 @@
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 6, scale 1 cannot hold an infinite value.
+CONTEXT:  COPY q, line 1, column n: "-Infinity"
+ERROR:  invalid input syntax for type numeric: "x y"
+CONTEXT:  COPY q, line 1, column m: "x y"
+ERROR:  invalid input syntax for type numeric: ""
+CONTEXT:  COPY q, line 1, column m: ""
+|NaN|||
+|Infinity|||
+|-Infinity|||
+|31|||
+|1000|||
+|12|||
+|1000|||
+||||
+||NaN|16|10
+||-Infinity|3|15
+||1|2|3
+ERROR:  cannot perform COPY FREEZE on a foreign table
+ERROR:  no partition of relation "pp" found for row
+DETAIL:  Partition key of the failing row contains (a) = (1).
+CONTEXT:  COPY pp, line 1: "1"
+ERROR:  cannot perform COPY FREEZE on a partitioned table
+ERROR:  cannot perform COPY FREEZE on a partitioned table
+1
