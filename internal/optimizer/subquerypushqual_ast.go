@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -13,7 +12,7 @@ import (
 type pushQualItem struct {
 	rv       parser.RangeVar
 	alias    string
-	names    map[string]int // lower-cased exposed name → count
+	names    map[string]int // exposed name → count
 	namesOK  bool
 	nullable bool
 	chain    int // FROM item index
@@ -71,21 +70,17 @@ func targetOutputNames(b *parser.SelectStmt) (map[string]int, bool) {
 }
 
 func targetOutputName(t parser.ResTarget) (string, bool) {
-	if t.Alias != "" {
-		return t.Alias, true
-	}
-	switch e := t.Expr.(type) {
-	case *parser.ColumnRef:
-		if e.Column == "" || e.Column == "*" {
+	if t.Alias == "" {
+		switch e := t.Expr.(type) {
+		case *parser.ColumnRef:
+			if e.Column == "" || e.Column == "*" {
+				return "", false
+			}
+		case *parser.StarExpr:
 			return "", false
 		}
-		return e.Column, true
-	case *parser.StarExpr:
-		return "", false
-	case *parser.FuncCall:
-		return e.Name.Name, true
 	}
-	return "?column?", true
+	return parser.OutputName(t), true
 }
 
 // resolvePushQualColumn finds the one FROM position a column reference names.

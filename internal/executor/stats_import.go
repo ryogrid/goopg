@@ -94,7 +94,7 @@ var relStatsArgs = []statsArg{
 // statsArgTypeName canonicalises a static type for stats_check_arg_type:
 // aliases fold to one spelling, and an array is "<elem>[]".
 func statsArgTypeName(t catalog.Type) string {
-	n := strings.ToLower(strings.TrimSpace(t.Name))
+	n := strings.TrimSpace(t.Name)
 	array := t.IsArray
 	if strings.HasSuffix(n, "[]") {
 		n, array = strings.TrimSuffix(n, "[]"), true
@@ -287,7 +287,7 @@ func statsColumnValues(d Datum, staname string, col catalog.Column, ctx *Context
 // function with the column's typmod and renders the result.
 func statsColumnValueText(text string, col catalog.Column, ctx *Context) (string, error) {
 	t := col.Type
-	tn := strings.ToLower(t.Name)
+	tn := t.Name
 	switch tn {
 	case "text", "varchar", "character varying", "char", "bpchar", "character", "name":
 		return coerceTextLikeDatum(t, NewStringDatum(text))
@@ -311,7 +311,7 @@ func statsTypeHasLessThan(t catalog.Type) bool {
 	if t.IsArray {
 		return true
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "json", "xml", "point", "line", "lseg", "box", "path", "polygon", "circle", "aclitem", "cid", "xid":
 		return false
 	}
@@ -320,7 +320,7 @@ func statsTypeHasLessThan(t catalog.Type) bool {
 
 // statsTypeIsRange reports whether a column is of a range or multirange type.
 func statsTypeIsRange(t catalog.Type) bool {
-	return strings.HasSuffix(strings.ToLower(t.Name), "range")
+	return strings.HasSuffix(t.Name, "range")
 }
 
 // statsResolveRelation resolves schemaname.relname, as RangeVarGetRelidExtended
@@ -473,7 +473,7 @@ func evalPgRestoreAttributeStats(x *optimizer.FuncCall, slot SlotView, ctx *Cont
 	if !checkPair(attRangeLengthHist, attRangeEmptyFrac) {
 		doRangeLength, result = false, false
 	}
-	if (doMCElem || doDecHist) && !col.Type.IsArray && strings.ToLower(col.Type.Name) != "tsvector" {
+	if (doMCElem || doDecHist) && !col.Type.IsArray && col.Type.Name != "tsvector" {
 		ctx.AddWarning(fmt.Sprintf("could not determine element type of column \"%s\"", attname))
 		doMCElem, doDecHist, result = false, false, false
 	}

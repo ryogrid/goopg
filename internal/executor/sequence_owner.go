@@ -250,7 +250,7 @@ func nextvalNames(e parser.Expr, f func(*parser.StringConst)) {
 	case *parser.FuncCall:
 		for _, a := range x.Args {
 			if strings.EqualFold(x.Name.Name, "nextval") {
-				if c, ok := a.(*parser.CastExpr); ok && strings.EqualFold(c.Type.Name, "regclass") {
+				if c, ok := a.(*parser.CastExpr); ok && c.Type.Name == "regclass" {
 					a = c.Operand
 				}
 				if name, ok := a.(*parser.StringConst); ok {

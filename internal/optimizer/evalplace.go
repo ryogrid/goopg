@@ -405,10 +405,10 @@ func (a *arrangement) set(always bool, ties []Expr) {
 // sort by it (evalSortKeyValue).
 func regSortOperand(e Expr) Expr {
 	if c, ok := e.(*CastExpr); ok {
-		switch strings.ToLower(c.TargetType) {
+		switch c.TargetType {
 		case "regclass", "regproc", "regprocedure", "regtype", "regoper", "regoperator", "regrole",
 			"regnamespace", "regcollation", "regconfig", "regdictionary":
-			switch t := strings.ToLower(exprType(c.Operand).Name); t {
+			switch t := exprType(c.Operand).Name; t {
 			case "oid", "int2", "int4", "int8", "integer", "bigint", "smallint":
 				return c.Operand
 			}

@@ -2521,7 +2521,7 @@ func reloadSequencesFromHeapMode(mgr *storage.Manager, cat *catalog.InMemory, cl
 				} else if col.LoadedHasDef {
 					// Serial spelling derives from the base int type; the
 					// auto-increment INSERT path keys on Type.Name.
-					switch strings.ToLower(col.Type.Name) {
+					switch col.Type.Name {
 					case "int2", "smallint":
 						p.ColSpelling = "smallserial"
 					case "int8", "bigint":
@@ -2627,43 +2627,6 @@ func pgTypeArgsFromTypmod(baseOID uint32, typmod int64) []int64 {
 	return nil
 }
 
-// domainInValuesFromConbin re-derives a DomainCheck's InValues fast-path
-// list from the synthesized ScalarArrayOpExpr text goopg stores in conbin —
-// `VALUE = ANY (ARRAY['a'::text, 'b'::text])` and the varchar variant
-// `(VALUE)::text = ANY ((ARRAY[...])::text[])` (see
-// domainInValuesCheckExpr, operators_ddl.go). Returns nil for any other
-// CHECK shape (general expressions carry no membership list). Runtime
-// enforcement reads ONLY InValues (expr.go:871), so this restoration is
-// load-bearing, not cosmetic.
-func domainInValuesFromConbin(conbin string) []string {
-	start := strings.Index(conbin, "ARRAY[")
-	if start < 0 || !strings.Contains(conbin, "= ANY") {
-		return nil
-	}
-	rest := conbin[start+len("ARRAY["):]
-	end := strings.IndexByte(rest, ']')
-	if end < 0 {
-		return nil
-	}
-	var out []string
-	for _, part := range strings.Split(rest[:end], ",") {
-		v := strings.TrimSpace(part)
-		// Strip a trailing ::type cast (everything from the first "::").
-		if i := strings.Index(v, "::"); i >= 0 {
-			v = v[:i]
-		}
-		v = strings.TrimSuffix(strings.TrimPrefix(v, "("), ")")
-		// Unquote 'literal' (single quotes; embedded '' unescapes).
-		if len(v) >= 2 && v[0] == '\'' && v[len(v)-1] == '\'' {
-			v = strings.ReplaceAll(v[1:len(v)-1], "''", "'")
-		}
-		if v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
 // reloadUserDomainsFromHeap is B2.1b's domain reload — the generic heap-scan
 // replacement for the retired replayDomainDDLRecords scanner (RecordKinds
 // 119/120). The domain skeleton comes from its pg_type row (typtype='d',
@@ -2740,10 +2703,9 @@ func reloadUserDomainsFromHeap(mgr *storage.Manager, cat *catalog.InMemory, clog
 			continue
 		}
 		checksByDomain[c.typid] = append(checksByDomain[c.typid], catalog.DomainCheck{
-			Name:     c.name,
-			Expr:     c.expr,
-			OID:      c.oid,
-			InValues: domainInValuesFromConbin(c.expr),
+			Name: c.name,
+			Expr: c.expr,
+			OID:  c.oid,
 		})
 	}
 
@@ -3119,7 +3081,7 @@ func scanRowTypes(mgr *storage.Manager, cat *catalog.InMemory, clog *transam.CLo
 	for _, row := range rows {
 		d := row.(executor.Row)
 		t := catalog.StoredRowType{Schema: cat.SchemaNameForOID(uint32(d[2].Int)),
-			Type: catalog.Type{Name: strings.ToLower(d[1].StringValue()), RowTypeOID: uint32(d[0].Int)}}
+			Type: catalog.Type{Name: d[1].StringValue(), RowTypeOID: uint32(d[0].Int)}}
 		types[t.Type.RowTypeOID] = t
 		t.Type.IsArray = true
 		types[uint32(d[14].Int)] = t

@@ -93,7 +93,7 @@ var builtinRangeTypes = map[string]builtinRangeType{
 // goopg writes pg_range.rngcanonical = 0 for them (see sys_pg_range.go), so
 // applying one here would diverge from what the catalog advertises.
 func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
-	lower := strings.ToLower(strings.TrimSpace(name))
+	lower := strings.TrimSpace(name)
 	if after, ok := strings.CutPrefix(lower, "pg_catalog."); ok {
 		lower = after
 	}
@@ -110,11 +110,11 @@ func lookupRangeTypeForIO(name string, ctx *Context) (builtinRangeType, bool) {
 }
 
 func isMultirangeTypeName(ctx *Context, name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int4multirange", "int8multirange", "nummultirange", "datemultirange", "tsmultirange", "tstzmultirange":
 		return true
 	}
-	if ctx == nil || ctx.Catalog == nil || parsefunc.IsBuiltinType(strings.ToLower(name)) {
+	if ctx == nil || ctx.Catalog == nil || parsefunc.IsBuiltinType(name) {
 		return false
 	}
 	_, ok := ctx.Catalog.LookupRangeTypeByMultirangeName(name)

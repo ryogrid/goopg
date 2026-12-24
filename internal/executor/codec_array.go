@@ -181,7 +181,7 @@ func encodeArrayValuePGCtx(t catalog.Type, d Datum, ctx *Context, pos int) ([]by
 // checks the precision (apply_typmod). The scalar arms are the same code the
 // column paths use. M0149-0001h1a46.
 func applyArrayElemTypmod(t catalog.Type, e string) (string, error) {
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "varchar", "character varying":
 		return coerceTextLikeDatum(catalog.Type{Name: "varchar", Args: t.Args}, NewStringDatum(e))
 	case "bpchar", "char", "character":
@@ -240,7 +240,7 @@ func alignPad(off, align int) int {
 // Fixed-length elements are stored raw (no per-element length header); varlena
 // elements use a 4-byte varlena header (the form decodeTextArray expects).
 func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([]byte, error) {
-	lower := strings.ToLower(elemName)
+	lower := elemName
 	if varlena {
 		// numeric is the one varlena element whose body is NOT the text the
 		// user typed: like the scalar arm in encodeValuePG it stores PG's
@@ -411,7 +411,7 @@ func encodeArrayElem(elemName, e string, varlena bool, ctx *Context, pos int) ([
 		if err != nil {
 			return nil, err
 		}
-		oid, err := regIdentifierOIDFromDatum(d, strings.ToLower(elemName))
+		oid, err := regIdentifierOIDFromDatum(d, elemName)
 		if err != nil {
 			return nil, err
 		}
@@ -459,7 +459,7 @@ func arrayRegOutRenderer(ctx *Context) func(typeName string, oid uint32) string 
 // colsHaveArray reports whether a scan needs arrayOutputStyle.
 func colsHaveArray(cols []catalog.Column) bool {
 	for i := range cols {
-		if strings.EqualFold(cols[i].Type.Name, "aclitem") {
+		if cols[i].Type.Name == "aclitem" {
 			return true
 		}
 	}

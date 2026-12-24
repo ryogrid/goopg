@@ -236,7 +236,7 @@ func (l *ddlLocks) collect(stmt parser.Stmt) {
 			return
 		}
 		for _, t := range l.im.AllTables(l.dbOid) {
-			if slices.ContainsFunc(t.Triggers, func(tr catalog.Trigger) bool { return strings.EqualFold(tr.FuncName, s.Name.Name) }) {
+			if slices.ContainsFunc(t.Triggers, func(tr catalog.Trigger) bool { return tr.FuncName == s.Name.Name }) {
 				l.add(l.byOID(t.OID), lmgr.AccessExclusiveLock)
 			}
 		}

@@ -26,7 +26,7 @@ var (
 
 // sortGroupElemName is t's element type name, lower case, for the sets above.
 func sortGroupElemName(t catalog.Type) string {
-	name := strings.ToLower(strings.TrimSpace(t.Name))
+	name := strings.TrimSpace(t.Name)
 	name = strings.TrimPrefix(name, "pg_catalog.")
 	name, _ = strings.CutSuffix(name, "[]")
 	return name

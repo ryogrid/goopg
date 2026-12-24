@@ -967,7 +967,7 @@ func pulledDerivedWholeRow(r *pulledDerivedRel, pos, level int) Expr {
 	// an outer join inside it can make every field NULL.
 	row := &RowExpr{pos: pos, Elems: elems, Types: types, NotNullElem: -1, FieldNames: r.names}
 	if r.view != nil {
-		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, strings.ToLower(r.view.Name)
+		row.RowTypeOID, row.RowTypeName = r.view.RowTypeOID, r.view.Name
 	}
 	return row
 }

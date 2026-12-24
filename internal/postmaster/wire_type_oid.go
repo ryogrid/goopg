@@ -50,7 +50,7 @@ func wireTypeOID(cat catalog.Catalog, dbOid uint32, t catalog.Type) uint32 {
 }
 
 func resolveWireType(cat catalog.Catalog, dbOid uint32, t catalog.Type) wireType {
-	name := strings.ToLower(strings.TrimSpace(t.Name))
+	name := strings.TrimSpace(t.Name)
 	isArray := t.IsArray
 	if elem, ok := strings.CutSuffix(name, "[]"); ok {
 		name, isArray = elem, true

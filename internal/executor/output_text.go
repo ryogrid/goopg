@@ -122,7 +122,7 @@ func outputFuncFor(ctx *Context, typ catalog.Type) outputFunc {
 		}
 		return f
 	}
-	switch name := strings.ToLower(typ.Name); name {
+	switch name := typ.Name; name {
 	case "int4", "int8", "int2", "text", "varchar", "bool", "numeric", "integer", "int", "bigint", "smallint", "oid", "name", "decimal", "boolean", "character varying":
 	case "float8", "double precision", "double", "float":
 		f.kind, f.bits, f.needs = outputFloat, 64, needFloatDigits
@@ -373,7 +373,7 @@ func outputTextStyled(ctx *Context, typ catalog.Type, d Datum, st *OutputStyle) 
 // inputOfText is the value of a Datum that still is the input text of its type, like
 // a default or a parameter the client sent.
 func inputOfText(ctx *Context, typ catalog.Type, d Datum) (Datum, error) {
-	if d.Kind != KindString || typ.IsArray || typ.Name == "" || isTextTypeName(strings.ToLower(typ.Name)) {
+	if d.Kind != KindString || typ.IsArray || typ.Name == "" || isTextTypeName(typ.Name) {
 		return d, nil
 	}
 	v, err := evalCast(d, typ.Name, 0, ctx)

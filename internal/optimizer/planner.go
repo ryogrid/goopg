@@ -1421,7 +1421,7 @@ func setOpNeedsCast(lname, rname string) bool {
 //
 // Returns 0 for anything outside the category, including `unknown`.
 func setOpNumericRank(name string) int {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "smallserial", "serial2":
 		return 1
 	case "int4", "integer", "int", "serial", "serial4":
@@ -1510,10 +1510,10 @@ func setOpUnifyBranches(pos int, left, right Node) (Node, Node) {
 			continue
 		}
 		common[i] = c
-		if !strings.EqualFold(c, ls[i].Type.Name) {
+		if c != ls[i].Type.Name {
 			anyLeft = true
 		}
-		if !strings.EqualFold(c, rs[i].Type.Name) {
+		if c != rs[i].Type.Name {
 			anyRight = true
 		}
 	}
@@ -1598,7 +1598,7 @@ func setOpCastBranchTo(pos int, branch Node, common []string) Node {
 		var e Expr = &ColumnRef{pos: pos, Index: i, Name: sch[i].Name,
 			Type: sch[i].Type, SourceTableIdx: sch[i].SourceTableIdx}
 		out[i] = sch[i]
-		if i < len(common) && common[i] != "" && !strings.EqualFold(common[i], sch[i].Type.Name) {
+		if i < len(common) && common[i] != "" && common[i] != sch[i].Type.Name {
 			e = &CastExpr{pos: pos, Operand: e,
 				TargetType: common[i], SourceType: sch[i].Type.Name}
 			out[i] = SchemaColumn{Name: sch[i].Name,
@@ -2835,7 +2835,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 				return nil, &PlanError{Pos: is.Pos(), Code: "0A000",
 					Message: "(expr).* requires a function-call source"}
 			}
-			compName := strings.ToLower(fc.Name.Name)
+			compName := fc.Name.Name
 			compSchema := projectSetCompositeSchema(compName)
 			if compSchema == nil {
 				return nil, &PlanError{Pos: fc.Pos(), Code: "0A000",
@@ -6713,7 +6713,7 @@ func TypedVirtualCell(pos int, value, colType string) Expr {
 	if value == catalog.VirtualNull {
 		return &NullConst{pos: pos}
 	}
-	switch strings.ToLower(colType) {
+	switch colType {
 	case "int2", "int4", "int8", "integer", "bigint", "smallint",
 		"oid", "xid", "cid", "regproc", "regprocedure":
 		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
@@ -8065,7 +8065,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 	// canonicalScalarTypeName folds a scalar type's spellings (int/integer/
 	// int4, bigint/int8, …) to one name; other names are lower-cased as is.
 	canonicalScalarTypeName := func(t string) string {
-		switch t = strings.ToLower(strings.TrimSpace(t)); t {
+		switch t = strings.TrimSpace(t); t {
 		case "int", "integer":
 			return "int4"
 		case "bigint":
@@ -8105,7 +8105,7 @@ func buildSelectSrfProjectSet(s *parser.SelectStmt, child Node, ctx *resolveCont
 		// no-op coercion the parser drops), is not.
 		explicitCast := false
 		if u.castType != "" {
-			elem := strings.ToLower(exprType(arrResolved).Name)
+			elem := exprType(arrResolved).Name
 			for strings.HasSuffix(elem, "[]") {
 				elem = elem[:len(elem)-2]
 			}
@@ -8225,7 +8225,7 @@ func unnestElemType(arr Expr) catalog.Type {
 // array of one of those scalars. Strips every [] suffix, since unnest
 // flattens all dimensions. M0097-0035, M0097-0125.
 func unnestElementCastType(arrayType string) string {
-	at := strings.ToLower(arrayType)
+	at := arrayType
 	base := at
 	for strings.HasSuffix(base, "[]") {
 		base = base[:len(base)-2]
@@ -11124,7 +11124,7 @@ func buildAggregateStage(s *parser.SelectStmt, child Node, inputCtx *resolveCont
 			}
 			sk := stateKey{
 				sfunc:     pa.UserAgg.SFuncOID,
-				stype:     strings.ToLower(pa.UserAgg.SType),
+				stype:     pa.UserAgg.SType,
 				argKey:    argK,
 				distinct:  pa.Distinct,
 				filterKey: filterK,
@@ -11335,7 +11335,7 @@ func evalConstantBool(e Expr) (bool, bool) {
 // isTextLikePlannerType returns true for string-like types that can be compared
 // with name type (implicitly cast to name for truncation). M0097-0003.
 func isTextLikePlannerType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "char", "bpchar", "character varying", "name", "unknown", "":
 		return true
 	}
@@ -11349,7 +11349,7 @@ func isUserDefinedPlannerType(name string) bool {
 	if name == "" || name == "unknown" {
 		return false
 	}
-	switch strings.ToLower(name) {
+	switch name {
 	case "text", "varchar", "char", "bpchar", "character varying",
 		"name", "citext",
 		"int2", "smallint", "int4", "integer", "int", "int8", "bigint",
@@ -13027,7 +13027,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		if ac, ok := argExpr.(*CollateExpr); ok {
 			for _, wk := range withinGroupKeys {
 				if wc, ok2 := wk.Expr.(*CollateExpr); ok2 {
-					if !strings.EqualFold(ac.CollationName, wc.CollationName) {
+					if ac.CollationName != wc.CollationName {
 						// PG's caret points at the offending WITHIN GROUP ORDER BY
 						// key's CollateExpr (x collate "POSIX"), not the funcall head.
 						return AggregateCall{}, &PlanError{
@@ -13168,7 +13168,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	case "avg":
 		// avg(float4/float8) returns float8; avg(integer types) returns numeric. M0097-0020.
 		argType := exprType(argExpr)
-		if strings.EqualFold(argType.Name, "interval") && !argType.IsArray {
+		if argType.Name == "interval" && !argType.IsArray {
 			outType = catalog.Type{Name: "interval"} // interval_avg. M0149-0001h1a79.
 		} else if isFloatTypeName(argType.Name) {
 			outType = catalog.Type{Name: "float8"}
@@ -13208,7 +13208,7 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 	case "percentile_cont":
 		// (float8, float8) or (float8, interval), or an array of fractions.
 		outType = catalog.Type{Name: "float8"}
-		if len(withinGroupKeys) > 0 && strings.EqualFold(exprType(withinGroupKeys[0].Expr).Name, "interval") {
+		if len(withinGroupKeys) > 0 && exprType(withinGroupKeys[0].Expr).Name == "interval" {
 			outType = catalog.Type{Name: "interval"}
 		}
 		if directArgIsArray(argExpr) {
@@ -13765,7 +13765,7 @@ func planIndexScanFromWhereShape(where parser.Expr, ctx *resolveContext, cat cat
 			// (coerceArrayLiterals): '{1, 2, 3}' must probe and
 			// recheck as {1,2,3}. M0149-0046k.
 			resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey,
-				TargetType: strings.ToLower(col.Type.Name) + "[]", SourceType: "unknown"}
+				TargetType: col.Type.Name + "[]", SourceType: "unknown"}
 		} else if col2 := inMemoryCat(cat); col2 != nil {
 			if _, isEnum := col2.LookupEnum(col.Type.Name); isEnum {
 				resolvedKey = &CastExpr{pos: keyExpr.Pos(), Operand: resolvedKey, TargetType: col.Type.Name}
@@ -17820,7 +17820,7 @@ func (b *rangeBinding) wholeRow(pos int, ctx *resolveContext, level int) (Expr, 
 // a relation's row type or the composite type that a function returns. The row of
 // a derived table is a record (0), and the name is empty if it means another type.
 func (b *rangeBinding) rowTypeOf() (uint32, string) {
-	oid, name := b.table.RowTypeOID, strings.ToLower(b.table.Name)
+	oid, name := b.table.RowTypeOID, b.table.Name
 	if b.returns != "" {
 		oid, name = b.returnsOID, b.returns
 	}
@@ -18338,7 +18338,7 @@ const castTypmodZeroPrecision = -1
 // isFractionalSecondsType reports the types whose typmod is a fractional-second
 // precision.
 func isFractionalSecondsType(typeName string) bool {
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "time", "timetz", "timestamp", "timestamptz",
 		"time without time zone", "time with time zone",
 		"timestamp without time zone", "timestamp with time zone":
@@ -18375,7 +18375,7 @@ func encodeTypmod(typeName string, typmods []int64) int64 {
 	if len(typmods) > 0 && typmods[0] == 0 && isFractionalSecondsType(typeName) {
 		return castTypmodZeroPrecision
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "numeric", "decimal":
 		if len(typmods) >= 2 {
 			return (typmods[0] << 16) | typmods[1]
@@ -18435,7 +18435,7 @@ func pgTypeofDisplayName(t catalog.Type) string {
 		elem.IsArray = false
 		return pgTypeofDisplayName(elem) + "[]"
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "int4", "int", "integer", "serial":
 		return "integer"
 	case "int2", "smallint", "smallserial":
@@ -18534,12 +18534,12 @@ func foldPgCollationFor(arg Expr, cat catalog.Catalog, ctx *resolveContext, pos 
 	if _, ok := arg.(*StringConst); ok {
 		return &NullConst{pos: pos}, nil
 	}
-	baseName := strings.ToLower(exprType(arg).Name)
+	baseName := exprType(arg).Name
 	// A domain over a collatable base type is exactly as collatable as its
 	// base type (PostgreSQL's type_is_collatable follows typbasetype).
 	if cat != nil {
 		if dom, ok := cat.LookupDomain(exprType(arg).Name); ok {
-			baseName = strings.ToLower(dom.Base.Name)
+			baseName = dom.Base.Name
 		}
 	}
 	// An array type is exactly as collatable as its element type
@@ -18640,7 +18640,7 @@ func (ctx *resolveContext) explicitColumnCollationName(cr *ColumnRef) string {
 // compatibleTypeRank returns a numeric rank for anycompatible type resolution.
 // Higher rank wins (numeric > float8 > float4 > int8 > int4 > int2 > text).
 func compatibleTypeRank(name string) int {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		return 10
 	case "float8", "double precision", "float":
@@ -18690,7 +18690,7 @@ func commonCompatibleType(exprs []Expr) catalog.Type {
 // `CREATE TABLE sums_1_100 AS ... sum(n)` an integer column). sum(int8)
 // keeps int8 here, where PG returns numeric (ledgered).
 func sumResultType(t catalog.Type) catalog.Type {
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "", "unknown":
 		return catalog.Type{Name: "int8"}
 	case "int2", "smallint", "int4", "integer", "int":
@@ -18714,7 +18714,7 @@ func castTypmodArgs(typeName string, typmod int64) []int64 {
 	if isFractionalSecondsType(typeName) {
 		return []int64{typmod}
 	}
-	switch strings.ToLower(typeName) {
+	switch typeName {
 	case "numeric", "decimal":
 		if typmod >= 1<<16 {
 			return []int64{typmod >> 16, typmod & 0xffff}
@@ -18749,7 +18749,7 @@ func typeWithoutTypmod(t catalog.Type) catalog.Type {
 
 // minMaxType: the reg* types have no min and max of their own, they use those of oid.
 func minMaxType(arg catalog.Type) catalog.Type {
-	switch t := strings.ToLower(arg.Name); {
+	switch t := arg.Name; {
 	case arg.IsArray, !strings.HasPrefix(t, "reg"):
 	case catalog.TypeNameToOID(t) != catalog.OIDText:
 		return catalog.Type{Name: "oid"}
@@ -18861,7 +18861,7 @@ func exprType(e Expr) catalog.Type {
 			// the bare form and leaves it 0 for the quoted form, so Typmod's
 			// presence is the signal for disambiguating downstream (wire
 			// TypeOID in typeOIDFor, pg_typeof's pgTypeofDisplayName).
-			if strings.EqualFold(x.TargetType, "char") && x.Typmod > 0 {
+			if x.TargetType == "char" && x.Typmod > 0 {
 				t.Args = []int64{x.Typmod}
 			} else {
 				t.Args = castTypmodArgs(x.TargetType, x.Typmod)
@@ -18889,7 +18889,7 @@ func exprType(e Expr) catalog.Type {
 			rt := exprType(x.Right)
 			// Float types dominate: float8 > float4 > numeric > int*. M0097-0003.
 			isFloat := func(n string) bool {
-				s := strings.ToLower(n)
+				s := n
 				return s == "float8" || s == "double precision" || s == "double" ||
 					s == "float4" || s == "real" || s == "float"
 			}
@@ -18909,7 +18909,7 @@ func exprType(e Expr) catalog.Type {
 			// before the numeric-dominance check below, which would otherwise
 			// misreport the wire TypeOID as numeric (right-aligning the
 			// interval text in psql instead of left-aligning it). M0134-0035.
-			if strings.EqualFold(lt.Name, "interval") && strings.EqualFold(rt.Name, "interval") &&
+			if lt.Name == "interval" && rt.Name == "interval" &&
 				(x.Op == parser.OpAdd || x.Op == parser.OpSub) {
 				return catalog.Type{Name: "interval"}
 			}
@@ -18919,7 +18919,7 @@ func exprType(e Expr) catalog.Type {
 				(commonTypeCanonical(lt.Name) == "timestamp" || commonTypeCanonical(lt.Name) == "timestamptz") {
 				return catalog.Type{Name: "interval"}
 			}
-			if strings.EqualFold(lt.Name, "interval") && (x.Op == parser.OpMul || x.Op == parser.OpDiv) {
+			if lt.Name == "interval" && (x.Op == parser.OpMul || x.Op == parser.OpDiv) {
 				return catalog.Type{Name: "interval"}
 			}
 			// date ± integer → date (date_pli / date_mii), integer + date →
@@ -18938,19 +18938,19 @@ func exprType(e Expr) catalog.Type {
 			}
 			// timestamp[tz] ± interval / interval + timestamp[tz] keep the
 			// timestamp type (timestamp_pl_interval, timestamptz_pl_interval).
-			if isTimestampResultName(lt.Name) && strings.EqualFold(rt.Name, "interval") && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
-				return catalog.Type{Name: strings.ToLower(lt.Name)}
+			if isTimestampResultName(lt.Name) && rt.Name == "interval" && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
+				return catalog.Type{Name: lt.Name}
 			}
-			if strings.EqualFold(lt.Name, "interval") && isTimestampResultName(rt.Name) && x.Op == parser.OpAdd {
-				return catalog.Type{Name: strings.ToLower(rt.Name)}
+			if lt.Name == "interval" && isTimestampResultName(rt.Name) && x.Op == parser.OpAdd {
+				return catalog.Type{Name: rt.Name}
 			}
 			// date ± interval / interval + date → timestamp
 			// (date_pl_interval / date_mi_interval / interval_pl_date),
 			// the analyzer arm's twin.
-			if isDateTypeName(lt.Name) && strings.EqualFold(rt.Name, "interval") && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
+			if isDateTypeName(lt.Name) && rt.Name == "interval" && (x.Op == parser.OpAdd || x.Op == parser.OpSub) {
 				return catalog.Type{Name: "timestamp"}
 			}
-			if strings.EqualFold(lt.Name, "interval") && isDateTypeName(rt.Name) && x.Op == parser.OpAdd {
+			if lt.Name == "interval" && isDateTypeName(rt.Name) && x.Op == parser.OpAdd {
 				return catalog.Type{Name: "timestamp"}
 			}
 			if isFloat(lt.Name) || isFloat(rt.Name) {
@@ -18991,7 +18991,7 @@ func exprType(e Expr) catalog.Type {
 			// returns a KindBytes datum for that shape, so advertising text
 			// here would make the wire layer print the raw payload instead of
 			// the `\x…` hex form. M0125-0021.
-			if strings.EqualFold(lt.Name, "bytea") || strings.EqualFold(rt.Name, "bytea") {
+			if lt.Name == "bytea" || rt.Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19004,7 +19004,7 @@ func exprType(e Expr) catalog.Type {
 		case parser.OpOverlap:
 			// && is boolean overlap except tsquery && tsquery, which builds a
 			// tsquery (tsquery_and).
-			if strings.EqualFold(exprType(x.Left).Name, "tsquery") {
+			if exprType(x.Left).Name == "tsquery" {
 				return catalog.Type{Name: "tsquery"}
 			}
 			return catalog.Type{Name: "bool"}
@@ -19156,7 +19156,7 @@ func exprType(e Expr) catalog.Type {
 		// this arm `pg_typeof(int4range(1,4))` answered `unknown`. M0134-0173.
 		case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
 			if len(x.Args) == 2 || len(x.Args) == 3 {
-				return catalog.Type{Name: strings.ToLower(x.Name)}
+				return catalog.Type{Name: x.Name}
 			}
 		// Type-cast functions: single-arg calls like float8(expr) act as explicit casts.
 		// Return the target type so downstream type inference (BinaryOp, wire) is correct.
@@ -19203,14 +19203,14 @@ func exprType(e Expr) catalog.Type {
 			// executor keys off the argument's Kind, so the advertised type
 			// must key off the argument's type or the wire layer prints a
 			// bytea slice as raw bytes. M0125-0021.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
 		case "overlay":
 			// text_overlay/bytea_overlay (varlena.c): same argument-typed
 			// dispatch as substr/substring above. M0134-0070.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19221,7 +19221,7 @@ func exprType(e Expr) catalog.Type {
 			// Kind, so the advertised type must match or the wire layer
 			// renders a raw (unescaped) byte slice instead of `\x…`/escape
 			// form and truncates at an embedded 0x00. M0134-0070.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19231,7 +19231,7 @@ func exprType(e Expr) catalog.Type {
 			// the argument's Kind, so the advertised type must match or the
 			// wire layer renders the byte-reversed bytea as raw UTF-8 text
 			// instead of `\x…`/escape form. M0134-0070.
-			if len(x.Args) > 0 && strings.EqualFold(exprType(x.Args[0]).Name, "bytea") {
+			if len(x.Args) > 0 && exprType(x.Args[0]).Name == "bytea" {
 				return catalog.Type{Name: "bytea"}
 			}
 			return catalog.Type{Name: "text"}
@@ -19327,7 +19327,7 @@ func exprType(e Expr) catalog.Type {
 			// → interval, and (text, timestamptz [, text]) → timestamptz, which a
 			// date or an untyped literal resolves to. M0149-0001h1a75.
 			if len(x.Args) == 2 {
-				switch strings.ToLower(exprType(x.Args[1]).Name) {
+				switch exprType(x.Args[1]).Name {
 				case "timestamp", "timestamp without time zone":
 					return catalog.Type{Name: "timestamp"}
 				case "interval":
@@ -19504,7 +19504,7 @@ func exprType(e Expr) catalog.Type {
 				t := exprType(inputArg)
 				// A time resolves to the timetz form; a date or an untyped
 				// literal to the timestamptz one, PG's preferred type.
-				switch strings.ToLower(t.Name) {
+				switch t.Name {
 				case "timetz", "time with time zone", "time", "time without time zone":
 					return catalog.Type{Name: "timetz"}
 				case "timestamptz", "timestamp with time zone", "date", "unknown", "text":
@@ -19531,7 +19531,7 @@ func exprType(e Expr) catalog.Type {
 			if len(x.Args) > 0 {
 				t := exprType(x.Args[0])
 				if !t.IsArray {
-					switch strings.ToLower(t.Name) {
+					switch t.Name {
 					case "varchar", "character varying":
 						return catalog.Type{Name: "text"}
 					case "cidr":
@@ -19611,7 +19611,7 @@ func exprType(e Expr) catalog.Type {
 			// is a timestamptz; otherwise the preferred type timestamptz wins.
 			plain, zoned := false, false
 			for _, a := range x.Args[min(1, len(x.Args)):] {
-				switch strings.ToLower(exprType(a).Name) {
+				switch exprType(a).Name {
 				case "timestamp", "timestamp without time zone":
 					plain = true
 				case "timestamptz", "timestamp with time zone":
@@ -19685,7 +19685,7 @@ func exprType(e Expr) catalog.Type {
 
 // isFloatTypeName reports whether name is a floating-point type (float4/float8).
 func isFloatTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "float4", "float8", "real", "double precision", "double", "float":
 		return true
 	}
@@ -19694,7 +19694,7 @@ func isFloatTypeName(name string) bool {
 
 // isFloat4TypeName returns true for float4/real (single-precision) types.
 func isFloat4TypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "float4", "real":
 		return true
 	}
@@ -19764,7 +19764,7 @@ func isHypotheticalSetAggName(name string) bool {
 // withinGroupTypeName converts internal type names to PG-compatible display names
 // for WITHIN GROUP type mismatch error messages.
 func withinGroupTypeName(t string) string {
-	switch strings.ToLower(t) {
+	switch t {
 	case "int4", "int", "serial":
 		return "integer"
 	case "int8", "bigint", "bigserial":
@@ -19791,7 +19791,7 @@ func isOrderedSetFinalFunc(finalFunc string) bool {
 }
 
 func isNumericTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		return true
 	}
@@ -19829,7 +19829,7 @@ func resolveValuesColumnType(planRows [][]Expr, col int) catalog.Type {
 		}
 		typ = unifyValueTypes(typ, valuesCandidateType(planRows[r][col]))
 	}
-	if n := strings.ToLower(typ.Name); n == "" || n == "unknown" {
+	if n := typ.Name; n == "" || n == "unknown" {
 		return catalog.Type{Name: "text"}
 	}
 	return typ
@@ -19838,7 +19838,7 @@ func resolveValuesColumnType(planRows [][]Expr, col int) catalog.Type {
 // valuesNumericRank orders the numeric types as unifyValueTypes does; 0 means the
 // type is not numeric.
 func valuesNumericRank(name string) int {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "smallserial":
 		return 1
 	case "int4", "integer", "int", "serial":
@@ -19879,7 +19879,7 @@ func coerceValuesColumn(planRows [][]Expr, col int, typ catalog.Type) (catalog.T
 			typ = catalog.Type{Name: common}
 		}
 	}
-	target := strings.ToLower(typ.Name)
+	target := typ.Name
 	if typ.IsArray && !strings.HasSuffix(target, "[]") {
 		target += "[]"
 	}
@@ -19910,8 +19910,8 @@ func coerceValuesColumn(planRows [][]Expr, col int, typ catalog.Type) (catalog.T
 // to numeric when a non-integer numeric appears, and numeric/float types dominate.
 // M0097-0049.
 func unifyValueTypes(a, b catalog.Type) catalog.Type {
-	an := strings.ToLower(a.Name)
-	bn := strings.ToLower(b.Name)
+	an := a.Name
+	bn := b.Name
 	if an == bn {
 		return a
 	}
@@ -19946,7 +19946,7 @@ func isDateTypeName(name string) bool {
 }
 
 func isIntegerLikeType(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int2", "smallint", "int4", "integer", "int", "int8", "bigint",
 		// SERIAL family resolve to int2/int4/int8 (see analyzer.isNumericTypeName).
 		"smallserial", "serial2", "serial", "serial4", "bigserial", "serial8":
@@ -19960,8 +19960,6 @@ func isIntegerLikeType(name string) bool {
 // int2 op int2 → int2, int4 op int4 → int4, int2 op int4 → int4.
 // M0097-0003.
 func promoteIntType(a, b string) catalog.Type {
-	a = strings.ToLower(a)
-	b = strings.ToLower(b)
 	// SERIAL family promote as their integer base (serial→int4, etc.).
 	aIsSmall := a == "int2" || a == "smallint" || a == "smallserial" || a == "serial2"
 	bIsSmall := b == "int2" || b == "smallint" || b == "smallserial" || b == "serial2"
@@ -21135,20 +21133,20 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			l, r = coerceComparisonOperands(l, r)
 			lt, rt := exprType(l), exprType(r)
-			if strings.EqualFold(lt.Name, "name") && !strings.EqualFold(rt.Name, "name") && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
+			if lt.Name == "name" && rt.Name != "name" && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "name"}
-			} else if strings.EqualFold(rt.Name, "name") && !strings.EqualFold(lt.Name, "name") && isTextLikePlannerType(lt.Name) && commonTypeCanonical(lt.Name) != "bpchar" {
+			} else if rt.Name == "name" && lt.Name != "name" && isTextLikePlannerType(lt.Name) && commonTypeCanonical(lt.Name) != "bpchar" {
 				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: "name"}
-			} else if strings.EqualFold(lt.Name, "money") && !strings.EqualFold(rt.Name, "money") && isTextLikePlannerType(rt.Name) {
+			} else if lt.Name == "money" && rt.Name != "money" && isTextLikePlannerType(rt.Name) {
 				// A literal compared with a money column is cash_in'd, as PG
 				// resolves the unknown literal to money. M0149-0001k1.
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "money"}
-			} else if strings.EqualFold(rt.Name, "money") && !strings.EqualFold(lt.Name, "money") && isTextLikePlannerType(lt.Name) {
+			} else if rt.Name == "money" && lt.Name != "money" && isTextLikePlannerType(lt.Name) {
 				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: "money"}
 			} else if isUserDefinedPlannerType(lt.Name) && isTextLikePlannerType(rt.Name) {
-				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: strings.ToLower(lt.Name)}
+				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: lt.Name}
 			} else if isTextLikePlannerType(lt.Name) && isUserDefinedPlannerType(rt.Name) {
-				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: strings.ToLower(rt.Name)}
+				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: rt.Name}
 			}
 		}
 		if fc, ok := bitStringOpCall(x.Pos(), x.Op, l, r); ok {
@@ -22786,7 +22784,7 @@ func absResultType(args []Expr) catalog.Type {
 		}
 		return catalog.Type{Name: "int8"}
 	}
-	switch t := exprType(args[0]); strings.ToLower(t.Name) {
+	switch t := exprType(args[0]); t.Name {
 	case "int2", "smallint":
 		return catalog.Type{Name: "int2"}
 	case "int4", "int", "integer":
@@ -22851,13 +22849,13 @@ func modResultType(args []Expr) catalog.Type {
 // call it. M0149-0001k1.
 func moneyArithCall(pos int, op parser.OpCode, l, r Expr) (*FuncCall, bool) {
 	lt, rt := exprType(l), exprType(r)
-	lm := strings.EqualFold(lt.Name, "money") && !lt.IsArray
-	rm := strings.EqualFold(rt.Name, "money") && !rt.IsArray
+	lm := lt.Name == "money" && !lt.IsArray
+	rm := rt.Name == "money" && !rt.IsArray
 	if !lm && !rm {
 		return nil, false
 	}
 	suffix := func(t catalog.Type) string {
-		switch strings.ToLower(t.Name) {
+		switch t.Name {
 		case "int2", "smallint":
 			return "int2"
 		case "int4", "integer", "int":
@@ -22878,7 +22876,7 @@ func moneyArithCall(pos int, op parser.OpCode, l, r Expr) (*FuncCall, bool) {
 		if isMoney {
 			return e, true
 		}
-		if isTextLikePlannerType(t.Name) || t.Name == "" || strings.EqualFold(t.Name, "unknown") {
+		if isTextLikePlannerType(t.Name) || t.Name == "" || t.Name == "unknown" {
 			return &CastExpr{pos: pos, Operand: e, TargetType: "money"}, true
 		}
 		return nil, false
@@ -22936,7 +22934,7 @@ func isBitStringType(t catalog.Type) bool {
 	if t.IsArray {
 		return false
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "bit", "varbit", "bit varying":
 		return true
 	}

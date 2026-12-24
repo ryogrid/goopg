@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -974,7 +973,7 @@ func deriveConstAcrossJoinEquality(j *Join, c Expr, side joinSide, leftWidth int
 		if !validRef(match) || !validRef(other) {
 			continue
 		}
-		if !strings.EqualFold(match.Type.Name, other.Type.Name) {
+		if match.Type.Name != other.Type.Name {
 			continue
 		}
 		// Re-point c's single ColumnRef at the other side's column; the

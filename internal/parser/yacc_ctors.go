@@ -793,10 +793,6 @@ func NewCreateDomainStmt(pos int, name ObjectName, baseType string, args []int64
 	return &CreateDomainStmt{pos: pos, Name: name.Name, Schema: name.Schema, BaseType: baseType, BaseTypeArgs: args}
 }
 
-func NewDomainCheckClause(name, expr string, inValues []string) DomainCheckClause {
-	return DomainCheckClause{Name: name, Expr: expr, InValues: inValues}
-}
-
 func NewDropDomainStmt(pos int, names []ObjectName, ifExists, cascade bool) *DropDomainStmt {
 	return &DropDomainStmt{pos: pos, Names: names, IfExists: ifExists, Cascade: cascade}
 }

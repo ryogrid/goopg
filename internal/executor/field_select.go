@@ -33,7 +33,7 @@ func evalFieldSelect(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum,
 	if idx < 0 || idx >= len(fields) || nulls[idx] {
 		return NullDatum, nil
 	}
-	if x.ReturnType == "" || strings.EqualFold(x.ReturnType, "text") {
+	if x.ReturnType == "" || x.ReturnType == "text" {
 		return NewStringDatum(fields[idx]), nil
 	}
 	typ, err := domainInputType(ctx, x.ReturnType)

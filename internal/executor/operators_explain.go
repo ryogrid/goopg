@@ -5971,7 +5971,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 	case *optimizer.CastExpr:
 		// time to interval is a real conversion (time_interval), so it is shown
 		// even when the operator resolution added it implicitly.
-		if isTimeOfDaySource(x.SourceType) && strings.EqualFold(x.TargetType, "interval") {
+		if isTimeOfDaySource(x.SourceType) && x.TargetType == "interval" {
 			return "(" + formatExprQual(x.Operand, reg, qualify) + ")::interval"
 		}
 		if x.Explicit {
@@ -5989,14 +5989,14 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			return quoteLiteral(sc.Value) + "::" + pgQuoteIdent(x.TargetType)
 		}
 		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr {
-			switch t := strings.ToLower(x.TargetType); t {
+			switch t := x.TargetType; t {
 			case "name", "tid", "tid[]":
 				return quoteLiteral(sc.Value) + "::" + t
 			}
 		}
 		// A literal cast to money is a money Const upstream, printed through
 		// cash_out: `(m = '$12.00'::money)`. M0149-0001k5.
-		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && strings.EqualFold(x.TargetType, "money") {
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.TargetType == "money" {
 			if c, err := moneyCents(NewStringDatum(sc.Value)); err == nil {
 				return quoteLiteral(cash.Out(c)) + "::money"
 			}
@@ -6631,7 +6631,7 @@ func literalTypeName(typ string) string {
 // typedLiteralTypeName is format_type's spelling of a typed literal's type
 // where goopg's short name differs (`'…'::timestamp without time zone`).
 func typedLiteralTypeName(t string) string {
-	switch strings.ToLower(t) {
+	switch t {
 	case "timestamp":
 		return "timestamp without time zone"
 	case "timestamptz":
@@ -6648,7 +6648,7 @@ func typedLiteralTypeName(t string) string {
 // built in keeps its name.
 func builtinTypeLabel(t string) string {
 	c := parsefunc.NewCatalog(nil)
-	if oid := c.TypeOID(catalog.Type{Name: strings.ToLower(t)}); oid != 0 {
+	if oid := c.TypeOID(catalog.Type{Name: t}); oid != 0 {
 		return c.FormatTypeWithTypemod(oid)
 	}
 	if elem, ok := strings.CutSuffix(t, "[]"); ok {
@@ -6674,7 +6674,7 @@ func constCastText(x *optimizer.CastExpr) (string, bool) {
 	case *optimizer.NullConst:
 		return "NULL::" + builtinTypeLabel(x.TargetType), true
 	case *optimizer.StringConst:
-		if x.SourceType == optimizer.UnknownTypeName && c.IsUntyped() && !strings.EqualFold(x.TargetType, "money") {
+		if x.SourceType == optimizer.UnknownTypeName && c.IsUntyped() && x.TargetType != "money" {
 			return quoteLiteral(c.Value) + "::" + builtinTypeLabel(x.TargetType), true
 		}
 	}
@@ -6686,7 +6686,7 @@ func constCastText(x *optimizer.CastExpr) (string, bool) {
 // (`'2001-07-15'::timestamp` → `2001-07-15 00:00:00`). Only the ISO forms
 // are normalised; anything else prints as written.
 func typedLiteralValueText(typ, v string) string {
-	if strings.ToLower(typ) != "timestamp" {
+	if typ != "timestamp" {
 		return v
 	}
 	for _, layout := range []string{"2006-01-02", "2006-01-02 15:04:05", "2006-01-02 15:04:05.999999"} {
@@ -6873,7 +6873,7 @@ func unknownLiteralText(e optimizer.Expr, t catalog.Type) (string, bool) {
 // and differ: the literal is a Const of T, printed as get_const_expr does.
 func formatCrossIntLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, string, bool) {
 	intFam := func(name string) string {
-		switch strings.ToLower(name) {
+		switch name {
 		case "int2", "smallint":
 			return "int2"
 		case "int4", "int", "integer":
@@ -6925,7 +6925,7 @@ func formatCrossIntLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, quali
 	if !ok {
 		return "", "", false
 	}
-	litText, ok := castLiteralConstText(c.Operand, strings.ToLower(c.TargetType), 0, typ)
+	litText, ok := castLiteralConstText(c.Operand, c.TargetType, 0, typ)
 	if !ok {
 		return "", "", false
 	}
@@ -6940,7 +6940,7 @@ func formatCrossIntLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, quali
 // the cast the other operand takes when the operator's input type differs
 // from t (otherCast; "" for none).
 func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text string, ok bool) {
-	name := strings.ToLower(t.Name)
+	name := t.Name
 	if c, isStr := lit.(*optimizer.StringConst); isStr && !c.IsUntyped() && !c.BitString {
 		// A text constant is not coerced: the operator is text's, and a bpchar
 		// or varchar operand is cast to it.
@@ -7073,7 +7073,7 @@ func textConcatKinds(x *optimizer.BinaryOp) (lk, rk string, ok bool) {
 			return st
 		}
 		if t, ok := optimizer.ExprResultType(e); ok && !t.IsArray {
-			switch strings.ToLower(t.Name) {
+			switch t.Name {
 			case "int2", "int4", "int8", "smallint", "int", "integer", "bigint",
 				"numeric", "decimal", "date", "float4", "float8":
 				return "scalar"
@@ -7197,7 +7197,7 @@ func procParamAccepts(param string, t catalog.Type) bool {
 	if a != 0 && b != 0 {
 		return a == b
 	}
-	return strings.EqualFold(want, t.Name)
+	return want == t.Name
 }
 
 // stringTypeName classifies e's static type as "varchar", "bpchar" or
@@ -7216,7 +7216,7 @@ func stringTypeName(e optimizer.Expr) string {
 	if !ok || t.IsArray {
 		return ""
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "varchar", "character varying":
 		return "varchar"
 	case "text":
@@ -7314,7 +7314,7 @@ func nullConstTypeLabel(t catalog.Type) string {
 	if t.IsArray {
 		return ""
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "numeric", "decimal":
 		return "numeric"
 	case "int", "int4", "integer":
@@ -7368,7 +7368,7 @@ func explicitCastText(x *optimizer.CastExpr, reg *subPlanReg, qualify bool) (str
 		}
 	}
 	if lit, isLit := coercibleLiteral(x.Operand); isLit {
-		return castLiteralConstText(lit, strings.ToLower(x.TargetType), x.Typmod, typ)
+		return castLiteralConstText(lit, x.TargetType, x.Typmod, typ)
 	}
 	// M0146-0129: `NULL::boolean` is a NULL Const of the target type after
 	// parse analysis; get_const_expr prints it `NULL::boolean`, unwrapped.
@@ -7451,7 +7451,7 @@ func fractionalCastTypeName(name string, typmod int64) (string, bool) {
 		typmod = 0
 	}
 	var base, zone string
-	switch strings.ToLower(name) {
+	switch name {
 	case "timestamp", "timestamp without time zone":
 		base, zone = "timestamp", "without"
 	case "timestamptz", "timestamp with time zone":
@@ -7470,7 +7470,7 @@ func fractionalCastTypeName(name string, typmod int64) (string, bool) {
 // TPC-DS and the regress plans use. numeric's typmod is goopg's
 // encodeTypmod packing: precision<<16|scale, or a bare precision.
 func castTypeName(name string, typmod int64) (string, bool) {
-	switch strings.ToLower(name) {
+	switch name {
 	case "numeric", "decimal":
 		switch {
 		case typmod >= 1<<16:
@@ -7493,7 +7493,7 @@ func castTypeName(name string, typmod int64) (string, bool) {
 	if typmod != 0 {
 		return fractionalCastTypeName(name, typmod)
 	}
-	switch strings.ToLower(name) {
+	switch name {
 	case "int", "int4", "integer":
 		return "integer", true
 	case "int8", "bigint":
@@ -7509,7 +7509,7 @@ func castTypeName(name string, typmod int64) (string, bool) {
 	case "date":
 		return "date", true
 	case "int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
-		return strings.ToLower(name), true
+		return name, true
 	case "bool", "boolean":
 		return "boolean", true
 	case "timestamp":
@@ -7518,7 +7518,7 @@ func castTypeName(name string, typmod int64) (string, bool) {
 		return "timestamp with time zone", true
 	case "regclass", "regproc", "regprocedure", "regoper", "regoperator", "regtype", "regnamespace",
 		"regrole", "regconfig", "regdictionary", "regcollation":
-		return strings.ToLower(name), true
+		return name, true
 	}
 	return "", false
 }
@@ -7595,7 +7595,7 @@ func inListArrayConst(lt catalog.Type, list []optimizer.Expr) (cast, lit string,
 	}
 	// Catalog spellings vary with how the column was declared (`int`,
 	// `char(5)`); a bare `char` is PG's internal "char" type, not bpchar.
-	name := strings.ToLower(lt.Name)
+	name := lt.Name
 	switch name {
 	case "int", "integer":
 		name = "int4"
@@ -10650,7 +10650,7 @@ func explainAppendMemberOutput(n optimizer.Node, reg *subPlanReg, qualify bool) 
 		// goopg's UNION type unification can wrap a branch column in a cast
 		// to its own type; PG adds no such node.
 		if c, isCast := e.(*optimizer.CastExpr); isCast {
-			if col, isCol := c.Operand.(*optimizer.ColumnRef); isCol && strings.EqualFold(col.Type.Name, c.TargetType) && !col.Type.IsArray {
+			if col, isCol := c.Operand.(*optimizer.ColumnRef); isCol && col.Type.Name == c.TargetType && !col.Type.IsArray {
 				e = col
 			}
 		}
@@ -10795,7 +10795,7 @@ func sameTypeIntCastList(list []optimizer.Expr) (string, []string, bool) {
 		if !isInt {
 			return "", nil, false
 		}
-		t, known := display[strings.ToLower(c.TargetType)]
+		t, known := display[c.TargetType]
 		if !known || (typ != "" && t != typ) {
 			return "", nil, false
 		}

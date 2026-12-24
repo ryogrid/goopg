@@ -172,7 +172,7 @@ func hashJSONBExtended(ctx *Context, text string, seed uint64) (uint64, error) {
 // hashValueExtended is FUNCTION 2 of the default hash operator class of typ:
 // a value of a hash partition key must give what PostgreSQL gives.
 func hashValueExtended(ctx *Context, typ catalog.Type, collation string, d Datum, seed uint64) (uint64, error) {
-	name := strings.ToLower(typ.Name)
+	name := typ.Name
 	if name == "char" && len(typ.Args) > 0 {
 		name = "bpchar" // "char" alone is the type of one byte
 	}
@@ -367,7 +367,7 @@ func setPartitionHash(im *catalog.InMemory, parent *catalog.Table, col *partitio
 	col.Hash = func(env partition.Env, v partition.Value, seed uint64) (uint64, error) {
 		d := v.V.(Datum)
 		if d.Kind == KindInt {
-			switch strings.ToLower(typ.Name) {
+			switch typ.Name {
 			case "int4", "integer", "int":
 				return hashUint32Extended(uint32(d.Int), seed), nil
 			case "int8", "bigint":

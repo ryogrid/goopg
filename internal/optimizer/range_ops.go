@@ -119,7 +119,7 @@ func rangeBoundCall(fc *FuncCall, cat catalog.Catalog) {
 	}
 	rng := commonTypeCanonical(t.Name)
 	subtype := builtinRangeSubtypes[rng]
-	if subtype == "" && cat != nil && catalog.TypeNameToOID(t.Name) == catalog.OIDText && !strings.EqualFold(t.Name, "text") {
+	if subtype == "" && cat != nil && catalog.TypeNameToOID(t.Name) == catalog.OIDText && t.Name != "text" {
 		if rt, ok := cat.LookupRangeType(t.Name); ok {
 			rng, subtype = t.Name, rt.SubtypeName
 		}

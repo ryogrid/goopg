@@ -31,7 +31,7 @@ func floatAggInput(name string) floatAggKind {
 	case "int2", "int4", "int8", "integer", "bigint", "numeric", "interval":
 		return notFloat
 	}
-	if l := strings.ToLower(name); l != name {
+	if l := name; l != name {
 		return floatAggInput(l)
 	}
 	return notFloat

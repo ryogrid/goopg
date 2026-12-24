@@ -29,7 +29,6 @@ package optimizer
 import (
 	"sort"
 	"math"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -662,7 +661,7 @@ func indexCoversColumns(cat catalog.Catalog, idx *catalog.Index, needed []catalo
 // isBuiltinKeyTypeName short-cuts the composite lookup for the common
 // built-in key types.
 func isBuiltinKeyTypeName(name string) bool {
-	switch strings.ToLower(name) {
+	switch name {
 	case "int4", "integer", "int", "int8", "bigint", "int2", "smallint", "text", "varchar",
 		"character varying", "numeric", "decimal", "date", "timestamp", "timestamptz",
 		"float8", "float4", "bool", "boolean", "oid", "uuid", "bpchar", "char", "name":
@@ -789,7 +788,7 @@ func trailingSAOPOnRange(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.I
 	// interval key (a lossy comparison span) cannot be decoded.
 	for _, name := range idx.Columns[:2] {
 		col, ok := tableColumnByName(tbl, name)
-		if !ok || strings.EqualFold(col.Type.Name, "interval") {
+		if !ok || col.Type.Name == "interval" {
 			return nil
 		}
 	}

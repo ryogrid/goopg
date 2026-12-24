@@ -99,7 +99,7 @@ func evalAssignment(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error)
 	if col.DeclaredTypeName != "" || v.IsNull() {
 		return evalCastValue(ctx, &cast, v) // with the length of the domain
 	}
-	if len(col.Type.Args) > 0 && !col.Type.IsArray && strings.EqualFold(col.Type.Name, "interval") {
+	if len(col.Type.Args) > 0 && !col.Type.IsArray && col.Type.Name == "interval" {
 		cast.Typmod = col.Type.Args[0] // the input function needs the fields
 		return evalCastValue(ctx, &cast, v)
 	}

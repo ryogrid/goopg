@@ -1,7 +1,6 @@
 package optimizer
 
 import (
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 )
@@ -203,7 +202,7 @@ func (n *Join) pairIsHashSafe(p JoinKeyPair) bool {
 	if !lok || !rok || lt.IsArray || rt.IsArray {
 		return false
 	}
-	ln, rn := strings.ToLower(lt.Name), strings.ToLower(rt.Name)
+	ln, rn := lt.Name, rt.Name
 	if isMachineIntTypeName(ln) && isMachineIntTypeName(rn) {
 		return true
 	}

@@ -71,7 +71,7 @@ func mayBeRecord(ctx *Context, e optimizer.Expr) bool {
 func recordColumnsOf(ctx *Context, c *parsefunc.Catalog, e optimizer.Expr) []recordColumn {
 	for {
 		x, ok := e.(*optimizer.CastExpr)
-		if !ok || !strings.EqualFold(x.TargetType, "record") {
+		if !ok || x.TargetType != "record" {
 			break
 		}
 		e = x.Operand
@@ -213,7 +213,7 @@ func compareRecordField(ctx *Context, l, r *recordColumn, a, b string, equality 
 	}
 	t := l.typ
 	if isCharacterStringType(t) {
-		if n := strings.ToLower(t.Name); n == "bpchar" || n == "character" || n == "char" && len(t.Args) > 0 {
+		if n := t.Name; n == "bpchar" || n == "character" || n == "char" && len(t.Args) > 0 {
 			a, b = strings.TrimRight(a, " "), strings.TrimRight(b, " ")
 		}
 		return strings.Compare(a, b), nil

@@ -49,7 +49,7 @@ func PadBpchar(t Type, s string) string {
 	if t.IsArray || len(t.Args) == 0 {
 		return s
 	}
-	switch strings.ToLower(t.Name) {
+	switch t.Name {
 	case "char", "bpchar", "character":
 	default:
 		return s

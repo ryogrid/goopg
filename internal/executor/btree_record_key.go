@@ -90,7 +90,7 @@ func compositeFieldBaseTypeName(base string) string {
 	if i := strings.LastIndexByte(base, '.'); i >= 0 {
 		base = base[i+1:]
 	}
-	return strings.ToLower(strings.TrimSpace(base))
+	return strings.TrimSpace(base)
 }
 
 // encodeRecordBTreeKey builds the stored/probe key of a composite key column

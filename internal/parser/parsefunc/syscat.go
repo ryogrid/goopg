@@ -475,14 +475,14 @@ func (c *Catalog) TypeOID(t catalog.Type) uint32 {
 		name, isArray = strings.TrimSpace(strings.TrimSuffix(name, "[]")), true
 	}
 	name = strings.TrimPrefix(name, "pg_catalog.")
-	if a, ok := typeAliases[strings.ToLower(name)]; ok {
+	if a, ok := typeAliases[name]; ok {
 		name = a
 	}
 	if name == "char" && len(t.Args) > 0 {
 		name = "bpchar" // char(n); "char" alone is the type of one byte
 	}
 	oid := uint32(0)
-	if b := c.typeByName[strings.ToLower(name)]; b != nil && !strings.HasPrefix(name, "_") {
+	if b := c.typeByName[name]; b != nil && !strings.HasPrefix(name, "_") {
 		if isArray {
 			return b.Array
 		}
@@ -616,7 +616,7 @@ func (c *Catalog) paramType(t catalog.Type, oids []uint32, i int, schemas []stri
 			return o
 		}
 	}
-	if o := pseudoTypes[strings.ToLower(t.Name)]; o != 0 && !t.IsArray {
+	if o := pseudoTypes[t.Name]; o != 0 && !t.IsArray {
 		return o
 	}
 	return c.TypeOID(t)
@@ -996,7 +996,7 @@ func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
 // BuiltinTypeName is the typname behind goopg's name for a built-in type that
 // can have values; "" for the others.
 func BuiltinTypeName(name string) string {
-	name = strings.ToLower(strings.TrimPrefix(name, "pg_catalog."))
+	name = strings.TrimPrefix(name, "pg_catalog.")
 	if a, ok := typeAliases[name]; ok {
 		name = a
 	}
@@ -1042,7 +1042,7 @@ func (c *Catalog) StoredTypeOID(name string) uint32 {
 	if t := c.TypeOID(catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: strings.HasSuffix(name, "[]")}); t != 0 {
 		return t
 	}
-	return pseudoTypes[strings.ToLower(name)]
+	return pseudoTypes[name]
 }
 
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not

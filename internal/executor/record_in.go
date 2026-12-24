@@ -128,7 +128,7 @@ func typedFieldInput(ctx *Context, typ catalog.Type, text string, pos int) (Datu
 		return NewStringDatum(text), nil
 	}
 	if isRegIdentifierTypeName(typ.Name) {
-		return regIdentifierInput(NewStringDatum(text), strings.ToLower(typ.Name), ctx, pos)
+		return regIdentifierInput(NewStringDatum(text), typ.Name, ctx, pos)
 	}
 	name := typ.Name
 	if strings.EqualFold(name, "char") && len(typ.Args) > 0 {
@@ -156,7 +156,7 @@ func enumInputType(ctx *Context, typeName string) (*catalog.EnumType, bool) {
 	if ctx == nil || typeName == "" || typeName == "text" {
 		return nil, false
 	}
-	if oid := catalog.TypeNameToOID(typeName); oid != catalog.OIDText || strings.EqualFold(typeName, "text") {
+	if oid := catalog.TypeNameToOID(typeName); oid != catalog.OIDText || typeName == "text" {
 		return nil, false
 	}
 	im, ok := underlyingInMemory(ctx.Catalog)
@@ -216,7 +216,7 @@ func arrayInElems(ctx *Context, elemType, text string, pos int) (string, error) 
 // castNeedsElementType tells whether the elements of an array have to be cast
 // from their type, because the text of one means another value in the type to.
 func castNeedsElementType(from, to string) bool {
-	switch canonicalNumberType(strings.TrimSuffix(strings.ToLower(from), "[]")) {
+	switch canonicalNumberType(strings.TrimSuffix(from, "[]")) {
 	case "float4":
 		return canonicalNumberType(to) == "float8" || isNumberBelowFloat(to)
 	case "float8", "numeric", "decimal":
@@ -276,7 +276,7 @@ func capitalizeDetail(s string) string {
 // casts (M0149-0046d). Built-in scalar names answer false without a catalog
 // lookup.
 func rangeColumnType(ctx *Context, typeName string) bool {
-	lower := strings.ToLower(strings.TrimSpace(typeName))
+	lower := strings.TrimSpace(typeName)
 	if _, ok := builtinRangeTypes[lower]; ok {
 		return true
 	}

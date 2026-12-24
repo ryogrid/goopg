@@ -49,7 +49,7 @@ func sessionClock(instant time.Time, ctx *Context) (time.Time, int) {
 }
 
 func isTimeOfDaySource(sourceType string) bool {
-	return strings.EqualFold(sourceType, "time") || strings.EqualFold(sourceType, "time without time zone")
+	return sourceType == "time" || sourceType == "time without time zone"
 }
 
 // timeToInterval is time_interval, the cast from time to interval.

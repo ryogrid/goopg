@@ -132,6 +132,29 @@ func (c *Catalog) ResolveOperator(op parser.OperatorName, args []Arg) (res *Oper
 	return res, nil
 }
 
+// OperandTypes resolves a built-in or user-defined operator for operands of the
+// given types: the types that make_op coerces them to, and the type of the result.
+func (c *Catalog) OperandTypes(op parser.OperatorName, types []uint32) (operands []uint32, ret uint32, err error) {
+	defer recoverUnresolved("operator "+op.String(), &err)
+	oid, ambiguous := c.selectOperator(op, types)
+	if oid == 0 {
+		return nil, 0, c.operatorError(op, types, ambiguous)
+	}
+	o := c.Oper(oid)
+	if o == nil {
+		Fail("its operand types or function")
+	}
+	operands = []uint32{o.Left, o.Right}
+	if len(types) == 1 {
+		operands = operands[1:]
+	}
+	ret, e := c.enforceGenericTypeConsistency(types, operands, o.Result, false)
+	if e != nil {
+		return nil, 0, e
+	}
+	return operands, ret, nil
+}
+
 // OperatorOfFunction is the name of a built-in operator that calls the built-in
 // function, or "".
 func (c *Catalog) OperatorOfFunction(oid uint32) string {

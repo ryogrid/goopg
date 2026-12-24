@@ -40,7 +40,7 @@ func jsonTypeOf(ctx *Context, typ catalog.Type) (jsonType, error) {
 		t.cat, t.elem = jsonArray, &elem
 		return t, err
 	}
-	switch strings.ToLower(typ.Name) {
+	switch typ.Name {
 	case "bool", "boolean":
 		t.cat = jsonBool
 	case "int2", "int4", "int8", "int", "integer", "smallint", "bigint", "numeric", "decimal",
@@ -107,7 +107,7 @@ func (t *jsonType) scalar(ctx *Context, d Datum) (text string, bare bool, err er
 		return xsdDatetime(outputTextStyled(ctx, t.typ, d, &st)), false, nil
 	case jsonOther:
 		// A literal or an expression whose type the planner does not know.
-		if t.typ.Name == "" || strings.EqualFold(t.typ.Name, "unknown") {
+		if t.typ.Name == "" || t.typ.Name == "unknown" {
 			switch d.Kind {
 			case KindInt, KindNumeric, KindBool:
 				k := jsonType{cat: jsonNumeric}
