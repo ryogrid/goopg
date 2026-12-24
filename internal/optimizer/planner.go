@@ -10000,7 +10000,14 @@ func buildWindowFunc(fc *parser.FuncCall, inputCtx *resolveContext, agg *aggrega
 		// windowFuncToAggregateCall), same as the ordinary (non-window)
 		// aggregate path — "unknown" here mirrors resolveExpr's default
 		// FuncCall handling for these same names.
-		return WindowFunc{pos: fc.Pos(), Name: name, Type: catalog.Type{Name: "unknown"}, Args: args, Filter: filterExpr, InputType: argType}, nil
+		outType := catalog.Type{Name: "unknown"}
+		if j, ok := JSONAggregate(name); ok {
+			if err := j.args(name, args, false, fc.Pos()); err != nil {
+				return WindowFunc{}, err
+			}
+			argType, outType = exprType(args[0]), j.resultType()
+		}
+		return WindowFunc{pos: fc.Pos(), Name: name, Type: outType, Args: args, Filter: filterExpr, InputType: argType}, nil
 	}
 }
 
@@ -11532,6 +11539,9 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
+		if err := jsonFunctionArgs(fc); err != nil {
+			return nil, err
+		}
 		return fc, nil
 	case *parser.ArrayConstructorExpr:
 		// ARRAY[e1, e2, ...] after GROUP BY — resolve each element
@@ -11779,6 +11789,9 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 			return nil, err
 		}
 		if err := coerceCommonTypeArgs(fc); err != nil {
+			return nil, err
+		}
+		if err := jsonFunctionArgs(fc); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -12081,7 +12094,9 @@ func isAggregateFuncName(fc *parser.FuncCall) bool {
 		"bit_and", "bit_or", "bit_xor",
 		// Miscellaneous aggregates
 		"string_agg", "array_agg", "json_agg", "jsonb_agg",
-		"json_object_agg", "jsonb_object_agg",
+		"json_agg_strict", "jsonb_agg_strict",
+		"json_object_agg", "json_object_agg_strict", "json_object_agg_unique", "json_object_agg_unique_strict",
+		"jsonb_object_agg", "jsonb_object_agg_strict", "jsonb_object_agg_unique", "jsonb_object_agg_unique_strict",
 		"xmlagg", "any_value",
 		// Ordered-set aggregates (only aggregate form, not window)
 		"percentile_cont", "percentile_disc", "mode":
@@ -12357,6 +12372,9 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		// mode() is a zero-arg ordered-set aggregate whose ordering comes
 		// entirely from WITHIN GROUP — skip the early return and fall through
 		// to WITHIN GROUP processing below. M0097-0035.
+		if j, ok := JSONAggregate(name); ok {
+			return AggregateCall{}, j.args(name, nil, false, fc.Pos())
+		}
 		if name != "mode" || len(fc.WithinGroup) == 0 {
 			return AggregateCall{
 				pos: fc.Pos(), Name: name, Distinct: fc.Distinct,
@@ -12752,6 +12770,26 @@ func buildAggregateCall(fc *parser.FuncCall, inputCtx *resolveContext, cat catal
 		}
 		// Extended aggregates (M0097-0007): accept but return null/stub type.
 		outType = catalog.Type{Name: "numeric"}
+	}
+	if j, ok := JSONAggregate(name); ok {
+		args := []Expr{argExpr}
+		if argExpr2 != nil {
+			args = append(args, argExpr2)
+		}
+		for i := 2; i < len(fc.Args); i++ {
+			extra, err := resolveExpr(fc.Args[i], inputCtx)
+			if err != nil {
+				return AggregateCall{}, err
+			}
+			args = append(args, extra)
+		}
+		if err := j.args(name, args, fc.Distinct, fc.Pos()); err != nil {
+			return AggregateCall{}, err
+		}
+		if argExpr = args[0]; j.Object {
+			argExpr2 = args[1]
+		}
+		outType = j.resultType()
 	}
 	// Resolve ORDER BY inside the aggregate call (e.g. array_agg(x ORDER BY y)).
 	var orderByKeys []SortKey
@@ -17088,7 +17126,11 @@ func expandQualifiedStarToRowExpr(star *parser.StarExpr, ctx *resolveContext) (*
 			rowType, rowName = b.rowTypeOf()
 		}
 	}
-	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType, RowTypeName: rowName}, nil
+	names := make([]string, len(colSchema))
+	for i, sc := range colSchema {
+		names[i] = sc.Name
+	}
+	return &RowExpr{pos: star.Pos(), Elems: elems, Types: types, RowTypeOID: rowType, RowTypeName: rowName, FieldNames: names}, nil
 }
 
 // rowTypeOf is the type of a whole row of b, its name as in the type of a column:
@@ -20413,6 +20455,9 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
+		if err := jsonFunctionArgs(fc); err != nil {
+			return nil, err
+		}
 		return fc, nil
 	case *parser.StarExpr:
 		// Unqualified * is not valid in expression context. A qualified t.* is a
@@ -21078,6 +21123,11 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 					e = &OuterColumnRef{pos: x.Pos(), Level: level, Index: b.offset + i, Name: c.Name, Type: c.Type, SourceTableIdx: b.sourceIdx}
 				}
 				row.Elems, row.Types = append(row.Elems, e), append(row.Types, exprType(e))
+				if i < 0 {
+					row.FieldNames = append(row.FieldNames, b.viewCols[-1-i].name)
+				} else {
+					row.FieldNames = append(row.FieldNames, b.table.Columns[i].Name)
+				}
 			}
 			return row, true, nil
 		}
@@ -21101,6 +21151,9 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		}
 		row := &RowExpr{pos: x.Pos(), Elems: elems, Types: types, NotNullElem: notNull}
 		row.RowTypeOID, row.RowTypeName = b.rowTypeOf()
+		for _, c := range b.table.Columns {
+			row.FieldNames = append(row.FieldNames, c.Name)
+		}
 		if b.base != nil {
 			for _, c := range b.table.Columns {
 				row.Aliases = append(row.Aliases, c.Name)
@@ -21112,6 +21165,7 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 		// The alias of a join is a row of its columns, no relation's (flatten_join_alias_vars).
 		row := &RowExpr{pos: x.Pos(), NotNullElem: -1}
 		for i, c := range u.table.Columns {
+			row.FieldNames = append(row.FieldNames, c.Name)
 			row.Elems = append(row.Elems, shiftMergedColumn(u.cols[i], at, level))
 			row.Types = append(row.Types, c.Type)
 		}
