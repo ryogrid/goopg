@@ -1274,6 +1274,16 @@ func convertStringBucketScales(lit, lo, hi string) (litN, loN, hiN float64) {
 // for equality. Returns the column ref and the constant side; ok
 // is false when the predicate isn't shaped that way.
 func normalizeColumnConst(l, r Expr) (*ColumnRef, Expr, bool) {
+	if cr, ok := l.(*ColumnRef); ok {
+		if lit := typedLiteralText(r); lit != nil {
+			return cr, lit, true
+		}
+	}
+	if cr, ok := r.(*ColumnRef); ok {
+		if lit := typedLiteralText(l); lit != nil {
+			return cr, lit, true
+		}
+	}
 	l, r = comparedOperand(l), comparedOperand(r)
 	if cr, ok := l.(*ColumnRef); ok && isConstExpr(r) {
 		return cr, r, true
@@ -1407,6 +1417,16 @@ func moneyCastLiteral(e Expr) (*StringConst, bool) {
 // normalizeColumnConst, but it also reports whether the column
 // was on the right (so callers can flip the operator).
 func normalizeColumnConstRange(l, r Expr) (*ColumnRef, Expr, bool, bool) {
+	if cr, ok := l.(*ColumnRef); ok {
+		if lit := typedLiteralText(r); lit != nil {
+			return cr, lit, false, true
+		}
+	}
+	if cr, ok := r.(*ColumnRef); ok {
+		if lit := typedLiteralText(l); lit != nil {
+			return cr, lit, true, true
+		}
+	}
 	l, r = comparedOperand(l), comparedOperand(r)
 	if cr, ok := l.(*ColumnRef); ok && isConstExpr(r) {
 		return cr, r, false, true

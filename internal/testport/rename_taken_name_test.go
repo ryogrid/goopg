@@ -35,7 +35,7 @@ func TestPort_RenameToTakenName(t *testing.T) {
 		{"ALTER TABLE t RENAME TO i", `relation "i" already exists`},
 		{"ALTER TABLE t RENAME TO te", `type "te" already exists`},
 		{"ALTER TABLE t RENAME a TO a", `column "a" of relation "kid" already exists`},
-		{"ALTER TABLE t RENAME CONSTRAINT ck TO ck", `constraint "ck" for relation "t" already exists`},
+		{"ALTER TABLE t RENAME CONSTRAINT ck TO ck", `constraint "ck" for relation "kid" already exists`},
 		{"ALTER TABLE t RENAME CONSTRAINT pk TO pk", `relation "pk" already exists`},
 		{"ALTER TABLE t RENAME CONSTRAINT pk TO ck", `constraint "ck" for relation "t" already exists`},
 		{"ALTER TYPE te RENAME TO te", `type "te" already exists`},

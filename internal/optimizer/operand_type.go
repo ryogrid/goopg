@@ -297,6 +297,14 @@ func MixedOperandType(l, r Expr) (to, lt, rt string) {
 // OperandsNeedCasts tells whether op compares or calculates with values of two
 // types that the planner casts.
 func OperandsNeedCasts(op parser.OpCode, l, r Expr) bool {
+	if isDateTimeComparison(op) {
+		lt, rt := scalarTypeName(l), scalarTypeName(r)
+		isText := func(t string) bool { return t == "text" || t == "varchar" || t == "bpchar" || t == "name" || t == "char" }
+		if openLiteral(l) != nil && rt != "" && !isText(rt) || openLiteral(r) != nil && lt != "" && !isText(lt) ||
+			lt != "" && rt != "" && isText(lt) != isText(rt) {
+			return true
+		}
+	}
 	to := mixedOperandType(scalarTypeName(l), scalarTypeName(r))
 	return to != "" && (isDateTimeComparison(op) || to == "float8")
 }
