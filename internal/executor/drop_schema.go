@@ -189,7 +189,14 @@ func (d *foreignDDL) registered(class, oid uint32, kind, schema, name string, un
 }
 
 func (d *foreignDDL) dropStatisticsObject(st *catalog.StatisticsObject) *dropObject {
-	return &dropObject{class: pgStatisticExtRelOID, oid: st.OID,
+	tbl, _ := d.im.LookupTableByOID(st.TableOID, d.dbOid)
+	var cols []int
+	for i := 0; tbl != nil && i < len(tbl.Columns); i++ {
+		if slices.Contains(st.Columns, tbl.Columns[i].Name) {
+			cols = append(cols, i+1)
+		}
+	}
+	return &dropObject{class: pgStatisticExtRelOID, oid: st.OID, table: tbl, cols: cols,
 		desc: "statistics object " + d.qualified(st.Schema, st.Name),
 		drop: func() error { return dropStatisticsObject(d.ctx, d.im, st) }}
 }

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/access/transam"
@@ -428,8 +429,9 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 	}
 	// Restore CHECK/FOREIGN KEY/NOT NULL constraint state ALTER TABLE DROP
 	// CONSTRAINT mutated in place, on the dropped-from table and any
-	// inheritance/partition child the cascade touched (M0143-0008b).
-	for _, e := range sess.TakePendingDropConstraintUndos() {
+	// inheritance/partition child the cascade touched (M0143-0008b). The last
+	// first: each has the state before its own change.
+	for _, e := range slices.Backward(sess.TakePendingDropConstraintUndos()) {
 		e.Table.CheckConstraints = e.CheckConstraints
 		e.Table.NamedChecks = e.NamedChecks
 		e.Table.ForeignKeys = e.ForeignKeys

@@ -20,6 +20,7 @@ type dropObject struct {
 	class, oid uint32
 	sub        int            // the column, 0 for the whole object
 	table      *catalog.Table // the relation, or the one the object belongs to
+	cols       []int          // columns of table, each of which takes the object along
 	desc       string         // getObjectDescription
 	auto       bool   // goes with what it depends on, unreported (a partition)
 	deps       func() []*dropObject
@@ -78,7 +79,8 @@ func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropT
 	}
 	return slices.DeleteFunc(list, func(t dropTarget) bool {
 		ofTable := t.obj.table != nil && (t.obj.sub != 0 || t.obj.oid != t.obj.table.OID)
-		return ofTable && seen[address{depClassClass, t.obj.table.OID, 0}] != nil
+		return ofTable && seen[address{depClassClass, t.obj.table.OID, 0}] != nil ||
+			slices.ContainsFunc(t.obj.cols, func(c int) bool { return seen[address{depClassClass, t.obj.table.OID, c}] != nil })
 	}), failure
 }
 
