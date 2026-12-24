@@ -33,7 +33,7 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 	}
 	return compareRowValues(op, left, right, func(i int) (Datum, Datum) {
 		return comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
-			declaredBpcharTypmod(leftElems[i]), 0, isBareStringLit(leftElems[i]), false)
+			declaredBpcharTypmod(leftElems[i]), 0, isUnknownOperand(leftElems[i]), false)
 	}, leftElems)
 }
 

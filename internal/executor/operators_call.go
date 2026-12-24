@@ -161,7 +161,7 @@ func (o *callOp) Next() (TupleSlot, error) {
 	// on `p(a int, OUT b int, c int)` bound c to the OUT placeholder NULL
 	// instead of 2 (review/260831-2 EO1-1).
 	for i := 0; i < len(r.ArgTypes); i++ {
-		declared := normalizeCatalogType(r.ArgTypes[i])
+		declared := parameterType(r.ArgTypes[i])
 		mode := "i"
 		if i < len(r.ArgModes) {
 			mode = r.ArgModes[i]

@@ -243,28 +243,33 @@ func runtimeArrayOperand(in *InExpr) bool {
 	if !in.Quantified || in.SplicedArray || in.Plan != nil || len(in.List) != 1 {
 		return false
 	}
-	return paramOfExpr(in.List[0]) != nil || arrayOfUnknownLength(in.List[0])
+	return runtimeArrayBase(in.List[0]) != nil || arrayOfUnknownLength(in.List[0])
 }
 
-// paramOfExpr is the parameter e consists of, below any casts.
-func paramOfExpr(e Expr) *ParamRef {
+// runtimeArrayBase is the parameter or the InitPlan output that e consists of,
+// below any casts, or nil.
+func runtimeArrayBase(e Expr) Expr {
 	for {
 		c, isCast := e.(*CastExpr)
 		if !isCast {
-			p, _ := e.(*ParamRef)
-			return p
+			break
 		}
 		e = c.Operand
 	}
+	if _, isParam := e.(*ParamRef); isParam || SublinkIsInitPlan(e) {
+		return e
+	}
+	return nil
 }
 
-// saopArrayKey is the one-entry key list of `col = ANY ($1)`: the array itself,
-// which the executor takes apart (SAOPArrayKey). ok is false if the elements
+// saopArrayKey is the one-entry key list of `col = ANY ($1)` and
+// `col = ANY ((SELECT array))`: the array itself, which the executor takes
+// apart (SAOPArrayKey). ok is false if the elements
 // are not of the column's type; PostgreSQL's cross-type operators are not
 // probed here.
 func saopArrayKey(col catalog.Column, e Expr) ([]Expr, bool) {
-	p := paramOfExpr(e)
-	if p == nil || col.Type.IsArray || isBpcharTypeName(col.Type.Name) || catalog.TypeNameToOID(col.Type.Name) == 0 {
+	base := runtimeArrayBase(e)
+	if base == nil || col.Type.IsArray || isBpcharTypeName(col.Type.Name) || catalog.TypeNameToOID(col.Type.Name) == 0 {
 		return nil, false
 	}
 	elem := ""
@@ -274,6 +279,11 @@ func saopArrayKey(col catalog.Column, e Expr) ([]Expr, bool) {
 			return nil, false
 		}
 		elem = name
+	} else if p, isParam := base.(*ParamRef); !isParam {
+		t := exprType(e)
+		if elem = strings.TrimSuffix(t.Name, "[]"); elem == t.Name && !t.IsArray {
+			return nil, false
+		}
 	} else {
 		if t := p.Type; t.IsArray {
 			elem = t.Name
@@ -297,13 +307,14 @@ func saopArrayKey(col catalog.Column, e Expr) ([]Expr, bool) {
 // SAOPArrayKey reports that the only key of a ScalarArrayOp probe on a column
 // that is no array is itself the array (saopArrayKey).
 func SAOPArrayKey(keys []Expr) bool {
-	if len(keys) != 1 || paramOfExpr(keys[0]) == nil {
+	if len(keys) != 1 || runtimeArrayBase(keys[0]) == nil {
 		return false
 	}
 	if c, isCast := keys[0].(*CastExpr); isCast {
 		return strings.HasSuffix(strings.TrimSpace(c.TargetType), "[]")
 	}
-	return keys[0].(*ParamRef).Type.IsArray
+	t := exprType(keys[0])
+	return t.IsArray || strings.HasSuffix(t.Name, "[]")
 }
 
 // arrayLiteralElements is saopElementsFor over the operand's type; the

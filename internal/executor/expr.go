@@ -774,7 +774,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isComparisonOpCode(x.Op) && textShapeAmbiguous(left, right) &&
 			exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right) {
 			return binaryTextComparison(x.Op, left, right, declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
-				isBareStringLit(x.Left), isBareStringLit(x.Right)), nil
+				isUnknownOperand(x.Left), isUnknownOperand(x.Right)), nil
 		}
 		// pg_lsn arithmetic/comparison: detect KindString "X/Y" pattern.
 		if (left.Kind == KindString && looksLikePgLSN(left.StringValue())) ||
@@ -801,7 +801,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		}
 		left, right = concatOperandsAsText(x.Op, left, right, lbp, rbp)
 		left, right = comparisonOperandsAsBpchar(x.Op, left, right, lbp, rbp,
-			isBareStringLit(x.Left), isBareStringLit(x.Right))
+			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		var result Datum
 		if x.Op == parser.OpConcat {
 			// `||` resolved from the static operand types (M0146-0074);
@@ -918,7 +918,7 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		// compare on their bcTruelen images here too.
 		lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv,
 			declaredBpcharTypmod(x.Left), declaredBpcharTypmod(x.Right),
-			isBareStringLit(x.Left), isBareStringLit(x.Right))
+			isUnknownOperand(x.Left), isUnknownOperand(x.Right))
 		plain := textShapeAmbiguous(lv, rv) && exprIsCharacterString(x.Left) && exprIsCharacterString(x.Right)
 		return evalIsDistinctFrom(lv, rv, x.Negated, plain)
 	}
@@ -5672,6 +5672,7 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 		return d, nil
 	}
 	t := strings.TrimSpace(targetType)
+	quoted := strings.HasPrefix(t, `"`)
 	t = strings.Trim(t, `"`)
 	t = strings.ToLower(t)
 	isArray := strings.HasSuffix(t, "[]")
@@ -5687,6 +5688,9 @@ func CoerceParamToDeclaredType(d Datum, targetType string, ctx *Context) (Datum,
 		t = t[:i]
 	}
 	t = strings.TrimSpace(t)
+	if !quoted && (t == "char" || t == "character") {
+		t = "bpchar" // of any length; only "char" with quotes is the one-byte type
+	}
 	if !isArray && d.Kind == KindString && ctx != nil && isRegIdentifierTypeName(t) {
 		return regIdentifierInput(d, t, ctx, 0)
 	}
@@ -9841,7 +9845,7 @@ func evalInExprScalarRow(x *optimizer.InExpr, slot SlotView, ctx *Context) (Datu
 		return Datum{}, err
 	}
 	opBP := declaredBpcharTypmod(x.Operand)
-	opLit := isBareStringLit(x.Operand)
+	opLit := isUnknownOperand(x.Operand)
 	if operandNull {
 		if len(values) == 0 {
 			// Vacuous quantification over an empty list.
@@ -10076,7 +10080,7 @@ func evalRowConstructorInExpr(x *optimizer.InExpr, rowOp *optimizer.RowExpr, slo
 			}
 			return comparisonOperandsAsBpchar(parser.OpEq, leftElems[i], rightRow[i],
 				declaredBpcharTypmod(rowOp.Elems[i]), rbp,
-				isBareStringLit(rowOp.Elems[i]), false)
+				isUnknownOperand(rowOp.Elems[i]), false)
 		}, rowOp.Elems)
 		if err != nil {
 			return Datum{}, err
@@ -10338,18 +10342,18 @@ func inListItemsEval(x *optimizer.InExpr, slot SlotView, ctx *Context) ([]Datum,
 				bp = 1
 			}
 		}
-		lit := isBareStringLit(x.List[0])
+		lit := isUnknownOperand(x.List[0])
 		for i := range itemBP {
 			itemBP[i], itemLit[i] = bp, lit
 		}
 	case len(values) == len(x.List):
 		for i, e := range x.List {
 			itemBP[i] = declaredBpcharTypmod(e)
-			itemLit[i] = isBareStringLit(e)
+			itemLit[i] = isUnknownOperand(e)
 		}
 	case len(x.List) == 1:
 		bp := declaredBpcharTypmod(x.List[0])
-		lit := isBareStringLit(x.List[0])
+		lit := isUnknownOperand(x.List[0])
 		for i := range itemBP {
 			itemBP[i] = bp
 			itemLit[i] = lit
@@ -11312,7 +11316,7 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 	opLit := false
 	if hasOperand {
 		opBP = declaredBpcharTypmod(x.Operand)
-		opLit = isBareStringLit(x.Operand)
+		opLit = isUnknownOperand(x.Operand)
 	}
 	for _, w := range x.Whens {
 		whenVal, err := evalExprSlot(w.When, slot, ctx)
@@ -11322,7 +11326,7 @@ func evalCaseExpr(x *optimizer.CaseExpr, slot SlotView, ctx *Context) (Datum, er
 		var matched bool
 		if hasOperand {
 			o, vv := comparisonOperandsAsBpchar(parser.OpEq, operand, whenVal,
-				opBP, declaredBpcharTypmod(w.When), opLit, isBareStringLit(w.When))
+				opBP, declaredBpcharTypmod(w.When), opLit, isUnknownOperand(w.When))
 			eq, err := compareEq(o, vv)
 			if err != nil {
 				return Datum{}, err
@@ -11540,6 +11544,15 @@ func isBareStringLit(e optimizer.Expr) bool {
 	return ok && sc.IsUntyped()
 }
 
+// isUnknownOperand reports whether e has the type unknown for a comparison: a
+// bare literal, or a parameter whose type nobody declared.
+func isUnknownOperand(e optimizer.Expr) bool {
+	if p, ok := e.(*optimizer.ParamRef); ok {
+		return !p.Type.IsArray && (p.Type.Name == "" || p.Type.Name == optimizer.UnknownTypeName)
+	}
+	return isBareStringLit(e)
+}
+
 // bpcharCatalogType reports whether a catalog.Type names the bpchar
 // family — the plan-schema twin of declaredBpcharTypmod's name check,
 // used where only a plan output column (no expression) remains, e.g.
@@ -11666,6 +11679,15 @@ func declaredBpcharTypmod(e optimizer.Expr) int64 {
 		name = n.Type.Name
 		if len(n.Type.Args) > 0 {
 			typmod = n.Type.Args[0]
+		}
+	case *optimizer.ParamRef, *optimizer.SubqueryExpr, *optimizer.CaseExpr:
+		t, ok := optimizer.ExprResultType(e)
+		if !ok || t.IsArray {
+			return 0
+		}
+		name = t.Name
+		if len(t.Args) > 0 {
+			typmod = t.Args[0]
 		}
 	case *optimizer.CastExpr:
 		name = n.TargetType
@@ -21894,7 +21916,7 @@ func evalRecordInList(x *optimizer.InExpr, slot SlotView, ctx *Context) (d Datum
 // normalisation: each pair of a row comparison resolves under its own type rule,
 // as scalar `=`.
 func compareRowPair(l, r optimizer.Expr, lv, rv Datum) (int, error) {
-	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isBareStringLit(l), isBareStringLit(r))
+	lv, rv = comparisonOperandsAsBpchar(parser.OpEq, lv, rv, declaredBpcharTypmod(l), declaredBpcharTypmod(r), isUnknownOperand(l), isUnknownOperand(r))
 	return compareDatumPlain(lv, rv, 0, textShapeAmbiguous(lv, rv) && exprIsCharacterString(l) && exprIsCharacterString(r))
 }
 
