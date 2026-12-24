@@ -307,18 +307,18 @@ func (s *searchCtx) foreignMember(parent, scan *RelOptInfo, fs *ForeignScan, qua
 		pk.Expr = e
 		c.QueryPathkeys = append(c.QueryPathkeys, pk)
 	}
-	var from map[*restrictInfo]*restrictInfo
-	if s.nrels > 1 && s.clauses != nil {
-		c.search, from = s.joinClausesOf(parent, m)
-		for own, ri := range from {
-			back[own.leftKey], back[own.rightKey] = ri.leftKey, ri.rightKey
-		}
-	}
 	if err := c.setForeignSize(); err != nil {
 		return nil, err
 	}
 	scan.foreign = c
 	return func() error {
+		var from map[*restrictInfo]*restrictInfo
+		if s.nrels > 1 && s.clauses != nil {
+			c.search, from = s.joinClausesOf(parent, m)
+			for own, ri := range from {
+				back[own.leftKey], back[own.rightKey] = ri.leftKey, ri.rightKey
+			}
+		}
 		if err := c.setForeignPathlist(); err != nil {
 			return err
 		}

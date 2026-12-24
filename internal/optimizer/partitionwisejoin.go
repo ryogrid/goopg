@@ -124,6 +124,9 @@ func (s *searchCtx) appendChildRel(parent *RelOptInfo, member Node, restrict *Fi
 // the 10-page estimate (M0148-0001c3a10 slice 6, regress aggregates' p_t1).
 func childScanRows(member Node, tbl *catalog.Table) int64 {
 	if scan := leafBaseScan(memberScanRoot(member)); scan != nil {
+		if fs, ok := scan.(*ForeignScan); ok && fs.Rels == nil && fs.sized != nil {
+			return int64(fs.sized.Tuples) // its rows are those that the server's conditions leave
+		}
 		if r := EstimateRows(scan); r >= 1 {
 			return r
 		}
@@ -132,6 +135,14 @@ func childScanRows(member Node, tbl *catalog.Table) int64 {
 		return r
 	}
 	return 1
+}
+
+// memberTuples is rel->tuples of the member rel of an appendrel, which scans tbl.
+func (rel *RelOptInfo) memberTuples(member Node, tbl *catalog.Table) int64 {
+	if rel.memberScan != nil && rel.memberScan.foreign != nil {
+		return int64(rel.memberScan.foreign.Tuples)
+	}
+	return childScanRows(member, tbl)
 }
 
 // membersCarryFilters reports whether any appendrel member's scan already
@@ -363,28 +374,12 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		if !unrestricted && !foreign && exprHasOuterRef(f.Predicate) {
 			continue
 		}
-		children := make([]*Path, 0, len(members))
-		childRels := make([]*RelOptInfo, 0, len(members))
-		fills := make([]map[int]Expr, 0, len(members))
-		ok := true
-		paths := make([]func() bool, 0, len(members))
-		for j, m := range members {
-			var c *RelOptInfo
-			var fill map[int]Expr
-			pathlist := func() bool { return true }
-			if top, isProject := m.(*Project); ps != nil && !foreign && isProject && isTableoidWrapper(top) {
-				c, fill = s.appendChildRel(rel, m, f, so.Output(), s.relInfos[i], ps.parts[j])
-			} else {
-				c, pathlist = s.memberRel(rel, m, f, so.Output(), s.relInfos[i])
-			}
-			if c == nil {
-				ok = false
-				break
-			}
-			paths = append(paths, pathlist)
-			childRels = append(childRels, c)
-			fills = append(fills, fill)
+		sized := s.sizedMembers[rel]
+		if sized == nil {
+			sized = s.sizeAppendMembers(i, rel, so, f, ps, members)
 		}
+		children := make([]*Path, 0, len(members))
+		childRels, fills, paths, ok := sized.rels, sized.fills, sized.paths, sized.ok
 		// set_append_rel_pathlist comes after set_append_rel_size.
 		for j := 0; ok && j < len(childRels); j++ {
 			var best *Path
@@ -399,10 +394,7 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		}
 		if foreign {
 			// The appendrel's own plan was priced without the wrapper.
-			rel.Pathlist, rel.Rows = nil, 0
-			for _, c := range childRels {
-				rel.Rows += c.Rows
-			}
+			rel.Pathlist = nil
 		}
 		if !unrestricted || foreign {
 			pa := newPartitionwiseAppendPath(rel, children, s.cp)
@@ -445,6 +437,77 @@ func (s *searchCtx) addAppendRelChildPaths(cat catalog.Catalog) {
 		}
 		setCheapest(rel)
 	}
+}
+
+// sizedAppend has the relations of the members of an appendrel and what adds
+// their paths; not ok if a wrapper refused.
+type sizedAppend struct {
+	rels  []*RelOptInfo
+	fills []map[int]Expr
+	paths []func() bool
+	ok    bool
+}
+
+// sizeForeignAppendRels is set_append_rel_size for the relations with foreign
+// members. It comes before all paths, as a join selectivity is computed once and
+// reads the sizes of both sides.
+func (s *searchCtx) sizeForeignAppendRels(cat catalog.Catalog) {
+	if st := planStateOf(cat); st == nil || !st.foreignLeaves || s.cp.keepAppendRelsWhole {
+		return
+	}
+	if s.cat == nil {
+		s.cat = cat
+	}
+	for i, rel := range s.levelRels(1) {
+		if i >= len(s.relInfos) {
+			break
+		}
+		ps := relPartScheme(rel)
+		so, f := appendRelLeaf(rel)
+		if so == nil {
+			continue
+		}
+		members, _ := childMembers(so)
+		if len(members) < 2 || ps != nil && len(members) != len(ps.parts) || !slices.ContainsFunc(members, isForeignMember) {
+			continue
+		}
+		if s.sizedMembers == nil {
+			s.sizedMembers = map[*RelOptInfo]*sizedAppend{}
+		}
+		s.sizedMembers[rel] = s.sizeAppendMembers(i, rel, so, f, ps, members)
+	}
+}
+
+// sizeAppendMembers makes the relations of the members. With a foreign one among
+// them they give the size of rel, the statistics of the parent do not.
+func (s *searchCtx) sizeAppendMembers(i int, rel *RelOptInfo, so *SetOp, f *Filter, ps *partScheme, members []Node) *sizedAppend {
+	out := &sizedAppend{}
+	foreign := slices.ContainsFunc(members, isForeignMember)
+	tuples, rows := 0.0, 0.0
+	for j, m := range members {
+		var c *RelOptInfo
+		var fill map[int]Expr
+		pathlist := func() bool { return true }
+		if top, isProject := m.(*Project); ps != nil && !foreign && isProject && isTableoidWrapper(top) {
+			c, fill = s.appendChildRel(rel, m, f, so.Output(), s.relInfos[i], ps.parts[j])
+		} else {
+			c, pathlist = s.memberRel(rel, m, f, so.Output(), s.relInfos[i])
+		}
+		if c == nil {
+			return out
+		}
+		out.rels, out.fills, out.paths = append(out.rels, c), append(out.fills, fill), append(out.paths, pathlist)
+		rows += c.Rows
+		if tbl := memberTable(m); tbl != nil {
+			tuples += float64(c.memberTuples(m, tbl))
+		}
+	}
+	out.ok = true
+	if foreign {
+		rel.Rows = rows
+		s.relInfos[i].baseRows, s.relInfos[i].filteredRows = int64(tuples), int64(rows)
+	}
+	return out
 }
 
 // addOrderedAppendRelChildPath is generate_orderedappend_paths' plain-Append

@@ -633,6 +633,12 @@ func baseColumnOfTable(scan Node, tbl *catalog.Table, uniq [][]string, idx int) 
 			ref.rawRows = float64(foreignRowsGuess(fs.Table))
 		}
 	}
+	if fs, ok := scan.(*ForeignScan); ok && fs.sized != nil {
+		ref.rawRows = fs.sized.Tuples
+		if ref.stats != nil {
+			ref.ndistinct = int64(ref.stats.ResolvedNDistinct(ref.rawRows))
+		}
+	}
 	// take2 P1-19: `get_variable_numdistinct`'s isunique branch
 	// (selfuncs.c:6332) — "assume it is unique no matter what pg_statistic
 	// says". `examine_variable` sets `vardata->isunique` from

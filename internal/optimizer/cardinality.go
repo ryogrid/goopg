@@ -2740,6 +2740,13 @@ func relFilteredRowsWalk(n, rel Node) (rows float64, found, sealed bool) {
 	}
 
 	switch x := n.(type) {
+	case *ForeignScan: // a join of the server
+		for _, base := range x.Rels {
+			if Node(base) == rel && base.sized != nil {
+				return base.sized.Rel.Rows, true, true
+			}
+		}
+		return 0, false, false
 	case *Filter:
 		return passthrough(x.Child)
 	case *Project:
