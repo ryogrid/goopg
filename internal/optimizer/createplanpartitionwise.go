@@ -52,7 +52,11 @@ func createPartitionwiseAppendPlan(p *Path) (Node, outputLayout) {
 		// Slice 5: the merge compares the children's rows on the pathkeys,
 		// read from the Append's layout every child is projected to.
 		index := lay.bindingIndex()
-		for _, pk := range p.Pathkeys {
+		keys := p.Pathkeys
+		if p.mergeKeys != nil {
+			keys = p.mergeKeys
+		}
+		for _, pk := range keys {
 			e := translateToLayout("merge append key", pk.Expr, lay, index)
 			mergeKeys = append(mergeKeys, SortKey{Expr: e, Desc: !pk.SortAsc, NullsFirst: pk.NullsFirst})
 		}

@@ -891,6 +891,9 @@ func (prob *joinlistProblem) searchOneProblem(items []joinlistRel, tupleFraction
 		}
 		return SchemaColumn{}, false
 	}
+	if s.cp.enablePartitionwiseAggregate {
+		s.partitionOf(p.Rel) // of a single table; that of a join is known
+	}
 	node := createPlanAtSearchRootRange(p, base, width, fill)
 	// M0146-0148: the sub-problem's ordered runner-up paths, rebuilt on
 	// demand by the enclosing problem (baseRelInfo.subproblemAlts).

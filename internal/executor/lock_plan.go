@@ -212,6 +212,9 @@ func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optim
 		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {
 			ps.EnablePartitionwiseJoin = v == "on"
 		}
+		if v, ok := ctx.GetSetting("enable_partitionwise_aggregate"); ok {
+			ps.EnablePartitionwiseAggregate = v == "on"
+		}
 	}
 	node, err := optimizer.PlanWithSettings(stmt, cat, ps)
 	if err != nil {

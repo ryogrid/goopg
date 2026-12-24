@@ -201,6 +201,9 @@ type Path struct {
 	// addMergeAppendRelChildPaths); children that do not deliver the
 	// ordering are PathSort paths.
 	pwMerge bool
+	// mergeKeys are the keys of a pwMerge in the columns of its children, if
+	// Pathkeys are in others.
+	mergeKeys []PathKey
 	// paramSink is set, only while a nested loop lowers a parameterised join
 	// inner (createNestLoopParamJoinPlan, M0146-0049d3), on every
 	// parameterised path of that inner; createPlanNode records each
@@ -629,6 +632,9 @@ type RelOptInfo struct {
 	pathkeyClass func(a, b Expr) bool
 	// foreign is set for a relation its foreign-data wrapper plans.
 	foreign *FdwRelContext
+	// memberForeign is the foreign side of the partition that is the input of an
+	// aggregate (partitionwiseagg.go).
+	memberForeign *foreignPart
 	// part is the partitioning, once partKnown is set (partitionOf).
 	part      *relPartition
 	partKnown bool

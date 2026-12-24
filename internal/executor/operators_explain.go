@@ -2112,7 +2112,12 @@ func aggGroupKeyText(p *optimizer.Aggregate, gi int, reg *subPlanReg, qualify bo
 	keyExpr := p.GroupExprs[gi]
 	if p.Mode == optimizer.AggModeFinal {
 		if partial := partialAggregateBelow(p.Child); finalizeGroupPairs(p, partial, gi) {
-			return aggGroupKeyText(partial, gi, reg, qualify)
+			s := aggGroupKeyText(partial, gi, reg, qualify)
+			_, column := partial.GroupExprs[gi].(*optimizer.ColumnRef)
+			if !column && keyChildPassesThrough(p.Child) && !keyChildPassesThrough(partial.Child) {
+				s = forceParen(s) // the Partial computes it
+			}
+			return s
 		}
 	}
 	if _, ok := keyExpr.(*optimizer.ColumnRef); ok {
@@ -2170,6 +2175,8 @@ func partialAggregateBelow(n optimizer.Node) *optimizer.Aggregate {
 			n = x.Child
 		case *optimizer.IncrementalSort:
 			n = x.Child
+		case *optimizer.SetOp: // the partitions, grouped partially
+			n = x.Left
 		default:
 			return nil
 		}

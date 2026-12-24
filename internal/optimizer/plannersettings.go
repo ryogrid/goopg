@@ -173,6 +173,9 @@ type PlannerSettings struct {
 	// M0148-0001c3a9). Off by default, as in PG.
 	EnablePartitionwiseJoin bool
 
+	// EnablePartitionwiseAggregate is `enable_partitionwise_aggregate`.
+	EnablePartitionwiseAggregate bool
+
 	// EnablePartitionPruning is `enable_partition_pruning`: whether partitions
 	// that hold no row a condition is true for are left out.
 	EnablePartitionPruning bool
@@ -372,6 +375,7 @@ func (ps PlannerSettings) costParams() costParams {
 		enableGatherMerge: ps.EnableGatherMerge,
 		enableMemoize:   ps.EnableMemoize,
 		enablePartitionwiseJoin: ps.EnablePartitionwiseJoin && !ps.KeepAppendRelsWhole,
+		enablePartitionwiseAggregate: ps.EnablePartitionwiseAggregate && !ps.KeepAppendRelsWhole,
 		keepAppendRelsWhole:     ps.KeepAppendRelsWhole,
 		enableMaterial:  ps.EnableMaterial,
 		geqo:            ps.Geqo,

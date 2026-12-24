@@ -67,7 +67,7 @@ func (s *searchCtx) partitionOf(rel *RelOptInfo) *relPartition {
 	} else if scan, _, ok := scanLeafFor(rel.baseLeaf); ok {
 		alias = scan.alias
 	}
-	if s.neededCols[neededWholeRowKey(alias)] {
+	if s.nrels > 1 && s.neededCols[neededWholeRowKey(alias)] {
 		return nil // consider_partitionwise_join
 	}
 	ps := relPartScheme(rel)
@@ -485,17 +485,22 @@ func (s *searchCtx) addPartitionwiseJoinPaths(joinrel *RelOptInfo) {
 		// relation are dropped where the target list is put on.
 		joinrel.Pathlist = nil
 	}
+	s.addMemberAppends(joinrel, p.parents, rels, fills)
+}
+
+// addMemberAppends is add_paths_to_append_rel for rel, whose partitions are rels.
+func (s *searchCtx) addMemberAppends(rel *RelOptInfo, parents []*SetOp, rels []*RelOptInfo, fills []map[int]Expr) {
 	add := func(pick func(*RelOptInfo) *Path) {
 		children := make([]*Path, len(rels))
 		for i, r := range rels {
 			children[i] = pick(r)
 		}
-		pa := newPartitionwiseAppendPath(joinrel, children, s.cp)
-		pa.pwParents, pa.pwFills = p.parents, fills
-		addPath(joinrel, pa, "partitionwise-join")
+		pa := newPartitionwiseAppendPath(rel, children, s.cp)
+		pa.pwParents, pa.pwFills = parents, fills
+		addPath(rel, pa, "partitionwise-append")
 	}
 	add(cheapestUnparameterized)
-	if joinrel.ConsiderStartup {
+	if rel.ConsiderStartup {
 		add(func(r *RelOptInfo) *Path {
 			best := cheapestUnparameterized(r)
 			f := s.tupleFraction
@@ -513,6 +518,6 @@ func (s *searchCtx) addPartitionwiseJoinPaths(joinrel *RelOptInfo) {
 	for _, keys := range s.childOrderings(rels) {
 		// An Append in the order of the partitions is for base relations only
 		// (generate_orderedappend_paths).
-		s.addMergeAppendRelChildPaths(joinrel, p.parents, rels, fills, keys)
+		s.addMergeAppendRelChildPaths(rel, parents, rels, fills, keys)
 	}
 }

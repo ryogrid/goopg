@@ -92,6 +92,8 @@ type costParams struct {
 	enableMemoize bool
 	// enablePartitionwiseJoin is PlannerSettings.EnablePartitionwiseJoin.
 	enablePartitionwiseJoin bool
+	// enablePartitionwiseAggregate is PlannerSettings.EnablePartitionwiseAggregate.
+	enablePartitionwiseAggregate bool
 	// keepAppendRelsWhole is PlannerSettings.KeepAppendRelsWhole.
 	keepAppendRelsWhole bool
 	// enableMaterial is `enable_material`, a GENERATION gate in PG: the

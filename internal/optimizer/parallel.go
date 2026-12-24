@@ -2509,7 +2509,7 @@ func StripGather(n Node) Node {
 	case *Aggregate:
 		// The split shape, folded back before the generic single-child arm can
 		// see the Gather underneath it.
-		if x.Mode == AggModeFinal && x.PartialSource != nil {
+		if x.Mode == AggModeFinal && x.PartialSource != nil && !finalOverPartitions(x) {
 			src := x.PartialSource
 			c := *x
 			c.Mode = AggModeSimple

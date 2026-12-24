@@ -1,0 +1,353 @@
+package optimizer
+
+import (
+	"slices"
+
+	"github.com/goopg/goopg/internal/catalog"
+)
+
+// Grouping partition by partition, with enable_partitionwise_aggregate:
+// create_partitionwise_grouping_paths (planner.c). If GROUP BY has the partition
+// keys, a group is in one partition only, and the grouped partitions are
+// appended. Otherwise each partition is aggregated partially, and a Finalize
+// Aggregate stands above their Append.
+
+// partGrouping is the grouping of one partition: its input, and the paths of the
+// result as finished plans in the columns of the aggregate.
+type partGrouping struct {
+	spec *Aggregate
+	rel  *RelOptInfo
+}
+
+// partitionedInput is the partitioned relation that is all of the input n of an
+// aggregate.
+func partitionedInput(n Node) *RelOptInfo {
+	for {
+		if s, ok := n.(searchRootNode); ok && s.isFromJoinSearch() {
+			if rel := s.searchedRel(); rel != nil && rel.part != nil {
+				return rel
+			}
+			return nil
+		}
+		p, ok := n.(*Project)
+		if !ok {
+			return nil
+		}
+		n = p.Child
+	}
+}
+
+// addPartitionwiseGroupingPaths adds to grouped the paths that group the
+// partitions of the input of agg. It reports whether there are any.
+func addPartitionwiseGroupingPaths(grouped *RelOptInfo, agg *Aggregate, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings, tupleFraction float64) (bool, error) {
+	if !ps.EnablePartitionwiseAggregate || agg.GroupingSets != nil || len(agg.GroupingMasks) > 0 {
+		return false, nil
+	}
+	input := partitionedInput(agg.Child)
+	if input == nil {
+		return false, nil
+	}
+	live := 0
+	for _, m := range input.part.members {
+		if m != nil {
+			live++
+		}
+	}
+	if live < 2 {
+		return false, nil // the Append would not be there
+	}
+	having, copied := copyColumns(having)
+	if !copied {
+		return false, nil
+	}
+	full := groupedByPartition(agg, input.part)
+	split := !full && (aggregateSplitIsSafe(agg) || len(agg.Aggs) == 0)
+	if !full && !split {
+		return false, nil
+	}
+	parent := newRelOptInfo(0, 0, grouped.Width)
+	parent.NCols, parent.AvgVarBytes = grouped.NCols, grouped.AvgVarBytes
+	parent.ConsiderStartup = tupleFraction > 0
+	parent.baseLeaf = agg // the columns of the paths
+	var rels []*RelOptInfo
+	for _, m := range input.part.members {
+		if m == nil {
+			continue
+		}
+		g := newPartGrouping(agg, input, m, split)
+		if g == nil {
+			return false, nil
+		}
+		g.rel.ConsiderStartup = parent.ConsiderStartup
+		if err := g.addPaths(m, having, cat, cp, ps); err != nil {
+			return false, err
+		}
+		if len(g.rel.Pathlist) == 0 {
+			return false, nil
+		}
+		setCheapest(g.rel)
+		parent.Rows += g.rel.CheapestTotal.Rows
+		rels = append(rels, g.rel)
+	}
+	s := &searchCtx{nrels: 2, cp: cp, cat: cat, tupleFraction: tupleFraction}
+	s.addMemberAppends(parent, nil, rels, nil)
+	if full {
+		// These come first in PostgreSQL, and so win a tie.
+		others := grouped.Pathlist
+		grouped.Pathlist = nil
+		for _, p := range parent.Pathlist {
+			p.mergeKeys, p.Pathkeys = p.Pathkeys, inputGroupKeys(agg, p.Pathkeys)
+			addPath(grouped, p, "partitionwise-grouping")
+		}
+		for _, p := range others {
+			addPath(grouped, p, "grouping")
+		}
+	} else {
+		setCheapest(parent)
+		addFinalGroupingPaths(grouped, parent, agg, cp, ps)
+	}
+	setCheapest(grouped)
+	return true, nil
+}
+
+// groupedByPartition is group_by_has_partkey.
+func groupedByPartition(agg *Aggregate, part *relPartition) bool {
+	keys := slices.Clone(agg.GroupExprs)
+	schema := agg.Child.Output()
+	for _, i := range agg.PrunedGroupInputs {
+		if i >= 0 && i < len(schema) {
+			c := schema[i]
+			keys = append(keys, &ColumnRef{Index: i, Name: c.Name, Type: c.Type, SourceTableIdx: c.SourceTableIdx})
+		}
+	}
+	for n := agg.Child; ; {
+		p, ok := n.(*Project)
+		if !ok || p.isFromJoinSearch() {
+			break
+		}
+		for i := range keys {
+			if keys[i] != nil {
+				if keys[i], ok = replaceColumns(keys[i], p.Targets); !ok {
+					keys[i] = nil
+				}
+			}
+		}
+		n = p.Child
+	}
+	for k, list := range part.keys {
+		if !part.ps.groupsByCollation(k) || !slices.ContainsFunc(keys, func(e Expr) bool { return e != nil && hasKeyExpr(list, e) }) {
+			return false
+		}
+	}
+	return true
+}
+
+// groupsByCollation reports that values which are equal by the collation of key k
+// itself, which a GROUP BY uses, are in one partition.
+func (ps *partScheme) groupsByCollation(k int) bool {
+	named := sliceAt(ps.parent.PartitionKeyCollations, k)
+	return named == "" || ps.keyPos[k] >= 0 && sameCollation(named, ps.parent.Columns[ps.keyPos[k]].Collation)
+}
+
+// newPartGrouping is the grouping of the partition m of input, which is all of
+// the input of agg; nil if its rows cannot be shown in the columns of agg.Child.
+func newPartGrouping(agg *Aggregate, input *RelOptInfo, m *relMember, partial bool) *partGrouping {
+	rel := *input
+	rel.part, rel.foreign, rel.PartialPathlist = nil, nil, nil
+	rel.Rows, rel.Pathlist, rel.memberForeign = m.rel.Rows, nil, m.foreign
+	for _, p := range m.rel.Pathlist {
+		if p == nil || p.RequiredOuter != 0 {
+			continue
+		}
+		w := newPartitionwiseAppendPath(&rel, []*Path{p}, costParams{})
+		w.pwParents, w.pwFills = input.part.parents, []map[int]Expr{m.fill}
+		w.Cost, w.Pathkeys, w.ParallelSafe = p.Cost, p.Pathkeys, p.ParallelSafe
+		rel.Pathlist = append(rel.Pathlist, w)
+	}
+	if len(rel.Pathlist) == 0 {
+		return nil
+	}
+	setCheapest(&rel)
+	child := searchedCandidateInput(agg.Child, rel.CheapestTotal)
+	if child == nil {
+		return nil
+	}
+	spec, ok := agg.copyOver(child)
+	if !ok {
+		return nil
+	}
+	if partial {
+		spec.Mode, spec.PartialEmit = AggModePartial, true
+	}
+	out := newRelOptInfo(0, 0, 0)
+	sizeGroupingRelFromAgg(out, spec)
+	out.baseLeaf = spec
+	return &partGrouping{spec: spec, rel: out}
+}
+
+// copyColumns is e with column references of its own. It fails for a subquery
+// that reads the row: its plan cannot be in several places.
+func copyColumns(e Expr) (Expr, bool) {
+	if e == nil {
+		return nil, true
+	}
+	if !onlyInitPlans(e) {
+		return nil, false
+	}
+	return cloneExprRefs(e, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
+		if c, ok := x.(*ColumnRef); ok {
+			cp := *c
+			return &cp
+		}
+		return x
+	}})
+}
+
+// copyOver is the same aggregate over another input with the same columns.
+func (n *Aggregate) copyOver(child Node) (*Aggregate, bool) {
+	out := *n
+	out.Child = child
+	good := true
+	move := func(e Expr) Expr {
+		c, ok := copyColumns(e)
+		good = good && ok
+		return c
+	}
+	list := func(in []Expr) []Expr {
+		in = slices.Clone(in)
+		for i := range in {
+			in[i] = move(in[i])
+		}
+		return in
+	}
+	keys := func(in []SortKey) []SortKey {
+		in = slices.Clone(in)
+		for i := range in {
+			in[i].Expr = move(in[i].Expr)
+		}
+		return in
+	}
+	out.GroupExprs, out.Passthrough = list(n.GroupExprs), list(n.Passthrough)
+	out.Aggs = slices.Clone(n.Aggs)
+	for i := range out.Aggs {
+		a := &out.Aggs[i]
+		a.Arg, a.Arg2, a.Filter, a.ExtraArgs = move(a.Arg), move(a.Arg2), move(a.Filter), list(a.ExtraArgs)
+		a.OrderBy, a.WithinGroupOrderBy = keys(a.OrderBy), keys(a.WithinGroupOrderBy)
+	}
+	return &out, good
+}
+
+// addPaths is create_ordinary_grouping_paths for the partition.
+func (g *partGrouping) addPaths(m *relMember, having Expr, cat catalog.Catalog, cp costParams, ps PlannerSettings) error {
+	rel := newRelOptInfo(0, g.rel.Rows, g.rel.Width)
+	rel.NCols, rel.AvgVarBytes, rel.ConsiderStartup = g.rel.NCols, g.rel.AvgVarBytes, g.rel.ConsiderStartup
+	input := searchedJoinInputRelOf(g.spec.Child)
+	seed := newPrebuiltPath(rel, g.spec.Child)
+	seed.Rows, seed.Cost = input.Rows, input.CheapestTotal.Cost
+	seed.DisabledNodes, seed.disabledBelow = input.CheapestTotal.DisabledNodes, true
+	addGroupingPaths(rel, seed, g.spec, g.spec.Child, cat, cp, ps)
+	partial := g.spec.Mode == AggModePartial
+	var quals []Expr
+	if having != nil && !partial {
+		quals = splitAnd(having)
+	}
+	for _, p := range rel.Pathlist {
+		keys := groupingEmissionPathkeys(g.spec, p)
+		built, _ := createPlanNode(p)
+		agg, ok := built.(*Aggregate)
+		if !ok {
+			continue
+		}
+		stampAggregateInputTarget(agg, nil)
+		var n Node = agg
+		w := *p
+		if len(quals) > 0 {
+			applyHavingQualsToOffer(&w, quals, agg, cp)
+			own, _ := copyColumns(having)
+			n = &Filter{pos: having.Pos(), Child: agg, Predicate: own}
+		}
+		g.add(n, w.Rows, w.Cost, keys, p.DisabledNodes)
+	}
+	if partial || m.foreign == nil || len(g.rel.Pathlist) == 0 {
+		return nil
+	}
+	setCheapest(g.rel)
+	best := g.rel.CheapestTotal
+	n, c, err := foreignGrouping(g.spec, quals, PlanCost{StartupCost: best.Cost.Startup, TotalCost: best.Cost.Total, PlanRows: best.Rows}, cat)
+	if n == nil || err != nil {
+		return err
+	}
+	p := c.foreignPath()
+	g.add(n, p.Rows, p.Cost, nil, p.DisabledNodes)
+	return nil
+}
+
+func (g *partGrouping) add(n Node, rows float64, cost Cost, keys []PathKey, disabled int) {
+	addPath(g.rel, &Path{Kind: PathPrebuilt, Rel: g.rel, node: n, Rows: rows, Cost: cost, Pathkeys: keys,
+		DisabledNodes: disabled, disabledBelow: true}, "partition-grouping")
+}
+
+// inputGroupKeys are keys, which are in the columns of the result of agg, in
+// those of its input, as the other paths of the grouping have them.
+func inputGroupKeys(agg *Aggregate, keys []PathKey) []PathKey {
+	out := slices.Clone(keys)
+	for i := range out {
+		c, ok := out[i].Expr.(*ColumnRef)
+		if !ok || c.Index < 0 || c.Index >= len(agg.GroupExprs) {
+			return nil
+		}
+		out[i].Expr = agg.GroupExprs[c.Index]
+	}
+	return out
+}
+
+// finalOverPartitions reports that the partial groups which agg finishes are of
+// partitions, not of workers.
+func finalOverPartitions(agg *Aggregate) bool {
+	n := agg.Child
+	for {
+		switch x := n.(type) {
+		case *Sort:
+			n = x.Child
+		case *IncrementalSort:
+			n = x.Child
+		case *SetOp:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// addFinalGroupingPaths adds the paths that finish the partial groups of the
+// partitions, which are the rows of partial.
+func addFinalGroupingPaths(grouped, partial *RelOptInfo, agg *Aggregate, cp costParams, ps PlannerSettings) {
+	add := func(in *Path, strategy AggStrategy, keys []PathKey, disabled int) {
+		serial, final := *agg, *agg
+		final.Mode, final.PartialEmit, final.PartialSource = AggModeFinal, true, &serial
+		final.InputTarget, final.InputTargetKnown = nil, false
+		width := aggInputPGWidth(agg.Child, agg)
+		addPath(grouped, &Path{Kind: PathAgg, AggStrategy: strategy, Agg: &final, Rel: grouped, Rows: grouped.Rows,
+			Cost: costAggClause(cp, strategy, in.Rows, in.Cost.Startup, in.Cost.Total, len(agg.GroupExprs), grouped.Rows,
+				len(agg.Aggs), width, aggClauseCosts(cp, agg, aggSplitFinalDeserial)),
+			Pathkeys: keys, DisabledNodes: disabled, Children: []*Path{in}}, "partitionwise-finalize")
+	}
+	best := partial.CheapestTotal
+	if len(agg.GroupExprs) == 0 {
+		add(best, AggStrategyHashed, nil, best.DisabledNodes)
+		return
+	}
+	if keys, ok := transportGroupSortKeys(agg); ok {
+		order := pathkeysForSortKeys(keys)
+		for _, p := range partial.Pathlist {
+			if !pathkeysContainedIn(p.Pathkeys, order) {
+				if p != best {
+					continue
+				}
+				p = sortPathForBounded(p, order, cp, -1)
+			}
+			add(p, AggStrategySorted, finalizeGroupPathkeys(agg), p.DisabledNodes)
+		}
+	}
+	add(best, AggStrategyHashed, nil, best.DisabledNodes+disabledNodesFor(!ps.EnableHashAgg))
+}
