@@ -2803,10 +2803,10 @@ func chainCarriesLateral(n Node) bool {
 		return false
 	}
 	// C-04a/b: it descends exactly the links `extractSearchLeaves` flattens,
-	// which now includes LEFT and RIGHT. An admitted LATERAL outer link must
+	// which now includes LEFT, RIGHT and FULL. An admitted LATERAL outer link must
 	// not reorder across its dependency any more than an inner one may, and
 	// the marker lives on the chain node the flattening discards.
-	if j, ok := n.(*Join); ok && (j.Type == JoinTypeCross || j.Type == JoinTypeInner || j.Type == JoinTypeLeft || j.Type == JoinTypeRight) {
+	if j, ok := n.(*Join); ok && (j.Type == JoinTypeCross || j.Type == JoinTypeInner || j.Type == JoinTypeLeft || j.Type == JoinTypeRight || j.Type == JoinTypeFull) {
 		return j.Lateral || chainCarriesLateral(j.Left) || chainCarriesLateral(j.Right)
 	}
 	// M0142-0008a-3i-plumbing-c14 (design doc §48/§49): `extractSearchLeaves`
