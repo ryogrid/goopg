@@ -352,13 +352,20 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// been planned and plannedCTE.refs is final — an inner scope's pass
 	// could see refs==1 while a later sibling subquery adds a second
 	// reference to the same shared body.
-	pushQualsThroughSingleRefCTEs(node)
+	// What follows for sublinks, subqueries, sets and joins has nothing to do for a
+	// plan that reads one table.
+	plain := scope.next == 2 && isPlainPlan(node)
+	if !plain {
+		pushQualsThroughSingleRefCTEs(node)
+	}
 	canonicalizeDateTimeLiterals(node, plannerSet)
 	// M0148-0001k: a restriction on an inheritance / partition appendrel
 	// filters at every member scan, as set_append_rel_size gives each
 	// child rel its own translated copy (appendrel_pushdown.go).
 	node = prunePlan(node, cat)
-	pushAppendRelRestrictions(node)
+	if !plain {
+		pushAppendRelRestrictions(node)
+	}
 	if st.fdwErr != nil {
 		return nil, 0, st.fdwErr
 	}
@@ -388,9 +395,11 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// it synthesises a host-scope ColumnRef out of the body's
 	// OuterColumnRef — and BEFORE lowering, which is what would otherwise
 	// bind that correlation to a PARAM_EXEC slot.
-	node = rewriteExistsToAny(node)
-	node = lowerSubPlanParams(node, &mustPlanState(cat).params)
-	attachPartitionPruning(node, cat)
+	if !plain {
+		node = rewriteExistsToAny(node)
+		node = lowerSubPlanParams(node, &mustPlanState(cat).params)
+		attachPartitionPruning(node, cat)
+	}
 	// B-01c APPLYING half, slice (b): narrow the upper sites whose stamped
 	// input target the key-preservation gate passes (upper_narrow_apply.go).
 	//
@@ -426,32 +435,41 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 	// subquery RTE there too; wrap it before the strip decides.
 	// M0146-0005dn: window run conditions are a subquery_planner decision,
 	// made before setrefs strips trivial SubqueryScans.
-	node = pushWindowRunConditions(node)
-	node, wrappedCTE := wrapInlinedCTEScans(node)
-	// M0146-0093: an appendrel's members PG keeps as subquery RTEs get
-	// their "*SELECT* n" SubqueryScan, before the renumbering that reads
-	// the levels the wrappers mark and the strip that decides them.
-	flattenAppendRels(node)
-	wrapAppendRelMembers(node)
-	// M0146-0005df: renumber RTIDs into PG's flattened range-table order
-	// while the SubqueryScan wrappers still mark the levels PG keeps.
-	renumberRTIDsFlatRtableOrder(node, scope.pulledViews())
-	// M0146-0005dr: SS_charge_for_initplans — each query level's top node
-	// carries its initPlans' cost. Before the strip, while the Subquery Scan
-	// wrappers still mark the levels PG keeps; EXPLAIN's own inner
-	// statement is charged by its recursive call.
-	if _, isExplain := stmt.(*parser.ExplainStmt); !isExplain {
-		chargeInitPlans(node)
+	if plain {
+		if top, ok := chargeTarget(node).(initPlanCharger); ok {
+			top.markQueryLevelTop() // as chargeInitPlans
+		}
+	} else {
+		node = pushWindowRunConditions(node)
+		var wrappedCTE bool
+		node, wrappedCTE = wrapInlinedCTEScans(node)
+		// M0146-0093: an appendrel's members PG keeps as subquery RTEs get
+		// their "*SELECT* n" SubqueryScan, before the renumbering that reads
+		// the levels the wrappers mark and the strip that decides them.
+		flattenAppendRels(node)
+		wrapAppendRelMembers(node)
+		// M0146-0005df: renumber RTIDs into PG's flattened range-table order
+		// while the SubqueryScan wrappers still mark the levels PG keeps.
+		renumberRTIDsFlatRtableOrder(node, scope.pulledViews())
+		// M0146-0005dr: SS_charge_for_initplans — each query level's top node
+		// carries its initPlans' cost. Before the strip, while the Subquery Scan
+		// wrappers still mark the levels PG keeps; EXPLAIN's own inner
+		// statement is charged by its recursive call.
+		if _, isExplain := stmt.(*parser.ExplainStmt); !isExplain {
+			chargeInitPlans(node)
+		}
+		node = stripTrivialSubqueryScans(node, scope.derivedSubtrees, wrappedCTE)
+		// M0146-0091: setrefs walks every subplan too — strip inside each
+		// sublink / InitPlan body, which hang off expressions the pass above
+		// does not follow.
+		stripSublinkBodies(node, scope.derivedSubtrees, wrappedCTE)
 	}
-	node = stripTrivialSubqueryScans(node, scope.derivedSubtrees, wrappedCTE)
-	// M0146-0091: setrefs walks every subplan too — strip inside each
-	// sublink / InitPlan body, which hang off expressions the pass above
-	// does not follow.
-	stripSublinkBodies(node, scope.derivedSubtrees, wrappedCTE)
 	// M0146-0034: record which index scan carries the ORDER BY, for the
 	// parallel post-pass that runs on this plan without the statement.
 	markIndexOrderRelied(node, stmt)
-	node = gateAppendMembers(node)
+	if !plain {
+		node = gateAppendMembers(node)
+	}
 	if st.foreignLeaves && plannerSet.EnableAsyncAppend {
 		markAsyncAppends(node, cat)
 	}
@@ -461,6 +479,46 @@ func planOnce(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings)
 		stampTargetOrigins(sel, node, cat)
 	}
 	return node, int(scope.next-1) - st.prune.dropped + st.prune.excluded, nil
+}
+
+// isPlainPlan says that n reads one table, without sublinks.
+func isPlainPlan(n Node) bool {
+	for {
+		if len(NodeSublinks(n)) > 0 {
+			return false
+		}
+		switch x := n.(type) {
+		case *Update:
+			if x.Tree == nil || x.Tree.foreign {
+				return false
+			}
+			n = x.Child
+		case *Delete:
+			if x.Tree == nil || x.Tree.foreign {
+				return false
+			}
+			n = x.Child
+		case *LockRows:
+			n = x.Child
+		case *Project:
+			n = x.Child
+		case *Filter:
+			n = x.Child
+		case *Sort:
+			n = x.Child
+		case *Limit:
+			n = x.Child
+		case *Aggregate:
+			if x.PartialSource != nil {
+				return false
+			}
+			n = x.Child
+		case *SeqScan, *IndexScan, *IndexOnlyScan, *TidScan:
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 func planStmt(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
@@ -20424,6 +20482,30 @@ func planEscapesBy(node Node, depth int, esc outerRefPred) bool {
 // nothing to the walk.
 var emptyPlanStub Node = &Values{}
 
+// childField is a field of a node type that has its children, one or a list.
+type childField struct {
+	at   int
+	list bool
+}
+
+var childFields sync.Map // of reflect.Type
+
+// childFieldsOf are the exported fields of the node type t with children. The
+// others are planner bookkeeping, not plan structure.
+func childFieldsOf(t reflect.Type) []childField {
+	if known, ok := childFields.Load(t); ok {
+		return known.([]childField)
+	}
+	var out []childField
+	for i := range t.NumField() {
+		if f := t.Field(i); f.IsExported() && (f.Type == nodeIfaceType || f.Type == nodeSliceType) {
+			out = append(out, childField{i, f.Type == nodeSliceType})
+		}
+	}
+	childFields.Store(t, out)
+	return out
+}
+
 // planChildNodes returns the plan children reachable from `node` through
 // its exported `Node` and `[]Node` fields. ok is false when `node` is not
 // a pointer to a struct, in which case the caller keeps the conservative
@@ -20435,17 +20517,13 @@ func planChildNodes(node Node) ([]Node, bool) {
 	}
 	e := v.Elem()
 	var kids []Node
-	for i := 0; i < e.NumField(); i++ {
-		f := e.Field(i)
-		if !f.CanInterface() { // unexported: planner bookkeeping, not plan structure
-			continue
-		}
-		switch f.Type() {
-		case nodeIfaceType:
+	for _, c := range childFieldsOf(e.Type()) {
+		f := e.Field(c.at)
+		if !c.list {
 			if !f.IsNil() {
 				kids = append(kids, f.Interface().(Node))
 			}
-		case nodeSliceType:
+		} else {
 			for j := 0; j < f.Len(); j++ {
 				if el := f.Index(j); !el.IsNil() {
 					kids = append(kids, el.Interface().(Node))
