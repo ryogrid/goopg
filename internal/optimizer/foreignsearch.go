@@ -51,6 +51,9 @@ func newFdwRelContext(cat catalog.Catalog, rel *RelOptInfo, scan *ForeignScan, q
 	}
 	c.Pages, c.Tuples = foreignRelStats(scan.Table)
 	c.wholeRow = scan.copiesRow() || scan.need != nil && scan.need.wholeRow
+	if _, row := scan.need.rowValue(scan); row && scan.changed {
+		c.wholeRow = true
+	}
 	return c
 }
 
@@ -241,8 +244,8 @@ func createForeignScanPlan(p *Path) Node {
 		return p.Rel.baseLeaf
 	}
 	if c.localPath != nil {
-		local, lay := createPlanNode(c.localPath)
-		n.setLocalJoin(local, lay, c.columns)
+		join, lay := createPlanNode(c.localPath)
+		n.setLocalJoin(join, lay, c.columns, local)
 	}
 	if len(local) == 0 {
 		return n
@@ -637,7 +640,7 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 		}
 		// The name of a relation is a reference to its row.
 		for name := range r.cols {
-			if r.cols[name][""] && (name == alias || anyName) && !schemaHasColumn(scan.schema, name) {
+			if r.cols[name][""] && (name == alias || name == key || anyName) && !schemaHasColumn(scan.schema, name) {
 				return true
 			}
 		}
@@ -707,7 +710,10 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 		return
 	}
 	leaves := unannotatedForeign(from)
-	need := statementNeed(s, ctx)
+	need := ctx.foreignNeed // of an UPDATE or DELETE
+	if need == nil {
+		need = statementNeed(s, ctx)
+	}
 	scope := rtableScopeFrom(ctx)
 	var own []*ForeignScan
 	for _, l := range leaves {

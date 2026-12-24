@@ -78,8 +78,9 @@ func (n *ForeignScan) RecheckQuals() []Expr { return n.recheck }
 func (n *ForeignScan) LocalJoin() (Node, []int) { return n.localJoin, n.localCols }
 
 // setLocalJoin takes a plan of the same join. coords and columns are the
-// coordinates of its output and of the scan's.
-func (n *ForeignScan) setLocalJoin(join Node, coords, columns []int) {
+// coordinates of its output and of the scan's. local are the conditions checked
+// above the scan, which the join does not have to check too.
+func (n *ForeignScan) setLocalJoin(join Node, coords, columns []int, local []Expr) {
 	join = withLocalJoins(join)
 	at := map[int]int{}
 	for i, c := range coords {
@@ -95,7 +96,52 @@ func (n *ForeignScan) setLocalJoin(join Node, coords, columns []int) {
 		}
 		n.localCols[i] = from
 	}
-	n.localJoin = join
+	n.localJoin, n.localQuals = n.withoutLocalQuals(join, local), local
+}
+
+// withoutLocalQuals leaves the conditions of the scan out of the top of join, as
+// postgresGetForeignPlan does.
+func (n *ForeignScan) withoutLocalQuals(join Node, local []Expr) Node {
+	var quals []Expr
+	for _, q := range local {
+		known := true
+		q, ok := cloneExprRefs(q, scopeIgnore, exprRewriter{Rewrite: func(x Expr) Expr {
+			if cr, isCol := x.(*ColumnRef); isCol {
+				cp := *cr
+				if known = known && cr.Index < len(n.localCols) && n.localCols[cr.Index] >= 0; known {
+					cp.Index = n.localCols[cr.Index]
+				}
+				return &cp
+			}
+			return x
+		}})
+		if ok && known {
+			quals = append(quals, q)
+		}
+	}
+	if len(quals) == 0 {
+		return join
+	}
+	rest := func(e Expr) Expr {
+		return combineAnd(slices.DeleteFunc(splitAnd(e), func(c Expr) bool {
+			return slices.ContainsFunc(quals, func(q Expr) bool { return exprEqual(c, q) })
+		}))
+	}
+	switch x := join.(type) {
+	case *Filter:
+		cp := *x
+		if cp.Predicate = rest(x.Predicate); cp.Predicate == nil {
+			return n.withoutLocalQuals(x.Child, local)
+		}
+		return &cp
+	case *Join:
+		if x.Type == JoinTypeInner && x.Predicate != nil {
+			cp := *x
+			cp.Predicate = rest(x.Predicate)
+			return &cp
+		}
+	}
+	return join
 }
 
 // withLocalJoins puts the local joins in the place of the foreign joins in n.
@@ -134,6 +180,12 @@ func withLocalJoins(n Node) Node {
 // CopiesRows reports row marks in the relation: rows of its tables are needed
 // above it as a whole.
 func (c *FdwRelContext) CopiesRows() bool { return len(c.rowCopies()) > 0 }
+
+// needsLocalJoin says that postgresGetForeignJoinPaths wants a local path for
+// EvalPlanQual: in a query with row marks and below an UPDATE or DELETE.
+func (c *FdwRelContext) needsLocalJoin() bool {
+	return len(c.rowCopies()) > 0 || slices.ContainsFunc(c.BaseContexts(), func(b *FdwRelContext) bool { return b.Scan.changed })
+}
 
 // rowCopies are the relations whose rows the scan of c copies.
 func (c *FdwRelContext) rowCopies() []*FdwRelContext {

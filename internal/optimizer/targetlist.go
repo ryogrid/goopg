@@ -488,7 +488,7 @@ func sameRow(n Node) Node {
 
 // wholeRow is the entry for a reference to the row of a relation.
 func wholeRow(r *RowExpr, column func(int) OutputEntry) (OutputEntry, bool) {
-	if r.Constructor || len(r.Elems) == 0 {
+	if r.Constructor || r.Pulled || len(r.Elems) == 0 {
 		return OutputEntry{}, false
 	}
 	c, ok := r.Elems[0].(*ColumnRef)
@@ -1139,7 +1139,16 @@ func (w *targetWalker) foreign(x *ForeignScan, need []OutputEntry, flags int, ta
 			}
 		}
 		if x.localJoin != nil {
-			w.walk(x.localJoin, out, nil, listExact, true)
+			// The join also returns what the conditions above the scan read.
+			all := slices.Clone(out)
+			for _, q := range x.localQuals {
+				walkForeignExpr(q, func(e Expr) {
+					if cr, ok := e.(*ColumnRef); ok {
+						all = addEntries(all, w.source(x, cr.Index))
+					}
+				})
+			}
+			w.walk(x.localJoin, all, nil, listExact, true)
 		}
 		return out
 	}

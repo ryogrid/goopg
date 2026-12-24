@@ -924,6 +924,9 @@ type RowExpr struct {
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
+	// Pulled marks the row of a subquery or view that was pulled up, or of a join
+	// with an alias: it is not that of the relation that its columns come from.
+	Pulled bool
 }
 
 // RowConstructor returns e if it is a row constructor `(a, b)`.

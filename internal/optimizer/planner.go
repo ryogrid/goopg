@@ -21890,7 +21890,7 @@ func resolveWholeRowAt(x *parser.ColumnRef, ctx *resolveContext, level int) (Exp
 	}
 	if u, at := usingAliasOf(ctx, x.Column, ""); u != nil {
 		// The alias of a join is a row of its columns, no relation's (flatten_join_alias_vars).
-		row := &RowExpr{pos: x.Pos(), NotNullElem: -1}
+		row := &RowExpr{pos: x.Pos(), NotNullElem: -1, Pulled: true}
 		for i, c := range u.table.Columns {
 			row.FieldNames = append(row.FieldNames, c.Name)
 			row.Elems = append(row.Elems, shiftMergedColumn(u.cols[i], at, level))
@@ -22277,7 +22277,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 		for i, el := range x.Elems {
 			elems[i] = remapColumnRefsToSchema(el, oldSchema, newIndex)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, Pulled: x.Pulled}
 	default:
 		return e
 	}
@@ -22555,7 +22555,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 		for i, el := range x.Elems {
 			elems[i] = shiftColumnRefsBy(el, delta)
 		}
-		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor}
+		return &RowExpr{pos: x.Pos(), Elems: elems, Types: x.Types, NotNullElem: x.NotNullElem, RowTypeOID: x.RowTypeOID, RowTypeName: x.RowTypeName, Constructor: x.Constructor, Pulled: x.Pulled}
 	default:
 		return e
 	}
