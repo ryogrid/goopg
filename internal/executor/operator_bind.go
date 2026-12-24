@@ -259,6 +259,9 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Exp
 
 // bindCheck binds the operators and the names of a condition kept as text.
 func bindCheck(ctx *Context, sql string, cols []catalog.Column) (string, error) {
+	if err := checkLiterals(ctx, sql, cols); err != nil {
+		return "", err
+	}
 	text, err := bindCheckOperators(ctx, sql, cols)
 	if err != nil || text == "" {
 		return text, err

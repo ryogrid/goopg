@@ -104,7 +104,7 @@ var fdwQualsDiffer = differs(map[string][]string{
 		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
 	},
 	"checked here, with the same rows: the constant is not understood while planning": {
-		`\where c1 = '0x1F'`, `\where ia = '{{1,2},{3,4}}'`, `\where iv = interval '1' day`, `\where m = '12.34'`, `\where r && int4range(1, 5)`,
+		`\where ia = '{{1,2},{3,4}}'`, `\where iv = interval '1' day`, `\where m = '12.34'`, `\where r && int4range(1, 5)`,
 		`\where f_strict_ext(c1, NULL) = 1`, `\where f_over_ext('a') = c1`, `\where pi() > f8`,
 	},
 })
