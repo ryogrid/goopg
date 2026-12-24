@@ -1,0 +1,75 @@
+-- errors name a type with its schema if search_path does not have it
+create type ue as enum ('foo','bar'); create table t(c ue, d int, a ue[]);
+CREATE TYPE
+CREATE TABLE
+create schema s; create type s.ue2 as enum ('a'); create table t2(c s.ue2); create type comp as (a int); create table t3(c comp);
+CREATE SCHEMA
+CREATE TYPE
+CREATE TABLE
+CREATE TYPE
+CREATE TABLE
+select * from t where c like 'foo';
+ERROR:  operator does not exist: ue ~~ unknown
+LINE 1: select * from t where c like 'foo';
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from t where c = 1;
+ERROR:  operator does not exist: ue = integer
+LINE 1: select * from t where c = 1;
+                                ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select -c from t;
+ERROR:  operator does not exist: - ue
+LINE 1: select -c from t;
+               ^
+HINT:  No operator matches the given name and argument type. You might need to add an explicit type cast.
+select * from t2 where c like 'foo';
+ERROR:  operator does not exist: s.ue2 ~~ unknown
+LINE 1: select * from t2 where c like 'foo';
+                                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+set search_path = pg_catalog;
+SET
+select * from public.t where c not like 'foo';
+ERROR:  operator does not exist: public.ue !~~ unknown
+LINE 1: select * from public.t where c not like 'foo';
+                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from public.t where a like 'foo';
+ERROR:  operator does not exist: public.ue[] ~~ unknown
+LINE 1: select * from public.t where a like 'foo';
+                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select * from public.t where c = 1;
+ERROR:  operator does not exist: public.ue = integer
+LINE 1: select * from public.t where c = 1;
+                                       ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select c + 1 from public.t;
+ERROR:  operator does not exist: public.ue + integer
+LINE 1: select c + 1 from public.t;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select c || c from public.t;
+ERROR:  operator does not exist: public.ue || public.ue
+LINE 1: select c || c from public.t;
+                 ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select -c from public.t;
+ERROR:  operator does not exist: - public.ue
+LINE 1: select -c from public.t;
+               ^
+HINT:  No operator matches the given name and argument type. You might need to add an explicit type cast.
+select * from public.t3 where c = 1;
+ERROR:  operator does not exist: public.comp = integer
+LINE 1: select * from public.t3 where c = 1;
+                                        ^
+HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+select 'zz'::public.ue;
+ERROR:  invalid input value for enum public.ue: "zz"
+LINE 1: select 'zz'::public.ue;
+               ^
+insert into public.t values ('zz');
+ERROR:  invalid input value for enum public.ue: "zz"
+LINE 1: insert into public.t values ('zz');
+                                     ^

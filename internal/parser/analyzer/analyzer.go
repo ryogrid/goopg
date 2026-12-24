@@ -464,7 +464,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 			return err
 		}
 		if !isIntegerLike(typ) && (typ.IsArray || !isNumericTypeName(typ.Name)) {
-			return analyzeError(s.Limit.Pos(), "42804", "argument of LIMIT must be type bigint, not type "+operandTypeDisplayName(s.Limit, typ))
+			return analyzeError(s.Limit.Pos(), "42804", "argument of LIMIT must be type bigint, not type "+operandTypeDisplayName(scopeCatalog(ctx), s.Limit, typ))
 		}
 	}
 	if s.Offset != nil {
@@ -476,7 +476,7 @@ func analyzeSelectStmt(s *parser.SelectStmt, cat catalog.Catalog, parent *scope,
 			return err
 		}
 		if !isIntegerLike(typ) && (typ.IsArray || !isNumericTypeName(typ.Name)) {
-			return analyzeError(s.Offset.Pos(), "42804", "argument of OFFSET must be type bigint, not type "+operandTypeDisplayName(s.Offset, typ))
+			return analyzeError(s.Offset.Pos(), "42804", "argument of OFFSET must be type bigint, not type "+operandTypeDisplayName(scopeCatalog(ctx), s.Offset, typ))
 		}
 	}
 	if len(s.Locking) > 0 {
@@ -1456,11 +1456,17 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			// (interval_um, unimplemented_feat #5(d-iv)); PG has no unary
 			// `+ interval` operator, so OpUnaryPos below stays numeric-only.
 			if !isNumericLike(opTyp) && !strings.EqualFold(opTyp.Name, "interval") {
+				if err := noUserOperator(scopeCatalog(ctx), x, opTyp); err != nil {
+					return catalog.Type{}, err
+				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
 			}
 			return opTyp, nil
 		case parser.OpUnaryPos:
 			if !isNumericLike(opTyp) {
+				if err := noUserOperator(scopeCatalog(ctx), x, opTyp); err != nil {
+					return catalog.Type{}, err
+				}
 				return catalog.Type{}, analyzeError(x.Pos(), "42804", fmt.Sprintf("operator %s requires a numeric operand", x.Op))
 			}
 			return opTyp, nil
@@ -1493,7 +1499,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			if !isComparable(leftTyp, rightTyp) && !xidIntEquality(x.Op, leftTyp, rightTyp) && !(isRowType(scopeCatalog(ctx), leftTyp) && isRowType(scopeCatalog(ctx), rightTyp)) {
 				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-					operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)),
+					operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)),
 					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
@@ -1614,9 +1620,10 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 				// interval - timestamp): PG finds no operator for the pair
 				// (42883, oper_select_candidate), M0149-0001h1a43.
 				if (strings.EqualFold(leftTyp.Name, "interval") || strings.EqualFold(rightTyp.Name, "interval")) &&
-					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray {
+					!isUnknownType(leftTyp) && !isUnknownType(rightTyp) && !leftTyp.IsArray && !rightTyp.IsArray ||
+					isUserType(scopeCatalog(ctx), leftTyp) || isUserType(scopeCatalog(ctx), rightTyp) {
 					ae := analyzeError(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-						operandTypeDisplayName(x.Left, leftTyp), x.Op, operandTypeDisplayName(x.Right, rightTyp)))
+						operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), x.Op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)))
 					ae.Hint = "No operator matches the given name and argument types. You might need to add explicit type casts."
 					return catalog.Type{}, ae
 				}
@@ -1683,9 +1690,15 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 			leftStr := isStringLike(leftTyp) || isUnknownType(leftTyp)
 			rightStr := isStringLike(rightTyp) || isUnknownType(rightTyp)
 			if !leftStr && !rightStr {
-				return catalog.Type{}, analyzeError(x.Pos(), "42883",
-					fmt.Sprintf("operator does not exist: %s || %s",
-						pgDisplayTypeName(leftTyp.Name), pgDisplayTypeName(rightTyp.Name)))
+				name := func(e parser.Expr, t catalog.Type) string {
+					if isUserType(scopeCatalog(ctx), t) {
+						return operandTypeDisplayName(scopeCatalog(ctx), e, t)
+					}
+					return pgDisplayTypeName(t.Name)
+				}
+				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883",
+					fmt.Sprintf("operator does not exist: %s || %s", name(x.Left, leftTyp), name(x.Right, rightTyp)),
+					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "text"}, nil
 		case parser.OpLike, parser.OpNotLike:
@@ -1702,7 +1715,7 @@ func analyzeExpr(e parser.Expr, ctx *scope) (catalog.Type, error) {
 					op = "!~~"
 				}
 				return catalog.Type{}, analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s %s",
-					operandTypeDisplayName(x.Left, leftTyp), op, operandTypeDisplayName(x.Right, rightTyp)),
+					operandTypeDisplayName(scopeCatalog(ctx), x.Left, leftTyp), op, operandTypeDisplayName(scopeCatalog(ctx), x.Right, rightTyp)),
 					"No operator matches the given name and argument types. You might need to add explicit type casts.")
 			}
 			return catalog.Type{Name: "bool"}, nil
@@ -4289,11 +4302,34 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 // operandTypeDisplayName is an operand's type as PG's operator errors print
 // it. An integer literal that fits in int4 is integer (make_const), though the
 // analyzer types every integer literal int8.
-func operandTypeDisplayName(e parser.Expr, t catalog.Type) string {
+func operandTypeDisplayName(cat catalog.Catalog, e parser.Expr, t catalog.Type) string {
 	if c, ok := e.(*parser.IntegerConst); ok && c.Value >= math.MinInt32 && c.Value <= math.MaxInt32 {
 		return "integer"
 	}
+	if t.IsArray || strings.HasSuffix(t.Name, "[]") || isUserType(cat, t) {
+		c := parsefunc.NewCatalog(cat)
+		if oid := c.TypeOID(t); oid != 0 {
+			return c.FormatTypeBE(oid) // with the schema, if search_path does not have it
+		}
+	}
 	return pgTypeDisplayName(t.Name)
+}
+
+// isUserType reports whether CREATE TYPE or CREATE DOMAIN made t.
+func isUserType(cat catalog.Catalog, t catalog.Type) bool {
+	name := strings.ToLower(strings.TrimSuffix(t.Name, "[]"))
+	return cat != nil && name != "" && !isUnknownType(t) && name != "record" && !parsefunc.IsBuiltinType(name) && pgTypeDisplayName(name) == name &&
+		parsefunc.NewCatalog(cat).TypeOID(t) >= parsefunc.FirstGenbkiObjectID
+}
+
+// noUserOperator is op_error for an operator that has no candidate for a type
+// of a user, nil for other operands.
+func noUserOperator(cat catalog.Catalog, x *parser.UnaryOp, t catalog.Type) error {
+	if !isUserType(cat, t) {
+		return nil
+	}
+	return analyzeErrorWithHint(x.Pos(), "42883", fmt.Sprintf("operator does not exist: %s %s", x.Op, operandTypeDisplayName(cat, x.Operand, t)),
+		"No operator matches the given name and argument type. You might need to add an explicit type cast.")
 }
 
 func pgTypeDisplayName(name string) string {
