@@ -438,14 +438,14 @@ func isBpcharTypeName(typeName string) bool {
 // byte compare missed the MCV — TPC-DS Q43's `s_gmt_offset = -5` estimated
 // 1 row of store instead of PG's 12, and the join order followed.
 func statLiteralEqual(stamped, literal, typeName string) bool {
+	if a, b, ok := smallIntegers(stamped, literal, typeName); ok {
+		return a == b
+	}
 	if isBpcharTypeName(typeName) {
 		return strings.TrimRight(stamped, " ") == strings.TrimRight(literal, " ")
 	}
 	if stamped == literal {
 		return true
-	}
-	if a, b, ok := smallIntegers(stamped, literal, typeName); ok {
-		return a == b
 	}
 	if eq, ok := statNumericEqual(stamped, literal, typeName); ok {
 		return eq
@@ -914,6 +914,10 @@ func smallIntegers(a, b, typeName string) (x, y int64, ok bool) {
 	}
 	if y, ok = smallInteger(b); !ok {
 		return 0, 0, false
+	}
+	switch typeName {
+	case "int4", "int8", "numeric":
+		return x, y, true
 	}
 	switch strings.ToLower(typeName) {
 	case "int", "int2", "int4", "int8", "smallint", "integer", "bigint", "numeric", "decimal", "float4", "float8", "real", "double precision":
