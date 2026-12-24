@@ -10443,7 +10443,9 @@ func collectInValues(x *optimizer.InExpr, row Row, ctx *Context) ([]Datum, error
 		case x.IsNonCorrelated:
 			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, nonCorrelatedCacheKey(x))
 		default:
-			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, subqueryCacheKey(row))
+			// All sublinks of the statement share the store: the row alone
+			// is the key of another sublink too.
+			cacheKey = ctx.scopedSublinkKey(stat, x.Plan, fmt.Sprintf("%p|%s", x, subqueryCacheKey(row)))
 		}
 		// Correlated results may be cached only when the inner plan is
 		// free of volatile functions and LockRows (Stage 9 cacheability

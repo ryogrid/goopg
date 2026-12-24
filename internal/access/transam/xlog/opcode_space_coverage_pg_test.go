@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
 )
 
@@ -157,6 +158,16 @@ func pgHandledRmgrOpcodeSpaces() []pgRmgrOpcodeSpace {
 				{"XLOG_TBLSPC_DROP", xlogTblspcDrop},
 			},
 			undefinedControl: 0x20, hasControl: true,
+		},
+		{
+			rmgr: RmgrMultiXact, rmgrName: "RM_MULTIXACT_ID", header: "access/multixact.h",
+			defined: []pgOpcode{
+				{"XLOG_MULTIXACT_ZERO_OFF_PAGE", multixact.RecordZeroOffsetsPage},
+				{"XLOG_MULTIXACT_ZERO_MEM_PAGE", multixact.RecordZeroMembersPage},
+				{"XLOG_MULTIXACT_CREATE_ID", multixact.RecordCreate},
+				{"XLOG_MULTIXACT_TRUNCATE_ID", multixact.RecordTruncate},
+			},
+			undefinedControl: 0x40, hasControl: true,
 		},
 		{
 			rmgr: RmgrRelMap, rmgrName: "RM_RELMAP_ID", header: "utils/relmapper.h",

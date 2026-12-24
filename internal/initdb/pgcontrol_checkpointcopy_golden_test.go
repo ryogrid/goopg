@@ -22,6 +22,7 @@ import (
 
 	"github.com/goopg/goopg/internal/access/transam/control"
 	"github.com/goopg/goopg/internal/access/transam/xlog"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 )
 
 // pgControldataBin locates the real pg_controldata: PATH first, then the
@@ -259,7 +260,7 @@ func TestCheckpointerWritesLiveTimelineToPgControl(t *testing.T) {
 		NextXIDFn:           func() uint64 { return 42 },
 		TimelineIDFn:        w.TimelineID,
 		FullPageWritesFn:    func() bool { return false },
-		NextMultiXactFn:     func() (uint32, uint32, uint32) { return 9, 17, 1 },
+		MultiXactFn:         func() multixact.Counters { return multixact.Counters{Next: 9, NextOffset: 17, Oldest: 1} },
 	})
 	if err := cp.CheckpointNow(); err != nil {
 		t.Fatalf("CheckpointNow: %v", err)

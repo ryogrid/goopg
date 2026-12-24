@@ -187,7 +187,7 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P14-40 USAGE on a schema is not checked: a role with a privilege on the object can use it without USAGE on its schema (PostgreSQL: 42501, and the schema is skipped in the search path)
 - [x] P14-41 A GRANT on a column by a superuser stores the superuser as grantor, not the table's owner; `ALTER ... OWNER TO` does not adapt attacl
 - [ ] P14-42 `SELECT *` in a view is not fixed at creation: the view fails after ADD COLUMN on its table (with P16-33)
-- [ ] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
+- [x] P14-43 The inner side of a semi or anti join has no row mark: after waiting for a concurrent change, `UPDATE ... WHERE a IN (SELECT ...)` and `SELECT ... WHERE EXISTS (...) FOR UPDATE` keep a row that PostgreSQL drops
 - [ ] P14-44 "short read at block" once in regress btree_index (COPY into a new table) under heavy load; not reproduced in 7 runs
 - [x] P14-45 A WAL segment that is needed at once gets its final name before it is filled; temporary segments stay after a crash
 - [ ] P14-46 Renaming a type or domain leaves the old name in the columns; the next ALTER TABLE stores them as text (fixed on pfdw2-ddl, to be merged)
@@ -201,17 +201,24 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [ ] P14-60 A view with `pg_relation_size('s.t')` asks the reader for USAGE on s
 - [ ] P14-61 After `ALTER SCHEMA ... RENAME`, the CHECK and the default of the schema's domains are not used for columns until the next restart: violating values are stored
 - [ ] P14-63 The registry of user aggregates has one entry per name: CREATE AGGREGATE replaces an aggregate of this name in any schema and database without an error, also another user's; overloads replace each other
+- [ ] P14-64 A function made in pg_temp stays after the session, and is in pg_catalog after a restart: another user's unqualified call runs it with their rights
+- [x] P14-65 An ordinary role could store superuser-only parameters for itself (`ALTER ROLE joe SET session_replication_role`), which were in effect after its next login
+- [ ] P14-66 TOAST values of deleted and updated rows are never removed
+- [ ] P14-67 Autovacuum works in the database postgres only and does not clean index entries
+- [ ] P14-68 UPDATE and DELETE with IN or EXISTS evaluate the subquery again in the recheck and can change a row that PostgreSQL leaves; MERGE has no row marks for subqueries; UNION ALL members without the join condition are checked against the old row
+- [ ] P14-69 A table with pending events of deferred foreign keys can be dropped, truncated or rewritten; the truncation lock of VACUUM is not in the WAL for standbys; a rollback flushes the WAL
+- [ ] P14-70 `(SELECT ...) LIMIT n FOR UPDATE` locks all rows; `NEW."Col"` in SQL of triggers is not replaced; `SELECT * FROM f()` of a composite type gives one column; `pg_isolation_test_session_is_blocked` cannot be called
 - [ ] P14-54 The histories of relations and publications for logical decoding (relhistory.go) do not survive a restart of the publisher
 - [ ] P14-55 `ALTER FUNCTION f(int) OWNER TO` or `SET SCHEMA` takes any of several functions of this name and these arguments, not the one on the search path
 - [x] P14-56 The checks of USAGE cost an ordinary role 17 % more instructions per simple query, 10 % extended
 - [x] P14-57 ALTER ROLE ... RENAME leaves owners and privileges under the old name: the renamed role loses them, and the next role of the old name gets them
 - [ ] P14-58 `ALTER MATERIALIZED VIEW ... RENAME` reports success and does nothing
 - [x] P14-62 An UPDATE or DELETE that waited for a non-HOT update of the row could change nothing and report success (about 1 of 50000 with 25 clients on one row)
-- [ ] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
+- [x] P14-34 relfrozenxid and relminmxid are not durable; VACUUM does not freeze or truncate multixacts, so pg_multixact (P14-26) only grows
 - [x] P14-30 A standby that fetches a partly copied segment from the archive stops restoring until it is restarted; PostgreSQL retries. This made `TestPort_Recovery002ArchivingFull` fail, not the late log. Done in 789c51c2d, comes with P14-24b
 - [x] P14-29 The logical replication apply worker takes no relation lock (M0149-0110): VACUUM can cut off pages it writes to, so replicated rows can be lost
 - [x] P14-28 Wrong data written, found by TestDMLRestartParity: INSTEAD OF triggers of views are ignored and the base table is written; GENERATED ALWAYS identity columns accept values (428C9), OVERRIDING is a syntax error; `UPDATE view SET c = DEFAULT` stores NULL, a domain's DEFAULT is ignored
-- [ ] P14-26 Durable pg_multixact: a committed row can disappear after a restart (UPDATE of another column in one session, FOR KEY SHARE by a second, ROLLBACK of the first, restart), since the members of a MultiXactId are only in memory (ledger M0131-S24). Then the KEY SHARE lock of foreign key checks — first part done: a row whose MultiXactId is unknown after a restart is repaired or shown at the first start. Open: the WAL and files of multixacts (3d1252282 on pfdw3-multi)
+- [x] P14-26 Durable pg_multixact: a committed row can disappear after a restart (UPDATE of another column in one session, FOR KEY SHARE by a second, ROLLBACK of the first, restart), since the members of a MultiXactId are only in memory (ledger M0131-S24). Then the KEY SHARE lock of foreign key checks — first part done: a row whose MultiXactId is unknown after a restart is repaired or shown at the first start. Open: the WAL and files of multixacts (3d1252282 on pfdw3-multi)
 - [x] P14-24b The first change of a page after a checkpoint carries its image in the same record; goopg writes the change first and the image after it, so a torn page still fails (heap insert, update, delete, lock; B-tree). Test that tears every page changed since the redo point
 - [x] P15-18 Generated columns: wrong values of functions, operators and casts; INSERT into a domain over an array; enums compared as text in the conditions of UPDATE, DELETE, MERGE, ON CONFLICT and in GROUP BY
 - [x] P15-19 Found with it: numeric `sqrt`, `exp`, `ln`, `log`, `power`, `trunc` and others with the precision of numeric.c, `lower`/`upper` of ranges, `array_agg(DISTINCT x)` by value, `-0`, enums in PL/pgSQL
@@ -311,6 +318,9 @@ Not planned: P15-17, P17-13 (no entry below needs them). P14-14 is part of P16-1
 - [x] P16-52 Rows lost without an error: a nested loop or LockRows over a hash join switched off the read-ahead of a filter below only after opening it (since `ffe1d020f`)
 - [x] P16-53 The body of a view sees the CTEs and columns of the statement that uses it: `WITH t AS (...) SELECT ... FROM view_over_t` reads the CTE, and a DELETE deletes the wrong rows
 - [x] P16-54 A view that reads itself made every statement over it plan without end since views are pulled up (wave 3 only); 42P17 now
+- [x] P16-55 `INSERT INTO t AS x (b, a) ...` ignored the list of columns and stored the values in the first columns of the table
+- [x] P16-56 Two `IN`, `NOT IN` or `op ANY/ALL` subqueries of one statement that read the outer row shared one result in SET, RETURNING, MERGE and ON CONFLICT
+- [ ] P16-57 A subquery in SET, RETURNING or MERGE that reads the ctid of the target row gets a wrong value
 - [ ] P16-26 Rules (`CREATE RULE`) are stored and never applied
 - [ ] P16-27 A type name can exist in one schema only (see P14-16); names of foreign keys over several columns (`t_a_fkey`, PostgreSQL `t_a_b_fkey`)
 - [ ] P16-21 Row security: policies are stored but hide no row (ledger 0149-0122)

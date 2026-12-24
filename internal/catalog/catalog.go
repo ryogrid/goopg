@@ -22,6 +22,7 @@ import (
 
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
+	"github.com/goopg/goopg/internal/access/transam/multixact"
 	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/utils/activity"
 	"github.com/goopg/goopg/internal/utils/adt/datetime"
@@ -759,12 +760,11 @@ type Table struct {
 	// `docs/design/0125-0043-smalldimension-name-tag-extinction.md`.
 	SmallDimension bool
 
-	// RelFrozenXID is the minimum XID still present in the heap as an
-	// unfrozen xmin. VACUUM FREEZE advances this toward the current XID.
-	// When currentXID − RelFrozenXID exceeds autovacuum_freeze_max_age,
-	// autovacuum triggers an anti-wraparound vacuum. Zero means no freeze
-	// pass has run yet on this table. Mirrors pg_class.relfrozenxid.
+	// RelFrozenXID and RelMinMXID are pg_class.relfrozenxid and relminmxid, of
+	// a relation and its TOAST table: neither has an older id. Zero means that
+	// they are not known.
 	RelFrozenXID storage.TransactionID
+	RelMinMXID   multixact.MultiXactId
 
 	// CheckConstraints holds the raw SQL expressions for table-level and
 	// column-level CHECK constraints. M0097-0014.
@@ -3124,6 +3124,8 @@ func newTableNamespace() *tableNamespace {
 // handle takes to read or change it. WithUndo makes a handle whose lock also
 // records how to reverse each change.
 type InMemory struct {
+	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
+
 	*inMemoryState
 	mu catalogLock
 
@@ -9009,6 +9011,11 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		// M0149-0001h1a26.
 		relOwner := strconv.FormatUint(uint64(t.OwnerOID()), 10)
 		relacl := c.objectACLTextLocked(ObjectACLKey(dbOid, t.OID))
+		frozenXID, minMXID := "0", "0"
+		if strings.Contains("rmt", relkind) {
+			frozenXID = strconv.FormatUint(uint64(max(t.RelFrozenXID, storage.FirstNormalTransactionID)), 10)
+			minMXID = strconv.FormatUint(uint64(max(t.RelMinMXID, multixact.FirstMultiXactId)), 10)
+		}
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)),        // 0:  oid
 			t.Name,                          // 1:  relname
@@ -9044,8 +9051,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			replIdent,                        // 26: relreplident
 			isPartition,                      // 27: relispartition
 			"0",                              // 28: relrewrite
-			"0",                              // 29: relfrozenxid
-			"1",                              // 30: relminmxid
+			frozenXID,                        // 29: relfrozenxid
+			minMXID,                          // 30: relminmxid
 			relacl,                           // 31: relacl (NULL until a table GRANT, slice 331)
 			reloptions,                       // 32: reloptions ({fillfactor=N} or NULL)
 			partBound,                        // 33: relpartbound
@@ -9098,8 +9105,8 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"n",                    // 26: relreplident
 				"f",                    // 27: relispartition
 				"0",                    // 28: relrewrite
-				"0",                    // 29: relfrozenxid
-				"1",                    // 30: relminmxid
+				frozenXID,              // 29: relfrozenxid
+				minMXID,                // 30: relminmxid
 				"",                     // 31: relacl (NULL)
 				toastReloptions,        // 32: reloptions ({autovacuum_enabled=false})
 				"",                     // 33: relpartbound
@@ -9146,7 +9153,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 				"f",                       // 27: relispartition
 				"0",                       // 28: relrewrite
 				"0",                       // 29: relfrozenxid
-				"1",                       // 30: relminmxid
+				"0",                       // 30: relminmxid
 				"",                        // 31: relacl (NULL)
 				"",                        // 32: reloptions (NULL)
 				"",                        // 33: relpartbound
@@ -9303,7 +9310,7 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 			idxIsPartition,              // 27: relispartition (M0149-0001h1a29)
 			"0",                         // 28: relrewrite
 			"0",                         // 29: relfrozenxid
-			"1",                         // 30: relminmxid
+			"0",                         // 30: relminmxid
 			"",                          // 31: relacl (NULL)
 			idxReloptions,               // 32: reloptions ({fillfactor=N} or NULL)
 			"",                          // 33: relpartbound
@@ -10133,18 +10140,6 @@ func (c *InMemory) registerSystemTables() {
 		// of hard-coding a single `postgres` row. CREATE DATABASE
 		// adds entries; the recovery driver replays them.
 		names := c.ListDatabases()
-		// datfrozenxid: the cluster-wide candidate (min relfrozenxid across user
-		// heaps). When no user heap has been frozen yet DatFrozenXID returns
-		// InvalidTransactionID(0); report the bootstrap FrozenTransactionID(2)
-		// instead so the column never shows a non-existent XID 0 (mirrors PG's
-		// fresh-database datfrozenxid). datminmxid is the FirstMultiXactId(1)
-		// bootstrap value — goopg never advances a per-database multixact freeze
-		// horizon, so 1 is the accurate floor.
-		datFrozen := c.DatFrozenXID()
-		if datFrozen == storage.InvalidTransactionID {
-			datFrozen = storage.FrozenTransactionID
-		}
-		datFrozenStr := strconv.FormatUint(uint64(datFrozen), 10)
 		out := make([][]string, 0, len(names))
 		for _, n := range names {
 			// The bootstrap template databases carry their canonical PG
@@ -10217,6 +10212,12 @@ func (c *InMemory) registerSystemTables() {
 					}
 				}
 			}
+			frozenXID, minMXID := storage.FirstNormalTransactionID, multixact.FirstMultiXactId
+			if read := c.databaseHorizons.Load(); read != nil {
+				if db, err := strconv.ParseUint(oid, 10, 32); err == nil {
+					frozenXID, minMXID = (*read)(uint32(db))
+				}
+			}
 			out = append(out, []string{
 				oid, // oid: conventional database OID (M0097-0021)
 				n,
@@ -10229,8 +10230,8 @@ func (c *InMemory) registerSystemTables() {
 				// filter on `datconnlimit <> -2`.
 				strconv.FormatInt(int64(c.DatabaseConnLimit(n)), 10),
 				datistemplate,  // datistemplate: true for template0/template1
-				datFrozenStr,   // datfrozenxid: cluster-wide min(relfrozenxid), bootstrap floor 2
-				"1",            // datminmxid: FirstMultiXactId bootstrap floor
+				strconv.FormatUint(uint64(frozenXID), 10), // datfrozenxid
+				strconv.FormatUint(uint64(minMXID), 10),   // datminmxid
 				dattablespace,  // dattablespace: the database's tablespace (M0149-0030a)
 				"C",            // datcollate: fresh `initdb --locale=C` bootstrap value
 				"C",            // datctype: fresh `initdb --locale=C` bootstrap value
@@ -22454,35 +22455,10 @@ func (c *InMemory) AllViews(dbOid ...uint32) []*Table {
 	return out
 }
 
-// DatFrozenXID returns the minimum RelFrozenXID across all user (non-virtual,
-// non-system) tables that have a valid relfrozenxid, or 0 when none do. This
-// is the cluster-wide datfrozenxid candidate: every XID strictly below it is
-// frozen in every user heap, so CLOG status for those XIDs can be truncated.
-// Mirrors PG's per-database datfrozenxid = min(pg_class.relfrozenxid) computed
-// at the end of VACUUM (vac_update_datfrozenxid). System relations are
-// excluded because goopg does not freeze them; including their default-zero
-// relfrozenxid would pin truncation at 0. Does NOT mutate any catalog state.
-func (c *InMemory) DatFrozenXID() storage.TransactionID {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	var oldest storage.TransactionID
-	for _, t := range c.ns(DefaultDBOid).tables {
-		if t.Virtual || IsSystemRelation(t.OID) {
-			continue
-		}
-		if t.RelFrozenXID == storage.InvalidTransactionID {
-			continue
-		}
-		// Select the oldest relfrozenxid using wraparound-safe modular
-		// comparison (mirrors PG vac_update_datfrozenxid's
-		// TransactionIdPrecedes). Plain `<` would mis-order XIDs that
-		// straddle the 2^32 boundary and pick a too-recent horizon,
-		// truncating CLOG status still needed by older frozen tuples.
-		if oldest == storage.InvalidTransactionID || storage.XIDPrecedes(t.RelFrozenXID, oldest) {
-			oldest = t.RelFrozenXID
-		}
-	}
-	return oldest
+// SetDatabaseHorizons sets what reads datfrozenxid and datminmxid of a database
+// from pg_database.
+func (c *InMemory) SetDatabaseHorizons(read func(dbOid uint32) (storage.TransactionID, multixact.MultiXactId)) {
+	c.databaseHorizons.Store(&read)
 }
 
 // SetDatabaseACLChangeXID records xid as the writer of the most recent

@@ -49,7 +49,8 @@ import (
 //     deleted by a committed-but-never-directly-stamped subxact can
 //     resurrect after a sufficiently later restart, out of scope for P0-E5's
 //     top-level-transaction incident).
-//  3. Aborted xmin → dead, for every layout. This is deliberately the ONLY
+//  3. Aborted xmin → dead, for every layout, unless it is frozen: then the xid may
+//     be that of a later transaction. This is deliberately the ONLY
 //     xmin check for PG18-canonical rows: basebackup tuples carry upstream
 //     xmin values that are out-of-range for the local clog (GetStatus →
 //     Unknown) and must pass through, or catalogs empty on standby bootstrap.
@@ -59,7 +60,7 @@ func catalogRowLive(clog *transam.CLog, ht storage.HeapTuple, requireCommittedXm
 	if ht.Header.Xmin == storage.InvalidTransactionID {
 		return false
 	}
-	if ht.Header.Xmax != storage.InvalidTransactionID {
+	if ht.Header.Xmax != storage.InvalidTransactionID && !storage.IsHeapTupleLockOnly(ht.Header.Infomask) {
 		// No CLOG context (bootstrap/unit path without recovery wiring):
 		// conservative default, matches the pre-B0.2 behavior.
 		if clog == nil {
@@ -71,7 +72,7 @@ func catalogRowLive(clog *transam.CLog, ht storage.HeapTuple, requireCommittedXm
 		// xmax aborted: this version was never actually superseded — it is
 		// still the live row. Fall through to the xmin checks below.
 	}
-	if clog == nil {
+	if clog == nil || storage.HeapXminIsFrozen(ht.Header.Infomask) {
 		return true
 	}
 	if clog.GetStatus(ht.Header.Xmin) == transam.TxnStatusAborted {
@@ -4748,6 +4749,29 @@ func (r *Runtime) RefreshSequenceAfterReplay(rel storage.RelFileNode) {
 	rel.Fork = storage.MainFork
 	if last, logCnt, called, ok := readSequencePageTuple(r.StorageMgr, rel, page); ok {
 		executor.SetSequencePageState(name, last, logCnt, called, dbOid)
+	}
+}
+
+// RefreshFrozenIDsAfterReplay takes over relfrozenxid and relminmxid of the
+// pg_class row at line, which a VACUUM on the primary changed in place.
+func (r *Runtime) RefreshFrozenIDsAfterReplay(tag storage.BufferTag, line uint16) {
+	cat, ok := r.Catalog.(*catalog.InMemory)
+	if !ok || cat == nil || r.StorageMgr == nil {
+		return
+	}
+	page := make(storage.Page, storage.BlockSize)
+	if err := r.StorageMgr.ReadBlock(tag.Rel, tag.Block, page); err != nil {
+		slog.Warn("cannot read pg_class", "err", err)
+		return
+	}
+	row, err := storage.PageGetHeapTuple(page, line)
+	if err != nil {
+		return // changed since by a later record of the same page
+	}
+	if oid, ids, ok := executor.ClassFrozenIDs(row.Data); ok {
+		if tbl, _, ok := cat.LookupTableByOIDAllDBs(oid); ok {
+			tbl.RelFrozenXID, tbl.RelMinMXID = ids.XID, ids.Multi
+		}
 	}
 }
 

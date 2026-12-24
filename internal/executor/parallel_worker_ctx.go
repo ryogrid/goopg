@@ -96,7 +96,6 @@ func NewWorkerContext(leader *Context, workerMctx *mmgr.Context, workerCtx conte
 	w.RecoveryLSNs = leader.RecoveryLSNs
 	w.RecoveryPause = leader.RecoveryPause
 	w.EnableOpportunisticPrune = leader.EnableOpportunisticPrune
-	w.FreezeMinAge = leader.FreezeMinAge
 	w.SyncCommitMode = leader.SyncCommitMode
 	w.AsyncCommit = leader.AsyncCommit
 	w.NonSuperuserRole = leader.NonSuperuserRole

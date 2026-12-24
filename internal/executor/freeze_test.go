@@ -10,12 +10,12 @@ import (
 	"github.com/goopg/goopg/internal/commands/vacuum"
 )
 
-// newFreezeFixture creates a context wired with FSM, VM, and a FreezeMinAge
+// newFreezeFixture creates a context wired with FSM, VM, and a vacuum_freeze_min_age
 // of 50_000 (small so tests don't need to advance XIDs by 50 million).
 func newFreezeFixture(t *testing.T) (*Context, func()) {
 	t.Helper()
 	ctx, cleanup := newVMFixture(t) // includes FSM + VM
-	ctx.FreezeMinAge = 50_000       // 50k XID age for tests
+	ctx.GetSetting = func(name string) (string, bool) { return "50000", name == "vacuum_freeze_min_age" }
 	return ctx, cleanup
 }
 
@@ -39,7 +39,7 @@ func TestTupleFreezeBasic(t *testing.T) {
 	ctx.TxnMgr.SetNextXID(storage.TransactionID(1_000_000))
 	beginTx(t, ctx)
 
-	// VACUUM with freeze: FreezeMinAge=50k, currentXID=1M → freezeBelow=950k.
+	// VACUUM with freeze: freeze_min_age=50k, currentXID=1M → freezeBelow=950k.
 	// T1.XID ≈ 5 < 950k → tuple frozen.
 	if err := runDDL(t, ctx, "VACUUM t"); err != nil {
 		t.Fatalf("VACUUM: %v", err)
@@ -47,8 +47,8 @@ func TestTupleFreezeBasic(t *testing.T) {
 
 	// Verify RelFrozenXID was updated.
 	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "t"})
-	if tbl.RelFrozenXID == 0 {
-		t.Error("RelFrozenXID should be non-zero after freeze-vacuum")
+	if tbl.RelFrozenXID < 1_000_000 {
+		t.Errorf("RelFrozenXID = %d after freeze-vacuum", tbl.RelFrozenXID)
 	}
 
 	// Verify the tuple is visible: advance to 2M XIDs and check.
@@ -95,8 +95,8 @@ func TestTupleFreezeDoD(t *testing.T) {
 	}
 
 	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "dod"})
-	if tbl.RelFrozenXID == 0 {
-		t.Fatal("relfrozenxid should be set after freeze at 1B XIDs")
+	if tbl.RelFrozenXID < oneB {
+		t.Fatalf("relfrozenxid = %d after freeze at 1B XIDs", tbl.RelFrozenXID)
 	}
 	t.Logf("relfrozenxid=%d after 1B XID advance", tbl.RelFrozenXID)
 
@@ -112,53 +112,8 @@ func TestTupleFreezeDoD(t *testing.T) {
 	}
 }
 
-// TestPageFreezeIntegration verifies the storage-level freeze function in
-// the context of a real page written by the executor.
-func TestPageFreezeIntegration(t *testing.T) {
-	ctx, cleanup := newFreezeFixture(t)
-	defer cleanup()
-
-	if err := runDDL(t, ctx, "CREATE TABLE pf (x int)"); err != nil {
-		t.Fatal(err)
-	}
-	if err := runDDL(t, ctx, "INSERT INTO pf VALUES (1)"); err != nil {
-		t.Fatal(err)
-	}
-	commitTx(t, ctx)
-
-	// Advance XID counter so the inserted tuple is "old".
-	ctx.TxnMgr.SetNextXID(storage.TransactionID(100_000))
-	beginTx(t, ctx)
-
-	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "pf"})
-	heapRel := ctx.Catalog.RelFileNode(tbl)
-
-	// Compute freezeBelow manually and call PageFreezeOldTuples directly.
-	freezeBelow := storage.TransactionID(100_000 - 50_000) // 50_000
-	slot, err := ctx.Pool.Pin(storage.BufferTag{Rel: heapRel, Block: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	slot.Lock()
-	fs, ferr := storage.PageFreezeOldTuples(slot.Page(), freezeBelow)
-	slot.Unlock()
-	ctx.Pool.Unpin(slot)
-	if ferr != nil {
-		t.Fatalf("PageFreezeOldTuples: %v", ferr)
-	}
-	if fs.Frozen != 1 {
-		t.Errorf("expected 1 frozen tuple, got %d", fs.Frozen)
-	}
-
-	// The row should still be visible via MVCC.
-	rows := runQuery(t, ctx, "SELECT x FROM pf")
-	if len(rows) != 1 {
-		t.Fatalf("expected 1 row after freeze, got %d", len(rows))
-	}
-}
-
 // TestVacuumFreezeStats verifies that vacuumCore correctly reports the
-// Frozen count and NewFrozenXID in Stats.
+// Frozen count and NewRelFrozenXID in Stats.
 func TestVacuumFreezeStats(t *testing.T) {
 	ctx, cleanup := newFreezeFixture(t)
 	defer cleanup()
@@ -179,18 +134,19 @@ func TestVacuumFreezeStats(t *testing.T) {
 	tbl, _ := ctx.Catalog.LookupTable(parser.ObjectName{Name: "vs"})
 	heapRel := ctx.Catalog.RelFileNode(tbl)
 
-	freezeBelow := storage.TransactionID(200_000 - 50_000) // 150_000
-	stats, err := vacuum.VacuumWithOptions(ctx.Pool, ctx.TxnMgr, heapRel,
-		vacuum.VacuumOptions{FreezeBelow: freezeBelow})
+	ages := vacuum.DefaultFreezeAges()
+	ages.MinAge = 50_000
+	horizon := ctx.TxnMgr.OldestXmin()
+	cut, _ := vacuum.GetCutoffs(ctx.TxnMgr, nil, horizon, tbl.RelFrozenXID, tbl.RelMinMXID, ages)
+	stats, err := vacuum.VacuumWithOptions(ctx.Pool, ctx.TxnMgr, heapRel, vacuum.VacuumOptions{Cutoffs: &cut})
 	if err != nil {
 		t.Fatalf("VacuumWithOptions: %v", err)
 	}
 	if stats.Frozen != 3 {
 		t.Errorf("expected 3 frozen tuples, got %d", stats.Frozen)
 	}
-	// All 3 tuples frozen → NewFrozenXID should be 0 (none unfrozen).
-	if stats.NewFrozenXID != 0 {
-		t.Errorf("expected NewFrozenXID=0 (all frozen), got %d", stats.NewFrozenXID)
+	if stats.NewRelFrozenXID != horizon {
+		t.Errorf("relfrozenxid = %d with all rows frozen, want %d", stats.NewRelFrozenXID, horizon)
 	}
 }
 

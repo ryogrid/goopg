@@ -44,6 +44,7 @@ const (
 	pgClassOffRelRowSecurity = 127 // relrowsecurity, then relforcerowsecurity (M0149-0122)
 	pgClassOffRelIsPopulated = 129 // relispopulated (02e item A)
 	pgClassOffRelReplIdent   = 130 // relreplident (M0149-0080h)
+	pgClassOffRelFrozenXID   = 136 // relfrozenxid, relminmxid
 	pgAttributeOffRelID      = 0
 	pgAttributeOffName       = 4
 	pgAttributeOffTypID      = 68
@@ -624,6 +625,8 @@ type PGClassRow struct {
 	// (byte 129 of the fixed part); the legacy DecodePGClassRow leaves it false,
 	// so callers must guard reload use on the physical path. 02e item A.
 	RelIsPopulated bool
+	// RelFrozenXID and RelMinMXID: DecodePGClassPhysicalRow only.
+	RelFrozenXID, RelMinMXID uint32
 	// RelReplIdent holds pg_class.relreplident ('d', 'f', 'n' or 'i'). Only
 	// DecodePGClassPhysicalRow populates it. M0149-0080h.
 	RelReplIdent string
@@ -977,6 +980,8 @@ func DecodePGClassPhysicalRow(data []byte) (PGClassRow, error) {
 		RelIsShared:    relIsShared,
 		RelIsPopulated: relIsPopulated,
 		RelReplIdent:   string([]byte{data[pgClassOffRelReplIdent]}),
+		RelFrozenXID:   binary.LittleEndian.Uint32(data[pgClassOffRelFrozenXID:]),
+		RelMinMXID:     binary.LittleEndian.Uint32(data[pgClassOffRelFrozenXID+4:]),
 
 		RelRowSecurity:      data[pgClassOffRelRowSecurity] != 0,
 		RelForceRowSecurity: data[pgClassOffRelRowSecurity+1] != 0,
