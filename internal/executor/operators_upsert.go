@@ -68,10 +68,9 @@ type upsertOp struct {
 	child        Operator
 	rowsAffected int64
 	done         bool
-	// RETURNING accumulator: appendUpsertRetRow fills retRows during the
-	// processing loop; Next() streams them out on subsequent calls.
-	retRows []Row
-	retIdx  int
+	// uncheckedInserted is uncheckedColumns for rows that are inserted.
+	uncheckedInserted func(*catalog.Column) bool
+	returned
 	// arbiterTree is opened lazily on first conflict probe (or
 	// first row insert when ArbiterIndex != nil) and kept across
 	// the statement for cheap reuse. nil when ArbiterIndex is nil
@@ -139,8 +138,7 @@ func (o *upsertOp) appendUpsertRetRow(oldRow, row Row) error {
 	if err != nil {
 		return err
 	}
-	o.retRows = append(o.retRows, retRow)
-	return nil
+	return o.add(retRow)
 }
 
 func (o *upsertOp) Open(ctx *Context) error {
@@ -186,9 +184,13 @@ func (o *upsertOp) Close() error { return o.child.Close() }
 // BEFORE STATEMENT INSERT, then UPDATE for DO UPDATE; afterwards AFTER
 // STATEMENT UPDATE, then INSERT.
 func (o *upsertOp) Next() (TupleSlot, error) {
+	return o.nextReturned(o.plan.ReturningSchema, o.insertWithTriggers)
+}
+
+func (o *upsertOp) insertWithTriggers() error {
 	tbl := o.plan.Table
-	if o.done || len(tbl.Triggers) == 0 {
-		return o.next()
+	if len(tbl.Triggers) == 0 {
+		return o.insertRows()
 	}
 	doUpdate := o.plan.OnConflict != nil && o.plan.OnConflict.Action == optimizer.OnConflictActionUpdate
 	var updCols map[string]bool
@@ -196,26 +198,22 @@ func (o *upsertOp) Next() (TupleSlot, error) {
 		updCols = o.updateColumns()
 	}
 	if err := fireBeforeStatementTriggers(o.ctx, tbl, "insert", nil); err != nil {
-		return nil, err
+		return err
 	}
 	if doUpdate {
 		if err := fireBeforeStatementTriggers(o.ctx, tbl, "update", updCols); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	slot, err := o.next()
-	if err != nil && err != EOF {
-		return slot, err
+	if err := o.insertRows(); err != nil {
+		return err
 	}
 	if doUpdate {
 		if qerr := queueAfterStatementTriggers(o.ctx, tbl, "update", updCols); qerr != nil {
-			return nil, qerr
+			return qerr
 		}
 	}
-	if qerr := queueAfterStatementTriggers(o.ctx, tbl, "insert", nil); qerr != nil {
-		return nil, qerr
-	}
-	return slot, err
+	return queueAfterStatementTriggers(o.ctx, tbl, "insert", nil)
 }
 
 // updateColumns is the DO UPDATE action's target column set, which decides
@@ -227,16 +225,7 @@ func (o *upsertOp) updateColumns() map[string]bool {
 	return o.updCols
 }
 
-func (o *upsertOp) next() (TupleSlot, error) {
-	if o.done {
-		if len(o.plan.Returning) > 0 && o.retIdx < len(o.retRows) {
-			row := o.retRows[o.retIdx]
-			o.retIdx++
-			return SlotFromRow(o.plan.ReturningSchema, row), nil
-		}
-		return nil, EOF
-	}
-	o.done = true
+func (o *upsertOp) insertRows() error {
 	defer o.ctx.ownCommand()()
 	parentRel := o.ctx.Catalog.RelFileNode(o.plan.Table)
 	parentCols := o.plan.Table.Columns
@@ -256,7 +245,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		src := slotRow(srcSlot)
 		// Reorder source row → target column order via plan.ColumnIndex.
@@ -281,11 +270,14 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		for _, tgtIdx := range o.plan.ColumnIndex {
 			upsertMissing[tgtIdx] = false
 		}
+		if o.uncheckedInserted == nil {
+			o.uncheckedInserted = uncheckedColumns(parentCols, o.plan.Uncertain, upsertMissing)
+		}
 		if err := fillMissingDefaults(o.ctx, o.plan.Table, inserted, upsertMissing); err != nil {
-			return nil, err
+			return err
 		}
 		if err := autoGenerateSerialValues(o.ctx, o.plan.Table, parentCols, inserted, upsertMissing); err != nil {
-			return nil, err
+			return err
 		}
 		// Assignment coercion, as plain INSERT does: range checks, typed
 		// literals, the numeric(p,s) typmod (M0146-0087; sibling of
@@ -293,10 +285,10 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if err := coerceAssigned(parentCols, inserted, func(i int) bool { return !upsertMissing[i] }, o.ctx, o.plan.Pos(), func(i int) optimizer.Expr {
 			return assignedBy(o.plan, o.child, i)
 		}); err != nil {
-			return nil, err
+			return err
 		}
 		if err := applyDefaultNumericTypmods(parentCols, inserted, upsertMissing, o.ctx, o.plan.Pos()); err != nil {
-			return nil, err
+			return err
 		}
 		// Clear the speculative-insert index-key cache so a later source row
 		// that conflicts directly (no speculative insert) cannot wrongly reuse
@@ -318,18 +310,18 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if o.route != nil {
 			leaf, err := o.route.foreignLeafFor(inserted)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if leaf != nil {
 				if !o.route.opts.DoNothing {
-					return nil, refuseForeignTarget(o.ctx, optimizer.ForeignInsertRefused, leaf)
+					return refuseForeignTarget(o.ctx, optimizer.ForeignInsertRefused, leaf)
 				}
 				if err := o.route.insert(leaf, inserted, o.stored(leaf, o.plan.ViewCheckQual, o.plan.ViewCheckNames, len(o.plan.Returning) > 0,
 					func(row Row, tid storage.ItemPointer, has bool) error {
 						o.retTID, o.hasRetTID = tid, has
 						return o.appendUpsertRetRow(nil, row)
 					})); err != nil {
-					return nil, err
+					return err
 				}
 				continue
 			}
@@ -337,10 +329,10 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if isPartitioned {
 			leaf, leafTree, ferr := o.routeAndOpenLeaf(inserted)
 			if ferr != nil {
-				return nil, ferr
+				return ferr
 			}
 			if leaf == nil {
-				return nil, (&ExecError{Code: "23514", Pos: o.plan.Pos(),
+				return (&ExecError{Code: "23514", Pos: o.plan.Pos(),
 					Message: fmt.Sprintf("no partition of relation %q found for row", o.plan.Table.Name)}).aboutTable(o.plan.Table)
 			}
 			rel = o.ctx.Catalog.RelFileNode(leaf)
@@ -352,7 +344,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			// insertOp uses remapRowForPartition; we must do the same.
 			virtual, err := virtualThrough(o.ctx, o.plan.Table, leaf.Columns)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if len(virtual) > 0 || !partitionColOrderMatches(parentCols, leaf.Columns) {
 				partLeaf = leaf
@@ -372,7 +364,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if len(writeTbl.Triggers) > 0 {
 			ret, ok, err := beforeInsertInPartition(o.ctx, writeTbl, insertedForLeaf, o.route.flush)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if !ok {
 				continue // BEFORE INSERT returned NULL — skip the row
@@ -388,11 +380,11 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		// ExecInsert computes them after the BEFORE triggers and before the probe:
 		// EXCLUDED shows them. ON CONFLICT stored NULL.
 		if err := computeStoredGenerated(o.ctx, writeTbl, cols, insertedForLeaf); err != nil {
-			return nil, err
+			return err
 		}
 		if partLeaf != nil {
 			if inserted, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, insertedForLeaf); err != nil {
-				return nil, err
+				return err
 			}
 		}
 
@@ -405,7 +397,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if o.ctx.Tx.XID == storage.InvalidTransactionID && o.ctx.TxnMgr != nil &&
 			(o.plan.OnConflict.Action == optimizer.OnConflictActionUpdate || o.ctx.TxnMgr.XIDOfHandle(o.ctx.Tx.Handle) != storage.InvalidTransactionID) {
 			if err := o.ctx.MaterializeWriterXID(); err != nil {
-				return nil, err
+				return err
 			}
 		}
 		var (
@@ -415,12 +407,12 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			conflicted  bool
 		)
 		if err := o.checkArbitersImmediate(writeTbl); err != nil {
-			return nil, err
+			return err
 		}
 	probe:
 		arbiterKey, conflictPtr, conflictRow, conflicted, err = o.probeArbiterWaiting(rel, cols, inserted)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		// M0119-0004 follow-up: NULLS NOT DISTINCT arbiter. A NULL conflict-key
 		// column yields a nil arbiter key (NULLs distinct by default), so the
@@ -435,7 +427,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 		if !conflicted {
 			nndPtr, nndRow, nndFound, nerr := o.probeArbiterNND(rel, writeTbl, cols, insertedForLeaf)
 			if nerr != nil {
-				return nil, nerr
+				return nerr
 			}
 			if nndFound {
 				conflicted = true
@@ -448,14 +440,14 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			// Release the speculative token regardless of conflict outcome. M0100-0006b.
 			globalSpecReg.SettleSpec(o.ctx.Tx.XID)
 			if ierr != nil {
-				return nil, ierr
+				return ierr
 			}
 			if conflict != nil {
 				// Another session inserted the key since the probe. Cancel our
 				// row, if it was written, and handle the conflict below.
 				if specPtr.Offset != 0 {
 					if cerr := o.cancelSpeculativeRow(rel, specPtr); cerr != nil {
-						return nil, cerr
+						return cerr
 					}
 				}
 				if conflict.otherIndex {
@@ -473,10 +465,10 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				conflictRow = conflict.row
 			} else {
 				if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, specPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
-					return nil, err
+					return err
 				}
 				if err := o.appendUpsertRetRow(nil, inserted); err != nil {
-					return nil, err
+					return err
 				}
 				o.rowsAffected++
 				continue
@@ -492,7 +484,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			// compensate with two explicit calls here.
 			for range 2 {
 				if _, err := o.ctx.arbiterProbeKey(o.plan.OnConflict, o.plan.Table, inserted, o.plan.Pos()); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			// Skip silently — RowsAffected does NOT bump.
@@ -504,7 +496,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			// call in ExecOnConflictUpdate.
 			if o.plan.OnConflict.ArbiterIndex != nil {
 				if _, err := o.ctx.arbiterProbeKey(o.plan.OnConflict, o.plan.Table, inserted, o.plan.Pos()); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			// When the leaf has different column order, conflictRow is in leaf
@@ -513,7 +505,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			evalConflictRow := conflictRow
 			if partLeaf != nil {
 				if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
-					return nil, err
+					return err
 				}
 			}
 			// rowChanged: another transaction updated or deleted the conflicting
@@ -521,22 +513,22 @@ func (o *upsertOp) next() (TupleSlot, error) {
 			rowChanged := false
 			for {
 				if err := o.checkSecondTime(rel, conflictPtr); err != nil {
-					return nil, err
+					return err
 				}
 				if needsDetoast(conflictRow) {
 					if conflictRow, err = DetoastRow(o.ctx, rel, cols, conflictRow); err != nil {
-						return nil, err
+						return err
 					}
 					evalConflictRow = conflictRow
 					if partLeaf != nil {
 						if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
-							return nil, err
+							return err
 						}
 					}
 				}
 				updated, skip, err := o.evalUpdate(evalConflictRow, inserted, conflictPtr)
 				if err != nil {
-					return nil, err
+					return err
 				}
 				if skip {
 					continue nextSourceRow
@@ -549,7 +541,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					// already-computed key so completion stays blocked until the other
 					// transaction settles.
 					if _, err := o.ctx.arbiterProbeKey(o.plan.OnConflict, o.plan.Table, inserted, o.plan.Pos()); err != nil {
-						return nil, err
+						return err
 					}
 					qctx := o.ctx.Ctx
 					if qctx == nil {
@@ -562,12 +554,12 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					if isInFlightInsert {
 						waited, serr := globalSpecReg.WaitForSpecToken(qctx, inProgressXID, o.ctx.backendPID(), o.ctx.Tx.XID)
 						if serr != nil {
-							return nil, statementCanceled(serr)
+							return statementCanceled(serr)
 						}
 						if waited {
 							// Re-run arbiter expression after spec token released.
 							if _, err := o.ctx.arbiterProbeKey(o.plan.OnConflict, o.plan.Table, inserted, o.plan.Pos()); err != nil {
-								return nil, err
+								return err
 							}
 						}
 					}
@@ -576,12 +568,12 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						err := waitForXact(o.ctx, inProgressXID)
 						globalSpecReg.DeregisterXIDWait(o.ctx.Tx.XID)
 						if err != nil {
-							return nil, err
+							return err
 						}
 					}
 					if isInFlightInsert && o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
 						if o.ctx.TxnMgr != nil && !o.ctx.TxnMgr.HasAbortedXID(inProgressXID) {
-							return nil, &ExecError{
+							return &ExecError{
 								Code:    "40001",
 								Pos:     o.plan.Pos(),
 								Message: "could not serialize access due to concurrent update",
@@ -596,18 +588,18 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					o.beginArbiterProbe(arbiterKey)
 					conflictPtr, conflictRow, conflicted, err = o.probeArbiterByKey(rel, cols, arbiterKey)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if !conflicted {
 						retryPtr, conflict, aerr := o.applyInsert(rel, writeTbl, cols, insertedForLeaf, inserted)
 						globalSpecReg.SettleSpec(o.ctx.Tx.XID)
 						if aerr != nil {
-							return nil, aerr
+							return aerr
 						}
 						if conflict != nil {
 							if retryPtr.Offset != 0 {
 								if cerr := o.cancelSpeculativeRow(rel, retryPtr); cerr != nil {
-									return nil, cerr
+									return cerr
 								}
 							}
 							conflictPtr = conflict.ptr
@@ -616,16 +608,16 @@ func (o *upsertOp) next() (TupleSlot, error) {
 							evalConflictRow = conflictRow
 							if partLeaf != nil {
 								if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
-									return nil, err
+									return err
 								}
 							}
 							continue
 						}
 						if err := queueAfterRowEvent(o.ctx, writeTbl, "insert", nil, insertedForLeaf, nil, fkCheckOf(o.ctx, o.plan.Table, writeTbl, retryPtr, nil, inserted, o.plan.Table.ForeignKeys)); err != nil {
-							return nil, err
+							return err
 						}
 						if err := o.appendUpsertRetRow(nil, inserted); err != nil {
-							return nil, err
+							return err
 						}
 						o.rowsAffected++
 						continue nextSourceRow
@@ -634,7 +626,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					evalConflictRow = conflictRow
 					if partLeaf != nil {
 						if evalConflictRow, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, conflictRow); err != nil {
-							return nil, err
+							return err
 						}
 					}
 					continue
@@ -647,7 +639,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 				if cerr := coerceRowForConstraintChecks(parentCols, updated, func(i int) bool {
 					return i < len(parentCols) && setNames[parentCols[i].Name]
 				}, o.ctx, o.plan.Pos()); cerr != nil {
-					return nil, cerr
+					return cerr
 				}
 				updatedForLeaf := updated
 				if partLeaf != nil {
@@ -659,7 +651,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					t := o.conflictTarget(rel, cols, conflictPtr)
 					latest, gone, err := (*mergeRow)(nil).lockRow(t)
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if gone || latest != nil {
 						rowChanged = true
@@ -667,7 +659,7 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					}
 					ret, ok, err := fireTriggersCols(o.ctx, writeTbl, "before", "update", conflictRow, updatedForLeaf, o.updateColumns())
 					if err != nil {
-						return nil, err
+						return err
 					}
 					if !ok {
 						continue nextSourceRow
@@ -680,11 +672,11 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					}
 				}
 				if err := computeStoredGenerated(o.ctx, writeTbl, cols, updatedForLeaf); err != nil {
-					return nil, err
+					return err
 				}
 				if partLeaf != nil {
 					if updated, err = rowOfParent(o.ctx, o.plan.Table, partLeaf.Columns, updatedForLeaf); err != nil {
-						return nil, err
+						return err
 					}
 				}
 				if err := checkPartitionConstraint(o.ctx, writeTbl, cols, updatedForLeaf, nil); err != nil {
@@ -693,15 +685,15 @@ func (o *upsertOp) next() (TupleSlot, error) {
 						err = &ExecError{Code: "0A000", Message: "invalid ON UPDATE specification",
 							Detail: "The result tuple would appear in a different partition than the original tuple."}
 					}
-					return nil, err
+					return err
 				}
 				m := o.member(writeTbl, rel)
 				if err := o.applyUpdate(rel, writeTbl, cols, conflictPtr, conflictRow, updatedForLeaf, updated); err != nil {
 					if !errors.Is(err, errConflictRowChanged) {
-						return nil, err
+						return err
 					}
 					if o.ctx.Tx.Isolation != transam.IsolationReadCommitted {
-						return nil, &ExecError{Code: "40001", Pos: o.plan.Pos(),
+						return &ExecError{Code: "40001", Pos: o.plan.Pos(),
 							Message: "could not serialize access due to concurrent update"}
 					}
 					rowChanged = true
@@ -712,36 +704,28 @@ func (o *upsertOp) next() (TupleSlot, error) {
 					fk = fk.withAction(writeTbl, conflictRow, updatedForLeaf)
 				}
 				if err := queueAfterRowEvent(o.ctx, writeTbl, "update", conflictRow, updatedForLeaf, o.updateColumns(), fk); err != nil {
-					return nil, err
+					return err
 				}
 				if err := o.appendUpsertRetRow(evalConflictRow, updated); err != nil {
-					return nil, err
+					return err
 				}
 				o.rowsAffected++
 				continue nextSourceRow
 			}
 		default:
-			return nil, &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("unexpected OnConflictAction %d", o.plan.OnConflict.Action)}
+			return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: fmt.Sprintf("unexpected OnConflictAction %d", o.plan.OnConflict.Action)}
 		}
 	}
 	if o.route != nil {
 		n, err := o.route.finish()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		o.rowsAffected += n
 	}
 	// Restore parent's tree handle so Close() releases a stable resource.
 	o.arbiterTree = parentTree
-	// Yield the first RETURNING row inline; subsequent rows come from the
-	// done-branch. Without RETURNING, return EOF so the wire layer issues
-	// `INSERT N`.
-	if len(o.plan.Returning) > 0 && o.retIdx < len(o.retRows) {
-		row := o.retRows[o.retIdx]
-		o.retIdx++
-		return SlotFromRow(o.plan.ReturningSchema, row), nil
-	}
-	return nil, EOF
+	return nil
 }
 
 // routeAndOpenLeaf finds the partition leaf that the row maps to and
@@ -1155,7 +1139,7 @@ func (o *upsertOp) applyInsert(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// NOT NULL / CHECK / domain constraint enforcement on the finalized
 	// inserted row, mirroring insertOp.Next (M0122-0005 follow-up — the
 	// INSERT arm of ON CONFLICT previously enforced none of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, insertedLeaf, o.uncheckedInserted); cerr != nil {
 		return none, nil, cerr
 	}
 	if err := checkRoutedRow(o.ctx, o.plan.Table, tbl, insertedLeaf); err != nil {
@@ -1417,7 +1401,7 @@ func (o *upsertOp) applyUpdate(rel storage.RelFileNode, tbl *catalog.Table, cols
 	// updated row, mirroring the plain-UPDATE write paths (M0122-0005
 	// follow-up — the DO UPDATE arm of ON CONFLICT previously enforced none
 	// of these).
-	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf); cerr != nil {
+	if cerr := checkRowConstraintsForWrite(o.ctx, tbl, cols, updatedLeaf, uncheckedColumns(o.plan.Table.Columns, o.plan.OnConflict.Uncertain, nil)); cerr != nil {
 		return cerr
 	}
 	// Unique indexes whose key changed (the arbiter included) are probed

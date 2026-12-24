@@ -86,6 +86,14 @@ func (c *schemaRefs) add(pos int, schema, name string) {
 	}
 }
 
+// ConstantSchemaRefs is SchemaRefs for a string at pos that is read as a value of
+// the type typ.
+func ConstantSchemaRefs(typ, value string, pos int) []ObjectName {
+	c := &schemaRefs{}
+	c.constant(ObjectName{Name: typ}, &StringConst{pos: pos, Value: value})
+	return c.refs
+}
+
 // constant adds the name in a constant of a reg* type.
 func (c *schemaRefs) constant(typ ObjectName, e Expr) {
 	lit, ok := e.(*StringConst)

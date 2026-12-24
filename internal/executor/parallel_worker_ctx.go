@@ -29,7 +29,7 @@ package executor
 //
 //   - CREATED EMPTY: every per-statement cache, stats map, arena, and the
 //     notice/warning buffers. Sharing these is what would actually break.
-//     Three of them — CTERowCache, MaterializedCTEs, WorkTableRows — are
+//     Two of them — CTERowCache, WorkTableRows — are
 //     written DURING execution, and a concurrent write to a shared Go map is a
 //     fatal runtime throw, not a race-detector report: `go test -race` will not
 //     save you, the process dies.

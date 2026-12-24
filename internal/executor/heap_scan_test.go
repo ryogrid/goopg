@@ -15,7 +15,7 @@ func TestUnreadableRowIsAnError(t *testing.T) {
 	for _, c := range []struct{ name, setup, sql string }{
 		{"UPDATE", "", "UPDATE t SET b = b + 1"},
 		{"DELETE", "", "DELETE FROM t"},
-		{"DELETE with a condition", "", "DELETE FROM t WHERE b = 2"},
+		{"DELETE with a condition", "", "DELETE FROM t WHERE c = 'y'"},
 		{"UPDATE by an index", "CREATE INDEX ON t (a)", "UPDATE t SET b = 3 WHERE a = 2"},
 		{"SELECT", "", "SELECT * FROM t"},
 		{"CREATE INDEX", "", "CREATE INDEX ON t (b)"},

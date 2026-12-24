@@ -649,19 +649,19 @@ func firstColumns(tbl *catalog.Table, n int) []string {
 	return out
 }
 
-// assignedColumns are the columns of a SET list, one with subscripts only once.
+// assignedColumns are the columns of a SET list, one with assignments to parts only once.
 func assignedColumns(set []parser.UpdateAssign) []string {
 	var out []string
 	parts := map[string]bool{}
 	for _, a := range set {
-		switch {
-		case len(a.Columns) > 0:
-			out = append(out, a.Columns...)
-		case a.Subscript == nil:
-			out = append(out, a.Column)
-		case !parts[a.Column]:
-			parts[a.Column] = true
-			out = append(out, a.Column)
+		for _, t := range a.Targets() {
+			if t.Path != nil {
+				if parts[t.Column] {
+					continue
+				}
+				parts[t.Column] = true
+			}
+			out = append(out, t.Column)
 		}
 	}
 	return out

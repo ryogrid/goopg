@@ -16,6 +16,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -544,6 +545,10 @@ func walkPlan(b *strings.Builder, n optimizer.Node, depth int, rows *[]Row, opts
 // wrapper's POST-qual row estimate (see below).
 func walkPlanFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.ExplainOptions, attachedFilter optimizer.Expr, attachedFilterNode optimizer.Node, reg *subPlanReg) {
 	defer reg.enter(n)()
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok { // no node of PG
+		walkPlanFiltered(d.Body, indent, rows, opts, nil, nil, reg)
+		return
+	}
 	// Skip Project wrappers: PG has no "Projection" plan node;
 	// the projection is part of the parent / scan's render.
 	if p, ok := n.(*optimizer.Project); ok {
@@ -2596,7 +2601,7 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				}
 			}
 		}
-		if col, ok := k.Expr.(*optimizer.ColumnRef); ok {
+		if col, ok := optimizer.SortOperand(k.Expr).(*optimizer.ColumnRef); ok {
 			if agg := childAggregateThroughFilters(child); agg != nil {
 				// Entry (i) — Sort above agg (aggOutputKeyExpr).
 				if e, hit := aggOutputKeyExpr(col, agg, reg, qualify); hit {
@@ -2646,6 +2651,8 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 				keyExpr = ch
 			}
 		}
+		using, _ := k.Expr.(*optimizer.SortUsing)
+		keyExpr = optimizer.SortOperand(keyExpr)
 		collation := ""
 		if c, ok := keyExpr.(*optimizer.CollateExpr); ok {
 			keyExpr, collation = c.Operand, " COLLATE "+pgQuoteIdent(c.CollationName)
@@ -2663,7 +2670,9 @@ func sortKeyParts(child optimizer.Node, keys []optimizer.SortKey, reg *subPlanRe
 		}
 		bare = append(bare, s)
 		s += collation
-		if k.Desc {
+		if using != nil {
+			s += " USING " + using.Name
+		} else if k.Desc {
 			s += " DESC"
 		}
 		// Emit NULLS FIRST/LAST only when it's non-default.
@@ -2817,7 +2826,9 @@ func chaseKeyExprToInitPlanRef(key optimizer.Expr, child optimizer.Node, reg *su
 // differs from the direction's default (show_sortorder_options).
 func sortOrderSuffix(k optimizer.SortKey) string {
 	s := ""
-	if k.Desc {
+	if u, ok := k.Expr.(*optimizer.SortUsing); ok {
+		s += " USING " + u.Name
+	} else if k.Desc {
 		s += " DESC"
 	}
 	if k.NullsFirst && !k.Desc {
@@ -3894,7 +3905,7 @@ func formatJoinKeyCond(p *optimizer.Join, reg *subPlanReg, qualify bool) string 
 		// M0146-0042: the key is an equality like any other qual, so a
 		// varchar side shows the RelabelType to text make_op gave it
 		// (`((v1.s_store_name)::text = (v2.s_store_name)::text)`, TPC-DS
-		// Q47/Q57's Merge Cond) — formatTextCastOperands' rule.
+		// Q47/Q57's Merge Cond) — formatConvertedOperands' rule.
 		lk, rk := stringTypeName(k.Left), stringTypeName(k.Right)
 		if lk != "" && rk != "" && lk != "bpchar" && rk != "bpchar" && !(lk == "text" && rk == "text") {
 			if lk == "varchar" {
@@ -4740,7 +4751,14 @@ func wrapParen(s string) string {
 		// Heuristic: avoid double-wrap when the whole expression
 		// is already a single parenthesised group.
 		depth := 0
+		literal := false // '[1,5)' has a bracket of its own
 		for i, r := range s {
+			if r == '\'' {
+				literal = !literal
+			}
+			if literal {
+				continue
+			}
 			switch r {
 			case '(':
 				depth++
@@ -4776,6 +4794,8 @@ type explainEnv struct {
 	// clock (currentTimeLiteralTexts, M0149-0001h1a81). nil = print as written.
 	currentTimeText map[optimizer.Expr]string
 	isEnum          func(typ string) bool
+	// regOID reads a literal of a reg* type.
+	regOID func(typ, text string) (uint32, bool)
 	// constant prints a constant that is coerced to a type.
 	constant func(e optimizer.Expr, t catalog.Type) (string, bool)
 }
@@ -4787,6 +4807,16 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 		}
 		_, ok := ctx.Catalog.LookupEnum(typ, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
 		return ok
+	}, func(typ, text string) (uint32, bool) {
+		if !isRegIdentifierTypeName(typ) {
+			return 0, false
+		}
+		v, err := regIdentifierInput(NewStringDatum(text), typ, ctx, 0)
+		if err != nil {
+			return 0, false
+		}
+		oid, err := regIdentifierOIDFromDatum(v, typ)
+		return oid, err == nil
 	}, func(e optimizer.Expr, t catalog.Type) (string, bool) { return constText(ctx, e, t) }}
 }
 
@@ -5866,12 +5896,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return x.Name
 	case *optimizer.IntegerConst:
-		if x.Wide {
-			return fmt.Sprintf("'%d'::bigint", x.Value)
-		}
-		return intConstText(x.Value)
+		return integerConstText(x)
 	case *optimizer.NumericConst:
-		return x.Value
+		return numericConstText(x.Value)
 	case *optimizer.StringConst:
 		// PG renders string literals as single-quoted; escape
 		// embedded single quotes per SQL convention.
@@ -5880,13 +5907,19 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return "'" + strings.ReplaceAll(v, "'", "''") + "'"
 			}
 		}
-		return "'" + strings.ReplaceAll(x.Value, "'", "''") + "'"
+		if x.Type.Name == "text" {
+			return quoteLiteral(x.Value) + "::text"
+		}
+		return quoteLiteral(x.Value)
 	case *optimizer.BooleanConst:
 		if x.Value {
 			return "true"
 		}
 		return "false"
 	case *optimizer.NullConst:
+		if x.Type.Name != "" && x.Type.Name != optimizer.UnknownTypeName {
+			return "NULL::" + typeLabel(x.Type)
+		}
 		return "NULL"
 	case *optimizer.BinaryOp:
 		if x.Op == parser.OpAnd || x.Op == parser.OpOr {
@@ -5920,10 +5953,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if l, r, ok := formatCoercedLiteralOperands(x, reg, qualify); ok {
 			return "(" + l + " " + x.Op.String() + " " + r + ")"
 		}
-		if l, r, ok := formatTextCastOperands(x, reg, qualify); ok {
-			return "(" + l + " " + x.Op.String() + " " + r + ")"
-		}
-		if l, r, ok := formatNumericPromotedOperands(x, reg, qualify); ok {
+		if l, r, ok := formatConvertedOperands(x, reg, qualify); ok {
 			return "(" + l + " " + x.Op.String() + " " + r + ")"
 		}
 		return "(" + formatExprQual(x.Left, reg, qualify) + " " + x.Op.String() + " " + formatExprQual(x.Right, reg, qualify) + ")"
@@ -5949,6 +5979,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return txt
 			}
 		}
+		if txt, ok := constCastText(x); ok {
+			return txt
+		}
 		// M0148-0001c3a1: an unknown literal coerced to name (namein at parse
 		// analysis) is a name-typed Const, which get_const_expr labels:
 		// `(stringu1 = 'TVAAAA'::name)`, regress create_index / select.
@@ -5968,11 +6001,21 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return quoteLiteral(cash.Out(c)) + "::money"
 			}
 		}
-		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && x.Typmod == 0 && sc.IsUntyped() {
+		if sc, isStr := x.Operand.(*optimizer.StringConst); isStr && x.Explicit && (mayBeRecord(nil, x) || x.Typmod == 0 && sc.IsUntyped()) {
 			return quoteLiteral(sc.Value) + "::" + literalTypeName(x.TargetType)
 		}
 		return formatExprQual(x.Operand, reg, qualify)
+	case *optimizer.CaseTestExpr:
+		return "CASE_TEST_EXPR"
 	case *optimizer.FuncCall:
+		if x.Cast != nil {
+			// get_func_expr with showimplicit; see explainScanProjectionOutput.
+			typ, ok := castTypeName(x.Cast.TargetType, 0)
+			if !ok {
+				typ = x.Cast.TargetType
+			}
+			return "(" + formatExprQual(x.Args[0], reg, qualify) + ")::" + typ
+		}
 		// An operator implemented as a call (money arithmetic → cash_*) is an
 		// OpExpr upstream and prints infix. M0149-0001k1.
 		if x.Operator != "" && len(x.Args) == 2 {
@@ -6006,6 +6049,22 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return strings.ToUpper(x.Name)
 			}
 			return strings.ToUpper(x.Name) + "(" + formatExprQual(x.Args[0], reg, qualify) + ")"
+		}
+		if x.Name == "array_slice" && len(x.Args) >= 3 {
+			base := formatExprQual(x.Args[0], reg, qualify)
+			if _, isVar := x.Args[0].(*optimizer.ColumnRef); !isVar {
+				base = "(" + base + ")"
+			}
+			bound := func(e optimizer.Expr) string {
+				if c, ok := e.(*optimizer.NullConst); ok && c.Type.Name == "" {
+					return ""
+				}
+				return formatExprQual(e, reg, qualify)
+			}
+			for i := 1; i+1 < len(x.Args); i += 2 {
+				base += "[" + bound(x.Args[i]) + ":" + bound(x.Args[i+1]) + "]"
+			}
+			return base
 		}
 		if len(x.Args) > 0 && reg != nil && reg.constant != nil {
 			switch x.Name {
@@ -6237,8 +6296,14 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		return b.String()
 	case *optimizer.ExtractExpr:
 		return "EXTRACT(" + x.Field + " FROM " + formatExprQual(x.Source, reg, qualify) + ")"
+	case *optimizer.SortUsing:
+		return formatExprQual(x.Operand, reg, qualify)
 	case *optimizer.CollateExpr:
-		// eval_const_expressions makes it a RelabelType to the same type.
+		// eval_const_expressions makes it a RelabelType to the same type, or gives
+		// a Const the collation.
+		if lit, ok := x.Operand.(*optimizer.StringConst); ok && !lit.BitString {
+			return quoteLiteral(lit.Value) + "::text" + constCollationText(x)
+		}
 		o := formatExprQual(x.Operand, reg, qualify)
 		if t, ok := optimizer.ExprResultType(x.Operand); ok && !t.IsArray {
 			switch typ, ok := castTypeName(t.Name, 0); {
@@ -6265,7 +6330,7 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if reg != nil && reg.target != "" && x.SourceTableIdx == 1 {
 			return reg.target + ".tableoid"
 		}
-		return "tableoid"
+		return reg.names().columnIn(reg.currentNode(), x.SourceTableIdx, "tableoid", qualify)
 	case *optimizer.CTIDExpr:
 		if reg != nil && reg.targetText[x] != "" {
 			return reg.targetText[x]
@@ -6493,6 +6558,12 @@ func formatInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool) string {
 		for i, v := range x.List {
 			parts[i] = formatExprQual(v, reg, qualify)
 		}
+		if t, ok := optimizer.ExprResultType(x.Operand); ok && x.Quantified && !x.SplicedArray && len(parts) == 1 {
+			t.IsArray = true
+			if lit, ok := unknownLiteralText(x.List[0], t); ok {
+				parts[0] = lit
+			}
+		}
 		rhs = strings.Join(parts, ", ")
 	}
 
@@ -6536,6 +6607,13 @@ func intConstText(v int64) string {
 	return strconv.FormatInt(v, 10)
 }
 
+func integerConstText(c *optimizer.IntegerConst) string {
+	if c.Wide {
+		return fmt.Sprintf("'%d'::bigint", c.Value)
+	}
+	return intConstText(c.Value)
+}
+
 // literalTypeName is format_type_with_typemod for the type of a '...'::type literal.
 func literalTypeName(typ string) string {
 	if elem, isArray := strings.CutSuffix(typ, "[]"); isArray {
@@ -6563,7 +6641,44 @@ func typedLiteralTypeName(t string) string {
 	case "timetz":
 		return "time with time zone"
 	}
-	return canonicalTypeName(t, 0)
+	return builtinTypeLabel(t)
+}
+
+// builtinTypeLabel is format_type for the name goopg gives a type. A type that is not
+// built in keeps its name.
+func builtinTypeLabel(t string) string {
+	c := parsefunc.NewCatalog(nil)
+	if oid := c.TypeOID(catalog.Type{Name: strings.ToLower(t)}); oid != 0 {
+		return c.FormatTypeWithTypemod(oid)
+	}
+	if elem, ok := strings.CutSuffix(t, "[]"); ok {
+		return pgQuoteIdent(elem) + "[]"
+	}
+	return pgQuoteIdent(t)
+}
+
+func typeLabel(t catalog.Type) string {
+	name := t.Name
+	if t.IsArray {
+		name += "[]"
+	}
+	return builtinTypeLabel(name)
+}
+
+// constCastText is the text of a constant that goopg keeps as a cast of a literal.
+func constCastText(x *optimizer.CastExpr) (string, bool) {
+	if x.Typmod != 0 {
+		return "", false
+	}
+	switch c := x.Operand.(type) {
+	case *optimizer.NullConst:
+		return "NULL::" + builtinTypeLabel(x.TargetType), true
+	case *optimizer.StringConst:
+		if x.SourceType == optimizer.UnknownTypeName && c.IsUntyped() && !strings.EqualFold(x.TargetType, "money") {
+			return quoteLiteral(c.Value) + "::" + builtinTypeLabel(x.TargetType), true
+		}
+	}
+	return "", false
 }
 
 // typedLiteralValueText is the Const's output-function text: a timestamp
@@ -6593,6 +6708,10 @@ func coercibleLiteral(e optimizer.Expr) (optimizer.Expr, bool) {
 	switch x := e.(type) {
 	case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst:
 		return e, true
+	case *optimizer.TypedStringLit:
+		if x.Type == "varchar" { // compared as text
+			return &optimizer.StringConst{Value: x.Value, Type: catalog.Type{Name: "text"}}, true
+		}
 	case *optimizer.CastExpr:
 		// An explicit cast of a literal without a modifier is folded to a
 		// Const at parse time, and eval_const_expressions folds the
@@ -6632,6 +6751,8 @@ func formatCoercedLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualif
 	switch x.Op {
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe,
 		parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
+	case parser.OpContains, parser.OpContainedBy, parser.OpOverlap:
+		return sameTypeLiteralOperand(x, reg, qualify)
 	default:
 		return "", "", false
 	}
@@ -6641,6 +6762,29 @@ func formatCoercedLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualif
 	// keeps its own type: `(tenthous = '3'::bigint)`, `(a = '1'::smallint)`.
 	if l, r, ok := formatCrossIntLiteralOperands(x, reg, qualify); ok {
 		return l, r, true
+	}
+	for i, side := range []optimizer.Expr{x.Left, x.Right} {
+		c, isCollate := side.(*optimizer.CollateExpr)
+		if !isCollate {
+			continue
+		}
+		if _, isLit := coercibleLiteral(c.Operand); !isLit {
+			continue
+		}
+		// The literal is a Const with that collation.
+		plain := *x
+		if i == 0 {
+			plain.Left = c.Operand
+		} else {
+			plain.Right = c.Operand
+		}
+		l, r, ok := formatCoercedLiteralOperands(&plain, reg, qualify)
+		if ok && i == 0 {
+			l += constCollationText(c)
+		} else if ok {
+			r += constCollationText(c)
+		}
+		return l, r, ok
 	}
 	lit, litLeft := coercibleLiteral(x.Left)
 	other := x.Right
@@ -6660,11 +6804,11 @@ func formatCoercedLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualif
 		t, ok = catalog.Type{Name: "text"}, true
 	}
 	if !ok || t.IsArray {
-		return "", "", false
+		return sameTypeLiteralOperand(x, reg, qualify)
 	}
 	otherText, litText, ok := coerceLiteralText(lit, t)
 	if !ok {
-		return "", "", false
+		return sameTypeLiteralOperand(x, reg, qualify)
 	}
 	o := formatExprQual(other, reg, qualify)
 	if otherText != "" {
@@ -6674,6 +6818,54 @@ func formatCoercedLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualif
 		return litText, o, true
 	}
 	return o, litText, true
+}
+
+// constCollationText is get_const_collation.
+func constCollationText(c *optimizer.CollateExpr) string {
+	if strings.EqualFold(c.CollationName, "default") {
+		return ""
+	}
+	return " COLLATE " + pgQuoteIdent(c.CollationName)
+}
+
+// sameTypeLiteralOperand renders an operator whose literal of unknown type takes the
+// type of the other operand.
+func sameTypeLiteralOperand(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, string, bool) {
+	typeOf := func(e optimizer.Expr) catalog.Type { t, _ := optimizer.ExprResultType(e); return t }
+	if lit, ok := unknownLiteralText(x.Right, typeOf(x.Left)); ok {
+		return formatExprQual(x.Left, reg, qualify), lit, true
+	}
+	if lit, ok := unknownLiteralText(x.Left, typeOf(x.Right)); ok {
+		return lit, formatExprQual(x.Right, reg, qualify), true
+	}
+	return "", "", false
+}
+
+// unknownLiteralText is get_const_expr for a literal of unknown type that was coerced
+// to t. ok is false where the text depends on settings or on the catalogs.
+func unknownLiteralText(e optimizer.Expr, t catalog.Type) (string, bool) {
+	lit, ok := e.(*optimizer.StringConst)
+	if !ok || !lit.IsUntyped() || lit.BitString {
+		return "", false
+	}
+	pc := parsefunc.NewCatalog(nil)
+	oid := pc.TypeOID(t)
+	if oid == 0 {
+		return "", false
+	}
+	name := pc.GoopgTypeName(oid)
+	switch strings.TrimSuffix(name, "[]") {
+	case "interval", "jsonb", "json", "bytea", "uuid", "inet", "cidr", "macaddr", "macaddr8", "pg_lsn", "tid", "xid", "xid8", "oid",
+		"point", "lseg", "path", "box", "polygon", "line", "circle", "int4range", "int8range", "numrange",
+		"int2", "int4", "int8", "float4", "float8", "numeric", "text", "bool":
+	default:
+		return "", false
+	}
+	c, err := evalConst(nil, optimizer.NewTypedConst(lit.Pos(), name, lit.Value, false), catalog.Type{Name: name}, false)
+	if c == nil || err != nil {
+		return "", false
+	}
+	return formatExprQual(c, nil, false), true
 }
 
 // formatCrossIntLiteralOperands renders `operand op CAST(int literal AS
@@ -6769,10 +6961,7 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		case *optimizer.IntegerConst:
 			// int2/int4/int8 all have int4 cross-type operators: the
 			// literal stays int4.
-			if c.Wide {
-				return "", fmt.Sprintf("'%d'::bigint", c.Value), true
-			}
-			return "", intConstText(c.Value), true
+			return "", integerConstText(c), true
 		case *optimizer.NumericConst:
 			return "numeric", numericConstText(c.Value), true
 		}
@@ -7047,31 +7236,65 @@ func isCharOrVarchar(e optimizer.Expr) bool {
 	return k == "varchar" || k == "bpchar"
 }
 
-// formatTextCastOperands renders a comparison between string operands the
-// way make_op resolves it: varchar has no operators of its own, so a
-// varchar operand against a varchar or text one is compared as text and
-// shows its RelabelType (`((ss1.ca_county)::text = (ws2.ca_county)::text)`;
-// get_oper_expr deparses operator arguments with showimplicit). char(n)
-// against char(n) keeps bpchar's own operators and is left alone.
-func formatTextCastOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, string, bool) {
+// formatConvertedOperands renders an operator the way make_op resolves it: an
+// operand of another type than the operator's input type is converted, and
+// get_oper_expr shows that (`((ss_quantity)::numeric * ss_sales_price)`,
+// `((ss1.ca_county)::text = (ws2.ca_county)::text)`, `((c)::text = t)` of a
+// char(n) and a text). Literals are formatCoercedLiteralOperands' case.
+func formatConvertedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, string, bool) {
 	switch x.Op {
-	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe,
+		parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv, parser.OpMod:
 	default:
 		return "", "", false
 	}
-	lk, rk := stringTypeName(x.Left), stringTypeName(x.Right)
-	if lk == "" || rk == "" || lk == "bpchar" || rk == "bpchar" || (lk == "text" && rk == "text") {
+	c := parsefunc.NewCatalog(nil)
+	typeOf := func(e optimizer.Expr) uint32 {
+		e = optimizer.BelowComparedCast(e)
+		if lit, ok := e.(*optimizer.StringConst); ok && lit.IsUntyped() {
+			return 0
+		}
+		switch stringTypeName(e) {
+		case "text":
+			return parsefunc.TextOID
+		case "varchar":
+			return parsefunc.VarcharOID
+		case "bpchar":
+			return parsefunc.BpcharOID
+		}
+		t, ok := optimizer.ExprResultType(e)
+		if !ok || t.IsArray {
+			return 0
+		}
+		return c.TypeOID(t)
+	}
+	lt, rt := typeOf(x.Left), typeOf(x.Right)
+	if lt == 0 || rt == 0 || lt == parsefunc.UnknownOID || rt == parsefunc.UnknownOID {
 		return "", "", false
 	}
-	l := formatExprQual(x.Left, reg, qualify)
-	r := formatExprQual(x.Right, reg, qualify)
-	if lk == "varchar" {
-		l = relabeledText(x.Left, l)
+	li, ri, ok := c.InputTypes(x.Op.String(), lt, rt)
+	if !ok || li == lt && ri == rt {
+		return "", "", false
 	}
-	if rk == "varchar" {
-		r = relabeledText(x.Right, r)
+	operand := func(e optimizer.Expr, from, to uint32) string {
+		if from == to {
+			return formatExprQual(e, reg, qualify)
+		}
+		if lit, ok := e.(*optimizer.IntegerConst); ok {
+			return "'" + strconv.FormatInt(lit.Value, 10) + "'::" + c.FormatTypeWithTypemod(to)
+		}
+		if to == parsefunc.OIDOID && reg != nil && reg.regOID != nil {
+			if cast, ok := e.(*optimizer.CastExpr); ok {
+				if lit, ok := cast.Operand.(*optimizer.StringConst); ok {
+					if oid, ok := reg.regOID(cast.TargetType, lit.Value); ok {
+						return "'" + strconv.FormatUint(uint64(oid), 10) + "'::oid"
+					}
+				}
+			}
+		}
+		return "(" + formatExprQual(e, reg, qualify) + ")::" + c.FormatTypeWithTypemod(to)
 	}
-	return l, r, true
+	return operand(x.Left, lt, li), operand(x.Right, rt, ri), true
 }
 
 // relabeledText shows the cast of e, printed as s, to text. A constant is relabeled itself.
@@ -7121,56 +7344,6 @@ func nullConstTypeLabel(t catalog.Type) string {
 		return "timestamp without time zone"
 	case "timestamptz", "timestamp with time zone":
 		return "timestamp with time zone"
-	}
-	return ""
-}
-
-// formatNumericPromotedOperands renders a comparison or arithmetic operator
-// between an integer operand and a numeric one the way make_op resolves it:
-// there are no mixed integer/numeric operators, so the integer side is
-// coerced to numeric (int4_numeric), and get_oper_expr shows the coercion
-// (`((ss_quantity)::numeric * ss_sales_price)`, TPC-DS Q14/Q23/Q54). A
-// literal operand is formatCoercedLiteralOperands' case and never reaches
-// here (M0146-0005cu).
-func formatNumericPromotedOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, string, bool) {
-	switch x.Op {
-	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe,
-		parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
-	default:
-		return "", "", false
-	}
-	if _, lit := coercibleLiteral(x.Left); lit {
-		return "", "", false
-	}
-	if _, lit := coercibleLiteral(x.Right); lit {
-		return "", "", false
-	}
-	lk, rk := numericKind(x.Left), numericKind(x.Right)
-	if !((lk == "int" && rk == "numeric") || (lk == "numeric" && rk == "int")) {
-		return "", "", false
-	}
-	l := formatExprQual(x.Left, reg, qualify)
-	r := formatExprQual(x.Right, reg, qualify)
-	if lk == "int" {
-		l = "(" + l + ")::numeric"
-	} else {
-		r = "(" + r + ")::numeric"
-	}
-	return l, r, true
-}
-
-// numericKind classifies e's static type as "int" (int2/int4/int8),
-// "numeric", or "" for anything else or an unresolvable type.
-func numericKind(e optimizer.Expr) string {
-	t, ok := optimizer.ExprResultType(e)
-	if !ok || t.IsArray {
-		return ""
-	}
-	switch strings.ToLower(t.Name) {
-	case "int", "integer", "int4", "int2", "smallint", "int8", "bigint":
-		return "int"
-	case "numeric", "decimal":
-		return "numeric"
 	}
 	return ""
 }
@@ -7841,6 +8014,10 @@ func walkPlanAnalyze(b *strings.Builder, n optimizer.Node, depth int, rows *[]Ro
 
 func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts parser.ExplainOptions, stats nodeStatsTable, spStats map[optimizer.Expr]*SubPlanSiteStats, memoStats map[*optimizer.Memoize]*MemoizeStats, hashStats map[*optimizer.Join]*HashJoinStats, gatherLaunched gatherLaunchedTable, workerStats workerNodeStatsTable, attachedFilter optimizer.Expr, attachedFilterNode optimizer.Node, filterRowsRemoved int64, reg *subPlanReg) {
 	defer reg.enter(n)()
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
+		walkPlanAnalyzeFiltered(d.Body, indent, rows, opts, stats, spStats, memoStats, hashStats, gatherLaunched, workerStats, nil, nil, 0, reg)
+		return
+	}
 	if p, ok := n.(*optimizer.Project); ok {
 		// R32 (K42) twin of the walkPlanFiltered Project visit: target
 		// sublinks must assign here or the ANALYZE text path silently
@@ -8408,6 +8585,11 @@ func planToJSONWithStats(n optimizer.Node, opts parser.ExplainOptions, stats nod
 // state threaded through, so collapsed Filter predicates qualify exactly
 // like the text walker's.
 func planToJSONWithStatsNamed(n optimizer.Node, opts parser.ExplainOptions, stats nodeStatsTable, trackIOTiming bool, reg *subPlanReg) map[string]any {
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
+		return withDMLCTEs(d, func(n optimizer.Node) map[string]any {
+			return planToJSONWithStatsNamed(n, opts, stats, trackIOTiming, reg)
+		})
+	}
 	obj := planToJSONNamed(n, opts, reg)
 	// P0-04e: stats follow VISIBLE nodes. The text walker never prints
 	// wrapper lines, so wrapper stats were invisible there too; stating
@@ -8554,11 +8736,29 @@ func planToJSON(n optimizer.Node, opts parser.ExplainOptions, rtableSize int, en
 	return planToJSONNamed(n, opts, reg)
 }
 
+// withDMLCTEs renders the main plan of d, with the data-modifying CTEs as its
+// first subplans.
+func withDMLCTEs(d *optimizer.CTEDMLPrefix, render func(optimizer.Node) map[string]any) map[string]any {
+	obj := render(d.Body)
+	var plans []map[string]any
+	for i, body := range d.DMls {
+		p := render(body)
+		p["Parent Relationship"], p["Subplan Name"] = "InitPlan", "CTE "+d.Names[i]
+		plans = append(plans, p)
+	}
+	own, _ := obj["Plans"].([]map[string]any)
+	obj["Plans"] = append(plans, own...)
+	return obj
+}
+
 // planToJSONNamed is planToJSON with the shared render state threaded
 // through. Wrapper collapse happens here (not in the caller) so every
 // level — including planToJSONWithStats' re-rendered children below —
 // sees the same tree the text walker does.
 func planToJSONNamed(n optimizer.Node, opts parser.ExplainOptions, reg *subPlanReg) map[string]any {
+	if d, ok := n.(*optimizer.CTEDMLPrefix); ok {
+		return withDMLCTEs(d, func(n optimizer.Node) map[string]any { return planToJSONNamed(n, opts, reg) })
+	}
 	if reg.root == nil {
 		reg.root = n
 	}
@@ -9407,10 +9607,11 @@ func describePlanMode(n optimizer.Node, nm *explainNames, verbose bool) string {
 		return "Materialize"
 	case *optimizer.Merge:
 		return fmt.Sprintf("Merge on %s", explainRelName(p.Target, verbose))
-	case *optimizer.CTEDMLPrefix:
-		return "CTE DML"
 	case *optimizer.MaterializedCTEScan:
-		return fmt.Sprintf("CTE %s", p.Name)
+		if dname := nm.disambiguatedName(n); dname != "" {
+			return "CTE Scan on " + scanTargetRef(p.Name, dname)
+		}
+		return "CTE Scan on " + scanTargetRef(p.Name, p.Alias)
 	case *optimizer.SetOp:
 		// M0125-0037(i): this node used to fall through to the `%T`
 		// default and print the raw Go type name `*planner.SetOp` —
@@ -10284,6 +10485,9 @@ func explainScanProjectionOutput(n optimizer.Node, reg *subPlanReg, qualify bool
 	}
 	out := make([]string, len(proj.Targets))
 	for i, t := range proj.Targets {
+		if c, ok := t.(*optimizer.FuncCall); ok && c.Cast != nil && !c.Cast.Explicit {
+			t = c.Args[0] // deparse_expression without showimplicit
+		}
 		out[i] = formatExprQual(t, reg, qualify)
 	}
 	for _, k := range sortKeys {
@@ -10575,6 +10779,9 @@ func sameTypeIntCastList(list []optimizer.Expr) (string, []string, bool) {
 	typ := ""
 	vals := make([]string, 0, len(list))
 	for _, e := range list {
+		if ic, ok := e.(*optimizer.IntegerConst); ok && ic.Wide {
+			e = &optimizer.CastExpr{Operand: ic, TargetType: "int8", Explicit: true}
+		}
 		c, ok := e.(*optimizer.CastExpr)
 		if !ok || !c.Explicit || c.Typmod != 0 {
 			return "", nil, false

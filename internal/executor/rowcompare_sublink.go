@@ -32,15 +32,20 @@ func evalRowCompareSublink(op parser.OpCode, leftElems []optimizer.Expr, sq *opt
 		}
 	}
 	return compareRowValues(op, left, right, func(i int) (Datum, Datum) {
-		return comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
+		l, r := comparisonOperandsAsBpchar(parser.OpEq, left[i], right[i],
 			declaredBpcharTypmod(leftElems[i]), 0, isUnknownOperand(leftElems[i]), false)
-	}, leftElems)
+		if t, ok := keyImageType(leftElems[i], nil); ok {
+			l, r = keyImage(ctx, t, l), keyImage(ctx, t, r)
+		}
+		return l, r
+	}, leftElems, recordPairs(ctx, leftElems, sq.Plan))
 }
 
 // compareRowValues compares two rows column by column: `=` is the AND and `<>`
 // the OR of the results, and with an ordering operator the first unequal pair
-// decides. pair gives the operands of a pair without a NULL.
-func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Datum, Datum), leftElems []optimizer.Expr) (Datum, error) {
+// decides. pair gives the operands of a pair without a NULL, records (nil for none)
+// compares those that are records.
+func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Datum, Datum), leftElems []optimizer.Expr, records []*recordComparer) (Datum, error) {
 	sawNull := false
 	for i := 0; i < min(len(left), len(right)); i++ {
 		if left[i].IsNull() || right[i].IsNull() {
@@ -53,8 +58,14 @@ func compareRowValues(op parser.OpCode, left, right []Datum, pair func(int) (Dat
 		lDat, rDat := pair(i)
 		// PG resolves each pair to one operator, so a character-string left
 		// element makes the pair a string comparison.
-		cmp, err := compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&
-			exprIsCharacterString(leftElems[i]))
+		var cmp int
+		var err error
+		if i < len(records) && records[i] != nil {
+			cmp, err = records[i].compare(lDat, rDat, op == parser.OpEq || op == parser.OpNe)
+		} else {
+			cmp, err = compareDatumPlain(lDat, rDat, 0, textShapeAmbiguous(lDat, rDat) &&
+				exprIsCharacterString(leftElems[i]))
+		}
 		if err != nil {
 			return Datum{}, err
 		}
@@ -169,7 +180,7 @@ func formatRowCompareSublink(x *optimizer.BinaryOp, reg *subPlanReg, qualify boo
 	if !ok || !sq.RowCompare {
 		return "", false
 	}
-	elems, ok := rowCtorElems(x.Left)
+	elems, ok := rowConstructor(x.Left)
 	if !ok || len(elems) == 0 {
 		return "", false
 	}

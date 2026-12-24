@@ -48,37 +48,18 @@ func routineCommandCounterIncrement(child *Context, r *catalog.Routine) {
 }
 
 // cteDMLPrefixOp drives the data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE)
-// of one statement. Each DML plan's RETURNING rows are materialized into
-// ctx.MaterializedCTEs so that MaterializedCTEScan operators in the outer
-// query can read them.
-//
-// The name is now a misnomer: the CTEs are NOT a prefix. PostgreSQL runs the
-// main plan first and only afterwards the data-modifying CTEs nothing pulled
-// from, in ExecPostprocessPlan over estate->es_auxmodifytables
-// (postgres/src/backend/executor/execMain.c); a CTE the main plan DOES read is
-// run by the CteScan that pulls from it, i.e. at the moment of demand. Both
-// halves are reproduced here (M0125-0054): runDMLCTE is called from
-// materializedCTEScanOp.Open for the referenced CTEs, and from runPending —
-// the ExecPostprocessPlan analogue — once the body reaches EOF.
-//
-// Running them up front, as this operator did until M0125-0054, is observable
-// whenever the outer statement writes a row a CTE also writes: whichever
-// sub-statement runs SECOND finds the row already stamped by this same command
-// and declines it. `WITH x AS (INSERT INTO t VALUES ('cte') RETURNING tag)
-// INSERT INTO t SELECT 'outer' RETURNING tag` puts 'outer' at ctid (0,1) and
-// 'cte' at (0,2) on live PG 18.3 — the reverse of the old prefix order.
+// of one statement. The name is a misnomer: the CTEs are not a prefix. As in
+// PostgreSQL the main plan runs first. A CTE that it reads makes a row at the
+// moment when a scan asks for one that no scan has asked for before (CteScanNext),
+// so that whatever the main plan does with a row happens before the next is
+// changed. What is left of them after the main plan runs then (runPending).
+// This is observable if the main plan changes a row that a CTE changes too, or
+// fires a trigger that looks at the tables.
 type cteDMLPrefixOp struct {
 	plan  *optimizer.CTEDMLPrefix
 	ctx   *Context
 	inner Operator // outer query operator
-
-	// ran[i] is set once DMls[i] has been executed to completion, running[i]
-	// while it is executing. running guards against a CTE reachable from its
-	// own body; references may only point backwards, so it should be
-	// unreachable, but a demand-driven runner must not recurse forever if it
-	// ever is.
-	ran     []bool
-	running []bool
+	ctes  []dmlCTE
 
 	// prevPending restores ctx.pendingDMLCTEs at Close, so a nested driver
 	// (currently rejected by the analyzer — a data-modifying WITH below the
@@ -99,6 +80,10 @@ type cteDMLPrefixOp struct {
 	// returned — so Open() passes it down into each nested build to
 	// keep those nodes under EXPLAIN ANALYZE's instrumentation.
 	scope *instrumenter
+
+	// inserts sends the rows that wait for a server
+	// (es_insert_pending_result_relations).
+	inserts []func() error
 }
 
 func newCTEDMLPrefixOp(p *optimizer.CTEDMLPrefix) *cteDMLPrefixOp {
@@ -133,21 +118,14 @@ func (o *cteDMLPrefixOp) RowsAffected() int64 {
 
 func (o *cteDMLPrefixOp) Open(ctx *Context) error {
 	o.ctx = ctx
-
-	// Ensure MaterializedCTEs map exists.
-	if ctx.MaterializedCTEs == nil {
-		ctx.MaterializedCTEs = make(map[string][][]Datum)
+	o.ctes = make([]dmlCTE, len(o.plan.DMls))
+	for i := range o.ctes {
+		o.ctes[i] = dmlCTE{i: i, state: queryState(ctx)}
 	}
-
-	o.ran = make([]bool, len(o.plan.DMls))
-	o.running = make([]bool, len(o.plan.DMls))
 	o.prevPending = ctx.pendingDMLCTEs
 	ctx.pendingDMLCTEs = o
 
-	// The main plan goes first. A MaterializedCTEScan inside it reaches back
-	// through ctx.pendingDMLCTEs and runs the CTE it reads before returning a
-	// row, so a referenced CTE still completes before its consumer sees
-	// anything — which is what PG's CteScan-driven ModifyTable does.
+	// The main plan goes first. A MaterializedCTEScan in it asks for the rows.
 	inner, err := o.buildUnderScope(o.plan.Body)
 	if err != nil {
 		ctx.pendingDMLCTEs = o.prevPending
@@ -161,65 +139,71 @@ func (o *cteDMLPrefixOp) Open(ctx *Context) error {
 	return nil
 }
 
-// runDMLCTE executes DMls[i] to completion and files its RETURNING rows under
-// Names[i]. Idempotent: the second call for an already-run CTE is a no-op,
-// which is what makes demand-driving and the post-body sweep composable.
-func (o *cteDMLPrefixOp) runDMLCTE(i int) error {
-	if o.ran[i] {
-		return nil
-	}
-	if o.running[i] {
-		return &ExecError{
-			Code:    "42P19",
-			Pos:     o.plan.Pos(),
-			Message: fmt.Sprintf("data-modifying WITH query %q refers to itself", o.plan.Names[i]),
-		}
-	}
-	o.running[i] = true
-	ctx := o.ctx
-	savedSnap := ctx.Snap
-	defer func() {
-		o.running[i] = false
-		// The sub-statements all read the statement-start snapshot; a DML
-		// plan that took its own must not leak it back to the caller.
-		ctx.Snap = savedSnap
-	}()
-
-	op, err := o.buildUnderScope(o.plan.DMls[i])
-	if err != nil {
-		return err
-	}
-	if err := op.Open(ctx); err != nil {
-		return err
-	}
-	var rows [][]Datum
-	for {
-		slot, err := op.Next()
-		if err == EOF {
-			break
-		}
-		if err != nil {
-			op.Close()
-			return err
-		}
-		// Materialize the row so it survives after op.Close().
-		rows = append(rows, cloneRowOwned(slotRow(slot)))
-	}
-	op.Close()
-	o.ran[i] = true
-	ctx.MaterializedCTEs[o.plan.Names[i]] = rows
-	return nil
+// dmlCTE is a CTE that changes data: a ModifyTable and the tuplestore of the
+// CteScans that read it.
+type dmlCTE struct {
+	i       int
+	op      Operator
+	state   *contextState
+	rows    []Row
+	eof     bool
+	running bool // guards against a CTE that reads itself
 }
 
-// ensureCTE runs the named DML CTE if it has not run yet. Called by
-// materializedCTEScanOp.Open — the demand half of PG's model.
-func (o *cteDMLPrefixOp) ensureCTE(name string) error {
-	for i, n := range o.plan.Names {
-		if n == name {
-			return o.runDMLCTE(i)
+// pull gets the next row of c, which is false at the end.
+func (o *cteDMLPrefixOp) pull(c *dmlCTE) (ok bool, err error) {
+	if c.eof {
+		return false, nil
+	}
+	if c.running {
+		return false, &ExecError{
+			Code:    "42P19",
+			Pos:     o.plan.Pos(),
+			Message: fmt.Sprintf("data-modifying WITH query %q refers to itself", o.plan.Names[c.i]),
 		}
 	}
-	return nil
+	c.running = true
+	defer func() { c.running = false }()
+	c.state.swap(o.ctx)
+	defer c.state.swap(o.ctx)
+
+	if c.op == nil {
+		op, err := o.buildUnderScope(o.plan.DMls[c.i])
+		if err != nil {
+			return false, err
+		}
+		if s := stepsOf(op); s != nil {
+			s.steps()
+		}
+		c.op = op
+		if err := op.Open(o.ctx); err != nil {
+			return false, err
+		}
+	}
+	slot, err := c.op.Next()
+	if err == EOF {
+		c.eof = true
+		return false, c.op.Close()
+	}
+	if err != nil {
+		return false, err
+	}
+	c.rows = append(c.rows, cloneRowOwned(slotRow(slot)))
+	return true, nil
+}
+
+// steppedOp is an operator that embeds returned.
+type steppedOp interface {
+	steps()
+	endSteps()
+}
+
+func stepsOf(op Operator) steppedOp {
+	if w, ok := op.(*instrumentedOp); ok {
+		op = w.inner
+	}
+	s, _ := op.(steppedOp)
+	return s
 }
 
 // runPending is the ExecPostprocessPlan analogue: after the main plan is done,
@@ -235,13 +219,14 @@ func (o *cteDMLPrefixOp) ensureCTE(name string) error {
 // rows already thrown away. Confirmed on live PG 18.3 (2026-08-06): three
 // unreferenced INSERT CTEs a, b, c land at ctid (0,1)=c, (0,2)=b, (0,3)=a.
 //
-// goopg reaches the same place from the other side — a deferred CTE that reads
-// an earlier one demands it through ensureCTE — so the traversal order only
-// has to match PG's observable heap order, and this is it.
 func (o *cteDMLPrefixOp) runPending() error {
-	for i := len(o.plan.DMls) - 1; i >= 0; i-- {
-		if err := o.runDMLCTE(i); err != nil {
-			return err
+	for i := len(o.ctes) - 1; i >= 0; i-- {
+		for ok := true; ok; {
+			var err error
+			if ok, err = o.pull(&o.ctes[i]); err != nil {
+				return err
+			}
+			o.ctes[i].rows = nil // nobody reads them any more
 		}
 	}
 	return nil
@@ -255,6 +240,14 @@ func (o *cteDMLPrefixOp) Close() error {
 	if !o.drained && !o.failed && o.ctx != nil {
 		o.drained = true
 		err = o.runPending()
+	}
+	for i := range o.ctes {
+		if c := &o.ctes[i]; c.op != nil && !c.eof { // after an error
+			if s := stepsOf(c.op); s != nil {
+				s.endSteps()
+			}
+			c.op.Close()
+		}
 	}
 	if o.ctx != nil {
 		o.ctx.pendingDMLCTEs = o.prevPending
@@ -285,11 +278,11 @@ func (o *cteDMLPrefixOp) Next() (TupleSlot, error) {
 	return slot, err
 }
 
-// materializedCTEScanOp reads rows from ctx.MaterializedCTEs[name].
-// Used when the outer SELECT references a data-modifying CTE by name.
+// materializedCTEScanOp is CteScan on a CTE that changes data.
 type materializedCTEScanOp struct {
 	plan *optimizer.MaterializedCTEScan
-	rows [][]Datum
+	from *cteDMLPrefixOp
+	cte  *dmlCTE
 	idx  int
 	// slot is the one slot Next returns, re-pointed at each row (the
 	// cteScanOp twin; M0122-0012 slice 38).
@@ -486,32 +479,57 @@ func (o *cteScanOp) Next() (TupleSlot, error) {
 func (o *materializedCTEScanOp) Schema() optimizer.Schema { return o.plan.Output() }
 
 func (o *materializedCTEScanOp) Open(ctx *Context) error {
-	key := o.plan.Name
-	// Demand half of PG's model: a data-modifying CTE runs when something
-	// pulls from it. Reaching the driver here rather than deciding
-	// referenced-ness at plan time keeps the split fail-safe — a CTE the
-	// planner would have judged unreferenced still runs before its first row
-	// is read. M0125-0054.
-	if ctx.pendingDMLCTEs != nil {
-		if err := ctx.pendingDMLCTEs.ensureCTE(key); err != nil {
-			return err
+	o.idx = 0
+	if o.from = ctx.pendingDMLCTEs; o.from != nil {
+		for i, n := range o.from.plan.Names {
+			if n == o.plan.Name {
+				o.cte = &o.from.ctes[i]
+				return nil
+			}
 		}
 	}
-	if ctx.MaterializedCTEs != nil {
-		o.rows = ctx.MaterializedCTEs[key]
-	}
-	o.idx = 0
-	return nil
+	return &ExecError{Code: "XX000", Message: fmt.Sprintf("could not find the plan of WITH query %q", o.plan.Name)}
 }
 
 func (o *materializedCTEScanOp) Close() error { return nil }
 
 func (o *materializedCTEScanOp) Next() (TupleSlot, error) {
-	if o.idx >= len(o.rows) {
-		return nil, EOF
+	if o.idx >= len(o.cte.rows) {
+		if ok, err := o.from.pull(o.cte); err != nil {
+			return nil, err
+		} else if !ok {
+			return nil, EOF
+		}
 	}
-	row := o.rows[o.idx]
+	row := o.cte.rows[o.idx]
 	o.idx++
 	o.slot = MaterializedSlot{schema: o.plan.Output(), row: row}
 	return &o.slot, nil
+}
+
+// queueInserts notes that rows wait to be sent to a server, and says whether
+// execPendingInserts will call flush. Outside of a WITH query only the statement
+// that queued them has triggers, and it sends them itself.
+func queueInserts(ctx *Context, flush func() error) bool {
+	if ctx.pendingDMLCTEs == nil {
+		return false
+	}
+	ctx.pendingDMLCTEs.inserts = append(ctx.pendingDMLCTEs.inserts, flush)
+	return true
+}
+
+// execPendingInserts is ExecPendingInserts: a BEFORE trigger can look for the
+// rows that the statement inserted so far.
+func execPendingInserts(ctx *Context) error {
+	if ctx.pendingDMLCTEs == nil {
+		return nil
+	}
+	list := ctx.pendingDMLCTEs.inserts
+	ctx.pendingDMLCTEs.inserts = nil
+	for _, flush := range list {
+		if err := flush(); err != nil {
+			return err
+		}
+	}
+	return nil
 }

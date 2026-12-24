@@ -246,14 +246,8 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// the strings — producing "(abs,20)" >= "(abs,)" = TRUE instead of NULL.
 		// M0097-0128.
 		// ROW(...) calls take the same path (M0146-0080).
-		if _, okL := rowCtorElems(t.Left); okL {
-			if _, okR := rowCtorElems(t.Right); okR && isRowCompareOp(t.Op) {
-				idx := int32(len(*s))
-				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
-				return idx
-			}
-		}
-		if isRecordComparison(t) {
+		// So does the comparison of two records, which needs the types of their columns.
+		if isRowCompareOp(t.Op) && mayBeRecord(ctx, t.Left) && mayBeRecord(ctx, t.Right) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -283,6 +277,11 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 					return idx
 				}
 			}
+		}
+		if isComparisonOpCode(t.Op) && comparesByImage(ctx, t.Left, t.Right) {
+			idx := int32(len(*s))
+			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
+			return idx
 		}
 		// Reserve this node's slot BEFORE recursing into children so the
 		// index is stable even if subsequent appends reallocate the slab.
@@ -361,9 +360,6 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 
 	case *optimizer.CastExpr:
 		child, out := noExpr, castOutput(ctx, t)
-		if t.Column != nil {
-			out = nil // evalCastValue
-		}
 		if out != nil {
 			child = s.buildExprCtx(t.Operand, ctx)
 		}
@@ -378,9 +374,10 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// M0122-0012 slice 47: CASE compiles, so a CASE inside an aggregate
 		// argument, a projection or a qual no longer flattens the slot into a
 		// Row and re-boxes it for every branch it evaluates (evalCaseExpr's
-		// path through evalExprSlot). A malformed arm keeps the adapter.
+		// path through evalExprSlot). A malformed arm keeps the adapter, and so does
+		// one that compares key images.
 		for _, w := range t.Whens {
-			if w.When == nil || w.Then == nil {
+			if w.When == nil || w.Then == nil || t.Operand != nil && comparesByImage(ctx, t.Operand, w.When) {
 				idx := int32(len(*s))
 				*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 				return idx
@@ -412,7 +409,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		// (TPC-DS Q97's `ssci.customer_sk IS NOT NULL AND csci.customer_sk IS
 		// NULL`). A row-valued operand keeps the adapter: its field-wise rule
 		// (evalRowNullTest) is not the scalar test.
-		if _, isRow := recordOperand(t.Operand); isRow || t.Operand == nil {
+		if t.Operand == nil || mayBeRecord(ctx, t.Operand) {
 			idx := int32(len(*s))
 			*s = append(*s, ExprNode{Kind: ExprAdapter, orig: e})
 			return idx
@@ -451,6 +448,7 @@ func (s *exprTreeSlab) buildExprCtx(e optimizer.Expr, ctx *Context) int32 {
 		childA := s.buildExprCtx(t.Operand, ctx)
 		(*s)[idx].childA = childA
 		(*s)[idx].payload[0] = uint8(t.Op)
+		(*s)[idx].payload[1] = negationOverflow(t)
 		binary.LittleEndian.PutUint32((*s)[idx].payload[4:], uint32(int32(t.Pos())))
 		return idx
 
@@ -738,7 +736,11 @@ func evalFastExpr(exprs exprTreeSlab, idx int32, slot SlotView, ctx *Context) (D
 		if err != nil {
 			return Datum{}, err
 		}
-		return evalUnary(op, operand, int(int32(binary.LittleEndian.Uint32(n.payload[4:]))))
+		result, err := evalUnary(op, operand, int(int32(binary.LittleEndian.Uint32(n.payload[4:]))))
+		if err == nil && n.payload[1] != 0 {
+			err = fastIntOverflow(n, &result)
+		}
+		return result, err
 
 	case ExprAdapter:
 		return evalExprSlot(n.orig, slot, ctx)
@@ -1062,6 +1064,24 @@ func fastCompareDatum(a, b *Datum) (int, bool) {
 	return 0, true
 }
 
+// negationOverflow is the width that the result of int2um or int4um has to fit, for
+// fastIntOverflow.
+func negationOverflow(x *optimizer.UnaryOp) uint8 {
+	if x.Op != parser.OpUnaryNeg {
+		return 0
+	}
+	if ic, ok := x.Operand.(*optimizer.IntegerConst); ok && ic.Value != -1<<31 {
+		return 0 // -(2147483648) is int4, but its operand is int8
+	}
+	switch strings.ToLower(optimizer.ExprType(x.Operand).Name) {
+	case "int2", "smallint":
+		return ovfInt2
+	case "int4", "int", "integer":
+		return ovfInt4
+	}
+	return 0
+}
+
 // fastIntOverflow is the int2/int4 overflow check shared by the per-row
 // BinaryOp arm and evalFastBinaryApply.
 //
@@ -1128,7 +1148,7 @@ func exprFoldable(e optimizer.Expr) bool {
 	case *optimizer.UnaryOp:
 		return exprFoldable(x.Operand)
 	case *optimizer.CastExpr:
-		return exprFoldable(x.Operand)
+		return x.Elem == nil && exprFoldable(x.Operand)
 	case *optimizer.IsNullExpr:
 		return exprFoldable(x.Operand)
 	case *optimizer.IsBoolExpr:

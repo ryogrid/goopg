@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/goopg/goopg/internal/optimizer"
+	"github.com/goopg/goopg/internal/utils/adt/array"
 )
 
 // arrayPositionInput is a 1-D array argument for array_position /
@@ -22,26 +23,19 @@ type arrayPositionInput struct {
 func parseArrayPositionInput(s string) (arrayPositionInput, error) {
 	in := arrayPositionInput{lower: 1}
 	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "[") {
-		eq := strings.Index(s, "=")
-		if eq < 0 {
-			return in, nil
-		}
-		dims := s[:eq]
-		if strings.Count(dims, "[") > 1 {
-			return in, errMultiDimSearch()
-		}
-		if colon := strings.Index(dims, ":"); colon > 0 {
-			if lb, err := strconv.ParseInt(strings.TrimSpace(dims[1:colon]), 10, 64); err == nil {
-				in.lower = lb
-			}
-		}
-		s = strings.TrimSpace(s[eq+1:])
+	v, perr := array.Parse(s, ',')
+	if perr != nil {
+		return in, arrayInputError(perr, 0)
 	}
-	if len(s) >= 2 && s[0] == '{' && strings.HasPrefix(strings.TrimLeft(s[1:], " "), "{") {
+	if len(v.Dims) > 1 {
 		return in, errMultiDimSearch()
 	}
-	in.elems = parseTextArrayElems(s)
+	if len(v.Dims) == 1 {
+		in.lower = int64(v.Lower[0])
+	}
+	for _, e := range v.Elems {
+		in.elems = append(in.elems, textArrayElem{Text: e.Text, Quoted: !e.Null})
+	}
 	return in, nil
 }
 

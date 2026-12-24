@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 
 	"github.com/goopg/goopg/internal/executor"
+	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/optimizer"
 )
 
@@ -44,7 +45,10 @@ const (
 
 // planCache is the server-level cross-session plan cache. M0098-0005.
 type planCache struct {
-	params paramTypeCache
+	params statementCache[paramTypes]
+	// results has the columns of statements whose plan is not cached
+	// (resultDesc of CachedPlanSource), for Describe.
+	results statementCache[resultFields]
 	shards [planCacheNumShards]planCacheShard
 	// doorkeeper is the admission filter (perf-optimize-take3/06 candidate H).
 	// Lock-free: one atomic Swap per Put.
@@ -63,6 +67,11 @@ type cachedPlan struct {
 	epoch uint64
 	// valueFree is optimizer.PlanIgnoresValues(node).
 	valueFree bool
+}
+
+type resultFields struct {
+	fields []libpq.FieldDescription
+	epoch  uint64 // executor.ExclusiveLockEpoch before planning
 }
 
 type planCacheShard struct {
@@ -200,6 +209,7 @@ func (pc *planCache) store(key string, node optimizer.Node, epoch uint64) {
 // prevent stale schema references. M0098-0005.
 func (pc *planCache) Invalidate() {
 	pc.params.clear()
+	pc.results.clear()
 	for i := range pc.shards {
 		s := &pc.shards[i]
 		s.mu.Lock()
@@ -218,5 +228,5 @@ func planCacheIsCacheable(node optimizer.Node) bool {
 	case *optimizer.DDL, *optimizer.Transaction, *optimizer.Copy:
 		return false
 	}
-	return !optimizer.HasForeignScan(node)
+	return !optimizer.HasForeignScan(node) && !optimizer.PlanIsPrivate(node)
 }

@@ -38,12 +38,9 @@ type windowOp struct {
 	frameStartOffDatum Datum
 	frameEndOffDatum   Datum
 
-	// pTrims / obTrims flag bpchar-typed PARTITION BY / ORDER BY
-	// expressions: partition keys hash and peers compare under the
-	// bcTruelen image (hashbpchar / bpcharlt), so padding-width variants
-	// of one value share a partition and a peer group. M0146.
-	pTrims  []bool
-	obTrims []bool
+	// pForms / obForms are those of the PARTITION BY and ORDER BY keys, in
+	// which partitions are hashed and peers compared. M0146.
+	pForms, obForms keyForms
 
 	// wantCTIDs is the TID side-channel's request flag (markSortWantCTIDs):
 	// a consumer above evaluates `ctid` against this operator's slots. The
@@ -74,22 +71,12 @@ type windowOp struct {
 
 func newWindowOp(plan *optimizer.WindowAgg, child Operator) *windowOp {
 	o := &windowOp{plan: plan, child: child, schema: plan.Output()}
-	for i, e := range plan.PartitionBy {
-		if declaredBpcharTypmod(e) > 0 {
-			if o.pTrims == nil {
-				o.pTrims = make([]bool, len(plan.PartitionBy))
-			}
-			o.pTrims[i] = true
-		}
-	}
+	o.pForms = exprsKeyForms(plan.PartitionBy)
+	orderBy := make([]optimizer.Expr, len(plan.OrderBy))
 	for i, k := range plan.OrderBy {
-		if declaredBpcharTypmod(k.Expr) > 0 {
-			if o.obTrims == nil {
-				o.obTrims = make([]bool, len(plan.OrderBy))
-			}
-			o.obTrims[i] = true
-		}
+		orderBy[i] = k.Expr
 	}
+	o.obForms = exprsKeyForms(orderBy)
 	return o
 }
 
@@ -152,20 +139,14 @@ func (o *windowOp) Open(ctx *Context) error {
 				if err != nil {
 					return err
 				}
-				if j < len(o.pTrims) && o.pTrims[j] {
-					v = trimStringDatum(v)
-				}
-				kv[j] = v
+				kv[j] = o.pForms.of(ctx, j, v)
 			}
 			for j, ok := range o.plan.OrderBy {
 				v, err := evalExpr(ok.Expr, row, ctx)
 				if err != nil {
 					return err
 				}
-				if j < len(o.obTrims) && o.obTrims[j] {
-					v = trimStringDatum(v)
-				}
-				kv[len(o.plan.PartitionBy)+j] = v
+				kv[len(o.plan.PartitionBy)+j] = o.obForms.of(ctx, j, v)
 			}
 			keys[i] = kv
 		}
@@ -181,7 +162,7 @@ func (o *windowOp) Open(ctx *Context) error {
 			}
 			a, b := keys[perm[x]], keys[perm[y]]
 			for j, pe := range o.plan.PartitionBy {
-				cmp, decided, err := compareSortDatums(a[j], b[j], pe.Pos(), false, false, pe)
+				cmp, decided, err := compareSortDatums(o.ctx, a[j], b[j], pe.Pos(), false, false, pe)
 				if err != nil {
 					sortErr = err
 					return false
@@ -192,7 +173,7 @@ func (o *windowOp) Open(ctx *Context) error {
 			}
 			off := len(o.plan.PartitionBy)
 			for j, ok := range o.plan.OrderBy {
-				cmp, decided, err := compareSortDatums(a[off+j], b[off+j], ok.Expr.Pos(), ok.Desc, ok.NullsFirst, ok.Expr)
+				cmp, decided, err := compareSortDatums(o.ctx, a[off+j], b[off+j], ok.Expr.Pos(), ok.Desc, ok.NullsFirst, ok.Expr)
 				if err != nil {
 					sortErr = err
 					return false
@@ -1366,12 +1347,9 @@ func (o *windowOp) partitionKey(row Row) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if i < len(o.pTrims) && o.pTrims[i] {
-			v = trimStringDatum(v)
-		}
-		parts = append(parts, datumKey(v))
+		parts = append(parts, datumKey(o.pForms.of(o.ctx, i, v)))
 	}
-	return strings.Join(parts, "|"), nil
+	return strings.Join(parts, "\x00"), nil
 }
 
 func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
@@ -1393,10 +1371,8 @@ func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 			}
 			return false, nil
 		}
-		if i < len(o.obTrims) && o.obTrims[i] {
-			a, b = trimStringDatum(a), trimStringDatum(b)
-		}
-		cmp, err := compareDatumTyped(a, b, ok.Expr.Pos(), ok.Expr)
+		a, b = o.obForms.of(o.ctx, i, a), o.obForms.of(o.ctx, i, b)
+		cmp, err := compareSortValues(o.ctx, ok.Expr, a, b, ok.Expr.Pos())
 		if err != nil {
 			return false, err
 		}
@@ -1417,7 +1393,7 @@ func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
 // Formula for NULL vs non-null:
 //   cmp = 1  when nullsFirst == desc  (both true or both false)
 //   cmp = -1 when nullsFirst != desc
-func compareSortDatums(a, b Datum, pos int, desc bool, nullsFirst bool, e optimizer.Expr) (cmp int, decided bool, err error) {
+func compareSortDatums(ctx *Context, a, b Datum, pos int, desc bool, nullsFirst bool, e optimizer.Expr) (cmp int, decided bool, err error) {
 	if a.IsNull() && !b.IsNull() {
 		if nullsFirst == desc {
 			return 1, true, nil
@@ -1433,7 +1409,7 @@ func compareSortDatums(a, b Datum, pos int, desc bool, nullsFirst bool, e optimi
 	if a.IsNull() && b.IsNull() {
 		return 0, false, nil
 	}
-	c, err := compareDatumTyped(a, b, pos, e)
+	c, err := compareSortValues(ctx, e, a, b, pos)
 	if err != nil {
 		return 0, false, err
 	}

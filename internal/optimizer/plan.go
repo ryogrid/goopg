@@ -518,6 +518,35 @@ type CollateExpr struct {
 func (e *CollateExpr) Pos() int { return e.pos }
 func (*CollateExpr) exprNode()  {}
 
+// SortUsing is the key of ORDER BY e USING op, where a user made op. It only
+// occurs around a whole sort key and has the value of Operand; that it is an
+// expression keeps the order from being taken for the type's own.
+type SortUsing struct {
+	pos     int
+	Operand Expr
+	// Op is the operator, Name its name as EXPLAIN shows it, and Family the
+	// btree operator family that it belongs to.
+	Op     uint32
+	Name   string
+	Family uint32
+	// Greater: it is the family's ">", so the key sorts backwards.
+	Greater bool
+	// Compare calls the family's comparison function for the columns 0 and 1.
+	Compare Expr
+	// Equality is the family's "=". OwnEquality: it is not the default one of the type.
+	Equality    uint32
+	OwnEquality bool
+}
+
+func (e *SortUsing) Pos() int { return e.pos }
+func (*SortUsing) exprNode()  {}
+
+func (e *SortUsing) withOperand(o Expr) *SortUsing {
+	out := *e
+	out.Operand = o
+	return &out
+}
+
 func (e *ArraySubqueryExpr) Pos() int { return e.pos }
 func (*ArraySubqueryExpr) exprNode()  {}
 
@@ -808,9 +837,28 @@ type CastExpr struct {
 	// coercion, index-key alignment). EXPLAIN shows only explicit casts
 	// (ruleutils' COERCE_EXPLICIT_CAST) — M0146-0005cw.
 	Explicit bool
-	// Column is set on the coercion of an assigned value to the length or
-	// precision of this column's type: one that is too long is an error.
-	Column *catalog.Column
+	// Assigned is the column that the value is assigned to, else nil. The cast
+	// takes the length and the precision from it, and refuses a longer string.
+	Assigned *catalog.Column
+	// Elem converts one element of an array, which is a CaseTestExpr in it, where a
+	// user's cast does that (ArrayCoerceExpr).
+	Elem Expr
+	// Compared marks a cast of an operand to the type in which it is compared.
+	// A date or timestamp beyond the range of that type is no error then, but
+	// infinitely late or early (timestamp2timestamptz_opt_overflow).
+	Compared bool
+}
+
+// CaseTestExpr stands for the element that CastExpr.Elem converts.
+type CaseTestExpr struct{ Type catalog.Type }
+
+func (*CaseTestExpr) Pos() int  { return 0 }
+func (*CaseTestExpr) exprNode() {}
+
+func (e *CastExpr) withOperand(operand Expr) *CastExpr {
+	out := *e
+	out.Operand = operand
+	return &out
 }
 
 func (e *CastExpr) Pos() int { return e.pos }
@@ -828,16 +876,17 @@ func NewCastExpr(pos int, operand Expr, targetType string, explicit bool) *CastE
 // to return the bare operand for `*parser.CastExpr`, silently DROPPING every
 // cast written inside a PL/pgSQL expression (`i::text`, `n::numeric`), so the
 // expression evaluated at the operand's own type.
-func NewCastExprFromParser(x *parser.CastExpr, operand Expr) *CastExpr {
+// The types of cat give the fields of a row constructor theirs.
+func NewCastExprFromParser(cat catalog.Catalog, x *parser.CastExpr, operand Expr) (Expr, error) {
 	typeName := strings.ToLower(x.Type.Name)
-	return &CastExpr{
+	return castRecord(cat, &CastExpr{
 		pos:        x.Pos(),
 		Operand:    operand,
 		TargetType: typeName,
 		SourceType: exprType(operand).Name,
 		Typmod:     encodeTypmod(typeName, x.Typmods),
 		Explicit:   true,
-	}
+	})
 }
 
 // RowExpr is a resolved row constructor `(a, b, c)`. At evaluation time it
@@ -863,6 +912,10 @@ type RowExpr struct {
 	// has vartype reltype, so pg_typeof(t) is the relation's type, not
 	// record. 0 for a row constructor. M0149-0001h1a36.
 	RowTypeOID uint32
+	// Constructor marks `(a, b)` and ROW(a, b): two of them compare column by
+	// column, and NULL is unknown (make_row_comparison_op). Any other row is
+	// one value, compared with record_eq, where NULLs are equal.
+	Constructor bool
 	// Aliases are the names of the elements of a whole-row reference to a table
 	// whose columns the query named.
 	Aliases []string
@@ -871,15 +924,12 @@ type RowExpr struct {
 	FieldNames []string
 	// RowTypeName names that type (rowTypeName).
 	RowTypeName string
-	// Whole says that the row is one value, a relation's row, and not a row
-	// constructor, whose comparison is one of the elements (make_row_comparison_op).
-	Whole bool
 }
 
 // RowConstructor returns e if it is a row constructor `(a, b)`.
 func RowConstructor(e Expr) (*RowExpr, bool) {
 	r, ok := e.(*RowExpr)
-	return r, ok && !r.Whole
+	return r, ok && r.Constructor
 }
 
 func (e *RowExpr) Pos() int { return e.pos }
@@ -935,6 +985,18 @@ type FuncCall struct {
 	RoutineOID uint32
 	ResultOID  uint32
 	Types      *RoutineTypes
+	// Cost is the procost of the function of the user.
+	Cost float64
+	// Recursive says that the call is in the inlined body of the same function.
+	Recursive bool
+	// Cast is set for the call of a cast's function (funcformat).
+	Cast *CastForm
+}
+
+// CastForm is how a cast that calls a function is written.
+type CastForm struct {
+	TargetType string
+	Explicit   bool // else it is not shown
 }
 
 // withArgs returns the same call of other arguments.
@@ -1891,8 +1953,11 @@ type AggregateCall struct {
 	// ExtraArgs holds the 3rd and subsequent arguments for user-defined
 	// multi-arg aggregates (e.g. aggfns(a, b, c) where Arg=a, Arg2=b, ExtraArgs=[c]).
 	ExtraArgs []Expr
-	Star      bool
-	Distinct  bool
+	// ExplicitArray says that the last argument of a variadic aggregate is the
+	// array itself.
+	ExplicitArray bool
+	Star          bool
+	Distinct      bool
 	Type      catalog.Type
 	// InputType is the type of the primary argument expression, used for
 	// precision-sensitive aggregates (e.g. float4 sum/variance use float32 semantics).
@@ -2573,31 +2638,38 @@ func (n *SubqueryScan) Pos() int       { return n.pos }
 func (n *SubqueryScan) IsAppendRelMember() bool { return n.appendRel != nil }
 func (n *SubqueryScan) Output() Schema { return n.schema }
 
-// CTEDMLPrefix executes data-modifying CTEs (INSERT/UPDATE/DELETE/MERGE)
-// before the outer query. DMls are executed in order; each plan's RETURNING
-// rows are collected into ctx.MaterializedCTEs[Names[i]] for CTEScan
-// (IsDML=true) consumers.
+// CTEDMLPrefix runs Body, the plan of a statement, and the data-modifying CTEs
+// (INSERT/UPDATE/DELETE/MERGE) of its WITH clause: as far as a
+// MaterializedCTEScan asks for their rows, and the rest of them at the end.
 type CTEDMLPrefix struct {
 	planPermissions
-	pos   int
-	Names []string // CTE name for each DML plan
-	DMls  []Node   // DML plans to execute first
-	Body  Node     // outer query plan
+	pos      int
+	Names    []string // CTE name for each DML plan
+	DMls     []Node
+	declSeqs []int // like plannedCTE.declSeq
+	Body     Node
+}
+
+// DeclSeq is CTEScan.DeclSeq for the CTE of plan i.
+func (n *CTEDMLPrefix) DeclSeq(i int) int {
+	if i < len(n.declSeqs) {
+		return n.declSeqs[i]
+	}
+	return 0
 }
 
 func (n *CTEDMLPrefix) Pos() int       { return n.pos }
 func (n *CTEDMLPrefix) nodeTag()       {}
 func (n *CTEDMLPrefix) Output() Schema { return n.Body.Output() }
 
-// MaterializedCTEScan reads rows from a pre-executed DML CTE stored in
-// ctx.MaterializedCTEs[Name]. Used when a DML CTE body's RETURNING rows
-// are consumed by the outer SELECT.
+// MaterializedCTEScan is the CteScan of a data-modifying CTE. Its rows are what the
+// RETURNING list of the CTE gives; the CTEDMLPrefix above makes them on demand.
 type MaterializedCTEScan struct {
 	// M0146-0005dr: this node's query-level initPlan cost.
 	InitPlanCharge
 
 	pos    int
-	Name   string // CTE name (key into ctx.MaterializedCTEs)
+	Name   string // CTE name
 	Alias  string
 	schema Schema
 	// RTID is the statement-unique range-table identity (A-01(ii) cut 1):
@@ -2613,6 +2685,7 @@ type MaterializedCTEScan struct {
 	// reference's columns by its alias, as PG does (`t_s_firstyear.customer_id`,
 	// M0146-0021). 0 = unknown.
 	SourceIdx int16
+	rows      int64 // of the body, as the planner estimates them
 }
 
 func (n *MaterializedCTEScan) Pos() int       { return n.pos }
@@ -2851,6 +2924,7 @@ type UserSrfScan struct {
 	// name when not specified. Consumed by the EXPLAIN Function Scan label.
 	Alias   string
 	schema  Schema
+	Row     bool // as in ScalarFuncScan
 }
 
 func (n *UserSrfScan) Pos() int       { return n.pos }
@@ -3186,6 +3260,8 @@ type ScalarFuncScan struct {
 	pos    int
 	Func   Expr
 	schema Schema
+	// Row says that the value is a row of the schema's columns.
+	Row bool
 }
 
 func (n *ScalarFuncScan) Pos() int       { return n.pos }
@@ -3292,6 +3368,9 @@ type Insert struct {
 	OnConflict      *OnConflictPlan
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
+	// Uncertain are the columns that get values which are not coerced to their
+	// type (assigner.uncertain).
+	Uncertain []int
 	// OldNewAt is where RETURNING finds the old and then the new row of the
 	// target, each with its ctid as last column; 0 if it names neither.
 	OldNewAt int
@@ -3549,6 +3628,7 @@ type OnConflictPlan struct {
 	// against the merged target+excluded row at conflict time.
 	// Only populated when Action == OnConflictActionUpdate.
 	UpdateSet []Expr
+	Uncertain []int // as in Insert
 
 	// UpdateWhere is the optional predicate from `DO UPDATE SET …
 	// WHERE …`. nil when absent. Evaluated against the same
@@ -3576,6 +3656,7 @@ type Update struct {
 	Only            bool   // UPDATE ONLY <table> — skip inheritance/partition children
 	CurrentOf       string // the cursor of WHERE CURRENT OF
 	Set             []Expr // len == len(Table.Columns)
+	Uncertain       []int  // as in Insert
 	Returning       []Expr // per-target RETURNING expressions (nil = no RETURNING)
 	ReturningSchema Schema // output schema when Returning is non-nil
 	// OldNewAt is where RETURNING finds the old and then the new row of the
@@ -3677,6 +3758,8 @@ type MergeWhenClause struct {
 	// M0146-0075.
 	InsertExprs  []Expr
 	InsertColIdx []int
+
+	Uncertain []int // as in Insert
 }
 
 // Merge is the plan node for MERGE INTO target USING source ON cond WHEN ….
@@ -3704,7 +3787,7 @@ type Merge struct {
 // as statements on the target. Their expressions read the rows of target and
 // source together, as those of UPDATE ... FROM.
 func (n *Merge) UpdateAction(c *MergeWhenClause) *Update {
-	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet, ViewCheckQual: n.ViewCheckQual, ViewCheckNames: n.ViewCheckNames}
+	return &Update{pos: n.pos, Table: n.Target, Only: n.Only, Set: c.UpdateSet, Uncertain: c.Uncertain, ViewCheckQual: n.ViewCheckQual, ViewCheckNames: n.ViewCheckNames}
 }
 
 func (n *Merge) DeleteAction() *Delete {

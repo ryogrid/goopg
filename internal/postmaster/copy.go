@@ -995,6 +995,9 @@ func planErrorHintFields(err error) []libpq.ErrorField {
 	if pe.Hint != "" {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldHint, Value: pe.Hint})
 	}
+	if pe.Context != "" {
+		fields = append(fields, libpq.ErrorField{Code: libpq.FieldWhere, Value: pe.Context})
+	}
 	// PlanError.Pos is 0-based (0 = unset); wire protocol FieldPosition is 1-based.
 	if pe.Pos > 0 {
 		fields = append(fields, libpq.ErrorField{Code: libpq.FieldPosition, Value: strconv.Itoa(pe.Pos + 1)})
@@ -1102,6 +1105,7 @@ func newPlannerExtendedQueryError(err error) *extendedQueryError {
 			Detail:   pe.Detail,
 			Hint:     pe.Hint,
 			Position: pos,
+			Context:  pe.Context,
 		}
 	}
 	var ee *executor.ExecError

@@ -268,6 +268,12 @@ func (c *Catalog) cast(src, dst uint32) (castInfo, bool) {
 		return ci, true
 	}
 	ci, ok := c.userCasts[[2]uint32{src, dst}]
+	if !ok && dst >= FirstGenbkiObjectID {
+		// CREATE TYPE AS RANGE makes a cast to the multirange type.
+		if r, multi := c.rangeByMultirange(dst); multi && r.oid == src {
+			return castInfo{context: 'e', method: 'b'}, true
+		}
+	}
 	return ci, ok
 }
 
@@ -283,6 +289,19 @@ func (c *Catalog) schemaName(oid uint32) string {
 	return "public"
 }
 
+// informationSchemaDomains are the domains of information_schema.sql.
+var informationSchemaDomains = map[string]struct {
+	base      uint32
+	typmod    int32
+	collation uint32
+}{
+	"cardinal_number": {base: Int4OID, typmod: -1},
+	"character_data":  {base: VarcharOID, typmod: -1, collation: CCollationOID},
+	"sql_identifier":  {base: NameOID, typmod: -1, collation: CCollationOID},
+	"time_stamp":      {base: TimestamptzOID, typmod: 2},
+	"yes_or_no":       {base: VarcharOID, typmod: 3 + 4, collation: CCollationOID},
+}
+
 // Type returns the type's row, or nil.
 func (c *Catalog) Type(oid uint32) *TypeInfo {
 	if t := c.types[oid]; t != nil {
@@ -293,6 +312,18 @@ func (c *Catalog) Type(oid uint32) *TypeInfo {
 	}
 	arrayOf := func(elem uint32, name, schema string, coll uint32) *TypeInfo {
 		return &TypeInfo{OID: oid, Name: "_" + name, Schema: schema, Len: -1, Category: 'A', TypType: 'b', Elem: elem, Typmod: -1, Collation: coll, Subscript: 'a'}
+	}
+	if name, ok := catalog.InformationSchemaTypeName(oid); ok {
+		name, isArray := strings.CutSuffix(name, "[]")
+		d := informationSchemaDomains[name]
+		if isArray {
+			elem, _ := catalog.InformationSchemaTypeOID(name)
+			return arrayOf(elem, name, "information_schema", d.collation)
+		}
+		b := c.types[d.base]
+		array, _ := catalog.InformationSchemaTypeOID(name + "[]")
+		return &TypeInfo{OID: oid, Name: name, Schema: "information_schema", Len: b.Len, Category: b.Category, TypType: 'd', Array: array,
+			BaseType: d.base, Typmod: d.typmod, Collation: d.collation, Subscript: '-'}
 	}
 	if e, ok := c.mem.LookupEnumByOID(oid); ok {
 		return &TypeInfo{OID: oid, Name: e.Name, Schema: c.schemaName(e.NamespaceOID), Len: 4, Category: 'E', TypType: 'e', Array: e.ArrayOID, Typmod: -1, Subscript: '-'}
@@ -429,7 +460,7 @@ func (c *Catalog) inherits(sub, super uint32) bool {
 var typeAliases = map[string]string{
 	"boolean": "bool", "integer": "int4", "int": "int4", "smallint": "int2", "bigint": "int8",
 	"serial": "int4", "serial4": "int4", "smallserial": "int2", "serial2": "int2", "bigserial": "int8", "serial8": "int8",
-	"real": "float4", "double precision": "float8", "decimal": "numeric", "dec": "numeric",
+	"real": "float4", "double precision": "float8", "float": "float8", "decimal": "numeric", "dec": "numeric",
 	"character varying": "varchar", "character": "bpchar", "bit varying": "varbit", `"char"`: "char",
 	"timestamp without time zone": "timestamp", "timestamp with time zone": "timestamptz",
 	"time without time zone": "time", "time with time zone": "timetz",
@@ -538,6 +569,12 @@ func (c *Catalog) userType(name string, isArray bool) uint32 {
 	}
 	if ambiguous {
 		return 0
+	}
+	if found == 0 {
+		if isArray {
+			name += "[]"
+		}
+		found, _ = catalog.InformationSchemaTypeOID(name)
 	}
 	return found
 }
@@ -665,7 +702,7 @@ var pseudoTypes = map[string]uint32{
 	"anyelement": AnyElementOID, "anynonarray": AnyNonArrayOID, "anyenum": AnyEnumOID, "anyrange": AnyRangeOID,
 	"anymultirange": AnyMultirangeOID, "anycompatible": AnyCompatibleOID, "anycompatiblearray": AnyCompatibleArrayOID,
 	"anycompatiblenonarray": AnyCompatibleNonArrayOID, "anycompatiblerange": AnyCompatibleRangeOID,
-	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": 2281, "event_trigger": 3838,
+	"anycompatiblemultirange": AnyCompatibleMultirangeOID, "internal": InternalOID, "event_trigger": 3838,
 	"language_handler": 2280, "fdw_handler": 3115, "index_am_handler": 325, "table_am_handler": 269, "tsm_handler": 3310,
 }
 
@@ -934,6 +971,21 @@ func (c *Catalog) Routine(oid uint32) *catalog.Routine {
 	return nil
 }
 
+// InternalInputFunctions returns the C names (prosrc) of the LANGUAGE internal
+// functions that make a value of type t from a cstring.
+func (c *Catalog) InternalInputFunctions(t uint32) (out []string) {
+	rs := c.cat.Routines()
+	if rs == nil {
+		return nil
+	}
+	for _, r := range rs.ListInDB(c.db) {
+		if r.Language == "internal" && len(r.ArgTypes) > 0 && r.ArgTypes[0].Name == "cstring" && c.TypeOID(r.ReturnType) == t {
+			out = append(out, r.Body)
+		}
+	}
+	return out
+}
+
 // BuiltinTypeName is the typname behind goopg's name for a built-in type that
 // can have values; "" for the others.
 func BuiltinTypeName(name string) string {
@@ -978,18 +1030,21 @@ func (c *Catalog) HasUserRoutine(schema, name string) bool {
 	return len(c.userRoutines(schema, name)) > 0
 }
 
+// StoredTypeOID is the type that a name of StoredTypeName means.
+func (c *Catalog) StoredTypeOID(name string) uint32 {
+	if t := c.TypeOID(catalog.Type{Name: strings.TrimSuffix(name, "[]"), IsArray: strings.HasSuffix(name, "[]")}); t != 0 {
+		return t
+	}
+	return pseudoTypes[strings.ToLower(name)]
+}
+
 // userAggregate converts a CREATE AGGREGATE entry; nil when a type is not
 // certain.
 func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 	if a.OID == 0 || a.Variadic && len(a.ArgTypes) == 0 {
 		return nil
 	}
-	typ := func(name string) uint32 {
-		if t := c.TypeOID(catalog.Type{Name: name}); t != 0 {
-			return t
-		}
-		return pseudoTypes[strings.ToLower(name)]
-	}
+	typ := c.StoredTypeOID
 	p := &ProcInfo{OID: a.OID, Name: a.Name, Schema: c.schemaName(a.NamespaceOID), Kind: 'a', Volatile: 'i'}
 	for _, n := range a.ArgTypes {
 		t := typ(n)
@@ -1013,30 +1068,10 @@ func (c *Catalog) userAggregate(a *catalog.UserAggregate) *ProcInfo {
 			return nil // the entry does not always say that it is an array
 		}
 	}
-	state := typ(a.SType)
-	if state == 0 {
+	if p.RetType = typ(a.ResultType); p.RetType == 0 {
 		return nil
 	}
-	if a.FinalFunc == "" {
-		p.RetType = state
-		return p
-	}
-	schema, name := "", a.FinalFunc
-	if i := strings.IndexByte(name, '.'); i >= 0 {
-		schema, name = name[:i], name[i+1:]
-	}
-	for _, cd := range c.functions(FuncName{Schema: schema, Name: name, NArgs: 1, Variadic: true}) {
-		if cd.NDefault != 0 || cd.Args[0] != state && !IsPolymorphic(cd.Args[0]) {
-			continue
-		}
-		if f := c.Proc(cd.OID); f != nil {
-			if p.RetType = f.RetType; IsPolymorphic(p.RetType) && !IsPolymorphic(state) {
-				p.RetType = c.EnforceGenericTypeConsistency([]uint32{state}, []uint32{cd.Args[0]}, p.RetType)
-			}
-			return p
-		}
-	}
-	return nil
+	return p
 }
 
 // IsDomain reports whether oid is a domain, and its base type.

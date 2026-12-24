@@ -32,6 +32,14 @@ func sortGroupElemName(t catalog.Type) string {
 	return name
 }
 
+// TypeLacksEquality says that t has no operator class at all.
+func TypeLacksEquality(t catalog.Type) bool { return noEqualityTypes[sortGroupElemName(t)] }
+
+// TypeLacksOrdering says that t has no btree operator class.
+func TypeLacksOrdering(t catalog.Type) bool {
+	return TypeLacksEquality(t) || hashOnlyTypes[sortGroupElemName(t)]
+}
+
 // checkOrderingType is get_sort_group_operators' ordering-operator check
 // (parse_oper.c): an ORDER BY key without USING must have a default btree
 // operator class. M0149-0001h1a41.

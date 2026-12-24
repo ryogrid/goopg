@@ -48,7 +48,7 @@ type pruneGen struct {
 	mutableOp, mutableArg, hasExecArgs bool
 }
 
-func newPruneGen(im *catalog.InMemory, env partition.Env, desc *partition.Desc, target pruneTarget) *pruneGen {
+func newPruneGen(im *catalog.InMemory, cat catalog.Catalog, env partition.Env, desc *partition.Desc, target pruneTarget) *pruneGen {
 	g := &pruneGen{im: im, env: env, tbl: desc.Parent, key: desc.Key, target: target}
 	g.list.Key = desc.Key
 	g.keys = make([]Expr, len(desc.Key.Cols))
@@ -56,6 +56,9 @@ func newPruneGen(im *catalog.InMemory, env partition.Env, desc *partition.Desc, 
 		if c.Expr != nil {
 			if e, err := ResolveExprOver(c.Expr, im, "", []*catalog.Table{desc.Parent}, []string{""}); err == nil {
 				g.keys[i] = FoldConstants(e)
+				if e, err := foldValue(e, cat); err == nil { // as the clauses are
+					g.keys[i] = e
+				}
 			}
 		}
 	}
@@ -344,6 +347,7 @@ func (g *pruneGen) boolArg(i int, v bool) partition.Arg {
 
 // isKey reports whether e is column i of the key.
 func (g *pruneGen) isKey(e Expr, i int) bool {
+	e = BelowComparedCast(e)
 	if at := g.key.Cols[i].AttNum; at >= 0 {
 		c, ok := e.(*ColumnRef)
 		return ok && c.Index == at
@@ -481,6 +485,7 @@ func (g *pruneGen) matchComparison(left, right Expr, op partition.Cmp, ne bool, 
 		}
 		arg, op = left, commuted(op)
 	}
+	arg = BelowComparedCast(arg)
 	if lcoll == "" {
 		lcoll = rcoll
 	}
@@ -601,6 +606,12 @@ func (g *pruneGen) matchArray(x *InExpr, i int) pruneMatchResult {
 		if _, _, _, ok := pruneArgType(g.key, i, e); !ok {
 			// The list has another type than the key.
 			return pruneMatchResult{kind: pruneNoMatch}
+		}
+		if t := commonTypeCanonical(g.key.Cols[i].Type.Name); t == "float4" && BelowComparedCast(x.Operand) == x.Operand {
+			// The numbers of the list have been converted to float4.
+			if from := scalarTypeName(e); from != "" && from != t {
+				e = &CastExpr{pos: e.Pos(), Operand: e, TargetType: t, SourceType: from}
+			}
 		}
 		var c Expr = &BinaryOp{pos: x.pos, Op: op, Left: x.Operand, Right: e}
 		switch {

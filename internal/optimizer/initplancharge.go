@@ -260,6 +260,13 @@ func (c *initPlanChargeWalk) level(top Node) {
 			}
 		}
 		switch x := n.(type) {
+		case *CTEDMLPrefix:
+			for _, d := range x.DMls {
+				c.level(d)
+				c.cteBodies = append(c.cteBodies, d)
+			}
+			walk(x.Body)
+			return
 		case *SubqueryScan:
 			c.level(x.Child)
 			return
@@ -320,6 +327,8 @@ func chargeTarget(top Node) Node {
 				return top
 			}
 			top = x.Child
+		case *CTEDMLPrefix:
+			top = x.Body
 		case *Filter:
 			if c, ok := x.Predicate.(*BooleanConst); !ok || !c.Value {
 				return top

@@ -64,7 +64,7 @@ func boundQual(im *catalog.InMemory, d *partition.Desc, at int) []Expr {
 	if d.Key.Strategy == partition.Hash {
 		return nil
 	}
-	g := newPruneGen(im, nil, d, pruneInPlanner)
+	g := newPruneGen(im, im, nil, d, pruneInPlanner)
 	keys := make([]Expr, len(g.keys))
 	for i, c := range d.Key.Cols {
 		keys[i] = g.keys[i]
@@ -338,6 +338,9 @@ func pruneAppendRel(n Node, preds []Expr, cat catalog.Catalog, ps PlannerSetting
 		}
 		return n
 	}
+	if onlyPartitionExcluded(n, preds, cat, ps) {
+		return dummyRelResult(n)
+	}
 	top, ok := n.(*SetOp)
 	if !ok || top.partitioned == nil || len(preds) == 0 {
 		return n
@@ -409,11 +412,29 @@ func pruneAppendRel(n Node, preds []Expr, cat catalog.Catalog, ps PlannerSetting
 	return out
 }
 
+// onlyPartitionExcluded is true if n scans the only partition of a table and
+// preds, over its output, exclude it.
+func onlyPartitionExcluded(n Node, preds []Expr, cat catalog.Catalog, ps PlannerSettings) bool {
+	leaf := scannedTable(n)
+	root := onlyPartitionOf(cat, leaf)
+	if root == nil || len(preds) == 0 || planStateOf(cat).schemaOnlyPlan() {
+		return false
+	}
+	var clauses []Expr
+	for _, p := range preds {
+		clauses = append(clauses, splitAnd(p)...)
+	}
+	if ps.EnablePartitionPruning && !prunePartitions(cat, nil, root, clauses, pruneInPlanner).has(leaf) {
+		return true
+	}
+	return len(excludedMembers(root, []*catalog.Table{leaf}, clauses, cat, ps.ConstraintExclusion)) > 0
+}
+
 // prunePlan prunes the append relations that the join search did not see, by the
 // conditions right above them.
 func prunePlan(root Node, cat catalog.Catalog) Node {
 	st := planStateOf(cat)
-	if !slices.ContainsFunc(st.prune.rels, func(r *partitionedRel) bool { return r.left == nil }) {
+	if len(st.prune.only) == 0 && !slices.ContainsFunc(st.prune.rels, func(r *partitionedRel) bool { return r.left == nil }) {
 		return root
 	}
 	seen := map[Node]bool{}
@@ -424,14 +445,15 @@ func prunePlan(root Node, cat catalog.Catalog) Node {
 		}
 		seen[n] = true
 		if f, ok := n.(*Filter); ok {
-			if top, ok := f.Child.(*SetOp); ok && top.partitioned != nil && top.partitioned.left == nil {
+			top, ok := f.Child.(*SetOp)
+			if ok && top.partitioned != nil && top.partitioned.left == nil || onlyPartitionOf(cat, scannedTable(f.Child)) != nil {
 				var preds []Expr
 				for _, c := range splitAnd(f.Predicate) {
-					if appendRelConjunctPushable(c, top.Output()) {
+					if appendRelConjunctPushable(c, f.Child.Output()) {
 						preds = append(preds, c)
 					}
 				}
-				f.Child = pruneAppendRel(top, preds, cat, st.settings)
+				f.Child = pruneAppendRel(f.Child, preds, cat, st.settings)
 			}
 		}
 		for _, sp := range NodeSubplans(n) {

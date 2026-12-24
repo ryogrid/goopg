@@ -196,7 +196,7 @@ func (c *Catalog) signature(f FuncName, types []uint32) string {
 // types of the arguments, parallel to Declared, make of them.
 func (c *Catalog) Enforce(fn *Function, actual []uint32) (err error) {
 	defer recoverUnresolved("function "+fn.Name, &err)
-	ret, e := c.enforceGenericTypeConsistency(actual, fn.Declared, fn.Result)
+	ret, e := c.enforceGenericTypeConsistency(actual, fn.Declared, fn.Result, false)
 	if e != nil {
 		return e
 	}

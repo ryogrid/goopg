@@ -13,7 +13,7 @@ import (
 // of a user-defined type may change, and may mean another type in a session with
 // another search_path.
 func routineType(ctx *Context, t parser.ColumnType) (catalog.Type, uint32) {
-	typ := catalog.Type{Name: routineArgTypeName(t), Args: append([]int64(nil), t.Args...)}
+	typ := catalog.Type{Name: routineArgTypeName(t)} // without the type modifier
 	if oid := charTypeOID(t); oid != 0 || t.Name == "" || t.Schema == "" && parsefunc.IsBuiltinType(strings.ToLower(t.Name)) {
 		return typ, oid
 	}

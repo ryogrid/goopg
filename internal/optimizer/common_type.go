@@ -179,6 +179,9 @@ func selectCommonType(context string, exprs []Expr) (ptype string, types []strin
 // exprStartPos is exprLocation for a cast, which reports its operand's start.
 func exprStartPos(e Expr) int {
 	if c, ok := e.(*CastExpr); ok {
+		if _, row := anonymousRowElems(c.Operand); row {
+			return c.pos
+		}
 		return exprStartPos(c.Operand)
 	}
 	return e.Pos()
@@ -215,7 +218,17 @@ func coerceCommonTypeArgs(fc *FuncCall) error {
 	switch strings.ToLower(fc.Name) {
 	case "nullif":
 		if len(fc.Args) == 2 {
-			fc.Args[0], fc.Args[1] = coerceTimestampOperands(fc.Args[0], fc.Args[1])
+			// The result has the type of the first argument as the operator =
+			// takes it. For an operator with two types the executor casts.
+			l, r := typedTimestampLiterals(fc.Args[0], fc.Args[1])
+			l, r = coerceArrayLiterals(l, r)
+			l, r = coerceLiteralOperand(l, r), coerceLiteralOperand(r, l)
+			fc.Args[0], fc.Args[1] = coerceEqualOperand(l, r), coerceEqualOperand(r, l)
+		}
+		return nil
+	case "array_cat":
+		if len(fc.Args) == 2 {
+			fc.Args[0], fc.Args[1] = coerceArrayLiterals(fc.Args[0], fc.Args[1])
 		}
 		return nil
 	case "coalesce":
@@ -384,13 +397,88 @@ func typedTimestampLiteral(e Expr, typeName string) Expr {
 	return e
 }
 
-// coerceDatetimeArrayOperands casts a bare literal opposite a date or time array to
-// that array type, so its elements are read as the element type.
-func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
+// coerceLiteralOperand gives the bare literal e the type of the other operand of
+// `=`, where a value of the type is not a text as the literal is written.
+func coerceLiteralOperand(e, other Expr) Expr {
+	lit, ok := e.(*StringConst)
+	t := exprType(other)
+	if !ok || t.IsArray {
+		return e
+	}
+	name := strings.ToLower(t.Name)
+	switch name {
+	case "cidr":
+		name = "inet"
+	case "inet", "uuid", "macaddr", "macaddr8", "interval", "bytea", "bool", "money", "jsonb", "pg_lsn",
+		"int2", "int4", "int8", "numeric", "float4", "float8", "oid",
+		"int4range", "int8range", "numrange", "daterange", "tsrange", "tstzrange":
+	default:
+		return e
+	}
+	return &CastExpr{pos: lit.Pos(), Operand: lit, TargetType: name, SourceType: "unknown"}
+}
+
+// coerceEqualOperand casts e to the input type of the operator = between e and
+// other, if that is not the type of e (transformAExprNullIf).
+func coerceEqualOperand(e, other Expr) Expr {
+	from, to := scalarTypeName(e), equalOperandType(scalarTypeName(e), scalarTypeName(other))
+	if _, isNull := e.(*NullConst); isNull {
+		from = "unknown"
+		if to = scalarTypeName(other); to == "varchar" {
+			to = "text"
+		}
+	}
+	if to == "" || to == from {
+		return e
+	}
+	return &CastExpr{pos: e.Pos(), Operand: e, TargetType: to, SourceType: from}
+}
+
+// equalOperandType is the type to which = casts a value of type t opposite one of
+// type other, or "". There is an operator for two integers of any size, for float4
+// and float8, for name and text, and for date, timestamp and timestamptz.
+func equalOperandType(t, other string) string {
+	float := other == "float4" || other == "float8"
+	switch t {
+	case "int2", "int4", "int8":
+		switch {
+		case float:
+			return "float8"
+		case other == "numeric" || other == "oid":
+			return other
+		}
+	case "numeric":
+		if float {
+			return "float8"
+		}
+	case "bpchar":
+		if other == "text" {
+			return "text"
+		}
+	case "varchar":
+		if other == "bpchar" {
+			return "bpchar"
+		}
+	case "time":
+		if other == "timetz" || other == "interval" {
+			return other
+		}
+	case "regclass", "regcollation", "regconfig", "regdictionary", "regnamespace", "regoper", "regoperator",
+		"regproc", "regprocedure", "regrole", "regtype":
+		if other == "oid" {
+			return "oid"
+		}
+	}
+	return ""
+}
+
+// coerceArrayLiterals casts a bare literal opposite an array to the type of the
+// array.
+func coerceArrayLiterals(l, r Expr) (Expr, Expr) {
 	cast := func(lit, other Expr) Expr {
 		s, ok := lit.(*StringConst)
 		t := exprType(other)
-		if !ok || !t.IsArray {
+		if !ok || !t.IsArray && !strings.HasSuffix(t.Name, "[]") {
 			return lit
 		}
 		switch n := commonTypeCanonical(strings.TrimSuffix(t.Name, "[]")); n {
@@ -409,17 +497,23 @@ func coerceDatetimeArrayOperands(l, r Expr) (Expr, Expr) {
 	return cast(l, r), cast(r, l)
 }
 
-// coerceTimestampOperands types a bare literal opposite a timestamp or timestamptz.
-func coerceTimestampOperands(l, r Expr) (Expr, Expr) {
+// coerceComparisonOperands types a bare literal opposite a timestamp or timestamptz, and
+// casts operands of two types that have to be compared in one.
+func coerceComparisonOperands(l, r Expr) (Expr, Expr) {
 	if lr, ok := RowConstructor(l); ok {
 		if rr, ok := RowConstructor(r); ok && len(lr.Elems) == len(rr.Elems) {
 			for i := range lr.Elems {
-				lr.Elems[i], rr.Elems[i] = coerceTimestampOperands(lr.Elems[i], rr.Elems[i])
+				lr.Elems[i], rr.Elems[i] = coerceComparisonOperands(lr.Elems[i], rr.Elems[i])
 				lr.Types[i], rr.Types[i] = exprType(lr.Elems[i]), exprType(rr.Elems[i])
 			}
 		}
 		return l, r
 	}
+	l, r = coerceMixedOperands(typedTimestampLiterals(l, r))
+	return coerceArrayLiterals(l, r)
+}
+
+func typedTimestampLiterals(l, r Expr) (Expr, Expr) {
 	if t := timestampLiteralType(l); t != "" {
 		return l, typedTimestampLiteral(r, t)
 	}

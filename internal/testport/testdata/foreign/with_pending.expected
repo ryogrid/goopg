@@ -1,0 +1,85 @@
+-- The triggers of a data-modifying WITH query see the rows that the main query
+-- inserted into foreign tables so far, also those that wait for their batch.
+SET client_min_messages = notice;
+SET
+CREATE EXTENSION postgres_fdw;
+CREATE EXTENSION
+DO $$ BEGIN
+  EXECUTE format('CREATE SERVER lb FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', port %L, dbname %L)', current_setting('port'), current_database());
+  EXECUTE format('CREATE USER MAPPING FOR CURRENT_USER SERVER lb OPTIONS (user %L, password_required ''false'')', current_user);
+END $$;
+DO
+create table l(a text, b int); create table base(a text, b int);
+CREATE TABLE
+CREATE TABLE
+create foreign table f(a text, b int) server lb options (table_name 'base', batch_size '2');
+CREATE FOREIGN TABLE
+create table p(a text, b int) partition by list (a);
+CREATE TABLE
+create foreign table pf partition of p for values in ('A', 'B', 'C', 'D', 'E') server lb options (table_name 'base', batch_size '2');
+CREATE FOREIGN TABLE
+create function rows() returns trigger language plpgsql as $$ begin raise notice '% rows', (select count(*) from f); return coalesce(new, old); end $$;
+CREATE FUNCTION
+create trigger t before insert or update or delete on l for each row execute function rows();
+CREATE TRIGGER
+with t as (insert into l values ('A', 1), ('B', 2), ('C', 3), ('D', 4), ('E', 5) returning *) insert into f select * from t;
+NOTICE:  0 rows
+NOTICE:  1 rows
+NOTICE:  2 rows
+NOTICE:  3 rows
+NOTICE:  4 rows
+INSERT 0 5
+truncate base;
+TRUNCATE TABLE
+with t as (update l set b = b + 100 returning *) insert into f select * from t where a < 'E';
+NOTICE:  0 rows
+NOTICE:  1 rows
+NOTICE:  2 rows
+NOTICE:  3 rows
+NOTICE:  4 rows
+INSERT 0 4
+truncate base;
+TRUNCATE TABLE
+with t as (update l set b = b + 100 returning *) insert into p select * from t where a < 'E';
+NOTICE:  0 rows
+NOTICE:  1 rows
+NOTICE:  2 rows
+NOTICE:  3 rows
+NOTICE:  4 rows
+INSERT 0 4
+truncate base;
+TRUNCATE TABLE
+with t as (merge into l using (values ('A', 1), ('E', 2)) v(a, b) on l.a = v.a when matched then update set b = v.b returning l.*) insert into f select * from t;
+NOTICE:  0 rows
+NOTICE:  1 rows
+INSERT 0 2
+truncate base;
+TRUNCATE TABLE
+-- an error leaves no row that waits
+with t as (update l set b = 1 / (b - 2) returning *) insert into f select * from t;
+NOTICE:  0 rows
+NOTICE:  1 rows
+NOTICE:  2 rows
+NOTICE:  3 rows
+ERROR:  division by zero
+insert into l values ('F', 0);
+NOTICE:  0 rows
+INSERT 0 1
+with t as (delete from l returning *) insert into p select * from t where a < 'F';
+NOTICE:  0 rows
+NOTICE:  1 rows
+NOTICE:  2 rows
+NOTICE:  3 rows
+NOTICE:  4 rows
+NOTICE:  5 rows
+INSERT 0 5
+select * from f order by a;
+ a |  b  
+---+-----
+ A |   1
+ B | 202
+ C | 203
+ D | 204
+ E |   2
+(5 rows)
+

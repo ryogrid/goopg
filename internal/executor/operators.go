@@ -112,6 +112,8 @@ func (o *valuesOp) Open(ctx *Context) error {
 		// lister when available rather than the static empty VirtualRows.
 		if tbl.Name == "pg_prepared_statements" && ctx != nil && ctx.PrepStmtsRows != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PrepStmtsRows())
+		} else if rows, ok := activityViewRowsFor(ctx, tbl); ok {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, rows)
 		} else if tbl.Name == "pg_cursors" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.CursorRows != nil {
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.CursorRows())
 		} else if tbl.Name == "pg_settings" && tbl.Schema == "pg_catalog" && ctx != nil && ctx.SettingsRows != nil {
@@ -734,7 +736,9 @@ func newFilterOp(plan *optimizer.Filter, child Operator) *filterOp {
 
 func (o *filterOp) Open(ctx *Context) error {
 	o.ctx, o.opened = ctx, true
-	o.batchEnabled = !o.noReadAhead && batchFilterEligible(o.pred)
+	// A row of a data-modifying WITH query is not made before it is asked for:
+	// triggers and the main query see what was changed so far.
+	o.batchEnabled = !o.noReadAhead && ctx.pendingDMLCTEs == nil && batchFilterEligible(o.pred)
 	o.batchRows = o.batchRows[:0]
 	o.batchLeft = o.batchLeft[:0]
 	o.batchRight = o.batchRight[:0]
@@ -1051,6 +1055,12 @@ func (o *limitOp) tiesRowMatches(row Row) (bool, error) {
 		if err != nil {
 			return false, err
 		}
+		if _, using := expr.(*optimizer.SortUsing); using && !v.IsNull() && !o.tieKeyVals[i].IsNull() {
+			if c, err := compareSortValues(o.ctx, expr, v, o.tieKeyVals[i], 0); err != nil || c != 0 {
+				return false, err
+			}
+			continue
+		}
 		if datumKey(v) != datumKey(o.tieKeyVals[i]) {
 			return false, nil
 		}
@@ -1083,6 +1093,8 @@ type sortOp struct {
 	// compare as plain strings (lessKeyVals, M0122-0012 slice 60). A sortOp
 	// built without it compares through compareDatumTyped as before.
 	keyText []bool
+	records recordKeys
+	using   bool // a key has USING (anySortUsing)
 	// live, when set, marks the only columns of the input rows any reader
 	// of this sort's output reads (buildCompleteChild: its consumers and its
 	// keys). Only those cells are read and detached into the stored row; the
@@ -1211,7 +1223,7 @@ func materializeLiveRow(slot TupleSlot, live []bool) Row {
 }
 
 func newSortOp(plan *optimizer.Sort, child Operator) *sortOp {
-	return &sortOp{plan: plan, child: child, keys: plan.Keys, keyText: sortKeyTextFlags(plan.Keys)}
+	return &sortOp{plan: plan, child: child, keys: plan.Keys, keyText: sortKeyTextFlags(plan.Keys), using: anySortUsing(plan.Keys)}
 }
 
 // SortStat is the per-plan-node sort instrumentation EXPLAIN (ANALYZE)
@@ -1520,7 +1532,9 @@ func (o *sortOp) sortKeyValsInto(kv []Datum, view SlotView) ([]Datum, error) {
 func sortKeyTextFlags(keys []optimizer.SortKey) []bool {
 	flags := make([]bool, len(keys))
 	for i, k := range keys {
-		flags[i] = exprIsCharacterString(k.Expr)
+		if _, using := k.Expr.(*optimizer.SortUsing); !using {
+			flags[i] = exprIsCharacterString(k.Expr)
+		}
 	}
 	return flags
 }
@@ -1562,10 +1576,12 @@ func (o *sortOp) lessKeyVals(a, b []Datum) bool {
 			cmp = strings.Compare(datumStringInPlace(pa), datumStringInPlace(pb))
 		} else {
 			var ok bool
-			if cmp, ok = fastCompareDatum(pa, pb); !ok {
+			if !o.using {
+				cmp, ok = fastCompareDatum(pa, pb)
+			}
+			if !ok {
 				var err error
-				k := &o.keys[i]
-				if cmp, err = compareDatumTyped(*pa, *pb, k.Expr.Pos(), k.Expr); err != nil {
+				if cmp, err = o.records.compare(o.ctx, o.keys, i, *pa, *pb); err != nil {
 					if o.sortErr == nil {
 						o.sortErr = err
 					}
@@ -1841,8 +1857,16 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 	// same image the scalar `<`/`=` twins see. A char(20) 'x' and a
 	// char(5) 'x' must sort equal — and contiguous — or sorted-path
 	// grouping, DISTINCT ON and merge joins can never meet.
-	if declaredBpcharTypmod(e) > 0 {
-		v = trimStringDatum(v)
+	if v.Kind == KindString {
+		if declaredBpcharTypmod(e) > 0 {
+			return trimStringDatum(v), nil
+		}
+		if _, using := e.(*optimizer.SortUsing); using {
+			return v, nil // its function takes the value
+		}
+		if t, ok := keyImageType(e, nil); ok {
+			v = keyImage(ctx, t, v)
+		}
 	}
 	return v, nil
 }
@@ -1852,7 +1876,7 @@ func evalSortKeyValueSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum,
 // o.sortErr and returns false on error so the comparator stays
 // strict-weak-ordered for the rest of the sort.
 func (o *sortOp) lessRows(a, b Row) bool {
-	for _, k := range o.keys {
+	for i, k := range o.keys {
 		av, err := evalSortKeyValue(k.Source(), a, o.ctx)
 		if err != nil {
 			if o.sortErr == nil {
@@ -1876,7 +1900,7 @@ func (o *sortOp) lessRows(a, b Row) bool {
 		if av.IsNull() && bv.IsNull() {
 			continue
 		}
-		cmp, err := compareDatumTyped(av, bv, k.Expr.Pos(), k.Expr)
+		cmp, err := o.records.compare(o.ctx, o.keys, i, av, bv)
 		if err != nil {
 			if o.sortErr == nil {
 				o.sortErr = err

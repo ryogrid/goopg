@@ -1,8 +1,12 @@
 package postmaster
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -81,10 +85,18 @@ func (d *paramDeducer) columnOID(tbl *catalog.Table, i int) uint32 {
 	return oid
 }
 
-func (d *paramDeducer) assigned(tbl *catalog.Table, column string, e parser.Expr) {
-	if col, ok := d.cat.LookupColumn(tbl, column); ok {
-		d.settleExpr(e, d.columnOID(tbl, col.Ordinal))
+func (d *paramDeducer) assigned(tbl *catalog.Table, to parser.AssignTarget, e parser.Expr) {
+	if col, ok := d.cat.LookupColumn(tbl, to.Column); ok {
+		d.settleExpr(e, d.targetOID(tbl, col.Ordinal, to.Path))
 	}
+}
+
+// targetOID is the type of the part of column i at path.
+func (d *paramDeducer) targetOID(tbl *catalog.Table, i int, path []parser.Indirection) uint32 {
+	if path == nil {
+		return d.columnOID(tbl, i)
+	}
+	return optimizer.AssignedType(d.cat, tbl, i, path)
 }
 
 // insertColumns lists the target columns of an INSERT by position.
@@ -114,23 +126,28 @@ func (d *paramDeducer) table(r parser.RangeVar) *catalog.Table {
 
 // inserted settles the values an INSERT gives to columns, before anything else
 // of the statement is looked at.
-func (d *paramDeducer) inserted(tbl *catalog.Table, names []string, row []parser.Expr) {
+func (d *paramDeducer) inserted(tbl *catalog.Table, names []string, paths [][]parser.Indirection, row []parser.Expr) {
 	for i, c := range insertColumns(d.cat, tbl, names) {
 		if i < len(row) && c >= 0 {
-			d.settleExpr(row[i], d.columnOID(tbl, c))
+			var path []parser.Indirection
+			if i < len(paths) {
+				path = paths[i]
+			}
+			d.settleExpr(row[i], d.targetOID(tbl, c, path))
 		}
 	}
 }
 
 func (d *paramDeducer) updated(tbl *catalog.Table, set []parser.UpdateAssign) {
 	for _, a := range set {
-		switch row, isRow := a.Expr.(*parser.RowExpr); {
-		case a.Subscript != nil:
-		case len(a.Columns) == 0:
-			d.assigned(tbl, a.Column, a.Expr)
-		case isRow && len(row.Elems) == len(a.Columns):
-			for i, name := range a.Columns {
-				d.assigned(tbl, name, row.Elems[i])
+		row, isRow := a.Expr.(*parser.RowExpr)
+		targets := a.Targets()
+		for i, t := range targets {
+			switch {
+			case len(a.Columns) == 0:
+				d.assigned(tbl, t, a.Expr)
+			case isRow && len(row.Elems) == len(targets):
+				d.assigned(tbl, t, row.Elems[i])
 			}
 		}
 	}
@@ -224,7 +241,7 @@ func (d *paramDeducer) before(node any) {
 		return
 	}
 	for _, row := range x.Rows {
-		d.inserted(tbl, x.Columns, row)
+		d.inserted(tbl, x.Columns, x.ColumnPaths, row)
 	}
 	if x.Select != nil {
 		var row []parser.Expr
@@ -234,7 +251,7 @@ func (d *paramDeducer) before(node any) {
 			}
 			row = append(row, t.Expr)
 		}
-		d.inserted(tbl, x.Columns, row)
+		d.inserted(tbl, x.Columns, x.ColumnPaths, row)
 	}
 }
 
@@ -294,7 +311,7 @@ func (d *paramDeducer) after(node any) {
 			d.settleExpr(c.Condition, oidBool)
 			if tbl != nil {
 				d.updated(tbl, c.UpdateAssigns)
-				d.inserted(tbl, c.InsertColumns, c.InsertValues)
+				d.inserted(tbl, c.InsertColumns, c.InsertColumnPaths, c.InsertValues)
 			}
 		}
 		d.targets(x.Returning)
@@ -356,35 +373,35 @@ type paramTypes struct {
 	oids  []uint32
 }
 
-// paramTypeCache keeps deduceParamTypes' results, as an unnamed statement is
+// statementCache keeps what was found out about a statement, as an unnamed one is
 // parsed for every execution. DDL empties it together with the plan cache.
-type paramTypeCache struct {
+type statementCache[V any] struct {
 	m atomic.Pointer[sync.Map]
 	n atomic.Int64
 }
 
-const paramTypeCacheMax = 4096
+const statementCacheMax = 4096
 
-func (c *paramTypeCache) get(key string) (paramTypes, bool) {
+func (c *statementCache[V]) get(key string) (v V, ok bool) {
 	if m := c.m.Load(); m != nil {
-		if v, ok := m.Load(key); ok {
-			return v.(paramTypes), true
+		if e, found := m.Load(key); found {
+			return e.(V), true
 		}
 	}
-	return paramTypes{}, false
+	return v, false
 }
 
-func (c *paramTypeCache) put(key string, types paramTypes) {
+func (c *statementCache[V]) put(key string, v V) {
 	m := c.m.Load()
-	if m == nil || c.n.Add(1) > paramTypeCacheMax {
+	if m == nil || c.n.Add(1) > statementCacheMax {
 		m = &sync.Map{}
 		c.m.Store(m)
 		c.n.Store(1)
 	}
-	m.Store(key, types)
+	m.Store(key, v)
 }
 
-func (c *paramTypeCache) clear() { c.m.Store(nil) }
+func (c *statementCache[V]) clear() { c.m.Store(nil) }
 
 // openParams reports whether one of n parameters has no declared type.
 func openParams(declared []catalog.Type, n int) bool {
@@ -457,4 +474,27 @@ func bindDatums(ectx *executor.Context, params []boundParam) ([]executor.Datum, 
 		out[i] = d
 	}
 	return out, nil
+}
+
+// prepareParamTypes gives the n parameters of a PREPARE that has no type for them the
+// types of their first use; nil if all types are declared or the statement is not
+// analysed here.
+func prepareParamTypes(ps *parser.PrepareStmt, n int, cat catalog.Catalog, dbOid uint32, declared []string, settings optimizer.PlannerSettings) ([]catalog.Type, error) {
+	have := declaredParamTypes(declared) // one declared as unknown has no name here
+	open := n > len(have) || slices.ContainsFunc(have, func(t catalog.Type) bool { return t.Name == "" })
+	if !open || cat == nil || analyzableStmt(ps.Query) == nil {
+		return nil, nil
+	}
+	types, _, err := deduceParamTypes(ps.Query, cat, dbOid, have, max(n, len(have)), settings)
+	if pe := (*optimizer.PlanError)(nil); errors.As(err, &pe) && strings.HasPrefix(pe.Code, "42") {
+		return nil, err
+	} else if err != nil {
+		return nil, nil
+	}
+	for i, t := range types {
+		if t.Name == "" {
+			return nil, &optimizer.PlanError{Code: "42P18", Message: fmt.Sprintf("could not determine data type of parameter $%d", i+1)}
+		}
+	}
+	return types, nil
 }

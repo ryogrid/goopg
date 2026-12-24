@@ -18,15 +18,15 @@ func TestDrainSetOpInputCountsMatchRowKeys(t *testing.T) {
 		{NewIntDatum(1), NewStringDatum("a")},
 		{NewIntDatum(3), NewStringDatum("c")},
 	}
-	trims := []bool{false, true}
+	forms := keyForms{{}, {trim: true}}
 	want := map[string]int{}
 	for _, r := range rows {
-		want[rowKeyTrimmed(r, nil, trims)]++
+		want[rowKeyTrimmed(nil, r, nil, forms)]++
 	}
 	if len(want) != 4 {
 		t.Fatalf("fixture has %d distinct keys, want 4 (the canonicalisation it exercises)", len(want))
 	}
-	gotRows, counts, err := drainSetOpInput(&rowsOp{rows: rows}, trims, true)
+	gotRows, counts, err := drainSetOpInput(nil, &rowsOp{rows: rows}, forms, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestDrainSetOpInputCountsMatchRowKeys(t *testing.T) {
 			t.Fatalf("count[%q] = %d, want %d (all %v)", k, counts[k], n, counts)
 		}
 	}
-	gotRows, counts, err = drainSetOpInput(&rowsOp{rows: rows}, trims, false)
+	gotRows, counts, err = drainSetOpInput(nil, &rowsOp{rows: rows}, forms, false)
 	if err != nil || len(gotRows) != len(rows) || counts != nil {
 		t.Fatalf("count-free drain: %d rows, counts %v, err %v", len(gotRows), counts, err)
 	}

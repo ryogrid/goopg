@@ -1,0 +1,532 @@
+-- Assignments to elements and slices of arrays, to fields, and to parts of these.
+create type pair as (x int, y text);
+CREATE TYPE
+create type deep as (p pair, n int[], ps pair[]);
+CREATE TYPE
+create domain posints as int[] check (value[1] > 0);
+CREATE DOMAIN
+create domain dpair as pair check ((value).x > 0);
+CREATE DOMAIN
+create table t (id int, a int[], b text[], c pair, d deep, ps pair[], pi posints, dp dpair, v varchar(3)[], pt point);
+CREATE TABLE
+insert into t (id) values (1);
+INSERT 0 1
+insert into t values (2, '{1,2,3}', '{a,b}', '(1,one)', '("(1,one)","{1,2}","{""(1,one)""}")', '{"(1,one)","(2,two)"}', '{1,2}', '(1,one)', '{abc}', '(1,2)');
+INSERT 0 1
+-- elements
+update t set a[2] = 20, b[3] = 'c "q"';
+UPDATE 2
+select id, a, b from t order by id;
+ id |     a      |         b         
+----+------------+-------------------
+  1 | [2:2]={20} | [3:3]={"c \"q\""}
+  2 | {1,20,3}   | {a,b,"c \"q\""}
+(2 rows)
+
+update t set a[-1] = 0 where id = 2;
+UPDATE 1
+select a from t where id = 2;
+           a            
+------------------------
+ [-1:3]={0,NULL,1,20,3}
+(1 row)
+
+update t set a[2.4] = 5, a[1::int8] = 6 where id = 1;
+UPDATE 1
+update t set a['1'] = '7' where id = 1;
+UPDATE 1
+select a from t where id = 1;
+   a   
+-------
+ {7,5}
+(1 row)
+
+update t set a = null where id = 1;
+UPDATE 1
+update t set a[1][2] = 5 where id = 1;
+UPDATE 1
+select a, array_dims(a) from t where id = 1;
+        a         | array_dims 
+------------------+------------
+ [1:1][2:2]={{5}} | [1:1][2:2]
+(1 row)
+
+update t set a[1][3] = 5 where id = 1;
+ERROR:  array subscript out of range
+update t set a[1] = 5 where id = 1;
+ERROR:  wrong number of array subscripts
+update t set a[null] = 5 where id = 1;
+ERROR:  array subscript in assignment must not be null
+update t set a[2:null] = '{1}' where id = 1;
+ERROR:  array subscript in assignment must not be null
+update t set a[2] = null where id = 2;
+UPDATE 1
+select a from t where id = 2;
+            a             
+--------------------------
+ [-1:3]={0,NULL,1,NULL,3}
+(1 row)
+
+update t set a[1] = 'x';
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: update t set a[1] = 'x';
+                            ^
+update t set a[1] = true;
+ERROR:  subscripted assignment to "a" requires type integer but expression is of type boolean
+LINE 1: update t set a[1] = true;
+                     ^
+HINT:  You will need to rewrite or cast the expression.
+update t set a['x'] = 1;
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: update t set a['x'] = 1;
+                       ^
+update t set a[true] = 1;
+ERROR:  array subscript must have type integer
+LINE 1: update t set a[true] = 1;
+                       ^
+update t set a = '{1}', a[1] = 2;
+ERROR:  multiple assignments to same column "a"
+update t set a[1] = 2, a = '{1}';
+ERROR:  multiple assignments to same column "a"
+update t set id = 1, id = 2;
+ERROR:  multiple assignments to same column "id"
+update t set id[1] = 1;
+ERROR:  cannot subscript type integer because it does not support subscripting
+LINE 1: update t set id[1] = 1;
+                     ^
+update t set a[1][1][1][1][1][1][1] = 1;
+ERROR:  number of array dimensions (7) exceeds the maximum allowed (6)
+update t set a[134217728] = 1 where id = 2;
+ERROR:  array size exceeds the maximum allowed (134217727)
+-- slices
+update t set a = '{1,2,3,4,5}';
+UPDATE 2
+update t set a[2:3] = '{20,30,40}' where id = 1;
+UPDATE 1
+update t set a[:2] = array[7,8], a[5:] = '{9}' where id = 2;
+UPDATE 1
+select id, a from t order by id;
+ id |       a       
+----+---------------
+  1 | {1,20,30,4,5}
+  2 | {7,8,3,4,9}
+(2 rows)
+
+update t set a[2:3] = '{1}';
+ERROR:  source array too small
+update t set a[3:2] = '{1}';
+ERROR:  upper bound cannot be less than lower bound
+update t set a[2:3] = null;
+UPDATE 2
+update t set a[7:8] = '{70,80}' where id = 1;
+UPDATE 1
+select a from t where id = 1;
+            a             
+--------------------------
+ {1,20,30,4,5,NULL,70,80}
+(1 row)
+
+update t set a = null where id = 1;
+UPDATE 1
+update t set a[1:2][3:4] = '{1,2,3,4}' where id = 1;
+UPDATE 1
+select a from t where id = 1;
+            a             
+--------------------------
+ [1:2][3:4]={{1,2},{3,4}}
+(1 row)
+
+update t set a = null where id = 1;
+UPDATE 1
+update t set a[1:] = '{1}' where id = 1;
+ERROR:  array slice subscript must provide both boundaries
+DETAIL:  When assigning to a slice of an empty array value, slice boundaries must be fully specified.
+update t set a[2:3] = 5;
+ERROR:  subscripted assignment to "a" requires type integer[] but expression is of type integer
+LINE 1: update t set a[2:3] = 5;
+                     ^
+HINT:  You will need to rewrite or cast the expression.
+update t set a[2:3] = array['a'];
+ERROR:  subscripted assignment to "a" requires type integer[] but expression is of type text[]
+LINE 1: update t set a[2:3] = array['a'];
+                     ^
+HINT:  You will need to rewrite or cast the expression.
+-- fields
+update t set c.x = 5;
+UPDATE 2
+select id, c from t order by id;
+ id |    c    
+----+---------
+  1 | (5,)
+  2 | (5,one)
+(2 rows)
+
+update t set c.y = 'a, "b" \ ()', c.x = null;
+UPDATE 2
+select id, c, (c).y from t order by id;
+ id |          c          |      y      
+----+---------------------+-------------
+  1 | (,"a, ""b"" \\ ()") | a, "b" \ ()
+  2 | (,"a, ""b"" \\ ()") | a, "b" \ ()
+(2 rows)
+
+update t set c.z = 1;
+ERROR:  cannot assign to field "z" of column "c" because there is no such column in data type pair
+LINE 1: update t set c.z = 1;
+                     ^
+update t set a.z = 1;
+ERROR:  cannot assign to field "z" of column "a" because its type integer[] is not a composite type
+LINE 1: update t set a.z = 1;
+                     ^
+update t set c.x = 'q';
+ERROR:  invalid input syntax for type integer: "q"
+LINE 1: update t set c.x = 'q';
+                           ^
+update t set c.x = true;
+ERROR:  subfield "x" is of type integer but expression is of type boolean
+LINE 1: update t set c.x = true;
+                     ^
+HINT:  You will need to rewrite or cast the expression.
+update t set c.* = row(1,2);
+ERROR:  row expansion via "*" is not supported here
+LINE 1: update t set c.* = row(1,2);
+                     ^
+update t set t.a = '{1}';
+ERROR:  column "t" of relation "t" does not exist
+LINE 1: update t set t.a = '{1}';
+                     ^
+HINT:  SET target columns cannot be qualified with the relation name.
+update t set nosuch.a = 1;
+ERROR:  column "nosuch" of relation "t" does not exist
+LINE 1: update t set nosuch.a = 1;
+                     ^
+update t u set u.id = 1;
+ERROR:  column "u" of relation "t" does not exist
+LINE 1: update t u set u.id = 1;
+                       ^
+HINT:  SET target columns cannot be qualified with the relation name.
+update t u set t.id = 1;
+ERROR:  column "t" of relation "t" does not exist
+LINE 1: update t u set t.id = 1;
+                       ^
+update t set c.x = default;
+ERROR:  cannot set a subfield to DEFAULT
+LINE 1: update t set c.x = default;
+                     ^
+update t set a[1] = default;
+ERROR:  cannot set an array element to DEFAULT
+LINE 1: update t set a[1] = default;
+                     ^
+update t set c = default, id = default where false;
+UPDATE 0
+-- nested
+update t set d.p.x = 3, d.n[3] = 4, d.ps[2].y = 'z';
+UPDATE 2
+select id, d from t order by id;
+ id |                       d                        
+----+------------------------------------------------
+  1 | ("(3,)",[3:3]={4},"[2:2]={""(,z)""}")
+  2 | ("(3,one)","{1,2,4}","{""(1,one)"",""(,z)""}")
+(2 rows)
+
+update t set ps[1].x = 9, ps[3] = row(3,'three'), ps[2].y = 'zwei';
+UPDATE 2
+select id, ps from t order by id;
+ id |                 ps                 
+----+------------------------------------
+  1 | {"(9,)","(,zwei)","(3,three)"}
+  2 | {"(9,one)","(2,zwei)","(3,three)"}
+(2 rows)
+
+update t set ps[1:2].x = 1;
+ERROR:  cannot assign to field "x" of column "ps" because its type pair[] is not a composite type
+LINE 1: update t set ps[1:2].x = 1;
+                     ^
+update t set d.p.x.y = 1;
+ERROR:  cannot assign to field "y" of column "x" because its type integer is not a composite type
+LINE 1: update t set d.p.x.y = 1;
+                     ^
+update t set d.p = row(1,2);
+UPDATE 2
+select id, d from t order by id;
+ id |                      d                       
+----+----------------------------------------------
+  1 | ("(1,2)",[3:3]={4},"[2:2]={""(,z)""}")
+  2 | ("(1,2)","{1,2,4}","{""(1,one)"",""(,z)""}")
+(2 rows)
+
+-- old values on the right side
+update t set a = '{1,2,3}';
+UPDATE 2
+update t set a[1] = a[2], a[2] = a[1], c.x = (c).x + a[3];
+UPDATE 2
+select id, a, c from t order by id;
+ id |    a    |          c          
+----+---------+---------------------
+  1 | {2,1,3} | (,"a, ""b"" \\ ()")
+  2 | {2,1,3} | (,"a, ""b"" \\ ()")
+(2 rows)
+
+-- domains
+update t set pi[1] = 3, pi[2] = 4;
+UPDATE 2
+update t set pi[1] = 0, pi[2] = 5;
+ERROR:  value for domain posints violates check constraint "posints_check"
+update t set pi[1] = 0, pi[1] = 5;
+UPDATE 2
+update t set pi[1] = -1;
+ERROR:  value for domain posints violates check constraint "posints_check"
+update t set dp.x = 4, dp.y = 'four';
+UPDATE 2
+update t set dp.x = -4;
+ERROR:  value for domain dpair violates check constraint "dpair_check"
+select id, pi, dp from t order by id;
+ id |  pi   |    dp    
+----+-------+----------
+  1 | {5,4} | (4,four)
+  2 | {5,4} | (4,four)
+(2 rows)
+
+-- lengths
+update t set v[1] = 'abcd';
+ERROR:  value too long for type character varying(3)
+update t set v[1] = 'ab '::text, v[2] = 'abc   '::varchar;
+UPDATE 2
+select id, v from t order by id;
+ id |      v      
+----+-------------
+  1 | {"ab ",abc}
+  2 | {"ab ",abc}
+(2 rows)
+
+-- points
+update t set pt[0] = 5;
+UPDATE 2
+update t set pt[1] = null;
+UPDATE 2
+select id, pt from t order by id;
+ id |  pt   
+----+-------
+  1 | 
+  2 | (5,2)
+(2 rows)
+
+update t set pt[2] = 5;
+ERROR:  array subscript out of range
+-- several columns
+update t set (id, a[1], c.x) = (id + 10, 100, 200);
+UPDATE 2
+select id, a, c from t order by id;
+ id |     a     |           c            
+----+-----------+------------------------
+ 11 | {100,1,3} | (200,"a, ""b"" \\ ()")
+ 12 | {100,1,3} | (200,"a, ""b"" \\ ()")
+(2 rows)
+
+update t set (a[1], a[2], c.y) = (select 1, 2, 'sub');
+UPDATE 2
+select id, a, c from t order by id;
+ id |    a    |     c     
+----+---------+-----------
+ 11 | {1,2,3} | (200,sub)
+ 12 | {1,2,3} | (200,sub)
+(2 rows)
+
+update t set (a[1], a[2]) = (1, default);
+ERROR:  cannot set an array element to DEFAULT
+LINE 1: update t set (a[1], a[2]) = (1, default);
+                            ^
+update t set (a[1], a) = (1, '{1}');
+ERROR:  multiple assignments to same column "a"
+update t set (id, nosuch) = (1, 2);
+ERROR:  column "nosuch" of relation "t" does not exist
+LINE 1: update t set (id, nosuch) = (1, 2);
+                          ^
+-- INSERT
+delete from t;
+DELETE 2
+insert into t (id, a[1], a[2], c.x, d.p.y) values (1, 10, 20, 5, 'y'), (2, 11, 21, 6, 'yy');
+INSERT 0 2
+insert into t (id, a[2], pi[1], dp.x) values (3, 5, 1, 1);
+INSERT 0 1
+insert into t (id, a[1:2], ps[2].x) select g, array[g, g], g from generate_series(4, 5) g;
+INSERT 0 2
+select id, a, c, d, ps, pi, dp from t order by id;
+ id |     a     |  c   |      d      |       ps       | pi  |  dp  
+----+-----------+------+-------------+----------------+-----+------
+  1 | {10,20}   | (5,) | ("(,y)",,)  |                |     | 
+  2 | {11,21}   | (6,) | ("(,yy)",,) |                |     | 
+  3 | [2:2]={5} |      |             |                | {1} | (1,)
+  4 | {4,4}     |      |             | [2:2]={"(4,)"} |     | 
+  5 | {5,5}     |      |             | [2:2]={"(5,)"} |     | 
+(5 rows)
+
+insert into t (id, pi[1]) values (1, 0);
+ERROR:  value for domain posints violates check constraint "posints_check"
+insert into t (a, a[1]) values ('{1}', 2);
+ERROR:  column "a" specified more than once
+LINE 1: insert into t (a, a[1]) values ('{1}', 2);
+                          ^
+insert into t (a[1], a) values (2, '{1}');
+ERROR:  column "a" specified more than once
+LINE 1: insert into t (a[1], a) values (2, '{1}');
+                             ^
+insert into t (id, id) values (1, 2);
+ERROR:  column "id" specified more than once
+LINE 1: insert into t (id, id) values (1, 2);
+                           ^
+insert into t (a[1]) values (default);
+ERROR:  cannot set an array element to DEFAULT
+LINE 1: insert into t (a[1]) values (default);
+                       ^
+insert into t (c.x) values (default);
+ERROR:  cannot set a subfield to DEFAULT
+LINE 1: insert into t (c.x) values (default);
+                       ^
+insert into t (a[1]) values ('x');
+ERROR:  invalid input syntax for type integer: "x"
+LINE 1: insert into t (a[1]) values ('x');
+                                     ^
+insert into t (a[1]) values (true);
+ERROR:  subscripted assignment to "a" requires type integer but expression is of type boolean
+LINE 1: insert into t (a[1]) values (true);
+                       ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t (a[1]) select true;
+ERROR:  subscripted assignment to "a" requires type integer but expression is of type boolean
+LINE 1: insert into t (a[1]) select true;
+                       ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t (c.x) select 'q'::text;
+ERROR:  subfield "x" is of type integer but expression is of type text
+LINE 1: insert into t (c.x) select 'q'::text;
+                       ^
+HINT:  You will need to rewrite or cast the expression.
+insert into t (a[1], a[2]) values (1);
+ERROR:  INSERT has more target columns than expressions
+LINE 1: insert into t (a[1], a[2]) values (1);
+                             ^
+insert into t (a[1]) values (1, 2);
+ERROR:  INSERT has more expressions than target columns
+LINE 1: insert into t (a[1]) values (1, 2);
+                                        ^
+insert into t (nosuch[1]) values (1);
+ERROR:  column "nosuch" of relation "t" does not exist
+LINE 1: insert into t (nosuch[1]) values (1);
+                       ^
+-- ON CONFLICT and MERGE
+create table u (id int primary key, a int[], c pair);
+CREATE TABLE
+insert into u values (1, '{1,2}', '(1,a)');
+INSERT 0 1
+insert into u values (1, '{5,6}', '(2,b)') on conflict (id) do update set a[1] = excluded.a[2], c.y = (excluded.c).y returning *;
+ id |   a   |   c   
+----+-------+-------
+  1 | {6,2} | (1,b)
+(1 row)
+
+INSERT 0 1
+insert into u values (1) on conflict (id) do update set u.a = null;
+ERROR:  column "u" of relation "u" does not exist
+LINE 1: ... into u values (1) on conflict (id) do update set u.a = null...
+                                                             ^
+HINT:  SET target columns cannot be qualified with the relation name.
+insert into u values (1) on conflict (id) do update set a = null, a = '{}';
+ERROR:  multiple assignments to same column "a"
+merge into u using (values (1, 7), (2, 8)) s(i, n) on id = i
+  when matched then update set a[2] = n, c.x = n
+  when not matched then insert (id, a[1], a[2], c.y) values (i, n, n + 1, 'new');
+MERGE 2
+select * from u order by id;
+ id |   a   |   c    
+----+-------+--------
+  1 | {6,7} | (7,b)
+  2 | {8,9} | (,new)
+(2 rows)
+
+merge into u using (values (1)) s(i) on id = i when matched then update set u.a = null;
+ERROR:  column "u" of relation "u" does not exist
+LINE 1: ... (1)) s(i) on id = i when matched then update set u.a = null...
+                                                             ^
+HINT:  SET target columns cannot be qualified with the relation name.
+merge into u using (values (1)) s(i) on id = i when matched then update set a[1] = default;
+ERROR:  cannot set an array element to DEFAULT
+LINE 1: ... (1)) s(i) on id = i when matched then update set a[1] = def...
+                                                             ^
+merge into u using (values (5)) s(i) on id = i when not matched then insert (id, a[1]) values (i, default);
+ERROR:  cannot set an array element to DEFAULT
+LINE 1: ... s(i) on id = i when not matched then insert (id, a[1]) valu...
+                                                             ^
+merge into u using (values (5)) s(i) on id = i when not matched then insert (id, a[1], a) values (i, 1, '{}');
+ERROR:  column "a" specified more than once
+LINE 1: ...on id = i when not matched then insert (id, a[1], a) values ...
+                                                             ^
+merge into u using (values (1)) s(i) on id = i when matched then update set a[1] = 1, a = null;
+ERROR:  multiple assignments to same column "a"
+-- views, prepared statements, functions
+create view w as select id, a as arr, c from u;
+CREATE VIEW
+update w set arr[1] = 77, c.x = 78 where id = 1;
+UPDATE 1
+insert into w (id, arr[1], arr[2]) values (3, 1, 2);
+INSERT 0 1
+select * from w order by id;
+ id |  arr   |   c    
+----+--------+--------
+  1 | {77,7} | (78,b)
+  2 | {8,9}  | (,new)
+  3 | {1,2}  | 
+(3 rows)
+
+prepare p as update u set a[$1] = $2, c.y = $3 where id = $4 returning *;
+PREPARE
+execute p (2, 5, 'prep', 1);
+ id |   a    |     c     
+----+--------+-----------
+  1 | {77,5} | (78,prep)
+(1 row)
+
+UPDATE 1
+select name, parameter_types from pg_prepared_statements;
+ name |        parameter_types         
+------+--------------------------------
+ p    | {integer,integer,text,integer}
+(1 row)
+
+create function f(i int, n int) returns setof u language sql as 'update u set a[i] = n, c.x = n where id = 1 returning *';
+CREATE FUNCTION
+select * from f(3, 33);
+ id |     a     |     c     
+----+-----------+-----------
+  1 | {77,5,33} | (33,prep)
+(1 row)
+
+do $$ begin update u set a[1] = 1, c.y = 'do' where id = 2; end $$;
+DO
+select * from u order by id;
+ id |     a     |     c     
+----+-----------+-----------
+  1 | {77,5,33} | (33,prep)
+  2 | {1,9}     | (,do)
+  3 | {1,2}     | 
+(3 rows)
+
+-- in a WITH, and with FROM
+with x as (update u set a[1] = 0 returning *) select * from x order by id;
+ id |    a     |     c     
+----+----------+-----------
+  1 | {0,5,33} | (33,prep)
+  2 | {0,9}    | (,do)
+  3 | {0,2}    | 
+(3 rows)
+
+update u set a[1] = s.n, c.x = s.n from (values (1, 100), (2, 200)) s(i, n) where s.i = u.id;
+UPDATE 2
+select * from u order by id;
+ id |     a      |     c      
+----+------------+------------
+  1 | {100,5,33} | (100,prep)
+  2 | {200,9}    | (200,do)
+  3 | {0,2}      | 
+(3 rows)
+

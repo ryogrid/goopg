@@ -394,15 +394,19 @@ func bindViewNames(ctx *Context, rawDef string) (text string, query *parser.Sele
 			continue
 		}
 		again, err := optimizer.Plan(parseView(text), storedPlanCatalog(ctx))
-		if err == nil && sameOutput(plan.Output(), again.Output()) {
+		if err == nil && sameOutput(base, plan.Output(), again.Output()) {
 			return text, query, true
 		}
 	}
 	return "", nil, false
 }
 
-func sameOutput(a, b optimizer.Schema) bool {
-	return slices.EqualFunc(a, b, func(x, y optimizer.SchemaColumn) bool { return x.Name == y.Name && x.Type.Name == y.Type.Name })
+func sameOutput(cat catalog.Catalog, a, b optimizer.Schema) bool {
+	types := parsefunc.NewCatalog(cat)
+	return slices.EqualFunc(a, b, func(x, y optimizer.SchemaColumn) bool {
+		// The result of an inlined function can be int4 where that of the call is int.
+		return x.Name == y.Name && (x.Type.Name == y.Type.Name || types.TypeOID(x.Type) != 0 && types.TypeOID(x.Type) == types.TypeOID(y.Type))
+	})
 }
 
 // columnChange is a change of one column of a relation, for the queries of the

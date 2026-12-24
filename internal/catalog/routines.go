@@ -1386,7 +1386,7 @@ func CompositeColumns(cat Catalog, typ Type) ([]Column, bool) {
 
 // CompositeFieldType converts a CompositeField.ColType string (parser tokens
 // joined by spaces: "integer", "numeric ( 10 , 2 )", "text [ ]") into a
-// catalog type: the base name, single-spaced, plus the array flag.
+// catalog type: the base name, single-spaced, plus the modifiers and the array flag.
 func CompositeFieldType(colType string) Type {
 	s := strings.ToLower(strings.TrimSpace(colType))
 	isArray := false
@@ -1394,7 +1394,14 @@ func CompositeFieldType(colType string) Type {
 		isArray = true
 		s = s[:i]
 	}
+	var args []int64
 	if i := strings.IndexByte(s, '('); i >= 0 {
+		mods, _, _ := strings.Cut(s[i+1:], ")")
+		for _, m := range strings.Split(mods, ",") {
+			if n, err := strconv.ParseInt(strings.TrimSpace(m), 10, 64); err == nil {
+				args = append(args, n)
+			}
+		}
 		s = s[:i]
 	}
 	// A schema-qualified field type ("public . tst_comp_basic_t", as the
@@ -1406,7 +1413,42 @@ func CompositeFieldType(colType string) Type {
 	if i := strings.LastIndexByte(s, '.'); i >= 0 {
 		s = s[i+1:]
 	}
-	return Type{Name: strings.Join(strings.Fields(s), " "), IsArray: isArray}
+	return Type{Name: strings.Join(strings.Fields(s), " "), Args: args, IsArray: isArray}
+}
+
+// routineRow is the columns of the composite type that r returns, nil if it returns
+// none. out are its output parameters.
+func routineRow(cat Catalog, r *Routine, out []Column) []Column {
+	t := r.ReturnType
+	if len(out) > 1 {
+		return nil
+	} else if len(out) == 1 {
+		t = out[0].Type
+	}
+	return RowTypeColumns(cat, t)
+}
+
+// RowTypeColumns is CompositeColumns for a type that may be a built-in one, of which
+// a table can have the name.
+func RowTypeColumns(cat Catalog, t Type) []Column {
+	// TypeNameToOID gives text for a name it does not know.
+	if name := strings.ToLower(t.Name); name == "" || name == "text" || TypeNameToOID(name) != OIDText {
+		return nil
+	}
+	comp, _ := CompositeColumns(cat, t)
+	return comp
+}
+
+// RoutineReturnsRow reports that a value of r is a row, whose fields are the columns
+// of RoutineResultColumns, also if there is only one.
+func RoutineReturnsRow(cat Catalog, r *Routine) bool {
+	var out []Column
+	for i, mode := range r.ArgModes {
+		if (mode == "o" || mode == "b") && i < len(r.ArgTypes) {
+			out = append(out, Column{Type: r.ArgTypes[i]})
+		}
+	}
+	return len(out) > 1 || len(routineRow(cat, r, out)) > 0
 }
 
 // RoutineResultColumns lists the columns a FROM-clause call of r produces —
@@ -1417,6 +1459,9 @@ func CompositeFieldType(colType string) Type {
 // type named alias. colAliases rename positionally. The planner's
 // FROM-function binding and the parse analyzer's scope both use it, so the
 // two agree on the names a query may reference (M0146-0165).
+//
+// An output parameter that is alone and has a composite type is the result itself,
+// so its columns are the function's.
 func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []string) []Column {
 	// If the routine has OUT parameters, expand them as separate columns
 	// (matches PostgreSQL's treatment of SETOF record functions with named
@@ -1438,6 +1483,12 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 			outCols = append(outCols, Column{Name: name, Type: typ, Ordinal: len(outCols)})
 		}
 	}
+	if comp := routineRow(cat, r, outCols); comp != nil {
+		outCols = slices.Clone(comp)
+		for i := range outCols {
+			outCols[i].Ordinal = i
+		}
+	}
 	if len(outCols) > 0 {
 		for i := range outCols {
 			if i < len(colAliases) {
@@ -1449,19 +1500,6 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 	retTypeName := r.ReturnType.Name
 	if retTypeName == "" {
 		retTypeName = "text"
-	}
-	// If the return type is a composite type, expand its columns. The executor
-	// cannot tell the row of a CREATE TYPE with one field from the field.
-	comp, ok := CompositeColumns(cat, r.ReturnType)
-	if ok && (len(comp) > 1 || len(comp) == 1 && len(cat.LookupCompositeTypeFields(strings.ToLower(retTypeName))) == 0) {
-		compositeCols := slices.Clone(comp)
-		for i := range compositeCols {
-			compositeCols[i].Ordinal = i
-			if i < len(colAliases) {
-				compositeCols[i].Name = colAliases[i]
-			}
-		}
-		return compositeCols
 	}
 	colName := alias
 	if len(colAliases) > 0 {

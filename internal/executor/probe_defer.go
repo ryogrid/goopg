@@ -47,8 +47,7 @@ func (o *seqScanOp) armProbeDefer(keyCols []int) bool {
 // that holds the scan's returned row needs the borrow (the row it holds must
 // be the one finishDeferred completes); the streaming nested loop (C38)
 // instead re-copies the finished cells from scanRow itself, so it arms a
-// cloning scan too: the page stays pinned until the scan advances, and
-// finishDeferred re-takes the content lock.
+// cloning scan too: the page stays pinned until the scan advances.
 func (o *seqScanOp) armDefer(keyCols []int, requireBorrow bool) bool {
 	if probeDeferDisabled || seqScanDeformPoison || (requireBorrow && !o.borrowRows) || o.qualSet || o.prefilterSet ||
 		o.gistSSIIdxOID != 0 || o.ginSSIIdxOID != 0 ||
@@ -96,8 +95,7 @@ func (o *seqScanOp) armDefer(keyCols []int, requireBorrow bool) bool {
 	return true
 }
 
-// finishDeferred completes the row the scan last returned, under the page's
-// content lock as the first pass ran: it resumes where the first pass stopped
+// finishDeferred completes the row the scan last returned: it resumes where the first pass stopped
 // (column probeDeferFrom at byte deferOff) or, when the first pass skipped
 // read columns before its stop, decodes the row again from column 0. It then
 // resolves out-of-line values exactly as the eager path does. The page stays
@@ -113,18 +111,12 @@ func (o *seqScanOp) finishDeferred() error {
 	if o.probeDeferInfo != nil || from == 0 {
 		from, off = 0, 0
 	}
-	if o.pinned != nil {
-		o.pinned.RLock()
-	}
 	_, err := o.decodeScanRowRangeInfo(o.colInfo, o.deferData, o.deferBitmap, o.deferNatts, from, o.deferBound, off)
 	if err == nil && needsDetoastPrefix(o.scanRow, o.deferBound) {
 		var detoasted Row
 		if detoasted, err = DetoastRowBound(o.ctx, o.rel, o.cols, o.scanRow, o.deferBound); err == nil {
 			copy(o.scanRow[:o.deferBound], detoasted[:o.deferBound])
 		}
-	}
-	if o.pinned != nil {
-		o.pinned.RUnlock()
 	}
 	return err
 }

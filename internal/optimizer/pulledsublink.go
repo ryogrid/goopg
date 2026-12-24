@@ -335,7 +335,7 @@ func keptExistsToAny(ex *ExistsExpr) *InExpr {
 	projected := &Project{
 		pos: ex.Pos(), Child: holder, Targets: targets, schema: schema,
 	}
-	var operand Expr = &RowExpr{pos: ex.Pos(), Elems: elems, Types: types}
+	var operand Expr = &RowExpr{pos: ex.Pos(), Elems: elems, Types: types, Constructor: true}
 	if len(elems) == 1 {
 		operand = elems[0]
 	}

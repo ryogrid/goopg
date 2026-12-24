@@ -1,6 +1,7 @@
 package postmaster
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/goopg/goopg/internal/utils/mmgr"
 	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/libpq"
 	"github.com/goopg/goopg/internal/utils/errcodes"
@@ -575,7 +577,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				}
 				params, err := bindExecuteParams(ectx, ex, prepDef)
 				if err != nil {
-					return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+					return s.writeExecuteParamError(w, err)
 				}
 				es.Inner = prepDef.stmt
 				ectx.Params = params
@@ -607,9 +609,24 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						fmt.Sprintf("prepared statement %q already exists", ps.Name))
 				}
 				if lit := ctxPlannerSettings(ectx); lit.TimeZone != "" || lit.DateStyle != "" {
-					prepStmts.SetLiteralSettings(ps.Name, &executor.PreparedLiteralSettings{TimeZone: lit.TimeZone, DateStyle: lit.DateStyle, TimezoneAbbreviations: lit.TimezoneAbbreviations})
+					prepStmts.SetLiteralSettings(ps.Name, &executor.PreparedLiteralSettings{TimeZone: lit.TimeZone, DateStyle: lit.DateStyle, TimezoneAbbreviations: lit.TimezoneAbbreviations,
+						IntervalStyle: lit.IntervalStyle, Now: ectx.Now})
 				}
-				// Infer result column types and undeclared parameter types by planning/walking.
+				declaredTypes, perr := prepareParamTypes(ps, inferParamCount(stmtSQL(sql, stmts, i)), sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), ectx.CurrentDatabaseOid, declared, sessionPlannerSettings(sess))
+				if perr != nil {
+					prepStmts.Delete(ps.Name)
+					code, msg := planErrorFields(perr)
+					return s.writeQueryError(w, code, msg, planErrorHintFields(perr)...)
+				}
+				if declaredTypes != nil {
+					declared = make([]string, len(declaredTypes))
+					for k, t := range declaredTypes {
+						if declared[k] = t.Name; t.IsArray {
+							declared[k] += "[]"
+						}
+					}
+					prepStmts.SetDeclaredTypes(ps.Name, declaredTypes, declared)
+				}
 				if ectx.Catalog != nil {
 					if plan, planErr := planPrepared(ps.Query, declaredParamTypes(declared)); interruptedPlanning(planErr) {
 						prepStmts.Delete(ps.Name)
@@ -620,20 +637,14 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							resultTypes := make([]string, len(schema))
 							resultNames := make([]string, len(schema))
 							for k, col := range schema {
-								resultTypes[k] = normResultType(col.Type.Name)
+								resultTypes[k] = formatTypeName(col.Type)
 								resultNames[k] = col.Name
 							}
 							prepStmts.SetResultSchema(ps.Name, resultNames, resultTypes)
 						}
-					}
-					// Infer parameter types from comparison contexts.
-					inferred := inferParamTypesFromStmt(ps.Query, sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), declared)
-					if inferred != nil {
-						prepStmts.SetParamTypes(ps.Name, inferred)
-					}
-					cat := withTempAccessHook(sessionPlanCatalog(sess, ectx.Catalog, ectx.CurrentDatabaseOid), connTx)
-					if types, ok := preparedParamTypes(ps.Query, cat, ectx.CurrentDatabaseOid, declared, inferParamCount(stmtSQL(sql, stmts, i)), sessionPlannerSettings(sess).WithContext(ctx)); ok {
-						prepStmts.SetDeducedTypes(ps.Name, types)
+					} else if code, msg := planErrorFields(planErr); strings.HasPrefix(string(code), "42") && analyzableStmt(ps.Query) != nil {
+						prepStmts.Delete(ps.Name)
+						return s.writeQueryError(w, code, msg, planErrorHintFields(planErr)...)
 					}
 				}
 			}
@@ -687,7 +698,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 							changed := len(schema) != len(prepDef.resultTypes)
 							if !changed {
 								for k, col := range schema {
-									if col.Name != prepDef.resultNames[k] || normResultType(col.Type.Name) != prepDef.resultTypes[k] {
+									if col.Name != prepDef.resultNames[k] || formatTypeName(col.Type) != prepDef.resultTypes[k] {
 										changed = true
 										break
 									}
@@ -700,7 +711,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					}
 					params, err := bindExecuteParams(ectx, es, prepDef)
 					if err != nil {
-						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
+						return s.writeExecuteParamError(w, err)
 					}
 					stmt = prepDef.stmt
 					ectx.Params = params
@@ -713,6 +724,10 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 			}
 		}
 		if ds, ok := stmt.(*parser.DeallocateStmt); ok {
+			tag := "DEALLOCATE"
+			if ds.Name == "" {
+				tag = "DEALLOCATE ALL"
+			}
 			if prepStmts != nil {
 				if ds.Name == "" {
 					prepStmts.DeleteAll()
@@ -720,7 +735,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 					prepStmts.Delete(ds.Name)
 				}
 			}
-			if err := w.WriteCommandComplete("DEALLOCATE"); err != nil {
+			if err := w.WriteCommandComplete(tag); err != nil {
 				return err
 			}
 			continue
@@ -739,27 +754,9 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				if !ok2 {
 					return s.writeQueryError(w, "42601", "EXECUTE in CREATE TABLE AS must reference a SELECT prepared statement")
 				}
-				params, err := evalExecuteParams(es.Params)
+				params, err := bindExecuteParams(ectx, es, prepDef)
 				if err != nil {
-					if _, ok := err.(*executor.ExecError); ok {
-						return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
-					}
-					return s.writeQueryError(w, errcodes.SyntaxError, err.Error())
-				}
-				// Sibling of the *parser.ExecuteStmt branch above: coerce each
-				// argument to the declared parameter type. M0134-0005.
-				for idx := range params {
-					if idx >= len(prepDef.paramTypes) {
-						break
-					}
-					coerced, cerr := executor.CoerceParamToDeclaredType(params[idx], prepDef.paramTypes[idx], ectx)
-					if cerr != nil {
-						if _, ok := cerr.(*executor.ExecError); ok {
-							return s.writeQueryError(w, execErrCode(cerr), execErrMsg(cerr), execErrDetailFields(cerr)...)
-						}
-						return s.writeQueryError(w, errcodes.SyntaxError, cerr.Error())
-					}
-					params[idx] = coerced
+					return s.writeExecuteParamError(w, err)
 				}
 				ectx.Params = params
 				ectx.PlanCatalog = withParamTypes(ectx.PlanCatalog, prepDef.declared)
@@ -919,12 +916,13 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		var precached optimizer.Node
 		var cacheKey string
 		if s.pc != nil && len(stmts) == 1 && !disablePlanCache && !isNotifyStmt(stmt) && !isTwoPhaseStmt(stmt) && !sessionTempInheritanceActive(s.cfg.Catalog) && !partitionDetachPending(s.cfg.Catalog) && !inheritanceChangePending(s.cfg.Catalog) {
+			settings := sessionPlannerSettings(sess)
 			cacheKey = planCacheKey(sql, ectx.CurrentDatabaseOid, sessionPlannerFingerprint(sess)+s.tempFingerprint(sess))
 			if cached, rels, ok := s.pc.Get(cacheKey); ok {
 				precached, ectx.PlanRels = cached, rels
 			} else {
 				// Cache miss: plan now so we can store it.
-				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), sessionPlannerSettings(sess).WithContext(ectx.Ctx))
+				freshNode, perr := optimizer.PlanWithSettings(stmt, optimizer.WithFdwSession(withTempAccessHook(sessionPlanCatalog(sess, s.cfg.Catalog, ectx.CurrentDatabaseOid), connTx), ectx), settings.WithContext(ectx.Ctx))
 				if perr != nil {
 					stmtCancel()
 					return s.writePlanError(w, perr)
@@ -1530,10 +1528,30 @@ func sessionPlannerSettings(sess *misc.SessionRegistry) optimizer.PlannerSetting
 	if sess == nil {
 		return optimizer.DefaultPlannerSettings()
 	}
-	return plannerSettingsFrom(func(name string) (string, bool) {
-		_, eff, ok := sess.Get(name)
-		return eff, ok
-	})
+	return plannerInputsOf(sess).settings
+}
+
+// plannerInputs are the session's planner settings and their part of the
+// plan-cache key.
+type plannerInputs struct {
+	settings    optimizer.PlannerSettings
+	fingerprint string
+}
+
+// plannerInputsOf reads some fifty settings, so it keeps the result until one
+// changes.
+func plannerInputsOf(sess *misc.SessionRegistry) *plannerInputs {
+	return sess.Planner.Get(func() any {
+		ps := plannerSettingsFrom(func(name string) (string, bool) {
+			_, eff, ok := sess.Get(name)
+			return eff, ok
+		})
+		return &plannerInputs{ps, plannerCacheFingerprint(ps,
+			sessionScanToggleOff(sess, "enable_seqscan"),
+			sessionScanToggleOff(sess, "enable_indexscan"),
+			sessionScanToggleOff(sess, "enable_bitmapscan"),
+			sessionScanToggleOff(sess, "enable_indexonlyscan"))}
+	}).(*plannerInputs)
 }
 
 // ctxPlannerSettings is sessionPlannerSettings for the paths that hold an
@@ -1552,6 +1570,7 @@ func ctxPlannerSettings(ctx *executor.Context) optimizer.PlannerSettings {
 	ps := plannerSettingsFrom(ctx.GetSetting).WithContext(ctx.Ctx)
 	if lit := ctx.PreparedLiterals; lit != nil {
 		ps.TimeZone, ps.DateStyle, ps.TimezoneAbbreviations = lit.TimeZone, lit.DateStyle, lit.TimezoneAbbreviations
+		ps.IntervalStyle, ps.LiteralClock = lit.IntervalStyle, lit.Now
 	}
 	return ps
 }
@@ -1581,6 +1600,9 @@ func plannerSettingsFrom(get func(string) (string, bool)) optimizer.PlannerSetti
 	}
 	if v, ok := get("timezone_abbreviations"); ok {
 		ps.TimezoneAbbreviations = v
+	}
+	if v, ok := get("intervalstyle"); ok {
+		ps.IntervalStyle = v
 	}
 
 	// take2 P2-05: the planner-method toggles. These were registered GUCs with
@@ -1734,13 +1756,13 @@ const blockSizeBytesForPlanner = 8192
 // PostgreSQL's plancache replans for the same reason when
 // SearchPathMatchesCurrentEnvironment fails. M0146-0155.
 func sessionPlannerFingerprint(sess *misc.SessionRegistry) string {
-	ps := sessionPlannerSettings(sess)
-	return plannerCacheFingerprint(ps,
-		sessionScanToggleOff(sess, "enable_seqscan"),
-		sessionScanToggleOff(sess, "enable_indexscan"),
-		sessionScanToggleOff(sess, "enable_bitmapscan"),
-		sessionScanToggleOff(sess, "enable_indexonlyscan")) +
-		"\x1f" + strings.Join(usableSchemas(sess), ",")
+	fp := ""
+	if sess == nil {
+		fp = plannerCacheFingerprint(optimizer.DefaultPlannerSettings(), false, false, false, false)
+	} else {
+		fp = plannerInputsOf(sess).fingerprint
+	}
+	return fp + "\x1f" + strings.Join(usableSchemas(sess), ",")
 }
 
 // plannerCacheFingerprint formats every planner input the cache key must
@@ -1817,6 +1839,7 @@ func plannerCacheFingerprint(ps optimizer.PlannerSettings, disableSeqScan, disab
 		ps.TimeZone,
 		ps.DateStyle,
 		ps.TimezoneAbbreviations,
+		cmp.Or(ps.IntervalStyle, "postgres"),
 		bit(disableSeqScan),
 		bit(disableIndexScan),
 		bit(disableBitmapScan),
@@ -1921,6 +1944,7 @@ func sessionPlanCatalog(sess *misc.SessionRegistry, base catalog.Catalog, dbOid 
 		return searchPathSchemas(sess)
 	})
 	wrapped.OperatorSchemas = func() []string { return operatorSearchPath(sess) }
+	wrapped.Settings = func(name string) (string, bool) { _, eff, ok := sess.Get(name); return eff, ok }
 	wrapped.Usage = schemaUsage(sess)
 	wrapped.DBOid = dbOid
 	// Carry the session's temp-relation ownership token so the planner drops
@@ -2010,10 +2034,15 @@ func ctxPlanCatalog(ctx *executor.Context, base catalog.Catalog) catalog.Catalog
 		}
 		return parseSearchPathSchemas(sp)
 	})
+	wrapped.OperatorSchemas = func() []string {
+		sp, ok := getSetting("search_path")
+		return operatorSchemas(sp, ok)
+	}
 	// Seed the connection's real database oid so LookupTable/LookupIndex key
 	// off its own namespace (M0122-0007 slice 4c). Zero (no live connection)
 	// falls back to DefaultDBOid via effectiveDBOid.
 	wrapped.DBOid = ctx.CurrentDatabaseOid
+	wrapped.Settings = getSetting
 	wrapped.ParamTypes = paramTypesOf(ctx.PlanCatalog) // EXECUTE's declared types
 	wrapped.ParamValueOf = paramValuesOf(ctx.PlanCatalog)
 	wrapped.FdwSession = ctx
@@ -2683,167 +2712,22 @@ func normalizeSQLPreservingLiterals(s string) string {
 
 // stmtSQL extracts the raw SQL text for stmts[idx] from the full batch sql.
 // Used to record the original PREPARE text in pg_prepared_statements.
-// inferParamTypesFromStmt walks the parsed statement to infer $N parameter
-// types from comparison contexts (column op $N, SET col = $N).
-// declared contains already-declared param types (nil if none).
-// Returns a slice of type names, or nil if nothing could be inferred.
-func inferParamTypesFromStmt(stmt parser.Stmt, cat catalog.Catalog, declared []string) []string {
-	if cat == nil {
-		return nil
-	}
-	// Collect target table name and WHERE/SET source.
-	var tblName parser.ObjectName
-	var whereExpr parser.Expr
-	var setAssigns []parser.UpdateAssign
-
-	switch s := stmt.(type) {
-	case *parser.SelectStmt:
-		if len(s.From) > 0 {
-			tblName = parser.ObjectName{Schema: s.From[0].Schema, Name: s.From[0].Name}
-		}
-		whereExpr = s.Where
-	case *parser.UpdateStmt:
-		tblName = parser.ObjectName{Schema: s.Target.Schema, Name: s.Target.Name}
-		whereExpr = s.Where
-		setAssigns = s.Set
-	default:
-		return nil
-	}
-
-	// Build column type map from the primary table.
-	colType := map[string]string{}
-	if tbl, ok := cat.LookupTable(tblName); ok {
-		for _, col := range tbl.Columns {
-			colType[col.Name] = col.Type.Name
-		}
-	}
-	if len(colType) == 0 {
-		return nil
-	}
-
-	// Find max param number.
-	maxParam := len(declared)
-	var walkCount func(e parser.Expr)
-	walkCount = func(e parser.Expr) {
-		if e == nil {
-			return
-		}
-		if pr, ok := e.(*parser.ParamRef); ok && pr.Number > maxParam {
-			maxParam = pr.Number
-		}
-		if bo, ok := e.(*parser.BinaryOp); ok {
-			walkCount(bo.Left)
-			walkCount(bo.Right)
-		}
-		if call, ok := e.(*parser.FuncCall); ok && call.Operator != nil {
-			for _, a := range call.Args {
-				walkCount(a)
-			}
-		}
-	}
-	walkCount(whereExpr)
-	for _, a := range setAssigns {
-		if pr, ok := a.Expr.(*parser.ParamRef); ok && pr.Number > maxParam {
-			maxParam = pr.Number
-		}
-	}
-	if maxParam == 0 {
-		return nil
-	}
-
-	// Initialize types from declared, defaulting to "".
-	types := make([]string, maxParam)
-	for i, dt := range declared {
-		if i < maxParam {
-			types[i] = strings.ToLower(dt)
-		}
-	}
-
-	// Infer from WHERE binary comparisons: column op $N.
-	var walkInfer func(e parser.Expr)
-	walkInfer = func(e parser.Expr) {
-		if e == nil {
-			return
-		}
-		if call, ok := e.(*parser.FuncCall); ok && call.Operator != nil {
-			inferOperatorParams(cat, call, colType, types)
-			for _, a := range call.Args {
-				walkInfer(a)
-			}
-			return
-		}
-		bo, ok := e.(*parser.BinaryOp)
-		if !ok {
-			return
-		}
-		// Try column op $N or $N op column.
-		var colName string
-		var paramNum int
-		if cr, ok2 := bo.Left.(*parser.ColumnRef); ok2 {
-			if pr, ok3 := bo.Right.(*parser.ParamRef); ok3 {
-				colName = cr.Column
-				paramNum = pr.Number
-			}
-		} else if cr, ok2 := bo.Right.(*parser.ColumnRef); ok2 {
-			if pr, ok3 := bo.Left.(*parser.ParamRef); ok3 {
-				colName = cr.Column
-				paramNum = pr.Number
-			}
-		}
-		if colName != "" && paramNum >= 1 && paramNum <= maxParam {
-			if ct, ok := colType[colName]; ok && (types[paramNum-1] == "" || types[paramNum-1] == "unknown") {
-				types[paramNum-1] = normResultType(ct)
-			}
-		}
-		walkInfer(bo.Left)
-		walkInfer(bo.Right)
-	}
-	walkInfer(whereExpr)
-
-	// Infer from UPDATE SET col = $N.
-	for _, a := range setAssigns {
-		if pr, ok := a.Expr.(*parser.ParamRef); ok {
-			paramNum := pr.Number
-			if paramNum >= 1 && paramNum <= maxParam {
-				if ct, ok2 := colType[a.Column]; ok2 && (types[paramNum-1] == "" || types[paramNum-1] == "unknown") {
-					types[paramNum-1] = normResultType(ct)
-				}
-			}
-		}
-	}
-
-	// Only return inferred types if we found something useful.
-	hasNew := false
-	for _, t := range types {
-		if t != "" && t != "unknown" {
-			hasNew = true
-			break
-		}
-	}
-	if !hasNew {
-		return nil
-	}
-	return types
-}
-
-// normResultType normalizes planner-internal type names to PostgreSQL canonical
-// names as shown in pg_prepared_statements.result_types.
-func normResultType(t string) string {
-	switch strings.ToLower(t) {
-	case "int4", "int8", "integer":
-		return "integer"
-	case "int2":
-		return "smallint"
-	case "bool":
-		return "boolean"
-	case "float4":
-		return "real"
-	case "float8":
-		return "double precision"
-	case "", "unknown":
+// formatTypeName is format_type_be for a type that planning gave.
+func formatTypeName(t catalog.Type) string {
+	if t.Name == "" || t.Name == optimizer.UnknownTypeName {
 		return "text"
 	}
-	return strings.ToLower(t)
+	if t.Name == "float" {
+		t.Name = "float8"
+	}
+	c := parsefunc.NewCatalog(nil)
+	if oid := c.TypeOID(t); oid != 0 {
+		return c.FormatTypeBE(oid)
+	}
+	if t.IsArray {
+		return t.Name + "[]"
+	}
+	return t.Name
 }
 
 // isValidSQLTypeName reports whether t is a known built-in SQL type name.
@@ -2926,42 +2810,6 @@ func isValidSQLTypeName(t string) bool {
 	return false
 }
 
-// execParamTypeIncompatible returns true when datum d cannot be implicitly
-// coerced to targetType (lowercase). Boolean↔numeric is the main case PG rejects.
-func execParamTypeIncompatible(d executor.Datum, targetType string) bool {
-	isBool := d.Kind == executor.KindBool
-	isNumericTarget := func() bool {
-		switch targetType {
-		case "int", "int2", "int4", "int8", "integer", "smallint", "bigint",
-			"float", "float4", "float8", "real", "double", "double precision",
-			"numeric", "decimal":
-			return true
-		}
-		return false
-	}
-	if isBool && isNumericTarget() {
-		return true
-	}
-	return false
-}
-
-// execParamKindName returns the PostgreSQL type name for a datum's kind,
-// used in "parameter $N of type X cannot be coerced" error messages.
-func execParamKindName(d executor.Datum) string {
-	switch d.Kind {
-	case executor.KindBool:
-		return "boolean"
-	case executor.KindInt:
-		return "integer"
-	case executor.KindNumeric:
-		return "double precision"
-	case executor.KindString:
-		return "text"
-	default:
-		return "unknown"
-	}
-}
-
 func stmtSQL(sql string, stmts []parser.Stmt, idx int) string {
 	start := stmts[idx].Pos()
 	end := len(sql)
@@ -3002,117 +2850,33 @@ func bindExecuteParams(ectx *executor.Context, es *parser.ExecuteStmt, def prepa
 			Message: fmt.Sprintf("wrong number of parameters for prepared statement %q", es.Name),
 			Detail:  fmt.Sprintf("Expected %d parameters but got %d.", len(def.paramTypes), len(es.Params))}
 	}
-	params, err := evalExecuteParams(es.Params)
-	for i := 0; err == nil && i < min(len(params), len(def.paramTypes)); i++ {
-		if target := strings.ToLower(def.paramTypes[i]); execParamTypeIncompatible(params[i], target) {
-			return nil, &executor.ExecError{Code: "42804",
-				Message: fmt.Sprintf("parameter $%d of type %s cannot be coerced to the expected type %s", i+1,
-					execParamKindName(params[i]), strings.Trim(normPrepParamType(def.paramTypes[i]), `"`)),
-				Hint: "You will need to rewrite or cast the expression."}
+	params := make([]executor.Datum, len(es.Params))
+	for i, p := range es.Params {
+		target := ""
+		if i < len(def.paramTypes) {
+			target = def.paramTypes[i]
 		}
-		// Without this a literal reaches the plan as a string (e.g. a regclass[]
-		// argument), and OID comparisons silently are false. M0134-0005.
-		params[i], err = executor.CoerceParamToDeclaredType(params[i], def.paramTypes[i], ectx)
-	}
-	if _, ok := err.(*executor.ExecError); err != nil && !ok {
-		err = &executor.ExecError{Code: string(errcodes.SyntaxError), Message: err.Error()}
-	}
-	return params, err
-}
-
-func evalExecuteParams(params []parser.Expr) ([]executor.Datum, error) {
-	if len(params) == 0 {
-		return nil, nil
-	}
-	out := make([]executor.Datum, len(params))
-	for i, p := range params {
-		d, err := evalConstExpr(p)
+		d, from, ok, err := executor.EvalExecuteParam(ectx, p, target)
 		if err != nil {
 			return nil, err
 		}
-		out[i] = d
+		if !ok {
+			return nil, &executor.ExecError{Code: "42804", Pos: optimizer.ExprLocation(p),
+				Message: fmt.Sprintf("parameter $%d of type %s cannot be coerced to the expected type %s", i+1,
+					from.Name, strings.Trim(normPrepParamType(target), `"`)),
+				Hint: "You will need to rewrite or cast the expression."}
+		}
+		params[i] = d
 	}
-	return out, nil
+	return params, nil
 }
 
-// evalConstExpr evaluates a constant expression (no column refs) to a Datum.
-// Used for EXECUTE parameter binding. Handles literals and casts.
-func evalConstExpr(e parser.Expr) (executor.Datum, error) {
-	switch v := e.(type) {
-	case *parser.IntegerConst:
-		return executor.NewIntDatum(v.Value), nil
-	case *parser.StringConst:
-		return executor.NewStringDatum(v.Value), nil
-	case *parser.NumericConst:
-		return executor.NewStringDatum(v.Value), nil
-	case *parser.BooleanConst:
-		return executor.NewBoolDatum(v.Value), nil
-	case *parser.NullConst:
-		return executor.NullDatum, nil
-	case *parser.TypedStringLit:
-		return executor.NewStringDatum(v.Value), nil
-	case *parser.UnaryOp:
-		// Handle unary minus on numeric literals: -5, -10.5
-		inner, err := evalConstExpr(v.Operand)
-		if err != nil {
-			return executor.NullDatum, err
-		}
-		if v.Op == parser.OpSub {
-			if inner.Kind == executor.KindInt {
-				return executor.NewIntDatum(-inner.Int), nil
-			}
-			// For string/numeric, prepend "-" and re-parse as string datum.
-			return executor.NewStringDatum("-" + inner.StringValue()), nil
-		}
-		return inner, nil
-	case *parser.CastExpr:
-		// ::type cast: evaluate operand then coerce kind for the target type.
-		inner, err := evalConstExpr(v.Operand)
-		if err != nil {
-			return executor.NullDatum, err
-		}
-		return coerceExecParam(inner, v.Type.Name), nil
-	default:
-		return executor.NullDatum, fmt.Errorf("EXECUTE parameter type %T not supported", e)
+func (s *Server) writeExecuteParamError(w *libpq.FrameWriter, err error) error {
+	var ee *executor.ExecError
+	if errors.As(err, &ee) {
+		return s.writeQueryError(w, execErrCode(err), execErrMsg(err), execErrDetailFields(err)...)
 	}
-}
-
-// coerceExecParam coerces a Datum to match the target type for EXECUTE parameters.
-// Integer and numeric types are kept as-is since the executor evaluates
-// predicates at runtime with the correct type comparison.
-func coerceExecParam(d executor.Datum, targetType string) executor.Datum {
-	switch strings.ToLower(targetType) {
-	case "int2", "smallint", "int4", "integer", "int", "int8", "bigint":
-		if d.Kind == executor.KindString {
-			if n, err := strconv.ParseInt(d.StringValue(), 10, 64); err == nil {
-				return executor.NewIntDatum(n)
-			}
-		}
-		if d.Kind == executor.KindNumeric {
-			return executor.NewIntDatum(d.NumericMantissaValue())
-		}
-		return d
-	case "float4", "real", "float8", "double precision", "float", "double":
-		if d.Kind == executor.KindString {
-			s := d.StringValue()
-			if f, err := strconv.ParseFloat(s, 64); err == nil {
-				// Store as KindNumeric so casts like $3::bigint in the prepared
-				// body hit the numeric→int path (roundNumericToInt) rather than
-				// the string→int path which rejects "10.5". M0097-0021.
-				formatted := strconv.FormatFloat(f, 'f', -1, 64)
-				if i := strings.IndexByte(formatted, '.'); i >= 0 {
-					frac := formatted[i+1:]
-					mant, _ := strconv.ParseInt(strings.ReplaceAll(formatted, ".", ""), 10, 64)
-					return executor.NewNumericInt64Datum(mant, int16(len(frac)))
-				}
-				mant, _ := strconv.ParseInt(formatted, 10, 64)
-				return executor.NewNumericInt64Datum(mant, 0)
-			}
-		}
-		return d
-	default:
-		return d
-	}
+	return s.writePlanError(w, err)
 }
 
 // executeOneSimpleStmt plans and runs one statement, emitting the
@@ -3566,7 +3330,10 @@ func (s *Server) executeOneSimpleStmt(w *libpq.FrameWriter, ctx *executor.Contex
 		return err
 	}
 	planNow := func() (optimizer.Node, error) {
-		node, err := optimizer.PlanWithSettings(stmt, ctxPlanCatalog(ctx, s.cfg.Catalog), ctxPlannerSettings(ctx))
+		plan := func(cat catalog.Catalog) (optimizer.Node, error) {
+			return optimizer.PlanWithSettings(stmt, cat, ctxPlannerSettings(ctx))
+		}
+		node, err := plan(ctxPlanCatalog(ctx, s.cfg.Catalog))
 		if err != nil {
 			return nil, err
 		}
@@ -4062,7 +3829,7 @@ func (s *Server) openCursor(ectx *executor.Context, cur *cursorEntry, query pars
 	if planErr != nil {
 		var pe *optimizer.PlanError
 		if errors.As(planErr, &pe) {
-			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint}
+			return &executor.ExecError{Pos: pe.Pos, Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context}
 		}
 		code, msg := planErrorFields(planErr)
 		return &executor.ExecError{Code: string(code), Message: msg}

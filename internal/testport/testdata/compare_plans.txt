@@ -1,0 +1,50 @@
+Index Scan using a_f4 on a rows=799
+Index Scan using a_z on a rows=365
+Index Scan using a_z on a rows=365
+Index Scan using a_d on a rows=365
+Index Scan using a_t on a rows=365
+Index Scan using a_f8 on a rows=1
+Index Scan using a_f4 on a
+  Index Cond: (f4 = '7.5'::double precision)
+Index Scan using a_z on a
+  Index Cond: ((z >= '2021-01-01 00:00:00'::timestamp without time zone) AND (z < '2021-01-03'::date))
+Index Scan using a_d on a
+  Index Cond: (d = '2021-01-01 00:00:00+00'::timestamp with time zone)
+Index Scan using a_d on a
+  Index Cond: (d < '2020-01-05 12:00:00'::timestamp without time zone)
+Nested Loop
+  ->  Index Scan using b_f8 on b
+        Index Cond: (f8 < '1'::double precision)
+  ->  Index Scan using a_f4 on a
+        Index Cond: (f4 = b.f8)
+Nested Loop
+  ->  Index Scan using b_t on b
+        Index Cond: (t < '2020-01-05 00:00:00'::timestamp without time zone)
+  ->  Index Scan using a_z on a
+        Index Cond: (z = b.t)
+Merge Join
+  Merge Cond: (a.z = b.d)
+  ->  Index Scan using a_z on a
+  ->  Index Scan using b_d on b
+Merge Join
+  Merge Cond: (a.z = b.d)
+  ->  Index Scan using a_z on a
+  ->  Index Scan using b_d on b
+Seq Scan on p1a p1
+  Filter: (k = '7.5'::double precision)
+Seq Scan on p1b p1
+  Filter: (k > '101.5'::double precision)
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on p3a p3_1
+        Filter: (k < '2021-01-01'::date)
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on p4a p4_1
+        Filter: (k < '2021-01-01 00:00:00+00'::timestamp with time zone)
+Append
+  Subplans Removed: 1
+  ->  Seq Scan on p1a p1_1
+        Filter: (k = $1)
+7.5|60
+7.5|60

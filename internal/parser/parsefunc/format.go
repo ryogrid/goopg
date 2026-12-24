@@ -131,6 +131,18 @@ func (c *Catalog) typeSchemaVisible(schema string) bool {
 // FormatTypeBE is format_type_be: the schema is shown for types outside
 // search_path.
 func (c *Catalog) FormatTypeBE(oid uint32) string {
+	s := c.FormatTypeWithTypemod(oid)
+	switch s { // unlike with a type modifier of -1
+	case "bpchar", "bpchar[]":
+		return strings.Replace(s, "bpchar", "character", 1)
+	case `"bit"`, `"bit"[]`:
+		return strings.Replace(s, `"bit"`, "bit", 1)
+	}
+	return s
+}
+
+// FormatTypeWithTypemod is format_type_with_typemod for a type modifier of -1.
+func (c *Catalog) FormatTypeWithTypemod(oid uint32) string {
 	s := c.FormatType(oid, -1)
 	if t := c.Type(oid); t != nil && t.Elem != 0 {
 		if e := c.Type(t.Elem); e != nil && t.Subscript == 'a' {
@@ -169,10 +181,20 @@ func (c *Catalog) GoopgTypeName(oid uint32) string {
 	if t == nil {
 		Fail("type of an operand")
 	}
-	if t.Subscript == 'a' {
+	if t.Subscript == 'a' && oid != Int2VectorOID && oid != OIDVectorOID {
 		if e := c.Type(t.Elem); e != nil {
 			return e.Name + "[]"
 		}
 	}
 	return t.Name
+}
+
+// IntervalFieldsTypmod is the type modifier of `interval 'x' day to second` and the like.
+func IntervalFieldsTypmod(fields string) (int32, bool) {
+	for mask, name := range intervalFields {
+		if name != "" && strings.EqualFold(strings.TrimSpace(name), strings.TrimSpace(fields)) {
+			return mask<<16 | 0xffff, true
+		}
+	}
+	return -1, false
 }

@@ -102,9 +102,9 @@ func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
 	// connection, so e.g. `CREATE VIEW v AS SELECT * FROM base` failed to
 	// resolve `base` once it lived under a non-default dbOid. M0122-0007
 	// slice 4d-ii-part-2b item 3 (design 0122-0018).
-	if ctx.CurrentDatabaseOid != 0 {
+	if ctx.CurrentDatabaseOid != 0 || ctx.GetSetting != nil {
 		wrapped := catalog.WithSearchPath(ctx.Catalog, nil)
-		wrapped.DBOid = ctx.CurrentDatabaseOid
+		wrapped.DBOid, wrapped.Settings = ctx.CurrentDatabaseOid, ctx.GetSetting
 		return wrapped
 	}
 	return ctx.Catalog
@@ -9911,8 +9911,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			childTbl, ok := lookupTableOnSearchPath(o.ctx, poc.Parent, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 			if !ok {
 				// RangeVarGetRelid's miss: 42P01, not a silent no-op.
-				return &ExecError{Code: "42P01", Pos: act.Pos(),
-					Message: fmt.Sprintf("relation %q does not exist", poc.Parent.Name)}
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", poc.Parent.Name)}
 			}
 			kind := "table"
 			if childTbl.ForeignServerName != "" {
@@ -9984,6 +9983,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// the deferred-to-commit one below — because PG raises these
 			// errors synchronously from ATExecAttachPartition, not at
 			// commit. M0134-0005q.
+			undoColumnsAndConstraints(o.ctx, childTbl)
+			if err := mergeChecksOnAttach(tbl, childTbl, true); err != nil {
+				return err
+			}
 			if err := mergeNotNullOnAttach(tbl, childTbl, true); err != nil {
 				// PG raises these from MergeConstraintsIntoExisting
 				// (tablecmds.c:17638-17817) with no errposition(), so no
@@ -10004,6 +10007,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if poc.Default {
 				childTbl.PartitionParentOID = tbl.OID
 				childTbl.PartitionBounds = []catalog.PartitionBound{pb}
+				markAttachedColumnsInherited(tbl, childTbl)
 				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
 				}
@@ -10274,6 +10278,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// RemoveInheritance (tablecmds.c:17950-18144), twin of
 				// mergeNotNullOnAttach. M0134-0005q.
 				unmergeNotNullOnDetach(tbl, childTbl)
+				unmergeChecksOnDetach(tbl, childTbl)
+				if err := o.dropPartitionIdentity(childTbl); err != nil {
+					return err
+				}
 				// The partition link is cleared BEFORE the re-sync, so the
 				// rewritten pg_class / pg_inherits rows describe a standalone
 				// table (relispartition false, no relpartbound, no parent
@@ -10341,6 +10349,10 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				// Un-absorb the child's NOT NULL constraints — twin of the
 				// concurrent-detach phase-2 branch above. M0134-0005q.
 				unmergeNotNullOnDetach(tbl, childTbl)
+				unmergeChecksOnDetach(tbl, childTbl)
+				if err := o.dropPartitionIdentity(childTbl); err != nil {
+					return err
+				}
 				// The partition link is cleared BEFORE the re-sync, so the
 				// rewritten pg_class / pg_inherits rows describe a standalone
 				// table (relispartition false, no relpartbound, no parent
@@ -13993,7 +14005,7 @@ func (o *ddlOp) indexPredicate(tbl *catalog.Table, where parser.Expr) (optimizer
 	}
 	pred, err := optimizer.ResolveExprOver(where, storedPlanCatalog(o.ctx), "WHERE", []*catalog.Table{tbl}, []string{""})
 	if pe, ok := err.(*optimizer.PlanError); ok {
-		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context, Pos: pe.Pos}
 	}
 	return pred, err
 }
@@ -15471,6 +15483,15 @@ func normalizeInetCidrText(s string, isCidr bool) (string, *ExecError) {
 	return formatInetAddr(family, addr, bits, isCidr), nil
 }
 
+// inetToCidr is inet_to_cidr: the bits right of the mask become zero.
+func inetToCidr(s string) (Datum, error) {
+	family, addr, bits, err := parseInetKeyText(s, false)
+	if err != nil {
+		return Datum{}, &ExecError{Code: "22P02", Message: fmt.Sprintf("invalid input syntax for type inet: %q", s)}
+	}
+	return NewStringDatum(formatInetAddr(family, maskInetAddr(addr, bits), bits, true)), nil
+}
+
 // formatInetAddr renders an (family, address, bits) triple in PG's canonical
 // inet/cidr text form — pg_inet_net_ntop (postgres/src/port/inet_net_ntop.c)
 // plus network_out's "for CIDR, add /n if not present" step (network.c:
@@ -15637,14 +15658,16 @@ func (o *ddlOp) hasInheritanceChildren(tbl *catalog.Table) bool {
 // parent column stay local (they are the child's own); a missing child column
 // is NOT an error here — the 42804 column-validation gap is a separate
 // ledgered item. M0134-0002 C9 residual (S2).
+// A partition also takes over which columns are identity columns.
 func markAttachedColumnsInherited(parent, child *catalog.Table) {
 	for _, pc := range parent.Columns {
 		if pc.Dropped {
 			continue
 		}
 		for i := range child.Columns {
-			if child.Columns[i].Name == pc.Name {
-				child.Columns[i].Inherited = true
+			if c := &child.Columns[i]; c.Name == pc.Name {
+				c.Inherited = true
+				c.IdentityColumn, c.IdentityAlways = pc.IdentityColumn, pc.IdentityAlways
 				break
 			}
 		}
@@ -15682,8 +15705,7 @@ func clearAttachedColumnsInherited(parent, child *catalog.Table) {
 // PARENT's on ALTER TABLE … ATTACH PARTITION and on plain ALTER TABLE …
 // INHERIT, mirroring PG's shared MergeConstraintsIntoExisting
 // (postgres/src/backend/commands/tablecmds.c:17638-17817), restricted to the
-// NOT NULL half (CHECK-constraint merging is a separately ledgered gap,
-// M0134-0005q §24.5). For each PARENT NamedNotNullConstraint with
+// NOT NULL half (mergeChecksOnAttach is the other). For each PARENT NamedNotNullConstraint with
 // !NoInherit, find the CHILD's constraint on the same column (ColName,
 // case-folded — goopg's proxy for PG's attnum match). The constraint keeps
 // its own name; only IsLocal/InhCount are mutated. Callers must run the
@@ -16877,6 +16899,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if (lang == "c" || lang == "internal") && o.ctx.NonSuperuserRole != "" {
 		return &ExecError{Code: "42501", Pos: s.Pos(), Message: "permission denied for language " + lang}
 	}
+	if err := checkParameterDefaults(s.Args, false); err != nil {
+		return err
+	}
 	argTypes := make([]catalog.Type, len(s.Args))
 	argNames := make([]string, len(s.Args))
 	argModes := make([]string, len(s.Args))
@@ -16938,15 +16963,6 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			return err
 		}
 	}
-	// Re-append the "[]" suffix for an array return type, mirroring the
-	// argument-type construction above (operators_ddl.go:5510). The parser
-	// stores arrays as a base name plus IsArray; the pg_proc view keys the
-	// prorettype OID off the bracketed name, so dropping the suffix here makes
-	// pg_dump emit the scalar element type instead of the array.
-	retTypeName := strings.ToLower(s.ReturnType.Name)
-	if s.ReturnType.IsArray {
-		retTypeName += "[]"
-	}
 	retType, retTypeOID := routineType(o.ctx, s.ReturnType)
 	r := &catalog.Routine{
 		DBOid:          catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid),
@@ -16958,7 +16974,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		ArgTypeOIDs:    argTypeOIDs,
 		ArgModes:       argModes,
 		ArgDefaults:    argDefaults,
-		ReturnType:      catalog.Type{Name: retTypeName, Args: retType.Args, RowTypeOID: retType.RowTypeOID},
+		ReturnType:      retType,
 		ReturnTypeOID:   retTypeOID,
 		ReturnsSet:      s.ReturnsSet,
 		ReturnsTable:    s.ReturnsTable,
@@ -16996,7 +17012,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		}
 		// ErrRoutineExists → SQLSTATE 42723 (duplicate function).
 		if errors.Is(err, catalog.ErrRoutineExists) {
-			return &ExecError{Code: "42723", Pos: s.Pos(), Message: err.Error()}
+			return &ExecError{Code: "42723", Pos: s.Pos(), Message: fmt.Sprintf("function \"%s\" already exists with same argument types", s.Name.Name)}
 		}
 		// ErrRoutineKindChange → SQLSTATE 42P13 (cannot change routine kind).
 		if errors.Is(err, catalog.ErrRoutineKindChange) {
@@ -17693,26 +17709,10 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	argDefaults := make([]string, len(s.Args))
 	argTypeSchemas := make([]string, len(s.Args))
 	argTypeOIDs := make([]uint32, len(s.Args))
-	// Validate: VARIADIC must be last; OUT can't follow default IN.
-	variadicSeen := false
-	defaultSeen := false
+	if err := checkParameterDefaults(s.Args, true); err != nil {
+		return err
+	}
 	for i, a := range s.Args {
-		if variadicSeen {
-			return &ExecError{Code: "42P13", Pos: s.Pos(),
-				Message: "VARIADIC parameter must be the last parameter"}
-		}
-		if a.Mode == parser.FuncArgVariadic {
-			variadicSeen = true
-		}
-		if a.Mode == parser.FuncArgOut || a.Mode == parser.FuncArgInout {
-			if defaultSeen {
-				return &ExecError{Code: "42P13", Pos: s.Pos(),
-					Message: "procedure OUT parameters cannot appear after one with a default value"}
-			}
-		}
-		if a.Default != nil && (a.Mode == parser.FuncArgIn || a.Mode == 0) {
-			defaultSeen = true
-		}
 		argTypes[i], argTypeOIDs[i] = routineType(o.ctx, a.Type)
 		// Pass the RAW connection dbOid (not NamespaceDBOid-normalized): the
 		// user-type registries are keyed by the exact value RegisterEnum/
@@ -17810,7 +17810,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			return refused
 		}
 		if errors.Is(err, catalog.ErrRoutineExists) {
-			return &ExecError{Code: "42723", Pos: s.Pos(), Message: err.Error()}
+			return &ExecError{Code: "42723", Pos: s.Pos(), Message: fmt.Sprintf("function \"%s\" already exists with same argument types", s.Name.Name)}
 		}
 		if errors.Is(err, catalog.ErrRoutineKindChange) {
 			// Existing is a function; we're creating a procedure.
@@ -20679,6 +20679,9 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 		// unregistered cast falls through to the PG-style "does not exist" error.
 		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
 			if c := im.CastByTypes(fromType, toType, o.ctx.CurrentDatabaseOid); c != nil {
+				if err := viewsKeepCast(o.ctx, im, c); err != nil {
+					return err
+				}
 				return dropCast(o.ctx, im, c)
 			}
 		}
@@ -20952,136 +20955,6 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	// Handle DROP MATERIALIZED VIEW via the catalog's DropView. M0097-0038.
 	if objType == "materialized view" {
 		return o.dropRelations(objType, s.Names, s.IfExists, s.Behavior, s.Pos())
-	}
-	// DROP AGGREGATE: validate the arg type and emit PG-style error messages.
-	// PG format: "aggregate name(canonicaltype) does not exist". M0097-regress.
-	if objType == "aggregate" && len(s.Names) > 0 {
-		aggName := s.Names[0]
-		// root-0031: resolve the argument type BEFORE the registry lookup below.
-		// PG's RemoveObjects runs LookupAggNameTypeNames, whose typenameTypeId
-		// call raises `type "nonesuch" does not exist` regardless of whether an
-		// aggregate of that NAME exists (aggregatecmds.c / parse_type.c). goopg's
-		// registry has no overload resolution, so it dropped on a bare name match
-		// and never reached the identical check further down — making
-		// `DROP AGGREGATE newcnt (nonesuch)` a silent success once `newcnt` had
-		// been created. That is the last `regress/errors` divergence: it only
-		// shows in a full-suite run, where the `aggregates` case's
-		// create_aggregate.sql pre-setup has already defined newcnt.
-		// Restricted to UNQUALIFIED type names so the schema-does-not-exist
-		// (3F000) branch further down keeps winning for `someschema.sometype`,
-		// which is PG's order too (the namespace is resolved before the type).
-		if len(s.ArgTypes) > 0 {
-			if argType := s.ArgTypes[0]; argType != "" && argType != "*" &&
-				!strings.Contains(argType, ".") && dropCompatCanonicalType(argType) == "" &&
-				!o.isUserTypeName(argType) {
-				if s.IfExists {
-					o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", argType))
-					return nil
-				}
-				return &ExecError{Code: "42704", Pos: s.Pos(),
-					Message: fmt.Sprintf(`type %q does not exist`, argType)}
-			}
-		}
-		// A registered user aggregate (M0097-0035 CREATE AGGREGATE, DU-002
-		// slice 405) actually drops now instead of always reporting
-		// "does not exist" (loop #56 ledger resume point). goopg's
-		// aggregate registry has no overload resolution (keyed by name
-		// only, like RenameUserAggregate/LookupUserAggregateByName), so a
-		// name match drops regardless of the DROP statement's ArgTypes.
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			// B2.2 slice 2: capture the OID before the registry drop, then
-			// stamp xmax on the pg_proc + pg_aggregate rows (kind 48
-			// retired).
-			var aggOID uint32
-			signatureMatches := false
-			if agg, found := o.aggregateNamed(aggName); found {
-				aggOID = agg.OID
-				// root-0031: the registry is keyed by NAME only, so a bare name
-				// match used to drop whatever was registered no matter what
-				// signature the DROP named — `DROP AGGREGATE newcnt (float4)`
-				// removed a `newcnt("any")`. PG resolves the full signature
-				// (LookupAggNameTypeNames) and raises
-				// `aggregate newcnt(real) does not exist` instead. Comparing the
-				// stored ArgTypes here restores that without redesigning the
-				// registry's keying; a mismatch falls through to the
-				// does-not-exist path built below.
-				signatureMatches = dropAggregateSignatureMatches(s.ArgTypes, agg.ArgTypes)
-			}
-			if signatureMatches && im.DropUserAggregate(catalog.AggregateLookupName(aggName)) {
-				if aggOID != 0 {
-					deleteAggregateCatalogRows(o.ctx, aggOID)
-				}
-				return nil
-			}
-		}
-		// Schema-qualified with non-existent schema.
-		if aggName.Schema != "" && !o.ctx.Catalog.SchemaExists(aggName.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-			if s.IfExists {
-				o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", aggName.Schema))
-				return nil
-			}
-			return &ExecError{Code: "3F000", Pos: s.Pos(),
-				Message: fmt.Sprintf("schema %q does not exist", aggName.Schema)}
-		}
-		// Build PG-style arg list for the error message.
-		argList := ""
-		if len(s.ArgTypes) > 0 {
-			argType := s.ArgTypes[0]
-			if argType == "*" {
-				// DROP AGGREGATE name(*) — non-IF EXISTS: "aggregate name(*) does not exist"
-				// IF EXISTS notice: "aggregate name() does not exist, skipping"
-				if s.IfExists {
-					o.ctx.AddNotice(fmt.Sprintf("aggregate %s() does not exist, skipping", aggName.Name))
-					return nil
-				}
-				return &ExecError{Code: "42883", Pos: s.Pos(),
-					Message: fmt.Sprintf("aggregate %s(*) does not exist", aggName.Name)}
-			} else if argType != "" {
-				// Check if arg type schema doesn't exist.
-				if idx := strings.LastIndex(argType, "."); idx >= 0 {
-					argSchema := argType[:idx]
-					if !o.ctx.Catalog.SchemaExists(argSchema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if s.IfExists {
-							o.ctx.AddNotice(fmt.Sprintf("schema %q does not exist, skipping", argSchema))
-							return nil
-						}
-						return &ExecError{Code: "3F000", Pos: s.Pos(),
-							Message: fmt.Sprintf("schema %q does not exist", argSchema)}
-					}
-				}
-				canonical := dropCompatCanonicalType(argType)
-				if canonical == "" && !o.isUserTypeName(argType) {
-					if s.IfExists {
-						o.ctx.AddNotice(fmt.Sprintf("type %q does not exist, skipping", argType))
-						return nil
-					}
-					return &ExecError{Code: "42704", Pos: s.Pos(),
-						Message: fmt.Sprintf(`type %q does not exist`, argType)}
-				}
-				// NOTICE uses pg_catalog-qualified type; ERROR uses canonical unqualified name.
-				// e.g. NOTICE: aggregate foo(pg_catalog.int4) vs ERROR: aggregate foo(integer).
-				pgCanon := dropCompatPGCatalogType(canonical)
-				argList = pgCanon // notice form
-			}
-		}
-		// Compute canonical form for ERROR (unqualified: real, integer, etc.)
-		// dropCompatCanonicalType handles bare names; strip pg_catalog. prefix first.
-		argListErr := argList
-		if argList != "" {
-			bare := argList
-			if strings.HasPrefix(bare, "pg_catalog.") {
-				bare = bare[len("pg_catalog."):]
-			}
-			if can := dropCompatCanonicalType(bare); can != "" {
-				argListErr = can
-			}
-		}
-		if s.IfExists {
-			o.ctx.AddNotice(fmt.Sprintf("aggregate %s(%s) does not exist, skipping", aggName.Name, argList))
-			return nil
-		}
-		return &ExecError{Code: "42883", Pos: s.Pos(),
-			Message: fmt.Sprintf("aggregate %s(%s) does not exist", aggName.Name, argListErr)}
 	}
 	// DROP OPERATOR: validate types and emit PG-style error messages.
 	// ArgTypes = [leftType, rightType]; "" means single-arg (missing second arg). M0097-regress.
@@ -21591,7 +21464,7 @@ func validateCreateCast(s *parser.CompatNoopStmt, routine *catalog.Routine, im *
 	return nil
 }
 
-// isUserTypeName reports whether a DROP AGGREGATE / DROP OPERATOR argument
+// isUserTypeName reports whether a DROP OPERATOR argument
 // type names a user enum, domain or composite type (with an optional `[]`),
 // which dropCompatCanonicalType — builtin names only — does not know.
 // M0148-0001j3.
@@ -23883,43 +23756,6 @@ func dropCompatFuncTypeCanon(typeName string) string {
 	return dropCompatCanonicalType(typeName)
 }
 
-// dropAggregateSignatureMatches reports whether a DROP AGGREGATE statement's
-// argument list names the SAME signature as the registered aggregate's.
-// root-0031: goopg's aggregate registry is keyed by name alone, so this is the
-// overload check PG gets for free from LookupAggNameTypeNames.
-//
-// Type names are compared through dropCompatCanonicalType so the alias forms
-// agree (`float4` ≡ `real`), falling back to a case-insensitive raw comparison
-// for names it does not canonicalise (`"any"`, user-defined types). A DROP with
-// no argument list at all stays lenient — `DROP AGGREGATE name` is goopg's
-// established shorthand and has no signature to check.
-func dropAggregateSignatureMatches(stmtArgs, registeredArgs []string) bool {
-	if len(stmtArgs) == 0 {
-		return true
-	}
-	// `DROP AGGREGATE name(*)` names the zero-argument form.
-	if len(stmtArgs) == 1 && stmtArgs[0] == "*" {
-		return len(registeredArgs) == 0
-	}
-	if len(stmtArgs) != len(registeredArgs) {
-		return false
-	}
-	norm := func(t string) string {
-		t = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(t)), "pg_catalog.")
-		t = strings.Trim(t, `"`)
-		if canon := dropCompatCanonicalType(t); canon != "" {
-			return canon
-		}
-		return t
-	}
-	for i := range stmtArgs {
-		if norm(stmtArgs[i]) != norm(registeredArgs[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 func dropCompatCanonicalType(typeName string) string {
 	if isPolymorphicTypeName(typeName) {
 		return strings.ToLower(typeName)
@@ -23967,117 +23803,6 @@ func dropCompatCanonicalType(typeName string) string {
 		return "none"
 	}
 	return ""
-}
-
-// execCreateAggregate validates and registers a CREATE AGGREGATE statement.
-// It rejects missing basetype, then registers the aggregate in the catalog
-// so subsequent queries can invoke it. M0097-regress.
-func (o *ddlOp) execCreateAggregate(s *parser.CreateAggregateStmt) error {
-	// DefineAggregate: USAGE on the argument type (M0148-0001j3).
-	if s.HasBaseType {
-		if err := o.checkTypeFor(isTempSchemaName(s.Name.Schema), s.BaseType); err != nil {
-			return err
-		}
-	}
-	if !s.HasBaseType {
-		return &ExecError{Code: "42P13", Pos: s.Pos(),
-			Message: "aggregate input type must be specified"}
-	}
-	// Validate finalfunc existence before registering. PostgreSQL looks up the
-	// finalfunc in pg_proc and returns 42883 if no overload matches the stype.
-	// We check our user-defined routines registry first, then fall back to the
-	// built-in finalfunc allowlist (PostgreSQL internal functions we handle but
-	// don't register in the catalog). M0097-0112.
-	if s.FinalFunc != "" {
-		ffLower := strings.ToLower(s.FinalFunc)
-		found := knownBuiltinAggFinalFuncs[ffLower]
-		if !found {
-			if rs := routineRegistry(o.ctx); rs != nil {
-				if candidates := rs.LookupByName(parseRoutineName(s.FinalFunc)); len(candidates) > 0 {
-					found = true
-				}
-			}
-		}
-		if !found {
-			stypeName := aggregatePgTypeName(s.SType)
-			return &ExecError{Code: "42883", Pos: s.Pos(),
-				Message: fmt.Sprintf("function %s(%s) does not exist", ffLower, stypeName)}
-		}
-	}
-	// AggregateCreate: EXECUTE on every component function (lookup_agg_function).
-	for _, fn := range []string{s.SFunc, s.FinalFunc, s.CombineFunc, s.SerialFunc} {
-		if err := checkSupportFunctionExecute(o.ctx, parseRoutineName(fn)); err != nil {
-			return err
-		}
-	}
-	for _, fn := range []string{s.SFunc, s.FinalFunc, s.CombineFunc, s.SerialFunc} {
-		if err := o.refuseTempFunction("aggregate", s.Name.Schema, parseRoutineName(fn)); err != nil {
-			return err
-		}
-	}
-	// Register in the catalog so the planner and executor can find it.
-	agg := &catalog.UserAggregate{
-		Name:            strings.ToLower(s.Name.Name),
-		SType:           s.SType,
-		SFunc:           s.SFunc,
-		FinalFunc:       s.FinalFunc,
-		CombineFunc:     s.CombineFunc,
-		InitCond:        s.InitCond,
-		FinalFuncModify: s.FinalFuncModify,
-		Variadic:        s.Variadic,
-	}
-	if s.HasBaseType && s.BaseType != "" && s.BaseType != "*" && s.BaseType != "any" {
-		agg.ArgTypes = []string{s.BaseType}
-	}
-	agg.Parallel = s.Parallel
-	agg.SerialFunc = s.SerialFunc
-	// COMBINEFUNC strictness: a user routine reports its own; a builtin
-	// combine function (int8pl, float8pl, int4larger, …) is strict, as every
-	// pg_proc.dat entry usable as aggcombinefn is.
-	if s.CombineFunc != "" {
-		agg.CombineFuncStrict = true
-		if rs := routineRegistry(o.ctx); rs != nil {
-			if candidates := rs.LookupByName(parseRoutineName(s.CombineFunc)); len(candidates) > 0 {
-				agg.CombineFuncStrict = candidates[0].Strict
-			}
-		}
-	}
-	// Check if the sfunc is STRICT by looking it up in the routine registry.
-	// A strict sfunc skips NULL inputs (the aggregate state is unchanged on NULL rows). M0097-0035.
-	if rs := routineRegistry(o.ctx); rs != nil && s.SFunc != "" {
-		sfuncName := parseRoutineName(s.SFunc)
-		if candidates := rs.LookupByName(sfuncName); len(candidates) > 0 {
-			agg.SFuncStrict = candidates[0].Strict
-		}
-	}
-	// DU-002 slice 405 resume point (a): resolve the schema-qualified name's
-	// namespace so a non-public-schema aggregate reports the right
-	// pronamespace to pg_dump instead of always claiming "public" (mirrors
-	// execCreateCollation's schema-with-public-fallback resolution).
-	schema := s.Name.Schema
-	if schema == "" {
-		schema = "public"
-	}
-	nsOID := o.ctx.Catalog.SchemaOID(schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	if nsOID == 0 {
-		nsOID = o.ctx.Catalog.SchemaOID("public", catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	}
-	agg.NamespaceOID = nsOID
-	agg.Owner = o.currentDDLOwnerOID()
-	if im, ok := underlyingInMemory(o.ctx.Catalog); ok {
-		if old, found := im.LookupUserAggregateByName(catalog.AggregateLookupName(s.Name)); found {
-			agg.Owner = old.Owner // a replaced one keeps its owner
-		}
-	}
-	o.ctx.Catalog.RegisterUserAggregate(agg)
-	// B2.2 slice 2 (doc 02d §1): the aggregate journals PG-style — a
-	// prokind='a' pg_proc row (routine funnel: heap + 2690/2691) plus the
-	// pg_aggregate row with its 2650 entry; the startup reload joins both
-	// heaps (kind 46 retired, aggregate_ddl_recovery.go deleted).
-	if err := writeAggregateCatalogRows(o.ctx, agg, schema); err != nil {
-		return fmt.Errorf("pg_aggregate journal: %w", err)
-	}
-	return nil
 }
 
 // checkIndexConstraintRename refuses a new name for the index of a constraint
@@ -24562,51 +24287,6 @@ func opFamilyMember(ctx *Context, number int, left, right uint32) string {
 		return RegtypeName(ctx.Catalog, oid, func(schema string) bool { return !RegObjectSchemaVisible(ctx, schema) })
 	}
 	return fmt.Sprintf("%d(%s,%s)", number, typ(left), typ(right))
-}
-
-// knownBuiltinAggFinalFuncs is the set of PostgreSQL built-in function names
-// that may appear as a finalfunc in CREATE AGGREGATE. These are handled as
-// special cases in the executor (finishAgg) and are not registered in the
-// user-defined routines catalog, so the finalfunc validation skips them.
-// M0097-0112.
-var knownBuiltinAggFinalFuncs = map[string]bool{
-	"int8_avg":                       true,
-	"numeric_avg":                    true,
-	"numeric_avg_combine":            true,
-	"numeric_out":                    true,
-	"percentile_disc_final":          true,
-	"percentile_cont_final":          true,
-	"rank_final":                     true,
-	"dense_rank_final":               true,
-	"cume_dist_final":                true,
-	"percent_rank_final":             true,
-	"mode_final":                     true,
-	"hypothetical_rank_common_final": true,
-}
-
-// aggregatePgTypeName maps an internal type name to the SQL type name used
-// in PostgreSQL error messages (e.g. "int4" → "integer"). M0097-regress.
-func aggregatePgTypeName(t string) string {
-	switch strings.ToLower(t) {
-	case "int4", "integer", "int":
-		return "integer"
-	case "int2", "smallint":
-		return "smallint"
-	case "int8", "bigint":
-		return "bigint"
-	case "float4", "real":
-		return "real"
-	case "float8", "double precision":
-		return "double precision"
-	case "bool", "boolean":
-		return "boolean"
-	case "text":
-		return "text"
-	case "numeric", "decimal":
-		return "numeric"
-	default:
-		return t
-	}
 }
 
 // ── Enum / Domain DDL executors ──────────────────────────────────────────────

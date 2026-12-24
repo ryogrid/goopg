@@ -345,7 +345,8 @@ As built, RETURNING of MERGE also sees the columns of the source relation, which
 **Symptom.** Lines 3838, 3847, 3856: the trigger sees 0 rows twice, PostgreSQL 0 and 1.
 **Cause.** Since M0125-0054 the CTE runs when it is first read, and unread ones after the main plan in reverse order (`executor/operators_cte_dml.go`, `runPending`), which is right. But `materializedCTEScanOp.Open` runs it to the *end*, and the DML operators change all rows in their first `Next` and only then give out the RETURNING rows.
 **PostgreSQL.** `CteScanNext` (nodeCtescan.c:90) pulls one row when its reader is at the end of the shared tuplestore. `ExecModifyTable` returns after each row. `ExecPostprocessPlan` (execMain.c:1494) finishes the rest.
-**Change.**
+**As built.** The operators keep their loops. `returned` (`executor/returning.go`) runs the whole statement as a coroutine (`iter.Pull2`) that stops at each RETURNING row if the statement is a WITH query, so nothing of a loop has to move into the operator. What of the `Context` belongs to the query that runs (`contextState`) is exchanged around each pull, and the coroutine reports its waits as the session's.
+**First plan.**
 - `dmlCTEState{op, rows, eof}` per CTE in `cteDMLPrefixOp`; `materializedCTEScanOp.Next` reads `rows` and pulls one more at the end; `runPending` drains. The snapshot swap is done around each pull. An error in a pull closes the operator.
 - `insertOp`, `updateOp`, `deleteOp`, `mergeOp`: with RETURNING, `Next` handles one collected row and returns it. The collecting phase stays, so the loop index moves into the operator. Without RETURNING nothing changes. AFTER triggers stay queued to the end of the statement.
 - EXPLAIN: print the CTE as `CTE t` below the main plan with `CTE Scan on t`, not the node `CTE DML`; `operators_explain.go:4944,9023,9490`. Removes the reason `cte` of 1613 and 4155.
@@ -730,6 +731,16 @@ DROP FUNCTION, PROCEDURE and ROUTINE look up all their functions first and drop 
 The owner check and the statement share the result of the lookup (`ddlOp.foundRoutines`), and CREATE OR REPLACE replaces only the function whose owner it has checked (`Routines.CreateReplacing`): with two lookups the statement could change a function that nobody checked, because the name was ambiguous for one of them or because another session moved something in between. For the same reason `ddlOp.qualifyNames` gives a schema to the names of collations, conversions, statistics and text search objects before the check, since their registries take a name without one for public's.
 
 A call finds functions of the search path only. The exception is a text that a version before section 23 stored, which does not say where its names were found (`SearchPathCatalog.FindsAnywhere`).
+
+## 25. Page locks of scans
+
+A sequential or bitmap heap scan holds the content lock of a page only while it looks for the visible tuples (`executor/scan_pagemode.go`, the counterpart of `heap_prepare_pagescan` and `BitmapHeapScanNextBlock`). It notes offset, length and attribute count of each tuple that its snapshot sees, releases the lock, keeps the pin, and decodes the rows one by one from the page. A lock that is held while a row is returned is held for as long as the plan above takes, and a statement that reads the page again waits for itself as soon as a writer queues between the two.
+
+Without the lock only what the pin protects may be read: the body of a tuple, since pruning needs the cleanup lock. xmin, xmax and the infomask can change, so whatever depends on them is decided under the lock: visibility, the conflicts of SERIALIZABLE, and which hint bits are missing. The snapshot and the command id are those that the scan was opened with, not the current ones of the context, which a function in the statement can have moved. On a page marked all-visible the tuples are not tested, except on a standby. Hint bits are set for the whole page at once, under the exclusive lock.
+
+Index scans, index-only scans and TID scans fetch one tuple under the lock and evaluate nothing while they hold it.
+
+A build with the tag `goopg_latchcheck` panics if a goroutine locks a page that it has locked already, or returns a row of a statement while it holds the lock of a page. For the executor: `go test -tags goopg_latchcheck ./internal/executor`; for the servers of testport: `GOFLAGS=-tags=goopg_latchcheck`.
 
 ## Tasks
 

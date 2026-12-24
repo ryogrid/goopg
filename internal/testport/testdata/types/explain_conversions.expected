@@ -1,0 +1,204 @@
+-- EXPLAIN prints the conversions of operands
+create table n(o oid, r regclass, c7 char(10), v varchar(5), t text, i int, f8 float8, f4 float4, n numeric, i8 int8, i2 int2, nm name);
+CREATE TABLE
+\set e 'explain (verbose, costs off) select 1 from n where '
+:e o = 'pg_class'::regclass;
+          QUERY PLAN           
+-------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.o = '1259'::oid)
+(3 rows)
+
+:e tableoid = 'pg_class'::regclass;
+              QUERY PLAN              
+--------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.tableoid = '1259'::oid)
+(3 rows)
+
+:e r = 'pg_class'::regclass;
+              QUERY PLAN              
+--------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.r)::oid = '1259'::oid)
+(3 rows)
+
+:e r = o;
+          QUERY PLAN          
+------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.r)::oid = n.o)
+(3 rows)
+
+:e o = 'int4'::regtype;
+         QUERY PLAN          
+-----------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.o = '23'::oid)
+(3 rows)
+
+:e t = 'foo' collate "C";
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.t = 'foo'::text COLLATE "C")
+(3 rows)
+
+:e v = 'foo' collate "C";
+                    QUERY PLAN                     
+---------------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.v)::text = 'foo'::text COLLATE "C")
+(3 rows)
+
+:e c7 = 'foo' collate "C";
+                  QUERY PLAN                  
+----------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.c7 = 'foo'::bpchar COLLATE "C")
+(3 rows)
+
+:e t collate "C" < 'foo';
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.t)::text < 'foo'::text)
+(3 rows)
+
+:e t = 'foo'::varchar collate "C";
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.t = 'foo'::text COLLATE "C")
+(3 rows)
+
+:e c7 = upper(t);
+              QUERY PLAN               
+---------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.c7)::text = upper(n.t))
+(3 rows)
+
+:e c7 = t;
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.c7)::text = n.t)
+(3 rows)
+
+:e c7 = v;
+            QUERY PLAN            
+----------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.c7 = (n.v)::bpchar)
+(3 rows)
+
+:e v = c7;
+            QUERY PLAN            
+----------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.v)::bpchar = n.c7)
+(3 rows)
+
+:e t < c7;
+           QUERY PLAN           
+--------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.t < (n.c7)::text)
+(3 rows)
+
+:e i * random() < 1;
+                                QUERY PLAN                                
+--------------------------------------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (((n.i)::double precision * random()) < '1'::double precision)
+(3 rows)
+
+:e f8 = i;
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.f8 = (n.i)::double precision)
+(3 rows)
+
+:e i8 + f8 > n;
+                               QUERY PLAN                                
+-------------------------------------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (((n.i8)::double precision + n.f8) > (n.n)::double precision)
+(3 rows)
+
+:e f4 = i;
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.f4 = (n.i)::double precision)
+(3 rows)
+
+:e f4 * i2 > f8;
+                      QUERY PLAN                      
+------------------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: ((n.f4 * (n.i2)::double precision) > n.f8)
+(3 rows)
+
+:e f4 = n;
+                 QUERY PLAN                 
+--------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.f4 = (n.n)::double precision)
+(3 rows)
+
+:e f4 = f8;
+       QUERY PLAN        
+-------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.f4 = n.f8)
+(3 rows)
+
+:e i8 = i;
+       QUERY PLAN       
+------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.i8 = n.i)
+(3 rows)
+
+:e n / f4 > 2;
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (((n.n)::double precision / n.f4) > '2'::double precision)
+(3 rows)
+
+:e o = 5;
+         QUERY PLAN         
+----------------------------
+ Seq Scan on public.n
+   Output: 1
+   Filter: (n.o = '5'::oid)
+(3 rows)
+

@@ -226,6 +226,9 @@ func (o *ddlOp) resolveAddedDefault(add *addedColumn) error {
 	if add.def, err = optimizer.ResolveColumnDefault(e, storedPlanCatalog(o.ctx)); err != nil {
 		return withoutPosition(err)
 	}
+	if add.def, err = optimizer.CastAssigned(o.ctx.Catalog, add.def, add.col.Type); err != nil {
+		return withoutPosition(err)
+	}
 	if add.once = defaultHasOneValue(o.ctx, e); add.once {
 		add.value, err = add.evalDefault(o.ctx)
 	}
@@ -600,7 +603,7 @@ func (o *ddlOp) createColumnSequence(name parser.ObjectName, tbl *catalog.Table,
 func withoutPosition(err error) error {
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
-		return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Detail: pe.Detail}
+		return &ExecError{Code: pe.Code, Message: pe.Message, Hint: pe.Hint, Detail: pe.Detail, Context: pe.Context}
 	}
 	if ee, ok := err.(*ExecError); ok && ee.Pos != 0 {
 		out := *ee

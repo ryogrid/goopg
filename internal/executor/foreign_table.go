@@ -28,7 +28,7 @@ func requireForeignRoutine(ctx *Context, tbl *catalog.Table) error {
 func planErrorAsExec(err error) error {
 	var pe *optimizer.PlanError
 	if errors.As(err, &pe) {
-		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
+		return &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Context: pe.Context, Pos: pe.Pos}
 	}
 	return err
 }
@@ -212,6 +212,11 @@ func checkAttachedRelation(cat catalog.Catalog, parent, child *catalog.Table) er
 		return &ExecError{Code: "42809", Message: fmt.Sprintf(msg, parent.Name)}
 	}
 	for _, c := range child.Columns {
+		if !c.Dropped && c.IdentityColumn {
+			return &ExecError{Code: "55000",
+				Message: fmt.Sprintf("table \"%s\" being attached contains an identity column \"%s\"", child.Name, c.Name),
+				Detail:  "The new partition may not contain an identity column."}
+		}
 		if !c.Dropped && !slices.ContainsFunc(parent.Columns, func(p catalog.Column) bool { return !p.Dropped && p.Name == c.Name }) {
 			return &ExecError{Code: "42804",
 				Message: fmt.Sprintf("table \"%s\" contains column \"%s\" not found in parent \"%s\"", child.Name, c.Name, parent.Name),

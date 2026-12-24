@@ -48,11 +48,7 @@ func TestCTEScanReusesOneSlot(t *testing.T) {
 		drain(t, op.Next)
 	})
 	t.Run("materialized-cte-scan", func(t *testing.T) {
-		mrows := make([][]Datum, len(rows))
-		for i, r := range rows {
-			mrows[i] = r
-		}
-		op := &materializedCTEScanOp{plan: &optimizer.MaterializedCTEScan{}, rows: mrows}
+		op := &materializedCTEScanOp{plan: &optimizer.MaterializedCTEScan{}, from: &cteDMLPrefixOp{}, cte: &dmlCTE{rows: rows, eof: true}}
 		drain(t, op.Next)
 	})
 }

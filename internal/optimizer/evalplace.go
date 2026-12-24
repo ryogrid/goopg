@@ -130,18 +130,14 @@ func replacePlanChildren(n Node, fn func(Node) Node) {
 		}
 	}
 	e := v.Elem()
-	for i := 0; i < e.NumField(); i++ {
-		f := e.Field(i)
-		if !f.CanSet() {
+	for _, c := range childFieldsOf(e.Type()) {
+		f := e.Field(c.at)
+		if !c.list {
+			set(f)
 			continue
 		}
-		switch f.Type() {
-		case nodeIfaceType:
-			set(f)
-		case nodeSliceType:
-			for j := 0; j < f.Len(); j++ {
-				set(f.Index(j))
-			}
+		for j := 0; j < f.Len(); j++ {
+			set(f.Index(j))
 		}
 	}
 }
@@ -528,7 +524,7 @@ func (a *arrangement) build(child *Node, whole bool) bool {
 			a.inputs[i] = &ref
 			continue
 		}
-		e := k.Expr
+		e := SortOperand(k.Expr)
 		if x := regSortOperand(e); x != nil {
 			e = x
 		}
@@ -607,7 +603,7 @@ func (a *arrangement) bindKeys(srt Node, merge *GatherMerge) {
 	for i := range keys {
 		keys[i].Input = a.inputs[i]
 		if j := keys[i].TargetRef - 1; j >= 0 && j < len(a.now) && a.now[j] && regSortOperand(keys[i].Expr) == nil {
-			keys[i].Expr = a.targets[j] // one SubPlan and not two
+			keys[i].Expr = withSortOperand(keys[i].Expr, a.targets[j]) // one SubPlan and not two
 		}
 	}
 	switch x := srt.(type) {
@@ -740,9 +736,9 @@ func orderByDistinctOn(s *parser.SelectStmt) *parser.SelectStmt {
 	return &c
 }
 
-func hasSortKey(keys []SortKey, e Expr) bool {
+func hasSortKey(keys []SortKey, key SortKey) bool {
 	for _, k := range keys {
-		if exprEqual(k.Expr, e) {
+		if exprEqual(SortOperand(k.Expr), SortOperand(key.Expr)) {
 			return true
 		}
 	}

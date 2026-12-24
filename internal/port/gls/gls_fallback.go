@@ -9,6 +9,9 @@ package gls
 // runtime/pprof label-map layout on the new Go release.
 func BackendID() (int32, bool) { return 0, false }
 
+// WorkerID always reports "unset" as well.
+func WorkerID() (int32, bool) { return 0, false }
+
 // usableForTest reports whether the linkname read is active on this
 // runtime; always false in the fallback build.
 func usableForTest() bool { return false }

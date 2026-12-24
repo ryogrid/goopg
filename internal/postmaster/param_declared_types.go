@@ -111,7 +111,7 @@ func withParamTypes(cat catalog.Catalog, types []catalog.Type) catalog.Catalog {
 	}
 	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {
 		cp := *sp
-		cp.ParamTypes = types
+		cp.ParamTypes, cp.ParamValueOf = types, nil
 		return &cp
 	}
 	w := catalog.WithSearchPath(cat, nil)

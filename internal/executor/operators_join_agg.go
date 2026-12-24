@@ -1,12 +1,13 @@
 package executor
 
 import (
+	"cmp"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/executor/hashsize"
-	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/storage"
@@ -169,7 +169,7 @@ type joinOp struct {
 	execResidualNode int32
 	execCompiled     bool
 
-	// buildKeyTrim/probeKeyTrim flag a bpchar-typed key expression on each
+	// buildKeyForm/probeKeyForm flag a bpchar-typed key expression on each
 	// side: PostgreSQL's bpchar hash opclass (hashbpchar, varchar.c) hashes
 	// the bcTruelen image, so 'ab' and 'ab   ' must land on the same bucket
 	// or the hash join misses pairs the scalar `=` calls equal. Computed
@@ -178,8 +178,8 @@ type joinOp struct {
 	// key trims only when the OTHER side is bpchar (PG coerces the unknown
 	// to the typed side). M0146 bpchar-join sibling of the scalar
 	// comparisonOperandsAsBpchar rule.
-	buildKeyTrim []bool
-	probeKeyTrim []bool
+	buildKeyForm keyForms
+	probeKeyForm keyForms
 
 	// M0127-P2.3 (07 §2): the same split for the MERGE algorithm, taken
 	// from planner.Join.ExecMergeKeyPlan by initMergeKeys. Deliberately
@@ -1169,7 +1169,7 @@ func (o *joinOp) buildLoopLeft(ctx *Context, rightWidth int) error {
 			}
 			continue
 		}
-		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 		if err != nil {
 			return err
 		}
@@ -1240,7 +1240,7 @@ func (o *joinOp) buildLoopRight(ctx *Context, leftWidth int) error {
 			}
 			continue
 		}
-		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+		kd, ok, err := o.evalHashKeyDatumSlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 		if err != nil {
 			return err
 		}
@@ -1330,7 +1330,7 @@ func (o *joinOp) buildHashRightWithCTID(ctx *Context, scanLeaf currentTIDProvide
 			key = string(o.execKeyBuf)
 		} else {
 			var kerr error
-			key, ok, kerr = o.evalHashKeySlot(o.buildKeyNodes[0], o.buildKeyTrim[0], keySlot)
+			key, ok, kerr = o.evalHashKeySlot(o.buildKeyNodes[0], o.buildKeyForm[0], keySlot)
 			if kerr != nil {
 				return kerr
 			}
@@ -1387,7 +1387,7 @@ func (o *joinOp) evalHashKeyDatum(keyExpr optimizer.Expr, row Row) (Datum, bool,
 // build/probe split still happens once in initExecKeys, so the two loops
 // still cannot disagree about orientation — they now index the same two
 // node lists instead of the same two expression lists.
-func (o *joinOp) evalHashKeyDatumSlot(node int32, trim bool, slot SlotView) (Datum, bool, error) {
+func (o *joinOp) evalHashKeyDatumSlot(node int32, form keyForm, slot SlotView) (Datum, bool, error) {
 	if node == noExpr {
 		return Datum{}, false, errNilHashKey
 	}
@@ -1398,15 +1398,13 @@ func (o *joinOp) evalHashKeyDatumSlot(node int32, trim bool, slot SlotView) (Dat
 	if v.IsNull() {
 		return Datum{}, false, nil
 	}
-	if trim {
-		v = trimStringDatum(v)
-	}
+	v = form.of(o.ctx, v)
 	return v, true, nil
 }
 
 // evalHashKeySlot is the SlotView variant of evalHashKey, on the same
 // compiled node index as evalHashKeyDatumSlot.
-func (o *joinOp) evalHashKeySlot(node int32, trim bool, slot SlotView) (string, bool, error) {
+func (o *joinOp) evalHashKeySlot(node int32, form keyForm, slot SlotView) (string, bool, error) {
 	if node == noExpr {
 		return "", false, errNilHashKey
 	}
@@ -1417,9 +1415,7 @@ func (o *joinOp) evalHashKeySlot(node int32, trim bool, slot SlotView) (string, 
 	if v.IsNull() {
 		return "", false, nil
 	}
-	if trim {
-		v = trimStringDatum(v)
-	}
+	v = form.of(o.ctx, v)
 	return datumKey(v), true, nil
 }
 
@@ -2155,7 +2151,7 @@ func (o *joinOp) nextLazy() (TupleSlot, error) {
 			// Assign the OUTER key: the preserveBuildSide CTID lookup
 			// below reads o.lazyHashCTID[key], so a shadowing inner
 			// declaration would leave it empty for FOR UPDATE joins.
-			key, ok, err = o.evalHashKeySlot(probeKeyNode, o.probeKeyTrim[0], keySlot)
+			key, ok, err = o.evalHashKeySlot(probeKeyNode, o.probeKeyForm[0], keySlot)
 			if err != nil {
 				return nil, err
 			}
@@ -2357,6 +2353,8 @@ func (o *joinOp) BindLateralOuter(slot SlotView) {
 
 // aggregateOp performs grouped aggregation in memory.
 type aggregateOp struct {
+	sortErr error // of sortedAggInput
+
 	// retainOwned is set when the aggregate borrows its input scan's rows
 	// (aggregateBorrowsScanRows): a value computed from a borrowed cell —
 	// substr over an arena-backed text — can point into the scan's page
@@ -2381,12 +2379,9 @@ type aggregateOp struct {
 	// the map lookup allocates nothing for a row of an existing group
 	// (M0122-0012). It holds exactly setGroupKey's bytes.
 	gkBuf []byte
-	// gkTrims[i] flags a bpchar-typed grouping expression: its bcTruelen
-	// image is what the group key must hash (PG's hashbpchar ignores
-	// trailing blanks so that char(20) 'x' and char(5) 'x' land in one
-	// group). nil when no grouping column is bpchar — the common case
-	// pays nothing. M0146 bpchar hash parity.
-	gkTrims []bool
+	// gkForms are those of the grouping expressions in the group key: char(20)
+	// 'x' and char(5) 'x' are one group. M0146.
+	gkForms keyForms
 	// slot is reused across emissions (review/260831 EO2-24).
 	slot MaterializedSlot
 
@@ -2565,8 +2560,8 @@ type aggRuntime struct {
 	// arrayOfArrays marks array_agg over an ARRAY input
 	// (array_agg_array_transfn): each arrayElems entry is a whole input
 	// array's text and the result stacks them one dimension deeper;
-	// arrayShape is the first input's dimension lengths, which every later
-	// input must match. M0146-0033.
+	// arrayShape is what subArrayElement returned for the first input; every later
+	// one must match. M0146-0033.
 	arrayOfArrays bool
 	arrayShape    []int
 	// arrayElemKeys stores ORDER BY key values for array_agg(x ORDER BY y).
@@ -2583,7 +2578,8 @@ type aggRuntime struct {
 	strDelims   []string
 	strElemKeys [][]Datum
 	// Variance accumulators (var_pop/var_samp/stddev_pop/stddev_samp).
-	// Uses Youngs-Cramer algorithm for float inputs.
+	// Uses Youngs-Cramer algorithm for float inputs. sum and avg over float4
+	// and float8 use them too (float_agg.go).
 	floatSx float64 // running sum of values (Youngs-Cramer Sx)
 	floatM2 float64 // running sum of squared deviations (Youngs-Cramer Sxx)
 	// Exact integer accumulators for var_pop/var_samp/stddev on integer inputs.
@@ -2610,11 +2606,14 @@ type aggRuntime struct {
 	// Regression accumulators for regr_*/covar_*/corr. M0097-0020.
 	// Follows PostgreSQL's float8_regr_accum signature: first arg is y, second is x.
 	regrN     int64   // count of non-NULL (x,y) pairs
-	regrSumX  float64 // Σx
-	regrSumY  float64 // Σy
-	regrSumXX float64 // Σx²
-	regrSumXY float64 // Σx*y
-	regrSumYY float64 // Σy²
+	regrSx    float64 // Σx
+	regrSy    float64 // Σy
+	regrSxx   float64 // Σ(x - avg(x))²
+	regrSyy   float64 // Σ(y - avg(y))²
+	regrSxy   float64 // Σ(x - avg(x))(y - avg(y))
+	// floatInput has the values that are to be added in the order of the
+	// aggregate's ORDER BY or DISTINCT.
+	floatInput *floatInput
 	// userState holds the running state for user-defined aggregates (CREATE AGGREGATE).
 	// Initialized from initcond; updated by sfunc on each row.
 	userState    Datum
@@ -2644,16 +2643,7 @@ type aggRuntime struct {
 }
 
 func newAggregateOp(plan *optimizer.Aggregate, child Operator) *aggregateOp {
-	o := &aggregateOp{plan: plan, child: child, schema: plan.Output()}
-	for i, g := range plan.GroupExprs {
-		if declaredBpcharTypmod(g) > 0 {
-			if o.gkTrims == nil {
-				o.gkTrims = make([]bool, len(plan.GroupExprs))
-			}
-			o.gkTrims[i] = true
-		}
-	}
-	return o
+	return &aggregateOp{plan: plan, child: child, schema: plan.Output(), gkForms: exprsKeyForms(plan.GroupExprs)}
 }
 
 // aggPlanUsesCTID reports whether an Aggregate plan evaluates any expression
@@ -3258,7 +3248,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 					}
 					return !av.IsNull() // NULLS LAST
 				}
-				cmp, _ := compareDatumTyped(av, bv, 0, groupExprAt(o.plan, c))
+				cmp, _ := compareValues(ctx, av, bv, 0, groupExprAt(o.plan, c))
 				if cmp != 0 {
 					return cmp < 0
 				}
@@ -3288,7 +3278,7 @@ func (o *aggregateOp) Open(ctx *Context) error {
 			}
 			ra, rb := o.rows[i], o.rows[j]
 			for k := 0; k < nGroupCols && k < len(ra) && k < len(rb); k++ {
-				c, _ := compareDatumTyped(ra[k], rb[k], 0, groupExprAt(o.plan, k))
+				c, _ := compareValues(ctx, ra[k], rb[k], 0, groupExprAt(o.plan, k))
 				if c < 0 {
 					return true
 				}
@@ -3332,11 +3322,7 @@ func (o *aggregateOp) evalGroupExprs(slot TupleSlot) (Row, []string, error) {
 		// MaterializeArena is a no-op for non-arena Datums.
 		v = o.retain(v)
 		vals = append(vals, v)
-		kv := v
-		if i < len(o.gkTrims) && o.gkTrims[i] {
-			kv = trimStringDatum(kv)
-		}
-		parts = append(parts, datumKey(kv))
+		parts = append(parts, datumKey(o.gkForms.of(o.ctx, i, v)))
 	}
 	return vals, parts, nil
 }
@@ -3387,7 +3373,7 @@ func (o *aggregateOp) evalGroupValsScratch(slot TupleSlot) (Row, error) {
 
 // appendGroupKey appends setGroupKey(si, set, allKeys, multiSet)'s bytes to
 // buf, where allKeys[i] would be datumKey of grouping value i, with the
-// bpchar padding stripped where gkTrims says so (evalGroupKeysScratch). It
+// bpchar padding stripped where gkForms says so (evalGroupKeysScratch). It
 // builds the same key without allocating a string per column or per set;
 // TestAppendGroupKeyMatchesSetGroupKey pins the two together.
 func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, multiSet bool) []byte {
@@ -3400,7 +3386,7 @@ func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, mu
 	}
 	for i, ci := range set {
 		if i > 0 {
-			buf = append(buf, '|')
+			buf = append(buf, 0)
 		}
 		buf = o.appendGroupColKey(buf, ci, vals[ci])
 	}
@@ -3408,14 +3394,17 @@ func (o *aggregateOp) appendGroupKey(buf []byte, si int, set []int, vals Row, mu
 }
 
 // appendGroupColKey appends grouping column ci's key for value v — datumKey,
-// with the bpchar padding stripped where gkTrims says so — to buf. It is the
+// with the bpchar padding stripped where gkForms says so — to buf. It is the
 // per-column part both appendGroupKey and the sorted path's sameSortedGroup
 // build.
 func (o *aggregateOp) appendGroupColKey(buf []byte, ci int, v Datum) []byte {
-	if ci < len(o.gkTrims) && o.gkTrims[ci] && v.Kind == KindString {
-		// trimStringDatum's result, without forming a new Datum.
-		buf = append(buf, 's', ':')
-		return append(buf, bcTrimRight(v.StringValue())...)
+	if ci < len(o.gkForms) && v.Kind == KindString {
+		if o.gkForms[ci].trim {
+			// trimStringDatum's result, without forming a new Datum.
+			buf = append(buf, 's', ':')
+			return append(buf, bcTrimRight(v.StringValue())...)
+		}
+		v = o.gkForms[ci].of(o.ctx, v)
 	}
 	return appendDatumKey(buf, v)
 }
@@ -3485,7 +3474,7 @@ func (o *aggregateOp) setGroupKey(si int, set []int, allKeys []string, multiSet 
 	}
 	for i, ci := range set {
 		if i > 0 {
-			b.WriteByte('|')
+			b.WriteByte(0)
 		}
 		b.WriteString(allKeys[ci])
 	}
@@ -3523,7 +3512,7 @@ func (o *aggregateOp) emitPartialStateRows(groups map[string]*groupRuntime, orde
 		sort.SliceStable(o.rows, func(a, b int) bool {
 			ra, rb := o.rows[a], o.rows[b]
 			for k := 0; k < nGroupCols && k < len(ra) && k < len(rb); k++ {
-				c, _ := compareDatumTyped(ra[k], rb[k], 0, groupExprAt(o.plan, k))
+				c, _ := compareValues(o.ctx, ra[k], rb[k], 0, groupExprAt(o.plan, k))
 				if c != 0 {
 					return c < 0
 				}
@@ -3684,10 +3673,7 @@ func (o *aggregateOp) decodePartialStateRow(row Row) (*partialStateRow, error) {
 		states:   make([]aggRuntime, nAggs),
 	}
 	for i, d := range dr.gv {
-		if i < len(o.gkTrims) && o.gkTrims[i] {
-			d = trimStringDatum(d)
-		}
-		dr.keyParts[i] = datumKey(d)
+		dr.keyParts[i] = datumKey(o.gkForms.of(o.ctx, i, d))
 	}
 	for i := 0; i < nAggs; i++ {
 		sd := row[nGroupCols+nPass+i]
@@ -3859,7 +3845,7 @@ func (o *aggregateOp) openSortedPartialTransport(ctx *Context) error {
 					if ko.pos >= len(dr.gv) || ko.pos >= len(cur.groupValues) {
 						break
 					}
-					c, cerr := compareDatumWithNullsFirst(cur.groupValues[ko.pos], dr.gv[ko.pos], ko.nullsFirst, ko.desc, groupExprAt(o.plan, ko.pos))
+					c, cerr := compareDatumWithNullsFirst(cur.groupValues[ko.pos], dr.gv[ko.pos], ko.nullsFirst, ko.desc, groupExprAt(o.plan, ko.pos), newSortCompare(ctx, new(error)))
 					if cerr != nil {
 						return cerr
 					}
@@ -3975,11 +3961,7 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 				seen := map[string]struct{}{}
 				for _, row := range st.distinctUserAggRows {
 					argSlice := row[nSortKeys:]
-					var keyParts []string
-					for _, d := range argSlice {
-						keyParts = append(keyParts, datumKey(d))
-					}
-					k := strings.Join(keyParts, "\t")
+					k := distinctArgsKey(o.ctx, call, argSlice)
 					if _, ok := seen[k]; ok {
 						continue
 					}
@@ -3989,18 +3971,22 @@ func (o *aggregateOp) finalizeGroup(gr *groupRuntime) (Row, error) {
 			} else {
 				deduped = st.distinctUserAggRows
 			}
-			state := userAggInitState(ua)
+			state, serr := userAggInitState(ua, o.ctx)
+			if serr != nil {
+				return nil, serr
+			}
+			moved := false
 			for _, row := range deduped {
 				argSlice := row[nSortKeys:]
 				sfuncArgs := make([]Datum, 0, 1+len(argSlice))
 				sfuncArgs = append(sfuncArgs, state)
 				sfuncArgs = append(sfuncArgs, argSlice...)
-				newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
-				if sfuncRaised(serr) {
+				newState, called, serr := advanceUserAgg(ua, moved, sfuncArgs, o.ctx)
+				if serr != nil {
 					return nil, serr
 				}
-				if serr == nil {
-					state = newState
+				if called {
+					state, moved = newState, true
 				}
 			}
 			ss = slotState{state: state, computed: true}
@@ -4190,7 +4176,7 @@ func (o *aggregateOp) emitSorted(row Row) TupleSlot {
 
 // sameSortedGroup reports whether a row's grouping values (the scratch vector
 // evalGroupValsScratch fills) belong to the current sorted group: each
-// column's key — datumKey of the value, bpchar padding stripped where gkTrims
+// column's key — datumKey of the value, bpchar padding stripped where gkForms
 // says so, exactly the part evalGroupExprs built — equals the group's stored
 // part. It is sameGroupKey(the group's parts, parts) without building parts: one
 // reused buffer and an allocation-free string comparison per column, where
@@ -4332,18 +4318,17 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		if call.UserAgg != nil {
 			// User-defined star aggregate (e.g. newcnt(*)) — call sfunc with state only.
 			ua := call.UserAgg
-			if !st.userStateSet {
-				st.userState = userAggInitState(ua)
-				st.userStateSet = true
+			if err := o.initUserAgg(st, ua); err != nil {
+				return err
 			}
-			newState, serr := executeAggFunc(ua, aggTransition, []Datum{st.userState}, o.ctx)
-			if sfuncRaised(serr) {
+			newState, called, serr := advanceUserAgg(ua, st.hasValue, []Datum{st.userState}, o.ctx)
+			if serr != nil {
 				return serr
 			}
-			if serr == nil {
+			if called {
 				st.userState = o.retain(newState)
+				st.hasValue = true
 			}
-			st.hasValue = true
 			return nil
 		}
 		if name != "count" {
@@ -4429,7 +4414,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 	// STRICT means "returns null on null input" — sfunc not called when any arg is NULL.
 	// This includes the state (first sfunc arg): if state is NULL, skip all subsequent rows.
 	if call.UserAgg != nil && call.UserAgg.SFuncStrict {
-		if st.userStateSet && st.userState.IsNull() {
+		if st.hasValue && st.userState.IsNull() {
 			return nil // state went NULL; sfunc cannot be called (state is first arg, strict)
 		}
 		if arg.IsNull() {
@@ -4468,13 +4453,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		if st.distinct == nil {
 			st.distinct = map[string]struct{}{}
 		}
-		ka := arg
-		if declaredBpcharTypmod(call.Arg) > 0 {
-			// COUNT(DISTINCT c) on bpchar dedups under bpchareq/
-			// hashbpchar — 'x  ' and 'x' are one value.
-			ka = trimStringDatum(ka)
-		}
-		k := datumKey(ka)
+		k := datumKey(exprKeyForm(call.Arg, nil).of(o.ctx, arg))
 		if _, literal := call.Arg2.(*optimizer.StringConst); (name == "string_agg" || jsonAgg.Object) && call.Arg2 != nil && !literal {
 			d, err := o.aggEvalList(o.aggArg2Nodes, idx, call.Arg2, slot)
 			if err != nil {
@@ -4515,6 +4494,13 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 		st.count++
 		st.hasValue = true
 	case "sum", "avg":
+		if kind := floatAggInput(call.InputType.Name); kind != notFloat {
+			f, ok := floatAggValue(arg, kind)
+			if !ok {
+				return &ExecError{Code: "42804", Pos: call.Pos(), Message: fmt.Sprintf("aggregate %s requires numeric argument in v0", name)}
+			}
+			return o.floatTransition(st, call, idx, slot, floatPair{f, 0})
+		}
 		switch arg.Kind {
 		case KindInterval:
 			// interval_accum (timestamp.c do_interval_accum): infinities are
@@ -4624,11 +4610,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.hasValue = true
 			return nil
 		}
-		cmp, err := compareDatumTyped(arg, st.value, call.Pos(), call.Arg)
+		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
 		if err != nil {
 			return err
 		}
-		if cmp < 0 {
+		if cmp < 0 || cmp == 0 && !identicalDatum(arg, st.value) {
 			st.value = o.retain(arg)
 		}
 	case "max":
@@ -4637,11 +4623,11 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			st.hasValue = true
 			return nil
 		}
-		cmp, err := compareDatumTyped(arg, st.value, call.Pos(), call.Arg)
+		cmp, err := compareValues(o.ctx, arg, st.value, call.Pos(), call.Arg)
 		if err != nil {
 			return err
 		}
-		if cmp > 0 {
+		if cmp > 0 || cmp == 0 && !identicalDatum(arg, st.value) {
 			st.value = o.retain(arg)
 		}
 	case "bool_and", "every":
@@ -4843,7 +4829,7 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			// accumArrayResultArr's order: the first input may not be
 			// empty; every later one (empty included) must match its dims.
 			if st.arrayOfArrays {
-				if !sameArrayShape(shape, st.arrayShape) {
+				if !slices.Equal(shape, st.arrayShape) {
 					return &ExecError{Code: "2202E", Message: "cannot accumulate arrays of different dimensionality"}
 				}
 			} else if len(shape) == 0 {
@@ -4897,23 +4883,12 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 					}
 					row = append(row, o.retain(kv))
 				}
-				// Then arg values.
-				row = append(row, o.retain(arg))
-				// Arg2
-				if call.Arg2 != nil {
-					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err != nil {
-						return a2err
-					}
-					row = append(row, o.retain(a2))
+				args, err := o.userAggArgs(call, arg, slot)
+				if err != nil {
+					return err
 				}
-				// ExtraArgs
-				for _, ea := range call.ExtraArgs {
-					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr != nil {
-						return everr
-					}
-					row = append(row, o.retain(ev))
+				for _, a := range args {
+					row = append(row, o.retain(a))
 				}
 				st.distinctUserAggRows = append(st.distinctUserAggRows, row)
 				st.hasValue = true
@@ -4921,65 +4896,21 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			}
 			ua := call.UserAgg
 			// Initialize state from InitCond on first call.
-			if !st.userStateSet {
-				st.userState = userAggInitState(ua)
-				st.userStateSet = true
+			if err := o.initUserAgg(st, ua); err != nil {
+				return err
 			}
-			// Build args: [state, arg1, arg2, ...extraArgs].
-			sfuncArgs := []Datum{st.userState}
-			if ua.Variadic {
-				// For variadic aggregates, bundle all input args into a single array
-				// (the sfunc expects state + VARIADIC anyarray). M0097-0117.
-				var elems []string
-				elems = append(elems, fieldText(o.ctx, call.InputType, arg))
-				if call.Arg2 != nil {
-					a2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err != nil {
-						return a2err
-					}
-					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(call.Arg2), a2))
-				}
-				for _, ea := range call.ExtraArgs {
-					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr != nil {
-						return everr
-					}
-					elems = append(elems, fieldText(o.ctx, optimizer.ExprType(ea), ev))
-				}
-				sfuncArgs = append(sfuncArgs, NewStringDatum(formatTextArray(elems)))
-			} else {
-				sfuncArgs = append(sfuncArgs, arg)
-				// Evaluate optional second argument.
-				if call.Arg2 != nil {
-					arg2, a2err := evalExprSlot(call.Arg2, slot, o.ctx)
-					if a2err != nil {
-						return a2err
-					}
-					sfuncArgs = append(sfuncArgs, arg2)
-				}
-				// Evaluate any extra arguments beyond the second (3-arg+ user aggregates).
-				for _, ea := range call.ExtraArgs {
-					ev, everr := evalExprSlot(ea, slot, o.ctx)
-					if everr != nil {
-						return everr
-					}
-					sfuncArgs = append(sfuncArgs, ev)
-				}
+			args, err := o.userAggArgs(call, arg, slot)
+			if err != nil {
+				return err
 			}
+			sfuncArgs := append([]Datum{st.userState}, args...)
 			if call.Distinct && call.Presorted {
 				// nodeAgg's EEOP_AGG_PRESORTED_DISTINCT_* step: an input equal
 				// to one already seen in this group makes no transition call.
 				// Keyed like the buffered path's dedupe (datumKey per
 				// argument) and over the whole group, not just the previous
 				// row, so a mis-ordered input can only reorder calls.
-				var kb strings.Builder
-				for ai, d := range sfuncArgs[1:] {
-					if ai > 0 {
-						kb.WriteByte('\t')
-					}
-					kb.WriteString(datumKey(d))
-				}
-				k := kb.String()
+				k := distinctArgsKey(o.ctx, call, sfuncArgs[1:])
 				if _, dup := st.presortedSeen[k]; dup {
 					st.hasValue = true
 					return nil
@@ -4989,14 +4920,14 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				}
 				st.presortedSeen[k] = struct{}{}
 			}
-			newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
-			if sfuncRaised(serr) {
+			newState, called, serr := advanceUserAgg(ua, st.hasValue, sfuncArgs, o.ctx)
+			if serr != nil {
 				return serr
 			}
-			if serr == nil {
-				st.userState = newState
+			if called {
+				st.userState = o.retain(newState)
+				st.hasValue = true
 			}
-			st.hasValue = true
 			return nil
 		}
 		// Variance/stddev aggregates: accumulate float sum and sum of squares.
@@ -5064,24 +4995,10 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 				case KindString:
 					f, _ = strconv.ParseFloat(arg.StringValue(), 64)
 				}
-				// For float4 input, round through float32 to match PG's float4_accum
-				// semantics (PG stores float4 as 4-byte IEEE 754; accumulation uses the
-				// float32-precision value, not the original decimal string). M0097-0115.
 				if isFloat4TypeName(call.InputType.Name) {
 					f = float64(float32(f))
 				}
-				// Youngs-Cramer algorithm: numerically stable for large-offset inputs.
-				// tmp = x*N - Sx avoids subtracting two large nearly-equal values.
-				// NaN/Inf propagates through the computation; we mark floatM2 = NaN
-				// so the final result is NaN regardless of count (matches PG behavior).
-				st.count++
-				st.floatSx += f
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					st.floatM2 = math.NaN()
-				} else if st.count > 1 && !math.IsNaN(st.floatM2) {
-					tmp := f*float64(st.count) - st.floatSx
-					st.floatM2 += tmp * tmp / (float64(st.count) * float64(st.count-1))
-				}
+				return o.floatTransition(st, call, idx, slot, floatPair{f, 0})
 			}
 		case "regr_count", "regr_sxx", "regr_syy", "regr_sxy",
 			"regr_avgx", "regr_avgy", "regr_r2", "regr_slope", "regr_intercept",
@@ -5098,19 +5015,9 @@ func (o *aggregateOp) applyAgg(st *aggRuntime, call *optimizer.AggregateCall, sl
 			if arg2.IsNull() {
 				break // skip row if either arg is NULL
 			}
-			y := aggDatumToFloat64(arg)
-			x := aggDatumToFloat64(arg2)
-			// For float4 input, round through float32 to match PG's float4_accum. M0097-0115.
-			if isFloat4TypeName(call.InputType.Name) {
-				y = float64(float32(y))
-				x = float64(float32(x))
-			}
-			st.regrN++
-			st.regrSumX += x
-			st.regrSumY += y
-			st.regrSumXX += x * x
-			st.regrSumXY += x * y
-			st.regrSumYY += y * y
+			y, _ := floatAggValue(arg, floatAggInput(optimizer.ExprType(call.Arg).Name))
+			x, _ := floatAggValue(arg2, floatAggInput(optimizer.ExprType(call.Arg2).Name))
+			return o.floatTransition(st, call, idx, slot, floatPair{y, x})
 		default:
 			st.count++
 			if arg.Kind == KindInt {
@@ -5181,7 +5088,7 @@ func (o *aggregateOp) aggInputKeys(call *optimizer.AggregateCall, arg Datum, idx
 // Shared by array_agg and string_agg — the two ordering-sensitive built-ins in
 // finishAgg's switch. They diverged once already (string_agg simply ignored
 // ORDER BY, M0125-0019); one comparator keeps them from diverging again.
-func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
+func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey, compare sortCompare) []int {
 	idx := make([]int, len(keys))
 	for i := range idx {
 		idx[i] = i
@@ -5211,7 +5118,7 @@ func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
 			if bkNull {
 				return !nullsFirst
 			}
-			cmp, err := compareDatumTyped(ka[ki], kb[ki], 0, sortKeyExprAt(orderBy, ki))
+			cmp, err := compare(sortKeyExprAt(orderBy, ki), ka[ki], kb[ki])
 			if err != nil || cmp == 0 {
 				continue
 			}
@@ -5225,13 +5132,31 @@ func aggOrderBySortedIdx(keys [][]Datum, orderBy []optimizer.SortKey) []int {
 	return idx
 }
 
+// sortCompare is compareSortValues for a function that has no error result. It
+// keeps the first error, which its user has to look at afterwards.
+type sortCompare func(e optimizer.Expr, a, b Datum) (int, error)
+
+func newSortCompare(ctx *Context, first *error) sortCompare {
+	return func(e optimizer.Expr, a, b Datum) (int, error) {
+		c, err := compareSortValues(ctx, e, a, b, 0)
+		if err != nil && *first == nil {
+			*first = err
+		}
+		return c, err
+	}
+}
+
+func (o *aggregateOp) sortedAggInput(keys [][]Datum, orderBy []optimizer.SortKey) []int {
+	return aggOrderBySortedIdx(keys, orderBy, newSortCompare(o.ctx, &o.sortErr))
+}
+
 // aggDatumToFloat64 converts any numeric datum to float64 for aggregate computation.
 // isFloat4TypeName returns true for float4/real (single-precision) types.
 // Used to apply float32 rounding for PG-compatible float4 aggregate semantics.
 // withinGroupTupleLT returns true if row < directArgs in the hypothetical-set ordering.
 // It performs lexicographic comparison of the row's sort-key tuple against directArgs
 // respecting each sort key's ASC/DESC direction and NULL handling.
-func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.SortKey) bool {
+func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.SortKey, compare sortCompare) bool {
 	n := len(sortKeys)
 	if n > len(row) {
 		n = len(row)
@@ -5256,7 +5181,7 @@ func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.So
 			// direct arg is NULL: row is non-NULL, comes after NULL if nullsFirst
 			return !nullsFirst
 		}
-		cmp, err := compareDatumTyped(ri, di, 0, sk.Expr)
+		cmp, err := compare(sk.Expr, ri, di)
 		if err != nil {
 			return false
 		}
@@ -5273,7 +5198,7 @@ func withinGroupTupleLT(row []Datum, directArgs []Datum, sortKeys []optimizer.So
 
 // compareDatumWithNullsFirst compares two Datums respecting nullsFirst and desc flags.
 // Returns negative if a < b, zero if equal, positive if a > b in the sort order.
-func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimizer.Expr) (int, error) {
+func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimizer.Expr, compare sortCompare) (int, error) {
 	aNull, bNull := a.IsNull(), b.IsNull()
 	if aNull && bNull {
 		return 0, nil
@@ -5290,7 +5215,7 @@ func compareDatumWithNullsFirst(a, b Datum, nullsFirst bool, desc bool, e optimi
 		}
 		return -1, nil
 	}
-	cmp, err := compareDatumTyped(a, b, 0, e)
+	cmp, err := compare(e, a, b)
 	if err != nil {
 		return 0, err
 	}
@@ -5698,7 +5623,9 @@ func aggDatumToFloat64(d Datum) float64 {
 func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (Datum, error) {
 	// Handle ordered-set aggregates (WITHIN GROUP) before regular handling. M0097-0035.
 	if call.WithinGroup {
-		return finishWithinGroupAgg(*st, *call, o.ctx)
+		var err error
+		d, ferr := finishWithinGroupAgg(*st, *call, o.ctx, newSortCompare(o.ctx, &err))
+		return d, cmp.Or(err, ferr)
 	}
 	// Handle user-defined aggregates first.
 	if call.UserAgg != nil {
@@ -5713,11 +5640,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				seen := map[string]struct{}{}
 				for _, row := range st.distinctUserAggRows {
 					argSlice := row[nSortKeys:]
-					var keyParts []string
-					for _, d := range argSlice {
-						keyParts = append(keyParts, datumKey(d))
-					}
-					k := strings.Join(keyParts, "	")
+					k := distinctArgsKey(o.ctx, call, argSlice)
 					if _, ok := seen[k]; ok {
 						continue
 					}
@@ -5728,6 +5651,8 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				// No dedup: use all accumulated rows in order (ORDER BY only).
 				deduped = st.distinctUserAggRows
 			}
+			var sortErr error
+			compare := newSortCompare(o.ctx, &sortErr)
 			// Sort by ORDER BY sort keys when present. When no ORDER BY is given,
 			// sort by the argument values (PostgreSQL's default for DISTINCT
 			// aggregates — ensures deterministic, reproducible order). M0097-0035.
@@ -5747,7 +5672,7 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 						if bNull {
 							return !nullsFirst
 						}
-						cmp, err := compareDatumTyped(ai, bi, 0, call.OrderBy[ki].Expr)
+						cmp, err := compare(call.OrderBy[ki].Expr, ai, bi)
 						if err != nil || cmp == 0 {
 							continue
 						}
@@ -5781,35 +5706,32 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 				}
 				return false
 			})
+			if sortErr != nil {
+				return NullDatum, sortErr
+			}
 			// Initialize state and call sfunc for each deduped+sorted row.
-			state := userAggInitState(ua)
+			state, serr := userAggInitState(ua, o.ctx)
+			if serr != nil {
+				return NullDatum, serr
+			}
+			moved := false
 			for _, row := range deduped {
 				argSlice := row[nSortKeys:]
 				sfuncArgs := make([]Datum, 0, 1+len(argSlice))
 				sfuncArgs = append(sfuncArgs, state)
 				sfuncArgs = append(sfuncArgs, argSlice...)
-				newState, serr := executeAggFunc(ua, aggTransition, sfuncArgs, o.ctx)
-				if sfuncRaised(serr) {
+				newState, called, serr := advanceUserAgg(ua, moved, sfuncArgs, o.ctx)
+				if serr != nil {
 					return NullDatum, serr
 				}
-				if serr == nil {
-					state = newState
+				if called {
+					state, moved = newState, true
 				}
 			}
-			if ua.FinalFunc == "" {
-				return state, nil
-			}
-			result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
-			if sfuncRaised(ferr) {
-				return NullDatum, ferr
-			}
-			if ferr != nil {
-				return NullDatum, nil
-			}
-			return result, nil
+			return finishUserAgg(ua, state, o.ctx)
 		}
-		if !st.hasValue {
-			return NullDatum, nil
+		if err := o.initUserAgg(st, ua); err != nil {
+			return NullDatum, err
 		}
 		state := st.userState
 		// No combine call here. PG runs the COMBINEFUNC only in the combine
@@ -5818,29 +5740,27 @@ func (o *aggregateOp) finishAgg(st *aggRuntime, call *optimizer.AggregateCall) (
 		// (M0097-0122) imitated the parallel balk() result and turned every
 		// serial user aggregate with a strict COMBINEFUNC wrong (int8pl → 0
 		// for a 495000 sum).
-		if ua.FinalFunc == "" {
-			return state, nil
-		}
-		// Call the final function.
-		result, ferr := executeAggFunc(ua, aggFinal, []Datum{state}, o.ctx)
-		if sfuncRaised(ferr) {
-			return NullDatum, ferr
-		}
-		if ferr != nil {
-			return NullDatum, nil
-		}
-		return result, nil
+		return finishUserAgg(ua, state, o.ctx)
 	}
 	if j, ok := optimizer.JSONAggregate(strings.ToLower(call.Name)); ok {
 		if !st.hasValue {
 			return NullDatum, nil
 		}
-		return st.json.finish(j.JSONB, j.Object, call), nil
+		d := st.json.finish(j.JSONB, j.Object, call, newSortCompare(o.ctx, &o.sortErr))
+		return d, o.sortErr
 	}
 	if strings.EqualFold(call.Name, "xmlagg") {
 		return Datum{}, &ExecError{Code: "0A000", Pos: call.Pos(), Message: "xmlagg is not supported"}
 	}
-	return o.finishBuiltinAgg(st, call), nil
+	if st.floatInput != nil {
+		sorted, err := st.addFloatInput(newSortCompare(o.ctx, &o.sortErr), call)
+		if err != nil {
+			return Datum{}, err
+		}
+		st = sorted
+	}
+	d := o.finishBuiltinAgg(st, call)
+	return d, o.sortErr
 }
 
 // foldIntLaneIntoNumeric merges the int-lane running sum into the numeric lane
@@ -5885,7 +5805,12 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if d, ok := finishIntervalSumAvg(st, false); ok {
 			return d
 		}
-		// IEEE 754 special values from float4/float8 columns take precedence.
+		if kind := floatAggInput(call.InputType.Name); kind == isFloat4 {
+			return floatTextDatum(PGFloatOut(st.floatSx, 32))
+		} else if kind == isFloat8 {
+			return floatAggDatum(st.floatSx)
+		}
+		// NaN and infinite numerics take precedence.
 		// M0097-0053.
 		switch st.floatSpecial {
 		case floatSpecialNaN:
@@ -5897,21 +5822,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		}
 		numericSum, _ := foldIntLaneIntoNumeric(st)
 		if numericSum.Kind == KindNumeric {
-			// For float4 input, PostgreSQL uses float4 as the transition type
-			// (float4pl accumulation with intermediate float32 rounding). Simulate
-			// this by casting the final sum through float32 and formatting with
-			// float4 precision (6 significant digits). M0097-0115.
-			if isFloat4TypeName(call.InputType.Name) {
-				fsum := aggDatumToFloat64(numericSum)
-				return floatTextDatum(strconv.FormatFloat(float64(float32(fsum)), 'g', 6, 32))
-			}
-			// For float8 input, format with 15 significant digits (PostgreSQL's
-			// float8out format) to avoid spurious trailing-digit differences. M0097-0035.
-			switch strings.ToLower(call.InputType.Name) {
-			case "float8", "double precision", "double", "float":
-				fsum := aggDatumToFloat64(numericSum)
-				return floatAggDatum(fsum)
-			}
 			return numericSum
 		}
 		return Datum{Kind: KindInt, Int: st.sum}
@@ -5922,7 +5832,10 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		if d, ok := finishIntervalSumAvg(st, true); ok {
 			return d
 		}
-		// IEEE 754 special values from float4/float8 columns. M0097-0053.
+		if floatAggInput(call.InputType.Name) != notFloat {
+			return floatAggDatum(st.floatSx / float64(st.count))
+		}
+		// NaN and infinite numerics.
 		switch st.floatSpecial {
 		case floatSpecialNaN:
 			return NewStringDatum("NaN")
@@ -5932,17 +5845,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return NewStringDatum("-Infinity")
 		}
 		numericSum, sum := foldIntLaneIntoNumeric(st)
-		// avg(float4/float8) returns float8 — use float64 division and format
-		// with %.15g to match PostgreSQL's float8out. M0097-0020.
-		if strings.EqualFold(call.Type.Name, "float8") || strings.EqualFold(call.Type.Name, "float4") {
-			var fsum float64
-			if numericSum.Kind == KindNumeric {
-				fsum = aggDatumToFloat64(numericSum)
-			} else {
-				fsum = float64(sum)
-			}
-			return floatAggDatum(fsum/float64(st.count))
-		}
 		if numericSum.Kind == KindNumeric {
 			d, err := numericDiv(numericSum, numericFromInt(st.count), call.Pos())
 			if err != nil {
@@ -5990,7 +5892,7 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 		// two neighbours — so both travel through the permutation together
 		// and the first piece's delimiter is dropped.
 		if len(st.strElems) > 0 {
-			idx := aggOrderBySortedIdx(st.strElemKeys, aggInputSort(call))
+			idx := o.sortedAggInput(st.strElemKeys, aggInputSort(call))
 			var b strings.Builder
 			for i, orig := range idx {
 				if i > 0 && orig < len(st.strDelims) {
@@ -6013,18 +5915,18 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			// given, become the new outermost dimension.
 			elems := st.arrayElems
 			if len(st.arrayElemKeys) == len(elems) && len(st.arrayElemKeys) > 0 {
-				idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
+				idx := o.sortedAggInput(st.arrayElemKeys, aggInputSort(call))
 				sorted := make([]string, len(elems))
 				for i, origIdx := range idx {
 					sorted[i] = elems[origIdx]
 				}
 				elems = sorted
 			}
-			return NewStringDatum("{" + strings.Join(elems, ",") + "}")
+			return NewStringDatum(joinSubArrays(elems, st.arrayShape))
 		}
 		// Sort elements by ORDER BY keys if present.
 		if len(st.arrayElemKeys) == len(st.arrayElems) && len(st.arrayElemKeys) > 0 {
-			idx := aggOrderBySortedIdx(st.arrayElemKeys, aggInputSort(call))
+			idx := o.sortedAggInput(st.arrayElemKeys, aggInputSort(call))
 			sortedElems := make([]string, len(st.arrayElems))
 			sortedNulls := make([]bool, len(st.arrayElems))
 			for i, origIdx := range idx {
@@ -6080,9 +5982,6 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, false, true)
 		}
 		varPop := st.floatM2 / float64(st.count)
-		if varPop < 0 {
-			varPop = 0
-		}
 		return floatAggDatum(math.Sqrt(varPop))
 	case "stddev_samp", "stddev":
 		if st.count < 2 {
@@ -6095,103 +5994,10 @@ func (o *aggregateOp) finishBuiltinAgg(st *aggRuntime, call *optimizer.Aggregate
 			return exactNumericVariance(st.numericSx, st.numericSxx, st.count, st.numericScale, true, true)
 		}
 		varSamp := st.floatM2 / float64(st.count-1)
-		if varSamp < 0 {
-			varSamp = 0
-		}
 		return floatAggDatum(math.Sqrt(varSamp))
 	}
 
-	// Regression aggregates. M0097-0020.
-	switch strings.ToLower(call.Name) {
-	case "regr_count":
-		return NewIntDatum(st.regrN)
-	case "regr_avgx":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		return floatAggDatum(st.regrSumX/float64(st.regrN))
-	case "regr_avgy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		return floatAggDatum(st.regrSumY/float64(st.regrN))
-	case "regr_sxx":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		return floatAggDatum(sxx)
-	case "regr_syy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(syy)
-	case "regr_sxy":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy)
-	case "covar_pop":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy/float64(st.regrN))
-	case "covar_samp":
-		if st.regrN < 2 {
-			return NullDatum
-		}
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		return floatAggDatum(sxy/float64(st.regrN-1))
-	case "regr_r2":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		r2 := (sxy * sxy) / (sxx * syy)
-		return floatAggDatum(r2)
-	case "regr_slope":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		return floatAggDatum(sxy/sxx)
-	case "regr_intercept":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx == 0 {
-			return NullDatum
-		}
-		slope := sxy / sxx
-		intercept := (st.regrSumY - slope*st.regrSumX) / float64(st.regrN)
-		return floatAggDatum(intercept)
-	case "corr":
-		if st.regrN < 1 {
-			return NullDatum
-		}
-		sxx := st.regrSumXX - st.regrSumX*st.regrSumX/float64(st.regrN)
-		syy := st.regrSumYY - st.regrSumY*st.regrSumY/float64(st.regrN)
-		sxy := st.regrSumXY - st.regrSumX*st.regrSumY/float64(st.regrN)
-		if sxx <= 0 || syy <= 0 {
-			return NullDatum
-		}
-		return floatAggDatum(sxy/math.Sqrt(sxx*syy))
-	}
-	return NullDatum
+	return st.finishRegr(strings.ToLower(call.Name))
 }
 
 func (o *aggregateOp) Next() (TupleSlot, error) {
@@ -6382,6 +6188,36 @@ func bigNumericInt64Key(m *big.Int, scale int) (int64, bool) {
 	return m.Int64(), true
 }
 
+// identicalDatum tells two equal values apart that print differently, such as 1.0
+// and 1.00: min and max keep the last of them (numeric_larger).
+func identicalDatum(a, b Datum) bool {
+	switch a.Kind {
+	case KindNumeric:
+		return a.Scale == b.Scale
+	case KindInterval:
+		return a.Int == b.Int && a.Hi == b.Hi
+	case KindString:
+		return b.Kind == KindString && a.StringValue() == b.StringValue()
+	}
+	return true
+}
+
+// distinctArgsKey is the key of the arguments of an aggregate with DISTINCT.
+func distinctArgsKey(ctx *Context, call *optimizer.AggregateCall, args []Datum) string {
+	exprs := append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...)
+	if call.Arg2 == nil {
+		exprs = append(exprs[:1], call.ExtraArgs...)
+	}
+	var b []byte
+	for i, d := range args {
+		if e := exprAt(exprs, i); e != nil {
+			d = exprKeyForm(e, nil).of(ctx, d)
+		}
+		b = append(appendDatumKey(b, d), 0)
+	}
+	return string(b)
+}
+
 func datumKey(d Datum) string {
 	switch d.Kind {
 	case KindNull:
@@ -6416,23 +6252,30 @@ func datumKey(d Datum) string {
 	case KindEnum: // as the label, which a row that no scan read has
 		return "s:" + string(d.Buf)
 	case KindBytes:
-		return "x:" + string(d.BytesValue())
+		b := d.BytesValue() // it can have the byte that separates keys
+		return "x:" + strconv.Itoa(len(b)) + ":" + string(b)
 	case KindTime:
 		var buf [20]byte
 		b := append(buf[:0], 't', ':')
 		b = strconv.AppendInt(b, d.Int, 10)
 		return string(b)
 	case KindInterval:
+		// interval_cmp_value: a month has 30 days and a day 24 hours.
+		const day = 24 * 3600 * 1000000
+		days := int64(d.IntervalMonthsValue())*30 + int64(d.IntervalDaysValue())
+		rest := d.IntervalMicrosValue() % day
+		days += d.IntervalMicrosValue() / day
+		if rest < 0 {
+			rest, days = rest+day, days-1
+		}
 		var buf [48]byte
 		b := append(buf[:0], 'v', ':')
-		b = strconv.AppendInt(b, int64(d.IntervalMonthsValue()), 10)
+		b = strconv.AppendInt(b, days, 10)
 		b = append(b, ':')
-		b = strconv.AppendInt(b, int64(d.IntervalDaysValue()), 10)
-		b = append(b, ':')
-		b = strconv.AppendInt(b, d.IntervalMicrosValue(), 10)
+		b = strconv.AppendInt(b, rest, 10)
 		return string(b)
 	}
-	return fmt.Sprintf("k:%d", d.Kind)
+	return "k:" + strconv.Itoa(int(d.Kind)) + ":" + d.Format()
 }
 
 // canonicalNumericKey produces a string identifier that's identical
@@ -6511,53 +6354,19 @@ func canonicalBigNumericKey(m *big.Int, scale int) string {
 	return string(b)
 }
 
-// userAggInitState returns the initial state Datum for a user-defined aggregate.
-// An empty InitCond gives NullDatum; a numeric string like "0" gives NewIntDatum(0);
-// an array literal like "{0,0}" or "{}" gives NewStringDatum(initcond).
-func userAggInitState(ua *catalog.UserAggregate) Datum {
-	ic := ua.InitCond
-	if ic == "" {
-		return NullDatum
+// userAggInitState is GetAggInitVal: INITCOND read as a value of the state type,
+// NULL without one.
+func userAggInitState(ua *catalog.UserAggregate, ctx *Context) (Datum, error) {
+	if ua.InitCond == nil {
+		return NullDatum, nil
 	}
-	// Try to parse as an integer.
-	if n, err := strconv.ParseInt(ic, 10, 64); err == nil {
-		return NewIntDatum(n)
+	ic := NewStringDatum(*ua.InitCond)
+	switch t := strings.ToLower(ua.SType); {
+	case strings.HasSuffix(t, "[]"), strings.HasPrefix(t, "any"), t == "internal":
+		return ic, nil // arrays are kept as text
+	default:
+		return evalCast(ic, ua.SType, 0, ctx)
 	}
-	// Otherwise treat as string (covers arrays, empty array, text, etc.).
-	return NewStringDatum(ic)
-}
-
-// errSFuncNotFound is executeAggFunc's "there was no routine to call"
-// outcome. It must stay distinguishable from "a routine ran and raised",
-// because the aggregate paths propagate the two in OPPOSITE directions
-// (M0125-0025): a raise aborts the statement, a missing routine keeps the
-// historical fall-through that lets an aggregate with no FINALFUNC, or one
-// whose state/final function goopg models inline, finish normally.
-//
-// It Unwraps to its *ExecError so errors.As still reaches the 42883, but it is
-// never propagated to a client by design — every call site swallows it — so a
-// bare `err.(*ExecError)` assertion elsewhere cannot see it.
-type errSFuncNotFound struct{ inner *ExecError }
-
-func (e *errSFuncNotFound) Error() string { return e.inner.Error() }
-func (e *errSFuncNotFound) Unwrap() error { return e.inner }
-
-// sfuncRaised reports whether err came from a user-defined state, final or
-// combine function that WAS found, invoked, and failed — the only
-// executeAggFunc failure that may reach the client.
-//
-// PG has no equivalent choice to make: advance_transition_function invokes the
-// transition function through FunctionCallInvoke
-// (postgres/src/backend/executor/nodeAgg.c), so an ereport(ERROR) inside it
-// aborts the statement with the function's own SQLSTATE. goopg needs the
-// distinction only because executeAggFunc doubles as the lookup for the
-// built-in state functions it models inline above.
-func sfuncRaised(err error) bool {
-	if err == nil {
-		return false
-	}
-	var nf *errSFuncNotFound
-	return !errors.As(err, &nf)
 }
 
 // aggFuncKind is one of the functions of an aggregate.
@@ -6569,14 +6378,14 @@ const (
 	aggCombine
 )
 
-func (k aggFuncKind) of(ua *catalog.UserAggregate) string {
+func (k aggFuncKind) of(ua *catalog.UserAggregate) uint32 {
 	switch k {
 	case aggFinal:
-		return ua.FinalFunc
+		return ua.FinalFuncOID
 	case aggCombine:
-		return ua.CombineFunc
+		return ua.CombineFuncOID
 	}
-	return ua.SFunc
+	return ua.SFuncOID
 }
 
 type aggRoutineKey struct {
@@ -6584,59 +6393,127 @@ type aggRoutineKey struct {
 	kind aggFuncKind
 }
 
-// aggRoutine is the user's function that CREATE AGGREGATE meant
-// (lookup_agg_function), or nil.
-func aggRoutine(ua *catalog.UserAggregate, kind aggFuncKind, nargs int, ctx *Context) *catalog.Routine {
+// aggFunc is the function that CREATE AGGREGATE meant (lookup_agg_function):
+// the user's, or a call of a built-in one with the columns of a row.
+type aggFunc struct {
+	name    string
+	routine *catalog.Routine
+	builtin optimizer.Expr
+	strict  bool
+}
+
+func lookupAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, ctx *Context) aggFunc {
 	key := aggRoutineKey{ua, kind}
-	if r, ok := ctx.aggRoutines[key]; ok {
-		return r
+	if f, ok := ctx.aggRoutines[key]; ok {
+		return f
 	}
 	types := []string{ua.SType}
-	switch kind {
-	case aggTransition:
+	switch {
+	case kind == aggTransition, kind == aggFinal && ua.FinalFuncExtra:
 		types = append(types, ua.ArgTypes...)
-	case aggCombine:
+	case kind == aggCombine:
 		types = append(types, ua.SType)
 	}
-	name := parser.ObjectName{Name: kind.of(ua)}
-	if schema, f, ok := strings.Cut(name.Name, "."); ok {
-		name = parser.ObjectName{Schema: schema, Name: f}
+	columns := make([]catalog.Type, len(types))
+	for i, t := range types {
+		columns[i] = catalog.Type{Name: strings.TrimSuffix(t, "[]"), IsArray: strings.HasSuffix(t, "[]")}
 	}
-	var found *catalog.Routine
+	var found aggFunc
 	c := parsefunc.NewCatalog(ctxPlanCatalogBase(ctx))
-	if len(types) == nargs {
-		args := make([]parsefunc.Arg, nargs)
-		for i, t := range types {
-			args[i].Type = c.TypeOID(catalog.Type{Name: t})
-		}
-		if fn, err := c.ResolveFunction(parsefunc.FuncName{Schema: name.Schema, Name: name.Name}, args); err == nil && fn.ProcInfo != nil {
-			found = c.Routine(fn.OID)
-		}
-	}
-	if rs := routineRegistry(ctx); found == nil && rs != nil {
-		for _, r := range rs.LookupByName(name) {
-			if len(r.ArgTypes) == nargs {
-				found = r
-				break
-			}
+	if p := c.Proc(kind.of(ua)); p != nil {
+		found.name, found.strict = p.Name, p.Strict
+		if found.routine = c.Routine(p.OID); found.routine == nil {
+			found.builtin = optimizer.BuiltinFunctionCall(c, p, columns)
 		}
 	}
 	if ctx.aggRoutines == nil {
-		ctx.aggRoutines = map[aggRoutineKey]*catalog.Routine{}
+		ctx.aggRoutines = map[aggRoutineKey]aggFunc{}
 	}
 	ctx.aggRoutines[key] = found
 	return found
 }
 
+// finishUserAgg calls the final function on the state.
+func finishUserAgg(ua *catalog.UserAggregate, state Datum, ctx *Context) (Datum, error) {
+	if ua.FinalFuncOID == 0 {
+		return state, nil
+	}
+	args := []Datum{state}
+	if ua.FinalFuncExtra {
+		for range ua.ArgTypes {
+			args = append(args, NullDatum)
+		}
+	}
+	return executeAggFunc(ua, aggFinal, args, ctx)
+}
+
+// userAggArgs are the values of a user's aggregate, of which arg is the first. The
+// trailing ones of a variadic aggregate become an array.
+func (o *aggregateOp) userAggArgs(call *optimizer.AggregateCall, arg Datum, slot TupleSlot) ([]Datum, error) {
+	exprs := append([]optimizer.Expr{call.Arg, call.Arg2}, call.ExtraArgs...)
+	if call.Arg2 == nil {
+		exprs = exprs[:1]
+	}
+	args := make([]Datum, 1, len(exprs))
+	args[0] = arg
+	for _, e := range exprs[1:] {
+		v, err := evalExprSlot(e, slot, o.ctx)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, v)
+	}
+	ua := call.UserAgg
+	fixed := len(ua.ArgTypes) - 1
+	if !ua.Variadic || call.ExplicitArray || fixed < 0 || fixed >= len(args) || strings.EqualFold(ua.ArgTypes[fixed], "any") {
+		return args, nil
+	}
+	elems := make([]string, 0, len(args)-fixed)
+	for i := fixed; i < len(args); i++ {
+		elems = append(elems, fieldText(o.ctx, optimizer.ExprType(exprs[i]), args[i]))
+	}
+	return append(args[:fixed], NewStringDatum(formatTextArray(elems))), nil
+}
+
+func (o *aggregateOp) initUserAgg(st *aggRuntime, ua *catalog.UserAggregate) (err error) {
+	if !st.userStateSet {
+		st.userState, err = userAggInitState(ua, o.ctx)
+		st.userStateSet = err == nil
+	}
+	return err
+}
+
+// advanceUserAgg is advance_transition_function. args starts with the state;
+// moved says that a transition took place before. called is false if the row
+// changes nothing.
+func advanceUserAgg(ua *catalog.UserAggregate, moved bool, args []Datum, ctx *Context) (state Datum, called bool, err error) {
+	if ua.SFuncStrict {
+		if slices.ContainsFunc(args[1:], func(d Datum) bool { return d.IsNull() }) {
+			return args[0], false, nil
+		}
+		if args[0].IsNull() {
+			if moved || len(args) == 1 {
+				return args[0], false, nil
+			}
+			return args[1], true, nil // the first value is the first state
+		}
+	}
+	state, err = executeAggFunc(ua, aggTransition, args, ctx)
+	return state, err == nil, err
+}
+
 // executeAggFunc invokes the state-transition, final or combine function of a
 // user-defined aggregate.  Built-in SQL/PG functions are handled inline;
 // user-defined SQL functions are executed via executeStoredRoutine.
-//
-// A non-nil error means one of two different things; use sfuncRaised to tell
-// them apart before deciding whether to propagate.
 func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, ctx *Context) (Datum, error) {
-	funcName := kind.of(ua)
-	switch strings.ToLower(funcName) {
+	f := lookupAggFunc(ua, kind, ctx)
+	if f.routine != nil {
+		if f.strict && slices.ContainsFunc(args, func(d Datum) bool { return d.IsNull() }) {
+			return NullDatum, nil
+		}
+		return executeStoredRoutine(f.routine, args, ctx, 0)
+	}
+	switch f.name {
 	case "int8inc":
 		// int8inc(int8) → int8+1: counts every row
 		if len(args) >= 1 {
@@ -6648,19 +6525,6 @@ func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, c
 		if len(args) >= 1 {
 			n, _ := datumInt64(args[0])
 			return NewIntDatum(n + 1), nil
-		}
-	case "int4pl", "int8pl":
-		// int4pl/int8pl(int,int) → sum
-		if len(args) == 2 {
-			a, _ := datumInt64(args[0])
-			b, _ := datumInt64(args[1])
-			return NewIntDatum(a + b), nil
-		}
-	case "int2pl":
-		if len(args) == 2 {
-			a, _ := datumInt64(args[0])
-			b, _ := datumInt64(args[1])
-			return NewIntDatum(a + b), nil
 		}
 	case "int2_sum", "int4_sum":
 		// int2_sum/int4_sum(int8, int2/int4) → int8 (numeric.c): NOT strict —
@@ -6708,29 +6572,14 @@ func executeAggFunc(ua *catalog.UserAggregate, kind aggFuncKind, args []Datum, c
 				return NewStringDatum(formatAvgInt8(sum, cnt)), nil
 			}
 		}
-	case "least_accum":
-		// least_accum(int8, int8) → least($1, $2), strict (skip NULLs).
-		// Only handle the scalar form here; the variadic form passes an array
-		// string as args[1] and is handled by the SQL function path below.
-		if len(args) == 2 && (args[1].Kind == KindInt || (args[1].Kind == KindString && len(args[1].StringValue()) > 0 && args[1].StringValue()[0] != '{')) {
-			if args[0].IsNull() {
-				return args[1], nil
-			}
-			if args[1].IsNull() {
-				return args[0], nil
-			}
-			a, _ := datumInt64(args[0])
-			b, _ := datumInt64(args[1])
-			if b < a {
-				return NewIntDatum(b), nil
-			}
-			return NewIntDatum(a), nil
-		}
 	}
-	if r := aggRoutine(ua, kind, len(args), ctx); r != nil {
-		return executeStoredRoutine(r, args, ctx, 0)
+	switch {
+	case f.strict && slices.ContainsFunc(args, func(d Datum) bool { return d.IsNull() }):
+		return NullDatum, nil
+	case f.builtin != nil:
+		return evalExpr(f.builtin, Row(args), ctx)
 	}
-	return NullDatum, &errSFuncNotFound{&ExecError{Code: "42883", Message: fmt.Sprintf("aggregate state function %q does not exist", funcName)}}
+	return NullDatum, &ExecError{Code: "XX000", Message: fmt.Sprintf("cannot call function %d of aggregate %s", kind.of(ua), ua.Name)}
 }
 
 // formatAvgInt8 formats sum/count as a PostgreSQL numeric with 16 decimal places.
@@ -6745,7 +6594,7 @@ func formatAvgInt8(sum, count int64) string {
 // The st.withinGroupElems slice contains one []Datum per input row,
 // where each entry holds the sort-key value(s) from WithinGroupOrderBy.
 // For single-key cases (most common), each inner slice has one element.
-func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Context) (Datum, error) {
+func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Context, compare sortCompare) (Datum, error) {
 	name := strings.ToLower(call.Name)
 	elems := st.withinGroupElems
 	if len(elems) == 0 {
@@ -6783,7 +6632,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if bNull {
 				return !nullsFirst
 			}
-			cmp, err := compareDatumTyped(ai, bi, 0, sk.Expr)
+			cmp, err := compare(sk.Expr, ai, bi)
 			if err != nil || cmp == 0 {
 				continue
 			}
@@ -6810,7 +6659,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 	// based on their final function name (e.g. test_rank uses rank_final → rank).
 	// This handles aggregates created via CREATE AGGREGATE and renamed with ALTER AGGREGATE.
 	if call.UserAgg != nil {
-		ff := strings.ToLower(call.UserAgg.FinalFunc)
+		ff := call.UserAgg.BuiltinFinalFunc()
 		var builtinName string
 		switch ff {
 		case "rank_final":
@@ -6832,7 +6681,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			bc := call
 			bc.Name = builtinName
 			bc.UserAgg = nil
-			return finishWithinGroupAgg(st, bc, ctx)
+			return finishWithinGroupAgg(st, bc, ctx, compare)
 		}
 	}
 
@@ -6952,7 +6801,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		if len(st.withinGroupDirectArgs) > 1 {
 			// Multi-arg rank: tuple comparison against all direct args.
 			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
+				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy, compare) {
 					rank++
 				}
 			}
@@ -6962,7 +6811,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if val.IsNull() {
 					continue
 				}
-				cmp, cerr := compareDatumWithNullsFirst(val, v, call.WithinGroupOrderBy[0].NullsFirst, call.WithinGroupOrderBy[0].Desc, call.WithinGroupOrderBy[0].Expr)
+				cmp, cerr := compareDatumWithNullsFirst(val, v, call.WithinGroupOrderBy[0].NullsFirst, call.WithinGroupOrderBy[0].Desc, call.WithinGroupOrderBy[0].Expr, compare)
 				if cerr != nil {
 					continue
 				}
@@ -6982,10 +6831,10 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 		if len(st.withinGroupDirectArgs) > 1 {
 			// Multi-arg dense_rank: tuple comparison.
 			for _, row := range elems {
-				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy) {
+				if withinGroupTupleLT(row, st.withinGroupDirectArgs, call.WithinGroupOrderBy, compare) {
 					key := ""
 					for _, d := range row {
-						key += datumKey(d) + "|"
+						key += datumKey(d) + "\x00"
 					}
 					seen[key] = struct{}{}
 				}
@@ -6996,12 +6845,12 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 				if val.IsNull() {
 					continue
 				}
-				cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+				cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
 				if cerr != nil {
 					continue
 				}
 				if cmp < 0 {
-					seen[datumKey(val)] = struct{}{}
+					seen[datumKey(exprKeyForm(sortKeyExprAt(call.WithinGroupOrderBy, 0), nil).of(ctx, val))] = struct{}{}
 				}
 			}
 		}
@@ -7019,7 +6868,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+			cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
 			if cerr != nil {
 				continue
 			}
@@ -7045,7 +6894,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			cmp, cerr := compareDatumTyped(val, v, 0, sortKeyExprAt(call.WithinGroupOrderBy, 0))
+			cmp, cerr := compare(sortKeyExprAt(call.WithinGroupOrderBy, 0), val, v)
 			if cerr != nil {
 				continue
 			}
@@ -7064,7 +6913,7 @@ func finishWithinGroupAgg(st aggRuntime, call optimizer.AggregateCall, ctx *Cont
 			if val.IsNull() {
 				continue
 			}
-			k := datumKey(val)
+			k := datumKey(exprKeyForm(sortKeyExprAt(call.WithinGroupOrderBy, 0), nil).of(ctx, val))
 			if _, seen := freq[k]; !seen {
 				order = append(order, k)
 				vals[k] = val
@@ -7296,84 +7145,6 @@ func ctxHashMemMultiplier(ctx *Context) float64 {
 	return f
 }
 
-// arrayTextShape returns the dimension lengths of an array in its text form
-// (`{{1,2},{3,4}}` → [2 2]; `{}` → []), following the first element down
-// each level the way array_in's dims are rectangular. ok is false for a
-// form with explicit lower bounds (`[2:3]={...}`), which carries dimension
-// metadata this text-only representation does not decode here.
-func arrayTextShape(s string) ([]int, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" || s[0] != '{' {
-		return nil, false
-	}
-	var shape []int
-	// counts[d] is the element count of the first array seen at depth d.
-	depth := 0
-	done := map[int]bool{}
-	count := map[int]int{}
-	inQuote, escaped := false, false
-	sawElem := map[int]bool{}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inQuote {
-			switch {
-			case escaped:
-				escaped = false
-			case c == '\\':
-				escaped = true
-			case c == '"':
-				inQuote = false
-			}
-			continue
-		}
-		switch c {
-		case '"':
-			inQuote = true
-			sawElem[depth] = true
-		case '{':
-			if depth > 0 {
-				sawElem[depth] = true
-			}
-			depth++
-		case '}':
-			if sawElem[depth] && !done[depth] {
-				count[depth]++
-				done[depth] = true
-			}
-			depth--
-		case ',':
-			if !done[depth] {
-				count[depth]++
-			}
-		default:
-			if c != ' ' {
-				sawElem[depth] = true
-			}
-		}
-	}
-	for d := 1; ; d++ {
-		n, ok := count[d]
-		if !ok || n == 0 {
-			break
-		}
-		shape = append(shape, n)
-	}
-	return shape, true
-}
-
-// sameArrayShape reports whether two dimension lists are identical.
-func sameArrayShape(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // reuseRowLen is r resliced to n cells when it has the capacity, otherwise a
 // new row; every cell is the caller's to overwrite.
 func reuseRowLen(r Row, n int) Row {
@@ -7406,7 +7177,7 @@ func (o *joinOp) probeIntKeyDatum(node int32, probeSlot TupleSlot, keySlot SlotV
 		// 0 (a child that reveals it only with its first row) is not cached.
 		o.probeKeyColSet = true
 		o.probeKeyCol = -1
-		if !probeKeyColDisabled && !o.probeKeyTrim[0] && node != noExpr && node >= 0 && int(node) < len(o.execExprs) &&
+		if !probeKeyColDisabled && o.probeKeyForm[0] == (keyForm{}) && node != noExpr && node >= 0 && int(node) < len(o.execExprs) &&
 			o.execExprs[node].Kind == ExprColumnRef {
 			idx := int(int32(binary.LittleEndian.Uint32(o.execExprs[node].payload[:])))
 			if o.plan.BuildLeft {
@@ -7433,7 +7204,7 @@ func (o *joinOp) probeIntKeyDatum(node int32, probeSlot TupleSlot, keySlot SlotV
 			return *d, true, nil
 		}
 	}
-	return o.evalHashKeyDatumSlot(node, o.probeKeyTrim[0], keySlot)
+	return o.evalHashKeyDatumSlot(node, o.probeKeyForm[0], keySlot)
 }
 
 // finishIntervalSumAvg is interval_sum / interval_avg (timestamp.c) over the

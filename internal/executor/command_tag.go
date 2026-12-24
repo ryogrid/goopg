@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"strings"
+
 	"github.com/goopg/goopg/internal/parser"
 )
 
@@ -176,8 +178,8 @@ func StmtCommandTag(stmt parser.Stmt) (string, bool) {
 	case *parser.DropFunctionStmt:
 		return "DROP FUNCTION", true
 	case *parser.DropProcedureStmt:
-		if v.ObjKind == "routine" {
-			return "DROP ROUTINE", true
+		if v.ObjKind != "" {
+			return "DROP " + strings.ToUpper(v.ObjKind), true
 		}
 		return "DROP PROCEDURE", true
 	case *parser.CreateTriggerStmt:
@@ -269,7 +271,6 @@ var dropCompatTags = map[string]string{
 	"foreign table":             "DROP FOREIGN TABLE",
 	"foreign-data wrapper":      "DROP FOREIGN DATA WRAPPER",
 	"user mapping":              "DROP USER MAPPING",
-	"aggregate":                 "DROP AGGREGATE",
 	"operator class":            "DROP OPERATOR CLASS",
 	"operator family":           "DROP OPERATOR FAMILY",
 	"operator":                  "DROP OPERATOR",

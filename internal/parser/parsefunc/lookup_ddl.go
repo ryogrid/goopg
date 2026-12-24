@@ -234,6 +234,9 @@ func (c *Catalog) LookupFuncWithArgs(kind string, name parser.ObjectName, args [
 // statementType is LookupTypeNameOid.
 func (c *Catalog) statementType(t parser.ColumnType) (uint32, error) {
 	typ := catalog.Type{Name: t.Name, IsArray: t.IsArray}
+	if t.Schema == "" && t.Name == "char" && len(t.Args) > 0 {
+		typ.Name = "bpchar" // not "char"
+	}
 	if t.Schema != "" {
 		if c.cat != nil && !c.cat.SchemaExists(t.Schema, c.db) {
 			return 0, &Error{Code: "3F000", Message: fmt.Sprintf("schema \"%s\" does not exist", t.Schema)}
@@ -254,6 +257,26 @@ func (c *Catalog) statementType(t parser.ColumnType) (uint32, error) {
 func (c *Catalog) CheckTypeName(t parser.ColumnType) error {
 	_, err := c.statementType(t)
 	return err
+}
+
+// StoredTypeName is a type in the way goopg's catalog entries spell it.
+func (c *Catalog) StoredTypeName(t parser.ColumnType) (string, error) {
+	oid, err := c.statementType(t)
+	if err != nil {
+		return "", err
+	}
+	typ := c.Type(oid)
+	if typ == nil {
+		return t.Name, nil
+	}
+	name, suffix := typ.Name, ""
+	if elem := c.Type(typ.Elem); t.IsArray && elem != nil {
+		typ, name, suffix = elem, elem.Name, "[]"
+	}
+	if typ.OID >= catalog.FirstUserOID {
+		name = typ.Schema + "." + name
+	}
+	return name + suffix, nil
 }
 
 // FunctionSignature is funcname_signature_string of the function under a name.

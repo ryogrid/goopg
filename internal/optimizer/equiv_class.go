@@ -289,23 +289,18 @@ func inferEqualitiesClosure(conjuncts []Expr, emitTransitive bool) []Expr {
 // isColumnRefConstEquality recognises `col = const` and `const = col`, the
 // shape that makes an equivalence class `ec_has_const` upstream.
 //
-// Constant-ness is `isConstExpr` (selectivity.go), reused rather than
-// re-written: it already means "a literal the planner may reason about", and a
-// second hand-written Expr switch is the defect class
-// TestExprSwitchInventoryIsPinned exists to catch — it caught this one.
-//
-// The narrowness matters. Only a literal is propagated, so a volatile or
-// parameterised expression is never duplicated onto another relation where it
-// would be evaluated a second time and might not agree with itself.
+// Only a literal or a parameter of the statement is propagated: a volatile
+// expression must not be evaluated a second time for another relation, where it
+// might not agree with itself.
 func isColumnRefConstEquality(e Expr) (*ColumnRef, Expr, bool) {
 	bo, ok := e.(*BinaryOp)
 	if !ok || bo.Op != parser.OpEq {
 		return nil, nil, false
 	}
-	if cr, isCol := bo.Left.(*ColumnRef); isCol && isConstExpr(bo.Right) {
+	if cr, isCol := bo.Left.(*ColumnRef); isCol && isEquivalenceConst(bo.Right) {
 		return cr, bo.Right, true
 	}
-	if cr, isCol := bo.Right.(*ColumnRef); isCol && isConstExpr(bo.Left) {
+	if cr, isCol := bo.Right.(*ColumnRef); isCol && isEquivalenceConst(bo.Left) {
 		return cr, bo.Left, true
 	}
 	return nil, nil, false

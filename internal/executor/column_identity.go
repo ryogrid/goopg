@@ -118,6 +118,20 @@ func (o *ddlOp) markIdentity(tbl *catalog.Table, column string, identity, always
 	return nil
 }
 
+// dropPartitionIdentity takes the identity columns from a partition that is
+// detached; the sequence is that of the parent.
+func (o *ddlOp) dropPartitionIdentity(part *catalog.Table) error {
+	for _, c := range part.Columns {
+		if c.Dropped || !c.IdentityColumn {
+			continue
+		}
+		if err := o.markIdentity(part, c.Name, false, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func notIdentityColumn(tbl *catalog.Table, column string) error {
 	return &ExecError{Code: "55000", Message: fmt.Sprintf("column \"%s\" of relation \"%s\" is not an identity column", column, tbl.Name)}
 }

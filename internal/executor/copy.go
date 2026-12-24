@@ -213,6 +213,7 @@ func runCopyToCore(ctx *Context, plan *optimizer.Copy, emit func([]byte) error) 
 // Binary path: the wire layer accumulates CopyData payloads and calls PushBinaryData.
 type CopyFromExecutor struct {
 	coerced []bool // the columns insertSourceRow coerces
+	ignore  *copyIgnore
 	leaves routedLeaves
 	ctx    *Context
 	plan   *optimizer.Copy
@@ -463,9 +464,12 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		}
 	}
 
-	foreign, err := beginForeignCopy(ctx, plan)
-	if err != nil {
-		return nil, err
+	var foreign *foreignCopy
+	if !optimizer.CopyFreeze(plan.Options) {
+		var err error
+		if foreign, err = beginForeignCopy(ctx, plan); err != nil {
+			return nil, err
+		}
 	}
 
 	c := &CopyFromExecutor{
@@ -484,6 +488,7 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 		srcEnc:           srcEnc,
 		multiInsert:      !plan.WhereVolatile && copyUsesMultiInsert(ctx, plan.Table, cols, missing),
 	}
+	c.ignore = copyIgnoreFrom(plan.Options)
 	c.beginForeignRoute()
 	return c, nil
 }
@@ -495,6 +500,9 @@ func newCopyFromExecutor(ctx *Context, plan *optimizer.Copy) (*CopyFromExecutor,
 // Finish at end-of-stream to catch a record left unterminated.
 func (c *CopyFromExecutor) PushLine(line []byte) error {
 	c.lineNo++
+	if err := c.refuseFreeze(); err != nil {
+		return err
+	}
 	if c.headerPending {
 		// HEADER on input discards the first line (copyfromparse.c
 		// NextCopyFrom, cstate->cur_lineno == 1 arm). Applies to TEXT
@@ -521,7 +529,19 @@ func (c *CopyFromExecutor) PushLine(line []byte) error {
 	var src Row
 	var defMask []bool
 	var err error
-	if c.format.hasDefault {
+	if c.ignore != nil {
+		def := (*string)(nil)
+		if c.format.hasDefault {
+			def = &c.format.defaultStr
+		}
+		var fields []copyField
+		if len(c.plan.ColumnIndex) > 0 {
+			fields, err = splitCopyTextFieldsDefault(line, delim, c.format.nullStr, def)
+		}
+		if err == nil {
+			return c.pushFields(fields)
+		}
+	} else if c.format.hasDefault {
 		src, defMask, err = decodeCopyTextRowDefaults(line, c.listedColumns(), delim, c.format.nullStr, c.format.defaultStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
 	} else {
 		src, err = DecodeCopyTextRowDelim(line, c.listedColumns(), delim, c.format.nullStr, timeZoneFromCtx(c.ctx), dateInputFromCtx(c.ctx).order)
@@ -606,6 +626,15 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 		return nil
 	}
 	c.csvPartial = c.csvPartial[:0]
+	if c.ignore != nil && len(c.plan.ColumnIndex) > 0 {
+		c.line = trimCopyLineCR(line)
+		c.lineLen = len(c.line)
+		fields, err := parseCopyCsvFields(c.line, c.format)
+		if err != nil {
+			return c.decodeError(err)
+		}
+		return c.pushFields(fields)
+	}
 	if err != nil {
 		c.line = trimCopyLineCR(line)
 		return c.decodeError(err)
@@ -620,6 +649,9 @@ func (c *CopyFromExecutor) pushCsvLine(line []byte) error {
 // upstream raises as `unterminated CSV quoted field`.
 func (c *CopyFromExecutor) Finish() error {
 	if err := checkInterrupts(c.ctx); err != nil {
+		return err
+	}
+	if err := c.refuseFreeze(); err != nil {
 		return err
 	}
 	if len(c.csvPartial) > 0 {
@@ -665,6 +697,7 @@ func (c *CopyFromExecutor) endStatement() error {
 		}
 		c.rowsIn += n
 	}
+	c.ignore.reportSkipped(c.ctx)
 	saved := c.ctx.afterTrigQuery
 	c.ctx.afterTrigQuery = &c.after
 	err := fireAfterTriggerQuery(c.ctx, &c.after)
@@ -745,7 +778,7 @@ func (c *CopyFromExecutor) insertSourceRow(src Row, defMask []bool) error {
 		}
 	}
 	if err := coerceRowForConstraintChecks(c.cols, row, func(i int) bool { return c.coerced[i] }, c.ctx, c.plan.Pos()); err != nil {
-		return err
+		return c.inputError(err)
 	}
 
 	return c.storeCopyRow(row)
@@ -849,6 +882,11 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		}
 	}
 	if c.foreign != nil {
+		if c.plan.Table.PartitionParentOID != 0 {
+			if err := checkPartitionConstraint(c.ctx, c.plan.Table, c.cols, row, nil); err != nil {
+				return err
+			}
+		}
 		return c.storeForeignRow(row)
 	}
 
@@ -877,7 +915,7 @@ func (c *CopyFromExecutor) storeCopyRow(row Row) error {
 		// Domain NOT NULL / CHECK constraint enforcement for domain-typed
 		// columns.
 		if err := checkDomainConstraintsForRow(c.ctx, c.cols, row); err != nil {
-			return err
+			return c.inputError(err)
 		}
 	}
 
@@ -981,7 +1019,7 @@ func (c *CopyFromExecutor) storeRoutedRow(row Row) error {
 	if err := checkRoutedRow(c.ctx, c.plan.Table, leaf, leafRow); err != nil {
 		return err
 	}
-	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow); err != nil {
+	if err := checkRowConstraintsForWrite(c.ctx, leaf, leaf.Columns, leafRow, func(*catalog.Column) bool { return true }); err != nil {
 		return err
 	}
 	if err := checkUniqueIndexesForInsert(c.ctx, leaf, leaf.Columns, leafRow, c.plan.Pos()); err != nil {

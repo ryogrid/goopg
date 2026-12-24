@@ -2,37 +2,29 @@ package parser
 
 import "strings"
 
-// operatorArgType is LEFTARG or RIGHTARG of CREATE OPERATOR.
+// operatorArgType is LEFTARG or RIGHTARG of CREATE OPERATOR. A type modifier is
+// read and dropped, as in PostgreSQL.
 func (p *parser) operatorArgType() string {
-	word := func() (string, bool) {
-		switch t := p.cur(); t.Kind {
-		case TokenQuotedIdent:
-			p.advance()
-			return `"` + strings.ReplaceAll(t.Value, `"`, `""`) + `"`, true
-		case TokenIdent, TokenKeyword:
-			p.advance()
-			return t.Value, true
-		}
-		return "", false
+	start := p.idx
+	t, err := p.parseColumnType()
+	if err != nil {
+		p.idx = start
+		return ""
 	}
-	var words []string
-	for {
-		w, ok := word()
-		if !ok {
-			break
+	quote := func(s string) string {
+		if s == strings.ToLower(s) && !strings.ContainsAny(s, `".`) {
+			return s
 		}
-		if p.acceptSymbol(".") {
-			name, _ := word()
-			w += "." + name
-		}
-		words = append(words, w)
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
-	name := strings.Join(words, " ")
-	if p.acceptSymbol("[") {
-		if p.cur().Kind == TokenIntLit {
-			p.advance()
-		}
-		p.acceptSymbol("]")
+	name := quote(t.Name)
+	if t.Name == "char" && len(t.Args) == 0 {
+		name = `"char"`
+	}
+	if t.Schema != "" {
+		name = quote(t.Schema) + "." + name
+	}
+	if t.IsArray {
 		name += "[]"
 	}
 	return name

@@ -300,10 +300,7 @@ func adjustGroupPathkeysForGroupAgg(s *parser.SelectStmt, ctx *resolveContext, g
 func orderedAggPresearchPathkeys(fc *parser.FuncCall, s *parser.SelectStmt, ctx *resolveContext) ([]PathKey, bool) {
 	items := make([]presearchSortItem, 0, len(fc.OrderBy)+len(fc.Args))
 	for _, sb := range fc.OrderBy {
-		if sb.UsingOp != "" {
-			return nil, false
-		}
-		items = append(items, presearchSortItem{expr: sb.Expr, desc: sb.Desc, nullsFirst: sortByNullsFirst(sb)})
+		items = append(items, presearchSortItem{expr: sb.Expr, desc: sb.Desc, nullsFirst: sortByNullsFirst(sb), using: usingOf(sb)})
 	}
 	if fc.Distinct {
 		for _, a := range fc.Args {
@@ -324,7 +321,10 @@ func orderedAggPresearchPathkeys(fc *parser.FuncCall, s *parser.SelectStmt, ctx 
 		if !ok {
 			return nil, false
 		}
-		pk := PathKey{Expr: col, SortAsc: !it.desc, NullsFirst: it.nullsFirst}
+		pk, ok := it.pathKey(col, ctx)
+		if !ok {
+			return nil, false
+		}
 		if pathkeyRedundantIn(pk, keys) {
 			continue
 		}
@@ -364,6 +364,24 @@ type presearchSortItem struct {
 	expr       parser.Expr
 	desc       bool
 	nullsFirst bool
+	using      *parser.SortBy // the item, if it has USING
+}
+
+func usingOf(sb parser.SortBy) *parser.SortBy {
+	if sb.UsingOp == "" {
+		return nil
+	}
+	return &sb
+}
+
+// pathKey is the item as a pathkey; col is its column. An operator that is no
+// ordering operator is reported when the ORDER BY is planned.
+func (it presearchSortItem) pathKey(col Expr, ctx *resolveContext) (PathKey, bool) {
+	if it.using == nil {
+		return PathKey{Expr: col, SortAsc: !it.desc, NullsFirst: it.nullsFirst}, true
+	}
+	k, err := sortKey(ctx.cat, *it.using, col)
+	return PathKey{Expr: k.Expr, SortAsc: !k.Desc, NullsFirst: k.NullsFirst}, err == nil
 }
 
 // defaultSortItem is a clause item with no direction of its own — a GROUP BY
@@ -383,18 +401,11 @@ func defaultSortItem(e parser.Expr) presearchSortItem {
 func sortClauseItems(s *parser.SelectStmt) []presearchSortItem {
 	items := make([]presearchSortItem, 0, len(s.OrderBy))
 	for _, sb := range s.OrderBy {
-		if sb.UsingOp != "" {
-			// `ORDER BY x USING op` names an ordering operator goopg cannot
-			// map to an index's ASC/DESC. STOP rather than guess: a pathkey
-			// list is a PREFIX contract, so an unexpressible key truncates it
-			// (the same rule `buildIndexPathkeys` applies to an unnameable
-			// index column).
-			break
-		}
 		items = append(items, presearchSortItem{
 			expr:       sb.Expr,
 			desc:       sb.Desc,
 			nullsFirst: sortByNullsFirst(sb),
+			using:      usingOf(sb),
 		})
 	}
 	return items
@@ -569,10 +580,7 @@ func windowClauseItems(s *parser.SelectStmt) []presearchSortItem {
 		items = append(items, defaultSortItem(p))
 	}
 	for _, ob := range w.OrderBy {
-		if ob.UsingOp != "" {
-			break
-		}
-		items = append(items, presearchSortItem{expr: ob.Expr, desc: ob.Desc, nullsFirst: sortByNullsFirst(ob)})
+		items = append(items, presearchSortItem{expr: ob.Expr, desc: ob.Desc, nullsFirst: sortByNullsFirst(ob), using: usingOf(ob)})
 	}
 	return items
 }
@@ -606,7 +614,10 @@ func presearchPathkeys(items []presearchSortItem, s *parser.SelectStmt, ctx *res
 		if !ok {
 			return keys, true
 		}
-		pk := PathKey{Expr: col, SortAsc: !it.desc, NullsFirst: it.nullsFirst}
+		pk, ok := it.pathKey(col, ctx)
+		if !ok {
+			break
+		}
 		// `make_pathkeys_for_sortclauses` appends only a non-redundant key.
 		// The search drops the keys that its equivalence classes make redundant.
 		if pathkeyRedundantIn(pk, keys) {
