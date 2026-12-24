@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -243,7 +242,7 @@ func (s *searchCtx) indexedKey(ri *restrictInfo, rel RelSet) bool {
 		}
 		for _, idx := range plannerIndexes(s.cat, tbl) {
 			for _, col := range idx.Columns {
-				if strings.EqualFold(col, cr.Name) {
+				if col == cr.Name {
 					return true
 				}
 			}

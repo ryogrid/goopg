@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -419,7 +418,7 @@ func bindParamProbe(what string, probe Node, idxPath *Path, outerLay outputLayou
 		name := idxPath.IndexInfo.Columns[c.indexCol]
 		col := -1
 		for j, sc := range out {
-			if strings.EqualFold(sc.Name, name) {
+			if sc.Name == name {
 				col = j
 				break
 			}

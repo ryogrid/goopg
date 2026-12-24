@@ -681,7 +681,7 @@ func btIndexOpClassComparator(idx *catalog.Index, im *catalog.InMemory, ctx *Con
 		}
 		var col *catalog.Column
 		for j := range idx.Table.Columns {
-			if strings.EqualFold(idx.Table.Columns[j].Name, name) {
+			if idx.Table.Columns[j].Name == name {
 				col = &idx.Table.Columns[j]
 				break
 			}

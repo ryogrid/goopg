@@ -558,6 +558,9 @@ func (p *ddlPermissions) check(stmt parser.Stmt) error {
 		if s.Action == "owner" {
 			return p.changeOwner(obj, s.NewOwner)
 		}
+		if s.Action == "schema" && obj != nil {
+			return p.setTypeSchema(obj, s.NewName)
+		}
 		return p.owns(obj)
 	case *parser.DropTypeStmt:
 		return p.dropNamed("type", s.Names, nil, "")
@@ -880,6 +883,13 @@ func (p *ddlPermissions) alterTable(s *parser.AlterTableStmt) error {
 	return nil
 }
 
+func (p *ddlPermissions) setTypeSchema(obj *ownedObject, schema string) error {
+	if err := p.owns(obj); err != nil {
+		return err
+	}
+	return p.o.lookupCreationNamespace(p.d, schema)
+}
+
 func (p *ddlPermissions) alterType(s *parser.AlterTypeStmt) error {
 	obj := p.named("type", parser.ObjectName{Schema: s.Schema, Name: s.Name}, nil, "")
 	if obj == nil {
@@ -887,6 +897,9 @@ func (p *ddlPermissions) alterType(s *parser.AlterTypeStmt) error {
 	}
 	if s.NewOwner != "" {
 		return p.changeOwner(obj, s.NewOwner)
+	}
+	if s.NewSchema != "" {
+		return p.setTypeSchema(obj, s.NewSchema)
 	}
 	if s.AddAttrName != "" || s.RenameAttrOld != "" || s.DropAttrName != "" || s.AlterAttrName != "" || len(s.AttrCmds) > 0 {
 		// The attributes are columns of a relation.

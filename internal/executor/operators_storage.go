@@ -996,7 +996,7 @@ func validateInheritedColumnTypes(im *catalog.InMemory, parent, child *catalog.T
 			if child.Columns[i].Dropped {
 				continue
 			}
-			if strings.EqualFold(child.Columns[i].Name, pc.Name) {
+			if child.Columns[i].Name == pc.Name {
 				cc = &child.Columns[i]
 				break
 			}
@@ -1167,7 +1167,7 @@ func (o *seqScanOp) extractGinSearchKeys(colName string) ([]string, bool) {
 	}
 	// `col @> array[...]`: Left is the gin column, Right is the constant array.
 	lc, lok := bin.Left.(*optimizer.ColumnRef)
-	if !lok || !strings.EqualFold(lc.Name, colName) {
+	if !lok || lc.Name != colName {
 		return nil, false
 	}
 	d, err := evalExpr(bin.Right, nil, o.ctx)
@@ -3246,12 +3246,12 @@ func remapRowForPartition(parentCols, childCols []catalog.Column, row Row) Row {
 	byName := make(map[string]Datum, len(parentCols))
 	for i, c := range parentCols {
 		if i < len(row) {
-			byName[strings.ToLower(c.Name)] = row[i]
+			byName[c.Name] = row[i]
 		}
 	}
 	out := make(Row, len(childCols))
 	for i, c := range childCols {
-		if v, ok := byName[strings.ToLower(c.Name)]; ok {
+		if v, ok := byName[c.Name]; ok {
 			out[i] = v
 		} else {
 			out[i] = NullDatum
@@ -3268,7 +3268,7 @@ func partitionColOrderMatches(parentCols, childCols []catalog.Column) bool {
 		return false
 	}
 	for i := range parentCols {
-		if !strings.EqualFold(parentCols[i].Name, childCols[i].Name) {
+		if parentCols[i].Name != childCols[i].Name {
 			return false
 		}
 	}
@@ -3334,7 +3334,7 @@ func evalPartitionKeyExpr(expr parser.Expr, cols []catalog.Column, row Row) (Dat
 	switch x := expr.(type) {
 	case *parser.ColumnRef:
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, x.Column) {
+			if col.Name == x.Column {
 				if i < len(row) {
 					return row[i], nil
 				}
@@ -4631,7 +4631,7 @@ func (o *updateOp) childFKsToRecheck() []catalog.ForeignKey {
 		for _, fc := range fk.Columns {
 			idx := -1
 			for i, col := range tbl.Columns {
-				if strings.EqualFold(col.Name, fc) {
+				if col.Name == fc {
 					idx = i
 					break
 				}
@@ -4791,7 +4791,7 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 				Message: fmt.Sprintf("UPDATE pg_database is only supported for the datconnlimit column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -4884,7 +4884,7 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 				Message: fmt.Sprintf("UPDATE pg_amproc is only supported for the amproc column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -5050,15 +5050,9 @@ func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
 }
 
 // tryPgClassCatalogDelete handles `DELETE FROM pg_class WHERE { relname = '<rel>'
-// | oid = <n> }` as a transaction-deferred table drop (intra-grant-inplace perm
-// 10). PostgreSQL's heap_delete on the pg_class tuple stamps its delete xmax and
-// keeps the row visible until the deleting transaction commits; a concurrent
-// rowmark or in-place updater waits on that xmax, then finds the tuple gone once
-// the delete commits. goopg has no pg_class heap, so we record the deleting
-// transaction's writer XID as the pg_class delete xmax (a concurrent
-// SELECT … FOR UPDATE waits on it via waitTablePendingDrop) and defer the actual
-// catalog removal to COMMIT (the relation stays visible to other sessions until
-// then). Returns handled=true when the delete targeted pg_class and was applied
+// | oid = <n> }` as a drop of the table (intra-grant-inplace perm
+// 10). A concurrent SELECT … FOR UPDATE of the row waits for the transaction
+// (waitTablePendingDrop). Returns handled=true when the delete targeted pg_class and was applied
 // (or matched no live relation); false to fall through to the generic delete.
 // Design 0118-0117.
 func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
@@ -5069,9 +5063,8 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	// Deferral requires an explicit transaction block — outside one (autocommit)
-	// no spec exercises this, so fall through to the generic (no-op) path rather
-	// than dropping the relation out from under the virtual catalog.
+	// Outside a transaction block, fall through to the generic (no-op) path
+	// rather than dropping the relation out from under the virtual catalog.
 	bsess, isBasic := o.ctx.Session.(*BasicSession)
 	if !isBasic || !bsess.InExplicitTransaction() {
 		return false, nil
@@ -5087,17 +5080,14 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 	if !found || tbl == nil {
 		return true, nil // already gone → 0 rows affected
 	}
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
+	done := recordCatalogChanges(o.ctx, false)
+	err := (&ddlOp{ctx: o.ctx}).dropTableByRef(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl)
+	if conflict := done(); err == nil {
+		err = conflict
+	}
+	if err != nil {
 		return false, err
 	}
-	// Record the pg_class delete xmax BEFORE deferring so a concurrent rowmark
-	// that records itself and then waits (waitTablePendingDrop) observes our XID.
-	im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
-	bsess.AddPendingTableDrop(PendingTableDrop{
-		Name:           parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name},
-		Table:          tbl,
-		SavepointDepth: bsess.SavepointDepth(),
-	})
 	o.rowsAffected++
 	return true, nil
 }
@@ -5696,7 +5686,7 @@ func indexRowKeyValuesOpt(idx *catalog.Index, cols []catalog.Column, row Row, ke
 		var col *catalog.Column
 		var colOrd int
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				col = &cols[i]
 				colOrd = i
 				break
@@ -5849,7 +5839,7 @@ func encodeExprIndexKey(ctx *Context, idx *catalog.Index, tbl *catalog.Table, ro
 			var col *catalog.Column
 			var colOrd int
 			for j := range tbl.Columns {
-				if strings.EqualFold(tbl.Columns[j].Name, colName) {
+				if tbl.Columns[j].Name == colName {
 					col = &tbl.Columns[j]
 					colOrd = j
 					break
@@ -5902,7 +5892,7 @@ func rowHasNullKeyColumn(idx *catalog.Index, cols []catalog.Column, row Row) boo
 			continue
 		}
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				if row[i].IsNull() {
 					return true
 				}
@@ -5928,7 +5918,7 @@ func nndKeyColumnsEqual(idx *catalog.Index, cols []catalog.Column, oldRow, newRo
 		ord := -1
 		var col *catalog.Column
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) {
+			if cols[i].Name == idxColName {
 				ord = i
 				col = &cols[i]
 				break
@@ -5972,7 +5962,7 @@ func nndDetail(ctx *Context, idx *catalog.Index, cols []catalog.Column, row Row)
 		colNames = append(colNames, pgQuoteIdent(idxCol))
 		val := "null"
 		for i, col := range cols {
-			if strings.EqualFold(col.Name, idxCol) && i < len(row) {
+			if col.Name == idxCol && i < len(row) {
 				if !row[i].IsNull() {
 					val = detailValueText(ctx, col.Type, row[i])
 				}
@@ -6035,7 +6025,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 		var candVal Datum
 		foundCand := false
 		for i := range cols {
-			if strings.EqualFold(cols[i].Name, idxColName) && i < len(row) {
+			if cols[i].Name == idxColName && i < len(row) {
 				candVal = row[i]
 				foundCand = true
 				break
@@ -6062,7 +6052,7 @@ func resolveNNDKeyColsFromRow(tbl *catalog.Table, idx *catalog.Index, cols []cat
 // and *catalog.Column (case-insensitive), or (-1, nil) if absent.
 func nndTableColumn(tbl *catalog.Table, name string) (int, *catalog.Column) {
 	for j := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[j].Name, name) {
+		if tbl.Columns[j].Name == name {
 			return j, &tbl.Columns[j]
 		}
 	}
@@ -6697,11 +6687,11 @@ func buildUniqueConstraintDetail(ctx *Context, idx *catalog.Index, cols []catalo
 func buildInheritColMap(parentCols, childCols []catalog.Column) []int {
 	childByName := make(map[string]int, len(childCols))
 	for i, c := range childCols {
-		childByName[strings.ToLower(c.Name)] = i
+		childByName[c.Name] = i
 	}
 	m := make([]int, len(parentCols))
 	for i, pc := range parentCols {
-		if ci, ok := childByName[strings.ToLower(pc.Name)]; ok {
+		if ci, ok := childByName[pc.Name]; ok {
 			m[i] = ci
 		} else {
 			m[i] = -1
@@ -6730,11 +6720,11 @@ func remapChildRowToParent(childRow Row, colMap []int) Row {
 func remapParentRowToChild(parentRow Row, childRaw Row, parentCols, childCols []catalog.Column) Row {
 	parentByName := make(map[string]int, len(parentCols))
 	for i, pc := range parentCols {
-		parentByName[strings.ToLower(pc.Name)] = i
+		parentByName[pc.Name] = i
 	}
 	out := make(Row, len(childCols))
 	for ci, cc := range childCols {
-		if pi, ok := parentByName[strings.ToLower(cc.Name)]; ok {
+		if pi, ok := parentByName[cc.Name]; ok {
 			out[ci] = parentRow[pi]
 		} else if ci < len(childRaw) {
 			out[ci] = childRaw[ci]

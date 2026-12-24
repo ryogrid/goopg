@@ -3,7 +3,6 @@ package executor
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -34,8 +33,7 @@ type foundRoutine struct {
 
 func (f *namedFunction) builtin() bool { return f.r == nil && f.agg == nil }
 
-// functionCatalog looks functions up for a statement about them. One that the
-// transaction has dropped stays in the registry until the commit.
+// functionCatalog looks functions up for a statement about them.
 func functionCatalog(ctx *Context) *parsefunc.Catalog {
 	cat := ctxPlanCatalogBase(ctx)
 	if sp, ok := cat.(*catalog.SearchPathCatalog); !ok || sp.FindsAnywhere() {
@@ -43,13 +41,7 @@ func functionCatalog(ctx *Context) *parsefunc.Catalog {
 		sp.DBOid = ctx.CurrentDatabaseOid
 		cat = sp
 	}
-	c := parsefunc.NewCatalog(cat)
-	if s, ok := ctx.Session.(*BasicSession); ok && len(s.deferRoutineDrops) > 0 {
-		c.Dropped = func(oid uint32) bool {
-			return slices.ContainsFunc(s.deferRoutineDrops, func(d DeferredRoutineDrop) bool { return d.Routine != nil && d.Routine.OID == oid })
-		}
-	}
-	return c
+	return parsefunc.NewCatalog(cat)
 }
 
 // lookupFuncWithArgs is LookupFuncWithArgs. args is nil when the statement has no
@@ -188,9 +180,9 @@ func (o *ddlOp) dropRoutines(kind string, items []parser.DropFunctionItem, ifExi
 			return &ExecError{Code: "2BP01", Message: fmt.Sprintf("cannot drop function %s because it is required by the database system",
 				o.functionSignature(f.oid, it.Name.Name))}
 		case f.agg != nil:
-			roots = append(roots, d.dropAggregateObject(o, f.agg))
+			roots = append(roots, d.dropAggregateObject(f.agg))
 		default:
-			roots = append(roots, d.dropRoutineRoot(o, f.r))
+			roots = append(roots, d.dropFunctionObject(o, f.r))
 		}
 	}
 	if len(roots) == 0 {
@@ -214,26 +206,6 @@ func (o *ddlOp) functionKind(f *namedFunction) byte {
 	return 'f'
 }
 
-// dropRoutineRoot is a function that a statement drops. In a transaction block
-// it stays until the commit, since other sessions can call it until then; an
-// extension's script must not find it any more.
-func (d *foreignDDL) dropRoutineRoot(o *ddlOp, r *catalog.Routine) *dropObject {
-	obj := d.dropFunctionObject(o, r)
-	now := obj.drop
-	obj.drop = func() error {
-		if s, ok := o.ctx.Session.(*BasicSession); ok && s.InExplicitTransaction() && o.ctx.CurrentExtension == 0 {
-			s.AddDeferredRoutineDrop(DeferredRoutineDrop{Routine: r, SavepointDepth: s.SavepointDepth()})
-			return nil
-		}
-		if err := now(); err != nil {
-			return err
-		}
-		funcStats.dropFunction(r.OID)
-		return nil
-	}
-	return obj
-}
-
 // aggregateNamed finds an aggregate through the search path, which the registry
 // does not know: it has one aggregate of a name.
 func (o *ddlOp) aggregateNamed(name parser.ObjectName) (*catalog.UserAggregate, bool) {
@@ -250,18 +222,6 @@ func (o *ddlOp) aggregateNamed(name parser.ObjectName) (*catalog.UserAggregate, 
 		return nil, false
 	}
 	return a, true
-}
-
-func (d *foreignDDL) dropAggregateObject(o *ddlOp, a *catalog.UserAggregate) *dropObject {
-	return &dropObject{class: depClassProc, oid: a.OID, desc: d.aggregateMember(a).desc,
-		deps: func() []*dropObject { return nil },
-		drop: func() error {
-			if !d.im.DropUserAggregate(catalog.AggregateLookupName(parser.ObjectName{Schema: d.im.SchemaNameForOID(a.NamespaceOID), Name: a.Name})) {
-				return concurrentUpdate()
-			}
-			deleteAggregateCatalogRows(d.ctx, a.OID)
-			return nil
-		}}
 }
 
 // functionSignature is funcname_signature_string of a function under a name.

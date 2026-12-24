@@ -145,8 +145,26 @@ func (c *Catalog) FormatTypeBE(oid uint32) string {
 	return s
 }
 
+// DomainReference is the name by which goopg finds a domain, or the array of
+// one, among those of all schemas; "" for any other type.
+func (c *Catalog) DomainReference(oid uint32) string {
+	if c.mem == nil || oid < FirstGenbkiObjectID {
+		return ""
+	}
+	if d, ok := c.mem.LookupDomainByOID(oid); ok {
+		return c.mem.DomainReference(d)
+	}
+	if d, ok := c.mem.LookupDomainByArrayOID(oid); ok {
+		return c.mem.DomainReference(d) + "[]"
+	}
+	return ""
+}
+
 // GoopgTypeName is the name goopg's planner and executor use for a type.
 func (c *Catalog) GoopgTypeName(oid uint32) string {
+	if name := c.DomainReference(oid); name != "" {
+		return name
+	}
 	t := c.Type(oid)
 	if t == nil {
 		Fail("type of an operand")

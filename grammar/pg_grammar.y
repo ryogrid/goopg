@@ -111,6 +111,8 @@
 %type <node>	alter_seq_opt seq_change identity_change alter_type_action alter_domain_action opt_enum_pos attr_cmd
 %type <nodes>	attr_cmd_list
 %type <strs>	type_set_list type_set_elem
+%type <topts>	type_opt_list type_opt type_opt_value
+%type <str>	type_opt_name
 %type <str>	type_set_arg
 %type <node>	ext_opt
 %type <expr>	opt_policy_using opt_policy_check

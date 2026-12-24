@@ -470,7 +470,7 @@ func indexKeyEnforced(c Expr, idx *catalog.Index, key Expr, keys []Expr) bool {
 			continue
 		}
 		for i, k := range bound {
-			if i < len(idx.Columns) && strings.EqualFold(idx.Columns[i], cr.Name) && exprEqual(k, side[1]) {
+			if i < len(idx.Columns) && idx.Columns[i] == cr.Name && exprEqual(k, side[1]) {
 				return true
 			}
 		}
@@ -1063,7 +1063,7 @@ func indexRangeBoundSelectivity(tbl *catalog.Table, idx *catalog.Index, nEq int,
 	}
 	colIdx := -1
 	for i, c := range tbl.Columns {
-		if strings.EqualFold(c.Name, idx.Columns[nEq]) {
+		if c.Name == idx.Columns[nEq] {
 			colIdx = i
 			break
 		}

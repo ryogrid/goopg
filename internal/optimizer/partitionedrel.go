@@ -126,7 +126,7 @@ func (s *searchCtx) sameConstantKeys(a, b []Expr) bool {
 			}
 			for _, q := range restrictionsOf(rel) {
 				if m, value, _ := memberIsFixed(q, true); m != nil {
-					if cr, ok := m.(*ColumnRef); ok && strings.EqualFold(cr.Name, c.Name) {
+					if cr, ok := m.(*ColumnRef); ok && cr.Name == c.Name {
 						out = append(out, value)
 					}
 				}
@@ -236,7 +236,7 @@ func (b *partitionBuilder) appendOf(tbl *catalog.Table) *SetOp {
 		if stats != nil {
 			view.Stats = &catalog.TableStats{Columns: make([]catalog.ColumnStats, len(cols)), Analyzed: true}
 			for i, c := range cols {
-				at := slices.IndexFunc(tbl.Columns, func(o catalog.Column) bool { return strings.EqualFold(o.Name, c.Name) })
+				at := slices.IndexFunc(tbl.Columns, func(o catalog.Column) bool { return o.Name == c.Name })
 				if at >= 0 && at < len(stats.Columns) {
 					view.Stats.Columns[i] = stats.Columns[at]
 				}
@@ -406,7 +406,7 @@ func (s *searchCtx) partitionKeyExprs(rel *RelOptInfo, i int, root *catalog.Tabl
 	column := func(at int) Expr {
 		c := ps.parent.Columns[at]
 		if ps.parent != root {
-			at = slices.IndexFunc(root.Columns, func(o catalog.Column) bool { return strings.EqualFold(o.Name, c.Name) })
+			at = slices.IndexFunc(root.Columns, func(o catalog.Column) bool { return o.Name == c.Name })
 		}
 		return &ColumnRef{Index: rel.baseOffset + at, Name: c.Name, Type: c.Type, SourceTableIdx: src}
 	}
@@ -607,7 +607,7 @@ func hasKeyExpr(list []Expr, e Expr) bool {
 		c, ok1 := k.(*ColumnRef)
 		d, ok2 := e.(*ColumnRef)
 		if ok1 && ok2 {
-			return c.SourceTableIdx == d.SourceTableIdx && strings.EqualFold(c.Name, d.Name)
+			return c.SourceTableIdx == d.SourceTableIdx && c.Name == d.Name
 		}
 		return ok1 == ok2 && exprEqual(k, e)
 	})

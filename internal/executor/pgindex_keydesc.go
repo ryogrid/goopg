@@ -243,7 +243,7 @@ func findColumnByName(tbl *catalog.Table, name string) *catalog.Column {
 		return nil
 	}
 	for j := range tbl.Columns {
-		if strings.EqualFold(tbl.Columns[j].Name, name) {
+		if tbl.Columns[j].Name == name {
 			return &tbl.Columns[j]
 		}
 	}

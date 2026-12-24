@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -49,11 +48,11 @@ func (t *foreignRTable) list(items []parser.FromExpr) (slots []foreignRTSlot, bo
 			bodies[len(slots)] = rv.Subquery
 		}
 		for _, r := range t.pulled {
-			if strings.EqualFold(r.alias, name) {
+			if r.alias == name {
 				bodies[len(slots)] = r.body
 			}
 		}
-		slots = append(slots, foreignRTSlot{strings.ToLower(name), t.n})
+		slots = append(slots, foreignRTSlot{name, t.n})
 	}
 	for _, fe := range items {
 		add(fe.Base)
@@ -104,9 +103,9 @@ func numberForeignLeaves(leaves []*ForeignScan, s *parser.SelectStmt, pulled []*
 	used := map[int]bool{}
 	from := 0
 	for _, l := range leaves {
-		name := strings.ToLower(l.Alias)
+		name := l.Alias
 		if name == "" {
-			name = strings.ToLower(l.Table.Name)
+			name = l.Table.Name
 		}
 		l.RTIndex = 0
 		for i := from; i < len(slots); i++ {

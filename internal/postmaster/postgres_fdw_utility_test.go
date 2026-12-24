@@ -11,10 +11,6 @@ import (
 const fdwUtilityFile = "testdata/postgres_fdw_utility.txt"
 
 var fdwUtilityDiffers = differs(map[string][]string{
-	"ANALYZE of several tables is one transaction, not one for each table": {
-		`ANALYZE few, never`, `ANALYZE inh`, `ANALYZE p`, `ANALYZE`, `ANALYZE VERBOSE p`,
-	},
-	"the column list is checked before the first table is analyzed": {`ANALYZE few (nosuch)`, `ANALYZE few (b, b)`},
 	"on local tables too: a relative n_distinct is stored as a number": {
 		`SELECT attname, n_distinct FROM pg_stats WHERE tablename = 'few' ORDER BY attname`,
 		`SELECT attname, inherited, n_distinct FROM pg_stats WHERE tablename = 'inh' ORDER BY 1, 2`,

@@ -126,7 +126,7 @@ func (o *ddlOp) execAlterTablespace(s *parser.AlterTablespaceStmt) error {
 				Detail:  `The prefix "pg_" is reserved for system tablespaces.`,
 			}
 		}
-		if _, taken := o.ctx.Catalog.LookupTablespaceOID(s.NewName); taken && !strings.EqualFold(s.NewName, s.Name) {
+		if _, taken := o.ctx.Catalog.LookupTablespaceOID(s.NewName); taken && s.NewName != s.Name {
 			return &ExecError{Code: "42710", Pos: s.Pos(),
 				Message: fmt.Sprintf("tablespace %q already exists", s.NewName)}
 		}

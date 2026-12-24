@@ -15,7 +15,6 @@ package optimizer
 import (
 	"sync/atomic"
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -221,7 +220,7 @@ func markSelectOwnedCTEs(with *parser.WithClause, cat catalog.Catalog) {
 		return
 	}
 	for _, cte := range with.CTEs {
-		if e := plannedCTEsOf(cat)[strings.ToLower(cte.Name)]; e != nil && e.declPos == cte.Pos() {
+		if e := plannedCTEsOf(cat)[cte.Name]; e != nil && e.declPos == cte.Pos() {
 			e.selectOwned = true
 		}
 	}
@@ -313,7 +312,7 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 			for i, c := range schema {
 				cols[i] = catalog.Column{Name: c.Name, Type: c.Type}
 			}
-			cur[strings.ToLower(cte.Name)] = &plannedCTE{
+			cur[cte.Name] = &plannedCTE{
 				name:      cte.Name,
 				body:      body,
 				schema:    schema,
@@ -365,7 +364,7 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 				declLevel: queryLevel(st.parent),
 				declPos:   cte.Pos(),
 			}
-			cur[strings.ToLower(cte.Name)] = entry
+			cur[cte.Name] = entry
 			dmlPlans = append(dmlPlans, dmlCTEPlan{name: cte.Name, plan: body, schema: schema})
 			continue
 		}
@@ -463,7 +462,7 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 			entry.selectOwned = true
 			entry.astRefs = countCTEReferences(owner, cte.Name)
 		}
-		cur[strings.ToLower(cte.Name)] = entry
+		cur[cte.Name] = entry
 	}
 	return restore, dmlPlans, nil
 }
@@ -478,7 +477,7 @@ func preplanWithClause(with *parser.WithClause, owner *parser.SelectStmt, cat ca
 // recursive member both price under it.
 func planRecursiveCTE(cte *parser.CommonTableExpr, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
 	st := mustPlanState(cat)
-	key := strings.ToLower(cte.Name)
+	key := cte.Name
 
 	// PostgreSQL allows WITH RECURSIVE CTEs whose bodies don't actually
 	// recurse (no UNION self-reference). In that case, treat the CTE as a
@@ -648,7 +647,7 @@ func lookupPlannedCTE(cat catalog.Catalog, name string) *plannedCTE {
 	if ctes == nil || name == "" {
 		return nil
 	}
-	return ctes[strings.ToLower(name)]
+	return ctes[name]
 }
 
 // validateRecursiveMember checks that the recursive member of a WITH RECURSIVE
@@ -759,7 +758,7 @@ func (w *recRefWalker) walkRangeVar(rv parser.RangeVar, inSub, inExceptRight, in
 		w.refs += sub.refs
 		return
 	}
-	if strings.ToLower(rv.Name) != w.name {
+	if rv.Name != w.name {
 		return
 	}
 	w.refs++

@@ -2671,7 +2671,7 @@ func (n *CTEScan) DeclSeq() int {
 // (tests), which is the pre-M0125-0050 behaviour and unambiguous there: such a
 // plan has at most one declaration per name.
 func (n *CTEScan) DeclKey() string {
-	name := strings.ToLower(n.Name)
+	name := n.Name
 	if n.cte == nil {
 		return name
 	}

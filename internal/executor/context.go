@@ -673,6 +673,11 @@ type Context struct {
 	// it is nil, so the runtime raises SQLSTATE 2D000 (invalid transaction termination). M0118-0008.
 	PLpgSQLCommitChain func(ctx *Context, rollback bool) error
 
+	// CommitBetweenRelations commits and begins the next transaction, for a
+	// VACUUM or ANALYZE outside a transaction block, which handles each
+	// relation in a transaction of its own (vacuum.c). nil for others.
+	CommitBetweenRelations func(ctx *Context) error
+
 	// XactCallbacks is the session's transaction callbacks (RegisterXactCallback).
 	// Nil where there is no client session, and in parallel workers.
 	XactCallbacks *XactCallbacks
@@ -2244,6 +2249,9 @@ func (c *Context) relLockTag(rel storage.RelFileNode) lmgr.LockTag {
 // ExclusiveLockEpoch moves whenever an AccessExclusiveLock on a relation is
 // granted or released; see lmgr.LockManager.ExclusiveEpoch.
 func ExclusiveLockEpoch() uint64 { return tableLockMgr.ExclusiveEpoch() }
+
+// PlansOutdated moves ExclusiveLockEpoch (catalog.InMemory.SetPlansOutdated).
+func PlansOutdated() { tableLockMgr.CatalogChanged() }
 
 // NewFastPathLocks returns the fast-path lock slots for one connection.
 func NewFastPathLocks() *lmgr.FastPathLocks { return tableLockMgr.NewFastPathLocks() }

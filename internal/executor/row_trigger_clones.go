@@ -149,21 +149,6 @@ func cloneRowTriggers(ctx *Context, parent, part *catalog.Table) error {
 	return nil
 }
 
-// matchTriggerClones makes the copies on part those of the triggers that parent
-// has now.
-func matchTriggerClones(ctx *Context, parent, part *catalog.Table) error {
-	original := map[uint32]bool{}
-	for _, t := range parent.Triggers {
-		original[t.OID] = t.ForEachRow
-	}
-	if err := removeTriggers(ctx, part, func(t *catalog.Trigger) bool {
-		return !t.Internal && t.ParentOID != 0 && !original[t.ParentOID]
-	}); err != nil {
-		return err
-	}
-	return cloneRowTriggers(ctx, parent, part)
-}
-
 func hasCloneOf(part *catalog.Table, oid uint32) bool {
 	return slices.ContainsFunc(part.Triggers, func(t catalog.Trigger) bool { return t.ParentOID == oid })
 }

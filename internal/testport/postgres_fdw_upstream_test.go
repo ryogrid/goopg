@@ -583,7 +583,7 @@ var fdwUpstreamReasons = map[string]string{
 	"opclass":    "goopg cannot sort by an operator of a user-defined operator class (0A000)",
 	"wholerow":   "goopg fetches a whole row as its columns, so the error names the column",
 	"typeschema": "goopg's parse analysis knows a type by its name only and cannot print its schema",
-	"ddl":        "goopg's DDL is seen by other sessions before it commits: the remote session already misses the type that the transaction has dropped",
+	"typecase":   "goopg folds the name of a type to lower case",
 	"cteorder":   "goopg runs a data-modifying WITH to its end before the main statement",
 	"activity":   "goopg has no pg_stat_get_activity() in FROM",
 
@@ -620,7 +620,6 @@ var fdwUpstreamReasons = map[string]string{
 	"prune":     "goopg prunes with a function of constants when the execution starts, and does not prune a generic UPDATE",
 	"initplan":  "goopg shows an InitPlan at the first node that uses it, and sends max() where PostgreSQL reads the last row in order",
 	"async":     "goopg's scans below an UPDATE or DELETE are not asynchronous",
-	"analyze":   "goopg's ANALYZE of all tables is one transaction, PostgreSQL's one for each table",
 	"estimate":  "goopg as the remote server estimates other costs with use_remote_estimate, so PostgreSQL chooses another plan",
 	"traffic":   "the same statements arrive at the shard in another order",
 }

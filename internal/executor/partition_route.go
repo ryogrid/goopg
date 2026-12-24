@@ -120,8 +120,8 @@ func partitionKeyDetail(ctx *Context, parent *catalog.Table, key *partition.Key,
 			if s, ok := stripTopLevelSelfWrapParen(c.Expr, c.Name); ok {
 				names[i] = s
 			}
-			names[i] = displayNames(ctx, names[i])
-			if _, isFunc := c.Expr.(*parser.FuncCall); !isFunc {
+			names[i] = displayOperators(ctx, names[i])
+			if f, isFunc := c.Expr.(*parser.FuncCall); !isFunc || f.Operator != nil {
 				names[i] = "(" + names[i] + ")"
 			}
 		}

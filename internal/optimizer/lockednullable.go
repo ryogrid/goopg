@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -76,7 +75,7 @@ func locksRows(rv parser.RangeVar, cat catalog.Catalog) bool {
 		if rv.Schema != "" {
 			return true
 		}
-		_, cte := plannedCTEsOf(cat)[strings.ToLower(rv.Name)]
+		_, cte := plannedCTEsOf(cat)[rv.Name]
 		return !cte
 	case sub.Limit != nil || sub.Offset != nil || sub.SetOp != nil || sub.SetOpOperand != nil:
 		return true

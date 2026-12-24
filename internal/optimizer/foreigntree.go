@@ -415,7 +415,7 @@ func memberColumn(leaf *catalog.Table, c catalog.Column) int {
 	if c.Dropped {
 		return -1
 	}
-	return slices.IndexFunc(leaf.Columns, func(l catalog.Column) bool { return !l.Dropped && strings.EqualFold(l.Name, c.Name) })
+	return slices.IndexFunc(leaf.Columns, func(l catalog.Column) bool { return !l.Dropped && l.Name == c.Name })
 }
 
 // MemberColumns maps root's columns to leaf's, -1 if there is none.

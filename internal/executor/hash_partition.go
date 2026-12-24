@@ -220,7 +220,7 @@ func computeHashPartitionRowHash(tbl *catalog.Table, im *catalog.InMemory, ctx *
 			colType := ""
 			if i < len(tbl.PartitionKey) {
 				for _, col := range tbl.Columns {
-					if strings.EqualFold(col.Name, tbl.PartitionKey[i]) {
+					if col.Name == tbl.PartitionKey[i] {
 						colType = strings.ToLower(col.Type.Name)
 						break
 					}

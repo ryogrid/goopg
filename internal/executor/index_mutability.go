@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
@@ -268,6 +270,25 @@ func checkIndexExprMutability(exprs []parser.Expr, cat catalog.Catalog, pos int)
 			return &ExecError{Code: "42P17", Pos: pos,
 				Message: "functions in index expression must be marked IMMUTABLE"}
 		}
+	}
+	return nil
+}
+
+// rejectSystemColumnsInIndex is DefineIndex's check of the keys, expressions and
+// predicate (indexcmds.c:1103-1150).
+func rejectSystemColumnsInIndex(s *parser.CreateIndexStmt) error {
+	found := slices.ContainsFunc(s.Columns, isSystemColumn) || slices.ContainsFunc(s.IncludeColumns, isSystemColumn)
+	for _, e := range append(slices.Clone(s.ColExprs), s.Predicate) {
+		if e != nil {
+			rewriteExprValue(reflect.ValueOf(&e), func(x parser.Expr) (parser.Expr, bool) {
+				ref, ok := x.(*parser.ColumnRef)
+				found = found || ok && isSystemColumn(ref.Column)
+				return nil, false
+			}, 0)
+		}
+	}
+	if found {
+		return &ExecError{Code: "0A000", Message: "index creation on system columns is not supported"}
 	}
 	return nil
 }

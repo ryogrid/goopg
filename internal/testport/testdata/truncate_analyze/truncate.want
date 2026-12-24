@@ -1,0 +1,74 @@
+0
+1
+0
+0
+1|3
+1|4
+2|5
+1|1
+0
+t4|1
+--
+NOTICE:  BEFORE TRUNCATE p
+NOTICE:  BEFORE TRUNCATE p1
+NOTICE:  BEFORE TRUNCATE p2
+NOTICE:  BEFORE TRUNCATE p21
+NOTICE:  AFTER TRUNCATE p
+NOTICE:  AFTER TRUNCATE p1
+NOTICE:  AFTER TRUNCATE p2
+NOTICE:  AFTER TRUNCATE p21
+NOTICE:  BEFORE TRUNCATE p2
+NOTICE:  BEFORE TRUNCATE p21
+NOTICE:  BEFORE TRUNCATE p
+NOTICE:  BEFORE TRUNCATE p1
+NOTICE:  AFTER TRUNCATE p2
+NOTICE:  AFTER TRUNCATE p21
+NOTICE:  AFTER TRUNCATE p
+NOTICE:  AFTER TRUNCATE p1
+ERROR:  cannot truncate only a partitioned table
+HINT:  Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.
+NOTICE:  BEFORE TRUNCATE p1
+NOTICE:  AFTER TRUNCATE p1
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "r" references "b".
+HINT:  Truncate table "r" at the same time, or use TRUNCATE ... CASCADE.
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "rp" references "b".
+HINT:  Truncate table "rp" at the same time, or use TRUNCATE ... CASCADE.
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "r" references "b".
+HINT:  Truncate table "r" at the same time, or use TRUNCATE ... CASCADE.
+NOTICE:  truncate cascades to table "r"
+NOTICE:  truncate cascades to table "rp"
+NOTICE:  truncate cascades to table "rp1"
+NOTICE:  truncate cascades to table "r"
+NOTICE:  truncate cascades to table "rp"
+NOTICE:  truncate cascades to table "rp1"
+NOTICE:  truncate cascades to table "c"
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "f4" references "f1".
+HINT:  Truncate table "f4" at the same time, or use TRUNCATE ... CASCADE.
+ERROR:  cannot truncate a table referenced in a foreign key constraint
+DETAIL:  Table "f3" references "f2".
+HINT:  Truncate table "f3" at the same time, or use TRUNCATE ... CASCADE.
+ERROR:  "v" is not a table
+ERROR:  relation "nosuch" does not exist
+ERROR:  permission denied: "pg_class" is a system catalog
+ERROR:  "s" is not a table
+NOTICE:  drop cascades to 16 other objects
+DETAIL:  drop cascades to function tg()
+drop cascades to trigger b on table t3
+drop cascades to table p
+drop cascades to table b
+drop cascades to table r
+drop cascades to table rc
+drop cascades to table rp
+drop cascades to table c
+drop cascades to table par
+drop cascades to table ch
+drop cascades to table f1
+drop cascades to table f2
+drop cascades to table f3
+drop cascades to table f4
+drop cascades to view v
+drop cascades to sequence s

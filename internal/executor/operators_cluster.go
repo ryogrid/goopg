@@ -9,7 +9,6 @@ package executor
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -86,8 +85,12 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 			// clustering index and clear the flag on every other index
 			// (mark_index_clustered, cluster.c). The `ALTER TABLE <t> CLUSTER ON
 			// <idx>` clause records the same selection (slice 321). DU-002 slice 320.
-			defer recordCatalogChanges(o.ctx, true)()
-			if err := markTableClusterIndex(o.ctx, tbl, o.stmt.IndexName, o.stmt.Pos()); err != nil {
+			done := recordCatalogChanges(o.ctx, true)
+			err := markTableClusterIndex(o.ctx, tbl, o.stmt.IndexName, o.stmt.Pos())
+			if conflict := done(); err == nil {
+				err = conflict
+			}
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -111,7 +114,7 @@ func (o *clusterOp) Next() (TupleSlot, error) {
 func markTableClusterIndex(ctx *Context, tbl *catalog.Table, idxName string, pos int) error {
 	var chosen *catalog.Index
 	for _, idx := range ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
-		if strings.EqualFold(idx.Name, idxName) {
+		if idx.Name == idxName {
 			chosen = idx
 			break
 		}

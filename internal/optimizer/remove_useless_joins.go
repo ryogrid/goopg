@@ -2,7 +2,6 @@ package optimizer
 
 import (
 	"reflect"
-	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -149,9 +148,9 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 		var inner, other *parser.ColumnRef
 		var otherOwner string
 		switch {
-		case strings.EqualFold(lo, qual) && !strings.EqualFold(ro, qual):
+		case lo == qual && ro != qual:
 			inner, other, otherOwner = l, r, ro
-		case strings.EqualFold(ro, qual) && !strings.EqualFold(lo, qual):
+		case ro == qual && lo != qual:
 			inner, other, otherOwner = r, l, lo
 		default:
 			continue
@@ -191,11 +190,11 @@ func leftJoinIsRemovable(s *parser.SelectStmt, ci, k int, j parser.JoinExpr, tab
 	if !ok {
 		return false
 	}
-	if needed[neededUnqualKey(qual)] || needed[strings.ToLower(qual)] {
+	if needed[neededUnqualKey(qual)] || needed[qual] {
 		return false
 	}
 	for _, col := range tbl.Columns {
-		if neededColumnNamedFor(needed, qual, strings.ToLower(col.Name)) || neededColumnNamedFor(needed, qual, col.Name) {
+		if neededColumnNamedFor(needed, qual, col.Name) || neededColumnNamedFor(needed, qual, col.Name) {
 			return false
 		}
 	}

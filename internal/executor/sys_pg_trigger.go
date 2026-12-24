@@ -244,7 +244,7 @@ func triggerDesc(ctx *Context, tbl *catalog.Table, t *catalog.Trigger) string {
 }
 
 func (d *foreignDDL) dropTriggerObject(tbl *catalog.Table, t catalog.Trigger) *dropObject {
-	return &dropObject{class: pgTriggerRelOID, oid: t.OID, desc: triggerDesc(d.ctx, tbl, &t),
+	return &dropObject{class: pgTriggerRelOID, oid: t.OID, table: tbl, desc: triggerDesc(d.ctx, tbl, &t),
 		drop: func() error {
 			return removeTriggers(d.ctx, tbl, func(g *catalog.Trigger) bool { return g.OID == t.OID })
 		}}

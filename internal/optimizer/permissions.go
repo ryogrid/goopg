@@ -310,10 +310,10 @@ func (c *permCollector) with(w *parser.WithClause, sc *permScope) {
 				cols = append(cols, n)
 			}
 		}
-		o := sc.ctes[strings.ToLower(cte.Name)]
+		o := sc.ctes[cte.Name]
 		if o == nil {
 			o = &permOutput{}
-			sc.ctes[strings.ToLower(cte.Name)] = o
+			sc.ctes[cte.Name] = o
 		}
 		o.cols, o.open = cols, out.open
 	}
@@ -326,14 +326,14 @@ func (c *permCollector) with(w *parser.WithClause, sc *permScope) {
 		if cte.DMLBody != nil {
 			set(cte, c.statement(cte.DMLBody, sc))
 		} else if cte.Query != nil {
-			o := sc.ctes[strings.ToLower(cte.Name)]
+			o := sc.ctes[cte.Name]
 			if o == nil {
 				o = &permOutput{}
 			}
 			c.ctes = append(c.ctes, o)
 			out := c.query(cte.Query, sc)
 			c.ctes = c.ctes[:len(c.ctes)-1]
-			sc.ctes[strings.ToLower(cte.Name)] = o
+			sc.ctes[cte.Name] = o
 			set(cte, out)
 		}
 	}
@@ -439,7 +439,7 @@ func (c *permCollector) lock(l *parser.LockingClause, sc *permScope) {
 	for i := range sc.rels {
 		r := &sc.rels[i]
 		if len(l.Targets) > 0 && !slices.ContainsFunc(l.Targets, func(n string) bool {
-			return strings.EqualFold(n, orName(r.alias, r.table))
+			return n == orName(r.alias, r.table)
 		}) {
 			continue
 		}
@@ -532,7 +532,7 @@ func (c *permCollector) rangeVar(rv parser.RangeVar, sc, level *permScope) []per
 	}
 	if rv.Schema == "" {
 		for s := sc; s != nil; s = s.parent {
-			if cte := s.ctes[strings.ToLower(rv.Name)]; cte != nil {
+			if cte := s.ctes[rv.Name]; cte != nil {
 				if !slices.Contains(c.ctes, cte) { // its own recursion does not count
 					cte.used = true
 				}
@@ -618,7 +618,7 @@ func (c *permCollector) targetColumns(t *catalog.Table, names []string, n int) [
 }
 
 func containsFold(list []string, name string) bool {
-	return slices.ContainsFunc(list, func(s string) bool { return s != "" && strings.EqualFold(s, name) })
+	return slices.ContainsFunc(list, func(s string) bool { return s != "" && s == name })
 }
 
 // target makes the entry of the relation that a statement changes. finish hands
@@ -752,7 +752,7 @@ func (r *permRel) constraint(name string, cat catalog.Catalog) {
 	if r.perm.Table != nil {
 		r.perm.Select = true
 		for _, idx := range cat.IndexesOnTable(r.perm.Table, catalog.NamespaceDBOid(r.perm.Table.DBOid)) {
-			if strings.EqualFold(idx.Name, name) {
+			if idx.Name == name {
 				for _, n := range idx.Columns {
 					r.column(n)
 				}
@@ -766,7 +766,7 @@ func (r *permRel) constraint(name string, cat catalog.Catalog) {
 func (c *permCollector) assign(set []parser.UpdateAssign, t *permRel, sc *permScope) {
 	for _, a := range set {
 		for _, n := range append([]string{a.Column}, a.Columns...) {
-			if i := slices.IndexFunc(t.cols, func(s string) bool { return n != "" && strings.EqualFold(s, n) }); i >= 0 {
+			if i := slices.IndexFunc(t.cols, func(s string) bool { return n != "" && s == n }); i >= 0 {
 				t.perm.Updated = append(t.perm.Updated, i)
 			}
 		}
@@ -846,14 +846,14 @@ func (c *permCollector) merge(s *parser.MergeStmt, parent *permScope) *permOutpu
 
 func (r *permRel) answersTo(schema, name string) bool {
 	if r.alias != "" {
-		return schema == "" && strings.EqualFold(r.alias, name)
+		return schema == "" && r.alias == name
 	}
-	return strings.EqualFold(r.table, name) && (schema == "" || r.schema == "" || r.schema == schema)
+	return r.table == name && (schema == "" || r.schema == "" || r.schema == schema)
 }
 
 // column marks column name as read and reports whether r has it.
 func (r *permRel) column(name string) bool {
-	i := slices.IndexFunc(r.cols, func(s string) bool { return strings.EqualFold(s, name) })
+	i := slices.IndexFunc(r.cols, func(s string) bool { return s == name })
 	if i < 0 {
 		return false
 	}

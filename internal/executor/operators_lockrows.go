@@ -1147,7 +1147,7 @@ func (o *lockRowsOp) maybeRecordPgClassRowMark() *ExecError {
 	if ee := waitTableACLChange(o.ctx, relOID); ee != nil {
 		return ee
 	}
-	// Also block behind an uncommitted DROP TABLE deferred to COMMIT: PG's tuple
+	// Also block behind an uncommitted DROP TABLE: PG's tuple
 	// lock waits on the pg_class delete xmax, then finds the tuple gone once the
 	// DROP commits. intra-grant-inplace perm 10 (sfu3 waits behind drop1). Design
 	// 0118-0117.
