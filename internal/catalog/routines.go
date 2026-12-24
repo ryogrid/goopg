@@ -23,7 +23,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/goopg/goopg/internal/parser"
 )
@@ -247,8 +246,10 @@ func signatureTypeName(name string) string {
 // single RWMutex — routine cardinality is tiny relative to table
 // rowcounts.
 type Routines struct {
-	*routineStore
-	mu catalogLock // see InMemory.mu
+	*routineStore // the live state, or what viewer sees of it
+	*sharedState[routineStore]
+	mu     catalogLock // see InMemory.mu
+	viewer string      // see InMemory.viewer
 
 	// db is the database this handle resolves calls that pass no dbOid
 	// against (0 = DefaultDBOid). pg_proc is per-database in PostgreSQL, so
@@ -265,7 +266,6 @@ type Routines struct {
 
 // routineStore is the registry state every database's handle shares.
 type routineStore struct {
-	rw      sync.RWMutex        // taken through Routines.mu
 	byKey   map[string]*Routine // schema.name(argtypes) → routine
 	byName  map[string][]string // schema.name → list of overload keys
 	byOID   map[uint32]*Routine
@@ -301,8 +301,27 @@ func (rs *Routines) InDB(dbOid uint32) *Routines {
 	if rs == nil {
 		return nil
 	}
-	h := &Routines{routineStore: rs.routineStore, db: NamespaceDBOid(dbOid), temp: rs.temp}
-	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	h := rs.handle()
+	h.db = NamespaceDBOid(dbOid)
+	return h
+}
+
+func (rs *Routines) handle() *Routines {
+	h := &Routines{routineStore: rs.live, sharedState: rs.sharedState, db: rs.db, temp: rs.temp, viewer: rs.viewer}
+	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record, version: &rs.version, writer: rs.mu.writer}
+	h.mu.reader = rs.reads(&h.routineStore, rs.viewer)
+	return h
+}
+
+// seenBy returns a handle that does not see the changes of transactions in
+// progress other than viewer's (uncommitted.go).
+func (rs *Routines) seenBy(viewer string) *Routines {
+	if rs == nil || viewer == "" || rs.viewer != "" {
+		return rs
+	}
+	h := rs.handle()
+	h.viewer = viewer
+	h.mu.reader = rs.reads(&h.routineStore, viewer)
 	return h
 }
 
@@ -311,8 +330,8 @@ func (rs *Routines) forSession(owner string) *Routines {
 	if rs == nil || owner == "" || rs.temp != "" {
 		return rs
 	}
-	h := &Routines{routineStore: rs.routineStore, db: rs.db, temp: TempNamespaceName(owner)}
-	h.mu = catalogLock{rw: &rs.rw, captures: rs.mu.captures, record: rs.mu.record}
+	h := rs.handle()
+	h.temp = TempNamespaceName(owner)
 	return h
 }
 
@@ -397,7 +416,12 @@ func NewRoutines() *Routines {
 		byName:  make(map[string][]string),
 		nextOID: FirstRoutineOID,
 	}
-	return &Routines{routineStore: st, mu: catalogLock{rw: &st.rw}}
+	sh := &sharedState[routineStore]{live: st}
+	sh.finish = func(_ *viewBuilder, view *routineStore, _ map[any]any, _ uint64) {
+		view.byOID, view.names = map[uint32]*Routine{}, map[string]int{}
+		view.reindex()
+	}
+	return &Routines{routineStore: st, sharedState: sh, mu: catalogLock{rw: &sh.rw, version: &sh.version}}
 }
 
 // shareOIDCounter makes the registry draw routine OIDs from alloc and report

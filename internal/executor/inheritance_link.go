@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
 	"github.com/goopg/goopg/internal/storage/lmgr"
@@ -23,25 +24,6 @@ func changeableInheritance(im *catalog.InMemory, tbl *catalog.Table, add bool) e
 		return &ExecError{Code: "42809", Message: "cannot change inheritance of partitioned table"}
 	}
 	return nil
-}
-
-// inheritanceParents has the parents of tbl as this transaction sees them.
-// Its own changes are applied at COMMIT.
-func (o *ddlOp) inheritanceParents(tbl *catalog.Table) []uint32 {
-	parents := slices.Clone(tbl.InheritsParentOIDs)
-	if sess := o.inheritDeferSession(); sess != nil {
-		for _, ch := range sess.pendingInheritChng {
-			if ch.ChildOID != tbl.OID {
-				continue
-			}
-			if ch.NoInherit {
-				parents = slices.DeleteFunc(parents, func(oid uint32) bool { return oid == ch.ParentOID })
-			} else {
-				parents = append(parents, ch.ParentOID)
-			}
-		}
-	}
-	return parents
 }
 
 // changeInheritance is ATExecAddInherit and ATExecDropInherit.
@@ -68,7 +50,7 @@ func (o *ddlOp) changeInheritance(tbl *catalog.Table, act parser.AlterTableActio
 		}
 		return err
 	}
-	has := slices.Contains(o.inheritanceParents(tbl), parent.OID)
+	has := slices.Contains(tbl.InheritsParentOIDs, parent.OID)
 	if add {
 		if err := o.checkInheritFrom(im, parent, tbl, has); err != nil {
 			return err
@@ -76,13 +58,9 @@ func (o *ddlOp) changeInheritance(tbl *catalog.Table, act parser.AlterTableActio
 	} else if !has {
 		return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a parent of relation \"%s\"", parent.Name, tbl.Name)}
 	}
-	if sess := o.inheritDeferSession(); sess != nil {
-		// Other sessions see the change when it is committed.
-		sess.AddPendingInheritanceChange(PendingInheritanceChange{
-			ParentOID: parent.OID, ChildOID: tbl.OID, NoInherit: !add, SavepointDepth: sess.SavepointDepth(),
-		})
-		im.MarkInheritanceChangePending()
-		return nil
+	if tm := o.ctx.TxnMgr; tm != nil && o.ctx.Tx.Handle != 0 {
+		im.MarkInheritanceChangePending() // see childDefinitions
+		tm.AtEnd(o.ctx.Tx.Handle, func(transam.XactMarker) { im.UnmarkInheritanceChangePending() })
 	}
 	return setInheritance(o.ctx, im, parent, tbl, add)
 }
@@ -188,27 +166,4 @@ func deleteInheritsDependRow(ctx *Context, childOID, parentOID uint32) error {
 	})
 	mirrorDependCatalogFiles(ctx)
 	return nil
-}
-
-// ApplyPendingInheritanceChanges makes the changes that ALTER TABLE [NO]
-// INHERIT deferred to COMMIT. It has to run before the transaction ends.
-func ApplyPendingInheritanceChanges(ctx *Context, sess *BasicSession) error {
-	if ctx == nil || sess == nil {
-		return nil
-	}
-	changes := sess.TakePendingInheritanceChanges()
-	im, ok := underlyingInMemory(ctx.Catalog)
-	if !ok {
-		return nil
-	}
-	var err error
-	for _, ch := range changes {
-		child, okc := im.LookupTableByOID(ch.ChildOID, ctxSeqDBOid(ctx))
-		parent, okp := im.LookupTableByOID(ch.ParentOID, ctxSeqDBOid(ctx))
-		if okc && okp && err == nil { // else dropped by the same transaction
-			err = setInheritance(ctx, im, parent, child, !ch.NoInherit)
-		}
-		im.UnmarkInheritanceChangePending()
-	}
-	return err
 }

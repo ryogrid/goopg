@@ -14492,7 +14492,7 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		if tbl.VirtualRows == nil {
 			return NullDatum, nil
 		}
-		rows := tbl.VirtualRows()
+		rows := virtualRowsOf(ctx, tbl)
 		if len(rows) == 0 || len(rows[0]) < 3 || rows[0][2] != "t" {
 			return NullDatum, nil
 		}

@@ -275,7 +275,7 @@ func (l *ddlLocks) dropSchemas(s *parser.DropCompatStmt) {
 			roots = append(roots, d.dropSchemaObject(l.o, n.String(), s.Behavior))
 		}
 	}
-	list, _ := planDrop(roots, nil, func(*dropObject) *dropObject { return nil })
+	list, _ := planDrop(roots, func(*dropObject) *dropObject { return nil })
 	var tables []*catalog.Table
 	for _, t := range list {
 		if t.obj.table != nil {

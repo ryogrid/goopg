@@ -348,7 +348,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		own.advisoryOwner = ectx.Session
 	}
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.PubSub = s.cfg.PubSub
+	ectx.PubSub = pubSubOf(s.cfg.PubSub, sess)
 	ectx.LockMgr = s.cfg.LockMgr
 	ectx.BackendID = backendID
 	ectx.LockEpoch = lockEpoch
@@ -667,7 +667,12 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 						}
 						if planErr == nil {
 							// RevalidateCachedQuery has the locks here.
-							if plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan); planErr != nil {
+							stmtCtx, _, cancel := statementContext(ctx, sess)
+							ectx.Ctx = stmtCtx
+							plan, planErr = executor.LockPlan(ectx, plan, nil, s.snapshotRefresher(ectx), replan)
+							ectx.Ctx = ctx
+							cancel()
+							if planErr != nil {
 								return s.writeQueryError(w, execErrCode(planErr), execErrMsg(planErr), execErrDetailFields(planErr)...)
 							}
 						}
@@ -983,6 +988,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 				next.SetOnCommitActions(bs.OnCommitActions())
 			}
 			ectx.Session = next
+			ectx.UseCommandIDs(next)
 			if err := own.beginNext(ectx); err != nil {
 				return s.writeQueryError(w, errcodes.SystemError, err.Error())
 			}
@@ -1441,14 +1447,10 @@ func partitionDetachPending(base catalog.Catalog) bool {
 	}
 }
 
-// inheritanceChangePending reports whether the base catalog currently has an
-// ALTER TABLE … {NO} INHERIT deferred to COMMIT by an in-progress explicit
-// transaction. When true the cross-session plan cache must be bypassed: a query
-// scanning the inheritance parent must re-plan against the current (pre-commit)
-// child set rather than reuse a plan cached across the inheritance change — the
-// same constraint partitionDetachPending imposes for concurrent detach. Returns
-// false for any catalog that does not expose the check. Design 0118-0080
-// (M0118-0008 alter-table-4).
+// inheritanceChangePending reports whether a transaction in progress has changed
+// what a table inherits from. A scan of the parent waits for its lock and must
+// then have a new plan, so the cross-session plan cache is not used meanwhile
+// (as for partitionDetachPending). Design 0118-0080 (alter-table-4).
 func inheritanceChangePending(base catalog.Catalog) bool {
 	type checker interface{ HasPendingInheritanceChange() bool }
 	type unwrapper interface{ Unwrap() catalog.Catalog }
@@ -1855,6 +1857,14 @@ func catalogOf(cat catalog.Catalog, id interface{ UniqueID() uint64 }) catalog.C
 	return im.ForSession("s" + strconv.FormatUint(id.UniqueID(), 10))
 }
 
+// pubSubOf is catalogOf for the publications.
+func pubSubOf(ps *catalog.PubSub, sess *misc.SessionRegistry) *catalog.PubSub {
+	if sess == nil || sess.UniqueID() == 0 {
+		return ps
+	}
+	return ps.ForSession("s" + strconv.FormatUint(sess.UniqueID(), 10))
+}
+
 func (s *Server) sessionCatalog(sess *misc.SessionRegistry) catalog.Catalog {
 	if sess == nil {
 		return s.cfg.Catalog
@@ -1863,14 +1873,15 @@ func (s *Server) sessionCatalog(sess *misc.SessionRegistry) catalog.Catalog {
 }
 
 // tempFingerprint tells the cached plans of a session that has temporary
-// relations from those of others: the same name can mean another relation.
+// relations or uncommitted changes of the catalog from those of others: the
+// same name can mean another relation.
 func (s *Server) tempFingerprint(sess *misc.SessionRegistry) string {
 	im, ok := s.cfg.Catalog.(*catalog.InMemory)
 	if !ok || sess == nil {
 		return ""
 	}
 	owner := "s" + strconv.FormatUint(sess.UniqueID(), 10)
-	if im.TempNamespaceOID(owner) == 0 {
+	if im.TempNamespaceOID(owner) == 0 && !im.ForSession(owner).HasUncommitted() {
 		return ""
 	}
 	return "\x02" + owner
@@ -3108,10 +3119,18 @@ type databaseOidResolver interface {
 // extended-query executor paths. M0110-0003 (gap #7c).
 func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	ectx.CurrentDatabase = dbName
-	if el, ok := s.cfg.Catalog.(extensionLister); ok {
+	// As the session sees them, with the temporary objects of all.
+	cat, pubSub := s.cfg.Catalog, s.cfg.PubSub
+	if im, ok := ectx.Catalog.(*catalog.InMemory); ok {
+		cat = im.ForSession("")
+	}
+	if ectx.PubSub != nil {
+		pubSub = ectx.PubSub
+	}
+	if el, ok := cat.(extensionLister); ok {
 		ectx.ExtensionRows = func() [][]string { return el.ExtensionRowsForDB(dbName) }
 	}
-	if dr, ok := s.cfg.Catalog.(databaseOidResolver); ok {
+	if dr, ok := cat.(databaseOidResolver); ok {
 		if oid, ok := dr.ResolveDatabaseOid(dbName); ok {
 			ectx.CurrentDatabaseOid = oid
 		}
@@ -3122,7 +3141,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// this same call (ResolveDatabaseOid failing leaves it at its prior/zero
 	// value, which NamespaceDBOid maps back to DefaultDBOid — unchanged
 	// legacy behavior for embedded/test contexts with no real connection).
-	if pc, ok := s.cfg.Catalog.(pgClassRowLister); ok {
+	if pc, ok := cat.(pgClassRowLister); ok {
 		ectx.PgClassRows = func() [][]string {
 			return pc.PGClassRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3130,12 +3149,12 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_indexes / pg_tables must likewise reflect the connecting database's
 	// own indexes/tables, not always DefaultDBOid's. Mirrors the pg_class
 	// wiring above. M0122-0007 4e follow-up 24.
-	if pi, ok := s.cfg.Catalog.(pgIndexesRowLister); ok {
+	if pi, ok := cat.(pgIndexesRowLister); ok {
 		ectx.PgIndexesRows = func() [][]string {
 			return pi.PGIndexesRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
-	if pt, ok := s.cfg.Catalog.(pgTablesRowLister); ok {
+	if pt, ok := cat.(pgTablesRowLister); ok {
 		ectx.PgTablesRows = func() [][]string {
 			return pt.PGTablesRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3143,7 +3162,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_constraint must likewise reflect the connecting database's own
 	// tables'/indexes' constraints, not always DefaultDBOid's. Mirrors the
 	// pg_class wiring above. M0122-0007 4e follow-up 25.
-	if pc, ok := s.cfg.Catalog.(pgConstraintRowLister); ok {
+	if pc, ok := cat.(pgConstraintRowLister); ok {
 		ectx.PgConstraintRows = func() [][]string {
 			return pc.PGConstraintRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3151,7 +3170,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_index must likewise reflect the connecting database's own indexes,
 	// not always DefaultDBOid's. Mirrors the pg_constraint wiring above.
 	// M0122-0007 4e follow-up 26.
-	if pix, ok := s.cfg.Catalog.(pgIndexRowLister); ok {
+	if pix, ok := cat.(pgIndexRowLister); ok {
 		ectx.PgIndexRows = func() [][]string {
 			return pix.PGIndexRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3163,12 +3182,12 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// attrdef→sequence rows stay in oid-numbering lockstep with pg_attrdef's
 	// own rows (PGAttrdefRowsForDBOid's doc comment). M0122-0007 4e
 	// follow-up 27.
-	if pad, ok := s.cfg.Catalog.(pgAttrdefRowLister); ok {
+	if pad, ok := cat.(pgAttrdefRowLister); ok {
 		ectx.PgAttrdefRows = func() [][]string {
 			return pad.PGAttrdefRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
-	if pd, ok := s.cfg.Catalog.(pgDependRowLister); ok {
+	if pd, ok := cat.(pgDependRowLister); ok {
 		ectx.PgDependRows = func() [][]string {
 			return pd.PGDependRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3176,7 +3195,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_inherits must likewise reflect the connecting database's own
 	// inheritance/partition parent-child rows, not always DefaultDBOid's.
 	// Mirrors the pg_depend wiring above. M0122-0007 4e follow-up 28.
-	if pih, ok := s.cfg.Catalog.(pgInheritsRowLister); ok {
+	if pih, ok := cat.(pgInheritsRowLister); ok {
 		ectx.PgInheritsRows = func() [][]string {
 			return pih.PGInheritsRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3184,7 +3203,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_policy must likewise reflect the connecting database's own tables'
 	// row-level-security policies, not always DefaultDBOid's. Mirrors the
 	// pg_inherits wiring above. M0122-0007 4e follow-up 29.
-	if pp, ok := s.cfg.Catalog.(pgPolicyRowLister); ok {
+	if pp, ok := cat.(pgPolicyRowLister); ok {
 		ectx.PgPolicyRows = func() [][]string {
 			return pp.PGPolicyRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3192,7 +3211,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_trigger must likewise reflect the connecting database's own tables'
 	// triggers, not always DefaultDBOid's. Mirrors the pg_policy wiring
 	// above. M0122-0007 4e follow-up 30.
-	if pt, ok := s.cfg.Catalog.(pgTriggerRowLister); ok {
+	if pt, ok := cat.(pgTriggerRowLister); ok {
 		ectx.PgTriggerRows = func() [][]string {
 			return pt.PGTriggerRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3200,7 +3219,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_rewrite must likewise reflect the connecting database's own tables'
 	// CREATE RULE DO-NOTHING rules, not always DefaultDBOid's. Mirrors the
 	// pg_trigger wiring above. M0122-0007 4e follow-up 31.
-	if pr, ok := s.cfg.Catalog.(pgRewriteRowLister); ok {
+	if pr, ok := cat.(pgRewriteRowLister); ok {
 		ectx.PgRewriteRows = func() [][]string {
 			return pr.PGRewriteRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3208,7 +3227,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_foreign_table must likewise reflect the connecting database's own
 	// foreign tables, not always DefaultDBOid's. Mirrors the pg_rewrite
 	// wiring above. M0122-0007 4e follow-up 32.
-	if pf, ok := s.cfg.Catalog.(pgForeignTableRowLister); ok {
+	if pf, ok := cat.(pgForeignTableRowLister); ok {
 		ectx.PgForeignTableRows = func() [][]string {
 			return pf.PGForeignTableRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3216,7 +3235,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_sequence must likewise reflect the connecting database's own
 	// sequences, not always DefaultDBOid's. Mirrors the pg_foreign_table
 	// wiring above. M0122-0007 4e follow-up 34.
-	if ps, ok := s.cfg.Catalog.(pgSequenceRowLister); ok {
+	if ps, ok := cat.(pgSequenceRowLister); ok {
 		ectx.PgSequenceRows = func() [][]string {
 			return ps.PGSequenceRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3224,7 +3243,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_foreign_server must likewise reflect the connecting database's own
 	// CREATE SERVER'd servers, not always DefaultDBOid's. Mirrors the
 	// pg_sequence wiring above. M0122-0007 4e follow-up 36.
-	if pfs, ok := s.cfg.Catalog.(pgForeignServerRowLister); ok {
+	if pfs, ok := cat.(pgForeignServerRowLister); ok {
 		ectx.PgForeignServerRows = func() [][]string {
 			return pfs.PGForeignServerRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3233,7 +3252,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// CREATE COLLATION'd collations, not always DefaultDBOid's. Mirrors the
 	// pg_foreign_server wiring above. M0122-0007 4e follow-up (DU-002
 	// round-trip probe unblock).
-	if pc, ok := s.cfg.Catalog.(pgCollationRowLister); ok {
+	if pc, ok := cat.(pgCollationRowLister); ok {
 		ectx.PgCollationRows = func() [][]string {
 			return pc.PGCollationRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3242,7 +3261,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// CREATE [DEFAULT] CONVERSION'd conversions, not always DefaultDBOid's.
 	// Mirrors the pg_collation wiring above. M0122-0007 4e follow-up
 	// (DU-002 round-trip probe unblock).
-	if pcv, ok := s.cfg.Catalog.(pgConversionRowLister); ok {
+	if pcv, ok := cat.(pgConversionRowLister); ok {
 		ectx.PgConversionRows = func() [][]string {
 			return pcv.PGConversionRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3251,7 +3270,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// TEXT SEARCH DICTIONARY'd dictionaries, not always DefaultDBOid's.
 	// Mirrors the pg_conversion wiring above. M0122-0007 4e follow-up
 	// (DU-002 round-trip probe unblock).
-	if ptd, ok := s.cfg.Catalog.(pgTSDictRowLister); ok {
+	if ptd, ok := cat.(pgTSDictRowLister); ok {
 		ectx.PgTSDictRows = func() [][]string {
 			return ptd.PGTSDictRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3260,7 +3279,7 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// CREATE TEXT SEARCH CONFIGURATION'd configurations, not always
 	// DefaultDBOid's. Mirrors the pg_ts_dict wiring above. M0122-0007
 	// 4e follow-up (DU-002 round-trip probe unblock).
-	if ptc, ok := s.cfg.Catalog.(pgTSConfigRowLister); ok {
+	if ptc, ok := cat.(pgTSConfigRowLister); ok {
 		ectx.PgTSConfigRows = func() [][]string {
 			return ptc.PGTSConfigRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
@@ -3268,20 +3287,20 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 	// pg_publication must likewise reflect the connecting database's own
 	// CREATE PUBLICATION'd publications, not always DefaultDBOid's.
 	// Mirrors the pg_ts_config wiring above. PubSub is separate from
-	// catalog.InMemory, so we wire it directly through s.cfg.PubSub.
+	// catalog.InMemory, so we wire it directly through pubSub.
 	// M0119-0004 (DU-002 per-DB publication scoping).
-	if s.cfg.PubSub != nil {
+	if pubSub != nil {
 		ectx.PgPublicationRows = func() [][]string {
-			return publicationRowsForDBOid(s.cfg.PubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+			return publicationRowsForDBOid(pubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
 	// pg_subscription must likewise reflect the connecting database's own
 	// CREATE SUBSCRIPTION'd subscriptions, not always DefaultDBOid's.
 	// Mirrors the pg_publication wiring above. M0119-0004 (DU-002 per-DB
 	// subscription scoping).
-	if s.cfg.PubSub != nil {
+	if pubSub != nil {
 		ectx.PgSubscriptionRows = func() [][]string {
-			return subscriptionRowsForDBOid(s.cfg.PubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+			return subscriptionRowsForDBOid(pubSub, catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
 	}
 }

@@ -861,7 +861,11 @@ func deleteHeapTuple(ctx *Context, rel storage.RelFileNode, tid storage.ItemPoin
 	defer ctx.Pool.Unpin(s)
 	s.Lock()
 	defer s.Unlock()
-	if err := storage.PageSetHeapTupleXmax(s.Page(), tid.Offset, effectiveWriterXID(ctx)); err != nil {
+	old, err := storage.PageGetHeapTuple(s.Page(), tid.Offset)
+	if err != nil {
+		return &ExecError{Code: "XX000", Message: err.Error()}
+	}
+	if err := setTupleDeleted(ctx, s.Page(), tid.Offset, old.Header, effectiveWriterXID(ctx)); err != nil {
 		return &ExecError{Code: "XX000", Message: err.Error()}
 	}
 	return markHeapDeleteDirtyAndClearVM(ctx, s, rel, tid.Block, tid.Offset, effectiveWriterXID(ctx), nil)

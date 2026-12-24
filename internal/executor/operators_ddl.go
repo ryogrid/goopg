@@ -54,15 +54,6 @@ type ddlOp struct {
 	foundRoutines map[routineName]foundRoutine
 	// addedSchema has the names that qualifyNames gave a schema.
 	addedSchema map[string]bool
-	// pendingDropShadow carries the table a CREATE displaced by overwriting a
-	// same-transaction deferred-DROP's still-present catalog slot
-	// (M0134-0023). Set by execCreateTable right after
-	// CancelPendingTableDropMatching confirms the collision is a same-session
-	// recreate, and read by both the direct CREATE TABLE path (below) and
-	// execCreateTableAs (CTAS / SELECT INTO share this ddlOp instance) so each
-	// can (a) use CreateTableReplacingPendingDrop instead of the guarded
-	// CreateTable, and (b) stash it on the DDLUndoEntry for ROLLBACK restore.
-	pendingDropShadow *catalog.Table
 	// processed counts the rows a populating CREATE TABLE AS / SELECT INTO /
 	// CREATE MATERIALIZED VIEW wrote; reportProcessed says the statement's
 	// CommandComplete tag is PostgreSQL's `SELECT <n>` (createas.c:349,
@@ -355,17 +346,22 @@ func (o *ddlOp) Open(ctx *Context) error {
 }
 func (o *ddlOp) Close() error { return nil }
 
-func (o *ddlOp) Next() (TupleSlot, error) {
+func (o *ddlOp) Next() (slot TupleSlot, err error) {
 	if o.done {
 		return nil, EOF
 	}
 	o.done = true
 	if !commitsMidway(o.plan.Stmt) {
-		defer recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))()
+		done := recordCatalogChanges(o.ctx, altersRelationsInPlace(o.plan.Stmt))
+		defer func() {
+			if conflict := done(); err == nil {
+				err = conflict
+			}
+		}()
 	}
 	defer forgetDomains(o.ctx)
 	keepOldDefinitions := o.ctx.WAL.DecodingHistory().BeginDDL(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-	slot, err := o.execute()
+	slot, err = o.execute()
 	if err == nil {
 		err = o.deleteCommentsOfDropped()
 	}
@@ -3552,43 +3548,13 @@ func columnTypeStorageCode(cat catalog.Catalog, col catalog.Column) byte {
 	return userTypeAttrsForOID(typOID).TypStorage
 }
 
-// createTableHonoringPendingDrop installs a new table, routing through
-// InMemory.CreateTableReplacingPendingDrop instead of the ordinary
-// Catalog.CreateTable when this call is recreating a name whose collision
-// check was waived because it matched a same-transaction deferred DROP
-// (o.pendingDropShadow != nil — set by execCreateTable's existence check).
-// Shared by the direct CREATE TABLE path and execCreateTableAs (CTAS /
-// SELECT INTO), which is why the shadow is threaded through the ddlOp
-// receiver rather than a parameter. M0134-0023.
-func (o *ddlOp) createTableHonoringPendingDrop(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
-	tbl, err := o.registerTableHonoringPendingDrop(name, cols, dbOid)
+// createStoredTable registers a table and makes its file.
+func (o *ddlOp) createStoredTable(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
+	tbl, err := o.ctx.Catalog.CreateTable(name, cols, dbOid)
 	if err != nil {
 		return nil, err
 	}
-	if terr := o.touchHeapMainForkFile(tbl); terr != nil {
-		return nil, terr
-	}
-	return tbl, nil
-}
-
-// registerTableHonoringPendingDrop is createTableHonoringPendingDrop without
-// the heap file, for a relation kind that has no storage.
-func (o *ddlOp) registerTableHonoringPendingDrop(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
-	var tbl *catalog.Table
-	var err error
-	if o.pendingDropShadow != nil {
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			tbl, err = im.CreateTableReplacingPendingDrop(name, cols, dbOid)
-		} else {
-			tbl, err = o.ctx.Catalog.CreateTable(name, cols, dbOid)
-		}
-	} else {
-		tbl, err = o.ctx.Catalog.CreateTable(name, cols, dbOid)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return tbl, nil
+	return tbl, o.touchHeapMainForkFile(tbl)
 }
 
 // touchHeapMainForkFile eagerly creates tbl's on-disk main-fork file,
@@ -3816,36 +3782,13 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 	if checkName.Schema == "" && !s.Temporary {
 		checkName.Schema = "public"
 	}
-	if s.Temporary {
-		if err := o.applyPendingTempDrop(checkName); err != nil {
-			return err
-		}
-	}
 	if _, exists := o.ctx.Catalog.LookupTable(checkName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
-		// M0134-0023: a name this same session DROPped inside the current
-		// explicit transaction stays physically present in the shared catalog
-		// until COMMIT (deferred removal, see PendingTableDrop) so a concurrent
-		// session and ROLLBACK still see it — but it must be INVISIBLE to this
-		// session's own collision check here, mirroring PG's MVCC-snapshot
-		// collision check in heap_create_with_catalog (a same-txn-deleted tuple
-		// is invisible to the creator too). For CREATE TEMP TABLE see
-		// applyPendingTempDrop.
-		if !s.Temporary {
-			if bsess, ok := o.ctx.Session.(*BasicSession); ok {
-				if pending := bsess.CancelPendingTableDropMatching(checkName); pending != nil {
-					o.pendingDropShadow = pending.Table
-					goto afterExistsCheck
-				}
-			}
-		}
 		if s.IfNotExists {
 			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name), "", "")
 			return nil
 		}
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 	}
-afterExistsCheck:
-
 	if s.IfNotExists {
 		if err := checkTableDefinition(s); err != nil {
 			return err
@@ -5496,9 +5439,11 @@ afterExistsCheck:
 	if err := o.bindTableOperators(s, cols); err != nil {
 		return err
 	}
-	createTable := o.createTableHonoringPendingDrop
+	createTable := o.createStoredTable
 	if s.ForeignServer != "" {
-		createTable = o.registerTableHonoringPendingDrop
+		createTable = func(name parser.ObjectName, cols []catalog.Column, dbOid uint32) (*catalog.Table, error) {
+			return o.ctx.Catalog.CreateTable(name, cols, dbOid)
+		}
 	}
 	tbl, err := createTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
@@ -5515,7 +5460,7 @@ afterExistsCheck:
 	defer func() {
 		if retErr != nil && !createUndoRecorded {
 			if sess, ok := o.ctx.Session.(*BasicSession); ok {
-				sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow})
+				sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false})
 			}
 		}
 	}()
@@ -5666,7 +5611,7 @@ afterExistsCheck:
 	// Record for rollback before heap sync — if heap sync fails the catalog
 	// entry is already live and must be cleaned up on ROLLBACK.
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
-		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow,
+		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
 	}
 	createUndoRecorded = true
@@ -6494,7 +6439,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	}
 	if o.ctx.Pool == nil || o.ctx.Catalog == nil || o.ctx.TxnMgr == nil {
 		// No storage: create an empty table with no columns.
-		_, err := o.createTableHonoringPendingDrop(s.Name, nil, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		_, err := o.createStoredTable(s.Name, nil, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 		if err != nil {
 			return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 		}
@@ -6562,7 +6507,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 	if err != nil {
 		return err
 	}
-	tbl, err := o.createTableHonoringPendingDrop(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+	tbl, err := o.createStoredTable(s.Name, cols, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
 	}
@@ -6602,7 +6547,7 @@ func (o *ddlOp) execCreateTableAs(s *parser.CreateTableStmt) error {
 		}
 	}
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
-		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false, ShadowedTable: o.pendingDropShadow,
+		sess.RecordDDLCreate(DDLUndoEntry{Name: s.Name, RelOID: tbl.OID, IsIndex: false,
 			StorageScheduled: o.createdTableStorage(tbl)})
 		// Register ON COMMIT {DELETE ROWS|DROP} for the commit-time pass.
 		// Mirrors DefineRelation → register_on_commit_action (tablecmds.c:19261).
@@ -7729,7 +7674,7 @@ func (o *ddlOp) dropRelations(kind string, names []parser.ObjectName, ifExists b
 			root.drop = func() error {
 				// In a transaction block the table goes at COMMIT. CASCADE has
 				// changed what depends on it, so the table goes at once then.
-				return o.dropTableByRef(name, tbl, behavior != parser.DropCascade)
+				return o.dropTableByRef(name, tbl)
 			}
 		}
 		roots = append(roots, root)
@@ -7936,16 +7881,8 @@ func routineCascadeDisplayName(r *catalog.Routine) string {
 // It first takes an AccessExclusiveLock on the relation (PG
 // RangeVarCallbackForDropRelation; transaction-scoped, a no-op in autocommit so
 // ordinary DROP TABLE keeps its historical non-blocking behaviour, held to
-// COMMIT/ROLLBACK inside an explicit transaction). When allowDefer is set and the
-// drop is a simple leaf (no partition/inheritance children, no pending-detach
-// state, no temp shadow) inside an explicit transaction, the catalog/relfile/WAL
-// removal is deferred to COMMIT via PendingTableDrop, so a concurrent reader that
-// identified this table (e.g. as an inheritance child of a parent it is scanning)
-// blocks on the lock and only sees the table vanish at commit — PG
-// transactional-DDL visibility (alter-table-4 perm 3). Cascade/partition recursion
-// passes allowDefer=false so dependent removal stays immediate and ordered.
-// M0118-0008.
-func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table, allowDefer bool) error {
+// COMMIT/ROLLBACK inside an explicit transaction).
+func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table) error {
 	// AccessExclusiveLock on the table being dropped (transaction-scoped).
 	if err := o.ctx.acquireDDLLockTxn(o.ctx.Catalog.RelFileNode(tbl), lmgr.AccessExclusiveLock); err != nil {
 		if ee, ok := err.(*ExecError); ok && ee.Pos == 0 {
@@ -7969,39 +7906,14 @@ func (o *ddlOp) dropTableByRef(name parser.ObjectName, tbl *catalog.Table, allow
 			}
 		}
 	}
-	if allowDefer {
-		if bsess, ok := o.ctx.Session.(*BasicSession); ok && bsess.InExplicitTransaction() {
-			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 &&
-				tbl.PartitionParentOID == 0 &&
-				tbl.DetachPendingEpoch == 0 &&
-				len(im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 &&
-				len(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid))) == 0 {
-				bsess.AddPendingTableDrop(PendingTableDrop{
-					Name:           name,
-					Table:          tbl,
-					SavepointDepth: bsess.SavepointDepth(),
-				})
-				// Record this deferred DROP as the pg_class tuple's delete xmax so a
-				// concurrent explicit rowmark (SELECT … FROM pg_class … FOR UPDATE)
-				// or in-place updater waits on it, exactly as PG's tuple lock waits
-				// on the delete xmax stamped by heap_delete. The XID must be
-				// materialised so the waiter can WaitForXID on it. Design 0118-0117
-				// (intra-grant-inplace perm 10).
-				if err := o.ctx.MaterializeWriterXID(); err == nil {
-					im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
-				}
-				return nil
-			}
+	// Whoever locks or updates the pg_class row waits for this transaction.
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && o.ctx.TxnMgr != nil && o.ctx.Tx.Handle != 0 {
+		if err := o.ctx.MaterializeWriterXID(); err != nil {
+			return err
 		}
+		im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
+		o.ctx.TxnMgr.AtEnd(o.ctx.Tx.Handle, func(transam.XactMarker) { im.ClearTablePendingDropXID(tbl.OID) })
 	}
-	return o.dropTableByRefImmediate(name, tbl)
-}
-
-// dropTableByRefImmediate performs the actual catalog/relfile/WAL removal for one
-// table. It is called directly by dropTableByRef (autocommit, cascade/partition
-// recursion, or a non-deferrable explicit-txn drop) and by ApplyPendingTableDrops
-// at COMMIT for drops that were deferred. M0118-0008.
-func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Table) error {
 	idxs := o.ctx.Catalog.IndexesOnTable(tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	idxRels := make([]storage.RelFileNode, 0, len(idxs))
 	idxOIDs := make([]uint32, 0, len(idxs))
@@ -8017,13 +7929,6 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	if sess, ok := o.ctx.Session.(*BasicSession); ok {
 		sess.RemoveOnCommitAction(relOID)
 	}
-	// Cumulative relation stats are removed with the relation (pgstat_drop_relation):
-	// after the drop the getters read 0 and any concurrent backend's stale pending
-	// counts for this OID are discarded rather than revived. This hook fires when
-	// the catalog entry is actually removed (immediately for autocommit DROP, and
-	// at commit for the deferred-drop path that funnels through here).
-	// M0118-0009 (`stats`, rung 6; design 0118-0128).
-	relStats.dropTable(relKey(o.ctx, relOID))
 	// The commit record names the stats entries of the table and its indexes
 	// (heap_drop_with_catalog / index_drop → pgstat_drop_relation), so a
 	// standby drops them when it replays the commit. M0149-0032b.
@@ -8147,60 +8052,6 @@ func (o *ddlOp) dropTableByRefImmediate(name parser.ObjectName, tbl *catalog.Tab
 	return nil
 }
 
-// ApplyPendingTableDrops performs the deferred catalog/relfile/WAL removal for
-// every DROP TABLE that dropTableByRef deferred to COMMIT (see PendingTableDrop).
-// It mirrors ApplyPendingIndexDrops: callers MUST invoke it from the commit paths
-// BEFORE TxnMgr.Commit so the drop's WAL precedes the commit record and the
-// pg_class xmax stamp uses the still-live transaction XID. A ROLLBACK never calls
-// this; EndExplicitTransaction discards the pending list. The AccessExclusiveLock
-// taken when the drop was deferred is still held and released at commit, so a
-// concurrent reader parked behind it now proceeds and finds the table gone.
-// M0118-0008 (alter-table-4 perm 3).
-func ApplyPendingTableDrops(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	drops := sess.TakePendingTableDrops()
-	if len(drops) == 0 {
-		return
-	}
-	op := &ddlOp{ctx: ctx}
-	im, _ := ctx.Catalog.(*catalog.InMemory)
-	for _, d := range drops {
-		// Best-effort: the table may already be gone (e.g. dropped by a
-		// cascade earlier in the same transaction). dropTableByRefImmediate is
-		// idempotent on a missing relation (DropTable / DropRelation guard); skip
-		// rather than abort an in-progress commit (mirrors ApplyPendingIndexDrops).
-		_ = op.dropTableByRefImmediate(d.Name, d.Table)
-		// The deferred DROP is now applied; clear its pg_class delete-xmax marker
-		// (a waiting rowmark already unblocks once the XID is no longer active, so
-		// this only keeps the map tidy). Design 0118-0117.
-		if im != nil && d.Table != nil {
-			im.ClearTablePendingDropXID(d.Table.OID)
-		}
-	}
-}
-
-// ApplyDeferredRoutineDrops performs the registry removal and cumulative
-// function-stats drop for every DROP FUNCTION that was deferred to COMMIT inside
-// the committing transaction (see DeferredRoutineDrop). Called from the commit
-// path before TxnMgr.Commit. ROLLBACK instead calls TakeDeferredRoutineDrops to
-// discard the entries (the routines were never removed). M0118-0009 (`stats`).
-func ApplyDeferredRoutineDrops(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	drops := sess.TakeDeferredRoutineDrops()
-	if len(drops) == 0 {
-		return
-	}
-	for _, d := range drops {
-		if d.Routine != nil {
-			removeRoutine(ctx, d.Routine)
-		}
-	}
-}
-
 // removeRoutine takes a routine out of the registry and deletes its pg_proc
 // row. It may be gone already, for example after CREATE OR REPLACE in the same
 // transaction.
@@ -8210,7 +8061,6 @@ func removeRoutine(ctx *Context, r *catalog.Routine) {
 			_ = deleteRoutineCatalogHeapRow(ctx, r.OID)
 		}
 	}
-	funcStats.dropFunction(r.OID)
 	noteFunctionStatsDrop(ctx, r.OID)
 }
 
@@ -8794,23 +8644,6 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 	}
 
-	// Transactional-DDL visibility (M0118-0008, partition-drop-index-locking):
-	// a non-CONCURRENTLY DROP INDEX inside an explicit transaction defers the
-	// actual catalog/relfile/WAL removal until COMMIT. The AccessExclusiveLock
-	// taken by lockDropIndexTree below is already held to commit, so until the
-	// dropping transaction commits the index stays in the shared catalog and
-	// another session's `pg_locks JOIN pg_class` still observes its row and the
-	// dropper's lock — matching PG, which keeps the old catalog tuple visible to
-	// other snapshots until commit. In autocommit (no lock held, historical
-	// behaviour) the removal stays immediate. ApplyPendingIndexDrops performs
-	// the deferred removal; a ROLLBACK discards it via EndExplicitTransaction.
-	var deferSess *BasicSession
-	if !s.Concurrent && o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-		if bs, ok := o.ctx.Session.(*BasicSession); ok {
-			deferSess = bs
-		}
-	}
-
 	flagInval := false
 	droppedOIDs := make([]uint32, 0, len(s.Names))
 	dbOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
@@ -8878,8 +8711,6 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		name = idx.ExplicitName()
 		rel := o.ctx.Catalog.IndexRelFileNode(idx)
 		dropOID := idx.OID
-		dropSchema := idx.Schema
-		dropName := idx.Name
 		if isIM {
 			for _, child := range im.IndexPartitionChildren(idx.OID, dbOid) {
 				if !withParent[child.OID] {
@@ -8888,19 +8719,6 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 					queue = append(queue, n)
 				}
 			}
-		}
-		// Explicit transaction: defer the real removal to COMMIT (see the
-		// transactional-DDL note above). M0118-0008.
-		if deferSess != nil {
-			deferSess.AddPendingIndexDrop(PendingIndexDrop{
-				Name:           name,
-				OID:            dropOID,
-				Schema:         dropSchema,
-				IdxName:        dropName,
-				Rel:            rel,
-				SavepointDepth: deferSess.SavepointDepth(),
-			})
-			continue
 		}
 		if err := o.ctx.Catalog.DropIndex(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); err != nil {
 			return &ExecError{Code: "XX000", Pos: s.Pos(), Message: err.Error()}
@@ -8936,8 +8754,7 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 	if catalogHeapSyncAvailable(o.ctx) {
 		if err := o.ctx.MaterializeWriterXID(); err == nil {
 			xmax := o.ctx.Tx.XID
-			// tableCatalogDBOids, not catalogDBOids — the immediate-drop twin
-			// of ApplyPendingIndexDrops' own stamp set. Since M0127-P5.6-f-pre
+			// tableCatalogDBOids, not catalogDBOids. Since M0127-P5.6-f-pre
 			// an index's rows are written to the connection database's own
 			// heap, so a distinct-dbOid index has nothing to stamp in
 			// DefaultDBOid and its real row would survive the drop.
@@ -8953,130 +8770,6 @@ func (o *ddlOp) execDropIndex(s *parser.DropIndexStmt) error {
 		}
 	}
 	return nil
-}
-
-// ApplyPendingIndexDrops performs the deferred catalog/relfile/WAL removal for
-// every DROP INDEX that execDropIndex deferred to COMMIT (see PendingIndexDrop).
-// It mirrors execDropIndex's immediate-removal path. Callers MUST invoke it from
-// the commit paths BEFORE TxnMgr.Commit so the drop's WAL precedes the commit
-// record and the pg_class xmax stamp uses the still-live transaction XID. A
-// ROLLBACK never calls this; EndExplicitTransaction discards the pending list.
-// M0118-0008.
-func ApplyPendingIndexDrops(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	drops := sess.TakePendingIndexDrops()
-	if len(drops) == 0 {
-		return
-	}
-	dbOid := catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)
-	flagInval := false
-	droppedOIDs := make([]uint32, 0, len(drops))
-	for _, d := range drops {
-		if err := ctx.Catalog.DropIndex(d.Name, dbOid); err != nil {
-			// Best-effort: the index may already be gone (e.g. a concurrent
-			// drop). Skip rather than abort an in-progress commit.
-			continue
-		}
-		flagInval = true
-		droppedOIDs = append(droppedOIDs, d.OID)
-		if ctx.Pool != nil {
-			_ = dropRelationStorage(ctx, d.Rel, false)
-			// B5 Slice A: RecordKindDropIndex(21) retired — the pg_class row is
-			// xmax-stamped on disk below (deleteCatalogRowsForOID, WAL-logged).
-		}
-	}
-	if flagInval && ctx.TxnMgr != nil {
-		ctx.TxnMgr.SetRelcacheInvalPending()
-	}
-	if catalogHeapSyncAvailable(ctx) {
-		if err := ctx.MaterializeWriterXID(); err == nil {
-			xmax := ctx.Tx.XID
-			// tableCatalogDBOids, not catalogDBOids: since M0127-P5.6-f-pre an
-			// index's pg_class/pg_index rows are written to the connection
-			// database's own heap, so a distinct-dbOid index's rows exist only
-			// there — stamping DefaultDBOid+mirror would leave a dropped index
-			// live and it would come back on the next restart.
-			for _, dbOid := range tableCatalogDBOids(ctx) {
-				for _, oid := range droppedOIDs {
-					deleteCatalogRowsForOID(ctx, dbOid, oid, xmax)
-					stampIndexRowsForIndexOID(ctx, dbOid, oid, xmax)
-				}
-			}
-			if err := dropRelationDepend(ctx, droppedOIDs...); err != nil {
-				slog.Warn("the pg_depend rows of a dropped index stay", "err", err)
-			}
-		}
-	}
-}
-
-// ApplyPendingPartitionAttaches performs the deferred catalog registration for
-// every ATTACH PARTITION that the AlterTableAttachPartition case deferred to
-// COMMIT (see PendingPartitionAttach). It sets the child's partition bounds and
-// registers the parent-child link, making the new partition routable/visible to
-// other sessions for the first time. Callers MUST invoke it from the commit paths
-// BEFORE TxnMgr.Commit, mirroring ApplyPendingIndexDrops. A ROLLBACK never calls
-// this; EndExplicitTransaction discards the pending list. M0118-0008.
-func ApplyPendingPartitionAttaches(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	attaches := sess.TakePendingPartitionAttaches()
-	if len(attaches) == 0 {
-		return
-	}
-	im, ok := ctx.Catalog.(*catalog.InMemory)
-	if !ok {
-		return
-	}
-	for _, a := range attaches {
-		childTbl, ok := im.LookupTableByOID(a.ChildOID, ctxSeqDBOid(ctx))
-		if !ok {
-			// The child was dropped within the same transaction before commit;
-			// nothing to register.
-			continue
-		}
-		if a.Bounds != nil {
-			childTbl.PartitionBounds = a.Bounds
-		}
-		im.RegisterPartitionChild(a.ParentOID, a.ChildOID)
-		// M0134-0002 C9 residual (S2): same column-merge as the immediate ATTACH
-		// arm (MergeAttributesIntoExisting, tablecmds.c:17500) — an ATTACH that
-		// was deferred to COMMIT must also mark the child's same-named columns
-		// Inherited, else the inherited-DDL guards stay off on the ATTACHed child.
-		if parentTbl, ok := im.LookupTableByOID(a.ParentOID, ctxSeqDBOid(ctx)); ok {
-			markAttachedColumnsInherited(parentTbl, childTbl)
-		}
-		// fk-partitioned-1 (design 0118-0120): the partition is now registered
-		// (IsPartitionChild true), so a concurrent DELETE that was waiting on
-		// this attach can resolve via the normal committed-clone path; drop the
-		// in-flight marker.
-		im.ClearPendingAttachXID(a.ChildOID)
-		// The commit-time half of ATTACH PARTITION re-journals the child's
-		// partition link too (M0149-0061k).
-		childTbl.PartitionParentOID = a.ParentOID
-		_ = resyncPartitionLinkCtx(ctx, childTbl)
-	}
-}
-
-// DiscardPendingInheritanceChanges drops every deferred inheritance change without
-// applying it, clearing the matching catalog pending-counter marks. Called from
-// the rollback path (ProcessRollbackUndos) so a ROLLBACK leaves the inheritance
-// state untouched. Design 0118-0080 (M0118-0008).
-func DiscardPendingInheritanceChanges(ctx *Context, sess *BasicSession) {
-	if ctx == nil || sess == nil {
-		return
-	}
-	changes := sess.TakePendingInheritanceChanges()
-	if len(changes) == 0 {
-		return
-	}
-	if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-		for range changes {
-			im.UnmarkInheritanceChangePending()
-		}
-	}
 }
 
 // lockDropIndexTree acquires the full set of AccessExclusiveLocks that
@@ -9183,41 +8876,6 @@ func (o *ddlOp) lockPartitionSubtreeAccessExcl(im *catalog.InMemory, tbl *catalo
 		}
 	}
 	return nil
-}
-
-// lockDefaultPartitionForAttach takes a transaction-scoped AccessExclusiveLock
-// on the parent's existing DEFAULT partition (if any) before a new non-default
-// partition is attached, mirroring PostgreSQL ATExecAttachPartition:
-//
-//	defaultPartOid = get_default_oid_from_partdesc(RelationGetPartitionDesc(rel, true));
-//	if (OidIsValid(defaultPartOid))
-//	    LockRelationOid(defaultPartOid, AccessExclusiveLock);
-//
-// Attaching a new partition narrows the default partition's implicit
-// constraint, so PG locks it exclusively for the duration of the attaching
-// transaction. A concurrent INSERT that routes to the default
-// (RowExclusiveLock) then waits until the attach commits, after which the
-// default's tightened constraint can reject the routed rows. Transaction-scoped
-// via acquireDDLLockTxn (a no-op in autocommit / for system relations), so the
-// hot path and plain CREATE TABLE … PARTITION OF are unaffected.
-// inheritDeferSession returns the BasicSession to record a deferred-to-COMMIT
-// ALTER TABLE … {NO} INHERIT change against, or nil when the change must be
-// applied immediately. It returns non-nil only inside an explicit transaction
-// over an InMemory catalog (mirrors the ATTACH PARTITION deferral gate): in
-// autocommit the inheritance mutation is applied at statement time as before.
-// Design 0118-0080 (M0118-0008 alter-table-4).
-func (o *ddlOp) inheritDeferSession() *BasicSession {
-	if o.ctx == nil || o.ctx.Session == nil || !o.ctx.Session.InExplicitTransaction() {
-		return nil
-	}
-	bs, ok := o.ctx.Session.(*BasicSession)
-	if !ok {
-		return nil
-	}
-	if _, ok := o.ctx.Catalog.(*catalog.InMemory); !ok {
-		return nil
-	}
-	return bs
 }
 
 func (o *ddlOp) lockDefaultPartitionForAttach(parent *catalog.Table) error {
@@ -10391,67 +10049,33 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			// ATTACH PARTITION only establishes the parent-child relationship and
 			// partition bounds. The child's PartitionKey/Method are properties of its
 			// OWN PARTITION BY clause and must NOT be overwritten by the parent's values.
-			boundsToSet := []catalog.PartitionBound{pb}
-			// M0118-0008: ATTACH PARTITION inside an explicit transaction defers the
-			// catalog registration (partition bounds + parent-child link) to COMMIT,
-			// so a concurrent session does not see the new partition and an INSERT
-			// routing through the parent falls to the DEFAULT partition — where it
-			// blocks on the default-partition AccessExclusiveLock taken above. This
-			// mirrors PG transactional-DDL visibility: an uncommitted ATTACH is
-			// invisible to other snapshots (partition-concurrent-attach spec). In
-			// autocommit the registration stays immediate. The default-partition lock
-			// and the data-conflict check above always run at statement time, as in
-			// PG. The child's own indexes are still propagated immediately below
-			// (harmless: the child is not yet routable until commit).
-			var deferAttach *BasicSession
-			if o.ctx.Session != nil && o.ctx.Session.InExplicitTransaction() {
-				if bs, oks := o.ctx.Session.(*BasicSession); oks {
-					if _, okc := o.ctx.Catalog.(*catalog.InMemory); okc {
-						deferAttach = bs
-					}
-				}
-			}
-			if deferAttach != nil {
-				deferAttach.AddPendingPartitionAttach(PendingPartitionAttach{
-					ParentOID:      tbl.OID,
-					ChildOID:       childTbl.OID,
-					Bounds:         boundsToSet,
-					SavepointDepth: deferAttach.SavepointDepth(),
-				})
-				// fk-partitioned-1 concurrent Class B (design 0118-0120): when the
-				// parent carries a foreign key, the clone just placed on childTbl
-				// (cloneAndValidateAttachPartitionFKs above) referenced the parent
-				// table's rows under the equivalent of FOR KEY SHARE. Record this
-				// in-flight attach's XID so a concurrent DELETE of one of those
-				// referenced rows waits for the attach to commit before firing the
-				// referenced-side partition check — mirroring PG, where the attach
-				// holds the KEY SHARE locks to commit. Materialize the XID so the
-				// waiter has a real transaction id to block on.
-				if len(tbl.ForeignKeys) > 0 {
-					if err := o.ctx.MaterializeWriterXID(); err == nil {
-						if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-							im.SetPendingAttachXID(childTbl.OID, uint32(o.ctx.Tx.XID))
-						}
-					}
-				}
-			} else {
-				childTbl.PartitionBounds = boundsToSet
-				if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-					im.RegisterPartitionChild(tbl.OID, childTbl.OID)
-					// M0134-0002 C9 residual (S2): mark the child's same-named
-					// columns Inherited so the inherited-DDL guards (DROP / RENAME /
-					// ALTER TYPE) fire on an ATTACHed partition. Mirrors PG's
-					// MergeAttributesIntoExisting (tablecmds.c:17500).
-					markAttachedColumnsInherited(tbl, childTbl)
-				}
-				// The child's own parent link, as CREATE TABLE … PARTITION OF
-				// sets it (it was left 0, so pg_class.relispartition and
-				// relpartbound were never written for an ATTACHed partition).
-				// M0149-0061k.
-				childTbl.PartitionParentOID = tbl.OID
-				if err := o.resyncPartitionLink(childTbl); err != nil {
+			// A transaction in progress that removes a row which the child refers
+			// to waits for this one. PostgreSQL's holds FOR KEY SHARE locks on
+			// those rows (fk-partitioned-1).
+			if im, ok := underlyingInMemory(o.ctx.Catalog); ok && len(tbl.ForeignKeys) > 0 && o.ctx.TxnMgr != nil && o.ctx.Tx.Handle != 0 {
+				if err := o.ctx.MaterializeWriterXID(); err != nil {
 					return err
 				}
+				child, xid := childTbl.OID, uint32(o.ctx.Tx.XID)
+				im.NoteAttach(tbl.OID, child, xid)
+				o.ctx.TxnMgr.AtEnd(o.ctx.Tx.Handle, func(transam.XactMarker) { im.EndAttach(child, xid) })
+			}
+			childTbl.PartitionBounds = []catalog.PartitionBound{pb}
+			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+				im.RegisterPartitionChild(tbl.OID, childTbl.OID)
+				// M0134-0002 C9 residual (S2): mark the child's same-named
+				// columns Inherited so the inherited-DDL guards (DROP / RENAME /
+				// ALTER TYPE) fire on an ATTACHed partition. Mirrors PG's
+				// MergeAttributesIntoExisting (tablecmds.c:17500).
+				markAttachedColumnsInherited(tbl, childTbl)
+			}
+			// The child's own parent link, as CREATE TABLE … PARTITION OF
+			// sets it (it was left 0, so pg_class.relispartition and
+			// relpartbound were never written for an ATTACHed partition).
+			// M0149-0061k.
+			childTbl.PartitionParentOID = tbl.OID
+			if err := o.resyncPartitionLink(childTbl); err != nil {
+				return err
 			}
 			// Propagate parent unique/PK indexes to the newly attached child
 			// partition. In PostgreSQL, ATTACH PARTITION requires the child to
@@ -10475,9 +10099,17 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 			if !ok {
 				break
 			}
-			childTbl, ok := o.ctx.Catalog.LookupTable(act.DetachPartitionChild, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+			if tbl.PartitionMethod == "" {
+				return &ExecError{Code: "42809",
+					Message: fmt.Sprintf("ALTER action %s cannot be performed on relation \"%s\"", alterActionName(act.Kind), tbl.Name),
+					Detail:  relkindNotSupportedDetail(tbl)}
+			}
+			childTbl, ok := o.lookupTableWithSearch(act.DetachPartitionChild)
 			if !ok {
-				break
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" does not exist", act.DetachPartitionChild.String())}
+			}
+			if childTbl.PartitionParentOID != tbl.OID {
+				return &ExecError{Code: "42P01", Message: fmt.Sprintf("relation \"%s\" is not a partition of relation \"%s\"", childTbl.Name, tbl.Name)}
 			}
 			if act.DetachConcurrently {
 				// ALTER TABLE … DETACH PARTITION … CONCURRENTLY is two-phase
@@ -12778,8 +12410,7 @@ func waitTableACLChange(ctx *Context, tableOID uint32) *ExecError {
 }
 
 // waitTablePendingDrop blocks (deadlock-aware) until an in-flight `DROP TABLE …`
-// on the relation with OID tableOID, deferred to COMMIT, has committed or
-// aborted. The deferred DROP records its writer XID as the pg_class tuple's
+// on the relation with OID tableOID has committed or aborted. The DROP records its writer XID as the pg_class tuple's
 // delete xmax (Catalog.SetTablePendingDropXID); an explicit rowmark
 // (SELECT … FROM pg_class … FOR UPDATE) must wait on it exactly as PG's tuple
 // lock waits on the delete xmax stamped by heap_delete — intra-grant-inplace
@@ -16179,7 +15810,7 @@ func (o *ddlOp) colStillInherited(tbl *catalog.Table, colName string) bool {
 	if !ok {
 		return false
 	}
-	for _, parentOID := range o.inheritanceParents(tbl) {
+	for _, parentOID := range tbl.InheritsParentOIDs {
 		if o.parentStillHasColumn(im, parentOID, tbl.OID, colName) {
 			return true
 		}
@@ -16982,13 +16613,11 @@ func RunOnCommitActions(ctx *Context, sess *BasicSession) error {
 // PERFORM_DELETION_INTERNAL | PERFORM_DELETION_QUIETLY) (tablecmds.c:19394), so
 // partition children are always dropped and inheritance children cascade too;
 // the AccessibleInheritanceChildren filter excludes other-session temp children
-// (RELATION_IS_OTHER_TEMP). The drop is immediate (allowDefer=false): this pass
-// already runs at COMMIT, so deferring to the same commit's
-// ApplyPendingTableDrops would be pointless. M0134-0072.
+// (RELATION_IS_OTHER_TEMP). M0134-0072.
 func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return o.dropTableByRef(name, tbl, false)
+		return o.dropTableByRef(name, tbl)
 	}
 	visited := map[uint32]bool{tbl.OID: true}
 	var dropDescendants func(parent *catalog.Table) error
@@ -17006,7 +16635,7 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 			if err := dropDescendants(child); err != nil {
 				return err
 			}
-			if err := o.dropTableByRef(parser.ObjectName{Schema: child.Schema, Name: child.Name}, child, false); err != nil {
+			if err := o.dropTableByRef(parser.ObjectName{Schema: child.Schema, Name: child.Name}, child); err != nil {
 				return err
 			}
 		}
@@ -17015,7 +16644,7 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 	if err := dropDescendants(tbl); err != nil {
 		return err
 	}
-	return o.dropTableByRef(name, tbl, false)
+	return o.dropTableByRef(name, tbl)
 }
 
 // truncateTableAndPartitions truncates a single table's heap + indexes and
@@ -17139,9 +16768,8 @@ func (o *ddlOp) walLogCreateRoutine(r *catalog.Routine) error {
 
 // walLogDropRoutine WAL-logs a routine removal by OID (DU-002
 // restart-persistence follow-up to M0119-0004, loop #71 ledger resume
-// point). Used for DROP FUNCTION's and DROP PROCEDURE's immediate-autocommit
-// removal, CASCADE-dependent drops, and (via ApplyDeferredRoutineDrops)
-// either statement's deferred-at-commit removal.
+// point). Used for DROP FUNCTION's and DROP PROCEDURE's
+// removal and CASCADE-dependent drops.
 func (o *ddlOp) walLogDropRoutine(oid uint32) error {
 	// RemoveFunctionById → pgstat_drop_function: the commit record names the
 	// function's stats entry. M0149-0032b.
@@ -17495,18 +17123,6 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	// Extract dependency information for information_schema views (SQL functions only).
 	if lang == "sql" {
 		ExtractRoutineDeps(r.Body, r.ArgDefaults, schema, r, o.ctx.Catalog)
-	}
-	// DROP-then-CREATE of the same signature inside one transaction: a deferred
-	// DROP FUNCTION (M0118-0009 `stats`) leaves the old routine in the registry
-	// until COMMIT, which would make this CREATE collide and would later drop the
-	// freshly created routine at COMMIT. Apply that deferred drop now (remove the
-	// old routine + its stats) so the recreate replaces it cleanly.
-	if bsess, ok := o.ctx.Session.(*BasicSession); ok {
-		if old := bsess.TakeDeferredRoutineDropMatching(r.Schema, r.Name, r.Signature()); old != nil {
-			_ = rs.DropRoutine(old)
-			funcStats.dropFunction(old.OID)
-			noteFunctionStatsDrop(o.ctx, old.OID)
-		}
 	}
 	if lang == "c" { // interpret_AS_clause
 		r.Probin, r.Body = s.Body, s.LinkSymbol
@@ -18455,7 +18071,7 @@ func stampCatalogRowsTuple(ctx *Context, rel storage.RelFileNode, xmax storage.T
 				if !match(ht) {
 					continue
 				}
-				if err := storage.PageSetHeapTupleXmax(page, lineNo, xmax); err != nil {
+				if err := setTupleDeleted(ctx, page, lineNo, ht.Header, xmax); err != nil {
 					continue
 				}
 				countCatalogChange(ctx, rel, recordRelDelete)
@@ -20766,7 +20382,7 @@ func truncateRelation(ctx *Context, rel storage.RelFileNode) error {
 			if !transam.TupleVisibleSubxact(tuple.Header, ctx.Snap, ctx.Tx.XID, ctx.TxnMgr, ctx.CmdID, ctx.comboStore(), ctx.MultiXact) {
 				continue
 			}
-			if serr := storage.PageSetHeapTupleXmax(page, slot, effectiveWriterXID(ctx)); serr != nil {
+			if serr := setTupleDeleted(ctx, page, slot, tuple.Header, effectiveWriterXID(ctx)); serr != nil {
 				continue
 			}
 			// Dirty the page and WAL-log the delete, as heap_delete does.
@@ -21741,142 +21357,147 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 	}
 	// Generic IF EXISTS / non-IF-EXISTS fallthrough for all remaining object types
 	// (text search, collation, conversion, language, server, FDW, trigger, etc.).
-	if s.IfExists {
-		for _, name := range s.Names {
-			if o.dropSchemaQualifiedNotice(name) {
-				continue
+	// The other kinds: a name that is not found is an error or, with IF
+	// EXISTS, a notice.
+	for _, name := range s.Names {
+		if o.dropRegisteredObject(objType, name) {
+			continue
+		}
+		if !s.IfExists {
+			return &ExecError{
+				Code:    "42704",
+				Pos:     s.Pos(),
+				Message: fmt.Sprintf("%s %q does not exist", s.ObjType, name.String()),
 			}
+		}
+		if !o.dropSchemaQualifiedNotice(name) {
 			o.ctx.AddNotice(fmt.Sprintf("%s %q does not exist, skipping", s.ObjType, name.String()))
-		}
-		return nil
-	}
-	// Without IF EXISTS, pretend the first name doesn't exist (generates error).
-	// Check compat registry for noop-created objects that can be silently dropped.
-	if len(s.Names) > 0 {
-		switch objType {
-		case "conversion", "text search configuration", "text search dictionary",
-			"text search parser", "text search template":
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				// Drop the dump-visible pg_conversion registry entry too so a
-				// dropped conversion stops round-tripping through pg_dump
-				// (DU-002 slice 399); harmless for the other object types.
-				if objType == "conversion" {
-					// B2.2 slice 4: capture the OID before the registry
-					// drop, then stamp xmax on the pg_conversion heap row
-					// (kind 41 retired).
-					var convOID uint32
-					if uc := im.FindConversion(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); uc != nil {
-						convOID = uc.OID
-					}
-					if im.DropConversion(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if convOID != 0 {
-							deleteConversionCatalogRow(o.ctx, convOID)
-						}
-						// M0134-0106: must return here, mirroring the
-						// text-search-dictionary/-configuration cases below.
-						// Without it, a successful drop fell through to the
-						// DropCompatObject gate, which is keyed by the
-						// CREATE-time name string (schema-qualified, e.g.
-						// "public.mydef") while DROP CONVERSION supplies the
-						// bare name — the mismatch made a real, successful
-						// drop raise a spurious "conversion ... does not
-						// exist" (real PG: DropConversionById always
-						// succeeds once name resolution finds the object).
-						im.DropCompatObject(objType, s.Names[0].String())
-						return nil
-					}
-				}
-				if objType == "text search dictionary" {
-					// B3.5: capture the OID before the registry drop, then
-					// stamp xmax on the pg_ts_dict heap row (kind 105 retired).
-					var dictOID uint32
-					if ud := im.FindTSDict(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ud != nil {
-						dictOID = ud.OID
-					}
-					if im.DropTSDict(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						// Return on a successful registry drop rather than
-						// falling through to the DropCompatObject gate below,
-						// which is keyed by the CURRENT name — a renamed
-						// dictionary's compat entry is stale, so rename-then-
-						// drop otherwise failed 42704 (pre-existing gap,
-						// surfaced by the B3.5 waldump workload).
-						if dictOID != 0 {
-							deleteTSDictCatalogRow(o.ctx, dictOID)
-						}
-						im.DropCompatObject(objType, s.Names[0].String())
-						return nil
-					}
-				}
-				if objType == "text search configuration" {
-					// B3.6: capture the OID before the registry drop, then
-					// stamp xmax on the pg_ts_config base row + all its
-					// pg_ts_config_map rows (kind 108 retired). Return on a
-					// successful drop rather than falling through to the
-					// current-name-keyed DropCompatObject gate (the B3.5
-					// rename-then-drop fix, applied here too).
-					var cfgOID uint32
-					if cfg := im.FindTSConfig(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); cfg != nil {
-						cfgOID = cfg.OID
-					}
-					if im.DropTSConfig(s.Names[0].Name, s.Names[0].Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						if cfgOID != 0 {
-							deleteTSConfigCatalogRows(o.ctx, cfgOID)
-						}
-						im.DropCompatObject(objType, s.Names[0].String())
-						return nil
-					}
-				}
-				if im.DropCompatObject(objType, s.Names[0].String()) {
-					return nil
-				}
-			}
-		case "event trigger":
-			// Drop the dump-visible pg_event_trigger registry entry (DU-002,
-			// M0119-0004) so a dropped event trigger stops round-tripping
-			// through pg_dump.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				name := s.Names[0].String()
-				// B3.2: capture the OID before the registry drop, then
-				// stamp xmax on the pg_event_trigger heap row (kind 57
-				// retired).
-				var evtOID uint32
-				if et, found := im.LookupEventTrigger(name); found {
-					evtOID = et.OID
-				}
-				if im.DropEventTrigger(name) {
-					if evtOID != 0 {
-						deleteEventTriggerCatalogRow(o.ctx, evtOID)
-					}
-					return nil
-				}
-			}
-		case "access method":
-			// Drop the dump-visible pg_am registry entry (DU-002,
-			// M0119-0004) so a dropped access method stops round-tripping
-			// through pg_dump.
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				name := s.Names[0].String()
-				// B3.7: capture the OID before the registry drop, then stamp
-				// xmax on the pg_am heap row (kind 71 retired).
-				var amOID uint32
-				if am := im.FindAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); am != nil {
-					amOID = am.OID
-				}
-				if im.DropAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-					if amOID != 0 {
-						deleteAccessMethodCatalogRow(o.ctx, amOID)
-					}
-					return nil
-				}
-			}
-		}
-		return &ExecError{
-			Code:    "42704",
-			Pos:     s.Pos(),
-			Message: fmt.Sprintf("%s %q does not exist", s.ObjType, s.Names[0].String()),
 		}
 	}
 	return nil
+}
+
+// dropRegisteredObject drops an object of a kind that only its registry and
+// its catalog row know. It reports whether there was one.
+func (o *ddlOp) dropRegisteredObject(objType string, name parser.ObjectName) bool {
+	switch objType {
+	case "conversion", "text search configuration", "text search dictionary",
+		"text search parser", "text search template":
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			// Drop the dump-visible pg_conversion registry entry too so a
+			// dropped conversion stops round-tripping through pg_dump
+			// (DU-002 slice 399); harmless for the other object types.
+			if objType == "conversion" {
+				// B2.2 slice 4: capture the OID before the registry
+				// drop, then stamp xmax on the pg_conversion heap row
+				// (kind 41 retired).
+				var convOID uint32
+				if uc := im.FindConversion(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); uc != nil {
+					convOID = uc.OID
+				}
+				if im.DropConversion(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					if convOID != 0 {
+						deleteConversionCatalogRow(o.ctx, convOID)
+					}
+					// M0134-0106: must return here, mirroring the
+					// text-search-dictionary/-configuration cases below.
+					// Without it, a successful drop fell through to the
+					// DropCompatObject gate, which is keyed by the
+					// CREATE-time name string (schema-qualified, e.g.
+					// "public.mydef") while DROP CONVERSION supplies the
+					// bare name — the mismatch made a real, successful
+					// drop raise a spurious "conversion ... does not
+					// exist" (real PG: DropConversionById always
+					// succeeds once name resolution finds the object).
+					im.DropCompatObject(objType, name.String())
+					return true
+				}
+			}
+			if objType == "text search dictionary" {
+				// B3.5: capture the OID before the registry drop, then
+				// stamp xmax on the pg_ts_dict heap row (kind 105 retired).
+				var dictOID uint32
+				if ud := im.FindTSDict(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ud != nil {
+					dictOID = ud.OID
+				}
+				if im.DropTSDict(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					// Return on a successful registry drop rather than
+					// falling through to the DropCompatObject gate below,
+					// which is keyed by the CURRENT name — a renamed
+					// dictionary's compat entry is stale, so rename-then-
+					// drop otherwise failed 42704 (pre-existing gap,
+					// surfaced by the B3.5 waldump workload).
+					if dictOID != 0 {
+						deleteTSDictCatalogRow(o.ctx, dictOID)
+					}
+					im.DropCompatObject(objType, name.String())
+					return true
+				}
+			}
+			if objType == "text search configuration" {
+				// B3.6: capture the OID before the registry drop, then
+				// stamp xmax on the pg_ts_config base row + all its
+				// pg_ts_config_map rows (kind 108 retired). Return on a
+				// successful drop rather than falling through to the
+				// current-name-keyed DropCompatObject gate (the B3.5
+				// rename-then-drop fix, applied here too).
+				var cfgOID uint32
+				if cfg := im.FindTSConfig(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); cfg != nil {
+					cfgOID = cfg.OID
+				}
+				if im.DropTSConfig(name.Name, name.Schema, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					if cfgOID != 0 {
+						deleteTSConfigCatalogRows(o.ctx, cfgOID)
+					}
+					im.DropCompatObject(objType, name.String())
+					return true
+				}
+			}
+			if im.DropCompatObject(objType, name.String()) {
+				return true
+			}
+		}
+	case "event trigger":
+		// Drop the dump-visible pg_event_trigger registry entry (DU-002,
+		// M0119-0004) so a dropped event trigger stops round-tripping
+		// through pg_dump.
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			name := name.String()
+			// B3.2: capture the OID before the registry drop, then
+			// stamp xmax on the pg_event_trigger heap row (kind 57
+			// retired).
+			var evtOID uint32
+			if et, found := im.LookupEventTrigger(name); found {
+				evtOID = et.OID
+			}
+			if im.DropEventTrigger(name) {
+				if evtOID != 0 {
+					deleteEventTriggerCatalogRow(o.ctx, evtOID)
+				}
+				return true
+			}
+		}
+	case "access method":
+		// Drop the dump-visible pg_am registry entry (DU-002,
+		// M0119-0004) so a dropped access method stops round-tripping
+		// through pg_dump.
+		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
+			name := name.String()
+			// B3.7: capture the OID before the registry drop, then stamp
+			// xmax on the pg_am heap row (kind 71 retired).
+			var amOID uint32
+			if am := im.FindAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); am != nil {
+				amOID = am.OID
+			}
+			if im.DropAccessMethod(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+				if amOID != 0 {
+					deleteAccessMethodCatalogRow(o.ctx, amOID)
+				}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // castTypeOIDMatch reports whether b is binary-coercible FROM a for CREATE

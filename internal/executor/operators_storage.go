@@ -4825,7 +4825,7 @@ func (o *updateOp) nextVirtualPgDatabase() (TupleSlot, error) {
 				Message: fmt.Sprintf("UPDATE pg_database is only supported for the datconnlimit column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -4918,7 +4918,7 @@ func (o *updateOp) nextVirtualPgAmproc() (TupleSlot, error) {
 				Message: fmt.Sprintf("UPDATE pg_amproc is only supported for the amproc column (got %q)", colName)}
 		}
 	}
-	for _, rawRow := range tbl.VirtualRows() {
+	for _, rawRow := range virtualRowsOf(o.ctx, tbl) {
 		row := make(Row, len(tbl.Columns))
 		for j := range tbl.Columns {
 			cell := ""
@@ -5084,15 +5084,9 @@ func newDeleteOp(p *optimizer.Delete) (*deleteOp, error) {
 }
 
 // tryPgClassCatalogDelete handles `DELETE FROM pg_class WHERE { relname = '<rel>'
-// | oid = <n> }` as a transaction-deferred table drop (intra-grant-inplace perm
-// 10). PostgreSQL's heap_delete on the pg_class tuple stamps its delete xmax and
-// keeps the row visible until the deleting transaction commits; a concurrent
-// rowmark or in-place updater waits on that xmax, then finds the tuple gone once
-// the delete commits. goopg has no pg_class heap, so we record the deleting
-// transaction's writer XID as the pg_class delete xmax (a concurrent
-// SELECT … FOR UPDATE waits on it via waitTablePendingDrop) and defer the actual
-// catalog removal to COMMIT (the relation stays visible to other sessions until
-// then). Returns handled=true when the delete targeted pg_class and was applied
+// | oid = <n> }` as a drop of the table (intra-grant-inplace perm
+// 10). A concurrent SELECT … FOR UPDATE of the row waits for the transaction
+// (waitTablePendingDrop). Returns handled=true when the delete targeted pg_class and was applied
 // (or matched no live relation); false to fall through to the generic delete.
 // Design 0118-0117.
 func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
@@ -5103,9 +5097,8 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	// Deferral requires an explicit transaction block — outside one (autocommit)
-	// no spec exercises this, so fall through to the generic (no-op) path rather
-	// than dropping the relation out from under the virtual catalog.
+	// Outside a transaction block, fall through to the generic (no-op) path
+	// rather than dropping the relation out from under the virtual catalog.
 	bsess, isBasic := o.ctx.Session.(*BasicSession)
 	if !isBasic || !bsess.InExplicitTransaction() {
 		return false, nil
@@ -5121,17 +5114,14 @@ func (o *deleteOp) tryPgClassCatalogDelete() (bool, error) {
 	if !found || tbl == nil {
 		return true, nil // already gone → 0 rows affected
 	}
-	if err := o.ctx.MaterializeWriterXID(); err != nil {
+	done := recordCatalogChanges(o.ctx, false)
+	err := (&ddlOp{ctx: o.ctx}).dropTableByRef(parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}, tbl)
+	if conflict := done(); err == nil {
+		err = conflict
+	}
+	if err != nil {
 		return false, err
 	}
-	// Record the pg_class delete xmax BEFORE deferring so a concurrent rowmark
-	// that records itself and then waits (waitTablePendingDrop) observes our XID.
-	im.SetTablePendingDropXID(tbl.OID, uint32(o.ctx.Tx.XID))
-	bsess.AddPendingTableDrop(PendingTableDrop{
-		Name:           parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name},
-		Table:          tbl,
-		SavepointDepth: bsess.SavepointDepth(),
-	})
 	o.rowsAffected++
 	return true, nil
 }

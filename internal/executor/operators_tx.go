@@ -199,30 +199,6 @@ func (o *transactionOp) execCommit() error {
 		}
 		return ssiErr
 	}
-	// M0118-0008: apply DROP INDEX removals deferred to COMMIT (the index's
-	// pg_class row + lock were kept visible to other sessions until now). Must
-	// run BEFORE TxnMgr.Commit so the drop WAL precedes the commit record and
-	// the pg_class xmax stamp uses the still-live XID.
-	if sess, isBas := o.ctx.Session.(*BasicSession); isBas {
-		ApplyPendingIndexDrops(o.ctx, sess)
-		// M0118-0008: register ATTACH PARTITION deferred to COMMIT (the new
-		// partition was invisible to other sessions until now).
-		ApplyPendingPartitionAttaches(o.ctx, sess)
-		// M0118-0008: apply ALTER TABLE {NO} INHERIT deferred to COMMIT (the
-		// inheritance link change was invisible to other sessions until now).
-		if err := ApplyPendingInheritanceChanges(o.ctx, sess); err != nil {
-			o.abortCommit(tx)
-			return err
-		}
-		// M0118-0008 (alter-table-4 perm 3): apply DROP TABLE removals deferred to
-		// COMMIT (the table's catalog row + the dropper's AccessExclusiveLock were
-		// kept visible to other sessions until now).
-		ApplyPendingTableDrops(o.ctx, sess)
-		// M0118-0009 (`stats`): apply DROP FUNCTION removals deferred to COMMIT
-		// (the routine + its cumulative function-stats were kept visible/callable
-		// to other sessions until now).
-		ApplyDeferredRoutineDrops(o.ctx, sess)
-	}
 	if err := o.ctx.CommitTransaction(tx); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
 	}
@@ -296,20 +272,6 @@ func (o *transactionOp) execRollback() error {
 		o.ctx.XactCallbacks.AbortSubs(sess.NestLevel(), 2)
 		// Undo DDL creates, TRUNCATE page snapshots, and RESTART IDENTITY.
 		ProcessRollbackUndos(o.ctx, sess)
-		// M0118-0009 (`stats`): discard DROP FUNCTION/PROCEDURE drops deferred to COMMIT —
-		// the routines were never removed from the registry (kept visible until
-		// commit), so ROLLBACK only needs to drop the deferred entries.
-		sess.TakeDeferredRoutineDrops()
-		// fk-partitioned-1 (design 0118-0120): a deferred ATTACH PARTITION never
-		// registers on ROLLBACK, so drop any in-flight-attach FK markers it set
-		// (the partition stays unattached; a concurrent DELETE must not keep
-		// waiting on this aborted attach — IsXIDActive already guards that, but
-		// clear the markers eagerly to keep the map bounded).
-		if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-			for _, a := range sess.TakePendingPartitionAttaches() {
-				im.ClearPendingAttachXID(a.ChildOID)
-			}
-		}
 	}
 	if err := o.ctx.TxnMgr.Rollback(tx); err != nil {
 		return &ExecError{Code: "XX000", Pos: o.plan.Pos(), Message: err.Error()}
@@ -367,17 +329,6 @@ func rollbackDDLCreate(ctx *Context, entry DDLUndoEntry) {
 	}
 	if entry.IsIndex {
 		_ = ctx.Catalog.DropIndex(entry.Name, dbOid)
-	} else if entry.ShadowedTable != nil {
-		// This CREATE recreated a name whose collision check was waived
-		// because it matched a same-transaction deferred DROP (M0134-0023):
-		// restore the table it displaced instead of leaving the slot empty —
-		// a bare DropTable here would lose the original already-committed
-		// table entirely.
-		if im, ok := ctx.Catalog.(*catalog.InMemory); ok {
-			im.RegisterTable(entry.ShadowedTable, dbOid)
-		} else {
-			_ = ctx.Catalog.DropTable(entry.Name, dbOid)
-		}
 	} else {
 		_ = ctx.Catalog.DropTable(entry.Name, dbOid)
 	}
@@ -489,10 +440,6 @@ func ProcessRollbackUndos(ctx *Context, sess *BasicSession) {
 			}
 		}
 	}
-	// Drop any ALTER TABLE {NO} INHERIT changes deferred to COMMIT — a ROLLBACK
-	// leaves the inheritance state untouched (and clears the catalog pending-change
-	// marks that bypass the plan cache). M0118-0008 (alter-table-4).
-	DiscardPendingInheritanceChanges(ctx, sess)
 	// The catalog changes and whatever else is keyed by savepoint depth, all
 	// of them. M0149-0006.
 	if sess.RunSavepointUndosToDepth(0) && ctx.OnCommitDDL != nil {

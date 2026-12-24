@@ -224,25 +224,22 @@ transaction, and the remote session already gets `???` as the type name. ALTER T
 
 **PostgreSQL.** Catalog rows are MVCC; `systable_beginscan` reads with a catalog snapshot, `AcceptInvalidationMessages` runs at lock time.
 
-**The real fix** is smaller than a versioned catalog, because the locks allow only one uncommitted writer for an object: keep the *before-image*. The journal already computes (map, key, old, new) for every change of a transaction.
-- `inMemoryState` gets `uncommitted map[entryRef]beforeImage{xid, old any, had bool}`; the journal adds an entry at the first change of a key and removes it at commit or abort. Later changes of the same transaction keep the first image.
-- Every session reads through a view that knows its top-level XID, as DDL statements already do with `WithUndo`. A lookup that hits an entry with another XID returns the before-image; the usual case costs one test of an atomic counter ("no uncommitted DDL anywhere").
-- `*catalog.Table` and other pointers are changed in place in about 66 assignments; these must become copy-on-write (`im.MutateTable(oid, func(*Table))`), otherwise the before-image changes too. This is most of the work.
-- Commit publishes under one lock, so that another session sees all or nothing.
+**The fix** is smaller than a versioned catalog, because the locks allow only one uncommitted writer for an object: keep the *image*, what was there before. As built (`catalog/uncommitted.go`):
+- The undo journal already compares the registries before and after each change of a DDL statement. The same comparison gives, for each registry entry and each object changed in place, the image of the first change of the transaction. It stays until the transaction ends (`transam.Manager.AtEnd`), also
+  through PREPARE TRANSACTION.
+- While there are images, the handle of another session reads a *view*: a copy of the state in which the registries with a change are copied and the images put in place of the changes. Views are cached per session group and remade after a change. A handle chooses its state when it takes the lock for
+  reading, so all users of the maps stay as they are; without uncommitted DDL this costs one test of an atomic counter. The first plan of this section was a look for an image at every lookup, and `MutateTable` for the 66 places that change a table in place. That would have touched each of
+  the 420 accesses, and one forgotten would have been a silent error.
+- A commit publishes under the lock, so another session sees all or nothing.
+- It covers all registries of the catalog, the routines and the publications at once (P14-9 and P14-18).
+- The five lists that delayed a change to the commit (DROP INDEX, TABLE and FUNCTION, ATTACH PARTITION, [NO] INHERIT) are gone. The own transaction did not see its own change with them.
+- *Plan cache.* A session with uncommitted DDL has its own fingerprint in the cache. Every change of what a session sees moves the epoch of the plans (`PlansOutdated`): the DDL statement, the commit, abort and ROLLBACK TO. `LockPlan` plans again when the epoch has moved since planning.
 
-- *Plan cache.* `s.pc` (`postmaster/plancache.go`) is shared by all sessions, and `Invalidate` runs at the end of the DDL *statement* (`dispatch.go:3738`, `dispatch_extended.go:666`), not at commit. Today that works, since everybody sees the change at once. With before-images another
-  session would put a plan of the old state into the cache after that, and use it after the commit. So: a session with uncommitted DDL neither reads nor fills the cache (a flag at its first journal entry), and commit, abort and ROLLBACK TO clear it *after* publishing. `Put` compares a
-  catalog generation taken before planning, or a plan made across the commit slips in. Prepared statements keep the same generation. Test: B runs `SELECT *` four times before, during and after A's transaction with DROP or ADD COLUMN, for commit and rollback.
-
-Size: about 60 registries, 420 direct accesses to the six largest maps, plus ALTER TABLE's lock level (`AlterTableGetLockLevel`). XL as a whole (3000 to 5000 lines), but it can be done by registry, each step complete.
-
-**Smallest correct step (P14-9):** the mechanism with the four type registries (enum, composite, domain, range) and `MutateTable` for column lists. It hides CREATE and DROP TYPE, ADD, DROP and ALTER COLUMN, and removes line 3199 as far as the type name; that line also lacks
-`CONTEXT: importing foreign table "t5"`, which belongs to the error context of document 11 (P15-11). Not chosen: delaying the drop to the commit as `SetTablePendingDropXID` does for tables. The own transaction must not see the type any more, which the script requires.
-Then tables and indexes, functions, schemas, roles and ACLs, in that order (P14-18).
+**Differences that remain.** Two transactions that change the same object without a common lock, or create the same name: PostgreSQL waits for the first one, goopg fails at once ("tuple concurrently updated", "already exists").
 
 **CREATE ROLE and ROLLBACK.** `postmaster/role_ddl.go:107` uses `s.cfg.Catalog`, not the session's view, so the journal does not see it; the role remains. Credentials and `registerRole` are a second copy. Move the statement to `ddlOp` and derive the credential from the catalog (S, P14-8).
 
-**Risk.** Visibility of a before-image to code that needs the newest state: unique names (PostgreSQL waits on the unique index, then 23505; goopg must wait on the writer's XID), DROP of an object that another session is creating, autovacuum. Isolation tests with DDL cover most of it.
+**Tests.** `TestPort_UncommittedDDLIsHidden` (about 85 commands, two sessions, commit, rollback and savepoint), `TestPort_UncommittedDDLSessions` (plans, PREPARE TRANSACTION), `catalog/uncommitted_test.go`, and the isolation tests with DDL.
 
 ## 9. Triggers
 
@@ -736,7 +733,7 @@ Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upst
 | P14-6 | ACL maps keyed by database and OID; `...AllDBs` lookups removed (§6) | – | M | `catalog/catalog.go`, `acl_restore.go`, `initdb/acl_reload.go`, callers in §6 | template and clone, before and after a restart | TODO: template and clone share ACLs |
 | P14-7 | Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10) | c: P14-1 | S + M + M | `parser/analyzer/analyzer.go`, `optimizer/planner.go`, `epqplan.go`, `executor/operators_lockrows.go`, `epq.go` | texts against PostgreSQL; two-session specs per node kind | TODO: FOR UPDATE over aggregates or UNION; "short read" (stale) |
 | P14-8 | Remaining lost objects: rules, comments, default and parameter ACLs, languages; sequence value after a clean stop; CREATE ROLE undone (§4, §8) | P14-4 | M | new `executor/sys_pg_{description,default_acl,parameter_acl,language}.go`, `sys_pg_rewrite.go`, `postmaster/role_ddl.go` | parity test extended | none |
-| P14-9 | Before-images for types and column lists; `MutateTable`; plan cache; lock levels of ALTER TABLE (§8) | P14-20, P14-2 | L | `catalog/undo_journal.go`, `catalog.go`, `executor/ddl_catalog_undo.go`, `operators_ddl.go` | two-session script of the kinds covered; plan cache with two sessions; race gate | Up 3199 (with P15-11 for its CONTEXT) |
+| P14-9 | Images of uncommitted changes, views for the other sessions; plan cache; lock levels of ALTER TABLE (§8) | P14-20, P14-2 | L | `catalog/undo_journal.go`, `catalog.go`, `executor/ddl_catalog_undo.go`, `operators_ddl.go` | two-session script of the kinds covered; plan cache with two sessions; race gate | Up 3199 (with P15-11 for its CONTEXT) |
 | P14-10 | OLD/NEW without a row; `RETURNING WITH` (§11) | – | S + S | `executor/plpgsql_runtime.go`, `grammar/pg_grammar.y`, `optimizer/returning_oldnew.go` | statements of §11; regress `returning`, `triggers` | TODO: OLD/NEW, RETURNING WITH |
 | P14-11 | System columns (§11) | P16-6 | M | `optimizer/ctidcolumn.go`, `planner.go`, `pathindexonly.go`, scan operators | values against PostgreSQL in savepoints, combo ids, multixacts; plan gates | TODO: `xmax` |
 | P14-12 | Column names exact, then aliases, CTEs, windows (§5.2, 5.3) | merge of M0149 | L | `catalog`, `optimizer/planner.go`, `parser/analyzer`, `executor/operators_ddl.go`, `copy.go`, `plpgsql_runtime.go` | all of regress; `n` and `"N"` in every statement kind | TODO: columns that differ in case |
@@ -744,7 +741,7 @@ Sizes: S up to 300 lines, M up to 1000, L above, without tests. "Up" is the upst
 | P14-15 | Data-modifying WITH row by row, EXPLAIN as CTE (§12) | P14-1, P16-11 | M | `executor/operators_cte_dml.go`, `operators_storage.go`, `operators_merge.go`, `operators_explain.go` | upstream statements on local tables; regress `with` | Up 3838, 3847, 3856 (`cteorder`); reason `cte` of 1613, 4155 (`output` stays) |
 | P14-16 | Types, functions, roles and the other names exact, types by schema (§5.4, 5.5) | P14-12, P15-2 | L | `catalog/catalog.go`, `routines.go`, `pubsub.go`, `executor` | all of regress | Up 1310, 1311 (`typeschema`) as far as they need the type's schema |
 | P14-17 | Transition tables for statement triggers (§9) | P14-5 | M | `executor/operators_trigger.go`, `after_trigger.go`, `plpgsql_runtime.go` | regress `triggers` | none |
-| P14-18 | Before-images for the remaining registries, one commit each (§8) | P14-9 | XL | `catalog`, all users of the maps | two-session script, 23 of 23; isolation family | TODO: DDL seen before commit |
+| P14-18 | The remaining registries (§8; done with P14-9) | P14-9 | XL | `catalog`, all users of the maps | two-session script, 23 of 23; isolation family | TODO: DDL seen before commit |
 | P14-19 | View and expression deparser over the query tree (§14) | P15-2, P14-16 | L | `executor/viewdef_deparse.go`, `expr.go`, `internal/nodes` | round trips; regress `create_view`, `rules` | TODO: pg_get_viewdef |
 
 P14-14 is merged into P16-11 (document 12); §13 is part of its specification. With it go reason `epq` of up 1557, 1600, 1621, 1630, the change of 713, 718, 728, 733 to `join`, and the TODO entry about the join in EXPLAIN. P14-7b, c come before it.

@@ -36,9 +36,7 @@ func compareDropObjects(x, y *dropObject) int {
 // planDrop is findDependentObjects for every root: what is to be deleted, in
 // that order, dependents first. owner finds the extension an object belongs
 // to: it goes in the object's place, or the object cannot be a root.
-//
-// A table in gone was dropped by this transaction and goes at its end.
-func planDrop(roots []*dropObject, gone map[uint32]bool, owner func(*dropObject) *dropObject) ([]dropTarget, error) {
+func planDrop(roots []*dropObject, owner func(*dropObject) *dropObject) ([]dropTarget, error) {
 	type address struct {
 		class, oid uint32
 		sub        int
@@ -48,9 +46,6 @@ func planDrop(roots []*dropObject, gone map[uint32]bool, owner func(*dropObject)
 	var failure error
 	var visit func(obj, dependee *dropObject)
 	visit = func(obj, dependee *dropObject) {
-		if dependee != nil && obj.table != nil && gone[obj.table.OID] {
-			return
-		}
 		a := address{obj.class, obj.oid, obj.sub}
 		if prior := seen[a]; prior != nil {
 			prior.auto = prior.auto || obj.auto
@@ -104,18 +99,6 @@ func dropReport(list []dropTarget, roots []*dropObject, cascade bool) []string {
 	return lines
 }
 
-func pendingTableDrops(ctx *Context) map[uint32]bool {
-	sess, ok := ctx.Session.(*BasicSession)
-	if !ok {
-		return nil
-	}
-	oids := map[uint32]bool{}
-	for _, d := range sess.pendingTableDrops {
-		oids[d.Table.OID] = true
-	}
-	return oids
-}
-
 func runDrop(list []dropTarget) error {
 	for _, t := range list {
 		if t.obj.drop != nil {
@@ -135,7 +118,7 @@ func (o *ddlOp) performDeletions(roots []*dropObject, behavior parser.DropBehavi
 	if err != nil {
 		return err
 	}
-	list, err := planDrop(roots, pendingTableDrops(o.ctx), func(obj *dropObject) *dropObject { return d.owningExtension(o, obj, behavior) })
+	list, err := planDrop(roots, func(obj *dropObject) *dropObject { return d.owningExtension(o, obj, behavior) })
 	if err != nil {
 		return err
 	}
@@ -287,7 +270,7 @@ func (d *foreignDDL) dropTableObject(o *ddlOp, tbl *catalog.Table) *dropObject {
 			if tbl.View != nil {
 				return o.dropView(tbl)
 			}
-			return o.dropTableByRef(name, tbl, false)
+			return o.dropTableByRef(name, tbl)
 		}}
 }
 

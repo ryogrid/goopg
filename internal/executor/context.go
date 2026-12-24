@@ -2236,6 +2236,9 @@ func (c *Context) relLockTag(rel storage.RelFileNode) lmgr.LockTag {
 // granted or released; see lmgr.LockManager.ExclusiveEpoch.
 func ExclusiveLockEpoch() uint64 { return tableLockMgr.ExclusiveEpoch() }
 
+// PlansOutdated moves ExclusiveLockEpoch (catalog.InMemory.SetPlansOutdated).
+func PlansOutdated() { tableLockMgr.CatalogChanged() }
+
 // NewFastPathLocks returns the fast-path lock slots for one connection.
 func NewFastPathLocks() *lmgr.FastPathLocks { return tableLockMgr.NewFastPathLocks() }
 

@@ -271,7 +271,7 @@ func applyDeleteTuple(ctx *Context, rel storage.RelFileNode, ptr storage.ItemPoi
 	sw.Lock()
 	oldTup, _ := storage.PageGetHeapTuple(sw.Page(), ptr.Offset)
 	oldBytes, _ := oldTup.MarshalBinary()
-	if err := storage.PageSetHeapTupleXmax(sw.Page(), ptr.Offset, ctx.Tx.XID); err == nil {
+	if err := setTupleDeleted(ctx, sw.Page(), ptr.Offset, oldTup.Header, ctx.Tx.XID); err == nil {
 		_ = markHeapDeleteDirtyAndClearVM(ctx, sw, rel, ptr.Block, ptr.Offset, ctx.Tx.XID, oldBytes)
 	}
 	sw.Unlock()

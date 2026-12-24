@@ -215,9 +215,6 @@ type Catalog struct {
 	// no coercion decision is certain.
 	castsUnknown bool
 	session      *catalog.SearchPathCatalog // nil without a session
-	// Dropped reports the functions that the statements about functions do not
-	// find any more; nil for none.
-	Dropped func(oid uint32) bool
 }
 
 // NewCatalog wraps a session's catalog. A nil cat knows only built-in objects.

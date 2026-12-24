@@ -538,7 +538,7 @@ func (o *ddlOp) dropTypeDependent(im *catalog.InMemory, n *typeDepNode) error {
 		}
 	case "table":
 		name := parser.ObjectName{Schema: n.table.Schema, Name: n.table.Name}
-		if err := o.dropTableByRef(name, n.table, false); err != nil {
+		if err := o.dropTableByRef(name, n.table); err != nil {
 			return err
 		}
 	case "column":

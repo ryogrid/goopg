@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser"
@@ -14,8 +15,9 @@ func (c *InMemory) ForSession(owner string) *InMemory {
 	if owner == c.tempOwner {
 		return c
 	}
-	v := &InMemory{inMemoryState: c.inMemoryState, touched: c.touched, tempOwner: owner}
-	v.mu = catalogLock{rw: c.mu.rw, captures: c.mu.captures, record: c.mu.record, version: c.mu.version}
+	v := &InMemory{inMemoryState: c.live, catalogCommon: c.catalogCommon, touched: c.touched, atEnd: c.atEnd, tempOwner: owner, viewer: cmp.Or(owner, c.viewer)}
+	v.mu = catalogLock{rw: c.mu.rw, captures: c.mu.captures, record: c.mu.record, version: c.mu.version, writer: c.mu.writer}
+	v.mu.reader = c.reads(&v.inMemoryState, v.viewer)
 	return v
 }
 

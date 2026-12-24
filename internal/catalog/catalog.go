@@ -675,6 +675,10 @@ type Table struct {
 	// database's answer for plan time and callers with no connection.
 	// M0122-0015d.
 	VirtualRowsForDB func(dbOid uint32) [][]string
+	// rowsFor and rowsForDB are the two for a reader that does not see the
+	// changes of other transactions in progress; see InMemory.VirtualRowsOf.
+	rowsFor   func(c *InMemory) [][]string
+	rowsForDB func(c *InMemory, dbOid uint32) [][]string
 
 	// View, when non-nil, marks this table as a SQL view. The
 	// stored value is the parser AST of the view's defining
@@ -3109,10 +3113,9 @@ func newTableNamespace() *tableNamespace {
 // handle takes to read or change it. WithUndo makes a handle whose lock also
 // records how to reverse each change.
 type InMemory struct {
-	storedRowTypes map[uint32]StoredRowType
-	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
-
+	// inMemoryState is the live state, or the view that this session has of it.
 	*inMemoryState
+	*catalogCommon
 	mu catalogLock
 
 	// touched holds objects a WithUndo handle's user changes in place, as
@@ -3121,23 +3124,31 @@ type InMemory struct {
 
 	// tempOwner is the session the handle belongs to (ForSession).
 	tempOwner string
+	// viewer is the session whose changes the handle sees: tempOwner, but
+	// ForSession("") keeps it.
+	viewer string
+	atEnd  func(func()) // see Uncommitted
 }
 
 // newInMemory returns the plain handle on st.
 func newInMemory(st *inMemoryState) *InMemory {
-	return &InMemory{inMemoryState: st, mu: catalogLock{rw: &st.rw, version: &st.version}}
+	st.partitionDescs, st.rights = &sync.Map{}, &rightsCache{}
+	cm := &catalogCommon{}
+	cm.live, cm.finish = st, finishView
+	cm.published = func() { cm.foreignRows.epoch.Add(1) }
+	return &InMemory{inMemoryState: st, catalogCommon: cm, mu: catalogLock{rw: &cm.rw, version: &cm.version}}
 }
 
-// inMemoryState is the catalog every handle shares.
-type inMemoryState struct {
-	tempLeftovers []TempLeftover // see TakeTempLeftovers
-	rw sync.RWMutex // taken through InMemory.mu
-	// version counts the critical sections that could change the catalog, see
-	// InMemory.Version.
-	version atomic.Uint64
-	// partitionDescs caches the descriptors of package partition by table OID.
-	partitionDescs sync.Map
-	rights         rightsCache
+// catalogCommon is what the live state of the catalog and the views of it that
+// leave out uncommitted changes (uncommitted.go) have in common.
+type catalogCommon struct {
+	sharedState[inMemoryState]
+
+	storedRowTypes   map[uint32]StoredRowType // see SetStoredRowTypes
+	databaseHorizons atomic.Pointer[func(uint32) (storage.TransactionID, multixact.MultiXactId)]
+	tempLeftovers    []TempLeftover // see TakeTempLeftovers
+
+
 	// relSizer, when installed, returns a relation's LIVE size in blocks —
 	// the O(1) in-memory counter read that answers PostgreSQL's
 	// RelationGetNumberOfBlocks(), not a statistics lookup and not a scan.
@@ -3154,6 +3165,67 @@ type inMemoryState struct {
 	// (relfilenumber_map.go); relidByFileUsed says it has entries.
 	relidByFile     sync.Map
 	relidByFileUsed atomic.Bool
+
+	// catalogRowDBs: object OID → database OID, see CatalogRowDB.
+	catalogRowDBs sync.Map
+
+	foreignRows foreignRowVersions
+
+	// dbACLChangeXID is the XID of the most recent transaction that performed a
+	// GRANT/REVOKE … ON DATABASE (a pg_database ACL change). PostgreSQL records
+	// no heavyweight lock for an ACL change — the lock IS the catalog tuple's
+	// xmax — so a concurrent in-place update of the same pg_database row
+	// (VACUUM advancing datfrozenxid via heap_inplace_update_scan) must wait for
+	// that xmax XID to commit/abort before it can rewrite the tuple. goopg has no
+	// real pg_database heap tuple, so we record the writer XID here and have a
+	// database-wide VACUUM wait on it (mvcc.WaitForXID). Atomic so the VACUUM
+	// reader never contends on c.mu. Design 0118-0098 (intra-grant-inplace-db).
+	dbACLChangeXID atomic.Uint32
+
+	// tableACLChangeXID maps a table OID → the XID of the most recent transaction
+	// that performed a GRANT/REVOKE … ON [TABLE] <name> (a pg_class ACL change).
+	// As with dbACLChangeXID, PostgreSQL records no heavyweight lock for the ACL
+	// change — its lock is the pg_class tuple's xmax — so a concurrent in-place
+	// update of the same row (ALTER TABLE ADD PRIMARY KEY setting relhasindex via
+	// heap_inplace_update) must wait for that XID to commit/abort. goopg has no
+	// real pg_class heap tuple, so we record the writer XID here and have ADD
+	// PRIMARY KEY wait on it (mvcc.WaitForXID). Design 0118-0109
+	// (intra-grant-inplace).
+	tableACLChangeXID   map[uint32]uint32
+	aclWriterXID        map[ACLKey]uint32 // see ClaimACLChange; same mutex
+	tableACLChangeXIDMu sync.Mutex
+
+	// tablePendingDropXID maps a table OID to the transaction in progress that
+	// has dropped it. A rowmark on its pg_class row, which other sessions still
+	// see, waits for that transaction, as for the xmax that heap_delete sets.
+	// Design 0118-0117.
+	tablePendingDropXID   map[uint32]uint32
+	tablePendingDropXIDMu sync.Mutex
+
+	// pgClassRowMarks records explicit row-level locks taken on a pg_class tuple
+	// by `SELECT … FROM pg_class WHERE oid = <rel> FOR { KEY SHARE | NO KEY
+	// UPDATE | SHARE | UPDATE }`. PostgreSQL takes no heavyweight lock for such a
+	// rowmark — it is a tuple lock recorded in the pg_class tuple's xmax (a
+	// multixact when several sessions hold it). An in-place catalog update of the
+	// same tuple (ALTER TABLE ADD PRIMARY KEY flipping relhasindex via
+	// heap_inplace_update) must wait for any concurrent locker whose mode
+	// conflicts with that no-key update — i.e. every mode except FOR KEY SHARE.
+	// goopg has no real pg_class heap tuple, so we mirror the wait here: each
+	// locking SELECT records (relOID → holderXID → conflictsWithInplace) and ADD
+	// PRIMARY KEY waits (mvcc.WaitForXID) on every conflicting holder from another
+	// transaction. Design 0118-0113 (intra-grant-inplace rowmarks).
+	pgClassRowMarks   map[uint32]map[uint32]bool
+	pgClassRowMarksMu sync.Mutex
+}
+
+// inMemoryState is the content of the catalog. It can be copied: buildView does.
+type inMemoryState struct {
+	// viewVersion is the version of a view (uncommitted.go), 0 for the live state.
+	viewVersion uint64
+
+	// partitionDescs caches the descriptors of package partition by table OID.
+	partitionDescs *sync.Map
+	rights         *rightsCache
 
 	// namespaces holds the per-database table/index catalog (see
 	// tableNamespace), keyed by real physical dbOid. Access it via
@@ -3257,15 +3329,8 @@ type inMemoryState struct {
 	// partitionChildren maps parent table OID → slice of child OIDs
 	// for partitioned-table support (M0096-0007).
 	partitionChildren map[uint32][]uint32
-	// pendingAttachXID maps a partition child's OID → the XID of the
-	// transaction whose ATTACH PARTITION has cloned a foreign key onto that
-	// child but not yet committed (the registration is deferred to COMMIT, so
-	// IsPartitionChild is still false during this window). A concurrent DELETE
-	// of a referenced row consults this to wait for the in-flight attach,
-	// mirroring PostgreSQL's RI_Initial_Check holding FOR KEY SHARE on the
-	// referenced rows until the attaching transaction commits. fk-partitioned-1
-	// concurrent Class B (design 0118-0120).
-	pendingAttachXID map[uint32]uint32
+	// attaches are the ATTACH PARTITIONs in progress (NoteAttach).
+	attaches []AttachInProgress
 	// supersededIndexes: index OID → older indexes of the same name whose
 	// catalog rows are still there (SupersedeIndex).
 	supersededIndexes map[uint32][]uint32
@@ -3317,15 +3382,10 @@ type inMemoryState struct {
 	// for table inheritance support (M0096-0009).
 	inheritanceChildren map[uint32][]uint32
 
-	// pendingInheritanceChangeCount counts ALTER TABLE … {NO} INHERIT operations
-	// issued inside an in-progress explicit transaction whose catalog mutation is
-	// deferred to COMMIT (so the change is invisible to concurrent sessions until
-	// commit — PG transactional-DDL visibility, alter-table-4 isolation spec).
-	// While > 0 the cross-session plan cache is bypassed so a query scanning the
-	// parent re-plans against the current (pre-commit) child set rather than reuse
-	// a plan baked across the inheritance change. Maintained by
-	// MarkInheritanceChangePending / UnmarkInheritanceChangePending; zero in the
-	// steady state. Design 0118-0080 (M0118-0008).
+	// pendingInheritanceChangeCount counts the ALTER TABLE … [NO] INHERIT of
+	// transactions in progress. While there are any, the cross-session plan
+	// cache is not used and a plan is checked again once its tables are locked
+	// (alter-table-4). Design 0118-0080.
 	pendingInheritanceChangeCount int
 
 	// enumTypes holds user-defined enum types. M0097-0017.
@@ -3350,8 +3410,6 @@ type inMemoryState struct {
 	// synthesized for pg_dump / catalog parity. DU-002 slice 242. Keyed by
 	// compositeKey. M0122-0007 4e follow-up.
 	compositeTypes map[string]*CompositeType
-	// catalogRowDBs: object OID → database OID, see CatalogRowDB.
-	catalogRowDBs sync.Map
 	// rangeTypes holds user-defined range types created via
 	// CREATE TYPE ... AS RANGE (subtype = ..., ...), keyed by lower-case name,
 	// so pg_type (typtype='r'/'m') and pg_range heap/virtual rows can be
@@ -3547,8 +3605,6 @@ type inMemoryState struct {
 	// fidelity. Key: lowercase "<user>\x00<server>". DU-002 slice 377.
 	userMappings map[string]*UserMapping
 
-	foreignRows foreignRowVersions
-
 	// casts tracks user-defined casts (CREATE CAST) with a stable OID so they
 	// round-trip through pg_dump's getCasts (pg_cast virtual view → dumpCast).
 	// goopg does not perform user casts; only enough metadata is kept for dump
@@ -3630,57 +3686,7 @@ type inMemoryState struct {
 	// M0095-0003 (in-place tablespace).
 	tablespaces map[string]*tablespaceRow
 
-	// dbACLChangeXID is the XID of the most recent transaction that performed a
-	// GRANT/REVOKE … ON DATABASE (a pg_database ACL change). PostgreSQL records
-	// no heavyweight lock for an ACL change — the lock IS the catalog tuple's
-	// xmax — so a concurrent in-place update of the same pg_database row
-	// (VACUUM advancing datfrozenxid via heap_inplace_update_scan) must wait for
-	// that xmax XID to commit/abort before it can rewrite the tuple. goopg has no
-	// real pg_database heap tuple, so we record the writer XID here and have a
-	// database-wide VACUUM wait on it (mvcc.WaitForXID). Atomic so the VACUUM
-	// reader never contends on c.mu. Design 0118-0098 (intra-grant-inplace-db).
-	dbACLChangeXID atomic.Uint32
 
-	// tableACLChangeXID maps a table OID → the XID of the most recent transaction
-	// that performed a GRANT/REVOKE … ON [TABLE] <name> (a pg_class ACL change).
-	// As with dbACLChangeXID, PostgreSQL records no heavyweight lock for the ACL
-	// change — its lock is the pg_class tuple's xmax — so a concurrent in-place
-	// update of the same row (ALTER TABLE ADD PRIMARY KEY setting relhasindex via
-	// heap_inplace_update) must wait for that XID to commit/abort. goopg has no
-	// real pg_class heap tuple, so we record the writer XID here and have ADD
-	// PRIMARY KEY wait on it (mvcc.WaitForXID). Design 0118-0109
-	// (intra-grant-inplace).
-	tableACLChangeXID   map[uint32]uint32
-	aclWriterXID        map[ACLKey]uint32 // see ClaimACLChange; same mutex
-	tableACLChangeXIDMu sync.Mutex
-
-	// tablePendingDropXID maps a table OID → the XID of the in-flight transaction
-	// that issued a `DROP TABLE` deferred to COMMIT (the catalog row is kept
-	// visible until then). PostgreSQL's DROP performs a heap_delete on the
-	// pg_class tuple, stamping its xmax; a concurrent explicit rowmark
-	// (`SELECT … FROM pg_class … FOR UPDATE`) or in-place updater must wait on
-	// that xmax before proceeding, and once the DROP commits the tuple is gone so
-	// the locker finds no row. goopg has no real pg_class heap tuple, so the
-	// deferred DROP records its writer XID here and the pg_class rowmark waits on
-	// it (mvcc.WaitForXID), exactly like the ACL-change xmax above. Design
-	// 0118-0117 (intra-grant-inplace perm 10).
-	tablePendingDropXID   map[uint32]uint32
-	tablePendingDropXIDMu sync.Mutex
-
-	// pgClassRowMarks records explicit row-level locks taken on a pg_class tuple
-	// by `SELECT … FROM pg_class WHERE oid = <rel> FOR { KEY SHARE | NO KEY
-	// UPDATE | SHARE | UPDATE }`. PostgreSQL takes no heavyweight lock for such a
-	// rowmark — it is a tuple lock recorded in the pg_class tuple's xmax (a
-	// multixact when several sessions hold it). An in-place catalog update of the
-	// same tuple (ALTER TABLE ADD PRIMARY KEY flipping relhasindex via
-	// heap_inplace_update) must wait for any concurrent locker whose mode
-	// conflicts with that no-key update — i.e. every mode except FOR KEY SHARE.
-	// goopg has no real pg_class heap tuple, so we mirror the wait here: each
-	// locking SELECT records (relOID → holderXID → conflictsWithInplace) and ADD
-	// PRIMARY KEY waits (mvcc.WaitForXID) on every conflicting holder from another
-	// transaction. Design 0118-0113 (intra-grant-inplace rowmarks).
-	pgClassRowMarks   map[uint32]map[uint32]bool
-	pgClassRowMarksMu sync.Mutex
 }
 
 // PgClassRowMark is one explicit pg_class tuple lock: the holder's transaction
@@ -5900,10 +5906,15 @@ func (c *InMemory) inheritanceChildrenUntracked(parentOID uint32, dbOid ...uint3
 
 // Version changes with every change of the catalog. Who reads it before the
 // catalog can keep what they built from it until the version is another one.
-func (c *InMemory) Version() uint64 { return c.version.Load() }
+func (c *InMemory) Version() uint64 {
+	if st := c.state(); st.viewVersion != 0 {
+		return st.viewVersion
+	}
+	return c.version.Load()
+}
 
 // PartitionDescCache is the cache of partition.Describe.
-func (c *InMemory) PartitionDescCache() *sync.Map { return &c.partitionDescs }
+func (c *InMemory) PartitionDescCache() *sync.Map { return c.state().partitionDescs }
 
 // PartitionChildren returns the OIDs of partition children for a partitioned table.
 // Returns nil if the table has no partitions registered.  M0096-0007.
@@ -5974,33 +5985,29 @@ func (c *InMemory) PartitionParentOf(childOID uint32) (uint32, bool) {
 	return 0, false
 }
 
-// SetPendingAttachXID records that the transaction XID has an in-flight ATTACH
-// PARTITION of childOID whose foreign-key clone is visible but whose partition
-// registration is deferred to COMMIT. fk-partitioned-1 (design 0118-0120).
-func (c *InMemory) SetPendingAttachXID(childOID uint32, xid uint32) {
+// AttachInProgress is an uncommitted ATTACH PARTITION to a table with foreign keys.
+type AttachInProgress struct{ ParentOID, ChildOID, XID uint32 }
+
+// NoteAttach records that the transaction xid is attaching childOID to
+// parentOID. Other sessions do not see the partition yet.
+func (c *InMemory) NoteAttach(parentOID, childOID, xid uint32) {
 	c.mu.Lock()
-	if c.pendingAttachXID == nil {
-		c.pendingAttachXID = make(map[uint32]uint32)
-	}
-	c.pendingAttachXID[childOID] = xid
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	c.attaches = append(slices.Clone(c.attaches), AttachInProgress{parentOID, childOID, xid})
 }
 
-// PendingAttachXID returns the XID of an in-flight ATTACH of childOID, if any.
-func (c *InMemory) PendingAttachXID(childOID uint32) (uint32, bool) {
+// Attaches are the ones that NoteAttach recorded.
+func (c *InMemory) Attaches() []AttachInProgress {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	xid, ok := c.pendingAttachXID[childOID]
-	return xid, ok
+	return c.attaches
 }
 
-// ClearPendingAttachXID drops the in-flight-attach marker for childOID. Called
-// from both the COMMIT path (after RegisterPartitionChild) and the ROLLBACK
-// path (the deferred attach is discarded).
-func (c *InMemory) ClearPendingAttachXID(childOID uint32) {
+// EndAttach is called when the transaction of NoteAttach has ended.
+func (c *InMemory) EndAttach(childOID, xid uint32) {
 	c.mu.Lock()
-	delete(c.pendingAttachXID, childOID)
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	c.attaches = slices.DeleteFunc(slices.Clone(c.attaches), func(a AttachInProgress) bool { return a.ChildOID == childOID && a.XID == xid })
 }
 
 // UnregisterPartitionChild removes childOID from parentOID's partition children
@@ -6030,16 +6037,27 @@ func (c *InMemory) UnregisterPartitionChild(parentOID, childOID uint32) {
 func (c *InMemory) MarkPartitionDetachPending(childOID uint32, epoch uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, t := range c.ns(DefaultDBOid).tables {
-		if t.OID == childOID {
-			if t.DetachPendingEpoch == 0 {
-				c.pendingPartitionDetachCount++
+	t := c.tableOfOIDLocked(childOID)
+	if t == nil {
+		return false
+	}
+	if t.DetachPendingEpoch == 0 {
+		c.pendingPartitionDetachCount++
+	}
+	t.DetachPendingEpoch = epoch
+	return true
+}
+
+// tableOfOIDLocked looks in every database.
+func (c *InMemory) tableOfOIDLocked(oid uint32) *Table {
+	for _, ns := range c.namespaces {
+		for _, t := range ns.tables {
+			if t.OID == oid {
+				return t
 			}
-			t.DetachPendingEpoch = epoch
-			return true
 		}
 	}
-	return false
+	return nil
 }
 
 // ClearPartitionDetachPending removes the detach-pending mark from childOID,
@@ -6049,16 +6067,9 @@ func (c *InMemory) MarkPartitionDetachPending(childOID uint32, epoch uint64) boo
 func (c *InMemory) ClearPartitionDetachPending(childOID uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, t := range c.ns(DefaultDBOid).tables {
-		if t.OID == childOID {
-			if t.DetachPendingEpoch != 0 {
-				t.DetachPendingEpoch = 0
-				if c.pendingPartitionDetachCount > 0 {
-					c.pendingPartitionDetachCount--
-				}
-			}
-			return
-		}
+	if t := c.tableOfOIDLocked(childOID); t != nil && t.DetachPendingEpoch != 0 {
+		t.DetachPendingEpoch = 0
+		c.pendingPartitionDetachCount = max(c.pendingPartitionDetachCount-1, 0)
 	}
 }
 
@@ -6074,18 +6085,15 @@ func (c *InMemory) HasPendingPartitionDetach() bool {
 	return c.pendingPartitionDetachCount > 0
 }
 
-// MarkInheritanceChangePending increments the deferred-inheritance-change counter
-// when an ALTER TABLE … {NO} INHERIT inside an explicit transaction records its
-// catalog mutation for replay at COMMIT. Design 0118-0080 (M0118-0008).
+// MarkInheritanceChangePending counts an ALTER TABLE … [NO] INHERIT until the
+// end of its transaction (UnmarkInheritanceChangePending).
 func (c *InMemory) MarkInheritanceChangePending() {
 	c.mu.Lock()
 	c.pendingInheritanceChangeCount++
 	c.mu.Unlock()
 }
 
-// UnmarkInheritanceChangePending decrements the counter when a deferred
-// inheritance change is applied (at COMMIT) or discarded (at ROLLBACK / ROLLBACK
-// TO SAVEPOINT). Clamped at zero. Design 0118-0080 (M0118-0008).
+// UnmarkInheritanceChangePending is the end of MarkInheritanceChangePending.
 func (c *InMemory) UnmarkInheritanceChangePending() {
 	c.mu.Lock()
 	if c.pendingInheritanceChangeCount > 0 {
@@ -6094,12 +6102,8 @@ func (c *InMemory) UnmarkInheritanceChangePending() {
 	c.mu.Unlock()
 }
 
-// HasPendingInheritanceChange reports whether any ALTER TABLE … {NO} INHERIT is
-// currently deferred to COMMIT in an in-progress explicit transaction. When true
-// the cross-session plan cache must be bypassed so a query scanning the parent
-// re-plans against the current child set rather than reuse a plan baked across
-// the inheritance change (mirrors HasPendingPartitionDetach for detach). O(1).
-// Design 0118-0080 (M0118-0008 alter-table-4).
+// HasPendingInheritanceChange reports whether a transaction in progress has
+// changed what a table inherits from (alter-table-4).
 func (c *InMemory) HasPendingInheritanceChange() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -8211,8 +8215,11 @@ func (c *InMemory) Routines() *Routines {
 	rs := c.routines
 	if c.mu.record != nil {
 		rs = rs.withUndo(c.mu.record)
+		if c.atEnd != nil {
+			rs.mu.writer = &changeHider[routineStore]{rs.sharedState, c.viewer, c.atEnd, &c.touched.conflict}
+		}
 	}
-	return rs.forSession(c.tempOwner)
+	return rs.seenBy(c.viewer).forSession(c.tempOwner)
 }
 
 // registerSystemTables installs the minimal pg_catalog v0 needs:
@@ -10080,7 +10087,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     1259, // upstream's RelationRelationId
 		Virtual: true,
 	}
-	pgClass.VirtualRows = func() [][]string {
+	pgClass.rowsFor = func(c *InMemory) [][]string {
 		return c.PGClassRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_class"] = pgClass
@@ -10106,7 +10113,7 @@ func (c *InMemory) registerSystemTables() {
 	// The global VirtualRows is the default database's; the executor swaps
 	// in PGNamespaceRowsForDBOid(connection's database) — pg_namespace is
 	// per-database (M0119-0006).
-	pgNamespace.VirtualRows = func() [][]string {
+	pgNamespace.rowsFor = func(c *InMemory) [][]string {
 		return c.PGNamespaceRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_namespace"] = pgNamespace
@@ -10140,7 +10147,7 @@ func (c *InMemory) registerSystemTables() {
 	// executor swaps in a per-connection, database-scoped view via
 	// ExtensionRowsForDB so an extension installed in one database is invisible
 	// in another (mirrors PostgreSQL's per-database pg_extension). M0110-0003.
-	pgExtension.VirtualRows = func() [][]string {
+	pgExtension.rowsFor = func(c *InMemory) [][]string {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 		return c.extensionRowsLocked("")
@@ -10169,7 +10176,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     11024, // VIEW (not catalog table); pg_attrdef owns OID 2604
 		Virtual: true,
 	}
-	pgIndexes.VirtualRows = func() [][]string {
+	pgIndexes.rowsFor = func(c *InMemory) [][]string {
 		return c.PGIndexesRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_indexes"] = pgIndexes
@@ -10240,7 +10247,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     1262, // upstream's DatabaseRelationId
 		Virtual: true,
 	}
-	pgDatabase.VirtualRows = func() [][]string {
+	pgDatabase.rowsFor = func(c *InMemory) [][]string {
 		// M0054-0001: enumerate the live database registry instead
 		// of hard-coding a single `postgres` row. CREATE DATABASE
 		// adds entries; the recovery driver replays them.
@@ -10368,7 +10375,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2396,
 	}
-	pgShdescription.VirtualRows = func() [][]string {
+	pgShdescription.rowsFor = func(c *InMemory) [][]string {
 		var out [][]string
 		for _, r := range c.AllComments() {
 			if !IsSharedCommentClass(r.ClassOID) || r.ObjSubID != 0 {
@@ -10486,7 +10493,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     1260, // upstream's AuthIdRelationId
 		Virtual: true,
 	}
-	pgAuthid.VirtualRows = func() [][]string {
+	pgAuthid.rowsFor = func(c *InMemory) [][]string {
 		rowFor := func(oidStr, name string, a *RoleAttrs) []string {
 			rolsuper, rolcanlogin := "f", "t"
 			rolinherit := "t" // PG's CREATE ROLE default (user.c:291)
@@ -10570,8 +10577,8 @@ func (c *InMemory) registerSystemTables() {
 	// pg_roles projects pg_authid's rows (oid, rolname, rolsuper, rolinherit,
 	// rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls,
 	// rolconnlimit, rolpassword, rolvaliduntil) into the view's column order.
-	pgRoles.VirtualRows = func() [][]string {
-		src := pgAuthid.VirtualRows()
+	pgRoles.rowsFor = func(c *InMemory) [][]string {
+		src := pgAuthid.rowsFor(c)
 		out := make([][]string, 0, len(src))
 		for _, r := range src {
 			config := VirtualNull
@@ -10608,7 +10615,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     1261, // upstream's AuthMemRelationId
 		Virtual: true,
 	}
-	pgAuthMembers.VirtualRows = func() [][]string {
+	pgAuthMembers.rowsFor = func(c *InMemory) [][]string {
 		entries := c.RoleMembershipEntries()
 		if len(entries) == 0 {
 			return nil
@@ -10651,7 +10658,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     6243, // upstream's ParameterAclRelationId
 		Virtual: true,
 	}
-	pgParameterACL.VirtualRows = c.parameterACLRows
+	pgParameterACL.rowsFor = (*InMemory).parameterACLRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_parameter_acl"] = pgParameterACL
 
 	// pg_tables — HammerDB probes
@@ -10671,7 +10678,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     1259101, // synthetic — upstream's pg_tables is a view, no fixed OID
 		Virtual: true,
 	}
-	pgTables.VirtualRows = func() [][]string {
+	pgTables.rowsFor = func(c *InMemory) [][]string {
 		return c.PGTablesRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_tables"] = pgTables
@@ -10705,7 +10712,7 @@ func (c *InMemory) registerSystemTables() {
 	// Without a session (no executor Context.SettingsRows) pg_settings
 	// shows every registered variable at its boot value, built as
 	// show_all_settings does (misc.DefaultPGSettingsRows). M0095-0004b3.
-	pgSettings.VirtualRows = func() [][]string {
+	pgSettings.rowsFor = func(c *InMemory) [][]string {
 		return misc.DefaultPGSettingsRows(VirtualNull)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_settings"] = pgSettings
@@ -10735,7 +10742,7 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "waitstart", Type: Type{Name: "timestamptz"}, Ordinal: 15},
 		},
 	}
-	pgLocks.VirtualRows = func() [][]string { return nil } // always empty in v0
+	pgLocks.rowsFor = func(c *InMemory) [][]string { return nil } // always empty in v0
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_locks"] = pgLocks
 
 	// pg_enum — one row per enum label. M0097-0017.
@@ -10751,7 +10758,7 @@ func (c *InMemory) registerSystemTables() {
 		OID:     2417, // upstream's EnumRelationId
 		Virtual: true,
 	}
-	pgEnum.VirtualRows = func() [][]string {
+	pgEnum.rowsFor = func(c *InMemory) [][]string {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 		var rows [][]string
@@ -10791,7 +10798,7 @@ func (c *InMemory) registerSystemTables() {
 
 	// pg_locks: return static relation row plus live advisory lock rows.
 	// M0097-0021: AdvisoryLockRowsFunc is set by the executor at init time.
-	pgLocks.VirtualRows = func() [][]string {
+	pgLocks.rowsFor = func(c *InMemory) [][]string {
 		// locktype, database, relation, page, tuple, virtualxid, transactionid,
 		// classid, objid, objsubid, virtualtransaction, pid, mode, granted, fastpath, waitstart
 		rows := [][]string{
@@ -10822,8 +10829,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3391,
 	}
-	pgAvailExt.VirtualRows = func() [][]string { return c.availableExtensionRows(0) }
-	pgAvailExt.VirtualRowsForDB = c.availableExtensionRows
+	pgAvailExt.rowsFor = func(c *InMemory) [][]string { return c.availableExtensionRows(0) }
+	pgAvailExt.rowsForDB = (*InMemory).availableExtensionRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_available_extensions"] = pgAvailExt
 
 	pgAvailExtVer := &Table{
@@ -10841,8 +10848,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3392,
 	}
-	pgAvailExtVer.VirtualRows = func() [][]string { return c.availableExtensionVersionRows(0) }
-	pgAvailExtVer.VirtualRowsForDB = c.availableExtensionVersionRows
+	pgAvailExtVer.rowsFor = func(c *InMemory) [][]string { return c.availableExtensionVersionRows(0) }
+	pgAvailExtVer.rowsForDB = (*InMemory).availableExtensionVersionRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_available_extension_versions"] = pgAvailExtVer
 
 	// pg_backend_memory_contexts — needs a row with level=1.
@@ -10863,7 +10870,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 12142,
 	}
-	pgBackendMemCtx.VirtualRows = func() [][]string {
+	pgBackendMemCtx.rowsFor = func(c *InMemory) [][]string {
 		// Path uses sequential integer IDs so that c1.path[c2.level]=c2.path[c2.level]
 		// correctly identifies rows within the same ancestor subtree (sysviews test).
 		return [][]string{
@@ -10884,7 +10891,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 12130,
 	}
-	pgConfig.VirtualRows = func() [][]string {
+	pgConfig.rowsFor = func(c *InMemory) [][]string {
 		return [][]string{
 			{"BINDIR", "/usr/lib/postgresql/18/bin"},
 			{"DOCDIR", "/usr/share/doc/postgresql-doc-18"},
@@ -10926,7 +10933,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3395,
 	}
-	pgCursors.VirtualRows = func() [][]string { return nil }
+	pgCursors.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_cursors"] = pgCursors
 
 	// pg_file_settings — 0 rows is fine.
@@ -10943,7 +10950,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 12110,
 	}
-	pgFileSettings.VirtualRows = func() [][]string { return nil }
+	pgFileSettings.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_file_settings"] = pgFileSettings
 
 	// pg_hba_file_rules — sysviews.sql checks `count(*) > 0` and
@@ -10971,7 +10978,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 12114,
 	}
-	pgHbaRules.VirtualRows = func() [][]string {
+	pgHbaRules.rowsFor = func(c *InMemory) [][]string {
 		return [][]string{
 			// Trailing `error` cell omitted → materialised as SQL NULL.
 			{"1", "pg_hba.conf", "1", "local", "{all}", "{all}", "", "", "trust", "{}"},
@@ -10993,7 +11000,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 12118,
 	}
-	pgIdentMappings.VirtualRows = func() [][]string { return nil }
+	pgIdentMappings.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ident_file_mappings"] = pgIdentMappings
 
 	// pg_prepared_statements — count = 0 expected.
@@ -11011,7 +11018,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3399,
 	}
-	pgPrepStmts.VirtualRows = func() [][]string { return nil }
+	pgPrepStmts.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_prepared_statements"] = pgPrepStmts
 
 	// pg_prepared_xacts — rows come from the transaction manager's
@@ -11027,7 +11034,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3400,
 	}
-	pgPrepXacts.VirtualRows = func() [][]string { return nil }
+	pgPrepXacts.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_prepared_xacts"] = pgPrepXacts
 
 	// pg_stat_slru — needs count > 0.
@@ -11051,7 +11058,7 @@ func (c *InMemory) registerSystemTables() {
 	// blks_zeroed) via fetchSLRURows; these all-zero rows only back non-executor
 	// readers (e.g. pg_dump) and must use the PG 17+ pg_stat_slru names (the
 	// SimpleLruInit name, not the on-disk directory). M0118-0009.
-	pgStatSlru.VirtualRows = func() [][]string {
+	pgStatSlru.rowsFor = func(c *InMemory) [][]string {
 		reset := "2026-01-01 00:00:00+00"
 		return [][]string{
 			{"commit_timestamp", "0", "0", "0", "0", "0", "0", "0", reset},
@@ -11081,7 +11088,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3402,
 	}
-	pgStatWal.VirtualRows = func() [][]string {
+	pgStatWal.rowsFor = func(c *InMemory) [][]string {
 		if f := PgStatWalRowFunc; f != nil {
 			return [][]string{f()}
 		}
@@ -11109,7 +11116,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3406,
 	}
-	pgStatBgwriter.VirtualRows = func() [][]string {
+	pgStatBgwriter.rowsFor = func(c *InMemory) [][]string {
 		return [][]string{
 			{"0", "0", "0", "2026-01-01 00:00:00+00"},
 		}
@@ -11139,7 +11146,7 @@ func (c *InMemory) registerSystemTables() {
 	}
 	// The counters come from the WAL archiver (activity.ReportArchived /
 	// ReportArchiveFailed, M0149-0018a).
-	pgStatArchiver.VirtualRows = func() [][]string {
+	pgStatArchiver.rowsFor = func(c *InMemory) [][]string {
 		return [][]string{activity.ArchiverStatsRow(VirtualNull, "2026-01-01 00:00:00+00")}
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_stat_archiver"] = pgStatArchiver
@@ -11253,7 +11260,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 9160,
 	}
-	pgStats.VirtualRows = func() [][]string { return c.PGStatsRowsForDBOid(DefaultDBOid) }
+	pgStats.rowsFor = func(c *InMemory) [][]string { return c.PGStatsRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_stats"] = pgStats
 
 	// pg_stat_progress_* — the command-progress reporting family (VACUUM,
@@ -11278,11 +11285,11 @@ func (c *InMemory) registerSystemTables() {
 		for i, col := range cols {
 			tbl.Columns = append(tbl.Columns, Column{Name: col[0], Type: Type{Name: col[1]}, Ordinal: i})
 		}
-		tbl.VirtualRows = func() [][]string { return [][]string{} }
+		tbl.rowsFor = func(c *InMemory) [][]string { return [][]string{} }
 		// VACUUM reports live progress (M0149-0033d); the other commands
 		// are not instrumented yet.
 		if name == "pg_stat_progress_vacuum" {
-			tbl.VirtualRows = func() [][]string { return commandProgressRows("VACUUM") }
+			tbl.rowsFor = func(c *InMemory) [][]string { return commandProgressRows("VACUUM") }
 		}
 		c.ns(DefaultDBOid).tables["pg_catalog."+name] = tbl
 	}
@@ -11322,7 +11329,7 @@ func (c *InMemory) registerSystemTables() {
 	})
 	// BASE_BACKUP does report progress: walsenders running it feed
 	// activity's BASEBACKUP registry (M0149-0077l).
-	c.ns(DefaultDBOid).tables["pg_catalog.pg_stat_progress_basebackup"].VirtualRows = func() [][]string {
+	c.ns(DefaultDBOid).tables["pg_catalog.pg_stat_progress_basebackup"].rowsFor = func(c *InMemory) [][]string {
 		return activity.BaseBackupProgressRows(VirtualNull)
 	}
 	mkProgressView("pg_stat_progress_copy", 9108, [][2]string{
@@ -11366,7 +11373,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 8061,
 	}
-	pgStatIO.VirtualRows = func() [][]string { return nil }
+	pgStatIO.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_stat_io"] = pgStatIO
 
 	// pg_stat_all_tables / pg_stat_user_tables / pg_stat_sys_tables — per-table
@@ -11419,7 +11426,7 @@ func (c *InMemory) registerSystemTables() {
 			Columns: statTablesColumns(),
 			OID:     v.oid,
 		}
-		tbl.VirtualRows = func() [][]string { return c.PGStatTablesRowsForDBOid(DefaultDBOid, scope) }
+		tbl.rowsFor = func(c *InMemory) [][]string { return c.PGStatTablesRowsForDBOid(DefaultDBOid, scope) }
 		c.ns(DefaultDBOid).tables["pg_catalog."+v.name] = tbl
 	}
 
@@ -11460,7 +11467,7 @@ func (c *InMemory) registerSystemTables() {
 			Columns: statIndexesColumns(),
 			OID:     v.oid,
 		}
-		tbl.VirtualRows = func() [][]string { return c.PGStatIndexesRowsForDBOid(DefaultDBOid, scope) }
+		tbl.rowsFor = func(c *InMemory) [][]string { return c.PGStatIndexesRowsForDBOid(DefaultDBOid, scope) }
 		c.ns(DefaultDBOid).tables["pg_catalog."+v.name] = tbl
 	}
 
@@ -11503,7 +11510,7 @@ func (c *InMemory) registerSystemTables() {
 			Columns: statioTablesColumns(),
 			OID:     v.oid,
 		}
-		tbl.VirtualRows = func() [][]string { return c.PGStatioTablesRowsForDBOid(DefaultDBOid, scope) }
+		tbl.rowsFor = func(c *InMemory) [][]string { return c.PGStatioTablesRowsForDBOid(DefaultDBOid, scope) }
 		c.ns(DefaultDBOid).tables["pg_catalog."+v.name] = tbl
 	}
 
@@ -11539,7 +11546,7 @@ func (c *InMemory) registerSystemTables() {
 			Columns: statioIndexesColumns(),
 			OID:     v.oid,
 		}
-		tbl.VirtualRows = func() [][]string { return c.PGStatioIndexesRowsForDBOid(DefaultDBOid, scope) }
+		tbl.rowsFor = func(c *InMemory) [][]string { return c.PGStatioIndexesRowsForDBOid(DefaultDBOid, scope) }
 		c.ns(DefaultDBOid).tables["pg_catalog."+v.name] = tbl
 	}
 
@@ -11574,7 +11581,7 @@ func (c *InMemory) registerSystemTables() {
 			Columns: statioSequencesColumns(),
 			OID:     v.oid,
 		}
-		tbl.VirtualRows = func() [][]string { return c.PGStatioSequencesRowsForDBOid(DefaultDBOid, scope) }
+		tbl.rowsFor = func(c *InMemory) [][]string { return c.PGStatioSequencesRowsForDBOid(DefaultDBOid, scope) }
 		c.ns(DefaultDBOid).tables["pg_catalog."+v.name] = tbl
 	}
 
@@ -11608,7 +11615,7 @@ func (c *InMemory) registerSystemTables() {
 			Columns: statFunctionsColumns(),
 			OID:     v.oid,
 		}
-		tbl.VirtualRows = func() [][]string { return c.PGStatUserFunctionsRows() }
+		tbl.rowsFor = func(c *InMemory) [][]string { return c.PGStatUserFunctionsRows() }
 		c.ns(DefaultDBOid).tables["pg_catalog."+v.name] = tbl
 	}
 
@@ -11653,7 +11660,7 @@ func (c *InMemory) registerSystemTables() {
 			Columns: statXactTablesColumns(),
 			OID:     v.oid,
 		}
-		tbl.VirtualRows = func() [][]string { return c.PGStatXactTablesRowsForDBOid(DefaultDBOid, scope) }
+		tbl.rowsFor = func(c *InMemory) [][]string { return c.PGStatXactTablesRowsForDBOid(DefaultDBOid, scope) }
 		c.ns(DefaultDBOid).tables["pg_catalog."+v.name] = tbl
 	}
 
@@ -11671,10 +11678,10 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2609,
 	}
-	pgDescription.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgDescription.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		return c.pgDescriptionRows(dbOid)
 	}
-	pgDescription.VirtualRows = func() [][]string {
+	pgDescription.rowsFor = func(c *InMemory) [][]string {
 		return c.pgDescriptionRows(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_description"] = pgDescription
@@ -11699,7 +11706,7 @@ func (c *InMemory) registerSystemTables() {
 	// default of a SERIAL column (slice 121). attrDefRowsLockedForDBOid builds
 	// the deterministic row set so this view and PGDependRowsForDBOid agree on
 	// the oids (same dbOid, same numbering — M0122-0007 4e follow-up 27).
-	pgAttrdef.VirtualRows = func() [][]string { return c.PGAttrdefRowsForDBOid(DefaultDBOid) }
+	pgAttrdef.rowsFor = func(c *InMemory) [][]string { return c.PGAttrdefRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_attrdef"] = pgAttrdef
 
 	// pg_constraint — stores table and domain constraint definitions (OID 2606).
@@ -11741,7 +11748,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2606,
 	}
-	pgConstraint.VirtualRows = func() [][]string {
+	pgConstraint.rowsFor = func(c *InMemory) [][]string {
 		return c.PGConstraintRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_constraint"] = pgConstraint
@@ -11758,7 +11765,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2611,
 	}
-	pgInherits.VirtualRows = func() [][]string {
+	pgInherits.rowsFor = func(c *InMemory) [][]string {
 		return c.PGInheritsRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_inherits"] = pgInherits
@@ -11795,7 +11802,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2610,
 	}
-	pgIndexCatalog.VirtualRows = func() [][]string {
+	pgIndexCatalog.rowsFor = func(c *InMemory) [][]string {
 		return c.PGIndexRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_index"] = pgIndexCatalog
@@ -11823,7 +11830,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3381,
 	}
-	pgStatisticExt.VirtualRows = func() [][]string {
+	pgStatisticExt.rowsFor = func(c *InMemory) [][]string {
 		c.mu.RLock()
 		defer c.mu.RUnlock()
 		if len(c.statisticsObjs) == 0 {
@@ -11898,7 +11905,7 @@ func (c *InMemory) registerSystemTables() {
 	// skips them. collcollate/collctype carry libc-locale rows; colllocale
 	// carries builtin/ICU rows; unset fields are NULL (""). collisdeterministic
 	// is true for every BKI row; collicurules is NULL for all. DU-002 slice 187.
-	pgCollation.VirtualRows = func() [][]string { return c.PGCollationRowsForDBOid(DefaultDBOid) }
+	pgCollation.rowsFor = func(c *InMemory) [][]string { return c.PGCollationRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_collation"] = pgCollation
 
 	// pg_policy — stores row-level security policies (OID 3256). goopg does NOT
@@ -11923,7 +11930,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3256,
 	}
-	pgPolicy.VirtualRows = func() [][]string {
+	pgPolicy.rowsFor = func(c *InMemory) [][]string {
 		return c.PGPolicyRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_policy"] = pgPolicy
@@ -11938,7 +11945,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3403,
 	}
-	pgWaitEvents.VirtualRows = func() [][]string {
+	pgWaitEvents.rowsFor = func(c *InMemory) [][]string {
 		rows := [][]string{
 			{"Activity", "ArchiverMain", "Waiting in main loop of archiver process."},
 			{"Activity", "AutoVacuumMain", "Waiting in main loop of autovacuum launcher process."},
@@ -12037,7 +12044,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3404,
 	}
-	pgTimezoneNames.VirtualRows = func() [][]string {
+	pgTimezoneNames.rowsFor = func(c *InMemory) [][]string {
 		// pg_timezone_names(): the tz database's zones at the current time.
 		var rows [][]string
 		for _, r := range misc.TimezoneNames(time.Now()) {
@@ -12057,7 +12064,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3405,
 	}
-	pgTimezoneAbbrevs.VirtualRows = func() [][]string { return TimezoneAbbrevRows("UTC") }
+	pgTimezoneAbbrevs.rowsFor = func(c *InMemory) [][]string { return TimezoneAbbrevRows("UTC") }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_timezone_abbrevs"] = pgTimezoneAbbrevs
 
 	// pg_am — access method catalog (OID 2601).
@@ -12073,7 +12080,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2601,
 	}
-	pgAm.VirtualRows = func() [][]string {
+	pgAm.rowsFor = func(c *InMemory) [][]string {
 		rows := [][]string{
 			{"2", "heap", "3", "t"},
 			{"403", "btree", "330", "i"},
@@ -12125,7 +12132,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2608,
 	}
-	pgDepend.VirtualRows = func() [][]string { return c.PGDependRowsForDBOid(DefaultDBOid) }
+	pgDepend.rowsFor = func(c *InMemory) [][]string { return c.PGDependRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_depend"] = pgDepend
 
 	// pg_tablespace — tablespace catalog (OID 1213). The on-disk shared heap
@@ -12146,7 +12153,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 1213,
 	}
-	pgTablespace.VirtualRows = c.tablespaceVirtualRows
+	pgTablespace.rowsFor = (*InMemory).tablespaceVirtualRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_tablespace"] = pgTablespace
 
 	// pg_foreign_table — foreign-table catalog (OID 3118). pg_dump's getTables
@@ -12169,7 +12176,7 @@ func (c *InMemory) registerSystemTables() {
 	// `SELECT srvname FROM pg_foreign_server WHERE oid = ftserver`); ftoptions
 	// is NULL (empty string) when no table-level OPTIONS were given, so
 	// dumpTableSchema omits the OPTIONS clause. DU-002 slice 417.
-	pgForeignTable.VirtualRows = func() [][]string {
+	pgForeignTable.rowsFor = func(c *InMemory) [][]string {
 		return c.PGForeignTableRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_foreign_table"] = pgForeignTable
@@ -12197,7 +12204,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3394,
 	}
-	pgInitPrivs.VirtualRows = func() [][]string {
+	pgInitPrivs.rowsFor = func(c *InMemory) [][]string {
 		return c.PGInitPrivsRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_init_privs"] = pgInitPrivs
@@ -12231,7 +12238,7 @@ func (c *InMemory) registerSystemTables() {
 	// pg_type. castfunc=0 (WITHOUT FUNCTION / WITH INOUT) skips findFuncByOid; a
 	// WITH FUNCTION cast carries the resolved pg_proc OID so dumpCast re-emits the
 	// `WITH FUNCTION <ns>.<signature>` clause. DU-002 slices 395, 397.
-	pgCast.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgCast.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		casts := c.ListCasts(dbOid)
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgCastRows)+len(casts))
@@ -12249,7 +12256,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
-	pgCast.VirtualRows = func() [][]string { return pgCast.VirtualRowsForDB(DefaultDBOid) }
+	pgCast.rowsFor = func(c *InMemory) [][]string { return pgCast.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_cast"] = pgCast
 
 	// pg_transform — transform catalog (OID 3576). Schema matches PG's
@@ -12270,7 +12277,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3576,
 	}
-	pgTransform.VirtualRows = func() [][]string {
+	pgTransform.rowsFor = func(c *InMemory) [][]string {
 		transforms := c.ListTransforms()
 		if len(transforms) == 0 {
 			return nil
@@ -12347,11 +12354,11 @@ func (c *InMemory) registerSystemTables() {
 	}
 	// CREATE LANGUAGE … HANDLER adds rows of the connection's database.
 	// M0110-0001c.
-	pgLanguage.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgLanguage.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		return append(builtinLanguageRows(), c.pgLanguageUserRows(dbOid)...)
 	}
-	pgLanguage.VirtualRows = func() [][]string {
-		return pgLanguage.VirtualRowsForDB(DefaultDBOid)
+	pgLanguage.rowsFor = func(c *InMemory) [][]string {
+		return pgLanguage.rowsForDB(c, DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_language"] = pgLanguage
 
@@ -12389,7 +12396,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2617,
 	}
-	pgOperator.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgOperator.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		ops := c.ListUserOperators(dbOid)
 		// Every pg_operator.dat row first (M0149-0001h1a19): the view used to
 		// hold only CREATE OPERATOR rows, so opr_sanity's catalog checks saw
@@ -12434,8 +12441,8 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
-	pgOperator.VirtualRows = func() [][]string {
-		return pgOperator.VirtualRowsForDB(DefaultDBOid)
+	pgOperator.rowsFor = func(c *InMemory) [][]string {
+		return pgOperator.rowsForDB(c, DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_operator"] = pgOperator
 
@@ -12470,7 +12477,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2616,
 	}
-	pgOpclass.VirtualRows = func() [][]string {
+	pgOpclass.rowsFor = func(c *InMemory) [][]string {
 		classes := c.ListUserOperatorClasses()
 		// Every built-in opclass from a PG 18.3 initdb (M0149-0001h1a20);
 		// the range-subtype subset this view used to surface is part of it.
@@ -12514,7 +12521,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2753,
 	}
-	pgOpfamily.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgOpfamily.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		fams := c.ListUserOperatorFamilies()
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgOpfamilyRows)+len(fams))
@@ -12533,7 +12540,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
-	pgOpfamily.VirtualRows = func() [][]string { return pgOpfamily.VirtualRowsForDB(DefaultDBOid) }
+	pgOpfamily.rowsFor = func(c *InMemory) [][]string { return pgOpfamily.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_opfamily"] = pgOpfamily
 
 	// pg_ts_parser — text-search parser catalog (OID 3601). pg_dump's
@@ -12570,7 +12577,7 @@ func (c *InMemory) registerSystemTables() {
 	// previous "always empty" behavior for that query. goopg has no real
 	// start/token/end/headline/lextype routines behind this built-in, so all
 	// four surface as OID 0 (InvalidOid) — never read by dumpTSConfig.
-	pgTSParser.VirtualRows = func() [][]string {
+	pgTSParser.rowsFor = func(c *InMemory) [][]string {
 		names := make([]string, 0, len(BuiltinTSParserOID))
 		for name := range BuiltinTSParserOID {
 			names = append(names, name)
@@ -12626,7 +12633,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3764,
 	}
-	pgTSTemplate.VirtualRows = func() [][]string {
+	pgTSTemplate.rowsFor = func(c *InMemory) [][]string {
 		names := make([]string, 0, len(BuiltinTSTemplateOID))
 		for name := range BuiltinTSTemplateOID {
 			names = append(names, name)
@@ -12677,7 +12684,7 @@ func (c *InMemory) registerSystemTables() {
 	// wired in via executor.Context.PgTSDictRows so a pg_dump restoring into a
 	// non-default database sees only its own dictionaries (DU-002 slice 446;
 	// dbOid scoping: M0122-0007 4e follow-up).
-	pgTSDict.VirtualRows = func() [][]string {
+	pgTSDict.rowsFor = func(c *InMemory) [][]string {
 		return c.PGTSDictRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_dict"] = pgTSDict
@@ -12707,7 +12714,7 @@ func (c *InMemory) registerSystemTables() {
 	// executor.Context.PgTSConfigRows so a pg_dump restoring into a
 	// non-default database sees only its own configurations (DU-002 slice 446;
 	// dbOid scoping: M0122-0007 4e follow-up).
-	pgTSConfig.VirtualRows = func() [][]string {
+	pgTSConfig.rowsFor = func(c *InMemory) [][]string {
 		return c.PGTSConfigRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_ts_config"] = pgTSConfig
@@ -12738,7 +12745,7 @@ func (c *InMemory) registerSystemTables() {
 	// mappings. A per-connection dbOid-scoped row-set is wired in via
 	// executor.Context.PgTSConfigMapRows (see wireExtensionRows).
 	// M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
-	pgTSConfigMap.VirtualRows = func() [][]string {
+	pgTSConfigMap.rowsFor = func(c *InMemory) [][]string {
 		cfgs := c.ListUserTSConfigs(DefaultDBOid)
 		var rows [][]string
 		for _, uc := range cfgs {
@@ -12804,8 +12811,8 @@ func (c *InMemory) registerSystemTables() {
 	// round-trips (DU-002 slice 428); DU-002 slice 375.
 	// pg_foreign_data_wrapper is per-database: the executor asks
 	// VirtualRowsForDB with the connection's database (M0122-0015e).
-	pgForeignDataWrapper.VirtualRows = func() [][]string { return c.PGForeignDataWrapperRowsForDBOid(DefaultDBOid) }
-	pgForeignDataWrapper.VirtualRowsForDB = c.PGForeignDataWrapperRowsForDBOid
+	pgForeignDataWrapper.rowsFor = func(c *InMemory) [][]string { return c.PGForeignDataWrapperRowsForDBOid(DefaultDBOid) }
+	pgForeignDataWrapper.rowsForDB = (*InMemory).PGForeignDataWrapperRowsForDBOid
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_foreign_data_wrapper"] = pgForeignDataWrapper
 
 	// pg_foreign_server — foreign-server catalog (OID 1417). pg_dump's
@@ -12846,7 +12853,7 @@ func (c *InMemory) registerSystemTables() {
 	// … ON FOREIGN SERVER … is recorded, matching acldefault('S', srvowner) and
 	// producing no spurious dumpACL output for the common no-grant case. DU-002
 	// slice 427.
-	pgForeignServer.VirtualRows = func() [][]string {
+	pgForeignServer.rowsFor = func(c *InMemory) [][]string {
 		return c.PGForeignServerRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_foreign_server"] = pgForeignServer
@@ -12883,7 +12890,7 @@ func (c *InMemory) registerSystemTables() {
 	// expands → dumpUserMappings appends `OPTIONS (\n    name 'value',\n    …\n)`;
 	// with no options it emits the bare `CREATE USER MAPPING FOR <usename> SERVER
 	// <srv>;`. DU-002 slice 377 (options: slice 379).
-	pgUserMappings.VirtualRows = func() [][]string {
+	pgUserMappings.rowsFor = func(c *InMemory) [][]string {
 		// The executor builds the rows with the options the current role may
 		// see; whatever reads them here knows no role.
 		return c.PGUserMappingsRowsForDBOid(DefaultDBOid, nil)
@@ -12899,8 +12906,8 @@ func (c *InMemory) registerSystemTables() {
 			{Name: "umoptions", Type: Type{Name: "text[]"}, Ordinal: 3},
 		},
 	}
-	pgUserMapping.VirtualRows = func() [][]string { return c.PGUserMappingRowsForDBOid(DefaultDBOid) }
-	pgUserMapping.VirtualRowsForDB = c.PGUserMappingRowsForDBOid
+	pgUserMapping.rowsFor = func(c *InMemory) [][]string { return c.PGUserMappingRowsForDBOid(DefaultDBOid) }
+	pgUserMapping.rowsForDB = (*InMemory).PGUserMappingRowsForDBOid
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_user_mapping"] = pgUserMapping
 
 	// pg_default_acl — default-ACL catalog (OID 826). After getForeignServers,
@@ -12928,8 +12935,8 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 826,
 	}
-	pgDefaultACL.VirtualRows = func() [][]string { return c.defaultACLRows(DefaultDBOid) }
-	pgDefaultACL.VirtualRowsForDB = c.defaultACLRows
+	pgDefaultACL.rowsFor = func(c *InMemory) [][]string { return c.defaultACLRows(DefaultDBOid) }
+	pgDefaultACL.rowsForDB = (*InMemory).defaultACLRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_default_acl"] = pgDefaultACL
 
 	// pg_conversion — encoding-conversion catalog (OID 2607). After
@@ -12974,7 +12981,7 @@ func (c *InMemory) registerSystemTables() {
 	// per-connection dbOid is wired in via executor.Context.PgConversionRows
 	// (internal/server/dispatch.go's wireExtensionRows), mirroring
 	// pg_collation.
-	pgConversion.VirtualRows = func() [][]string { return c.PGConversionRowsForDBOid(DefaultDBOid) }
+	pgConversion.rowsFor = func(c *InMemory) [][]string { return c.PGConversionRowsForDBOid(DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_conversion"] = pgConversion
 
 	// pg_range — range-type catalog (OID 3541). After getConversions, pg_dump's
@@ -13013,7 +13020,7 @@ func (c *InMemory) registerSystemTables() {
 	// still yields 0 for the common no-explicit-collation case but now also
 	// reflects a real override. DU-002 (M0110-0001, slice 429 follow-up
 	// sub-item (a)).
-	pgRange.VirtualRows = func() [][]string {
+	pgRange.rowsFor = func(c *InMemory) [][]string {
 		rts := c.ListRangeTypes()
 		// The six built-in range types from a PG 18.3 initdb first
 		// (M0149-0001h1a22); user range types follow.
@@ -13063,7 +13070,7 @@ func (c *InMemory) registerSystemTables() {
 	// Surface user-created event triggers (CREATE EVENT TRIGGER) so they
 	// round-trip. evtfoid renders as a plain OID; the `::regproc` cast in
 	// pg_dump's own query (above) resolves it to a name. DU-002 (M0119-0004).
-	pgEventTrigger.VirtualRows = func() [][]string {
+	pgEventTrigger.rowsFor = func(c *InMemory) [][]string {
 		ets := c.ListEventTriggers()
 		if len(ets) == 0 {
 			return nil
@@ -13117,7 +13124,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3350,
 	}
-	pgPartitionedTable.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgPartitionedTable.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		var rows [][]string
 		for _, t := range c.AllTables(NamespaceDBOid(dbOid)) {
 			if t.PartitionMethod != "" && PartitionedTableRow != nil {
@@ -13126,7 +13133,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return rows
 	}
-	pgPartitionedTable.VirtualRows = func() [][]string { return pgPartitionedTable.VirtualRowsForDB(DefaultDBOid) }
+	pgPartitionedTable.rowsFor = func(c *InMemory) [][]string { return pgPartitionedTable.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_partitioned_table"] = pgPartitionedTable
 
 	// pg_trigger — trigger catalog (OID 2620). After getTableAttrs, pg_dump's
@@ -13180,7 +13187,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2620,
 	}
-	pgTrigger.VirtualRows = func() [][]string {
+	pgTrigger.rowsFor = func(c *InMemory) [][]string {
 		return c.PGTriggerRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_trigger"] = pgTrigger
@@ -13213,7 +13220,7 @@ func (c *InMemory) registerSystemTables() {
 		OID: 2618,
 	}
 	// The query of a view is not among the rows.
-	pgRewrite.VirtualRows = func() [][]string {
+	pgRewrite.rowsFor = func(c *InMemory) [][]string {
 		return c.PGRewriteRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_rewrite"] = pgRewrite
@@ -13232,7 +13239,7 @@ func (c *InMemory) registerSystemTables() {
 		Columns: PGLargeObjectMetadataColumns(),
 		OID:     LargeObjectMetadataRelationId,
 	}
-	pgLargeobjectMetadata.VirtualRows = func() [][]string { return nil }
+	pgLargeobjectMetadata.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_largeobject_metadata"] = pgLargeobjectMetadata
 
 	// pg_amop — access-method operator catalog (OID 2602). After getBlobs,
@@ -13263,7 +13270,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2602,
 	}
-	pgAmop.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgAmop.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		members := c.ListAmOpMembers()
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgAmopRows)+len(members))
@@ -13294,7 +13301,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
-	pgAmop.VirtualRows = func() [][]string { return pgAmop.VirtualRowsForDB(DefaultDBOid) }
+	pgAmop.rowsFor = func(c *InMemory) [][]string { return pgAmop.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_amop"] = pgAmop
 
 	// pg_amproc — access-method support-procedure catalog (OID 2603). Joined
@@ -13318,7 +13325,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2603,
 	}
-	pgAmproc.VirtualRowsForDB = func(dbOid uint32) [][]string {
+	pgAmproc.rowsForDB = func(c *InMemory, dbOid uint32) [][]string {
 		members := c.ListAmProcMembers()
 		// Built-in rows from a PG 18.3 initdb first (M0149-0001h1a20).
 		out := make([][]string, 0, len(seedPgAmprocRows)+len(members))
@@ -13338,7 +13345,7 @@ func (c *InMemory) registerSystemTables() {
 		}
 		return out
 	}
-	pgAmproc.VirtualRows = func() [][]string { return pgAmproc.VirtualRowsForDB(DefaultDBOid) }
+	pgAmproc.rowsFor = func(c *InMemory) [][]string { return pgAmproc.rowsForDB(c, DefaultDBOid) }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_amproc"] = pgAmproc
 
 	// pg_seclabels — system view exposing security labels (a join over the
@@ -13366,7 +13373,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3597,
 	}
-	pgSeclabels.VirtualRows = func() [][]string { return nil }
+	pgSeclabels.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_seclabels"] = pgSeclabels
 
 	// pg_shseclabel — the raw shared (cluster-wide) security-label catalog
@@ -13388,7 +13395,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 3592,
 	}
-	pgShseclabel.VirtualRows = func() [][]string { return nil }
+	pgShseclabel.rowsFor = func(c *InMemory) [][]string { return nil }
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_shseclabel"] = pgShseclabel
 
 	// pg_shdepend (SharedDependRelationId 1214, pg_shdepend.h) — dependencies
@@ -13409,7 +13416,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 1214,
 	}
-	pgShdepend.VirtualRows = c.PGShdependRows
+	pgShdepend.rowsFor = (*InMemory).PGShdependRows
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_shdepend"] = pgShdepend
 
 
@@ -13439,7 +13446,7 @@ func (c *InMemory) registerSystemTables() {
 		},
 		OID: 2964,
 	}
-	pgDbRoleSetting.VirtualRows = func() [][]string {
+	pgDbRoleSetting.rowsFor = func(c *InMemory) [][]string {
 		var out [][]string
 		// One setrole=0 row per database with ALTER DATABASE settings,
 		// keyed by the oid pg_database displays (M0122-0008a).
@@ -13508,13 +13515,45 @@ func (c *InMemory) registerSystemTables() {
 	// (IsSequence); the per-sequence parameters come from the executor's
 	// registry via SequenceParamsFunc. pg_dump's getSequences comma-joins this
 	// with pg_get_sequence_data(seqrelid). M0110-0001 (DU-002 slice 115).
-	pgSequence.VirtualRows = func() [][]string {
+	pgSequence.rowsFor = func(c *InMemory) [][]string {
 		return c.PGSequenceRowsForDBOid(DefaultDBOid)
 	}
 	c.ns(DefaultDBOid).tables["pg_catalog.pg_sequence"] = pgSequence
 
 	// information_schema virtual tables (M0097-0022).
 	c.registerInformationSchemaTables()
+
+	for _, t := range c.ns(DefaultDBOid).tables {
+		if rows := t.rowsFor; rows != nil {
+			t.VirtualRows = func() [][]string { return rows(c) }
+		}
+		if rows := t.rowsForDB; rows != nil {
+			t.VirtualRowsForDB = func(dbOid uint32) [][]string { return rows(c, dbOid) }
+		}
+	}
+}
+
+// SetRowsFor sets the rows of a virtual table that has them from the catalog, as
+// the reader's handle sees it, for a database. base is the handle without one.
+func (t *Table) SetRowsFor(base *InMemory, rows func(c *InMemory, dbOid uint32) [][]string) {
+	t.rowsForDB = rows
+	t.VirtualRowsForDB = func(dbOid uint32) [][]string { return rows(base, dbOid) }
+	t.VirtualRows = func() [][]string { return rows(base, DefaultDBOid) }
+}
+
+// VirtualRowsOf returns the rows of a system catalog or view as the session of
+// the handle sees them, for the database when the catalog has rows for each.
+func (c *InMemory) VirtualRowsOf(t *Table, dbOid uint32) [][]string {
+	c = c.ForSession("") // the rows of temporary objects are there for all
+	switch {
+	case t.rowsForDB != nil:
+		return t.rowsForDB(c, dbOid)
+	case t.VirtualRowsForDB != nil:
+		return t.VirtualRowsForDB(dbOid)
+	case t.rowsFor != nil:
+		return t.rowsFor(c)
+	}
+	return t.VirtualRows()
 }
 
 // registerInformationSchemaTables adds information_schema virtual tables:
@@ -13535,7 +13574,7 @@ func (c *InMemory) registerInformationSchemaTables() {
 			{Name: "routine_type", Type: Type{Name: "text"}, Ordinal: 6},
 		},
 	}
-	isRoutines.VirtualRows = func() [][]string {
+	isRoutines.rowsFor = func(c *InMemory) [][]string {
 		rs := c.Routines()
 		if rs == nil {
 			return nil
@@ -13575,7 +13614,7 @@ func (c *InMemory) registerInformationSchemaTables() {
 			{Name: "parameter_default", Type: Type{Name: "text"}, Ordinal: 7},
 		},
 	}
-	isParams.VirtualRows = func() [][]string {
+	isParams.rowsFor = func(c *InMemory) [][]string {
 		rs := c.Routines()
 		if rs == nil {
 			return nil
@@ -13665,7 +13704,7 @@ func (c *InMemory) registerInformationSchemaTables() {
 	// routine_routine_usage: one row per routine-to-routine dependency.
 	rruCols := isRoutineUsageViews["routine_routine_usage"]
 	rruTbl := &Table{Schema: "information_schema", Name: "routine_routine_usage", Virtual: true, Columns: rruCols}
-	rruTbl.VirtualRows = func() [][]string {
+	rruTbl.rowsFor = func(c *InMemory) [][]string {
 		rs := c.Routines()
 		if rs == nil {
 			return nil
@@ -13703,7 +13742,7 @@ func (c *InMemory) registerInformationSchemaTables() {
 	// routine_sequence_usage: one row per sequence dependency.
 	rsuCols := isRoutineUsageViews["routine_sequence_usage"]
 	rsuTbl := &Table{Schema: "information_schema", Name: "routine_sequence_usage", Virtual: true, Columns: rsuCols}
-	rsuTbl.VirtualRows = func() [][]string {
+	rsuTbl.rowsFor = func(c *InMemory) [][]string {
 		rs := c.Routines()
 		if rs == nil {
 			return nil
@@ -13736,7 +13775,7 @@ func (c *InMemory) registerInformationSchemaTables() {
 	// routine_column_usage: one row per column dependency.
 	rcuCols := isRoutineUsageViews["routine_column_usage"]
 	rcuTbl := &Table{Schema: "information_schema", Name: "routine_column_usage", Virtual: true, Columns: rcuCols}
-	rcuTbl.VirtualRows = func() [][]string {
+	rcuTbl.rowsFor = func(c *InMemory) [][]string {
 		rs := c.Routines()
 		if rs == nil {
 			return nil
@@ -13775,7 +13814,7 @@ func (c *InMemory) registerInformationSchemaTables() {
 	// routine_table_usage: one row per table dependency.
 	rtuCols := isRoutineUsageViews["routine_table_usage"]
 	rtuTbl := &Table{Schema: "information_schema", Name: "routine_table_usage", Virtual: true, Columns: rtuCols}
-	rtuTbl.VirtualRows = func() [][]string {
+	rtuTbl.rowsFor = func(c *InMemory) [][]string {
 		rs := c.Routines()
 		if rs == nil {
 			return nil
@@ -14025,7 +14064,7 @@ func (c *InMemory) SetVirtualRows(schema, name string, rows func() [][]string) e
 	if !ok || !t.Virtual {
 		return fmt.Errorf("SetVirtualRows: %s.%s is not a virtual table", schema, name)
 	}
-	t.VirtualRows = rows
+	t.VirtualRows, t.rowsFor, t.rowsForDB = rows, nil, nil
 	return nil
 }
 
@@ -14296,42 +14335,6 @@ func (c *InMemory) CreateSequenceRelation(name parser.ObjectName, cols []Column,
 		DBOid:   resolveDBOid(dbOid),
 	}
 	c.nextOID++
-	c.noteTable(ns, k)
-	ns.tables[k] = t
-	return t, nil
-}
-
-// CreateTableReplacingPendingDrop installs a table in the catalog, overwriting
-// an existing map slot WITHOUT the duplicate-key guard CreateTable enforces.
-// It exists solely for the same-transaction DROP-then-CREATE-of-the-same-name
-// idiom (M0134-0023): the deferred-DROP mechanism deliberately leaves the
-// dropped table's catalog row in place until COMMIT (see PendingTableDrop), so
-// a same-session recreate of that exact name must overwrite the slot instead
-// of colliding with it. Callers MUST only invoke this after confirming — via
-// the session's pending-drop bookkeeping (BasicSession.CancelPendingTableDropMatching)
-// — that the slot being overwritten is a same-txn deferred drop, never as a
-// general-purpose replace-on-collision: an unconditional relaxation of
-// CreateTable's guard would let genuine duplicate CREATEs through. PG oracle:
-// heap_create_with_catalog's collision check runs against the MVCC snapshot,
-// so a same-transaction-deleted tuple is simply invisible to it
-// (postgres/src/backend/catalog/heap.c:heap_create_with_catalog).
-func (c *InMemory) CreateTableReplacingPendingDrop(name parser.ObjectName, cols []Column, dbOid ...uint32) (*Table, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ns := c.getOrCreateNS(resolveDBOid(dbOid))
-	k := key(name)
-	for i := range cols {
-		cols[i].Ordinal = i
-	}
-	t := &Table{
-		Schema:  name.Schema,
-		Name:    name.Name,
-		Columns: append([]Column(nil), cols...),
-		OID:     c.nextOID,
-		DBOid:   resolveDBOid(dbOid),
-	}
-	c.nextOID++
-	c.reserveRowTypeLocked(t)
 	c.noteTable(ns, k)
 	ns.tables[k] = t
 	return t, nil
@@ -16083,7 +16086,7 @@ func (c *InMemory) PGConversionRowsForDBOid(dbOid uint32) [][]string {
 		// dumps correctly (mirrors regproc output semantics; conproc is a
 		// real OID reference in PG, not captured text). DU-002 slice 403.
 		if cv.FuncOID != 0 && c.routines != nil {
-			if r := c.routines.LookupByOID(cv.FuncOID); r != nil {
+			if r := c.Routines().LookupByOID(cv.FuncOID); r != nil {
 				conproc = r.Name
 				if r.Schema != "" {
 					conproc = r.Schema + "." + r.Name
@@ -17587,7 +17590,7 @@ func (c *InMemory) pgDependRuntimeRowsForDBOid(dbOid uint32) [][]string {
 		if funcOID == 0 {
 			return 0
 		}
-		if rs := c.routines; rs != nil {
+		if rs := c.Routines(); rs != nil {
 			if r := rs.LookupByOID(funcOID); r != nil {
 				return TypeNameToOID(r.ReturnType.Name)
 			}
@@ -17765,7 +17768,7 @@ func (c *InMemory) PGTriggerRowsForDBOid(dbOid uint32) [][]string {
 			}
 			tgfoid := trig.FuncOID
 			if tgfoid == 0 && c.routines != nil {
-				if rs := c.routines.LookupByName(parser.ObjectName{Schema: trig.FuncSchema, Name: trig.FuncName}, dbOid); len(rs) > 0 {
+				if rs := c.Routines().LookupByName(parser.ObjectName{Schema: trig.FuncSchema, Name: trig.FuncName}, dbOid); len(rs) > 0 {
 					tgfoid = rs[0].OID
 				}
 			}
@@ -22668,12 +22671,8 @@ func (c *InMemory) ClaimACLChange(k ACLKey, xid uint32, running func(xid uint32)
 	return 0
 }
 
-// SetTablePendingDropXID records xid as the in-flight transaction that issued a
-// `DROP TABLE` deferred to COMMIT for the relation identified by oid. See the
-// tablePendingDropXID field comment. Design 0118-0117 (intra-grant-inplace perm
-// 10). Cleared by ClearTablePendingDropXID once the DROP is applied at COMMIT or
-// cancelled at ROLLBACK; a stale entry is harmless because the wait short-
-// circuits the moment the recorded XID is no longer active.
+// SetTablePendingDropXID records xid as the transaction in progress that has
+// dropped relation oid (tablePendingDropXID). It is cleared when that ends.
 func (c *InMemory) SetTablePendingDropXID(oid, xid uint32) {
 	if oid == 0 || xid == 0 {
 		return
@@ -22686,7 +22685,7 @@ func (c *InMemory) SetTablePendingDropXID(oid, xid uint32) {
 	c.tablePendingDropXID[oid] = xid
 }
 
-// TablePendingDropXID returns the writer XID of the in-flight deferred DROP TABLE
+// TablePendingDropXID returns the writer XID of the in-flight DROP TABLE
 // for the relation oid, or InvalidTransactionID (0) if none. A pg_class rowmark
 // consults it and waits (mvcc.WaitForXID) so its FOR UPDATE/SHARE serialises
 // behind the concurrent uncommitted DROP, mirroring PostgreSQL's tuple lock
@@ -22698,8 +22697,7 @@ func (c *InMemory) TablePendingDropXID(oid uint32) storage.TransactionID {
 }
 
 // ClearTablePendingDropXID drops the pending-DROP xmax entry for relation oid.
-// Called when the deferred DROP is applied at COMMIT or cancelled at ROLLBACK.
-// Design 0118-0117.
+// Called when the transaction ends. Design 0118-0117.
 func (c *InMemory) ClearTablePendingDropXID(oid uint32) {
 	if oid == 0 {
 		return

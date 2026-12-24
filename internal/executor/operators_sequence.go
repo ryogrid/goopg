@@ -14,6 +14,7 @@ package executor
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -771,6 +772,33 @@ func evalNextval(args []Datum, ctx *Context) (Datum, error) {
 	return nextSequenceValue(ctx, seqNameFromDatum(args[0], ctx), true)
 }
 
+// openSequence is init_sequence. Its lock waits for a transaction that has
+// altered or dropped the sequence, which may have another name after that.
+// Without a catalog (tests) tbl is nil and there is no lock.
+func openSequence(ctx *Context, name string, dbOid uint32) (s *seqState, tbl *catalog.Table, newName string, err error) {
+	if tbl = resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil && tbl.IsSequence {
+		if err := ctx.acquireSequenceLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
+			return nil, nil, "", err
+		}
+		if im, ok := underlyingInMemory(ctx.Catalog); ok {
+			locked, ok := im.LookupTableByOID(tbl.OID, dbOid)
+			if !ok {
+				return nil, nil, "", &ExecError{Code: "XX000", Message: fmt.Sprintf("could not open relation with OID %d", tbl.OID)}
+			}
+			tbl, name = locked, sequenceName(locked)
+		}
+	}
+	if tbl != nil || ctx == nil || ctx.Catalog == nil {
+		if s = LookupSequence(name, dbOid); s != nil {
+			return s, tbl, name, nil
+		}
+	}
+	if err := seqWrongRelkindError(ctx, name, dbOid); err != nil {
+		return nil, nil, "", err
+	}
+	return nil, nil, "", &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", name)}
+}
+
 // nextSequenceValue is nextval_internal; checkACL is check_permissions.
 func nextSequenceValue(ctx *Context, name string, checkACL bool) (Datum, error) {
 	dbOid := ctxSeqDBOid(ctx)
@@ -778,25 +806,13 @@ func nextSequenceValue(ctx *Context, name string, checkACL bool) (Datum, error) 
 	if XactReadOnly(ctx) && !IsSequenceTemporary(name, dbOid) {
 		return Datum{}, &ExecError{Code: "25006", Message: "cannot execute nextval() in a read-only transaction"}
 	}
-	s := LookupSequence(name, dbOid)
-	if s == nil {
-		if rkErr := seqWrongRelkindError(ctx, name, dbOid); rkErr != nil {
-			return Datum{}, rkErr
-		}
-		return Datum{}, &ExecError{Code: "42P01", Message: fmt.Sprintf("relation %q does not exist", name)}
+	s, tbl, name, err := openSequence(ctx, name, dbOid)
+	if err != nil {
+		return Datum{}, err
 	}
-	// nextval holds a RowExclusiveLock on the sequence relation (mirrors
-	// PostgreSQL's lock_and_open_sequence), so it waits while another session is
-	// mid-ALTER SEQUENCE (AccessExclusiveLock) and a later ALTER SEQUENCE waits
-	// for an in-progress nextval. M0118-0008 (sequence-ddl isolation spec).
-	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
-		// nextval requires USAGE or UPDATE (sequence.c nextval_internal ~649-655).
-		if checkACL && !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "USAGE", "UPDATE") {
-			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
-		}
-		if err := ctx.acquireSequenceLockTxn(ctx.Catalog.RelFileNode(tbl)); err != nil {
-			return Datum{}, err
-		}
+	// nextval requires USAGE or UPDATE (sequence.c nextval_internal ~649-655).
+	if tbl != nil && checkACL && !dmlPrivilegePermittedAsAny(ctx, tbl, privilegeRole(ctx), "USAGE", "UPDATE") {
+		return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 	}
 	if err := s.startAfterColumn(ctx); err != nil {
 		return Datum{}, err
@@ -874,20 +890,13 @@ func evalSetval(args []Datum, ctx *Context) (Datum, error) {
 		isCalled = args[2].BoolValue()
 	}
 
-	if rkErr := seqWrongRelkindError(ctx, name, dbOid); rkErr != nil {
-		return Datum{}, rkErr
+	s, tbl, name, err := openSequence(ctx, name, dbOid)
+	if err != nil {
+		return Datum{}, err
 	}
-	if tbl := resolveSeqCatalogTable(ctx, name, dbOid); tbl != nil {
-		// setval requires UPDATE only (sequence.c do_setval ~960-964).
-		if !dmlPrivilegePermittedAs(ctx, tbl, "UPDATE", privilegeRole(ctx)) {
-			return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
-		}
-	}
-
-	s := LookupSequence(name, dbOid)
-	if s == nil {
-		RegisterSequence(name, 1, 1, 1, 9223372036854775807, false, dbOid)
-		s = LookupSequence(name, dbOid)
+	// setval requires UPDATE only (sequence.c do_setval ~960-964).
+	if tbl != nil && !dmlPrivilegePermittedAs(ctx, tbl, "UPDATE", privilegeRole(ctx)) {
+		return Datum{}, &ExecError{Code: "42501", Message: fmt.Sprintf("permission denied for sequence %s", tbl.Name)}
 	}
 	// Validate value is within sequence bounds.
 	s.mu.Lock()
@@ -989,8 +998,16 @@ func AllSequenceInfos(dbOid ...uint32) []SeqInfo {
 	return out
 }
 
-func sortedSequenceInfos(dbOid uint32) []SeqInfo {
+// sortedSequenceInfos leaves out the sequences that a session of seenBy does
+// not see.
+func sortedSequenceInfos(dbOid uint32, seenBy []catalog.Catalog) []SeqInfo {
 	infos := AllSequenceInfos(dbOid)
+	for _, cat := range seenBy {
+		infos = slices.DeleteFunc(infos, func(i SeqInfo) bool {
+			_, ok := cat.LookupTable(parser.ObjectName{Schema: i.Schema, Name: i.Name}, dbOid)
+			return !ok
+		})
+	}
 	sort.Slice(infos, func(i, j int) bool {
 		if infos[i].Schema != infos[j].Schema {
 			return infos[i].Schema < infos[j].Schema
@@ -1011,8 +1028,8 @@ func sortedSequenceInfos(dbOid uint32) []SeqInfo {
 // straight from this package's own seqRegistry via AllSequenceInfos, so no
 // catalog indirection is needed. M0122-0007 4e follow-up 35 (deferred by
 // follow-up 34).
-func PGSequencesRows(dbOid uint32) [][]string {
-	infos := sortedSequenceInfos(dbOid)
+func PGSequencesRows(dbOid uint32, seenBy ...catalog.Catalog) [][]string {
+	infos := sortedSequenceInfos(dbOid, seenBy)
 	rows := make([][]string, len(infos))
 	for i, seq := range infos {
 		base := []string{
@@ -1040,8 +1057,8 @@ func PGSequencesRows(dbOid uint32) [][]string {
 // information_schema.sequences virtual view (registered by
 // internal/initdb's registerInformationSchemaSequencesView). Mirrors
 // PGSequencesRows above. M0122-0007 4e follow-up 35.
-func InformationSchemaSequencesRows(dbOid uint32) [][]string {
-	infos := sortedSequenceInfos(dbOid)
+func InformationSchemaSequencesRows(dbOid uint32, seenBy ...catalog.Catalog) [][]string {
+	infos := sortedSequenceInfos(dbOid, seenBy)
 	rows := make([][]string, len(infos))
 	for i, seq := range infos {
 		dt, prec := seqDataTypePrecision(seq.DataType)
