@@ -1518,7 +1518,7 @@ func (o *seqScanOp) Open(ctx *Context) error {
 	// Two consequences worth stating rather than discovering: this removes
 	// pool-pollution protection for exactly the large relations the ring
 	// exists to protect, and — because the hint-bit path is gated on
-	// `o.pinned != nil`, which is nil under the ring — it turns hint-bit
+	// `o.pinned != nil`, which is nil for the ring's private pages — it turns hint-bit
 	// writing ON for those scans. Both are latched and PG-consistent, but
 	// neither is implied by the phrase "disable a buffering strategy".
 	if o.pscan == nil && ctx.Pool != nil && int(n) > ctx.Pool.Capacity()/4 {
@@ -1533,24 +1533,8 @@ func (o *seqScanOp) Open(ctx *Context) error {
 // Open so the two release paths cannot drift. Position fields are left to
 // the caller.
 func (o *seqScanOp) releaseScanState() {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		// M0100-0005e: page RLock is now scoped per tuple inside
-		// Next() (acquired before PageGetHeapTuple, released before
-		// yielding the slot). At Close-time we hold only the pin
-		// — drop it. A double-RUnlock here surfaces as
-		// `sync: RUnlock of unlocked RWMutex` for any consumer
-		// (e.g. Limit, top-N Sort, or any client that closes
-		// before exhausting the scan). M0100-0005y caught this
-		// via `SELECT tableoid::regclass FROM t LIMIT 1`.
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: scrub tail poison before the pooled row is released so
 		// a poisoned buffer never leaks into a later flag-off scan.
@@ -1576,16 +1560,8 @@ func (o *seqScanOp) releaseScanState() {
 // scan is not finished; statReturned keeps accumulating and Close
 // records the total once.
 func (o *seqScanOp) rewind() error {
-	if o.ring != nil {
-		o.ring.Close()
-		o.ring = nil
-		o.activePage = nil
-	} else if o.pinned != nil {
-		o.dropPin()
-		o.ctx.Pool.Unpin(o.pinned)
-		o.pinned = nil
-		o.activePage = nil
-	}
+	o.releasePinned()
+	o.ring = nil
 	if o.scanRow != nil {
 		// EX1-01: same poison scrub as releaseScanState.
 		scrubDeformPoison(o.scanRow)
@@ -1678,13 +1654,16 @@ func (o *seqScanOp) Next() (TupleSlot, error) {
 				}
 			}
 			if o.ring != nil {
-				// Ring strategy: cache hit → pool slot (with RLock);
+				// Ring strategy: cache hit → pool slot (pinned);
 				// cache miss → private ring buffer (no pool eviction).
 				page, err := o.ring.AcquirePage(o.curBlock)
 				if err != nil {
 					return nil, err
 				}
 				o.activePage = page
+				if o.pinned = o.ring.Slot(); o.pinned != nil {
+					o.notePin(storage.BufferTag{Rel: rel, Block: o.curBlock})
+				}
 			} else {
 				slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: o.curBlock})
 				if err != nil {
@@ -2278,13 +2257,16 @@ func (o *seqScanOp) currentTID() (storage.RelFileNode, storage.ItemPointer, bool
 
 func (o *seqScanOp) releasePinned() {
 	if o.ring != nil {
+		o.dropPin()
 		o.ring.ReleasePage()
-		o.activePage = nil
+		o.pinned, o.activePage = nil, nil
 	} else if o.pinned != nil {
 		// M0100-0005: page RLock is now scoped per tuple inside
 		// Next() (acquired before PageGetHeapTuple, released
 		// before yielding the slot). When releasePinned runs we
-		// hold only the pin — drop it.
+		// hold only the pin — drop it. A double-RUnlock here surfaces as
+		// `sync: RUnlock of unlocked RWMutex` for any consumer that closes
+		// the scan before its end (M0100-0005y).
 		o.dropPin()
 		o.ctx.Pool.Unpin(o.pinned)
 		o.pinned = nil
@@ -5348,12 +5330,21 @@ func collectNodeRows(node optimizer.Node, ctx *Context) ([]Row, error) {
 // the whole call is one sequential scan reading every visible tuple, recorded
 // (numscans + tuples_returned) at clean completion. M0118-0009 (`stats`, rung 6).
 func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
+	return scanMatchingAt(ctx, rel, statOID, cols, pred, nil, fn)
+}
+
+// scanMatchingAt is scanMatching for the row at a place only, unless at is nil.
+func scanMatchingAt(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []catalog.Column, pred optimizer.Expr, at *storage.ItemPointer, fn func(blk storage.BlockNumber, slot uint16, row Row) error) error {
 	nBlocks, err := ctx.Pool.NBlocks(rel)
 	if err != nil {
 		return err
 	}
+	first := storage.BlockNumber(0)
+	if at != nil {
+		first, nBlocks = at.Block, min(nBlocks, at.Block+1)
+	}
 	var examined int64 // visible tuples read across all blocks (tuples_returned)
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
+	for blk := first; blk < nBlocks; blk++ {
 		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
 			return err
@@ -5383,6 +5374,9 @@ func scanMatching(ctx *Context, rel storage.RelFileNode, statOID uint32, cols []
 		scanRow := make(Row, len(cols))
 		enums := ctx.enumColumns(cols)
 		for slot := uint16(1); slot <= uint16(count); slot++ {
+			if at != nil && slot != at.Offset {
+				continue
+			}
 			tuple, err := storage.PageGetHeapTuple(page, slot)
 			if err != nil {
 				if errors.Is(err, storage.ErrUnsupportedItem) || errors.Is(err, storage.ErrInvalidSlot) {
