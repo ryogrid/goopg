@@ -154,7 +154,7 @@ table); joins and aggregates are done above the Append, not per shard.
 
 - [x] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
 - [x] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
-- [ ] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
+- [x] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
 - [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
 - [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [ ] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
@@ -410,7 +410,7 @@ data directories of older versions (P14-22 and the like come last).
 - [x] P17-24 GROUP BY, ordered-set aggregates and text states over a partitionwise hash join returned empty strings (since 75b180073)
 - [x] P17-25 enable_partitionwise_join is on by default; PostgreSQL has off
 - [x] P15-29 json_agg, jsonb_agg, json_object_agg, jsonb_object_agg return NULL
-- [ ] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
+- [x] P17-11 Partitioned join relations: outer, semi, anti, n-way, foreign children (§8)
 - [ ] P17-12 Partitionwise aggregation, full and partial (§9)
 - [ ] P18-7b Lists of UPDATE and DELETE, row identity, RETURNING (§7)
 - [ ] P18-9 Whole row fetched as a row (§6)

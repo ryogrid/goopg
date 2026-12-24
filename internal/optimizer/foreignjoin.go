@@ -161,6 +161,9 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 
 	c := newForeignJoinContext(outer.foreign.Env, joinrel, j)
 	c.search, c.QueryPathkeys = s, outer.foreign.QueryPathkeys
+	if s.foreignPathkeys {
+		c.QueryPathkeys = s.queryPathkeys
+	}
 	joinrel.foreign = c
 	r, ok := c.Scan.Routine.(FdwJoinRoutine)
 	if !ok || !usable || !c.joinable() {
@@ -541,10 +544,7 @@ func (n *foreignNeed) readsRow(scan *ForeignScan) bool {
 	if n == nil || n.rows {
 		return true
 	}
-	alias := strings.ToLower(scan.Alias)
-	if alias == "" {
-		alias = strings.ToLower(scan.Table.Name)
-	}
+	alias := scan.nameInQuery()
 	reads := func(refs *foreignRefs) bool {
 		return slices.ContainsFunc(refs.seq, func(r foreignRef) bool {
 			return r.col == foreignRowRef && (r.qual == "" || r.qual == alias) ||
@@ -566,10 +566,7 @@ func (c *FdwRelContext) firstUse(i int) (n int, inList bool) {
 	if rel == nil || rel.need == nil {
 		return 0, true
 	}
-	alias := strings.ToLower(rel.Alias)
-	if alias == "" {
-		alias = strings.ToLower(rel.Table.Name)
-	}
+	alias := rel.nameInQuery()
 	name, key := strings.ToLower(rel.schema[col].Name), rel.needKey
 	find := func(refs *foreignRefs) bool {
 		for _, r := range refs.seq {

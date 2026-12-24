@@ -134,11 +134,13 @@ func numberPulledSublinks(from Node, pu *jtPullup) {
 		}
 		top := n
 		for _, leaf := range b.leafScans {
-			if fs, ok := leaf.(*ForeignScan); ok {
+			scans := unannotatedForeign(leaf) // several below an appendrel
+			for _, fs := range scans {
 				fs.RTIndex += n
 				top = max(top, n+fs.rtableLen)
-				all = append(all, fs)
-			} else {
+			}
+			all = append(all, scans...)
+			if len(scans) == 0 {
 				top++
 			}
 		}

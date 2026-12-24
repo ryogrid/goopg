@@ -2857,6 +2857,12 @@ func seamLeafBinding(scan Node, offset int, pullCtx *resolveContext, k int) (ran
 		if b.alias == "" {
 			b.alias = x.Alias
 		}
+	case *SetOp:
+		// A table with its partitions or children: the binding of the body
+		// has the table.
+		if pullCtx == nil || b.table == nil {
+			return rangeBinding{}, false
+		}
 	default:
 		// M0145-0008aa: a pulled ANY body that is not simple is ONE leaf
 		// holding the body's whole plan — PG's un-flattened subquery RTE.

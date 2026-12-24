@@ -346,8 +346,6 @@
 -   Remote SQL: SELECT r1.c1, r1.c2, r4.c1, r4.c2 FROM ("S 1"."T 3" r1 LEFT JOIN "S 1"."T 4" r4 ON (((r1.c1 = r4.c1)) AND ((r4.c1 < 10)))) WHERE ((r1.c1 < 10))
 +   Remote SQL: SELECT r1.c1, r1.c2, r5.c1, r5.c2, r5.c3 FROM ("S 1"."T 3" r1 LEFT JOIN "S 1"."T 4" r5 ON (((r1.c1 = r5.c1)) AND ((r5.c1 < 10)))) WHERE ((r1.c1 < 10))
  (4 rows)
-#### 535 order
-# SELECT t1.c1, t1.c2, t2.c1, t2.c2 FROM ft4 t1 LEFT JOIN (SELECT * FROM ft5 WHERE c1 < 10) t2 ON (t1.c1 = t2.c1) WHERE t1.c1 < 10;
 #### 538 output,rtindex,columns
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t1.c2, t2.c1, t2.c2 FROM ft4 t1 LEFT JOIN (SELECT * FROM ft5 WHERE c1 < 10) t2 ON (t1.c1 = t2.c1)
@@ -363,9 +361,6 @@
 -   Remote SQL: SELECT r1.c1, r1.c2, r4.c1, r4.c2 FROM ("S 1"."T 3" r1 LEFT JOIN "S 1"."T 4" r4 ON (((r1.c1 = r4.c1)) AND ((r4.c1 < 10)))) WHERE (((r4.c1 < 10) OR (r4.c1 IS NULL))) AND ((r1.c1 < 10))
 +   Remote SQL: SELECT r1.c1, r1.c2, r5.c1, r5.c2, r5.c3 FROM ("S 1"."T 3" r1 LEFT JOIN "S 1"."T 4" r5 ON (((r1.c1 = r5.c1)) AND ((r5.c1 < 10)))) WHERE (((r5.c1 < 10) OR (r5.c1 IS NULL))) AND ((r1.c1 < 10))
  (4 rows)
-#### 541 order
-# SELECT t1.c1, t1.c2, t2.c1, t2.c2 FROM ft4 t1 LEFT JOIN (SELECT * FROM ft5 WHERE c1 < 10) t2 ON (t1.c1 = t2.c1)
-# 			WHERE (t2.c1 < 10 OR t2.c1 IS NULL) AND t1.c1 < 10;
 #### 548 join
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.c1, t2.c2, t3.c3 FROM ft2 t1 RIGHT JOIN ft2 t2 ON (t1.c1 = t2.c1) RIGHT JOIN ft4 t3 ON (t2.c1 = t3.c1) OFFSET 10 LIMIT 10;
@@ -3289,13 +3284,13 @@
                       ->  Append
                             ->  Seq Scan on public.foo foo_1
 -                                 Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
-+                                 Output: foo_1.f1
++                                 Output: foo_1.f1, foo_1.f2
                             ->  Foreign Scan on public.foo2 foo_2
 -                                 Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
 -(23 rows)
-+                                 Output: f1
-+                                 Remote SQL: SELECT f1 FROM public.loct1
++                                 Output: foo_2.f1, foo_2.f2, foo_2.f3
++                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct1
 +(22 rows)
 #### 2442 rowmark,join,output,columns
 # explain (verbose, costs off)
@@ -3329,13 +3324,13 @@
                       ->  Append
                             ->  Seq Scan on public.foo foo_1
 -                                 Output: foo_1.ctid, foo_1.f1, foo_1.*, foo_1.tableoid
-+                                 Output: foo_1.f1
++                                 Output: foo_1.f1, foo_1.f2
                             ->  Foreign Scan on public.foo2 foo_2
 -                                 Output: foo_2.ctid, foo_2.f1, foo_2.*, foo_2.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
 -(23 rows)
-+                                 Output: f1
-+                                 Remote SQL: SELECT f1 FROM public.loct1
++                                 Output: foo_2.f1, foo_2.f2, foo_2.f3
++                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct1
 +(22 rows)
 #### 2452 rowmark,join,output,columns
 # explain (verbose, costs off)
@@ -3369,15 +3364,13 @@
                       ->  Append
                             ->  Foreign Scan on public.foo2 foo2_1
 -                                 Output: foo2_1.*, foo2_1.f1, foo2_1.tableoid
--                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct1
-+                                 Output: foo2_1.f1
-+                                 Remote SQL: SELECT f1 FROM public.loct1
++                                 Output: foo2_1.f1, foo2_1.f2, foo2_1.f3
+                                  Remote SQL: SELECT f1, f2, f3 FROM public.loct1
                             ->  Foreign Scan on public.foo2child foo2_2
 -                                 Output: foo2_2.*, foo2_2.f1, foo2_2.tableoid
--                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct4
++                                 Output: foo2_2.f1, foo2_2.f2, foo2_2.f3
+                                  Remote SQL: SELECT f1, f2, f3 FROM public.loct4
 -(24 rows)
-+                                 Output: foo2_2.f1
-+                                 Remote SQL: SELECT f1 FROM public.loct4
 +(23 rows)
 #### 2461 rowmark,join,output,columns
 # explain (verbose, costs off)
@@ -3412,20 +3405,20 @@
                             ->  Foreign Scan on public.foo2 foo2_1
 -                                 Output: foo2_1.*, foo2_1.f1, foo2_1.ctid, foo2_1.tableoid
 -                                 Remote SQL: SELECT f1, f2, f3, ctid FROM public.loct1
-+                                 Output: foo2_1.f1
-+                                 Remote SQL: SELECT f1 FROM public.loct1
++                                 Output: foo2_1.f1, foo2_1.f2, foo2_1.f3
++                                 Remote SQL: SELECT f1, f2, f3 FROM public.loct1
                             ->  Seq Scan on public.foo2child foo2_2
 -                                 Output: foo2_2.*, foo2_2.f1, foo2_2.ctid, foo2_2.tableoid
 -(23 rows)
-+                                 Output: foo2_2.f1
++                                 Output: foo2_2.f1, foo2_2.f2, foo2_2.f3
 +(22 rows)
 #### 2468 inherit,output
 # explain (verbose, costs off)
 # update bar set f2 = f2 + 100 where f1 in (select f1 from foo);
 -                                              QUERY PLAN                                               
 --------------------------------------------------------------------------------------------------------
-+                                      QUERY PLAN                                      
-+--------------------------------------------------------------------------------------
++                                          QUERY PLAN                                          
++----------------------------------------------------------------------------------------------
   Update on public.bar
     Update on public.bar bar_1
     Foreign Update on public.bar2 bar_2
@@ -3449,7 +3442,7 @@
 +                             Output: f1
 +                             Remote SQL: SELECT f1 FROM public.loct1
 +         ->  Hash Join
-+               Output: bar_2.f1, bar_2.f2, bar_2.f3, bar_2.ctid, f1
++               Output: bar_2.f1, bar_2.f2, bar_2.f3, bar_2.ctid, foo.f1, foo.f2, foo.tableoid
 +               Inner Unique: true
 +               Hash Cond: (bar_2.f1 = foo.f1)
                 ->  Foreign Scan on public.bar2 bar_2
@@ -3470,13 +3463,13 @@
 -(25 rows)
 +               ->  Hash
 +                     ->  HashAggregate
-+                           Output: f1
++                           Output: foo.f1, foo.f2, foo.tableoid
 +                           Group Key: foo.f1
 +                           ->  Append
 +                                 ->  Seq Scan on public.foo foo_1
-+                                       Output: foo_1.f1
++                                       Output: foo_1.f1, foo_1.f2
 +                                 ->  Foreign Scan on public.foo2 foo_2
-+                                       Output: f1
++                                       Output: foo_2.f1
 +                                       Remote SQL: SELECT f1 FROM public.loct1
 +(32 rows)
 #### 2475 inherit,output
@@ -3952,42 +3945,21 @@
  ) SERVER loopback
  OPTIONS (schema_name 'import_source', table_name 't5');
 -CONTEXT:  importing foreign table "t5"
-#### 3284 partitionwise
+#### 3284 equivalence
 # EXPLAIN (COSTS OFF)
 # SELECT t1.a,t2.b,t3.c FROM fprt1 t1 INNER JOIN fprt2 t2 ON (t1.a = t2.b) INNER JOIN fprt1 t3 ON (t2.b = t3.a) WHERE t1.a % 25 =0 ORDER BY 1,2,3;
--                                             QUERY PLAN                                              
-------------------------------------------------------------------------------------------------------
-- Sort
+                                              QUERY PLAN                                              
+ -----------------------------------------------------------------------------------------------------
+  Sort
 -   Sort Key: t1.a, t3.c
--   ->  Append
--         ->  Foreign Scan
--               Relations: ((ftprt1_p1 t1_1) INNER JOIN (ftprt2_p1 t2_1)) INNER JOIN (ftprt1_p1 t3_1)
--         ->  Foreign Scan
--               Relations: ((ftprt1_p2 t1_2) INNER JOIN (ftprt2_p2 t2_2)) INNER JOIN (ftprt1_p2 t3_2)
--(7 rows)
-+                          QUERY PLAN                          
-+--------------------------------------------------------------
-+ Incremental Sort
 +   Sort Key: t1.a, t2.b, t3.c
-+   Presorted Key: t1.a
-+   ->  Nested Loop
-+         Join Filter: (t1.a = t3.a)
-+         ->  Nested Loop
-+               Join Filter: (t1.a = t2.b)
-+               ->  Append
-+                     ->  Foreign Scan on ftprt1_p1 t1_1
-+                     ->  Sort
-+                           Sort Key: t1_2.a
-+                           ->  Foreign Scan on ftprt1_p2 t1_2
-+               ->  Materialize
-+                     ->  Append
-+                           ->  Foreign Scan on ftprt2_p1 t2_1
-+                           ->  Foreign Scan on ftprt2_p2 t2_2
-+         ->  Append
-+               ->  Foreign Scan on ftprt1_p1 t3_1
-+               ->  Foreign Scan on ftprt1_p2 t3_2
-+(19 rows)
-#### 3289 partitionwise,output
+    ->  Append
+          ->  Foreign Scan
+                Relations: ((ftprt1_p1 t1_1) INNER JOIN (ftprt2_p1 t2_1)) INNER JOIN (ftprt1_p1 t3_1)
+          ->  Foreign Scan
+                Relations: ((ftprt1_p2 t1_2) INNER JOIN (ftprt2_p2 t2_2)) INNER JOIN (ftprt1_p2 t3_2)
+ (7 rows)
+#### 3289 subquery,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # SELECT t1.a,t2.b,t2.c FROM fprt1 t1 LEFT JOIN (SELECT * FROM fprt2 WHERE a < 10) t2 ON (t1.a = t2.b and t1.b = t2.a) WHERE t1.a < 10 ORDER BY 1,2,3;
 -                                                                                                                     QUERY PLAN                                                                                                                     
@@ -4039,30 +4011,6 @@
                       ->  Foreign Scan on ftprt2_p1 t2_1
                       ->  Foreign Scan on ftprt2_p2 t2_2
  (11 rows)
-#### 3299 partitionwise
-# EXPLAIN (COSTS OFF)
-# SELECT t1.a,t1.b FROM fprt1 t1, LATERAL (SELECT t2.a, t2.b FROM fprt2 t2 WHERE t1.a = t2.b AND t1.b = t2.a) q WHERE t1.a%25 = 0 ORDER BY 1,2;
--                              QUERY PLAN                               
-------------------------------------------------------------------------
-- Sort
--   Sort Key: t1.a, t1.b
-+                    QUERY PLAN                    
-+--------------------------------------------------
-+ Nested Loop
-+   Join Filter: ((t1.a = t2.b) AND (t1.b = t2.a))
-    ->  Append
--         ->  Foreign Scan
--               Relations: (ftprt1_p1 t1_1) INNER JOIN (ftprt2_p1 t2_1)
--         ->  Foreign Scan
--               Relations: (ftprt1_p2 t1_2) INNER JOIN (ftprt2_p2 t2_2)
--(7 rows)
-+         ->  Foreign Scan on ftprt1_p1 t1_1
-+         ->  Foreign Scan on ftprt1_p2 t1_2
-+   ->  Materialize
-+         ->  Append
-+               ->  Foreign Scan on ftprt2_p1 t2_1
-+               ->  Foreign Scan on ftprt2_p2 t2_2
-+(9 rows)
 #### 3304 join
 # EXPLAIN (COSTS OFF)
 # SELECT t1.a, t1.phv, t2.b, t2.phv FROM (SELECT 't1_phv' phv, * FROM fprt1 WHERE a % 25 = 0) t1 FULL JOIN (SELECT 't2_phv' phv, * FROM fprt2 WHERE b % 25 = 0) t2 ON (t1.a = t2.b) ORDER BY t1.a, t2.b;
@@ -4089,7 +4037,7 @@
                       ->  Foreign Scan on ftprt2_p2 fprt2_2
 -(13 rows)
 +(11 rows)
-#### 3309 partitionwise
+#### 3309 sort,equivalence
 # EXPLAIN (COSTS OFF)
 # SELECT t1.a, t2.b FROM fprt1 t1 INNER JOIN fprt2 t2 ON (t1.a = t2.b) WHERE t1.a % 25 = 0 ORDER BY 1,2 FOR UPDATE OF t1;
 -                       QUERY PLAN                       
@@ -4289,100 +4237,68 @@
                 Filter: (async_pt_2.b === 505)
                 Remote SQL: SELECT a, b, c FROM public.base_tbl2
  (10 rows)
-#### 3980 partitionwise,output
+#### 3980 rtindex,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
--                                                                                           QUERY PLAN                                                                                            
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                             QUERY PLAN                                             
-+----------------------------------------------------------------------------------------------------
+                                                                                            QUERY PLAN                                                                                            
+ -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Insert on public.join_tbl
--   ->  Append
--         ->  Async Foreign Scan
--               Output: t1_1.a, t1_1.b, t1_1.c, t2_1.a, t2_1.b, t2_1.c
--               Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
+    ->  Append
+          ->  Async Foreign Scan
+                Output: t1_1.a, t1_1.b, t1_1.c, t2_1.a, t2_1.b, t2_1.c
+                Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
 -               Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
--         ->  Async Foreign Scan
--               Output: t1_2.a, t1_2.b, t1_2.c, t2_2.a, t2_2.b, t2_2.c
--               Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
++               Remote SQL: SELECT r1.a, r1.b, r1.c, r2.a, r2.b, r2.c FROM (public.base_tbl1 r1 INNER JOIN public.base_tbl1 r2 ON (((r1.a = r2.a)) AND ((r1.b = r2.b)) AND (((r1.b % 100) = 0))))
+          ->  Async Foreign Scan
+                Output: t1_2.a, t1_2.b, t1_2.c, t2_2.a, t2_2.b, t2_2.c
+                Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
 -               Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
--         ->  Hash Join
++               Remote SQL: SELECT r3.a, r3.b, r3.c, r4.a, r4.b, r4.c FROM (public.base_tbl2 r3 INNER JOIN public.base_tbl2 r4 ON (((r3.a = r4.a)) AND ((r3.b = r4.b)) AND (((r3.b % 100) = 0))))
+          ->  Hash Join
 -               Output: t1_3.a, t1_3.b, t1_3.c, t2_3.a, t2_3.b, t2_3.c
--               Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
-+   ->  Hash Join
-+         Output: t2.a, t2.b, t2.c, t2.tableoid, t1.a, t1.b, t1.c, t1.tableoid
-+         Hash Cond: ((t2.a = t1.a) AND (t2.b = t1.b))
-+         ->  Append
-+               ->  Async Foreign Scan on public.async_p1 t2_1
-+                     Output: t2_1.a, t2_1.b, t2_1.c
-+                     Remote SQL: SELECT a, b, c FROM public.base_tbl1
-+               ->  Async Foreign Scan on public.async_p2 t2_2
-+                     Output: t2_2.a, t2_2.b, t2_2.c
-+                     Remote SQL: SELECT a, b, c FROM public.base_tbl2
++               Output: t2_3.a, t2_3.b, t2_3.c, t1_3.a, t1_3.b, t1_3.c
+                Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
                 ->  Seq Scan on public.async_p3 t2_3
                       Output: t2_3.a, t2_3.b, t2_3.c
--               ->  Hash
+                ->  Hash
 -                     Output: t1_3.a, t1_3.b, t1_3.c
-+         ->  Hash
-+               ->  Append
-+                     ->  Async Foreign Scan on public.async_p1 t1_1
-+                           Output: t1_1.a, t1_1.b, t1_1.c
-+                           Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE (((b % 100) = 0))
-+                     ->  Async Foreign Scan on public.async_p2 t1_2
-+                           Output: t1_2.a, t1_2.b, t1_2.c
-+                           Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE (((b % 100) = 0))
                       ->  Seq Scan on public.async_p3 t1_3
                             Output: t1_3.a, t1_3.b, t1_3.c
                             Filter: ((t1_3.b % 100) = 0)
 -(20 rows)
-+(24 rows)
-#### 3987 partitionwise,output
++(19 rows)
+#### 3987 rtindex,output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # INSERT INTO join_tbl SELECT t1.a, t1.b, 'AAA' || t1.c, t2.a, t2.b, 'AAA' || t2.c FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
--                                                                                           QUERY PLAN                                                                                            
---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-+                                             QUERY PLAN                                             
-+----------------------------------------------------------------------------------------------------
+                                                                                            QUERY PLAN                                                                                            
+ -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
   Insert on public.join_tbl
--   ->  Append
--         ->  Async Foreign Scan
+    ->  Append
+          ->  Async Foreign Scan
 -               Output: t1_1.a, t1_1.b, ('AAA'::text || t1_1.c), t2_1.a, t2_1.b, ('AAA'::text || t2_1.c)
--               Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
++               Output: t1_1.a, t1_1.b, t1_1.c, t2_1.a, t2_1.b, t2_1.c
+                Relations: (public.async_p1 t1_1) INNER JOIN (public.async_p1 t2_1)
 -               Remote SQL: SELECT r5.a, r5.b, r5.c, r8.a, r8.b, r8.c FROM (public.base_tbl1 r5 INNER JOIN public.base_tbl1 r8 ON (((r5.a = r8.a)) AND ((r5.b = r8.b)) AND (((r5.b % 100) = 0))))
--         ->  Async Foreign Scan
++               Remote SQL: SELECT r1.a, r1.b, r1.c, r2.a, r2.b, r2.c FROM (public.base_tbl1 r1 INNER JOIN public.base_tbl1 r2 ON (((r1.a = r2.a)) AND ((r1.b = r2.b)) AND (((r1.b % 100) = 0))))
+          ->  Async Foreign Scan
 -               Output: t1_2.a, t1_2.b, ('AAA'::text || t1_2.c), t2_2.a, t2_2.b, ('AAA'::text || t2_2.c)
--               Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
++               Output: t1_2.a, t1_2.b, t1_2.c, t2_2.a, t2_2.b, t2_2.c
+                Relations: (public.async_p2 t1_2) INNER JOIN (public.async_p2 t2_2)
 -               Remote SQL: SELECT r6.a, r6.b, r6.c, r9.a, r9.b, r9.c FROM (public.base_tbl2 r6 INNER JOIN public.base_tbl2 r9 ON (((r6.a = r9.a)) AND ((r6.b = r9.b)) AND (((r6.b % 100) = 0))))
--         ->  Hash Join
++               Remote SQL: SELECT r3.a, r3.b, r3.c, r4.a, r4.b, r4.c FROM (public.base_tbl2 r3 INNER JOIN public.base_tbl2 r4 ON (((r3.a = r4.a)) AND ((r3.b = r4.b)) AND (((r3.b % 100) = 0))))
+          ->  Hash Join
 -               Output: t1_3.a, t1_3.b, ('AAA'::text || t1_3.c), t2_3.a, t2_3.b, ('AAA'::text || t2_3.c)
--               Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
-+   ->  Hash Join
-+         Output: t2.a, t2.b, t2.c, t2.tableoid, t1.a, t1.b, t1.c
-+         Hash Cond: ((t2.a = t1.a) AND (t2.b = t1.b))
-+         ->  Append
-+               ->  Async Foreign Scan on public.async_p1 t2_1
-+                     Output: t2_1.a, t2_1.b, t2_1.c
-+                     Remote SQL: SELECT a, b, c FROM public.base_tbl1
-+               ->  Async Foreign Scan on public.async_p2 t2_2
-+                     Output: t2_2.a, t2_2.b, t2_2.c
-+                     Remote SQL: SELECT a, b, c FROM public.base_tbl2
++               Output: t2_3.a, t2_3.b, t2_3.c, t1_3.a, t1_3.b, t1_3.c
+                Hash Cond: ((t2_3.a = t1_3.a) AND (t2_3.b = t1_3.b))
                 ->  Seq Scan on public.async_p3 t2_3
                       Output: t2_3.a, t2_3.b, t2_3.c
--               ->  Hash
+                ->  Hash
 -                     Output: t1_3.a, t1_3.b, t1_3.c
-+         ->  Hash
-+               ->  Append
-+                     ->  Async Foreign Scan on public.async_p1 t1_1
-+                           Output: t1_1.a, t1_1.b, t1_1.c
-+                           Remote SQL: SELECT a, b, c FROM public.base_tbl1 WHERE (((b % 100) = 0))
-+                     ->  Async Foreign Scan on public.async_p2 t1_2
-+                           Output: t1_2.a, t1_2.b, t1_2.c
-+                           Remote SQL: SELECT a, b, c FROM public.base_tbl2 WHERE (((b % 100) = 0))
                       ->  Seq Scan on public.async_p3 t1_3
                             Output: t1_3.a, t1_3.b, t1_3.c
                             Filter: ((t1_3.b % 100) = 0)
 -(20 rows)
-+(24 rows)
++(19 rows)
 #### 3999 output
 # EXPLAIN (VERBOSE, COSTS OFF)
 # INSERT INTO join_tbl SELECT * FROM async_p1 t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0;
@@ -4701,14 +4617,13 @@
 -                       Remote SQL: SELECT NULL FROM public.base_tbl
 -                 ->  Async Foreign Scan on public.foreign_tbl2 foreign_tbl_2
 -                       Remote SQL: SELECT NULL FROM public.base_tbl
+-(11 rows)
 +     ->  Append
 +           ->  Async Foreign Scan on public.foreign_tbl foreign_tbl_1
-+                 Output: foreign_tbl_1.b
-+                 Remote SQL: SELECT b FROM public.base_tbl
++                 Remote SQL: SELECT NULL FROM public.base_tbl
 +           ->  Async Foreign Scan on public.foreign_tbl2 foreign_tbl_2
-+                 Output: foreign_tbl_2.b
-+                 Remote SQL: SELECT b FROM public.base_tbl
- (11 rows)
++                 Remote SQL: SELECT NULL FROM public.base_tbl
++(9 rows)
 #### 4276 activity
 # SELECT count(*) FROM remote_application_name
 #   WHERE application_name =
