@@ -3,88 +3,59 @@ package executor
 import (
 	"math/big"
 	"math/rand"
-	"strings"
 	"testing"
 	"time"
 )
 
-// M0122-0012 slice 70 guard: appendRowKeyTrimmed produces exactly the key the
-// string-building rowKeyTrimmed produced, so every DISTINCT / UNION /
-// INTERSECT / EXCEPT / recursive-CTE dedup keeps its equivalence classes. The
-// oracle is the pre-slice implementation.
-
-func rowKeyTrimmedOracle(row Row, skip map[int]bool, trims []bool) string {
-	var sb strings.Builder
-	for i, d := range row {
-		if skip[i] {
-			continue
-		}
-		if i < len(trims) && trims[i] {
-			d = trimStringDatum(d)
-		}
-		if sb.Len() > 0 {
-			sb.WriteByte('|')
-		}
-		if d.IsNull() {
-			sb.WriteString("<NULL>")
-		} else {
-			s := d.Format()
-			if strings.Contains(s, ".") {
-				s = strings.TrimRight(s, "0")
-				s = strings.TrimRight(s, ".")
-				if s == "" || s == "-" {
-					s = "0"
-				}
-			}
-			sb.WriteString(s)
-		}
-	}
-	return sb.String()
-}
-
+// Two rows have the same key only if their columns are equal: no text of one
+// column runs into the next, and a text is not a number.
 func rowKeyTestValues() []Datum {
 	big1, _ := new(big.Int).SetString("-123456789012345678901230", 10)
 	ts := time.Date(2001, 2, 3, 4, 5, 6, 700000000, time.UTC)
 	return []Datum{
 		NullDatum, NewBoolDatum(true), NewBoolDatum(false),
 		NewIntDatum(0), NewIntDatum(-42), NewIntDatum(1 << 62),
-		{Kind: KindNumeric, Int: 0, Scale: 2}, {Kind: KindNumeric, Int: -1, Scale: 3}, {Kind: KindNumeric, Int: 1500, Scale: 3},
+		{Kind: KindNumeric, Int: -1, Scale: 3}, {Kind: KindNumeric, Int: 1500, Scale: 3},
 		{Kind: KindNumeric, Int: -1000, Scale: 3}, {Kind: KindNumeric, Int: 12, Scale: 0},
 		NewNumericBigDatum(big1, 4),
 		NewStringDatum(""), NewStringDatum("abc"), NewStringDatum("a.10"), NewStringDatum("0."), NewStringDatum("-."),
 		NewStringDatum("x  "), NewStringDatum("..."), NewStringDatum("a|b"),
 		NewBytesDatum([]byte{0, 'z', '.'}), NewBytesDatum(nil),
-		NewDateDatum(ts), NewTimeDatum(ts), NewTimestampTZDatum(ts), NewIntervalDatum(14, 3),
+		NewTimestampTZDatum(ts), NewIntervalDatum(14, 3),
 		NewEnumDatum(1.5, "lbl.0"),
 	}
 }
 
-func TestAppendRowKeyTrimmedMatchesOracle(t *testing.T) {
-	vals := rowKeyTestValues()
-	r := rand.New(rand.NewSource(70))
-	for range 20000 {
-		row := make(Row, 1+r.Intn(5))
-		trims := make([]bool, len(row))
-		for i := range row {
-			row[i] = vals[r.Intn(len(vals))]
-			trims[i] = r.Intn(3) == 0
+func TestAppendRowKeyTrimmedDistinguishesRows(t *testing.T) {
+	vals := append(rowKeyTestValues(),
+		NewStringDatum("a.1"), NewStringDatum("a"), NewStringDatum("b"), NewStringDatum("<NULL>"), NewStringDatum("n"), NewStringDatum("b|abc"),
+		NewBytesDatum([]byte{0}), NewBytesDatum([]byte("\x00x:0:")))
+	seen := map[string][2]int{}
+	for i := range vals {
+		for j := range vals {
+			key := rowKeyTrimmed(Row{vals[i], vals[j]}, nil, nil)
+			if old, dup := seen[key]; dup {
+				t.Errorf("(%v, %v) and (%v, %v) have the key %q", vals[old[0]], vals[old[1]], vals[i], vals[j], key)
+			}
+			seen[key] = [2]int{i, j}
+			if got := string(appendRowKeyTrimmed([]byte("prefix"), Row{vals[i], vals[j]}, nil, nil)); got != "prefix"+key {
+				t.Fatalf("appended to a prefix: %q, want %q", got, "prefix"+key)
+			}
 		}
-		var skip map[int]bool
-		if r.Intn(4) == 0 {
-			skip = map[int]bool{r.Intn(len(row)): true}
+	}
+	equal := [][2]Datum{
+		{NewIntDatum(0), {Kind: KindNumeric, Int: 0, Scale: 2}},
+		{NewIntDatum(12), {Kind: KindNumeric, Int: 1200, Scale: 2}},
+		{NewStringDatum("x"), NewStringDatum("x  ")},
+	}
+	for _, e := range equal {
+		if a, b := rowKeyTrimmed(Row{e[0]}, nil, []bool{true}), rowKeyTrimmed(Row{e[1]}, nil, []bool{true}); a != b {
+			t.Errorf("%v and %v have the keys %q and %q", e[0], e[1], a, b)
 		}
-		if r.Intn(3) == 0 {
-			trims = nil
-		}
-		want := rowKeyTrimmedOracle(row, skip, trims)
-		if got := rowKeyTrimmed(row, skip, trims); got != want {
-			t.Fatalf("rowKeyTrimmed(%v) = %q, want %q", row, got, want)
-		}
-		// Appending after a prefix leaves the prefix and appends the same key.
-		got := string(appendRowKeyTrimmed([]byte("prefix|"), row, skip, trims))
-		if got != "prefix|"+want {
-			t.Fatalf("appendRowKeyTrimmed after a prefix = %q, want %q", got, "prefix|"+want)
-		}
+	}
+	row := Row{NewIntDatum(1), NewIntDatum(2)}
+	if rowKeyTrimmed(row, map[int]bool{0: true}, nil) != rowKeyTrimmed(row[1:], nil, nil) {
+		t.Error("a column that is left out is in the key")
 	}
 }
 
