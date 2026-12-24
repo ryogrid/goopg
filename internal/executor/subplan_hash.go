@@ -76,9 +76,10 @@ func hashedSubPlanEnabled() bool { return !hashedSubPlanForceLinear.Load() }
 //   - hashFamBytes / hashFamBool / hashFamTime: exact-value kinds whose
 //     datumKey is injective (Time uses the carrier; compareEq uses
 //     Time.Equal — same instant relation).
+//   - hashFamInterval: datumKey is the value that interval_cmp compares.
 //
 // Everything else (enum-vs-string label coercion, int-vs-string
-// coercion, toast pointers, intervals, floats-in-string, arena kinds)
+// coercion, toast pointers, floats-in-string, arena kinds)
 // returns hashFamNone and takes the linear path, where compareEq's
 // coercion rules apply unchanged. A cross-family operand/value mix
 // (e.g. `5 IN ('5', ...)` — compareEq coerces, datumKey does not) is
@@ -92,6 +93,7 @@ const (
 	hashFamBytes
 	hashFamBool
 	hashFamTime
+	hashFamInterval
 )
 
 func subPlanHashFamilyOf(d Datum) subPlanHashFamily {
@@ -112,6 +114,8 @@ func subPlanHashFamilyOf(d Datum) subPlanHashFamily {
 		return hashFamBool
 	case KindTime:
 		return hashFamTime
+	case KindInterval:
+		return hashFamInterval
 	}
 	return hashFamNone
 }

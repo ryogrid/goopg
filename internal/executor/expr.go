@@ -11395,7 +11395,8 @@ func compareEq(a, b Datum) (Datum, error) {
 	// Delegating to compareDatum reuses exactly that promotion. As in
 	// the NUMERIC arm above, an incompatible pair is not-equal rather
 	// than an error, which is what IN-list semantics want.
-	if aIsString != bIsString {
+	// Two intervals or two byteas have no arm above.
+	if aIsString != bIsString || a.Kind == b.Kind {
 		cmp, err := compareDatum(a, b, 0)
 		if err != nil {
 			return NewBoolDatum(false), nil
@@ -17450,7 +17451,13 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			if e2 != nil {
 				return Datum{}, e2
 			}
-			if !a.IsNull() && !b.IsNull() && a.Format() == b.Format() {
+			l, r := comparisonOperandsAsBpchar(parser.OpEq, a, b, declaredBpcharTypmod(x.Args[0]), declaredBpcharTypmod(x.Args[1]),
+				isBareStringLit(x.Args[0]), isBareStringLit(x.Args[1]))
+			eq, err := evalBinary(parser.OpEq, l, r, x.Pos(), ctx)
+			if err != nil {
+				return Datum{}, err
+			}
+			if !eq.IsNull() && eq.BoolValue() {
 				return NullDatum, nil
 			}
 			return a, nil
@@ -19338,7 +19345,7 @@ func subqueryCacheKey(row Row) string {
 	for i, d := range row {
 		parts[i] = datumKey(d)
 	}
-	return strings.Join(parts, "|")
+	return strings.Join(parts, "\x00")
 }
 
 // nonCorrelatedCacheKey returns a constant cache key for a given

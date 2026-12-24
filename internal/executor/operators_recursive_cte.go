@@ -1,8 +1,6 @@
 package executor
 
 import (
-	"bytes"
-	"strconv"
 
 	"github.com/goopg/goopg/internal/optimizer"
 )
@@ -224,9 +222,6 @@ func (o *recursiveUnionOp) Next() (TupleSlot, error) {
 }
 
 // rowKey builds a string key for row deduplication. M0097-0006.
-// Numeric values are normalised by stripping trailing decimal zeros so that
-// KindNumeric "0.0" and KindInt "0" compare equal across cross-type UNIONs
-// (e.g. FLOAT8_TBL UNION INT4_TBL). M0097-0042.
 func rowKey(row Row) string {
 	return rowKeyExcluding(row, nil)
 }
@@ -251,14 +246,11 @@ func rowKeyTrimmed(row Row, skip map[int]bool, trims []bool) string {
 	return string(appendRowKeyTrimmed(nil, row, skip, trims))
 }
 
-// appendRowKeyTrimmed appends rowKeyTrimmed's key to buf: per kept column
-// its Format() text — trailing decimal zeros stripped when it holds a '.' —
-// or "<NULL>", '|'-separated. An int, string or byte column appends its text
-// directly, and an int64-lane numeric appends formatNumeric's text
-// (appendFormatNumeric) — exactly Format's result for those kinds — instead of building and
-// copying a string; every other kind appends Format(). A caller that reuses
-// buf and looks the key up as map[string(buf)] allocates only for a key it
-// keeps (M0122-0012 slice 70: TPC-DS Q75's UNION DISTINCT keyed ~485 K rows).
+// appendRowKeyTrimmed appends rowKeyTrimmed's key to buf: the datumKey of each kept
+// column, which is the same for an int and an equal numeric, with a zero byte
+// between them. No text has one, and the key of a bytea has its length. A caller
+// that reuses buf and looks the key up as map[string(buf)] allocates only for a key
+// it keeps (M0122-0012 slice 70: TPC-DS Q75's UNION DISTINCT keyed ~485 K rows).
 func appendRowKeyTrimmed(buf []byte, row Row, skip map[int]bool, trims []bool) []byte {
 	start := len(buf)
 	for i, d := range row {
@@ -269,46 +261,9 @@ func appendRowKeyTrimmed(buf []byte, row Row, skip map[int]bool, trims []bool) [
 			d = trimStringDatum(d)
 		}
 		if len(buf) > start {
-			buf = append(buf, '|')
+			buf = append(buf, 0)
 		}
-		if d.IsNull() {
-			buf = append(buf, "<NULL>"...)
-			continue
-		}
-		seg := len(buf)
-		switch d.Kind {
-		case KindInt:
-			buf = strconv.AppendInt(buf, d.Int, 10)
-		case KindString:
-			buf = append(buf, d.StringValue()...)
-		case KindBytes:
-			buf = append(buf, d.BytesValue()...)
-		case KindNumeric:
-			if isBigNumeric(d) {
-				buf = append(buf, formatNumericBig(d.NumericBigValue(), d.Scale)...)
-			} else {
-				buf = appendFormatNumeric(buf, d.Int, d.Scale)
-			}
-		default:
-			buf = append(buf, d.Format()...)
-		}
-		// Strip trailing zeros after the decimal point so that "0.0",
-		// "0.00", "0.000" and "0" all canonicalise to "0". This is
-		// necessary when the two sides of a UNION have different Go
-		// kinds (KindNumeric vs KindInt) for the same logical value.
-		if bytes.IndexByte(buf[seg:], '.') >= 0 {
-			end := len(buf)
-			for end > seg && buf[end-1] == '0' {
-				end--
-			}
-			for end > seg && buf[end-1] == '.' {
-				end--
-			}
-			buf = buf[:end]
-			if end == seg || (end == seg+1 && buf[seg] == '-') {
-				buf = append(buf[:seg], '0') // edge-case: "-0." → "-0" → "-" → "0"
-			}
-		}
+		buf = appendDatumKey(buf, d)
 	}
 	return buf
 }

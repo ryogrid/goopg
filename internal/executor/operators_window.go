@@ -1371,7 +1371,7 @@ func (o *windowOp) partitionKey(row Row) (string, error) {
 		}
 		parts = append(parts, datumKey(v))
 	}
-	return strings.Join(parts, "|"), nil
+	return strings.Join(parts, "\x00"), nil
 }
 
 func (o *windowOp) samePeer(prev, cur Row) (bool, error) {
