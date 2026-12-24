@@ -2913,7 +2913,7 @@ func evalTypedExpr(e parser.Expr, ctx *Context, cat catalog.Catalog) (Datum, cat
 	stmt := &parser.SelectStmt{
 		Targets: []parser.ResTarget{{Expr: e}},
 	}
-	plan, err := planLocked(ctx, func() (optimizer.Node, error) { return optimizer.Plan(stmt, cat) })
+	plan, err := planLocked(ctx, func() (optimizer.Node, error) { return optimizer.PlanWithSettings(stmt, cat, literalSettings(ctx)) })
 	if err != nil {
 		return Datum{}, typ, err
 	}

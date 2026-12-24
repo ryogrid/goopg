@@ -204,9 +204,24 @@ func planNested(ctx *Context, stmt parser.Stmt) (optimizer.Node, error) {
 	return planLocked(ctx, func() (optimizer.Node, error) { return planInStatement(ctx, stmt, ctxPlanCatalog(ctx)) })
 }
 
+// literalSettings are the default planner settings with those of the session by
+// which the planner reads date and time literals.
+func literalSettings(ctx *Context) optimizer.PlannerSettings {
+	ps := optimizer.DefaultPlannerSettings()
+	if ctx == nil || ctx.GetSetting == nil {
+		return ps
+	}
+	for name, to := range map[string]*string{"timezone": &ps.TimeZone, "datestyle": &ps.DateStyle, "timezone_abbreviations": &ps.TimezoneAbbreviations} {
+		if v, ok := ctx.GetSetting(name); ok && v != "" {
+			*to = v
+		}
+	}
+	return ps
+}
+
 // planInStatement plans a query of ctx's statement, with which it ends.
 func planInStatement(ctx *Context, stmt parser.Stmt, cat catalog.Catalog) (optimizer.Node, error) {
-	ps := optimizer.DefaultPlannerSettings().WithContext(ctx.Ctx)
+	ps := literalSettings(ctx).WithContext(ctx.Ctx)
 	// The other settings of the session do not get here yet.
 	if ctx.GetSetting != nil {
 		if v, ok := ctx.GetSetting("enable_partitionwise_join"); ok {
