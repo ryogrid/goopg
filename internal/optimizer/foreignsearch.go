@@ -722,6 +722,8 @@ func annotateForeignLeaves(from Node, s *parser.SelectStmt, ctx *resolveContext,
 			}
 			l.MarkCtid = l.tree == nil && l.copiesRow() && scope.memberOfLocal(l)
 			own = append(own, l)
+		} else if l.target {
+			own = append(own, l) // only its number is missing
 		}
 	}
 	ctx.foreignNeed = need
