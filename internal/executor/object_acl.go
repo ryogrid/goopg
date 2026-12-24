@@ -1,7 +1,6 @@
 package executor
 
 import (
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -336,16 +335,16 @@ func (o *ddlOp) aclTargets(im *catalog.InMemory, oc *parser.ObjectACLChange) ([]
 	}
 	if len(oc.Routines) > 0 {
 		for _, item := range oc.Routines {
-			r, err := o.aclRoutine(im, oc.ObjClass, item, dbOid)
+			f, err := o.lookupFuncWithArgs(oc.ObjClass, item.Name, item.Args, false)
 			if err != nil {
 				return nil, err
 			}
-			if r != nil {
-				out = append(out, aclRoutineTarget(r))
-			} else if t, ok, err := aclBuiltinTarget(item); err != nil {
-				return nil, err
-			} else if ok {
-				out = append(out, t)
+			// goopg keeps no ACL of an aggregate, nor of a built-in function
+			// that everybody may call.
+			if f.r != nil {
+				out = append(out, aclRoutineTarget(f.r))
+			} else if f.builtin() && catalog.BuiltinProcHasInitACL(f.oid) {
+				out = append(out, builtinACLTarget(f.oid))
 			}
 		}
 		return out, nil
@@ -472,25 +471,6 @@ func aclRoutineTarget(r *catalog.Routine) aclTarget {
 		name: r.Name, owner: r.OwnerOrDefault(), allowed: "X", worldPrivs: "X"}
 }
 
-// aclBuiltinTarget is a built-in function whose ACL goopg keeps.
-func aclBuiltinTarget(item parser.DropFunctionItem) (aclTarget, bool, error) {
-	argTypes := make([]catalog.Type, len(item.Args))
-	for i, a := range item.Args {
-		argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-	}
-	oid, ok, err := builtinFunctionOID(item.Name, argTypes, item.Args != nil, 0)
-	if err != nil {
-		return aclTarget{}, false, err
-	}
-	if !ok && slices.ContainsFunc(catalog.BuiltinProcOIDsByName(strings.ToLower(item.Name.Name)), catalog.BuiltinProcHasInitACL) {
-		return aclTarget{}, false, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s%s does not exist", item.Name.String(), routineArgListStr(argTypes))}
-	}
-	if !catalog.BuiltinProcHasInitACL(oid) {
-		return aclTarget{}, false, nil
-	}
-	return builtinACLTarget(oid), true, nil
-}
-
 func builtinACLTarget(oid uint32) aclTarget {
 	name, _ := catalog.RegprocName(oid)
 	return aclTarget{obj: ACLObject{Kind: ACLFunction, OID: oid},
@@ -522,53 +502,6 @@ func (o *ddlOp) aclTargetsInSchema(im *catalog.InMemory, class, schema string, d
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].obj.OID < out[j].obj.OID })
 	return out
-}
-
-// aclRoutine is LookupFuncWithArgs. It returns nil for a built-in function
-// (aclBuiltinTarget) and for an aggregate, whose ACL goopg does not keep.
-func (o *ddlOp) aclRoutine(im *catalog.InMemory, class string, item parser.DropFunctionItem, dbOid uint32) (*catalog.Routine, error) {
-	rs := routineRegistry(o.ctx)
-	noun := class
-	if class == "routine" {
-		noun = "function" // LookupFuncWithArgs' wording for a missing routine
-	}
-	argTypes := make([]catalog.Type, len(item.Args))
-	for i, a := range item.Args {
-		argTypes[i] = catalog.Type{Name: routineArgTypeName(a.Type)}
-	}
-	var r *catalog.Routine
-	var err error
-	if item.Args == nil {
-		r, err = rs.ResolveByName(item.Name, dbOid)
-	} else if r, err = rs.ResolveBySigWithArgModes(item.Name, argTypes, funcArgModes(item.Args), dbOid); err != nil && class != "function" {
-		// The SQL-standard form lists a procedure's OUT arguments without
-		// their mode.
-		if c := rs.LookupDropCandidates(item.Name, item.Args, dbOid); len(c) == 1 {
-			r, err = c[0], nil
-		}
-	}
-	sig := item.Name.String() + routineArgListStr(argTypes)
-	switch {
-	case errors.Is(err, catalog.ErrRoutineAmbiguous):
-		return nil, &ExecError{Code: "42725", Message: fmt.Sprintf("%s name \"%s\" is not unique", class, item.Name.String()),
-			Hint: fmt.Sprintf("Specify the argument list to select the %s unambiguously.", class)}
-	case err != nil || r == nil:
-		if item.Name.Schema == "" || item.Name.Schema == "pg_catalog" {
-			if len(catalog.BuiltinProcOIDsByName(item.Name.Name)) > 0 {
-				return nil, nil
-			}
-		}
-		if _, isAgg := im.LookupUserAggregateByName(catalog.AggregateLookupName(item.Name)); isAgg {
-			return nil, nil
-		}
-		if item.Args == nil {
-			return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("could not find a %s named \"%s\"", noun, item.Name.String())}
-		}
-		return nil, &ExecError{Code: "42883", Message: fmt.Sprintf("%s %s does not exist", noun, sig)}
-	case class == "function" && r.IsProcedure, class == "procedure" && !r.IsProcedure:
-		return nil, &ExecError{Code: "42809", Message: fmt.Sprintf("%s is not a %s", sig, class)}
-	}
-	return r, nil
 }
 
 // lockPgClassRowForACL is SearchSysCacheLocked1 on a relation's pg_class row:

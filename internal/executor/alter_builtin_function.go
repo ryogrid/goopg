@@ -18,66 +18,28 @@ import (
 // when the name is not a built-in function, so the caller reports 42883 as
 // before. 002_pg_dump runs `ALTER FUNCTION pg_stat_reset OWNER TO …`.
 // M0110-0001b.
-func (o *ddlOp) alterBuiltinFunctionOwner(s *parser.AlterFunctionStmt, argTypes []catalog.Type) (handled bool, err error) {
+func (o *ddlOp) alterBuiltinFunctionOwner(s *parser.AlterFunctionStmt, procOID uint32) error {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
-		return false, nil
-	}
-	procOID, found, err := builtinFunctionOID(s.Name, argTypes, s.Args != nil, s.Pos())
-	if err != nil || !found {
-		return err != nil, err
+		return &ExecError{Code: "0A000", Message: "ALTER FUNCTION OWNER TO requires InMemory catalog"}
 	}
 	// The current owner is initdb's bootstrap superuser (or a role an earlier
 	// OWNER TO chose); only a superuser may re-own a built-in here.
 	if !o.currentRoleIsSuperuser() {
-		return true, &ExecError{Code: "42501", Pos: s.Pos(),
+		return &ExecError{Code: "42501", Pos: s.Pos(),
 			Message: fmt.Sprintf("must be owner of function %s", s.Name.Name)}
 	}
 	ownerOID := o.currentDDLOwnerOID()
 	if !strings.EqualFold(s.NewOwner, "current_user") {
 		oid, found := im.RoleOID(s.NewOwner)
 		if !found {
-			return true, &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", s.NewOwner)}
+			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("role %q does not exist", s.NewOwner)}
 		}
 		ownerOID = oid
 	}
 	// The ACL is left alone: checks take the bootstrap superuser for the owner.
 	im.SetBuiltinProcOwner(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), procOID, ownerOID)
-	return true, nil
-}
-
-// builtinFunctionOID is LookupFuncWithArgs over pg_catalog.
-func builtinFunctionOID(fn parser.ObjectName, argTypes []catalog.Type, hasArgs bool, pos int) (uint32, bool, error) {
-	if fn.Schema != "" && fn.Schema != "pg_catalog" {
-		return 0, false, nil
-	}
-	name := strings.ToLower(fn.Name)
-	if !hasArgs {
-		oids := catalog.BuiltinProcOIDsByName(name)
-		switch len(oids) {
-		case 0:
-			return 0, false, nil
-		case 1:
-			return oids[0], true, nil
-		}
-		// LookupFuncName without an argument list (parse_func.c).
-		return 0, false, &ExecError{Code: "42725", Pos: pos,
-			Message: fmt.Sprintf("function name %q is not unique", fn.Name),
-			Hint:    "Specify the argument list to select the function unambiguously."}
-	}
-	want := make([]uint32, len(argTypes))
-	for i, t := range argTypes {
-		oid, ok := catalog.BuiltinTypnameOID(t.Name)
-		if !ok {
-			oid, ok = catalog.BuiltinTypeOIDByFormatName(t.Name)
-		}
-		if !ok {
-			return 0, false, nil
-		}
-		want[i] = oid
-	}
-	oid, ok := builtinProcByArgs(name, want)
-	return oid, ok, nil
+	return nil
 }
 
 // syncBuiltinProcACL writes a built-in function's ACL to its pg_proc row.

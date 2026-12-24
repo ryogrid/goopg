@@ -227,40 +227,11 @@ func (d *foreignDDL) parseFuncOptions(opts []parser.FDWFuncOption) (fdwFuncs, er
 	return f, nil
 }
 
-// lookupFuncName is LookupFuncName: the user function of that name and exactly
-// these argument types, in the first schema of the search path that has one.
-func lookupFuncName(ctx *Context, name parser.ObjectName, argTypes ...string) *catalog.Routine {
-	rs := routineRegistry(ctx)
-	if rs == nil {
-		return nil
-	}
-	schemas := []string{name.Schema}
-	if name.Schema == "" {
-		schemas = searchPathSchemas(ctx)
-	}
-	candidates := rs.LookupByName(name)
-	for _, schema := range schemas {
-		for _, r := range candidates {
-			in, _ := routineInputParams(r)
-			if r.Name == name.Name && r.Schema == schema && slices.EqualFunc(in, argTypes, func(t catalog.Type, want string) bool {
-				got := strings.ToLower(t.Name)
-				if t.IsArray && !strings.HasSuffix(got, "[]") {
-					got += "[]"
-				}
-				return got == want
-			}) {
-				return r
-			}
-		}
-	}
-	return nil
-}
-
 // lookupFDWHandler is lookup_fdw_handler_func.
 func lookupFDWHandler(ctx *Context, name parser.ObjectName) (uint32, error) {
-	r := lookupFuncName(ctx, name)
-	if r == nil {
-		return 0, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s() does not exist", name.String())}
+	r, err := functionNamed(ctx, name)
+	if err != nil {
+		return 0, err
 	}
 	if !strings.EqualFold(r.ReturnType.Name, "fdw_handler") {
 		return 0, &ExecError{Code: "42809", Message: fmt.Sprintf("function %s must return type fdw_handler", name.String())}
@@ -271,14 +242,11 @@ func lookupFDWHandler(ctx *Context, name parser.ObjectName) (uint32, error) {
 // lookupFDWValidator is lookup_fdw_validator_func. The return type is not
 // checked, since the value is ignored.
 func lookupFDWValidator(ctx *Context, name parser.ObjectName) (uint32, error) {
-	// pg_catalog comes first in the search path.
-	if oid, ok := builtinFDWValidatorOID(name); ok {
-		return oid, nil
+	r, err := functionNamed(ctx, name, "text[]", "oid")
+	if err != nil {
+		return 0, err
 	}
-	if r := lookupFuncName(ctx, name, "text[]", "oid"); r != nil {
-		return r.OID, nil
-	}
-	return 0, &ExecError{Code: "42883", Message: fmt.Sprintf("function %s(text[], oid) does not exist", name.String())}
+	return r.OID, nil
 }
 
 func (d *foreignDDL) createFdw(s *parser.CreateFdwStmt) error {

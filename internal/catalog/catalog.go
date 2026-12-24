@@ -15558,7 +15558,7 @@ func (c *InMemory) FindCollation(name, schema string, dbOid ...uint32) *UserColl
 	defer c.mu.RUnlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userCollations {
@@ -15574,7 +15574,7 @@ func (c *InMemory) DropCollation(name, schema string, dbOid ...uint32) bool {
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for i, uc := range c.userCollations {
@@ -15598,7 +15598,7 @@ func (c *InMemory) RenameCollation(name, schema, newName string, dbOid ...uint32
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	var target *UserCollation
@@ -15629,7 +15629,7 @@ func (c *InMemory) SetCollationOwner(name, schema string, ownerOID uint32, dbOid
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userCollations {
@@ -15651,7 +15651,7 @@ func (c *InMemory) SetCollationSchema(name, schema, newSchema string, dbOid ...u
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	newNsOID := c.schemaOIDInLocked(newSchema, dbOid)
@@ -15796,7 +15796,7 @@ func (c *InMemory) FindConversion(name, schema string, dbOid ...uint32) *UserCon
 	defer c.mu.RUnlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userConversions {
@@ -15812,7 +15812,7 @@ func (c *InMemory) DropConversion(name, schema string, dbOid ...uint32) bool {
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for i, uc := range c.userConversions {
@@ -15883,7 +15883,7 @@ func (c *InMemory) RenameConversion(name, schema, newName string, dbOid ...uint3
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	var target *UserConversion
@@ -15916,7 +15916,7 @@ func (c *InMemory) SetConversionOwner(name, schema string, ownerOID uint32, dbOi
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userConversions {
@@ -15939,7 +15939,7 @@ func (c *InMemory) SetConversionSchema(name, schema, newSchema string, dbOid ...
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	newNsOID := c.schemaOIDInLocked(newSchema, dbOid)
@@ -16132,7 +16132,7 @@ func (c *InMemory) FindTSDict(name, schema string, dbOid ...uint32) *UserTSDict 
 	defer c.mu.RUnlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, ud := range c.userTSDicts {
@@ -16148,7 +16148,7 @@ func (c *InMemory) DropTSDict(name, schema string, dbOid ...uint32) bool {
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for i, ud := range c.userTSDicts {
@@ -16459,7 +16459,7 @@ func (c *InMemory) AlterTSDictOptions(name, schema string, directives []parser.T
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	var target *UserTSDict
@@ -16523,7 +16523,7 @@ func (c *InMemory) RenameTSDict(name, schema, newName string, dbOid ...uint32) e
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	var target *UserTSDict
@@ -16555,7 +16555,7 @@ func (c *InMemory) SetTSDictSchema(name, schema, newSchema string, dbOid ...uint
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	newNsOID := c.schemaOIDInLocked(newSchema, dbOid)
@@ -16624,7 +16624,7 @@ func (c *InMemory) FindTSConfig(name, schema string, dbOid ...uint32) *UserTSCon
 	defer c.mu.RUnlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
@@ -16640,7 +16640,7 @@ func (c *InMemory) DropTSConfig(name, schema string, dbOid ...uint32) bool {
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for i, uc := range c.userTSConfigs {
@@ -16689,7 +16689,7 @@ func (c *InMemory) AddTSConfigMapping(name, schema, tokenType string, dictOIDs [
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
@@ -16726,7 +16726,7 @@ func (c *InMemory) DropTSConfigMapping(name, schema, tokenType string, dbOid ...
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
@@ -16750,7 +16750,7 @@ func (c *InMemory) RenameTSConfig(name, schema, newName string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	nsOID := c.schemaOIDAnyLocked(schema)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	var target *UserTSConfig
@@ -16777,7 +16777,7 @@ func (c *InMemory) SetTSConfigSchema(name, schema, newSchema string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	nsOID := c.schemaOIDAnyLocked(schema)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	newNsOID := c.schemaOIDAnyLocked(newSchema)
@@ -16808,7 +16808,7 @@ func (c *InMemory) AlterTSConfigMapping(name, schema, tokenType string, dictOIDs
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	nsOID := c.schemaOIDAnyLocked(schema)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
@@ -16851,7 +16851,7 @@ func (c *InMemory) ReplaceTSConfigMappingDict(name, schema string, tokenTypes []
 	defer c.mu.Unlock()
 	oid := resolveDBOid(dbOid)
 	nsOID := c.schemaOIDInLocked(schema, dbOid)
-	if nsOID == 0 {
+	if nsOID == 0 && schema == "" {
 		nsOID = c.schemas["public"]
 	}
 	for _, uc := range c.userTSConfigs {
@@ -25516,6 +25516,7 @@ type SearchPathCatalog struct {
 	// ColumnParams is an analyzer.ColumnParams for a statement that can name its
 	// parameters, else nil.
 	ColumnParams any
+	storedText   bool // see IgnoreUsage
 }
 
 // ColumnParameters returns ColumnParams; the analyzer finds it by walking the
@@ -25581,12 +25582,16 @@ func (c *SearchPathCatalog) SchemaUsage() func(string) bool { return c.Usage }
 // IgnoreUsage lets lookups through c find everything until the returned
 // function is called.
 func (c *SearchPathCatalog) IgnoreUsage() func() {
-	was := c.Usage
-	if was == nil {
-		return func() {}
-	}
-	c.Usage = nil
-	return func() { c.Usage = was }
+	usage, stored := c.Usage, c.storedText
+	c.Usage, c.storedText = nil, true
+	return func() { c.Usage, c.storedText = usage, stored }
+}
+
+// FindsAnywhere reports whether a function that is not on the search path can be
+// meant by its name alone: in a text that an older version stored, which does
+// not say where its names were found, and without a search path.
+func (c *SearchPathCatalog) FindsAnywhere() bool {
+	return c.storedText || c.Resolved || c.GetSchemas == nil && c.OperatorSchemas == nil
 }
 
 // LookupUserAggregateByName hides the aggregates of schemas that the user may

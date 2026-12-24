@@ -21530,14 +21530,14 @@ yydefault:
 			it := yyDollar[4].node.(*DropFunctionItem)
 			/* ObjKind is set for ROUTINE only; DROP PROCEDURE leaves it empty
 			   (ddl.go:5948 is the sole writer). */
-			yyVAL.stmt = NewDropProcedureStmt(yyDollar[1].p, yyDollar[3].b, it.Name, dropProcNames(yyDollar[5].fitems), it.Args, fnDropBehavior(yyDollar[6].str), "")
+			yyVAL.stmt = NewDropProcedureStmt(yyDollar[1].p, yyDollar[3].b, it.Name, yyDollar[5].fitems, it.Args, fnDropBehavior(yyDollar[6].str), "")
 		}
 	case 2370:
 		yyDollar = yyS[yypt-6 : yypt+1]
 //line ../../tmp/goopg_grammar.y:7739
 		{
 			it := yyDollar[4].node.(*DropFunctionItem)
-			yyVAL.stmt = NewDropProcedureStmt(yyDollar[1].p, yyDollar[3].b, it.Name, dropProcNames(yyDollar[5].fitems), it.Args, fnDropBehavior(yyDollar[6].str), "routine")
+			yyVAL.stmt = NewDropProcedureStmt(yyDollar[1].p, yyDollar[3].b, it.Name, yyDollar[5].fitems, it.Args, fnDropBehavior(yyDollar[6].str), "routine")
 		}
 	case 2371:
 		yyDollar = yyS[yypt-1 : yypt+1]
