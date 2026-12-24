@@ -161,7 +161,7 @@ func TestRegistryNamesArePGOrGoopgNamespaced(t *testing.T) {
 // TestGUCDefaultsAndRangesFollowPG pins slice 6: boot values and ranges taken
 // from guc_tables.c where goopg's registry differed. None of these shapes a
 // plan; the plan-shaping differences (work_mem, max_parallel_workers_per_gather,
-// enable_partitionwise_*, jit) are an owner decision and stay out.
+// jit) are an owner decision and stay out.
 func TestGUCDefaultsAndRangesFollowPG(t *testing.T) {
 	r := BuildDefaultRegistry()
 	for _, tc := range []struct {

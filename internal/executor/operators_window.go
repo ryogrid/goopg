@@ -897,6 +897,9 @@ func windowFuncToAggregateCall(fn optimizer.WindowFunc) optimizer.AggregateCall 
 	if !fn.Star && len(fn.Args) > 0 {
 		call.Arg = fn.Args[0]
 	}
+	if !fn.Star && len(fn.Args) > 1 {
+		call.Arg2 = fn.Args[1]
+	}
 	return call
 }
 

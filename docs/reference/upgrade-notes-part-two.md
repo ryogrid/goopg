@@ -984,3 +984,59 @@ Repair them with `ALTER ... OWNER TO`, and create a function again whose body yo
 `ALTER FUNCTION f ...` without an argument list changed all functions of the name; it is now an
 error if there are several. A call without a schema still finds a function that is not in
 `search_path`.
+
+## Large values that were mixed up
+
+Values of more than about 2000 bytes are stored outside of the row, under a number. After a
+restart, older versions gave these numbers again in every database other than `postgres`, and after
+the promotion of a running standby in all databases. A new large value then got the number of an
+old one of the same table. A query returns the old value for the new row, mostly without an error;
+sometimes it fails with `pglz: ...` or `missing chunk number`. The old row reads right. If the
+database `postgres` had more large values than the others, nothing happened.
+
+This version does not give a number twice, but it cannot know which rows are damaged. No SQL query
+finds them. Both values are still on disk, and a script gets them back:
+
+1. Do not write to the tables before this is done, and run no `VACUUM`, `VACUUM FULL`, `CLUSTER`
+   or `ALTER TABLE` on them. goopg does not remove old large values so far. A version that does can
+   remove what the script needs, so run it before such an upgrade.
+2. Stop the server and copy the data directory.
+3. Run `scripts/toast-mixed-values.py COPY --out VALUES`. It needs Python 3 and only reads the
+   copy. For each damaged value it prints the database, the file number and the ctid of the row, and
+   writes the right value to a file in `VALUES`. "one of 2 values" means that it cannot tell which
+   one belongs to the row; there is a file for each. "deleted or updated" is an old version of a
+   row, and needs nothing.
+
+In the database with that OID, find the table and the keys of the rows. The ctid is right as long
+as nobody has written to the table:
+
+```sql
+SELECT oid, datname FROM pg_database;
+SELECT oid::regclass FROM pg_class WHERE relfilenode = 16386;
+SELECT ctid, id FROM t WHERE ctid IN ('(0,4)', '(0,5)');
+```
+
+If the rows can be read, store the values again, here in psql for a column `v` of type `text`. For
+`bytea`, leave out `convert_from`:
+
+```
+\set v `base64 -w0 VALUES/16385.16386.0.4.1`
+UPDATE t SET v = convert_from(decode(:'v', 'base64'), 'UTF8') WHERE id = 4;
+```
+
+A row whose value gives an error can be neither updated nor deleted. Copy the table without that
+value, and use the keys in the conditions, not the ctid:
+
+```
+CREATE TABLE t_new (LIKE t INCLUDING ALL);
+INSERT INTO t_new SELECT * FROM t WHERE id NOT IN (4, 5);
+\copy (SELECT id, other FROM t WHERE id IN (4, 5)) TO 'rest'
+\copy t_new (id, other) FROM 'rest'
+```
+
+Then store the values in `t_new` as above, drop `t` and rename `t_new`. Foreign keys, triggers,
+privileges and views have to be made again. The script reports the rows of the first way again as
+"deleted or updated".
+
+A standby or a backup with `pg_basebackup` has the same damage as its primary. A dump with
+`pg_dump` contains the wrong values and nothing to repair them with.

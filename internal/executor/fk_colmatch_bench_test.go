@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/goopg/goopg/internal/catalog"
+	"github.com/goopg/goopg/internal/storage"
 )
 
 // fkRowMatchesByName is the pre-EO1-11 implementation, kept here so the
@@ -69,7 +70,7 @@ func BenchmarkFKRowMatch(b *testing.B) {
 		idx := fkColumnIndexes(cols, fkCols)
 		b.ReportAllocs()
 		for b.Loop() {
-			if !fkRowMatchesAt(idx, row, vals) {
+			if ok, err := fkRowMatchesAt(nil, storage.RelFileNode{}, cols, idx, row, vals); err != nil || !ok {
 				b.Fatal("expected a match")
 			}
 		}
@@ -94,7 +95,10 @@ func TestFKRowMatchAtMatchesByName(t *testing.T) {
 	}
 	for _, c := range cases {
 		want := fkRowMatchesByName(cols, c.fkCols, row, c.vals)
-		got := fkRowMatchesAt(fkColumnIndexes(cols, c.fkCols), row, c.vals)
+		got, err := fkRowMatchesAt(nil, storage.RelFileNode{}, cols, fkColumnIndexes(cols, c.fkCols), row, c.vals)
+		if err != nil {
+			t.Error(err)
+		}
 		if want != c.wantHit {
 			t.Fatalf("%s: the reference implementation says %v, the case expects %v", c.name, want, c.wantHit)
 		}

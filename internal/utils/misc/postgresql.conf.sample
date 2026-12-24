@@ -305,8 +305,8 @@
 #enable_hashagg = on
 #enable_material = on
 #enable_partition_pruning = on
-#enable_partitionwise_join = on
-#enable_partitionwise_aggregate = on
+#enable_partitionwise_join = off
+#enable_partitionwise_aggregate = off
 #enable_parallel_hash = on
 #enable_parallel_append = on
 #enable_gathermerge = on
