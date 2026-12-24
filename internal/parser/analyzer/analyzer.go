@@ -4322,7 +4322,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	name := func(e parser.Expr, t catalog.Type) string {
 		if c, ok := e.(*parser.CastExpr); ok {
 			// analyzeExpr types most casts as unknown; the target is known.
-			switch n := strings.ToLower(c.Type.Name); n {
+			switch n := numberTypeName(strings.ToLower(c.Type.Name)); n {
 			case "timestamp", "timestamptz", "interval", "date",
 				"int2", "int4", "int8", "numeric", "float4", "float8":
 				return n
@@ -4342,7 +4342,7 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 			}
 			return ""
 		}
-		return strings.ToLower(t.Name)
+		return numberTypeName(strings.ToLower(t.Name))
 	}
 	kind := func(n string) string {
 		switch n {
@@ -4352,6 +4352,12 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 		return n
 	}
 	ln, rn := name(x.Left, l), name(x.Right, r)
+	if x.Op == parser.OpMul && (ln == "" && rn == "interval" || ln == "interval" && rn == "") || x.Op == parser.OpDiv && ln == "interval" && rn == "" {
+		if isUnknownType(l) && !l.IsArray || isUnknownType(r) && !r.IsArray {
+			// The planner knows the type of the operand and looks for the operator.
+			return catalog.Type{Name: "interval"}, true, nil
+		}
+	}
 	result, _, status := parser.ResolveDateTimeLiteralOperator(x.Op, kind(ln), kind(rn))
 	switch status {
 	case parser.TimeOperatorNone:
@@ -4384,6 +4390,26 @@ func castFamily(name string) string {
 		return "string"
 	}
 	return ""
+}
+
+// numberTypeName is the name in pg_type of a number type, which a column can have as
+// it was written.
+func numberTypeName(name string) string {
+	switch name {
+	case "smallint", "smallserial", "serial2":
+		return "int2"
+	case "int", "integer", "serial", "serial4":
+		return "int4"
+	case "bigint", "bigserial", "serial8":
+		return "int8"
+	case "decimal":
+		return "numeric"
+	case "real":
+		return "float4"
+	case "double precision", "float":
+		return "float8"
+	}
+	return name
 }
 
 // pgTypeDisplayName is format_type's spelling for the modelled types.

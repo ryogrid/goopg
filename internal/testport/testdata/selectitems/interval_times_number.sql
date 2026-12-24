@@ -1,0 +1,16 @@
+create table im(a int, b bigint, t interval, s smallint, r real, d double precision, n decimal(5,2), c text); insert into im values (2,3,'1 day',4,1.5,2.5,1.25,'x');
+select a*t, t*a, b*t, t*b, s*t, t/s, r*t, t/r, d*t, t*d, n*t, t/n, t/a from im;
+select a/t from im;
+select c*t from im;
+select t*c from im;
+select a+t from im;
+select a * interval '1 day' from (values (1)) v(a);
+select a * interval '1 day' from (values (1),(2)) v(a);
+select x * interval '1 day' from generate_series(1,2) x;
+select x * interval '1 day' from (select count(*) as x from pg_am) s;
+select count(*) * interval '1 day' from pg_am;
+select interval '1 day' * a from (values (1)) v(a);
+select a + date '2020-01-01' from (values (1)) v(a);
+select (a+1) * interval '1 day' from (values (1)) v(a);
+select a::int * interval '1 day', a::int8 * interval '1 day' from (values (1)) v(a);
+drop table if exists im; create table im(a int, b bigint, t interval, s smallint, r real, d double precision, n decimal(5,2), c text); insert into im values (2,3,'1 day',4,1.5,2.5,1.25,'x');

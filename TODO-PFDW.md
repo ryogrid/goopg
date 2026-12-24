@@ -471,6 +471,8 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P15-14 Text search stage A: catalog, regconfig, default configuration
 - [ ] P15-15 Stage B: types, parser, simple dictionary, functions, `@@`
 - [ ] P15-16 Stage C: generated stemmers, stop words
+- [x] P15-60 (done) An integer, smallint or decimal column times an interval was refused; IN lists of all types print as one array constant
+- [ ] P15-61 `t IN (constants, expression)` prints as one list; PostgreSQL makes an array of the constants and ORs of the rest. The number of `number * interval` lacks its cast `::double precision`. The error of `text * interval` over a VALUES list has another text
 - [ ] G-W5 Gate of the wave: full gates, instruction counts of TPC-DS and pgbench against the state before, difference lists
 
 ## Open differences
