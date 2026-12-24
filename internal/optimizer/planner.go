@@ -15648,6 +15648,9 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 				r, copied = slices.Clone(r), true
 				s.Rows[ri] = r
 			}
+			if p := pathAt(s.ColumnPaths, i); p != nil {
+				return defaultInPart(p, posOf(s.ColumnPos, i, s.Pos()))
+			}
 			r[i] = defaultMarkerReplacement(cat, tbl, tgt)
 		}
 	}
@@ -15673,7 +15676,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 	// INSERT into a view changes the table below it, or fires its INSTEAD OF
 	// triggers. From here on tbl is what is changed.
 	view := tbl
-	assigned := s.Columns
+	assigned := insertedColumns(s.Columns, s.ColumnPaths)
 	if len(assigned) == 0 && len(s.Rows) > 0 {
 		assigned = firstColumns(view, len(s.Rows[0]))
 	}
@@ -15681,7 +15684,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		if _, ok := cat.LookupColumn(view, name); !ok {
 			break // reported below
 		}
-		if err := checkInsertColumns(s.Columns[:i+1], s.ColumnPos); err != nil {
+		if err := checkInsertColumns(s.Columns[:i+1], s.ColumnPos, s.ColumnPaths); err != nil {
 			return nil, err
 		}
 	}
@@ -15742,6 +15745,13 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		assignTbl = resolveTbl
 	}
 	values := newAssigner(cat, assignTbl)
+	hidden := d.binding()
+	hidden.qualifiedOnly, hidden.notReferenceable = true, true
+	rowCtx := &resolveContext{cat: cat, settings: ps, rtScope: scope, bindings: []rangeBinding{hidden}}
+	parts, err := values.insertTargets(colIndex, s.ColumnPos, s.ColumnPaths, rowCtx)
+	if err != nil {
+		return nil, err
+	}
 	// INSERT … SELECT: plan the SELECT and use it as the source.
 	// EX3-03 cut 1: under the statement's settings — this is a join search.
 	var source Node
@@ -15805,7 +15815,10 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		}
 		// transformInsertRow coerces all columns; what OVERRIDING drops is dropped by
 		// the rewriter.
-		if sel, err = values.assignSource(sel, mapped, s.Select); err != nil {
+		if sel, err = values.assignSource(sel, mapped, parts, s.Select); err != nil {
+			return nil, err
+		}
+		if sel, mapped, err = values.joinSourceParts(sel, mapped, parts, s.Pos()); err != nil {
 			return nil, err
 		}
 		present := make(map[int]bool, len(mapped))
@@ -15874,29 +15887,29 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "INSERT requires at least one row"}
 		}
 		rows := make([][]Expr, 0, len(s.Rows))
+		joined := colIndex
 		for _, r := range s.Rows {
 			// Short rows padded with DefaultMarker in rewriteInsertDefaultMarkers.
 			if len(r) != len(colIndex) {
 				return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "VALUES lists must all be the same length"}
 			}
 			row := make([]Expr, 0, len(r))
-			// EX3-03 cut 1: VALUES rows have no input columns but may
-			// contain scalar subqueries — those price under ps.
-			ctx := &resolveContext{cat: cat, settings: ps}
-			// A-01(ii) cut 2: those subqueries allocate from the statement scope.
-			ctx.rtScope = scope
 			for i, e := range r {
-				pe, err := resolveExpr(e, ctx)
+				pe, err := resolveExpr(e, rowCtx)
 				if err != nil {
 					return nil, err
 				}
-				if pe, err = values.assign(colIndex[i], pe); err != nil {
+				if pe, err = values.assignInsert(colIndex, parts, i, pe, 0, true); err != nil {
 					return nil, err
 				}
 				row = append(row, pe)
 			}
+			if joined, row, err = values.joinParts(colIndex, parts, row); err != nil {
+				return nil, err
+			}
 			rows = append(rows, row)
 		}
+		colIndex = joined
 		for ord := range tbl.Columns {
 			if slices.Contains(colIndex, ord) {
 				continue
@@ -16485,22 +16498,19 @@ func insertValuesSchema(tbl *catalog.Table, colIndex []int) Schema {
 
 // applyUpdateAssign resolves one SET assignment (single- or multi-column form)
 // and stores the resulting expression(s) into the set slice indexed by column ordinal.
-// applyUpdateAssign resolves one SET assignment (single- or multi-column form)
-// and stores the resulting expression(s) into the set slice indexed by column ordinal.
 //
 // scope is the statement's rtableScope (A-01(ii) cut 2): the multi-assign
 // subquery form plans its inner SELECT from the same scope (F4).
 func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx *resolveContext, cat catalog.Catalog, scope *rtableScope) (err error) {
 	tbl := values.tbl
-	// Reject qualified SET target (e.g. "SET t.col = val").
-	// PG produces "column 'T' of relation 'T' does not exist" + hint.
-	if a.TableQualifier != "" {
-		return &PlanError{
-			Pos:     a.Pos(),
-			Code:    "42703",
-			Message: fmt.Sprintf("column %q of relation %q does not exist", a.TableQualifier, tbl.Name),
-			Hint:    "SET target columns cannot be qualified with the relation name.",
+	// assign stores e as the value of the i-th column.
+	assign := func(i int, e Expr) error {
+		t := a.Targets()[i]
+		col, ok := cat.LookupColumn(tbl, t.Column)
+		if !ok {
+			return &PlanError{Pos: t.Pos, Code: "42703", Message: fmt.Sprintf("column %q of relation %q does not exist", t.Column, tbl.Name)}
 		}
+		return values.assignTarget(set, col.Ordinal, t.Pos, t.Path, e, ctx)
 	}
 	if len(a.Columns) > 0 {
 		// Multi-column tuple form: (c1, c2, ...) = (e1, e2, ...) or subquery.
@@ -16511,16 +16521,12 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 			if len(rhs.Elems) != len(a.Columns) {
 				return &PlanError{Pos: a.Pos(), Code: "42601", Message: "number of columns does not match number of values"}
 			}
-			for i, colName := range a.Columns {
-				col, ok := cat.LookupColumn(tbl, colName)
-				if !ok {
-					return &PlanError{Pos: a.Pos(), Code: "42703", Message: fmt.Sprintf("column %q of relation %q does not exist", colName, tbl.Name)}
-				}
-				expr, err := resolveExpr(rhs.Elems[i], ctx)
+			for i, elem := range rhs.Elems {
+				expr, err := resolveExpr(elem, ctx)
 				if err != nil {
 					return err
 				}
-				if set[col.Ordinal], err = values.assign(col.Ordinal, expr); err != nil {
+				if err := assign(i, expr); err != nil {
 					return err
 				}
 			}
@@ -16550,11 +16556,7 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 				NCols:           len(a.Columns),
 				IsNonCorrelated: !planHasOuterRef(innerPlan),
 			}
-			for i, colName := range a.Columns {
-				col, ok := cat.LookupColumn(tbl, colName)
-				if !ok {
-					return &PlanError{Pos: a.Pos(), Code: "42703", Message: fmt.Sprintf("column %q of relation %q does not exist", colName, tbl.Name)}
-				}
+			for i := range a.Columns {
 				pos := a.Pos()
 				if t := rhs.Inner.Targets; i < len(t) && len(t) == len(a.Columns) {
 					pos = t[i].Expr.Pos()
@@ -16564,7 +16566,7 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 					Row:    sharedRow,
 					ColIdx: i,
 				}
-				if set[col.Ordinal], err = values.assign(col.Ordinal, elem); err != nil {
+				if err := assign(i, elem); err != nil {
 					return err
 				}
 			}
@@ -16573,48 +16575,11 @@ func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx 
 			return &PlanError{Pos: a.Pos(), Code: "0A000", Message: "unsupported RHS for multi-column SET assignment"}
 		}
 	}
-	// Single-column form.
-	col, ok := cat.LookupColumn(tbl, a.Column)
-	if !ok {
-		return &PlanError{Pos: a.Pos(), Code: "42703", Message: fmt.Sprintf("column %q of relation %q does not exist", a.Column, tbl.Name)}
-	}
 	expr, err := resolveExpr(a.Expr, ctx)
 	if err != nil {
 		return err
 	}
-	if a.Subscript != nil {
-		// `col[i] = expr` (transformAssignmentIndirection →
-		// array_set_element): the new column value is the old array with
-		// element i replaced, extended with NULLs when i is past the end.
-		// The executor's array_assign_subscript evaluates it per row.
-		// M0149-0046i.
-		if !col.Type.IsArray {
-			return &PlanError{Pos: a.Pos(), Code: "42804",
-				Message: fmt.Sprintf("cannot subscript type %s because it does not support subscripting", col.Type.Name)}
-		}
-		cur := set[col.Ordinal] // of `SET a[1] = x, a[2] = y`
-		if cur == nil {
-			var cerr error
-			if cur, cerr = resolveExpr(parser.NewColumnRef(a.Pos(), []string{a.Column}), ctx); cerr != nil {
-				return cerr
-			}
-		}
-		sub, serr := resolveExpr(a.Subscript, ctx)
-		if serr != nil {
-			return serr
-		}
-		if expr, err = values.assignElement(col.Ordinal, a.Pos(), expr); err != nil {
-			return err
-		}
-		expr = &FuncCall{pos: a.Pos(), Name: "array_assign_subscript", Args: []Expr{cur, sub, expr},
-			ReturnType: col.Type.Name + "[]"}
-		if t := values.columnType(col.Ordinal); values.c.IsArray(t) {
-			set[col.Ordinal], err = values.assignFrom(col.Ordinal, expr, t, true)
-			return err
-		}
-	}
-	set[col.Ordinal], err = values.assign(col.Ordinal, expr)
-	return err
+	return assign(0, expr)
 }
 
 func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
@@ -17025,7 +16990,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 		case parser.MergeActionInsert:
 			cmds |= viewCmdInsert
 			if len(wc.InsertColumns) > 0 {
-				lists = append(lists, wc.InsertColumns)
+				lists = append(lists, insertedColumns(wc.InsertColumns, wc.InsertColumnPaths))
 			} else {
 				lists = append(lists, firstColumns(view, len(wc.InsertValues)))
 			}
@@ -17128,10 +17093,14 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 				return nil, err
 			}
 			for _, a := range assigns {
-				for _, name := range assignedColumns([]parser.UpdateAssign{a}) {
-					if _, ok := cat.LookupColumn(scopeTbl, name); !ok {
-						return nil, &PlanError{Pos: a.Pos(), Code: "42703",
-							Message: fmt.Sprintf("column %q of relation %q does not exist", name, view.Name)}
+				for _, t := range a.Targets() {
+					if _, ok := cat.LookupColumn(scopeTbl, t.Column); !ok {
+						e := &PlanError{Pos: t.Pos, Code: "42703",
+							Message: fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", t.Column, view.Name)}
+						if t.Path != nil && t.Column == targetAlias {
+							e.Hint = "SET target columns cannot be qualified with the relation name."
+						}
+						return nil, e
 					}
 				}
 				if err := applyUpdateAssign(a, values, set, mergedCtx, cat, scope); err != nil {
@@ -17149,7 +17118,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			if err != nil {
 				return nil, err
 			}
-			if err := checkInsertColumns(wc.InsertColumns, wc.InsertColumnPos); err != nil {
+			if err := checkInsertColumns(wc.InsertColumns, wc.InsertColumnPos, wc.InsertColumnPaths); err != nil {
 				return nil, err
 			}
 			// transformInsertRow's arity rules (parse_target.c via
@@ -17176,6 +17145,11 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			// nextval, the generation expression). M0146-0075.
 			exprs := make([]Expr, 0, len(tbl.Columns))
 			colIdx := make([]int, 0, len(tbl.Columns))
+			parts, err := values.insertTargets(ordinals, wc.InsertColumnPos, wc.InsertColumnPaths, sourceOnly)
+			if err != nil {
+				return nil, err
+			}
+			var kept []*pathTarget // those of colIdx
 			present := make(map[int]bool, len(tbl.Columns))
 			defaultCtx := &resolveContext{cat: cat, settings: ps}
 			defaultCtx.rtScope = scope
@@ -17206,39 +17180,55 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 					isDefault = override
 				}
 				if isDefault {
+					if p := pathAt(wc.InsertColumnPaths, i); p != nil {
+						return nil, defaultInPart(p, posOf(wc.InsertColumnPos, i, wc.Pos()))
+					}
 					pe, ok, err := resolveDefault(ord)
+					if err == nil && ok {
+						pe, err = values.assign(ord, pe)
+					}
 					if err != nil {
 						return nil, err
 					}
 					if ok {
+						kept = append(kept, nil)
 						exprs = append(exprs, pe)
 						colIdx = append(colIdx, ord)
 					}
 					continue
 				}
 				expr, err := resolveExpr(ve, sourceOnly)
+				if err == nil {
+					expr, err = values.assignInsert(ordinals, parts, i, expr, 0, true)
+				}
 				if err != nil {
 					return nil, err
 				}
 				exprs = append(exprs, expr)
 				colIdx = append(colIdx, ord)
+				if parts != nil {
+					kept = append(kept, parts[i])
+				}
+			}
+			if parts != nil {
+				if colIdx, exprs, err = values.joinParts(colIdx, kept, exprs); err != nil {
+					return nil, err
+				}
 			}
 			for ord := range tbl.Columns {
 				if present[ord] {
 					continue
 				}
 				pe, ok, err := resolveDefault(ord)
+				if err == nil && ok {
+					pe, err = values.assign(ord, pe)
+				}
 				if err != nil {
 					return nil, err
 				}
 				if ok {
 					exprs = append(exprs, pe)
 					colIdx = append(colIdx, ord)
-				}
-			}
-			for i := range exprs {
-				if exprs[i], err = values.assign(colIdx[i], exprs[i]); err != nil {
-					return nil, err
 				}
 			}
 			pc.InsertExprs, pc.InsertColIdx, pc.Uncertain = exprs, colIdx, values.uncertain

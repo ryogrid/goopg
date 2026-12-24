@@ -405,6 +405,21 @@ func (v Value) extend(lower, upper int) (Value, *InputError) {
 	return out, nil
 }
 
+// Element is array_get_element: the element at the subscripts, ok if there is one.
+func (v Value) Element(at []int) (e Elem, ok bool) {
+	if len(at) != len(v.Dims) || len(at) == 0 {
+		return Elem{}, false
+	}
+	offset := 0
+	for i, s := range at {
+		if s < v.Lower[i] || s >= v.Lower[i]+v.Dims[i] {
+			return Elem{}, false
+		}
+		offset = offset*v.Dims[i] + s - v.Lower[i]
+	}
+	return v.Elems[offset], true
+}
+
 // SetElement is array_set_element: v with e at the subscripts at.
 func (v Value) SetElement(at []int, e Elem) (Value, *InputError) {
 	if len(v.Dims) == 0 {

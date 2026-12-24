@@ -129,7 +129,9 @@
 %type <mwc>	merge_when_clause merge_match
 %type <mwcs>	merge_when_list
 %type <node>	merge_action
-%type <strs>	merge_ins_cols
+%type <tgts>	merge_ins_cols insert_columns set_target_list
+%type <tgt>	set_target
+%type <path>	opt_indirection indirection_el
 %type <expr>	opt_merge_and
 %type <node>	fetch_arg opt_vacuum_opts vacuum_kw_opts vacuum_kw_opt vacuum_opt_list vacuum_opt opt_vacuum_targets vacuum_target_list vacuum_target
 %type <str>	vacuum_opt_name opt_opt_value
@@ -4028,9 +4030,8 @@ insert_core:
 		INSERT INTO qualified_name opt_ins_alias insert_rest
 			{
 				src := $5.(*insRest)
-				rv, cols := insertTarget($3, $4, src.cols)
-				is := NewInsertStmt($<p>1, rv, cols, src.src.rows)
-				is.ColumnPos = src.colPos
+				is := NewInsertStmt($<p>1, rangeVarFromName($3, $4), nil, src.src.rows)
+				is.Columns, is.ColumnPos, is.ColumnPaths = splitTargets(src.cols)
 				if src.src.sel != nil {
 					SetInsertSelect(is, src.src.sel)
 				}
@@ -4043,11 +4044,10 @@ insert_core:
 	| with_clause INSERT INTO qualified_name opt_ins_alias insert_rest
 			{
 				src := $6.(*insRest)
-				rv, cols := insertTarget($4, $5, src.cols)
 				/* $<p>2 — the INSERT keyword. $<p>1 is with_clause, whose
 				   own offset is the WITH at the start of the statement. */
-				is := NewInsertStmt($<p>2, rv, cols, src.src.rows)
-				is.ColumnPos = src.colPos
+				is := NewInsertStmt($<p>2, rangeVarFromName($4, $5), nil, src.src.rows)
+				is.Columns, is.ColumnPos, is.ColumnPaths = splitTargets(src.cols)
 				if src.src.sel != nil {
 					SetInsertSelect(is, src.src.sel)
 				}
@@ -4084,22 +4084,33 @@ update_set_list:
 		update_assign                   { $$ = []UpdateAssign{$1} }
 	| update_set_list ',' update_assign { $$ = append($1, $3) }
 
+/* set_target — gram.y: a column, or a part of one: a.f, a[1], a[2:3].f. */
+set_target:
+		ColId opt_indirection    { $$ = setTarget{name: $1, pos: $<p>1, path: $2} }
+
+set_target_list:
+		set_target                      { $$ = []setTarget{$1} }
+	| set_target_list ',' set_target    { $$ = append($1, $3) }
+
+opt_indirection:
+		/* empty */                         { $$ = nil }
+	| opt_indirection indirection_el    { $$ = append($1, $2...) }
+
+indirection_el:
+		'.' attr_name                { $$ = []Indirection{{Field: $2}} }
+	| '.' '*'                        { $$ = []Indirection{{Star: true}} }
+	| '[' a_expr ']'                 { $$ = subscriptStep($<p>1, false, $2, nil) }
+	| '[' a_expr ':' a_expr ']'      { $$ = subscriptStep($<p>1, true, $2, $4) }
+	| '[' ':' a_expr ']'             { $$ = subscriptStep($<p>1, true, nil, $3) }
+	| '[' a_expr ':' ']'             { $$ = subscriptStep($<p>1, true, $2, nil) }
+	| '[' ':' ']'                    { $$ = subscriptStep($<p>1, true, nil, nil) }
+
 update_assign:
-		ColId '=' a_expr
-			{ $$ = *NewUpdateAssignAt($<p>1, $1, "", nil, $3) }
+		set_target '=' a_expr
+			{ $$ = assignTo($1, $3) }
 	/* `SET col = DEFAULT` — the DEFAULT placeholder is not an a_expr. */
-	| ColId '=' DEFAULT
-			{ $$ = *NewUpdateAssignAt($<p>1, $1, "", nil, NewDefaultMarker($<p>3)) }
-	| ColId '.' ColId '=' a_expr
-			{ $$ = *NewUpdateAssignAt($<p>1, $3, $1, nil, $5) }
-	/* `col[i] = expr` — an array element target (gram.y set_target's
-	   opt_indirection subscript; transformAssignmentIndirection). M0149-0046i. */
-	| ColId '[' a_expr ']' '=' a_expr
-			{
-				ua := NewUpdateAssignAt($<p>1, $1, "", nil, $6)
-				ua.Subscript = $3
-				$$ = *ua
-			}
+	| set_target '=' DEFAULT
+			{ $$ = assignTo($1, NewDefaultMarker($<p>3)) }
 	/* Multi-column form `(c1, c2) = (e1, e2)` / `= (subquery)` / `= ROW(...)`
 	   — gram.y set_clause's `'(' set_target_list ')' '=' a_expr`. The RHS is
 	   whatever the expression grammar makes of it: a RowExpr for `(1, 2)`, a
@@ -4107,10 +4118,10 @@ update_assign:
 	   a single parenthesised value `(a) = (1)` is a one-element RowExpr there,
 	   which the expression grammar cannot tell from `1` — multiSetRHS checks
 	   the token stream for the '('. */
-	| '(' colid_list ')' '=' a_expr
-			{ $$ = *NewUpdateAssignAt($<p>1, "", "", $2, multiSetRHS(yylex, $5, $<p>5)) }
-	| '(' colid_list ')' '=' '(' default_list ')'
-			{ $$ = *NewUpdateAssignAt($<p>1, "", "", $2, NewRowExpr($<p>5, $6)) }
+	| '(' set_target_list ')' '=' a_expr
+			{ $$ = assignRow($<p>1, $2, multiSetRHS(yylex, $5, $<p>5)) }
+	| '(' set_target_list ')' '=' '(' default_list ')'
+			{ $$ = assignRow($<p>1, $2, NewRowExpr($<p>5, $6)) }
 
 /* A row that has DEFAULT, which only an assignment takes. */
 default_list:
@@ -4153,11 +4164,14 @@ opt_ins_alias:
 
 insert_rest:
 		insert_source                       { $$ = &insRest{src: $1} }
-	| '(' colid_list ')' insert_source     { $$ = &insRest{cols: $2, colPos: colidListPos(yylex, $<p>1, len($2)), src: $4} }
+	| insert_columns insert_source          { $$ = &insRest{cols: $1, src: $2} }
 	| OVERRIDING override_kind VALUE_P insert_select
 			{ $$ = &insRest{overriding: OverridingKind($2), src: $4} }
-	| '(' colid_list ')' OVERRIDING override_kind VALUE_P insert_select
-			{ $$ = &insRest{cols: $2, colPos: colidListPos(yylex, $<p>1, len($2)), overriding: OverridingKind($5), src: $7} }
+	| insert_columns OVERRIDING override_kind VALUE_P insert_select
+			{ $$ = &insRest{cols: $1, overriding: OverridingKind($3), src: $5} }
+
+insert_columns:
+		'(' set_target_list ')'         { $$ = $2 }
 
 override_kind:
 		USER                     { $$ = int(OverridingUserValue) }

@@ -78,17 +78,17 @@ type AssignStmt struct {
 func (a *AssignStmt) Pos() int         { return a.pos }
 func (a *AssignStmt) plpgsqlStmtNode() {}
 
-// ArraySubscriptAssignStmt is `varname[idx] := value;` in PL/pgSQL.
-// Modifies element idx (1-based per PG) of the named array variable.
-type ArraySubscriptAssignStmt struct {
-	pos       int
-	VarName   string
-	Subscript parser.Expr
-	Value     parser.Expr
+// PartAssignStmt is `target[1:2].field := value;`, an assignment to a part of the
+// variable Target that a name with one dot does not say.
+type PartAssignStmt struct {
+	pos    int
+	Target string
+	Path   []parser.Indirection
+	Value  parser.Expr
 }
 
-func (a *ArraySubscriptAssignStmt) Pos() int         { return a.pos }
-func (a *ArraySubscriptAssignStmt) plpgsqlStmtNode() {}
+func (a *PartAssignStmt) Pos() int         { return a.pos }
+func (a *PartAssignStmt) plpgsqlStmtNode() {}
 
 // IfStmt is `IF condition THEN statements [ ELSIF condition THEN
 // statements ]* [ ELSE statements ] END IF;`.

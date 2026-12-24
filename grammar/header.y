@@ -80,6 +80,9 @@ import (
 	oc     *OnConflictClause
 	oct    *OnConflictTarget
 	ualist []UpdateAssign
+	tgt setTarget
+	tgts []setTarget
+	path []Indirection
 	ua     UpdateAssign
 	nwd    NamedWindowDef
 	nwds   []NamedWindowDef

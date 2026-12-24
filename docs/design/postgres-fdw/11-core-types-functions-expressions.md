@@ -163,6 +163,8 @@ to `_`, or when an `err != nil` branch of such a call neither uses nor returns i
 
 **Risk.** Conditions evaluated in another order than in PostgreSQL now raise where they were silent. Some gaps in the evaluator were hidden this way; they become visible as errors, which is the purpose.
 
+**Assignments to parts (P15-26).** The target of SET and of the column list of INSERT is a column with a path (`parser.Indirection`: field or subscript). `optimizer/assign_path.go` turns it into one expression for the whole column: nested calls of `array_assign_subscript`, `array_assign_slice` and `field_store`, in which a `CaseTestExpr` is the old value of the part, as in transformAssignmentIndirection. Several parts of one column are joined, and only the result is checked by the column's domain. PL/pgSQL uses the same for `x[1].f := v` (`NewPart`). Not done: subscripts of jsonb as target (0A000).
+
 **Generated columns (P15-18).** An expression is compiled once per statement and evaluated as in SELECT, so a stored value is as good as the evaluator: functions it lacks raise an error and store nothing. Two representations matter for whoever adds a path that writes rows:
 
 - A column over a domain on an array type has the type of the array (`IsArray`) plus the domain's name. Rows of older versions hold the array's text in the same place; `array.RenderTextStyled` accepts both.

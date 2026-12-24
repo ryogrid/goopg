@@ -24,6 +24,8 @@ type assigner struct {
 	// know. The executor converts it, and checks it if the column is a domain's.
 	uncertain []int
 	gaveUp    bool
+	// parts has the values so far of the columns that got values for parts of them.
+	parts map[int]Expr
 }
 
 func newAssigner(cat catalog.Catalog, tbl *catalog.Table) *assigner {
@@ -175,26 +177,9 @@ func (a *assigner) columnType(ord int) uint32 {
 	return a.c.TypeOID(col.Type)
 }
 
-// assignElement is assign for one element of the array in column ord, which the
-// statement names at pos.
-func (a *assigner) assignElement(ord, pos int, e Expr) (Expr, error) {
-	col := a.tbl.Columns[ord]
-	elem := a.c.GetBaseElementType(a.columnType(ord))
-	if elem == 0 {
-		return e, nil
-	}
-	col.DeclaredTypeName, col.Type = "", catalog.Type{Name: a.c.GoopgTypeName(elem), Args: col.Type.Args}
-	out, err := a.assignTo(&col, e, 0, true)
-	if pe, ok := err.(*PlanError); ok && pe.Code == "42804" {
-		pe.Pos = pos
-		pe.Message = strings.Replace(strings.Replace(pe.Message, "column", "subscripted assignment to", 1), "is of type", "requires type", 1)
-	}
-	return out, err
-}
-
 // assignSource makes the columns of the source of an INSERT values of the columns
-// that they are assigned to.
-func (a *assigner) assignSource(source Node, ords []int, stmt *parser.SelectStmt) (Node, error) {
+// that they are assigned to, or of parts of them.
+func (a *assigner) assignSource(source Node, ords []int, parts []*pathTarget, stmt *parser.SelectStmt) (Node, error) {
 	p, ok := source.(*Project)
 	out := source.Output()
 	targets := make([]Expr, len(out))
@@ -218,13 +203,16 @@ func (a *assigner) assignSource(source Node, ords []int, stmt *parser.SelectStmt
 		} else if literal && sure {
 			from = parsefunc.TextOID
 		}
-		assigned, err := a.assignFrom(ords[i], e, from, ok || sure)
+		assigned, err := a.assignInsert(ords, parts, i, e, from, ok || sure)
 		if err != nil {
 			return nil, err
 		}
 		if assigned != e {
 			targets[i], changed = assigned, true
 			schema[i].Type = a.tbl.Columns[ords[i]].Type
+			if len(parts) > 0 && parts[i] != nil {
+				schema[i].Type = parts[i].leaf.Type
+			}
 		}
 	}
 	if !changed {
@@ -283,11 +271,14 @@ func isOutputKey(k parser.Expr, i int, name string) bool {
 	return false
 }
 
-// checkInsertColumns refuses a column that the list of an INSERT names twice.
-func checkInsertColumns(names []string, pos []int) error {
+// checkInsertColumns refuses a column that the list of an INSERT names twice, unless each
+// time a part of it.
+func checkInsertColumns(names []string, pos []int, paths [][]parser.Indirection) error {
 	for i, name := range names {
-		if slices.Contains(names[:i], name) {
-			return &PlanError{Pos: posOf(pos, i, 0), Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
+		for j, before := range names[:i] {
+			if name == before && (pathAt(paths, i) == nil || pathAt(paths, j) == nil) {
+				return &PlanError{Pos: posOf(pos, i, 0), Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
+			}
 		}
 	}
 	return nil

@@ -796,13 +796,13 @@ func (r *permRel) constraint(name string, cat catalog.Catalog) {
 
 func (c *permCollector) assign(set []parser.UpdateAssign, t *permRel, sc *permScope) {
 	for _, a := range set {
-		for _, n := range append([]string{a.Column}, a.Columns...) {
-			if i := slices.IndexFunc(t.cols, func(s string) bool { return n != "" && strings.EqualFold(s, n) }); i >= 0 {
+		for _, to := range a.Targets() {
+			if i := slices.IndexFunc(t.cols, func(s string) bool { return strings.EqualFold(s, to.Column) }); i >= 0 {
 				t.perm.Updated = append(t.perm.Updated, i)
 			}
+			c.walk(to.Path, sc)
 		}
 		c.walk(a.Expr, sc)
-		c.walk(a.Subscript, sc)
 	}
 }
 
@@ -868,6 +868,7 @@ func (c *permCollector) merge(s *parser.MergeStmt, parent *permScope) *permOutpu
 		c.walk(w.Condition, &in)
 		c.assign(w.UpdateAssigns, t, &in)
 		c.walk(w.InsertValues, &in)
+		c.walk(w.InsertColumnPaths, &in)
 		if w.Action == parser.MergeActionInsert && len(w.InsertValues) > 0 && t.perm.Table != nil {
 			t.perm.Inserted = append(t.perm.Inserted, c.targetColumns(t.perm.Table, w.InsertColumns, len(w.InsertValues))...)
 		}

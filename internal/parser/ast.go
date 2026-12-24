@@ -320,6 +320,8 @@ type MergeWhenClause struct {
 	InsertColumns []string
 	// InsertColumnPos has the positions of InsertColumns.
 	InsertColumnPos []int
+	// InsertColumnPaths is InsertStmt.ColumnPaths for them.
+	InsertColumnPaths [][]Indirection `dump:"omitempty"`
 	InsertValues  []Expr // nil → DEFAULT VALUES
 	Overriding    OverridingKind `dump:"omitempty"`
 }
@@ -1214,6 +1216,9 @@ type InsertStmt struct {
 	Columns []string    // empty when no column list — INSERT defaults to declared order
 	// ColumnPos has the positions of Columns.
 	ColumnPos []int
+	// ColumnPaths has the parts of Columns that the values go to (`(a[1], f.x)`), nil if
+	// all are whole columns.
+	ColumnPaths [][]Indirection `dump:"omitempty"`
 	Rows    [][]Expr    // each row is a parenthesised tuple; nil when Select != nil or DefaultValues
 	Select  *SelectStmt // INSERT … SELECT support (M0096-0006); nil when Rows != nil
 	// DefaultValues is true for `INSERT INTO t DEFAULT VALUES` — the
@@ -1307,17 +1312,49 @@ func (c *OnConflictClause) Pos() int { return c.pos }
 func (s *InsertStmt) Pos() int  { return s.pos }
 func (s *InsertStmt) stmtNode() {}
 
+// Indirection is a step from a column to a part of it that a statement assigns to
+// (gram.y indirection_el): a field, `*` or a subscript, whose Base is nil.
+type Indirection struct {
+	Field     string              `dump:"omitempty"`
+	Star      bool                `dump:"omitempty"`
+	Subscript *ArraySubscriptExpr `dump:"omitempty"`
+}
+
 // UpdateAssign is one `column = expr` pair in an UPDATE SET clause.
 type UpdateAssign struct {
-	pos            int
-	Column         string   // single-column form: "col = expr"
-	TableQualifier string   // non-empty when user wrote "table.col = expr" (illegal; rejected in semantic layer)
-	Columns        []string // multi-column form: "(c1, c2, …) = (e1, e2, …)"
-	Expr           Expr     // RHS: single expr, or *RowExpr for multi-column form
-	// Subscript is the array subscript of `col[i] = expr` (gram.y
-	// set_target's opt_indirection; transformAssignmentIndirection), nil
-	// for a plain column target. M0149-0046i.
-	Subscript Expr
+	pos     int
+	Column  string        // single-column form: "col = expr"
+	Path    []Indirection `dump:"omitempty"` // the part of Column assigned to: "col[1].f = expr"
+	Columns []string      // multi-column form: "(c1, c2, …) = (e1, e2, …)"
+	// ColumnPos and ColumnPaths are those of Columns, as in InsertStmt.
+	ColumnPos   []int           `dump:"omitempty"`
+	ColumnPaths [][]Indirection `dump:"omitempty"`
+	Expr        Expr            // RHS: single expr, or *RowExpr for multi-column form
+}
+
+// AssignTarget is a column that a SET clause assigns to, or the part of it at Path.
+type AssignTarget struct {
+	Column string
+	Pos    int
+	Path   []Indirection
+}
+
+// Targets lists the columns of the clause.
+func (a *UpdateAssign) Targets() []AssignTarget {
+	if len(a.Columns) == 0 {
+		return []AssignTarget{{a.Column, a.pos, a.Path}}
+	}
+	out := make([]AssignTarget, len(a.Columns))
+	for i, c := range a.Columns {
+		out[i] = AssignTarget{Column: c, Pos: a.pos}
+		if i < len(a.ColumnPos) {
+			out[i].Pos = a.ColumnPos[i]
+		}
+		if i < len(a.ColumnPaths) {
+			out[i].Path = a.ColumnPaths[i]
+		}
+	}
+	return out
 }
 
 func (a UpdateAssign) Pos() int { return a.pos }

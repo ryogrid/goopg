@@ -26,6 +26,10 @@ func SliceSteps(x *parser.ArraySubscriptExpr) (base parser.Expr, steps []*parser
 	if !ok {
 		return x, nil, false
 	}
+	return base, fullSlices(steps), true
+}
+
+func fullSlices(steps []*parser.ArraySubscriptExpr) []*parser.ArraySubscriptExpr {
 	for i, st := range steps {
 		if !st.IsSlice {
 			c := *st
@@ -34,7 +38,7 @@ func SliceSteps(x *parser.ArraySubscriptExpr) (base parser.Expr, steps []*parser
 			steps[i] = &c
 		}
 	}
-	return base, steps, true
+	return steps
 }
 
 // typedNull gives an untyped NULL the type name.
@@ -77,7 +81,7 @@ func checkSubscripts(cat catalog.Catalog, base Expr, at parser.Expr, n int) erro
 	}
 	c := parsefunc.NewCatalog(cat)
 	oid := typeOrZero(c, base)
-	if oid == 0 || oid == parsefunc.UnknownOID {
+	if oid == 0 || oid == parsefunc.UnknownOID || parsefunc.IsPolymorphic(oid) {
 		return nil
 	}
 	t := c.Type(c.GetBaseType(oid))

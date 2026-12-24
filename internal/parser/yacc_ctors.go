@@ -288,11 +288,6 @@ func NewOnConflictTarget(columns []string, constraint string, where Expr) *OnCon
 	return &OnConflictTarget{pos: 0, Columns: columns, Constraint: constraint, Where: where}
 }
 
-// NewUpdateAssign builds one DO UPDATE SET entry.
-func NewUpdateAssign(column, tableQualifier string, columns []string, expr Expr) *UpdateAssign {
-	return &UpdateAssign{pos: 0, Column: column, TableQualifier: tableQualifier, Columns: columns, Expr: expr}
-}
-
 // NewOnConflictClause assembles the ON CONFLICT tail for an INSERT.
 func NewOnConflictClause(target *OnConflictTarget, action OnConflictAction, set []UpdateAssign, where Expr) *OnConflictClause {
 	return &OnConflictClause{pos: 0, Target: target, Action: action, UpdateSet: set, UpdateWhere: where}
@@ -1057,15 +1052,6 @@ func NewAlterEventTriggerStmt(pos int, name, action, newName, newOwner string) *
 // amType is pg_am.amtype's one-byte code: "i" for INDEX, "t" for TABLE.
 func NewCreateAccessMethodStmt(pos int, name, amType string, handler ObjectName) *CreateAccessMethodStmt {
 	return &CreateAccessMethodStmt{pos: pos, Name: name, AMType: amType, HandlerName: handler}
-}
-
-// NewUpdateAssignAt is NewUpdateAssign with the assignment's own byte offset —
-// the COLUMN name (or the opening paren of the multi-column form), which is
-// where dml.go anchors it. UpdateAssign.pos is the errposition for a bad SET.
-func NewUpdateAssignAt(pos int, column, tableQualifier string, columns []string, expr Expr) *UpdateAssign {
-	a := NewUpdateAssign(column, tableQualifier, columns, expr)
-	a.pos = pos
-	return a
 }
 
 // NewOnConflictClauseAt is NewOnConflictClause with the ON keyword's offset,

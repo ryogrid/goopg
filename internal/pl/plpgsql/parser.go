@@ -995,9 +995,8 @@ func (p *bodyParser) parseAssign() (Stmt, error) {
 	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "." {
 		return p.parseDottedExprStmt(nameTok)
 	}
-	// Handle array subscript assignment: `x[idx] := value;`.
 	if p.cur().Kind == parser.TokenSymbol && p.cur().Value == "[" {
-		return p.parseArraySubscriptAssign(nameTok)
+		return p.parsePartAssign(nameTok, p.cur().Pos)
 	}
 	isAssign := false
 	if p.cur().Kind == parser.TokenOperator && p.cur().Value == ":=" {
@@ -1026,8 +1025,8 @@ func (p *bodyParser) parseAssign() (Stmt, error) {
 // (BEFORE triggers in PG can rewrite NEW.*). For `OLD.field = ...` and
 // any other prefix it is a no-op (OLD is immutable; record types are not
 // supported in v0). M0096-0012; NEW-write path added M0100-0005p.
-func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (*AssignStmt, error) {
-	pos := nameTok.Pos
+func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (Stmt, error) {
+	pos, dot := nameTok.Pos, p.cur().Pos
 	prefix := strings.ToLower(nameTok.Value)
 	// Consume the '.' then the field identifier.
 	p.advance() // '.'
@@ -1044,6 +1043,9 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (*AssignStmt, err
 		return &AssignStmt{pos: pos, Target: "_plpgsql_noop", Value: &parser.IntegerConst{}}, nil
 	}
 	field := p.advance().Value
+	if v := p.cur().Value; p.cur().Kind == parser.TokenSymbol && (v == "[" || v == ".") {
+		return p.parsePartAssign(nameTok, dot)
+	}
 	// `NEW.<field> := <expr>` / `OLD.<field> := <expr>` (or `=` form) —
 	// capture the RHS expression so the assignment actually fires at
 	// runtime. NEW.<col> mutation feeds INSERT/UPDATE row routing (see
@@ -1092,82 +1094,48 @@ func (p *bodyParser) parseDottedExprStmt(nameTok parser.Token) (*AssignStmt, err
 	return &AssignStmt{pos: pos, Target: "_plpgsql_noop", Value: &parser.IntegerConst{}}, nil
 }
 
-// parseArraySubscriptAssign parses `x[subscript] := value;` in PL/pgSQL.
-func (p *bodyParser) parseArraySubscriptAssign(nameTok parser.Token) (*ArraySubscriptAssignStmt, error) {
-	pos := nameTok.Pos
-	p.advance() // consume '['
-	subscriptToks, err := p.scanToMatchingBracket()
+// parsePartAssign parses the rest of `x[1].f := value;`, in which the path to the part
+// starts at the offset from.
+func (p *bodyParser) parsePartAssign(nameTok parser.Token, from int) (Stmt, error) {
+	depth := 0
+	for ; ; p.advance() {
+		t := p.cur()
+		if t.Kind == parser.TokenEOF || t.Kind == parser.TokenSymbol && t.Value == ";" {
+			return nil, p.errAtCur("expected ':=' or '=' in assignment")
+		}
+		switch t.Value {
+		case "[", "(":
+			if t.Kind == parser.TokenSymbol {
+				depth++
+			}
+		case "]", ")":
+			if t.Kind == parser.TokenSymbol {
+				depth--
+			}
+		}
+		if t.Kind == parser.TokenOperator && depth == 0 && (t.Value == ":=" || t.Value == "=") {
+			break
+		}
+	}
+	// The path is that of an assignment in SQL.
+	stmts, err := parser.Parse("UPDATE x SET x" + p.src[from:p.cur().Pos] + " = NULL")
 	if err != nil {
-		return nil, err
+		return nil, p.errAt(from, "invalid assignment target: %v", err)
 	}
-	p.advance() // consume ']'
-	isAssign := false
-	if p.cur().Kind == parser.TokenOperator && p.cur().Value == ":=" {
-		isAssign = true
-	} else if p.cur().Value == "=" {
-		isAssign = true
-	}
-	if !isAssign {
-		return nil, p.errAtCur("expected ':=' or '=' after array subscript")
-	}
-	p.advance() // consume ':=' or '='
-	valueExpr, err := p.scanExprToSemicolon("array subscript assignment value")
+	path := stmts[0].(*parser.UpdateStmt).Set[0].Path
+	p.advance() // := or =
+	value, err := p.scanExprToSemicolon("assignment value")
 	if err != nil {
 		return nil, err
 	}
 	if !p.acceptSymbol(";") {
-		return nil, p.errAtCur("expected ';' to terminate array subscript assignment")
+		return nil, p.errAtCur("expected ';' to terminate assignment")
 	}
-	subscriptExpr, perr := parseExprFromTokens(subscriptToks)
-	if perr != nil {
-		return nil, p.errAt(pos, "invalid array subscript: %v", perr)
+	target := strings.ToLower(nameTok.Value)
+	if (target == "new" || target == "old") && path[0].Field != "" {
+		target, path = "_"+target+"_"+strings.ToLower(path[0].Field), path[1:]
 	}
-	return &ArraySubscriptAssignStmt{
-		pos:       pos,
-		VarName:   strings.ToLower(nameTok.Value),
-		Subscript: subscriptExpr,
-		Value:     valueExpr,
-	}, nil
-}
-
-// scanToMatchingBracket scans tokens until the matching ']' (handling nesting).
-// Returns tokens between '[' and ']' exclusive; caller has already consumed '['.
-func (p *bodyParser) scanToMatchingBracket() ([]parser.Token, error) {
-	var toks []parser.Token
-	depth := 1
-	for {
-		t := p.cur()
-		if t.Kind == parser.TokenEOF {
-			return nil, p.errAtCur("unexpected EOF inside array subscript")
-		}
-		if t.Kind == parser.TokenSymbol {
-			if t.Value == "[" {
-				depth++
-			} else if t.Value == "]" {
-				depth--
-				if depth == 0 {
-					return toks, nil
-				}
-			}
-		}
-		toks = append(toks, t)
-		p.advance()
-	}
-}
-
-// parseExprFromTokens parses a single SQL expression from a token slice.
-// Reconstructs the source text from tokens and delegates to parser.ParseExpr.
-func parseExprFromTokens(toks []parser.Token) (parser.Expr, error) {
-	if len(toks) == 0 {
-		return nil, fmt.Errorf("empty subscript")
-	}
-	// Reconstruct the source from token values and parse as a SQL expression.
-	src := ""
-	for _, t := range toks {
-		src += t.Value + " "
-	}
-	src = strings.TrimSpace(src)
-	return parser.ParseExpr(src)
+	return &PartAssignStmt{pos: nameTok.Pos, Target: target, Path: path, Value: value}, nil
 }
 
 // parseSQLStmt captures an embedded SQL statement (INSERT / UPDATE / DELETE /

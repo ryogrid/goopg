@@ -16,7 +16,6 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/pl/plpgsql"
-	"github.com/goopg/goopg/internal/utils/adt/array"
 	"github.com/goopg/goopg/internal/utils/errcodes"
 )
 
@@ -92,6 +91,8 @@ type plpgsqlFrame struct {
 	// (and for function arguments) so that field access / assignment works
 	// inside the PL/pgSQL body. M0097-composite.
 	compositeVarFields map[string][]catalog.CompositeField
+	// parts are the parts of variables that statements assign to.
+	parts map[*plpgsql.PartAssignStmt]*optimizer.Part
 	// blockSlots has the slots of the variables of nested blocks.
 	blockSlots map[blockVariable]int
 	// found is the PL/pgSQL special FOUND boolean for this frame. It is set
@@ -1741,25 +1742,11 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		// Composite field assignment: target is "varname\x00fieldname".
 		// M0097-composite.
 		if strings.ContainsRune(s.Target, '\x00') {
-			parts := strings.SplitN(s.Target, "\x00", 2)
-			varName, fieldSpec := parts[0], parts[1]
-			idx, ok := frame.lookup(varName)
-			if !ok {
-				return Datum{}, flowNone, &ExecError{Code: "42601", Pos: s.Pos(),
-					Message: fmt.Sprintf("\"%s.%s\" is not a known variable", varName, fieldSpec)}
+			varName, fieldSpec, _ := strings.Cut(s.Target, "\x00")
+			idx, fieldIdx, typ, err := frame.fieldOf(varName, fieldSpec, s.Pos())
+			if err != nil {
+				return Datum{}, flowNone, err
 			}
-			fields := frame.compositeVarFields[varName]
-			fieldIdx := -1
-			for i, f := range fields {
-				if strings.ToLower(f.Name) == fieldSpec {
-					fieldIdx = i
-					break
-				}
-			}
-			if fieldIdx < 0 {
-				return Datum{}, flowNone, &ExecError{Code: "42703", Message: fmt.Sprintf("record %q has no field %q", varName, fieldSpec)}
-			}
-			typ := declaredFieldType(fields[fieldIdx])
 			v, err := evalPLpgSQLAssigned(s.Value, typ, frame, ctx, false)
 			if err != nil {
 				return Datum{}, flowNone, err
@@ -1769,16 +1756,7 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 					return Datum{}, flowNone, err
 				}
 			}
-			whole, err := updateCompositeField(frame.values[idx], fieldIdx, len(fields), fieldText(ctx, typ, v), v.IsNull())
-			if err != nil {
-				return Datum{}, flowNone, err
-			}
-			frame.values[idx] = whole
-			// The field's own binding of a variable filled from a query.
-			if sub, ok := frame.lookup("_" + varName + "_" + fieldSpec); ok {
-				frame.values[sub] = v
-			}
-			return Datum{}, flowNone, nil
+			return Datum{}, flowNone, frame.setField(ctx, idx, fieldIdx, varName, fieldSpec, typ, v)
 		}
 		idx, ok := frame.lookup(s.Target)
 		if !ok {
@@ -1795,97 +1773,10 @@ func executePLpgSQLStmt(stmt plpgsql.Stmt, r *catalog.Routine, frame *plpgsqlFra
 		if err != nil {
 			return Datum{}, flowNone, err
 		}
-		if strings.HasPrefix(s.Target, "_new_") && frame.trig != nil && frame.trig.NewRow != nil {
-			for i, c := range frame.trig.Cols {
-				if c.DeclaredTypeName != "" && strings.ToLower(c.Name) == s.Target[len("_new_"):] {
-					if err := frame.trig.checkDomain(ctx, i, v); err != nil {
-						return Datum{}, flowNone, err
-					}
-				}
-			}
-		}
-		frame.values[idx] = v
-		// Propagate OLD.<col>/NEW.<col> writes back to the trigger row so
-		// embedded SQL (substituteTriggerRefs in execPLpgSQLEmbeddedSQL)
-		// observes the mutation within the trigger body. M0100-0005aa.
-		// The row of the caller stays as it is: RETURNING and later triggers
-		// read it.
-		if frame.trig != nil {
-			if strings.HasPrefix(s.Target, "_old_") && frame.trig.OldRow != nil {
-				col := s.Target[len("_old_"):]
-				for i, c := range frame.trig.Cols {
-					if strings.ToLower(c.Name) == col && i < len(frame.trig.OldRow) {
-						frame.trig.OldRow = slices.Clone(frame.trig.OldRow)
-						frame.trig.OldRow[i] = v
-						break
-					}
-				}
-			} else if strings.HasPrefix(s.Target, "_new_") && frame.trig.NewRow != nil {
-				col := s.Target[len("_new_"):]
-				for i, c := range frame.trig.Cols {
-					if strings.ToLower(c.Name) == col && i < len(frame.trig.NewRow) {
-						frame.trig.NewRow = slices.Clone(frame.trig.NewRow)
-						frame.trig.NewRow[i] = v
-						break
-					}
-				}
-			}
-		}
-		return Datum{}, flowNone, nil
+		return Datum{}, flowNone, frame.setVariable(ctx, idx, s.Target, v)
 
-	case *plpgsql.ArraySubscriptAssignStmt:
-		// Array subscript assignment: x[idx] := value. M0097-0113.
-		idx, ok := frame.lookup(s.VarName)
-		if !ok {
-			return Datum{}, flowNone, &ExecError{Code: "42703", Pos: s.Pos(), Message: fmt.Sprintf("variable %q does not exist", s.VarName)}
-		}
-		// Evaluate subscript (1-based per PG convention).
-		subD, err := evalPLpgSQLExpr(s.Subscript, frame, ctx)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		sub := int(subD.Int) // subscript index (1-based)
-		if subD.Kind != KindInt || sub < 1 {
-			return Datum{}, flowNone, &ExecError{Code: "2202E", Pos: s.Pos(), Message: "array subscript out of range"}
-		}
-		// Evaluate new value.
-		elem := elemType(frame.types[idx])
-		newVal, err := evalPLpgSQLAssigned(s.Value, elem, frame, ctx, false)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		// Get the current array datum (stored as KindString "{e1,e2,...}").
-		arrD := frame.values[idx]
-		var elems []string
-		if !arrD.IsNull() {
-			elems = quotedArrayElems(arrD.StringValue(), elem.Name)
-		}
-		// PG caps an array at MaxArraySize elements (array.h:
-		// MaxAllocSize / sizeof(Datum)) and raises 54000 when an
-		// assignment would grow one past it. The padding loop below used to
-		// try to build the array, which hung the backend on regress arrays'
-		// `a[2147483647] := 42` (M0146-0080).
-		const maxArraySize = 134217727
-		if sub > maxArraySize {
-			return Datum{}, flowNone, &ExecError{Code: "54000", Pos: s.Pos(),
-				Message: fmt.Sprintf("array size exceeds the maximum allowed (%d)", maxArraySize)}
-		}
-		// Extend array if necessary.
-		for len(elems) < sub {
-			elems = append(elems, "NULL")
-		}
-		// Replace element at 1-based index.
-		if newVal.IsNull() {
-			elems[sub-1] = "NULL"
-		} else {
-			elems[sub-1] = quoteArrayTextElem(fieldText(ctx, elem, newVal))
-		}
-		arrD, _, err = coerceDomains(ctx, NewStringDatum("{"+strings.Join(elems, string(array.ElemDelim(elem.Name)))+"}"), frame.types[idx], false, 0)
-		if err != nil {
-			return Datum{}, flowNone, err
-		}
-		frame.values[idx] = arrD
-		return Datum{}, flowNone, nil
+	case *plpgsql.PartAssignStmt:
+		return Datum{}, flowNone, assignPart(s, frame, ctx)
 
 	case *plpgsql.IfStmt:
 		cond, err := evalPLpgSQLCond(s.Cond, frame, ctx)

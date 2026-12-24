@@ -727,24 +727,16 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 		},
 	}
 	for _, assign := range oc.UpdateSet {
+		if err := checkAssigned(&assign, tbl, primaryAlias); err != nil {
+			return err
+		}
 		if len(assign.Columns) > 0 {
-			// Multi-column tuple form: validate each target column name.
 			// RHS expression analysis is deferred to the planner because
 			// the RHS may reference CTEs from an outer WITH clause that
 			// are not visible in this analyzer scope (they live in the
 			// planner's global planCTEs map). The planner validates the
 			// RHS via planSelectWithParent / resolveExpr.
-			for _, colName := range assign.Columns {
-				if _, ok := lookupColumn(tbl, colName); !ok {
-					return analyzeError(assign.Pos(), "42703",
-						fmt.Sprintf("column %q of relation %q does not exist", colName, tbl.Name))
-				}
-			}
 			continue
-		}
-		if _, ok := lookupColumn(tbl, assign.Column); !ok {
-			return analyzeError(assign.Pos(), "42703",
-				fmt.Sprintf("column %q of relation %q does not exist", assign.Column, tbl.Name))
 		}
 		if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
 			return err
@@ -754,6 +746,21 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 		if err := analyzeWhere(oc.UpdateWhere, ctx); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkAssigned refuses a SET clause for a column that tbl, known as alias, does not have.
+func checkAssigned(a *parser.UpdateAssign, tbl *catalog.Table, alias string) error {
+	for _, t := range a.Targets() {
+		if _, ok := lookupColumn(tbl, t.Column); ok {
+			continue
+		}
+		hint := ""
+		if len(t.Path) > 0 && t.Column == alias {
+			hint = "SET target columns cannot be qualified with the relation name."
+		}
+		return analyzeErrorWithHint(t.Pos, "42703", fmt.Sprintf("column \"%s\" of relation \"%s\" does not exist", t.Column, tbl.Name), hint)
 	}
 	return nil
 }
@@ -781,22 +788,13 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 	if err := analyzeWhere(s.Where, ctx); err != nil {
 		return err
 	}
+	alias := s.Target.Alias
+	if alias == "" {
+		alias = tbl.Name
+	}
 	for _, assign := range s.Set {
-		if len(assign.Columns) > 0 {
-			// Multi-column tuple form: (c1, c2, …) = (e1, e2, …).
-			// Validate each target column and analyse the RHS expression.
-			for _, colName := range assign.Columns {
-				if _, ok := lookupColumn(tbl, colName); !ok {
-					return analyzeError(assign.Pos(), "42703", fmt.Sprintf("column %q of relation %q does not exist", colName, tbl.Name))
-				}
-			}
-			if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
-				return err
-			}
-			continue
-		}
-		if _, ok := lookupColumn(tbl, assign.Column); !ok {
-			return analyzeError(assign.Pos(), "42703", fmt.Sprintf("column %q of relation %q does not exist", assign.Column, tbl.Name))
+		if err := checkAssigned(&assign, tbl, alias); err != nil {
+			return err
 		}
 		if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
 			return err

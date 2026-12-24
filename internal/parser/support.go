@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strconv"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
@@ -1894,25 +1893,45 @@ func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *Select
 
 // insRest carries INSERT's optional column list together with its source.
 type insRest struct {
-	cols       []string
-	colPos     []int
+	cols       []setTarget
 	src        *insSrc
 	overriding OverridingKind
 }
 
-// colidListPos returns the positions of the n names of a colid_list that follows
-// the parenthesis at open.
-func colidListPos(l yyLexer, open, n int) []int {
-	ls, ok := l.(*lexerState)
-	if !ok || n == 0 {
-		return nil
+// setTarget is a column that a statement assigns to, or the part of it at path.
+type setTarget struct {
+	name string
+	pos  int
+	path []Indirection
+}
+
+// splitTargets returns the names, positions and paths of the targets; paths is nil
+// if they are all whole columns.
+func splitTargets(ts []setTarget) (names []string, pos []int, paths [][]Indirection) {
+	for i, t := range ts {
+		names, pos = append(names, t.name), append(pos, t.pos)
+		if t.path != nil && paths == nil {
+			paths = make([][]Indirection, len(ts))
+		}
+		if paths != nil {
+			paths[i] = t.path
+		}
 	}
-	i := sort.Search(len(ls.toks), func(i int) bool { return ls.toks[i].Pos > open })
-	out := make([]int, 0, n)
-	for ; i < len(ls.toks) && len(out) < n; i += 2 {
-		out = append(out, ls.toks[i].Pos)
-	}
-	return out
+	return names, pos, paths
+}
+
+func subscriptStep(pos int, slice bool, lower, upper Expr) []Indirection {
+	return []Indirection{{Subscript: NewArraySubscriptExpr(pos, nil, slice, lower, upper)}}
+}
+
+func assignTo(t setTarget, e Expr) UpdateAssign {
+	return UpdateAssign{pos: t.pos, Column: t.name, Path: t.path, Expr: e}
+}
+
+func assignRow(pos int, ts []setTarget, e Expr) UpdateAssign {
+	a := UpdateAssign{pos: pos, Expr: e}
+	a.Columns, a.ColumnPos, a.ColumnPaths = splitTargets(ts)
+	return a
 }
 
 // quantifiedAny builds `x op ANY|SOME (...)` the way legacy does
@@ -2230,12 +2249,6 @@ func nonNilExprs(e []Expr) []Expr {
 		return []Expr{}
 	}
 	return e
-}
-
-// insertTarget is the target of `INSERT INTO t AS alias (cols)`: the list names the
-// columns of t, it is no list of aliases.
-func insertTarget(q qname, alias string, cols []string) (RangeVar, []string) {
-	return rangeVarFromName(q, alias), cols
 }
 
 // joinCheckTokens is legacy parseCheckExpr's capture: a PLAIN space join of the
@@ -3044,8 +3057,7 @@ func vacuumAt(pos int, v any) *VacuumStmt {
 type mergeAction struct {
 	kind    MergeActionKind
 	assigns []UpdateAssign
-	cols    []string
-	colPos  []int
+	cols    []setTarget
 	vals    []Expr
 
 	overriding OverridingKind
@@ -3058,7 +3070,7 @@ func applyMergeAction(c *MergeWhenClause, v any) {
 	}
 	c.Action = a.kind
 	c.UpdateAssigns = a.assigns
-	c.InsertColumns, c.InsertColumnPos = a.cols, a.colPos
+	c.InsertColumns, c.InsertColumnPos, c.InsertColumnPaths = splitTargets(a.cols)
 	c.InsertValues = a.vals
 	c.Overriding = a.overriding
 }

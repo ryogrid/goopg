@@ -12413,8 +12413,10 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 			return NewBoolDatum(a.BoolValue() || b.BoolValue()), nil
 		}
 
-	case "array_assign_subscript":
-		return evalArrayAssignSubscript(x, slot, ctx)
+	case "array_assign_subscript", "array_assign_slice":
+		return evalArrayAssign(x, slot, ctx)
+	case "field_store":
+		return evalFieldStore(x, slot, ctx)
 	case "array_subscript":
 		// Array element access: arr[idx] (1-based). Used for SQL a[N] syntax. M0097-0003.
 		// Returns the element as its natural type (int for integer arrays, else text).

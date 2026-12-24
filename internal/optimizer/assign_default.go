@@ -59,17 +59,13 @@ func defaultAssignments(set []parser.UpdateAssign, rel *catalog.Table, cat catal
 	out := slices.Clone(set)
 	for i := range out {
 		a := &out[i]
-		names := a.Columns
-		if len(names) == 0 {
-			names = []string{a.Column}
-		}
 		row, _ := a.Expr.(*parser.RowExpr)
 		if f, ok := a.Expr.(*parser.FuncCall); ok && len(a.Columns) > 0 && f.Name.Schema == "" && f.Name.Name == "row" && len(f.Args) > 0 {
 			row = parser.NewRowExpr(f.Pos(), f.Args) // ROW(...)
 			a.Expr = row
 		}
-		for j, name := range names {
-			c, ok := cat.LookupColumn(rel, name)
+		for j, to := range a.Targets() {
+			c, ok := cat.LookupColumn(rel, to.Column)
 			if !ok {
 				return set, nil // the analyzer or planner reports it
 			}
@@ -85,6 +81,9 @@ func defaultAssignments(set []parser.UpdateAssign, rel *catalog.Table, cat catal
 					return nil, err
 				}
 				continue
+			}
+			if to.Path != nil {
+				return nil, defaultInPart(to.Path, to.Pos)
 			}
 			def := defaultMarkerReplacement(cat, rel, c.Ordinal)
 			if len(a.Columns) == 0 {
