@@ -1,0 +1,12 @@
+-1827449972|3517450149442337454|-179335486
+t0|10|182
+t1|10|229
+t2|20|409
+1
+(7919,1)|1
+(15838,2)|1
+(23757,3)|1
+(31676,4)|1
+ERROR:  no partition of relation "rt" found for row
+DETAIL:  Partition key of the failing row contains (k) = ((5,1)).
+rt1|(3,3)

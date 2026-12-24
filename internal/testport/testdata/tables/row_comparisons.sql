@@ -1,0 +1,27 @@
+-- = and <> of two rows are comparisons of their elements (make_row_comparison_op).
+CREATE TABLE t (a int, b text, c numeric, PRIMARY KEY (a));
+INSERT INTO t VALUES (1, 'x', 1.5), (2, 'y', NULL), (3, NULL, 3);
+CREATE TABLE p (k int, v int) PARTITION BY LIST (k);
+CREATE TABLE p_1 PARTITION OF p FOR VALUES IN (1, 2);
+CREATE TABLE p_2 PARTITION OF p FOR VALUES IN (3, 4);
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) = (1, 2);
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE ROW(k, v) = ROW(1, 2) AND v > 0;
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) <> (1, 2);
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) < (1, 2);
+EXPLAIN (COSTS OFF) SELECT * FROM p JOIN t ON (p.k, p.v) = (t.a, 5);
+EXPLAIN (COSTS OFF) SELECT * FROM p WHERE (k, v) IS DISTINCT FROM (1, 2);
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM t WHERE (a, b) = (1, 'x');
+SELECT a, (a, b) = (1, 'x') AS eq, (a, b) <> (1, 'x') AS ne, (a, b, c) = (2, 'y', NULL) AS n FROM t ORDER BY a;
+SELECT a, ROW(a) = ROW(1) AS one, (a, (b, c)) = (1, ('x'::text, 1.5)) AS nested FROM t WHERE b IS NOT NULL ORDER BY a;
+SELECT a, count(*), (a, count(*)) = (1, 1) AS agg FROM t GROUP BY a HAVING (a, count(*)) <> (2, 1) ORDER BY a;
+SELECT a, (a, rank() OVER (ORDER BY a)) = (2, 2) AS win FROM t ORDER BY a;
+SELECT (1, 2) = (1, 2, 3);
+SELECT (1, 2) < (1, 2, 3);
+SELECT ROW() = ROW();
+SELECT ROW() IS DISTINCT FROM ROW();
+SELECT (1, NULL) IS DISTINCT FROM (1, NULL) AS a, (1, NULL) IS NOT DISTINCT FROM (1, 2) AS b, (1, 2) IS NOT DISTINCT FROM (1, 2) AS c;
+SELECT (1, 2) IS DISTINCT FROM (1, 2, 3);
+SELECT t1.a FROM t t1 JOIN t t2 ON (t1.*) = (t2.*) ORDER BY 1;
+PREPARE q (int, text) AS SELECT a FROM t WHERE (a, b) = ($1, $2);
+EXECUTE q (1, 'x');

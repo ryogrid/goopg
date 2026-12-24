@@ -957,6 +957,7 @@ type rangeBinding struct {
 	// column is the canonical reference. Prevents "column is ambiguous" errors
 	// when both join sides have the same column name. M0097-0003.
 	usingHidden []string
+	checked     []subqueryCheck
 	merged      []mergedColumn  // of FULL JOIN USING
 	joined      *joinedBindings // of the first binding of a FROM item
 	usingAs     []usingAlias    // the aliases that joins from here on give to USING
@@ -2111,10 +2112,10 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		if change == nil {
 			s = removeUselessSelfJoins(s, cat)
 		}
-		s = pushWhereQualsIntoGroupedItems(s, cat)
 		// M0146-0094: set_append_rel_size's push of the appendrel's
 		// restrictions into its UNION ALL members.
 		s = pushWhereQualsIntoUnionAllItems(s, cat, scope)
+		s = pushWhereQualsIntoSubqueries(s, cat, scope)
 		node, ctx, err = planFromClause(s, cat, plannerSet, scope)
 		if err != nil {
 			return nil, err
@@ -5595,6 +5596,9 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		vrv := rv
 		vrv.Schema, vrv.Name = "", ""
 		vrv.Subquery = tbl.View
+		if rv.ViewBody != nil {
+			vrv.Subquery, vrv.ViewBody = rv.ViewBody, nil
+		}
 		vrv.TableFunc = nil
 		vrv.TableSample = nil
 		vrv.Only = false
@@ -5686,6 +5690,11 @@ func planScanRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 				if t := readThrough(tbl, leaf); t != leaf {
 					leaves = slices.Clone(leaves)
 					leaves[i] = t
+				}
+			}
+			if len(leaves) == 1 && leaves[0].ForeignServerName != "" && !changesTree(cat, &rv, tbl) {
+				if t := inOrderOf(leaves[0], tbl); t != nil {
+					leaves = []*catalog.Table{t}
 				}
 			}
 			if len(leaves) == 1 && sameColumns(leaves[0].Columns, tbl.Columns) {
@@ -6368,6 +6377,26 @@ func sameColumns(a, b []catalog.Column) bool {
 	return true
 }
 
+// inOrderOf is the foreign table t with its columns in the order of parent. Its
+// rows come from the server column by column, so the scan can return them like
+// that, and the join search sees a foreign table and no projection. nil means
+// that this is not possible or not needed.
+func inOrderOf(t, parent *catalog.Table) *catalog.Table {
+	if sameColumns(t.Columns, parent.Columns) {
+		return nil
+	}
+	out := *t
+	out.Columns = make([]catalog.Column, len(parent.Columns))
+	for i, p := range parent.Columns {
+		at := slices.IndexFunc(t.Columns, func(c catalog.Column) bool { return !c.Dropped && c.Name == p.Name })
+		if at < 0 || p.Dropped || isVirtual(&t.Columns[at]) || isVirtual(&p) {
+			return nil
+		}
+		out.Columns[i] = t.Columns[at]
+	}
+	return &out
+}
+
 // buildInheritanceRemapProject wraps childScan in a Project that emits
 // columns in the same order as the parent table schema.  When a child
 // table has the same column order as the parent (the common case), a
@@ -6877,6 +6906,14 @@ func parserLimitNeeded(lim, off parser.Expr) bool {
 }
 
 func planSubqueryRangeVar(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
+	node, b, err := planSubqueryItem(rv, cat, sourceIdx, lateralCtx, ps, scope)
+	if err == nil {
+		b.checked = checksOf(rv, b, node, cat, ps)
+	}
+	return node, b, err
+}
+
+func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, lateralCtx *resolveContext, ps PlannerSettings, scope *rtableScope) (Node, rangeBinding, error) {
 	// M0146-0015i: PG limits sibling FROM-item visibility to explicitly
 	// LATERAL items (and implicitly-lateral table functions); a non-LATERAL
 	// derived table or VALUES reached past earlier comma items gets a
@@ -9917,7 +9954,7 @@ func collectWindowCalls(s *parser.SelectStmt) ([]*parser.FuncCall, error) {
 	seen := map[string]struct{}{}
 	out := make([]*parser.FuncCall, 0)
 	visit := func(e parser.Expr) error {
-		return walkExprForWindows(e, func(fc *parser.FuncCall) error {
+		return walkExpr(e, func(fc *parser.FuncCall) error {
 			if fc.Over == nil {
 				return nil
 			}
@@ -10245,81 +10282,6 @@ func windowFrameKey(fr *parser.WindowFrame) string {
 		b.WriteString(parserExprKey(fr.EndOffset))
 	}
 	return b.String()
-}
-
-func walkExprForWindows(e parser.Expr, fn func(*parser.FuncCall) error) error {
-	switch x := e.(type) {
-	case *parser.BinaryOp:
-		if err := walkExprForWindows(x.Left, fn); err != nil {
-			return err
-		}
-		return walkExprForWindows(x.Right, fn)
-	case *parser.UnaryOp:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.CastExpr:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.ExtractExpr:
-		return walkExprForWindows(x.Source, fn)
-	case *parser.CaseExpr:
-		if x.Operand != nil {
-			if err := walkExprForWindows(x.Operand, fn); err != nil {
-				return err
-			}
-		}
-		for _, w := range x.Whens {
-			if err := walkExprForWindows(w.When, fn); err != nil {
-				return err
-			}
-			if err := walkExprForWindows(w.Then, fn); err != nil {
-				return err
-			}
-		}
-		if x.Else != nil {
-			return walkExprForWindows(x.Else, fn)
-		}
-		return nil
-	case *parser.IsNullExpr:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.IsBoolExpr:
-		return walkExprForWindows(x.Operand, fn)
-	case *parser.IsDistinctFromExpr:
-		if err := walkExprForWindows(x.Left, fn); err != nil {
-			return err
-		}
-		return walkExprForWindows(x.Right, fn)
-	case *parser.InExpr:
-		if err := walkExprForWindows(x.Operand, fn); err != nil {
-			return err
-		}
-		for _, v := range x.List {
-			if err := walkExprForWindows(v, fn); err != nil {
-				return err
-			}
-		}
-		return nil
-	case *parser.FuncCall:
-		if err := fn(x); err != nil {
-			return err
-		}
-		for _, a := range x.Args {
-			if err := walkExprForWindows(a, fn); err != nil {
-				return err
-			}
-		}
-		if x.Over != nil {
-			for _, p := range x.Over.PartitionBy {
-				if err := walkExprForWindows(p, fn); err != nil {
-					return err
-				}
-			}
-			for _, o := range x.Over.OrderBy {
-				if err := walkExprForWindows(o.Expr, fn); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
 }
 
 // pruneUselessGroupByColumns is PostgreSQL's remove_useless_groupby_columns
@@ -11434,6 +11396,11 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterAggregate(tree, agg)
+		}
 		lv, err := resolveExprAfterAggregate(x.Left, agg)
 		if err != nil {
 			return nil, err
@@ -11521,6 +11488,11 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		}
 		return &ColumnRef{pos: x.Pos(), Index: idx, Name: agg.output.schema[idx].Name, Type: agg.output.schema[idx].Type}, nil
 	case *parser.BinaryOp:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterAggregate(tree, agg)
+		}
 		l, err := resolveExprAfterAggregate(x.Left, agg)
 		if err != nil {
 			return nil, err
@@ -11697,10 +11669,16 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterAggregate(e, agg) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
+	case *parser.ArraySubscriptExpr:
+		c, err := resolvedOperands(x, func(a parser.Expr) (Expr, error) { return resolveExprAfterAggregate(a, agg) })
+		if err != nil {
+			return nil, err
+		}
+		return resolveExpr(c, agg.input)
 	case *parser.ArrayConstructorExpr:
 		// ARRAY[e1, e2, ...] after GROUP BY — resolve each element
 		// through the post-aggregate surface (so group-by columns
@@ -11819,6 +11797,11 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 	}
 	switch x := e.(type) {
 	case *parser.BinaryOp:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterWindow(tree, win)
+		}
 		l, err := resolveExprAfterWindow(x.Left, win)
 		if err != nil {
 			return nil, err
@@ -11958,7 +11941,7 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExprAfterWindow(e, win) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -11995,6 +11978,11 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExprAfterWindow(tree, win)
+		}
 		lv, err := resolveExprAfterWindow(x.Left, win)
 		if err != nil {
 			return nil, err
@@ -12006,7 +11994,69 @@ func resolveExprAfterWindow(e parser.Expr, win *windowSurface) (Expr, error) {
 		lv, rv = coerceTimestampOperands(lv, rv)
 		return &IsDistinctFromExpr{pos: x.Pos(), Left: lv, Right: rv, Negated: x.Negated}, nil
 	}
+	if c, err := resolvedOperands(e, func(a parser.Expr) (Expr, error) { return resolveExprAfterWindow(a, win) }); c != nil || err != nil {
+		if err != nil {
+			return nil, err
+		}
+		return resolveExpr(c, win.input)
+	}
 	return resolveExprForWindowInput(e, win.input, win.agg)
+}
+
+// resolvedOperands copies e with its operands resolved, for the expressions that
+// need nothing else from the surface they are read from. It is nil for others.
+func resolvedOperands(e parser.Expr, resolve func(parser.Expr) (Expr, error)) (parser.Expr, error) {
+	var err error
+	operand := func(a parser.Expr) parser.Expr {
+		if a == nil || err != nil {
+			return a
+		}
+		v, verr := resolve(a)
+		if verr != nil {
+			err = verr
+			return a
+		}
+		return &starItem{Expr: a, value: v}
+	}
+	all := func(in []parser.Expr) []parser.Expr {
+		out := make([]parser.Expr, len(in))
+		for i, a := range in {
+			out[i] = operand(a)
+		}
+		return out
+	}
+	switch x := e.(type) {
+	case *parser.ArrayConstructorExpr:
+		c := *x
+		c.Elements = all(x.Elements)
+		return &c, err
+	case *parser.RowExpr:
+		c := *x
+		c.Elems = all(x.Elems)
+		return &c, err
+	case *parser.CollateExpr:
+		c := *x
+		c.Operand = operand(x.Operand)
+		return &c, err
+	case *parser.LikeEscapePattern:
+		c := *x
+		c.Pattern, c.Escape = operand(x.Pattern), operand(x.Escape)
+		return &c, err
+	case *parser.FieldSelect:
+		c := *x
+		c.Arg = operand(x.Arg)
+		return &c, err
+	case *parser.ArraySubscriptExpr:
+		c := *x
+		c.Index, c.Upper = operand(x.Index), operand(x.Upper)
+		if inner, ok := x.Base.(*parser.ArraySubscriptExpr); ok && err == nil { // all subscripts are one call
+			c.Base, err = resolvedOperands(inner, resolve)
+		} else {
+			c.Base = operand(x.Base)
+		}
+		return &c, err
+	}
+	return nil, nil
 }
 
 func resolveTargetsAfterWindow(targets []parser.ResTarget, win *windowSurface) ([]Expr, Schema, error) {
@@ -12366,7 +12416,7 @@ func exprHasUserAggregate(e parser.Expr, cat catalog.Catalog) bool {
 
 func parserExprHasWindowFunc(e parser.Expr) bool {
 	found := false
-	_ = walkExprForWindows(e, func(fc *parser.FuncCall) error {
+	_ = walkExpr(e, func(fc *parser.FuncCall) error {
 		if fc.Over != nil {
 			found = true
 		}
@@ -19855,6 +19905,72 @@ func rowInListAsBooleanTree(x *parser.InExpr) (parser.Expr, bool, error) {
 	return out, true, nil
 }
 
+// rowComparisonAsBooleanTree is make_row_comparison_op (parse_expr.c) for `=` and
+// `<>`: ROW(a, b) = ROW(1, 2) is a = 1 AND b = 2, so that each part can use an
+// index, prune partitions or be sent to a foreign server. A row in a row is
+// compared as a record. IS DISTINCT FROM is make_row_distinct_op. nil means that
+// x is no such comparison.
+func rowComparisonAsBooleanTree(x parser.Expr) (parser.Expr, error) {
+	var left, right parser.Expr
+	var pair func(l, r parser.Expr) parser.Expr
+	combine, distinct := parser.OpAnd, false
+	switch x := x.(type) {
+	case *parser.BinaryOp:
+		switch x.Op {
+		case parser.OpNe:
+			combine = parser.OpOr
+		case parser.OpEq, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+		default:
+			return nil, nil
+		}
+		left, right = x.Left, x.Right
+		pair = func(l, r parser.Expr) parser.Expr { return parser.NewBinaryOp(x.Pos(), x.Op, l, r) }
+	case *parser.IsDistinctFromExpr:
+		if distinct = true; !x.Negated {
+			combine = parser.OpOr
+		}
+		left, right = x.Left, x.Right
+		pair = func(l, r parser.Expr) parser.Expr { return parser.NewIsDistinctFromExpr(x.Pos(), l, r, x.Negated) }
+	default:
+		return nil, nil
+	}
+	l, ok := rowConstructorElems(left)
+	r, okR := rowConstructorElems(right)
+	if !ok || !okR {
+		return nil, nil
+	}
+	nested := false
+	for _, e := range slices.Concat(l, r) {
+		switch e.(type) {
+		case *parser.StarExpr, *parser.IndirectionStar:
+			return nil, nil // the number of elements is not known
+		}
+		_, row := rowConstructorElems(e)
+		nested = nested || row
+	}
+	if len(l) != len(r) {
+		return nil, &PlanError{Pos: x.Pos(), Code: "42601", Message: "unequal number of entries in row expressions"}
+	}
+	if len(l) == 0 {
+		if distinct {
+			return nil, nil
+		}
+		return nil, &PlanError{Pos: x.Pos(), Code: "0A000", Message: "cannot compare rows of zero length"}
+	}
+	if b, ok := x.(*parser.BinaryOp); nested || ok && len(l) > 1 && b.Op != parser.OpEq && b.Op != parser.OpNe {
+		return nil, nil
+	}
+	var out parser.Expr
+	for i := range l {
+		c := pair(l[i], r[i])
+		if out != nil {
+			c = parser.NewBinaryOp(x.Pos(), combine, out, c)
+		}
+		out = c
+	}
+	return out, nil
+}
+
 // rowConstructorElems returns the fields of a row constructor: the implicit
 // `(a, b)` (parser.RowExpr) or the explicit `ROW(a, b)`, which the grammar
 // builds as a plain call named row (pg_grammar.y implicit_row note).
@@ -20547,6 +20663,11 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		return r, err
 	case *parser.BinaryOp:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExpr(tree, ctx)
+		}
 		l, err := resolveExpr(x.Left, ctx)
 		if err != nil {
 			return nil, err
@@ -20767,7 +20888,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if err := coerceCommonTypeArgs(fc); err != nil {
 			return nil, err
 		}
-		if err := jsonFunctionArgs(fc); err != nil {
+		if err := jsonFunctionArgs(fc, x, func(e parser.Expr) (Expr, error) { return resolveExpr(e, ctx) }); err != nil {
 			return nil, err
 		}
 		return fc, nil
@@ -20842,6 +20963,11 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		}
 		return &IsBoolExpr{pos: x.Pos(), Operand: operand, TestTrue: x.TestTrue, TestFalse: x.TestFalse, Negated: x.Negated}, nil
 	case *parser.IsDistinctFromExpr:
+		if tree, err := rowComparisonAsBooleanTree(x); err != nil {
+			return nil, err
+		} else if tree != nil {
+			return resolveExpr(tree, ctx)
+		}
 		lv, err := resolveExpr(x.Left, ctx)
 		if err != nil {
 			return nil, err
