@@ -654,6 +654,31 @@ func (u *pathkeyUsefulness) equivalentWithin(a, b Expr) bool {
 	return ida >= 0 && ida == idb
 }
 
+// dropRedundant is make_pathkeys_for_sortclauses' use of pathkey_is_redundant for
+// equivalence classes: a key that equals an earlier one on every row of the rel
+// orders nothing.
+func (u *pathkeyUsefulness) dropRedundant(keys []PathKey) []PathKey {
+	if u == nil || len(u.classMembers) == 0 {
+		return keys
+	}
+	var out []PathKey
+	for i, k := range keys {
+		redundant := slices.ContainsFunc(keys[:i], func(e PathKey) bool {
+			return !e.GroupingNulled && !k.GroupingNulled && u.equivalentWithin(e.Expr, k.Expr)
+		})
+		if redundant && out == nil {
+			out = slices.Clone(keys[:i])
+		}
+		if !redundant && out != nil {
+			out = append(out, k)
+		}
+	}
+	if out == nil {
+		return keys
+	}
+	return out
+}
+
 // countContainedIn is pathkeys_count_contained_in over this rel's classes:
 // the leading keys of required that keys satisfy, each by an equal key or by
 // one on another member of an equivalence class the rel enforces

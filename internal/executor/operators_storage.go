@@ -3733,10 +3733,11 @@ func indexScanPredicate(ix *optimizer.IndexScan) optimizer.Expr {
 		}
 		keys := make([]optimizer.Expr, 0, len(ix.SAOPKeys))
 		keys = append(keys, ix.SAOPKeys...)
-		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys}
+		quantified := optimizer.SAOPArrayKey(keys)
+		var in optimizer.Expr = &optimizer.InExpr{Operand: ref, List: keys, Quantified: quantified}
 		if ix.SAOPOp != parser.OpUnknown && ix.SAOPOp != parser.OpEq {
 			// M0148-0001c3a4 (a): `col op ANY (keys)`.
-			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp}
+			in = &optimizer.InExpr{Operand: ref, List: keys, AnyOp: ix.SAOPOp, Quantified: quantified}
 		}
 		if combined == nil {
 			combined = in

@@ -1141,10 +1141,11 @@ func (o *bitmapHeapScanOp) fetchOneTupleLocked(block storage.BlockNumber, offset
 		}
 	}
 
-	return o.emitRow(block, offset), read, nil
+	return o.emitRow(block, liveSlot), read, nil
 }
 
-// emitRow builds the output slot for a fetched tuple at (block, offset).
+// emitRow builds the output slot for a fetched tuple at (block, offset), the
+// place of the version itself and not of its HOT chain's root.
 // Two stampings make the op a full sibling of seqScanOp/indexScanOp for
 // rowmark (FOR UPDATE) TID surfacing:
 //

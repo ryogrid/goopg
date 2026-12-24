@@ -12,6 +12,7 @@ import (
 
 func TestSemiAdmissionFilesPricedNLI(t *testing.T) {
 	cp := defaultCostParams()
+	cp.enableMergeJoin = false // cheaper here, so the nested loop would not be offered
 	a, b := relsetOf(0), relsetOf(1)
 
 	outer := scanRel(a, 10000, 100)

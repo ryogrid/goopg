@@ -1129,6 +1129,8 @@ func (nm *explainNames) resolvedColumn(n optimizer.Node, idx int, requireSetOp b
 			n = p.Child
 		case *optimizer.Sort:
 			n = p.Child
+		case *optimizer.IncrementalSort:
+			n = p.Child
 		case *optimizer.Gather:
 			n = p.Child
 		case *optimizer.GatherMerge:

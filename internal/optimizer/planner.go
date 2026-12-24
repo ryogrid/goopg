@@ -817,7 +817,8 @@ type resolveContext struct {
 	// and for the same reason: the ORDER BY / GROUP BY clauses are not
 	// resolved into SortKeys until far below the search. Empty in every
 	// context that is not a top-level FROM clause.
-	queryPathkeys []PathKey
+	queryPathkeys    []PathKey
+	queryPathkeysCut bool // the statement wants more (queryPathkeySets.cut)
 	// groupPathkeys / distinctPathkeys are `PlannerInfo.group_pathkeys` and
 	// `distinct_pathkeys`, from the same derivation (M0146-0223):
 	// truncate_useless_pathkeys keeps a join ordering that either can use,
@@ -13389,7 +13390,13 @@ func trySAOPIndexScan(ix *parser.InExpr, tbl *catalog.Table, ctx *resolveContext
 		if err != nil {
 			return nil, false, nil
 		}
-		if _, isParam := rk.(*ParamRef); !isSAOPProbeElement(rk) || isParam && ix.Quantified && !ix.SplicedArray {
+		if runtimeArrayOperand(&InExpr{Quantified: ix.Quantified, SplicedArray: ix.SplicedArray, List: []Expr{rk}}) && len(ix.List) == 1 {
+			if keys, ok = saopArrayKey(catalog.Column{Type: col.Type}, rk); !ok {
+				return nil, false, nil
+			}
+			break
+		}
+		if !isSAOPProbeElement(rk) {
 			return nil, false, nil
 		}
 		if _, isStr := rk.(*StringConst); isStr {

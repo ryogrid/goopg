@@ -2,7 +2,6 @@ package executor
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"math"
 	"strings"
@@ -655,28 +654,13 @@ func sqlExprUsesColumn(expr, column string) bool {
 // removeColumnStatistics deletes the column's pg_statistic rows
 // (RemoveStatistics, heap.c).
 func removeColumnStatistics(ctx *Context, relid uint32, attnum int16) error {
-	return removeStatisticsRows(ctx, relid, func(n int16) bool { return n == attnum })
+	return removeStatisticsRows(ctx, relid, func(n int16, _ bool) bool { return n == attnum })
 }
 
 // removeStatisticsFrom deletes the pg_statistic rows of the columns numbered
 // from and up.
 func removeStatisticsFrom(ctx *Context, relid uint32, from int16) error {
-	return removeStatisticsRows(ctx, relid, func(n int16) bool { return n >= from })
-}
-
-func removeStatisticsRows(ctx *Context, relid uint32, column func(attnum int16) bool) error {
-	if !catalogHeapSyncAvailable(ctx) {
-		return nil
-	}
-	if err := ctx.MaterializeWriterXID(); err != nil {
-		return err
-	}
-	rel := storage.RelFileNode{DBOid: tableCatalogHeapDBOid(ctx), RelOid: catalog.StatisticRelationId, Fork: storage.MainFork}
-	stampCatalogRows(ctx, rel, ctx.Tx.XID, func(data []byte) bool {
-		return len(data) >= 6 && binary.LittleEndian.Uint32(data) == relid &&
-			column(int16(binary.LittleEndian.Uint16(data[4:])))
-	})
-	return nil
+	return removeStatisticsRows(ctx, relid, func(n int16, _ bool) bool { return n >= from })
 }
 
 // copyRelationPages appends all pages of from to the empty relation to

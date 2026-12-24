@@ -1022,8 +1022,12 @@ func (ctx *Context) saopWindows(sp saopProbeSpec, tree *nbtree.BTree, outerSlot 
 		parts []indexProbeKeyPart
 		key   []byte
 	}
-	elems := make([]saopElem, 0, len(sp.elems))
-	for _, ke := range sp.elems {
+	elemExprs, err := ctx.saopArrayElems(*col, sp.elems, outerSlot)
+	if err != nil {
+		return nil, err
+	}
+	elems := make([]saopElem, 0, len(elemExprs))
+	for _, ke := range elemExprs {
 		v, err := evalExprSlot(ke, outerSlot, ctx)
 		if err != nil {
 			return nil, err

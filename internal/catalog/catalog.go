@@ -63,30 +63,30 @@ var AdvisoryLockRowsFunc func() [][]string
 // M0100-0006b.
 var VirtualSpecLockRowsFunc func() [][]string
 
-// UserTableTriggerStatsFunc is optionally set by the executor to supply the
-// autovacuum-trigger counters for one relation OID: (nDeadTup,
-// nModSinceAnalyze, nInsSinceVacuum) as decimal strings. pg_stat_user_tables
-// renders "0" for every column when unset or when the function reports an
-// absent relation. Kept here (not executor-side) because the view rows are
-// built in this package; the executor owns the live counters.
-var UserTableTriggerStatsFunc func(oid uint32) (dead, mod, ins string)
+// TableActivity is what the cumulative statistics have about a table
+// (PgStat_StatTabEntry). A zero time is one that never was.
+type TableActivity struct {
+	SeqScan, SeqTupRead                                                int64
+	Inserted, Updated, Deleted                                         int64
+	Live, Dead, ModSinceAnalyze, InsSinceVacuum                        int64
+	VacuumCount, AutovacuumCount, AnalyzeCount, AutoanalyzeCount       int64
+	LastSeqScan, LastVacuum, LastAutovacuum, LastAnalyze, LastAutoanalyze time.Time
+}
 
-// UserTableVacuumCountFunc is optionally set by the executor to supply
-// pg_stat_*_tables.vacuum_count (pg_stat_get_vacuum_count): the count VACUUM
-// writes into the shared table entry at once (pgstat_report_vacuum), visible
-// to every session. M0149-0033e.
-var UserTableVacuumCountFunc func(oid uint32) string
+// TableStatsFunc, set by the executor, gives the statistics of a table for
+// pg_stat_*_tables.
+var TableStatsFunc func(dbOid, oid uint32) TableActivity
 
 // IndexScanStatsFunc is optionally set by the executor to supply an index's
 // cumulative scan count (pg_stat_get_numscans(indexrelid), the
 // pg_stat_all_indexes.idx_scan column). nil renders 0. M0149-0054a.
-var IndexScanStatsFunc func(oid uint32) int64
+var IndexScanStatsFunc func(dbOid, oid uint32) int64
 
-func indexScanCount(oid uint32) string {
+func indexScanCount(dbOid, oid uint32) string {
 	if IndexScanStatsFunc == nil {
 		return "0"
 	}
-	return strconv.FormatInt(IndexScanStatsFunc(oid), 10)
+	return strconv.FormatInt(IndexScanStatsFunc(dbOid, oid), 10)
 }
 
 // RelAllVisibleFunc is optionally set by initdb/bootstrap to report the
@@ -988,7 +988,7 @@ type Table struct {
 	// guards whether the option was specified. When set, pg_class.reloptions
 	// gains the text[] element `autovacuum_enabled=true|false`, which pg_dump
 	// renders back as `WITH (autovacuum_enabled='true'|'false')`. Also consumed
-	// at runtime by internal/autovacuum.Launcher.needsVacuum/needsAnalyze (M0086),
+	// at runtime by executor.AutovacuumNeeds (M0086),
 	// mirroring autovacuum.c's relation_needs_vacanalyze: an explicit `false`
 	// disables both, except anti-wraparound forcing still overrides it.
 	// M0110-0001 (DU-002 slice 196).
@@ -9589,14 +9589,8 @@ func isSystemStatSchema(schema string) bool {
 // PGStatTablesRowsForDBOid builds the pg_stat_all_tables / pg_stat_user_tables /
 // pg_stat_sys_tables row set for one database, scoped by `scope`. It mirrors
 // upstream's view (system_views.sql: SELECT over pg_class LEFT JOIN pg_index,
-// relkind IN ('r','t','m','p')) but goopg has no incremental pgstat mutation
-// counters (no PgStat_StatTabEntry), so every per-tuple/scan counter is a
-// faithful 0 and every last_* timestamp is NULL — the same honest-0/NULL shape
-// pg_stat_io uses for the I/O cells goopg does not track. The three real cells
-// are relid / schemaname / relname; n_live_tup is backed by the table's
-// ANALYZE-persisted live-tuple estimate (reltuples, TableStats.RowCount), the
-// best available signal absent a live counter. See docs/design/
-// 0122-0003-pg-stat-user-tables.md.
+// relkind IN ('r','t','m','p')). The counters come from TableStatsFunc; those of
+// index scans and of HOT updates are 0, goopg does not count them.
 //
 // Only ordinary tables ('r'), materialized views ('m') and partitioned parents
 // ('p') are emitted — the same user-relation set PGClassRowsForDBOid surfaces.
@@ -9643,46 +9637,44 @@ func (c *InMemory) PGStatTablesRowsForDBOid(dbOid uint32, scope StatTableScope) 
 				continue
 			}
 		}
-		nLiveTup := "0"
-		if t.Stats != nil {
-			nLiveTup = strconv.FormatInt(t.Stats.RowCount, 10)
+		var st TableActivity
+		if TableStatsFunc != nil {
+			st = TableStatsFunc(dbOid, t.OID)
 		}
-		deadTup, modSince, insSince := "0", "0", "0"
-		if UserTableTriggerStatsFunc != nil {
-			deadTup, modSince, insSince = UserTableTriggerStatsFunc(t.OID)
+		n := func(v int64) string { return strconv.FormatInt(v, 10) }
+		at := func(t time.Time) string {
+			if t.IsZero() {
+				return VirtualNull
+			}
+			return t.UTC().Format("2006-01-02 15:04:05.999999-07")
 		}
-		vacuumCount := "0"
-		if UserTableVacuumCountFunc != nil {
-			vacuumCount = UserTableVacuumCountFunc(t.OID)
-		}
-		N := VirtualNull
 		out = append(out, []string{
 			strconv.Itoa(int(t.OID)), // 0:  relid
 			schema,                   // 1:  schemaname
 			t.Name,                   // 2:  relname
-			"0",                      // 3:  seq_scan
-			N,                        // 4:  last_seq_scan
-			"0",                      // 5:  seq_tup_read
+			n(st.SeqScan),            // 3:  seq_scan
+			at(st.LastSeqScan),       // 4:  last_seq_scan
+			n(st.SeqTupRead),         // 5:  seq_tup_read
 			"0",                      // 6:  idx_scan
-			N,                        // 7:  last_idx_scan
+			VirtualNull,              // 7:  last_idx_scan
 			"0",                      // 8:  idx_tup_fetch
-			"0",                      // 9:  n_tup_ins
-			"0",                      // 10: n_tup_upd
-			"0",                      // 11: n_tup_del
+			n(st.Inserted),           // 9:  n_tup_ins
+			n(st.Updated),            // 10: n_tup_upd
+			n(st.Deleted),            // 11: n_tup_del
 			"0",                      // 12: n_tup_hot_upd
 			"0",                      // 13: n_tup_newpage_upd
-			nLiveTup,                 // 14: n_live_tup (reltuples estimate)
-			deadTup,                  // 15: n_dead_tup
-			modSince,                 // 16: n_mod_since_analyze
-			insSince,                 // 17: n_ins_since_vacuum
-			N,                        // 18: last_vacuum
-			N,                        // 19: last_autovacuum
-			N,                        // 20: last_analyze
-			N,                        // 21: last_autoanalyze
-			vacuumCount,              // 22: vacuum_count
-			"0",                      // 23: autovacuum_count
-			"0",                      // 24: analyze_count
-			"0",                      // 25: autoanalyze_count
+			n(st.Live),               // 14: n_live_tup
+			n(st.Dead),               // 15: n_dead_tup
+			n(st.ModSinceAnalyze),    // 16: n_mod_since_analyze
+			n(st.InsSinceVacuum),     // 17: n_ins_since_vacuum
+			at(st.LastVacuum),        // 18: last_vacuum
+			at(st.LastAutovacuum),    // 19: last_autovacuum
+			at(st.LastAnalyze),       // 20: last_analyze
+			at(st.LastAutoanalyze),   // 21: last_autoanalyze
+			n(st.VacuumCount),        // 22: vacuum_count
+			n(st.AutovacuumCount),    // 23: autovacuum_count
+			n(st.AnalyzeCount),       // 24: analyze_count
+			n(st.AutoanalyzeCount),   // 25: autoanalyze_count
 		})
 	}
 	return out
@@ -9822,7 +9814,7 @@ func (c *InMemory) PGStatIndexesRowsForDBOid(dbOid uint32, scope StatTableScope)
 			schema,                     // 2: schemaname (parent table schema)
 			t.Name,                     // 3: relname (parent table name)
 			idx.Name,                   // 4: indexrelname
-			indexScanCount(idx.OID),    // 5: idx_scan
+			indexScanCount(dbOid, idx.OID), // 5: idx_scan
 			VirtualNull,                // 6: last_idx_scan
 			"0",                        // 7: idx_tup_read
 			"0",                        // 8: idx_tup_fetch
@@ -11382,10 +11374,6 @@ func (c *InMemory) registerSystemTables() {
 	// below scopes to DefaultDBOid; the live, per-connection database-scoped row
 	// set is built by executor.fetchStatTablesRows and swapped in at Open time
 	// (valuesOp.Open's pg_stat_*_tables cases), mirroring the pg_stat_io wiring.
-	// goopg has no incremental pgstat mutation counters, so every per-tuple/scan
-	// counter is a faithful 0 and every last_* timestamp is NULL; relid /
-	// schemaname / relname are real and n_live_tup is the ANALYZE reltuples
-	// estimate. See docs/design/0122-0003-pg-stat-user-tables.md.
 	statTablesColumns := func() []Column {
 		return []Column{
 			{Name: "relid", Type: Type{Name: "oid"}, Ordinal: 0},

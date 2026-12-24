@@ -1,177 +1,53 @@
 # REF-023: Autovacuum
 
-## Overview
+Autovacuum runs `VACUUM` and `ANALYZE` by itself, in every database, where enough rows
+have changed or where transaction ids are getting old. It follows `autovacuum.c`.
 
-Autovacuum automatically runs VACUUM and ANALYZE on tables based on configurable trigger thresholds. It prevents table bloat and keeps planner statistics up to date without manual intervention.
+## Parts
 
-## goopg Implementation
+| goopg | PostgreSQL |
+|---|---|
+| `internal/postmaster/autovacuum/launcher.go`: `Launcher` | `AutoVacLauncherMain`, `rebuild_database_list`, `do_start_worker` |
+| `internal/executor/autovacuum.go`: `AutovacuumWorker`, `AutovacuumNeeds` | `do_autovacuum`, `relation_needs_vacanalyze` |
+| `internal/executor/vacuum_relation.go`: `vacuumRelation` | `heap_vacuum_rel`; `VACUUM` uses it too |
+| `internal/commands/vacuum/delay.go`: `Delay` | `vacuum_delay_point` |
+| `internal/executor/pgstat_relations.go` | `pgstat_relation.c` |
 
-**Package:** `internal/autovacuum/`
+## The launcher
 
-### Key Types
+- It keeps the databases that have statistics, that is, that a session has used, in a list
+  and starts a worker for one of them so that each gets its turn within
+  `autovacuum_naptime`.
+- A database whose `datfrozenxid` or `datminmxid` is too old comes first, also if it has
+  no statistics, and with `autovacuum = off`.
+- At most `autovacuum_max_workers` workers run at a time. Several can work in one
+  database, but not on the same table.
+- The settings are read again after a reload.
 
-- `Launcher` — periodic ticker that evaluates each table and
-  dispatches vacuum/analyze workers.
-- `vacuum.Vacuum` — scans all heap pages, reclaims dead tuples,
-  and updates visibility.
-- `vacuum.Analyze` — scans a sample of heap pages to estimate
-  row count and per-column null fraction.
+## A worker
 
-### Launcher Lifecycle
+It goes through the tables, materialized views and catalogs of its database. The counters
+of `pg_stat_all_tables` and `pg_class.reltuples` give the need:
 
-```
-Launcher.Run(ctx)
-  ├─ ticker fires every NapInterval (default 60s)
-  ├─ Load all user tables from catalog
-  ├─ For each table:
-  │    ├─ If lastVacuumAge > MinVacuumAge → VACUUM
-  │    └─ If lastAnalyzeAge > MinAnalyzeAge → ANALYZE
-  └─ Sleep until next tick
-```
+| | when |
+|---|---|
+| `VACUUM` | dead rows > `autovacuum_vacuum_threshold` + `..._scale_factor` × reltuples, at most `autovacuum_vacuum_max_threshold` |
+| `VACUUM` | inserted rows > `autovacuum_vacuum_insert_threshold` + `..._insert_scale_factor` × reltuples × share of pages that are not frozen |
+| `VACUUM` against wraparound | `relfrozenxid` older than `autovacuum_freeze_max_age`, `relminmxid` older than `autovacuum_multixact_freeze_max_age` |
+| `ANALYZE` | changed rows > `autovacuum_analyze_threshold` + `..._analyze_scale_factor` × reltuples |
 
-### Trigger Policy
+The storage parameters `autovacuum_*` of a table replace the settings.
+`autovacuum_enabled = off` does not turn off the `VACUUM` against wraparound.
 
-goopg's autovacuum uses time-based throttling:
-- `MinVacuumAge` (default 5 min) — minimum time between vacuums.
-- `MinAnalyzeAge` (default 5 min) — minimum time between analyzes.
-- Tables with `Stats == nil || RowCount == 0` are skipped.
+The worker skips a table that somebody has locked, and gives up one that somebody else waits
+for longer than `deadlock_timeout`, unless it works against wraparound.
+`autovacuum_vacuum_cost_delay` and `..._cost_limit` slow it down; workers share the limit.
+`log_autovacuum_min_duration` logs what was done, and `pg_stat_activity` shows the launcher
+and the workers.
 
-PostgreSQL uses threshold + scale-factor triggers:
-- `autovacuum_vacuum_threshold` (default 50 tuples).
-- `autovacuum_vacuum_scale_factor` (default 0.2 = 20% of rows).
-- `autovacuum_analyze_threshold` (default 50 tuples).
-- `autovacuum_analyze_scale_factor` (default 0.1 = 10% of rows).
+## Differences from PostgreSQL
 
-### Vacuum
-
-`vacuum.Vacuum` iterates every block of the relation:
-
-1. For each block:
-   - Pin the buffer page.
-   - Collect dead heap slots (tuples with `xmax < OldestXmin`).
-   - Reclaim dead slots via `VacuumHeapPageBySlots`.
-   - Mark dirty + WAL-log the vacuum.
-2. Return `Stats` (pages visited, live tuples, dead tuples).
-
-### Analyze
-
-`vacuum.Analyze` walks every block and counts visible tuples:
-
-1. Begin a ReadCommitted transaction.
-2. For each block:
-   - Pin the page.
-   - Count visible tuples (filtered by the snapshot).
-   - Compute average tuple width.
-3. Store `TableStats` (row count, pages, avg width) via
-   `catalog.SetTableStats`.
-
-## PostgreSQL Implementation (Deep Dive)
-
-### Cost-Based Delay
-
-PostgreSQL throttles autovacuum I/O via a cost-based delay
-system:
-
-1. Each vacuum operation has a **cost** (per page read = 1,
-   per page dirtied = 20, per page written during FPI = 10).
-2. When the accumulated cost exceeds
-   `autovacuum_vacuum_cost_limit` (default 200), vacuum sleeps
-   for `autovacuum_vacuum_cost_delay` (default 2 ms).
-3. The sleep is distributed across the vacuum operation (every
-   few pages).
-
-This prevents autovacuum from saturating the disk and impacting
-concurrent queries.
-
-goopg does not implement cost-based delay. Vacuum runs at full
-speed, which can cause I/O spikes.
-
-### Anti-Wraparound Autovacuum
-
-PostgreSQL tracks `relfrozenxid` per table — the oldest XID
-that has not been frozen. When `age(relfrozenxid)` exceeds
-`autovacuum_freeze_max_age` (default 200 million), a compulsory
-anti-wraparound vacuum is triggered, even if autovacuum is
-disabled for the table.
-
-The anti-wraparound vacuum freezes all tuples older than the
-freeze horizon, allowing the XID space to be reused.
-
-goopg does the same, and takes the database with the oldest
-`datfrozenxid` as a whole if that is too old.
-
-### Per-Table Storage Parameters
-
-PostgreSQL allows per-table configuration of autovacuum via
-storage parameters:
-
-```sql
-ALTER TABLE t SET (autovacuum_enabled = false);
-ALTER TABLE t SET (autovacuum_vacuum_threshold = 1000);
-ALTER TABLE t SET (autovacuum_vacuum_scale_factor = 0.1);
-```
-
-Parameters override the global GUC defaults for that table.
-goopg does not support per-table autovacuum parameters.
-
-### Worker Process Pool
-
-PostgreSQL's autovacuum launcher (`autovacuum.c`) spawns
-dedicated worker processes (`autovacuum worker`). Each worker
-is a separate OS process that:
-
-1. Is assigned the next table to vacuum/analyze.
-2. Opens its own database connection.
-3. Performs the vacuum/analyze.
-4. Exits when done.
-
-The launcher limits the number of concurrent workers via
-`autovacuum_max_workers` (default 3).
-
-goopg's autovacuum runs in the launcher's goroutine directly
-(serial, no worker pool).
-
-### Dead-Tuple Tracking
-
-PostgreSQL tracks the number of dead tuples per table via the
-statistics collector (`pg_stat_user_tables.n_dead_tup`). This
-counter is incremented on UPDATE/DELETE and reset on VACUUM.
-The autovacuum trigger formula uses `n_dead_tup` directly:
-
-```
-vacuum threshold = autovacuum_vacuum_threshold +
-                   autovacuum_vacuum_scale_factor × reltuples
-```
-
-goopg does not track dead tuple counts. The launcher uses
-time-based scheduling.
-
-## goopg Improvement Analysis
-
-### P1: Dead-Tuple Tracking
-
-Add a dead-tuple counter to `catalog.TableStats`. Increment on
-UPDATE/DELETE. Reset on VACUUM. Use the PG trigger formula
-instead of time-based scheduling.
-
-**Impact:** Autovacuum responds to actual table churn, not
-wall-clock time.
-
-### P2: Cost-Based Delay
-
-Add a cost counter in `vacuum.Vacuum`. Accumulate costs per
-page operation. When the cost limit is exceeded, sleep for the
-delay duration.
-
-**Impact:** Prevents autovacuum from saturating disk I/O.
-
-## References
-
-- goopg: `internal/autovacuum/launcher.go`
-- goopg: `internal/vacuum/vacuum.go`
-- PG autovacuum: `postgres/src/backend/postmaster/autovacuum.c`
-- PG vacuum: `postgres/src/backend/commands/vacuum.c`
-- PG cost delay: `postgres/src/backend/commands/vacuum.c`
-  (`vacuum_delay_point`)
-- PG freeze: `postgres/src/backend/access/heap/heapam.c`
-  (`FreezeTuple`, `lazy_scan_heap`)
+- The launcher and the workers are goroutines, so `pg_terminate_backend` does not end them.
+- A TOAST table is cleaned with its table and has no counters and settings of its own.
+- Requests for BRIN summaries are not a task of the workers.
+- Which database was cleaned last is not remembered over a restart.

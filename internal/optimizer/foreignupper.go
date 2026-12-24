@@ -53,6 +53,20 @@ type FdwUpper struct {
 	ColumnAt, TargetAt []int
 }
 
+// NumGroupKeys is the length of processed_groupClause: the keys that are neither
+// constants nor another key again.
+func (u *FdwUpper) NumGroupKeys() int {
+	n := 0
+	for i, e := range u.GroupBy {
+		constant := true
+		visitColumnRefNodes(e, func(*ColumnRef) { constant = false }, func() { constant = false })
+		if !constant && !slices.ContainsFunc(u.GroupBy[:i], func(b Expr) bool { return exprEqual(b, e) }) {
+			n++
+		}
+	}
+	return n
+}
+
 // FdwUpperColumn is a column that a grouping returns. It shows column Col of a
 // table if Rel is set.
 type FdwUpperColumn struct {

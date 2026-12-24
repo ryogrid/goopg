@@ -281,6 +281,11 @@ func inputNodePathkeys(input Node) []PathKey {
 				return nil
 			}
 			n = t.Child
+		case *Result: // a one-time filter
+			if t.Child == nil || !passesColumnsThrough(t) || !agrees(t.Child.Output()) {
+				return nil
+			}
+			n = t.Child
 		case *Limit:
 			if t.Child == nil || !agrees(t.Child.Output()) {
 				return nil

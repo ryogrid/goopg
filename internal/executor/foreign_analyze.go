@@ -6,12 +6,10 @@ import (
 	"math"
 	"math/rand"
 	"strconv"
+	"time"
 
-	"github.com/goopg/goopg/internal/access/transam"
 	"github.com/goopg/goopg/internal/catalog"
-	"github.com/goopg/goopg/internal/commands/vacuum"
 	"github.com/goopg/goopg/internal/optimizer"
-	"github.com/goopg/goopg/internal/storage"
 	"github.com/goopg/goopg/internal/storage/lmgr"
 )
 
@@ -184,6 +182,7 @@ func analyzeInfo(ctx *Context, verbose bool, format string, args ...any) {
 
 // analyzeForeign is do_analyze_rel for a foreign table.
 func analyzeForeign(ctx *Context, tbl *catalog.Table, acquire AcquireSampleRowsFunc, pages uint32, verbose bool) error {
+	start := time.Now()
 	analyzeInfo(ctx, verbose, "analyzing \"%s\"", schemaQualify(tbl.QualifiedName()))
 	target, rng := foreignSampleSettings(ctx, tbl)
 	sample := newSampleReservoir(sampleRowsWanted(tbl, target), rng)
@@ -211,8 +210,7 @@ func analyzeForeign(ctx *Context, tbl *catalog.Table, acquire AcquireSampleRowsF
 	} else {
 		_ = persistRelSize(ctx, tbl, stats.RowCount, stats.Pages)
 	}
-	relStats.resetAnalyzeTriggers(tbl.OID)
-	relStats.reportAnalyze(tbl.OID)
+	reportAnalyze(ctx, tbl, stats.RowCount, 0, start)
 	return nil
 }
 
@@ -226,7 +224,7 @@ type treeMember struct {
 // analyzeTree is do_analyze_rel with inh: the statistics of the first table of
 // tree with its children.
 func analyzeTree(ctx *Context, tree []*catalog.Table, verbose bool) error {
-	root := tree[0]
+	root, start := tree[0], time.Now()
 	stats, sampled, err := sampleTree(ctx, tree, verbose)
 	if err != nil || stats == nil {
 		return err
@@ -237,43 +235,15 @@ func analyzeTree(ctx *Context, tree []*catalog.Table, verbose bool) error {
 	}
 	if root.PartitionMethod != "" {
 		_ = persistRelSize(ctx, root, stats.RowCount, stats.Pages)
-		relStats.resetAnalyzeTriggers(root.OID)
-		relStats.reportAnalyze(root.OID)
+		reportAnalyze(ctx, root, 0, 0, start)
 	}
 	return nil
 }
 
-// AnalyzeTreeSampled is AnalyzeRelationSampled for the statistics of tbl with
-// its children. There are none if tbl has no children, if one is a foreign
-// table, which needs a session, or if one is busy.
-func AnalyzeTreeSampled(pool *storage.Pool, mgr *transam.Manager, cat catalog.Catalog, tbl *catalog.Table) ([]catalog.ColumnStats, error) {
-	ctx := &Context{Pool: pool, TxnMgr: mgr, Catalog: cat}
-	tree := relationTree(ctx, tbl)
-	if len(tree) == 1 {
-		return nil, nil
+func reportAnalyze(ctx *Context, tbl *catalog.Table, live, dead int64, start time.Time) {
+	if shouldTrackCounts(ctx) {
+		relStats.reportAnalyze(sessionStatsID(ctx), relKey(ctx, tbl.OID), live, dead, ctx.Autovacuum, start)
 	}
-	for _, t := range tree[1:] {
-		if t.ForeignServerName != "" {
-			return nil, nil
-		}
-		if t.PartitionMethod != "" {
-			continue
-		}
-		rel := cat.RelFileNode(t)
-		release, ok := vacuum.TryLockRelationForVacuum(rel)
-		if !ok {
-			return nil, nil
-		}
-		defer release()
-		if cat.RelFileNode(t) != rel || RelationLockedExclusively(rel.DBOid, t.OID) {
-			return nil, nil
-		}
-	}
-	stats, sampled, err := sampleTree(ctx, tree, false)
-	if err != nil || !sampled {
-		return nil, err
-	}
-	return stats.InhColumns, nil
 }
 
 // sampleTree gives the statistics of the first table of tree new values for the

@@ -133,6 +133,7 @@ type VacuumStmt struct {
 	NoIndexCleanup      bool
 	ForceIndexCleanup   bool
 	NoTruncate          bool
+	ForceTruncate       bool
 	NoProcessMain       bool
 	NoProcessToast      bool
 	SkipDatabaseStats   bool

@@ -59,9 +59,9 @@ func (f *Freezing) Finish(stats ...vacuum.Stats) error {
 		}
 	}
 	f.tbl.RelFrozenXID, f.tbl.RelMinMXID = to.XID, to.Multi
-	// The autovacuum launcher works with copies.
+	// tbl can be a copy.
 	if im, ok := underlyingInMemory(f.cat); ok {
-		if live, _, ok := im.LookupTableByOIDAllDBs(f.tbl.OID); ok {
+		if live, db, ok := im.LookupTableByOIDAllDBs(f.tbl.OID); ok && db == f.dbOid {
 			live.RelFrozenXID, live.RelMinMXID = to.XID, to.Multi
 		}
 	}
@@ -77,7 +77,7 @@ func VacuumToast(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNo
 	}
 	defer vacuum.LockRelationForVacuum(toast)()
 	opts.Truncate, opts.LockForTruncate = false, nil
-	opts.FlushDeadItems, opts.MaxDeadItemBytes, opts.Progress = nil, 0, nil
+	opts.FlushDeadItems, opts.LastDeadItems, opts.MaxDeadItemBytes, opts.Progress = nil, nil, 0, nil
 	st, err = vacuum.VacuumWithOptions(pool, mgr, toast, opts)
 	return st, true, err
 }
