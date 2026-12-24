@@ -625,7 +625,7 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 		if hashedPartialSurvives {
 			split = addPartialAggSplitArm(grouped, partialRel, pseed, aggNode, cp,
 				workers, d, perWorkerRows, partialGroups, finalGroups,
-				nGroupCols, nAggs, inWidth, AggStrategyHashed)
+				nGroupCols, inWidth, AggStrategyHashed)
 		}
 
 		// M0146-0003 S6: the PRESORTED split — `gather_grouping_paths`
@@ -773,8 +773,8 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 				addPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &sortSpec,
 					Rel: grouped, Rows: 1,
-					Cost: costAggClause(cp, AggStrategyHashed, gatheredRows, sortedGather.Cost.Startup, sortedGather.Cost.Total,
-						0, 1, nAggs, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
+					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gatheredRows, sortedGather.Cost.Startup, sortedGather.Cost.Total,
+						0, 1, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
 					Pathkeys: sortedGather.Pathkeys, Children: []*Path{sortedGather},
 				}, partialAggNoSplitProducer)
 			}
@@ -786,8 +786,8 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 				addPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &gmSpec,
 					Rel: grouped, Rows: 1,
-					Cost: costAggClause(cp, AggStrategyHashed, gmCrossedRows, workerGM.Cost.Startup, workerGM.Cost.Total,
-						0, 1, nAggs, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
+					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gmCrossedRows, workerGM.Cost.Startup, workerGM.Cost.Total,
+						0, 1, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
 					Pathkeys: workerGM.Pathkeys, Children: []*Path{workerGM},
 				}, partialAggGatherMergeProducer)
 			}
@@ -804,8 +804,8 @@ func addPartialAggSplitPath(u *upperRels, grouped *RelOptInfo, seed *Path, aggNo
 				addPath(grouped, &Path{
 					Kind: PathAgg, AggStrategy: AggStrategyHashed, Agg: &plainSpec,
 					Rel: grouped, Rows: 1,
-					Cost: costAggClause(cp, AggStrategyHashed, gatheredRows, nsGatherCost.Startup, nsGatherCost.Total,
-						0, 1, nAggs, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
+					Cost: costAggNode(cp, aggNode, AggStrategyHashed, gatheredRows, nsGatherCost.Startup, nsGatherCost.Total,
+						0, 1, inWidth, aggClauseCosts(cp, aggNode, aggSplitSimple)),
 					Children: []*Path{nsGather},
 				}, partialAggNoSplitProducer)
 			}
@@ -1215,14 +1215,14 @@ func subtreeRefusalKind(unsafe, gathered, noScan bool) string {
 // no-split arm above stays reachable for an aggregate that cannot be split.
 func addPartialAggSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode *Aggregate,
 	cp costParams, workers int, d, perWorkerRows, partialGroups, finalGroups float64,
-	nGroupCols, nAggs, inWidth int, strategy AggStrategy) *Path {
+	nGroupCols, inWidth int, strategy AggStrategy) *Path {
 	// compute_gather_rows clamps (M0146-0221; see addPartialAggSortedSplitArm).
 	crossedRows := clampRowEst(partialGroups * d)
 
 	// PARTIAL arm — `create_agg_path(… AGGSPLIT_INITIAL_SERIAL …)`,
 	// planner.c:7606.
-	partialCost := costAggClause(cp, strategy, perWorkerRows, pseed.Cost.Startup, pseed.Cost.Total,
-		nGroupCols, partialGroups, nAggs, inWidth, aggClauseCosts(cp, aggNode, aggSplitInitialSerial))
+	partialCost := costAggNode(cp, aggNode, strategy, perWorkerRows, pseed.Cost.Startup, pseed.Cost.Total,
+		nGroupCols, partialGroups, inWidth, aggClauseCosts(cp, aggNode, aggSplitInitialSerial))
 	// R47 slice 1: per-candidate spec clone (see groupingpaths.go).
 	partialSpec := *aggNode
 	partialPath := &Path{
@@ -1256,8 +1256,8 @@ func addPartialAggSplitArm(grouped, partialRel *RelOptInfo, pseed *Path, aggNode
 	split := &Path{
 		Kind: PathFinalizeAgg, AggStrategy: strategy, Agg: &finalSpec,
 		Rel: grouped, Rows: finalGroups,
-		Cost: costAggClause(cp, strategy, crossedRows, gatherAbove.Startup, gatherAbove.Total,
-			nGroupCols, finalGroups, nAggs, inWidth, aggClauseCosts(cp, aggNode, aggSplitFinalDeserial)),
+		Cost: costAggNode(cp, aggNode, strategy, crossedRows, gatherAbove.Startup, gatherAbove.Total,
+			nGroupCols, finalGroups, inWidth, aggClauseCosts(cp, aggNode, aggSplitFinalDeserial)),
 		ParallelWorkers: workers,
 		Children:        []*Path{gatherPath},
 	}

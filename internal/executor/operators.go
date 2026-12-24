@@ -325,6 +325,13 @@ func (o *valuesOp) Open(ctx *Context) error {
 		} else if tbl.VirtualRows != nil {
 			o.rows = rematerialiseVirtualRows(o.plan)
 		}
+		for _, cells := range o.rows { // a view shows expressions, as pg_indexes
+			for i, c := range cells {
+				if s, ok := c.(*optimizer.StringConst); ok && strings.Contains(s.Value, storedNameText) {
+					cells[i] = optimizer.TypedVirtualCell(0, displayOperators(ctx, s.Value), "text")
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -646,7 +653,7 @@ func (o *resultOp) Next() (TupleSlot, error) {
 			if err != nil {
 				return nil, err
 			}
-			o.out[i] = v
+			o.out[i] = ownComputedValue(v)
 		}
 		o.slot.schema = o.schema
 		o.slot.row = o.out

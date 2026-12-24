@@ -32,7 +32,7 @@ func expandStars(s *parser.SelectStmt, ctx *resolveContext) (*parser.SelectStmt,
 	for _, o := range s.OrderBy {
 		expand = expand || star && returnsSet(o.Expr, ctx.cat) // see withSetKeys
 	}
-	if !star || !expand {
+	if !star || !expand && starWatch(ctx.cat) == nil {
 		return s, nil
 	}
 	out := make([]parser.ResTarget, 0, len(s.Targets)+8)
@@ -54,6 +54,18 @@ func expandStars(s *parser.SelectStmt, ctx *resolveContext) (*parser.SelectStmt,
 
 // starTargets are the targets that the star t, number n of its list, stands for.
 func starTargets(t parser.ResTarget, n int, ctx *resolveContext) ([]parser.ResTarget, error) {
+	out, err := writtenStarTargets(t, n, ctx)
+	if watch := starWatch(ctx.cat); watch != nil && err == nil {
+		known := out
+		if slices.ContainsFunc(out, func(t parser.ResTarget) bool { _, ok := t.Expr.(*starItem); return ok }) {
+			known = nil
+		}
+		watch(t.Expr.Pos(), known)
+	}
+	return out, err
+}
+
+func writtenStarTargets(t parser.ResTarget, n int, ctx *resolveContext) ([]parser.ResTarget, error) {
 	if is, ok := t.Expr.(*parser.IndirectionStar); ok {
 		return fieldTargets(is, n, ctx)
 	}

@@ -297,7 +297,7 @@ func defaultExprVolatile(ctx *Context, e parser.Expr) bool {
 			}
 			if ctx != nil && ctx.Catalog != nil {
 				if rs := routineRegistry(ctx); rs != nil {
-					for _, r := range rs.LookupByName(parser.ObjectName{Name: name}) {
+					for _, r := range rs.LookupByName(x.Name) {
 						if r.Volatile == "v" || r.Volatile == "" {
 							return true
 						}

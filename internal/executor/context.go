@@ -452,6 +452,7 @@ type Context struct {
 	// (unique_insert.go). M0149-0124.
 	uniqueProbes   []uniqueProbe
 	uniqueProbeRow *Datum
+	exprKeys       []exprKey // likewise the keys that the checks evaluated
 	// uniqueHolder is an open transaction that decides a conflict the last
 	// check found (noteKeyHolder).
 	uniqueHolder storage.TransactionID

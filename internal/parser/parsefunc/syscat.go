@@ -880,9 +880,8 @@ func (c *Catalog) SortOperators(typeOID uint32) (lt, eq, gt uint32, ok bool) {
 }
 
 // userRoutines returns the routines of this name in schema, or in those of the
-// search path for "". A name that is nowhere on the path finds the routines of
-// other schemas: goopg keeps defaults, constraints and views as text, which
-// does not say where the names in it were found.
+// search path for "". In a stored text a name that is nowhere on the path finds the
+// routines of other schemas (FindsAnywhere).
 func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 	if c.cat == nil {
 		return nil
@@ -895,7 +894,7 @@ func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 	var out []*catalog.Routine
 	add := func(schema string) {
 		for _, r := range rs.LookupByName(parser.ObjectName{Schema: schema, Name: name}) {
-			if r.Name == name && (schema != "" || c.session == nil || !c.session.Hides(cmp.Or(r.Schema, "public"), name)) {
+			if (r.Name == name || catalog.IsStoredName(schema)) && (schema != "" || c.session == nil || !c.session.Hides(cmp.Or(r.Schema, "public"), name)) {
 				out = append(out, r)
 			}
 		}
@@ -912,7 +911,7 @@ func (c *Catalog) userRoutines(schema, name string) []*catalog.Routine {
 			add(s)
 		}
 	}
-	if out == nil && !IsBuiltinFunction(name) {
+	if out == nil && !IsBuiltinFunction(name) && (c.session == nil || c.session.FindsAnywhere()) {
 		add("")
 	}
 	return out

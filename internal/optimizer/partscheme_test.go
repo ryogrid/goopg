@@ -65,16 +65,15 @@ func TestPartSchemeMatching(t *testing.T) {
 	if partitionBoundsEqual(l1, l3) {
 		t.Errorf("a list partition without NULL matched one with NULL")
 	}
-	// Scope: an expression-keyed table carries a scheme for its child rels
-	// (M0148-0001c3a8) that no partitionwise join can match, not even its
-	// own; a sub-partitioned member carries none.
+	// An expression-keyed table has a scheme; a table with a sub-partitioned
+	// member has none.
 	pe := parent(7, "RANGE", "a")
 	pe.PartitionKeyExprs = []parser.Expr{&parser.RowExpr{}}
 	es := scheme(pe, []*catalog.Table{rng(pe, "e1", "0", "1"), rng(pe, "e2", "1", "2")})
 	if es == nil || !es.exprKey || len(es.parts) != 2 {
 		t.Errorf("expression-keyed table: scheme %+v, want exprKey with two parts", es)
-	} else if samePartitionScheme(es, es) || partitionBoundsEqual(es, es) {
-		t.Errorf("an expression-keyed scheme matched for a partitionwise join")
+	} else if !partitionBoundsEqual(es, es) {
+		t.Errorf("an expression-keyed scheme did not match itself")
 	}
 	if scheme(p1, []*catalog.Table{rng(p1, "x1", "0", "1"), {Name: "deep", PartitionParentOID: 99}}) != nil {
 		t.Errorf("a grandchild leaf got a scheme")
@@ -86,13 +85,19 @@ func TestPartSchemeMatching(t *testing.T) {
 		return &ColumnRef{Name: name, SourceTableIdx: src, Type: catalog.Type{Name: "int4"}}
 	}
 	eq := func(l, r *ColumnRef) *restrictInfo { return &restrictInfo{isEquijoin: true, leftKey: l, rightKey: r} }
-	if !partkeyEquiJoined(s1, s2, 0, 1, []*restrictInfo{eq(ref(1, "b"), ref(0, "a"))}) {
+	side := func(ps *partScheme, src int16) *relPartition {
+		return &relPartition{ps: ps, keys: [][]Expr{{ref(src, ps.parent.PartitionKey[0])}}, nullable: make([][]Expr, 1)}
+	}
+	joined := func(c *restrictInfo) bool {
+		return (&searchCtx{}).joinedOnPartitions(side(s1, 0), side(s2, 1), []*restrictInfo{c}, nil)
+	}
+	if !joined(eq(ref(1, "b"), ref(0, "a"))) {
 		t.Errorf("t2.b = t1.a not recognised as a partition-key equi-join")
 	}
-	if partkeyEquiJoined(s1, s2, 0, 1, []*restrictInfo{eq(ref(0, "b"), ref(1, "b"))}) {
+	if joined(eq(ref(0, "b"), ref(1, "b"))) {
 		t.Errorf("t1.b = t2.b accepted although t1.b is not t1's key")
 	}
-	if partkeyEquiJoined(s1, s2, 0, 1, []*restrictInfo{{leftKey: ref(0, "a"), rightKey: ref(1, "b")}}) {
+	if joined(&restrictInfo{leftKey: ref(0, "a"), rightKey: ref(1, "b")}) {
 		t.Errorf("a non-equijoin clause accepted")
 	}
 }

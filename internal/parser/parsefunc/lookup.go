@@ -236,6 +236,10 @@ func (c *Catalog) functions(f FuncName) []Candidate {
 			if pos = c.schemaPosition(p.Schema); pos < 0 {
 				pos = len(c.path) + 1 // see userRoutines
 			}
+		} else if catalog.IsStoredName(f.Schema) {
+			if oid, _ := catalog.StoredOID(f.Schema); oid != p.OID {
+				return
+			}
 		} else if have := p.Schema; have != f.Schema && !(have == "" && f.Schema == "pg_catalog") {
 			return
 		}

@@ -378,18 +378,21 @@ func RewriteIndirectionStarTargets(s *SelectStmt, onAggregate func(pos int) erro
 		}
 		alias := fmt.Sprintf("__irs_%d", i)
 		rv := RangeVar{
+			pos:      fc.pos,
+			Schema:   fc.Name.Schema,
 			Alias:    alias,
 			OfTarget: true,
 			TableFunc: &TableFuncRef{
-				Name: fc.Name.String(),
-				Args: fc.Args,
+				pos:  fc.pos,
+				Name: fc.Name.Name,
+				Args: fc.Args, ArgNames: fc.ArgNames, Variadic: fc.ExplicitArray(),
 			},
 		}
 		s.From = append(s.From, rv)
 		if len(s.FromExprs) > 0 {
 			s.FromExprs = append(s.FromExprs, FromExpr{Base: rv})
 		}
-		s.Targets[i].Expr = &StarExpr{Table: alias}
+		s.Targets[i].Expr = &StarExpr{pos: is.pos, Table: alias}
 	}
 	return nil
 }

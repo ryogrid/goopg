@@ -25,7 +25,6 @@ import (
 // unknown. rel is nil when the relation's columns cannot be described
 // (RelationInfo).
 func EncodeTableQual(e parser.Expr, src string, rel *RelationInfo) string {
-	want := catalog.FormatExprForAttrdef(e)
 	if rel != nil {
 		n, typ, err := newQueryScope(rel).resolveExpr(e, OidBool)
 		if err == nil && typ == OidBool {
@@ -34,13 +33,13 @@ func EncodeTableQual(e parser.Expr, src string, rel *RelationInfo) string {
 			for i, c := range rel.Columns {
 				names[i] = c.Name
 			}
-			if back, _, err := DecodeTableQual(out, names); err == nil && catalog.FormatExprForAttrdef(back) == want {
+			if back, _, err := DecodeTableQual(out, names); err == nil && sameExpr(back, e) {
 				return out
 			}
 		}
 	}
 	if src == "" {
-		src = want
+		src = catalog.FormatExprForAttrdef(e)
 	}
 	return Out(&BoolExpr{Boolop: BoolExprAnd, Location: -1, Args: []Node{
 		NewBoolConst(false),

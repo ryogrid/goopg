@@ -77,9 +77,6 @@ var fdwScanDiffers = differs(map[string][]string{
 		`\sql SELECT * FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
 		`SELECT few.a FROM few WHERE NOT EXISTS (SELECT 1 FROM ft1 WHERE few.b = ft1.c1)`,
 	},
-	"goopg has no Memoize above a foreign scan": {
-		`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT * FROM few, ft1 WHERE few.b = ft1.c1`,
-	},
 	"a generic plan is made, with estimates, for each execution": {`EXECUTE re(6)`},
 	"a scan that a false condition prevents is not started": {
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,

@@ -3181,6 +3181,13 @@ func Open(opts OpenOptions) (*Runtime, error) {
 		return nil, fmt.Errorf("goopg: pg_opclass/pg_opfamily reload: %w", err)
 	}
 	executor.LoadPartitionBounds(cat, opts.TimeZone)
+	_ = forEachCatalogDB(cat, func(dbOid uint32) error {
+		if l := executor.SearchPathDependents(cat, dbOid); len(l) > 0 {
+			slog.Default().Warn("objects made by an older version find relations and functions by the search_path of their reader; create them again, see the upgrade notes",
+				"database", dbOid, "count", len(l), "objects", strings.Join(l, "; "))
+		}
+		return nil
+	})
 
 	// fix-05: last WAL-scanning recovery pass done — release the memoized WAL
 	// decode now (the deferred EndRecoveryCache remains as a harmless no-op).

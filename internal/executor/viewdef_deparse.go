@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"strings"
@@ -53,6 +54,11 @@ type vdRTE struct {
 	cols    []string
 	types   []string // catalog type names, relation RTEs only
 	dropped bool     // a column of the relation was dropped
+	// shown is the name to print, if it is not refname: a relation without an
+	// alias is called as it is now.
+	shown string
+	// now has the present names of the columns in cols, if they can be others.
+	now map[string]string
 }
 
 // deparseViewDef returns view's pg_get_viewdef text (with the trailing ';'),
@@ -293,7 +299,7 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 			}
 			r.cols = []string{col}
 		default:
-			if rv.Only || rv.TableSample != nil || len(rv.Columns) > 0 {
+			if rv.Only || rv.TableSample != nil || len(rv.Columns) > 0 && !catalog.HasOwnColumns(rv.Schema) {
 				d.fail()
 				return
 			}
@@ -316,7 +322,17 @@ func (d *viewDeparser) buildRangeTable(from []parser.RangeVar) {
 			if r.refname == "" {
 				r.refname = strings.ToLower(rv.Name)
 			}
-			for _, c := range tbl.Columns {
+			if catalog.IsStoredName(rv.Schema) && rv.Alias == rv.Name {
+				r.shown = tbl.Name
+			}
+			for i, c := range tbl.Columns {
+				if i < len(rv.Columns) { // see followColumnInViews
+					if r.now == nil {
+						r.now = map[string]string{}
+					}
+					r.now[rv.Columns[i]] = c.Name
+					c.Name = rv.Columns[i]
+				}
 				r.cols = append(r.cols, c.Name)
 				typ := c.Type.Name
 				if c.Type.IsArray {
@@ -393,8 +409,12 @@ func (d *viewDeparser) targetList(targets []parser.ResTarget, colnames []string)
 		attname := ""
 		isVar := false
 		if c, ok := t.Expr.(*parser.ColumnRef); ok {
+			from := len(d.buf)
 			d.columnRef(c)
 			attname, isVar = c.Column, true
+			if text := string(d.buf[from:]); !strings.HasSuffix("."+text, "."+pgQuoteIdent(attname)) {
+				attname = "" // renamed since
+			}
 		} else {
 			d.expr(t.Expr)
 		}
@@ -467,7 +487,7 @@ func (d *viewDeparser) fromItem(rv parser.RangeVar, r *vdRTE) {
 		d.columnAliasList(r.cols)
 	default:
 		d.appendString(r.relname)
-		if rv.Alias != "" {
+		if rv.Alias != "" && r.shown == "" {
 			d.appendString(" " + pgQuoteIdent(rv.Alias))
 		}
 	}
@@ -732,9 +752,9 @@ func (d *viewDeparser) columnRef(c *parser.ColumnRef) {
 		return
 	}
 	if d.useprefix {
-		d.appendString(pgQuoteIdent(owner.refname) + ".")
+		d.appendString(pgQuoteIdent(cmp.Or(owner.shown, owner.refname)) + ".")
 	}
-	d.appendString(pgQuoteIdent(c.Column))
+	d.appendString(pgQuoteIdent(cmp.Or(owner.now[c.Column], c.Column)))
 }
 
 // expr is get_rule_expr for the supported node kinds (non-pretty
@@ -859,7 +879,7 @@ func (d *viewDeparser) funcCall(f *parser.FuncCall) {
 		d.operatorCall(f)
 		return
 	}
-	if f.Over != nil || f.Name.Schema != "" {
+	if f.Over != nil || f.Name.Schema != "" && f.Name.Schema != "pg_catalog" && !catalog.IsStoredName(f.Name.Schema) {
 		d.fail()
 		return
 	}
@@ -872,6 +892,9 @@ func (d *viewDeparser) funcCall(f *parser.FuncCall) {
 			d.fail()
 			return
 		}
+	}
+	if f.Name.Schema != "" { // displayNames shortens it
+		d.appendString(pgQuoteIdent(f.Name.Schema) + ".")
 	}
 	d.appendString(pgQuoteIdent(f.Name.Name) + "(")
 	if f.Star {

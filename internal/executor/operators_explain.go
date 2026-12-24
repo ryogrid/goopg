@@ -139,7 +139,7 @@ func (o *explainOp) Open(ctx *Context) error {
 				root["Execution Time"] = nsToMs(execNs)
 			}
 			addExplainSettingsGroup(ctx, opts, root)
-			out, err := renderExplainTree(opts.Format, root)
+			out, err := renderExplainTree(opts.Format, explainShown(ctx, root))
 			if err != nil {
 				return err
 			}
@@ -148,6 +148,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		}
 		var b strings.Builder
 		walkPlanAnalyze(&b, shown, 0, &o.rows, opts, stats, ctx.SubPlanStats, ctx.MemoizeStats, ctx.HashJoinStats, ctx.GatherLaunched, ctx.GatherWorkerStats, ctx.SortStats, ctx.SortWorkerStats, ctx.MemoizeWorkerStats, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
+		o.showNames(ctx)
 		appendExplainSettingsRow(ctx, opts, &o.rows)
 		if summary {
 			o.rows = append(o.rows,
@@ -180,7 +181,7 @@ func (o *explainOp) Open(ctx *Context) error {
 		if plainSummary {
 			root["Planning Time"] = nsToMs(o.plan.PlanningNs)
 		}
-		out, err := renderExplainTree(opts.Format, root)
+		out, err := renderExplainTree(opts.Format, explainShown(ctx, root))
 		if err != nil {
 			return err
 		}
@@ -189,6 +190,7 @@ func (o *explainOp) Open(ctx *Context) error {
 	}
 	var b strings.Builder
 	walkPlan(&b, shown, 0, &o.rows, opts, explainHashMem(ctx), o.plan.RtableSize, explainStatementEnv(shown, ctx))
+	o.showNames(ctx)
 	appendExplainSettingsRow(ctx, opts, &o.rows)
 	if plainSummary {
 		o.rows = append(o.rows,
@@ -458,6 +460,40 @@ func (o *explainOp) Next() (TupleSlot, error) {
 	r := o.rows[o.idx]
 	o.idx++
 	return asSlot(o.Schema(), r), nil
+}
+
+func (o *explainOp) showNames(ctx *Context) {
+	for _, r := range o.rows {
+		if r[0].Kind == KindString {
+			r[0] = NewStringDatum(explainShown(ctx, r[0].StringValue()))
+		}
+	}
+}
+
+// explainShown is a value of the output with the functions of stored
+// expressions under their names.
+func explainShown[T any](ctx *Context, v T) T {
+	switch x := any(v).(type) {
+	case string:
+		return any(displayCalls(ctx, x)).(T)
+	case map[string]any:
+		for k := range x {
+			x[k] = explainShown(ctx, x[k])
+		}
+	case []any:
+		for i := range x {
+			x[i] = explainShown(ctx, x[i])
+		}
+	case []map[string]any:
+		for i := range x {
+			explainShown(ctx, x[i])
+		}
+	case []string:
+		for i := range x {
+			x[i] = explainShown(ctx, x[i])
+		}
+	}
+	return v
 }
 
 func (o *explainOp) Close() error { return nil }
@@ -3375,12 +3411,11 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 				parts = append(parts, txt)
 			}
 			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Key: " + strings.Join(parts, ", "))})
-			// M0146-0005cy: show_memoize_info prints the comparison mode
-			// right after the key. goopg builds a Memoize only over an
-			// equality index probe, whose operators are hashable and carry
-			// no lateral Vars, so paraminfo_get_equal_hashops leaves
-			// binary_mode false: `logical`.
-			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Mode: logical")})
+			mode := "logical"
+			if p.Binary {
+				mode = "binary"
+			}
+			*rows = append(*rows, Row{NewStringDatum(indent + "Cache Mode: " + mode)})
 		}
 	case *optimizer.SeqScan:
 		// TABLESAMPLE's `Sampling:` line (explain.c show_tablesample,
@@ -8127,17 +8162,13 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 		}
 
 		// Memoize emits its cache counters under ANALYZE, matching upstream's
-	// show_memoize_info line shape (S7; Memory Usage is deferred — our
-	// byte accounting is a budget approximation, not a report-grade
-	// number).
+	// show_memoize_info.
 	if m, isMemo := n.(*optimizer.Memoize); isMemo {
 		// show_memoize_info prints the counters only once the cache missed
 		// at least once (explain.c, `cache_misses > 0`); a Memoize that
 		// never ran prints none.
 		if ms := memoStats[m]; ms != nil && ms.Misses > 0 {
-			*rows = append(*rows, Row{NewStringDatum(detailIndent + fmt.Sprintf(
-				"Hits: %d  Misses: %d  Evictions: %d  Overflows: %d",
-				ms.Hits, ms.Misses, ms.Evictions, ms.Overflows))})
+			*rows = append(*rows, Row{NewStringDatum(detailIndent + ms.String())})
 		}
 	}
 
@@ -8307,8 +8338,7 @@ func walkPlanAnalyzeFiltered(n optimizer.Node, indent int, rows *[]Row, opts par
 			}
 			sort.Slice(ordered, func(i, j int) bool { return ordered[i].Worker < ordered[j].Worker })
 			for _, w := range ordered {
-				wblocks.add(w.Worker, fmt.Sprintf("Hits: %d  Misses: %d  Evictions: %d  Overflows: %d",
-					w.Hits, w.Misses, w.Evictions, w.Overflows))
+				wblocks.add(w.Worker, w.String())
 			}
 		}
 	}
@@ -9987,6 +10017,9 @@ func scanTargetRef(rel, ref string) string {
 	ref = explainIdent(ref)
 	if rel == "" || strings.EqualFold(rel, ref) {
 		return ref
+	}
+	if strings.HasSuffix(rel, "."+ref) { // VERBOSE shows the schema too
+		return rel
 	}
 	return rel + " " + ref
 }
