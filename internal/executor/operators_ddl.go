@@ -7529,9 +7529,19 @@ func (o *ddlOp) execCreateView(s *parser.CreateViewStmt) error {
 	if text, q, ok := bindViewDateTimeLiterals(o.ctx, s.RawDef, o.planCatalog()); ok {
 		s.RawDef, s.Query = text, q
 	}
+	if text, q, ok := bindViewNames(o.ctx, s.RawDef); ok {
+		s.RawDef, s.Query = text, q
+	}
 	vt, err := o.ctx.Catalog.CreateView(s.Name, cols, s.Columns, s.Query, s.OrReplace, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
 	if err != nil {
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: err.Error()}
+	}
+	if im, ok := underlyingInMemory(o.ctx.Catalog); ok && replaced != nil {
+		for n := len(replaced.Columns); n < len(cols); n++ {
+			if err := followColumnInViews(o.ctx, im, vt.OID, columnChange{kind: 'a', columns: cols[:n]}); err != nil {
+				return err
+			}
+		}
 	}
 	// Preserve the raw view body so pg_get_viewdef can echo it for pg_dump.
 	if vt != nil {
@@ -7661,88 +7671,72 @@ type transitiveDep struct {
 	parentName parser.ObjectName
 }
 
-// collectAllViewTransitiveDeps performs a BFS from startName and returns all
-// views and materialized views that transitively depend on it. startName
-// itself is NOT included in the result. The parentKind/parentName fields of
-// each entry record which immediate ancestor pulled the object in.
+// collectAllViewTransitiveDeps returns all views and materialized views that
+// transitively depend on startName, which is not included, in the order of
+// findDependentObjects: each followed by its own dependents, the older first.
+// parentKind and parentName are those of the relation that pulled the view in.
 func collectAllViewTransitiveDeps(im *catalog.InMemory, startName parser.ObjectName, dbOid uint32) []transitiveDep {
-	seen := map[string]bool{}
-	seen[startName.String()] = true
-	queue := []parser.ObjectName{startName}
+	start, ok := im.LookupTable(startName, dbOid)
+	if !ok {
+		return nil
+	}
+	views := append(im.AllUserViews(dbOid), im.AllUserMatViews(dbOid)...)
+	slices.SortFunc(views, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
+	kind := func(t *catalog.Table) string {
+		switch {
+		case t.IsMatView:
+			return "materialized view"
+		case t.View != nil:
+			return "view"
+		}
+		return "table"
+	}
+	seen := map[uint32]bool{start.OID: true}
 	var result []transitiveDep
-
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-
-		// Determine the kind of curr.
-		currKind := "table"
-		if tbl, ok := im.LookupTable(curr, dbOid); ok {
-			if tbl.IsMatView {
-				currKind = "materialized view"
-			} else if tbl.View != nil {
-				currKind = "view"
-			}
-		}
-
-		// Views depending on curr.
-		for _, vn := range viewsDependingOnView(im, curr, dbOid) {
-			k := vn.String()
-			if !seen[k] {
-				seen[k] = true
-				result = append(result, transitiveDep{kind: "view", name: vn, parentKind: currKind, parentName: curr})
-				queue = append(queue, vn)
-			}
-		}
-
-		// MatViews depending on curr.
-		for _, mvn := range matViewsDependingOnRelation(im, curr, dbOid) {
-			k := mvn.String()
-			if !seen[k] {
-				seen[k] = true
-				result = append(result, transitiveDep{kind: "materialized view", name: mvn, parentKind: currKind, parentName: curr})
-				queue = append(queue, mvn)
+	var visit func(t *catalog.Table)
+	visit = func(t *catalog.Table) {
+		for _, v := range views {
+			if v.View != nil && !seen[v.OID] && viewReads(v, t) {
+				seen[v.OID] = true
+				result = append(result, transitiveDep{kind: kind(v), name: parser.ObjectName{Schema: v.Schema, Name: v.Name},
+					parentKind: kind(t), parentName: parser.ObjectName{Schema: t.Schema, Name: t.Name}})
+				visit(v)
 			}
 		}
 	}
+	visit(start)
 	return result
 }
 
 // execDropView removes a view from the catalog. No relation
 // file is involved — views are virtual.
 func (o *ddlOp) execDropView(s *parser.DropViewStmt) error {
-	dropped := make(map[string]bool)
+	d, err := o.foreignDDL()
+	if err != nil {
+		return err
+	}
+	var roots []*dropObject
 	for _, name := range s.Names {
-		name = o.resolveRelationBySearchPath(name)
-		if tbl, ok := o.ctx.Catalog.LookupTable(name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); ok {
-			if err := dropWrongRelkind(tbl, "view"); err != nil {
-				return err
-			}
+		if s.IfExists && o.dropSchemaQualifiedNotice(name) {
+			continue
 		}
-		// Before dropping, collect all transitive deps and emit ONE aggregate notice.
-		if s.Behavior == parser.DropCascade {
-			if im, ok := o.ctx.Catalog.(*catalog.InMemory); ok {
-				deps := collectAllViewTransitiveDeps(im, name, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				if len(deps) == 1 {
-					d := deps[0]
-					o.ctx.AddNotice(fmt.Sprintf("drop cascades to %s %s", d.kind, dropCascadeObjectName(d.name, o.ctx)))
-				} else if len(deps) > 1 {
-					detail := make([]string, len(deps))
-					for i, d := range deps {
-						detail[i] = fmt.Sprintf("drop cascades to %s %s", d.kind, dropCascadeObjectName(d.name, o.ctx))
-					}
-					o.ctx.AddNoticeWithDetail(
-						fmt.Sprintf("drop cascades to %d other objects", len(deps)),
-						strings.Join(detail, "\n"),
-					)
-				}
+		tbl, ok := o.lookupTableWithSearch(name)
+		if !ok {
+			if !s.IfExists {
+				return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("view %q does not exist", name.String())}
 			}
+			o.ctx.AddNotice(fmt.Sprintf("view %q does not exist, skipping", name.String()))
+			continue
 		}
-		if err := o.execDropOneView(name, s.IfExists, s.Behavior, s.Pos(), dropped); err != nil {
+		if err := dropWrongRelkind(tbl, "view"); err != nil {
 			return err
 		}
+		roots = append(roots, d.dropTableObject(o, tbl))
 	}
-	return nil
+	if len(roots) == 0 {
+		return nil
+	}
+	return o.performDeletions(roots, s.Behavior)
 }
 
 // execDropOneView drops a single view, cascading to dependent views when
@@ -7918,79 +7912,55 @@ func (o *ddlOp) execDropOneMatView(name parser.ObjectName, ifExists bool, behavi
 // viewsDependingOnView returns all views whose body directly references the given view name.
 // Used by DROP VIEW CASCADE to find dependent views. M0097-0021.
 func viewsDependingOnView(im *catalog.InMemory, target parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	targetName := target.Name
-	var deps []parser.ObjectName
-	for _, t := range im.AllUserViews(dbOid) {
-		if t.View == nil || t.IsMatView {
-			continue
-		}
-		if t.Name == target.Name && t.Schema == target.Schema {
-			continue // skip the view itself
-		}
-		if selectRefsViewName(t.View, targetName) {
-			deps = append(deps, parser.ObjectName{Schema: t.Schema, Name: t.Name})
-		}
-	}
-	return deps
+	return viewsReading(im, im.AllUserViews(dbOid), target, dbOid)
 }
 
 // matViewsDependingOnRelation returns the names of materialized views that directly reference
 // the given table/view/matview name in their SELECT body. Used by CASCADE drops.
 func matViewsDependingOnRelation(im *catalog.InMemory, target parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	targetName := strings.ToLower(target.Name)
-	var deps []parser.ObjectName
-	for _, t := range im.AllUserMatViews(dbOid) {
-		if t.View == nil {
-			continue
-		}
-		if strings.EqualFold(t.Name, target.Name) && t.Schema == target.Schema {
-			continue // skip the relation itself
-		}
-		if selectRefsViewName(t.View, targetName) {
-			deps = append(deps, parser.ObjectName{Schema: t.Schema, Name: t.Name})
+	return viewsReading(im, im.AllUserMatViews(dbOid), target, dbOid)
+}
+
+// viewsReading are those of views that read the relation target.
+func viewsReading(im *catalog.InMemory, views []*catalog.Table, target parser.ObjectName, dbOid uint32) (deps []parser.ObjectName) {
+	if t, ok := im.LookupTable(target, dbOid); ok {
+		for _, v := range views {
+			if v.View != nil && v.OID != t.OID && viewReads(v, t) {
+				deps = append(deps, parser.ObjectName{Schema: v.Schema, Name: v.Name})
+			}
 		}
 	}
 	return deps
 }
 
-// selectRefsViewName reports whether sel or any sub-select references the given view/table name.
-func selectRefsViewName(sel *parser.SelectStmt, name string) bool {
-	if sel == nil {
-		return false
-	}
-	for _, rv := range sel.From {
-		if rangeVarRefsName(&rv, name) {
-			return true
+// viewReads reports whether the query of v names the relation t. The queries of
+// older versions have the name as it was written: one with a schema means the
+// relation of that schema, one without any relation in public or in the schema of
+// the view.
+func viewReads(v, t *catalog.Table) bool {
+	return slices.ContainsFunc(parser.NameRefs(v.View), func(r parser.NameRef) bool {
+		switch r.Kind {
+		case parser.RegclassRef:
+			schema, _, _ := splitRegQualifiedName(r.Name)
+			oid, _ := catalog.StoredOID(schema)
+			return oid == t.OID
+		case parser.RelationRef:
+		default:
+			return false
 		}
-	}
-	for _, fe := range sel.FromExprs {
-		if rangeVarRefsName(&fe.Base, name) {
-			return true
+		if catalog.IsStoredName(r.Schema) {
+			oid, _ := catalog.StoredOID(r.Schema)
+			return oid == t.OID
 		}
-		for _, j := range fe.Joins {
-			if rangeVarRefsName(&j.Right, name) {
-				return true
-			}
+		if r.Name != t.Name || v.Temp != t.Temp {
+			return false
 		}
-	}
-	// Check set-op right branch (UNION/INTERSECT/EXCEPT).
-	if sel.SetOp != nil && selectRefsViewName(sel.SetOp.Right, name) {
-		return true
-	}
-	// A grouping node keeps its parenthesised operand below itself rather than
-	// in its own FROM/target slots. M0125-0020.
-	if sel.SetOpOperand != nil && selectRefsViewName(sel.SetOpOperand, name) {
-		return true
-	}
-	return false
-}
-
-// rangeVarRefsName checks if rv or its subquery references name.
-func rangeVarRefsName(rv *parser.RangeVar, name string) bool {
-	if rv.Subquery != nil {
-		return selectRefsViewName(rv.Subquery, name)
-	}
-	return strings.EqualFold(rv.Name, name)
+		schema := normViewDepSchema(t.Schema)
+		if r.Schema != "" {
+			return normViewDepSchema(r.Schema) == schema
+		}
+		return schema == "public" || normViewDepSchema(v.Schema) == schema
+	})
 }
 
 func (o *ddlOp) execDropTable(s *parser.DropTableStmt) error {
@@ -8125,68 +8095,13 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 		if s.Behavior != parser.DropCascade {
 			if im, ok2 := o.ctx.Catalog.(*catalog.InMemory); ok2 {
 				var depDescs []string
-				// M0134-0069: scan by the RESOLVED table identity (tbl.Schema/tbl.Name),
-				// not the raw parsed `name` (which may have an empty Schema for an
-				// unqualified DROP TABLE). viewsDependingOnTable/matViewsDependingOnRelation
-				// skip their schema filter entirely when tblSchema=="", so passing the raw
-				// name let a same-named table in an unrelated schema's dependent views
-				// falsely block this drop. PG walks pg_depend by OID (pg_depend.c
-				// findDependentObjects), never by bare name, so this can't happen upstream.
 				resolvedName := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-				directViews := viewsDependingOnTable(im, resolvedName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				directMVs := matViewsDependingOnRelation(im, resolvedName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				// M0134-0069: viewsDependingOnTable/matViewsDependingOnRelation
-				// match a dependent by bare relation NAME with no OID binding
-				// (selectRefsViewName does plain text FROM-clause comparison), so
-				// a TEMP table and a same-named PERMANENT table sharing the
-				// shadow-map slot (catalog.go key(), which drops Schema for both
-				// "public" and "pg_temp") key identically as unqualified "t1" and
-				// cannot be told apart by schema alone (sequence.sql's `t1` temp
-				// table shadows create_view.sql's permanent `t1`, which has real
-				// view dependents nontemp1/temporal1). PostgreSQL forbids a
-				// non-temp view from referencing a temp relation (a view over a
-				// temp table must itself be temp — createViewCommand.c
-				// "views cannot reference temporary tables"), so a genuinely
-				// non-temp view can never truly depend on a temp target and vice
-				// versa: drop any dependent whose own Temp-ness doesn't match the
-				// drop target's.
-				dropDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-				filterTempMismatch := func(deps []parser.ObjectName) []parser.ObjectName {
-					var out []parser.ObjectName
-					for _, dn := range deps {
-						dep, ok3 := im.LookupTable(catalog.ExplicitName(dn.Schema, dn.Name), dropDBOid)
-						if ok3 && dep.Temp != tbl.Temp {
-							continue
-						}
-						out = append(out, dn)
-					}
-					return out
+				for _, td := range collectAllViewTransitiveDeps(im, resolvedName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					depDescs = append(depDescs, fmt.Sprintf("%s %s depends on %s %s", td.kind, dropCascadeObjectName(td.name, o.ctx), td.parentKind, dropCascadeObjectName(td.parentName, o.ctx)))
 				}
-				directViews = filterTempMismatch(directViews)
-				directMVs = filterTempMismatch(directMVs)
-				for _, vn := range directViews {
-					depDescs = append(depDescs, fmt.Sprintf("view %s depends on table %s", dropCascadeObjectName(vn, o.ctx), dropCascadeObjectName(name, o.ctx)))
-				}
-				for _, mvn := range directMVs {
-					depDescs = append(depDescs, fmt.Sprintf("materialized view %s depends on table %s", dropCascadeObjectName(mvn, o.ctx), dropCascadeObjectName(name, o.ctx)))
-				}
-				// Transitively reachable deps (views/matviews that depend on the direct views/matviews).
-				seenTransitive := map[string]bool{}
-				for _, vn := range directViews {
-					seenTransitive[vn.String()] = true
-				}
-				for _, mvn := range directMVs {
-					seenTransitive[mvn.String()] = true
-				}
-				allDirect := append(append([]parser.ObjectName{}, directViews...), directMVs...)
-				for _, directDep := range allDirect {
-					transitiveDeps := collectAllViewTransitiveDeps(im, directDep, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-					for _, td := range transitiveDeps {
-						k := td.name.String()
-						if !seenTransitive[k] {
-							seenTransitive[k] = true
-							depDescs = append(depDescs, fmt.Sprintf("%s %s depends on %s %s", td.kind, dropCascadeObjectName(td.name, o.ctx), td.parentKind, dropCascadeObjectName(td.parentName, o.ctx)))
-						}
+				if d, err := o.foreignDDL(); err == nil {
+					for _, use := range d.storedUses(o, tbl.OID) {
+						depDescs = append(depDescs, fmt.Sprintf("%s depends on table %s", use.desc, dropCascadeObjectName(resolvedName, o.ctx)))
 					}
 				}
 				if len(depDescs) > 0 {
@@ -8210,51 +8125,12 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 					display  string            // full display text, e.g. "view functestv3"
 					viewName parser.ObjectName // for view/matview drops
 					routine  *catalog.Routine  // for function drops
+					use      *dropObject       // a stored expression that names the table
 				}
 				var deps []cascadeDep
-				seen := map[string]bool{}
-
-				// Direct view dependents + all their transitive view/matview deps via BFS.
-				// M0148-0001h: by the RESOLVED table identity, as the RESTRICT
-				// path does (M0134-0069). The raw parsed name has an empty
-				// Schema for an unqualified DROP TABLE, which disables the
-				// schema filter below — so dropping one t1 also dropped every
-				// other schema's views over a different t1 (aggregates.sql's
-				// temp t1 took create_view.sql's testviewschm2 views). PG walks
-				// pg_depend by OID (findDependentObjects).
 				resolvedCascade := parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name}
-				viewNames := viewsDependingOnTable(im, resolvedCascade, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				for _, vn := range viewNames {
-					k := vn.String()
-					if !seen[k] {
-						seen[k] = true
-						deps = append(deps, cascadeDep{kind: "view", display: "view " + dropCascadeObjectName(vn, o.ctx), viewName: vn})
-					}
-					// Transitively reachable views/matviews from this view.
-					for _, td := range collectAllViewTransitiveDeps(im, vn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						k2 := td.name.String()
-						if !seen[k2] {
-							seen[k2] = true
-							deps = append(deps, cascadeDep{kind: td.kind, display: td.kind + " " + dropCascadeObjectName(td.name, o.ctx), viewName: td.name})
-						}
-					}
-				}
-				// Direct materialized view dependents + all their transitive deps via BFS.
-				matViewNames := matViewsDependingOnRelation(im, resolvedCascade, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-				for _, mvn := range matViewNames {
-					k := mvn.String()
-					if !seen[k] {
-						seen[k] = true
-						deps = append(deps, cascadeDep{kind: "materialized view", display: "materialized view " + dropCascadeObjectName(mvn, o.ctx), viewName: mvn})
-					}
-					// Transitively reachable matviews from this matview.
-					for _, td := range collectAllViewTransitiveDeps(im, mvn, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
-						k2 := td.name.String()
-						if !seen[k2] {
-							seen[k2] = true
-							deps = append(deps, cascadeDep{kind: td.kind, display: td.kind + " " + dropCascadeObjectName(td.name, o.ctx), viewName: td.name})
-						}
-					}
+				for _, td := range collectAllViewTransitiveDeps(im, resolvedCascade, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)) {
+					deps = append(deps, cascadeDep{kind: td.kind, display: td.kind + " " + dropCascadeObjectName(td.name, o.ctx), viewName: td.name})
 				}
 				// Direct function dependents (via TableDeps).
 				for _, r := range functionsDependingOnTable(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, name) {
@@ -8262,13 +8138,21 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 					deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
 				}
 				// Transitive function dependents via views being dropped.
-				for _, vn := range viewNames {
-					for _, r := range functionsDependingOnTable(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, vn) {
+				for _, view := range slices.Clone(deps) {
+					if view.routine != nil || view.use != nil {
+						continue
+					}
+					for _, r := range functionsDependingOnTable(o.ctx.Catalog, o.ctx.CurrentDatabaseOid, view.viewName) {
 						dn := routineCascadeDisplayName(r)
 						deps = append(deps, cascadeDep{kind: "function", display: "function " + dn, routine: r})
 					}
 				}
 
+				if d, err := o.foreignDDL(); err == nil {
+					for _, use := range d.storedUses(o, tbl.OID) {
+						deps = append(deps, cascadeDep{display: use.desc, use: use})
+					}
+				}
 				// Emit NOTICE: 1 object → individual; N > 1 → "N other objects" + DETAIL.
 				if len(deps) == 1 {
 					o.ctx.AddNotice(fmt.Sprintf("drop cascades to %s", deps[0].display))
@@ -8295,8 +8179,14 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 							return err
 						}
 					} else if d.kind == "function" && d.routine != nil {
-						if rs := routineRegistry(o.ctx); rs != nil {
-							_ = rs.DropRoutine(d.routine)
+						if rs := routineRegistry(o.ctx); rs != nil && rs.DropRoutine(d.routine) == nil {
+							if err := o.walLogDropRoutine(d.routine.OID); err != nil {
+								return err
+							}
+						}
+					} else if d.use != nil {
+						if err := d.use.drop(); err != nil {
+							return err
 						}
 					}
 				}
@@ -8313,30 +8203,10 @@ func (o *ddlOp) dropTables(s *parser.DropTableStmt, foreignToo bool) error {
 	return nil
 }
 
-// viewsDependingOnTable returns the names of views that directly reference tableName
-// in their FROM clause. Used by DROP TABLE CASCADE to cascade drops.
-// Only checks views in the same schema as the dropped table for performance.
+// viewsDependingOnTable returns the names of views that directly reference tableName.
+// Used by DROP TABLE CASCADE to cascade drops.
 func viewsDependingOnTable(im *catalog.InMemory, tableName parser.ObjectName, dbOid uint32) []parser.ObjectName {
-	var deps []parser.ObjectName
-	tblLower := strings.ToLower(tableName.Name)
-	tblSchema := normViewDepSchema(tableName.Schema)
-	for _, tbl := range im.AllUserViews(dbOid) {
-		if tbl.View == nil {
-			continue
-		}
-		// M0148-0001h: an explicitly qualified reference matches only when
-		// its schema is the dropped table's (`vs2.t1` is not public.t1 — the
-		// catalog spells public as "", which the old filter read as "any
-		// schema", so dropping public.t1 took vs2's views over vs2.t1). An
-		// unqualified reference keeps the previous rule: any view when the
-		// table is in public, else views in the table's own schema. PG binds
-		// the dependency by OID at CREATE VIEW (pg_depend); this name
-		// heuristic is the ledgered stand-in.
-		if selectRefsRelation(tbl.View, tblSchema, tblLower, normViewDepSchema(tbl.Schema)) {
-			deps = append(deps, parser.ObjectName{Schema: tbl.Schema, Name: tbl.Name})
-		}
-	}
-	return deps
+	return viewsReading(im, im.AllUserViews(dbOid), tableName, dbOid)
 }
 
 // normViewDepSchema maps the catalog's empty public schema to "public".
@@ -8347,49 +8217,8 @@ func normViewDepSchema(s string) string {
 	return strings.ToLower(s)
 }
 
-// selectRefsRelation reports whether sel (or a sub-select, set-op branch or
-// join input) references schema.name: a qualified reference by its schema,
-// an unqualified one when the table is in public (any view) or the view is in the
-// table's schema.
-func selectRefsRelation(sel *parser.SelectStmt, schema, name, viewSchema string) bool {
-	if sel == nil {
-		return false
-	}
-	refs := func(rv *parser.RangeVar) bool {
-		if rv.Subquery != nil {
-			return selectRefsRelation(rv.Subquery, schema, name, viewSchema)
-		}
-		if !strings.EqualFold(rv.Name, name) {
-			return false
-		}
-		if rv.Schema != "" {
-			return normViewDepSchema(rv.Schema) == schema
-		}
-		return schema == "public" || viewSchema == schema
-	}
-	for i := range sel.From {
-		if refs(&sel.From[i]) {
-			return true
-		}
-	}
-	for _, fe := range sel.FromExprs {
-		if refs(&fe.Base) {
-			return true
-		}
-		for j := range fe.Joins {
-			if refs(&fe.Joins[j].Right) {
-				return true
-			}
-		}
-	}
-	if sel.SetOp != nil && selectRefsRelation(sel.SetOp.Right, schema, name, viewSchema) {
-		return true
-	}
-	return sel.SetOpOperand != nil && selectRefsRelation(sel.SetOpOperand, schema, name, viewSchema)
-}
-
 // viewQueryUsesTempRelation is isQueryUsingTempRelation over the FROM items
-// selectRefsRelation walks: true when one of them resolves to a temporary
+// selectAnyRangeVar walks: true when one of them resolves to a temporary
 // relation.
 func (o *ddlOp) viewQueryUsesTempRelation(sel *parser.SelectStmt) bool {
 	return selectAnyRangeVar(sel, func(rv *parser.RangeVar) bool {
@@ -8924,6 +8753,10 @@ func (o *ddlOp) execCreateIndex(s *parser.CreateIndexStmt) error {
 	if name == "" {
 		name = o.autoIndexNameWithIncludes(tbl, indexNameColumns(s.Columns, s.ColExprs), s.IncludeColumns, "idx")
 	}
+	for i, e := range s.ColExprs {
+		s.ColExprs[i], _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))
+	}
+	s.Predicate, _ = bindTreeNames(o.ctx, s.Predicate, "", tableScope("", tbl.Columns))
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
 	if _, exists := o.ctx.Catalog.LookupIndex(idxName, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)); exists {
 		if s.IfNotExists {
@@ -10706,7 +10539,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := validateCheckExprColumns(act.CheckExpr, tbl.Name, tbl.Columns); err != nil {
 					return err
 				}
-				checkExpr, err := bindCheckOperators(o.ctx, act.CheckExpr, tbl.Columns)
+				checkExpr, err := bindCheck(o.ctx, act.CheckExpr, tbl.Columns)
 				if err != nil {
 					return err
 				}
@@ -12066,7 +11899,7 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err
 				}
-				def, err := bindTreeOperators(o.ctx, act.DefaultExpr, exprScope{}, "a default expression")
+				def, err := bindDefault(o.ctx, act.DefaultExpr)
 				if err != nil {
 					return err
 				}
@@ -13602,6 +13435,7 @@ func (o *ddlOp) execAlterTableAddExclude(tbl *catalog.Table, act parser.AlterTab
 		return constraintExists(tbl, name)
 	}
 	idxName := parser.ObjectName{Schema: o.explicitSchema(tbl.Schema), Name: name}
+	act.ExclusionWhere, _ = bindTreeNames(o.ctx, act.ExclusionWhere, "", tableScope("", tbl.Columns))
 	method := act.ExclusionMethod
 	if method == "" {
 		method = "btree"
@@ -14876,7 +14710,7 @@ func (o *ddlOp) validateCheckConstraintRows(tbl *catalog.Table, conName, exprSQL
 		}
 		return &ExecError{Code: "42601", Pos: 0, Message: err.Error()}
 	}
-	planned, err := optimizer.ResolveExprOver(expr, o.planCatalog(), "CHECK", []*catalog.Table{tbl}, []string{""})
+	planned, err := optimizer.ResolveExprOver(expr, storedPlanCatalog(o.ctx), "CHECK", []*catalog.Table{tbl}, []string{""})
 	if err != nil {
 		// Convert *planner.PlanError so the wire layer renders a clean
 		// "ERROR:  <message>" line — returning the raw PlanError would let its
@@ -14996,7 +14830,7 @@ func (o *ddlOp) indexPredicate(tbl *catalog.Table, where parser.Expr) (optimizer
 	if where == nil {
 		return nil, nil
 	}
-	pred, err := optimizer.ResolveExprOver(where, o.ctx.Catalog, "WHERE", []*catalog.Table{tbl}, []string{""})
+	pred, err := optimizer.ResolveExprOver(where, storedPlanCatalog(o.ctx), "WHERE", []*catalog.Table{tbl}, []string{""})
 	if pe, ok := err.(*optimizer.PlanError); ok {
 		return nil, &ExecError{Code: pe.Code, Message: pe.Message, Detail: pe.Detail, Hint: pe.Hint, Pos: pe.Pos}
 	}
@@ -15175,7 +15009,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 				// Resolve exactly as the build path does (resolveIndexKeyExprs,
 				// encodeExprIndexKey): ResolveIndexPredicate populates the
 				// ColumnRef Type that ExprResultType then reports.
-				planExpr, err := optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), colExprs[i], tbl)
+				planExpr, err := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl)
 				if err == nil && planExpr != nil {
 					if typ, ok := optimizer.ExprResultType(planExpr); ok {
 						if !isSupportedBTreeKeyType(typ.Name) {
@@ -15289,7 +15123,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 			// expression's type (ComputeIndexAttrs uses exprType), so
 			// `((f1 || f2) text_ops)` normalises like a text column.
 			// M0148-0001c3a8.
-			if pe, rerr := optimizer.ResolveIndexPredicate(ctxPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
+			if pe, rerr := optimizer.ResolveIndexPredicate(storedPlanCatalog(o.ctx), colExprs[i], tbl); rerr == nil && pe != nil {
 				if rt, ok := optimizer.ExprResultType(pe); ok {
 					typeName = rt.Name
 				}
@@ -15327,7 +15161,7 @@ func (o *ddlOp) createBTreeIndex(pos int, idxName parser.ObjectName, tbl *catalo
 	// M0119-0006: resolve expression key columns so the build indexes them too.
 	// Before this, `CREATE INDEX ON t(lower(c))` over pre-existing rows built an
 	// EMPTY index while INSERT-time maintenance did populate it.
-	keyExprs := resolveIndexKeyExprs(ctxPlanCatalog(o.ctx), tbl, idx)
+	keyExprs := resolveIndexKeyExprs(storedPlanCatalog(o.ctx), tbl, idx)
 	buildErr = o.bulkBuildBTreeFull(idx, idxRel, tbl, cols, keyExprs, unique, checkDup, nullsNotDistinct, idxName.String(), pos, predExpr)
 	if buildErr != nil && xp != nil && xp.Concurrent {
 		// The concurrent build failed after PG's phase 1 committed the
@@ -15521,6 +15355,13 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 	// outlives the Reset boundary.
 	sctxDDL := mmgr.Acquire(o.ctx.Mctx, mmgr.KindExpr)
 	defer sctxDDL.Release()
+	hasExpr := indexHasExprKey(idx)
+	describe := func(row Row, nullText string) string {
+		if hasExpr {
+			return expressionBuildKeyDescription(o.ctx, idx, row, nullText)
+		}
+		return btreeBuildKeyDescription(idx, cols, row, nullText != "")
+	}
 	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
 		slot, err := o.ctx.Pool.Pin(storage.BufferTag{Rel: rel, Block: blk})
 		if err != nil {
@@ -15645,7 +15486,7 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 						// M0134-0002 C3 slice 2.
 						return nil, (&ExecError{Code: "23505", Pos: 0,
 							Message: fmt.Sprintf("could not create unique index %q", indexName),
-							Detail:  btreeBuildKeyDescription(idx, cols, row, true) + " is duplicated."}).aboutConstraint(tbl, indexName)
+							Detail:  describe(row, "null") + " is duplicated."}).aboutConstraint(tbl, indexName)
 					}
 					seenNull[string(ndk)] = struct{}{}
 				}
@@ -15671,7 +15512,10 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 				// allocation. M0134-0002 C3 slice 2; M0134-0005af widened the
 				// gate from `unique` to `checkDup` so an ALTER TABLE … ADD
 				// EXCLUDE build (non-unique, checkDup=true) also captures it.
-				entry.KeyDesc = btreeBuildKeyDescription(idx, cols, row, false)
+				// An expression is evaluated again only for the row at fault.
+				if !hasExpr {
+					entry.KeyDesc = describe(row, "")
+				}
 			}
 			entries = append(entries, entry)
 		}
@@ -15702,6 +15546,15 @@ func (o *ddlOp) collectBTreeEntries(idx *catalog.Index, tbl *catalog.Table, cols
 		// tuplesortvariants.c:1686-1693). No errposition — Pos stays 0.
 		// M0134-0002 C3 slice 2.
 		if di := sortBuildEntriesFindDuplicate(o.ctx.pgIndexKeyDesc(idx), entries); di >= 0 {
+			if hasExpr {
+				for _, i := range []int{di - 1, di} {
+					row, err := fetchHeapRow(o.ctx, tbl, entries[i].Ptr)
+					if err != nil {
+						return nil, err
+					}
+					entries[i].KeyDesc = describe(row, "")
+				}
+			}
 			if idx.IsExclusion {
 				// PG's exclusion-constraint build-time DETAIL needs BOTH
 				// sides of the conflict (execIndexing.c:908-916:
@@ -18024,7 +17877,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i])
+			argDefaults[i] = bindExprNames(o.ctx, argDefaultSQL(a.Default, argTypes[i].Name, argTypeOIDs[i]), exprScope{})
 		}
 	}
 	volatile := s.Volatile
@@ -18882,7 +18735,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 			argModes[i] = "i"
 		}
 		if a.Default != nil {
-			argDefaults[i] = defaultExprToSQL(a.Default)
+			argDefaults[i] = bindExprNames(o.ctx, defaultExprToSQL(a.Default), exprScope{})
 		}
 	}
 	procSchema := s.Name.Schema
@@ -20546,8 +20399,8 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if err := checkTriggerAllowed(tbl, s); err != nil {
 		return err
 	}
-	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, exprScope{construct: "WHEN",
-		tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}, "this trigger")
+	rows := exprScope{construct: "WHEN", tables: []*catalog.Table{tbl, tbl}, aliases: []string{"new", "old"}}
+	whenExpr, err := bindTreeOperators(o.ctx, s.WhenExpr, rows, "this trigger")
 	if err != nil {
 		return err
 	}
@@ -20555,6 +20408,7 @@ func (o *ddlOp) execCreateTrigger(s *parser.CreateTriggerStmt) error {
 	if whenExpr != s.WhenExpr {
 		whenSQL = "" // with operators by name
 	}
+	whenExpr, whenSQL = bindTreeNames(o.ctx, whenExpr, whenSQL, rows)
 	trig := catalog.Trigger{
 		Name:               s.Name,
 		OID:                o.ctx.Catalog.AllocOID(),
@@ -20764,6 +20618,9 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 	if err != nil {
 		return err
 	}
+	usingSQL, withCheckSQL := boundSource(s.Using, usingExpr, s.UsingSQL), boundSource(s.WithCheck, withCheck, s.WithCheckSQL)
+	usingExpr, usingSQL = bindTreeNames(o.ctx, usingExpr, usingSQL, policy)
+	withCheck, withCheckSQL = bindTreeNames(o.ctx, withCheck, withCheckSQL, policy)
 	pol := catalog.PolicyInfo{
 		Name:       s.Name,
 		OID:        o.ctx.Catalog.AllocOID(),
@@ -20773,8 +20630,8 @@ func (o *ddlOp) execCreatePolicy(s *parser.CreatePolicyStmt) error {
 		Using:      usingExpr,
 		WithCheck:  withCheck,
 
-		UsingSQL:     boundSource(s.Using, usingExpr, s.UsingSQL),
-		WithCheckSQL: boundSource(s.WithCheck, withCheck, s.WithCheckSQL),
+		UsingSQL:     usingSQL,
+		WithCheckSQL: withCheckSQL,
 	}
 	// A new slice: a rollback puts the old one back.
 	tbl.Policies = append(slices.Clone(tbl.Policies), pol)
@@ -21502,6 +21359,9 @@ func (o *ddlOp) execCreateMatView(s *parser.CreateMatViewStmt) error {
 	// → pg_get_viewdef) and aborts the whole dump if it returns empty. Mirrors
 	// the plain-view path (vt.ViewDef = s.RawDef). M0110-0001 (DU-002 slice 60).
 	tbl.ViewDef = s.RawDef
+	if text, q, ok := bindViewNames(o.ctx, s.RawDef); ok {
+		tbl.ViewDef, tbl.View = text, q
+	}
 	if err := applyRelationDefaultACL(o.ctx, tbl); err != nil {
 		return err
 	}
@@ -21728,8 +21588,8 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 						}
 					}
 					for _, r := range rs.List() {
-						if r.DBOid == dropDBOid && r.Schema == schemaName {
-							if err := o.dropRoutineWrappers(r, s.Behavior); err != nil {
+						if r.DBOid == dropDBOid && r.Schema == schemaName && rs.LookupByOID(r.OID) != nil {
+							if err := o.dropRoutineDependents(r, s.Behavior); err != nil {
 								return err
 							}
 							// Build canonical arg list for NOTICE.
@@ -22335,6 +22195,11 @@ func (o *ddlOp) execDropCompat(s *parser.DropCompatStmt) error {
 							Hint:    "Use DROP ... CASCADE to drop the dependent objects too.",
 						}
 					}
+				}
+			}
+			if seq := sequenceRelation(o.ctx.Catalog, name.String(), seqDBOid); seq != nil {
+				if err := o.dropStoredUses(seq, "sequence", s.Behavior); err != nil {
+					return err
 				}
 			}
 			saveSequences(o.ctx, false, seqDBOid, name.String())
@@ -25015,6 +24880,7 @@ func (o *ddlOp) execCreateStatistics(s *parser.CreateStatisticsStmt) error {
 			if err := rejectUserOperators(o.ctx, e, tbl.Columns, "statistics expressions"); err != nil {
 				return err
 			}
+			e, _ = bindTreeNames(o.ctx, e, "", tableScope("", tbl.Columns))
 		}
 		exprs = append(exprs, defaultExprToSQL(e))
 	}
@@ -26827,14 +26693,14 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 	checks := slices.Clone(s.Checks)
 	for i, c := range checks {
 		if len(c.InValues) == 0 {
-			expr, err := bindCheckOperators(o.ctx, c.Expr, domainValueColumn(baseType))
+			expr, err := bindCheck(o.ctx, c.Expr, domainValueColumn(baseType))
 			if err != nil {
 				return err
 			}
 			checks[i].Expr = expr
 		}
 	}
-	def, err := bindTreeOperators(o.ctx, s.Default, exprScope{}, "a default expression")
+	def, err := bindDefault(o.ctx, s.Default)
 	if err != nil {
 		return err
 	}
@@ -26999,7 +26865,7 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 			expr = domainInValuesCheckExpr(d.Base.Name, s.CheckInValues, cat)
 		} else {
 			var err error
-			if expr, err = bindCheckOperators(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
+			if expr, err = bindCheck(o.ctx, expr, domainValueColumn(d.Base)); err != nil {
 				return err
 			}
 		}
@@ -27062,7 +26928,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		}
 		return nil
 	case "setdefault":
-		if !cat.SetDomainDefault(name, s.DefaultExpr, dbOid) {
+		def, err := bindDefault(o.ctx, s.DefaultExpr)
+		if err != nil {
+			return err
+		}
+		if !cat.SetDomainDefault(name, def, dbOid) {
 			return &ExecError{Code: "42704", Pos: s.Pos(), Message: fmt.Sprintf("type %q does not exist", s.Name)}
 		}
 		o.resyncDomainHeapAfterAlter(cat, name, dbOid)
@@ -27776,7 +27646,7 @@ func (o *ddlOp) dropColumn(tbl *catalog.Table, act parser.AlterTableAction, only
 		}
 	}
 
-	if err := dropTriggersOnColumn(o.ctx, tbl, dropIdx, act.Behavior == parser.DropCascade); err != nil {
+	if err := o.dropColumnUsers(tbl, dropIdx, act.Behavior); err != nil {
 		return err
 	}
 	return o.removeColumn(tbl, dropIdx)
@@ -28006,7 +27876,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 		if err := checkGeneratedFrom(t, act.ColumnName); err != nil {
 			return err
 		}
-		if err := checkTriggersOnColumn(o.ctx, t, act.ColumnName); err != nil {
+		if err := checkColumnUsers(o.ctx, t, act.ColumnName); err != nil {
 			return err
 		}
 	}

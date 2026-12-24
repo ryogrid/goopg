@@ -6,6 +6,7 @@
 --   \shard N SQL    directly on a shard
 --   \cut N TEXT     the connection breaks instead of passing on a statement that begins with TEXT
 --   \lose N TEXT    the statement is passed on, and the connection breaks instead of the reply
+--   \cancel N SQL   SQL for the coordinator, cancelled when it sleeps on the shard
 --   \break N        all connections to the shard break now
 
 == commit on all shards
@@ -224,8 +225,7 @@ SELECT count(*) FROM d;
 BEGIN;
 INSERT INTO d VALUES (1, 1), (2, 1), (3, 1);
 SAVEPOINT a;
-SET LOCAL statement_timeout = '500ms';
-SELECT * FROM slow2;
+\cancel 2 SELECT * FROM slow2;
 ROLLBACK TO a;
 SELECT count(*) FROM d;
 COMMIT;
@@ -233,8 +233,7 @@ COMMIT;
 == a statement is cancelled and the transaction ends
 BEGIN;
 INSERT INTO d VALUES (1, 1), (2, 1), (3, 1);
-SET LOCAL statement_timeout = '500ms';
-SELECT * FROM slow2;
+\cancel 2 SELECT * FROM slow2;
 COMMIT;
 SELECT count(*) FROM d;
 

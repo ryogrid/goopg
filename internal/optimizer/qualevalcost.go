@@ -420,6 +420,9 @@ func inSubPlanHashed(x *InExpr) bool {
 // the further arrays merged into it as column quals (M0148-0001c3a4 (i)).
 func saopDescents(c indexPathClause) float64 {
 	n := math.Max(float64(len(c.saop)), 1)
+	if SAOPArrayKey(c.saop) {
+		n = defaultArrayLength
+	}
 	for _, q := range c.saopColQuals {
 		if l := float64(len(q.array)); l > 1 {
 			n *= l

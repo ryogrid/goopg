@@ -231,14 +231,79 @@ func orInequalitySAOP(cat catalog.Catalog, tbl *catalog.Table, colName string, c
 // correctly. Without this the probe encoded the whole `{7, 8, 9}` string as
 // one integer key and failed with 22P02 (M0148-0001c3a4 (i)).
 func saopElementsFor(col catalog.Column, in *InExpr) ([]Expr, bool) {
-	list := in.List
-	if in.Quantified && !in.SplicedArray && len(list) == 1 {
-		// `= ANY ($1)`: the parameter is the array, not an element.
-		if _, isParam := list[0].(*ParamRef); isParam {
+	if runtimeArrayOperand(in) {
+		return saopArrayKey(col, in.List[0])
+	}
+	return arrayLiteralElements(col.Type, in.List)
+}
+
+// runtimeArrayOperand reports `op ANY|ALL (array)` with an array that is only
+// known at run time.
+func runtimeArrayOperand(in *InExpr) bool {
+	if !in.Quantified || in.SplicedArray || in.Plan != nil || len(in.List) != 1 {
+		return false
+	}
+	return paramOfExpr(in.List[0]) != nil || arrayOfUnknownLength(in.List[0])
+}
+
+// paramOfExpr is the parameter e consists of, below any casts.
+func paramOfExpr(e Expr) *ParamRef {
+	for {
+		c, isCast := e.(*CastExpr)
+		if !isCast {
+			p, _ := e.(*ParamRef)
+			return p
+		}
+		e = c.Operand
+	}
+}
+
+// saopArrayKey is the one-entry key list of `col = ANY ($1)`: the array itself,
+// which the executor takes apart (SAOPArrayKey). ok is false if the elements
+// are not of the column's type; PostgreSQL's cross-type operators are not
+// probed here.
+func saopArrayKey(col catalog.Column, e Expr) ([]Expr, bool) {
+	p := paramOfExpr(e)
+	if p == nil || col.Type.IsArray || isBpcharTypeName(col.Type.Name) || catalog.TypeNameToOID(col.Type.Name) == 0 {
+		return nil, false
+	}
+	elem := ""
+	if c, isCast := e.(*CastExpr); isCast {
+		name, isArray := strings.CutSuffix(strings.TrimSpace(c.TargetType), "[]")
+		if !isArray {
 			return nil, false
 		}
+		elem = name
+	} else {
+		if t := p.Type; t.IsArray {
+			elem = t.Name
+		} else if t.Name == "" || t.Name == "unknown" {
+			elem = col.Type.Name
+		} else {
+			return nil, false
+		}
+		typed := *p
+		typed.Type = catalog.Type{Name: elem, IsArray: true}
+		e = &typed
 	}
-	return arrayLiteralElements(col.Type, list)
+	text := func(oid uint32) bool { return oid == catalog.OIDText || oid == catalog.OIDVarChar }
+	eo, co := catalog.TypeNameToOID(elem), catalog.TypeNameToOID(col.Type.Name)
+	if eo != co && !(text(eo) && text(co)) {
+		return nil, false
+	}
+	return []Expr{e}, true
+}
+
+// SAOPArrayKey reports that the only key of a ScalarArrayOp probe on a column
+// that is no array is itself the array (saopArrayKey).
+func SAOPArrayKey(keys []Expr) bool {
+	if len(keys) != 1 || paramOfExpr(keys[0]) == nil {
+		return false
+	}
+	if c, isCast := keys[0].(*CastExpr); isCast {
+		return strings.HasSuffix(strings.TrimSpace(c.TargetType), "[]")
+	}
+	return keys[0].(*ParamRef).Type.IsArray
 }
 
 // arrayLiteralElements is saopElementsFor over the operand's type; the
@@ -463,10 +528,11 @@ func bitmapSAOPOnColumn(cat catalog.Catalog, tbl *catalog.Table, idx *catalog.In
 			}
 			usable := true
 			for _, e := range list {
-				if _, isNull := e.(*NullConst); isNull {
+				if _, isNull := e.(*NullConst); isNull || SAOPArrayKey(list) {
 					continue
 				}
-				if !isConstExpr(e) || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) {
+				_, isParam := e.(*ParamRef)
+				if !isConstExpr(e) && !isParam || !restrictionKeyUsable(cat, tbl.Columns[cr.Index], e) {
 					usable = false
 					break
 				}

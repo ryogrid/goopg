@@ -226,7 +226,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 	}
 	owner, set, barrier := st.viewOwner, st.viewOwnerSet, st.viewBarrier
 	restoreScope := hideStatementScope(cat)
-	restoreUsage := ignoreSchemaUsage(cat)
+	restoreUsage, restoreWatch := ignoreSchemaUsage(cat), pauseWatch(cat)
 	st.viewBarrier = barrier || view.SecurityBarrier
 	if view.SecurityInvokerSet && view.SecurityInvoker {
 		st.viewOwner, st.viewOwnerSet = 0, false
@@ -237,6 +237,7 @@ func setViewOwner(cat catalog.Catalog, view *catalog.Table) func() {
 		st.viewOwner, st.viewOwnerSet, st.viewBarrier = owner, set, barrier
 		restoreScope()
 		restoreUsage()
+		restoreWatch()
 	}
 }
 

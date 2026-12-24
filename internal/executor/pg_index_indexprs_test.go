@@ -114,14 +114,15 @@ func TestIndexExprsTextParenAndNullRules(t *testing.T) {
 		txt, ok := catalog.IndexExprsText(idx)
 		switch idx.Name {
 		case "idxexpr2_lower":
-			if !ok || txt != "lower(b)" {
-				t.Errorf("lower(b): IndexExprsText = (%q, %v), want (\"lower(b)\", true)", txt, ok)
+			// The stored text says which lower is meant; pg_get_expr hides it.
+			if !ok || txt != "pg_catalog.lower(b)" {
+				t.Errorf("lower(b): IndexExprsText = (%q, %v), want (\"pg_catalog.lower(b)\", true)", txt, ok)
 			}
 		case "idxexpr2_multi":
 			// A binary expression keeps its single wrapping parens; a bare func
 			// call has none — no extra wrapping is added on top.
-			if !ok || txt != "(a + c), upper(b)" {
-				t.Errorf("multi: IndexExprsText = (%q, %v), want (\"(a + c), upper(b)\", true)", txt, ok)
+			if !ok || txt != "(a + c), pg_catalog.upper(b)" {
+				t.Errorf("multi: IndexExprsText = (%q, %v), want (\"(a + c), pg_catalog.upper(b)\", true)", txt, ok)
 			}
 		case "idxexpr2_plain":
 			if ok || txt != "" {

@@ -129,9 +129,10 @@ func pushFilterToOnlyMember(f *Filter) {
 	}
 	for _, p := range m.path {
 		for _, t := range p.Targets {
-			switch t.(type) {
-			case *ColumnRef, *IntegerConst, *NullConst, *TableOidExpr:
-			default:
+			_, column := t.(*ColumnRef)
+			_, null := t.(*NullConst)
+			_, tableoid := t.(*TableOidExpr)
+			if _, constant := t.(*IntegerConst); !column && !null && !tableoid && !constant {
 				return
 			}
 		}

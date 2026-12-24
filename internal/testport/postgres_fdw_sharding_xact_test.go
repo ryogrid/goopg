@@ -62,6 +62,7 @@ func TestPort_PostgresFdwShardingTransactions(t *testing.T) {
 
 type fdwShardCluster struct {
 	a, b    *fdwPsql // two sessions of the coordinator
+	pid     string   // of a
 	shards  [3]*fdwPsql
 	proxies [3]*pgProxy
 	order   [3]int // the shards in the order of the remote COMMITs, from 0
@@ -99,6 +100,7 @@ func newFdwShardCluster(t *testing.T, bin, coordinator, shards string) *fdwShard
 		must(fmt.Sprintf("SELECT count(*) FROM probe%d;", i+1))
 	}
 	c.b = attachFdwPsql(t, bin, coordinator, fdwUpstreamDB)
+	c.pid = strings.TrimSpace(c.a.run("\\t on\nSELECT pg_backend_pid();\n\\t off"))
 	names := strings.Fields(c.a.run(`\t on
 SELECT server_name FROM postgres_fdw_get_connections();
 \t off`))
@@ -132,6 +134,7 @@ func (c *fdwShardCluster) scenario(t *testing.T, script string) string {
 	c.a.run("SELECT 1 FROM postgres_fdw_disconnect_all();")
 	c.b.run("SELECT 1 FROM postgres_fdw_disconnect_all();")
 	c.take()
+	open := false // the first session is in a transaction block
 	for _, line := range strings.Split(script, "\n") {
 		if line == "" {
 			continue
@@ -144,7 +147,7 @@ func (c *fdwShardCluster) scenario(t *testing.T, script string) string {
 		word, rest, _ := strings.Cut(line, " ")
 		shard := 0
 		switch word {
-		case `\shard`, `\cut`, `\lose`, `\break`:
+		case `\shard`, `\cut`, `\lose`, `\break`, `\cancel`:
 			var n string
 			n, rest, _ = strings.Cut(rest, " ")
 			shard = c.order[n[0]-'1']
@@ -156,11 +159,33 @@ func (c *fdwShardCluster) scenario(t *testing.T, script string) string {
 			b.WriteString(c.shards[shard].run(rest+";") + "\n")
 		case `\cut`, `\lose`:
 			c.proxies[shard].breakAtNext(rest, word == `\lose`)
+		case `\cancel`:
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.wait(t, shard, "no sleep to cancel", "SELECT count(*) = 1 FROM pg_stat_activity WHERE wait_event = 'PgSleep';")
+				c.b.run("SELECT pg_cancel_backend(" + c.pid + ");")
+			}()
+			reply := c.a.run(rest)
+			<-done
+			b.WriteString(hide(warningsLast(reply)) + "\n")
 		case `\break`:
 			c.proxies[shard].cut()
 			c.idle(t, shard)
 		default:
 			b.WriteString(hide(warningsLast(c.a.run(line))) + "\n")
+		}
+		if verb, _, _ := strings.Cut(strings.TrimSuffix(line, ";"), " "); verb == "BEGIN" {
+			open = true
+		} else if verb == "COMMIT" || verb == "PREPARE" || line == "ROLLBACK;" {
+			open = false
+		}
+		if !open {
+			// With parallel_commit an error comes back while the COMMITs to the
+			// other shards are still on their way.
+			for shard := range c.shards {
+				c.idle(t, shard)
+			}
 		}
 		received := c.take()
 		for i, shard := range c.order {
@@ -213,10 +238,15 @@ func (c *fdwShardCluster) take() (r [3][]string) {
 // idle waits until no transaction of the coordinator is open on a shard: a
 // backend takes a moment to see that its client has gone.
 func (c *fdwShardCluster) idle(t *testing.T, shard int) {
-	const sql = "\\t on\nSELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND xact_start IS NOT NULL;\n\\t off"
-	for end := time.Now().Add(20 * time.Second); strings.TrimSpace(c.shards[shard].run(sql)) != "0"; time.Sleep(10 * time.Millisecond) {
+	c.wait(t, shard, "a transaction is still open", "SELECT count(*) = 0 FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND xact_start IS NOT NULL;")
+}
+
+// wait waits until sql gives true on a shard.
+func (c *fdwShardCluster) wait(t *testing.T, shard int, what, sql string) {
+	for end := time.Now().Add(time.Minute); strings.TrimSpace(c.shards[shard].run("\\t on\n"+sql+"\n\\t off")) != "t"; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {
-			t.Fatalf("a transaction is still open on shard %d", shard+1)
+			t.Errorf("shard %d: %s", shard+1, what)
+			return
 		}
 	}
 }

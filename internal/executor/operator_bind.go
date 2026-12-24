@@ -257,6 +257,25 @@ func bindExprOperators(ctx *Context, e parser.Expr, scope exprScope) (parser.Exp
 	return rewriteParserExpr(e, qualifyOperators(found)), found, nil
 }
 
+// bindCheck binds the operators and the names of a condition kept as text.
+func bindCheck(ctx *Context, sql string, cols []catalog.Column) (string, error) {
+	text, err := bindCheckOperators(ctx, sql, cols)
+	if err != nil || text == "" {
+		return text, err
+	}
+	return bindExprNames(ctx, text, tableScope("CHECK", cols)), nil
+}
+
+// bindDefault binds the operators and the names of a default.
+func bindDefault(ctx *Context, e parser.Expr) (parser.Expr, error) {
+	bound, err := bindTreeOperators(ctx, e, exprScope{}, "a default expression")
+	if err != nil {
+		return nil, err
+	}
+	bound, _ = bindTreeNames(ctx, bound, "", exprScope{})
+	return bound, nil
+}
+
 // bindCheckOperators is bindExprOperators for a condition kept as text.
 func bindCheckOperators(ctx *Context, sql string, cols []catalog.Column) (string, error) {
 	if sql == "" {
@@ -341,7 +360,7 @@ func rejectUserOperators(ctx *Context, e parser.Expr, cols []catalog.Column, wha
 func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Column) (err error) {
 	bind := func(sql *string) {
 		if err == nil {
-			*sql, err = bindCheckOperators(o.ctx, *sql, cols)
+			*sql, err = bindCheck(o.ctx, *sql, cols)
 		}
 	}
 	for i := range s.Constraints {
@@ -353,18 +372,20 @@ func (o *ddlOp) bindTableOperators(s *parser.CreateTableStmt, cols []catalog.Col
 		return err
 	}
 	for i := range cols {
-		if cols[i].DefaultExpr, err = bindTreeOperators(o.ctx, cols[i].DefaultExpr, exprScope{}, "a default expression"); err != nil {
+		if cols[i].DefaultExpr, err = bindDefault(o.ctx, cols[i].DefaultExpr); err != nil {
 			return err
 		}
 		if err = checkGeneratedExpr(o.ctx, cols[i].GeneratedExpr, cols); err != nil {
 			return err
 		}
+		cols[i].GeneratedExpr = bindExprNames(o.ctx, cols[i].GeneratedExpr, tableScope("", cols))
 	}
 	if s.PartitionBy != nil {
-		for _, e := range s.PartitionBy.KeyExprs {
+		for i, e := range s.PartitionBy.KeyExprs {
 			if err = rejectUserOperators(o.ctx, e, cols, "partition key expressions"); err != nil {
 				return err
 			}
+			s.PartitionBy.KeyExprs[i], _ = bindTreeNames(o.ctx, e, "", tableScope("", cols))
 		}
 	}
 	return nil
@@ -431,7 +452,11 @@ func checkGeneratedExpr(ctx *Context, sql string, cols []catalog.Column) error {
 // generate_operator_name does: without the schema when search_path finds them.
 func displayOperators(ctx *Context, sql string) string {
 	const mark = "OPERATOR("
-	if ctx == nil || !strings.Contains(sql, mark) {
+	if ctx == nil {
+		return sql
+	}
+	sql = displayNames(ctx, sql)
+	if !strings.Contains(sql, mark) {
 		return sql
 	}
 	var path []string

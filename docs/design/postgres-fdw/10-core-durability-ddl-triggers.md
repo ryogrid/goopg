@@ -671,7 +671,47 @@ and `Server.dropTempLeftovers` deletes the rows before the first connection. A r
 made in pg_catalog on purpose has the mark `InPGCatalog` in its row; without the mark the owner
 decides (`executor.FindTempLeftovers`).
 
-## 23. Functions in statements
+## 23. Names in stored expressions
+
+PostgreSQL resolves the names in a view, default, constraint, index, policy, trigger condition,
+partition key, statistics object or argument default once, at CREATE, and stores OIDs. goopg stores
+SQL text and looked the names up again at each use, with the `search_path` of whoever used the object:
+a view could read another user's table, and a rename broke or redirected it.
+
+**Form.** The text stays, but a name that was resolved gets a mark in the place of the schema:
+`"\x01<oid>".name` (`catalog.StoredName`). The parser needs no change; `LookupTable` and
+`Routines.LookupByName` find the object by the OID and ignore the name behind the mark. System functions
+that an exact match does not choose are written as `pg_catalog.f`. A client cannot use a mark:
+an ordinary role has no USAGE on such a schema, and a superuser gains nothing by it.
+`bindViewNames`, `bindTreeNames`, `bindExprNames` (`executor/stored_names.go`) make the text and keep the
+old one if it does not resolve to the same columns.
+
+**Columns of a view.** `*` and `(f()).*` are written out. A relation gets an alias list with the names its
+columns have at CREATE (`"\x01<oid>*"` if the query had none), and RENAME, ADD and DROP COLUMN change that
+list in all views (`followColumnInViews`), so the names in the query stay valid. A column added later has a
+name there that no query can use.
+The same happens to relations in the subqueries of policies (`followColumnInPolicies`). A view that is
+stored as a query tree has column numbers and needs nothing.
+
+**Comparison.** Two expressions can be the same with and without the mark. ON CONFLICT resolves its target and
+compares it with the expressions of the index, as `infer_arbiter_indexes` does; a call is identified by the
+OID of its function. Partition keys and trigger conditions are compared without `pg_catalog.`.
+
+**Dependencies.** `storedUses` and `viewReads` find the users of an object by the marks. DROP uses them, and
+so does ALTER COLUMN TYPE, which refuses a column that a view or policy names.
+
+**Display.** `displayNames` replaces the marks by the present name, with the schema if `search_path` does not
+find the object. Virtual catalogs pass through it in `valuesOp.Open`, EXPLAIN in `explainShown`.
+
+**CREATE DATABASE ... TEMPLATE** gives views, sequences and functions new OIDs; `StoredNumbers` translates the
+marks.
+
+Not covered: types and collations in casts, bodies of SQL functions, rule actions. PostgreSQL also has text in
+the body of an ordinary SQL function; BEGIN ATOMIC bodies and rules should follow. An older version cannot read a
+directory with such expressions. What older versions stored stays as it is: `SearchPathDependents` lists it in
+the log at each start; `docs/reference/upgrade-notes-part-two.md` says how to create it again.
+
+## 24. Functions in statements
 
 A statement that names a function (ALTER, DROP, GRANT, COMMENT, CREATE TRIGGER, EVENT TRIGGER, OPERATOR, CAST, TRANSFORM, LANGUAGE, ACCESS METHOD, CONVERSION, FOREIGN DATA WRAPPER, ALTER EXTENSION) finds it with `lookupFuncWithArgs` or `functionNamed` (`executor/routine_name.go`). Both use `parsefunc.LookupFuncWithArgs`, the counterpart of the C function: types by OID, the first schema of the search path, functions and procedures of one signature hiding each other, built-in functions included. The registry's own lookups by name without a schema look in all schemas and are not for statements.
 
@@ -679,7 +719,7 @@ DROP FUNCTION, PROCEDURE and ROUTINE look up all their functions first and drop 
 
 The owner check and the statement share the result of the lookup (`ddlOp.foundRoutines`), and CREATE OR REPLACE replaces only the function whose owner it has checked (`Routines.CreateReplacing`): with two lookups the statement could change a function that nobody checked, because the name was ambiguous for one of them or because another session moved something in between. For the same reason `ddlOp.qualifyNames` gives a schema to the names of collations, conversions, statistics and text search objects before the check, since their registries take a name without one for public's.
 
-A call without a schema still finds a function that is nowhere on the search path, because goopg keeps views and defaults as text.
+A call finds functions of the search path only. The exception is a text that a version before section 23 stored, which does not say where its names were found (`SearchPathCatalog.FindsAnywhere`).
 
 ## Tasks
 
