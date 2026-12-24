@@ -156,7 +156,7 @@ func (r *tokenReader) syntaxError() error {
 
 func isSpaceByte(c byte) bool { return c == ' ' || c >= '\t' && c <= '\r' }
 
-func isOperatorByte(c byte) bool { return strings.IndexByte("!&|()", c) >= 0 }
+func isOperatorByte(c byte) bool { return strings.IndexByte("!&|()<", c) >= 0 }
 
 // next is gettoken_tsvector. In a query it stops before a colon or an operator.
 func (r *tokenReader) next() (word string, positions []Position, ok bool, err error) {
