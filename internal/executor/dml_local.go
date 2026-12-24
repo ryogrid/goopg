@@ -630,16 +630,20 @@ func (o *updateOp) newVersion(m *dmlMember, version, from Row, at storage.ItemPo
 		row = remapParentRowToChild(row, version, cols, m.cols)
 	}
 	if tableHasTrigger(m.tbl, "before", "update", true) {
-		// The trigger does not see the generated columns, and they are computed
-		// from what it returns.
-		for i := range m.cols {
-			if m.cols[i].GeneratedExpr != "" {
-				row[i] = NullDatum
-			}
-		}
+		hideGenerated(m.cols, row)
 		return row, nil
 	}
 	return row, computeStoredGenerated(ctx, m.tbl, m.cols, row)
+}
+
+// hideGenerated clears the generated columns of NEW: a BEFORE trigger does not see
+// them, and they are computed from what it returns.
+func hideGenerated(cols []catalog.Column, row Row) {
+	for i := range cols {
+		if cols[i].GeneratedExpr != "" {
+			row[i] = NullDatum
+		}
+	}
 }
 
 // leaves returns the other partition that newRow belongs to, and the row in its
