@@ -301,6 +301,9 @@ func EstimateRows(n Node) int64 {
 		if r, ok := stampedUpperRows(&x.PlanCost); ok {
 			return r
 		}
+		if x.CurrentOf != "" {
+			return 1
+		}
 		all := &SeqScan{Table: x.Table}
 		return scaleByFloat(seqScanRows(all), clauseSelectivity(x.TidQual(), all))
 	case *NestedLoopIndexJoin:

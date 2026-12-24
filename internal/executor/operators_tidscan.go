@@ -67,6 +67,17 @@ func (o *tidScanOp) listTIDs() error {
 	if err != nil {
 		return err
 	}
+	if o.plan.CurrentOf != "" {
+		tid, ok, err := o.ctx.currentOf(o.plan.CurrentOf, o.plan.Table)
+		if err != nil || !ok {
+			return err
+		}
+		latest, err := latestTID(o.ctx, o.rel, tid)
+		if err == nil {
+			o.tids = []storage.ItemPointer{*latest}
+		}
+		return err
+	}
 	add := func(text string) error {
 		tid, err := ParseTID(text)
 		if err != nil {

@@ -43,6 +43,8 @@ type dmlMember struct {
 	// of them that read the target only, joint those that read more.
 	quals, own, joint []optimizer.Expr
 
+	at *storage.ItemPointer // the only row that is changed, for WHERE CURRENT OF
+
 	refs *bool // the answer of referenced
 
 	attrs *indexAttrs
@@ -402,7 +404,7 @@ func scanMembers(ctx *Context, m *dmlMember, sets [][]Row, change func(ptr stora
 		}
 	}
 	pair := MaterializedSlot{hasCTID: true} // the target's row and a joined one
-	return scanMatching(ctx, m.rel, m.tbl.OID, m.cols, scanPred, func(blk storage.BlockNumber, slot uint16, row Row) error {
+	return scanMatchingAt(ctx, m.rel, m.tbl.OID, m.cols, scanPred, m.at, func(blk storage.BlockNumber, slot uint16, row Row) error {
 		ptr := storage.ItemPointer{Block: blk, Offset: slot}
 		if recheck {
 			if ok, err := rowQualifies(ctx, m, m.own, row, nil, ptr); err != nil || !ok {
@@ -871,9 +873,10 @@ func (o *updateOp) updateLocal() error {
 		if m.colMap == nil {
 			m.setRefs, m.setRefsAll = updateSetRefCols(o.plan.Set, len(m.cols))
 		}
-		if len(sets) == 0 && len(members) == 1 && o.idxScan != nil && o.idxScan.Key != nil {
-			// One equality key; the scan below does any other index condition.
-			err = o.updateViaIndex(m)
+		if o.plan.CurrentOf != "" {
+			err = changeCurrentOf(ctx, o.plan.CurrentOf, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+				return o.updateRow(m, ptr, row, from)
+			})
 		} else {
 			err = scanMembers(ctx, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
 				return o.updateRow(m, ptr, row, from)
@@ -1012,9 +1015,14 @@ func (o *deleteOp) deleteLocal() error {
 		return err
 	}
 	for _, m := range members {
-		err := scanMembers(ctx, m, sets, func(ptr storage.ItemPointer, row, from Row) (bool, error) {
+		change := func(ptr storage.ItemPointer, row, from Row) (bool, error) {
 			return o.deleteRow(m, ptr, row, from)
-		})
+		}
+		if o.plan.CurrentOf != "" {
+			err = changeCurrentOf(ctx, o.plan.CurrentOf, m, sets, change)
+		} else {
+			err = scanMembers(ctx, m, sets, change)
+		}
 		if err != nil {
 			return err
 		}
@@ -1077,81 +1085,4 @@ func (t *rowTarget) update(tbl *catalog.Table, oldRow, newRow Row, hot bool) (st
 		return stored, false, err
 	}
 	return stored, true, stampOldCtid(ctx, t.rel, t.ptr.Block, t.ptr.Offset, stored)
-}
-
-// updateViaIndex is updateLocal for a table where an index has the rows for an
-// equality condition. The rows are collected first: the index cannot be changed
-// while it is read.
-func (o *updateOp) updateViaIndex(m *dmlMember) error {
-	ctx, ix := o.ctx, o.idxScan
-	tree, err := openIndexBTree(ctx, ix.Index, ctx.Catalog.IndexRelFileNode(ix.Index))
-	if err != nil {
-		return &ExecError{Code: "XX000", Pos: ix.Pos(), Message: err.Error()}
-	}
-	key, err := evalExpr(ix.Key, nil, ctx)
-	if err != nil || key.IsNull() {
-		return err
-	}
-	col, ok := ctx.Catalog.LookupColumn(ix.Table, ix.Index.Columns[0])
-	if !ok {
-		return &ExecError{Code: "XX000", Pos: ix.Pos(), Message: fmt.Sprintf("indexed column %q not found on table %q", ix.Index.Columns[0], ix.Table.Name)}
-	}
-	lo, bad := ctx.indexProbeKey(ix.Index, []indexProbeKeyPart{{col: col, val: key, pos: ix.Key.Pos()}})
-	if bad != nil {
-		return bad
-	}
-	hi := lo
-	if len(ix.Index.Columns) > 1 {
-		hi = ctx.compositeUpperBound(ix.Index, lo)
-	}
-	type found struct {
-		ptr storage.ItemPointer
-		row Row
-	}
-	var rows []found
-	seen := map[storage.ItemPointer]bool(nil)
-	err = tree.RangeScan(lo, hi, func(_ []byte, ptr storage.ItemPointer) (bool, error) {
-		s, err := ctx.Pool.Pin(storage.BufferTag{Rel: m.rel, Block: ptr.Block})
-		if err != nil {
-			return false, err
-		}
-		s.RLock()
-		tup, slot, visible := followHOTChain(s.Page(), ptr.Offset, ctx.Snap, ctx.Tx.XID, ctx.MultiXact, ctx.CmdID, ctx.comboStore(), ctx.subxactResolver())
-		s.RUnlock()
-		ctx.Pool.Unpin(s)
-		if !visible {
-			return true, nil
-		}
-		// Every update that is not HOT leaves an entry behind until VACUUM, and
-		// all of them lead to the same version.
-		at := storage.ItemPointer{Block: ptr.Block, Offset: slot}
-		if len(rows) > 0 {
-			if seen == nil {
-				seen = map[storage.ItemPointer]bool{rows[0].ptr: true}
-			}
-			if seen[at] {
-				return true, nil
-			}
-			seen[at] = true
-		}
-		row := make(Row, len(m.cols))
-		if err := DecodeRowIntoMctxPGTuple(row, m.cols, tup.Data, tup.Bitmap, int(tup.Header.Infomask2&0x07FF), nil); err != nil {
-			return false, unreadableTuple(m.rel, at, err)
-		}
-		applyEnumColumns(row, ctx.enumColumns(m.cols))
-		if ok, err := rowQualifies(ctx, m, m.quals, row, nil, at); err != nil || !ok {
-			return err == nil, err
-		}
-		rows = append(rows, found{at, row})
-		return true, nil
-	})
-	if err != nil {
-		return err
-	}
-	for _, r := range rows {
-		if _, err := o.updateRow(m, r.ptr, r.row, nil); err != nil {
-			return err
-		}
-	}
-	return nil
 }

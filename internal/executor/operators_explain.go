@@ -3295,8 +3295,12 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(filt, reg, qualify))})
 		}
 	case *optimizer.TidScan:
-		cond := qualifyForeignColumns(p.TidQual(), p, reg)
-		*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		if p.CurrentOf != "" {
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: CURRENT OF " + explainIdent(p.CurrentOf))})
+		} else {
+			cond := qualifyForeignColumns(p.TidQual(), p, reg)
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: " + qualText(cond, reg, qualify))})
+		}
 		if attachedFilter != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
 		}
@@ -3430,6 +3434,9 @@ func emitNodeDetailLines(n optimizer.Node, indent string, verbose bool, rows *[]
 		// REPEATABLE only when the clause carried one.
 		if p.TableSample != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Sampling: " + formatTableSample(p.TableSample, reg, qualify))})
+		}
+		if p.CurrentOf != "" {
+			*rows = append(*rows, Row{NewStringDatum(indent + "TID Cond: CURRENT OF " + explainIdent(p.CurrentOf))})
 		}
 		if attachedFilter != nil {
 			*rows = append(*rows, Row{NewStringDatum(indent + "Filter: " + qualText(attachedFilter, reg, qualify))})
@@ -9780,6 +9787,9 @@ func planChildren(n optimizer.Node) []optimizer.Node {
 func seqScanLabel(p *optimizer.SeqScan) string {
 	if p.TableSample != nil {
 		return "Sample Scan"
+	}
+	if p.CurrentOf != "" {
+		return "Tid Scan"
 	}
 	return "Seq Scan"
 }

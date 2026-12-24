@@ -1052,7 +1052,7 @@ func (s *Server) describeViaPlanner(ctx context.Context, query string, sess *mis
 			if perr != nil {
 				return nil, false
 			}
-			if !schemaOnly && planCacheIsCacheable(node) && !isCurrentOfDML(stmts[0]) {
+			if !schemaOnly && planCacheIsCacheable(node) {
 				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
 			}
 		}

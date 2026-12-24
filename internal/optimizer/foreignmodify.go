@@ -254,6 +254,7 @@ type foreignChange struct {
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
+	cursor    string // of WHERE CURRENT OF
 
 	bound     bool
 	outExprs  []Expr // of RETURNING
@@ -283,7 +284,7 @@ type foreignChangeInput struct {
 	set       []parser.UpdateAssign
 	returning []parser.ResTarget
 	options   []parser.ReturningOption
-	currentOf bool
+	cursor    string // of WHERE CURRENT OF
 
 	dmlTarget
 }
@@ -292,12 +293,12 @@ type foreignChangeInput struct {
 // into an ordinary query, so that joins and conditions are planned as for a
 // SELECT; what the query returns is replaced by foreignChange.targets.
 func planForeignChange(t *ForeignTarget, in foreignChangeInput, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, *foreignChange, error) {
-	if in.currentOf && (t.tree == nil || t.tree.foreign) {
+	if in.cursor != "" && (t.tree == nil || t.tree.foreign) {
 		return nil, nil, &PlanError{Code: "0A000", Message: "WHERE CURRENT OF is not supported for this table type"}
 	}
 	t.setViewChain(in.chain)
 	ch := &foreignChange{target: t, proxy: in.proxy, star: in.star, viewCols: in.cols, alias: strings.ToLower(in.target.Alias), explicit: in.target.Alias != "",
-		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options}
+		viewQual: in.qual, checkQual: in.check, set: in.set, returning: in.returning, options: in.options, cursor: in.cursor}
 	if ch.alias == "" {
 		ch.alias = strings.ToLower(t.Table.Name)
 		if t.View != nil {
