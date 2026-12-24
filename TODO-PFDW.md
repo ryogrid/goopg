@@ -155,14 +155,14 @@ table); joins and aggregates are done above the Append, not per shard.
 - [x] S-1 Design document 16 with acceptance statements and the limits of the original; review by an agent
 - [x] S-2 `TestPort_PostgresFdwSharding`: coordinator goopg and PostgreSQL over the same shards, plans and results compared, list of differences; shards PostgreSQL and goopg
 - [x] S-3 Joins per shard, also sent as a whole: inner, outer, semi, anti, n-way (P17-11)
-- [ ] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
-- [ ] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
+- [x] S-4 Aggregates per shard, full and partial (P17-12); DISTINCT and ORDER BY ... LIMIT over them
+- [x] S-3b Joins of tables with unequal bounds (P17-13, `partition_bounds_merge`), after S-4; a listed difference until then
 - [x] S-5 UPDATE and DELETE with a join on the key (P17-10, P16-11)
 - [ ] S-6 Placement: routing of INSERT and COPY in batches, rows moved by UPDATE of the key, same hash as PostgreSQL, ATTACH and DETACH, partitions on several levels
 - [ ] S-7 Pruning at plan time, start and run time over foreign partitions, `= ANY`, joins with a pruned side
 - [x] S-8 Transactions over several shards: snapshot of REPEATABLE READ, savepoints, `parallel_commit`, `parallel_abort`, errors and lost connections in each phase, as in the original (no two-phase commit)
 - [ ] S-9 Parallel shards: async Append with joins and aggregates; time of the statements against PostgreSQL as coordinator and against one server
-- [ ] S-10 User documentation: a sharded setup step by step, what is sent, limits
+- [x] S-10 User documentation: a sharded setup step by step, what is sent, limits
 
 ## Order from 2026-12-24 on: postgres_fdw as the original first
 
@@ -214,7 +214,7 @@ data directories of older versions (P14-22 and the like come last).
 
 - [x] P14-7 Locking clauses: a) errors, b) partitioned tables, with the junk columns `tableoid` and `ctid`, c) recheck of copied rows (§10)
 - [x] P14-10 OLD/NEW without a row; `RETURNING WITH` (§11)
-- [ ] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
+- [x] P14-5 Trigger clones; leaf's triggers everywhere; missing clones made at load; run-time and plan-time merging deleted (§9)
 - [x] P14-24a Replay writes a page image, and initialises a page, without reading the old page: a page torn by a crash kept the server from starting
 - [x] P14-25 `TestPort_Subscription013Partition` fails now and then ("update/delete target row is missing in tab2_1", 2 of 29 runs on a477e3910, 0 of 28 on c47eb4acd): the conflicts are detected and logged, but not yet in the log when the publisher already shows the position as replayed. Find out whether the apply worker reports a position before it has applied it. The test prints both logs when it fails Seen again on 835e24445: both conflicts are in the log file, but the test read nothing after its offset. `TestPort_Recovery002ArchivingFull` failed once in the same way ("recovery_end_command failure" not seen). The test now prints offset, size and read error. Also with a PG publisher (1 run). To be settled: does a subscriber ever report flush/replay beyond what it applied (lost transactions after a crash), or is only the log read too early. Settled: the harness copied the log through a pipe, late; the server writes it itself now (68870ffa7). A test holds the apply and kills the subscriber: nothing is confirmed early (c06e2216c, comes with P14-24b)
 - [x] P14-27 Concurrent `SELECT ... FOR UPDATE` + `UPDATE` of one row (5 clients or more, no restart): committed updates are lost, FOR UPDATE returns no row, the row is no longer found through its primary key and the same key can be inserted again. Also before wave 1. First of all. Found on the way: VACUUM cuts off tail pages without a second look; statements through a partitioned parent take no lock on the partition, so VACUUM or TRUNCATE run beside them (a row was lost)
