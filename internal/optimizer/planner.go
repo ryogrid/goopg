@@ -9475,7 +9475,7 @@ func planTSTokenType(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, l
 	}
 	ctx := lateralCtx
 	if ctx == nil {
-		ctx = &resolveContext{cat: cat}
+		ctx = &resolveContext{cat: cat, parent: planParentOf(cat)}
 	}
 	arg, err := resolveExpr(tf.Args[0], ctx)
 	if err != nil {
@@ -19317,6 +19317,8 @@ func exprType(e Expr) catalog.Type {
 		case "array_cat", "array_append", "array_prepend", "array_remove", "array_replace", "array_larger",
 			"array_smaller", "trim_array", "array_sample", "array_shuffle", "array_reverse", "array_sort", "array_fill":
 			return arrayFuncType(x)
+		case "get_current_ts_config":
+			return catalog.Type{Name: "regconfig"}
 		case "to_tsvector", "strip", "setweight", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter":
 			return catalog.Type{Name: "tsvector"}
 		case "to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",

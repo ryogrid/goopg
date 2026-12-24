@@ -21,7 +21,7 @@ func TestCreateTSDictCrossDatabaseIsolation(t *testing.T) {
 	// pg_ts_dict view; user dictionaries follow it.
 	builtinRows := len(builtinTSDicts())
 
-	first := &UserTSDict{Name: "simple_dict", Owner: 10, Template: BuiltinTSTemplateOID["simple"]}
+	first := &UserTSDict{Name: "simple_dict", Owner: 10, Template: 3727}
 	firstOID, err := c.CreateTSDict(first, "public", DefaultDBOid)
 	if err != nil {
 		t.Fatalf("CreateTSDict under DefaultDBOid: %v", err)
@@ -29,7 +29,7 @@ func TestCreateTSDictCrossDatabaseIsolation(t *testing.T) {
 
 	// The exact same (schema, name) under a distinct database must NOT
 	// collide, unlike a genuine same-database duplicate.
-	second := &UserTSDict{Name: "simple_dict", Owner: 10, Template: BuiltinTSTemplateOID["simple"]}
+	second := &UserTSDict{Name: "simple_dict", Owner: 10, Template: 3727}
 	secondOID, err := c.CreateTSDict(second, "public", otherDB)
 	if err != nil {
 		t.Fatalf("CreateTSDict under a distinct dbOid falsely collided: %v", err)

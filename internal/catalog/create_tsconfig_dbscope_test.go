@@ -18,7 +18,7 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 	first := &UserTSConfig{
 		Name:   "my_cfg",
 		Owner:  10,
-		Parser: BuiltinTSParserOID["default"],
+		Parser: DefaultTSParserOID,
 	}
 	firstOID, err := c.CreateTSConfig(first, "public", DefaultDBOid)
 	if err != nil {
@@ -30,7 +30,7 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 	second := &UserTSConfig{
 		Name:   "my_cfg",
 		Owner:  10,
-		Parser: BuiltinTSParserOID["default"],
+		Parser: DefaultTSParserOID,
 	}
 	secondOID, err := c.CreateTSConfig(second, "public", otherDB)
 	if err != nil {
@@ -42,7 +42,7 @@ func TestCreateTSConfigCrossDatabaseIsolation(t *testing.T) {
 
 	// A genuine same-database duplicate still errors (regression guard for
 	// the existing single-database behavior).
-	if _, err := c.CreateTSConfig(&UserTSConfig{Name: "my_cfg", Parser: BuiltinTSParserOID["default"]}, "public", DefaultDBOid); err == nil {
+	if _, err := c.CreateTSConfig(&UserTSConfig{Name: "my_cfg", Parser: DefaultTSParserOID}, "public", DefaultDBOid); err == nil {
 		t.Error("same-database duplicate CreateTSConfig should still error")
 	}
 

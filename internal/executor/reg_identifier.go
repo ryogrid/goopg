@@ -721,6 +721,13 @@ func RegOutSession(ctx *Context, typeName string, oid uint32) string {
 		return regoperOut(oid, ctx)
 	case "regoperator":
 		return regoperatorOut(oid, ctx)
+	case "regconfig", "regdictionary":
+		// Another object of the name can hide this one, though its schema is in the path.
+		if visible, exists := textSearchVisible(ctx, typeName, oid); exists {
+			im, _ := underlyingInMemory(ctx.Catalog)
+			name, _ := textSearchName(im, typeName, oid, func(string) bool { return !visible }, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))
+			return name
+		}
 	}
 	return RegOutVisible(typeName, oid, ctx.Catalog, func(s string) bool { return RegObjectSchemaVisible(ctx, s) },
 		catalog.NamespaceDBOid(ctx.CurrentDatabaseOid))

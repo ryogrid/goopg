@@ -62,10 +62,7 @@ func lookupTextSearch(ctx *Context, typeName string, names []string, pos int, in
 	default:
 		return 0, &ExecError{Code: "42601", Pos: pos, Message: "improper qualified name (too many dotted names): " + full}
 	}
-	name, schemas := names[len(names)-1], searchPathSchemas(ctx)
-	if !slices.Contains(schemas, "pg_catalog") {
-		schemas = append([]string{"pg_catalog"}, schemas...)
-	}
+	name, schemas := names[len(names)-1], textSearchPath(ctx)
 	if len(names) == 2 {
 		if err := checkSchemaUsage(ctx, names[0], pos); err != nil {
 			return 0, err
@@ -91,6 +88,31 @@ func lookupTextSearch(ctx *Context, typeName string, names []string, pos int, in
 		kind = "dictionary"
 	}
 	return 0, &ExecError{Code: "42704", Pos: pos, Message: fmt.Sprintf("text search %s \"%s\" does not exist", kind, full)}
+}
+
+// textSearchPath is the search path with the pg_catalog that is searched first if it is not
+// in it.
+func textSearchPath(ctx *Context) []string {
+	schemas := searchPathSchemas(ctx)
+	if !slices.Contains(schemas, "pg_catalog") {
+		schemas = append([]string{"pg_catalog"}, schemas...)
+	}
+	return schemas
+}
+
+// textSearchVisible is TSConfigIsVisibleExt and TSDictionaryIsVisibleExt.
+func textSearchVisible(ctx *Context, typeName string, oid uint32) (visible, exists bool) {
+	im, ok := underlyingInMemory(ctx.Catalog)
+	if !ok {
+		return false, false
+	}
+	for _, o := range textSearchObjects(im, typeName, catalog.NamespaceDBOid(ctx.CurrentDatabaseOid)) {
+		if o.oid == oid {
+			found, err := lookupTextSearch(ctx, typeName, []string{o.name}, 0, true)
+			return err == nil && found == oid, true
+		}
+	}
+	return false, false
 }
 
 // textSearchName finds the name that regconfigout or regdictionaryout writes.

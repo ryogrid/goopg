@@ -14079,6 +14079,12 @@ func evalFuncCall(x *optimizer.FuncCall, slot SlotView, ctx *Context) (Datum, er
 		// Returns the relation for a given filenode. Stub: returns NULL.
 		return NullDatum, nil
 
+	case "get_current_ts_config":
+		oid, err := defaultTextSearchConfig(ctx)
+		if err != nil {
+			return NullDatum, err
+		}
+		return NewIntDatum(int64(oid)), nil
 	case "to_tsvector", "strip", "setweight", "tsvector_to_array", "array_to_tsvector", "tsvector_concat", "ts_delete", "ts_filter",
 		"to_tsquery", "plainto_tsquery", "phraseto_tsquery", "websearch_to_tsquery",
 		"tsquery_and", "tsquery_or", "tsquery_not", "tsquery_phrase", "numnode", "querytree",

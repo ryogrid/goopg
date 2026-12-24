@@ -31,7 +31,7 @@ func (o *ddlOp) dropTextSearchObjects(s *parser.DropCompatStmt, kind string) err
 			return err
 		}
 		if oid < firstUnpinnedOID {
-			return &ExecError{Code: "2BP01", Message: "cannot drop " + kind + " " + n.String() + " because it is required by the database system"}
+			return &ExecError{Code: "2BP01", Message: "cannot drop " + d.textSearchDescription(kind, "pg_catalog", n.Name, oid) + " because it is required by the database system"}
 		}
 		found := d.matchingMembers(kind, func(_ string, o, _ uint32) bool { return o == oid })
 		if len(found) == 0 {
@@ -56,7 +56,6 @@ func (d *foreignDDL) dropTextSearchObject(kind string, m *memberObject) *dropObj
 			if !d.im.DropTSConfig(m.name, m.schema, d.dbOid) {
 				return concurrentUpdate()
 			}
-			d.im.DropCompatObject(kind, m.name)
 			deleteTSConfigCatalogRows(d.ctx, obj.oid)
 			return d.forget(obj.class, obj.oid)
 		}
@@ -76,7 +75,6 @@ func (d *foreignDDL) dropTextSearchObject(kind string, m *memberObject) *dropObj
 		if !d.im.DropTSDict(m.name, m.schema, d.dbOid) {
 			return concurrentUpdate()
 		}
-		d.im.DropCompatObject(kind, m.name)
 		deleteTSDictCatalogRow(d.ctx, obj.oid)
 		return d.forget(obj.class, obj.oid)
 	}

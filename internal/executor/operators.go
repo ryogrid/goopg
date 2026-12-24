@@ -318,6 +318,8 @@ func (o *valuesOp) Open(ctx *Context) error {
 			// — mirrors the pg_ts_dict branch above. M0122-0007 4e
 			// follow-up (DU-002 round-trip probe unblock).
 			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSConfigRows())
+		} else if tbl.Name == "pg_ts_config_map" && ctx != nil && ctx.PgTSConfigMapRows != nil {
+			o.rows = rematerialiseVirtualRowsFromStrings(tbl, ctx.PgTSConfigMapRows())
 		} else if tbl.Name == "pg_publication" && ctx != nil && ctx.PgPublicationRows != nil {
 			// pg_publication must list the connecting database's own CREATE
 			// PUBLICATION'd publications, not always DefaultDBOid's — mirrors

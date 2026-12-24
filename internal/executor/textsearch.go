@@ -75,11 +75,8 @@ func textSearchDictionary(im *catalog.InMemory, db, oid uint32) (tsearch.Diction
 		if d.OID != oid {
 			continue
 		}
-		var options []tsearch.Option
-		for _, o := range catalog.DeserializeTSDictOptions(d.InitOption) {
-			options = append(options, tsearch.Option{Name: strings.ToLower(o.Key), Value: o.Value})
-		}
-		dict, err := tsearch.NewDictionary(catalog.TSTemplateName(d.Template), options)
+		tmpl, _ := catalog.TSTemplateByOID(d.Template)
+		dict, err := tsearch.NewDictionary(tmpl.Name, tsOptions(catalog.DeserializeTSDictOptions(d.InitOption)))
 		return dict, tsError(err, 0)
 	}
 	return nil, &ExecError{Code: "XX000", Message: fmt.Sprintf("cache lookup failed for text search dictionary %d", oid)}

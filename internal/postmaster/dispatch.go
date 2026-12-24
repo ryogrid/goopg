@@ -3069,6 +3069,9 @@ func (s *Server) wireExtensionRows(ectx *executor.Context, dbName string) {
 		ectx.PgTSConfigRows = func() [][]string {
 			return ptc.PGTSConfigRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
 		}
+		ectx.PgTSConfigMapRows = func() [][]string {
+			return ptc.PGTSConfigMapRowsForDBOid(catalog.NamespaceDBOid(ectx.CurrentDatabaseOid))
+		}
 	}
 	// pg_publication must likewise reflect the connecting database's own
 	// CREATE PUBLICATION'd publications, not always DefaultDBOid's.
@@ -3209,6 +3212,7 @@ type pgTSDictRowLister interface {
 // M0122-0007 4e follow-up (DU-002 round-trip probe unblock).
 type pgTSConfigRowLister interface {
 	PGTSConfigRowsForDBOid(dbOid uint32) [][]string
+	PGTSConfigMapRowsForDBOid(dbOid uint32) [][]string
 }
 
 // publicationRowsForDBOid builds the pg_publication VirtualRows for dbOid

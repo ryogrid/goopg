@@ -22,7 +22,10 @@ type Config struct{ Dictionaries map[int][]Dictionary }
 
 // Option is one of the options of CREATE TEXT SEARCH DICTIONARY, with the name in
 // lower case.
-type Option struct{ Name, Value string }
+type Option struct {
+	Name, Value string
+	Numeric     bool // the value was written as a number
+}
 
 //go:embed stopwords
 var stopWordFiles embed.FS
@@ -155,10 +158,10 @@ func NewDictionary(template string, options []Option) (Dictionary, error) {
 
 // parseBool is defGetBoolean.
 func parseBool(o Option) (bool, error) {
-	switch strings.ToLower(o.Value) {
-	case "true", "on", "1":
+	switch v := strings.ToLower(o.Value); {
+	case v == "true" || v == "on" || v == "1" && o.Numeric:
 		return true, nil
-	case "false", "off", "0":
+	case v == "false" || v == "off" || v == "0" && o.Numeric:
 		return false, nil
 	}
 	return false, &Error{Code: "42601", Message: o.Name + " requires a Boolean value"}

@@ -1185,6 +1185,9 @@ type Context struct {
 	// round-trip probe unblock).
 	PgTSConfigRows func() [][]string
 
+	// PgTSConfigMapRows is the same for pg_ts_config_map.
+	PgTSConfigMapRows func() [][]string
+
 	// PgPublicationRows mirrors PgTSDictRows above for the pg_publication
 	// catalog table: it lists CurrentDatabaseOid's own CREATE PUBLICATION'd
 	// publications rather than always DefaultDBOid's (catalog.PubSub's

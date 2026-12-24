@@ -133,8 +133,8 @@ func TestCreateTSConfigCopyBuiltinLanguage(t *testing.T) {
 	if xCfg == nil {
 		t.Fatal("expected configuration x to exist")
 	}
-	if xCfg.Parser != catalog.BuiltinTSParserOID["default"] {
-		t.Errorf("x.Parser = %d, want default parser %d", xCfg.Parser, catalog.BuiltinTSParserOID["default"])
+	if xCfg.Parser != catalog.DefaultTSParserOID {
+		t.Errorf("x.Parser = %d, want default parser %d", xCfg.Parser, catalog.DefaultTSParserOID)
 	}
 	if len(xCfg.Mappings) != 19 || !slices.Equal(xCfg.Mappings[0].DictOIDs, []uint32{13227}) {
 		t.Errorf("x.Mappings = %v, want the 19 of english, the first with english_stem", xCfg.Mappings)

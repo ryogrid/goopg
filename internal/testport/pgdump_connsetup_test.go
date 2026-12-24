@@ -4304,7 +4304,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 	// pg_catalog.default) followed by one ALTER ... ADD MAPPING per distinct
 	// token type. Unlike DICTIONARY (slice 437), this needed two new catalog
 	// dependencies to resolve: a live pg_ts_parser row for the built-in
-	// "default" parser (BuiltinTSParserOID, dumpTSConfig's own nspname/prsname
+	// "default" parser (DefaultTSParserOID, dumpTSConfig's own nspname/prsname
 	// lookup) and a live pg_ts_dict row for the built-in "simple" dictionary
 	// (BuiltinTSDictOID, the mapdict::regdictionary cast) — both previously
 	// absent, since goopg surfaced neither pg_ts_parser nor pg_ts_dict rows for
@@ -11044,7 +11044,7 @@ func TestPort_PgDumpConnectionSetup(t *testing.T) {
 		// MAPPING entries must round-trip through pg_dump. Verified byte-for-byte
 		// against real PG 18.3's own pg_dump output for the identical DDL: the
 		// PARSER clause resolves the bare `pg_catalog."default"` name via the
-		// built-in pg_ts_parser row (catalog.BuiltinTSParserOID), and dumpTSConfig
+		// built-in pg_ts_parser row (catalog.DefaultTSParserOID), and dumpTSConfig
 		// re-emits the two-token ADD MAPPING as two separate ALTER statements (one
 		// per distinct token type, even though both were added in a single input
 		// ALTER ... FOR asciiword, word WITH simple statement here) because it

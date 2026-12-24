@@ -17,7 +17,7 @@ func testConfig(t *testing.T, language string) *Config {
 	}
 	words := simple
 	if language != "simple" {
-		if words, err = NewDictionary("snowball", []Option{{"language", language}, {"stopwords", language}}); err != nil {
+		if words, err = NewDictionary("snowball", []Option{{Name: "language", Value: language}, {Name: "stopwords", Value: language}}); err != nil {
 			t.Fatal(err)
 		}
 	}
