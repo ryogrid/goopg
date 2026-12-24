@@ -429,7 +429,7 @@ while `pg_settings` said off. Planning without a session has them off too.
 
 ## 9. Partitionwise aggregation
 
-`enable_partitionwise_aggregate` is read nowhere. PostgreSQL: `create_ordinary_grouping_paths` (planner.c:4031) chooses FULL if GROUP BY contains all
+`enable_partitionwise_aggregate` was read nowhere before P17-12. PostgreSQL: `create_ordinary_grouping_paths` (planner.c:4031) chooses FULL if GROUP BY contains all
 partition keys with the same collation, else PARTIAL if the aggregates allow it, else none; no grouping sets. `create_partitionwise_grouping_paths` (:8064)
 calls it for each child with translated target and HAVING, and appends the results: FULL into the grouped relation, PARTIAL into the partially
 grouped one, above which a Finalize Aggregate runs. The wrapper is asked in each call: `UPPERREL_GROUP_AGG` (:4152) and `UPPERREL_PARTIAL_GROUP_AGG` (:7625).
@@ -444,6 +444,18 @@ grouped one, above which a Finalize Aggregate runs. The wrapper is asked in each
   invokes `GetForeignUpperPaths` with the child's context. The original ignores the partial stage (`postgresGetForeignUpperPaths` handles GROUP_AGG, ORDERED and FINAL only), so partial aggregates run locally over foreign scans, which
   gives the plans of lines 3980 and 3987. Moving the top level to the stage is not needed here.
 - The parent's name is not used by any scan, so PostgreSQL gives it to the first child: `r, r_1, r_2, r_3`, and `Group Key: r_1.b`. In goopg the name assignment is by source position; extend the per-level map of EXPLAIN to child relations.
+
+Built in P17-12 (`partitionwiseagg.go`, `groupPartitions`; children are lowered through `createplanpartitionwise.go`). Grouping stays a stage after the search: it reads the relation that the
+search left (`relPartition`, section 8) instead of being given it as a parameter, and files its paths beside those of `createGroupingPaths`. FULL or PARTIAL is decided per level: `ev` by tenant, then
+by day, grouped by tenant gives a whole grouping per tenant, each a Finalize over partial groupings of its days. A partition that is partitioned itself is a member with a `part` of its own (`partitionBuilder`,
+`partitionedrel.go`), which joins and groupings go down into; `flattenAppends` is `accumulate_append_subpath`. A child whose grouping is complete is offered to its wrapper (`foreignGrouping`), with HAVING; partial ones never are, as in the original.
+DISTINCT is a Unique or a hash over the appends (PostgreSQL has no partitionwise DISTINCT); `addPresortedDistinctPaths` takes every input that has the order, so that the shards sort.
+
+Rules of PostgreSQL that decide plans here: an ordered Append starts with the sum of its children's startup costs, another with that of the first; one child alone has no Append and no cost of one;
+the size of a partition that was never analyzed is guessed for each partition, not divided; the join selectivities of a merge join are those of the partition's own columns. `get_variable` names the column of an Append after
+the topmost parent if that is one of the Append's relations, else after the first child (`Group Key: ev_1.tenant`, `SetOp.SubpartitionMerge`).
+
+Open: aggregates that only HAVING reads are fetched too, and the columns are asked in another order; the names of columns inside an expression over the Append of a sub-partitioned partition; no parameterized paths of sub-partitioned members; no partial (parallel) paths of children.
 
 ## 10. Entries that remain
 

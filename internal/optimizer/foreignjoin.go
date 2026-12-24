@@ -160,10 +160,7 @@ func (s *searchCtx) addForeignJoinPaths(joinrel, outer, inner *RelOptInfo, claus
 	}
 
 	c := newForeignJoinContext(outer.foreign.Env, joinrel, j)
-	c.search, c.QueryPathkeys = s, outer.foreign.QueryPathkeys
-	if s.foreignPathkeys {
-		c.QueryPathkeys = s.queryPathkeys
-	}
+	c.search, c.QueryPathkeys = s, s.queryKeysOf(joinrel.Relids)
 	joinrel.foreign = c
 	r, ok := c.Scan.Routine.(FdwJoinRoutine)
 	if !ok || !usable || !c.joinable() {
