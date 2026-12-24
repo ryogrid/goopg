@@ -258,7 +258,7 @@ data directories of older versions (P14-22 and the like come last).
 - [ ] P14-78 DROP FUNCTION does not see indexes, defaults, generated columns and CHECK constraints that call the function; DROP CAST is refused while a view uses the cast
 - [ ] P14-79 CREATE COLLATION, CONVERSION and TEXT SEARCH objects without a schema go to public, not to the first schema of search_path; ALTER and DROP OPERATOR look the name up twice
 - [x] P14-80 After a restart, out-of-line values in databases other than postgres get chunk ids that are in use: a row reads the value of an older row
-- [ ] P14-88 Arrays, numeric, tsvector, ranges and composites are never stored out of line: a value above 8 kB fails with "not enough free space in page"
+- [x] P14-88 Arrays, numeric, tsvector, ranges and composites are never stored out of line: a value above 8 kB fails with "not enough free space in page"
 - [ ] P14-87 (later) Reading an out-of-line value scans the whole TOAST relation (10 s for 1200 values); an index on an enum column is not used for `e > 'z'`; elements of enum arrays compare as text; no index-only scan over INCLUDE columns; `goopg stop` leaves a server whose query does not end
 - [ ] P14-86 (rights, later) ALTER OPERATOR ... OWNER TO and SET SCHEMA report success and do nothing
 - [ ] P14-81 (rights, later) DROP and ALTER OPERATOR of a role that owns nothing work on another role's operator: name of a built-in one, or an older operator of the attacker on the search path
@@ -342,6 +342,10 @@ data directories of older versions (P14-22 and the like come last).
 
 - [ ] P16-11 `ModifyTable` for a plain local target (§6); includes P14-14, recheck as in document 10 §13; the node keeps the projection of NEW
 - [ ] P16-12 MERGE as a join
+- [ ] P15-36 `timestamptz` compared with `timestamp` or `date` ignores the time zone of the session
+- [ ] P15-37 float4 compared with float8 or a numeric constant is equal where PostgreSQL's is not
+- [ ] P15-38 A bpchar parameter with trailing blanks finds nothing
+- [ ] P15-39 Aggregates of float4 and float8 compute with decimals and round to 15 digits
 - [ ] P16-72 An index condition with a value outside the type of the column fails (`i4 = 9999999999`, also `<`, `IN`, parameters) instead of finding no row; `i2 = $1` with a float4 parameter 7.1 finds 7
 - [x] P15-33 `json_build_object`, `json_build_array` and the jsonb ones
 - [x] P15-34 Window functions and aggregates inside `ARRAY[]`, `ROW()` and subscripts
