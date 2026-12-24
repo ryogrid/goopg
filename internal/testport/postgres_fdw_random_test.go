@@ -190,6 +190,27 @@ func (r *randomRunner) difference(kind string, stmts, settings []string) (class,
 	return "", ""
 }
 
+// plan is goopg's plan of the last statement, or "".
+func (r *randomRunner) plan(kind string, stmts, settings []string) string {
+	ctx := context.Background()
+	defer r.g.ExecContext(ctx, "rollback")
+	for _, s := range slices.Concat([]string{"begin", "set local search_path = " + kind}, settings, stmts[:len(stmts)-1]) {
+		if _, err := r.g.ExecContext(ctx, s); err != nil {
+			return ""
+		}
+	}
+	rows, err := r.g.QueryContext(ctx, "explain (verbose, costs off) "+stmts[len(stmts)-1])
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	out, line := "", ""
+	for rows.Next() && rows.Scan(&line) == nil {
+		out += line + "\n"
+	}
+	return out
+}
+
 // smallest takes parts out of a statement as long as the difference stays.
 func (r *randomRunner) smallest(kind, class string, made []int) []int {
 	stop := time.Now().Add(30 * time.Second)
@@ -226,7 +247,8 @@ func (r *randomRunner) smallest(kind, class string, made []int) []int {
 // TestPort_PostgresFdwRandomQueries runs random statements over the same small
 // tables as local tables, foreign tables and partitioned tables with foreign
 // partitions of goopg, and compares the rows with those of PostgreSQL 18.3 on
-// local tables, or of goopg if there is no PostgreSQL. GOOPG_RANDOM_QUERIES=<first seed>:<number> runs other ones.
+// local tables, or of goopg if there is no PostgreSQL.
+// GOOPG_RANDOM_QUERIES=<first seed>:<number> runs other ones.
 func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping server test in short mode")
@@ -286,7 +308,7 @@ func TestPort_PostgresFdwRandomQueries(t *testing.T) {
 			}
 			stmts, settings := randomStatement(&choices{replay: r.smallest(kind, class, c.made)})
 			_, detail := r.difference(kind, stmts, settings)
-			t.Errorf("seed %d, tables of %s: %s\n%s;\n%s", seed, kind, class, strings.Join(append(settings, stmts...), ";\n"), detail)
+			t.Errorf("seed %d, tables of %s: %s\n%s;\n%s%s", seed, kind, class, strings.Join(append(settings, stmts...), ";\n"), detail, r.plan(kind, stmts, settings))
 			break // the other kinds likely have the same defect
 		}
 	}
