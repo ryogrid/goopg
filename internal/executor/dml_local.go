@@ -1120,6 +1120,9 @@ func (o *updateOp) updateViaIndex(m *dmlMember) error {
 	if !ok {
 		return &ExecError{Code: "XX000", Pos: ix.Pos(), Message: fmt.Sprintf("indexed column %q not found on table %q", ix.Index.Columns[0], ix.Table.Name)}
 	}
+	if key, err = ctx.probeValue(col, key, ix.Key.Pos()); err != nil || key.IsNull() {
+		return err
+	}
 	lo, bad := ctx.indexProbeKey(ix.Index, []indexProbeKeyPart{{col: col, val: key, pos: ix.Key.Pos()}})
 	if bad != nil {
 		return bad
