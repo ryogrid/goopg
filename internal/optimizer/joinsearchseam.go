@@ -930,10 +930,6 @@ func tryPGShapedJoinSearch(node Node, pred Expr, ctx *resolveContext, cat catalo
 	conjuncts = append(conjuncts, reduced...)
 	semiDerivedList, semiDerived := semiRHSImpliedEqualities(ecInner, append(slices.Clip(semiQuals), reduced...), spans, ctx.joinInfoList, outerNullable)
 	conjuncts = append(conjuncts, semiDerivedList...)
-	if foreign {
-		members, _ := semiMembers(semiQuals, spans, ctx.joinInfoList, outerNullable)
-		noteClassColumns(append(slices.Clip(ecInner), members...), spans, scans, ctx.foreignNeed)
-	}
 	searchConjuncts, locals := partitionConjunctsForJoinPlanningScoped(conjuncts, spans, !ctx.existsSublinkBody, leafRangeRelSet(nReal, len(scans))|outerNullable)
 	// planFromItem has put the ON conditions that read only the nullable relation
 	// on its scan. They are in its baserestrictinfo: they count for its size and

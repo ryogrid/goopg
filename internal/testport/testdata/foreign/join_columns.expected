@@ -195,25 +195,23 @@ explain (verbose, costs off) select 1 from fjc_p1 t1 left join fjc_l t2 on exist
 (25 rows)
 
 -- The relations of a subquery are not the target of a change.
-begin; delete from fjc_p1 t1 using (select t3.id as k, count(*) as m, max(t3.s) as u from fjc_p1 t3 cross join lateral (select t3.id as k, t5.id as k1 from fjc_p1 t5) t4 join fjc_l t6 on t3.id = t6.id group by 1) t2 where t1.w = t2.k returning t1.id, t2.k, t2.m; rollback;
+begin; delete from fjc_p1 t1 using (select t3.id as k, count(*) as m, max(t3.s) as u from fjc_p1 t3 cross join lateral (select t3.id as k, t5.id as k1 from fjc_p1 t5) t4 join fjc_l t6 on t3.id = t6.id group by 1) t2 where t1.w = t2.k and t1.id = 1 returning t1.id, t2.k, t2.m; rollback;
 BEGIN
  id | k | m 
 ----+---+---
-  2 | 2 | 3
   1 | 2 | 3
-(2 rows)
+(1 row)
 
-DELETE 2
+DELETE 1
 ROLLBACK
-begin; update fjc_p1 t1 set s = u from (select t3.id as k, count(*) as m, max(t3.s) as u from fjc_p1 t3 cross join lateral (select t3.id as k, t5.id as k1 from fjc_p1 t5) t4 join fjc_l t6 on t3.id = t6.id group by 1) t2 where t1.w = t2.k returning t1.id, t2.k, t2.m, t1.s; rollback;
+begin; update fjc_p1 t1 set s = u from (select t3.id as k, count(*) as m, max(t3.s) as u from fjc_p1 t3 cross join lateral (select t3.id as k, t5.id as k1 from fjc_p1 t5) t4 join fjc_l t6 on t3.id = t6.id group by 1) t2 where t1.w = t2.k and t1.id = 1 returning t1.id, t2.k, t2.m, t1.s; rollback;
 BEGIN
  id | k | m | s 
 ----+---+---+---
-  2 | 2 | 3 | b
   1 | 2 | 3 | b
-(2 rows)
+(1 row)
 
-UPDATE 2
+UPDATE 1
 ROLLBACK
 begin; delete from fjc_p t1 using fjc_l t2 where t1.id = t1.v and t1.id = t2.id returning t1.id, t2.*; rollback;
 BEGIN

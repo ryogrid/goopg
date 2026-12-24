@@ -655,9 +655,6 @@ func (n *foreignNeed) columnsBut(scan *ForeignScan, quals []Expr, done map[*fore
 	}
 	for i := range scan.schema {
 		out[i] = reads(&n.refs, i)
-		if done == nil && slices.ContainsFunc(scan.classColumns, func(c string) bool { return strings.EqualFold(c, scan.schema[i].Name) }) {
-			out[i] = true
-		}
 		for j := 0; j < len(n.conjuncts) && !out[i]; j++ {
 			c := &n.conjuncts[j]
 			if done[c] {
