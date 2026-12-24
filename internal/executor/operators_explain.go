@@ -4796,6 +4796,7 @@ type explainEnv struct {
 	constant func(e optimizer.Expr, t catalog.Type) (string, bool)
 	// regText is what the output function writes for such a literal.
 	regText func(typ, text string) string
+	catalog catalog.Catalog
 }
 
 func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
@@ -4821,7 +4822,7 @@ func explainStatementEnv(n optimizer.Node, ctx *Context) explainEnv {
 			return text
 		}
 		return OutputText(ctx, catalog.Type{Name: strings.ToLower(typ)}, v)
-	}}
+	}, ctx.Catalog}
 }
 
 // subPlanReg assigns PG-style "SubPlan N" numbers to the sublink
@@ -6148,21 +6149,18 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if x.Star && len(x.Args) == 0 && !x.Distinct {
 			return x.Name + "(*)"
 		}
-		args := make([]string, len(x.Args))
+		name := strings.ToLower(x.Name)
+		if x.RoutineOID != 0 {
+			name = "" // its arguments have the casts
+		}
+		args := reg.argTexts(name, x.Args, nil, func(a optimizer.Expr) string { return formatExprQual(a, reg, qualify) })
 		for i, a := range x.Args {
-			args[i] = formatExprQual(a, reg, qualify)
 			// M0148-0001f3: a string literal is an unknown-type Const that
 			// parse analysis coerces to the parameter's type, and
 			// get_const_expr labels a text Const: `string_agg((x)::text,
 			// ','::text)`, `regexp_split_to_array(t, ','::text)`.
 			if sc, isStr := a.(*optimizer.StringConst); isStr && literalArgIsText(x, i) {
-				args[i] = "'" + strings.ReplaceAll(sc.Value, "'", "''") + "'::text"
-			}
-			// M0146-0005cn: a text-only function's string argument is
-			// coerced to text, and get_func_expr shows argument coercions
-			// (`substr((ca_zip)::text, 1, 5)`, `upper((ca_country)::text)`).
-			if i == 0 && textOnlyFuncs[strings.ToLower(x.Name)] && isCharOrVarchar(a) {
-				args[i] = "(" + args[i] + ")::text"
+				args[i] = quoteLiteral(sc.Value) + "::text"
 			}
 		}
 		if x.Distinct {
@@ -6175,7 +6173,11 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		if kw, ok := explainKeywordFuncs[strings.ToLower(x.Name)]; ok {
 			return kw + "(" + strings.Join(args, ", ") + ")"
 		}
-		return x.Name + "(" + strings.Join(args, ", ") + ")"
+		fn := x.Name
+		if !strings.Contains(fn, ".") && fn != "GROUPING" {
+			fn = pgQuoteIdent(fn) // "left"(...)
+		}
+		return fn + "(" + strings.Join(args, ", ") + ")"
 	case *optimizer.ParamRef:
 		return fmt.Sprintf("$%d", x.Number)
 	case *optimizer.ExecParamRef:
@@ -7240,11 +7242,6 @@ func stringTypeName(e optimizer.Expr) string {
 		}
 	}
 	return ""
-}
-
-func isCharOrVarchar(e optimizer.Expr) bool {
-	k := stringTypeName(e)
-	return k == "varchar" || k == "bpchar"
 }
 
 // formatConvertedOperands renders an operator the way make_op resolves it: an

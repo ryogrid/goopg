@@ -66,6 +66,14 @@ func resolveMathCall(fc *FuncCall, called parser.ObjectName, cat catalog.Catalog
 		return nil // trunc(macaddr), width_bucket(anycompatible, anycompatiblearray)
 	}
 	fc.Args = slices.Clone(fc.Args)
+	if len(given) == 1 && (called.Name == "round" || called.Name == "trunc") && fn.Declared[0] == parsefunc.NumericOID {
+		// A function in SQL, which is inlined.
+		if fn, err = c.ResolveFunction(parsefunc.FuncName{Name: called.Name}, []parsefunc.Arg{{Type: parsefunc.NumericOID}, {Type: parsefunc.Int4OID}}); err != nil {
+			return analysisError(fc.Pos(), err)
+		}
+		fc.Args = append(fc.Args, &IntegerConst{pos: fc.Pos()})
+		given = append(given, parsefunc.Arg{Type: parsefunc.Int4OID})
+	}
 	o := &MathFunction{Name: called.Name, Args: make([]string, len(fc.Args)), Result: c.GoopgTypeName(fn.Result)}
 	for i, a := range fc.Args {
 		o.Args[i] = c.GoopgTypeName(fn.Declared[i])
