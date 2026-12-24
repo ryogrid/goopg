@@ -1026,17 +1026,14 @@
 #### 164 output,partitionwise
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line, n.note FROM orders o JOIN items i USING (oid) JOIN notes n USING (oid) WHERE o.cust = 10 ORDER BY 1, 2;
  Sort
--  Output: o.oid, i.line, n.note
-+  Output: o.oid, o.d, o.tableoid
+   Output: o.oid, i.line, n.note
    Sort Key: o.oid, i.line
    ->  Append
          ->  Hash Join
--              Output: o_1.oid, i_1.line, n_1.note
-+              Output: o_1.oid, i_1.line
+               Output: o_1.oid, i_1.line, n_1.note
                Hash Cond: (n_1.oid = o_1.oid)
                ->  Foreign Scan on public.notes_1 n_1
--                    Output: n_1.note, n_1.oid
-+                    Output: n_1.oid, n_1.note
+                     Output: n_1.note, n_1.oid
                      Remote SQL: SELECT oid, note FROM public.notes
                ->  Hash
                      Output: o_1.oid, i_1.line, i_1.oid
@@ -1046,12 +1043,10 @@
 -                          Remote SQL: SELECT r6.oid, r9.line, r9.oid FROM (public.orders r6 INNER JOIN public.items r9 ON (((r6.oid = r9.oid)) AND ((r6.cust = 10))))
 +                          Remote SQL: SELECT r1.oid, r2.line, r2.oid FROM (public.orders r1 INNER JOIN public.items r2 ON (((r1.oid = r2.oid)) AND ((r1.cust = 10))))
          ->  Hash Join
--              Output: o_2.oid, i_2.line, n_2.note
-+              Output: o_2.oid, i_2.line
+               Output: o_2.oid, i_2.line, n_2.note
                Hash Cond: (n_2.oid = o_2.oid)
                ->  Foreign Scan on public.notes_2 n_2
--                    Output: n_2.note, n_2.oid
-+                    Output: n_2.oid, n_2.note
+                     Output: n_2.note, n_2.oid
                      Remote SQL: SELECT oid, note FROM public.notes
                ->  Hash
                      Output: o_2.oid, i_2.line, i_2.oid
@@ -1061,12 +1056,10 @@
 -                          Remote SQL: SELECT r7.oid, r10.line, r10.oid FROM (public.orders r7 INNER JOIN public.items r10 ON (((r7.oid = r10.oid)) AND ((r7.cust = 10))))
 +                          Remote SQL: SELECT r6.oid, r8.line, r8.oid FROM (public.orders r6 INNER JOIN public.items r8 ON (((r6.oid = r8.oid)) AND ((r6.cust = 10))))
          ->  Hash Join
--              Output: o_3.oid, i_3.line, n_3.note
-+              Output: o_3.oid, i_3.line
+               Output: o_3.oid, i_3.line, n_3.note
                Hash Cond: (n_3.oid = o_3.oid)
                ->  Foreign Scan on public.notes_3 n_3
--                    Output: n_3.note, n_3.oid
-+                    Output: n_3.oid, n_3.note
+                     Output: n_3.note, n_3.oid
                      Remote SQL: SELECT oid, note FROM public.notes
                ->  Hash
                      Output: o_3.oid, i_3.line, i_3.oid
@@ -1135,7 +1128,7 @@
 +  Sort Key: i.oid, i.line
    ->  Merge Join
 -        Output: o_1.oid, i_1.line, n_1.note
-+        Output: o_1.oid, i_1.line, i_1.oid
++        Output: o_1.oid, i_1.line, n_1.note, i_1.oid
          Merge Cond: (i_1.oid = o_1.oid)
          ->  Foreign Scan on public.items_1 i_1
                Output: i_1.line, i_1.oid
@@ -1150,7 +1143,7 @@
 +                    Remote SQL: SELECT r1.oid, r4.note FROM (public.orders r1 LEFT JOIN public.notes r4 ON (((r1.oid = r4.oid)))) WHERE ((r1.cust = 10))
    ->  Merge Join
 -        Output: o_2.oid, i_2.line, n_2.note
-+        Output: o_2.oid, i_2.line, i_2.oid
++        Output: o_2.oid, i_2.line, n_2.note, i_2.oid
          Merge Cond: (i_2.oid = o_2.oid)
          ->  Foreign Scan on public.items_2 i_2
                Output: i_2.line, i_2.oid
@@ -1165,7 +1158,7 @@
 +                    Remote SQL: SELECT r6.oid, r10.note FROM (public.orders r6 LEFT JOIN public.notes r10 ON (((r6.oid = r10.oid)))) WHERE ((r6.cust = 10))
    ->  Merge Join
 -        Output: o_3.oid, i_3.line, n_3.note
-+        Output: o_3.oid, i_3.line, i_3.oid
++        Output: o_3.oid, i_3.line, n_3.note, i_3.oid
          Merge Cond: (i_3.oid = o_3.oid)
          ->  Foreign Scan on public.items_3 i_3
                Output: i_3.line, i_3.oid
@@ -1537,46 +1530,6 @@
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
  s3 < COMMIT TRANSACTION
-#### 177 output,partitionwise
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT v, w FROM tkey JOIN tkey2 USING (k) WHERE v < 5 ORDER BY 1;
- Sort
--  Output: tkey.v, tkey2.w
-+  Output: tkey.v, tkey2.k
-   Sort Key: tkey.v
-   ->  Append
-         ->  Hash Join
-               Output: tkey_1.v, tkey2_1.w
-               Hash Cond: (tkey2_1.k = tkey_1.k)
-               ->  Foreign Scan on public.tkey2_1
-                     Output: tkey2_1.w, tkey2_1.k
-                     Remote SQL: SELECT k, w FROM public.tkey2
-               ->  Hash
-                     Output: tkey_1.v, tkey_1.k
-                     ->  Foreign Scan on public.tkey_1
-                           Output: tkey_1.v, tkey_1.k
-                           Remote SQL: SELECT k, v FROM public.tkey WHERE ((v < 5))
-         ->  Hash Join
-               Output: tkey_2.v, tkey2_2.w
-               Hash Cond: (tkey2_2.k = tkey_2.k)
-               ->  Foreign Scan on public.tkey2_2
-                     Output: tkey2_2.w, tkey2_2.k
-                     Remote SQL: SELECT k, w FROM public.tkey2
-               ->  Hash
-                     Output: tkey_2.v, tkey_2.k
-                     ->  Foreign Scan on public.tkey_2
-                           Output: tkey_2.v, tkey_2.k
-                           Remote SQL: SELECT k, v FROM public.tkey WHERE ((v < 5))
-         ->  Hash Join
-               Output: tkey_3.v, tkey2_3.w
-               Hash Cond: (tkey2_3.k = tkey_3.k)
-               ->  Foreign Scan on public.tkey2_3
-                     Output: tkey2_3.w, tkey2_3.k
-                     Remote SQL: SELECT k, w FROM public.tkey2
-               ->  Hash
-                     Output: tkey_3.v, tkey_3.k
-                     ->  Foreign Scan on public.tkey_3
-                           Output: tkey_3.v, tkey_3.k
-                           Remote SQL: SELECT k, v FROM public.tkey WHERE ((v < 5))
 #### 178 partitionwise
 # SELECT v, w FROM tkey JOIN tkey2 USING (k) WHERE v < 5 ORDER BY 1;
  1|1
@@ -1620,7 +1573,7 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT sum(v), sum(w) FROM ev JOIN ev2 USING (tenant, day);
  Finalize Aggregate
 -  Output: sum(ev.v), sum(ev2.w)
-+  Output: sum(ev.v), sum(ev2_4.day)
++  Output: sum(ev.v), sum(ev2_4.w)
    ->  Append
          ->  Partial Aggregate
                Output: PARTIAL sum(ev.v), PARTIAL sum(ev2.w)
@@ -1702,12 +1655,10 @@
                                  Output: ev_4.v, ev_4.tenant, ev_4.day
                                  Remote SQL: SELECT tenant, day, v FROM public.ev_1
                      ->  Sort
--                          Output: ev2_4.w, ev2_4.tenant, ev2_4.day
-+                          Output: ev2_4.day, ev2_4.w, ev2_4.tenant
+                           Output: ev2_4.w, ev2_4.tenant, ev2_4.day
                            Sort Key: ev2_4.tenant, ev2_4.day
                            ->  Foreign Scan on public.ev2_c1 ev2_4
--                                Output: ev2_4.w, ev2_4.tenant, ev2_4.day
-+                                Output: ev2_4.day, ev2_4.w, ev2_4.tenant
+                                 Output: ev2_4.w, ev2_4.tenant, ev2_4.day
                                  Remote SQL: SELECT tenant, day, w FROM public.ev2_1
          ->  Partial Aggregate
                Output: PARTIAL sum(ev_5.v), PARTIAL sum(ev2_5.w)
@@ -1799,12 +1750,10 @@
 +        Hash Cond: (((ev2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_a1 ev2_2
--                    Output: ev2_2.w, ev2_2.tenant, ev2_2.day
-+                    Output: ev2_2.day, ev2_2.w, ev2_2.tenant
+                     Output: ev2_2.w, ev2_2.tenant, ev2_2.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_1
                ->  Foreign Scan on public.ev2_a2 ev2_3
--                    Output: ev2_3.w, ev2_3.tenant, ev2_3.day
-+                    Output: ev2_3.day, ev2_3.w, ev2_3.tenant
+                     Output: ev2_3.w, ev2_3.tenant, ev2_3.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_2
          ->  Hash
 -              Output: ev_2.v, ev_2.tenant, ev_2.day
@@ -1823,12 +1772,10 @@
 +        Hash Cond: (((ev2.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_b1 ev2_5
--                    Output: ev2_5.w, ev2_5.tenant, ev2_5.day
-+                    Output: ev2_5.day, ev2_5.w, ev2_5.tenant
+                     Output: ev2_5.w, ev2_5.tenant, ev2_5.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_1
                ->  Foreign Scan on public.ev2_b2 ev2_6
--                    Output: ev2_6.w, ev2_6.tenant, ev2_6.day
-+                    Output: ev2_6.day, ev2_6.w, ev2_6.tenant
+                     Output: ev2_6.w, ev2_6.tenant, ev2_6.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_2
          ->  Hash
 -              Output: ev_5.v, ev_5.tenant, ev_5.day
@@ -1847,12 +1794,10 @@
 +        Hash Cond: (((ev2.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_c1 ev2_8
--                    Output: ev2_8.w, ev2_8.tenant, ev2_8.day
-+                    Output: ev2_8.day, ev2_8.w, ev2_8.tenant
+                     Output: ev2_8.w, ev2_8.tenant, ev2_8.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_1
                ->  Foreign Scan on public.ev2_c2 ev2_9
--                    Output: ev2_9.w, ev2_9.tenant, ev2_9.day
-+                    Output: ev2_9.day, ev2_9.w, ev2_9.tenant
+                     Output: ev2_9.w, ev2_9.tenant, ev2_9.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_2
          ->  Hash
 -              Output: ev_8.v, ev_8.tenant, ev_8.day
@@ -1904,7 +1849,7 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT count(*), sum(v + w) FROM ra JOIN rc USING (a);
  Finalize Aggregate
 -  Output: count(*), sum((ra.v + rc.w))
-+  Output: count(*), sum((ra.v + a))
++  Output: count(*), sum((ra.v + w))
    ->  Append
          ->  Partial Aggregate
                Output: PARTIAL count(*), PARTIAL sum((ra.v + rc.w))
@@ -2230,8 +2175,7 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, o.cust, count(*) FROM orders o JOIN items i ON o.oid = i.oid GROUP BY o.oid, o.cust HAVING sum(i.qty) > 5 AND o.cust = 3 ORDER BY 1;
  Sort
    Output: o.oid, o.cust, (count(*))
--  Sort Key: o.oid
-+  Sort Key: oid
+   Sort Key: o.oid
    ->  Append
          ->  Foreign Scan
 -              Output: o.oid, o.cust, (count(*))
@@ -3309,46 +3253,6 @@
  s3 < FETCH 100 FROM c3
  s3 < CLOSE c3
  s3 < COMMIT TRANSACTION
-#### 285 output,partitionwise
-# EXPLAIN (VERBOSE, COSTS OFF) SELECT v, w FROM tkey JOIN tkey2 USING (k) WHERE v < 5 ORDER BY 1;
- Sort
--  Output: tkey.v, tkey2.w
-+  Output: tkey.v, tkey2.k
-   Sort Key: tkey.v
-   ->  Append
-         ->  Hash Join
-               Output: tkey_1.v, tkey2_1.w
-               Hash Cond: (tkey2_1.k = tkey_1.k)
-               ->  Foreign Scan on public.tkey2_1
-                     Output: tkey2_1.w, tkey2_1.k
-                     Remote SQL: SELECT k, w FROM public.tkey2
-               ->  Hash
-                     Output: tkey_1.v, tkey_1.k
-                     ->  Foreign Scan on public.tkey_1
-                           Output: tkey_1.v, tkey_1.k
-                           Remote SQL: SELECT k, v FROM public.tkey WHERE ((v < 5)) ORDER BY v ASC NULLS LAST
-         ->  Hash Join
-               Output: tkey_2.v, tkey2_2.w
-               Hash Cond: (tkey2_2.k = tkey_2.k)
-               ->  Foreign Scan on public.tkey2_2
-                     Output: tkey2_2.w, tkey2_2.k
-                     Remote SQL: SELECT k, w FROM public.tkey2
-               ->  Hash
-                     Output: tkey_2.v, tkey_2.k
-                     ->  Foreign Scan on public.tkey_2
-                           Output: tkey_2.v, tkey_2.k
-                           Remote SQL: SELECT k, v FROM public.tkey WHERE ((v < 5)) ORDER BY v ASC NULLS LAST
-         ->  Hash Join
-               Output: tkey_3.v, tkey2_3.w
-               Hash Cond: (tkey2_3.k = tkey_3.k)
-               ->  Foreign Scan on public.tkey2_3
-                     Output: tkey2_3.w, tkey2_3.k
-                     Remote SQL: SELECT k, w FROM public.tkey2
-               ->  Hash
-                     Output: tkey_3.v, tkey_3.k
-                     ->  Foreign Scan on public.tkey_3
-                           Output: tkey_3.v, tkey_3.k
-                           Remote SQL: SELECT k, v FROM public.tkey WHERE ((v < 5)) ORDER BY v ASC NULLS LAST
 #### 286 partitionwise
 # SELECT v, w FROM tkey JOIN tkey2 USING (k) WHERE v < 5 ORDER BY 1;
  1|1
@@ -3485,12 +3389,10 @@
 +        Hash Cond: (((ev2.day + 1) = ev_2.day) AND (ev2_2.tenant = ev_2.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_a1 ev2_2
--                    Output: ev2_2.w, ev2_2.tenant, ev2_2.day
-+                    Output: ev2_2.day, ev2_2.w, ev2_2.tenant
+                     Output: ev2_2.w, ev2_2.tenant, ev2_2.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_1
                ->  Foreign Scan on public.ev2_a2 ev2_3
--                    Output: ev2_3.w, ev2_3.tenant, ev2_3.day
-+                    Output: ev2_3.day, ev2_3.w, ev2_3.tenant
+                     Output: ev2_3.w, ev2_3.tenant, ev2_3.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_2
          ->  Hash
 -              Output: ev_2.v, ev_2.tenant, ev_2.day
@@ -3509,12 +3411,10 @@
 +        Hash Cond: (((ev2.day + 1) = ev_5.day) AND (ev2_5.tenant = ev_5.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_b1 ev2_5
--                    Output: ev2_5.w, ev2_5.tenant, ev2_5.day
-+                    Output: ev2_5.day, ev2_5.w, ev2_5.tenant
+                     Output: ev2_5.w, ev2_5.tenant, ev2_5.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_1
                ->  Foreign Scan on public.ev2_b2 ev2_6
--                    Output: ev2_6.w, ev2_6.tenant, ev2_6.day
-+                    Output: ev2_6.day, ev2_6.w, ev2_6.tenant
+                     Output: ev2_6.w, ev2_6.tenant, ev2_6.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_2
          ->  Hash
 -              Output: ev_5.v, ev_5.tenant, ev_5.day
@@ -3533,12 +3433,10 @@
 +        Hash Cond: (((ev2.day + 1) = ev_8.day) AND (ev2_8.tenant = ev_8.tenant))
          ->  Append
                ->  Foreign Scan on public.ev2_c1 ev2_8
--                    Output: ev2_8.w, ev2_8.tenant, ev2_8.day
-+                    Output: ev2_8.day, ev2_8.w, ev2_8.tenant
+                     Output: ev2_8.w, ev2_8.tenant, ev2_8.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_1
                ->  Foreign Scan on public.ev2_c2 ev2_9
--                    Output: ev2_9.w, ev2_9.tenant, ev2_9.day
-+                    Output: ev2_9.day, ev2_9.w, ev2_9.tenant
+                     Output: ev2_9.w, ev2_9.tenant, ev2_9.day
                      Remote SQL: SELECT tenant, day, w FROM public.ev2_2
          ->  Hash
 -              Output: ev_8.v, ev_8.tenant, ev_8.day
@@ -3949,8 +3847,7 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, o.cust, count(*) FROM orders o JOIN items i ON o.oid = i.oid GROUP BY o.oid, o.cust HAVING sum(i.qty) > 5 AND o.cust = 3 ORDER BY 1;
  Sort
    Output: o.oid, o.cust, (count(*))
--  Sort Key: o.oid
-+  Sort Key: oid
+   Sort Key: o.oid
    ->  Append
          ->  Foreign Scan
 -              Output: o.oid, o.cust, (count(*))
@@ -4718,8 +4615,7 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, o.cust, count(*) FROM orders o JOIN items i ON o.oid = i.oid GROUP BY o.oid, o.cust HAVING sum(i.qty) > 5 AND o.cust = 3 ORDER BY 1;
  Sort
    Output: o.oid, o.cust, (count(*))
--  Sort Key: o.oid
-+  Sort Key: oid
+   Sort Key: o.oid
    ->  Append
          ->  Foreign Scan
 -              Output: o.oid, o.cust, (count(*))
@@ -4788,7 +4684,7 @@
 # EXPLAIN (VERBOSE, COSTS OFF) SELECT o.oid, i.line FROM orders o JOIN items i USING (oid) ORDER BY o.oid, i.line LIMIT 5;
  Limit
 -  Output: o.oid, i.line
-+  Output: o.oid, o.region, o.cust
++  Output: o.oid, i.line, i.oid
    ->  Merge Append
 -        Sort Key: o.oid, i.line
 +        Sort Key: i.oid, i.line
