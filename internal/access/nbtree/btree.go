@@ -2535,7 +2535,12 @@ func findChildBlock(f indexFormat, items []item, key []byte) storage.BlockNumber
 // child block to descend into for `key`, without decoding all items
 // first.  Replaces the pageItems + findChildBlock pair (which allocated
 // a slice of all items on every descent).  M0027-0001.
-func findChildBlockDirect(f indexFormat, p storage.Page, key []byte, nextKey bool) (storage.BlockNumber, error) {
+//
+// firstEqual takes the last item below key instead, for a scan that starts at
+// the first of the entries equal to key. Several items can equal it: the keys of
+// the blob format have no heap TID, so each page that a group of duplicates fills
+// has the same separator. In the tuple format the search key's TID is below all.
+func findChildBlockDirect(f indexFormat, p storage.Page, key []byte, nextKey, firstEqual bool) (storage.BlockNumber, error) {
 	count, err := PGDataItemCount(p)
 	if err != nil {
 		return 0, err
@@ -2579,6 +2584,9 @@ func findChildBlockDirect(f indexFormat, p storage.Page, key []byte, nextKey boo
 			// bound names (compareHigh), so an exclusive bound descends to
 			// the END of its equal-prefix group, not its start.
 			return f.compareHigh(k, key) > 0
+		}
+		if firstEqual {
+			return f.compare(k, key) >= 0
 		}
 		return f.compare(k, key) > 0
 	})
@@ -2667,7 +2675,8 @@ func (bt *BTree) descendToLowerBound(lo []byte, loExclusive bool) (storage.Block
 
 // stopAboveLeaf returns the leaf a level-1 page's downlink names without
 // pinning it; the caller owns the leaf-level steps (see descendToLowerBound).
-// A root that is itself a leaf is still visited and returned.
+// A root that is itself a leaf is still visited and returned. Only a scan needs
+// no path.
 func (bt *BTree) descendMode(key []byte, forUpdate, nextKey, needPath, stopAboveLeaf bool) (leafBlk storage.BlockNumber, path []storage.BlockNumber, err error) {
 	cur, rootLevel, fromCache := bt.cachedRoot()
 	if !fromCache {
@@ -2754,7 +2763,7 @@ func (bt *BTree) descendMode(key []byte, forUpdate, nextKey, needPath, stopAbove
 
 		// Binary-search the internal page directly, without decoding
 		// all items (avoids allocation & linear decode — M0027-0001).
-		child, err := findChildBlockDirect(bt.format(), slot.Page(), key, nextKey)
+		child, err := findChildBlockDirect(bt.format(), slot.Page(), key, nextKey, !needPath)
 		bt.unpinR(slot)
 		if err != nil {
 			return 0, nil, fmt.Errorf("%w (blk=%d rel=%+v)", err, cur, bt.rel)
