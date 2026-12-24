@@ -6397,12 +6397,8 @@ func mergeNotNullEntries(colName string, entries []nnEntry) (name string, noInhe
 // It plans and executes the SELECT, derives column definitions from the result
 // schema, creates the table, and inserts all rows from the SELECT.  M0096-0008.
 // ctasColumnTypmod is the typmod a CREATE TABLE AS column takes from its
-// expression's type. An interval's cast typmod packs its range differently
-// from a column's (parser castType.ivCol), so it is not carried over.
+// expression's type.
 func ctasColumnTypmod(t catalog.Type) []int64 {
-	if len(t.Args) == 0 || strings.EqualFold(t.Name, "interval") {
-		return nil
-	}
 	return append([]int64(nil), t.Args...)
 }
 
@@ -6989,7 +6985,7 @@ func defaultExprToSQL(e parser.Expr) string {
 		if v.Operator != nil {
 			return v.OperatorSQL(args)
 		}
-		return catalog.FunctionNameSQL(v.Name) + "(" + catalog.FunctionArgsSQL(v, args) + ")"
+		return catalog.CallSQL(v, args)
 	case *parser.CastExpr:
 		return catalog.CastSQL(v, defaultExprToSQL(v.Operand))
 	case *parser.UnaryOp:
@@ -11099,13 +11095,15 @@ func (o *ddlOp) execAlterTable(s *parser.AlterTableStmt) error {
 				if err := checkDefaultStorable(act.DefaultExpr); err != nil {
 					return err
 				}
-				def, err := bindDefault(o.ctx, act.DefaultExpr)
+				var typ catalog.Type
+				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
+					typ = tbl.Columns[n].Type
+				}
+				def, err := bindDefault(o.ctx, act.DefaultExpr, typ)
 				if err != nil {
 					return err
 				}
-				if n := columnNumber(tbl, act.ColumnName); n >= 0 {
-					def = typedDefault(tbl.Columns[n].Type, def)
-				}
+				def = typedDefault(typ, def)
 				act.DefaultExpr = def
 			}
 			if err := o.setColumnDefault(tbl, act.ColumnName, act.DefaultExpr, !s.Only); err != nil {
@@ -16926,6 +16924,7 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
 		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic || s.IsReturnForm),
 	}
+	bindBodyLiterals(o.ctx, r)
 	// Extract dependency information for information_schema views (SQL functions only).
 	if lang == "sql" {
 		ExtractRoutineDeps(r.Body, r.ArgDefaults, schema, r, o.ctx.Catalog)
@@ -17757,6 +17756,7 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 		Config:          catalog.ApplyFunctionConfigOps(nil, configOps),
 		BodyPath:        parsedBodyPath(o.ctx, s.BeginAtomic),
 	}
+	bindBodyLiterals(o.ctx, r)
 	created, replaced, err := o.createRoutine(rs, r, s.OrReplace)
 	if err != nil {
 		var refused *ExecError
@@ -18275,7 +18275,7 @@ func syncDomainTypeToCatalogHeap(ctx *Context, d *catalog.Domain) {
 	// as `public.d[]` rather than the base type's built-in array. DU-002 slice 251
 	// (mirrors syncEnumTypeToCatalogHeap's array-row write). The array takes
 	// makeArrayTypeName's name (M0149-0001h1a36).
-	if err := writeUserTypeRows(ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), false, "", ""); err != nil {
+	if err := writeUserTypeRows(ctx, domainTypeRow(ctx, d), buildUserPGTypeRowForDomainArray(d), false, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(ctx)
@@ -24980,7 +24980,7 @@ func (o *ddlOp) execCreateDomain(s *parser.CreateDomainStmt) error {
 		}
 		checks[i].Expr = expr
 	}
-	def, err := bindDefault(o.ctx, s.Default)
+	def, err := bindDefault(o.ctx, s.Default, baseType)
 	if err != nil {
 		return err
 	}
@@ -25203,7 +25203,11 @@ func (o *ddlOp) execAlterDomain(s *parser.AlterDomainStmt) error {
 		}
 		return nil
 	case "setdefault":
-		def, err := bindDefault(o.ctx, s.DefaultExpr)
+		var base catalog.Type
+		if d, ok := cat.LookupDomain(name, dbOid); ok {
+			base = d.Base
+		}
+		def, err := bindDefault(o.ctx, s.DefaultExpr, base)
 		if err != nil {
 			return err
 		}
@@ -25256,7 +25260,7 @@ func (o *ddlOp) resyncDomainHeapAfterAlter(cat *catalog.InMemory, name string, d
 	if !ok || d.TempOwner != "" {
 		return
 	}
-	if err := writeUserTypeRows(o.ctx, buildUserPGTypeRowForDomain(d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
+	if err := writeUserTypeRows(o.ctx, domainTypeRow(o.ctx, d), buildUserPGTypeRowForDomainArray(d), true, "", ""); err != nil {
 		return
 	}
 	mirrorTypeCatalogFiles(o.ctx)

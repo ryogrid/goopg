@@ -1,6 +1,10 @@
 package datetime
 
-import "math"
+import (
+	"fmt"
+	"math"
+	"strings"
+)
 
 // AdjustIntervalForTypmod applies an interval column's declared typmod to the
 // interval's three fields — months, days and the sub-day micros — exactly as
@@ -134,3 +138,39 @@ var intervalScales = [maxIntervalPrecision + 1]int64{1000000, 100000, 10000, 100
 // intervalOffsets[p] = 10^(6-p) / 2: the half-quantum added before the integer
 // division to produce half-away-from-zero rounding. Mirrors IntervalOffsets.
 var intervalOffsets = [maxIntervalPrecision + 1]int64{500000, 50000, 5000, 500, 50, 5, 0}
+
+// intervalFields is intervaltypmodout's switch.
+var intervalFields = map[int]string{
+	intervalMaskYear: " year", intervalMaskMonth: " month", intervalMaskDay: " day",
+	intervalMaskHour: " hour", intervalMaskMinute: " minute", intervalMaskSecond: " second",
+	intervalMaskYear | intervalMaskMonth:                                         " year to month",
+	intervalMaskDay | intervalMaskHour:                                           " day to hour",
+	intervalMaskDay | intervalMaskHour | intervalMaskMinute:                      " day to minute",
+	intervalMaskDay | intervalMaskHour | intervalMaskMinute | intervalMaskSecond: " day to second",
+	intervalMaskHour | intervalMaskMinute:                                        " hour to minute",
+	intervalMaskHour | intervalMaskMinute | intervalMaskSecond:                   " hour to second",
+	intervalMaskMinute | intervalMaskSecond:                                      " minute to second",
+}
+
+// IntervalTypmodSQL is intervaltypmodout: what follows "interval" in the name of
+// the type.
+func IntervalTypmodSQL(typmod int64) string {
+	if typmod < 0 {
+		return ""
+	}
+	fields := intervalFields[int(typmod>>16)&0x7FFF]
+	if p := typmod & 0xFFFF; p != 0xFFFF {
+		return fmt.Sprintf("%s(%d)", fields, p)
+	}
+	return fields
+}
+
+// IntervalTypmodOfFields is the type modifier of "day to second" and the like.
+func IntervalTypmodOfFields(fields string) (int64, bool) {
+	for mask, name := range intervalFields {
+		if strings.EqualFold(name[1:], strings.TrimSpace(fields)) {
+			return int64(mask)<<16 | 0xFFFF, true
+		}
+	}
+	return -1, false
+}

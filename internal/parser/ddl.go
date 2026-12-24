@@ -5087,7 +5087,7 @@ func (p *parser) parseColumnType() (ColumnType, error) {
 	// pg_attribute.atttypmod round-trips the declared spelling.
 	// unimplemented_feat #5(d-iv).
 	if ct.Schema == "" && ct.Name == "interval" {
-		if tm, matched, terr := p.parseIntervalColumnQualifier(); terr != nil {
+		if tm, matched, terr := p.parseIntervalQualifier(); terr != nil {
 			return ColumnType{}, terr
 		} else if matched {
 			ct.Args = []int64{tm}

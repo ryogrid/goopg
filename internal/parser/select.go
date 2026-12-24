@@ -2400,11 +2400,11 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 		//   f1 AT TIME ZONE INTERVAL '-10' → FuncCall{Name:"timezone", Args:[interval '-10', f1]}
 		// Arg order matches timetz_at_local(timetz), timetz_zone(text,timetz),
 		// timetz_izone(interval,timetz) — PG convention puts zone first.
-		if t := p.cur(); t.Kind == TokenIdent && strings.EqualFold(t.Value, "at") {
+		if t := p.cur(); min <= precUnary && t.Kind == TokenIdent && strings.EqualFold(t.Value, "at") {
 			pos := t.Pos
 			p.advance() // consume AT
 			if p.acceptKeyword(KwLocal) {
-				left = &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "timezone"}, Args: []Expr{left}}
+				left = &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "timezone"}, Args: []Expr{left}, SQLSyntax: true}
 				continue
 			}
 			// AT TIME ZONE <zone-expr>
@@ -2412,11 +2412,11 @@ func (p *parser) parseExprPrec(min int) (Expr, error) {
 				if !p.acceptIdentKeyword("zone") {
 					return nil, p.errAtCur("expected ZONE after AT TIME")
 				}
-				zone, err := p.parseExprPrec(precCompare + 1)
+				zone, err := p.parseExprPrec(precUnary + 1)
 				if err != nil {
 					return nil, err
 				}
-				left = &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "timezone"}, Args: []Expr{zone, left}}
+				left = &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "timezone"}, Args: []Expr{zone, left}, SQLSyntax: true}
 				continue
 			}
 			return nil, p.errAtCur("expected LOCAL or TIME ZONE after AT")
@@ -2631,7 +2631,7 @@ func (p *parser) parseCastTail(operand Expr) (Expr, error) {
 	// `x::interval(2)`) rather than a generic `(N[,M])` typmod list.
 	// unimplemented_feat #5(d-iv).
 	if name.Schema == "" && strings.EqualFold(name.Name, "interval") {
-		tm, matched, terr := p.parseIntervalCastQualifier()
+		tm, matched, terr := p.parseIntervalQualifier()
 		if terr != nil {
 			return nil, terr
 		}
@@ -2747,7 +2747,7 @@ func (p *parser) parseCastFuncExpr(pos int) (Expr, error) {
 	// `... interval(2)`) rather than a generic `(N[,M])` typmod list.
 	// unimplemented_feat #5(d-iv).
 	if name.Schema == "" && strings.EqualFold(name.Name, "interval") {
-		tm, matched, terr := p.parseIntervalCastQualifier()
+		tm, matched, terr := p.parseIntervalQualifier()
 		if terr != nil {
 			return nil, terr
 		}
@@ -2843,7 +2843,7 @@ func (p *parser) parseTrimFuncCall(pos int) (Expr, error) {
 	if charsExpr != nil {
 		args = append(args, charsExpr)
 	}
-	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: funcName}, Args: args}, nil
+	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: funcName}, Args: args, SQLSyntax: true}, nil
 }
 
 // parseArrayConstructor parses ARRAY[e1, e2, ...] — the caller has already
@@ -3304,7 +3304,7 @@ func (p *parser) tryTypedLiteral() (Expr, bool) {
 					p.advance() // )
 					p.advance() // string literal
 					return &IntervalLit{pos: t.Pos, Value: strTok.Value, Unit: "second",
-						Qualified: true, HasPrec: true, Prec: prec}, true
+						Qualified: true, HasPrec: true, Prec: prec, Typmod: packIntervalTypmod(intervalFullRange, prec)}, true
 				}
 			}
 			// `interval (` that is not a valid `( p ) 'lit'` is not a literal.
@@ -3437,7 +3437,7 @@ func splitEmbeddedInterval(body string) (string, string, bool) {
 	// `days` is a unit word absorbed as a no-op) — must NOT be mis-split here; it
 	// falls through to ParseIntervalBody, which decodes the whole body faithfully
 	// (`1-2 days` → 1 year 2 mons). Without this guard `1-2` would reach
-	// evalIntervalLit as the magnitude and raise "invalid interval count".
+	// evalIntervalLit as the magnitude and raise an error.
 	if _, _, ok := ParseIntervalMagnitude(num); !ok {
 		return "", "", false
 	}
@@ -3564,16 +3564,9 @@ func (p *parser) tryIntervalTypmodQualifier(pos int, body string) (*IntervalLit,
 	return &IntervalLit{pos: pos, Value: body, Unit: lowField, Qualified: true, HasPrec: hasPrec, Prec: prec}, consumed, true
 }
 
-// Interval typmod packing for the cast / type-name position
-// (`CAST(x AS interval hour to minute)`, `x::interval second(2)`,
-// `x::interval(2)`), mirroring PostgreSQL's INTERVAL_TYPMOD packing
-// (postgres/src/include/utils/timestamp.h): typmod = (range << 16) | precision,
-// where `range` is the OR of INTERVAL_MASK(field) bits and `precision` defaults
-// to INTERVAL_FULL_PRECISION when unspecified. Only the LOW field's mask bit is
-// stored — the range collapses to its low field for both interpretation and
-// AdjustIntervalForTypmod truncation (see intervalRangeLowField) — which is
-// enough for the executor to reconstruct the truncation and the bare-magnitude
-// default unit. unimplemented_feat #5(d-iv).
+// Interval typmod packing (INTERVAL_TYPMOD, postgres/src/include/utils/timestamp.h):
+// (range << 16) | precision, where range is the OR of INTERVAL_MASK(field) bits
+// and precision defaults to INTERVAL_FULL_PRECISION.
 const (
 	intervalFullPrecision = 0xFFFF
 	intervalFullRange     = 0x7FFF
@@ -3586,30 +3579,9 @@ var intervalFieldTypmodBit = map[string]int{
 	"month": 1, "year": 2, "day": 3, "hour": 10, "minute": 11, "second": 12,
 }
 
-// packIntervalCastTypmod packs an interval cast typmod. lowField=="" means no
-// field qualifier (precision-only or bare); prec<0 means no precision. The
-// result is always non-zero when any qualifier is present, so 0 unambiguously
-// means "bare interval, no typmod".
-func packIntervalCastTypmod(lowField string, prec int) int64 {
-	rangeMask := intervalFullRange
-	if bit, ok := intervalFieldTypmodBit[lowField]; ok {
-		rangeMask = 1 << bit
-	}
-	p := intervalFullPrecision
-	if prec >= 0 {
-		p = prec
-	}
-	return (int64(rangeMask) << 16) | int64(p)
-}
-
-// packIntervalColumnTypmod packs an interval COLUMN typmod the way PG's
-// intervaltypmodin does (timestamp.c:1047): the full range bitmask (not the
-// low-field collapse the cast path uses) in the high 16 bits and the precision
-// in the low 16. Unlike the cast typmod — which is internal-only and may
-// collapse `year to month` to `month` because the truncation is identical —
-// the column typmod is stored in pg_attribute.atttypmod and a hosted PG /
-// pg_dump must see the declared spelling, so `year to month` keeps YEAR|MONTH.
-func packIntervalColumnTypmod(rangeMask int, prec int) int64 {
+// packIntervalTypmod is INTERVAL_TYPMOD, as intervaltypmodin stores it; prec < 0
+// means no precision.
+func packIntervalTypmod(rangeMask int, prec int) int64 {
 	p := intervalFullPrecision
 	if prec >= 0 {
 		p = prec
@@ -3663,21 +3635,17 @@ func intervalRangeMask(hi, lo string) int {
 	return intervalFullRange
 }
 
-// parseIntervalColumnQualifier parses the interval typmod qualifier in the
-// COLUMN-definition / type-name position (`c interval year to month`,
-// `c interval second(2)`, `c interval(2)`), after the `interval` keyword has
-// been consumed. It is the column twin of parseIntervalCastQualifier: the same
-// token grammar, but it returns the FULL range mask (see intervalRangeMask)
-// instead of collapsing to the low field, because the column typmod is written
-// to pg_attribute.atttypmod and must round-trip the declared spelling.
-func (p *parser) parseIntervalColumnQualifier() (typmod int64, matched bool, err error) {
+// parseIntervalQualifier parses the interval typmod qualifier of a type name
+// (`interval year to month`, `interval second(2)`, `interval(2)`) after the
+// `interval` keyword. Without a qualifier it consumes nothing and matched is false.
+func (p *parser) parseIntervalQualifier() (typmod int64, matched bool, err error) {
 	// Precision-only `interval(p)`.
 	if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
 		prec, ok := p.tryConsumeIntervalPrecParen()
 		if !ok {
 			return 0, false, nil
 		}
-		return packIntervalColumnTypmod(intervalFullRange, prec), true, nil
+		return packIntervalTypmod(intervalFullRange, prec), true, nil
 	}
 	f1 := p.cur()
 	if f1.Kind != TokenIdent {
@@ -3708,11 +3676,11 @@ func (p *parser) parseIntervalColumnQualifier() (typmod int64, matched bool, err
 			prec = pp
 		}
 	}
-	return packIntervalColumnTypmod(intervalRangeMask(hi, lo), prec), true, nil
+	return packIntervalTypmod(intervalRangeMask(hi, lo), prec), true, nil
 }
 
-// DecodeIntervalCastTypmod unpacks a typmod produced by packIntervalCastTypmod
-// or packIntervalColumnTypmod back into the executor-facing (lowField, hasPrec, prec). A typmod of 0 (a
+// DecodeIntervalCastTypmod unpacks a typmod produced by packIntervalTypmod back
+// into the executor-facing (lowField, hasPrec, prec). A typmod of 0 (a
 // bare interval with no qualifier) yields ("", false, 0).
 func DecodeIntervalCastTypmod(typmod int64) (lowField string, hasPrec bool, prec int) {
 	if typmod == 0 {
@@ -3732,67 +3700,6 @@ func DecodeIntervalCastTypmod(typmod int64) (lowField string, hasPrec bool, prec
 		}
 	}
 	return lowField, hasPrec, prec
-}
-
-// parseIntervalCastQualifier parses the optional interval typmod qualifier in
-// the CAST / `::` type-name position, after the `interval` type keyword has been
-// consumed:
-//
-//	interval <field> [TO <lo>] [(p)]   -- CAST(x AS interval hour to minute)
-//	interval second (p)                -- SECOND(p) precision
-//	interval (p)                       -- precision-only (full range)
-//
-// It consumes the tokens it recognises and returns the packed typmod with
-// matched=true. When no qualifier is present it consumes nothing and returns
-// matched=false, so a bare `::interval` (and any following column alias) is
-// unaffected. Only the singular field keywords are recognised (intervalTypmodField);
-// a plural / abbreviation falls through as an alias, matching the literal-form
-// grammar. unimplemented_feat #5(d-iv).
-func (p *parser) parseIntervalCastQualifier() (typmod int64, matched bool, err error) {
-	// Precision-only `interval(p)`.
-	if p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-		prec, ok := p.tryConsumeIntervalPrecParen()
-		if !ok {
-			return 0, false, nil
-		}
-		return packIntervalCastTypmod("", prec), true, nil
-	}
-	// Field qualifier `interval <field> [TO <lo>] [(p)]`.
-	f1 := p.cur()
-	if f1.Kind != TokenIdent {
-		return 0, false, nil
-	}
-	hi := strings.ToLower(identText(f1))
-	if !intervalTypmodField[hi] {
-		return 0, false, nil
-	}
-	p.advance() // consume the high field
-	lowField := hi
-	// Optional `TO <lo>` range. Once a field keyword has been consumed the TO is
-	// unambiguously part of the interval typmod, so an invalid low field is an
-	// error rather than a fall-through.
-	if p.cur().Kind == TokenKeyword && p.cur().Keyword == KwTo {
-		p.advance() // TO
-		f2 := p.cur()
-		if f2.Kind != TokenIdent {
-			return 0, false, p.errAtCur("expected interval field after TO")
-		}
-		low, ok := intervalRangeLowField(hi, strings.ToLower(identText(f2)))
-		if !ok {
-			return 0, false, p.errAtCur("invalid interval field combination")
-		}
-		p.advance() // low field
-		lowField = low
-	}
-	// Optional `( p )` precision — only valid when the low field is SECOND
-	// (postgres interval_second grammar).
-	prec := -1
-	if lowField == "second" && p.cur().Kind == TokenSymbol && p.cur().Value == "(" {
-		if pp, ok := p.tryConsumeIntervalPrecParen(); ok {
-			prec = pp
-		}
-	}
-	return packIntervalCastTypmod(lowField, prec), true, nil
 }
 
 // tryConsumeIntervalPrecParen consumes a simple `( <int> )` precision group when
@@ -4425,7 +4332,7 @@ func (p *parser) parseSubstringFuncCall(pos int, name string) (Expr, error) {
 	if !p.acceptSymbol(")") {
 		return nil, p.errAtCur("expected ')' to close SUBSTRING")
 	}
-	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: name}, Args: args}, nil
+	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: name}, Args: args, SQLSyntax: true}, nil
 }
 
 // buildSubstringSimilar constant-folds SUBSTRING(str SIMILAR pattern ESCAPE
@@ -4531,7 +4438,7 @@ func (p *parser) parseOverlayFuncCall(pos int) (Expr, error) {
 	if !p.acceptSymbol(")") {
 		return nil, p.errAtCur("expected ')' to close OVERLAY")
 	}
-	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "overlay"}, Args: args}, nil
+	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "overlay"}, Args: args, SQLSyntax: true}, nil
 }
 
 // parsePositionFuncCall handles the SQL-standard POSITION(substring IN
@@ -4586,7 +4493,7 @@ func (p *parser) parsePositionFuncCall(pos int) (Expr, error) {
 	// substring — the strpos(string, substring) convention. The SQL-standard
 	// IN form is written substring-first (`POSITION(sub IN str)`), so the
 	// desugared FuncCall args must be reordered to {str, sub} to match.
-	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "position"}, Args: []Expr{str, sub}}, nil
+	return &FuncCall{pos: pos, Name: ObjectName{pos: pos, Name: "position"}, Args: []Expr{str, sub}, SQLSyntax: true}, nil
 }
 
 // parseColumnOrCall handles `name`, `name.name`, `name.name.name`,

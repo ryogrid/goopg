@@ -243,8 +243,8 @@ func NewArraySubscriptExpr(pos int, base Expr, isSlice bool, index, upper Expr) 
 
 // NewIntervalLitQualified builds the Form-1 `interval '<body>' <qualifier>`
 // literal: Unit carries the LOW field of an optional `<hi> TO <lo>` range.
-func NewIntervalLitQualified(pos int, body, unit string, hasPrec bool, prec int) *IntervalLit {
-	return &IntervalLit{pos: pos, Value: body, Unit: unit, Qualified: true, HasPrec: hasPrec, Prec: prec}
+func NewIntervalLitQualified(pos int, body, unit string, hasPrec bool, prec int, typmod int64) *IntervalLit {
+	return &IntervalLit{pos: pos, Value: body, Unit: unit, Qualified: true, HasPrec: hasPrec, Prec: prec, Typmod: typmod}
 }
 
 // NewInsertStmt builds the v0 INSERT shape (VALUES rows; SELECT/DEFAULTS via
@@ -607,32 +607,26 @@ func NewFunctionConfigOp(reset, resetAll bool, name, value string) FunctionConfi
 // reconstructs `RETURN expr` function bodies with the identical rendering.
 func TokenBodySQL(t Token) string { return tokenBodySQL(t) }
 
-// IntervalQualTypmods packs an interval type qualifier (`INTERVAL <hi> [TO
-// <lo>] [(p)]`) into the two typmods legacy stores for it — which are NOT the
-// same number. The CAST path keeps only the LOW field's bit
-// (packIntervalCastTypmod) while the COLUMN path stores the full range mask
-// (packIntervalColumnTypmod), so both are computed here and the caller picks
-// the one its position needs. ok is false for a field pair PostgreSQL's
-// opt_interval grammar does not permit (e.g. MONTH TO DAY).
-//
-// prec < 0 means no `(p)` was written. hi == "" means precision-only
-// (`interval(3)`), which is the full range at that precision.
-func IntervalQualTypmods(hi, lo string, prec int) (castTypmod, colTypmod int64, ok bool) {
+// IntervalQualTypmod is intervaltypmodin for the qualifier `INTERVAL <hi> [TO
+// <lo>] [(p)]`. ok is false for a pair of fields that opt_interval does not
+// permit (e.g. MONTH TO DAY). prec < 0 means that no `(p)` was written, hi == ""
+// that nothing else was.
+func IntervalQualTypmod(hi, lo string, prec int) (typmod int64, ok bool) {
 	if hi == "" {
-		return packIntervalCastTypmod("", prec), packIntervalColumnTypmod(intervalFullRange, prec), true
+		return packIntervalTypmod(intervalFullRange, prec), true
 	}
 	if !intervalTypmodField[hi] {
-		return 0, 0, false
+		return 0, false
 	}
 	low := hi
 	if lo != "" && lo != hi {
 		l, valid := intervalRangeLowField(hi, lo)
 		if !valid {
-			return 0, 0, false
+			return 0, false
 		}
 		low = l
 	}
-	return packIntervalCastTypmod(low, prec), packIntervalColumnTypmod(intervalRangeMask(hi, low), prec), true
+	return packIntervalTypmod(intervalRangeMask(hi, low), prec), true
 }
 
 // ParseReloptionBool exposes parseReloptionBool to the goyacc parser package,

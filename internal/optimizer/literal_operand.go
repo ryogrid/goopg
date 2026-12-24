@@ -360,6 +360,54 @@ func coerceCaseLiterals(cat catalog.Catalog, c *CaseExpr) error {
 	return nil
 }
 
+// coerceCaseResults casts the results of a CASE to their common type.
+func coerceCaseResults(cat catalog.Catalog, c *CaseExpr) error {
+	results := []*Expr{}
+	if c.Else != nil {
+		results = append(results, &c.Else) // comes first in transformCaseExpr
+	}
+	for i := range c.Whens {
+		results = append(results, &c.Whens[i].Then)
+	}
+	if cat == nil {
+		return nil
+	}
+	t := newLiteralTyper(cat)
+	es := make([]Expr, len(results))
+	for i, r := range results {
+		es[i] = *r
+	}
+	typ := t.commonType(es)
+	if typ == 0 || t.c.GetBaseType(typ) != typ {
+		return nil
+	}
+	name := t.c.GoopgTypeName(typ)
+	for _, r := range results {
+		if _, null := (*r).(*NullConst); null {
+			continue
+		}
+		if err := t.coerce(r, typ); err != nil {
+			return err
+		}
+		from := UnknownTypeName
+		if openLiteral(*r) == nil {
+			have := t.operandType(*r)
+			if have == typ {
+				continue
+			}
+			from = t.c.GoopgTypeName(have)
+		} else if typ != parsefunc.Int2OID { // coerce leaves that to an operator
+			continue // a string
+		}
+		if n, ok := (*r).(*IntegerConst); ok && name == "numeric" {
+			*r = &NumericConst{pos: n.pos, Value: strconv.FormatInt(n.Value, 10)}
+			continue
+		}
+		*r = &CastExpr{pos: (*r).Pos(), Operand: *r, TargetType: name, SourceType: from}
+	}
+	return nil
+}
+
 // coerceCommonArgs is coerceCommonTypeArgs with the values of the literals read.
 func coerceCommonArgs(cat catalog.Catalog, fc *FuncCall) error {
 	if strings.EqualFold(fc.Name, "nullif") && len(fc.Args) == 2 {

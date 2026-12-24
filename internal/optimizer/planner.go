@@ -11723,7 +11723,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	case *parser.TypedStringLit:
 		return &TypedStringLit{pos: x.Pos(), Type: x.Type, Value: x.Value}, nil
 	case *parser.IntervalLit:
-		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
+		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, Typmod: x.Typmod, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
 	case *parser.SubqueryExpr:
 		return planSubqueryExpr(x, buildHavingParentCtx(agg))
 	case *parser.ArraySubqueryExpr:
@@ -12314,7 +12314,7 @@ func resolveExprAfterWindowNode(e parser.Expr, win *windowSurface) (Expr, error)
 			}
 			out.Else = els
 		}
-		return out, nil
+		return out, coerceCaseResults(win.input.cat, out)
 	case *parser.FuncCall:
 		if x.Over != nil {
 			k := windowCallKey(x)
@@ -18705,7 +18705,7 @@ func foldPgCollationFor(arg Expr, cat catalog.Catalog, ctx *resolveContext, pos 
 	case "text", "varchar", "character varying", "bpchar", "character":
 		// Every collatable base type goopg models seeds pg_type.typcollation
 		// as "default" (postgres/src/include/catalog/pg_type.dat).
-		return &StringConst{Value: "default"}, nil
+		return &StringConst{Value: `"default"`}, nil
 	case "name":
 		// pg_type.dat pins name's typcollation to "C" specifically.
 		return &StringConst{Value: "C"}, nil
@@ -18992,7 +18992,7 @@ func exprType(e Expr) catalog.Type {
 	case *ReturningExpr:
 		return exprType(x.Arg)
 	case *IntervalLit:
-		return catalog.Type{Name: "interval"}
+		return x.resultType()
 	case *TypedStringLit:
 		// Typed string literals carry their explicit type (e.g. int2 '2').
 		// Return it so downstream type inference (BinaryOp etc.) can use it.
@@ -21055,7 +21055,7 @@ func resolveCaseExpr(x *parser.CaseExpr, ctx *resolveContext) (Expr, error) {
 		}
 		out.Else = els
 	}
-	return out, nil
+	return out, coerceCaseResults(ctx.cat, out)
 }
 
 // resolveExpr walks a parser.Expr and replaces ColumnRef nodes with
@@ -21100,7 +21100,7 @@ func resolveCaseExprAfterAggregate(x *parser.CaseExpr, agg *aggregateSurface) (E
 		}
 		out.Else = els
 	}
-	return out, nil
+	return out, coerceCaseResults(agg.cat, out)
 }
 
 // castTargetTakesStringLiteral says whether `cast('<string>' as T)` may be
@@ -21173,7 +21173,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *parser.TypedStringLit:
 		return &TypedStringLit{pos: x.Pos(), Type: x.Type, Value: x.Value}, nil
 	case *parser.IntervalLit:
-		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
+		return &IntervalLit{pos: x.Pos(), Value: x.Value, Unit: x.Unit, Qualified: x.Qualified, HasPrec: x.HasPrec, Prec: x.Prec, Typmod: x.Typmod, PreComputed: x.PreComputed, PreMonths: x.PreMonths, PreDays: x.PreDays, PreMicros: x.PreMicros}, nil
 	case *parser.SubqueryExpr:
 		return planSubqueryExpr(x, ctx)
 	case *parser.ArraySubqueryExpr:
