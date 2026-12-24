@@ -23,7 +23,9 @@ import (
 //
 // Upstream reference: postgres/src/backend/optimizer/util/clauses.c —
 // eval_const_expressions.
-func FoldConstants(e Expr) Expr {
+func FoldConstants(e Expr) Expr { return (&folder{}).fold(e) }
+
+func (f *folder) fold(e Expr) Expr {
 	if e == nil {
 		return nil
 	}
@@ -35,44 +37,67 @@ func FoldConstants(e Expr) Expr {
 
 	// ── Binary operator ────────────────────────────────────────────────
 	case *BinaryOp:
-		l := FoldConstants(x.Left)
+		l := f.fold(x.Left)
 		// simplify_and_arguments / simplify_or_arguments stop at the arm that
 		// decides the result, so `false AND 1/0 = 1` does not fail.
 		if b, ok := l.(*BooleanConst); ok && (x.Op == parser.OpAnd && !b.Value || x.Op == parser.OpOr && b.Value) {
 			return l
 		}
-		r := FoldConstants(x.Right)
+		r := f.fold(x.Right)
+		out := &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash}
 		if folded := tryFoldBinaryOp(x.pos, x.Op, l, r); folded != nil {
+			n, ok := folded.(*NullConst)
+			if ok && (x.Op == parser.OpAnd || x.Op == parser.OpOr) {
+				return &NullConst{pos: n.pos, Type: catalog.Type{Name: "bool"}}
+			}
+			if ok && n.Type.Name == "" {
+				if v := f.simplify(out); v != nil {
+					return v
+				}
+			}
 			return folded
 		}
-		return &BinaryOp{pos: x.pos, Op: x.Op, Left: l, Right: r, ResultType: x.ResultType, NoMerge: x.NoMerge, NoHash: x.NoHash}
+		if v := f.simplify(out); v != nil {
+			return v
+		}
+		return out
 
 	// ── Cast expression ────────────────────────────────────────────────
 	case *CastExpr:
-		operand := FoldConstants(x.Operand)
-		return &CastExpr{pos: x.pos, Operand: operand, TargetType: x.TargetType, SourceType: x.SourceType, Typmod: x.Typmod, Explicit: x.Explicit}
+		operand := f.fold(x.Operand)
+		out := x.withOperand(operand)
+		if v := f.simplify(out); v != nil {
+			return v
+		}
+		return out
 
 	// ── Unary operator ─────────────────────────────────────────────────
 	case *UnaryOp:
-		operand := FoldConstants(x.Operand)
-		if folded := tryFoldUnaryOp(x.pos, x.Op, operand); folded != nil {
-			return folded
+		operand := f.fold(x.Operand)
+		if !negationOverflows(x, operand) {
+			if folded := tryFoldUnaryOp(x.pos, x.Op, operand); folded != nil {
+				return folded
+			}
 		}
-		return &UnaryOp{pos: x.pos, Op: x.Op, Operand: operand}
+		out := &UnaryOp{pos: x.pos, Op: x.Op, Operand: operand}
+		if v := f.simplify(out); v != nil {
+			return v
+		}
+		return out
 
 	// ── CASE expression ────────────────────────────────────────────────
 	case *CaseExpr:
-		return foldCaseExpr(x)
+		return f.foldCase(x)
 
 	// ── NullTest / BooleanTest over a constant (M0146-0124) ───────────
 	case *IsNullExpr:
-		operand := FoldConstants(x.Operand)
+		operand := f.fold(x.Operand)
 		if isNull, ok := constantNullness(operand); ok {
 			return &BooleanConst{pos: x.pos, Value: isNull != x.Negated}
 		}
 		return &IsNullExpr{pos: x.pos, Operand: operand, Negated: x.Negated}
 	case *IsBoolExpr:
-		operand := FoldConstants(x.Operand)
+		operand := f.fold(x.Operand)
 		if folded := foldBooleanTest(x, operand); folded != nil {
 			return folded
 		}
@@ -80,12 +105,23 @@ func FoldConstants(e Expr) Expr {
 
 	// ── Expressions with sub-expressions: recurse ──────────────────────
 	case *ExtractExpr:
-		return &ExtractExpr{pos: x.pos, Field: x.Field, Source: FoldConstants(x.Source), SourceTypeName: x.SourceTypeName}
+		out := &ExtractExpr{pos: x.pos, Field: x.Field, Source: f.fold(x.Source), SourceTypeName: x.SourceTypeName}
+		if v := f.simplify(out); v != nil {
+			return v
+		}
+		return out
+
+	case *IsDistinctFromExpr:
+		out := &IsDistinctFromExpr{pos: x.pos, Left: f.fold(x.Left), Right: f.fold(x.Right), Negated: x.Negated}
+		if v := f.simplify(out); v != nil {
+			return v
+		}
+		return out
 
 	case *InExpr:
 		folded := make([]Expr, len(x.List))
 		for i, item := range x.List {
-			folded[i] = FoldConstants(item)
+			folded[i] = f.fold(item)
 		}
 		if !x.Quantified && x.AnyOp == 0 && !x.NotEqualAny && characterTyped(x.Operand) {
 			untypeInListTexts(folded)
@@ -93,13 +129,17 @@ func FoldConstants(e Expr) Expr {
 		// Subquery rides alongside Plan: this arm REBUILDS the node, so a
 		// field it forgets is a field the rest of the planner never sees
 		// (M0142-0008a-3i-route-a — the retention test caught exactly this).
-		return &InExpr{pos: x.pos, Operand: FoldConstants(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse}
+		in := &InExpr{pos: x.pos, Operand: f.fold(x.Operand), Negated: x.Negated, NotEqualAny: x.NotEqualAny, AnyOp: x.AnyOp, AllOp: x.AllOp, Plan: x.Plan, Subquery: x.Subquery, List: folded, Quantified: x.Quantified, SplicedArray: x.SplicedArray, SplicedCasts: x.SplicedCasts, IsNonCorrelated: x.IsNonCorrelated, ParParam: x.ParParam, Args: x.Args, UnknownEqFalse: x.UnknownEqFalse}
+		if v := f.simplify(in); v != nil {
+			return v
+		}
+		return in
 
 	case *FuncCall:
 		foldedArgs := make([]Expr, len(x.Args))
 		coalesce := x.Op == nil && strings.EqualFold(x.Name, "coalesce")
 		for i, a := range x.Args {
-			foldedArgs[i] = FoldConstants(a)
+			foldedArgs[i] = f.fold(a)
 			if coalesce {
 				// The arguments after a non-null constant are never reached:
 				// folding them could raise an error that PostgreSQL does not.
@@ -116,7 +156,7 @@ func FoldConstants(e Expr) Expr {
 		// int4/int8 dispatch) that a clone must preserve. M0134-0070.
 		folded := x.withArgs(foldedArgs)
 		if folded.Op != nil {
-			return folded
+			return f.inlineOrKeep(folded)
 		}
 		if out := simplifyConditionalCall(folded); out != nil {
 			return out
@@ -124,7 +164,10 @@ func FoldConstants(e Expr) Expr {
 		if lit := tryFoldFuncCall(folded); lit != nil {
 			return lit
 		}
-		return folded
+		if v := f.simplify(folded); v != nil {
+			return v
+		}
+		return f.inlineOrKeep(folded)
 
 	// ── Non-foldable: return unchanged ─────────────────────────────────
 	default:
@@ -180,7 +223,7 @@ type foldEvalPanic struct{ err error }
 // Returns a non-nil *PlanError when a constant sub-expression raises an
 // evaluation error (e.g. division by zero) that PostgreSQL would also raise at
 // planning time. M0097-0047.
-func foldPlanConstants(node Node) (retErr error) {
+func foldPlanConstants(node Node, cat catalog.Catalog) (retErr error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if fe, ok := r.(foldEvalPanic); ok {
@@ -190,7 +233,15 @@ func foldPlanConstants(node Node) (retErr error) {
 			}
 		}
 	}()
-	foldPlanConstantsInner(node)
+	if planStateOf(cat).schemaOnlyPlan() {
+		if p, ok := node.(*Project); ok {
+			for _, t := range p.Targets {
+				(&folder{cat: cat}).readLiterals(t)
+			}
+		}
+		return nil
+	}
+	(&folder{cat: cat}).foldPlan(node)
 	return nil
 }
 
@@ -214,10 +265,19 @@ func foldPlanConstants(node Node) (retErr error) {
 // TPC-H Q6's `l_discount BETWEEN 0.05 - 0.01 AND 0.05 + 0.01`, which is why
 // this step moves estimates even before temporal literals are foldable
 // (R44/K85: this is step A, and it is separately measurable from step B).
-func foldQualConstants(e Expr) (out Expr, retErr error) {
+func foldQualConstants(e Expr, cat catalog.Catalog) (Expr, error) {
 	if e == nil {
 		return nil, nil
 	}
+	out, err := foldValue(e, cat)
+	if err != nil {
+		return nil, err
+	}
+	return reduceQualConstArms(out), nil
+}
+
+// foldValue is foldQualConstants for an expression that is no condition.
+func foldValue(e Expr, cat catalog.Catalog) (out Expr, retErr error) {
 	defer func() {
 		if r := recover(); r != nil {
 			if fe, ok := r.(foldEvalPanic); ok {
@@ -227,7 +287,11 @@ func foldQualConstants(e Expr) (out Expr, retErr error) {
 			}
 		}
 	}()
-	return reduceQualConstArms(FoldConstants(e)), nil
+	if planStateOf(cat).schemaOnlyPlan() {
+		(&folder{cat: cat}).readLiterals(e)
+		return e, nil
+	}
+	return (&folder{cat: cat}).fold(e), nil
 }
 
 // reduceQualConstArms is the constant-input handling of PG's
@@ -263,7 +327,7 @@ func reduceQualConstArms(e Expr) Expr {
 		if r != arm {
 			changed = true
 		}
-		_, isNull := r.(*NullConst)
+		isNull, _ := constantNullness(r)
 		bc, isBool := r.(*BooleanConst)
 		switch {
 		case b.Op == parser.OpOr && (isNull || (isBool && !bc.Value)):
@@ -292,63 +356,63 @@ func reduceQualConstArms(e Expr) Expr {
 	return out
 }
 
-func foldPlanConstantsInner(node Node) {
+func (f *folder) foldPlan(node Node) {
 	if node == nil {
 		return
 	}
 	switch n := node.(type) {
 	case *Filter:
 		if n.Predicate != nil {
-			n.Predicate = FoldConstants(n.Predicate)
+			n.Predicate = f.fold(n.Predicate)
 		}
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *Project:
 		for i, t := range n.Targets {
-			n.Targets[i] = FoldConstants(t)
+			n.Targets[i] = f.fold(t)
 		}
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *Sort:
 		for i, k := range n.Keys {
-			n.Keys[i].Expr = FoldConstants(k.Expr)
+			n.Keys[i].Expr = f.fold(k.Expr)
 		}
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *Limit:
 		if n.Limit != nil {
-			n.Limit = FoldConstants(n.Limit)
+			n.Limit = f.fold(n.Limit)
 		}
 		if n.Offset != nil {
-			n.Offset = FoldConstants(n.Offset)
+			n.Offset = f.fold(n.Offset)
 		}
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *Aggregate:
 		// HAVING predicate is modelled as a Filter node wrapping Aggregate;
 		// it will be folded when foldPlanConstantsInner visits that Filter node.
 		for i, g := range n.GroupExprs {
-			n.GroupExprs[i] = FoldConstants(g)
+			n.GroupExprs[i] = f.fold(g)
 		}
 		for i, a := range n.Aggs {
 			if a.Arg != nil {
-				n.Aggs[i].Arg = FoldConstants(a.Arg)
+				n.Aggs[i].Arg = f.fold(a.Arg)
 			}
 			if a.Arg2 != nil {
-				n.Aggs[i].Arg2 = FoldConstants(a.Arg2)
+				n.Aggs[i].Arg2 = f.fold(a.Arg2)
 			}
 		}
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *Join:
 		if n.LeftKey != nil {
-			n.LeftKey = FoldConstants(n.LeftKey)
+			n.LeftKey = f.fold(n.LeftKey)
 		}
 		if n.RightKey != nil {
-			n.RightKey = FoldConstants(n.RightKey)
+			n.RightKey = f.fold(n.RightKey)
 		}
 		if n.Predicate != nil {
-			n.Predicate = FoldConstants(n.Predicate)
+			n.Predicate = f.fold(n.Predicate)
 		}
-		foldPlanConstantsInner(n.Left)
-		foldPlanConstantsInner(n.Right)
+		f.foldPlan(n.Left)
+		f.foldPlan(n.Right)
 	case *WindowAgg:
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *Gather:
 		// C-19g's upper-rel-resident half: a Gather can be in the tree by the
 		// time this pass runs, because the GROUP_AGG upper rel now chooses a
@@ -358,66 +422,66 @@ func foldPlanConstantsInner(node Node) {
 		// unfolded predicate — which is not merely cosmetic: EXPLAIN's `rows=`
 		// is recomputed from the predicate, so TPC-H Q6 read `rows=53603`
 		// against the folded plan's 2412 for the identical scan.
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *GatherMerge:
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *Distinct:
-		foldPlanConstantsInner(n.Child)
+		f.foldPlan(n.Child)
 	case *SeqScan, *IndexScan, *IndexOnlyScan, *Values, *WorkTableScan:
 		// leaf nodes: nothing to fold
 	case *ForeignScan:
 		// FdwExprs belong to a decision the wrapper made already.
 	case *GenerateSubscripts:
-		n.ArrExpr = FoldConstants(n.ArrExpr)
-		n.Dim = FoldConstants(n.Dim)
+		n.ArrExpr = f.fold(n.ArrExpr)
+		n.Dim = f.fold(n.Dim)
 		if n.Reversed != nil {
-			n.Reversed = FoldConstants(n.Reversed)
+			n.Reversed = f.fold(n.Reversed)
 		}
 	case *GenerateSeries:
-		n.Start = FoldConstants(n.Start)
-		n.Stop = FoldConstants(n.Stop)
+		n.Start = f.fold(n.Start)
+		n.Stop = f.fold(n.Stop)
 		if n.Step != nil {
-			n.Step = FoldConstants(n.Step)
+			n.Step = f.fold(n.Step)
 		}
 		if n.Zone != nil {
-			n.Zone = FoldConstants(n.Zone)
+			n.Zone = f.fold(n.Zone)
 		}
 	case *FromUnnest:
-		n.ArrExpr = FoldConstants(n.ArrExpr)
+		n.ArrExpr = f.fold(n.ArrExpr)
 	case *PgInputErrorInfo:
-		n.Value = FoldConstants(n.Value)
-		n.Type = FoldConstants(n.Type)
+		n.Value = f.fold(n.Value)
+		n.Type = f.fold(n.Type)
 	case *PgGetPublicationTables:
 		for i := range n.Args {
-			n.Args[i] = FoldConstants(n.Args[i])
+			n.Args[i] = f.fold(n.Args[i])
 		}
 	case *PgAvailableWalSummaries:
 		// no sub-expressions to fold
 	case *PgGetSequenceData:
 		for i := range n.Args {
-			n.Args[i] = FoldConstants(n.Args[i])
+			n.Args[i] = f.fold(n.Args[i])
 		}
 	case *PgWalSummaryContents:
 		for i := range n.Args {
-			n.Args[i] = FoldConstants(n.Args[i])
+			n.Args[i] = f.fold(n.Args[i])
 		}
 	case *PgOptionsToTable:
 		if n.Arg != nil {
-			n.Arg = FoldConstants(n.Arg)
+			n.Arg = f.fold(n.Arg)
 		}
 	case *PgPartitionTree:
 		if n.Arg != nil {
-			n.Arg = FoldConstants(n.Arg)
+			n.Arg = f.fold(n.Arg)
 		}
 	case *VerifyHeapam:
 		if n.Arg != nil {
-			n.Arg = FoldConstants(n.Arg)
+			n.Arg = f.fold(n.Arg)
 		}
 		if n.StartBlock != nil {
-			n.StartBlock = FoldConstants(n.StartBlock)
+			n.StartBlock = f.fold(n.StartBlock)
 		}
 		if n.EndBlock != nil {
-			n.EndBlock = FoldConstants(n.EndBlock)
+			n.EndBlock = f.fold(n.EndBlock)
 		}
 	}
 }
@@ -725,6 +789,18 @@ func tryFoldBinaryOp(pos int, op parser.OpCode, l, r Expr) Expr {
 	return result
 }
 
+// negationOverflows reports the smallest number of int4 or int8 as the operand of a
+// minus that no literal contains: doNegate reads `- -2147483648` as an int8.
+func negationOverflows(x *UnaryOp, operand Expr) bool {
+	ic, ok := operand.(*IntegerConst)
+	if !ok || x.Op != parser.OpUnaryNeg || ic.Value != math.MinInt64 && (ic.Value != math.MinInt32 || ic.Wide) {
+		return false
+	}
+	_, minus := x.Operand.(*UnaryOp)
+	_, number := x.Operand.(*IntegerConst)
+	return !minus && !number || ic.Value == math.MinInt64
+}
+
 // tryFoldUnaryOp attempts to evaluate a unary operation on a literal.
 func tryFoldUnaryOp(pos int, op parser.OpCode, operand Expr) Expr {
 	if _, ok := operand.(*NullConst); ok {
@@ -800,7 +876,7 @@ func isTextOrUnknownConst(e Expr) bool {
 	return !t.IsArray && (t.Name == "text" || t.Name == UnknownTypeName)
 }
 
-// foldCaseExpr folds a CASE expression.
+// foldCase folds a CASE expression.
 // Constant WHEN conditions are evaluated at plan time:
 //   - WHEN FALSE → branch and its THEN are dropped (THEN is NOT folded)
 //   - WHEN TRUE  → branch taken; subsequent branches dropped
@@ -809,15 +885,30 @@ func isTextOrUnknownConst(e Expr) bool {
 // simplify_case_when_conditions: an unreachable THEN expression like 1/0 does
 // not throw, but a THEN under a non-constant WHEN (potentially reachable) IS
 // folded and may throw if it contains a constant evaluation error. M0097-0047.
-func foldCaseExpr(x *CaseExpr) Expr {
-	operand := FoldConstants(x.Operand)
+func (f *folder) foldCase(x *CaseExpr) Expr {
+	e := f.reduceCase(x)
+	if s, ok := e.(*StringConst); ok && s.IsUntyped() && !s.BitString {
+		if t := foldedNullType(x); t.Name == "text" && !t.IsArray {
+			c := *s
+			c.Type = t
+			return &c
+		}
+	}
+	return e
+}
+
+func (f *folder) reduceCase(x *CaseExpr) Expr {
+	operand := f.fold(x.Operand)
 	var newWhens []CaseWhen
 	for _, w := range x.Whens {
-		cond := FoldConstants(w.When)
+		cond := f.fold(w.When)
 
 		// ── Searched CASE (no operand) ────────────────────────────────────────
 		// Check dead/live BEFORE folding the THEN body.
 		if operand == nil {
+			if isNull, _ := constantNullness(cond); isNull {
+				continue
+			}
 			if bc, ok := cond.(*BooleanConst); ok {
 				if !bc.Value {
 					// WHEN FALSE: dead branch — do NOT fold the THEN body.
@@ -825,7 +916,7 @@ func foldCaseExpr(x *CaseExpr) Expr {
 					continue
 				}
 				// WHEN TRUE: fold THEN (it is definitely reachable).
-				then := FoldConstants(w.Then)
+				then := f.fold(w.Then)
 				if len(newWhens) == 0 {
 					return then
 				}
@@ -860,7 +951,7 @@ func foldCaseExpr(x *CaseExpr) Expr {
 							continue
 						}
 						// Matching branch: fold THEN and terminate.
-						then := FoldConstants(w.Then)
+						then := f.fold(w.Then)
 						if len(newWhens) == 0 {
 							return then
 						}
@@ -871,10 +962,10 @@ func foldCaseExpr(x *CaseExpr) Expr {
 		}
 
 		// Non-dead / non-constant branch: fold THEN (it is potentially reachable).
-		then := FoldConstants(w.Then)
+		then := f.fold(w.Then)
 		newWhens = append(newWhens, CaseWhen{When: cond, Then: then})
 	}
-	elseExpr := FoldConstants(x.Else)
+	elseExpr := f.fold(x.Else)
 	if len(newWhens) == 0 {
 		// All branches were dead; return the ELSE.
 		if elseExpr != nil {

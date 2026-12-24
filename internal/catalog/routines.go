@@ -1309,6 +1309,41 @@ func CompositeFieldType(colType string) Type {
 	return Type{Name: strings.Join(strings.Fields(s), " "), IsArray: isArray}
 }
 
+// routineRow is the columns of the composite type that r returns, nil if it returns
+// none. out are its output parameters.
+func routineRow(cat Catalog, r *Routine, out []Column) []Column {
+	t := r.ReturnType
+	if len(out) > 1 {
+		return nil
+	} else if len(out) == 1 {
+		t = out[0].Type
+	}
+	return RowTypeColumns(cat, t)
+}
+
+// RowTypeColumns is CompositeColumns for a type that may be a built-in one, of which
+// a table can have the name.
+func RowTypeColumns(cat Catalog, t Type) []Column {
+	// TypeNameToOID gives text for a name it does not know.
+	if name := strings.ToLower(t.Name); name == "" || name == "text" || TypeNameToOID(name) != OIDText {
+		return nil
+	}
+	comp, _ := CompositeColumns(cat, t)
+	return comp
+}
+
+// RoutineReturnsRow reports that a value of r is a row, whose fields are the columns
+// of RoutineResultColumns, also if there is only one.
+func RoutineReturnsRow(cat Catalog, r *Routine) bool {
+	var out []Column
+	for i, mode := range r.ArgModes {
+		if (mode == "o" || mode == "b") && i < len(r.ArgTypes) {
+			out = append(out, Column{Type: r.ArgTypes[i]})
+		}
+	}
+	return len(out) > 1 || len(routineRow(cat, r, out)) > 0
+}
+
 // RoutineResultColumns lists the columns a FROM-clause call of r produces —
 // get_expr_result_type / get_func_result_type (funcapi.c) as
 // transformRangeFunction (parse_clause.c) uses them: one column per output
@@ -1317,6 +1352,9 @@ func CompositeFieldType(colType string) Type {
 // type named alias. colAliases rename positionally. The planner's
 // FROM-function binding and the parse analyzer's scope both use it, so the
 // two agree on the names a query may reference (M0146-0165).
+//
+// An output parameter that is alone and has a composite type is the result itself,
+// so its columns are the function's.
 func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []string) []Column {
 	// If the routine has OUT parameters, expand them as separate columns
 	// (matches PostgreSQL's treatment of SETOF record functions with named
@@ -1338,6 +1376,12 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 			outCols = append(outCols, Column{Name: name, Type: typ, Ordinal: len(outCols)})
 		}
 	}
+	if comp := routineRow(cat, r, outCols); comp != nil {
+		outCols = slices.Clone(comp)
+		for i := range outCols {
+			outCols[i].Ordinal = i
+		}
+	}
 	if len(outCols) > 0 {
 		for i := range outCols {
 			if i < len(colAliases) {
@@ -1349,19 +1393,6 @@ func RoutineResultColumns(cat Catalog, r *Routine, alias string, colAliases []st
 	retTypeName := r.ReturnType.Name
 	if retTypeName == "" {
 		retTypeName = "text"
-	}
-	// If the return type is a composite type, expand its columns. The executor
-	// cannot tell the row of a CREATE TYPE with one field from the field.
-	comp, ok := CompositeColumns(cat, r.ReturnType)
-	if ok && (len(comp) > 1 || len(comp) == 1 && len(cat.LookupCompositeTypeFields(strings.ToLower(retTypeName))) == 0) {
-		compositeCols := slices.Clone(comp)
-		for i := range compositeCols {
-			compositeCols[i].Ordinal = i
-			if i < len(colAliases) {
-				compositeCols[i].Name = colAliases[i]
-			}
-		}
-		return compositeCols
 	}
 	colName := alias
 	if len(colAliases) > 0 {

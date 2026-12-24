@@ -622,7 +622,11 @@ func evalExprSlot(e optimizer.Expr, slot SlotView, ctx *Context) (Datum, error) 
 		if isFloatNegation(x) {
 			return negateFloat(operand, x.Pos())
 		}
-		return evalUnary(x.Op, operand, x.Pos())
+		result, err := evalUnary(x.Op, operand, x.Pos())
+		if err == nil && (result.Kind == KindInt && (result.Int == 1<<31 || result.Int == 1<<15)) {
+			err = fastIntOverflow(&ExprNode{payload: [40]byte{1: negationOverflow(x)}}, &result)
+		}
+		return result, err
 	case *optimizer.CastExpr:
 		v, err := evalExprSlot(x.Operand, slot, ctx)
 		if err != nil {
@@ -5362,6 +5366,16 @@ func byteaToIntN(b []byte, width int, typeName string) (int64, error) {
 }
 
 func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context) (Datum, error) {
+	if d.Kind == KindString && strings.EqualFold(targetType, "macaddr") {
+		switch sourceType {
+		case optimizer.UnknownTypeName, "text", "varchar", "bpchar":
+			// macaddr_in; only a macaddr8 may have eight bytes.
+			if _, _, _, _, _, _, err := parseMacaddrLiteral(d.StringValue()); err != nil {
+				err.Pos = pos
+				return Datum{}, err
+			}
+		}
+	}
 	if d.Kind == KindTime && d.TimeSub == TimeSubTimeTZ {
 		switch strings.ToLower(targetType) {
 		case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
@@ -20394,8 +20408,8 @@ func evalCastValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) 
 }
 
 func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
-	if x.Column != nil {
-		return assignTo(ctx, x.Column, v)
+	if x.Assigned != nil {
+		return evalAssignment(ctx, x, v)
 	}
 	c, err := domainOfType(ctx, x.TargetType)
 	if err != nil {

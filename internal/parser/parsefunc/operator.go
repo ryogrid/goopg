@@ -152,6 +152,11 @@ func (c *Catalog) selectOperator(op parser.OperatorName, input []uint32) (oid ui
 		kind = 'l'
 	}
 	in := c
+	if op.Schema == "" && len(input) == 2 {
+		if oid := c.builtinOper(op.Name, input[0], input[1]); oid != 0 {
+			return oid, false
+		}
+	}
 	if op.Schema != "" {
 		only := *c
 		only.path = []string{op.Schema}

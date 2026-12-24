@@ -111,6 +111,9 @@ func TestSplitPartPGSemantics(t *testing.T) {
 			}
 			plan, err := optimizer.Plan(stmts[0], ctx.Catalog)
 			if err != nil {
+				if ee, ok := evalErrorOf(err).(*ExecError); ok && ee.Code == tc.wantCode && ee.Message == tc.wantMsg {
+					return
+				}
 				t.Fatalf("Plan(%q): %v", tc.sql, err)
 			}
 			op, err := Build(plan)

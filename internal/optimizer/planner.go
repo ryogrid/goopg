@@ -1,6 +1,7 @@
 package optimizer
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"math"
@@ -102,7 +103,12 @@ func ResolveIndexPredicate(cat catalog.Catalog, predicate parser.Expr, tbl *cata
 	if cat != nil {
 		ctx.cat = withPlanState(cat)
 	}
-	return resolveExpr(predicate, ctx)
+	e, err := resolveExpr(predicate, ctx)
+	if err != nil {
+		return nil, err
+	}
+	// As in RelationGetIndexPredicate: the clauses of a query are simplified too.
+	return foldValue(e, ctx.cat)
 }
 
 // ResolveExprOver resolves an expression of a DDL statement over the given
@@ -150,7 +156,9 @@ func planPanicAsError(err *error) {
 // param-slot space for the whole statement (nested planSelect calls
 // must not each run it, or slot IDs would collide across levels).
 func Plan(stmt parser.Stmt, cat catalog.Catalog) (Node, error) {
-	return PlanWithSettings(stmt, cat, DefaultPlannerSettings())
+	settings := DefaultPlannerSettings()
+	settings.readLiteralSettings(cat)
+	return PlanWithSettings(stmt, cat, settings)
 }
 
 // PlanWithSettings is Plan with an explicit per-statement planner context.
@@ -177,6 +185,12 @@ func PlanWithSettings(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerS
 // (`useprefix = es->rtable_size > 1`) for it. M0148-0001e.
 func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet PlannerSettings) (_ Node, _ int, err error) {
 	defer planPanicAsError(&err)
+	switch stmt.(type) {
+	case *parser.BeginStmt, *parser.CommitStmt, *parser.RollbackStmt, *parser.SavepointStmt, *parser.ReleaseSavepointStmt, *parser.RollbackToSavepointStmt:
+		// Nothing below concerns them, and they are planned for each execution.
+		node, err := planStmtWithSettings(stmt, cat, plannerSet, nil)
+		return node, 0, err
+	}
 	// P0-E8: one planState per top-level statement (planstate.go); a
 	// re-entrant call (a view body, EXPLAIN's inner statement, COPY
 	// (query)) already carries its statement's and shares it.
@@ -210,7 +224,14 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		st.depth++
 		defer func() { st.depth-- }()
 	}
+	st.statement = true
+	before := *st
 	node, size, err := planPruned(stmt, cat, plannerSet)
+	if err == nil && st.parallelUnsafe && plannerSet.MaxParallelWorkersPerGather > 0 && subtreeHasGather(node) {
+		*st = before
+		plannerSet.MaxParallelWorkersPerGather = 0
+		node, size, err = planPruned(stmt, cat, plannerSet)
+	}
 	if err != nil {
 		return node, size, err
 	}
@@ -218,8 +239,18 @@ func planWithRtableSize(stmt parser.Stmt, cat catalog.Catalog, plannerSet Planne
 		node = placeTargets(node, cat, plannerSet.FirstRows)
 	}
 	if outermost {
-		if err := stampPermissions(node, perms, schemas); err != nil {
+		if err := stampPermissions(node, perms, append(schemas, st.schemas...)); err != nil {
 			return nil, 0, err
+		}
+	}
+	if st.unshared {
+		if h, ok := node.(permissionHolder); ok {
+			h.setPrivate()
+		}
+	}
+	if st.parallelUnsafe {
+		if h, ok := node.(permissionHolder); ok {
+			h.setSerial()
 		}
 	}
 	return node, size, nil
@@ -1686,7 +1717,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// to the chain rather than to a branch. It feeds the SETOP rel below
 		// and the ORDERED rel `wrapSetOpSortLimit` builds at the end, which
 		// were the last two producers still being handed a literal 0.
-		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset)
+		setOpTupleFraction := searchTupleFraction(savedLimit, savedOffset, cat)
 		s.OrderBy = nil
 		s.Limit = nil
 		s.Offset = nil
@@ -1971,7 +2002,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		}
 		// C-17: a grouping node's own trailing sort/limit belongs to the
 		// parenthesised operand it wraps; its fraction is this statement's.
-		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset))
+		out, err := wrapSetOpSortLimit(s, operand, cat, plannerSet, scope, upper, searchTupleFraction(s.Limit, s.Offset, cat))
 		if err != nil {
 			return nil, err
 		}
@@ -2124,7 +2155,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// call `tryJoinSearch` already stamped it, and this assignment is
 		// the same pure `searchTupleFraction` call, just earlier and
 		// unconditional.
-		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset)
+		ctx.tupleFraction = searchTupleFraction(s.Limit, s.Offset, cat)
 		ctx.rootCheapestTotal = needsAggregateStage(s, ctx, cat)
 	}
 
@@ -2195,7 +2226,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 			}
 			// R44/K83 step A: see the sibling call in the single-relation
 			// arm above.
-			if pred, err = foldQualConstants(pred); err != nil {
+			if pred, err = foldQualConstants(pred, cat); err != nil {
 				return nil, err
 			}
 			// M0145-0005: the NOT NULL-driven reduction PG applies to
@@ -2909,15 +2940,17 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	deduplicates := (s.Distinct || len(s.DistinctOn) > 0) && !distinctDone
 	if s.Limit != nil || s.Offset != nil || s.WithTies {
 		var lim, off Expr
+		limCtx := *ctx // the context after a grouping has no catalog
+		limCtx.cat = cat
 		if s.Limit != nil {
-			e, err := resolveLimitCount(s, ctx)
+			e, err := resolveLimitCount(s, &limCtx)
 			if err != nil {
 				return nil, err
 			}
 			lim = e
 		}
 		if s.Offset != nil {
-			e, err := resolveLimit(s.Offset, ctx, "OFFSET")
+			e, err := resolveLimit(s.Offset, &limCtx, "OFFSET")
 			if err != nil {
 				return nil, err
 			}
@@ -3183,7 +3216,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 	// Collapse all-constant sub-expressions in the final plan tree.
 	// A non-nil return means a constant evaluation error (e.g. division by zero)
 	// occurred in a potentially-reachable sub-expression. M0097-0047.
-	if foldErr := foldPlanConstants(out); foldErr != nil {
+	if foldErr := foldPlanConstants(out, cat); foldErr != nil {
 		// For 22xxx runtime errors (division by zero, etc.) return the partially-
 		// folded plan together with the error so callers that only need the schema
 		// (e.g. CREATE MATERIALIZED VIEW WITH NO DATA) can use out.Output().
@@ -4730,7 +4763,7 @@ func planFromClauseItems(s *parser.SelectStmt, items []parser.FromExpr, cands []
 				if err != nil {
 					return nil, nil, false, nil
 				}
-				if q, err = foldQualConstants(q); err != nil {
+				if q, err = foldQualConstants(q, cat); err != nil {
 					return nil, nil, false, nil
 				}
 				rctx.pulledQuals = append(rctx.pulledQuals, q)
@@ -6560,7 +6593,7 @@ func resolveLimit(e parser.Expr, ctx *resolveContext, clause string) (Expr, erro
 	if c, ok := r.(*StringConst); ok {
 		return &CastExpr{pos: r.Pos(), Operand: c, TargetType: "int8", SourceType: UnknownTypeName}, nil
 	}
-	return r, nil
+	return foldValue(r, ctx.cat)
 }
 
 // planValuesSubquery plans a `(VALUES (r1), (r2), ...) AS alias (col1, col2)`
@@ -7328,7 +7361,7 @@ func replaceExprNode(e Expr, target Expr, repl Expr) Expr {
 	case *UnaryOp:
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: replaceExprNode(x.Operand, target, repl)}
 	case *CastExpr:
-		return &CastExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), TargetType: x.TargetType, SourceType: x.SourceType, Typmod: x.Typmod, Explicit: x.Explicit}
+		return x.withOperand(replaceExprNode(x.Operand, target, repl))
 	case *CollateExpr:
 		return &CollateExpr{pos: x.Pos(), Operand: replaceExprNode(x.Operand, target, repl), CollationName: x.CollationName}
 	case *CaseExpr:
@@ -8631,7 +8664,7 @@ func planRecordFuncScan(rv parser.RangeVar, sourceIdx int16, colNames, colTypes 
 		cols[i] = catalog.Column{Name: names[i], Type: catalog.Type{Name: colTypes[i]}, Ordinal: i}
 	}
 	fc := &FuncCall{pos: tf.Pos(), Name: strings.ToLower(tf.Name), Args: args}
-	node := &ScalarFuncScan{pos: tf.Pos(), Func: fc, schema: schema}
+	node := &ScalarFuncScan{pos: tf.Pos(), Func: fc, schema: schema, Row: true}
 	b := rangeBinding{table: &catalog.Table{Name: alias, Columns: cols}, alias: alias, offset: 0, sourceIdx: sourceIdx}
 	return node, b, nil
 }
@@ -9158,7 +9191,7 @@ func planJoinPredicate(join parser.JoinExpr, leftCtx, rightCtx, mergedCtx, paren
 		// expression contexts) keeps its SubPlan in PG too, so ON is where a
 		// real gap could hide.
 		noteOnQualSublinks(join.Type, onPred)
-		return foldQualConstants(onPred)
+		return foldQualConstants(onPred, cat)
 	}
 	if join.Natural || len(join.Using) > 0 {
 		return buildUsingPredicate(join.Pos(), join.Using, leftCtx, rightCtx)
@@ -11304,7 +11337,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(agg.input.cat, x.Number)}, nil
+		return newParamRef(agg.input.cat, x.Pos(), x.Number), nil
 	case *parser.CaseExpr:
 		// Resolve each sub-expression through the aggregate surface so that
 		// GROUP BY expressions inside the CASE are correctly remapped to the
@@ -11377,7 +11410,7 @@ func resolveExprAfterAggregateNode(e parser.Expr, agg *aggregateSurface) (Expr, 
 		if e, ok, err := resolveOverloadedOperator(agg.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArraySublinkOperator(agg.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(agg.cat, x, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -15355,6 +15388,9 @@ func rewriteInsertDefaultMarkers(s *parser.InsertStmt, cat catalog.Catalog) erro
 			colIndex = append(colIndex, col.Ordinal)
 		}
 		explicitColCount = len(colIndex)
+		if len(s.Rows) > 0 && len(s.Rows[0]) != explicitColCount {
+			return nil // the analyzer raises the error
+		}
 		// M0134-0005j: a column omitted from an EXPLICIT column list must
 		// still get its DEFAULT evaluated through the normal planner/
 		// executor path, exactly like the no-column-list padding above
@@ -15478,8 +15514,11 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		assigned = firstColumns(view, len(s.Rows[0]))
 	}
 	for i, name := range s.Columns {
-		if slices.Contains(s.Columns[:i], name) {
-			return nil, &PlanError{Code: "42701", Message: fmt.Sprintf("column \"%s\" specified more than once", name)}
+		if _, ok := cat.LookupColumn(view, name); !ok {
+			break // reported below
+		}
+		if err := checkInsertColumns(s.Columns[:i+1], s.ColumnPos); err != nil {
+			return nil, err
 		}
 	}
 	d, err := planDMLTarget(tbl, s.Target, cat, viewCmdInsert, ps, s.Pos(), assigned)
@@ -15522,11 +15561,11 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			lookupTbl = resolveTbl
 		}
 		colIndex = make([]int, 0, len(s.Columns))
-		for _, name := range s.Columns {
+		for i, name := range s.Columns {
 			col, ok := cat.LookupColumn(lookupTbl, name)
 			if !ok {
 				return nil, &PlanError{
-					Pos:     s.Target.Pos(),
+					Pos:     posOf(s.ColumnPos, i, s.Target.Pos()),
 					Code:    "42703",
 					Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name),
 				}
@@ -15534,6 +15573,11 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			colIndex = append(colIndex, col.Ordinal)
 		}
 	}
+	assignTbl := tbl
+	if resolveTbl != nil {
+		assignTbl = resolveTbl
+	}
+	values := newAssigner(cat, assignTbl)
 	// INSERT … SELECT: plan the SELECT and use it as the source.
 	// EX3-03 cut 1: under the statement's settings — this is a join search.
 	var source Node
@@ -15552,15 +15596,19 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		//     columns supplied … the first N column names".
 		srcWidth := len(sel.Output())
 		if srcWidth > len(colIndex) {
+			pos := s.Pos()
+			if t := s.Select.Targets; len(t) == srcWidth {
+				pos = t[len(colIndex)].Expr.Pos()
+			}
 			return nil, &PlanError{
-				Pos:     s.Pos(),
+				Pos:     pos,
 				Code:    "42601",
 				Message: "INSERT has more expressions than target columns",
 			}
 		}
 		if len(s.Columns) > 0 && srcWidth < len(colIndex) {
 			return nil, &PlanError{
-				Pos:     s.Pos(),
+				Pos:     posOf(s.ColumnPos, srcWidth, s.Pos()),
 				Code:    "42601",
 				Message: "INSERT has more target columns than expressions",
 			}
@@ -15590,6 +15638,11 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err := d.view.checkAssigned(firstColumns(view, srcWidth)); err != nil {
 				return nil, err
 			}
+		}
+		// transformInsertRow coerces all columns; what OVERRIDING drops is dropped by
+		// the rewriter.
+		if sel, err = values.assignSource(sel, mapped, s.Select); err != nil {
+			return nil, err
 		}
 		present := make(map[int]bool, len(mapped))
 		used := make([]int, 0, len(mapped)) // the source's columns that are not overridden
@@ -15638,6 +15691,9 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 					def = ColumnDefault(cat, tbl, ord)
 				}
 				pe, perr := resolveExpr(def, ctx)
+				if perr == nil {
+					pe, perr = values.assign(ord, pe)
+				}
 				if perr != nil {
 					return nil, perr
 				}
@@ -15657,11 +15713,7 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 		for _, r := range s.Rows {
 			// Short rows padded with DefaultMarker in rewriteInsertDefaultMarkers.
 			if len(r) != len(colIndex) {
-				return nil, &PlanError{
-					Pos:     s.Pos(),
-					Code:    "42601",
-					Message: fmt.Sprintf("INSERT row has %d values, target expects %d", len(r), len(colIndex)),
-				}
+				return nil, &PlanError{Pos: s.Pos(), Code: "42601", Message: "VALUES lists must all be the same length"}
 			}
 			row := make([]Expr, 0, len(r))
 			// EX3-03 cut 1: VALUES rows have no input columns but may
@@ -15669,9 +15721,12 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 			ctx := &resolveContext{cat: cat, settings: ps}
 			// A-01(ii) cut 2: those subqueries allocate from the statement scope.
 			ctx.rtScope = scope
-			for _, e := range r {
+			for i, e := range r {
 				pe, err := resolveExpr(e, ctx)
 				if err != nil {
+					return nil, err
+				}
+				if pe, err = values.assign(colIndex[i], pe); err != nil {
 					return nil, err
 				}
 				row = append(row, pe)
@@ -15696,12 +15751,15 @@ func planInsert(s *parser.InsertStmt, cat catalog.Catalog, ps PlannerSettings, s
 				if err != nil {
 					return nil, err
 				}
+				if pe, err = values.assign(ord, pe); err != nil {
+					return nil, err
+				}
 				rows[i] = append(rows[i], pe)
 			}
 		}
 		source = &Values{pos: s.Pos(), Rows: rows, schema: insertValuesSchema(tbl, colIndex)}
 	}
-	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign}
+	insert := &Insert{pos: s.Pos(), Table: tbl, Source: source, ColumnIndex: colIndex, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames, Foreign: foreign, Uncertain: values.uncertain}
 	insert.CheckRole, insert.CheckRoleSet = viewCheckRole(d.chain)
 	if s.OnConflict != nil && tbl.View != nil {
 		// A view has no indexes, so there are no conflicts.
@@ -15913,11 +15971,13 @@ func planOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, d *dmlTarge
 	ctx.rtScope = scope
 
 	out.UpdateSet = make([]Expr, n)
+	values := newAssigner(cat, scopeTbl)
 	for _, a := range oc.UpdateSet {
-		if err := applyUpdateAssign(a, scopeTbl, out.UpdateSet, ctx, cat, scope); err != nil {
+		if err := applyUpdateAssign(a, values, out.UpdateSet, ctx, cat, scope); err != nil {
 			return nil, err
 		}
 	}
+	out.Uncertain = values.uncertain
 	if oc.UpdateWhere != nil {
 		pred, err := resolveExpr(oc.UpdateWhere, ctx)
 		if err != nil {
@@ -16266,7 +16326,8 @@ func insertValuesSchema(tbl *catalog.Table, colIndex []int) Schema {
 //
 // scope is the statement's rtableScope (A-01(ii) cut 2): the multi-assign
 // subquery form plans its inner SELECT from the same scope (F4).
-func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ctx *resolveContext, cat catalog.Catalog, scope *rtableScope) error {
+func applyUpdateAssign(a parser.UpdateAssign, values *assigner, set []Expr, ctx *resolveContext, cat catalog.Catalog, scope *rtableScope) (err error) {
+	tbl := values.tbl
 	// Reject qualified SET target (e.g. "SET t.col = val").
 	// PG produces "column 'T' of relation 'T' does not exist" + hint.
 	if a.TableQualifier != "" {
@@ -16295,7 +16356,9 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 				if err != nil {
 					return err
 				}
-				set[col.Ordinal] = expr
+				if set[col.Ordinal], err = values.assign(col.Ordinal, expr); err != nil {
+					return err
+				}
 			}
 			return nil
 		case *parser.SubqueryExpr:
@@ -16328,10 +16391,17 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 				if !ok {
 					return &PlanError{Pos: a.Pos(), Code: "42703", Message: fmt.Sprintf("column %q of relation %q does not exist", colName, tbl.Name)}
 				}
-				set[col.Ordinal] = &MultiAssignSubqElem{
-					pos:    a.Pos(),
+				pos := a.Pos()
+				if t := rhs.Inner.Targets; i < len(t) && len(t) == len(a.Columns) {
+					pos = t[i].Expr.Pos()
+				}
+				elem := &MultiAssignSubqElem{
+					pos:    pos,
 					Row:    sharedRow,
 					ColIdx: i,
+				}
+				if set[col.Ordinal], err = values.assign(col.Ordinal, elem); err != nil {
+					return err
 				}
 			}
 			return nil
@@ -16369,11 +16439,18 @@ func applyUpdateAssign(a parser.UpdateAssign, tbl *catalog.Table, set []Expr, ct
 		if serr != nil {
 			return serr
 		}
+		if expr, err = values.assignElement(col.Ordinal, a.Pos(), expr); err != nil {
+			return err
+		}
 		expr = &FuncCall{pos: a.Pos(), Name: "array_assign_subscript", Args: []Expr{cur, sub, expr},
 			ReturnType: col.Type.Name + "[]"}
+		if t := values.columnType(col.Ordinal); values.c.IsArray(t) {
+			set[col.Ordinal], err = values.assignFrom(col.Ordinal, expr, t, true)
+			return err
+		}
 	}
-	set[col.Ordinal] = expr
-	return nil
+	set[col.Ordinal], err = values.assign(col.Ordinal, expr)
+	return err
 }
 
 func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, scope *rtableScope) (Node, error) {
@@ -16450,10 +16527,14 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
+				return nil, err
+			}
 		}
 		set := make([]Expr, len(tbl.Columns))
+		values := newAssigner(cat, resolveScope)
 		for _, a := range s.Set {
-			if err := applyUpdateAssign(a, resolveScope, set, ctx, cat, scope); err != nil {
+			if err := applyUpdateAssign(a, values, set, ctx, cat, scope); err != nil {
 				return nil, err
 			}
 		}
@@ -16469,7 +16550,7 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			}
 		}
 		upd := &Update{
-			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, Set: set,
+			pos: s.Pos(), Table: tbl, Child: tgtScan, Only: d.only, Set: set, Uncertain: values.uncertain,
 			FromScans: scans, FromSchema: joined,
 			FromPred:      andExpr(s.Pos(), viewQual, pred),
 			ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames,
@@ -16529,6 +16610,9 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
+				return nil, err
+			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
 		}
 	} else if viewQual != nil {
@@ -16538,12 +16622,13 @@ func planUpdate(s *parser.UpdateStmt, cat catalog.Catalog, ps PlannerSettings, s
 		node = &Filter{pos: s.Pos(), Child: node, Predicate: viewQual}
 	}
 	set := make([]Expr, len(tbl.Columns))
+	values := newAssigner(cat, resolveScope)
 	for _, a := range s.Set {
-		if err := applyUpdateAssign(a, resolveScope, set, ctx, cat, scope); err != nil {
+		if err := applyUpdateAssign(a, values, set, ctx, cat, scope); err != nil {
 			return nil, err
 		}
 	}
-	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, Set: set, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
+	upd := &Update{pos: s.Pos(), Table: tbl, Child: node, Only: d.only, Set: set, Uncertain: values.uncertain, ViewCheckQual: viewCheckQual, ViewCheckNames: viewCheckNames}
 	if len(s.Returning) > 0 {
 		retExprs, retSchema, at, err := resolveReturning(s.Returning, s.ReturningOptions, ctx)
 		if err != nil {
@@ -16632,6 +16717,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
 				return nil, err
 			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
+				return nil, err
+			}
 		}
 		// The target scan has NO filter; the executor does the nested-loop
 		// cross-product and applies UsingPred against the combined row.
@@ -16702,6 +16790,9 @@ func planDelete(s *parser.DeleteStmt, cat catalog.Catalog, ps PlannerSettings, s
 				return nil, err
 			}
 			if err = coerceToBoolean(&pred, "WHERE"); err != nil {
+				return nil, err
+			}
+			if pred, err = foldQualConstants(pred, cat); err != nil {
 				return nil, err
 			}
 			node = &Filter{pos: s.Where.Pos(), Child: node, Predicate: andExpr(s.Where.Pos(), viewQual, pred)}
@@ -16849,6 +16940,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 			}
 			pc.Condition = cond
 		}
+		values := newAssigner(cat, scopeTbl)
 		switch wc.Action {
 		case parser.MergeActionUpdate:
 			set := make([]Expr, n)
@@ -16866,20 +16958,23 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 							Message: fmt.Sprintf("column %q of relation %q does not exist", name, view.Name)}
 					}
 				}
-				if err := applyUpdateAssign(a, scopeTbl, set, mergedCtx, cat, scope); err != nil {
+				if err := applyUpdateAssign(a, values, set, mergedCtx, cat, scope); err != nil {
 					return nil, err
 				}
 			}
-			pc.UpdateSet = set
+			pc.UpdateSet, pc.Uncertain = set, values.uncertain
 		case parser.MergeActionDelete:
 			// nothing extra
 		case parser.MergeActionInsert:
-			ordinals, err := buildInsertColIdx(scopeTbl, wc.InsertColumns, cat)
+			ordinals, err := buildInsertColIdx(scopeTbl, wc, cat)
 			if len(wc.InsertColumns) == 0 && d.proxy != nil {
 				ordinals = slices.Clone(d.star)
 			}
 			if err != nil {
-				return nil, &PlanError{Pos: wc.Pos(), Code: "42703", Message: err.Error()}
+				return nil, err
+			}
+			if err := checkInsertColumns(wc.InsertColumns, wc.InsertColumnPos); err != nil {
+				return nil, err
 			}
 			// transformInsertRow's arity rules (parse_target.c via
 			// transformMergeStmt): more expressions than target columns is
@@ -16891,7 +16986,7 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 						Message: "INSERT has more expressions than target columns"}
 				}
 				if len(wc.InsertColumns) > 0 {
-					return nil, &PlanError{Pos: wc.Pos(), Code: "42601",
+					return nil, &PlanError{Pos: posOf(wc.InsertColumnPos, n, wc.Pos()), Code: "42601",
 						Message: "INSERT has more target columns than expressions"}
 				}
 				ordinals = ordinals[:n]
@@ -16965,7 +17060,12 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 					colIdx = append(colIdx, ord)
 				}
 			}
-			pc.InsertExprs, pc.InsertColIdx = exprs, colIdx
+			for i := range exprs {
+				if exprs[i], err = values.assign(colIdx[i], exprs[i]); err != nil {
+					return nil, err
+				}
+			}
+			pc.InsertExprs, pc.InsertColIdx, pc.Uncertain = exprs, colIdx, values.uncertain
 		case parser.MergeActionDoNothing:
 			// DO NOTHING — no extra fields needed. M0097-0016.
 		}
@@ -16999,7 +17099,8 @@ func planMerge(s *parser.MergeStmt, cat catalog.Catalog, ps PlannerSettings, sco
 // (checkInsertTargets), and a generated column then accepts only DEFAULT.
 // M0146-0075 (generated columns used to be left out, shifting every later
 // value one column left).
-func buildInsertColIdx(tbl *catalog.Table, names []string, cat catalog.Catalog) ([]int, error) {
+func buildInsertColIdx(tbl *catalog.Table, wc *parser.MergeWhenClause, cat catalog.Catalog) ([]int, error) {
+	names := wc.InsertColumns
 	if len(names) == 0 {
 		out := make([]int, 0, len(tbl.Columns))
 		for i, c := range tbl.Columns {
@@ -17010,10 +17111,10 @@ func buildInsertColIdx(tbl *catalog.Table, names []string, cat catalog.Catalog) 
 		return out, nil
 	}
 	out := make([]int, 0, len(names))
-	for _, name := range names {
+	for i, name := range names {
 		col, ok := cat.LookupColumn(tbl, name)
 		if !ok {
-			return nil, fmt.Errorf("column %q of relation %q does not exist", name, tbl.Name)
+			return nil, &PlanError{Pos: posOf(wc.InsertColumnPos, i, wc.Pos()), Code: "42703", Message: fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name)}
 		}
 		out = append(out, col.Ordinal)
 	}
@@ -17310,6 +17411,14 @@ func expandStarTarget(star *parser.StarExpr, ctx *resolveContext) ([]Expr, Schem
 // (matching PostgreSQL's FigureColname() for typed literals); otherwise
 // a synthetic "?column?" matching upstream.
 func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
+	name, typ := targetNameType(e, t)
+	if _, ok := t.Expr.(*parser.FuncCall); ok && callsRoutine(t.Expr) {
+		typ.Args = nil // e may be its body, which has a length
+	}
+	return name, typ
+}
+
+func targetNameType(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	if t.Alias != "" {
 		return t.Alias, exprType(e)
 	}
@@ -17329,7 +17438,12 @@ func targetMeta(e Expr, t parser.ResTarget) (string, catalog.Type) {
 	// expression, not what it folds to: `case when true then vc end` is
 	// `case` (a CASE without a strong ELSE name), `vc collate "C"` is its
 	// operand's name. M0149-0001h1a41.
+	if callsRoutine(t.Expr) { // e may be its body
+		return cmp.Or(parser.FigureIndexColname(t.Expr), "?column?"), exprType(e)
+	}
 	switch t.Expr.(type) {
+	case *parser.ParamRef: // e is its value in a custom plan
+		return "?column?", exprType(e)
 	case *parser.CaseExpr, *parser.CollateExpr:
 		if name := parser.FigureIndexColname(t.Expr); name != "" {
 			return name, exprType(e)
@@ -20197,7 +20311,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 	case *parser.BooleanConst:
 		return &BooleanConst{pos: x.Pos(), Value: x.Value}, nil
 	case *parser.ParamRef:
-		return &ParamRef{pos: x.Pos(), Number: x.Number, Type: paramType(ctx.cat, x.Number)}, nil
+		return newParamRef(ctx.cat, x.Pos(), x.Number), nil
 	case *parser.CaseExpr:
 		return resolveCaseExpr(x, ctx)
 	case *parser.ColumnRef:
@@ -20214,7 +20328,7 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		if e, ok, err := resolveOverloadedOperator(ctx.cat, x.Pos(), x.Op, l, r); ok || err != nil {
 			return e, err
 		}
-		if err := checkArraySublinkOperator(ctx.cat, x, l, r); err != nil {
+		if err := checkArrayOperator(ctx.cat, x, l, r); err != nil {
 			return nil, err
 		}
 		if ok, err := markRowCompareSublink(x.Pos(), x.Op, l, r); err != nil {
@@ -21443,7 +21557,7 @@ func remapColumnRefsToSchema(e Expr, oldSchema Schema, newIndex map[string]int) 
 			ResultType: x.ResultType,
 		}
 	case *CastExpr:
-		return &CastExpr{pos: x.Pos(), Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex), TargetType: x.TargetType, SourceType: x.SourceType, Typmod: x.Typmod, Explicit: x.Explicit}
+		return x.withOperand(remapColumnRefsToSchema(x.Operand, oldSchema, newIndex))
 	case *UnaryOp:
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: remapColumnRefsToSchema(x.Operand, oldSchema, newIndex)}
 	case *FuncCall:
@@ -21699,7 +21813,7 @@ func shiftColumnRefsBy(e Expr, delta int) Expr {
 			ResultType: x.ResultType,
 		}
 	case *CastExpr:
-		return &CastExpr{pos: x.Pos(), Operand: shiftColumnRefsBy(x.Operand, delta), TargetType: x.TargetType, SourceType: x.SourceType, Typmod: x.Typmod, Explicit: x.Explicit}
+		return x.withOperand(shiftColumnRefsBy(x.Operand, delta))
 	case *UnaryOp:
 		return &UnaryOp{pos: x.Pos(), Op: x.Op, Operand: shiftColumnRefsBy(x.Operand, delta)}
 	case *FuncCall:

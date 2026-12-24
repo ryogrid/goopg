@@ -1902,9 +1902,8 @@ fn_arg_mode:
 
 opt_arg_default:
 		/* empty */        { $$ = nil }
-	/* gram.y also allows `= expr` here, but legacy REJECTS it
-	   ("expected ',' or ')' in function arg list"), so this grammar must too. */
 	| DEFAULT a_expr       { $$ = $2 }
+	| '=' a_expr           { $$ = $2 }
 
 fn_attrs:
 		/* empty */             { $$ = newFnAttrs() }
@@ -2453,13 +2452,13 @@ merge_action:
 	   DEFAULT placeholder (gram.y merge_values_clause takes expr_list, whose
 	   a_expr includes DEFAULT as SetToDefault). M0146-0075. */
 	| INSERT merge_ins_cols VALUES_LA '(' values_item_list ')'
-			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, vals: $5} }
+			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, colPos: colidListPos(yylex, $<p>2, len($2)), vals: $5} }
 	| INSERT merge_ins_cols OVERRIDING override_kind VALUE_P VALUES_LA '(' values_item_list ')'
-			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, overriding: OverridingKind($4), vals: $8} }
+			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, colPos: colidListPos(yylex, $<p>2, len($2)), overriding: OverridingKind($4), vals: $8} }
 	/* DEFAULT VALUES leaves InsertValues nil, which is how the executor tells
 	   the two apart. */
 	| INSERT merge_ins_cols DEFAULT VALUES
-			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2} }
+			{ $$ = &mergeAction{kind: MergeActionInsert, cols: $2, colPos: colidListPos(yylex, $<p>2, len($2))} }
 
 merge_ins_cols:
 		/* empty */             { $$ = []string(nil) }

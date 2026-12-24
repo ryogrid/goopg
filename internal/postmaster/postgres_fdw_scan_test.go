@@ -84,9 +84,6 @@ var fdwScanDiffers = differs(map[string][]string{
 	"a scan that a false condition prevents is not started": {
 		`SELECT * FROM small WHERE now() < '1990-01-01'`,
 	},
-	"a condition on a NULL parameter is not found to be false while planning": {
-		`EXECUTE p(NULL)`, `\ext SELECT * FROM small WHERE a = $1::int | NULL`,
-	},
 	"goopg runs a subquery again with other cursors, or not at all for a value it had": {
 		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND ft1.c2 > o.a * 3) FROM few o`,
 		`SELECT o.a, (SELECT count(*) FROM few, ft1 WHERE few.b = ft1.c1 AND isodd(ft1.c2 + o.a)) FROM few o`,
@@ -104,16 +101,15 @@ var fdwScanDiffers = differs(map[string][]string{
 
 var fdwQualsDiffer = differs(map[string][]string{
 	"goopg does not accept the expression, on local tables either": {
-		`\where trim(t) = 'foo'`, `\where ia = ARRAY[1, 2]`, `\where ia = ARRAY[c1, 2]`,
+		`\where trim(t) = 'foo'`,
 		`\where (d, d) OVERLAPS (d, d)`, `\where jsonb_typeof(jb) = 'object'`,
-		`\where host(ip) = 'x'`, `\where f_ext(1) = c1`,
+		`\where host(ip) = 'x'`,
 	},
 	"another error, or none, on local tables too": {
 		`\where to_number(t, '999') = 1`, `\where to_date(t, 'YYYY') = d`, `\where pt = pt`,
 	},
-	"checked here, with the same rows: the constant is not understood while planning": {
-		`\where c1 = '0x1F'`, `\where ia = '{{1,2},{3,4}}'`, `\where iv = interval '1' day`, `\where m = '12.34'`, `\where r && int4range(1, 5)`,
-		`\where f_strict_ext(c1, NULL) = 1`, `\where f_over_ext('a') = c1`, `\where pi() > f8`,
+	"the literal of a reg* type is read when the statement runs, not when it is planned": {
+		`\where f_regoper_ext('!~~*', c1)`,
 	},
 })
 

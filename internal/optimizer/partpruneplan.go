@@ -64,7 +64,7 @@ func boundQual(im *catalog.InMemory, d *partition.Desc, at int) []Expr {
 	if d.Key.Strategy == partition.Hash {
 		return nil
 	}
-	g := newPruneGen(im, nil, d, pruneInPlanner)
+	g := newPruneGen(im, im, nil, d, pruneInPlanner)
 	keys := make([]Expr, len(g.keys))
 	for i, c := range d.Key.Cols {
 		keys[i] = g.keys[i]

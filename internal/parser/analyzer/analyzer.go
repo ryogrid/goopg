@@ -558,6 +558,9 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 			return analyzeSelectWithParent(s.Select, cat, cteCtx)
 		}
 	} else {
+		if err := checkInsertRowLength(s, tbl, cat); err != nil {
+			return err
+		}
 		for _, row := range s.Rows {
 			if len(row) != len(s.Rows[0]) && len(row) > 0 {
 				return analyzeError(row[0].Pos(), "42601", "VALUES lists must all be the same length")
@@ -570,27 +573,18 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		}
 	}
 
-	targetCols, err := resolveInsertTargetColumns(tbl, cat, s)
-	if err != nil {
+	if err := checkInsertRowLength(s, tbl, cat); err != nil {
 		return err
 	}
-	if n := len(s.Rows[0]); len(s.Columns) == 0 && n < len(targetCols) {
-		targetCols = targetCols[:n]
-	}
 	for _, row := range s.Rows {
-		if len(row) != len(targetCols) {
-			return analyzeError(s.Pos(), "42601", fmt.Sprintf("INSERT row has %d values, target expects %d", len(row), len(targetCols)))
-		}
-		for i, e := range row {
-			typ, err := analyzeExpr(e, nil)
-			if err != nil {
+		for _, e := range row {
+			if _, err := analyzeExpr(e, nil); err != nil {
+				if cr, ok := e.(*parser.ColumnRef); ok && cr.Table == "" {
+					if ae, ok := err.(*AnalyzeError); ok && ae.Code == "42703" && ae.Detail == "" {
+						ae.Detail, ae.Hint = hiddenColumn(cr.Column, &scope{hidden: []hiddenRel{{scopeRel: scopeRel{table: tbl, alias: s.Target.Alias}}}})
+					}
+				}
 				return err
-			}
-			if err := castAssignmentError(e, targetCols[i].Name, targetCols[i].Type); err != nil {
-				return err
-			}
-			if !isAssignable(typ, targetCols[i].Type) {
-				return analyzeError(e.Pos(), "42804", fmt.Sprintf("column %q has type %q but expression has type %q", targetCols[i].Name, targetCols[i].Type.Name, typ.Name))
 			}
 		}
 	}
@@ -598,6 +592,27 @@ func analyzeInsert(s *parser.InsertStmt, cat catalog.Catalog) error {
 		if err := analyzeOnConflict(s.OnConflict, tbl, cat, s.Target.Alias); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// checkInsertRowLength is the part of transformInsertRow about the number of values,
+// for the first row. The others have as many.
+func checkInsertRowLength(s *parser.InsertStmt, tbl *catalog.Table, cat catalog.Catalog) error {
+	targetCols, err := resolveInsertTargetColumns(tbl, cat, s)
+	if err != nil {
+		return err
+	}
+	row := s.Rows[0]
+	if len(row) > len(targetCols) {
+		return analyzeError(row[len(targetCols)].Pos(), "42601", "INSERT has more expressions than target columns")
+	}
+	if len(row) < len(targetCols) && len(s.Columns) > 0 {
+		pos := s.Pos()
+		if len(row) < len(s.ColumnPos) {
+			pos = s.ColumnPos[len(row)]
+		}
+		return analyzeError(pos, "42601", "INSERT has more target columns than expressions")
 	}
 	return nil
 }
@@ -724,21 +739,12 @@ func analyzeOnConflict(oc *parser.OnConflictClause, tbl *catalog.Table, cat cata
 			}
 			continue
 		}
-		col, ok := lookupColumn(tbl, assign.Column)
-		if !ok {
+		if _, ok := lookupColumn(tbl, assign.Column); !ok {
 			return analyzeError(assign.Pos(), "42703",
 				fmt.Sprintf("column %q of relation %q does not exist", assign.Column, tbl.Name))
 		}
-		typ, err := analyzeExpr(assign.Expr, ctx)
-		if err != nil {
+		if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
 			return err
-		}
-		if err := castAssignmentError(assign.Expr, col.Name, col.Type); err != nil {
-			return err
-		}
-		if !isAssignable(typ, col.Type) {
-			return analyzeError(assign.Expr.Pos(), "42804",
-				fmt.Sprintf("column %q has type %q but expression has type %q", col.Name, col.Type.Name, typ.Name))
 		}
 	}
 	if oc.UpdateWhere != nil {
@@ -786,19 +792,11 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 			}
 			continue
 		}
-		col, ok := lookupColumn(tbl, assign.Column)
-		if !ok {
+		if _, ok := lookupColumn(tbl, assign.Column); !ok {
 			return analyzeError(assign.Pos(), "42703", fmt.Sprintf("column %q of relation %q does not exist", assign.Column, tbl.Name))
 		}
-		typ, err := analyzeExpr(assign.Expr, ctx)
-		if err != nil {
+		if _, err := analyzeExpr(assign.Expr, ctx); err != nil {
 			return err
-		}
-		if err := castAssignmentError(assign.Expr, col.Name, col.Type); err != nil {
-			return err
-		}
-		if !isAssignable(typ, col.Type) {
-			return analyzeError(assign.Expr.Pos(), "42804", fmt.Sprintf("column %q has type %q but expression has type %q", col.Name, col.Type.Name, typ.Name))
 		}
 	}
 	return nil
@@ -3617,10 +3615,14 @@ func resolveInsertTargetColumns(tbl *catalog.Table, cat catalog.Catalog, s *pars
 		return append([]catalog.Column(nil), tbl.Columns...), nil
 	}
 	out := make([]catalog.Column, 0, len(s.Columns))
-	for _, name := range s.Columns {
+	for i, name := range s.Columns {
 		col, ok := cat.LookupColumn(tbl, name)
 		if !ok {
-			return nil, analyzeError(s.Target.Pos(), "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
+			pos := s.Target.Pos()
+			if i < len(s.ColumnPos) {
+				pos = s.ColumnPos[i]
+			}
+			return nil, analyzeError(pos, "42703", fmt.Sprintf("column %q of relation %q does not exist", name, tbl.Name))
 		}
 		out = append(out, *col)
 	}
@@ -3787,6 +3789,10 @@ func isComparable(left, right catalog.Type) bool {
 	if isUnknownType(left) || isUnknownType(right) {
 		return true
 	}
+	isArray := func(t catalog.Type) bool { return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	if isArray(left) || isArray(right) {
+		return true // the planner resolves the operator
+	}
 	if strings.EqualFold(left.Name, right.Name) {
 		return true
 	}
@@ -3931,85 +3937,6 @@ func sameOrCompatible(a, b catalog.Type) bool {
 		return true
 	}
 	if isStringTypeName(a.Name) && isStringTypeName(b.Name) {
-		return true
-	}
-	return false
-}
-
-func isAssignable(src, dst catalog.Type) bool {
-	if isUnknownType(src) {
-		return true
-	}
-	// An array column (e.g. `p int4[]`, dst.IsArray) accepts any array-typed
-	// source: the ARRAY[...] constructor (analyzed as "text[]") or another
-	// array column/expression. Element-type validation happens at runtime in
-	// the array codec, mirroring PG's reliance on array_in to reject bad
-	// element text. M0118-0002.
-	if dst.IsArray && (src.IsArray || strings.HasSuffix(src.Name, "[]")) {
-		return true
-	}
-	if strings.EqualFold(src.Name, dst.Name) {
-		return true
-	}
-	// pg_cast date / timestamp / timestamptz inter-convert (implicit or
-	// assignment), and timestamp(tz) → time is an assignment cast. The
-	// analyzer types a `::date` cast as date, so date → timestamp needs this.
-	// M0149-0001k5a.
-	if sf, df := castFamily(src.Name), castFamily(dst.Name); sf == "datetime" && (df == "datetime" ||
-		(df == "time" && !strings.EqualFold(src.Name, "date"))) {
-		return true
-	}
-	// pg_cast assignment casts into money: numeric_cash, int4_cash and
-	// int8_cash (castcontext 'a'). int2 has no direct cast. M0149-0001k5.
-	if strings.EqualFold(dst.Name, "money") && !dst.IsArray {
-		switch strings.ToLower(src.Name) {
-		case "numeric", "decimal", "int4", "int", "integer", "int8", "bigint":
-			return true
-		}
-	}
-	if isNumericTypeName(src.Name) && isNumericTypeName(dst.Name) {
-		return true
-	}
-	if isStringTypeName(src.Name) && isStringTypeName(dst.Name) {
-		return true
-	}
-	if isBooleanTypeName(src.Name) && isBooleanTypeName(dst.Name) {
-		return true
-	}
-	// Upstream PG accepts bare string literals ('123') for any column type
-	// because literals are typed `unknown` until inferred at the assignment
-	// site. goopg types them as `text` and recovers compatibility by
-	// allowing text → numeric, integer, and float column types. The executor
-	// validates and converts the value at runtime, giving a proper
-	// "invalid input syntax" (22P02) error for malformed inputs.
-	//
-	// This enables test_setup.sql INSERTs like:
-	//   INSERT INTO INT2_TBL(f1) VALUES ('1234'), ('-1234');
-	// to populate the shared tables needed by int2/int4/int8/float tests.
-	// M0097-0003.
-	if isStringTypeName(src.Name) && isNumericOrIntegerTarget(dst.Name) {
-		return true
-	}
-	// String literals are assignable to oid and uuid columns; the
-	// executor validates the value at runtime and gives a proper
-	// "invalid input syntax" error for malformed inputs. M0097-0003.
-	if isStringTypeName(src.Name) && isOidOrUUIDTarget(dst.Name) {
-		return true
-	}
-	// String literals assignable to date/time column types; encodeValue
-	// parses and validates the string at runtime. M0097-0004.
-	if isStringTypeName(src.Name) && isDateTimeTarget(dst.Name) {
-		return true
-	}
-	// PostgreSQL allows integer/numeric values to be inserted into text/varchar
-	// columns via implicit cast. M0097-0003.
-	if isNumericTypeName(src.Name) && isStringTypeName(dst.Name) {
-		return true
-	}
-	// User-defined types (enums, domains, composites) are stored as text.
-	// Allow string → user-defined type assignment; the executor validates
-	// the enum label at runtime via the ::enum cast path. M0097-enum.
-	if isStringTypeName(src.Name) && !isKnownBuiltinType(dst.Name) {
 		return true
 	}
 	return false
@@ -4325,27 +4252,6 @@ func dateTimeLiteralResultType(x *parser.BinaryOp, l, r catalog.Type) (catalog.T
 	return catalog.Type{}, true, ae
 }
 
-// castFamily classifies a built-in type for castAssignmentError. "" means
-// the type is outside the modelled set, which never rejects.
-func castFamily(name string) string {
-	switch strings.ToLower(name) {
-	case "int2", "smallint", "int4", "int", "integer", "int8", "bigint",
-		"float4", "real", "float8", "double precision", "float", "numeric", "decimal":
-		return "number"
-	case "money":
-		return "money"
-	case "bool", "boolean":
-		return "bool"
-	case "date", "timestamp", "timestamp without time zone", "timestamptz", "timestamp with time zone":
-		return "datetime"
-	case "time", "time without time zone", "timetz", "time with time zone":
-		return "time"
-	case "text", "varchar", "character varying", "bpchar", "char", "character", "name":
-		return "string"
-	}
-	return ""
-}
-
 // pgTypeDisplayName is format_type's spelling for the modelled types.
 // operandTypeDisplayName is an operand's type as PG's operator errors print
 // it. An integer literal that fits in int4 is integer (make_const), though the
@@ -4387,49 +4293,6 @@ func pgTypeDisplayName(name string) string {
 		return "character"
 	}
 	return strings.ToLower(name)
-}
-
-// castAssignmentError rejects an explicit cast written as an INSERT / UPDATE
-// value when PG has no assignment coercion from the cast's type to the
-// column's (parse_target.c transformAssignedExpr → coerce_to_target_type
-// fails: 42804 "column … is of type … but expression is of type …" with
-// HINT "You will need to rewrite or cast the expression."). The analyzer
-// types every cast as unknown (see analyzeExpr), so without this an
-// `x::float8` reached a money / date / bool column and either stored or
-// failed later with a non-PG error. Only pairs inside castFamily are judged,
-// per pg_cast's assignment entries:
-//   - numbers inter-convert; numeric / int4 / int8 → money (not float or
-//     int2);
-//   - date ↔ timestamp(tz), timestamp(tz) → time;
-//   - anything → a string type (automatic I/O cast);
-//   - nothing else crosses families.
-//
-// M0149-0001k5a.
-func castAssignmentError(e parser.Expr, colName string, colType catalog.Type) error {
-	ce, ok := e.(*parser.CastExpr)
-	if !ok || colType.IsArray || strings.HasSuffix(ce.Type.Name, "[]") {
-		return nil
-	}
-	if ce.Type.Schema != "" && ce.Type.Schema != "pg_catalog" {
-		return nil
-	}
-	src, dst := strings.ToLower(ce.Type.Name), strings.ToLower(colType.Name)
-	sf, df := castFamily(src), castFamily(dst)
-	if sf == "" || df == "" || sf == df || df == "string" {
-		return nil
-	}
-	switch {
-	case df == "money" && sf == "number":
-		switch src {
-		case "numeric", "decimal", "int4", "int", "integer", "int8", "bigint":
-			return nil
-		}
-	case df == "time" && sf == "datetime" && src != "date":
-		return nil
-	}
-	return &AnalyzeError{Pos: ce.Operand.Pos(), Code: "42804",
-		Message: fmt.Sprintf("column \"%s\" is of type %s but expression is of type %s", colName, pgTypeDisplayName(dst), pgTypeDisplayName(src)),
-		Hint:    "You will need to rewrite or cast the expression."}
 }
 
 func scopeCatalog(ctx *scope) catalog.Catalog {

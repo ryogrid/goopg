@@ -3,6 +3,7 @@ package optimizer
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
@@ -192,7 +193,19 @@ func resolveNamedOperator(cat catalog.Catalog, pos int, op parser.OperatorName, 
 	if op.Schema == "" {
 		noteUserOperator(cat, pos, r.Call.Schema)
 	}
-	return operatorFuncCall(pos, r, args), nil
+	return inlineOperator(cat, operatorFuncCall(pos, r, args))
+}
+
+// inlineOperator is inlineResolved for the function of a user's operator.
+func inlineOperator(cat catalog.Catalog, e Expr) (Expr, error) {
+	fc, ok := e.(*FuncCall)
+	if !ok || fc.Op == nil || fc.Op.ProcSchema == "" {
+		return e, nil
+	}
+	if rs := cat.Routines(); rs != nil {
+		noteRoutine(cat, rs.LookupByOID(fc.Op.Proc))
+	}
+	return inlineResolved(cat, fc)
 }
 
 // resolveOverloadedOperator looks for a user-defined operator with the symbol
@@ -223,7 +236,8 @@ func resolveOverloadedOperator(cat catalog.Catalog, pos int, code parser.OpCode,
 		return nil, false, err
 	}
 	noteUserOperator(cat, pos, r.Call.Schema)
-	return operatorFuncCall(pos, r, args), true, nil
+	e, err = inlineOperator(cat, operatorFuncCall(pos, r, args))
+	return e, err == nil, err
 }
 
 // overBaseType is an operand of a built-in operator: a domain's operators are
@@ -240,14 +254,21 @@ func overBaseType(cat catalog.Catalog, e Expr) Expr {
 	return e
 }
 
-// checkArraySublinkOperator looks up the operator of ARRAY(SELECT ...), whose
-// type the analyzer does not know.
-func checkArraySublinkOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
+// checkArrayOperator looks up the comparison of an array, and any operator of
+// ARRAY(SELECT ...): the analyzer leaves them to the planner.
+func checkArrayOperator(cat catalog.Catalog, x *parser.BinaryOp, l, r Expr) error {
 	isSublink := func(e Expr) bool { _, ok := e.(*ArraySubqueryExpr); return ok }
-	if cat == nil || !isSublink(l) && !isSublink(r) {
+	isArray := func(e Expr) bool { t := exprType(e); return t.IsArray || strings.HasSuffix(t.Name, "[]") }
+	check := isSublink(l) || isSublink(r)
+	switch x.Op {
+	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
+		check = check || isArray(l) || isArray(r)
+	}
+	if cat == nil || !check {
 		return nil
 	}
-	if res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r}); err != nil && res != nil && res.Builtin {
+	res, err := ResolveOperator(cat, x.Pos(), parser.OperatorName{Name: x.Op.String()}, []Expr{l, r})
+	if e, ok := err.(*PlanError); ok && e.Code != "0A000" && res != nil && res.Builtin {
 		return err
 	}
 	return nil

@@ -318,6 +318,8 @@ type MergeWhenClause struct {
 
 	// For INSERT: column list and value expressions.
 	InsertColumns []string
+	// InsertColumnPos has the positions of InsertColumns.
+	InsertColumnPos []int
 	InsertValues  []Expr // nil → DEFAULT VALUES
 	Overriding    OverridingKind `dump:"omitempty"`
 }
@@ -1210,6 +1212,8 @@ type InsertStmt struct {
 	With    *WithClause
 	Target  RangeVar
 	Columns []string    // empty when no column list — INSERT defaults to declared order
+	// ColumnPos has the positions of Columns.
+	ColumnPos []int
 	Rows    [][]Expr    // each row is a parenthesised tuple; nil when Select != nil or DefaultValues
 	Select  *SelectStmt // INSERT … SELECT support (M0096-0006); nil when Rows != nil
 	// DefaultValues is true for `INSERT INTO t DEFAULT VALUES` — the

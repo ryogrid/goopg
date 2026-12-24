@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/goopg/goopg/internal/parser/sqlkeywords"
@@ -1894,8 +1895,24 @@ func parenGroup(l *lexerState, pos int, inner *SelectStmt, t *parenTail) *Select
 // insRest carries INSERT's optional column list together with its source.
 type insRest struct {
 	cols       []string
+	colPos     []int
 	src        *insSrc
 	overriding OverridingKind
+}
+
+// colidListPos returns the positions of the n names of a colid_list that follows
+// the parenthesis at open.
+func colidListPos(l yyLexer, open, n int) []int {
+	ls, ok := l.(*lexerState)
+	if !ok || n == 0 {
+		return nil
+	}
+	i := sort.Search(len(ls.toks), func(i int) bool { return ls.toks[i].Pos > open })
+	out := make([]int, 0, n)
+	for ; i < len(ls.toks) && len(out) < n; i += 2 {
+		out = append(out, ls.toks[i].Pos)
+	}
+	return out
 }
 
 // quantifiedAny builds `x op ANY|SOME (...)` the way legacy does
@@ -3041,6 +3058,7 @@ type mergeAction struct {
 	kind    MergeActionKind
 	assigns []UpdateAssign
 	cols    []string
+	colPos  []int
 	vals    []Expr
 
 	overriding OverridingKind
@@ -3053,7 +3071,7 @@ func applyMergeAction(c *MergeWhenClause, v any) {
 	}
 	c.Action = a.kind
 	c.UpdateAssigns = a.assigns
-	c.InsertColumns = a.cols
+	c.InsertColumns, c.InsertColumnPos = a.cols, a.colPos
 	c.InsertValues = a.vals
 	c.Overriding = a.overriding
 }

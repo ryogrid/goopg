@@ -1,0 +1,450 @@
+\set VERBOSITY verbose
+CREATE TYPE mood AS ENUM ('sad', 'ok');
+CREATE TYPE
+CREATE TABLE t (id int PRIMARY KEY, a int, b text, m mood, d date, tz timestamptz, n numeric, f float8);
+CREATE TABLE
+INSERT INTO t SELECT g, g % 10, 'x' || g, CASE WHEN g % 2 = 0 THEN 'sad' ELSE 'ok' END::mood, date '2020-01-01' + g, timestamptz '2020-01-01 00:00+00' + g * interval '1 hour', g * 1.5, g / 10.0 FROM generate_series(1, 2000) g;
+INSERT 0 2000
+CREATE INDEX t_a_idx ON t (a);
+CREATE INDEX
+CREATE INDEX t_d_idx ON t (d);
+CREATE INDEX
+ANALYZE t;
+ANALYZE
+SET timezone = 'Asia/Tokyo';
+SET
+-- the values of a custom plan are constants, a condition on the parameters alone is decided
+PREPARE p1(int) AS SELECT id FROM t WHERE id = $1;
+PREPARE
+PREPARE p2(mood) AS SELECT count(*) FROM t WHERE m = $1;
+PREPARE
+PREPARE p3(int, text) AS SELECT $1 + 1, $2 || 'x', id FROM t WHERE $1 = 1 AND a = 3 AND b = $2;
+PREPARE
+PREPARE p4(date, timestamptz) AS SELECT count(*) FROM t WHERE d < $1 AND tz > $2;
+PREPARE
+PREPARE p5(int) AS SELECT id FROM t ORDER BY id LIMIT $1;
+PREPARE
+PREPARE p6(int[]) AS SELECT id FROM t WHERE id = ANY ($1);
+PREPARE
+PREPARE p7(float8) AS SELECT count(*) FROM t WHERE f < $1;
+PREPARE
+PREPARE p8(int) AS SELECT id FROM t WHERE a = NULL::int OR id = $1;
+PREPARE
+PREPARE p9 AS SELECT id FROM t WHERE id = 3;
+PREPARE
+EXPLAIN (COSTS OFF) EXECUTE p1(3);
+            QUERY PLAN             
+-----------------------------------
+ Index Only Scan using t_pkey on t
+   Index Cond: (id = 3)
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE p1(NULL);
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+EXECUTE p1(NULL);
+ id 
+----
+(0 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE p2('ok');
+            QUERY PLAN            
+----------------------------------
+ Aggregate
+   ->  Seq Scan on t
+         Filter: (m = 'ok'::mood)
+(3 rows)
+
+EXECUTE p2('ok');
+ count 
+-------
+  1000
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE p3(1, 'x3');
+             QUERY PLAN             
+------------------------------------
+ Bitmap Heap Scan on t
+   Recheck Cond: (a = 3)
+   Filter: (b = 'x3'::text)
+   ->  Bitmap Index Scan on t_a_idx
+         Index Cond: (a = 3)
+(5 rows)
+
+EXECUTE p3(1, 'x3');
+ ?column? | ?column? | id 
+----------+----------+----
+        2 | x3x      |  3
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE p3(2, 'x3');
+        QUERY PLAN        
+--------------------------
+ Result
+   One-Time Filter: false
+(2 rows)
+
+EXECUTE p3(2, 'x3');
+ ?column? | ?column? | id 
+----------+----------+----
+(0 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE p4('2020-02-01', '2020-01-02 03:00');
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Aggregate
+   ->  Index Scan using t_d_idx on t
+         Index Cond: (d < '2020-02-01'::date)
+         Filter: (tz > '2020-01-02 03:00:00+09'::timestamp with time zone)
+(4 rows)
+
+EXECUTE p4('2020-02-01', '2020-01-02 03:00');
+ count 
+-------
+    12
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE p5(2);
+               QUERY PLAN                
+-----------------------------------------
+ Limit
+   ->  Index Only Scan using t_pkey on t
+(2 rows)
+
+EXECUTE p5(2);
+ id 
+----
+  1
+  2
+(2 rows)
+
+EXECUTE p5(-1);
+ERROR:  2201W: LIMIT must not be negative
+EXPLAIN (COSTS OFF) EXECUTE p6('{1,2}');
+                  QUERY PLAN                   
+-----------------------------------------------
+ Index Only Scan using t_pkey on t
+   Index Cond: (id = ANY ('{1,2}'::integer[]))
+(2 rows)
+
+EXECUTE p6('{1,2}');
+ id 
+----
+  1
+  2
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE p7(0.30000000000000004);
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Aggregate
+   ->  Seq Scan on t
+         Filter: (f < '0.30000000000000004'::double precision)
+(3 rows)
+
+EXECUTE p7(0.30000000000000004);
+ count 
+-------
+     3
+(1 row)
+
+EXECUTE p7('NaN');
+ count 
+-------
+  2000
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE p8(5);
+            QUERY PLAN             
+-----------------------------------
+ Index Only Scan using t_pkey on t
+   Index Cond: (id = 5)
+(2 rows)
+
+EXECUTE p8(5);
+ id 
+----
+  5
+(1 row)
+
+EXECUTE p9;
+ id 
+----
+  3
+(1 row)
+
+-- after five executions the generic plan is taken if it does not cost more
+EXECUTE p1(1);
+ id 
+----
+  1
+(1 row)
+
+EXECUTE p1(2);
+ id 
+----
+  2
+(1 row)
+
+EXPLAIN (COSTS OFF) EXECUTE p1(4);
+            QUERY PLAN             
+-----------------------------------
+ Index Only Scan using t_pkey on t
+   Index Cond: (id = $1)
+(2 rows)
+
+EXPLAIN (COSTS OFF) EXECUTE p1(5);
+            QUERY PLAN             
+-----------------------------------
+ Index Only Scan using t_pkey on t
+   Index Cond: (id = $1)
+(2 rows)
+
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements ORDER BY 1;
+ name | generic_plans | custom_plans 
+------+---------------+--------------
+ p1   |             2 |            5
+ p2   |             0 |            2
+ p3   |             0 |            4
+ p4   |             0 |            2
+ p5   |             0 |            3
+ p6   |             0 |            2
+ p7   |             0 |            3
+ p8   |             0 |            2
+ p9   |             1 |            0
+(9 rows)
+
+SET plan_cache_mode = force_generic_plan;
+SET
+EXPLAIN (COSTS OFF) EXECUTE p2('ok');
+        QUERY PLAN        
+--------------------------
+ Aggregate
+   ->  Seq Scan on t
+         Filter: (m = $1)
+(3 rows)
+
+EXECUTE p2('sad');
+ count 
+-------
+  1000
+(1 row)
+
+SET plan_cache_mode = force_custom_plan;
+SET
+EXPLAIN (COSTS OFF) EXECUTE p1(6);
+            QUERY PLAN             
+-----------------------------------
+ Index Only Scan using t_pkey on t
+   Index Cond: (id = 6)
+(2 rows)
+
+EXECUTE p1(6);
+ id 
+----
+  6
+(1 row)
+
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements ORDER BY 1;
+ name | generic_plans | custom_plans 
+------+---------------+--------------
+ p1   |             2 |            7
+ p2   |             2 |            2
+ p3   |             0 |            4
+ p4   |             0 |            2
+ p5   |             0 |            3
+ p6   |             0 |            2
+ p7   |             0 |            3
+ p8   |             0 |            2
+ p9   |             1 |            0
+(9 rows)
+
+RESET plan_cache_mode;
+RESET
+-- a wider table does not change what LIMIT computes
+CREATE FUNCTION sf(int, int) RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM (SELECT * FROM t WHERE a = $1 ORDER BY id LIMIT $2) x';
+CREATE FUNCTION
+SELECT sf(3, 4), sf(3, 1000), sf(NULL, 3), sf(3, NULL);
+ sf | sf  | sf | sf  
+----+-----+----+-----
+  4 | 200 |  0 | 200
+(1 row)
+
+DEALLOCATE ALL;
+DEALLOCATE ALL
+-- types of parameters that have none
+CREATE TABLE u (i int, x text, d date, n numeric(5, 2));
+CREATE TABLE
+INSERT INTO u VALUES (1, 'a', '2020-01-01', 1.5);
+INSERT 0 1
+PREPARE a AS SELECT * FROM u WHERE i = $1;
+PREPARE
+EXECUTE a('1');
+ i | x |     d      |  n   
+---+---+------------+------
+ 1 | a | 2020-01-01 | 1.50
+(1 row)
+
+PREPARE b AS SELECT $1;
+PREPARE
+EXECUTE b('x');
+ ?column? 
+----------
+ x
+(1 row)
+
+PREPARE c AS SELECT $1 + 1, $2::date;
+PREPARE
+EXECUTE c(1, '2020-01-02');
+ ?column? |    date    
+----------+------------
+        2 | 2020-01-02
+(1 row)
+
+PREPARE d AS INSERT INTO u VALUES ($1, $2, $3, $4);
+PREPARE
+EXECUTE d(2, 'b', '2020-02-02', 2.555);
+INSERT 0 1
+TABLE u;
+ i | x |     d      |  n   
+---+---+------------+------
+ 1 | a | 2020-01-01 | 1.50
+ 2 | b | 2020-02-02 | 2.56
+(2 rows)
+
+PREPARE f AS SELECT * FROM u WHERE $1 = $2;
+PREPARE
+PREPARE g(int) AS SELECT $1, $2 || 'x';
+PREPARE
+EXECUTE g(1, 'y');
+ ?column? | ?column? 
+----------+----------
+        1 | yx
+(1 row)
+
+PREPARE h AS SELECT * FROM u WHERE x IN ($1, $2) AND i = ANY ($3) LIMIT $4;
+PREPARE
+EXECUTE h('a', 'b', '{1,2}', 1);
+ i | x |     d      |  n   
+---+---+------------+------
+ 1 | a | 2020-01-01 | 1.50
+(1 row)
+
+PREPARE i AS UPDATE u SET n = $1 WHERE i = $2 RETURNING *;
+PREPARE
+EXECUTE i(1, 1);
+ i | x |     d      |  n   
+---+---+------------+------
+ 1 | a | 2020-01-01 | 1.00
+(1 row)
+
+UPDATE 1
+PREPARE j AS SELECT $1 IS NULL;
+ERROR:  42P18: could not determine data type of parameter $1
+PREPARE k AS SELECT $2::int;
+ERROR:  42P18: could not determine data type of parameter $1
+PREPARE l AS SELECT nope FROM u;
+ERROR:  42703: column "nope" does not exist
+LINE 1: PREPARE l AS SELECT nope FROM u;
+                            ^
+PREPARE m(unknown, int) AS SELECT * FROM u WHERE d = $1;
+PREPARE
+EXECUTE m('2020-01-01', 1);
+ i | x |     d      |  n   
+---+---+------------+------
+ 1 | a | 2020-01-01 | 1.00
+(1 row)
+
+PREPARE n(int, unknown) AS SELECT $1;
+ERROR:  42P18: could not determine data type of parameter $2
+SELECT name, parameter_types, result_types, generic_plans, custom_plans FROM pg_prepared_statements ORDER BY 1;
+ name |       parameter_types        |        result_types         | generic_plans | custom_plans 
+------+------------------------------+-----------------------------+---------------+--------------
+ a    | {integer}                    | {integer,text,date,numeric} |             0 |            1
+ b    | {text}                       | {text}                      |             0 |            1
+ c    | {integer,date}               | {integer,date}              |             0 |            1
+ d    | {integer,text,date,numeric}  |                             |             0 |            1
+ f    | {text,text}                  | {integer,text,date,numeric} |             0 |            0
+ g    | {integer,text}               | {integer,text}              |             0 |            1
+ h    | {text,text,integer[],bigint} | {integer,text,date,numeric} |             0 |            1
+ i    | {numeric,integer}            | {integer,text,date,numeric} |             0 |            1
+ m    | {date,integer}               | {integer,text,date,numeric} |             0 |            1
+(9 rows)
+
+CREATE TABLE v AS EXECUTE a(1);
+SELECT 1
+TABLE v;
+ i | x |     d      |  n   
+---+---+------------+------
+ 1 | a | 2020-01-01 | 1.00
+(1 row)
+
+-- the generic plan costs as much as a custom one, so it is used from the sixth execution
+DEALLOCATE ALL;
+DEALLOCATE ALL
+CREATE TABLE j1 AS SELECT i a, i % 1000 b FROM generate_series(1, 10000) i;
+SELECT 10000
+CREATE TABLE j2 AS SELECT i a, i % 1000 b FROM generate_series(1, 10000) i;
+SELECT 10000
+CREATE INDEX ON j1 (b);
+CREATE INDEX
+CREATE INDEX ON j2 (b);
+CREATE INDEX
+ANALYZE j1;
+ANALYZE
+ANALYZE j2;
+ANALYZE
+PREPARE a(int) AS SELECT count(*) FROM j1 JOIN j2 ON j1.b = j2.b WHERE j1.b = $1;
+PREPARE
+EXECUTE a(1);
+ count 
+-------
+   100
+(1 row)
+
+EXECUTE a(2);
+ count 
+-------
+   100
+(1 row)
+
+EXECUTE a(3);
+ count 
+-------
+   100
+(1 row)
+
+EXECUTE a(4);
+ count 
+-------
+   100
+(1 row)
+
+EXECUTE a(5);
+ count 
+-------
+   100
+(1 row)
+
+EXECUTE a(6);
+ count 
+-------
+   100
+(1 row)
+
+EXECUTE a(7);
+ count 
+-------
+   100
+(1 row)
+
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements;
+ name | generic_plans | custom_plans 
+------+---------------+--------------
+ a    |             2 |            5
+(1 row)
+

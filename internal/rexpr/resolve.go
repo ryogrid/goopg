@@ -28,13 +28,6 @@ type Rel struct {
 	Tableoid bool
 }
 
-// ParamValue is the value a custom plan binds a parameter to, as input text of
-// the parameter's type.
-type ParamValue struct {
-	Text   string
-	IsNull bool
-}
-
 // Scope is what expressions are resolved against.
 type Scope struct {
 	Catalog *Catalog
@@ -44,9 +37,6 @@ type Scope struct {
 	// unresolved.
 	Settings func(name string) (string, bool)
 	Now      time.Time
-	// Bound supplies the values of a custom plan's parameters; nil, or a false
-	// second result, keeps the parameter ($1::type).
-	Bound func(id int) (ParamValue, bool)
 	// Outer supplies type, typmod and collation of a value set by an enclosing
 	// query level. Without it a collatable outer value stays unresolved.
 	Outer func(e optimizer.Expr) (Base, bool)
@@ -107,6 +97,9 @@ func (s *Scope) Resolve(e optimizer.Expr) (Node, string) {
 // ResolveAssigned is Resolve for a value that is assigned to column i of tbl
 // (transformAssignedExpr).
 func (s *Scope) ResolveAssigned(e optimizer.Expr, tbl *catalog.Table, i int) (Node, string) {
+	if c, ok := e.(*optimizer.CastExpr); ok && c.Assigned != nil {
+		e = c.Operand
+	}
 	return s.run(func(r *resolver) Node {
 		col := r.c.ColumnVar(0, tbl, i, nil)
 		n := r.coerceToTargetType(r.expr(e), col.Type(), col.Typmod(), parsefunc.CoerceAssignment, ImplicitCast)
@@ -178,7 +171,8 @@ func (r *resolver) constOf(typ uint32, text string) *Const {
 	if t == nil || t.TypType == 'd' {
 		parsefunc.Fail("constant type")
 	}
-	return &Const{Base: Base{TypeOID: typ, TypeMod: -1, Collation: t.Collation}, Value: r.input(typ, -1, text)}
+	value, object := r.value(typ, -1, text)
+	return &Const{Base: Base{TypeOID: typ, TypeMod: -1, Collation: t.Collation}, Value: value, Object: object}
 }
 
 // expr is transformExprRecurse.
@@ -437,8 +431,16 @@ func (r *resolver) outerCollation(e optimizer.Expr, typeDefault uint32) uint32 {
 }
 
 func (r *resolver) interval(x *optimizer.IntervalLit) Node {
-	if x.Qualified || x.HasPrec {
-		parsefunc.Fail("interval literal with fields or precision")
+	if x.HasPrec {
+		parsefunc.Fail("interval literal with a precision")
+	}
+	if x.Qualified {
+		typmod, ok := parsefunc.IntervalFieldsTypmod(x.Unit)
+		if !ok {
+			parsefunc.Fail("interval literal with fields")
+		}
+		text := r.eval("interval "+literalSQL(x.Value)+" "+x.Unit, parsefunc.IntervalOID)
+		return &Const{Base: Base{TypeOID: parsefunc.IntervalOID, TypeMod: typmod}, Value: r.checked(parsefunc.IntervalOID, text)}
 	}
 	text := ""
 	if x.PreComputed {

@@ -88,7 +88,7 @@ func pruneLevels(cat catalog.Catalog, env partition.Env, root *catalog.Table, cl
 		l := &PruneLevel{desc: describePartitions(cat, t)}
 		sound := partitionsSound(l.desc)
 		if sound {
-			g := newPruneGen(im, env, l.desc, target)
+			g := newPruneGen(im, cat, env, l.desc, target)
 			all := clauses
 			if l.desc.Bounds.DefaultIndex >= 0 {
 				// The default partition is for the keys no other one takes, and

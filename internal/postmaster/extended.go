@@ -59,6 +59,7 @@ type preparedStatement struct {
 	// name is a parameter whose use gives it no type.
 	DeclaredTypes []catalog.Type
 	ParamOIDs     []uint32 // what ParameterDescription reports
+	choice        *planChoice
 }
 
 type portalState struct {
@@ -200,7 +201,7 @@ func (s *Server) handleParseFrame(state *extendedState, payload []byte, sess *mi
 		}
 	}()
 	stmt := &preparedStatement{Name: name, Query: query, ParamCount: nparams, ParamTypes: bindParamTypes(query, declaredOIDs), DeclaredTypes: declaredTypes,
-		ParamOIDs: paramTypeOIDs(declaredOIDs, deducedOIDs, nparams)}
+		ParamOIDs: paramTypeOIDs(declaredOIDs, deducedOIDs, nparams), choice: newPlanChoice(nparams)}
 	for i, t := range declaredTypes {
 		if t.Name != "" && !t.IsArray && stmt.ParamTypes[i+1] == "" {
 			stmt.ParamTypes[i+1] = executor.BindParamInputType(t.Name)
@@ -612,7 +613,7 @@ func (s *Server) handleExecuteFrame(ctx context.Context, state *extendedState, p
 	}()
 
 	if portal.Result == nil {
-		res, qerr := s.executeExtendedQuery(ctx, w, sess, portal.Statement.Query, portal.Params, state.ProcNum, state.DBName, connTx)
+		res, qerr := s.executeExtendedQuery(ctx, w, sess, portal.Statement.Query, portal.Statement.choice, portal.Params, state.ProcNum, state.DBName, connTx)
 		if qerr != nil {
 			// M0132-S5: the extended message loop had no connTx.Fail() call
 			// site at all — its only 'Z' write is the plain ReadyForQuery, so
@@ -739,7 +740,7 @@ func (s *Server) handleCloseFrame(state *extendedState, payload []byte) *extende
 	}
 }
 
-func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
+func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter, sess *misc.SessionRegistry, query string, choice *planChoice, params []boundParam, procNum int32, dbName string, connTx *connTxState) (*extendedQueryResult, *extendedQueryError) {
 	trimmed, matchable, upper, empty := normalizeSimpleQuery(query)
 	if empty {
 		return &extendedQueryResult{Empty: true}, nil
@@ -826,7 +827,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 			// (gram.y:1764/:1774: bare rolename or DEFAULT only), so TO/=
 			// spellings must reach the parser-driven path for PG's 42601
 			// instead of being applied as a garbage role name. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, choice, params, procNum, dbName, connTx)
 		}
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -844,7 +845,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 	// need the grammar; without this case the generic "SET " split read
 	// "TIME" as the parameter name. Mirrors the simple-query path. M0122-0008.
 	case strings.HasPrefix(upper, "SET TIME ZONE "), strings.HasPrefix(upper, "SET LOCAL TIME ZONE "):
-		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, choice, params, procNum, dbName, connTx)
 	case strings.HasPrefix(upper, "SET LOCAL ROLE "), upper == "SET LOCAL ROLE":
 		if !sess.InTransactionBlock() {
 			return &extendedQueryResult{CommandTag: "SET", WarnFields: setLocalOutsideBlockNotice()}, nil
@@ -881,7 +882,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		upper == "SET SESSION AUTHORIZATION":
 		if setAuthzGenericSetForm(matchable[len("SET SESSION AUTHORIZATION"):]) {
 			// See the SET LOCAL SESSION AUTHORIZATION case above. M0134-0155.
-			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, params, procNum, dbName, connTx)
+			return s.executeExtendedQueryViaExecutor(ctx, w, sess, query, choice, params, procNum, dbName, connTx)
 		}
 		if err := s.setSessionAuthorizationFastPath(sess, connTx, matchable, "SET SESSION AUTHORIZATION", false); err != nil {
 			return nil, setRoleExtendedError(err)
@@ -952,7 +953,7 @@ func (s *Server) executeExtendedQuery(ctx context.Context, w *libpq.FrameWriter,
 		}
 	}
 	if s.cfg.hasStorage() {
-		return s.executeExtendedQueryViaExecutor(ctx, w, sess, trimmed, params, procNum, dbName, connTx)
+		return s.executeExtendedQueryViaExecutor(ctx, w, sess, trimmed, choice, params, procNum, dbName, connTx)
 	}
 
 	if len(params) > 0 {
@@ -1048,12 +1049,14 @@ func (s *Server) describeViaPlanner(ctx context.Context, query string, sess *mis
 			}
 			var perr error
 			var schemaOnly bool
-			node, schemaOnly, perr = planForSchemaOnly(stmts[0], withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared), sessionPlannerSettings(sess).WithContext(ctx))
+			planCat := withParamTypes(sessionPlanCatalog(sess, s.cfg.Catalog, connDBOid), declared)
+			node, schemaOnly, perr = planForSchemaOnly(stmts[0], planCat, sessionPlannerSettings(sess).WithContext(ctx))
 			if perr != nil {
 				return nil, false
 			}
 			if !schemaOnly && planCacheIsCacheable(node) && !isCurrentOfDML(stmts[0]) {
-				s.pc.Put(planCacheKey(query, connDBOid, cacheFP), node, lockEpoch)
+				s.pc.put(planCacheKey(query, connDBOid, cacheFP), cachedPlan{node: node, epoch: lockEpoch,
+					forAll: valuesDoNotMatter(stmts[0], query, planCat)})
 			}
 		}
 	} else {

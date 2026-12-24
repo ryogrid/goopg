@@ -89,6 +89,14 @@ func deduceNode(t ParamTyper, n Expr) {
 				settle(c.Operand, exprType(c))
 			}
 		}
+	case *FuncCall:
+		if x.Op != nil { // resolved already, with the coercions of its operands
+			for _, a := range x.Args {
+				if c, ok := a.(*CastExpr); ok && !c.Explicit {
+					settle(c.Operand, exprType(c))
+				}
+			}
+		}
 	case *InExpr:
 		if l, ok := x.Operand.(*RowExpr); ok {
 			for _, item := range x.List {

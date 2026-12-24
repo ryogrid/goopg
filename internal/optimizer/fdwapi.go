@@ -111,11 +111,10 @@ type ForeignPlan struct {
 // be planned again with a catalog from WithFdwSession.
 var ErrFdwSessionRequired = errors.New("a foreign table can only be planned in a session")
 
-// WithFdwSession returns cat for planning on behalf of sess. Without a foreign
-// server in the catalog it is cat itself.
+// WithFdwSession returns cat for planning on behalf of sess, which the functions of
+// users need too: they are inlined or evaluated with its rights and settings.
 func WithFdwSession(cat catalog.Catalog, sess FdwSession) catalog.Catalog {
-	im := inMemoryCat(cat)
-	if im == nil || sess == nil || !im.HasForeignServers() || fdwSessionOf(cat) == sess {
+	if inMemoryCat(cat) == nil || sess == nil || fdwSessionOf(cat) == sess {
 		return cat
 	}
 	if sp, ok := cat.(*catalog.SearchPathCatalog); ok {

@@ -1587,6 +1587,11 @@ func checkConstraints(ctx *Context, tbl *catalog.Table, row Row) error {
 // but a column simply *declared* with a domain type bypassed both). M0122-0005
 // (deferral ledger 2026-07-06 "domain constraint enforcement gap").
 func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) error {
+	return checkDomainsOf(ctx, cols, row, func(*catalog.Column) bool { return true })
+}
+
+// checkDomainsOf is checkDomainConstraintsForRow for some columns.
+func checkDomainsOf(ctx *Context, cols []catalog.Column, row Row, include func(*catalog.Column) bool) error {
 	if ctx == nil || ctx.Catalog == nil {
 		return nil
 	}
@@ -1595,7 +1600,7 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 		return err
 	}
 	for _, dc := range types {
-		if dc.col >= len(row) {
+		if dc.col >= len(row) || !include(&cols[dc.col]) {
 			continue
 		}
 		v := row[dc.col]
@@ -1621,10 +1626,9 @@ func checkDomainConstraintsForRow(ctx *Context, cols []catalog.Column, row Row) 
 // CHECK/domain constraints on UPDATE. M0122-0005 follow-up (deferral ledger
 // 2026-07-06 "UPDATE enforces no table-level NOT NULL/CHECK constraints").
 // cols/tbl must describe the row's own ordinal layout (the destination
-// partition's columns for a partition-routed write, matching how
-// checkDomainConstraintsForRow is already called at INSERT's leaf-partition
-// site).
-func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row) error {
+// partition's columns for a partition-routed write). unchecked selects the
+// columns whose domains are to be checked (uncheckedColumns).
+func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalog.Column, row Row, unchecked func(*catalog.Column) bool) error {
 	for i, col := range cols {
 		if col.NotNull && i < len(row) && row[i].IsNull() {
 			return (&ExecError{
@@ -1639,7 +1643,7 @@ func checkRowConstraintsForWrite(ctx *Context, tbl *catalog.Table, cols []catalo
 			return err
 		}
 	}
-	return checkDomainConstraintsForRow(ctx, cols, row)
+	return checkDomainsOf(ctx, cols, row, unchecked)
 }
 
 // checkViewCheckOption evaluates a `WITH CHECK OPTION` view's defining WHERE

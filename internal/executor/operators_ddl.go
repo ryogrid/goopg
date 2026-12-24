@@ -107,9 +107,9 @@ func ctxPlanCatalogBase(ctx *Context) catalog.Catalog {
 	// connection, so e.g. `CREATE VIEW v AS SELECT * FROM base` failed to
 	// resolve `base` once it lived under a non-default dbOid. M0122-0007
 	// slice 4d-ii-part-2b item 3 (design 0122-0018).
-	if ctx.CurrentDatabaseOid != 0 {
+	if ctx.CurrentDatabaseOid != 0 || ctx.GetSetting != nil {
 		wrapped := catalog.WithSearchPath(ctx.Catalog, nil)
-		wrapped.DBOid = ctx.CurrentDatabaseOid
+		wrapped.DBOid, wrapped.Settings = ctx.CurrentDatabaseOid, ctx.GetSetting
 		return wrapped
 	}
 	return ctx.Catalog
@@ -17918,6 +17918,9 @@ func (o *ddlOp) execCreateFunction(s *parser.CreateFunctionStmt) error {
 	if (lang == "c" || lang == "internal") && o.ctx.NonSuperuserRole != "" {
 		return &ExecError{Code: "42501", Pos: s.Pos(), Message: "permission denied for language " + lang}
 	}
+	if err := checkParameterDefaults(s.Args, false); err != nil {
+		return err
+	}
 	argTypes := make([]catalog.Type, len(s.Args))
 	argNames := make([]string, len(s.Args))
 	argModes := make([]string, len(s.Args))
@@ -18774,26 +18777,10 @@ func (o *ddlOp) execCreateProcedure(s *parser.CreateProcedureStmt) error {
 	argDefaults := make([]string, len(s.Args))
 	argTypeSchemas := make([]string, len(s.Args))
 	argTypeOIDs := make([]uint32, len(s.Args))
-	// Validate: VARIADIC must be last; OUT can't follow default IN.
-	variadicSeen := false
-	defaultSeen := false
+	if err := checkParameterDefaults(s.Args, true); err != nil {
+		return err
+	}
 	for i, a := range s.Args {
-		if variadicSeen {
-			return &ExecError{Code: "42P13", Pos: s.Pos(),
-				Message: "VARIADIC parameter must be the last parameter"}
-		}
-		if a.Mode == parser.FuncArgVariadic {
-			variadicSeen = true
-		}
-		if a.Mode == parser.FuncArgOut || a.Mode == parser.FuncArgInout {
-			if defaultSeen {
-				return &ExecError{Code: "42P13", Pos: s.Pos(),
-					Message: "procedure OUT parameters cannot appear after one with a default value"}
-			}
-		}
-		if a.Default != nil && (a.Mode == parser.FuncArgIn || a.Mode == 0) {
-			defaultSeen = true
-		}
 		argTypes[i] = catalog.Type{
 			Name: routineArgTypeName(a.Type),
 			Args: append([]int64(nil), a.Type.Args...),

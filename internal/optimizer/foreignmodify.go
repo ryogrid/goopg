@@ -514,9 +514,10 @@ func (ch *foreignChange) targets(ctx *resolveContext, cat catalog.Catalog, scope
 		schema = append(schema, c)
 	}
 	set := make([]Expr, len(table.Columns))
+	values := newAssigner(cat, table)
 	for _, a := range ch.set {
 		assigned := make([]Expr, len(set))
-		if err := applyUpdateAssign(a, table, assigned, ctx, cat, scope); err != nil {
+		if err := applyUpdateAssign(a, values, assigned, ctx, cat, scope); err != nil {
 			return nil, nil, err
 		}
 		for i, e := range assigned {

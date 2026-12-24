@@ -21,6 +21,7 @@ package postmaster
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -743,8 +744,7 @@ type preparedStatementDef struct {
 	stmt       parser.Stmt
 	sql        string   // original PREPARE … AS … text for pg_prepared_statements
 	paramTypes []string // declared parameter types from PREPARE (…); nil = no declaration
-	// declared is PREPARE's own type list for the planner. paramTypes cannot
-	// serve: SetParamTypes replaces it with inferred names, without array marks.
+	// declared is the same list for the planner.
 	declared    []catalog.Type
 	resultTypes []string // inferred output column types; nil = unknown
 	// resultNames holds the output column names captured at PREPARE time,
@@ -758,6 +758,7 @@ type preparedStatementDef struct {
 	// literals is the TimeZone and DateStyle in force at PREPARE, under which
 	// EXECUTE plans the statement's date/time literals.
 	literals *executor.PreparedLiteralSettings
+	choice   *planChoice
 }
 
 // SetLiteralSettings records the settings the statement's literals are read
@@ -791,15 +792,15 @@ func (ps *preparedStatements) Store(name string, stmt parser.Stmt, sql string, p
 	if _, exists := ps.stmts[name]; exists {
 		return false
 	}
-	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes)}
+	ps.stmts[name] = preparedStatementDef{stmt: stmt, sql: sql, paramTypes: paramTypes, declared: declaredParamTypes(paramTypes), choice: newPlanChoice(max(len(paramTypes), inferParamCount(sql)))}
 	return true
 }
 
-// SetParamTypes updates the inferred parameter types for an existing prepared statement.
-func (ps *preparedStatements) SetParamTypes(name string, types []string) {
+// SetDeclaredTypes records the types that the use of the parameters gave them.
+func (ps *preparedStatements) SetDeclaredTypes(name string, types []catalog.Type, names []string) {
 	ps.mu.Lock()
 	if def, ok := ps.stmts[name]; ok {
-		def.paramTypes = types
+		def.declared, def.paramTypes = types, names
 		ps.stmts[name] = def
 	}
 	ps.mu.Unlock()
@@ -849,6 +850,17 @@ func normPrepParamType(t string) string {
 	}
 }
 
+// typeArray is the text of a regtype[].
+func typeArray(names []string) string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		if out[i] = n; strings.ContainsAny(n, ` ,"\\{}`) {
+			out[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(n) + `"`
+		}
+	}
+	return "{" + strings.Join(out, ",") + "}"
+}
+
 // ListRows returns rows for the pg_prepared_statements virtual table.
 // Columns: name, statement, parameter_types, result_types.
 func (ps *preparedStatements) ListRows() [][]string {
@@ -860,26 +872,27 @@ func (ps *preparedStatements) ListRows() [][]string {
 		if len(def.paramTypes) > 0 {
 			normalized := make([]string, len(def.paramTypes))
 			for i, pt := range def.paramTypes {
-				normalized[i] = normPrepParamType(pt)
+				normalized[i] = formatTypeName(catalog.Type{Name: pt})
 			}
-			paramTypesArr = "{" + strings.Join(normalized, ",") + "}"
+			paramTypesArr = typeArray(normalized)
 		}
 		// pg_prepared_statements column order (ordinals 0–7):
 		//   0:name, 1:statement, 2:prepare_time, 3:parameter_types,
 		//   4:result_types, 5:from_sql, 6:generic_plans, 7:custom_plans
 		resultTypesArr := ""
 		if len(def.resultTypes) > 0 {
-			resultTypesArr = "{" + strings.Join(def.resultTypes, ",") + "}"
+			resultTypesArr = typeArray(def.resultTypes)
 		}
+		generic, custom := def.choice.counts()
 		rows = append(rows, []string{
-			name,           // 0: name
-			def.sql,        // 1: statement
-			"",             // 2: prepare_time (not tracked)
-			paramTypesArr,  // 3: parameter_types
-			resultTypesArr, // 4: result_types
-			"true",         // 5: from_sql
-			"0",            // 6: generic_plans
-			"0",            // 7: custom_plans
+			name,                           // 0: name
+			def.sql,                        // 1: statement
+			"",                             // 2: prepare_time (not tracked)
+			paramTypesArr,                  // 3: parameter_types
+			resultTypesArr,                 // 4: result_types
+			"true",                         // 5: from_sql
+			strconv.FormatInt(generic, 10), // 6: generic_plans
+			strconv.FormatInt(custom, 10),  // 7: custom_plans
 		})
 	}
 	// Sort by name for deterministic output matching pg_prepared_statements ORDER BY name.

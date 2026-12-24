@@ -44,6 +44,10 @@ type Context struct {
 	// PREPARE whose statement is being executed: PG reads its literals at
 	// PREPARE, so planning at EXECUTE must read them the same way.
 	PreparedLiterals *PreparedLiteralSettings
+	// PlanPrepared makes the custom or the generic plan of the prepared statement
+	// that runs, by calling plan with the catalog for either; nil for any other
+	// statement.
+	PlanPrepared func(cat catalog.Catalog, plan func(catalog.Catalog) (optimizer.Node, error)) (optimizer.Node, error)
 	// Now is the wall-clock value `current_timestamp` and friends
 	// resolve to. Captured once at statement start so retries see
 	// consistent values, matching upstream.
@@ -2560,13 +2564,15 @@ func sessionTempOwner(ctx *Context) string {
 	return ""
 }
 
-// PreparedLiteralSettings is the TimeZone and DateStyle a prepared statement
-// was parsed under.
+// PreparedLiteralSettings are the settings and the time a prepared statement was
+// parsed under.
 type PreparedLiteralSettings struct {
 	TimeZone  string
 	DateStyle string
 	// TimezoneAbbreviations is timezone_abbreviations at PREPARE (M0149-0001h1a82).
 	TimezoneAbbreviations string
+	IntervalStyle         string
+	Now                   time.Time
 }
 
 // LogicalSlotChange is one row of pg_logical_slot_{get,peek}_binary_changes:

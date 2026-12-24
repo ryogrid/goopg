@@ -16,6 +16,7 @@ import (
 	"github.com/goopg/goopg/internal/optimizer"
 	"github.com/goopg/goopg/internal/utils/adt/cash"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 	"github.com/goopg/goopg/internal/utils/misc"
 )
 
@@ -4664,7 +4665,14 @@ func wrapParen(s string) string {
 		// Heuristic: avoid double-wrap when the whole expression
 		// is already a single parenthesised group.
 		depth := 0
+		literal := false // '[1,5)' has a bracket of its own
 		for i, r := range s {
+			if r == '\'' {
+				literal = !literal
+			}
+			if literal {
+				continue
+			}
 			switch r {
 			case '(':
 				depth++
@@ -5774,9 +5782,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 		}
 		return x.Name
 	case *optimizer.IntegerConst:
-		return intConstText(x.Value)
+		return integerConstText(x)
 	case *optimizer.NumericConst:
-		return x.Value
+		return numericConstText(x.Value)
 	case *optimizer.StringConst:
 		// PG renders string literals as single-quoted; escape
 		// embedded single quotes per SQL convention.
@@ -5785,13 +5793,19 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 				return "'" + strings.ReplaceAll(v, "'", "''") + "'"
 			}
 		}
-		return "'" + strings.ReplaceAll(x.Value, "'", "''") + "'"
+		if x.Type.Name == "text" {
+			return quoteLiteral(x.Value) + "::text"
+		}
+		return quoteLiteral(x.Value)
 	case *optimizer.BooleanConst:
 		if x.Value {
 			return "true"
 		}
 		return "false"
 	case *optimizer.NullConst:
+		if x.Type.Name != "" && x.Type.Name != optimizer.UnknownTypeName {
+			return "NULL::" + typeLabel(x.Type)
+		}
 		return "NULL"
 	case *optimizer.BinaryOp:
 		if x.Op == parser.OpAnd || x.Op == parser.OpOr {
@@ -5853,6 +5867,9 @@ func formatExprQual(e optimizer.Expr, reg *subPlanReg, qualify bool) string {
 			if txt, ok := explicitCastText(x, reg, qualify); ok {
 				return txt
 			}
+		}
+		if txt, ok := constCastText(x); ok {
+			return txt
 		}
 		// M0148-0001c3a1: an unknown literal coerced to name (namein at parse
 		// analysis) is a name-typed Const, which get_const_expr labels:
@@ -6342,6 +6359,12 @@ func formatInExprPG(x *optimizer.InExpr, reg *subPlanReg, qualify bool) string {
 		for i, v := range x.List {
 			parts[i] = formatExprQual(v, reg, qualify)
 		}
+		if t, ok := optimizer.ExprResultType(x.Operand); ok && x.Quantified && !x.SplicedArray && len(parts) == 1 {
+			t.IsArray = true
+			if lit, ok := unknownLiteralText(x.List[0], t); ok {
+				parts[0] = lit
+			}
+		}
 		rhs = strings.Join(parts, ", ")
 	}
 
@@ -6385,6 +6408,13 @@ func intConstText(v int64) string {
 	return strconv.FormatInt(v, 10)
 }
 
+func integerConstText(c *optimizer.IntegerConst) string {
+	if c.Wide {
+		return fmt.Sprintf("'%d'::bigint", c.Value)
+	}
+	return intConstText(c.Value)
+}
+
 // typedLiteralTypeName is format_type's spelling of a typed literal's type
 // where goopg's short name differs (`'…'::timestamp without time zone`).
 func typedLiteralTypeName(t string) string {
@@ -6398,7 +6428,44 @@ func typedLiteralTypeName(t string) string {
 	case "timetz":
 		return "time with time zone"
 	}
-	return t
+	return builtinTypeLabel(t)
+}
+
+// builtinTypeLabel is format_type for the name goopg gives a type. A type that is not
+// built in keeps its name.
+func builtinTypeLabel(t string) string {
+	c := parsefunc.NewCatalog(nil)
+	if oid := c.TypeOID(catalog.Type{Name: strings.ToLower(t)}); oid != 0 {
+		return c.FormatTypeBE(oid)
+	}
+	if elem, ok := strings.CutSuffix(t, "[]"); ok {
+		return pgQuoteIdent(elem) + "[]"
+	}
+	return pgQuoteIdent(t)
+}
+
+func typeLabel(t catalog.Type) string {
+	name := t.Name
+	if t.IsArray {
+		name += "[]"
+	}
+	return builtinTypeLabel(name)
+}
+
+// constCastText is the text of a constant that goopg keeps as a cast of a literal.
+func constCastText(x *optimizer.CastExpr) (string, bool) {
+	if x.Typmod != 0 {
+		return "", false
+	}
+	switch c := x.Operand.(type) {
+	case *optimizer.NullConst:
+		return "NULL::" + builtinTypeLabel(x.TargetType), true
+	case *optimizer.StringConst:
+		if x.SourceType == optimizer.UnknownTypeName && c.IsUntyped() && !strings.EqualFold(x.TargetType, "money") {
+			return quoteLiteral(c.Value) + "::" + builtinTypeLabel(x.TargetType), true
+		}
+	}
+	return "", false
 }
 
 // typedLiteralValueText is the Const's output-function text: a timestamp
@@ -6428,6 +6495,10 @@ func coercibleLiteral(e optimizer.Expr) (optimizer.Expr, bool) {
 	switch x := e.(type) {
 	case *optimizer.IntegerConst, *optimizer.NumericConst, *optimizer.StringConst:
 		return e, true
+	case *optimizer.TypedStringLit:
+		if x.Type == "varchar" { // compared as text
+			return &optimizer.StringConst{Value: x.Value, Type: catalog.Type{Name: "text"}}, true
+		}
 	case *optimizer.CastExpr:
 		// An explicit cast of a literal without a modifier is folded to a
 		// Const at parse time, and eval_const_expressions folds the
@@ -6467,6 +6538,8 @@ func formatCoercedLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualif
 	switch x.Op {
 	case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe,
 		parser.OpAdd, parser.OpSub, parser.OpMul, parser.OpDiv:
+	case parser.OpContains, parser.OpContainedBy, parser.OpOverlap:
+		return sameTypeLiteralOperand(x, reg, qualify)
 	default:
 		return "", "", false
 	}
@@ -6495,11 +6568,11 @@ func formatCoercedLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualif
 		t, ok = catalog.Type{Name: "text"}, true
 	}
 	if !ok || t.IsArray {
-		return "", "", false
+		return sameTypeLiteralOperand(x, reg, qualify)
 	}
 	otherText, litText, ok := coerceLiteralText(lit, t)
 	if !ok {
-		return "", "", false
+		return sameTypeLiteralOperand(x, reg, qualify)
 	}
 	o := formatExprQual(other, reg, qualify)
 	if otherText != "" {
@@ -6509,6 +6582,46 @@ func formatCoercedLiteralOperands(x *optimizer.BinaryOp, reg *subPlanReg, qualif
 		return litText, o, true
 	}
 	return o, litText, true
+}
+
+// sameTypeLiteralOperand renders an operator whose literal of unknown type takes the
+// type of the other operand.
+func sameTypeLiteralOperand(x *optimizer.BinaryOp, reg *subPlanReg, qualify bool) (string, string, bool) {
+	typeOf := func(e optimizer.Expr) catalog.Type { t, _ := optimizer.ExprResultType(e); return t }
+	if lit, ok := unknownLiteralText(x.Right, typeOf(x.Left)); ok {
+		return formatExprQual(x.Left, reg, qualify), lit, true
+	}
+	if lit, ok := unknownLiteralText(x.Left, typeOf(x.Right)); ok {
+		return lit, formatExprQual(x.Right, reg, qualify), true
+	}
+	return "", "", false
+}
+
+// unknownLiteralText is get_const_expr for a literal of unknown type that was coerced
+// to t. ok is false where the text depends on settings or on the catalogs.
+func unknownLiteralText(e optimizer.Expr, t catalog.Type) (string, bool) {
+	lit, ok := e.(*optimizer.StringConst)
+	if !ok || !lit.IsUntyped() || lit.BitString {
+		return "", false
+	}
+	pc := parsefunc.NewCatalog(nil)
+	oid := pc.TypeOID(t)
+	if oid == 0 {
+		return "", false
+	}
+	name := pc.GoopgTypeName(oid)
+	switch strings.TrimSuffix(name, "[]") {
+	case "interval", "jsonb", "json", "bytea", "uuid", "inet", "cidr", "macaddr", "macaddr8", "pg_lsn", "tid", "xid", "xid8", "oid",
+		"point", "lseg", "path", "box", "polygon", "line", "circle", "int4range", "int8range", "numrange",
+		"int2", "int4", "int8", "float4", "float8", "numeric", "text", "bool":
+	default:
+		return "", false
+	}
+	c, err := evalConst(nil, optimizer.NewTypedConst(lit.Pos(), name, lit.Value, false), catalog.Type{Name: name}, false)
+	if c == nil || err != nil {
+		return "", false
+	}
+	return formatExprQual(c, nil, false), true
 }
 
 // formatCrossIntLiteralOperands renders `operand op CAST(int literal AS
@@ -6604,7 +6717,7 @@ func coerceLiteralText(lit optimizer.Expr, t catalog.Type) (otherCast, text stri
 		case *optimizer.IntegerConst:
 			// int2/int4/int8 all have int4 cross-type operators: the
 			// literal stays int4.
-			return "", intConstText(c.Value), true
+			return "", integerConstText(c), true
 		case *optimizer.NumericConst:
 			return "numeric", numericConstText(c.Value), true
 		}
@@ -10326,6 +10439,9 @@ func sameTypeIntCastList(list []optimizer.Expr) (string, []string, bool) {
 	typ := ""
 	vals := make([]string, 0, len(list))
 	for _, e := range list {
+		if ic, ok := e.(*optimizer.IntegerConst); ok && ic.Wide {
+			e = &optimizer.CastExpr{Operand: ic, TargetType: "int8", Explicit: true}
+		}
 		c, ok := e.(*optimizer.CastExpr)
 		if !ok || !c.Explicit || c.Typmod != 0 {
 			return "", nil, false

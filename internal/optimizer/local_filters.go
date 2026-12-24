@@ -187,7 +187,7 @@ func equivalenceClassPlaces(conjuncts []Expr) map[Expr]ecPlace {
 		if !ok {
 			return "", false
 		}
-		if col, isCol := other.(*ColumnRef); isCol && isPlainConstantBound(e) {
+		if col, isCol := other.(*ColumnRef); isCol && isEquivalenceConst(e) {
 			k += "@" + col.Type.Name
 		}
 		return k, true
@@ -239,10 +239,10 @@ func equivalenceClassPlaces(conjuncts []Expr) map[Expr]ecPlace {
 		}
 		member[k1], member[k2] = ec, ec
 		ec.members[k1], ec.members[k2] = true, true
-		if isPlainConstantBound(b.Left) {
+		if isEquivalenceConst(b.Left) {
 			ec.consts[k1] = true
 		}
-		if isPlainConstantBound(b.Right) {
+		if isEquivalenceConst(b.Right) {
 			ec.consts[k2] = true
 		}
 		ec.sources++
@@ -293,7 +293,7 @@ func equivalenceClausesLast(cs []Expr, places map[Expr]ecPlace) []Expr {
 	}
 	sort.SliceStable(ec, func(i, j int) bool { return rank(ec[i]) < rank(ec[j]) })
 	for i, c := range ec {
-		if b := c.(*BinaryOp); places[c].regenerated && isPlainConstantBound(b.Left) {
+		if b := c.(*BinaryOp); places[c].regenerated && isEquivalenceConst(b.Left) {
 			flipped := *b
 			flipped.Left, flipped.Right = b.Right, b.Left
 			ec[i] = &flipped
@@ -308,6 +308,12 @@ func equivalenceClausesLast(cs []Expr, places map[Expr]ecPlace) []Expr {
 	return orderQualClauses(append(rest, ec...))
 }
 
+// isEquivalenceConst also knows the constants that are kept as the cast of a literal.
+func isEquivalenceConst(e Expr) bool {
+	isNull, ok := isConstForm(e)
+	return ok && !isNull || isPlainConstantBound(e)
+}
+
 // isEquivalenceClause reports whether c is an `=` whose two sides are a
 // column and a constant, or two columns — the shape process_equivalence
 // turns into an EquivalenceClass member pair. Written as type assertions
@@ -317,7 +323,7 @@ func isEquivalenceClause(c Expr) bool {
 	if !ok || b.Op != parser.OpEq {
 		return false
 	}
-	lc, rc := isPlainConstantBound(b.Left), isPlainConstantBound(b.Right)
+	lc, rc := isEquivalenceConst(b.Left), isEquivalenceConst(b.Right)
 	_, lcol := b.Left.(*ColumnRef)
 	_, rcol := b.Right.(*ColumnRef)
 	return (lcol && (rc || rcol)) || (rcol && lc)

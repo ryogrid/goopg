@@ -1,8 +1,12 @@
 package postmaster
 
 import (
+	"errors"
+	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -457,4 +461,27 @@ func bindDatums(ectx *executor.Context, params []boundParam) ([]executor.Datum, 
 		out[i] = d
 	}
 	return out, nil
+}
+
+// prepareParamTypes gives the n parameters of a PREPARE that has no type for them the
+// types of their first use; nil if all types are declared or the statement is not
+// analysed here.
+func prepareParamTypes(ps *parser.PrepareStmt, n int, cat catalog.Catalog, dbOid uint32, declared []string, settings optimizer.PlannerSettings) ([]catalog.Type, error) {
+	have := declaredParamTypes(declared) // one declared as unknown has no name here
+	open := n > len(have) || slices.ContainsFunc(have, func(t catalog.Type) bool { return t.Name == "" })
+	if !open || cat == nil || analyzableStmt(ps.Query) == nil {
+		return nil, nil
+	}
+	types, _, err := deduceParamTypes(ps.Query, cat, dbOid, have, max(n, len(have)), settings)
+	if pe := (*optimizer.PlanError)(nil); errors.As(err, &pe) && strings.HasPrefix(pe.Code, "42") {
+		return nil, err
+	} else if err != nil {
+		return nil, nil
+	}
+	for i, t := range types {
+		if t.Name == "" {
+			return nil, &optimizer.PlanError{Code: "42P18", Message: fmt.Sprintf("could not determine data type of parameter $%d", i+1)}
+		}
+	}
+	return types, nil
 }

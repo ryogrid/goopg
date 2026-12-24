@@ -45,7 +45,7 @@ func (r *resolver) coerceType(n Node, target uint32, typmod int32, cc parsefunc.
 			}
 			con := &Const{Base: Base{TypeOID: base, TypeMod: inMod, Collation: t.Collation}, IsNull: x.IsNull}
 			if !x.IsNull {
-				con.Value = r.input(base, inMod, x.Value)
+				con.Value, con.Object = r.value(base, inMod, x.Value)
 			}
 			return con
 		case *Param:
@@ -194,6 +194,8 @@ func relabelText(c *Const, typ uint32) string {
 	switch {
 	case c.IsNull || from == typ || character(from) && character(typ) || bits(from) && bits(typ):
 		return c.Value
+	case typ == parsefunc.OIDOID && (c.Object != 0 || c.Value == "-"):
+		return strconv.FormatUint(uint64(c.Object), 10)
 	case from == parsefunc.Int4OID && typ == parsefunc.OIDOID:
 		if n, err := strconv.ParseInt(c.Value, 10, 32); err == nil {
 			return strconv.FormatUint(uint64(uint32(n)), 10)

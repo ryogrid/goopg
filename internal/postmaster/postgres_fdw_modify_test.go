@@ -23,13 +23,6 @@ var fdwModifyDiffers = differs(map[string][]string{
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) UPDATE t2 SET c = 7 WHERE a = 3`,
 		`EXPLAIN (VERBOSE, COSTS OFF, FORMAT JSON) INSERT INTO batch VALUES (1, 'x')`,
 	},
-	"a constant is converted when it is assigned, not while planning, so the error comes later": {
-		`INSERT INTO t (a) VALUES (99999999999)`, `INSERT INTO t (a, c) VALUES (22, 123456789012)`,
-		`UPDATE types SET ch = 'abcdef' WHERE id = 1`, `UPDATE types SET vc = 'abcdef' WHERE id = 1`,
-	},
-	"other words for the same error, on local tables too": {
-		`UPDATE t2 SET c = 'x'`, `UPDATE t2 SET c = b`,
-	},
 	"the scans end in another order": {
 		`UPDATE t2 SET c = o.a FROM t2 AS o WHERE t2.a = o.a AND o.a > 299 RETURNING t2.a, t2.c, o.a, o.c`,
 	},

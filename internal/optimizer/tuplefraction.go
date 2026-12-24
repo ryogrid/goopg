@@ -304,26 +304,10 @@ func limitTuplesForOrderedSort(s *parser.SelectStmt, ctx *resolveContext) float6
 	return limitTuplesFromEstimates(count, offset, false)
 }
 
-// limitBoundClause estimates one LIMIT/OFFSET clause for the bound. Only
-// bare literals (`*parser.IntegerConst`, `*parser.NullConst`) are resolved:
-// they resolve without touching subqueries or CTE references, while
-// anything else — a `LIMIT (SELECT …)`, a parameter, a column — would plan
-// or probe real work only to be discarded here (the `*Limit` build resolves
-// it again below). Skipping resolution is outcome-identical: goopg does not
-// const-fold LIMIT expressions (ledger 2026-08-05) and `constInt` accepts
-// only `*IntegerConst`, so every non-literal estimates as present-but-not-
-// constant (-1) through the resolver too.
+// limitBoundClause estimates one LIMIT/OFFSET clause for the bound, without planning a
+// subquery in it: the `*Limit` build resolves the clause again below.
 func limitBoundClause(e parser.Expr, ctx *resolveContext, isCount bool) int64 {
-	switch e.(type) {
-	case *parser.IntegerConst, *parser.NullConst:
-		r, err := resolveExpr(e, ctx)
-		if err != nil {
-			return -1
-		}
-		return limitClauseEstimate(r, isCount)
-	default:
-		return -1
-	}
+	return limitClauseEstimate(limitParseConst(e, ctx.cat), isCount)
 }
 
 // compareFractionalPathCosts is `compare_fractional_path_costs`
