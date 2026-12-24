@@ -2,7 +2,6 @@ package executor
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -57,146 +56,17 @@ func ResetDetoastValueCalls() {
 	detoastValueCalls.Store(0)
 }
 
-// toastOIDCounter is a process-global counter for assigning unique OIDs
-// to TOAST values. It is not itself persisted — it resets to 0 on every
-// process start — but the main heap (and therefore live TOAST pointers
-// referencing values written before the restart) very much does survive a
-// restart. Without reseeding, the counter would reissue chunk_id 1, 2, 3…
-// after every restart, colliding with whatever chunk_ids are still
-// physically resident in the same TOAST relation from before the restart
-// and splicing unrelated rows' bytes together on detoast (root cause of
-// the WordPress wp_options neighbor-row corruption, deferral ledger
-// 2026-07-02; see SeedToastOIDCounter, called once at startup after the
-// catalog is loaded). An atomic int64 avoids the serialisation overhead of
-// a mutex for the common concurrent-insert workload.
-var toastOIDCounter atomic.Int64
-
-func toastNextOID() uint32 {
-	return uint32(toastOIDCounter.Add(1))
-}
-
-// AdvanceToastOIDCounterPast bumps the process-global TOAST OID counter so
-// the next-assigned OID is guaranteed to exceed used. A no-op if the
-// counter is already past used. Safe to call concurrently.
-func AdvanceToastOIDCounterPast(used uint32) {
-	for {
-		cur := toastOIDCounter.Load()
-		if cur >= int64(used) {
-			return
-		}
-		if toastOIDCounter.CompareAndSwap(cur, int64(used)) {
-			return
-		}
-	}
-}
-
-// MaxToastChunkIDInRel scans every physically-present tuple in the TOAST
-// relation toastRel — regardless of MVCC visibility, since even an
-// invisible-but-still-resident row's chunk_id must never be reissued — and
-// returns the highest chunk_id (TOAST OID) found. Returns (0, false, nil)
-// if toastRel has no on-disk file yet (the owning table has never TOASTed
-// a value), so callers can skip the scan entirely without risking the
-// smgr "NBlocks recreates a removed file" pitfall.
-//
-// Only the chunk_id is read, so a chunk with damaged data counts too. If a
-// chunk_id cannot be read, the error is returned with the maximum of the others.
-func MaxToastChunkIDInRel(pool *storage.Pool, toastRel storage.RelFileNode) (max uint32, found bool, err error) {
-	if pool == nil || !pool.Exists(toastRel) {
-		return 0, false, nil
-	}
-	nBlocks, err := pool.NBlocks(toastRel)
-	if err != nil {
-		return 0, false, err
-	}
-	var errs []error
-	readPage := func(blk storage.BlockNumber) error {
-		slot, err := pool.Pin(storage.BufferTag{Rel: toastRel, Block: blk})
-		if err != nil {
-			return err
-		}
-		defer pool.Unpin(slot)
-		slot.RLock()
-		defer slot.RUnlock()
-		page := slot.Page()
-		if storage.IsNew(page) {
-			return nil
-		}
-		count, err := storage.PageLinePointerCount(page)
-		if err != nil {
-			return &ExecError{Code: "XX001", Message: fmt.Sprintf("invalid page in block %d of relation %d: %v", blk, toastRel.RelOid, err)}
-		}
-		for s := uint16(1); s <= uint16(count); s++ {
-			id, err := toastChunkID(page, s)
-			if errors.Is(err, storage.ErrUnsupportedItem) {
-				continue // not a tuple: unused, dead or redirected
-			}
-			if err != nil {
-				errs = append(errs, unreadableTuple(toastRel, storage.ItemPointer{Block: blk, Offset: s}, err))
-				continue
-			}
-			if !found || id > max {
-				max, found = id, true
-			}
-		}
-		return nil
-	}
-	for blk := storage.BlockNumber(0); blk < nBlocks; blk++ {
-		if err := readPage(blk); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return max, found, errors.Join(errs...)
-}
-
-// toastChunkID reads the first column of a tuple of a TOAST table.
-func toastChunkID(page storage.Page, slot uint16) (uint32, error) {
-	t, err := storage.PageGetHeapTupleNoCopy(page, slot)
-	if err != nil {
-		return 0, err
-	}
-	if len(t.Data) < 4 || len(t.Bitmap) > 0 && t.Bitmap[0]&1 == 0 {
-		return 0, errors.New("it has no chunk_id")
-	}
-	return binary.LittleEndian.Uint32(t.Data), nil
-}
-
-// SeedToastOIDCounter scans the TOAST relations for every main-table
-// RelFileNode passed in and advances the process-global toastOIDCounter
-// past the highest chunk_id found in any of them. Must be called once at
-// startup, after the catalog has been fully populated from the on-disk
-// pg_class/pg_attribute heap (loadUserTablesFromHeap) — otherwise a
-// table's TOAST relation may not resolve to the right RelFileNode. Callers
-// pass one entry per user table (e.g. cat.RelFileNode(tbl) for each table
-// in cat.AllTables()); scanning a table that never TOASTed anything is
-// cheap (MaxToastChunkIDInRel short-circuits on Pool.Exists).
-//
-// An error does not end the scan: the counter must pass every chunk_id that
-// can be read, or a new value would take that of an old one.
-func SeedToastOIDCounter(pool *storage.Pool, mainRels []storage.RelFileNode) error {
-	var errs []error
-	for _, mainRel := range mainRels {
-		max, found, err := MaxToastChunkIDInRel(pool, ToastRelFor(mainRel))
-		if err != nil {
-			errs = append(errs, fmt.Errorf("seed TOAST OID counter for rel %d: %w", mainRel.RelOid, err))
-		}
-		if found {
-			AdvanceToastOIDCounterPast(max)
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // toastRelOIDOffset is added to the main-heap RelOid to derive the TOAST
 // table's RelOid. Keeps the TOAST file separate from the main heap without
 // requiring a full catalog entry.
 const toastRelOIDOffset = uint32(100_000_000)
 
 // toastCols is the fixed column schema for every TOAST table.
-// chunk_id  int4 — identifies the TOAST value (its OID)
+// chunk_id  oid  — identifies the TOAST value (its OID)
 // chunk_seq int4 — sequence number within the value, starting at 0
 // chunk_data bytea — the raw payload bytes for this chunk
 var toastCols = []catalog.Column{
-	{Name: "chunk_id", Type: catalog.Type{Name: "int4"}, Ordinal: 0},
+	{Name: "chunk_id", Type: catalog.Type{Name: "oid"}, Ordinal: 0},
 	{Name: "chunk_seq", Type: catalog.Type{Name: "int4"}, Ordinal: 1},
 	{Name: "chunk_data", Type: catalog.Type{Name: "bytea"}, Ordinal: 2},
 }
@@ -384,7 +254,10 @@ func ToastLargeColumnsIfNeeded(ctx *Context, rel storage.RelFileNode, cols []cat
 // as a tuple in the TOAST relation, and returns the 12-byte pointer that
 // will be embedded in the main heap tuple.
 func toastStore(ctx *Context, toastRel storage.RelFileNode, data []byte, compressed bool) ([]byte, error) {
-	oid := toastNextOID()
+	oid, err := toastNewID(ctx, toastRel)
+	if err != nil {
+		return nil, err
+	}
 	var seq int32
 	for off := 0; off < len(data); off += ToastMaxChunkSize {
 		end := off + ToastMaxChunkSize
