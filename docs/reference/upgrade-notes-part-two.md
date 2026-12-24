@@ -177,6 +177,21 @@ DELETE FROM p WHERE ctid >= '(1,75)' AND ctid <= '(1,174)';   -- if they had bee
 While a row was hidden, another with the same key could be inserted. So after either
 message look for duplicate keys and run `REINDEX TABLE p`, which stops at the first one.
 
+## Rolled back rows after a million transactions
+
+After a VACUUM and more than about a million transactions, the older version could
+remove the commit log (`pg_xact`) of transactions that a table still needed, if that
+table had never been vacuumed. A row that was inserted and rolled back then became
+**visible**, and a row whose DELETE or UPDATE was rolled back became **hidden**. This version
+keeps the log as long as a table needs it, but it cannot bring back what is gone.
+
+It may have happened if `pg_xact` in the data directory has no file `0000`. Then look
+for rows that should not be there in the tables that autovacuum never touched, and
+compare them with a backup if there is one.
+
+The first start computes `datfrozenxid` again. If the cluster has had more than 200
+million transactions, autovacuum then reads all tables of all databases once.
+
 ## Keys lost by DROP COLUMN
 
 `DROP COLUMN` moved the columns behind the dropped one but not the column

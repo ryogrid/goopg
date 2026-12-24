@@ -348,7 +348,6 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 		own.advisoryOwner = ectx.Session
 	}
 	ectx.EnableOpportunisticPrune = sessionOpportunisticPrune(sess)
-	ectx.FreezeMinAge = sessionFreezeMinAge(sess)
 	ectx.PubSub = s.cfg.PubSub
 	ectx.LockMgr = s.cfg.LockMgr
 	ectx.BackendID = backendID
@@ -1073,23 +1072,6 @@ func sessionStatsTarget(sess *misc.SessionRegistry) int {
 // sessionOpportunisticPrune reads the goopg.enable_opportunistic_prune GUC
 // (M0046-0002). Returns true (enabled) when sess is nil or the GUC value
 // can't be parsed, matching the BootVal "on" default.
-// sessionFreezeMinAge reads vacuum_freeze_min_age (M0046-0005).
-// Returns 50_000_000 (50M XIDs) when sess is nil or the GUC is missing.
-func sessionFreezeMinAge(sess *misc.SessionRegistry) int64 {
-	if sess == nil {
-		return 50_000_000
-	}
-	_, eff, ok := sess.Get("vacuum_freeze_min_age")
-	if !ok {
-		return 50_000_000
-	}
-	v, err := strconv.ParseInt(strings.TrimSpace(eff), 10, 64)
-	if err != nil || v < 0 {
-		return 50_000_000
-	}
-	return v
-}
-
 // sessionSyncCommitMode reads the effective `synchronous_commit` GUC from
 // the session registry and maps it to a SyncRepMode. Empty or unknown values
 // fall back to SyncRepRemoteFlush (treat as "on"), matching upstream.

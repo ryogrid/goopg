@@ -68,9 +68,6 @@ var fdwJoinDiffers = differs(map[string][]string{
 		`SELECT count(*), (SELECT max(x.a) FROM loc LIMIT 1) FROM t1 x JOIN t2 y ON x.id = y.id`,
 		`SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id GROUP BY x.id HAVING (SELECT max(y.w) FROM loc LIMIT 1) > 2 ORDER BY 1`,
 	},
-	"PostgreSQL copies the rows of the inner side for a recheck, goopg reads them again": {
-		`SELECT l.a FROM loc l WHERE EXISTS (SELECT 1 FROM t2 y WHERE y.id = l.a) FOR UPDATE`,
-	},
 	"the join is ordered by the other side of the equality": {
 		`SELECT y.id AS a, x.id FROM t1 x JOIN t2 y ON x.id = y.id ORDER BY a`,
 	},

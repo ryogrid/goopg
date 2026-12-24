@@ -1,6 +1,8 @@
 # 0100-0005w — Parent DELETE waits for in-flight child INSERT under FK; RR/Ser raises 40001
 
-**Status:** accepted (2026-05-15, loop 38).
+**Status:** superseded by `../postgres-fdw/10-core-durability-ddl-triggers.md` §19: the
+checks lock the referenced row, and `fkChildWaitForInFlightInsert` is gone. Was accepted
+(2026-05-15, loop 38).
 **Scope:** `internal/executor/operators_fk.go`, `internal/mvcc/manager.go`.
 **Test pin:** `TestFKDelete_RR_RaisesSerializationOnConcurrentChildInsert`,
 `TestFKDelete_RC_CompletesAfterConcurrentChildInsertCommit`

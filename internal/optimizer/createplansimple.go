@@ -458,7 +458,7 @@ func createUniquePlan(p *Path) (Node, outputLayout) {
 			keyCols[i] = pos
 		}
 	}
-	return &DistinctOn{pos: child.Pos(), Child: child, KeyCols: keyCols, schema: child.Output(), Hashed: p.UniqueHashed}, lay
+	return &DistinctOn{pos: child.Pos(), Child: child, KeyCols: keyCols, schema: child.Output(), Hashed: p.UniqueHashed, semiJoin: true}, lay
 }
 
 // createWindowPlan is the PathWindow arm (C-18): emit the path's window

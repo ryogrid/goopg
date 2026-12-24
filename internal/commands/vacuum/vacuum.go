@@ -23,7 +23,7 @@ type Stats struct {
 	Pages  int // blocks visited
 	Live   int // tuples that survived this pass
 	Dead   int // tuples reclaimed (LP_NORMAL -> LP_UNUSED)
-	Frozen int // tuples whose xmin was rewritten to FrozenTransactionID
+	Frozen int // tuples of which an id was frozen
 	// SkippedAllVisible / SkippedAllFrozen count blocks jumped by the VM
 	// skip. Callers must not advance relfrozenxid when SkippedAllVisible > 0
 	// on a non-aggressive pass (vacuumlazy.c skippedallvis guard); all-frozen
@@ -32,24 +32,17 @@ type Stats struct {
 	SkippedAllFrozen  int
 	// SkippedPinned counts blocks a non-aggressive pass left unpruned
 	// because another backend held a pin (no cleanup lock without
-	// waiting; M0145-0008q). Their unfrozen xmins were not examined, so
-	// callers must not advance relfrozenxid when it is > 0, as for
-	// SkippedAllVisible (RelfrozenxidGuarded).
+	// waiting; M0145-0008q). Their ids were read, though.
 	SkippedPinned int
 	OldestXmin        storage.TransactionID
-	NewFrozenXID      storage.TransactionID // lowest unfrozen xmin after this pass (0 if all frozen)
+	// The table's relfrozenxid and relminmxid after a pass with Cutoffs: no
+	// block that was looked at has an older id. Zero if blocks were left out.
+	NewRelFrozenXID storage.TransactionID
+	NewRelMinMXID   multixact.MultiXactId
 	// DeadTIDs is the list of heap (block, offset) pointers that were
 	// reclaimed in this pass. Index vacuum uses these to remove stale
 	// index entries (M0047-0002).
 	DeadTIDs []storage.ItemPointer
-}
-
-// RelfrozenxidGuarded reports whether a pass with this aggressiveness left
-// pages unexamined, so relfrozenxid must not advance: VM-skipped
-// all-visible pages (vacuumlazy.c skippedallvis) and pinned pages it did
-// not wait for.
-func (s Stats) RelfrozenxidGuarded(aggressive bool) bool {
-	return !aggressive && (s.SkippedAllVisible > 0 || s.SkippedPinned > 0)
 }
 
 // VacuumOptions controls optional vacuum behaviours beyond the core dead-tuple
@@ -84,10 +77,12 @@ type VacuumOptions struct {
 	// (vacuumlazy.c:793–800). Anti-wraparound autovacuum and VACUUM (FREEZE)
 	// set this.
 	Aggressive bool
-	// FreezeBelow, when > 0, activates tuple freezing (M0046-0005).
-	// Any tuple with xmin < FreezeBelow is rewritten to FrozenTransactionID
-	// so XID wraparound cannot make it invisible.
-	FreezeBelow storage.TransactionID
+	// IgnoreVisibilityMap scans the blocks that the visibility map says to skip.
+	IgnoreVisibilityMap bool
+	// Cutoffs, when set, activates tuple freezing. MultiXact has the members of
+	// the MultiXactIds.
+	Cutoffs   *Cutoffs
+	MultiXact *multixact.Store
 	// Horizon, when > 0, overrides the dead-tuple reclamation cutoff that
 	// vacuumCore otherwise derives from mgr.OldestXmin(). The VACUUM operator
 	// passes the session-local horizon (mgr.OldestXminForProc) for TEMPORARY
@@ -158,6 +153,12 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		return Stats{}, err
 	}
 	stats := Stats{OldestXmin: horizon}
+	var freeze *freezer
+	left := oldest{}
+	if opts.Cutoffs != nil {
+		freeze = &freezer{cut: *opts.Cutoffs, mxs: opts.MultiXact, rel: rel, running: mgr.IsXIDActive, committed: storage.XidCommitted}
+		left = oldest{freeze.cut.OldestXmin, freeze.cut.OldestMxact}
+	}
 	logPrune := pool.LogHeapPruneOpt()
 	var costSeen map[storage.BlockNumber]bool
 	var costBalance int64
@@ -173,7 +174,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		}
 	}
 	lastNonEmpty := storage.BlockNumber(0)
-	skipping := !opts.Aggressive
+	skipping := !opts.Aggressive && !opts.IgnoreVisibilityMap
 	if p := opts.Progress; p != nil {
 		p.HeapBlksTotal.Store(int64(nBlocks))
 		p.MaxDeadTupleBytes.Store(opts.MaxDeadItemBytes)
@@ -241,12 +242,16 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// goopg's non-aggressive pass does the same under the share lock:
 		// it counts the tuples the prune would keep (reltuples), assumes
 		// the page non-empty for truncation, and neither prunes, freezes
-		// nor sets VM bits. The page's unfrozen xmins go unexamined, so
-		// relfrozenxid does not advance (Stats.SkippedPinned).
+		// nor sets VM bits.
 		if !pool.ConditionalLockForCleanup(slot) {
 			if !opts.Aggressive {
 				slot.RLock()
 				live, lerr := storage.PageCountVacuumLive(page, horizon)
+				if freeze != nil && lerr == nil {
+					var ids oldest
+					ids, _, lerr = freeze.unfrozen(page)
+					left.merge(ids)
+				}
 				slot.RUnlock()
 				pool.Unpin(slot)
 				if lerr != nil {
@@ -324,34 +329,25 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 			p.DeadTupleBytes.Store(deadItemsBytes(stats.DeadTIDs))
 		}
 
-		// Tuple-freeze pass (M0046-0005): rewrite old xmin → FrozenTransactionID.
-		if opts.FreezeBelow > 0 {
-			fs, ferr := storage.PageFreezeOldTuples(page, opts.FreezeBelow)
-			if ferr == nil && fs.Frozen > 0 {
-				// M0080-0001: emit a logical heap-freeze record
-				// when the hook is wired; falls back to MarkDirty
-				// (FPI) for test harnesses without WAL.
+		if freeze != nil {
+			slots, ids, err := freeze.freezePage(page)
+			if err == nil && len(slots) > 0 {
 				if logFrz := pool.LogHeapFreeze(); logFrz != nil {
-					if err := pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
-						return logFrz(rel, blk, page, fs.FrozenSlots, image)
-					}); err != nil {
-						slot.Unlock()
-						pool.Unpin(slot)
-						return stats, err
-					}
+					err = pool.MarkDirtyChangeRecordImage(slot, func(image storage.Page) (storage.LSN, error) {
+						return logFrz(rel, blk, page, slots, image)
+					})
 				} else {
 					pool.MarkDirty(slot)
 				}
 				pageDirty = true
-				stats.Frozen += fs.Frozen
+				stats.Frozen += len(slots)
 			}
-			// Track the minimum unfrozen xmin across all pages for relfrozenxid.
-			if fs.MinUnfrozenXID != 0 {
-				if stats.NewFrozenXID == 0 || storage.XIDPrecedes(fs.MinUnfrozenXID, stats.NewFrozenXID) {
-					stats.NewFrozenXID = fs.MinUnfrozenXID
-				}
+			if err != nil {
+				slot.Unlock()
+				pool.Unpin(slot)
+				return stats, err
 			}
-			_ = pageDirty
+			left.merge(ids)
 		}
 
 		// Record updated free space in FSM (M0046-0003).
@@ -360,8 +356,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		}
 		// Update VM bits (M0046-0004 + probe-audit two-bit extension):
 		// ALL_VISIBLE when every remaining tuple is visible to the horizon;
-		// additionally ALL_FROZEN when the freeze pass ran and every live
-		// tuple sits at-or-below this pass's freeze cutoff.
+		// additionally ALL_FROZEN when no tuple has an id that is not frozen.
 		//
 		// The heap page's PD_ALL_VISIBLE goes with the map's ALL_VISIBLE bit
 		// (M0122-0012 C47): lazy_scan_prune sets it with PageSetAllVisible and
@@ -371,7 +366,7 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// primary's pages the same. A seq scan skips per-tuple visibility on
 		// a page with the bit.
 		if opts.VM != nil {
-			vis := Visibility{VM: opts.VM, OldestXmin: horizon, FreezeBelow: opts.FreezeBelow}
+			vis := Visibility{VM: opts.VM, OldestXmin: horizon}
 			set, dirtied := vis.mark(pool, slot, rel, blk)
 			if !set {
 				if storage.PageClearAllVisible(page) {
@@ -415,6 +410,9 @@ func vacuumCore(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNod
 		// stats.Live / stats.Dead are accumulated in the reclamation pass above.
 	}
 
+	if freeze != nil && stats.SkippedAllVisible == 0 {
+		stats.NewRelFrozenXID, stats.NewRelMinMXID = left.xid, left.multi
+	}
 	if p := opts.Progress; p != nil {
 		p.HeapBlksScanned.Store(int64(nBlocks))
 	}
@@ -621,11 +619,10 @@ func Analyze(pool *storage.Pool, mgr *transam.Manager, rel storage.RelFileNode, 
 }
 
 // Visibility is what decides a page's visibility-map bits: the pass's
-// OldestXmin and freeze cutoff. A nil VM leaves the map alone.
+// OldestXmin. A nil VM leaves the map alone.
 type Visibility struct {
-	VM          *storage.VisibilityMap
-	OldestXmin  storage.TransactionID
-	FreezeBelow storage.TransactionID
+	VM         *storage.VisibilityMap
+	OldestXmin storage.TransactionID
 }
 
 // mark sets the page's all-visible or all-frozen bit if the page qualifies.
@@ -636,7 +633,7 @@ func (v Visibility) mark(pool *storage.Pool, slot *storage.Slot, rel storage.Rel
 	}
 	page := slot.Page()
 	switch {
-	case v.FreezeBelow > 0 && storage.PageAllFrozen(page, v.FreezeBelow):
+	case storage.PageAllFrozen(page):
 		dirtied = setPageAllVisible(pool, slot, page)
 		v.VM.SetAllFrozen(rel, blk)
 	case storage.PageAllVisible(page, v.OldestXmin):
@@ -646,24 +643,6 @@ func (v Visibility) mark(pool *storage.Pool, slot *storage.Slot, rel storage.Rel
 		return false, false
 	}
 	return true, dirtied
-}
-
-// FreezeCutoff is vacuum_get_cutoffs' FreezeLimit: nextXID minus
-// min(minAge, maxAge/2), never past oldestXmin. The arithmetic is modular, as
-// in PG: on a cluster younger than minAge the limit lies before the first
-// transaction and nothing qualifies. P0-E15.
-func FreezeCutoff(nextXID, oldestXmin storage.TransactionID, minAge, maxAge int64) storage.TransactionID {
-	if maxAge > 0 {
-		minAge = min(minAge, maxAge/2)
-	}
-	limit := nextXID - storage.TransactionID(minAge)
-	if limit < storage.FirstNormalTransactionID {
-		limit = storage.FirstNormalTransactionID
-	}
-	if storage.XIDPrecedes(oldestXmin, limit) {
-		limit = oldestXmin
-	}
-	return limit
 }
 
 // setPageAllVisible sets the page's PD_ALL_VISIBLE and dirties it when it was

@@ -357,9 +357,9 @@ func TestVacuumVMSkipAndAllFrozenBits(t *testing.T) {
 
 	// Freeze pass sets ALL_FROZEN (implies visible); subsequent non-
 	// aggressive skips then count as frozen, not merely visible.
-	freezeBelow := xid2 // every live tuple's xmin == xid1 < freezeBelow
+	cut, _ := GetCutoffs(mvccMgr, nil, xid2, xid1, 1, FreezeAges{})
 	st, err = VacuumWithOptions(pool, mvccMgr, rel, VacuumOptions{
-		VM: vm, FreezeBelow: freezeBelow, Aggressive: true,
+		VM: vm, Cutoffs: &cut, Aggressive: true,
 	})
 	if err != nil {
 		t.Fatalf("freeze vacuum: %v", err)
