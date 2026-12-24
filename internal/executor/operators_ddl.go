@@ -16203,41 +16203,6 @@ func logHeapTruncate(ctx *Context, relids []uint32, cascade, restartSeqs bool) e
 	return err
 }
 
-// truncateTableEntry is the per-table state in execTruncate's BFS loop.
-type truncateTableEntry struct {
-	tbl  *catalog.Table
-	only bool
-}
-
-// sortedTruncateTableSet returns the entries of tableSet in deterministic order:
-// tables named in the original TRUNCATE statement first (in statement order),
-// then CASCADE-added tables sorted by lowercased name. This matches PG's
-// deterministic FK-violation error: PG processes relations in range-table order.
-func sortedTruncateTableSet(tableSet map[uint32]*truncateTableEntry, nameOrder map[string]int) []*truncateTableEntry {
-	entries := make([]*truncateTableEntry, 0, len(tableSet))
-	for _, e := range tableSet {
-		entries = append(entries, e)
-	}
-	sort.Slice(entries, func(i, j int) bool {
-		ni := strings.ToLower(entries[i].tbl.Name)
-		nj := strings.ToLower(entries[j].tbl.Name)
-		oi, oki := nameOrder[ni]
-		oj, okj := nameOrder[nj]
-		if oki && okj {
-			return oi < oj
-		}
-		if oki {
-			return true // named in statement → comes first
-		}
-		if okj {
-			return false
-		}
-		// Neither was in the original statement (CASCADE-added) — sort by name.
-		return ni < nj
-	})
-	return entries
-}
-
 // checkSetNamespace is CheckSetNamespace for a relation.
 func checkSetNamespace(tbl *catalog.Table, schema string) error {
 	if tbl.Temp || isTempSchemaName(schema) {
@@ -16266,8 +16231,39 @@ func (o *ddlOp) checkTruncateRel(tbl *catalog.Table) error {
 	return nil
 }
 
-// execTruncate truncates the named relations. tempTables marks an ON COMMIT
-// DELETE ROWS truncate: the FK-check failure then raises PG's temp-specific
+// truncateReferencers is heap_truncate_find_FKs: the tables outside of rels with
+// a foreign key to one of from, by OID. The keys of a partitioned table are those
+// of its partitions, too, on both sides. each gets the tables with the one they
+// refer to.
+func truncateReferencers(im *catalog.InMemory, all, from []*catalog.Table, in map[uint32]bool, each func(ref, to *catalog.Table) error) error {
+	refers := func(ref, to *catalog.Table) bool {
+		for ; ref != nil; ref = partitionParentTable(im, ref) {
+			for _, fk := range ref.ForeignKeys {
+				for t := to; t != nil; t = partitionParentTable(im, t) {
+					if fk.References(t) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	for _, ref := range all {
+		if in[ref.OID] {
+			continue
+		}
+		if i := slices.IndexFunc(from, func(to *catalog.Table) bool { return refers(ref, to) }); i >= 0 {
+			if err := each(ref, from[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// execTruncate is ExecuteTruncate and ExecuteTruncateGuts. tempTables marks an
+// ON COMMIT DELETE ROWS truncate (heap_truncate): it takes the named relations
+// only, fires no triggers, and the FK-check failure raises PG's temp-specific
 // message (heap_truncate_check_FKs tempTables branch, catalog/heap.c:3738)
 // instead of the generic truncate error. M0134-0072.
 func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
@@ -16275,236 +16271,163 @@ func (o *ddlOp) execTruncate(s *parser.TruncateStmt, tempTables bool) error {
 		return &ExecError{Code: "XX000", Pos: s.Pos(), Message: "TRUNCATE requires Pool in Context"}
 	}
 	im, hasIM := o.ctx.Catalog.(*catalog.InMemory)
+	cascade := s.Behavior == parser.DropCascade
 
-	// Build the initial set of tables (OID → table pointer).
-	tableSet := make(map[uint32]*truncateTableEntry) // deduplicated by OID
+	// check is truncate_check_rel. An unprivileged TRUNCATE fails before it
+	// waits for a lock (RangeVarCallbackForTruncate); children are checked with
+	// their parent only.
+	check := func(tbl *catalog.Table, privilege bool) error {
+		if err := o.checkTruncateRel(tbl); err != nil {
+			return err
+		}
+		if privilege && o.ctx.NonSuperuserRole != "" && !dmlPrivilegePermitted(o.ctx, tbl, "TRUNCATE") {
+			kind := "table"
+			if tbl.ForeignServerName != "" {
+				kind = "foreign table"
+			}
+			return &ExecError{Code: "42501", Pos: s.Pos(), Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name)}
+		}
+		return checkForeignTruncate(o.ctx, tbl)
+	}
+
+	var rels []*catalog.Table
+	in := map[uint32]bool{}
+	add := func(tbl *catalog.Table) {
+		rels, in[tbl.OID] = append(rels, tbl), true
+	}
 	for i, name := range s.Names {
 		tbl, ok := o.lookupTableWithSearch(name)
 		if !ok {
 			return &ExecError{Code: "42P01", Pos: s.Pos(), Message: fmt.Sprintf("relation %q does not exist", name.String())}
 		}
-		if err := o.checkTruncateRel(tbl); err != nil {
+		if err := check(tbl, true); err != nil {
 			return err
 		}
-		only := len(s.Only) > i && s.Only[i]
-		if _, exists := tableSet[tbl.OID]; !exists {
-			tableSet[tbl.OID] = &truncateTableEntry{tbl: tbl, only: only}
+		if in[tbl.OID] {
+			continue
 		}
-	}
-
-	// Privilege check (M0118-0008, truncate-conflict). When the session is
-	// running as a non-superuser role (SET ROLE), TRUNCATE on each explicitly
-	// named relation requires the TRUNCATE privilege (the owner's implicit one
-	// counts, truncate_check_perms). This runs BEFORE any lock is acquired so
-	// an unprivileged TRUNCATE fails immediately instead of waiting for a
-	// conflicting lock — matching PostgreSQL's pre-lock ACL check.
-	if o.ctx.NonSuperuserRole != "" {
-		for _, name := range s.Names {
-			tbl, ok := o.lookupTableWithSearch(name)
-			if !ok {
-				continue
-			}
-			if !dmlPrivilegePermitted(o.ctx, tbl, "TRUNCATE") {
-				kind := "table"
-				if tbl.ForeignServerName != "" {
-					kind = "foreign table"
-				}
-				return &ExecError{
-					Code:    "42501",
-					Pos:     s.Pos(),
-					Message: fmt.Sprintf("permission denied for %s %s", kind, tbl.Name),
-				}
-			}
-		}
-	}
-
-	for _, entry := range tableSet {
-		if err := checkForeignTruncate(o.ctx, entry.tbl, entry.only); err != nil {
+		// The lock is held to the end of the transaction: until then the new
+		// files may still go away again. M0118-0008.
+		if err := o.ctx.lockForRewrite(tbl); err != nil {
 			return err
 		}
+		add(tbl)
+		switch only := i < len(s.Only) && s.Only[i]; {
+		case tempTables:
+		case !only:
+			for _, child := range o.truncateChildren(tbl) {
+				if in[child.OID] {
+					continue
+				}
+				if err := check(child, false); err != nil {
+					return err
+				}
+				if err := o.ctx.lockForRewrite(child); err != nil {
+					return err
+				}
+				add(child)
+			}
+		case len(tbl.PartitionKey) > 0:
+			return &ExecError{
+				Code:    "42809",
+				Pos:     s.Pos(),
+				Message: "cannot truncate only a partitioned table",
+				Hint:    "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.",
+			}
+		}
 	}
 
-	// Build a lookup from lowercased name → position in s.Names so the
-	// deterministic sort preserves statement order (PG behaviour).
-	nameOrder := make(map[string]int, len(s.Names))
-	for i, n := range s.Names {
-		nameOrder[strings.ToLower(n.Name)] = i
-	}
-
-	// FK constraint check / CASCADE expansion.
-	// For each table in the set, find all tables (not in the set) that have an FK
-	// pointing to it. If behavior is CASCADE, expand the set and emit NOTICEs.
-	// Otherwise fail with "cannot truncate a table referenced in a foreign key constraint".
 	if hasIM {
-		allTables := im.AllTables(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
-		// Process in a BFS loop because CASCADE expansion may introduce new referencing tables.
-		for {
-			expanded := false
-			// sortedTruncateTableSet returns entries in deterministic order:
-			// statement order for originally-named tables, then by name.
-			entries := sortedTruncateTableSet(tableSet, nameOrder)
-			for _, entry := range entries {
-				tbl := entry.tbl
-				for _, other := range allTables {
-					if _, inSet := tableSet[other.OID]; inSet {
-						continue // already in set
-					}
-					for _, fk := range other.ForeignKeys {
-						// It may also refer to a table that tbl is a partition of.
-						matched := false
-						for t := tbl; t != nil && !matched; t = partitionParentTable(im, t) {
-							matched = fk.References(t)
-						}
-						if !matched {
-							continue
-						}
-						// other references tbl (or its partition parent) and is not in the truncation set.
-						if s.Behavior == parser.DropCascade {
-							tableSet[other.OID] = &truncateTableEntry{tbl: other, only: false}
-							o.ctx.AddNotice(fmt.Sprintf("truncate cascades to table %q", other.Name))
-							expanded = true
-						} else if tempTables {
-							// ON COMMIT DELETE ROWS truncate hitting an FK from a
-							// differently-ON-COMMIT table: PG's temp-specific
-							// message (heap_truncate_check_FKs tempTables branch,
-							// catalog/heap.c:3738) — no HINT, unlike the generic
-							// case. M0134-0072.
-							return &ExecError{
-								Code:    "0A000",
-								Pos:     s.Pos(),
-								Message: "unsupported ON COMMIT and foreign key combination",
-								Detail:  fmt.Sprintf("Table %q references %q, but they do not have the same ON COMMIT setting.", other.Name, tbl.Name),
-							}
-						} else {
-							return &ExecError{
-								Code:    "0A000",
-								Pos:     s.Pos(),
-								Message: "cannot truncate a table referenced in a foreign key constraint",
-								Detail:  fmt.Sprintf("Table %q references %q.", other.Name, tbl.Name),
-								Hint:    fmt.Sprintf("Truncate table %q at the same time, or use TRUNCATE ... CASCADE.", other.Name),
-							}
-						}
-					}
+		all := im.UserRelations(catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid))
+		slices.SortFunc(all, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
+		for from := rels; cascade && len(from) > 0; {
+			var refs []*catalog.Table
+			_ = truncateReferencers(im, all, from, in, func(ref, _ *catalog.Table) error {
+				refs = append(refs, ref)
+				return nil
+			})
+			for _, ref := range refs {
+				if err := o.ctx.lockForRewrite(ref); err != nil {
+					return err
 				}
+				o.ctx.AddNotice(fmt.Sprintf("truncate cascades to table %q", ref.Name))
+				if err := check(ref, true); err != nil {
+					return err
+				}
+				add(ref)
 			}
-			if !expanded {
-				break
-			}
+			from = refs
 		}
-
-		// When CASCADE is used, also emit NOTICEs for partition/inheritance
-		// children of CASCADE-added tables (children not explicitly listed).
-		// BFS until stable so grandchildren are covered too.
-		if s.Behavior == parser.DropCascade {
-			for {
-				expanded := false
-				for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-					// Exclude other-session temp inheritance children from CASCADE
-					// expansion (RELATION_IS_OTHER_TEMP). Design 0118-0036.
-					children := append(im.PartitionChildren(entry.tbl.OID, catalog.NamespaceDBOid(entry.tbl.DBOid)),
-						catalog.AccessibleInheritanceChildren(im.InheritanceChildren(entry.tbl.OID, catalog.NamespaceDBOid(entry.tbl.DBOid)), sessionTempOwner(o.ctx))...)
-					for _, child := range children {
-						if _, inSet := tableSet[child.OID]; inSet {
-							continue
-						}
-						tableSet[child.OID] = &truncateTableEntry{tbl: child, only: false}
-						o.ctx.AddNotice(fmt.Sprintf("truncate cascades to table %q", child.Name))
-						expanded = true
-					}
-				}
-				if !expanded {
-					break
-				}
-			}
-		}
-
-		// Also validate: TRUNCATE ONLY on a partitioned table is not allowed.
-		for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-			if entry.only && len(entry.tbl.PartitionKey) > 0 {
+		if err := truncateReferencers(im, all, rels, in, func(ref, to *catalog.Table) error {
+			if tempTables {
 				return &ExecError{
 					Code:    "0A000",
 					Pos:     s.Pos(),
-					Message: "cannot truncate only a partitioned table",
-					Hint:    "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.",
+					Message: "unsupported ON COMMIT and foreign key combination",
+					Detail:  fmt.Sprintf("Table %q references %q, but they do not have the same ON COMMIT setting.", ref.Name, to.Name),
 				}
 			}
+			return &ExecError{
+				Code:    "0A000",
+				Pos:     s.Pos(),
+				Message: "cannot truncate a table referenced in a foreign key constraint",
+				Detail:  fmt.Sprintf("Table %q references %q.", ref.Name, to.Name),
+				Hint:    fmt.Sprintf("Truncate table %q at the same time, or use TRUNCATE ... CASCADE.", ref.Name),
+			}
+		}); err != nil {
+			return err
 		}
 	}
 
-	// TRUNCATE takes an AccessExclusiveLock on every target relation (PG
-	// AlterTableGetLockLevel / ExecuteTruncate). Held to commit inside an
-	// explicit transaction so a concurrent scan of the parent (AccessShareLock)
-	// blocks until the TRUNCATE transaction commits (inherit-temp's last two
-	// permutations: s2_select_p on inh_parent blocks while s2_select_c on its
-	// own temp child proceeds — design 0118-0037). In autocommit it is held to
-	// the commit, too: until then the new files may still go away again. The
-	// partitions and children are locked with their parent. M0118-0008.
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		targets := []*catalog.Table{entry.tbl}
-		if !entry.only {
-			targets = append(targets, o.truncateChildren(entry.tbl, true)...)
-		}
-		for _, tbl := range targets {
-			if err := o.ctx.lockForRewrite(tbl); err != nil {
+	if !tempTables {
+		for _, tbl := range rels {
+			if err := fireStatementTriggers(o.ctx, tbl, "before", "truncate"); err != nil {
 				return err
 			}
 		}
 	}
 
-	// Fire BEFORE TRUNCATE FOR EACH STATEMENT triggers on all tables.
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := fireStatementTriggers(o.ctx, entry.tbl, "before", "truncate"); err != nil {
+	var logged []uint32
+	for _, tbl := range rels {
+		if relationIsLogicallyLogged(tbl) {
+			logged = append(logged, tbl.OID)
+		}
+		if len(tbl.PartitionKey) > 0 || tbl.ForeignServerName != "" {
+			continue // without storage
+		}
+		truncate := o.truncateToNewFile
+		if tempTables {
+			truncate = o.truncateTempInPlace
+		}
+		if err := truncate(tbl); err != nil {
 			return err
 		}
+		recordRelTruncate(o.ctx, tbl.OID)
 	}
-
-	if err := truncateForeign(o.ctx, sortedTruncateTableSet(tableSet, nameOrder), s.Behavior == parser.DropCascade, s.RestartIdentity); err != nil {
+	if err := truncateForeign(o.ctx, rels, cascade, s.RestartIdentity); err != nil {
 		return err
 	}
 
-	// Truncate all tables (and their partition children unless ONLY).
-	var loggedRelids []uint32
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := o.truncateTableAndPartitions(entry.tbl, s.Pos(), entry.only, tempTables, &loggedRelids); err != nil {
-			return err
-		}
-	}
-	if err := logHeapTruncate(o.ctx, loggedRelids, s.Behavior == parser.DropCascade, s.RestartIdentity); err != nil {
-		return err
-	}
-
-	// Cumulative relation stats: a TRUNCATE forgets the relation's live/dead
-	// counts and resets the in-transaction insert/update/delete counters
-	// (pgstat_count_truncate). Recorded after the physical truncate succeeds.
-	// M0118-0009 (`stats`, rung 7; design 0118-0131).
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if entry.tbl.ForeignServerName != "" {
-			continue
-		}
-		recordRelTruncate(o.ctx, entry.tbl.OID)
-	}
-
-	// RESTART IDENTITY: reset sequences for all truncated tables.
 	if s.RestartIdentity {
-		sess, isBas := o.ctx.Session.(*BasicSession)
-		inExplicitTx := isBas && sess.InExplicitTransaction()
-		seqDBOid := catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid)
-		for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-			var restore *BasicSession
-			if inExplicitTx {
-				restore = sess
+		var restore *BasicSession
+		if sess, ok := o.ctx.Session.(*BasicSession); ok && sess.InExplicitTransaction() {
+			restore = sess
+		}
+		for _, tbl := range rels {
+			restartTruncatedSequences(o.ctx, tbl, catalog.NamespaceDBOid(o.ctx.CurrentDatabaseOid), restore)
+		}
+	}
+	if err := logHeapTruncate(o.ctx, logged, cascade, s.RestartIdentity); err != nil {
+		return err
+	}
+
+	if !tempTables {
+		for _, tbl := range rels {
+			if err := fireStatementTriggers(o.ctx, tbl, "after", "truncate"); err != nil {
+				return err
 			}
-			restartTruncatedSequences(o.ctx, entry.tbl, seqDBOid, restore)
 		}
 	}
-
-	// Fire AFTER TRUNCATE FOR EACH STATEMENT triggers on all tables.
-	for _, entry := range sortedTruncateTableSet(tableSet, nameOrder) {
-		if err := fireStatementTriggers(o.ctx, entry.tbl, "after", "truncate"); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 
@@ -16647,63 +16570,29 @@ func (o *ddlOp) dropOnCommitTable(name parser.ObjectName, tbl *catalog.Table) er
 	return o.dropTableByRef(name, tbl)
 }
 
-// truncateTableAndPartitions truncates a single table's heap + indexes and
-// recursively cascades to all partition descendants. This matches PostgreSQL's
-// TRUNCATE behaviour where a partitioned table implicitly truncates every leaf.
-// M0097-0028 fix: without recursion, TRUNCATE on a multi-level partitioned
-// table left data in grandchild partitions, causing subsequent tests to see
-// stale rows.
-func (o *ddlOp) truncateTableAndPartitions(tbl *catalog.Table, pos int, only, tempTables bool, logged *[]uint32) error {
-	if relationIsLogicallyLogged(tbl) {
-		*logged = append(*logged, tbl.OID)
-	}
-	if !only {
-		for _, child := range o.truncateChildren(tbl, false) {
-			if err := o.truncateTableAndPartitions(child, pos, false, tempTables, logged); err != nil {
-				return err
-			}
-		}
-	}
-	// PG's ExecuteTruncateGuts skips partitioned parents: "Skip partitioned
-	// tables as there is nothing to do" (tablecmds.c:2148-2150). They have no
-	// storage of their own.
-	if len(tbl.PartitionKey) > 0 || tbl.ForeignServerName != "" {
-		return nil
-	}
-	if tempTables {
-		return o.truncateTempInPlace(tbl)
-	}
-	return o.truncateToNewFile(tbl)
-}
-
-// truncateChildren lists the partitions and inheritance children a TRUNCATE of
-// tbl reaches; all of them with deep, else the next level.
-func (o *ddlOp) truncateChildren(tbl *catalog.Table, deep bool) []*catalog.Table {
+// truncateChildren is find_all_inheritors for TRUNCATE of tbl: its partitions
+// and inheritance children of all levels, level by level.
+func (o *ddlOp) truncateChildren(tbl *catalog.Table) []*catalog.Table {
 	im, ok := o.ctx.Catalog.(*catalog.InMemory)
 	if !ok {
 		return nil
 	}
-	var out []*catalog.Table
-	for _, child := range im.PartitionChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)) {
-		// A partition pending detach (incomplete DETACH … CONCURRENTLY) is
-		// no longer logically part of the parent: TRUNCATE on the parent
-		// must not touch it. Mirrors PG's find_all_inheritors omitting
-		// inhdetachpending children. M0118-0008
+	tree, seen := []*catalog.Table{tbl}, map[uint32]bool{tbl.OID: true}
+	for i := 0; i < len(tree); i++ {
+		dbOid := catalog.NamespaceDBOid(tree[i].DBOid)
+		// A partition pending detach is no longer part of the parent
 		// (detach-partition-concurrently-3).
-		if child.DetachPendingEpoch == 0 {
-			out = append(out, child)
+		children := slices.DeleteFunc(slices.Clone(im.PartitionChildren(tree[i].OID, dbOid)), func(c *catalog.Table) bool { return c.DetachPendingEpoch != 0 })
+		// Temporary children of other sessions are left out (RELATION_IS_OTHER_TEMP).
+		children = append(children, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tree[i].OID, dbOid), sessionTempOwner(o.ctx))...)
+		slices.SortFunc(children, func(a, b *catalog.Table) int { return cmp.Compare(a.OID, b.OID) })
+		for _, c := range children {
+			if !seen[c.OID] {
+				tree, seen[c.OID] = append(tree, c), true
+			}
 		}
 	}
-	// Drop other-session temp inheritance children (RELATION_IS_OTHER_TEMP):
-	// TRUNCATE inh_parent must not touch another backend's temp child.
-	// Design 0118-0036 (M0118-0008 inherit-temp).
-	out = append(out, catalog.AccessibleInheritanceChildren(im.InheritanceChildren(tbl.OID, catalog.NamespaceDBOid(tbl.DBOid)), sessionTempOwner(o.ctx))...)
-	if deep {
-		for _, child := range out[:len(out):len(out)] {
-			out = append(out, o.truncateChildren(child, true)...)
-		}
-	}
-	return out
+	return tree[1:]
 }
 
 // truncateTempInPlace is heap_truncate, the ON COMMIT DELETE ROWS truncation:

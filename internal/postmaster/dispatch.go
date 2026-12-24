@@ -476,6 +476,7 @@ func (s *Server) dispatchSimpleQueryViaExecutor(ctx context.Context, r *libpq.Fr
 	// rejects it as well.
 	if own.open && len(stmts) == 1 {
 		ectx.PLpgSQLCommitChain = own.chain
+		ectx.CommitBetweenRelations = own.betweenRelations(stmts[0])
 	}
 
 	// Update pg_stat_activity before dispatching.

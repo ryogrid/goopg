@@ -279,6 +279,7 @@ func (s *Server) executeExtendedQueryViaExecutor(ctx context.Context, w *libpq.F
 	// the simple path.
 	if own.open && !sess.InTransactionBlock() {
 		ectx.PLpgSQLCommitChain = own.chain
+		ectx.CommitBetweenRelations = own.betweenRelations(stmt)
 	}
 	ectx.Snap = snap
 	own.wireStatementLocks(ectx, lockEpoch)

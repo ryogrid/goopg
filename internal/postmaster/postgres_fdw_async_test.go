@@ -16,9 +16,6 @@ const fdwAsyncFile = "testdata/postgres_fdw_async.txt"
 
 // fdwAsyncDiffers is like fdwScanDiffers.
 var fdwAsyncDiffers = differs(map[string][]string{
-	"each partition is analyzed in the transaction of the statement": {
-		`ANALYZE async_pt`,
-	},
 	"foreign partitions are not joined one by one": {
 		`\plan INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
 		`INSERT INTO join_tbl SELECT * FROM async_pt t1, async_pt t2 WHERE t1.a = t2.a AND t1.b = t2.b AND t1.b % 100 = 0`,
