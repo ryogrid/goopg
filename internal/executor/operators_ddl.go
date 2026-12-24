@@ -3790,12 +3790,12 @@ func (o *ddlOp) execCreateTable(s *parser.CreateTableStmt) (retErr error) {
 			o.ctx.AddNoticeFields("42P07", fmt.Sprintf("relation \"%s\" already exists, skipping", s.Name.Name), "", "")
 			return nil
 		}
-		if err := columnTypeNames(o.ctx, s); err != nil { // transformCreateStmt comes first
+		if err := checkColumnTypes(o.ctx, s); err != nil { // transformCreateStmt comes first
 			return err
 		}
 		return &ExecError{Code: "42P07", Pos: s.Pos(), Message: fmt.Sprintf("relation \"%s\" already exists", s.Name.Name)}
 	}
-	if err := columnTypeNames(o.ctx, s); err != nil {
+	if err := checkColumnTypes(o.ctx, s); err != nil {
 		return err
 	}
 	if s.IfNotExists {
@@ -26079,7 +26079,7 @@ func (o *ddlOp) execAlterColumnType(tbl *catalog.Table, act parser.AlterTableAct
 
 	oldCatalogType := tbl.Columns[colIdx].Type
 	// ATPrepAlterColumnType: USAGE on the new type (M0148-0001j3).
-	if err := columnTypeName(o.ctx, act.NewType); err != nil {
+	if err := checkColumnType(o.ctx, act.NewType); err != nil {
 		return err
 	}
 	if err := o.checkTypeFor(tbl.Temp, act.NewType.Name); err != nil {
