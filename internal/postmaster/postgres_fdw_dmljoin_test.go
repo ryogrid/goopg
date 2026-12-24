@@ -9,17 +9,9 @@ import (
 // fdwDMLJoinDiffers is like fdwScanDiffers. A step of \changes, which shows what
 // a statement did to the remote tables, must never be here.
 var fdwDMLJoinDiffers = differs(map[string][]string{
-	"a subquery or a view in FROM takes no number of its own": {
-		`\plan DELETE FROM t1 USING vj WHERE t1.id = vj.id RETURNING vj.*, t1.id`,
-		`DELETE FROM t1 USING vj WHERE t1.id = vj.id RETURNING vj.*, t1.id`,
-	},
 	"a RIGHT or FULL join is not made an anti join": {
 		`\plan DELETE FROM t1 USING (SELECT x.id FROM t2 x FULL JOIN t3 y ON x.id = y.id WHERE y.id IS NULL) s WHERE t1.id = s.id`,
 		`DELETE FROM t1 USING (SELECT x.id FROM t2 x FULL JOIN t3 y ON x.id = y.id WHERE y.id IS NULL) s WHERE t1.id = s.id`,
-	},
-	"the joins that the server is asked about come in another order": {
-		`\plan UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
-		`UPDATE t1 SET b = d FROM t2 JOIN t3 ON t2.w = t3.id WHERE t1.id = t2.id RETURNING d, w, t1.id`,
 	},
 	"goopg groups on the server here": {
 		`\plan DELETE FROM t1 USING (SELECT max(id) AS m FROM t2 GROUP BY a) s WHERE t1.id = s.m RETURNING s.m, t1.id`,

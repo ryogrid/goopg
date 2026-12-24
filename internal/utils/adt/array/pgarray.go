@@ -315,7 +315,7 @@ func RenderTextStyled(elemName string, payload []byte, st OutputStyle) (string, 
 	}
 	off := 0
 	var failed error
-	text := shape.render(ElemDelim(elemName), func(sb *strings.Builder, i int) {
+	text := shape.Render(ElemDelim(elemName), func(sb *strings.Builder, i int) {
 		if failed != nil {
 			return
 		}

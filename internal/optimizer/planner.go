@@ -2494,7 +2494,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// C-07: `standard_qp_callback` runs here for the same reason
 		// `preprocess_limit` does — before `query_planner` builds a rel.
 		ctx.setQueryPathkeys(s)
-		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(s, cat), selectListColumns(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -2654,7 +2654,7 @@ func planSelectWithSettings(s *parser.SelectStmt, cat catalog.Catalog, plannerSe
 		// the convergent block above — C-17.)
 		// C-07: as in the `*Filter` arm above.
 		ctx.setQueryPathkeys(s)
-		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(s, cat), selectListColumns(s)
+		ctx.target, ctx.selectColumns = ctx.scanJoinTarget(change.computedByScan(s), cat), selectListColumns(s)
 		ctx.neededCols, ctx.neededColsKnown = neededColumnNames(s)
 		ctx.outputCols, ctx.outputColsKnown = outputColumnNames(s)
 		addPulledBodyColumnNames(ctx)
@@ -7445,7 +7445,7 @@ func planSubqueryItem(rv parser.RangeVar, cat catalog.Catalog, sourceIdx int16, 
 		// shared.
 		inner = projectWithSchema(p, schema)
 		if !appendrelSubquery {
-			markForeignLeavesOf(p, sourceIdx, schema)
+			markForeignLeavesOf(p, sourceIdx, cmp.Or(rv.Alias, rv.Name), schema)
 		}
 	} else if !appendrelSubquery && !sameNames(inner.Output(), schema) {
 		inner = &Project{pos: rv.Pos(), Child: inner, Targets: columnRefsOf(inner.Output()), schema: schema}
@@ -21282,7 +21282,10 @@ func resolveExprNode(e parser.Expr, ctx *resolveContext) (Expr, error) {
 		case parser.OpEq, parser.OpNe, parser.OpLt, parser.OpLe, parser.OpGt, parser.OpGe:
 			l, r = coerceComparisonOperands(l, r)
 			lt, rt := exprType(l), exprType(r)
-			if lt.Name == "name" && rt.Name != "name" && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
+			if isArrayType(lt) || isArrayType(rt) {
+				// The analyzer has converted the literal; its type is not text and
+				// not a user's, and a cast of the column would hide its indexes.
+			} else if lt.Name == "name" && rt.Name != "name" && isTextLikePlannerType(rt.Name) && commonTypeCanonical(rt.Name) != "bpchar" {
 				r = &CastExpr{pos: x.Pos(), Operand: r, TargetType: "name"}
 			} else if rt.Name == "name" && lt.Name != "name" && isTextLikePlannerType(lt.Name) && commonTypeCanonical(lt.Name) != "bpchar" {
 				l = &CastExpr{pos: x.Pos(), Operand: l, TargetType: "name"}

@@ -1195,3 +1195,48 @@ SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y
   s1: FETCH 100 FROM c1
   s1: CLOSE c1
   s1: COMMIT TRANSACTION
+# the members of an equivalence class: the conditions of JOIN/ON come before those of WHERE
+\plan SELECT 1 FROM t1 x, t2 y JOIN t3 z ON y.id = z.id WHERE x.id = y.id
+  = Foreign Scan
+  =   Relations: ((public.t1 x) INNER JOIN (public.t2 y)) INNER JOIN (public.t3 z)
+  =   Remote SQL: SELECT NULL FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r3 ON (((r2.id = r3.id))))
+\plan SELECT 1 FROM t1 x JOIN t2 y ON x.id = y.id JOIN t3 z ON y.id = z.id WHERE x.id = z.id
+  = Foreign Scan
+  =   Relations: ((public.t1 x) INNER JOIN (public.t2 y)) INNER JOIN (public.t3 z)
+  =   Remote SQL: SELECT NULL FROM ((public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)))) INNER JOIN public.t3 r4 ON (((r1.id = r4.id))))
+\plan SELECT 1 FROM t1 x, (t2 y JOIN t3 z ON y.id = z.id) JOIN t2 w ON w.id = y.id WHERE x.id = w.id
+  = Merge Join
+  =   Merge Cond: (y.id = z.id)
+  =   ->  Sort
+  =         Sort Key: x.id
+  =         ->  Foreign Scan
+  =               Relations: (public.t1 x) INNER JOIN (public.t2 y)
+  =               Remote SQL: SELECT r1.id, r2.id FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id))))
+  =   ->  Sort
+  =         Sort Key: z.id
+  =         ->  Foreign Scan
+  =               Relations: (public.t3 z) INNER JOIN (public.t2 w)
+  =               Remote SQL: SELECT r3.id, r5.id FROM (public.t3 r3 INNER JOIN public.t2 r5 ON (((r3.id = r5.id))))
+# two columns of one relation in a class
+\plan SELECT 1 FROM t1 x, (SELECT y.id FROM t2 y JOIN t3 z ON y.id = z.id WHERE y.id = z.a) s WHERE x.id = s.id AND x.a = s.id
+  = Foreign Scan
+  =   Relations: ((public.t1 x) INNER JOIN (public.t2 y)) INNER JOIN (public.t3 z)
+  =   Remote SQL: SELECT NULL FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)) AND ((r1.id = r1.a)))) INNER JOIN public.t3 r4 ON (((r3.id = r4.id)) AND ((r4.id = r4.a))))
+SELECT x.b FROM t1 x, (SELECT y.id FROM t2 y JOIN t3 z ON y.id = z.id WHERE y.id = z.a) s WHERE x.id = s.id AND x.a = s.id
+  = b2
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.b FROM ((public.t1 r1 INNER JOIN public.t2 r3 ON (((r1.id = r3.id)) AND ((r1.id = r1.a)))) INNER JOIN public.t3 r4 ON (((r3.id = r4.id)) AND ((r4.id = r4.a))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION
+\plan SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
+  = Foreign Scan
+  =   Relations: (public.t1 x) INNER JOIN (public.t2 y)
+  =   Remote SQL: SELECT r1.a, r2.c FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.id = r1.a))))
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
+  = 2|c1
+  s1: START TRANSACTION ISOLATION LEVEL REPEATABLE READ
+  s1: DECLARE c1 CURSOR FOR SELECT r1.a, r2.c FROM (public.t1 r1 INNER JOIN public.t2 r2 ON (((r1.id = r2.id)) AND ((r1.id = r1.a))))
+  s1: FETCH 100 FROM c1
+  s1: CLOSE c1
+  s1: COMMIT TRANSACTION

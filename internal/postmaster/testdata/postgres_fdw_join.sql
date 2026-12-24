@@ -152,3 +152,12 @@ SELECT x.id FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id IN (SELECT r.id FROM t
 SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7)
 SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y.id = (SELECT 8)
 SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.id = (SELECT 7) AND y.a < (SELECT 100) AND x.id < (SELECT 8)
+# the members of an equivalence class: the conditions of JOIN/ON come before those of WHERE
+\plan SELECT 1 FROM t1 x, t2 y JOIN t3 z ON y.id = z.id WHERE x.id = y.id
+\plan SELECT 1 FROM t1 x JOIN t2 y ON x.id = y.id JOIN t3 z ON y.id = z.id WHERE x.id = z.id
+\plan SELECT 1 FROM t1 x, (t2 y JOIN t3 z ON y.id = z.id) JOIN t2 w ON w.id = y.id WHERE x.id = w.id
+# two columns of one relation in a class
+\plan SELECT 1 FROM t1 x, (SELECT y.id FROM t2 y JOIN t3 z ON y.id = z.id WHERE y.id = z.a) s WHERE x.id = s.id AND x.a = s.id
+SELECT x.b FROM t1 x, (SELECT y.id FROM t2 y JOIN t3 z ON y.id = z.id WHERE y.id = z.a) s WHERE x.id = s.id AND x.a = s.id
+\plan SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
+SELECT x.a, y.c FROM t1 x JOIN t2 y ON x.id = y.id WHERE x.a = x.id
