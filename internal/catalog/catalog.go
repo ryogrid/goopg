@@ -2381,8 +2381,7 @@ type TableStats struct {
 	AvgWidth float64       `json:"avg_width,omitempty"`
 	Columns  []ColumnStats `json:"columns,omitempty"`
 	// InhColumns are the statistics of the inheritance tree below the relation
-	// (pg_statistic.stainherit). ANALYZE takes them only of a tree with a
-	// foreign member; nothing but pg_stats reads them.
+	// (pg_statistic.stainherit), which a scan with the children uses.
 	InhColumns []ColumnStats `json:"-"`
 	// Analyzed records that a VACUUM or ANALYZE cycle has run on this
 	// relation, i.e. that RowCount/Pages are MEASURED values (possibly a
@@ -8969,6 +8968,9 @@ func (c *InMemory) PGClassRowsForDBOid(dbOid uint32) [][]string {
 		reltuples := "-1"
 		if t.Stats != nil && t.Stats.Analyzed {
 			relpages = strconv.Itoa(t.Stats.Pages)
+			if t.PartitionMethod != "" {
+				relpages = "-1" // do_analyze_rel: it has no storage
+			}
 			reltuples = strconv.FormatInt(t.Stats.RowCount, 10)
 		}
 		replIdent := ReplIdentOrDefault(t.ReplicaIdentity) // relreplident (DU-002 slice 305)

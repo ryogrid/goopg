@@ -218,7 +218,7 @@ func (s *searchCtx) examineJoinVar(key Expr, relids RelSet) joinVarStats {
 	info := s.relInfos[i]
 	v.tuples = float64(info.baseRows)
 	v.rows = float64(info.filteredRows)
-	v.stats = columnStatsByName(info.table, cr.Name)
+	v.stats = columnStatsByName(info.statistics(), cr.Name)
 	v.probe = s.relProbe(i, cr.Name)
 	// M0146-0009e: a derived leaf resolves `ok` through its binding's
 	// synthetic catalog.Table, but that table carries no statistics —
@@ -900,7 +900,7 @@ func (s *searchCtx) orArmRangeSelectivity(g *orArmRange) float64 {
 	}
 	s2 := g.hi + g.lo - 1.0
 	if i, ok := s.relPosForSource(g.col.SourceTableIdx); ok && s.relInfos[i].table != nil {
-		if stats := columnStatsByName(s.relInfos[i].table, g.col.Name); stats != nil {
+		if stats := columnStatsByName(s.relInfos[i].statistics(), g.col.Name); stats != nil {
 			s2 += stats.NullFrac
 		}
 	}
@@ -1005,7 +1005,7 @@ func (s *searchCtx) orEqualitySelectivity(bo *BinaryOp) (float64, bool) {
 	if !ok || s.relInfos[i].table == nil {
 		return defaultUnhandledClauseSel, true
 	}
-	stats := columnStatsByName(s.relInfos[i].table, col.Name)
+	stats := columnStatsByName(s.relInfos[i].statistics(), col.Name)
 	sel := eqSelectivityForColumn(stats, val, float64(s.relInfos[i].baseRows), col.Type.Name)
 	if bo.Op == parser.OpNe {
 		// `1 - eq` inherits the equality's flag, as the `OpNe` arm of
@@ -1043,7 +1043,7 @@ func (s *searchCtx) orRangeSelectivity(bo *BinaryOp) (float64, bool) {
 	if !ok || s.relInfos[i].table == nil {
 		return defaultIneqJoinSel, true
 	}
-	stats := columnStatsByName(s.relInfos[i].table, col.Name)
+	stats := columnStatsByName(s.relInfos[i].statistics(), col.Name)
 	if sel, measured := rangeOpSelectivityStats(op, col, val, stats, float64(s.relInfos[i].baseRows), s.relProbe(i, col.Name)); measured {
 		return sel, false
 	}
@@ -1092,7 +1092,7 @@ func (s *searchCtx) orInListSelectivity(e *InExpr) (float64, bool) {
 	if !ok || s.relInfos[i].table == nil {
 		return decline()
 	}
-	stats := columnStatsByName(s.relInfos[i].table, cr.Name)
+	stats := columnStatsByName(s.relInfos[i].statistics(), cr.Name)
 	if stats == nil {
 		return decline()
 	}
@@ -1715,5 +1715,5 @@ func (s *searchCtx) relProbe(i int, col string) endpointProbe {
 	if info.table == nil || info.leafTuples > 0 {
 		return nil
 	}
-	return actualRangeProbe(info.table, col)
+	return actualRangeProbe(info.statistics(), col)
 }
