@@ -2357,6 +2357,9 @@ func (o *joinOp) Close() error {
 	if o.plan.BuildLeft {
 		outer, inner = inner, outer // the hashed input is PostgreSQL's inner one
 	}
+	if o.plan.Algo == optimizer.JoinAlgoMerge {
+		outer, inner = inner, outer // ExecEndMergeJoin ends the inner one first
+	}
 	return cmp.Or(outer.Close(), inner.Close())
 }
 
