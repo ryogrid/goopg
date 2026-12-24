@@ -15,10 +15,12 @@ package optimizer
 import (
 	"sync/atomic"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/goopg/goopg/internal/catalog"
 	"github.com/goopg/goopg/internal/parser"
+	"github.com/goopg/goopg/internal/parser/parsefunc"
 )
 
 // plannedCTE is the planner-side record for one CTE: its planned
@@ -630,6 +632,20 @@ func planRecursiveCTE(cte *parser.CommonTableExpr, cat catalog.Catalog, ps Plann
 		return nil, err
 	}
 
+	castAnchor, castRec, err := setOpUnifyBranches(cat, "UNION", cte.Pos(), anchor, rec)
+	if err == nil {
+		err = checkRecursiveTypes(cat, cte.Name, anchor, rec)
+	}
+	if err != nil {
+		if hadEntry {
+			st.ctes[key] = savedEntry
+		} else {
+			delete(st.ctes, key)
+		}
+		return nil, err
+	}
+	anchor, rec = castAnchor, wrapSetOpBranchWithCasts(cte.Pos(), castAnchor.Output(), castRec)
+
 	return &RecursiveUnion{
 		pos:       cte.Pos(),
 		Anchor:    anchor,
@@ -637,6 +653,38 @@ func planRecursiveCTE(cte *parser.CommonTableExpr, cat catalog.Catalog, ps Plann
 		schema:    anchorSchema,
 		UnionAll:  unionAll,
 	}, nil
+}
+
+// checkRecursiveTypes is the check of analyzeCTE: the recursive term must not change the
+// type of a column, which the non-recursive term alone has determined.
+func checkRecursiveTypes(cat catalog.Catalog, name string, anchor, rec Node) error {
+	c := parsefunc.NewCatalog(cat)
+	as, rs := anchor.Output(), rec.Output()
+	for i := range min(len(as), len(rs)) {
+		if setOpLiteral(anchor, i) != nil {
+			continue // text, as the column that the recursive term reads
+		}
+		types := []uint32{setOpColumnType(c, anchor, i), setOpColumnType(c, rec, i)}
+		if types[0] == 0 || types[1] == 0 {
+			continue
+		}
+		if setOpLiteral(rec, i) != nil {
+			types[1] = parsefunc.UnknownOID
+		}
+		typmod := catalog.AttTypmodForOID(types[0], as[i].Type.Args)
+		common, commonTypmod := c.SelectCommonType(types), int32(-1)
+		if types[0] == types[1] && slices.Equal(as[i].Type.Args, rs[i].Type.Args) {
+			commonTypmod = typmod
+		}
+		if common == 0 || common == types[0] && commonTypmod == typmod {
+			continue
+		}
+		return &PlanError{Pos: setOpColumnPos(anchor, i), Code: "42804",
+			Message: fmt.Sprintf("recursive query \"%s\" column %d has type %s in non-recursive term but type %s overall",
+				name, i+1, c.FormatType(types[0], typmod), c.FormatType(common, commonTypmod)),
+			Hint: "Cast the output of the non-recursive term to the correct type."}
+	}
+	return nil
 }
 
 // lookupPlannedCTE consults the WITH list in scope for an unschemed name. CTE
