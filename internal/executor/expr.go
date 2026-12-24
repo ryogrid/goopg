@@ -4236,6 +4236,10 @@ func splitArrayElements(s string) []string {
 	start := 0
 	for i := 0; i < len(inner); i++ {
 		c := inner[i]
+		if c == '\\' {
+			i++
+			continue
+		}
 		if inQuote {
 			if c == '"' {
 				if i+1 < len(inner) && inner[i+1] == '"' {
@@ -5389,6 +5393,11 @@ func evalCastTyped(d Datum, targetType, sourceType string, pos int, ctx *Context
 	if sourceType == "" {
 		return evalCast(d, targetType, pos, ctx)
 	}
+	if digits := floatDecimalDigits(sourceType); digits != 0 && (d.Kind == KindNumeric || d.Kind == KindString) {
+		if out, ok, err := castFloatToNumber(d, targetType, digits, pos); ok {
+			return out, err
+		}
+	}
 	// M0134-0070: intN → bytea casts (pg_cast.dat:323-335, castfuncs
 	// int2_bytea/int4_bytea/int8_bytea = varlena.c:4214-4233, each just the
 	// corresponding intNsend) emit the big-endian two's-complement binary at
@@ -5746,9 +5755,7 @@ func evalCast(d Datum, targetType string, pos int, ctx *Context) (Datum, error) 
 		// cast's text is array_out's ('{5, NULL, 3}'::int[] is {5,NULL,3})
 		// and an array compared with a literal compares normalised arrays.
 		// Date-time element arrays keep their own arm above. M0149-0046k.
-		// Multidimensional literals (refused further down) keep their own arm.
-		if sv := strings.TrimSpace(d.StringValue()); isArrTarget && d.Kind == KindString && strings.HasPrefix(sv, "{") &&
-			!arrayLiteralHasNestedBrace(sv[1:len(sv)-1]) {
+		if sv := strings.TrimSpace(d.StringValue()); isArrTarget && d.Kind == KindString && strings.HasPrefix(sv, "{") {
 			if _, isDT := datetimeArrayElem(targetType); !isDT {
 				if _, isComp := compositeCastTarget(ctx, elemTarget); !isComp {
 					out, err := arrayInElems(ctx, elemTarget, d.StringValue(), pos)
@@ -20237,7 +20244,7 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 		// two elements, not a mis-split third. Without this skip, the
 		// unquoted branch below would swallow the leading space AND the
 		// following element's opening quote as one bogus element.
-		for i < len(inner) && inner[i] == ' ' {
+		for i < len(inner) && isArraySpace(inner[i]) {
 			i++
 		}
 		if i < len(inner) && inner[i] == '"' {
@@ -20262,19 +20269,59 @@ func parseTextArrayElemsDelim(s string, delim byte) []textArrayElem {
 				}
 			}
 			elems = append(elems, textArrayElem{Text: sb.String(), Quoted: true})
-		} else {
-			// Unquoted element: read until the delimiter or end.
-			start := i
-			for i < len(inner) && inner[i] != delim {
+			for i < len(inner) && isArraySpace(inner[i]) {
 				i++
 			}
-			elems = append(elems, textArrayElem{Text: inner[start:i]})
+		} else {
+			// Unquoted element: read until the delimiter or end. The blanks at
+			// its end do not belong to it, unless one is escaped.
+			start, escaped := i, false
+			for i < len(inner) && inner[i] != delim {
+				if inner[i] == '\\' && i+1 < len(inner) {
+					escaped = true
+					i++
+				}
+				i++
+			}
+			elem := textArrayElem{Text: inner[start:i]}
+			if escaped {
+				elem = textArrayElem{Text: unescapeArrayElem(elem.Text), Quoted: true}
+			} else {
+				for n := len(elem.Text); n > 0 && isArraySpace(elem.Text[n-1]); n-- {
+					elem.Text = elem.Text[:n-1]
+				}
+			}
+			elems = append(elems, elem)
 		}
 		if i < len(inner) && (inner[i] == delim || inner[i] == ',') {
 			i++
 		}
 	}
 	return elems
+}
+
+// isArraySpace is array_isspace.
+func isArraySpace(c byte) bool {
+	return c == ' ' || c >= '\t' && c <= '\r'
+}
+
+// unescapeArrayElem is the value of an unquoted array element with backslashes.
+func unescapeArrayElem(s string) string {
+	b := make([]byte, 0, len(s))
+	end := 0 // after the last character that is escaped or no blank
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			b = append(b, s[i])
+			end = len(b)
+			continue
+		}
+		b = append(b, s[i])
+		if !isArraySpace(s[i]) {
+			end = len(b)
+		}
+	}
+	return string(b[:end])
 }
 
 // charTypeParseOctalEscape handles PostgreSQL's "char" internal single-byte type
@@ -20533,6 +20580,15 @@ func castValue(ctx *Context, x *optimizer.CastExpr, v Datum) (Datum, error) {
 	}
 	if c != nil {
 		return c.coerce(ctx, v, x)
+	}
+	if elems, ok := rowCtorElems(x.Operand); ok && v.Kind == KindString {
+		if fields, ok := compositeCastTarget(ctx, x.TargetType); ok {
+			text, err := castRowFields(ctx, x.Operand, elems, v.StringValue(), x.TargetType, fields)
+			if err != nil {
+				return Datum{}, err
+			}
+			v = NewStringDatum(text)
+		}
 	}
 	if v.Kind == KindBool {
 		// bool_int4 is an explicit cast only, so evalCast, which assignments

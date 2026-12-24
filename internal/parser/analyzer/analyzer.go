@@ -797,6 +797,9 @@ func analyzeUpdate(s *parser.UpdateStmt, cat catalog.Catalog) error {
 		if err != nil {
 			return err
 		}
+		if assign.Subscript != nil {
+			continue // the planner compares it with the type of the element
+		}
 		if err := castAssignmentError(assign.Expr, col.Name, col.Type); err != nil {
 			return err
 		}
